@@ -33,6 +33,8 @@ DEF_GUID(IID_IDictionary_,     0x42C642C1, 0x97E1, 0x11CF, 0x97, 0x8F, 0x00, 0xA
 DEF_GUID(IID_IFileSystem3_,    0x2A0B9D10, 0x4B87, 0x11D3, 0xA9, 0x7A, 0x00, 0x10, 0x4B, 0x36, 0x5C, 0x9F);
 DEF_GUID(IID_ITextStream_,     0x53BAD8C1, 0xE718, 0x11CF, 0x89, 0x3D, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x28);
 DEF_GUID(IID_IFolder_,         0xC7C3F5A2, 0x88A3, 0x11D0, 0xAB, 0xCB, 0x00, 0xA0, 0xC9, 0x0F, 0xFF, 0xC0);
+DEF_GUID(IID_IFile_,           0xC7C3F5A4, 0x88A3, 0x11D0, 0xAB, 0xCB, 0x00, 0xA0, 0xC9, 0x0F, 0xFF, 0xC0);
+DEF_GUID(IID_IXMLParser_,      0xD242361E, 0x51A0, 0x11D2, 0x9C, 0xAF, 0x00, 0x60, 0xB0, 0xEC, 0x3D, 0x39);
 
 /* wshom IIDs */
 DEF_GUID(IID_IWshShell3_,      0x41904400, 0xBE18, 0x11D3, 0xA2, 0x8B, 0x00, 0x10, 0x4B, 0xD3, 0x50, 0x90);
@@ -211,8 +213,47 @@ typedef struct {
     HRESULT (WINAPI *Invoke)(IFolder_c *, DISPID, REFIID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *);
     HRESULT (WINAPI *get_Path)(IFolder_c *, BSTR *);
     HRESULT (WINAPI *get_Name)(IFolder_c *, BSTR *);
+    HRESULT (WINAPI *put_Name)(IFolder_c *, BSTR);
 } IFolderVtbl_c;
 struct IFolder_c { const IFolderVtbl_c *lpVtbl; };
+
+typedef struct IFile_c IFile_c;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IFile_c *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IFile_c *);
+    ULONG   (WINAPI *Release)(IFile_c *);
+    HRESULT (WINAPI *GetTypeInfoCount)(IFile_c *, UINT *);
+    HRESULT (WINAPI *GetTypeInfo)(IFile_c *, UINT, LCID, void **);
+    HRESULT (WINAPI *GetIDsOfNames)(IFile_c *, REFIID, LPOLESTR *, UINT, LCID, DISPID *);
+    HRESULT (WINAPI *Invoke)(IFile_c *, DISPID, REFIID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *);
+    HRESULT (WINAPI *get_Path)(IFile_c *, BSTR *);
+    HRESULT (WINAPI *get_Name)(IFile_c *, BSTR *);
+    HRESULT (WINAPI *put_Name)(IFile_c *, BSTR);
+} IFileVtbl_c;
+struct IFile_c { const IFileVtbl_c *lpVtbl; };
+
+typedef struct IXMLParser_c IXMLParser_c;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IXMLParser_c *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IXMLParser_c *);
+    ULONG   (WINAPI *Release)(IXMLParser_c *);
+    HRESULT (WINAPI *SetFactory)(IXMLParser_c *, IUnknown *);
+    HRESULT (WINAPI *GetFactory)(IXMLParser_c *, IUnknown **);
+    HRESULT (WINAPI *Abort)(IXMLParser_c *, BSTR);
+    ULONG   (WINAPI *GetLineNumber)(IXMLParser_c *);
+    ULONG   (WINAPI *GetLinePosition)(IXMLParser_c *);
+    ULONG   (WINAPI *GetAbsolutePosition)(IXMLParser_c *);
+    HRESULT (WINAPI *GetLineBuffer)(IXMLParser_c *, const WCHAR **, ULONG *, ULONG *);
+    HRESULT (WINAPI *GetLastError)(IXMLParser_c *);
+    HRESULT (WINAPI *GetErrorInfo)(IXMLParser_c *, BSTR *);
+    ULONG   (WINAPI *GetFlags)(IXMLParser_c *);
+    HRESULT (WINAPI *GetURL)(IXMLParser_c *, const WCHAR **);
+    HRESULT (WINAPI *SetURL)(IXMLParser_c *, const WCHAR *, const WCHAR *, BOOL);
+    HRESULT (WINAPI *Load)(IXMLParser_c *, BOOL, IUnknown *, IUnknown *, DWORD);
+    HRESULT (WINAPI *SetInput)(IXMLParser_c *, IUnknown *);
+    HRESULT (WINAPI *PushData)(IXMLParser_c *, const char *, ULONG, BOOL);
+} IXMLParserVtbl_c;
+struct IXMLParser_c { const IXMLParserVtbl_c *lpVtbl; };
 
 typedef struct IFileSystem3_c IFileSystem3_c;
 typedef struct {
@@ -1325,6 +1366,262 @@ static void test_misc_classes(void)
     }
 }
 
+static void test_rev486_regressions(void)
+{
+    /* C1: NeutralWordBreaker::BreakText clamps to probed window and rejects unmapped tail */
+    {
+        IWordBreaker_c *wb = NULL;
+        CHECK(CoCreateInstance(&kAll59[58].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IWordBreaker_, (void **)&wb) == S_OK && wb != NULL);
+        if (wb) {
+            BOOL lic = TRUE;
+            CHECK(wb->lpVtbl->Init(wb, TRUE, 0x7FFFFFFFu, &lic) == S_OK);
+            TestWordSink sink;
+            memset(&sink, 0, sizeof sink);
+            sink.lpVtbl = &g_ws_vtbl;
+
+            /* Reserve 4 MiB, commit only first 2 MiB + 4 KiB filled with spaces so first 2 MiB window
+             * is readable and subsequent space-scan would cross into the uncommitted guard if unclamped! */
+            SIZE_T rsv = 4u * 1024u * 1024u;
+            SIZE_T cmt = (2u * 1024u * 1024u) + 4096u;
+            WCHAR *mem = (WCHAR *)VirtualAlloc(NULL, rsv, MEM_RESERVE, PAGE_NOACCESS);
+            CHECK(mem != NULL);
+            if (mem) {
+                CHECK(VirtualAlloc(mem, cmt, MEM_COMMIT, PAGE_READWRITE) != NULL);
+                for (SIZE_T i = 0; i < cmt / sizeof(WCHAR); i++) mem[i] = L' ';
+                TEXT_SOURCE_c ts = { NULL, mem, 0xFFFFFFFFu, 0 };
+                CHECK(wb->lpVtbl->BreakText(wb, &ts, &sink, NULL) == E_INVALIDARG);
+                VirtualFree(mem, 0, MEM_RELEASE);
+            }
+            wb->lpVtbl->Release(wb);
+        }
+    }
+
+    /* C2: Invalid IUnknown* probe in MXWriter::put_output, SAXXMLReader::parse, XMLParser::SetInput */
+    {
+        IUnknown *bogus = (IUnknown *)(uintptr_t)0x1234;
+        VARIANT vbogus;
+        VariantInit(&vbogus);
+        vbogus.vt = VT_UNKNOWN;
+        vbogus.punkVal = bogus;
+
+        IMXWriter_c *wtr = NULL;
+        CHECK(CoCreateInstance(&kAll59[47].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IMXWriter_, (void **)&wtr) == S_OK && wtr != NULL);
+        if (wtr) {
+            CHECK(wtr->lpVtbl->put_output(wtr, vbogus) == E_INVALIDARG);
+            wtr->lpVtbl->Release(wtr);
+        }
+
+        ISAXXMLReader_c *rdr = NULL;
+        CHECK(CoCreateInstance(&kAll59[49].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_ISAXXMLReader_, (void **)&rdr) == S_OK && rdr != NULL);
+        if (rdr) {
+            CHECK(rdr->lpVtbl->parse(rdr, vbogus) == E_INVALIDARG);
+            rdr->lpVtbl->Release(rdr);
+        }
+
+        IXMLParser_c *xp = NULL;
+        CHECK(CoCreateInstance(&kAll59[42].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLParser_, (void **)&xp) == S_OK && xp != NULL);
+        if (xp) {
+            CHECK(xp->lpVtbl->SetInput(xp, bogus) == E_INVALIDARG);
+            xp->lpVtbl->Release(xp);
+        }
+    }
+
+    /* C3 & L1: Dictionary VT_BYREF|VT_BSTR deep-copy (no dangling ptr) + invalid COM ptr + Invoke HashVal/_NewEnum */
+    {
+        IDictionary_c *dict = NULL;
+        CHECK(CoCreateInstance(&kAll59[0].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IDictionary_, (void **)&dict) == S_OK && dict != NULL);
+        if (dict) {
+            BSTR tmp_k = SysAllocString(L"byref_key");
+            BSTR tmp_v = SysAllocString(L"byref_val_alive");
+            VARIANT vk, vv;
+            VariantInit(&vk); vk.vt = VT_BYREF | VT_BSTR; vk.pbstrVal = &tmp_k;
+            VariantInit(&vv); vv.vt = VT_BYREF | VT_BSTR; vv.pbstrVal = &tmp_v;
+            CHECK(dict->lpVtbl->Add(dict, &vk, &vv) == S_OK);
+            /* Destroy caller's stack BSTRs immediately to verify deep-copy */
+            SysFreeString(tmp_k); tmp_k = NULL;
+            SysFreeString(tmp_v); tmp_v = NULL;
+
+            VARIANT qk, got;
+            VariantInit(&qk); qk.vt = VT_BSTR; qk.bstrVal = SysAllocString(L"byref_key");
+            VariantInit(&got);
+            CHECK(dict->lpVtbl->get_Item(dict, &qk, &got) == S_OK);
+            CHECK(got.vt == VT_BSTR && got.bstrVal && wcscmp(got.bstrVal, L"byref_val_alive") == 0);
+            VariantClear(&got);
+
+            /* Invalid VT_UNKNOWN payload rejected safely */
+            VARIANT badv;
+            VariantInit(&badv); badv.vt = VT_UNKNOWN; badv.punkVal = (IUnknown *)(uintptr_t)0x1234;
+            CHECK(dict->lpVtbl->put_Item(dict, &qk, &badv) == E_INVALIDARG);
+
+            /* L1: Invoke HashVal (10) and _NewEnum (-4) */
+            DISPPARAMS dp_hv = { &qk, NULL, 1, 0 };
+            VARIANT hv; VariantInit(&hv);
+            CHECK(dict->lpVtbl->Invoke(dict, 10, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp_hv, &hv, NULL, NULL) == S_OK);
+            CHECK(hv.vt == VT_I4);
+            DISPPARAMS dp_en = { NULL, NULL, 0, 0 };
+            VARIANT env; VariantInit(&env);
+            CHECK(dict->lpVtbl->Invoke(dict, -4, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp_en, &env, NULL, NULL) == S_OK);
+            CHECK(env.vt == VT_UNKNOWN && env.punkVal != NULL);
+            VariantClear(&env);
+
+            VariantClear(&qk);
+            dict->lpVtbl->Release(dict);
+        }
+    }
+
+    /* H2: eval_simple_expr INT64_MIN / -1 and signed overflow do NOT SIGFPE */
+    {
+        IScriptControl_c *sc = NULL;
+        CHECK(CoCreateInstance(&kAll59[30].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptControl_, (void **)&sc) == S_OK && sc != NULL);
+        if (sc) {
+            BSTR e1 = SysAllocString(L"-9223372036854775808 / -1");
+            BSTR e2 = SysAllocString(L"9223372036854775807 + 1");
+            VARIANT r1, r2;
+            VariantInit(&r1); VariantInit(&r2);
+            CHECK(sc->lpVtbl->Eval(sc, e1, &r1) == S_OK && r1.vt == VT_EMPTY);
+            CHECK(sc->lpVtbl->Eval(sc, e2, &r2) == S_OK && r2.vt == VT_EMPTY);
+            SysFreeString(e1); SysFreeString(e2);
+            sc->lpVtbl->Release(sc);
+        }
+    }
+
+    /* H3: SAXXMLReader60 prohibit-dtd defaults TRUE and rejects <!DOCTYPE>; SAXXMLReader30 defaults FALSE */
+    {
+        ISAXXMLReader_c *r6 = NULL, *r3 = NULL;
+        CHECK(CoCreateInstance(&kAll59[49].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_ISAXXMLReader_, (void **)&r6) == S_OK && r6 != NULL);
+        CHECK(CoCreateInstance(&kAll59[39].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_ISAXXMLReader_, (void **)&r3) == S_OK && r3 != NULL);
+        VARIANT dtd_xml;
+        VariantInit(&dtd_xml);
+        dtd_xml.vt = VT_BSTR;
+        dtd_xml.bstrVal = SysAllocString(L"<!DOCTYPE foo [<!ELEMENT foo ANY>]><foo/>");
+        if (r6) {
+            VARIANT_BOOL pd = VARIANT_FALSE;
+            CHECK(r6->lpVtbl->getFeature(r6, L"prohibit-dtd", &pd) == S_OK && pd == VARIANT_TRUE);
+            CHECK(FAILED(r6->lpVtbl->parse(r6, dtd_xml)));
+            CHECK(r6->lpVtbl->putFeature(r6, L"prohibit-dtd", VARIANT_FALSE) == S_OK);
+            CHECK(r6->lpVtbl->parse(r6, dtd_xml) == S_OK);
+            r6->lpVtbl->Release(r6);
+        }
+        if (r3) {
+            VARIANT_BOOL pd = VARIANT_TRUE;
+            CHECK(r3->lpVtbl->getFeature(r3, L"prohibit-dtd", &pd) == S_OK && pd == VARIANT_FALSE);
+            CHECK(r3->lpVtbl->parse(r3, dtd_xml) == S_OK);
+            r3->lpVtbl->Release(r3);
+        }
+        VariantClear(&dtd_xml);
+    }
+
+    /* H4: RegExp::Replace output cap returns E_OUTOFMEMORY instead of host OOM */
+    {
+        IRegExp2_c *re = NULL;
+        CHECK(CoCreateInstance(&kAll59[21].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IRegExp2_, (void **)&re) == S_OK && re != NULL);
+        if (re) {
+            /* 10000 'a's, match 'a' globally, replace each with "$'$" (avg ~5000 chars * 10000 = ~50 MiB > 32 MiB cap) */
+            WCHAR *big = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, 10001 * sizeof(WCHAR));
+            CHECK(big != NULL);
+            if (big) {
+                for (int i = 0; i < 10000; i++) big[i] = L'a';
+                big[10000] = 0;
+                BSTR pat = SysAllocString(L"a");
+                BSTR src = SysAllocString(big);
+                VARIANT rep; VariantInit(&rep); rep.vt = VT_BSTR; rep.bstrVal = SysAllocString(L"$'$`");
+                CHECK(re->lpVtbl->put_Pattern(re, pat) == S_OK);
+                CHECK(re->lpVtbl->put_Global(re, VARIANT_TRUE) == S_OK);
+                BSTR out = (BSTR)(uintptr_t)0x1;
+                CHECK(re->lpVtbl->Replace(re, src, rep, &out) == E_OUTOFMEMORY && out == NULL);
+                SysFreeString(pat); SysFreeString(src); VariantClear(&rep);
+                HeapFree(GetProcessHeap(), 0, big);
+            }
+            re->lpVtbl->Release(re);
+        }
+    }
+
+    /* M1 & L3: WshShell::RegWrite omitted Type (VT_ERROR) -> REG_DWORD, unreadable Type -> E_INVALIDARG, RegDelete("HKCU\\") -> E_INVALIDARG */
+    {
+        IWshShell3_c *sh = NULL;
+        CHECK(CoCreateInstance(&kAll59[14].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IWshShell3_, (void **)&sh) == S_OK && sh != NULL);
+        if (sh) {
+            BSTR rpath = SysAllocString(L"HKCU\\Software\\TitaniaTest486M1\\Num");
+            BSTR rkey  = SysAllocString(L"HKCU\\Software\\TitaniaTest486M1\\");
+            VARIANT val, omitted, out;
+            VariantInit(&val); val.vt = VT_I4; val.lVal = 999;
+            VariantInit(&omitted); omitted.vt = VT_ERROR; omitted.scode = DISP_E_PARAMNOTFOUND;
+            CHECK(sh->lpVtbl->RegWrite(sh, rpath, &val, (VARIANT *)(uintptr_t)0x1234) == E_INVALIDARG);
+            CHECK(sh->lpVtbl->RegWrite(sh, rpath, &val, &omitted) == S_OK);
+            VariantInit(&out);
+            CHECK(sh->lpVtbl->RegRead(sh, rpath, &out) == S_OK && out.vt == VT_I4 && out.lVal == 999);
+            VariantClear(&out);
+            CHECK(sh->lpVtbl->RegDelete(sh, rpath) == S_OK);
+            CHECK(sh->lpVtbl->RegDelete(sh, rkey) == S_OK);
+            BSTR root_hkcu = SysAllocString(L"HKCU\\");
+            CHECK(sh->lpVtbl->RegDelete(sh, root_hkcu) == E_INVALIDARG);
+            SysFreeString(root_hkcu); SysFreeString(rpath); SysFreeString(rkey);
+            sh->lpVtbl->Release(sh);
+        }
+    }
+
+    /* M2: File::put_Name and Folder::put_Name reject path traversal */
+    {
+        IFileSystem3_c *fso = NULL;
+        CHECK(CoCreateInstance(&kAll59[5].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IFileSystem3_, (void **)&fso) == S_OK && fso != NULL);
+        if (fso) {
+            IFolder_c *tmpfld = NULL;
+            if (fso->lpVtbl->GetSpecialFolder(fso, 2, &tmpfld) == S_OK && tmpfld) {
+                BSTR tmppath = NULL;
+                if (tmpfld->lpVtbl->get_Path(tmpfld, &tmppath) == S_OK && tmppath) {
+                    BSTR dnm = SysAllocString(L"tt_m2_486_dir");
+                    BSTR dpath = NULL;
+                    fso->lpVtbl->BuildPath(fso, tmppath, dnm, &dpath);
+                    SysFreeString(dnm);
+                    if (dpath) {
+                        fso->lpVtbl->DeleteFolder(fso, dpath, VARIANT_TRUE);
+                        IFolder_c *fld = NULL;
+                        if (fso->lpVtbl->CreateFolder(fso, dpath, &fld) == S_OK && fld) {
+                            BSTR bad1 = SysAllocString(L"..\\escape");
+                            BSTR bad2 = SysAllocString(L"a/b");
+                            BSTR bad3 = SysAllocString(L"C:bad");
+                            BSTR bad4 = SysAllocString(L"..");
+                            CHECK(fld->lpVtbl->put_Name(fld, bad1) == E_INVALIDARG);
+                            CHECK(fld->lpVtbl->put_Name(fld, bad2) == E_INVALIDARG);
+                            CHECK(fld->lpVtbl->put_Name(fld, bad3) == E_INVALIDARG);
+                            CHECK(fld->lpVtbl->put_Name(fld, bad4) == E_INVALIDARG);
+
+                            BSTR fnm = SysAllocString(L"f.txt"), fpath = NULL;
+                            fso->lpVtbl->BuildPath(fso, dpath, fnm, &fpath);
+                            SysFreeString(fnm);
+                            if (fpath) {
+                                ITextStream_c *ts = NULL;
+                                if (fso->lpVtbl->CreateTextFile(fso, fpath, VARIANT_TRUE, VARIANT_FALSE, &ts) == S_OK && ts) {
+                                    ts->lpVtbl->Close(ts);
+                                    ts->lpVtbl->Release(ts);
+                                }
+                                IFile_c *file = NULL;
+                                CHECK(fso->lpVtbl->GetFile(fso, fpath, (void **)&file) == S_OK && file != NULL);
+                                if (file) {
+                                    CHECK(file->lpVtbl->put_Name(file, bad1) == E_INVALIDARG);
+                                    CHECK(file->lpVtbl->put_Name(file, bad2) == E_INVALIDARG);
+                                    CHECK(file->lpVtbl->put_Name(file, bad3) == E_INVALIDARG);
+                                    CHECK(file->lpVtbl->put_Name(file, bad4) == E_INVALIDARG);
+                                    file->lpVtbl->Release(file);
+                                }
+                                fso->lpVtbl->DeleteFile(fso, fpath, VARIANT_TRUE);
+                                SysFreeString(fpath);
+                            }
+                            SysFreeString(bad1); SysFreeString(bad2); SysFreeString(bad3); SysFreeString(bad4);
+                            fld->lpVtbl->Release(fld);
+                        }
+                        fso->lpVtbl->DeleteFolder(fso, dpath, VARIANT_TRUE);
+                        SysFreeString(dpath);
+                    }
+                    SysFreeString(tmppath);
+                }
+                tmpfld->lpVtbl->Release(tmpfld);
+            }
+            fso->lpVtbl->Release(fso);
+        }
+    }
+}
+
 int main(void)
 {
     CHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_OK);
@@ -1336,6 +1633,7 @@ int main(void)
     test_activescript_and_scriptcontrol();
     test_msxml_sax_and_ns();
     test_misc_classes();
+    test_rev486_regressions();
     CoUninitialize();
     if (!fails) printf("P2_2_WEB_XML_SCRIPT_486 OK\n");
     return fails;
