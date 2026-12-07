@@ -1140,18 +1140,47 @@ static WINAPI int tt_SHGetIconOverlayIndexA(const char *pszIconPath, int iIconIn
 
 static WINAPI HRESULT tt_SHLoadNonloadedIconOverlayIdentifiers() { return S_OK; }
 
+static pthread_mutex_t g_sh_img_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<std::u16string, int> g_sh_img_cache;
+
 static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
-    (void)pszHashItem; (void)iIndex; (void)uFlags; (void)iImageIndex;
+    size_t len = 0;
+    if (!pszHashItem || !tt_safe_wcsnlen(pszHashItem, 4096, &len) || len == 0) return;
+    std::u16string key((const char16_t *)pszHashItem, len);
+    char suffix[48];
+    snprintf(suffix, sizeof(suffix), "|%d|%u", iIndex, uFlags);
+    for (const char *p = suffix; *p; p++) key.push_back((char16_t)(unsigned char)*p);
+    {
+        tt::ScopedLock lk(g_sh_img_lock);
+        g_sh_img_cache[key] = iImageIndex;
+    }
+    auto notify = (void (WINAPI *)(LONG, UINT, const void *, const void *))tt_builtin_lookup("shell32", "SHChangeNotify");
+    if (notify) {
+        DWORD idx = (DWORD)iImageIndex;
+        notify(0x00008000L /* SHCNE_UPDATEIMAGE */, 0x0003u /* SHCNF_DWORD */, &idx, nullptr);
+    }
 }
 static WINAPI void tt_SHUpdateImageA(const char *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
-    (void)pszHashItem; (void)iIndex; (void)uFlags; (void)iImageIndex;
+    size_t len = 0;
+    if (!pszHashItem || !tt_safe_strnlen(pszHashItem, 1, 4096, &len) || len == 0) return;
+    std::string s(pszHashItem, len);
+    WCHAR *w = tt_acp2w(s.c_str(), -1);
+    if (!w) return;
+    tt_SHUpdateImageW(w, iIndex, uFlags, iImageIndex);
+    free(w);
 }
 static WINAPI int tt_SHHandleUpdateImage(const void *pidlExtra)
 {
-    (void)pidlExtra;
-    return -1;
+    if (!pidlExtra || !tt_mem_readable(pidlExtra, sizeof(WORD))) return -1;
+    WORD cb = 0;
+    memcpy(&cb, pidlExtra, sizeof(cb));
+    if (cb < 10 || !tt_mem_readable(pidlExtra, cb)) return -1;
+    /* SHChangeDWORDAsIDList layout: WORD cb, DWORD dwItem1 (icon index), DWORD dwItem2 */
+    int idx = -1;
+    memcpy(&idx, (const uint8_t *)pidlExtra + 2, sizeof(idx));
+    return idx;
 }
 
 static WINAPI DWORD tt_ExtractVersionResource16W(const WCHAR *s, HANDLE *h)
@@ -2166,7 +2195,24 @@ static WINAPI DWORD tt_SHFormatDrive(HWND hwnd, UINT drive, UINT fmtID, UINT opt
 
 static WINAPI BOOL tt_SHFindFiles(const void *pidlFolder, const void *pidlSaveFile)
 {
-    (void)pidlFolder; (void)pidlSaveFile;
+    if (pidlFolder && !tt_mem_readable(pidlFolder, sizeof(WORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pidlSaveFile && !tt_mem_readable(pidlSaveFile, sizeof(WORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pidlFolder) {
+        auto get_path = (BOOL (WINAPI *)(const void *, WCHAR *))tt_builtin_lookup("shell32", "SHGetPathFromIDListW");
+        WCHAR path[MAX_PATH] = {};
+        if (get_path && !get_path(pidlFolder, path)) {
+            tt_set_last_error(ERROR_PATH_NOT_FOUND);
+            return FALSE;
+        }
+    }
+    /* Headless runtime has no Explorer Search Companion UI window to launch */
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
 

@@ -158,6 +158,95 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
     snprintf(path, MAX_PATH, "%s", a.c_str());
     return S_OK;
 }
+static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, DWORD f, LPCWSTR subdir, LPWSTR path)
+{
+    (void)h; (void)tok;
+    if (path) {
+        if (!tt_mem_writable(path, MAX_PATH * sizeof(WCHAR))) return E_INVALIDARG;
+        *path = 0;
+    }
+    if (f > 1) return E_INVALIDARG;
+    char base[MAX_PATH * 4];
+    if (!folder_path(csidl, base, sizeof base, f == 1)) return E_INVALIDARG;
+
+    WCHAR base_w[MAX_PATH + 4];
+    int bn = tt_utf8_to_utf16(base, -1, base_w, MAX_PATH + 1);
+    size_t blen = (bn > 0) ? (size_t)(bn - 1) : 0;
+    while (blen > 3 && (base_w[blen - 1] == '\\' || base_w[blen - 1] == '/')) blen--;
+    base_w[blen] = 0;
+
+    std::u16string combined((const char16_t *)base_w, blen);
+    if (subdir) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen(subdir, MAX_PATH + 4, &slen)) return E_INVALIDARG;
+        if (slen > 0) {
+            std::u16string sub((const char16_t *)subdir, slen);
+            for (auto &ch : sub) if (ch == u'/') ch = u'\\';
+            size_t start = 0;
+            while (start < sub.size() && sub[start] == u'\\') start++;
+            if (start < sub.size()) {
+                if (!combined.empty() && combined.back() != u'\\') combined.push_back(u'\\');
+                combined.append(sub, start, sub.size() - start);
+            }
+            while (combined.size() > 3 && combined.back() == u'\\') combined.pop_back();
+        }
+    }
+    if (combined.size() + 1 > MAX_PATH) return (LONG)0x800700CEu; /* HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE) */
+    if (path) {
+        memcpy(path, combined.c_str(), (combined.size() + 1) * sizeof(WCHAR));
+    }
+    if (csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) return S_OK;
+
+    tt::U8 full_u8((const WCHAR *)combined.c_str());
+    char *unix_p = tt_win_to_unix(full_u8.c_str());
+    struct stat st = {};
+    bool exists = unix_p && stat(unix_p, &st) == 0;
+    if (!exists) {
+        if (!(csidl & 0x8000 /* CSIDL_FLAG_CREATE */)) {
+            free(unix_p);
+            return (LONG)0x80070003u; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
+        }
+        ensure_dir(full_u8.c_str());
+        exists = unix_p && stat(unix_p, &st) == 0 && S_ISDIR(st.st_mode);
+        free(unix_p);
+        return exists ? S_OK : E_FAIL;
+    }
+    free(unix_p);
+    return S_OK;
+}
+static WINAPI LONG tt_SHGetFolderPathAndSubDirA(HWND h, int csidl, HANDLE tok, DWORD f, LPCSTR subdir, LPSTR path)
+{
+    if (path) {
+        if (!tt_mem_writable(path, MAX_PATH)) return E_INVALIDARG;
+        *path = 0;
+    }
+    std::u16string sub_w;
+    const WCHAR *sub_ptr = nullptr;
+    if (subdir) {
+        size_t slen = 0;
+        if (!tt_safe_strnlen(subdir, 1, MAX_PATH + 4, &slen)) return E_INVALIDARG;
+        if (slen > 0) {
+            std::string tmp(subdir, slen);
+            WCHAR *w = tt_acp2w(tmp.c_str(), -1);
+            if (!w) return (LONG)0x8007000Eu;
+            sub_w = (const char16_t *)w;
+            free(w);
+            sub_ptr = (const WCHAR *)sub_w.c_str();
+        }
+    }
+    WCHAR wpath[MAX_PATH] = {};
+    LONG hr = tt_SHGetFolderPathAndSubDirW(h, csidl, tok, f, sub_ptr, path ? wpath : nullptr);
+    if (path && wpath[0]) {
+        tt::U8 u8(wpath);
+        tt::UA a(u8.c_str());
+        if (strlen(a.c_str()) + 1 > MAX_PATH) {
+            *path = 0;
+            return (LONG)0x800700CEu;
+        }
+        snprintf(path, MAX_PATH, "%s", a.c_str());
+    }
+    return hr;
+}
 static WINAPI BOOL tt_SHGetSpecialFolderPathW(HWND h, LPWSTR p, int csidl, BOOL c) { return tt_SHGetFolderPathW(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK; }
 static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c) { return tt_SHGetFolderPathA(h, csidl | (c ? 0x8000 : 0), NULL, 0, p) == S_OK; }
 static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
@@ -347,7 +436,8 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
 static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_elevated; }
 
 TT_EXPORTS("shell32", shell32,
-    TT_X(SHGetFolderPathW), TT_X(SHGetFolderPathA), TT_X(SHGetSpecialFolderPathW), TT_X(SHGetSpecialFolderPathA), TT_X(SHGetKnownFolderPath),
+    TT_X(SHGetFolderPathW), TT_X(SHGetFolderPathA), TT_X(SHGetFolderPathAndSubDirW), TT_X(SHGetFolderPathAndSubDirA),
+    TT_X(SHGetSpecialFolderPathW), TT_X(SHGetSpecialFolderPathA), TT_X(SHGetKnownFolderPath),
     TT_X(SHCreateDirectoryExW), TT_X(SHCreateDirectoryExA), TT_X(SHCreateDirectory), { "#165", (void *)tt_SHCreateDirectory }, TT_X(CommandLineToArgvW), TT_X(IsUserAnAdmin))
 
 /* ------------------------------------------------------------------ ole32 */

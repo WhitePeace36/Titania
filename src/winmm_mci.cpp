@@ -304,6 +304,8 @@ struct AvSource : Source {
 struct Device {
     UINT id = 0;
     str alias, type, element;
+    DWORD element_id = 0;
+    bool has_element_id = false;
     UINT devtype = 0;
     bool auto_open = false, zombie = false, is_new = false, closed = false;
     int waiters = 0;              /* threads in "play ... wait" (they hold no lock while waiting) */
@@ -1731,9 +1733,30 @@ static UINT device_id(const str &name)
 }
 static WINAPI UINT tt_mciGetDeviceIDW(const WCHAR *name) { return device_id(from_w(name)); }
 static WINAPI UINT tt_mciGetDeviceIDA(const char *name) { return device_id(from_a(name)); }
-/* devices open by element ID (MCI_OPEN_ELEMENT_ID) are not supported, so no device has one: 0, as Windows for an unknown ID */
-static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type) { return 0; }
-static WINAPI UINT tt_mciGetDeviceIDFromElementIDA(DWORD elem, const char *type) { return 0; }
+static WINAPI UINT tt_mciGetDeviceIDFromElementIDW(DWORD elem, const WCHAR *type)
+{
+    size_t len = 0;
+    if (!type || !tt_safe_wcsnlen(type, 256, &len) || len == 0) return 0;
+    str tname = from_w(type);
+    std::unique_lock<std::mutex> l(cmd_lock);
+    reap();
+    for (Device *d : devices) {
+        if (!d->closed && d->has_element_id && d->element_id == elem && ieq(d->type, tname))
+            return d->id;
+    }
+    return 0;
+}
+static WINAPI UINT tt_mciGetDeviceIDFromElementIDA(DWORD elem, const char *type)
+{
+    size_t len = 0;
+    if (!type || !tt_safe_strnlen(type, 1, 256, &len) || len == 0) return 0;
+    std::string s(type, len);
+    WCHAR *w = tt_acp2w(s.c_str(), -1);
+    if (!w) return 0;
+    UINT r = tt_mciGetDeviceIDFromElementIDW(elem, w);
+    free(w);
+    return r;
+}
 static WINAPI BOOL tt_mciSetYieldProc(UINT id, void *proc, DWORD data)
 {
     std::unique_lock<std::mutex> l(cmd_lock);

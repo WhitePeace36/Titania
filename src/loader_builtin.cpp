@@ -67,7 +67,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" }, { "msvcirt", "msvcirt" },
     /* windowing, shell, COM */
     { "user32", "user32" }, { "gdi32", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
-    { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
+    { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" }, { "olepro32", "olepro32" },
     { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },
     { "comctl32", "user32" }, { "comdlg32", "comdlg32" }, { "oledlg", "oledlg" }, { "msimg32", "msimg32" }, { "usp10", "usp10" }, { "propsys", "propsys" }, { "mfplat", "mfplat" }, { "mfreadwrite", "mfreadwrite" }, { "wmvcore", "wmvcore" }, { "mf", "mfplat" }, { "evr", "evr" }, { "mfmediaengine", "mfmediaengine" }, { "mfplay", "mfplay" }, { "mfsrcsnk", "mfsrcsnk" }, { "rtworkq", "rtworkq" },

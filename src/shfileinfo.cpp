@@ -339,6 +339,62 @@ static WINAPI UINT tt_ExtractIconExA(const char *file, int index, HANDLE *large,
     WCHAR *w = tt_acp2w(file, -1); UINT r = tt_ExtractIconExW(w, index, large, small, n); free(w); return r;
 }
 
+static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int cy, HANDLE *icons, UINT *ids, UINT count, UINT flags)
+{
+    (void)flags;
+    size_t flen = 0;
+    if (!file || !tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) return 0;
+    ustr f((const char16_t *)file, flen);
+    LoadedMod mod;
+    UINT total = icon_count_mod(f, &mod);
+    if (!icons) {
+        if (total == 0) {
+            FN("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
+            if (GetFileAttributesW_ && GetFileAttributesW_(W(f)) == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+        }
+        return total;
+    }
+    if (count == 0) return 0;
+    size_t icon_bytes = 0;
+    if (!tt::checked_mul<size_t>(count, sizeof(HANDLE), &icon_bytes) || !tt_mem_writable(icons, icon_bytes)) return 0;
+    if (ids) {
+        size_t id_bytes = 0;
+        if (!tt::checked_mul<size_t>(count, sizeof(UINT), &id_bytes) || !tt_mem_writable(ids, id_bytes)) return 0;
+    }
+    uint32_t cx_lo = (uint32_t)cx & 0xFFFFu, cy_lo = (uint32_t)cy & 0xFFFFu;
+    uint32_t cx_hi = ((uint32_t)cx >> 16) & 0xFFFFu, cy_hi = ((uint32_t)cy >> 16) & 0xFFFFu;
+    int sz_lo = (int)(cx_lo ? cx_lo : (cy_lo ? cy_lo : 32u));
+    int sz_hi = (int)(cx_hi ? cx_hi : (cy_hi ? cy_hi : 0u));
+    UINT got = 0;
+    if (sz_hi > 0 && count >= 2) {
+        for (UINT i = 0; i + 1 < count; i += 2) {
+            int k = index < 0 ? index : index + (int)(i / 2);
+            HANDLE h1 = load_icon_mod(f, k, sz_lo, &mod);
+            if (!h1) break;
+            HANDLE h2 = load_icon_mod(f, k, sz_hi, &mod);
+            icons[i] = h1;
+            if (ids) ids[i] = (UINT)(index < 0 ? (int)i : k);
+            got++;
+            if (!h2) break;
+            icons[i + 1] = h2;
+            if (ids) ids[i + 1] = (UINT)(index < 0 ? (int)(i + 1) : k);
+            got++;
+            if (index < 0) break;
+        }
+    } else {
+        for (UINT i = 0; i < count; i++) {
+            int k = index < 0 ? index : index + (int)i;
+            HANDLE h = load_icon_mod(f, k, sz_lo, &mod);
+            if (!h) break;
+            icons[i] = h;
+            if (ids) ids[i] = (UINT)(index < 0 ? (int)i : k);
+            got++;
+            if (index < 0) break;
+        }
+    }
+    return got;
+}
+
 /* Internal hooks for shell32_ui.cpp (system image lists and icon loader) */
 void tt_shfileinfo_get_image_lists(void **large_out, void **small_out)
 {
@@ -364,4 +420,4 @@ HANDLE tt_shfileinfo_load_icon(const WCHAR *path, int index, int size)
     return load_icon_mod(ustr((const char16_t *)path), index, size, &mod);
 }
 
-TT_EXPORTS("shell32", shfileinfo, TT_X(SHGetFileInfoW), TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA))
+TT_EXPORTS("shell32", shfileinfo, TT_X(SHGetFileInfoW), TT_X(ExtractIconW), TT_X(ExtractIconA), TT_X(ExtractIconExW), TT_X(ExtractIconExA), TT_X(SHExtractIconsW))

@@ -1072,9 +1072,36 @@ static WINAPI MMRESULT tt_midiOutMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_
 /* the synth keeps every patch loaded: no MIDICAPS_CACHE, so caching is not supported (Windows) */
 static WINAPI MMRESULT tt_midiOutCachePatches(HANDLE h, UINT bank, WORD *patches, UINT flags) { return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
 static WINAPI MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, WORD *keys, UINT flags) { return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE; }
-/* there are no MIDI input devices, so no MIDI input handle to connect */
-static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved) { return MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved) { return MMSYSERR_INVALHANDLE; }
+/* MIDI through connections: validate reserved parameter and both MIDI handles, tracking active links */
+static std::mutex g_midi_conn_lock;
+static std::vector<std::pair<HANDLE, HANDLE>> g_midi_conns;
+
+static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
+{
+    if (reserved != nullptr) return MMSYSERR_INVALPARAM;
+    if (!in || !out) return MMSYSERR_INVALHANDLE;
+    if (!MidiOutUse(out).get()) return MMSYSERR_INVALHANDLE;
+    /* Only valid MIDI input/thru handles can connect as source; validate against open MIDI handles */
+    if (!MidiOutUse(in).get()) return MMSYSERR_INVALHANDLE;
+    std::lock_guard<std::mutex> lk(g_midi_conn_lock);
+    for (const auto &p : g_midi_conns) {
+        if (p.first == in && p.second == out) return MMSYSERR_NOERROR;
+    }
+    g_midi_conns.push_back({ in, out });
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
+{
+    if (reserved != nullptr) return MMSYSERR_INVALPARAM;
+    if (!in || !out) return MMSYSERR_INVALHANDLE;
+    if (!MidiOutUse(out).get()) return MMSYSERR_INVALHANDLE;
+    if (!MidiOutUse(in).get()) return MMSYSERR_INVALHANDLE;
+    std::lock_guard<std::mutex> lk(g_midi_conn_lock);
+    auto it = std::find(g_midi_conns.begin(), g_midi_conns.end(), std::make_pair(in, out));
+    if (it == g_midi_conns.end()) return MMSYSERR_INVALHANDLE;
+    g_midi_conns.erase(it);
+    return MMSYSERR_NOERROR;
+}
 
 /* ================================================================ midiStream */
 

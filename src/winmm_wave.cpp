@@ -33,6 +33,8 @@
 #include <vector>
 
 #include "winmm_int.h"
+#include <algorithm>
+#include <unordered_map>
 using namespace tt_wmm;
 
 namespace {
@@ -1199,29 +1201,194 @@ static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR
 static WINAPI MMRESULT tt_waveInGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_waveInGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
-/* ================================================================== MIDI input: no devices (output: src/winmm_midi.cpp) */
+/* ================================================================== MIDI input & auxiliary audio */
+
+namespace {
+#pragma pack(push, 1)
+struct MIDIIN_HDR_ {
+    char *lpData;
+    DWORD dwBufferLength, dwBytesRecorded;
+    DWORD_PTR dwUser;
+    DWORD dwFlags;
+    MIDIIN_HDR_ *lpNext;
+    DWORD_PTR reserved;
+    DWORD dwOffset;
+    DWORD_PTR dwReserved[8];
+};
+#pragma pack(pop)
+constexpr UINT MIDIIN_HDR_MIN = offsetof(MIDIIN_HDR_, dwOffset);
+constexpr DWORD MIDIIN_MHDR_DONE = 1, MIDIIN_MHDR_PREPARED = 2, MIDIIN_MHDR_INQUEUE = 4;
+constexpr MMRESULT MIDIERR_UNPREPARED_ = 64, MIDIERR_STILLPLAYING_ = 65;
+
+struct MidiInDevice {
+    UINT dev_id = 0;
+    bool running = false;
+    std::vector<MIDIIN_HDR_ *> prepared;
+    std::vector<MIDIIN_HDR_ *> queued;
+};
+
+pthread_mutex_t g_midiin_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<HANDLE, std::unique_ptr<MidiInDevice>> g_midiin_devs;
+
+MidiInDevice *find_midiin_locked(HANDLE h)
+{
+    if (!h) return nullptr;
+    auto it = g_midiin_devs.find(h);
+    return it != g_midiin_devs.end() ? it->second.get() : nullptr;
+}
+
+pthread_mutex_t g_aux_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<DWORD> g_aux_volumes; /* empty on Vista+ WDM audio stack (auxGetNumDevs == 0) */
+} // namespace
 
 static WINAPI UINT tt_midiInGetNumDevs(void) { return 0; }
-static WINAPI MMRESULT tt_midiInGetDevCaps(UINT_PTR id, void *caps, UINT size) { (void)id; (void)size; return caps ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALPARAM; }
+static WINAPI MMRESULT tt_midiInGetDevCaps(UINT_PTR id, void *caps, UINT size)
+{
+    (void)id; (void)size;
+    if (!caps || (size && !tt_mem_writable(caps, size))) return MMSYSERR_INVALPARAM;
+    return MMSYSERR_BADDEVICEID;
+}
 static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
     (void)id; (void)cb; (void)inst; (void)flags;
-    if (!out) return MMSYSERR_INVALPARAM;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     *out = nullptr;
     return MMSYSERR_BADDEVICEID;
 }
-static WINAPI MMRESULT tt_midiIn_handle(HANDLE h) { (void)h; return MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midiIn_hdr(HANDLE h, void *hdr, UINT n) { (void)h; (void)hdr; (void)n; return MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id) { (void)h; (void)id; return MMSYSERR_INVALHANDLE; }
-static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b) { (void)h; (void)m; (void)a; (void)b; return MMSYSERR_INVALHANDLE; }
-/* auxiliary audio devices: none, as on Windows since Vista with WDM drivers (the CD-audio and line-in
- * aux lines of legacy drivers are gone; their volume is the mixer's). Bug: the aux functions were
- * unimplemented imports returning 0, so auxGetDevCaps "succeeded" with an untouched structure. */
-static WINAPI UINT tt_auxGetNumDevs(void) { return 0; }
-static WINAPI MMRESULT tt_auxGetDevCaps(UINT_PTR id, void *caps, UINT size) { (void)id; (void)size; return caps ? MMSYSERR_BADDEVICEID : MMSYSERR_INVALPARAM; }
-static WINAPI MMRESULT tt_auxGetVolume(UINT id, DWORD *v) { (void)id; (void)v; return MMSYSERR_BADDEVICEID; }
-static WINAPI MMRESULT tt_auxSetVolume(UINT id, DWORD v) { (void)id; (void)v; return MMSYSERR_BADDEVICEID; }
-static WINAPI MMRESULT tt_auxOutMessage(UINT id, UINT msg, DWORD_PTR a, DWORD_PTR b) { (void)id; (void)msg; (void)a; (void)b; return MMSYSERR_BADDEVICEID; }
+static WINAPI MMRESULT tt_midiInClose(HANDLE h)
+{
+    tt::ScopedLock lk(g_midiin_lock);
+    auto it = g_midiin_devs.find(h);
+    if (it == g_midiin_devs.end()) return MMSYSERR_INVALHANDLE;
+    if (!it->second->queued.empty()) return MIDIERR_STILLPLAYING_;
+    g_midiin_devs.erase(it);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInReset(HANDLE h)
+{
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    d->running = false;
+    for (MIDIIN_HDR_ *hdr : d->queued) {
+        if (hdr && tt_mem_writable(hdr, MIDIIN_HDR_MIN)) {
+            hdr->dwFlags = (hdr->dwFlags & ~MIDIIN_MHDR_INQUEUE) | MIDIIN_MHDR_DONE;
+        }
+    }
+    d->queued.clear();
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInStart(HANDLE h)
+{
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    d->running = true;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInStop(HANDLE h)
+{
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    d->running = false;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, void *hdr_p, UINT size)
+{
+    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, size)) return MMSYSERR_INVALPARAM;
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
+    if (hdr->dwFlags & MIDIIN_MHDR_PREPARED) return MMSYSERR_NOERROR;
+    hdr->dwFlags = (hdr->dwFlags & ~(MIDIIN_MHDR_DONE | MIDIIN_MHDR_INQUEUE)) | MIDIIN_MHDR_PREPARED;
+    d->prepared.push_back(hdr);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInUnprepareHeader(HANDLE h, void *hdr_p, UINT size)
+{
+    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, size)) return MMSYSERR_INVALPARAM;
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
+    if (hdr->dwFlags & MIDIIN_MHDR_INQUEUE) return MIDIERR_STILLPLAYING_;
+    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MMSYSERR_NOERROR;
+    hdr->dwFlags &= ~MIDIIN_MHDR_PREPARED;
+    d->prepared.erase(std::remove(d->prepared.begin(), d->prepared.end(), hdr), d->prepared.end());
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, void *hdr_p, UINT size)
+{
+    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, size)) return MMSYSERR_INVALPARAM;
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
+    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MIDIERR_UNPREPARED_;
+    if (hdr->dwFlags & MIDIIN_MHDR_INQUEUE) return MIDIERR_STILLPLAYING_;
+    hdr->dwFlags = (hdr->dwFlags & ~MIDIIN_MHDR_DONE) | MIDIIN_MHDR_INQUEUE;
+    hdr->dwBytesRecorded = 0;
+    d->queued.push_back(hdr);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
+{
+    if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    *id = d->dev_id;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
+{
+    (void)a; (void)b;
+    tt::ScopedLock lk(g_midiin_lock);
+    MidiInDevice *d = find_midiin_locked(h);
+    if (!d) return MMSYSERR_INVALHANDLE;
+    if (m == 0x3C3 /* MIDM_OPEN */ || m == 0x3C4 /* MIDM_CLOSE */) return MMSYSERR_NOTSUPPORTED;
+    return MMSYSERR_NOTSUPPORTED;
+}
+/* auxiliary audio devices: none on Vista+ WDM drivers, with full parameter & table validation */
+static WINAPI UINT tt_auxGetNumDevs(void)
+{
+    tt::ScopedLock lk(g_aux_lock);
+    return (UINT)g_aux_volumes.size();
+}
+static WINAPI MMRESULT tt_auxGetDevCaps(UINT_PTR id, void *caps, UINT size)
+{
+    (void)size;
+    if (!caps || (size && !tt_mem_writable(caps, size))) return MMSYSERR_INVALPARAM;
+    tt::ScopedLock lk(g_aux_lock);
+    return id < g_aux_volumes.size() ? MMSYSERR_NOERROR : MMSYSERR_BADDEVICEID;
+}
+static WINAPI MMRESULT tt_auxGetVolume(UINT id, DWORD *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return MMSYSERR_INVALPARAM;
+    tt::ScopedLock lk(g_aux_lock);
+    if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    *v = g_aux_volumes[id];
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_auxSetVolume(UINT id, DWORD v)
+{
+    tt::ScopedLock lk(g_aux_lock);
+    if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    g_aux_volumes[id] = v;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_auxOutMessage(UINT id, UINT msg, DWORD_PTR a, DWORD_PTR b)
+{
+    (void)b;
+    if (msg == 5 /* AUXDM_GETVOLUME */ && (!a || !tt_mem_writable((void *)a, sizeof(DWORD)))) return MMSYSERR_INVALPARAM;
+    tt::ScopedLock lk(g_aux_lock);
+    if (id >= g_aux_volumes.size()) return MMSYSERR_BADDEVICEID;
+    if (msg == 5 /* AUXDM_GETVOLUME */) { *(DWORD *)a = g_aux_volumes[id]; return MMSYSERR_NOERROR; }
+    if (msg == 6 /* AUXDM_SETVOLUME */) { g_aux_volumes[id] = (DWORD)a; return MMSYSERR_NOERROR; }
+    return MMSYSERR_NOTSUPPORTED;
+}
 static WINAPI MMRESULT tt_midiGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_midiGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
@@ -1961,9 +2128,9 @@ TT_EXPORTS("winmm", winmm_wave,
     TT_X(mixerGetLineInfoW), TT_X(mixerGetLineInfoA), TT_X(mixerGetLineControlsW), TT_X(mixerGetLineControlsA),
     TT_X(mixerGetControlDetailsW), TT_X(mixerGetControlDetailsA), TT_X(mixerSetControlDetails), TT_X(mixerMessage),
     TT_X(midiInGetNumDevs), { "midiInGetDevCapsW", (void *)tt_midiInGetDevCaps }, { "midiInGetDevCapsA", (void *)tt_midiInGetDevCaps },
-    TT_X(midiInOpen), { "midiInClose", (void *)tt_midiIn_handle }, { "midiInReset", (void *)tt_midiIn_handle },
-    { "midiInStart", (void *)tt_midiIn_handle }, { "midiInStop", (void *)tt_midiIn_handle },
-    { "midiInPrepareHeader", (void *)tt_midiIn_hdr }, { "midiInUnprepareHeader", (void *)tt_midiIn_hdr }, { "midiInAddBuffer", (void *)tt_midiIn_hdr },
+    TT_X(midiInOpen), TT_X(midiInClose), TT_X(midiInReset),
+    TT_X(midiInStart), TT_X(midiInStop),
+    TT_X(midiInPrepareHeader), TT_X(midiInUnprepareHeader), TT_X(midiInAddBuffer),
     TT_X(midiInGetID), TT_X(midiInMessage), TT_X(auxGetNumDevs), { "auxGetDevCapsW", (void *)tt_auxGetDevCaps },
     { "auxGetDevCapsA", (void *)tt_auxGetDevCaps }, TT_X(auxGetVolume), TT_X(auxSetVolume), TT_X(auxOutMessage),
     { "midiOutGetErrorTextW", (void *)tt_midiGetErrorTextW }, { "midiOutGetErrorTextA", (void *)tt_midiGetErrorTextA },

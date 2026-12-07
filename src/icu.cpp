@@ -30,6 +30,16 @@ template <class R, class... A, R (*F)(A...)> struct icu_thunk<F> {
     static CDECL R call(A... a) { return F(a...); }   /* U_EXPORT2 is __cdecl: on 32-bit the caller pops the arguments */
 };
 
+/* Forward declarations for exported UCNV callback thunks (used by x86_64 callback identity bridge) */
+static CDECL void tt_UCNV_FROM_U_CALLBACK_ESCAPE(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err);
+static CDECL void tt_UCNV_FROM_U_CALLBACK_SKIP(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err);
+static CDECL void tt_UCNV_FROM_U_CALLBACK_STOP(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err);
+static CDECL void tt_UCNV_FROM_U_CALLBACK_SUBSTITUTE(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err);
+static CDECL void tt_UCNV_TO_U_CALLBACK_ESCAPE(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err);
+static CDECL void tt_UCNV_TO_U_CALLBACK_SKIP(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err);
+static CDECL void tt_UCNV_TO_U_CALLBACK_STOP(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err);
+static CDECL void tt_UCNV_TO_U_CALLBACK_SUBSTITUTE(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err);
+
 #if TT_64
 /* ------------------------------------------------------------------ x86_64 UCNV callback bridge
  * Host Linux ICU invokes UConverterFromUCallback / UConverterToUCallback using the SysV ABI,
@@ -71,38 +81,38 @@ static void sysv_to_u_cb_trampoline(const void *context, UConverterToUnicodeArgs
 UConverterFromUCallback map_win_to_sysv_from_cb(UConverterFromUCallback cb)
 {
     void *p = (void *)cb;
-    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_STOP>::call)       return &UCNV_FROM_U_CALLBACK_STOP;
-    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_SKIP>::call)       return &UCNV_FROM_U_CALLBACK_SKIP;
-    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_SUBSTITUTE>::call) return &UCNV_FROM_U_CALLBACK_SUBSTITUTE;
-    if (p == (void *)&icu_thunk<&UCNV_FROM_U_CALLBACK_ESCAPE>::call)     return &UCNV_FROM_U_CALLBACK_ESCAPE;
+    if (p == (void *)&tt_UCNV_FROM_U_CALLBACK_STOP)       return &UCNV_FROM_U_CALLBACK_STOP;
+    if (p == (void *)&tt_UCNV_FROM_U_CALLBACK_SKIP)       return &UCNV_FROM_U_CALLBACK_SKIP;
+    if (p == (void *)&tt_UCNV_FROM_U_CALLBACK_SUBSTITUTE) return &UCNV_FROM_U_CALLBACK_SUBSTITUTE;
+    if (p == (void *)&tt_UCNV_FROM_U_CALLBACK_ESCAPE)     return &UCNV_FROM_U_CALLBACK_ESCAPE;
     return nullptr;
 }
 
 UConverterFromUCallback map_sysv_to_win_from_cb(UConverterFromUCallback cb)
 {
-    if (cb == &UCNV_FROM_U_CALLBACK_STOP)       return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_STOP>::call;
-    if (cb == &UCNV_FROM_U_CALLBACK_SKIP)       return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_SKIP>::call;
-    if (cb == &UCNV_FROM_U_CALLBACK_SUBSTITUTE) return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_SUBSTITUTE>::call;
-    if (cb == &UCNV_FROM_U_CALLBACK_ESCAPE)     return (UConverterFromUCallback)&icu_thunk<&UCNV_FROM_U_CALLBACK_ESCAPE>::call;
+    if (cb == &UCNV_FROM_U_CALLBACK_STOP)       return (UConverterFromUCallback)&tt_UCNV_FROM_U_CALLBACK_STOP;
+    if (cb == &UCNV_FROM_U_CALLBACK_SKIP)       return (UConverterFromUCallback)&tt_UCNV_FROM_U_CALLBACK_SKIP;
+    if (cb == &UCNV_FROM_U_CALLBACK_SUBSTITUTE) return (UConverterFromUCallback)&tt_UCNV_FROM_U_CALLBACK_SUBSTITUTE;
+    if (cb == &UCNV_FROM_U_CALLBACK_ESCAPE)     return (UConverterFromUCallback)&tt_UCNV_FROM_U_CALLBACK_ESCAPE;
     return cb;
 }
 
 UConverterToUCallback map_win_to_sysv_to_cb(UConverterToUCallback cb)
 {
     void *p = (void *)cb;
-    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_STOP>::call)       return &UCNV_TO_U_CALLBACK_STOP;
-    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_SKIP>::call)       return &UCNV_TO_U_CALLBACK_SKIP;
-    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_SUBSTITUTE>::call) return &UCNV_TO_U_CALLBACK_SUBSTITUTE;
-    if (p == (void *)&icu_thunk<&UCNV_TO_U_CALLBACK_ESCAPE>::call)     return &UCNV_TO_U_CALLBACK_ESCAPE;
+    if (p == (void *)&tt_UCNV_TO_U_CALLBACK_STOP)       return &UCNV_TO_U_CALLBACK_STOP;
+    if (p == (void *)&tt_UCNV_TO_U_CALLBACK_SKIP)       return &UCNV_TO_U_CALLBACK_SKIP;
+    if (p == (void *)&tt_UCNV_TO_U_CALLBACK_SUBSTITUTE) return &UCNV_TO_U_CALLBACK_SUBSTITUTE;
+    if (p == (void *)&tt_UCNV_TO_U_CALLBACK_ESCAPE)     return &UCNV_TO_U_CALLBACK_ESCAPE;
     return nullptr;
 }
 
 UConverterToUCallback map_sysv_to_win_to_cb(UConverterToUCallback cb)
 {
-    if (cb == &UCNV_TO_U_CALLBACK_STOP)       return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_STOP>::call;
-    if (cb == &UCNV_TO_U_CALLBACK_SKIP)       return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_SKIP>::call;
-    if (cb == &UCNV_TO_U_CALLBACK_SUBSTITUTE) return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_SUBSTITUTE>::call;
-    if (cb == &UCNV_TO_U_CALLBACK_ESCAPE)     return (UConverterToUCallback)&icu_thunk<&UCNV_TO_U_CALLBACK_ESCAPE>::call;
+    if (cb == &UCNV_TO_U_CALLBACK_STOP)       return (UConverterToUCallback)&tt_UCNV_TO_U_CALLBACK_STOP;
+    if (cb == &UCNV_TO_U_CALLBACK_SKIP)       return (UConverterToUCallback)&tt_UCNV_TO_U_CALLBACK_SKIP;
+    if (cb == &UCNV_TO_U_CALLBACK_SUBSTITUTE) return (UConverterToUCallback)&tt_UCNV_TO_U_CALLBACK_SUBSTITUTE;
+    if (cb == &UCNV_TO_U_CALLBACK_ESCAPE)     return (UConverterToUCallback)&tt_UCNV_TO_U_CALLBACK_ESCAPE;
     return cb;
 }
 
@@ -463,9 +473,118 @@ size_t count_utrace_args(const char *fmt)
 }
 #endif
 
+static CDECL void tt_UCNV_FROM_U_CALLBACK_ESCAPE(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_FROM_U_CALLBACK_ESCAPE(ctx, args, units, len, cp, reason, err);
+}
+static CDECL void tt_UCNV_FROM_U_CALLBACK_SKIP(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_FROM_U_CALLBACK_SKIP(ctx, args, units, len, cp, reason, err);
+}
+static CDECL void tt_UCNV_FROM_U_CALLBACK_STOP(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_FROM_U_CALLBACK_STOP(ctx, args, units, len, cp, reason, err);
+}
+static CDECL void tt_UCNV_FROM_U_CALLBACK_SUBSTITUTE(const void *ctx, UConverterFromUnicodeArgs *args, const UChar *units, int32_t len, UChar32 cp, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_FROM_U_CALLBACK_SUBSTITUTE(ctx, args, units, len, cp, reason, err);
+}
+static CDECL void tt_UCNV_TO_U_CALLBACK_ESCAPE(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_TO_U_CALLBACK_ESCAPE(ctx, args, units, len, reason, err);
+}
+static CDECL void tt_UCNV_TO_U_CALLBACK_SKIP(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_TO_U_CALLBACK_SKIP(ctx, args, units, len, reason, err);
+}
+static CDECL void tt_UCNV_TO_U_CALLBACK_STOP(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_TO_U_CALLBACK_STOP(ctx, args, units, len, reason, err);
+}
+static CDECL void tt_UCNV_TO_U_CALLBACK_SUBSTITUTE(const void *ctx, UConverterToUnicodeArgs *args, const char *units, int32_t len, UConverterCallbackReason reason, UErrorCode *err)
+{
+    if (!err || !tt_mem_writable(err, sizeof(*err))) return;
+    UCNV_TO_U_CALLBACK_SUBSTITUTE(ctx, args, units, len, reason, err);
+}
+
+static CDECL UBreakIterator *tt_ubrk_safeClone(const UBreakIterator *bi, void *stackBuffer, int32_t *pBufferSize, UErrorCode *status)
+{
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return nullptr;
+    if (U_FAILURE(*status)) return nullptr;
+    if (pBufferSize && !tt_mem_writable(pBufferSize, sizeof(*pBufferSize))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return nullptr; }
+    if (stackBuffer && pBufferSize && *pBufferSize > 0 && !tt_mem_writable(stackBuffer, (size_t)*pBufferSize)) {
+        *status = U_ILLEGAL_ARGUMENT_ERROR;
+        return nullptr;
+    }
+    return ubrk_safeClone(bi, stackBuffer, pBufferSize, status);
+}
+
+static CDECL UConverter *tt_ucnv_safeClone(const UConverter *cnv, void *stackBuffer, int32_t *pBufferSize, UErrorCode *status)
+{
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return nullptr;
+    if (U_FAILURE(*status)) return nullptr;
+    if (pBufferSize && !tt_mem_writable(pBufferSize, sizeof(*pBufferSize))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return nullptr; }
+    if (stackBuffer && pBufferSize && *pBufferSize > 0 && !tt_mem_writable(stackBuffer, (size_t)*pBufferSize)) {
+        *status = U_ILLEGAL_ARGUMENT_ERROR;
+        return nullptr;
+    }
+    UConverter *cloned = ucnv_safeClone(cnv, stackBuffer, pBufferSize, status);
+#if TT_64
+    if (cloned && cnv && U_SUCCESS(*status)) {
+        void *from_fn = nullptr, *to_fn = nullptr;
+        const void *from_ctx = nullptr, *to_ctx = nullptr;
+        {
+            tt::ScopedLock lk(g_ucnv_cb_lock);
+            auto fit = g_from_cb_map.find(cnv);
+            if (fit != g_from_cb_map.end() && fit->second) {
+                from_fn = fit->second->win_fn;
+                from_ctx = fit->second->win_ctx;
+            }
+            auto tit = g_to_cb_map.find(cnv);
+            if (tit != g_to_cb_map.end() && tit->second) {
+                to_fn = tit->second->win_fn;
+                to_ctx = tit->second->win_ctx;
+            }
+        }
+        if (from_fn) {
+            UErrorCode cb_err = U_ZERO_ERROR;
+            icu_thunk<&ucnv_setFromUCallBack>::call(cloned, (UConverterFromUCallback)from_fn, from_ctx, nullptr, nullptr, &cb_err);
+        }
+        if (to_fn) {
+            UErrorCode cb_err = U_ZERO_ERROR;
+            icu_thunk<&ucnv_setToUCallBack>::call(cloned, (UConverterToUCallback)to_fn, to_ctx, nullptr, nullptr, &cb_err);
+        }
+    }
+#endif
+    return cloned;
+}
+
+static CDECL UCollator *tt_ucol_safeClone(const UCollator *coll, void *stackBuffer, int32_t *pBufferSize, UErrorCode *status)
+{
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return nullptr;
+    if (U_FAILURE(*status)) return nullptr;
+    if (pBufferSize && !tt_mem_writable(pBufferSize, sizeof(*pBufferSize))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return nullptr; }
+    if (stackBuffer && pBufferSize && *pBufferSize > 0 && !tt_mem_writable(stackBuffer, (size_t)*pBufferSize)) {
+        *status = U_ILLEGAL_ARGUMENT_ERROR;
+        return nullptr;
+    }
+    return ucol_safeClone(coll, stackBuffer, pBufferSize, status);
+}
+
 static CDECL int32_t tt_u_formatMessage(const char *locale, const UChar *pattern, int32_t patternLength,
                                         UChar *result, int32_t resultLength, UErrorCode *status, ...)
 {
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return 0;
+    if (U_FAILURE(*status)) return 0;
+    if (pattern && patternLength != 0 && !tt_mem_readable(pattern, sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+    if (result && resultLength > 0 && !tt_mem_writable(result, (size_t)resultLength * sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -485,6 +604,11 @@ static CDECL int32_t tt_u_formatMessageWithError(const char *locale, const UChar
                                                  UChar *result, int32_t resultLength, UParseError *parseError,
                                                  UErrorCode *status, ...)
 {
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return 0;
+    if (U_FAILURE(*status)) return 0;
+    if (pattern && patternLength != 0 && !tt_mem_readable(pattern, sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+    if (result && resultLength > 0 && !tt_mem_writable(result, (size_t)resultLength * sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+    if (parseError && !tt_mem_writable(parseError, sizeof(*parseError))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -503,6 +627,10 @@ static CDECL int32_t tt_u_formatMessageWithError(const char *locale, const UChar
 static CDECL void tt_u_parseMessage(const char *locale, const UChar *pattern, int32_t patternLength,
                                     const UChar *source, int32_t sourceLength, UErrorCode *status, ...)
 {
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return;
+    if (U_FAILURE(*status)) return;
+    if (pattern && patternLength != 0 && !tt_mem_readable(pattern, sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    if (source && sourceLength != 0 && !tt_mem_readable(source, sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -521,6 +649,11 @@ static CDECL void tt_u_parseMessageWithError(const char *locale, const UChar *pa
                                              const UChar *source, int32_t sourceLength, UParseError *parseError,
                                              UErrorCode *status, ...)
 {
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return;
+    if (U_FAILURE(*status)) return;
+    if (pattern && patternLength != 0 && !tt_mem_readable(pattern, sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    if (source && sourceLength != 0 && !tt_mem_readable(source, sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    if (parseError && !tt_mem_writable(parseError, sizeof(*parseError))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -537,6 +670,9 @@ static CDECL void tt_u_parseMessageWithError(const char *locale, const UChar *pa
 
 static CDECL int32_t tt_umsg_format(const UMessageFormat *fmt, UChar *result, int32_t resultLength, UErrorCode *status, ...)
 {
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return 0;
+    if (U_FAILURE(*status)) return 0;
+    if (result && resultLength > 0 && !tt_mem_writable(result, (size_t)resultLength * sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -555,6 +691,10 @@ static CDECL int32_t tt_umsg_format(const UMessageFormat *fmt, UChar *result, in
 static CDECL void tt_umsg_parse(const UMessageFormat *fmt, const UChar *source, int32_t sourceLength,
                                 int32_t *count, UErrorCode *status, ...)
 {
+    if (!status || !tt_mem_writable(status, sizeof(*status))) return;
+    if (U_FAILURE(*status)) return;
+    if (source && sourceLength != 0 && !tt_mem_readable(source, sizeof(UChar))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
+    if (count && !tt_mem_writable(count, sizeof(*count))) { *status = U_ILLEGAL_ARGUMENT_ERROR; return; }
     tt_va_list ap;
     tt_va_start(ap, status);
 #if TT_64
@@ -571,6 +711,8 @@ static CDECL void tt_umsg_parse(const UMessageFormat *fmt, const UChar *source, 
 
 static CDECL int32_t tt_utrace_format(char *outBuf, int32_t capacity, int32_t indent, const char *fmt, ...)
 {
+    if (!fmt || !tt_mem_readable(fmt, 1)) return 0;
+    if (outBuf && capacity > 0 && !tt_mem_writable(outBuf, (size_t)capacity)) return 0;
     tt_va_list ap;
     tt_va_start(ap, fmt);
 #if TT_64
@@ -591,27 +733,6 @@ static CDECL int32_t tt_utrace_format(char *outBuf, int32_t capacity, int32_t in
 #define ICU_FN(n) { #n, (void *)&icu_thunk<&n>::call },
 static const tt_export icu_exports[] = {
 #include "icu_exports.inc"
-    /* Uppercase UCNV error callbacks (not matched by lowercase gen_icu.py regex) */
-    ICU_FN(UCNV_FROM_U_CALLBACK_ESCAPE)
-    ICU_FN(UCNV_FROM_U_CALLBACK_SKIP)
-    ICU_FN(UCNV_FROM_U_CALLBACK_STOP)
-    ICU_FN(UCNV_FROM_U_CALLBACK_SUBSTITUTE)
-    ICU_FN(UCNV_TO_U_CALLBACK_ESCAPE)
-    ICU_FN(UCNV_TO_U_CALLBACK_SKIP)
-    ICU_FN(UCNV_TO_U_CALLBACK_STOP)
-    ICU_FN(UCNV_TO_U_CALLBACK_SUBSTITUTE)
-    /* Deprecated safeClone functions (declared U_DEPRECATED rather than U_CAPI) */
-    ICU_FN(ubrk_safeClone)
-    ICU_FN(ucnv_safeClone)
-    ICU_FN(ucol_safeClone)
-    /* Variadic formatting & parsing functions */
-    { "u_formatMessage",          (void *)tt_u_formatMessage },
-    { "u_formatMessageWithError", (void *)tt_u_formatMessageWithError },
-    { "u_parseMessage",           (void *)tt_u_parseMessage },
-    { "u_parseMessageWithError",  (void *)tt_u_parseMessageWithError },
-    { "umsg_format",              (void *)tt_umsg_format },
-    { "umsg_parse",               (void *)tt_umsg_parse },
-    { "utrace_format",            (void *)tt_utrace_format },
 };
 #undef ICU_FN
 /* icu.dll (Windows 10 1903+), and icuuc.dll/icuin.dll (the earlier split) */
@@ -621,3 +742,27 @@ static tt_export_table icu_tables[3] = {
     { "icuin", icu_exports, sizeof icu_exports / sizeof icu_exports[0], NULL },
 };
 __attribute__((constructor)) static void icu_register(void) { for (auto &t : icu_tables) tt_register_exports(&t); }
+
+/* Explicit TT_EXPORTS for the 18 uppercase callback, deprecated safeClone, and variadic ICU exports */
+TT_EXPORTS("icu", icu_extra,
+    TT_X(UCNV_FROM_U_CALLBACK_ESCAPE), TT_X(UCNV_FROM_U_CALLBACK_SKIP),
+    TT_X(UCNV_FROM_U_CALLBACK_STOP), TT_X(UCNV_FROM_U_CALLBACK_SUBSTITUTE),
+    TT_X(UCNV_TO_U_CALLBACK_ESCAPE), TT_X(UCNV_TO_U_CALLBACK_SKIP),
+    TT_X(UCNV_TO_U_CALLBACK_STOP), TT_X(UCNV_TO_U_CALLBACK_SUBSTITUTE),
+    TT_X(ubrk_safeClone), TT_X(ucnv_safeClone), TT_X(ucol_safeClone),
+    TT_X(u_formatMessage), TT_X(u_formatMessageWithError),
+    TT_X(u_parseMessage), TT_X(u_parseMessageWithError),
+    TT_X(umsg_format), TT_X(umsg_parse), TT_X(utrace_format))
+
+TT_EXPORTS("icuuc", icuuc_extra,
+    TT_X(UCNV_FROM_U_CALLBACK_ESCAPE), TT_X(UCNV_FROM_U_CALLBACK_SKIP),
+    TT_X(UCNV_FROM_U_CALLBACK_STOP), TT_X(UCNV_FROM_U_CALLBACK_SUBSTITUTE),
+    TT_X(UCNV_TO_U_CALLBACK_ESCAPE), TT_X(UCNV_TO_U_CALLBACK_SKIP),
+    TT_X(UCNV_TO_U_CALLBACK_STOP), TT_X(UCNV_TO_U_CALLBACK_SUBSTITUTE),
+    TT_X(ubrk_safeClone), TT_X(ucnv_safeClone), TT_X(utrace_format))
+
+TT_EXPORTS("icuin", icuin_extra,
+    TT_X(ucol_safeClone),
+    TT_X(u_formatMessage), TT_X(u_formatMessageWithError),
+    TT_X(u_parseMessage), TT_X(u_parseMessageWithError),
+    TT_X(umsg_format), TT_X(umsg_parse))

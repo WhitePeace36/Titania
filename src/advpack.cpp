@@ -1443,7 +1443,7 @@ WINAPI LONG tt_SetPerUserSecValuesA(PERUSERSECTIONA_ *pu)
     return tt_SetPerUserSecValuesW(&w);
 }
 
-WINAPI LONG tt_UserInstStubWrapperW(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT show)
+WINAPI LONG tt_advpack_user_inst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT show)
 {
     (void)hwnd; (void)hinst; (void)show;
     ustr guid;
@@ -1459,9 +1459,11 @@ WINAPI LONG tt_UserInstStubWrapperW(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT
 
     DWORD type = 0, sz = 0;
     LONG hr = HR_S_OK;
-    if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 && sz >= sizeof(WCHAR) && sz <= 65536) {
-        std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 1, 0);
+    if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 &&
+        (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR) && sz <= 65536) {
+        std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 2, 0);
         if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 && buf[0]) {
+            buf[sz / sizeof(WCHAR)] = 0;
             ustr cmd = wz(buf.data());
             if (type == 2 /* REG_EXPAND_SZ */) {
                 auto exp = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
@@ -1479,16 +1481,16 @@ WINAPI LONG tt_UserInstStubWrapperW(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT
     return hr;
 }
 
-WINAPI LONG tt_UserInstStubWrapperA(HANDLE hwnd, HANDLE hinst, char *parms, INT show)
+WINAPI LONG tt_advpack_user_inst_wrapper_a(HANDLE hwnd, HANDLE hinst, char *parms, INT show)
 {
     ustr g;
     if (!parms || !probe_astr(parms, g)) return HR_E_INVALIDARG;
     std::vector<WCHAR> w(g.size() + 1);
     memcpy(w.data(), g.c_str(), (g.size() + 1) * sizeof(WCHAR));
-    return tt_UserInstStubWrapperW(hwnd, hinst, w.data(), show);
+    return tt_advpack_user_inst_wrapper_w(hwnd, hinst, w.data(), show);
 }
 
-WINAPI LONG tt_UserUnInstStubWrapperW(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT show)
+WINAPI LONG tt_advpack_user_uninst_wrapper_w(HANDLE hwnd, HANDLE hinst, WCHAR *parms, INT show)
 {
     (void)hwnd; (void)hinst; (void)show;
     ustr guid;
@@ -1505,9 +1507,11 @@ WINAPI LONG tt_UserUnInstStubWrapperW(HANDLE hwnd, HANDLE hinst, WCHAR *parms, I
 
     DWORD type = 0, sz = 0;
     LONG hr = HR_S_OK;
-    if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 && sz >= sizeof(WCHAR) && sz <= 65536) {
-        std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 1, 0);
+    if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, nullptr, &sz) == 0 &&
+        (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) && sz >= sizeof(WCHAR) && sz <= 65536) {
+        std::vector<WCHAR> buf(sz / sizeof(WCHAR) + 2, 0);
         if (reg_query(gkey, (const WCHAR *)u"RealStubPath", nullptr, &type, (BYTE *)buf.data(), &sz) == 0 && buf[0]) {
+            buf[sz / sizeof(WCHAR)] = 0;
             ustr cmd = wz(buf.data());
             if (type == 2 /* REG_EXPAND_SZ */) {
                 auto exp = k32<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("ExpandEnvironmentStringsW");
@@ -1528,13 +1532,13 @@ WINAPI LONG tt_UserUnInstStubWrapperW(HANDLE hwnd, HANDLE hinst, WCHAR *parms, I
     return hr;
 }
 
-WINAPI LONG tt_UserUnInstStubWrapperA(HANDLE hwnd, HANDLE hinst, char *parms, INT show)
+WINAPI LONG tt_advpack_user_uninst_wrapper_a(HANDLE hwnd, HANDLE hinst, char *parms, INT show)
 {
     ustr g;
     if (!parms || !probe_astr(parms, g)) return HR_E_INVALIDARG;
     std::vector<WCHAR> w(g.size() + 1);
     memcpy(w.data(), g.c_str(), (g.size() + 1) * sizeof(WCHAR));
-    return tt_UserUnInstStubWrapperW(hwnd, hinst, w.data(), show);
+    return tt_advpack_user_uninst_wrapper_w(hwnd, hinst, w.data(), show);
 }
 
 /* ------------------------------------------------------------------ Advanced INF install engine */
@@ -2545,8 +2549,12 @@ TT_EXPORTS("advpack", advpack,
     { "SetPerUserSecValues", (void *)tt_SetPerUserSecValuesA }, TT_X(SetPerUserSecValuesA), TT_X(SetPerUserSecValuesW),
     { "TranslateInfString", (void *)tt_TranslateInfStringA }, TT_X(TranslateInfStringA), TT_X(TranslateInfStringW),
     { "TranslateInfStringEx", (void *)tt_TranslateInfStringExA }, TT_X(TranslateInfStringExA), TT_X(TranslateInfStringExW),
-    { "UserInstStubWrapper", (void *)tt_UserInstStubWrapperA }, TT_X(UserInstStubWrapperA), TT_X(UserInstStubWrapperW),
-    { "UserUnInstStubWrapper", (void *)tt_UserUnInstStubWrapperA }, TT_X(UserUnInstStubWrapperA), TT_X(UserUnInstStubWrapperW))
+    { "UserInstStubWrapper", (void *)tt_advpack_user_inst_wrapper_a },
+    { "UserInstStubWrapperA", (void *)tt_advpack_user_inst_wrapper_a },
+    { "UserInstStubWrapperW", (void *)tt_advpack_user_inst_wrapper_w },
+    { "UserUnInstStubWrapper", (void *)tt_advpack_user_uninst_wrapper_a },
+    { "UserUnInstStubWrapperA", (void *)tt_advpack_user_uninst_wrapper_a },
+    { "UserUnInstStubWrapperW", (void *)tt_advpack_user_uninst_wrapper_w })
 
 TT_EXPORTS("sfc", sfc,
     TT_X(SfcIsFileProtected), TT_X(SfcIsKeyProtected), TT_X(SfcGetNextProtectedFile),

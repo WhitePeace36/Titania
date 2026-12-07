@@ -33,12 +33,26 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
 }
 static WINAPI void tt_GetAcceptExSockaddrs(void *buf, DWORD rlen, DWORD llen, DWORD rmlen, void **local, int *local_len, void **remote, int *remote_len)
 {
-    char *p = (char *)buf + rlen;
+    if (local && user_writable(local, sizeof(*local))) *local = nullptr;
+    if (local_len && user_writable(local_len, sizeof(*local_len))) *local_len = 0;
+    if (remote && user_writable(remote, sizeof(*remote))) *remote = nullptr;
+    if (remote_len && user_writable(remote_len, sizeof(*remote_len))) *remote_len = 0;
+    if (!buf || llen < 4 || rmlen < 4) return;
+    uint64_t off1 = (uint64_t)rlen;
+    uint64_t off2 = off1 + (uint64_t)llen;
+    uint64_t end = off2 + (uint64_t)rmlen;
+    if (end > UINT32_MAX || end > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)end < (uintptr_t)buf) return;
+    char *p = (char *)buf + (size_t)off1;
+    if (!user_readable(p, 4)) return;
     int n = 0;
-    memcpy(&n, p, 4); if (local) *local = p + 4; if (local_len) *local_len = n;
-    p += llen;
-    memcpy(&n, p, 4); if (remote) *remote = p + 4; if (remote_len) *remote_len = n;
-    (void)rmlen;
+    memcpy(&n, p, 4);
+    if (local && user_writable(local, sizeof(*local))) *local = p + 4;
+    if (local_len && user_writable(local_len, sizeof(*local_len))) *local_len = n;
+    p = (char *)buf + (size_t)off2;
+    if (!user_readable(p, 4)) return;
+    memcpy(&n, p, 4);
+    if (remote && user_writable(remote, sizeof(*remote))) *remote = p + 4;
+    if (remote_len && user_writable(remote_len, sizeof(*remote_len))) *remote_len = n;
 }
 static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *sendbuf, DWORD sendlen, DWORD *sent, WSAOV *ov)
 {
@@ -732,3 +746,4 @@ TT_EXPORTS("ws2_32", ws2_32_ext, TT_X(WSAIoctl), TT_X(WSAEventSelect), TT_X(WSAA
     TT_X(WSACloseEvent), TT_X(WSASetEvent), TT_X(WSAResetEvent), TT_X(WSAWaitForMultipleEvents), TT_X(WSAEnumProtocolsW), TT_X(WSCEnumProtocols),
     TT_X(WSCGetProviderPath), TT_X(WSADuplicateSocketW))
 TT_EXPORTS("mswsock", mswsock_ext, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx))
+TT_EXPORTS("wsock32", wsock32_ext, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx))
