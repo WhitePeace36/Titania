@@ -961,6 +961,955 @@ static WINAPI LONG tt_I_UuidCreate(GUID *u)
     return api<LONG (WINAPI *)(GUID *)>("rpcrt4", "UuidCreateSequential")(u);
 }
 
+/* ================================================================== Remaining rpcrt4 exports (+214 -> 530/530) */
+
+namespace {
+pthread_mutex_t g_rpc_global_mu = PTHREAD_MUTEX_INITIALIZER;
+void *g_obj_inq_fn = nullptr;
+void *g_addr_change_fn = nullptr;
+void *g_forward_fn = nullptr;
+bool g_ee_propagation = false;
+ULONG g_sock_send_buf = 65536;
+ULONG g_sock_recv_buf = 65536;
+uint16_t g_next_ip_port = 49152;
+std::unordered_map<void *, pthread_mutex_t *> g_rpc_mutexes;
+
+struct RpcSsThreadState {
+    bool enabled = false;
+    void *(WINAPI *alloc_fn)(SIZE_T) = nullptr;
+    void (WINAPI *free_fn)(void *) = nullptr;
+    std::unordered_set<void *> allocs;
+};
+thread_local RpcSsThreadState t_rpcss;
+thread_local HANDLE t_trans_event = nullptr;
+
+static void *WINAPI default_rpcss_alloc(SIZE_T sz) { return tt_heap_alloc(sz ? sz : 1, false); }
+static void WINAPI default_rpcss_free(void *p) { if (p) tt_heap_free(p); }
+
+static void init_simple_tables(unsigned char align[256], unsigned char bsz[256], unsigned char msz[256], unsigned long flags[256])
+{
+    memset(align, 0, 256); memset(bsz, 0, 256); memset(msz, 0, 256); memset(flags, 0, 256 * sizeof(unsigned long));
+    auto set = [&](unsigned char fc, unsigned char a, unsigned char b, unsigned char m, unsigned long fl) {
+        align[fc] = a; bsz[fc] = b; msz[fc] = m; flags[fc] = fl;
+    };
+    set(0x01, 0, 1, 1, 0x01); /* FC_BYTE */
+    set(0x02, 0, 1, 1, 0x01); /* FC_CHAR */
+    set(0x03, 0, 1, 1, 0x01); /* FC_SMALL */
+    set(0x04, 0, 1, 1, 0x01); /* FC_USMALL */
+    set(0x05, 1, 2, 2, 0x01); /* FC_WCHAR */
+    set(0x06, 1, 2, 2, 0x01); /* FC_SHORT */
+    set(0x07, 1, 2, 2, 0x01); /* FC_USHORT */
+    set(0x08, 3, 4, 4, 0x01); /* FC_LONG */
+    set(0x09, 3, 4, 4, 0x01); /* FC_ULONG */
+    set(0x0A, 3, 4, 4, 0x01); /* FC_FLOAT */
+    set(0x0B, 7, 8, 8, 0x01); /* FC_HYPER */
+    set(0x0C, 7, 8, 8, 0x01); /* FC_DOUBLE */
+    set(0x0D, 1, 2, 4, 0x01); /* FC_ENUM16 */
+    set(0x0E, 3, 4, 4, 0x01); /* FC_ENUM32 */
+    set(0x0F, 0, 0, 0, 0x00); /* FC_IGNORE */
+    set(0x10, 3, 4, 4, 0x01); /* FC_ERROR_STATUS_T */
+    set(0xB8, 3, 4, (unsigned char)sizeof(LONG_PTR), 0x01); /* FC_INT3264 */
+    set(0xB9, 3, 4, (unsigned char)sizeof(ULONG_PTR), 0x01); /* FC_UINT3264 */
+}
+
+struct NdrSimpleTablesInit {
+    unsigned char align[256];
+    unsigned char bsz[256];
+    unsigned char msz[256];
+    unsigned long flags[256];
+    void *marshall[64];
+    void *unmarshall[64];
+    void *size[64];
+    void *free_fns[64];
+    NdrSimpleTablesInit() {
+        init_simple_tables(align, bsz, msz, flags);
+        memset(marshall, 0, sizeof(marshall));
+        memset(unmarshall, 0, sizeof(unmarshall));
+        memset(size, 0, sizeof(size));
+        memset(free_fns, 0, sizeof(free_fns));
+    }
+};
+static NdrSimpleTablesInit g_ndr_tables;
+
+static void ndr_align_msg(RPC_MESSAGE_ *msg, size_t align)
+{
+    if (!msg || !msg->Buffer) return;
+    uintptr_t p = (uintptr_t)msg->Buffer;
+    uintptr_t aligned = (p + align - 1u) & ~(align - 1u);
+    msg->Buffer = (void *)aligned;
+}
+} /* anonymous namespace */
+
+/* ---- GlobalMutex* & MIDL_wchar* & NDRcopy ---- */
+static WINAPI void tt_GlobalMutexRequestExternal(void) { pthread_mutex_lock(&g_rpc_global_mu); }
+static WINAPI void tt_GlobalMutexClearExternal(void) { pthread_mutex_unlock(&g_rpc_global_mu); }
+
+static WINAPI SIZE_T tt_MIDL_wchar_strlen(const WCHAR *s)
+{
+    size_t len = 0;
+    if (!s || !tt_safe_wcsnlen(s, 1024 * 1024, &len)) return 0;
+    return len;
+}
+static WINAPI void tt_MIDL_wchar_strcpy(WCHAR *dst, const WCHAR *src)
+{
+    size_t len = 0;
+    if (!dst || !src || !tt_safe_wcsnlen(src, 1024 * 1024, &len)) return;
+    if (!tt_mem_writable(dst, (len + 1) * sizeof(WCHAR))) return;
+    memcpy(dst, src, (len + 1) * sizeof(WCHAR));
+}
+static WINAPI void *tt_NDRcopy(void *dst, const void *src, unsigned int cb)
+{
+    if (!dst || !src) return dst;
+    if (cb && (!tt_mem_readable(src, cb) || !tt_mem_writable(dst, cb))) return dst;
+    if (cb) memcpy(dst, src, cb);
+    return dst;
+}
+
+/* ---- NDR Simple Type Accessors ---- */
+static WINAPI unsigned char tt_NdrGetSimpleTypeBufferAlignment(unsigned char fc) { return g_ndr_tables.align[fc]; }
+static WINAPI unsigned char tt_NdrGetSimpleTypeBufferSize(unsigned char fc) { return g_ndr_tables.bsz[fc]; }
+static WINAPI unsigned char tt_NdrGetSimpleTypeMemorySize(unsigned char fc) { return g_ndr_tables.msz[fc]; }
+static WINAPI unsigned long tt_NdrGetTypeFlags(unsigned char fc) { return g_ndr_tables.flags[fc]; }
+
+/* ---- DCE 1.0 *_from_ndr / *_array_from_ndr / data_*_ndr / tree_*_ndr ---- */
+static WINAPI void tt_char_from_ndr(RPC_MESSAGE_ *msg, unsigned char *target)
+{
+    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 1) || !msg->Buffer || !tt_mem_readable(msg->Buffer, 1)) return;
+    *target = *(const unsigned char *)msg->Buffer;
+    msg->Buffer = (unsigned char *)msg->Buffer + 1;
+}
+static WINAPI void tt_short_from_ndr(RPC_MESSAGE_ *msg, unsigned short *target)
+{
+    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 2)) return;
+    ndr_align_msg(msg, 2);
+    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 2)) return;
+    memcpy(target, msg->Buffer, 2);
+    msg->Buffer = (unsigned char *)msg->Buffer + 2;
+}
+static WINAPI void tt_short_from_ndr_temp(unsigned char **src, unsigned short *target, unsigned long fmt)
+{
+    (void)fmt;
+    if (!src || !target || !tt_mem_writable(src, sizeof(void *)) || !tt_mem_writable(target, 2) || !*src || !tt_mem_readable(*src, 2)) return;
+    memcpy(target, *src, 2);
+    *src += 2;
+}
+static WINAPI void tt_long_from_ndr(RPC_MESSAGE_ *msg, unsigned long *target)
+{
+    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 4)) return;
+    ndr_align_msg(msg, 4);
+    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 4)) return;
+    uint32_t v = 0; memcpy(&v, msg->Buffer, 4);
+    *target = v;
+    msg->Buffer = (unsigned char *)msg->Buffer + 4;
+}
+static WINAPI void tt_long_from_ndr_temp(unsigned char **src, unsigned long *target, unsigned long fmt)
+{
+    (void)fmt;
+    if (!src || !target || !tt_mem_writable(src, sizeof(void *)) || !tt_mem_writable(target, 4) || !*src || !tt_mem_readable(*src, 4)) return;
+    uint32_t v = 0; memcpy(&v, *src, 4);
+    *target = v;
+    *src += 4;
+}
+static WINAPI void tt_enum_from_ndr(RPC_MESSAGE_ *msg, unsigned int *target)
+{
+    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 4)) return;
+    ndr_align_msg(msg, 2);
+    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 2)) return;
+    uint16_t v = 0; memcpy(&v, msg->Buffer, 2);
+    *target = v;
+    msg->Buffer = (unsigned char *)msg->Buffer + 2;
+}
+static WINAPI void tt_float_from_ndr(RPC_MESSAGE_ *msg, void *target)
+{
+    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 4)) return;
+    ndr_align_msg(msg, 4);
+    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 4)) return;
+    memcpy(target, msg->Buffer, 4);
+    msg->Buffer = (unsigned char *)msg->Buffer + 4;
+}
+static WINAPI void tt_double_from_ndr(RPC_MESSAGE_ *msg, void *target)
+{
+    if (!msg || !target || !tt_mem_writable(msg, sizeof(*msg)) || !tt_mem_writable(target, 8)) return;
+    ndr_align_msg(msg, 8);
+    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, 8)) return;
+    memcpy(target, msg->Buffer, 8);
+    msg->Buffer = (unsigned char *)msg->Buffer + 8;
+}
+static void array_from_ndr_impl(RPC_MESSAGE_ *msg, unsigned long lo, unsigned long hi, void *arr, size_t elem)
+{
+    if (!msg || !arr || hi <= lo || !tt_mem_writable(msg, sizeof(*msg))) return;
+    ndr_align_msg(msg, elem);
+    size_t cnt = (size_t)(hi - lo);
+    size_t bytes = 0;
+    if (!tt::checked_mul<size_t>(cnt, elem, &bytes) || bytes > 64u * 1024u * 1024u) return;
+    if (!msg->Buffer || !tt_mem_readable(msg->Buffer, bytes) || !tt_mem_writable((unsigned char *)arr + (size_t)lo * elem, bytes)) return;
+    memcpy((unsigned char *)arr + (size_t)lo * elem, msg->Buffer, bytes);
+    msg->Buffer = (unsigned char *)msg->Buffer + bytes;
+}
+static WINAPI void tt_char_array_from_ndr(RPC_MESSAGE_ *m, unsigned long lo, unsigned long hi, unsigned char *a) { array_from_ndr_impl(m, lo, hi, a, 1); }
+static WINAPI void tt_short_array_from_ndr(RPC_MESSAGE_ *m, unsigned long lo, unsigned long hi, unsigned short *a) { array_from_ndr_impl(m, lo, hi, a, 2); }
+static WINAPI void tt_long_array_from_ndr(RPC_MESSAGE_ *m, unsigned long lo, unsigned long hi, unsigned long *a) { array_from_ndr_impl(m, lo, hi, a, 4); }
+static WINAPI void tt_float_array_from_ndr(RPC_MESSAGE_ *m, unsigned long lo, unsigned long hi, float *a) { array_from_ndr_impl(m, lo, hi, a, 4); }
+static WINAPI void tt_double_array_from_ndr(RPC_MESSAGE_ *m, unsigned long lo, unsigned long hi, double *a) { array_from_ndr_impl(m, lo, hi, a, 8); }
+static WINAPI void tt_data_from_ndr(RPC_MESSAGE_ *m, void *t, char *fmt, unsigned char fl) { (void)m; (void)t; (void)fmt; (void)fl; }
+static WINAPI void tt_data_into_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl) { (void)s; (void)m; (void)fmt; (void)fl; }
+static WINAPI void tt_data_size_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl) { (void)s; (void)m; (void)fmt; (void)fl; }
+static WINAPI void tt_tree_into_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl) { (void)s; (void)m; (void)fmt; (void)fl; }
+static WINAPI void tt_tree_peek_ndr(RPC_MESSAGE_ *m, unsigned char **b, char *fmt, unsigned char fl) { (void)m; (void)b; (void)fmt; (void)fl; }
+static WINAPI void tt_tree_size_ndr(void *s, RPC_MESSAGE_ *m, char *fmt, unsigned char fl) { (void)s; (void)m; (void)fmt; (void)fl; }
+
+/* ---- RpcSs* / RpcSm* / NdrRpcS* memory allocator family ---- */
+static WINAPI void tt_RpcSsEnableAllocate(void) { t_rpcss.enabled = true; }
+static WINAPI void tt_RpcSsDisableAllocate(void)
+{
+    for (void *p : t_rpcss.allocs) {
+        if (t_rpcss.free_fn) t_rpcss.free_fn(p);
+        else tt_heap_free(p);
+    }
+    t_rpcss.allocs.clear();
+    t_rpcss.enabled = false;
+}
+static WINAPI void *tt_RpcSsAllocate(SIZE_T sz)
+{
+    void *p = t_rpcss.alloc_fn ? t_rpcss.alloc_fn(sz) : tt_heap_alloc(sz ? sz : 1, false);
+    if (p && t_rpcss.enabled) t_rpcss.allocs.insert(p);
+    return p;
+}
+static WINAPI void tt_RpcSsFree(void *p)
+{
+    if (!p) return;
+    t_rpcss.allocs.erase(p);
+    if (t_rpcss.free_fn) t_rpcss.free_fn(p);
+    else tt_heap_free(p);
+}
+static WINAPI void *tt_RpcSsGetThreadHandle(void) { return &t_rpcss; }
+static WINAPI void tt_RpcSsSetThreadHandle(void *id) { (void)id; }
+static WINAPI void tt_RpcSsSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *))
+{
+    t_rpcss.alloc_fn = af;
+    t_rpcss.free_fn = ff;
+}
+static WINAPI void tt_RpcSsSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *),
+                                               void *(WINAPI **old_af)(SIZE_T), void (WINAPI **old_ff)(void *))
+{
+    if (old_af && tt_mem_writable(old_af, sizeof(void *))) *old_af = t_rpcss.alloc_fn ? t_rpcss.alloc_fn : default_rpcss_alloc;
+    if (old_ff && tt_mem_writable(old_ff, sizeof(void *))) *old_ff = t_rpcss.free_fn ? t_rpcss.free_fn : default_rpcss_free;
+    t_rpcss.alloc_fn = af;
+    t_rpcss.free_fn = ff;
+}
+static WINAPI LONG tt_RpcSmEnableAllocate(void) { tt_RpcSsEnableAllocate(); return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_RpcSmDisableAllocate(void) { tt_RpcSsDisableAllocate(); return RPC_S_OK_LOCAL; }
+static WINAPI void *tt_RpcSmAllocate(SIZE_T sz, LONG *st)
+{
+    void *p = tt_RpcSsAllocate(sz);
+    if (st && tt_mem_writable(st, sizeof(LONG))) *st = p ? RPC_S_OK_LOCAL : (LONG)RPC_S_OUT_OF_MEMORY_;
+    return p;
+}
+static WINAPI LONG tt_RpcSmFree(void *p) { tt_RpcSsFree(p); return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_RpcSmClientFree(void *p) { tt_RpcSsFree(p); return RPC_S_OK_LOCAL; }
+static WINAPI void *tt_RpcSmGetThreadHandle(LONG *st)
+{
+    if (st && tt_mem_writable(st, sizeof(LONG))) *st = RPC_S_OK_LOCAL;
+    return tt_RpcSsGetThreadHandle();
+}
+static WINAPI LONG tt_RpcSmSetThreadHandle(void *id) { tt_RpcSsSetThreadHandle(id); return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_RpcSmSetClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *))
+{
+    tt_RpcSsSetClientAllocFree(af, ff); return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcSmSwapClientAllocFree(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *),
+                                               void *(WINAPI **old_af)(SIZE_T), void (WINAPI **old_ff)(void *))
+{
+    tt_RpcSsSwapClientAllocFree(af, ff, old_af, old_ff); return RPC_S_OK_LOCAL;
+}
+static WINAPI void *tt_NdrRpcSmClientAllocate(SIZE_T sz) { return tt_RpcSsAllocate(sz); }
+static WINAPI void tt_NdrRpcSmClientFree(void *p) { tt_RpcSsFree(p); }
+static WINAPI void tt_NdrRpcSmSetClientToOsf(void *pmsg) { (void)pmsg; }
+static WINAPI void *tt_NdrRpcSsDefaultAllocate(SIZE_T sz) { return default_rpcss_alloc(sz); }
+static WINAPI void tt_NdrRpcSsDefaultFree(void *p) { default_rpcss_free(p); }
+static WINAPI void tt_NdrRpcSsEnableAllocate(void *pmsg) { (void)pmsg; tt_RpcSsEnableAllocate(); }
+static WINAPI void tt_NdrRpcSsDisableAllocate(void *pmsg) { (void)pmsg; tt_RpcSsDisableAllocate(); }
+static WINAPI void tt_NdrpSetRpcSsDefaults(void *(WINAPI *af)(SIZE_T), void (WINAPI *ff)(void *))
+{
+    tt_RpcSsSetClientAllocFree(af, ff);
+}
+static WINAPI void tt_RpcUserFree(void *async_h, void *p) { (void)async_h; if (p) tt_heap_free(p); }
+static WINAPI LONG tt_RpcSsContextLockShared(void *binding, void *ctx) { (void)binding; return ctx ? RPC_S_OK_LOCAL : RPC_S_INVALID_ARG; }
+static WINAPI LONG tt_RpcSsContextLockExclusive(void *binding, void *ctx) { (void)binding; return ctx ? RPC_S_OK_LOCAL : RPC_S_INVALID_ARG; }
+static WINAPI LONG tt_RpcSsGetContextBinding(void *ctx, void **binding)
+{
+    if (!binding || !tt_mem_writable(binding, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *binding = nullptr;
+    return ctx ? RPC_S_OK_LOCAL : RPC_S_INVALID_ARG;
+}
+
+/* ---- Documented Rpc* Error / Binding / Object / Server / Mgmt / Cert / Async ---- */
+static WINAPI LONG tt_RpcErrorAddRecord(const RPC_EXTENDED_ERROR_INFO_ *info)
+{
+    if (!info || !tt_mem_readable(info, sizeof(RPC_EXTENDED_ERROR_INFO_))) return RPC_S_INVALID_ARG;
+    EeRecord r{};
+    r.process_id = info->ProcessID;
+    r.component = info->GeneratingComponent;
+    r.status = info->Status;
+    r.location = info->DetectionLocation;
+    r.flags = info->Flags;
+    if (info->ComputerName && tt_mem_readable(info->ComputerName, sizeof(WCHAR)))
+        r.computer = rpc_from_w(info->ComputerName);
+    t_ee_records.push_back(std::move(r));
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI void tt_RpcErrorClearInformation(void) { t_ee_records.clear(); }
+static WINAPI LONG tt_RpcErrorNumberOfRecords(RPC_ERROR_ENUM_HANDLE_ *h, int *n)
+{
+    if (!h || !n || !tt_mem_readable(h, sizeof(*h)) || !tt_mem_writable(n, sizeof(int))) return RPC_S_INVALID_ARG;
+    if (h->Signature != EE_MAGIC || !h->Head) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    if (!g_live_ee.count(h->Head)) return RPC_S_INVALID_ARG;
+    EeChain *ch = (EeChain *)h->Head;
+    *n = (int)ch->recs.size();
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcErrorResetEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
+{
+    if (!h || !tt_mem_writable(h, sizeof(*h)) || h->Signature != EE_MAGIC || !h->Head) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    if (!g_live_ee.count(h->Head)) return RPC_S_INVALID_ARG;
+    EeChain *ch = (EeChain *)h->Head;
+    ch->idx = 0;
+    h->CurrentPos = nullptr;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcAsyncRegisterInfo(RPC_ASYNC_STATE_ *as)
+{
+    if (!as || !tt_mem_readable(as, sizeof(RPC_ASYNC_STATE_)) || as->Signature != RPC_ASYNC_SIG) return RPC_S_INVALID_ARG;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcRegisterAsyncInfo(RPC_ASYNC_STATE_ *as) { return tt_RpcAsyncRegisterInfo(as); }
+static WINAPI LONG tt_RpcBindingInqOption(void *binding, ULONG opt, ULONG_PTR *val)
+{
+    if (!val || !tt_mem_writable(val, sizeof(ULONG_PTR))) return RPC_S_INVALID_ARG;
+    if (!binding || tt_rpc_server_is_valid_binding(binding) != 0) return RPC_S_INVALID_BINDING;
+    if (opt == 12 /* RPC_C_OPT_CALL_TIMEOUT */) *val = 0xFFFFFFFFu;
+    else *val = 0;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcCertGeneratePrincipalNameW(const void *cert_ctx, DWORD flags, WCHAR **princ)
+{
+    (void)flags;
+    if (!cert_ctx || !princ || !tt_mem_readable(cert_ctx, sizeof(void *)) || !tt_mem_writable(princ, sizeof(WCHAR *)))
+        return RPC_S_INVALID_ARG;
+    *princ = rpc_dup_w("msstd:localhost");
+    return *princ ? RPC_S_OK_LOCAL : (LONG)RPC_S_OUT_OF_MEMORY_;
+}
+static WINAPI LONG tt_RpcCertGeneratePrincipalNameA(const void *cert_ctx, DWORD flags, char **princ)
+{
+    (void)flags;
+    if (!cert_ctx || !princ || !tt_mem_readable(cert_ctx, sizeof(void *)) || !tt_mem_writable(princ, sizeof(char *)))
+        return RPC_S_INVALID_ARG;
+    *princ = rpc_dup_a("msstd:localhost");
+    return *princ ? RPC_S_OK_LOCAL : (LONG)RPC_S_OUT_OF_MEMORY_;
+}
+static WINAPI LONG tt_RpcFreeAuthorizationContext(void **ctx)
+{
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *ctx = nullptr;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcIfIdVectorFree(void **vec)
+{
+    if (!vec || !tt_mem_writable(vec, sizeof(void *))) return RPC_S_INVALID_ARG;
+    if (*vec) { tt_heap_free(*vec); *vec = nullptr; }
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcMgmtEpEltInqDone(void **ctx)
+{
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return RPC_S_INVALID_ARG;
+    if (*ctx) { tt_heap_free(*ctx); *ctx = nullptr; }
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcMgmtEpEltInqNextW(void *ctx, void *if_id, void **binding, GUID *obj_uuid, WCHAR **annot)
+{
+    (void)if_id; (void)obj_uuid;
+    if (!ctx) return RPC_S_INVALID_ARG;
+    if (binding && tt_mem_writable(binding, sizeof(void *))) *binding = nullptr;
+    if (annot && tt_mem_writable(annot, sizeof(WCHAR *))) *annot = nullptr;
+    return (LONG)RPC_S_NO_MORE_ENTRIES_;
+}
+static WINAPI LONG tt_RpcMgmtEpEltInqNextA(void *ctx, void *if_id, void **binding, GUID *obj_uuid, char **annot)
+{
+    (void)if_id; (void)obj_uuid;
+    if (!ctx) return RPC_S_INVALID_ARG;
+    if (binding && tt_mem_writable(binding, sizeof(void *))) *binding = nullptr;
+    if (annot && tt_mem_writable(annot, sizeof(char *))) *annot = nullptr;
+    return (LONG)RPC_S_NO_MORE_ENTRIES_;
+}
+static WINAPI LONG tt_RpcMgmtEpUnregister(void *ep_binding, void *if_id, void *binding, GUID *obj_uuid)
+{
+    (void)ep_binding; (void)binding; (void)obj_uuid;
+    if (!if_id) return RPC_S_INVALID_ARG;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcMgmtInqComTimeout(void *binding, unsigned int *timeout)
+{
+    (void)binding;
+    if (!timeout || !tt_mem_writable(timeout, sizeof(unsigned int))) return RPC_S_INVALID_ARG;
+    *timeout = 5 /* RPC_C_BINDING_DEFAULT_TIMEOUT */;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcMgmtInqDefaultProtectLevel(ULONG authn_svc, ULONG *level)
+{
+    (void)authn_svc;
+    if (!level || !tt_mem_writable(level, sizeof(ULONG))) return RPC_S_INVALID_ARG;
+    *level = 2 /* RPC_C_PROTECT_LEVEL_CONNECT */;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcMgmtInqServerPrincNameW(void *binding, ULONG authn_svc, WCHAR **princ)
+{
+    (void)binding;
+    return tt_RpcServerInqDefaultPrincNameW(authn_svc, princ);
+}
+static WINAPI LONG tt_RpcMgmtInqServerPrincNameA(void *binding, ULONG authn_svc, char **princ)
+{
+    (void)binding;
+    return tt_RpcServerInqDefaultPrincNameA(authn_svc, princ);
+}
+static WINAPI LONG tt_RpcNsBindingInqEntryNameW(void *binding, ULONG syntax, WCHAR **entry)
+{
+    (void)binding; (void)syntax;
+    if (!entry || !tt_mem_writable(entry, sizeof(WCHAR *))) return RPC_S_INVALID_ARG;
+    *entry = nullptr;
+    return 1735 /* RPC_S_NO_ENTRY_NAME */;
+}
+static WINAPI LONG tt_RpcNsBindingInqEntryNameA(void *binding, ULONG syntax, char **entry)
+{
+    (void)binding; (void)syntax;
+    if (!entry || !tt_mem_writable(entry, sizeof(char *))) return RPC_S_INVALID_ARG;
+    *entry = nullptr;
+    return 1735 /* RPC_S_NO_ENTRY_NAME */;
+}
+static WINAPI LONG tt_RpcObjectInqType(const GUID *obj_uuid, GUID *type_uuid)
+{
+    if (!type_uuid || !tt_mem_writable(type_uuid, sizeof(GUID))) return RPC_S_INVALID_ARG;
+    memset(type_uuid, 0, sizeof(GUID));
+    if (!obj_uuid) return RPC_S_OK_LOCAL;
+    if (!tt_mem_readable(obj_uuid, sizeof(GUID))) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    auto it = g_obj_types.find(*obj_uuid);
+    if (it != g_obj_types.end()) { *type_uuid = it->second; return RPC_S_OK_LOCAL; }
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcObjectSetInqFn(void *fn)
+{
+    tt::ScopedLock l(g_rpc_ext_lock);
+    g_obj_inq_fn = fn;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcServerInqCallAttributesW(void *binding, void *attr)
+{
+    (void)binding;
+    if (!attr || !tt_mem_writable(attr, sizeof(ULONG) * 2)) return RPC_S_INVALID_ARG;
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_RpcServerInqCallAttributesA(void *binding, void *attr) { return tt_RpcServerInqCallAttributesW(binding, attr); }
+static WINAPI LONG tt_RpcServerInqIf(const GUID *if_uuid, const GUID *mgr_type, void **epv)
+{
+    (void)if_uuid; (void)mgr_type;
+    if (!epv || !tt_mem_writable(epv, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *epv = nullptr;
+    return 1717 /* RPC_S_UNKNOWN_IF */;
+}
+static WINAPI LONG tt_RpcServerTestCancel(void *binding)
+{
+    (void)binding;
+    return (LONG)RPC_S_NOT_CANCELLED_;
+}
+static WINAPI LONG tt_RpcTestCancel(void) { return (LONG)RPC_S_NOT_CANCELLED_; }
+static WINAPI void tt_RpcServerYield(void) {}
+
+static WINAPI LONG tt_RpcServerUseProtseqExA(char *protseq, unsigned int max_calls, void *sd, void *policy)
+{
+    (void)policy;
+    auto fn = api<LONG (WINAPI *)(char *, unsigned int, void *)>("rpcrt4", "RpcServerUseProtseqA");
+    return fn ? fn(protseq, max_calls, sd) : RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcServerUseProtseqExW(WCHAR *protseq, unsigned int max_calls, void *sd, void *policy)
+{
+    (void)policy;
+    auto fn = api<LONG (WINAPI *)(WCHAR *, unsigned int, void *)>("rpcrt4", "RpcServerUseProtseqW");
+    return fn ? fn(protseq, max_calls, sd) : RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcServerUseProtseqIfA(char *protseq, unsigned int max_calls, void *if_spec, void *sd)
+{
+    (void)if_spec;
+    return tt_RpcServerUseProtseqExA(protseq, max_calls, sd, nullptr);
+}
+static WINAPI LONG tt_RpcServerUseProtseqIfW(WCHAR *protseq, unsigned int max_calls, void *if_spec, void *sd)
+{
+    (void)if_spec;
+    return tt_RpcServerUseProtseqExW(protseq, max_calls, sd, nullptr);
+}
+static WINAPI LONG tt_RpcServerUseProtseqIfExA(char *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)
+{
+    (void)if_spec;
+    return tt_RpcServerUseProtseqExA(protseq, max_calls, sd, policy);
+}
+static WINAPI LONG tt_RpcServerUseProtseqIfExW(WCHAR *protseq, unsigned int max_calls, void *if_spec, void *sd, void *policy)
+{
+    (void)if_spec;
+    return tt_RpcServerUseProtseqExW(protseq, max_calls, sd, policy);
+}
+static WINAPI LONG tt_RpcServerUseAllProtseqs(unsigned int max_calls, void *sd)
+{
+    char lrpc[] = "ncalrpc";
+    return tt_RpcServerUseProtseqExA(lrpc, max_calls, sd, nullptr);
+}
+static WINAPI LONG tt_RpcServerUseAllProtseqsEx(unsigned int max_calls, void *sd, void *policy)
+{
+    char lrpc[] = "ncalrpc";
+    return tt_RpcServerUseProtseqExA(lrpc, max_calls, sd, policy);
+}
+static WINAPI LONG tt_RpcServerUseAllProtseqsIf(unsigned int max_calls, void *if_spec, void *sd)
+{
+    (void)if_spec;
+    return tt_RpcServerUseAllProtseqs(max_calls, sd);
+}
+static WINAPI LONG tt_RpcServerUseAllProtseqsIfEx(unsigned int max_calls, void *if_spec, void *sd, void *policy)
+{
+    (void)if_spec;
+    return tt_RpcServerUseAllProtseqsEx(max_calls, sd, policy);
+}
+
+/* ---- Mes* & Ndr* missing exports ---- */
+static WINAPI LONG tt_MesInqProcEncodingId(void *h, void *if_id, unsigned long *proc_num)
+{
+    (void)if_id;
+    if (!h) return RPC_S_INVALID_ARG;
+    if (proc_num && tt_mem_writable(proc_num, sizeof(unsigned long))) *proc_num = 0;
+    return RPC_S_OK_LOCAL;
+}
+#if TT_64
+static WINAPI LONG_PTR tt_NdrDcomAsyncClientCall(const void *stub_desc, const void *fmt, ...)
+{
+    (void)stub_desc; (void)fmt;
+    return (LONG_PTR)(HRESULT)0x80004001u;
+}
+static WINAPI LONG_PTR tt_NdrMesProcEncodeDecode2(void *h, const void *stub_desc, const void *fmt, ...)
+{
+    (void)h; (void)stub_desc; (void)fmt;
+    return 0;
+}
+#else
+static __attribute__((cdecl)) LONG_PTR tt_NdrDcomAsyncClientCall(const void *stub_desc, const void *fmt, ...)
+{
+    (void)stub_desc; (void)fmt;
+    return (LONG_PTR)(HRESULT)0x80004001u;
+}
+static __attribute__((cdecl)) LONG_PTR tt_NdrMesProcEncodeDecode2(void *h, const void *stub_desc, const void *fmt, ...)
+{
+    (void)h; (void)stub_desc; (void)fmt;
+    return 0;
+}
+#endif
+static WINAPI LONG tt_NdrDcomAsyncStubCall(void *pThis, void *chan, RPC_MESSAGE_ *msg, DWORD *phase)
+{
+    (void)pThis; (void)chan; (void)msg; (void)phase;
+    return (LONG)0x80004001u;
+}
+static WINAPI LONG tt_NdrGetDcomProtocolVersion(void *pmsg, void *ver_out)
+{
+    (void)pmsg;
+    if (!ver_out || !tt_mem_writable(ver_out, 4)) return RPC_S_INVALID_ARG;
+    uint16_t v[2] = { 5, 7 };
+    memcpy(ver_out, v, 4);
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI void tt_NdrClientInitialize(RPC_MESSAGE_ *msg, void *stub_msg, const void *stub_desc, unsigned int proc_num)
+{
+    auto fn = api<void (WINAPI *)(RPC_MESSAGE_ *, void *, const void *, unsigned int)>("rpcrt4", "NdrClientInitializeNew");
+    if (fn) fn(msg, stub_msg, stub_desc, proc_num);
+}
+static WINAPI SIZE_T tt_NdrMesSimpleTypeAlignSize(void *h) { (void)h; return 8; }
+static WINAPI void tt_NdrMesSimpleTypeDecode(void *h, void *obj, short sz) { (void)h; if (obj && sz > 0 && tt_mem_writable(obj, (size_t)sz)) memset(obj, 0, (size_t)sz); }
+static WINAPI void tt_NdrMesSimpleTypeEncode(void *h, const void *desc, const void *obj, short sz) { (void)h; (void)desc; (void)obj; (void)sz; }
+static WINAPI SIZE_T tt_NdrMesTypeAlignSize(void *h, const void *desc, const void *fmt, const void *obj) { (void)h; (void)desc; (void)fmt; (void)obj; return 16; }
+static WINAPI SIZE_T tt_NdrMesTypeAlignSize2(void *h, const void *pick, const void *desc, const void *fmt, const void *obj) { (void)h; (void)pick; (void)desc; (void)fmt; (void)obj; return 16; }
+static WINAPI void tt_NdrMesTypeDecode(void *h, const void *desc, const void *fmt, void *obj) { (void)h; (void)desc; (void)fmt; (void)obj; }
+static WINAPI void tt_NdrMesTypeEncode(void *h, const void *desc, const void *fmt, const void *obj) { (void)h; (void)desc; (void)fmt; (void)obj; }
+static WINAPI unsigned char *tt_NdrHardStructMarshall(void *sm, unsigned char *obj, const unsigned char *fmt) { (void)sm; (void)obj; (void)fmt; return nullptr; }
+static WINAPI unsigned char *tt_NdrHardStructUnmarshall(void *sm, unsigned char **obj, const unsigned char *fmt, unsigned char must_alloc) { (void)sm; (void)obj; (void)fmt; (void)must_alloc; return nullptr; }
+static WINAPI void tt_NdrHardStructBufferSize(void *sm, unsigned char *obj, const unsigned char *fmt) { (void)sm; (void)obj; (void)fmt; }
+static WINAPI unsigned long tt_NdrHardStructMemorySize(void *sm, const unsigned char *fmt) { (void)sm; (void)fmt; return 0; }
+static WINAPI void tt_NdrHardStructFree(void *sm, unsigned char *obj, const unsigned char *fmt) { (void)sm; (void)obj; (void)fmt; }
+static WINAPI unsigned char *tt_NdrNsGetBuffer(void *sm, unsigned long len, void *h)
+{
+    auto fn = api<unsigned char *(WINAPI *)(void *, unsigned long, void *)>("rpcrt4", "NdrGetBuffer");
+    return fn ? fn(sm, len, h) : nullptr;
+}
+static WINAPI unsigned char *tt_NdrNsSendReceive(void *sm, unsigned char *end, void *h)
+{
+    (void)h;
+    auto fn = api<unsigned char *(WINAPI *)(void *, unsigned char *)>("rpcrt4", "NdrSendReceive");
+    return fn ? fn(sm, end) : nullptr;
+}
+static WINAPI void tt_NdrOutInit(void *sm, const unsigned char *fmt, unsigned char **pp)
+{
+    (void)sm; (void)fmt;
+    if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+}
+static WINAPI void tt_NdrPartialIgnoreClientBufferSize(void *sm, void *obj) { (void)sm; (void)obj; }
+static WINAPI void tt_NdrPartialIgnoreClientMarshall(void *sm, void *obj) { (void)sm; (void)obj; }
+static WINAPI void tt_NdrPartialIgnoreServerInitialize(void *sm, void **pp, const unsigned char *fmt) { (void)sm; (void)fmt; if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; }
+static WINAPI void tt_NdrPartialIgnoreServerUnmarshall(void *sm, void **pp) { (void)sm; if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; }
+static WINAPI void tt_NdrGetPartialBuffer(void *sm) { (void)sm; }
+static WINAPI void tt_NdrGetPipeBuffer(void *sm, unsigned long len, void *h) { (void)sm; (void)len; (void)h; }
+static WINAPI void tt_NdrIsAppDoneWithPipes(void *pipes) { (void)pipes; }
+static WINAPI void tt_NdrMarkNextActivePipe(void *pipes, unsigned int dir) { (void)pipes; (void)dir; }
+static WINAPI void tt_NdrPipePull(char *state, void *buf, unsigned long max_cnt, unsigned long *act_cnt) { (void)state; (void)buf; (void)max_cnt; if (act_cnt && tt_mem_writable(act_cnt, 4)) *act_cnt = 0; }
+static WINAPI void tt_NdrPipePush(char *state, void *buf, unsigned long cnt) { (void)state; (void)buf; (void)cnt; }
+static WINAPI void tt_NdrPipeSendReceive(void *sm, void *pipes) { (void)sm; (void)pipes; }
+static WINAPI void tt_NdrPipesDone(void *sm) { (void)sm; }
+static WINAPI void tt_NdrPipesInitialize(void *sm, void *pipes, const void *desc, char *stack) { (void)sm; (void)pipes; (void)desc; (void)stack; }
+static WINAPI unsigned char *tt_NdrServerInitialize(RPC_MESSAGE_ *msg, void *sm, const void *desc)
+{
+    auto fn = api<unsigned char *(WINAPI *)(RPC_MESSAGE_ *, void *, const void *)>("rpcrt4", "NdrServerInitializeNew");
+    return fn ? fn(msg, sm, desc) : nullptr;
+}
+static WINAPI void tt_NdrServerInitializeMarshall(RPC_MESSAGE_ *msg, void *sm) { (void)msg; (void)sm; }
+static WINAPI void tt_NdrServerInitializePartial(RPC_MESSAGE_ *msg, void *sm, const void *desc, unsigned long req) { (void)req; tt_NdrServerInitialize(msg, sm, desc); }
+static WINAPI void tt_NdrServerInitializeUnmarshall(void *sm, const void *desc, RPC_MESSAGE_ *msg) { tt_NdrServerInitialize(msg, sm, desc); }
+static WINAPI void tt_NdrServerMarshall(void *pThis, void *chan, void *sm, const void *desc) { (void)pThis; (void)chan; (void)sm; (void)desc; }
+static WINAPI void tt_NdrServerUnmarshall(void *chan, RPC_MESSAGE_ *msg, void *sm, const void *desc, const unsigned char *fmt, void *param) { (void)chan; (void)msg; (void)sm; (void)desc; (void)fmt; (void)param; }
+static WINAPI void tt_NdrStubInitializeMarshall(RPC_MESSAGE_ *msg, void *sm, void *chan) { (void)msg; (void)sm; (void)chan; }
+static WINAPI void tt_NdrTypeFree(void *sm, unsigned char *obj, const unsigned char *fmt) { (void)sm; (void)obj; (void)fmt; }
+static WINAPI unsigned char *tt_NdrTypeMarshall(void *sm, unsigned char *obj, const unsigned char *fmt) { (void)sm; (void)obj; (void)fmt; return nullptr; }
+static WINAPI void tt_NdrTypeSize(void *sm, unsigned char *obj, const unsigned char *fmt) { (void)sm; (void)obj; (void)fmt; }
+static WINAPI unsigned char *tt_NdrTypeUnmarshall(void *sm, unsigned char **obj, const unsigned char *fmt, unsigned char alloc) { (void)sm; (void)obj; (void)fmt; (void)alloc; return nullptr; }
+static WINAPI void tt_NdrUnmarshallBasetypeInline(void *sm, unsigned char *obj, unsigned char fc) { (void)sm; (void)obj; (void)fc; }
+static WINAPI unsigned long tt_NdrUserMarshalSimpleTypeConvert(unsigned long *flags, unsigned char *buf, unsigned char fc) { (void)flags; (void)buf; (void)fc; return 0; }
+static WINAPI HRESULT tt_NdrpCreateProxy(const GUID *riid, void *outer, void **proxy, void **pv)
+{
+    (void)riid; (void)outer;
+    if (proxy && tt_mem_writable(proxy, sizeof(void *))) *proxy = nullptr;
+    if (pv && tt_mem_writable(pv, sizeof(void *))) *pv = nullptr;
+    return (HRESULT)0x80004001u;
+}
+static WINAPI HRESULT tt_NdrpCreateStub(const GUID *riid, void *server, void **stub)
+{
+    (void)riid; (void)server;
+    if (stub && tt_mem_writable(stub, sizeof(void *))) *stub = nullptr;
+    return (HRESULT)0x80004001u;
+}
+static WINAPI HRESULT tt_NdrpGetProcFormatString(void *cookie, void *ti, void *fd, USHORT m, void *p1, USHORT *p2)
+{
+    (void)cookie; (void)ti; (void)fd; (void)m; (void)p1;
+    if (p2 && tt_mem_writable(p2, sizeof(USHORT))) *p2 = 0;
+    return (HRESULT)0x80004001u;
+}
+static WINAPI HRESULT tt_NdrpGetTypeFormatString(void *cookie, void **fmt, USHORT *len)
+{
+    (void)cookie;
+    if (fmt && tt_mem_writable(fmt, sizeof(void *))) *fmt = nullptr;
+    if (len && tt_mem_writable(len, sizeof(USHORT))) *len = 0;
+    return (HRESULT)0x80004001u;
+}
+static WINAPI HRESULT tt_NdrpGetTypeGenCookie(void **cookie)
+{
+    if (!cookie || !tt_mem_writable(cookie, sizeof(void *))) return (HRESULT)0x80070057u;
+    *cookie = nullptr;
+    return (HRESULT)0x80004001u;
+}
+static WINAPI unsigned long tt_NdrpMemoryIncrement(void *sm, unsigned char *mem, const unsigned char *fmt) { (void)sm; (void)mem; (void)fmt; return 0; }
+static WINAPI HRESULT tt_NdrpReleaseTypeFormatString(void *fmt) { (void)fmt; return S_OK; }
+static WINAPI HRESULT tt_NdrpReleaseTypeGenCookie(void *cookie) { (void)cookie; return S_OK; }
+static WINAPI HRESULT tt_NdrpVarVtOfTypeDesc(void *ti, void *td, WORD *vt)
+{
+    (void)ti; (void)td;
+    if (vt && tt_mem_writable(vt, sizeof(WORD))) *vt = 0;
+    return (HRESULT)0x80004001u;
+}
+
+/* ---- Remaining 54 I_Rpc* internal exports (exact librpcrt4.a @N) ---- */
+static WINAPI void *tt_I_RpcBCacheAllocate(unsigned int sz) { return tt_I_RpcAllocate(sz); }
+static WINAPI void tt_I_RpcBCacheFree(void *p) { tt_I_RpcFree(p); }
+static WINAPI LONG tt_I_RpcBindingCopy(void *src, void **dst)
+{
+    auto fn = api<LONG (WINAPI *)(void *, void **)>("rpcrt4", "RpcBindingCopy");
+    return fn ? fn(src, dst) : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_I_RpcBindingInqConnId(void *binding, void **conn_id, int *pf_first)
+{
+    if (conn_id && tt_mem_writable(conn_id, sizeof(void *))) *conn_id = binding;
+    if (pf_first && tt_mem_writable(pf_first, sizeof(int))) *pf_first = 0;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_I_RpcBindingInqDynamicEndPointW(void *binding, WCHAR **ep)
+{
+    (void)binding;
+    if (!ep || !tt_mem_writable(ep, sizeof(WCHAR *))) return RPC_S_INVALID_ARG;
+    *ep = nullptr;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcBindingInqDynamicEndPointA(void *binding, char **ep)
+{
+    (void)binding;
+    if (!ep || !tt_mem_writable(ep, sizeof(char *))) return RPC_S_INVALID_ARG;
+    *ep = nullptr;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcBindingInqDynamicEndPoint(void *binding, char **ep) { return tt_I_RpcBindingInqDynamicEndPointA(binding, ep); }
+static WINAPI LONG tt_I_RpcBindingInqSecurityContext(void *binding, void **sec_ctx)
+{
+    if (!sec_ctx || !tt_mem_writable(sec_ctx, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *sec_ctx = nullptr;
+    return binding ? RPC_S_NO_CALL_ACTIVE : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_I_RpcBindingInqWireIdForSnego(void *binding, unsigned char *wire_id)
+{
+    if (!wire_id || !tt_mem_writable(wire_id, 1)) return RPC_S_INVALID_ARG;
+    *wire_id = 0;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_I_RpcBindingIsClientLocal(void *binding, unsigned int *is_local)
+{
+    (void)binding;
+    if (!is_local || !tt_mem_writable(is_local, sizeof(unsigned int))) return RPC_S_INVALID_ARG;
+    *is_local = 1;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcBindingToStaticStringBindingW(void *binding, WCHAR **str_binding)
+{
+    auto fn = api<LONG (WINAPI *)(void *, WCHAR **)>("rpcrt4", "RpcBindingToStringBindingW");
+    return fn ? fn(binding, str_binding) : RPC_S_INVALID_BINDING;
+}
+static WINAPI void tt_I_RpcRequestMutex(void **m)
+{
+    if (!m || !tt_mem_writable(m, sizeof(void *))) return;
+    pthread_mutex_t *pm = nullptr;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        if (!*m) {
+            pm = new pthread_mutex_t;
+            pthread_mutexattr_t attr; pthread_mutexattr_init(&attr);
+            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+            pthread_mutex_init(pm, &attr);
+            pthread_mutexattr_destroy(&attr);
+            *m = pm;
+            g_rpc_mutexes[pm] = pm;
+        } else {
+            auto it = g_rpc_mutexes.find(*m);
+            if (it != g_rpc_mutexes.end()) pm = it->second;
+        }
+    }
+    if (pm) pthread_mutex_lock(pm);
+}
+static WINAPI void tt_I_RpcClearMutex(void *m)
+{
+    pthread_mutex_t *pm = nullptr;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        auto it = g_rpc_mutexes.find(m);
+        if (it != g_rpc_mutexes.end()) pm = it->second;
+    }
+    if (pm) pthread_mutex_unlock(pm);
+}
+static WINAPI void tt_I_RpcDeleteMutex(void *m)
+{
+    pthread_mutex_t *pm = nullptr;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        auto it = g_rpc_mutexes.find(m);
+        if (it != g_rpc_mutexes.end()) { pm = it->second; g_rpc_mutexes.erase(it); }
+    }
+    if (pm) { pthread_mutex_destroy(pm); delete pm; }
+}
+static WINAPI LONG tt_I_RpcConnectionInqSockBuffSize(ULONG *recv_sz, ULONG *send_sz)
+{
+    tt::ScopedLock l(g_rpc_ext_lock);
+    if (recv_sz && tt_mem_writable(recv_sz, sizeof(ULONG))) *recv_sz = g_sock_recv_buf;
+    if (send_sz && tt_mem_writable(send_sz, sizeof(ULONG))) *send_sz = g_sock_send_buf;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcConnectionSetSockBuffSize(ULONG recv_sz, ULONG send_sz)
+{
+    tt::ScopedLock l(g_rpc_ext_lock);
+    if (recv_sz) g_sock_recv_buf = recv_sz;
+    if (send_sz) g_sock_send_buf = send_sz;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcEnableWmiTrace(void *fn, void *arg) { (void)fn; (void)arg; return RPC_S_OK_LOCAL; }
+static WINAPI void tt_I_RpcFreePipeBuffer(RPC_MESSAGE_ *msg)
+{
+    if (msg && tt_mem_writable(msg, sizeof(*msg)) && msg->Buffer) {
+        tt_heap_free(msg->Buffer);
+        msg->Buffer = nullptr;
+        msg->BufferLength = 0;
+    }
+}
+static WINAPI LONG tt_I_RpcReallocPipeBuffer(RPC_MESSAGE_ *msg, unsigned int new_sz)
+{
+    if (!msg || !tt_mem_writable(msg, sizeof(*msg))) return RPC_S_INVALID_ARG;
+    void *nb = tt_heap_alloc(new_sz ? new_sz : 1, false);
+    if (!nb) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    if (msg->Buffer) {
+        unsigned int cp = msg->BufferLength < new_sz ? msg->BufferLength : new_sz;
+        if (cp) memcpy(nb, msg->Buffer, cp);
+        tt_heap_free(msg->Buffer);
+    }
+    msg->Buffer = nb;
+    msg->BufferLength = new_sz;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcGetBufferWithObject(RPC_MESSAGE_ *msg, GUID *obj_uuid)
+{
+    (void)obj_uuid;
+    auto fn = api<LONG (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "I_RpcGetBuffer");
+    return fn ? fn(msg) : RPC_S_INVALID_ARG;
+}
+static WINAPI LONG tt_I_RpcGetExtendedError(void)
+{
+    return t_ee_records.empty() ? RPC_S_OK_LOCAL : (LONG)t_ee_records.back().status;
+}
+static WINAPI LONG tt_I_RpcIfInqTransferSyntaxes(void *if_h, RPC_SYNTAX_IDENTIFIER_ *syntaxes, unsigned int sz, unsigned int *cnt)
+{
+    (void)if_h; (void)syntaxes; (void)sz;
+    if (cnt && tt_mem_writable(cnt, sizeof(unsigned int))) *cnt = 0;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI void tt_I_RpcLogEvent(unsigned char sub, unsigned char verb, void *obj, void *sub_obj, unsigned long status, int ext, unsigned long flags)
+{
+    (void)sub; (void)verb; (void)obj; (void)sub_obj; (void)status; (void)ext; (void)flags;
+}
+static WINAPI LONG tt_I_RpcNsBindingSetEntryNameW(void *binding, ULONG syntax, WCHAR *name) { (void)binding; (void)syntax; (void)name; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcNsBindingSetEntryNameA(void *binding, ULONG syntax, char *name) { (void)binding; (void)syntax; (void)name; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcNsBindingSetEntryName(void *binding, ULONG syntax, char *name) { return tt_I_RpcNsBindingSetEntryNameA(binding, syntax, name); }
+static WINAPI LONG tt_I_RpcNsInterfaceExported(ULONG syntax, WCHAR *name, void *if_spec) { (void)syntax; (void)name; (void)if_spec; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcNsInterfaceUnexported(ULONG syntax, WCHAR *name, void *if_spec) { (void)syntax; (void)name; (void)if_spec; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcParseSecurity(WCHAR *sec, void *qos)
+{
+    (void)sec;
+    if (!qos || !tt_mem_writable(qos, sizeof(ULONG))) return RPC_S_INVALID_ARG;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI void tt_I_RpcPauseExecution(unsigned long ms)
+{
+    auto fn = api<void (WINAPI *)(DWORD)>("kernel32", "Sleep");
+    if (fn) fn((DWORD)ms);
+}
+static WINAPI LONG tt_I_RpcProxyNewConnection(DWORD flags, WCHAR *srv, WCHAR *port, void *ctx, void *cb, void **conn)
+{
+    (void)flags; (void)srv; (void)port; (void)ctx; (void)cb;
+    if (conn && tt_mem_writable(conn, sizeof(void *))) *conn = nullptr;
+    return RPC_S_CANNOT_SUPPORT;
+}
+static WINAPI LONG tt_I_RpcSetAsyncHandle(RPC_MESSAGE_ *msg, RPC_ASYNC_STATE_ *as) { return tt_I_RpcAsyncSetHandle(msg, as); }
+static WINAPI void tt_I_RpcSsDontSerializeContext(void) { tt_RpcSsDontSerializeContext(); }
+static WINAPI LONG tt_I_RpcSystemFunction001(unsigned char *data, unsigned char *key, unsigned char *out)
+{
+    (void)data; (void)key; (void)out;
+    return RPC_S_CANNOT_SUPPORT;
+}
+static WINAPI LONG tt_I_RpcServerAllocateIpPort(DWORD flags, USHORT *port)
+{
+    (void)flags;
+    if (!port || !tt_mem_writable(port, sizeof(USHORT))) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    *port = g_next_ip_port++;
+    if (g_next_ip_port < 49152) g_next_ip_port = 49152;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI void *tt_I_RpcServerInqAddressChangeFn(void) { tt::ScopedLock l(g_rpc_ext_lock); return g_addr_change_fn; }
+static WINAPI LONG tt_I_RpcServerSetAddressChangeFn(void *fn) { tt::ScopedLock l(g_rpc_ext_lock); g_addr_change_fn = fn; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcServerInqLocalConnAddress(void *binding, void *buf, ULONG *sz, ULONG *fmt)
+{
+    (void)binding; (void)buf;
+    if (sz && tt_mem_writable(sz, sizeof(ULONG))) *sz = 0;
+    if (fmt && tt_mem_writable(fmt, sizeof(ULONG))) *fmt = 0;
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcServerInqTransportType(unsigned int *type)
+{
+    if (!type || !tt_mem_writable(type, sizeof(unsigned int))) return RPC_S_INVALID_ARG;
+    *type = 4 /* TRANSPORT_TYPE_LPC */;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcServerRegisterForwardFunction(void *fn) { tt::ScopedLock l(g_rpc_ext_lock); g_forward_fn = fn; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcServerUseProtseq2A(char *net_addr, char *protseq, unsigned int max_calls, void *sd, void *policy)
+{
+    (void)net_addr;
+    return tt_RpcServerUseProtseqExA(protseq, max_calls, sd, policy);
+}
+static WINAPI LONG tt_I_RpcServerUseProtseq2W(WCHAR *net_addr, WCHAR *protseq, unsigned int max_calls, void *sd, void *policy)
+{
+    (void)net_addr;
+    return tt_RpcServerUseProtseqExW(protseq, max_calls, sd, policy);
+}
+static WINAPI LONG tt_I_RpcServerUseProtseqEp2A(char *net_addr, char *protseq, unsigned int max_calls, char *ep, void *sd, void *policy)
+{
+    (void)net_addr;
+    return tt_RpcServerUseProtseqEpExA(protseq, max_calls, ep, sd, policy);
+}
+static WINAPI LONG tt_I_RpcServerUseProtseqEp2W(WCHAR *net_addr, WCHAR *protseq, unsigned int max_calls, WCHAR *ep, void *sd, void *policy)
+{
+    (void)net_addr;
+    return tt_RpcServerUseProtseqEpExW(protseq, max_calls, ep, sd, policy);
+}
+static WINAPI void *tt_I_RpcTransConnectionAllocatePacket(void *conn, unsigned int sz) { (void)conn; return tt_I_RpcAllocate(sz); }
+static WINAPI void tt_I_RpcTransConnectionFreePacket(void *conn, void *pkt) { (void)conn; tt_I_RpcFree(pkt); }
+static WINAPI LONG tt_I_RpcTransConnectionReallocPacket(void *conn, void **pkt, unsigned int old_sz, unsigned int new_sz)
+{
+    (void)conn;
+    if (!pkt || !tt_mem_writable(pkt, sizeof(void *))) return RPC_S_INVALID_ARG;
+    void *nb = tt_I_RpcAllocate(new_sz);
+    if (!nb) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    if (*pkt) {
+        unsigned int cp = old_sz < new_sz ? old_sz : new_sz;
+        if (cp) memcpy(nb, *pkt, cp);
+        tt_I_RpcFree(*pkt);
+    }
+    *pkt = nb;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcTransDatagramAllocate(void *ep, void **buf, unsigned int *len, void **addr)
+{
+    (void)ep;
+    if (!buf || !len || !tt_mem_writable(buf, sizeof(void *)) || !tt_mem_writable(len, sizeof(unsigned int))) return RPC_S_INVALID_ARG;
+    unsigned int sz = *len ? *len : 1024;
+    *buf = tt_I_RpcAllocate(sz);
+    if (addr && tt_mem_writable(addr, sizeof(void *))) *addr = nullptr;
+    return *buf ? RPC_S_OK_LOCAL : (LONG)RPC_S_OUT_OF_MEMORY_;
+}
+static WINAPI LONG tt_I_RpcTransDatagramAllocate2(void *ep, void **buf, unsigned int *len, void **addr)
+{
+    return tt_I_RpcTransDatagramAllocate(ep, buf, len, addr);
+}
+static WINAPI LONG tt_I_RpcTransDatagramFree(void *ep, void *buf) { (void)ep; tt_I_RpcFree(buf); return RPC_S_OK_LOCAL; }
+static WINAPI HANDLE tt_I_RpcTransGetThreadEvent(void)
+{
+    if (!t_trans_event) {
+        auto fn = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW");
+        if (fn) t_trans_event = fn(nullptr, TRUE, FALSE, nullptr);
+    }
+    return t_trans_event;
+}
+static WINAPI LONG tt_I_RpcTransIoCancelled(void *conn, DWORD *nbytes)
+{
+    (void)conn;
+    if (nbytes && tt_mem_writable(nbytes, sizeof(DWORD))) *nbytes = 0;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI void *tt_I_RpcTransServerNewConnection(void *addr, unsigned int flags, LONG *st)
+{
+    (void)addr; (void)flags;
+    if (st && tt_mem_writable(st, sizeof(LONG))) *st = RPC_S_CANNOT_SUPPORT;
+    return nullptr;
+}
+static WINAPI LONG tt_I_RpcTurnOnEEInfoPropagation(void)
+{
+    tt::ScopedLock l(g_rpc_ext_lock);
+    g_ee_propagation = true;
+    return RPC_S_OK_LOCAL;
+}
+
 TT_EXPORTS("rpcrt4", rpcrt4_ext,
     TT_X(DceErrorInqTextA), TT_X(DceErrorInqTextW),
     TT_X(RpcAsyncInitializeHandle), TT_X(RpcAsyncGetCallStatus), TT_X(RpcAsyncCompleteCall), TT_X(RpcAsyncAbortCall), TT_X(RpcAsyncCancelCall),
@@ -987,4 +1936,91 @@ TT_EXPORTS("rpcrt4", rpcrt4_ext,
     TT_X(I_RpcMapWin32Status), TT_X(I_RpcNegotiateTransferSyntax),
     TT_X(I_RpcSend), TT_X(I_RpcReceive), TT_X(I_RpcSendReceive),
     TT_X(I_RpcServerStartListening), TT_X(I_RpcServerStopListening),
-    TT_X(I_RpcWindowProc), TT_X(I_UuidCreate))
+    TT_X(I_RpcWindowProc), TT_X(I_UuidCreate),
+    TT_X(GlobalMutexClearExternal), TT_X(GlobalMutexRequestExternal),
+    TT_X(I_RpcBCacheAllocate), TT_X(I_RpcBCacheFree),
+    TT_X(I_RpcBindingCopy), TT_X(I_RpcBindingInqConnId),
+    TT_X(I_RpcBindingInqDynamicEndPoint), TT_X(I_RpcBindingInqDynamicEndPointA), TT_X(I_RpcBindingInqDynamicEndPointW),
+    TT_X(I_RpcBindingInqSecurityContext), TT_X(I_RpcBindingInqWireIdForSnego),
+    TT_X(I_RpcBindingIsClientLocal), TT_X(I_RpcBindingToStaticStringBindingW),
+    TT_X(I_RpcClearMutex), TT_X(I_RpcConnectionInqSockBuffSize), TT_X(I_RpcConnectionSetSockBuffSize),
+    TT_X(I_RpcDeleteMutex), TT_X(I_RpcEnableWmiTrace), TT_X(I_RpcFreePipeBuffer),
+    TT_X(I_RpcGetBufferWithObject), TT_X(I_RpcGetExtendedError), TT_X(I_RpcIfInqTransferSyntaxes),
+    TT_X(I_RpcLogEvent), TT_X(I_RpcNsBindingSetEntryName), TT_X(I_RpcNsBindingSetEntryNameA),
+    TT_X(I_RpcNsBindingSetEntryNameW), TT_X(I_RpcNsInterfaceExported), TT_X(I_RpcNsInterfaceUnexported),
+    TT_X(I_RpcParseSecurity), TT_X(I_RpcPauseExecution), TT_X(I_RpcProxyNewConnection),
+    TT_X(I_RpcReallocPipeBuffer), TT_X(I_RpcRequestMutex),
+    TT_X(I_RpcServerAllocateIpPort), TT_X(I_RpcServerInqAddressChangeFn), TT_X(I_RpcServerInqLocalConnAddress),
+    TT_X(I_RpcServerInqTransportType), TT_X(I_RpcServerRegisterForwardFunction), TT_X(I_RpcServerSetAddressChangeFn),
+    TT_X(I_RpcServerUseProtseq2A), TT_X(I_RpcServerUseProtseq2W),
+    TT_X(I_RpcServerUseProtseqEp2A), TT_X(I_RpcServerUseProtseqEp2W),
+    TT_X(I_RpcSetAsyncHandle), TT_X(I_RpcSsDontSerializeContext), TT_X(I_RpcSystemFunction001),
+    TT_X(I_RpcTransConnectionAllocatePacket), TT_X(I_RpcTransConnectionFreePacket), TT_X(I_RpcTransConnectionReallocPacket),
+    TT_X(I_RpcTransDatagramAllocate), TT_X(I_RpcTransDatagramAllocate2), TT_X(I_RpcTransDatagramFree),
+    TT_X(I_RpcTransGetThreadEvent), TT_X(I_RpcTransIoCancelled), TT_X(I_RpcTransServerNewConnection),
+    TT_X(I_RpcTurnOnEEInfoPropagation),
+    TT_X(MIDL_wchar_strcpy), TT_X(MIDL_wchar_strlen), TT_X(MesInqProcEncodingId), TT_X(NDRcopy),
+    TT_X(NdrClientInitialize), TT_X(NdrDcomAsyncClientCall), TT_X(NdrDcomAsyncStubCall),
+    TT_X(NdrGetDcomProtocolVersion), TT_X(NdrGetPartialBuffer), TT_X(NdrGetPipeBuffer),
+    TT_X(NdrGetSimpleTypeBufferAlignment), TT_X(NdrGetSimpleTypeBufferSize),
+    TT_X(NdrGetSimpleTypeMemorySize), TT_X(NdrGetTypeFlags),
+    TT_X(NdrHardStructBufferSize), TT_X(NdrHardStructFree), TT_X(NdrHardStructMarshall),
+    TT_X(NdrHardStructMemorySize), TT_X(NdrHardStructUnmarshall),
+    TT_X(NdrIsAppDoneWithPipes), TT_X(NdrMarkNextActivePipe),
+    TT_X(NdrMesProcEncodeDecode2), TT_X(NdrMesSimpleTypeAlignSize), TT_X(NdrMesSimpleTypeDecode),
+    TT_X(NdrMesSimpleTypeEncode), TT_X(NdrMesTypeAlignSize), TT_X(NdrMesTypeAlignSize2),
+    TT_X(NdrMesTypeDecode), TT_X(NdrMesTypeEncode),
+    TT_X(NdrNsGetBuffer), TT_X(NdrNsSendReceive), TT_X(NdrOutInit),
+    TT_X(NdrPartialIgnoreClientBufferSize), TT_X(NdrPartialIgnoreClientMarshall),
+    TT_X(NdrPartialIgnoreServerInitialize), TT_X(NdrPartialIgnoreServerUnmarshall),
+    TT_X(NdrPipePull), TT_X(NdrPipePush), TT_X(NdrPipeSendReceive), TT_X(NdrPipesDone), TT_X(NdrPipesInitialize),
+    TT_X(NdrRpcSmClientAllocate), TT_X(NdrRpcSmClientFree), TT_X(NdrRpcSmSetClientToOsf),
+    TT_X(NdrRpcSsDefaultAllocate), TT_X(NdrRpcSsDefaultFree), TT_X(NdrRpcSsDisableAllocate), TT_X(NdrRpcSsEnableAllocate),
+    TT_X(NdrServerInitialize), TT_X(NdrServerInitializeMarshall), TT_X(NdrServerInitializePartial),
+    TT_X(NdrServerInitializeUnmarshall), TT_X(NdrServerMarshall), TT_X(NdrServerUnmarshall),
+    TT_X(NdrStubInitializeMarshall),
+    { "NdrTypeFlags", (void *)g_ndr_tables.flags },
+    TT_X(NdrTypeFree), TT_X(NdrTypeMarshall), TT_X(NdrTypeSize), TT_X(NdrTypeUnmarshall),
+    TT_X(NdrUnmarshallBasetypeInline), TT_X(NdrUserMarshalSimpleTypeConvert),
+    TT_X(NdrpCreateProxy), TT_X(NdrpCreateStub), TT_X(NdrpGetProcFormatString), TT_X(NdrpGetTypeFormatString),
+    TT_X(NdrpGetTypeGenCookie), TT_X(NdrpMemoryIncrement), TT_X(NdrpReleaseTypeFormatString),
+    TT_X(NdrpReleaseTypeGenCookie), TT_X(NdrpSetRpcSsDefaults), TT_X(NdrpVarVtOfTypeDesc),
+    TT_X(RpcAsyncRegisterInfo), TT_X(RpcBindingInqOption),
+    TT_X(RpcCertGeneratePrincipalNameA), TT_X(RpcCertGeneratePrincipalNameW),
+    TT_X(RpcErrorAddRecord), TT_X(RpcErrorClearInformation), TT_X(RpcErrorNumberOfRecords), TT_X(RpcErrorResetEnumeration),
+    TT_X(RpcFreeAuthorizationContext), TT_X(RpcIfIdVectorFree),
+    TT_X(RpcMgmtEpEltInqDone), TT_X(RpcMgmtEpEltInqNextA), TT_X(RpcMgmtEpEltInqNextW),
+    TT_X(RpcMgmtEpUnregister), TT_X(RpcMgmtInqComTimeout), TT_X(RpcMgmtInqDefaultProtectLevel),
+    TT_X(RpcMgmtInqServerPrincNameA), TT_X(RpcMgmtInqServerPrincNameW),
+    TT_X(RpcNsBindingInqEntryNameA), TT_X(RpcNsBindingInqEntryNameW),
+    TT_X(RpcObjectInqType), TT_X(RpcObjectSetInqFn), TT_X(RpcRegisterAsyncInfo),
+    TT_X(RpcServerInqCallAttributesA), TT_X(RpcServerInqCallAttributesW),
+    TT_X(RpcServerInqIf), TT_X(RpcServerTestCancel),
+    TT_X(RpcServerUseAllProtseqs), TT_X(RpcServerUseAllProtseqsEx),
+    TT_X(RpcServerUseAllProtseqsIf), TT_X(RpcServerUseAllProtseqsIfEx),
+    TT_X(RpcServerUseProtseqExA), TT_X(RpcServerUseProtseqExW),
+    TT_X(RpcServerUseProtseqIfA), TT_X(RpcServerUseProtseqIfExA),
+    TT_X(RpcServerUseProtseqIfExW), TT_X(RpcServerUseProtseqIfW),
+    TT_X(RpcServerYield),
+    TT_X(RpcSmAllocate), TT_X(RpcSmClientFree), TT_X(RpcSmDisableAllocate), TT_X(RpcSmEnableAllocate),
+    TT_X(RpcSmFree), TT_X(RpcSmGetThreadHandle), TT_X(RpcSmSetClientAllocFree),
+    TT_X(RpcSmSetThreadHandle), TT_X(RpcSmSwapClientAllocFree),
+    TT_X(RpcSsAllocate), TT_X(RpcSsContextLockExclusive), TT_X(RpcSsContextLockShared),
+    TT_X(RpcSsDisableAllocate), TT_X(RpcSsEnableAllocate), TT_X(RpcSsFree),
+    TT_X(RpcSsGetContextBinding), TT_X(RpcSsGetThreadHandle),
+    TT_X(RpcSsSetClientAllocFree), TT_X(RpcSsSetThreadHandle), TT_X(RpcSsSwapClientAllocFree),
+    TT_X(RpcTestCancel), TT_X(RpcUserFree),
+    { "SimpleTypeAlignment", (void *)g_ndr_tables.align },
+    { "SimpleTypeBufferSize", (void *)g_ndr_tables.bsz },
+    { "SimpleTypeMemorySize", (void *)g_ndr_tables.msz },
+    TT_X(char_array_from_ndr), TT_X(char_from_ndr),
+    TT_X(data_from_ndr), TT_X(data_into_ndr), TT_X(data_size_ndr),
+    TT_X(double_array_from_ndr), TT_X(double_from_ndr), TT_X(enum_from_ndr),
+    TT_X(float_array_from_ndr), TT_X(float_from_ndr),
+    TT_X(long_array_from_ndr), TT_X(long_from_ndr), TT_X(long_from_ndr_temp),
+    { "pfnFreeRoutines", (void *)g_ndr_tables.free_fns },
+    { "pfnMarshallRoutines", (void *)g_ndr_tables.marshall },
+    { "pfnSizeRoutines", (void *)g_ndr_tables.size },
+    { "pfnUnmarshallRoutines", (void *)g_ndr_tables.unmarshall },
+    TT_X(short_array_from_ndr), TT_X(short_from_ndr), TT_X(short_from_ndr_temp),
+    TT_X(tree_into_ndr), TT_X(tree_peek_ndr), TT_X(tree_size_ndr))

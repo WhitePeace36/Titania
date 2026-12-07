@@ -1352,19 +1352,42 @@ static WINAPI BOOL tt_ImmGenerateMessage(void *himc)
     return c ? TRUE : FALSE;
 }
 
+namespace {
+struct hotkey_rec { UINT mod; UINT vk; void *hkl; };
+std::unordered_map<DWORD, hotkey_rec> g_hotkeys;
+DWORD g_ctf_compat_flags = 0;
+thread_local BOOL g_ctf_cicero_started = FALSE;
+thread_local int g_ctf_coinit_skip = 0;
+std::unordered_map<HWND, BOOL> g_winnls_enabled;
+} /* anonymous namespace */
+
 static WINAPI BOOL tt_ImmGetHotKey(DWORD dwHotKeyID, UINT *lpuModifiers, UINT *lpuVKey, void **lphKL)
 {
     UINT mod = 0, vk = 0;
-    switch (dwHotKeyID) {
-    case 0x10 /* IME_CHOTKEY_IME_NONIME_TOGGLE */:
-    case 0x70 /* IME_THOTKEY_IME_NONIME_TOGGLE */: mod = 0x0002 /* MOD_CONTROL */; vk = 0x20 /* VK_SPACE */; break;
-    case 0x30 /* IME_JHOTKEY_CLOSE_OPEN */:        mod = 0; vk = 0x19 /* VK_KANJI */; break;
-    case 0x50 /* IME_KHOTKEY_ENGLISH */:           mod = 0; vk = 0x15 /* VK_HANGUL */; break;
-    default: return FALSE;
+    void *hkl = nullptr;
+    bool found = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        auto it = g_hotkeys.find(dwHotKeyID);
+        if (it != g_hotkeys.end()) {
+            mod = it->second.mod;
+            vk = it->second.vk;
+            hkl = it->second.hkl;
+            found = true;
+        }
+    }
+    if (!found) {
+        switch (dwHotKeyID) {
+        case 0x10 /* IME_CHOTKEY_IME_NONIME_TOGGLE */:
+        case 0x70 /* IME_THOTKEY_IME_NONIME_TOGGLE */: mod = 0x0002 /* MOD_CONTROL */; vk = 0x20 /* VK_SPACE */; break;
+        case 0x30 /* IME_JHOTKEY_CLOSE_OPEN */:        mod = 0; vk = 0x19 /* VK_KANJI */; break;
+        case 0x50 /* IME_KHOTKEY_ENGLISH */:           mod = 0; vk = 0x15 /* VK_HANGUL */; break;
+        default: return FALSE;
+        }
     }
     if (lpuModifiers && tt_mem_writable(lpuModifiers, sizeof(UINT))) *lpuModifiers = mod;
     if (lpuVKey && tt_mem_writable(lpuVKey, sizeof(UINT))) *lpuVKey = vk;
-    if (lphKL && tt_mem_writable(lphKL, sizeof(void *))) *lphKL = nullptr;
+    if (lphKL && tt_mem_writable(lphKL, sizeof(void *))) *lphKL = hkl;
     return TRUE;
 }
 
@@ -1400,6 +1423,189 @@ static WINAPI BOOL tt_TitaniaInjectIme(const WCHAR *preedit, int cbegin, int cen
     return TRUE;
 }
 
+/* ---- Remaining IMM32 / CtfImm / WINNLS / HotKey exports (137/137 Wine .spec coverage) ---- */
+
+static WINAPI BOOL tt_ImmSetHotKey(DWORD dwHotKeyID, UINT uModifiers, UINT uVKey, void *hKL)
+{
+    if (dwHotKeyID == 0) return FALSE;
+    tt::ScopedLock l(imm_lock);
+    if (uModifiers == 0 && uVKey == 0) {
+        g_hotkeys.erase(dwHotKeyID);
+    } else {
+        g_hotkeys[dwHotKeyID] = { uModifiers, uVKey, hKL };
+    }
+    return TRUE;
+}
+
+static WINAPI UINT tt_GetKeyboardLayoutCP(WORD wLangID)
+{
+    WORD pri = (WORD)(wLangID & 0x03FFu);
+    switch (pri) {
+    case 0x11: return 932;  /* Japanese */
+    case 0x12: return 949;  /* Korean */
+    case 0x04: return (wLangID == 0x0804 || wLangID == 0x1004) ? 936 : 950; /* Chinese */
+    case 0x19: case 0x22: case 0x02: return 1251; /* Cyrillic */
+    case 0x08: return 1253; /* Greek */
+    case 0x1F: return 1254; /* Turkish */
+    case 0x0D: return 1255; /* Hebrew */
+    case 0x01: return 1256; /* Arabic */
+    case 0x1E: return 874;  /* Thai */
+    case 0x2A: return 1258; /* Vietnamese */
+    case 0x15: case 0x05: case 0x0E: case 0x1B: case 0x18: return 1250; /* Central European */
+    default:   return 1252; /* Western European / US */
+    }
+}
+
+static WINAPI BOOL tt_ImmWINNLSEnableIME(HWND hWnd, BOOL bEnable)
+{
+    tt::ScopedLock l(imm_lock);
+    BOOL prev = TRUE;
+    auto it = g_winnls_enabled.find(hWnd);
+    if (it != g_winnls_enabled.end()) prev = it->second;
+    g_winnls_enabled[hWnd] = bEnable ? TRUE : FALSE;
+    return prev;
+}
+
+static WINAPI BOOL tt_ImmWINNLSGetEnableStatus(HWND hWnd)
+{
+    tt::ScopedLock l(imm_lock);
+    auto it = g_winnls_enabled.find(hWnd);
+    return (it != g_winnls_enabled.end()) ? it->second : TRUE;
+}
+
+static WINAPI UINT tt_ImmWINNLSGetIMEHotkey(HWND hWnd)
+{
+    (void)hWnd;
+    return 0;
+}
+
+static WINAPI BOOL tt_ImmIMPGetIMEA(HWND hWnd, void *lpIme)
+{
+    (void)hWnd;
+    if (!lpIme || !tt_mem_writable(lpIme, sizeof(DWORD))) return FALSE;
+    return FALSE;
+}
+static WINAPI BOOL tt_ImmIMPGetIMEW(HWND hWnd, void *lpIme) { return tt_ImmIMPGetIMEA(hWnd, lpIme); }
+static WINAPI BOOL tt_ImmIMPQueryIMEA(void *lpIme)
+{
+    if (!lpIme || !tt_mem_writable(lpIme, sizeof(DWORD))) return FALSE;
+    return FALSE;
+}
+static WINAPI BOOL tt_ImmIMPQueryIMEW(void *lpIme) { return tt_ImmIMPQueryIMEA(lpIme); }
+static WINAPI BOOL tt_ImmIMPSetIMEA(HWND hWnd, void *lpIme)
+{
+    (void)hWnd;
+    if (!lpIme || !tt_mem_readable(lpIme, sizeof(DWORD))) return FALSE;
+    return FALSE;
+}
+static WINAPI BOOL tt_ImmIMPSetIMEW(HWND hWnd, void *lpIme) { return tt_ImmIMPSetIMEA(hWnd, lpIme); }
+
+static WINAPI LRESULT tt_ImmSendIMEMessageExA(HWND hWnd, LPARAM lParam)
+{
+    (void)hWnd; (void)lParam;
+    return 0;
+}
+static WINAPI LRESULT tt_ImmSendIMEMessageExW(HWND hWnd, LPARAM lParam)
+{
+    (void)hWnd; (void)lParam;
+    return 0;
+}
+static WINAPI LRESULT tt_ImmSendMessageToActiveDefImeWndW(UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)msg; (void)wp; (void)lp;
+    return 0;
+}
+static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const void *pvSearchKey)
+{
+    (void)searchType; (void)pvSearchKey;
+    if (!pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(DWORD))) return FALSE;
+    return FALSE;
+}
+static WINAPI BOOL tt_ImmLoadLayout(void *hkl, void *pImeInfoEx)
+{
+    (void)hkl;
+    if (!pImeInfoEx || !tt_mem_writable(pImeInfoEx, sizeof(DWORD))) return FALSE;
+    return FALSE;
+}
+static WINAPI void *tt_ImmLockClientImc(void *himc) { return tt_ImmLockIMC(himc); }
+static WINAPI void tt_ImmUnlockClientImc(void *pClientImc) { tt_ImmUnlockIMC(pClientImc); }
+static WINAPI void *tt_ImmLockImeDpi(void *hkl) { (void)hkl; return nullptr; }
+static WINAPI void tt_ImmUnlockImeDpi(void *pImeDpi) { (void)pImeDpi; }
+static WINAPI BOOL tt_ImmPenAuxInput(HWND hWnd, void *pData) { (void)hWnd; (void)pData; return FALSE; }
+static WINAPI DWORD tt_ImmPutImeMenuItemsIntoMappedFile(void *himc) { (void)himc; return 0; }
+static WINAPI BOOL tt_ImmRegisterClient(void *pSharedInfo, HINSTANCE hDll)
+{
+    (void)pSharedInfo; (void)hDll;
+    return TRUE;
+}
+static WINAPI BOOL tt_ImmSetActiveContextConsoleIME(HWND hWnd, BOOL fFlag)
+{
+    (void)hWnd; (void)fFlag;
+    return TRUE;
+}
+static WINAPI LRESULT tt_ImmSystemHandler(void *himc, WPARAM wParam, LPARAM lParam)
+{
+    (void)himc; (void)wParam; (void)lParam;
+    return 0;
+}
+
+static WINAPI LRESULT tt___wine_ime_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, BOOL unicode)
+{
+    auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", unicode ? "DefWindowProcW" : "DefWindowProcA");
+    return defw ? defw(hwnd, msg, wp, lp) : 0;
+}
+
+/* ---- CtfImm* exports ---- */
+static WINAPI BOOL tt_CtfImmAppCompatEnableIMEonProtectedCode(void) { return TRUE; }
+static WINAPI void tt_CtfImmCoUninitialize(void) {}
+static WINAPI LRESULT tt_CtfImmDispatchDefImeMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto defw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW");
+    return defw ? defw(hwnd, msg, wp, lp) : 0;
+}
+static WINAPI void tt_CtfImmEnterCoInitCountSkipMode(void) { g_ctf_coinit_skip++; }
+static WINAPI void tt_CtfImmLeaveCoInitCountSkipMode(void) { if (g_ctf_coinit_skip > 0) g_ctf_coinit_skip--; }
+static WINAPI BOOL tt_CtfImmGenerateMessage(void *himc, BOOL fAnsi)
+{
+    (void)fAnsi;
+    return tt_ImmGenerateMessage(himc);
+}
+static WINAPI void *tt_CtfImmGetCompatibleKeyboardLayout(void *hkl) { return hkl; }
+static WINAPI LONG tt_CtfImmGetGuidAtom(void *himc, BYTE bAttr, DWORD *pGuidAtom)
+{
+    (void)himc; (void)bAttr;
+    if (!pGuidAtom || !tt_mem_writable(pGuidAtom, sizeof(DWORD))) return (LONG)0x80070057u;
+    *pGuidAtom = 0;
+    return 0;
+}
+static WINAPI UINT tt_CtfImmGetIMEFileName(void *hkl, WCHAR *buf)
+{
+    if (!buf || !tt_mem_writable(buf, sizeof(WCHAR))) return 0;
+    return tt_ImmGetIMEFileNameW(hkl, buf, 260);
+}
+static WINAPI DWORD tt_CtfImmGetTMAEFlags(void) { return 0; }
+static WINAPI BOOL tt_CtfImmIsCiceroStartedInThread(void) { return g_ctf_cicero_started; }
+static WINAPI BOOL tt_CtfImmIsGuidMapEnable(void *himc) { (void)himc; return FALSE; }
+static WINAPI BOOL tt_CtfImmIsTextFrameServiceDisabled(void) { return FALSE; }
+static WINAPI LONG tt_CtfImmLastEnabledWndDestroy(LPARAM lParam) { (void)lParam; return 0; }
+static WINAPI LONG tt_CtfImmNotify(void *himc, DWORD dw1, DWORD dw2) { (void)himc; (void)dw1; (void)dw2; return 0; }
+static WINAPI void tt_CtfImmSetAppCompatFlags(DWORD flags)
+{
+    tt::ScopedLock l(imm_lock);
+    g_ctf_compat_flags = flags;
+}
+static WINAPI void tt_CtfImmSetCiceroStartInThread(BOOL fStart) { g_ctf_cicero_started = fStart ? TRUE : FALSE; }
+static WINAPI LONG tt_CtfImmSetDefaultRemoteKeyboardLayout(void *hkl, DWORD flags)
+{
+    (void)hkl; (void)flags;
+    return 0;
+}
+static WINAPI LONG tt_CtfImmTIMActivate(void *hkl, DWORD flags)
+{
+    (void)hkl; (void)flags;
+    return 0;
+}
+
 TT_EXPORTS("imm32", imm32_core,
     TT_X(ImmGetContext), TT_X(ImmReleaseContext), TT_X(ImmCreateContext), TT_X(ImmDestroyContext), TT_X(ImmAssociateContext),
     TT_X(ImmAssociateContextEx), TT_X(ImmDisableIME), TT_X(ImmDisableIme), TT_X(ImmDisableLegacyIME), TT_X(ImmDisableTextFrameService),
@@ -1424,6 +1630,26 @@ TT_EXPORTS("imm32", imm32_core,
     TT_X(ImmRegisterWordA), TT_X(ImmRegisterWordW), TT_X(ImmUnregisterWordA), TT_X(ImmUnregisterWordW),
     TT_X(ImmRequestMessageA), TT_X(ImmRequestMessageW), TT_X(ImmSimulateHotKey),
     TT_X(CtfImmHideToolbarWnd), TT_X(CtfImmIsCiceroEnabled), TT_X(CtfImmRestoreToolbarWnd),
+    TT_X(CtfImmAppCompatEnableIMEonProtectedCode), TT_X(CtfImmCoUninitialize),
+    TT_X(CtfImmDispatchDefImeMessage), TT_X(CtfImmEnterCoInitCountSkipMode),
+    TT_X(CtfImmGenerateMessage), TT_X(CtfImmGetCompatibleKeyboardLayout),
+    TT_X(CtfImmGetGuidAtom), TT_X(CtfImmGetIMEFileName), TT_X(CtfImmGetTMAEFlags),
+    TT_X(CtfImmIsCiceroStartedInThread), TT_X(CtfImmIsGuidMapEnable),
+    TT_X(CtfImmIsTextFrameServiceDisabled), TT_X(CtfImmLastEnabledWndDestroy),
+    TT_X(CtfImmLeaveCoInitCountSkipMode), TT_X(CtfImmNotify),
+    TT_X(CtfImmSetAppCompatFlags), TT_X(CtfImmSetCiceroStartInThread),
+    TT_X(CtfImmSetDefaultRemoteKeyboardLayout), TT_X(CtfImmTIMActivate),
+    TT_X(GetKeyboardLayoutCP),
+    TT_X(ImmGetImeInfoEx), TT_X(ImmIMPGetIMEA), TT_X(ImmIMPGetIMEW),
+    TT_X(ImmIMPQueryIMEA), TT_X(ImmIMPQueryIMEW), TT_X(ImmIMPSetIMEA), TT_X(ImmIMPSetIMEW),
+    TT_X(ImmLoadLayout), TT_X(ImmLockClientImc), TT_X(ImmLockImeDpi),
+    TT_X(ImmPenAuxInput), TT_X(ImmPutImeMenuItemsIntoMappedFile), TT_X(ImmRegisterClient),
+    TT_X(ImmSendIMEMessageExA), TT_X(ImmSendIMEMessageExW),
+    TT_X(ImmSendMessageToActiveDefImeWndW), TT_X(ImmSetActiveContextConsoleIME),
+    TT_X(ImmSetHotKey), TT_X(ImmSystemHandler),
+    TT_X(ImmUnlockClientImc), TT_X(ImmUnlockImeDpi),
+    TT_X(ImmWINNLSEnableIME), TT_X(ImmWINNLSGetEnableStatus), TT_X(ImmWINNLSGetIMEHotkey),
+    TT_X(__wine_ime_wnd_proc),
     TT_X(ImmActivateLayout), TT_X(ImmFreeLayout), TT_X(ImmLoadIME),
     TT_X(ImmCreateIMCC), TT_X(ImmDestroyIMCC), TT_X(ImmLockIMCC), TT_X(ImmUnlockIMCC),
     TT_X(ImmGetIMCCLockCount), TT_X(ImmGetIMCCSize), TT_X(ImmReSizeIMCC),

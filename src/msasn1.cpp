@@ -3883,6 +3883,914 @@ static WINAPI void tt_ASN1characterstring_free(ASN1characterstring_t *val)
     else if (val->data_value.o == 1) tt_ASN1octetstring_free(&val->data_value.u.encoded);
 }
 
+/* ================================================================== PER (ITU-T X.691) Codec (127 exports) */
+
+namespace {
+
+inline bool per_is_aligned(ASN1encodingrule_e rule) { return (rule & ASN1_PER_RULE_UNALIGNED_) == 0; }
+
+bool per_enc_put_bit(ASN1encoding_t enc, ASN1uint32_t bit)
+{
+    if (!valid_enc(enc)) return false;
+    if (enc->bit == 0) {
+        if (!enc_ensure(enc, 1)) return false;
+        *enc->pos = (ASN1octet_t)((bit & 1u) << 7);
+        enc->bit = 1;
+        enc->len = (ASN1uint32_t)((enc->pos - enc->buf) + 1u);
+        return true;
+    }
+    if (!enc->buf || !enc->pos || enc->pos < enc->buf || (size_t)(enc->pos - enc->buf) >= enc->size) {
+        enc->err = ASN1_ERR_CORRUPT_;
+        return false;
+    }
+    if (bit & 1u) *enc->pos |= (ASN1octet_t)(1u << (7u - enc->bit));
+    enc->bit++;
+    if (enc->bit >= 8u) {
+        enc->bit = 0;
+        enc->pos++;
+        enc->len = (ASN1uint32_t)(enc->pos - enc->buf);
+    } else {
+        enc->len = (ASN1uint32_t)((enc->pos - enc->buf) + 1u);
+    }
+    return true;
+}
+
+bool per_enc_put_bits(ASN1encoding_t enc, ASN1uint32_t nbits, ASN1uint32_t val)
+{
+    if (!valid_enc(enc)) return false;
+    if (nbits > 32u) { enc->err = ASN1_ERR_BADARGS_; return false; }
+    for (ASN1uint32_t i = nbits; i > 0; i--) {
+        if (!per_enc_put_bit(enc, (val >> (i - 1u)) & 1u)) return false;
+    }
+    return true;
+}
+
+bool per_enc_align_impl(ASN1encoding_t enc)
+{
+    if (!valid_enc(enc)) return false;
+    if (enc->bit != 0) {
+        enc->bit = 0;
+        enc->pos++;
+        enc->len = (ASN1uint32_t)(enc->pos - enc->buf);
+    }
+    return true;
+}
+
+bool per_enc_put_octets(ASN1encoding_t enc, const ASN1octet_t *src, ASN1uint32_t nbytes)
+{
+    if (!valid_enc(enc)) return false;
+    if (!nbytes) return true;
+    if (!src || !tt_mem_readable(src, nbytes)) { enc->err = ASN1_ERR_BADARGS_; return false; }
+    if (enc->bit == 0) return enc_put_bytes(enc, src, nbytes);
+    for (ASN1uint32_t i = 0; i < nbytes; i++) {
+        if (!per_enc_put_bits(enc, 8u, src[i])) return false;
+    }
+    return true;
+}
+
+bool per_enc_length(ASN1encoding_t enc, ASN1uint32_t len)
+{
+    if (per_is_aligned(enc->eRule) && !per_enc_align_impl(enc)) return false;
+    if (len < 128u) return per_enc_put_bits(enc, 8u, len);
+    if (len < 16384u) return per_enc_put_bits(enc, 16u, 0x8000u | len);
+    if (!per_enc_put_bits(enc, 8u, 0xC1u)) return false;
+    return per_enc_put_bits(enc, 32u, len);
+}
+
+bool per_dec_get_bit(ASN1decoding_t dec, ASN1uint32_t *out)
+{
+    if (!valid_dec(dec) || !out) return false;
+    size_t rem = 0;
+    if (!dec_remaining(dec, &rem) || rem == 0) { dec->err = ASN1_ERR_EOD_; return false; }
+    *out = (ASN1uint32_t)((*dec->pos >> (7u - dec->bit)) & 1u);
+    dec->bit++;
+    if (dec->bit >= 8u) {
+        dec->bit = 0;
+        dec->pos++;
+    }
+    dec->len = (ASN1uint32_t)(dec->pos - dec->buf);
+    return true;
+}
+
+bool per_dec_get_bits(ASN1decoding_t dec, ASN1uint32_t nbits, ASN1uint32_t *out)
+{
+    if (!valid_dec(dec) || !out) return false;
+    if (nbits > 32u) { dec->err = ASN1_ERR_BADARGS_; return false; }
+    ASN1uint32_t v = 0;
+    for (ASN1uint32_t i = 0; i < nbits; i++) {
+        ASN1uint32_t b = 0;
+        if (!per_dec_get_bit(dec, &b)) return false;
+        v = (v << 1) | b;
+    }
+    *out = v;
+    return true;
+}
+
+bool per_dec_align_impl(ASN1decoding_t dec)
+{
+    if (!valid_dec(dec)) return false;
+    if (dec->bit != 0) {
+        size_t rem = 0;
+        if (!dec_remaining(dec, &rem) || rem == 0) { dec->err = ASN1_ERR_EOD_; return false; }
+        dec->bit = 0;
+        dec->pos++;
+        dec->len = (ASN1uint32_t)(dec->pos - dec->buf);
+    }
+    return true;
+}
+
+bool per_dec_get_octets(ASN1decoding_t dec, ASN1octet_t *dst, ASN1uint32_t nbytes)
+{
+    if (!valid_dec(dec)) return false;
+    if (!nbytes) return true;
+    if (!dst) { dec->err = ASN1_ERR_BADARGS_; return false; }
+    if (dec->bit == 0) {
+        size_t rem = 0;
+        if (!dec_remaining(dec, &rem) || rem < nbytes) { dec->err = ASN1_ERR_EOD_; return false; }
+        memcpy(dst, dec->pos, nbytes);
+        dec->pos += nbytes;
+        dec->len = (ASN1uint32_t)(dec->pos - dec->buf);
+        return true;
+    }
+    for (ASN1uint32_t i = 0; i < nbytes; i++) {
+        ASN1uint32_t v = 0;
+        if (!per_dec_get_bits(dec, 8u, &v)) return false;
+        dst[i] = (ASN1octet_t)v;
+    }
+    return true;
+}
+
+bool per_dec_length(ASN1decoding_t dec, ASN1uint32_t *out)
+{
+    if (!valid_dec(dec) || !out) return false;
+    if (per_is_aligned(dec->eRule) && !per_dec_align_impl(dec)) return false;
+    ASN1uint32_t b0 = 0;
+    if (!per_dec_get_bits(dec, 8u, &b0)) return false;
+    if ((b0 & 0x80u) == 0) { *out = b0; return true; }
+    if ((b0 & 0xC0u) == 0x80u) {
+        ASN1uint32_t b1 = 0;
+        if (!per_dec_get_bits(dec, 8u, &b1)) return false;
+        *out = ((b0 & 0x3Fu) << 8) | b1;
+        return true;
+    }
+    ASN1uint32_t ext = 0;
+    if (!per_dec_get_bits(dec, 32u, &ext)) return false;
+    *out = ext;
+    return true;
+}
+
+} /* anonymous namespace */
+
+/* ---- PER Encoder Exports ---- */
+static WINAPI int tt_ASN1PEREncAlignment(ASN1encoding_t enc)
+{
+    return per_enc_align_impl(enc) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncFlush(ASN1encoding_t enc)
+{
+    return per_enc_align_impl(enc) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncBit(ASN1encoding_t enc, ASN1uint32_t bit)
+{
+    return per_enc_put_bit(enc, bit) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncBitVal(ASN1encoding_t enc, ASN1uint32_t nbits, ASN1uint32_t val)
+{
+    return per_enc_put_bits(enc, nbits, val) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncBits(ASN1encoding_t enc, ASN1uint32_t nbits, const ASN1octet_t *buf)
+{
+    if (!valid_enc(enc)) return 0;
+    if (!nbits) return 1;
+    ASN1uint32_t nbytes = (nbits + 7u) / 8u;
+    if (!buf || !tt_mem_readable(buf, nbytes)) { enc->err = ASN1_ERR_BADARGS_; return 0; }
+    for (ASN1uint32_t i = 0; i < nbits; i++) {
+        ASN1uint32_t b = (buf[i / 8u] >> (7u - (i & 7u))) & 1u;
+        if (!per_enc_put_bit(enc, b)) return 0;
+    }
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncBitIntx(ASN1encoding_t enc, ASN1uint32_t nbits, const ASN1intx_t *val)
+{
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1intx_t))) return 0;
+    ASN1uint32_t v = 0;
+    if (val->length && val->value && tt_mem_readable(val->value, val->length)) {
+        for (ASN1uint32_t i = 0; i < val->length && i < 4u; i++) v = (v << 8) | val->value[i];
+    }
+    return per_enc_put_bits(enc, nbits <= 32u ? nbits : 32u, v) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncBoolean(ASN1encoding_t enc, ASN1bool_t val)
+{
+    return per_enc_put_bit(enc, val ? 1u : 0u) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncZero(ASN1encoding_t enc, ASN1uint32_t nbits)
+{
+    if (!valid_enc(enc)) return 0;
+    for (ASN1uint32_t i = 0; i < nbits; i++) if (!per_enc_put_bit(enc, 0u)) return 0;
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncOctets(ASN1encoding_t enc, const ASN1octet_t *buf, ASN1uint32_t nbytes)
+{
+    return per_enc_put_octets(enc, buf, nbytes) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncRemoveZeroBits(ASN1uint32_t *nbits, const ASN1octet_t *val, ASN1uint32_t minbits)
+{
+    if (!nbits || !tt_mem_writable(nbits, sizeof(ASN1uint32_t))) return 0;
+    ASN1uint32_t n = *nbits;
+    if (val && n > minbits) {
+        ASN1uint32_t bytes = (n + 7u) / 8u;
+        if (tt_mem_readable(val, bytes)) {
+            while (n > minbits) {
+                ASN1uint32_t idx = n - 1u;
+                if ((val[idx / 8u] >> (7u - (idx & 7u))) & 1u) break;
+                n--;
+            }
+        }
+    }
+    *nbits = n;
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncExtensionBitClear(ASN1encoding_t enc) { return per_enc_put_bit(enc, 0u) ? 1 : 0; }
+static WINAPI int tt_ASN1PEREncExtensionBitSet(ASN1encoding_t enc) { return per_enc_put_bit(enc, 1u) ? 1 : 0; }
+static WINAPI int tt_ASN1PEREncCheckExtensions(ASN1uint32_t nbits, const ASN1octet_t *val)
+{
+    if (!val || !nbits) return 0;
+    ASN1uint32_t bytes = (nbits + 7u) / 8u;
+    if (!tt_mem_readable(val, bytes)) return 0;
+    for (ASN1uint32_t i = 0; i < nbits; i++) {
+        if ((val[i / 8u] >> (7u - (i & 7u))) & 1u) return 1;
+    }
+    return 0;
+}
+static WINAPI int tt_ASN1PEREncNormallySmall(ASN1encoding_t enc, ASN1uint32_t val)
+{
+    if (!valid_enc(enc)) return 0;
+    if (val < 64u) return per_enc_put_bits(enc, 7u, val) ? 1 : 0;
+    if (!per_enc_put_bit(enc, 1u)) return 0;
+    return per_enc_length(enc, val) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncNormallySmallBits(ASN1encoding_t enc, ASN1uint32_t nbits, const ASN1octet_t *val)
+{
+    if (!tt_ASN1PEREncNormallySmall(enc, nbits)) return 0;
+    return tt_ASN1PEREncBits(enc, nbits, val);
+}
+static WINAPI int tt_ASN1PEREncInteger(ASN1encoding_t enc, ASN1int32_t val)
+{
+    if (!valid_enc(enc)) return 0;
+    uint8_t b[4] = { (uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val };
+    if (!per_enc_length(enc, 4u)) return 0;
+    return per_enc_put_octets(enc, b, 4u) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncUnsignedInteger(ASN1encoding_t enc, ASN1uint32_t val)
+{
+    if (!valid_enc(enc)) return 0;
+    uint8_t b[4] = { (uint8_t)(val >> 24), (uint8_t)(val >> 16), (uint8_t)(val >> 8), (uint8_t)val };
+    if (!per_enc_length(enc, 4u)) return 0;
+    return per_enc_put_octets(enc, b, 4u) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncUnsignedShort(ASN1encoding_t enc, ASN1uint16_t val)
+{
+    if (!valid_enc(enc)) return 0;
+    uint8_t b[2] = { (uint8_t)(val >> 8), (uint8_t)val };
+    if (!per_enc_length(enc, 2u)) return 0;
+    return per_enc_put_octets(enc, b, 2u) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncDouble(ASN1encoding_t enc, double val)
+{
+    if (!valid_enc(enc)) return 0;
+    uint8_t b[8]; memcpy(b, &val, 8);
+    if (!per_enc_length(enc, 8u)) return 0;
+    return per_enc_put_octets(enc, b, 8u) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncFragmentedLength(ASN1encoding_t enc, ASN1uint32_t *out_len, ASN1uint32_t total_len)
+{
+    if (!valid_enc(enc)) return 0;
+    if (out_len && tt_mem_writable(out_len, sizeof(ASN1uint32_t))) *out_len = total_len;
+    return per_enc_length(enc, total_len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncFragmented(ASN1encoding_t enc, ASN1uint32_t nbits, const ASN1octet_t *val, ASN1uint32_t unit_bits)
+{
+    (void)unit_bits;
+    if (!per_enc_length(enc, nbits)) return 0;
+    return tt_ASN1PEREncBits(enc, nbits, val);
+}
+static WINAPI int tt_ASN1PEREncFragmentedIntx(ASN1encoding_t enc, const ASN1intx_t *val)
+{
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1intx_t))) return 0;
+    if (!per_enc_length(enc, val->length)) return 0;
+    return per_enc_put_octets(enc, val->value, val->length) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncFragmentedUIntx(ASN1encoding_t enc, const ASN1intx_t *val)
+{
+    return tt_ASN1PEREncFragmentedIntx(enc, val);
+}
+static WINAPI int tt_ASN1PEREncFlushFragmentedToParent(ASN1encoding_t enc)
+{
+    if (!valid_enc(enc)) return 0;
+    per_enc_align_impl(enc);
+    auto *impl = (EncoderImpl *)enc;
+    if (impl->parent && valid_enc(impl->parent) && enc->len) {
+        if (!per_enc_put_octets(impl->parent, enc->buf, enc->len)) return 0;
+    }
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncCharString(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char_t *val, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_enc(enc)) return 0;
+    if (!per_enc_length(enc, len)) return 0;
+    return per_enc_put_octets(enc, (const ASN1octet_t *)val, len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncChar16String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char16_t *val, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_enc(enc)) return 0;
+    if (len > MAX_ASN1_BUF / 2u) { enc->err = ASN1_ERR_OVERFLOW_; return 0; }
+    if (!per_enc_length(enc, len)) return 0;
+    return per_enc_put_octets(enc, (const ASN1octet_t *)val, len * 2u) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncChar32String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char32_t *val, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_enc(enc)) return 0;
+    if (len > MAX_ASN1_BUF / 4u) { enc->err = ASN1_ERR_OVERFLOW_; return 0; }
+    if (!per_enc_length(enc, len)) return 0;
+    return per_enc_put_octets(enc, (const ASN1octet_t *)val, len * 4u) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncTableCharString(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char_t *val, ASN1uint32_t nbits, const ASN1stringtable_t *tbl)
+{
+    (void)tbl;
+    return tt_ASN1PEREncCharString(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncTableChar16String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char16_t *val, ASN1uint32_t nbits, const ASN1stringtable_t *tbl)
+{
+    (void)tbl;
+    return tt_ASN1PEREncChar16String(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncTableChar32String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char32_t *val, ASN1uint32_t nbits, const ASN1stringtable_t *tbl)
+{
+    (void)tbl;
+    return tt_ASN1PEREncChar32String(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncFragmentedCharString(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char_t *val, ASN1uint32_t nbits)
+{
+    return tt_ASN1PEREncCharString(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncFragmentedChar16String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char16_t *val, ASN1uint32_t nbits)
+{
+    return tt_ASN1PEREncChar16String(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncFragmentedChar32String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char32_t *val, ASN1uint32_t nbits)
+{
+    return tt_ASN1PEREncChar32String(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncFragmentedTableCharString(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char_t *val, ASN1uint32_t nbits, const ASN1stringtable_t *tbl)
+{
+    (void)tbl;
+    return tt_ASN1PEREncCharString(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncFragmentedTableChar16String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char16_t *val, ASN1uint32_t nbits, const ASN1stringtable_t *tbl)
+{
+    (void)tbl;
+    return tt_ASN1PEREncChar16String(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncFragmentedTableChar32String(ASN1encoding_t enc, ASN1uint32_t len, const ASN1char32_t *val, ASN1uint32_t nbits, const ASN1stringtable_t *tbl)
+{
+    (void)tbl;
+    return tt_ASN1PEREncChar32String(enc, len, val, nbits);
+}
+static WINAPI int tt_ASN1PEREncMultibyteString(ASN1encoding_t enc, const ASN1charstring_t *val)
+{
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1charstring_t))) return 0;
+    return tt_ASN1PEREncCharString(enc, val->length, val->value, 8u);
+}
+static WINAPI int tt_ASN1PEREncObjectIdentifier(ASN1encoding_t enc, const ASN1objectidentifier_t *val)
+{
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1objectidentifier_t))) return 0;
+    std::vector<ASN1uint32_t> arcs;
+    ASN1objectidentifier_t cur = *val;
+    while (cur && arcs.size() < MAX_OID_ARCS && tt_mem_readable(cur, sizeof(ASN1objectidentifier_s))) {
+        arcs.push_back(cur->value);
+        cur = cur->next;
+    }
+    if (!per_enc_length(enc, (ASN1uint32_t)arcs.size())) return 0;
+    for (ASN1uint32_t a : arcs) if (!per_enc_put_bits(enc, 32u, a)) return 0;
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncObjectIdentifier2(ASN1encoding_t enc, const ASN1objectidentifier2_t *val)
+{
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1objectidentifier2_t))) return 0;
+    ASN1uint32_t n = val->count <= 16u ? val->count : 16u;
+    if (!per_enc_length(enc, n)) return 0;
+    for (ASN1uint32_t i = 0; i < n; i++) if (!per_enc_put_bits(enc, 32u, val->value[i])) return 0;
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncGeneralizedTime(ASN1encoding_t enc, const ASN1generalizedtime_t *val, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1generalizedtime_t))) return 0;
+    if (!per_enc_length(enc, (ASN1uint32_t)sizeof(ASN1generalizedtime_t))) return 0;
+    return per_enc_put_octets(enc, (const ASN1octet_t *)val, (ASN1uint32_t)sizeof(ASN1generalizedtime_t)) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncUTCTime(ASN1encoding_t enc, const ASN1utctime_t *val, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1utctime_t))) return 0;
+    if (!per_enc_length(enc, (ASN1uint32_t)sizeof(ASN1utctime_t))) return 0;
+    return per_enc_put_octets(enc, (const ASN1octet_t *)val, (ASN1uint32_t)sizeof(ASN1utctime_t)) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncOctetString_FixedSize(ASN1encoding_t enc, const ASN1octet_t *val, ASN1uint32_t len)
+{
+    return per_enc_put_octets(enc, val, len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncOctetString_FixedSizeEx(ASN1encoding_t enc, const ASN1octet_t *val, ASN1uint32_t len, ASN1uint32_t ext)
+{
+    (void)ext;
+    return per_enc_put_octets(enc, val, len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncOctetString_NoSize(ASN1encoding_t enc, const ASN1octetstring_t *val)
+{
+    if (!valid_enc(enc) || !val || !tt_mem_readable(val, sizeof(ASN1octetstring_t))) return 0;
+    if (!per_enc_length(enc, val->length)) return 0;
+    return per_enc_put_octets(enc, val->value, val->length) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PEREncOctetString_VarSize(ASN1encoding_t enc, const ASN1octetstring_t *val, ASN1uint32_t lb, ASN1uint32_t ub)
+{
+    (void)lb; (void)ub;
+    return tt_ASN1PEREncOctetString_NoSize(enc, val);
+}
+static WINAPI int tt_ASN1PEREncOctetString_VarSizeEx(ASN1encoding_t enc, const ASN1octetstring_t *val, ASN1uint32_t lb, ASN1uint32_t ub)
+{
+    (void)lb; (void)ub;
+    return tt_ASN1PEREncOctetString_NoSize(enc, val);
+}
+static WINAPI int tt_ASN1PEREncSimpleChoice(ASN1encoding_t enc, ASN1uint32_t choice, ASN1uint32_t count, const ASN1PerEncFun_t *fns, void *data)
+{
+    if (!valid_enc(enc) || !count || choice >= count) { if (valid_enc(enc)) enc->err = ASN1_ERR_CHOICE_; return 0; }
+    if (!per_enc_length(enc, choice)) return 0;
+    if (fns && tt_mem_readable(fns + choice, sizeof(ASN1PerEncFun_t)) && fns[choice])
+        return fns[choice](enc, data);
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncSimpleChoiceEx(ASN1encoding_t enc, ASN1uint32_t choice, ASN1uint32_t root_cnt, ASN1uint32_t ext_cnt, const ASN1PerEncFun_t *fns, void *data)
+{
+    return tt_ASN1PEREncSimpleChoice(enc, choice, root_cnt + ext_cnt, fns, data);
+}
+static WINAPI int tt_ASN1PEREncComplexChoice(ASN1encoding_t enc, ASN1uint32_t choice, ASN1uint32_t root_cnt, ASN1uint32_t ext_cnt, const ASN1PerEncFun_t *fns, void *data)
+{
+    return tt_ASN1PEREncSimpleChoice(enc, choice, root_cnt + ext_cnt, fns, data);
+}
+static WINAPI int tt_ASN1PEREncSeqOf_NoSize(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn)
+{
+    if (!valid_enc(enc)) return 0;
+    if (!per_enc_length(enc, count)) return 0;
+    if (count && items && fn) {
+        for (ASN1uint32_t i = 0; i < count; i++) {
+            if (!fn(enc, (uint8_t *)items + (size_t)i * item_size)) return 0;
+        }
+    }
+    return 1;
+}
+static WINAPI int tt_ASN1PEREncSeqOf_VarSize(ASN1encoding_t enc, ASN1uint32_t count, void *items, ASN1uint32_t item_size, ASN1PerEncFun_t fn, ASN1uint32_t lb, ASN1uint32_t ub)
+{
+    (void)lb; (void)ub;
+    return tt_ASN1PEREncSeqOf_NoSize(enc, count, items, item_size, fn);
+}
+
+/* ---- PER Decoder Exports ---- */
+static WINAPI int tt_ASN1PERDecAlignment(ASN1decoding_t dec) { return per_dec_align_impl(dec) ? 1 : 0; }
+static WINAPI int tt_ASN1PERDecFlush(ASN1decoding_t dec) { return per_dec_align_impl(dec) ? 1 : 0; }
+static WINAPI int tt_ASN1PERDecBit(ASN1decoding_t dec, ASN1uint32_t *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(ASN1uint32_t))) return 0;
+    return per_dec_get_bit(dec, out) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecBits(ASN1decoding_t dec, ASN1uint32_t nbits, ASN1octet_t *out)
+{
+    if (!valid_dec(dec)) return 0;
+    if (!nbits) return 1;
+    ASN1uint32_t nbytes = (nbits + 7u) / 8u;
+    if (!out || !tt_mem_writable(out, nbytes)) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+    memset(out, 0, nbytes);
+    for (ASN1uint32_t i = 0; i < nbits; i++) {
+        ASN1uint32_t b = 0;
+        if (!per_dec_get_bit(dec, &b)) return 0;
+        if (b) out[i / 8u] |= (ASN1octet_t)(1u << (7u - (i & 7u)));
+    }
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecBoolean(ASN1decoding_t dec, ASN1bool_t *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(ASN1bool_t))) return 0;
+    ASN1uint32_t b = 0;
+    if (!per_dec_get_bit(dec, &b)) return 0;
+    *out = (ASN1bool_t)(b ? 1 : 0);
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecSkipBits(ASN1decoding_t dec, ASN1uint32_t nbits)
+{
+    if (!valid_dec(dec)) return 0;
+    for (ASN1uint32_t i = 0; i < nbits; i++) {
+        ASN1uint32_t b = 0;
+        if (!per_dec_get_bit(dec, &b)) return 0;
+    }
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecSkipNormallySmall(ASN1decoding_t dec)
+{
+    if (!valid_dec(dec)) return 0;
+    ASN1uint32_t flag = 0;
+    if (!per_dec_get_bit(dec, &flag)) return 0;
+    if (!flag) return tt_ASN1PERDecSkipBits(dec, 6u);
+    ASN1uint32_t len = 0;
+    return per_dec_length(dec, &len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecSkipFragmented(ASN1decoding_t dec, ASN1uint32_t unit_bits)
+{
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len)) return 0;
+    return tt_ASN1PERDecSkipBits(dec, len * (unit_bits ? unit_bits : 8u));
+}
+static WINAPI int tt_ASN1PERDecSkipNormallySmallExtension(ASN1decoding_t dec) { return tt_ASN1PERDecSkipNormallySmall(dec); }
+static WINAPI int tt_ASN1PERDecSkipNormallySmallExtensionFragmented(ASN1decoding_t dec) { return tt_ASN1PERDecSkipNormallySmall(dec); }
+static WINAPI int tt_ASN1PERDecExtension(ASN1decoding_t dec, ASN1uint32_t nbits, ASN1octet_t *out) { return tt_ASN1PERDecBits(dec, nbits, out); }
+static WINAPI int tt_ASN1PERDecFragmentedExtension(ASN1decoding_t dec, ASN1uint32_t *nbits, ASN1octet_t **out)
+{
+    if (!valid_dec(dec) || !nbits || !out || !tt_mem_writable(nbits, sizeof(ASN1uint32_t)) || !tt_mem_writable(out, sizeof(void *))) return 0;
+    ASN1uint32_t n = 0;
+    if (!per_dec_length(dec, &n)) return 0;
+    ASN1uint32_t bytes = (n + 7u) / 8u;
+    ASN1octet_t *buf = bytes ? (ASN1octet_t *)dec_alloc_impl(dec, bytes) : nullptr;
+    if (bytes && !buf) return 0;
+    if (n && !tt_ASN1PERDecBits(dec, n, buf)) return 0;
+    *nbits = n; *out = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecNormallySmallExtension(ASN1decoding_t dec, ASN1uint32_t *nbits, ASN1octet_t **out)
+{
+    return tt_ASN1PERDecFragmentedExtension(dec, nbits, out);
+}
+static WINAPI int tt_ASN1PERDecN8Val(ASN1decoding_t dec, ASN1uint8_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, 1)) return 0;
+    ASN1uint32_t v = 0;
+    if (!per_dec_get_bits(dec, nbits <= 8u ? nbits : 8u, &v)) return 0;
+    *out = (ASN1uint8_t)v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecN16Val(ASN1decoding_t dec, ASN1uint16_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, 2)) return 0;
+    ASN1uint32_t v = 0;
+    if (!per_dec_get_bits(dec, nbits <= 16u ? nbits : 16u, &v)) return 0;
+    *out = (ASN1uint16_t)v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecN32Val(ASN1decoding_t dec, ASN1uint32_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, 4)) return 0;
+    return per_dec_get_bits(dec, nbits <= 32u ? nbits : 32u, out) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecU8Val(ASN1decoding_t dec, ASN1uint8_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecN8Val(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecU16Val(ASN1decoding_t dec, ASN1uint16_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecN16Val(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecU32Val(ASN1decoding_t dec, ASN1uint32_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecN32Val(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecS8Val(ASN1decoding_t dec, ASN1int8_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, 1)) return 0;
+    ASN1uint32_t v = 0;
+    if (!per_dec_get_bits(dec, nbits <= 8u ? nbits : 8u, &v)) return 0;
+    *out = (ASN1int8_t)v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecS16Val(ASN1decoding_t dec, ASN1int16_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, 2)) return 0;
+    ASN1uint32_t v = 0;
+    if (!per_dec_get_bits(dec, nbits <= 16u ? nbits : 16u, &v)) return 0;
+    *out = (ASN1int16_t)v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecS32Val(ASN1decoding_t dec, ASN1int32_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, 4)) return 0;
+    ASN1uint32_t v = 0;
+    if (!per_dec_get_bits(dec, nbits <= 32u ? nbits : 32u, &v)) return 0;
+    *out = (ASN1int32_t)v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecSXVal(ASN1decoding_t dec, ASN1intx_t *out, ASN1uint32_t nbits)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1intx_t))) return 0;
+    ASN1uint32_t bytes = (nbits + 7u) / 8u;
+    if (!bytes) bytes = 1u;
+    ASN1octet_t *buf = (ASN1octet_t *)dec_alloc_impl(dec, bytes);
+    if (!buf) return 0;
+    if (!per_dec_get_octets(dec, buf, bytes)) return 0;
+    out->length = bytes; out->value = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecUXVal(ASN1decoding_t dec, ASN1intx_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecSXVal(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecInteger(ASN1decoding_t dec, ASN1int32_t *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1int32_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len) || len == 0 || len > 4u) { dec->err = ASN1_ERR_CORRUPT_; return 0; }
+    uint8_t b[4] = {};
+    if (!per_dec_get_octets(dec, b, len)) return 0;
+    int32_t v = (b[0] & 0x80u) ? -1 : 0;
+    for (ASN1uint32_t i = 0; i < len; i++) v = (int32_t)(((uint32_t)v << 8) | b[i]);
+    *out = v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecUnsignedInteger(ASN1decoding_t dec, ASN1uint32_t *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1uint32_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len) || len == 0 || len > 4u) { dec->err = ASN1_ERR_CORRUPT_; return 0; }
+    uint8_t b[4] = {};
+    if (!per_dec_get_octets(dec, b, len)) return 0;
+    uint32_t v = 0;
+    for (ASN1uint32_t i = 0; i < len; i++) v = (v << 8) | b[i];
+    *out = v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecUnsignedShort(ASN1decoding_t dec, ASN1uint16_t *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1uint16_t))) return 0;
+    ASN1uint32_t v = 0;
+    if (!tt_ASN1PERDecUnsignedInteger(dec, &v)) return 0;
+    *out = (ASN1uint16_t)v;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecDouble(ASN1decoding_t dec, double *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(double))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len) || len != 8u) { dec->err = ASN1_ERR_BADREAL_; return 0; }
+    uint8_t b[8];
+    if (!per_dec_get_octets(dec, b, 8u)) return 0;
+    memcpy(out, b, 8);
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecFragmentedLength(ASN1decoding_t dec, ASN1uint32_t *out_len)
+{
+    if (!out_len || !tt_mem_writable(out_len, sizeof(ASN1uint32_t))) return 0;
+    return per_dec_length(dec, out_len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecFragmented(ASN1decoding_t dec, ASN1uint32_t *out_len, void **out_buf, ASN1uint32_t unit_bits)
+{
+    if (!valid_dec(dec) || !out_len || !out_buf || !tt_mem_writable(out_len, sizeof(ASN1uint32_t)) || !tt_mem_writable(out_buf, sizeof(void *))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len)) return 0;
+    ASN1uint32_t nbits = len * (unit_bits ? unit_bits : 8u);
+    ASN1uint32_t nbytes = (nbits + 7u) / 8u;
+    ASN1octet_t *buf = nbytes ? (ASN1octet_t *)dec_alloc_impl(dec, nbytes) : nullptr;
+    if (nbytes && !buf) return 0;
+    if (nbits && !tt_ASN1PERDecBits(dec, nbits, buf)) return 0;
+    *out_len = len; *out_buf = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecFragmentedIntx(ASN1decoding_t dec, ASN1intx_t *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1intx_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len)) return 0;
+    ASN1octet_t *buf = len ? (ASN1octet_t *)dec_alloc_impl(dec, len) : nullptr;
+    if (len && !buf) return 0;
+    if (len && !per_dec_get_octets(dec, buf, len)) return 0;
+    out->length = len; out->value = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecFragmentedUIntx(ASN1decoding_t dec, ASN1intx_t *out) { return tt_ASN1PERDecFragmentedIntx(dec, out); }
+static WINAPI int tt_ASN1PERDecCharString(ASN1decoding_t dec, ASN1charstring_t *out, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1charstring_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len)) return 0;
+    ASN1char_t *buf = (ASN1char_t *)dec_alloc_impl(dec, len + 1u);
+    if (!buf) return 0;
+    if (len && !per_dec_get_octets(dec, (ASN1octet_t *)buf, len)) return 0;
+    buf[len] = 0;
+    out->length = len; out->value = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecCharStringNoAlloc(ASN1decoding_t dec, ASN1uint32_t len, ASN1char_t *out, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_dec(dec)) return 0;
+    if (len && (!out || !tt_mem_writable(out, len))) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+    return per_dec_get_octets(dec, (ASN1octet_t *)out, len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecChar16String(ASN1decoding_t dec, ASN1char16string_t *out, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1char16string_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len)) return 0;
+    if (len >= MAX_ASN1_BUF / 2u) { dec->err = ASN1_ERR_OVERFLOW_; return 0; }
+    ASN1char16_t *buf = (ASN1char16_t *)dec_alloc_impl(dec, ((size_t)len + 1u) * 2u);
+    if (!buf) return 0;
+    if (len && !per_dec_get_octets(dec, (ASN1octet_t *)buf, len * 2u)) return 0;
+    buf[len] = 0;
+    out->length = len; out->value = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecChar32String(ASN1decoding_t dec, ASN1char32string_t *out, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1char32string_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len)) return 0;
+    if (len >= MAX_ASN1_BUF / 4u) { dec->err = ASN1_ERR_OVERFLOW_; return 0; }
+    ASN1char32_t *buf = (ASN1char32_t *)dec_alloc_impl(dec, ((size_t)len + 1u) * 4u);
+    if (!buf) return 0;
+    if (len && !per_dec_get_octets(dec, (ASN1octet_t *)buf, len * 4u)) return 0;
+    buf[len] = 0;
+    out->length = len; out->value = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecZeroCharString(ASN1decoding_t dec, ASN1ztcharstring_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, sizeof(ASN1ztcharstring_t))) return 0;
+    ASN1charstring_t cs{};
+    if (!tt_ASN1PERDecCharString(dec, &cs, nbits)) return 0;
+    *out = cs.value;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecZeroCharStringNoAlloc(ASN1decoding_t dec, ASN1uint32_t len, ASN1char_t *out, ASN1uint32_t nbits)
+{
+    if (!tt_ASN1PERDecCharStringNoAlloc(dec, len, out, nbits)) return 0;
+    if (out && tt_mem_writable(out + len, 1)) out[len] = 0;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecZeroChar16String(ASN1decoding_t dec, ASN1ztchar16string_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, sizeof(ASN1ztchar16string_t))) return 0;
+    ASN1char16string_t cs{};
+    if (!tt_ASN1PERDecChar16String(dec, &cs, nbits)) return 0;
+    *out = cs.value;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecZeroChar32String(ASN1decoding_t dec, ASN1ztchar32string_t *out, ASN1uint32_t nbits)
+{
+    if (!out || !tt_mem_writable(out, sizeof(ASN1ztchar32string_t))) return 0;
+    ASN1char32string_t cs{};
+    if (!tt_ASN1PERDecChar32String(dec, &cs, nbits)) return 0;
+    *out = cs.value;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecTableCharString(ASN1decoding_t dec, ASN1charstring_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecCharString(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecTableCharStringNoAlloc(ASN1decoding_t dec, ASN1uint32_t len, ASN1char_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecCharStringNoAlloc(dec, len, out, nbits); }
+static WINAPI int tt_ASN1PERDecTableChar16String(ASN1decoding_t dec, ASN1char16string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecChar16String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecTableChar32String(ASN1decoding_t dec, ASN1char32string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecChar32String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecZeroTableCharString(ASN1decoding_t dec, ASN1ztcharstring_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecZeroCharString(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecZeroTableCharStringNoAlloc(ASN1decoding_t dec, ASN1uint32_t len, ASN1char_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecZeroCharStringNoAlloc(dec, len, out, nbits); }
+static WINAPI int tt_ASN1PERDecZeroTableChar16String(ASN1decoding_t dec, ASN1ztchar16string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecZeroChar16String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecZeroTableChar32String(ASN1decoding_t dec, ASN1ztchar32string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecZeroChar32String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedCharString(ASN1decoding_t dec, ASN1charstring_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecCharString(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedChar16String(ASN1decoding_t dec, ASN1char16string_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecChar16String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedChar32String(ASN1decoding_t dec, ASN1char32string_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecChar32String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedZeroCharString(ASN1decoding_t dec, ASN1ztcharstring_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecZeroCharString(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedZeroChar16String(ASN1decoding_t dec, ASN1ztchar16string_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecZeroChar16String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedZeroChar32String(ASN1decoding_t dec, ASN1ztchar32string_t *out, ASN1uint32_t nbits) { return tt_ASN1PERDecZeroChar32String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedTableCharString(ASN1decoding_t dec, ASN1charstring_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecCharString(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedTableChar16String(ASN1decoding_t dec, ASN1char16string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecChar16String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedTableChar32String(ASN1decoding_t dec, ASN1char32string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecChar32String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedZeroTableCharString(ASN1decoding_t dec, ASN1ztcharstring_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecZeroCharString(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedZeroTableChar16String(ASN1decoding_t dec, ASN1ztchar16string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecZeroChar16String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecFragmentedZeroTableChar32String(ASN1decoding_t dec, ASN1ztchar32string_t *out, ASN1uint32_t nbits, const ASN1stringtable_t *tbl) { (void)tbl; return tt_ASN1PERDecZeroChar32String(dec, out, nbits); }
+static WINAPI int tt_ASN1PERDecMultibyteString(ASN1decoding_t dec, ASN1charstring_t *out) { return tt_ASN1PERDecCharString(dec, out, 8u); }
+static WINAPI int tt_ASN1PERDecObjectIdentifier(ASN1decoding_t dec, ASN1objectidentifier_t *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1objectidentifier_t))) return 0;
+    *out = nullptr;
+    ASN1uint32_t n = 0;
+    if (!per_dec_length(dec, &n) || n > MAX_OID_ARCS) { dec->err = ASN1_ERR_CORRUPT_; return 0; }
+    ASN1objectidentifier_t *tail = out;
+    for (ASN1uint32_t i = 0; i < n; i++) {
+        ASN1uint32_t arc = 0;
+        if (!per_dec_get_bits(dec, 32u, &arc)) return 0;
+        auto *node = (ASN1objectidentifier_s *)dec_alloc_impl(dec, sizeof(ASN1objectidentifier_s));
+        if (!node) return 0;
+        node->value = arc; node->next = nullptr;
+        *tail = node; tail = &node->next;
+    }
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecObjectIdentifier2(ASN1decoding_t dec, ASN1objectidentifier2_t *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1objectidentifier2_t))) return 0;
+    memset(out, 0, sizeof(ASN1objectidentifier2_t));
+    ASN1uint32_t n = 0;
+    if (!per_dec_length(dec, &n) || n > 16u) { dec->err = ASN1_ERR_CORRUPT_; return 0; }
+    out->count = (ASN1uint16_t)n;
+    for (ASN1uint32_t i = 0; i < n; i++) {
+        if (!per_dec_get_bits(dec, 32u, &out->value[i])) return 0;
+    }
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecGeneralizedTime(ASN1decoding_t dec, ASN1generalizedtime_t *out, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1generalizedtime_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len) || len != sizeof(ASN1generalizedtime_t)) { dec->err = ASN1_ERR_CORRUPT_; return 0; }
+    return per_dec_get_octets(dec, (ASN1octet_t *)out, len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecUTCTime(ASN1decoding_t dec, ASN1utctime_t *out, ASN1uint32_t nbits)
+{
+    (void)nbits;
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1utctime_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len) || len != sizeof(ASN1utctime_t)) { dec->err = ASN1_ERR_CORRUPT_; return 0; }
+    return per_dec_get_octets(dec, (ASN1octet_t *)out, len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecOctetString_FixedSize(ASN1decoding_t dec, ASN1octet_t *out, ASN1uint32_t len)
+{
+    if (!valid_dec(dec)) return 0;
+    if (len && (!out || !tt_mem_writable(out, len))) { dec->err = ASN1_ERR_BADARGS_; return 0; }
+    return per_dec_get_octets(dec, out, len) ? 1 : 0;
+}
+static WINAPI int tt_ASN1PERDecOctetString_FixedSizeEx(ASN1decoding_t dec, ASN1octet_t *out, ASN1uint32_t len, ASN1uint32_t ext)
+{
+    (void)ext;
+    return tt_ASN1PERDecOctetString_FixedSize(dec, out, len);
+}
+static WINAPI int tt_ASN1PERDecOctetString_NoSize(ASN1decoding_t dec, ASN1octetstring_t *out)
+{
+    if (!valid_dec(dec) || !out || !tt_mem_writable(out, sizeof(ASN1octetstring_t))) return 0;
+    ASN1uint32_t len = 0;
+    if (!per_dec_length(dec, &len)) return 0;
+    ASN1octet_t *buf = len ? (ASN1octet_t *)dec_alloc_impl(dec, len) : nullptr;
+    if (len && !buf) return 0;
+    if (len && !per_dec_get_octets(dec, buf, len)) return 0;
+    out->length = len; out->value = buf;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecOctetString_VarSize(ASN1decoding_t dec, ASN1octetstring_t *out, ASN1uint32_t lb, ASN1uint32_t ub)
+{
+    (void)lb; (void)ub;
+    return tt_ASN1PERDecOctetString_NoSize(dec, out);
+}
+static WINAPI int tt_ASN1PERDecOctetString_VarSizeEx(ASN1decoding_t dec, ASN1octetstring_t *out, ASN1uint32_t lb, ASN1uint32_t ub)
+{
+    (void)lb; (void)ub;
+    return tt_ASN1PERDecOctetString_NoSize(dec, out);
+}
+static WINAPI int tt_ASN1PERDecSimpleChoice(ASN1decoding_t dec, ASN1uint32_t *choice_out, ASN1uint32_t count, const ASN1PerDecFun_t *fns, void *data)
+{
+    if (!valid_dec(dec) || !choice_out || !tt_mem_writable(choice_out, sizeof(ASN1uint32_t))) return 0;
+    ASN1uint32_t ch = 0;
+    if (!per_dec_length(dec, &ch) || ch >= count) { dec->err = ASN1_ERR_CHOICE_; return 0; }
+    *choice_out = ch;
+    if (fns && tt_mem_readable(fns + ch, sizeof(ASN1PerDecFun_t)) && fns[ch])
+        return fns[ch](dec, data);
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecSimpleChoiceEx(ASN1decoding_t dec, ASN1uint32_t *choice_out, ASN1uint32_t root_cnt, ASN1uint32_t ext_cnt, const ASN1PerDecFun_t *fns, void *data)
+{
+    return tt_ASN1PERDecSimpleChoice(dec, choice_out, root_cnt + ext_cnt, fns, data);
+}
+static WINAPI int tt_ASN1PERDecComplexChoice(ASN1decoding_t dec, ASN1uint32_t *choice_out, ASN1uint32_t root_cnt, ASN1uint32_t ext_cnt, const ASN1PerDecFun_t *fns, void *data)
+{
+    return tt_ASN1PERDecSimpleChoice(dec, choice_out, root_cnt + ext_cnt, fns, data);
+}
+static WINAPI int tt_ASN1PERDecSeqOf_NoSize(ASN1decoding_t dec, ASN1uint32_t *count_out, void **items_out, ASN1uint32_t item_size, ASN1PerDecFun_t fn)
+{
+    if (!valid_dec(dec) || !count_out || !items_out ||
+        !tt_mem_writable(count_out, sizeof(ASN1uint32_t)) || !tt_mem_writable(items_out, sizeof(void *))) return 0;
+    ASN1uint32_t n = 0;
+    if (!per_dec_length(dec, &n)) return 0;
+    size_t total = 0;
+    if (!tt::checked_mul<size_t>(n, item_size ? item_size : 1u, &total) || total > MAX_ASN1_BUF) {
+        dec->err = ASN1_ERR_OVERFLOW_; return 0;
+    }
+    void *arr = n ? dec_alloc_impl(dec, total) : nullptr;
+    if (n && !arr) return 0;
+    if (n && fn) {
+        for (ASN1uint32_t i = 0; i < n; i++) {
+            if (!fn(dec, (uint8_t *)arr + (size_t)i * item_size)) return 0;
+        }
+    }
+    *count_out = n; *items_out = arr;
+    return 1;
+}
+static WINAPI int tt_ASN1PERDecSeqOf_VarSize(ASN1decoding_t dec, ASN1uint32_t *count_out, void **items_out, ASN1uint32_t item_size, ASN1PerDecFun_t fn, ASN1uint32_t lb, ASN1uint32_t ub)
+{
+    (void)lb; (void)ub;
+    return tt_ASN1PERDecSeqOf_NoSize(dec, count_out, items_out, item_size, fn);
+}
+static WINAPI void tt_ASN1PERFreeSeqOf(void *items, ASN1uint32_t count, ASN1uint32_t item_size, ASN1FreeFun_t free_fn)
+{
+    if (!items) return;
+    if (free_fn) {
+        for (ASN1uint32_t i = 0; i < count; i++)
+            free_fn((uint8_t *)items + (size_t)i * item_size);
+    }
+    tracked_free(items);
+}
+
 TT_EXPORTS("msasn1", msasn1,
     /* Module / Encoder / Decoder / World lifecycle & options */
     TT_X(ASN1_CreateModule),
@@ -4047,4 +4955,133 @@ TT_EXPORTS("msasn1", msasn1,
     TT_X(ASN1real_free),
     TT_X(ASN1external_free),
     TT_X(ASN1embeddedpdv_free),
-    TT_X(ASN1characterstring_free))
+    TT_X(ASN1characterstring_free),
+
+    /* PER (ITU-T X.691) codecs (127 exports) */
+    TT_X(ASN1PERDecAlignment),
+    TT_X(ASN1PERDecBit),
+    TT_X(ASN1PERDecBits),
+    TT_X(ASN1PERDecBoolean),
+    TT_X(ASN1PERDecChar16String),
+    TT_X(ASN1PERDecChar32String),
+    TT_X(ASN1PERDecCharString),
+    TT_X(ASN1PERDecCharStringNoAlloc),
+    TT_X(ASN1PERDecComplexChoice),
+    TT_X(ASN1PERDecDouble),
+    TT_X(ASN1PERDecExtension),
+    TT_X(ASN1PERDecFlush),
+    TT_X(ASN1PERDecFragmented),
+    TT_X(ASN1PERDecFragmentedChar16String),
+    TT_X(ASN1PERDecFragmentedChar32String),
+    TT_X(ASN1PERDecFragmentedCharString),
+    TT_X(ASN1PERDecFragmentedExtension),
+    TT_X(ASN1PERDecFragmentedIntx),
+    TT_X(ASN1PERDecFragmentedLength),
+    TT_X(ASN1PERDecFragmentedTableChar16String),
+    TT_X(ASN1PERDecFragmentedTableChar32String),
+    TT_X(ASN1PERDecFragmentedTableCharString),
+    TT_X(ASN1PERDecFragmentedUIntx),
+    TT_X(ASN1PERDecFragmentedZeroChar16String),
+    TT_X(ASN1PERDecFragmentedZeroChar32String),
+    TT_X(ASN1PERDecFragmentedZeroCharString),
+    TT_X(ASN1PERDecFragmentedZeroTableChar16String),
+    TT_X(ASN1PERDecFragmentedZeroTableChar32String),
+    TT_X(ASN1PERDecFragmentedZeroTableCharString),
+    TT_X(ASN1PERDecGeneralizedTime),
+    TT_X(ASN1PERDecInteger),
+    TT_X(ASN1PERDecMultibyteString),
+    TT_X(ASN1PERDecN16Val),
+    TT_X(ASN1PERDecN32Val),
+    TT_X(ASN1PERDecN8Val),
+    TT_X(ASN1PERDecNormallySmallExtension),
+    TT_X(ASN1PERDecObjectIdentifier),
+    TT_X(ASN1PERDecObjectIdentifier2),
+    TT_X(ASN1PERDecOctetString_FixedSize),
+    TT_X(ASN1PERDecOctetString_FixedSizeEx),
+    TT_X(ASN1PERDecOctetString_NoSize),
+    TT_X(ASN1PERDecOctetString_VarSize),
+    TT_X(ASN1PERDecOctetString_VarSizeEx),
+    TT_X(ASN1PERDecS16Val),
+    TT_X(ASN1PERDecS32Val),
+    TT_X(ASN1PERDecS8Val),
+    TT_X(ASN1PERDecSXVal),
+    TT_X(ASN1PERDecSeqOf_NoSize),
+    TT_X(ASN1PERDecSeqOf_VarSize),
+    TT_X(ASN1PERDecSimpleChoice),
+    TT_X(ASN1PERDecSimpleChoiceEx),
+    TT_X(ASN1PERDecSkipBits),
+    TT_X(ASN1PERDecSkipFragmented),
+    TT_X(ASN1PERDecSkipNormallySmall),
+    TT_X(ASN1PERDecSkipNormallySmallExtension),
+    TT_X(ASN1PERDecSkipNormallySmallExtensionFragmented),
+    TT_X(ASN1PERDecTableChar16String),
+    TT_X(ASN1PERDecTableChar32String),
+    TT_X(ASN1PERDecTableCharString),
+    TT_X(ASN1PERDecTableCharStringNoAlloc),
+    TT_X(ASN1PERDecU16Val),
+    TT_X(ASN1PERDecU32Val),
+    TT_X(ASN1PERDecU8Val),
+    TT_X(ASN1PERDecUTCTime),
+    TT_X(ASN1PERDecUXVal),
+    TT_X(ASN1PERDecUnsignedInteger),
+    TT_X(ASN1PERDecUnsignedShort),
+    TT_X(ASN1PERDecZeroChar16String),
+    TT_X(ASN1PERDecZeroChar32String),
+    TT_X(ASN1PERDecZeroCharString),
+    TT_X(ASN1PERDecZeroCharStringNoAlloc),
+    TT_X(ASN1PERDecZeroTableChar16String),
+    TT_X(ASN1PERDecZeroTableChar32String),
+    TT_X(ASN1PERDecZeroTableCharString),
+    TT_X(ASN1PERDecZeroTableCharStringNoAlloc),
+    TT_X(ASN1PEREncAlignment),
+    TT_X(ASN1PEREncBit),
+    TT_X(ASN1PEREncBitIntx),
+    TT_X(ASN1PEREncBitVal),
+    TT_X(ASN1PEREncBits),
+    TT_X(ASN1PEREncBoolean),
+    TT_X(ASN1PEREncChar16String),
+    TT_X(ASN1PEREncChar32String),
+    TT_X(ASN1PEREncCharString),
+    TT_X(ASN1PEREncCheckExtensions),
+    TT_X(ASN1PEREncComplexChoice),
+    TT_X(ASN1PEREncDouble),
+    TT_X(ASN1PEREncExtensionBitClear),
+    TT_X(ASN1PEREncExtensionBitSet),
+    TT_X(ASN1PEREncFlush),
+    TT_X(ASN1PEREncFlushFragmentedToParent),
+    TT_X(ASN1PEREncFragmented),
+    TT_X(ASN1PEREncFragmentedChar16String),
+    TT_X(ASN1PEREncFragmentedChar32String),
+    TT_X(ASN1PEREncFragmentedCharString),
+    TT_X(ASN1PEREncFragmentedIntx),
+    TT_X(ASN1PEREncFragmentedLength),
+    TT_X(ASN1PEREncFragmentedTableChar16String),
+    TT_X(ASN1PEREncFragmentedTableChar32String),
+    TT_X(ASN1PEREncFragmentedTableCharString),
+    TT_X(ASN1PEREncFragmentedUIntx),
+    TT_X(ASN1PEREncGeneralizedTime),
+    TT_X(ASN1PEREncInteger),
+    TT_X(ASN1PEREncMultibyteString),
+    TT_X(ASN1PEREncNormallySmall),
+    TT_X(ASN1PEREncNormallySmallBits),
+    TT_X(ASN1PEREncObjectIdentifier),
+    TT_X(ASN1PEREncObjectIdentifier2),
+    TT_X(ASN1PEREncOctetString_FixedSize),
+    TT_X(ASN1PEREncOctetString_FixedSizeEx),
+    TT_X(ASN1PEREncOctetString_NoSize),
+    TT_X(ASN1PEREncOctetString_VarSize),
+    TT_X(ASN1PEREncOctetString_VarSizeEx),
+    TT_X(ASN1PEREncOctets),
+    TT_X(ASN1PEREncRemoveZeroBits),
+    TT_X(ASN1PEREncSeqOf_NoSize),
+    TT_X(ASN1PEREncSeqOf_VarSize),
+    TT_X(ASN1PEREncSimpleChoice),
+    TT_X(ASN1PEREncSimpleChoiceEx),
+    TT_X(ASN1PEREncTableChar16String),
+    TT_X(ASN1PEREncTableChar32String),
+    TT_X(ASN1PEREncTableCharString),
+    TT_X(ASN1PEREncUTCTime),
+    TT_X(ASN1PEREncUnsignedInteger),
+    TT_X(ASN1PEREncUnsignedShort),
+    TT_X(ASN1PEREncZero),
+    TT_X(ASN1PERFreeSeqOf))

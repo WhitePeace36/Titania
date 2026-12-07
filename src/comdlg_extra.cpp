@@ -784,8 +784,36 @@ static WINAPI BOOL tt_ChooseColorA(void *cc) { return choose_color_common((CHOOS
 static WINAPI BOOL tt_ChooseFontW(void *cf) { return choose_font_common((CHOOSEFONT_ *)cf, true); }
 static WINAPI BOOL tt_ChooseFontA(void *cf) { return choose_font_common((CHOOSEFONT_ *)cf, false); }
 
+static WINAPI HANDLE tt_LoadAlterBitmap(int id, DWORD rgbReplace, DWORD rgbInstead)
+{
+    (void)id; (void)rgbReplace; (void)rgbInstead;
+    return nullptr;
+}
+
+static WINAPI LRESULT tt_WantArrows(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == 0x0087 /* WM_GETDLGCODE */)
+        return 0x0001 /* DLGC_WANTARROWS */;
+    UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    return DefWindowProcW_ ? DefWindowProcW_(hwnd, msg, wParam, lParam) : 0;
+}
+
+static WINAPI LRESULT tt_dwLBSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    return DefWindowProcW_ ? DefWindowProcW_(hwnd, msg, wParam, lParam) : 0;
+}
+
+static WINAPI LRESULT tt_dwOKSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    UI("user32", DefWindowProcW, LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM));
+    return DefWindowProcW_ ? DefWindowProcW_(hwnd, msg, wParam, lParam) : 0;
+}
+
 TT_EXPORTS("comdlg32", comdlg32_extra,
     TT_X(FindTextA), TT_X(FindTextW),
     TT_X(ReplaceTextA), TT_X(ReplaceTextW),
     TT_X(ChooseColorA), TT_X(ChooseColorW),
-    TT_X(ChooseFontA), TT_X(ChooseFontW))
+    TT_X(ChooseFontA), TT_X(ChooseFontW),
+    TT_X(LoadAlterBitmap), TT_X(WantArrows),
+    TT_X(dwLBSubclass), TT_X(dwOKSubclass))

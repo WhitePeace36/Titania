@@ -797,6 +797,81 @@ static WINAPI HRESULT tt_DMOEnum(
     return S_OK;
 }
 
+static bool parse_dmo_guid_any(const WCHAR *s, GUID *out)
+{
+    if (!s || !out) return false;
+    WCHAR tmp[37];
+    if (s[0] == '{') {
+        for (int i = 0; i < 36; i++) {
+            if (!s[1 + i]) return false;
+            tmp[i] = s[1 + i];
+        }
+        if (s[37] != '}' || s[38] != 0) return false;
+        tmp[36] = 0;
+        return parse_dmo_guid(tmp, out);
+    }
+    return parse_dmo_guid(s, out);
+}
+
+static WINAPI HRESULT tt_DMOGuidToStrW(WCHAR *szStr, const GUID *pguid)
+{
+    if (!szStr || !pguid) return E_POINTER;
+    if (!tt_mem_writable(szStr, 37 * sizeof(WCHAR)) || !tt_mem_readable(pguid, sizeof(GUID)))
+        return E_POINTER;
+    GUID g{};
+    memcpy(&g, pguid, sizeof(GUID));
+    format_dmo_guid(g, szStr);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DMOGuidToStrA(char *szStr, const GUID *pguid)
+{
+    if (!szStr || !pguid) return E_POINTER;
+    if (!tt_mem_writable(szStr, 37) || !tt_mem_readable(pguid, sizeof(GUID)))
+        return E_POINTER;
+    GUID g{};
+    memcpy(&g, pguid, sizeof(GUID));
+    WCHAR w[37];
+    format_dmo_guid(g, w);
+    for (int i = 0; i < 37; i++) szStr[i] = (char)w[i];
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DMOStrToGuidW(const WCHAR *szStr, GUID *pguid)
+{
+    if (!szStr || !pguid) return E_POINTER;
+    if (!tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
+    WCHAR buf[40] = {};
+    for (int i = 0; i < 39; i++) {
+        if (!tt_mem_readable(szStr + i, sizeof(WCHAR))) return E_POINTER;
+        buf[i] = szStr[i];
+        if (!buf[i]) break;
+    }
+    buf[39] = 0;
+    GUID g{};
+    if (!parse_dmo_guid_any(buf, &g)) return E_INVALIDARG;
+    memcpy(pguid, &g, sizeof(GUID));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DMOStrToGuidA(const char *szStr, GUID *pguid)
+{
+    if (!szStr || !pguid) return E_POINTER;
+    if (!tt_mem_writable(pguid, sizeof(GUID))) return E_POINTER;
+    WCHAR buf[40] = {};
+    for (int i = 0; i < 39; i++) {
+        if (!tt_mem_readable(szStr + i, 1)) return E_POINTER;
+        unsigned char c = (unsigned char)szStr[i];
+        buf[i] = (WCHAR)c;
+        if (!c) break;
+    }
+    buf[39] = 0;
+    GUID g{};
+    if (!parse_dmo_guid_any(buf, &g)) return E_INVALIDARG;
+    memcpy(pguid, &g, sizeof(GUID));
+    return S_OK;
+}
+
 TT_EXPORTS("msdmo", msdmo,
     TT_X(MoInitMediaType),
     TT_X(MoCreateMediaType),
@@ -808,4 +883,8 @@ TT_EXPORTS("msdmo", msdmo,
     TT_X(DMOUnregister),
     TT_X(DMOGetName),
     TT_X(DMOGetTypes),
-    TT_X(DMOEnum))
+    TT_X(DMOEnum),
+    TT_X(DMOGuidToStrA),
+    TT_X(DMOGuidToStrW),
+    TT_X(DMOStrToGuidA),
+    TT_X(DMOStrToGuidW))

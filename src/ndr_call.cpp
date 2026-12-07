@@ -972,6 +972,7 @@ DWORD ndr::dispatch(RPC_MESSAGE_ *msg, RPC_DISPATCH_FUNCTION_ fn)
 
 TT_EXPORTS("rpcrt4", rpcrt4_ndrcall,
     TT_X(NdrClientCall2),
+    { "NdrClientCall", (void *)tt_NdrClientCall2 },
 #if TT_64
     TT_X(NdrClientCall3), { "NdrStubCall3", (void *)tt_rpc_ndr_sbuf_call3 }, TT_X(NdrServerCallAll),
 #endif

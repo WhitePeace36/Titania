@@ -197,7 +197,47 @@ static WINAPI BOOL tt_QOSCancel(HANDLE h, void *ov)
     return FALSE;
 }
 
+static WINAPI DWORD tt_QDLHPathDiagnostics(HANDLE h, void *path_info, DWORD flags, void *diag_out, void *overlapped)
+{
+    (void)flags; (void)overlapped;
+    if (path_info && !tt_mem_readable(path_info, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (diag_out && !tt_mem_writable(diag_out, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> g(lock);
+    DWORD err = (!h || !find(h)) ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED;
+    tt_set_last_error(err);
+    return err;
+}
+
+static WINAPI DWORD tt_QDLHStartDiagnosingPath(HANDLE h, void *target, void *ctx)
+{
+    if (target && !tt_mem_readable(target, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (ctx && !tt_mem_writable(ctx, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    std::lock_guard<std::mutex> g(lock);
+    DWORD err = (!h || !find(h)) ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED;
+    tt_set_last_error(err);
+    return err;
+}
+
+static WINAPI void tt_qwave_ServiceMain(DWORD argc, WCHAR **argv)
+{
+    (void)argc; (void)argv;
+}
+
 TT_EXPORTS("qwave", qwave,
     TT_X(QOSCreateHandle), TT_X(QOSCloseHandle), TT_X(QOSAddSocketToFlow), TT_X(QOSRemoveSocketFromFlow),
     TT_X(QOSSetFlow), TT_X(QOSQueryFlow), TT_X(QOSNotifyFlow), TT_X(QOSCancel), TT_X(QOSEnumerateFlows),
-    TT_X(QOSStartTrackingClient), TT_X(QOSStopTrackingClient))
+    TT_X(QOSStartTrackingClient), TT_X(QOSStopTrackingClient),
+    TT_X(QDLHPathDiagnostics), TT_X(QDLHStartDiagnosingPath),
+    { "ServiceMain", (void *)tt_qwave_ServiceMain })

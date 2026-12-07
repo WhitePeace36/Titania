@@ -357,3 +357,4 @@ src/mpr.cpp             ^(eat_sparse_p0_467|p2_sec_439|export_parity|builtin)\b
 src/shell_ext.cpp       ^(eat_sparse_p0_467|shelllink|export_parity|builtin)\b
 tests/eat_sparse_p1_468.c ^eat_sparse_p1_468\b
 tests/eat_sparse_p2_469.c ^eat_sparse_p2_469\b
+tests/eat_sparse_p4_471.c ^eat_sparse_p4_471\b

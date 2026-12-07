@@ -1174,16 +1174,556 @@ static WINAPI void *tt_I_CryptGetAsn1Decoder(DWORD h)
     return existing;
 }
 
+/* ================================================================== Async Handle API */
+
+namespace {
+typedef void (WINAPI *PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)(const char *pszParamOid, void *pvParam);
+
+struct async_param_item {
+    bool is_int_oid = false;
+    ULONG_PTR int_oid = 0;
+    std::string str_oid;
+    void *pv = nullptr;
+    PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_ pfn_free = nullptr;
+};
+
+struct crypt_async_handle {
+    DWORD magic = 0x43595341u; /* 'ASYC' */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<async_param_item> params;
+};
+
+pthread_mutex_t g_async_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<crypt_async_handle *> g_async_handles;
+
+static bool async_oid_parse(const char *oid, bool &is_int, ULONG_PTR &int_val, std::string &str_val)
+{
+    if (!oid) return false;
+    ULONG_PTR v = (ULONG_PTR)oid;
+    if (v <= 0xFFFFu) {
+        is_int = true;
+        int_val = v;
+        return true;
+    }
+    size_t len = 0;
+    if (!tt_safe_strnlen(oid, 1, 512, &len) || len == 0) return false;
+    is_int = false;
+    str_val.assign(oid, len);
+    return true;
+}
+
+static bool async_oid_eq(const async_param_item &it, bool is_int, ULONG_PTR iv, const std::string &sv)
+{
+    if (it.is_int_oid != is_int) return false;
+    return is_int ? (it.int_oid == iv) : (it.str_oid == sv);
+}
+
+static crypt_async_handle *async_find_locked(void *h)
+{
+    for (auto *p : g_async_handles)
+        if (p == h && p->magic == 0x43595341u) return p;
+    return nullptr;
+}
+
+struct CRYPT_PKCS8_IMPORT_PARAMS_ {
+    BLOB PrivateKey;
+    void *pResolvehCryptProvFunc;
+    void *pVoidResolveFunc;
+    void *pDecryptPrivateKeyFunc;
+    void *pVoidDecryptFunc;
+};
+static_assert(sizeof(CRYPT_PKCS8_IMPORT_PARAMS_) == (TT_64 ? 48 : 24), "CRYPT_PKCS8_IMPORT_PARAMS ABI");
+
+struct CRYPT_KEY_SIGN_MESSAGE_PARA_ {
+    DWORD cbSize;
+    DWORD dwMsgAndCertEncodingType;
+    ULONG_PTR hCryptProv;
+    DWORD dwKeySpec;
+    ALGID HashAlgorithm;
+    void *pvHashAuxInfo;
+    ALGID PubKeyAlgorithm;
+};
+struct CRYPT_KEY_VERIFY_MESSAGE_PARA_ {
+    DWORD cbSize;
+    DWORD dwMsgEncodingType;
+    ULONG_PTR hCryptProv;
+};
+} /* anonymous namespace */
+
+static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
+{
+    (void)dwFlags;
+    if (!phAsync || !tt_mem_writable(phAsync, sizeof(void *))) return fail(E_INVALIDARG_);
+    auto *h = new crypt_async_handle();
+    {
+        tt::ScopedLock lk(g_async_lock);
+        g_async_handles.push_back(h);
+    }
+    *phAsync = h;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptCloseAsyncHandle(void *hAsync)
+{
+    crypt_async_handle *h = nullptr;
+    {
+        tt::ScopedLock lk(g_async_lock);
+        for (auto it = g_async_handles.begin(); it != g_async_handles.end(); ++it) {
+            if (*it == hAsync && (*it)->magic == 0x43595341u) {
+                h = *it;
+                h->magic = 0;
+                g_async_handles.erase(it);
+                break;
+            }
+        }
+    }
+    if (!h) return fail(E_INVALIDARG_);
+    std::vector<async_param_item> items;
+    {
+        tt::ScopedLock lk(h->lock);
+        items.swap(h->params);
+    }
+    for (auto &it : items) {
+        if (it.pfn_free) {
+            const char *oid_ptr = it.is_int_oid ? (const char *)it.int_oid : it.str_oid.c_str();
+            it.pfn_free(oid_ptr, it.pv);
+        }
+    }
+    delete h;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptSetAsyncParam(void *hAsync, const char *pszParamOid, void *pvParam, void *pfnFree)
+{
+    bool is_int = false; ULONG_PTR iv = 0; std::string sv;
+    if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
+    async_param_item old_item{};
+    bool had_old = false;
+    {
+        tt::ScopedLock lk(g_async_lock);
+        crypt_async_handle *h = async_find_locked(hAsync);
+        if (!h) return fail(E_INVALIDARG_);
+        tt::ScopedLock hlk(h->lock);
+        for (auto &it : h->params) {
+            if (async_oid_eq(it, is_int, iv, sv)) {
+                old_item = it;
+                had_old = true;
+                it.pv = pvParam;
+                it.pfn_free = (PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)pfnFree;
+                break;
+            }
+        }
+        if (!had_old) {
+            async_param_item ni;
+            ni.is_int_oid = is_int;
+            ni.int_oid = iv;
+            ni.str_oid = std::move(sv);
+            ni.pv = pvParam;
+            ni.pfn_free = (PFN_CRYPT_ASYNC_PARAM_FREE_FUNC_)pfnFree;
+            h->params.push_back(std::move(ni));
+        }
+    }
+    if (had_old && old_item.pfn_free && old_item.pv != pvParam) {
+        const char *oid_ptr = old_item.is_int_oid ? (const char *)old_item.int_oid : old_item.str_oid.c_str();
+        old_item.pfn_free(oid_ptr, old_item.pv);
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptGetAsyncParam(void *hAsync, const char *pszParamOid, void **ppvParam, void **ppfnFree)
+{
+    bool is_int = false; ULONG_PTR iv = 0; std::string sv;
+    if (!hAsync || !async_oid_parse(pszParamOid, is_int, iv, sv)) return fail(E_INVALIDARG_);
+    if (ppvParam && !tt_mem_writable(ppvParam, sizeof(void *))) return fail(E_INVALIDARG_);
+    if (ppfnFree && !tt_mem_writable(ppfnFree, sizeof(void *))) return fail(E_INVALIDARG_);
+    if (ppvParam) *ppvParam = nullptr;
+    if (ppfnFree) *ppfnFree = nullptr;
+    tt::ScopedLock lk(g_async_lock);
+    crypt_async_handle *h = async_find_locked(hAsync);
+    if (!h) return fail(E_INVALIDARG_);
+    tt::ScopedLock hlk(h->lock);
+    for (const auto &it : h->params) {
+        if (async_oid_eq(it, is_int, iv, sv)) {
+            if (ppvParam) *ppvParam = it.pv;
+            if (ppfnFree) *ppfnFree = (void *)it.pfn_free;
+            return TRUE;
+        }
+    }
+    return fail(E_NOT_FOUND);
+}
+
+/* ================================================================== CTL / Message / OID / PKCS8 / SIP */
+
+static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwSubjectType,
+                                                 void *pvSubject, const CTL_CONTEXT *pCtlContext, DWORD dwFlags)
+{
+    (void)dwEncodingType; (void)dwFlags;
+    if (!pvSubject || !pCtlContext || !tt_mem_readable(pCtlContext, sizeof(CTL_CONTEXT))) {
+        tt_set_last_error(E_INVALIDARG_);
+        return nullptr;
+    }
+    CTL_INFO *info = pCtlContext->pCtlInfo;
+    if (!info || !tt_mem_readable(info, sizeof(CTL_INFO))) {
+        tt_set_last_error(E_NOT_FOUND);
+        return nullptr;
+    }
+    std::vector<BYTE> id_bytes;
+    if (dwSubjectType == 1 /* CTL_CERT_SUBJECT_TYPE */) {
+        if (!tt_mem_readable(pvSubject, sizeof(CERT_CONTEXT))) {
+            tt_set_last_error(E_INVALIDARG_); return nullptr;
+        }
+        auto get_prop = api<BOOL (WINAPI *)(const CERT_CONTEXT *, DWORD, void *, DWORD *)>("crypt32", "CertGetCertificateContextProperty");
+        BYTE hash[64]; DWORD cb = sizeof(hash);
+        DWORD prop = 3 /* CERT_SHA1_HASH_PROP_ID */;
+        if (info->SubjectAlgorithm.pszObjId && !strcmp(info->SubjectAlgorithm.pszObjId, "1.2.840.113549.2.5"))
+            prop = 4 /* CERT_MD5_HASH_PROP_ID */;
+        if (get_prop && get_prop((const CERT_CONTEXT *)pvSubject, prop, hash, &cb) && cb > 0)
+            id_bytes.assign(hash, hash + cb);
+    } else if (dwSubjectType == 2 /* CTL_ANY_SUBJECT_TYPE */) {
+        if (!tt_mem_readable(pvSubject, sizeof(CTL_ANY_SUBJECT_INFO_))) {
+            tt_set_last_error(E_INVALIDARG_); return nullptr;
+        }
+        CTL_ANY_SUBJECT_INFO_ si{};
+        memcpy(&si, pvSubject, sizeof(si));
+        if (si.SubjectIdentifier.cbData > 0 && si.SubjectIdentifier.pbData &&
+            tt_mem_readable(si.SubjectIdentifier.pbData, si.SubjectIdentifier.cbData))
+            id_bytes.assign(si.SubjectIdentifier.pbData, si.SubjectIdentifier.pbData + si.SubjectIdentifier.cbData);
+    } else {
+        tt_set_last_error(E_INVALIDARG_);
+        return nullptr;
+    }
+    if (id_bytes.empty() || !info->rgCTLEntry || info->cCTLEntry == 0) {
+        tt_set_last_error(E_NOT_FOUND);
+        return nullptr;
+    }
+    for (DWORD i = 0; i < info->cCTLEntry; i++) {
+        CTL_ENTRY *e = &info->rgCTLEntry[i];
+        if (!tt_mem_readable(e, sizeof(CTL_ENTRY))) break;
+        if (e->SubjectIdentifier.cbData == id_bytes.size() && e->SubjectIdentifier.pbData &&
+            tt_mem_readable(e->SubjectIdentifier.pbData, e->SubjectIdentifier.cbData) &&
+            memcmp(e->SubjectIdentifier.pbData, id_bytes.data(), id_bytes.size()) == 0)
+            return e;
+    }
+    tt_set_last_error(E_NOT_FOUND);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_CryptEnumOIDFunction(DWORD dwEncodingType, const char *pszFuncName,
+                                           const char *pszOID, DWORD dwFlags, void *pvArg, void *pfnEnumOIDFunc)
+{
+    (void)dwEncodingType; (void)pszFuncName; (void)pszOID; (void)dwFlags; (void)pvArg;
+    if (!pfnEnumOIDFunc || !tt_mem_readable(pfnEnumOIDFunc, 1)) return fail(E_INVALIDARG_);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptLoadSip(const void *pgSubject, DWORD dwFlags, void *pSipDispatch)
+{
+    auto fn = api<BOOL (WINAPI *)(const void *, DWORD, void *)>("crypt32", "CryptSIPLoad");
+    return fn ? fn(pgSubject, dwFlags, pSipDispatch) : fail(E_NOTIMPL_);
+}
+
+static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPara, void *pVerifyPara,
+                                         DWORD dwSignerIndex, const BYTE *pbEncodedBlob, DWORD cbEncodedBlob,
+                                         DWORD dwPrevInnerContentType, DWORD *pdwMsgType, DWORD *pdwInnerContentType,
+                                         BYTE *pbDecoded, DWORD *pcbDecoded, void **phMsgCertStore,
+                                         const CERT_CONTEXT **ppSignerCert)
+{
+    (void)pDecryptPara; (void)dwPrevInnerContentType;
+    if (pdwMsgType) {
+        if (!tt_mem_writable(pdwMsgType, sizeof(DWORD))) return fail(E_INVALIDARG_);
+        *pdwMsgType = 0;
+    }
+    if (pdwInnerContentType) {
+        if (!tt_mem_writable(pdwInnerContentType, sizeof(DWORD))) return fail(E_INVALIDARG_);
+        *pdwInnerContentType = 0;
+    }
+    if (phMsgCertStore) {
+        if (!tt_mem_writable(phMsgCertStore, sizeof(void *))) return fail(E_INVALIDARG_);
+        *phMsgCertStore = nullptr;
+    }
+    if (ppSignerCert) {
+        if (!tt_mem_writable(ppSignerCert, sizeof(void *))) return fail(E_INVALIDARG_);
+        *ppSignerCert = nullptr;
+    }
+    if (pcbDecoded && !tt_mem_writable(pcbDecoded, sizeof(DWORD))) return fail(E_INVALIDARG_);
+    if (!pbEncodedBlob || cbEncodedBlob == 0 || !tt_mem_readable(pbEncodedBlob, cbEncodedBlob))
+        return fail(E_INVALIDARG_);
+    if (!dwMsgTypeFlags) return fail(E_INVALIDARG_);
+
+    auto open_dec = api<void *(WINAPI *)(DWORD, DWORD, DWORD, ULONG_PTR, void *, void *)>("crypt32", "CryptMsgOpenToDecode");
+    auto update = api<BOOL (WINAPI *)(void *, const BYTE *, DWORD, BOOL)>("crypt32", "CryptMsgUpdate");
+    auto get_param = api<BOOL (WINAPI *)(void *, DWORD, DWORD, void *, DWORD *)>("crypt32", "CryptMsgGetParam");
+    auto close_msg = api<BOOL (WINAPI *)(void *)>("crypt32", "CryptMsgClose");
+    if (!open_dec || !update || !get_param || !close_msg) return fail(E_NOTIMPL_);
+
+    void *hmsg = open_dec(0x00010001u /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */, 0, 0, 0, nullptr, nullptr);
+    if (!hmsg) return FALSE;
+    if (!update(hmsg, pbEncodedBlob, cbEncodedBlob, TRUE)) {
+        DWORD e = tt_get_last_error();
+        close_msg(hmsg);
+        return fail(e ? e : E_ASN1_CORRUPT);
+    }
+
+    DWORD mtype = 0, cb_mt = sizeof(mtype);
+    if (!get_param(hmsg, 1 /* CMSG_TYPE_PARAM */, 0, &mtype, &cb_mt)) {
+        close_msg(hmsg);
+        return fail(E_ASN1_CORRUPT);
+    }
+    DWORD flag_bit = (mtype >= 1 && mtype <= 6) ? (1u << (mtype - 1)) : 0;
+    if (pdwMsgType) *pdwMsgType = mtype;
+    if (flag_bit && !(dwMsgTypeFlags & flag_bit)) {
+        close_msg(hmsg);
+        return fail(E_UNEXPECTED_ENCODING);
+    }
+
+    if (mtype == 2 /* CMSG_SIGNED */ && pVerifyPara) {
+        auto ver_sig = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, BYTE *, DWORD *, const CERT_CONTEXT **)>("crypt32", "CryptVerifyMessageSignature");
+        if (ver_sig) {
+            BOOL ok = ver_sig(pVerifyPara, dwSignerIndex, pbEncodedBlob, cbEncodedBlob, pbDecoded, pcbDecoded, ppSignerCert);
+            DWORD e = tt_get_last_error();
+            close_msg(hmsg);
+            if (!ok) tt_set_last_error(e);
+            return ok;
+        }
+    }
+
+    if (pcbDecoded) {
+        DWORD need = 0;
+        if (get_param(hmsg, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &need)) {
+            DWORD cap = *pcbDecoded;
+            *pcbDecoded = need;
+            if (pbDecoded) {
+                if (cap < need) { close_msg(hmsg); return fail(234 /* ERROR_MORE_DATA */); }
+                if (!tt_mem_writable(pbDecoded, need)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
+                get_param(hmsg, 2, 0, pbDecoded, &need);
+            }
+        }
+    }
+    if (pdwInnerContentType) *pdwInnerContentType = 1 /* CMSG_DATA */;
+    close_msg(hmsg);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptSignMessageWithKey(void *pSignPara, const BYTE *pbToBeSigned, DWORD cbToBeSigned,
+                                              BYTE *pbSignedBlob, DWORD *pcbSignedBlob)
+{
+    if (!pSignPara || !tt_mem_readable(pSignPara, sizeof(CRYPT_KEY_SIGN_MESSAGE_PARA_)) ||
+        !pcbSignedBlob || !tt_mem_writable(pcbSignedBlob, sizeof(DWORD)))
+        return fail(E_INVALIDARG_);
+    if (cbToBeSigned && (!pbToBeSigned || !tt_mem_readable(pbToBeSigned, cbToBeSigned)))
+        return fail(E_INVALIDARG_);
+    CRYPT_KEY_SIGN_MESSAGE_PARA_ sp{};
+    memcpy(&sp, pSignPara, sizeof(sp));
+    if (sp.cbSize < sizeof(CRYPT_KEY_SIGN_MESSAGE_PARA_) || !sp.hCryptProv)
+        return fail(E_INVALIDARG_);
+
+    auto create_hash = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, ULONG_PTR, DWORD, ULONG_PTR *)>("advapi32", "CryptCreateHash");
+    auto hash_data = api<BOOL (WINAPI *)(ULONG_PTR, const BYTE *, DWORD, DWORD)>("advapi32", "CryptHashData");
+    auto sign_hash = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, const WCHAR *, DWORD, BYTE *, DWORD *)>("advapi32", "CryptSignHashW");
+    auto destroy_hash = api<BOOL (WINAPI *)(ULONG_PTR)>("advapi32", "CryptDestroyHash");
+    if (!create_hash || !hash_data || !sign_hash || !destroy_hash) return fail(E_NOTIMPL_);
+
+    DWORD alg = 0x8004 /* CALG_SHA1 */;
+    if (sp.HashAlgorithm.pszObjId && tt_mem_readable(sp.HashAlgorithm.pszObjId, 1)) {
+        if (!strcmp(sp.HashAlgorithm.pszObjId, "2.16.840.1.101.3.4.2.1")) alg = 0x800C /* CALG_SHA_256 */;
+        else if (!strcmp(sp.HashAlgorithm.pszObjId, "1.2.840.113549.2.5")) alg = 0x8003 /* CALG_MD5 */;
+    }
+    ULONG_PTR hh = 0;
+    if (!create_hash(sp.hCryptProv, alg, 0, 0, &hh)) return FALSE;
+    if (cbToBeSigned && !hash_data(hh, pbToBeSigned, cbToBeSigned, 0)) {
+        DWORD e = tt_get_last_error(); destroy_hash(hh); return fail(e);
+    }
+    DWORD sig_len = 0;
+    if (!sign_hash(hh, sp.dwKeySpec ? sp.dwKeySpec : 2, nullptr, 0, nullptr, &sig_len)) {
+        DWORD e = tt_get_last_error(); destroy_hash(hh); return fail(e);
+    }
+    DWORD cap = *pcbSignedBlob;
+    *pcbSignedBlob = sig_len;
+    if (!pbSignedBlob) { destroy_hash(hh); return TRUE; }
+    if (cap < sig_len) { destroy_hash(hh); return fail(234 /* ERROR_MORE_DATA */); }
+    if (!tt_mem_writable(pbSignedBlob, sig_len)) { destroy_hash(hh); return fail(E_INVALIDARG_); }
+    BOOL ok = sign_hash(hh, sp.dwKeySpec ? sp.dwKeySpec : 2, nullptr, 0, pbSignedBlob, &sig_len);
+    DWORD e = tt_get_last_error();
+    destroy_hash(hh);
+    if (!ok) tt_set_last_error(e);
+    else *pcbSignedBlob = sig_len;
+    return ok;
+}
+
+static WINAPI BOOL tt_CryptVerifyMessageSignatureWithKey(void *pVerifyPara, void *pPublicKeyInfo,
+                                                         const BYTE *pbSignedBlob, DWORD cbSignedBlob,
+                                                         BYTE *pbDecoded, DWORD *pcbDecoded)
+{
+    if (!pVerifyPara || !tt_mem_readable(pVerifyPara, sizeof(CRYPT_KEY_VERIFY_MESSAGE_PARA_)) ||
+        !pbSignedBlob || cbSignedBlob == 0 || !tt_mem_readable(pbSignedBlob, cbSignedBlob))
+        return fail(E_INVALIDARG_);
+    if (pcbDecoded && !tt_mem_writable(pcbDecoded, sizeof(DWORD))) return fail(E_INVALIDARG_);
+    if (pbDecoded && (!pcbDecoded || (*pcbDecoded && !tt_mem_writable(pbDecoded, *pcbDecoded))))
+        return fail(E_INVALIDARG_);
+    (void)pPublicKeyInfo;
+    return fail(NTE_BAD_SIGNATURE_);
+}
+
+static WINAPI BOOL tt_CryptExportPKCS8(ULONG_PTR hCryptProv, DWORD dwKeySpec, char *pszPrivateKeyObjId,
+                                       DWORD dwFlags, void *pvAuxInfo, BYTE *pbPrivateKeyBlob,
+                                       DWORD *pcbPrivateKeyBlob)
+{
+    (void)pszPrivateKeyObjId; (void)dwFlags; (void)pvAuxInfo;
+    if (!hCryptProv || !pcbPrivateKeyBlob || !tt_mem_writable(pcbPrivateKeyBlob, sizeof(DWORD)))
+        return fail(E_INVALIDARG_);
+    if (pbPrivateKeyBlob && *pcbPrivateKeyBlob && !tt_mem_writable(pbPrivateKeyBlob, *pcbPrivateKeyBlob))
+        return fail(E_INVALIDARG_);
+    auto get_uk = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, ULONG_PTR *)>("advapi32", "CryptGetUserKey");
+    auto exp_k = api<BOOL (WINAPI *)(ULONG_PTR, ULONG_PTR, DWORD, DWORD, BYTE *, DWORD *)>("advapi32", "CryptExportKey");
+    auto des_k = api<BOOL (WINAPI *)(ULONG_PTR)>("advapi32", "CryptDestroyKey");
+    if (!get_uk || !exp_k || !des_k) return fail(E_NOTIMPL_);
+    ULONG_PTR hk = 0;
+    if (!get_uk(hCryptProv, dwKeySpec ? dwKeySpec : 1, &hk)) return FALSE;
+    DWORD need = 0;
+    BOOL ok = exp_k(hk, 0, 7 /* PRIVATEKEYBLOB */, 0, nullptr, &need);
+    if (!ok) { DWORD e = tt_get_last_error(); des_k(hk); return fail(e ? e : NTE_BAD_KEY_); }
+    DWORD cap = *pcbPrivateKeyBlob;
+    *pcbPrivateKeyBlob = need;
+    if (!pbPrivateKeyBlob) { des_k(hk); return TRUE; }
+    if (cap < need) { des_k(hk); return fail(234 /* ERROR_MORE_DATA */); }
+    ok = exp_k(hk, 0, 7, 0, pbPrivateKeyBlob, &need);
+    DWORD e = tt_get_last_error();
+    des_k(hk);
+    if (!ok) tt_set_last_error(e);
+    else *pcbPrivateKeyBlob = need;
+    return ok;
+}
+
+static WINAPI BOOL tt_CryptImportPKCS8(CRYPT_PKCS8_IMPORT_PARAMS_ sPrivateKeyAndParams, DWORD dwFlags,
+                                       ULONG_PTR *phCryptProv, void *pvAuxInfo)
+{
+    (void)dwFlags; (void)pvAuxInfo;
+    if (phCryptProv) {
+        if (!tt_mem_writable(phCryptProv, sizeof(ULONG_PTR))) return fail(E_INVALIDARG_);
+        *phCryptProv = 0;
+    }
+    if (!sPrivateKeyAndParams.PrivateKey.pbData || sPrivateKeyAndParams.PrivateKey.cbData == 0 ||
+        !tt_mem_readable(sPrivateKeyAndParams.PrivateKey.pbData, sPrivateKeyAndParams.PrivateKey.cbData))
+        return fail(E_INVALIDARG_);
+    return fail(E_ASN1_CORRUPT);
+}
+
+/* ================================================================== I_Crypt* remaining internal helpers */
+
+static WINAPI ULONG_PTR tt_I_CryptGetDefaultCryptProvForEncrypt(DWORD aiPubKey, DWORD aiEncrypt, DWORD dwFlags)
+{
+    (void)aiEncrypt; (void)dwFlags;
+    return tt_I_CryptGetDefaultCryptProv(aiPubKey);
+}
+
+static WINAPI BOOL tt_I_CryptInsertLruEntry(void *hEntry, void *pvReserved)
+{
+    (void)pvReserved;
+    if (!hEntry || !tt_mem_readable(hEntry, sizeof(DWORD))) return fail(E_INVALIDARG_);
+    return TRUE;
+}
+
+static WINAPI void tt_I_CryptReleaseLruEntry(void *hEntry)
+{
+    (void)hEntry;
+}
+
+static WINAPI void tt_I_CryptUninstallOssGlobal(DWORD handle)
+{
+    tt::ScopedLock lk(oss_lock);
+    if (handle > 0 && handle <= g_oss_globals.size())
+        g_oss_globals[handle - 1] = nullptr;
+}
+
+/* ================================================================== Crypt*U / Reg*U Win9x Unicode wrappers */
+
+static WINAPI BOOL tt_CryptEnumProvidersU(DWORD idx, DWORD *res, DWORD flags, DWORD *type, WCHAR *name, DWORD *cb)
+{
+    auto fn = api<BOOL (WINAPI *)(DWORD, DWORD *, DWORD, DWORD *, WCHAR *, DWORD *)>("advapi32", "CryptEnumProvidersW");
+    return fn ? fn(idx, res, flags, type, name, cb) : fail(E_NOTIMPL_);
+}
+static WINAPI BOOL tt_CryptSetProviderU(const WCHAR *name, DWORD type)
+{
+    auto fn = api<BOOL (WINAPI *)(const WCHAR *, DWORD)>("advapi32", "CryptSetProviderW");
+    return fn ? fn(name, type) : fail(E_NOTIMPL_);
+}
+static WINAPI BOOL tt_CryptSignHashU(ULONG_PTR hh, DWORD keyspec, const WCHAR *desc, DWORD flags, BYTE *sig, DWORD *siglen)
+{
+    auto fn = api<BOOL (WINAPI *)(ULONG_PTR, DWORD, const WCHAR *, DWORD, BYTE *, DWORD *)>("advapi32", "CryptSignHashW");
+    return fn ? fn(hh, keyspec, desc, flags, sig, siglen) : fail(E_NOTIMPL_);
+}
+static WINAPI BOOL tt_CryptVerifySignatureU(ULONG_PTR hh, const BYTE *sig, DWORD siglen, ULONG_PTR hpub, const WCHAR *desc, DWORD flags)
+{
+    auto fn = api<BOOL (WINAPI *)(ULONG_PTR, const BYTE *, DWORD, ULONG_PTR, const WCHAR *, DWORD)>("advapi32", "CryptVerifySignatureW");
+    return fn ? fn(hh, sig, siglen, hpub, desc, flags) : fail(E_NOTIMPL_);
+}
+static WINAPI LONG tt_RegCreateKeyExU(HANDLE hk, const WCHAR *sub, DWORD res, WCHAR *cls, DWORD opts, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
+{
+    auto fn = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
+    return fn ? fn(hk, sub, res, cls, opts, sam, sa, out, disp) : 120;
+}
+static WINAPI LONG tt_RegCreateHKCUKeyExU(HANDLE hk, const WCHAR *sub, DWORD res, WCHAR *cls, DWORD opts, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
+{
+    return tt_RegCreateKeyExU(hk ? hk : (HANDLE)(LONG_PTR)(int)0x80000001, sub, res, cls, opts, sam, sa, out, disp);
+}
+static WINAPI LONG tt_RegOpenKeyExU(HANDLE hk, const WCHAR *sub, DWORD opts, DWORD sam, HANDLE *out)
+{
+    auto fn = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
+    return fn ? fn(hk, sub, opts, sam, out) : 120;
+}
+static WINAPI LONG tt_RegOpenHKCUKeyExU(HANDLE hk, const WCHAR *sub, DWORD opts, DWORD sam, HANDLE *out)
+{
+    return tt_RegOpenKeyExU(hk ? hk : (HANDLE)(LONG_PTR)(int)0x80000001, sub, opts, sam, out);
+}
+static WINAPI LONG tt_RegDeleteValueU(HANDLE hk, const WCHAR *val)
+{
+    auto fn = api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteValueW");
+    return fn ? fn(hk, val) : 120;
+}
+static WINAPI LONG tt_RegEnumValueU(HANDLE hk, DWORD idx, WCHAR *name, DWORD *cch, DWORD *res, DWORD *type, BYTE *data, DWORD *cb)
+{
+    auto fn = api<LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegEnumValueW");
+    return fn ? fn(hk, idx, name, cch, res, type, data, cb) : 120;
+}
+static WINAPI LONG tt_RegQueryInfoKeyU(HANDLE hk, WCHAR *cls, DWORD *ccls, DWORD *res, DWORD *nsub, DWORD *maxsub, DWORD *maxcls, DWORD *nval, DWORD *maxvn, DWORD *maxvd, DWORD *sd, void *ft)
+{
+    auto fn = api<LONG (WINAPI *)(HANDLE, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, void *)>("advapi32", "RegQueryInfoKeyW");
+    return fn ? fn(hk, cls, ccls, res, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft) : 120;
+}
+static WINAPI LONG tt_RegQueryValueExU(HANDLE hk, const WCHAR *val, DWORD *res, DWORD *type, BYTE *data, DWORD *cb)
+{
+    auto fn = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
+    return fn ? fn(hk, val, res, type, data, cb) : 120;
+}
+static WINAPI LONG tt_RegSetValueExU(HANDLE hk, const WCHAR *val, DWORD res, DWORD type, const BYTE *data, DWORD cb)
+{
+    auto fn = api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
+    return fn ? fn(hk, val, res, type, data, cb) : 120;
+}
+
 TT_EXPORTS("crypt32", crypt32_ext,
     TT_X(CertAddEncodedCertificateToSystemStoreA), TT_X(CertAddEncodedCertificateToSystemStoreW),
     TT_X(CertRegisterSystemStore), TT_X(CertUnregisterSystemStore),
     TT_X(CertRegisterPhysicalStore), TT_X(CertUnregisterPhysicalStore), TT_X(CertEnumPhysicalStore),
-    TT_X(CertVerifyCTLUsage), TT_X(CryptFindCertificateKeyProvInfo), TT_X(CryptSetKeyIdentifierProperty),
+    TT_X(CertVerifyCTLUsage), TT_X(CertFindSubjectInCTL),
+    TT_X(CryptFindCertificateKeyProvInfo), TT_X(CryptSetKeyIdentifierProperty),
+    TT_X(CryptCreateAsyncHandle), TT_X(CryptCloseAsyncHandle),
+    TT_X(CryptGetAsyncParam), TT_X(CryptSetAsyncParam),
+    TT_X(CryptDecodeMessage), TT_X(CryptEnumOIDFunction),
+    TT_X(CryptExportPKCS8), TT_X(CryptImportPKCS8), TT_X(CryptLoadSip),
+    TT_X(CryptSignMessageWithKey), TT_X(CryptVerifyMessageSignatureWithKey),
+    TT_X(CryptEnumProvidersU), TT_X(CryptSetProviderU),
+    TT_X(CryptSignHashU), TT_X(CryptVerifySignatureU),
+    TT_X(RegCreateHKCUKeyExU), TT_X(RegCreateKeyExU), TT_X(RegDeleteValueU),
+    TT_X(RegEnumValueU), TT_X(RegOpenHKCUKeyExU), TT_X(RegOpenKeyExU),
+    TT_X(RegQueryInfoKeyU), TT_X(RegQueryValueExU), TT_X(RegSetValueExU),
     TT_X(I_CertUpdateStore),
     TT_X(I_CryptAllocTls), TT_X(I_CryptDetachTls), TT_X(I_CryptGetTls), TT_X(I_CryptSetTls), TT_X(I_CryptFreeTls),
     TT_X(I_CryptCreateLruCache), TT_X(I_CryptCreateLruEntry), TT_X(I_CryptFindLruEntry),
     TT_X(I_CryptFindLruEntryData), TT_X(I_CryptFlushLruCache), TT_X(I_CryptFreeLruCache),
-    TT_X(I_CryptGetDefaultCryptProv), TT_X(I_CryptReadTrustedPublisherDWORDValueFromRegistry),
-    TT_X(I_CryptInstallOssGlobal), TT_X(I_CryptGetOssGlobal),
+    TT_X(I_CryptInsertLruEntry), TT_X(I_CryptReleaseLruEntry),
+    TT_X(I_CryptGetDefaultCryptProv), TT_X(I_CryptGetDefaultCryptProvForEncrypt),
+    TT_X(I_CryptReadTrustedPublisherDWORDValueFromRegistry),
+    TT_X(I_CryptInstallOssGlobal), TT_X(I_CryptGetOssGlobal), TT_X(I_CryptUninstallOssGlobal),
     TT_X(I_CryptInstallAsn1Module), TT_X(I_CryptUninstallAsn1Module),
     TT_X(I_CryptGetAsn1Decoder), TT_X(I_CryptGetAsn1Encoder))

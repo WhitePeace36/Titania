@@ -2046,6 +2046,409 @@ static WINAPI HRESULT tt_HlinkCreateExtensionServices(const WCHAR *pwzAdditional
     return hr;
 }
 
+static WINAPI HRESULT tt_HlinkSetSpecialReference(ULONG uReference, const WCHAR *pwzReference)
+{
+    const char16_t *val_name = nullptr;
+    switch (uReference) {
+    case HLSR_HOME_:          val_name = u"Start Page"; break;
+    case HLSR_SEARCHPAGE_:    val_name = u"Search Page"; break;
+    case HLSR_HISTORYFOLDER_: return E_NOTIMPL;
+    default:                  return E_INVALIDARG_;
+    }
+
+    std::u16string ref;
+    if (pwzReference && !read_guest_wstr_hl(pwzReference, ref)) return E_INVALIDARG_;
+
+    auto regcreate = api_hl<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
+    auto regset = api_hl<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
+    auto regdel = api_hl<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteValueW");
+    auto regclose = api_hl<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    if (!regcreate || !regset || !regclose) return E_FAIL_;
+
+    const HANDLE hkcu = (HANDLE)(ULONG_PTR)0x80000001u;
+    static const char16_t kMain[] = u"Software\\Microsoft\\Internet Explorer\\Main";
+    HANDLE hkey = nullptr;
+    LONG r = regcreate(hkcu, (const WCHAR *)kMain, 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &hkey, nullptr);
+    if (r != 0 || !hkey) return (HRESULT)(0x80070000u | (r ? (DWORD)r : 5u));
+
+    if (!pwzReference) {
+        r = regdel ? regdel(hkey, (const WCHAR *)val_name) : 0;
+        if (r == 2 /* ERROR_FILE_NOT_FOUND */) r = 0;
+    } else {
+        DWORD bytes = (DWORD)((ref.size() + 1) * sizeof(WCHAR));
+        r = regset(hkey, (const WCHAR *)val_name, 0, 1 /* REG_SZ */, (const BYTE *)ref.c_str(), bytes);
+    }
+    regclose(hkey);
+    return r == 0 ? S_OK : (HRESULT)(0x80070000u | (DWORD)r);
+}
+
+static WINAPI HRESULT tt_HlinkOnRenameDocument(DWORD dwReserved, IHlinkBrowseContext_hl *pihlbc,
+                                               ttcom::IMoniker *pimkOld, ttcom::IMoniker *pimkNew)
+{
+    (void)dwReserved;
+    if (!pihlbc || !pimkOld || !pimkNew) return E_INVALIDARG_;
+    if (!tt_mem_readable(pihlbc, sizeof(void *)) ||
+        !tt_mem_readable(pimkOld, sizeof(void *)) ||
+        !tt_mem_readable(pimkNew, sizeof(void *)))
+        return E_INVALIDARG_;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_HlinkResolveStringForData(const WCHAR *pwzReference, DWORD reserved,
+                                                   ttcom::IBindCtx *pibc, ULONG cFmtetc,
+                                                   FORMATETC_hl *rgFmtetc, IBindStatusCallback_hl *pibsc,
+                                                   ttcom::IMoniker *pimkBase)
+{
+    if (!pwzReference) return E_INVALIDARG_;
+    std::u16string ref;
+    if (!read_guest_wstr_hl(pwzReference, ref) || ref.empty()) return E_INVALIDARG_;
+
+    ttcom::IBindCtx *local_bc = nullptr;
+    ttcom::IBindCtx *bc = pibc;
+    if (!bc) {
+        auto cbc = api_hl<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+        if (cbc) cbc(0, &local_bc);
+        bc = local_bc;
+    }
+
+    ttcom::IMoniker *mk = nullptr;
+    ULONG eaten = 0;
+    HRESULT hr = tt_HlinkParseDisplayName(bc, (const WCHAR *)ref.c_str(), FALSE, &eaten, &mk);
+    if (SUCCEEDED(hr) && mk) {
+        hr = tt_HlinkResolveMonikerForData(mk, reserved, bc, cFmtetc, rgFmtetc, pibsc, pimkBase);
+        mk->Release();
+    }
+    if (local_bc) local_bc->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_OleSaveToStreamEx(tt::IUnknown *piunk, IStream_hl *pistm, BOOL fClearDirty)
+{
+    if (!piunk || !pistm) return E_INVALIDARG_;
+    if (!tt_mem_readable(piunk, sizeof(void *)) || !tt_mem_readable(pistm, sizeof(void *)))
+        return E_INVALIDARG_;
+    IPersistStream_hl *ps = nullptr;
+    HRESULT hr = piunk->QueryInterface(IID_IPersistStream_hl, (void **)&ps);
+    if (FAILED(hr) || !ps) return FAILED(hr) ? hr : E_NOINTERFACE;
+
+    GUID clsid{};
+    hr = ps->GetClassID(&clsid);
+    if (SUCCEEDED(hr)) {
+        ULONG written = 0;
+        hr = pistm->Write(&clsid, sizeof(GUID), &written);
+        if (SUCCEEDED(hr)) hr = ps->Save(pistm, fClearDirty);
+    }
+    ps->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_HlinkPreprocessMoniker(ttcom::IBindCtx *pibc, ttcom::IMoniker *pimkIn,
+                                                ttcom::IMoniker **ppimkOut)
+{
+    (void)pibc;
+    if (!ppimkOut || !tt_mem_writable(ppimkOut, sizeof(ttcom::IMoniker *))) return E_INVALIDARG_;
+    *ppimkOut = nullptr;
+    if (!pimkIn || !tt_mem_readable(pimkIn, sizeof(void *))) return E_INVALIDARG_;
+    pimkIn->AddRef();
+    *ppimkOut = pimkIn;
+    return S_OK;
+}
+
+static bool w_ieq_hl(char16_t a, char16_t b)
+{
+    if (a >= 'A' && a <= 'Z') a = (char16_t)(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = (char16_t)(b - 'A' + 'a');
+    return a == b;
+}
+
+static WINAPI HRESULT tt_HlinkGetValueFromParams(const WCHAR *pwzParams, const WCHAR *pwzName,
+                                                 WCHAR **ppwzValue)
+{
+    if (!ppwzValue || !tt_mem_writable(ppwzValue, sizeof(WCHAR *))) return E_INVALIDARG_;
+    *ppwzValue = nullptr;
+    if (!pwzParams || !pwzName) return E_INVALIDARG_;
+
+    std::u16string params, name;
+    if (!read_guest_wstr_hl(pwzParams, params) || !read_guest_wstr_hl(pwzName, name) || name.empty())
+        return E_INVALIDARG_;
+
+    size_t i = 0;
+    if (i < params.size() && params[i] == '?') i++;
+    while (i < params.size()) {
+        while (i < params.size() && (params[i] == '&' || params[i] == ';' || params[i] == ' ')) i++;
+        size_t key_start = i;
+        while (i < params.size() && params[i] != '=' && params[i] != '&' && params[i] != ';') i++;
+        size_t key_end = i;
+        std::u16string val;
+        if (i < params.size() && params[i] == '=') {
+            i++;
+            size_t val_start = i;
+            while (i < params.size() && params[i] != '&' && params[i] != ';') i++;
+            val = params.substr(val_start, i - val_start);
+        }
+        if (key_end - key_start == name.size()) {
+            bool eq = true;
+            for (size_t k = 0; k < name.size(); k++) {
+                if (!w_ieq_hl(params[key_start + k], name[k])) { eq = false; break; }
+            }
+            if (eq) {
+                *ppwzValue = co_dup_u16(val);
+                return *ppwzValue ? S_OK : E_OUTOFMEMORY_;
+            }
+        }
+    }
+    return S_FALSE;
+}
+
+static std::string u16_to_utf8_hl(const std::u16string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (char16_t c : s) {
+        if (c < 0x80) out.push_back((char)c);
+        else if (c < 0x800) {
+            out.push_back((char)(0xC0 | (c >> 6)));
+            out.push_back((char)(0x80 | (c & 0x3F)));
+        } else {
+            out.push_back((char)(0xE0 | (c >> 12)));
+            out.push_back((char)(0x80 | ((c >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (c & 0x3F)));
+        }
+    }
+    return out;
+}
+
+static std::u16string utf8_to_u16_hl(const std::string &s)
+{
+    std::u16string out;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { out.push_back(c); i++; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            out.push_back((char16_t)(((c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F)));
+            i += 2;
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            out.push_back((char16_t)(((c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F)));
+            i += 3;
+        } else { out.push_back('?'); i++; }
+    }
+    return out;
+}
+
+static WINAPI HRESULT tt_HlinkCreateShortcutFromString(DWORD grfHLSHORTCUTF, const WCHAR *pwzTarget,
+                                                       const WCHAR *pwzLocation, const WCHAR *pwzDir,
+                                                       const WCHAR *pwzFileName, WCHAR **ppwzShortcutFile,
+                                                       DWORD dwReserved)
+{
+    (void)grfHLSHORTCUTF; (void)dwReserved;
+    if (!ppwzShortcutFile || !tt_mem_writable(ppwzShortcutFile, sizeof(WCHAR *))) return E_INVALIDARG_;
+    *ppwzShortcutFile = nullptr;
+    if (!pwzTarget || !pwzDir || !pwzFileName) return E_INVALIDARG_;
+
+    std::u16string target, loc, dir, fname;
+    if (!read_guest_wstr_hl(pwzTarget, target) || target.empty()) return E_INVALIDARG_;
+    if (pwzLocation && !read_guest_wstr_hl(pwzLocation, loc)) return E_INVALIDARG_;
+    if (!read_guest_wstr_hl(pwzDir, dir) || dir.empty()) return E_INVALIDARG_;
+    if (!read_guest_wstr_hl(pwzFileName, fname) || fname.empty()) return E_INVALIDARG_;
+
+    std::u16string full = dir;
+    if (!full.empty() && full.back() != '\\' && full.back() != '/') full.push_back('\\');
+    full += fname;
+    bool has_url_ext = (full.size() >= 4 &&
+                        full[full.size() - 4] == '.' &&
+                        w_ieq_hl(full[full.size() - 3], 'u') &&
+                        w_ieq_hl(full[full.size() - 2], 'r') &&
+                        w_ieq_hl(full[full.size() - 1], 'l'));
+    if (!has_url_ext) full += u".url";
+
+    auto create_file = api_hl<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto write_file = api_hl<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+    auto close_handle = api_hl<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!create_file || !write_file || !close_handle) return E_FAIL_;
+
+    HANDLE hf = create_file((const WCHAR *)full.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
+                            2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (!hf || hf == (HANDLE)(LONG_PTR)-1) {
+        DWORD e = tt_get_last_error();
+        return (HRESULT)(0x80070000u | (e ? e : 5u));
+    }
+
+    std::u16string url = target;
+    if (!loc.empty()) { url.push_back('#'); url += loc; }
+    std::string content = "[InternetShortcut]\r\nURL=" + u16_to_utf8_hl(url) + "\r\n";
+    DWORD written = 0;
+    BOOL ok = write_file(hf, content.data(), (DWORD)content.size(), &written, nullptr);
+    DWORD err = ok ? 0 : tt_get_last_error();
+    close_handle(hf);
+    if (!ok || written != (DWORD)content.size())
+        return (HRESULT)(0x80070000u | (err ? err : 29u));
+
+    *ppwzShortcutFile = co_dup_u16(full);
+    return *ppwzShortcutFile ? S_OK : E_OUTOFMEMORY_;
+}
+
+static WINAPI HRESULT tt_HlinkCreateShortcutFromMoniker(DWORD grfHLSHORTCUTF, ttcom::IMoniker *pimkTarget,
+                                                        const WCHAR *pwzLocation, const WCHAR *pwzDir,
+                                                        const WCHAR *pwzFileName, WCHAR **ppwzShortcutFile,
+                                                        DWORD dwReserved)
+{
+    if (!ppwzShortcutFile || !tt_mem_writable(ppwzShortcutFile, sizeof(WCHAR *))) return E_INVALIDARG_;
+    *ppwzShortcutFile = nullptr;
+    if (!pimkTarget || !tt_mem_readable(pimkTarget, sizeof(void *))) return E_INVALIDARG_;
+    std::u16string target = moniker_display_name(pimkTarget);
+    if (target.empty()) return E_FAIL_;
+    return tt_HlinkCreateShortcutFromString(grfHLSHORTCUTF, (const WCHAR *)target.c_str(),
+                                            pwzLocation, pwzDir, pwzFileName, ppwzShortcutFile, dwReserved);
+}
+
+static WINAPI HRESULT tt_HlinkCreateShortcut(DWORD grfHLSHORTCUTF, IHlink_hl *pihl, const WCHAR *pwzDir,
+                                             const WCHAR *pwzFileName, WCHAR **ppwzShortcutFile,
+                                             DWORD dwReserved)
+{
+    if (!ppwzShortcutFile || !tt_mem_writable(ppwzShortcutFile, sizeof(WCHAR *))) return E_INVALIDARG_;
+    *ppwzShortcutFile = nullptr;
+    if (!pihl || !tt_mem_readable(pihl, sizeof(void *))) return E_INVALIDARG_;
+    WCHAR *tgt = nullptr;
+    WCHAR *loc = nullptr;
+    HRESULT hr = pihl->GetStringReference(HLINKGETREF_DEFAULT_, &tgt, &loc);
+    if (FAILED(hr) || !tgt) {
+        if (tgt) co_free_hl(tgt);
+        if (loc) co_free_hl(loc);
+        return FAILED(hr) ? hr : E_FAIL_;
+    }
+    hr = tt_HlinkCreateShortcutFromString(grfHLSHORTCUTF, tgt, loc, pwzDir, pwzFileName, ppwzShortcutFile, dwReserved);
+    co_free_hl(tgt);
+    if (loc) co_free_hl(loc);
+    return hr;
+}
+
+static WINAPI HRESULT tt_HlinkResolveShortcutToString(const WCHAR *pwzShortcutFileName,
+                                                      WCHAR **ppwzTarget, WCHAR **ppwzLocation)
+{
+    if (ppwzTarget) {
+        if (!tt_mem_writable(ppwzTarget, sizeof(WCHAR *))) return E_INVALIDARG_;
+        *ppwzTarget = nullptr;
+    }
+    if (ppwzLocation) {
+        if (!tt_mem_writable(ppwzLocation, sizeof(WCHAR *))) return E_INVALIDARG_;
+        *ppwzLocation = nullptr;
+    }
+    if (!pwzShortcutFileName || (!ppwzTarget && !ppwzLocation)) return E_INVALIDARG_;
+
+    std::u16string fname;
+    if (!read_guest_wstr_hl(pwzShortcutFileName, fname) || fname.empty()) return E_INVALIDARG_;
+
+    auto create_file = api_hl<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto read_file = api_hl<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+    auto close_handle = api_hl<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!create_file || !read_file || !close_handle) return E_FAIL_;
+
+    HANDLE hf = create_file((const WCHAR *)fname.c_str(), 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */,
+                            nullptr, 3 /* OPEN_EXISTING */, 0x80, nullptr);
+    if (!hf || hf == (HANDLE)(LONG_PTR)-1) {
+        DWORD e = tt_get_last_error();
+        return (HRESULT)(0x80070000u | (e ? e : 2u));
+    }
+
+    std::string data;
+    char chunk[4096];
+    DWORD got = 0;
+    while (data.size() < 65536 && read_file(hf, chunk, sizeof(chunk), &got, nullptr) && got > 0)
+        data.append(chunk, got);
+    close_handle(hf);
+
+    std::string url_line;
+    bool in_section = false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        size_t eol = data.find('\n', pos);
+        if (eol == std::string::npos) eol = data.size();
+        std::string line = data.substr(pos, eol - pos);
+        pos = (eol < data.size()) ? eol + 1 : data.size();
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t s0 = 0;
+        while (s0 < line.size() && (line[s0] == ' ' || line[s0] == '\t')) s0++;
+        line = line.substr(s0);
+        if (line.empty() || line[0] == ';') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            std::string sec = line.substr(1, line.size() - 2);
+            for (char &ch : sec) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            in_section = (sec == "internetshortcut");
+            continue;
+        }
+        if (in_section && line.size() >= 4) {
+            std::string pfx = line.substr(0, 4);
+            for (char &ch : pfx) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+            if (pfx == "url=") {
+                url_line = line.substr(4);
+                break;
+            }
+        }
+    }
+    if (url_line.empty()) return E_FAIL_;
+
+    std::u16string full_url = utf8_to_u16_hl(url_line);
+    size_t hash = full_url.find('#');
+    std::u16string tgt = (hash == std::u16string::npos) ? full_url : full_url.substr(0, hash);
+    std::u16string loc = (hash == std::u16string::npos) ? std::u16string() : full_url.substr(hash + 1);
+
+    if (ppwzTarget) {
+        *ppwzTarget = co_dup_u16(tgt);
+        if (!*ppwzTarget) return E_OUTOFMEMORY_;
+    }
+    if (ppwzLocation && !loc.empty()) {
+        *ppwzLocation = co_dup_u16(loc);
+        if (!*ppwzLocation) {
+            if (ppwzTarget && *ppwzTarget) { co_free_hl(*ppwzTarget); *ppwzTarget = nullptr; }
+            return E_OUTOFMEMORY_;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_HlinkResolveShortcutToMoniker(const WCHAR *pwzShortcutFileName,
+                                                       ttcom::IMoniker **ppimkTarget,
+                                                       WCHAR **ppwzLocation)
+{
+    if (!ppimkTarget || !tt_mem_writable(ppimkTarget, sizeof(ttcom::IMoniker *))) return E_INVALIDARG_;
+    *ppimkTarget = nullptr;
+    if (ppwzLocation) {
+        if (!tt_mem_writable(ppwzLocation, sizeof(WCHAR *))) return E_INVALIDARG_;
+        *ppwzLocation = nullptr;
+    }
+    WCHAR *tgt = nullptr;
+    WCHAR *loc = nullptr;
+    HRESULT hr = tt_HlinkResolveShortcutToString(pwzShortcutFileName, &tgt, ppwzLocation ? &loc : nullptr);
+    if (FAILED(hr)) return hr;
+    std::u16string tgt_u16;
+    if (tgt) { read_guest_wstr_hl(tgt, tgt_u16); co_free_hl(tgt); }
+    hr = create_moniker_from_string_hl(tgt_u16, ppimkTarget);
+    if (FAILED(hr)) {
+        if (loc) co_free_hl(loc);
+        return hr;
+    }
+    if (ppwzLocation) *ppwzLocation = loc;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_HlinkResolveShortcut(const WCHAR *pwzShortcutFileName, IHlinkSite_hl *pihlsite,
+                                              DWORD dwSiteData, tt::IUnknown *piunkOuter,
+                                              const GUID *riid, void **ppvObj)
+{
+    if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
+    *ppvObj = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    WCHAR *tgt = nullptr;
+    WCHAR *loc = nullptr;
+    HRESULT hr = tt_HlinkResolveShortcutToString(pwzShortcutFileName, &tgt, &loc);
+    if (FAILED(hr)) return hr;
+    hr = tt_HlinkCreateFromString(tgt, loc, nullptr, pihlsite, dwSiteData, piunkOuter, riid, ppvObj);
+    if (tgt) co_free_hl(tgt);
+    if (loc) co_free_hl(loc);
+    return hr;
+}
+
 static WINAPI HRESULT tt_hlink_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_INVALIDARG_;
@@ -2088,8 +2491,20 @@ TT_EXPORTS("hlink", hlink,
     TT_X(HlinkResolveMonikerForData),
     TT_X(HlinkParseDisplayName),
     TT_X(HlinkGetSpecialReference),
+    TT_X(HlinkSetSpecialReference),
     TT_X(HlinkIsShortcut),
     TT_X(HlinkTranslateURL),
     TT_X(HlinkCreateExtensionServices),
+    TT_X(HlinkOnRenameDocument),
+    TT_X(HlinkResolveStringForData),
+    TT_X(OleSaveToStreamEx),
+    TT_X(HlinkCreateShortcut),
+    TT_X(HlinkResolveShortcut),
+    TT_X(HlinkResolveShortcutToString),
+    TT_X(HlinkCreateShortcutFromString),
+    TT_X(HlinkGetValueFromParams),
+    TT_X(HlinkCreateShortcutFromMoniker),
+    TT_X(HlinkResolveShortcutToMoniker),
+    TT_X(HlinkPreprocessMoniker),
     { "DllGetClassObject", (void *)tt_hlink_DllGetClassObject },
     { "DllCanUnloadNow", (void *)tt_hlink_DllCanUnloadNow })

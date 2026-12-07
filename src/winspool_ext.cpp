@@ -2951,7 +2951,865 @@ static WINAPI void tt_PrintUIEntryW(HWND hwnd, HINSTANCE hinst, LPCWSTR cmdline,
     }
 }
 
-/* ================================================================== Export tables (131 exports) */
+using LPBYTE = BYTE *;
+using LPDWORD = DWORD *;
+using HKEY = HANDLE;
+using HRESULT = LONG;
+constexpr HRESULT SPL_E_NOTIMPL_ = (HRESULT)0x80004001u;
+constexpr HRESULT SPL_S_OK_ = 0;
+
+static WINAPI DWORD tt_GetPrintProcessorCapabilities(LPWSTR pValueName, DWORD dwAttributes,
+                                                     LPBYTE pData, DWORD nSize, LPDWORD pcbNeeded)
+{
+    (void)dwAttributes;
+    NTSTATUS st = 0;
+    if (!pcbNeeded || !tt_probe_write_range(pcbNeeded, sizeof(DWORD), &st))
+        return ERR_INVALID_PARAM_;
+    if (pValueName && !tt_probe_read_range(pValueName, sizeof(WCHAR), &st))
+        return ERR_INVALID_PARAM_;
+    tt_wstr dt = lower_w(read_str_arg(pValueName, true));
+    if (!dt.empty() && dt != w_of(u"raw") && dt != w_of(u"text") &&
+        dt.find(w_of(u"nt emf")) != 0 && dt.find(w_of(u"raw")) != 0)
+        return ERR_INVALID_DATATYPE_;
+    struct caps1_t { DWORD dwLevel, dwNupOptions, dwPageOrderFlags, dwNumberOfCopies; };
+    *pcbNeeded = sizeof(caps1_t);
+    if (!pData || nSize < sizeof(caps1_t))
+        return ERR_INSUFF_BUF_;
+    if (!tt_probe_write_range(pData, sizeof(caps1_t), &st))
+        return ERR_INVALID_USER_BUF_;
+    caps1_t c = { 1, 1, 0, 1 };
+    memcpy(pData, &c, sizeof(c));
+    return ERR_SUCCESS_;
+}
+
+/* ================================================================== spoolss extensions (+131 -> 151/151) */
+
+namespace {
+template <typename Fn>
+static Fn ws_drv_fn(const char *name)
+{
+    return (Fn)tt_builtin_lookup("winspool.drv", name);
+}
+} /* anonymous namespace */
+
+static WINAPI BOOL spl_AbortPrinter(HANDLE h)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("AbortPrinter");
+    return fn ? fn(h) : FALSE;
+}
+static WINAPI BOOL spl_AddJobW(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD)>("AddJobW");
+    return fn ? fn(h, lvl, buf, cb, need) : FALSE;
+}
+static WINAPI BOOL spl_ClosePrinter(HANDLE h)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("ClosePrinter");
+    return fn ? fn(h) : FALSE;
+}
+static WINAPI BOOL spl_EndDocPrinter(HANDLE h)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("EndDocPrinter");
+    return fn ? fn(h) : FALSE;
+}
+static WINAPI BOOL spl_EndPagePrinter(HANDLE h)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("EndPagePrinter");
+    return fn ? fn(h) : FALSE;
+}
+static WINAPI BOOL spl_EnumFormsW(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD, LPDWORD)>("EnumFormsW");
+    return fn ? fn(h, lvl, buf, cb, need, ret) : FALSE;
+}
+static WINAPI BOOL spl_EnumPrintersW(DWORD flags, LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(DWORD, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD, LPDWORD)>("EnumPrintersW");
+    return fn ? fn(flags, name, lvl, buf, cb, need, ret) : FALSE;
+}
+static WINAPI BOOL spl_GetFormW(HANDLE h, LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD)>("GetFormW");
+    return fn ? fn(h, name, lvl, buf, cb, need) : FALSE;
+}
+static WINAPI BOOL spl_GetPrinterW(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD, LPBYTE, DWORD, LPDWORD)>("GetPrinterW");
+    return fn ? fn(h, lvl, buf, cb, need) : FALSE;
+}
+static WINAPI BOOL spl_GetPrinterDriverW(HANDLE h, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, LPWSTR, DWORD, LPBYTE, DWORD, LPDWORD)>("GetPrinterDriverW");
+    return fn ? fn(h, env, lvl, buf, cb, need) : FALSE;
+}
+static WINAPI BOOL spl_GetPrinterDriverExW(HANDLE h, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need,
+                                           DWORD client_major, DWORD client_minor, LPDWORD server_major, LPDWORD server_minor)
+{
+    (void)client_major; (void)client_minor;
+    NTSTATUS st = 0;
+    if (server_major && tt_probe_write_range(server_major, sizeof(DWORD), &st)) *server_major = 3;
+    if (server_minor && tt_probe_write_range(server_minor, sizeof(DWORD), &st)) *server_minor = 0;
+    return spl_GetPrinterDriverW(h, env, lvl, buf, cb, need);
+}
+static WINAPI BOOL spl_OpenPrinterW(LPWSTR name, HANDLE *ph, void *def)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(LPWSTR, HANDLE *, void *)>("OpenPrinterW");
+    return fn ? fn(name, ph, def) : FALSE;
+}
+static WINAPI BOOL spl_OpenPrinterExW(LPWSTR name, HANDLE *ph, void *def, void *client_info)
+{
+    (void)client_info;
+    return spl_OpenPrinterW(name, ph, def);
+}
+static WINAPI BOOL spl_OpenPrinterPortW(LPWSTR name, HANDLE *ph, void *def)
+{
+    return spl_OpenPrinterW(name, ph, def);
+}
+static WINAPI BOOL spl_ScheduleJob(HANDLE h, DWORD job_id)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, DWORD)>("ScheduleJob");
+    return fn ? fn(h, job_id) : FALSE;
+}
+static WINAPI DWORD spl_StartDocPrinterW(HANDLE h, DWORD lvl, LPBYTE di)
+{
+    auto fn = ws_drv_fn<DWORD (WINAPI *)(HANDLE, DWORD, LPBYTE)>("StartDocPrinterW");
+    return fn ? fn(h, lvl, di) : 0;
+}
+static WINAPI BOOL spl_StartPagePrinter(HANDLE h)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE)>("StartPagePrinter");
+    return fn ? fn(h) : FALSE;
+}
+static WINAPI BOOL spl_WritePrinter(HANDLE h, void *buf, DWORD cb, LPDWORD written)
+{
+    auto fn = ws_drv_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, LPDWORD)>("WritePrinter");
+    return fn ? fn(h, buf, cb, written) : FALSE;
+}
+static WINAPI HANDLE spl_AddPrinterExW(LPWSTR name, DWORD lvl, LPBYTE prn, void *client_info, DWORD client_lvl)
+{
+    (void)client_info; (void)client_lvl;
+    return tt_AddPrinterW(name, lvl, prn);
+}
+static WINAPI DWORD spl_DeletePrinterDataW(HANDLE h, LPWSTR value_name)
+{
+    static const char16_t kDef[] = u"PrinterDriverData";
+    return tt_DeletePrinterDataExW(h, (LPCWSTR)kDef, value_name);
+}
+static WINAPI DWORD spl_DeletePrinterKeyW(HANDLE h, LPCWSTR key_name)
+{
+    if (!h) return ERR_INVALID_HANDLE_;
+    NTSTATUS st = 0;
+    if (key_name && !tt_probe_read_range(key_name, sizeof(WCHAR), &st)) return ERR_INVALID_PARAM_;
+    tt_wstr sub = lower_w(read_str_arg(key_name, true));
+    spooler_state &s = S();
+    std::lock_guard<std::mutex> g(s.mu);
+    for (auto &pk : s.reg) {
+        if (sub.empty()) pk.second.clear();
+        else pk.second.erase(sub);
+    }
+    return ERR_SUCCESS_;
+}
+static WINAPI BOOL spl_FlushPrinter(HANDLE h, void *buf, DWORD cb, LPDWORD written, DWORD sleep_ms)
+{
+    (void)sleep_ms;
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    NTSTATUS st = 0;
+    if (written && !tt_probe_write_range(written, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
+    if (cb && (!buf || !tt_probe_read_range(buf, cb, &st))) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    if (written) *written = cb;
+    return TRUE;
+}
+static WINAPI BOOL spl_SetPortW(LPWSTR name, LPWSTR port_name, DWORD lvl, LPBYTE port_info)
+{
+    (void)lvl;
+    if (!is_local_server(name)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!port_name || !tt_probe_read_range(port_name, sizeof(WCHAR), &st) || !port_info || !tt_probe_read_range(port_info, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI DWORD spl_WaitForPrinterChange(HANDLE h, DWORD flags)
+{
+    (void)flags;
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return 0; }
+    return 0;
+}
+static WINAPI DWORD spl_PrinterMessageBoxW(HANDLE h, DWORD err, HWND hwnd, LPWSTR text, LPWSTR caption, DWORD type)
+{
+    (void)h; (void)err; (void)hwnd; (void)text; (void)caption; (void)type;
+    return 1 /* IDOK */;
+}
+static WINAPI BOOL spl_AddPerMachineConnectionW(LPCWSTR server, LPCWSTR printer, LPCWSTR print_server, LPCWSTR provider)
+{
+    (void)print_server; (void)provider;
+    if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    if (!printer) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    return tt_AddPrinterConnectionW((LPWSTR)printer);
+}
+static WINAPI BOOL spl_DeletePerMachineConnectionW(LPCWSTR server, LPCWSTR printer)
+{
+    if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    if (!printer) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    return tt_DeletePrinterConnectionW((LPWSTR)printer);
+}
+static WINAPI BOOL spl_EnumPerMachineConnectionsW(LPCWSTR server, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
+{
+    (void)buf; (void)cb;
+    NTSTATUS st = 0;
+    if (!is_local_server(server)) { tt_set_last_error(ERR_INVALID_PRN_NAME_); return FALSE; }
+    if (!need || !ret || !tt_probe_write_range(need, sizeof(DWORD), &st) || !tt_probe_write_range(ret, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    *need = 0; *ret = 0;
+    return TRUE;
+}
+static WINAPI void *spl_ReallocSplMem(void *old_mem, DWORD cb_old, DWORD cb_new)
+{
+    void *n = tt_DllAllocSplMem(cb_new);
+    if (!n) return nullptr;
+    if (old_mem) {
+        DWORD cp = cb_old < cb_new ? cb_old : cb_new;
+        if (cp) memcpy(n, old_mem, cp);
+        tt_DllFreeSplMem(old_mem);
+    }
+    return n;
+}
+static WINAPI BOOL spl_ReallocSplStr(LPWSTR *ppstr, LPCWSTR str)
+{
+    NTSTATUS st = 0;
+    if (!ppstr || !tt_probe_write_range(ppstr, sizeof(LPWSTR), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    if (str && !tt_probe_read_range(str, sizeof(WCHAR), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    LPWSTR copy = str ? tt_AllocSplStr(str) : nullptr;
+    if (str && !copy) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    if (*ppstr) tt_DllFreeSplStr(*ppstr);
+    *ppstr = copy;
+    return TRUE;
+}
+static WINAPI void spl_FreeOtherNames(WCHAR **names, DWORD count)
+{
+    (void)count;
+    if (names) tt_DllFreeSplMem(names);
+}
+static WINAPI void *spl_MIDL_user_allocate1(SIZE_T len)
+{
+    return tt_DllAllocSplMem((DWORD)len);
+}
+static WINAPI void spl_MIDL_user_free1(void *p)
+{
+    tt_DllFreeSplMem(p);
+}
+static WINAPI LPBYTE spl_PackStrings(LPCWSTR *src, LPBYTE dst, const DWORD *offsets, LPBYTE end)
+{
+    NTSTATUS st = 0;
+    if (!src || !dst || !offsets || !end) return end;
+    for (int i = 0; ; i++) {
+        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st)) break;
+        DWORD off = offsets[i];
+        if (off == 0xFFFFFFFFu) break;
+        if (!tt_probe_read_range(src + i, sizeof(LPCWSTR), &st)) break;
+        LPCWSTR s = src[i];
+        LPWSTR *slot = (LPWSTR *)(dst + off);
+        if (!tt_probe_write_range(slot, sizeof(LPWSTR), &st)) break;
+        if (!s) {
+            *slot = nullptr;
+        } else {
+            size_t len = tt_wcslen(s) + 1;
+            size_t bytes = len * sizeof(WCHAR);
+            end -= bytes;
+            if (!tt_probe_write_range(end, bytes, &st)) break;
+            memcpy(end, s, bytes);
+            *slot = (LPWSTR)end;
+        }
+    }
+    return end;
+}
+static WINAPI BOOL spl_MarshallDownStructure(LPBYTE st_ptr, const DWORD *offsets, DWORD cb_size, DWORD flag)
+{
+    (void)cb_size; (void)flag;
+    NTSTATUS st = 0;
+    if (!st_ptr || !offsets) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    for (int i = 0; ; i++) {
+        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st)) return FALSE;
+        DWORD off = offsets[i];
+        if (off == 0xFFFFFFFFu) break;
+        uintptr_t *slot = (uintptr_t *)(st_ptr + off);
+        if (!tt_probe_write_range(slot, sizeof(uintptr_t), &st)) return FALSE;
+        if (*slot >= (uintptr_t)st_ptr) *slot -= (uintptr_t)st_ptr;
+    }
+    return TRUE;
+}
+static WINAPI BOOL spl_MarshallUpStructure(DWORD cb_size, LPBYTE st_ptr, const DWORD *offsets, DWORD struct_size, DWORD flag)
+{
+    (void)struct_size; (void)flag;
+    NTSTATUS st = 0;
+    if (!st_ptr || !offsets) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    for (int i = 0; ; i++) {
+        if (!tt_probe_read_range(offsets + i, sizeof(DWORD), &st)) return FALSE;
+        DWORD off = offsets[i];
+        if (off == 0xFFFFFFFFu) break;
+        uintptr_t *slot = (uintptr_t *)(st_ptr + off);
+        if (!tt_probe_write_range(slot, sizeof(uintptr_t), &st)) return FALSE;
+        if (*slot && *slot < cb_size) *slot += (uintptr_t)st_ptr;
+    }
+    return TRUE;
+}
+static WINAPI DWORD spl_FormatPrinterForRegistryKey(LPCWSTR src, LPWSTR dst, DWORD cch)
+{
+    NTSTATUS st = 0;
+    if (!src || !dst || !cch || !tt_probe_read_range(src, sizeof(WCHAR), &st) ||
+        !tt_probe_write_range(dst, (size_t)cch * sizeof(WCHAR), &st))
+        return ERR_INVALID_PARAM_;
+    size_t len = tt_wcslen(src);
+    if (len + 1 > cch) return ERR_INSUFF_BUF_;
+    for (size_t i = 0; i <= len; i++) dst[i] = (src[i] == '\\') ? (WCHAR)',' : src[i];
+    return ERR_SUCCESS_;
+}
+static WINAPI DWORD spl_FormatRegistryKeyForPrinter(LPCWSTR src, LPWSTR dst, DWORD cch)
+{
+    NTSTATUS st = 0;
+    if (!src || !dst || !cch || !tt_probe_read_range(src, sizeof(WCHAR), &st) ||
+        !tt_probe_write_range(dst, (size_t)cch * sizeof(WCHAR), &st))
+        return ERR_INVALID_PARAM_;
+    size_t len = tt_wcslen(src);
+    if (len + 1 > cch) return ERR_INSUFF_BUF_;
+    for (size_t i = 0; i <= len; i++) dst[i] = (src[i] == ',') ? (WCHAR)'\\' : src[i];
+    return ERR_SUCCESS_;
+}
+static WINAPI void *spl_RouterAllocPrinterNotifyInfo(DWORD count)
+{
+    if (count > 65536u) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return nullptr; }
+    size_t sz = sizeof(printer_notify_info_) + (count > 1 ? (size_t)(count - 1) * sizeof(printer_notify_info_data_) : 0);
+    printer_notify_info_ *info = (printer_notify_info_ *)tt_DllAllocSplMem((DWORD)sz);
+    if (info) { info->Version = 2; info->Flags = 0; info->Count = 0; }
+    return info;
+}
+static WINAPI BOOL spl_RouterFreePrinterNotifyInfo(void *info)
+{
+    return tt_FreePrinterNotifyInfo(info);
+}
+static WINAPI BOOL spl_AppendPrinterNotifyInfoData(void *pInfo, const void *pData, DWORD flags)
+{
+    (void)flags;
+    NTSTATUS st = 0;
+    if (!pInfo || !pData || !tt_probe_write_range(pInfo, sizeof(printer_notify_info_), &st) ||
+        !tt_probe_read_range(pData, sizeof(printer_notify_info_data_), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    printer_notify_info_ *info = (printer_notify_info_ *)pInfo;
+    memcpy(&info->aData[info->Count], pData, sizeof(printer_notify_info_data_));
+    info->Count++;
+    return TRUE;
+}
+static WINAPI BOOL spl_IsNamedPipeRpcCall(void) { return FALSE; }
+static WINAPI HANDLE spl_LoadDriver(LPCWSTR file) { return (HANDLE)spl_load_driver(file); }
+static WINAPI HANDLE spl_LoadDriverFiletoConvertDevmode(LPCWSTR file) { return (HANDLE)spl_load_driver(file); }
+static WINAPI BOOL spl_UnloadDriver(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
+static WINAPI BOOL spl_UnloadDriverFile(HANDLE h) { return spl_refcnt_unload_driver((HMODULE)h, FALSE); }
+static WINAPI BOOL spl_SplDriverUnloadComplete(LPCWSTR driver_file) { (void)driver_file; return TRUE; }
+static WINAPI BOOL spl_SplStartPhase2Init(void) { return tt_SpoolerInit(); }
+static WINAPI HANDLE spl_GetClientUserHandle(DWORD access) { (void)access; return (HANDLE)(ULONG_PTR)1; }
+static WINAPI void *spl_DbgGetPointers(void) { return nullptr; }
+static WINAPI BOOL spl_SetAllocFailCount(HANDLE h, DWORD num_alloc, DWORD fail_count, DWORD flags, DWORD reserved)
+{
+    (void)h; (void)num_alloc; (void)fail_count; (void)flags; (void)reserved;
+    return TRUE;
+}
+#if TT_64
+static WINAPI char *spl_pszDbgAllocMsgA(const char *fmt, ...) { (void)fmt; return nullptr; }
+static WINAPI void spl_vDbgLogError(UINT status, const char *fmt, ...) { (void)status; (void)fmt; }
+#else
+static __attribute__((cdecl)) char *spl_pszDbgAllocMsgA(const char *fmt, ...) { (void)fmt; return nullptr; }
+static __attribute__((cdecl)) void spl_vDbgLogError(UINT status, const char *fmt, ...) { (void)status; (void)fmt; }
+#endif
+
+static WINAPI BOOL spl_CallDrvDevModeConversion(LPCWSTR driver, LPCWSTR printer, void *in_dm, void **out_dm, DWORD *out_sz, DWORD req_ver, DWORD flags)
+{
+    (void)driver; (void)printer; (void)in_dm; (void)out_dm; (void)out_sz; (void)req_ver; (void)flags;
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI BOOL spl_CallRouterFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, void *opts_ptr, void *cond)
+{
+    (void)h; (void)flags; (void)opts; (void)opts_ptr; (void)cond;
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI BOOL spl_ClusterSplClose(HANDLE h) { return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }
+static WINAPI BOOL spl_ClusterSplIsAlive(HANDLE h) { return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }
+static WINAPI BOOL spl_ClusterSplOpen(LPCWSTR srv, LPCWSTR res, HANDLE *ph, LPCWSTR name, LPCWSTR addr)
+{
+    (void)srv; (void)res; (void)name; (void)addr;
+    NTSTATUS st = 0;
+    if (!ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    *ph = nullptr;
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI HANDLE spl_CreatePrinterIC(HANDLE h, void *dm)
+{
+    (void)dm;
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return nullptr; }
+    return (HANDLE)(ULONG_PTR)0x50494301u;
+}
+static WINAPI BOOL spl_DeletePrinterIC(HANDLE hic)
+{
+    if (!hic) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL spl_PlayGdiScriptOnPrinterIC(HANDLE hic, LPBYTE in_buf, DWORD cb_in, LPBYTE out_buf, DWORD cb_out, DWORD ul)
+{
+    (void)in_buf; (void)cb_in; (void)out_buf; (void)cb_out; (void)ul;
+    if (!hic) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI BOOL spl_GetJobAttributes(LPWSTR prn, void *dm, void *attr)
+{
+    (void)prn; (void)dm;
+    NTSTATUS st = 0;
+    if (!attr || !tt_probe_write_range(attr, sizeof(DWORD), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI BOOL spl_GetNetworkId(HKEY key, LPWSTR out_id)
+{
+    (void)key;
+    NTSTATUS st = 0;
+    if (!out_id || !tt_probe_write_range(out_id, sizeof(WCHAR), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    *out_id = 0;
+    return TRUE;
+}
+static WINAPI BOOL spl_PartialReplyPrinterChangeNotification(HANDLE h, void *info)
+{
+    (void)info;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI void spl_PrinterHandleRundown(HANDLE h) { if (h) spl_ClosePrinter(h); }
+static WINAPI BOOL spl_ProvidorFindClosePrinterChangeNotification(HANDLE h)
+{
+    return tt_FindClosePrinterChangeNotification(h);
+}
+static WINAPI BOOL spl_ProvidorFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, HANDLE notify, void *opts_ptr, void *pv)
+{
+    (void)flags; (void)opts; (void)notify; (void)opts_ptr; (void)pv;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_RemoteFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, LPWSTR local, DWORD prn_local, DWORD cb_buf, LPBYTE buf)
+{
+    (void)h; (void)flags; (void)opts; (void)local; (void)prn_local; (void)cb_buf; (void)buf;
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI BOOL spl_ReplyClosePrinter(HANDLE h) { return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }
+static WINAPI BOOL spl_ReplyOpenPrinter(LPWSTR name, HANDLE *ph, DWORD type, DWORD cb_buf, LPBYTE buf)
+{
+    (void)name; (void)type; (void)cb_buf; (void)buf;
+    NTSTATUS st = 0;
+    if (!ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    *ph = nullptr;
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI BOOL spl_ReplyPrinterChangeNotification(HANDLE h, DWORD flags, LPDWORD res, void *info)
+{
+    (void)flags; (void)info;
+    NTSTATUS st = 0;
+    if (res && tt_probe_write_range(res, sizeof(DWORD), &st)) *res = 0;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_RouterFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, HANDLE notify, void *opts_ptr, void *pv)
+{
+    (void)flags; (void)opts; (void)notify; (void)opts_ptr; (void)pv;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_RouterFindNextPrinterChangeNotification(HANDLE h, DWORD flags, LPDWORD change, void *opts_ptr, void **info)
+{
+    (void)flags; (void)opts_ptr;
+    NTSTATUS st = 0;
+    if (change && tt_probe_write_range(change, sizeof(DWORD), &st)) *change = 0;
+    if (info && tt_probe_write_range(info, sizeof(void *), &st)) *info = nullptr;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_RouterRefreshPrinterChangeNotification(HANDLE h, DWORD color, void *opts_ptr, void **info)
+{
+    (void)color; (void)opts_ptr;
+    NTSTATUS st = 0;
+    if (info && tt_probe_write_range(info, sizeof(void *), &st)) *info = nullptr;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_RouterReplyPrinter(HANDLE h, DWORD notify, DWORD cb_buf, LPBYTE buf, DWORD color, DWORD flags)
+{
+    (void)notify; (void)cb_buf; (void)buf; (void)color; (void)flags;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_SplCloseSpoolFileHandle(HANDLE h)
+{
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
+    return CloseHandle_ ? CloseHandle_(h) : TRUE;
+}
+static WINAPI HANDLE spl_SplCommitSpoolData(HANDLE hp, HANDLE hsf, DWORD cb_commit, DWORD lvl, LPBYTE info, DWORD cb_info, DWORD flags)
+{
+    (void)cb_commit; (void)lvl; (void)info; (void)cb_info; (void)flags;
+    if (!hp || !hsf) { tt_set_last_error(ERR_INVALID_HANDLE_); return nullptr; }
+    return hsf;
+}
+static WINAPI BOOL spl_SplGetSpoolFileInfo(HANDLE hp, HANDLE hproc, DWORD lvl, LPBYTE info, DWORD cb_info, LPDWORD need)
+{
+    (void)hproc; (void)lvl; (void)info; (void)cb_info;
+    NTSTATUS st = 0;
+    if (need && tt_probe_write_range(need, sizeof(DWORD), &st)) *need = 0;
+    tt_set_last_error(hp ? ERR_NOT_SUPPORTED_ : ERR_INVALID_HANDLE_);
+    return FALSE;
+}
+static WINAPI BOOL spl_SplProcessPnPEvent(DWORD ev_type, DWORD cb_data, LPBYTE data)
+{
+    (void)ev_type; (void)cb_data; (void)data;
+    return TRUE;
+}
+static WINAPI BOOL spl_SplReadPrinter(HANDLE h, LPBYTE *buf, DWORD cb)
+{
+    (void)cb;
+    NTSTATUS st = 0;
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    if (!buf || !tt_probe_write_range(buf, sizeof(LPBYTE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    *buf = nullptr;
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI HANDLE spl_SplRegisterForDeviceEvents(HANDLE h, void *guid, void *cb)
+{
+    (void)guid; (void)cb;
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return nullptr; }
+    return (HANDLE)(ULONG_PTR)0x53444501u;
+}
+static WINAPI BOOL spl_SplUnregisterForDeviceEvents(HANDLE h)
+{
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_SpoolerFindClosePrinterChangeNotification(HANDLE h)
+{
+    return tt_FindClosePrinterChangeNotification(h);
+}
+static WINAPI BOOL spl_SpoolerFindFirstPrinterChangeNotification(HANDLE h, DWORD flags, DWORD opts, HANDLE notify, void *opts_ptr, void *pv, LPDWORD color, void *cond)
+{
+    (void)flags; (void)opts; (void)notify; (void)opts_ptr; (void)pv; (void)cond;
+    NTSTATUS st = 0;
+    if (color && tt_probe_write_range(color, sizeof(DWORD), &st)) *color = 0;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL spl_SpoolerFindNextPrinterChangeNotification(HANDLE h, LPDWORD change, void *opts_ptr, void **info)
+{
+    return tt_FindNextPrinterChangeNotification(h, change, opts_ptr, info);
+}
+static WINAPI BOOL spl_UpdateBufferSize(HANDLE h, DWORD type, LPBYTE *buf, DWORD cb_old, DWORD cb_new, LPDWORD cb_out)
+{
+    (void)h; (void)type;
+    NTSTATUS st = 0;
+    if (!buf || !tt_probe_write_range(buf, sizeof(LPBYTE), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    void *nb = spl_ReallocSplMem(*buf, cb_old, cb_new);
+    if (!nb) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
+    *buf = (LPBYTE)nb;
+    if (cb_out && tt_probe_write_range(cb_out, sizeof(DWORD), &st)) *cb_out = cb_new;
+    return TRUE;
+}
+static WINAPI DWORD spl_UpdatePrinterRegAll(HANDLE h, LPCWSTR key, LPCWSTR val, BOOL b)
+{
+    (void)key; (void)val; (void)b;
+    return h ? ERR_SUCCESS_ : ERR_INVALID_HANDLE_;
+}
+static WINAPI DWORD spl_UpdatePrinterRegUser(HKEY root, LPCWSTR subkey, LPCWSTR prn, LPCWSTR val, DWORD flags)
+{
+    (void)root; (void)subkey; (void)prn; (void)val; (void)flags;
+    return ERR_SUCCESS_;
+}
+static WINAPI BOOL spl_bGetDevModePerUser(HKEY root, LPCWSTR prn, void **dm)
+{
+    (void)root; (void)prn;
+    NTSTATUS st = 0;
+    if (dm && tt_probe_write_range(dm, sizeof(void *), &st)) *dm = nullptr;
+    tt_set_last_error(ERR_FILE_NOT_FOUND_);
+    return FALSE;
+}
+static WINAPI BOOL spl_bSetDevModePerUser(HKEY root, LPCWSTR prn, void *dm)
+{
+    (void)root; (void)prn; (void)dm;
+    return TRUE;
+}
+
+/* ================================================================== localspl extensions (+61 -> 63/63) */
+
+static WINAPI HANDLE lspl_SplCreateSpooler(LPWSTR name, DWORD lvl, void *init, void *opts)
+{
+    (void)name; (void)lvl; (void)init; (void)opts;
+    tt_SpoolerInit();
+    return (HANDLE)(ULONG_PTR)0x4C535001u;
+}
+static WINAPI BOOL lspl_SplCloseSpooler(HANDLE hs) { return hs ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }
+static WINAPI BOOL lspl_SplDeleteSpooler(HANDLE hs) { return hs ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE); }
+static WINAPI BOOL lspl_SplOpenPrinter(LPWSTR name, HANDLE *ph, void *def, HANDLE hs, void *client, DWORD flags)
+{
+    (void)hs; (void)client; (void)flags;
+    return spl_OpenPrinterW(name, ph, def);
+}
+static WINAPI BOOL lspl_SplClosePrinter(HANDLE h) { return spl_ClosePrinter(h); }
+static WINAPI BOOL lspl_SplResetPrinter(HANDLE h, void *def) { return tt_ResetPrinterW(h, def); }
+static WINAPI HANDLE lspl_SplAddPrinter(LPWSTR name, DWORD lvl, LPBYTE prn, HANDLE hs, void *client, DWORD flags)
+{
+    (void)hs; (void)client; (void)flags;
+    return tt_AddPrinterW(name, lvl, prn);
+}
+static WINAPI BOOL lspl_SplDeletePrinter(HANDLE h) { return tt_DeletePrinter(h); }
+static WINAPI BOOL lspl_SplEnumPrinters(DWORD flags, LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret, HANDLE hs)
+{
+    (void)hs;
+    return spl_EnumPrintersW(flags, name, lvl, buf, cb, need, ret);
+}
+static WINAPI BOOL lspl_SplGetPrinter(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    return spl_GetPrinterW(h, lvl, buf, cb, need);
+}
+static WINAPI BOOL lspl_SplSetPrinter(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cmd)
+{
+    return tt_SetPrinterW(h, lvl, buf, cmd);
+}
+static WINAPI BOOL lspl_SplAddForm(HANDLE h, DWORD lvl, LPBYTE form) { return tt_AddFormW(h, lvl, form); }
+static WINAPI BOOL lspl_SplDeleteForm(HANDLE h, LPWSTR name) { return tt_DeleteFormW(h, name); }
+static WINAPI BOOL lspl_SplEnumForms(HANDLE h, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
+{
+    return spl_EnumFormsW(h, lvl, buf, cb, need, ret);
+}
+static WINAPI BOOL lspl_SplGetForm(HANDLE h, LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    return spl_GetFormW(h, name, lvl, buf, cb, need);
+}
+static WINAPI BOOL lspl_SplSetForm(HANDLE h, LPWSTR name, DWORD lvl, LPBYTE form) { return tt_SetFormW(h, name, lvl, form); }
+static WINAPI BOOL lspl_SplAddMonitor(LPWSTR name, DWORD lvl, LPBYTE mon, HANDLE hs) { (void)hs; return tt_AddMonitorW(name, lvl, mon); }
+static WINAPI BOOL lspl_SplDeleteMonitor(LPWSTR name, LPWSTR env, LPWSTR mon, HANDLE hs) { (void)hs; return tt_DeleteMonitorW(name, env, mon); }
+static WINAPI BOOL lspl_SplEnumMonitors(LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret, HANDLE hs)
+{
+    (void)hs;
+    return tt_EnumMonitorsW(name, lvl, buf, cb, need, ret);
+}
+static WINAPI BOOL lspl_SplMonitorIsInstalled(LPWSTR mon_name)
+{
+    if (!mon_name) return FALSE;
+    tt_wstr target = read_str_arg(mon_name, true);
+    spooler_state &s = S();
+    std::lock_guard<std::mutex> g(s.mu);
+    s.init_defaults_locked();
+    for (const auto &m : s.monitors) if (tt_ws_same_name(m.name, target.c_str())) return TRUE;
+    return FALSE;
+}
+static WINAPI BOOL lspl_SplAddPort(LPWSTR name, HWND hwnd, LPWSTR mon) { return tt_AddPortW(name, hwnd, mon); }
+static WINAPI BOOL lspl_SplAddPortEx(LPWSTR name, DWORD lvl, LPBYTE buf, LPWSTR mon, HANDLE hs) { (void)hs; return tt_AddPortExW(name, lvl, buf, mon); }
+static WINAPI BOOL lspl_SplDeletePort(LPWSTR name, HWND hwnd, LPWSTR port) { return tt_DeletePortW(name, hwnd, port); }
+static WINAPI BOOL lspl_SplEnumPorts(LPWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret, HANDLE hs)
+{
+    (void)hs;
+    return tt_EnumPortsW(name, lvl, buf, cb, need, ret);
+}
+static WINAPI BOOL lspl_SplReenumeratePorts(HANDLE hs) { (void)hs; return TRUE; }
+static WINAPI BOOL lspl_SplAddPrintProcessor(LPWSTR name, LPWSTR env, LPWSTR path, LPWSTR proc, HANDLE hs)
+{
+    (void)hs;
+    return tt_AddPrintProcessorW(name, env, path, proc);
+}
+static WINAPI BOOL lspl_SplDeletePrintProcessor(LPWSTR name, LPWSTR env, LPWSTR proc, HANDLE hs)
+{
+    (void)hs;
+    return tt_DeletePrintProcessorW(name, env, proc);
+}
+static WINAPI BOOL lspl_SplEnumPrintProcessors(LPWSTR name, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret, HANDLE hs)
+{
+    (void)hs;
+    return tt_EnumPrintProcessorsW(name, env, lvl, buf, cb, need, ret);
+}
+static WINAPI BOOL lspl_SplEnumPrintProcessorDatatypes(LPWSTR name, LPWSTR proc, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret, HANDLE hs)
+{
+    (void)hs;
+    return tt_EnumPrintProcessorDatatypesW(name, proc, lvl, buf, cb, need, ret);
+}
+static WINAPI BOOL lspl_SplGetPrintProcessorDirectory(LPWSTR name, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, HANDLE hs)
+{
+    (void)hs;
+    return tt_GetPrintProcessorDirectoryW(name, env, lvl, buf, cb, need);
+}
+static WINAPI BOOL lspl_SplAddPrinterDriverEx(LPWSTR name, DWORD lvl, LPBYTE drv, DWORD flags, HANDLE hs, DWORD copy_flags)
+{
+    (void)hs; (void)copy_flags;
+    return tt_AddPrinterDriverExW(name, lvl, drv, flags);
+}
+static WINAPI BOOL lspl_SplDeletePrinterDriverEx(LPWSTR name, LPWSTR env, LPWSTR drv, DWORD flags, DWORD ver, HANDLE hs)
+{
+    (void)hs;
+    return tt_DeletePrinterDriverExW(name, env, drv, flags, ver);
+}
+static WINAPI BOOL lspl_SplGetPrinterDriver(HANDLE h, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    return spl_GetPrinterDriverW(h, env, lvl, buf, cb, need);
+}
+static WINAPI BOOL lspl_SplGetPrinterDriverDirectory(LPWSTR name, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, HANDLE hs)
+{
+    (void)hs;
+    return tt_GetPrinterDriverDirectoryW(name, env, lvl, buf, cb, need);
+}
+static WINAPI BOOL lspl_SplGetPrinterDriverEx(HANDLE h, LPWSTR env, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need,
+                                              DWORD cmaj, DWORD cmin, LPDWORD smaj, LPDWORD smin)
+{
+    return spl_GetPrinterDriverExW(h, env, lvl, buf, cb, need, cmaj, cmin, smaj, smin);
+}
+static WINAPI BOOL lspl_SplGetDriverDir(LPWSTR buf, DWORD cb, HANDLE hs)
+{
+    DWORD need = 0;
+    return lspl_SplGetPrinterDriverDirectory(nullptr, nullptr, 1, (LPBYTE)buf, cb, &need, hs);
+}
+static WINAPI DWORD lspl_SplGetPrinterData(HANDLE h, LPWSTR val, LPDWORD type, LPBYTE data, DWORD cb, LPDWORD need)
+{
+    return tt_GetPrinterDataW(h, val, type, data, cb, need);
+}
+static WINAPI DWORD lspl_SplSetPrinterData(HANDLE h, LPWSTR val, DWORD type, LPBYTE data, DWORD cb)
+{
+    return tt_SetPrinterDataW(h, val, type, data, cb);
+}
+static WINAPI DWORD lspl_SplGetPrinterDataEx(HANDLE h, LPCWSTR key, LPCWSTR val, LPDWORD type, LPBYTE data, DWORD cb, LPDWORD need)
+{
+    return tt_GetPrinterDataExW(h, key, val, type, data, cb, need);
+}
+static WINAPI DWORD lspl_SplSetPrinterDataEx(HANDLE h, LPCWSTR key, LPCWSTR val, DWORD type, LPBYTE data, DWORD cb)
+{
+    return tt_SetPrinterDataExW(h, key, val, type, data, cb);
+}
+static WINAPI DWORD lspl_SplEnumPrinterDataEx(HANDLE h, LPCWSTR key, LPBYTE vals, DWORD cb, LPDWORD need, LPDWORD ret)
+{
+    return tt_EnumPrinterDataExW(h, key, vals, cb, need, ret);
+}
+static WINAPI DWORD lspl_SplEnumPrinterKey(HANDLE h, LPCWSTR key, LPWSTR subkey, DWORD cb, LPDWORD need)
+{
+    return tt_EnumPrinterKeyW(h, key, subkey, cb, need);
+}
+static WINAPI DWORD lspl_SplDeletePrinterKey(HANDLE h, LPCWSTR key)
+{
+    return spl_DeletePrinterKeyW(h, key);
+}
+static WINAPI BOOL lspl_SplGetPrinterExtra(HANDLE h, void **extra)
+{
+    NTSTATUS st = 0;
+    if (!h) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    if (!extra || !tt_probe_write_range(extra, sizeof(void *), &st)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    *extra = nullptr;
+    return TRUE;
+}
+static WINAPI BOOL lspl_SplSetPrinterExtra(HANDLE h, void *extra)
+{
+    (void)extra;
+    return h ? TRUE : (tt_set_last_error(ERR_INVALID_HANDLE_), FALSE);
+}
+static WINAPI BOOL lspl_SplGetPrinterExtraEx(HANDLE h, void **extra) { return lspl_SplGetPrinterExtra(h, extra); }
+static WINAPI BOOL lspl_SplSetPrinterExtraEx(HANDLE h, void *extra) { return lspl_SplSetPrinterExtra(h, extra); }
+static WINAPI BOOL lspl_SplXcvData(HANDLE h, LPCWSTR name, LPBYTE inb, DWORD cbin, LPBYTE outb, DWORD cbout, LPDWORD need, LPDWORD status)
+{
+    return tt_XcvDataW(h, name, inb, cbin, outb, cbout, need, status);
+}
+static WINAPI void lspl_SplBroadcastChange(HANDLE h, DWORD msg, WPARAM wp, LPARAM lp) { (void)h; (void)msg; (void)wp; (void)lp; }
+static WINAPI void lspl_SplConfigChange(HANDLE h, DWORD flags) { (void)h; (void)flags; }
+static WINAPI BOOL lspl_SplCopyFileEvent(HANDLE h, LPCWSTR key, DWORD ev) { (void)key; (void)ev; return h ? TRUE : FALSE; }
+static WINAPI BOOL lspl_SplCopyNumberOfFiles(DWORD cnt, LPCWSTR *files, LPCWSTR src, LPCWSTR dst) { (void)cnt; (void)files; (void)src; (void)dst; return TRUE; }
+static WINAPI BOOL lspl_SplDriverEvent(LPWSTR name, int ev, DWORD flags, LPARAM lp) { (void)name; (void)ev; (void)flags; (void)lp; return TRUE; }
+static WINAPI HMODULE lspl_SplLoadLibraryTheCopyFileModule(LPCWSTR dll) { return spl_load_driver(dll); }
+static WINAPI void lspl_PrintProcLogEvent(DWORD type, DWORD id, LPCWSTR s1, LPCWSTR s2) { (void)type; (void)id; (void)s1; (void)s2; }
+
+/* ================================================================== printui extensions (+20 -> 21/21) */
+
+static WINAPI BOOL pui_ConstructPrinterFriendlyName(LPCWSTR prn_name, LPWSTR buf, LPDWORD pcch)
+{
+    NTSTATUS st = 0;
+    if (!prn_name || !tt_probe_read_range(prn_name, sizeof(WCHAR), &st) ||
+        !pcch || !tt_probe_write_range(pcch, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
+    }
+    size_t len = tt_wcslen(prn_name) + 1;
+    DWORD cap = *pcch;
+    *pcch = (DWORD)len;
+    if (!buf || cap < len) { tt_set_last_error(ERR_INSUFF_BUF_); return FALSE; }
+    if (!tt_probe_write_range(buf, len * sizeof(WCHAR), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
+    memcpy(buf, prn_name, len * sizeof(WCHAR));
+    return TRUE;
+}
+static WINAPI BOOL pui_ConnectToPrinterPropertyPage(HWND hwnd, DWORD flags)
+{
+    (void)hwnd; (void)flags;
+    tt_set_last_error(ERR_CANCELLED_); return FALSE;
+}
+static WINAPI LONG pui_DocumentPropertiesWrap(HWND hwnd, HANDLE h, LPWSTR dev, void *dm_out, void *dm_in, DWORD mode)
+{
+    auto fn = ws_drv_fn<LONG (WINAPI *)(HWND, HANDLE, LPWSTR, void *, void *, DWORD)>("DocumentPropertiesW");
+    return fn ? fn(hwnd, h, dev, dm_out, dm_in, mode) : -1;
+}
+static WINAPI DWORD pui_PnPInterface(DWORD cmd, void *ctx) { (void)cmd; (void)ctx; return ERR_NOT_SUPPORTED_; }
+static WINAPI BOOL pui_PrintNotifyTray_Init(void) { return TRUE; }
+static WINAPI BOOL pui_PrintNotifyTray_Exit(void) { return TRUE; }
+static WINAPI BOOL pui_PrinterPropPageProvider(void *info, void *add_fn, LPARAM lp)
+{
+    (void)info; (void)add_fn; (void)lp;
+    tt_set_last_error(ERR_NOT_SUPPORTED_); return FALSE;
+}
+static WINAPI HRESULT pui_RegisterPrintNotify(LPCWSTR prn, void *guid, void *cb, void *filter, void *opts, HANDLE *ph)
+{
+    (void)prn; (void)guid; (void)cb; (void)filter; (void)opts;
+    NTSTATUS st = 0;
+    if (ph && tt_probe_write_range(ph, sizeof(HANDLE), &st)) *ph = nullptr;
+    return SPL_E_NOTIMPL_;
+}
+static WINAPI HRESULT pui_UnregisterPrintNotify(HANDLE h) { return h ? SPL_S_OK_ : (HRESULT)0x80070057u; }
+static WINAPI INT pui_ShowErrorMessageHR(HINSTANCE hinst, HWND hwnd, LPCWSTR title, LPCWSTR msg, HRESULT hr, UINT type)
+{
+    (void)hinst; (void)hwnd; (void)title; (void)msg; (void)hr; (void)type;
+    return 0;
+}
+static WINAPI INT pui_ShowErrorMessageSC(HINSTANCE hinst, HWND hwnd, LPCWSTR title, LPCWSTR msg, DWORD sc, UINT type)
+{
+    (void)hinst; (void)hwnd; (void)title; (void)msg; (void)sc; (void)type;
+    return 0;
+}
+static WINAPI BOOL pui_bFolderEnumPrinters(HANDLE hfolder, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need, LPDWORD ret)
+{
+    (void)hfolder;
+    return spl_EnumPrintersW(2 /* PRINTER_ENUM_LOCAL */, nullptr, lvl, buf, cb, need, ret);
+}
+static WINAPI BOOL pui_bFolderGetPrinter(HANDLE hfolder, LPCWSTR name, DWORD lvl, LPBYTE buf, DWORD cb, LPDWORD need)
+{
+    (void)hfolder;
+    if (!name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    HANDLE hp = nullptr;
+    if (!spl_OpenPrinterW((LPWSTR)name, &hp, nullptr) || !hp) return FALSE;
+    BOOL ok = spl_GetPrinterW(hp, lvl, buf, cb, need);
+    DWORD e = tt_get_last_error();
+    spl_ClosePrinter(hp);
+    if (!ok) tt_set_last_error(e);
+    return ok;
+}
+static WINAPI BOOL pui_bFolderRefresh(HANDLE hfolder, BOOL *updated)
+{
+    (void)hfolder;
+    NTSTATUS st = 0;
+    if (updated && tt_probe_write_range(updated, sizeof(BOOL), &st)) *updated = FALSE;
+    return TRUE;
+}
+static WINAPI BOOL pui_bPrinterSetup(HWND hwnd, UINT action, UINT cch, LPWSTR name, UINT *out_cch, LPCWSTR server)
+{
+    (void)hwnd; (void)action; (void)cch; (void)name; (void)out_cch; (void)server;
+    tt_set_last_error(ERR_CANCELLED_); return FALSE;
+}
+static WINAPI void pui_vDocumentDefaults(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)hwnd; (void)prn; (void)cmd; (void)lp; }
+static WINAPI void pui_vPrinterPropPages(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)hwnd; (void)prn; (void)cmd; (void)lp; }
+static WINAPI void pui_vQueueCreate(HWND hwnd, LPCWSTR prn, INT cmd, LPARAM lp) { (void)hwnd; (void)prn; (void)cmd; (void)lp; }
+static WINAPI void pui_vServerPropPages(HWND hwnd, LPCWSTR srv, INT cmd, LPARAM lp) { (void)hwnd; (void)srv; (void)cmd; (void)lp; }
+
+/* ================================================================== Export tables */
 
 TT_EXPORTS("winspool.drv", winspool_ext,
     TT_X(AddFormA), TT_X(AddFormW),
@@ -3001,35 +3859,228 @@ TT_EXPORTS("winspool.drv", winspool_ext,
     TT_X(XcvDataW))
 
 TT_EXPORTS("spoolss", spoolss_mod,
+    { "AbortPrinter", (void *)spl_AbortPrinter },
+    { "AddFormW", (void *)tt_AddFormW },
+    { "AddJobW", (void *)spl_AddJobW },
     { "AddMonitorW", (void *)tt_AddMonitorW },
+    { "AddPerMachineConnectionW", (void *)spl_AddPerMachineConnectionW },
+    { "AddPortExW", (void *)tt_AddPortExW },
+    { "AddPortW", (void *)tt_AddPortW },
+    { "AddPrintProcessorW", (void *)tt_AddPrintProcessorW },
+    { "AddPrintProvidorW", (void *)tt_AddPrintProvidorW },
+    { "AddPrinterConnectionW", (void *)tt_AddPrinterConnectionW },
     { "AddPrinterDriverExW", (void *)tt_AddPrinterDriverExW },
+    { "AddPrinterDriverW", (void *)tt_AddPrinterDriverW },
+    { "AddPrinterExW", (void *)spl_AddPrinterExW },
+    { "AddPrinterW", (void *)tt_AddPrinterW },
     TT_X(AllocSplStr),
+    { "AppendPrinterNotifyInfoData", (void *)spl_AppendPrinterNotifyInfoData },
     TT_X(BuildOtherNamesFromMachineName),
+    { "CallDrvDevModeConversion", (void *)spl_CallDrvDevModeConversion },
+    { "CallRouterFindFirstPrinterChangeNotification", (void *)spl_CallRouterFindFirstPrinterChangeNotification },
+    { "ClosePrinter", (void *)spl_ClosePrinter },
+    { "ClusterSplClose", (void *)spl_ClusterSplClose },
+    { "ClusterSplIsAlive", (void *)spl_ClusterSplIsAlive },
+    { "ClusterSplOpen", (void *)spl_ClusterSplOpen },
+    { "ConfigurePortW", (void *)tt_ConfigurePortW },
+    { "CreatePrinterIC", (void *)spl_CreatePrinterIC },
+    { "DbgGetPointers", (void *)spl_DbgGetPointers },
+    { "DeleteFormW", (void *)tt_DeleteFormW },
     { "DeleteMonitorW", (void *)tt_DeleteMonitorW },
+    { "DeletePerMachineConnectionW", (void *)spl_DeletePerMachineConnectionW },
+    { "DeletePortW", (void *)tt_DeletePortW },
+    { "DeletePrintProcessorW", (void *)tt_DeletePrintProcessorW },
+    { "DeletePrintProvidorW", (void *)tt_DeletePrintProvidorW },
+    { "DeletePrinter", (void *)tt_DeletePrinter },
+    { "DeletePrinterConnectionW", (void *)tt_DeletePrinterConnectionW },
+    { "DeletePrinterDataExW", (void *)tt_DeletePrinterDataExW },
+    { "DeletePrinterDataW", (void *)spl_DeletePrinterDataW },
+    { "DeletePrinterDriverExW", (void *)tt_DeletePrinterDriverExW },
+    { "DeletePrinterDriverW", (void *)tt_DeletePrinterDriverW },
+    { "DeletePrinterIC", (void *)spl_DeletePrinterIC },
+    { "DeletePrinterKeyW", (void *)spl_DeletePrinterKeyW },
     TT_X(DllAllocSplMem),
     TT_X(DllFreeSplMem),
     TT_X(DllFreeSplStr),
+    { "EndDocPrinter", (void *)spl_EndDocPrinter },
+    { "EndPagePrinter", (void *)spl_EndPagePrinter },
+    { "EnumFormsW", (void *)spl_EnumFormsW },
+    { "EnumJobsW", (void *)tt_EnumJobsW },
     { "EnumMonitorsW", (void *)tt_EnumMonitorsW },
+    { "EnumPerMachineConnectionsW", (void *)spl_EnumPerMachineConnectionsW },
     { "EnumPortsW", (void *)tt_EnumPortsW },
+    { "EnumPrintProcessorDatatypesW", (void *)tt_EnumPrintProcessorDatatypesW },
+    { "EnumPrintProcessorsW", (void *)tt_EnumPrintProcessorsW },
+    { "EnumPrinterDataExW", (void *)tt_EnumPrinterDataExW },
+    { "EnumPrinterDataW", (void *)tt_EnumPrinterDataW },
+    { "EnumPrinterDriversW", (void *)tt_EnumPrinterDriversW },
+    { "EnumPrinterKeyW", (void *)tt_EnumPrinterKeyW },
+    { "EnumPrintersW", (void *)spl_EnumPrintersW },
+    { "FindClosePrinterChangeNotification", (void *)tt_FindClosePrinterChangeNotification },
+    { "FlushPrinter", (void *)spl_FlushPrinter },
+    { "FormatPrinterForRegistryKey", (void *)spl_FormatPrinterForRegistryKey },
+    { "FormatRegistryKeyForPrinter", (void *)spl_FormatRegistryKeyForPrinter },
+    { "FreeOtherNames", (void *)spl_FreeOtherNames },
+    { "GetClientUserHandle", (void *)spl_GetClientUserHandle },
+    { "GetFormW", (void *)spl_GetFormW },
+    { "GetJobAttributes", (void *)spl_GetJobAttributes },
+    { "GetJobW", (void *)tt_GetJobW },
+    { "GetNetworkId", (void *)spl_GetNetworkId },
+    { "GetPrintProcessorDirectoryW", (void *)tt_GetPrintProcessorDirectoryW },
+    { "GetPrinterDataExW", (void *)tt_GetPrinterDataExW },
+    { "GetPrinterDataW", (void *)tt_GetPrinterDataW },
     { "GetPrinterDriverDirectoryW", (void *)tt_GetPrinterDriverDirectoryW },
+    { "GetPrinterDriverExW", (void *)spl_GetPrinterDriverExW },
+    { "GetPrinterDriverW", (void *)spl_GetPrinterDriverW },
+    { "GetPrinterW", (void *)spl_GetPrinterW },
     TT_X(ImpersonatePrinterClient),
     TT_X(InitializeRouter),
     TT_X(IsLocalCall),
+    { "IsNamedPipeRpcCall", (void *)spl_IsNamedPipeRpcCall },
+    { "LoadDriver", (void *)spl_LoadDriver },
+    { "LoadDriverFiletoConvertDevmode", (void *)spl_LoadDriverFiletoConvertDevmode },
+    { "MIDL_user_allocate1", (void *)spl_MIDL_user_allocate1 },
+    { "MIDL_user_free1", (void *)spl_MIDL_user_free1 },
+    { "MarshallDownStructure", (void *)spl_MarshallDownStructure },
+    { "MarshallUpStructure", (void *)spl_MarshallUpStructure },
+    { "OldGetPrinterDriverW", (void *)spl_GetPrinterDriverW },
+    { "OpenPrinterExW", (void *)spl_OpenPrinterExW },
+    { "OpenPrinterPortW", (void *)spl_OpenPrinterPortW },
+    { "OpenPrinterW", (void *)spl_OpenPrinterW },
+    { "PackStrings", (void *)spl_PackStrings },
+    { "PartialReplyPrinterChangeNotification", (void *)spl_PartialReplyPrinterChangeNotification },
+    { "PlayGdiScriptOnPrinterIC", (void *)spl_PlayGdiScriptOnPrinterIC },
+    { "PrinterHandleRundown", (void *)spl_PrinterHandleRundown },
+    { "PrinterMessageBoxW", (void *)spl_PrinterMessageBoxW },
+    { "ProvidorFindClosePrinterChangeNotification", (void *)spl_ProvidorFindClosePrinterChangeNotification },
+    { "ProvidorFindFirstPrinterChangeNotification", (void *)spl_ProvidorFindFirstPrinterChangeNotification },
+    { "ReadPrinter", (void *)tt_ReadPrinter },
+    { "ReallocSplMem", (void *)spl_ReallocSplMem },
+    { "ReallocSplStr", (void *)spl_ReallocSplStr },
+    { "RemoteFindFirstPrinterChangeNotification", (void *)spl_RemoteFindFirstPrinterChangeNotification },
+    { "ReplyClosePrinter", (void *)spl_ReplyClosePrinter },
+    { "ReplyOpenPrinter", (void *)spl_ReplyOpenPrinter },
+    { "ReplyPrinterChangeNotification", (void *)spl_ReplyPrinterChangeNotification },
+    { "ResetPrinterW", (void *)tt_ResetPrinterW },
     TT_X(RevertToPrinterSelf),
+    { "RouterAllocPrinterNotifyInfo", (void *)spl_RouterAllocPrinterNotifyInfo },
+    { "RouterFindFirstPrinterChangeNotification", (void *)spl_RouterFindFirstPrinterChangeNotification },
+    { "RouterFindNextPrinterChangeNotification", (void *)spl_RouterFindNextPrinterChangeNotification },
+    { "RouterFreePrinterNotifyInfo", (void *)spl_RouterFreePrinterNotifyInfo },
+    { "RouterRefreshPrinterChangeNotification", (void *)spl_RouterRefreshPrinterChangeNotification },
+    { "RouterReplyPrinter", (void *)spl_RouterReplyPrinter },
+    { "ScheduleJob", (void *)spl_ScheduleJob },
+    { "SeekPrinter", (void *)tt_SeekPrinter },
+    { "SetAllocFailCount", (void *)spl_SetAllocFailCount },
+    { "SetFormW", (void *)tt_SetFormW },
+    { "SetJobW", (void *)tt_SetJobW },
+    { "SetPortW", (void *)spl_SetPortW },
+    { "SetPrinterDataExW", (void *)tt_SetPrinterDataExW },
+    { "SetPrinterDataW", (void *)tt_SetPrinterDataW },
+    { "SetPrinterW", (void *)tt_SetPrinterW },
+    { "SplCloseSpoolFileHandle", (void *)spl_SplCloseSpoolFileHandle },
+    { "SplCommitSpoolData", (void *)spl_SplCommitSpoolData },
+    { "SplDriverUnloadComplete", (void *)spl_SplDriverUnloadComplete },
+    { "SplGetSpoolFileInfo", (void *)spl_SplGetSpoolFileInfo },
     TT_X(SplInitializeWinSpoolDrv),
     TT_X(SplIsUpgrade),
+    { "SplProcessPnPEvent", (void *)spl_SplProcessPnPEvent },
+    { "SplReadPrinter", (void *)spl_SplReadPrinter },
+    { "SplRegisterForDeviceEvents", (void *)spl_SplRegisterForDeviceEvents },
+    { "SplStartPhase2Init", (void *)spl_SplStartPhase2Init },
+    { "SplUnregisterForDeviceEvents", (void *)spl_SplUnregisterForDeviceEvents },
+    { "SpoolerFindClosePrinterChangeNotification", (void *)spl_SpoolerFindClosePrinterChangeNotification },
+    { "SpoolerFindFirstPrinterChangeNotification", (void *)spl_SpoolerFindFirstPrinterChangeNotification },
+    { "SpoolerFindNextPrinterChangeNotification", (void *)spl_SpoolerFindNextPrinterChangeNotification },
+    { "SpoolerFreePrinterNotifyInfo", (void *)spl_RouterFreePrinterNotifyInfo },
     TT_X(SpoolerHasInitialized),
     { "SpoolerInit", (void *)tt_SpoolerInit },
-    TT_X(WaitForSpoolerInitialization))
+    { "StartDocPrinterW", (void *)spl_StartDocPrinterW },
+    { "StartPagePrinter", (void *)spl_StartPagePrinter },
+    { "UnloadDriver", (void *)spl_UnloadDriver },
+    { "UnloadDriverFile", (void *)spl_UnloadDriverFile },
+    { "UpdateBufferSize", (void *)spl_UpdateBufferSize },
+    { "UpdatePrinterRegAll", (void *)spl_UpdatePrinterRegAll },
+    { "UpdatePrinterRegUser", (void *)spl_UpdatePrinterRegUser },
+    TT_X(WaitForSpoolerInitialization),
+    { "WaitForPrinterChange", (void *)spl_WaitForPrinterChange },
+    { "WritePrinter", (void *)spl_WritePrinter },
+    { "XcvDataW", (void *)tt_XcvDataW },
+    { "bGetDevModePerUser", (void *)spl_bGetDevModePerUser },
+    { "bSetDevModePerUser", (void *)spl_bSetDevModePerUser },
+    { "pszDbgAllocMsgA", (void *)spl_pszDbgAllocMsgA },
+    { "vDbgLogError", (void *)spl_vDbgLogError })
 
 TT_EXPORTS("localspl", localspl_mod,
+    { "ClosePrintProcessor", (void *)tt_ClosePrintProcessor },
+    { "ControlPrintProcessor", (void *)tt_ControlPrintProcessor },
+    { "EnumPrintProcessorDatatypesW", (void *)tt_EnumPrintProcessorDatatypesW },
+    { "GetPrintProcessorCapabilities", (void *)tt_GetPrintProcessorCapabilities },
     TT_X(InitializePrintMonitor),
-    TT_X(InitializePrintProvidor))
+    TT_X(InitializePrintProvidor),
+    { "OpenPrintProcessor", (void *)tt_OpenPrintProcessor },
+    { "PrintDocumentOnPrintProcessor", (void *)tt_PrintDocumentOnPrintProcessor },
+    { "PrintProcLogEvent", (void *)lspl_PrintProcLogEvent },
+    { "SplAddForm", (void *)lspl_SplAddForm },
+    { "SplAddMonitor", (void *)lspl_SplAddMonitor },
+    { "SplAddPort", (void *)lspl_SplAddPort },
+    { "SplAddPortEx", (void *)lspl_SplAddPortEx },
+    { "SplAddPrintProcessor", (void *)lspl_SplAddPrintProcessor },
+    { "SplAddPrinter", (void *)lspl_SplAddPrinter },
+    { "SplAddPrinterDriverEx", (void *)lspl_SplAddPrinterDriverEx },
+    { "SplBroadcastChange", (void *)lspl_SplBroadcastChange },
+    { "SplClosePrinter", (void *)lspl_SplClosePrinter },
+    { "SplCloseSpooler", (void *)lspl_SplCloseSpooler },
+    { "SplConfigChange", (void *)lspl_SplConfigChange },
+    { "SplCopyFileEvent", (void *)lspl_SplCopyFileEvent },
+    { "SplCopyNumberOfFiles", (void *)lspl_SplCopyNumberOfFiles },
+    { "SplCreateSpooler", (void *)lspl_SplCreateSpooler },
+    { "SplDeleteForm", (void *)lspl_SplDeleteForm },
+    { "SplDeleteMonitor", (void *)lspl_SplDeleteMonitor },
+    { "SplDeletePort", (void *)lspl_SplDeletePort },
+    { "SplDeletePrintProcessor", (void *)lspl_SplDeletePrintProcessor },
+    { "SplDeletePrinter", (void *)lspl_SplDeletePrinter },
+    { "SplDeletePrinterDriverEx", (void *)lspl_SplDeletePrinterDriverEx },
+    { "SplDeletePrinterKey", (void *)lspl_SplDeletePrinterKey },
+    { "SplDeleteSpooler", (void *)lspl_SplDeleteSpooler },
+    { "SplDriverEvent", (void *)lspl_SplDriverEvent },
+    { "SplEnumForms", (void *)lspl_SplEnumForms },
+    { "SplEnumMonitors", (void *)lspl_SplEnumMonitors },
+    { "SplEnumPorts", (void *)lspl_SplEnumPorts },
+    { "SplEnumPrintProcessorDatatypes", (void *)lspl_SplEnumPrintProcessorDatatypes },
+    { "SplEnumPrintProcessors", (void *)lspl_SplEnumPrintProcessors },
+    { "SplEnumPrinterDataEx", (void *)lspl_SplEnumPrinterDataEx },
+    { "SplEnumPrinterKey", (void *)lspl_SplEnumPrinterKey },
+    { "SplEnumPrinters", (void *)lspl_SplEnumPrinters },
+    { "SplGetDriverDir", (void *)lspl_SplGetDriverDir },
+    { "SplGetForm", (void *)lspl_SplGetForm },
+    { "SplGetPrintProcessorDirectory", (void *)lspl_SplGetPrintProcessorDirectory },
+    { "SplGetPrinter", (void *)lspl_SplGetPrinter },
+    { "SplGetPrinterData", (void *)lspl_SplGetPrinterData },
+    { "SplGetPrinterDataEx", (void *)lspl_SplGetPrinterDataEx },
+    { "SplGetPrinterDriver", (void *)lspl_SplGetPrinterDriver },
+    { "SplGetPrinterDriverDirectory", (void *)lspl_SplGetPrinterDriverDirectory },
+    { "SplGetPrinterDriverEx", (void *)lspl_SplGetPrinterDriverEx },
+    { "SplGetPrinterExtra", (void *)lspl_SplGetPrinterExtra },
+    { "SplGetPrinterExtraEx", (void *)lspl_SplGetPrinterExtraEx },
+    { "SplLoadLibraryTheCopyFileModule", (void *)lspl_SplLoadLibraryTheCopyFileModule },
+    { "SplMonitorIsInstalled", (void *)lspl_SplMonitorIsInstalled },
+    { "SplOpenPrinter", (void *)lspl_SplOpenPrinter },
+    { "SplReenumeratePorts", (void *)lspl_SplReenumeratePorts },
+    { "SplResetPrinter", (void *)lspl_SplResetPrinter },
+    { "SplSetForm", (void *)lspl_SplSetForm },
+    { "SplSetPrinter", (void *)lspl_SplSetPrinter },
+    { "SplSetPrinterData", (void *)lspl_SplSetPrinterData },
+    { "SplSetPrinterDataEx", (void *)lspl_SplSetPrinterDataEx },
+    { "SplSetPrinterExtra", (void *)lspl_SplSetPrinterExtra },
+    { "SplSetPrinterExtraEx", (void *)lspl_SplSetPrinterExtraEx },
+    { "SplXcvData", (void *)lspl_SplXcvData })
 
 TT_EXPORTS("winprint", winprint_mod,
     TT_X(ClosePrintProcessor),
     TT_X(ControlPrintProcessor),
     { "EnumPrintProcessorDatatypesW", (void *)tt_EnumPrintProcessorDatatypesW },
+    TT_X(GetPrintProcessorCapabilities),
     TT_X(OpenPrintProcessor),
     TT_X(PrintDocumentOnPrintProcessor))
 
@@ -3037,4 +4088,24 @@ TT_EXPORTS("localui", localui_mod,
     TT_X(InitializePrintMonitorUI))
 
 TT_EXPORTS("printui", printui_mod,
-    TT_X(PrintUIEntryW))
+    { "ConnectToPrinterDlg", (void *)tt_ConnectToPrinterDlg },
+    { "ConnectToPrinterPropertyPage", (void *)pui_ConnectToPrinterPropertyPage },
+    { "ConstructPrinterFriendlyName", (void *)pui_ConstructPrinterFriendlyName },
+    { "DocumentPropertiesWrap", (void *)pui_DocumentPropertiesWrap },
+    { "PnPInterface", (void *)pui_PnPInterface },
+    { "PrintNotifyTray_Exit", (void *)pui_PrintNotifyTray_Exit },
+    { "PrintNotifyTray_Init", (void *)pui_PrintNotifyTray_Init },
+    TT_X(PrintUIEntryW),
+    { "PrinterPropPageProvider", (void *)pui_PrinterPropPageProvider },
+    { "RegisterPrintNotify", (void *)pui_RegisterPrintNotify },
+    { "ShowErrorMessageHR", (void *)pui_ShowErrorMessageHR },
+    { "ShowErrorMessageSC", (void *)pui_ShowErrorMessageSC },
+    { "UnregisterPrintNotify", (void *)pui_UnregisterPrintNotify },
+    { "bFolderEnumPrinters", (void *)pui_bFolderEnumPrinters },
+    { "bFolderGetPrinter", (void *)pui_bFolderGetPrinter },
+    { "bFolderRefresh", (void *)pui_bFolderRefresh },
+    { "bPrinterSetup", (void *)pui_bPrinterSetup },
+    { "vDocumentDefaults", (void *)pui_vDocumentDefaults },
+    { "vPrinterPropPages", (void *)pui_vPrinterPropPages },
+    { "vQueueCreate", (void *)pui_vQueueCreate },
+    { "vServerPropPages", (void *)pui_vServerPropPages })
