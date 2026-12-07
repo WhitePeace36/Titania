@@ -866,7 +866,7 @@ struct kmt_mutex_shm {
     uint32_t wait_seq;
 
     uint32_t lock_pid;
-    uint32_t pad0;
+    uint32_t lock_tid;
     uint64_t lock_start;
 
     uint64_t key;
@@ -949,6 +949,14 @@ static inline void kmt_futex_wake(uint32_t *word, int count)
     syscall(SYS_futex, word, FUTEX_WAKE, count, nullptr, nullptr, 0);
 }
 
+static inline void kmt_shm_publish_owner(kmt_mutex_shm *shm, uint32_t tid, uint32_t pid, uint64_t start)
+{
+    __atomic_store_n(&shm->lock_tid, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+    __atomic_store_n(&shm->lock_tid, tid, __ATOMIC_RELEASE);
+}
+
 static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint32_t tid, uint32_t pid, uint64_t start)
 {
     uint32_t *w = &shm->lock_futex;
@@ -957,8 +965,7 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
         uint32_t v = 0;
         if (!__atomic_load_n(w, __ATOMIC_RELAXED) &&
             __atomic_compare_exchange_n(w, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
-            __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+            kmt_shm_publish_owner(shm, tid, pid, start);
             return;
         }
     }
@@ -968,8 +975,7 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
         uint32_t v = __atomic_load_n(w, __ATOMIC_RELAXED);
         if (!v) {
             if (__atomic_compare_exchange_n(w, &v, tid | KMT_KM_LOCK_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
-                __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+                kmt_shm_publish_owner(shm, tid, pid, start);
                 return;
             }
             continue;
@@ -981,26 +987,32 @@ static __attribute__((noinline)) void kmt_shm_lock_slow(kmt_mutex_shm *shm, uint
         }
         struct timespec ts = { 0, 50000000L }; /* 50 ms */
         if (kmt_futex_wait_rel(w, v, &ts) == 0 || errno != ETIMEDOUT) continue;
-        if (__atomic_load_n(w, __ATOMIC_RELAXED) != v) continue;
+        if (__atomic_load_n(w, __ATOMIC_ACQUIRE) != v) continue;
         waits = (suspect == v) ? waits + 1 : 1;
         suspect = v;
         if (waits < 2) continue;
-        uint32_t lp = __atomic_load_n(&shm->lock_pid, __ATOMIC_RELAXED);
-        uint64_t ls = __atomic_load_n(&shm->lock_start, __ATOMIC_RELAXED);
         uint32_t ltid = v & KMT_KM_LOCK_TIDMASK;
+        uint32_t seen_ltid = __atomic_load_n(&shm->lock_tid, __ATOMIC_ACQUIRE);
         bool dead = false;
-        if (lp == pid) {
-            if (ltid && syscall(SYS_tgkill, (pid_t)pid, (pid_t)ltid, 0) < 0 && errno == ESRCH)
-                dead = true;
-        } else if (lp != 0) {
-            dead = kmt_owner_is_dead(lp, ls);
-        } else if (waits >= 3 && ltid) {
+        if (seen_ltid == ltid && ltid != 0) {
+            uint32_t lp = __atomic_load_n(&shm->lock_pid, __ATOMIC_RELAXED);
+            uint64_t ls = __atomic_load_n(&shm->lock_start, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&shm->lock_tid, __ATOMIC_ACQUIRE) != ltid ||
+                __atomic_load_n(w, __ATOMIC_ACQUIRE) != v)
+                continue;
+            if (lp == pid) {
+                if (syscall(SYS_tgkill, (pid_t)pid, (pid_t)ltid, 0) < 0 && errno == ESRCH)
+                    dead = true;
+            } else if (lp != 0) {
+                dead = kmt_owner_is_dead(lp, ls);
+            }
+        } else if (waits >= 3 && ltid != 0) {
             dead = !tt_pid_alive((pid_t)ltid);
         }
         if (!dead) continue;
         if (__atomic_compare_exchange_n(w, &v, tid | KMT_KM_LOCK_WAITERS, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-            __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
-            __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+            kmt_shm_publish_owner(shm, tid, pid, start);
             return;
         }
     }
@@ -1013,8 +1025,7 @@ static inline void kmt_shm_lock(kmt_mutex_shm *shm)
     uint64_t start = kmt_my_start();
     uint32_t v = 0;
     if (__builtin_expect(__atomic_compare_exchange_n(&shm->lock_futex, &v, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) {
-        __atomic_store_n(&shm->lock_pid, pid, __ATOMIC_RELAXED);
-        __atomic_store_n(&shm->lock_start, start, __ATOMIC_RELAXED);
+        kmt_shm_publish_owner(shm, tid, pid, start);
         return;
     }
     kmt_shm_lock_slow(shm, tid, pid, start);
@@ -1023,6 +1034,7 @@ static inline void kmt_shm_lock(kmt_mutex_shm *shm)
 static inline void kmt_shm_unlock(kmt_mutex_shm *shm)
 {
     uint32_t tid = kmt_my_tid() & KMT_KM_LOCK_TIDMASK;
+    __atomic_store_n(&shm->lock_tid, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&shm->lock_pid, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&shm->lock_start, 0ull, __ATOMIC_RELAXED);
     uint32_t v = tid;
@@ -1095,7 +1107,7 @@ struct kmt_mutex_obj {
             {
                 KmtShmGuard g(shm);
                 if (shm->held && shm->owner_local == 0 && shm->owner_pid == pid && shm->owner_start == start) {
-                    shm->held = 0;
+                    __atomic_store_n(&shm->held, 0u, __ATOMIC_RELEASE);
                     shm->owner_pid = 0;
                     shm->owner_tid = 0;
                     shm->owner_start = 0;
@@ -1161,11 +1173,6 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key,
 static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<BYTE> overflow_priv)
 {
     if (fd < 0) return nullptr;
-    struct stat st = {};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)KMT_KM_SHM_SIZE) {
-        close(fd);
-        return nullptr;
-    }
     int seals = fcntl(fd, F_GET_SEALS);
     int bad_write_seals = F_SEAL_WRITE
 #ifdef F_SEAL_FUTURE_WRITE
@@ -1175,6 +1182,11 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_attach_shm(int fd, std::vector<B
     if (seals < 0 ||
         (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW) ||
         (seals & bad_write_seals) != 0) {
+        close(fd);
+        return nullptr;
+    }
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)KMT_KM_SHM_SIZE) {
         close(fd);
         return nullptr;
     }
@@ -3098,7 +3110,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyKeyedMutex(void *p)
             if (alive) *alive = false;
             if (obj->shm->held && obj->shm->owner_pid == my_pid &&
                 obj->shm->owner_start == my_start && obj->shm->owner_local == d.hKeyedMutex) {
-                obj->shm->held = 0;
+                __atomic_store_n(&obj->shm->held, 0u, __ATOMIC_RELEASE);
                 obj->shm->owner_pid = 0;
                 obj->shm->owner_tid = 0;
                 obj->shm->owner_start = 0;
@@ -3254,11 +3266,11 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
             return KMT_STATUS_ABANDONED_WAIT_0;
         }
         if (!shm->held && shm->key == key) {
-            shm->held = 1;
             shm->owner_pid = my_pid;
             shm->owner_tid = my_tid;
             shm->owner_start = my_start;
             shm->owner_local = owner_local;
+            __atomic_store_n(&shm->held, 1u, __ATOMIC_RELEASE);
             if (out_fence) *out_fence = shm->fence_value;
             if (out_priv) obj->read_priv_locked(*out_priv);
             return KMT_STATUS_SUCCESS;
@@ -3272,7 +3284,7 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
             g.relock();
             if (dead) {
                 if (shm->held && shm->owner_pid == opid && shm->owner_start == ostart) {
-                    shm->held = 0;
+                    __atomic_store_n(&shm->held, 0u, __ATOMIC_RELEASE);
                     shm->owner_pid = 0;
                     shm->owner_tid = 0;
                     shm->owner_start = 0;
@@ -3305,7 +3317,7 @@ static NTSTATUS kmt_acquire_mutex_shm(const std::shared_ptr<kmt_mutex_obj> &obj,
 
         bool use_abs = timed;
         struct timespec wait_until = deadline;
-        if (shm->held && shm->owner_pid != 0 && shm->owner_pid != my_pid) {
+        if (obj->nt_shared || (shm->held && shm->owner_pid != 0 && shm->owner_pid != my_pid)) {
             if (!timed) clock_gettime(CLOCK_MONOTONIC, &now);
             struct timespec probe_until = kmt_ts_add_ms(now, 50);
             if (!use_abs || kmt_ts_ge(wait_until, probe_until)) {
@@ -3451,7 +3463,7 @@ static NTSTATUS kmt_release_mutex_impl(UINT hKeyedMutex, UINT64 key, UINT64 fenc
             return KMT_STATUS_INVALID_PARAMETER;
         obj->shm->key = key;
         obj->shm->fence_value = fence;
-        obj->shm->held = 0;
+        __atomic_store_n(&obj->shm->held, 0u, __ATOMIC_RELEASE);
         obj->shm->owner_pid = 0;
         obj->shm->owner_tid = 0;
         obj->shm->owner_start = 0;
@@ -4260,12 +4272,17 @@ int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint
 void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key)
 {
     if (!km || !km->shm) return;
+    uint32_t my_pid = kmt_my_pid();
+    uint64_t my_start = kmt_my_start();
     bool wake = false;
     {
         KmtShmGuard g(km->shm);
         if (km->shm->abandoned) return;
+        if (!km->shm->held || km->shm->owner_pid != my_pid ||
+            km->shm->owner_start != my_start || km->shm->owner_local != 0)
+            return;
         km->shm->key = key;
-        km->shm->held = 0;
+        __atomic_store_n(&km->shm->held, 0u, __ATOMIC_RELEASE);
         km->shm->owner_pid = 0;
         km->shm->owner_tid = 0;
         km->shm->owner_start = 0;

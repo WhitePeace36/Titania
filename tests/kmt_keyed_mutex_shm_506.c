@@ -445,6 +445,23 @@ static int run_crash_vk(HANDLE hVkMem, HANDLE hWr)
     return 99;
 }
 
+static int run_crash_unheld(HANDLE hStand, HANDLE hWr)
+{
+    KmtApi k;
+    CHECK(load_kmt(&k));
+    KMT_OPENKM_NT okm = { hStand, 0, NULL, 0 };
+    CHECK(k.pOpenKmNt(&okm) == ST_SUCCESS && okm.hKeyedMutex != 0);
+    /* Notify parent so parent enters INFINITE Acquire(key=14) while mutex is UNHELD at key=13 */
+    CHECK(pipe_send_tag(hWr, "UNHR"));
+    Sleep(60); /* parent is now sleeping unbounded in Acquire(key=14, pTimeout=NULL) */
+    LARGE_INTEGER to5s; to5s.QuadPart = -50000000LL;
+    KMT_ACQKM2 aq13 = { okm.hKeyedMutex, 13, &to5s, 0, NULL, 0 };
+    CHECK(k.pAcqKm2(&aq13) == ST_SUCCESS);
+    if (fails) TerminateProcess(GetCurrentProcess(), 230u + (UINT)fails);
+    TerminateProcess(GetCurrentProcess(), 89);
+    return 99;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 6 && !strcmp(argv[1], "--worker1")) {
@@ -459,6 +476,11 @@ int main(int argc, char **argv)
         HANDLE hVkMem = (HANDLE)(ULONG_PTR)_strtoui64(argv[2], NULL, 16);
         HANDLE hWr    = (HANDLE)(ULONG_PTR)_strtoui64(argv[3], NULL, 16);
         return run_crash_vk(hVkMem, hWr);
+    }
+    if (argc >= 4 && !strcmp(argv[1], "--crash-unheld")) {
+        HANDLE hStand = (HANDLE)(ULONG_PTR)_strtoui64(argv[2], NULL, 16);
+        HANDLE hWr    = (HANDLE)(ULONG_PTR)_strtoui64(argv[3], NULL, 16);
+        return run_crash_unheld(hStand, hWr);
     }
 
     KmtApi k;
@@ -737,6 +759,38 @@ int main(int argc, char **argv)
         CloseHandle(pi2.hThread);
         CloseHandle(pi2.hProcess);
         CloseHandle(c2_rd);
+    }
+
+    /* Step G: Unheld-wait INFINITE timeout regression (rev-506 #1):
+     * Parent sleeps with pTimeout=NULL on key=14 while hStandKm is UNHELD at key=13;
+     * child then acquires key=13 and terminates abruptly -> parent MUST wake with ST_ABANDONED_WAIT_0. */
+    {
+        HANDLE hStandInh = NULL;
+        CHECK(DuplicateHandle(GetCurrentProcess(), hStandNt, GetCurrentProcess(), &hStandInh, 0, TRUE, DUPLICATE_SAME_ACCESS));
+        HANDLE c3_rd = NULL, c3_wr = NULL;
+        CHECK(CreatePipe(&c3_rd, &c3_wr, &sa_inh, 0));
+        SetHandleInformation(c3_rd, HANDLE_FLAG_INHERIT, 0);
+        snprintf(cmd, sizeof cmd, "\"%s\" --crash-unheld %llx %llx",
+                 exe,
+                 (unsigned long long)(ULONG_PTR)hStandInh,
+                 (unsigned long long)(ULONG_PTR)c3_wr);
+        STARTUPINFOA si3 = { 0 };
+        si3.cb = sizeof si3;
+        PROCESS_INFORMATION pi3 = { 0 };
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si3, &pi3));
+        CloseHandle(c3_wr);
+        CloseHandle(hStandInh);
+
+        CHECK(pipe_expect_tag(c3_rd, "UNHR"));
+        KMT_ACQKM2 aq_inf = { hStandKm, 14, NULL /* INFINITE */, 0, NULL, 0 };
+        CHECK(k.pAcqKm2(&aq_inf) == ST_ABANDONED_WAIT_0);
+
+        CHECK(WaitForSingleObject(pi3.hProcess, 10000) == WAIT_OBJECT_0);
+        DWORD ec3 = 0;
+        CHECK(GetExitCodeProcess(pi3.hProcess, &ec3) && ec3 == 89);
+        CloseHandle(pi3.hThread);
+        CloseHandle(pi3.hProcess);
+        CloseHandle(c3_rd);
     }
 
     if (has_vk) {
