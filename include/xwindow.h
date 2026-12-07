@@ -39,6 +39,7 @@ struct tt_xwin_info {
     int32_t monitor, pad;   /* the same layout for 32- and 64-bit processes */
     uint64_t id, userdata, instance;   /* GWLP_ID, GWLP_USERDATA, GWLP_HINSTANCE: readable from other processes */
 };
+static_assert(sizeof(tt_xwin_info) == 104 && offsetof(tt_xwin_info, id) == 80, "one layout for 32- and 64-bit processes");
 bool tt_xwin_query(HWND h, tt_xwin_info *info);  /* another process's window (asks its owner) */
 bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers for our own windows */
 
@@ -87,6 +88,8 @@ enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 
  *             stamp = CLOCK_MONOTONIC ns at vkQueuePresentKHR when TITANIA_XP_STATS measures (else 0);
  * XP_RELEASE: point = the released frame's (0: whatever was presented last) */
 struct tt_xp_msg { uint32_t op, id, w, h, format, offset, stride, flags; uint64_t modifier, point, stamp; };
+static_assert(sizeof(tt_xp_msg) == 56 && offsetof(tt_xp_msg, modifier) == 32 && offsetof(tt_xp_msg, point) == 40 &&
+              offsetof(tt_xp_msg, stamp) == 48, "one layout for 32- and 64-bit processes");
 #define TT_XP_MAX_FORMATS 512
 enum { XPF_SYNCOBJ = 1 };   /* tt_xp_formats.flags */
 enum { XPF_SCANOUT = 1 };   /* tt_xp_formats.f[].flags, tt_dmabuf_fmt.flags */

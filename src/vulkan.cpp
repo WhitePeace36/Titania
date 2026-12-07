@@ -22,7 +22,6 @@
 #define VK_USE_PLATFORM_WAYLAND_KHR
 #include <vulkan/vulkan.h>
 #include <dlfcn.h>
-#ifdef __x86_64__   /* swapchains on another process's window: DRM syncobjs */
 #include <drm/drm.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -31,7 +30,6 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <time.h>
-#endif
 #include "vulkan32.h"      /* 32-bit: struct conversion declarations */
 #include "vk_thunks.inc"
 #define VK32_IMPLEMENTATION
@@ -504,7 +502,7 @@ static struct { VkSurfaceKHR surface; HWND hwnd; bool wayland, remote; void *wls
 static void surface_map(VkSurfaceKHR s, HWND h, void *wls, bool remote = false) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (!surfaces[i].surface) { surfaces[i].surface = s; surfaces[i].hwnd = h; surfaces[i].wayland = wls != NULL; surfaces[i].remote = remote; surfaces[i].wls = wls; break; } pthread_mutex_unlock(&vk_lock); }
 static void *surface_wls(VkSurfaceKHR s) { void *r = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wls; break; } pthread_mutex_unlock(&vk_lock); return r; }
 /* a surface on another process's window (xwindow.cpp): presented through Titania's own swapchains */
-static __attribute__((unused)) bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
+static bool surface_is_remote(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].remote; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { r = surfaces[i].wayland; break; } pthread_mutex_unlock(&vk_lock); return r; }
 /* user32 (a window that loses its own Wayland surface, review 107 M4): a Vulkan surface on it uses that surface */
 bool tt_vk_window_has_wayland_surface(HWND h) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface && surfaces[i].hwnd == h && surfaces[i].wayland) { r = true; break; } pthread_mutex_unlock(&vk_lock); return r; }
@@ -525,7 +523,6 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
 {
     (void)a;
     tt_window *w = tt_window_get(info->hwnd);
-#ifdef __x86_64__
     if ((!w && tt_xwin_owner(info->hwnd, NULL)) || (w && tt_xembed_host(info->hwnd))) {   /* another process's window, or ours embedded in one: a headless surface, Titania's swapchains */
         VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa_live(inst, "vkCreateHeadlessSurfaceEXT");
@@ -534,7 +531,6 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", info->hwnd, r);
         return r;
     }
-#endif
     if (!w) return VK_ERROR_INITIALIZATION_FAILED;
     void *display = NULL;
     void *wls = (w->wl && tt_wl_available()) ? tt_wl_vulkan_surface(w->wl, &display) : NULL;
@@ -1236,14 +1232,11 @@ static VKT_WINAPI void tt_vk_special_vkDestroyInstance(VkInstance i, const VkAll
     }
     for (cb_wrap *w : to_free) free(w);
 }
-#ifdef __x86_64__
 static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts);
 static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts);
-#endif
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
     (void)a;
-#ifdef __x86_64__
     /* every device can present into another process's window (Chromium's GPU process does) */
     std::vector<const char *> exts;
     remote_device_extensions(pd, ci, &exts);
@@ -1261,12 +1254,6 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
         remote_device_created(*out, pd, exts);
         dev_dispatch_register(*out);
     }
-#else
-    VkDeviceCreateInfo c = *ci;
-    c.enabledLayerCount = 0; c.ppEnabledLayerNames = NULL;
-    VkResult r = __atomic_load_n(&tt_real_vkCreateDevice, __ATOMIC_ACQUIRE)(pd, &c, NULL, out);
-    if (r == VK_SUCCESS) dev_dispatch_register(*out);
-#endif
     if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateDevice", r, NULL, ci->ppEnabledExtensionNames, ci->enabledExtensionCount);
     return r;
 }
@@ -1596,65 +1583,6 @@ static VkResult wsi_swapchain_time_domains(VkDevice dev, VkSwapchainKHR s, VkSwa
     props->timeDomainCount = kept < cap ? kept : cap;
     return wsi_result("vkGetSwapchainTimeDomainPropertiesEXT", (host_incomplete || kept > cap) ? VK_INCOMPLETE : VK_SUCCESS);
 }
-#ifndef __x86_64__   /* 64-bit: the same through the remote-swapchain wrappers below */
-static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, const VkSwapchainCreateInfoKHR *ci, const VkAllocationCallbacks *a, VkSwapchainKHR *out)
-{
-    (void)a;
-    return wsi_create_swapchain(dev, ci, out, __builtin_return_address(0));
-}
-static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR s, const VkAllocationCallbacks *a)
-{
-    (void)a;
-    wsi_destroy_swapchain(dev, s);
-}
-static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR s, uint32_t *n, VkImage *out)
-{
-    VkResult r = __atomic_load_n(&tt_real_vkGetSwapchainImagesKHR, __ATOMIC_ACQUIRE)(dev, s, n, out);
-    if (__builtin_expect(tt_debug, 0)) wsi_log_swapchain_images(s, r, out == NULL, n ? *n : 0);
-    return r;
-}
-static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
-{
-    return wsi_acquire_result("vkAcquireNextImageKHR", __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
-{
-    return wsi_acquire_result("vkAcquireNextImage2KHR", __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
-{
-    wsi_present_check(pi);
-    return wsi_present_result(pi, __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE)(q, pi));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
-{
-    return wsi_wait_result("vkWaitForPresentKHR", __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, timeout));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
-{
-    return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, wi));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
-{
-    return wsi_result("vkGetSwapchainStatusKHR", __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
-{
-    return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
-{
-    return wsi_result("vkGetSwapchainTimingPropertiesEXT", __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE)(dev, s, props, counter));
-}
-static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
-{
-    return wsi_swapchain_time_domains(dev, s, props, counter);
-}
-static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
-{
-    return wsi_result("vkGetPastPresentationTimingEXT", __atomic_load_n(&tt_real_vkGetPastPresentationTimingEXT, __ATOMIC_ACQUIRE)(dev, info, props));
-}
-#endif
 
 /*
  * Windows lets a process present into another process's window (Chromium's GPU process renders
@@ -1678,9 +1606,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice
  *   acquire  takes an image whose release point the compositor has signalled (each image has its
  *            own release timeline), or that the owner sent back uncommitted.
  * The timelines are this process's DRM syncobjs; the owner only passes their fds on.
- * 64-bit only: the 32-bit thunks would need the swapchain structures converted.
+ * Supported on both x86-64 and i386 (32-bit thunks convert swapchain structs to host layout).
  */
-#ifdef __x86_64__
 namespace {
 struct dev_rec {
     VkDevice dev; VkPhysicalDevice pd; bool ok;
@@ -1796,7 +1723,7 @@ void so_destroy(int drm, uint32_t h) { if (!h || drm < 0) return; struct drm_syn
 int so_export(int drm, uint32_t h) { struct drm_syncobj_handle a = {}; a.handle = h; a.fd = -1; return xioctl(drm, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &a) == 0 ? a.fd : -1; }
 bool so_signal(int drm, uint32_t timeline, uint64_t point)
 {
-    struct drm_syncobj_timeline_array a = {}; a.handles = (uintptr_t)&timeline; a.points = (uintptr_t)&point; a.count_handles = 1;
+    struct drm_syncobj_timeline_array a = {}; a.handles = (uint64_t)(uintptr_t)&timeline; a.points = (uint64_t)(uintptr_t)&point; a.count_handles = 1;
     return xioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &a) == 0;
 }
 /* `point` of `timeline` becomes the fence in `sync_file` (< 0: it is signalled now). If the kernel
@@ -1820,7 +1747,7 @@ int so_wait(int drm, const uint32_t *handles, const uint64_t *points, uint32_t n
 {
     if (!n) return -1;
     struct drm_syncobj_timeline_wait w = {};
-    w.handles = (uintptr_t)handles; w.points = (uintptr_t)points; w.count_handles = n;
+    w.handles = (uint64_t)(uintptr_t)handles; w.points = (uint64_t)(uintptr_t)points; w.count_handles = n;
     w.flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT;   /* a point the compositor has not signalled has no fence yet */
     if (timeout_ms > 0) { timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); w.timeout_nsec = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec + (int64_t)timeout_ms * 1000000; }
     if (xioctl(drm, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &w) != 0 || w.first_signaled >= n) return -1;
@@ -2628,16 +2555,6 @@ int tt_xp_test(HWND hwnd, int what)
     close(sock);
     return r;
 }
-#else
-static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAllocationCallbacks *a)
-{
-    (void)a;
-    if (!dev) return;
-    dev_dispatch_forget(dev);
-    if (PFN_vkDestroyDevice fn = __atomic_load_n(&tt_real_vkDestroyDevice, __ATOMIC_ACQUIRE)) fn(dev, NULL);
-}
-int tt_xp_test(HWND hwnd, int what) { (void)hwnd; (void)what; return -1; }
-#endif
 
 /* ------------------------------------------------------------------ proc addr */
 

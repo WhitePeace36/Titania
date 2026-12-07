@@ -749,6 +749,31 @@ static bool fiber_guard_open32(tt_thread *t, void *fault_addr)
     return mprotect((void *)dealloc, 4096, PROT_READ | PROT_WRITE) == 0;
 }
 
+/* Verify [addr, addr + len) is writable before populating fault_frame on the guest stack
+ * (async-signal-safe). Probes one byte per 4 KiB page via tt_touch_write_byte (tt_peek_table);
+ * if a page is PAGE_GUARD (vm == 1), the armed thread stack guard zone (vm == 2), or a fiber
+ * guard page, lifts/opens it and retries once so Windows stack growth / PAGE_GUARD parity holds. */
+static bool fault_frame_writable32(uintptr_t addr, size_t len, tt_thread *t)
+{
+    if (!addr || !len) return false;
+    uintptr_t last = addr + len - 1;
+    if (last < addr) return false;
+    uintptr_t cur = addr;
+    for (;;) {
+        tt_peek_fault_vm = 0;
+        if (!tt_touch_write_byte((void *)cur)) {
+            int fvm = tt_peek_fault_vm;
+            bool retry = false;
+            if (fvm == 1) retry = true;   /* PAGE_GUARD lifted by tt_vm_fault */
+            else if (fvm == 2 && t && tt_stack_zone_open(t)) retry = true;
+            else if (fvm == 0 && t && fiber_guard_open32(t, (void *)cur)) retry = true;
+            if (!retry || !tt_touch_write_byte((void *)cur)) return false;
+        }
+        if ((cur | (uintptr_t)4095u) >= last) return true;
+        cur = (cur | (uintptr_t)4095u) + 1;
+    }
+}
+
 static size_t crash32_str(char *buf, size_t cap, size_t pos, const char *s)
 {
     if (!s) return pos;
@@ -1007,7 +1032,57 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                loc.found ? (unsigned long)(ret - (uintptr_t)loc.base) : (unsigned long)ret);
     }
     uintptr_t esp = (uintptr_t)g[REG_ESP];
-    fault_frame *ff = (fault_frame *)((esp - 512 - sizeof(fault_frame)) & ~(uintptr_t)15);
+    /* Windows i386 ABI has zero red zone; keep 16-byte alignment for KiUserExceptionDispatcher */
+    uintptr_t ff_addr = (esp >= sizeof(fault_frame)) ? ((esp - sizeof(fault_frame)) & ~(uintptr_t)15u) : 0;
+    fault_frame *ff = (fault_frame *)ff_addr;
+    void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    if (!fault_frame_writable32(ff_addr, sizeof(fault_frame), tt_current())) {
+        uint8_t sp_b;
+        tt_peek_fault_vm = 0;
+        bool sp_ok = (esp != 0) && (tt_peek_u8((const void *)esp, &sp_b) || tt_peek_fault_vm == 1);
+        DWORD code = (vm == 2 || sp_ok) ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        if (tt_debug) {
+            int fd = tt_process::tt_log_fd_cached();
+            tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
+            char buf[512];
+            size_t lp = 0;
+            lp = crash32_str(buf, sizeof buf, lp, "[titania:");
+            lp = crash32_dec(buf, sizeof buf, lp, (int)syscall(SYS_gettid));
+            lp = crash32_str(buf, sizeof buf, lp, "] seh32: unwritable fault_frame (code=0x");
+            lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)code);
+            lp = crash32_str(buf, sizeof buf, lp, " sig=");
+            lp = crash32_dec(buf, sizeof buf, lp, sig);
+            lp = crash32_str(buf, sizeof buf, lp, " pc=0x");
+            lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)pc);
+            if (loc.found) {
+                lp = crash32_str(buf, sizeof buf, lp, " [");
+                lp = crash32_str(buf, sizeof buf, lp, loc.name);
+                lp = crash32_str(buf, sizeof buf, lp, "+0x");
+                lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)((const uint8_t *)pc - loc.base));
+                lp = crash32_str(buf, sizeof buf, lp, "]");
+            }
+            lp = crash32_str(buf, sizeof buf, lp, " addr=0x");
+            lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)(uintptr_t)fault_addr);
+            lp = crash32_str(buf, sizeof buf, lp, " err=0x");
+            lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)g[REG_ERR]);
+            lp = crash32_str(buf, sizeof buf, lp, " esp=0x");
+            lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)esp);
+            lp = crash32_str(buf, sizeof buf, lp, " ff=0x");
+            lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)ff_addr);
+            lp = crash32_str(buf, sizeof buf, lp, " kued=0x");
+            lp = crash32_hex(buf, sizeof buf, lp, (uint32_t)(uintptr_t)kued);
+            lp = crash32_str(buf, sizeof buf, lp, ")\n");
+            if (write(fd >= 0 ? fd : 2, buf, lp) < 0) {}
+            if (fd >= 0 && fd != 2 && write(2, buf, lp) < 0) {}
+            extern int tt_relay_ring_on;
+            if (__atomic_load_n(&tt_relay_ring_on, __ATOMIC_ACQUIRE)) {
+                extern void tt_relay_dump(int n);
+                tt_relay_dump(120);
+            }
+        }
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, code);
+        _exit((int)code);
+    }
     memset(&ff->rec, 0, sizeof ff->rec);
     tt_ucontext_to_context(uc, &ff->ctx);
     EXCEPTION_RECORD *rec = &ff->rec;
@@ -1083,7 +1158,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
     g[REG_EFL] &= ~(greg_t)0x100;
     g[REG_ESP] = (greg_t)(uintptr_t)ff;
-    g[REG_EIP] = (greg_t)(uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    g[REG_EIP] = (greg_t)(uintptr_t)kued;
 }
 
 void tt_dump_thread_stacks(void) { }

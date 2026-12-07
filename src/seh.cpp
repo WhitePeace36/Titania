@@ -1574,6 +1574,31 @@ static bool fiber_guard_open(tt_thread *t, void *fault_addr)
     return mprotect((void *)dealloc, 4096, PROT_READ | PROT_WRITE) == 0;
 }
 
+/* Verify [addr, addr + len) is writable before populating fault_frame on the guest stack
+ * (async-signal-safe). Probes one byte per 4 KiB page via tt_touch_write_byte (tt_peek_table);
+ * if a page is PAGE_GUARD (vm == 1), the armed thread stack guard zone (vm == 2), or a fiber
+ * guard page, lifts/opens it and retries once so Windows stack growth / PAGE_GUARD parity holds. */
+static bool fault_frame_writable(uintptr_t addr, size_t len, tt_thread *t)
+{
+    if (!addr || !len) return false;
+    uintptr_t last = addr + len - 1;
+    if (last < addr) return false;
+    uintptr_t cur = addr;
+    for (;;) {
+        tt_peek_fault_vm = 0;
+        if (!tt_touch_write_byte((void *)cur)) {
+            int fvm = tt_peek_fault_vm;
+            bool retry = false;
+            if (fvm == 1) retry = true;   /* PAGE_GUARD lifted by tt_vm_fault */
+            else if (fvm == 2 && t && tt_stack_zone_open(t)) retry = true;
+            else if (fvm == 0 && t && fiber_guard_open(t, (void *)cur)) retry = true;
+            if (!retry || !tt_touch_write_byte((void *)cur)) return false;
+        }
+        if ((cur | (uintptr_t)4095u) >= last) return true;
+        cur = (cur | (uintptr_t)4095u) + 1;
+    }
+}
+
 namespace tt_process { int tt_log_fd(void); int tt_log_fd_cached(void); }
 static size_t crash_append_str(char *buf, size_t cap, size_t pos, const char *s)
 {
@@ -1814,8 +1839,58 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
-    fault_frame *ff = (fault_frame *)(((rsp - 256 - sizeof(fault_frame)) & ~63ul));
-    if (tt_syscall_on_stack((uintptr_t)rsp)) {
+    /* Windows x64 ABI has zero red zone; KiUserExceptionDispatcher requires 16-byte alignment */
+    uintptr_t ff_addr = (rsp >= sizeof(fault_frame)) ? (((uintptr_t)rsp - sizeof(fault_frame)) & ~(uintptr_t)15u) : 0;
+    fault_frame *ff = (fault_frame *)ff_addr;
+    void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE);
+    if (!fault_frame_writable(ff_addr, sizeof(fault_frame), tt_current())) {
+        uint8_t sp_b;
+        tt_peek_fault_vm = 0;
+        bool sp_ok = (rsp != 0) && (tt_peek_u8((const void *)(uintptr_t)rsp, &sp_b) || tt_peek_fault_vm == 1);
+        DWORD code = (vm == 2 || sp_ok) ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+        if (tt_debug) {
+            int fd = tt_process::tt_log_fd_cached();
+            tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
+            char buf[512];
+            size_t lp = 0;
+            lp = crash_append_str(buf, sizeof buf, lp, "seh: unwritable fault_frame (code=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, code);
+            lp = crash_append_str(buf, sizeof buf, lp, " sig=");
+            lp = crash_append_dec(buf, sizeof buf, lp, sig);
+            lp = crash_append_str(buf, sizeof buf, lp, " pc=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, pc);
+            if (loc.found) {
+                lp = crash_append_str(buf, sizeof buf, lp, " [");
+                lp = crash_append_str(buf, sizeof buf, lp, loc.name);
+                lp = crash_append_str(buf, sizeof buf, lp, "+0x");
+                lp = crash_append_hex(buf, sizeof buf, lp, (uint64_t)((const uint8_t *)pc - loc.base));
+                lp = crash_append_str(buf, sizeof buf, lp, "]");
+            }
+            lp = crash_append_str(buf, sizeof buf, lp, " addr=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, (uint64_t)(uintptr_t)fault_addr);
+            lp = crash_append_str(buf, sizeof buf, lp, " err=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, (uint64_t)uc->uc_mcontext.gregs[REG_ERR]);
+            lp = crash_append_str(buf, sizeof buf, lp, " rsp=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, rsp);
+            lp = crash_append_str(buf, sizeof buf, lp, " ff=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, ff_addr);
+            lp = crash_append_str(buf, sizeof buf, lp, " kued=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, (uint64_t)(uintptr_t)kued);
+            lp = crash_append_str(buf, sizeof buf, lp, " cb=0x");
+            lp = crash_append_hex(buf, sizeof buf, lp, (uint64_t)(uintptr_t)cb);
+            lp = crash_append_str(buf, sizeof buf, lp, ")");
+            crash_write_line(fd, buf, lp, /*dup_stderr=*/true);
+            extern int tt_relay_ring_on;
+            if (__atomic_load_n(&tt_relay_ring_on, __ATOMIC_ACQUIRE)) {
+                extern void tt_relay_dump(int n);
+                tt_relay_dump(120);
+            }
+        }
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, code);
+        _exit((int)code);
+    }
+    if (tt_syscall_on_stack((uintptr_t)rsp) && (uintptr_t)ff >= 256u) {
         uintptr_t nxt = ((uintptr_t)ff - 256u) & ~(uintptr_t)15u;
         if (nxt >= tt_sys_stack_lo && nxt < tt_sys_stack_cur) tt_sys_stack_cur = nxt;
     }
@@ -1887,10 +1962,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * the stack was gone). r11 = the flags, as on the system call paths. */
     uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
     uc->uc_mcontext.gregs[REG_R11] = uc->uc_mcontext.gregs[REG_EFL];
-    void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
-    if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE); cb && rec->ExceptionAddress != cb) {
+    if (cb && rec->ExceptionAddress != cb) {
         uc->uc_mcontext.gregs[REG_R10] = (greg_t)kued;
         uc->uc_mcontext.gregs[REG_RCX] = (greg_t)cb;
         uc->uc_mcontext.gregs[REG_RIP] = (greg_t)cb;

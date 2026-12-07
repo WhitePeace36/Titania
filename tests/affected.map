@@ -413,3 +413,4 @@ tests/realgame_aion2_bdo_fp_497.c ^realgame_aion2_bdo_fp_497\b
 tests/deadlock_mouse_498.c ^deadlock_mouse_498\b
 tests/realgame_run13_499.c ^realgame_run13_499\b
 tests/i386_user_limit_500.c ^i386_user_limit_500\b
+tests/realgame_run14_501.c ^realgame_run14_501\b

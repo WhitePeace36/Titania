@@ -1815,6 +1815,7 @@ run "realgame_aion2_bdo_fp_497 (AION 2 JIT leaf SEH, BDO shell32->windows.storag
 run "deadlock_mouse_498 (1x1 ClipCursor zero-WM_MOUSEMOVE rawinput parity, no-op ClipCursor fast path, lock-free MsgWait QS_RAWINPUT/MWMO_INPUTAVAILABLE, batched dispatch wakes)" "DEADLOCK_MOUSE_498 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania deadlock_mouse_498.exe
 run "realgame_run13_499 (ARC Raiders keyed-event precedence, AION 2 PF_INSTR custom/normal stack VEH, FragPunk system32 ntoskrnl.exe & hal.dll stubs)" "REALGAME_RUN13_499 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_run13_499.exe
 run "i386_user_limit_500 (32-bit non-LAA high-gap reseal + pthread_attr_setstack bypassing glibc stack_cache + guest mmap sweep)" "I386_USER_LIMIT_500 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania i386_user_limit_500.exe
+run "realgame_run14_501 (32/64-bit remote Vulkan swapchain hooks + SEH zero-red-zone fault_frame placement & unwritable-stack hardening)" "REALGAME_RUN14_501 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania realgame_run14_501.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
