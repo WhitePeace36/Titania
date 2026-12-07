@@ -220,6 +220,15 @@ static void test_fallback(IDWriteFactory2 *f, IDWriteFontCollection *coll)
     for (int i = 1; i < 2000; i++) big[i] = 0x301;   /* one cluster longer than the first pieces */
     big[0] = 'e'; big[2000] = 0;
     CHECK(map(fb2, big, 0, NULL, NULL) == S_OK && m_len == 2000);
+    /* a base with 100000 units of marks is cut after 65536 (between two surrogate pairs); a long plain run is not */
+    WCHAR *huge = malloc(100002 * sizeof *huge);
+    huge[0] = 'A'; huge[100001] = 0;
+    for (int i = 1; i < 100001; i += 2) { huge[i] = 0xD834; huge[i + 1] = 0xDD65; }
+    CHECK(map(fb2, huge, 0, NULL, NULL) == S_OK && m_len == 65535 && !wcscmp(m_name, mono));
+    CHECK(map(fb2, huge, 65535, NULL, NULL) == S_OK && m_len == 100001 - 65535 && !m_font);
+    for (int i = 0; i < 100001; i++) huge[i] = 'A';
+    CHECK(map(fb2, huge, 0, NULL, NULL) == S_OK && m_len == 100001 && !wcscmp(m_name, mono));
+    free(huge);
     IDWriteFontFallback_Release(fb2);
 
     /* the first mapping that has the character wins: a missing family and a reversed range are passed over */
@@ -697,6 +706,18 @@ int main(void)
             IDWriteFontFace2_Release(vf);
         }
         free(vb);
+
+        /* a cmap of format 8 only (A as glyph gB): not supported, and the ranges and the glyph lookup agree */
+        enum { CMAP8 = 12 + 8208 + 12 };
+        BYTE *cmap8 = calloc(1, CMAP8);
+        w16(cmap8 + 2, 1); w16(cmap8 + 4, 3); w16(cmap8 + 6, 10); w32(cmap8 + 8, 12);
+        w16(cmap8 + 12, 8); w32(cmap8 + 16, CMAP8 - 12); w32(cmap8 + 12 + 8204, 1);
+        w32(cmap8 + 12 + 8208, 'A'); w32(cmap8 + 12 + 8212, 'A'); w32(cmap8 + 12 + 8216, gB);
+        Table c8 = { "cmap", cmap8, CMAP8, 0 }; UINT cn, nr = 9; BYTE *cb = build_font(src, size, &c8, 1, &cn);
+        IDWriteFontFace2 *cf = memory_face(f, cb, cn, DWRITE_FONT_SIMULATIONS_NONE);
+        CHECK(cf && IDWriteFontFace2_GetUnicodeRanges(cf, 0, NULL, &nr) == S_OK && nr == 0 && glyph_of(cf, 'A') == 0);
+        if (cf) IDWriteFontFace2_Release(cf);
+        free(cb); free(cmap8);
 
         /* 'vert' with as many subtables as fit, all the same one, whose coverage is a long list of ranges: reversed ones, then
          * full ones. Reading it stops after a bounded amount of work. */

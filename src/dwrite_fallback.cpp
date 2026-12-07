@@ -170,11 +170,13 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
     if (!m.base_family.empty()) m.base = OpenFont(family_font(base_coll, base_family, weight, style, stretch));
 
     /* Read in growing pieces: most runs are short. A piece ends with a whole cluster and the next one starts after
-     * it, so the result is the same as for the text in one piece. */
+     * it, so the result is the same as for the text in one piece. Only a cluster that does not fit makes a piece
+     * larger than PIECE, and one longer than MAX_CLUSTER is cut: a text of marks cannot exhaust memory. */
+    constexpr UINT32 PIECE = 4096, MAX_CLUSTER = 65536;
     Choice run;
     UINT32 start = 0;
     bool first = true, done = false;
-    for (UINT32 piece = 64; !done; piece = std::min(piece, 1u << 30) * 2) {
+    for (UINT32 piece = 64; !done;) {
         UINT32 want = std::min(len - start, piece);
         ws text = dwrite_fetch_text(src, pos + start, want);
         bool cut = text.size() == want && want < len - start;
@@ -184,7 +186,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
         std::vector<int32_t> ends;   /* kept: the program's collections may use the thread's iterator too */
         if (bi) for (int32_t b = ubrk_next(bi); b != UBRK_DONE; b = ubrk_next(bi)) ends.push_back(b);
         if (ends.empty()) ends.push_back((int32_t)text.size());
-        if (cut) ends.pop_back();   /* the last cluster may go on after the piece */
+        if (cut && (ends.size() > 1 || piece < MAX_CLUSTER)) ends.pop_back();   /* the last cluster may go on after the piece */
         int32_t at = 0;
         for (int32_t end : ends) {
             ClusterText c(text.data() + at, end - at);
@@ -200,6 +202,7 @@ HRESULT WINAPI FontFallback::MapCharacters(IDWriteTextAnalysisSource *src, UINT3
             at = end;
         }
         start += (UINT32)at;
+        piece = at ? std::min(piece * 2, PIECE) : piece * 2;
         if (!cut) done = true;
     }
     if (!start) return E_INVALIDARG;   /* the source has no such position */

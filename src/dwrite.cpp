@@ -178,10 +178,7 @@ UINT16 face_glyph_index(FaceData *d, UINT32 cp)
 {
     tt::ScopedLock l(d->lock);
     FT_Face f = d->face;
-    bool symbol = false;
-    if (!f->charmap || f->charmap->encoding != FT_ENCODING_UNICODE) {
-        if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) symbol = !FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL);
-    }
+    bool symbol = dwrite_select_charmap(f);
     FT_UInt g = FT_Get_Char_Index(f, cp);
     if (!g && symbol && cp < 0x100) g = FT_Get_Char_Index(f, cp + 0xF000);
     return (UINT16)g;
@@ -645,10 +642,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace2> {
         if (!cps || !glyphs) return E_INVALIDARG;
         tt::ScopedLock l(data->lock);
         FT_Face f = data->face;
-        bool symbol = false;
-        if (!f->charmap || f->charmap->encoding != FT_ENCODING_UNICODE) {
-            if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) symbol = !FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL);
-        }
+        bool symbol = dwrite_select_charmap(f);
         for (UINT32 i = 0; i < n; i++) {
             FT_UInt g = FT_Get_Char_Index(f, cps[i]);
             if (!g && symbol && cps[i] < 0x100) g = FT_Get_Char_Index(f, cps[i] + 0xF000);

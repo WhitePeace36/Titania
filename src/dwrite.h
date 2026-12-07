@@ -387,7 +387,9 @@ HRESULT dwrite_create_text_analyzer(void **out);
 /* [pos, pos + len) of the source's text; shorter when the source has less */
 std::u16string dwrite_fetch_text(IDWriteTextAnalysisSource *src, UINT32 pos, UINT32 len);
 
-/* src/dwrite_tables.cpp. The slant of simulated oblique faces, 16.16 (about 12 degrees). */
+/* src/dwrite_tables.cpp. Selects the charmap for Unicode lookups; true: it is a symbol font's. Under the face's lock. */
+bool dwrite_select_charmap(FT_Face f);
+/* The slant of simulated oblique faces, 16.16 (about 12 degrees). */
 constexpr FT_Fixed DWRITE_OBLIQUE_SLANT = 0x366A;
 void dwrite_metrics1(FaceData *d, DWRITE_FONT_METRICS1_ *m);   /* the members after `base` */
 void dwrite_caret_metrics(FaceData *d, int sims, DWRITE_CARET_METRICS_ *m);

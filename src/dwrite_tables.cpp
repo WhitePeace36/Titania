@@ -16,6 +16,18 @@
 #include <math.h>
 #include <algorithm>
 
+bool dwrite_select_charmap(FT_Face f)
+{
+    /* not format 8: Windows does not support it, and FreeType walks all of it for every next character */
+    auto unicode = [](FT_CharMap c) { return c && c->encoding == FT_ENCODING_UNICODE && FT_Get_CMap_Format(c) != 8; };
+    if (unicode(f->charmap)) return false;
+    for (int i = 0; i < f->num_charmaps; i++)
+        if (unicode(f->charmaps[i]) && !FT_Set_Charmap(f, f->charmaps[i])) return false;
+    if (!FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL)) return true;
+    f->charmap = nullptr;   /* no characters */
+    return false;
+}
+
 /* ================================================================== metrics */
 
 namespace {
@@ -79,11 +91,9 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
     tt::ScopedLock l(d->lock);
     if (!d->have_ranges) {
         FT_Face f = d->face;
-        if (!f->charmap || f->charmap->encoding != FT_ENCODING_UNICODE) { if (FT_Select_Charmap(f, FT_ENCODING_UNICODE)) FT_Select_Charmap(f, FT_ENCODING_MS_SYMBOL); }
+        dwrite_select_charmap(f);
         FT_UInt g = 0;
-        /* FreeType searches a format 8 cmap from its start for every character; Windows does not support the format */
-        bool slow = FT_Get_CMap_Format(f->charmap) == 8;
-        for (FT_ULong c = slow ? 0 : FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
+        for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
             if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
             else d->ranges.push_back({ (UINT32)c, (UINT32)c });
         }
