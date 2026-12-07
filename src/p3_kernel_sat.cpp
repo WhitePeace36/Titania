@@ -543,6 +543,10 @@ constexpr UINT32 TBS_E_TPM_NOT_FOUND_       = 0x8028400Fu;
 struct TBS_CONTEXT_PARAMS_ {
     UINT32 version;
 };
+struct TBS_CONTEXT_PARAMS2_ {
+    UINT32 version;
+    UINT32 flags;
+};
 struct TPM_DEVICE_INFO_ {
     UINT32 structVersion;
     UINT32 tpmVersion;
@@ -555,10 +559,15 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
 {
     if (!pContextParams || !tt_mem_readable(pContextParams, sizeof(*pContextParams)))
         return TBS_E_INVALID_CTX_PARAM_;
+    UINT32 ver = pContextParams->version;
+    if (ver == 2) {
+        if (!tt_mem_readable(pContextParams, sizeof(TBS_CONTEXT_PARAMS2_)))
+            return TBS_E_INVALID_CTX_PARAM_;
+    } else if (ver != 1) {
+        return TBS_E_INVALID_CTX_PARAM_;
+    }
     if (!phContext || !tt_mem_writable(phContext, sizeof(*phContext)))
         return TBS_E_BAD_PARAMETER_;
-    if (pContextParams->version != 1 && pContextParams->version != 2)
-        return TBS_E_INVALID_CTX_PARAM_;
     *phContext = nullptr;
     /* No hardware TPM exposed to guest prefix */
     return TBS_E_TPM_NOT_FOUND_;
@@ -566,8 +575,8 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
 
 static WINAPI UINT32 tt_Tbsip_Context_Close(void *hContext)
 {
-    if (!hContext) return TBS_E_INVALID_CONTEXT_;
-    return TBS_SUCCESS_;
+    (void)hContext;
+    return TBS_E_INVALID_CONTEXT_;
 }
 
 static WINAPI UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
@@ -575,6 +584,122 @@ static WINAPI UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
     if (!Info || !tt_mem_writable(Info, Size)) return TBS_E_BAD_PARAMETER_;
     if (Size < sizeof(TPM_DEVICE_INFO_)) return TBS_E_BUFFER_TOO_SMALL_;
     return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsip_Submit_Command(void *hContext, UINT32 Locality, UINT32 Priority,
+                                             const BYTE *pabCommand, UINT32 cbCommand,
+                                             BYTE *pabResult, UINT32 *pcbResult)
+{
+    (void)hContext; (void)Locality; (void)Priority;
+    if (cbCommand > 0 && (!pabCommand || !tt_mem_readable(pabCommand, cbCommand)))
+        return TBS_E_BAD_PARAMETER_;
+    if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(*pcbResult)))
+        return TBS_E_BAD_PARAMETER_;
+    UINT32 rlen = *pcbResult;
+    if (rlen > 0 && (!pabResult || !tt_mem_writable(pabResult, rlen)))
+        return TBS_E_BAD_PARAMETER_;
+    return TBS_E_INVALID_CONTEXT_;
+}
+
+static WINAPI UINT32 tt_Tbsip_Submit_Command_NonBlocking(void *hContext, UINT32 Locality, UINT32 Priority,
+                                                         const BYTE *pabCommand, UINT32 cbCommand,
+                                                         BYTE *pabResult, UINT32 *pcbResult)
+{
+    return tt_Tbsip_Submit_Command(hContext, Locality, Priority, pabCommand, cbCommand, pabResult, pcbResult);
+}
+
+static WINAPI UINT32 tt_Tbsip_Cancel_Commands(void *hContext)
+{
+    (void)hContext;
+    return TBS_E_INVALID_CONTEXT_;
+}
+
+static WINAPI UINT32 tt_Tbsi_Get_TCG_Log(void *hContext, BYTE *pOutputBuf, UINT32 *pOutputBufLen)
+{
+    (void)hContext;
+    if (!pOutputBufLen || !tt_mem_writable(pOutputBufLen, sizeof(*pOutputBufLen)))
+        return TBS_E_BAD_PARAMETER_;
+    UINT32 len = *pOutputBufLen;
+    if (pOutputBuf && len > 0 && !tt_mem_writable(pOutputBuf, len))
+        return TBS_E_BAD_PARAMETER_;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsi_Get_TCG_Log_Ex(UINT32 logType, BYTE *pbOutput, UINT32 *pcbOutput)
+{
+    (void)logType;
+    if (!pcbOutput || !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)))
+        return TBS_E_BAD_PARAMETER_;
+    UINT32 len = *pcbOutput;
+    if (pbOutput && len > 0 && !tt_mem_writable(pbOutput, len))
+        return TBS_E_BAD_PARAMETER_;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsi_Get_TCG_Logs(UINT32 firstLog, UINT32 lastLog, BYTE *pbOutput,
+                                          UINT32 *pcbOutput, UINT32 *pCount, UINT32 flags)
+{
+    (void)firstLog; (void)lastLog; (void)pbOutput; (void)pCount; (void)flags;
+    if (pcbOutput && !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)))
+        return TBS_E_BAD_PARAMETER_;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsi_Physical_Presence_Command(void *hContext, const BYTE *pabInput, UINT32 cbInput,
+                                                       BYTE *pabOutput, UINT32 *pcbOutput)
+{
+    (void)hContext;
+    if (cbInput > 0 && (!pabInput || !tt_mem_readable(pabInput, cbInput)))
+        return TBS_E_BAD_PARAMETER_;
+    if (!pcbOutput || !tt_mem_writable(pcbOutput, sizeof(*pcbOutput)))
+        return TBS_E_BAD_PARAMETER_;
+    UINT32 olen = *pcbOutput;
+    if (olen > 0 && (!pabOutput || !tt_mem_writable(pabOutput, olen)))
+        return TBS_E_BAD_PARAMETER_;
+    return TBS_E_INVALID_CONTEXT_;
+}
+
+static WINAPI UINT32 tt_Tbsi_Get_OwnerAuth(void *hContext, UINT32 ownerauthType,
+                                           BYTE *pOutputBuf, UINT32 *pOutputBufLen)
+{
+    (void)hContext; (void)ownerauthType;
+    if (!pOutputBufLen || !tt_mem_writable(pOutputBufLen, sizeof(*pOutputBufLen)))
+        return TBS_E_BAD_PARAMETER_;
+    UINT32 len = *pOutputBufLen;
+    if (pOutputBuf && len > 0 && !tt_mem_writable(pOutputBuf, len))
+        return TBS_E_BAD_PARAMETER_;
+    return TBS_E_INVALID_CONTEXT_;
+}
+
+static WINAPI UINT32 tt_Tbsi_Revoke_Attestation(void)
+{
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsi_Create_Windows_Key(UINT32 keyHandle)
+{
+    (void)keyHandle;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI BOOL tt_Tbsi_Is_Tpm_Present(void)
+{
+    return FALSE;
+}
+
+static WINAPI HRESULT tt_GetDeviceID(BYTE *pbWindowsAIK, UINT32 cbWindowsAIK,
+                                     UINT32 *pcbResult, BOOL *pfProtectedByTPM)
+{
+    if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(*pcbResult)))
+        return E_INVALIDARG;
+    if (pfProtectedByTPM) {
+        if (!tt_mem_writable(pfProtectedByTPM, sizeof(*pfProtectedByTPM))) return E_INVALIDARG;
+        *pfProtectedByTPM = FALSE;
+    }
+    if (pbWindowsAIK && cbWindowsAIK > 0 && !tt_mem_writable(pbWindowsAIK, cbWindowsAIK))
+        return E_INVALIDARG;
+    *pcbResult = 0;
+    return (HRESULT)TBS_E_TPM_NOT_FOUND_;
 }
 
 static WINAPI HRESULT tt_GetDeviceIDString(WCHAR *pszWindowsAIK, ULONG cchWindowsAIK, ULONG *pcchResult, BOOL *pfProtectedByTPM)
@@ -591,9 +716,54 @@ static WINAPI HRESULT tt_GetDeviceIDString(WCHAR *pszWindowsAIK, ULONG cchWindow
     return (HRESULT)TBS_E_TPM_NOT_FOUND_;
 }
 
+static WINAPI HRESULT tt_GetDeviceIDWithTimeout(BYTE *pbWindowsAIK, UINT32 cbWindowsAIK,
+                                                UINT32 *pcbResult, BOOL *pfProtectedByTPM, UINT32 timeoutMs)
+{
+    (void)timeoutMs;
+    return tt_GetDeviceID(pbWindowsAIK, cbWindowsAIK, pcbResult, pfProtectedByTPM);
+}
+
+static WINAPI UINT32 tt_Tbsi_Create_Attestation_From_Log(void *a1, void *a2, UINT32 a3, void *a4, UINT32 a5,
+                                                         void *a6, UINT32 a7, void *a8, void *a9)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsi_FilterLog(const BYTE *a1, UINT32 a2, UINT32 a3, BYTE *a4, UINT32 *a5, UINT32 a6)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsi_ShaHash(UINT32 a1, UINT32 a2, const BYTE *a3, UINT32 a4,
+                                     BYTE *a5, UINT32 *a6, UINT32 a7, UINT32 a8)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsip_TestInterruptInformation(void *a1)
+{
+    (void)a1;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
+static WINAPI UINT32 tt_Tbsip_TestMorBit(void *a1)
+{
+    (void)a1;
+    return TBS_E_TPM_NOT_FOUND_;
+}
+
 TT_EXPORTS("tbs", tbs,
-    TT_X(Tbsi_Context_Create), TT_X(Tbsip_Context_Close),
-    TT_X(Tbsi_GetDeviceInfo), TT_X(GetDeviceIDString))
+    TT_X(GetDeviceID), TT_X(GetDeviceIDString), TT_X(GetDeviceIDWithTimeout),
+    TT_X(Tbsi_Context_Create), TT_X(Tbsi_Create_Attestation_From_Log), TT_X(Tbsi_Create_Windows_Key),
+    TT_X(Tbsi_FilterLog), TT_X(Tbsi_GetDeviceInfo), TT_X(Tbsi_Get_OwnerAuth),
+    TT_X(Tbsi_Get_TCG_Log), TT_X(Tbsi_Get_TCG_Log_Ex), TT_X(Tbsi_Get_TCG_Logs),
+    TT_X(Tbsi_Is_Tpm_Present), TT_X(Tbsi_Physical_Presence_Command), TT_X(Tbsi_Revoke_Attestation),
+    TT_X(Tbsi_ShaHash), TT_X(Tbsip_Cancel_Commands), TT_X(Tbsip_Context_Close),
+    TT_X(Tbsip_Submit_Command), TT_X(Tbsip_Submit_Command_NonBlocking),
+    TT_X(Tbsip_TestInterruptInformation), TT_X(Tbsip_TestMorBit))
 
 /* ================================================================== 4. virtdisk.dll */
 

@@ -26,6 +26,21 @@ static void list_append(LIST_ENTRY *head, LIST_ENTRY *e)
     e->Flink = head; e->Blink = head->Blink; head->Blink->Flink = e; head->Blink = e;
 }
 
+static void list_unlink(LIST_ENTRY *e)
+{
+    if (!e) return;
+    void *fl = NULL, *bl = NULL;
+    if (tt_peek_ptr(&e->Flink, &fl) && tt_peek_ptr(&e->Blink, &bl) && fl && bl) {
+        LIST_ENTRY *f = (LIST_ENTRY *)fl, *b = (LIST_ENTRY *)bl;
+        void *f_bl = NULL, *b_fl = NULL;
+        if (tt_peek_ptr(&f->Blink, &f_bl) && tt_peek_ptr(&b->Flink, &b_fl) && f_bl == e && b_fl == e) {
+            b->Flink = f;
+            f->Blink = b;
+        }
+        e->Flink = e->Blink = nullptr;
+    }
+}
+
 static void ldr_init(void)
 {
     if (ldr_data) return;
@@ -55,7 +70,18 @@ static void module_link(tt_module *m)
     const WCHAR *bn = m->win_path;
     for (const WCHAR *p = m->win_path; *p; p++) if (*p == '\\') bn = p + 1;
     make_ustr(&e->BaseDllName, bn);
+    ULONG flags = 0;
+    ULONG stamp = 0;
+    if (m->base) {
+        IMAGE_NT_HEADERS_N *nt = nt_headers(m->base);
+        if (nt->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */) flags |= LDRP_IMAGE_DLL;
+        stamp = nt->FileHeader.TimeDateStamp;
+    }
+    if (m->relocated) flags |= LDRP_IMAGE_NOT_AT_BASE;
+    if (m->builtin) flags |= LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED;
+    e->Flags = flags;
     e->LoadCount = 1;
+    e->TimeDateStamp = stamp;
     list_append(&ldr_data->InLoadOrderModuleList, &e->InLoadOrderLinks);
     list_append(&ldr_data->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
     m->ldr = e;
@@ -77,7 +103,7 @@ void tt_loader::module_unlink(tt_module *m)
     for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { __atomic_store_n(pp, m->next, __ATOMIC_RELEASE); break; }
     if (m->ldr) {
         LIST_ENTRY *ls[3] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks, &m->ldr->InInitializationOrderLinks };
-        for (LIST_ENTRY *e : ls) if (e->Flink && e->Blink) { e->Blink->Flink = e->Flink; e->Flink->Blink = e->Blink; e->Flink = e->Blink = nullptr; }
+        for (LIST_ENTRY *e : ls) list_unlink(e);
     }
 }
 
@@ -3556,8 +3582,10 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
             if (to) { jump(m->base + f, to); n++; }
         }
     }
-    if (m->entry && ls->entry) jump((uint8_t *)m->entry, ls->entry);
+    void *m_ep = tt_module_entry(m), *ls_ep = tt_module_entry(ls);
+    if (m_ep && ls_ep) jump((uint8_t *)m_ep, ls_ep);
     m->entry = NULL;                                       /* DllMain is not run */
+    if (m->ldr) __atomic_store_n(&m->ldr->EntryPoint, (PVOID)NULL, __ATOMIC_RELEASE);
     m->steam_redirected = true;
     if (is32) {                                            /* the header shows the preferred base from the file */
         int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -3967,6 +3995,9 @@ void tt_loader::tls_register(tt_module *m)
     if (!td->Size) return;
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)rva(m, td->VirtualAddress));
     m->tls_dir = tls;
+    m->tls_raw_start = (uintptr_t)tls->StartAddressOfRawData;
+    m->tls_raw_end = (uintptr_t)tls->EndAddressOfRawData;
+    m->tls_zero_fill = tls->SizeOfZeroFill;
     bool exe = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */);
     pthread_mutex_lock(&tls_lock);
     if (!tls_module_count) tls_module_count = 1;   /* slot 0 is the executable's */
@@ -3978,6 +4009,7 @@ void tt_loader::tls_register(tt_module *m)
         m->tls_index = free_slot >= 0 ? free_slot : tls_module_count++;
     }
     tls_modules[m->tls_index] = m;
+    if (m->ldr) __atomic_store_n(&m->ldr->TlsIndex, (USHORT)m->tls_index, __ATOMIC_RELEASE);
     if (tls->AddressOfIndex) *(DWORD *)(uintptr_t)tls->AddressOfIndex = (DWORD)m->tls_index;
     /* existing threads need a block for this module too (lock order: tt_loader_lock -> tls_lock -> tt_threads_lock) */
     pthread_mutex_lock(&tt_threads_lock);
@@ -3993,13 +4025,27 @@ static void tls_alloc_for_thread_locked(tt_thread *t)
     if (!blocks) return;
     for (int i = 0; i < tls_module_count; i++) {
         if (blocks[i] || !tls_modules[i]) continue;
-        IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)tls_modules[i]->tls_dir);
-        size_t data = tls->EndAddressOfRawData - tls->StartAddressOfRawData;   /* inside the image (tls_dir_ok) */
-        uint64_t want = (uint64_t)data + tls->SizeOfZeroFill + 16;
+        tt_module *m = tls_modules[i];
+        IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
+        uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
+        uintptr_t start = m->tls_raw_start, end = m->tls_raw_end;
+        DWORD zero_fill = m->tls_zero_fill;
+        /* Re-validate live IMAGE_TLS_DIRECTORY bounds in case an in-place unpacker overwrote the packed
+         * directory; fall back to the load-time snapshot if the live fields are unreadable or out of bounds. */
+        if (tls && tt_mem_readable(tls, sizeof *tls)) {
+            uintptr_t ls = (uintptr_t)tls->StartAddressOfRawData, le = (uintptr_t)tls->EndAddressOfRawData;
+            if (le >= ls && ((!ls && !le) || (ls >= lo && le <= hi))) {
+                start = ls;
+                end = le;
+                zero_fill = tls->SizeOfZeroFill;
+            }
+        }
+        size_t data = (end >= start && start >= lo && end <= hi) ? (size_t)(end - start) : 0;
+        uint64_t want = (uint64_t)data + zero_fill + 16;
         /* review 116 F4: SizeOfZeroFill comes from the image: the sum wrapped in 32 bits, and a failed calloc was copied to */
         uint8_t *b = want <= SIZE_MAX ? (uint8_t *)calloc(1, (size_t)want) : NULL;
-        if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", tls_modules[i]->name, (unsigned long long)want); continue; }
-        memcpy(b, (void *)(uintptr_t)tls->StartAddressOfRawData, data);
+        if (!b) { tt_log("%s: no memory for its TLS block (%llu bytes)\n", m->name, (unsigned long long)want); continue; }
+        if (data && tt_mem_readable((const void *)start, data)) memcpy(b, (const void *)start, data);
         blocks[i] = b;
     }
     t->tls_blocks = blocks;
@@ -4020,25 +4066,29 @@ void tt_tls_alloc_for_thread(tt_thread *t)
  * it is pinned to 0 here, the value of the load at process start */
 BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
 {
+    void *ep = tt_module_entry(m);
+    if (!ep) return TRUE;
     tt::AppCall app;
 #ifdef __i386__
     const uintptr_t a[3] = { (uintptr_t)m->base, reason, (uintptr_t)reserved };
-    return (BOOL)tt_call_entry_n((const void *)m->entry, TT_ENTRY_DLLMAIN, 3, a);
+    return (BOOL)tt_call_entry_n((const void *)ep, TT_ENTRY_DLLMAIN, 3, a);
 #else
-    return ((dllmain_t)m->entry)(m->base, reason, reserved);
+    return ((dllmain_t)ep)(m->base, reason, reserved);
 #endif
 }
 void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 {
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
-    if (!tls || !tls->AddressOfCallBacks) return;
+    if (!tls) return;
+    void *cbs = NULL;
+    if (!tt_peek_ptr(&tls->AddressOfCallBacks, &cbs) || !cbs) return;
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     /* review 116 F4: every slot read lies inside the image, not only the first (tls_dir_ok) */
     uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
-    for (uintptr_t p = (uintptr_t)tls->AddressOfCallBacks; p >= lo && p <= hi && hi - p >= sizeof(tls_cb_t); p += sizeof(tls_cb_t)) {
-        tls_cb_t fn;
-        memcpy(&fn, (const void *)p, sizeof fn);
-        if (!fn) break;
+    for (uintptr_t p = (uintptr_t)cbs; p >= lo && p <= hi && hi - p >= sizeof(tls_cb_t); p += sizeof(tls_cb_t)) {
+        void *fn_raw = NULL;
+        if (!tt_peek_ptr((const void *)p, &fn_raw) || !fn_raw) break;
+        tls_cb_t fn = (tls_cb_t)fn_raw;
 #ifdef __i386__
         const uintptr_t a[3] = { (uintptr_t)m->base, reason, 0 };
         tt_call_entry_n((const void *)fn, m == tt_main_module ? TT_ENTRY_EXE_TLS : TT_ENTRY_DLLMAIN, 3, a);
@@ -4056,7 +4106,7 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
 {
     if (m->init_failed) return false;
-    if (m->builtin || m->initialized) {
+    if (m->builtin || m->initialized || m->attaching) {
         /* Builtins have no DllMain of their own (and builtin_module sets m->initialized = true),
          * and an already-initialized native module can gain new forwarder targets in m->fwd_deps
          * when a later LoadLibrary resolves a previously-unused forwarder. Traverse m->fwd_deps
@@ -4070,7 +4120,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
         visiting.pop_back();
         return deps_ok;
     }
-    m->initialized = true;
+    m->attaching = true;
     visiting.push_back(m);
     /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
@@ -4084,21 +4134,27 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     visiting.pop_back();
     if (!deps_ok && m != tt_main_module) {
         tt_log("%s: a dependency failed to initialise\n", m->name);
-        m->initialized = false; m->init_failed = true;
+        m->attaching = false; m->initialized = false; m->init_failed = true;
         return false;
     }
-    list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
+    /* Windows keeps the main executable out of InInitializationOrderModuleList (only DLLs join it). */
+    if (m != tt_main_module && m->ldr && !m->ldr->InInitializationOrderLinks.Flink)
+        list_append(&ldr_data->InInitializationOrderModuleList, &m->ldr->InInitializationOrderLinks);
     call_tls_callbacks(m, DLL_PROCESS_ATTACH);
-    if (m != tt_main_module && m->entry) {
+    if (m != tt_main_module && tt_module_entry(m)) {
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
         if (!call_dllmain(m, DLL_PROCESS_ATTACH, NULL)) {
             tt_log("DllMain of %s returned FALSE\n", m->name);
+            if (m->ldr) list_unlink(&m->ldr->InInitializationOrderLinks);
             call_tls_callbacks(m, DLL_PROCESS_DETACH);   /* the order unload_module uses */
-            call_dllmain(m, DLL_PROCESS_DETACH, NULL);
-            m->initialized = false; m->init_failed = true;
+            if (tt_module_entry(m)) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
+            m->attaching = false; m->initialized = false; m->init_failed = true;
             return false;
         }
     }
+    m->attaching = false;
+    m->initialized = true;
+    if (m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED, __ATOMIC_RELEASE);
     return true;
 }
 static bool init_module(tt_module *m)
@@ -4187,18 +4243,51 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     (void)t;
     pthread_mutex_lock(&tt_loader_lock);
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
-     * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
+     * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk.
+     * Walk PEB->Ldr->InInitializationOrderModuleList forward for DLL_THREAD_ATTACH and reverse for
+     * DLL_THREAD_DETACH (matching Windows LdrpInitializeThread / LdrShutdownThread), with fault-safe
+     * probing and cycle bounds in case guest code modified the list. */
     std::vector<tt_module *> snap;
-    for (tt_module *m = tt_modules; m; m = m->next) {
-        if (m->builtin || !m->initialized) continue;
-        m->refcount++;
-        snap.push_back(m);
+    bool reverse = (reason == DLL_THREAD_DETACH);
+    if (reverse && tt_main_module && tt_main_module->initialized) {
+        tt_main_module->refcount++;
+        snap.push_back(tt_main_module);
+    }
+    if (ldr_data) {
+        LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
+        void *cur_raw = NULL;
+        bool ok = tt_peek_ptr(reverse ? (const void *)&head->Blink : (const void *)&head->Flink, &cur_raw);
+        for (int steps = 0; ok && cur_raw && cur_raw != head && steps < 4096; steps++) {
+            LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
+            LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
+            void *dll_base = NULL;
+            if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
+            void *next_raw = NULL;
+            ok = tt_peek_ptr(reverse ? (const void *)&e->Blink : (const void *)&e->Flink, &next_raw);
+            tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
+            if (m && !m->builtin && m->initialized && m != tt_main_module && m->base == (uint8_t *)dll_base) {
+                bool dup = false;
+                for (tt_module *s : snap) if (s == m) { dup = true; break; }
+                if (!dup) {
+                    m->refcount++;
+                    snap.push_back(m);
+                }
+            }
+            cur_raw = next_raw;
+        }
+    }
+    if (!reverse && tt_main_module && tt_main_module->initialized) {
+        tt_main_module->refcount++;
+        snap.push_back(tt_main_module);
     }
     loader_mirror_enter();
     for (tt_module *m : snap) {
         if (!m->initialized) continue;
         call_tls_callbacks(m, reason);
-        if (m != tt_main_module && m->entry && !m->no_thread_calls) call_dllmain(m, reason, NULL);
+        if (m != tt_main_module && !m->no_thread_calls &&
+            !(tt_module_ldr_flags(m) & LDRP_DONT_CALL_FOR_THREADS) &&
+            tt_module_entry(m))
+            call_dllmain(m, reason, NULL);
     }
     loader_mirror_leave();
     for (tt_module *m : snap) release_module(m);
@@ -4213,19 +4302,35 @@ void tt_loader_process_detach(void)
 {
     if (!ldr_data) return;
     loader_mirror_enter();
+    /* Main EXE is not on InInitializationOrderModuleList (matching Windows); detach its TLS callbacks
+     * only if its DLL_PROCESS_ATTACH completed (prevents re-entering TLS callbacks when ExitProcess is
+     * called from inside DLL_PROCESS_ATTACH). */
+    if (tt_main_module && tt_main_module->initialized) {
+        tt_main_module->initialized = false;
+        TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", tt_main_module->name);
+        call_tls_callbacks(tt_main_module, DLL_PROCESS_DETACH);
+    }
     LIST_ENTRY *head = &ldr_data->InInitializationOrderModuleList;
     for (;;) {
         tt_module *found = NULL;
-        for (LIST_ENTRY *e = head->Blink; e != head && !found; e = e->Blink) {
+        void *cur_raw = NULL;
+        bool ok = tt_peek_ptr(&head->Blink, &cur_raw);
+        for (int steps = 0; ok && cur_raw && cur_raw != head && !found && steps < 4096; steps++) {
+            LIST_ENTRY *e = (LIST_ENTRY *)cur_raw;
             LDR_DATA_TABLE_ENTRY *le = (LDR_DATA_TABLE_ENTRY *)((uint8_t *)e - offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
-            tt_module *m = tt::find_module_by_addr_locked(le->DllBase);
-            if (m && m->initialized && !m->builtin && m->base == (uint8_t *)le->DllBase) found = m;
+            void *dll_base = NULL;
+            if (!tt_peek_ptr(&le->DllBase, &dll_base)) break;
+            void *next_raw = NULL;
+            ok = tt_peek_ptr(&e->Blink, &next_raw);
+            tt_module *m = dll_base ? tt::find_module_by_addr_locked(dll_base) : NULL;
+            if (m && m->initialized && !m->builtin && m != tt_main_module && m->base == (uint8_t *)dll_base) found = m;
+            cur_raw = next_raw;
         }
         if (!found) break;
         found->initialized = false;   /* detached once */
         TT_TRACE("DllMain(%s, PROCESS_DETACH, process exit)\n", found->name);
         call_tls_callbacks(found, DLL_PROCESS_DETACH);
-        if (found != tt_main_module && found->entry) call_dllmain(found, DLL_PROCESS_DETACH, (void *)1);
+        if (tt_module_entry(found)) call_dllmain(found, DLL_PROCESS_DETACH, (void *)1);
     }
     loader_mirror_leave();
 }

@@ -329,3 +329,5 @@ src/wpcap.cpp           ^(p4_other_460|export_parity|builtin)\b
 src/wintab32.cpp        ^(p4_other_460|export_parity|builtin)\b
 src/p4_satellites.cpp   ^(p4_other_460|wmi|export_parity|builtin)\b
 tests/p4_other_460.c    ^p4_other_460\b
+tests/realgame_parity_463.c ^realgame_parity_463\b
+tests/realgame_463_dll.c ^realgame_parity_463\b

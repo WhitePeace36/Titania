@@ -812,7 +812,7 @@ static void test_win32u(void)
     bhl_t bhl = (bhl_t)GetProcAddress(w, "NtUserBuildHwndList");
     u0_t zap = (u0_t)GetProcAddress(w, "NtUserZapActiveAndFocus");   /* unimplemented non-NTSTATUS -> 0 */
     u0_t wca = (u0_t)GetProcAddress(w, "NtUserGetWindowCompositionAttribute");   /* NtUser* BOOL, not NTSTATUS -> 0 */
-    f0 ddddi = (f0)GetProcAddress(w, "NtGdiDdDDICreateContext");                 /* unimplemented NTSTATUS family -> ST_NOT_IMPLEMENTED */
+    s1_t ddddi = (s1_t)GetProcAddress(w, "NtGdiDdDDICreateContext");             /* unimplemented NTSTATUS family -> ST_NOT_IMPLEMENTED */
     s4_t bnl = (s4_t)GetProcAddress(w, "NtUserBuildNameList");                   /* NtUserBuild*List -> ST_NOT_IMPLEMENTED */
     f0 dcomp = (f0)GetProcAddress(w, "NtDCompositionBeginFrame");                /* NtDComposition* -> ST_NOT_IMPLEMENTED */
     s8_t pil = (s8_t)GetProcAddress(w, "NtUserGetPointerInfoList");              /* NTSTATUS -> ST_NOT_IMPLEMENTED */
@@ -830,7 +830,7 @@ static void test_win32u(void)
     /* unimplemented calls: 0 for non-NTSTATUS, ST_NOT_IMPLEMENTED for NTSTATUS families (review 271 H1) */
     CHECKX(zap(), 0);
     CHECKX(wca(), 0);
-    CHECKX(ddddi(), ST_NOT_IMPLEMENTED);
+    CHECKX(ddddi(0), ST_NOT_IMPLEMENTED);
     CHECKX(bnl(0, 0, 0, 0), (NTSTATUS)0xC000000D);  /* implemented: NULL ret_size -> STATUS_INVALID_PARAMETER */
     CHECKX(dcomp(), ST_NOT_IMPLEMENTED);
     CHECKX(pil(0, 0, 0, 0, 0, 0, 0, 0), 0);         /* implemented: NULL entry/pointer counts -> FALSE */

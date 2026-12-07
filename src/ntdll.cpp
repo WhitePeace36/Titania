@@ -1216,7 +1216,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret)
         };
         void *fallback_start = tt_ntdll_rtl_user_thread_start();
         if (!fallback_start) fallback_start = (void *)(uintptr_t)0x1000;
-        void *main_start = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : fallback_start;
+        void *main_ep = tt_module_entry(tt_main_module);
+        void *main_start = main_ep ? main_ep : fallback_start;
 
         DWORD self_pid = (DWORD)getpid();
         DWORD self_ppid = (DWORD)tt_parent_pid();
@@ -1818,7 +1819,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
     case 9: {
         if (!need(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
         void *sa = (void *)t->start;
-        if (!sa) sa = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : tt_ntdll_rtl_user_thread_start();
+        if (!sa) { void *ep = tt_module_entry(tt_main_module); sa = ep ? ep : tt_ntdll_rtl_user_thread_start(); }
         memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */

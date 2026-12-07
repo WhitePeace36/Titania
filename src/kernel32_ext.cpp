@@ -1476,8 +1476,8 @@ static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *
     auto copy_info = [&](tt_module *m) -> bool {
         if (!m) return false;
         info.lpBaseOfDll = m->base;
-        info.SizeOfImage = (DWORD)m->size;
-        info.EntryPoint = m->entry;
+        info.SizeOfImage = tt_module_size(m);
+        info.EntryPoint = tt_module_entry(m);
         return true;
     };
     bool found = h ? tt::with_module_by_addr(h, copy_info) : copy_info(tt_main_module);

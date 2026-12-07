@@ -130,21 +130,41 @@ WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr
 }
 /* tt_instr_nt_entry: the table page's entry for every system call stub while a callback is set. Entered by the stub's
  * jump with the stub caller's registers (eax the number, rcx = r10 rdx r8 r9 the first arguments, the rest at
- * [rsp + 0x28], [rsp] the return address): the stack arguments are copied below an aligned frame (as tt_sud_nt_entry
- * does), the builtin is called, and with a callback (read after the call: one set meanwhile is called, one taken away
- * is not, as on Windows) the thread goes on in it, the stack as the stub's "ret" expects it. */
+ * [rsp + 0x28], [rsp] the return address): switches to the per-thread host syscall stack (ZERO bytes written below
+ * guest RSP), saves XMM0-XMM5, copies stack args 5..N, calls the builtin, restores XMM0-XMM5, scrubs volatile scratch
+ * regs, restores RFLAGS on the host stack, switches back to guest RSP, and transfers to the callback (or returns via
+ * ret if the callback was cleared mid-syscall). */
 __asm__(".pushsection .text\n"
         ".globl tt_instr_nt_entry\n.hidden tt_instr_nt_entry\n.type tt_instr_nt_entry,@function\n"
         "tt_instr_nt_entry:\n"
         "    .cfi_startproc\n"
+        "    movq %rsp, %r10\n"                  /* guest_rsp */
+        "    movq %fs:tt_sys_stack_top@tpoff, %r11\n"
+        "    testq %r11, %r11\n"
+        "    jz 11f\n"
+        "    cmpq %r11, %rsp\n"
+        "    ja 12f\n"
+        "    cmpq %fs:tt_sys_stack_lo@tpoff, %rsp\n"
+        "    jb 12f\n"
+        "11: leaq -256(%rsp), %r11\n"
+        "    andq $-16, %r11\n"
+        "12: movq %r11, %rsp\n"                  /* on 16-byte-aligned host syscall stack */
+        "    pushq %r10\n"                       /* [rbp + 8]: guest_rsp */
         "    pushq %rbp\n"
-        "    .cfi_adjust_cfa_offset 8\n"
+        "    .cfi_def_cfa_offset 16\n"
         "    .cfi_rel_offset %rbp, 0\n"
-        "    movq %rsp, %rbp\n"
+        "    movq %rsp, %rbp\n"                  /* rbp = 0 mod 16 */
         "    .cfi_def_cfa_register %rbp\n"
         "    movl %eax, %eax\n"
-        "    pushq %rax\n"                       /* [rbp - 8]: the number */
-        "    pushfq\n"                           /* [rbp - 16]: guest RFLAGS (sysretq puts RFLAGS in R11 and restores it) */
+        "    pushq %rax\n"                       /* -8(%rbp): the number */
+        "    pushfq\n"                           /* -16(%rbp): guest RFLAGS (on host stack) */
+        "    subq $0x70, %rsp\n"                 /* rsp = rbp - 0x80 (16-byte aligned): XMM0-XMM5 + rsi scratch */
+        "    movaps %xmm0, 0x00(%rsp)\n"         /* -0x80(%rbp) */
+        "    movaps %xmm1, 0x10(%rsp)\n"         /* -0x70(%rbp) */
+        "    movaps %xmm2, 0x20(%rsp)\n"         /* -0x60(%rbp) */
+        "    movaps %xmm3, 0x30(%rsp)\n"         /* -0x50(%rbp) */
+        "    movaps %xmm4, 0x40(%rsp)\n"         /* -0x40(%rbp) */
+        "    movaps %xmm5, 0x50(%rsp)\n"         /* -0x30(%rbp) */
         "    cld\n"                              /* System V / Win64 ABI requires DF=0 before C calls */
         "    cmpl $0x1000, %eax\n"               /* bit 12: win32u's table */
         "    jae 7f\n"
@@ -157,10 +177,13 @@ __asm__(".pushsection .text\n"
         "    leaq 0x20(,%rax,8), %r10\n"
         "    subq %r10, %rsp\n"
         "    andq $-16, %rsp\n"
-        "1:  movq 0x28(%rbp,%rax,8), %r10\n"     /* argument 4+n: [entry rsp + 0x28 + 8 (n-1)] = [rbp + 0x28 + 8n] */
+        "    movq %rsi, -0x18(%rbp)\n"
+        "    movq 8(%rbp), %rsi\n"               /* guest_rsp */
+        "1:  movq 0x20(%rsi,%rax,8), %r10\n"     /* argument 4+n: [guest_rsp + 0x28 + 8*(n-1)] */
         "    movq %r10, 0x18(%rsp,%rax,8)\n"
         "    decl %eax\n"
         "    jnz 1b\n"
+        "    movq -0x18(%rbp), %rsi\n"
         "    jmp 3f\n"
         "2:  subq $0x20, %rsp\n"
         "    andq $-16, %rsp\n"
@@ -173,10 +196,16 @@ __asm__(".pushsection .text\n"
         "    jmp 8b\n"
         "4:  movl -8(%rbp), %ecx\n"              /* a number without a builtin */
         "    call tt_syscall_unimplemented\n"
-        "5:  movq -8(%rbp), %r10\n"
+        "5:  movaps -0x80(%rbp), %xmm0\n"
+        "    movaps -0x70(%rbp), %xmm1\n"
+        "    movaps -0x60(%rbp), %xmm2\n"
+        "    movaps -0x50(%rbp), %xmm3\n"
+        "    movaps -0x40(%rbp), %xmm4\n"
+        "    movaps -0x30(%rbp), %xmm5\n"
+        "    movq -8(%rbp), %r10\n"
         "    movq -16(%rbp), %r11\n"             /* guest RFLAGS */
         "    movq %rbp, %rsp\n"
-        "    popq %rbp\n"
+        "    popq %rbp\n"                        /* 0(%rsp) = guest_rsp on host stack */
         "    .cfi_def_cfa %rsp, 8\n"
         "    cmpq $0x1000, %r10\n"
         "    jae 9f\n"
@@ -186,20 +215,29 @@ __asm__(".pushsection .text\n"
         "    movq tt_instr_callback(%rip), %rcx\n"
         "    testq %rcx, %rcx\n"
         "    jz 6f\n"
-        "    pushq %r11\n"
+        "    xorl %edx, %edx\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    pushq %r11\n"                       /* on host syscall stack */
         "    .cfi_adjust_cfa_offset 8\n"
         "    popfq\n"
         "    .cfi_adjust_cfa_offset -8\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
         "    jmp *%rcx\n"
         "9:  subq $0x1000, %r10\n"
         "    shlq $5, %r10\n"
         "    addq tt_instr_w32_stub_base(%rip), %r10\n"
         "    jmp 10b\n"
         "6:  movq %r10, %rcx\n"                  /* sysretq parity: RCX = stub's post-syscall ret, R11 = RFLAGS */
-        "    pushq %r11\n"
+        "    xorl %edx, %edx\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    xorl %r10d, %r10d\n"
+        "    pushq %r11\n"                       /* on host syscall stack */
         "    .cfi_adjust_cfa_offset 8\n"
         "    popfq\n"
         "    .cfi_adjust_cfa_offset -8\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
         "    ret\n"
         "    .cfi_endproc\n"
         ".size tt_instr_nt_entry, .-tt_instr_nt_entry\n"

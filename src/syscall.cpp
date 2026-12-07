@@ -497,8 +497,28 @@ static __thread uintptr_t tt_sud_rsp[SUD_NEST] __attribute__((tls_model("local-e
 static __thread uintptr_t sud_stk_lo, sud_stk_hi;
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_rsp32 __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_caller __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attribute__((tls_model("local-exec")));
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
 extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
     tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
+}
+void tt_syscall_stack_init(void *lo, void *top)
+{
+    tt_sys_stack_lo = (uintptr_t)lo;
+    tt_sys_stack_top = (uintptr_t)top & ~(uintptr_t)15u;
+}
+bool tt_syscall_on_stack(uintptr_t sp)
+{
+    uintptr_t lo = tt_sys_stack_lo, top = tt_sys_stack_top;
+    return lo && top > lo && sp >= lo && sp <= top;
+}
+bool tt_syscall_stack_bounds(uintptr_t *lo, uintptr_t *top)
+{
+    uintptr_t l = tt_sys_stack_lo, t = tt_sys_stack_top;
+    if (!l || t <= l) return false;
+    if (lo) *lo = l;
+    if (top) *top = t;
+    return true;
 }
 const void *tt_sud_unwrap_caller(const void *ra)
 {
@@ -510,28 +530,35 @@ const void *tt_sud_unwrap_caller(const void *ra)
     return ra;
 }
 /* tt_sud_nt_entry: a Windows system call, entered from the SIGSYS handler (or the fault handler for int 0x2e)
- * with the program's registers: eax the number, rcx (= r10) rdx r8 r9 the first arguments, the rest at
- * [rsp + 0x28] (the stub's caller's frame), r11 where the program continues. The resume address is pushed as a
- * return address (the CFI shows the program's code as the caller), the stack arguments are copied below an
- * aligned frame, the builtin is called (ms_abi: it keeps rbx, rbp, rdi, rsi, r12-r15, xmm6-15), rax holds its
- * NTSTATUS on return. Windows' kernel takes the table from bit 12 and the index from bits 0-11. */
+ * on the per-thread host syscall stack (ZERO bytes written below guest RSP!). tt_syscall_redirect pre-populated
+ * a 32-byte header at the 16-byte-aligned entry %rsp:
+ *   0(%rsp)  = guest_rsp
+ *   8(%rsp)  = resume_rip
+ *   16(%rsp) = guest_rflags
+ *   24(%rsp) = prev_sud_last_caller
+ * Register inputs: eax = SSN, rcx (= r10) rdx r8 r9 = args 1..4, r11 = resume_rip, all non-volatile regs and
+ * XMM0-XMM15 untouched. Saves XMM0-XMM5 (Windows KiSystemCall64 preserves them), copies stack args 5..N from
+ * [guest_rsp + 0x28 + 8*(n-1)], calls the ms_abi builtin, restores XMM0-XMM5, scrubs volatile scratch regs
+ * (rdx/r8/r9, and r10 when no instrumentation callback), restores RFLAGS on the host syscall stack, switches
+ * back to guest_rsp without touching flags, and jumps to resume_rip (or tt_instr_callback with r10=resume_rip). */
 __asm__(".pushsection .text\n"
         ".globl tt_sud_nt_entry\n.hidden tt_sud_nt_entry\n.type tt_sud_nt_entry,@function\n"
         "tt_sud_nt_entry:\n"
         "    .cfi_startproc\n"
-        "    .cfi_def_cfa %rsp, 0\n"             /* the caller's frame is at rsp, its return address in r11 */
-        "    .cfi_register %rip, %r11\n"
-        "    pushq %r11\n"                       /* from here [rsp] is the return address */
-        "    .cfi_def_cfa_offset 8\n"
+        "    .cfi_def_cfa %rsp, 16\n"            /* 8(%rsp) is resume_rip */
         "    .cfi_offset %rip, -8\n"
         "    pushq %rbp\n"
         "    .cfi_adjust_cfa_offset 8\n"
         "    .cfi_rel_offset %rbp, 0\n"
-        "    movq %rsp, %rbp\n"
+        "    movq %rsp, %rbp\n"                  /* rbp = frame - 8 (8 mod 16) */
         "    .cfi_def_cfa_register %rbp\n"
-        "    movq %fs:tt_sud_last_caller@tpoff, %r10\n"
-        "    pushq %r10\n"                       /* -8(%rbp): previous caller for nested syscalls */
-        "    pushfq\n"                           /* -16(%rbp): guest RFLAGS (sysretq puts RFLAGS in R11 and restores it) */
+        "    subq $0x68, %rsp\n"                 /* rsp = frame - 0x70 (16-byte aligned): XMM0-XMM5 + 8-byte rsi slot */
+        "    movaps %xmm0, 0x00(%rsp)\n"         /* -0x68(%rbp) */
+        "    movaps %xmm1, 0x10(%rsp)\n"         /* -0x58(%rbp) */
+        "    movaps %xmm2, 0x20(%rsp)\n"         /* -0x48(%rbp) */
+        "    movaps %xmm3, 0x30(%rsp)\n"         /* -0x38(%rbp) */
+        "    movaps %xmm4, 0x40(%rsp)\n"         /* -0x28(%rbp) */
+        "    movaps %xmm5, 0x50(%rsp)\n"         /* -0x18(%rbp) */
         "    cld\n"                              /* System V / Win64 ABI requires DF=0 before C calls */
         "    movq %r11, %fs:tt_sud_last_caller@tpoff\n"
         "    movl %eax, %r10d\n"
@@ -551,10 +578,13 @@ __asm__(".pushsection .text\n"
         "    leaq 0x20(,%rax,8), %r10\n"
         "    subq %r10, %rsp\n"
         "    andq $-16, %rsp\n"
-        "1:  movq 0x30(%rbp,%rax,8), %r10\n"     /* argument 4+n: [entry rsp + 0x28 + 8 (n-1)] */
+        "    movq %rsi, -8(%rbp)\n"
+        "    movq 8(%rbp), %rsi\n"               /* guest_rsp */
+        "1:  movq 0x20(%rsi,%rax,8), %r10\n"     /* argument 4+n: [guest_rsp + 0x28 + 8*(n-1)] */
         "    movq %r10, 0x18(%rsp,%rax,8)\n"
         "    decl %eax\n"
         "    jnz 1b\n"
+        "    movq -8(%rbp), %rsi\n"
         "    jmp 5f\n"
         "2:  subq $0x20, %rsp\n"
         "    andq $-16, %rsp\n"
@@ -571,35 +601,51 @@ __asm__(".pushsection .text\n"
         "    subq $0x20, %rsp\n"
         "    andq $-16, %rsp\n"
         "    call tt_syscall_unimplemented\n"
-        "6:  movq -8(%rbp), %r10\n"
+        "6:  movq 32(%rbp), %r10\n"             /* prev_sud_last_caller */
         "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
-        "    movq -16(%rbp), %r11\n"             /* guest RFLAGS */
+        "    movaps -0x68(%rbp), %xmm0\n"
+        "    movaps -0x58(%rbp), %xmm1\n"
+        "    movaps -0x48(%rbp), %xmm2\n"
+        "    movaps -0x38(%rbp), %xmm3\n"
+        "    movaps -0x28(%rbp), %xmm4\n"
+        "    movaps -0x18(%rbp), %xmm5\n"
+        "    movq 24(%rbp), %r11\n"             /* guest RFLAGS */
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
-        "    .cfi_def_cfa %rsp, 8\n"
+        "    .cfi_def_cfa %rsp, 16\n"
         /* ProcessInstrumentationCallback (instrcb.cpp): with a callback set, the program goes on in it with
          * r10 = return RIP, rcx = the callback, r11 = guest RFLAGS; without one, hardware sysretq returns to
-         * return RIP with rcx = return RIP, r11 = guest RFLAGS, and RFLAGS restored. */
+         * return RIP with rcx = return RIP, r11 = guest RFLAGS, scratch regs scrubbed, and RFLAGS restored on
+         * the host syscall stack BEFORE switching %rsp back to guest_rsp (ZERO writes below guest_rsp). */
         "    movq tt_instr_callback(%rip), %rcx\n"
         "    testq %rcx, %rcx\n"
         "    jnz 7f\n"
         "    .cfi_remember_state\n"
-        "    popq %rcx\n"
-        "    .cfi_def_cfa_offset 0\n"
-        "    .cfi_register %rip, %rcx\n"
-        "    pushq %r11\n"
+        "    movq 8(%rsp), %rcx\n"               /* resume_rip */
+        "    xorl %edx, %edx\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    xorl %r10d, %r10d\n"
+        "    pushq %r11\n"                       /* on host syscall stack */
         "    .cfi_adjust_cfa_offset 8\n"
         "    popfq\n"
         "    .cfi_adjust_cfa_offset -8\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 0\n"
+        "    .cfi_register %rip, %rcx\n"
         "    jmp *%rcx\n"
         "7:  .cfi_restore_state\n"
-        "    popq %r10\n"
-        "    .cfi_def_cfa_offset 0\n"
-        "    .cfi_register %rip, %r10\n"
-        "    pushq %r11\n"
+        "    movq 8(%rsp), %r10\n"               /* resume_rip */
+        "    xorl %edx, %edx\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    pushq %r11\n"                       /* on host syscall stack */
         "    .cfi_adjust_cfa_offset 8\n"
         "    popfq\n"
         "    .cfi_adjust_cfa_offset -8\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 0\n"
+        "    .cfi_register %rip, %r10\n"
         "    jmp *%rcx\n"
         "    .cfi_endproc\n"
         ".globl tt_sud_nt_entry_end\n.hidden tt_sud_nt_entry_end\n"
@@ -743,6 +789,7 @@ static void sud_leave(uintptr_t to, bool sp_known, uintptr_t pc)
             if (on_alt && x - (uintptr_t)ss.ss_sp < ss.ss_size) return 1;
             if (x - sud_stk_lo < sud_stk_hi - sud_stk_lo) return 2;
             if (fhi > flo && x - flo < fhi - flo) return 3;
+            if (tt_sys_stack_top > tt_sys_stack_lo && x - tt_sys_stack_lo < tt_sys_stack_top - tt_sys_stack_lo) return 4;
             return 0;
         };
         int wt = which(to);
@@ -1089,8 +1136,9 @@ static bool host_code(uintptr_t pc)
     struct dl_find_object o;
     return _dl_find_object((void *)pc, &o) == 0;
 }
-/* Windows' system call from the program's code at pc (the address after the instruction): continue in
- * tt_sud_nt_entry. Also the fault handler's way for "int 0x2e". */
+/* Windows' system call from the program's code at pc (the address after the instruction): switch RSP to
+ * the per-thread host syscall stack (ZERO bytes written below guest RSP) and continue in tt_sud_nt_entry.
+ * Also the fault handler's way for "int 0x2e". */
 void tt_syscall_redirect(void *ucv, uintptr_t resume)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
@@ -1098,7 +1146,17 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume)
     extern void tt_relay_note(const char *name);
     extern int tt_relay_ring_on;
     if (__builtin_expect(__atomic_load_n(&tt_relay_ring_on, __ATOMIC_RELAXED), 0) && (uint64_t)g[REG_RAX] < NSYS) tt_relay_note(sc_list[g[REG_RAX]].name);
+    uintptr_t guest_rsp = (uintptr_t)g[REG_RSP];
+    uintptr_t sys_sp = tt_sys_stack_top;
+    if (!sys_sp || (guest_rsp >= tt_sys_stack_lo && guest_rsp <= sys_sp))
+        sys_sp = (guest_rsp - 256u) & ~(uintptr_t)15u;
+    uintptr_t *frame = (uintptr_t *)(sys_sp - 32u);
+    frame[0] = guest_rsp;
+    frame[1] = resume;
+    frame[2] = (uintptr_t)g[REG_EFL];
+    frame[3] = tt_sud_last_caller;
     g[REG_RCX] = g[REG_R10];   /* argument 1: the stub's "mov r10, rcx" */
+    g[REG_RSP] = (greg_t)(uintptr_t)frame;
     g[REG_R11] = (greg_t)resume;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;
 }
@@ -1392,6 +1450,9 @@ void *tt_syscall_wow64_transition(void) { return tt_wow64_transition; }
 static void *wow64_transition_ptr = tt_wow64_transition;
 TT_EXPORTS("ntdll", syscall_wow64, { "Wow64Transition", (void *)&wow64_transition_ptr })
 void tt_syscall_thread_init(void) {}
+void tt_syscall_stack_init(void *, void *) {}
+bool tt_syscall_on_stack(uintptr_t) { return false; }
+bool tt_syscall_stack_bounds(uintptr_t *, uintptr_t *) { return false; }
 void tt_syscall_pc_set(uintptr_t) {}
 void tt_syscall_context_moved(uintptr_t, uintptr_t) {}
 long tt_syscall_resume_depth(void) { return 0; }

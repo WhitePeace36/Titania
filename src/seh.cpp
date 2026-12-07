@@ -133,6 +133,36 @@ static RUNTIME_FUNCTION *search_dyn_table(const dyn_table *d, DWORD n, DWORD rva
 
 static __thread volatile sig_atomic_t in_fatal_crash;
 
+/* Read live PE DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION] with fault-safe probing & bounds checks
+ * (matching Windows RtlLookupFunctionTable for self-unpacking modules that rewrite .pdata in-place),
+ * falling back to cached load-time m->pdata/m->npdata if the PE headers were wiped. Async-signal-safe. */
+static inline bool module_pdata(const tt_module *m, RUNTIME_FUNCTION **out_tab, DWORD *out_count)
+{
+    if (!m || m->builtin || !m->base || m->size < 0x40) return false;
+    uint16_t mz = 0, magic = 0;
+    uint32_t lfanew = 0, sig = 0, nrva = 0, exc_rva = 0, exc_sz = 0;
+    if (tt_peek_u16(m->base, &mz) && mz == 0x5A4Du &&
+        tt_peek_u32(m->base + 0x3C, &lfanew) &&
+        lfanew <= m->size && m->size - lfanew >= 24u + 112u + 4u * 8u &&
+        tt_peek_u32(m->base + lfanew, &sig) && sig == 0x00004550u &&
+        tt_peek_u16(m->base + lfanew + 24u, &magic) && magic == 0x020Bu &&
+        tt_peek_u32(m->base + lfanew + 24u + 108u, &nrva) && nrva > 3u &&
+        tt_peek_u32(m->base + lfanew + 24u + 112u + 3u * 8u, &exc_rva) &&
+        tt_peek_u32(m->base + lfanew + 24u + 112u + 3u * 8u + 4u, &exc_sz) &&
+        exc_rva && exc_sz >= sizeof(RUNTIME_FUNCTION) &&
+        exc_rva <= m->size && exc_sz <= m->size - exc_rva) {
+        *out_tab = (RUNTIME_FUNCTION *)(m->base + exc_rva);
+        *out_count = exc_sz / (DWORD)sizeof(RUNTIME_FUNCTION);
+        return true;
+    }
+    if (m->pdata && m->npdata) {
+        *out_tab = m->pdata;
+        *out_count = m->npdata;
+        return true;
+    }
+    return false;
+}
+
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
 {
     *known_code = false;
@@ -142,7 +172,9 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
         if (!m || m->builtin) return NULL;
         mod_known = true;
         mod_base = (DWORD64)m->base;
-        RUNTIME_FUNCTION *f = m->pdata ? search_table(m->pdata, m->npdata, (DWORD)(pc - mod_base)) : NULL;
+        RUNTIME_FUNCTION *tab = NULL;
+        DWORD ntab = 0;
+        RUNTIME_FUNCTION *f = module_pdata(m, &tab, &ntab) ? search_table(tab, ntab, (DWORD)(pc - mod_base)) : NULL;
         for (int hops = 0; f && (f->UnwindData & 1) && hops < 32; hops++) {
             DWORD rva = f->UnwindData & ~1u;
             if (rva > m->size || m->size - rva < sizeof(RUNTIME_FUNCTION)) { f = NULL; break; }
@@ -197,9 +229,11 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
     bool hit = tt::with_module_by_addr((void *)pc, [&](tt_module *m) {
         if (!m || m->builtin) return false;
         mod_base = (DWORD64)m->base;
-        if (m->pdata && m->npdata) {
-            mod_len = m->npdata * (ULONG)sizeof(RUNTIME_FUNCTION);
-            mod_tab = m->pdata;
+        RUNTIME_FUNCTION *tab = NULL;
+        DWORD ntab = 0;
+        if (module_pdata(m, &tab, &ntab)) {
+            mod_len = ntab * (ULONG)sizeof(RUNTIME_FUNCTION);
+            mod_tab = tab;
             return true;
         }
         return false;
@@ -587,8 +621,17 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
          * walks went on into dead contexts ("target frame not found"). */
         uint8_t *teb = tt_teb();
         uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)safe_ctx.Rsp;
-        if (lo && hi && sp > lo && sp <= hi)
-            while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= lo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
+        uintptr_t slo = 0, shi = 0;
+        bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
+        if (has_sys && sp >= slo && sp <= shi) {
+            while (ddepth > 0 && (uintptr_t)dstack_ctx(ddepth - 1) >= slo && (uintptr_t)dstack_ctx(ddepth - 1) < sp) ddepth--;
+        } else if (lo && hi && sp > lo && sp <= hi) {
+            while (ddepth > 0) {
+                uintptr_t dc = (uintptr_t)dstack_ctx(ddepth - 1);
+                if ((dc >= lo && dc < sp) || (has_sys && dc >= slo && dc <= shi)) ddepth--;
+                else break;
+            }
+        }
         if (__builtin_expect(tt_ldr_init_host != nullptr, 0))
             tt_instr_ldr_restore_check(ctx, sp, (uintptr_t)__builtin_frame_address(0), lo, hi);
     }
@@ -614,6 +657,7 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
 
 static bool stack_ok(DWORD64 frame)
 {
+    if (tt_syscall_on_stack((uintptr_t)frame)) return !(frame & 7);
     uint8_t *teb = tt_teb();
     DWORD64 lo = *(DWORD64 *)(teb + TEB_DeallocationStack), hi = *(DWORD64 *)(teb + TEB_StackBase);
     if (!lo || !hi) return true;

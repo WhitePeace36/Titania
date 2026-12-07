@@ -3545,10 +3545,12 @@ static void test_sec_image(void)
         /* data at its RVA, not at its file offset */
         size_t rva = (size_t)((const BYTE *)sec_image_marker - mod);
         CHECK(!memcmp(v + rva, sec_image_marker, sizeof sec_image_marker));
-        /* relocated for the view's base */
+        /* Windows/Wine contract: SEC_IMAGE views mapped away from OptionalHeader.ImageBase are NOT
+         * pre-relocated by the kernel (NtMapViewOfSection returns STATUS_IMAGE_NOT_AT_BASE so the
+         * loader / manual PE mapper applies .reloc fixups once without double-relocation). */
         size_t prva = (size_t)((const BYTE *)&sec_image_ptr - mod);
         if (!(nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) && v != (BYTE *)(ULONG_PTR)nt->OptionalHeader.ImageBase)
-            CHECK(*(BYTE *const *)(v + prva) == v + rva);
+            CHECK(*(ULONG_PTR *)(v + prva) == (ULONG_PTR)nt->OptionalHeader.ImageBase + rva);
         MEMORY_BASIC_INFORMATION mbi;
         CHECK(VirtualQuery(v, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == v && mbi.Protect == PAGE_READONLY);
         CHECK(VirtualQuery(v + rva, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == v);
@@ -3651,33 +3653,38 @@ static void test_sec_image_crafted(void)
     BYTE *v;
     struct { DWORD page, size; WORD e[2]; } blk;
 
-    /* a valid image: relocated for the view's base */
+    /* a valid image mapped away from preferred PE_BASE: raw unrelocated bytes preserved (no double-reloc) */
     blk.page = 0x1000; blk.size = sizeof blk; blk.e[0] = (WORD)(native << 12 | 0x800); blk.e[1] = 0;
     write_crafted_pe(f, &blk, sizeof blk, 2);
     v = map_crafted(f, &err);
     CHECK(v != NULL && err == 0);
     if (v) {
         CHECK(v != (BYTE *)PE_BASE);
-        CHECK(*(BYTE **)(v + 0x1800) == v + 0x2000);
+        CHECK(*(ULONG_PTR *)(v + 0x1800) == (ULONG_PTR)(PE_BASE + 0x2000));
         CHECK(UnmapViewOfFile(v));
     }
 
-    /* Bug (review 75 F1): the relocation target was computed in 32 bits: page 0xFFFFF000 + 0xFFC + 4 wrapped to 0,
-     * passed the bounds check, and 4 (8) bytes were written 4 GiB past the view (64-bit) or just below it (32-bit).
-     * An entry outside the image makes the image invalid, as the Windows loader treats it: ERROR_BAD_EXE_FORMAT. */
+    /* Crafted out-of-range .reloc entries: SEC_IMAGE mapping does NOT apply .reloc (user-mode does),
+     * so mapping succeeds cleanly without writing OOB and leaves raw image bytes untouched. */
     static const WORD types[] = { IMAGE_REL_BASED_HIGHLOW, IMAGE_REL_BASED_DIR64 };
     for (int t = 0; t < 2; t++) {
         blk.page = 0xFFFFF000; blk.size = sizeof blk; blk.e[0] = (WORD)(types[t] << 12 | 0xFFC); blk.e[1] = 0;
         write_crafted_pe(f, &blk, sizeof blk, 2);
         v = map_crafted(f, &err);
-        CHECK(v == NULL && err == ERROR_BAD_EXE_FORMAT);
-        if (v) UnmapViewOfFile(v);
+        CHECK(v != NULL && err == 0);
+        if (v) {
+            CHECK(*(ULONG_PTR *)(v + 0x1800) == (ULONG_PTR)(PE_BASE + 0x2000));
+            CHECK(UnmapViewOfFile(v));
+        }
         /* an entry inside the last page whose value would cross the image's end */
         blk.page = 0x2000; blk.e[0] = (WORD)(types[t] << 12 | (t ? 0xFFC : 0xFFE));
         write_crafted_pe(f, &blk, sizeof blk, 2);
         v = map_crafted(f, &err);
-        CHECK(v == NULL && err == ERROR_BAD_EXE_FORMAT);
-        if (v) UnmapViewOfFile(v);
+        CHECK(v != NULL && err == 0);
+        if (v) {
+            CHECK(*(ULONG_PTR *)(v + 0x1800) == (ULONG_PTR)(PE_BASE + 0x2000));
+            CHECK(UnmapViewOfFile(v));
+        }
     }
 
     /* Bug (review 75 F4): only the first 4 KiB of the file were read: a section table that ends beyond them
@@ -3690,7 +3697,7 @@ static void test_sec_image_crafted(void)
     if (v) {
         IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(v + ((IMAGE_DOS_HEADER *)v)->e_lfanew);
         CHECK(nt->FileHeader.NumberOfSections == 110 && IMAGE_FIRST_SECTION(nt)[109].VirtualAddress == 0x2000 + 109 * 0x1000);
-        CHECK(*(BYTE **)(v + 0x2800) == v + 0x3000);
+        CHECK(*(ULONG_PTR *)(v + 0x2800) == (ULONG_PTR)(PE_BASE + 0x3000));
         MEMORY_BASIC_INFORMATION mbi;
         CHECK(VirtualQuery(v + 0x2000 + 109 * 0x1000, &mbi, sizeof mbi) && mbi.Type == MEM_IMAGE && mbi.AllocationBase == v && mbi.Protect == PAGE_READONLY);
         CHECK(UnmapViewOfFile(v));

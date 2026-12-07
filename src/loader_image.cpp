@@ -491,6 +491,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
     }
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
     m->base = base; m->size = size;
+    m->relocated = (delta != 0);
     m->unix_path = realpath(path, NULL);
     tt_share_image_add(base, m->unix_path);   /* a running image: no writing, no deleting (share.cpp) */
     char *wp = tt_unix_to_win(m->unix_path ? m->unix_path : path);

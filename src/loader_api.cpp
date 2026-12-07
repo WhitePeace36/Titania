@@ -218,7 +218,7 @@ static void unload_module(tt_module *m)
     if (m->initialized) {
         loader_mirror_enter();
         call_tls_callbacks(m, DLL_PROCESS_DETACH);
-        if (m->entry) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
+        if (tt_module_entry(m)) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
         loader_mirror_leave();
     }
     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
@@ -808,7 +808,10 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
 static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 {
     tt::with_module_by_addr(h, [](tt_module *m) {
-        if (m) __atomic_store_n(&m->no_thread_calls, true, __ATOMIC_RELAXED);
+        if (m) {
+            __atomic_store_n(&m->no_thread_calls, true, __ATOMIC_RELAXED);
+            if (m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_DONT_CALL_FOR_THREADS, __ATOMIC_RELEASE);
+        }
     });
     return TRUE;
 }

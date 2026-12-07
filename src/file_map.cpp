@@ -5,10 +5,11 @@
 
 /* ------------------------------------------------------------------ SEC_IMAGE sections
  * CreateFileMapping(file, ... | SEC_IMAGE): views of the PE file laid out as an image (headers, each
- * section at its RVA, the rest zero, relocated when not at the preferred base), as the Windows
- * memory manager maps them. The .NET runtime reads assemblies this way (mscorlib.dll's metadata
- * through a flat view was garbage: "mscorlib.dll could not be opened"). The views are private
- * copies: nothing writes back to the file. */
+ * section at its RVA, the rest zero, unrelocated so user-mode applies local fixups once when
+ * NtMapViewOfSection returns STATUS_IMAGE_NOT_AT_BASE), as the Windows memory manager maps them.
+ * The .NET runtime reads assemblies this way (mscorlib.dll's metadata through a flat view was
+ * garbage: "mscorlib.dll could not be opened"). The views are private copies: nothing writes back
+ * to the file. */
 uintptr_t tt_max_app_address(void);
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
 void tt_vm_unmap(void *addr, size_t size);
@@ -86,33 +87,10 @@ void *map_image_view(int fd, void *want, DWORD *err)
         if (n > size - va) n = (uint32_t)(size - va);
         if (pread(fd, base + va, n, rptr) < 0) { tt_vm_unmap(base, size); *err = 30 /* ERROR_READ_FAULT */; return NULL; }
     }
-    /* base relocations when not at the preferred base */
-    uint64_t delta = (uint64_t)(uintptr_t)base - l.image_base;
-    const uint8_t *oh = &hdr[pe + 24];
-    uint32_t nrva; memcpy(&nrva, oh + (l.pe64 ? 108 : 92), 4);
-    uint32_t rva = 0, rsz = 0;
-    if (nrva > 5 && ohsize >= (l.pe64 ? 112 : 96) + 6 * 8) { memcpy(&rva, oh + (l.pe64 ? 112 : 96) + 5 * 8, 4); memcpy(&rsz, oh + (l.pe64 ? 112 : 96) + 5 * 8 + 4, 4); }
-    /* review 75 F1: offsets in 64 bits (page + entry + 4 wrapped in 32 bits and passed the bound, writing 4 GiB past
-     * the view or just below it); an entry outside the image makes the image invalid, as for the Windows loader */
-    if (delta && rva && rsz && rva < size && rsz <= size - rva) {
-        for (size_t at = 0; at + 8 <= rsz;) {
-            uint32_t page, bsz; memcpy(&page, base + rva + at, 4); memcpy(&bsz, base + rva + at + 4, 4);
-            if (bsz < 8 || bsz > rsz - at) break;
-            for (size_t k = 8; k + 2 <= bsz; k += 2) {
-                uint16_t e; memcpy(&e, base + rva + at + k, 2);
-                unsigned type = e >> 12;
-                if (type == 0) continue;   /* IMAGE_REL_BASED_ABSOLUTE: padding */
-                uint64_t off = (uint64_t)page + (e & 0xFFF), width = type == 10 ? 8 : type == 3 ? 4 : 2;
-                if ((type > 3 && type != 10) || off + width > size) {   /* HIGH, LOW, HIGHLOW, DIR64; anything else is invalid */
-                    tt_vm_unmap(base, size); *err = 193 /* ERROR_BAD_EXE_FORMAT */; return NULL;
-                }
-                if (type == 3) { uint32_t v; memcpy(&v, base + off, 4); v += (uint32_t)delta; memcpy(base + off, &v, 4); }
-                else if (type == 10) { uint64_t v; memcpy(&v, base + off, 8); v += delta; memcpy(base + off, &v, 8); }
-                else { uint16_t v; memcpy(&v, base + off, 2); v += (uint16_t)(type == 1 ? delta >> 16 : delta); memcpy(base + off, &v, 2); }
-            }
-            at += bsz;
-        }
-    }
+    /* Windows/Wine contract: NtMapViewOfSection(SEC_IMAGE) maps the image at the alternate base
+     * WITHOUT pre-relocating PE .reloc entries and returns STATUS_IMAGE_NOT_AT_BASE (0x40000003),
+     * signalling the loader / manual PE mapper to apply local base fixups once (pre-relocating here
+     * caused callers honoring STATUS_IMAGE_NOT_AT_BASE to double-relocate every pointer). */
     {   /* a view of a builtin's system32 file: its thunks' table from its directory (loader.cpp, review 216 M2) */
         if (tt_builtin_image_view_fill(base, size) < 0) { tt_vm_unmap(base, size); *err = 193 /* ERROR_BAD_EXE_FORMAT */; return NULL; }
     }

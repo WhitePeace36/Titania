@@ -280,6 +280,12 @@ typedef struct { USHORT Length, MaximumLength; TT_PAD64(pad) WCHAR *Buffer; } UN
 typedef struct LIST_ENTRY { struct LIST_ENTRY *Flink, *Blink; } LIST_ENTRY;
 
 /* ---- loader data (enough for code that walks PEB->Ldr) ---- */
+#define LDRP_IMAGE_DLL              0x00000004u
+#define LDRP_ENTRY_PROCESSED        0x00004000u
+#define LDRP_DONT_CALL_FOR_THREADS  0x00040000u
+#define LDRP_PROCESS_ATTACH_CALLED  0x00080000u
+#define LDRP_IMAGE_NOT_AT_BASE      0x00200000u
+
 typedef struct {
     LIST_ENTRY InLoadOrderLinks, InMemoryOrderLinks, InInitializationOrderLinks;
     PVOID DllBase, EntryPoint; ULONG SizeOfImage; TT_PAD64(pad0)
@@ -501,6 +507,17 @@ static inline __attribute__((always_inline)) bool tt_peek_u16(const void *a, uin
     __asm__ goto("1: movw (%1), %0\n"
                  ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
                  : "=r"(v) : "r"(a) : : fault);
+    *out = v;
+    return true;
+fault:
+    return false;
+}
+static inline __attribute__((always_inline)) bool tt_peek_u32(const void *a, uint32_t *out)
+{
+    uint32_t v;
+    __asm__ goto("1: movl (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : "memory" : fault);
     *out = v;
     return true;
 fault:
@@ -734,8 +751,13 @@ typedef struct tt_module {
     DWORD npdata;
     int tls_index;
     void *tls_dir;
+    uintptr_t tls_raw_start;
+    uintptr_t tls_raw_end;
+    DWORD tls_zero_fill;
     bool no_thread_calls;
     bool exe_as_library;      /* a program file (no IMAGE_FILE_DLL) loaded by LoadLibrary: no entry point, imports or TLS */
+    bool relocated;           /* mapped away from OptionalHeader.ImageBase (LDRP_IMAGE_NOT_AT_BASE) */
+    bool attaching;           /* init_module_rec recursion guard (separate from initialized) */
     bool initialized;
     bool init_failed;         /* DllMain(PROCESS_ATTACH) returned FALSE (or a dependency's did): detached, never attached again */
     bool pinned;              /* GetModuleHandleEx(PIN): never unloaded */
@@ -748,6 +770,33 @@ typedef struct tt_module {
     int nfwd_deps;
     struct tt_module *next;
 } tt_module;
+
+/* Live PEB->Ldr single source of truth helpers (Windows ntdll reads LDR_DATA_TABLE_ENTRY directly;
+ * self-unpacking modules update EntryPoint / Flags / SizeOfImage in-place during DLL_PROCESS_ATTACH). */
+static inline void *tt_module_entry(const tt_module *m)
+{
+    if (!m) return NULL;
+    if (m->ldr) {
+        void *ep = NULL;
+        if (tt_peek_ptr(&m->ldr->EntryPoint, &ep)) return ep;
+    }
+    return m->entry;
+}
+static inline DWORD tt_module_size(const tt_module *m)
+{
+    if (!m) return 0;
+    if (m->ldr) {
+        uint32_t sz = 0;
+        if (tt_peek_u32(&m->ldr->SizeOfImage, &sz) && sz) return sz;
+    }
+    return (DWORD)m->size;
+}
+static inline ULONG tt_module_ldr_flags(const tt_module *m)
+{
+    if (!m || !m->ldr) return 0;
+    uint32_t fl = 0;
+    return tt_peek_u32(&m->ldr->Flags, &fl) ? fl : 0;
+}
 
 extern tt_module *tt_modules;
 extern tt_module *tt_main_module;
@@ -832,6 +881,9 @@ enum { TT_STUBS_NTDLL = 0, TT_STUBS_WIN32U = 1 };
 int tt_syscall_stub_index(int set, const char *name);   /* -1: not a stub of the set */
 size_t tt_syscall_stub_span(int set);
 void tt_syscall_write_stubs(int set, uint8_t *at);
+void tt_syscall_stack_init(void *lo, void *top);
+bool tt_syscall_on_stack(uintptr_t sp);
+bool tt_syscall_stack_bounds(uintptr_t *lo, uintptr_t *top);
 void tt_win32u_init(void);   /* lazy win32u setup on first load / system32 image read */
 /* a builtin export looked up once into *slot (constant-initialised, no guard). The slow path is an ms_abi
  * function: an export whose body only calls through the pointer spills no xmm6-15 (a guarded static's

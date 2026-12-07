@@ -514,13 +514,23 @@ tt_object *tt_thread_object_by_id(DWORD tid)
     return obj;
 }
 
-/* A thread's memory is one mapping, [signal alt stack][TEB] (an overflowing alt stack runs off the mapping,
- * not into the TEB), plus its TLS arrays. It is freed once the thread has ended (reap_threads); the small
+/* A thread's memory is one mapping, [guard][host syscall stack (x64)][signal alt stack][TEB]
+ * (an overflowing alt stack runs off into the syscall stack, an overflowing syscall stack hits the guard page,
+ * never into the TEB), plus its TLS arrays. It is freed once the thread has ended (reap_threads); the small
  * tt_thread itself goes to thread_pool once nothing references it (tt_thread_unref).
  * Bug: nothing was ever freed (~90 KB a thread: TEB, alt stack, TLS arrays), and the mmap results were not
  * checked: a 32-bit process crashed in thread_alloc once ~50000 threads had used up its address space. */
+#ifdef __x86_64__
+#define SYSSTACK_GUARD 0x1000
+#define SYSSTACK_SIZE  0x40000
+#define SYSSTACK_TOTAL (SYSSTACK_GUARD + SYSSTACK_SIZE)
+#else
+#define SYSSTACK_GUARD 0
+#define SYSSTACK_SIZE  0
+#define SYSSTACK_TOTAL 0
+#endif
 #define ALTSTACK_SIZE 0x10000
-#define THREAD_BLOCK (ALTSTACK_SIZE + TEB_SIZE)
+#define THREAD_BLOCK (SYSSTACK_TOTAL + ALTSTACK_SIZE + TEB_SIZE)
 pthread_mutex_t tt_process::suspend_lock = PTHREAD_MUTEX_INITIALIZER;   /* SuspendThread/ResumeThread/TerminateThread */
 /* dead_lock: the threads that ended but whose host thread may still run, and a few mappings kept for the
  * next threads (a program that starts and ends threads all the time pays no mmap/munmap and page faults) */
@@ -539,9 +549,13 @@ static uint8_t *thread_block_alloc(void)
     dead_lock_enter();
     if (block_pool_n) blk = block_pool[--block_pool_n];
     dead_lock_leave();
-    if (blk) { memset(blk + ALTSTACK_SIZE, 0, TEB_SIZE); return blk; }
+    if (blk) { memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, TEB_SIZE); return blk; }
     blk = (uint8_t *)mmap(NULL, THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    return blk == MAP_FAILED ? NULL : blk;
+    if (blk == MAP_FAILED) return NULL;
+#ifdef __x86_64__
+    mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
+#endif
+    return blk;
 }
 /* NULL when out of memory */
 static tt_thread *thread_alloc(void)
@@ -565,7 +579,7 @@ static tt_thread *thread_alloc(void)
         syscall(SYS_munmap, blk, (size_t)THREAD_BLOCK); free(exp); return NULL;
     }
     t->serial = serial;
-    t->teb = blk + ALTSTACK_SIZE;
+    t->teb = blk + SYSSTACK_TOTAL + ALTSTACK_SIZE;
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
     *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
@@ -580,7 +594,7 @@ static tt_thread *thread_alloc(void)
  * calls stay outside it) */
 static void thread_free_memory(tt_thread *t)
 {
-    uint8_t *blk = t->teb - ALTSTACK_SIZE;
+    uint8_t *blk = t->teb - ALTSTACK_SIZE - SYSSTACK_TOTAL;
     free(*(void **)(t->teb + TEB_TlsExpansionSlots));
     free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;
@@ -627,6 +641,11 @@ static void thread_bind(tt_thread *t)
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
     stack_t ss = {}; ss.ss_sp = t->teb - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
     sigaltstack(&ss, NULL);
+#ifdef __x86_64__
+    /* dedicated per-thread host syscall stack (guard-bounded, below alt stack): keeps direct
+     * syscall / int 0x2e / instrumentation trampolines completely off the guest stack red zone */
+    tt_syscall_stack_init(t->teb - ALTSTACK_SIZE - SYSSTACK_SIZE, t->teb - ALTSTACK_SIZE);
+#endif
     /* system calls the program makes itself (syscall.cpp): Syscall User Dispatch on x86-64, after the alt stack
      * (its SIGSYS handler runs there); WOW64's "call fs:[0xC0]" (WOW32Reserved) on i386 */
     { extern void tt_syscall_thread_init(void); tt_syscall_thread_init(); }
@@ -1302,7 +1321,7 @@ static void *win_main_thread(void *p)
         if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
             if (char *d = tt_env_get("TT_TEST_START_DELAY_MS")) { int ms = atoi(d); free(d); if (ms > 0 && ms <= 5000) usleep((useconds_t)ms * 1000); }
         alignas(16) CONTEXT init;
-        initial_context_at(&init, init_sp, m->entry, tt_peb);
+        initial_context_at(&init, init_sp, tt_module_entry(m), tt_peb);
         ctx_set = tt_spawn_child_wait_resume(&init, &start_ctx);
     }
     /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,
@@ -1317,7 +1336,8 @@ static void *win_main_thread(void *p)
     extern int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);
     if (int (*builtin)(void) = tt_builtin_program_entry(m->base, m->unix_path)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
     { extern void tt_sched_process_start(void); tt_sched_process_start(); }   /* the Task Scheduler's session start (src/taskschd_engine.cpp) */
-    if (!m->entry) {
+    void *main_ep = tt_module_entry(m);
+    if (!main_ep) {
         const uint8_t *b = (const uint8_t *)m->base;
         const uint8_t *nt = b + *(const uint32_t *)(b + 0x3C);
         bool pe64 = *(const uint16_t *)(nt + 24) == 0x20B;
@@ -1327,8 +1347,8 @@ static void *win_main_thread(void *p)
         if (!clr[0]) { tt_log("%s has no entry point\n", exe_path); tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */); }
         tt_exit_process((UINT)clr_exe_main(b, m->size, clr[0]));
     }
-    TT_TRACE("calling entry point %p\n", m->entry);
-    int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))m->entry);
+    TT_TRACE("calling entry point %p\n", main_ep);
+    int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))main_ep);
     void *entry_arg = tt_peb;
     if (ctx_set) {   /* the parent changed the initial context */
         const CONTEXT *ic = &start_ctx;

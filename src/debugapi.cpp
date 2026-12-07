@@ -338,7 +338,7 @@ void fill_process(dbg_msg *m, DWORD tid, uint64_t teb, uint64_t start, int *img)
     mod_info i = {};
     if (tt_main_module) {
         module_info(tt_main_module, &i);
-        if (!start) start = (uint64_t)(uintptr_t)tt_main_module->entry;
+        if (!start) start = (uint64_t)(uintptr_t)tt_module_entry(tt_main_module);
     }
     m->a[0] = i.base; m->a[1] = teb; m->a[2] = start; m->a[3] = i.name_ptr; m->a[4] = i.dbg_off; m->a[5] = i.dbg_size;
     snprintf(m->path, sizeof m->path, "%s", i.path.c_str());
@@ -644,7 +644,7 @@ void tt_dbg_process_start(tt_module *main)
     tt_thread *self = tt_current();
     dbg_msg m;
     int img;
-    fill_process(&m, (DWORD)self->tid, (uint64_t)(uintptr_t)self->teb, (uint64_t)(uintptr_t)main->entry, &img);
+    fill_process(&m, (DWORD)self->tid, (uint64_t)(uintptr_t)self->teb, (uint64_t)(uintptr_t)tt_module_entry(main), &img);
     alignas(16) CONTEXT c; capture(&c);
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);
     send_event(&m, &c, img);
