@@ -2653,17 +2653,64 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     pid_t pid;
     /* the working set also needs PROCESS_VM_READ (QueryWorkingSet's documented access) */
     if (NTSTATUS_ st = vm_target(p, cls == 1 ? 0x410 : 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return st;
-    if (pid) {   /* another process: MemoryBasicInformation; the other classes are not answered for it (never with ours) */
+    if (pid) {   /* another process: MemoryBasicInformation (0), MemoryMappedFilenameInformation (2), MemoryRegionInformation (3) */
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
-        if (cls != 0) return ST_NOT_SUPPORTED;
-        if (len < sizeof(MBI_)) return (NTSTATUS_)0xC0000004;
-        tt_vm_mbi v;
-        if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
-        MBI_ m;
-        if (!tt_vm_mbi_native(v, &m)) return ST_INVALID_PARAMETER;
-        memcpy(buf, &m, sizeof m);
-        if (ret) { SIZE_T r = sizeof(MBI_); memcpy(ret, &r, sizeof r); }
-        return ST_SUCCESS;
+        const NTSTATUS_ LENGTH_MISMATCH = (NTSTATUS_)0xC0000004;
+        switch (cls) {
+        case 0: {
+            if (len < sizeof(MBI_)) return LENGTH_MISMATCH;
+            tt_vm_mbi v;
+            if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
+            MBI_ m;
+            if (!tt_vm_mbi_native(v, &m)) return ST_INVALID_PARAMETER;
+            memcpy(buf, &m, sizeof m);
+            if (ret) { SIZE_T r = sizeof(MBI_); memcpy(ret, &r, sizeof r); }
+            return ST_SUCCESS;
+        }
+        case 2: {
+            std::string u8;
+            if (NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_mapped_name(pid, (uint64_t)(uintptr_t)base, &u8)) return st;
+            WCHAR *ws = tt_u2w(u8.c_str(), (int)u8.size());
+            if (!ws) return (NTSTATUS_)0xC0000017;   /* STATUS_NO_MEMORY */
+            SIZE_T n = tt_wcslen(ws);
+            SIZE_T need = sizeof(UNICODE_STRING) + (n + 1) * sizeof(WCHAR);
+            if ((n + 1) * sizeof(WCHAR) > 0xFFFFu) { free(ws); return ST_INVALID_PARAMETER; }
+            if (len < sizeof(UNICODE_STRING)) { free(ws); if (ret) memcpy(ret, &need, sizeof need); return LENGTH_MISMATCH; }
+            if (len < need) { free(ws); if (ret) memcpy(ret, &need, sizeof need); return (NTSTATUS_)0x80000005; /* STATUS_BUFFER_OVERFLOW */ }
+            UNICODE_STRING us = {};
+            us.Length = (USHORT)(n * sizeof(WCHAR)); us.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+            us.Buffer = (WCHAR *)((char *)buf + sizeof(UNICODE_STRING));
+            memcpy(buf, &us, sizeof us);
+            memcpy((char *)buf + sizeof(UNICODE_STRING), ws, (n + 1) * sizeof(WCHAR));
+            free(ws);
+            if (ret) memcpy(ret, &need, sizeof need);
+            return ST_SUCCESS;
+        }
+        case 3: {
+            struct MRI { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; };
+            if (len < sizeof(MRI)) return LENGTH_MISMATCH;
+            tt_vm_region reg = {};
+            if (NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_region(pid, (uint64_t)(uintptr_t)base, &reg)) return st;
+            const uint64_t top = (uint64_t)UINTPTR_MAX;
+            if (reg.alloc_base > top || reg.region_size > top || reg.commit_size > top ||
+                (reg.region_size && reg.region_size - 1 > top - reg.alloc_base))
+                return ST_INVALID_PARAMETER;
+            MRI o = {};
+            o.AllocationBase = (void *)(uintptr_t)reg.alloc_base;
+            o.AllocationProtect = reg.alloc_prot;
+            o.RegionType = reg.region_type;
+            o.RegionSize = (SIZE_T)reg.region_size;
+            o.CommitSize = (SIZE_T)reg.commit_size;
+            memcpy(buf, &o, sizeof o);
+            if (ret) { SIZE_T r = sizeof(MRI); memcpy(ret, &r, sizeof r); }
+            return ST_SUCCESS;
+        }
+        case 1:
+        case 4:
+            return ST_NOT_SUPPORTED;
+        default:
+            return cls >= 1000 ? ST_NOT_SUPPORTED : ST_INVALID_INFO_CLASS;
+        }
     }
     if (cls >= 1000) { extern NTSTATUS tt_unixlib_query(int, const void *, void *, SIZE_T, SIZE_T *); return tt_unixlib_query(cls, base, buf, len, ret); }   /* Wine's unix-library classes */
     struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
@@ -2682,14 +2729,11 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         return ST_SUCCESS;
     }
     case 2: {   /* MemoryMappedFilenameInformation: UNICODE_STRING, then the NT path of the file behind an image or a view */
-        MBI_ m;
-        if (!vq(base, &m)) return ST_INVALID_PARAMETER;
-        if (m.State == 0x10000 /* MEM_FREE */ || m.Type == 0x20000 /* MEM_PRIVATE */) return INVALID_ADDRESS;
-        FN(gmf, "kernel32", K32GetMappedFileNameW, DWORD (WINAPI *K32GetMappedFileNameW_t)(HANDLE, void *, WCHAR *, DWORD));
-        WCHAR path[2048];
-        DWORD n = gmf((HANDLE)(LONG_PTR)-1, (void *)base, path, 2048);
-        if (!n) return (NTSTATUS_)0xC0000098;   /* STATUS_FILE_INVALID: backed by the paging file */
-        SIZE_T need = sizeof(UNICODE_STRING) + ((SIZE_T)n + 1) * sizeof(WCHAR);
+        std::u16string nt;
+        if (NTSTATUS_ st = (NTSTATUS_)tt_local_mapped_filename(base, &nt)) return st;
+        SIZE_T n = nt.size();
+        SIZE_T need = sizeof(UNICODE_STRING) + (n + 1) * sizeof(WCHAR);
+        if ((n + 1) * sizeof(WCHAR) > 0xFFFFu) return ST_INVALID_PARAMETER;
         if (ret) memcpy(ret, &need, sizeof need);
         if (len < sizeof(UNICODE_STRING)) return LENGTH_MISMATCH;
         if (len < need) return (NTSTATUS_)0x80000005;   /* STATUS_BUFFER_OVERFLOW */
@@ -2697,7 +2741,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         us.Length = (USHORT)(n * sizeof(WCHAR)); us.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
         us.Buffer = (WCHAR *)((char *)buf + sizeof(UNICODE_STRING));
         memcpy(buf, &us, sizeof us);
-        memcpy((char *)buf + sizeof(UNICODE_STRING), path, ((SIZE_T)n + 1) * sizeof(WCHAR));
+        memcpy((char *)buf + sizeof(UNICODE_STRING), nt.c_str(), (n + 1) * sizeof(WCHAR));
         return ST_SUCCESS;
     }
     case 3: {   /* MemoryRegionInformation: the whole allocation */

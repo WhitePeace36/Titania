@@ -1501,26 +1501,61 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
 }
 struct PROCESS_MEMORY_COUNTERS_EX_ { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
     QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage; };
-static SIZE_T status_kb(const char *key)
+static SIZE_T status_kb_pid(pid_t pid, const char *key)
 {
-    FILE *f = fopen("/proc/self/status", "r");
+    char p[48];
+    if (pid) snprintf(p, sizeof p, "/proc/%d/status", (int)pid);
+    else snprintf(p, sizeof p, "/proc/self/status");
+    FILE *f = fopen(p, "r");
     if (!f) return 0;
     char line[256]; SIZE_T v = 0; size_t kl = strlen(key);
     while (fgets(line, sizeof line, f)) if (!strncmp(line, key, kl)) { v = strtoull(line + kl, NULL, 10) * 1024; break; }
     fclose(f);
     return v;
 }
+static DWORD proc_page_faults(pid_t pid)
+{
+    if (!pid) {
+        struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+        return (DWORD)(ru.ru_minflt + ru.ru_majflt);
+    }
+    char p[48], buf[512];
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
+    FILE *f = fopen(p, "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    const char *q = strrchr(buf, ')');
+    if (!q || q[1] != ' ') return 0;
+    q += 2;
+    unsigned long long minflt = 0, majflt = 0;
+    for (int fld = 3; fld <= 12 && q; fld++) {
+        if (fld == 10) minflt = strtoull(q, NULL, 10);
+        else if (fld == 12) majflt = strtoull(q, NULL, 10);
+        q = strchr(q, ' ');
+        if (q) q++;
+    }
+    return (DWORD)(minflt + majflt);
+}
 static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_EX_ *c, DWORD cb)
 {
-    (void)p;
     if (!c || cb < offsetof(PROCESS_MEMORY_COUNTERS_EX_, PrivateUsage)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+    pid_t pid = 0;
+    if (p != (HANDLE)(LONG_PTR)-1) {
+        tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+        if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        DWORD granted = tt_handle_access(p);
+        if (granted && !(granted & (0x400 /* PROCESS_QUERY_INFORMATION */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */)))
+            return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+        if (o->u.process.pid != getpid()) pid = o->u.process.pid;
+    }
     PROCESS_MEMORY_COUNTERS_EX_ m = {};
     m.cb = cb >= sizeof m ? (DWORD)sizeof m : cb;
-    m.PageFaultCount = (DWORD)(ru.ru_minflt + ru.ru_majflt);
-    m.WorkingSetSize = status_kb("VmRSS:"); m.PeakWorkingSetSize = status_kb("VmHWM:");
-    m.PagefileUsage = m.PrivateUsage = status_kb("RssAnon:") + status_kb("VmSwap:");
-    m.PeakPagefileUsage = status_kb("VmPeak:");
+    m.PageFaultCount = proc_page_faults(pid);
+    m.WorkingSetSize = status_kb_pid(pid, "VmRSS:"); m.PeakWorkingSetSize = status_kb_pid(pid, "VmHWM:");
+    m.PagefileUsage = m.PrivateUsage = status_kb_pid(pid, "RssAnon:") + status_kb_pid(pid, "VmSwap:");
+    m.PeakPagefileUsage = status_kb_pid(pid, "VmPeak:");
     memcpy(c, &m, m.cb);
     return TRUE;
 }
@@ -2830,18 +2865,25 @@ static WINAPI BOOL tt_GetProcessShutdownParameters(DWORD *level, DWORD *flags) {
 struct WIN32_MEMORY_RANGE_ENTRY_ { void *VirtualAddress; SIZE_T NumberOfBytes; };
 static WINAPI BOOL tt_PrefetchVirtualMemory(HANDLE p, ULONG_PTR n, WIN32_MEMORY_RANGE_ENTRY_ *r, ULONG flags)
 {
-    (void)p; (void)flags;
+    (void)flags;
+    pid_t pid = 0;
+    if (DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return set_error_ret(e, FALSE);
+    if (pid) return TRUE;   /* remote advisory hint: never madvise caller's own address space */
     for (ULONG_PTR i = 0; r && i < n; i++) {
         uintptr_t a = (uintptr_t)r[i].VirtualAddress & ~(uintptr_t)4095;
         madvise((void *)a, r[i].NumberOfBytes + ((uintptr_t)r[i].VirtualAddress - a), MADV_WILLNEED);
     }
     return TRUE;
 }
-/* the NT path of the file mapped at an address: loaded modules first (including builtins via win_path),
- * then SEC_IMAGE views (e.g. \KnownDlls\*), then /proc/self/maps */
-static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
+/* TEB-free local lookup for the NT path of the file mapped at an address (loaded modules, SEC_IMAGE views,
+ * then /proc/self/maps). Used by NtQueryVirtualMemory(cls=2) and the hbroker listener thread (TT_VM_MAPPED_NAME). */
+NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
 {
-    (void)p;
+    struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
+    DWORD vq_err = 0;
+    if (!tt_virtual_query(addr, &mbi, sizeof mbi, &vq_err)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    if (mbi.state == 0x10000 /* MEM_FREE */ || mbi.type == 0x20000 /* MEM_PRIVATE */)
+        return (NTSTATUS)0xC0000141;   /* STATUS_INVALID_ADDRESS */
     extern bool tt_image_view_win_path(const void *addr, std::u16string *out);   /* ntdll_vm.cpp */
     std::string unix_path;
     std::u16string win_path;
@@ -2851,12 +2893,6 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
         else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
     });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
-        /* Never expose non-PE host Linux ELFs or Titania internal runtime pools (hidden as MEM_FREE
-         * by tt_virtual_query) or private memory through /proc/self/maps. */
-        struct { void *b, *ab; DWORD ap; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi;
-        DWORD vq_err = 0;
-        if (!tt_virtual_query(addr, &mbi, sizeof mbi, &vq_err) || mbi.state == 0x10000 /* MEM_FREE */ || mbi.type == 0x20000 /* MEM_PRIVATE */)
-            return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
         FILE *f = fopen("/proc/self/maps", "r");
         char line[4096];
         while (f && fgets(line, sizeof line, f)) {
@@ -2871,36 +2907,64 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
         nt = tt_fp::nt_path(win_path);
     } else if (!unix_path.empty()) {
         char *w = tt_unix_to_win(unix_path.c_str());
-        if (!w) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
+        if (!w) return (NTSTATUS)0xC0000098;   /* STATUS_FILE_INVALID */
         std::string nts = w[0] && w[1] == ':' ? tt_fp::nt_volume(w[0]) + (w + 2) : std::string(w);   /* bug: HarddiskVolume1 for every drive */
         free(w);
         WCHAR *ws = tt_u2w(nts.c_str(), -1);
-        if (!ws) return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
+        if (!ws) return (NTSTATUS)0xC0000098;   /* STATUS_FILE_INVALID */
         nt.assign((const char16_t *)ws);
         free(ws);
     } else {
-        return set_error_ret(1006 /* ERROR_FILE_INVALID */, 0);
+        return (NTSTATUS)0xC0000098;   /* STATUS_FILE_INVALID */
     }
-    DWORD len = (DWORD)nt.size();
+    if (nt.empty()) return (NTSTATUS)0xC0000098;
+    if (out) *out = std::move(nt);
+    return 0;
+}
+/* K32GetMappedFileNameW / psapi!GetMappedFileNameW: routes through NtQueryVirtualMemory(MemoryMappedFilenameInformation)
+ * for exact Windows handle validation, access checks, and cross-process support. */
+static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
+{
+    typedef NTSTATUS (WINAPI *nqvm_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
+    typedef ULONG (WINAPI *conv_t)(NTSTATUS);
+    static void *nqvm_slot_, *conv_slot_;
+    nqvm_t const nqvm = (nqvm_t)tt_cached_builtin(&nqvm_slot_, "ntdll", "NtQueryVirtualMemory");
+    conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
+    union { UNICODE_STRING us; char raw[sizeof(UNICODE_STRING) + 2048 * sizeof(WCHAR)]; } q;
+    SIZE_T ret = 0;
+    NTSTATUS st = nqvm(p, addr, 2 /* MemoryMappedFilenameInformation */, &q, sizeof q, &ret);
+    std::vector<char> dyn;
+    const UNICODE_STRING *us = &q.us;
+    if (st == (NTSTATUS)0x80000005 /* STATUS_BUFFER_OVERFLOW */ && ret > sizeof q && ret <= 131072) {
+        dyn.resize(ret);
+        st = nqvm(p, addr, 2, dyn.data(), dyn.size(), &ret);
+        us = (const UNICODE_STRING *)dyn.data();
+    }
+    if (st) return set_error_ret(conv(st), 0);
+    DWORD len = (DWORD)(us->Length / sizeof(WCHAR));
     if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
     DWORD n = len < size ? len : size - 1;
-    memcpy(buf, nt.c_str(), n * 2); buf[n] = 0;
+    memcpy(buf, us->Buffer, n * sizeof(WCHAR)); buf[n] = 0;
     if (n < len) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     return n;
 }
 static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DWORD size)
 {
-    WCHAR w[1024]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 1024);
+    WCHAR w[2048]; DWORD n = tt_K32GetMappedFileNameW(p, addr, w, 2048);
     if (!n) return 0;
-    char *u = tt_w2acp(w, -1); DWORD l = (DWORD)strlen(u), c = l < size ? l : (size ? size - 1 : 0);
-    if (size) { memcpy(buf, u, c); buf[c] = 0; }
+    if (!buf || !size) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
+    char *u = tt_w2acp(w, -1); DWORD l = (DWORD)strlen(u), c = l < size ? l : size - 1;
+    memcpy(buf, u, c); buf[c] = 0;
+    if (c < l) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     free(u);
     return c;
 }
 /* PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress; VirtualAttributes }: bit 0 Valid (resident) */
 static WINAPI BOOL tt_K32QueryWorkingSetEx(HANDLE p, void *buf, DWORD size)
 {
-    (void)p;
+    pid_t pid = 0;
+    if (DWORD e = tt_vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return set_error_ret(e, FALSE);
+    if (pid) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
     struct entry { void *va; ULONG_PTR attrs; } *e = (entry *)buf;
     for (DWORD i = 0; e && i < size / sizeof *e; i++) {
         unsigned char vec = 0;

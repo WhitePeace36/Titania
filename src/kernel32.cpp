@@ -81,6 +81,7 @@ DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
         { 0xC0000073, 1332 }, /* NONE_MAPPED */
         { 0xC000007E, 158 },  /* RANGE_NOT_LOCKED -> NOT_LOCKED */
         { 0xC000007F, 112 },  /* DISK_FULL */
+        { 0xC0000098, 1006 }, /* FILE_INVALID */
         { 0xC000009A, 1450 }, /* INSUFFICIENT_RESOURCES -> NO_SYSTEM_RESOURCES */
         { 0xC000009D, 1167 }, /* DEVICE_NOT_CONNECTED */
         { 0xC00000A1, 1453 }, /* WORKING_SET_QUOTA */

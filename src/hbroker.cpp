@@ -57,6 +57,7 @@ uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
@@ -74,6 +75,8 @@ struct hb_msg {
 };
 static_assert(sizeof(tt_vm_mbi) == 40 && offsetof(tt_vm_mbi, alloc_prot) == 24 && sizeof(hb_vm) == 88 && offsetof(hb_vm, type) == 24 &&
               offsetof(hb_vm, mbi) == 48 && sizeof(hb_vm) <= sizeof(hb_msg::path), "one layout for 32- and 64-bit processes");
+static_assert(sizeof(tt_vm_region) == 32 && offsetof(tt_vm_region, alloc_prot) == 24 && offsetof(tt_vm_region, region_type) == 28 &&
+              sizeof(hb_vm) + sizeof(tt_vm_region) < sizeof(hb_msg::path), "one layout for 32- and 64-bit processes");
 static_assert(sizeof(hb_msg) == 1088 && offsetof(hb_msg, status) == 16 && offsetof(hb_msg, e) == 24 && offsetof(hb_msg, path) == 64, "one layout for 32- and 64-bit processes");
 
 const char *rt_dir;   /* tt_rt_dir, "" when none is usable */
@@ -106,10 +109,10 @@ void set_timeouts(int s, int ms)
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
-bool send_msg(int s, const hb_msg &m, int fd)
+bool send_msg(int s, const hb_msg &m, int fd, const void *extra = NULL, size_t extra_len = 0)
 {
-    iovec v = { (void *)&m, sizeof m };
-    msghdr h = {}; h.msg_iov = &v; h.msg_iovlen = 1;
+    iovec v[2] = { { (void *)&m, sizeof m }, { (void *)extra, extra_len } };
+    msghdr h = {}; h.msg_iov = v; h.msg_iovlen = (extra && extra_len) ? 2 : 1;
     char ctl[CMSG_SPACE(sizeof(int))] = {};
     if (fd >= 0) {
         h.msg_control = ctl; h.msg_controllen = sizeof ctl;
@@ -119,7 +122,7 @@ bool send_msg(int s, const hb_msg &m, int fd)
     }
     ssize_t r;
     do r = sendmsg(s, &h, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
-    return r == (ssize_t)sizeof m;
+    return r == (ssize_t)(sizeof m + ((extra && extra_len) ? extra_len : 0));
 }
 #ifndef SO_PEERPIDFD
 #define SO_PEERPIDFD 77
@@ -379,6 +382,7 @@ bool serve(int c, bool need_pidfd)
     set_timeouts(c, 50);   /* (replies fit the socket buffer) */
     hb_msg r = {}; r.op = m.op;
     int out_fd = -1;
+    std::string extra_reply;
     switch (m.op) {
     case HB_PUT: {
         tt_object *o = tt_object_import(&m.e, fd, m.path[0] ? m.path : NULL);
@@ -516,7 +520,7 @@ bool serve(int c, bool need_pidfd)
             if (g < 0 || (out_fd = fcntl(g, F_DUPFD_CLOEXEC, 0)) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
-        if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT) {
+        if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT && m.handle != TT_VM_MAPPED_NAME && m.handle != TT_VM_REGION) {
             pollfd x = { c, POLLRDHUP, 0 };
             if (poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR))) { r.status = ERROR_ACCESS_DENIED; break; }
         }
@@ -533,7 +537,7 @@ bool serve(int c, bool need_pidfd)
         uint64_t hi = q.hi;
         if (m.access == 0x14Cu && (!hi || hi > 0xFFFFFFFFull)) hi = 0xFFFFFFFFull;   /* a 32-bit caller: what it can address */
         void *addr = (void *)(uintptr_t)q.addr;
-        if (q.addr != (uint64_t)(uintptr_t)q.addr || q.size != (uint64_t)(SIZE_T)q.size) err = ERROR_INVALID_PARAMETER;
+        if (q.addr != (uint64_t)(uintptr_t)q.addr || q.size != (uint64_t)(SIZE_T)q.size) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; }
         else switch (m.handle) {
         case TT_VM_ALLOC: {
             void *p = NULL;
@@ -574,6 +578,52 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
+        case TT_VM_MAPPED_NAME: {
+            std::u16string nt;
+            NTSTATUS st = tt_local_mapped_filename(addr, &nt);
+            a.ntst = (uint32_t)st;
+            if (st) {
+                err = tt_ntstatus_to_dos_error(st);
+                if (!err) err = ERROR_INVALID_PARAMETER;
+                break;
+            }
+            char *u8 = tt_w2u((const WCHAR *)nt.c_str(), (int)nt.size());
+            if (!u8) { a.ntst = 0xC0000017u /* STATUS_NO_MEMORY */; err = ERROR_NOT_ENOUGH_MEMORY; break; }
+            size_t ulen = strlen(u8);
+            if (ulen >= PATH_MAX) { free(u8); a.ntst = 0xC000000Du; err = ERROR_INVALID_PARAMETER; break; }
+            extra_reply.assign(u8, ulen);
+            free(u8);
+            a.size = (uint64_t)ulen;
+            break;
+        }
+        case TT_VM_REGION: {
+            struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
+            DWORD vq_err = 0;
+            if (!tt_virtual_query(addr, &mb, sizeof mb, &vq_err)) {
+                a.ntst = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
+                err = vq_err ? vq_err : ERROR_INVALID_PARAMETER;
+                break;
+            }
+            if (mb.State == 0x10000 /* MEM_FREE */) {
+                a.ntst = 0xC0000141u;   /* STATUS_INVALID_ADDRESS */
+                err = 487 /* ERROR_INVALID_ADDRESS */;
+                break;
+            }
+            tt_vm_region reg = {};
+            reg.alloc_base = (uint64_t)(uintptr_t)mb.AllocationBase;
+            reg.alloc_prot = mb.AllocationProtect;
+            reg.region_type = mb.Type == 0x20000 ? 1u /* Private */ : mb.Type == 0x1000000 ? 4u /* Image */ : 2u /* MappedDataFile */;
+            void *ab = mb.AllocationBase;
+            for (uintptr_t at = (uintptr_t)ab; tt_virtual_query((void *)at, &mb, sizeof mb, &vq_err) && mb.AllocationBase == ab && mb.State != 0x10000 && mb.RegionSize; ) {
+                reg.region_size += (uint64_t)mb.RegionSize;
+                if (mb.State == 0x1000 /* MEM_COMMIT */) reg.commit_size += (uint64_t)mb.RegionSize;
+                uintptr_t next = (uintptr_t)mb.BaseAddress + mb.RegionSize;
+                if (next <= at) break;
+                at = next;
+            }
+            memcpy(r.path + sizeof a, &reg, sizeof reg);
+            break;
+        }
         default: err = ERROR_INVALID_PARAMETER;
         }
         a.err = err;
@@ -583,7 +633,7 @@ bool serve(int c, bool need_pidfd)
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
-    send_msg(c, r, out_fd);
+    send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
     if (out_fd >= 0) close(out_fd);
     return false;
 }
@@ -643,7 +693,8 @@ void *listener(void *arg)
         }
     }
 }
-int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL, bool *transport_err = NULL)
+int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL, bool *transport_err = NULL,
+         void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
 {
     *reply_fd = -1;   /* callers close it on every path, also when no reply came */
     if (transport_err) *transport_err = false;
@@ -697,7 +748,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     if (send_delay) usleep((useconds_t)send_delay * 1000);
     if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } set_timeouts(s, (int)l); }
     if (fast) set_timeouts(s, (m.flags & 8) ? 1000 : 5000);
-    bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
+    bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got);
     int io_err = ok ? 0 : errno;
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
     if (!ok) { if (transport_err) *transport_err = true; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
@@ -1128,6 +1179,54 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
     if (out) *out = op == TT_VM_PROTECT ? a.old : a.addr;
     if (out_size) *out_size = a.size;
     if (mbi && op == TT_VM_QUERY) *mbi = a.mbi;
+    return 0;
+}
+/* remote MemoryMappedFilenameInformation (TT_VM_MAPPED_NAME): returns 0 + UTF-8 NT path, or exact NTSTATUS */
+NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_utf8)
+{
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_MAPPED_NAME; m.flags = 4u | 8u /* fast connect, query wait */;
+    m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
+    static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
+    if (claim) q.il = (uint32_t)claim;
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int fd;
+    char pbuf[PATH_MAX]; size_t got = 0;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd, NULL, NULL, pbuf, sizeof pbuf - 1, &got);
+    if (fd >= 0) close(fd);
+    tt_hb_vm_noanswer = err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 || err == ERROR_NOT_SUPPORTED;
+    if (err) {
+        if (err == ERROR_INVALID_HANDLE || err == 109 || err == 1460) err = ERROR_ACCESS_DENIED;
+        return tt_vm_status(err, TT_VM_MAPPED_NAME);
+    }
+    hb_vm a; memcpy(&a, r.path, sizeof a);
+    if (a.ntst) return (NTSTATUS)a.ntst;
+    if (a.err) return tt_vm_status(a.err, TT_VM_MAPPED_NAME);
+    if (got != a.size || got >= sizeof pbuf) return (NTSTATUS)0xC000000D;
+    if (out_utf8) out_utf8->assign(pbuf, got);
+    return 0;
+}
+/* remote MemoryRegionInformation (TT_VM_REGION): returns 0 + 64-bit region info, or exact NTSTATUS */
+NTSTATUS tt_hbroker_vm_region(pid_t pid, uint64_t addr, tt_vm_region *out_region)
+{
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_REGION; m.flags = 4u | 8u /* fast connect, query wait */;
+    m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
+    static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
+    if (claim) q.il = (uint32_t)claim;
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int fd;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &fd);
+    if (fd >= 0) close(fd);
+    tt_hb_vm_noanswer = err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 || err == ERROR_NOT_SUPPORTED;
+    if (err) {
+        if (err == ERROR_INVALID_HANDLE || err == 109 || err == 1460) err = ERROR_ACCESS_DENIED;
+        return tt_vm_status(err, TT_VM_REGION);
+    }
+    hb_vm a; memcpy(&a, r.path, sizeof a);
+    if (a.ntst) return (NTSTATUS)a.ntst;
+    if (a.err) return tt_vm_status(a.err, TT_VM_REGION);
+    if (out_region) memcpy(out_region, r.path + sizeof a, sizeof *out_region);
     return 0;
 }
 

@@ -2977,8 +2977,13 @@ static void test_remote_nt(void)
     CHECK(nquery(pi.hProcess, base, 0, &m, sizeof m, &rl) == 0 && rl == sizeof m && m.BaseAddress == base && m.RegionSize == 0x2000 &&
           m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE);
     CHECK(nquery(pi.hProcess, base, 0, &m, 4, &rl) == (LONG)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
-    BYTE nm[512];   /* other classes of another process: not answered (never with our memory) */
-    CHECK(nquery(pi.hProcess, GetModuleHandleW(NULL), 2, nm, sizeof nm, &rl) == (LONG)0xC00000BB);
+    BYTE nm[512];   /* working-set classes of another process: not answered (never with our memory) */
+    CHECK(nquery(pi.hProcess, GetModuleHandleW(NULL), 4, nm, sizeof nm, &rl) == (LONG)0xC00000BB);
+    /* MemoryRegionInformation (3) on remote allocation */
+    struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; } mri = {};
+    rl = 0;
+    CHECK(nquery(pi.hProcess, base, 3, &mri, sizeof mri, &rl) == 0 && rl == sizeof mri &&
+          mri.AllocationBase == base && mri.RegionSize == 0x2000 && mri.CommitSize == 0x2000 && (mri.RegionType & 1));
     ULONG old = 0; void *pb = base; SIZE_T ps = 0x1000;
     CHECK(nprot(pi.hProcess, &pb, &ps, PAGE_NOACCESS, &old) == 0 && old == PAGE_READWRITE);
     CHECK(VirtualQueryEx(pi.hProcess, base, &m, sizeof m) == sizeof m && m.Protect == PAGE_NOACCESS);

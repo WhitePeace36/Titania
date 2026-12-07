@@ -1380,7 +1380,16 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
 void tt_crt_close_own(tt_thread *t);
 /* MEMORY_BASIC_INFORMATION of either runtime (a 64-bit process answers a 32-bit one and the other way round) */
 struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
-enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8 };   /* IL: the process's integrity RID in *out */
+/* MEMORY_REGION_INFORMATION of either runtime (32/64-bit cross-arch safe layout) */
+struct tt_vm_region { uint64_t alloc_base, region_size, commit_size; uint32_t alloc_prot, region_type; };
+enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8, TT_VM_MAPPED_NAME = 9, TT_VM_REGION = 10 };   /* IL: the process's integrity RID in *out */
+#ifdef __cplusplus
+/* TEB-free local mapped filename lookup (NT path, e.g. \Device\HarddiskVolume1\...): 0 or NTSTATUS */
+NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out);
+/* Remote NtQueryVirtualMemory(MemoryMappedFilenameInformation / MemoryRegionInformation) via handle broker */
+NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_utf8);
+NTSTATUS tt_hbroker_vm_region(pid_t pid, uint64_t addr, struct tt_vm_region *out_region);
+#endif
 /* another process's settings (PINFO): sets (set) or reads its value of a process information class in process pid; d: the
  * value, 24 bytes in and out (tt_process_info_serve, ntdll.cpp, has the layouts). The caller checked its handle's rights,
  * the value and its privileges. Returns the target's NTSTATUS, or STATUS_ACCESS_DENIED with *reached false when the
