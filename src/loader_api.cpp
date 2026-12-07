@@ -319,7 +319,7 @@ static void *module_base_by_path(const char *name)
     free(rp);
     return b;
 }
-static __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
+static WINAPI __attribute__((noinline, cold)) void trace_gmh(const char *api, const char *name, HMODULE h, const void *ra)
 {
     if (tt_code_is_titania(ra)) return;
     void tt_code_name(const void *pc, char *out, size_t n);
@@ -652,14 +652,20 @@ static bool wine_name_denied(HMODULE h, const void *caller, void *ctx)   /* only
     if (!is_builtin) return false;
     return ctx ? !wine_name_allowed_stack(ctx) : !tt_wine_name_allowed(caller);
 }
+static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LPCSTR name, FARPROC ret, const void *caller);
 static FARPROC gpa_wine(HMODULE h, LPCSTR name, const void *caller, void *ctx)
 {
     if (wine_name_denied(h, caller, ctx)) {
         TT_TRACE("GetProcAddress(%p, %s) from %p -> NULL (a Wine name)\n", (void *)h, name, caller);
         tt_set_last_error(ERROR_PROC_NOT_FOUND);
+        if (__builtin_expect(tt_trace_syscalls, 0))
+            trace_gpa_guest(h, name, NULL, caller);
         return NULL;
     }
-    return gpa_slow(h, name);
+    FARPROC r = gpa_slow(h, name);
+    if (__builtin_expect(tt_trace_syscalls, 0))
+        trace_gpa_guest(h, name, r, caller);
+    return r;
 }
 /* GetProcAddress's wine-name path: seh_asm.S tt_gpa_wine_entry, reached by a tail call (the registers are
  * GetProcAddress's caller's), captures that caller's context and calls this */
@@ -702,10 +708,23 @@ static WINAPI __attribute__((noinline, cold)) void trace_gpa_guest(HMODULE h, LP
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);
-    if ((uintptr_t)name >> 16)
-        tt_log("GetProcAddress(%s, %s) -> %p from %s\n", mod_name, name, (void *)ret, c);
-    else
+    if ((uintptr_t)name >> 16) {
+        char pname[128];
+        size_t i = 0;
+        bool ok = true;
+        for (; i + 1 < sizeof pname; i++) {
+            uint8_t ch = 0;
+            if (!tt_peek_u8((const uint8_t *)name + i, &ch)) { ok = false; break; }
+            if (!ch) break;
+            pname[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+        }
+        pname[i] = '\0';
+        if (!ok && i == 0) snprintf(pname, sizeof pname, "<unreadable:%p>", (const void *)name);
+        else if (!ok && i + 4 <= sizeof pname) memcpy(pname + i, "...", 4);
+        tt_log("GetProcAddress(%s, %s) -> %p from %s\n", mod_name, pname, (void *)ret, c);
+    } else {
         tt_log("GetProcAddress(%s, #%u) -> %p from %s\n", mod_name, (unsigned)(uintptr_t)name, (void *)ret, c);
+    }
 }
 extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
 {

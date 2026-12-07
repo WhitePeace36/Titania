@@ -171,8 +171,12 @@ extern "C" __attribute__((visibility("hidden"), noinline)) WINAPI void tt_syscal
 extern "C" __attribute__((visibility("hidden"), noinline)) void tt_syscall_trace_log32(uint32_t num, const uintptr_t *ebp_frame, uint32_t ret)
 {
     /* ebp_frame: [0]=saved_ebp, [1]=stub_ret, [2]=stub_caller, [3..6]=args 0..3 */
-    const void *caller = (const void *)ebp_frame[2];
-    if (!caller) caller = (const void *)ebp_frame[1];
+    void *c = NULL;
+    if (!tt_peek_ptr(&ebp_frame[2], &c) || !c) {
+        c = NULL;
+        tt_peek_ptr(&ebp_frame[1], &c);
+    }
+    const void *caller = c;
     unsigned long args[4] = {};
     uint32_t nargs = num < NSYS ? tt_nt_syscall_nargs[num]
                    : (num >= W32_BASE && num - W32_BASE < NW32 ? tt_w32_syscall_nargs[num - W32_BASE] : 0u);

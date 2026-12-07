@@ -306,6 +306,21 @@ static int run_trace_child(void)
     FARPROC nope = GetProcAddress(nt, "NonExistentProc508");
     if (nope != NULL) return 3;
 
+    /* Wine-name probe (must return NULL and be traced safely when TITANIA_TRACE_SYSCALLS=1) */
+    FARPROC wver = GetProcAddress(nt, "wine_get_version");
+    if (wver != NULL) return 11;
+
+    /* Invalid HMODULE + non-NUL-terminated string right at a page boundary before PAGE_NOACCESS:
+     * must return NULL without crashing under TITANIA_TRACE_SYSCALLS=1 (rev-508 HIGH #1). */
+    uint8_t *pg2 = (uint8_t *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!pg2) return 12;
+    DWORD oldp2 = 0;
+    VirtualProtect(pg2 + 0x1000, 0x1000, PAGE_NOACCESS, &oldp2);
+    pg2[0x0FFD] = 'A'; pg2[0x0FFE] = 'B'; pg2[0x0FFF] = 'C';
+    FARPROC badh_p = GetProcAddress((HMODULE)(uintptr_t)0xdead0000u, (LPCSTR)(pg2 + 0x0FFD));
+    VirtualFree(pg2, 0, MEM_RELEASE);
+    if (badh_p != NULL) return 13;
+
     /* Successful GetProcAddress from private-memory RWX code (like unpacked/VMProtect callers) */
     typedef FARPROC (WINAPI *gpa_t)(HMODULE, LPCSTR);
     gpa_t pGPA = (gpa_t)(void *)GetProcAddress(k32, "GetProcAddress");
