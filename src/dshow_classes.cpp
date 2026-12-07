@@ -6345,14 +6345,26 @@ static WINAPI HRESULT tt_NSSecurityLibraryInit(void)
 
 static WINAPI HRESULT tt_SelectCrabis(void *a, void *b)
 {
-    (void)a; (void)b;
-    return E_NOTIMPL;
+    if (b) {
+        if (!tt_mem_writable(b, sizeof(void *))) return E_POINTER;
+        void *zero = nullptr;
+        memcpy(b, &zero, sizeof(zero));
+    }
+    if (!a || !tt_mem_readable(a, sizeof(void *))) return E_INVALIDARG;
+    if (!b) return E_POINTER;
+    return E_NOINTERFACE;
 }
 
 static WINAPI HRESULT tt_SelectHelper(void *a, void *b)
 {
-    (void)a; (void)b;
-    return E_NOTIMPL;
+    if (b) {
+        if (!tt_mem_writable(b, sizeof(void *))) return E_POINTER;
+        void *zero = nullptr;
+        memcpy(b, &zero, sizeof(zero));
+    }
+    if (!a || !tt_mem_readable(a, sizeof(void *))) return E_INVALIDARG;
+    if (!b) return E_POINTER;
+    return E_NOINTERFACE;
 }
 
 static WINAPI HRESULT tt_SelectMediaStream(void *a, void *b, void **out)

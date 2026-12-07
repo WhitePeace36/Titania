@@ -768,6 +768,41 @@ static WINAPI BOOL tt_PaintDesktop(HDC hdc)
     return TRUE;
 }
 
+static WINAPI BOOL tt_PaintMonitor(HMONITOR hMonitor, HDC hdc, const RECT *lprcClip)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (hMonitor) {
+        int mi = monitor_index(hMonitor);
+        if (mi < 0 || mi >= tt_wl_monitor_count()) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+    }
+    RECT rc = {};
+    if (lprcClip) {
+        if (!tt_mem_readable(lprcClip, sizeof(RECT))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        memcpy(&rc, lprcClip, sizeof(RECT));
+    } else {
+        typedef int (WINAPI *gcb_t)(HDC, RECT *);
+        static void *s1;
+        auto pGcb = u_fn<gcb_t>(&s1, "gdi32", "GetClipBox");
+        if (!pGcb || pGcb(hdc, &rc) == 0 /* ERROR */) return FALSE;
+    }
+    typedef HBRUSH (WINAPI *gscb_t)(int);
+    typedef int (WINAPI *fr_t)(HDC, const RECT *, HBRUSH);
+    static void *s2, *s3;
+    auto pGscb = u_fn<gscb_t>(&s2, "user32", "GetSysColorBrush");
+    auto pFr = u_fn<fr_t>(&s3, "user32", "FillRect");
+    if (pGscb && pFr) pFr(hdc, &rc, pGscb(1 /* COLOR_DESKTOP */));
+    return TRUE;
+}
+
 static WINAPI BOOL tt_OpenIcon(HWND hWnd)
 {
     tt_window *w = tt_window_get(hWnd);
@@ -1705,7 +1740,7 @@ TT_EXPORTS("user32", user32_ui_ext,
     TT_X(DlgDirSelectExA), TT_X(DlgDirSelectExW), TT_X(DlgDirSelectComboBoxExA), TT_X(DlgDirSelectComboBoxExW),
     TT_X(DrawAnimatedRects), TT_X(DrawCaption), TT_X(DrawCaptionTempA), TT_X(DrawCaptionTempW),
     TT_X(CalcMenuBar), TT_X(DrawMenuBarTemp),
-    TT_X(ExcludeUpdateRgn), TT_X(PaintDesktop), TT_X(OpenIcon),
+    TT_X(ExcludeUpdateRgn), TT_X(PaintDesktop), TT_X(PaintMonitor), TT_X(OpenIcon),
     { "GetAltTabInfo", (void *)tt_GetAltTabInfoA }, TT_X(GetAltTabInfoA), TT_X(GetAltTabInfoW),
     TT_X(GetKBCodePage), TT_X(GetListBoxInfo),
     TT_X(GetProcessDefaultLayout), TT_X(SetProcessDefaultLayout),

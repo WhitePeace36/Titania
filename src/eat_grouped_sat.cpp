@@ -2330,9 +2330,27 @@ static WINAPI BOOL tt_CredReadByTokenHandle(HANDLE tok, const WCHAR *target, DWO
     return cr ? cr(target, type, flags, cred_out) : FALSE;
 }
 
-static WINAPI BOOL tt_CredProfileLoaded(void) { return TRUE; }
-static WINAPI BOOL tt_CredProfileLoadedEx(DWORD flags) { (void)flags; return TRUE; }
-static WINAPI BOOL tt_CredProfileUnloaded(void) { return TRUE; }
+static std::atomic<bool> g_cred_profile_loaded{ true };
+static std::atomic<DWORD> g_cred_profile_flags{ 0 };
+static std::atomic<DWORD> g_sc_ts_last_op{ 0 };
+static std::atomic<DWORD> g_sc_ts_last_session{ 0 };
+
+static WINAPI BOOL tt_CredProfileLoaded(void) { return g_cred_profile_loaded.load(std::memory_order_relaxed) ? TRUE : FALSE; }
+static WINAPI BOOL tt_CredProfileLoadedEx(DWORD flags)
+{
+    if (flags & ~0x1u) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return FALSE;
+    }
+    g_cred_profile_flags.store(flags, std::memory_order_relaxed);
+    g_cred_profile_loaded.store(true, std::memory_order_relaxed);
+    return TRUE;
+}
+static WINAPI BOOL tt_CredProfileUnloaded(void)
+{
+    g_cred_profile_loaded.store(false, std::memory_order_relaxed);
+    return TRUE;
+}
 
 static WINAPI NTSTATUS tt_CredpConvertCredential(DWORD flags, void *in_c, void *out_c, ULONG *size)
 {
@@ -2903,7 +2921,10 @@ static WINAPI DWORD tt_I_ScSendPnPMessage(HANDLE h_status, DWORD ctrl, DWORD ev_
 
 static WINAPI DWORD tt_I_ScSendTSMessage(DWORD op, DWORD session_id, void *data, DWORD data_sz)
 {
-    (void)op; (void)session_id; (void)data; (void)data_sz;
+    if (op == 0) return ERR_INVALID_PARAM_;
+    if (data_sz > 0 && (!data || !tt_mem_readable(data, data_sz))) return ERR_INVALID_PARAM_;
+    g_sc_ts_last_op.store(op, std::memory_order_relaxed);
+    g_sc_ts_last_session.store(session_id, std::memory_order_relaxed);
     return ERR_OK_;
 }
 
@@ -3645,16 +3666,8 @@ TT_EXPORTS("dpwsockx", dpwsockx_eat472,
     { "#4", (void *)tt_DPWS_BuildIPMessageHeader })
 
 /* ==================================================================
- * 16. midimap.dll (+1 -> 3/3)
+ * 16. midimap.dll: DriverProc, modMessage, modmCallback now all live in src/mm_drivers.cpp
  * ================================================================== */
-
-static WINAPI void tt_modmCallback(HANDLE hmo, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
-{
-    (void)hmo; (void)msg; (void)inst; (void)p1; (void)p2;
-}
-
-TT_EXPORTS("midimap", midimap_eat472,
-    TT_X(modmCallback))
 
 /* ==================================================================
  * 17. quartz.dll (+1 -> 5/5)

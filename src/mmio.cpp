@@ -674,6 +674,17 @@ static void *install_proc(FOURCC fcc, IOPROC proc, DWORD flags, bool wide)
 }
 static WINAPI void *tt_mmioInstallIOProcA(FOURCC f, void *proc, DWORD flags) { return install_proc(f, (IOPROC)proc, flags, false); }
 static WINAPI void *tt_mmioInstallIOProcW(FOURCC f, void *proc, DWORD flags) { return install_proc(f, (IOPROC)proc, flags, true); }
+/* Legacy Win16-thunking entry exported by winmm.dll: validates flags/FOURCC and delegates to the ANSI I/O proc table. */
+static WINAPI void *tt_mmioInstallIOProc16(FOURCC f, void *proc, DWORD flags)
+{
+    constexpr DWORD kAllowed = MMIO_INSTALLPROC | MMIO_REMOVEPROC | MMIO_FINDPROC |
+                               0x00100000u /* MMIO_GLOBALPROC */ | MMIO_UNICODEPROC;
+    if (f == 0 || (flags & ~kAllowed) != 0) return nullptr;
+    DWORD op = flags & (MMIO_INSTALLPROC | MMIO_REMOVEPROC | MMIO_FINDPROC);
+    if (op == 0) return nullptr;
+    if (op == MMIO_INSTALLPROC && (!proc || !tt_mem_readable(proc, 1))) return nullptr;
+    return install_proc(f, (IOPROC)proc, flags, false);
+}
 /* user-defined messages (MMIOM_USER and up) to the file's I/O procedure */
 static WINAPI LRESULT tt_mmioSendMessage(HANDLE h, UINT msg, LPARAM a, LPARAM b)
 {
@@ -768,7 +779,7 @@ TT_EXPORTS("winmm", mmio,
     TT_X(mmioOpenW), TT_X(mmioOpenA), TT_X(mmioClose), TT_X(mmioSeek), TT_X(mmioRead), TT_X(mmioWrite), TT_X(mmioGetInfo),
     TT_X(mmioSetInfo), TT_X(mmioAdvance), TT_X(mmioSetBuffer), TT_X(mmioFlush), TT_X(mmioDescend), TT_X(mmioAscend),
     TT_X(mmioCreateChunk), TT_X(mmioStringToFOURCCA), TT_X(mmioStringToFOURCCW), TT_X(mmioInstallIOProcA),
-    TT_X(mmioInstallIOProcW), TT_X(mmioSendMessage), TT_X(mmioRenameA), TT_X(mmioRenameW), TT_X(PlaySoundA), { "PlaySound", (void *)tt_PlaySoundA },
+    TT_X(mmioInstallIOProcW), TT_X(mmioInstallIOProc16), TT_X(mmioSendMessage), TT_X(mmioRenameA), TT_X(mmioRenameW), TT_X(PlaySoundA), { "PlaySound", (void *)tt_PlaySoundA },
     TT_X(sndPlaySoundW), TT_X(sndPlaySoundA))
 /* GetClassLongPtrA is user32.cpp's */
 TT_EXPORTS("user32", classlong, TT_X(GetClassLongA))

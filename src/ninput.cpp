@@ -1508,7 +1508,15 @@ static WINAPI HRESULT tt_ResetInteractionContext(HANDLE interactionContext)
     return S_OK_;
 }
 
+static WINAPI LRESULT tt_DefaultInputHandler(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (!hwnd) return 0;
+    auto def_proc = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    return def_proc ? def_proc(hwnd, msg, wParam, lParam) : 0;
+}
+
 TT_EXPORTS("ninput", ninput,
+    TT_X(DefaultInputHandler),
     TT_X(CreateInteractionContext),
     TT_X(DestroyInteractionContext),
     TT_X(SetInteractionConfigurationInteractionContext),

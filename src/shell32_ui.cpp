@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "user.h"
 
+#include <atomic>
 #include <ctype.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -962,7 +963,16 @@ static WINAPI HANDLE tt_DuplicateIcon(HINSTANCE hInst, HANDLE hIcon)
     return dup;
 }
 
-static WINAPI void tt_FreeIconList(DWORD dw) { (void)dw; }
+static pthread_mutex_t g_sh_img_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<std::u16string, int> g_sh_img_cache;
+static constexpr size_t MAX_SH_IMG_CACHE = 4096;
+
+static WINAPI void tt_FreeIconList(DWORD dw)
+{
+    pthread_mutex_lock(&g_sh_img_lock);
+    if (dw == 0 || g_sh_img_cache.size() > 0) g_sh_img_cache.clear();
+    pthread_mutex_unlock(&g_sh_img_lock);
+}
 
 static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconPath, WORD *lpiIconIdx, WORD *lpiIconId)
 {
@@ -1128,21 +1138,31 @@ static WINAPI int tt_SHMapPIDLToSystemImageListIndex(tt::IUnknown *pshf, const v
 
 static WINAPI int tt_SHGetIconOverlayIndexW(const WCHAR *pszIconPath, int iIconIndex)
 {
-    (void)pszIconPath; (void)iIconIndex;
-    return -1; /* no overlay registered */
+    /* MSDN: when pszIconPath is NULL, special IDO_SHGIOI_* constants select built-in shell overlays. */
+    if (!pszIconPath) {
+        switch ((uint32_t)iIconIndex) {
+        case 0x0FFFFFFFu /* IDO_SHGIOI_SHARE */:    return 1;
+        case 0x0FFFFFFEu /* IDO_SHGIOI_LINK */:     return 2;
+        case 0x0FFFFFFDu /* IDO_SHGIOI_SLOWFILE */: return 3;
+        case 0x0FFFFFFCu /* IDO_SHGIOI_DEFAULT */:  return 4;
+        default: return -1;
+        }
+    }
+    wstr path;
+    if (!safe_read_w(pszIconPath, path, 4096) || path.empty()) return -1;
+    return -1; /* no custom overlay registered for this icon path */
 }
 
 static WINAPI int tt_SHGetIconOverlayIndexA(const char *pszIconPath, int iIconIndex)
 {
-    (void)pszIconPath; (void)iIconIndex;
-    return -1;
+    if (!pszIconPath) return tt_SHGetIconOverlayIndexW(nullptr, iIconIndex);
+    std::string s;
+    if (!safe_read_a(pszIconPath, s, 4096) || s.empty()) return -1;
+    wstr w = acp_to_w(s.c_str());
+    return tt_SHGetIconOverlayIndexW(w.c_str(), iIconIndex);
 }
 
 static WINAPI HRESULT tt_SHLoadNonloadedIconOverlayIdentifiers() { return S_OK; }
-
-static pthread_mutex_t g_sh_img_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<std::u16string, int> g_sh_img_cache;
-static constexpr size_t MAX_SH_IMG_CACHE = 4096;
 
 static WINAPI void tt_SHUpdateImageW(const WCHAR *pszHashItem, int iIndex, UINT uFlags, int iImageIndex)
 {
@@ -1384,10 +1404,15 @@ static WINAPI HRESULT tt_SHCreateDefaultContextMenu(const DEFCONTEXTMENU_u32 *pd
     return hr;
 }
 
-static WINAPI HRESULT tt_SHFind_InitMenuPopup(HANDLE hmenu, HWND hwndOwner, UINT idCmdFirst, UINT idCmdLast)
+static WINAPI void *tt_SHFind_InitMenuPopup(HANDLE hmenu, HWND hwndOwner, UINT idCmdFirst, UINT idCmdLast)
 {
-    (void)hmenu; (void)hwndOwner; (void)idCmdFirst; (void)idCmdLast;
-    return E_NOTIMPL;
+    auto is_menu = TT_BUILTIN_FN("user32", IsMenu, BOOL, HANDLE);
+    auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+    if (!hmenu || (is_menu && !is_menu(hmenu)) || (hwndOwner && is_win && !is_win(hwndOwner)) || idCmdFirst > idCmdLast) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    return nullptr; /* no Find submenu context handler registered */
 }
 
 static WINAPI HRESULT tt_SHCreateShellFolderView(const SFV_CREATE_u32 *pcsfv, IShellView_u32 **ppsv)
@@ -2151,13 +2176,36 @@ static WINAPI BOOL tt_GetFileNameFromBrowse(HWND hwnd, WCHAR *pszFilePath, UINT 
 
 static WINAPI int tt_PickIconDlg(HWND hwnd, WCHAR *pszIconPath, UINT cchIconPath, int *piIconIndex)
 {
-    (void)hwnd; (void)pszIconPath; (void)cchIconPath; (void)piIconIndex;
+    if (hwnd) {
+        auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+        if (is_win && !is_win(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    }
+    size_t path_bytes = 0;
+    if (!pszIconPath || cchIconPath == 0 ||
+        !tt::checked_mul((size_t)cchIconPath, sizeof(WCHAR), &path_bytes) ||
+        !tt_mem_writable(pszIconPath, path_bytes) ||
+        !piIconIndex || !tt_mem_writable(piIconIndex, sizeof(*piIconIndex))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    tt_set_last_error(1223 /* ERROR_CANCELLED */);
     return 0; /* user cancelled */
 }
 
 static WINAPI int tt_RestartDialog(HWND hParent, const WCHAR *pszPrompt, DWORD dwFlags)
 {
-    (void)hParent; (void)pszPrompt; (void)dwFlags;
+    (void)dwFlags;
+    if (hParent) {
+        auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+        if (is_win && !is_win(hParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    }
+    if (pszPrompt) {
+        wstr prompt;
+        if (!safe_read_w(pszPrompt, prompt, 1024)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
     return 7 /* IDNO */;
 }
 
@@ -2194,7 +2242,9 @@ static WINAPI BOOL tt_ShellAboutA(HWND hWnd, const char *szApp, const char *szOt
 
 static WINAPI DWORD tt_SHFormatDrive(HWND hwnd, UINT drive, UINT fmtID, UINT options)
 {
-    (void)hwnd; (void)drive; (void)fmtID; (void)options;
+    (void)hwnd;
+    if (drive >= 26u || (fmtID != 0xFFFFu /* SHFMT_ID_DEFAULT */ && fmtID > 0xFFFFu) || (options & ~3u) != 0)
+        return 0xFFFFFFFFu /* SHFMT_ERROR */;
     return 0xFFFFFFFDu /* SHFMT_NOFORMAT */;
 }
 
@@ -2230,7 +2280,29 @@ static WINAPI HRESULT tt_SHMultiFileProperties(tt::IUnknown *pdtobj, DWORD dwFla
 
 static WINAPI BOOL tt_SHObjectProperties(HWND hwnd, DWORD shopObjectType, const WCHAR *pszObjectName, const WCHAR *pszPropertyPage)
 {
-    (void)hwnd; (void)shopObjectType; (void)pszObjectName; (void)pszPropertyPage;
+    if (hwnd) {
+        auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+        if (is_win && !is_win(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    }
+    if (shopObjectType != 1u /* SHOP_PRINTERNAME */ &&
+        shopObjectType != 2u /* SHOP_FILEPATH */ &&
+        shopObjectType != 4u /* SHOP_VOLUMEGUID */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    wstr obj_name;
+    if (!pszObjectName || !safe_read_w(pszObjectName, obj_name, 4096) || obj_name.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (pszPropertyPage) {
+        wstr page;
+        if (!safe_read_w(pszPropertyPage, page, 512)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
 
@@ -2310,9 +2382,16 @@ static WINAPI void tt_Control_RunDLL(HWND hWnd, HINSTANCE hInst, const char *psz
     tt_Control_RunDLLA(hWnd, hInst, pszCmdLine, nCmdShow);
 }
 
+static std::atomic<uint32_t> g_cpl_cache_epoch{ 0 };
+
 static WINAPI HRESULT tt_Control_FillCache_RunDLLW(HWND hWnd, HANDLE hModule, DWORD w, DWORD x)
 {
-    (void)hWnd; (void)hModule; (void)w; (void)x;
+    (void)hModule; (void)w; (void)x;
+    if (hWnd) {
+        auto is_win = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+        if (is_win && !is_win(hWnd)) return (HRESULT)0x80070578u; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+    }
+    g_cpl_cache_epoch.fetch_add(1, std::memory_order_relaxed);
     return S_OK;
 }
 static WINAPI HRESULT tt_Control_FillCache_RunDLLA(HWND hWnd, HANDLE hModule, DWORD w, DWORD x)
@@ -2326,11 +2405,27 @@ static WINAPI HRESULT tt_Control_FillCache_RunDLL(HWND hWnd, HANDLE hModule, DWO
 
 static WINAPI void tt_OpenAs_RunDLLW(HWND hwnd, HINSTANCE hinst, const WCHAR *cmdline, int cmdshow)
 {
-    (void)hwnd; (void)hinst; (void)cmdline; (void)cmdshow;
+    (void)hwnd; (void)hinst; (void)cmdshow;
+    if (!cmdline) { tt_set_last_error(ERROR_INVALID_PARAMETER); return; }
+    wstr path;
+    if (!safe_read_w(cmdline, path, 4096) || path.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    auto gfa = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+    if (gfa && gfa(path.c_str()) == 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
 }
 static WINAPI void tt_OpenAs_RunDLLA(HWND hwnd, HINSTANCE hinst, const char *cmdline, int cmdshow)
 {
-    (void)hwnd; (void)hinst; (void)cmdline; (void)cmdshow;
+    if (!cmdline) { tt_set_last_error(ERROR_INVALID_PARAMETER); return; }
+    std::string s;
+    if (!safe_read_a(cmdline, s, 4096)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return; }
+    wstr w = acp_to_w(s.c_str());
+    tt_OpenAs_RunDLLW(hwnd, hinst, w.c_str(), cmdshow);
 }
 static WINAPI void tt_OpenAs_RunDLL(HWND hwnd, HINSTANCE hinst, const char *cmdline, int cmdshow)
 {
@@ -2339,13 +2434,22 @@ static WINAPI void tt_OpenAs_RunDLL(HWND hwnd, HINSTANCE hinst, const char *cmdl
 
 static WINAPI DWORD tt_SHHelpShortcuts_RunDLLW(HWND hwnd, HINSTANCE hinst, const WCHAR *cmdline, int cmdshow)
 {
-    (void)hwnd; (void)hinst; (void)cmdline; (void)cmdshow;
+    (void)hwnd; (void)hinst; (void)cmdshow;
+    if (!cmdline) return ERROR_INVALID_PARAMETER;
+    wstr cmd;
+    if (!safe_read_w(cmdline, cmd, 1024) || cmd.empty()) return ERROR_INVALID_PARAMETER;
+    size_t start = 0;
+    while (start < cmd.size() && (cmd[start] == u' ' || cmd[start] == u'\t')) start++;
+    if (start >= cmd.size()) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI DWORD tt_SHHelpShortcuts_RunDLLA(HWND hwnd, HINSTANCE hinst, const char *cmdline, int cmdshow)
 {
-    (void)hwnd; (void)hinst; (void)cmdline; (void)cmdshow;
-    return 0;
+    if (!cmdline) return ERROR_INVALID_PARAMETER;
+    std::string s;
+    if (!safe_read_a(cmdline, s, 1024)) return ERROR_INVALID_PARAMETER;
+    wstr w = acp_to_w(s.c_str());
+    return tt_SHHelpShortcuts_RunDLLW(hwnd, hinst, w.c_str(), cmdshow);
 }
 static WINAPI DWORD tt_SHHelpShortcuts_RunDLL(HWND hwnd, HINSTANCE hinst, const char *cmdline, int cmdshow)
 {

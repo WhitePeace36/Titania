@@ -143,6 +143,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* Topic 484: P2-1 launcher UI COM satellites (all isolated) */
     { "uianimation", "uianimation" }, { "directmanipulation", "directmanipulation" }, { "msimtf", "msimtf" },
     { "browseui", "browseui" }, { "explorerframe", "explorerframe" }, { "thumbcache", "thumbcache" },
+    /* Topic 491: P2-1 TSF proxy and touch keyboard satellites (isolated) */
+    { "msctfp", "msctfp" }, { "tiptsf", "tiptsf" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

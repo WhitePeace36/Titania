@@ -1289,15 +1289,47 @@ struct MIDIOPENDESC_ {
 };
 #pragma pack(pop)
 
+struct MidimapStream {
+    HANDLE    hmo;
+    HANDLE    hmidi_client;
+    DWORD_PTR client_cb;
+    DWORD_PTR client_inst;
+    DWORD     cb_flags;
+};
+
 static std::mutex g_midimap_mtx;
-static std::map<DWORD_PTR, HANDLE> g_midimap_handles;
+static std::map<DWORD_PTR, MidimapStream> g_midimap_handles;
 static std::atomic<uint32_t> g_midimap_next_id{ 0x2000 };
 
 static HANDLE midimap_lookup(DWORD_PTR id)
 {
     std::lock_guard<std::mutex> l(g_midimap_mtx);
     auto it = g_midimap_handles.find(id);
-    return it == g_midimap_handles.end() ? nullptr : it->second;
+    return it == g_midimap_handles.end() ? nullptr : it->second.hmo;
+}
+
+static void WINAPI tt_midimap_modmCallback(HANDLE hmo, UINT wMsg, DWORD_PTR dwInstance,
+                                           DWORD_PTR dwParam1, DWORD_PTR dwParam2)
+{
+    /* Only accept MIDI output callback messages: MOM_OPEN..MOM_POSITIONCB (0x3C7..0x3CA). */
+    if (wMsg < 0x3C7u || wMsg > 0x3CAu || dwInstance == 0) return;
+    MidimapStream st = {};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> l(g_midimap_mtx);
+        auto it = g_midimap_handles.find(dwInstance);
+        if (it != g_midimap_handles.end() && (!hmo || it->second.hmo == hmo)) {
+            st = it->second;
+            found = true;
+        }
+    }
+    if (!found || !st.client_cb) return;
+    DWORD cb_type = st.cb_flags & 0x00070000u; /* CALLBACK_TYPEMASK */
+    if (cb_type == 0) return;
+    auto drv_cb = wmm_fn<BOOL (WINAPI *)(DWORD_PTR, DWORD, HANDLE, DWORD, DWORD_PTR, DWORD_PTR, DWORD_PTR)>("DriverCallback");
+    if (drv_cb)
+        drv_cb(st.client_cb, cb_type, st.hmidi_client ? st.hmidi_client : st.hmo,
+               wMsg, st.client_inst, dwParam1, dwParam2);
 }
 
 static LRESULT WINAPI tt_midimap_DriverProc(DWORD_PTR dwDevID, HANDLE hDriv, UINT wMsg, LPARAM dwParam1, LPARAM dwParam2)
@@ -1360,7 +1392,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
         DWORD_PTR id = (DWORD_PTR)g_midimap_next_id.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> l(g_midimap_mtx);
-            g_midimap_handles[id] = hmo;
+            g_midimap_handles[id] = MidimapStream{ hmo, desc.hMidi, desc.dwCallback, desc.dwInstance, (DWORD)dwParam2 };
         }
         memcpy((void *)dwUser, &id, sizeof(id));
         return MMSYSERR_NOERROR_;
@@ -1371,7 +1403,7 @@ static DWORD WINAPI tt_midimap_modMessage(UINT wDevID, UINT wMsg, DWORD_PTR dwUs
             std::lock_guard<std::mutex> l(g_midimap_mtx);
             auto it = g_midimap_handles.find(dwUser);
             if (it == g_midimap_handles.end()) return MMSYSERR_INVALHANDLE_;
-            hmo = it->second;
+            hmo = it->second.hmo;
             g_midimap_handles.erase(it);
         }
         auto close_fn = wmm_fn<MMRESULT_ (WINAPI *)(HANDLE)>("midiOutClose");
@@ -2298,8 +2330,8 @@ TT_EXPORTS("dmusic32", dmusic32,
 
 TT_EXPORTS("midimap", midimap,
     { "DriverProc", (void *)tt_midimap_DriverProc },
-    { "modMessage", (void *)tt_midimap_modMessage }
-)
+    { "modMessage", (void *)tt_midimap_modMessage },
+    { "modmCallback", (void *)tt_midimap_modmCallback })
 
 TT_EXPORTS("msacm32.drv", msacm32_drv,
     { "DriverProc", (void *)tt_wavemap_DriverProc },

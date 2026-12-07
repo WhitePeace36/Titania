@@ -2365,17 +2365,32 @@ static WINAPI DWORD tt_CM_Import_PowerScheme(const WCHAR *path, GUID_ **dst, voi
     *dst = nullptr;
     return ERROR_CALL_NOT_IMPLEMENTED;
 }
-static WINAPI DWORD tt_CM_RestoreAll_DefaultPowerSchemes(void *ctx) { (void)ctx; return ERROR_SUCCESS; }
+static std::mutex g_cm_power_lock;
+static GUID_ g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
+
+static WINAPI DWORD tt_CM_RestoreAll_DefaultPowerSchemes(void *ctx)
+{
+    if (ctx != nullptr) return ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lk(g_cm_power_lock);
+    g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
+    return ERROR_SUCCESS;
+}
 static WINAPI DWORD tt_CM_Restore_DefaultPowerScheme(const GUID_ *scheme, void *ctx)
 {
     (void)ctx;
     if (!scheme || !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lk(g_cm_power_lock);
+    g_cm_active_power_scheme = *scheme;
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_CM_Set_ActiveScheme(const GUID_ *scheme, void *ctx)
 {
     (void)ctx;
     if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
+    if (scheme) {
+        std::lock_guard<std::mutex> lk(g_cm_power_lock);
+        g_cm_active_power_scheme = *scheme;
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI DWORD tt_CM_Write_UserPowerKey(const GUID_ *scheme, const GUID_ *subgroup, const GUID_ *setting,
@@ -2407,7 +2422,15 @@ static WINAPI CONFIGRET tt_CMP_GetServerSideDeviceInstallFlags(ULONG *flags_out,
     *flags_out = 0;
     return CR_SUCCESS;
 }
-static WINAPI CONFIGRET tt_CMP_Init_Detection(ULONG private_id) { (void)private_id; return CR_SUCCESS; }
+static std::atomic<uint32_t> g_cmp_detection_id{ 0 };
+static std::atomic<uint32_t> g_cmp_logon_pid{ 0 };
+
+static WINAPI CONFIGRET tt_CMP_Init_Detection(ULONG private_id)
+{
+    if (private_id == 0) return CR_INVALID_DATA;
+    g_cmp_detection_id.store(private_id, std::memory_order_relaxed);
+    return CR_SUCCESS;
+}
 static WINAPI CONFIGRET tt_CMP_RegisterServiceNotification(HANDLE svc, void *filter, DWORD flags, HANDLE *out_notify)
 {
     (void)svc; (void)flags;
@@ -2423,7 +2446,13 @@ static WINAPI CONFIGRET tt_CMP_Register_Notification(void *filter, void *ctx, vo
     auto pReg = lookup_fn<reg_t>("cfgmgr32", "CM_Register_Notification");
     return pReg ? pReg(filter, ctx, cb, out_notify) : CR_CALL_NOT_IMPLEMENTED_;
 }
-static WINAPI CONFIGRET tt_CMP_Report_LogOn(ULONG private_id, DWORD pid) { (void)private_id; (void)pid; return CR_SUCCESS; }
+static WINAPI CONFIGRET tt_CMP_Report_LogOn(ULONG private_id, DWORD pid)
+{
+    if (private_id == 0 || pid == 0) return CR_INVALID_DATA;
+    g_cmp_detection_id.store(private_id, std::memory_order_relaxed);
+    g_cmp_logon_pid.store(pid, std::memory_order_relaxed);
+    return CR_SUCCESS;
+}
 static WINAPI CONFIGRET tt_CMP_WaitServicesAvailable(HMACHINE hMachine) { CM_LOCAL_ONLY(hMachine); return CR_SUCCESS; }
 static WINAPI CONFIGRET tt_CMP_WaitServices(HMACHINE hMachine) { CM_LOCAL_ONLY(hMachine); return CR_SUCCESS; }
 

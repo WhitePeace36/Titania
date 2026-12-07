@@ -281,15 +281,49 @@ static WINAPI LONG tt_DwmRenderGesture(int gt, UINT cContacts, const DWORD *pdwP
     return DWM_S_OK;
 }
 
+struct dwm_tether_entry {
+    POINT pt;
+    int   state;
+};
+std::unordered_map<DWORD, dwm_tether_entry> g_dwm_tethers;
+std::unordered_map<HWND, void *> g_dwm_swapchains;
+std::unordered_map<HWND, uint64_t> g_dwm_surface_updates;
+std::unordered_set<void *> g_dwm_sds;
+DWORD g_dwm_last_flick_action = 0;
+
+bool dwm_is_window(HWND h)
+{
+    if (!h) return false;
+    typedef BOOL (WINAPI *iw_t)(HWND);
+    auto fn = (iw_t)tt_builtin_lookup("user32", "IsWindow");
+    return fn ? fn(h) != FALSE : true;
+}
+
 static WINAPI LONG tt_DwmTetherContact(DWORD dwPointerID, BOOL fEnable, POINT ptTether)
 {
-    (void)dwPointerID; (void)fEnable; (void)ptTether;
+    if (dwPointerID == 0) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    if (fEnable) {
+        if (g_dwm_tethers.size() >= 64 && !g_dwm_tethers.count(dwPointerID))
+            g_dwm_tethers.erase(g_dwm_tethers.begin());
+        g_dwm_tethers[dwPointerID] = { ptTether, 0 };
+    } else {
+        g_dwm_tethers.erase(dwPointerID);
+    }
     return DWM_S_OK;
 }
 
 static WINAPI LONG tt_DwmTetherTextContact(DWORD dwPointerID, BOOL fEnable, POINT ptTether, int state)
 {
-    (void)dwPointerID; (void)fEnable; (void)ptTether; (void)state;
+    if (dwPointerID == 0) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    if (fEnable) {
+        if (g_dwm_tethers.size() >= 64 && !g_dwm_tethers.count(dwPointerID))
+            g_dwm_tethers.erase(g_dwm_tethers.begin());
+        g_dwm_tethers[dwPointerID] = { ptTether, state };
+    } else {
+        g_dwm_tethers.erase(dwPointerID);
+    }
     return DWM_S_OK;
 }
 
@@ -340,24 +374,67 @@ static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterL
     if (pUpdateId && tt_mem_writable(pUpdateId, sizeof(ULONGLONG))) *pUpdateId = 0;
     return (LONG)E_NOTIMPL;
 }
-static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updateId, DWORD a3, void *a4, void *a5)
-{ (void)hwnd; (void)updateId; (void)a3; (void)a4; (void)a5; return (LONG)E_NOTIMPL; }
-static WINAPI LONG tt_DwmpDxBindSwapChain(HWND hwnd, void *swapChain, void *a3)
-{ (void)hwnd; (void)swapChain; (void)a3; return (LONG)E_NOTIMPL; }
+static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updateId, DWORD flags, void *pDirtyRect, void *pReserved)
+{
+    (void)flags; (void)pReserved;
+    if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
+    if (pDirtyRect && !tt_mem_readable(pDirtyRect, sizeof(RECT))) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    if (g_dwm_surface_updates.size() >= 256 && !g_dwm_surface_updates.count(hwnd))
+        g_dwm_surface_updates.erase(g_dwm_surface_updates.begin());
+    g_dwm_surface_updates[hwnd] = updateId;
+    return DWM_S_OK;
+}
+static WINAPI LONG tt_DwmpDxBindSwapChain(HWND hwnd, void *swapChain, void *pUnk)
+{
+    (void)pUnk;
+    if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
+    if (!swapChain || !tt_mem_readable(swapChain, sizeof(void *))) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    if (g_dwm_swapchains.size() >= 256 && !g_dwm_swapchains.count(hwnd))
+        g_dwm_swapchains.erase(g_dwm_swapchains.begin());
+    g_dwm_swapchains[hwnd] = swapChain;
+    return DWM_S_OK;
+}
 static WINAPI LONG tt_DwmpDxUnbindSwapChain(HWND hwnd, void *swapChain)
-{ (void)hwnd; (void)swapChain; return (LONG)E_NOTIMPL; }
+{
+    if (!hwnd) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    auto it = g_dwm_swapchains.find(hwnd);
+    if (it != g_dwm_swapchains.end() && (!swapChain || it->second == swapChain))
+        g_dwm_swapchains.erase(it);
+    return DWM_S_OK;
+}
 static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9)
 { (void)hwnd; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return (LONG)E_NOTIMPL; }
-static WINAPI LONG tt_DwmpRenderFlick(DWORD a1, DWORD a2, DWORD a3)
-{ (void)a1; (void)a2; (void)a3; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpRenderFlick(DWORD dwFlickAction, DWORD dwFlags, DWORD dwPtPacked)
+{
+    (void)dwFlags; (void)dwPtPacked;
+    if (dwFlickAction > 32u) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    g_dwm_last_flick_action = dwFlickAction;
+    return DWM_S_OK;
+}
 static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
 {
     (void)a1;
-    if (ppSD && tt_mem_writable(ppSD, sizeof(*ppSD))) *ppSD = nullptr;
+    if (!ppSD || !tt_mem_writable(ppSD, sizeof(*ppSD))) return DWM_E_INVALIDARG;
+    *ppSD = nullptr;
     return (LONG)E_NOTIMPL;
 }
 static WINAPI LONG tt_DwmpFreeSecurityDescriptor(void *pSD)
-{ (void)pSD; return DWM_S_OK; }
+{
+    if (!pSD) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    auto it = g_dwm_sds.find(pSD);
+    if (it != g_dwm_sds.end()) {
+        g_dwm_sds.erase(it);
+        tt_heap_free(pSD);
+        return DWM_S_OK;
+    }
+    if (!tt_mem_readable(pSD, sizeof(DWORD))) return DWM_E_INVALIDARG;
+    return DWM_S_OK;
+}
 
 /* Undocumented -noname ordinal Dwmp* exports (mapped in src/ordinals.inc) */
 static WINAPI LONG tt_DwmpRestartComposition(void) { return DWM_S_OK; }

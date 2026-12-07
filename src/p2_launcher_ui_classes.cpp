@@ -50,6 +50,7 @@
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <unordered_set>
 #include <vector>
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
@@ -8197,8 +8198,14 @@ static WINAPI BOOL tt_MsimtfIsGuidMapEnable(HIMC_, BOOL *pfEnable)
     return TRUE;
 }
 
-static WINAPI BOOL tt_MsimtfIsWindowFiltered(HWND)
+static WINAPI BOOL tt_MsimtfIsWindowFiltered(HWND hwnd)
 {
+    if (!hwnd) return FALSE;
+    auto is_win = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+    if (is_win && !is_win(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
     return FALSE;
 }
 
@@ -8219,6 +8226,133 @@ static WINAPI HRESULT tt_explorerframe_DllGetClassObject(const GUID *rclsid, con
         &CLSID_NamespaceTreeControl_,
     };
     return dll_get_class_object_filtered(rclsid, riid, ppv, kAllowed, sizeof(kAllowed) / sizeof(kAllowed[0]));
+}
+
+static WINAPI HRESULT tt_EXPLORERFRAME_110(HWND hwnd, void *pUnk, DWORD flags)
+{
+    (void)flags;
+    if (pUnk && !tt_mem_readable(pUnk, sizeof(void *))) return E_POINTER;
+    if (!hwnd) return E_INVALIDARG;
+    return S_FALSE;
+}
+
+static WINAPI HRESULT tt_EXPLORERFRAME_111(void *pSite, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pSite || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOINTERFACE;
+}
+
+static WINAPI HRESULT tt_EXPLORERFRAME_134(HWND hwnd, DWORD dwFlags, void *pOut)
+{
+    (void)dwFlags;
+    if (pOut) {
+        if (!tt_mem_writable(pOut, sizeof(DWORD))) return E_POINTER;
+        DWORD zero = 0;
+        memcpy(pOut, &zero, sizeof(zero));
+    }
+    if (!hwnd) return E_INVALIDARG;
+    return S_FALSE;
+}
+
+/* ---- msctfp.dll (Text Services Framework Proxy/Stub DLL) ---- */
+static const void *g_msctfp_proxy_list[] = { nullptr };
+static const GUID g_msctfp_clsid_null = {};
+
+static WINAPI void tt_msctfp_GetProxyDllInfo(const void ***ppProxyFileInfo, const GUID **ppClsid)
+{
+    if (ppProxyFileInfo && tt_mem_writable(ppProxyFileInfo, sizeof(*ppProxyFileInfo)))
+        *ppProxyFileInfo = g_msctfp_proxy_list;
+    if (ppClsid && tt_mem_writable(ppClsid, sizeof(*ppClsid)))
+        *ppClsid = &g_msctfp_clsid_null;
+}
+
+static WINAPI HRESULT tt_msctfp_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+/* ---- tiptsf.dll (Tablet PC Input Panel / Touch Keyboard TSF) ---- */
+static pthread_mutex_t g_tiptsf_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<HWND> g_tiptsf_hooks;
+static uint32_t g_tiptsf_caret_tracking = 0;
+static HWND g_tiptsf_last_caret_hwnd = nullptr;
+
+static WINAPI HRESULT tt_tiptsf_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI HRESULT tt_AdviseHook(HWND hwnd, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!hwnd) return E_INVALIDARG;
+    auto is_win = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+    if (is_win && !is_win(hwnd)) return E_INVALIDARG;
+    pthread_mutex_lock(&g_tiptsf_lock);
+    if (g_tiptsf_hooks.size() < 256) g_tiptsf_hooks.insert(hwnd);
+    pthread_mutex_unlock(&g_tiptsf_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_UnadviseHook(HWND hwnd)
+{
+    if (!hwnd) return E_INVALIDARG;
+    pthread_mutex_lock(&g_tiptsf_lock);
+    g_tiptsf_hooks.erase(hwnd);
+    pthread_mutex_unlock(&g_tiptsf_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_StartCaretTracking(void)
+{
+    pthread_mutex_lock(&g_tiptsf_lock);
+    g_tiptsf_caret_tracking++;
+    pthread_mutex_unlock(&g_tiptsf_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_EndCaretTracking(void)
+{
+    pthread_mutex_lock(&g_tiptsf_lock);
+    if (g_tiptsf_caret_tracking > 0) g_tiptsf_caret_tracking--;
+    pthread_mutex_unlock(&g_tiptsf_lock);
+    return S_OK;
+}
+
+static WINAPI void tt_ProcessCaretEvents(HANDLE hWinEventHook, DWORD event, HWND hwnd,
+                                         LONG idObject, LONG idChild, DWORD idEventThread, DWORD dwmsEventTime)
+{
+    (void)hWinEventHook; (void)idObject; (void)idChild; (void)idEventThread; (void)dwmsEventTime;
+    if (!hwnd || event == 0) return;
+    pthread_mutex_lock(&g_tiptsf_lock);
+    if (g_tiptsf_caret_tracking > 0) g_tiptsf_last_caret_hwnd = hwnd;
+    pthread_mutex_unlock(&g_tiptsf_lock);
+}
+
+static WINAPI HRESULT tt_ProcessCiceroCaretEvent(HWND hwnd, DWORD dwEvent, LONG idObject, LONG idChild)
+{
+    (void)idObject; (void)idChild;
+    if (!hwnd || dwEvent == 0) return E_INVALIDARG;
+    pthread_mutex_lock(&g_tiptsf_lock);
+    if (g_tiptsf_caret_tracking > 0) g_tiptsf_last_caret_hwnd = hwnd;
+    pthread_mutex_unlock(&g_tiptsf_lock);
+    return S_OK;
+}
+
+static WINAPI LRESULT tt_RestrictedModeMsgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto def_proc = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    return def_proc ? def_proc(hwnd, msg, wp, lp) : 0;
 }
 
 static WINAPI HRESULT tt_thumbcache_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
@@ -8265,7 +8399,30 @@ TT_EXPORTS("explorerframe", explorerframe,
     { "DllGetClassObject",   (void *)tt_explorerframe_DllGetClassObject },
     { "DllGetVersion",       (void *)tt_p2ui_DllGetVersion },
     { "DllRegisterServer",   (void *)tt_p2ui_DllRegisterServer },
-    { "DllUnregisterServer", (void *)tt_p2ui_DllUnregisterServer })
+    { "DllUnregisterServer", (void *)tt_p2ui_DllUnregisterServer },
+    TT_X(EXPLORERFRAME_110),
+    TT_X(EXPLORERFRAME_111),
+    TT_X(EXPLORERFRAME_134))
+
+TT_EXPORTS("msctfp", msctfp,
+    { "DllCanUnloadNow",     (void *)tt_p2ui_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_msctfp_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_p2ui_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_p2ui_DllUnregisterServer },
+    { "GetProxyDllInfo",     (void *)tt_msctfp_GetProxyDllInfo })
+
+TT_EXPORTS("tiptsf", tiptsf,
+    { "DllCanUnloadNow",          (void *)tt_p2ui_DllCanUnloadNow },
+    { "DllGetClassObject",        (void *)tt_tiptsf_DllGetClassObject },
+    { "DllRegisterServer",        (void *)tt_p2ui_DllRegisterServer },
+    { "DllUnregisterServer",      (void *)tt_p2ui_DllUnregisterServer },
+    TT_X(AdviseHook),
+    TT_X(EndCaretTracking),
+    TT_X(ProcessCaretEvents),
+    TT_X(ProcessCiceroCaretEvent),
+    TT_X(RestrictedModeMsgWndProc),
+    TT_X(StartCaretTracking),
+    TT_X(UnadviseHook))
 
 TT_EXPORTS("thumbcache", thumbcache,
     { "DllCanUnloadNow",     (void *)tt_p2ui_DllCanUnloadNow },

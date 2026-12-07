@@ -4023,5 +4023,4 @@ TT_EXPORTS("msctf", msctf,
     TT_X(TF_IsCtfmonRunning),
     TT_X(TF_IsInMarshaling),
     TT_X(TF_MlngInfoCount),
-    TT_X(TF_RunInputCPL)
-)
+    TT_X(TF_RunInputCPL))

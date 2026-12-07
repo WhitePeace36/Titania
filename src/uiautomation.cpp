@@ -942,6 +942,8 @@ class UiaNode;
 std::unordered_set<UiaNode *> g_live_nodes;
 std::unordered_set<IUIAutomationElement_ *> g_live_elements;
 uint64_t g_next_node_id = 1;
+size_t g_uia_leak_baseline = 0;
+void *g_uia_error_log_callback = nullptr;
 
 struct UiaEventSub {
     LONG refs = 1;
@@ -4836,11 +4838,39 @@ static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *r
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 
+static WINAPI void tt_IgnoreLeaksInCurrentlyTrackedMemory(void)
+{
+    pthread_mutex_lock(&g_uia_lock);
+    g_uia_leak_baseline = g_live_nodes.size() + g_live_elements.size() + g_events.size();
+    pthread_mutex_unlock(&g_uia_lock);
+}
+
+static WINAPI BOOL tt_PostTestCheckForLeaks(void)
+{
+    pthread_mutex_lock(&g_uia_lock);
+    size_t cur = g_live_nodes.size() + g_live_elements.size() + g_events.size();
+    bool clean = (cur <= g_uia_leak_baseline);
+    pthread_mutex_unlock(&g_uia_lock);
+    return clean ? TRUE : FALSE;
+}
+
+static WINAPI HRESULT tt_UpdateErrorLoggingCallback(void *pfnCallback)
+{
+    if (pfnCallback && !tt_mem_readable(pfnCallback, 1)) return E_INVALIDARG;
+    pthread_mutex_lock(&g_uia_lock);
+    g_uia_error_log_callback = pfnCallback;
+    pthread_mutex_unlock(&g_uia_lock);
+    return S_OK;
+}
+
 TT_EXPORTS("uiautomationcore", uia,
     { "DllCanUnloadNow", (void *)tt_uia_DllCanUnloadNow },
     { "DllGetClassObject", (void *)tt_uia_DllGetClassObject },
     { "DllRegisterServer", (void *)tt_uia_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_uia_DllUnregisterServer },
+    TT_X(IgnoreLeaksInCurrentlyTrackedMemory),
+    TT_X(PostTestCheckForLeaks),
+    TT_X(UpdateErrorLoggingCallback),
     TT_X(DockPattern_SetDockPosition),
     TT_X(ExpandCollapsePattern_Collapse),
     TT_X(ExpandCollapsePattern_Expand),

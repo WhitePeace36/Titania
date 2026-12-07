@@ -392,3 +392,4 @@ src/p2_launcher_ui_classes.cpp ^(p2_1_launcher_ui_classes_484|p2_ui_435|comrt|ex
 tests/p2_1_launcher_ui_classes_484.c ^p2_1_launcher_ui_classes_484\b
 src/p2_web_mshtml_classes.cpp ^(p2_2_web_mshtml_487|p2_web_436|urlmon|export_parity|builtin)\b
 tests/p2_2_web_mshtml_487.c ^p2_2_web_mshtml_487\b
+tests/p1_game_core_stub_burn_491.c ^p1_game_core_stub_burn_491\b

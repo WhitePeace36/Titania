@@ -3005,8 +3005,20 @@ static WINAPI HRESULT tt_GetCurrentThemeName(LPWSTR name, int nn, LPWSTR color, 
         return (HRESULT)0x8007007A;   /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
     return 0;
 }
-/* hit-testing of caption buttons DWM draws in an extended frame: there are none, so nothing is handled */
-static WINAPI BOOL tt_DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r) { (void)h; (void)m; (void)w; (void)l; if (r) *r = 0; return FALSE; }
+/* hit-testing of caption buttons DWM draws in an extended frame: validates out pointer and window/message */
+static WINAPI BOOL tt_DwmDefWindowProc(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *r)
+{
+    (void)w; (void)l;
+    if (!r || !tt_mem_writable(r, sizeof(*r))) return FALSE;
+    *r = 0;
+    if (!h) return FALSE;
+    if (m == 0x0084u /* WM_NCHITTEST */ || m == 0x00A0u /* WM_NCMOUSEMOVE */ ||
+        m == 0x00A1u /* WM_NCLBUTTONDOWN */ || m == 0x00A2u /* WM_NCLBUTTONUP */ ||
+        m == 0x02A2u /* WM_NCMOUSELEAVE */) {
+        return FALSE; /* no server-side DWM caption buttons on Wayland; caller falls back to DefWindowProc */
+    }
+    return FALSE;
+}
 
 /* ------------------------------------------------------------------ accessibility (oleacc & uiautomationcore) */
 

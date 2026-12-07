@@ -1602,20 +1602,60 @@ static WINAPI BOOL tt_ImmIMPSetIMEA(HWND hWnd, void *lpIme)
 }
 static WINAPI BOOL tt_ImmIMPSetIMEW(HWND hWnd, void *lpIme) { return tt_ImmIMPSetIMEA(hWnd, lpIme); }
 
+struct IMEDPI_ {
+    void     *pNext;
+    HINSTANCE hInst;
+    void     *hKL;
+    DWORD     dwCodePage;
+    UINT      cLockObj;
+    DWORD     dwFlags;
+};
+static std::unordered_map<void *, IMEDPI_ *> g_ime_dpis;
+static std::unordered_set<HINSTANCE> g_imm_clients;
+static std::unordered_map<HWND, BOOL> g_console_ime_active;
+static void *g_ctf_remote_hkl = nullptr;
+
+static LRESULT send_ime_message_ex_common(HWND hWnd, LPARAM lParam, bool unicode)
+{
+    (void)unicode;
+    if (hWnd) {
+        auto is_win = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+        if (is_win && !is_win(hWnd)) return 0;
+    }
+    if (!lParam) return 0;
+    auto glock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
+    auto gunlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
+    if (!glock || !gunlock) return 0;
+    void *p = glock((HANDLE)(uintptr_t)lParam);
+    if (!p) return 0;
+    struct IMESTRUCT_HDR_ { UINT fnc; WPARAM wParam; };
+    if (tt_mem_writable(p, sizeof(IMESTRUCT_HDR_))) {
+        IMESTRUCT_HDR_ hdr = {};
+        memcpy(&hdr, p, sizeof(hdr));
+        hdr.wParam = 1u; /* IME_RS_ERROR: legacy Win3.1 IME subfunction unsupported */
+        memcpy(p, &hdr, sizeof(hdr));
+    }
+    gunlock((HANDLE)(uintptr_t)lParam);
+    return 0;
+}
+
 static WINAPI LRESULT tt_ImmSendIMEMessageExA(HWND hWnd, LPARAM lParam)
 {
-    (void)hWnd; (void)lParam;
-    return 0;
+    return send_ime_message_ex_common(hWnd, lParam, false);
 }
 static WINAPI LRESULT tt_ImmSendIMEMessageExW(HWND hWnd, LPARAM lParam)
 {
-    (void)hWnd; (void)lParam;
-    return 0;
+    return send_ime_message_ex_common(hWnd, lParam, true);
 }
 static WINAPI LRESULT tt_ImmSendMessageToActiveDefImeWndW(UINT msg, WPARAM wp, LPARAM lp)
 {
-    (void)msg; (void)wp; (void)lp;
-    return 0;
+    if (msg == 0) return 0;
+    auto get_focus = api<HWND (WINAPI *)(void)>("user32", "GetFocus");
+    HWND focus = get_focus ? get_focus() : nullptr;
+    HWND def_ime = tt_ImmGetDefaultIMEWnd(focus);
+    if (!def_ime) return 0;
+    auto smw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW");
+    return smw ? smw(def_ime, msg, wp, lp) : 0;
 }
 static WINAPI BOOL tt_ImmGetImeInfoEx(void *pImeInfoEx, DWORD searchType, const void *pvSearchKey)
 {
@@ -1651,23 +1691,85 @@ static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
     }
     if (found) tt_ImmUnlockIMC(found);
 }
-static WINAPI void *tt_ImmLockImeDpi(void *hkl) { (void)hkl; return nullptr; }
-static WINAPI void tt_ImmUnlockImeDpi(void *pImeDpi) { (void)pImeDpi; }
-static WINAPI BOOL tt_ImmPenAuxInput(HWND hWnd, void *pData) { (void)hWnd; (void)pData; return FALSE; }
-static WINAPI DWORD tt_ImmPutImeMenuItemsIntoMappedFile(void *himc) { (void)himc; return 0; }
+static WINAPI void *tt_ImmLockImeDpi(void *hkl)
+{
+    if (!hkl || !tt_ImmIsIME(hkl)) return nullptr;
+    tt::ScopedLock l(imm_lock);
+    auto it = g_ime_dpis.find(hkl);
+    if (it != g_ime_dpis.end()) {
+        it->second->cLockObj++;
+        return it->second;
+    }
+    IMEDPI_ *dpi = new IMEDPI_{};
+    dpi->hKL = hkl;
+    dpi->dwCodePage = 65001u;
+    dpi->cLockObj = 1;
+    g_ime_dpis[hkl] = dpi;
+    return dpi;
+}
+static WINAPI void tt_ImmUnlockImeDpi(void *pImeDpi)
+{
+    if (!pImeDpi) return;
+    tt::ScopedLock l(imm_lock);
+    for (auto it = g_ime_dpis.begin(); it != g_ime_dpis.end(); ++it) {
+        if (it->second == pImeDpi) {
+            if (it->second->cLockObj > 0) it->second->cLockObj--;
+            if (it->second->cLockObj == 0) {
+                delete it->second;
+                g_ime_dpis.erase(it);
+            }
+            return;
+        }
+    }
+}
+static WINAPI BOOL tt_ImmPenAuxInput(HWND hWnd, void *pData)
+{
+    if (hWnd) {
+        auto is_win = api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+        if (is_win && !is_win(hWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    }
+    if (!pData || !tt_mem_readable(pData, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return FALSE;
+}
+static WINAPI DWORD tt_ImmPutImeMenuItemsIntoMappedFile(void *himc)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return 0;
+    return 0; /* no custom IME menu items */
+}
 static WINAPI BOOL tt_ImmRegisterClient(void *pSharedInfo, HINSTANCE hDll)
 {
-    (void)pSharedInfo; (void)hDll;
+    if (!pSharedInfo || !tt_mem_readable(pSharedInfo, sizeof(void *)) || !hDll) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(imm_lock);
+    if (g_imm_clients.size() < 64) g_imm_clients.insert(hDll);
     return TRUE;
 }
 static WINAPI BOOL tt_ImmSetActiveContextConsoleIME(HWND hWnd, BOOL fFlag)
 {
-    (void)hWnd; (void)fFlag;
+    if (!hWnd) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(imm_lock);
+    if (g_console_ime_active.size() >= 128 && !g_console_ime_active.count(hWnd))
+        g_console_ime_active.erase(g_console_ime_active.begin());
+    g_console_ime_active[hWnd] = fFlag ? TRUE : FALSE;
     return TRUE;
 }
 static WINAPI LRESULT tt_ImmSystemHandler(void *himc, WPARAM wParam, LPARAM lParam)
 {
-    (void)himc; (void)wParam; (void)lParam;
+    imc_ref c = ctx_of(himc);
+    if (!c) return 0;
+    if (wParam == 0x1Bu /* IMS_SETOPENSTATUS */) {
+        tt_ImmSetOpenStatus(himc, lParam != 0);
+        return 1;
+    }
     return 0;
 }
 
@@ -1707,10 +1809,37 @@ static WINAPI UINT tt_CtfImmGetIMEFileName(void *hkl, WCHAR *buf)
 }
 static WINAPI DWORD tt_CtfImmGetTMAEFlags(void) { return 0; }
 static WINAPI BOOL tt_CtfImmIsCiceroStartedInThread(void) { return g_ctf_cicero_started; }
-static WINAPI BOOL tt_CtfImmIsGuidMapEnable(void *himc) { (void)himc; return FALSE; }
-static WINAPI BOOL tt_CtfImmIsTextFrameServiceDisabled(void) { return FALSE; }
-static WINAPI LONG tt_CtfImmLastEnabledWndDestroy(LPARAM lParam) { (void)lParam; return 0; }
-static WINAPI LONG tt_CtfImmNotify(void *himc, DWORD dw1, DWORD dw2) { (void)himc; (void)dw1; (void)dw2; return 0; }
+static WINAPI BOOL tt_CtfImmIsGuidMapEnable(void *himc)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return FALSE;
+    tt::ScopedLock l(imm_lock);
+    if (tsf_disabled_process) return FALSE;
+    return FALSE;
+}
+static WINAPI BOOL tt_CtfImmIsTextFrameServiceDisabled(void)
+{
+    tt::ScopedLock l(imm_lock);
+    return (tsf_disabled_process || tsf_disabled_threads.count(current_tid())) ? TRUE : FALSE;
+}
+static WINAPI LONG tt_CtfImmLastEnabledWndDestroy(LPARAM lParam)
+{
+    HWND hwnd = (HWND)(uintptr_t)lParam;
+    if (hwnd) {
+        tt::ScopedLock l(imm_lock);
+        assoc.erase(hwnd);
+        g_console_ime_active.erase(hwnd);
+    }
+    return 0;
+}
+static WINAPI LONG tt_CtfImmNotify(void *himc, DWORD dw1, DWORD dw2)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return (LONG)0x80070057u; /* E_INVALIDARG */
+    if (dw1 == NI_COMPOSITIONSTR)
+        return tt_ImmNotifyIME(himc, dw1, dw2, 0) ? 0 : (LONG)0x80004005u;
+    return 0;
+}
 static WINAPI void tt_CtfImmSetAppCompatFlags(DWORD flags)
 {
     tt::ScopedLock l(imm_lock);
@@ -1719,12 +1848,18 @@ static WINAPI void tt_CtfImmSetAppCompatFlags(DWORD flags)
 static WINAPI void tt_CtfImmSetCiceroStartInThread(BOOL fStart) { g_ctf_cicero_started = fStart ? TRUE : FALSE; }
 static WINAPI LONG tt_CtfImmSetDefaultRemoteKeyboardLayout(void *hkl, DWORD flags)
 {
-    (void)hkl; (void)flags;
+    if (flags & ~0xFFFFu) return (LONG)0x80070057u; /* E_INVALIDARG */
+    tt::ScopedLock l(imm_lock);
+    g_ctf_remote_hkl = hkl;
     return 0;
 }
 static WINAPI LONG tt_CtfImmTIMActivate(void *hkl, DWORD flags)
 {
-    (void)hkl; (void)flags;
+    if (flags & ~0xFFFFu) return (LONG)0x80070057u; /* E_INVALIDARG */
+    tt::ScopedLock l(imm_lock);
+    if (tsf_disabled_process) return (LONG)0x80004005u; /* E_FAIL */
+    if (hkl) active_ime_layouts[current_tid()] = hkl;
+    g_ctf_cicero_started = TRUE;
     return 0;
 }
 

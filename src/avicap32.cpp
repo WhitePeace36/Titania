@@ -855,5 +855,4 @@ TT_EXPORTS("avicap32", avicap32,
     TT_X(capCreateCaptureWindowA),
     TT_X(capCreateCaptureWindowW),
     TT_X(capGetDriverDescriptionA),
-    TT_X(capGetDriverDescriptionW)
-)
+    TT_X(capGetDriverDescriptionW))

@@ -1103,7 +1103,35 @@ static WINAPI DWORD tt_acmMessage32(DWORD_PTR hobj, UINT uMsg, DWORD_PTR dwParam
     return MMSYSERR_NOTSUPPORTED;
 }
 
+/* Built-in PCM converter DriverProc exported by msacm32.dll (stdcall, 5 pointer-sized args). */
+static WINAPI LRESULT tt_msacm32_DriverProc(DWORD_PTR dwDevID, HANDLE hDriv, UINT wMsg, LPARAM dwParam1, LPARAM dwParam2)
+{
+    switch (wMsg) {
+    case 1 /* DRV_LOAD */:
+    case 2 /* DRV_ENABLE */:
+    case 3 /* DRV_OPEN */:
+    case 4 /* DRV_CLOSE */:
+    case 5 /* DRV_DISABLE */:
+    case 6 /* DRV_FREE */:
+        return 1;
+    case 7 /* DRV_QUERYCONFIGURE */:
+        return 0;
+    case 8 /* DRV_CONFIGURE */:
+        return 2 /* DRVCNF_OK */;
+    case 9 /* DRV_INSTALL */:
+    case 10 /* DRV_REMOVE */:
+        return 3 /* DRVCNF_RESTART */;
+    case 0x600B /* ACMDM_DRIVER_ABOUT */:
+        return MMSYSERR_NOTSUPPORTED;
+    default: {
+        auto def_proc = (LRESULT (WINAPI *)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM))tt_builtin_lookup("winmm", "DefDriverProc");
+        return def_proc ? def_proc(dwDevID, hDriv, wMsg, dwParam1, dwParam2) : 0;
+    }
+    }
+}
+
 TT_EXPORTS("msacm32", msacm32,
+    { "DriverProc", (void *)tt_msacm32_DriverProc },
     TT_X(acmStreamOpen), TT_X(acmStreamClose), TT_X(acmStreamSize), TT_X(acmStreamReset), TT_X(acmStreamMessage),
     TT_X(acmStreamPrepareHeader), TT_X(acmStreamUnprepareHeader), TT_X(acmStreamConvert), TT_X(acmFormatSuggest),
     TT_X(acmMetrics), TT_X(acmFormatTagDetailsW), TT_X(acmFormatTagDetailsA), TT_X(acmFormatDetailsW), TT_X(acmFormatDetailsA),
