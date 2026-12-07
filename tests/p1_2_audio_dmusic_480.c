@@ -728,6 +728,321 @@ static void test_band_compos_style_graph_dispatch_wave_negative(void)
     }
 }
 
+typedef struct {
+    IDirectMusicSynth8 *synth;
+    IDirectMusicSynthSink *sink;
+    IReferenceClock *clkA;
+    IReferenceClock *clkB;
+    volatile LONG ok;
+} ClockRaceCtx;
+
+static DWORD WINAPI clock_setter_thread(void *arg)
+{
+    ClockRaceCtx *c = (ClockRaceCtx *)arg;
+    for (int i = 0; i < 400; i++) {
+        IReferenceClock *clk = (i & 1) ? c->clkA : c->clkB;
+        IDirectMusicSynth8_SetMasterClock(c->synth, clk);
+        IDirectMusicSynthSink_SetMasterClock(c->sink, clk);
+    }
+    return 0;
+}
+
+static DWORD WINAPI synth_open_thread(void *arg)
+{
+    volatile LONG *ok = (volatile LONG *)arg;
+    IDirectMusicSynth8 *s = NULL;
+    if (CoCreateInstance(&CLSID_DirectMusicSynth, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicSynth8, (void **)&s) == S_OK && s) {
+        DMUS_PORTPARAMS8 pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.dwSize = sizeof(pp);
+        if (IDirectMusicSynth8_Open(s, &pp) == S_OK) {
+            IDirectMusicSynth8_Close(s);
+            InterlockedIncrement(ok);
+        }
+        IDirectMusicSynth8_Release(s);
+    }
+    return 0;
+}
+
+static void test_review_regressions_r1(void)
+{
+    /* C1: IDirectMusicPerformance2 & IDirectMusicSegment2 must NOT alias v8 vtables */
+    {
+        IUnknown *p = NULL;
+        void *bad = (void *)(uintptr_t)0x1234;
+        CHECK(CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&p) == S_OK && p, "C1 CoCreate Perf");
+        if (p) {
+            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicPerformance2, &bad) == E_NOINTERFACE && bad == NULL, "C1 Perf QI IID_IDirectMusicPerformance2 == E_NOINTERFACE");
+            IUnknown *p1 = NULL, *p8 = NULL;
+            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicPerformance, (void **)&p1) == S_OK && p1, "C1 Perf QI v1");
+            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicPerformance8, (void **)&p8) == S_OK && p8, "C1 Perf QI v8");
+            if (p1) IUnknown_Release(p1);
+            if (p8) IUnknown_Release(p8);
+            IUnknown_Release(p);
+        }
+        p = NULL; bad = (void *)(uintptr_t)0x5678;
+        CHECK(CoCreateInstance(&CLSID_DirectMusicSegment, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&p) == S_OK && p, "C1 CoCreate Seg");
+        if (p) {
+            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicSegment2, &bad) == E_NOINTERFACE && bad == NULL, "C1 Seg QI IID_IDirectMusicSegment2 == E_NOINTERFACE");
+            IUnknown *s1 = NULL, *s8 = NULL;
+            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicSegment, (void **)&s1) == S_OK && s1, "C1 Seg QI v1");
+            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicSegment8, (void **)&s8) == S_OK && s8, "C1 Seg QI v8");
+            if (s1) IUnknown_Release(s1);
+            if (s8) IUnknown_Release(s8);
+            IUnknown_Release(p);
+        }
+        /* DirectMusic2 shares identical vtable prefix with DirectMusic8 */
+        p = NULL;
+        CHECK(CoCreateInstance(&CLSID_DirectMusic, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusic2, (void **)&p) == S_OK && p, "C1 DirectMusic QI v2 OK");
+        if (p) IUnknown_Release(p);
+    }
+
+    /* H1 & M6: Concurrent SetMasterClock/GetLatencyClock + concurrent Synth::Open */
+    {
+        IDirectMusic8 *dm1 = NULL, *dm2 = NULL;
+        IReferenceClock *cA = NULL, *cB = NULL;
+        IDirectMusicSynth8 *s = NULL;
+        IDirectMusicSynthSink *sk = NULL;
+        CoCreateInstance(&CLSID_DirectMusic, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusic8, (void **)&dm1);
+        CoCreateInstance(&CLSID_DirectMusic, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusic8, (void **)&dm2);
+        if (dm1) IDirectMusic8_GetMasterClock(dm1, NULL, &cA);
+        if (dm2) IDirectMusic8_GetMasterClock(dm2, NULL, &cB);
+        CoCreateInstance(&CLSID_DirectMusicSynth, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicSynth8, (void **)&s);
+        CoCreateInstance(&CLSID_DirectMusicSynthSink, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicSynthSink, (void **)&sk);
+        CHECK(cA && cB && s && sk, "H1 race setup");
+        if (cA && cB && s && sk) {
+            ClockRaceCtx ctx = { s, sk, cA, cB, 1 };
+            HANDLE th = CreateThread(NULL, 0, clock_setter_thread, &ctx, 0, NULL);
+            CHECK(th != NULL, "H1 CreateThread");
+            for (int i = 0; i < 400; i++) {
+                IReferenceClock *lc1 = NULL, *lc2 = NULL;
+                REFERENCE_TIME t = 0;
+                if (IDirectMusicSynth8_GetLatencyClock(s, &lc1) == S_OK && lc1) {
+                    IReferenceClock_GetTime(lc1, &t);
+                    IReferenceClock_Release(lc1);
+                }
+                if (IDirectMusicSynthSink_GetLatencyClock(sk, &lc2) == S_OK && lc2) {
+                    IReferenceClock_GetTime(lc2, &t);
+                    IReferenceClock_Release(lc2);
+                }
+            }
+            if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+        }
+        if (sk) IDirectMusicSynthSink_Release(sk);
+        if (s) IDirectMusicSynth8_Release(s);
+        if (cA) IReferenceClock_Release(cA);
+        if (cB) IReferenceClock_Release(cB);
+        if (dm1) IDirectMusic8_Release(dm1);
+        if (dm2) IDirectMusic8_Release(dm2);
+
+        volatile LONG open_ok = 0;
+        HANDLE t1 = CreateThread(NULL, 0, synth_open_thread, (void *)&open_ok, 0, NULL);
+        HANDLE t2 = CreateThread(NULL, 0, synth_open_thread, (void *)&open_ok, 0, NULL);
+        if (t1) { WaitForSingleObject(t1, 10000); CloseHandle(t1); }
+        if (t2) { WaitForSingleObject(t2, 10000); CloseHandle(t2); }
+        CHECK(open_ok == 2, "M6 concurrent Synth::Open succeeded");
+    }
+
+    /* H2 & L2: Script GetVariableVariant + GetVariableObject on VT_UNKNOWN + PlaySegmentEx uninit/invalid */
+    {
+        IDirectMusicScript *scr = NULL;
+        IUnknown *dummy = NULL;
+        CoCreateInstance(&CLSID_DirectMusicScript, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicScript, (void **)&scr);
+        CoCreateInstance(&CLSID_DirectMusicGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&dummy);
+        CHECK(scr && dummy, "H2 script setup");
+        if (scr && dummy) {
+            VARIANT vin, vout;
+            VariantInit(&vin); VariantInit(&vout);
+            vin.vt = VT_UNKNOWN;
+            vin.punkVal = dummy;
+            IUnknown_AddRef(dummy);
+            CHECK(scr->lpVtbl->SetVariableVariant(scr, L"ObjVar", vin, TRUE, NULL) == S_OK, "H2 SetVariableVariant VT_UNKNOWN");
+            VariantClear(&vin);
+            CHECK(scr->lpVtbl->GetVariableVariant(scr, L"objvar", &vout, NULL) == S_OK && vout.vt == VT_UNKNOWN && vout.punkVal == dummy, "H2 GetVariableVariant VT_UNKNOWN");
+            VariantClear(&vout);
+            IDirectMusicGraph *got_gr = NULL;
+            CHECK(scr->lpVtbl->GetVariableObject(scr, L"objvar", &IID_IDirectMusicGraph, (void **)&got_gr, NULL) == S_OK && got_gr != NULL, "L2 GetVariableObject from VT_UNKNOWN");
+            if (got_gr) IDirectMusicGraph_Release(got_gr);
+        }
+        if (scr) scr->lpVtbl->Release(scr);
+        if (dummy) {
+            ULONG rem = IUnknown_Release(dummy);
+            CHECK(rem == 0, "H2 dummy refcount returned to 0 after script release");
+        }
+
+        /* PlaySegmentEx uninit + bad pAudioPath */
+        IDirectMusicPerformance8 *perf = NULL;
+        IDirectMusicSegment8 *seg = NULL;
+        CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicPerformance8, (void **)&perf);
+        CoCreateInstance(&CLSID_DirectMusicSegment, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicSegment8, (void **)&seg);
+        if (perf && seg) {
+            CHECK(IDirectMusicPerformance8_PlaySegmentEx(perf, (IUnknown *)seg, NULL, NULL, 0, 0, NULL, NULL, (IUnknown *)(uintptr_t)0x10) == E_POINTER, "M5 PlaySegmentEx invalid pAudioPath -> E_POINTER");
+            CHECK(IDirectMusicPerformance8_PlaySegmentEx(perf, (IUnknown *)seg, NULL, NULL, 0, 0, NULL, NULL, NULL) == DMUS_E_NOT_INIT, "H2 PlaySegmentEx uninit -> DMUS_E_NOT_INIT");
+        }
+        if (perf) IDirectMusicPerformance8_Release(perf);
+        if (seg) CHECK(IDirectMusicSegment8_Release(seg) == 0, "H2 PlaySegmentEx did not leak seg ref");
+    }
+
+    /* H3: ClonePMsg tampered dwSize & ~DirectMusicPerformanceObj live_pmsgs_ cleanup */
+    {
+        IDirectMusicPerformance8 *perf = NULL;
+        IUnknown *tag = NULL;
+        CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicPerformance8, (void **)&perf);
+        CoCreateInstance(&CLSID_DirectMusicGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&tag);
+        if (perf && tag) {
+            DMUS_PMSG *m = NULL, *copy = NULL;
+            CHECK(IDirectMusicPerformance8_AllocPMsg(perf, sizeof(DMUS_PMSG), &m) == S_OK && m, "H3 AllocPMsg");
+            if (m) {
+                /* Tamper dwSize larger than allocation -> MUST reject */
+                m->dwSize = 65536;
+                CHECK(IDirectMusicPerformance8_ClonePMsg(perf, m, &copy) == E_INVALIDARG && copy == NULL, "H3 ClonePMsg tampered dwSize rejected");
+                m->dwSize = sizeof(DMUS_PMSG);
+                /* Valid clone */
+                CHECK(IDirectMusicPerformance8_ClonePMsg(perf, m, &copy) == S_OK && copy && copy->dwSize == sizeof(DMUS_PMSG), "H3 ClonePMsg valid");
+                if (copy) CHECK(IDirectMusicPerformance8_FreePMsg(perf, copy) == S_OK, "H3 FreePMsg copy");
+                /* Attach punkUser to unfreed PMsg and let ~DirectMusicPerformanceObj clean it up */
+                IUnknown_AddRef(tag);
+                m->punkUser = tag;
+            }
+            /* Stack/unallocated PMsg clone rejected */
+            DMUS_PMSG fake;
+            memset(&fake, 0, sizeof(fake));
+            fake.dwSize = sizeof(fake);
+            CHECK(IDirectMusicPerformance8_ClonePMsg(perf, &fake, &copy) == E_INVALIDARG && copy == NULL, "H3 ClonePMsg unallocated rejected");
+            IDirectMusicPerformance8_Release(perf);
+            CHECK(IUnknown_Release(tag) == 0, "H3 ~DirectMusicPerformanceObj freed live PMsg and released punkUser");
+        } else {
+            if (perf) IDirectMusicPerformance8_Release(perf);
+            if (tag) IUnknown_Release(tag);
+        }
+    }
+
+    /* H4 & M2: InitAudio creates *ppDirectSound when NULL, guards dwPChannelCount overflow, doesn't mutate pParams on double init; CreatePort propagates S_FALSE/errors */
+    {
+        IDirectMusicPerformance8 *perf = NULL;
+        CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicPerformance8, (void **)&perf);
+        if (perf) {
+            IDirectMusic *dm = NULL;
+            IDirectSound *ds = NULL;
+            DMUS_AUDIOPARAMS ap;
+            memset(&ap, 0, sizeof(ap));
+            ap.dwSize = sizeof(ap);
+            ap.dwVoices = 32;
+            ap.dwSampleRate = 44100;
+            CHECK(IDirectMusicPerformance8_InitAudio(perf, &dm, &ds, NULL, DMUS_APATH_SHARED_STEREOPLUSREVERB, 0xFFFFFFFFu, DMUS_AUDIOF_ALL, &ap) == S_OK, "H4 InitAudio with pDS==NULL and huge dwPChannelCount");
+            CHECK(dm != NULL && ds != NULL, "H4 InitAudio populated both *ppDirectMusic and *ppDirectSound");
+            CHECK(ap.dwSampleRate == 44100 && IsEqualGUID(&ap.clsidDefaultSynth, &CLSID_DirectMusicSynth), "H4 InitAudio params populated");
+
+            /* Double init must fail and NOT mutate pParams */
+            DMUS_AUDIOPARAMS ap2;
+            memset(&ap2, 0, sizeof(ap2));
+            ap2.dwSize = sizeof(ap2);
+            ap2.dwVoices = 0;
+            ap2.dwSampleRate = 0;
+            CHECK(IDirectMusicPerformance8_InitAudio(perf, NULL, NULL, NULL, 0, 16, 0, &ap2) == DMUS_E_ALREADY_INITED, "H4 InitAudio double-init fails");
+            CHECK(ap2.dwVoices == 0 && ap2.dwSampleRate == 0, "H4 double-init left pParams untouched");
+
+            /* M2: CreatePort propagates S_FALSE on clamped params and E_POINTER on unwritable */
+            if (dm) {
+                DMUS_PORTPARAMS8 clamp_pp;
+                memset(&clamp_pp, 0, sizeof(clamp_pp));
+                clamp_pp.dwSize = sizeof(clamp_pp);
+                clamp_pp.dwValidParams = DMUS_PORTPARAMS_SAMPLERATE;
+                clamp_pp.dwSampleRate = 100; /* below 11025 -> clamped -> S_FALSE */
+                IDirectMusicPort *cp = NULL;
+                CHECK(IDirectMusic_CreatePort(dm, &CLSID_DirectMusicSynth, &clamp_pp, &cp, NULL) == S_FALSE && cp != NULL && clamp_pp.dwSampleRate == 22050, "M2 CreatePort propagates S_FALSE");
+                if (cp) IDirectMusicPort_Release(cp);
+                IDirectMusic_Release(dm);
+            }
+            if (ds) IUnknown_Release((IUnknown *)ds);
+            IDirectMusicPerformance8_CloseDown(perf);
+            IDirectMusicPerformance8_Release(perf);
+        }
+    }
+
+    /* M1: Loader8 ScanDirectory / SetObject -> GetObject & sanitized EnumObject */
+    {
+        WCHAR tmpbase[MAX_PATH], subdir[MAX_PATH], wavpath[MAX_PATH];
+        DWORD n = GetTempPathW(MAX_PATH, tmpbase);
+        if (n > 0 && n < MAX_PATH - 64) {
+            swprintf(subdir, MAX_PATH, L"%sdm480_scan", tmpbase);
+            CreateDirectoryW(subdir, NULL);
+            swprintf(wavpath, MAX_PATH, L"%s\\scan_item.wav", subdir);
+            BYTE wav[44] = {
+                'R','I','F','F', 36,0,0,0, 'W','A','V','E',
+                'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x44,0xAC,0,0, 0x88,0x58,1,0, 2,0, 16,0,
+                'd','a','t','a', 0,0,0,0
+            };
+            HANDLE hf = CreateFileW(wavpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD bw = 0;
+                WriteFile(hf, wav, sizeof(wav), &bw, NULL);
+                CloseHandle(hf);
+
+                IDirectMusicLoader8 *loader = NULL;
+                if (CoCreateInstance(&CLSID_DirectMusicLoader, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicLoader8, (void **)&loader) == S_OK && loader) {
+                    CHECK(IDirectMusicLoader8_SetSearchDirectory(loader, &CLSID_DirectSoundWave, subdir, TRUE) == S_OK, "M1 SetSearchDirectory");
+                    CHECK(IDirectMusicLoader8_ScanDirectory(loader, &CLSID_DirectSoundWave, L"wav", NULL) == S_OK, "M1 ScanDirectory");
+
+                    /* Lookup by DMUS_OBJ_NAME only (from ScanDirectory metadata-only cache entry) */
+                    DMUS_OBJECTDESC q;
+                    memset(&q, 0, sizeof(q));
+                    q.dwSize = sizeof(q);
+                    q.dwValidData = DMUS_OBJ_CLASS | DMUS_OBJ_NAME;
+                    q.guidClass = CLSID_DirectSoundWave;
+                    wcscpy(q.wszName, L"scan_item.wav");
+                    IDirectMusicObject *w1 = NULL;
+                    CHECK(IDirectMusicLoader8_GetObject(loader, &q, &IID_IDirectMusicObject, (void **)&w1) == S_OK && w1 != NULL, "M1 ScanDirectory -> GetObject by NAME");
+
+                    /* EnumObject must NOT have duplicate entries and must sanitize pbMemData/llMemLength/pStream */
+                    DMUS_OBJECTDESC e0, e1;
+                    memset(&e0, 0, sizeof(e0)); e0.dwSize = sizeof(e0);
+                    memset(&e1, 0, sizeof(e1)); e1.dwSize = sizeof(e1);
+                    CHECK(IDirectMusicLoader8_EnumObject(loader, &CLSID_DirectSoundWave, 0, &e0) == S_OK && e0.pbMemData == NULL && e0.llMemLength == 0 && e0.pStream == NULL, "M1 EnumObject 0 sanitized");
+                    CHECK(IDirectMusicLoader8_EnumObject(loader, &CLSID_DirectSoundWave, 1, &e1) == S_FALSE, "M1 no duplicate cache entry after load");
+                    if (w1) IDirectMusicObject_Release(w1);
+
+                    /* SetObject -> GetObject by GUID */
+                    GUID custom_id = { 0x11223344, 0x5566, 0x7788, { 1,2,3,4,5,6,7,8 } };
+                    DMUS_OBJECTDESC so;
+                    memset(&so, 0, sizeof(so));
+                    so.dwSize = sizeof(so);
+                    so.dwValidData = DMUS_OBJ_CLASS | DMUS_OBJ_OBJECT | DMUS_OBJ_FILENAME;
+                    so.guidClass = CLSID_DirectSoundWave;
+                    so.guidObject = custom_id;
+                    wcscpy(so.wszFileName, L"scan_item.wav");
+                    CHECK(IDirectMusicLoader8_SetObject(loader, &so) == S_OK, "M1 SetObject");
+                    memset(&q, 0, sizeof(q));
+                    q.dwSize = sizeof(q);
+                    q.dwValidData = DMUS_OBJ_CLASS | DMUS_OBJ_OBJECT;
+                    q.guidClass = CLSID_DirectSoundWave;
+                    q.guidObject = custom_id;
+                    IDirectMusicObject *w2 = NULL;
+                    CHECK(IDirectMusicLoader8_GetObject(loader, &q, &IID_IDirectMusicObject, (void **)&w2) == S_OK && w2 != NULL, "M1 SetObject -> GetObject by GUID");
+                    if (w2) IDirectMusicObject_Release(w2);
+
+                    IDirectMusicLoader8_Release(loader);
+                }
+                DeleteFileW(wavpath);
+            }
+            RemoveDirectoryW(subdir);
+        }
+    }
+
+    /* M5: Bad optional output pointers return E_POINTER */
+    {
+        IDirectMusicPerformance8 *perf = NULL;
+        CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicPerformance8, (void **)&perf);
+        if (perf) {
+            DMUS_TIMESIGNATURE ts = { 0, 4, 4, 4 };
+            CHECK(IDirectMusicPerformance8_TimeToRhythm(perf, 768, &ts, (WORD *)(uintptr_t)0x10, NULL, NULL, NULL) == E_POINTER, "M5 TimeToRhythm bad pwMeasure -> E_POINTER");
+            CHECK(IDirectMusicPerformance8_GetParam(perf, &GUID_TempoParam, 0xFFFFFFFF, 0, 0, (MUSIC_TIME *)(uintptr_t)0x10, NULL) == E_POINTER, "M5 GetParam bad pmtNext -> E_POINTER");
+            CHECK(IDirectMusicPerformance8_SendPMsg(perf, (DMUS_PMSG *)(uintptr_t)0x10) == E_POINTER, "M5 SendPMsg bad ptr -> E_POINTER");
+            IDirectMusicPerformance8_Release(perf);
+        }
+    }
+}
+
 int main(void)
 {
     CHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_OK, "CoInitializeEx");
@@ -736,6 +1051,7 @@ int main(void)
     test_synth_and_sink();
     test_performance_segment_loader_script();
     test_band_compos_style_graph_dispatch_wave_negative();
+    test_review_regressions_r1();
     CoUninitialize();
 
     if (g_fails == 0) {
