@@ -23,16 +23,16 @@
 static CDECL int *tt__errno(void) { return &errno; }
 static CDECL int tt__get_errno(int *e) { *e = errno; return 0; }
 static CDECL int tt__set_errno(int e) { errno = e; return 0; }
-static __thread unsigned long crt_doserrno;
-extern "C" unsigned long *tt_crt_doserrno(void) { return &crt_doserrno; }
-static CDECL unsigned long *tt___doserrno(void) { return &crt_doserrno; }
+static __thread ULONG crt_doserrno;
+extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
+static CDECL ULONG *tt___doserrno(void) { return &crt_doserrno; }
 static CDECL int tt__get_doserrno(ULONG *e)
 {
     if (!e) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    *e = (ULONG)crt_doserrno;
+    *e = crt_doserrno;
     return 0;
 }
-static CDECL int tt__set_doserrno(ULONG e) { crt_doserrno = (unsigned long)e; return 0; }
+static CDECL int tt__set_doserrno(ULONG e) { crt_doserrno = e; return 0; }
 /* a host (Linux) errno as the Windows CRT's: 1-34 are the same numbers except the two Linux-only ones; above that the
  * numbering differs (Linux's ENOTEMPTY 39 is Windows' ENOLCK, Windows' ENOTEMPTY is 41) and the POSIX supplement
  * lives at 100-140. Host codes Windows has no name for become EIO (the call failed in the

@@ -1084,7 +1084,7 @@ namespace {
 TT_GUID(IID_IRpcChannelBuffer_, 0xD5F56B60, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 constexpr HRESULT RPC_E_FAULT_ = (HRESULT)0x80010104, RPC_E_INVALID_DATA_ = (HRESULT)0x8001000F;
 constexpr uint32_t AUX_NDR = 1;
-void *ndr_buffer(size_t n) { return tt_heap_alloc(n + 8, true); }
+void *ndr_buffer(size_t n) { if (n > 0x7FFFFFF0u || n > SIZE_MAX - 8) return nullptr; return tt_heap_alloc(n + 8, true); }
 
 struct ChannelBase : IRpcChannelBuffer_ {
     LONG refs = 1;

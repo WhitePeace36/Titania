@@ -833,9 +833,10 @@ static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp)
     dc_playing(h, 1);
     size_t n; const uint8_t *r = wmf_records(d, &n);
     BOOL ok = TRUE;
-    for (size_t off = 0; off + 6 <= n; ) {
-        size_t sz = (size_t)get32(r + off) * 2;
-        if (sz < 6 || off + sz > n) break;
+    for (size_t off = 0; n - off >= 6; ) {
+        uint32_t words = get32(r + off);
+        if (words < 3 || words > (n - off) / 2) break;
+        size_t sz = (size_t)words * 2;
         if (!fn(h, table.data(), r + off, (int)nobjs, lp)) { ok = FALSE; break; }
         if (get16(r + off + 4) == 0) break;
         off += sz;
@@ -1046,9 +1047,9 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     }
     dc_playing(h, 1);
     BOOL ok = TRUE;
-    for (size_t off = 0; off + 8 <= d.size(); ) {
+    for (size_t off = 0; d.size() - off >= 8; ) {
         DWORD sz = get32(&d[off + 4]);
-        if (sz < 8 || off + sz > d.size()) break;
+        if (sz < 8 || sz > d.size() - off) break;
         if (!fn(h, table.data(), &d[off], (int)nobjs, lp)) { ok = FALSE; break; }
         if (get32(&d[off]) == 14) break;
         off += sz;

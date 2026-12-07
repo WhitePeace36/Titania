@@ -170,7 +170,7 @@ bool oid_encode(const char *oid, std::vector<BYTE> &out);    /* the OID's conten
 std::string oid_decode(const BYTE *d, size_t n);
 std::vector<BYTE> der_oid(const char *oid);
 std::vector<BYTE> der_uint_be(const BYTE *be, size_t n);      /* INTEGER from big-endian unsigned bytes */
-std::vector<BYTE> der_int(long v);
+std::vector<BYTE> der_int(int64_t v);
 
 /* the encoders and decoders behind CryptEncodeObjectEx/CryptDecodeObjectEx, for internal use */
 bool encode(const char *type, const void *info, std::vector<BYTE> &out, DWORD *err);

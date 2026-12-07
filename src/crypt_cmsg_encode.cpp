@@ -30,7 +30,7 @@ DWORD signed_version(msg_t *m)
 }
 bytes signed_bare(msg_t *m, bool decoded)
 {
-    bytes v = der_int((long)(decoded ? m->version : signed_version(m)));
+    bytes v = der_int(decoded ? m->version : signed_version(m));
     std::vector<bytes> algs;
     if (decoded) for (auto &a : m->digest_algs) algs.push_back(algid_der(a));
     for (auto &s : m->signers) {
@@ -74,7 +74,7 @@ bytes originator_der(msg_t *m)
 }
 bytes enveloped_head(msg_t *m)   /* version, originatorInfo, recipientInfos */
 {
-    bytes v = der_int((long)enveloped_version(m));
+    bytes v = der_int(enveloped_version(m));
     append(v, originator_der(m));
     std::vector<bytes> rs;
     for (auto &r : m->recipients) rs.push_back(recipient_der(r));
@@ -148,7 +148,7 @@ bool stream_header(msg_t *m)
     if (!bare) { h = { 0x30, 0x80 }; append(h, der_oid(type_oid(m->type))); h.push_back(0xA0); h.push_back(0x80); }
     if (m->type == M_SIGNED) {
         h.push_back(0x30); h.push_back(0x80);
-        append(h, der_int((long)signed_version(m)));
+        append(h, der_int(signed_version(m)));
         std::vector<bytes> algs;
         for (auto &s : m->signers) algs.push_back(algid_der(s.hash));
         append(h, set_of(algs));

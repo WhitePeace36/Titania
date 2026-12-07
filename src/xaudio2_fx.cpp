@@ -98,15 +98,20 @@ public:
     void locked() { tt::ScopedLock l(lock_); memset(peak_, 0, sizeof peak_); memset(rms_, 0, sizeof rms_); }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
     {
-        if (out && in && out->pBuffer != in->pBuffer) memcpy(out->pBuffer, in->pBuffer, (size_t)in->ValidFrameCount * in_ch_ * sizeof(float));
-        if (out && in) { out->ValidFrameCount = in->ValidFrameCount; out->BufferFlags = in->BufferFlags; }
-        if (!enabled || !in) return;
+        if (!in) return;
+        size_t samples = 0, bytes = 0;
+        if (!tt::checked_mul((size_t)in->ValidFrameCount, (size_t)in_ch_, &samples) ||
+            !tt::checked_mul(samples, sizeof(float), &bytes))
+            return;
+        if (out && out->pBuffer != in->pBuffer && bytes) memcpy(out->pBuffer, in->pBuffer, bytes);
+        if (out) { out->ValidFrameCount = in->ValidFrameCount; out->BufferFlags = in->BufferFlags; }
+        if (!enabled || !in->pBuffer) return;
         const float *s = (const float *)in->pBuffer;
         UINT32 n = in->ValidFrameCount;
         tt::ScopedLock l(lock_);
         for (UINT32 c = 0; c < in_ch_ && c < XAUDIO2_MAX_AUDIO_CHANNELS; c++) {
             float pk = 0; double e = 0;
-            for (UINT32 i = 0; i < n; i++) { float x = fabsf(s[i * in_ch_ + c]); if (x > pk) pk = x; e += (double)x * x; }
+            for (UINT32 i = 0; i < n; i++) { float x = fabsf(s[(size_t)i * in_ch_ + c]); if (x > pk) pk = x; e += (double)x * x; }
             peak_[c] = pk; rms_[c] = n ? (float)sqrt(e / n) : 0.0f;
         }
     }
@@ -576,35 +581,40 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
     if (flags & X3D_MATRIX && dsp->pMatrixCoefficients) {
         float az[18]; bool lfe[18], skip[18];
         UINT32 n = speakers(h.mask, az, lfe), src = e->ChannelCount ? e->ChannelCount : 1;
-        for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (UINT32)__builtin_popcount(h.mask & 3));
-        float *m = dsp->pMatrixCoefficients;
-        memset(m, 0, sizeof(float) * src * dsp->DstChannelCount);
-        float lfe_gain = e->pLFECurve && e->pLFECurve->pPoints && e->pLFECurve->PointCount ? curve(e->pLFECurve, nd, nullptr, 0) : att;
-        X3DVEC etop = norm(e->OrientTop), efront = norm(e->OrientFront), eright = cross(etop, efront);
-        for (UINT32 s = 0; s < src; s++) {
-            X3DVEC p = d;
-            if (src > 1) {   /* multichannel emitters: channels on a circle around the emitter */
-                float ca = e->pChannelAzimuths ? e->pChannelAzimuths[s] : 0;
-                p = { d.x + (eright.x * sinf(ca) + efront.x * cosf(ca)) * e->ChannelRadius, d.y + (eright.y * sinf(ca) + efront.y * cosf(ca)) * e->ChannelRadius,
-                      d.z + (eright.z * sinf(ca) + efront.z * cosf(ca)) * e->ChannelRadius };
-                if (e->pChannelAzimuths && e->pChannelAzimuths[s] == 2 * X3D_PI) {   /* X3DAUDIO_2PI: an LFE channel */
-                    for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) if (lfe[k]) m[k * src + s] = lfe_gain;
-                    continue;
+        size_t mat_elems = 0, mat_bytes = 0;
+        if (src <= XAUDIO2_MAX_AUDIO_CHANNELS &&
+            tt::checked_mul((size_t)src, (size_t)dsp->DstChannelCount, &mat_elems) &&
+            tt::checked_mul(mat_elems, sizeof(float), &mat_bytes)) {
+            for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (UINT32)__builtin_popcount(h.mask & 3));
+            float *m = dsp->pMatrixCoefficients;
+            memset(m, 0, mat_bytes);
+            float lfe_gain = e->pLFECurve && e->pLFECurve->pPoints && e->pLFECurve->PointCount ? curve(e->pLFECurve, nd, nullptr, 0) : att;
+            X3DVEC etop = norm(e->OrientTop), efront = norm(e->OrientFront), eright = cross(etop, efront);
+            for (UINT32 s = 0; s < src; s++) {
+                X3DVEC p = d;
+                if (src > 1) {   /* multichannel emitters: channels on a circle around the emitter */
+                    float ca = e->pChannelAzimuths ? e->pChannelAzimuths[s] : 0;
+                    p = { d.x + (eright.x * sinf(ca) + efront.x * cosf(ca)) * e->ChannelRadius, d.y + (eright.y * sinf(ca) + efront.y * cosf(ca)) * e->ChannelRadius,
+                          d.z + (eright.z * sinf(ca) + efront.z * cosf(ca)) * e->ChannelRadius };
+                    if (e->pChannelAzimuths && e->pChannelAzimuths[s] == 2 * X3D_PI) {   /* X3DAUDIO_2PI: an LFE channel */
+                        for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) if (lfe[k]) m[(size_t)k * src + s] = lfe_gain;
+                        continue;
+                    }
                 }
-            }
-            float tmp[18] = {}, x = dot(p, right), z = dot(p, front), pl = len(p);
-            float a = atan2f(x, z), gain = att * cone_vol;
-            float inner = e->InnerRadius > 0 && pl < e->InnerRadius ? 1.0f - pl / e->InnerRadius : 0.0f;   /* inside: spread over all speakers */
-            if (pl > 1e-6f) pan(a, az, skip, n, gain * (1.0f - inner), tmp);
-            else inner = 1.0f;
-            if (inner > 0) {
-                UINT32 cnt = 0;
-                for (UINT32 k = 0; k < n; k++) cnt += !skip[k];
-                for (UINT32 k = 0; k < n; k++) if (!skip[k]) tmp[k] += gain * inner / sqrtf((float)(cnt ? cnt : 1));
-            }
-            for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) {
-                if (lfe[k] && (flags & X3D_REDIRECT_TO_LFE)) tmp[k] = lfe_gain;
-                m[k * src + s] = tmp[k];
+                float tmp[18] = {}, x = dot(p, right), z = dot(p, front), pl = len(p);
+                float a = atan2f(x, z), gain = att * cone_vol;
+                float inner = e->InnerRadius > 0 && pl < e->InnerRadius ? 1.0f - pl / e->InnerRadius : 0.0f;   /* inside: spread over all speakers */
+                if (pl > 1e-6f) pan(a, az, skip, n, gain * (1.0f - inner), tmp);
+                else inner = 1.0f;
+                if (inner > 0) {
+                    UINT32 cnt = 0;
+                    for (UINT32 k = 0; k < n; k++) cnt += !skip[k];
+                    for (UINT32 k = 0; k < n; k++) if (!skip[k]) tmp[k] += gain * inner / sqrtf((float)(cnt ? cnt : 1));
+                }
+                for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) {
+                    if (lfe[k] && (flags & X3D_REDIRECT_TO_LFE)) tmp[k] = lfe_gain;
+                    m[(size_t)k * src + s] = tmp[k];
+                }
             }
         }
     }

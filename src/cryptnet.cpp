@@ -1002,7 +1002,9 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         return fail(E_NO_REVOCATION_CHECK);
     }
     if (cContext == 0) return TRUE;
-    if (!rgpvContext || !tt_mem_readable(rgpvContext, cContext * sizeof(void *)))
+    size_t ctx_bytes = 0;
+    if (!rgpvContext || cContext > 65536u || !tt::checked_mul((size_t)cContext, sizeof(void *), &ctx_bytes) ||
+        !tt_mem_readable(rgpvContext, ctx_bytes))
         return fail(ERROR_INVALID_PARAMETER);
 
     const CERT_CONTEXT *explicit_issuer = nullptr;
@@ -1017,10 +1019,12 @@ static WINAPI BOOL tt_CertDllVerifyRevocation(DWORD dwEncodingType, DWORD dwRevT
         if (ps >= offsetof(CERT_REVOCATION_PARA_, cCertStore) &&
             tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, cCertStore)))
             explicit_issuer = pRevPara->pIssuerCert;
+        size_t st_bytes = 0;
         if (ps >= offsetof(CERT_REVOCATION_PARA_, hCrlStore) &&
             tt_mem_readable(pRevPara, offsetof(CERT_REVOCATION_PARA_, hCrlStore)) &&
-            pRevPara->cCertStore && pRevPara->rgCertStore &&
-            tt_mem_readable(pRevPara->rgCertStore, pRevPara->cCertStore * sizeof(void *))) {
+            pRevPara->cCertStore && pRevPara->cCertStore <= 65536u && pRevPara->rgCertStore &&
+            tt::checked_mul((size_t)pRevPara->cCertStore, sizeof(void *), &st_bytes) &&
+            tt_mem_readable(pRevPara->rgCertStore, st_bytes)) {
             cCertStore = pRevPara->cCertStore;
             rgCertStore = pRevPara->rgCertStore;
         }

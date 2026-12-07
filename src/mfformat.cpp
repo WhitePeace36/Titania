@@ -324,8 +324,10 @@ static WINAPI BOOL tt_MFIsFormatYUV(DWORD code)
 
 static WINAPI HRESULT tt_MFCopyImage(BYTE *dst, LONG dst_stride, const BYTE *src, LONG src_stride, DWORD width, DWORD lines)
 {
-    if (dst_stride == src_stride && (DWORD)(dst_stride < 0 ? -dst_stride : dst_stride) == width && dst_stride > 0) {
-        memcpy(dst, src, (size_t)width * lines);   /* one block when the rows are packed */
+    size_t total = 0;
+    if (dst_stride > 0 && dst_stride == src_stride && (DWORD)dst_stride == width &&
+        tt::checked_mul((size_t)width, (size_t)lines, &total)) {
+        memcpy(dst, src, total);   /* one block when the rows are packed */
         return S_OK;
     }
     for (; lines; lines--, dst += dst_stride, src += src_stride) memcpy(dst, src, width);

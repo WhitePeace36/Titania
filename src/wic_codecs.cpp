@@ -679,6 +679,8 @@ public:
         } else return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* JPEG/PNG-in-BMP */
         if (bpp <= 8 && mode == RAW) { f.pal = pal; f.has_pal = true; }
         else if (bpp <= 8) f.pal = pal;
+        uint64_t sstride64 = (((uint64_t)f.w * bpp + 31u) / 32u) * 4u;
+        if (sstride64 > UINT32_MAX) return WINCODEC_ERR_BADHEADER;
         frames.push_back(f);
         return S_OK;
     }
@@ -686,15 +688,15 @@ public:
     {
         const wic_frame_info &f = frames[0];
         const BYTE *p = data->p; size_t n = data->n;
-        UINT sstride = ((f.w * bpp + 31) / 32) * 4;
+        uint64_t sstride = (((uint64_t)f.w * bpp + 31u) / 32u) * 4u;
         auto row = [&](UINT y) -> BYTE * { return dst + (size_t)(topdown ? y : f.h - 1 - y) * stride; };
         if (mode == RAW) {
             UINT rb = wic_row_bytes(bpp, f.w);
             for (UINT y = 0; y < f.h; y++) {
-                size_t so = bits + (size_t)y * sstride;
+                uint64_t so = (uint64_t)bits + (uint64_t)y * sstride;
                 BYTE *d = row(y);
-                if (so <= n && rb <= n - so) memcpy(d, p + so, rb);   /* not so + rb: wraps in 32 bits */
-                else { memset(d, 0, rb); if (so < n) memcpy(d, p + so, n - so); }
+                if (so <= n && rb <= n - so) memcpy(d, p + (size_t)so, rb);   /* not so + rb: wraps in 32 bits */
+                else { memset(d, 0, rb); if (so < n) memcpy(d, p + (size_t)so, (size_t)(n - so)); }
             }
             return S_OK;
         }
@@ -702,8 +704,8 @@ public:
             for (UINT y = 0; y < f.h; y++) {
                 BYTE *d = row(y);
                 for (UINT x = 0; x < f.w; x++) {
-                    size_t so = bits + (size_t)y * sstride + (size_t)x * (bpp / 8);
-                    uint32_t v = so <= n && (size_t)bpp / 8 <= n - so ? (bpp == 16 ? le16(p + so) : le32(p + so)) : 0;
+                    uint64_t so = (uint64_t)bits + (uint64_t)y * sstride + (uint64_t)x * (bpp / 8);
+                    uint32_t v = so <= n && (uint64_t)(bpp / 8) <= n - so ? (bpp == 16 ? le16(p + (size_t)so) : le32(p + (size_t)so)) : 0;
                     d[4 * x] = mask_val(v, masks[2]); d[4 * x + 1] = mask_val(v, masks[1]); d[4 * x + 2] = mask_val(v, masks[0]);
                     d[4 * x + 3] = masks[3] ? mask_val(v, masks[3]) : 255;
                 }

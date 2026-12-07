@@ -130,7 +130,8 @@ static WINAPI BOOL tt_InternetGetConnectedState(DWORD *flags, DWORD reserved)
 static WINAPI BOOL tt_InternetGetConnectedStateExW(DWORD *flags, WCHAR *name, DWORD n, DWORD reserved)
 {
     if (name && n) {
-        if (!tt_mem_writable(name, n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_writable(name, bytes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         const char *s = "LAN Connection"; DWORD i = 0;
         for (; s[i] && i + 1 < n; i++) name[i] = (WCHAR)s[i];
         name[i] = 0;

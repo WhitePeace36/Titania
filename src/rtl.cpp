@@ -784,8 +784,8 @@ static WINAPI void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, 
 /* ================================================================== bitmaps */
 
 static WINAPI void tt_RtlInitializeBitMap(RTL_BITMAP *b, ULONG *buf, ULONG size) { b->SizeOfBitMap = size; b->Buffer = buf; }
-static WINAPI void tt_RtlSetAllBits(RTL_BITMAP *b) { memset(b->Buffer, 0xFF, ((b->SizeOfBitMap + 31) / 32) * 4); }
-static WINAPI void tt_RtlClearAllBits(RTL_BITMAP *b) { memset(b->Buffer, 0, ((b->SizeOfBitMap + 31) / 32) * 4); }
+static WINAPI void tt_RtlSetAllBits(RTL_BITMAP *b) { memset(b->Buffer, 0xFF, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
+static WINAPI void tt_RtlClearAllBits(RTL_BITMAP *b) { memset(b->Buffer, 0, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
 static bool in_range(const RTL_BITMAP *b, ULONG start, ULONG count) { return count && start < b->SizeOfBitMap && count <= b->SizeOfBitMap - start; }
 static WINAPI void tt_RtlSetBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, true); }
 static WINAPI void tt_RtlClearBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, false); }

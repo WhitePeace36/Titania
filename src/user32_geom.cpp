@@ -524,8 +524,8 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
     case GWL_EXSTYLE: return (LONG)w->exstyle;
     case GWLP_USERDATA: return w->userdata;
     default:
-        if (idx >= 0 && idx + 8 <= w->cls->wnd_extra) return *(LONG_PTR *)(w->extra + idx);
-        if (idx >= 0 && idx + 4 <= w->cls->wnd_extra) return *(LONG *)(w->extra + idx);
+        if (idx >= 0 && (int64_t)idx + (int64_t)sizeof(LONG_PTR) <= (int64_t)w->cls->wnd_extra) { LONG_PTR v = 0; memcpy(&v, w->extra + idx, sizeof(LONG_PTR)); return v; }
+        if (idx >= 0 && (int64_t)idx + 4 <= (int64_t)w->cls->wnd_extra) { LONG v = 0; memcpy(&v, w->extra + idx, sizeof(LONG)); return v; }
         tt_set_last_error(1413); return 0;
     }
 }
@@ -603,8 +603,8 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
     }
     case GWLP_USERDATA: w->userdata = v; break;
     default:
-        if (idx >= 0 && idx + 8 <= w->cls->wnd_extra) *(LONG_PTR *)(w->extra + idx) = v;
-        else if (idx >= 0 && idx + 4 <= w->cls->wnd_extra) *(LONG *)(w->extra + idx) = (LONG)v;
+        if (idx >= 0 && (int64_t)idx + (int64_t)sizeof(LONG_PTR) <= (int64_t)w->cls->wnd_extra) memcpy(w->extra + idx, &v, sizeof(LONG_PTR));
+        else if (idx >= 0 && (int64_t)idx + 4 <= (int64_t)w->cls->wnd_extra) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof(LONG)); }
         break;
     }
     return old;

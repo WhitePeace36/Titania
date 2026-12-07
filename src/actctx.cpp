@@ -119,8 +119,9 @@ static char *module_manifest(HMODULE mod, LPCWSTR name, size_t *len)
     const void *data = r ? load(mod, r) : nullptr;
     DWORD n = data ? size(mod, r) : 0;
     tt_set_last_error(err);
-    if (!n) return nullptr;
-    char *m = (char *)malloc(n + 1);
+    if (!n || n > 16u * 1024u * 1024u) return nullptr;
+    char *m = (char *)malloc((size_t)n + 1);
+    if (!m) return nullptr;
     memcpy(m, data, n); m[n] = 0;
     *len = n;
     return m;

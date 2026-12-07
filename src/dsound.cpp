@@ -795,9 +795,9 @@ HRESULT WINAPI Buffer::Lock(DWORD offset, DWORD bytes, void **p1, DWORD *n1, voi
     if (lflags & DSBLOCK_ENTIREBUFFER) bytes = len;
     if (offset >= len || !bytes || bytes > len) return DSERR_INVALIDPARAM;
     DWORD a = bytes, b = 0;
-    if (offset + bytes > len) { a = len - offset; b = p2 || n2 ? bytes - a : 0; }   /* without either second output the wrapped part is not locked: the caller could never unlock it */
+    if (bytes > len - offset) { a = len - offset; b = p2 || n2 ? bytes - a : 0; }   /* without either second output the wrapped part is not locked: the caller could never unlock it */
     auto overlaps = [&](DWORD o, DWORD n) {
-        for (auto &r : data->regions) if (o < r.first + r.second && r.first < o + n) return true;
+        for (auto &r : data->regions) if ((uint64_t)o < (uint64_t)r.first + r.second && (uint64_t)r.first < (uint64_t)o + n) return true;
         return false;
     };
     if (overlaps(offset, a) || (b && overlaps(0, b))) return DSERR_INVALIDPARAM;   /* already locked */

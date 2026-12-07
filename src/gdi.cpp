@@ -635,7 +635,8 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
         else return false;
     }
     unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
-    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride * (unsigned long long)ah > 0xFFFFFFFFull) return false;
+    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride > (unsigned long long)INT32_MAX ||
+        stride * (unsigned long long)ah > (unsigned long long)INT32_MAX) return false;
     if (usage == 2 && (bpp != 1 || d->compression != 0)) return false;
     d->w = (int)w; d->h = (int)h; d->bpp = (int)bpp; d->stride = (int)stride;
     const uint8_t *base = (const uint8_t *)bi;
@@ -672,7 +673,7 @@ void tt_gdi::dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out)
 {
     out->w = d.w; out->h = d.h < 0 ? -d.h : d.h; out->bpp = d.bpp; out->stride = d.stride;
     if (d.h < 0) { out->top = (uint8_t *)bits; out->pitch = out->stride; }
-    else { out->top = (uint8_t *)bits + (long)out->stride * (out->h - 1); out->pitch = -out->stride; }
+    else { out->top = (uint8_t *)bits + (size_t)out->stride * (size_t)(out->h - 1); out->pitch = -out->stride; }
     memcpy(out->pal, d.pal, sizeof out->pal); out->ncolors = d.ncolors;
     memcpy(out->masks, d.masks, sizeof out->masks); out->bitfields = d.bitfields;
 }
@@ -707,7 +708,9 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         typedef void *(WINAPI *mv_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T);
         static void *mv_slot; mv_t const mv = (mv_t)tt_cached_builtin(&mv_slot, "kernel32", "MapViewOfFile");
         DWORD base = offset & ~0xffffu, delta = offset - base;
-        uint8_t *view = (uint8_t *)mv(section, 2 /* FILE_MAP_WRITE */, 0, base, n + delta);
+        size_t view_len = 0;
+        if (!tt::checked_add(n, (size_t)delta, &view_len)) { delete b; tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        uint8_t *view = (uint8_t *)mv(section, 2 /* FILE_MAP_WRITE */, 0, base, view_len);
         if (!view) { delete b; return nullptr; }
         b->view = view;
         mem = view + delta;
@@ -718,7 +721,7 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     }
     b->mem = mem;
     if (d.h < 0) { b->top = mem; b->pitch = b->stride; }
-    else { b->top = mem + (long)b->stride * (b->h - 1); b->pitch = -b->stride; }
+    else { b->top = mem + (size_t)b->stride * (size_t)(b->h - 1); b->pitch = -b->stride; }
     memcpy(b->pal, d.pal, sizeof b->pal); b->ncolors = d.ncolors;
     memcpy(b->masks, d.masks, sizeof b->masks); b->bitfields = d.bitfields;
     b->pal_id = gdi_new_pal_id();

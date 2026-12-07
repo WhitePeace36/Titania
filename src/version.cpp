@@ -602,7 +602,10 @@ static const char *ver_lang_lookup(DWORD lang)
 
 static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLang)
 {
-    if (!szLang || !cchLang || !tt_mem_writable(szLang, cchLang * sizeof(WCHAR))) return 0;
+    size_t bytes = 0;
+    if (!szLang || !cchLang || !tt::checked_mul((size_t)cchLang, sizeof(WCHAR), &bytes) ||
+        !tt_mem_writable(szLang, bytes))
+        return 0;
     const char *name = ver_lang_lookup(wLang);
     size_t len = strlen(name);
     size_t copy = std::min<size_t>(len, cchLang - 1);
@@ -689,9 +692,13 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
     auto copy_out = [&](const std::string &src, LPWSTR dst, UINT *plen) {
         WCHAR *w = tt_a2w(src.c_str(), -1, 65001);
         UINT need = (UINT)(w ? tt_wcslen(w) + 1 : 1);
-        if (!dst || *plen < need || !tt_mem_writable(dst, need * sizeof(WCHAR))) {
+        size_t need_bytes = 0, plen_bytes = 0;
+        if (!dst || *plen < need || !tt::checked_mul((size_t)need, sizeof(WCHAR), &need_bytes) ||
+            !tt_mem_writable(dst, need_bytes)) {
             ret |= 4u /* VFF_BUFFTOOSMALL */;
-            if (dst && *plen > 0 && w && tt_mem_writable(dst, *plen * sizeof(WCHAR))) {
+            if (dst && *plen > 0 && *plen < need && w &&
+                tt::checked_mul((size_t)*plen, sizeof(WCHAR), &plen_bytes) &&
+                tt_mem_writable(dst, plen_bytes)) {
                 memcpy(dst, w, (*plen - 1) * sizeof(WCHAR));
                 dst[*plen - 1] = 0;
             }

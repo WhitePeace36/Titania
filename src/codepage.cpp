@@ -801,11 +801,16 @@ static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
 {
     if (!s || !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
-    WCHAR *w = (WCHAR *)malloc((size_t)n * sizeof(WCHAR));
+    size_t wbytes = 0;
+    if (n > (DWORD)(INT32_MAX / 3) || !tt::checked_mul((size_t)n, sizeof(WCHAR), &wbytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WCHAR *w = (WCHAR *)malloc(wbytes);
     if (!w) return FALSE;
     int wn;
     if (to_oem) {
-        if (wide) { memcpy(w, s, (size_t)n * sizeof(WCHAR)); wn = (int)n; }
+        if (wide) { memcpy(w, s, wbytes); wn = (int)n; }
         else wn = tt_mb_to_utf16(tt_acp, (const char *)s, (int)n, w, (int)n);
         /* from UTF-16 a character may take two bytes (DBCS) or three (UTF-8): the whole conversion, as
          * Windows writes it (bug: cut at n bytes, the second character and the NUL missing) */

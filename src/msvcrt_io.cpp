@@ -110,7 +110,7 @@ int crt_lock_n(int n);
 void crt_unlock_n(int n);
 }
 
-extern "C" unsigned long *tt_crt_doserrno(void);   /* msvcrt.cpp */
+extern "C" ULONG *tt_crt_doserrno(void);   /* msvcrt.cpp */
 extern "C" void tt_crt_invalid_parameter(void);
 extern "C" void tt_crt_lock(int n);
 extern "C" void tt_crt_unlock(int n);

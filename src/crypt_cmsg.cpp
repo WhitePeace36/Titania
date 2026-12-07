@@ -277,7 +277,7 @@ bool key_transport(EVP_PKEY *k, const algid_t &alg, bool enc, const bytes &in, b
 /* ---- the parts of messages ---- */
 bytes signer_der(const signer_t &s)
 {
-    bytes v = der_int((long)s.version);
+    bytes v = der_int(s.version);
     if (s.id_choice == 2) der_put(v, 0x80, s.keyid);
     else { bytes is = s.issuer; append(is, int_le_der(s.serial.data(), s.serial.size())); der_put(v, 0x30, is); }
     append(v, algid_der(s.hash));
@@ -329,7 +329,7 @@ bytes auth_attrs_hash(const signer_t &s, const EVP_MD *md)
 }
 bytes recipient_der(const recipient_t &r)   /* key transport (the encoder makes no others) */
 {
-    bytes v = der_int((long)r.version);
+    bytes v = der_int(r.version);
     if (r.id_choice == 2) der_put(v, 0x80, r.keyid);
     else { bytes is = r.issuer; append(is, int_le_der(r.serial.data(), r.serial.size())); der_put(v, 0x30, is); }
     append(v, algid_der(r.alg));

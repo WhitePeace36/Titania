@@ -260,10 +260,10 @@ bool parse_element(const BYTE *d, size_t n, size_t *used, ctype *t, cdata **data
 {
     size_t o = 0;
     *data = nullptr;
-    while (o + sizeof(ser_hdr) <= n) {
+    while (n - o >= sizeof(ser_hdr)) {
         ser_hdr h; memcpy(&h, d + o, sizeof h);
         if (!h.id) break;   /* end of a serialized store */
-        if (o + sizeof h + h.cb > n) { *err = ERROR_INVALID_DATA; return false; }
+        if (h.cb > n - o - sizeof h) { *err = ERROR_INVALID_DATA; return false; }
         const BYTE *v = d + o + sizeof h;
         o += sizeof h + h.cb;
         if (h.id == PROP_CERT || h.id == PROP_CRL || h.id == PROP_CTL) {
@@ -1257,24 +1257,43 @@ static WINAPI BOOL tt_CertDeleteCTLFromStore(const CTL_CONTEXT *c) { return dele
 namespace {
 struct store_kpi { DWORD container, prov, type, flags, nparam, params, keyspec; };
 struct store_kpp { DWORD param, data, cb, flags; };
-std::vector<BYTE> kpi_flatten(const KEY_PROV_INFO *k)
+bool kpi_flatten(const KEY_PROV_INFO *k, std::vector<BYTE> &o)
 {
-    auto wl = [](const WCHAR *w) { size_t n = 0; if (w) while (w[n]) n++; return w ? (n + 1) * 2 : 0; };
-    size_t size = sizeof(store_kpi) + wl(k->pwszContainerName) + wl(k->pwszProvName) + k->cProvParam * sizeof(store_kpp);
-    for (DWORD i = 0; i < k->cProvParam; i++) size += k->rgProvParam[i].cbData;
-    std::vector<BYTE> o(size);
+    if (!k || (k->cProvParam && !k->rgProvParam)) return false;
+    auto wl = [](const WCHAR *w, size_t *out) -> bool {
+        if (!w) { *out = 0; return true; }
+        size_t n = 0;
+        while (w[n]) {
+            if (n >= (SIZE_MAX / 2) - 1) return false;
+            n++;
+        }
+        *out = (n + 1) * 2;
+        return true;
+    };
+    size_t cn_len = 0, pn_len = 0, pp_bytes = 0, size = sizeof(store_kpi);
+    if (!wl(k->pwszContainerName, &cn_len) || !wl(k->pwszProvName, &pn_len) ||
+        !tt::checked_mul((size_t)k->cProvParam, sizeof(store_kpp), &pp_bytes) ||
+        !tt::checked_add(size, cn_len, &size) || !tt::checked_add(size, pn_len, &size) ||
+        !tt::checked_add(size, pp_bytes, &size))
+        return false;
+    for (DWORD i = 0; i < k->cProvParam; i++) {
+        if (k->rgProvParam[i].cbData && !k->rgProvParam[i].pbData) return false;
+        if (!tt::checked_add(size, (size_t)k->rgProvParam[i].cbData, &size)) return false;
+    }
+    if (size > UINT32_MAX) return false;
+    o.assign(size, 0);
     store_kpi *h = (store_kpi *)o.data();
     store_kpp *pp = (store_kpp *)(h + 1);
-    size_t at = sizeof(store_kpi) + k->cProvParam * sizeof(store_kpp);
-    if (k->pwszContainerName) { h->container = (DWORD)at; memcpy(o.data() + at, k->pwszContainerName, wl(k->pwszContainerName)); at += wl(k->pwszContainerName); }
-    if (k->pwszProvName) { h->prov = (DWORD)at; memcpy(o.data() + at, k->pwszProvName, wl(k->pwszProvName)); at += wl(k->pwszProvName); }
+    size_t at = sizeof(store_kpi) + pp_bytes;
+    if (k->pwszContainerName) { h->container = (DWORD)at; memcpy(o.data() + at, k->pwszContainerName, cn_len); at += cn_len; }
+    if (k->pwszProvName) { h->prov = (DWORD)at; memcpy(o.data() + at, k->pwszProvName, pn_len); at += pn_len; }
     h->type = k->dwProvType; h->flags = k->dwFlags; h->nparam = k->cProvParam; h->params = k->cProvParam ? (DWORD)sizeof(store_kpi) : 0; h->keyspec = k->dwKeySpec;
     for (DWORD i = 0; i < k->cProvParam; i++) {
         pp[i] = { k->rgProvParam[i].dwParam, k->rgProvParam[i].cbData ? (DWORD)at : 0, k->rgProvParam[i].cbData, k->rgProvParam[i].dwFlags };
         if (k->rgProvParam[i].cbData) memcpy(o.data() + at, k->rgProvParam[i].pbData, k->rgProvParam[i].cbData);
         at += k->rgProvParam[i].cbData;
     }
-    return o;
+    return true;
 }
 /* the stored (offset) form -> a CRYPT_KEY_PROV_INFO with pointers, in the caller's buffer */
 BOOL kpi_out(const std::vector<BYTE> &v, void *out, DWORD *len)
@@ -1458,7 +1477,8 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         tt::ScopedLock l(p->lock);
         for (auto it = p->list.begin(); it != p->list.end(); ++it) if (it->id == id) { p->list.erase(it); break; }
     } else if (id == 2) {
-        std::vector<BYTE> v = kpi_flatten((const KEY_PROV_INFO *)data);
+        std::vector<BYTE> v;
+        if (!kpi_flatten((const KEY_PROV_INFO *)data, v)) return fail(E_INVALIDARG_);
         set_prop_raw(p, id, v.data(), v.size());
     } else if (id == 6) {
         set_prop_raw(p, id, (const BYTE *)data, 4);

@@ -365,3 +365,4 @@ tests/wine_impl_cng_dbg_tapi_473.c ^wine_impl_cng_dbg_tapi_473\b
 tests/wine_impl_sec_bt_snmp_474.c ^wine_impl_sec_bt_snmp_474\b
 src/bluetooth_bth.cpp   ^(wine_impl_sec_bt_snmp_474|export_parity|builtin)\b
 src/snmp_net_ext.cpp    ^(wine_impl_sec_bt_snmp_474|export_parity|builtin)\b
+tests/hardening_ovf_lp64_478.c ^hardening_ovf_lp64_478\b

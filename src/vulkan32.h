@@ -29,10 +29,12 @@ static void vk32_gpl_forget(VkPipeline p);
 #if defined(VK32_IMPLEMENTATION) && !defined(__x86_64__)
 static void *vk32_alloc(vk32_arena *a, size_t n)
 {
+    if (n > SIZE_MAX - sizeof(vk32_chunk) - 31) return NULL;
     n = (n + 15) & ~(size_t)15;
     if ((size_t)(a->end - a->cur) < n) {
         size_t sz = n > 16384 ? n : 16384;
         vk32_chunk *c = (vk32_chunk *)malloc(sizeof(vk32_chunk) + 16 + sz);
+        if (!c) return NULL;
         c->next = a->chunks; a->chunks = c;
         a->cur = (char *)(((uintptr_t)(c + 1) + 15) & ~(uintptr_t)15);
         a->end = a->cur + sz;
@@ -80,6 +82,7 @@ static void *vk32_chain_in(vk32_arena *a, const void *w)
         int s = vk32_lookup(n->sType);
         if (s < 0) continue;   /* newer than our headers: the host could not use it either */
         char *h = (char *)vk32_alloc(a, vk32_structs[s].hsize);
+        if (!h) return NULL;
         vk32_conv_in(a, s, (const char *)n, h);   /* converts the rest of the chain through its pNext */
         return h;
     }
@@ -333,8 +336,10 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h)
             uint32_t cnt = m->count_woff >= 0 ? *(const uint32_t *)(w + m->count_woff) : 1;
             void **hp = NULL;
             if (pp && cnt) {
-                hp = (void **)vk32_alloc(a, cnt * sizeof(void *));
-                for (uint32_t k = 0; k < cnt; k++) hp[k] = vk32_in(a, m->aux, pp[k], 1);
+                size_t bytes = 0;
+                if (!__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes))
+                    hp = (void **)vk32_alloc(a, bytes);
+                if (hp) for (uint32_t k = 0; k < cnt; k++) hp[k] = vk32_in(a, m->aux, pp[k], 1);
             }
             *(void **)(h + m->hoff) = pp ? (void *)hp : NULL;
             break;
@@ -347,7 +352,10 @@ static void *vk32_in(vk32_arena *a, int s, const void *win, uint32_t count)
 {
     if (!win || !count) return (void *)win;
     const vk32_struct *st = &vk32_structs[s];
-    char *h = (char *)vk32_alloc(a, (size_t)st->hsize * count);
+    size_t bytes = 0;
+    if (__builtin_mul_overflow((size_t)st->hsize, (size_t)count, &bytes)) return NULL;
+    char *h = (char *)vk32_alloc(a, bytes);
+    if (!h) return NULL;
     for (uint32_t i = 0; i < count; i++) vk32_conv_in(a, s, (const char *)win + i * st->wsize, h + i * st->hsize);
     return h;
 }
@@ -402,6 +410,7 @@ static void *vk32_chain_to_win(vk32_arena *a, const void *h)
         int s = vk32_lookup(n->sType);
         if (s < 0) continue;
         char *w = (char *)vk32_alloc(a, vk32_structs[s].wsize);
+        if (!w) return NULL;
         vk32_conv_to_win(a, s, w, (const char *)n);
         return w;
     }
@@ -431,8 +440,10 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h)
             uint32_t cnt = m->count_hoff >= 0 ? *(const uint32_t *)(h + m->count_hoff) : 1;
             void **wp = NULL;
             if (pp && cnt) {
-                wp = (void **)vk32_alloc(a, cnt * sizeof(void *));
-                for (uint32_t k = 0; k < cnt; k++) wp[k] = vk32_to_win(a, m->aux, pp[k], 1);
+                size_t bytes = 0;
+                if (!__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes))
+                    wp = (void **)vk32_alloc(a, bytes);
+                if (wp) for (uint32_t k = 0; k < cnt; k++) wp[k] = vk32_to_win(a, m->aux, pp[k], 1);
             }
             *(void **)(w + m->woff) = pp ? (void *)wp : NULL;
             break;
@@ -445,7 +456,10 @@ static void *vk32_to_win(vk32_arena *a, int s, const void *host, uint32_t count)
 {
     if (!host || !count) return (void *)host;
     const vk32_struct *st = &vk32_structs[s];
-    char *w = (char *)vk32_alloc(a, (size_t)st->wsize * count);
+    size_t bytes = 0;
+    if (__builtin_mul_overflow((size_t)st->wsize, (size_t)count, &bytes)) return NULL;
+    char *w = (char *)vk32_alloc(a, bytes);
+    if (!w) return NULL;
     for (uint32_t i = 0; i < count; i++) vk32_conv_to_win(a, s, w + i * st->wsize, (const char *)host + i * st->hsize);
     return w;
 }

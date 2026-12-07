@@ -65,7 +65,7 @@ HRESULT wic_copy_rect(const BYTE *src, UINT sstride, UINT w, UINT h, UINT bpp, c
     for (INT y = 0; y < r.Height; y++) {
         const BYTE *s = src + (size_t)(r.Y + y) * sstride + bit0 / 8;
         BYTE *d = dst + (size_t)y * stride;
-        size_t sbytes = wic_row_bytes(1, sstride * 8) - bit0 / 8;
+        size_t sbytes = (size_t)sstride > bit0 / 8 ? (size_t)sstride - (size_t)(bit0 / 8) : 0;
         for (UINT i = 0; i < rb; i++) {
             unsigned hi = s[i], lo = i + 1 < sbytes ? s[i + 1] : 0;
             d[i] = (BYTE)((hi << sh) | (lo >> (8 - sh)));

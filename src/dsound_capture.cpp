@@ -282,6 +282,7 @@ public:
         Fmt f;
         if (parse_format(w, &f) != DS_OK_) return DSERR_BADFORMAT;
         if (desc->dwSize == sizeof(DSCBUFFERDESC) && desc->dwFXCount) return DSERR_FXUNAVAILABLE;   /* no AEC/noise suppression */
+        if (desc->dwBufferBytes > UINT32_MAX - (f.block - 1)) return DSERR_INVALIDPARAM;
         CaptureBuffer *b = new CaptureBuffer();
         b->block = f.block;
         b->len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;

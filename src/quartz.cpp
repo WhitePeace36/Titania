@@ -200,7 +200,7 @@ public:
         if (got) *got = i;
         return i == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { if (pos_ + n > f_.size()) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumFilters_ **out) override { if (!out) return E_POINTER; *out = new EnumFilters(f_, pos_); return S_OK; }
 };

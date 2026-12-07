@@ -493,7 +493,9 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     }
     uint8_t *buf = nullptr;
     if (!st) {
-        if (object) {
+        if (len > 0x7FFFFFF0u || len > SIZE_MAX - 8) {
+            st = RPC_S_OUT_OF_MEMORY;
+        } else if (object) {
             c.msg.BufferLength = (unsigned)len;
             c.msg.ProcNum = pr.procnum;
             HRESULT hr = chan->GetBuffer(&c.msg, *iid);
@@ -687,7 +689,9 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
         size_t len = (size_t)(uintptr_t)m.Buffer;
         uint8_t *buf = nullptr;
         if (!st) {
-            if (chan) {
+            if (len > 0x7FFFFFF0u || len > SIZE_MAX - 8) {
+                st = RPC_S_OUT_OF_MEMORY;
+            } else if (chan) {
                 msg->BufferLength = (unsigned)len;
                 HRESULT hr = chan->GetBuffer(msg, *iid);
                 if (hr < 0) st = (DWORD)hr;

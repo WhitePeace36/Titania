@@ -400,7 +400,7 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
-        if (pos_ + n > pins_.size()) { pos_ = pins_.size(); return S_FALSE; }
+        if (n > pins_.size() - pos_) { pos_ = pins_.size(); return S_FALSE; }
         pos_ += n;
         return S_OK;
     }
@@ -435,7 +435,7 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
-        if (pos_ + n > types_.size()) { pos_ = types_.size(); return S_FALSE; }
+        if (n > types_.size() - pos_) { pos_ = types_.size(); return S_FALSE; }
         pos_ += n;
         return S_OK;
     }

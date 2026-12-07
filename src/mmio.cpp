@@ -464,19 +464,24 @@ static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
 static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
 {
     mmio *m = get(h);
-    if (!m || n < 0 || (m->info.dwFlags & MMIO_RWMODE) == MMIO_READ) return -1;
+    if (!m || n < 0 || (n > 0 && !buf) || (m->info.dwFlags & MMIO_RWMODE) == MMIO_READ) return -1;
     if (m->mem) {
         LONG pos = cur_pos(m);
-        if (pos + n > m->info.cchBuffer) {
+        if (pos < 0) return -1;
+        int64_t end = (int64_t)pos + (int64_t)n;
+        if (end > INT32_MAX) return -1;
+        if (end > (int64_t)m->info.cchBuffer) {
             if (!m->can_expand || !m->own_buf) return -1;
-            LONG nsz = pos + n + (LONG)m->info.adwInfo[0];
+            int64_t nsz64 = end + (int64_t)m->info.adwInfo[0];
+            if (nsz64 > INT32_MAX || (uint64_t)nsz64 > SIZE_MAX) return -1;
+            LONG nsz = (LONG)nsz64;
             char *nb = (char *)realloc(m->info.pchBuffer, (size_t)nsz);
             if (!nb) return -1;
             LONG endr = (LONG)(m->info.pchEndRead - m->info.pchBuffer);
             m->info.pchBuffer = nb; m->info.cchBuffer = nsz;
             m->info.pchNext = nb + pos; m->info.pchEndRead = nb + endr; m->info.pchEndWrite = nb + nsz;
         }
-        memcpy(m->info.pchNext, buf, (size_t)n);
+        if (n) memcpy(m->info.pchNext, buf, (size_t)n);
         m->info.pchNext += n;
         if (m->info.pchNext > m->info.pchEndRead) m->info.pchEndRead = m->info.pchNext;
         return n;

@@ -70,7 +70,7 @@
 extern char **environ;
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 std::vector<tt_procinfo> tt_proclist(void);   /* proclist.cpp */
-long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
+LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
                                 char *subject, size_t subject_size, char *org, char *cn);
 
 bool tt_registry_environment(bool path_only);   /* process.cpp: the registry environment (Path only: re-read after an install) */
@@ -657,9 +657,9 @@ std::vector<unsigned char> pem_to_der(const char *pem, size_t len)
     X509_free(x);
     return der;
 }
-const char *trust_text(long r)
+const char *trust_text(LONG r)
 {
-    switch ((unsigned long)r) {
+    switch ((DWORD)r) {
     case 0x800B0100: return "it is not signed";
     case 0x80096010: return "its signature does not match its contents (changed or damaged)";
     case 0x800B0109: return "it is not signed by Microsoft (the certificate chain does not end at Microsoft's root)";
@@ -1078,7 +1078,7 @@ bool verify(const Entry &e, const std::string &path, const std::string &pin, con
     for (const auto &d : ders) if (!d.empty()) { roots.push_back(d.data()); lens.push_back(d.size()); }
     if (roots.empty()) { why = "the trusted root certificate could not be read"; return false; }
     char subject[512], org[256], cn[256];
-    long r = tt_authenticode_check_file(path.c_str(), roots.data(), lens.data(), (int)roots.size(), subject, sizeof subject, org, cn);
+    LONG r = tt_authenticode_check_file(path.c_str(), roots.data(), lens.data(), (int)roots.size(), subject, sizeof subject, org, cn);
     if (r) { why = std::string("the signature check failed: ") + trust_text(r); return false; }
     /* review 73a F7: exact names, not a substring of the one-line subject ("O=Microsoft Corporation Xyz",
      * a CN that contains "/O=Microsoft Corporation") */

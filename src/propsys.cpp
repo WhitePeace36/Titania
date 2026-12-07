@@ -1794,8 +1794,10 @@ static WINAPI HRESULT tt_PropVariantToUInt32Vector(const PROPVARIANT *ppropvar, 
     if (v.vt == (VT_VECTOR | VT_UI4)) {
         ULONG n = v.ca.cElems;
         if (n > 0 && !v.ca.pElems) return E_INVALIDARG_;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(ULONG), &bytes)) return E_INVALIDARG_;
         if (n > crgn) return HRESULT_INSUFFICIENT_BUFFER_;
-        if (n > 0) memcpy(prgn, v.ca.pElems, (size_t)n * sizeof(ULONG));
+        if (n > 0) memcpy(prgn, v.ca.pElems, bytes);
         *pcElem = n;
         return S_OK;
     }
@@ -1810,12 +1812,14 @@ static WINAPI HRESULT tt_PropVariantToUInt32Vector(const PROPVARIANT *ppropvar, 
         int64_t diff = (int64_t)ub - (int64_t)lb + 1;
         if (diff < 0 || diff > 0xFFFFFFFFLL) return E_INVALIDARG_;
         ULONG n = (ULONG)diff;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(ULONG), &bytes)) return E_INVALIDARG_;
         if (n > crgn) return HRESULT_INSUFFICIENT_BUFFER_;
         if (n > 0) {
             void *data = nullptr;
             hr = sa_access(psa, &data);
             if (hr < 0) return hr;
-            memcpy(prgn, data, (size_t)n * sizeof(ULONG));
+            memcpy(prgn, data, bytes);
             sa_unaccess(psa);
         }
         *pcElem = n;

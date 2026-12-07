@@ -1789,6 +1789,7 @@ run "eat_sparse_p4_471 (13 satellites 100% Wine .spec EAT closure: rpcrt4/iphlpa
 run "eat_sparse_grouped_472 (100% Wine .spec PE EAT parity across 6 grouped security/SFC satellites + 12 small isolated satellites)" "EAT_SPARSE_GROUPED_472 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_grouped_472.exe
 run "eat_sparse_p3_470 (11 sparse satellites -> 100% Wine spec EAT parity: esent/rasapi32/mscms/t2embed/coremessaging/twinapi.appcore/bcp47langs/activeds/srvcli/windows.networking.*)" "EAT_SPARSE_P3_470 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p3_470.exe
 run "wine_impl_cng_dbg_tapi_473 (bcrypt 62/62 CNG config, ncrypt 138/138 DPAPI-NG + KeyProtector + 34 Ssl* OpenSSL provider, dbghelp 215+ SRCSRV/symbols/minidump, tapi32 183/183 line/phone/translate)" "WINE_IMPL_CNG_DBG_TAPI_473 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wine_impl_cng_dbg_tapi_473.exe
+run "hardening_ovf_lp64_478 (i386/x64 mul/add/signed overflow & LP64 ABI hardening: DPAPI, version, wininet, user32, mmio, gdi, codepage, crypt_asn1, msvcrt __doserrno, cryptnet, updown, propsys)" "HARDENING_OVF_LP64_478 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania hardening_ovf_lp64_478.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

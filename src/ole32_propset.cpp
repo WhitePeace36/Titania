@@ -490,11 +490,12 @@ bool get_value(In &r, PV &v, UINT cp, int depth)
         size_t es = elem_size(b);
         uint32_t n = r.u32();
         /* every element takes at least its smallest encoding in the stream: that bounds the allocation */
-        if (r.bad || !es || n > (r.n - r.at) / min_wire(b)) return false;
+        size_t total = 0;
+        if (r.bad || !es || n > (r.n - r.at) / min_wire(b) || !tt::checked_mul((size_t)n, es, &total)) return false;
         v.vt = vt;
         if (n) {
-            if (!(v.ca.p = co_alloc((size_t)n * es))) return false;
-            memset(v.ca.p, 0, (size_t)n * es);
+            if (!(v.ca.p = co_alloc(total))) return false;
+            memset(v.ca.p, 0, total);
         }
         for (uint32_t i = 0; i < n; i++) {
             if (!get_elem(r, b, (uint8_t *)v.ca.p + i * es, cp, depth)) { v.ca.n = i; pv_clear(&v); return false; }

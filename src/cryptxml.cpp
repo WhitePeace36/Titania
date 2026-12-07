@@ -2827,7 +2827,9 @@ static WINAPI HRESULT tt_CryptXmlCreateReference(HCRYPTXML_ hCryptXml, DWORD dwF
 
     std::vector<std::string> tf_uris;
     if (cTransform > 0) {
-        if (!tt_probe_read_range(rgTransform, (size_t)cTransform * sizeof(*rgTransform), &pst))
+        size_t tf_bytes = 0;
+        if (!rgTransform || cTransform > 64u || !tt::checked_mul((size_t)cTransform, sizeof(*rgTransform), &tf_bytes) ||
+            !tt_probe_read_range(rgTransform, tf_bytes, &pst))
             return HR_E_INVALIDARG;
         for (ULONG i = 0; i < cTransform; i++) {
             CRYPT_XML_ALGORITHM_ ta{};

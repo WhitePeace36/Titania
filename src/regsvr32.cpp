@@ -21,7 +21,7 @@ bool opt_eq(const WCHAR *a, const char *b)
     for (; *a && *b; a++, b++) if (tolower(*a < 128 ? (int)*a : 0) != tolower((unsigned char)*b)) return false;
     return !*a && !*b;
 }
-void message(bool silent, UINT icon, const char *fmt, const char *dll, unsigned long code = 0)
+void message(bool silent, UINT icon, const char *fmt, const char *dll, DWORD code = 0)
 {
     char b[1024];
     snprintf(b, sizeof b, fmt, dll, code);
@@ -64,7 +64,7 @@ int regsvr32_main()
         HANDLE m = api<HANDLE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW")(d, nullptr, 0x8);
         if (!m) {
             DWORD e = api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError")();
-            message(silent, 0x10, "The module \"%s\" failed to load (error %lu).", name.c_str(), e);
+            message(silent, 0x10, "The module \"%s\" failed to load (error %u).", name.c_str(), e);
             rc = 3;
             continue;
         }
@@ -76,7 +76,7 @@ int regsvr32_main()
         if (unreg && install) {
             inst_t f = (inst_t)proc("DllInstall");
             if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
-            else if (LONG hr = f(FALSE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08lx.", name.c_str(), (unsigned long)hr); rc = 5; ok = false; }
+            else if (LONG hr = f(FALSE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
         }
         if (ok && !noreg) {
             const char *ep = unreg ? "DllUnregisterServer" : "DllRegisterServer";
@@ -85,14 +85,14 @@ int regsvr32_main()
                 char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the entry-point %s was not found.", ep);
                 message(silent, 0x10, b, name.c_str()); rc = 4; ok = false;
             } else if (LONG hr = f()) {
-                char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the call to %s failed with error code 0x%%08lx.", ep);
-                message(silent, 0x10, b, name.c_str(), (unsigned long)hr); rc = 5; ok = false;
+                char b[128]; snprintf(b, sizeof b, "The module \"%%s\" was loaded but the call to %s failed with error code 0x%%08x.", ep);
+                message(silent, 0x10, b, name.c_str(), (DWORD)hr); rc = 5; ok = false;
             }
         }
         if (ok && install && !unreg) {
             inst_t f = (inst_t)proc("DllInstall");
             if (!f) { message(silent, 0x10, "The module \"%s\" was loaded but the entry-point DllInstall was not found.", name.c_str()); rc = 4; ok = false; }
-            else if (LONG hr = f(TRUE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08lx.", name.c_str(), (unsigned long)hr); rc = 5; ok = false; }
+            else if (LONG hr = f(TRUE, cmdline)) { message(silent, 0x10, "DllInstall in \"%s\" failed with error code 0x%08x.", name.c_str(), (DWORD)hr); rc = 5; ok = false; }
         }
         if (ok) message(silent, 0x40, unreg ? "DllUnregisterServer in %s succeeded." : "DllRegisterServer in %s succeeded.", name.c_str());
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "FreeLibrary")(m);

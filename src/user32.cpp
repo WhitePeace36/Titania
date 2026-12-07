@@ -465,7 +465,7 @@ static bool class_field(HWND h, int idx, int size, tt_window **out)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
-    if (idx >= 0 && idx + size > w->cls->cls_extra) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return false; }
+    if (idx >= 0 && (int64_t)idx + (int64_t)size > (int64_t)w->cls->cls_extra) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return false; }
     *out = w;
     return true;
 }

@@ -342,15 +342,22 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x020A: wheel(u, wp); return 0;
     case 0x0100: if ((ud_style(u) & UDS_ARROWKEYS) && enabled(h)) return key_pressed(u, wp); return 0;
     case 0x0400 + 108: {   /* UDM_GETACCEL */
-        if (wp && lp) { size_t n = wp < u->accel.size() ? wp : u->accel.size(); memcpy((void *)lp, u->accel.data(), n * sizeof(UDACCEL_)); }
+        if (wp && lp) {
+            size_t n = wp < u->accel.size() ? wp : u->accel.size();
+            if (n && tt_mem_writable((void *)lp, n * sizeof(UDACCEL_)))
+                memcpy((void *)lp, u->accel.data(), n * sizeof(UDACCEL_));
+        }
         return (LRESULT)u->accel.size();
     }
-    case 0x0400 + 107:   /* UDM_SETACCEL */
-        u->accel.clear();
-        if (!wp) return TRUE;
-        if (!lp) return FALSE;
+    case 0x0400 + 107: {   /* UDM_SETACCEL */
+        if (!wp) { u->accel.clear(); return TRUE; }
+        size_t bytes = 0;
+        if (!lp || wp > 4096 || !tt::checked_mul((size_t)wp, sizeof(UDACCEL_), &bytes) ||
+            !tt_mem_readable((const void *)lp, bytes))
+            return FALSE;
         u->accel.assign((const UDACCEL_ *)lp, (const UDACCEL_ *)lp + wp);
         return TRUE;
+    }
     case 0x0400 + 110: return u->base;   /* UDM_GETBASE */
     case 0x0400 + 109: {   /* UDM_SETBASE: 10 or 16, else 0 */
         if (wp != 10 && wp != 16) return 0;

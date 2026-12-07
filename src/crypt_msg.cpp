@@ -298,17 +298,38 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
 {
     (void)res; (void)prompt; (void)flags;
     unsigned char key[32];
-    if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!in || !out || (in->cbData && !in->pbData) || (entropy && entropy->cbData && !entropy->pbData)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (in->cbData > (DWORD)INT32_MAX || (entropy && entropy->cbData > (DWORD)INT32_MAX)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint64_t dl64 = 0;
+    if (desc) {
+        size_t dlen = tt_wcslen(desc);
+        if (dlen > (size_t)((INT32_MAX - 36) / 2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        dl64 = (uint64_t)(dlen + 1) * 2u;
+    }
+    uint64_t hdr64 = 8u + dl64;
+    uint64_t total64 = hdr64 + 12u + 16u + (uint64_t)in->cbData;
+    if (total64 > (uint64_t)INT32_MAX || total64 > (uint64_t)SIZE_MAX) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD dl = (DWORD)dl64, hdr = (DWORD)hdr64, total = (DWORD)total64;
     if (!dpapi_key(key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    DWORD dl = desc ? (DWORD)(tt_wcslen(desc) + 1) * 2 : 0, hdr = 8 + dl, total = hdr + 12 + 16 + in->cbData;
     BYTE *b = (BYTE *)tt_local_alloc(total, false);
+    if (!b) { OPENSSL_cleanse(key, 32); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     memcpy(b, "TTDP", 4); memcpy(b + 4, &dl, 4); if (dl) memcpy(b + 8, desc, dl);
     BYTE *nonce = b + hdr, *tag = nonce + 12, *ct = tag + 16;
     if (!fill_random(nonce, 12)) { OPENSSL_cleanse(key, 32); tt_heap_free(b); return FALSE; }
-    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l;
-    int ok = EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, b, (int)hdr);
+    EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
+    int ok = c != NULL && EVP_EncryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_EncryptUpdate(c, NULL, &l, b, (int)hdr);
     if (ok && entropy && entropy->cbData) ok = EVP_EncryptUpdate(c, NULL, &l, entropy->pbData, (int)entropy->cbData);
-    ok = ok && EVP_EncryptUpdate(c, ct, &l, in->pbData, (int)in->cbData) && EVP_EncryptFinal_ex(c, ct + l, &l) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag);
+    l = 0;
+    ok = ok && (!in->cbData || EVP_EncryptUpdate(c, ct, &l, in->pbData, (int)in->cbData)) && EVP_EncryptFinal_ex(c, ct + l, &l2) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_GET_TAG, 16, tag);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
     if (!ok) { tt_heap_free(b); tt_set_last_error(NTE_BAD_KEY_); return FALSE; }
     out->cbData = total; out->pbData = b;
@@ -319,20 +340,30 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     (void)res; (void)prompt; (void)flags;
     unsigned char key[32];
     if (!in || !out || !in->pbData || in->cbData < 36 || memcmp(in->pbData, "TTDP", 4)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (entropy && entropy->cbData && (!entropy->pbData || entropy->cbData > (DWORD)INT32_MAX)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     DWORD dl; memcpy(&dl, in->pbData + 4, 4);
+    if (dl > in->cbData - 36 || dl > (DWORD)(INT32_MAX - 8)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     DWORD hdr = 8 + dl;
-    if (dl > in->cbData || hdr + 28 > in->cbData) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    DWORD clen = in->cbData - hdr - 28;
+    if (clen > (DWORD)INT32_MAX) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (!dpapi_key(key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    BYTE *nonce = in->pbData + hdr, *tag = nonce + 12, *ct = tag + 16; DWORD clen = in->cbData - hdr - 28;
+    BYTE *nonce = in->pbData + hdr, *tag = nonce + 12, *ct = tag + 16;
     BYTE *p = (BYTE *)tt_local_alloc(clen ? clen : 1, false);
+    if (!p) { OPENSSL_cleanse(key, 32); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
-    int ok = EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, in->pbData, (int)hdr);
+    int ok = c != NULL && EVP_DecryptInit_ex(c, EVP_aes_256_gcm(), NULL, key, nonce) && EVP_DecryptUpdate(c, NULL, &l, in->pbData, (int)hdr);
     if (ok && entropy && entropy->cbData) ok = EVP_DecryptUpdate(c, NULL, &l, entropy->pbData, (int)entropy->cbData);
-    ok = ok && EVP_DecryptUpdate(c, p, &l, ct, (int)clen) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, tag) && EVP_DecryptFinal_ex(c, p + l, &l2);
+    l = 0;
+    ok = ok && (!clen || EVP_DecryptUpdate(c, p, &l, ct, (int)clen)) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_GCM_SET_TAG, 16, tag) && EVP_DecryptFinal_ex(c, p + l, &l2);
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
     if (!ok) { if (clen) OPENSSL_cleanse(p, clen); tt_heap_free(p); tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (desc) {
+        WCHAR *d = (WCHAR *)tt_local_alloc(dl ? dl : 2, true);
+        if (!d) { if (clen) OPENSSL_cleanse(p, clen); tt_heap_free(p); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (dl) memcpy(d, in->pbData + 8, dl);
+        *desc = d;
+    }
     out->cbData = clen; out->pbData = p;
-    if (desc) { *desc = (WCHAR *)tt_local_alloc(dl ? dl : 2, true); if (dl) memcpy(*desc, in->pbData + 8, dl); }
     return TRUE;
 }
 /* CryptProtectMemory: AES-256-CBC in place under a key of the process (SAME_PROCESS), or of the
@@ -714,24 +745,24 @@ bool indirect_digest_der(const std::vector<unsigned char> &der, const EVP_MD **m
 } // namespace cr
 namespace {
 /* the signer's checks: messageDigest over the content's value bytes, signature over the attributes */
-long verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
+LONG verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool whole, X509 **signer_out)
 {
-    if (!p7 || !p7->d.sign) return 0x800B0100;
+    if (!p7 || !p7->d.sign) return (LONG)0x800B0100;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(p7);
-    if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
+    if (!sis || sk_PKCS7_SIGNER_INFO_num(sis) < 1) return (LONG)0x800B0100;   /* TRUST_E_NOSIGNATURE */
     PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
     X509 *signer = X509_find_by_issuer_and_serial(p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
-    if (!signer) return 0x800B0100;
+    if (!signer) return (LONG)0x800B0100;
     if (signer_out) *signer_out = signer;
     const EVP_MD *md = EVP_get_digestbyobj(si->digest_alg->algorithm);
-    if (!md) return 0x80096010;
+    if (!md) return (LONG)0x80096010;
     /* the content's value: without the outer tag and length */
     const unsigned char *p = content.data(); long l = (long)content.size(); int tag, cls;
-    if (!whole && ASN1_get_object(&p, &l, &tag, &cls, (long)content.size()) & 0x80) return 0x80096010;
+    if (!whole && ASN1_get_object(&p, &l, &tag, &cls, (long)content.size()) & 0x80) return (LONG)0x80096010;
     unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
     EVP_Digest(p, (size_t)l, h, &hl, md, NULL);
     const ASN1_OCTET_STRING *want = PKCS7_digest_from_attributes(si->auth_attr);
-    if (!want || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return 0x80096010;   /* TRUST_E_BAD_DIGEST */
+    if (!want || (unsigned)asn1_len(want) != hl || memcmp(ASN1_STRING_get0_data(want), h, hl)) return (LONG)0x80096010;   /* TRUST_E_BAD_DIGEST */
     unsigned char *abuf = NULL;
     int alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf, ASN1_ITEM_rptr(PKCS7_ATTR_VERIFY));
     EVP_MD_CTX *c = EVP_MD_CTX_new();
@@ -739,7 +770,7 @@ long verify_signer(PKCS7 *p7, const std::vector<unsigned char> &content, bool wh
              EVP_DigestVerify(c, ASN1_STRING_get0_data(si->enc_digest), (size_t)asn1_len(si->enc_digest), abuf, (size_t)alen) == 1;
     EVP_MD_CTX_free(c);
     OPENSSL_free(abuf);
-    return ok ? 0 : 0x80096010;
+    return ok ? 0 : (LONG)0x80096010;
 }
 } // namespace
 namespace cr {
@@ -830,9 +861,9 @@ namespace {
  * (partial: an issuer is in neither the signature nor the stores; or cyclic) or CERT_E_WRONG_USAGE. With a
  * verified timestamp the chain is judged at its time (CERT_CHAIN_TIMESTAMP_TIME, as wintrust does), which
  * decides whether a root Microsoft disabled later still anchors it. Validity periods aside. */
-long chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uint64_t ts, DWORD flags)
+LONG chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uint64_t ts, DWORD flags)
 {
-    if (!signer) return 0x800B010A;   /* CERT_E_CHAINING */
+    if (!signer) return (LONG)0x800B010A;   /* CERT_E_CHAINING */
     typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
     typedef void (WINAPI *free_t)(const void *);
     const char *oids[] = { usage };
@@ -841,39 +872,39 @@ long chain_check(void *store, const CERT_CONTEXT *signer, const char *usage, uin
     FT t; memcpy(&t, &ts, sizeof t);
     if (ts) flags |= 0x200 /* CERT_CHAIN_TIMESTAMP_TIME */;
     const void *chain = nullptr;
-    long bad = 0x800B010A;   /* fail closed if CertGetCertificateChain fails */
+    LONG bad = (LONG)0x800B010A;   /* fail closed if CertGetCertificateChain fails */
     auto get_chain = (chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain");
     if (get_chain && get_chain(nullptr, signer, ts ? &t : nullptr, store, &para, flags, nullptr, &chain) && chain) {
         struct TS { DWORD e, i; };
         struct CC { DWORD cbSize; TS ts; };
         DWORD e = ((const CC *)chain)->ts.e;
         bad = 0;
-        if (e & 0x4000000 /* CERT_TRUST_IS_EXPLICIT_DISTRUST */) bad = 0x800B0111;   /* TRUST_E_EXPLICIT_DISTRUST */
-        else if (e & 0x8 /* CERT_TRUST_IS_NOT_SIGNATURE_VALID (weak hashes too) */) bad = 0x80096004;   /* TRUST_E_CERT_SIGNATURE */
-        else if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = 0x800B010A;           /* CERT_E_CHAINING */
-        else if (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) bad = 0x800B0109; /* CERT_E_UNTRUSTEDROOT */
-        else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = 0x800B010A;
-        else if (e & 0x10 /* CERT_TRUST_IS_NOT_VALID_FOR_USAGE */) bad = 0x800B0110;   /* CERT_E_WRONG_USAGE */
-        else if (e & 0x400 /* CERT_TRUST_INVALID_BASIC_CONSTRAINTS */) bad = 0x80096019;   /* TRUST_E_BASIC_CONSTRAINTS */
-        else if (e & 0x200 /* CERT_TRUST_INVALID_POLICY_CONSTRAINTS */) bad = 0x800B0113;  /* CERT_E_INVALID_POLICY */
-        else if (e & 0x8000000 /* CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT */) bad = 0x800B0105;   /* CERT_E_CRITICAL */
-        else if (e & 0x4 /* CERT_TRUST_IS_REVOKED */) bad = 0x800B010C;           /* CERT_E_REVOKED */
+        if (e & 0x4000000 /* CERT_TRUST_IS_EXPLICIT_DISTRUST */) bad = (LONG)0x800B0111;   /* TRUST_E_EXPLICIT_DISTRUST */
+        else if (e & 0x8 /* CERT_TRUST_IS_NOT_SIGNATURE_VALID (weak hashes too) */) bad = (LONG)0x80096004;   /* TRUST_E_CERT_SIGNATURE */
+        else if (e & 0x80 /* CERT_TRUST_IS_CYCLIC */) bad = (LONG)0x800B010A;           /* CERT_E_CHAINING */
+        else if (e & 0x20 /* CERT_TRUST_IS_UNTRUSTED_ROOT */) bad = (LONG)0x800B0109; /* CERT_E_UNTRUSTEDROOT */
+        else if (e & 0x10000 /* CERT_TRUST_IS_PARTIAL_CHAIN */) bad = (LONG)0x800B010A;
+        else if (e & 0x10 /* CERT_TRUST_IS_NOT_VALID_FOR_USAGE */) bad = (LONG)0x800B0110;   /* CERT_E_WRONG_USAGE */
+        else if (e & 0x400 /* CERT_TRUST_INVALID_BASIC_CONSTRAINTS */) bad = (LONG)0x80096019;   /* TRUST_E_BASIC_CONSTRAINTS */
+        else if (e & 0x200 /* CERT_TRUST_INVALID_POLICY_CONSTRAINTS */) bad = (LONG)0x800B0113;  /* CERT_E_INVALID_POLICY */
+        else if (e & 0x8000000 /* CERT_TRUST_HAS_NOT_SUPPORTED_CRITICAL_EXT */) bad = (LONG)0x800B0105;   /* CERT_E_CRITICAL */
+        else if (e & 0x4 /* CERT_TRUST_IS_REVOKED */) bad = (LONG)0x800B010C;           /* CERT_E_REVOKED */
         ((free_t)tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(chain);
     }
     return bad;
 }
 /* Verify the chain of the OpenSSL-verified signer directly, using the PKCS#7's embedded certs/CRLs
  * rather than re-decoding the PKCS#7 with a second parser (avoids ASN.1/X509_NAME differentials). */
-long chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls, const char *usage, uint64_t ts, DWORD flags)
+LONG chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls, const char *usage, uint64_t ts, DWORD flags)
 {
-    if (!signer) return 0x800B010A;   /* CERT_E_CHAINING */
+    if (!signer) return (LONG)0x800B010A;   /* CERT_E_CHAINING */
     unsigned char *sder = nullptr;
     int sdl = i2d_X509(signer, &sder);
     const CERT_CONTEXT *cc = sdl > 0 ? cert_create(sder, (size_t)sdl) : nullptr;
     OPENSSL_free(sder);
-    if (!cc) return 0x800B010A;
+    if (!cc) return (LONG)0x800B010A;
     void *store = store_new_memory();
-    if (!store) { cert_free(cc); return 0x800B010A; }
+    if (!store) { cert_free(cc); return (LONG)0x800B010A; }
     typedef BOOL (WINAPI *add_cert_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
     typedef BOOL (WINAPI *add_crl_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CRL_CONTEXT **);
     auto add_cert = (add_cert_t)tt_builtin_lookup("crypt32", "CertAddEncodedCertificateToStore");
@@ -896,7 +927,7 @@ long chain_verdict(X509 *signer, STACK_OF(X509) *certs, STACK_OF(X509_CRL) *crls
         OPENSSL_free(der);
     }
     if (has_crl) flags |= 0x40000000u;   /* CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT */
-    long bad = chain_check(store, cc, usage, ts, flags);
+    LONG bad = chain_check(store, cc, usage, ts, flags);
     store_close(store);
     cert_free(cc);
     return bad;
@@ -1038,19 +1069,19 @@ void verdict_remember(const unsigned char key[32])
     verdicts->push_back(v);
 }
 /* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
-long verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0,
+LONG verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0,
                std::vector<unsigned char> *verified_signer_der = nullptr)
 {
     std::vector<unsigned char> sig;
-    if (!file_signature(f, &sig)) return 0x800B0100;   /* TRUST_E_NOSIGNATURE */
+    if (!file_signature(f, &sig)) return (LONG)0x800B0100;   /* TRUST_E_NOSIGNATURE */
     p7msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return 0x80096010;
+    if (!m) return (LONG)0x80096010;
     std::vector<unsigned char> content, want, have;
     const EVP_MD *md = nullptr;
-    long r = 0;
+    LONG r = 0;
     bool whole = true;
-    if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = 0x80096010;
-    else if (!file_image_hash(f, md, have) || have != want) r = 0x80096010;   /* the file was changed after signing */
+    if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = (LONG)0x80096010;
+    else if (!file_image_hash(f, md, have) || have != want) r = (LONG)0x80096010;   /* the file was changed after signing */
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
     if (signer && verified_signer_der) {
@@ -1087,7 +1118,7 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
         TT_TRACE("WinVerifyTrust(%s): signed by %s, chain %s\n", name.c_str(), sub, ok == 1 ? "trusted" : X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx)));
         X509_STORE_CTX_free(ctx); X509_STORE_free(trust);
     }
-    if (r) TT_TRACE("WinVerifyTrust(%s): %#lx\n", name.c_str(), r);
+    if (r) TT_TRACE("WinVerifyTrust(%s): %#x\n", name.c_str(), (unsigned)(DWORD)r);
     PKCS7_free(m->p7); delete m;
     return r;
 }
@@ -1101,7 +1132,7 @@ long verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
  * Returns 0 or a TRUST_E_ and CERT_E_ code; the signer's subject ("/C=US/.../O=Microsoft
  * Corporation/CN=...") goes to subject, its organization and common name, each exactly as the one
  * such RDN holds it ("" when there is none or more than one), to org and cn (each 256 bytes). */
-long tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
+LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
                                 char *subject, size_t subject_size, char *org, char *cn)
 {
     if (subject && subject_size) subject[0] = 0;
@@ -1110,21 +1141,21 @@ long tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     std::vector<unsigned char> f;
     {
         int fd = open(unix_path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return 0x80092003;   /* CRYPT_E_FILE_ERROR */
+        if (fd < 0) return (LONG)0x80092003;   /* CRYPT_E_FILE_ERROR */
         struct stat st;
-        if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return 0x80092003; }
+        if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return (LONG)0x80092003; }
         f.resize((size_t)st.st_size);
         size_t got = 0;
         while (got < f.size()) { ssize_t r = read(fd, f.data() + got, f.size() - got); if (r <= 0) break; got += (size_t)r; }
         close(fd);
-        if (got != f.size()) return 0x80092003;
+        if (got != f.size()) return (LONG)0x80092003;
     }
-    long r = verify_pe(f, unix_path, false);   /* the chain is checked below, against the given roots only */
+    LONG r = verify_pe(f, unix_path, false);   /* the chain is checked below, against the given roots only */
     if (r) return r;
     std::vector<unsigned char> sig;
     file_signature(f, &sig);
     p7msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return 0x80096010;
+    if (!m) return (LONG)0x80096010;
     STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
     PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
     X509 *signer = X509_find_by_issuer_and_serial(m->p7->d.sign->cert, si->issuer_and_serial->issuer, si->issuer_and_serial->serial);
@@ -1141,14 +1172,14 @@ long tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
     if (ok != 1) {
         int e = X509_STORE_CTX_get_error(ctx);
         r = e == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY || e == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN ||
-            e == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT || e == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT ? 0x800B0109 /* CERT_E_UNTRUSTEDROOT */
-                                                                                                  : 0x800B010A; /* CERT_E_CHAINING */
+            e == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT || e == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT ? (LONG)0x800B0109 /* CERT_E_UNTRUSTEDROOT */
+                                                                                                  : (LONG)0x800B010A; /* CERT_E_CHAINING */
         TT_TRACE("authenticode %s: chain: %s\n", unix_path, X509_verify_cert_error_string(e));
     } else {
         /* code signing listed in the extended key usage (review 73a F7: a leaf without the extension
          * passed, X509_get_extended_key_usage reports every usage then) */
         uint32_t xku = X509_get_extended_key_usage(signer);
-        if (!(X509_get_extension_flags(signer) & EXFLAG_XKUSAGE) || !(xku & XKU_CODE_SIGN)) r = 0x800B0110;   /* CERT_E_WRONG_USAGE */
+        if (!(X509_get_extension_flags(signer) & EXFLAG_XKUSAGE) || !(xku & XKU_CODE_SIGN)) r = (LONG)0x800B0110;   /* CERT_E_WRONG_USAGE */
     }
     if (subject && subject_size) X509_NAME_oneline(X509_get_subject_name(signer), subject, (int)subject_size);
     const X509_NAME *sn = X509_get_subject_name(signer);
@@ -1439,10 +1470,10 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
         char g[40] = "NULL";
         if (action && tt_mem_readable(action, sizeof *action))
             snprintf(g, sizeof g, "%08x-%04x-%04x-%02x%02x", (unsigned)action->a, action->b, action->c, action->d[0], action->d[1]);
-        tt_log("WinVerifyTrust(%s, action %s, state action %u, prov flags %#x) from %p -> %#lx\n", subj.c_str(), g,
+        tt_log("WinVerifyTrust(%s, action %s, state action %u, prov flags %#x) from %p -> %#x\n", subj.c_str(), g,
                (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwStateAction : 0u,
                (d && tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) ? (unsigned)d->dwProvFlags : 0u,
-               __builtin_return_address(0), (long)r);
+               __builtin_return_address(0), (unsigned)(DWORD)r);
     }
     return r;
 }
@@ -1491,18 +1522,18 @@ static LONG win_verify_trust(const GUID *action, void *data)
             member_ptr = &member_bytes;
         }
 
-        long r = 0;
+        LONG r = 0;
         std::vector<unsigned char> verified_signer_der;
         if (!catalog_match_member(cat, ci->pcwszMemberTag, calc_hash, calc_hash_len, member_ptr)) {
-            r = 0x80096010; /* TRUST_E_BAD_DIGEST */
+            r = (LONG)0x80096010; /* TRUST_E_BAD_DIGEST */
         } else {
             p7msg *m = msg_from_der(cat.data(), cat.size());
             if (!m) {
-                r = 0x800B0100;
+                r = (LONG)0x800B0100;
             } else {
                 std::vector<unsigned char> content; bool whole = true;
                 X509 *signer = nullptr;
-                if (!signed_content(m->p7, content, &whole)) r = 0x80096010;
+                if (!signed_content(m->p7, content, &whole)) r = (LONG)0x80096010;
                 else r = verify_signer(m->p7, content, whole, &signer);
                 if (signer) {
                     unsigned char *der = nullptr;
@@ -1536,7 +1567,7 @@ static LONG win_verify_trust(const GUID *action, void *data)
     DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
                (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
     std::vector<unsigned char> verified_signer_der;
-    long r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf,
+    LONG r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf,
                        d->dwStateAction == 1 ? &verified_signer_der : nullptr);
     if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
         wvt_state *s = wvt_make(f, d, action, &verified_signer_der);
