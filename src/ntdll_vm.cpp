@@ -789,12 +789,19 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
         tt_obj_unlock(o.get());
         return ST_NO_MEMORY;
     }
-    int r;
-    do { r = ftruncate(o->u.mapping.fd, (off_t)req_sz); } while (r < 0 && errno == EINTR);
-    if (r != 0) {
-        int e = errno;
+    struct stat st;
+    if (fstat(o->u.mapping.fd, &st) != 0) {
         tt_obj_unlock(o.get());
-        return (e == ENOSPC || e == ENOMEM) ? ST_NO_MEMORY : ST_SECTION_NOT_EXTENDED;
+        return ST_SECTION_NOT_EXTENDED;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size < (uint64_t)req_sz) {
+        int r;
+        do { r = ftruncate(o->u.mapping.fd, (off_t)req_sz); } while (r < 0 && errno == EINTR);
+        if (r != 0) {
+            int e = errno;
+            tt_obj_unlock(o.get());
+            return (e == ENOSPC || e == ENOMEM) ? ST_NO_MEMORY : ST_SECTION_NOT_EXTENDED;
+        }
     }
     __atomic_store_n(&o->u.mapping.size, (uint64_t)req_sz, __ATOMIC_RELEASE);
     tt_obj_unlock(o.get());
@@ -982,7 +989,8 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
         if (o->type != TT_OBJ_MAPPING) return trace(ST_OBJECT_TYPE_MISMATCH);
         if (NTSTATUS st = process_status(process)) return trace(st);
         uint64_t off = (uint64_t)off_val;
-        SIZE_T n = page_up(local_size ? local_size : (o->u.mapping.size > off ? o->u.mapping.size - off : 0));
+        uint64_t msz = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
+        SIZE_T n = page_up(local_size ? local_size : (msz > off ? msz - off : 0));
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = 0x10000;
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */

@@ -548,7 +548,8 @@ static WINAPI NTSTATUS tt_NtGetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *proc)
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(proc, sizeof *proc, &pst)) return pst;
     int c = sched_getcpu();
-    PROCESSOR_NUMBER_ pn = { 0, (BYTE)(c < 0 ? 0 : c), 0 };
+    if (c < 0) c = 0;
+    PROCESSOR_NUMBER_ pn = { (WORD)(c / 64), (BYTE)(c % 64), 0 };
     memcpy(proc, &pn, sizeof pn);
     return ST_SUCCESS;
 }

@@ -77,7 +77,7 @@ typedef NTSTATUS (WINAPI *pNtCreateWaitCompletionPacket)(HANDLE *, ACCESS_MASK, 
 typedef NTSTATUS (WINAPI *pNtAssociateWaitCompletionPacket)(HANDLE, HANDLE, HANDLE, void *, void *, NTSTATUS, ULONG_PTR, BOOLEAN *);
 typedef NTSTATUS (WINAPI *pNtCancelWaitCompletionPacket)(HANDLE, BOOLEAN);
 typedef NTSTATUS (WINAPI *pNtCreateTimer2)(HANDLE *, void *, OA_ *, ULONG, ACCESS_MASK);
-typedef NTSTATUS (WINAPI *pNtCreateIRTimer)(HANDLE *, ACCESS_MASK, ULONG);
+typedef NTSTATUS (WINAPI *pNtCreateIRTimer)(HANDLE *, ACCESS_MASK);
 typedef NTSTATUS (WINAPI *pNtSetTimer2)(HANDLE, const LARGE_INTEGER *, const LARGE_INTEGER *, const T2_SET_PARAMETERS_ *);
 typedef NTSTATUS (WINAPI *pNtCancelTimer2)(HANDLE, const T2_CANCEL_PARAMETERS_ *);
 typedef NTSTATUS (WINAPI *pNtFlushWriteBuffer)(void);
@@ -277,13 +277,15 @@ static void test_wcp(void *ro_page, void *guard_page)
     CHECKX(fnCancelWcp(hWcpNoAcc, FALSE), ST_ACCESS_DENIED);
     CloseHandle(hWcpNoAcc);
 
-    /* Already-signaled auto-reset event: consumes event, posts immediately, sets AlreadySignaled=TRUE, stays disassociated */
+    /* Already-signaled auto-reset event: consumes event, queues packet with WCP tracked until dequeued/removed */
     already = FALSE;
     CHECKX(fnAssocWcp(hWcp, hIocp, hEvAuto, (void *)(ULONG_PTR)0x1111, (void *)(ULONG_PTR)0x2222,
                       (NTSTATUS)0x00000123, (ULONG_PTR)0x3333, &already), ST_SUCCESS);
     CHECKX(already, TRUE);
     CHECKX(WaitForSingleObject(hEvAuto, 0), WAIT_TIMEOUT); /* auto-reset consumed */
-    CHECKX(fnCancelWcp(hWcp, FALSE), ST_CANCELLED);        /* left disassociated */
+    /* While already-signaled packet sits in IOCP ring: double-associate fails, Cancel(FALSE)->PENDING */
+    CHECKX(fnAssocWcp(hWcp, hIocp, hEvMan, NULL, NULL, 0, 0, NULL), ST_INVALID_PARAMETER);
+    CHECKX(fnCancelWcp(hWcp, FALSE), ST_PENDING);
     ULONG_PTR key = 0; void *apc = NULL; IOSB_ iosb = { { 0 }, 0 };
     LARGE_INTEGER zto; zto.QuadPart = 0;
     CHECKX(fnRemoveIocp(hIocp, &key, &apc, &iosb, &zto), ST_SUCCESS);
@@ -291,18 +293,29 @@ static void test_wcp(void *ro_page, void *guard_page)
     CHECKX((ULONG_PTR)apc, 0x2222);
     CHECKX(iosb.Status, 0x00000123);
     CHECKX(iosb.Information, 0x3333);
+    CHECKX(fnCancelWcp(hWcp, FALSE), ST_CANCELLED);        /* dequeued -> disassociated */
+
+    /* Already-signaled packet removed via Cancel(TRUE) */
+    SetEvent(hEvAuto);
+    already = FALSE;
+    CHECKX(fnAssocWcp(hWcp, hIocp, hEvAuto, (void *)(ULONG_PTR)0x1234, NULL, 0, 56, &already), ST_SUCCESS);
+    CHECKX(already, TRUE);
+    CHECKX(fnCancelWcp(hWcp, FALSE), ST_PENDING);
+    CHECKX(fnCancelWcp(hWcp, TRUE), ST_SUCCESS);
+    CHECKX(fnCancelWcp(hWcp, FALSE), ST_CANCELLED);
+    CHECKX(fnRemoveIocp(hIocp, &key, &apc, &iosb, &zto), ST_TIMEOUT);
 
     /* Semaphore already-signaled count consumption */
     HANDLE hSem = CreateSemaphoreA(NULL, 2, 2, NULL);
     CHECKX(fnAssocWcp(hWcp, hIocp, hSem, (void *)1, (void *)2, 0, 10, &already), ST_SUCCESS);
     CHECKX(already, TRUE);
+    CHECKX(fnRemoveIocp(hIocp, &key, &apc, &iosb, &zto), ST_SUCCESS); CHECKX(key, 1);
     CHECKX(fnAssocWcp(hWcp, hIocp, hSem, (void *)3, (void *)4, 0, 20, &already), ST_SUCCESS);
     CHECKX(already, TRUE);
+    CHECKX(fnRemoveIocp(hIocp, &key, &apc, &iosb, &zto), ST_SUCCESS); CHECKX(key, 3);
     CHECKX(fnAssocWcp(hWcp, hIocp, hSem, (void *)5, (void *)6, 0, 30, &already), ST_SUCCESS);
     CHECKX(already, FALSE);
     CHECKX(fnCancelWcp(hWcp, FALSE), ST_SUCCESS);
-    CHECKX(fnRemoveIocp(hIocp, &key, &apc, &iosb, &zto), ST_SUCCESS); CHECKX(key, 1);
-    CHECKX(fnRemoveIocp(hIocp, &key, &apc, &iosb, &zto), ST_SUCCESS); CHECKX(key, 3);
     CHECKX(fnRemoveIocp(hIocp, &key, &apc, &iosb, &zto), ST_TIMEOUT);
     CloseHandle(hSem);
 
@@ -392,23 +405,29 @@ static void test_timer2(void *ro_page, void *guard_page)
     /* Probe & parameter validation on NtCreateTimer2 / NtCreateIRTimer */
     CHECKX(fnCreateTimer2(NULL, NULL, NULL, 0, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
     CHECKX(fnCreateTimer2((HANDLE *)ro_page, NULL, NULL, 0, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
-    CHECKX(fnCreateIRTimer(NULL, TIMER_ALL_ACCESS, 0), ST_ACCESS_VIOLATION);
-    CHECKX(fnCreateIRTimer((HANDLE *)ro_page, TIMER_ALL_ACCESS, 0), ST_ACCESS_VIOLATION);
+    CHECKX(fnCreateIRTimer(NULL, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
+    CHECKX(fnCreateIRTimer((HANDLE *)ro_page, TIMER_ALL_ACCESS), ST_ACCESS_VIOLATION);
 
     DWORD oldp = 0;
     CHECK(VirtualProtect(guard_page, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
     CHECKX(fnCreateTimer2((HANDLE *)guard_page, NULL, NULL, 0, TIMER_ALL_ACCESS), ST_GUARD_PAGE_VIOLATION);
 
+    const ULONG EX_TIMER_HIGH_RES = 0x00000004u;
+    const ULONG EX_TIMER_NO_WAKE  = 0x00000008u;
+    const ULONG EX_TIMER_NOTIF    = 0x80000000u;
+
     HANDLE hT2 = NULL;
     CHECKX(fnCreateTimer2(&hT2, (void *)1, NULL, 0, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);     /* Reserved1 != NULL */
+    CHECKX(fnCreateTimer2(&hT2, NULL, NULL, 0x1, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);       /* legacy bit 1 invalid */
     CHECKX(fnCreateTimer2(&hT2, NULL, NULL, 0x2, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);       /* unknown bit */
     CHECKX(fnCreateTimer2(&hT2, NULL, NULL, 0x10, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);      /* unknown bit */
-    CHECKX(fnCreateTimer2(&hT2, NULL, NULL, 0x4 | 0x8, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER); /* NO_WAKE | HIGH_RES */
-    CHECKX(fnCreateIRTimer(&hT2, TIMER_ALL_ACCESS, 0x20), ST_INVALID_PARAMETER);
-    CHECKX(fnCreateIRTimer(&hT2, TIMER_ALL_ACCESS, 0xC), ST_INVALID_PARAMETER);
+    CHECKX(fnCreateTimer2(&hT2, NULL, NULL, EX_TIMER_HIGH_RES | EX_TIMER_NO_WAKE, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);
+    CHECKX(fnCreateTimer2(&hT2, NULL, NULL, EX_TIMER_NOTIF | EX_TIMER_HIGH_RES | EX_TIMER_NO_WAKE, TIMER_ALL_ACCESS), ST_INVALID_PARAMETER);
 
-    /* Valid attribute combinations + ObjectTypeInformation == "IRTimer" */
-    static const ULONG good_attrs[] = { 0, 1, 0x4, 0x8, 1 | 0x4, 1 | 0x8 };
+    /* Valid EX_TIMER_* attribute combinations + ObjectTypeInformation == "IRTimer" */
+    static const ULONG good_attrs[] = {
+        0, 0x4, 0x8, 0x80000000u, 0x80000004u, 0x80000008u
+    };
     for (size_t i = 0; i < sizeof good_attrs / sizeof good_attrs[0]; i++) {
         HANDLE h = NULL;
         CHECKX(fnCreateTimer2(&h, NULL, NULL, good_attrs[i], TIMER_ALL_ACCESS), ST_SUCCESS);
@@ -418,10 +437,14 @@ static void test_timer2(void *ro_page, void *guard_page)
     }
 
     /* Type isolation: IRTimer vs legacy Timer */
-    HANDLE hIr = NULL, hLeg = NULL;
-    CHECKX(fnCreateIRTimer(&hIr, TIMER_ALL_ACCESS, 0), ST_SUCCESS);
+    HANDLE hIr = NULL, hNotif = NULL, hLeg = NULL;
+    CHECKX(fnCreateIRTimer(&hIr, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(fnZwCreateIRTimer(&hNotif, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CloseHandle(hNotif);
+    CHECKX(fnCreateTimer2(&hNotif, NULL, NULL, EX_TIMER_NOTIF, TIMER_ALL_ACCESS), ST_SUCCESS);
     CHECKX(fnCreateTimer(&hLeg, TIMER_ALL_ACCESS, NULL, 0), ST_SUCCESS);
     check_obj_type(hIr, L"IRTimer");
+    check_obj_type(hNotif, L"IRTimer");
     check_obj_type(hLeg, L"Timer");
 
     LARGE_INTEGER due; due.QuadPart = -100000LL; /* 10ms */
@@ -452,22 +475,22 @@ static void test_timer2(void *ro_page, void *guard_page)
     CHECKX(fnCancelTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &bad_cp), ST_INVALID_PARAMETER);
     CHECKX(fnCancelTimer2((HANDLE)(ULONG_PTR)0x7FFF0, NULL), ST_INVALID_HANDLE);
 
-    /* Notification Timer2 (Attributes=0): relative due time, stays signaled */
+    /* Notification Timer2 (EX_TIMER_NOTIFICATION = 0x80000000): relative due time, stays signaled */
     T2_SET_PARAMETERS_ ok_sp = { 0, 0, 0 };
     T2_CANCEL_PARAMETERS_ ok_cp = { 0, 0 };
     LARGE_INTEGER zto; zto.QuadPart = 0;
     LARGE_INTEGER to2s; to2s.QuadPart = -20000000LL;
     due.QuadPart = -200000LL; /* 20ms */
-    CHECKX(fnSetTimer2(hIr, &due, NULL, &ok_sp), ST_SUCCESS);
-    CHECKX(fnWaitSingle(hIr, FALSE, &zto), ST_TIMEOUT);
-    CHECKX(fnWaitSingle(hIr, FALSE, &to2s), ST_SUCCESS);
-    CHECKX(fnWaitSingle(hIr, FALSE, &zto), ST_SUCCESS); /* Notification: stays signaled */
+    CHECKX(fnSetTimer2(hNotif, &due, NULL, &ok_sp), ST_SUCCESS);
+    CHECKX(fnWaitSingle(hNotif, FALSE, &zto), ST_TIMEOUT);
+    CHECKX(fnWaitSingle(hNotif, FALSE, &to2s), ST_SUCCESS);
+    CHECKX(fnWaitSingle(hNotif, FALSE, &zto), ST_SUCCESS); /* Notification: stays signaled */
 
     /* Cancel disarms armed timer */
     due.QuadPart = -50000000LL; /* 5s */
-    CHECKX(fnSetTimer2(hIr, &due, NULL, NULL), ST_SUCCESS);
-    CHECKX(fnCancelTimer2(hIr, &ok_cp), ST_SUCCESS);
-    CHECKX(fnWaitSingle(hIr, FALSE, &zto), ST_TIMEOUT);
+    CHECKX(fnSetTimer2(hNotif, &due, NULL, NULL), ST_SUCCESS);
+    CHECKX(fnCancelTimer2(hNotif, &ok_cp), ST_SUCCESS);
+    CHECKX(fnWaitSingle(hNotif, FALSE, &zto), ST_TIMEOUT);
 
     /* Absolute positive FILETIME due time */
     FILETIME ft;
@@ -476,13 +499,20 @@ static void test_timer2(void *ro_page, void *guard_page)
     abs_due.LowPart = ft.dwLowDateTime;
     abs_due.HighPart = (LONG)ft.dwHighDateTime;
     abs_due.QuadPart += 200000LL; /* +20ms */
-    CHECKX(fnSetTimer2(hIr, &abs_due, NULL, NULL), ST_SUCCESS);
+    CHECKX(fnSetTimer2(hNotif, &abs_due, NULL, NULL), ST_SUCCESS);
+    CHECKX(fnWaitSingle(hNotif, FALSE, &to2s), ST_SUCCESS);
+    CloseHandle(hNotif);
+
+    /* NtCreateIRTimer (default Synchronization / auto-reset): fires once, consumes on wait */
+    due.QuadPart = -150000LL;
+    CHECKX(fnSetTimer2(hIr, &due, NULL, NULL), ST_SUCCESS);
     CHECKX(fnWaitSingle(hIr, FALSE, &to2s), ST_SUCCESS);
+    CHECKX(fnWaitSingle(hIr, FALSE, &zto), ST_TIMEOUT); /* auto-reset consumed */
     CloseHandle(hIr);
 
-    /* Synchronization Timer2 (Attributes=1 | 0x8 HIGH_RES) with repeating Period (15ms in 100ns units) */
+    /* Synchronization Timer2 (Attributes=EX_TIMER_HIGH_RES = 0x4, auto-reset) with repeating Period (15ms in 100ns) */
     HANDLE hSyncT2 = NULL;
-    CHECKX(fnZwCreateTimer2(&hSyncT2, NULL, NULL, 1 | 0x8, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(fnZwCreateTimer2(&hSyncT2, NULL, NULL, EX_TIMER_HIGH_RES, TIMER_ALL_ACCESS), ST_SUCCESS);
     LARGE_INTEGER per; per.QuadPart = 150000LL; /* 15ms */
     due.QuadPart = -150000LL;
     CHECKX(fnZwSetTimer2(hSyncT2, &due, &per, NULL), ST_SUCCESS);
@@ -511,18 +541,19 @@ static void test_timer2(void *ro_page, void *guard_page)
     CloseHandle(hIocp);
     CloseHandle(hSyncT2);
 
-    /* Raw syscalls for all 4 Timer2 / IRTimer syscalls */
+    /* Raw syscalls for all 4 Timer2 / IRTimer syscalls (NtCreateIRTimer = 2 args!) */
     pNtCreateTimer2 rawCreateT2 = (pNtCreateTimer2)emit_raw(3, N_CREATE_TIMER2, 5);
-    pNtCreateIRTimer rawCreateIR = (pNtCreateIRTimer)emit_raw(4, N_CREATE_IRTMR, 3);
+    pNtCreateIRTimer rawCreateIR = (pNtCreateIRTimer)emit_raw(4, N_CREATE_IRTMR, 2);
     pNtSetTimer2 rawSetT2 = (pNtSetTimer2)emit_raw(5, N_SET_TIMER2, 4);
     pNtCancelTimer2 rawCancelT2 = (pNtCancelTimer2)emit_raw(6, N_CANCEL_TIMER2, 2);
 
     HANDLE hRaw1 = NULL, hRaw2 = NULL;
-    CHECKX(rawCreateT2(&hRaw1, NULL, NULL, 0x8, TIMER_ALL_ACCESS), ST_SUCCESS);
-    CHECKX(rawCreateIR(&hRaw2, TIMER_ALL_ACCESS, 1), ST_SUCCESS);
+    CHECKX(rawCreateT2(&hRaw1, NULL, NULL, EX_TIMER_NOTIF | EX_TIMER_HIGH_RES, TIMER_ALL_ACCESS), ST_SUCCESS);
+    CHECKX(rawCreateIR(&hRaw2, TIMER_ALL_ACCESS), ST_SUCCESS);
     due.QuadPart = -150000LL;
     CHECKX(rawSetT2(hRaw1, &due, NULL, &ok_sp), ST_SUCCESS);
     CHECKX(fnWaitSingle(hRaw1, FALSE, &to2s), ST_SUCCESS);
+    CHECKX(fnWaitSingle(hRaw1, FALSE, &zto), ST_SUCCESS); /* Notification stayed signaled */
     due.QuadPart = -50000000LL;
     CHECKX(rawSetT2(hRaw2, &due, NULL, NULL), ST_SUCCESS);
     CHECKX(rawCancelT2(hRaw2, &ok_cp), ST_SUCCESS);
@@ -550,18 +581,18 @@ static void test_utilities(void *ro_page, void *guard_page)
     PROCESSOR_NUMBER pn;
     memset(&pn, 0xCC, sizeof pn);
     CHECKX(fnGetProcEx(&pn), ST_SUCCESS);
-    CHECKX(pn.Group, 0);
+    CHECK(pn.Number < 64);
     CHECKX(pn.Reserved, 0);
 
     memset(&pn, 0xCC, sizeof pn);
     CHECKX(fnZwGetProcEx(&pn), ST_SUCCESS);
-    CHECKX(pn.Group, 0);
+    CHECK(pn.Number < 64);
     CHECKX(pn.Reserved, 0);
 
     pNtGetCurrentProcessorNumberEx rawGetProcEx = (pNtGetCurrentProcessorNumberEx)emit_raw(8, N_GET_PROC_EX, 1);
     memset(&pn, 0xCC, sizeof pn);
     CHECKX(rawGetProcEx(&pn), ST_SUCCESS);
-    CHECKX(pn.Group, 0);
+    CHECK(pn.Number < 64);
     CHECKX(pn.Reserved, 0);
 
     /* NtExtendSection */
@@ -691,6 +722,40 @@ static void test_utilities(void *ro_page, void *guard_page)
         LARGE_INTEGER fsz = {};
         CHECK(GetFileSizeEx(hf, &fsz) && fsz.QuadPart >= 131072);
         CloseHandle(hFsec);
+        CloseHandle(hf);
+        DeleteFileA(tmpfile);
+    }
+
+    /* Regression: extending a file-backed section whose MaximumSize < file_size must NOT truncate the backing file */
+    snprintf(tmpfile, sizeof tmpfile, "%stt_extsec_notrunc_513_%lu.bin", tmpdir, (unsigned long)GetCurrentProcessId());
+    hf = CreateFileA(tmpfile, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE);
+    if (hf != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER pos; pos.QuadPart = 32768;
+        CHECK(SetFilePointerEx(hf, pos, NULL, FILE_BEGIN) && SetEndOfFile(hf));
+        pos.QuadPart = 28672;
+        DWORD wr = 0, marker = 0x513FA571u, got_marker = 0;
+        CHECK(SetFilePointerEx(hf, pos, NULL, FILE_BEGIN) && WriteFile(hf, &marker, sizeof marker, &wr, NULL) && wr == sizeof marker);
+        HANDLE hSubSec = NULL;
+        initSz.QuadPart = 8192; /* smaller than 32 KiB backing file */
+        CHECKX(fnCreateSection(&hSubSec, SECTION_ALL_ACCESS, NULL, &initSz, PAGE_READWRITE, SEC_COMMIT, hf), ST_SUCCESS);
+        sz.QuadPart = 16384; /* 8192 < 16384 < 32768: must NOT shrink file! */
+        CHECKX(fnExtendSec(hSubSec, &sz), ST_SUCCESS);
+        CHECKX(sz.QuadPart, 16384);
+        LARGE_INTEGER fsz = {};
+        CHECK(GetFileSizeEx(hf, &fsz) && fsz.QuadPart == 32768);
+        DWORD rd = 0;
+        CHECK(SetFilePointerEx(hf, pos, NULL, FILE_BEGIN) && ReadFile(hf, &got_marker, sizeof got_marker, &rd, NULL) && rd == sizeof got_marker);
+        CHECKX(got_marker, marker);
+        /* Now extend past 32 KiB -> grows backing file cleanly while preserving marker */
+        sz.QuadPart = 65536;
+        CHECKX(fnExtendSec(hSubSec, &sz), ST_SUCCESS);
+        CHECKX(sz.QuadPart, 65536);
+        CHECK(GetFileSizeEx(hf, &fsz) && fsz.QuadPart == 65536);
+        got_marker = 0;
+        CHECK(SetFilePointerEx(hf, pos, NULL, FILE_BEGIN) && ReadFile(hf, &got_marker, sizeof got_marker, &rd, NULL) && rd == sizeof got_marker);
+        CHECKX(got_marker, marker);
+        CloseHandle(hSubSec);
         CloseHandle(hf);
         DeleteFileA(tmpfile);
     }

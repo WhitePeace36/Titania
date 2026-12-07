@@ -1607,9 +1607,10 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (reserved1 != NULL) return ST_INVALID_PARAMETER;
-    /* Valid Attributes: Notification(0) / Synchronization(0x1), TIMER_NO_WAKE(0x4), TIMER_HIGH_RESOLUTION(0x8);
-     * TIMER_NO_WAKE and TIMER_HIGH_RESOLUTION are mutually exclusive on Windows 10. */
-    if ((attrs & ~0xDu) || ((attrs & 0xCu) == 0xCu)) return ST_INVALID_PARAMETER;
+    /* Valid EX_TIMER_* attributes on Windows 10: EX_TIMER_NOTIFICATION (0x80000000: set = manual-reset,
+     * clear = synchronization/auto-reset), EX_TIMER_HIGH_RESOLUTION (0x4), EX_TIMER_NO_WAKE (0x8);
+     * HIGH_RESOLUTION and NO_WAKE are mutually exclusive. */
+    if ((attrs & ~0x8000000Cu) || ((attrs & 0xCu) == 0xCu)) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
     if (oa) {
         if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
@@ -1620,7 +1621,7 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     }
     SA sa = sa_of(oa ? &oa_copy : nullptr);
-    bool manual = (attrs & 0x1u) == 0;   /* 0 = Notification (manual-reset), 1 = Synchronization (auto-reset) */
+    bool manual = (attrs & 0x80000000u) != 0;   /* EX_TIMER_NOTIFICATION: manual-reset, else synchronization */
     HANDLE h = tt_timer2_create(&sa, manual, wname(n), access);
     return created(h, oa ? &oa_copy : nullptr, out);
 }
@@ -1630,9 +1631,9 @@ static WINAPI NTSTATUS tt_NtCreateTimer2(HANDLE *out, void *reserved1, const OA 
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateTimer2", oa, access, out, st, true, __builtin_return_address(0));
     return st;
 }
-static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, ACCESS_MASK access, ULONG attrs)
+static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, ACCESS_MASK access)
 {
-    return nt_create_timer2_impl(out, NULL, NULL, attrs, access);
+    return nt_create_timer2_impl(out, NULL, NULL, 0, access);
 }
 static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGLONG *period, const T2_SET_PARAMETERS_ *params)
 {

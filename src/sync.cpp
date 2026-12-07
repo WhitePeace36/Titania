@@ -3026,7 +3026,13 @@ static void wcp_last_close(void *p)
     if (w->last_close_cb && !w->last_close_cb(w->owner_obj)) return;
     wcp_cancel_impl(w, false, true);
 }
-static void wcp_destroy(void *p) { wcp_release((tt_wcp *)p); }
+static void wcp_destroy(void *p)
+{
+    tt_wcp *w = (tt_wcp *)p;
+    if (!w) return;
+    wcp_cancel_impl(w, false, true);
+    wcp_release(w);
+}
 
 DWORD tt_wcp_rights(DWORD access)
 {
@@ -3116,13 +3122,35 @@ NTSTATUS tt_wcp_associate(tt_object *wcp_obj, tt_object *iocp_obj, tt_object *ta
     punlock(target_obj);
     if (signaled_now && target_obj->sh) ms_page_notify(target_obj);
     ounlock(target_obj);
-    pthread_mutex_unlock(&w->lock);
-    if (stale_iocp) tt_object_release(stale_iocp);
     if (signaled_now) {
-        tt_iocp_post(iocp_obj, key, apc, (DWORD)status, info);
+        __atomic_add_fetch(&iocp_obj->refs, 1, __ATOMIC_ACQ_REL);
+        w->target = nullptr;
+        w->iocp = iocp_obj;
+        w->queued_tag = 0;
+        __atomic_store_n(&w->state, (uint32_t)WCP_FIRING, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&w->lock);
+        if (stale_iocp) tt_object_release(stale_iocp);
+        uint64_t tag = __atomic_add_fetch(&g_wcp_tag_seq, 1, __ATOMIC_RELAXED);
+        bool in_ring = tt_iocp_post_wcp(iocp_obj, key, apc, (DWORD)status, info, tag);
+        tt_object *drop_iocp = nullptr;
+        pthread_mutex_lock(&w->lock);
+        if (in_ring) {
+            w->queued_tag = tag;
+            __atomic_store_n(&w->state, (uint32_t)WCP_QUEUED, __ATOMIC_RELEASE);
+        } else {
+            drop_iocp = w->iocp;
+            w->iocp = nullptr;
+            w->queued_tag = 0;
+            __atomic_store_n(&w->state, (uint32_t)WCP_IDLE, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&w->lock);
+        tt_futex_wake(&w->state, INT32_MAX);
+        if (drop_iocp) tt_object_release(drop_iocp);
         *already_signaled = true;
         return 0;
     }
+    pthread_mutex_unlock(&w->lock);
+    if (stale_iocp) tt_object_release(stale_iocp);
     if (__builtin_expect(__atomic_load_n(&target_obj->sock_ev_dirty, __ATOMIC_SEQ_CST) != 0, 0))
         tt_sock_ev_flush(target_obj);
     *already_signaled = false;
