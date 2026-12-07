@@ -2741,8 +2741,7 @@ TT_EXPORTS("snmpapi", snmpapi_api,
     TT_X(SnmpUtilVarBindCpy),
     TT_X(SnmpUtilVarBindFree),
     TT_X(SnmpUtilVarBindListCpy),
-    TT_X(SnmpUtilVarBindListFree)
-)
+    TT_X(SnmpUtilVarBindListFree))
 
 TT_EXPORTS("wsnmp32", wsnmp32_api,
     TT_X(SnmpGetTranslateMode),
@@ -2792,15 +2791,13 @@ TT_EXPORTS("wsnmp32", wsnmp32_api,
     TT_X(SnmpOidToStr),
     TT_X(SnmpOidCopy),
     TT_X(SnmpOidCompare),
-    TT_X(SnmpGetLastError)
-)
+    TT_X(SnmpGetLastError))
 
 TT_EXPORTS("inetmib1", inetmib1_api,
     TT_X(SnmpExtensionInit),
     TT_X(SnmpExtensionInitEx),
     TT_X(SnmpExtensionQuery),
-    TT_X(SnmpExtensionTrap)
-)
+    TT_X(SnmpExtensionTrap))
 
 TT_EXPORTS("mgmtapi", mgmtapi_api,
     TT_X(SnmpMgrClose),
@@ -2811,8 +2808,7 @@ TT_EXPORTS("mgmtapi", mgmtapi_api,
     TT_X(SnmpMgrOpen),
     TT_X(SnmpMgrRequest),
     TT_X(SnmpMgrStrToOid),
-    TT_X(SnmpMgrTrapListen)
-)
+    TT_X(SnmpMgrTrapListen))
 
 TT_EXPORTS("wsdapi", wsdapi_api,
     TT_X(WSDAddFirewallCheck),
@@ -2859,8 +2855,7 @@ TT_EXPORTS("wsdapi", wsdapi_api,
     TT_X(WSDXMLCompareNames),
     TT_X(WSDXMLCreateContext),
     TT_X(WSDXMLGetNameFromBuiltinNamespace),
-    TT_X(WSDXMLGetValueFromAny)
-)
+    TT_X(WSDXMLGetValueFromAny))
 
 TT_EXPORTS("clusapi", clusapi_api,
     { "AddClusterResourceDependency",   (void *)clus_err2 },

@@ -786,6 +786,8 @@ static WINAPI ULONG tt_SspiPromptForCredentialsW(const WCHAR *pszTargetName, voi
         memcpy(&ci, pUiInfo, sizeof(ci));
         if (ci.cbSize < sizeof(CREDUI_INFO_W_)) return ERROR_INVALID_PARAMETER;
     }
+    if (pInputAuthIdentity && !tt_mem_readable(pInputAuthIdentity, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
     std::u16string target, pkg;
     if (!read_guest_wstr(pszTargetName, target, 1024) || target.empty())
         return ERROR_INVALID_PARAMETER;
@@ -814,5 +816,4 @@ TT_EXPORTS("credui", credui,
     TT_X(CredUICmdLinePromptForCredentialsA),
     TT_X(CredUICmdLinePromptForCredentialsW),
     TT_X(CredUIPromptForWindowsCredentialsW),
-    TT_X(SspiPromptForCredentialsW)
-)
+    TT_X(SspiPromptForCredentialsW))

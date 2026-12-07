@@ -2078,9 +2078,31 @@ static WINAPI HRESULT tt_SLpProcessVMPipeMessage(const BYTE *pbRequest, UINT cbR
     return E_NOTIMPL;
 }
 
+static DWORD sl_worker_trigger_count = 0;
+static DWORD sl_worker_last_flags = 0;
+
 static WINAPI HRESULT tt_SLpTriggerServiceWorker(DWORD dwFlags)
 {
-    (void)dwFlags;
+    if (dwFlags & ~0x0000FFFFu) return E_INVALIDARG;
+    std::vector<HANDLE> to_signal;
+    pthread_rwlock_rdlock(&sl_ev_rwlock);
+    pthread_mutex_lock(&sl_lock);
+    sl_worker_trigger_count++;
+    sl_worker_last_flags = dwFlags;
+    for (const auto &e : sl_events) {
+        if (e.dup_handle && (e.event_id == u"msft:spp/statechange/1.0" ||
+                             e.event_id == u"msft:rm/algorithm/flags/1.0"))
+            to_signal.push_back(e.dup_handle);
+    }
+    pthread_mutex_unlock(&sl_lock);
+    typedef BOOL (WINAPI *SetEvent_t)(HANDLE);
+    auto set_ev = (SetEvent_t)tt_builtin_lookup("kernel32", "SetEvent");
+    if (set_ev && !to_signal.empty()) {
+        DWORD saved = tt_get_last_error();
+        for (HANDLE h : to_signal) set_ev(h);
+        tt_set_last_error(saved);
+    }
+    pthread_rwlock_unlock(&sl_ev_rwlock);
     return S_OK;
 }
 

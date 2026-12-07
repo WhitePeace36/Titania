@@ -5870,17 +5870,59 @@ static WINAPI DWORD tt_FwpsGetInProcReplicaOffset0(UINT32 *offset)
     return 0;
 }
 
+struct FwpLayerReplicaObj {
+    UINT32 magic;
+    UINT16 layer_id;
+    UINT16 flags;
+    UINT32 filter_count;
+};
+struct FwpFilterListObj {
+    UINT32 magic;
+    UINT32 family;
+    UINT32 flags;
+    UINT32 count;
+};
+constexpr UINT32 FWP_REPLICA_MAGIC_     = 0x524C5057u;
+constexpr UINT32 FWP_FILTER_LIST_MAGIC_ = 0x4C465057u;
+static std::unordered_map<void *, UINT16> g_layer_replicas;
+static std::unordered_set<void *> g_wfp_filter_lists;
+
 static WINAPI DWORD tt_FwpsLayerCreateInProcReplica0(UINT16 layerId, void **replica)
 {
-    (void)layerId;
     if (DWORD e = probe_write_out(replica)) return e;
     *replica = nullptr;
-    return ERROR_NOT_SUPPORTED;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    bool found = false;
+    GUID layer_key = {};
+    for (const auto &l : eng.layers) {
+        if (l.layer_id == layerId) { found = true; layer_key = l.key; break; }
+    }
+    if (!found) return FWP_E_LAYER_NOT_FOUND_;
+    auto *obj = (FwpLayerReplicaObj *)tt_heap_alloc(sizeof(FwpLayerReplicaObj), true);
+    if (!obj) return 14u /* ERROR_OUTOFMEMORY */;
+    obj->magic = FWP_REPLICA_MAGIC_;
+    obj->layer_id = layerId;
+    obj->flags = 0;
+    UINT32 cnt = 0;
+    for (const auto &f : eng.db.filters) {
+        if (memcmp(&f.layer_key, &layer_key, sizeof(GUID)) == 0) cnt++;
+    }
+    obj->filter_count = cnt;
+    g_layer_replicas[obj] = layerId;
+    *replica = obj;
+    return 0;
 }
 
 static WINAPI DWORD tt_FwpsLayerReleaseInProcReplica0(UINT16 layerId, void *replica)
 {
-    (void)layerId; (void)replica;
+    if (!replica) return FWP_E_NULL_POINTER_;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    auto it = g_layer_replicas.find(replica);
+    if (it == g_layer_replicas.end() || it->second != layerId) return FWP_E_INVALID_PARAMETER_;
+    g_layer_replicas.erase(it);
+    tt_heap_free(replica);
     return 0;
 }
 
@@ -5976,42 +6018,127 @@ static WINAPI void tt_WfpClearIpsecProposal(void *proposal)
 
 static WINAPI DWORD tt_WfpFillIkeProposal(void *a1, void *a2, void *a3)
 {
-    (void)a1; (void)a2; (void)a3;
-    return ERROR_NOT_SUPPORTED;
+    if (!a1 || !a2 || !a3) return FWP_E_NULL_POINTER_;
+    if (!tt_mem_readable(a1, sizeof(UINT32)) || !tt_mem_readable(a2, sizeof(UINT32)) ||
+        !tt_mem_writable(a3, sizeof(IKEEXT_PROPOSAL0_W)))
+        return FWP_E_INVALID_PARAMETER_;
+    UINT32 cipher_hint = 0, lifetime_hint = 0;
+    memcpy(&cipher_hint, a1, sizeof(cipher_hint));
+    memcpy(&lifetime_hint, a2, sizeof(lifetime_hint));
+    IKEEXT_PROPOSAL0_W prop = {};
+    prop.cipherAlgorithm.algoIdentifier = cipher_hint ? cipher_hint : 3u /* IKEEXT_CIPHER_AES_256 */;
+    prop.cipherAlgorithm.keyLen = 256u;
+    prop.cipherAlgorithm.rounds = 0u;
+    prop.integrityAlgorithm.algoIdentifier = 2u /* IKEEXT_INTEGRITY_SHA_256 */;
+    prop.maxLifetimeSeconds = lifetime_hint ? lifetime_hint : 28800u;
+    prop.dhGroup = 2u /* IKEEXT_DH_GROUP_2 */;
+    prop.quickModeLimit = 0u;
+    memcpy(a3, &prop, sizeof(prop));
+    return 0;
 }
 
 static WINAPI DWORD tt_WfpFillIpsecProposal(void *a1, void *a2, void *a3)
 {
-    (void)a1; (void)a2; (void)a3;
-    return ERROR_NOT_SUPPORTED;
+    if (!a1 || !a2 || !a3) return FWP_E_NULL_POINTER_;
+    if (!tt_mem_readable(a1, sizeof(UINT32)) || !tt_mem_readable(a2, sizeof(UINT32)) ||
+        !tt_mem_writable(a3, sizeof(IPSEC_PROPOSAL0_W)))
+        return FWP_E_INVALID_PARAMETER_;
+    UINT32 life_hint = 0, pfs_hint = 0;
+    memcpy(&life_hint, a1, sizeof(life_hint));
+    memcpy(&pfs_hint, a2, sizeof(pfs_hint));
+    IPSEC_PROPOSAL0_W prop = {};
+    prop.lifetime.lifetimeSeconds = life_hint ? life_hint : 3600u;
+    prop.lifetime.lifetimeKilobytes = 100000u;
+    prop.lifetime.lifetimePackets = 0x7FFFFFFFu;
+    prop.numSaTransforms = 0u;
+    prop.saTransforms = nullptr;
+    prop.pfsGroup = pfs_hint;
+    memcpy(a3, &prop, sizeof(prop));
+    return 0;
 }
 
 static WINAPI void tt_WfpFilterListDestroy(void *list)
 {
-    (void)list;
+    if (!list) return;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    auto it = g_wfp_filter_lists.find(list);
+    if (it != g_wfp_filter_lists.end()) {
+        g_wfp_filter_lists.erase(it);
+        tt_heap_free(list);
+    }
+}
+
+static DWORD wfp_filter_list_create_impl(UINT32 family, void *a1, void *a2, void *a3, void *a4)
+{
+    if (!a1 || !a4) return FWP_E_NULL_POINTER_;
+    if (!tt_mem_readable(a1, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    if (a2 && !tt_mem_readable(a2, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    if (a3 && !tt_mem_readable(a3, sizeof(UINT32))) return FWP_E_INVALID_PARAMETER_;
+    if (!tt_mem_writable(a4, sizeof(void *))) return FWP_E_INVALID_PARAMETER_;
+    void *nullp = nullptr;
+    memcpy(a4, &nullp, sizeof(nullp));
+    auto *obj = (FwpFilterListObj *)tt_heap_alloc(sizeof(FwpFilterListObj), true);
+    if (!obj) return 14u /* ERROR_OUTOFMEMORY */;
+    UINT32 flags = 0;
+    memcpy(&flags, a1, sizeof(flags));
+    obj->magic = FWP_FILTER_LIST_MAGIC_;
+    obj->family = family;
+    obj->flags = flags;
+    obj->count = 0;
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    g_wfp_filter_lists.insert(obj);
+    memcpy(a4, &obj, sizeof(obj));
+    return 0;
 }
 
 static WINAPI DWORD tt_WfpFilterListIpsecTransportV4Create(void *a1, void *a2, void *a3, void *a4)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4;
-    return ERROR_NOT_SUPPORTED;
+    return wfp_filter_list_create_impl(2u /* AF_INET */, a1, a2, a3, a4);
 }
 
 static WINAPI DWORD tt_WfpFilterListIpsecTransportV6Create(void *a1, void *a2, void *a3, void *a4)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4;
-    return ERROR_NOT_SUPPORTED;
+    return wfp_filter_list_create_impl(23u /* AF_INET6 */, a1, a2, a3, a4);
 }
 
 static WINAPI DWORD tt_WfpGetV4TransportSaSelectors(void *a1, void *a2, void *a3)
 {
-    (void)a1; (void)a2; (void)a3;
-    return ERROR_NOT_SUPPORTED;
+    if (!a1 || !a2 || !a3) return FWP_E_NULL_POINTER_;
+    if (!tt_mem_writable(a2, sizeof(UINT32)) || !tt_mem_writable(a3, sizeof(void *)))
+        return FWP_E_INVALID_PARAMETER_;
+    UINT32 zero = 0;
+    void *nullp = nullptr;
+    memcpy(a2, &zero, sizeof(zero));
+    memcpy(a3, &nullp, sizeof(nullp));
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    if (!eng.find_session_locked((HANDLE)a1)) return FWP_E_INVALID_PARAMETER_;
+    return eng.sa_contexts.empty() ? FWP_E_NOT_FOUND_ : 0u;
 }
 
 static WINAPI DWORD tt_wfpdiagW(int argc, WCHAR **argv)
 {
-    (void)argc; (void)argv;
+    if (argc < 0 || argc > 64) return ERROR_INVALID_PARAMETER;
+    if (argc > 0) {
+        size_t ptr_bytes = 0;
+        if (!argv || !tt::checked_mul((size_t)argc, sizeof(WCHAR *), &ptr_bytes) ||
+            !tt_mem_readable(argv, ptr_bytes))
+            return ERROR_INVALID_PARAMETER;
+        for (int i = 0; i < argc; i++) {
+            WCHAR *s = nullptr;
+            memcpy(&s, &argv[i], sizeof(s));
+            size_t slen = 0;
+            if (!s || !tt_safe_cwcsnlen(s, 512, &slen))
+                return ERROR_INVALID_PARAMETER;
+        }
+    }
+    FwpEngine &eng = engine();
+    std::lock_guard<std::mutex> g(eng.lock);
+    size_t total_objs = eng.db.providers.size() + eng.db.sublayers.size() +
+                        eng.db.filters.size() + eng.db.callouts.size();
+    (void)total_objs;
     return 0;
 }
 

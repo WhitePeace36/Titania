@@ -2568,5 +2568,4 @@ TT_EXPORTS("imagehlp", imagehlp_ext,
     TT_X(RemovePrivateCvSymbolic),
     TT_X(SplitSymbols),
     TT_X(UpdateDebugInfoFile),
-    TT_X(UpdateDebugInfoFileEx)
-)
+    TT_X(UpdateDebugInfoFileEx))

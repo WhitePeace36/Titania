@@ -8,6 +8,7 @@
 #include "crypt_int.h"
 #include "http.h"
 #include <cstring>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <openssl/pem.h>
@@ -1111,18 +1112,93 @@ static WINAPI BOOL tt_CertDllVerifyCTLUsage(DWORD dwEncodingType, DWORD dwSubjec
     return fail(0x80092004u);
 }
 
+struct CERT_STORE_PROV_INFO_ {
+    DWORD cbSize;
+    DWORD cStoreProvFunc;
+    void **rgpvStoreProvFunc;
+    void *hStoreProv;
+    DWORD dwStoreProvFlags;
+    void *hStoreProvFuncAddr2;
+};
+
+static bool is_ldap_scheme_ascii(const char *s, size_t n)
+{
+    if (n >= 7 && !strncasecmp(s, "ldap://", 7)) return true;
+    if (n >= 8 && !strncasecmp(s, "ldaps://", 8)) return true;
+    return false;
+}
+
+static bool is_ldap_scheme_wide(const WCHAR *s, size_t n)
+{
+    if (n < 7) return false;
+    char prefix[8] = {};
+    size_t k = n < 8 ? n : 8;
+    for (size_t i = 0; i < k; i++) {
+        if (s[i] > 0x7Fu) return false;
+        prefix[i] = (char)s[i];
+    }
+    return is_ldap_scheme_ascii(prefix, k);
+}
+
 static WINAPI BOOL tt_LdapProvOpenStore(const char *lpszStoreProvider, DWORD dwEncodingType,
                                         ULONG_PTR hCryptProv, DWORD dwFlags, const void *pvPara,
                                         void *hCertStore, void *pStoreProvInfo)
 {
-    (void)lpszStoreProvider; (void)dwEncodingType; (void)hCryptProv; (void)dwFlags;
-    (void)pvPara; (void)hCertStore; (void)pStoreProvInfo;
-    return fail(ERROR_NOT_SUPPORTED);
+    (void)dwEncodingType; (void)hCryptProv; (void)hCertStore;
+    if (!pvPara || !pStoreProvInfo || !tt_mem_writable(pStoreProvInfo, sizeof(DWORD)))
+        return fail(ERROR_INVALID_PARAMETER);
+    DWORD cb = 0;
+    memcpy(&cb, pStoreProvInfo, sizeof(cb));
+    if (cb < offsetof(CERT_STORE_PROV_INFO_, hStoreProvFuncAddr2) || !tt_mem_writable(pStoreProvInfo, cb))
+        return fail(ERROR_INVALID_PARAMETER);
+    /* Validate LDAP URL (CERT_STORE_PROV_LDAP_W = 16 / CERT_STORE_PROV_LDAP_A = 15 or string name) */
+    uintptr_t prov_id = (uintptr_t)lpszStoreProvider;
+    bool ok_url = false;
+    if (prov_id == 15u) {
+        size_t len = 0;
+        ok_url = tt_safe_cstrnlen((const char *)pvPara, 4096, &len) &&
+                 is_ldap_scheme_ascii((const char *)pvPara, len);
+    } else {
+        size_t wlen = 0;
+        if (tt_safe_cwcsnlen((const WCHAR *)pvPara, 4096, &wlen) &&
+            is_ldap_scheme_wide((const WCHAR *)pvPara, wlen)) {
+            ok_url = true;
+        } else {
+            size_t len = 0;
+            ok_url = tt_safe_cstrnlen((const char *)pvPara, 4096, &len) &&
+                     is_ldap_scheme_ascii((const char *)pvPara, len);
+        }
+    }
+    if (!ok_url) return fail(ERROR_INVALID_PARAMETER);
+    if (dwFlags & 0x00000010u /* CERT_STORE_DELETE_FLAG */)
+        return fail(5 /* ERROR_ACCESS_DENIED */);
+    memset((BYTE *)pStoreProvInfo + sizeof(DWORD), 0, cb - sizeof(DWORD));
+    return fail(ERROR_INTERNET_CANNOT_CONNECT_);
 }
 
 static WINAPI void tt_CryptnetWlxLogoffEvent(void *pInfo)
 {
-    (void)pInfo;
+    if (pInfo && !tt_mem_readable(pInfo, sizeof(DWORD))) return;
+    tls_cancel = {};
+    std::string dir = key_dir("CryptnetUrlCache", false);
+    if (dir.empty()) return;
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR *dp = fdopendir(dfd);
+    if (!dp) { close(dfd); return; }
+    while (struct dirent *ent = readdir(dp)) {
+        const char *name = ent->d_name;
+        if (name[0] == '.') continue;
+        size_t n = strlen(name);
+        if (n != 64) continue;
+        bool hex = true;
+        for (size_t i = 0; i < n; i++) {
+            char c = name[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { hex = false; break; }
+        }
+        if (hex) unlinkat(dfd, name, 0);
+    }
+    closedir(dp);
 }
 
 static WINAPI BOOL tt_I_CryptNetEnumUrlCacheEntry(DWORD dwFlags, void *pfnEnumCallback, void *pvArg, void *pvReserved)

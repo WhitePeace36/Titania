@@ -147,13 +147,38 @@ def expand(body, depth=0):
     return re.sub(r'\b([A-Z][A-Z0-9_]{3,})\b', lambda m: expand(macros[m.group(1)], depth + 1) if m.group(1) in macros and 'TT_X' in macros[m.group(1)] else m.group(0), body)
 
 
+def iter_tt_exports(s):
+    for m in re.finditer(r'TT_EXPORTS\(\s*"([^"]+)"\s*,\s*\w+\s*,', s):
+        i, depth = m.end(), 1
+        while i < len(s) and depth > 0:
+            c = s[i]
+            if c == '"':
+                i += 1
+                while i < len(s) and s[i] != '"':
+                    i += 2 if s[i] == '\\' else 1
+            elif c == '/' and i + 1 < len(s) and s[i + 1] == '/':
+                nl = s.find('\n', i + 2)
+                i = len(s) if nl < 0 else nl
+            elif c == '/' and i + 1 < len(s) and s[i + 1] == '*':
+                end = s.find('*/', i + 2)
+                i = len(s) if end < 0 else end + 1
+            elif c == '(':
+                depth += 1
+            elif c == ')':
+                depth -= 1
+                if depth == 0:
+                    yield m.group(1), s[m.end():i]
+                    break
+            i += 1
+
+
 for f, s in text.items():
-    for m in re.finditer(r'TT_EXPORTS\(\s*"([^"]+)"\s*,\s*\w+\s*,(.*?)\)\s*;?\s*(?:/\*[^\n]*?\*/|//[^\n]*)?\s*$', s, re.S | re.M):
-        for x in re.finditer(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*(\w+)', expand(m.group(2))):
+    for dll, body in iter_tt_exports(s):
+        for x in re.finditer(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*(\w+)', expand(body)):
             if x.group(1):
-                tables[m.group(1)].setdefault(x.group(1), 'tt_' + x.group(1))
+                tables[dll].setdefault(x.group(1), 'tt_' + x.group(1))
             else:
-                tables[m.group(1)].setdefault(x.group(2), x.group(3))
+                tables[dll].setdefault(x.group(2), x.group(3))
 
 for n in re.findall(r'^ICU_FN\((\w+)\)', text[os.path.join(SRC, 'icu_exports.inc')], re.M):
     for d in ('icu', 'icuuc', 'icuin'):

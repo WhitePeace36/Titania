@@ -173,6 +173,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "windows.ui", "windows.ui" }, { "windows.ui.core.textinput", "windows.ui.core.textinput" },
     { "windows.ui.xaml", "windows.ui.xaml" }, { "windows.web", "windows.web" },
     { "wpnapps", "wpnapps" }, { "dataexchange", "dataexchange" }, { "hvsimanagementapi", "hvsimanagementapi" },
+    /* Topic 493: P4 doc+Wine isolated satellites */
+    { "msdrm", "msdrm" }, { "rasdlg", "rasdlg" }, { "msctfmonitor", "msctfmonitor" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */

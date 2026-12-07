@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string>
+#include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 /* ================================================================== COM interfaces & ABI structs
@@ -1728,32 +1730,129 @@ static WINAPI HRESULT tt_ResolveLanguages(void *preferred, void *available, WCHA
     return bcp47_make_hstr(bcp47_default_user_lang(), out);
 }
 
+static std::unordered_map<std::u16string, std::vector<std::u16string>> g_bcp47_lang_inputs;
+
+static std::u16string bcp47_lower_ascii(const std::u16string &s)
+{
+    std::u16string o = s;
+    for (char16_t &c : o) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+    return o;
+}
+
+static std::vector<std::u16string> bcp47_split_methods(const std::u16string &raw)
+{
+    std::vector<std::u16string> out;
+    for (size_t pos = 0; pos <= raw.size(); ) {
+        size_t sep = raw.find(u';', pos);
+        size_t end = (sep == std::u16string::npos) ? raw.size() : sep;
+        if (end > pos) {
+            std::u16string tok = raw.substr(pos, end - pos);
+            std::u16string low = bcp47_lower_ascii(tok);
+            bool dup = false;
+            for (const auto &ex : out) {
+                if (bcp47_lower_ascii(ex) == low) { dup = true; break; }
+            }
+            if (!dup) out.push_back(std::move(tok));
+        }
+        if (sep == std::u16string::npos) break;
+        pos = sep + 1;
+    }
+    return out;
+}
+
 static WINAPI HRESULT tt_GetUserLanguageInputMethods(void *lang, WCHAR delim, void **out)
 {
-    (void)lang; (void)delim;
-    return bcp47_make_hstr(u"0409:00000409", out);
+    std::u16string raw, norm;
+    if (lang && !bcp47_read_hstr(lang, raw)) return E_INVALIDARG_;
+    std::u16string res = u"0409:00000409";
+    if (!raw.empty() && normalize_and_validate_bcp47(raw, norm)) {
+        std::u16string key = bcp47_lower_ascii(norm);
+        pthread_mutex_lock(&g_bcp47_lock);
+        auto it = g_bcp47_lang_inputs.find(key);
+        if (it != g_bcp47_lang_inputs.end()) {
+            res.clear();
+            char16_t d = delim ? (char16_t)delim : u';';
+            for (size_t i = 0; i < it->second.size(); i++) {
+                if (i) res.push_back(d);
+                res.append(it->second[i]);
+            }
+        }
+        pthread_mutex_unlock(&g_bcp47_lock);
+    }
+    return bcp47_make_hstr(res, out);
 }
 static WINAPI HRESULT tt_GetUserLanguageInputMethodsForUser(void *user_sid, void *lang, WCHAR delim, void **out)
 {
-    (void)user_sid; (void)lang; (void)delim;
-    return bcp47_make_hstr(u"0409:00000409", out);
+    (void)user_sid;
+    return tt_GetUserLanguageInputMethods(lang, delim, out);
 }
 static WINAPI HRESULT tt_SetUserLanguageInputMethods(void *lang, void *methods)
 {
-    (void)lang; (void)methods;
+    std::u16string raw_lang, norm_lang, raw_methods;
+    if (!lang || !bcp47_read_hstr(lang, raw_lang) || !normalize_and_validate_bcp47(raw_lang, norm_lang))
+        return E_INVALIDARG_;
+    if (methods && !bcp47_read_hstr(methods, raw_methods))
+        return E_INVALIDARG_;
+    std::u16string key = bcp47_lower_ascii(norm_lang);
+    auto list = bcp47_split_methods(raw_methods);
+    pthread_mutex_lock(&g_bcp47_lock);
+    g_bcp47_lang_inputs[key] = std::move(list);
+    pthread_mutex_unlock(&g_bcp47_lock);
     return S_OK;
 }
 static WINAPI HRESULT tt_AppendUserLanguageInputMethods(void *lang, void *methods)
 {
-    (void)lang; (void)methods;
+    std::u16string raw_lang, norm_lang, raw_methods;
+    if (!lang || !bcp47_read_hstr(lang, raw_lang) || !normalize_and_validate_bcp47(raw_lang, norm_lang))
+        return E_INVALIDARG_;
+    if (!methods || !bcp47_read_hstr(methods, raw_methods) || raw_methods.empty())
+        return E_INVALIDARG_;
+    auto add = bcp47_split_methods(raw_methods);
+    if (add.empty()) return E_INVALIDARG_;
+    std::u16string key = bcp47_lower_ascii(norm_lang);
+    pthread_mutex_lock(&g_bcp47_lock);
+    auto &vec = g_bcp47_lang_inputs[key];
+    for (auto &m : add) {
+        std::u16string low = bcp47_lower_ascii(m);
+        bool exists = false;
+        for (const auto &ex : vec) {
+            if (bcp47_lower_ascii(ex) == low) { exists = true; break; }
+        }
+        if (!exists) vec.push_back(std::move(m));
+    }
+    pthread_mutex_unlock(&g_bcp47_lock);
     return S_OK;
 }
 static WINAPI HRESULT tt_RemoveUserLanguageInputMethods(void *lang, void *methods)
 {
-    (void)lang; (void)methods;
+    std::u16string raw_lang, norm_lang, raw_methods;
+    if (!lang || !bcp47_read_hstr(lang, raw_lang) || !normalize_and_validate_bcp47(raw_lang, norm_lang))
+        return E_INVALIDARG_;
+    if (!methods || !bcp47_read_hstr(methods, raw_methods) || raw_methods.empty())
+        return E_INVALIDARG_;
+    auto rem = bcp47_split_methods(raw_methods);
+    std::u16string key = bcp47_lower_ascii(norm_lang);
+    pthread_mutex_lock(&g_bcp47_lock);
+    auto it = g_bcp47_lang_inputs.find(key);
+    if (it != g_bcp47_lang_inputs.end()) {
+        auto &vec = it->second;
+        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const std::u16string &cur) {
+            std::u16string cl = bcp47_lower_ascii(cur);
+            for (const auto &r : rem) if (bcp47_lower_ascii(r) == cl) return true;
+            return false;
+        }), vec.end());
+    }
+    pthread_mutex_unlock(&g_bcp47_lock);
     return S_OK;
 }
-static WINAPI HRESULT tt_RemoveInputsForAllLanguagesInternal(void) { return S_OK; }
+static WINAPI HRESULT tt_RemoveInputsForAllLanguagesInternal(void)
+{
+    pthread_mutex_lock(&g_bcp47_lock);
+    g_bcp47_lang_inputs.clear();
+    g_bcp47_input_override.clear();
+    pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
 static WINAPI HRESULT tt_GetInputMethodOverrideForUser(void *user_sid, void **out)
 {
     (void)user_sid;

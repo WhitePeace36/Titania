@@ -96,6 +96,7 @@ struct Wire {
         } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
             return fail(RPC_X_BAD_STUB_DATA);
         }
+        if (n && !tt_mem_readable(p, n)) return fail(RPC_X_BAD_STUB_DATA);
         return true;
     }
     template <class T> bool get(T &v)
@@ -120,7 +121,10 @@ struct WireWrite {
         uintptr_t cur = (uintptr_t)p;
         uintptr_t next = (cur + a) & ~(uintptr_t)a;
         if (next < cur || (end && (unsigned char *)next > end)) return fail(RPC_X_BAD_STUB_DATA);
-        if (next > cur) memset(p, 0, next - cur);
+        if (next > cur) {
+            if (!tt_mem_writable(p, next - cur)) return fail(RPC_X_BAD_STUB_DATA);
+            memset(p, 0, next - cur);
+        }
         p = (unsigned char *)next;
         return true;
     }
@@ -132,6 +136,7 @@ struct WireWrite {
         } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
             return fail(RPC_X_BAD_STUB_DATA);
         }
+        if (n && !tt_mem_writable(p, n)) return fail(RPC_X_BAD_STUB_DATA);
         return true;
     }
     template <class T> bool put(T v)
@@ -905,7 +910,8 @@ extern "C" WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v)
 
 static ULONG handle_size(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) err = RPC_S_INVALID_TAG;   /* a local handle cannot go to another machine */
     ULONG sz = add_len_checked(align_len_checked(start, 3, &err), 8, &err);
@@ -914,33 +920,58 @@ static ULONG handle_size(ULONG *flags, ULONG start, HANDLE *h)
 }
 static unsigned char *handle_marshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) { raise(RPC_S_INVALID_TAG); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
-    if (ww.align(3) && ww.put<DWORD>(WDT_INPROC_CALL))   /* RemotableHandle: fContext, hInproc */
-        ww.put<LONG>((LONG)(LONG_PTR)*h);
+    if (!ww.align(3) || !ww.need(8) || !tt_mem_writable(ww.p, 8)) { raise(ww.err ? ww.err : RPC_X_BAD_STUB_DATA); return buf; }
+    HANDLE hv = nullptr;
+    memcpy(&hv, h, sizeof(hv));
+    if (ww.put<DWORD>(WDT_INPROC_CALL))   /* RemotableHandle: fContext, hInproc */
+        ww.put<LONG>((LONG)(LONG_PTR)hv);
     if (ww.err) raise(ww.err);
     return ww.p;
 }
 static unsigned char *handle_unmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     if (w.align(3)) {
-        DWORD ctx = 0; LONG hv = 0;
-        if (w.get(ctx)) {
-            if (ctx != WDT_INPROC_CALL) w.fail(RPC_X_BAD_STUB_DATA);
-            else if (w.get(hv)) *h = (HANDLE)(LONG_PTR)hv;   /* user and GDI handles are 32-bit, sign-extended */
+        if (!w.need(8) || !tt_mem_readable(w.p, 8)) {
+            w.fail(RPC_X_BAD_STUB_DATA);
+        } else {
+            DWORD ctx = 0; LONG hv = 0;
+            if (w.get(ctx)) {
+                if (ctx != WDT_INPROC_CALL) w.fail(RPC_X_BAD_STUB_DATA);
+                else if (w.get(hv)) {
+                    HANDLE out_h = (HANDLE)(LONG_PTR)hv;   /* user and GDI handles are 32-bit, sign-extended */
+                    memcpy(h, &out_h, sizeof(out_h));
+                }
+            }
         }
     }
     if (w.err) raise(w.err);
     return w.p;
 }
+static void handle_free(ULONG *flags, HANDLE *h)
+{
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
+    if (!h) return;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return; }
+    if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) { raise(RPC_S_INVALID_TAG); return; }
+    /* In-process USER/GDI handles are not duplicated on marshal, so unmarshal/free does not destroy them. */
+    HANDLE hv = nullptr;
+    memcpy(&hv, h, sizeof(hv));
+    (void)hv;
+}
 #define HANDLE_MARSHAL(T)                                                                                                         \
     extern "C" WINAPI ULONG tt_##T##_UserSize(ULONG *f, ULONG s, HANDLE *h) { return handle_size(f, s, h); }                      \
     extern "C" WINAPI unsigned char *tt_##T##_UserMarshal(ULONG *f, unsigned char *b, HANDLE *h) { return handle_marshal(f, b, h); } \
     extern "C" WINAPI unsigned char *tt_##T##_UserUnmarshal(ULONG *f, unsigned char *b, HANDLE *h) { return handle_unmarshal(f, b, h); } \
-    extern "C" WINAPI void tt_##T##_UserFree(ULONG *f, HANDLE *h) { (void)f; (void)h; }
+    extern "C" WINAPI void tt_##T##_UserFree(ULONG *f, HANDLE *h) { handle_free(f, h); }
 HANDLE_MARSHAL(HWND)
 HANDLE_MARSHAL(HMENU)
 HANDLE_MARSHAL(HACCEL)
@@ -1053,7 +1084,8 @@ typedef HANDLE (WINAPI *galloc_t)(UINT, SIZE_T);
 typedef HANDLE (WINAPI *gfree_t)(HANDLE);
 extern "C" WINAPI ULONG tt_HGLOBAL_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     ULONG size = add_len_checked(align_len_checked(start, 3, &err), 4, &err);
     if (ctx_of(flags) == MSHCTX_INPROC) {
@@ -1068,7 +1100,9 @@ extern "C" WINAPI ULONG tt_HGLOBAL_UserSize(ULONG *flags, ULONG start, HANDLE *h
 }
 extern "C" WINAPI unsigned char *tt_HGLOBAL_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
     if (!ww.align(3)) { raise(ww.err); return buf; }
     if (ctx_of(flags) == MSHCTX_INPROC) {
@@ -1136,6 +1170,9 @@ static void hglobal_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
 }
 extern "C" WINAPI unsigned char *tt_HGLOBAL_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     hglobal_unmarshal_w(flags, w, h);
     if (w.err) raise(w.err);
@@ -1143,7 +1180,8 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserUnmarshal(ULONG *flags, unsigned
 }
 extern "C" WINAPI void tt_HGLOBAL_UserFree(ULONG *flags, HANDLE *h)
 {
-    if (!h) return;
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
+    if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
         api<gfree_t>("kernel32", "GlobalFree")(*h);   /* only remote data made a copy */
         *h = nullptr;
@@ -1158,7 +1196,8 @@ typedef HANDLE (WINAPI *createbmi_t)(const BITMAP_ *);
 typedef BOOL (WINAPI *delobj_t)(HANDLE);
 extern "C" WINAPI ULONG tt_HBITMAP_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     ULONG size = add_len_checked(align_len_checked(start, 3, &err), 4, &err);
     if (ctx_of(flags) == MSHCTX_INPROC) size = add_len_checked(size, 4, &err);
@@ -1179,7 +1218,9 @@ extern "C" WINAPI ULONG tt_HBITMAP_UserSize(ULONG *flags, ULONG start, HANDLE *h
 }
 extern "C" WINAPI unsigned char *tt_HBITMAP_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
     if (!ww.align(3)) { raise(ww.err); return buf; }
     bool inproc = ctx_of(flags) == MSHCTX_INPROC;
@@ -1251,6 +1292,9 @@ static void hbitmap_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
 }
 extern "C" WINAPI unsigned char *tt_HBITMAP_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     hbitmap_unmarshal_w(flags, w, h);
     if (w.err) raise(w.err);
@@ -1258,7 +1302,8 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserUnmarshal(ULONG *flags, unsigned
 }
 extern "C" WINAPI void tt_HBITMAP_UserFree(ULONG *flags, HANDLE *h)
 {
-    if (!h) return;
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
+    if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
         api<delobj_t>("gdi32", "DeleteObject")(*h);
         *h = nullptr;
@@ -1270,7 +1315,8 @@ typedef UINT (WINAPI *palentries_t)(HANDLE, UINT, UINT, void *);
 typedef HANDLE (WINAPI *createpal_t)(const void *);
 extern "C" WINAPI ULONG tt_HPALETTE_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     ULONG size = add_len_checked(align_len_checked(start, 3, &err), 8, &err);
     if (!err && ctx_of(flags) != MSHCTX_INPROC && *h) {
@@ -1283,7 +1329,9 @@ extern "C" WINAPI ULONG tt_HPALETTE_UserSize(ULONG *flags, ULONG start, HANDLE *
 }
 extern "C" WINAPI unsigned char *tt_HPALETTE_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
     if (!ww.align(3)) { raise(ww.err); return buf; }
     bool inproc = ctx_of(flags) == MSHCTX_INPROC;
@@ -1337,6 +1385,9 @@ static void hpalette_unmarshal_w(ULONG *flags, Wire &w, HANDLE *h)
 }
 extern "C" WINAPI unsigned char *tt_HPALETTE_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!h || !tt_mem_writable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     Wire w = make_wire(flags, buf);
     hpalette_unmarshal_w(flags, w, h);
     if (w.err) raise(w.err);
@@ -1344,31 +1395,91 @@ extern "C" WINAPI unsigned char *tt_HPALETTE_UserUnmarshal(ULONG *flags, unsigne
 }
 extern "C" WINAPI void tt_HPALETTE_UserFree(ULONG *flags, HANDLE *h)
 {
-    if (!h) return;
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
+    if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
         api<delobj_t>("gdi32", "DeleteObject")(*h);
         *h = nullptr;
     }
 }
 
-#define TT_UM_EXPORTS(T)                                                                                   \
-    TT_X(T##_UserSize), TT_X(T##_UserMarshal), TT_X(T##_UserUnmarshal), TT_X(T##_UserFree),                \
-    { #T "_UserSize64", (void *)tt_##T##_UserSize }, { #T "_UserMarshal64", (void *)tt_##T##_UserMarshal }, \
-    { #T "_UserUnmarshal64", (void *)tt_##T##_UserUnmarshal }, { #T "_UserFree64", (void *)tt_##T##_UserFree }
-
 TT_EXPORTS("oleaut32", oleaut32_usrmarshal,
-    TT_UM_EXPORTS(BSTR),
-    TT_UM_EXPORTS(VARIANT),
-    TT_UM_EXPORTS(LPSAFEARRAY))
+    TT_X(BSTR_UserSize), TT_X(BSTR_UserMarshal), TT_X(BSTR_UserUnmarshal), TT_X(BSTR_UserFree),
+    { "BSTR_UserSize64", (void *)tt_BSTR_UserSize }, { "BSTR_UserMarshal64", (void *)tt_BSTR_UserMarshal },
+    { "BSTR_UserUnmarshal64", (void *)tt_BSTR_UserUnmarshal }, { "BSTR_UserFree64", (void *)tt_BSTR_UserFree },
+    TT_X(VARIANT_UserSize), TT_X(VARIANT_UserMarshal), TT_X(VARIANT_UserUnmarshal), TT_X(VARIANT_UserFree),
+    { "VARIANT_UserSize64", (void *)tt_VARIANT_UserSize }, { "VARIANT_UserMarshal64", (void *)tt_VARIANT_UserMarshal },
+    { "VARIANT_UserUnmarshal64", (void *)tt_VARIANT_UserUnmarshal }, { "VARIANT_UserFree64", (void *)tt_VARIANT_UserFree },
+    TT_X(LPSAFEARRAY_UserSize), TT_X(LPSAFEARRAY_UserMarshal), TT_X(LPSAFEARRAY_UserUnmarshal), TT_X(LPSAFEARRAY_UserFree),
+    { "LPSAFEARRAY_UserSize64", (void *)tt_LPSAFEARRAY_UserSize }, { "LPSAFEARRAY_UserMarshal64", (void *)tt_LPSAFEARRAY_UserMarshal },
+    { "LPSAFEARRAY_UserUnmarshal64", (void *)tt_LPSAFEARRAY_UserUnmarshal }, { "LPSAFEARRAY_UserFree64", (void *)tt_LPSAFEARRAY_UserFree })
+
 TT_EXPORTS("ole32", ole32_usrmarshal,
-    TT_UM_EXPORTS(HWND),
-    TT_UM_EXPORTS(HMENU),
-    TT_UM_EXPORTS(HACCEL),
-    TT_UM_EXPORTS(HBRUSH),
-    TT_UM_EXPORTS(HDC),
-    TT_UM_EXPORTS(HICON),
-    TT_UM_EXPORTS(CLIPFORMAT),
-    TT_UM_EXPORTS(HGLOBAL),
-    TT_UM_EXPORTS(HBITMAP),
-    TT_UM_EXPORTS(HPALETTE),
-    TT_UM_EXPORTS(WdtpInterfacePointer))
+    TT_X(HWND_UserSize), TT_X(HWND_UserMarshal), TT_X(HWND_UserUnmarshal), TT_X(HWND_UserFree),
+    { "HWND_UserSize64", (void *)tt_HWND_UserSize }, { "HWND_UserMarshal64", (void *)tt_HWND_UserMarshal },
+    { "HWND_UserUnmarshal64", (void *)tt_HWND_UserUnmarshal }, { "HWND_UserFree64", (void *)tt_HWND_UserFree },
+    TT_X(HMENU_UserSize), TT_X(HMENU_UserMarshal), TT_X(HMENU_UserUnmarshal), TT_X(HMENU_UserFree),
+    { "HMENU_UserSize64", (void *)tt_HMENU_UserSize }, { "HMENU_UserMarshal64", (void *)tt_HMENU_UserMarshal },
+    { "HMENU_UserUnmarshal64", (void *)tt_HMENU_UserUnmarshal }, { "HMENU_UserFree64", (void *)tt_HMENU_UserFree },
+    TT_X(HACCEL_UserSize), TT_X(HACCEL_UserMarshal), TT_X(HACCEL_UserUnmarshal), TT_X(HACCEL_UserFree),
+    { "HACCEL_UserSize64", (void *)tt_HACCEL_UserSize }, { "HACCEL_UserMarshal64", (void *)tt_HACCEL_UserMarshal },
+    { "HACCEL_UserUnmarshal64", (void *)tt_HACCEL_UserUnmarshal }, { "HACCEL_UserFree64", (void *)tt_HACCEL_UserFree },
+    TT_X(HBRUSH_UserSize), TT_X(HBRUSH_UserMarshal), TT_X(HBRUSH_UserUnmarshal), TT_X(HBRUSH_UserFree),
+    { "HBRUSH_UserSize64", (void *)tt_HBRUSH_UserSize }, { "HBRUSH_UserMarshal64", (void *)tt_HBRUSH_UserMarshal },
+    { "HBRUSH_UserUnmarshal64", (void *)tt_HBRUSH_UserUnmarshal }, { "HBRUSH_UserFree64", (void *)tt_HBRUSH_UserFree },
+    TT_X(HDC_UserSize), TT_X(HDC_UserMarshal), TT_X(HDC_UserUnmarshal), TT_X(HDC_UserFree),
+    { "HDC_UserSize64", (void *)tt_HDC_UserSize }, { "HDC_UserMarshal64", (void *)tt_HDC_UserMarshal },
+    { "HDC_UserUnmarshal64", (void *)tt_HDC_UserUnmarshal }, { "HDC_UserFree64", (void *)tt_HDC_UserFree },
+    TT_X(HICON_UserSize), TT_X(HICON_UserMarshal), TT_X(HICON_UserUnmarshal), TT_X(HICON_UserFree),
+    { "HICON_UserSize64", (void *)tt_HICON_UserSize }, { "HICON_UserMarshal64", (void *)tt_HICON_UserMarshal },
+    { "HICON_UserUnmarshal64", (void *)tt_HICON_UserUnmarshal }, { "HICON_UserFree64", (void *)tt_HICON_UserFree },
+    TT_X(CLIPFORMAT_UserSize), TT_X(CLIPFORMAT_UserMarshal), TT_X(CLIPFORMAT_UserUnmarshal), TT_X(CLIPFORMAT_UserFree),
+    { "CLIPFORMAT_UserSize64", (void *)tt_CLIPFORMAT_UserSize }, { "CLIPFORMAT_UserMarshal64", (void *)tt_CLIPFORMAT_UserMarshal },
+    { "CLIPFORMAT_UserUnmarshal64", (void *)tt_CLIPFORMAT_UserUnmarshal }, { "CLIPFORMAT_UserFree64", (void *)tt_CLIPFORMAT_UserFree },
+    TT_X(HGLOBAL_UserSize), TT_X(HGLOBAL_UserMarshal), TT_X(HGLOBAL_UserUnmarshal), TT_X(HGLOBAL_UserFree),
+    { "HGLOBAL_UserSize64", (void *)tt_HGLOBAL_UserSize }, { "HGLOBAL_UserMarshal64", (void *)tt_HGLOBAL_UserMarshal },
+    { "HGLOBAL_UserUnmarshal64", (void *)tt_HGLOBAL_UserUnmarshal }, { "HGLOBAL_UserFree64", (void *)tt_HGLOBAL_UserFree },
+    TT_X(HBITMAP_UserSize), TT_X(HBITMAP_UserMarshal), TT_X(HBITMAP_UserUnmarshal), TT_X(HBITMAP_UserFree),
+    { "HBITMAP_UserSize64", (void *)tt_HBITMAP_UserSize }, { "HBITMAP_UserMarshal64", (void *)tt_HBITMAP_UserMarshal },
+    { "HBITMAP_UserUnmarshal64", (void *)tt_HBITMAP_UserUnmarshal }, { "HBITMAP_UserFree64", (void *)tt_HBITMAP_UserFree },
+    TT_X(HPALETTE_UserSize), TT_X(HPALETTE_UserMarshal), TT_X(HPALETTE_UserUnmarshal), TT_X(HPALETTE_UserFree),
+    { "HPALETTE_UserSize64", (void *)tt_HPALETTE_UserSize }, { "HPALETTE_UserMarshal64", (void *)tt_HPALETTE_UserMarshal },
+    { "HPALETTE_UserUnmarshal64", (void *)tt_HPALETTE_UserUnmarshal }, { "HPALETTE_UserFree64", (void *)tt_HPALETTE_UserFree },
+    TT_X(WdtpInterfacePointer_UserSize), TT_X(WdtpInterfacePointer_UserMarshal), TT_X(WdtpInterfacePointer_UserUnmarshal), TT_X(WdtpInterfacePointer_UserFree),
+    { "WdtpInterfacePointer_UserSize64", (void *)tt_WdtpInterfacePointer_UserSize }, { "WdtpInterfacePointer_UserMarshal64", (void *)tt_WdtpInterfacePointer_UserMarshal },
+    { "WdtpInterfacePointer_UserUnmarshal64", (void *)tt_WdtpInterfacePointer_UserUnmarshal }, { "WdtpInterfacePointer_UserFree64", (void *)tt_WdtpInterfacePointer_UserFree })
+
+TT_EXPORTS("combase", combase_usrmarshal,
+    TT_X(HWND_UserSize), TT_X(HWND_UserMarshal), TT_X(HWND_UserUnmarshal), TT_X(HWND_UserFree),
+    { "HWND_UserSize64", (void *)tt_HWND_UserSize }, { "HWND_UserMarshal64", (void *)tt_HWND_UserMarshal },
+    { "HWND_UserUnmarshal64", (void *)tt_HWND_UserUnmarshal }, { "HWND_UserFree64", (void *)tt_HWND_UserFree },
+    TT_X(HMENU_UserSize), TT_X(HMENU_UserMarshal), TT_X(HMENU_UserUnmarshal), TT_X(HMENU_UserFree),
+    { "HMENU_UserSize64", (void *)tt_HMENU_UserSize }, { "HMENU_UserMarshal64", (void *)tt_HMENU_UserMarshal },
+    { "HMENU_UserUnmarshal64", (void *)tt_HMENU_UserUnmarshal }, { "HMENU_UserFree64", (void *)tt_HMENU_UserFree },
+    TT_X(HACCEL_UserSize), TT_X(HACCEL_UserMarshal), TT_X(HACCEL_UserUnmarshal), TT_X(HACCEL_UserFree),
+    { "HACCEL_UserSize64", (void *)tt_HACCEL_UserSize }, { "HACCEL_UserMarshal64", (void *)tt_HACCEL_UserMarshal },
+    { "HACCEL_UserUnmarshal64", (void *)tt_HACCEL_UserUnmarshal }, { "HACCEL_UserFree64", (void *)tt_HACCEL_UserFree },
+    TT_X(HBRUSH_UserSize), TT_X(HBRUSH_UserMarshal), TT_X(HBRUSH_UserUnmarshal), TT_X(HBRUSH_UserFree),
+    { "HBRUSH_UserSize64", (void *)tt_HBRUSH_UserSize }, { "HBRUSH_UserMarshal64", (void *)tt_HBRUSH_UserMarshal },
+    { "HBRUSH_UserUnmarshal64", (void *)tt_HBRUSH_UserUnmarshal }, { "HBRUSH_UserFree64", (void *)tt_HBRUSH_UserFree },
+    TT_X(HDC_UserSize), TT_X(HDC_UserMarshal), TT_X(HDC_UserUnmarshal), TT_X(HDC_UserFree),
+    { "HDC_UserSize64", (void *)tt_HDC_UserSize }, { "HDC_UserMarshal64", (void *)tt_HDC_UserMarshal },
+    { "HDC_UserUnmarshal64", (void *)tt_HDC_UserUnmarshal }, { "HDC_UserFree64", (void *)tt_HDC_UserFree },
+    TT_X(HICON_UserSize), TT_X(HICON_UserMarshal), TT_X(HICON_UserUnmarshal), TT_X(HICON_UserFree),
+    { "HICON_UserSize64", (void *)tt_HICON_UserSize }, { "HICON_UserMarshal64", (void *)tt_HICON_UserMarshal },
+    { "HICON_UserUnmarshal64", (void *)tt_HICON_UserUnmarshal }, { "HICON_UserFree64", (void *)tt_HICON_UserFree },
+    TT_X(CLIPFORMAT_UserSize), TT_X(CLIPFORMAT_UserMarshal), TT_X(CLIPFORMAT_UserUnmarshal), TT_X(CLIPFORMAT_UserFree),
+    { "CLIPFORMAT_UserSize64", (void *)tt_CLIPFORMAT_UserSize }, { "CLIPFORMAT_UserMarshal64", (void *)tt_CLIPFORMAT_UserMarshal },
+    { "CLIPFORMAT_UserUnmarshal64", (void *)tt_CLIPFORMAT_UserUnmarshal }, { "CLIPFORMAT_UserFree64", (void *)tt_CLIPFORMAT_UserFree },
+    TT_X(HGLOBAL_UserSize), TT_X(HGLOBAL_UserMarshal), TT_X(HGLOBAL_UserUnmarshal), TT_X(HGLOBAL_UserFree),
+    { "HGLOBAL_UserSize64", (void *)tt_HGLOBAL_UserSize }, { "HGLOBAL_UserMarshal64", (void *)tt_HGLOBAL_UserMarshal },
+    { "HGLOBAL_UserUnmarshal64", (void *)tt_HGLOBAL_UserUnmarshal }, { "HGLOBAL_UserFree64", (void *)tt_HGLOBAL_UserFree },
+    TT_X(HBITMAP_UserSize), TT_X(HBITMAP_UserMarshal), TT_X(HBITMAP_UserUnmarshal), TT_X(HBITMAP_UserFree),
+    { "HBITMAP_UserSize64", (void *)tt_HBITMAP_UserSize }, { "HBITMAP_UserMarshal64", (void *)tt_HBITMAP_UserMarshal },
+    { "HBITMAP_UserUnmarshal64", (void *)tt_HBITMAP_UserUnmarshal }, { "HBITMAP_UserFree64", (void *)tt_HBITMAP_UserFree },
+    TT_X(HPALETTE_UserSize), TT_X(HPALETTE_UserMarshal), TT_X(HPALETTE_UserUnmarshal), TT_X(HPALETTE_UserFree),
+    { "HPALETTE_UserSize64", (void *)tt_HPALETTE_UserSize }, { "HPALETTE_UserMarshal64", (void *)tt_HPALETTE_UserMarshal },
+    { "HPALETTE_UserUnmarshal64", (void *)tt_HPALETTE_UserUnmarshal }, { "HPALETTE_UserFree64", (void *)tt_HPALETTE_UserFree },
+    TT_X(WdtpInterfacePointer_UserSize), TT_X(WdtpInterfacePointer_UserMarshal), TT_X(WdtpInterfacePointer_UserUnmarshal), TT_X(WdtpInterfacePointer_UserFree),
+    { "WdtpInterfacePointer_UserSize64", (void *)tt_WdtpInterfacePointer_UserSize }, { "WdtpInterfacePointer_UserMarshal64", (void *)tt_WdtpInterfacePointer_UserMarshal },
+    { "WdtpInterfacePointer_UserUnmarshal64", (void *)tt_WdtpInterfacePointer_UserUnmarshal }, { "WdtpInterfacePointer_UserFree64", (void *)tt_WdtpInterfacePointer_UserFree })

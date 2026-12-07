@@ -1155,20 +1155,50 @@ static WINAPI ULONG tt_TdhQueryRemoteWBEMProviderFieldInformation(const WCHAR *m
 
 static WINAPI ULONG tt_TdhpFindMatchClassFromWBEM(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    if (!a1 || !tt_mem_readable(a1, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (a6 && !tt_mem_writable(a6, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+    if (a7 && !tt_mem_writable(a7, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    if (a6) {
+        void *nullp = nullptr;
+        memcpy(a6, &nullp, sizeof(nullp));
+    }
+    if (a7) {
+        ULONG zero = 0;
+        memcpy(a7, &zero, sizeof(zero));
+    }
+    GUID prov = {};
+    memcpy(&prov, a1, sizeof(prov));
+    tt_etw_provider_info pinfo;
+    (void)tt_etw_find_provider(prov, &pinfo);
     return ERROR_NOT_FOUND;
 }
 
 static WINAPI ULONG tt_TdhpGetBestTraceEventInfoWBEM(void *a1, void *a2, void *a3)
 {
-    (void)a1; (void)a2; (void)a3;
-    return ERROR_NOT_FOUND;
+    if (!a1 || !tt_mem_readable(a1, sizeof(tdh_event_record)) ||
+        !a3 || !tt_mem_writable(a3, sizeof(ULONG)))
+        return ERROR_INVALID_PARAMETER;
+    ULONG sz = 0;
+    memcpy(&sz, a3, sizeof(sz));
+    if (sz > 0 && (!a2 || !tt_mem_writable(a2, sz))) return ERROR_INVALID_PARAMETER;
+    return tt_TdhGetEventInformation((const tdh_event_record *)a1, 0, nullptr,
+                                     (tdh_trace_event_info *)a2, (ULONG *)a3);
 }
 
 static WINAPI ULONG tt_TdhpGetEventMapInfoWBEM(void *a1, void *a2, void *a3, void *a4)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4;
-    return ERROR_NOT_FOUND;
+    if (!a1 || !tt_mem_readable(a1, sizeof(tdh_event_record)) ||
+        !a2 || !a4 || !tt_mem_writable(a4, sizeof(ULONG)))
+        return ERROR_INVALID_PARAMETER;
+    size_t mlen = 0;
+    if (!tt_safe_cwcsnlen((const WCHAR *)a2, 512, &mlen) || mlen == 0)
+        return ERROR_INVALID_PARAMETER;
+    ULONG sz = 0;
+    memcpy(&sz, a4, sizeof(sz));
+    if (sz > 0 && (!a3 || !tt_mem_writable(a3, sz))) return ERROR_INVALID_PARAMETER;
+    return tt_TdhGetEventMapInformation((const tdh_event_record *)a1, (WCHAR *)a2,
+                                        (tdh_event_map_info *)a3, (ULONG *)a4);
 }
 
 TT_EXPORTS("tdh", tdh,

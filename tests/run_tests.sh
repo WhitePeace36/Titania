@@ -1807,6 +1807,7 @@ run "p123_com_classes_489 (all 29 remaining non-WinRT P1/P2/P3 COM classes acros
 run "p4_com_classes_490 (all 46 P4 non-WinRT COM classes across 17 isolated DLLs: dxdiagn, gameux, wuapi, msado15, oledb32, msdasql, dhtmled.ocx, msvdsp, mfwmaaec, msttsengine, objsel, rtscom, msident, dsuiext, mmcndmgr, sapi, dx8vb)" "P4_COM_CLASSES_490 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p4_com_classes_490.exe
 run "winrt_classes_closure_488 (all 57 remaining WinRT runtime classes across 32 DLLs: ApiInformation, DataWriter, PropertyValue, CryptographicBuffer, Globalization, DisplayInformation, DesignMode, Package, ThreadPool, Toast, Json, Devices, Media)" "WINRT_CLASSES_CLOSURE_488 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania winrt_classes_closure_488.exe
 run "privacy_leaks_492 (guest-visible Titania fingerprint leak sweep across 16 modules)" "PRIVACY_LEAKS_492 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_PRINT_CUPS=0 ../titania privacy_leaks_492.exe
+run "p1_stub_zero_ndrmarshal_493 (zero P1 stubs + bcp47langs + 100% p3-3-com NDR UserMarshal + P2-3/P2-4/P4-other doc+Wine closure)" "P1_STUB_ZERO_NDRMARSHAL_493 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p1_stub_zero_ndrmarshal_493.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -3315,9 +3315,24 @@ static WINAPI DWORD tt_SetSessionCompartmentId(ULONG session_id, DWORD compartme
     return NO_ERROR_;
 }
 
+static pthread_mutex_t g_iphlp_extra_lock = PTHREAD_MUTEX_INITIALIZER;
+static USHORT g_teredo_port = 0;
+static std::vector<FWDROW> g_block_routes;
+static bool g_pf_log_active = false;
+static HANDLE g_pf_log_event = nullptr;
+static BYTE *g_pf_log_buf = nullptr;
+static DWORD g_pf_log_sz = 0;
+static DWORD g_pf_log_thresh = 0;
+static DWORD g_pf_log_entries = 0;
+
 static WINAPI DWORD tt_GetTeredoPort(USHORT *port)
 {
-    if (!port) return ERR_INVALID_PARAMETER;
+    if (!port || !tt_mem_writable(port, sizeof(USHORT))) return ERR_INVALID_PARAMETER;
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    if (g_teredo_port != 0) {
+        *port = g_teredo_port;
+        return NO_ERROR_;
+    }
     *port = 0;   /* MIB_INVALID_TEREDO_PORT_NUMBER */
     return 21;   /* ERROR_NOT_READY: Teredo client is not active */
 }
@@ -4031,10 +4046,36 @@ static WINAPI DWORD tt_GetIgmpList(DWORD addr, DWORD *list, DWORD *count)
 static WINAPI DWORD tt_NotifyRouteChangeEx(HANDLE *h, void *ov, BOOL ex) { (void)ex; return tt_NotifyRouteChange(h, (OV_ *)ov); }
 static WINAPI DWORD tt_SetAdapterIpAddress(char *guid, DWORD dhcp, DWORD ip, DWORD mask, DWORD gw)
 {
-    (void)guid; (void)dhcp; (void)ip; (void)mask; (void)gw;
-    return ERR_NOT_SUPPORTED;
+    (void)gw;
+    size_t glen = 0;
+    if (!guid || !tt_safe_cstrnlen(guid, 256, &glen) || glen == 0)
+        return ERR_INVALID_PARAMETER;
+    if (!dhcp && (ip == 0 || mask == 0))
+        return ERR_INVALID_PARAMETER;
+    std::string needle(guid, glen);
+    for (const ifc &i : interfaces()) {
+        std::string gs = guid_str(guid_of(i.name));
+        if (!strcasecmp(needle.c_str(), gs.c_str()) || !strcasecmp(needle.c_str(), i.name.c_str()))
+            return ERR_NOT_SUPPORTED;
+    }
+    return ERR_NOT_FOUND;
 }
-static WINAPI DWORD tt_SetBlockRoutes(void *routes, DWORD count, DWORD flags) { (void)routes; (void)count; (void)flags; return ERR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_SetBlockRoutes(void *routes, DWORD count, DWORD flags)
+{
+    (void)flags;
+    if (count > 4096u) return ERR_INVALID_PARAMETER;
+    std::vector<FWDROW> next;
+    if (count > 0) {
+        size_t bytes = 0;
+        if (!routes || !tt::checked_mul((size_t)count, sizeof(FWDROW), &bytes) || !tt_mem_readable(routes, bytes))
+            return ERR_INVALID_PARAMETER;
+        next.resize(count);
+        memcpy(next.data(), routes, bytes);
+    }
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    g_block_routes = std::move(next);
+    return NO_ERROR_;
+}
 static WINAPI DWORD tt_SetIfEntryToStack(void *row, BOOL init) { (void)init; return tt_SetIfEntry(row); }
 static WINAPI DWORD tt_SetIpForwardEntryToStack(void *row) { return tt_SetIpForwardEntry(row); }
 static WINAPI DWORD tt_SetIpMultihopRouteEntryToStack(void *row) { return row ? ERR_NOT_SUPPORTED : ERR_INVALID_PARAMETER; }
@@ -4091,9 +4132,23 @@ static WINAPI DWORD tt_InternalSetIpForwardEntry(void *row) { return tt_SetIpFor
 static WINAPI DWORD tt_InternalSetIpNetEntry(void *row) { return tt_SetIpNetEntry(row); }
 static WINAPI DWORD tt_InternalSetIpStats(void *st) { return tt_SetIpStatistics((IPSTATS_ *)st); }
 static WINAPI DWORD tt_InternalSetTcpEntry(void *row) { return tt_SetTcpEntry(row); }
-static WINAPI DWORD tt_InternalSetTeredoPort(USHORT port) { (void)port; return ERR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_InternalSetTeredoPort(USHORT port)
+{
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    g_teredo_port = port;
+    return NO_ERROR_;
+}
 
-static WINAPI DWORD tt_InternalCleanupPersistentStore(DWORD family, void *reserved) { (void)family; (void)reserved; return NO_ERROR_; }
+static WINAPI DWORD tt_InternalCleanupPersistentStore(DWORD family, void *reserved)
+{
+    if (reserved != nullptr) return ERR_INVALID_PARAMETER;
+    if (family != 0 /* AF_UNSPEC */ && family != AF_INET && family != WS_AF_INET6)
+        return ERR_INVALID_PARAMETER;
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    if (family == 0 || family == AF_INET) g_block_routes.clear();
+    if (family == 0 || family == WS_AF_INET6) g_teredo_port = 0;
+    return NO_ERROR_;
+}
 static WINAPI DWORD tt_InternalCreateAnycastIpAddressEntry(DWORD store, void *row) { (void)store; return tt_CreateAnycastIpAddressEntry((const ANYROW *)row); }
 static WINAPI DWORD tt_InternalCreateIpForwardEntry2(DWORD store, void *row) { (void)store; return tt_CreateIpForwardEntry2((const IPFORWARD_ROW2 *)row); }
 static WINAPI DWORD tt_InternalCreateIpNetEntry2(DWORD store, void *row) { (void)store; return tt_CreateIpNetEntry2((const NETROW2 *)row); }
@@ -4179,7 +4234,17 @@ static WINAPI DWORD tt_PfBindInterfaceToIndex(HANDLE h, DWORD idx, DWORD type, B
     (void)idx; (void)type; (void)link;
     return h ? NO_ERROR_ : ERR_INVALID_PARAMETER;
 }
-static WINAPI DWORD tt_PfDeleteLog(void) { return NO_ERROR_; }
+static WINAPI DWORD tt_PfDeleteLog(void)
+{
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    g_pf_log_active = false;
+    g_pf_log_event = nullptr;
+    g_pf_log_buf = nullptr;
+    g_pf_log_sz = 0;
+    g_pf_log_thresh = 0;
+    g_pf_log_entries = 0;
+    return NO_ERROR_;
+}
 static WINAPI DWORD tt_PfGetInterfaceStatistics(HANDLE h, void *stats, DWORD *bufsz, BOOL reset)
 {
     (void)reset;
@@ -4190,7 +4255,15 @@ static WINAPI DWORD tt_PfGetInterfaceStatistics(HANDLE h, void *stats, DWORD *bu
     }
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_PfMakeLog(HANDLE hevent) { (void)hevent; return NO_ERROR_; }
+static WINAPI DWORD tt_PfMakeLog(HANDLE hevent)
+{
+    if (hevent == (HANDLE)(intptr_t)-1) return ERR_INVALID_PARAMETER;
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    if (g_pf_log_active) return 183 /* ERROR_ALREADY_EXISTS */;
+    g_pf_log_active = true;
+    g_pf_log_event = hevent;
+    return NO_ERROR_;
+}
 static WINAPI DWORD tt_PfRebindFilters(HANDLE h, void *late) { (void)late; return h ? NO_ERROR_ : ERR_INVALID_PARAMETER; }
 static WINAPI DWORD tt_PfRemoveFilterHandles(HANDLE h, DWORD cnt, void *handles)
 {
@@ -4209,10 +4282,18 @@ static WINAPI DWORD tt_PfRemoveGlobalFilterFromInterface(HANDLE h, DWORD filter)
 }
 static WINAPI DWORD tt_PfSetLogBuffer(BYTE *buf, DWORD sz, DWORD thresh, DWORD entries, DWORD *logged, DWORD *lost, DWORD *used)
 {
-    (void)buf; (void)sz; (void)thresh; (void)entries;
-    if (logged && tt_mem_writable(logged, sizeof(DWORD))) *logged = 0;
-    if (lost && tt_mem_writable(lost, sizeof(DWORD))) *lost = 0;
-    if (used && tt_mem_writable(used, sizeof(DWORD))) *used = 0;
+    if (sz > 0 && (!buf || !tt_mem_writable(buf, sz))) return ERR_INVALID_PARAMETER;
+    if (logged && !tt_mem_writable(logged, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
+    if (lost && !tt_mem_writable(lost, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
+    if (used && !tt_mem_writable(used, sizeof(DWORD))) return ERR_INVALID_PARAMETER;
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    if (logged) *logged = 0;
+    if (lost) *lost = 0;
+    if (used) *used = 0;
+    g_pf_log_buf = buf;
+    g_pf_log_sz = sz;
+    g_pf_log_thresh = thresh;
+    g_pf_log_entries = entries;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_PfTestPacket(HANDLE hin, HANDLE hout, DWORD cb, BYTE *pkt, DWORD *action)
