@@ -6,6 +6,7 @@
  *           model, stepping, feature bits
  *   2       SystemPerformanceInformation: idle time, memory and commit (/proc/meminfo), page
  *           faults (/proc/vmstat), context switches (/proc/stat)
+ *   11/77   SystemModuleInformation / SystemModuleInformationEx: RTL_PROCESS_MODULES(_EX)
  *   28      SystemTimeAdjustmentInformation
  *   55/60   SystemNumaProcessorMap / SystemNumaAvailableMemory: one node (as GetNumaHighestNodeNumber)
  *   62      SystemEmulationBasicInformation (= SystemBasicInformation)
@@ -155,6 +156,129 @@ NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
 std::u16string nt_image_name(const std::u16string &w)
 {
     return w.size() > 2 ? tt_fp::nt_path(w) : w;
+}
+
+/* SYSTEM_MODULE_INFORMATION (cls=11) / SYSTEM_MODULE_INFORMATION_EX (cls=77):
+ * authentic Windows kernel & core driver module list (exact x64/i386 ABI layouts). */
+struct RTL_PROCESS_MODULE_INFO_ {
+    void *Section;
+    void *MappedBase;
+    void *ImageBase;
+    ULONG ImageSize;
+    ULONG Flags;
+    USHORT LoadOrderIndex;
+    USHORT InitOrderIndex;
+    USHORT LoadCount;
+    USHORT OffsetToFileName;
+    char FullPathName[256];
+};
+struct RTL_PROCESS_MODULES_ {
+    ULONG NumberOfModules;
+    RTL_PROCESS_MODULE_INFO_ Modules[1];
+};
+struct RTL_PROCESS_MODULE_INFO_EX_ {
+    USHORT NextOffset;
+    RTL_PROCESS_MODULE_INFO_ BaseInfo;
+    ULONG ImageChecksum;
+    ULONG TimeDateStamp;
+    void *DefaultBase;
+};
+static_assert(sizeof(RTL_PROCESS_MODULE_INFO_) == (TT_64 ? 296 : 284), "RTL_PROCESS_MODULE_INFORMATION ABI size");
+static_assert(offsetof(RTL_PROCESS_MODULE_INFO_, ImageBase) == (TT_64 ? 16 : 8), "RTL_PROCESS_MODULE_INFORMATION::ImageBase");
+static_assert(offsetof(RTL_PROCESS_MODULE_INFO_, OffsetToFileName) == (TT_64 ? 38 : 26), "RTL_PROCESS_MODULE_INFORMATION::OffsetToFileName");
+static_assert(offsetof(RTL_PROCESS_MODULE_INFO_, FullPathName) == (TT_64 ? 40 : 28), "RTL_PROCESS_MODULE_INFORMATION::FullPathName");
+static_assert(offsetof(RTL_PROCESS_MODULES_, Modules) == (TT_64 ? 8 : 4), "RTL_PROCESS_MODULES::Modules offset");
+static_assert(sizeof(RTL_PROCESS_MODULE_INFO_EX_) == (TT_64 ? 320 : 300), "RTL_PROCESS_MODULE_INFORMATION_EX ABI size");
+static_assert(offsetof(RTL_PROCESS_MODULE_INFO_EX_, BaseInfo) == (TT_64 ? 8 : 4), "RTL_PROCESS_MODULE_INFORMATION_EX::BaseInfo");
+
+struct kmod_desc { const char *path; ULONG size; };
+static const kmod_desc k_sys_modules[] = {
+    { "\\SystemRoot\\system32\\ntoskrnl.exe",              0x01046000u },
+    { "\\SystemRoot\\system32\\hal.dll",                   0x000a4000u },
+    { "\\SystemRoot\\system32\\kd.dll",                    0x0000b000u },
+    { "\\SystemRoot\\system32\\CLFS.SYS",                  0x0006b000u },
+    { "\\SystemRoot\\system32\\ci.dll",                    0x000e6000u },
+    { "\\SystemRoot\\System32\\drivers\\cng.sys",          0x000b5000u },
+    { "\\SystemRoot\\System32\\drivers\\Wdf01000.sys",     0x000d3000u },
+    { "\\SystemRoot\\System32\\drivers\\ACPI.sys",         0x000cc000u },
+    { "\\SystemRoot\\System32\\drivers\\pci.sys",          0x00075000u },
+    { "\\SystemRoot\\System32\\drivers\\volmgr.sys",       0x00018000u },
+    { "\\SystemRoot\\System32\\drivers\\partmgr.sys",      0x0002d000u },
+    { "\\SystemRoot\\System32\\drivers\\disk.sys",         0x00017000u },
+    { "\\SystemRoot\\System32\\drivers\\ntfs.sys",         0x002d8000u },
+    { "\\SystemRoot\\System32\\drivers\\fltmgr.sys",       0x0006d000u },
+    { "\\SystemRoot\\System32\\drivers\\ndis.sys",         0x0016e000u },
+    { "\\SystemRoot\\System32\\drivers\\tcpip.sys",        0x002ec000u },
+    { "\\SystemRoot\\System32\\drivers\\dxgkrnl.sys",      0x003a5000u },
+    { "\\SystemRoot\\System32\\win32k.sys",                0x0009b000u },
+    { "\\SystemRoot\\System32\\win32kbase.sys",            0x002f3000u },
+    { "\\SystemRoot\\System32\\win32kfull.sys",            0x003b8000u },
+};
+
+void fill_kmod_entry(RTL_PROCESS_MODULE_INFO_ &e, ULONG idx, uintptr_t base)
+{
+    memset(&e, 0, sizeof e);
+    const kmod_desc &d = k_sys_modules[idx];
+    e.ImageBase = (void *)base;
+    e.ImageSize = d.size;
+    e.Flags = 0x08004000u;   /* LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED */
+    e.LoadOrderIndex = (USHORT)idx;
+    e.InitOrderIndex = 0;
+    e.LoadCount = 1;
+    size_t plen = strlen(d.path);
+    if (plen >= sizeof e.FullPathName) plen = sizeof e.FullPathName - 1;
+    memcpy(e.FullPathName, d.path, plen);
+    e.FullPathName[plen] = '\0';
+    const char *sl = strrchr(e.FullPathName, '\\');
+    e.OffsetToFileName = sl ? (USHORT)((sl - e.FullPathName) + 1) : 0;
+}
+
+NTSTATUS system_module_info(void *buf, ULONG len, ULONG *ret)
+{
+    const ULONG hdr = (ULONG)offsetof(RTL_PROCESS_MODULES_, Modules);
+    const ULONG count = (ULONG)(sizeof k_sys_modules / sizeof k_sys_modules[0]);
+    const ULONG needed = hdr + count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
+    if (ret) memcpy(ret, &needed, sizeof needed);
+    if (buf && len >= sizeof(ULONG)) {
+        ULONG fill_hdr = len < hdr ? len : hdr;
+        memset(buf, 0, fill_hdr);
+        memcpy(buf, &count, sizeof count);
+        if (len >= hdr) {
+            ULONG fit = (len - hdr) / (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
+            if (fit > count) fit = count;
+            uintptr_t base = TT_64 ? (uintptr_t)0xFFFFF80040000000ULL : (uintptr_t)0x80400000u;
+            for (ULONG i = 0; i < fit; i++) {
+                RTL_PROCESS_MODULE_INFO_ e;
+                fill_kmod_entry(e, i, base);
+                memcpy((uint8_t *)buf + hdr + i * (ULONG)sizeof e, &e, sizeof e);
+                base += (uintptr_t)((k_sys_modules[i].size + 0xFFFFu) & ~0xFFFFu);
+            }
+        }
+    }
+    if (!buf || len < needed) return ST_INFO_LENGTH_MISMATCH;
+    return ST_SUCCESS;
+}
+
+NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
+{
+    const ULONG count = (ULONG)(sizeof k_sys_modules / sizeof k_sys_modules[0]);
+    const ULONG needed = count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_EX_) + (ULONG)sizeof(USHORT);
+    if (ret) memcpy(ret, &needed, sizeof needed);
+    if (!buf || len < needed) return ST_INFO_LENGTH_MISMATCH;
+    uintptr_t base = TT_64 ? (uintptr_t)0xFFFFF80040000000ULL : (uintptr_t)0x80400000u;
+    for (ULONG i = 0; i < count; i++) {
+        RTL_PROCESS_MODULE_INFO_EX_ ex = {};
+        ex.NextOffset = (USHORT)sizeof(RTL_PROCESS_MODULE_INFO_EX_);
+        fill_kmod_entry(ex.BaseInfo, i, base);
+        ex.ImageChecksum = 0;
+        ex.TimeDateStamp = 0x65A00000u + i * 0x100u;
+        ex.DefaultBase = (void *)base;
+        memcpy((uint8_t *)buf + i * (ULONG)sizeof ex, &ex, sizeof ex);
+        base += (uintptr_t)((k_sys_modules[i].size + 0xFFFFu) & ~0xFFFFu);
+    }
+    USHORT term = 0;
+    memcpy((uint8_t *)buf + count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_EX_), &term, sizeof term);
+    return ST_SUCCESS;
 }
 
 /* SYSTEM_PROCESS_ID_INFORMATION { HANDLE ProcessId; UNICODE_STRING ImageName; } with the caller's buffer */
@@ -431,6 +555,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 1: return processor_info(buf, len, ret, TT_64 ? 9 : 0);
     case 63: return processor_info(buf, len, ret, 0);
     case 2: return performance_info(buf, len, ret);
+    case 11: return system_module_info(buf, len, ret);
     case 28: {   /* SYSTEM_TIME_ADJUSTMENT_QUERY { ULONG TimeAdjustment, TimeIncrement; BOOLEAN Enable; } */
         ULONG sz = 12;
         if (ret) memcpy(ret, &sz, sizeof sz);
@@ -451,6 +576,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         return ok ? ST_SUCCESS : ST_INFO_LENGTH_MISMATCH;
     }
     case 76: return firmware_table(buf, len, ret);
+    case 77: return system_module_info_ex(buf, len, ret);
     case 88: return process_id_info(buf, len, ret);
     case 90: return boot_environment(buf, len, ret);
     case 145: return secure_boot(buf, len, ret);

@@ -409,3 +409,4 @@ src/mf_dxva_ifaces.cpp  ^(p1_4_video_ifaces_494|dxva2|mfengine|p1_4_video_mf_482
 src/mf_dxva_ifaces.h    ^(p1_4_video_ifaces_494|dxva2|mfengine|p1_4_video_mf_482|mfsession|mfplat)\b
 tests/p1_4_video_ifaces_494.c ^p1_4_video_ifaces_494\b
 tests/realgame_arc_probe_496.c ^realgame_arc_probe_496\b
+tests/realgame_aion2_bdo_fp_497.c ^realgame_aion2_bdo_fp_497\b

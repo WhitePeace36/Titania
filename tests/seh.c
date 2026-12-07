@@ -2014,6 +2014,114 @@ static int topic388_stackwalk_tests(void)
     printf("topic388_stackwalk_tests: %s\n", ok ? "ok" : "FAIL");
     return ok;
 }
+
+/* Topic 497 (AION 2 bb64.dll): executable JIT leaf stub with NO .pdata that pushes non-code
+ * register(s) onto the stack before triggering EXCEPTION_SINGLE_STEP (0x80000004).
+ * Real Windows x64 unwinds !fe frames unconditionally as Rip = [Rsp]; Rsp += 8, walking past
+ * pushed data/stack pointers up to the caller's .pdata & __C_specific_handler. */
+static volatile DWORD t497_code;
+static volatile void *t497_addr;
+static volatile int t497_finally;
+static int t497_filter(EXCEPTION_POINTERS *ep)
+{
+    t497_code = ep->ExceptionRecord->ExceptionCode;
+    t497_addr = ep->ExceptionRecord->ExceptionAddress;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+__attribute__((noinline)) static void t497_invoke_stub(void (*stub)(void), ULONG_PTR rbx_seed, ULONG_PTR *rbx_out)
+{
+    register ULONG_PTR rbx_val __asm__("rbx") = rbx_seed;
+    __asm__ volatile("call *%1" : "+r"(rbx_val) : "r"(stub)
+                     : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11", "memory", "cc");
+    *rbx_out = rbx_val;
+}
+__attribute__((noinline)) static void t497_call_with_finally(void (*stub)(void), ULONG_PTR rbx_seed, ULONG_PTR *rbx_out)
+{
+    __try {
+        t497_invoke_stub(stub, rbx_seed, rbx_out);
+    } __finally {
+        t497_finally++;
+    }
+}
+__attribute__((noinline)) static int t497_run_one(void (*stub)(void), void *expect_addr, ULONG_PTR seed)
+{
+    ULONG_PTR rbx_after = 0;
+    volatile DWORD64 sp_before = 0, sp_after = 0;
+    t497_code = 0; t497_addr = NULL; t497_finally = 0;
+    __asm__ volatile("movq %%rsp, %0" : "=m"(sp_before));
+    __try {
+        t497_call_with_finally(stub, seed, &rbx_after);
+    } __except (t497_filter(GetExceptionInformation())) {
+        __asm__ volatile("movq %%rsp, %0" : "=m"(sp_after));
+    }
+    return t497_code == STATUS_SINGLE_STEP && t497_addr == expect_addr &&
+           t497_finally == 1 && sp_before == sp_after;
+}
+static int topic497_jit_leaf_push_single_step(void)
+{
+    int ok = 1;
+    BYTE *p = (BYTE *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!p) { printf("topic497_jit_leaf_push_single_step: VirtualAlloc FAIL\n"); return 0; }
+    /* Stub 1: push rbx; pushfq; or qword ptr [rsp], 0x100; popfq; nop; pop rbx; ret */
+    static const BYTE stub1[] = {
+        0x53,                                           /* push rbx */
+        0x9C,                                           /* pushfq */
+        0x48, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, /* or qword ptr [rsp], 0x100 */
+        0x9D,                                           /* popfq */
+        0x90,                                           /* nop -> TF traps right after nop */
+        0x5B,                                           /* pop rbx (ExceptionAddress = p + 0x0C) */
+        0xC3                                            /* ret */
+    };
+    memcpy(p, stub1, sizeof stub1);
+    FlushInstructionCache(GetCurrentProcess(), p, sizeof stub1);
+    /* Case 1a: rbx holds non-code immediate value (unreadable address) */
+    if (!t497_run_one((void (*)(void))p, p + 0x0C, 0x1122334455667788ULL)) {
+        printf("t497 stub1 imm FAIL: code=%#lx addr=%p (want %p) fin=%d\n",
+               t497_code, (void *)t497_addr, p + 0x0C, t497_finally);
+        ok = 0;
+    }
+    /* Case 1b: rbx holds readable non-code stack pointer (must NOT be misclassified as host code!) */
+    int stack_var = 0x12345678;
+    if (!t497_run_one((void (*)(void))p, p + 0x0C, (ULONG_PTR)&stack_var)) {
+        printf("t497 stub1 stackptr FAIL: code=%#lx addr=%p (want %p) fin=%d\n",
+               t497_code, (void *)t497_addr, p + 0x0C, t497_finally);
+        ok = 0;
+    }
+    /* Case 1c: caller holds preserved rbx across the __try/__except around stub1 */
+    {
+        register ULONG_PTR keep_rbx __asm__("rbx") = 0x55AA123499887766ULL;
+        __asm__ volatile("" : "+r"(keep_rbx));
+        t497_code = 0; t497_addr = NULL;
+        __try {
+            ((void (*)(void))p)();
+        } __except (t497_filter(GetExceptionInformation())) { }
+        __asm__ volatile("" : "+r"(keep_rbx));
+        if (t497_code != STATUS_SINGLE_STEP || t497_addr != p + 0x0C || keep_rbx != 0x55AA123499887766ULL) {
+            printf("t497 stub1 rbx-preserve FAIL: code=%#lx rbx=%#llx\n", t497_code, (unsigned long long)keep_rbx);
+            ok = 0;
+        }
+    }
+    /* Stub 2: multi-push JIT leaf (push rbx; push rbp; push rsi; pushfq; or [rsp], 0x100; popfq; nop; pop rsi; pop rbp; pop rbx; ret) */
+    static const BYTE stub2[] = {
+        0x53, 0x55, 0x56,                               /* push rbx; push rbp; push rsi */
+        0x9C,                                           /* pushfq */
+        0x48, 0x81, 0x0C, 0x24, 0x00, 0x01, 0x00, 0x00, /* or qword ptr [rsp], 0x100 */
+        0x9D,                                           /* popfq */
+        0x90,                                           /* nop */
+        0x5E, 0x5D, 0x5B,                               /* pop rsi; pop rbp; pop rbx (ExceptionAddress = p + 0x4E) */
+        0xC3                                            /* ret */
+    };
+    memcpy(p + 0x40, stub2, sizeof stub2);
+    FlushInstructionCache(GetCurrentProcess(), p + 0x40, sizeof stub2);
+    if (!t497_run_one((void (*)(void))(p + 0x40), p + 0x4E, 0xFEEDFACECAFEBABEULL)) {
+        printf("t497 stub2 multi-push FAIL: code=%#lx addr=%p (want %p) fin=%d\n",
+               t497_code, (void *)t497_addr, p + 0x4E, t497_finally);
+        ok = 0;
+    }
+    VirtualFree(p, 0, MEM_RELEASE);
+    printf("topic497_jit_leaf_push_single_step: %s\n", ok ? "ok" : "FAIL");
+    return ok;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -2069,6 +2177,7 @@ int main(int argc, char **argv) {
     if (!seh_context_parity_364()) ok = 0;
     if (!topic369_seh_tests()) ok = 0;
     if (!topic388_stackwalk_tests()) ok = 0;
+    if (!topic497_jit_leaf_push_single_step()) ok = 0;
 #endif
     printf("%s\n", ok ? "SEH OK" : "SEH FAIL");
     return !ok;

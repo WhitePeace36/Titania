@@ -15,6 +15,7 @@
 #include <unwind.h>
 #include <setjmp.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <signal.h>
 #include <ucontext.h>
 #include <sys/mman.h>
@@ -526,6 +527,7 @@ static WINAPI PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, D
 }
 
 extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32.cpp: the program's memory, or -1 */
+static bool stack_ok(DWORD64 frame);
 /* a return address into the program's code: a PE module, a JIT table, or executable memory the program allocated */
 static bool program_return(DWORD64 ip)
 {
@@ -536,19 +538,70 @@ static bool program_return(DWORD64 ip)
     int prot = tt_vm_program_prot((const void *)ip);
     return prot > 0 && (prot & 0xF0);   /* PAGE_EXECUTE* */
 }
+/* True only when pc lies in executable text of Titania or a host ELF object (never arbitrary data or popped registers). */
+static bool host_exec_code(DWORD64 pc)
+{
+    if (pc < 0x10000 || tt_is_dbg_bp_addr((uintptr_t)pc)) return false;
+    extern char __executable_start[], etext[], _end[];
+    if (pc >= (DWORD64)(uintptr_t)__executable_start && pc < (DWORD64)(uintptr_t)_end)
+        return pc < (DWORD64)(uintptr_t)etext;
+    struct dl_find_object o;
+    if (_dl_find_object((void *)(uintptr_t)pc, &o) != 0) return false;
+    if (!o.dlfo_map_start) return true;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)o.dlfo_map_start;
+    uint32_t magic = 0;
+    uint16_t phentsize = 0, phnum = 0;
+    size_t phoff = 0;
+    if (!tt_peek_u32(eh, &magic) || magic != 0x464C457Fu ||
+        !tt_peek_word((const size_t *)((const uint8_t *)eh + offsetof(Elf64_Ehdr, e_phoff)), &phoff) ||
+        !tt_peek_u16((const uint8_t *)eh + offsetof(Elf64_Ehdr, e_phentsize), &phentsize) ||
+        !tt_peek_u16((const uint8_t *)eh + offsetof(Elf64_Ehdr, e_phnum), &phnum) ||
+        phentsize != sizeof(Elf64_Phdr) || phnum == 0 || phnum > 64)
+        return true;
+    const uint8_t *ph_base = (const uint8_t *)eh + phoff;
+    uintptr_t load = 0;
+    if (o.dlfo_link_map) {
+        load = (uintptr_t)o.dlfo_link_map->l_addr;
+    } else {
+        load = (uintptr_t)o.dlfo_map_start;
+        for (uint16_t i = 0; i < phnum; i++) {
+            const Elf64_Phdr *ph = (const Elf64_Phdr *)(ph_base + (size_t)i * sizeof(Elf64_Phdr));
+            uint32_t ptype = 0;
+            if (!tt_peek_u32(&ph->p_type, &ptype)) return true;
+            if (ptype == PT_LOAD) {
+                size_t vaddr = 0, offset = 0;
+                if (!tt_peek_word((const size_t *)&ph->p_vaddr, &vaddr) || !tt_peek_word((const size_t *)&ph->p_offset, &offset)) return true;
+                load = (uintptr_t)o.dlfo_map_start - vaddr + offset;
+                break;
+            }
+        }
+    }
+    for (uint16_t i = 0; i < phnum; i++) {
+        const Elf64_Phdr *ph = (const Elf64_Phdr *)(ph_base + (size_t)i * sizeof(Elf64_Phdr));
+        uint32_t ptype = 0, pflags = 0;
+        if (!tt_peek_u32(&ph->p_type, &ptype) || !tt_peek_u32(&ph->p_flags, &pflags)) return true;
+        if (ptype != PT_LOAD || !(pflags & PF_X)) continue;
+        size_t vaddr = 0, memsz = 0;
+        if (!tt_peek_word((const size_t *)&ph->p_vaddr, &vaddr) || !tt_peek_word((const size_t *)&ph->p_memsz, &memsz)) return true;
+        uintptr_t lo = load + vaddr;
+        uintptr_t hi = lo + memsz;
+        if (hi > lo && (uintptr_t)pc >= lo && (uintptr_t)pc < hi) return true;
+    }
+    return false;
+}
 /* one step up the stack; returns false at the end of PE code */
 static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTEXT *dc, bool allow_cb = true)
 {
     DWORD64 pc = ctx->Rip, base = 0;
     bool known;
     RUNTIME_FUNCTION *fe = lookup_entry(pc, &base, &known, allow_cb);
-    /* Code without a table is a leaf, as on Windows: the program's memory (a JIT without tables) or the target of a
-     * call into memory that cannot run (not readable). Anything else is a host frame, which ends the walk; so does
-     * a leaf whose return address is not the program's (a host caller, or data: a walk must not scan the stack). */
-    size_t ret;
-    uint16_t insn;
-    if (!known && !tt_is_dbg_bp_addr((uintptr_t)pc) && tt_vm_program_prot((const void *)pc) < 0 && tt_peek_u16((const void *)pc, &insn)) return false;
-    if (!fe && (!tt_peek_word((const size_t *)ctx->Rsp, &ret) || (!known && !program_return(ret)))) return false;
+    /* Only actual host executable code ends the PE walk (falling back to dstack/tt_seh_guard).
+     * Any other PC without a RUNTIME_FUNCTION is unwound as an x64 leaf frame (Rip = [Rsp]; Rsp += 8),
+     * matching Windows x64 RtlDispatchException so JIT/shellcode frames that push saved registers or
+     * data before trapping walk cleanly up to their caller's .pdata & __C_specific_handler. */
+    size_t ret = 0;
+    if (!known && host_exec_code(pc)) return false;
+    if (!fe && (!stack_ok(ctx->Rsp) || !tt_peek_word((const size_t *)ctx->Rsp, &ret) || !ret)) return false;
     *out = *ctx;
     dc->ControlPc = pc; dc->ImageBase = base; dc->FunctionEntry = fe; dc->LanguageHandler = NULL; dc->HandlerData = NULL;
     if (fe) dc->LanguageHandler = virtual_unwind(type, base, pc, fe, out, &dc->HandlerData, &dc->EstablisherFrame);
@@ -746,6 +799,7 @@ static bool frame_left(uintptr_t a, uintptr_t sp)
 struct seh_guard {
     jmp_buf jb;
     uintptr_t sp;               /* tt_seh_guard's frame: the guarded call runs below it */
+    uintptr_t call_sp;          /* inner call boundary below tt_seh_guard's saved registers */
     int ddepth;                 /* dispatcher contexts active when it was set: it catches only at that nesting */
     int nosuspend, ns_blocked;  /* restored with the jump */
     tt_seh_filter_fn filter; void *fctx;
@@ -972,7 +1026,11 @@ static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 
         if (g->ddepth > level) continue;                             /* inside a handler the walk has left */
         if (g->ddepth < level || g->sp < rsp) return nullptr;
         if (g->filter && !g->filter(rec, g->fctx)) return nullptr;
-        for (DWORD64 a = rsp & ~7ull; a < g->sp; a += 8) {
+        DWORD64 scan_end = g->call_sp && g->call_sp <= g->sp ? g->call_sp : g->sp;
+        /* Skip the 32-byte Win64 shadow space [rsp, rsp+0x20) allocated by the host caller of the
+         * guest callback: it holds uninitialized stack bytes or spilled arguments, never an enclosing
+         * program frame's return address (which lies above that host function's frame). */
+        for (DWORD64 a = (rsp & ~7ull) + 0x20; a < scan_end; a += 8) {
             DWORD64 v = *(const DWORD64 *)a;
             if (program_return(v) && after_call(v)) {
                 static int logged;
@@ -995,7 +1053,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
 {
     rec->ExceptionFlags |= EXCEPTION_UNWINDING;
     CONTEXT ctx = *orig;
-    for (;;) {
+    for (int steps = 0; steps < 4096; steps++) {
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc)) {
@@ -1012,6 +1070,10 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
             dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, &ctx, &dc);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
+        }
+        if (!next.Rip) {
+            if (level > g->ddepth) { --level; ctx = *dstack_ctx(level); continue; }
+            break;
         }
         ctx = next;
     }
@@ -1033,9 +1095,16 @@ static void guard_unlink(seh_guard *g)
 /* TODO(153): rpcrt4's NDR server call path (wip/rpcndr, not on main yet) runs the server routine under this guard.
  * Rule (include/titania.h): no Titania lock or no-suspend region held between here and the program code; one held
  * makes the guard decline (logged), the exception is unhandled. */
+/* Isolates the guarded call below tt_seh_guard's own frame so guard_for() scans only frames
+ * inside fn(arg), never callee-saved registers spilled by tt_seh_guard from an outer caller. */
+static void __attribute__((noinline)) guard_invoke(void (*fn)(void *), void *arg, uintptr_t *call_sp)
+{
+    *call_sp = (uintptr_t)__builtin_frame_address(0);
+    fn(arg);
+}
 bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_seh_filter_fn filter, void *fctx, DWORD *code)
 {
-    seh_guard g;
+    seh_guard g = {};
     g.sp = (uintptr_t)__builtin_frame_address(0);
     g.ddepth = ddepth; g.nosuspend = tt_nosuspend; g.ns_blocked = tt_ns_blocked;
     g.filter = filter; g.fctx = fctx; g.code = 0;
@@ -1046,7 +1115,7 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
         return false;
     }
     guard_top = &g;
-    fn(arg);
+    guard_invoke(fn, arg, &g.call_sp);
     guard_unlink(&g);
     return true;
 }
@@ -1114,7 +1183,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     if (ddepth < MAX_NEST) dstack[ddepth++] = &raise_ctx;
     CONTEXT ctx = *orig, next;
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
-    for (;;) {
+    for (int steps = 0; steps < 4096; steps++) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
         if (tt_debug > 1) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
@@ -1165,6 +1234,10 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
             break;
         }
         if (rec->ExceptionFlags & EXCEPTION_STACK_INVALID) break;
+        if (!next.Rip) {
+            if (level > 0) { --level; ctx = *dstack_ctx(level); collided = dstack_dc(level); continue; }
+            break;
+        }
         ctx = next;
     }
     ddepth = level;
@@ -1233,7 +1306,8 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
     *context = *captured;
     int level = ddepth;
     DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */
-    for (;;) {
+    bool reached = false;
+    for (int steps = 0; steps < 4096; steps++) {
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
@@ -1298,8 +1372,17 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             if (r != ExceptionContinueSearch && r != ExceptionCollidedUnwind)
                 tt_log("unwind handler returned invalid disposition %d\n", r);
         }
-        if (dc.EstablisherFrame == (DWORD64)end_frame) break;
+        if (dc.EstablisherFrame == (DWORD64)end_frame) { reached = true; break; }
+        if (!next.Rip) {
+            if (level > 0) { --level; *context = *dstack_ctx(level); collided = dstack_dc(level); continue; }
+            tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
+            tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
+        }
         *context = next;
+    }
+    if (!reached) {
+        tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
+        tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
     }
     context->Rax = (DWORD64)retval;
     context->Rip = (DWORD64)target_ip;

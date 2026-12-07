@@ -1499,6 +1499,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (cls == 30 && len == sizeof(HANDLE) && ((uintptr_t)buf & 3u)) return (NTSTATUS_)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
@@ -1537,16 +1538,17 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return ST_SUCCESS;
     }
     case 30: {   /* ProcessDebugObjectHandle: a handle to the debug object while debugged */
-        if (ret) *ret = sizeof(HANDLE);
+        if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
         if (!b || len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
-        *(HANDLE *)b = NULL;
+        HANDLE null_h = NULL;
+        memcpy(b, &null_h, sizeof null_h);
         if (!dbg) return ST_PORT_NOT_SET;
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
         o->u.custom.kind = 'D';   /* (no data: the debugger's side is in the debugger) */
         HANDLE dh = tt_handle_alloc(o);
         if (!dh) { tt_object_release(o); return (NTSTATUS_)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
-        *(HANDLE *)b = dh;
+        memcpy(b, &dh, sizeof dh);
         return ST_SUCCESS;
     }
     case 31: {   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) unless created with DEBUG_ONLY_THIS_PROCESS or set to 0 */
@@ -1651,11 +1653,34 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
     }
 }
+static __attribute__((noinline, cold)) void trace_query_info_process(HANDLE h, int cls, const void *buf, ULONG len, NTSTATUS_ st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (st == 0) {
+        if (tt_code_is_titania(caller)) return;
+        static int ok_n;
+        if (__atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 500 || __atomic_fetch_add(&ok_n, 1, __ATOMIC_RELAXED) >= 500) return;
+    }
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    if (st == 0 && buf && len >= 4) {
+        uint64_t v = 0;
+        size_t n = len >= 8 ? 8 : 4;
+        NTSTATUS pst = 0;
+        if (tt_probe_read_range(buf, n, &pst)) {
+            memcpy(&v, buf, n);
+            TT_TRACE("NtQueryInformationProcess(h=%p, cls=%d, len=%u) -> 0 val=%#llx from %s\n", h, cls, (unsigned)len, (unsigned long long)v, c);
+            return;
+        }
+    }
+    TT_TRACE("NtQueryInformationProcess(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
+}
 static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS_ st = nt_query_info_process(h, cls, buf, len, ret);
-    if (st && tt_debug)
-        TT_TRACE("NtQueryInformationProcess(h=%p, cls=%d, len=%u) -> %#x\n", h, cls, (unsigned)len, (unsigned)st);
+    if (__builtin_expect((tt_debug && st != 0) || tt_debug >= 2, 0))
+        trace_query_info_process(h, cls, buf, len, st, __builtin_return_address(0));
     return st;
 }
 /* NtSetInformationProcess: what Titania can do for real, an NT status for the rest (bug: every class reported success).
@@ -1768,18 +1793,43 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len)
         return ST_NOT_SUPPORTED;
     }
 }
-static __attribute__((noinline)) void trace_set_info_process(HANDLE h, int cls, ULONG len, NTSTATUS_ st, const void *ra)
+static __attribute__((noinline, cold)) void trace_set_info_process(HANDLE h, int cls, const void *buf, ULONG len, NTSTATUS_ st, const void *ra)
 {
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (st == 0) {
+        if (tt_code_is_titania(caller)) return;
+        static int ok_n;
+        if (__atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 500 || __atomic_fetch_add(&ok_n, 1, __ATOMIC_RELAXED) >= 500) return;
+    }
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
-    tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
+    tt_code_name(caller, c, sizeof c);
+    if (st == 0 && buf && len >= 4) {
+        NTSTATUS pst = 0;
+        if (cls == 40 && len >= 2 * sizeof(ULONG) + sizeof(void *)) {
+            void *cb = NULL;
+            const void *cbp = (const uint8_t *)buf + 2 * sizeof(ULONG);
+            if (tt_probe_read_range(cbp, sizeof cb, &pst)) {
+                memcpy(&cb, cbp, sizeof cb);
+                TT_TRACE("NtSetInformationProcess(h=%p, cls=%d, len=%u, cb=%p) -> 0 from %s\n", h, cls, (unsigned)len, cb, c);
+                return;
+            }
+        }
+        uint64_t v = 0;
+        size_t n = len >= 8 ? 8 : 4;
+        if (tt_probe_read_range(buf, n, &pst)) {
+            memcpy(&v, buf, n);
+            TT_TRACE("NtSetInformationProcess(h=%p, cls=%d, len=%u, val=%#llx) -> 0 from %s\n", h, cls, (unsigned)len, (unsigned long long)v, c);
+            return;
+        }
+    }
     TT_TRACE("NtSetInformationProcess(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
 }
 static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf, ULONG len)
 {
     NTSTATUS_ st = nt_set_info_process(h, cls, buf, len);
-    if (__builtin_expect(tt_debug && st != 0, 0))
-        trace_set_info_process(h, cls, len, st, __builtin_return_address(0));
+    if (__builtin_expect((tt_debug && st != 0) || tt_debug >= 2, 0))
+        trace_set_info_process(h, cls, buf, len, st, __builtin_return_address(0));
     return st;
 }
 static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)

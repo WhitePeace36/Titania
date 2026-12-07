@@ -303,9 +303,14 @@ static void *module_base_by_path(const char *name)
     {
         tt::ModListRead rd;
         char have[64];
-        TT_FOR_EACH_MODULE(m) {
-            if (rp ? (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) : false) { b = m->base; break; }
-            if (!rp && sys && m->builtin) {
+        if (rp) {
+            TT_FOR_EACH_MODULE(m) {
+                if (!m->builtin && m->unix_path && !strcmp(m->unix_path, rp)) { b = m->base; break; }
+            }
+        }
+        if (!b && sys) {
+            TT_FOR_EACH_MODULE(m) {
+                if (!m->builtin) continue;
                 base_name_lower(m->name, have, sizeof have, true);
                 if (!strcmp(have, lname)) { b = m->base; break; }
             }
@@ -314,14 +319,23 @@ static void *module_base_by_path(const char *name)
     free(rp);
     return b;
 }
+static __attribute__((noinline, cold)) void trace_gmh_null(const char *api, const char *name, const void *ra)
+{
+    if (tt_code_is_titania(ra)) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(ra, c, sizeof c);
+    TT_TRACE("%s(%s) -> NULL from %s\n", api, name ? name : "(null)", c);
+}
 static bool is_known_core_dll(const char *lname)
 {
     return !strcmp(lname, "ntdll") || !strcmp(lname, "kernel32") || !strcmp(lname, "kernelbase") ||
            !strcmp(lname, "msvcrt") || !strcmp(lname, "advapi32");
 }
-static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
+static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL, const char *api = NULL)
 {
     if (!name) return tt_main_module->base;
+    const char *orig_name = name;
     /* Windows 10/11 API-Set redirection: resolve api-ms-win-* / ext-ms-win-* / api-ms-onecore-* / ext-ms-onecore-*
      * to the real host DLL so callers and manual PE EAT walkers receive the host module's HMODULE. */
     char apiset_lname[128];
@@ -329,7 +343,12 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
     bool by_path = strchr(name, '\\') || strchr(name, '/');
     if (is_apiset_name(apiset_lname)) {
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
-        if (!host_dll) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }
+        if (!host_dll) {
+            if (__builtin_expect(tt_debug >= 2 && caller, 0))
+                trace_gmh_null(api ? api : "GetModuleHandle", orig_name, caller);
+            tt_set_last_error(ERROR_MOD_NOT_FOUND);
+            return NULL;
+        }
         name = host_dll;
         by_path = false;
     }
@@ -345,10 +364,14 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name)
                            ? tt_load_library(name, NULL) : NULL;
         if (m) h = (HMODULE)m->base;   /* builtin modules are never freed */
     }
-    if (!h) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    if (!h) {
+        if (__builtin_expect(tt_debug >= 2 && caller, 0))
+            trace_gmh_null(api ? api : "GetModuleHandle", orig_name, caller);
+        tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    }
     return h;
 }
-static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = u8_GetModuleHandle(s); free(s); return h; }
+static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name) { if (!name) return tt_main_module->base; char *s = tt_w2u(name, -1); HMODULE h = u8_GetModuleHandle(s, __builtin_return_address(0), "GetModuleHandleW"); free(s); return h; }
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
 /* GetModuleHandleEx takes a reference (released with FreeLibrary) unless UNCHANGED_REFCOUNT; PIN keeps
  * the module for good */
@@ -407,7 +430,7 @@ static WINAPI BOOL tt_GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out)
 /* the A functions: names in the ANSI code page */
 static WINAPI HMODULE tt_LoadLibraryA(LPCSTR name) { return u8_LoadLibrary(tt::AU(name)); }
 static WINAPI HMODULE tt_LoadLibraryExA(LPCSTR name, HANDLE f, DWORD flags) { return u8_LoadLibraryEx(tt::AU(name), f, flags); }
-static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name)); }
+static WINAPI HMODULE tt_GetModuleHandleA(LPCSTR name) { return u8_GetModuleHandle(tt::AU(name), __builtin_return_address(0), "GetModuleHandleA"); }
 
 /* GetProcAddress on a builtin module: per-module export arrays, filled on first use. Ordinals are
  * an array index, names one probe of a small open-addressing table; the answers are the ones the

@@ -2934,7 +2934,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             }
         };
         if (!strcmp(lname, "shlwapi")) { ensure_fwd_target("shcore"); ensure_fwd_target("user32"); }
-        else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); }
+        else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); ensure_fwd_target("windows.storage"); }
         else if (!strcmp(lname, "icmp")) { ensure_fwd_target("iphlpapi"); }
         else if (!strcmp(lname, "imagehlp")) { ensure_fwd_target("dbghelp"); }
     }

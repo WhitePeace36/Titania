@@ -1481,6 +1481,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         wb_base = ab; wb_size = total;
     } else {
         if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
+        SIZE_T req_size = size;
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         if (!size) {   /* size 0: the whole allocation, and only from its base (Windows; bug: to the end of one region) */
             uint8_t *ab = n->r.alloc_base, *e = a;
@@ -1499,6 +1500,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         extern void tt_write_watch_rearm(void *addr, size_t size);
         tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
+        if (tt_debug >= 2) TT_TRACE("VirtualFree(%p): decommit %p+%#zx (req %#zx)\n", addr, a, (size_t)size, (size_t)req_size);
         wb_base = a; wb_size = size;
     }
     mem_lock_leave();
@@ -1523,12 +1525,23 @@ bool tt_vm_awe_validate_range(const void *addr, size_t size)
     mem_lock_leave();
     return ok;
 }
+static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T size, DWORD type, NTSTATUS st, DWORD err, const void *ra)
+{
+    if (tt_code_is_titania(ra)) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(ra, c, sizeof c);
+    TT_TRACE("VirtualFree(%p, %#zx, %#x) failed: status=%#x err=%u from %s\n", addr, (size_t)size, (unsigned)type, (unsigned)st, (unsigned)err, c);
+}
 WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
     NTSTATUS st = tt_virtual_free(addr, size, type);
     if (!st) return TRUE;
-    tt_set_last_error(st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER :
-                      st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */);
+    DWORD err = st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER :
+                st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */;
+    if (__builtin_expect(tt_debug >= 2, 0))
+        trace_vfree_fail(addr, size, type, st, err, __builtin_return_address(0));
+    tt_set_last_error(err);
     return FALSE;
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
