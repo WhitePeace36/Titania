@@ -82,11 +82,15 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *info);   /* user32.cpp: answers fo
  * The owner's messages never block and are never dropped: the presenter only reads its socket when
  * it acquires, so XP_RELEASE and XP_SUBOPTIMAL wait in the channel while the socket is full, and a
  * list of formats that does not fit is sent (as it is then) at a later check. */
-enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6, XP_SUBOPTIMAL = 7, XP_UNPARK = 8 };
+enum { XP_BUFFER = 1, XP_PRESENT = 2, XP_FREE = 3, XP_RELEASE = 4, XP_FORMATS = 5, XP_TIMELINE = 6, XP_SUBOPTIMAL = 7, XP_UNPARK = 8, XP_PRESENTED = 9 };
+enum { XPP_FEEDBACK = 0x10000u };   /* XP_PRESENT.flags: send XP_PRESENTED feedback (low 16 bits = VkPresentModeKHR) */
 #define XP_TIMELINE_ACQUIRE 0xFFFFFFFFu
-/* XP_PRESENT: flags = the VkPresentModeKHR, point = the frame's timeline point (0: implicit sync),
- *             stamp = CLOCK_MONOTONIC ns at vkQueuePresentKHR when TITANIA_XP_STATS measures (else 0);
- * XP_RELEASE: point = the released frame's (0: whatever was presented last) */
+/* XP_PRESENT:   flags = (VkPresentModeKHR & 0xFFFFu) | (XPP_FEEDBACK if feedback wanted),
+ *               modifier = present_id (0 if none), point = the frame's timeline point (0: implicit sync),
+ *               stamp = CLOCK_MONOTONIC ns at vkQueuePresentKHR when TITANIA_XP_STATS measures (else 0);
+ * XP_RELEASE:   point = the released frame's (0: whatever was presented last);
+ * XP_PRESENTED: flags = 1 if presented / 0 if discarded or dropped unshown, w = refresh period in ns (0 if unknown),
+ *               modifier = present_id, point = CLOCK_MONOTONIC presentation time in ns (0 if discarded/unshown) */
 struct tt_xp_msg { uint32_t op, id, w, h, format, offset, stride, flags; uint64_t modifier, point, stamp; };
 static_assert(sizeof(tt_xp_msg) == 56 && offsetof(tt_xp_msg, modifier) == 32 && offsetof(tt_xp_msg, point) == 40 &&
               offsetof(tt_xp_msg, stamp) == 48, "one layout for 32- and 64-bit processes");
@@ -148,8 +152,9 @@ struct tt_wl_frame {
     struct wp_linux_drm_syncobj_timeline_v1 *acquire, *release;   /* explicit sync: the timelines of `point` */
     uint64_t point;                                               /* 0: an implicitly synchronised frame */
     /* wp_presentation feedback for this commit (Wayland event thread): the CLOCK_MONOTONIC time it
-     * was shown, 0 when it never was (discarded; also at once without wp_presentation) */
-    void (*shown)(void *data, int64_t ns);
+     * was shown, 0 when it never was (discarded; also at once without wp_presentation), and the
+     * output's refresh period in ns (0 if unknown) */
+    void (*shown)(void *data, int64_t ns, uint32_t refresh_ns);
     void *shown_data;
 };
 /* false: not on screen (or a presenter of our own has the surface: the buffer was not committed); frame_done

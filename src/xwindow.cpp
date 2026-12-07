@@ -649,7 +649,7 @@ struct remote_buf {
     struct wp_linux_drm_syncobj_timeline_v1 *release;   /* explicit sync: the compositor signals its points, not us */
     const uint32_t *map = NULL; size_t maplen = 0;      /* a shm buffer (embedded child's GDI frames), read by tests */
 };
-struct frame { uint32_t id; uint64_t point, stamp; RECT dmg; };
+struct frame { uint32_t id; uint64_t point, stamp, present_id; bool want_feedback; RECT dmg; };
 struct embed;
 /* TITANIA_XP_STATS: from vkQueuePresentKHR in the presenter to the commit and to the screen (ns) */
 struct latency { uint64_t n, sum, min, max; void add(uint64_t v) { if (!n || v < min) min = v; if (v > max) max = v; sum += v; n++; } };
@@ -760,18 +760,38 @@ void buffer_released(void *data)
     if (b->alive && !b->release) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = b->id; post(b->c, m); }
     tt_wl_unlock();
 }
+/* wp_presentation feedback (or unshown drop) back to the presenter, under tt_wl_lock */
+void presented_now(channel *c, uint32_t id, uint64_t present_id, int64_t ns, uint32_t refresh_ns)
+{
+    tt_xp_msg m = {};
+    m.op = XP_PRESENTED;
+    m.id = id;
+    m.flags = ns > 0 ? 1u : 0u;
+    m.w = refresh_ns;
+    m.modifier = present_id;
+    m.point = ns > 0 ? (uint64_t)ns : 0ull;
+    post(c, m);
+}
 /* a frame that was not committed goes straight back */
-void release_now(channel *c, const frame &f) { tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = f.id; m.point = f.point; post(c, m); }
+void release_now(channel *c, const frame &f)
+{
+    tt_xp_msg m = {}; m.op = XP_RELEASE; m.id = f.id; m.point = f.point; post(c, m);
+    if (f.want_feedback) presented_now(c, f.id, f.present_id, 0, 0);
+}
 remote_buf *find(channel *c, uint32_t id) { for (remote_buf *b : c->bufs) if (b->id == id && b->alive) return b; return NULL; }
 void frame_done(void *data);
 uint64_t now_ns() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
-/* TITANIA_XP_STATS: the compositor showed a frame, or never will (Wayland event thread; the channel is never freed) */
-struct shown_frame { struct channel *c; uint64_t stamp; };
-void frame_shown(void *data, int64_t ns)
+/* TITANIA_XP_STATS & XP_PRESENTED feedback: the compositor showed a frame, or never will (Wayland event thread) */
+struct shown_frame { struct channel *c; uint32_t id; uint64_t stamp, present_id; bool want_feedback; };
+void frame_shown(void *data, int64_t ns, uint32_t refresh_ns)
 {
     shown_frame *s = (shown_frame *)data;
     tt_wl_lock();
-    if (ns > 0 && (uint64_t)ns >= s->stamp) s->c->to_screen.add((uint64_t)ns - s->stamp); else s->c->discarded++;
+    if (s->stamp) {
+        if (ns > 0 && (uint64_t)ns >= s->stamp) s->c->to_screen.add((uint64_t)ns - s->stamp);
+        else s->c->discarded++;
+    }
+    if (s->want_feedback) presented_now(s->c, s->id, s->present_id, ns, refresh_ns);
     channel_unref(s->c);
     tt_wl_unlock();
     delete s;
@@ -812,8 +832,9 @@ bool show(channel *c, const frame &f)
     if (sync != (b->release != NULL) || (sync && !c->acquire)) { release_now(c, f); return false; }
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
     bool timed = f.stamp != 0;   /* TITANIA_XP_STATS in the presenter */
-    shown_frame *sf = timed ? new shown_frame{ c, f.stamp } : NULL;   /* frame_shown's, once the buffer is committed */
-    if (timed) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
+    bool need_cb = timed || f.want_feedback;
+    shown_frame *sf = need_cb ? new shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;   /* frame_shown's, once the buffer is committed */
+    if (need_cb) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
     channel_ref(c);   /* frame_done's ref */
     c->generation++;
     if (!tt_wl_present_buffer(w, b->buf, b->w, b->h, frame_done, (void *)c, &wf)) {
@@ -894,8 +915,9 @@ bool show_embed(channel *c, const frame &f)
     if (sync != (b->release != NULL) || (sync && !c->acquire)) { release_now(c, f); return false; }
     tt_wl_frame wf = { c->acquire, b->release, f.point, NULL, NULL };
     bool timed = f.stamp != 0;
-    shown_frame *sf = timed ? new shown_frame{ c, f.stamp } : NULL;
-    if (timed) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
+    bool need_cb = timed || f.want_feedback;
+    shown_frame *sf = need_cb ? new shown_frame{ c, f.id, f.stamp, f.present_id, f.want_feedback } : NULL;
+    if (need_cb) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
     channel_ref(c);   /* frame_done's ref */
     c->generation++;
     if (!tt_wl_embed_present(e->surf, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) {
@@ -1276,7 +1298,14 @@ void *channel_thread(void *arg)
         /* a frame callback that does not come (window hidden), or a parked frame: move on after
          * 100 ms. The newest parked frame stays while nothing is queued behind it: the presenter has
          * its other images, and this is the frame to show once the window is free again. */
-        if (c->in_flight && now_ms() - c->flight_since > 100 && !(c->has_parked && c->queue.empty())) advance(c);
+        if (c->in_flight && now_ms() - c->flight_since > 100) {
+            if (!(c->has_parked && c->queue.empty())) advance(c);
+            else if (c->parked.want_feedback) {
+                /* keep the parked frame for when the window is free again, but don't let vkWaitForPresentKHR hang forever */
+                presented_now(c, c->parked.id, c->parked.present_id, 0, 0);
+                c->parked.want_feedback = false;
+            }
+        }
         /* A presenter of our own on the window (Vulkan surface, EGL) changes what a swapchain of
          * another process should be: one that was offered explicit sync has frames that cannot be
          * committed now, one that was not offered it because of the presenter could have it once
@@ -1329,14 +1358,16 @@ void *channel_thread(void *arg)
             break;
         }
         case XP_PRESENT: {
-            frame f = { m.id, m.point, m.stamp, {} };
+            bool want_fb = !c->ctl && ((m.flags & XPP_FEEDBACK) != 0);
+            uint32_t mode = m.flags & 0xFFFFu;
+            frame f = { m.id, m.point, m.stamp, want_fb ? m.modifier : 0, want_fb, {} };
             if (c->ctl) {   /* GDI: the damage, and the newest frame wins */
                 int64_t x = (int32_t)m.offset, y = (int32_t)m.stride;   /* 64 bits: no overflow for any value (clamped to the buffer when shown) */
                 auto cl = [](int64_t v) { return (LONG)std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, v)); };
                 f.dmg = { cl(x), cl(y), cl(x + (int64_t)m.w), cl(y + (int64_t)m.h) };
-                m.flags = 1;   /* VK_PRESENT_MODE_MAILBOX_KHR */
+                mode = 1;   /* VK_PRESENT_MODE_MAILBOX_KHR */
             }
-            present(c, f, m.flags);
+            present(c, f, mode);
             break;
         }
         case XP_UNPARK:   /* the presenter has waited for an image: it gets the frame kept for it back */
@@ -1347,7 +1378,15 @@ void *channel_thread(void *arg)
         case XP_FREE: {
             tt_wl_lock();
             remote_buf *b = find(c, m.id);
-            for (size_t i = 0; i < c->queue.size(); i++) if (c->queue[i].id == m.id) { c->queue.erase(c->queue.begin() + (long)i); break; }
+            if (c->has_parked && c->parked.id == m.id && c->parked.want_feedback) {
+                presented_now(c, c->parked.id, c->parked.present_id, 0, 0);
+                c->parked.want_feedback = false;
+            }
+            for (size_t i = 0; i < c->queue.size(); i++) if (c->queue[i].id == m.id) {
+                if (c->queue[i].want_feedback) presented_now(c, c->queue[i].id, c->queue[i].present_id, 0, 0);
+                c->queue.erase(c->queue.begin() + (long)i);
+                break;
+            }
             tt_wl_unlock();
             if (b) drop(b);
             break;

@@ -248,12 +248,12 @@ void tt_wl_syncobj_timeline_destroy(struct wp_linux_drm_syncobj_timeline_v1 *t)
     flush();
 }
 /* wp_presentation feedback for one such commit (tt_wl_frame.shown) */
-struct remote_shown { void (*cb)(void *, int64_t); void *data; };
+struct remote_shown { void (*cb)(void *, int64_t, uint32_t); void *data; };
 static void remote_shown_output(void *d, struct wp_presentation_feedback *f, struct wl_output *o) { (void)d; (void)f; (void)o; }
 static void remote_shown_presented(void *d, struct wp_presentation_feedback *f, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
                                    uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags)
 {
-    (void)refresh; (void)seq_hi; (void)seq_lo; (void)flags;
+    (void)seq_hi; (void)seq_lo; (void)flags;
     remote_shown *r = (remote_shown *)d;
     int64_t ns = (int64_t)(((uint64_t)sec_hi << 32) | sec_lo) * 1000000000 + nsec;
     if (wl.pres_clock != CLOCK_MONOTONIC) {   /* as fb_presented: shift by the clocks' offset now */
@@ -262,14 +262,14 @@ static void remote_shown_presented(void *d, struct wp_presentation_feedback *f, 
         ns += ((int64_t)b.tv_sec - a.tv_sec) * 1000000000 + (b.tv_nsec - a.tv_nsec);
     }
     wp_presentation_feedback_destroy(f);
-    r->cb(r->data, ns > 0 ? ns : 1);
+    r->cb(r->data, ns > 0 ? ns : 1, refresh);
     delete r;
 }
 static void remote_shown_discarded(void *d, struct wp_presentation_feedback *f)
 {
     remote_shown *r = (remote_shown *)d;
     wp_presentation_feedback_destroy(f);
-    r->cb(r->data, 0);
+    r->cb(r->data, 0, 0);
     delete r;
 }
 static const struct wp_presentation_feedback_listener remote_shown_listener = { remote_shown_output, remote_shown_presented, remote_shown_discarded };
@@ -306,7 +306,7 @@ bool tt_wl_present_buffer(tt_window *w, struct wl_buffer *b, int bw, int bh, voi
     bool told = on && f && f->shown && wl.presentation;
     tt_wl_unlock();
     if (on) flush();
-    if (on && f && f->shown && !told) f->shown(f->shown_data, 0);   /* no wp_presentation: never known */
+    if (on && f && f->shown && !told) f->shown(f->shown_data, 0, 0);   /* no wp_presentation: never known */
     return on;
 }
 
@@ -541,7 +541,7 @@ bool tt_wl_embed_present(struct tt_wl_embed *e, struct wl_buffer *b, int bw, int
     e->keep = !damage;   /* a swapchain's frame (GDI frames have their damage) */
     tt_wl_unlock();
     flush();
-    if (f && f->shown && !told) f->shown(f->shown_data, 0);
+    if (f && f->shown && !told) f->shown(f->shown_data, 0, 0);
     return true;
 }
 /* a buffer goes away (its process freed it): it is no longer what is attached (the surface keeps its

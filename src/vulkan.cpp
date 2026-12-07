@@ -1622,22 +1622,37 @@ struct dev_rec {
  * present the owner has it for (0: not presented since it was acquired), `watched` the point the
  * swapchain's eventfd is registered for */
 struct rimage { VkImage image; VkDeviceMemory mem; bool free_; uint32_t release; uint64_t point, watched; };
+struct rpending {
+    uint64_t present_id;
+    uint64_t target_time;
+    VkPresentStageFlagsEXT stage_queries;
+    uint64_t time_domain_id;
+    bool record_timing;
+};
+struct rtiming {
+    uint64_t present_id;
+    uint64_t target_time;
+    uint64_t actual_qpc;
+    VkPresentStageFlagsEXT stage;
+    uint64_t time_domain_id;
+    bool presented;
+};
 struct rswap {
-    VkSwapchainKHR shadow; dev_rec *d; int sock; HWND hwnd;
-    uint32_t w, h; VkFormat format;
+    VkSwapchainKHR shadow = VK_NULL_HANDLE; dev_rec *d = NULL; int sock = -1; HWND hwnd = NULL;
+    uint32_t w = 0, h = 0; VkFormat format = VK_FORMAT_UNDEFINED;
     std::vector<rimage> images;
-    VkFence fence;
-    uint32_t next;
-    bool lost;
-    bool suboptimal;   /* the owner's formats changed (XP_SUBOPTIMAL): a new swapchain would be allocated differently */
-    VkPresentModeKHR mode;
+    VkFence fence = VK_NULL_HANDLE;
+    uint32_t next = 0;
+    bool lost = false;
+    bool suboptimal = false;   /* the owner's formats changed (XP_SUBOPTIMAL): a new swapchain would be allocated differently */
+    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
     /* explicit sync: the acquire timeline, a syncobj to carry sync files into it, the last point */
-    bool sync;
-    uint32_t acquire, carrier;
-    uint64_t serial;
-    int evfd;   /* signalled with a watched release point; -1: this kernel cannot, timed waits instead */
+    bool sync = false;
+    uint32_t acquire = 0, carrier = 0;
+    uint64_t serial = 0;
+    int evfd = -1;   /* signalled with a watched release point; -1: this kernel cannot, timed waits instead */
     /* TITANIA_XP_STATS: the time spent in vkQueuePresentKHR (ns) */
-    uint64_t st_n, st_wall, st_wall_max, st_cpu, st_cpu_max;
+    uint64_t st_n = 0, st_wall = 0, st_wall_max = 0, st_cpu = 0, st_cpu_max = 0;
     /* ... the presents that waited for the GPU on the CPU, and those whose rendering was still
      * going on when the owner got the frame */
     uint64_t st_waits = 0, st_pending = 0;
@@ -1645,6 +1660,32 @@ struct rswap {
      * whether it refused the compositor's scan-out modifiers (so their being there is no reason for
      * a new swapchain) */
     uint32_t drm = 0; uint64_t modifier = 0; bool scanout_refused = false;
+    /* present-wait & VK_EXT_present_timing state (protected by mu; never held across poll/driver calls) */
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0) */
+    bool polling = false;   /* one thread at a time sleeps in poll(r->sock, timeout) */
+    uint64_t completed_present_id = 0;
+    uint32_t refresh_ns = 0;
+    uint32_t timing_queue_cap = 0;
+    uint64_t timing_props_counter = 1;
+    uint64_t time_domains_counter = 1;
+    std::deque<rpending> pending_timings;
+    std::deque<rtiming> past_timings;
+    rswap() {
+        pthread_mutex_init(&mu, NULL);
+        pthread_condattr_t attr;
+        pthread_condattr_init(&attr);
+        pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+        pthread_cond_init(&cv, &attr);
+        pthread_condattr_destroy(&attr);
+    }
+    ~rswap() {
+        pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
+    rswap(const rswap &) = delete;
+    rswap &operator=(const rswap &) = delete;
 };
 /* test hooks (tt_xp_test): the next image allocations fail; the first common modifier counts as the
  * only scan-out one; what the last vkCreateSwapchainKHR did */
@@ -1877,40 +1918,147 @@ void formats_changed(rswap *r, tt_xp_formats *f, size_t n)
 {
     size_t have = (n - offsetof(tt_xp_formats, f)) / sizeof f->f[0];
     if (f->count > have) f->count = (uint32_t)have;
-    if (!r->d || r->suboptimal) return;
+    bool sub = false;
+    { tt::ScopedLock l(r->mu); sub = r->suboptimal; }
+    if (!r->d || sub) return;
     std::vector<uint64_t> ours = device_modifiers(r->d->pd, r->format);
     if (!tt_xp_suboptimal(f, r->drm, ours.data(), (uint32_t)ours.size(), r->modifier, r->scanout_refused)) return;
-    r->suboptimal = true;
+    { tt::ScopedLock l(r->mu); r->suboptimal = true; }
     TT_TRACE("remote swapchain: the compositor's formats changed and modifier %#llx is not what a new swapchain would get: suboptimal\n", (unsigned long long)r->modifier);
 }
-bool drain(rswap *r, int timeout_ms)
+uint64_t mono_to_qpc(uint64_t mono_ns)
 {
+    int64_t total = (int64_t)mono_ns + tt_suspend_bias_ns();
+    return total > 0 ? (uint64_t)total / 100 : 0;
+}
+timespec mono_deadline(uint64_t add_ns)
+{
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t nsec = (uint64_t)ts.tv_nsec + (add_ns % 1000000000ull);
+    ts.tv_sec += (time_t)(add_ns / 1000000000ull + nsec / 1000000000ull);
+    ts.tv_nsec = (long)(nsec % 1000000000ull);
+    return ts;
+}
+/* Non-blocking drain of every datagram queued on r->sock. Serialised via r->reading so two
+ * threads (acquire + vkWaitForPresentKHR) never race tt_xp_recv on the same socket. */
+bool drain_nonblock(rswap *r, bool *got_any = NULL)
+{
+    if (got_any) *got_any = false;
+    {
+        tt::ScopedLock l(r->mu);
+        while (r->reading) pthread_cond_wait(&r->cv, &r->mu);
+        if (r->lost) return false;
+        r->reading = true;
+    }
+    bool lost = false;
     for (;;) {
         union { tt_xp_msg m; tt_xp_formats f; } u;   /* a datagram is one or the other; both start with op */
         tt_xp_msg &m = u.m; int fd;
-        ssize_t n = tt_xp_recv(r->sock, &u, sizeof u, &fd, timeout_ms);
+        ssize_t n = tt_xp_recv(r->sock, &u, sizeof u, &fd, 0);
         if (fd >= 0) close(fd);
-        if (n == 0) return true;
-        if (n < 0) { r->lost = true; return false; }
-        if (n >= (ssize_t)offsetof(tt_xp_formats, f) && u.f.op == XP_FORMATS) { formats_changed(r, &u.f, (size_t)n); timeout_ms = 0; continue; }
-        if (n == (ssize_t)sizeof m && m.op == XP_SUBOPTIMAL) r->suboptimal = true;
-        if (n == (ssize_t)sizeof m && m.op == XP_RELEASE && m.id < r->images.size()) {
-            rimage &i = r->images[m.id];
-            /* explicit sync: only the present it names (a late answer for an earlier present of the
-             * image must not free the one the compositor has now) */
-            if (!r->sync) i.free_ = true;
-            else if (m.point && m.point == i.point) {
-                /* The frame was never committed, so the compositor will not signal this point. If it
-                 * is registered with the eventfd, we signal it on our own timeline: the registration
-                 * goes away with it instead of staying until the image is next shown (ten a second
-                 * piled up while the window was hidden or blocked). The compositor's later points
-                 * are higher, the timeline stays monotonic. */
-                if (i.watched == m.point && i.release) so_signal(sync_drm(), i.release, m.point);
-                i.free_ = true; i.point = 0;
+        if (n == 0) break;
+        if (n < 0) { lost = true; break; }
+        if (got_any) *got_any = true;
+        if (n >= (ssize_t)offsetof(tt_xp_formats, f) && u.f.op == XP_FORMATS) { formats_changed(r, &u.f, (size_t)n); continue; }
+        if (n != (ssize_t)sizeof m) continue;
+        if (m.op == XP_SUBOPTIMAL) {
+            tt::ScopedLock l(r->mu);
+            r->suboptimal = true;
+        } else if (m.op == XP_RELEASE) {
+            uint32_t sig_tl = 0; uint64_t sig_pt = 0;
+            {
+                tt::ScopedLock l(r->mu);
+                if (m.id < r->images.size()) {
+                    rimage &i = r->images[m.id];
+                    /* explicit sync: only the present it names (a late answer for an earlier present of the
+                     * image must not free the one the compositor has now) */
+                    if (!r->sync) i.free_ = true;
+                    else if (m.point && m.point == i.point) {
+                        /* The frame was never committed, so the compositor will not signal this point. If it
+                         * is registered with the eventfd, we signal it on our own timeline: the registration
+                         * goes away with it instead of staying until the image is next shown (ten a second
+                         * piled up while the window was hidden or blocked). The compositor's later points
+                         * are higher, the timeline stays monotonic. */
+                        if (i.watched == m.point && i.release) { sig_tl = i.release; sig_pt = m.point; }
+                        i.free_ = true; i.point = 0;
+                    }
+                }
+            }
+            if (sig_tl) so_signal(sync_drm(), sig_tl, sig_pt);
+        } else if (m.op == XP_PRESENTED) {
+            tt::ScopedLock l(r->mu);
+            if (m.w >= 500000u && m.w <= 1000000000u && r->refresh_ns != m.w) {
+                r->refresh_ns = m.w;
+                r->timing_props_counter++;
+            }
+            uint64_t pid = m.modifier;
+            if (pid && pid > r->completed_present_id) r->completed_present_id = pid;
+            bool matched = false;
+            rpending pend = {};
+            if (pid != 0) {
+                for (auto it = r->pending_timings.begin(); it != r->pending_timings.end(); ++it) {
+                    if (it->present_id == pid) { pend = *it; r->pending_timings.erase(it); matched = true; break; }
+                }
+            } else {
+                for (auto it = r->pending_timings.begin(); it != r->pending_timings.end(); ++it) {
+                    if (it->present_id == 0) { pend = *it; r->pending_timings.erase(it); matched = true; break; }
+                }
+            }
+            if (r->timing_queue_cap > 0 && (!matched || pend.record_timing)) {
+                bool presented = (m.flags & 1u) != 0 && m.point != 0;
+                rtiming t = {};
+                t.present_id = pid;
+                t.target_time = matched ? pend.target_time : 0;
+                t.actual_qpc = presented ? mono_to_qpc(m.point) : 0;
+                t.stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT;
+                if (matched && pend.stage_queries &&
+                    !(pend.stage_queries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT) &&
+                    (pend.stage_queries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT))
+                    t.stage = VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
+                t.time_domain_id = (matched && pend.time_domain_id) ? pend.time_domain_id : 1;
+                t.presented = presented;
+                while (r->past_timings.size() >= r->timing_queue_cap) r->past_timings.pop_front();
+                r->past_timings.push_back(t);
             }
         }
-        timeout_ms = 0;
     }
+    tt::ScopedLock l(r->mu);
+    if (lost) r->lost = true;
+    r->reading = false;
+    pthread_cond_broadcast(&r->cv);
+    return !r->lost;
+}
+bool drain(rswap *r, int timeout_ms)
+{
+    bool got = false;
+    if (!drain_nonblock(r, &got)) return false;
+    if (got || timeout_ms == 0) return true;
+    bool do_poll = false;
+    {
+        tt::ScopedLock l(r->mu);
+        if (r->lost) return false;
+        if (r->polling || r->reading) {
+            if (timeout_ms < 0) pthread_cond_wait(&r->cv, &r->mu);
+            else {
+                timespec ts = mono_deadline((uint64_t)timeout_ms * 1000000ull);
+                pthread_cond_timedwait(&r->cv, &r->mu, &ts);
+            }
+        } else {
+            r->polling = true;
+            do_poll = true;
+        }
+    }
+    if (do_poll) {
+        pollfd p = { r->sock, POLLIN, 0 };
+        int k; do k = poll(&p, 1, timeout_ms); while (k < 0 && errno == EINTR);
+        bool ok = drain_nonblock(r);
+        tt::ScopedLock l(r->mu);
+        r->polling = false;
+        pthread_cond_broadcast(&r->cv);
+        return ok && !r->lost;
+    }
+    return drain_nonblock(r);
 }
 /* explicit sync: the images whose release point the compositor has signalled are free again */
 void sync_collect(rswap *r)
@@ -1918,11 +2066,17 @@ void sync_collect(rswap *r)
     int drm = sync_drm();
     for (;;) {
         uint32_t handles[64]; uint64_t points[64]; uint32_t which[64], n = 0;
-        for (uint32_t i = 0; i < r->images.size() && n < 64; i++)
-            if (!r->images[i].free_ && r->images[i].point) { handles[n] = r->images[i].release; points[n] = r->images[i].point; which[n++] = i; }
+        {
+            tt::ScopedLock l(r->mu);
+            for (uint32_t i = 0; i < r->images.size() && n < 64; i++)
+                if (!r->images[i].free_ && r->images[i].point) { handles[n] = r->images[i].release; points[n] = r->images[i].point; which[n++] = i; }
+        }
         int k = so_wait(drm, handles, points, n, 0);
         if (k < 0) return;
-        r->images[which[k]].free_ = true; r->images[which[k]].point = 0;
+        tt::ScopedLock l(r->mu);
+        if (which[k] < r->images.size() && r->images[which[k]].point == points[k]) {
+            r->images[which[k]].free_ = true; r->images[which[k]].point = 0;
+        }
     }
 }
 /* explicit sync: until a presented image's release point is signalled, the owner says something, or
@@ -1931,26 +2085,31 @@ bool sync_wait(rswap *r, int timeout_ms)
 {
     /* what the owner already sent back first: no eventfd registration for points it bounced (they
      * are never signalled, and each registration lives as long as the syncobj) */
-    if (!drain(r, 0)) return false;
-    for (rimage &i : r->images) if (i.free_) return true;
+    if (!drain_nonblock(r)) return false;
     int drm = sync_drm();
     uint32_t handles[64]; uint64_t points[64]; uint32_t n = 0;
-    for (rimage &i : r->images) {
-        if (i.free_ || !i.point) continue;
-        if (n < 64) { handles[n] = i.release; points[n++] = i.point; }
-        if (r->evfd >= 0 && i.watched != i.point) {
-            if (so_eventfd(drm, i.release, i.point, r->evfd)) i.watched = i.point;
-            else { close(r->evfd); r->evfd = -1; }   /* before Linux 6.6 */
+    int evfd = -1;
+    {
+        tt::ScopedLock l(r->mu);
+        for (rimage &i : r->images) if (i.free_) return true;
+        for (rimage &i : r->images) {
+            if (i.free_ || !i.point) continue;
+            if (n < 64) { handles[n] = i.release; points[n++] = i.point; }
+            if (r->evfd >= 0 && i.watched != i.point) {
+                if (so_eventfd(drm, i.release, i.point, r->evfd)) i.watched = i.point;
+                else { close(r->evfd); r->evfd = -1; }   /* before Linux 6.6 */
+            }
         }
+        evfd = r->evfd;
     }
     if (!n) return drain(r, timeout_ms);   /* every image is with the application or the owner's queue */
-    if (r->evfd >= 0) {
-        pollfd p[2] = { { r->sock, POLLIN, 0 }, { r->evfd, POLLIN, 0 } };
+    if (evfd >= 0) {
+        pollfd p[2] = { { r->sock, POLLIN, 0 }, { evfd, POLLIN, 0 } };
         int k; do k = poll(p, 2, timeout_ms); while (k < 0 && errno == EINTR);
         uint64_t v;
-        if (k > 0 && p[1].revents && read(r->evfd, &v, sizeof v) < 0) { /* drained by an earlier wake */ }
+        if (k > 0 && p[1].revents && read(evfd, &v, sizeof v) < 0) { /* drained by an earlier wake */ }
     } else so_wait(drm, handles, points, n, timeout_ms < 0 || timeout_ms > 2 ? 2 : timeout_ms);   /* short, so the owner is heard too */
-    return drain(r, 0);
+    return drain_nonblock(r);
 }
 }
 
@@ -1970,8 +2129,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     tt_xwin_info info;
     int sock = tt_xwin_channel(hwnd, &info);
     if (sock < 0) return VK_ERROR_SURFACE_LOST_KHR;
-    rswap *r = new rswap{ VK_NULL_HANDLE, d, sock, hwnd, ci->imageExtent.width, ci->imageExtent.height, ci->imageFormat, {}, VK_NULL_HANDLE, 0, false, false, ci->presentMode,
-                          false, 0, 0, 0, -1, 0, 0, 0, 0, 0 };
+    rswap *r = new rswap();
+    r->d = d; r->sock = sock; r->hwnd = hwnd;
+    r->w = ci->imageExtent.width; r->h = ci->imageExtent.height; r->format = ci->imageFormat;
+    r->mode = ci->presentMode;
     /* the owner's compositor formats come first (per-call buffer so concurrent swapchains never stall on a static lock) */
     std::vector<uint64_t> ours = device_modifiers(d->pd, ci->imageFormat), mods(ours.size());
     bool owner_sync; uint32_t nscan = 0;
@@ -2071,19 +2232,30 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, V
 }
 static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
-    if (r->lost || !drain(r, 0)) return VK_ERROR_SURFACE_LOST_KHR;
+    if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
     uint64_t start = (tt_monotonic_100ns() * 100), asked = 0;
     for (;;) {
         if (r->sync) sync_collect(r);
-        uint32_t k = (uint32_t)r->images.size();
-        for (uint32_t j = 0; j < k; j++) {
-            uint32_t i = (r->next + j) % k;
-            if (!r->images[i].free_) continue;
-            r->images[i].free_ = false; r->images[i].point = 0; r->next = (i + 1) % k;
+        int picked = -1; bool sub = false;
+        {
+            tt::ScopedLock l(r->mu);
+            if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
+            uint32_t k = (uint32_t)r->images.size();
+            for (uint32_t j = 0; j < k; j++) {
+                uint32_t i = (r->next + j) % k;
+                if (!r->images[i].free_) continue;
+                r->images[i].free_ = false; r->images[i].point = 0; r->next = (i + 1) % k;
+                picked = (int)i;
+                sub = r->suboptimal;
+                break;
+            }
+        }
+        if (picked >= 0) {
+            uint32_t i = (uint32_t)picked;
             if (sem) { VkImportSemaphoreFdInfoKHR si = { VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR, NULL, sem, VK_SEMAPHORE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_semaphore_fd(dev, &si); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, semaphore import %d\n", i, ir); }
             if (fence) { VkImportFenceFdInfoKHR fi = { VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR, NULL, fence, VK_FENCE_IMPORT_TEMPORARY_BIT, VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT, -1 }; VkResult ir = r->d->import_fence_fd(dev, &fi); if (ir || tt_debug > 1) TT_TRACE("remote swapchain: acquire %u, fence import %d\n", i, ir); }
             *idx = i;
-            return r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
+            return sub ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
         }
         if (!timeout) return VK_NOT_READY;
         uint64_t spent = (tt_monotonic_100ns() * 100) - start;
@@ -2097,12 +2269,20 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
          * the window becomes free: better than a hang). */
         if (spent >= asked + 250000000ull) {
             tt_xp_msg um = {}; um.op = XP_UNPARK;
-            if (!tt_xp_send(r->sock, &um, sizeof um, -1)) { r->lost = true; return VK_ERROR_SURFACE_LOST_KHR; }
+            if (!tt_xp_send(r->sock, &um, sizeof um, -1)) {
+                tt::ScopedLock l(r->mu);
+                r->lost = true; pthread_cond_broadcast(&r->cv);
+                return VK_ERROR_SURFACE_LOST_KHR;
+            }
             asked = spent;
         }
         if (tt_debug > 1) TT_TRACE("remote swapchain: acquire waits for a released image (%zu images)\n", r->images.size());
         if (!(r->sync ? sync_wait(r, ms) : drain(r, ms))) return VK_ERROR_SURFACE_LOST_KHR;
-        if (!tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) { r->lost = true; return VK_ERROR_SURFACE_LOST_KHR; }
+        if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
+            tt::ScopedLock l(r->mu);
+            r->lost = true; pthread_cond_broadcast(&r->cv);
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
     }
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
@@ -2213,25 +2393,70 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
      * that then destroyed the present's semaphores did so under a pending batch.) */
     const VkSwapchainPresentFenceInfoKHR *pf = NULL;
     const VkSwapchainPresentModeInfoKHR *pm = NULL;   /* maintenance1: a present mode per present */
+    const VkPresentIdKHR *pid1 = NULL;
+    const VkPresentId2KHR *pid2 = NULL;
+    const VkPresentTimingsInfoEXT *pti = NULL;
     for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi->pNext; x; x = x->pNext)
         if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) pf = (const VkSwapchainPresentFenceInfoKHR *)x;
         else if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_KHR) pm = (const VkSwapchainPresentModeInfoKHR *)x;
+        else if (x->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR) pid1 = (const VkPresentIdKHR *)x;
+        else if (x->sType == VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR) pid2 = (const VkPresentId2KHR *)x;
+        else if (x->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) pti = (const VkPresentTimingsInfoEXT *)x;
     std::vector<VkSwapchainKHR> local_sc; std::vector<uint32_t> local_idx; std::vector<uint32_t> local_pos;
     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
         rswap *r = rswap_of(pi->pSwapchains[i]);
         VkResult one = VK_SUCCESS;
         if (r) {
-            tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pi->pImageIndices[i]; m.flags = (pm && i < pm->swapchainCount) ? (uint32_t)pm->pPresentModes[i] : (uint32_t)r->mode;
+            uint64_t guest_pid = 0;
+            if (pid2 && i < pid2->swapchainCount && pid2->pPresentIds && pid2->pPresentIds[i])
+                guest_pid = pid2->pPresentIds[i];
+            else if (pid1 && i < pid1->swapchainCount && pid1->pPresentIds && pid1->pPresentIds[i])
+                guest_pid = pid1->pPresentIds[i];
+            const VkPresentTimingInfoEXT *ti = (pti && i < pti->swapchainCount && pti->pTimingInfos) ? &pti->pTimingInfos[i] : NULL;
+            tt_xp_msg m = {}; m.op = XP_PRESENT; m.id = pi->pImageIndices[i];
+            uint32_t pmode = (pm && i < pm->swapchainCount) ? (uint32_t)pm->pPresentModes[i] : (uint32_t)r->mode;
+            m.flags = pmode & 0xFFFFu;
             m.stamp = wall0;
-            if (r->sync && !r->lost) {
-                m.point = ++r->serial;
+            bool was_lost = false, sub = false;
+            uint64_t pt = 0;
+            {
+                tt::ScopedLock l(r->mu);
+                was_lost = r->lost;
+                sub = r->suboptimal;
+                if (r->sync && !was_lost) pt = ++r->serial;
+                bool rec_timing = (r->timing_queue_cap > 0) && (!ti || ti->presentStageQueries != 0);
+                bool want_fb = (guest_pid != 0) || (ti != NULL && ti->presentStageQueries != 0) || (r->timing_queue_cap > 0);
+                if (want_fb && !was_lost) {
+                    m.flags |= XPP_FEEDBACK;
+                    m.modifier = guest_pid;
+                    rpending p = {};
+                    p.present_id = guest_pid;
+                    p.target_time = ti ? ti->targetTime : 0;
+                    p.stage_queries = ti ? ti->presentStageQueries : 0;
+                    p.time_domain_id = ti ? ti->timeDomainId : 1;
+                    p.record_timing = rec_timing;
+                    if (r->pending_timings.size() >= 256) r->pending_timings.pop_front();
+                    r->pending_timings.push_back(p);
+                }
+            }
+            if (pt) {
+                m.point = pt;
                 /* a point that cannot be made would hold the owner's surface up for good: nothing is sent */
-                if (!so_set_point(sync_drm(), r->carrier, r->acquire, m.point, sync_file, &waited)) r->lost = true;
-                else if (m.id < r->images.size()) r->images[m.id].point = m.point;
+                if (!so_set_point(sync_drm(), r->carrier, r->acquire, m.point, sync_file, &waited)) {
+                    tt::ScopedLock l(r->mu);
+                    r->lost = true; pthread_cond_broadcast(&r->cv);
+                    was_lost = true;
+                } else {
+                    tt::ScopedLock l(r->mu);
+                    if (m.id < r->images.size()) r->images[m.id].point = m.point;
+                }
             }
             if (tt_debug > 1) TT_TRACE("remote swapchain: present image %u, point %llu\n", m.id, (unsigned long long)m.point);
-            if (r->lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) { r->lost = true; one = VK_ERROR_SURFACE_LOST_KHR; }
-            else if (r->suboptimal) one = VK_SUBOPTIMAL_KHR;
+            if (was_lost || !tt_xp_send(r->sock, &m, sizeof m, -1)) {
+                tt::ScopedLock l(r->mu);
+                r->lost = true; pthread_cond_broadcast(&r->cv);
+                one = VK_ERROR_SURFACE_LOST_KHR;
+            } else if (sub) one = VK_SUBOPTIMAL_KHR;
             if (pf && i < pf->swapchainCount && pf->pFences[i]) {
                 int pfd = -1;
                 if (sync_file >= 0 && (pfd = fcntl(sync_file, F_DUPFD_CLOEXEC, 0)) < 0) {   /* no fd to give it: the fence may only be signalled once the work is done */
@@ -2279,61 +2504,192 @@ static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoK
 {
     rswap *r = rswap_of(ri->swapchain);
     if (!r) return real(dev, ri);
-    for (uint32_t i = 0; i < ri->imageIndexCount; i++) if (ri->pImageIndices[i] < r->images.size()) { r->images[ri->pImageIndices[i]].free_ = true; r->images[ri->pImageIndices[i]].point = 0; }
+    {
+        tt::ScopedLock l(r->mu);
+        for (uint32_t i = 0; i < ri->imageIndexCount; i++)
+            if (ri->pImageIndices[i] < r->images.size()) { r->images[ri->pImageIndices[i]].free_ = true; r->images[ri->pImageIndices[i]].point = 0; }
+    }
     return VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesKHR(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri) { return remote_release(dev, ri, __atomic_load_n(&tt_real_vkReleaseSwapchainImagesKHR, __ATOMIC_ACQUIRE)); }
 static VKT_WINAPI VkResult tt_vk_special_vkReleaseSwapchainImagesEXT(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri) { return remote_release(dev, ri, __atomic_load_n(&tt_real_vkReleaseSwapchainImagesEXT, __ATOMIC_ACQUIRE)); }
-/* frames reach the owner when presented */
+static uint64_t rswap_refresh_ns(rswap *r)
+{
+    uint32_t ns;
+    { tt::ScopedLock l(r->mu); ns = r->refresh_ns; }
+    if (ns) return ns;
+    int mon = 0;
+    if (r->hwnd) {
+        tt_window *w = tt_window_get(r->hwnd);
+        if (w && w->wl) {
+            int m = tt_wl_window_monitor(w->wl);
+            if (m >= 0) mon = m;
+        }
+    }
+    tt_vblank_info vb = {};
+    tt_vblank_query(mon, tt_vblank_now(), &vb);
+    return vb.period_ns > 0 ? (uint64_t)vb.period_ns : 16666667ull;
+}
+static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
+{
+    if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
+    {
+        tt::ScopedLock l(r->mu);
+        if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
+        if (id == 0 || r->completed_present_id >= id) return VK_SUCCESS;
+        if (timeout == 0) return VK_TIMEOUT;
+    }
+    uint64_t start = clock_ns(CLOCK_MONOTONIC);
+    for (;;) {
+        uint64_t now = clock_ns(CLOCK_MONOTONIC);
+        uint64_t spent = now >= start ? now - start : 0;
+        if (timeout != UINT64_MAX && spent >= timeout) return VK_TIMEOUT;
+        uint64_t rem_ns = timeout == UINT64_MAX ? 50000000ull : (timeout - spent);
+        int slice_ms = rem_ns >= 50000000ull ? 50 : (int)((rem_ns + 999999ull) / 1000000ull);
+        if (slice_ms < 1) slice_ms = 1;
+
+        bool do_poll = false;
+        {
+            tt::ScopedLock l(r->mu);
+            if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
+            if (r->completed_present_id >= id) return VK_SUCCESS;
+            if (r->polling || r->reading) {
+                uint64_t wait_ns = rem_ns < 50000000ull ? rem_ns : 50000000ull;
+                timespec ts = mono_deadline(wait_ns);
+                pthread_cond_timedwait(&r->cv, &r->mu, &ts);
+                if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
+                if (r->completed_present_id >= id) return VK_SUCCESS;
+            } else {
+                r->polling = true;
+                do_poll = true;
+            }
+        }
+        if (do_poll) {
+            pollfd p = { r->sock, POLLIN, 0 };
+            int k;
+            do k = poll(&p, 1, slice_ms); while (k < 0 && errno == EINTR);
+            bool ok = drain_nonblock(r);
+            {
+                tt::ScopedLock l(r->mu);
+                r->polling = false;
+                pthread_cond_broadcast(&r->cv);
+                if (!ok || r->lost) return VK_ERROR_SURFACE_LOST_KHR;
+                if (r->completed_present_id >= id) return VK_SUCCESS;
+            }
+        } else {
+            if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
+            tt::ScopedLock l(r->mu);
+            if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
+            if (r->completed_present_id >= id) return VK_SUCCESS;
+        }
+        if (r->hwnd && !tt_window_get(r->hwnd) && !tt_xwin_owner(r->hwnd, NULL)) {
+            tt::ScopedLock l(r->mu);
+            r->lost = true;
+            pthread_cond_broadcast(&r->cv);
+            return VK_ERROR_SURFACE_LOST_KHR;
+        }
+    }
+}
+/* Real Wayland wp_presentation feedback via XP_PRESENTED */
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
     rswap *r = rswap_of(s);
     if (!r) return wsi_wait_result("vkWaitForPresentKHR", __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, timeout));
-    return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
+    return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r, id, timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
     rswap *r = rswap_of(s);
     if (!r) return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, wi));
-    return r->lost ? VK_ERROR_SURFACE_LOST_KHR : VK_SUCCESS;
+    if (!wi) return VK_SUCCESS;
+    return wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r, wi->presentId, wi->timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
     rswap *r = rswap_of(s);
     if (!r) return wsi_result("vkGetSwapchainStatusKHR", __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s));
+    if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
+    tt::ScopedLock l(r->mu);
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
 {
     rswap *r = rswap_of(s);
     if (!r) return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size));
-    return r->lost ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUCCESS;
+    tt::ScopedLock l(r->mu);
+    if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
+    uint32_t cap = size > 256u ? 256u : size;
+    r->timing_queue_cap = cap;
+    while (r->past_timings.size() > cap) r->past_timings.pop_front();
+    if (cap == 0) r->pending_timings.clear();
+    return VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
 {
     rswap *r = rswap_of(s);
     if (!r) return wsi_result("vkGetSwapchainTimingPropertiesEXT", __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE)(dev, s, props, counter));
+    if (!drain_nonblock(r)) return VK_ERROR_OUT_OF_DATE_KHR;
+    uint64_t ref_ns = rswap_refresh_ns(r);
+    tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
-    if (props) { props->refreshDuration = 0; props->refreshInterval = 0; }
-    if (counter) *counter = 0;
+    if (props) { props->refreshDuration = ref_ns; props->refreshInterval = 0; }
+    if (counter) *counter = r->timing_props_counter;
     return VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
 {
     rswap *r = rswap_of(s);
     if (!r) return wsi_swapchain_time_domains(dev, s, props, counter);
+    if (!drain_nonblock(r)) return VK_ERROR_OUT_OF_DATE_KHR;
+    tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
-    if (props) props->timeDomainCount = 0;
-    if (counter) *counter = 0;
+    if (counter) *counter = r->time_domains_counter;
+    if (!props) return VK_SUCCESS;
+    bool fill = props->pTimeDomains != NULL || props->pTimeDomainIds != NULL;
+    if (!fill) { props->timeDomainCount = 1; return VK_SUCCESS; }
+    if (props->timeDomainCount == 0) return VK_INCOMPLETE;
+    if (props->pTimeDomains) props->pTimeDomains[0] = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+    if (props->pTimeDomainIds) props->pTimeDomainIds[0] = 1;
+    props->timeDomainCount = 1;
     return VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
 {
     rswap *r = info ? rswap_of(info->swapchain) : NULL;
     if (!r) return wsi_result("vkGetPastPresentationTimingEXT", __atomic_load_n(&tt_real_vkGetPastPresentationTimingEXT, __ATOMIC_ACQUIRE)(dev, info, props));
+    if (!drain_nonblock(r)) return VK_ERROR_OUT_OF_DATE_KHR;
+    tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
-    if (props) { props->timingPropertiesCounter = 0; props->timeDomainsCounter = 0; props->presentationTimingCount = 0; }
-    return VK_SUCCESS;
+    if (!props) return VK_SUCCESS;
+    props->timingPropertiesCounter = r->timing_props_counter;
+    props->timeDomainsCounter = r->time_domains_counter;
+    uint32_t avail = (uint32_t)r->past_timings.size();
+    if (!props->pPresentationTimings) {
+        props->presentationTimingCount = avail;
+        return VK_SUCCESS;
+    }
+    uint32_t cap = props->presentationTimingCount;
+    uint32_t n = cap < avail ? cap : avail;
+    bool incomplete = avail > cap;
+    for (uint32_t i = 0; i < n; i++) {
+        rtiming t = r->past_timings.front();
+        r->past_timings.pop_front();
+        VkPastPresentationTimingEXT &dst = props->pPresentationTimings[i];
+        dst.presentId = t.present_id;
+        dst.targetTime = t.target_time;
+        dst.timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR;
+        dst.timeDomainId = t.time_domain_id ? t.time_domain_id : 1;
+        dst.reportComplete = VK_TRUE;
+        if (t.presented && t.actual_qpc != 0 && dst.pPresentStages && dst.presentStageCount >= 1) {
+            dst.pPresentStages[0].stage = t.stage;
+            dst.pPresentStages[0].time = t.actual_qpc;
+            dst.presentStageCount = 1;
+        } else {
+            dst.presentStageCount = 0;
+        }
+    }
+    props->presentationTimingCount = n;
+    return incomplete ? VK_INCOMPLETE : VK_SUCCESS;
 }
 /* a device that may present into another process's window: dmabuf export and sync-fd import */
 static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts)
@@ -2415,8 +2771,8 @@ int tt_xp_test(HWND hwnd, int what)
     if (what == 4) {
         int sv[2], r = 0;
         if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
-        rswap *s = new rswap{ VK_NULL_HANDLE, NULL, sv[0], NULL, 1, 1, VK_FORMAT_UNDEFINED, {}, VK_NULL_HANDLE, 0, false, false, VK_PRESENT_MODE_FIFO_KHR,
-                              true, 0, 0, 0, -1, 0, 0, 0, 0, 0 };
+        rswap *s = new rswap();
+        s->sock = sv[0]; s->w = 1; s->h = 1; s->sync = true;
         s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 5, 0 });   /* image 0: with the owner for present 5 */
         s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
         rimage *im = s->images.data();
@@ -2475,6 +2831,247 @@ int tt_xp_test(HWND hwnd, int what)
         }
         close(sock);
         return gone;
+    }
+    if (what == 6) {
+        /* what 6 (Topic 504):
+         *   hwnd != NULL: live cross-process owner wire test (XP_PRESENT + XPP_FEEDBACK -> XP_RELEASE + XP_PRESENTED).
+         *   hwnd == NULL: presenter-side rswap unit tests for XP_PRESENTED, vkWaitForPresentKHR/2KHR,
+         *                 VK_EXT_present_timing, QPC conversion, queue sizing, multi-thread wait/drain, and channel loss. */
+        if (hwnd) {
+            int sock = tt_xwin_channel(hwnd, NULL);
+            if (sock < 0) return -1;
+            tt_xp_formats *f = (tt_xp_formats *)calloc(1, sizeof *f);
+            if (!f) { close(sock); return -1; }
+            int fd;
+            ssize_t n = tt_xp_recv(sock, f, sizeof *f, &fd, 5000);
+            if (fd >= 0) close(fd);
+            bool ok = n >= (ssize_t)offsetof(tt_xp_formats, f) && f->op == XP_FORMATS;
+            free(f);
+            if (!ok) { close(sock); return -1; }
+            int res = 0;
+            /* Unregistered buffer with XPP_FEEDBACK: owner bounces via release_now and MUST send both XP_RELEASE and XP_PRESENTED */
+            tt_xp_msg m = {};
+            m.op = XP_PRESENT; m.id = 77; m.flags = (uint32_t)VK_PRESENT_MODE_FIFO_KHR | (uint32_t)XPP_FEEDBACK; m.modifier = 0x12345ull;
+            if (tt_xp_send(sock, &m, sizeof m, -1)) {
+                bool got_rel = false, got_pres = false;
+                for (int i = 0; i < 8 && !(got_rel && got_pres); i++) {
+                    union { tt_xp_msg msg; tt_xp_formats fmts; } u;
+                    int rfd;
+                    ssize_t k = tt_xp_recv(sock, &u, sizeof u, &rfd, 3000);
+                    if (rfd >= 0) close(rfd);
+                    if (k <= 0) break;
+                    if (k == (ssize_t)sizeof u.msg && u.msg.op == XP_RELEASE && u.msg.id == 77) got_rel = true;
+                    if (k == (ssize_t)sizeof u.msg && u.msg.op == XP_PRESENTED && u.msg.id == 77 && u.msg.modifier == 0x12345ull && u.msg.flags == 0 && u.msg.point == 0) got_pres = true;
+                }
+                if (got_rel && got_pres) res |= 1;
+            }
+            close(sock);
+            return res;
+        }
+        int sv[2], r = 0;
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return -1;
+        rswap *s = new rswap();
+        s->sock = sv[0]; s->w = 1; s->h = 1;
+        VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)s;
+        s->shadow = sc;
+        s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
+        { tt::ScopedLock l(vk_lock); rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+
+        /* bit 0 (0x001): presentId == 0 succeeds immediately */
+        if (tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, sc, 0, 0) == VK_SUCCESS) r |= 0x001;
+
+        /* bit 1 (0x002): vkWaitForPresentKHR non-blocking & timed VK_TIMEOUT */
+        uint64_t t0 = clock_ns(CLOCK_MONOTONIC);
+        VkResult wr0 = tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, sc, 5, 0);
+        VkResult wr1 = tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, sc, 5, 15000000ull);
+        uint64_t dt1 = clock_ns(CLOCK_MONOTONIC) - t0;
+        if (wr0 == VK_TIMEOUT && wr1 == VK_TIMEOUT && dt1 >= 10000000ull) r |= 0x002;
+
+        /* bit 2 (0x004): vkWaitForPresent2KHR VK_TIMEOUT */
+        VkPresentWait2InfoKHR wi = { VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, NULL, 5, 15000000ull };
+        if (tt_vk_special_vkWaitForPresent2KHR(VK_NULL_HANDLE, sc, &wi) == VK_TIMEOUT) r |= 0x004;
+
+        /* bit 5a: fallback refreshDuration > 0 before any XP_PRESENTED */
+        VkSwapchainTimingPropertiesEXT tp0 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        uint64_t tpc0 = 0;
+        bool tp_fallback_ok = tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VK_NULL_HANDLE, sc, &tp0, &tpc0) == VK_SUCCESS &&
+                              tp0.refreshDuration > 0 && tp0.refreshInterval == 0 && tpc0 == 1;
+
+        /* bit 3 (0x008): async XP_PRESENTED wakes vkWaitForPresentKHR + monotonicity check */
+        struct send_ctx { int fd; tt_xp_msg msg; int delay_ms; bool close_after; };
+        auto sender_fn = [](void *arg) -> void * {
+            send_ctx *c = (send_ctx *)arg;
+            if (c->delay_ms > 0) { timespec ts = { c->delay_ms / 1000, (c->delay_ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
+            if (c->msg.op) tt_xp_send(c->fd, &c->msg, sizeof c->msg, -1);
+            if (c->close_after) close(c->fd);
+            return NULL;
+        };
+        uint64_t mono_p5 = clock_ns(CLOCK_MONOTONIC);
+        send_ctx c5 = { sv[1], {}, 10, false };
+        c5.msg.op = XP_PRESENTED; c5.msg.id = 0; c5.msg.flags = 1; c5.msg.w = 8333333u; c5.msg.modifier = 5; c5.msg.point = mono_p5;
+        pthread_t th;
+        pthread_create(&th, NULL, sender_fn, &c5);
+        VkResult wr_ok = tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, sc, 5, 2000000000ull);
+        pthread_join(th, NULL);
+        /* late out-of-order XP_PRESENTED(3) must not regress completed_present_id */
+        tt_xp_msg m3 = {}; m3.op = XP_PRESENTED; m3.id = 0; m3.flags = 1; m3.w = 8333333u; m3.modifier = 3; m3.point = mono_p5;
+        tt_xp_send(sv[1], &m3, sizeof m3, -1);
+        drain_nonblock(s);
+        if (wr_ok == VK_SUCCESS && s->completed_present_id == 5 &&
+            tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, sc, 5, 0) == VK_SUCCESS) r |= 0x008;
+
+        /* bit 4 (0x010): discarded frame (flags=0, point=0) still wakes vkWaitForPresent2KHR */
+        send_ctx c7 = { sv[1], {}, 10, false };
+        c7.msg.op = XP_PRESENTED; c7.msg.id = 0; c7.msg.flags = 0; c7.msg.w = 0; c7.msg.modifier = 7; c7.msg.point = 0;
+        pthread_create(&th, NULL, sender_fn, &c7);
+        wi.presentId = 7; wi.timeout = 2000000000ull;
+        VkResult wr_disc = tt_vk_special_vkWaitForPresent2KHR(VK_NULL_HANDLE, sc, &wi);
+        pthread_join(th, NULL);
+        if (wr_disc == VK_SUCCESS && s->completed_present_id == 7) r |= 0x010;
+
+        /* bit 5 (0x020): vkGetSwapchainTimingPropertiesEXT reports real refreshDuration & bumped counter */
+        VkSwapchainTimingPropertiesEXT tp1 = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        uint64_t tpc1 = 0;
+        if (tp_fallback_ok &&
+            tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VK_NULL_HANDLE, sc, &tp1, &tpc1) == VK_SUCCESS &&
+            tp1.refreshDuration == 8333333ull && tp1.refreshInterval == 0 && tpc1 > tpc0) r |= 0x020;
+
+        /* bit 6 (0x040): vkGetSwapchainTimeDomainPropertiesEXT reports QPC only + VK_INCOMPLETE */
+        VkSwapchainTimeDomainPropertiesEXT tdp = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT };
+        uint64_t tdc = 0;
+        VkResult td_r1 = tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VK_NULL_HANDLE, sc, &tdp, &tdc);
+        VkTimeDomainKHR dom = VK_TIME_DOMAIN_DEVICE_KHR; uint64_t dom_id = 0;
+        VkSwapchainTimeDomainPropertiesEXT tdp_short = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT, NULL, 0, &dom, &dom_id };
+        VkResult td_r2 = tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VK_NULL_HANDLE, sc, &tdp_short, NULL);
+        VkSwapchainTimeDomainPropertiesEXT tdp_fill = { VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT, NULL, 1, &dom, &dom_id };
+        VkResult td_r3 = tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VK_NULL_HANDLE, sc, &tdp_fill, &tdc);
+        if (td_r1 == VK_SUCCESS && tdp.timeDomainCount == 1 && tdc == 1 &&
+            td_r2 == VK_INCOMPLETE &&
+            td_r3 == VK_SUCCESS && tdp_fill.timeDomainCount == 1 &&
+            dom == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR && dom_id == 1) r |= 0x040;
+
+        /* bit 7 (0x080): VK_EXT_present_timing queue, QPC conversion, targetTime matching, VK_INCOMPLETE */
+        if (tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VK_NULL_HANDLE, sc, 4) == VK_SUCCESS) {
+            {
+                tt::ScopedLock l(s->mu);
+                s->pending_timings.push_back({ 20, 777000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
+                s->pending_timings.push_back({ 21, 888000ull, VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 1, true });
+            }
+            uint64_t mono_p20 = clock_ns(CLOCK_MONOTONIC);
+            uint64_t expected_qpc = mono_to_qpc(mono_p20);
+            tt_xp_msg mp20 = {}; mp20.op = XP_PRESENTED; mp20.flags = 1; mp20.w = 8333333u; mp20.modifier = 20; mp20.point = mono_p20;
+            tt_xp_msg mp21 = {}; mp21.op = XP_PRESENTED; mp21.flags = 0; mp21.w = 0; mp21.modifier = 21; mp21.point = 0;
+            tt_xp_send(sv[1], &mp20, sizeof mp20, -1);
+            tt_xp_send(sv[1], &mp21, sizeof mp21, -1);
+
+            VkPastPresentationTimingInfoEXT pti = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT, NULL, 0, sc };
+            VkPastPresentationTimingPropertiesEXT ptp_cnt = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT };
+            VkResult gr0 = tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti, &ptp_cnt);
+
+            VkPresentStageTimeEXT st1 = {};
+            VkPastPresentationTimingEXT item1 = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT };
+            item1.presentStageCount = 1; item1.pPresentStages = &st1;
+            VkPastPresentationTimingPropertiesEXT ptp1 = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, NULL, 0, 0, 1, &item1 };
+            VkResult gr1 = tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti, &ptp1);
+
+            VkPresentStageTimeEXT st2 = {};
+            VkPastPresentationTimingEXT item2 = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT };
+            item2.presentStageCount = 1; item2.pPresentStages = &st2;
+            VkPastPresentationTimingPropertiesEXT ptp2 = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, NULL, 0, 0, 1, &item2 };
+            VkResult gr2 = tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti, &ptp2);
+
+            VkPastPresentationTimingPropertiesEXT ptp3 = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, NULL, 0, 0, 1, &item2 };
+            VkResult gr3 = tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti, &ptp3);
+
+            int64_t qpc_diff = (int64_t)st1.time - (int64_t)expected_qpc;
+            if (qpc_diff < 0) qpc_diff = -qpc_diff;
+            if (gr0 == VK_SUCCESS && ptp_cnt.presentationTimingCount == 2 &&
+                gr1 == VK_INCOMPLETE && ptp1.presentationTimingCount == 1 &&
+                item1.presentId == 20 && item1.targetTime == 777000ull &&
+                item1.timeDomain == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR && item1.timeDomainId == 1 &&
+                item1.reportComplete == VK_TRUE && item1.presentStageCount == 1 &&
+                st1.stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT && st1.time > 0 && qpc_diff <= 1000 &&
+                gr2 == VK_SUCCESS && ptp2.presentationTimingCount == 1 &&
+                item2.presentId == 21 && item2.targetTime == 888000ull &&
+                item2.reportComplete == VK_TRUE && item2.presentStageCount == 0 &&
+                gr3 == VK_SUCCESS && ptp3.presentationTimingCount == 0) r |= 0x080;
+        }
+
+        /* bit 8 (0x100): queue cap eviction + resize to 0 clears queue */
+        if (tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VK_NULL_HANDLE, sc, 2) == VK_SUCCESS) {
+            uint64_t now_t = clock_ns(CLOCK_MONOTONIC);
+            for (uint64_t pid = 30; pid <= 33; pid++) {
+                tt_xp_msg mp = {}; mp.op = XP_PRESENTED; mp.flags = 1; mp.modifier = pid; mp.point = now_t + pid * 1000;
+                tt_xp_send(sv[1], &mp, sizeof mp, -1);
+            }
+            VkPastPresentationTimingInfoEXT pti = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT, NULL, 0, sc };
+            VkPastPresentationTimingEXT items[2] = {};
+            items[0].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+            items[1].sType = VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT;
+            VkPastPresentationTimingPropertiesEXT ptp = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT, NULL, 0, 0, 2, items };
+            VkResult gr = tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti, &ptp);
+            /* push one more, then shrink to 0 */
+            tt_xp_msg mp34 = {}; mp34.op = XP_PRESENTED; mp34.flags = 1; mp34.modifier = 34; mp34.point = now_t + 34000;
+            tt_xp_send(sv[1], &mp34, sizeof mp34, -1);
+            drain_nonblock(s);
+            VkResult zr = tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VK_NULL_HANDLE, sc, 0);
+            VkPastPresentationTimingPropertiesEXT ptpz = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT };
+            VkResult grz = tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti, &ptpz);
+            if (gr == VK_SUCCESS && ptp.presentationTimingCount == 2 &&
+                items[0].presentId == 32 && items[1].presentId == 33 &&
+                zr == VK_SUCCESS && grz == VK_SUCCESS && ptpz.presentationTimingCount == 0) r |= 0x100;
+        }
+
+        /* bit 10 (0x400): concurrent multi-thread waiters + drain */
+        {
+            struct wait_ctx { VkSwapchainKHR sc; uint64_t pid; bool v2; VkResult res; };
+            auto waiter_fn = [](void *arg) -> void * {
+                wait_ctx *w = (wait_ctx *)arg;
+                if (w->v2) {
+                    VkPresentWait2InfoKHR wi2 = { VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, NULL, w->pid, 2000000000ull };
+                    w->res = tt_vk_special_vkWaitForPresent2KHR(VK_NULL_HANDLE, w->sc, &wi2);
+                } else {
+                    w->res = tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, w->sc, w->pid, 2000000000ull);
+                }
+                return NULL;
+            };
+            wait_ctx w1 = { sc, 40, false, VK_TIMEOUT }, w2 = { sc, 41, true, VK_TIMEOUT };
+            pthread_t tw1, tw2;
+            pthread_create(&tw1, NULL, waiter_fn, &w1);
+            pthread_create(&tw2, NULL, waiter_fn, &w2);
+            timespec ts = { 0, 10000000L }; nanosleep(&ts, NULL);
+            tt_xp_msg mrel = {}; mrel.op = XP_RELEASE; mrel.id = 0;
+            tt_xp_msg mp40 = {}; mp40.op = XP_PRESENTED; mp40.flags = 1; mp40.modifier = 40; mp40.point = clock_ns(CLOCK_MONOTONIC);
+            tt_xp_msg mp41 = {}; mp41.op = XP_PRESENTED; mp41.flags = 1; mp41.modifier = 41; mp41.point = clock_ns(CLOCK_MONOTONIC);
+            tt_xp_send(sv[1], &mrel, sizeof mrel, -1);
+            tt_xp_send(sv[1], &mp40, sizeof mp40, -1);
+            drain_nonblock(s);
+            tt_xp_send(sv[1], &mp41, sizeof mp41, -1);
+            pthread_join(tw1, NULL);
+            pthread_join(tw2, NULL);
+            if (w1.res == VK_SUCCESS && w2.res == VK_SUCCESS && s->images[0].free_) r |= 0x400;
+        }
+
+        /* bit 9 (0x200): channel loss wakes blocked vkWaitForPresentKHR -> VK_ERROR_SURFACE_LOST_KHR,
+         *                and timing APIs return VK_ERROR_OUT_OF_DATE_KHR */
+        send_ctx c_close = { sv[1], {}, 10, true };
+        pthread_create(&th, NULL, sender_fn, &c_close);
+        VkResult wr_lost = tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, sc, 999, 2000000000ull);
+        pthread_join(th, NULL);
+        wi.presentId = 999; wi.timeout = 0;
+        VkResult wr2_lost = tt_vk_special_vkWaitForPresent2KHR(VK_NULL_HANDLE, sc, &wi);
+        VkPastPresentationTimingInfoEXT pti_lost = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT, NULL, 0, sc };
+        VkPastPresentationTimingPropertiesEXT ptp_lost = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT };
+        if (wr_lost == VK_ERROR_SURFACE_LOST_KHR && wr2_lost == VK_ERROR_SURFACE_LOST_KHR &&
+            tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VK_NULL_HANDLE, sc, 2) == VK_ERROR_OUT_OF_DATE_KHR &&
+            tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VK_NULL_HANDLE, sc, &tp1, NULL) == VK_ERROR_OUT_OF_DATE_KHR &&
+            tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VK_NULL_HANDLE, sc, &tdp, NULL) == VK_ERROR_OUT_OF_DATE_KHR &&
+            tt_vk_special_vkGetPastPresentationTimingEXT(VK_NULL_HANDLE, &pti_lost, &ptp_lost) == VK_ERROR_OUT_OF_DATE_KHR) r |= 0x200;
+
+        { tt::ScopedLock l(vk_lock); rswaps.erase(std::find(rswaps.begin(), rswaps.end(), s)); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+        close(sv[0]);
+        delete s;
+        return r;
     }
     int drm = sync_drm(), r = 0;
     if (what == 1) {
