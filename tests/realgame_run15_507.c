@@ -436,6 +436,15 @@ static LRESULT CALLBACK custom_chrome_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
+static LRESULT CALLBACK empty_early_nccalc_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NCCALCSIZE && lp) {
+        RECT *r = (RECT *)lp;
+        if (IsRectEmpty(r)) return 0;   /* common Win32 guard: return early on empty 0x0 rect */
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
 static void test_part_c_custom_chrome(void)
 {
     wl_frames_t wlframes = (wl_frames_t)(void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFrames");
@@ -492,6 +501,23 @@ static void test_part_c_custom_chrome(void)
     CHECK(GetClientRect(cc, &cr));
     CHECK(cr.right == 800 - 6 && cr.bottom == 600 - 29);
     CHECK(wlframes(cc, 0, 0, NULL, NULL, -2) == 1);   /* SSD restored! */
+
+    /* M1 regression: 0x0 normal WS_CAPTION window returning early on empty rect stays SSD (not false CSD),
+     * and custom-chrome window shrunk temporarily to 0x0 preserves CSD without flickering to SSD. */
+    WNDCLASSW wc0 = { 0, empty_early_nccalc_proc, 0, 0, GetModuleHandleW(NULL), NULL, NULL, NULL, NULL, L"TT507EmptyNc" };
+    RegisterClassW(&wc0);
+    HWND zwin = CreateWindowExW(0, L"TT507EmptyNc", L"zero", bnet_style, 50, 50, 0, 0, NULL, NULL, NULL, NULL);
+    CHECK(zwin != NULL);
+    CHECK(wlframes(zwin, 0, 0, NULL, NULL, -2) == 1);
+    CHECK(SetWindowPos(zwin, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED));
+    CHECK(wlframes(zwin, 0, 0, NULL, NULL, -2) == 1);
+    DestroyWindow(zwin);
+
+    g_cc_active = 1;
+    CHECK(SetWindowPos(cc, NULL, 0, 0, 800, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED));
+    CHECK(wlframes(cc, 0, 0, NULL, NULL, -2) == 0);
+    CHECK(SetWindowPos(cc, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+    CHECK(wlframes(cc, 0, 0, NULL, NULL, -2) == 0);
 
     DestroyWindow(cc);
     DestroyWindow(std_win);

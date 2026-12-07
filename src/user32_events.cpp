@@ -370,13 +370,22 @@ void tt_user32::handle_internal(MSG *m)
     if (cw > 0 && ch > 0 && (cw != sr.right - sr.left || ch != sr.bottom - sr.top)) {
         RECT old_r = w->rect, old_c = w->client;
         bool old_custom = w->custom_frame;
-        RECT ins; frame_insets(w, &ins);
-        if (fs || w->fullscreen || w->custom_frame) memset(&ins, 0, sizeof ins);
-        if (fs) { RECT mr = monitor_rect(w->fs_monitor); w->rect.left = mr.left; w->rect.top = mr.top; }
-        w->rect.right = w->rect.left + cw + ins.left + ins.right;
-        w->rect.bottom = w->rect.top + ch + ins.top + ins.bottom;
-        if (!fs && !mx && !w->fullscreen) { w->normal_rect = w->rect; w->has_normal_rect = true; }
+        auto apply_cfg_rect = [&]() {
+            RECT ins; frame_insets(w, &ins);
+            if (fs || w->fullscreen || w->custom_frame) memset(&ins, 0, sizeof ins);
+            if (fs) { RECT mr = monitor_rect(w->fs_monitor); w->rect.left = mr.left; w->rect.top = mr.top; }
+            w->rect.right = w->rect.left + cw + ins.left + ins.right;
+            w->rect.bottom = w->rect.top + ch + ins.top + ins.bottom;
+            if (!fs && !mx && !w->fullscreen) { w->normal_rect = w->rect; w->has_normal_rect = true; }
+        };
+        apply_cfg_rect();
         update_client(w, true, true, &old_r, &old_c, nullptr);
+        if (w->destroyed) return;
+        if (w->custom_frame != old_custom) {
+            apply_cfg_rect();
+            update_client(w, true, true, &old_r, &old_c, nullptr);
+            if (w->destroyed) return;
+        }
         if (w->wl) {
             if (w->custom_frame != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
             RECT sr2 = surface_of(w);

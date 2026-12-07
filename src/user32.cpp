@@ -692,17 +692,27 @@ void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
             send_message(w->hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&r);
         }
     } else nc_calc(w, w->style, w->exstyle, &r);
-    bool custom = false;
-    if (ask && !w->destroyed && !tt_is_child(w) && !w->fullscreen) {
+    if (w->destroyed) return;
+    if (!ask || tt_is_child(w) || w->fullscreen) {
+        w->custom_frame = false;
+    } else {
         RECT ins; frame_insets(w, &ins);
         LONG ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
-        if ((ins.top > 0 && r.top - w->rect.top < ins.top) ||
-            (ins.left > 0 && r.left - w->rect.left < ins.left) ||
-            (ins.right > 0 && ww >= ins.left + ins.right && w->rect.right - r.right < ins.right) ||
-            (ins.bottom > 0 && hh >= ins.top + ins.bottom && w->rect.bottom - r.bottom < ins.bottom))
-            custom = true;
+        bool has_h = (ins.left > 0 || ins.right > 0) && ww >= ins.left + ins.right;
+        bool has_v = (ins.top > 0 || ins.bottom > 0) && hh >= ins.top + ins.bottom;
+        if (!ins.left && !ins.top && !ins.right && !ins.bottom) {
+            w->custom_frame = false;
+        } else if (has_h || has_v) {
+            bool custom = false;
+            if (has_v && ((ins.top > 0 && r.top - w->rect.top < ins.top) ||
+                          (ins.bottom > 0 && w->rect.bottom - r.bottom < ins.bottom)))
+                custom = true;
+            if (has_h && ((ins.left > 0 && r.left - w->rect.left < ins.left) ||
+                          (ins.right > 0 && w->rect.right - r.right < ins.right)))
+                custom = true;
+            w->custom_frame = custom;
+        }
     }
-    w->custom_frame = custom;
     RECT s = surface_of(w);
     w->client.left = r.left - w->rect.left; w->client.top = r.top - w->rect.top;
     w->client.right = r.right - w->rect.left; w->client.bottom = r.bottom - w->rect.top;
