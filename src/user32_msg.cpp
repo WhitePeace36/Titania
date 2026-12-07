@@ -34,6 +34,17 @@ static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *
     return TRUE;
 }
 static WINAPI LRESULT tt_SendMessageTimeoutW(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 2); }
+/* waits until h (of process pid, 0: ours) is gone, at most until `deadline`; meanwhile others' SendMessage to this thread runs */
+static bool wait_window_gone(HWND h, pid_t pid, uint64_t deadline)
+{
+    for (;;) {
+        if (pid ? tt_xwin_owner(h, NULL) != pid : !tt_window_get(h)) return true;
+        if (tt_monotonic_100ns() >= deadline) return false;
+        struct tt_msgq *q = my_queue();
+        if (q && q != &dead_queue && __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE)) process_sent(q);
+        else usleep(10000);
+    }
+}
 /* EndTask: WM_CLOSE, and with `force` a window that is still there afterwards goes anyway: the caller's own is destroyed,
  * another process is terminated. A window of another thread of this process cannot be forced (ERROR_ACCESS_DENIED). */
 static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
@@ -42,10 +53,14 @@ static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
     pid_t pid = tt_window_get(h) ? 0 : tt_xwin_owner(h, NULL);   /* 0: a window of this process */
     if (!pid && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    smto(h, 0x0010 /* WM_CLOSE */, 0, 0, 0x2 /* SMTO_ABORTIFHUNG */, 5000, NULL, 2);
+    uint64_t deadline = tt_monotonic_100ns() + 50000000ull;   /* 5 s, Windows' hung-app time */
+    bool answered = smto(h, 0x0010 /* WM_CLOSE */, 0, 0, 0x2 /* SMTO_ABORTIFHUNG */, 5000, NULL, 2);
     tt_window *w = tt_window_get(h);
-    if (!w && (!pid || tt_xwin_owner(h, NULL) != pid)) return TRUE;   /* closed */
+    /* many programs only note WM_CLOSE and then save and close from their main loop: give them the rest of the time */
+    bool wait = answered && !(w && w->thread == tt_ensure_thread());
+    if (wait_window_gone(h, pid, wait ? deadline : 0)) return TRUE;
     if (!force) return FALSE;
+    w = tt_window_get(h);
     if (w) {
         if (w->thread == tt_ensure_thread()) return tt_DestroyWindow(h);
         tt_set_last_error(ERROR_ACCESS_DENIED);

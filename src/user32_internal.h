@@ -322,7 +322,7 @@ volatile uint64_t *last_input_word(void);
 extern __thread DWORD last_msg_time;
 bool lb_strings(tt_window *w, UINT m);
 void mark_needs_paint(tt_window *w);
-int monitor_from_rect(const RECT *r);
+int monitor_from_rect(const RECT *r, bool *on_screen = nullptr);
 int window_monitor(const tt_window *w);
 int monitor_h(tt_monitor *m);
 int monitor_index(HMONITOR h);

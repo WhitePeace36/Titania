@@ -552,17 +552,28 @@ RECT tt_user32::monitor_rect(int i)
 RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }
 int tt_user32::monitor_index(HMONITOR h) { uintptr_t v = (uintptr_t)h; return (v >= 0x6D000 && v < 0x6D000 + 16) ? (int)(v - 0x6D000) : -1; }
 
-int tt_user32::monitor_from_rect(const RECT *r)
+/* the monitor with the largest part of r, else (on_screen: false) the nearest one. An empty rectangle counts as the
+ * point at its left top corner, as on Windows */
+int tt_user32::monitor_from_rect(const RECT *r, bool *on_screen)
 {
-    int best = 0; long best_area = -1;
+    int64_t l = r->left, t = r->top, rt = r->right, bt = r->bottom;
+    if (l >= rt || t >= bt) { rt = l + 1; bt = t + 1; }
+    int best = 0, nearest = 0;
+    int64_t best_area = 0;
+    double best_dist = -1.0;
     for (int i = 0; i < tt_wl_monitor_count(); i++) {
         RECT m = monitor_rect(i);
-        long w = (r->right < m.right ? r->right : m.right) - (r->left > m.left ? r->left : m.left);
-        long hh = (r->bottom < m.bottom ? r->bottom : m.bottom) - (r->top > m.top ? r->top : m.top);
-        long a = (w > 0 && hh > 0) ? w * hh : 0;
-        if (a > best_area) { best_area = a; best = i; }
+        int64_t w = (rt < m.right ? rt : m.right) - (l > m.left ? l : m.left);
+        int64_t h = (bt < m.bottom ? bt : m.bottom) - (t > m.top ? t : m.top);
+        if (w > 0 && h > 0) {
+            if (w * h > best_area) { best_area = w * h; best = i; }
+            continue;
+        }
+        double dx = w < 0 ? (double)w : 0.0, dy = h < 0 ? (double)h : 0.0, d = dx * dx + dy * dy;   /* the gaps between them */
+        if (best_dist < 0.0 || d < best_dist) { best_dist = d; nearest = i; }
     }
-    return best;
+    if (on_screen) *on_screen = best_area > 0;
+    return best_area > 0 ? best : nearest;
 }
 
 uint32_t tt_user32::monitor_topology_id = 1;

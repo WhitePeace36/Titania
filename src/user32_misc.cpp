@@ -1483,7 +1483,7 @@ static WINAPI BOOL tt_CalculatePopupWindowPosition(const POINT *anchor, const SI
     if (!anchor || !size || !out || size->cx < 0 || size->cy < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const bool right = flags & 0x8 /* TPM_RIGHTALIGN */, bottom = flags & 0x20 /* TPM_BOTTOMALIGN */;
     const int64_t w = size->cx, h = size->cy;
-    const RECT at = { anchor->x, anchor->y, (LONG)((uint32_t)anchor->x + 1u), (LONG)((uint32_t)anchor->y + 1u) };
+    const RECT at = { anchor->x, anchor->y, anchor->x, anchor->y };
     const RECT m = monitor_rect(monitor_from_rect(&at));
     int64_t x = popup_axis(anchor->x, w, right, flags & 0x4 /* TPM_CENTERALIGN */, m.left, m.right);
     int64_t y = popup_axis(anchor->y, h, bottom, flags & 0x10 /* TPM_VCENTERALIGN */, m.top, m.bottom);
@@ -1495,7 +1495,7 @@ static WINAPI BOOL tt_CalculatePopupWindowPosition(const POINT *anchor, const SI
                                  : popup_beside(&x, w, right, exclude->left, exclude->right, m.left, m.right)) break;
         }
     }
-    *out = { (LONG)x, (LONG)y, (LONG)(x + w), (LONG)(y + h) };
+    *out = { (LONG)x, (LONG)y, (LONG)(x + w < INT_MAX ? x + w : INT_MAX), (LONG)(y + h < INT_MAX ? y + h : INT_MAX) };   /* larger than the desktop */
     return TRUE;
 }
 /* SoundSentry shows its visual signal only while SPI_GETSOUNDSENTRY says it is on. It is always off here: nothing to show */

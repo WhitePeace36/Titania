@@ -30,8 +30,19 @@ static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
     if (!w) return HMONITOR_OF(foreign(h, &xi) ? xi.monitor : 0);
     return HMONITOR_OF(window_monitor(w));
 }
-static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { (void)f; RECT r = { p.x, p.y, p.x + 1, p.y + 1 }; return HMONITOR_OF(monitor_from_rect(&r)); }
-static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f) { (void)f; return HMONITOR_OF(monitor_from_rect(r)); }
+/* on no monitor: NULL with MONITOR_DEFAULTTONULL (0), the primary with MONITOR_DEFAULTTOPRIMARY, else the nearest */
+static HMONITOR monitor_by_flags(const RECT *r, DWORD f)
+{
+    bool on_screen;
+    int i = monitor_from_rect(r, &on_screen);
+    if (!on_screen && !(f & 2 /* MONITOR_DEFAULTTONEAREST */)) {
+        if (!(f & 1 /* MONITOR_DEFAULTTOPRIMARY */)) return NULL;
+        for (i = tt_wl_monitor_count() - 1; i > 0 && !tt_wl_monitor(i)->primary; i--) { }
+    }
+    return HMONITOR_OF(i);
+}
+static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p.y, p.x, p.y }; return monitor_by_flags(&r, f); }
+static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f) { return monitor_by_flags(r, f); }
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows accepts exactly sizeof(MONITORINFO) and the EX size of the
  * call's character set (GetMonitorInfoA also takes MONITORINFOEXW, it passes anything but MONITORINFOEXA on to the
  * W call); any other cbSize fails with nothing written (Wine's monitor tests: 0, size +-1, -1, 0xdeadbeef). Bug: any

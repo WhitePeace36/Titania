@@ -32,9 +32,11 @@ F(BOOL, SetProcessRestrictionExemption, (BOOL));
 F(HHOOK, SetWindowsHookExAW, (int, HOOKPROC, HINSTANCE, DWORD, DWORD));
 F(BOOL, SoundSentry, (void));
 
-static int refuse_close, hook_hits;
+static int refuse_close, slow_close, hook_hits;
 static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_CLOSE && slow_close) { SetTimer(h, 1, 400, NULL); return 0; }   /* "saves", then closes from its loop */
+    if (m == WM_TIMER && slow_close) { DestroyWindow(h); ExitProcess(7); }
     if (m == WM_CLOSE && refuse_close) return 0;
     return DefWindowProcW(h, m, w, l);
 }
@@ -87,6 +89,13 @@ static void test_popup(void)
     POINT far_pt = { 0x7fffffff, (LONG)0x80000000 };
     CHECK(pCalculatePopupWindowPosition(&far_pt, &s, 0, NULL, &r));
     CHECK(r.right - r.left == 100 && r.bottom - r.top == 50);
+    /* on no monitor: NULL, the primary or the nearest; an empty rectangle is a point */
+    HMONITOR prim = MonitorFromPoint(o, MONITOR_DEFAULTTONULL);
+    RECT off = { far_pt.x - 10, far_pt.y, far_pt.x, far_pt.y + 10 }, none = { 5, 5, 5, 5 };
+    CHECK(prim != NULL && MonitorFromRect(&none, MONITOR_DEFAULTTONULL) == prim);
+    CHECK(!MonitorFromPoint(far_pt, MONITOR_DEFAULTTONULL) && !MonitorFromRect(&off, MONITOR_DEFAULTTONULL));
+    CHECK(MonitorFromPoint(far_pt, MONITOR_DEFAULTTOPRIMARY) == prim && MonitorFromRect(&off, MONITOR_DEFAULTTOPRIMARY) == prim);
+    CHECK(MonitorFromPoint(far_pt, MONITOR_DEFAULTTONEAREST) != NULL);
     SIZE neg = { -1, 5 };
     FAILS_WITH(pCalculatePopupWindowPosition(&c, &neg, 0, NULL, &r), ERROR_INVALID_PARAMETER);
     FAILS_WITH(pCalculatePopupWindowPosition(NULL, &s, 0, NULL, &r), ERROR_INVALID_PARAMETER);
@@ -173,6 +182,36 @@ static void test_feedback(void)
     DestroyWindow(top);
 }
 
+static void end_child(const char *self, const char *mode, DWORD want_code)
+{
+    char cmd[MAX_PATH + 16], line[32] = "";
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE rd, wr;
+    STARTUPINFOA si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    CHECK(CreatePipe(&rd, &wr, &sa, 0));
+    snprintf(cmd, sizeof cmd, "\"%s\" %s", self, mode);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);   /* not the pipe: the window handle must be its first line */
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { CHECK(!"CreateProcess"); return; }
+    CloseHandle(wr);
+    DWORD n = 0, code = 0;
+    CHECK(ReadFile(rd, line, sizeof line - 1, &n, NULL) && n);
+    unsigned v = 0;
+    sscanf(line, "%x", &v);
+    HWND h = (HWND)(ULONG_PTR)v;
+    CHECK(IsWindow(h));
+    if (want_code == 1) {
+        CHECK(!pEndTask(h, FALSE, FALSE));
+        CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
+    }
+    CHECK(pEndTask(h, FALSE, TRUE));
+    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == want_code);
+    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 9);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
+}
 static void test_endtask(const char *self)
 {
     FAILS_WITH(pEndTask(NULL, FALSE, TRUE), ERROR_INVALID_WINDOW_HANDLE);
@@ -186,32 +225,8 @@ static void test_endtask(const char *self)
     CHECK(pEndTask(h, FALSE, TRUE) && !IsWindow(h));
     refuse_close = 0;
 
-    /* another process that refuses WM_CLOSE */
-    char cmd[MAX_PATH + 16], line[32] = "";
-    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
-    HANDLE rd, wr;
-    STARTUPINFOA si = { sizeof si };
-    PROCESS_INFORMATION pi;
-    CHECK(CreatePipe(&rd, &wr, &sa, 0));
-    snprintf(cmd, sizeof cmd, "\"%s\" child", self);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wr;
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);   /* not the pipe: the window handle must be its first line */
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { CHECK(!"CreateProcess"); return; }
-    CloseHandle(wr);
-    DWORD n = 0, code = 0;
-    CHECK(ReadFile(rd, line, sizeof line - 1, &n, NULL) && n);
-    unsigned v = 0;
-    sscanf(line, "%x", &v);
-    h = (HWND)(ULONG_PTR)v;
-    CHECK(IsWindow(h));
-    CHECK(!pEndTask(h, FALSE, FALSE));
-    CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT);
-    CHECK(pEndTask(h, FALSE, TRUE));
-    CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0);
-    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 1);
-    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 9);
-    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
+    end_child(self, "child", 1);   /* refuses WM_CLOSE: terminated */
+    end_child(self, "slow", 7);    /* closes a little later: not terminated */
 }
 
 int main(int argc, char **argv)
@@ -220,12 +235,13 @@ int main(int argc, char **argv)
     wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"docgaps";
     RegisterClassW(&wc);
     MSG msg;
-    if (argc > 1 && !strcmp(argv[1], "child")) {
-        refuse_close = 1;
+    if (argc > 1) {
+        slow_close = !strcmp(argv[1], "slow");
+        refuse_close = !slow_close;
         printf("%x\n", (unsigned)(ULONG_PTR)mkwnd(NULL));
         fflush(stdout);
         SetTimer(NULL, 0, 60000, NULL);   /* never outlives a failed test */
-        while (GetMessageW(&msg, NULL, 0, 0) > 0 && msg.message != WM_TIMER) DispatchMessageW(&msg);
+        while (GetMessageW(&msg, NULL, 0, 0) > 0 && (msg.hwnd || msg.message != WM_TIMER)) DispatchMessageW(&msg);
         return 5;
     }
     HMODULE u = GetModuleHandleW(L"user32.dll");
