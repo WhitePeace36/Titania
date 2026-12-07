@@ -179,7 +179,7 @@ src/devenum.cpp         ^(xusb|gameinput|hid|display|setupapi)
 src/audio*.cpp          ^(audio|winmm|dsound|xaudio2|midi|mci|mfsession|avrt)
 src/midi_synth.cpp      ^(midi|mci|winmm)
 src/display.cpp         ^(display|dpi|dwm|dxcore|vkinfo|d3d|window|nonclient)
-src/d3dkmt.cpp          ^(dxcore|display|dwm|vkinfo|vk_external_win32_502|d3d)
+src/d3dkmt.cpp          ^(dxcore|display|dwm|vkinfo|vk_external_win32_502|vk_keyed_mutex_xproc_503|d3d)
 src/dxcore.cpp          ^(dxcore|export_parity)
 src/nonclient.cpp       ^(nonclient|window|dialog|combobox|comctl32|repaint|popup menu|dpi)
 src/ddraw.cpp           ^ddraw|DirectDraw|^d7vk
@@ -418,3 +418,4 @@ tests/realgame_run14_501.c ^realgame_run14_501\b
 tests/vk_rswap_timing_504.c ^vk_rswap_timing_504\b
 tests/vk_external_win32_502.c ^vk_external_win32_502\b
 tests/vk32_tagged_unions_505.c ^vk32_tagged_unions_505\b
+tests/vk_keyed_mutex_xproc_503.c ^vk_keyed_mutex_xproc_503\b

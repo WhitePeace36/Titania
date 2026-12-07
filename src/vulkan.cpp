@@ -172,6 +172,9 @@ TT_SPEC_DISP_RET(vkCreateSemaphore, VkResult, d, (VkDevice d, const VkSemaphoreC
 TT_SPEC_DISP_VOID(vkDestroySemaphore, d, (VkDevice d, VkSemaphore s, const VkAllocationCallbacks *a), (d, s, a))
 TT_SPEC_DISP_RET(vkCreateFence, VkResult, d, (VkDevice d, const VkFenceCreateInfo *ci, const VkAllocationCallbacks *a, VkFence *out), (d, ci, a, out))
 TT_SPEC_DISP_VOID(vkDestroyFence, d, (VkDevice d, VkFence f, const VkAllocationCallbacks *a), (d, f, a))
+TT_SPEC_DISP_RET(vkQueueSubmit, VkResult, q, (VkQueue q, uint32_t count, const VkSubmitInfo *submits, VkFence fence), (q, count, submits, fence))
+TT_SPEC_DISP_RET(vkQueueSubmit2, VkResult, q, (VkQueue q, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence), (q, count, submits, fence))
+TT_SPEC_DISP_RET(vkQueueSubmit2KHR, VkResult, q, (VkQueue q, uint32_t count, const VkSubmitInfo2 *submits, VkFence fence), (q, count, submits, fence))
 
 #undef TT_SPEC_DISP_RET
 #undef TT_SPEC_DISP_VOID
@@ -219,6 +222,9 @@ static void init_dispatch_tables_locked(void)
     REG_SPEC_DISP(vkDestroySemaphore);
     REG_SPEC_DISP(vkCreateFence);
     REG_SPEC_DISP(vkDestroyFence);
+    REG_SPEC_DISP(vkQueueSubmit);
+    REG_SPEC_DISP(vkQueueSubmit2);
+    REG_SPEC_DISP(vkQueueSubmit2KHR);
 #undef REG_SPEC_DISP
 }
 static inline void *disp_of(int idx)
@@ -307,7 +313,10 @@ static bool special_direct_ok(const char *name)
            !strcmp(name, "vkCreateSemaphore") ||
            !strcmp(name, "vkDestroySemaphore") ||
            !strcmp(name, "vkCreateFence") ||
-           !strcmp(name, "vkDestroyFence");
+           !strcmp(name, "vkDestroyFence") ||
+           !strcmp(name, "vkQueueSubmit") ||
+           !strcmp(name, "vkQueueSubmit2") ||
+           !strcmp(name, "vkQueueSubmit2KHR");
 }
 static void *tt_vk_dev_dispatch(void *handle, int idx)
 {
@@ -998,20 +1007,29 @@ static VKT_WINAPI VkResult tt_vk_special_vkEnumerateDeviceLayerProperties(VkPhys
 static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, uint32_t *n, VkExtensionProperties *out, bool add_win32)
 {
     uint32_t k = 0;
-    VkExtensionProperties *res = ((VkExtensionProperties*)malloc(sizeof *res * (total + 4)));
+    VkExtensionProperties *res = ((VkExtensionProperties*)malloc(sizeof *res * (total + 12)));
     if (!res) return VK_ERROR_OUT_OF_HOST_MEMORY;
     bool had_wayland = false;
+    bool had_ext_mem_caps = false, has_nv_ext_mem_caps = false;
     bool had_ext_mem_fd = false, had_ext_sem_fd = false, had_ext_fence_fd = false;
     bool has_ext_mem_win32 = false, has_ext_sem_win32 = false, has_ext_fence_win32 = false;
+    bool has_khr_keyed_mutex = false, has_nv_keyed_mutex = false;
+    bool has_nv_ext_mem = false, has_nv_ext_mem_win32 = false;
     for (uint32_t i = 0; i < total; i++) {
         const char *en = all[i].extensionName;
         if (!strcmp(en, "VK_KHR_wayland_surface") || !strcmp(en, "VK_EXT_headless_surface")) had_wayland = true;
+        if (!strcmp(en, "VK_KHR_external_memory_capabilities")) had_ext_mem_caps = true;
+        if (!strcmp(en, "VK_NV_external_memory_capabilities")) has_nv_ext_mem_caps = true;
         if (!strcmp(en, "VK_KHR_external_memory_fd")) had_ext_mem_fd = true;
         if (!strcmp(en, "VK_KHR_external_semaphore_fd")) had_ext_sem_fd = true;
         if (!strcmp(en, "VK_KHR_external_fence_fd")) had_ext_fence_fd = true;
         if (!strcmp(en, "VK_KHR_external_memory_win32")) has_ext_mem_win32 = true;
         if (!strcmp(en, "VK_KHR_external_semaphore_win32")) has_ext_sem_win32 = true;
         if (!strcmp(en, "VK_KHR_external_fence_win32")) has_ext_fence_win32 = true;
+        if (!strcmp(en, "VK_KHR_win32_keyed_mutex")) has_khr_keyed_mutex = true;
+        if (!strcmp(en, "VK_NV_win32_keyed_mutex")) has_nv_keyed_mutex = true;
+        if (!strcmp(en, "VK_NV_external_memory")) has_nv_ext_mem = true;
+        if (!strcmp(en, "VK_NV_external_memory_win32")) has_nv_ext_mem_win32 = true;
         if (!hidden_ext(en)) res[k++] = all[i];
     }
     auto push_synth = [&](const char *name, uint32_t ver) {
@@ -1022,8 +1040,19 @@ static VkResult filter_extensions(VkExtensionProperties *all, uint32_t total, ui
     };
     if (add_win32) {
         if (had_wayland) push_synth("VK_KHR_win32_surface", 6);
+        uint32_t inst_ver = VK_API_VERSION_1_0;
+        PFN_vkEnumerateInstanceVersion eiv = __atomic_load_n(&tt_real_vkEnumerateInstanceVersion, __ATOMIC_ACQUIRE);
+        if (eiv) eiv(&inst_ver);
+        if ((had_ext_mem_caps || inst_ver >= VK_API_VERSION_1_1) && !has_nv_ext_mem_caps)
+            push_synth("VK_NV_external_memory_capabilities", 1);
     } else {
-        if (had_ext_mem_fd && !has_ext_mem_win32) push_synth("VK_KHR_external_memory_win32", 1);
+        if (had_ext_mem_fd) {
+            if (!has_ext_mem_win32) push_synth("VK_KHR_external_memory_win32", 1);
+            if (!has_khr_keyed_mutex) push_synth("VK_KHR_win32_keyed_mutex", 1);
+            if (!has_nv_keyed_mutex) push_synth("VK_NV_win32_keyed_mutex", 2);
+            if (!has_nv_ext_mem) push_synth("VK_NV_external_memory", 1);
+            if (!has_nv_ext_mem_win32) push_synth("VK_NV_external_memory_win32", 1);
+        }
         if (had_ext_sem_fd && !has_ext_sem_win32) push_synth("VK_KHR_external_semaphore_win32", 1);
         if (had_ext_fence_fd && !has_ext_fence_win32) push_synth("VK_KHR_external_fence_win32", 1);
     }
@@ -1121,6 +1150,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateInstance(const VkInstanceCreate
     for (uint32_t i = 0; i < ci->enabledExtensionCount; i++) {
         const char *e = ci->ppEnabledExtensionNames[i];
         if (!strcmp(e, "VK_KHR_win32_surface")) { exts[n++] = wayland ? "VK_KHR_wayland_surface" : "VK_EXT_headless_surface"; need_surface = true; }
+        else if (!strcmp(e, "VK_NV_external_memory_capabilities")) { /* handled by Titania */ }
         else exts[n++] = e;
     }
     /* windows of other processes get headless surfaces (Titania's own swapchains) */
@@ -1339,6 +1369,48 @@ struct VkFenceGetWin32HandleInfoKHR_ {
     alignas(8) VkFence fence;
     VkExternalFenceHandleTypeFlagBits handleType;
 };
+struct VkWin32KeyedMutexAcquireReleaseInfoKHR_ {
+    VkStructureType sType;
+    const void *pNext;
+    uint32_t acquireCount;
+    const VkDeviceMemory *pAcquireSyncs;
+    const uint64_t *pAcquireKeys;
+    const uint32_t *pAcquireTimeouts;
+    uint32_t releaseCount;
+    const VkDeviceMemory *pReleaseSyncs;
+    const uint64_t *pReleaseKeys;
+};
+struct VkWin32KeyedMutexAcquireReleaseInfoNV_ {
+    VkStructureType sType;
+    const void *pNext;
+    uint32_t acquireCount;
+    const VkDeviceMemory *pAcquireSyncs;
+    const uint64_t *pAcquireKeys;
+    const uint32_t *pAcquireTimeoutMilliseconds;
+    uint32_t releaseCount;
+    const VkDeviceMemory *pReleaseSyncs;
+    const uint64_t *pReleaseKeys;
+};
+struct VkD3D12FenceSubmitInfoKHR_ {
+    VkStructureType sType;
+    const void *pNext;
+    uint32_t waitSemaphoreValuesCount;
+    const uint64_t *pWaitSemaphoreValues;
+    uint32_t signalSemaphoreValuesCount;
+    const uint64_t *pSignalSemaphoreValues;
+};
+struct VkImportMemoryWin32HandleInfoNV_ {
+    VkStructureType sType;
+    const void *pNext;
+    VkExternalMemoryHandleTypeFlagsNV handleType;
+    HANDLE handle;
+};
+struct VkExportMemoryWin32HandleInfoNV_ {
+    VkStructureType sType;
+    const void *pNext;
+    const void *pAttributes;
+    DWORD dwAccess;
+};
 
 static_assert(sizeof(VkImportMemoryWin32HandleInfoKHR_) == (TT_64 ? 40 : 20));
 static_assert(sizeof(VkExportMemoryWin32HandleInfoKHR_) == (TT_64 ? 40 : 20));
@@ -1358,6 +1430,19 @@ static_assert(offsetof(VkImportFenceWin32HandleInfoKHR_, handle) == (TT_64 ? 32 
 static_assert(sizeof(VkExportFenceWin32HandleInfoKHR_) == (TT_64 ? 40 : 20));
 static_assert(sizeof(VkFenceGetWin32HandleInfoKHR_) == (TT_64 ? 32 : 24));
 static_assert(offsetof(VkFenceGetWin32HandleInfoKHR_, fence) == (TT_64 ? 16 : 8));
+static_assert(sizeof(VkWin32KeyedMutexAcquireReleaseInfoKHR_) == (TT_64 ? 72 : 36));
+static_assert(sizeof(VkWin32KeyedMutexAcquireReleaseInfoNV_) == (TT_64 ? 72 : 36));
+static_assert(sizeof(VkD3D12FenceSubmitInfoKHR_) == (TT_64 ? 48 : 24));
+static_assert(sizeof(VkImportMemoryWin32HandleInfoNV_) == (TT_64 ? 32 : 16));
+static_assert(sizeof(VkExportMemoryWin32HandleInfoNV_) == (TT_64 ? 32 : 16));
+
+static constexpr VkExternalMemoryHandleTypeFlagsNV NV_MEM_NT_BITS =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT_NV |
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_IMAGE_BIT_NV;
+static constexpr VkExternalMemoryHandleTypeFlagsNV NV_MEM_KMT_BITS =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT_NV |
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_IMAGE_KMT_BIT_NV;
+static constexpr VkExternalMemoryHandleTypeFlagsNV NV_MEM_ALL_BITS = NV_MEM_NT_BITS | NV_MEM_KMT_BITS;
 
 static constexpr VkExternalMemoryHandleTypeFlags WIN32_MEM_NT_BITS =
     VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT |
@@ -1436,6 +1521,7 @@ struct ext_win32_dev {
     VkDevice dev;
     VkPhysicalDevice pd;
     bool ext_mem_win32;
+    bool ext_nv_mem_win32;
     bool ext_sem_win32;
     bool ext_fence_win32;
     PFN_vkGetMemoryFdKHR get_memory_fd;
@@ -1460,6 +1546,7 @@ struct ext_export_meta {
     DWORD access = 0;
     bool inherit = false;
     UINT kmt_handle = 0;
+    std::shared_ptr<kmt_mutex_obj> keyed_mutex;
 };
 static std::vector<ext_win32_dev> *ext_win32_devs(void)
 {
@@ -1484,9 +1571,9 @@ static std::unordered_map<ext_obj_key, ext_export_meta, ext_obj_key_hash> *ext_f
 static uint32_t ext_mem_count, ext_sem_count, ext_fence_count;
 
 static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::vector<const char *> *exts,
-                                            bool *want_mem, bool *want_sem, bool *want_fence)
+                                            bool *want_mem, bool *want_nv_mem, bool *want_sem, bool *want_fence)
 {
-    *want_mem = *want_sem = *want_fence = false;
+    *want_mem = *want_nv_mem = *want_sem = *want_fence = false;
     exts->clear();
     if (!ci || !ci->enabledExtensionCount || !ci->ppEnabledExtensionNames) return;
     exts->reserve(ci->enabledExtensionCount + 3);
@@ -1500,6 +1587,13 @@ static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::v
         if (!strcmp(e, "VK_KHR_external_memory_win32")) {
             *want_mem = true;
             push_unique("VK_KHR_external_memory_fd");
+        } else if (!strcmp(e, "VK_NV_external_memory_win32")) {
+            *want_nv_mem = true;
+            push_unique("VK_KHR_external_memory_fd");
+        } else if (!strcmp(e, "VK_NV_external_memory")) {
+            push_unique("VK_KHR_external_memory_fd");
+        } else if (!strcmp(e, "VK_KHR_win32_keyed_mutex") || !strcmp(e, "VK_NV_win32_keyed_mutex")) {
+            /* handled by Titania */
         } else if (!strcmp(e, "VK_KHR_external_semaphore_win32")) {
             *want_sem = true;
             push_unique("VK_KHR_external_semaphore_fd");
@@ -1512,18 +1606,19 @@ static void ext_win32_translate_device_exts(const VkDeviceCreateInfo *ci, std::v
     }
 }
 
-static void ext_win32_device_created(VkDevice dev, VkPhysicalDevice pd, bool want_mem, bool want_sem, bool want_fence)
+static void ext_win32_device_created(VkDevice dev, VkPhysicalDevice pd, bool want_mem, bool want_nv_mem, bool want_sem, bool want_fence)
 {
     if (!dev) return;
     ext_win32_dev rec = {};
     rec.dev = dev;
     rec.pd = pd;
     rec.ext_mem_win32 = want_mem;
+    rec.ext_nv_mem_win32 = want_nv_mem;
     rec.ext_sem_win32 = want_sem;
     rec.ext_fence_win32 = want_fence;
     PFN_vkGetDeviceProcAddr real_gdpa = __atomic_load_n(&tt_real_vkGetDeviceProcAddr, __ATOMIC_ACQUIRE);
     if (real_gdpa) {
-        if (want_mem) {
+        if (want_mem || want_nv_mem) {
             rec.get_memory_fd = (PFN_vkGetMemoryFdKHR)real_gdpa(dev, "vkGetMemoryFdKHR");
             rec.get_memory_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)real_gdpa(dev, "vkGetMemoryFdPropertiesKHR");
         }
@@ -1544,6 +1639,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
 {
     if (!dev) return;
     std::vector<UINT> mem_kmts, sem_kmts, fence_kmts;
+    std::vector<std::shared_ptr<kmt_mutex_obj>> drop_kms;
     {
         tt::ScopedLock l(vk_lock);
         auto *dv = ext_win32_devs();
@@ -1554,6 +1650,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         for (auto it = mm->begin(); it != mm->end(); ) {
             if (it->first.dev == dev) {
                 if (it->second.kmt_handle) mem_kmts.push_back(it->second.kmt_handle);
+                if (it->second.keyed_mutex) drop_kms.push_back(std::move(it->second.keyed_mutex));
                 it = mm->erase(it);
             } else ++it;
         }
@@ -1575,6 +1672,7 @@ static void ext_win32_device_destroyed(VkDevice dev)
         }
         __atomic_store_n(&ext_fence_count, (uint32_t)fm->size(), __ATOMIC_RELEASE);
     }
+    drop_kms.clear();
     for (UINT h : mem_kmts) tt_kmt_release_vk_memory_kmt(h);
     for (UINT h : sem_kmts) tt_kmt_release_vk_semaphore_kmt(h);
     for (UINT h : fence_kmts) tt_kmt_release_vk_fence_kmt(h);
@@ -1617,6 +1715,12 @@ static size_t ext_pnext_node_size(VkStructureType t)
     case VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO: return sizeof(VkExportSemaphoreCreateInfo);
     case VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO: return sizeof(VkSemaphoreTypeCreateInfo);
     case VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO: return sizeof(VkExportFenceCreateInfo);
+    case VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO: return sizeof(VkTimelineSemaphoreSubmitInfo);
+    case VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO: return sizeof(VkDeviceGroupSubmitInfo);
+    case VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO: return sizeof(VkProtectedSubmitInfo);
+    case VK_STRUCTURE_TYPE_PERFORMANCE_QUERY_SUBMIT_INFO_KHR: return sizeof(VkPerformanceQuerySubmitInfoKHR);
+    case VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT: return sizeof(VkFrameBoundaryEXT);
+    case VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV: return sizeof(VkLatencySubmissionPresentIdNV);
     default:
 #ifndef __x86_64__
         { int s = vk32_lookup(t); return s >= 0 ? vk32_structs[s].hsize : 0; }
@@ -1819,6 +1923,52 @@ static VKT_WINAPI void tt_vk_special_vkGetPhysicalDeviceExternalFencePropertiesK
     ext_fence_props_impl(__atomic_load_n(&tt_real_vkGetPhysicalDeviceExternalFencePropertiesKHR, __ATOMIC_ACQUIRE), pd, info, props);
 }
 
+static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceExternalImageFormatPropertiesNV(
+    VkPhysicalDevice pd, VkFormat format, VkImageType type, VkImageTiling tiling,
+    VkImageUsageFlags usage, VkImageCreateFlags flags, VkExternalMemoryHandleTypeFlagsNV externalHandleType,
+    VkExternalImageFormatPropertiesNV *props)
+{
+    if (!props) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    memset(props, 0, sizeof *props);
+    if (externalHandleType == 0) {
+        PFN_vkGetPhysicalDeviceImageFormatProperties fn = __atomic_load_n(&tt_real_vkGetPhysicalDeviceImageFormatProperties, __ATOMIC_ACQUIRE);
+        if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+        return fn(pd, format, type, tiling, usage, flags, &props->imageFormatProperties);
+    }
+    if (!ext_single_bit_in((uint32_t)externalHandleType, (uint32_t)NV_MEM_ALL_BITS))
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 fn2 = __atomic_load_n(&tt_real_vkGetPhysicalDeviceImageFormatProperties2, __ATOMIC_ACQUIRE);
+    if (!fn2) fn2 = __atomic_load_n(&tt_real_vkGetPhysicalDeviceImageFormatProperties2KHR, __ATOMIC_ACQUIRE);
+    if (!fn2) return VK_ERROR_EXTENSION_NOT_PRESENT;
+
+    VkPhysicalDeviceExternalImageFormatInfo efi = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO, NULL,
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT
+    };
+    VkPhysicalDeviceImageFormatInfo2 ifi = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &efi,
+        format, type, tiling, usage, flags
+    };
+    VkExternalImageFormatProperties efp = { VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES, NULL, {} };
+    VkImageFormatProperties2 ifp = { VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2, &efp, {} };
+    VkResult r = fn2(pd, &ifi, &ifp);
+    if (r != VK_SUCCESS) return r;
+
+    props->imageFormatProperties = ifp.imageFormatProperties;
+    VkExternalMemoryFeatureFlags f = efp.externalMemoryProperties.externalMemoryFeatures;
+    VkExternalMemoryFeatureFlagsNV nvf = 0;
+    if (f & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) nvf |= VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT_NV;
+    if (f & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) nvf |= VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT_NV;
+    if (f & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT) nvf |= VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT_NV;
+    props->externalMemoryFeatures = nvf;
+    if (efp.externalMemoryProperties.exportFromImportedHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+        props->exportFromImportedHandleTypes = NV_MEM_ALL_BITS;
+    if (efp.externalMemoryProperties.compatibleHandleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT)
+        props->compatibleHandleTypes = NV_MEM_ALL_BITS;
+    return VK_SUCCESS;
+}
+
 static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out)
 {
     (void)a;
@@ -1828,6 +1978,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && idx < 1024; s = s->pNext, idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO &&
             (((const VkExternalMemoryImageCreateInfo *)s)->handleTypes & WIN32_MEM_ALL_BITS))
+            last_mod = idx;
+        else if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO_NV)
             last_mod = idx;
     }
     if (last_mod < 0) return real_fn(dev, ci, NULL, out);
@@ -1846,6 +1998,15 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
             e.pNext = NULL;
             e.handleTypes = mem_types_to_host(e.handleTypes);
             *tail = &e; tail = &e.pNext;
+        } else if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO_NV) {
+            const auto *nv = (const VkExternalMemoryImageCreateInfoNV *)s;
+            VkExternalMemoryImageCreateInfo e = {
+                VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL,
+                (nv->handleTypes & NV_MEM_ALL_BITS) ? (VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : 0u
+            };
+            ext_copies.push_back(e);
+            auto &stored = ext_copies.back();
+            *tail = &stored; tail = &stored.pNext;
         } else {
             ext_append_cloned_pnext(s, bufs, &tail);
         }
@@ -1899,7 +2060,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
         if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) {
             if (((const VkExportMemoryAllocateInfo *)s)->handleTypes & WIN32_MEM_ALL_BITS) last_mod = idx;
         } else if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
-                   s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR) {
+                   s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
+                   s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_NV ||
+                   s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_NV ||
+                   s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV) {
             last_mod = idx;
         }
     }
@@ -1913,8 +2077,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     std::deque<VkExportMemoryAllocateInfo> exp_copies;
     VkImportMemoryFdInfoKHR imp_fd = {};
     int import_fd = -1;
-    bool has_export_win32 = false;
+    bool track_mem = false;
     ext_export_meta meta = {};
+    std::shared_ptr<kmt_mutex_obj> imported_km;
 
     int i = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ai->pNext; s && i <= last_mod; s = s->pNext, i++) {
@@ -1923,12 +2088,30 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             exp_copies.push_back(*(const VkExportMemoryAllocateInfo *)s);
             auto &e = exp_copies.back();
             e.pNext = NULL;
+            if (e.handleTypes & WIN32_MEM_ALL_BITS) track_mem = true;
             e.handleTypes = mem_types_to_host(e.handleTypes);
             *tail = &e; tail = &e.pNext;
+        } else if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_NV) {
+            const auto *nv = (const VkExportMemoryAllocateInfoNV *)s;
+            bool has_nv = (nv->handleTypes & NV_MEM_ALL_BITS) != 0;
+            if (has_nv) track_mem = true;
+            VkExportMemoryAllocateInfo e = {
+                VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL,
+                has_nv ? (VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : 0u
+            };
+            exp_copies.push_back(e);
+            auto &stored = exp_copies.back();
+            *tail = &stored; tail = &stored.pNext;
         } else if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR) {
             const auto *ew = (const VkExportMemoryWin32HandleInfoKHR_ *)s;
-            has_export_win32 = true;
+            track_mem = true;
             ext_copy_win32_name(ew->name, &meta.name);
+            meta.access = ew->dwAccess;
+            meta.inherit = ext_copy_sa_inherit(ew->pAttributes);
+            /* stripped from host pNext chain */
+        } else if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_NV) {
+            const auto *ew = (const VkExportMemoryWin32HandleInfoNV_ *)s;
+            track_mem = true;
             meta.access = ew->dwAccess;
             meta.inherit = ext_copy_sa_inherit(ew->pAttributes);
             /* stripped from host pNext chain */
@@ -1941,8 +2124,23 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
                 if (import_fd >= 0) close(import_fd);
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
-            import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, iw->name, is_nt);
+            import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, iw->name, is_nt, &imported_km);
             if (import_fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            track_mem = true;
+            imp_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, import_fd };
+            *tail = &imp_fd; tail = &imp_fd.pNext;
+        } else if (s->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV) {
+            const auto *iw = (const VkImportMemoryWin32HandleInfoNV_ *)s;
+            uint32_t ht = (uint32_t)iw->handleType;
+            bool is_nt = ext_single_bit_in(ht, NV_MEM_NT_BITS);
+            bool is_kmt = ext_single_bit_in(ht, NV_MEM_KMT_BITS);
+            if ((!is_nt && !is_kmt) || !iw->handle || import_fd >= 0) {
+                if (import_fd >= 0) close(import_fd);
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+            import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, NULL, is_nt, &imported_km);
+            if (import_fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            track_mem = true;
             imp_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, import_fd };
             *tail = &imp_fd; tail = &imp_fd.pNext;
         } else {
@@ -1957,7 +2155,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
         return r;
     }
     /* On VK_SUCCESS, Vulkan takes ownership of import_fd. */
-    if (has_export_win32 && out && *out != VK_NULL_HANDLE) {
+    if (track_mem && out && *out != VK_NULL_HANDLE) {
+        meta.keyed_mutex = imported_km ? std::move(imported_km) : tt_kmt_create_vk_keyed_mutex(0);
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
         (*m)[{ dev, (uint64_t)*out }] = std::move(meta);
@@ -1970,17 +2169,20 @@ static VKT_WINAPI void tt_vk_special_vkFreeMemory(VkDevice dev, VkDeviceMemory m
 {
     (void)a;
     UINT kmt_h = 0;
+    std::shared_ptr<kmt_mutex_obj> drop_km;
     if (mem != VK_NULL_HANDLE && __builtin_expect(__atomic_load_n(&ext_mem_count, __ATOMIC_ACQUIRE) != 0, 0)) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
         auto it = m->find({ dev, (uint64_t)mem });
         if (it != m->end()) {
             kmt_h = it->second.kmt_handle;
+            drop_km = std::move(it->second.keyed_mutex);
             m->erase(it);
             __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
     }
     __atomic_load_n(&tt_real_vkFreeMemory, __ATOMIC_ACQUIRE)(dev, mem, NULL);
+    drop_km.reset();
     if (kmt_h) tt_kmt_release_vk_memory_kmt(kmt_h);
 }
 
@@ -2130,24 +2332,16 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
     if (kmt_h) tt_kmt_release_vk_fence_kmt(kmt_h);
 }
 
-static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMemoryGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
+static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_dev &d, VkDeviceMemory memory, bool is_nt, HANDLE *pHandle)
 {
-    if (!dev || !info || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-    uint32_t ht = (uint32_t)info->handleType;
-    bool is_nt = ext_single_bit_in(ht, WIN32_MEM_NT_BITS);
-    bool is_kmt = ext_single_bit_in(ht, WIN32_MEM_KMT_BITS);
-    if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
-
-    ext_win32_dev d = {};
-    if (!ext_win32_dev_lookup(dev, &d) || !d.ext_mem_win32 || !d.get_memory_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
-
     std::u16string name;
     DWORD access = 0;
     bool inherit = false;
+    std::shared_ptr<kmt_mutex_obj> km;
     {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
-        auto it = m->find({ dev, (uint64_t)info->memory });
+        auto it = m->find({ dev, (uint64_t)memory });
         if (it != m->end()) {
             if (!is_nt && it->second.kmt_handle) {
                 *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
@@ -2156,24 +2350,33 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMe
             name = it->second.name;
             access = it->second.access;
             inherit = it->second.inherit;
+            if (!it->second.keyed_mutex) it->second.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
+            km = it->second.keyed_mutex;
+        } else {
+            km = tt_kmt_create_vk_keyed_mutex(0);
+            ext_export_meta meta = {};
+            meta.keyed_mutex = km;
+            (*m)[{ dev, (uint64_t)memory }] = std::move(meta);
+            __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
         }
     }
 
-    VkMemoryGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, info->memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
+    VkMemoryGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
     int fd = -1;
     VkResult r = d.get_memory_fd(dev, &fi, &fd);
     if (r != VK_SUCCESS) return r;
 
     UINT kmt_h = 0;
     HANDLE h = NULL;
-    if (!tt_kmt_export_vk_memory(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, &h, &kmt_h))
+    if (!tt_kmt_export_vk_memory(fd, is_nt, name.empty() ? NULL : (const WCHAR *)name.c_str(), access, inherit, km, &h, &kmt_h))
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     if (!is_nt && kmt_h) {
         UINT drop_dup = 0;
         {
             tt::ScopedLock l(vk_lock);
             auto *m = ext_mem_exports();
-            auto &entry = (*m)[{ dev, (uint64_t)info->memory }];
+            auto &entry = (*m)[{ dev, (uint64_t)memory }];
+            if (!entry.keyed_mutex) entry.keyed_mutex = km;
             if (entry.kmt_handle) {
                 drop_dup = kmt_h;
                 h = (HANDLE)(uintptr_t)entry.kmt_handle;
@@ -2186,6 +2389,33 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMe
     }
     *pHandle = h;
     return VK_SUCCESS;
+}
+
+static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMemoryGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
+{
+    if (!dev || !info || !info->memory || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    uint32_t ht = (uint32_t)info->handleType;
+    bool is_nt = ext_single_bit_in(ht, WIN32_MEM_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, WIN32_MEM_KMT_BITS);
+    if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+    ext_win32_dev d = {};
+    if (!ext_win32_dev_lookup(dev, &d) || !d.ext_mem_win32 || !d.get_memory_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return ext_get_memory_win32_handle_impl(dev, d, info->memory, is_nt, pHandle);
+}
+
+static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleNV(VkDevice dev, VkDeviceMemory memory,
+                                                       VkExternalMemoryHandleTypeFlagsNV handleType, HANDLE *pHandle)
+{
+    if (!dev || !memory || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    uint32_t ht = (uint32_t)handleType;
+    bool is_nt = ext_single_bit_in(ht, NV_MEM_NT_BITS);
+    bool is_kmt = ext_single_bit_in(ht, NV_MEM_KMT_BITS);
+    if (!is_nt && !is_kmt) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+    ext_win32_dev d = {};
+    if (!ext_win32_dev_lookup(dev, &d) || !d.ext_nv_mem_win32 || !d.get_memory_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    return ext_get_memory_win32_handle_impl(dev, d, memory, is_nt, pHandle);
 }
 
 static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, VkExternalMemoryHandleTypeFlagBits handleType,
@@ -2227,7 +2457,7 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, 
 
 static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const VkSemaphoreGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
 {
-    if (!dev || !info || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    if (!dev || !info || !info->semaphore || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     uint32_t ht = (uint32_t)info->handleType;
     bool is_nt = ext_single_bit_in(ht, WIN32_SEM_NT_BITS);
     bool is_kmt = ext_single_bit_in(ht, WIN32_SEM_KMT_BITS);
@@ -2306,7 +2536,7 @@ static VKT_WINAPI VkResult tt_vkImportSemaphoreWin32HandleKHR(VkDevice dev, cons
 
 static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFenceGetWin32HandleInfoKHR_ *info, HANDLE *pHandle)
 {
-    if (!dev || !info || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    if (!dev || !info || !info->fence || !pHandle) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     uint32_t ht = (uint32_t)info->handleType;
     bool is_nt = ext_single_bit_in(ht, WIN32_FENCE_NT_BITS);
     bool is_kmt = ext_single_bit_in(ht, WIN32_FENCE_KMT_BITS);
@@ -2383,14 +2613,342 @@ static VKT_WINAPI VkResult tt_vkImportFenceWin32HandleKHR(VkDevice dev, const Vk
     return r;
 }
 
+static inline bool submit_pnext_needs_xlate(const void *pNext, bool check_d3d12)
+{
+    int cnt = 0;
+    for (const VkBaseInStructure *s = (const VkBaseInStructure *)pNext; s && cnt < 1024; s = s->pNext, cnt++) {
+        if (s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
+            s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV ||
+            (check_d3d12 && s->sType == VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR))
+            return true;
+    }
+    return false;
+}
+
+struct submit_km_acq {
+    std::shared_ptr<kmt_mutex_obj> km;
+    uint64_t key;
+    uint32_t timeout_ms;
+};
+struct submit_km_rel {
+    std::shared_ptr<kmt_mutex_obj> km;
+    uint64_t key;
+};
+
+static VkDevice vk_dev_for_queue_locked(VkQueue q, bool *ambiguous_out)
+{
+    if (ambiguous_out) *ambiguous_out = false;
+    if (!q) return VK_NULL_HANDLE;
+    void *key = *(void **)q;
+    VkDevice found = VK_NULL_HANDLE;
+    for (const auto &ld : *live_devs()) {
+        if (ld.key == key) {
+            if (found != VK_NULL_HANDLE) {
+                if (ambiguous_out) *ambiguous_out = true;
+                return found;
+            }
+            found = ld.dev;
+        }
+    }
+    return found;
+}
+
+static std::shared_ptr<kmt_mutex_obj> ext_lookup_km_locked(VkDevice dev, void *qkey, bool ambiguous, VkDeviceMemory mem)
+{
+    auto *m = ext_mem_exports();
+    if (dev != VK_NULL_HANDLE) {
+        auto it = m->find({ dev, (uint64_t)mem });
+        if (it != m->end()) return it->second.keyed_mutex;
+        if (!ambiguous) return nullptr;
+    }
+    for (const auto &kv : *m) {
+        if (kv.first.handle == (uint64_t)mem && kv.first.dev && *(void **)kv.first.dev == qkey)
+            return kv.second.keyed_mutex;
+    }
+    return nullptr;
+}
+
+static VkResult submit_collect_km_locked(const VkWin32KeyedMutexAcquireReleaseInfoKHR_ *km,
+                                         std::vector<submit_km_acq> &acqs, std::vector<submit_km_rel> &rels,
+                                         VkDevice dev, void *qkey, bool ambiguous)
+{
+    if (km->acquireCount) {
+        if (!km->pAcquireSyncs || !km->pAcquireKeys || !km->pAcquireTimeouts)
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        for (uint32_t j = 0; j < km->acquireCount; j++) {
+            auto obj = ext_lookup_km_locked(dev, qkey, ambiguous, km->pAcquireSyncs[j]);
+            if (!obj) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            acqs.push_back({ std::move(obj), km->pAcquireKeys[j], km->pAcquireTimeouts[j] });
+        }
+    }
+    if (km->releaseCount) {
+        if (!km->pReleaseSyncs || !km->pReleaseKeys)
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        for (uint32_t j = 0; j < km->releaseCount; j++) {
+            auto obj = ext_lookup_km_locked(dev, qkey, ambiguous, km->pReleaseSyncs[j]);
+            if (!obj) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            rels.push_back({ std::move(obj), km->pReleaseKeys[j] });
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VkResult submit_acquire_kms(const std::vector<submit_km_acq> &acqs)
+{
+    for (size_t j = 0; j < acqs.size(); j++) {
+        int rc = tt_kmt_vk_keyed_mutex_acquire(acqs[j].km, acqs[j].key, acqs[j].timeout_ms);
+        if (rc != 0) {
+            for (size_t k = j; k > 0; k--)
+                tt_kmt_vk_keyed_mutex_release(acqs[k - 1].km, acqs[k - 1].key);
+            return rc == 1 ? VK_TIMEOUT : VK_ERROR_DEVICE_LOST;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static void submit_rollback_kms(const std::vector<submit_km_acq> &acqs)
+{
+    for (size_t k = acqs.size(); k > 0; k--)
+        tt_kmt_vk_keyed_mutex_release(acqs[k - 1].km, acqs[k - 1].key);
+}
+
+static void submit_release_kms(const std::vector<submit_km_rel> &rels)
+{
+    for (const auto &r : rels)
+        tt_kmt_vk_keyed_mutex_release(r.km, r.key);
+}
+
+static void vk_wait_queue_for_km_release(VkQueue q, VkDevice dev, VkFence submitted_tmp_fence, bool is_submit2,
+                                         PFN_vkQueueSubmit real1, PFN_vkQueueSubmit2 real2)
+{
+    PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
+    PFN_vkWaitForFences wf = __atomic_load_n(&tt_real_vkWaitForFences, __ATOMIC_ACQUIRE);
+    PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
+    if (submitted_tmp_fence != VK_NULL_HANDLE && dev != VK_NULL_HANDLE && wf && df) {
+        wf(dev, 1, &submitted_tmp_fence, VK_TRUE, UINT64_MAX);
+        df(dev, submitted_tmp_fence, NULL);
+        return;
+    }
+    if (dev != VK_NULL_HANDLE && cf && wf && df) {
+        VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
+        VkFence f = VK_NULL_HANDLE;
+        if (cf(dev, &fci, NULL, &f) == VK_SUCCESS && f != VK_NULL_HANDLE) {
+            VkResult er = is_submit2 ? (real2 ? real2(q, 0, NULL, f) : VK_ERROR_EXTENSION_NOT_PRESENT)
+                                     : (real1 ? real1(q, 0, NULL, f) : VK_ERROR_EXTENSION_NOT_PRESENT);
+            if (er == VK_SUCCESS) {
+                wf(dev, 1, &f, VK_TRUE, UINT64_MAX);
+                df(dev, f, NULL);
+                return;
+            }
+            df(dev, f, NULL);
+        }
+    }
+    PFN_vkQueueWaitIdle qwi = __atomic_load_n(&tt_real_vkQueueWaitIdle, __ATOMIC_ACQUIRE);
+    if (qwi) qwi(q);
+}
+
+static __attribute__((noinline)) VkResult vk_queue_submit_win32_slow(
+    PFN_vkQueueSubmit real_fn, VkQueue q, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
+{
+    std::vector<VkSubmitInfo> subs(pSubmits, pSubmits + submitCount);
+    std::deque<std::vector<char>> bufs;
+    std::deque<VkTimelineSemaphoreSubmitInfo> tl_infos;
+    std::vector<std::vector<submit_km_acq>> per_acqs(submitCount);
+    std::vector<std::vector<submit_km_rel>> per_rels(submitCount);
+    bool any_km = false;
+    VkDevice dev = VK_NULL_HANDLE;
+    bool ambiguous = false;
+    void *qkey = q ? *(void **)q : NULL;
+
+    {
+        tt::ScopedLock l(vk_lock);
+        dev = vk_dev_for_queue_locked(q, &ambiguous);
+        for (uint32_t i = 0; i < submitCount; i++) {
+            int last_mod = -1, idx = 0;
+            for (const VkBaseInStructure *s = (const VkBaseInStructure *)pSubmits[i].pNext; s && idx < 1024; s = s->pNext, idx++) {
+                if (s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
+                    s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV ||
+                    s->sType == VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR)
+                    last_mod = idx;
+            }
+            if (last_mod < 0) continue;
+            subs[i].pNext = NULL;
+            const void **tail = &subs[i].pNext;
+            const void *after_last = NULL;
+            int k = 0;
+            for (const VkBaseInStructure *s = (const VkBaseInStructure *)pSubmits[i].pNext; s && k <= last_mod; s = s->pNext, k++) {
+                if (k == last_mod) after_last = s->pNext;
+                if (s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
+                    s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV) {
+                    const auto *km = (const VkWin32KeyedMutexAcquireReleaseInfoKHR_ *)s;
+                    VkResult cr = submit_collect_km_locked(km, per_acqs[i], per_rels[i], dev, qkey, ambiguous);
+                    if (cr != VK_SUCCESS) return cr;
+                    if (!per_acqs[i].empty() || !per_rels[i].empty()) any_km = true;
+                } else if (s->sType == VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR) {
+                    const auto *d12 = (const VkD3D12FenceSubmitInfoKHR_ *)s;
+                    VkTimelineSemaphoreSubmitInfo tl = {
+                        VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, NULL,
+                        d12->waitSemaphoreValuesCount, d12->pWaitSemaphoreValues,
+                        d12->signalSemaphoreValuesCount, d12->pSignalSemaphoreValues
+                    };
+                    tl_infos.push_back(tl);
+                    auto &stored = tl_infos.back();
+                    *tail = &stored; tail = &stored.pNext;
+                } else {
+                    ext_append_cloned_pnext(s, bufs, &tail);
+                }
+            }
+            *tail = after_last;
+        }
+    }
+
+    if (!any_km)
+        return real_fn(q, submitCount, subs.data(), fence);
+
+    PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
+    PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < submitCount; i++) {
+        VkResult ar = submit_acquire_kms(per_acqs[i]);
+        if (ar != VK_SUCCESS) return ar;
+        bool is_last = (i == submitCount - 1);
+        VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
+        VkFence tmp_fence = VK_NULL_HANDLE;
+        bool need_rel = !per_rels[i].empty();
+        if (need_rel && sub_fence == VK_NULL_HANDLE && dev != VK_NULL_HANDLE && cf) {
+            VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
+            if (cf(dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
+        }
+        VkResult sr = real_fn(q, 1, &subs[i], tmp_fence != VK_NULL_HANDLE ? tmp_fence : sub_fence);
+        if (sr != VK_SUCCESS) {
+            if (tmp_fence != VK_NULL_HANDLE && dev != VK_NULL_HANDLE && df) df(dev, tmp_fence, NULL);
+            submit_rollback_kms(per_acqs[i]);
+            return sr;
+        }
+        if (need_rel) {
+            vk_wait_queue_for_km_release(q, dev, tmp_fence, false, real_fn, NULL);
+            submit_release_kms(per_rels[i]);
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static __attribute__((noinline)) VkResult vk_queue_submit2_win32_slow(
+    PFN_vkQueueSubmit2 real_fn, VkQueue q, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+    std::vector<VkSubmitInfo2> subs(pSubmits, pSubmits + submitCount);
+    std::deque<std::vector<char>> bufs;
+    std::vector<std::vector<submit_km_acq>> per_acqs(submitCount);
+    std::vector<std::vector<submit_km_rel>> per_rels(submitCount);
+    bool any_km = false;
+    VkDevice dev = VK_NULL_HANDLE;
+    bool ambiguous = false;
+    void *qkey = q ? *(void **)q : NULL;
+
+    {
+        tt::ScopedLock l(vk_lock);
+        dev = vk_dev_for_queue_locked(q, &ambiguous);
+        for (uint32_t i = 0; i < submitCount; i++) {
+            int last_mod = -1, idx = 0;
+            for (const VkBaseInStructure *s = (const VkBaseInStructure *)pSubmits[i].pNext; s && idx < 1024; s = s->pNext, idx++) {
+                if (s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
+                    s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV)
+                    last_mod = idx;
+            }
+            if (last_mod < 0) continue;
+            subs[i].pNext = NULL;
+            const void **tail = &subs[i].pNext;
+            const void *after_last = NULL;
+            int k = 0;
+            for (const VkBaseInStructure *s = (const VkBaseInStructure *)pSubmits[i].pNext; s && k <= last_mod; s = s->pNext, k++) {
+                if (k == last_mod) after_last = s->pNext;
+                if (s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
+                    s->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV) {
+                    const auto *km = (const VkWin32KeyedMutexAcquireReleaseInfoKHR_ *)s;
+                    VkResult cr = submit_collect_km_locked(km, per_acqs[i], per_rels[i], dev, qkey, ambiguous);
+                    if (cr != VK_SUCCESS) return cr;
+                    if (!per_acqs[i].empty() || !per_rels[i].empty()) any_km = true;
+                } else {
+                    ext_append_cloned_pnext(s, bufs, &tail);
+                }
+            }
+            *tail = after_last;
+        }
+    }
+
+    if (!any_km)
+        return real_fn(q, submitCount, subs.data(), fence);
+
+    PFN_vkCreateFence cf = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
+    PFN_vkDestroyFence df = __atomic_load_n(&tt_real_vkDestroyFence, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < submitCount; i++) {
+        VkResult ar = submit_acquire_kms(per_acqs[i]);
+        if (ar != VK_SUCCESS) return ar;
+        bool is_last = (i == submitCount - 1);
+        VkFence sub_fence = is_last ? fence : VK_NULL_HANDLE;
+        VkFence tmp_fence = VK_NULL_HANDLE;
+        bool need_rel = !per_rels[i].empty();
+        if (need_rel && sub_fence == VK_NULL_HANDLE && dev != VK_NULL_HANDLE && cf) {
+            VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
+            if (cf(dev, &fci, NULL, &tmp_fence) != VK_SUCCESS) tmp_fence = VK_NULL_HANDLE;
+        }
+        VkResult sr = real_fn(q, 1, &subs[i], tmp_fence != VK_NULL_HANDLE ? tmp_fence : sub_fence);
+        if (sr != VK_SUCCESS) {
+            if (tmp_fence != VK_NULL_HANDLE && dev != VK_NULL_HANDLE && df) df(dev, tmp_fence, NULL);
+            submit_rollback_kms(per_acqs[i]);
+            return sr;
+        }
+        if (need_rel) {
+            vk_wait_queue_for_km_release(q, dev, tmp_fence, true, NULL, real_fn);
+            submit_release_kms(per_rels[i]);
+        }
+    }
+    return VK_SUCCESS;
+}
+
+static VKT_WINAPI VkResult tt_vk_special_vkQueueSubmit(VkQueue q, uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
+{
+    PFN_vkQueueSubmit real_fn = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(pSubmits != NULL, 1)) {
+        for (uint32_t i = 0; i < submitCount; i++) {
+            if (__builtin_expect(pSubmits[i].pNext != NULL, 0) && submit_pnext_needs_xlate(pSubmits[i].pNext, true))
+                return vk_queue_submit_win32_slow(real_fn, q, submitCount, pSubmits, fence);
+        }
+    }
+    return real_fn(q, submitCount, pSubmits, fence);
+}
+
+static VKT_WINAPI VkResult tt_vk_special_vkQueueSubmit2(VkQueue q, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+    PFN_vkQueueSubmit2 real_fn = __atomic_load_n(&tt_real_vkQueueSubmit2, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(pSubmits != NULL, 1)) {
+        for (uint32_t i = 0; i < submitCount; i++) {
+            if (__builtin_expect(pSubmits[i].pNext != NULL, 0) && submit_pnext_needs_xlate(pSubmits[i].pNext, false))
+                return vk_queue_submit2_win32_slow(real_fn, q, submitCount, pSubmits, fence);
+        }
+    }
+    return real_fn(q, submitCount, pSubmits, fence);
+}
+
+static VKT_WINAPI VkResult tt_vk_special_vkQueueSubmit2KHR(VkQueue q, uint32_t submitCount, const VkSubmitInfo2 *pSubmits, VkFence fence)
+{
+    PFN_vkQueueSubmit2KHR real_fn = __atomic_load_n(&tt_real_vkQueueSubmit2KHR, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(pSubmits != NULL, 1)) {
+        for (uint32_t i = 0; i < submitCount; i++) {
+            if (__builtin_expect(pSubmits[i].pNext != NULL, 0) && submit_pnext_needs_xlate(pSubmits[i].pNext, false))
+                return vk_queue_submit2_win32_slow(real_fn, q, submitCount, pSubmits, fence);
+        }
+    }
+    return real_fn(q, submitCount, pSubmits, fence);
+}
+
 static void remote_device_extensions(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, std::vector<const char *> *exts);
 static void remote_device_created(VkDevice dev, VkPhysicalDevice pd, const std::vector<const char *> &exts);
 static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out)
 {
     (void)a;
-    bool want_mem = false, want_sem = false, want_fence = false;
+    bool want_mem = false, want_nv_mem = false, want_sem = false, want_fence = false;
     std::vector<const char *> base_exts;
-    ext_win32_translate_device_exts(ci, &base_exts, &want_mem, &want_sem, &want_fence);
+    ext_win32_translate_device_exts(ci, &base_exts, &want_mem, &want_nv_mem, &want_sem, &want_fence);
     /* every device can present into another process's window (Chromium's GPU process does) */
     std::vector<const char *> exts = base_exts;
     remote_device_extensions(pd, ci, &exts);
@@ -2406,7 +2964,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateDevice(VkPhysicalDevice pd, con
     }
     if (r == VK_SUCCESS) {
         remote_device_created(*out, pd, exts);
-        ext_win32_device_created(*out, pd, want_mem, want_sem, want_fence);
+        ext_win32_device_created(*out, pd, want_mem, want_nv_mem, want_sem, want_fence);
         dev_dispatch_register(*out);
     }
     if (__builtin_expect(tt_debug, 0)) vk_log_exts("vkCreateDevice", r, NULL, ci->ppEnabledExtensionNames, ci->enabledExtensionCount);
@@ -4333,6 +4891,7 @@ static PFN_vkVoidFunction win32_dev_func(const char *name, int *ext_kind_out)
     if (!strcmp(name, "vkGetSemaphoreWin32HandleKHR")) { if (ext_kind_out) *ext_kind_out = 2; return (PFN_vkVoidFunction)(void *)tt_vkGetSemaphoreWin32HandleKHR; }
     if (!strcmp(name, "vkImportFenceWin32HandleKHR")) { if (ext_kind_out) *ext_kind_out = 3; return (PFN_vkVoidFunction)(void *)tt_vkImportFenceWin32HandleKHR; }
     if (!strcmp(name, "vkGetFenceWin32HandleKHR")) { if (ext_kind_out) *ext_kind_out = 3; return (PFN_vkVoidFunction)(void *)tt_vkGetFenceWin32HandleKHR; }
+    if (!strcmp(name, "vkGetMemoryWin32HandleNV")) { if (ext_kind_out) *ext_kind_out = 4; return (PFN_vkVoidFunction)(void *)tt_vkGetMemoryWin32HandleNV; }
     return NULL;
 }
 
@@ -4346,6 +4905,14 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetInstanceProcAddr(VkInsta
         if (!inst) return NULL;
         tt::ScopedLock l(vk_lock);
         for (const auto &e : *live_instances()) if (e.inst == inst) return w;
+        return NULL;
+    }
+    if (!strcmp(name, "vkGetPhysicalDeviceExternalImageFormatPropertiesNV")) {
+        if (!inst) return NULL;
+        const tt_vk_func *f = find_func(name);
+        if (!f) return NULL;
+        tt::ScopedLock l(vk_lock);
+        for (const auto &e : *live_instances()) if (e.inst == inst) return (PFN_vkVoidFunction)f->thunk;
         return NULL;
     }
     if (hidden_func(name)) return NULL;
@@ -4379,6 +4946,7 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
         if (ext_kind == 1) return (d.ext_mem_win32 && d.get_memory_fd) ? w : NULL;
         if (ext_kind == 2) return (d.ext_sem_win32 && d.get_semaphore_fd && d.import_semaphore_fd) ? w : NULL;
         if (ext_kind == 3) return (d.ext_fence_win32 && d.get_fence_fd && d.import_fence_fd) ? w : NULL;
+        if (ext_kind == 4) return (d.ext_nv_mem_win32 && d.get_memory_fd) ? w : NULL;
         return NULL;
     }
     if (hidden_func(name)) return NULL;
@@ -4462,6 +5030,7 @@ __attribute__((constructor)) static void vk_register(void)
     vk_exports[n++] = (tt_export){ "vkGetSemaphoreWin32HandleKHR", (void *)tt_vkGetSemaphoreWin32HandleKHR };
     vk_exports[n++] = (tt_export){ "vkImportFenceWin32HandleKHR", (void *)tt_vkImportFenceWin32HandleKHR };
     vk_exports[n++] = (tt_export){ "vkGetFenceWin32HandleKHR", (void *)tt_vkGetFenceWin32HandleKHR };
+    vk_exports[n++] = (tt_export){ "vkGetMemoryWin32HandleNV", (void *)tt_vkGetMemoryWin32HandleNV };
     vk_table.count = n;
     tt_register_exports(&vk_table);
 }

@@ -8,6 +8,7 @@
  */
 #pragma once
 #include "titania.h"
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -64,11 +65,25 @@ std::string tt_devenum_iface_path(const std::string &instance_id);
 int tt_devenum_driver_index(const std::string &instance_id);
 void tt_devenum_kick(void);
 
-/* d3dkmt.cpp <-> vulkan.cpp: shared NT / KMT handle bridge for VK_KHR_external_*_win32.
+/* d3dkmt.cpp <-> spawn.cpp: cross-process NT handle bundle export/import for TT_OBJ_CUSTOM (TT_KMT_NT_KIND). */
+inline constexpr int TT_KMT_NT_KIND = 0x4B4D5453; /* "KMTS" */
+bool tt_kmt_nt_bundle_export(tt_object *o, int *fd_out, uint32_t *flags_out);
+tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags);
+
+/* d3dkmt.cpp <-> vulkan.cpp: shared NT / KMT handle & keyed-mutex bridge for
+ * VK_KHR_external_*_win32, VK_NV_external_memory_win32, and VK_{KHR,NV}_win32_keyed_mutex.
  * tt_kmt_export_vk_* unconditionally takes ownership of fd (closing it on failure) and expects
  * an already-validated host UTF-16 name (or NULL). tt_kmt_dup_vk_*_fd probes guest name pointers. */
-bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt);
-int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle);
+struct kmt_mutex_obj;
+std::shared_ptr<kmt_mutex_obj> tt_kmt_create_vk_keyed_mutex(uint64_t initial_key = 0);
+/* Returns 0 on acquire success, 1 on timeout, -1 on abandoned/error. */
+int tt_kmt_vk_keyed_mutex_acquire(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key, uint32_t timeout_ms);
+void tt_kmt_vk_keyed_mutex_release(const std::shared_ptr<kmt_mutex_obj> &km, uint64_t key);
+
+bool tt_kmt_export_vk_memory(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit,
+                             const std::shared_ptr<kmt_mutex_obj> &km, HANDLE *out_handle, UINT *out_global_kmt);
+int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
+                            std::shared_ptr<kmt_mutex_obj> *out_km = nullptr);
 void tt_kmt_release_vk_memory_kmt(UINT global_kmt);
 
 bool tt_kmt_export_vk_semaphore(int fd, bool nt_handle, const WCHAR *name, DWORD access, bool inherit, HANDLE *out_handle, UINT *out_global_kmt);

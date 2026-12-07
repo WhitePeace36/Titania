@@ -17,6 +17,7 @@
  * Named jobs are found within the process (not across processes).
  */
 #include "titania.h"
+#include "display.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -241,6 +242,21 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
             *fd_out = dfd;
             return true;
         }
+        if (o->u.custom.kind == TT_KMT_NT_KIND) {
+            int bfd = -1;
+            uint32_t bflags = 0;
+            if (!tt_kmt_nt_bundle_export(o.get(), &bfd, &bflags)) {
+                if (bfd == -2) *fd_out = -2;
+                return false;
+            }
+            int dfd = export_dup(bfd);
+            close(bfd);
+            if (dfd < 0) { *fd_out = -2; return false; }
+            e->flags = (uint32_t)TT_KMT_NT_KIND;
+            e->a = (uint64_t)bflags;
+            *fd_out = dfd;
+            return true;
+        }
         return false;
     default: return false;
     }
@@ -347,6 +363,9 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         if (e->flags == (uint32_t)'K') {
             extern tt_object *tt_token_import_fd(int fd, uint32_t size);
             o = tt_token_import_fd(fd, (uint32_t)e->a);
+            fd = -1;
+        } else if (e->flags == (uint32_t)TT_KMT_NT_KIND) {
+            o = tt_kmt_nt_bundle_import(fd, (uint32_t)e->a);
             fd = -1;
         }
         break;

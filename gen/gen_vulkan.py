@@ -31,13 +31,15 @@ SPECIAL = {
     "vkReleaseSwapchainImagesKHR", "vkReleaseSwapchainImagesEXT",
     "vkSetSwapchainPresentTimingQueueSizeEXT", "vkGetSwapchainTimingPropertiesEXT",
     "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
-    # VK_KHR_external_{memory,semaphore,fence}_win32 handle-type and pNext translation
+    # VK_KHR_external_{memory,semaphore,fence}_win32, VK_{KHR,NV}_win32_keyed_mutex, VK_NV_external_memory_win32
     "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties2KHR",
     "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
     "vkGetPhysicalDeviceExternalSemaphoreProperties", "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
     "vkGetPhysicalDeviceExternalFenceProperties", "vkGetPhysicalDeviceExternalFencePropertiesKHR",
+    "vkGetPhysicalDeviceExternalImageFormatPropertiesNV",
     "vkCreateImage", "vkCreateBuffer", "vkAllocateMemory", "vkFreeMemory",
     "vkCreateSemaphore", "vkDestroySemaphore", "vkCreateFence", "vkDestroyFence",
+    "vkQueueSubmit", "vkQueueSubmit2", "vkQueueSubmit2KHR",
 }
 GLOBAL = {"vkCreateInstance", "vkEnumerateInstanceExtensionProperties",
           "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion", "vkGetInstanceProcAddr"}

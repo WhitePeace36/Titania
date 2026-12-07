@@ -81,15 +81,27 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h);
 static void *vk32_chain_in(vk32_arena *a, const void *w)
 {
     for (const vk32_base *n = (const vk32_base *)w; n; n = (const vk32_base *)n->pNext) {
+        size_t win32_sz = 0;
         if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
             n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
             n->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR ||
-            n->sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_WIN32_HANDLE_INFO_KHR) {
-            /* All four Win32 external-handle pNext structs have five 32-bit fields (20 bytes)
-             * with identical layout on Windows i386 and Linux i386; preserve them for tt_vk_special_*. */
-            char *h = (char *)vk32_alloc(a, 20);
+            n->sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_WIN32_HANDLE_INFO_KHR)
+            win32_sz = 20;
+        else if (n->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR ||
+                 n->sType == VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_NV)
+            win32_sz = 36;
+        else if (n->sType == VK_STRUCTURE_TYPE_D3D12_FENCE_SUBMIT_INFO_KHR)
+            win32_sz = 24;
+        else if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_NV ||
+                 n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_NV)
+            win32_sz = 16;
+        if (win32_sz) {
+            /* All Win32-only pNext structs above contain only 32-bit fields (sType, pointers,
+             * uint32_t) with identical layout on Windows i386 and Linux i386; preserve them
+             * for tt_vk_special_*. */
+            char *h = (char *)vk32_alloc(a, win32_sz);
             if (!h) return NULL;
-            memcpy(h, n, 20);
+            memcpy(h, n, win32_sz);
             *(void **)(h + 4) = vk32_chain_in(a, n->pNext);
             return h;
         }
