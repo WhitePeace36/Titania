@@ -1868,5 +1868,4 @@ static WINAPI HRESULT tt_scrrun_DllCanUnloadNow()
 
 TT_EXPORTS("scrrun", scrrun,
     TT_X(DoOpenPipeStream),
-    { "DllCanUnloadNow", (void *)tt_scrrun_DllCanUnloadNow },
-    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
+    { "DllCanUnloadNow", (void *)tt_scrrun_DllCanUnloadNow })

@@ -1801,6 +1801,7 @@ run "hardening_safe_cstrnlen_part2_485 (unterminated tt_safe_strnlen/wcsnlen gua
 run "p1_4_video_dshow_483 (44 DirectShow/WMP/devenum COM classes + ksproxy.ax/strmdll/msdmo/msvfw32/quartz/avicap32/dxva2 exports)" "P1_4_VIDEO_DSHOW_483 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p1_4_video_dshow_483.exe
 run "p2_1_launcher_ui_classes_484 (52 COM + 6 WinRT P2-1 launcher UI classes, 6 isolated DLLs)" "P2_1_LAUNCHER_UI_CLASSES_484 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_1_launcher_ui_classes_484.exe
 run "p2_2_web_mshtml_487 (all 45 unique mshtml/urlmon/iertutil/ieframe COM classes: HTMLDocument, HTMLPopup, PersistentZoneIdentifier, Http/Https/Ftp/About/Res/JS/Mailto protocols, CUri, HTMLLoadOptions, IImgCtx, 7 PropertyPages)" "P2_2_WEB_MSHTML_487 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_2_web_mshtml_487.exe
+run "p2_2_web_xml_script_486 (59 P2-2 web/XML/scripting COM classes across 11 DLLs: scrrun, wshom, vbscript, jscript, msscript, msxml3/6, itss, hhctrl, scrobj, infosoft)" "P2_2_WEB_XML_SCRIPT_486 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p2_2_web_xml_script_486.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

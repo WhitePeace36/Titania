@@ -105,6 +105,8 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "hlink", "hlink" }, { "iertutil", "iertutil" }, { "ieframe", "ieframe" },
     { "mshtml", "mshtml" }, { "npmshtml", "npmshtml" }, { "scrrun", "scrrun" }, { "bcp47langs", "bcp47langs" },
     { "jsproxy", "jsproxy" }, { "hhctrl.ocx", "hhctrl.ocx" },
+    { "wshom.ocx", "wshom.ocx" }, { "vbscript", "vbscript" }, { "jscript", "jscript" },
+    { "msscript.ocx", "msscript.ocx" }, { "itss", "itss" }, { "scrobj", "scrobj" }, { "infosoft", "infosoft" },
     { "wlanapi", "wlanapi" }, { "windows.networking", "windows.networking" },
     { "windows.networking.connectivity", "windows.networking.connectivity" }, { "windows.networking.hostname", "windows.networking.hostname" },
     { "netprofm", "netprofm" },
