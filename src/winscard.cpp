@@ -150,12 +150,12 @@ static bool read_multi_ansi(LPCSTR ms, std::vector<std::string> &out)
     const char *p = ms;
     for (int count = 0; count < 1024; count++) {
         size_t len = 0;
-        if (!tt_safe_strnlen(p, 1, 4096, &len)) return false;
-        if (len == 0) break;
+        if (!tt_safe_cstrnlen(p, 4096, &len)) return false;
+        if (len == 0) return true;
         out.emplace_back(p, len);
         p += len + 1;
     }
-    return true;
+    return false;
 }
 
 static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
@@ -165,8 +165,8 @@ static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
     const WCHAR *p = ms;
     for (int count = 0; count < 1024; count++) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(p, 4096, &len)) return false;
-        if (len == 0) break;
+        if (!tt_safe_cwcsnlen(p, 4096, &len)) return false;
+        if (len == 0) return true;
         int need = tt_utf16_to_utf8(p, (int)len, nullptr, 0);
         if (need < 0) return false;
         std::string s((size_t)need, '\0');
@@ -174,7 +174,7 @@ static bool read_multi_wide(LPCWSTR ms, std::vector<std::string> &out)
         out.push_back(std::move(s));
         p += len + 1;
     }
-    return true;
+    return false;
 }
 
 static std::u16string utf8_to_u16(const std::string &s)

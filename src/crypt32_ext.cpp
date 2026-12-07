@@ -67,13 +67,13 @@ static bool extract_sys_store(const void *pv, DWORD flags, HANDLE &root_out, std
         CERT_SYS_RELOC_PARA_ rp{};
         memcpy(&rp, pv, sizeof rp);
         size_t len = 0;
-        if (!rp.pwszSystemStore || !tt_safe_wcsnlen(rp.pwszSystemStore, 512, &len) || len == 0) return false;
+        if (!rp.pwszSystemStore || !tt_safe_cwcsnlen(rp.pwszSystemStore, 512, &len) || len == 0) return false;
         root_out = rp.hKeyBase ? rp.hKeyBase : sys_store_root(flags);
         path_out = w2u(rp.pwszSystemStore);
         return true;
     }
     size_t len = 0;
-    if (!tt_safe_wcsnlen((const WCHAR *)pv, 512, &len) || len == 0) return false;
+    if (!tt_safe_cwcsnlen((const WCHAR *)pv, 512, &len) || len == 0) return false;
     root_out = sys_store_root(flags);
     path_out = std::string(sys_store_base_path(flags)) + w2u((const WCHAR *)pv);
     return true;
@@ -205,7 +205,7 @@ std::vector<asn1_mod_slot> g_asn1_mods;
 static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreW(const WCHAR *store_name, const BYTE *der, DWORD cb)
 {
     size_t len = 0;
-    if (!store_name || !tt_safe_wcsnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
+    if (!store_name || !tt_safe_cwcsnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
     auto open_sys = api<void *(WINAPI *)(ULONG_PTR, const WCHAR *)>("crypt32", "CertOpenSystemStoreW");
     auto add_enc = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **)>("crypt32", "CertAddEncodedCertificateToStore");
     auto close_st = api<BOOL (WINAPI *)(void *, DWORD)>("crypt32", "CertCloseStore");
@@ -222,7 +222,7 @@ static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreW(const WCHAR *store
 static WINAPI BOOL tt_CertAddEncodedCertificateToSystemStoreA(const char *store_name, const BYTE *der, DWORD cb)
 {
     size_t len = 0;
-    if (!store_name || !tt_safe_strnlen(store_name, 1, 512, &len) || len == 0) return fail(E_INVALIDARG_);
+    if (!store_name || !tt_safe_cstrnlen(store_name, 512, &len) || len == 0) return fail(E_INVALIDARG_);
     tt::A16 w(store_name);
     return tt_CertAddEncodedCertificateToSystemStoreW(w.c_str(), der, cb);
 }
@@ -269,7 +269,7 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
         !tt_mem_readable(info, sizeof(CERT_PHYS_STORE_INFO_)))
         return fail(E_INVALIDARG_);
     size_t plen = 0;
-    if (!tt_safe_wcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
+    if (!tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
@@ -316,7 +316,7 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
 static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
 {
     size_t plen = 0;
-    if (!phys_name || !tt_safe_wcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
+    if (!phys_name || !tt_safe_cwcsnlen(phys_name, 256, &plen) || plen == 0) return fail(E_INVALIDARG_);
     HANDLE root = nullptr;
     std::string sub;
     if (!extract_sys_store(sys_store, flags, root, sub)) return fail(E_INVALIDARG_);
@@ -455,7 +455,7 @@ static WINAPI BOOL tt_CertVerifyCTLUsage(DWORD enc, DWORD subj_type, void *subj,
             return fail(E_INVALIDARG_);
         for (DWORD u = 0; u < subj_usage->cUsageIdentifier; u++) {
             size_t ulen = 0;
-            if (!subj_usage->rgpszUsageIdentifier[u] || !tt_safe_strnlen(subj_usage->rgpszUsageIdentifier[u], 1, 512, &ulen))
+            if (!subj_usage->rgpszUsageIdentifier[u] || !tt_safe_cstrnlen(subj_usage->rgpszUsageIdentifier[u], 512, &ulen))
                 return fail(E_INVALIDARG_);
         }
     }
@@ -659,8 +659,8 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         KEY_PROV_INFO kpi{};
         memcpy(&kpi, data, sizeof kpi);
         size_t clen = 0, plen = 0;
-        if (kpi.pwszContainerName && !tt_safe_wcsnlen(kpi.pwszContainerName, 1024, &clen)) return fail(E_INVALIDARG_);
-        if (kpi.pwszProvName && !tt_safe_wcsnlen(kpi.pwszProvName, 1024, &plen)) return fail(E_INVALIDARG_);
+        if (kpi.pwszContainerName && !tt_safe_cwcsnlen(kpi.pwszContainerName, 1024, &clen)) return fail(E_INVALIDARG_);
+        if (kpi.pwszProvName && !tt_safe_cwcsnlen(kpi.pwszProvName, 1024, &plen)) return fail(E_INVALIDARG_);
         if (kpi.cProvParam > 256) return fail(E_INVALIDARG_);
         if (kpi.cProvParam > 0 && (!kpi.rgProvParam || !tt_mem_readable(kpi.rgProvParam, kpi.cProvParam * sizeof(KEY_PROV_PARAM))))
             return fail(E_INVALIDARG_);
@@ -1032,7 +1032,7 @@ static WINAPI BOOL tt_I_CryptReadTrustedPublisherDWORDValueFromRegistry(const WC
     if (!val || !tt_mem_writable(val, sizeof(DWORD))) return fail(E_INVALIDARG_);
     *val = 0;
     size_t nlen = 0;
-    if (!name || !tt_safe_wcsnlen(name, 256, &nlen) || nlen == 0) return FALSE;
+    if (!name || !tt_safe_cwcsnlen(name, 256, &nlen) || nlen == 0) return FALSE;
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *rc_t)(HANDLE);

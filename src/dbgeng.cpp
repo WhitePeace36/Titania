@@ -824,7 +824,7 @@ static WINAPI HRESULT sym_GetModuleByModuleName2(void *s, const char *name, ULON
 {
     (void)flags;
     size_t nlen = 0;
-    if (!tt_safe_strnlen(name, 1, 1024, &nlen) || !nlen) return E_INVALIDARG;
+    if (!tt_safe_cstrnlen(name, 1024, &nlen) || !nlen) return E_INVALIDARG;
     if (index && !tt_mem_writable(index, sizeof *index)) return E_INVALIDARG;
     if (base && !tt_mem_writable(base, sizeof *base)) return E_INVALIDARG;
     DebugClientObj *o = from_symbols(s);
@@ -986,7 +986,7 @@ static WINAPI HRESULT sym_GetModuleNameStringWide(void *s, ULONG which, ULONG in
 static WINAPI HRESULT sym_GetModuleVersionInformation(void *s, ULONG index, uint64_t base, const char *item, void *buf, ULONG buf_sz, ULONG *ver_sz)
 {
     size_t ilen = 0;
-    if (!tt_safe_strnlen(item, 1, 512, &ilen) || !ilen) return E_INVALIDARG;
+    if (!tt_safe_cstrnlen(item, 512, &ilen) || !ilen) return E_INVALIDARG;
     if (ver_sz && !tt_mem_writable(ver_sz, sizeof *ver_sz)) return E_INVALIDARG;
     if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_INVALIDARG;
     std::string path;

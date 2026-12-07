@@ -741,7 +741,7 @@ bool probe_cert_context(const CERT_CONTEXT *c)
     const ALGID &spki_alg = ci->SubjectPublicKeyInfo.Algorithm;
     if (spki_alg.pszObjId) {
         size_t oid_len = 0;
-        if (!tt_safe_strnlen(spki_alg.pszObjId, 1, MAX_STR_PROBE_, &oid_len))
+        if (!tt_safe_cstrnlen(spki_alg.pszObjId, MAX_STR_PROBE_, &oid_len))
             return false;
     }
     if (spki_alg.Parameters.cbData > MAX_PVK_BYTES_ ||

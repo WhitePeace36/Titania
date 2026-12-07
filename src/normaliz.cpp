@@ -324,7 +324,7 @@ static NTSTATUS rtl_idn_wrap(int (WINAPI *fn)(DWORD, const WCHAR *, int, WCHAR *
     if (!s || n == 0 || n < -1 || cap < 0 || (cap > 0 && !d)) return (NTSTATUS)0xC000000D;
     if (n == -1) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(s, 32768, &slen)) return (NTSTATUS)0xC0000005;
+        if (!tt_safe_cwcsnlen(s, 32768, &slen)) return (NTSTATUS)0xC0000005;
     } else {
         if ((size_t)n > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
         if (!tt_probe_read_range(s, (size_t)n * sizeof(WCHAR), &pst)) return pst;

@@ -306,12 +306,12 @@ static bool read_guest_multi_wstr(const WCHAR *s, std::vector<std::u16string> &o
     const WCHAR *p = s;
     for (size_t guard = 0; guard < 1024; ++guard) {
         size_t n = 0;
-        if (!tt_safe_wcsnlen(p, 8192, &n)) return false;
-        if (n == 0) break;
+        if (!tt_safe_cwcsnlen(p, 8192, &n)) return false;
+        if (n == 0) return true;
         out.emplace_back(reinterpret_cast<const char16_t *>(p), n);
         p += n + 1;
     }
-    return true;
+    return false;
 }
 
 static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &out)
@@ -321,13 +321,13 @@ static bool read_guest_multi_astr(const char *s, std::vector<std::u16string> &ou
     const char *p = s;
     for (size_t guard = 0; guard < 1024; ++guard) {
         size_t n = 0;
-        if (!tt_safe_strnlen(p, 1, 8192, &n)) return false;
-        if (n == 0) break;
+        if (!tt_safe_cstrnlen(p, 8192, &n)) return false;
+        if (n == 0) return true;
         tt::A16 w(p, static_cast<int>(n));
         if (w.c_str()) out.emplace_back(reinterpret_cast<const char16_t *>(w.c_str()));
         p += n + 1;
     }
-    return true;
+    return false;
 }
 
 static std::u16string a_to_u16(const std::string &s)

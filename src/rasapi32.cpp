@@ -141,7 +141,7 @@ static const char *probe_ras_astr(const char *s, bool *invalid)
     *invalid = false;
     if (!s) return nullptr;
     size_t len = 0;
-    if (!tt_safe_strnlen(s, 1, 32768, &len)) { *invalid = true; return nullptr; }
+    if (!tt_safe_cstrnlen(s, 32768, &len)) { *invalid = true; return nullptr; }
     return s;
 }
 struct wstr {
@@ -149,7 +149,7 @@ struct wstr {
     explicit wstr(const WCHAR *s) : invalid(false), a(nullptr), w(s)
     {
         size_t len = 0;
-        if (s && !tt_safe_wcsnlen(s, 32768, &len)) { w = nullptr; invalid = true; }
+        if (s && !tt_safe_cwcsnlen(s, 32768, &len)) { w = nullptr; invalid = true; }
     }
     explicit wstr(const char *s) : invalid(false), a(probe_ras_astr(s, &invalid)), w(a.c_str()) {}
     operator const WCHAR *() const { return w; }
@@ -160,23 +160,28 @@ DWORD book_check(const WCHAR *book)
 {
     if (!book) return 0;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(book, 32768, &len)) return ERROR_INVALID_PARAMETER;
+    if (!tt_safe_cwcsnlen(book, 32768, &len)) return ERROR_INVALID_PARAMETER;
     if (!len) return 0;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     DWORD a = ((gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(book);
     return a == 0xFFFFFFFF || (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) ? ERROR_CANNOT_OPEN_PHONEBOOK : 0;
 }
+DWORD book_check(const wstr &book)
+{
+    return book.invalid ? ERROR_INVALID_PARAMETER : book_check(book.w);
+}
 
 /* RasValidateEntryName's rules: 1..RAS_MaxEntryName characters, not starting with '.', not blank, no control characters */
 bool name_valid(const WCHAR *n)
 {
-    if (!n || !*n || *n == '.') return false;
-    size_t len = 0; bool blank = true;
-    for (const WCHAR *p = n; *p; p++, len++) {
-        if (*p < 0x20) return false;
-        if (*p != ' ' && *p != '\t') blank = false;
+    size_t len = 0;
+    if (!n || !tt_safe_cwcsnlen(n, MAX_ENTRY + 1, &len) || !len || n[0] == '.') return false;
+    bool blank = true;
+    for (size_t i = 0; i < len; i++) {
+        if (n[i] < 0x20) return false;
+        if (n[i] != ' ' && n[i] != '\t') blank = false;
     }
-    return !blank && len <= MAX_ENTRY;
+    return !blank;
 }
 
 struct ras_active_conn {
@@ -455,26 +460,28 @@ static WINAPI DWORD tt_RasGetCredentialsA(const char *book, const char *entry, r
 static WINAPI DWORD tt_RasSetCredentialsW(const WCHAR *book, const WCHAR *entry, rascredentials<WCHAR> *c, BOOL clear) { (void)clear; return credentials(book, entry, c); }
 static WINAPI DWORD tt_RasSetCredentialsA(const char *book, const char *entry, rascredentials<char> *c, BOOL clear) { (void)clear; return credentials(book, entry, c); }
 /* an operation on a named entry (and its subentries): it is missing */
-static DWORD missing_entry(const WCHAR *book, const WCHAR *entry)
+static DWORD missing_entry(const wstr &book, const wstr &entry)
 {
-    if (!entry) return ERROR_INVALID_PARAMETER;
+    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
     if (DWORD r = book_check(book)) return r;
     return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
 }
-static WINAPI DWORD tt_RasDeleteEntryW(const WCHAR *book, const WCHAR *entry) { return missing_entry(book, entry); }
+static WINAPI DWORD tt_RasDeleteEntryW(const WCHAR *book, const WCHAR *entry) { return missing_entry(wstr(book), wstr(entry)); }
 static WINAPI DWORD tt_RasDeleteEntryA(const char *book, const char *entry) { return missing_entry(wstr(book), wstr(entry)); }
-static WINAPI DWORD tt_RasDeleteSubEntryW(const WCHAR *book, const WCHAR *entry, DWORD sub) { (void)sub; return missing_entry(book, entry); }
+static WINAPI DWORD tt_RasDeleteSubEntryW(const WCHAR *book, const WCHAR *entry, DWORD sub) { (void)sub; return missing_entry(wstr(book), wstr(entry)); }
 static WINAPI DWORD tt_RasDeleteSubEntryA(const char *book, const char *entry, DWORD sub) { (void)sub; return missing_entry(wstr(book), wstr(entry)); }
 static WINAPI DWORD tt_RasSetSubEntryPropertiesW(const WCHAR *book, const WCHAR *entry, DWORD sub, void *p, DWORD cb, BYTE *dev, DWORD devcb)
 {
     (void)sub; (void)cb; (void)dev; (void)devcb;
-    return p ? missing_entry(book, entry) : ERROR_INVALID_PARAMETER;
+    return p ? missing_entry(wstr(book), wstr(entry)) : ERROR_INVALID_PARAMETER;
 }
 static WINAPI DWORD tt_RasSetSubEntryPropertiesA(const char *book, const char *entry, DWORD sub, void *p, DWORD cb, BYTE *dev, DWORD devcb)
 {
-    return tt_RasSetSubEntryPropertiesW(wstr(book), wstr(entry), sub, p, cb, dev, devcb);
+    wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    return tt_RasSetSubEntryPropertiesW(wb, we, sub, p, cb, dev, devcb);
 }
-static WINAPI DWORD tt_RasSetCustomAuthDataW(const WCHAR *book, const WCHAR *entry, BYTE *data, DWORD cb) { (void)data; (void)cb; return missing_entry(book, entry); }
+static WINAPI DWORD tt_RasSetCustomAuthDataW(const WCHAR *book, const WCHAR *entry, BYTE *data, DWORD cb) { (void)data; (void)cb; return missing_entry(wstr(book), wstr(entry)); }
 static WINAPI DWORD tt_RasSetCustomAuthDataA(const char *book, const char *entry, BYTE *data, DWORD cb) { (void)data; (void)cb; return missing_entry(wstr(book), wstr(entry)); }
 static WINAPI DWORD tt_RasRenameEntryW(const WCHAR *book, const WCHAR *from, const WCHAR *to)
 {
@@ -482,19 +489,35 @@ static WINAPI DWORD tt_RasRenameEntryW(const WCHAR *book, const WCHAR *from, con
     if (DWORD r = book_check(book)) return r;
     return name_valid(to) ? ERROR_CANNOT_FIND_PHONEBOOK_ENTRY : ERROR_INVALID_NAME;
 }
-static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const char *to) { return tt_RasRenameEntryW(wstr(book), wstr(from), wstr(to)); }
+static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const char *to)
+{
+    wstr wb(book), wf(from), wt(to);
+    if (wb.invalid || wf.invalid || wt.invalid) return ERROR_INVALID_PARAMETER;
+    return tt_RasRenameEntryW(wb, wf, wt);
+}
 /* a free, well-formed name: 0; no name exists, so ERROR_ALREADY_EXISTS never applies */
 static WINAPI DWORD tt_RasValidateEntryNameW(const WCHAR *book, const WCHAR *entry)
 {
     if (DWORD r = book_check(book)) return r;
     return name_valid(entry) ? 0 : ERROR_INVALID_NAME;
 }
-static WINAPI DWORD tt_RasValidateEntryNameA(const char *book, const char *entry) { return tt_RasValidateEntryNameW(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasValidateEntryNameA(const char *book, const char *entry)
+{
+    wstr wb(book), we(entry);
+    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (we.invalid) return ERROR_INVALID_NAME;
+    return tt_RasValidateEntryNameW(wb, we);
+}
 /* the phonebook dialogs: no entry to edit; a new one could not be saved */
 static WINAPI DWORD tt_RasCreatePhonebookEntryW(HANDLE hwnd, const WCHAR *book) { (void)hwnd; return book_check(book) ? ERROR_CANNOT_OPEN_PHONEBOOK : ERROR_CANNOT_WRITE_PHONEBOOK; }
-static WINAPI DWORD tt_RasCreatePhonebookEntryA(HANDLE hwnd, const char *book) { return tt_RasCreatePhonebookEntryW(hwnd, wstr(book)); }
-static WINAPI DWORD tt_RasEditPhonebookEntryW(HANDLE hwnd, const WCHAR *book, const WCHAR *entry) { (void)hwnd; return missing_entry(book, entry); }
-static WINAPI DWORD tt_RasEditPhonebookEntryA(HANDLE hwnd, const char *book, const char *entry) { return missing_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasCreatePhonebookEntryA(HANDLE hwnd, const char *book)
+{
+    wstr wb(book);
+    if (wb.invalid) return ERROR_CANNOT_OPEN_PHONEBOOK;
+    return tt_RasCreatePhonebookEntryW(hwnd, wb);
+}
+static WINAPI DWORD tt_RasEditPhonebookEntryW(HANDLE hwnd, const WCHAR *book, const WCHAR *entry) { (void)hwnd; return missing_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasEditPhonebookEntryA(HANDLE hwnd, const char *book, const char *entry) { (void)hwnd; return missing_entry(wstr(book), wstr(entry)); }
 
 /* ---- error strings (Windows' English text) ---- */
 static const struct { WORD code; const char16_t *text; } ras_errors[] = {

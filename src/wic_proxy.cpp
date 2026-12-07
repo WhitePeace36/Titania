@@ -58,7 +58,7 @@ inline bool wic_probe_opt_wstr(const WCHAR *s)
 {
     if (!s) return true;
     size_t len = 0;
-    return tt_safe_wcsnlen(s, 32768, &len);
+    return tt_safe_cwcsnlen(s, 32768, &len);
 }
 
 } // namespace

@@ -621,7 +621,7 @@ static WINAPI BOOL tt_ClearEventLogA(HANDLE h, const char *backup) { tt::A16 b(b
 static BOOL backup_log(HANDLE h, const char16_t *backup)
 {
     size_t blen = 0;
-    if (!backup || !tt_safe_wcsnlen((const WCHAR *)backup, 32768, &blen) || blen == 0) {
+    if (!backup || !tt_safe_cwcsnlen((const WCHAR *)backup, 32768, &blen) || blen == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -636,7 +636,7 @@ static WINAPI BOOL tt_BackupEventLogW(HANDLE h, const WCHAR *backup) { return ba
 static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
 {
     size_t slen = 0;
-    if (!backup || !tt_safe_strnlen(backup, 1, 32768, &slen) || slen == 0) {
+    if (!backup || !tt_safe_cstrnlen(backup, 32768, &slen) || slen == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -647,13 +647,13 @@ static WINAPI BOOL tt_BackupEventLogA(HANDLE h, const char *backup)
 static HANDLE open_backup_handle(const char16_t *server, const char16_t *file)
 {
     size_t flen = 0;
-    if (!file || !tt_safe_wcsnlen((const WCHAR *)file, 32768, &flen) || flen == 0) {
+    if (!file || !tt_safe_cwcsnlen((const WCHAR *)file, 32768, &flen) || flen == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
     if (server) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen((const WCHAR *)server, 260, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        if (!tt_safe_cwcsnlen((const WCHAR *)server, 260, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         if (!local_server(server)) { tt_set_last_error(RPC_S_SERVER_UNAVAILABLE_); return NULL; }
     }
     tt::U8 u8((const WCHAR *)file);
@@ -680,12 +680,12 @@ static WINAPI HANDLE tt_OpenBackupEventLogW(const WCHAR *server, const WCHAR *fi
 static WINAPI HANDLE tt_OpenBackupEventLogA(const char *server, const char *file)
 {
     size_t flen = 0;
-    if (!file || !tt_safe_strnlen(file, 1, 32768, &flen) || flen == 0) {
+    if (!file || !tt_safe_cstrnlen(file, 32768, &flen) || flen == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
     size_t slen = 0;
-    if (server && !tt_safe_strnlen(server, 1, 260, &slen)) {
+    if (server && !tt_safe_cstrnlen(server, 260, &slen)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }

@@ -356,7 +356,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         {
             (void)dwMode;
             size_t len = 0;
-            if (!pszFileName || !tt_safe_wcsnlen(pszFileName, 32768, &len) || len == 0) return E_INVALIDARG;
+            if (!pszFileName || !tt_safe_cwcsnlen(pszFileName, 32768, &len) || len == 0) return E_INVALIDARG;
             std::string raw;
             if (!read_win_file(pszFileName, raw, 1024 * 1024)) return STG_E_FILENOTFOUND;
             std::u16string parsed;
@@ -537,7 +537,7 @@ public:
             return E_INVALIDARG;
         if (!(purlici->dwFlags & IURL_INVOKECOMMAND_FL_USE_DEFAULT_VERB_) && purlici->pcszVerb) {
             size_t len = 0;
-            if (!tt_safe_wcsnlen(purlici->pcszVerb, 1024, &len)) return E_INVALIDARG;
+            if (!tt_safe_cwcsnlen(purlici->pcszVerb, 1024, &len)) return E_INVALIDARG;
         }
         pthread_mutex_lock(&lock_);
         std::u16string u = url_;
@@ -692,7 +692,7 @@ static WINAPI BOOL tt_ImportPrivacySettings(LPCWSTR filename, BOOL *pGlobalPrefs
         return FALSE;
     }
     size_t len = 0;
-    if (!filename || !tt_safe_wcsnlen(filename, 32768, &len) || len == 0) {
+    if (!filename || !tt_safe_cwcsnlen(filename, 32768, &len) || len == 0) {
         if (pGlobalPrefs) *pGlobalPrefs = FALSE;
         if (pPerSitePrefs) *pPerSitePrefs = FALSE;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -808,7 +808,7 @@ static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, LPCSTR lpcstrUrl, int 
 static WINAPI BOOL tt_DoFileDownload(LPWSTR filename)
 {
     size_t len = 0;
-    if (!filename || !tt_safe_wcsnlen(filename, 32768, &len) || len == 0) {
+    if (!filename || !tt_safe_cwcsnlen(filename, 32768, &len) || len == 0) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

@@ -586,11 +586,11 @@ static bool prop_bad_one(const SPropValue *p)
     if (pt == PT_CLSID) return !p->Value.lpguid || !tt_mem_readable(p->Value.lpguid, sizeof(GUID));
     if (pt == PT_STRING8) {
         size_t len = 0;
-        return !p->Value.lpszA || !tt_safe_strnlen(p->Value.lpszA, 1, 1u << 20, &len);
+        return !p->Value.lpszA || !tt_safe_cstrnlen(p->Value.lpszA, 1u << 20, &len);
     }
     if (pt == PT_UNICODE) {
         size_t len = 0;
-        return !p->Value.lpszW || !tt_safe_wcsnlen(p->Value.lpszW, 1u << 20, &len);
+        return !p->Value.lpszW || !tt_safe_cwcsnlen(p->Value.lpszW, 1u << 20, &len);
     }
     if (pt == PT_BINARY) {
         if (p->Value.bin.cb && (!p->Value.bin.lpb || !tt_mem_readable(p->Value.bin.lpb, p->Value.bin.cb)))
@@ -624,14 +624,14 @@ static bool prop_bad_one(const SPropValue *p)
             if (chk(p->Value.MVszA.lppszA, sizeof(LPSTR))) return true;
             for (ULONG i = 0; i < c; i++) {
                 size_t l = 0;
-                if (!p->Value.MVszA.lppszA[i] || !tt_safe_strnlen(p->Value.MVszA.lppszA[i], 1, 1u << 20, &l)) return true;
+                if (!p->Value.MVszA.lppszA[i] || !tt_safe_cstrnlen(p->Value.MVszA.lppszA[i], 1u << 20, &l)) return true;
             }
             return false;
         case PT_UNICODE:
             if (chk(p->Value.MVszW.lppszW, sizeof(LPWSTR))) return true;
             for (ULONG i = 0; i < c; i++) {
                 size_t l = 0;
-                if (!p->Value.MVszW.lppszW[i] || !tt_safe_wcsnlen(p->Value.MVszW.lppszW[i], 1u << 20, &l)) return true;
+                if (!p->Value.MVszW.lppszW[i] || !tt_safe_cwcsnlen(p->Value.MVszW.lppszW[i], 1u << 20, &l)) return true;
             }
             return false;
         default: return true;
@@ -664,14 +664,14 @@ static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpc
         case PT_STRING8:
             if (p.Value.lpszA) {
                 size_t l = 0;
-                if (!tt_safe_strnlen(p.Value.lpszA, 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                if (!tt_safe_cstrnlen(p.Value.lpszA, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                 if (!checked_add_align8_u32(cb, l + 1)) return MAPI_E_INVALID_PARAMETER;
             }
             break;
         case PT_UNICODE:
             if (p.Value.lpszW) {
                 size_t l = 0;
-                if (!tt_safe_wcsnlen(p.Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                if (!tt_safe_cwcsnlen(p.Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                 if (!checked_add_align8_u32(cb, (l + 1) * sizeof(WCHAR))) return MAPI_E_INVALID_PARAMETER;
             }
             break;
@@ -714,7 +714,7 @@ static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpc
                         for (ULONG j = 0; j < c; j++) {
                             if (p.Value.MVszA.lppszA[j]) {
                                 size_t l = 0;
-                                if (!tt_safe_strnlen(p.Value.MVszA.lppszA[j], 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                                if (!tt_safe_cstrnlen(p.Value.MVszA.lppszA[j], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                                 if (!checked_add_align8_u32(cb, l + 1)) return MAPI_E_INVALID_PARAMETER;
                             }
                         }
@@ -724,7 +724,7 @@ static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpc
                         for (ULONG j = 0; j < c; j++) {
                             if (p.Value.MVszW.lppszW[j]) {
                                 size_t l = 0;
-                                if (!tt_safe_wcsnlen(p.Value.MVszW.lppszW[j], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                                if (!tt_safe_cwcsnlen(p.Value.MVszW.lppszW[j], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                                 if (!checked_add_align8_u32(cb, (l + 1) * sizeof(WCHAR))) return MAPI_E_INVALID_PARAMETER;
                             }
                         }
@@ -894,7 +894,7 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     case PT_STRING8:
         if (lpSrc->Value.lpszA) {
             size_t l = 0;
-            if (!tt_safe_strnlen(lpSrc->Value.lpszA, 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cstrnlen(lpSrc->Value.lpszA, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)(l + 1), &mem);
             if (sc != S_OK) return sc;
@@ -905,7 +905,7 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     case PT_UNICODE:
         if (lpSrc->Value.lpszW) {
             size_t l = 0;
-            if (!tt_safe_wcsnlen(lpSrc->Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cwcsnlen(lpSrc->Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
             size_t bytes = (l + 1) * sizeof(WCHAR);
             LPVOID mem = nullptr;
             SCODE sc = alloc((ULONG)bytes, &mem);
@@ -988,7 +988,7 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 for (ULONG i = 0; i < c; i++) {
                     if (lpSrc->Value.MVszA.lppszA[i]) {
                         size_t l = 0;
-                        if (!tt_safe_strnlen(lpSrc->Value.MVszA.lppszA[i], 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                        if (!tt_safe_cstrnlen(lpSrc->Value.MVszA.lppszA[i], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)(l + 1), &s);
                         if (sc != S_OK) return sc;
@@ -1011,7 +1011,7 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 for (ULONG i = 0; i < c; i++) {
                     if (lpSrc->Value.MVszW.lppszW[i]) {
                         size_t l = 0;
-                        if (!tt_safe_wcsnlen(lpSrc->Value.MVszW.lppszW[i], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                        if (!tt_safe_cwcsnlen(lpSrc->Value.MVszW.lppszW[i], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                         size_t sb = (l + 1) * sizeof(WCHAR);
                         LPVOID s = nullptr;
                         sc = alloc((ULONG)sb, &s);
@@ -2055,7 +2055,7 @@ static WINAPI HRESULT tt_OpenStreamOnFile(PFN_ALLOCATEBUFFER lpAlloc, PFN_FREEBU
             }
         } else {
             size_t len = 0;
-            if (!tt_safe_strnlen(lpszFileName, 1, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
+            if (!tt_safe_cstrnlen(lpszFileName, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
             char *u = tt_win_to_unix(lpszFileName);
             if (u) { upath = u; free(u); }
         }

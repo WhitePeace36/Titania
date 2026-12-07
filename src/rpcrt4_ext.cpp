@@ -1069,7 +1069,7 @@ static WINAPI SIZE_T tt_MIDL_wchar_strlen(const WCHAR *s)
 static WINAPI void tt_MIDL_wchar_strcpy(WCHAR *dst, const WCHAR *src)
 {
     size_t len = 0;
-    if (!dst || !src || !tt_safe_wcsnlen(src, 1024 * 1024, &len)) return;
+    if (!dst || !src || !tt_safe_cwcsnlen(src, 1024 * 1024, &len)) return;
     if (!tt_mem_writable(dst, (len + 1) * sizeof(WCHAR))) return;
     memcpy(dst, src, (len + 1) * sizeof(WCHAR));
 }

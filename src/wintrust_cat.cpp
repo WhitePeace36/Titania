@@ -5409,7 +5409,7 @@ static WINAPI LONG tt_WTHelperGetFileHash(const WCHAR *pwszFilename, DWORD dwFla
         return ERROR_INVALID_PARAMETER;
     if (pHashAlgid && !tt_mem_writable(pHashAlgid, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     size_t n = 0;
-    if (!tt_safe_wcsnlen(pwszFilename, 32768, &n) || !n) return ERROR_INVALID_PARAMETER;
+    if (!tt_safe_cwcsnlen(pwszFilename, 32768, &n) || !n) return ERROR_INVALID_PARAMETER;
     if (pbFileHash && *pcbFileHash > 0 && !tt_mem_writable(pbFileHash, *pcbFileHash)) return ERROR_INVALID_PARAMETER;
 
     typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);

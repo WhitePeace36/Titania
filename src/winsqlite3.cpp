@@ -544,7 +544,7 @@ static inline bool probe_cstr_opt(const char *s, size_t max_len = 1u << 20)
 {
     if (!s) return true;
     size_t len = 0;
-    return tt_safe_strnlen(s, 1, max_len, &len);
+    return tt_safe_cstrnlen(s, max_len, &len);
 }
 
 static inline bool probe_cstr_n(const char *s, int n)
@@ -560,7 +560,7 @@ static inline bool probe_wstr_opt(const void *s, size_t max_chars = 1u << 19)
 {
     if (!s) return true;
     size_t len = 0;
-    return tt_safe_wcsnlen(static_cast<const WCHAR *>(s), max_chars, &len);
+    return tt_safe_cwcsnlen(static_cast<const WCHAR *>(s), max_chars, &len);
 }
 
 static inline bool probe_wstr_n(const void *s, int n_bytes)

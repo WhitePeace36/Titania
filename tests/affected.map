@@ -378,3 +378,4 @@ src/devenum.cpp         ^(setupapi_and_stubs_477|setupapi|hid|display|xusb)\b
 src/cfgmgr32_ext.cpp    ^(setupapi_and_stubs_477|eat_sparse_p0_467|setupapi|export_parity|builtin)\b
 src/msacm.cpp           ^(setupapi_and_stubs_477|msacm|audio)\b
 src/mscoree.cpp         ^(setupapi_and_stubs_477|redist_clr|redist dotnet)\b
+tests/hardening_safe_cstrnlen_481.c ^hardening_safe_cstrnlen_481\b

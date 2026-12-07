@@ -2213,7 +2213,7 @@ static WINAPI LONG tt_JetSetCurrentIndex4W(ULONG_PTR sesid, ULONG_PTR tableid, c
     (void)pindexid; (void)grbit; (void)itagSequence;
     if (szIndexName) {
         size_t tmp = 0;
-        if (!tt_safe_wcsnlen(szIndexName, 65536, &tmp)) return JET_errInvalidParameter;
+        if (!tt_safe_cwcsnlen(szIndexName, 65536, &tmp)) return JET_errInvalidParameter;
     }
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;

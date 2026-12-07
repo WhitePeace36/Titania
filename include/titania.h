@@ -748,6 +748,23 @@ bool tt_mem_writable(void *p, size_t n);         /* the same for writing (a byte
  * unit is 1 (char) or 2 (WCHAR); writes the length in units (at most max) to *len if non-NULL */
 bool tt_safe_strnlen(const void *p, size_t unit, size_t max, size_t *len);
 static inline bool tt_safe_wcsnlen(const WCHAR *p, size_t max, size_t *len) { return tt_safe_strnlen(p, sizeof(WCHAR), max, len); }
+/* NUL-terminated variants: return true ONLY when a NUL terminator is strictly found
+ * (*len < max_chars), preventing callers from passing unterminated guest strings into
+ * unbounded NUL-scanning APIs or over-reading p[*len]. */
+static inline bool tt_safe_cstrnlen(const void *p, size_t max_chars, size_t *len)
+{
+    size_t n = 0;
+    if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;
+    if (len) *len = n;
+    return true;
+}
+static inline bool tt_safe_cwcsnlen(const WCHAR *p, size_t max_chars, size_t *len)
+{
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(p, max_chars, &n) || n >= max_chars) return false;
+    if (len) *len = n;
+    return true;
+}
 #define TT_X(n) { #n, (void *)tt_##n }
 #define TT_EXPORTS(dllname, tag, ...)                                                     \
     static const tt_export tt_exp_##tag[] = { __VA_ARGS__ };                                 \

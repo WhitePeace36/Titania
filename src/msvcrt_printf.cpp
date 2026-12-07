@@ -437,15 +437,19 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
 {
     bool wide = wants_wide<C>(s, opt);
     std::basic_string<C> body;
+    size_t limit = (s.prec < 0 || (!wide && sizeof(C) == 2)) ? (size_t)-1 : (size_t)s.prec;
+    size_t probed_n = 0;
+    bool have_probed_n = false;
     if ((opt & O_SAFE_PTRS) && ptr) {   /* exactly what the plain loads below read, probed first */
-        size_t n;
         if (s.conv == 'Z') {
             USHORT len; const void *b;
             if (!tt_mem_readable(ptr, 2 * sizeof(void *))) { o.fault = true; return false; }
             memcpy(&len, ptr, 2); memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
             if (b && !(wide && (len & 1)) && !tt_mem_readable(b, len)) { o.fault = true; return false; }
+        } else {
+            if (!tt_safe_strnlen(ptr, wide ? 2 : 1, limit, &probed_n)) { o.fault = true; return false; }
+            have_probed_n = true;
         }
-        else if (!tt_safe_strnlen(ptr, wide ? 2 : 1, s.prec < 0 || sizeof(C) != 1 ? (size_t)-1 : (size_t)s.prec, &n)) { o.fault = true; return false; }
     }
     if (s.conv == 'Z' && ptr) {   /* ANSI_STRING / UNICODE_STRING: Length in bytes, then the buffer */
         USHORT len; memcpy(&len, ptr, 2);
@@ -456,8 +460,19 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
     }
     if (!ptr) body = widen_ascii<C>(wide && sizeof(C) == 2 ? "(null)" : "(null)");
     else if (s.conv != 'Z') {
-        if (wide) { const WCHAR *w = (const WCHAR *)ptr; size_t n = 0; while ((s.prec < 0 || sizeof(C) == 1 || (int)n < s.prec) && w[n]) n++; body = from_wide<C>(w, n); }
-        else { const char *a = (const char *)ptr; size_t n = 0; while ((s.prec < 0 || sizeof(C) == 2 || (int)n < s.prec) && a[n]) n++; body = from_narrow<C>(a, n); }
+        if (wide) {
+            const WCHAR *w = (const WCHAR *)ptr;
+            size_t n = 0;
+            if (have_probed_n) n = probed_n;
+            else while (n < limit && w[n]) n++;
+            body = from_wide<C>(w, n);
+        } else {
+            const char *a = (const char *)ptr;
+            size_t n = 0;
+            if (have_probed_n) n = probed_n;
+            else while (n < limit && a[n]) n++;
+            body = from_narrow<C>(a, n);
+        }
     }
     cut(body, s.prec);
     emit_padded(o, s, std::basic_string<C>(), body, s.zero && !s.minus);

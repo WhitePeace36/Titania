@@ -1055,7 +1055,7 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
 static WINAPI BOOL tt_CredUnmarshalCredentialA(const char *cred, DWORD *type_out, void **out)
 {
     size_t slen = 0;
-    if (!cred || !tt_safe_strnlen(cred, 1, 131072, &slen)) {
+    if (!cred || !tt_safe_cstrnlen(cred, 131072, &slen)) {
         if (type_out && tt_mem_writable(type_out, sizeof(DWORD))) *type_out = 0;
         if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1099,7 +1099,7 @@ static WINAPI BOOL tt_CredIsMarshaledCredentialW(const WCHAR *name)
 static WINAPI BOOL tt_CredIsMarshaledCredentialA(const char *name)
 {
     size_t slen = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 131072, &slen)) {
+    if (!name || !tt_safe_cstrnlen(name, 131072, &slen)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1130,7 +1130,11 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
     auto add_target = [&](const C *s) {
         if (!s) return true;
         size_t slen = 0;
-        if (!tt_safe_strnlen(s, sizeof(C), CRED_MAX_GENERIC_TARGET_NAME_LENGTH + 1, &slen)) return false;
+        if constexpr (sizeof(C) == 1) {
+            if (!tt_safe_cstrnlen(s, CRED_MAX_GENERIC_TARGET_NAME_LENGTH + 1, &slen)) return false;
+        } else {
+            if (!tt_safe_cwcsnlen(s, CRED_MAX_GENERIC_TARGET_NAME_LENGTH + 1, &slen)) return false;
+        }
         if (slen > 0) targets.push_back(in_str(s));
         return true;
     };

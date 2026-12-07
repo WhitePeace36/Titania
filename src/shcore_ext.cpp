@@ -1692,7 +1692,7 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (!filePath || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     if (accessMode > 1u) return E_INVALIDARG;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(filePath, 32768, &len) || len == 0) return E_INVALIDARG;
+    if (!tt_safe_cwcsnlen(filePath, 32768, &len) || len == 0) return E_INVALIDARG;
 
     DWORD mode = (accessMode == 1u ? 0x00000002u /* STGM_READWRITE */ : 0x00000000u /* STGM_READ */) |
                  0x00000040u /* STGM_SHARE_DENY_NONE */;

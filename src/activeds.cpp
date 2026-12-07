@@ -233,7 +233,7 @@ static HRESULT single_ads_to_variant(const ADSVALUE_ &av, VARIANT_ &v)
         auto alloc = api<BSTR_ (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
         if (!alloc) return E_FAIL;
         size_t slen = 0;
-        if (av.strVal && !tt_safe_wcsnlen(av.strVal, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
+        if (av.strVal && !tt_safe_cwcsnlen(av.strVal, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
         v.vt = VT_BSTR;
         v.bstrVal = av.strVal ? alloc(av.strVal) : alloc((const WCHAR *)u"");
         return v.bstrVal ? S_OK : E_OUTOFMEMORY;
@@ -309,7 +309,7 @@ static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVA
         switch (v.vt) {
         case VT_BSTR: {
             size_t blen = 0;
-            if (v.bstrVal && !tt_safe_wcsnlen(v.bstrVal, 1048576, &blen)) {
+            if (v.bstrVal && !tt_safe_cwcsnlen(v.bstrVal, 1048576, &blen)) {
                 tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
             }
             arr[i].dwType = ADSTYPE_CASE_IGNORE_STRING_;

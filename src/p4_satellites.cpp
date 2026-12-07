@@ -215,7 +215,7 @@ static bool ndde_read_items_a(LPCSTR list, std::vector<char> &out)
     bool saw_end = false;
     while (total < 16384) {
         size_t slen = 0;
-        if (!tt_safe_strnlen(p, 1, 1024, &slen)) return false;
+        if (!tt_safe_cstrnlen(p, 1024, &slen)) return false;
         if (slen == 0) {
             out.push_back('\0');
             saw_end = true;
@@ -241,7 +241,7 @@ static bool ndde_read_items_w(LPCWSTR list, std::vector<char> &out)
     bool saw_end = false;
     while (total < 16384) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(p, 1024, &slen)) return false;
+        if (!tt_safe_cwcsnlen(p, 1024, &slen)) return false;
         if (slen == 0) {
             out.push_back('\0');
             saw_end = true;
@@ -265,7 +265,7 @@ static bool ndde_valid_apptopic_a(LPCSTR list, std::vector<char> *captured = nul
     bool saw_end = false;
     while (total < 4096) {
         size_t slen = 0;
-        if (!tt_safe_strnlen(p, 1, 1024, &slen)) return false;
+        if (!tt_safe_cstrnlen(p, 1024, &slen)) return false;
         if (slen == 0) {
             total += 1;
             saw_end = true;
@@ -292,7 +292,7 @@ static bool ndde_valid_apptopic_w(LPCWSTR list, std::vector<char> *captured = nu
     bool saw_end = false;
     while (total_chars < 4096) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(p, 1024, &slen)) return false;
+        if (!tt_safe_cwcsnlen(p, 1024, &slen)) return false;
         if (slen == 0) {
             buf.push_back('\0');
             saw_end = true;
