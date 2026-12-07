@@ -369,3 +369,9 @@ tests/hardening_ovf_lp64_478.c ^hardening_ovf_lp64_478\b
 src/windows_storage.cpp ^(wine_impl_storage_icu_wsock_475|p3_shell32_444|export_parity|builtin)\b
 tests/wine_impl_storage_icu_wsock_475.c ^wine_impl_storage_icu_wsock_475\b
 tests/stub_burn_476.c   ^stub_burn_476\b
+tests/setupapi_and_stubs_477.c ^setupapi_and_stubs_477\b
+src/setupapi_inf.cpp    ^(setupapi_and_stubs_477|setupapi|p2_inst_440|export_parity|builtin)\b
+src/devenum.cpp         ^(setupapi_and_stubs_477|setupapi|hid|display|xusb)\b
+src/cfgmgr32_ext.cpp    ^(setupapi_and_stubs_477|eat_sparse_p0_467|setupapi|export_parity|builtin)\b
+src/msacm.cpp           ^(setupapi_and_stubs_477|msacm|audio)\b
+src/mscoree.cpp         ^(setupapi_and_stubs_477|redist_clr|redist dotnet)\b

@@ -1081,6 +1081,28 @@ static WINAPI MMRESULT tt_acmFilterDetailsW(HANDLE had, ACMFILTERDETAILS_ *p, DW
 static WINAPI MMRESULT tt_acmFilterDetailsA(HANDLE had, ACMFILTERDETAILS_ *p, DWORD flags) { return p && p->pwfltr ? filter_details(had, p->cbStruct >= sizeof *p ? p->cbStruct : 0, flags, 0xF) : MMSYSERR_INVALPARAM; }
 static WINAPI DWORD tt_acmGetVersion(void) { return 0x04030000; }   /* 4.03, as on Windows XP and later */
 
+/* acmMessage32: Windows 95/NT 32-bit ACM thunk/message dispatcher (6-arg stdcall @24 on i386).
+ * Dispatches driver messages to open ACM drivers, stream messages to live ACM streams, and
+ * validates handles/messages cleanly instead of faulting or silently returning garbage. */
+static WINAPI DWORD tt_acmMessage32(DWORD_PTR hobj, UINT uMsg, DWORD_PTR dwParam1,
+                                     DWORD_PTR dwParam2, DWORD_PTR dwParam3, DWORD_PTR dwParam4)
+{
+    (void)dwParam3;
+    (void)dwParam4;
+    if (uMsg == 0) return MMSYSERR_INVALPARAM;
+    HANDLE h = (HANDLE)hobj;
+    if (h) {
+        if (stream_valid(h))
+            return (DWORD)tt_acmStreamMessage(h, uMsg, (LPARAM)dwParam1, (LPARAM)dwParam2);
+        if (drv_open(h))
+            return (DWORD)tt_acmDriverMessage(h, uMsg, (LPARAM)dwParam1, (LPARAM)dwParam2);
+        if (drv_id(h))
+            return MMSYSERR_NOTSUPPORTED;
+        return MMSYSERR_INVALHANDLE;
+    }
+    return MMSYSERR_NOTSUPPORTED;
+}
+
 TT_EXPORTS("msacm32", msacm32,
     TT_X(acmStreamOpen), TT_X(acmStreamClose), TT_X(acmStreamSize), TT_X(acmStreamReset), TT_X(acmStreamMessage),
     TT_X(acmStreamPrepareHeader), TT_X(acmStreamUnprepareHeader), TT_X(acmStreamConvert), TT_X(acmFormatSuggest),
@@ -1089,4 +1111,4 @@ TT_EXPORTS("msacm32", msacm32,
     TT_X(acmDriverAddW), TT_X(acmDriverAddA), TT_X(acmDriverRemove), TT_X(acmDriverPriority), TT_X(acmDriverMessage),
     TT_X(acmFormatTagEnumW), TT_X(acmFormatTagEnumA), TT_X(acmFormatEnumW), TT_X(acmFormatEnumA), TT_X(acmFilterTagEnumW),
     TT_X(acmFilterTagEnumA), TT_X(acmFilterEnumW), TT_X(acmFilterEnumA), TT_X(acmFilterTagDetailsW), TT_X(acmFilterTagDetailsA),
-    TT_X(acmFilterDetailsW), TT_X(acmFilterDetailsA), TT_X(acmGetVersion))
+    TT_X(acmFilterDetailsW), TT_X(acmFilterDetailsA), TT_X(acmGetVersion), TT_X(acmMessage32))

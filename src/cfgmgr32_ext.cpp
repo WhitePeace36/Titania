@@ -2425,6 +2425,66 @@ static WINAPI CONFIGRET tt_CMP_Register_Notification(void *filter, void *ctx, vo
 }
 static WINAPI CONFIGRET tt_CMP_Report_LogOn(ULONG private_id, DWORD pid) { (void)private_id; (void)pid; return CR_SUCCESS; }
 static WINAPI CONFIGRET tt_CMP_WaitServicesAvailable(HMACHINE hMachine) { CM_LOCAL_ONLY(hMachine); return CR_SUCCESS; }
+static WINAPI CONFIGRET tt_CMP_WaitServices(HMACHINE hMachine) { CM_LOCAL_ONLY(hMachine); return CR_SUCCESS; }
+
+static std::mutex g_cmp_notify_lock;
+static std::unordered_set<uintptr_t> g_cmp_notifies;
+static uint64_t g_cmp_notify_seq = 1;
+
+static WINAPI CONFIGRET tt_CMP_RegisterNotification(HANDLE hRecipient, void *lpvNotificationFilter,
+                                                    DWORD dwFlags, HANDLE *phDevNotify,
+                                                    DWORD dwReserved1, DWORD dwReserved2)
+{
+    (void)dwReserved1; (void)dwReserved2;
+    if (!lpvNotificationFilter || !tt_mem_readable(lpvNotificationFilter, 12))
+        return CR_INVALID_POINTER;
+    if (!phDevNotify || !tt_mem_writable(phDevNotify, sizeof(*phDevNotify)))
+        return CR_INVALID_POINTER;
+    DWORD sz = 0;
+    memcpy(&sz, lpvNotificationFilter, sizeof(sz));
+    if (sz < 12 || !tt_mem_readable(lpvNotificationFilter, sz))
+        return CR_INVALID_DATA;
+    (void)hRecipient;
+    (void)dwFlags;
+    std::lock_guard<std::mutex> lk(g_cmp_notify_lock);
+    uintptr_t tok = (uintptr_t)(0x434D4E00u + (g_cmp_notify_seq++ & 0x00FFFFFFu));
+    if (tok == 0) tok = 0x434D4E01u;
+    g_cmp_notifies.insert(tok);
+    *phDevNotify = (HANDLE)tok;
+    return CR_SUCCESS;
+}
+static WINAPI CONFIGRET tt_CMP_UnregisterNotification(HANDLE hDevNotify)
+{
+    if (!hDevNotify) return CR_INVALID_DATA;
+    std::lock_guard<std::mutex> lk(g_cmp_notify_lock);
+    auto it = g_cmp_notifies.find((uintptr_t)hDevNotify);
+    if (it == g_cmp_notifies.end()) return CR_INVALID_DATA;
+    g_cmp_notifies.erase(it);
+    return CR_SUCCESS;
+}
+
+static WINAPI CONFIGRET tt_CM_Remove_Unmarked_Children_Ex(DEVINST dnDevInst, ULONG ulFlags, HMACHINE hMachine)
+{
+    CM_LOCAL_ONLY(hMachine);
+    if (ulFlags != 0) return CR_INVALID_FLAG;
+    if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
+    return CR_SUCCESS;
+}
+static WINAPI CONFIGRET tt_CM_Remove_Unmarked_Children(DEVINST dnDevInst, ULONG ulFlags)
+{
+    return tt_CM_Remove_Unmarked_Children_Ex(dnDevInst, ulFlags, NULL);
+}
+static WINAPI CONFIGRET tt_CM_Reset_Children_Marks_Ex(DEVINST dnDevInst, ULONG ulFlags, HMACHINE hMachine)
+{
+    CM_LOCAL_ONLY(hMachine);
+    if (ulFlags != 0) return CR_INVALID_FLAG;
+    if (!validate_devinst(dnDevInst)) return CR_INVALID_DEVNODE;
+    return CR_SUCCESS;
+}
+static WINAPI CONFIGRET tt_CM_Reset_Children_Marks(DEVINST dnDevInst, ULONG ulFlags)
+{
+    return tt_CM_Reset_Children_Marks_Ex(dnDevInst, ulFlags, NULL);
+}
 
 /* ============================================================================
  *  Windows Device Query APIs (DevCreateObjectQuery*, DevGetObjects*,
@@ -3717,18 +3777,35 @@ static WINAPI void tt_SwMemFree(void *pMem)
     TT_X(CM_Run_Detection), TT_X(CM_Run_Detection_Ex), \
     TT_X(CM_Query_Arbitrator_Free_Data), TT_X(CM_Query_Arbitrator_Free_Data_Ex), \
     TT_X(CM_Query_Arbitrator_Free_Size), TT_X(CM_Query_Arbitrator_Free_Size_Ex), \
-    TT_X(CM_Register_Device_Driver), TT_X(CM_Register_Device_Driver_Ex)
+    TT_X(CM_Register_Device_Driver), TT_X(CM_Register_Device_Driver_Ex), \
+    TT_X(CMP_Init_Detection), TT_X(CMP_Report_LogOn), \
+    TT_X(CM_Move_DevNode), TT_X(CM_Move_DevNode_Ex), \
+    TT_X(CM_Query_Remove_SubTree), TT_X(CM_Query_Remove_SubTree_Ex), \
+    TT_X(CM_Register_Device_InterfaceA), TT_X(CM_Register_Device_InterfaceW), \
+    TT_X(CM_Register_Device_Interface_ExA), TT_X(CM_Register_Device_Interface_ExW), \
+    TT_X(CM_Remove_SubTree), TT_X(CM_Remove_SubTree_Ex), \
+    TT_X(CM_Request_Eject_PC), \
+    TT_X(CM_Set_HW_Prof), TT_X(CM_Set_HW_Prof_Ex), \
+    TT_X(CM_Uninstall_DevNode), TT_X(CM_Uninstall_DevNode_Ex), \
+    TT_X(CM_Unregister_Device_InterfaceA), TT_X(CM_Unregister_Device_InterfaceW), \
+    TT_X(CM_Unregister_Device_Interface_ExA), TT_X(CM_Unregister_Device_Interface_ExW)
 
 TT_EXPORTS("cfgmgr32", cfgmgr32_ext, CM_EXT_EXPORTS)
 TT_EXPORTS("setupapi", setupapi_cm_ext, CM_EXT_EXPORTS)
+TT_EXPORTS("setupapi", setupapi_cm_legacy,
+    TT_X(CMP_RegisterNotification),
+    TT_X(CMP_UnregisterNotification),
+    TT_X(CMP_WaitServices),
+    TT_X(CM_Remove_Unmarked_Children),
+    TT_X(CM_Remove_Unmarked_Children_Ex),
+    TT_X(CM_Reset_Children_Marks),
+    TT_X(CM_Reset_Children_Marks_Ex))
 
 TT_EXPORTS("cfgmgr32", cfgmgr32_devquery_ext,
     TT_X(CMP_GetBlockedDriverInfo),
     TT_X(CMP_GetServerSideDeviceInstallFlags),
-    TT_X(CMP_Init_Detection),
     TT_X(CMP_RegisterServiceNotification),
     TT_X(CMP_Register_Notification),
-    TT_X(CMP_Report_LogOn),
     TT_X(CMP_WaitServicesAvailable),
     TT_X(CM_Add_Driver_PackageW),
     TT_X(CM_Add_Driver_Package_ExW),
@@ -3741,17 +3818,6 @@ TT_EXPORTS("cfgmgr32", cfgmgr32_devquery_ext,
     TT_X(CM_Install_DevNodeW),
     TT_X(CM_Install_DevNode_ExW),
     TT_X(CM_MapCrToSpErr),
-    TT_X(CM_Move_DevNode),
-    TT_X(CM_Move_DevNode_Ex),
-    TT_X(CM_Query_Remove_SubTree),
-    TT_X(CM_Query_Remove_SubTree_Ex),
-    TT_X(CM_Register_Device_InterfaceA),
-    TT_X(CM_Register_Device_InterfaceW),
-    TT_X(CM_Register_Device_Interface_ExA),
-    TT_X(CM_Register_Device_Interface_ExW),
-    TT_X(CM_Remove_SubTree),
-    TT_X(CM_Remove_SubTree_Ex),
-    TT_X(CM_Request_Eject_PC),
     TT_X(CM_Request_Eject_PC_Ex),
     TT_X(CM_RestoreAll_DefaultPowerSchemes),
     TT_X(CM_Restore_DefaultPowerScheme),
@@ -3762,14 +3828,6 @@ TT_EXPORTS("cfgmgr32", cfgmgr32_devquery_ext,
     TT_X(CM_Set_DevNode_Property_ExW),
     TT_X(CM_Set_Device_Interface_PropertyW),
     TT_X(CM_Set_Device_Interface_Property_ExW),
-    TT_X(CM_Set_HW_Prof),
-    TT_X(CM_Set_HW_Prof_Ex),
-    TT_X(CM_Uninstall_DevNode),
-    TT_X(CM_Uninstall_DevNode_Ex),
-    TT_X(CM_Unregister_Device_InterfaceA),
-    TT_X(CM_Unregister_Device_InterfaceW),
-    TT_X(CM_Unregister_Device_Interface_ExA),
-    TT_X(CM_Unregister_Device_Interface_ExW),
     TT_X(CM_Write_UserPowerKey),
     TT_X(DevCloseObjectQuery),
     TT_X(DevCreateObjectQuery),

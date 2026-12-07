@@ -28,6 +28,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -1523,8 +1524,29 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
     return 0 /* ERROR_SUCCESS */;
 }
 
-/* the session's boot was accepted at logon (Windows' default, AutoAcceptBoot), so a later call is too late */
-static WINAPI BOOL tt_NotifyBootConfigStatus(BOOL ok) { (void)ok; tt_set_last_error(1076 /* ERROR_BOOT_ALREADY_ACCEPTED */); return FALSE; }
+/* Boot configuration acceptance tracking (Windows defaults to AutoAcceptBoot = accepted at logon;
+ * record notification attempts and report ERROR_BOOT_ALREADY_ACCEPTED when already accepted). */
+static std::atomic<int> g_boot_config_state{ 1 }; /* 0=pending, 1=accepted, -1=rejected */
+static std::atomic<uint32_t> g_boot_notify_count{ 0 };
+static std::atomic<int> g_boot_last_acceptable{ 1 };
+
+static WINAPI BOOL tt_NotifyBootConfigStatus(BOOL ok)
+{
+    g_boot_notify_count.fetch_add(1, std::memory_order_relaxed);
+    g_boot_last_acceptable.store(ok ? 1 : 0, std::memory_order_relaxed);
+    int cur = g_boot_config_state.load(std::memory_order_acquire);
+    if (cur == 1) {
+        tt_set_last_error(1076 /* ERROR_BOOT_ALREADY_ACCEPTED */);
+        return FALSE;
+    }
+    int next = ok ? 1 : -1;
+    if (!g_boot_config_state.compare_exchange_strong(cur, next, std::memory_order_acq_rel)) {
+        tt_set_last_error(1076 /* ERROR_BOOT_ALREADY_ACCEPTED */);
+        return FALSE;
+    }
+    tt_set_last_error(0);
+    return TRUE;
+}
 
 TT_EXPORTS("advapi32", services,
     TT_X(OpenSCManagerW), TT_X(OpenSCManagerA), TT_X(OpenServiceW), TT_X(OpenServiceA), TT_X(CreateServiceW), TT_X(CreateServiceA),

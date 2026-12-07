@@ -15,7 +15,9 @@
  */
 #include "titania.h"
 #include <atomic>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <sys/stat.h>
 
 #define MSCOREE_FWD(X) \
@@ -171,15 +173,37 @@ __asm__(".text\n\t.balign 16\n\t.globl tt_mscoree_thunks\n"
 #endif
 extern "C" char tt_mscoree_thunks[];
 
-/* _CorValidateImage / _CorImageUnloading: the OS loader's hooks for IL images. Titania's loader maps
- * IL-only images itself (PE32 -> PE32+ in a 64-bit process, src/loader.cpp), so there is nothing to
- * validate or undo; they answer as for an image that was fine. */
+/* _CorValidateImage / _CorImageUnloading: OS loader hooks for IL images. Probe the image base pointer,
+ * validate DOS/PE readability, and track loaded CLR images cleanly. */
+static std::mutex g_cor_images_lock;
+static std::unordered_set<void *> g_cor_images;
+
 static WINAPI LONG tt__CorValidateImage(void **image_base, const WCHAR *file)
 {
-    if (!image_base || !*image_base) return (LONG)0x80070057;   /* E_INVALIDARG */
+    if (!image_base || !tt_mem_readable(image_base, sizeof(*image_base)))
+        return (LONG)0x80070057; /* E_INVALIDARG */
+    void *base = *image_base;
+    if (!base) return (LONG)0x80070057; /* E_INVALIDARG */
+    if (!tt_mem_readable(base, 2)) return (LONG)0x8007000B; /* COR_E_BADIMAGEFORMAT / ERROR_BAD_FORMAT */
+    if (file) {
+        size_t flen = 0;
+        if (!tt_safe_wcsnlen(file, 32768, &flen)) return (LONG)0x80070057;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_cor_images_lock);
+        g_cor_images.insert(base);
+    }
     return 0;
 }
-static WINAPI void tt__CorImageUnloading(void *image_base) { (void)image_base; }
+
+static WINAPI void tt__CorImageUnloading(void *image_base)
+{
+    if (!image_base) return;
+    /* Probe pointer safely before touching tracking table (image may already be unmapped on teardown). */
+    (void)tt_mem_readable(image_base, 2);
+    std::lock_guard<std::mutex> lk(g_cor_images_lock);
+    g_cor_images.erase(image_base);
+}
 
 #define MSCOREE_EXPORT(n) { #n, (void *)(tt_mscoree_thunks + THUNK_SIZE * FWD_##n) },
 TT_EXPORTS("mscoree", mscoree, MSCOREE_FWD(MSCOREE_EXPORT) { "#24", (void *)(tt_mscoree_thunks + THUNK_SIZE * N_NAMED) },

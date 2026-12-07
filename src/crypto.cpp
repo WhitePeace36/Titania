@@ -1910,9 +1910,108 @@ static WINAPI NTSTATUS_ tt_SystemFunction032(sf_ustring *data, const sf_ustring 
     return ST_OK;
 }
 
-/* CheckSignatureInFile / SystemFunction035: CSP image signatures are no longer verified since Vista; every
- * file passes */
-static WINAPI BOOL tt_CheckSignatureInFile(const char *file) { (void)file; return TRUE; }
+/* CheckSignatureInFile / SystemFunction035: probe guest path, verify the target exists and is a readable
+ * PE image or ASN.1 DER catalog (or a registered system32 builtin CSP module). */
+static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
+{
+    size_t len = 0;
+    if (!file || !tt_safe_strnlen(file, 1, 32768, &len) || len == 0) {
+        tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+        return FALSE;
+    }
+    char *u8 = tt_a2u(file, (int)len, tt_acp);
+    if (!u8) {
+        tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return FALSE;
+    }
+    std::string path(u8);
+    free(u8);
+
+    auto check_unix_file = [](const char *upath, bool &found_out) -> bool {
+        found_out = false;
+        if (!upath) return false;
+        int fd = open(upath, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(fd);
+            return false;
+        }
+        found_out = true;
+        if (st.st_size < 2) {
+            close(fd);
+            return false;
+        }
+        uint8_t hdr[64] = {};
+        ssize_t got = pread(fd, hdr, sizeof(hdr), 0);
+        if (got < 2) {
+            close(fd);
+            return false;
+        }
+        /* Valid PE image: MZ header + valid e_lfanew pointing to "PE\0\0" */
+        if (hdr[0] == 'M' && hdr[1] == 'Z' && got >= 64) {
+            uint32_t lfanew = 0;
+            memcpy(&lfanew, hdr + 60, sizeof(lfanew));
+            if (lfanew >= 64 && (uint64_t)lfanew + 4 <= (uint64_t)st.st_size) {
+                uint8_t sig[4] = {};
+                if (pread(fd, sig, 4, (off_t)lfanew) == 4 &&
+                    sig[0] == 'P' && sig[1] == 'E' && sig[2] == 0 && sig[3] == 0) {
+                    close(fd);
+                    return true;
+                }
+            }
+        }
+        /* Valid ASN.1 DER catalog (PKCS#7 ContentInfo SEQUENCE tag 0x30) */
+        if (hdr[0] == 0x30 && got >= 4) {
+            close(fd);
+            return true;
+        }
+        close(fd);
+        return false;
+    };
+
+    bool found = false;
+    char *up = tt_win_to_unix(path.c_str());
+    bool ok = check_unix_file(up, found);
+    free(up);
+    if (!found && path.find('\\') == std::string::npos && path.find('/') == std::string::npos) {
+        std::string sys = "C:\\windows\\system32\\" + path;
+        char *usp = tt_win_to_unix(sys.c_str());
+        ok = check_unix_file(usp, found);
+        free(usp);
+    }
+    if (!found) {
+        /* System32/SysWOW64 builtin DLLs (e.g. C:\windows\system32\rsaenh.dll) pass even before stub writeout */
+        std::string low = path;
+        for (char &c : low) {
+            if (c == '/') c = '\\';
+            else if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        }
+        std::string base;
+        if (low.rfind("c:\\windows\\system32\\", 0) == 0) base = low.substr(20);
+        else if (low.rfind("c:\\windows\\syswow64\\", 0) == 0) base = low.substr(20);
+        else if (low.find('\\') == std::string::npos) base = low;
+        if (!base.empty() && base.find('\\') == std::string::npos) {
+            std::string stem = base;
+            if (stem.size() > 4 && stem.substr(stem.size() - 4) == ".dll")
+                stem.resize(stem.size() - 4);
+            if (tt_builtin_lookup(stem.c_str(), "CPAcquireContext") ||
+                tt_builtin_lookup(stem.c_str(), "DllRegisterServer") ||
+                tt_builtin_lookup(stem.c_str(), "CryptAcquireContextW")) {
+                tt_set_last_error(0);
+                return TRUE;
+            }
+        }
+        tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
+        return FALSE;
+    }
+    if (!ok) {
+        tt_set_last_error(13 /* ERROR_INVALID_DATA */);
+        return FALSE;
+    }
+    tt_set_last_error(0);
+    return TRUE;
+}
 
 #include "crypto_ncrypt.inc"
 #include "crypto_ssl.inc"

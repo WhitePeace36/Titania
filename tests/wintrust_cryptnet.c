@@ -4089,9 +4089,10 @@ static void test_cryptsp_sysfn_428(void)
         CHECK(f032(&data, &nokey) != 0, "032 zero-length key fails");
         CHECK(f032(NULL, &key) != 0 && f032(&data, NULL) != 0, "032 NULL args fail");
     }
-    /* CheckSignatureInFile / SystemFunction035: always TRUE since Vista */
+    /* CheckSignatureInFile / SystemFunction035: validates path/file existence and PE/catalog header */
     CHECK(csig("C:\\windows\\system32\\rsaenh.dll") == TRUE, "CheckSignatureInFile");
-    CHECK(f035("C:\\nonexistent.dll") == TRUE, "SystemFunction035");
+    SetLastError(0);
+    CHECK(f035("C:\\nonexistent.dll") == FALSE && GetLastError() == ERROR_FILE_NOT_FOUND, "SystemFunction035 nonexistent");
     FreeLibrary(sp);
 }
 

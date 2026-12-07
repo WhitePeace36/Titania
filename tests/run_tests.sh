@@ -1792,6 +1792,7 @@ run "wine_impl_cng_dbg_tapi_473 (bcrypt 62/62 CNG config, ncrypt 138/138 DPAPI-N
 run "hardening_ovf_lp64_478 (i386/x64 mul/add/signed overflow & LP64 ABI hardening: DPAPI, version, wininet, user32, mmio, gdi, codepage, crypt_asn1, msvcrt __doserrno, cryptnet, updown, propsys)" "HARDENING_OVF_LP64_478 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania hardening_ovf_lp64_478.exe
 run "wine_impl_storage_icu_wsock_475 (windows.storage 82/82 + WinRT streams, icu/icuuc/icuin +18, wsock32 +17 + RNR, shell32 +3, winusb/winmm/advpack stub burn)" "WINE_IMPL_475 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wine_impl_storage_icu_wsock_475.exe
 run "stub_burn_476 (74 burned stubs across 18 DLLs + olecli32 56/56, olesvr32 12/12, wintypes 8/8, urlmon 88/88 EAT & functional parity)" "STUB_BURN_476 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania stub_burn_476.exe
+run "setupapi_and_stubs_477 (setupapi.dll 617/617 Wine .spec EAT closure, SetupDi*/DriverStore*/CM_*/pSetup*, non-stub CheckSignatureInFile/SystemFunction035/Win31/NotifyBootConfigStatus/_CorImageUnloading, msacm32!acmMessage32)" "SETUPAPI_AND_STUBS_477 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania setupapi_and_stubs_477.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

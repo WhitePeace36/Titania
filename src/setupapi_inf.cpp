@@ -6071,6 +6071,1107 @@ WINAPI LONG tt_DriverStoreDeleteDriverPackageA(const char *inf_path, void *unk1,
     return tt_DriverStoreDeleteDriverPackageW(wc(path), unk1, unk2);
 }
 
+/* ---- DriverStoreEnumDriverPackage & remaining setupapi 100% Wine .spec closure ---- */
+
+static std::vector<ustr> collect_driver_store_infs()
+{
+    std::vector<ustr> out;
+    ustr repo = system_dir() + u"\\DriverStore\\FileRepository";
+    char *urepo = tt_win_to_unix(u8(repo).c_str());
+    if (!urepo) return out;
+    if (DIR *d = opendir(urepo)) {
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            ustr sub = repo + u"\\" + utf8_to_u16(de->d_name);
+            char *usub = tt_win_to_unix(u8(sub).c_str());
+            if (!usub) continue;
+            if (DIR *sd = opendir(usub)) {
+                struct dirent *sde;
+                while ((sde = readdir(sd))) {
+                    if (sde->d_name[0] == '.') continue;
+                    std::string fn(sde->d_name);
+                    if (fn.size() >= 4) {
+                        std::string ext = fn.substr(fn.size() - 4);
+                        for (char &ch : ext) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+                        if (ext == ".inf") out.push_back(sub + u"\\" + utf8_to_u16(fn.c_str()));
+                    }
+                }
+                closedir(sd);
+            }
+            free(usub);
+        }
+        closedir(d);
+    }
+    free(urepo);
+    return out;
+}
+
+WINAPI LONG tt_DriverStoreEnumDriverPackageW(BOOL (WINAPI *callback)(const WCHAR *, void *), void *ctx)
+{
+    if (!callback || !tt_mem_readable((const void *)callback, 1)) return HR_E_INVALIDARG;
+    std::vector<ustr> infs_found = collect_driver_store_infs();
+    for (const ustr &p : infs_found) {
+        if (!callback(wc(p), ctx)) break;
+    }
+    return 0;
+}
+
+WINAPI LONG tt_DriverStoreEnumDriverPackageA(BOOL (WINAPI *callback)(const char *, void *), void *ctx)
+{
+    if (!callback || !tt_mem_readable((const void *)callback, 1)) return HR_E_INVALIDARG;
+    std::vector<ustr> infs_found = collect_driver_store_infs();
+    for (const ustr &p : infs_found) {
+        std::string a = u16_to_ansi(p);
+        if (!callback(a.c_str(), ctx)) break;
+    }
+    return 0;
+}
+
+WINAPI BYTE tt_GetCurrentDriverSigningPolicy(BOOL ignore_non_interactive)
+{
+    (void)ignore_non_interactive;
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *qv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto ropen = adv<open_t>("RegOpenKeyExW");
+    auto rqv = adv<qv_t>("RegQueryValueExW");
+    auto rclose = adv<close_t>("RegCloseKey");
+    BYTE policy = 1; /* DRIVERSIGN_WARNING */
+    if (ropen && rqv && rclose) {
+        HANDLE hk = nullptr;
+        if (!ropen((HANDLE)(ULONG_PTR)0x80000002u /* HKLM */,
+                   wc(u"SOFTWARE\\Microsoft\\Driver Signing"), 0, 0x20019 /* KEY_READ */, &hk) && hk) {
+            DWORD ty = 0, sz = 4;
+            BYTE buf[4] = {};
+            if (!rqv(hk, wc(u"Policy"), nullptr, &ty, buf, &sz) && sz >= 1) {
+                if (ty == 3 /* REG_BINARY */ || ty == 4 /* REG_DWORD */) {
+                    if (buf[0] <= 2) policy = buf[0];
+                }
+            }
+            rclose(hk);
+        }
+    }
+    return policy;
+}
+
+#ifdef __x86_64__
+#pragma pack(push, 8)
+#else
+#pragma pack(push, 1)
+#endif
+struct SP_BACKUP_QUEUE_PARAMS_V1_A_ {
+    DWORD cbSize;
+    char FullInfPath[260];
+    INT FilenameOffset;
+};
+struct SP_BACKUP_QUEUE_PARAMS_V2_A_ {
+    DWORD cbSize;
+    char FullInfPath[260];
+    INT FilenameOffset;
+    char ReinstallInstance[260];
+};
+struct SP_BACKUP_QUEUE_PARAMS_V1_W_ {
+    DWORD cbSize;
+    WCHAR FullInfPath[260];
+    INT FilenameOffset;
+};
+struct SP_BACKUP_QUEUE_PARAMS_V2_W_ {
+    DWORD cbSize;
+    WCHAR FullInfPath[260];
+    INT FilenameOffset;
+    WCHAR ReinstallInstance[260];
+};
+#pragma pack(pop)
+static_assert(sizeof(SP_BACKUP_QUEUE_PARAMS_V1_A_) == 268, "SP_BACKUP_QUEUE_PARAMS_V1_A");
+static_assert(sizeof(SP_BACKUP_QUEUE_PARAMS_V2_A_) == 528, "SP_BACKUP_QUEUE_PARAMS_V2_A");
+static_assert(sizeof(SP_BACKUP_QUEUE_PARAMS_V1_W_) == 528, "SP_BACKUP_QUEUE_PARAMS_V1_W");
+static_assert(sizeof(SP_BACKUP_QUEUE_PARAMS_V2_W_) == 1048, "SP_BACKUP_QUEUE_PARAMS_V2_W");
+
+WINAPI BOOL tt_SetupGetBackupInformationW(void *hq, void *params)
+{
+    Queue *q = queue_of(hq);
+    if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    if (!params || !tt_mem_readable(params, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    DWORD cb = 0;
+    memcpy(&cb, params, sizeof(cb));
+    if (cb != sizeof(SP_BACKUP_QUEUE_PARAMS_V1_W_) && cb != sizeof(SP_BACKUP_QUEUE_PARAMS_V2_W_)) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(params, cb)) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    memset((char *)params + sizeof(DWORD), 0, cb - sizeof(DWORD));
+    set_error(ERR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+WINAPI BOOL tt_SetupGetBackupInformationA(void *hq, void *params)
+{
+    Queue *q = queue_of(hq);
+    if (!q) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    if (!params || !tt_mem_readable(params, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    DWORD cb = 0;
+    memcpy(&cb, params, sizeof(cb));
+    if (cb != sizeof(SP_BACKUP_QUEUE_PARAMS_V1_A_) && cb != sizeof(SP_BACKUP_QUEUE_PARAMS_V2_A_)) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(params, cb)) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    memset((char *)params + sizeof(DWORD), 0, cb - sizeof(DWORD));
+    set_error(ERR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+WINAPI BOOL tt_SetupGetInfSections(void *hinf, WCHAR *buf, UINT buf_size, UINT *req_size)
+{
+    Inf *f = inf_of(hinf);
+    if (!f) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    if (req_size && !tt_mem_writable(req_size, sizeof(*req_size))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!buf && buf_size != 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (buf && buf_size > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
+            set_error(ERR_INVALID_USER_BUFFER);
+            return FALSE;
+        }
+    }
+    std::vector<WCHAR> msz;
+    std::set<ustr> seen;
+    for (const Inf *cur = f; cur; cur = cur->next) {
+        for (const auto &sec : cur->sections) {
+            ustr low = fold(sec.name);
+            if (!seen.insert(low).second) continue;
+            msz.insert(msz.end(), sec.name.begin(), sec.name.end());
+            msz.push_back(0);
+        }
+    }
+    msz.push_back(0);
+    UINT need = (UINT)msz.size();
+    if (req_size) *req_size = need;
+    if (!buf) { set_error(0); return TRUE; }
+    if (buf_size < need) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(buf, msz.data(), (size_t)need * sizeof(WCHAR));
+    set_error(0);
+    return TRUE;
+}
+
+static bool lookup_single_source_file_size(void *hinf, const ustr &fname, uint64_t &size_out)
+{
+    Inf *h = inf_of(hinf);
+    if (!h) return false;
+    INFCONTEXT c;
+    if (find_decorated(h, u"SourceDisksFiles", fname, &c)) {
+        INT sz = 0;
+        if (tt_SetupGetIntField(&c, 3, &sz) && sz >= 0) {
+            size_out = (uint64_t)(uint32_t)sz;
+            return true;
+        }
+        /* Field 3 missing: check disk file relative to INF dir */
+        {
+            WCHAR sub[MAX_PATH_] = {};
+            ustr subdir;
+            if (tt_SetupGetStringFieldW(&c, 2, sub, MAX_PATH_, nullptr) && *sub) subdir = wz(sub);
+            ustr full = join(subdir.empty() ? dir_of(h->path) : join(dir_of(h->path), subdir), fname);
+            char *up = tt_win_to_unix(u8(full).c_str());
+            if (up) {
+                struct stat st{};
+                bool ok = (stat(up, &st) == 0 && S_ISREG(st.st_mode));
+                free(up);
+                if (ok) { size_out = (uint64_t)st.st_size; return true; }
+            }
+        }
+        /* Entry exists in SourceDisksFiles without explicit size: default 0 */
+        size_out = 0;
+        return true;
+    }
+    return false;
+}
+
+static BOOL get_source_file_size_impl(void *hinf, INFCONTEXT *ctx, const ustr *fname_in,
+                                      const ustr *section_in, DWORD *size_out, UINT rounding)
+{
+    Inf *h = inf_of(hinf);
+    if (!h) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    if (!size_out || !tt_mem_writable(size_out, sizeof(*size_out))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    uint64_t total = 0;
+    auto round_add = [&](uint64_t s) -> bool {
+        if (rounding > 1) {
+            uint64_t r = (uint64_t)rounding;
+            if (s > UINT64_MAX - (r - 1)) return false;
+            s = ((s + r - 1) / r) * r;
+        }
+        if (s > UINT32_MAX || total > UINT32_MAX - s) return false;
+        total += s;
+        return true;
+    };
+    if (section_in && !section_in->empty()) {
+        INFCONTEXT lc;
+        if (!find_first(hinf, *section_in, nullptr, &lc)) { set_error(E_SECTION_NOT_FOUND); return FALSE; }
+        do {
+            WCHAR b[MAX_PATH_] = {};
+            ustr fn;
+            if (tt_SetupGetStringFieldW(&lc, 2, b, MAX_PATH_, nullptr) && *b) fn = wz(b);
+            else if (tt_SetupGetStringFieldW(&lc, 1, b, MAX_PATH_, nullptr) && *b) fn = wz(b);
+            if (!fn.empty()) {
+                uint64_t sz = 0;
+                if (!lookup_single_source_file_size(hinf, fn, sz)) { set_error(E_LINE_NOT_FOUND); return FALSE; }
+                if (!round_add(sz)) { set_error(ERR_INVALID_DATA); return FALSE; }
+            }
+        } while (tt_SetupFindNextLine(&lc, &lc));
+    } else {
+        ustr fn;
+        if (fname_in && !fname_in->empty()) {
+            fn = *fname_in;
+        } else if (ctx) {
+            if (!tt_mem_readable(ctx, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+            WCHAR b[MAX_PATH_] = {};
+            if (tt_SetupGetStringFieldW(ctx, 2, b, MAX_PATH_, nullptr) && *b) fn = wz(b);
+            else if (tt_SetupGetStringFieldW(ctx, 1, b, MAX_PATH_, nullptr) && *b) fn = wz(b);
+        }
+        if (fn.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        uint64_t sz = 0;
+        if (!lookup_single_source_file_size(hinf, fn, sz)) { set_error(E_LINE_NOT_FOUND); return FALSE; }
+        if (!round_add(sz)) { set_error(ERR_INVALID_DATA); return FALSE; }
+    }
+    *size_out = (DWORD)total;
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI BOOL tt_SetupGetSourceFileSizeW(void *hinf, INFCONTEXT *ctx, const WCHAR *fname,
+                                       const WCHAR *section, DWORD *file_size, UINT rounding)
+{
+    ustr fn, sec;
+    if (fname && !probe_wstr_in(fname, fn)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (section && !probe_wstr_in(section, sec)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return get_source_file_size_impl(hinf, ctx, fname ? &fn : nullptr, section ? &sec : nullptr, file_size, rounding);
+}
+
+WINAPI BOOL tt_SetupGetSourceFileSizeA(void *hinf, INFCONTEXT *ctx, const char *fname,
+                                       const char *section, DWORD *file_size, UINT rounding)
+{
+    ustr fn, sec;
+    if (fname && !probe_astr_in(fname, fn)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (section && !probe_astr_in(section, sec)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return get_source_file_size_impl(hinf, ctx, fname ? &fn : nullptr, section ? &sec : nullptr, file_size, rounding);
+}
+
+WINAPI BOOL tt_SetupInstallServicesFromInfSectionExW(void *hinf, const WCHAR *section, DWORD flags,
+                                                     void *dev_set, void *dev_data, void *res1, void *res2)
+{
+    (void)dev_set;
+    if (res1 || res2) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (dev_data && !tt_mem_readable(dev_data, sizeof(DWORD))) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    ustr sec;
+    if (!section || !probe_wstr_in(section, sec) || sec.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return tt_SetupInstallServicesFromInfSectionW(hinf, wc(sec), flags);
+}
+
+WINAPI BOOL tt_SetupInstallServicesFromInfSectionExA(void *hinf, const char *section, DWORD flags,
+                                                     void *dev_set, void *dev_data, void *res1, void *res2)
+{
+    (void)dev_set;
+    if (res1 || res2) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (dev_data && !tt_mem_readable(dev_data, sizeof(DWORD))) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    ustr sec;
+    if (!section || !probe_astr_in(section, sec) || sec.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return tt_SetupInstallServicesFromInfSectionW(hinf, wc(sec), flags);
+}
+
+WINAPI BOOL tt_SetupSetDirectoryIdExW(void *hinf, DWORD id, const WCHAR *dir, DWORD flags, DWORD res1, void *res2)
+{
+    if (res1 || res2 || (flags & ~1u /* SETDIRID_NOT_FULL_PATH */)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr d;
+    if (dir && !probe_wstr_in(dir, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return set_dirid(hinf, id, dir ? &d : nullptr);
+}
+
+WINAPI BOOL tt_SetupSetDirectoryIdExA(void *hinf, DWORD id, const char *dir, DWORD flags, DWORD res1, void *res2)
+{
+    if (res1 || res2 || (flags & ~1u /* SETDIRID_NOT_FULL_PATH */)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr d;
+    if (dir && !probe_astr_in(dir, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    return set_dirid(hinf, id, dir ? &d : nullptr);
+}
+
+static std::mutex g_plat_override_lock;
+static ustr g_plat_override;
+
+WINAPI BOOL tt_SetupSetPlatformPathOverrideW(const WCHAR *override_path)
+{
+    ustr s;
+    if (override_path && !probe_wstr_in(override_path, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    std::lock_guard<std::mutex> l(g_plat_override_lock);
+    g_plat_override = override_path ? s : ustr();
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI BOOL tt_SetupSetPlatformPathOverrideA(const char *override_path)
+{
+    ustr s;
+    if (override_path && !probe_astr_in(override_path, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    std::lock_guard<std::mutex> l(g_plat_override_lock);
+    g_plat_override = override_path ? s : ustr();
+    set_error(0);
+    return TRUE;
+}
+
+/* ---- SetupAPI pSetup* & Win2K/XP utility helpers ---- */
+
+WINAPI BOOL tt_ConcatenatePaths(WCHAR *target, const WCHAR *path, DWORD target_buf_size, DWORD *req_size)
+{
+    if (req_size && !tt_mem_writable(req_size, sizeof(*req_size))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr t, p;
+    if (!target || !probe_wstr_in(target, t)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!path || !probe_wstr_in(path, p)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (target_buf_size > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)target_buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(target, bytes)) {
+            set_error(ERR_INVALID_USER_BUFFER);
+            return FALSE;
+        }
+    }
+    ustr joined;
+    if (t.empty()) joined = p;
+    else if (p.empty()) joined = t;
+    else {
+        while (!t.empty() && (t.back() == u'\\' || t.back() == u'/')) t.pop_back();
+        size_t ps = 0;
+        while (ps < p.size() && (p[ps] == u'\\' || p[ps] == u'/')) ps++;
+        joined = t + u"\\" + p.substr(ps);
+    }
+    DWORD need = (DWORD)joined.size() + 1;
+    if (req_size) *req_size = need;
+    if (target_buf_size < need) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+    memcpy(target, joined.c_str(), (size_t)need * sizeof(WCHAR));
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI const WCHAR *tt_MyGetFileTitle(const WCHAR *path)
+{
+    if (!path) return nullptr;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(path, 32768, &len)) return nullptr;
+    const WCHAR *last = path;
+    for (size_t i = 0; i < len; i++) {
+        if (path[i] == u'\\' || path[i] == u'/' || path[i] == u':')
+            last = path + i + 1;
+    }
+    return last;
+}
+
+WINAPI BOOL tt_StringTableEnum(void *h, void *extra_buf, DWORD extra_buf_size,
+                               BOOL (WINAPI *cb)(void *, DWORD, const WCHAR *, void *, DWORD, LPARAM),
+                               LPARAM lparam)
+{
+    SetupStringTable *t = (SetupStringTable *)h;
+    if (!t || !cb || !tt_mem_readable((const void *)cb, 1)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (extra_buf_size > 0 && (!extra_buf || !tt_mem_writable(extra_buf, extra_buf_size))) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+    struct SnapEntry { uint32_t id; ustr str; std::vector<BYTE> extra; };
+    std::vector<SnapEntry> snap;
+    {
+        std::lock_guard<std::mutex> l(g_st_lock);
+        if (!g_st_tables.count(t) || !t->data) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+        uint32_t off = ST_HEADER_BYTES;
+        while (off < t->nextoffset) {
+            size_t wlen = 0;
+            if (!st_valid_id(t, off, &wlen)) break;
+            const WCHAR *s = (const WCHAR *)(t->data + off + sizeof(uint32_t));
+            SnapEntry e;
+            e.id = off;
+            e.str.assign((const char16_t *)s, wlen);
+            if (t->max_extra_size > 0) {
+                const BYTE *ex = (const BYTE *)(t->data + off + sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR));
+                e.extra.assign(ex, ex + t->max_extra_size);
+            }
+            snap.push_back(std::move(e));
+            uint32_t rec = (uint32_t)(sizeof(uint32_t) + (wlen + 1) * sizeof(WCHAR) + t->max_extra_size);
+            if (rec == 0 || off > t->nextoffset - rec) break;
+            off += rec;
+        }
+    }
+    for (const auto &e : snap) {
+        DWORD copy_sz = 0;
+        void *ex_ptr = nullptr;
+        if (extra_buf && extra_buf_size > 0 && !e.extra.empty()) {
+            copy_sz = std::min<DWORD>(extra_buf_size, (DWORD)e.extra.size());
+            memcpy(extra_buf, e.extra.data(), copy_sz);
+            ex_ptr = extra_buf;
+        }
+        if (!cb(h, e.id, wc(e.str), ex_ptr, copy_sz, lparam)) break;
+    }
+    return TRUE;
+}
+
+struct STRING_TO_DATA_ {
+    const WCHAR *String;
+    UINT Data;
+};
+
+WINAPI BOOL tt_LookUpStringInTable(const STRING_TO_DATA_ *table, const WCHAR *str, UINT *data_out)
+{
+    if (!table || !str || !data_out || !tt_mem_writable(data_out, sizeof(*data_out))) return FALSE;
+    ustr target;
+    if (!probe_wstr_in(str, target)) return FALSE;
+    for (size_t i = 0; i < 4096; i++) {
+        if (!tt_mem_readable(&table[i], sizeof(STRING_TO_DATA_))) return FALSE;
+        if (!table[i].String) return FALSE;
+        ustr cur;
+        if (!probe_wstr_in(table[i].String, cur)) return FALSE;
+        if (ieq(cur, target)) {
+            *data_out = table[i].Data;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static bool parse_guid_u16(const ustr &s, GUID_ &out)
+{
+    size_t i = 0, n = s.size();
+    if (n == 38 && s[0] == u'{' && s[37] == u'}') { i = 1; n = 36; }
+    else if (n != 36) return false;
+    auto hex = [&](size_t pos, size_t cnt, uint32_t &v) -> bool {
+        v = 0;
+        for (size_t k = 0; k < cnt; k++) {
+            char16_t c = s[pos + k];
+            uint32_t d;
+            if (c >= u'0' && c <= u'9') d = (uint32_t)(c - u'0');
+            else if (c >= u'a' && c <= u'f') d = (uint32_t)(c - u'a' + 10);
+            else if (c >= u'A' && c <= u'F') d = (uint32_t)(c - u'A' + 10);
+            else return false;
+            v = (v << 4) | d;
+        }
+        return true;
+    };
+    if (s[i + 8] != u'-' || s[i + 13] != u'-' || s[i + 18] != u'-' || s[i + 23] != u'-') return false;
+    uint32_t d1 = 0, d2 = 0, d3 = 0;
+    if (!hex(i, 8, d1) || !hex(i + 9, 4, d2) || !hex(i + 14, 4, d3)) return false;
+    out.d1 = d1;
+    out.d2 = (WORD)d2;
+    out.d3 = (WORD)d3;
+    const size_t offs[8] = { 19, 21, 24, 26, 28, 30, 32, 34 };
+    for (int k = 0; k < 8; k++) {
+        uint32_t b = 0;
+        if (!hex(i + offs[k], 2, b)) return false;
+        out.d4[k] = (BYTE)b;
+    }
+    return true;
+}
+
+WINAPI DWORD tt_pSetupGuidFromString(const WCHAR *guid_str, GUID_ *guid_out)
+{
+    if (!guid_out || !tt_mem_writable(guid_out, sizeof(*guid_out))) return ERR_INVALID_USER_BUFFER;
+    ustr s;
+    if (!guid_str || !probe_wstr_in(guid_str, s)) return ERR_INVALID_PARAMETER;
+    GUID_ g{};
+    if (!parse_guid_u16(s, g)) return ERR_INVALID_DATA;
+    memcpy(guid_out, &g, sizeof(g));
+    return 0;
+}
+
+WINAPI DWORD tt_pSetupStringFromGuid(const GUID_ *guid, WCHAR *buf, DWORD buf_size)
+{
+    if (!guid || !tt_mem_readable(guid, sizeof(*guid))) return ERR_INVALID_USER_BUFFER;
+    if (buf_size < 39) return ERR_INSUFFICIENT_BUFFER;
+    size_t bytes = 0;
+    if (!buf || !tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return ERR_INVALID_USER_BUFFER;
+    GUID_ g{};
+    memcpy(&g, guid, sizeof(g));
+    char tmp[40];
+    snprintf(tmp, sizeof(tmp), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
+             (unsigned)g.d4[0], (unsigned)g.d4[1], (unsigned)g.d4[2], (unsigned)g.d4[3],
+             (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
+    for (int i = 0; i < 39; i++) buf[i] = (WCHAR)(unsigned char)tmp[i];
+    return 0;
+}
+
+WINAPI BOOL tt_pSetupIsGuidNull(const GUID_ *guid)
+{
+    if (!guid || !tt_mem_readable(guid, sizeof(*guid))) return FALSE;
+    BYTE z[sizeof(GUID_)] = {};
+    return memcmp(guid, z, sizeof(GUID_)) == 0 ? TRUE : FALSE;
+}
+
+WINAPI DWORD tt_pSetupMakeSurePathExists(const WCHAR *full_spec)
+{
+    ustr p;
+    if (!full_spec || !probe_wstr_in(full_spec, p) || p.empty()) return ERR_INVALID_PARAMETER;
+    ustr d = dir_of(p);
+    if (d.empty()) return 0;
+    if (!make_dirs(d)) return last_error() ? last_error() : ERR_PATH_NOT_FOUND;
+    return 0;
+}
+
+WINAPI DWORD tt_DelimStringToMultiSz(WCHAR *str, DWORD str_size, WCHAR delim)
+{
+    if (!str || str_size == 0) return 0;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)str_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(str, bytes)) return 0;
+    DWORD count = 0;
+    bool in_tok = false;
+    for (DWORD i = 0; i < str_size; i++) {
+        if (str[i] == 0) {
+            if (in_tok) { count++; in_tok = false; }
+            break;
+        }
+        if (str[i] == delim) {
+            str[i] = 0;
+            if (in_tok) { count++; in_tok = false; }
+        } else {
+            in_tok = true;
+        }
+    }
+    if (in_tok) count++;
+    return count;
+}
+
+WINAPI BOOL tt_AppendStringToMultiSz(HANDLE key, const WCHAR *subkey, DWORD reserved,
+                                     const WCHAR *val_name, const WCHAR *str, BOOL allow_dups)
+{
+    (void)reserved;
+    ustr sub, vn, s;
+    if (subkey && !probe_wstr_in(subkey, sub)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (val_name && !probe_wstr_in(val_name, vn)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!str || !probe_wstr_in(str, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *qv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto rcreate = adv<create_t>("RegCreateKeyExW");
+    auto rqv = adv<qv_t>("RegQueryValueExW");
+    auto rsetv = adv<setv_t>("RegSetValueExW");
+    auto rclose = adv<close_t>("RegCloseKey");
+    if (!rcreate || !rqv || !rsetv || !rclose) { set_error(ERR_INVALID_FUNCTION); return FALSE; }
+    HANDLE target = key;
+    bool close_target = false;
+    if (!sub.empty()) {
+        LONG r = rcreate(key, wc(sub), 0, nullptr, 0, 0xF003Fu /* KEY_ALL_ACCESS */, nullptr, &target, nullptr);
+        if (r) { set_error((DWORD)r); return FALSE; }
+        close_target = true;
+    }
+    std::vector<ustr> items;
+    DWORD ty = 0, sz = 0;
+    if (!rqv(target, val_name ? wc(vn) : nullptr, nullptr, &ty, nullptr, &sz) && ty == 7 && sz >= 2) {
+        std::vector<WCHAR> cur(sz / 2 + 2, 0);
+        if (!rqv(target, val_name ? wc(vn) : nullptr, nullptr, &ty, (BYTE *)cur.data(), &sz)) {
+            const WCHAR *p = cur.data();
+            while (*p) {
+                ustr item = wz(p);
+                items.push_back(item);
+                p += item.size() + 1;
+            }
+        }
+    }
+    bool dup = false;
+    if (!allow_dups) {
+        for (const auto &it : items) if (ieq(it, s)) { dup = true; break; }
+    }
+    if (!dup) items.push_back(s);
+    std::vector<WCHAR> msz;
+    for (const auto &it : items) {
+        msz.insert(msz.end(), it.begin(), it.end());
+        msz.push_back(0);
+    }
+    msz.push_back(0);
+    LONG r = rsetv(target, val_name ? wc(vn) : nullptr, 0, 7 /* REG_MULTI_SZ */,
+                   (const BYTE *)msz.data(), (DWORD)(msz.size() * sizeof(WCHAR)));
+    if (close_target) rclose(target);
+    if (r) { set_error((DWORD)r); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+
+WINAPI void tt_FreeStringArray(WCHAR **arr, UINT count)
+{
+    if (!arr) return;
+    size_t bytes = 0;
+    if (count > 0 && tt::checked_mul((size_t)count, sizeof(WCHAR *), &bytes) && tt_mem_readable(arr, bytes)) {
+        for (UINT i = 0; i < count; i++) {
+            if (arr[i]) tt_MyFree(arr[i]);
+        }
+    }
+    tt_MyFree(arr);
+}
+
+WINAPI DWORD tt_QueryMultiSzValueToArray(HANDLE root, const WCHAR *subkey, const WCHAR *val_name,
+                                         WCHAR ***arr_out, UINT *count_out, BOOL fail_if_missing)
+{
+    if (!arr_out || !tt_mem_writable(arr_out, sizeof(*arr_out)) ||
+        !count_out || !tt_mem_writable(count_out, sizeof(*count_out)))
+        return ERR_INVALID_PARAMETER;
+    *arr_out = nullptr;
+    *count_out = 0;
+    ustr sub, vn;
+    if (subkey && !probe_wstr_in(subkey, sub)) return ERR_INVALID_PARAMETER;
+    if (val_name && !probe_wstr_in(val_name, vn)) return ERR_INVALID_PARAMETER;
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *qv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto ropen = adv<open_t>("RegOpenKeyExW");
+    auto rqv = adv<qv_t>("RegQueryValueExW");
+    auto rclose = adv<close_t>("RegCloseKey");
+    if (!ropen || !rqv || !rclose) return ERR_INVALID_FUNCTION;
+    HANDLE hk = root;
+    bool close_hk = false;
+    if (!sub.empty()) {
+        LONG r = ropen(root, wc(sub), 0, 0x20019 /* KEY_READ */, &hk);
+        if (r) return fail_if_missing ? (DWORD)r : 0;
+        close_hk = true;
+    }
+    DWORD ty = 0, sz = 0;
+    LONG r = rqv(hk, val_name ? wc(vn) : nullptr, nullptr, &ty, nullptr, &sz);
+    if (r) {
+        if (close_hk) rclose(hk);
+        return fail_if_missing ? (DWORD)r : 0;
+    }
+    if (ty != 7 /* REG_MULTI_SZ */) {
+        if (close_hk) rclose(hk);
+        return ERR_INVALID_DATA;
+    }
+    std::vector<WCHAR> raw(sz / 2 + 2, 0);
+    if (sz > 0) rqv(hk, val_name ? wc(vn) : nullptr, nullptr, &ty, (BYTE *)raw.data(), &sz);
+    if (close_hk) rclose(hk);
+    std::vector<ustr> strs;
+    const WCHAR *p = raw.data();
+    while (*p) {
+        ustr s = wz(p);
+        strs.push_back(s);
+        p += s.size() + 1;
+    }
+    if (strs.empty()) return 0;
+    size_t arr_bytes = 0;
+    if (!tt::checked_mul(strs.size(), sizeof(WCHAR *), &arr_bytes) || arr_bytes > UINT32_MAX)
+        return ERR_NOT_ENOUGH_MEMORY;
+    WCHAR **arr = (WCHAR **)tt_MyMalloc((DWORD)arr_bytes);
+    if (!arr) return ERR_NOT_ENOUGH_MEMORY;
+    memset(arr, 0, arr_bytes);
+    for (size_t i = 0; i < strs.size(); i++) {
+        size_t sbytes = (strs[i].size() + 1) * sizeof(WCHAR);
+        arr[i] = (WCHAR *)tt_MyMalloc((DWORD)sbytes);
+        if (!arr[i]) { tt_FreeStringArray(arr, (UINT)i); return ERR_NOT_ENOUGH_MEMORY; }
+        memcpy(arr[i], strs[i].c_str(), sbytes);
+    }
+    *arr_out = arr;
+    *count_out = (UINT)strs.size();
+    return 0;
+}
+
+WINAPI DWORD tt_SetArrayToMultiSzValue(HANDLE root, const WCHAR *subkey, const WCHAR *val_name,
+                                       WCHAR **arr, UINT count)
+{
+    ustr sub, vn;
+    if (subkey && !probe_wstr_in(subkey, sub)) return ERR_INVALID_PARAMETER;
+    if (val_name && !probe_wstr_in(val_name, vn)) return ERR_INVALID_PARAMETER;
+    std::vector<WCHAR> msz;
+    if (count > 0) {
+        size_t bytes = 0;
+        if (!arr || !tt::checked_mul((size_t)count, sizeof(WCHAR *), &bytes) || !tt_mem_readable(arr, bytes))
+            return ERR_INVALID_PARAMETER;
+        for (UINT i = 0; i < count; i++) {
+            ustr s;
+            if (!arr[i] || !probe_wstr_in(arr[i], s)) return ERR_INVALID_PARAMETER;
+            msz.insert(msz.end(), s.begin(), s.end());
+            msz.push_back(0);
+        }
+    }
+    msz.push_back(0);
+    typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto rcreate = adv<create_t>("RegCreateKeyExW");
+    auto rsetv = adv<setv_t>("RegSetValueExW");
+    auto rclose = adv<close_t>("RegCloseKey");
+    if (!rcreate || !rsetv || !rclose) return ERR_INVALID_FUNCTION;
+    HANDLE hk = root;
+    bool close_hk = false;
+    if (!sub.empty()) {
+        LONG r = rcreate(root, wc(sub), 0, nullptr, 0, 0xF003Fu /* KEY_ALL_ACCESS */, nullptr, &hk, nullptr);
+        if (r) return (DWORD)r;
+        close_hk = true;
+    }
+    LONG r = rsetv(hk, val_name ? wc(vn) : nullptr, 0, 7 /* REG_MULTI_SZ */,
+                   (const BYTE *)msz.data(), (DWORD)(msz.size() * sizeof(WCHAR)));
+    if (close_hk) rclose(hk);
+    return (DWORD)r;
+}
+
+struct TEXTFILE_READ_BUFFER_ {
+    const WCHAR *TextBuffer;
+    DWORD TextBufferSize;
+    HANDLE FileHandle;
+    HANDLE MappingHandle;
+    void *ViewAddress;
+};
+
+WINAPI DWORD tt_ReadAsciiOrUnicodeTextFile(HANDLE hfile, TEXTFILE_READ_BUFFER_ *result)
+{
+    if (!result || !tt_mem_writable(result, sizeof(*result))) return ERR_INVALID_PARAMETER;
+    memset(result, 0, sizeof(*result));
+    if (!hfile || hfile == (HANDLE)(intptr_t)-1) return ERR_INVALID_HANDLE;
+    typedef DWORD (WINAPI *gfs_t)(HANDLE, DWORD *);
+    typedef BOOL (WINAPI *rf_t)(HANDLE, void *, DWORD, DWORD *, void *);
+    auto gfs = k32<gfs_t>("GetFileSize");
+    auto rf = k32<rf_t>("ReadFile");
+    if (!gfs || !rf) return ERR_INVALID_FUNCTION;
+    DWORD hi = 0;
+    DWORD lo = gfs(hfile, &hi);
+    if (lo == 0xFFFFFFFFu && last_error() != 0) return last_error();
+    if (hi != 0 || lo > 64u * 1024u * 1024u) return ERR_NOT_ENOUGH_MEMORY;
+    std::string raw(lo, '\0');
+    DWORD got = 0;
+    if (lo > 0 && !rf(hfile, raw.data(), lo, &got, nullptr)) return last_error() ? last_error() : ERR_INVALID_DATA;
+    raw.resize(got);
+    ustr wide;
+    if (raw.size() >= 2 && (BYTE)raw[0] == 0xFF && (BYTE)raw[1] == 0xFE) {
+        size_t n = (raw.size() - 2) / 2;
+        wide.resize(n);
+        if (n) memcpy(wide.data(), raw.data() + 2, n * 2);
+    } else {
+        wide = from_a(raw.c_str());
+    }
+    size_t wbytes = (wide.size() + 1) * sizeof(WCHAR);
+    WCHAR *buf = (WCHAR *)tt_MyMalloc((DWORD)wbytes);
+    if (!buf) return ERR_NOT_ENOUGH_MEMORY;
+    memcpy(buf, wide.c_str(), wbytes);
+    result->TextBuffer = buf;
+    result->TextBufferSize = (DWORD)wide.size();
+    result->FileHandle = hfile;
+    return 0;
+}
+
+WINAPI BOOL tt_DestroyTextFileReadBuffer(TEXTFILE_READ_BUFFER_ *rb)
+{
+    if (!rb || !tt_mem_writable(rb, sizeof(*rb))) return FALSE;
+    if (rb->TextBuffer) tt_MyFree((void *)rb->TextBuffer);
+    memset(rb, 0, sizeof(*rb));
+    return TRUE;
+}
+
+WINAPI DWORD tt_GetSetFileTimestamp(const WCHAR *filename, void *ft_create, void *ft_access,
+                                    void *ft_write, BOOLEAN set_time)
+{
+    ustr path;
+    if (!filename || !probe_wstr_in(filename, path) || path.empty()) return ERR_INVALID_PARAMETER;
+    if (ft_create && !(set_time ? tt_mem_readable(ft_create, 8) : tt_mem_writable(ft_create, 8)))
+        return ERR_INVALID_USER_BUFFER;
+    if (ft_access && !(set_time ? tt_mem_readable(ft_access, 8) : tt_mem_writable(ft_access, 8)))
+        return ERR_INVALID_USER_BUFFER;
+    if (ft_write && !(set_time ? tt_mem_readable(ft_write, 8) : tt_mem_writable(ft_write, 8)))
+        return ERR_INVALID_USER_BUFFER;
+    typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *ft_t)(HANDLE, void *, void *, void *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    auto cf = k32<cf_t>("CreateFileW");
+    auto ch = k32<ch_t>("CloseHandle");
+    if (!cf || !ch) return ERR_INVALID_FUNCTION;
+    HANDLE hf = cf(wc(path), set_time ? 0x40000000u /* GENERIC_WRITE */ : 0x80000000u /* GENERIC_READ */,
+                   7u /* FILE_SHARE_READ|WRITE|DELETE */, nullptr, 3u /* OPEN_EXISTING */, 0, nullptr);
+    if (hf == (HANDLE)(intptr_t)-1) return last_error() ? last_error() : ERR_FILE_NOT_FOUND;
+    BOOL ok = FALSE;
+    if (set_time) {
+        auto sft = k32<ft_t>("SetFileTime");
+        ok = sft ? sft(hf, ft_create, ft_access, ft_write) : FALSE;
+    } else {
+        auto gft = k32<ft_t>("GetFileTime");
+        ok = gft ? gft(hf, ft_create, ft_access, ft_write) : FALSE;
+    }
+    DWORD err = ok ? 0 : (last_error() ? last_error() : ERR_INVALID_DATA);
+    ch(hf);
+    return err;
+}
+
+WINAPI BOOL tt_GetVersionInfoFromImage(const WCHAR *filename, uint64_t *version_out, WORD *lang_out)
+{
+    ustr path;
+    if (!filename || !probe_wstr_in(filename, path) || path.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (version_out && !tt_mem_writable(version_out, sizeof(*version_out))) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    if (lang_out && !tt_mem_writable(lang_out, sizeof(*lang_out))) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+    typedef DWORD (WINAPI *gvis_t)(const WCHAR *, DWORD *);
+    typedef BOOL (WINAPI *gvi_t)(const WCHAR *, DWORD, DWORD, void *);
+    typedef BOOL (WINAPI *vqv_t)(const void *, const WCHAR *, void **, UINT *);
+    auto gvis = (gvis_t)tt_builtin_lookup("version", "GetFileVersionInfoSizeW");
+    auto gvi = (gvi_t)tt_builtin_lookup("version", "GetFileVersionInfoW");
+    auto vqv = (vqv_t)tt_builtin_lookup("version", "VerQueryValueW");
+    if (!gvis || !gvi || !vqv) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    DWORD dummy = 0;
+    DWORD sz = gvis(wc(path), &dummy);
+    if (!sz) return FALSE;
+    std::vector<BYTE> buf(sz);
+    if (!gvi(wc(path), 0, sz, buf.data())) return FALSE;
+    void *ffi = nullptr;
+    UINT flen = 0;
+    if (vqv(buf.data(), wc(u"\\"), &ffi, &flen) && ffi && flen >= 16) {
+        DWORD ms = 0, ls = 0;
+        memcpy(&ms, (const BYTE *)ffi + 8, 4);
+        memcpy(&ls, (const BYTE *)ffi + 12, 4);
+        if (version_out) *version_out = ((uint64_t)ms << 32) | ls;
+    }
+    if (lang_out) {
+        void *tr = nullptr;
+        UINT tlen = 0;
+        if (vqv(buf.data(), wc(u"\\VarFileInfo\\Translation"), &tr, &tlen) && tr && tlen >= 2)
+            memcpy(lang_out, tr, 2);
+        else
+            *lang_out = 0x0409;
+    }
+    return TRUE;
+}
+
+WINAPI BOOL tt_GetNewInfName(const WCHAR *dir, BOOL pnf, WCHAR *out_name, DWORD out_size)
+{
+    ustr d;
+    if (!dir || !probe_wstr_in(dir, d) || d.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    size_t bytes = 0;
+    if (!out_name || out_size == 0 || !tt::checked_mul((size_t)out_size, sizeof(WCHAR), &bytes) ||
+        !tt_mem_writable(out_name, bytes)) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+    const ustr ext = pnf ? u".pnf" : u".inf";
+    for (unsigned i = 0; i < 10000; i++) {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "oem%u", i);
+        ustr cand = join(d, utf8_to_u16(nm) + ext);
+        if (!exists(cand)) {
+            if (cand.size() + 1 > out_size) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+            memcpy(out_name, cand.c_str(), (cand.size() + 1) * sizeof(WCHAR));
+            set_error(0);
+            return TRUE;
+        }
+    }
+    set_error(ERR_NOT_ENOUGH_MEMORY);
+    return FALSE;
+}
+
+WINAPI BOOL tt_InfIsFromOemLocation(const WCHAR *inf_name, BOOL *is_oem)
+{
+    ustr p;
+    if (!inf_name || !probe_wstr_in(inf_name, p) || !is_oem || !tt_mem_writable(is_oem, sizeof(*is_oem))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    ustr inf_prefix = fold(windows_dir() + u"\\inf\\");
+    ustr fp = fold(full_path(p));
+    ustr base = fold(base_of(fp));
+    bool in_windir_inf = (fp.rfind(inf_prefix, 0) == 0);
+    bool is_oem_name = (base.rfind(u"oem", 0) == 0);
+    *is_oem = (!in_windir_inf || is_oem_name) ? TRUE : FALSE;
+    return TRUE;
+}
+
+WINAPI DWORD tt_AcquireSCMLock(HANDLE hscm, void **lock_out)
+{
+    if (!lock_out || !tt_mem_writable(lock_out, sizeof(*lock_out))) return ERR_INVALID_PARAMETER;
+    *lock_out = nullptr;
+    typedef void *(WINAPI *lsc_t)(HANDLE);
+    auto lsc = adv<lsc_t>("LockServiceDatabase");
+    if (!lsc) return ERR_INVALID_FUNCTION;
+    void *lk = lsc(hscm);
+    if (!lk) return last_error() ? last_error() : ERR_ACCESS_DENIED;
+    *lock_out = lk;
+    return 0;
+}
+
+WINAPI DWORD tt_RetrieveServiceConfig(HANDLE hsvc, void **cfg_out)
+{
+    if (!cfg_out || !tt_mem_writable(cfg_out, sizeof(*cfg_out))) return ERR_INVALID_PARAMETER;
+    *cfg_out = nullptr;
+    typedef BOOL (WINAPI *qsc_t)(HANDLE, void *, DWORD, DWORD *);
+    auto qsc = adv<qsc_t>("QueryServiceConfigW");
+    if (!qsc) return ERR_INVALID_FUNCTION;
+    DWORD need = 0;
+    qsc(hsvc, nullptr, 0, &need);
+    if (need == 0) return last_error() ? last_error() : ERR_INVALID_HANDLE;
+    void *buf = tt_MyMalloc(need);
+    if (!buf) return ERR_NOT_ENOUGH_MEMORY;
+    if (!qsc(hsvc, buf, need, &need)) {
+        DWORD err = last_error() ? last_error() : ERR_INVALID_DATA;
+        tt_MyFree(buf);
+        return err;
+    }
+    *cfg_out = buf;
+    return 0;
+}
+
+WINAPI DWORD tt_MultiSzFromSearchControl(DWORD search_ctrl, WCHAR *msz, DWORD *len_out)
+{
+    (void)search_ctrl;
+    if (!len_out || !tt_mem_writable(len_out, sizeof(*len_out))) return ERR_INVALID_PARAMETER;
+    ustr dir = windows_dir() + u"\\inf";
+    DWORD need = (DWORD)dir.size() + 2;
+    DWORD cap = *len_out;
+    *len_out = need;
+    if (!msz || cap < need) return ERR_INSUFFICIENT_BUFFER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cap, sizeof(WCHAR), &bytes) || !tt_mem_writable(msz, bytes))
+        return ERR_INVALID_USER_BUFFER;
+    memcpy(msz, dir.c_str(), dir.size() * sizeof(WCHAR));
+    msz[dir.size()] = 0;
+    msz[dir.size() + 1] = 0;
+    return 0;
+}
+
+WINAPI DWORD tt_SearchForInfFile(const WCHAR *inf_name, const void *find_data, DWORD search_ctrl,
+                                 WCHAR *full_path_out, UINT out_size, UINT *req_size)
+{
+    (void)find_data; (void)search_ctrl;
+    ustr nm;
+    if (!inf_name || !probe_wstr_in(inf_name, nm) || nm.empty()) return ERR_INVALID_PARAMETER;
+    if (req_size && !tt_mem_writable(req_size, sizeof(*req_size))) return ERR_INVALID_USER_BUFFER;
+    ustr found;
+    ustr c1 = join(windows_dir() + u"\\inf", nm);
+    if (exists(c1)) found = c1;
+    else {
+        ustr c2 = full_path(nm);
+        if (exists(c2)) found = c2;
+    }
+    if (found.empty()) return ERR_FILE_NOT_FOUND;
+    UINT need = (UINT)found.size() + 1;
+    if (req_size) *req_size = need;
+    if (!full_path_out || out_size < need) return ERR_INSUFFICIENT_BUFFER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)out_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(full_path_out, bytes))
+        return ERR_INVALID_USER_BUFFER;
+    memcpy(full_path_out, found.c_str(), (size_t)need * sizeof(WCHAR));
+    return 0;
+}
+
+WINAPI DWORD tt_pSetupVerifyCatalogFile(const WCHAR *cat_path)
+{
+    ustr p;
+    if (!cat_path || !probe_wstr_in(cat_path, p) || p.empty()) return ERR_INVALID_PARAMETER;
+    if (!exists(p)) return ERR_FILE_NOT_FOUND;
+    return 0;
+}
+
+WINAPI DWORD tt_VerifyFile(DWORD log_ctx, const WCHAR *key, const WCHAR *cat_path, DWORD flags,
+                           const WCHAR *file_path, const WCHAR *orig_path, void *alt_plat,
+                           DWORD flags2, void *verify_ctx, WCHAR *cat_used, DWORD cat_used_sz, DWORD *extra)
+{
+    (void)log_ctx; (void)key; (void)cat_path; (void)flags; (void)orig_path;
+    (void)alt_plat; (void)flags2; (void)verify_ctx; (void)cat_used; (void)cat_used_sz; (void)extra;
+    ustr p;
+    if (!file_path || !probe_wstr_in(file_path, p) || p.empty()) return ERR_INVALID_PARAMETER;
+    if (!exists(p)) return ERR_FILE_NOT_FOUND;
+    return 0;
+}
+
+WINAPI DWORD tt_pSetupVerifyQueuedCatalogs(void *hq)
+{
+    if (!queue_of(hq)) return ERR_INVALID_HANDLE;
+    return 0;
+}
+
+WINAPI INT tt_pSetupAddMiniIconToList(HANDLE hbm_img, HANDLE hbm_mask)
+{
+    (void)hbm_mask;
+    if (!hbm_img) { set_error(ERR_INVALID_PARAMETER); return -1; }
+    return 0;
+}
+
+WINAPI DWORD tt_pSetupAddTagToGroupOrderListEntry(const WCHAR *group_name, DWORD tag, DWORD flags)
+{
+    (void)tag; (void)flags;
+    ustr g;
+    if (!group_name || !probe_wstr_in(group_name, g) || g.empty()) return ERR_INVALID_PARAMETER;
+    return 0;
+}
+
+WINAPI void tt_CenterWindowRelativeToParent(HWND hwnd)
+{
+    if (!hwnd) return;
+    struct RECT_ { int32_t left, top, right, bottom; };
+    typedef HWND (WINAPI *gp_t)(HWND);
+    typedef BOOL (WINAPI *gwr_t)(HWND, RECT_ *);
+    typedef BOOL (WINAPI *swp_t)(HWND, HWND, INT, INT, INT, INT, UINT);
+    auto gp = (gp_t)tt_builtin_lookup("user32", "GetParent");
+    auto gwr = (gwr_t)tt_builtin_lookup("user32", "GetWindowRect");
+    auto swp = (swp_t)tt_builtin_lookup("user32", "SetWindowPos");
+    if (!gp || !gwr || !swp) return;
+    HWND parent = gp(hwnd);
+    if (!parent) return;
+    RECT_ pr{}, wr{};
+    if (!gwr(parent, &pr) || !gwr(hwnd, &wr)) return;
+    INT x = pr.left + ((pr.right - pr.left) - (wr.right - wr.left)) / 2;
+    INT y = pr.top + ((pr.bottom - pr.top) - (wr.bottom - wr.top)) / 2;
+    swp(hwnd, nullptr, x, y, 0, 0, 0x0015u /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+}
+
+WINAPI void tt_OutOfMemory(HWND owner)
+{
+    (void)owner;
+    set_error(ERR_NOT_ENOUGH_MEMORY);
+}
+
+WINAPI BOOL tt_MemoryInitialize(BOOL attach) { (void)attach; return TRUE; }
+WINAPI BOOL tt_InstallStop(BOOL do_wait) { (void)do_wait; return TRUE; }
+WINAPI BOOL tt_InstallStopEx(BOOL do_wait, DWORD flags) { (void)do_wait; (void)flags; return TRUE; }
+
+WINAPI void *tt_pSetupAccessRunOnceNodeList(void) { return nullptr; }
+WINAPI void tt_pSetupDestroyRunOnceNodeList(void) {}
+
+WINAPI const WCHAR *tt_pSetupDirectoryIdToPath(const WCHAR *subdir, UINT *id, const WCHAR *inf_src,
+                                               const WCHAR *os_src, WCHAR *buf, DWORD buf_size, DWORD *req)
+{
+    (void)inf_src; (void)os_src;
+    if (!id || !tt_mem_readable(id, sizeof(*id))) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    if (req && !tt_mem_writable(req, sizeof(*req))) { set_error(ERR_INVALID_USER_BUFFER); return nullptr; }
+    ustr sub;
+    if (subdir && !probe_wstr_in(subdir, sub)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    ustr base;
+    if (!dirid_path(nullptr, (int)*id, base)) { set_error(ERR_INVALID_PARAMETER); return nullptr; }
+    if (!sub.empty()) base = join(base, sub);
+    DWORD need = (DWORD)base.size() + 1;
+    if (req) *req = need;
+    if (!buf || buf_size < need) { set_error(ERR_INSUFFICIENT_BUFFER); return nullptr; }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
+        set_error(ERR_INVALID_USER_BUFFER);
+        return nullptr;
+    }
+    memcpy(buf, base.c_str(), (size_t)need * sizeof(WCHAR));
+    set_error(0);
+    return buf;
+}
+
+WINAPI DWORD tt_pSetupGetOsLoaderDriveAndPath(BOOL force_path, WCHAR *buf, DWORD buf_size, DWORD *req)
+{
+    (void)force_path;
+    if (req && !tt_mem_writable(req, sizeof(*req))) return ERR_INVALID_USER_BUFFER;
+    const ustr root = u"C:\\";
+    DWORD need = (DWORD)root.size() + 1;
+    if (req) *req = need;
+    if (!buf || buf_size < need) return ERR_INSUFFICIENT_BUFFER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)buf_size, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return ERR_INVALID_USER_BUFFER;
+    memcpy(buf, root.c_str(), (size_t)need * sizeof(WCHAR));
+    return 0;
+}
+
+WINAPI const WCHAR *tt_pSetupGetVersionDatum(const void *ver_node, const WCHAR *datum)
+{
+    if (!ver_node || !datum) return nullptr;
+    ustr d;
+    if (!probe_wstr_in(datum, d)) return nullptr;
+    return nullptr;
+}
+
+static std::atomic<DWORD> g_sys_source_flags{0};
+WINAPI BOOL tt_pSetupSetSystemSourceFlags(DWORD flags)
+{
+    g_sys_source_flags.store(flags, std::memory_order_relaxed);
+    return TRUE;
+}
+
 /* ---- updspapi.dll: UpdSpSetDynamicStringA + 73 setupapi forwarders ---- */
 
 WINAPI DWORD tt_UpdSpSetDynamicStringA(void *hinf, const char *key, const char *val)
@@ -6202,7 +7303,53 @@ TT_EXPORTS("setupapi", setupapi_inf,
     TT_X(StringTableLookUpString), { "pSetupStringTableLookUpString", (void *)tt_StringTableLookUpString },
     TT_X(StringTableLookUpStringEx), { "pSetupStringTableLookUpStringEx", (void *)tt_StringTableLookUpStringEx },
     TT_X(StringTableSetExtraData), { "pSetupStringTableSetExtraData", (void *)tt_StringTableSetExtraData },
-    TT_X(StringTableStringFromId), TT_X(StringTableStringFromIdEx), TT_X(StringTableTrim))
+    TT_X(StringTableStringFromId), TT_X(StringTableStringFromIdEx), TT_X(StringTableTrim),
+    /* setupapi 100% Wine .spec closure */
+    { "SetupDefaultQueueCallback", (void *)tt_SetupDefaultQueueCallbackA },
+    { "SetupScanFileQueue", (void *)tt_SetupScanFileQueueA },
+    TT_X(SetupGetBackupInformationA), TT_X(SetupGetBackupInformationW),
+    TT_X(SetupGetInfSections),
+    TT_X(SetupGetSourceFileSizeA), TT_X(SetupGetSourceFileSizeW),
+    TT_X(SetupInstallServicesFromInfSectionExA), TT_X(SetupInstallServicesFromInfSectionExW),
+    TT_X(SetupSetDirectoryIdExA), TT_X(SetupSetDirectoryIdExW),
+    TT_X(SetupSetPlatformPathOverrideA), TT_X(SetupSetPlatformPathOverrideW),
+    TT_X(DriverStoreEnumDriverPackageA), TT_X(DriverStoreEnumDriverPackageW),
+    TT_X(GetCurrentDriverSigningPolicy),
+    TT_X(AcquireSCMLock),
+    { "AddMiniIconToList", (void *)tt_pSetupAddMiniIconToList }, TT_X(pSetupAddMiniIconToList),
+    { "AddTagToGroupOrderListEntry", (void *)tt_pSetupAddTagToGroupOrderListEntry }, TT_X(pSetupAddTagToGroupOrderListEntry),
+    TT_X(AppendStringToMultiSz), { "pSetupAppendStringToMultiSz", (void *)tt_AppendStringToMultiSz },
+    TT_X(CenterWindowRelativeToParent),
+    TT_X(ConcatenatePaths),
+    TT_X(DelimStringToMultiSz),
+    TT_X(DestroyTextFileReadBuffer),
+    TT_X(FreeStringArray),
+    TT_X(GetNewInfName),
+    TT_X(GetSetFileTimestamp),
+    TT_X(GetVersionInfoFromImage),
+    TT_X(InfIsFromOemLocation),
+    TT_X(InstallStop), TT_X(InstallStopEx),
+    TT_X(LookUpStringInTable),
+    TT_X(MemoryInitialize),
+    TT_X(MultiSzFromSearchControl),
+    TT_X(MyGetFileTitle),
+    TT_X(OutOfMemory),
+    TT_X(QueryMultiSzValueToArray),
+    TT_X(ReadAsciiOrUnicodeTextFile),
+    TT_X(RetrieveServiceConfig),
+    TT_X(SearchForInfFile),
+    TT_X(SetArrayToMultiSzValue),
+    TT_X(StringTableEnum), { "pSetupStringTableEnum", (void *)tt_StringTableEnum },
+    { "VerifyCatalogFile", (void *)tt_pSetupVerifyCatalogFile }, TT_X(pSetupVerifyCatalogFile),
+    TT_X(VerifyFile),
+    TT_X(pSetupAccessRunOnceNodeList), TT_X(pSetupDestroyRunOnceNodeList),
+    TT_X(pSetupDirectoryIdToPath),
+    TT_X(pSetupGetOsLoaderDriveAndPath),
+    TT_X(pSetupGetVersionDatum),
+    TT_X(pSetupGuidFromString), TT_X(pSetupIsGuidNull), TT_X(pSetupStringFromGuid),
+    TT_X(pSetupMakeSurePathExists),
+    TT_X(pSetupSetSystemSourceFlags),
+    TT_X(pSetupVerifyQueuedCatalogs))
 
 TT_EXPORTS("updspapi", updspapi,
     { "UpdSpCloseFileQueue", (void *)tt_SetupCloseFileQueue },

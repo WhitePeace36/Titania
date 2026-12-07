@@ -3612,16 +3612,63 @@ static WINAPI DWORD tt_CommandLineFromMsiDescriptor(WCHAR *descriptor, WCHAR *cm
     return 1607 /* ERROR_UNKNOWN_COMPONENT */;
 }
 
+/* WIN31_MIGRATE_INIFILES (0x1) | WIN31_MIGRATE_GROUPS (0x2) */
+constexpr DWORD WIN31_MIGRATE_VALID_FLAGS_ = 0x3u;
+/* SynchronizeWindows31FilesAndWindowsNTRegistry action/sync flag bits (INIFILES|GROUPS|ALL|FORCE) */
+constexpr DWORD WIN31_SYNC_VALID_FLAGS_    = 0x7u;
+
 static WINAPI BOOL tt_QueryWindows31FilesMigration(DWORD flags)
 {
-    (void)flags;
+    if (flags == 0 || (flags & ~WIN31_MIGRATE_VALID_FLAGS_) != 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    /* Check HKCU\Software\Microsoft\Windows NT\CurrentVersion\Windows 3.1 Migration Status if present */
+    typedef LONG (WINAPI *ropen_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rclose_t)(HANDLE);
+    auto ropen = api<ropen_t>("advapi32", "RegOpenKeyExW");
+    auto rqv = api<rqv_t>("advapi32", "RegQueryValueExW");
+    auto rclose = api<rclose_t>("advapi32", "RegCloseKey");
+    if (ropen && rqv && rclose) {
+        HANDLE hk = nullptr;
+        static const char16_t sub[] = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows 3.1 Migration Status";
+        if (!ropen((HANDLE)(ULONG_PTR)0x80000001u /* HKCU */, (const WCHAR *)sub, 0, 0x20019 /* KEY_READ */, &hk) && hk) {
+            DWORD ty = 0, val = 0, sz = sizeof(val);
+            static const char16_t v_ini[] = u"IniFiles";
+            static const char16_t v_grp[] = u"Groups";
+            bool pending = false;
+            if ((flags & 1u) && !rqv(hk, (const WCHAR *)v_ini, nullptr, &ty, (BYTE *)&val, &sz) && ty == 4 && val != 0)
+                pending = true;
+            sz = sizeof(val); val = 0;
+            if ((flags & 2u) && !rqv(hk, (const WCHAR *)v_grp, nullptr, &ty, (BYTE *)&val, &sz) && ty == 4 && val != 0)
+                pending = true;
+            rclose(hk);
+            tt_set_last_error(0);
+            return pending ? TRUE : FALSE;
+        }
+    }
     tt_set_last_error(0);
-    return FALSE; /* No Windows 3.1 files to migrate on Windows 10. */
+    return FALSE;
 }
 
-static WINAPI BOOL tt_SynchronizeWindows31FilesAndWindowsNTRegistry(DWORD a, DWORD b, DWORD c, DWORD d)
+static WINAPI BOOL tt_SynchronizeWindows31FilesAndWindowsNTRegistry(DWORD sync_action, DWORD flags,
+                                                                    DWORD reserved_or_app, DWORD reserved_or_cb)
 {
-    (void)a; (void)b; (void)c; (void)d;
+    if ((sync_action & ~WIN31_SYNC_VALID_FLAGS_) != 0 || (flags & ~WIN31_SYNC_VALID_FLAGS_) != 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    /* Optional 3rd/4th arguments: allow 0, or if non-zero validate readable guest pointer */
+    if (reserved_or_app != 0 && !tt_mem_readable((const void *)(uintptr_t)reserved_or_app, 1)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (reserved_or_cb != 0 && !tt_mem_readable((const void *)(uintptr_t)reserved_or_cb, 1)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    tt_set_last_error(0);
     return TRUE;
 }
 
