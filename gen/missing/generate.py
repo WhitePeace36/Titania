@@ -358,9 +358,11 @@ for fid, ftitle in FILES:
 if verified and not A.prune:
     old = os.path.join(OUT, 'DONE.md')
     keep = open(old).read().splitlines() if os.path.exists(old) else ['# Verified as implemented', '', 'Items that were ticked or listed earlier and that the measurement now finds implemented.', '']
-    for dll, name in sorted(verified):
-        keep.append('- [x] `%s` · %s · ✅ verified on %s' % (name, dll, commit))
-    open(old, 'w').write('\n'.join(keep) + '\n')
+    keep += ['- [x] `%s` · %s · ✅ verified on %s' % (name, dll, commit) for dll, name in sorted(verified)]
+    first = {}   # one line per function, the first verification: `verified` holds DONE.md's own items too
+    for ln in keep:
+        first.setdefault(ln.split(' · ✅')[0] if ' · ✅' in ln else ln, ln)
+    open(old, 'w').write('\n'.join(first.values()) + '\n')
 
 # README
 rd = ['# What Titania still lacks for Windows parity', '',
