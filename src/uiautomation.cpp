@@ -4811,6 +4811,8 @@ static WINAPI HRESULT tt_WindowPattern_WaitForInputIdle(void *hobj, int millisec
     return pattern_check(hobj);
 }
 
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+
 static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
@@ -4825,6 +4827,11 @@ static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *r
         HRESULT hr = cf->QueryInterface(i, ppv);
         cf->Release();
         return hr;
+    }
+    static constexpr GUID kClsidRegistrar = { 0x6e29fabf, 0x9977, 0x42d1, { 0x8d, 0x0e, 0xca, 0x7e, 0x61, 0xad, 0x87, 0xe6 } };
+    if (c == kClsidRegistrar) {
+        HRESULT hr = tt_com_builtin_class_object(c, i, ppv);
+        return hr == REGDB_E_CLASSNOTREG ? CLASS_E_CLASSNOTAVAILABLE_ : hr;
     }
     return CLASS_E_CLASSNOTAVAILABLE_;
 }

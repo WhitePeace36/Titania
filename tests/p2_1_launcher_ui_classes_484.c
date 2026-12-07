@@ -224,6 +224,49 @@ static void test_new_dll_exports(void)
             }
         }
     }
+
+    /* Existing DLL direct DllGetClassObject checks (M1) */
+    {
+        HMODULE h_uia = LoadLibraryA("uiautomationcore.dll");
+        CHECK(h_uia != NULL, "LoadLibrary(uiautomationcore.dll)");
+        if (h_uia) {
+            pfn_dgco dgco = (pfn_dgco)GetProcAddress(h_uia, "DllGetClassObject");
+            CHECK(dgco != NULL, "uiautomationcore DllGetClassObject");
+            if (dgco) {
+                IClassFactory *cf = NULL;
+                HRESULT hr = dgco(&kClsid_CUIAutomationRegistrar, &IID_IClassFactory, (void **)&cf);
+                CHECK(hr == S_OK && cf != NULL, "uiautomationcore DllGetClassObject(Registrar) hr=0x%08lx", (unsigned long)hr);
+                if (cf) IClassFactory_Release(cf);
+            }
+        }
+        HMODULE h_oleacc = LoadLibraryA("oleacc.dll");
+        CHECK(h_oleacc != NULL, "LoadLibrary(oleacc.dll)");
+        if (h_oleacc) {
+            pfn_dgco dgco = (pfn_dgco)GetProcAddress(h_oleacc, "DllGetClassObject");
+            CHECK(dgco != NULL, "oleacc DllGetClassObject");
+            if (dgco) {
+                IClassFactory *cf = NULL;
+                HRESULT hr = dgco(&kClsid_CAccPropServices, &IID_IClassFactory, (void **)&cf);
+                CHECK(hr == S_OK && cf != NULL, "oleacc DllGetClassObject(CAccPropServices) hr=0x%08lx", (unsigned long)hr);
+                if (cf) IClassFactory_Release(cf);
+                cf = (IClassFactory *)(uintptr_t)0x1234;
+                hr = dgco(&kBogusIID, &IID_IClassFactory, (void **)&cf);
+                CHECK(hr == CLASS_E_CLASSNOTAVAILABLE && cf == NULL, "oleacc foreign CLSID");
+            }
+        }
+        /* msimtf MsimtfIsGuidMapEnable returns BOOL (L1) */
+        HMODULE h_msimtf = LoadLibraryA("msimtf.dll");
+        if (h_msimtf) {
+            typedef BOOL (WINAPI *pfn_gme)(HIMC, BOOL *);
+            pfn_gme gme = (pfn_gme)GetProcAddress(h_msimtf, "MsimtfIsGuidMapEnable");
+            CHECK(gme != NULL, "msimtf MsimtfIsGuidMapEnable export");
+            if (gme) {
+                BOOL en = TRUE;
+                CHECK(gme(NULL, &en) == TRUE && en == FALSE, "MsimtfIsGuidMapEnable(valid)==TRUE");
+                CHECK(gme(NULL, NULL) == FALSE, "MsimtfIsGuidMapEnable(NULL)==FALSE");
+            }
+        }
+    }
 }
 
 static void test_uianimation(void)
@@ -291,6 +334,73 @@ static void test_uianimation(void)
     double tsec = -1.0;
     CHECK(IUIAnimationTimer_GetTime(timer, &tsec) == S_OK && tsec >= 0.0, "timer GetTime=%.6f", tsec);
     CHECK(IUIAnimationTimer_GetTime(timer, NULL) == E_POINTER, "timer GetTime(NULL)");
+
+    /* C1 / M2 / L5 regressions: IUIAnimationManager2 / Variable2 / Storyboard2 / Transition2 */
+    {
+        double init_vec[3] = { 1.0, 2.0, 3.0 };
+        IUIAnimationVariable2 *v2 = NULL;
+        CHECK(IUIAnimationManager2_CreateAnimationVectorVariable(mgr2, init_vec, 3, &v2) == S_OK && v2 != NULL, "CreateAnimationVectorVariable(3)");
+        CHECK(IUIAnimationManager2_CreateAnimationVectorVariable(mgr2, init_vec, 0, &v2) == E_INVALIDARG, "CreateAnimationVectorVariable(0)");
+        CHECK(IUIAnimationManager2_CreateAnimationVectorVariable(mgr2, (double *)(uintptr_t)0x1, 3, &v2) == E_INVALIDARG, "CreateAnimationVectorVariable(bad ptr)");
+        if (v2) {
+            UINT dim = 0;
+            CHECK(IUIAnimationVariable2_GetDimension(v2, &dim) == S_OK && dim == 3, "Var2 GetDimension=%u", dim);
+            double out_vec[3] = { 0, 0, 0 };
+            CHECK(IUIAnimationVariable2_GetVectorValue(v2, out_vec, 3) == S_OK &&
+                  fabs(out_vec[0] - 1.0) < 1e-6 && fabs(out_vec[1] - 2.0) < 1e-6 && fabs(out_vec[2] - 3.0) < 1e-6,
+                  "Var2 GetVectorValue");
+            double lo[3] = { 0.0, 2.5, 0.0 }, hi[3] = { 10.0, 10.0, 2.5 };
+            CHECK(IUIAnimationVariable2_SetLowerBoundVector(v2, lo, 3) == S_OK, "Var2 SetLowerBoundVector");
+            CHECK(IUIAnimationVariable2_SetUpperBoundVector(v2, hi, 3) == S_OK, "Var2 SetUpperBoundVector");
+            CHECK(IUIAnimationVariable2_GetVectorValue(v2, out_vec, 3) == S_OK &&
+                  fabs(out_vec[1] - 2.5) < 1e-6 && fabs(out_vec[2] - 2.5) < 1e-6, "Var2 vector bounds clamp");
+
+            /* Canonical IUnknown identity between v1 and v2 tear-offs */
+            IUIAnimationVariable *v1 = NULL;
+            IUnknown *vu1 = NULL, *vu2 = NULL;
+            CHECK(IUIAnimationVariable2_QueryInterface(v2, &IID_IUIAnimationVariable, (void **)&v1) == S_OK && v1, "Var2 QI Var1");
+            IUIAnimationVariable2_QueryInterface(v2, &IID_IUnknown, (void **)&vu2);
+            IUIAnimationVariable_QueryInterface(v1, &IID_IUnknown, (void **)&vu1);
+            CHECK(vu1 == vu2, "Var1/Var2 canonical IUnknown identity");
+            if (vu1) IUnknown_Release(vu1);
+            if (vu2) IUnknown_Release(vu2);
+            if (v1) IUIAnimationVariable_Release(v1);
+            IUIAnimationVariable2_Release(v2);
+        }
+
+        IUIAnimationVariable2 *sv2 = NULL;
+        IUIAnimationStoryboard2 *sb2 = NULL;
+        IUIAnimationTransition2 *tr2 = NULL;
+        CHECK(IUIAnimationManager2_CreateAnimationVariable(mgr2, 0.0, &sv2) == S_OK && sv2 != NULL, "Mgr2 CreateAnimationVariable");
+        CHECK(IUIAnimationManager2_CreateStoryboard(mgr2, &sb2) == S_OK && sb2 != NULL, "Mgr2 CreateStoryboard");
+        CHECK(IUIAnimationTransition_QueryInterface(trans, &IID_IUIAnimationTransition2, (void **)&tr2) == S_OK && tr2 != NULL, "Trans QI Trans2");
+        if (sv2 && sb2 && tr2) {
+            UI_ANIMATION_KEYFRAME kf1 = NULL;
+            CHECK(IUIAnimationStoryboard2_AddKeyframeAtOffset(sb2, UI_ANIMATION_KEYFRAME_STORYBOARD_START, 1.0, &kf1) == S_OK && kf1 != NULL, "Sb2 AddKeyframeAtOffset");
+            CHECK(IUIAnimationStoryboard2_AddTransitionAtKeyframe(sb2, sv2, tr2, kf1) == S_OK, "Sb2 AddTransitionAtKeyframe");
+            CHECK(IUIAnimationStoryboard2_SetSkipDuration(sb2, 0.25) == S_OK, "Sb2 SetSkipDuration");
+            CHECK(IUIAnimationStoryboard2_RepeatBetweenKeyframes(sb2, UI_ANIMATION_KEYFRAME_STORYBOARD_START, kf1, 1.0, 0, NULL, 0, FALSE) == S_OK, "Sb2 RepeatBetweenKeyframes");
+            UI_ANIMATION_SCHEDULING_RESULT sr2 = 0;
+            CHECK(IUIAnimationStoryboard2_Schedule(sb2, 10.0, &sr2) == S_OK && sr2 == UI_ANIMATION_SCHEDULING_SUCCEEDED, "Sb2 Schedule");
+            /* L5: at t=10.0 transition starts at offset +1.0, so value must still be 0.0 */
+            double sv_val = -1.0;
+            CHECK(IUIAnimationVariable2_GetValue(sv2, &sv_val) == S_OK && fabs(sv_val - 0.0) < 1e-6, "L5 delayed transition stays at start_val=%.3f", sv_val);
+            /* At t=12.0 (1.0s into 2.0s transition 0->50), midpoint should be 25.0 */
+            CHECK(IUIAnimationManager2_Update(mgr2, 12.0, NULL) == S_OK, "Mgr2 Update(12.0)");
+            CHECK(IUIAnimationVariable2_GetValue(sv2, &sv_val) == S_OK && fabs(sv_val - 25.0) < 1e-6, "Sb2 delayed midpoint=%.3f", sv_val);
+        }
+        if (tr2) IUIAnimationTransition2_Release(tr2);
+        if (sb2) IUIAnimationStoryboard2_Release(sb2);
+        if (sv2) IUIAnimationVariable2_Release(sv2);
+
+        /* M2: NaN / Infinity rejection in transition library */
+        IUIAnimationTransition *bad_t = NULL;
+        double d_nan = NAN, d_inf = INFINITY;
+        CHECK(IUIAnimationTransitionLibrary_CreateAccelerateDecelerateTransition(lib, 1.0, 10.0, d_nan, 0.2, &bad_t) == E_INVALIDARG && bad_t == NULL, "M2 AccelDecel(NaN)");
+        CHECK(IUIAnimationTransitionLibrary_CreateSinusoidalTransitionFromRange(lib, 1.0, 0.0, d_inf, 1.0, 0, &bad_t) == E_INVALIDARG && bad_t == NULL, "M2 SinRange(Inf)");
+        CHECK(IUIAnimationTransitionLibrary_CreateCubicTransition(lib, 1.0, 10.0, d_inf, &bad_t) == E_INVALIDARG && bad_t == NULL, "M2 Cubic(Inf)");
+        CHECK(IUIAnimationTransitionLibrary_CreateParabolicTransitionFromAcceleration(lib, 10.0, d_nan, 1.0, &bad_t) == E_INVALIDARG && bad_t == NULL, "M2 Parabolic(NaN)");
+    }
 
     IUIAnimationStoryboard_Release(sb);
     IUIAnimationTransition_Release(trans);
@@ -447,11 +557,15 @@ static void test_known_folder_manager(void)
     memset(&cdef, 0, sizeof(cdef));
     cdef.category = KF_CATEGORY_PERUSER;
     cdef.pszName = (LPWSTR)L"TitaniaCustomFolder484";
-    cdef.pszRelativePath = (LPWSTR)L"C:\\users\\Public";
+    cdef.pszRelativePath = (LPWSTR)L"C:\\users\\Public\\Custom484";
     CHECK(IKnownFolderManager_RegisterFolder(kfm, &kCustomKf, &cdef) == S_OK, "RegisterFolder");
     IKnownFolder *ckf = NULL;
     CHECK(IKnownFolderManager_GetFolderByName(kfm, L"TitaniaCustomFolder484", &ckf) == S_OK && ckf != NULL, "GetFolderByName(custom)");
     if (ckf) IKnownFolder_Release(ckf);
+    /* L3: FindFolderFromPath finds custom_ folders AND normalizes forward slashes */
+    IKnownFolder *ckf_path = NULL;
+    CHECK(IKnownFolderManager_FindFolderFromPath(kfm, L"C:/users/Public/Custom484/", FFFP_EXACTMATCH, &ckf_path) == S_OK && ckf_path != NULL, "L3 FindFolderFromPath(custom + forward slashes)");
+    if (ckf_path) IKnownFolder_Release(ckf_path);
     CHECK(IKnownFolderManager_UnregisterFolder(kfm, &kCustomKf) == S_OK, "UnregisterFolder");
 
     CHECK(IKnownFolderManager_GetFolderIds(kfm, NULL, &count) == E_POINTER, "GetFolderIds(NULL)");
@@ -521,6 +635,23 @@ static void test_file_operation(void)
     CHECK(IFileOperation_GetAnyOperationsAborted(fo, &aborted) == S_OK && aborted == FALSE, "GetAnyOperationsAborted");
     CHECK(IFileOperation_GetAnyOperationsAborted(fo, NULL) == E_POINTER, "GetAnyOperationsAborted(NULL)");
 
+    /* H3: reject illegal leaf names (':', '*', etc.) and report failure + aborted=TRUE on failed op */
+    CHECK(IFileOperation_RenameItem(fo, siRoot, L"bad:name.txt", NULL) == E_INVALIDARG, "H3 RenameItem rejects ':'");
+    CHECK(IFileOperation_NewItem(fo, siRoot, FILE_ATTRIBUTE_NORMAL, L"bad*name.txt", NULL, NULL) == E_INVALIDARG, "H3 NewItem rejects '*'");
+    {
+        WCHAR missing[MAX_PATH];
+        swprintf(missing, MAX_PATH, L"%s\\does_not_exist_484.txt", root);
+        IShellItem *siMiss = NULL;
+        if (SHCreateItemFromParsingName(missing, NULL, &IID_IShellItem, (void **)&siMiss) == S_OK && siMiss) {
+            CHECK(IFileOperation_DeleteItem(fo, siMiss, NULL) == S_OK, "H3 queue DeleteItem(missing)");
+            HRESULT hr_del = IFileOperation_PerformOperations(fo);
+            CHECK(FAILED(hr_del), "H3 PerformOperations(missing) failed hr=0x%08lx", (unsigned long)hr_del);
+            aborted = FALSE;
+            CHECK(IFileOperation_GetAnyOperationsAborted(fo, &aborted) == S_OK && aborted == TRUE, "H3 aborted==TRUE after failure");
+            IShellItem_Release(siMiss);
+        }
+    }
+
     IShellItem_Release(siSub);
     IShellItem_Release(siRoot);
     IFileOperation_Release(fo);
@@ -572,7 +703,20 @@ static void test_dmanip_activeimm_thumbcache_assoc(void)
     RECT r = { 10, 20, 310, 220 }, r2 = { 0 };
     CHECK(IDirectManipulationViewport_SetViewportRect(vp, &r) == S_OK, "SetViewportRect");
     CHECK(IDirectManipulationViewport_GetViewportRect(vp, &r2) == S_OK && r2.right == 310 && r2.bottom == 220, "GetViewportRect");
+    /* C2: DirectManipulationContent::GetViewport works while alive and cleanly fails after viewport release */
+    IDirectManipulationContent *pc = NULL;
+    CHECK(IDirectManipulationViewport_GetPrimaryContent(vp, &IID_IDirectManipulationContent, (void **)&pc) == S_OK && pc != NULL, "GetPrimaryContent");
+    if (pc) {
+        IDirectManipulationViewport *vp2 = NULL;
+        CHECK(IDirectManipulationContent_GetViewport(pc, &IID_IDirectManipulationViewport, (void **)&vp2) == S_OK && vp2 == vp, "Content::GetViewport alive");
+        if (vp2) IDirectManipulationViewport_Release(vp2);
+    }
     IDirectManipulationViewport_Release(vp);
+    if (pc) {
+        IDirectManipulationViewport *vp_dead = (IDirectManipulationViewport *)(uintptr_t)0x1234;
+        CHECK(IDirectManipulationContent_GetViewport(pc, &IID_IDirectManipulationViewport, (void **)&vp_dead) == E_FAIL && vp_dead == NULL, "C2 Content::GetViewport after release -> E_FAIL");
+        IDirectManipulationContent_Release(pc);
+    }
     IDirectManipulationManager2_Release(dm);
 
     /* ActiveIMM */
@@ -580,6 +724,9 @@ static void test_dmanip_activeimm_thumbcache_assoc(void)
     IActiveIMMMessagePumpOwner *pump = NULL;
     CHECK(CoCreateInstance(&kClsid_CActiveIMM, NULL, CLSCTX_INPROC_SERVER, &IID_IActiveIMMApp, (void **)&imm) == S_OK && imm, "CActiveIMM");
     CHECK(IActiveIMMApp_QueryInterface(imm, &IID_IActiveIMMMessagePumpOwner, (void **)&pump) == S_OK && pump, "QI MessagePumpOwner");
+    /* M3: unwritable non-NULL out pointers return E_POINTER */
+    CHECK(IActiveIMMApp_GetCandidateListCountW(imm, NULL, (DWORD *)(uintptr_t)0x1, NULL) == E_POINTER, "M3 ActiveIMM bad out ptr -> E_POINTER");
+    CHECK(IActiveIMMApp_GetConversionStatus(imm, NULL, (DWORD *)(uintptr_t)0x1, NULL) == E_POINTER, "M3 GetConversionStatus bad ptr -> E_POINTER");
     HIMC himc = NULL;
     CHECK(IActiveIMMApp_CreateContext(imm, &himc) == S_OK && himc != NULL, "CreateContext");
     CHECK(IActiveIMMApp_SetOpenStatus(imm, himc, TRUE) == S_OK && IActiveIMMApp_GetOpenStatus(imm, himc) == S_OK, "OpenStatus");
@@ -592,6 +739,10 @@ static void test_dmanip_activeimm_thumbcache_assoc(void)
     /* ThumbCache / SharedBitmap */
     ISharedBitmap *sb = NULL;
     CHECK(CoCreateInstance(&kClsid_SharedBitmap, NULL, CLSCTX_INPROC_SERVER, &IID_ISharedBitmap, (void **)&sb) == S_OK && sb, "SharedBitmap");
+    {
+        HBITMAP empty_h = (HBITMAP)(uintptr_t)0x1234;
+        CHECK(ISharedBitmap_GetSharedBitmap(sb, &empty_h) == E_FAIL && empty_h == NULL, "H2 SharedBitmap empty -> E_FAIL");
+    }
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -793,6 +944,29 @@ static void test_winrt_6_classes(void)
             inst->lpVtbl->Release(inst);
         }
         fn_ds(hs);
+    }
+
+    /* M1: direct twinapi.appcore!DllGetActivationFactory for all 6 WinRT runtime classes */
+    {
+        HMODULE h_ta = LoadLibraryA("twinapi.appcore.dll");
+        CHECK(h_ta != NULL, "LoadLibrary(twinapi.appcore.dll)");
+        if (h_ta) {
+            typedef HRESULT (WINAPI *pfn_dgaf)(HSTRING_, void **);
+            pfn_dgaf dgaf = (pfn_dgaf)GetProcAddress(h_ta, "DllGetActivationFactory");
+            CHECK(dgaf != NULL, "twinapi.appcore DllGetActivationFactory");
+            if (dgaf) {
+                for (size_t i = 0; i < 6; i++) {
+                    HSTRING_ hs = NULL;
+                    fn_cs(kWinRT[i].cls, (UINT32)wcslen(kWinRT[i].cls), &hs);
+                    IInspectable_ *af = NULL;
+                    HRESULT hr = dgaf(hs, (void **)&af);
+                    CHECK(hr == S_OK && af != NULL, "M1 twinapi.appcore DllGetActivationFactory#%u hr=0x%08lx", (unsigned)i, (unsigned long)hr);
+                    if (af) af->lpVtbl->Release(af);
+                    fn_ds(hs);
+                }
+                CHECK(dgaf(NULL, NULL) == E_POINTER, "M1 twinapi.appcore DllGetActivationFactory(NULL,NULL)");
+            }
+        }
     }
 }
 

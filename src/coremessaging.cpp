@@ -1808,9 +1808,30 @@ static WINAPI HRESULT tt_ta_DllCanUnloadNow() { return S_FALSE; }
 
 static WINAPI HRESULT tt_ta_DllGetActivationFactory(HSTRING activatableClassId, tt::IActivationFactory **factory)
 {
-    (void)activatableClassId;
-    if (!factory) return E_POINTER;
+    if (!factory || !tt_mem_writable(factory, sizeof(void *))) return E_POINTER;
     *factory = nullptr;
+    if (!activatableClassId) return E_INVALIDARG;
+    uint32_t len = 0;
+    const WCHAR *buf = tt_hstring_buffer(activatableClassId, &len);
+    if (!buf || !len) return E_INVALIDARG;
+    static const char16_t *const kTaClasses[] = {
+        u"Windows.System.UserProfile.AdvertisingManager",
+        u"Windows.System.Profile.AnalyticsInfo",
+        u"Windows.UI.ViewManagement.ApplicationView",
+        u"Windows.ApplicationModel.Core.CoreApplication",
+        u"Windows.ApplicationModel.DataTransfer.DataTransferManager",
+        u"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation",
+    };
+    for (const char16_t *cls : kTaClasses) {
+        size_t clen = 0;
+        while (cls[clen]) clen++;
+        if (len == clen && !memcmp(buf, cls, clen * sizeof(WCHAR))) {
+            auto ro_af = (HRESULT (WINAPI *)(HSTRING, const GUID *, void **))tt_builtin_lookup("combase", "RoGetActivationFactory");
+            if (!ro_af) return CLASS_E_CLASSNOTAVAILABLE_CM_;
+            HRESULT hr = ro_af(activatableClassId, &IID_IActivationFactory, (void **)factory);
+            return hr == REGDB_E_CLASSNOTREG ? CLASS_E_CLASSNOTAVAILABLE_CM_ : hr;
+        }
+    }
     return CLASS_E_CLASSNOTAVAILABLE_CM_;
 }
 

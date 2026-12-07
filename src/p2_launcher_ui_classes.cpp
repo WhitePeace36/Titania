@@ -315,22 +315,38 @@ TT_GUID(IID_IUIAnimationTimer_,              0x6b0efad1, 0xa053, 0x41d6, 0x90, 0
 TT_GUID(IID_IUIAnimationTransitionFactory_,  0xfcd91e03, 0x3e3b, 0x45ad, 0xbb, 0xb1, 0x6d, 0xfc, 0x81, 0x53, 0x74, 0x3d);
 TT_GUID(IID_IUIAnimationTransitionLibrary_,  0xca5a14b1, 0xd24f, 0x48b8, 0x8f, 0xe4, 0xc7, 0x81, 0x69, 0xba, 0x95, 0x4e);
 TT_GUID(IID_IUIAnimationVariable_,           0x8ceeb155, 0x2849, 0x4ce5, 0x94, 0x48, 0x91, 0xff, 0x70, 0xe1, 0xe4, 0xd9);
+TT_GUID(IID_IUIAnimationVariable2_,          0x4914b304, 0x96ab, 0x44d9, 0x9e, 0x77, 0xd5, 0x10, 0x9b, 0x7e, 0x74, 0x66);
 TT_GUID(IID_IUIAnimationStoryboard_,         0xa8ff128f, 0x9bf9, 0x4af1, 0x9e, 0x67, 0xe5, 0xe4, 0x10, 0xde, 0xfb, 0x84);
+TT_GUID(IID_IUIAnimationStoryboard2_,        0xae289cd2, 0x12d4, 0x4945, 0x94, 0x19, 0x9e, 0x41, 0xbe, 0x03, 0x4d, 0xf2);
 TT_GUID(IID_IUIAnimationTransition_,         0xdc6ce252, 0xf731, 0x41cf, 0xb6, 0x10, 0x61, 0x4b, 0x6c, 0xa0, 0x49, 0xad);
+TT_GUID(IID_IUIAnimationTransition2_,        0x62ff9123, 0xa85a, 0x4e9b, 0xa2, 0x18, 0x43, 0x5a, 0x93, 0xe2, 0x68, 0xfd);
 /* Private internal IIDs to safely identify our own variable/transition/storyboard implementations */
 TT_GUID(IID_TtUIAnimVarInternal_,            0x71a10001, 0x4840, 0x4e00, 0x90, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55);
 TT_GUID(IID_TtUIAnimTransInternal_,          0x71a10002, 0x4840, 0x4e00, 0x90, 0x02, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55);
 TT_GUID(IID_TtUIAnimSbInternal_,             0x71a10003, 0x4840, 0x4e00, 0x90, 0x03, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55);
 
 struct IUIAnimationStoryboard_;
+struct IUIAnimationStoryboard2_;
 struct IUIAnimationVariable_;
+struct IUIAnimationVariable2_;
 struct IUIAnimationTransition_;
+struct IUIAnimationTransition2_;
 
 typedef void *UI_ANIMATION_KEYFRAME_;
 
 struct IUIAnimationTransition_ : tt::IUnknown {
     virtual HRESULT WINAPI SetInitialValue(double value) = 0;
     virtual HRESULT WINAPI SetInitialVelocity(double velocity) = 0;
+    virtual HRESULT WINAPI IsDurationKnown() = 0;
+    virtual HRESULT WINAPI GetDuration(double *duration) = 0;
+};
+
+struct IUIAnimationTransition2_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetDimension(UINT *dimension) = 0;
+    virtual HRESULT WINAPI SetInitialValue(double value) = 0;
+    virtual HRESULT WINAPI SetInitialVectorValue(double *value, UINT cDimension) = 0;
+    virtual HRESULT WINAPI SetInitialVelocity(double velocity) = 0;
+    virtual HRESULT WINAPI SetInitialVectorVelocity(double *velocity, UINT cDimension) = 0;
     virtual HRESULT WINAPI IsDurationKnown() = 0;
     virtual HRESULT WINAPI GetDuration(double *duration) = 0;
 };
@@ -352,6 +368,35 @@ struct IUIAnimationVariable_ : tt::IUnknown {
     virtual HRESULT WINAPI SetVariableIntegerChangeHandler(tt::IUnknown *handler) = 0;
 };
 
+struct IUIAnimationVariable2_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetDimension(UINT *dimension) = 0;
+    virtual HRESULT WINAPI GetValue(double *value) = 0;
+    virtual HRESULT WINAPI GetVectorValue(double *value, UINT cDimension) = 0;
+    virtual HRESULT WINAPI GetCurve(tt::IUnknown *animation) = 0;
+    virtual HRESULT WINAPI GetVectorCurve(tt::IUnknown **animation, UINT cDimension) = 0;
+    virtual HRESULT WINAPI GetFinalValue(double *finalValue) = 0;
+    virtual HRESULT WINAPI GetFinalVectorValue(double *finalValue, UINT cDimension) = 0;
+    virtual HRESULT WINAPI GetPreviousValue(double *previousValue) = 0;
+    virtual HRESULT WINAPI GetPreviousVectorValue(double *previousValue, UINT cDimension) = 0;
+    virtual HRESULT WINAPI GetIntegerValue(int32_t *value) = 0;
+    virtual HRESULT WINAPI GetIntegerVectorValue(int32_t *value, UINT cDimension) = 0;
+    virtual HRESULT WINAPI GetFinalIntegerValue(int32_t *finalValue) = 0;
+    virtual HRESULT WINAPI GetFinalIntegerVectorValue(int32_t *finalValue, UINT cDimension) = 0;
+    virtual HRESULT WINAPI GetPreviousIntegerValue(int32_t *previousValue) = 0;
+    virtual HRESULT WINAPI GetPreviousIntegerVectorValue(int32_t *previousValue, UINT cDimension) = 0;
+    virtual HRESULT WINAPI GetCurrentStoryboard(IUIAnimationStoryboard2_ **storyboard) = 0;
+    virtual HRESULT WINAPI SetLowerBound(double bound) = 0;
+    virtual HRESULT WINAPI SetLowerBoundVector(double *bound, UINT cDimension) = 0;
+    virtual HRESULT WINAPI SetUpperBound(double bound) = 0;
+    virtual HRESULT WINAPI SetUpperBoundVector(double *bound, UINT cDimension) = 0;
+    virtual HRESULT WINAPI SetRoundingMode(int32_t mode) = 0;
+    virtual HRESULT WINAPI SetTag(tt::IUnknown *object, UINT id) = 0;
+    virtual HRESULT WINAPI GetTag(tt::IUnknown **object, UINT *id) = 0;
+    virtual HRESULT WINAPI SetVariableChangeHandler(tt::IUnknown *handler, LONG fRegisterForNextAnimationEvent) = 0;
+    virtual HRESULT WINAPI SetVariableIntegerChangeHandler(tt::IUnknown *handler, LONG fRegisterForNextAnimationEvent) = 0;
+    virtual HRESULT WINAPI SetVariableCurveChangeHandler(tt::IUnknown *handler) = 0;
+};
+
 struct IUIAnimationStoryboard_ : tt::IUnknown {
     virtual HRESULT WINAPI AddTransition(IUIAnimationVariable_ *variable, IUIAnimationTransition_ *transition) = 0;
     virtual HRESULT WINAPI AddKeyframeAtOffset(UI_ANIMATION_KEYFRAME_ existingKeyframe, double offset, UI_ANIMATION_KEYFRAME_ *keyframe) = 0;
@@ -370,6 +415,27 @@ struct IUIAnimationStoryboard_ : tt::IUnknown {
     virtual HRESULT WINAPI GetStatus(int32_t *status) = 0;
     virtual HRESULT WINAPI GetElapsedTime(double *elapsedTime) = 0;
     virtual HRESULT WINAPI SetStoryboardEventHandler(tt::IUnknown *handler) = 0;
+};
+
+struct IUIAnimationStoryboard2_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddTransition(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition) = 0;
+    virtual HRESULT WINAPI AddKeyframeAtOffset(UI_ANIMATION_KEYFRAME_ existingKeyframe, double offset, UI_ANIMATION_KEYFRAME_ *keyframe) = 0;
+    virtual HRESULT WINAPI AddKeyframeAfterTransition(IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ *keyframe) = 0;
+    virtual HRESULT WINAPI AddTransitionAtKeyframe(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ startKeyframe) = 0;
+    virtual HRESULT WINAPI AddTransitionBetweenKeyframes(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ startKeyframe, UI_ANIMATION_KEYFRAME_ endKeyframe) = 0;
+    virtual HRESULT WINAPI RepeatBetweenKeyframes(UI_ANIMATION_KEYFRAME_ startKeyframe, UI_ANIMATION_KEYFRAME_ endKeyframe, double cRepetition, int32_t repeatMode, tt::IUnknown *pIterationChangeHandler, uintptr_t id, LONG fRegisterForNextAnimationEvent) = 0;
+    virtual HRESULT WINAPI HoldVariable(IUIAnimationVariable2_ *variable) = 0;
+    virtual HRESULT WINAPI SetLongestAcceptableDelay(double delay) = 0;
+    virtual HRESULT WINAPI SetSkipDuration(double secondsDuration) = 0;
+    virtual HRESULT WINAPI Schedule(double timeNow, int32_t *schedulingResult) = 0;
+    virtual HRESULT WINAPI Conclude() = 0;
+    virtual HRESULT WINAPI Finish(double completionDeadline) = 0;
+    virtual HRESULT WINAPI Abandon() = 0;
+    virtual HRESULT WINAPI SetTag(tt::IUnknown *object, UINT id) = 0;
+    virtual HRESULT WINAPI GetTag(tt::IUnknown **object, UINT *id) = 0;
+    virtual HRESULT WINAPI GetStatus(int32_t *status) = 0;
+    virtual HRESULT WINAPI GetElapsedTime(double *elapsedTime) = 0;
+    virtual HRESULT WINAPI SetStoryboardEventHandler(tt::IUnknown *handler, LONG fRegisterStatusChangeForNextAnimationEvent, LONG fRegisterUpdateForNextAnimationEvent) = 0;
 };
 
 struct IUIAnimationManager_ : tt::IUnknown {
@@ -395,15 +461,15 @@ struct IUIAnimationManager_ : tt::IUnknown {
 };
 
 struct IUIAnimationManager2_ : tt::IUnknown {
-    virtual HRESULT WINAPI CreateAnimationVectorVariable(double *initialValue, UINT cDimension, tt::IUnknown **variable) = 0;
-    virtual HRESULT WINAPI CreateAnimationVariable(double initialValue, tt::IUnknown **variable) = 0;
-    virtual HRESULT WINAPI ScheduleTransition(tt::IUnknown *variable, tt::IUnknown *transition, double timeNow) = 0;
-    virtual HRESULT WINAPI CreateStoryboard(tt::IUnknown **storyboard) = 0;
+    virtual HRESULT WINAPI CreateAnimationVectorVariable(double *initialValue, UINT cDimension, IUIAnimationVariable2_ **variable) = 0;
+    virtual HRESULT WINAPI CreateAnimationVariable(double initialValue, IUIAnimationVariable2_ **variable) = 0;
+    virtual HRESULT WINAPI ScheduleTransition(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition, double timeNow) = 0;
+    virtual HRESULT WINAPI CreateStoryboard(IUIAnimationStoryboard2_ **storyboard) = 0;
     virtual HRESULT WINAPI FinishAllStoryboards(double completionDeadline) = 0;
     virtual HRESULT WINAPI AbandonAllStoryboards() = 0;
     virtual HRESULT WINAPI Update(double timeNow, int32_t *updateResult) = 0;
-    virtual HRESULT WINAPI GetVariableFromTag(tt::IUnknown *object, UINT32 id, tt::IUnknown **variable) = 0;
-    virtual HRESULT WINAPI GetStoryboardFromTag(tt::IUnknown *object, UINT id, tt::IUnknown **storyboard) = 0;
+    virtual HRESULT WINAPI GetVariableFromTag(tt::IUnknown *object, UINT32 id, IUIAnimationVariable2_ **variable) = 0;
+    virtual HRESULT WINAPI GetStoryboardFromTag(tt::IUnknown *object, UINT id, IUIAnimationStoryboard2_ **storyboard) = 0;
     virtual HRESULT WINAPI EstimateNextEventTime(double *seconds) = 0;
     virtual HRESULT WINAPI GetStatus(int32_t *status) = 0;
     virtual HRESULT WINAPI SetAnimationMode(int32_t mode) = 0;
@@ -454,8 +520,41 @@ enum UIAnimTransKind {
 };
 
 class UIAnimationTransitionImpl final : public IUIAnimationTransition_ {
+    struct Trans2TearOff final : public IUIAnimationTransition2_ {
+        UIAnimationTransitionImpl *owner_;
+        explicit Trans2TearOff(UIAnimationTransitionImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetDimension(UINT *dimension) override
+        {
+            if (!probe_write(dimension)) return E_POINTER;
+            *dimension = 1;
+            return S_OK;
+        }
+        HRESULT WINAPI SetInitialValue(double value) override { return owner_->SetInitialValue(value); }
+        HRESULT WINAPI SetInitialVectorValue(double *value, UINT cDimension) override
+        {
+            size_t bytes = 0;
+            if (!cDimension || !value || !tt::checked_mul((size_t)cDimension, sizeof(double), &bytes) || !tt_mem_readable(value, bytes))
+                return E_INVALIDARG;
+            return owner_->SetInitialValue(value[0]);
+        }
+        HRESULT WINAPI SetInitialVelocity(double velocity) override { return owner_->SetInitialVelocity(velocity); }
+        HRESULT WINAPI SetInitialVectorVelocity(double *velocity, UINT cDimension) override
+        {
+            size_t bytes = 0;
+            if (!cDimension || !velocity || !tt::checked_mul((size_t)cDimension, sizeof(double), &bytes) || !tt_mem_readable(velocity, bytes))
+                return E_INVALIDARG;
+            return owner_->SetInitialVelocity(velocity[0]);
+        }
+        HRESULT WINAPI IsDurationKnown() override { return owner_->IsDurationKnown(); }
+        HRESULT WINAPI GetDuration(double *duration) override { return owner_->GetDuration(duration); }
+    };
+
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    Trans2TearOff trans2_;
     UIAnimTransKind kind_;
     double initial_val_ = 0.0;
     double initial_vel_ = 0.0;
@@ -478,7 +577,7 @@ class UIAnimationTransitionImpl final : public IUIAnimationTransition_ {
 
 public:
     UIAnimationTransitionImpl(UIAnimTransKind k, double dur, double fin, bool known = true)
-        : kind_(k), final_val_(fin), duration_(dur < 0.0 ? 0.0 : dur), duration_known_(known) {}
+        : trans2_(this), kind_(k), final_val_(fin), duration_(dur < 0.0 ? 0.0 : dur), duration_known_(known) {}
 
     void set_delay(double d) { delay_ = d; }
     void set_speed(double s) { speed_ = s; }
@@ -493,6 +592,11 @@ public:
         if (id == IID_IUnknown || id == IID_IUIAnimationTransition_ || id == IID_TtUIAnimTransInternal_) {
             AddRef();
             *ppv = static_cast<IUIAnimationTransition_ *>(this);
+            return S_OK;
+        }
+        if (id == IID_IUIAnimationTransition2_) {
+            AddRef();
+            *ppv = static_cast<IUIAnimationTransition2_ *>(&trans2_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -564,8 +668,9 @@ public:
 
         if (out_dur) *out_dur = dur;
         if (out_final) *out_final = fin;
+        if (elapsed < 0.0) return v0;
         if (dur <= 0.0 || elapsed >= dur) return fin;
-        if (elapsed <= 0.0) return v0;
+        if (elapsed == 0.0) return v0;
         double t = elapsed / dur;
         switch (k) {
         case UIA_T_INSTANT: return fin;
@@ -591,13 +696,69 @@ public:
 };
 
 class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
+    struct Var2TearOff final : public IUIAnimationVariable2_ {
+        UIAnimationVariableImpl *owner_;
+        explicit Var2TearOff(UIAnimationVariableImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetDimension(UINT *dimension) override
+        {
+            if (!probe_write(dimension)) return E_POINTER;
+            pthread_mutex_lock(&owner_->mu_);
+            *dimension = (UINT)owner_->values_.size();
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetValue(double *value) override { return owner_->GetValue(value); }
+        HRESULT WINAPI GetVectorValue(double *value, UINT cDimension) override { return owner_->get_vec_dbl(0, value, cDimension); }
+        HRESULT WINAPI GetCurve(tt::IUnknown *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetVectorCurve(tt::IUnknown **, UINT) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetFinalValue(double *finalValue) override { return owner_->GetFinalValue(finalValue); }
+        HRESULT WINAPI GetFinalVectorValue(double *finalValue, UINT cDimension) override { return owner_->get_vec_dbl(1, finalValue, cDimension); }
+        HRESULT WINAPI GetPreviousValue(double *previousValue) override { return owner_->GetPreviousValue(previousValue); }
+        HRESULT WINAPI GetPreviousVectorValue(double *previousValue, UINT cDimension) override { return owner_->get_vec_dbl(2, previousValue, cDimension); }
+        HRESULT WINAPI GetIntegerValue(int32_t *value) override { return owner_->GetIntegerValue(value); }
+        HRESULT WINAPI GetIntegerVectorValue(int32_t *value, UINT cDimension) override { return owner_->get_vec_int(0, value, cDimension); }
+        HRESULT WINAPI GetFinalIntegerValue(int32_t *finalValue) override { return owner_->GetFinalIntegerValue(finalValue); }
+        HRESULT WINAPI GetFinalIntegerVectorValue(int32_t *finalValue, UINT cDimension) override { return owner_->get_vec_int(1, finalValue, cDimension); }
+        HRESULT WINAPI GetPreviousIntegerValue(int32_t *previousValue) override { return owner_->GetPreviousIntegerValue(previousValue); }
+        HRESULT WINAPI GetPreviousIntegerVectorValue(int32_t *previousValue, UINT cDimension) override { return owner_->get_vec_int(2, previousValue, cDimension); }
+        HRESULT WINAPI GetCurrentStoryboard(IUIAnimationStoryboard2_ **storyboard) override
+        {
+            if (!probe_out_ptr((void **)storyboard)) return E_POINTER;
+            IUIAnimationStoryboard_ *sb = nullptr;
+            HRESULT hr = owner_->GetCurrentStoryboard(&sb);
+            if (hr != S_OK || !sb) return hr;
+            hr = sb->QueryInterface(IID_IUIAnimationStoryboard2_, (void **)storyboard);
+            sb->Release();
+            return hr;
+        }
+        HRESULT WINAPI SetLowerBound(double bound) override { return owner_->SetLowerBound(bound); }
+        HRESULT WINAPI SetLowerBoundVector(double *bound, UINT cDimension) override { return owner_->set_bound_vec(true, bound, cDimension); }
+        HRESULT WINAPI SetUpperBound(double bound) override { return owner_->SetUpperBound(bound); }
+        HRESULT WINAPI SetUpperBoundVector(double *bound, UINT cDimension) override { return owner_->set_bound_vec(false, bound, cDimension); }
+        HRESULT WINAPI SetRoundingMode(int32_t mode) override { return owner_->SetRoundingMode(mode); }
+        HRESULT WINAPI SetTag(tt::IUnknown *object, UINT id) override { return owner_->SetTag(object, id); }
+        HRESULT WINAPI GetTag(tt::IUnknown **object, UINT *id) override { return owner_->GetTag(object, id); }
+        HRESULT WINAPI SetVariableChangeHandler(tt::IUnknown *handler, LONG) override { return owner_->SetVariableChangeHandler(handler); }
+        HRESULT WINAPI SetVariableIntegerChangeHandler(tt::IUnknown *handler, LONG) override { return owner_->SetVariableIntegerChangeHandler(handler); }
+        HRESULT WINAPI SetVariableCurveChangeHandler(tt::IUnknown *) override { return S_OK; }
+    };
+
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    Var2TearOff var2_;
     double value_;
     double prev_value_;
     double final_value_;
     double lower_bound_ = -std::numeric_limits<double>::max();
     double upper_bound_ =  std::numeric_limits<double>::max();
+    std::vector<double> values_;
+    std::vector<double> prev_values_;
+    std::vector<double> final_values_;
+    std::vector<double> lower_bounds_;
+    std::vector<double> upper_bounds_;
     int32_t rounding_mode_ = 0; /* UI_ANIMATION_ROUNDING_NEAREST */
     ComBox *tag_box_ = nullptr;
     UINT tag_id_ = 0;
@@ -615,16 +776,20 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         pthread_mutex_destroy(&mu_);
     }
 
-    double clamp_locked(double v) const
+    double clamp_idx_locked(double v, size_t idx) const
     {
-        if (v < lower_bound_) v = lower_bound_;
-        if (v > upper_bound_) v = upper_bound_;
+        double lo = idx < lower_bounds_.size() ? lower_bounds_[idx] : lower_bound_;
+        double hi = idx < upper_bounds_.size() ? upper_bounds_[idx] : upper_bound_;
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
         return v;
     }
 
-    int32_t round_locked(double v) const
+    double clamp_locked(double v) const { return clamp_idx_locked(v, 0); }
+
+    int32_t round_idx_locked(double v, size_t idx) const
     {
-        double c = clamp_locked(v);
+        double c = clamp_idx_locked(v, idx);
         if (rounding_mode_ == 1) c = std::floor(c);
         else if (rounding_mode_ == 2) c = std::ceil(c);
         else c = std::floor(c + 0.5);
@@ -633,9 +798,62 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
         return (int32_t)c;
     }
 
+    int32_t round_locked(double v) const { return round_idx_locked(v, 0); }
+
+    HRESULT get_vec_dbl(int which, double *out, UINT cDimension)
+    {
+        size_t bytes = 0;
+        if (!cDimension || !out || !tt::checked_mul((size_t)cDimension, sizeof(double), &bytes) || !tt_mem_writable(out, bytes))
+            return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (cDimension != (UINT)values_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        const std::vector<double> &src = (which == 0) ? values_ : (which == 1 ? final_values_ : prev_values_);
+        for (size_t i = 0; i < src.size(); i++) out[i] = clamp_idx_locked(src[i], i);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT get_vec_int(int which, int32_t *out, UINT cDimension)
+    {
+        size_t bytes = 0;
+        if (!cDimension || !out || !tt::checked_mul((size_t)cDimension, sizeof(int32_t), &bytes) || !tt_mem_writable(out, bytes))
+            return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (cDimension != (UINT)values_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        const std::vector<double> &src = (which == 0) ? values_ : (which == 1 ? final_values_ : prev_values_);
+        for (size_t i = 0; i < src.size(); i++) out[i] = round_idx_locked(src[i], i);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT set_bound_vec(bool is_lower, const double *bound, UINT cDimension)
+    {
+        size_t bytes = 0;
+        if (!cDimension || !bound || !tt::checked_mul((size_t)cDimension, sizeof(double), &bytes) || !tt_mem_readable(bound, bytes))
+            return E_INVALIDARG;
+        std::vector<double> copy(cDimension);
+        memcpy(copy.data(), bound, bytes);
+        for (double d : copy) if (std::isnan(d)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (cDimension != (UINT)values_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        if (is_lower) { lower_bounds_ = std::move(copy); lower_bound_ = lower_bounds_[0]; }
+        else { upper_bounds_ = std::move(copy); upper_bound_ = upper_bounds_[0]; }
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
 public:
     explicit UIAnimationVariableImpl(double init)
-        : value_(init), prev_value_(init), final_value_(init) {}
+        : var2_(this), value_(init), prev_value_(init), final_value_(init),
+          values_(1, init), prev_values_(1, init), final_values_(1, init),
+          lower_bounds_(1, -std::numeric_limits<double>::max()),
+          upper_bounds_(1,  std::numeric_limits<double>::max()) {}
+
+    UIAnimationVariableImpl(const double *init, UINT dim)
+        : var2_(this), value_(init[0]), prev_value_(init[0]), final_value_(init[0]),
+          values_(init, init + dim), prev_values_(init, init + dim), final_values_(init, init + dim),
+          lower_bounds_(dim, -std::numeric_limits<double>::max()),
+          upper_bounds_(dim,  std::numeric_limits<double>::max()) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -645,6 +863,11 @@ public:
         if (id == IID_IUnknown || id == IID_IUIAnimationVariable_ || id == IID_TtUIAnimVarInternal_) {
             AddRef();
             *ppv = static_cast<IUIAnimationVariable_ *>(this);
+            return S_OK;
+        }
+        if (id == IID_IUIAnimationVariable2_) {
+            AddRef();
+            *ppv = static_cast<IUIAnimationVariable2_ *>(&var2_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -720,6 +943,7 @@ public:
         if (std::isnan(bound)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         lower_bound_ = bound;
+        if (!lower_bounds_.empty()) lower_bounds_[0] = bound;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -728,6 +952,7 @@ public:
         if (std::isnan(bound)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         upper_bound_ = bound;
+        if (!upper_bounds_.empty()) upper_bounds_[0] = bound;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -817,6 +1042,11 @@ public:
         prev_value_ = value_;
         value_ = clamp_locked(new_val);
         final_value_ = clamp_locked(new_final);
+        if (!values_.empty()) {
+            prev_values_[0] = prev_value_;
+            values_[0] = value_;
+            final_values_[0] = final_value_;
+        }
         IUIAnimationStoryboard_ *old_sb = cur_sb_;
         cur_sb_ = sb;
         bool changed = (value_ != old_v);
@@ -844,6 +1074,15 @@ public:
         pthread_mutex_unlock(&mu_);
         return v;
     }
+
+    LONG ref_count() const { return __atomic_load_n(&refs_, __ATOMIC_ACQUIRE); }
+    bool has_tag()
+    {
+        pthread_mutex_lock(&mu_);
+        bool t = has_tag_;
+        pthread_mutex_unlock(&mu_);
+        return t;
+    }
 };
 
 class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
@@ -854,14 +1093,80 @@ class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
         double start_val;
     };
 
+    struct Sb2TearOff final : public IUIAnimationStoryboard2_ {
+        UIAnimationStoryboardImpl *owner_;
+        explicit Sb2TearOff(UIAnimationStoryboardImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI AddTransition(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition) override
+        {
+            return owner_->add_transition_at(variable, transition, 0.0);
+        }
+        HRESULT WINAPI AddKeyframeAtOffset(UI_ANIMATION_KEYFRAME_ existingKeyframe, double offset, UI_ANIMATION_KEYFRAME_ *keyframe) override
+        {
+            return owner_->AddKeyframeAtOffset(existingKeyframe, offset, keyframe);
+        }
+        HRESULT WINAPI AddKeyframeAfterTransition(IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ *keyframe) override
+        {
+            if (!probe_write(keyframe)) return E_POINTER;
+            if (!transition) return E_POINTER;
+            double dur = 0.0;
+            transition->GetDuration(&dur);
+            if (!std::isfinite(dur) || dur < 0.0) dur = 0.0;
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->keyframe_offsets_.push_back(dur);
+            *keyframe = (UI_ANIMATION_KEYFRAME_)(intptr_t)owner_->keyframe_offsets_.size();
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI AddTransitionAtKeyframe(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ startKeyframe) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            double off = owner_->keyframe_time_locked(startKeyframe);
+            pthread_mutex_unlock(&owner_->mu_);
+            return owner_->add_transition_at(variable, transition, off);
+        }
+        HRESULT WINAPI AddTransitionBetweenKeyframes(IUIAnimationVariable2_ *variable, IUIAnimationTransition2_ *transition, UI_ANIMATION_KEYFRAME_ startKeyframe, UI_ANIMATION_KEYFRAME_) override
+        {
+            return AddTransitionAtKeyframe(variable, transition, startKeyframe);
+        }
+        HRESULT WINAPI RepeatBetweenKeyframes(UI_ANIMATION_KEYFRAME_, UI_ANIMATION_KEYFRAME_, double cRepetition, int32_t, tt::IUnknown *, uintptr_t, LONG) override
+        {
+            if (std::isnan(cRepetition)) return E_INVALIDARG;
+            return S_OK;
+        }
+        HRESULT WINAPI HoldVariable(IUIAnimationVariable2_ *variable) override { return variable ? S_OK : E_POINTER; }
+        HRESULT WINAPI SetLongestAcceptableDelay(double delay) override { return owner_->SetLongestAcceptableDelay(delay); }
+        HRESULT WINAPI SetSkipDuration(double secondsDuration) override
+        {
+            if (!std::isfinite(secondsDuration) || secondsDuration < 0.0) return E_INVALIDARG;
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->skip_duration_ = secondsDuration;
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI Schedule(double timeNow, int32_t *schedulingResult) override { return owner_->Schedule(timeNow, schedulingResult); }
+        HRESULT WINAPI Conclude() override { return owner_->Conclude(); }
+        HRESULT WINAPI Finish(double completionDeadline) override { return owner_->Finish(completionDeadline); }
+        HRESULT WINAPI Abandon() override { return owner_->Abandon(); }
+        HRESULT WINAPI SetTag(tt::IUnknown *object, UINT id) override { return owner_->SetTag(object, id); }
+        HRESULT WINAPI GetTag(tt::IUnknown **object, UINT *id) override { return owner_->GetTag(object, id); }
+        HRESULT WINAPI GetStatus(int32_t *status) override { return owner_->GetStatus(status); }
+        HRESULT WINAPI GetElapsedTime(double *elapsedTime) override { return owner_->GetElapsedTime(elapsedTime); }
+        HRESULT WINAPI SetStoryboardEventHandler(tt::IUnknown *handler, LONG, LONG) override { return owner_->SetStoryboardEventHandler(handler); }
+    };
+
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    Sb2TearOff sb2_;
     std::vector<Entry> entries_;
     std::vector<double> keyframe_offsets_;
     int32_t status_ = 0; /* 0=BUILDING, 1=SCHEDULED, 2=CANCELLED, 3=PLAYING, 4=TRUNCATED, 5=FINISHED, 6=READY */
     double start_time_ = 0.0;
     double elapsed_time_ = 0.0;
     double longest_delay_ = 0.0;
+    double skip_duration_ = 0.0;
     ComBox *tag_box_ = nullptr;
     UINT tag_id_ = 0;
     bool has_tag_ = false;
@@ -887,7 +1192,7 @@ class UIAnimationStoryboardImpl final : public IUIAnimationStoryboard_ {
     }
 
 public:
-    UIAnimationStoryboardImpl() = default;
+    UIAnimationStoryboardImpl() : sb2_(this) {}
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -897,6 +1202,11 @@ public:
         if (id == IID_IUnknown || id == IID_IUIAnimationStoryboard_ || id == IID_TtUIAnimSbInternal_) {
             AddRef();
             *ppv = static_cast<IUIAnimationStoryboard_ *>(this);
+            return S_OK;
+        }
+        if (id == IID_IUIAnimationStoryboard2_) {
+            AddRef();
+            *ppv = static_cast<IUIAnimationStoryboard2_ *>(&sb2_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -909,7 +1219,7 @@ public:
         return (ULONG)r;
     }
 
-    HRESULT add_transition_at(IUIAnimationVariable_ *variable, IUIAnimationTransition_ *transition, double offset)
+    HRESULT add_transition_at(tt::IUnknown *variable, tt::IUnknown *transition, double offset)
     {
         if (!variable || !transition) return E_POINTER;
         UIAnimationVariableImpl *v = nullptr;
@@ -927,7 +1237,7 @@ public:
             t->Release();
             return UI_E_OBJECT_SEALED_;
         }
-        entries_.push_back({ v, t, offset < 0.0 ? 0.0 : offset, cur_v });
+        entries_.push_back({ v, t, (!std::isfinite(offset) || offset < 0.0) ? 0.0 : offset, cur_v });
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -943,7 +1253,7 @@ public:
         pthread_mutex_lock(&mu_);
         double base = keyframe_time_locked(existingKeyframe);
         double t = base + offset;
-        if (t < 0.0) t = 0.0;
+        if (!std::isfinite(t) || t < 0.0) t = 0.0;
         keyframe_offsets_.push_back(t);
         *keyframe = (UI_ANIMATION_KEYFRAME_)(intptr_t)keyframe_offsets_.size();
         pthread_mutex_unlock(&mu_);
@@ -955,8 +1265,9 @@ public:
         if (!transition) return E_POINTER;
         double dur = 0.0;
         transition->GetDuration(&dur);
+        if (!std::isfinite(dur) || dur < 0.0) dur = 0.0;
         pthread_mutex_lock(&mu_);
-        keyframe_offsets_.push_back(dur < 0.0 ? 0.0 : dur);
+        keyframe_offsets_.push_back(dur);
         *keyframe = (UI_ANIMATION_KEYFRAME_)(intptr_t)keyframe_offsets_.size();
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -1001,7 +1312,7 @@ public:
         for (auto &e : snap) {
             double start_v = e.var->current_raw();
             double dur = 0.0, fin = start_v;
-            double v0 = e.trans->eval_at(0.0, start_v, &dur, &fin);
+            double v0 = e.trans->eval_at(-e.start_offset, start_v, &dur, &fin);
             e.var->apply_step(v0, fin, this);
             e.var->Release();
             e.trans->Release();
@@ -1136,6 +1447,24 @@ public:
         return a;
     }
 
+    bool is_terminal()
+    {
+        pthread_mutex_lock(&mu_);
+        bool t = (status_ == 2 || status_ == 5 || status_ == 6);
+        pthread_mutex_unlock(&mu_);
+        return t;
+    }
+
+    bool has_tag()
+    {
+        pthread_mutex_lock(&mu_);
+        bool t = has_tag_;
+        pthread_mutex_unlock(&mu_);
+        return t;
+    }
+
+    LONG ref_count() const { return __atomic_load_n(&refs_, __ATOMIC_ACQUIRE); }
+
     bool update_at(double timeNow)
     {
         std::vector<Entry> snap;
@@ -1184,60 +1513,85 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI CreateAnimationVectorVariable(double *init, UINT dim, tt::IUnknown **var) override
+        HRESULT WINAPI CreateAnimationVectorVariable(double *init, UINT dim, IUIAnimationVariable2_ **var) override
         {
             if (!probe_out_ptr((void **)var)) return E_POINTER;
-            if (!dim || !init || !tt_mem_readable(init, sizeof(double))) return E_INVALIDARG;
-            IUIAnimationVariable_ *v = nullptr;
-            HRESULT hr = owner_->CreateAnimationVariable(init[0], &v);
-            *var = v;
+            size_t bytes = 0;
+            if (!dim || dim > 65536u || !init || !tt::checked_mul((size_t)dim, sizeof(double), &bytes) || !tt_mem_readable(init, bytes))
+                return E_INVALIDARG;
+            std::vector<double> copy(dim);
+            memcpy(copy.data(), init, bytes);
+            for (double d : copy) {
+                if (!std::isfinite(d)) return E_INVALIDARG;
+            }
+            owner_->prune_dead();
+            pthread_mutex_lock(&owner_->mu_);
+            if (owner_->shutdown_) { pthread_mutex_unlock(&owner_->mu_); return UI_E_SHUTDOWN_CALLED_; }
+            auto *v = new (std::nothrow) UIAnimationVariableImpl(copy.data(), dim);
+            if (!v) { pthread_mutex_unlock(&owner_->mu_); return E_OUTOFMEMORY; }
+            v->AddRef(); /* internal table ref */
+            owner_->vars_.push_back(v);
+            pthread_mutex_unlock(&owner_->mu_);
+            HRESULT hr = v->QueryInterface(IID_IUIAnimationVariable2_, (void **)var);
+            v->Release();
             return hr;
         }
-        HRESULT WINAPI CreateAnimationVariable(double init, tt::IUnknown **var) override
+        HRESULT WINAPI CreateAnimationVariable(double init, IUIAnimationVariable2_ **var) override
         {
             if (!probe_out_ptr((void **)var)) return E_POINTER;
             IUIAnimationVariable_ *v = nullptr;
             HRESULT hr = owner_->CreateAnimationVariable(init, &v);
-            *var = v;
+            if (hr != S_OK) return hr;
+            hr = v->QueryInterface(IID_IUIAnimationVariable2_, (void **)var);
+            v->Release();
             return hr;
         }
-        HRESULT WINAPI ScheduleTransition(tt::IUnknown *v, tt::IUnknown *t, double now) override
+        HRESULT WINAPI ScheduleTransition(IUIAnimationVariable2_ *v, IUIAnimationTransition2_ *t, double now) override
         {
             if (!v || !t) return E_POINTER;
-            IUIAnimationVariable_ *iv = nullptr;
-            IUIAnimationTransition_ *it = nullptr;
-            if (v->QueryInterface(IID_IUIAnimationVariable_, (void **)&iv) != S_OK) return E_INVALIDARG;
-            if (t->QueryInterface(IID_IUIAnimationTransition_, (void **)&it) != S_OK) { iv->Release(); return E_INVALIDARG; }
-            HRESULT hr = owner_->ScheduleTransition(iv, it, now);
-            iv->Release();
-            it->Release();
+            IUIAnimationStoryboard_ *sb_raw = nullptr;
+            HRESULT hr = owner_->CreateStoryboard(&sb_raw);
+            if (hr != S_OK) return hr;
+            auto *sb = static_cast<UIAnimationStoryboardImpl *>(sb_raw);
+            hr = sb->add_transition_at(v, t, 0.0);
+            if (hr == S_OK) {
+                int32_t res = 0;
+                hr = sb->Schedule(now, &res);
+            }
+            sb->Release();
             return hr;
         }
-        HRESULT WINAPI CreateStoryboard(tt::IUnknown **sb) override
+        HRESULT WINAPI CreateStoryboard(IUIAnimationStoryboard2_ **sb) override
         {
             if (!probe_out_ptr((void **)sb)) return E_POINTER;
             IUIAnimationStoryboard_ *s = nullptr;
             HRESULT hr = owner_->CreateStoryboard(&s);
-            *sb = s;
+            if (hr != S_OK) return hr;
+            hr = s->QueryInterface(IID_IUIAnimationStoryboard2_, (void **)sb);
+            s->Release();
             return hr;
         }
         HRESULT WINAPI FinishAllStoryboards(double d) override { return owner_->FinishAllStoryboards(d); }
         HRESULT WINAPI AbandonAllStoryboards() override { return owner_->AbandonAllStoryboards(); }
         HRESULT WINAPI Update(double now, int32_t *res) override { return owner_->Update(now, res); }
-        HRESULT WINAPI GetVariableFromTag(tt::IUnknown *o, UINT32 id, tt::IUnknown **v) override
+        HRESULT WINAPI GetVariableFromTag(tt::IUnknown *o, UINT32 id, IUIAnimationVariable2_ **v) override
         {
             if (!probe_out_ptr((void **)v)) return E_POINTER;
             IUIAnimationVariable_ *iv = nullptr;
             HRESULT hr = owner_->GetVariableFromTag(o, id, &iv);
-            *v = iv;
+            if (hr != S_OK) return hr;
+            hr = iv->QueryInterface(IID_IUIAnimationVariable2_, (void **)v);
+            iv->Release();
             return hr;
         }
-        HRESULT WINAPI GetStoryboardFromTag(tt::IUnknown *o, UINT id, tt::IUnknown **sb) override
+        HRESULT WINAPI GetStoryboardFromTag(tt::IUnknown *o, UINT id, IUIAnimationStoryboard2_ **sb) override
         {
             if (!probe_out_ptr((void **)sb)) return E_POINTER;
             IUIAnimationStoryboard_ *isb = nullptr;
             HRESULT hr = owner_->GetStoryboardFromTag(o, id, &isb);
-            *sb = isb;
+            if (hr != S_OK) return hr;
+            hr = isb->QueryInterface(IID_IUIAnimationStoryboard2_, (void **)sb);
+            isb->Release();
             return hr;
         }
         HRESULT WINAPI EstimateNextEventTime(double *seconds) override
@@ -1258,6 +1612,36 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
         HRESULT WINAPI SetDefaultLongestAcceptableDelay(double d) override { return owner_->SetDefaultLongestAcceptableDelay(d); }
         HRESULT WINAPI Shutdown() override { return owner_->Shutdown(); }
     };
+
+    void prune_dead()
+    {
+        std::vector<UIAnimationStoryboardImpl *> sdrop;
+        std::vector<UIAnimationVariableImpl *> vdrop;
+        pthread_mutex_lock(&mu_);
+        size_t sw = 0;
+        for (size_t i = 0; i < storyboards_.size(); i++) {
+            auto *s = storyboards_[i];
+            if (s->ref_count() == 1 && s->is_terminal() && !s->has_tag()) {
+                sdrop.push_back(s);
+            } else {
+                storyboards_[sw++] = s;
+            }
+        }
+        storyboards_.resize(sw);
+        size_t vw = 0;
+        for (size_t i = 0; i < vars_.size(); i++) {
+            auto *v = vars_[i];
+            if (v->ref_count() == 1 && !v->has_tag()) {
+                vdrop.push_back(v);
+            } else {
+                vars_[vw++] = v;
+            }
+        }
+        vars_.resize(vw);
+        pthread_mutex_unlock(&mu_);
+        for (auto *s : sdrop) s->Release();
+        for (auto *v : vdrop) v->Release();
+    }
 
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1312,6 +1696,7 @@ public:
     {
         if (!probe_out_ptr((void **)variable)) return E_POINTER;
         if (std::isnan(initialValue) || std::isinf(initialValue)) return E_INVALIDARG;
+        prune_dead();
         pthread_mutex_lock(&mu_);
         if (shutdown_) { pthread_mutex_unlock(&mu_); return UI_E_SHUTDOWN_CALLED_; }
         UIAnimationVariableImpl *v = new (std::nothrow) UIAnimationVariableImpl(initialValue);
@@ -1339,6 +1724,7 @@ public:
     HRESULT WINAPI CreateStoryboard(IUIAnimationStoryboard_ **storyboard) override
     {
         if (!probe_out_ptr((void **)storyboard)) return E_POINTER;
+        prune_dead();
         pthread_mutex_lock(&mu_);
         if (shutdown_) { pthread_mutex_unlock(&mu_); return UI_E_SHUTDOWN_CALLED_; }
         UIAnimationStoryboardImpl *sb = new (std::nothrow) UIAnimationStoryboardImpl();
@@ -1396,6 +1782,7 @@ public:
             if (s->update_at(timeNow)) changed = true;
             s->Release();
         }
+        prune_dead();
         if (updateResult) *updateResult = changed ? 1 : 0; /* VARIABLES_CHANGED : NOCHANGE */
         return S_OK;
     }
@@ -1744,7 +2131,8 @@ public:
     }
     HRESULT WINAPI CreateDiscreteTransition(double delay, double finalValue, double hold, IUIAnimationTransition_ **t) override
     {
-        if (std::isnan(delay) || delay < 0.0 || std::isnan(hold) || hold < 0.0) return E_INVALIDARG;
+        if (!std::isfinite(delay) || delay < 0.0 || !std::isfinite(hold) || hold < 0.0 || !std::isfinite(delay + hold))
+            return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_DISCRETE, delay + hold, finalValue, t, true, &raw);
         if (hr == S_OK && raw) raw->set_delay(delay);
@@ -1756,7 +2144,7 @@ public:
     }
     HRESULT WINAPI CreateLinearTransitionFromSpeed(double speed, double finalValue, IUIAnimationTransition_ **t) override
     {
-        if (std::isnan(speed) || std::isinf(speed) || speed <= 0.0) return E_INVALIDARG;
+        if (!std::isfinite(speed) || speed <= 0.0) return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_LINEAR_SPEED, 0.0, finalValue, t, false, &raw);
         if (hr == S_OK && raw) raw->set_speed(speed);
@@ -1764,12 +2152,13 @@ public:
     }
     HRESULT WINAPI CreateSinusoidalTransitionFromVelocity(double duration, double period, IUIAnimationTransition_ **t) override
     {
-        if (std::isnan(period) || period <= 0.0) return E_INVALIDARG;
+        if (!std::isfinite(period) || period <= 0.0) return E_INVALIDARG;
         return make_t(UIA_T_SIN_VEL, duration, 0.0, t);
     }
     HRESULT WINAPI CreateSinusoidalTransitionFromRange(double duration, double minVal, double maxVal, double period, int32_t, IUIAnimationTransition_ **t) override
     {
-        if (std::isnan(minVal) || std::isnan(maxVal) || std::isnan(period) || period <= 0.0) return E_INVALIDARG;
+        if (!std::isfinite(minVal) || !std::isfinite(maxVal) || !std::isfinite(period) || period <= 0.0)
+            return E_INVALIDARG;
         UIAnimationTransitionImpl *raw = nullptr;
         HRESULT hr = make_t(UIA_T_SIN_RANGE, duration, maxVal, t, true, &raw);
         if (hr == S_OK && raw) raw->set_range(minVal, maxVal, period);
@@ -1777,24 +2166,27 @@ public:
     }
     HRESULT WINAPI CreateAccelerateDecelerateTransition(double duration, double finalValue, double accel, double decel, IUIAnimationTransition_ **t) override
     {
-        if (accel < 0.0 || decel < 0.0 || accel + decel > 1.0 + 1e-9) return E_INVALIDARG;
+        if (!std::isfinite(accel) || !std::isfinite(decel) || accel < 0.0 || decel < 0.0 || accel + decel > 1.0 + 1e-9)
+            return E_INVALIDARG;
         return make_t(UIA_T_ACCEL_DECEL, duration, finalValue, t);
     }
     HRESULT WINAPI CreateReversalTransition(double duration, IUIAnimationTransition_ **t) override
     {
         return make_t(UIA_T_REVERSAL, duration, 0.0, t);
     }
-    HRESULT WINAPI CreateCubicTransition(double duration, double finalValue, double, IUIAnimationTransition_ **t) override
+    HRESULT WINAPI CreateCubicTransition(double duration, double finalValue, double finalVelocity, IUIAnimationTransition_ **t) override
     {
+        if (!std::isfinite(finalVelocity)) return E_INVALIDARG;
         return make_t(UIA_T_CUBIC, duration, finalValue, t);
     }
     HRESULT WINAPI CreateSmoothStopTransition(double maximumDuration, double finalValue, IUIAnimationTransition_ **t) override
     {
         return make_t(UIA_T_SMOOTH_STOP, maximumDuration, finalValue, t);
     }
-    HRESULT WINAPI CreateParabolicTransitionFromAcceleration(double finalValue, double, double acceleration, IUIAnimationTransition_ **t) override
+    HRESULT WINAPI CreateParabolicTransitionFromAcceleration(double finalValue, double finalVelocity, double acceleration, IUIAnimationTransition_ **t) override
     {
-        if (std::isnan(acceleration) || acceleration <= 0.0) return E_INVALIDARG;
+        if (!std::isfinite(finalVelocity) || !std::isfinite(acceleration) || acceleration <= 0.0)
+            return E_INVALIDARG;
         return make_t(UIA_T_PARABOLIC, 0.0, finalValue, t, false);
     }
 };
@@ -1885,6 +2277,8 @@ struct IDirectManipulationCompositor_ : tt::IUnknown {
     virtual HRESULT WINAPI Flush() = 0;
 };
 
+class DirectManipulationViewportImpl;
+
 class DirectManipulationContentImpl final : public IDirectManipulationContent_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1892,7 +2286,7 @@ class DirectManipulationContentImpl final : public IDirectManipulationContent_ {
     float xform_[6] = { 1.f, 0.f, 0.f, 1.f, 0.f, 0.f };
     ComBox *tag_box_ = nullptr;
     UINT32 tag_id_ = 0;
-    IDirectManipulationViewport_ *viewport_ = nullptr; /* non-owning weak link cleared on viewport destroy */
+    DirectManipulationViewportImpl *viewport_ = nullptr; /* non-owning weak link cleared on viewport destroy */
 
     ~DirectManipulationContentImpl()
     {
@@ -1901,7 +2295,7 @@ class DirectManipulationContentImpl final : public IDirectManipulationContent_ {
     }
 
 public:
-    explicit DirectManipulationContentImpl(IDirectManipulationViewport_ *vp = nullptr) : viewport_(vp) {}
+    explicit DirectManipulationContentImpl(DirectManipulationViewportImpl *vp = nullptr) : viewport_(vp) {}
     void detach_viewport() { pthread_mutex_lock(&mu_); viewport_ = nullptr; pthread_mutex_unlock(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -1939,20 +2333,7 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI GetViewport(const GUID &riid, void **object) override
-    {
-        if (!probe_out_ptr(object)) return E_POINTER;
-        GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
-        IDirectManipulationViewport_ *vp = viewport_;
-        if (vp) vp->AddRef();
-        pthread_mutex_unlock(&mu_);
-        if (!vp) return E_FAIL;
-        HRESULT hr = vp->QueryInterface(id, object);
-        vp->Release();
-        return hr;
-    }
+    HRESULT WINAPI GetViewport(const GUID &riid, void **object) override;
     HRESULT WINAPI GetTag(const GUID &riid, void **object, UINT32 *id) override
     {
         if (object && !probe_out_ptr(object)) return E_POINTER;
@@ -2053,6 +2434,15 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    bool try_add_ref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
@@ -2189,6 +2579,21 @@ public:
         return S_OK;
     }
 };
+
+inline HRESULT WINAPI DirectManipulationContentImpl::GetViewport(const GUID &riid, void **object)
+{
+    if (!probe_out_ptr(object)) return E_POINTER;
+    GUID id;
+    if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+    pthread_mutex_lock(&mu_);
+    DirectManipulationViewportImpl *vp = viewport_;
+    if (vp && !vp->try_add_ref()) vp = nullptr;
+    pthread_mutex_unlock(&mu_);
+    if (!vp) return E_FAIL;
+    HRESULT hr = vp->QueryInterface(id, object);
+    vp->Release();
+    return hr;
+}
 
 class DirectManipulationUpdateManagerImpl final : public IDirectManipulationUpdateManager_ {
     LONG refs_ = 1;
@@ -2389,7 +2794,6 @@ TT_GUID(CLSID_CActiveIMMAppEx_,          0xc1ee01f2, 0xb3b6, 0x4a6a, 0x9d, 0xdd,
 TT_GUID(CLSID_CActiveIMMAppEx_Trident_,  0x50d5107a, 0xd278, 0x4871, 0x89, 0x89, 0xf4, 0xce, 0xaa, 0xf5, 0x9c, 0xfc);
 
 TT_GUID(IID_IActiveIMMApp_,              0x08c0e040, 0x62d1, 0x11d1, 0x93, 0x26, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
-TT_GUID(IID_IActiveIMMAppEx_,            0x9823a022, 0x415d, 0x11d2, 0x97, 0x56, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
 TT_GUID(IID_IActiveIMMMessagePumpOwner_, 0xb5cf2cfa, 0x8aeb, 0x11d1, 0x93, 0x64, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e);
 
 typedef HANDLE HIMC_;
@@ -2466,13 +2870,6 @@ struct IActiveIMMApp_ : tt::IUnknown {
     virtual HRESULT WINAPI EnumInputContext(DWORD idThread, void **ppEnum) = 0;
 };
 
-struct IActiveIMMAppEx_ : IActiveIMMApp_ {
-    virtual HRESULT WINAPI FilterClientWindowsEx(HWND hWnd, BOOL fGuidMap) = 0;
-    virtual HRESULT WINAPI FilterClientWindowsGUIDMap(WORD *aaClassList, UINT uSize, BOOL *aaGuidMap) = 0;
-    virtual HRESULT WINAPI GetGuidAtom(HIMC_ hImc, BYTE bAttr, DWORD *pGuidAtom) = 0;
-    virtual HRESULT WINAPI UnfilterClientWindowsEx(HWND hWnd) = 0;
-};
-
 struct IActiveIMMMessagePumpOwner_ : tt::IUnknown {
     virtual HRESULT WINAPI Start() = 0;
     virtual HRESULT WINAPI End() = 0;
@@ -2481,7 +2878,7 @@ struct IActiveIMMMessagePumpOwner_ : tt::IUnknown {
     virtual HRESULT WINAPI Resume(DWORD dwCookie) = 0;
 };
 
-class ActiveIMMAppImpl final : public IActiveIMMAppEx_ {
+class ActiveIMMAppImpl final : public IActiveIMMApp_ {
     struct PumpTearOff final : public IActiveIMMMessagePumpOwner_ {
         ActiveIMMAppImpl *owner_;
         explicit PumpTearOff(ActiveIMMAppImpl *o) : owner_(o) {}
@@ -2529,9 +2926,9 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IActiveIMMApp_ || id == IID_IActiveIMMAppEx_) {
+        if (id == IID_IUnknown || id == IID_IActiveIMMApp_) {
             AddRef();
-            *ppv = static_cast<IActiveIMMAppEx_ *>(this);
+            *ppv = static_cast<IActiveIMMApp_ *>(this);
             return S_OK;
         }
         if (id == IID_IActiveIMMMessagePumpOwner_) {
@@ -2583,17 +2980,17 @@ public:
     }
     HRESULT WINAPI EnumRegisterWordA(HKL_, char *, DWORD, char *, void *, void **pEnum) override { if (probe_out_ptr(pEnum)) return E_NOTIMPL; return E_POINTER; }
     HRESULT WINAPI EnumRegisterWordW(HKL_, WCHAR *, DWORD, WCHAR *, void *, void **pEnum) override { if (probe_out_ptr(pEnum)) return E_NOTIMPL; return E_POINTER; }
-    HRESULT WINAPI EscapeA(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (probe_write(plResult)) *plResult = 0; return S_OK; }
-    HRESULT WINAPI EscapeW(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (probe_write(plResult)) *plResult = 0; return S_OK; }
-    HRESULT WINAPI GetCandidateListA(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (probe_write(puCopied)) *puCopied = 0; return S_OK; }
-    HRESULT WINAPI GetCandidateListW(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (probe_write(puCopied)) *puCopied = 0; return S_OK; }
-    HRESULT WINAPI GetCandidateListCountA(HIMC_, DWORD *ls, DWORD *bl) override { if (probe_write(ls)) *ls = 0; if (probe_write(bl)) *bl = 0; return S_OK; }
-    HRESULT WINAPI GetCandidateListCountW(HIMC_, DWORD *ls, DWORD *bl) override { if (probe_write(ls)) *ls = 0; if (probe_write(bl)) *bl = 0; return S_OK; }
+    HRESULT WINAPI EscapeA(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!probe_write(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
+    HRESULT WINAPI EscapeW(HKL_, HIMC_, UINT, void *, LRESULT *plResult) override { if (plResult) { if (!probe_write(plResult)) return E_POINTER; *plResult = 0; } return S_OK; }
+    HRESULT WINAPI GetCandidateListA(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (puCopied) { if (!probe_write(puCopied)) return E_POINTER; *puCopied = 0; } return S_OK; }
+    HRESULT WINAPI GetCandidateListW(HIMC_, DWORD, UINT, void *, UINT *puCopied) override { if (puCopied) { if (!probe_write(puCopied)) return E_POINTER; *puCopied = 0; } return S_OK; }
+    HRESULT WINAPI GetCandidateListCountA(HIMC_, DWORD *ls, DWORD *bl) override { if (ls && !probe_write(ls)) return E_POINTER; if (bl && !probe_write(bl)) return E_POINTER; if (ls) *ls = 0; if (bl) *bl = 0; return S_OK; }
+    HRESULT WINAPI GetCandidateListCountW(HIMC_, DWORD *ls, DWORD *bl) override { if (ls && !probe_write(ls)) return E_POINTER; if (bl && !probe_write(bl)) return E_POINTER; if (ls) *ls = 0; if (bl) *bl = 0; return S_OK; }
     HRESULT WINAPI GetCandidateWindow(HIMC_, DWORD, void *) override { return E_FAIL; }
     HRESULT WINAPI GetCompositionFontA(HIMC_, void *) override { return E_FAIL; }
     HRESULT WINAPI GetCompositionFontW(HIMC_, void *) override { return E_FAIL; }
-    HRESULT WINAPI GetCompositionStringA(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (probe_write(plCopied)) *plCopied = 0; return S_OK; }
-    HRESULT WINAPI GetCompositionStringW(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (probe_write(plCopied)) *plCopied = 0; return S_OK; }
+    HRESULT WINAPI GetCompositionStringA(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (plCopied) { if (!probe_write(plCopied)) return E_POINTER; *plCopied = 0; } return S_OK; }
+    HRESULT WINAPI GetCompositionStringW(HIMC_, DWORD, DWORD, LONG *plCopied, void *) override { if (plCopied) { if (!probe_write(plCopied)) return E_POINTER; *plCopied = 0; } return S_OK; }
     HRESULT WINAPI GetCompositionWindow(HIMC_, void *) override { return E_FAIL; }
     HRESULT WINAPI GetContext(HWND hWnd, HIMC_ *phIMC) override
     {
@@ -2604,26 +3001,28 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI GetConversionListA(HKL_, HIMC_, char *, UINT, UINT, void *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
-    HRESULT WINAPI GetConversionListW(HKL_, HIMC_, WCHAR *, UINT, UINT, void *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
+    HRESULT WINAPI GetConversionListA(HKL_, HIMC_, char *, UINT, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetConversionListW(HKL_, HIMC_, WCHAR *, UINT, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetConversionStatus(HIMC_ hIMC, DWORD *pConv, DWORD *pSent) override
     {
+        if (pConv && !probe_write(pConv)) return E_POINTER;
+        if (pSent && !probe_write(pSent)) return E_POINTER;
         pthread_mutex_lock(&mu_);
         auto it = imcs_.find((uintptr_t)hIMC);
         DWORD c = (it != imcs_.end()) ? it->second.conv : 0;
         DWORD s = (it != imcs_.end()) ? it->second.sent : 0;
         pthread_mutex_unlock(&mu_);
-        if (probe_write(pConv)) *pConv = c;
-        if (probe_write(pSent)) *pSent = s;
+        if (pConv) *pConv = c;
+        if (pSent) *pSent = s;
         return S_OK;
     }
     HRESULT WINAPI GetDefaultIMEWnd(HWND, HWND *phDefWnd) override { if (!probe_write(phDefWnd)) return E_POINTER; *phDefWnd = nullptr; return S_OK; }
-    HRESULT WINAPI GetDescriptionA(HKL_, UINT, char *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
-    HRESULT WINAPI GetDescriptionW(HKL_, UINT, WCHAR *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
-    HRESULT WINAPI GetGuideLineA(HIMC_, DWORD, DWORD, char *, DWORD *r) override { if (probe_write(r)) *r = 0; return S_OK; }
-    HRESULT WINAPI GetGuideLineW(HIMC_, DWORD, DWORD, WCHAR *, DWORD *r) override { if (probe_write(r)) *r = 0; return S_OK; }
-    HRESULT WINAPI GetIMEFileNameA(HKL_, UINT, char *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
-    HRESULT WINAPI GetIMEFileNameW(HKL_, UINT, WCHAR *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
+    HRESULT WINAPI GetDescriptionA(HKL_, UINT, char *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetDescriptionW(HKL_, UINT, WCHAR *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetGuideLineA(HIMC_, DWORD, DWORD, char *, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
+    HRESULT WINAPI GetGuideLineW(HIMC_, DWORD, DWORD, WCHAR *, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
+    HRESULT WINAPI GetIMEFileNameA(HKL_, UINT, char *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetIMEFileNameW(HKL_, UINT, WCHAR *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetOpenStatus(HIMC_ hIMC) override
     {
         pthread_mutex_lock(&mu_);
@@ -2633,8 +3032,8 @@ public:
         return o ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetProperty(HKL_, DWORD, DWORD *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI GetRegisterWordStyleA(HKL_, UINT, void *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
-    HRESULT WINAPI GetRegisterWordStyleW(HKL_, UINT, void *, UINT *c) override { if (probe_write(c)) *c = 0; return S_OK; }
+    HRESULT WINAPI GetRegisterWordStyleA(HKL_, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
+    HRESULT WINAPI GetRegisterWordStyleW(HKL_, UINT, void *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetStatusWindowPos(HIMC_ hIMC, POINT_ *ppt) override
     {
         if (!probe_write(ppt)) return E_POINTER;
@@ -2645,8 +3044,8 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetVirtualKey(HWND, UINT *vk) override { if (!probe_write(vk)) return E_POINTER; *vk = 0; return S_OK; }
-    HRESULT WINAPI InstallIMEA(char *, char *, HKL_ *h) override { if (probe_write(h)) *h = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI InstallIMEW(WCHAR *, WCHAR *, HKL_ *h) override { if (probe_write(h)) *h = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI InstallIMEA(char *, char *, HKL_ *h) override { if (h) { if (!probe_write(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
+    HRESULT WINAPI InstallIMEW(WCHAR *, WCHAR *, HKL_ *h) override { if (h) { if (!probe_write(h)) return E_POINTER; *h = nullptr; } return E_NOTIMPL; }
     HRESULT WINAPI IsIME(HKL_) override { return S_FALSE; }
     HRESULT WINAPI IsUIMessageA(HWND, UINT, WPARAM, LPARAM) override { return S_FALSE; }
     HRESULT WINAPI IsUIMessageW(HWND, UINT, WPARAM, LPARAM) override { return S_FALSE; }
@@ -2690,7 +3089,7 @@ public:
     HRESULT WINAPI UnregisterWordW(HKL_, WCHAR *, DWORD, WCHAR *) override { return E_NOTIMPL; }
     HRESULT WINAPI Activate(BOOL) override { pthread_mutex_lock(&mu_); active_ = true; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI Deactivate() override { pthread_mutex_lock(&mu_); active_ = false; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI OnDefWindowProc(HWND, UINT, WPARAM, LPARAM, LRESULT *plResult) override { if (probe_write(plResult)) *plResult = 0; return S_FALSE; }
+    HRESULT WINAPI OnDefWindowProc(HWND, UINT, WPARAM, LPARAM, LRESULT *plResult) override { if (plResult) { if (!probe_write(plResult)) return E_POINTER; *plResult = 0; } return S_FALSE; }
     HRESULT WINAPI FilterClientWindows(WORD *, UINT) override { return S_OK; }
     HRESULT WINAPI GetCodePageA(HKL_, UINT *cp) override { if (!probe_write(cp)) return E_POINTER; *cp = 1252; return S_OK; }
     HRESULT WINAPI GetLangId(HKL_, WORD *lid) override { if (!probe_write(lid)) return E_POINTER; *lid = 0x0409; return S_OK; }
@@ -2702,13 +3101,9 @@ public:
         return S_OK;
     }
     HRESULT WINAPI DisableIME(DWORD) override { return S_OK; }
-    HRESULT WINAPI GetImeMenuItemsA(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (probe_write(r)) *r = 0; return S_OK; }
-    HRESULT WINAPI GetImeMenuItemsW(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (probe_write(r)) *r = 0; return S_OK; }
+    HRESULT WINAPI GetImeMenuItemsA(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
+    HRESULT WINAPI GetImeMenuItemsW(HIMC_, DWORD, DWORD, void *, void *, DWORD, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }
     HRESULT WINAPI EnumInputContext(DWORD, void **ppEnum) override { if (!probe_out_ptr(ppEnum)) return E_POINTER; return E_NOTIMPL; }
-    HRESULT WINAPI FilterClientWindowsEx(HWND, BOOL) override { return S_OK; }
-    HRESULT WINAPI FilterClientWindowsGUIDMap(WORD *, UINT, BOOL *) override { return S_OK; }
-    HRESULT WINAPI GetGuidAtom(HIMC_, BYTE, DWORD *pAtom) override { if (!probe_write(pAtom)) return E_POINTER; *pAtom = 0; return S_OK; }
-    HRESULT WINAPI UnfilterClientWindowsEx(HWND) override { return S_OK; }
 };
 
 /* ============================================================================
@@ -3916,9 +4311,10 @@ public:
     {
         if (!probe_write(phbm)) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        *phbm = hbm_;
+        HANDLE h = hbm_;
         pthread_mutex_unlock(&mu_);
-        return hbm_ ? S_OK : E_FAIL;
+        *phbm = h;
+        return h ? S_OK : E_FAIL;
     }
     HRESULT WINAPI GetSize(SIZE_ *pSize) override
     {
@@ -3965,11 +4361,12 @@ public:
     {
         if (!probe_write(phbm)) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        *phbm = hbm_;
+        HANDLE h = hbm_;
         hbm_ = nullptr;
         size_ = { 0, 0 };
         pthread_mutex_unlock(&mu_);
-        return *phbm ? S_OK : E_FAIL;
+        *phbm = h;
+        return h ? S_OK : E_FAIL;
     }
 };
 
@@ -4331,8 +4728,8 @@ public:
     HRESULT WINAPI getErrorLine(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getErrorChar(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getErrorCode(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
-    HRESULT WINAPI getErrorMsg(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return S_OK; }
-    HRESULT WINAPI getErrorUrl(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return S_OK; }
+    HRESULT WINAPI getErrorMsg(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI getErrorUrl(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; *p = tt_SysAllocString((const WCHAR *)u""); return *p ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI getAlwaysShowLockState(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
     HRESULT WINAPI getDetailsPaneOpen(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = __atomic_load_n(&details_open_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI setDetailsPaneOpen(LONG v) override { __atomic_store_n(&details_open_, v, __ATOMIC_RELEASE); return S_OK; }
@@ -4619,6 +5016,7 @@ public:
         VARIANT nv; tt_VariantInit(&nv);
         nv.vt = VT_BSTR;
         nv.bstrVal = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size());
+        if (!nv.bstrVal) return E_OUTOFMEMORY;
         VariantBox *nb = new (std::nothrow) VariantBox(nv);
         if (!nb) { tt_VariantClear(&nv); return E_OUTOFMEMORY; }
         VariantBox *old = nullptr;
@@ -5583,6 +5981,12 @@ class FileOperationImpl final : public IFileOperation_ {
     std::map<DWORD, tt::IUnknown *> sinks_;
     std::vector<QueuedOp> queue_;
 
+    static HRESULT last_err_hr()
+    {
+        DWORD e = tt_get_last_error();
+        return e ? hresult_from_win32_err(e) : E_FAIL;
+    }
+
     static bool extract_item_path(IShellItem_ *item, std::u16string &out)
     {
         out.clear();
@@ -5591,6 +5995,7 @@ class FileOperationImpl final : public IFileOperation_ {
         if (item->GetDisplayName(0x80058000u /* SIGDN_FILESYSPATH */, &p) != S_OK || !p) return false;
         bool ok = probe_wstr_strict(p, out) && !out.empty();
         tt_heap_free(p);
+        while (ok && out.size() > 3 && (out.back() == u'\\' || out.back() == u'/')) out.pop_back();
         return ok;
     }
 
@@ -5616,7 +6021,12 @@ class FileOperationImpl final : public IFileOperation_ {
     static bool is_valid_leaf_name(const std::u16string &n)
     {
         if (n.empty() || n == u"." || n == u"..") return false;
-        return n.find_first_of(u"\\/") == std::u16string::npos;
+        for (char16_t c : n) {
+            if (c < 0x20 || c == u'\\' || c == u'/' || c == u':' || c == u'*' ||
+                c == u'?' || c == u'"' || c == u'<' || c == u'>' || c == u'|')
+                return false;
+        }
+        return true;
     }
 
     HRESULT collect_items(tt::IUnknown *punkItems, std::vector<IShellItem_ *> &out)
@@ -5866,17 +6276,21 @@ public:
             if (op.kind == OP_COPY) {
                 std::u16string sp, dp;
                 if (!extract_item_path(op.src, sp) || !extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
-                std::u16string target = path_join(dp, op.name.empty() ? path_leaf(sp) : op.name);
+                std::u16string leaf = op.name.empty() ? path_leaf(sp) : op.name;
+                if (leaf.empty()) { final_hr = E_INVALIDARG; break; }
+                std::u16string target = path_join(dp, leaf);
                 if (!fn_copy || !fn_copy((const WCHAR *)sp.c_str(), (const WCHAR *)target.c_str(), FALSE)) {
-                    final_hr = hresult_from_win32_err(tt_get_last_error());
+                    final_hr = fn_copy ? last_err_hr() : E_FAIL;
                     break;
                 }
             } else if (op.kind == OP_MOVE) {
                 std::u16string sp, dp;
                 if (!extract_item_path(op.src, sp) || !extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
-                std::u16string target = path_join(dp, op.name.empty() ? path_leaf(sp) : op.name);
+                std::u16string leaf = op.name.empty() ? path_leaf(sp) : op.name;
+                if (leaf.empty()) { final_hr = E_INVALIDARG; break; }
+                std::u16string target = path_join(dp, leaf);
                 if (!fn_move || !fn_move((const WCHAR *)sp.c_str(), (const WCHAR *)target.c_str(), 1u | 2u /* REPLACE | COPY_ALLOWED */)) {
-                    final_hr = hresult_from_win32_err(tt_get_last_error());
+                    final_hr = fn_move ? last_err_hr() : E_FAIL;
                     break;
                 }
             } else if (op.kind == OP_RENAME) {
@@ -5886,7 +6300,7 @@ public:
                 if (par.empty()) { final_hr = E_INVALIDARG; break; }
                 std::u16string target = path_join(par, op.name);
                 if (!fn_move || !fn_move((const WCHAR *)sp.c_str(), (const WCHAR *)target.c_str(), 1u /* REPLACE_EXISTING */)) {
-                    final_hr = hresult_from_win32_err(tt_get_last_error());
+                    final_hr = fn_move ? last_err_hr() : E_FAIL;
                     break;
                 }
             } else if (op.kind == OP_DELETE) {
@@ -5894,28 +6308,37 @@ public:
                 if (!extract_item_path(op.src, sp)) { final_hr = E_FAIL; break; }
                 DWORD a = fn_attr ? fn_attr((const WCHAR *)sp.c_str()) : 0xFFFFFFFFu;
                 if (a == 0xFFFFFFFFu) { final_hr = HRESULT_ERROR_FILE_NOT_FOUND_; break; }
-                BOOL ok = (a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)
+                BOOL is_dir = (a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0;
+                BOOL ok = is_dir
                     ? (fn_rmd && fn_rmd((const WCHAR *)sp.c_str()))
                     : (fn_del && fn_del((const WCHAR *)sp.c_str()));
-                if (!ok) { final_hr = hresult_from_win32_err(tt_get_last_error()); break; }
+                if (!ok) {
+                    final_hr = ((is_dir ? (fn_rmd != nullptr) : (fn_del != nullptr)) ? last_err_hr() : E_FAIL);
+                    break;
+                }
             } else if (op.kind == OP_NEW) {
                 std::u16string dp;
                 if (!extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
                 std::u16string target = path_join(dp, op.name);
                 if (op.attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) {
                     if (!fn_mkd || !fn_mkd((const WCHAR *)target.c_str(), nullptr)) {
-                        final_hr = hresult_from_win32_err(tt_get_last_error());
+                        final_hr = fn_mkd ? last_err_hr() : E_FAIL;
                         break;
                     }
                 } else {
                     HANDLE h = fn_cf ? fn_cf((const WCHAR *)target.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, op.attrs ? op.attrs : 0x80u, nullptr) : INVALID_HANDLE_VALUE;
                     if (h == INVALID_HANDLE_VALUE) {
-                        final_hr = hresult_from_win32_err(tt_get_last_error());
+                        final_hr = fn_cf ? last_err_hr() : E_FAIL;
                         break;
                     }
                     if (fn_ch) fn_ch(h);
                 }
             }
+        }
+        if (final_hr < 0) {
+            pthread_mutex_lock(&mu_);
+            aborted_ = TRUE;
+            pthread_mutex_unlock(&mu_);
         }
         release_ops(ops);
         return final_hr;
@@ -6108,9 +6531,13 @@ public:
     {
         if (!probe_write(pKFD)) return E_POINTER;
         memset(pKFD, 0, sizeof(*pKFD));
+        WCHAR *nm = co_alloc_wstr(name_);
+        if (!nm) return E_OUTOFMEMORY;
+        WCHAR *desc = co_alloc_wstr(name_);
+        if (!desc) { tt_heap_free(nm); return E_OUTOFMEMORY; }
         pKFD->category = category_;
-        pKFD->pszName = co_alloc_wstr(name_);
-        pKFD->pszDescription = co_alloc_wstr(name_);
+        pKFD->pszName = nm;
+        pKFD->pszDescription = desc;
         pKFD->dwAttributes = 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
         return S_OK;
     }
@@ -6260,38 +6687,78 @@ public:
         pthread_mutex_unlock(&mu_);
         return n ? S_OK : HRESULT_ERROR_FILE_NOT_FOUND_;
     }
+    static std::u16string normalize_kf_path(std::u16string s)
+    {
+        for (char16_t &c : s) {
+            if (c == u'/') c = u'\\';
+        }
+        while (s.size() > 3 && s.back() == u'\\') s.pop_back();
+        return to_lower_u16(s);
+    }
+
     HRESULT WINAPI FindFolderFromPath(const WCHAR *pszPath, int32_t mode, IKnownFolder_ **ppkf) override
     {
         if (!probe_out_ptr((void **)ppkf)) return E_POINTER;
         std::u16string target;
         if (!probe_wstr_strict(pszPath, target) || target.empty()) return E_INVALIDARG;
-        while (target.size() > 3 && (target.back() == u'\\' || target.back() == u'/')) target.pop_back();
-        std::u16string ltarget = to_lower_u16(target);
+        std::u16string ltarget = normalize_kf_path(std::move(target));
         auto fn = lookup_api<HRESULT (WINAPI *)(const GUID *, DWORD, HANDLE, WCHAR **)>("shell32", "SHGetKnownFolderPath");
-        if (!fn) return HRESULT_ERROR_FILE_NOT_FOUND_;
-        const KnownFolderDesc *best = nullptr;
+
+        bool has_best = false;
         size_t best_len = 0;
-        for (const auto &kf : kKnownFolders) {
-            WCHAR *p = nullptr;
-            if (fn(&kf.id, 0, nullptr, &p) == S_OK && p) {
-                std::u16string kp((const char16_t *)p);
-                tt_heap_free(p);
-                while (kp.size() > 3 && (kp.back() == u'\\' || kp.back() == u'/')) kp.pop_back();
-                std::u16string lkp = to_lower_u16(kp);
-                if (lkp == ltarget) {
-                    auto *obj = new (std::nothrow) KnownFolderImpl(kf.id, kf.category, kf.name);
-                    if (!obj) return E_OUTOFMEMORY;
-                    *ppkf = obj;
-                    return S_OK;
-                }
-                if (mode == 1 /* FFFP_NEARESTPARENTMATCH */ && ltarget.size() > lkp.size() &&
-                    ltarget.compare(0, lkp.size(), lkp) == 0 && (ltarget[lkp.size()] == u'\\' || ltarget[lkp.size()] == u'/')) {
-                    if (lkp.size() > best_len) { best_len = lkp.size(); best = &kf; }
+        GUID best_id = {};
+        int32_t best_cat = 0;
+        std::u16string best_name, best_custom;
+
+        if (fn) {
+            for (const auto &kf : kKnownFolders) {
+                WCHAR *p = nullptr;
+                if (fn(&kf.id, 0, nullptr, &p) == S_OK && p) {
+                    std::u16string kp((const char16_t *)p);
+                    tt_heap_free(p);
+                    std::u16string lkp = normalize_kf_path(std::move(kp));
+                    if (lkp == ltarget) {
+                        auto *obj = new (std::nothrow) KnownFolderImpl(kf.id, kf.category, kf.name);
+                        if (!obj) return E_OUTOFMEMORY;
+                        *ppkf = obj;
+                        return S_OK;
+                    }
+                    if (mode == 1 /* FFFP_NEARESTPARENTMATCH */ && ltarget.size() > lkp.size() &&
+                        ltarget.compare(0, lkp.size(), lkp) == 0 && ltarget[lkp.size()] == u'\\') {
+                        if (lkp.size() > best_len) {
+                            has_best = true; best_len = lkp.size();
+                            best_id = kf.id; best_cat = kf.category; best_name = kf.name; best_custom.clear();
+                        }
+                    }
                 }
             }
         }
-        if (best) {
-            auto *obj = new (std::nothrow) KnownFolderImpl(best->id, best->category, best->name);
+
+        std::vector<std::pair<GUID, CustomFolder>> custom_snap;
+        pthread_mutex_lock(&mu_);
+        for (const auto &kv : custom_) custom_snap.push_back({ kv.first.g, kv.second });
+        pthread_mutex_unlock(&mu_);
+        for (const auto &kv : custom_snap) {
+            if (kv.second.rel_path.empty()) continue;
+            std::u16string lkp = normalize_kf_path(kv.second.rel_path);
+            if (lkp == ltarget) {
+                auto *obj = new (std::nothrow) KnownFolderImpl(kv.first, kv.second.category, kv.second.name, kv.second.rel_path);
+                if (!obj) return E_OUTOFMEMORY;
+                *ppkf = obj;
+                return S_OK;
+            }
+            if (mode == 1 /* FFFP_NEARESTPARENTMATCH */ && ltarget.size() > lkp.size() &&
+                ltarget.compare(0, lkp.size(), lkp) == 0 && ltarget[lkp.size()] == u'\\') {
+                if (lkp.size() > best_len) {
+                    has_best = true; best_len = lkp.size();
+                    best_id = kv.first; best_cat = kv.second.category;
+                    best_name = kv.second.name; best_custom = kv.second.rel_path;
+                }
+            }
+        }
+
+        if (has_best) {
+            auto *obj = new (std::nothrow) KnownFolderImpl(best_id, best_cat, best_name, best_custom);
             if (!obj) return E_OUTOFMEMORY;
             *ppkf = obj;
             return S_OK;
@@ -6527,8 +6994,9 @@ public:
     HRESULT WINAPI Compare(IShellItem_ *psi, DWORD, int32_t *piOrder) override
     {
         if (!psi || !probe_write(piOrder)) return E_POINTER;
-        *piOrder = (psi == this) ? 0 : 1;
-        return (*piOrder == 0) ? S_OK : S_FALSE;
+        int32_t ord = (psi == this) ? 0 : 1;
+        *piOrder = ord;
+        return (ord == 0) ? S_OK : S_FALSE;
     }
 };
 
@@ -6559,6 +7027,7 @@ class VirtualShellFolderImpl final : public IShellFolder_ {
             if (pidl) {
                 auto fn_clone = lookup_api<void *(WINAPI *)(const void *)>("shell32", "ILClone");
                 cloned = fn_clone ? fn_clone(pidl) : nullptr;
+                if (!cloned) return E_INVALIDARG;
             }
             void *old = nullptr;
             pthread_mutex_lock(&owner_->mu_);
@@ -7721,11 +8190,11 @@ static WINAPI HRESULT tt_msimtf_DllGetClassObject(const GUID *rclsid, const GUID
     return dll_get_class_object_filtered(rclsid, riid, ppv, kAllowed, sizeof(kAllowed) / sizeof(kAllowed[0]));
 }
 
-static WINAPI HRESULT tt_MsimtfIsGuidMapEnable(HIMC_, BOOL *pfEnable)
+static WINAPI BOOL tt_MsimtfIsGuidMapEnable(HIMC_, BOOL *pfEnable)
 {
-    if (!probe_write(pfEnable)) return E_INVALIDARG;
+    if (!probe_write(pfEnable)) return FALSE;
     *pfEnable = FALSE;
-    return S_OK;
+    return TRUE;
 }
 
 static WINAPI BOOL tt_MsimtfIsWindowFiltered(HWND)

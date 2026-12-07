@@ -4013,7 +4013,30 @@ TT_EXPORTS("uxtheme", uxtheme,
     TT_X(IsThemeBackgroundPartiallyTransparent), TT_X(DrawThemeParentBackground), TT_X(EnableThemeDialogTexture), TT_X(GetWindowTheme),
     TT_X(IsCompositionActive), TT_X(GetCurrentThemeName))
 TT_EXPORTS("dwmapi", dwm_ext, TT_X(DwmDefWindowProc))
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+static WINAPI HRESULT tt_oleacc_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    GUID c = {}, i = {};
+    memcpy(&c, rclsid, sizeof(GUID));
+    memcpy(&i, riid, sizeof(GUID));
+    static constexpr GUID kClsidAccPropServices = { 0xb5f8350b, 0x0548, 0x48b1, { 0xa6, 0xee, 0x88, 0xbd, 0x00, 0xb4, 0xa5, 0xe7 } };
+    if (c == kClsidAccPropServices) {
+        HRESULT hr = tt_com_builtin_class_object(c, i, ppv);
+        return hr == REGDB_E_CLASSNOTREG ? (HRESULT)0x80040111u : hr;
+    }
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+static WINAPI HRESULT tt_oleacc_DllRegisterServer() { return S_OK; }
+static WINAPI HRESULT tt_oleacc_DllUnregisterServer() { return S_OK; }
+
 TT_EXPORTS("oleacc", oleacc,
+    { "DllGetClassObject",   (void *)tt_oleacc_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_oleacc_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_oleacc_DllUnregisterServer },
     TT_X(LresultFromObject), TT_X(ObjectFromLresult),
     TT_X(AccessibleObjectFromWindow), TT_X(AccessibleObjectFromEvent), TT_X(AccessibleObjectFromPoint),
     TT_X(CreateStdAccessibleObject), TT_X(CreateStdAccessibleProxyA), TT_X(CreateStdAccessibleProxyW),
