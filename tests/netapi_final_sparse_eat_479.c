@@ -517,6 +517,181 @@ static void test_mscms_spooler_event(void)
     CHECK(pEvt(L"TestPrinter479", L"ICM", 5 /* FILES_CHANGED */), "SpoolerCopyFileEvent FILES_CHANGED");
     CHECK(pEvt(L"TestPrinter479", NULL,   4 /* DELETE_PRINTER_CONNECTION */), "SpoolerCopyFileEvent DELETE_PRINTER_CONNECTION");
     CHECK(pEvt(L"TestPrinter479", L"ICM", 2 /* DELETE_PRINTER */), "SpoolerCopyFileEvent DELETE_PRINTER");
+
+    /* Guard-page unterminated-string safety for the 6 mscms safe-wcsnlen sites + Convert* @16 ABI */
+    BOOL   (WINAPI *pWcsGetSize)(int, LPCWSTR, int, int, DWORD, DWORD *) = (void *)GetProcAddress(hCms, "WcsGetDefaultColorProfileSize");
+    BOOL   (WINAPI *pWcsGet)(int, LPCWSTR, int, int, DWORD, DWORD, LPWSTR) = (void *)GetProcAddress(hCms, "WcsGetDefaultColorProfile");
+    BOOL   (WINAPI *pWcsSet)(int, LPCWSTR, int, int, DWORD, LPCWSTR) = (void *)GetProcAddress(hCms, "WcsSetDefaultColorProfile");
+    HANDLE (WINAPI *pOpenDisp)(LPCWSTR, LPCWSTR, DWORD, DWORD) = (void *)GetProcAddress(hCms, "OpenDisplay");
+    BOOL   (WINAPI *pGetCfg)(LPCWSTR, LPCWSTR, DWORD, DWORD, void *, DWORD *) = (void *)GetProcAddress(hCms, "InternalGetDeviceConfig");
+    BOOL   (WINAPI *pSetCfg)(LPCWSTR, LPCWSTR, DWORD, DWORD, void *, DWORD) = (void *)GetProcAddress(hCms, "InternalSetDeviceConfig");
+    BOOL   (WINAPI *pConvN2I)(HANDLE, void *, DWORD *, DWORD) = (void *)GetProcAddress(hCms, "ConvertColorNameToIndex");
+    BOOL   (WINAPI *pConvI2N)(HANDLE, DWORD *, void *, DWORD) = (void *)GetProcAddress(hCms, "ConvertIndexToColorName");
+    CHECK(pWcsGetSize && pWcsGet && pWcsSet && pOpenDisp && pGetCfg && pSetCfg && pConvN2I && pConvI2N, "mscms procs");
+
+    /* Allocate 64 KiB + 4 KiB guard page; fill all 32768 WCHARs with 'A' (no NUL before guard page) */
+    BYTE *region = (BYTE *)VirtualAlloc(NULL, 65536 + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(region != NULL, "VirtualAlloc guard region");
+    if (region) {
+        DWORD old_prot = 0;
+        CHECK(VirtualProtect(region + 65536, 4096, PAGE_NOACCESS, &old_prot), "VirtualProtect NOACCESS");
+        WCHAR *unterm = (WCHAR *)region;
+        for (size_t i = 0; i < 32768; i++) unterm[i] = L'A';
+        DWORD sz = 0;
+        WCHAR outbuf[64] = {0};
+        CHECK(!pWcsGetSize(0, unterm, 0, 0, 0, &sz), "WcsGetDefaultColorProfileSize unterminated");
+        CHECK(!pWcsGet(0, unterm, 0, 0, 0, sizeof(outbuf), outbuf), "WcsGetDefaultColorProfile unterminated");
+        CHECK(!pWcsSet(0, unterm, 0, 0, 0, L"p.icm"), "WcsSetDefaultColorProfile unterminated");
+        CHECK(pOpenDisp(NULL, unterm, 0, 0) == NULL, "OpenDisplay unterminated");
+        CHECK(!pGetCfg(NULL, unterm, 0, 0, outbuf, &sz), "InternalGetDeviceConfig unterminated");
+        CHECK(!pSetCfg(NULL, unterm, 0, 0, outbuf, 4), "InternalSetDeviceConfig unterminated");
+        VirtualFree(region, 0, MEM_RELEASE);
+    }
+    /* Verify @16 stdcall stack balance on ConvertColorNameToIndex & ConvertIndexToColorName */
+    char cname[32] = "Red";
+    DWORD cidx = 0;
+    CHECK(!pConvN2I(NULL, cname, &cidx, 1), "ConvertColorNameToIndex NULL handle @16");
+    CHECK(!pConvI2N(NULL, &cidx, cname, 1), "ConvertIndexToColorName NULL handle @16");
+}
+
+static void test_round2_regressions(void)
+{
+    HMODULE hNa  = LoadLibraryA("netapi32.dll");
+    HMODULE hWks = LoadLibraryA("wkscli.dll");
+    CHECK(hNa && hWks, "load netapi32/wkscli for Round 2 regressions");
+    if (!hNa || !hWks) return;
+
+    DWORD (WINAPI *pFree)(LPVOID) = (void *)GetProcAddress(hNa, "NetApiBufferFree");
+    DWORD (WINAPI *pAlloc)(DWORD, LPVOID *) = (void *)GetProcAddress(hNa, "NetApiBufferAllocate");
+
+    /* H1: NetpNetBiosGetAdapterNumbers / Reset / AddName / DelName (exact x64 NCB_ 96-byte layout) */
+    DWORD (WINAPI *pNbEnum)(LPVOID, DWORD) = (void *)GetProcAddress(hNa, "NetpNetBiosGetAdapterNumbers");
+    DWORD (WINAPI *pNbReset)(DWORD) = (void *)GetProcAddress(hNa, "NetpNetBiosReset");
+    BYTE lana[256] = {0};
+    CHECK(pNbEnum(lana, sizeof(lana)) == 0, "H1 NetpNetBiosGetAdapterNumbers");
+    if (lana[0] > 0) CHECK(pNbReset(lana[1]) == 0, "H1 NetpNetBiosReset");
+
+    /* H2 + L3: NetpOpenConfigData (4-arg @16!) + NetpSetConfigTStrArray/NetpGetConfigTStrArray multi-SZ + Close */
+    DWORD (WINAPI *pCfgOpen)(LPVOID *, LPCWSTR, LPCWSTR, BOOL) = (void *)GetProcAddress(hNa, "NetpOpenConfigData");
+    DWORD (WINAPI *pCfgClose)(LPVOID) = (void *)GetProcAddress(hNa, "NetpCloseConfigData");
+    DWORD (WINAPI *pSetArr)(LPVOID, LPCWSTR, LPCWSTR) = (void *)GetProcAddress(hNa, "NetpSetConfigTStrArray");
+    DWORD (WINAPI *pGetArr)(LPVOID, LPCWSTR, LPWSTR *) = (void *)GetProcAddress(hNa, "NetpGetConfigTStrArray");
+    LPVOID ch = NULL;
+    CHECK(pCfgOpen(&ch, NULL, L"Sec479R2", FALSE) == 0 && ch != NULL, "H2 NetpOpenConfigData @16");
+    if (ch) {
+        const WCHAR multi[] = L"one\0two\0three\0";
+        CHECK(pSetArr(ch, L"MultiKey", multi) == 0, "L3 NetpSetConfigTStrArray");
+        LPWSTR got = NULL;
+        CHECK(pGetArr(ch, L"MultiKey", &got) == 0 && got != NULL, "L3 NetpGetConfigTStrArray");
+        if (got) {
+            CHECK(wcscmp(got, L"one") == 0 && wcscmp(got + 4, L"two") == 0 && wcscmp(got + 8, L"three") == 0 && got[14] == 0,
+                  "L3 NetpGetConfigTStrArray preserves all multi-SZ items");
+            pFree(got);
+        }
+        CHECK(pCfgClose(ch) == 0, "H2 NetpCloseConfigData");
+    }
+
+    /* H3: NetpGetPrivilege 32-bit multiplication overflow guard */
+    DWORD (WINAPI *pGetPriv)(DWORD, LPDWORD) = (void *)GetProcAddress(hNa, "NetpGetPrivilege");
+    DWORD bad_r = pGetPriv(0x40000000u, (LPDWORD)(uintptr_t)0x1000u);
+    CHECK(bad_r == ERROR_INVALID_PARAMETER || bad_r == ERROR_NOACCESS, "H3 NetpGetPrivilege overflow rejected (%lu)", (unsigned long)bad_r);
+
+    /* H4: NetpLogonPutUnicodeString max_len=0xFFFFFFFF with unmapped pointer does not crash */
+    void (WINAPI *pLogonPut)(LPWSTR, DWORD, LPBYTE *) = (void *)GetProcAddress(hNa, "NetpLogonPutUnicodeString");
+    BYTE scratch[64] = {0};
+    LPBYTE where = scratch;
+    pLogonPut((LPWSTR)(uintptr_t)0x1000u, 0xFFFFFFFFu, &where);
+    CHECK(where == scratch, "H4 NetpLogonPutUnicodeString bad ptr ignored safely");
+
+    /* M1: DsMergeForestTrustInformationW rejects oversized Length=65534 and preserves distinct DomainInfo records */
+    DWORD (WINAPI *pMergeFT)(LPCWSTR, LSA_FTI_T *, LSA_FTI_T *, LSA_FTI_T **) = (void *)GetProcAddress(hNa, "DsMergeForestTrustInformationW");
+    LSA_FTR_T bad_rec = { 0, 0, 0, { 65534, 65534, L"x" } };
+    LSA_FTR_T *bad_arr[1] = { &bad_rec };
+    LSA_FTI_T bad_fti = { 1, bad_arr }, *merged = NULL;
+    CHECK(pMergeFT(L"x.local", &bad_fti, NULL, &merged) == ERROR_INVALID_PARAMETER && merged == NULL,
+          "M1 DsMergeForestTrustInformationW rejects USHORT-wrap Length=65534");
+
+    /* Distinct DomainInfo records (type=2) must NOT collapse into 1 */
+    typedef struct { void *Sid; LSA_USTR_T DnsName; LSA_USTR_T NetbiosName; } DOM_INFO_T;
+    typedef struct { ULONG Flags; ULONG ForestTrustType; LONGLONG Time; DOM_INFO_T DomainInfo; } LSA_FTR_DOM_T;
+    BYTE sid1[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0 };
+    BYTE sid2[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 22, 0, 0, 0 };
+    LSA_FTR_DOM_T d1 = { 0, 2, 0, { sid1, { 14, 16, L"a.corp" }, { 2, 4, L"A" } } };
+    LSA_FTR_DOM_T d2 = { 0, 2, 0, { sid2, { 14, 16, L"b.corp" }, { 2, 4, L"B" } } };
+    LSA_FTR_T *da1[1] = { (LSA_FTR_T *)&d1 }, *da2[1] = { (LSA_FTR_T *)&d2 };
+    LSA_FTI_T df1 = { 1, da1 }, df2 = { 1, da2 };
+    merged = NULL;
+    CHECK(pMergeFT(L"a.corp", &df1, &df2, &merged) == 0 && merged && merged->RecordCount == 2,
+          "M1 DsMergeForestTrustInformationW preserves 2 distinct DomainInfo records");
+    if (merged) {
+        LSA_FTR_DOM_T *o0 = (LSA_FTR_DOM_T *)merged->Entries[0];
+        LSA_FTR_DOM_T *o1 = (LSA_FTR_DOM_T *)merged->Entries[1];
+        CHECK(o0->DomainInfo.Sid && o1->DomainInfo.Sid &&
+              o0->DomainInfo.DnsName.Buffer && wcscmp(o0->DomainInfo.DnsName.Buffer, L"a.corp") == 0 &&
+              o1->DomainInfo.DnsName.Buffer && wcscmp(o1->DomainInfo.DnsName.Buffer, L"b.corp") == 0,
+              "M1 DomainInfo fields preserved");
+        pFree(merged);
+    }
+
+    /* M2: NetWkstaSetInfo level 502 probes full 140 bytes & NetUserSetInfo level 1020 probes full struct */
+    DWORD (WINAPI *pWkSet)(LPCWSTR, DWORD, LPBYTE, LPDWORD) = (void *)GetProcAddress(hWks, "NetWkstaSetInfo");
+    DWORD (WINAPI *pUsrSet)(LPCWSTR, LPCWSTR, DWORD, LPBYTE, LPDWORD) = (void *)GetProcAddress(hNa, "NetUserSetInfo");
+    BYTE *guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(guard != NULL, "VirtualAlloc M2 guard");
+    if (guard) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(guard + 4096, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect M2 NOACCESS");
+        /* Only 8 bytes before guard page -> must fail 140-byte level 502 probe */
+        CHECK(pWkSet(NULL, 502, guard + 4096 - 8, NULL) == ERROR_NOACCESS, "M2 NetWkstaSetInfo 502 probes 140B");
+        /* 140 bytes before guard page -> succeeds */
+        CHECK(pWkSet(NULL, 502, guard + 4096 - 140, NULL) == 0, "M2 NetWkstaSetInfo 502 valid 140B");
+#ifdef _WIN64
+        /* Only 12 bytes before guard page -> must fail 16-byte USER_INFO_1020 probe on x64 */
+        CHECK(pUsrSet(NULL, L"Administrator", 1020, guard + 4096 - 12, NULL) == ERROR_NOACCESS, "M2 NetUserSetInfo 1020 probes 16B on x64");
+#endif
+        VirtualFree(guard, 0, MEM_RELEASE);
+    }
+
+    /* M3: NetErrorLogWrite rejects strcount>0 with NULL msgbuf, and NetErrorLogRead reports full totalbytes */
+    DWORD (WINAPI *pErrW)(LPBYTE, DWORD, LPCWSTR, LPBYTE, DWORD, LPBYTE, DWORD, LPBYTE) = (void *)GetProcAddress(hNa, "NetErrorLogWrite");
+    DWORD (WINAPI *pErrR)(LPCWSTR, LPWSTR, HLOG_T *, DWORD, LPDWORD, DWORD, DWORD, LPBYTE *, DWORD, LPDWORD, LPDWORD) = (void *)GetProcAddress(hNa, "NetErrorLogRead");
+    DWORD (WINAPI *pErrC)(LPCWSTR, LPCWSTR, LPBYTE) = (void *)GetProcAddress(hNa, "NetErrorLogClear");
+    CHECK(pErrW(NULL, 7, L"C479", NULL, 0, NULL, 1, NULL) == ERROR_INVALID_PARAMETER, "M3 NetErrorLogWrite NULL msgbuf rejected");
+    CHECK(pErrC(NULL, NULL, NULL) == 0, "M3 NetErrorLogClear");
+    BYTE edata[16] = { 9 };
+    CHECK(pErrW(NULL, 7, L"CompM3", edata, sizeof(edata), NULL, 0, NULL) == 0, "M3 NetErrorLogWrite");
+    HLOG_T hl = { 0 };
+    LPBYTE ebuf = NULL;
+    DWORD ebr = 0, etb = 0;
+    CHECK(pErrR(NULL, NULL, &hl, 0, NULL, 0, 1, &ebuf, 8, &ebr, &etb) == 2123u /* NERR_BufTooSmall */ && etb > 48,
+          "M3 NetErrorLogRead BufTooSmall returns full totalbytes=%lu", (unsigned long)etb);
+    CHECK(pErrR(NULL, NULL, &hl, 0, NULL, 0, 1, &ebuf, etb, &ebr, &etb) == 0 && ebuf != NULL && ebr == etb,
+          "M3 NetErrorLogRead retry with totalbytes succeeds");
+    if (ebuf) pFree(ebuf);
+    CHECK(pErrC(NULL, NULL, NULL) == 0, "M3 NetErrorLogClear cleanup");
+
+    /* L1 + L2: NetpCopyStringToBuffer + DsGetDcClose must NOT free live NetApiBuffer */
+    BOOL (WINAPI *pCopyStr)(LPCWSTR, DWORD, LPBYTE, LPWSTR *, LPWSTR *) = (void *)GetProcAddress(hNa, "NetpCopyStringToBuffer");
+    void (WINAPI *pDcClose)(HANDLE) = (void *)GetProcAddress(hNa, "DsGetDcClose");
+    BYTE cbuf[64] = {0};
+    LPWSTR end_var = (LPWSTR)(cbuf + sizeof(cbuf)), out_var = NULL;
+    CHECK(pCopyStr(L"abc", 3, cbuf, &end_var, &out_var) && out_var && wcscmp(out_var, L"abc") == 0, "L1 NetpCopyStringToBuffer");
+    LPVOID live = NULL;
+    CHECK(pAlloc(32, &live) == 0 && live != NULL, "L2 alloc live buffer");
+    pDcClose((HANDLE)live);
+    CHECK(pFree(live) == 0, "L2 DsGetDcClose did not corrupt/free unrelated NetApiBuffer");
+
+    /* L3: NetDfsEnum honors prefmaxlen */
+    DWORD (WINAPI *pDfsAdd)(LPWSTR, LPWSTR, LPWSTR, LPWSTR, DWORD) = (void *)GetProcAddress(hNa, "NetDfsAdd");
+    DWORD (WINAPI *pDfsEnum)(LPWSTR, DWORD, DWORD, LPBYTE *, LPDWORD, LPDWORD) = (void *)GetProcAddress(hNa, "NetDfsEnum");
+    DWORD (WINAPI *pDfsRem)(LPWSTR, LPWSTR, LPWSTR) = (void *)GetProcAddress(hNa, "NetDfsRemove");
+    CHECK(pDfsAdd(L"\\\\r2\\dfs\\e1", L"s1", L"sh1", L"c1", 1) == 0, "L3 NetDfsAdd e1");
+    CHECK(pDfsAdd(L"\\\\r2\\dfs\\e2", L"s2", L"sh2", L"c2", 1) == 0, "L3 NetDfsAdd e2");
+    LPBYTE dbuf = NULL; DWORD der = 0;
+    CHECK(pDfsEnum(L"\\\\r2\\dfs", 2, 4, &dbuf, &der, NULL) == 2123u && dbuf == NULL && der == 0,
+          "L3 NetDfsEnum prefmaxlen=4 -> NERR_BufTooSmall");
+    CHECK(pDfsRem(L"\\\\r2\\dfs\\e1", NULL, NULL) == 0, "L3 NetDfsRemove e1");
+    CHECK(pDfsRem(L"\\\\r2\\dfs\\e2", NULL, NULL) == 0, "L3 NetDfsRemove e2");
 }
 
 int main(void)
@@ -526,6 +701,7 @@ int main(void)
     test_wkscli_functional();
     test_netapi32_functional();
     test_mscms_spooler_event();
+    test_round2_regressions();
 
     if (g_fail) {
         fprintf(stderr, "NETAPI_FINAL_SPARSE_EAT_479 FAILED (%d failures)\n", g_fail);

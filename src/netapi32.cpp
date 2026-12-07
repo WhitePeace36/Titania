@@ -553,34 +553,9 @@ struct AT_ENUM_ {
 };
 
 /* NetBIOS (nb30.h) */
-constexpr size_t NCBNAMSZ_ = 16;
+constexpr size_t NCBNAMSZ_ = tt_netapi::NCBNAMSZ_;
 constexpr size_t MAX_LANA_ = 254;
-struct NCB_ {
-    UCHAR  ncb_command;
-    UCHAR  ncb_retcode;
-    UCHAR  ncb_lsn;
-    UCHAR  ncb_num;
-    UCHAR *ncb_buffer;
-    WORD   ncb_length;
-    UCHAR  ncb_callname[NCBNAMSZ_];
-    UCHAR  ncb_name[NCBNAMSZ_];
-    UCHAR  ncb_rto;
-    UCHAR  ncb_sto;
-    void (WINAPI *ncb_post)(NCB_ *);
-    UCHAR  ncb_lana_num;
-    UCHAR  ncb_cmd_cplt;
-#if TT_64
-    UCHAR  ncb_reserve[18];
-#else
-    UCHAR  ncb_reserve[10];
-#endif
-    HANDLE ncb_event;
-};
-#if TT_64
-static_assert(sizeof(NCB_) == 96);
-#else
-static_assert(sizeof(NCB_) == 64);
-#endif
+using NCB_ = tt_netapi::NCB_;
 
 struct ADAPTER_STATUS_ {
     UCHAR adapter_address[6];
@@ -707,6 +682,7 @@ static bool read_guest_wstr(LPCWSTR p, std::u16string &out, size_t max_chars = 3
 {
     out.clear();
     if (!p) return true;
+    if (max_chars == SIZE_MAX) max_chars = SIZE_MAX - 1;
     size_t len = 0;
     if (!tt_safe_wcsnlen(p, max_chars + 1, &len) || len > max_chars) return false;
     out.assign(reinterpret_cast<const char16_t *>(p), len);
@@ -717,6 +693,7 @@ static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768
 {
     out.clear();
     if (!p) return true;
+    if (max_chars == SIZE_MAX) max_chars = SIZE_MAX - 1;
     size_t len = 0;
     if (!tt_safe_strnlen(p, 1, max_chars + 1, &len) || len > max_chars) return false;
     out.assign(p, len);
@@ -726,6 +703,7 @@ static bool read_guest_astr(LPCSTR p, std::string &out, size_t max_chars = 32768
 static bool probe_guest_wstr(LPCWSTR p, size_t max_chars = 32768)
 {
     if (!p) return true;
+    if (max_chars == SIZE_MAX) max_chars = SIZE_MAX - 1;
     size_t len = 0;
     return tt_safe_wcsnlen(p, max_chars + 1, &len) && len <= max_chars;
 }
@@ -1619,7 +1597,8 @@ static WINAPI DWORD tt_NetWkstaSetInfo(LPCWSTR servername, DWORD level, LPBYTE b
         return NERR_Success_;
     }
     if (level == 502) {
-        if (!tt_mem_readable(buffer, sizeof(DWORD))) return ERROR_NOACCESS;
+        constexpr size_t WKSTA_INFO_502_SIZE_ = 140; /* 35 DWORD/BOOL fields on x64 and i386 */
+        if (!tt_mem_readable(buffer, WKSTA_INFO_502_SIZE_)) return ERROR_NOACCESS;
         return NERR_Success_;
     }
     if (level >= 1010 && level <= 1062) {
@@ -3179,7 +3158,7 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
                                  : sizeof(USER_INFO_4_);
         if (!tt_mem_readable(buf, sz)) return ERROR_NOACCESS;
         const auto *u1 = (const USER_INFO_1_ *)buf;
-        std::u16string pw, hd, cmt, sp;
+        std::u16string pw, hd, cmt, sp, fn, ucmt;
         WipeU16 wipe_pw(pw);
         if (u1->usri1_password) {
             if (!read_guest_wstr(u1->usri1_password, pw, 256)) return ERROR_NOACCESS;
@@ -3189,6 +3168,13 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
             !read_guest_wstr(u1->usri1_comment, cmt, 1024) ||
             !read_guest_wstr(u1->usri1_script_path, sp, 1024))
             return ERROR_NOACCESS;
+        if (level >= 2) {
+            const auto *u2 = (const USER_INFO_2_ *)buf;
+            if (!read_guest_wstr(u2->usri2_full_name, fn, 512) ||
+                !read_guest_wstr(u2->usri2_usr_comment, ucmt, 1024))
+                return ERROR_NOACCESS;
+        }
+        /* All guest reads succeeded; commit state atomically. */
         if (u1->usri1_password) { wipe_u16(u->password); u->password = pw; }
         u->priv = u1->usri1_priv;
         u->home_dir = std::move(hd);
@@ -3196,11 +3182,6 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
         u->flags = u1->usri1_flags;
         u->script_path = std::move(sp);
         if (level >= 2) {
-            const auto *u2 = (const USER_INFO_2_ *)buf;
-            std::u16string fn, ucmt;
-            if (!read_guest_wstr(u2->usri2_full_name, fn, 512) ||
-                !read_guest_wstr(u2->usri2_usr_comment, ucmt, 1024))
-                return ERROR_NOACCESS;
             u->full_name = std::move(fn);
             u->usr_comment = std::move(ucmt);
         }
@@ -3240,7 +3221,12 @@ static WINAPI DWORD tt_NetUserSetInfo(LPCWSTR servername, LPCWSTR username, DWOR
         return NERR_Success_;
     }
     case 1020: {
-        if (!tt_mem_readable(buf, sizeof(DWORD) + sizeof(LPBYTE))) return ERROR_NOACCESS;
+        struct USER_INFO_1020_ {
+            DWORD  usri1020_units_per_week;
+            LPBYTE usri1020_logon_hours;
+        };
+        static_assert(sizeof(USER_INFO_1020_) == (TT_64 ? 16 : 8));
+        if (!tt_mem_readable(buf, sizeof(USER_INFO_1020_))) return ERROR_NOACCESS;
         return NERR_Success_;
     }
     default:

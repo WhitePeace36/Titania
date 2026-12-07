@@ -79,6 +79,33 @@ enum : DWORD {
 };
 
 constexpr DWORD MAX_PREFERRED_LEN_ = 0xFFFFFFFFu;
+constexpr size_t NCBNAMSZ_ = 16;
+
+struct NCB_;
+typedef void (WINAPI *ncb_post_t)(NCB_ *);
+
+struct NCB_ {
+    UCHAR      ncb_command;
+    UCHAR      ncb_retcode;
+    UCHAR      ncb_lsn;
+    UCHAR      ncb_num;
+    LPBYTE     ncb_buffer;
+    WORD       ncb_length;
+    UCHAR      ncb_callname[NCBNAMSZ_];
+    UCHAR      ncb_name[NCBNAMSZ_];
+    UCHAR      ncb_rto;
+    UCHAR      ncb_sto;
+    ncb_post_t ncb_post;
+    UCHAR      ncb_lana_num;
+    UCHAR      ncb_cmd_cplt;
+#if TT_64
+    UCHAR      ncb_reserve[18];
+#else
+    UCHAR      ncb_reserve[10];
+#endif
+    HANDLE     ncb_event;
+};
+static_assert(sizeof(NCB_) == (TT_64 ? 96 : 64));
 
 /* Overflow-safe single-buffer flat allocator (NetApiBufferFree-compatible). */
 struct FlatBuf {
