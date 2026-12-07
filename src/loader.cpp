@@ -1739,10 +1739,20 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
     dos->e_magic = 0x5A4D; dos->e_lfanew = 0x40;
     IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(b + 0x40));
-    nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE; nt->FileHeader.Characteristics = TT_64 ? 0x2022 : 0x2102;
+    nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE;
+    nt->FileHeader.TimeDateStamp = 0x5F6B2000u;
+    nt->FileHeader.Characteristics = TT_64 ? 0x2022 : 0x2102;
     nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER_N);
-    nt->OptionalHeader.Magic = PE_MAGIC; nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)image_base;
-    nt->OptionalHeader.SizeOfImage = (DWORD)L.size; nt->OptionalHeader.MajorOperatingSystemVersion = 10;
+    nt->OptionalHeader.Magic = PE_MAGIC;
+    nt->OptionalHeader.MajorLinkerVersion = 14; nt->OptionalHeader.MinorLinkerVersion = 20;
+    nt->OptionalHeader.ImageBase = (PE_ULONG_PTR)image_base;
+    nt->OptionalHeader.SizeOfImage = (DWORD)L.size;
+    nt->OptionalHeader.MajorOperatingSystemVersion = 10;
+    nt->OptionalHeader.MajorImageVersion = 10; nt->OptionalHeader.MinorImageVersion = 0;
+    nt->OptionalHeader.MajorSubsystemVersion = 10; nt->OptionalHeader.MinorSubsystemVersion = 0;
+    nt->OptionalHeader.Subsystem = 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
+    nt->OptionalHeader.DllCharacteristics = TT_64 ? 0x0160 /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT */
+                                                  : 0x0140 /* DYNAMIC_BASE | NX_COMPAT */;
     nt->OptionalHeader.SectionAlignment = 0x1000; nt->OptionalHeader.FileAlignment = 0x200; nt->OptionalHeader.SizeOfHeaders = 0x1000;
     if (!L.dir) return;
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));

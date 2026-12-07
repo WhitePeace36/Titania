@@ -993,7 +993,7 @@ static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
     return TRUE;
 }
 
-/* RtlPcToFileHeader / RtlImageNtHeader */
+/* RtlPcToFileHeader / RtlImageNtHeader / RtlImageNtHeaderEx */
 static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
 {
     void *b = module_base_by_addr(pc);
@@ -1001,7 +1001,76 @@ static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
     if (base) *base = b;
     return b;
 }
-static WINAPI PVOID tt_RtlImageNtHeader(HMODULE h) { return h ? nt_headers(((uint8_t*)h)) : NULL; }
+static WINAPI NTSTATUS tt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out)
+{
+    const NTSTATUS ST_OK = 0;
+    const NTSTATUS ST_INVALID_PARAM = (NTSTATUS)0xC000000Du;
+    const NTSTATUS ST_INVALID_IMAGE = (NTSTATUS)0xC000007Bu;
+    const ULONG RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK = 0x00000001u;
+    const uint64_t NT32_SIZE = 4u + sizeof(IMAGE_FILE_HEADER) + 224u;   /* sizeof(IMAGE_NT_HEADERS32) */
+    const uint64_t NT64_SIZE = 4u + sizeof(IMAGE_FILE_HEADER) + 240u;   /* sizeof(IMAGE_NT_HEADERS64) */
+
+    if (!out) return ST_INVALID_PARAM;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(*out), &pst)) return pst;
+    *out = NULL;
+    if (flags & ~RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK) return ST_INVALID_PARAM;
+    if (!base || base == (void *)(intptr_t)-1) return ST_INVALID_PARAM;
+
+    bool range_check = !(flags & RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK);
+    if (range_check && size < sizeof(IMAGE_DOS_HEADER)) return ST_INVALID_IMAGE;
+
+    uintptr_t baddr = (uintptr_t)base;
+    uintptr_t umax = tt_probe_user_max();
+    if (baddr > umax || umax - baddr < sizeof(IMAGE_DOS_HEADER) - 1u)
+        return STATUS_ACCESS_VIOLATION;
+
+    uint16_t magic = 0;
+    if (!tt_peek_u16(base, &magic))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : STATUS_ACCESS_VIOLATION;
+    if (magic != 0x5A4Du) return ST_INVALID_IMAGE;
+
+    uint32_t raw_lfanew = 0;
+    if (!tt_peek_u32((const uint8_t *)base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &raw_lfanew))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : STATUS_ACCESS_VIOLATION;
+    int32_t lfanew = (int32_t)raw_lfanew;
+    if (lfanew <= 0) return ST_INVALID_IMAGE;
+
+    uint64_t off = (uint64_t)(uint32_t)lfanew;
+    if (range_check) {
+        if (off > size || size - off < NT32_SIZE) return ST_INVALID_IMAGE;
+    } else {
+        if (off >= 0x10000000ull) return ST_INVALID_IMAGE;
+    }
+
+    if (off > (uint64_t)(umax - baddr) || umax - (baddr + (uintptr_t)off) < 4u + sizeof(IMAGE_FILE_HEADER) + 2u - 1u)
+        return STATUS_ACCESS_VIOLATION;
+
+    uint8_t *nt = (uint8_t *)base + (uintptr_t)off;
+    uint32_t sig = 0;
+    if (!tt_peek_u32(nt, &sig))
+        return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : STATUS_ACCESS_VIOLATION;
+    if (sig != 0x00004550u) return ST_INVALID_IMAGE;
+
+    if (range_check) {
+        uint16_t opt_magic = 0;
+        if (!tt_peek_u16(nt + 4u + sizeof(IMAGE_FILE_HEADER), &opt_magic))
+            return tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001u : STATUS_ACCESS_VIOLATION;
+        if (opt_magic == 0x20Bu) {
+            if (size - off < NT64_SIZE) return ST_INVALID_IMAGE;
+        } else if (opt_magic != 0x10Bu) {
+            return ST_INVALID_IMAGE;
+        }
+    }
+
+    *out = (IMAGE_NT_HEADERS_N *)(void *)nt;
+    return ST_OK;
+}
+static WINAPI PVOID tt_RtlImageNtHeader(HMODULE h)
+{
+    IMAGE_NT_HEADERS_N *nt = NULL;
+    return tt_RtlImageNtHeaderEx(1u /* RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK */, h, 0, &nt) == 0 ? nt : NULL;
+}
 
 /* Resource APIs: PE resources are parsed directly from the image. */
 typedef struct { DWORD Characteristics, TimeDateStamp; WORD MajorVersion, MinorVersion, NumberOfNamedEntries, NumberOfIdEntries; } RES_DIR;
@@ -1409,11 +1478,11 @@ static WINAPI BOOL tt_FreeResource(HANDLE h)
 TT_EXPORTS("kernel32", loader, TT_X(LoadLibraryA), TT_X(LoadLibraryW), TT_X(LoadLibraryExA), TT_X(LoadLibraryExW), TT_X(FreeLibrary),
     TT_X(ResolveDelayLoadedAPI), TT_X(DelayLoadFailureHook), TT_X(GetModuleHandleA), TT_X(GetModuleHandleW), TT_X(GetModuleHandleExA),
     TT_X(GetModuleHandleExW), GPA_EXPORT, TT_X(GetModuleFileNameA), TT_X(GetModuleFileNameW), TT_X(QueryFullProcessImageNameA),
-    TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(RtlImageNtHeader), TT_X(FindResourceA),
+    TT_X(QueryFullProcessImageNameW), TT_X(DisableThreadLibraryCalls), TT_X(RtlPcToFileHeader), TT_X(FindResourceA),
     TT_X(FindResourceW), TT_X(FindResourceExA), TT_X(FindResourceExW), TT_X(LoadResource), TT_X(LockResource), TT_X(EnumResourceTypesW), TT_X(EnumResourceTypesA),
     TT_X(EnumResourceNamesW), TT_X(EnumResourceNamesA), TT_X(EnumResourceLanguagesW), TT_X(EnumResourceLanguagesA), TT_X(EnumResourceLanguagesExW),
     TT_X(EnumResourceLanguagesExA), TT_X(SizeofResource), TT_X(FreeResource))
 TT_EXPORTS("ntdll", loader_ntdll, TT_X(LdrUnloadDll), TT_X(LdrFindResource_U), TT_X(LdrFindResourceDirectory_U), TT_X(LdrAccessResource),
     TT_X(LdrRegisterDllNotification), TT_X(LdrUnregisterDllNotification), { "LdrResolveDelayLoadedAPI", (void *)tt_ResolveDelayLoadedAPI },
-    TT_X(RtlGetUnloadEventTrace), TT_X(RtlGetUnloadEventTraceEx))
+    TT_X(RtlImageNtHeader), TT_X(RtlImageNtHeaderEx), TT_X(RtlGetUnloadEventTrace), TT_X(RtlGetUnloadEventTraceEx))
 TT_EXPORTS("shlwapi", shlwapi_delayload, TT_X(DelayLoadFailureHook))

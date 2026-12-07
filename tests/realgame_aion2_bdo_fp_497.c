@@ -234,17 +234,18 @@ static void test_sysinfo_modules_and_debug_align(void)
     ULONG rlen = 0;
 
     memset(aligned, 0xAA, 16);
+    rlen = 0xdeadbeefu;
     st = pQip((HANDLE)(LONG_PTR)-1, 30, aligned, sizeof(HANDLE), &rlen);
-    CHECK(st == ST_PORT_NOT_SET && rlen == sizeof(HANDLE) && *(HANDLE *)aligned == NULL,
+    CHECK(st == ST_PORT_NOT_SET && rlen == 0 && *(HANDLE *)aligned == NULL,
           "cls=30(aligned) st=%#lx rlen=%lu", (unsigned long)st, (unsigned long)rlen);
 
     /* 4-byte aligned (buf + 4): valid on BOTH x64 and i386! */
     memset(aligned + 4, 0xAA, sizeof(HANDLE));
-    rlen = 0;
+    rlen = 0xdeadbeefu;
     st = pQip((HANDLE)(LONG_PTR)-1, 30, aligned + 4, sizeof(HANDLE), &rlen);
     HANDLE h4 = (HANDLE)(ULONG_PTR)1;
     memcpy(&h4, aligned + 4, sizeof h4);
-    CHECK(st == ST_PORT_NOT_SET && rlen == sizeof(HANDLE) && h4 == NULL,
+    CHECK(st == ST_PORT_NOT_SET && rlen == 0 && h4 == NULL,
           "cls=30(+4) st=%#lx rlen=%lu h=%p", (unsigned long)st, (unsigned long)rlen, (void *)h4);
 
     /* Misaligned (+1, +2, +3) and unwritable misaligned ((void *)1): STATUS_DATATYPE_MISALIGNMENT (0x80000002) */

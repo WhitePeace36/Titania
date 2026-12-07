@@ -554,20 +554,39 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     if (e == 1114 /* ERROR_DLL_INIT_FAILED */) return (NTSTATUS)0xC0000142;   /* STATUS_DLL_INIT_FAILED */
     return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : ST_DLL_NOT_FOUND;
 }
-static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)
+static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, const void *caller)
 {
+    (void)flags;
     if (!out) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(*out), &pst)) return pst;
     *out = nullptr;
+    ANSI_STRING_ as = {};
+    std::string n;
+    bool has_name = false;
+    if (name) {
+        if (!tt_probe_read_val(name, &as, &pst)) return pst;
+        if (as.Length) {
+            if (!tt_probe_read_range(as.Buffer, as.Length, &pst)) return pst;
+            n.assign(as.Buffer, as.Length);
+            has_name = true;
+        } else if (as.Buffer) {
+            has_name = true;
+        }
+    }
     if (!m) return ST_DLL_NOT_FOUND;
     DWORD saved = tt_get_last_error();
     auto gpa = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress");
-    if (name && name->Buffer) {
-        std::string n(name->Buffer, name->Length);
+    if (has_name) {
+        if (n.empty() || memchr(n.data(), 0, n.size())) {
+            tt_set_last_error(saved);
+            return ST_PROCEDURE_NOT_FOUND;
+        }
         /* the Wine-named exports only for the callers loader_api.cpp names (DECISIONS 46): the check here, with this
          * caller (GetProcAddress, called from here, sees Titania's code) */
         extern bool tt_is_wine_name(const char *n);
         extern bool tt_wine_name_allowed(const void *caller);
-        if (tt_is_wine_name(n.c_str()) && !tt_wine_name_allowed(__builtin_return_address(0))) {
+        if (tt_is_wine_name(n.c_str()) && !tt_wine_name_allowed(caller)) {
             if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; })) {
                 tt_set_last_error(saved);
                 return ST_PROCEDURE_NOT_FOUND;
@@ -577,9 +596,25 @@ static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *
         tt_set_last_error(saved);
         return *out ? ST_SUCCESS : ST_PROCEDURE_NOT_FOUND;
     }
-    *out = gpa(m, (const char *)(ULONG_PTR)(ord & 0xFFFF));
+    if (!ord || ord > 0xFFFFu) {
+        tt_set_last_error(saved);
+        return ST_ORDINAL_NOT_FOUND;
+    }
+    *out = gpa(m, (const char *)(ULONG_PTR)ord);
     tt_set_last_error(saved);
     return *out ? ST_SUCCESS : ST_ORDINAL_NOT_FOUND;
+}
+static WINAPI NTSTATUS tt_LdrGetProcedureAddress(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out)
+{
+    return ldr_get_proc_impl(m, name, ord, out, 0, __builtin_return_address(0));
+}
+static WINAPI NTSTATUS tt_LdrGetProcedureAddressEx(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags)
+{
+    return ldr_get_proc_impl(m, name, ord, out, flags, __builtin_return_address(0));
+}
+static WINAPI NTSTATUS tt_LdrGetProcedureAddressForCaller(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, void *caller)
+{
+    return ldr_get_proc_impl(m, name, ord, out, flags, caller ? caller : __builtin_return_address(0));
 }
 /* a module's export by name, without load side effects or LastError clobber (NULL if absent) */
 static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
@@ -1121,7 +1156,8 @@ static WINAPI int tt_GetCurrencyFormatA(DWORD lcid, DWORD flags, const char *v, 
 }
 
 TT_EXPORTS("ntdll", rtl,
-    TT_X(LdrGetDllHandle), TT_X(LdrGetDllHandleEx), TT_X(LdrLoadDll), TT_X(LdrGetProcedureAddress), TT_X(RtlFindExportedRoutineByName),
+    TT_X(LdrGetDllHandle), TT_X(LdrGetDllHandleEx), TT_X(LdrLoadDll), TT_X(LdrGetProcedureAddress),
+    TT_X(LdrGetProcedureAddressEx), TT_X(LdrGetProcedureAddressForCaller), TT_X(RtlFindExportedRoutineByName),
     TT_X(RtlCreateUnicodeStringFromAsciiz), TT_X(RtlUpcaseUnicodeString), TT_X(RtlHashUnicodeString), TT_X(RtlUnicodeToMultiByteN),
     TT_X(RtlMultiByteToUnicodeN), TT_X(RtlComputeCrc32), TT_X(RtlGUIDFromString), TT_X(RtlStringFromGUID),
     TT_X(RtlTimeToSecondsSince1970), TT_X(RtlTimeToSecondsSince1980), TT_X(RtlSecondsSince1970ToTime), TT_X(RtlSecondsSince1980ToTime),

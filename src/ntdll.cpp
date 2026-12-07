@@ -1503,59 +1503,76 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
+    auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
     switch (cls) {
     case 0: {   /* ProcessBasicInformation */
         struct PBI { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; };
         static_assert(sizeof(PBI) == (TT_64 ? 48 : 24), "PROCESS_BASIC_INFORMATION");
-        if (!need(sizeof(PBI))) return ST_INFO_LENGTH_MISMATCH;
-        PBI *o = (PBI *)b;
-        memset(o, 0, sizeof *o);
-        o->ExitStatus = 0x103;                    /* STATUS_PENDING: still running */
-        o->PebBaseAddress = tt_peb;
-        int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
-        o->BasePriority = 8;
-        o->UniqueProcessId = (ULONG_PTR)getpid(); o->InheritedFromUniqueProcessId = (ULONG_PTR)tt_parent_pid();
+        if (len < sizeof(PBI) || !b) {
+            if (ret) { ULONG sz = sizeof(PBI); memcpy(ret, &sz, sizeof sz); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        PBI o = {};
+        o.ExitStatus = 0x103;                    /* STATUS_PENDING: still running */
+        o.PebBaseAddress = tt_peb;
+        int n = tt_ncpus(); o.AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        o.BasePriority = 8;
+        o.UniqueProcessId = (ULONG_PTR)getpid(); o.InheritedFromUniqueProcessId = (ULONG_PTR)tt_parent_pid();
         if (h != (HANDLE)(LONG_PTR)-1) {   /* the process the handle names (bug: always ours) */
             DWORD pid, ppid, status;
             if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
-            o->ExitStatus = (LONG)status;
+            o.ExitStatus = (LONG)status;
             if (pid != (DWORD)getpid()) {   /* its PEB: a child of ours from the page it shares with us (tt_spawn_peb), any other
                                              * process of the prefix from the process list (a process of another runtime: none).
                                              * Bug: only the list, which a child joins after loading its image: right after
                                              * CreateProcess (and while it waited suspended) the child had no PEB */
                 extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
                 uint64_t peb = tt_spawn_peb(h, pid);
-                o->UniqueProcessId = pid; o->InheritedFromUniqueProcessId = ppid; o->PebBaseAddress = (void *)(uintptr_t)(peb ? peb : tt_process_peb(pid));
+                o.UniqueProcessId = pid; o.InheritedFromUniqueProcessId = ppid; o.PebBaseAddress = (void *)(uintptr_t)(peb ? peb : tt_process_peb(pid));
             }
         }
+        memcpy(b, &o, sizeof o);
+        if (ret) { ULONG sz = sizeof(PBI); memcpy(ret, &sz, sizeof sz); }
         return ST_SUCCESS;
     }
     /* the debug port (debugapi.cpp): a Windows debugger attached through the debugger API, never a Linux tracer */
     case 7: {   /* ProcessDebugPort: -1 while debugged */
-        if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
-        *(ULONG_PTR *)b = dbg ? ~(ULONG_PTR)0 : 0;
+        ULONG_PTR port = dbg ? ~(ULONG_PTR)0 : 0;
+        memcpy(b, &port, sizeof port);
         return ST_SUCCESS;
     }
     case 30: {   /* ProcessDebugObjectHandle: a handle to the debug object while debugged */
-        if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
-        if (!b || len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
+        if (!b || len != sizeof(HANDLE)) {
+            if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
         HANDLE null_h = NULL;
         memcpy(b, &null_h, sizeof null_h);
-        if (!dbg) return ST_PORT_NOT_SET;
+        if (!dbg) {
+            if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+            return ST_PORT_NOT_SET;
+        }
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
         o->u.custom.kind = 'D';   /* (no data: the debugger's side is in the debugger) */
         HANDLE dh = tt_handle_alloc(o);
-        if (!dh) { tt_object_release(o); return (NTSTATUS_)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */ }
+        if (!dh) {
+            tt_object_release(o);
+            if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+            return (NTSTATUS_)0xC000009A; /* STATUS_INSUFFICIENT_RESOURCES */
+        }
         memcpy(b, &dh, sizeof dh);
+        if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
         return ST_SUCCESS;
     }
     case 31: {   /* ProcessDebugFlags: PROCESS_DEBUG_INHERIT (1) unless created with DEBUG_ONLY_THIS_PROCESS or set to 0 */
-        if (!need(4)) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
         LONG set = self_process(h) ? __atomic_load_n(&proc_debug_flags, __ATOMIC_RELAXED) : -1;
-        *(ULONG *)b = set >= 0 ? (ULONG)set : dbg && only ? 0 : 1;
+        ULONG fl = set >= 0 ? (ULONG)set : dbg && only ? 0 : 1;
+        memcpy(b, &fl, sizeof fl);
         return ST_SUCCESS;
     }
     case 26: {   /* ProcessWow64Information: the 32-bit PEB of a WOW64 process, else 0 */
@@ -1593,25 +1610,49 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     case 20: case 58: {   /* ProcessHandleCount (bug: always 64); ProcessHandleTable: the handle values (Chromium's sandbox closes
                            * some of them in its target before it locks down; ours only) */
-        if (cls == 20 && !need(4)) return ST_INFO_LENGTH_MISMATCH;
+        if (cls == 20 && (len != 4 || !b)) {
+            if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
         if (h != (HANDLE)(LONG_PTR)-1) {
             DWORD pid, ppid, st; if (NTSTATUS_ e = process_of(h, &pid, &ppid, &st)) return e;
             if (pid != (DWORD)getpid()) {
                 if (cls == 58) return ST_NOT_SUPPORTED;
                 uint64_t n = 0;   /* (review 145 L5: GetProcessHandleCount of a child failed) */
                 if (NTSTATUS_ e = tt_vm_status(tt_hbroker_vm((pid_t)pid, TT_VM_HCOUNT, 0, 0, 0, 0, 0, &n, NULL), TT_VM_QUERY)) return e;
-                *(ULONG *)b = (ULONG)n;
+                ULONG cnt = (ULONG)n;
+                memcpy(b, &cnt, sizeof cnt);
+                if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
                 return ST_SUCCESS;
             }
         }
-        if (cls == 20) { *(ULONG *)b = (ULONG)tt_handle_enum(NULL, 0, false); return ST_SUCCESS; }
+        if (cls == 20) {
+            ULONG cnt = (ULONG)tt_handle_enum(NULL, 0, false);
+            memcpy(b, &cnt, sizeof cnt);
+            if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
+            return ST_SUCCESS;
+        }
         std::vector<HANDLE> hs(65536);
         int n = tt_handle_enum(hs.data(), (int)hs.size(), false);
         if (!need((ULONG)n * 4)) return ST_INFO_LENGTH_MISMATCH;
         for (int i = 0; i < n; i++) ((ULONG *)b)[i] = (ULONG)(uintptr_t)hs[i];
         return ST_SUCCESS;
     }
-    case 36: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; static ULONG cookie; if (!cookie) { if (getrandom(&cookie, 4, 0) != 4) cookie = (ULONG)getpid() * 2654435761u; cookie |= 1; } *(ULONG *)b = cookie; return ST_SUCCESS; }   /* ProcessCookie */
+    case 36: {   /* ProcessCookie */
+        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
+        static ULONG cookie;
+        ULONG c = __atomic_load_n(&cookie, __ATOMIC_ACQUIRE);
+        if (!c) {
+            ULONG gen = 0;
+            if (getrandom(&gen, 4, 0) != 4) gen = (ULONG)getpid() * 2654435761u;
+            gen |= 1u;
+            ULONG zero = 0;
+            if (__atomic_compare_exchange_n(&cookie, &zero, gen, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) c = gen;
+            else c = zero;
+        }
+        memcpy(b, &c, sizeof c);
+        return ST_SUCCESS;
+    }
     case 4: {   /* ProcessTimes: KERNEL_USER_TIMES */
         if (!need(32)) return ST_INFO_LENGTH_MISMATCH;
         struct tms t; times(&t); long hz = sysconf(_SC_CLK_TCK);
@@ -1643,11 +1684,15 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return ST_SUCCESS;
     }
     case 52: {   /* ProcessMitigationPolicy: PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}; the caller names the policy */
-        if (!need(8)) return ST_INFO_LENGTH_MISMATCH;
+        if (len != 8 || !b) {
+            if (ret) { ULONG sz = 8; memcpy(ret, &sz, sizeof sz); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
         int pol; memcpy(&pol, b, 4);
         if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
         ULONG f = self_process(h) ? tt_mitigation_flags(pol) : 0;
         memcpy(b + 4, &f, 4);
+        if (ret) { ULONG sz = 8; memcpy(ret, &sz, sizeof sz); }
         return ST_SUCCESS;
     }
     default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
@@ -5039,7 +5084,14 @@ static WINAPI void tt_LdrShutdownProcess(void)
     tt_loader_process_detach();
 }
 
+/* CsrGetProcessId: synthetic Windows CSRSS system process ID (non-zero, consistent across calls). */
+static WINAPI HANDLE tt_CsrGetProcessId(void)
+{
+    return (HANDLE)(ULONG_PTR)400u;
+}
+
 TT_EXPORTS("ntdll", ntdll_nt,
+    TT_X(CsrGetProcessId),
     TT_X(RtlWow64GetProcessMachines), TT_X(NtRaiseHardError), { "ZwRaiseHardError", (void *)tt_NtRaiseHardError },
     TT_X(RtlIsProcessorFeaturePresent), TT_X(RtlGetThreadErrorMode), TT_X(RtlSetThreadErrorMode),
     TT_X(RtlCreateQueryDebugBuffer), TT_X(RtlDestroyQueryDebugBuffer),

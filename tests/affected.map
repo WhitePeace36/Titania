@@ -425,3 +425,4 @@ tests/keyed_event_probe_508.c ^keyed_event_probe_508\b
 tests/seh_noaccess_unwind_509.c ^seh_noaccess_unwind_509\b
 tests/unmap_pe_image_510.c ^unmap_pe_image_510\b
 tests/xproc_vm_mapped_name_511.c ^xproc_vm_mapped_name_511\b
+tests/ntdll_pe_cls30_512.c ^ntdll_pe_cls30_512\b
