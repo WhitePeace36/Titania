@@ -3736,8 +3736,9 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
             if (void *r = find_export(m, lookup + 3, 0, depth + 1)) return r;
         }
         /* Non-base builtins whose group fallback resolves an export owned by another builtin (e.g. shcore -> shlwapi,
-         * sechost -> advapi32): route through the owning DLL's in-image thunk for pointer-identity parity. */
-        if (lookup && m->builtin_group && !is_base_dll(mlname) && !is_apiset_name(mlname)) {
+         * sechost -> advapi32): route through the owning DLL's in-image thunk for pointer-identity parity.
+         * Never redirect across "msvcrt" group siblings (crtdll/msvcrtd/msvcr70/msvcr71/ucrtbase inherit only from msvcrt). */
+        if (lookup && m->builtin_group && strcmp(m->builtin_group, "msvcrt") && !is_base_dll(mlname) && !is_apiset_name(mlname)) {
             const char *owner = find_export_owner(m->builtin_group, mlname, lookup);
             if (owner) {
                 if (!strcmp(owner, "kernel32") && is_kernelbase_only(lookup)) owner = "kernelbase";

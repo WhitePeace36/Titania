@@ -207,6 +207,8 @@ static void test_crtdll(HMODULE hMsvc)
     if (p_matherr) {
         struct test_math_exc me = { 1, "sqrt", -1.0, 0.0, 0.0 };
         CHECK(p_matherr(&me) == 0 && p_matherr(NULL) == 0, "_matherr returns 0");
+        /* L3: invalid pointer must not fault */
+        CHECK(p_matherr((struct test_math_exc *)(uintptr_t)0x1000) == 0, "_matherr invalid ptr returns 0 without fault");
     }
 
     char *(__cdecl *p_strdec)(const char *, const char *) = GPA(hCrt, "_strdec", char *(__cdecl *)(const char *, const char *));
@@ -233,10 +235,17 @@ static void test_crtdll(HMODULE hMsvc)
     int (__cdecl *p_sprintf)(char *, const char *, ...) = GPA(hCrt, "sprintf", int (__cdecl *)(char *, const char *, ...));
     double (__cdecl *p_sqrt)(double) = GPA(hCrt, "sqrt", double (__cdecl *)(double));
     unsigned (__cdecl *p_getsystime)(struct tm *) = GPA(hCrt, "_getsystime", unsigned (__cdecl *)(struct tm *));
+    unsigned (__cdecl *p_setsystime)(struct tm *, unsigned) = GPA(hCrt, "_setsystime", unsigned (__cdecl *)(struct tm *, unsigned));
+    int (__cdecl *p_setmbcp)(int) = GPA(hCrt, "_setmbcp", int (__cdecl *)(int));
     int (__cdecl *p_ismbbalnum)(unsigned) = GPA(hCrt, "_ismbbalnum", int (__cdecl *)(unsigned));
+    int (__cdecl *p_ismbbalpha)(unsigned) = GPA(hCrt, "_ismbbalpha", int (__cdecl *)(unsigned));
+    int (__cdecl *p_ismbbkalnum)(unsigned) = GPA(hCrt, "_ismbbkalnum", int (__cdecl *)(unsigned));
+    int (__cdecl *p_ismbbkpunct)(unsigned) = GPA(hCrt, "_ismbbkpunct", int (__cdecl *)(unsigned));
+    int (__cdecl *p_ismbbkprint)(unsigned) = GPA(hCrt, "_ismbbkprint", int (__cdecl *)(unsigned));
     int (__cdecl *p_ismbbpunct)(unsigned) = GPA(hCrt, "_ismbbpunct", int (__cdecl *)(unsigned));
     int (__cdecl *p_ismbbprint)(unsigned) = GPA(hCrt, "_ismbbprint", int (__cdecl *)(unsigned));
-    CHECK(p_malloc && p_free && p_sprintf && p_sqrt && p_getsystime && p_ismbbalnum && p_ismbbpunct && p_ismbbprint,
+    CHECK(p_malloc && p_free && p_sprintf && p_sqrt && p_getsystime && p_setsystime &&
+          p_ismbbalnum && p_ismbbalpha && p_ismbbkalnum && p_ismbbkpunct && p_ismbbkprint && p_ismbbpunct && p_ismbbprint,
           "crtdll core C + systime + ismbb exports present");
     if (p_malloc && p_free && p_sprintf && p_sqrt) {
         char *buf = (char *)p_malloc(64);
@@ -253,12 +262,33 @@ static void test_crtdll(HMODULE hMsvc)
         unsigned ms = p_getsystime(&t);
         CHECK(ms < 1000 && t.tm_year >= 120 && t.tm_mon >= 0 && t.tm_mon <= 11 && t.tm_mday >= 1 && t.tm_mday <= 31,
               "_getsystime valid (ms=%u, year=%d)", ms, t.tm_year + 1900);
+        /* L2: ms > 999 (including 65536 wrap) must fail with ERROR_INVALID_PARAMETER (87) */
+        if (p_setsystime) {
+            CHECK(p_setsystime(&t, 1000) == 87 && p_setsystime(&t, 65536) == 87,
+                  "_setsystime rejects ms > 999 without 16-bit wrap");
+        }
     }
-    if (p_ismbbalnum && p_ismbbpunct && p_ismbbprint) {
+    if (p_ismbbalnum && p_ismbbalpha && p_ismbbkalnum && p_ismbbkpunct && p_ismbbkprint && p_ismbbpunct && p_ismbbprint) {
         CHECK(p_ismbbalnum('A') && p_ismbbalnum('7') && !p_ismbbalnum('!'), "_ismbbalnum");
         CHECK(p_ismbbpunct('!') && !p_ismbbpunct('A'), "_ismbbpunct");
         CHECK(p_ismbbprint(' ') && p_ismbbprint('~') && !p_ismbbprint('\n'), "_ismbbprint");
+        /* M4: signed char (-128..-2) under CP932 + EOF (-1) rejected */
+        if (p_setmbcp && p_setmbcp(932) == 0) {
+            unsigned int kana_signed = (unsigned int)(int)(signed char)0xA6;
+            unsigned int kpunct_signed = (unsigned int)(int)(signed char)0xA1;
+            CHECK(p_ismbbkalnum(kana_signed) == 1 && p_ismbbalpha(kana_signed) == 1 && p_ismbbkprint(kana_signed) == 1,
+                  "_ismbb* accepts sign-extended CP932 katakana byte 0xA6");
+            CHECK(p_ismbbkpunct(kpunct_signed) == 1 && p_ismbbpunct(kpunct_signed) == 1,
+                  "_ismbb* accepts sign-extended CP932 kana punct byte 0xA1");
+            CHECK(p_ismbbkalnum((unsigned int)-1) == 0 && p_ismbbalpha((unsigned int)-1) == 0,
+                  "_ismbb* rejects EOF (-1)");
+            p_setmbcp(-3);
+        }
     }
+
+    /* M1: crtdll must not inherit msvcrtd/msvcr70 private exports */
+    CHECK(GetProcAddress(hCrt, "_CrtSetDbgFlag") == NULL, "M1: crtdll!_CrtSetDbgFlag == NULL");
+    CHECK(GetProcAddress(hCrt, "_set_security_error_handler") == NULL, "M1: crtdll!_set_security_error_handler == NULL");
 
     FreeLibrary(hCrt);
 }
@@ -366,9 +396,11 @@ static void test_msvcrtd(HMODULE hMsvc)
             CHECK(p1 != NULL && p1[0] == 0x5A && p1[127] == 0x5A && p_msize_dbg(p1, 1) == 256,
                   "_realloc_dbg grew & preserved data");
 
-            /* _expand_dbg shrinks in-place */
+            /* _expand_dbg shrinks in-place and updates both _msize_dbg and msvcrt!_msize (H4) */
+            size_t (__cdecl *p_msvc_msize)(void *) = GPA(hMsvc, "_msize", size_t (__cdecl *)(void *));
             void *pe = p_expand_dbg(p1, 192, 1, "test_file.c", 44);
-            CHECK(pe == p1 && p_msize_dbg(p1, 1) == 192, "_expand_dbg in-place shrink");
+            CHECK(pe == p1 && p_msize_dbg(p1, 1) == 192 && (!p_msvc_msize || p_msvc_msize(p1) == 192),
+                  "_expand_dbg in-place shrink updates _msize_dbg and msvcrt!_msize");
         }
 
         /* _calloc_dbg zeroes memory */
@@ -441,15 +473,75 @@ static void test_msvcrtd(HMODULE hMsvc)
         p_Checkpoint(&s3);
         CHECK(p_MemDiff(&diff, &s1, &s3) == 0, "_CrtMemDifference == 0 after freeing all debug blocks");
 
-        /* Cross-interoperability: _malloc_dbg -> msvcrt!free, msvcrt!malloc -> _free_dbg */
+        /* Cross-interoperability & H2 stale-entry tests */
         void *x1 = p_malloc_dbg(48, 1, "interop.c", 1);
         CHECK(x1 != NULL, "interop _malloc_dbg");
         if (x1 && p_msvc_free) p_msvc_free(x1);
+        CHECK(p_msize_dbg(x1, 1) == (size_t)-1, "H2: _msize_dbg returns (size_t)-1 after msvcrt!free");
         CHECK(p_IsMemBlk(x1, 48, NULL, NULL, NULL) == 0, "interop _CrtIsMemoryBlock after msvcrt!free == 0");
         CHECK(p_CheckMem() == 1, "_CrtCheckMemory() == 1 after cross-free");
+
+        /* H2: _malloc_dbg -> regular free -> _malloc_dbg(_IGNORE_BLOCK) must not leave stale leak */
+        test_crt_mem_state si_before, si_after, si_diff;
+        p_Checkpoint(&si_before);
+        void *ig1 = p_malloc_dbg(64, 1 /* _NORMAL_BLOCK */, "stale.c", 1);
+        if (ig1 && p_msvc_free) p_msvc_free(ig1);
+        void *ig2 = p_malloc_dbg(64, 3 /* _IGNORE_BLOCK */, "ignore.c", 2);
+        p_Checkpoint(&si_after);
+        CHECK(p_MemDiff(&si_diff, &si_before, &si_after) == 0, "H2: _IGNORE_BLOCK clears any stale record on reuse");
+        if (ig2) p_free_dbg(ig2, 3);
+
         void *x2 = p_msvc_malloc ? p_msvc_malloc(64) : NULL;
         CHECK(x2 != NULL && p_msize_dbg(x2, 1) >= 64, "interop msvcrt!malloc -> _msize_dbg");
         if (x2) p_free_dbg(x2, 1);
+
+        /* H3: invalid/unwritable guest out-pointers in _CrtIsMemoryBlock / _CrtMemCheckpoint
+         * must not crash or leave dbg_heap_lock deadlocked */
+        void *h3_blk = p_malloc_dbg(32, 1, "h3.c", 10);
+        if (h3_blk) {
+            CHECK(p_IsMemBlk(h3_blk, 32, (long *)(uintptr_t)0x10, NULL, NULL) == 0,
+                  "H3: _CrtIsMemoryBlock rejects unwritable out-pointer cleanly");
+            p_Checkpoint((test_crt_mem_state *)(uintptr_t)0x10);
+            CHECK(p_CheckMem() == 1, "H3: dbg_heap_lock remains unlocked after bad out-pointer calls");
+            p_free_dbg(h3_blk, 1);
+        }
+
+        /* M2: unreadable filename pointer in dbg_blocks must not fault _CrtMemDumpAllObjectsSince */
+        void *old_rh_m2 = p_SetReportHook((void *)test_report_hook);
+        test_crt_mem_state sm2;
+        p_Checkpoint(&sm2);
+        void *badfn_blk = p_malloc_dbg(24, 1, (const char *)(uintptr_t)0x1000, 99);
+        g_report_hook_calls = 0;
+        p_DumpSince(&sm2);
+        CHECK(g_report_hook_calls >= 1 && strstr(g_report_hook_last, "24 bytes long") != NULL,
+              "M2: _CrtMemDumpAllObjectsSince safely handles unreadable filename");
+        if (badfn_blk) p_free_dbg(badfn_blk, 1);
+        p_SetReportHook(old_rh_m2);
+
+        /* M3 + L1: dbg_report_output routes _CRTDBG_FILE_STDERR via GetStdHandle & omits stray ": " for module="" */
+        HANDLE hr = NULL, hw = NULL;
+        if (CreatePipe(&hr, &hw, NULL, 0)) {
+            HANDLE orig_err = GetStdHandle(STD_ERROR_HANDLE);
+            int om = p_SetReportMode(0, 1 /* _CRTDBG_MODE_FILE */);
+            void *of = p_SetReportFile(0, (void *)(intptr_t)-4 /* _CRTDBG_FILE_STDERR */);
+            void *oh = p_SetReportHook(NULL);
+            SetStdHandle(STD_ERROR_HANDLE, hw);
+            p_DbgReport(0, "m3.c", 5, "", "pipe_ok");
+            /* Also check _CRTDBG_HFILE_ERROR (-2) is a clean no-op */
+            p_SetReportFile(0, (void *)(intptr_t)-2);
+            p_DbgReport(0, "m3.c", 6, "", "ignored");
+            SetStdHandle(STD_ERROR_HANDLE, orig_err);
+            p_SetReportHook(oh);
+            p_SetReportFile(0, of);
+            p_SetReportMode(0, om);
+            CloseHandle(hw);
+            char pbuf[256] = { 0 };
+            DWORD got = 0;
+            ReadFile(hr, pbuf, sizeof(pbuf) - 1, &got, NULL);
+            CloseHandle(hr);
+            CHECK(got > 0 && strcmp(pbuf, "m3.c(5) : pipe_ok") == 0,
+                  "M3+L1: STD_ERROR_HANDLE pipe got exact report '%s'", pbuf);
+        }
 
         /* _CrtSetAllocHook deny & allow */
         void *old_ahook = p_SetAllocHook((void *)test_alloc_hook);
@@ -469,9 +561,10 @@ static void test_msvcrtd(HMODULE hMsvc)
     int (__cdecl *p_chval_l)(void *, int, int) = GPA(hDbg, "_chvalidator_l", int (__cdecl *)(void *, int, int));
     CHECK(p_chval && p_chval_l, "_chvalidator/_chvalidator_l present");
     if (p_chval && p_chval_l) {
-        CHECK(p_chval('A', 1) != 0 && p_chval('a', 1) == 0 && p_chval(-1, 0xFF) == 0 && p_chval(300, 0xFF) == 0,
-              "_chvalidator");
-        CHECK(p_chval_l(NULL, '9', 4) != 0 && p_chval_l(NULL, -1, 0xFF) == 0, "_chvalidator_l");
+        /* L4: exact ctype mask bits returned (not just boolean 1) */
+        CHECK(p_chval('A', 0x101) == 0x101 && p_chval('a', 1) == 0 && p_chval(-1, 0xFF) == 0 && p_chval(300, 0xFF) == 0,
+              "L4: _chvalidator returns exact mask bits");
+        CHECK(p_chval_l(NULL, '9', 0x04) == 0x04 && p_chval_l(NULL, -1, 0xFF) == 0, "L4: _chvalidator_l exact mask bits");
     }
 
 #ifdef _WIN64
@@ -636,7 +729,11 @@ static void test_msvcr7x(const char *dll_name, int is_71)
         CHECK(g_dtor_this == &dummy_obj, "%s __CxxCallUnwindDtor called dtor with this", dll_name);
     }
 
-    /* 7. msvcr71-specific C++ counted swprintf / vswprintf overloads */
+    /* 7. msvcr71-specific C++ counted swprintf / vswprintf overloads + M1 isolation */
+    if (!is_71) {
+        CHECK(GetProcAddress(hMod, "?swprintf@@YAHPAGIPBGZZ") == NULL, "M1: msvcr70 does not leak msvcr71 ?swprintf");
+        CHECK(GetProcAddress(hMod, "_CrtDbgReport") == NULL, "M1: msvcr70 does not leak msvcrtd _CrtDbgReport");
+    }
     if (is_71) {
         int (__cdecl *p_swp1)(wchar_t *, size_t, const wchar_t *, ...) =
             GPA(hMod, "?swprintf@@YAHPAGIPBGZZ", int (__cdecl *)(wchar_t *, size_t, const wchar_t *, ...));
@@ -710,16 +807,74 @@ static void test_msvcr7x(const char *dll_name, int is_71)
     FreeLibrary(hMod);
 }
 
-int main(void)
+static void test_cgetws_eof_parent(void)
 {
+    /* H1: spawn child with empty-pipe stdin (EOF) so _cgetws sees WEOF (0xFFFF) cleanly */
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+    HANDLE hr = NULL, hw = NULL;
+    CHECK(CreatePipe(&hr, &hw, &sa, 0) != 0, "H1: CreatePipe for _cgetws EOF");
+    if (!hr || !hw) return;
+    CloseHandle(hw); /* immediate EOF on read end */
+
+    char exe[MAX_PATH] = { 0 };
+    GetModuleFileNameA(NULL, exe, MAX_PATH);
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof(cmd), "\"%s\" --cgetws-eof", exe);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    memset(&pi, 0, sizeof(pi));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = hr;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    CloseHandle(hr);
+    CHECK(ok != 0, "H1: CreateProcessA --cgetws-eof");
+    if (ok) {
+        WaitForSingleObject(pi.hProcess, 5000);
+        DWORD ec = 99;
+        GetExitCodeProcess(pi.hProcess, &ec);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        CHECK(ec == 0, "H1: _cgetws EOF child exited cleanly (ec=%lu)", (unsigned long)ec);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "--cgetws-eof") == 0) {
+        HMODULE h70 = LoadLibraryA("msvcr70.dll");
+        if (!h70) return 2;
+        wchar_t *(__cdecl *p_cgetws)(wchar_t *) = GPA(h70, "_cgetws", wchar_t *(__cdecl *)(wchar_t *));
+        if (!p_cgetws) return 3;
+        wchar_t buf[16];
+        for (int i = 0; i < 16; i++) buf[i] = 0x1234;
+        buf[0] = 10;
+        wchar_t *r = p_cgetws(buf);
+        if (r != NULL || buf[1] != 0 || buf[2] != 0 || buf[3] == 0xFFFF) return 4;
+        return 0;
+    }
+
     HMODULE hMsvc = LoadLibraryA("msvcrt.dll");
     CHECK(hMsvc != NULL, "LoadLibraryA(msvcrt.dll)");
     if (!hMsvc) return 1;
+
+    /* M1: msvcrt must NEVER leak crtdll/msvcrtd/msvcr70/msvcr71 private exports */
+    CHECK(GetProcAddress(hMsvc, "_HUGE_dll") == NULL, "M1: msvcrt!_HUGE_dll == NULL");
+    CHECK(GetProcAddress(hMsvc, "__GetMainArgs") == NULL, "M1: msvcrt!__GetMainArgs == NULL");
+    CHECK(GetProcAddress(hMsvc, "_CrtDbgReport") == NULL, "M1: msvcrt!_CrtDbgReport == NULL");
+    CHECK(GetProcAddress(hMsvc, "_malloc_dbg") == NULL, "M1: msvcrt!_malloc_dbg == NULL");
+    CHECK(GetProcAddress(hMsvc, "_set_security_error_handler") == NULL, "M1: msvcrt!_set_security_error_handler == NULL");
+    CHECK(GetProcAddress(hMsvc, "?swprintf@@YAHPAGIPBGZZ") == NULL, "M1: msvcrt!?swprintf == NULL");
 
     test_crtdll(hMsvc);
     test_msvcrtd(hMsvc);
     test_msvcr7x("msvcr70.dll", 0);
     test_msvcr7x("msvcr71.dll", 1);
+    test_cgetws_eof_parent();
 
     if (g_fails != 0) {
         fprintf(stderr, "P3_LEGACY_CRT_461 FAILED (%d failures)\n", g_fails);

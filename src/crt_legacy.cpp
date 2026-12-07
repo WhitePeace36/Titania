@@ -35,9 +35,17 @@ constexpr WORD CT_LOWER = 0x0002;
 constexpr WORD CT_DIGIT = 0x0004;
 constexpr WORD CT_PUNCT = 0x0010;
 constexpr WORD CT_BLANK = 0x0040;
+constexpr WORD CT_ALPHA = 0x0100;
 
-inline unsigned char mb_flags(unsigned int c) { return c <= 0xFFu ? tt_crt_mbctype[c + 1] : 0; }
-inline WORD ct_flags(unsigned int c) { return c <= 0xFFu ? ctype_ptr[c] : 0; }
+inline bool mb_valid_byte(unsigned int c, unsigned char *out)
+{
+    if (c <= 0xFFu) { *out = (unsigned char)c; return true; }
+    int sc = (int)c;
+    if (sc >= -128 && sc < -1) { *out = (unsigned char)sc; return true; }
+    return false;
+}
+inline unsigned char mb_flags(unsigned int c) { unsigned char b; return mb_valid_byte(c, &b) ? tt_crt_mbctype[b + 1] : 0; }
+inline WORD ct_flags(unsigned int c) { unsigned char b; return mb_valid_byte(c, &b) ? ctype_ptr[b] : 0; }
 
 struct ms_math_exception {
     int type;
@@ -202,10 +210,19 @@ void dbg_report_output(int report_type, const char *msg)
     if (mode & DBG_MODE_FILE) {
         size_t len = strlen(msg);
         intptr_t hf = (intptr_t)rfile;
-        if (hf == DBG_FILE_STDOUT) {
-            (void)write(STDOUT_FILENO, msg, len);
-        } else if (hf == DBG_FILE_STDERR || hf == DBG_INVALID_HFILE || hf == 0) {
-            (void)write(STDERR_FILENO, msg, len);
+        if (hf == DBG_HFILE_ERROR) {
+            /* explicitly invalid report file: skip file output */
+        } else if (hf == DBG_FILE_STDOUT || hf == DBG_FILE_STDERR || hf == DBG_INVALID_HFILE || hf == 0) {
+            DWORD std_id = (hf == DBG_FILE_STDOUT) ? (DWORD)-11 /* STD_OUTPUT_HANDLE */ : (DWORD)-12 /* STD_ERROR_HANDLE */;
+            auto gsh = k32<HANDLE (WINAPI *)(DWORD)>("GetStdHandle");
+            auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
+            HANDLE h = gsh ? gsh(std_id) : (HANDLE)(intptr_t)-1;
+            if (wf && h && h != (HANDLE)(intptr_t)-1) {
+                DWORD written = 0;
+                wf(h, msg, (DWORD)len, &written, nullptr);
+            } else {
+                (void)write(hf == DBG_FILE_STDOUT ? STDOUT_FILENO : STDERR_FILENO, msg, len);
+            }
         } else {
             auto wf = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
             DWORD written = 0;
@@ -240,24 +257,6 @@ void dbg_prune_freed_locked(void)
     }
 }
 
-void dbg_record_alloc(void *p, size_t size, int block_type, LONG req, const char *filename, int linenumber)
-{
-    if (!p) return;
-    if (!(__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF)) return;
-    if (dbg_block_bucket(block_type) == DBG_IGNORE_BLOCK) return;
-    pthread_mutex_lock(&dbg_heap_lock);
-    auto prev = dbg_blocks.find(p);
-    if (prev != dbg_blocks.end()) {
-        if (dbg_live_bytes >= prev->second.size) dbg_live_bytes -= prev->second.size;
-        else dbg_live_bytes = 0;
-    }
-    dbg_blocks[p] = { size, block_type, req, filename, linenumber };
-    dbg_live_bytes += size;
-    dbg_total_bytes += size;
-    if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
-    pthread_mutex_unlock(&dbg_heap_lock);
-}
-
 void dbg_record_remove(void *p)
 {
     if (!p) return;
@@ -268,6 +267,28 @@ void dbg_record_remove(void *p)
         else dbg_live_bytes = 0;
         dbg_blocks.erase(it);
     }
+    pthread_mutex_unlock(&dbg_heap_lock);
+}
+
+void dbg_record_alloc(void *p, size_t size, int block_type, LONG req, const char *filename, int linenumber)
+{
+    if (!p) return;
+    if (!(__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) ||
+        dbg_block_bucket(block_type) == DBG_IGNORE_BLOCK) {
+        /* Clear any stale record from an earlier _malloc_dbg -> regular free() at this reused address. */
+        dbg_record_remove(p);
+        return;
+    }
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto prev = dbg_blocks.find(p);
+    if (prev != dbg_blocks.end()) {
+        if (dbg_live_bytes >= prev->second.size) dbg_live_bytes -= prev->second.size;
+        else dbg_live_bytes = 0;
+    }
+    dbg_blocks[p] = { size, block_type, req, filename, linenumber };
+    dbg_live_bytes += size;
+    dbg_total_bytes += size;
+    if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
     pthread_mutex_unlock(&dbg_heap_lock);
 }
 
@@ -324,33 +345,78 @@ void *dbg_realloc_impl(void *user_data, size_t new_size, int block_type, const c
     if (hook && !hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
         return nullptr;
 
+    /* Snapshot request_num before realloc so if user_data is relocated and reused by another thread
+     * before we acquire dbg_heap_lock, we do not erase the other thread's live record (ABA guard). */
+    bool had_old = false;
+    LONG old_req = 0;
+    pthread_mutex_lock(&dbg_heap_lock);
+    auto old_it = dbg_blocks.find(user_data);
+    if (old_it != dbg_blocks.end()) {
+        had_old = true;
+        old_req = old_it->second.request_num;
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
+
     void *q = tt_heap_realloc(user_data, new_size, false);
     if (!q) { errno = ENOMEM; return nullptr; }
-    dbg_record_remove(user_data);
-    dbg_record_alloc(q, new_size, block_type, req, filename, linenumber);
+
+    bool track = (__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) &&
+                 dbg_block_bucket(block_type) != DBG_IGNORE_BLOCK;
+    pthread_mutex_lock(&dbg_heap_lock);
+    if (q == user_data || had_old) {
+        auto it = dbg_blocks.find(user_data);
+        if (it != dbg_blocks.end() && (q == user_data || it->second.request_num == old_req)) {
+            if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+            else dbg_live_bytes = 0;
+            dbg_blocks.erase(it);
+        }
+    }
+    auto qit = dbg_blocks.find(q);
+    if (qit != dbg_blocks.end()) {
+        if (dbg_live_bytes >= qit->second.size) dbg_live_bytes -= qit->second.size;
+        else dbg_live_bytes = 0;
+        dbg_blocks.erase(qit);
+    }
+    if (track) {
+        dbg_blocks[q] = { new_size, block_type, req, filename, linenumber };
+        dbg_live_bytes += new_size;
+        dbg_total_bytes += new_size;
+        if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
+    }
+    pthread_mutex_unlock(&dbg_heap_lock);
     return q;
 }
 
 void *dbg_expand_impl(void *user_data, size_t new_size, int block_type, const char *filename, int linenumber)
 {
     if (!user_data) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
-    size_t cur = tt_heap_size(user_data);
-    if (cur == (size_t)-1 || new_size > cur) return nullptr;
     LONG req = __atomic_fetch_add(&dbg_next_request, 1, __ATOMIC_RELAXED);
+    LONG brk = __atomic_load_n(&crt_break_alloc, __ATOMIC_RELAXED);
+    if (brk != -1 && req == brk) dbg_trigger_break();
+
     crt_alloc_hook_t hook = __atomic_load_n(&dbg_alloc_hook, __ATOMIC_ACQUIRE);
     if (hook && !hook(DBG_HOOK_REALLOC, user_data, new_size, block_type, req, (const unsigned char *)filename, linenumber))
         return nullptr;
+
+    size_t alloc_sz = new_size ? new_size : 1;
+    if (!tt_heap_resize_in_place(user_data, alloc_sz)) return nullptr;
+
+    bool track = (__atomic_load_n(&crt_dbg_flag, __ATOMIC_RELAXED) & DBG_FLAG_ALLOC_MEM_DF) &&
+                 dbg_block_bucket(block_type) != DBG_IGNORE_BLOCK;
     pthread_mutex_lock(&dbg_heap_lock);
     auto it = dbg_blocks.find(user_data);
+    size_t old_size = 0;
     if (it != dbg_blocks.end()) {
-        if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+        old_size = it->second.size;
+        if (dbg_live_bytes >= old_size) dbg_live_bytes -= old_size;
         else dbg_live_bytes = 0;
-        it->second.size = new_size;
-        it->second.block_type = block_type;
-        it->second.request_num = req;
-        it->second.filename = filename;
-        it->second.line_number = linenumber;
+        if (!track) dbg_blocks.erase(it);
+    }
+    if (track) {
+        dbg_blocks[user_data] = { new_size, block_type, req, filename, linenumber };
         dbg_live_bytes += new_size;
+        if (new_size > old_size) dbg_total_bytes += (new_size - old_size);
+        if (dbg_live_bytes > dbg_high_water) dbg_high_water = dbg_live_bytes;
     }
     pthread_mutex_unlock(&dbg_heap_lock);
     return user_data;
@@ -369,15 +435,26 @@ size_t dbg_msize_impl(void *user_data, int block_type)
 {
     (void)block_type;
     if (!user_data) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    size_t hsz = tt_heap_size(user_data);
+    if (hsz == (size_t)-1) {
+        dbg_record_remove(user_data);
+        return (size_t)-1;
+    }
     pthread_mutex_lock(&dbg_heap_lock);
     auto it = dbg_blocks.find(user_data);
     if (it != dbg_blocks.end()) {
-        size_t sz = it->second.size;
-        pthread_mutex_unlock(&dbg_heap_lock);
-        return sz;
+        if (it->second.size == hsz || (it->second.size == 0 && hsz == 1)) {
+            size_t sz = it->second.size;
+            pthread_mutex_unlock(&dbg_heap_lock);
+            return sz;
+        }
+        /* Stale record after cross-free + regular malloc/realloc reuse at same address. */
+        if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+        else dbg_live_bytes = 0;
+        dbg_blocks.erase(it);
     }
     pthread_mutex_unlock(&dbg_heap_lock);
-    return tt_heap_size(user_data);
+    return hsz;
 }
 
 /* ------------------------------------------------------------------ msvcr70/71 security & RTC state */
@@ -449,8 +526,8 @@ static CDECL void tt___GetMainArgs(int *argc, char ***argv, char ***envp, int ex
 
 static CDECL int tt__matherr(ms_math_exception *e)
 {
-    /* Default crtdll _matherr reports unhandled (0) so the caller sets errno per e->type. */
-    if (!e || e->type < 1 || e->type > 6) return 0;
+    /* Default crtdll _matherr reports unhandled (0) so the caller sets errno; probe e safely without faulting. */
+    if (!e || !tt_mem_readable(e, sizeof(*e))) return 0;
     return 0;
 }
 
@@ -523,7 +600,7 @@ static CDECL unsigned int tt__getsystime(ms_tm *t)
 
 static CDECL unsigned int tt__setsystime(ms_tm *t, unsigned int ms)
 {
-    if (!t) { tt_crt_invalid_parameter(); errno = EINVAL; return 87 /* ERROR_INVALID_PARAMETER */; }
+    if (!t || ms > 999u) { tt_crt_invalid_parameter(); errno = EINVAL; return 87 /* ERROR_INVALID_PARAMETER */; }
     win_systemtime st = {};
     st.wYear         = (WORD)(t->tm_year + 1900);
     st.wMonth        = (WORD)(t->tm_mon + 1);
@@ -567,11 +644,11 @@ static CDECL size_t tt__heapused(size_t *pUsed, size_t *pCommit)
 static CDECL int tt__ismbbkalnum(unsigned int c) { return (mb_flags(c) & MB_MS) ? 1 : 0; }
 static CDECL int tt__ismbbkpunct(unsigned int c) { return (mb_flags(c) & MB_MP) ? 1 : 0; }
 static CDECL int tt__ismbbkprint(unsigned int c) { return (mb_flags(c) & (MB_MS | MB_MP)) ? 1 : 0; }
-static CDECL int tt__ismbbalpha(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER)) || (mb_flags(c) & MB_MS)) ? 1 : 0; }
-static CDECL int tt__ismbbalnum(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_DIGIT)) || (mb_flags(c) & MB_MS)) ? 1 : 0; }
+static CDECL int tt__ismbbalpha(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_ALPHA)) || (mb_flags(c) & MB_MS)) ? 1 : 0; }
+static CDECL int tt__ismbbalnum(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_ALPHA | CT_DIGIT)) || (mb_flags(c) & MB_MS)) ? 1 : 0; }
 static CDECL int tt__ismbbpunct(unsigned int c)  { return ((ct_flags(c) & CT_PUNCT) || (mb_flags(c) & MB_MP)) ? 1 : 0; }
-static CDECL int tt__ismbbgraph(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_DIGIT | CT_PUNCT)) || (mb_flags(c) & (MB_MS | MB_MP))) ? 1 : 0; }
-static CDECL int tt__ismbbprint(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_DIGIT | CT_PUNCT | CT_BLANK)) || (mb_flags(c) & (MB_MS | MB_MP))) ? 1 : 0; }
+static CDECL int tt__ismbbgraph(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_ALPHA | CT_DIGIT | CT_PUNCT)) || (mb_flags(c) & (MB_MS | MB_MP))) ? 1 : 0; }
+static CDECL int tt__ismbbprint(unsigned int c)  { return ((ct_flags(c) & (CT_UPPER | CT_LOWER | CT_ALPHA | CT_DIGIT | CT_PUNCT | CT_BLANK)) || (mb_flags(c) & (MB_MS | MB_MP))) ? 1 : 0; }
 
 #ifndef __x86_64__
 /* i386-only legacy MSVC helpers:
@@ -809,10 +886,11 @@ static CDECL int tt__CrtDbgReport(int report_type, const char *filename, int lin
         tt_va_end(ap);
     }
     char full[2560];
+    bool has_mod = module_name && *module_name;
     if (filename && *filename)
         snprintf(full, sizeof(full), "%s(%d) : %s%s%s", filename, linenumber,
-                 module_name ? module_name : "", module_name ? ": " : "", body);
-    else if (module_name && *module_name)
+                 has_mod ? module_name : "", has_mod ? ": " : "", body);
+    else if (has_mod)
         snprintf(full, sizeof(full), "%s: %s", module_name, body);
     else
         snprintf(full, sizeof(full), "%s", body);
@@ -865,19 +943,37 @@ static CDECL int tt__CrtIsMemoryBlock(const void *user_data, unsigned int n_byte
         dbg_record_remove((void *)user_data);
         return 0;
     }
+    bool found = false;
+    dbg_block_rec rec = {};
     pthread_mutex_lock(&dbg_heap_lock);
     auto it = dbg_blocks.find((void *)user_data);
     if (it != dbg_blocks.end()) {
-        bool ok = (n_bytes == 0 || it->second.size == n_bytes);
-        if (ok) {
-            if (req_num) *req_num = it->second.request_num;
-            if (filename) *filename = (char *)it->second.filename;
-            if (line_num) *line_num = it->second.line_number;
+        if (it->second.size == hsz || (it->second.size == 0 && hsz == 1)) {
+            rec = it->second;
+            found = true;
+        } else {
+            /* Stale entry from cross-free + regular malloc/realloc reuse at the same address. */
+            if (dbg_live_bytes >= it->second.size) dbg_live_bytes -= it->second.size;
+            else dbg_live_bytes = 0;
+            dbg_blocks.erase(it);
         }
-        pthread_mutex_unlock(&dbg_heap_lock);
-        return ok ? 1 : 0;
     }
     pthread_mutex_unlock(&dbg_heap_lock);
+
+    /* Probe & write guest out-pointers only after releasing dbg_heap_lock (no lock-held fault or host crash). */
+    if ((req_num && !tt_mem_writable(req_num, sizeof(*req_num))) ||
+        (filename && !tt_mem_writable(filename, sizeof(*filename))) ||
+        (line_num && !tt_mem_writable(line_num, sizeof(*line_num)))) {
+        errno = EINVAL;
+        return 0;
+    }
+    if (found) {
+        if (n_bytes != 0 && rec.size != n_bytes) return 0;
+        if (req_num) *req_num = rec.request_num;
+        if (filename) *filename = (char *)rec.filename;
+        if (line_num) *line_num = rec.line_number;
+        return 1;
+    }
     if (n_bytes != 0 && hsz < n_bytes) return 0;
     if (req_num) *req_num = 0;
     if (filename) *filename = nullptr;
@@ -909,24 +1005,29 @@ static CDECL void tt__CrtDoForAllClientObjects(void (CDECL *pfn)(void *, void *)
 
 static CDECL void tt__CrtMemCheckpoint(crt_mem_state *state)
 {
-    if (!state) return;
-    memset(state, 0, sizeof(*state));
+    if (!state || !tt_mem_writable(state, sizeof(*state))) return;
+    crt_mem_state tmp = {};
     pthread_mutex_lock(&dbg_heap_lock);
     dbg_prune_freed_locked();
-    state->pBlockHeader = (void *)(uintptr_t)__atomic_load_n(&dbg_next_request, __ATOMIC_RELAXED);
+    tmp.pBlockHeader = (void *)(uintptr_t)__atomic_load_n(&dbg_next_request, __ATOMIC_RELAXED);
     for (const auto &kv : dbg_blocks) {
         int b = dbg_block_bucket(kv.second.block_type);
-        state->lCounts[b]++;
-        state->lSizes[b] += kv.second.size;
+        tmp.lCounts[b]++;
+        tmp.lSizes[b] += kv.second.size;
     }
-    state->lHighWaterCount = dbg_high_water;
-    state->lTotalCount = dbg_total_bytes;
+    tmp.lHighWaterCount = dbg_high_water;
+    tmp.lTotalCount = dbg_total_bytes;
     pthread_mutex_unlock(&dbg_heap_lock);
+    /* Write guest output only after releasing dbg_heap_lock. */
+    *state = tmp;
 }
 
 static CDECL int tt__CrtMemDifference(crt_mem_state *diff, const crt_mem_state *old_state, const crt_mem_state *new_state)
 {
-    if (!diff || !old_state || !new_state) {
+    if (!diff || !old_state || !new_state ||
+        !tt_mem_writable(diff, sizeof(*diff)) ||
+        !tt_mem_readable(old_state, sizeof(*old_state)) ||
+        !tt_mem_readable(new_state, sizeof(*new_state))) {
         tt_crt_invalid_parameter();
         errno = EINVAL;
         return 0;
@@ -984,12 +1085,17 @@ static CDECL void tt__CrtMemDumpAllObjectsSince(const crt_mem_state *state)
     crt_dump_client_t dump_fn = __atomic_load_n(&dbg_dump_client, __ATOMIC_ACQUIRE);
     for (const auto &it : items) {
         char line[512];
-        if (it.rec.filename)
+        size_t flen = 0;
+        if (it.rec.filename && tt_safe_strnlen(it.rec.filename, 1, 260, &flen) && flen > 0) {
+            char fname[261];
+            memcpy(fname, it.rec.filename, flen);
+            fname[flen] = 0;
             snprintf(line, sizeof(line), "%s(%d) : {%ld} block at %p, %zu bytes long.\n",
-                     it.rec.filename, it.rec.line_number, (long)it.rec.request_num, it.ptr, it.rec.size);
-        else
+                     fname, it.rec.line_number, (long)it.rec.request_num, it.ptr, it.rec.size);
+        } else {
             snprintf(line, sizeof(line), "{%ld} block at %p, %zu bytes long.\n",
                      (long)it.rec.request_num, it.ptr, it.rec.size);
+        }
         dbg_report_emit(DBG_REPORT_WARN, line);
         if (dump_fn && dbg_block_bucket(it.rec.block_type) == DBG_CLIENT_BLOCK)
             dump_fn(it.ptr, it.rec.size);
@@ -1015,10 +1121,16 @@ static CDECL int tt__CrtDumpMemoryLeaks(void)
 
 static CDECL int tt__chvalidator_l(void *loc, int c, int mask)
 {
-    (void)loc;
-    if (c == -1) return 0;
-    if (c < -1 || c > 255) return 0;
-    return (ctype_ptr[(unsigned char)c] & (WORD)mask) ? 1 : 0;
+    if (c == -1 || c < -128 || c > 255) return 0;
+    const WORD *tab = ctype_ptr;
+    if (loc) {
+        crt_locinfo *li = crt_locinfo_of(loc);
+        if (li) {
+            const WORD *p = *(const WORD *const *)li;
+            if (p) tab = p;
+        }
+    }
+    return (int)(tab[(unsigned char)c] & (WORD)mask);
 }
 
 static CDECL int tt__chvalidator(int c, int mask)
@@ -1083,18 +1195,22 @@ static CDECL WCHAR *tt__cgetws(WCHAR *str)
     unsigned max_len = (unsigned)str[0];
     WCHAR *buf = str + 2;
     unsigned len = 0;
-    auto getwch = msvcrt_fn<int (CDECL *)(void)>("_getwch");
-    auto putwch = msvcrt_fn<int (CDECL *)(WCHAR)>("_putwch");
+    auto getwch = msvcrt_fn<unsigned short (CDECL *)(void)>("_getwch");
+    auto putwch = msvcrt_fn<unsigned short (CDECL *)(unsigned short)>("_putwch");
+    if (!getwch) { str[1] = 0; buf[0] = 0; return nullptr; }
     while (len + 1 < max_len) {
-        int c = getwch ? getwch() : -1;
-        if (c < 0) { if (!len) { str[1] = 0; buf[0] = 0; return nullptr; } break; }
+        unsigned short c = getwch();
+        if (c == 0xFFFFu /* WEOF */) {
+            if (!len) { str[1] = 0; buf[0] = 0; return nullptr; }
+            break;
+        }
         if (c == '\r' || c == '\n') { if (putwch) { putwch('\r'); putwch('\n'); } break; }
         if (c == '\b' || c == 0x7F) {
             if (len > 0) { len--; if (putwch) { putwch('\b'); putwch(' '); putwch('\b'); } }
             continue;
         }
         buf[len++] = (WCHAR)c;
-        if (putwch) putwch((WCHAR)c);
+        if (putwch) putwch(c);
     }
     buf[len] = 0;
     str[1] = (WCHAR)len;

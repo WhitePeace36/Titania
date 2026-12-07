@@ -869,8 +869,10 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
     /* group fallback: search every table of the group (kernel32 functions living in ntdll etc.). Without looking
      * whether a conditional builtin is installed: it is its own group, and `group` was asked with the check (bug: a
      * file system walk for GameInputRedist.dll, about 20 system calls, for every table scan while GameInput was not
-     * installed; under EOS Easy Anti-Cheat's tracing the game's start took so long that the anti-cheat gave up) */
-    if (group && !ord && !per_dll && !ntdll_block_k32)
+     * installed; under EOS Easy Anti-Cheat's tracing the game's start took so long that the anti-cheat gave up).
+     * Skip for the "msvcrt" group: CRT siblings (crtdll, msvcrtd, msvcr70, msvcr71, ucrtbase) inherit only from
+     * "msvcrt" (loop 2 above) and must never leak private exports across siblings. */
+    if (group && strcmp(group, "msvcrt") && !ord && !per_dll && !ntdll_block_k32)
         for (tt_export_table *t = export_tables; t; t = t->next) {
             const char *tg = builtin_group(t->dll, false);
             if (!tg || strcmp(tg, group)) continue;
