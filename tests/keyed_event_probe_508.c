@@ -306,8 +306,8 @@ static int run_trace_child(void)
     FARPROC nope = GetProcAddress(nt, "NonExistentProc508");
     if (nope != NULL) return 3;
 
-    /* Wine-name probe (must return NULL and be traced safely when TITANIA_TRACE_SYSCALLS=1) */
-    FARPROC wver = GetProcAddress(nt, "wine_get_version");
+    /* Internal Wine-name probe (must return NULL and be traced safely when TITANIA_TRACE_SYSCALLS=1) */
+    FARPROC wver = GetProcAddress(nt, "__wine_get_unix_env");
     if (wver != NULL) return 11;
 
     /* Invalid HMODULE + non-NUL-terminated string right at a page boundary before PAGE_NOACCESS:

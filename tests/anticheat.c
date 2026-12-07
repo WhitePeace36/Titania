@@ -182,9 +182,9 @@ static void cmd_eos_boot(int on, int own_dir)
     if (status != 42 << 8) printf("  the game process ended with wait status %#x\n", status);
 }
 
-/* wine_get_version (DECISIONS 19, 33): ntdll resolves it only in EOS Easy Anti-Cheat's bootstrapper and the processes
- * it starts (EAC_LAUNCHERDIR), with TITANIA_EAC on (the default); the string says "Titania", and
- * no export directory lists it (programs that scan the table for Wine names must not see it) */
+/* Public Wine APIs (wine_get_version, wine_get_build_id, wine_get_host_version) are exposed to all callers
+ * and listed in ntdll's export directory; internal __wine_* exports stay gated to EAC/Wine/Proton callers
+ * and omitted from export directories. */
 static int listed(HMODULE m, const char *name)
 {
     BYTE *b = (BYTE *)m;
@@ -199,24 +199,27 @@ static int listed(HMODULE m, const char *name)
 static void cmd_winever(int on)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll"), k32 = GetModuleHandleA("kernel32.dll");
-    SetLastError(0xdeadbeef);
     const char *(__cdecl *f)(void) = (const char *(__cdecl *)(void))GetProcAddress(nt, "wine_get_version");
-    if (on) CHECK(f && !strcmp(f(), "10.0 (Titania)"));
-    else CHECK(!f && GetLastError() == ERROR_PROC_NOT_FOUND);
-    /* wine_get_build_id goes with it, one version (`wine --version`'s form) (bug: absent next to wine_get_version);
-     * wine_get_host_version (the Linux host) never */
+    CHECK(f && !strcmp(f(), "10.0"));
     const char *(__cdecl *bid)(void) = (const char *(__cdecl *)(void))GetProcAddress(nt, "wine_get_build_id");
-    if (on) CHECK(bid && !strcmp(bid(), "wine-10.0 (Titania)"));
-    else CHECK(!bid);
-    CHECK(!GetProcAddress(nt, "wine_get_host_version"));
-    CHECK(listed(nt, "wine_get_build_id") == 0);
+    CHECK(bid && !strcmp(bid(), "wine-10.0"));
+    void (__cdecl *hv)(const char **, const char **) = (void (__cdecl *)(const char **, const char **))GetProcAddress(nt, "wine_get_host_version");
+    const char *sys = NULL, *rel = NULL;
+    CHECK(hv != NULL);
+    if (hv) { hv(&sys, &rel); CHECK(sys && !strcmp(sys, "Linux") && rel && rel[0]); }
+    CHECK(listed(nt, "wine_get_version") == 1 && listed(nt, "wine_get_build_id") == 1 && listed(nt, "wine_get_host_version") == 1 && listed(nt, "NtClose") == 1);
     SetLastError(0xdeadbeef);
     CHECK(!GetProcAddress(nt, "wine_get_nothing") && GetLastError() == ERROR_PROC_NOT_FOUND);
     SetLastError(0xdeadbeef);
     CHECK(!GetProcAddress(k32, "wine_get_version") && GetLastError() == ERROR_PROC_NOT_FOUND);   /* ntdll only */
     CHECK(!GetProcAddress(nt, "WINE_GET_VERSION"));                                               /* names are case-sensitive */
-    CHECK(listed(nt, "wine_get_version") == 0 && listed(nt, "NtClose") == 1);
     CHECK(listed(k32, "wine_get_version") == 0);
+    /* Internal __wine_* plumbing stays gated to EOS EAC processes and never listed in EAT */
+    SetLastError(0xdeadbeef);
+    FARPROC uenv = GetProcAddress(nt, "__wine_get_unix_env");
+    if (on) CHECK(uenv != NULL);
+    else CHECK(!uenv && GetLastError() == ERROR_PROC_NOT_FOUND);
+    CHECK(listed(nt, "__wine_get_unix_env") == 0 && listed(nt, "__wine_unix_call") == 0);
 }
 
 /* hooks: the runtime's test hooks (Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp) exist only

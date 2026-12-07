@@ -484,8 +484,10 @@ static void test_loader_parity(void)
     ldr_un_t  pLdrUn  = (ldr_un_t)(void *)GetProcAddress(nt, "LdrUnloadDll");
     CHECK(pRfer && pLdrGex && pLdrG && pLdrUn);
     SetLastError(0x13572468u);
-    CHECK(pRfer(nt, "wine_get_version") == NULL);
-    CHECK(pRfer(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name") == NULL);
+    CHECK(pRfer(nt, "__wine_get_unix_env") == NULL);
+    CHECK(pRfer(nt, "__wine_unix_call") == NULL);
+    CHECK(pRfer(nt, "wine_get_version") != NULL);
+    CHECK(pRfer(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name") != NULL);
     CHECK(pRfer(nt, "NtClose") != NULL);
     CHECK_EQ(GetLastError(), 0x13572468u);
     WCHAR wk32[] = L"kernel32.dll";

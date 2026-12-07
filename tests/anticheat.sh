@@ -93,16 +93,15 @@ os.execv(sys.argv[1], sys.argv[1:])' "$R" anticheat.exe eos-game 0 2>"$T/err"; e
     ck "bare TITANIA_SPAWN_FD on a titania-spawn memfd is taken as the page" 'printf "%s" "$out" | grep -q "rc=42" && ! grep -q "TITANIA_SPAWN_FD" "$T/err"'
 fi
 unset TITANIA_SYSCALL_DISPATCH
-# 1b. wine_get_version (DECISIONS 19, 33): only in EOS Easy Anti-Cheat's bootstrapper (section 9) and the processes it
-#     starts (EAC_LAUNCHERDIR), "10.0 (Titania)", never in an export directory; every other program: absent, whatever
-#     the switches say
+# 1b. Public Wine APIs (wine_get_version/build_id/host_version) always resolve & appear in ntdll EAT;
+#     internal __wine_* exports stay gated to EOS EAC processes and omitted from export directories
 for v in "" TITANIA_ANTICHEAT=1 TITANIA_EAC=1 TITANIA_EAC=0 "TITANIA_EAC=0 EAC_LAUNCHERDIR=/nowhere"; do
     out=$(run "$EMPTY" $v -- anticheat.exe winever 0)
-    ck "wine_get_version absent with \"$v\"" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    ck "public Wine APIs present, internal __wine_* hidden with \"$v\"" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 done
 for v in "" TITANIA_ANTICHEAT=1; do
     out=$(run "$EMPTY" $v EAC_LAUNCHERDIR=/nowhere -- anticheat.exe winever 1)
-    ck "wine_get_version in a process EOS Easy Anti-Cheat started (\"$v\"; ntdll only, not listed)" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
+    ck "public Wine APIs + internal __wine_* in an EOS EAC process (\"$v\")" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK"'
 done
 # 1c. the test hooks (Titania* exports, DECISIONS 35): without TITANIA_TEST_HOOKS=1 GetProcAddress does not find them and
 #     no export directory lists them; with it they resolve (GetProcAddress; still no directory lists them)

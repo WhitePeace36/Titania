@@ -1,25 +1,22 @@
 /*
- * ntdll/kernel32 functions that Proton's Wine exports beyond upstream Wine (and the Wine-specific
- * path helpers upstream also has), implemented for real on Titania:
- *   __wine_get_unix_env / __wine_set_unix_env   the Linux process environment (not the Windows one)
- *   wine_nt_to_unix_file_name                    NT path -> Linux path, with Wine's disposition rules
- *   wine_get_unix_file_name / wine_get_dos_file_name   kernel32's DOS <-> Linux path helpers
- *   __wine_dbg_ftrace                            markers into the kernel's ftrace buffer (Proton's
- *                                                frame tracing; WINE_FTRACE_FILE overrides the file)
+ * ntdll/kernel32 Wine APIs implemented for real on Titania:
+ *   Public Wine APIs (exported to all callers and listed in ntdll/kernel32 PE EATs):
+ *     ntdll:    wine_get_version, wine_get_build_id, wine_get_host_version,
+ *               wine_nt_to_unix_file_name, wine_unix_to_nt_file_name
+ *     kernel32: wine_get_unix_file_name, wine_get_dos_file_name
+ *   Internal Proton/Wine plumbing (gated to Wine/Proton/layers/EAC callers, omitted from EATs):
+ *     __wine_get_unix_env / __wine_set_unix_env   the Linux process environment (not the Windows one)
+ *     __wine_dbg_ftrace                            markers into the kernel's ftrace buffer (Proton's
+ *                                                  frame tracing; WINE_FTRACE_FILE overrides the file)
  * and Windows functions Proton's components import that Titania lacked:
  *   RtlUTF8ToUnicodeN / RtlUnicodeToUTF8N        with Windows' replacement and status rules
  *   NtQueryInformationToken, NtOpenProcess
- * wine_get_version is NOT a normal export: programs that test for Wine change behaviour on it. Only in EOS Easy
- * Anti-Cheat's bootstrapper and the processes it starts (TITANIA_EAC on, the default) does ntdll resolve it
- * (loader.cpp, anticheat.cpp tt_anticheat_eos_process), because Epic's EOS Easy Anti-Cheat bootstrapper/SDK take
- * their Linux/Proton runtime path only when it exists (maintainer decisions 19 and 33). The string says what it
- * is: "10.0 (Titania)"; wine_get_build_id ("wine-10.0 (Titania)") goes with it. Neither is ever
- * listed in export directories.
  */
 #include "titania.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <string.h>
 #include <unistd.h>
 #include <string>
@@ -183,10 +180,54 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     std::string out;
     NTSTATUS st = nt_to_unix(nt, disposition, out);
     if (st && st != ST_NO_SUCH_FILE) return st;
-    if (*size > out.size()) memcpy(name, out.c_str(), out.size() + 1);
+    if (name && *size > out.size()) memcpy(name, out.c_str(), out.size() + 1);
     else st = ST_BUFFER_TOO_SMALL;
     *size = (ULONG)out.size() + 1;
     return st;
+}
+static WINAPI NTSTATUS tt_wine_unix_to_nt_file_name(const char *name, WCHAR *buffer, DWORD *size)
+{
+    if (!name || !size) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(size, sizeof(DWORD), &pst)) return pst;
+    std::string p;
+    for (size_t i = 0; i < 32768; i++) {
+        uint8_t ch = 0;
+        if (!tt_peek_u8((const uint8_t *)name + i, &ch)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+        if (!ch) break;
+        p.push_back((char)ch);
+    }
+    if (p.empty()) return ST_INVALID_PARAMETER;
+    if (p[0] != '/') {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof cwd)) return ST_OBJECT_PATH_NOT_FOUND;
+        p = std::string(cwd) + "/" + p;
+    }
+    char *w = tt_unix_to_win(p.c_str());
+    if (!w) return ST_OBJECT_PATH_NOT_FOUND;
+    std::string nt = std::string("\\??\\") + w;
+    free(w);
+    ULONG bytes = 0;
+    utf8_to_utf16(nullptr, 0, &bytes, nt.c_str(), (ULONG)nt.size());
+    size_t len_wchars = bytes / 2;
+    size_t need = len_wchars + 1; /* in WCHARs including NUL terminator */
+    DWORD cap = 0;
+    memcpy(&cap, size, sizeof(cap));
+    if (buffer && cap > 0) {
+        size_t check_wchars = cap < need ? (size_t)cap : need;
+        if (!tt_probe_write_range(buffer, check_wchars * sizeof(WCHAR), &pst)) return pst;
+    }
+    if (!buffer || cap < need) {
+        DWORD out_need = (DWORD)need;
+        memcpy(size, &out_need, sizeof(out_need));
+        return ST_BUFFER_TOO_SMALL;
+    }
+    ULONG written = 0;
+    utf8_to_utf16(buffer, (ULONG)(len_wchars * 2), &written, nt.c_str(), (ULONG)nt.size());
+    buffer[written / 2] = 0;
+    DWORD out_need = (DWORD)(written / 2 + 1);
+    memcpy(size, &out_need, sizeof(out_need));
+    return ST_SUCCESS;
 }
 /* Proton's frame tracing: "str (begin_ctx=N)" / "(end_ctx=N)" into the ftrace marker; returns the context */
 static WINAPI unsigned int tt___wine_dbg_ftrace(char *str, unsigned int size, unsigned int ctx)
@@ -345,21 +386,34 @@ static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_
     return st;
 }
 
-/* Wine's version functions, one version everywhere: wine_get_version "10.0 (Titania)", wine_get_build_id the form
- * `wine --version` prints (packaging/steam/proton: "wine-10.0 (Titania)") (bug: only wine_get_version
- * resolved; a program that found it got NULL for the build id). Not wine_get_host_version: it names the Linux host,
- * and VKD3D-Proton looks it up (its behaviour stays as it was). */
-static CDECL const char *tt_wine_get_version(void) { return "10.0 (Titania)"; }
-static CDECL const char *tt_wine_get_build_id(void) { return "wine-10.0 (Titania)"; }
-/* the Wine version functions ntdll resolves in EOS Easy Anti-Cheat's processes only (loader_builtin.cpp) */
-void *tt_anticheat_wine_export(const char *name)
+/* Public Wine version exports in ntdll.dll (all callers, listed in ntdll EAT). */
+static CDECL const char *tt_wine_get_version(void) { return "10.0"; }
+static CDECL const char *tt_wine_get_build_id(void) { return "wine-10.0"; }
+static char host_release[sizeof(((struct utsname *)0)->release)] = "6.0.0";
+static pthread_once_t host_version_once = PTHREAD_ONCE_INIT;
+static void init_host_version(void)
 {
-    if (!strcmp(name, "wine_get_version")) return (void *)tt_wine_get_version;
-    if (!strcmp(name, "wine_get_build_id")) return (void *)tt_wine_get_build_id;
-    return nullptr;
+    struct utsname uts;
+    if (!uname(&uts) && uts.release[0])
+        snprintf(host_release, sizeof host_release, "%s", uts.release);
+}
+static CDECL void tt_wine_get_host_version(const char **sysname, const char **release)
+{
+    pthread_once(&host_version_once, init_host_version);
+    NTSTATUS pst = 0;
+    if (sysname && tt_probe_write_range(sysname, sizeof(*sysname), &pst)) {
+        const char *s = "Linux";
+        memcpy(sysname, &s, sizeof(s));
+    }
+    if (release && tt_probe_write_range(release, sizeof(*release), &pst)) {
+        const char *r = host_release;
+        memcpy(release, &r, sizeof(r));
+    }
 }
 TT_EXPORTS("ntdll", proton_ntdll,
-    TT_X(__wine_get_unix_env), TT_X(__wine_set_unix_env), TT_X(wine_nt_to_unix_file_name), TT_X(__wine_dbg_ftrace),
+    TT_X(wine_get_version), TT_X(wine_get_build_id), TT_X(wine_get_host_version),
+    TT_X(wine_nt_to_unix_file_name), TT_X(wine_unix_to_nt_file_name),
+    TT_X(__wine_get_unix_env), TT_X(__wine_set_unix_env), TT_X(__wine_dbg_ftrace),
     TT_X(RtlUTF8ToUnicodeN), TT_X(RtlUnicodeToUTF8N), TT_X(NtQueryInformationToken), TT_X(NtOpenProcess),
     { "ZwQueryInformationToken", (void *)tt_NtQueryInformationToken }, { "ZwOpenProcess", (void *)tt_NtOpenProcess })
 TT_EXPORTS("kernel32", proton_k32, TT_X(wine_get_unix_file_name), TT_X(wine_get_dos_file_name))

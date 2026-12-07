@@ -27,11 +27,18 @@ static const struct { const char *dll, *name; } names[] = {
 
 static int hidden(void)
 {
-    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+    /* Public Wine APIs resolve for all callers */
+    CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_dos_file_name") != NULL);
+    CHECK(GetProcAddress(GetModuleHandleA("kernel32.dll"), "wine_get_unix_file_name") != NULL);
+    const char *(__cdecl *ver)(void) = (const char *(__cdecl *)(void))GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version");
+    CHECK(ver && !strcmp(ver(), "10.0"));
+    /* Internal __wine_* exports stay hidden from non-Steam / non-Wine callers */
+    for (unsigned i = 2; i < sizeof names / sizeof names[0]; i++) {
         SetLastError(0xdeadbeef);
         CHECK(!GetProcAddress(GetModuleHandleA(names[i].dll), names[i].name) && GetLastError() == ERROR_PROC_NOT_FOUND);
     }
-    CHECK(!GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version"));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetProcAddress(GetModuleHandleA("ntdll.dll"), "__wine_get_unix_env") && GetLastError() == ERROR_PROC_NOT_FOUND);
     if (!fails) printf("WINE NAMES HIDDEN OK\n");
     return fails;
 }
@@ -43,8 +50,8 @@ static int allowed(void)
         if (!(p[i] = (void *)GetProcAddress(GetModuleHandleA(names[i].dll), names[i].name))) { printf("FAIL missing %s\n", names[i].name); return 1; }
     dos_fn get_dos = (dos_fn)p[0]; unix_fn get_unix = (unix_fn)p[1]; flags_fn flags = (flags_fn)p[2];
     strdup_fn dup = (strdup_fn)p[3]; output_fn out = (output_fn)p[4]; header_fn header = (header_fn)p[5];
-    /* never the version: that stays with the anti-cheat processes (DECISIONS 19/33) */
-    CHECK(!GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version"));
+    const char *(__cdecl *ver)(void) = (const char *(__cdecl *)(void))GetProcAddress(GetModuleHandleA("ntdll.dll"), "wine_get_version");
+    CHECK(ver && !strcmp(ver(), "10.0"));
 
     /* the path helpers the evaluator uses: Linux -> DOS and back, relative to the working directory, bad input */
     WCHAR *d = get_dos("/tmp");

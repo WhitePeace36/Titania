@@ -1291,7 +1291,7 @@ static DWORD WINAPI mod_race_reader(void *arg)
 {
     (void)arg;
     WCHAR wbuf[MAX_PATH];
-    ASTR wine_name = { 16, 17, (char *)"wine_get_version" };
+    ASTR wine_name = { 19, 20, (char *)"__wine_get_unix_env" };
     while (!InterlockedCompareExchange(&mod_race_stop, 0, 0)) {
         HMODULE h = (HMODULE)InterlockedCompareExchangePointer(&mod_race_cur, NULL, NULL);
         HMODULE out = NULL;
@@ -1614,8 +1614,8 @@ static void test_gpa_in_image(void)
     SetLastError(0);
     CHECK(!viaptr((HMODULE)(ULONG_PTR)0x10, "GetCurrentProcessId") && GetLastError() != 0);
     CHECK(!viaptr(k, NULL) && !viaptr(k, (LPCSTR)(ULONG_PTR)0xFFFF));
-    /* the caller GetProcAddress sees is still this program (it tail-jumps): a Wine name stays hidden from it */
-    CHECK(!viaptr(GetModuleHandleA("ntdll.dll"), "wine_get_version") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    /* the caller GetProcAddress sees is still this program (it tail-jumps): an internal Wine name stays hidden from it */
+    CHECK(!viaptr(GetModuleHandleA("ntdll.dll"), "__wine_get_unix_env") && GetLastError() == ERROR_PROC_NOT_FOUND);
     /* frameless Win64 prologue: >=14 plain position-independent bytes before the indirect tail jump (so a 14-byte
      * verbatim-copy hook such as EOS EAC's push/mov/ret detour chains cleanly without relocating a RIP-relative jump
      * or hitting int3), [rsp] is the return address at every instruction (leaf unwind rule), no .pdata */
@@ -1682,13 +1682,13 @@ static void test_wine_name_hooks(void)
     if (hook && layer) {
         gpa_fn hook_gpa = (gpa_fn)GetProcAddress(hook, "hook_gpa"), layer_gpa = (gpa_fn)GetProcAddress(layer, "hook_gpa");
         via_fn hook_via = (via_fn)GetProcAddress(hook, "via"), layer_via = (via_fn)GetProcAddress(layer, "via");
-        HMODULE k32 = GetModuleHandleA("kernel32.dll");
-        const char *nm = "wine_get_unix_file_name";
-        CHECK(layer_gpa(k32, nm) != NULL);                     /* the layer's own lookup */
-        CHECK(layer_via(hook_gpa, k32, nm) != NULL);           /* layer -> hook -> GetProcAddress */
+        HMODULE k32 = GetModuleHandleA("kernel32.dll"), nt = GetModuleHandleA("ntdll.dll");
+        const char *nm = "__wine_get_unix_env";
+        CHECK(layer_gpa(nt, nm) != NULL);                      /* the layer's own lookup */
+        CHECK(layer_via(hook_gpa, nt, nm) != NULL);            /* layer -> hook -> GetProcAddress */
         SetLastError(0xdeadbeef);
-        CHECK(!hook_gpa(k32, nm) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* program -> hook */
-        CHECK(!hook_via(hook_gpa, k32, nm));                   /* program -> hook -> hook */
+        CHECK(!hook_gpa(nt, nm) && GetLastError() == ERROR_PROC_NOT_FOUND);    /* program -> hook */
+        CHECK(!hook_via(hook_gpa, nt, nm));                    /* program -> hook -> hook */
         CHECK(hook_gpa(k32, "GetCurrentProcessId") == GetProcAddress(k32, "GetCurrentProcessId"));
     }
     if (layer) FreeLibrary(layer);
@@ -1793,15 +1793,13 @@ static void test_builtin_export_dir(void)
             CHECK(VirtualProtect(prev, 14, old, &tmp) && tmp == PAGE_EXECUTE_READWRITE);
             CHECK(export_target(prev) == (void *)GetProcAddress((HMODULE)kb, (char *)kb + kn[at - 1]));
         }
-        /* the helpers Proton's components look up by name are not names of Windows' DLLs: the directories do not
-         * list them (review 88 M1), and GetProcAddress resolves the wine_* / __wine_* ones only for Wine's and
-         * Proton's modules, the translation layers and anti-cheat processes (DECISIONS 46): this program gets NULL
-         * and ERROR_PROC_NOT_FOUND, as on Windows, also through LdrGetProcedureAddress (bug: they resolved for every
-         * program; Guild Wars 2 took the process for Wine and logged "OSVersion: Wine 0.0-unknown") */
-        static const struct { const char *dll, *name; } hidden[] = { { "ntdll.dll", "__wine_unix_call_dispatcher" }, { "ntdll.dll", "__wine_unix_call" },
-            { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" }, { "ntdll.dll", "__wine_get_unix_env" },
-            { "ntdll.dll", "wine_nt_to_unix_file_name" }, { "kernelbase.dll", "wine_get_unix_file_name" },
-            { "kernelbase.dll", "wglWineExportDmaBufWINE" } };   /* re-check 88: the wglWine names were still listed */
+        /* Internal __wine_* / wglWine* plumbing stays omitted from export directories and gated to allowed
+         * callers; cross-DLL wine_* leaks stay absent; public Wine APIs are in ntdll/kernel32 EATs and resolve. */
+        static const struct { const char *dll, *name; } hidden[] = {
+            { "ntdll.dll", "__wine_unix_call_dispatcher" }, { "ntdll.dll", "__wine_unix_call" },
+            { "ntdll.dll", "__wine_get_unix_env" }, { "kernel32.dll", "wine_get_version" },
+            { "kernelbase.dll", "wine_get_unix_file_name" }, { "kernelbase.dll", "wine_get_dos_file_name" },
+            { "kernelbase.dll", "wglWineExportDmaBufWINE" } };
         typedef struct { USHORT Length, MaximumLength; char *Buffer; } ansi_str;
         NTSTATUS (WINAPI *ldr_gpa)(HMODULE, const ansi_str *, ULONG, void **) =
             (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrGetProcedureAddress");
@@ -1814,6 +1812,20 @@ static void test_builtin_export_dir(void)
             ansi_str as = { (USHORT)strlen(hidden[i].name), (USHORT)strlen(hidden[i].name) + 1, (char *)hidden[i].name };
             void *out = (void *)1;
             CHECK(ldr_gpa && ldr_gpa(m, &as, 0, &out) == (NTSTATUS)0xC000007A /* STATUS_PROCEDURE_NOT_FOUND */ && !out);
+        }
+        static const struct { const char *dll, *name; } pub_wine[] = {
+            { "ntdll.dll", "wine_get_version" }, { "ntdll.dll", "wine_get_build_id" },
+            { "ntdll.dll", "wine_get_host_version" }, { "ntdll.dll", "wine_nt_to_unix_file_name" },
+            { "ntdll.dll", "wine_unix_to_nt_file_name" },
+            { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" } };
+        for (unsigned i = 0; i < sizeof pub_wine / sizeof pub_wine[0]; i++) {
+            HMODULE m = GetModuleHandleA(pub_wine[i].dll);
+            void *ew = export_by_walk(m, pub_wine[i].name, &d);
+            void *gp = (void *)GetProcAddress(m, pub_wine[i].name);
+            ansi_str as = { (USHORT)strlen(pub_wine[i].name), (USHORT)strlen(pub_wine[i].name) + 1, (char *)pub_wine[i].name };
+            void *lo = NULL;
+            CHECK(ew && !d && gp && export_target(ew) == gp);
+            CHECK(ldr_gpa && ldr_gpa(m, &as, 0, &lo) == 0 && lo == gp);
         }
         /* a name that only starts like one is no Wine name (a CRT function through ntdll: unaffected) */
         CHECK(GetProcAddress(GetModuleHandleA("ntdll.dll"), "wcslen") != NULL);

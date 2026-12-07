@@ -427,3 +427,4 @@ tests/unmap_pe_image_510.c ^unmap_pe_image_510\b
 tests/xproc_vm_mapped_name_511.c ^xproc_vm_mapped_name_511\b
 tests/ntdll_pe_cls30_512.c ^ntdll_pe_cls30_512\b
 tests/ntdll_wcp_timer2_513.c ^ntdll_wcp_timer2_513\b
+tests/wine_exports_514.c ^wine_exports_514\b

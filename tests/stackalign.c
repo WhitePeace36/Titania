@@ -339,7 +339,7 @@ static void run_mod(unsigned mod, const char *self, const char *tmpfile)
             void *frames[4] = { 0 };
             CHECK(CALL(mod, p_bt, 0, 4, P(frames), 0) > 0);
         }
-        if (p_gpa) CHECK(CALL(mod, p_gpa, P(nt), P("wine_get_version")) == 0);
+        if (p_gpa) CHECK(CALL(mod, p_gpa, P(nt), P("__wine_get_unix_env")) == 0);
         if (p_lj) {
             jmp_buf jb;
             int jv = setjmp(jb);

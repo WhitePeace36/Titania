@@ -546,9 +546,10 @@ tt_gpa_wine_entry:
     popq %rbp
     ret
 
-/* FARPROC WINAPI tt_gpa_entry64(HMODULE rcx, LPCSTR rdx): GetProcAddress (loader_api.cpp): a name that starts with
- * "wine_", "__wine_" or "wglWine" goes to tt_gpa_wine_entry with the caller's registers, the rest to tt_GetProcAddress.
- * Byte compares: the name may end at the end of a page. Needed because -mincoming-stack-boundary=3 prevents musttail. */
+/* FARPROC WINAPI tt_gpa_entry64(HMODULE rcx, LPCSTR rdx): GetProcAddress (loader_api.cpp): internal Wine names
+ * starting with "__wine_" or "wglWine" go to tt_gpa_wine_entry with the caller's registers; public Wine APIs and
+ * everything else go to tt_GetProcAddress. Byte compares: the name may end at the end of a page.
+ * Needed because -mincoming-stack-boundary=3 prevents musttail. */
     .globl tt_gpa_entry64
     .type tt_gpa_entry64, @function
 tt_gpa_entry64:
@@ -560,21 +561,22 @@ tt_gpa_entry64:
     jne 2f
     cmpb $'_', 1(%rax)
     jne 1f
-    addq $2, %rax
-2:  cmpb $'w', (%rax)
+    cmpb $'w', 2(%rax)
     jne 1f
-    cmpb $'g', 1(%rax)
-    je 3f
-    cmpb $'i', 1(%rax)
+    cmpb $'i', 3(%rax)
     jne 1f
-    cmpb $'n', 2(%rax)
+    cmpb $'n', 4(%rax)
     jne 1f
-    cmpb $'e', 3(%rax)
+    cmpb $'e', 5(%rax)
     jne 1f
-    cmpb $'_', 4(%rax)
+    cmpb $'_', 6(%rax)
     je tt_gpa_wine_entry
 1:  jmp tt_GetProcAddress
-3:  cmpb $'l', 2(%rax)                /* "wglWine": Proton's GL dmabuf channel (opengl32) */
+2:  cmpb $'w', (%rax)                  /* "wglWine": Proton's GL dmabuf channel (opengl32) */
+    jne 1b
+    cmpb $'g', 1(%rax)
+    jne 1b
+    cmpb $'l', 2(%rax)
     jne 1b
     cmpb $'W', 3(%rax)
     jne 1b
@@ -995,9 +997,9 @@ tt_gpa_wine_entry:
     popl %ebp
     ret $8
 
-/* FARPROC __stdcall tt_gpa_entry32(HMODULE, LPCSTR name): GetProcAddress (loader_api.cpp): a name that starts with
- * "wine_", "__wine_" or "wglWine" goes to tt_gpa_wine_entry with the caller's registers, the rest to tt_GetProcAddress. Byte
- * compares: the name may end at the end of a page. */
+/* FARPROC __stdcall tt_gpa_entry32(HMODULE, LPCSTR name): GetProcAddress (loader_api.cpp): internal Wine names
+ * starting with "__wine_" or "wglWine" go to tt_gpa_wine_entry with the caller's registers; public Wine APIs and
+ * everything else go to tt_GetProcAddress. Byte compares: the name may end at the end of a page. */
     .globl tt_gpa_entry32
     .type tt_gpa_entry32, @function
 tt_gpa_entry32:
@@ -1008,21 +1010,22 @@ tt_gpa_entry32:
     jne 2f
     cmpb $'_', 1(%eax)
     jne 1f
-    addl $2, %eax
-2:  cmpb $'w', (%eax)
+    cmpb $'w', 2(%eax)
     jne 1f
-    cmpb $'g', 1(%eax)
-    je 3f
-    cmpb $'i', 1(%eax)
+    cmpb $'i', 3(%eax)
     jne 1f
-    cmpb $'n', 2(%eax)
+    cmpb $'n', 4(%eax)
     jne 1f
-    cmpb $'e', 3(%eax)
+    cmpb $'e', 5(%eax)
     jne 1f
-    cmpb $'_', 4(%eax)
+    cmpb $'_', 6(%eax)
     je tt_gpa_wine_entry
 1:  jmp tt_GetProcAddress
-3:  cmpb $'l', 2(%eax)                /* "wglWine": Proton's GL dmabuf channel (opengl32) */
+2:  cmpb $'w', (%eax)                  /* "wglWine": Proton's GL dmabuf channel (opengl32) */
+    jne 1b
+    cmpb $'g', 1(%eax)
+    jne 1b
+    cmpb $'l', 2(%eax)
     jne 1b
     cmpb $'W', 3(%eax)
     jne 1b

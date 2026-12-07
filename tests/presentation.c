@@ -96,13 +96,26 @@ static void trim(char *s)
 }
 
 /* ---------------------------------------------------------------- leak */
-/* names a Windows DLL never exports and that say Wine or Titania: Wine's internals, Proton's GL dmabuf channel,
- * Titania's test hooks */
-static int foreign_name(const char *n)
+/* Public Wine APIs are intentionally exported by ntdll.dll and kernel32.dll; internal __wine_*,
+ * opengl32's wglWine*, Titania's test hooks, and any cross-DLL wine_* leaks must stay absent. */
+static int is_allowed_public_wine(const char *dll, const char *n)
 {
-    return !strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7) || !strncmp(n, "Titania", 7);
+    if (!_stricmp(dll, "ntdll.dll")) {
+        return !strcmp(n, "wine_get_version") || !strcmp(n, "wine_get_build_id") ||
+               !strcmp(n, "wine_get_host_version") || !strcmp(n, "wine_nt_to_unix_file_name") ||
+               !strcmp(n, "wine_unix_to_nt_file_name");
+    }
+    if (!_stricmp(dll, "kernel32.dll")) {
+        return !strcmp(n, "wine_get_unix_file_name") || !strcmp(n, "wine_get_dos_file_name");
+    }
+    return 0;
 }
-static int foreign_listed(HMODULE m, char *first, size_t n)
+static int foreign_name(const char *dll, const char *n)
+{
+    if (!strncmp(n, "wine_", 5)) return !is_allowed_public_wine(dll, n);
+    return !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7) || !strncmp(n, "Titania", 7);
+}
+static int foreign_listed(const char *dll, HMODULE m, char *first, size_t n)
 {
     BYTE *b = (BYTE *)m;
     IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(b + ((IMAGE_DOS_HEADER *)b)->e_lfanew);
@@ -112,7 +125,7 @@ static int foreign_listed(HMODULE m, char *first, size_t n)
     DWORD *names = (DWORD *)(b + e->AddressOfNames);
     int c = 0;
     for (DWORD i = 0; i < e->NumberOfNames; i++)
-        if (foreign_name((char *)b + names[i])) { if (!c++) snprintf(first, n, "%s", (char *)b + names[i]); }
+        if (foreign_name(dll, (char *)b + names[i])) { if (!c++) snprintf(first, n, "%s", (char *)b + names[i]); }
     return c;
 }
 /* a key under root whose name says Wine, Proton or Titania (depth 1 and 2) */
@@ -136,15 +149,24 @@ static void leak(void)
         HMODULE m = LoadLibraryA(dlls[i]);
         CHECK(m != NULL);
         if (!m) continue;
-        int c = foreign_listed(m, hit, sizeof hit);
+        int c = foreign_listed(dlls[i], m, hit, sizeof hit);
         if (c) printf("FAIL: %s lists %d foreign names (%s)\n", dlls[i], c, hit);
         CHECK(!c);
     }
+    static const struct { const char *dll, *fn; } public_wine[] = {
+        { "ntdll.dll", "wine_get_version" }, { "ntdll.dll", "wine_get_build_id" },
+        { "ntdll.dll", "wine_get_host_version" }, { "ntdll.dll", "wine_nt_to_unix_file_name" },
+        { "ntdll.dll", "wine_unix_to_nt_file_name" },
+        { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" } };
+    for (size_t i = 0; i < sizeof public_wine / sizeof public_wine[0]; i++) {
+        FARPROC f = GetProcAddress(GetModuleHandleA(public_wine[i].dll), public_wine[i].fn);
+        if (!f) printf("FAIL: %s!%s missing\n", public_wine[i].dll, public_wine[i].fn);
+        CHECK(f != NULL);
+    }
     static const struct { const char *dll, *fn; } names[] = {
-        { "ntdll.dll", "wine_get_version" }, { "ntdll.dll", "wine_get_build_id" }, { "ntdll.dll", "wine_get_host_version" },
         { "ntdll.dll", "wine_server_call" }, { "ntdll.dll", "__wine_unix_call" }, { "ntdll.dll", "__wine_get_unix_env" },
-        { "ntdll.dll", "__wine_set_unix_env" }, { "ntdll.dll", "wine_nt_to_unix_file_name" }, { "ntdll.dll", "__wine_dbg_output" },
-        { "kernel32.dll", "wine_get_unix_file_name" }, { "kernel32.dll", "wine_get_dos_file_name" },
+        { "ntdll.dll", "__wine_set_unix_env" }, { "ntdll.dll", "__wine_dbg_output" },
+        { "kernel32.dll", "wine_get_version" }, { "kernelbase.dll", "wine_get_unix_file_name" },
         { "opengl32.dll", "wglWineDmaBufExportSupportedWINE" }, { "opengl32.dll", "wglWineExportDmaBufWINE" },
         { "opengl32.dll", "wglWineCloseDmaBufWINE" }, { "opengl32.dll", "wglWineHwndDmaBufOpenProducerWINE" },
         { "opengl32.dll", "wglWineHwndDmaBufPublishWINE" },

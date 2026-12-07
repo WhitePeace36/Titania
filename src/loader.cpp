@@ -310,9 +310,23 @@ static bool addr_in_titania(const void *p)
 {
     return (const char *)p >= __executable_start && (const char *)p < _end;
 }
-/* the unix-library and path helpers Proton's components look up by name (__wine_unix_call, wine_get_unix_file_name,
- * ...): GetProcAddress resolves them, a directory of Windows' DLLs does not list them */
-static bool wine_internal_name(const char *n) { return !strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7); }
+/* Public Wine APIs are listed in ntdll/kernel32 export directories; internal Proton/Wine plumbing
+ * (__wine_*, opengl32's wglWine*, and any non-public wine_* helpers) stay omitted from export directories. */
+static bool is_public_wine_export(const char *n)
+{
+    return !strcmp(n, "wine_get_version") ||
+           !strcmp(n, "wine_get_build_id") ||
+           !strcmp(n, "wine_get_host_version") ||
+           !strcmp(n, "wine_nt_to_unix_file_name") ||
+           !strcmp(n, "wine_unix_to_nt_file_name") ||
+           !strcmp(n, "wine_get_unix_file_name") ||
+           !strcmp(n, "wine_get_dos_file_name");
+}
+static bool wine_internal_name(const char *n)
+{
+    if (!strncmp(n, "wine_", 5)) return !is_public_wine_export(n);
+    return !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7);
+}
 /* The directory is built in the SIGSEGV handler of the thread that first reads it (on the 64 KiB alternate stack):
  * no malloc, no STL, no locks (review 88 L1). Scratch memory comes from mmap. */
 struct dir_scratch { const tt_export **ex; size_t n, cap; };

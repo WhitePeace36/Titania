@@ -11,8 +11,9 @@ void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_t
 static bool test_hooks;
 __attribute__((constructor(101))) static void read_test_hooks(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); test_hooks = e && e[0] == '1'; }
 bool tt_loader::hidden_export(const char *n) { return !test_hooks && !strncmp(n, "Titania", 7); }
-/* Module-private lifecycle / COM / driver entry points: must NEVER resolve via cross-DLL group fallback
- * or bleed into another DLL's synthetic PE EAT (e.g. version.dll!DllRegisterServer -> softpub.dll). */
+/* Module-private lifecycle / COM / driver entry points and per-DLL Wine exports: must NEVER resolve via
+ * cross-DLL group fallback or bleed into another DLL's synthetic PE EAT (e.g. version.dll!DllRegisterServer ->
+ * softpub.dll, or ntdll!wine_get_version -> kernel32.dll, or kernel32!wine_get_unix_file_name -> kernelbase.dll). */
 bool tt_loader::is_per_dll_export(const char *n)
 {
     static const char *const names[] = {
@@ -20,6 +21,7 @@ bool tt_loader::is_per_dll_export(const char *n)
         "DllGetVersion", "DllInstall", "DllInitialize", "DriverProc", "ServiceMain", "CPlApplet",
     };
     if (!n) return false;
+    if (!strncmp(n, "wine_", 5) || !strncmp(n, "__wine_", 7) || !strncmp(n, "wglWine", 7)) return true;
     for (const char *x : names) if (!strcmp(n, x)) return true;
     return false;
 }
@@ -718,13 +720,6 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
             if (ntdll_has_zw_alias(nt)) fn = builtin_lookup_name(dll, nt);
         }
     }
-    /* wine_get_version (and _build_id) only in EOS Easy Anti-Cheat's bootstrapper and the processes it starts (proton_ntdll.cpp,
-     * anticheat.cpp tt_anticheat_eos_process; DECISIONS 19, 33) */
-    if (!fn && !strcmp(lname, "ntdll") && !strncmp(func, "wine_get_", 9)) {   /* _version, _build_id */
-        extern bool tt_anticheat_eos_process(void);
-        extern void *tt_anticheat_wine_export(const char *name);
-        if (tt_anticheat_eos_process()) fn = tt_anticheat_wine_export(func);
-    }
     /* kernelbase (Windows 8+) also exports shlwapi path/string, psapi, version, wmi ETW, and user32 Char* functions */
     if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#' && !is_per_dll_export(func)) {
         fn = builtin_lookup_name("shlwapi", func);
@@ -751,7 +746,7 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
     if (!fn && (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) && func[0] != '#' && !is_per_dll_export(func))
         fn = builtin_lookup_name("msvcirt", func);
     /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32 group) */
-    if (!fn && !strcmp(lname, "combase") && func[0] != '#') fn = builtin_lookup_name("kernel32", func);
+    if (!fn && !strcmp(lname, "combase") && func[0] != '#' && !is_per_dll_export(func)) fn = builtin_lookup_name("kernel32", func);
     /* the UCRT's "_o_" exports (api-ms-win-crt-private, ucrtbase) are the plain functions under another
      * name: _o_malloc is malloc (Steam's binaries import them) */
     if (!fn && !strncmp(func, "_o_", 3) && func[3] && (!strcmp(lname, "ucrtbase") || !strncmp(lname, "api-ms-win-crt-", 15)))
