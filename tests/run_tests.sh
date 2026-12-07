@@ -1795,6 +1795,7 @@ run "stub_burn_476 (74 burned stubs across 18 DLLs + olecli32 56/56, olesvr32 12
 run "setupapi_and_stubs_477 (setupapi.dll 617/617 Wine .spec EAT closure, SetupDi*/DriverStore*/CM_*/pSetup*, non-stub CheckSignatureInFile/SystemFunction035/Win31/NotifyBootConfigStatus/_CorImageUnloading, msacm32!acmMessage32)" "SETUPAPI_AND_STUBS_477 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania setupapi_and_stubs_477.exe
 run "netapi_final_sparse_eat_479 (netapi32 300/300, wkscli 23/23, netutils 22/22 isolated PE EATs + mscms!SpoolerCopyFileEvent)" "NETAPI_FINAL_SPARSE_EAT_479 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania netapi_final_sparse_eat_479.exe
 run "hardening_safe_cstrnlen_481 (tt_safe_cstrnlen/cwcsnlen NUL-termination guard-page SIGSEGV hardening across msvcrt_printf %.*ls, winsqlite3, rasapi32, eventlog, credman, crypt32_ext, mapi32, shdocvw, rpcrt4_ext, normaliz, wintrust, activeds, shcore, odbc32, winscard, nddeapi)" "HARDENING_SAFE_CSTRNLEN_481 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania hardening_safe_cstrnlen_481.exe
+run "p1_2_audio_dmusic_480 (DirectMusic 9 isolated DLLs, all 48 COM classes, DirectMusic8/Performance8/Segment8/Loader8/Synth8/SynthSink/Script/Wave)" "P1_2_AUDIO_DMUSIC_480 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_AUDIO=null TITANIA_STRICT=1 ../titania p1_2_audio_dmusic_480.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

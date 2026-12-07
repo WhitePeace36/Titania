@@ -379,3 +379,5 @@ src/cfgmgr32_ext.cpp    ^(setupapi_and_stubs_477|eat_sparse_p0_467|setupapi|expo
 src/msacm.cpp           ^(setupapi_and_stubs_477|msacm|audio)\b
 src/mscoree.cpp         ^(setupapi_and_stubs_477|redist_clr|redist dotnet)\b
 tests/hardening_safe_cstrnlen_481.c ^hardening_safe_cstrnlen_481\b
+src/dmusic.cpp          ^(p1_2_audio_dmusic_480|dsound|comrt|export_parity|builtin)\b
+tests/p1_2_audio_dmusic_480.c ^p1_2_audio_dmusic_480\b

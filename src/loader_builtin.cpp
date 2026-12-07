@@ -85,6 +85,10 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "winmm", "winmm" }, { "mmdevapi", "mmdevapi" }, { "audioses", "audioses" }, { "avrt", "avrt" }, { "ksuser", "ksuser" }, { "httpapi", "httpapi" }, { "msacm32", "msacm32" }, { "dsound", "dsound" }, { "quartz", "quartz" }, { "qedit", "qedit" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "hid" }, { "winusb", "winusb" }, { "xinput1_1", "xinput" },
     /* audio/video multimedia drivers (src/mm_drivers.cpp, src/vfw_codecs.cpp) */
     { "dmusic32", "dmusic32" }, { "midimap", "midimap" }, { "msacm32.drv", "msacm32.drv" },
+    /* DirectMusic & DirectSoundWave (src/dmusic.cpp) */
+    { "dmusic", "dmusic" }, { "dmime", "dmime" }, { "dmloader", "dmloader" },
+    { "dmsynth", "dmsynth" }, { "dmstyle", "dmstyle" }, { "dmband", "dmband" },
+    { "dmcompos", "dmcompos" }, { "dmscript", "dmscript" }, { "dswave", "dswave" },
     { "imaadp32.acm", "imaadp32.acm" }, { "msadp32.acm", "msadp32.acm" }, { "msg711.acm", "msg711.acm" },
     { "msgsm32.acm", "msgsm32.acm" }, { "l3codeca.acm", "l3codeca.acm" },
     { "mcicda", "mcicda" }, { "mciseq", "mciseq" }, { "mciwave", "mciwave" },
