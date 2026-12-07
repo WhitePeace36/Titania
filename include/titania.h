@@ -910,6 +910,14 @@ void tt_process_attach_module(tt_module *m);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
 void tt_tls_alloc_for_thread(tt_thread *t);
 void *tt_builtin_lookup(const char *dll, const char *func);
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern const uint8_t tt_builtin_thunk_head[14];
+const void *tt_builtin_thunk_target(const void *p);
+#ifdef __cplusplus
+}
+#endif
 /* A program's routine the runtime starts on a stack of its own (thread, fiber, thread pool, loader, exception
  * dispatch), entered as Proton 11 enters it: x86 with esp = esp_mod mod 16 at its first instruction (a plain call
  * from Titania's realigned code gives 12), x86-64 as any call. Windows promises 4 bytes only, but Linux code the

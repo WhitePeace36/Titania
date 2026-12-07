@@ -1489,7 +1489,7 @@ static void *export_target(void *p)
     if (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8) return p;   /* syscall stub */
     if (!memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;               /* kernel32!GetProcAddress body */
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
-    if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2", 6) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
+    if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x90\x90", 14) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
     return NULL;
 #else
     /* On i386 every base-DLL code export resolves to in-image code (14-byte Win32 hotpatch/hook-safe

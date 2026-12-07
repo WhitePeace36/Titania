@@ -730,20 +730,22 @@ extern "C" void *tt_instr_kuad;       /* src/instrcb.cpp */
 extern "C" void *tt_instr_ldr;        /* src/instrcb.cpp */
 extern "C" uint8_t *tt_instr_w32_stub_base;   /* src/instrcb.cpp */
 extern "C" char tt_KiUserApcDispatcher[], tt_LdrInitializeThunk[];
-/* 14-byte plain, register/flag/XMM/memory-preserving prologue shared by all x64 base-DLL export thunks and
- * ntdll's nt_body entry thunks: hookable by 5/6/12/13/14-byte detours without relocating RIP-relative operands,
- * followed by FF 25 disp32 (jmp [rip + disp]) into .data. Disk bytes match memory. */
-static const uint8_t nt_body_head[] = {
+/* 14-byte plain, universal, register/flag/XMM/memory-preserving prologue shared by all x64 base-DLL export thunks and
+ * ntdll's nt_body entry thunks: hookable by 3/6/9/12/13/14-byte detours without relocating RIP-relative operands or
+ * emitting 0F 1F multi-byte NOPs rejected by older hook length-disassemblers (Themida/WinLicense/NEAC), followed by
+ * FF 25 disp32 (jmp [rip + disp]) into .data. Disk bytes match memory. */
+extern "C" const uint8_t tt_builtin_thunk_head[14] = {
     0x48, 0x8B, 0xC9,                               /* mov rcx, rcx */
     0x48, 0x8B, 0xD2,                               /* mov rdx, rdx */
-    0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,       /* nop dword ptr [rax+0] */
-    0x90,                                           /* nop (14 bytes through here) */
+    0x48, 0x8B, 0xC0,                               /* mov rax, rax */
+    0x48, 0x8B, 0xDB,                               /* mov rbx, rbx */
+    0x90, 0x90,                                     /* nop; nop (14 bytes through here) */
 };
 #else
 /* 14-byte plain, 80386-universal, register/flag/stack-preserving prologue shared by all i386 base-DLL export
  * thunks and ntdll's nt_body entry thunks (starting with Win32 hotpatch mov edi, edi): hookable by 2/5/6/7/10/12/14-byte
  * detours without touching FF 25 abs32 (jmp dword ptr [abs32]) into .data, relocated cleanly via .reloc. */
-static const uint8_t nt_body_head[] = {
+extern "C" const uint8_t tt_builtin_thunk_head[14] = {
     0x8B, 0xFF,                                     /* mov edi, edi (Win32 hotpatch prologue) */
     0x8B, 0xC0,                                     /* mov eax, eax */
     0x8B, 0xC9,                                     /* mov ecx, ecx */
@@ -753,7 +755,7 @@ static const uint8_t nt_body_head[] = {
     0x90, 0x90,                                     /* nop; nop (14 bytes through here) */
 };
 #endif
-enum : uint32_t { NT_BODY_JMP = sizeof nt_body_head };
+enum : uint32_t { NT_BODY_JMP = sizeof tt_builtin_thunk_head };
 static_assert(NT_BODY_JMP == 14 && NT_BODY_JMP + 6 <= LAZY_THUNK, "lazy export thunk fits its slot");
 static int lazy_dir_count;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
@@ -1222,7 +1224,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
             uint8_t jmp[LAZY_THUNK];
             if (thunks) {
                 memset(jmp, 0xCC, sizeof jmp);
-                memcpy(jmp, nt_body_head, NT_BODY_JMP);
+                memcpy(jmp, tt_builtin_thunk_head, NT_BODY_JMP);
                 jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
             }
 #ifdef __x86_64__
@@ -1628,7 +1630,7 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 {
     memset(at, 0xCC, 0x1000);
     auto emit = [&](uint32_t off, uint32_t slot_off) {
-        memcpy(at + off, nt_body_head, NT_BODY_JMP);
+        memcpy(at + off, tt_builtin_thunk_head, NT_BODY_JMP);
         at[off + NT_BODY_JMP] = 0xFF; at[off + NT_BODY_JMP + 1] = 0x25;
         int32_t d = (int32_t)((int64_t)ptr_rva + (int64_t)slot_off - ((int64_t)code_rva + off + NT_BODY_JMP + 6));
         memcpy(at + off + NT_BODY_JMP + 2, &d, 4);
@@ -1649,7 +1651,7 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
 {
     memset(at, 0xCC, 0x1000);
     auto emit = [&](uint32_t off, uint32_t slot_off) {
-        memcpy(at + off, nt_body_head, NT_BODY_JMP);
+        memcpy(at + off, tt_builtin_thunk_head, NT_BODY_JMP);
         at[off + NT_BODY_JMP] = 0xFF; at[off + NT_BODY_JMP + 1] = 0x25;
         uint32_t abs_slot = image_base + ptr_rva + slot_off;
         memcpy(at + off + NT_BODY_JMP + 2, &abs_slot, 4);
@@ -1687,7 +1689,7 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
         if ((a - lo) % LAZY_THUNK != 0 || hi - a < NT_BODY_JMP + 6) return p;
         if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) lazy_dir_ensure(d, relay_enabled());
         const uint8_t *b = (const uint8_t *)p;
-        if (memcmp(b, nt_body_head, NT_BODY_JMP) != 0 || b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25)
+        if (memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP) != 0 || b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25)
             return p;
 #ifdef __x86_64__
         int32_t disp;
@@ -1709,7 +1711,7 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
     if (nb && a >= (uintptr_t)nb && a < (uintptr_t)nb + 0x1000u) {
         const uint8_t *b = (const uint8_t *)p;
         if ((a - (uintptr_t)nb) % 0x20u == 0 && (uintptr_t)nb + 0x1000u - a >= NT_BODY_JMP + 6 &&
-            !memcmp(b, nt_body_head, NT_BODY_JMP) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
+            !memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
 #ifdef __x86_64__
             int32_t disp;
             memcpy(&disp, b + NT_BODY_JMP + 2, 4);
@@ -2003,7 +2005,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         if (f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) j = f + K32_BODY_JMP;
         else
 #endif
-        if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, nt_body_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
+        if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
         if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
 #ifdef __x86_64__
         int32_t disp; memcpy(&disp, base + j + 2, 4);
@@ -2034,7 +2036,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         if (!f || (f >= dir_rva && f - dir_rva < dir_size)) continue;
         if (f < text_rva || f - text_rva >= text_size) continue;
         uint32_t j = f;
-        if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, nt_body_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
+        if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
         if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
 #ifdef __x86_64__
         int32_t disp; memcpy(&disp, base + j + 2, 4);

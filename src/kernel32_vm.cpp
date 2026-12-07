@@ -2402,7 +2402,6 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     }
     return sizeof *mbi;
 }
-extern "C" const void *tt_builtin_thunk_target(const void *);
 static bool vm_self_read(const void *src, void *dst, size_t n)
 {
     struct iovec l = { dst, n }, r = { const_cast<void *>(src), n };
@@ -2413,21 +2412,12 @@ static bool vm_self_read(const void *src, void *dst, size_t n)
  * and never triggers tt_vm_fault / consumes PAGE_GUARD). */
 static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_t mod_size)
 {
-#ifdef __x86_64__
-    static const uint8_t head[16] = {
-        0x48, 0x8B, 0xC9, 0x48, 0x8B, 0xD2,
-        0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x90,
-        0xFF, 0x25,
-    };
-#else
-    static const uint8_t head[16] = {
-        0x8B, 0xFF, 0x8B, 0xC0, 0x8B, 0xC9, 0x8B, 0xD2,
-        0x8B, 0xDB, 0x8B, 0xF6, 0x90, 0x90,
-        0xFF, 0x25,
-    };
-#endif
-    uint8_t b[20];
-    if (!vm_self_read(addr, b, sizeof b) || memcmp(b, head, sizeof head) != 0) return false;
+    static_assert(sizeof tt_builtin_thunk_head == 14, "builtin PE thunk head size");
+    uint8_t b[sizeof tt_builtin_thunk_head + 6];
+    if (!vm_self_read(addr, b, sizeof b) ||
+        memcmp(b, tt_builtin_thunk_head, sizeof tt_builtin_thunk_head) != 0 ||
+        b[14] != 0xFF || b[15] != 0x25)
+        return false;
 #ifdef __x86_64__
     int32_t disp = 0;
     memcpy(&disp, b + 16, 4);
