@@ -1548,7 +1548,9 @@ static WINAPI LONG tt_RetrievePKCS7FromCA(const WCHAR *pwszCALocation, const WCH
                                           const WCHAR *pwszCertType, void *pCertBlob)
 {
     (void)pwszCALocation; (void)pwszCAName; (void)pwszCertType;
-    if (!pCertBlob || !tt_mem_writable(pCertBlob, sizeof(DWORD) + sizeof(void *)))
+    struct CRYPTOAPI_BLOB_CUI_ { DWORD cbData; BYTE *pbData; };
+    static_assert(sizeof(CRYPTOAPI_BLOB_CUI_) == (TT_64 ? 16 : 8), "CRYPTOAPI_BLOB ABI size");
+    if (!pCertBlob || !tt_mem_writable(pCertBlob, sizeof(CRYPTOAPI_BLOB_CUI_)))
         return (LONG)0x80070057u;
     return (LONG)0x80004001u; /* E_NOTIMPL */
 }

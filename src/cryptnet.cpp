@@ -1141,15 +1141,17 @@ static WINAPI BOOL tt_I_CryptNetGetHostNameFromUrl(const WCHAR *pwszUrl, DWORD c
     size_t sep = u.find(u"://");
     size_t start = (sep == std::u16string::npos) ? 0 : sep + 3;
     if (start >= u.size()) return fail(ERROR_INVALID_PARAMETER);
-    /* Strip optional userinfo@ */
-    size_t slash = u.find(u'/', start);
-    size_t auth_end = (slash == std::u16string::npos) ? u.size() : slash;
+    /* Authority terminates at '/', '?', or '#' (H6) */
+    size_t delim = u.find_first_of(u"/?#", start);
+    size_t auth_end = (delim == std::u16string::npos) ? u.size() : delim;
     size_t at = u.find(u'@', start);
     if (at != std::u16string::npos && at < auth_end) start = at + 1;
     size_t host_end = auth_end;
     if (start < auth_end && u[start] == u'[') {
         size_t rb = u.find(u']', start + 1);
-        if (rb != std::u16string::npos && rb < auth_end) { start++; host_end = rb; }
+        if (rb == std::u16string::npos || rb >= auth_end) return fail(ERROR_INVALID_PARAMETER);
+        start++;
+        host_end = rb;
     } else {
         size_t colon = u.find(u':', start);
         if (colon != std::u16string::npos && colon < auth_end) host_end = colon;

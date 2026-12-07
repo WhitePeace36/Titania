@@ -3029,7 +3029,7 @@ public:
     ~SimplePropertyChange() { pv_clear(&val_); }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER_;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         if (riid == IID_IUnknown || riid == IID_IObjectWithPropertyKey_ps || riid == IID_IPropertyChange_ps) {
             *ppv = static_cast<IPropertyChange_ps *>(this);
             AddRef();
@@ -3059,7 +3059,8 @@ public:
             return E_INVALIDARG_;
         PV empty = {};
         write_pv(ppropvarOut, empty);
-        if (flags_ == 1 /* PKA_SET */) return pv_copy(ppropvarOut, &val_);
+        if (flags_ == 0 /* PKA_SET */) return pv_copy(ppropvarOut, &val_);
+        if (flags_ == 2 /* PKA_DELETE */) return S_OK;
         return pv_copy(ppropvarOut, propvarIn);
     }
 };
@@ -3071,7 +3072,7 @@ public:
     ~PropertyChangeArrayImpl() { for (auto *p : items_) if (p) p->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER_;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         if (riid == IID_IUnknown || riid == IID_IPropertyChangeArray_ps) {
             *ppv = static_cast<IPropertyChangeArray_ps *>(this);
             AddRef();
@@ -3094,7 +3095,7 @@ public:
     HRESULT WINAPI GetAt(UINT iIndex, const GUID *riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
         *ppv = nullptr;
-        if (!riid || iIndex >= items_.size()) return E_INVALIDARG_;
+        if (!riid || !tt_mem_readable(riid, sizeof(*riid)) || iIndex >= items_.size()) return E_INVALIDARG_;
         return items_[iIndex]->QueryInterface(*riid, ppv);
     }
     HRESULT WINAPI InsertAt(UINT iIndex, IPropertyChange_ps *ppropChange) override {
@@ -3150,8 +3151,27 @@ struct STRRET_ps {
         char   cStr[260];
     };
 };
+constexpr size_t STRRET_HDR_SIZE = offsetof(STRRET_ps, pOleStr) + sizeof(WCHAR *); /* 16 on x64, 8 on i386 */
+static_assert(STRRET_HDR_SIZE == (TT_64 ? 16 : 8), "STRRET header ABI size");
+static_assert(sizeof(STRRET_ps) == (TT_64 ? 272 : 264), "STRRET ABI size");
 
 } // namespace tt_propsys_ext
+
+static bool safe_read_bstr_len(const WCHAR *s, UINT &out_chars)
+{
+    out_chars = 0;
+    if (!s) return true;
+    uintptr_t addr = (uintptr_t)s;
+    if (addr < sizeof(DWORD)) return false;
+    const BYTE *hdr = (const BYTE *)(addr - sizeof(DWORD));
+    if (!tt_mem_readable(hdr, sizeof(DWORD))) return false;
+    DWORD cb = 0;
+    memcpy(&cb, hdr, sizeof(cb));
+    if ((cb & 1u) != 0 || cb > (64u * 1024u * 1024u)) return false;
+    if (cb > 0 && !tt_mem_readable(s, cb)) return false;
+    out_chars = cb / (DWORD)sizeof(WCHAR);
+    return true;
+}
 
 static WINAPI void tt_GetProxyDllInfo(void **aInfo, void **aId)
 {
@@ -3217,7 +3237,11 @@ static WINAPI HRESULT tt_InitPropVariantFromBooleanVector(const BOOL *prgf, ULON
     if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(PV))) return E_POINTER_;
     PV pv = {};
     write_pv(ppropvar, pv);
-    if (cElems > 0 && (!prgf || !tt_mem_readable(prgf, (size_t)cElems * sizeof(BOOL)))) return E_INVALIDARG_;
+    if (cElems > 0) {
+        size_t in_bytes = 0;
+        if (!prgf || !tt::checked_mul((size_t)cElems, sizeof(BOOL), &in_bytes) || !tt_mem_readable(prgf, in_bytes))
+            return E_INVALIDARG_;
+    }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)cElems, sizeof(SHORT), &bytes)) return E_OUTOFMEMORY_;
     SHORT *copy = (SHORT *)co_alloc(bytes);
@@ -3292,7 +3316,7 @@ static WINAPI HRESULT tt_InitPropVariantFromStrRet(void *pstrret_raw, const void
     if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(PV))) return E_POINTER_;
     PV empty = {};
     write_pv(ppropvar, empty);
-    if (!pstrret_raw || !tt_mem_readable(pstrret_raw, sizeof(UINT) + sizeof(void *))) return E_INVALIDARG_;
+    if (!pstrret_raw || !tt_mem_readable(pstrret_raw, tt_propsys_ext::STRRET_HDR_SIZE)) return E_INVALIDARG_;
     auto *sr = (tt_propsys_ext::STRRET_ps *)pstrret_raw;
     if (sr->uType == 0 /* STRRET_WSTR */) {
         if (!sr->pOleStr) return E_INVALIDARG_;
@@ -3360,17 +3384,24 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
             return S_OK;
         }
         if (base == VT_BSTR) {
-            WCHAR *const *arr = (WCHAR *const *)v.ca.pElems;
-            if (!tt_mem_readable(arr + iElem, sizeof(WCHAR *))) return E_INVALIDARG_;
-            const WCHAR *s = arr[iElem];
-            UINT blen = s ? bstr_len(s) : 0;
-            empty.vt = VT_BSTR; empty.pwszVal = bstr_alloc_len(s ? s : (const WCHAR *)u"", blen);
+            size_t ptr_off = 0;
+            if (!tt::checked_mul((size_t)iElem, sizeof(WCHAR *), &ptr_off)) return E_INVALIDARG_;
+            const BYTE *slot = (const BYTE *)v.ca.pElems + ptr_off;
+            if (!tt_mem_readable(slot, sizeof(WCHAR *))) return E_INVALIDARG_;
+            WCHAR *s = nullptr;
+            memcpy(&s, slot, sizeof(s));
+            UINT blen = 0;
+            if (!safe_read_bstr_len(s, blen)) return E_INVALIDARG_;
+            WCHAR *b = bstr_alloc_len(s ? s : (const WCHAR *)u"", blen);
+            if (!b) return E_OUTOFMEMORY_;
+            empty.vt = VT_BSTR; empty.pwszVal = b;
             write_pv(out, empty);
             return S_OK;
         }
         size_t esz = (base == VT_FILETIME_) ? 8 : scalar_elem_size(base);
-        if (!esz) return E_INVALIDARG_;
-        const BYTE *src = (const BYTE *)v.ca.pElems + (size_t)iElem * esz;
+        size_t elem_off = 0;
+        if (!esz || !tt::checked_mul((size_t)iElem, esz, &elem_off)) return E_INVALIDARG_;
+        const BYTE *src = (const BYTE *)v.ca.pElems + elem_off;
         if (!tt_mem_readable(src, esz)) return E_INVALIDARG_;
         empty.vt = base;
         memcpy(&empty.uhVal, src, esz);
@@ -3384,14 +3415,26 @@ static WINAPI HRESULT tt_InitPropVariantFromPropVariantVectorElem(const PROPVARI
     if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0) return E_INVALIDARG_;
     if ((int64_t)iElem > (int64_t)ub - (int64_t)lb) return E_INVALIDARG_;
     size_t esz = sa_get_elemsize(psa);
+    size_t elem_off = 0;
+    if (!esz || !tt::checked_mul((size_t)iElem, esz, &elem_off)) return E_INVALIDARG_;
     void *data = nullptr;
     if (sa_access(psa, &data) < 0) return E_INVALIDARG_;
     HRESULT hr = S_OK;
-    const BYTE *src = (const BYTE *)data + (size_t)iElem * esz;
+    const BYTE *src = (const BYTE *)data + elem_off;
     if (base == VT_BSTR) {
         WCHAR *s = *(WCHAR *const *)src;
-        empty.vt = VT_BSTR; empty.pwszVal = bstr_alloc_len(s ? s : (const WCHAR *)u"", s ? bstr_len(s) : 0);
-        write_pv(out, empty);
+        UINT blen = 0;
+        if (!safe_read_bstr_len(s, blen)) {
+            hr = E_INVALIDARG_;
+        } else {
+            WCHAR *b = bstr_alloc_len(s ? s : (const WCHAR *)u"", blen);
+            if (!b) {
+                hr = E_OUTOFMEMORY_;
+            } else {
+                empty.vt = VT_BSTR; empty.pwszVal = b;
+                write_pv(out, empty);
+            }
+        }
     } else if (base == VT_VARIANT) {
         hr = tt_VariantToPropVariant(src, out);
     } else if (esz > 0 && esz <= 8) {
@@ -3462,7 +3505,11 @@ static WINAPI HRESULT tt_InitVariantFromBooleanArray(const BOOL *prgf, ULONG cEl
     if (!pvar || !tt_mem_writable(pvar, sizeof(VAR))) return E_POINTER_;
     VAR v = {};
     memcpy(pvar, &v, sizeof v);
-    if (cElems > 0 && (!prgf || !tt_mem_readable(prgf, (size_t)cElems * sizeof(BOOL)))) return E_INVALIDARG_;
+    if (cElems > 0) {
+        size_t in_bytes = 0;
+        if (!prgf || !tt::checked_mul((size_t)cElems, sizeof(BOOL), &in_bytes) || !tt_mem_readable(prgf, in_bytes))
+            return E_INVALIDARG_;
+    }
     void *psa = sa_create_vector(VT_BOOL, 0, cElems);
     if (!psa) return E_OUTOFMEMORY_;
     if (cElems > 0) {
@@ -3492,7 +3539,11 @@ static WINAPI HRESULT tt_InitVariantFromFileTimeArray(const FILETIME_ps *prgf, U
     if (!pvar || !tt_mem_writable(pvar, sizeof(VAR))) return E_POINTER_;
     VAR v = {};
     memcpy(pvar, &v, sizeof v);
-    if (cElems > 0 && (!prgf || !tt_mem_readable(prgf, (size_t)cElems * sizeof(FILETIME_ps)))) return E_INVALIDARG_;
+    if (cElems > 0) {
+        size_t in_bytes = 0;
+        if (!prgf || !tt::checked_mul((size_t)cElems, sizeof(FILETIME_ps), &in_bytes) || !tt_mem_readable(prgf, in_bytes))
+            return E_INVALIDARG_;
+    }
     void *psa = sa_create_vector(VT_DATE, 0, cElems);
     if (!psa) return E_OUTOFMEMORY_;
     if (cElems > 0) {
@@ -3518,7 +3569,11 @@ static WINAPI HRESULT tt_InitVariantFromStringArray(const WCHAR *const *strs, UL
     if (!pvar || !tt_mem_writable(pvar, sizeof(VAR))) return E_POINTER_;
     VAR v = {};
     memcpy(pvar, &v, sizeof v);
-    if (cElems > 0 && (!strs || !tt_mem_readable(strs, (size_t)cElems * sizeof(WCHAR *)))) return E_INVALIDARG_;
+    if (cElems > 0) {
+        size_t in_bytes = 0;
+        if (!strs || !tt::checked_mul((size_t)cElems, sizeof(WCHAR *), &in_bytes) || !tt_mem_readable(strs, in_bytes))
+            return E_INVALIDARG_;
+    }
     void *psa = sa_create_vector(VT_BSTR, 0, cElems);
     if (!psa) return E_OUTOFMEMORY_;
     if (cElems > 0) {
@@ -3740,7 +3795,7 @@ static WINAPI double   tt_PropVariantToDoubleWithDefault(const PROPVARIANT *p, d
 
 static WINAPI HRESULT tt_PropVariantToStrRet(const PROPVARIANT *p, void *pstrret_raw)
 {
-    if (!pstrret_raw || !tt_mem_writable(pstrret_raw, sizeof(UINT) + sizeof(void *))) return E_POINTER_;
+    if (!pstrret_raw || !tt_mem_writable(pstrret_raw, tt_propsys_ext::STRRET_HDR_SIZE)) return E_POINTER_;
     WCHAR *s = nullptr;
     HRESULT hr = tt_PropVariantToStringAlloc(p, &s);
     if (hr < 0) return hr;
@@ -3919,7 +3974,7 @@ static WINAPI HRESULT tt_VariantToStringArrayAlloc(const void *pvar, WCHAR ***pr
 
 static WINAPI HRESULT tt_VariantToStrRet(const void *pvar, void *pstrret)
 {
-    if (!pstrret || !tt_mem_writable(pstrret, sizeof(UINT) + sizeof(void *))) return E_POINTER_;
+    if (!pstrret || !tt_mem_writable(pstrret, tt_propsys_ext::STRRET_HDR_SIZE)) return E_POINTER_;
     if (!pvar || !tt_mem_readable(pvar, sizeof(VAR))) return E_INVALIDARG_;
     PROPVARIANT pv = {};
     HRESULT hr = tt_VariantToPropVariant(pvar, &pv);
@@ -3986,7 +4041,10 @@ static WINAPI HRESULT tt_StgSerializePropVariant(const PROPVARIANT *ppropvar, vo
     switch (v.vt) {
     case VT_EMPTY: case VT_NULL:
         break;
-    case VT_I2: case VT_UI2: case VT_BOOL:
+    case VT_I2: case VT_UI2: case VT_BOOL: {
+        uint32_t tmp = 0; memcpy(&tmp, &v.uiVal, 2); push_u32(tmp);
+        break;
+    }
     case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: {
         uint32_t tmp = 0; memcpy(&tmp, &v.ulVal, 4); push_u32(tmp);
         break;
@@ -4050,6 +4108,11 @@ static WINAPI HRESULT tt_StgDeserializePropVariant(const void *pProp, ULONG cbMa
         write_pv(ppropvar, empty);
         return S_OK;
     case VT_I2: case VT_UI2: case VT_BOOL:
+        if (cbMax < 8) return E_INVALIDARG_;
+        empty.vt = (USHORT)vt;
+        memcpy(&empty.uiVal, b + 4, 2);
+        write_pv(ppropvar, empty);
+        return S_OK;
     case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR:
         if (cbMax < 8) return E_INVALIDARG_;
         empty.vt = (USHORT)vt;
@@ -4194,8 +4257,12 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
-    if (cStores && (!prgpunkStores || !tt_mem_readable(prgpunkStores, (size_t)cStores * sizeof(void *))))
-        return E_INVALIDARG_;
+    if (cStores) {
+        size_t in_bytes = 0;
+        if (!prgpunkStores || !tt::checked_mul((size_t)cStores, sizeof(void *), &in_bytes) ||
+            !tt_mem_readable(prgpunkStores, in_bytes))
+            return E_INVALIDARG_;
+    }
     MemoryPropertyStore *m = new MemoryPropertyStore();
     for (DWORD i = 0; i < cStores; i++) {
         if (!prgpunkStores[i]) continue;
@@ -4259,11 +4326,17 @@ static WINAPI HRESULT tt_PSCreatePropertyChangeArray(const PROPERTYKEY *rgpropke
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
-    if (cChanges > 0 && (!rgpropkey || !rgflags || !rgpropvar ||
-        !tt_mem_readable(rgpropkey, (size_t)cChanges * sizeof(PROPERTYKEY)) ||
-        !tt_mem_readable(rgflags, (size_t)cChanges * sizeof(DWORD)) ||
-        !tt_mem_readable(rgpropvar, (size_t)cChanges * sizeof(PV))))
-        return E_INVALIDARG_;
+    if (cChanges > 0) {
+        size_t kbytes = 0, fbytes = 0, vbytes = 0;
+        if (!rgpropkey || !rgflags || !rgpropvar ||
+            !tt::checked_mul((size_t)cChanges, sizeof(PROPERTYKEY), &kbytes) ||
+            !tt::checked_mul((size_t)cChanges, sizeof(DWORD), &fbytes) ||
+            !tt::checked_mul((size_t)cChanges, sizeof(PV), &vbytes) ||
+            !tt_mem_readable(rgpropkey, kbytes) ||
+            !tt_mem_readable(rgflags, fbytes) ||
+            !tt_mem_readable(rgpropvar, vbytes))
+            return E_INVALIDARG_;
+    }
     auto *arr = new tt_propsys_ext::PropertyChangeArrayImpl();
     for (UINT i = 0; i < cChanges; i++) {
         auto *c = new tt_propsys_ext::SimplePropertyChange(rgflags[i], read_pkey(&rgpropkey[i]), &rgpropvar[i]);

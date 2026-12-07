@@ -1050,7 +1050,7 @@ static WINAPI BOOL tt_WIMGetAttributes(HANDLE wim, WIM_INFO_ *info, DWORD cb_inf
 
 static WINAPI BOOL tt_WIMSetImageInformation(HANDLE wim, void *info, DWORD cb_info)
 {
-    if (!info || cb_info < 2 || cb_info > 16u * 1024u * 1024u || !tt_mem_readable(info, cb_info)) {
+    if (!info || cb_info < 2 || (cb_info & 1u) != 0 || cb_info > 16u * 1024u * 1024u || !tt_mem_readable(info, cb_info)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2722,6 +2722,17 @@ static WINAPI HRESULT tt_mstask_DllUnregisterServer(void) { return S_OK; }
 u16str mstask_ns_account;
 std::map<u16str, u16str> mstask_job_accounts;
 
+static u16str canonical_job_key(const u16str &in)
+{
+    u16str s = in;
+    for (char16_t &c : s) {
+        if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
+    }
+    if (s.size() > 4 && s.compare(s.size() - 4, 4, u".job") == 0)
+        s.resize(s.size() - 4);
+    return s;
+}
+
 static HRESULT copy_u16_to_guest_buf(const u16str &src, DWORD cc_buf, WCHAR *out_buf)
 {
     if (!out_buf || !cc_buf) return E_INVALIDARG;
@@ -2782,7 +2793,7 @@ static WINAPI HRESULT tt_SASetAccountInformation(const WCHAR *server, const WCHA
     if (account && !probe_wstr(account, acc)) return E_INVALIDARG;
     if (password && !probe_wstr(password, pwd)) return E_INVALIDARG;
     tt::ScopedLock l(mstask_lock);
-    mstask_job_accounts[job] = std::move(acc);
+    mstask_job_accounts[canonical_job_key(job)] = std::move(acc);
     return S_OK;
 }
 
@@ -2795,7 +2806,7 @@ static WINAPI HRESULT tt_SAGetAccountInformation(const WCHAR *server, const WCHA
     u16str acc;
     {
         tt::ScopedLock l(mstask_lock);
-        auto it = mstask_job_accounts.find(job);
+        auto it = mstask_job_accounts.find(canonical_job_key(job));
         if (it == mstask_job_accounts.end()) return (HRESULT)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
         acc = it->second;
     }
@@ -3879,7 +3890,7 @@ TT_EXPORTS("mstask", mstask,
     { "_SAGetAccountInformation@16",         (void *)tt_SAGetAccountInformation },
     { "_SASetAccountInformation@20",         (void *)tt_SASetAccountInformation },
     { "_SAGetNSAccountInformation@12",       (void *)tt_SAGetNSAccountInformation },
-    { "_SASetNSAccountInformation@12",       (void *)tt_SAGetNSAccountInformation },
+    { "_SASetNSAccountInformation@12",       (void *)tt_SASetNSAccountInformation },
     { "_NetrJobAdd@12",          (void *)tt_NetrJobAdd },
     { "_NetrJobDel@12",          (void *)tt_NetrJobDel },
     { "_NetrJobEnum@20",         (void *)tt_NetrJobEnum },

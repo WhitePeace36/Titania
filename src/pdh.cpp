@@ -2809,8 +2809,9 @@ static WINAPI PDH_STATUS tt_PdhFormatFromRawValue(DWORD counter_type, DWORD fmt,
     if (counter_type == PERF_COUNTER_RAWCOUNT_ || counter_type == PERF_COUNTER_LARGE_RAWCOUNT_) {
         v = (double)raw1->FirstValue;
     } else if (raw2) {
-        double dn = (double)(raw1->FirstValue - raw2->FirstValue);
-        double dd = (double)(raw1->SecondValue - raw2->SecondValue);
+        /* Cast to double BEFORE subtracting to avoid signed LONGLONG overflow UB (M6) */
+        double dn = (double)raw1->FirstValue - (double)raw2->FirstValue;
+        double dd = (double)raw1->SecondValue - (double)raw2->SecondValue;
         if (counter_type == PERF_100NSEC_TIMER_INV_) {
             v = (dd > 0.0) ? (1.0 - dn / dd) * 100.0 : 0.0;
             if (v < 0.0) v = 0.0;
@@ -2827,12 +2828,23 @@ static WINAPI PDH_STATUS tt_PdhFormatFromRawValue(DWORD counter_type, DWORD fmt,
         v = (double)raw1->FirstValue;
     }
     if (fmt & PDH_FMT_1000_) v *= 1000.0;
+    if (!isfinite(v)) v = 0.0;
 
     PDH_FMT_COUNTERVALUE_ res = {};
     res.CStatus = PDH_CSTATUS_VALID_DATA_;
-    if (fmt & PDH_FMT_DOUBLE_) res.doubleValue = v;
-    else if (fmt & PDH_FMT_LARGE_) res.largeValue = (LONGLONG)llround(v);
-    else res.longValue = (LONG)llround(v);
+    if (fmt & PDH_FMT_DOUBLE_) {
+        res.doubleValue = v;
+    } else if (fmt & PDH_FMT_LARGE_) {
+        constexpr double kMaxI64 = 9223372036854774784.0; /* largest double <= INT64_MAX */
+        constexpr double kMinI64 = -9223372036854775808.0;
+        if (v >= kMaxI64) res.largeValue = INT64_MAX;
+        else if (v <= kMinI64) res.largeValue = INT64_MIN;
+        else res.largeValue = (LONGLONG)llround(v);
+    } else {
+        if (v >= (double)INT32_MAX) res.longValue = INT32_MAX;
+        else if (v <= (double)INT32_MIN) res.longValue = INT32_MIN;
+        else res.longValue = (LONG)llround(v);
+    }
     *out = res;
     return PDH_CSTATUS_VALID_DATA_;
 }

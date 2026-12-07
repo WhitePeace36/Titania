@@ -5710,8 +5710,8 @@ static WINAPI DWORD tt_IkeextSetConfigParameters0(const void *configParams)
 
 static WINAPI DWORD tt_IkeextGetStatistics0(HANDLE engineHandle, void *ikeextStatistics)
 {
-    /* IKEEXT_STATISTICS0 is 216 bytes on both x86 and x64 */
-    constexpr size_t IKEEXT_STATS_SZ = 216;
+    /* IKEEXT_STATISTICS0 is 1116 bytes on both x64 and i386 (pinned against mingw fwpmu.h) */
+    constexpr size_t IKEEXT_STATS_SZ = 1116;
     if (!ikeextStatistics || !tt_mem_writable(ikeextStatistics, IKEEXT_STATS_SZ)) return FWP_E_INVALID_PARAMETER_;
     {
         FwpEngine &eng = engine();
@@ -5838,16 +5838,17 @@ static WINAPI DWORD tt_FwpsClassifyUser0(HANDLE engineHandle, UINT16 layerId, co
                                          void *classifyOut)
 {
     (void)layerId; (void)inMetaValues; (void)layerData; (void)classifyContext;
+    constexpr size_t FWPS_CLASSIFY_OUT0_SZ = 32; /* actionType(4)+pad(4)+outContext(8)+filterId(8)+rights(4)+flags(4) */
     if (!inValues || !tt_mem_readable(inValues, sizeof(UINT32)) ||
-        !classifyOut || !tt_mem_writable(classifyOut, sizeof(UINT32) * 4))
+        !classifyOut || !tt_mem_writable(classifyOut, FWPS_CLASSIFY_OUT0_SZ))
         return FWP_E_INVALID_PARAMETER_;
     FwpEngine &eng = engine();
     std::lock_guard<std::mutex> g(eng.lock);
     if (!eng.find_session_locked(engineHandle)) return FWP_E_INVALID_PARAMETER_;
     /* FWP_ACTION_PERMIT = 0x00001002 */
-    UINT32 *co = (UINT32 *)classifyOut;
-    memset(co, 0, sizeof(UINT32) * 4);
-    co[0] = 0x00001002u;
+    memset(classifyOut, 0, FWPS_CLASSIFY_OUT0_SZ);
+    UINT32 action = 0x00001002u;
+    memcpy(classifyOut, &action, sizeof(action));
     return 0;
 }
 
@@ -5910,7 +5911,7 @@ static WINAPI int tt_WSAQuerySocketSecurity(ULONG_PTR sock, const void *tmpl, UL
         tt_set_last_error(10014 /* WSAEFAULT */);
         return -1;
     }
-    constexpr ULONG MIN_INFO = 16; /* SOCKET_SECURITY_QUERY_INFO header */
+    constexpr ULONG MIN_INFO = 24; /* sizeof(SOCKET_SECURITY_QUERY_INFO) == 24 on both x64 and i386 */
     if (!info || *infoLen < MIN_INFO) {
         *infoLen = MIN_INFO;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);

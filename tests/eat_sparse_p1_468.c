@@ -184,10 +184,51 @@ static void test_ktmw32(void)
     CHECK(pPrepCmp(hEn, NULL) && pCommCmp(hEn, NULL), "PrepareComplete/CommitComplete");
     CHECK(pCommitTx(hTx), "CommitTransaction");
 
+    /* H1: duplicate UOW GUID rejected while live, reusable after close */
+    HANDLE hTxDup = pCreateTx(NULL, &txId, 0, 0, 0, 0, NULL);
+    CHECK(hTxDup == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ALREADY_EXISTS, "CreateTransaction dup GUID rejected");
+
+    /* H1: RenameTransactionManager + OpenTransactionManager */
+    typedef BOOL   (WINAPI *rentm_t)(LPWSTR, GUID *);
+    typedef HANDLE (WINAPI *opentm_t)(LPWSTR, DWORD, ULONG);
+    typedef BOOL   (WINAPI *gnrm_t)(HANDLE, void *, ULONG, DWORD, ULONG *);
+    typedef BOOL   (WINAPI *gnrma_t)(HANDLE, void *, ULONG, ULONG *, void *);
+    rentm_t  pRenTM   = (rentm_t)GetProcAddress(m, "RenameTransactionManager");
+    opentm_t pOpenTM  = (opentm_t)GetProcAddress(m, "OpenTransactionManager");
+    gnrm_t   pGetNot  = (gnrm_t)GetProcAddress(m, "GetNotificationResourceManager");
+    gnrma_t  pGetNotA = (gnrma_t)GetProcAddress(m, "GetNotificationResourceManagerAsync");
+    CHECK(pRenTM((LPWSTR)L"C:\\ktm_log_468.blf", &tmId), "RenameTransactionManager");
+    HANDLE hTMByName = pOpenTM((LPWSTR)L"C:\\ktm_log_468.blf", 0x001F003F, 0);
+    CHECK(hTMByName != INVALID_HANDLE_VALUE && hTMByName != NULL, "OpenTransactionManager after rename");
+    CloseHandle(hTMByName);
+
+    /* M5: TRANSACTION_NOTIFICATION exact size (32 x64 / 24 i386) + OVERLAPPED full probe */
+    ULONG nret = 0;
+    CHECK(!pGetNot(hRM, NULL, 0, 0, &nret) && GetLastError() == ERROR_INSUFFICIENT_BUFFER &&
+          nret == (sizeof(void *) == 8 ? 32u : 24u), "M5 TRANSACTION_NOTIFICATION ABI size");
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            BYTE notifBuf[32] = {0};
+            /* Place OVERLAPPED 4 bytes short of full sizeof(OVERLAPPED) before guard page */
+            void *shortOv = pages + 4096 - (sizeof(OVERLAPPED) - 4);
+            CHECK(!pGetNotA(hRM, notifBuf, sizeof(notifBuf), &nret, shortOv) &&
+                  GetLastError() == ERROR_INVALID_PARAMETER, "M5 OVERLAPPED guard-page probe");
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
     CloseHandle(hEn);
     CloseHandle(hTx);
     CloseHandle(hRM);
     CloseHandle(hTM);
+
+    /* After closing hTx, same txId can be created again cleanly */
+    HANDLE hTxReuse = pCreateTx(NULL, &txId, 0, 0, 0, 0, NULL);
+    CHECK(hTxReuse != INVALID_HANDLE_VALUE && hTxReuse != NULL, "H1 CreateTransaction GUID reuse after close");
+    if (hTxReuse != INVALID_HANDLE_VALUE && hTxReuse != NULL) CloseHandle(hTxReuse);
 }
 
 /* 2. wer.dll */
@@ -342,6 +383,7 @@ static void test_p2_inst(void)
             CHECK(pAttr(hw, info, sizeof(info)), "WIMGetAttributes");
             CHECK(!pAttr(hw, info, 100) && GetLastError() == ERROR_INVALID_PARAMETER, "WIMGetAttributes small buf");
             const WCHAR xml[] = L"<WIM><TEST>468</TEST></WIM>";
+            CHECK(!pSetInf(hw, (void *)xml, 3) && GetLastError() == ERROR_INVALID_PARAMETER, "L2 WIMSetImageInformation odd length rejected");
             CHECK(pSetInf(hw, (void *)xml, sizeof(xml)), "WIMSetImageInformation");
             void *outXml = NULL; DWORD outSz = 0;
             CHECK(pGetInf(hw, &outXml, &outSz) && outXml && outSz >= sizeof(xml), "WIMGetImageInformation roundtrip");
@@ -368,19 +410,26 @@ static void test_p2_inst(void)
         typedef HRESULT (WINAPI *getns_t)(PCWSTR, DWORD, PWSTR);
         typedef HRESULT (WINAPI *setacc_t)(PCWSTR, PCWSTR, PCWSTR, PCWSTR, DWORD);
         typedef HRESULT (WINAPI *getacc_t)(PCWSTR, PCWSTR, DWORD, PWSTR);
-        conv_t   pConv   = (conv_t)GetProcAddress(ms, "ConvertAtJobsToTasks");
-        setns_t  pSetNS  = (setns_t)GetProcAddress(ms, "SetNetScheduleAccountInformation");
-        getns_t  pGetNS  = (getns_t)GetProcAddress(ms, "GetNetScheduleAccountInformation");
-        setacc_t pSetAcc = (setacc_t)GetProcAddress(ms, "SASetAccountInformation");
-        getacc_t pGetAcc = (getacc_t)GetProcAddress(ms, "SAGetAccountInformation");
+        conv_t   pConv    = (conv_t)GetProcAddress(ms, "ConvertAtJobsToTasks");
+        setns_t  pSetNS   = (setns_t)GetProcAddress(ms, "SetNetScheduleAccountInformation");
+        getns_t  pGetNS   = (getns_t)GetProcAddress(ms, "GetNetScheduleAccountInformation");
+        setns_t  pSetNSAt = (setns_t)GetProcAddress(ms, "_SASetNSAccountInformation@12");
+        getns_t  pGetNSAt = (getns_t)GetProcAddress(ms, "_SAGetNSAccountInformation@12");
+        setacc_t pSetAcc  = (setacc_t)GetProcAddress(ms, "SASetAccountInformation");
+        getacc_t pGetAcc  = (getacc_t)GetProcAddress(ms, "SAGetAccountInformation");
 
         CHECK(SUCCEEDED(pConv()), "ConvertAtJobsToTasks");
         CHECK(SUCCEEDED(pSetNS(NULL, L"DOMAIN\\svc", L"secret")), "SetNetScheduleAccountInformation");
         WCHAR buf[64] = {0};
         CHECK(SUCCEEDED(pGetNS(NULL, 64, buf)) && wcscmp(buf, L"DOMAIN\\svc") == 0, "GetNetScheduleAccountInformation roundtrip");
         CHECK(FAILED(pGetNS(NULL, 3, buf)), "GetNetScheduleAccountInformation small buf");
-        CHECK(SUCCEEDED(pSetAcc(NULL, L"Job468", L"user468", L"pw", 0)), "SASetAccountInformation");
-        CHECK(SUCCEEDED(pGetAcc(NULL, L"Job468", 64, buf)) && wcscmp(buf, L"user468") == 0, "SAGetAccountInformation roundtrip");
+        /* C2: verify _SASetNSAccountInformation@12 routes to Set (not Get!) */
+        CHECK(SUCCEEDED(pSetNSAt(NULL, L"CORP\\ns468", L"readonly_pw")), "C2 _SASetNSAccountInformation@12");
+        memset(buf, 0, sizeof(buf));
+        CHECK(SUCCEEDED(pGetNSAt(NULL, 64, buf)) && wcscmp(buf, L"CORP\\ns468") == 0, "C2 _SAGetNSAccountInformation@12 roundtrip");
+        /* L2: case-insensitive + .job suffix canonicalization */
+        CHECK(SUCCEEDED(pSetAcc(NULL, L"Job468.JOB", L"user468", L"pw", 0)), "SASetAccountInformation");
+        CHECK(SUCCEEDED(pGetAcc(NULL, L"job468", 64, buf)) && wcscmp(buf, L"user468") == 0, "L2 SAGetAccountInformation canonical roundtrip");
     }
 }
 
@@ -547,8 +596,17 @@ static void test_fwpuclnt(void)
 
     HANDLE hEng = NULL;
     CHECK(pOpen(NULL, 10 /* RPC_C_AUTHN_WINNT */, NULL, NULL, &hEng) == 0 && hEng != NULL, "FwpmEngineOpen0");
-    BYTE ikeStats[216]; memset(ikeStats, 0xAA, sizeof(ikeStats));
-    CHECK(pIkeSt(hEng, ikeStats) == 0 && ikeStats[0] == 0, "IkeextGetStatistics0");
+    /* M4: IKEEXT_STATISTICS0 full 1116 bytes zeroed */
+    BYTE ikeStats[1116]; memset(ikeStats, 0xAA, sizeof(ikeStats));
+    CHECK(pIkeSt(hEng, ikeStats) == 0 && ikeStats[0] == 0 && ikeStats[1115] == 0, "M4 IkeextGetStatistics0 1116B");
+
+    /* M4: FWPS_CLASSIFY_OUT0 full 32 bytes zeroed */
+    typedef DWORD (WINAPI *cls_t)(HANDLE, UINT16, const void *, const void *, void *, const void *, void *);
+    cls_t pCls = (cls_t)GetProcAddress(m, "FwpsClassifyUser0");
+    DWORD fakeIn[4] = { 0 };
+    BYTE clsOut[32]; memset(clsOut, 0xAA, sizeof(clsOut));
+    CHECK(pCls(hEng, 0, fakeIn, NULL, NULL, NULL, clsOut) == 0 &&
+          *(UINT32 *)clsOut == 0x00001002u && clsOut[31] == 0, "M4 FwpsClassifyUser0 32B");
 
     HANDLE hEnum = NULL;
     CHECK(pCEnum(hEng, NULL, &hEnum) == 0 && hEnum != NULL, "IkeextSaCreateEnumHandle0");
@@ -557,10 +615,11 @@ static void test_fwpuclnt(void)
     CHECK(pDEnum(hEng, hEnum) == 0, "IkeextSaDestroyEnumHandle0");
     pClose(hEng);
 
+    /* M4: SOCKET_SECURITY_QUERY_INFO full 24 bytes */
     ULONG ilen = 0;
-    CHECK(pWsaQ(1, NULL, 0, NULL, &ilen, NULL, NULL) == -1 && ilen >= 16, "WSAQuerySocketSecurity size query");
-    BYTE qbuf[32] = {0}; ilen = sizeof(qbuf);
-    CHECK(pWsaQ(1, NULL, 0, qbuf, &ilen, NULL, NULL) == 0 && ilen == 16, "WSAQuerySocketSecurity read");
+    CHECK(pWsaQ(1, NULL, 0, NULL, &ilen, NULL, NULL) == -1 && ilen == 24, "M4 WSAQuerySocketSecurity size query 24B");
+    BYTE qbuf[32]; memset(qbuf, 0xAA, sizeof(qbuf)); ilen = sizeof(qbuf);
+    CHECK(pWsaQ(1, NULL, 0, qbuf, &ilen, NULL, NULL) == 0 && ilen == 24 && qbuf[0] == 0 && qbuf[23] == 0, "M4 WSAQuerySocketSecurity read 24B");
     CHECK(pWsaRev() == 0, "WSARevertImpersonation");
 }
 
@@ -625,6 +684,18 @@ static void test_pdh(void)
     CHECK(pCloseLog(hlog, 0) == 0, "PdhCloseLog");
 
     CHECK(pVbGood(0) == TRUE && pVbGood((LONG)0xC0000BBC) == FALSE, "PdhVbIsGoodStatus");
+
+    /* M6: PdhFormatFromRawValue overflow/clamping safety */
+    typedef struct { DWORD CStatus; DWORD Low; DWORD High; LONGLONG First; LONGLONG Second; DWORD Multi; } RAW_T;
+    typedef struct { DWORD CStatus; union { LONG l; double d; LONGLONG ll; }; } FMT_T;
+    typedef LONG (WINAPI *fmtraw_t)(DWORD, DWORD, LONGLONG *, RAW_T *, RAW_T *, FMT_T *);
+    fmtraw_t pFmtRaw = (fmtraw_t)GetProcAddress(m, "PdhFormatFromRawValue");
+    RAW_T r1 = { 0, 0, 0, (LONGLONG)0x7FFFFFFFFFFFFFFFLL, 100, 1 };
+    RAW_T r2 = { 0, 0, 0, (LONGLONG)(-0x7FFFFFFFFFFFFFFFLL - 1LL), 1, 1 };
+    FMT_T fv = { 0 };
+    CHECK(pFmtRaw(0x10410400, 0x0100 /* PDH_FMT_LONG */, NULL, &r1, &r2, &fv) == 0 && fv.l == INT32_MAX, "M6 PdhFormatFromRawValue clamp LONG");
+    CHECK(pFmtRaw(0x10410400, 0x0400 /* PDH_FMT_LARGE */, NULL, &r1, &r2, &fv) == 0 && fv.ll == INT64_MAX, "M6 PdhFormatFromRawValue clamp LARGE");
+
     CHECK(pCloseQ(hq) == 0, "PdhCloseQuery");
 }
 
@@ -758,6 +829,120 @@ static void test_propsys(void)
 
     GUID g = { 1, 2, 3, {4} };
     CHECK(pLookup(L"C:\\test.xyz", &g) == (HRESULT)0x80040154 && g.Data1 == 0, "PSLookupPropertyHandlerCLSID");
+
+    /* H2: overflow count in InitPropVariantFromBooleanVector / InitVariantFromBooleanArray */
+    typedef HRESULT (WINAPI *init_bv_t)(const BOOL *, ULONG, PV_T *);
+    typedef HRESULT (WINAPI *init_ba_t)(const BOOL *, ULONG, VAR_T *);
+    init_bv_t pInitBV = (init_bv_t)GetProcAddress(m, "InitPropVariantFromBooleanVector");
+    init_ba_t pInitBA = (init_ba_t)GetProcAddress(m, "InitVariantFromBooleanArray");
+    BOOL dummyBool = TRUE;
+    PV_T ovPv; memset(&ovPv, 0, sizeof(ovPv));
+    VAR_T ovVar; memset(&ovVar, 0, sizeof(ovVar));
+    CHECK(FAILED(pInitBV(&dummyBool, 0x40000001u, &ovPv)), "H2 InitPropVariantFromBooleanVector overflow count");
+    CHECK(FAILED(pInitBA(&dummyBool, 0x40000001u, &ovVar)), "H2 InitVariantFromBooleanArray overflow count");
+
+    /* H3: STRRET_ps full header probe (16B on x64, 8B on i386) + roundtrip */
+    typedef HRESULT (WINAPI *pv_to_sr_t)(const PV_T *, void *);
+    typedef HRESULT (WINAPI *sr_to_pv_t)(void *, const void *, PV_T *);
+    pv_to_sr_t pPvToSr = (pv_to_sr_t)GetProcAddress(m, "PropVariantToStrRet");
+    sr_to_pv_t pSrToPv = (sr_to_pv_t)GetProcAddress(m, "InitPropVariantFromStrRet");
+    {
+        PV_T strPv; memset(&strPv, 0, sizeof(strPv));
+        strPv.vt = 31 /* VT_LPWSTR */; strPv.ptrVal = (void *)L"StrRet468";
+        struct { UINT uType; union { WCHAR *pOleStr; char cStr[260]; }; } sr;
+        memset(&sr, 0, sizeof(sr));
+        CHECK(SUCCEEDED(pPvToSr(&strPv, &sr)) && sr.uType == 0 && sr.pOleStr && wcscmp(sr.pOleStr, L"StrRet468") == 0, "H3 PropVariantToStrRet");
+        PV_T rtPv; memset(&rtPv, 0, sizeof(rtPv));
+        CHECK(SUCCEEDED(pSrToPv(&sr, NULL, &rtPv)) && rtPv.vt == 31 && wcscmp((const WCHAR *)rtPv.ptrVal, L"StrRet468") == 0, "H3 InitPropVariantFromStrRet");
+        if (sr.pOleStr && pCoFree) pCoFree(sr.pOleStr);
+        pClearPV(&rtPv, 1);
+
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            size_t hdr_sz = (sizeof(void *) == 8) ? 16u : 8u;
+            void *shortSr = pages + 4096 - (hdr_sz - 4);
+            CHECK(FAILED(pPvToSr(&strPv, shortSr)), "H3 PropVariantToStrRet guard-page probe");
+            CHECK(FAILED(pSrToPv(shortSr, NULL, &rtPv)), "H3 InitPropVariantFromStrRet guard-page probe");
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
+
+    /* H5: VT_VECTOR | VT_BSTR element extraction rejects unprobed bad BSTR */
+    typedef HRESULT (WINAPI *vecelem_t)(const PV_T *, ULONG, PV_T *);
+    vecelem_t pVecElem = (vecelem_t)GetProcAddress(m, "InitPropVariantFromPropVariantVectorElem");
+    {
+        void *badBstr = (void *)(uintptr_t)0x100;
+        PV_T bvec; memset(&bvec, 0, sizeof(bvec));
+        bvec.vt = 0x1000 | 8; /* VT_VECTOR | VT_BSTR */
+        bvec.ca.cElems = 1;
+        bvec.ca.pElems = &badBstr;
+        PV_T outB; memset(&outB, 0, sizeof(outB));
+        CHECK(pVecElem(&bvec, 0, &outB) == E_INVALIDARG, "H5 bad BSTR prefix safely rejected");
+    }
+
+    /* M2: 2-byte VT_I2 StgSerialize/DeserializePropVariant does not leak upper padding bytes */
+    {
+        PV_T i2Pv; memset(&i2Pv, 0xCC, sizeof(i2Pv));
+        i2Pv.vt = 2 /* VT_I2 */;
+        *(SHORT *)&i2Pv.lVal = -123;
+        void *b2 = NULL; ULONG b2sz = 0;
+        CHECK(SUCCEEDED(pSer(&i2Pv, &b2, &b2sz)) && b2 && b2sz == 8, "M2 StgSerializePropVariant VT_I2");
+        if (b2) {
+            CHECK(((const BYTE *)b2)[6] == 0 && ((const BYTE *)b2)[7] == 0, "M2 VT_I2 upper padding zeroed");
+            PV_T i2Out; memset(&i2Out, 0, sizeof(i2Out));
+            CHECK(SUCCEEDED(pDeser(b2, b2sz, &i2Out)) && i2Out.vt == 2 && *(SHORT *)&i2Out.lVal == -123, "M2 StgDeserializePropVariant VT_I2");
+            if (pCoFree) pCoFree(b2);
+        }
+    }
+
+    /* M1 & M3: SimplePropertyChange PKA_SET == 0, PKA_DELETE == 2, and QI/GetAt probes */
+    {
+        typedef struct { GUID fmtid; DWORD pid; } PKEY_T;
+        typedef HRESULT (WINAPI *mkchg_t)(DWORD, const PKEY_T *, const PV_T *, const GUID *, void **);
+        typedef HRESULT (WINAPI *mkarr_t)(const PKEY_T *, const DWORD *, const PV_T *, UINT, const GUID *, void **);
+        mkchg_t pMkChg = (mkchg_t)GetProcAddress(m, "PSCreateSimplePropertyChange");
+        mkarr_t pMkArr = (mkarr_t)GetProcAddress(m, "PSCreatePropertyChangeArray");
+        static const GUID IID_IPC  = { 0xF917BC8A, 0x1BBA, 0x4478, {0xA2,0x45,0x1B,0xDE,0x03,0xEB,0x94,0x31} };
+        static const GUID IID_IPCA = { 0x380F5CAD, 0x1B5E, 0x42F2, {0x80,0x5D,0x63,0x7F,0xD3,0x92,0xD3,0x1E} };
+        PKEY_T pk = { { 1, 2, 3, {4,5,6,7,8,9,10,11} }, 42 };
+        PV_T inPv, setPv, outPv;
+        memset(&inPv, 0, sizeof(inPv)); inPv.vt = 3 /* VT_I4 */; inPv.lVal = 111;
+        memset(&setPv, 0, sizeof(setPv)); setPv.vt = 3 /* VT_I4 */; setPv.lVal = 777;
+        memset(&outPv, 0, sizeof(outPv));
+        void *pChg = NULL;
+        CHECK(SUCCEEDED(pMkChg(0 /* PKA_SET */, &pk, &setPv, &IID_IPC, &pChg)) && pChg != NULL, "M1 PSCreateSimplePropertyChange PKA_SET");
+        if (pChg) {
+            typedef HRESULT (WINAPI *qi_t)(void *, const GUID *, void **);
+            typedef ULONG   (WINAPI *rel_t)(void *);
+            typedef HRESULT (WINAPI *apply_t)(void *, const PV_T *, PV_T *);
+            void **vtbl = *(void ***)pChg;
+            CHECK(SUCCEEDED(((apply_t)vtbl[5])(pChg, &inPv, &outPv)) && outPv.vt == 3 && outPv.lVal == 777, "M1 PKA_SET applies new value");
+            CHECK(((qi_t)vtbl[0])(pChg, &IID_IPC, (void **)(uintptr_t)0x10) == E_POINTER, "M3 SimplePropertyChange QI bad ppv");
+            ((rel_t)vtbl[2])(pChg);
+        }
+        void *pDel = NULL;
+        CHECK(SUCCEEDED(pMkChg(2 /* PKA_DELETE */, &pk, &setPv, &IID_IPC, &pDel)) && pDel != NULL, "M1 PSCreateSimplePropertyChange PKA_DELETE");
+        if (pDel) {
+            typedef ULONG   (WINAPI *rel_t)(void *);
+            typedef HRESULT (WINAPI *apply_t)(void *, const PV_T *, PV_T *);
+            void **vtbl = *(void ***)pDel;
+            CHECK(SUCCEEDED(((apply_t)vtbl[5])(pDel, &inPv, &outPv)) && outPv.vt == 0, "M1 PKA_DELETE clears to VT_EMPTY");
+            ((rel_t)vtbl[2])(pDel);
+        }
+        void *pArr = NULL;
+        DWORD fl = 0;
+        CHECK(SUCCEEDED(pMkArr(&pk, &fl, &setPv, 1, &IID_IPCA, &pArr)) && pArr != NULL, "PSCreatePropertyChangeArray");
+        if (pArr) {
+            typedef ULONG   (WINAPI *rel_t)(void *);
+            typedef HRESULT (WINAPI *getat_t)(void *, UINT, const GUID *, void **);
+            void **vtbl = *(void ***)pArr;
+            void *tmp = NULL;
+            CHECK(((getat_t)vtbl[4])(pArr, 0, (const GUID *)(uintptr_t)0x10, &tmp) == E_INVALIDARG, "M3 PropertyChangeArray GetAt bad riid");
+            ((rel_t)vtbl[2])(pArr);
+        }
+    }
 }
 
 /* 9 & 10. msisip, newdev, cryptdlg, cryptnet, cryptui */
@@ -790,12 +975,31 @@ static void test_misc_and_crypt(void)
     HMODULE cdlg = check_dll_exports("cryptdlg.dll", 19, cdlg_must);
     if (cdlg) {
         typedef BOOL (WINAPI *fmt_t)(DWORD, DWORD, DWORD, void *, const char *, const BYTE *, DWORD, void *, DWORD *);
+        typedef BOOL (WINAPI *dec_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
+        typedef LONG (WINAPI *mod_t)(int, void *, const char *, HWND, void *);
         fmt_t pFmt = (fmt_t)GetProcAddress(cdlg, "FormatPKIXEmailProtection");
+        dec_t pDecAttr = (dec_t)GetProcAddress(cdlg, "DecodeAttrSequence");
+        dec_t pDecRec  = (dec_t)GetProcAddress(cdlg, "DecodeRecipientID");
+        mod_t pMod     = (mod_t)GetProcAddress(cdlg, "CertModifyCertificatesToTrust");
         const BYTE der[2] = { 0x30, 0x00 };
         DWORD cb = 0;
         CHECK(pFmt(1, 0, 0, NULL, NULL, der, sizeof(der), NULL, &cb) && cb > 2, "FormatPKIXEmailProtection size query");
         WCHAR buf[64] = {0}; cb = sizeof(buf);
         CHECK(pFmt(1, 0, 0, NULL, NULL, der, sizeof(der), buf, &cb) && wcscmp(buf, L"Secure Email") == 0, "FormatPKIXEmailProtection read");
+        /* H4: CRYPT_ATTRIBUTES (16/8B) and CERT_ID (40/20B) exact sizes & full zeroing */
+        DWORD expectedAttr = (sizeof(void *) == 8) ? 16u : 8u;
+        DWORD expectedCertId = (sizeof(void *) == 8) ? 40u : 20u;
+        cb = 0;
+        CHECK(pDecAttr(1, NULL, der, sizeof(der), 0, NULL, &cb) && cb == expectedAttr, "H4 DecodeAttrSequence size");
+        BYTE abuf[32]; memset(abuf, 0xCC, sizeof(abuf)); cb = sizeof(abuf);
+        CHECK(pDecAttr(1, NULL, der, sizeof(der), 0, abuf, &cb) && cb == expectedAttr && abuf[expectedAttr - 1] == 0, "H4 DecodeAttrSequence full zero");
+        cb = 0;
+        CHECK(pDecRec(1, NULL, der, sizeof(der), 0, NULL, &cb) && cb == expectedCertId, "H4 DecodeRecipientID size");
+        BYTE rbuf[64]; memset(rbuf, 0xCC, sizeof(rbuf)); cb = sizeof(rbuf);
+        CHECK(pDecRec(1, NULL, der, sizeof(der), 0, rbuf, &cb) && cb == expectedCertId && rbuf[expectedCertId - 1] == 0, "H4 DecodeRecipientID full zero");
+        /* H2: CertModifyCertificatesToTrust overflow count rejected */
+        void *dummyPtr = NULL;
+        CHECK(pMod(0x40000001, &dummyPtr, NULL, NULL, NULL) == (LONG)E_INVALIDARG, "H2 CertModifyCertificatesToTrust overflow count");
     }
 
     static const char *const cnet_must[] = {
@@ -812,6 +1016,11 @@ static void test_misc_and_crypt(void)
         CHECK(pConn() == TRUE, "I_CryptNetIsConnected");
         WCHAR host[64] = {0};
         CHECK(pHost(L"https://user@example.com:8443/crl", 64, host) && wcscmp(host, L"example.com") == 0, "I_CryptNetGetHostNameFromUrl");
+        /* H6: '?' / '#' authority delimiters and IPv6 bracket handling */
+        CHECK(pHost(L"http://example.com#frag", 64, host) && wcscmp(host, L"example.com") == 0, "H6 URL # fragment delimiter");
+        CHECK(pHost(L"http://example.com?email=a@b.com", 64, host) && wcscmp(host, L"example.com") == 0, "H6 URL ? query with @");
+        CHECK(pHost(L"http://[::1]:8080/crl", 64, host) && wcscmp(host, L"::1") == 0, "H6 URL IPv6 bracket");
+        CHECK(!pHost(L"http://[::1", 64, host) && GetLastError() == ERROR_INVALID_PARAMETER, "H6 URL unclosed IPv6 rejected");
         CHECK(!pHost(L"https://example.com/crl", 4, host) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "I_CryptNetGetHostNameFromUrl small buf");
     }
 
@@ -831,13 +1040,25 @@ static void test_misc_and_crypt(void)
     if (cui) {
         typedef HRESULT (WINAPI *fact_t)(const GUID *, const GUID *, void **);
         typedef BOOL (WINAPI *view_t)(const void *, BOOL *);
-        fact_t pFact = (fact_t)GetProcAddress(cui, "EnrollmentCOMObjectFactory_getInstance");
-        view_t pView = (view_t)GetProcAddress(cui, "CryptUIDlgViewCertificatePropertiesW");
+        typedef HRESULT (WINAPI *retp7_t)(PCWSTR, PCWSTR, PCWSTR, void *);
+        fact_t  pFact  = (fact_t)GetProcAddress(cui, "EnrollmentCOMObjectFactory_getInstance");
+        view_t  pView  = (view_t)GetProcAddress(cui, "CryptUIDlgViewCertificatePropertiesW");
+        retp7_t pRetP7 = (retp7_t)GetProcAddress(cui, "RetrievePKCS7FromCA");
         void *pv = (void *)(uintptr_t)1;
         CHECK(pFact(NULL, NULL, &pv) == (HRESULT)0x80040111 && pv == NULL, "EnrollmentCOMObjectFactory_getInstance");
         BOOL changed = TRUE;
         DWORD fakeStruct[8] = { sizeof(DWORD) * 8, 0 };
         CHECK(!pView(fakeStruct, &changed) && GetLastError() == ERROR_CANCELLED && changed == FALSE, "CryptUIDlgViewCertificatePropertiesW");
+        /* M7: CRYPTOAPI_BLOB full probe (16B on x64, 8B on i386) */
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            size_t blob_sz = (sizeof(void *) == 8) ? 16u : 8u;
+            CHECK(pRetP7(NULL, NULL, NULL, pages + 4096 - (blob_sz - 4)) == (HRESULT)0x80070057, "M7 RetrievePKCS7FromCA guard-page probe");
+            CHECK(pRetP7(NULL, NULL, NULL, pages + 4096 - blob_sz) == (HRESULT)0x80004001, "M7 RetrievePKCS7FromCA valid blob");
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
     }
 }
 

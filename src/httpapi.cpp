@@ -1064,6 +1064,7 @@ struct HttpQueue {
     std::deque<HttpConn *> queued_conns;
     std::deque<PendingOp *> recv_ops;
     std::unordered_map<std::string, std::string> fragment_cache;
+    size_t fragment_cache_bytes = 0;
 };
 
 struct HttpServerSession;
@@ -4263,10 +4264,16 @@ static WINAPI ULONG tt_HttpAddFragmentToCache(HANDLE queue, const WCHAR *url_pre
         pthread_mutex_unlock(&g_mu);
         return ERR_INVALID_HANDLE;
     }
-    if (q->fragment_cache.size() >= 1024 && q->fragment_cache.find(key) == q->fragment_cache.end()) {
+    constexpr size_t MAX_FRAG_CACHE_BYTES = 16u * 1024u * 1024u;
+    auto existing = q->fragment_cache.find(key);
+    size_t old_sz = (existing != q->fragment_cache.end()) ? existing->second.size() : 0;
+    if ((existing == q->fragment_cache.end() && q->fragment_cache.size() >= 1024) ||
+        body.size() > MAX_FRAG_CACHE_BYTES ||
+        (q->fragment_cache_bytes - old_sz) > MAX_FRAG_CACHE_BYTES - body.size()) {
         pthread_mutex_unlock(&g_mu);
         return ERR_NOT_ENOUGH_MEMORY;
     }
+    q->fragment_cache_bytes = (q->fragment_cache_bytes - old_sz) + body.size();
     q->fragment_cache[key] = std::move(body);
     pthread_mutex_unlock(&g_mu);
 
@@ -4326,7 +4333,7 @@ static WINAPI ULONG tt_HttpReadFragmentFromCache(HANDLE queue, const WCHAR *url_
     uint64_t want = (br.Length == HTTP_BYTE_RANGE_TO_EOF_ || br.Length > avail) ? avail : br.Length;
     if (want > UINT32_MAX) want = UINT32_MAX;
     ULONG need = (ULONG)want;
-    if (!buf || buf_len < need) {
+    if (need > 0 && (!buf || buf_len < need)) {
         if (bytes_read) *bytes_read = need;
         return ERR_MORE_DATA;
     }
@@ -4365,13 +4372,19 @@ static WINAPI ULONG tt_HttpFlushResponseCache(HANDLE queue, const WCHAR *url_pre
     }
     if (flags & 1u) {
         for (auto it = q->fragment_cache.begin(); it != q->fragment_cache.end(); ) {
-            if (it->first.size() >= key.size() && it->first.compare(0, key.size(), key) == 0)
+            if (it->first.size() >= key.size() && it->first.compare(0, key.size(), key) == 0) {
+                q->fragment_cache_bytes -= it->second.size();
                 it = q->fragment_cache.erase(it);
-            else
+            } else {
                 ++it;
+            }
         }
     } else {
-        q->fragment_cache.erase(key);
+        auto it = q->fragment_cache.find(key);
+        if (it != q->fragment_cache.end()) {
+            q->fragment_cache_bytes -= it->second.size();
+            q->fragment_cache.erase(it);
+        }
     }
     pthread_mutex_unlock(&g_mu);
 

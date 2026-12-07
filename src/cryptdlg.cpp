@@ -231,10 +231,31 @@ static WINAPI LONG tt_CertModifyCertificatesToTrust(int cCertStore, void *rgCert
     (void)szPurpose; (void)hwnd; (void)hcertstoreTrust;
     if (cCertStore < 0) return (LONG)E_INVALIDARG_;
     if (cCertStore == 0) return 0; /* S_OK */
-    if (!rgCerts || !tt_mem_readable(rgCerts, (size_t)cCertStore * sizeof(void *)))
+    size_t bytes = 0;
+    if (!rgCerts || !tt::checked_mul((size_t)cCertStore, sizeof(void *), &bytes) ||
+        !tt_mem_readable(rgCerts, bytes))
         return (LONG)E_INVALIDARG_;
     return (LONG)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
 }
+
+struct CRYPT_ATTRIBUTES_CDLG_ {
+    DWORD cAttr;
+    void *rgAttr;
+};
+static_assert(sizeof(CRYPT_ATTRIBUTES_CDLG_) == (TT_64 ? 16 : 8), "CRYPT_ATTRIBUTES ABI size");
+
+struct CERT_ID_CDLG_ {
+    DWORD dwIdChoice;
+    union {
+        struct {
+            struct { DWORD cbData; BYTE *pbData; } Issuer;
+            struct { DWORD cbData; BYTE *pbData; } SerialNumber;
+        } IssuerSerialNumber;
+        struct { DWORD cbData; BYTE *pbData; } KeyId;
+        struct { DWORD cbData; BYTE *pbData; } HashId;
+    };
+};
+static_assert(sizeof(CERT_ID_CDLG_) == (TT_64 ? 40 : 20), "CERT_ID ABI size");
 
 static WINAPI BOOL tt_EncodeAttrSequence(DWORD dwCertEncodingType, const char *lpszStructType,
                                          const void *pvStructInfo, BYTE *pbEncoded, DWORD *pcbEncoded)
@@ -253,22 +274,27 @@ static WINAPI BOOL tt_EncodeAttrSequence(DWORD dwCertEncodingType, const char *l
     return TRUE;
 }
 
-static WINAPI BOOL tt_DecodeAttrSequence(DWORD dwCertEncodingType, const char *lpszStructType,
-                                         const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
-                                         void *pvStructInfo, DWORD *pcbStructInfo)
+static BOOL decode_zero_struct(const BYTE *pbEncoded, DWORD cbEncoded, DWORD need,
+                               void *pvStructInfo, DWORD *pcbStructInfo)
 {
-    (void)dwCertEncodingType; (void)lpszStructType; (void)dwFlags;
     if (!pbEncoded || !cbEncoded || !tt_mem_readable(pbEncoded, cbEncoded) ||
         !pcbStructInfo || !tt_mem_writable(pcbStructInfo, sizeof *pcbStructInfo))
         return fail(ERROR_INVALID_PARAMETER);
     if (pbEncoded[0] != 0x30) return fail(E_ASN1_BADTAG);
-    DWORD need = sizeof(DWORD) + sizeof(void *);
     if (!pvStructInfo) { *pcbStructInfo = need; return TRUE; }
     if (*pcbStructInfo < need) { *pcbStructInfo = need; return fail(ERROR_MORE_DATA); }
     if (!tt_mem_writable(pvStructInfo, need)) return fail(ERROR_INVALID_PARAMETER);
     memset(pvStructInfo, 0, need);
     *pcbStructInfo = need;
     return TRUE;
+}
+
+static WINAPI BOOL tt_DecodeAttrSequence(DWORD dwCertEncodingType, const char *lpszStructType,
+                                         const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
+                                         void *pvStructInfo, DWORD *pcbStructInfo)
+{
+    (void)dwCertEncodingType; (void)lpszStructType; (void)dwFlags;
+    return decode_zero_struct(pbEncoded, cbEncoded, sizeof(CRYPT_ATTRIBUTES_CDLG_), pvStructInfo, pcbStructInfo);
 }
 
 static WINAPI BOOL tt_EncodeRecipientID(DWORD dwCertEncodingType, const char *lpszStructType,
@@ -281,7 +307,8 @@ static WINAPI BOOL tt_DecodeRecipientID(DWORD dwCertEncodingType, const char *lp
                                         const BYTE *pbEncoded, DWORD cbEncoded, DWORD dwFlags,
                                         void *pvStructInfo, DWORD *pcbStructInfo)
 {
-    return tt_DecodeAttrSequence(dwCertEncodingType, lpszStructType, pbEncoded, cbEncoded, dwFlags, pvStructInfo, pcbStructInfo);
+    (void)dwCertEncodingType; (void)lpszStructType; (void)dwFlags;
+    return decode_zero_struct(pbEncoded, cbEncoded, sizeof(CERT_ID_CDLG_), pvStructInfo, pcbStructInfo);
 }
 
 static WINAPI BOOL tt_FormatPKIXEmailProtection(DWORD dwCertEncodingType, DWORD dwFormatType, DWORD dwFormatStrType,

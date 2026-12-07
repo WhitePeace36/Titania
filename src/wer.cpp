@@ -959,9 +959,11 @@ static WINAPI LONG tt_WerpGetReportTime(HANDLE hReport, uint64_t *pTime)
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pTime || !tt_mem_writable(pTime, sizeof(uint64_t))) return WER_E_INVALIDARG;
+    uint64_t t = 0;
     pthread_mutex_lock(&rep->lock);
-    *pTime = rep->report_time;
+    t = rep->report_time;
     pthread_mutex_unlock(&rep->lock);
+    memcpy(pTime, &t, sizeof(t));
     return WER_S_OK;
 }
 
@@ -989,9 +991,11 @@ static WINAPI LONG tt_WerpGetUploadTime(HANDLE hReport, uint64_t *pTime)
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pTime || !tt_mem_writable(pTime, sizeof(uint64_t))) return WER_E_INVALIDARG;
+    uint64_t t = 0;
     pthread_mutex_lock(&rep->lock);
-    *pTime = rep->upload_time;
+    t = rep->upload_time;
     pthread_mutex_unlock(&rep->lock);
+    memcpy(pTime, &t, sizeof(t));
     return WER_S_OK;
 }
 
@@ -1047,7 +1051,10 @@ static WINAPI LONG tt_WerpGetReportFinalConsent(HANDLE hReport, int *pConsent)
 {
     auto rep = lookup_wer_report(hReport);
     if (!rep || !pConsent || !tt_mem_writable(pConsent, sizeof(int))) return WER_E_INVALIDARG;
-    *pConsent = rep->final_consent;
+    pthread_mutex_lock(&rep->lock);
+    int c = rep->final_consent;
+    pthread_mutex_unlock(&rep->lock);
+    *pConsent = c;
     return WER_S_OK;
 }
 
