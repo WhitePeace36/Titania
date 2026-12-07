@@ -726,6 +726,26 @@ static WINAPI HRESULT tt_web_DllGetClassObject_none(const GUID *rclsid, const GU
     return CLASS_E_CLASSNOTAVAIL_;
 }
 
+/* Cross-TU DllGetClassObject hooks implemented in src/p2_web_mshtml_classes.cpp */
+HRESULT tt_p2_mshtml_dll_get_class_object(const GUID *rclsid, const GUID *riid, void **ppv);
+HRESULT tt_p2_ieframe_dll_get_class_object(const GUID *rclsid, const GUID *riid, void **ppv);
+HRESULT tt_p2_iertutil_dll_get_class_object(const GUID *rclsid, const GUID *riid, void **ppv);
+
+static WINAPI HRESULT tt_iertutil_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    return tt_p2_iertutil_dll_get_class_object(rclsid, riid, ppv);
+}
+
+static WINAPI HRESULT tt_ieframe_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    return tt_p2_ieframe_dll_get_class_object(rclsid, riid, ppv);
+}
+
+static WINAPI HRESULT tt_mshtml_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    return tt_p2_mshtml_dll_get_class_object(rclsid, riid, ppv);
+}
+
 TT_EXPORTS("iertutil", iertutil,
     { "CreateUri", (void *)tt_iertutil_CreateUri },
     { "CreateUriWithFragment", (void *)tt_iertutil_CreateUriWithFragment },
@@ -733,7 +753,7 @@ TT_EXPORTS("iertutil", iertutil,
     { "PrivateCoInternetCombineIUri", (void *)tt_iertutil_PrivateCoInternetCombineIUri },
     { "PrivateCoInternetParseIUri", (void *)tt_iertutil_PrivateCoInternetParseIUri },
     { "DllCanUnloadNow", (void *)tt_web_DllCanUnloadNow_ok },
-    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
+    { "DllGetClassObject", (void *)tt_iertutil_DllGetClassObject })
 
 /* ================================================================== ieframe.dll exports (4) */
 
@@ -845,7 +865,7 @@ TT_EXPORTS("ieframe", ieframe,
     TT_X(OpenURL),
     TT_X(SetQueryNetSessionCount),
     { "DllCanUnloadNow", (void *)tt_web_DllCanUnloadNow_ok },
-    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
+    { "DllGetClassObject", (void *)tt_ieframe_DllGetClassObject })
 
 /* ================================================================== mshtml.dll (5) & npmshtml.dll (3) */
 
@@ -955,7 +975,7 @@ TT_EXPORTS("mshtml", mshtml,
     TT_X(RunHTMLApplication),
     TT_X(ShowHTMLDialog),
     { "DllCanUnloadNow", (void *)tt_web_DllCanUnloadNow_ok },
-    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
+    { "DllGetClassObject", (void *)tt_mshtml_DllGetClassObject })
 
 static WINAPI int16_t tt_npmshtml_NP_Initialize(void *funcs)
 {
