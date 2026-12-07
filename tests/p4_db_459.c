@@ -81,6 +81,28 @@ static void WINAPI test_coll_dtor(void *p)
     if (p && *(int *)p == 99) g_coll_dtor_called++;
 }
 
+static int g_coll_dtor_unexpected = 0;
+static void WINAPI test_coll_dtor_no(void *p)
+{
+    (void)p;
+    g_coll_dtor_unexpected++;
+}
+
+static int g_dtor_a_cnt = 0;
+static int g_dtor_b_cnt = 0;
+static int g_dtor_c_cnt = 0;
+static void WINAPI test_dtor_a(void *p) { (void)p; g_dtor_a_cnt++; }
+static void WINAPI test_dtor_b(void *p) { (void)p; g_dtor_b_cnt++; }
+static void WINAPI test_dtor_c(void *p) { (void)p; g_dtor_c_cnt++; }
+
+static int g_zombie_trace_cnt = 0;
+static int WINAPI test_trace_v2_cb(unsigned mask, void *ctx, void *p, void *x)
+{
+    (void)mask; (void)p; (void)x;
+    if (ctx && *(int *)ctx == 0x5A5A) g_zombie_trace_cnt++;
+    return 0;
+}
+
 static int WINAPI test_rev_collation(void *arg, int la, const void *a, int lb, const void *b)
 {
     CHECK(arg && *(int *)arg == 99, "collation arg mismatch");
@@ -106,6 +128,7 @@ static void test_winsqlite3(void)
     LOAD_SQ(sqlite3_open, int, const char *, sqlite3 **);
     LOAD_SQ(sqlite3_open16, int, const void *, sqlite3 **);
     LOAD_SQ(sqlite3_close, int, sqlite3 *);
+    LOAD_SQ(sqlite3_close_v2, int, sqlite3 *);
     LOAD_SQ(sqlite3_exec, int, sqlite3 *, const char *, int (WINAPI *)(void *, int, char **, char **), void *, char **);
     LOAD_SQ(sqlite3_prepare_v2, int, sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
     LOAD_SQ(sqlite3_bind_int, int, sqlite3_stmt *, int, int);
@@ -123,6 +146,11 @@ static void test_winsqlite3(void)
     LOAD_SQ(sqlite3_finalize, int, sqlite3_stmt *);
     LOAD_SQ(sqlite3_free, void, void *);
     LOAD_SQ(sqlite3_errmsg, const char *, sqlite3 *);
+    LOAD_SQ(sqlite3_trace_v2, int, sqlite3 *, unsigned, int (WINAPI *)(unsigned, void *, void *, void *), void *);
+    LOAD_SQ(sqlite3_vfs_find, void *, const char *);
+    LOAD_SQ(sqlite3_vfs_register, int, void *, int);
+    LOAD_SQ(sqlite3_strnicmp, int, const char *, const char *, int);
+    LOAD_SQ(sqlite3_create_filename, const char *, const char *, const char *, const char *, int, const char **);
     LOAD_SQ(sqlite3_create_function_v2, int, sqlite3 *, const char *, int, int, void *,
             void (WINAPI *)(sqlite3_context *, int, sqlite3_value **),
             void (WINAPI *)(sqlite3_context *, int, sqlite3_value **),
@@ -152,9 +180,13 @@ static void test_winsqlite3(void)
 
     typedef char *(__cdecl *t_mprintf)(const char *, ...);
     typedef char *(__cdecl *t_snprintf)(int, char *, const char *, ...);
+    typedef int (__cdecl *t_config)(int, ...);
+    typedef int (__cdecl *t_test_control)(int, ...);
     t_mprintf p_mprintf = (t_mprintf)(void *)GetProcAddress(h, "sqlite3_mprintf");
     t_snprintf p_snprintf = (t_snprintf)(void *)GetProcAddress(h, "sqlite3_snprintf");
-    CHECK(p_mprintf && p_snprintf, "mprintf/snprintf missing");
+    t_config p_config = (t_config)(void *)GetProcAddress(h, "sqlite3_config");
+    t_test_control p_test_control = (t_test_control)(void *)GetProcAddress(h, "sqlite3_test_control");
+    CHECK(p_mprintf && p_snprintf && p_config && p_test_control, "varargs exports missing");
 
     const char *ver_data = (const char *)GetProcAddress(h, "sqlite3_version");
     CHECK(ver_data && ver_data[0] == '3', "sqlite3_version data export bad: %p", (void *)ver_data);
@@ -307,6 +339,88 @@ static void test_winsqlite3(void)
     CHECK(p_sqlite3_open(NULL, NULL) != SQLITE_OK, "open(NULL,NULL) should fail");
     CHECK(p_sqlite3_close(NULL) == SQLITE_OK, "close(NULL) should return SQLITE_OK");
 
+    /* 9. Regression tests (Round 1 review fixes #1, #2, #4, #5, #6, #8, #9, #15, #16) */
+    /* #1 & #6: %z specifier + auto-free, NULL %z, >511-byte numeric output, INT_MIN width */
+    char *z_inner = p_mprintf("inner_z");
+    char *z_out = p_mprintf("a=%z b=%s", z_inner, "tail");
+    CHECK(z_out && strcmp(z_out, "a=inner_z b=tail") == 0, "mprintf %%z got: %s", z_out ? z_out : "(null)");
+    if (z_out) p_sqlite3_free(z_out);
+    char *z_nul = p_mprintf("[%z]", (char *)NULL);
+    CHECK(z_nul && strcmp(z_nul, "[]") == 0, "mprintf %%z(NULL) got: %s", z_nul ? z_nul : "(null)");
+    if (z_nul) p_sqlite3_free(z_nul);
+    char *big_f = p_mprintf("%.600f", 1.5);
+    CHECK(big_f && strlen(big_f) >= 602 && strncmp(big_f, "1.500000", 8) == 0,
+          "mprintf %%.600f len=%zu", big_f ? strlen(big_f) : 0);
+    if (big_f) p_sqlite3_free(big_f);
+    char *neg_w = p_mprintf("%*s", (-2147483647 - 1), "hi");
+    CHECK(neg_w != NULL, "mprintf INT_MIN width returned NULL");
+    if (neg_w) p_sqlite3_free(neg_w);
+
+    /* #2: sqlite3_config(PCACHE_HDRSZ=24) & sqlite3_test_control(BYTEORDER=22, ISINIT=23) */
+    int hdrsz = -1;
+    CHECK(p_config(24, &hdrsz) == SQLITE_OK && hdrsz >= 0, "sqlite3_config(PCACHE_HDRSZ) failed hdrsz=%d", hdrsz);
+    int bo = p_test_control(22);
+    CHECK(bo == 1234 || bo == 123410, "test_control(BYTEORDER)=%d", bo);
+    /* SQLITE_TESTCTRL_ISINIT returns SQLITE_OK (0) when SQLite is initialized */
+    CHECK(p_test_control(23) == SQLITE_OK, "test_control(ISINIT)=%d", p_test_control(23));
+
+    /* #8: sqlite3_vfs_register rejects fake guest VFS safely while accepting host VFS */
+    char fake_vfs[256];
+    memset(fake_vfs, 0, sizeof(fake_vfs));
+    CHECK(p_sqlite3_vfs_register(fake_vfs, 0) != SQLITE_OK, "vfs_register should reject unknown guest vfs");
+    void *host_vfs = p_sqlite3_vfs_find(NULL);
+    CHECK(host_vfs != NULL, "vfs_find(NULL) returned NULL");
+    if (host_vfs) CHECK(p_sqlite3_vfs_register(host_vfs, 0) == SQLITE_OK, "vfs_register(host_vfs) failed");
+
+    /* #4 & #5 & #9 & #15 & #16: same-pointer multi-dtor out-of-order + error path,
+     * collation remove/error xDestroy contract, close_v2 zombie hook, prepare_v2 nByte, strnicmp */
+    sqlite3 *rdb = NULL;
+    CHECK(p_sqlite3_open(":memory:", &rdb) == SQLITE_OK && rdb != NULL, "open rdb failed");
+    static char shared_val[] = "shared";
+    sqlite3_stmt *sa = NULL, *sb = NULL;
+    CHECK(p_sqlite3_prepare_v2(rdb, "SELECT ?;", 4096, &sa, NULL) == SQLITE_OK && sa != NULL, "prepare sa with large nByte failed");
+    CHECK(p_sqlite3_prepare_v2(rdb, "SELECT ?;", -1, &sb, NULL) == SQLITE_OK && sb != NULL, "prepare sb failed");
+    g_dtor_a_cnt = g_dtor_b_cnt = g_dtor_c_cnt = 0;
+    CHECK(p_sqlite3_bind_text(sa, 1, shared_val, 6, test_dtor_a) == SQLITE_OK, "bind sa failed");
+    CHECK(p_sqlite3_bind_text(sb, 1, shared_val, 6, test_dtor_b) == SQLITE_OK, "bind sb failed");
+    /* Out-of-range bind triggers synchronous dtor_c without touching dtor_a/dtor_b */
+    CHECK(p_sqlite3_bind_text(sb, 99, shared_val, 6, test_dtor_c) != SQLITE_OK, "bind out-of-range should fail");
+    CHECK(g_dtor_a_cnt == 0 && g_dtor_b_cnt == 0 && g_dtor_c_cnt == 1,
+          "after failed bind: a=%d b=%d c=%d", g_dtor_a_cnt, g_dtor_b_cnt, g_dtor_c_cnt);
+    /* Finalize sb BEFORE sa (out-of-order): only dtor_b fires! */
+    CHECK(p_sqlite3_finalize(sb) == SQLITE_OK, "finalize sb failed");
+    CHECK(g_dtor_a_cnt == 0 && g_dtor_b_cnt == 1, "after finalize sb: a=%d b=%d", g_dtor_a_cnt, g_dtor_b_cnt);
+    CHECK(p_sqlite3_finalize(sa) == SQLITE_OK, "finalize sa failed");
+    CHECK(g_dtor_a_cnt == 1 && g_dtor_b_cnt == 1, "after finalize sa: a=%d b=%d", g_dtor_a_cnt, g_dtor_b_cnt);
+
+    /* #5: create_collation_v2 removal & error must NOT double-call or invoke passed xDestroy */
+    g_coll_dtor_called = 0;
+    g_coll_dtor_unexpected = 0;
+    CHECK(p_sqlite3_create_collation_v2(rdb, "rev2", SQLITE_UTF8, &coll_tag, test_rev_collation, test_coll_dtor) == SQLITE_OK,
+          "create_collation_v2(rev2) failed");
+    CHECK(p_sqlite3_create_collation_v2(rdb, "rev2", SQLITE_UTF8, &coll_tag, NULL, test_coll_dtor_no) == SQLITE_OK,
+          "remove collation rev2 failed");
+    CHECK(g_coll_dtor_called == 1 && g_coll_dtor_unexpected == 0,
+          "collation remove dtors: old=%d new=%d", g_coll_dtor_called, g_coll_dtor_unexpected);
+    CHECK(p_sqlite3_create_collation_v2(rdb, "badc", 999, &coll_tag, test_rev_collation, test_coll_dtor_no) != SQLITE_OK,
+          "create_collation_v2 invalid eTextRep should fail");
+    CHECK(g_coll_dtor_unexpected == 0, "failed create_collation_v2 should NOT call xDestroy");
+
+    /* #9: close_v2 zombie connection preserves trace_v2 hook until statement finalize */
+    int ztag = 0x5A5A;
+    g_zombie_trace_cnt = 0;
+    CHECK(p_sqlite3_trace_v2(rdb, 1 /* SQLITE_TRACE_STMT */, test_trace_v2_cb, &ztag) == SQLITE_OK, "trace_v2 failed");
+    sqlite3_stmt *zst = NULL;
+    CHECK(p_sqlite3_prepare_v2(rdb, "SELECT 42;", -1, &zst, NULL) == SQLITE_OK && zst != NULL, "prepare zst failed");
+    CHECK(p_sqlite3_close_v2(rdb) == SQLITE_OK, "close_v2 zombie failed");
+    CHECK(p_sqlite3_step(zst) == SQLITE_ROW && p_sqlite3_column_int(zst, 0) == 42, "step on zombie db failed");
+    CHECK(g_zombie_trace_cnt >= 1, "zombie trace_v2 hook did not fire: %d", g_zombie_trace_cnt);
+    CHECK(p_sqlite3_finalize(zst) == SQLITE_OK, "finalize zombie stmt failed");
+
+    /* #15 & #16: strnicmp & create_filename negative nParam */
+    CHECK(p_sqlite3_strnicmp("AbCd", "aBcX", 3) == 0, "strnicmp mismatch");
+    CHECK(p_sqlite3_create_filename("a", "b", "c", -1, NULL) == NULL, "create_filename(-1) should return NULL");
+
     FreeLibrary(h);
 }
 
@@ -370,13 +484,17 @@ static void test_odbc(void)
     LOAD_FN(h_odbc, SQLSetDescFieldW, SQLRETURN, SQLHANDLE, SQLSMALLINT, SQLSMALLINT, void *, SQLINTEGER);
     LOAD_FN(h_odbc, SQLGetDescFieldW, SQLRETURN, SQLHANDLE, SQLSMALLINT, SQLSMALLINT, void *, SQLINTEGER, SQLINTEGER *);
     LOAD_FN(h_odbc, SQLCopyDesc, SQLRETURN, SQLHANDLE, SQLHANDLE);
+    LOAD_FN(h_odbc, SQLBindCol, SQLRETURN, SQLHANDLE, SQLUSMALLINT, SQLSMALLINT, void *, SQLLEN, SQLLEN *);
     LOAD_FN(h_odbc, SQLGetDiagRecW, SQLRETURN, SQLSMALLINT, SQLHANDLE, SQLSMALLINT, WCHAR *, SQLINTEGER *, WCHAR *, SQLSMALLINT, SQLSMALLINT *);
+    LOAD_FN(h_odbc, SQLGetDiagRec, SQLRETURN, SQLSMALLINT, SQLHANDLE, SQLSMALLINT, char *, SQLINTEGER *, char *, SQLSMALLINT, SQLSMALLINT *);
     LOAD_FN(h_odbc, SQLGetDiagFieldW, SQLRETURN, SQLSMALLINT, SQLHANDLE, SQLSMALLINT, SQLSMALLINT, void *, SQLSMALLINT, SQLSMALLINT *);
+    LOAD_FN(h_odbc, SQLGetDiagField, SQLRETURN, SQLSMALLINT, SQLHANDLE, SQLSMALLINT, SQLSMALLINT, void *, SQLSMALLINT, SQLSMALLINT *);
     LOAD_FN(h_odbc, SQLConnectW, SQLRETURN, SQLHANDLE, WCHAR *, SQLSMALLINT, WCHAR *, SQLSMALLINT, WCHAR *, SQLSMALLINT);
     LOAD_FN(h_odbc, SQLDataSourcesW, SQLRETURN, SQLHANDLE, SQLUSMALLINT, WCHAR *, SQLSMALLINT, SQLSMALLINT *, WCHAR *, SQLSMALLINT, SQLSMALLINT *);
     LOAD_FN(h_odbc, SQLDriversW, SQLRETURN, SQLHANDLE, SQLUSMALLINT, WCHAR *, SQLSMALLINT, SQLSMALLINT *, WCHAR *, SQLSMALLINT, SQLSMALLINT *);
     LOAD_FN(h_odbc, SQLGetFunctions, SQLRETURN, SQLHANDLE, SQLUSMALLINT, SQLUSMALLINT *);
     LOAD_FN(h_odbc, SQLGetInfoW, SQLRETURN, SQLHANDLE, SQLUSMALLINT, void *, SQLSMALLINT, SQLSMALLINT *);
+    LOAD_FN(h_odbc, SQLGetInfo, SQLRETURN, SQLHANDLE, SQLUSMALLINT, void *, SQLSMALLINT, SQLSMALLINT *);
 
     LOAD_FN(h_cp, SQLValidDSNW, BOOL, LPCWSTR);
     LOAD_FN(h_cp, SQLValidDSN, BOOL, LPCSTR);
@@ -389,10 +507,12 @@ static void test_odbc(void)
     LOAD_FN(h_cp, SQLInstallDriverExW, BOOL, LPCWSTR, LPCWSTR, LPWSTR, WORD, WORD *, WORD, DWORD *);
     LOAD_FN(h_cp, SQLGetInstalledDriversW, BOOL, LPWSTR, WORD, WORD *);
     LOAD_FN(h_cp, SQLRemoveDriverW, BOOL, LPCWSTR, BOOL, DWORD *);
+    LOAD_FN(h_cp, SQLConfigDataSourceW, BOOL, HWND, WORD, LPCWSTR, LPCWSTR);
     LOAD_FN(h_cp, SQLPostInstallerErrorW, SQLRETURN, DWORD, LPCWSTR);
     LOAD_FN(h_cp, SQLInstallerErrorW, SQLRETURN, WORD, DWORD *, LPWSTR, WORD, WORD *);
     LOAD_FN(h_cp, SQLWriteFileDSNW, BOOL, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR);
     LOAD_FN(h_cp, SQLReadFileDSNW, BOOL, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, WORD, WORD *);
+    LOAD_FN(h_cp, SQLReadFileDSN, BOOL, LPCSTR, LPCSTR, LPCSTR, LPSTR, WORD, WORD *);
 
     typedef SQLRETURN (WINAPI *t_cu_set_stmt)(SQLHANDLE, SQLINTEGER, void *, SQLINTEGER);
     typedef SQLRETURN (WINAPI *t_cu_get_stmt)(SQLHANDLE, SQLINTEGER, void *, SQLINTEGER, SQLINTEGER *);
@@ -426,20 +546,51 @@ static void test_odbc(void)
     CHECK(p_SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc1) == SQL_SUCCESS && desc1 != NULL, "AllocHandle(DESC1) failed");
     CHECK(p_SQLAllocHandle(SQL_HANDLE_DESC, dbc, &desc2) == SQL_SUCCESS && desc2 != NULL, "AllocHandle(DESC2) failed");
 
-    /* Connect attr + Stmt attr + Desc field + CopyDesc */
+    /* Connect attr + Stmt attr (including Win64 SQLULEN/pointer attrs #20) + Desc field + CopyDesc */
     CHECK(p_SQLSetConnectAttrW(dbc, 103 /* LOGIN_TIMEOUT */, (void *)45, 0) == SQL_SUCCESS, "SetConnectAttrW failed");
     SQLUINTEGER lt = 0;
-    CHECK(p_SQLGetConnectAttrW(dbc, 103, &lt, sizeof(lt), NULL) == SQL_SUCCESS && lt == 45, "GetConnectAttrW got %u", lt);
+    SQLINTEGER slen = 0;
+    CHECK(p_SQLGetConnectAttrW(dbc, 103, &lt, sizeof(lt), &slen) == SQL_SUCCESS && lt == 45 && slen == (SQLINTEGER)sizeof(SQLUINTEGER),
+          "GetConnectAttrW got %u len=%d", lt, slen);
+    CHECK(p_SQLSetConnectAttrW(dbc, 111 /* QUIET_MODE */, (void *)(uintptr_t)0x123456, 0) == SQL_SUCCESS, "SetConnectAttrW(QUIET_MODE) failed");
+    uintptr_t qm = 0;
+    slen = 0;
+    CHECK(p_SQLGetConnectAttrW(dbc, 111, &qm, sizeof(qm), &slen) == SQL_SUCCESS && qm == 0x123456 && slen == (SQLINTEGER)sizeof(uintptr_t),
+          "GetConnectAttrW(QUIET_MODE) got %p len=%d", (void *)qm, slen);
 
     CHECK(cu_set_stmt(stmt, 1 /* MAX_ROWS */, (void *)123, 0) == SQL_SUCCESS, "odbccu32 SQLSetStmtAttr failed");
-    SQLUINTEGER mr = 0;
-    CHECK(cu_get_stmt(stmt, 1, &mr, sizeof(mr), NULL) == SQL_SUCCESS && mr == 123, "odbccu32 SQLGetStmtAttr got %u", mr);
+    SQLULEN mr = 0;
+    slen = 0;
+    CHECK(cu_get_stmt(stmt, 1, &mr, sizeof(mr), &slen) == SQL_SUCCESS && mr == 123 && slen == (SQLINTEGER)sizeof(SQLULEN),
+          "odbccu32 SQLGetStmtAttr got %lu len=%d", (unsigned long)mr, slen);
 
     CHECK(p_SQLSetDescFieldW(desc1, 0, SQL_DESC_ARRAY_SIZE, (void *)16, 0) == SQL_SUCCESS, "SetDescFieldW failed");
     CHECK(p_SQLCopyDesc(desc1, desc2) == SQL_SUCCESS, "SQLCopyDesc failed");
     SQLULEN arr_sz = 0;
     CHECK(p_SQLGetDescFieldW(desc2, 0, SQL_DESC_ARRAY_SIZE, &arr_sz, sizeof(arr_sz), NULL) == SQL_SUCCESS && arr_sz == 16,
           "GetDescFieldW after CopyDesc got %lu", (unsigned long)arr_sz);
+
+    /* #21: Explicit ARD association, SQLBindCol sync, NULL revert, and SQLFreeHandle(DESC) auto-revert */
+    SQLHANDLE imp_ard = NULL, cur_ard = NULL;
+    CHECK(p_SQLGetStmtAttrW(stmt, 10010 /* SQL_ATTR_APP_ROW_DESC */, &imp_ard, sizeof(imp_ard), NULL) == SQL_SUCCESS && imp_ard != NULL,
+          "GetStmtAttrW(ARD) failed");
+    CHECK(p_SQLSetStmtAttrW(stmt, 10010, desc1, 0) == SQL_SUCCESS, "SetStmtAttrW(ARD=desc1) failed");
+    int col_buf = 0;
+    SQLLEN col_ind = 0;
+    CHECK(p_SQLBindCol(stmt, 1, 4 /* SQL_C_LONG */, &col_buf, sizeof(col_buf), &col_ind) == SQL_SUCCESS, "SQLBindCol on explicit ARD failed");
+    SQLSMALLINT dcnt = -1, icnt = -1;
+    CHECK(p_SQLGetDescFieldW(desc1, 0, 1001 /* SQL_DESC_COUNT */, &dcnt, sizeof(dcnt), NULL) == SQL_SUCCESS && dcnt == 1,
+          "explicit ARD desc_count=%d", dcnt);
+    CHECK(p_SQLGetDescFieldW(imp_ard, 0, 1001, &icnt, sizeof(icnt), NULL) == SQL_SUCCESS && icnt == 0,
+          "implicit ARD desc_count=%d", icnt);
+    CHECK(p_SQLSetStmtAttrW(stmt, 10010, NULL, 0) == SQL_SUCCESS, "SetStmtAttrW(ARD=NULL) failed");
+    CHECK(p_SQLGetStmtAttrW(stmt, 10010, &cur_ard, sizeof(cur_ard), NULL) == SQL_SUCCESS && cur_ard == imp_ard,
+          "ARD did not revert on NULL");
+    CHECK(p_SQLSetStmtAttrW(stmt, 10010, desc1, 0) == SQL_SUCCESS, "re-associate desc1 failed");
+    CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) while associated failed");
+    desc1 = NULL;
+    CHECK(p_SQLGetStmtAttrW(stmt, 10010, &cur_ard, sizeof(cur_ard), NULL) == SQL_SUCCESS && cur_ard == imp_ard,
+          "ARD did not revert when explicit desc1 freed");
 
     /* SQLGetFunctions & SQLGetInfoW (including truncation 01004) */
     SQLUSMALLINT bitmap[250] = {0};
@@ -458,6 +609,21 @@ static void test_odbc(void)
     CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, state, &nat, msg, 256, &mlen) == SQL_SUCCESS && wcscmp(state, L"01004") == 0,
           "expected 01004, got %ls", state);
 
+    /* #12: SQLGetInfo (ANSI) truncation records SQLSTATE 01004 */
+    char tiny_a[4] = {0}, state_a[8] = {0}, msg_a[256] = {0};
+    CHECK(p_SQLGetInfo(dbc, SQL_DM_VER, tiny_a, (SQLSMALLINT)sizeof(tiny_a), &info_len) == SQL_SUCCESS_WITH_INFO,
+          "SQLGetInfo(A) truncation expected SQL_SUCCESS_WITH_INFO");
+    CHECK(p_SQLGetDiagRec(SQL_HANDLE_DBC, dbc, 1, state_a, &nat, msg_a, 256, &mlen) == SQL_SUCCESS && strcmp(state_a, "01004") == 0,
+          "SQLGetInfo(A) expected 01004, got %s", state_a);
+
+    /* #11: Negative BufferLength rejected safely without writing & SQLGetDiagField(A) size query >65 chars */
+    CHECK(p_SQLSetConnectAttrW(dbc, 109 /* CURRENT_CATALOG */, (void *)L"cat1", SQL_NTS) == SQL_SUCCESS, "SetConnectAttrW(CAT) failed");
+    WCHAR sentinel[4] = { L'Z', L'Z', L'Z', 0 };
+    CHECK(p_SQLGetConnectAttrW(dbc, 109, sentinel, -100000, &slen) == SQL_ERROR && sentinel[0] == L'Z',
+          "negative BufferLength in SQLGetConnectAttrW should fail without writing");
+    CHECK(p_SQLGetInfoW(dbc, SQL_DM_VER, sentinel, -100, &info_len) == SQL_ERROR && sentinel[0] == L'Z',
+          "negative BufferLength in SQLGetInfoW should fail without writing");
+
     /* SQLConnectW to nonexistent DSN -> SQL_ERROR + IM002 */
     CHECK(p_SQLConnectW(dbc, (WCHAR *)L"NoSuchDsn_459", SQL_NTS, NULL, 0, NULL, 0) == SQL_ERROR, "Connect to missing DSN should fail");
     SQLINTEGER dnum = 0;
@@ -465,6 +631,18 @@ static void test_odbc(void)
           "SQL_DIAG_NUMBER=%d", dnum);
     CHECK(p_SQLGetDiagRecW(SQL_HANDLE_DBC, dbc, 1, state, &nat, msg, 256, &mlen) == SQL_SUCCESS && wcscmp(state, L"IM002") == 0,
           "expected IM002, got %ls", state);
+    SQLSMALLINT full_msg_len = 0;
+    CHECK(p_SQLGetDiagField(SQL_HANDLE_DBC, dbc, 1, 6 /* SQL_DIAG_MESSAGE_TEXT */, NULL, 0, &full_msg_len) == SQL_SUCCESS_WITH_INFO &&
+          full_msg_len > 65, "SQLGetDiagField(A) size query got %d", full_msg_len);
+    CHECK(p_SQLGetDiagFieldW(SQL_HANDLE_DBC, dbc, 1, 6, sentinel, -100, &mlen) == SQL_ERROR && sentinel[0] == L'Z',
+          "negative BufferLength in SQLGetDiagFieldW should fail");
+
+    /* #10: HandleType == 0 must return SQL_INVALID_HANDLE (never wildcard) */
+    CHECK(p_SQLFreeHandle(0, env) == SQL_INVALID_HANDLE, "SQLFreeHandle(0, env) must return SQL_INVALID_HANDLE");
+    CHECK(p_SQLGetDiagRecW(0, dbc, 1, state, &nat, msg, 256, &mlen) == SQL_INVALID_HANDLE,
+          "SQLGetDiagRecW(0, dbc) must return SQL_INVALID_HANDLE");
+    CHECK(p_SQLGetDiagFieldW(0, dbc, 0, SQL_DIAG_NUMBER, &dnum, sizeof(dnum), NULL) == SQL_INVALID_HANDLE,
+          "SQLGetDiagFieldW(0, dbc) must return SQL_INVALID_HANDLE");
 
     /* 2. odbccp32: Validation, ConfigMode, Registry Driver & DSN round-trip + SQLDataSourcesW */
     CHECK(p_SQLValidDSNW(L"TitaniaTestDSN") == TRUE, "ValidDSNW valid failed");
@@ -527,26 +705,66 @@ static void test_odbc(void)
     }
     CHECK(found_dsn == 1, "TitaniaDSN459 not returned by SQLDataSourcesW");
 
-    /* Cleanup DSN & driver */
+    /* #13: ODBC_BOTH_DSN reads HKLM System DSNs even when HKCU User DSN exists */
+    CHECK(p_SQLSetConfigMode(ODBC_SYSTEM_DSN) == TRUE, "SQLSetConfigMode(SYSTEM) failed");
+    CHECK(p_SQLWriteDSNToIniW(L"TitaniaSysDSN459", L"TitaniaMockDriver459") == TRUE, "SQLWriteDSNToIniW(Sys) failed");
+    CHECK(p_SQLWritePrivateProfileStringW(L"TitaniaSysDSN459", L"Server", L"sys.local", L"ODBC.INI") == TRUE,
+          "SQLWritePrivateProfileStringW(Sys) failed");
+    CHECK(p_SQLSetConfigMode(ODBC_BOTH_DSN) == TRUE, "SQLSetConfigMode(BOTH) failed");
+    pp_n = p_SQLGetPrivateProfileStringW(L"TitaniaSysDSN459", L"Server", L"def", pp_val, 128, L"ODBC.INI");
+    CHECK(pp_n == 9 && wcscmp(pp_val, L"sys.local") == 0, "ODBC_BOTH_DSN SysDSN Server got n=%d val=%ls", pp_n, pp_val);
+    pp_n = p_SQLGetPrivateProfileStringW(L"ODBC Data Sources", L"TitaniaSysDSN459", L"def", pp_val, 128, L"ODBC.INI");
+    CHECK(wcscmp(pp_val, L"TitaniaMockDriver459") == 0, "ODBC_BOTH_DSN ODBC Data Sources SysDSN got val=%ls", pp_val);
+    WCHAR enum_buf[512] = {0};
+    int en = p_SQLGetPrivateProfileStringW(L"ODBC Data Sources", NULL, L"", enum_buf, 512, L"ODBC.INI");
+    int saw_user = 0, saw_sys = 0;
+    for (const WCHAR *ep = enum_buf; en > 0 && *ep; ep += wcslen(ep) + 1) {
+        if (wcscmp(ep, L"TitaniaDSN459") == 0) saw_user = 1;
+        if (wcscmp(ep, L"TitaniaSysDSN459") == 0) saw_sys = 1;
+    }
+    CHECK(saw_user == 1 && saw_sys == 1, "ODBC_BOTH_DSN enum missed user=%d sys=%d", saw_user, saw_sys);
+
+    /* #23: SQLConfigDataSourceW accepts ODBC_REMOVE_DEFAULT_DSN (7) */
+    CHECK(p_SQLConfigDataSourceW(NULL, 7 /* ODBC_REMOVE_DEFAULT_DSN */, NULL, NULL) == TRUE,
+          "SQLConfigDataSourceW(ODBC_REMOVE_DEFAULT_DSN) failed");
+
+    /* Cleanup DSNs & driver */
+    CHECK(p_SQLSetConfigMode(ODBC_USER_DSN) == TRUE, "SQLSetConfigMode(USER) cleanup failed");
     CHECK(p_SQLRemoveDSNFromIniW(L"TitaniaDSN459") == TRUE, "SQLRemoveDSNFromIniW failed");
+    CHECK(p_SQLSetConfigMode(ODBC_SYSTEM_DSN) == TRUE, "SQLSetConfigMode(SYSTEM) cleanup failed");
+    CHECK(p_SQLRemoveDSNFromIniW(L"TitaniaSysDSN459") == TRUE, "SQLRemoveDSNFromIniW(Sys) failed");
     CHECK(p_SQLRemoveDriverW(L"TitaniaMockDriver459", FALSE, &drv_usage) == TRUE, "SQLRemoveDriverW failed");
     CHECK(p_SQLSetConfigMode(ODBC_BOTH_DSN) == TRUE, "SQLSetConfigMode(BOTH) failed");
 
-    /* File DSN round-trip */
+    /* File DSN round-trip + #3 long >300-char value via ANSI SQLReadFileDSN */
     WCHAR wtmp[MAX_PATH] = {0}, fdsn[MAX_PATH] = {0};
     GetTempPathW(MAX_PATH, wtmp);
     wsprintfW(fdsn, L"%sp4_db_459_%lu.dsn", wtmp, GetCurrentProcessId());
     DeleteFileW(fdsn);
     CHECK(p_SQLWriteFileDSNW(fdsn, L"ODBC", L"DRIVER", L"SQLite3") == TRUE, "SQLWriteFileDSNW failed");
+    WCHAR long_val[321];
+    for (int i = 0; i < 320; ++i) long_val[i] = (WCHAR)(L'A' + (i % 26));
+    long_val[320] = 0;
+    CHECK(p_SQLWriteFileDSNW(fdsn, L"ODBC", L"LONGVAL", long_val) == TRUE, "SQLWriteFileDSNW(LONGVAL) failed");
     WCHAR fval[64] = {0};
     WORD flen = 0;
     CHECK(p_SQLReadFileDSNW(fdsn, L"ODBC", L"DRIVER", fval, 64, &flen) == TRUE && wcscmp(fval, L"SQLite3") == 0,
           "SQLReadFileDSNW got %ls", fval);
+    char fdsn_a[MAX_PATH] = {0};
+    WideCharToMultiByte(CP_ACP, 0, fdsn, -1, fdsn_a, MAX_PATH, NULL, NULL);
+    flen = 0;
+    CHECK(p_SQLReadFileDSN(fdsn_a, "ODBC", "LONGVAL", NULL, 0, &flen) == TRUE && flen == 320,
+          "SQLReadFileDSN(A) size query got %u", flen);
+    char small_a[16] = {0};
+    flen = 0;
+    CHECK(p_SQLReadFileDSN(fdsn_a, "ODBC", "LONGVAL", small_a, 16, &flen) == TRUE && flen == 320 &&
+          strlen(small_a) == 15 && strncmp(small_a, "ABCDEFGHIJKLMNO", 15) == 0,
+          "SQLReadFileDSN(A) small buf got len=%u str=%s", flen, small_a);
     DeleteFileW(fdsn);
 
     /* Free handles in proper order + invalid handle safety */
     CHECK(cu_free_stmt(stmt, 1 /* SQL_DROP */) == SQL_SUCCESS, "odbccu32 SQLFreeStmt(DROP) failed");
-    CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) failed");
+    if (desc1) CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc1) == SQL_SUCCESS, "FreeHandle(DESC1) failed");
     CHECK(p_SQLFreeHandle(SQL_HANDLE_DESC, desc2) == SQL_SUCCESS, "FreeHandle(DESC2) failed");
     CHECK(p_SQLFreeHandle(SQL_HANDLE_DBC, dbc) == SQL_SUCCESS, "FreeHandle(DBC) failed");
     CHECK(p_SQLFreeHandle(SQL_HANDLE_ENV, env) == SQL_SUCCESS, "FreeHandle(ENV) failed");

@@ -547,11 +547,33 @@ static inline bool probe_cstr_opt(const char *s, size_t max_len = 1u << 20)
     return tt_safe_strnlen(s, 1, max_len, &len);
 }
 
+static inline bool probe_cstr_n(const char *s, int n)
+{
+    if (!s) return true;
+    if (n < 0) return probe_cstr_opt(s);
+    if (n == 0) return true;
+    size_t len = 0;
+    return tt_safe_strnlen(s, 1, static_cast<size_t>(n), &len);
+}
+
 static inline bool probe_wstr_opt(const void *s, size_t max_chars = 1u << 19)
 {
     if (!s) return true;
     size_t len = 0;
     return tt_safe_wcsnlen(static_cast<const WCHAR *>(s), max_chars, &len);
+}
+
+static inline bool probe_wstr_n(const void *s, int n_bytes)
+{
+    if (!s) return true;
+    if (n_bytes < 0) return probe_wstr_opt(s);
+    if (n_bytes == 0) return true;
+    if (n_bytes == 1) {
+        NTSTATUS st = 0;
+        return tt_probe_read_range(s, 1, &st);
+    }
+    size_t chars = 0;
+    return tt_safe_wcsnlen(static_cast<const WCHAR *>(s), static_cast<size_t>(n_bytes) / sizeof(WCHAR), &chars);
 }
 
 static inline bool probe_out_ptr(void *p, size_t sz)
@@ -657,69 +679,68 @@ static std::string translate_sqlite_path_utf8(const char *in)
     return std::string(in);
 }
 
-/* ---- Destructor trampoline registry (for bind_*, result_*, auxdata, clientdata) ---- */
-struct DestructorReg {
-    GuestDestructor fn;
-    bool fired;
-};
-
+/* ---- Static SysV->WINAPI destructor trampoline pool (keyed by GuestDestructor) ---- */
+constexpr size_t MAX_DTOR_SLOTS = 256;
 pthread_mutex_t g_dtor_mutex = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<void *, std::deque<std::shared_ptr<DestructorReg>>> g_dtor_map;
+GuestDestructor g_dtor_slots[MAX_DTOR_SLOTS] = {};
 
-static void sysv_destructor_trampoline(void *p)
+template <size_t I>
+static void sysv_dtor_slot(void *p)
 {
-    GuestDestructor fn = nullptr;
-    {
-        tt::ScopedLock lk(g_dtor_mutex);
-        auto it = g_dtor_map.find(p);
-        if (it != g_dtor_map.end() && !it->second.empty()) {
-            auto reg = it->second.front();
-            it->second.pop_front();
-            if (it->second.empty()) g_dtor_map.erase(it);
-            reg->fired = true;
-            fn = reg->fn;
-        }
-    }
+    GuestDestructor fn = __atomic_load_n(&g_dtor_slots[I], __ATOMIC_ACQUIRE);
     if (fn) fn(p);
 }
 
-static HostDestructor prepare_destructor(const void *data, GuestDestructor xDel, std::shared_ptr<DestructorReg> &out_reg)
+template <size_t... Is>
+static constexpr std::array<HostDestructor, sizeof...(Is)> make_dtor_table(std::index_sequence<Is...>)
+{
+    return { &sysv_dtor_slot<Is>... };
+}
+static const auto g_dtor_tramps = make_dtor_table(std::make_index_sequence<MAX_DTOR_SLOTS>{});
+
+static bool is_dtor_trampoline(HostDestructor fn)
+{
+    for (HostDestructor t : g_dtor_tramps) {
+        if (t == fn) return true;
+    }
+    return false;
+}
+
+static bool resolve_destructor(GuestDestructor xDel, HostDestructor &out_hd)
 {
     uintptr_t v = reinterpret_cast<uintptr_t>(xDel);
-    if (v == SQLITE_STATIC_VAL) return reinterpret_cast<HostDestructor>(SQLITE_STATIC_VAL);
-    if (v == SQLITE_TRANSIENT_VAL) return reinterpret_cast<HostDestructor>(SQLITE_TRANSIENT_VAL);
-    if (!data) return reinterpret_cast<HostDestructor>(SQLITE_STATIC_VAL);
-
-    out_reg = std::make_shared<DestructorReg>();
-    out_reg->fn = xDel;
-    out_reg->fired = false;
-    {
-        tt::ScopedLock lk(g_dtor_mutex);
-        g_dtor_map[const_cast<void *>(data)].push_back(out_reg);
+    if (v == SQLITE_STATIC_VAL) {
+        out_hd = reinterpret_cast<HostDestructor>(SQLITE_STATIC_VAL);
+        return true;
     }
-    return sysv_destructor_trampoline;
-}
-
-static void rollback_destructor_if_unfired(const void *data, const std::shared_ptr<DestructorReg> &reg)
-{
-    if (!reg || !data) return;
+    if (v == SQLITE_TRANSIENT_VAL) {
+        out_hd = reinterpret_cast<HostDestructor>(SQLITE_TRANSIENT_VAL);
+        return true;
+    }
     tt::ScopedLock lk(g_dtor_mutex);
-    if (reg->fired) return;
-    auto it = g_dtor_map.find(const_cast<void *>(data));
-    if (it != g_dtor_map.end()) {
-        auto &q = it->second;
-        for (auto qit = q.begin(); qit != q.end(); ++qit) {
-            if (qit->get() == reg.get()) {
-                q.erase(qit);
-                break;
-            }
+    size_t free_idx = MAX_DTOR_SLOTS;
+    for (size_t i = 0; i < MAX_DTOR_SLOTS; ++i) {
+        if (g_dtor_slots[i] == xDel) {
+            out_hd = g_dtor_tramps[i];
+            return true;
         }
-        if (q.empty()) g_dtor_map.erase(it);
+        if (free_idx == MAX_DTOR_SLOTS && !g_dtor_slots[i]) free_idx = i;
     }
+    if (free_idx == MAX_DTOR_SLOTS) return false;
+    __atomic_store_n(&g_dtor_slots[free_idx], xDel, __ATOMIC_RELEASE);
+    out_hd = g_dtor_tramps[free_idx];
+    return true;
 }
 
-/* ---- Per-DB hook trampolines ---- */
+/* ---- Per-DB hook trampolines & R-Tree geometry ownership ---- */
+struct RtreeGeomCtx {
+    GuestRtreeGeomCb fn;
+    void *ctx;
+};
+
 struct DbHooks {
+    bool zombie_sentinel_attached = false;
+
     GuestBusyCb busy_cb = nullptr;
     void *busy_arg = nullptr;
 
@@ -755,10 +776,35 @@ struct DbHooks {
 
     GuestCollNeeded16Cb coll_needed16_cb = nullptr;
     void *coll_needed16_arg = nullptr;
+
+    std::vector<std::unique_ptr<RtreeGeomCtx>> rtree_geoms;
 };
 
 pthread_mutex_t g_hooks_mutex = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<sqlite3 *, std::shared_ptr<DbHooks>> g_db_hooks;
+
+static void erase_db_hooks(sqlite3 *db)
+{
+    std::shared_ptr<DbHooks> doomed;
+    {
+        tt::ScopedLock lk(g_hooks_mutex);
+        auto it = g_db_hooks.find(db);
+        if (it != g_db_hooks.end()) {
+            doomed = std::move(it->second);
+            g_db_hooks.erase(it);
+        }
+    }
+}
+
+static void sysv_db_hooks_cleanup(void *p)
+{
+    erase_db_hooks(static_cast<sqlite3 *>(p));
+}
+
+static int sysv_zombie_dummy_coll(void *, int, const void *, int, const void *)
+{
+    return 0;
+}
 
 static std::shared_ptr<DbHooks> get_or_create_db_hooks(sqlite3 *db)
 {
@@ -766,12 +812,6 @@ static std::shared_ptr<DbHooks> get_or_create_db_hooks(sqlite3 *db)
     auto &slot = g_db_hooks[db];
     if (!slot) slot = std::make_shared<DbHooks>();
     return slot;
-}
-
-static void erase_db_hooks(sqlite3 *db)
-{
-    tt::ScopedLock lk(g_hooks_mutex);
-    g_db_hooks.erase(db);
 }
 
 static int sysv_busy_tramp(void *p, int count)
@@ -1078,22 +1118,38 @@ static void sysv_coll_dtor(void *p)
 }
 
 /* ---- R-Tree callback trampolines ---- */
-struct RtreeGeomCtx {
-    GuestRtreeGeomCb fn;
-    void *ctx;
+/* Common 5-field header of both sqlite3_rtree_geometry and sqlite3_rtree_query_info */
+struct RtreeCommonHdr {
+    void *pContext;
+    int nParam;
+    sqlite3_rtree_dbl *aParam;
+    void *pUser;
+    HostDestructor xDelUser;
 };
+
+static void wrap_rtree_del_user(RtreeCommonHdr *hdr)
+{
+    if (!hdr || !hdr->xDelUser) return;
+    if (is_dtor_trampoline(hdr->xDelUser)) return;
+    HostDestructor hd = nullptr;
+    if (resolve_destructor(reinterpret_cast<GuestDestructor>(hdr->xDelUser), hd)) {
+        hdr->xDelUser = hd;
+    } else {
+        hdr->xDelUser = nullptr;
+    }
+}
 
 static int sysv_rtree_geom_tramp(sqlite3_rtree_geometry *g, int nCoord, sqlite3_rtree_dbl *aCoord, int *pRes)
 {
-    /* sqlite3_rtree_geometry's first field is void *pContext */
     if (!g) return SQLITE_ERROR_;
-    auto **pCtxSlot = reinterpret_cast<void **>(g);
-    auto *rc = static_cast<RtreeGeomCtx *>(*pCtxSlot);
+    auto *hdr = reinterpret_cast<RtreeCommonHdr *>(g);
+    auto *rc = static_cast<RtreeGeomCtx *>(hdr->pContext);
     if (!rc || !rc->fn) return SQLITE_ERROR_;
-    void *saved = *pCtxSlot;
-    *pCtxSlot = rc->ctx;
+    void *saved = hdr->pContext;
+    hdr->pContext = rc->ctx;
     int r = rc->fn(g, nCoord, aCoord, pRes);
-    *pCtxSlot = saved;
+    wrap_rtree_del_user(hdr);
+    hdr->pContext = saved;
     return r;
 }
 
@@ -1101,18 +1157,20 @@ struct RtreeQueryCtx {
     GuestRtreeQueryCb fn;
     GuestDestructor dtor;
     void *ctx;
+    std::shared_ptr<bool> dtor_ran;
 };
 
 static int sysv_rtree_query_tramp(sqlite3_rtree_query_info *info)
 {
     if (!info) return SQLITE_ERROR_;
-    auto **pCtxSlot = reinterpret_cast<void **>(info);
-    auto *rc = static_cast<RtreeQueryCtx *>(*pCtxSlot);
+    auto *hdr = reinterpret_cast<RtreeCommonHdr *>(info);
+    auto *rc = static_cast<RtreeQueryCtx *>(hdr->pContext);
     if (!rc || !rc->fn) return SQLITE_ERROR_;
-    void *saved = *pCtxSlot;
-    *pCtxSlot = rc->ctx;
+    void *saved = hdr->pContext;
+    hdr->pContext = rc->ctx;
     int r = rc->fn(info);
-    *pCtxSlot = saved;
+    wrap_rtree_del_user(hdr);
+    hdr->pContext = saved;
     return r;
 }
 
@@ -1120,6 +1178,7 @@ static void sysv_rtree_query_dtor(void *p)
 {
     auto *rc = static_cast<RtreeQueryCtx *>(p);
     if (!rc) return;
+    if (rc->dtor_ran) *rc->dtor_ran = true;
     GuestDestructor d = rc->dtor;
     void *c = rc->ctx;
     delete rc;
@@ -1127,11 +1186,46 @@ static void sysv_rtree_query_dtor(void *p)
 }
 
 /* ---- Virtual table module wrapper ---- */
+constexpr size_t MAX_SHADOW_SLOTS = 32;
+using GuestShadowNameCb = int (WINAPI *)(const char *);
+using HostShadowNameCb = int (*)(const char *);
+pthread_mutex_t g_shadow_mutex = PTHREAD_MUTEX_INITIALIZER;
+GuestShadowNameCb g_shadow_slots[MAX_SHADOW_SLOTS] = {};
+
+template <size_t I>
+static int sysv_shadow_slot(const char *zName)
+{
+    GuestShadowNameCb fn = __atomic_load_n(&g_shadow_slots[I], __ATOMIC_ACQUIRE);
+    return fn ? fn(zName) : 0;
+}
+
+template <size_t... Is>
+static constexpr std::array<HostShadowNameCb, sizeof...(Is)> make_shadow_table(std::index_sequence<Is...>)
+{
+    return { &sysv_shadow_slot<Is>... };
+}
+static const auto g_shadow_tramps = make_shadow_table(std::make_index_sequence<MAX_SHADOW_SLOTS>{});
+
+static HostShadowNameCb alloc_shadow_tramp(GuestShadowNameCb fn)
+{
+    if (!fn) return nullptr;
+    tt::ScopedLock lk(g_shadow_mutex);
+    size_t free_idx = MAX_SHADOW_SLOTS;
+    for (size_t i = 0; i < MAX_SHADOW_SLOTS; ++i) {
+        if (g_shadow_slots[i] == fn) return g_shadow_tramps[i];
+        if (free_idx == MAX_SHADOW_SLOTS && !g_shadow_slots[i]) free_idx = i;
+    }
+    if (free_idx == MAX_SHADOW_SLOTS) return nullptr;
+    __atomic_store_n(&g_shadow_slots[free_idx], fn, __ATOMIC_RELEASE);
+    return g_shadow_tramps[free_idx];
+}
+
 struct ModWrap {
     HostSqlite3Module host_mod{};
     GuestSqlite3Module guest_mod{};
     void *guest_client = nullptr;
     GuestDestructor guest_dtor = nullptr;
+    std::vector<FuncCtx *> find_func_ctxs;
 };
 
 pthread_mutex_t g_vtab_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1311,6 +1405,37 @@ static int sysv_vtab_rollback_to(sqlite3_vtab *vt, int n)
     return (mw && mw->guest_mod.xRollbackTo) ? mw->guest_mod.xRollbackTo(vt, n) : SQLITE_OK_;
 }
 
+static int sysv_vtab_find_function(
+    sqlite3_vtab *vt, int nArg, const char *zName,
+    void (**pxFunc)(sqlite3_context *, int, sqlite3_value **), void **ppArg)
+{
+    ModWrap *mw = lookup_vtab_wrap(vt);
+    if (!mw || !mw->guest_mod.xFindFunction) return 0;
+    GuestFuncCb gfn = nullptr;
+    void *garg = nullptr;
+    int r = mw->guest_mod.xFindFunction(vt, nArg, zName, &gfn, &garg);
+    if (r && gfn) {
+        auto *fc = new (std::nothrow) FuncCtx();
+        if (!fc) return 0;
+        fc->guest_pApp = garg;
+        fc->xFunc = gfn;
+        {
+            tt::ScopedLock lk(g_func_ctx_mutex);
+            g_func_ctx_set.insert(fc);
+        }
+        {
+            tt::ScopedLock lk(g_vtab_mutex);
+            mw->find_func_ctxs.push_back(fc);
+        }
+        if (pxFunc) *pxFunc = sysv_func_xFunc;
+        if (ppArg) *ppArg = fc;
+    } else {
+        if (pxFunc) *pxFunc = nullptr;
+        if (ppArg) *ppArg = nullptr;
+    }
+    return r;
+}
+
 static int sysv_vtab_integrity(sqlite3_vtab *vt, const char *zSchema, const char *zTabName, int mFlags, char **pzErr)
 {
     ModWrap *mw = lookup_vtab_wrap(vt);
@@ -1321,15 +1446,41 @@ static void sysv_vtab_mod_dtor(void *p)
 {
     auto *mw = static_cast<ModWrap *>(p);
     if (!mw) return;
+    std::vector<FuncCtx *> fcs;
+    {
+        tt::ScopedLock lk(g_vtab_mutex);
+        for (auto it = g_vtab_map.begin(); it != g_vtab_map.end(); ) {
+            if (it->second == mw) it = g_vtab_map.erase(it);
+            else ++it;
+        }
+        for (auto it = g_vtab_cursor_map.begin(); it != g_vtab_cursor_map.end(); ) {
+            if (it->second == mw) it = g_vtab_cursor_map.erase(it);
+            else ++it;
+        }
+        fcs.swap(mw->find_func_ctxs);
+    }
+    if (!fcs.empty()) {
+        tt::ScopedLock lk(g_func_ctx_mutex);
+        for (FuncCtx *fc : fcs) {
+            g_func_ctx_set.erase(fc);
+            tt::kill_magic(fc->magic);
+            delete fc;
+        }
+    }
     GuestDestructor d = mw->guest_dtor;
     void *c = mw->guest_client;
     delete mw;
     if (d) d(c);
 }
 
+/* ---- Known host VFS registry ---- */
+pthread_mutex_t g_vfs_mutex = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<sqlite3_vfs *> g_host_vfs_set;
+
 /* ---- Global auto_extension / memory_alarm / config_log trampolines ---- */
 constexpr size_t MAX_AUTO_EXT = 32;
 pthread_mutex_t g_global_cb_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_auto_ext_op_mutex = PTHREAD_MUTEX_INITIALIZER;
 GuestAutoExtCb g_auto_ext_slots[MAX_AUTO_EXT] = {};
 
 template <size_t I>
@@ -1445,19 +1596,33 @@ static void append_quoted_sql(std::string &out, const char *s, int max_chars, ch
 
 static std::string format_sqlite_va(const char *fmt, void *va_ptr)
 {
+    constexpr int64_t MAX_FIELD_LEN = 1 << 20;   /* 1 MiB per field */
+    constexpr size_t MAX_TOTAL_LEN = 8u << 20;   /* 8 MiB total cap */
+
     std::string out;
     if (!fmt || !probe_cstr_opt(fmt)) return out;
     WinVaReader va(va_ptr);
+
+    auto append_bounded = [&](const char *data, size_t n) {
+        if (out.size() >= MAX_TOTAL_LEN || n == 0) return;
+        size_t take = std::min(n, MAX_TOTAL_LEN - out.size());
+        out.append(data, take);
+    };
+    auto append_chars = [&](size_t n, char ch) {
+        if (out.size() >= MAX_TOTAL_LEN || n == 0) return;
+        size_t take = std::min(n, MAX_TOTAL_LEN - out.size());
+        out.append(take, ch);
+    };
 
     for (const char *p = fmt; *p; ) {
         if (*p != '%') {
             const char *start = p;
             while (*p && *p != '%') ++p;
-            out.append(start, static_cast<size_t>(p - start));
+            append_bounded(start, static_cast<size_t>(p - start));
             continue;
         }
         ++p; /* skip '%' */
-        if (*p == '%') { out.push_back('%'); ++p; continue; }
+        if (*p == '%') { append_chars(1, '%'); ++p; continue; }
         if (!*p) break;
 
         /* Flags */
@@ -1474,45 +1639,52 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
         }
         (void)flag_alt;
 
-        /* Width */
-        int width = 0;
+        /* Width (64-bit accumulation, no INT_MIN/overflow UB) */
+        int64_t width = 0;
         bool has_width = false;
         if (*p == '*') {
-            width = va.next_slot<int>();
-            if (width < 0) { flag_minus = true; width = -width; }
+            int64_t w = static_cast<int64_t>(va.next_slot<int32_t>());
+            if (w < 0) { flag_minus = true; w = -w; }
+            width = std::min<int64_t>(w, MAX_FIELD_LEN);
             has_width = true;
             ++p;
         } else {
             while (*p >= '0' && *p <= '9') {
                 has_width = true;
-                width = width * 10 + (*p - '0');
+                if (width < MAX_FIELD_LEN) {
+                    width = width * 10 + (*p - '0');
+                    if (width > MAX_FIELD_LEN) width = MAX_FIELD_LEN;
+                }
                 ++p;
             }
         }
 
-        /* Precision */
-        int prec = -1;
+        /* Precision (64-bit accumulation, clamped) */
+        int64_t prec = -1;
         if (*p == '.') {
             ++p;
             prec = 0;
             if (*p == '*') {
-                prec = va.next_slot<int>();
+                int64_t pr = static_cast<int64_t>(va.next_slot<int32_t>());
+                prec = pr < 0 ? -1 : std::min<int64_t>(pr, MAX_FIELD_LEN);
                 ++p;
             } else {
                 while (*p >= '0' && *p <= '9') {
-                    prec = prec * 10 + (*p - '0');
+                    if (prec < MAX_FIELD_LEN) {
+                        prec = prec * 10 + (*p - '0');
+                        if (prec > MAX_FIELD_LEN) prec = MAX_FIELD_LEN;
+                    }
                     ++p;
                 }
             }
         }
 
-        /* Length modifier */
-        int len_mod = 0; /* 0=default, 1=l, 2=ll, -1=h, 3=z */
+        /* Length modifier (note: '%z' is a SQLite conversion specifier, NOT a length modifier!) */
+        int len_mod = 0; /* 0=default, 1=l, 2=ll, -1=h */
         if (p[0] == 'l' && p[1] == 'l') { len_mod = 2; p += 2; }
         else if (p[0] == 'l') { len_mod = 1; ++p; }
         else if (p[0] == 'h' && p[1] == 'h') { len_mod = -1; p += 2; }
         else if (p[0] == 'h') { len_mod = -1; ++p; }
-        else if (p[0] == 'z') { len_mod = 3; ++p; }
         else if (p[0] == 'I' && p[1] == '6' && p[2] == '4') { len_mod = 2; p += 3; }
 
         char spec = *p ? *p++ : '\0';
@@ -1533,37 +1705,38 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             return f;
         };
 
-        char tmp[512];
+        auto emit_printf = [&](const std::string &f, auto val) {
+            char tmp[512];
+            int n = snprintf(tmp, sizeof(tmp), f.c_str(), val);
+            if (n <= 0) return;
+            if (static_cast<size_t>(n) < sizeof(tmp)) {
+                append_bounded(tmp, static_cast<size_t>(n));
+                return;
+            }
+            size_t need = std::min<size_t>(static_cast<size_t>(n), static_cast<size_t>(MAX_FIELD_LEN));
+            std::string dyn(need + 1, '\0');
+            int n2 = snprintf(&dyn[0], dyn.size(), f.c_str(), val);
+            if (n2 > 0) append_bounded(dyn.data(), std::min<size_t>(static_cast<size_t>(n2), need));
+        };
+
         switch (spec) {
         case 'd':
         case 'i': {
-            int64_t val = 0;
-            if (len_mod == 2) val = va.next_slot<int64_t>();
-            else if (len_mod == 3) val = static_cast<int64_t>(va.next_slot<ssize_t>());
-            else val = static_cast<int64_t>(va.next_slot<int32_t>()); /* Windows long is 32-bit! */
-            std::string f = build_num_fmt("ll", 'd');
-            int n = snprintf(tmp, sizeof(tmp), f.c_str(), static_cast<long long>(val));
-            if (n > 0) out.append(tmp, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(tmp) - 1))));
+            int64_t val = (len_mod == 2) ? va.next_slot<int64_t>() : static_cast<int64_t>(va.next_slot<int32_t>());
+            emit_printf(build_num_fmt("ll", 'd'), static_cast<long long>(val));
             break;
         }
         case 'u':
         case 'o':
         case 'x':
         case 'X': {
-            uint64_t val = 0;
-            if (len_mod == 2) val = va.next_slot<uint64_t>();
-            else if (len_mod == 3) val = static_cast<uint64_t>(va.next_slot<size_t>());
-            else val = static_cast<uint64_t>(va.next_slot<uint32_t>());
-            std::string f = build_num_fmt("ll", spec);
-            int n = snprintf(tmp, sizeof(tmp), f.c_str(), static_cast<unsigned long long>(val));
-            if (n > 0) out.append(tmp, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(tmp) - 1))));
+            uint64_t val = (len_mod == 2) ? va.next_slot<uint64_t>() : static_cast<uint64_t>(va.next_slot<uint32_t>());
+            emit_printf(build_num_fmt("ll", spec), static_cast<unsigned long long>(val));
             break;
         }
         case 'p': {
             uintptr_t val = reinterpret_cast<uintptr_t>(va.next_slot<void *>());
-            std::string f = build_num_fmt("ll", 'X');
-            int n = snprintf(tmp, sizeof(tmp), f.c_str(), static_cast<unsigned long long>(val));
-            if (n > 0) out.append(tmp, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(tmp) - 1))));
+            emit_printf(build_num_fmt("ll", 'X'), static_cast<unsigned long long>(val));
             break;
         }
         case 'f':
@@ -1573,31 +1746,33 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
         case 'g':
         case 'G': {
             double val = va.next_slot<double>();
-            std::string f = build_num_fmt("", spec);
-            int n = snprintf(tmp, sizeof(tmp), f.c_str(), val);
-            if (n > 0) out.append(tmp, static_cast<size_t>(std::min<int>(n, static_cast<int>(sizeof(tmp) - 1))));
+            emit_printf(build_num_fmt("", spec), val);
             break;
         }
         case 'c': {
             int ch = va.next_slot<int>();
-            int repeat = prec > 0 ? prec : 1;
-            int pad = (has_width && width > repeat) ? (width - repeat) : 0;
-            if (!flag_minus && pad > 0) out.append(static_cast<size_t>(pad), ' ');
-            out.append(static_cast<size_t>(repeat), static_cast<char>(ch & 0xFF));
-            if (flag_minus && pad > 0) out.append(static_cast<size_t>(pad), ' ');
+            size_t repeat = prec > 0 ? static_cast<size_t>(prec) : 1u;
+            size_t pad = (has_width && static_cast<size_t>(width) > repeat) ? (static_cast<size_t>(width) - repeat) : 0u;
+            if (!flag_minus && pad > 0) append_chars(pad, ' ');
+            append_chars(repeat, static_cast<char>(ch & 0xFF));
+            if (flag_minus && pad > 0) append_chars(pad, ' ');
             break;
         }
         case 's':
         case 'z': {
             char *s = va.next_slot<char *>();
-            const char *src = (s && probe_cstr_opt(s)) ? s : "";
+            bool valid_s = (s != nullptr) && probe_cstr_opt(s);
+            const char *src = valid_s ? s : "";
             size_t slen = strlen(src);
             if (prec >= 0 && static_cast<size_t>(prec) < slen) slen = static_cast<size_t>(prec);
-            int pad = (has_width && static_cast<size_t>(width) > slen) ? static_cast<int>(static_cast<size_t>(width) - slen) : 0;
-            if (!flag_minus && pad > 0) out.append(static_cast<size_t>(pad), ' ');
-            out.append(src, slen);
-            if (flag_minus && pad > 0) out.append(static_cast<size_t>(pad), ' ');
-            if (spec == 'z' && s && sq()->free_fn) sq()->free_fn(s);
+            size_t pad = (has_width && static_cast<size_t>(width) > slen) ? (static_cast<size_t>(width) - slen) : 0u;
+            if (!flag_minus && pad > 0) append_chars(pad, ' ');
+            append_bounded(src, slen);
+            if (flag_minus && pad > 0) append_chars(pad, ' ');
+            if (spec == 'z' && valid_s) {
+                if (sq()->free_fn) sq()->free_fn(s);
+                else free(s);
+            }
             break;
         }
         case 'q':
@@ -1608,11 +1783,11 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             char qch = (spec == 'w') ? '"' : '\'';
             bool wrap = (spec == 'Q');
             std::string piece;
-            append_quoted_sql(piece, s, prec, qch, wrap);
-            int pad = (has_width && static_cast<size_t>(width) > piece.size()) ? static_cast<int>(static_cast<size_t>(width) - piece.size()) : 0;
-            if (!flag_minus && pad > 0) out.append(static_cast<size_t>(pad), ' ');
-            out.append(piece);
-            if (flag_minus && pad > 0) out.append(static_cast<size_t>(pad), ' ');
+            append_quoted_sql(piece, s, prec >= 0 ? static_cast<int>(prec) : -1, qch, wrap);
+            size_t pad = (has_width && static_cast<size_t>(width) > piece.size()) ? (static_cast<size_t>(width) - piece.size()) : 0u;
+            if (!flag_minus && pad > 0) append_chars(pad, ' ');
+            append_bounded(piece.data(), piece.size());
+            if (flag_minus && pad > 0) append_chars(pad, ' ');
             break;
         }
         case 'n': {
@@ -1623,8 +1798,8 @@ static std::string format_sqlite_va(const char *fmt, void *va_ptr)
             break;
         }
         default:
-            out.push_back('%');
-            out.push_back(spec);
+            append_chars(1, '%');
+            append_chars(1, spec);
             break;
         }
     }
@@ -1660,6 +1835,7 @@ static WINAPI int tt_sqlite3_auto_extension(void (WINAPI *xEntryPoint)(void))
     if (!h->auto_extension) return SQLITE_ERROR_;
     if (!xEntryPoint) return SQLITE_MISUSE_;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
+    tt::ScopedLock op_lk(g_auto_ext_op_mutex);
     size_t idx = MAX_AUTO_EXT;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
@@ -1729,11 +1905,9 @@ static WINAPI int tt_sqlite3_bind_blob(sqlite3_stmt *stmt, int idx, const void *
     auto *h = sq();
     if (!h->bind_blob) return SQLITE_ERROR_;
     if (val && n > 0 && !probe_in_ptr(val, static_cast<size_t>(n))) return SQLITE_MISUSE_;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(val, xDel, reg);
-    int r = h->bind_blob(stmt, idx, val, n, hd);
-    if (r != SQLITE_OK_) rollback_destructor_if_unfired(val, reg);
-    return r;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    return h->bind_blob(stmt, idx, val, n, hd);
 }
 
 static WINAPI int tt_sqlite3_bind_blob64(sqlite3_stmt *stmt, int idx, const void *val, sqlite3_uint64 n, GuestDestructor xDel)
@@ -1741,11 +1915,9 @@ static WINAPI int tt_sqlite3_bind_blob64(sqlite3_stmt *stmt, int idx, const void
     auto *h = sq();
     if (!h->bind_blob64) return SQLITE_ERROR_;
     if (val && n > 0 && n <= (1ull << 30) && !probe_in_ptr(val, static_cast<size_t>(n))) return SQLITE_MISUSE_;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(val, xDel, reg);
-    int r = h->bind_blob64(stmt, idx, val, n, hd);
-    if (r != SQLITE_OK_) rollback_destructor_if_unfired(val, reg);
-    return r;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    return h->bind_blob64(stmt, idx, val, n, hd);
 }
 
 static WINAPI int tt_sqlite3_bind_double(sqlite3_stmt *stmt, int idx, double val)
@@ -1795,51 +1967,42 @@ static WINAPI int tt_sqlite3_bind_pointer(sqlite3_stmt *stmt, int idx, void *p, 
 {
     auto *h = sq();
     if (!h->bind_pointer || !probe_cstr_opt(type)) return SQLITE_ERROR_;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(p, xDel, reg);
-    int r = h->bind_pointer(stmt, idx, p, type, hd);
-    if (r != SQLITE_OK_) rollback_destructor_if_unfired(p, reg);
-    return r;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    return h->bind_pointer(stmt, idx, p, type, hd);
 }
 
 static WINAPI int tt_sqlite3_bind_text(sqlite3_stmt *stmt, int idx, const char *val, int n, GuestDestructor xDel)
 {
     auto *h = sq();
     if (!h->bind_text) return SQLITE_ERROR_;
-    if (val) {
-        if (n < 0 ? !probe_cstr_opt(val) : !probe_in_ptr(val, static_cast<size_t>(n))) return SQLITE_MISUSE_;
-    }
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(val, xDel, reg);
-    int r = h->bind_text(stmt, idx, val, n, hd);
-    if (r != SQLITE_OK_) rollback_destructor_if_unfired(val, reg);
-    return r;
+    if (val && !probe_cstr_n(val, n)) return SQLITE_MISUSE_;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    return h->bind_text(stmt, idx, val, n, hd);
 }
 
 static WINAPI int tt_sqlite3_bind_text16(sqlite3_stmt *stmt, int idx, const void *val, int n, GuestDestructor xDel)
 {
     auto *h = sq();
     if (!h->bind_text16) return SQLITE_ERROR_;
-    if (val) {
-        if (n < 0 ? !probe_wstr_opt(val) : !probe_in_ptr(val, static_cast<size_t>(n))) return SQLITE_MISUSE_;
-    }
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(val, xDel, reg);
-    int r = h->bind_text16(stmt, idx, val, n, hd);
-    if (r != SQLITE_OK_) rollback_destructor_if_unfired(val, reg);
-    return r;
+    if (val && !probe_wstr_n(val, n)) return SQLITE_MISUSE_;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    return h->bind_text16(stmt, idx, val, n, hd);
 }
 
 static WINAPI int tt_sqlite3_bind_text64(sqlite3_stmt *stmt, int idx, const char *val, sqlite3_uint64 n, GuestDestructor xDel, unsigned char enc)
 {
     auto *h = sq();
     if (!h->bind_text64) return SQLITE_ERROR_;
-    if (val && n > 0 && n <= (1ull << 30) && !probe_in_ptr(val, static_cast<size_t>(n))) return SQLITE_MISUSE_;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(val, xDel, reg);
-    int r = h->bind_text64(stmt, idx, val, n, hd, enc);
-    if (r != SQLITE_OK_) rollback_destructor_if_unfired(val, reg);
-    return r;
+    if (val && n > 0 && n <= (1ull << 30)) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(val, 1, static_cast<size_t>(n), &len)) return SQLITE_MISUSE_;
+    }
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    return h->bind_text64(stmt, idx, val, n, hd, enc);
 }
 
 static WINAPI int tt_sqlite3_bind_value(sqlite3_stmt *stmt, int idx, const sqlite3_value *val)
@@ -1926,19 +2089,21 @@ static WINAPI int tt_sqlite3_cancel_auto_extension(void (WINAPI *xEntryPoint)(vo
     auto *h = sq();
     if (!h->cancel_auto_extension || !xEntryPoint) return 0;
     auto fn = reinterpret_cast<GuestAutoExtCb>(xEntryPoint);
+    tt::ScopedLock op_lk(g_auto_ext_op_mutex);
     size_t idx = MAX_AUTO_EXT;
     {
         tt::ScopedLock lk(g_global_cb_mutex);
         for (size_t i = 0; i < MAX_AUTO_EXT; ++i) {
-            if (g_auto_ext_slots[i] == fn) {
-                idx = i;
-                g_auto_ext_slots[i] = nullptr;
-                break;
-            }
+            if (g_auto_ext_slots[i] == fn) { idx = i; break; }
         }
     }
     if (idx == MAX_AUTO_EXT) return 0;
-    return h->cancel_auto_extension(g_auto_ext_tramps[idx]);
+    int r = h->cancel_auto_extension(g_auto_ext_tramps[idx]);
+    {
+        tt::ScopedLock lk(g_global_cb_mutex);
+        g_auto_ext_slots[idx] = nullptr;
+    }
+    return r;
 }
 
 static WINAPI int tt_sqlite3_changes(sqlite3 *db)
@@ -1974,8 +2139,42 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
 {
     auto *h = sq();
     if (!h->close_v2) return SQLITE_OK_;
+    /* Attach a sentinel collation destructor right before close_v2 when db has hooks:
+     * SQLite invokes collation xDestroy inside sqlite3LeaveMutexAndCloseZombie() at
+     * true connection destruction (immediately if no unfinalized objects exist, or
+     * deferred until the final zombie statement/blob/backup is finalized/closed). */
+    bool sentinel_ok = false;
+    bool has_hooks = false;
+    if (db) {
+        std::shared_ptr<DbHooks> hk;
+        bool need_attach = false;
+        {
+            tt::ScopedLock lk(g_hooks_mutex);
+            auto it = g_db_hooks.find(db);
+            if (it != g_db_hooks.end()) {
+                has_hooks = true;
+                hk = it->second;
+                if (!hk->zombie_sentinel_attached) {
+                    hk->zombie_sentinel_attached = true;
+                    need_attach = true;
+                } else {
+                    sentinel_ok = true;
+                }
+            }
+        }
+        if (need_attach && h->create_collation_v2) {
+            if (h->create_collation_v2(db, "\x01__tt_zombie_life", 1 /* SQLITE_UTF8 */, db,
+                                       sysv_zombie_dummy_coll, sysv_db_hooks_cleanup) == SQLITE_OK_) {
+                sentinel_ok = true;
+            } else {
+                tt::ScopedLock lk(g_hooks_mutex);
+                hk->zombie_sentinel_attached = false;
+            }
+        }
+    }
+    bool no_stmts = (has_hooks && !sentinel_ok && db && h->next_stmt && h->next_stmt(db, nullptr) == nullptr);
     int r = h->close_v2(db);
-    if (r == SQLITE_OK_ && db) erase_db_hooks(db);
+    if (r == SQLITE_OK_ && db && no_stmts) erase_db_hooks(db);
     return r;
 }
 
@@ -2076,48 +2275,46 @@ static CDECL int tt_sqlite3_config(int op, ...)
     case 3: /* SQLITE_CONFIG_SERIALIZED */
         r = h->config(op);
         break;
-    case 6:  /* SQLITE_CONFIG_MEMSTATUS */
-    case 17: /* SQLITE_CONFIG_URI */
-    case 20: /* SQLITE_CONFIG_COVERING_INDEX_SCAN */
-    case 25: /* SQLITE_CONFIG_STMTJRNL_SPILL */
-    case 26: /* SQLITE_CONFIG_SMALL_MALLOC */
-    case 28: /* SQLITE_CONFIG_MEMDB_MAXSIZE */
-    case 29: /* SQLITE_CONFIG_ROWID_IN_VIEW */
-    {
-        if (op == 28) {
-            sqlite3_int64 v = __builtin_va_arg(ap, sqlite3_int64);
-            r = h->config(op, v);
-        } else {
-            int v = __builtin_va_arg(ap, int);
-            r = h->config(op, v);
-        }
+    case 6: /* SQLITE_CONFIG_SCRATCH (deprecated no-op) */
+    case 14: /* SQLITE_CONFIG_PCACHE (deprecated no-op) */
+    case 15: /* SQLITE_CONFIG_GETPCACHE (deprecated no-op) */
+        r = SQLITE_OK_;
         break;
-    }
-    case 7:  /* SQLITE_CONFIG_SCRATCH */
-    case 14: /* SQLITE_CONFIG_PAGECACHE */
+    case 7: /* SQLITE_CONFIG_PAGECACHE (void*, int sz, int N) */
+    case 8: /* SQLITE_CONFIG_HEAP (void*, int nByte, int minAlloc) */
     {
         void *buf = __builtin_va_arg(ap, void *);
-        int sz = __builtin_va_arg(ap, int);
-        int n = __builtin_va_arg(ap, int);
-        r = h->config(op, buf, sz, n);
+        int a1 = __builtin_va_arg(ap, int);
+        int a2 = __builtin_va_arg(ap, int);
+        r = h->config(op, buf, a1, a2);
         break;
     }
-    case 8: /* SQLITE_CONFIG_HEAP */
+    case 9:  /* SQLITE_CONFIG_MEMSTATUS (int) */
+    case 17: /* SQLITE_CONFIG_URI (int) */
+    case 20: /* SQLITE_CONFIG_COVERING_INDEX_SCAN (int) */
+    case 23: /* SQLITE_CONFIG_WIN32_HEAPSIZE (int) */
+    case 26: /* SQLITE_CONFIG_STMTJRNL_SPILL (int) */
+    case 27: /* SQLITE_CONFIG_SMALL_MALLOC (int) */
+    case 28: /* SQLITE_CONFIG_SORTERREF_SIZE (int) */
     {
-        void *buf = __builtin_va_arg(ap, void *);
-        int nByte = __builtin_va_arg(ap, int);
-        int minAlloc = __builtin_va_arg(ap, int);
-        r = h->config(op, buf, nByte, minAlloc);
+        int v = __builtin_va_arg(ap, int);
+        r = h->config(op, v);
         break;
     }
-    case 13: /* SQLITE_CONFIG_LOOKASIDE */
+    case 25: /* SQLITE_CONFIG_PMASZ (unsigned int) */
+    {
+        unsigned int v = __builtin_va_arg(ap, unsigned int);
+        r = h->config(op, v);
+        break;
+    }
+    case 13: /* SQLITE_CONFIG_LOOKASIDE (int, int) */
     {
         int sz = __builtin_va_arg(ap, int);
         int cnt = __builtin_va_arg(ap, int);
         r = h->config(op, sz, cnt);
         break;
     }
-    case 16: /* SQLITE_CONFIG_LOG */
+    case 16: /* SQLITE_CONFIG_LOG (xLog, void*) */
     {
         GuestLogCb cb = __builtin_va_arg(ap, GuestLogCb);
         void *arg = __builtin_va_arg(ap, void *);
@@ -2129,23 +2326,29 @@ static CDECL int tt_sqlite3_config(int op, ...)
         r = h->config(op, cb ? sysv_log_tramp : nullptr, nullptr);
         break;
     }
-    case 22: /* SQLITE_CONFIG_MMAP_SIZE */
+    case 22: /* SQLITE_CONFIG_MMAP_SIZE (sqlite3_int64, sqlite3_int64) */
     {
         sqlite3_int64 defSz = __builtin_va_arg(ap, sqlite3_int64);
         sqlite3_int64 maxSz = __builtin_va_arg(ap, sqlite3_int64);
         r = h->config(op, defSz, maxSz);
         break;
     }
-    case 23: /* SQLITE_CONFIG_WIN32_HEAPSIZE */
-    case 24: /* SQLITE_CONFIG_PCACHE_HDRSZ */
-    case 27: /* SQLITE_CONFIG_SORTERREF_SIZE */
+    case 29: /* SQLITE_CONFIG_MEMDB_MAXSIZE (sqlite3_int64) */
     {
-        void *p = __builtin_va_arg(ap, void *);
-        r = h->config(op, p);
+        sqlite3_int64 maxSz = __builtin_va_arg(ap, sqlite3_int64);
+        r = h->config(op, maxSz);
+        break;
+    }
+    case 24: /* SQLITE_CONFIG_PCACHE_HDRSZ (int*) */
+    case 30: /* SQLITE_CONFIG_ROWID_IN_VIEW (int*) */
+    {
+        int *pOut = __builtin_va_arg(ap, int *);
+        if (!pOut || !probe_out_ptr(pOut, sizeof(int))) r = SQLITE_MISUSE_;
+        else r = h->config(op, pOut);
         break;
     }
     default:
-        /* Unknown/custom vtable-struct opcodes (MALLOC/MUTEX/PCACHE) cannot safely cross SysV/ms_abi */
+        /* Unknown or custom vtable-struct opcodes (MALLOC/MUTEX/PCACHE2/SQLLOG) cannot safely cross ABI */
         r = SQLITE_ERROR_;
         break;
     }
@@ -2184,15 +2387,15 @@ static WINAPI int tt_sqlite3_create_collation_v2(sqlite3 *db, const char *zName,
     auto *h = sq();
     if (!h->create_collation_v2 || !db || !zName || !probe_cstr_opt(zName)) return SQLITE_MISUSE_;
     if (!xCompare) {
-        int r = h->create_collation_v2(db, zName, eTextRep, nullptr, nullptr, nullptr);
-        if (xDestroy) xDestroy(pArg);
-        return r;
+        /* Removing a collation: host SQLite invokes the previous collation's destructor if any;
+         * SQLite never invokes the newly-passed xDestroy when xCompare == NULL or on error. */
+        return h->create_collation_v2(db, zName, eTextRep, nullptr, nullptr, nullptr);
     }
     auto *cc = new (std::nothrow) CollCtx{ xCompare, xDestroy, pArg };
     if (!cc) return SQLITE_NOMEM_;
     int r = h->create_collation_v2(db, zName, eTextRep, cc, sysv_coll_cmp, sysv_coll_dtor);
     if (r != SQLITE_OK_) {
-        if (xDestroy) xDestroy(pArg);
+        /* Per SQLite spec, xDestroy is NOT called on create_collation_v2 failure (caller frees pArg). */
         delete cc;
     }
     return r;
@@ -2202,7 +2405,18 @@ static WINAPI sqlite3_filename tt_sqlite3_create_filename(const char *zDb, const
 {
     auto *h = sq();
     if (!h->create_filename || !probe_cstr_opt(zDb) || !probe_cstr_opt(zJournal) || !probe_cstr_opt(zWal)) return nullptr;
-    if (nParam > 0 && (!azParam || !probe_in_ptr(azParam, static_cast<size_t>(nParam) * 2 * sizeof(const char *)))) return nullptr;
+    if (nParam < 0) return nullptr;
+    if (nParam > 0) {
+        size_t nslots = 0, nbytes = 0;
+        if (!tt::checked_mul<size_t>(static_cast<size_t>(nParam), 2, &nslots) ||
+            !tt::checked_mul<size_t>(nslots, sizeof(const char *), &nbytes) ||
+            !azParam || !probe_in_ptr(azParam, nbytes)) {
+            return nullptr;
+        }
+        for (size_t i = 0; i < nslots; ++i) {
+            if (!probe_cstr_opt(azParam[i])) return nullptr;
+        }
+    }
     return h->create_filename(zDb, zJournal, zWal, nParam, azParam);
 }
 
@@ -2298,11 +2512,15 @@ static WINAPI int tt_sqlite3_create_module_v2(sqlite3 *db, const char *zName, co
     if (mw->guest_mod.xSync) hm.xSync = sysv_vtab_sync;
     if (mw->guest_mod.xCommit) hm.xCommit = sysv_vtab_commit;
     if (mw->guest_mod.xRollback) hm.xRollback = sysv_vtab_rollback;
+    if (mw->guest_mod.xFindFunction) hm.xFindFunction = sysv_vtab_find_function;
     if (mw->guest_mod.xRename) hm.xRename = sysv_vtab_rename;
     if (hm.iVersion >= 2) {
         if (mw->guest_mod.xSavepoint) hm.xSavepoint = sysv_vtab_savepoint;
         if (mw->guest_mod.xRelease) hm.xRelease = sysv_vtab_release;
         if (mw->guest_mod.xRollbackTo) hm.xRollbackTo = sysv_vtab_rollback_to;
+    }
+    if (hm.iVersion >= 3 && mw->guest_mod.xShadowName) {
+        hm.xShadowName = alloc_shadow_tramp(mw->guest_mod.xShadowName);
     }
     if (hm.iVersion >= 4 && mw->guest_mod.xIntegrity) hm.xIntegrity = sysv_vtab_integrity;
 
@@ -2377,14 +2595,16 @@ static CDECL int tt_sqlite3_db_config(sqlite3 *db, int op, ...)
         r = h->db_config(db, op, buf, sz, cnt);
         break;
     }
-    default: /* All boolean toggle DBCONFIG options take (int val, int *pOut) */
-    {
-        int val = __builtin_va_arg(ap, int);
-        int *pOut = __builtin_va_arg(ap, int *);
-        if (pOut && !probe_out_ptr(pOut, sizeof(int))) r = SQLITE_MISUSE_;
-        else r = h->db_config(db, op, val, pOut);
+    default:
+        if (op >= 1002 && op <= 1023) {
+            int val = __builtin_va_arg(ap, int);
+            int *pOut = __builtin_va_arg(ap, int *);
+            if (pOut && !probe_out_ptr(pOut, sizeof(int))) r = SQLITE_MISUSE_;
+            else r = h->db_config(db, op, val, pOut);
+        } else {
+            r = SQLITE_ERROR_;
+        }
         break;
-    }
     }
     tt_va_end(ap);
     return r;
@@ -2436,12 +2656,21 @@ static WINAPI int tt_sqlite3_deserialize(sqlite3 *db, const char *zSchema, unsig
 {
     auto *h = sq();
     if (!h->deserialize || !probe_cstr_opt(zSchema)) return SQLITE_ERROR_;
+    if (szDb < 0 || szBuf < 0) return SQLITE_MISUSE_;
+    if (pData && szDb > 0 && szDb <= (1ll << 30) && !probe_in_ptr(pData, static_cast<size_t>(szDb))) return SQLITE_MISUSE_;
     return h->deserialize(db, zSchema, pData, szDb, szBuf, mFlags);
 }
 static WINAPI int tt_sqlite3_drop_modules(sqlite3 *db, const char **azKeep)
 {
     auto *h = sq();
     if (!h->drop_modules) return SQLITE_ERROR_;
+    if (azKeep) {
+        for (size_t i = 0; i < 4096; ++i) {
+            if (!probe_in_ptr(azKeep + i, sizeof(const char *))) return SQLITE_MISUSE_;
+            if (!azKeep[i]) break;
+            if (!probe_cstr_opt(azKeep[i])) return SQLITE_MISUSE_;
+        }
+    }
     return h->drop_modules(db, azKeep);
 }
 static WINAPI int tt_sqlite3_enable_load_extension(sqlite3 *db, int onoff) { auto *h = sq(); return h->enable_load_extension ? h->enable_load_extension(db, onoff) : SQLITE_ERROR_; }
@@ -2475,7 +2704,7 @@ static WINAPI const char *tt_sqlite3_filename_database(sqlite3_filename f) { aut
 static WINAPI const char *tt_sqlite3_filename_journal(sqlite3_filename f) { auto *h = sq(); return h->filename_journal ? h->filename_journal(f) : nullptr; }
 static WINAPI const char *tt_sqlite3_filename_wal(sqlite3_filename f) { auto *h = sq(); return h->filename_wal ? h->filename_wal(f) : nullptr; }
 static WINAPI int tt_sqlite3_finalize(sqlite3_stmt *s) { auto *h = sq(); return h->finalize ? h->finalize(s) : SQLITE_OK_; }
-static WINAPI void tt_sqlite3_free(void *p) { auto *h = sq(); if (h->free_fn) h->free_fn(p); }
+static WINAPI void tt_sqlite3_free(void *p) { auto *h = sq(); if (h->free_fn) h->free_fn(p); else free(p); }
 static WINAPI void tt_sqlite3_free_filename(sqlite3_filename f) { auto *h = sq(); if (h->free_filename) h->free_filename(f); }
 static WINAPI void tt_sqlite3_free_table(char **res) { auto *h = sq(); if (h->free_table) h->free_table(res); }
 static WINAPI int tt_sqlite3_get_autocommit(sqlite3 *db) { auto *h = sq(); return h->get_autocommit ? h->get_autocommit(db) : 0; }
@@ -2626,42 +2855,42 @@ static WINAPI int tt_sqlite3_prepare(sqlite3 *db, const char *zSql, int nByte, s
 {
     auto *h = sq();
     if (!h->prepare || !probe_out_ptr(ppStmt, sizeof(*ppStmt)) || !probe_out_ptr(pzTail, sizeof(*pzTail))) return SQLITE_MISUSE_;
-    if (zSql && (nByte < 0 ? !probe_cstr_opt(zSql) : !probe_in_ptr(zSql, static_cast<size_t>(nByte)))) return SQLITE_MISUSE_;
+    if (zSql && !probe_cstr_n(zSql, nByte)) return SQLITE_MISUSE_;
     return h->prepare(db, zSql, nByte, ppStmt, pzTail);
 }
 static WINAPI int tt_sqlite3_prepare16(sqlite3 *db, const void *zSql, int nByte, sqlite3_stmt **ppStmt, const void **pzTail)
 {
     auto *h = sq();
     if (!h->prepare16 || !probe_out_ptr(ppStmt, sizeof(*ppStmt)) || !probe_out_ptr(pzTail, sizeof(*pzTail))) return SQLITE_MISUSE_;
-    if (zSql && (nByte < 0 ? !probe_wstr_opt(zSql) : !probe_in_ptr(zSql, static_cast<size_t>(nByte)))) return SQLITE_MISUSE_;
+    if (zSql && !probe_wstr_n(zSql, nByte)) return SQLITE_MISUSE_;
     return h->prepare16(db, zSql, nByte, ppStmt, pzTail);
 }
 static WINAPI int tt_sqlite3_prepare16_v2(sqlite3 *db, const void *zSql, int nByte, sqlite3_stmt **ppStmt, const void **pzTail)
 {
     auto *h = sq();
     if (!h->prepare16_v2 || !probe_out_ptr(ppStmt, sizeof(*ppStmt)) || !probe_out_ptr(pzTail, sizeof(*pzTail))) return SQLITE_MISUSE_;
-    if (zSql && (nByte < 0 ? !probe_wstr_opt(zSql) : !probe_in_ptr(zSql, static_cast<size_t>(nByte)))) return SQLITE_MISUSE_;
+    if (zSql && !probe_wstr_n(zSql, nByte)) return SQLITE_MISUSE_;
     return h->prepare16_v2(db, zSql, nByte, ppStmt, pzTail);
 }
 static WINAPI int tt_sqlite3_prepare16_v3(sqlite3 *db, const void *zSql, int nByte, unsigned int prepFlags, sqlite3_stmt **ppStmt, const void **pzTail)
 {
     auto *h = sq();
     if (!h->prepare16_v3 || !probe_out_ptr(ppStmt, sizeof(*ppStmt)) || !probe_out_ptr(pzTail, sizeof(*pzTail))) return SQLITE_MISUSE_;
-    if (zSql && (nByte < 0 ? !probe_wstr_opt(zSql) : !probe_in_ptr(zSql, static_cast<size_t>(nByte)))) return SQLITE_MISUSE_;
+    if (zSql && !probe_wstr_n(zSql, nByte)) return SQLITE_MISUSE_;
     return h->prepare16_v3(db, zSql, nByte, prepFlags, ppStmt, pzTail);
 }
 static WINAPI int tt_sqlite3_prepare_v2(sqlite3 *db, const char *zSql, int nByte, sqlite3_stmt **ppStmt, const char **pzTail)
 {
     auto *h = sq();
     if (!h->prepare_v2 || !probe_out_ptr(ppStmt, sizeof(*ppStmt)) || !probe_out_ptr(pzTail, sizeof(*pzTail))) return SQLITE_MISUSE_;
-    if (zSql && (nByte < 0 ? !probe_cstr_opt(zSql) : !probe_in_ptr(zSql, static_cast<size_t>(nByte)))) return SQLITE_MISUSE_;
+    if (zSql && !probe_cstr_n(zSql, nByte)) return SQLITE_MISUSE_;
     return h->prepare_v2(db, zSql, nByte, ppStmt, pzTail);
 }
 static WINAPI int tt_sqlite3_prepare_v3(sqlite3 *db, const char *zSql, int nByte, unsigned int prepFlags, sqlite3_stmt **ppStmt, const char **pzTail)
 {
     auto *h = sq();
     if (!h->prepare_v3 || !probe_out_ptr(ppStmt, sizeof(*ppStmt)) || !probe_out_ptr(pzTail, sizeof(*pzTail))) return SQLITE_MISUSE_;
-    if (zSql && (nByte < 0 ? !probe_cstr_opt(zSql) : !probe_in_ptr(zSql, static_cast<size_t>(nByte)))) return SQLITE_MISUSE_;
+    if (zSql && !probe_cstr_n(zSql, nByte)) return SQLITE_MISUSE_;
     return h->prepare_v3(db, zSql, nByte, prepFlags, ppStmt, pzTail);
 }
 
@@ -2709,11 +2938,12 @@ static WINAPI int tt_sqlite3_reset(sqlite3_stmt *s) { auto *h = sq(); return h->
 static WINAPI void tt_sqlite3_reset_auto_extension(void)
 {
     auto *h = sq();
+    tt::ScopedLock op_lk(g_auto_ext_op_mutex);
+    if (h->reset_auto_extension) h->reset_auto_extension();
     {
         tt::ScopedLock lk(g_global_cb_mutex);
         memset(g_auto_ext_slots, 0, sizeof(g_auto_ext_slots));
     }
-    if (h->reset_auto_extension) h->reset_auto_extension();
 }
 
 static WINAPI void tt_sqlite3_result_blob(sqlite3_context *ctx, const void *val, int n, GuestDestructor xDel)
@@ -2721,8 +2951,8 @@ static WINAPI void tt_sqlite3_result_blob(sqlite3_context *ctx, const void *val,
     auto *h = sq();
     if (!h->result_blob) return;
     if (val && n > 0 && !probe_in_ptr(val, static_cast<size_t>(n))) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(val, xDel, reg);
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_blob(ctx, val, n, hd);
 }
 static WINAPI void tt_sqlite3_result_blob64(sqlite3_context *ctx, const void *val, sqlite3_uint64 n, GuestDestructor xDel)
@@ -2730,8 +2960,8 @@ static WINAPI void tt_sqlite3_result_blob64(sqlite3_context *ctx, const void *va
     auto *h = sq();
     if (!h->result_blob64) return;
     if (val && n > 0 && n <= (1ull << 30) && !probe_in_ptr(val, static_cast<size_t>(n))) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(val, xDel, reg);
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_blob64(ctx, val, n, hd);
 }
 static WINAPI void tt_sqlite3_result_double(sqlite3_context *ctx, double v) { auto *h = sq(); if (h->result_double) h->result_double(ctx, v); }
@@ -2739,14 +2969,14 @@ static WINAPI void tt_sqlite3_result_error(sqlite3_context *ctx, const char *s, 
 {
     auto *h = sq();
     if (!h->result_error) return;
-    if (s && (n < 0 ? !probe_cstr_opt(s) : !probe_in_ptr(s, static_cast<size_t>(n)))) return;
+    if (s && !probe_cstr_n(s, n)) return;
     h->result_error(ctx, s, n);
 }
 static WINAPI void tt_sqlite3_result_error16(sqlite3_context *ctx, const void *s, int n)
 {
     auto *h = sq();
     if (!h->result_error16) return;
-    if (s && (n < 0 ? !probe_wstr_opt(s) : !probe_in_ptr(s, static_cast<size_t>(n)))) return;
+    if (s && !probe_wstr_n(s, n)) return;
     h->result_error16(ctx, s, n);
 }
 static WINAPI void tt_sqlite3_result_error_code(sqlite3_context *ctx, int code) { auto *h = sq(); if (h->result_error_code) h->result_error_code(ctx, code); }
@@ -2759,8 +2989,8 @@ static WINAPI void tt_sqlite3_result_pointer(sqlite3_context *ctx, void *p, cons
 {
     auto *h = sq();
     if (!h->result_pointer || !probe_cstr_opt(type)) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(p, xDel, reg);
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_pointer(ctx, p, type, hd);
 }
 static WINAPI void tt_sqlite3_result_subtype(sqlite3_context *ctx, unsigned int st) { auto *h = sq(); if (h->result_subtype) h->result_subtype(ctx, st); }
@@ -2768,45 +2998,48 @@ static WINAPI void tt_sqlite3_result_text(sqlite3_context *ctx, const char *s, i
 {
     auto *h = sq();
     if (!h->result_text) return;
-    if (s && (n < 0 ? !probe_cstr_opt(s) : !probe_in_ptr(s, static_cast<size_t>(n)))) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(s, xDel, reg);
+    if (s && !probe_cstr_n(s, n)) return;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_text(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text16(sqlite3_context *ctx, const void *s, int n, GuestDestructor xDel)
 {
     auto *h = sq();
     if (!h->result_text16) return;
-    if (s && (n < 0 ? !probe_wstr_opt(s) : !probe_in_ptr(s, static_cast<size_t>(n)))) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(s, xDel, reg);
+    if (s && !probe_wstr_n(s, n)) return;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_text16(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text16be(sqlite3_context *ctx, const void *s, int n, GuestDestructor xDel)
 {
     auto *h = sq();
     if (!h->result_text16be) return;
-    if (s && (n < 0 ? !probe_wstr_opt(s) : !probe_in_ptr(s, static_cast<size_t>(n)))) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(s, xDel, reg);
+    if (s && !probe_wstr_n(s, n)) return;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_text16be(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text16le(sqlite3_context *ctx, const void *s, int n, GuestDestructor xDel)
 {
     auto *h = sq();
     if (!h->result_text16le) return;
-    if (s && (n < 0 ? !probe_wstr_opt(s) : !probe_in_ptr(s, static_cast<size_t>(n)))) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(s, xDel, reg);
+    if (s && !probe_wstr_n(s, n)) return;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_text16le(ctx, s, n, hd);
 }
 static WINAPI void tt_sqlite3_result_text64(sqlite3_context *ctx, const char *s, sqlite3_uint64 n, GuestDestructor xDel, unsigned char enc)
 {
     auto *h = sq();
     if (!h->result_text64) return;
-    if (s && n > 0 && n <= (1ull << 30) && !probe_in_ptr(s, static_cast<size_t>(n))) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(s, xDel, reg);
+    if (s && n > 0 && n <= (1ull << 30)) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(s, 1, static_cast<size_t>(n), &len)) return;
+    }
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) { if (h->result_error_nomem) h->result_error_nomem(ctx); return; }
     h->result_text64(ctx, s, n, hd, enc);
 }
 static WINAPI void tt_sqlite3_result_value(sqlite3_context *ctx, sqlite3_value *v) { auto *h = sq(); if (h->result_value) h->result_value(ctx, v); }
@@ -2834,10 +3067,14 @@ static WINAPI int tt_sqlite3_rtree_geometry_callback(sqlite3 *db, const char *zG
     auto *h = sq();
     if (!h->rtree_geometry_callback || !db || !zGeom || !probe_cstr_opt(zGeom)) return SQLITE_ERROR_;
     if (!xGeom) return h->rtree_geometry_callback(db, zGeom, nullptr, nullptr);
-    auto *rc = new (std::nothrow) RtreeGeomCtx{ xGeom, pContext };
-    if (!rc) return SQLITE_NOMEM_;
-    int r = h->rtree_geometry_callback(db, zGeom, sysv_rtree_geom_tramp, rc);
-    if (r != SQLITE_OK_) delete rc;
+    auto hk = get_or_create_db_hooks(db);
+    auto rc = std::make_unique<RtreeGeomCtx>(RtreeGeomCtx{ xGeom, pContext });
+    RtreeGeomCtx *raw = rc.get();
+    int r = h->rtree_geometry_callback(db, zGeom, sysv_rtree_geom_tramp, raw);
+    if (r == SQLITE_OK_) {
+        tt::ScopedLock lk(g_hooks_mutex);
+        hk->rtree_geoms.push_back(std::move(rc));
+    }
     return r;
 }
 
@@ -2846,10 +3083,11 @@ static WINAPI int tt_sqlite3_rtree_query_callback(sqlite3 *db, const char *zQuer
     auto *h = sq();
     if (!h->rtree_query_callback || !db || !zQuery || !probe_cstr_opt(zQuery)) return SQLITE_ERROR_;
     if (!xQuery) return h->rtree_query_callback(db, zQuery, nullptr, nullptr, nullptr);
-    auto *rc = new (std::nothrow) RtreeQueryCtx{ xQuery, xDestructor, pContext };
+    auto ran = std::make_shared<bool>(false);
+    auto *rc = new (std::nothrow) RtreeQueryCtx{ xQuery, xDestructor, pContext, ran };
     if (!rc) return SQLITE_NOMEM_;
     int r = h->rtree_query_callback(db, zQuery, sysv_rtree_query_tramp, rc, sysv_rtree_query_dtor);
-    if (r != SQLITE_OK_) delete rc;
+    if (r != SQLITE_OK_ && !*ran) delete rc;
     return r;
 }
 
@@ -2877,8 +3115,8 @@ static WINAPI void tt_sqlite3_set_auxdata(sqlite3_context *ctx, int n, void *pAu
 {
     auto *h = sq();
     if (!h->set_auxdata) return;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(pAux, xDel, reg);
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return;
     h->set_auxdata(ctx, n, pAux, hd);
 }
 
@@ -2886,11 +3124,9 @@ static WINAPI int tt_sqlite3_set_clientdata(sqlite3 *db, const char *zName, void
 {
     auto *h = sq();
     if (!h->set_clientdata || !probe_cstr_opt(zName)) return SQLITE_ERROR_;
-    std::shared_ptr<DestructorReg> reg;
-    HostDestructor hd = prepare_destructor(pData, xDel, reg);
-    int r = h->set_clientdata(db, zName, pData, hd);
-    if (r != SQLITE_OK_) rollback_destructor_if_unfired(pData, reg);
-    return r;
+    HostDestructor hd = nullptr;
+    if (!resolve_destructor(xDel, hd)) return SQLITE_NOMEM_;
+    return h->set_clientdata(db, zName, pData, hd);
 }
 
 static WINAPI int tt_sqlite3_set_errmsg(sqlite3 *db, int errcode, const char *zErrMsg)
@@ -3004,7 +3240,7 @@ static WINAPI int tt_sqlite3_strlike(const char *zGlob, const char *zStr, unsign
 static WINAPI int tt_sqlite3_strnicmp(const char *a, const char *b, int n)
 {
     auto *h = sq();
-    if (!h->strnicmp || !probe_cstr_opt(a) || !probe_cstr_opt(b)) return 0;
+    if (!h->strnicmp || !probe_cstr_n(a, n) || !probe_cstr_n(b, n)) return 0;
     return h->strnicmp(a, b, n);
 }
 static WINAPI int tt_sqlite3_system_errno(sqlite3 *db) { auto *h = sq(); return h->system_errno ? h->system_errno(db) : 0; }
@@ -3030,30 +3266,83 @@ static CDECL int tt_sqlite3_test_control(int op, ...)
     tt_va_start(ap, op);
     int r = SQLITE_ERROR_;
     switch (op) {
-    case 5:  /* SQLITE_TESTCTRL_PRNG_RESET */
+    case 5:  /* SQLITE_TESTCTRL_PRNG_SAVE */
     case 6:  /* SQLITE_TESTCTRL_PRNG_RESTORE */
-    case 12: /* SQLITE_TESTCTRL_BITVEC_TEST */
+    case 22: /* SQLITE_TESTCTRL_BYTEORDER */
+    case 23: /* SQLITE_TESTCTRL_ISINIT */
+    case 28: /* SQLITE_TESTCTRL_PRNG_SEED */
         r = h->test_control(op);
         break;
-    case 15: /* SQLITE_TESTCTRL_OPTIMIZATIONS */
+    case 11: /* SQLITE_TESTCTRL_PENDING_BYTE (unsigned int) */
+    {
+        unsigned int v = __builtin_va_arg(ap, unsigned int);
+        r = h->test_control(op, v);
+        break;
+    }
+    case 12: /* SQLITE_TESTCTRL_ASSERT (int) */
+    case 13: /* SQLITE_TESTCTRL_ALWAYS (int) */
+    case 14: /* SQLITE_TESTCTRL_JSON_SELFCHECK (int) */
+    case 17: /* SQLITE_TESTCTRL_INTERNAL_FUNCTIONS (int) */
+    case 18: /* SQLITE_TESTCTRL_LOCALTIME_FAULT (int) */
+    case 19: /* SQLITE_TESTCTRL_ONCE_RESET_THRESHOLD (int) */
+    case 20: /* SQLITE_TESTCTRL_NEVER_CORRUPT (int) */
+    case 29: /* SQLITE_TESTCTRL_EXTRA_SCHEMA_CHECKS (int) */
+    {
+        int v = __builtin_va_arg(ap, int);
+        r = h->test_control(op, v);
+        break;
+    }
+    case 15: /* SQLITE_TESTCTRL_OPTIMIZATIONS (sqlite3*, unsigned int) */
     {
         sqlite3 *db = __builtin_va_arg(ap, sqlite3 *);
         unsigned int mask = __builtin_va_arg(ap, unsigned int);
         r = h->test_control(op, db, mask);
         break;
     }
-    case 16: /* SQLITE_TESTCTRL_ISKEYWORD */
+    case 24: /* SQLITE_TESTCTRL_SORTER_MMAP (sqlite3*, int) */
     {
-        const char *z = __builtin_va_arg(ap, const char *);
-        r = probe_cstr_opt(z) ? h->test_control(op, z) : 0;
+        sqlite3 *db = __builtin_va_arg(ap, sqlite3 *);
+        int sz = __builtin_va_arg(ap, int);
+        r = h->test_control(op, db, sz);
         break;
     }
-    case 25: /* SQLITE_TESTCTRL_BYTEORDER */
-    case 31: /* SQLITE_TESTCTRL_PRNG_SEED */
-        r = h->test_control(op);
+    case 25: /* SQLITE_TESTCTRL_IMPOSTER (sqlite3*, const char*, int, int) */
+    {
+        sqlite3 *db = __builtin_va_arg(ap, sqlite3 *);
+        const char *zDb = __builtin_va_arg(ap, const char *);
+        int onOff = __builtin_va_arg(ap, int);
+        int tnum = __builtin_va_arg(ap, int);
+        r = probe_cstr_opt(zDb) ? h->test_control(op, db, zDb, onOff, tnum) : SQLITE_MISUSE_;
         break;
+    }
+    case 27: /* SQLITE_TESTCTRL_RESULT_INTREAL (sqlite3_context*) */
+    {
+        sqlite3_context *ctx = __builtin_va_arg(ap, sqlite3_context *);
+        r = h->test_control(op, ctx);
+        break;
+    }
+    case 30: /* SQLITE_TESTCTRL_SEEK_COUNT (sqlite3_stmt*) */
+    {
+        sqlite3_stmt *stmt = __builtin_va_arg(ap, sqlite3_stmt *);
+        r = h->test_control(op, stmt);
+        break;
+    }
+    case 31: /* SQLITE_TESTCTRL_TRACEFLAGS (int, unsigned*) */
+    {
+        int op2 = __builtin_va_arg(ap, int);
+        unsigned int *pOut = __builtin_va_arg(ap, unsigned int *);
+        r = probe_out_ptr(pOut, sizeof(unsigned int)) ? h->test_control(op, op2, pOut) : SQLITE_MISUSE_;
+        break;
+    }
+    case 32: /* SQLITE_TESTCTRL_TUNE (int, int) */
+    {
+        int id = __builtin_va_arg(ap, int);
+        int val = __builtin_va_arg(ap, int);
+        r = h->test_control(op, id, val);
+        break;
+    }
     default:
-        r = 0;
+        r = SQLITE_ERROR_;
         break;
     }
     tt_va_end(ap);
@@ -3188,10 +3477,38 @@ static WINAPI sqlite3_vfs *tt_sqlite3_vfs_find(const char *zVfsName)
     if (!h->vfs_find || !probe_cstr_opt(zVfsName)) return nullptr;
     const char *name = zVfsName;
     if (name && (strcmp(name, "win32") == 0 || strcmp(name, "win32-longpath") == 0)) name = nullptr;
-    return h->vfs_find(name);
+    sqlite3_vfs *vfs = h->vfs_find(name);
+    if (vfs) {
+        tt::ScopedLock lk(g_vfs_mutex);
+        g_host_vfs_set.insert(vfs);
+    }
+    return vfs;
 }
-static WINAPI int tt_sqlite3_vfs_register(sqlite3_vfs *vfs, int makeDflt) { auto *h = sq(); return h->vfs_register ? h->vfs_register(vfs, makeDflt) : SQLITE_ERROR_; }
-static WINAPI int tt_sqlite3_vfs_unregister(sqlite3_vfs *vfs) { auto *h = sq(); return h->vfs_unregister ? h->vfs_unregister(vfs) : SQLITE_ERROR_; }
+static WINAPI int tt_sqlite3_vfs_register(sqlite3_vfs *vfs, int makeDflt)
+{
+    auto *h = sq();
+    if (!h->vfs_register || !vfs) return SQLITE_ERROR_;
+    /* Only allow re-registering known host SysV VFS objects; never pass a raw guest WINAPI VFS table to SysV SQLite */
+    bool known = false;
+    {
+        tt::ScopedLock lk(g_vfs_mutex);
+        known = (g_host_vfs_set.count(vfs) != 0);
+    }
+    if (!known) return SQLITE_ERROR_;
+    return h->vfs_register(vfs, makeDflt);
+}
+static WINAPI int tt_sqlite3_vfs_unregister(sqlite3_vfs *vfs)
+{
+    auto *h = sq();
+    if (!h->vfs_unregister || !vfs) return SQLITE_ERROR_;
+    bool known = false;
+    {
+        tt::ScopedLock lk(g_vfs_mutex);
+        known = (g_host_vfs_set.count(vfs) != 0);
+    }
+    if (!known) return SQLITE_ERROR_;
+    return h->vfs_unregister(vfs);
+}
 
 static WINAPI char *tt_sqlite3_vmprintf(const char *zFormat, void *ap)
 {
@@ -3348,7 +3665,7 @@ static WINAPI WCHAR *tt_sqlite3_win32_utf8_to_unicode(const char *zUtf8)
     return reinterpret_cast<WCHAR *>(sqlite_dup_bytes(w.c_str(), (len + 1) * sizeof(WCHAR)));
 }
 
-static WINAPI int tt_sqlite3_win32_set_directory8(unsigned long type, const char *zValue)
+static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue)
 {
     auto *h = sq();
     if (type != 1 && type != 2) return SQLITE_ERROR_;
@@ -3382,7 +3699,7 @@ static WINAPI int tt_sqlite3_win32_set_directory8(unsigned long type, const char
     return SQLITE_OK_;
 }
 
-static WINAPI int tt_sqlite3_win32_set_directory16(unsigned long type, const void *zValue)
+static WINAPI int tt_sqlite3_win32_set_directory16(DWORD type, const void *zValue)
 {
     if (type != 1 && type != 2) return SQLITE_ERROR_;
     if (!zValue) return tt_sqlite3_win32_set_directory8(type, nullptr);
@@ -3392,12 +3709,12 @@ static WINAPI int tt_sqlite3_win32_set_directory16(unsigned long type, const voi
     return tt_sqlite3_win32_set_directory8(type, u.c_str());
 }
 
-static WINAPI int tt_sqlite3_win32_set_directory(unsigned long type, void *zValue)
+static WINAPI int tt_sqlite3_win32_set_directory(DWORD type, void *zValue)
 {
     return tt_sqlite3_win32_set_directory16(type, zValue);
 }
 
-static WINAPI void tt_sqlite3_win32_sleep(unsigned long ms)
+static WINAPI void tt_sqlite3_win32_sleep(DWORD ms)
 {
     auto fn = TT_BUILTIN_FN("kernel32", Sleep, void, DWORD);
     if (fn) fn(static_cast<DWORD>(ms));
