@@ -182,17 +182,93 @@ static bool ndde_valid_share_name(const std::string &name)
     return true;
 }
 
+static bool ndde_read_str_a(LPCSTR s, std::string &out, size_t max_len = 4096)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_safe_strnlen(s, 1, max_len, &len)) return false;
+    out.assign(s, len);
+    return true;
+}
+
+static bool ndde_read_str_w(LPCWSTR s, std::string &out, size_t max_len = 4096)
+{
+    out.clear();
+    if (!s) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, max_len, &len)) return false;
+    out.reserve(len);
+    for (size_t i = 0; i < len; i++) out.push_back(s[i] < 128 ? (char)s[i] : '?');
+    return true;
+}
+
+static bool ndde_read_items_a(LPCSTR list, std::vector<char> &out)
+{
+    out.clear();
+    if (!list) {
+        out.push_back('\0');
+        return true;
+    }
+    const char *p = list;
+    size_t total = 0;
+    bool saw_end = false;
+    while (total < 16384) {
+        size_t slen = 0;
+        if (!tt_safe_strnlen(p, 1, 1024, &slen)) return false;
+        if (slen == 0) {
+            out.push_back('\0');
+            saw_end = true;
+            break;
+        }
+        if (total + slen + 1 > 16384) return false;
+        out.insert(out.end(), p, p + slen + 1);
+        p += slen + 1;
+        total += slen + 1;
+    }
+    return saw_end;
+}
+
+static bool ndde_read_items_w(LPCWSTR list, std::vector<char> &out)
+{
+    out.clear();
+    if (!list) {
+        out.push_back('\0');
+        return true;
+    }
+    const WCHAR *p = list;
+    size_t total = 0;
+    bool saw_end = false;
+    while (total < 16384) {
+        size_t slen = 0;
+        if (!tt_safe_wcsnlen(p, 1024, &slen)) return false;
+        if (slen == 0) {
+            out.push_back('\0');
+            saw_end = true;
+            break;
+        }
+        if (total + slen + 1 > 16384) return false;
+        for (size_t i = 0; i < slen; i++) out.push_back(p[i] < 128 ? (char)p[i] : '?');
+        out.push_back('\0');
+        p += slen + 1;
+        total += slen + 1;
+    }
+    return saw_end;
+}
+
 static bool ndde_valid_apptopic_a(LPCSTR list, std::vector<char> *captured = nullptr)
 {
     if (!list) return false;
     const char *p = list;
     int pairs = 0;
     size_t total = 0;
+    bool saw_end = false;
     while (total < 4096) {
         size_t slen = 0;
         if (!tt_safe_strnlen(p, 1, 1024, &slen)) return false;
         if (slen == 0) {
             total += 1;
+            saw_end = true;
             break;
         }
         const char *bar = (const char *)memchr(p, '|', slen);
@@ -201,7 +277,7 @@ static bool ndde_valid_apptopic_a(LPCSTR list, std::vector<char> *captured = nul
         p += slen + 1;
         total += slen + 1;
     }
-    if (pairs == 0) return false;
+    if (!saw_end || pairs == 0) return false;
     if (captured) captured->assign(list, list + total);
     return true;
 }
@@ -213,11 +289,13 @@ static bool ndde_valid_apptopic_w(LPCWSTR list, std::vector<char> *captured = nu
     int pairs = 0;
     std::vector<char> buf;
     size_t total_chars = 0;
+    bool saw_end = false;
     while (total_chars < 4096) {
         size_t slen = 0;
         if (!tt_safe_wcsnlen(p, 1024, &slen)) return false;
         if (slen == 0) {
             buf.push_back('\0');
+            saw_end = true;
             break;
         }
         size_t bar_pos = (size_t)-1;
@@ -232,7 +310,7 @@ static bool ndde_valid_apptopic_w(LPCWSTR list, std::vector<char> *captured = nu
         p += slen + 1;
         total_chars += slen + 1;
     }
-    if (pairs == 0) return false;
+    if (!saw_end || pairs == 0) return false;
     if (captured) *captured = std::move(buf);
     return true;
 }
@@ -345,6 +423,8 @@ struct IStream_sat : tt::IUnknown {
     virtual HRESULT WINAPI Clone(IStream_sat **ppstm) = 0;
 };
 
+static constexpr size_t MAX_SAT_STREAM_BYTES = 64u * 1024u * 1024u;
+
 struct VirtualStreamImpl final : IStream_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -366,7 +446,9 @@ struct VirtualStreamImpl final : IStream_sat {
         return r;
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
-        if (!pv && cb) return E_POINTER;
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
+        if (pcbRead) *pcbRead = 0;
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         size_t avail = pos_ < buf_.size() ? buf_.size() - pos_ : 0;
         size_t n = std::min<size_t>(cb, avail);
@@ -376,32 +458,49 @@ struct VirtualStreamImpl final : IStream_sat {
         return n < cb ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override {
-        if (!pv && cb) return E_POINTER;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
+        if (pcbWritten) *pcbWritten = 0;
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        if (pos_ + cb > buf_.size()) buf_.resize(pos_ + cb);
+        size_t end_pos = 0;
+        if (__builtin_add_overflow(pos_, (size_t)cb, &end_pos) || end_pos > MAX_SAT_STREAM_BYTES) {
+            pthread_mutex_unlock(&mu_);
+            return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+        }
+        if (end_pos > buf_.size()) buf_.resize(end_pos);
         if (cb) memcpy(buf_.data() + pos_, pv, cb);
-        pos_ += cb;
+        pos_ = end_pos;
         pthread_mutex_unlock(&mu_);
         if (pcbWritten) *pcbWritten = cb;
         return S_OK;
     }
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPos) override {
+        if (plibNewPos && !tt_mem_writable(plibNewPos, sizeof(ULONGLONG))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         int64_t base = (dwOrigin == 0) ? 0 : (dwOrigin == 1) ? (int64_t)pos_ : (dwOrigin == 2) ? (int64_t)buf_.size() : -1;
-        if (base < 0 || base + dlibMove < 0) { pthread_mutex_unlock(&mu_); return (HRESULT)0x80030019; }
-        pos_ = (size_t)(base + dlibMove);
+        int64_t target = 0;
+        if (base < 0 || __builtin_add_overflow(base, (int64_t)dlibMove, &target) ||
+            target < 0 || (uint64_t)target > MAX_SAT_STREAM_BYTES) {
+            pthread_mutex_unlock(&mu_);
+            return (HRESULT)0x80030019; /* STG_E_SEEKERROR */
+        }
+        pos_ = (size_t)target;
         if (plibNewPos) *plibNewPos = pos_;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG sz) override {
+        if (sz > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
         pthread_mutex_lock(&mu_);
         buf_.resize((size_t)sz);
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI CopyTo(IStream_sat *pstm, ULONGLONG cb, ULONGLONG *pcbR, ULONGLONG *pcbW) override {
-        if (!pstm) return E_POINTER;
+        if (pcbR && !tt_mem_writable(pcbR, sizeof(ULONGLONG))) return E_POINTER;
+        if (pcbW && !tt_mem_writable(pcbW, sizeof(ULONGLONG))) return E_POINTER;
+        if (!pstm || !tt_mem_readable(pstm, sizeof(void *)) ||
+            !tt_mem_readable(*(void *const *)pstm, sizeof(void *))) return E_POINTER;
         uint8_t tmp[4096];
         ULONGLONG tr = 0, tw = 0;
         while (tr < cb) {
@@ -423,7 +522,7 @@ struct VirtualStreamImpl final : IStream_sat {
     HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_SAT *st, DWORD) override {
-        if (!st) return E_POINTER;
+        if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
         memset(st, 0, sizeof(*st));
         st->type = 2;
         pthread_mutex_lock(&mu_);
@@ -432,7 +531,7 @@ struct VirtualStreamImpl final : IStream_sat {
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_sat **ppstm) override {
-        if (!ppstm) return E_POINTER;
+        if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return E_POINTER;
         VirtualStreamImpl *c = new (std::nothrow) VirtualStreamImpl();
         if (!c) { *ppstm = nullptr; return E_OUTOFMEMORY; }
         pthread_mutex_lock(&mu_);
@@ -492,7 +591,14 @@ struct MimeAllocatorImpl final : IMimeAllocator_sat {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     LPVOID WINAPI Alloc(SIZE_T cb) override { return tt_heap_alloc(cb ? cb : 1, true); }
-    LPVOID WINAPI Realloc(LPVOID pv, SIZE_T cb) override { return tt_heap_realloc(pv, cb ? cb : 1, true); }
+    LPVOID WINAPI Realloc(LPVOID pv, SIZE_T cb) override {
+        if (cb == 0) {
+            if (pv) tt_heap_free(pv);
+            return nullptr;
+        }
+        if (!pv) return tt_heap_alloc(cb, true);
+        return tt_heap_realloc(pv, cb, true);
+    }
     void WINAPI Free(LPVOID pv) override { if (pv) tt_heap_free(pv); }
     SIZE_T WINAPI GetSize(LPVOID pv) override { return pv ? (SIZE_T)tt_heap_size(pv) : (SIZE_T)-1; }
     int WINAPI DidAlloc(LPVOID pv) override { return pv ? 1 : -1; }
@@ -512,10 +618,12 @@ struct IMimeMessage_sat : tt::IUnknown {
 
 struct MimeMessageImpl final : IMimeMessage_sat {
     std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> raw_;
     bool dirty_ = false;
+    ~MimeMessageImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IMimeMessage_ || riid == IID_IMimeMessageTree_ || riid == IID_IMimeBody_) {
             AddRef(); *ppv = static_cast<IMimeMessage_sat *>(this); return S_OK;
         }
@@ -523,34 +631,67 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI GetClassID(GUID *p) override { if (!p) return E_POINTER; *p = CLSID_IMimeMessage_; return S_OK; }
-    HRESULT WINAPI IsDirty() override { return dirty_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI GetClassID(GUID *p) override {
+        if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_POINTER;
+        *p = CLSID_IMimeMessage_;
+        return S_OK;
+    }
+    HRESULT WINAPI IsDirty() override {
+        pthread_mutex_lock(&mu_);
+        bool d = dirty_;
+        pthread_mutex_unlock(&mu_);
+        return d ? S_OK : S_FALSE;
+    }
     HRESULT WINAPI Load(IStream_sat *pStm) override {
-        if (!pStm) return E_INVALIDARG;
-        raw_.clear();
+        if (!pStm || !tt_mem_readable(pStm, sizeof(void *)) ||
+            !tt_mem_readable(*(void *const *)pStm, sizeof(void *))) return E_INVALIDARG;
+        std::vector<uint8_t> loaded;
         uint8_t buf[4096];
         for (;;) {
             ULONG got = 0;
             HRESULT hr = pStm->Read(buf, sizeof(buf), &got);
-            if (got) raw_.insert(raw_.end(), buf, buf + got);
-            if (FAILED(hr) || got < sizeof(buf)) break;
+            if (got > sizeof(buf)) got = sizeof(buf);
+            if (got > 0) {
+                if (loaded.size() + got > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070;
+                loaded.insert(loaded.end(), buf, buf + got);
+            }
+            if (FAILED(hr) || got == 0) break;
         }
+        pthread_mutex_lock(&mu_);
+        raw_ = std::move(loaded);
         dirty_ = false;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) override {
-        if (!pStm) return E_INVALIDARG;
+        if (!pStm || !tt_mem_readable(pStm, sizeof(void *)) ||
+            !tt_mem_readable(*(void *const *)pStm, sizeof(void *))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        std::vector<uint8_t> snap = raw_;
+        pthread_mutex_unlock(&mu_);
         ULONG wr = 0;
-        HRESULT hr = raw_.empty() ? S_OK : pStm->Write(raw_.data(), (ULONG)raw_.size(), &wr);
-        if (SUCCEEDED(hr) && fClearDirty) dirty_ = false;
+        HRESULT hr = snap.empty() ? S_OK : pStm->Write(snap.data(), (ULONG)snap.size(), &wr);
+        if (SUCCEEDED(hr) && fClearDirty) {
+            pthread_mutex_lock(&mu_);
+            dirty_ = false;
+            pthread_mutex_unlock(&mu_);
+        }
         return hr;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override {
-        if (!pcbSize) return E_POINTER;
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(ULONGLONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
         *pcbSize = raw_.size();
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI InitNew() override { raw_.clear(); dirty_ = false; return S_OK; }
+    HRESULT WINAPI InitNew() override {
+        pthread_mutex_lock(&mu_);
+        raw_.clear();
+        dirty_ = false;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
 };
 
 struct InetCommObject final : tt::IUnknown {
@@ -568,10 +709,34 @@ struct InetCommObject final : tt::IUnknown {
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
 };
 
+static bool is_known_inetcomm_clsid(const GUID &clsid)
+{
+    return clsid == CLSID_IHTTPMailTransport_ || clsid == CLSID_IIMAPTransport_ ||
+           clsid == CLSID_IMimeAllocator_     || clsid == CLSID_IMimeBody_ ||
+           clsid == CLSID_IMimeMessage_       || clsid == CLSID_IMimeSecurity_ ||
+           clsid == CLSID_INNTPTransport_     || clsid == CLSID_IPOP3Transport_ ||
+           clsid == CLSID_IPropFindRequest_   || clsid == CLSID_IPropPatchRequest_ ||
+           clsid == CLSID_IRASTransport_      || clsid == CLSID_IRangeList_ ||
+           clsid == CLSID_ISMTPTransport_     || clsid == CLSID_ISMTPTransport2_ ||
+           clsid == CLSID_IVirtualStream_     || clsid == CLSID_MimeHtmlProtocol_;
+}
+
+static HRESULT create_inetcomm_service(const GUID &iid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    InetCommObject *o = new (std::nothrow) InetCommObject(iid);
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(iid, ppv);
+    o->Release();
+    return hr;
+}
+
 static HRESULT create_inetcomm_object(const GUID &clsid, const GUID &riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
+    if (!is_known_inetcomm_clsid(clsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     if (clsid == CLSID_IVirtualStream_) {
         VirtualStreamImpl *s = new (std::nothrow) VirtualStreamImpl();
         if (!s) return E_OUTOFMEMORY;
@@ -795,13 +960,28 @@ struct IPStore_sat : tt::IUnknown {
     virtual HRESULT WINAPI EnumItems(DWORD Key, const GUID *pItemType, const GUID *pItemSubtype, DWORD dwFlags, void **ppenum) = 0;
 };
 
+static std::string format_guid_hex(const GUID *g)
+{
+    char buf[40];
+    if (!g) {
+        snprintf(buf, sizeof(buf), "00000000-0000-0000-0000-000000000000");
+        return buf;
+    }
+    snprintf(buf, sizeof(buf), "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             g->d1, g->d2, g->d3,
+             g->d4[0], g->d4[1], g->d4[2], g->d4[3],
+             g->d4[4], g->d4[5], g->d4[6], g->d4[7]);
+    return buf;
+}
+
 static std::string pstore_key_str(DWORD key, const GUID *t, const GUID *st, LPCWSTR name)
 {
-    char buf[160];
-    uint32_t td1 = t ? t->d1 : 0, sd1 = st ? st->d1 : 0;
-    snprintf(buf, sizeof(buf), "%u:%08X:%08X:", key, td1, sd1);
-    return std::string(buf) + w2a(name);
+    char hdr[32];
+    snprintf(hdr, sizeof(hdr), "%u:", key);
+    return std::string(hdr) + format_guid_hex(t) + ":" + format_guid_hex(st) + ":" + w2a(name);
 }
+
+static constexpr size_t MAX_PSTORE_ITEM_BYTES = 16u * 1024u * 1024u;
 
 static pthread_mutex_t g_pstore_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::map<std::string, std::vector<uint8_t>> g_pstore_items;
@@ -818,7 +998,7 @@ struct PStoreImpl final : IPStore_sat {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI GetInfo(PST_PROVIDERINFO_ **pp) override {
-        if (!pp) return E_POINTER;
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         typedef void *(WINAPI *coalloc_t)(SIZE_T);
         auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
         static const WCHAR pname[] = { 'B','a','s','e',' ','P','r','o','v','i','d','e','r',0 };
@@ -833,30 +1013,63 @@ struct PStoreImpl final : IPStore_sat {
         *pp = info;
         return S_OK;
     }
-    HRESULT WINAPI GetProvParam(DWORD, DWORD *pcb, BYTE **ppb, DWORD) override { if (pcb) *pcb = 0; if (ppb) *ppb = nullptr; return (HRESULT)0x800C0005; }
+    HRESULT WINAPI GetProvParam(DWORD, DWORD *pcb, BYTE **ppb, DWORD) override {
+        if (pcb && tt_mem_writable(pcb, sizeof(DWORD))) *pcb = 0;
+        if (ppb && tt_mem_writable(ppb, sizeof(BYTE *))) *ppb = nullptr;
+        return (HRESULT)0x800C0005;
+    }
     HRESULT WINAPI SetProvParam(DWORD, DWORD, BYTE *, DWORD) override { return S_OK; }
-    HRESULT WINAPI CreateType(DWORD, const GUID *t, PST_TYPEINFO_ *, DWORD) override { return t ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetTypeInfo(DWORD, const GUID *, PST_TYPEINFO_ **pp, DWORD) override { if (pp) *pp = nullptr; return (HRESULT)0x800C0005; }
-    HRESULT WINAPI DeleteType(DWORD, const GUID *t, DWORD) override { return t ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI CreateSubtype(DWORD, const GUID *t, const GUID *st, PST_TYPEINFO_ *, void *, DWORD) override { return (t && st) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI GetSubtypeInfo(DWORD, const GUID *, const GUID *, PST_TYPEINFO_ **pp, DWORD) override { if (pp) *pp = nullptr; return (HRESULT)0x800C0005; }
-    HRESULT WINAPI DeleteSubtype(DWORD, const GUID *t, const GUID *st, DWORD) override { return (t && st) ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI ReadAccessRuleset(DWORD, const GUID *, const GUID *, void **pp, DWORD) override { if (pp) *pp = nullptr; return S_OK; }
+    HRESULT WINAPI CreateType(DWORD, const GUID *t, PST_TYPEINFO_ *, DWORD) override {
+        return (t && tt_mem_readable(t, sizeof(GUID))) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI GetTypeInfo(DWORD, const GUID *, PST_TYPEINFO_ **pp, DWORD) override {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        return (HRESULT)0x800C0005;
+    }
+    HRESULT WINAPI DeleteType(DWORD, const GUID *t, DWORD) override {
+        return (t && tt_mem_readable(t, sizeof(GUID))) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI CreateSubtype(DWORD, const GUID *t, const GUID *st, PST_TYPEINFO_ *, void *, DWORD) override {
+        return (t && st && tt_mem_readable(t, sizeof(GUID)) && tt_mem_readable(st, sizeof(GUID))) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI GetSubtypeInfo(DWORD, const GUID *, const GUID *, PST_TYPEINFO_ **pp, DWORD) override {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        return (HRESULT)0x800C0005;
+    }
+    HRESULT WINAPI DeleteSubtype(DWORD, const GUID *t, const GUID *st, DWORD) override {
+        return (t && st && tt_mem_readable(t, sizeof(GUID)) && tt_mem_readable(st, sizeof(GUID))) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI ReadAccessRuleset(DWORD, const GUID *, const GUID *, void **pp, DWORD) override {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        return S_OK;
+    }
     HRESULT WINAPI WriteAccessRuleset(DWORD, const GUID *, const GUID *, void *, DWORD) override { return S_OK; }
-    HRESULT WINAPI EnumTypes(DWORD, DWORD, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
-    HRESULT WINAPI EnumSubtypes(DWORD, const GUID *, DWORD, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
+    HRESULT WINAPI EnumTypes(DWORD, DWORD, void **pp) override {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        return S_FALSE;
+    }
+    HRESULT WINAPI EnumSubtypes(DWORD, const GUID *, DWORD, void **pp) override {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        return S_FALSE;
+    }
     HRESULT WINAPI DeleteItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, void *, DWORD) override {
-        if (!t || !st || !name) return E_INVALIDARG;
+        if (!t || !st || !name || !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)))
+            return E_INVALIDARG;
+        std::string k = pstore_key_str(key, t, st, name);
         pthread_mutex_lock(&g_pstore_mu);
-        size_t n = g_pstore_items.erase(pstore_key_str(key, t, st, name));
+        size_t n = g_pstore_items.erase(k);
         pthread_mutex_unlock(&g_pstore_mu);
         return n ? S_OK : (HRESULT)0x800C0008; /* PST_E_ITEM_NO_EXISTS */
     }
     HRESULT WINAPI ReadItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD *pcb, BYTE **ppb, void *, DWORD) override {
-        if (!t || !st || !name || !pcb || !ppb) return E_INVALIDARG;
+        if (!t || !st || !name || !pcb || !ppb ||
+            !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)) ||
+            !tt_mem_writable(pcb, sizeof(DWORD)) || !tt_mem_writable(ppb, sizeof(BYTE *)))
+            return E_INVALIDARG;
         *pcb = 0; *ppb = nullptr;
+        std::string k = pstore_key_str(key, t, st, name);
         pthread_mutex_lock(&g_pstore_mu);
-        auto it = g_pstore_items.find(pstore_key_str(key, t, st, name));
+        auto it = g_pstore_items.find(k);
         if (it == g_pstore_items.end()) { pthread_mutex_unlock(&g_pstore_mu); return (HRESULT)0x800C0008; }
         std::vector<uint8_t> data = it->second;
         pthread_mutex_unlock(&g_pstore_mu);
@@ -870,21 +1083,32 @@ struct PStoreImpl final : IPStore_sat {
         return S_OK;
     }
     HRESULT WINAPI WriteItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD cb, BYTE *pb, void *, DWORD, DWORD) override {
-        if (!t || !st || !name || (cb && !pb)) return E_INVALIDARG;
+        if (!t || !st || !name || !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)))
+            return E_INVALIDARG;
+        if (cb > MAX_PSTORE_ITEM_BYTES || (cb && (!pb || !tt_mem_readable(pb, cb))))
+            return E_INVALIDARG;
+        std::string k = pstore_key_str(key, t, st, name);
+        std::vector<uint8_t> val(cb);
+        if (cb) memcpy(val.data(), pb, cb);
         pthread_mutex_lock(&g_pstore_mu);
-        g_pstore_items[pstore_key_str(key, t, st, name)].assign(pb, pb + cb);
+        g_pstore_items[k] = std::move(val);
         pthread_mutex_unlock(&g_pstore_mu);
         return S_OK;
     }
     HRESULT WINAPI OpenItem(DWORD key, const GUID *t, const GUID *st, LPCWSTR name, DWORD, void *, DWORD) override {
-        if (!t || !st || !name) return E_INVALIDARG;
+        if (!t || !st || !name || !tt_mem_readable(t, sizeof(GUID)) || !tt_mem_readable(st, sizeof(GUID)))
+            return E_INVALIDARG;
+        std::string k = pstore_key_str(key, t, st, name);
         pthread_mutex_lock(&g_pstore_mu);
-        bool exists = g_pstore_items.count(pstore_key_str(key, t, st, name)) != 0;
+        bool exists = g_pstore_items.count(k) != 0;
         pthread_mutex_unlock(&g_pstore_mu);
         return exists ? S_OK : (HRESULT)0x800C0008;
     }
     HRESULT WINAPI CloseItem(DWORD, const GUID *, const GUID *, LPCWSTR, DWORD) override { return S_OK; }
-    HRESULT WINAPI EnumItems(DWORD, const GUID *, const GUID *, DWORD, void **pp) override { if (pp) *pp = nullptr; return S_FALSE; }
+    HRESULT WINAPI EnumItems(DWORD, const GUID *, const GUID *, DWORD, void **pp) override {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        return S_FALSE;
+    }
 };
 
 /* ==================================================================
@@ -943,7 +1167,7 @@ static void init_crc32_tab(void)
 
 static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
 {
-    if (!ctx) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
     pthread_once(&g_crc32_once, init_crc32_tab);
     uint32_t *st = (uint32_t *)malloc(sizeof(uint32_t));
     if (!st) return (NTSTATUS)0xC0000017;
@@ -953,7 +1177,7 @@ static WINAPI NTSTATUS krb_crc32_init(ULONG, void **ctx)
 }
 static WINAPI NTSTATUS krb_crc32_sum(void *ctx, ULONG cb, const BYTE *data)
 {
-    if (!ctx || (cb && !data)) return STATUS_INVALID_PARAMETER;
+    if (!ctx || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
     uint32_t c = *(uint32_t *)ctx;
     for (ULONG i = 0; i < cb; i++) c = g_crc32_tab[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
     *(uint32_t *)ctx = c;
@@ -961,100 +1185,155 @@ static WINAPI NTSTATUS krb_crc32_sum(void *ctx, ULONG cb, const BYTE *data)
 }
 static WINAPI NTSTATUS krb_crc32_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !out) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !out || !tt_mem_writable(out, 4)) return STATUS_INVALID_PARAMETER;
     uint32_t v = ~(*(uint32_t *)ctx);
     memcpy(out, &v, 4);
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_crc32_finish(void **ctx)
 {
-    if (ctx && *ctx) { free(*ctx); *ctx = nullptr; }
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (*ctx) { free(*ctx); *ctx = nullptr; }
     return STATUS_SUCCESS;
 }
 
 /* MD5 checksum (type 7: KERB_CHECKSUM_MD5) */
 static WINAPI NTSTATUS krb_md5_init(ULONG, void **ctx)
 {
-    if (!ctx) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
     EVP_MD_CTX *c = EVP_MD_CTX_new();
     if (!c) return (NTSTATUS)0xC0000017;
-    EVP_DigestInit_ex(c, EVP_md5(), nullptr);
+    if (EVP_DigestInit_ex(c, EVP_md5(), nullptr) != 1) {
+        EVP_MD_CTX_free(c);
+        return (NTSTATUS)0xC0000001;
+    }
     *ctx = c;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_md5_sum(void *ctx, ULONG cb, const BYTE *data)
 {
-    if (!ctx || (cb && !data)) return STATUS_INVALID_PARAMETER;
-    EVP_DigestUpdate((EVP_MD_CTX *)ctx, data, cb);
+    if (!ctx || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
+    if (cb && EVP_DigestUpdate((EVP_MD_CTX *)ctx, data, cb) != 1) return (NTSTATUS)0xC0000001;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_md5_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !out) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !out || !tt_mem_writable(out, 16)) return STATUS_INVALID_PARAMETER;
     unsigned int len = 16;
-    EVP_DigestFinal_ex((EVP_MD_CTX *)ctx, out, &len);
+    if (EVP_DigestFinal_ex((EVP_MD_CTX *)ctx, out, &len) != 1) return (NTSTATUS)0xC0000001;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_md5_finish(void **ctx)
 {
-    if (ctx && *ctx) { EVP_MD_CTX_free((EVP_MD_CTX *)*ctx); *ctx = nullptr; }
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (*ctx) { EVP_MD_CTX_free((EVP_MD_CTX *)*ctx); *ctx = nullptr; }
     return STATUS_SUCCESS;
 }
 
-/* HMAC-SHA1-96 checksum (types 15/16) */
+/* Streaming RFC 2104 HMAC-SHA1-96 checksum (types 15/16) using EVP_MD_CTX (O(1) memory) */
 struct KrbHmacCtx {
-    std::vector<uint8_t> key;
-    std::vector<uint8_t> data;
+    EVP_MD_CTX *inner = nullptr;
+    uint8_t opad[64] = {};
+    ~KrbHmacCtx() {
+        if (inner) EVP_MD_CTX_free(inner);
+        memset(opad, 0, sizeof(opad));
+    }
 };
 static WINAPI NTSTATUS krb_hmac_init_ex2(const BYTE *key, ULONG key_len, ULONG, ULONG, void **ctx)
 {
-    if (!ctx) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (key_len && (!key || !tt_mem_readable(key, key_len))) return STATUS_INVALID_PARAMETER;
     KrbHmacCtx *c = new (std::nothrow) KrbHmacCtx();
     if (!c) return (NTSTATUS)0xC0000017;
-    if (key && key_len) c->key.assign(key, key + key_len);
+    c->inner = EVP_MD_CTX_new();
+    if (!c->inner) { delete c; return (NTSTATUS)0xC0000017; }
+
+    uint8_t k0[64] = {};
+    if (key_len > 64) {
+        unsigned int hlen = 20;
+        if (EVP_Digest(key, key_len, k0, &hlen, EVP_sha1(), nullptr) != 1) {
+            delete c;
+            return (NTSTATUS)0xC0000001;
+        }
+    } else if (key_len > 0) {
+        memcpy(k0, key, key_len);
+    }
+    uint8_t ipad[64];
+    for (int i = 0; i < 64; i++) {
+        ipad[i] = k0[i] ^ 0x36u;
+        c->opad[i] = k0[i] ^ 0x5cu;
+    }
+    memset(k0, 0, sizeof(k0));
+
+    if (EVP_DigestInit_ex(c->inner, EVP_sha1(), nullptr) != 1 ||
+        EVP_DigestUpdate(c->inner, ipad, sizeof(ipad)) != 1) {
+        memset(ipad, 0, sizeof(ipad));
+        delete c;
+        return (NTSTATUS)0xC0000001;
+    }
+    memset(ipad, 0, sizeof(ipad));
     *ctx = c;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_hmac_init(ULONG f, void **ctx) { return krb_hmac_init_ex2(nullptr, 0, f, 0, ctx); }
 static WINAPI NTSTATUS krb_hmac_sum(void *ctx, ULONG cb, const BYTE *data)
 {
-    if (!ctx || (cb && !data)) return STATUS_INVALID_PARAMETER;
+    if (!ctx || (cb && (!data || !tt_mem_readable(data, cb)))) return STATUS_INVALID_PARAMETER;
     auto *c = (KrbHmacCtx *)ctx;
-    c->data.insert(c->data.end(), data, data + cb);
+    if (cb && EVP_DigestUpdate(c->inner, data, cb) != 1) return (NTSTATUS)0xC0000001;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_hmac_final(void *ctx, BYTE *out)
 {
-    if (!ctx || !out) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !out || !tt_mem_writable(out, 12)) return STATUS_INVALID_PARAMETER;
     auto *c = (KrbHmacCtx *)ctx;
+    EVP_MD_CTX *icopy = EVP_MD_CTX_new();
+    EVP_MD_CTX *outer = EVP_MD_CTX_new();
+    if (!icopy || !outer) {
+        if (icopy) EVP_MD_CTX_free(icopy);
+        if (outer) EVP_MD_CTX_free(outer);
+        return (NTSTATUS)0xC0000017;
+    }
+    uint8_t inner_hash[20] = {};
     uint8_t digest[20] = {};
-    unsigned int dlen = sizeof(digest);
-    HMAC(EVP_sha1(), c->key.data(), (int)c->key.size(), c->data.data(), c->data.size(), digest, &dlen);
+    unsigned int ilen = 20, dlen = 20;
+    bool ok = (EVP_MD_CTX_copy_ex(icopy, c->inner) == 1) &&
+              (EVP_DigestFinal_ex(icopy, inner_hash, &ilen) == 1) &&
+              (EVP_DigestInit_ex(outer, EVP_sha1(), nullptr) == 1) &&
+              (EVP_DigestUpdate(outer, c->opad, sizeof(c->opad)) == 1) &&
+              (EVP_DigestUpdate(outer, inner_hash, ilen) == 1) &&
+              (EVP_DigestFinal_ex(outer, digest, &dlen) == 1);
+    EVP_MD_CTX_free(icopy);
+    EVP_MD_CTX_free(outer);
+    if (!ok) return (NTSTATUS)0xC0000001;
     memcpy(out, digest, 12); /* 96 bits */
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_hmac_finish(void **ctx)
 {
-    if (ctx && *ctx) { delete (KrbHmacCtx *)*ctx; *ctx = nullptr; }
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (*ctx) { delete (KrbHmacCtx *)*ctx; *ctx = nullptr; }
     return STATUS_SUCCESS;
 }
 
 /* CSPRNG */
 static WINAPI BOOLEAN krb_gen_random(BYTE *buf, ULONG len)
 {
-    if (!buf && len) return FALSE;
     if (len == 0) return TRUE;
+    if (!buf || len > (ULONG)INT32_MAX || !tt_mem_writable(buf, len)) return FALSE;
     return RAND_bytes(buf, (int)len) == 1 ? TRUE : FALSE;
 }
 
-/* AES-128 / AES-256 / RC4-HMAC Kerberos CSystem entries */
+/* AES-128 / AES-256 RFC 3962 AES-CBC-CTS (CS3) */
 struct KrbAesCtx {
     uint8_t key[32];
     int key_len;
 };
 static WINAPI NTSTATUS krb_aes_init(const BYTE *key, ULONG key_len, ULONG, void **ctx)
 {
-    if (!key || !ctx || (key_len != 16 && key_len != 32)) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (!key || (key_len != 16 && key_len != 32) || !tt_mem_readable(key, key_len))
+        return STATUS_INVALID_PARAMETER;
     KrbAesCtx *c = new (std::nothrow) KrbAesCtx();
     if (!c) return (NTSTATUS)0xC0000017;
     memcpy(c->key, key, key_len);
@@ -1062,30 +1341,157 @@ static WINAPI NTSTATUS krb_aes_init(const BYTE *key, ULONG key_len, ULONG, void 
     *ctx = c;
     return STATUS_SUCCESS;
 }
+
+static bool aes_ecb_block(const KrbAesCtx *c, const uint8_t in[16], uint8_t out[16], bool enc)
+{
+    const EVP_CIPHER *ecb = (c->key_len == 32) ? EVP_aes_256_ecb() : EVP_aes_128_ecb();
+    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+    if (!ec) return false;
+    int len1 = 0, len2 = 0;
+    bool ok = (EVP_CipherInit_ex(ec, ecb, nullptr, c->key, nullptr, enc ? 1 : 0) == 1) &&
+              (EVP_CIPHER_CTX_set_padding(ec, 0) == 1) &&
+              (EVP_CipherUpdate(ec, out, &len1, in, 16) == 1) &&
+              (EVP_CipherFinal_ex(ec, out + len1, &len2) == 1);
+    EVP_CIPHER_CTX_free(ec);
+    return ok;
+}
+
 static WINAPI NTSTATUS krb_aes_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len, bool enc)
 {
-    if (!ctx || !in || !out || !out_len) return STATUS_INVALID_PARAMETER;
+    if (!ctx || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    if (in_len < 16 || in_len > (ULONG)INT32_MAX || !in || !out ||
+        !tt_mem_readable(in, in_len) || !tt_mem_writable(out, in_len))
+        return STATUS_INVALID_PARAMETER;
     KrbAesCtx *c = (KrbAesCtx *)ctx;
-    const EVP_CIPHER *ciph = (c->key_len == 32) ? EVP_aes_256_cbc() : EVP_aes_128_cbc();
-    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
-    if (!ec) return (NTSTATUS)0xC0000017;
+    const EVP_CIPHER *cbc = (c->key_len == 32) ? EVP_aes_256_cbc() : EVP_aes_128_cbc();
     uint8_t iv[16] = {};
-    int len1 = 0, len2 = 0;
-    EVP_CipherInit_ex(ec, ciph, nullptr, c->key, iv, enc ? 1 : 0);
-    EVP_CIPHER_CTX_set_padding(ec, 0);
-    ULONG aligned = in_len & ~15u;
-    if (aligned) EVP_CipherUpdate(ec, out, &len1, in, (int)aligned);
-    if (in_len > aligned) memcpy(out + aligned, in + aligned, in_len - aligned);
-    EVP_CipherFinal_ex(ec, out + len1, &len2);
-    EVP_CIPHER_CTX_free(ec);
+    ULONG rem = in_len % 16u;
+
+    if (rem == 0) {
+        EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+        if (!ec) return (NTSTATUS)0xC0000017;
+        int len1 = 0, len2 = 0;
+        bool ok = (EVP_CipherInit_ex(ec, cbc, nullptr, c->key, iv, enc ? 1 : 0) == 1) &&
+                  (EVP_CIPHER_CTX_set_padding(ec, 0) == 1) &&
+                  (EVP_CipherUpdate(ec, out, &len1, in, (int)in_len) == 1) &&
+                  (EVP_CipherFinal_ex(ec, out + len1, &len2) == 1);
+        EVP_CIPHER_CTX_free(ec);
+        if (!ok) return (NTSTATUS)0xC0000001;
+        *out_len = in_len;
+        return STATUS_SUCCESS;
+    }
+
+    /* RFC 3962 / NIST CBC-CS3 ciphertext stealing (in_len > 16, rem in 1..15) */
+    ULONG full_prefix = ((in_len / 16u) - 1u) * 16u;
+    uint8_t prev_c[16] = {};
+    uint8_t tail_prev[16], tail_last[16];
+    memcpy(tail_prev, in + full_prefix, 16);
+    memset(tail_last, 0, sizeof(tail_last));
+    memcpy(tail_last, in + full_prefix + 16, rem);
+
+    if (full_prefix > 0) {
+        if (!enc) memcpy(prev_c, in + full_prefix - 16, 16);
+        EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+        if (!ec) return (NTSTATUS)0xC0000017;
+        int len1 = 0, len2 = 0;
+        bool ok = (EVP_CipherInit_ex(ec, cbc, nullptr, c->key, iv, enc ? 1 : 0) == 1) &&
+                  (EVP_CIPHER_CTX_set_padding(ec, 0) == 1) &&
+                  (EVP_CipherUpdate(ec, out, &len1, in, (int)full_prefix) == 1) &&
+                  (EVP_CipherFinal_ex(ec, out + len1, &len2) == 1);
+        EVP_CIPHER_CTX_free(ec);
+        if (!ok) return (NTSTATUS)0xC0000001;
+        if (enc) memcpy(prev_c, out + full_prefix - 16, 16);
+    }
+
+    if (enc) {
+        /* E_{n-1} = AES_ENC(P_{n-1} ^ prev_c) */
+        uint8_t x1[16], e_prev[16];
+        for (int i = 0; i < 16; i++) x1[i] = tail_prev[i] ^ prev_c[i];
+        if (!aes_ecb_block(c, x1, e_prev, true)) return (NTSTATUS)0xC0000001;
+        /* C_{n-1} = AES_ENC(P_n_pad ^ E_{n-1}), C_n = E_{n-1}[0..rem) */
+        uint8_t x2[16], c_prev[16];
+        for (int i = 0; i < 16; i++) x2[i] = tail_last[i] ^ e_prev[i];
+        if (!aes_ecb_block(c, x2, c_prev, true)) return (NTSTATUS)0xC0000001;
+        memcpy(out + full_prefix, c_prev, 16);
+        memcpy(out + full_prefix + 16, e_prev, rem);
+    } else {
+        /* D_n = AES_DEC(C_{n-1}) = P_n_pad ^ E_{n-1} */
+        uint8_t d_n[16];
+        if (!aes_ecb_block(c, tail_prev, d_n, false)) return (NTSTATUS)0xC0000001;
+        /* Reconstruct E_{n-1} = C_n || D_n[rem..16), and P_n = D_n[0..rem) ^ C_n */
+        uint8_t e_prev[16], p_last[16];
+        for (ULONG i = 0; i < rem; i++) {
+            e_prev[i] = tail_last[i];
+            p_last[i] = d_n[i] ^ tail_last[i];
+        }
+        for (ULONG i = rem; i < 16; i++) e_prev[i] = d_n[i];
+        /* P_{n-1} = AES_DEC(E_{n-1}) ^ prev_c */
+        uint8_t p_prev[16];
+        if (!aes_ecb_block(c, e_prev, p_prev, false)) return (NTSTATUS)0xC0000001;
+        for (int i = 0; i < 16; i++) p_prev[i] ^= prev_c[i];
+        memcpy(out + full_prefix, p_prev, 16);
+        memcpy(out + full_prefix + 16, p_last, rem);
+    }
     *out_len = in_len;
     return STATUS_SUCCESS;
 }
 static WINAPI NTSTATUS krb_aes_enc(void *ctx, const BYTE *in, ULONG len, BYTE *out, ULONG *olen) { return krb_aes_crypt(ctx, in, len, out, olen, true); }
 static WINAPI NTSTATUS krb_aes_dec(void *ctx, const BYTE *in, ULONG len, BYTE *out, ULONG *olen) { return krb_aes_crypt(ctx, in, len, out, olen, false); }
-static WINAPI NTSTATUS krb_aes_finish(void **ctx) { if (ctx && *ctx) { delete (KrbAesCtx *)*ctx; *ctx = nullptr; } return STATUS_SUCCESS; }
+static WINAPI NTSTATUS krb_aes_finish(void **ctx) {
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (*ctx) { memset(*ctx, 0, sizeof(KrbAesCtx)); delete (KrbAesCtx *)*ctx; *ctx = nullptr; }
+    return STATUS_SUCCESS;
+}
 static WINAPI NTSTATUS krb_aes_randkey(const BYTE *, ULONG, BYTE *key) { return krb_gen_random(key, 16) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001; }
 static WINAPI NTSTATUS krb_aes256_randkey(const BYTE *, ULONG, BYTE *key) { return krb_gen_random(key, 32) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001; }
+
+/* Real RC4 stream cipher for Kerberos RC4-HMAC (etype 23) */
+struct KrbRc4Ctx {
+    uint8_t key[256];
+    ULONG key_len;
+};
+static WINAPI NTSTATUS krb_rc4_init(const BYTE *key, ULONG key_len, ULONG, void **ctx)
+{
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (!key || key_len == 0 || key_len > 256 || !tt_mem_readable(key, key_len))
+        return STATUS_INVALID_PARAMETER;
+    KrbRc4Ctx *c = new (std::nothrow) KrbRc4Ctx();
+    if (!c) return (NTSTATUS)0xC0000017;
+    memcpy(c->key, key, key_len);
+    c->key_len = key_len;
+    *ctx = c;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_rc4_crypt(void *ctx, const BYTE *in, ULONG in_len, BYTE *out, ULONG *out_len)
+{
+    if (!ctx || !out_len || !tt_mem_writable(out_len, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    if (in_len > 0 && (!in || !out || !tt_mem_readable(in, in_len) || !tt_mem_writable(out, in_len)))
+        return STATUS_INVALID_PARAMETER;
+    KrbRc4Ctx *c = (KrbRc4Ctx *)ctx;
+    uint8_t S[256];
+    for (int i = 0; i < 256; i++) S[i] = (uint8_t)i;
+    uint8_t j = 0;
+    for (int i = 0; i < 256; i++) {
+        j = (uint8_t)(j + S[i] + c->key[i % c->key_len]);
+        uint8_t tmp = S[i]; S[i] = S[j]; S[j] = tmp;
+    }
+    uint8_t ii = 0, jj = 0;
+    for (ULONG k = 0; k < in_len; k++) {
+        ii = (uint8_t)(ii + 1);
+        jj = (uint8_t)(jj + S[ii]);
+        uint8_t tmp = S[ii]; S[ii] = S[jj]; S[jj] = tmp;
+        uint8_t ks = S[(uint8_t)(S[ii] + S[jj])];
+        out[k] = in[k] ^ ks;
+    }
+    *out_len = in_len;
+    return STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS krb_rc4_finish(void **ctx)
+{
+    if (!ctx || !tt_mem_writable(ctx, sizeof(void *))) return STATUS_INVALID_PARAMETER;
+    if (*ctx) { memset(*ctx, 0, sizeof(KrbRc4Ctx)); delete (KrbRc4Ctx *)*ctx; *ctx = nullptr; }
+    return STATUS_SUCCESS;
+}
 
 static const WCHAR kAes128Name[] = { 'A','E','S','1','2','8','-','C','T','S','-','H','M','A','C','-','S','H','A','1','-','9','6',0 };
 static const WCHAR kAes256Name[] = { 'A','E','S','2','5','6','-','C','T','S','-','H','M','A','C','-','S','H','A','1','-','9','6',0 };
@@ -1093,7 +1499,7 @@ static const WCHAR kRc4Name[]    = { 'R','C','4','-','H','M','A','C',0 };
 
 static CRYPTO_SYSTEM_ g_csys_aes128 = { 17, 16, 17, 16, 16, 15, 0, kAes128Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
 static CRYPTO_SYSTEM_ g_csys_aes256 = { 18, 16, 18, 32, 16, 16, 0, kAes256Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes256_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
-static CRYPTO_SYSTEM_ g_csys_rc4    = { 23, 1,  23, 16, 16, (ULONG)-138, 0, kRc4Name, (void *)krb_aes_init, (void *)krb_aes_enc, (void *)krb_aes_dec, (void *)krb_aes_finish, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_aes_enc, (void *)krb_aes_dec, nullptr };
+static CRYPTO_SYSTEM_ g_csys_rc4    = { 23, 1,  23, 16, 16, (ULONG)-138, 0, kRc4Name, (void *)krb_rc4_init, (void *)krb_rc4_crypt, (void *)krb_rc4_crypt, (void *)krb_rc4_finish, nullptr, (void *)krb_aes_randkey, nullptr, (void *)krb_rc4_crypt, (void *)krb_rc4_crypt, nullptr };
 
 static CHECKSUM_FUNCTION_ g_csum_crc32 = { 1,  4,  0, (void *)krb_crc32_init, (void *)krb_crc32_sum, (void *)krb_crc32_final, (void *)krb_crc32_finish, nullptr, nullptr };
 static CHECKSUM_FUNCTION_ g_csum_md5   = { 7,  16, 0, (void *)krb_md5_init,   (void *)krb_md5_sum,   (void *)krb_md5_final,   (void *)krb_md5_finish,   nullptr, nullptr };
@@ -1220,12 +1626,14 @@ static WINAPI UINT tt_NDdeGetErrorStringA(UINT uErrorCode, LPSTR lpszErrorString
 
 static WINAPI UINT tt_NDdeGetErrorStringW(UINT uErrorCode, LPWSTR lpszErrorString, DWORD cBufSize)
 {
-    if (!lpszErrorString || cBufSize == 0 || !tt_mem_writable(lpszErrorString, cBufSize * sizeof(WCHAR)))
+    /* Windows SDK: cBufSize for NDdeGetErrorStringW is in BYTES */
+    if (!lpszErrorString || cBufSize == 0 || !tt_mem_writable(lpszErrorString, cBufSize))
         return NDDE_INVALID_PARAMETER;
     const char *msg = ndde_error_text(uErrorCode);
-    size_t need = strlen(msg) + 1;
-    if (cBufSize < need) return NDDE_BUF_TOO_SMALL;
-    for (size_t i = 0; i < need; i++) lpszErrorString[i] = (WCHAR)(unsigned char)msg[i];
+    size_t chars = strlen(msg) + 1;
+    size_t need_bytes = chars * sizeof(WCHAR);
+    if (cBufSize < need_bytes) return NDDE_BUF_TOO_SMALL;
+    for (size_t i = 0; i < chars; i++) lpszErrorString[i] = (WCHAR)(unsigned char)msg[i];
     return NDDE_NO_ERROR;
 }
 
@@ -1247,10 +1655,11 @@ static WINAPI UINT tt_NDdeShareAddA(LPSTR lpszServer, UINT nLevel, void *lpSD, B
     if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_A) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_A)))
         return NDDE_INVALID_PARAMETER;
     const NDDESHAREINFO_A *si = (const NDDESHAREINFO_A *)lpBuffer;
-    if (!si->lpszShareName) return NDDE_INVALID_SHARE;
+    std::string name;
+    if (!ndde_read_str_a(si->lpszShareName, name, 512)) return NDDE_INVALID_SHARE;
     DdeShareEntry e;
     e.lRevision = si->lRevision ? si->lRevision : 1;
-    e.share_name = si->lpszShareName;
+    e.share_name = std::move(name);
     e.lShareType = si->lShareType;
     if (!ndde_valid_apptopic_a(si->lpszAppTopicList, &e.app_topic_list)) return NDDE_INVALID_TOPIC;
     e.fSharedFlag = si->fSharedFlag;
@@ -1258,13 +1667,7 @@ static WINAPI UINT tt_NDdeShareAddA(LPSTR lpszServer, UINT nLevel, void *lpSD, B
     e.fStartAppFlag = si->fStartAppFlag;
     e.nCmdShow = si->nCmdShow;
     e.cNumItems = si->cNumItems;
-    if (si->lpszItemList) {
-        const char *p = si->lpszItemList;
-        while (*p) { size_t l = strlen(p) + 1; e.item_list.insert(e.item_list.end(), p, p + l); p += l; }
-        e.item_list.push_back('\0');
-    } else {
-        e.item_list.push_back('\0');
-    }
+    if (!ndde_read_items_a(si->lpszItemList, e.item_list)) return NDDE_INVALID_ITEM_LIST;
     return ndde_share_add_common(e);
 }
 
@@ -1275,10 +1678,11 @@ static WINAPI UINT tt_NDdeShareAddW(LPWSTR lpszServer, UINT nLevel, void *lpSD, 
     if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_W) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_W)))
         return NDDE_INVALID_PARAMETER;
     const NDDESHAREINFO_W *si = (const NDDESHAREINFO_W *)lpBuffer;
-    if (!si->lpszShareName) return NDDE_INVALID_SHARE;
+    std::string name;
+    if (!ndde_read_str_w(si->lpszShareName, name, 512)) return NDDE_INVALID_SHARE;
     DdeShareEntry e;
     e.lRevision = si->lRevision ? si->lRevision : 1;
-    e.share_name = w2a(si->lpszShareName);
+    e.share_name = std::move(name);
     e.lShareType = si->lShareType;
     if (!ndde_valid_apptopic_w(si->lpszAppTopicList, &e.app_topic_list)) return NDDE_INVALID_TOPIC;
     e.fSharedFlag = si->fSharedFlag;
@@ -1286,7 +1690,7 @@ static WINAPI UINT tt_NDdeShareAddW(LPWSTR lpszServer, UINT nLevel, void *lpSD, 
     e.fStartAppFlag = si->fStartAppFlag;
     e.nCmdShow = si->nCmdShow;
     e.cNumItems = si->cNumItems;
-    e.item_list.push_back('\0');
+    if (!ndde_read_items_w(si->lpszItemList, e.item_list)) return NDDE_INVALID_ITEM_LIST;
     return ndde_share_add_common(e);
 }
 
@@ -1294,9 +1698,11 @@ static WINAPI UINT tt_NDdeShareDelA(LPSTR lpszServer, LPSTR lpszShareName, UINT 
 {
     (void)lpszServer;
     if (wReserved != 0) return NDDE_INVALID_PARAMETER;
-    if (!lpszShareName || !ndde_valid_share_name(lpszShareName)) return NDDE_INVALID_SHARE;
+    std::string nm;
+    if (!ndde_read_str_a(lpszShareName, nm, 512) || !ndde_valid_share_name(nm)) return NDDE_INVALID_SHARE;
+    std::string key = lower_str(nm);
     pthread_mutex_lock(&g_ndde_mu);
-    size_t n = g_ndde_shares.erase(lower_str(lpszShareName));
+    size_t n = g_ndde_shares.erase(key);
     pthread_mutex_unlock(&g_ndde_mu);
     return n ? NDDE_NO_ERROR : NDDE_SHARE_NOT_EXIST;
 }
@@ -1305,10 +1711,11 @@ static WINAPI UINT tt_NDdeShareDelW(LPWSTR lpszServer, LPWSTR lpszShareName, UIN
 {
     (void)lpszServer;
     if (wReserved != 0) return NDDE_INVALID_PARAMETER;
-    std::string nm = w2a(lpszShareName);
-    if (!ndde_valid_share_name(nm)) return NDDE_INVALID_SHARE;
+    std::string nm;
+    if (!ndde_read_str_w(lpszShareName, nm, 512) || !ndde_valid_share_name(nm)) return NDDE_INVALID_SHARE;
+    std::string key = lower_str(nm);
     pthread_mutex_lock(&g_ndde_mu);
-    size_t n = g_ndde_shares.erase(lower_str(nm));
+    size_t n = g_ndde_shares.erase(key);
     pthread_mutex_unlock(&g_ndde_mu);
     return n ? NDDE_NO_ERROR : NDDE_SHARE_NOT_EXIST;
 }
@@ -1317,27 +1724,30 @@ static WINAPI UINT tt_NDdeShareEnumA(LPSTR lpszServer, UINT nLevel, BYTE *lpBuff
 {
     (void)lpszServer;
     if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntriesRead || !lpcbTotal) return NDDE_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_ndde_mu);
+    if (!lpnEntriesRead || !lpcbTotal ||
+        !tt_mem_writable(lpnEntriesRead, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
+        return NDDE_INVALID_PARAMETER;
+    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
+    std::vector<std::string> names;
     size_t need = 1;
-    for (const auto &kv : g_ndde_shares) need += kv.second.share_name.size() + 1;
+    pthread_mutex_lock(&g_ndde_mu);
+    for (const auto &kv : g_ndde_shares) {
+        names.push_back(kv.second.share_name);
+        need += kv.second.share_name.size() + 1;
+    }
+    pthread_mutex_unlock(&g_ndde_mu);
     *lpcbTotal = (DWORD)need;
     if (!lpBuffer || cBufSize < need) {
         *lpnEntriesRead = 0;
-        pthread_mutex_unlock(&g_ndde_mu);
         return NDDE_BUF_TOO_SMALL;
     }
     char *p = (char *)lpBuffer;
-    DWORD cnt = 0;
-    for (const auto &kv : g_ndde_shares) {
-        size_t l = kv.second.share_name.size() + 1;
-        memcpy(p, kv.second.share_name.c_str(), l);
-        p += l;
-        cnt++;
+    for (const auto &nm : names) {
+        memcpy(p, nm.c_str(), nm.size() + 1);
+        p += nm.size() + 1;
     }
     *p = '\0';
-    *lpnEntriesRead = cnt;
-    pthread_mutex_unlock(&g_ndde_mu);
+    *lpnEntriesRead = (DWORD)names.size();
     return NDDE_NO_ERROR;
 }
 
@@ -1345,27 +1755,31 @@ static WINAPI UINT tt_NDdeShareEnumW(LPWSTR lpszServer, UINT nLevel, BYTE *lpBuf
 {
     (void)lpszServer;
     if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntriesRead || !lpcbTotal) return NDDE_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_ndde_mu);
+    if (!lpnEntriesRead || !lpcbTotal ||
+        !tt_mem_writable(lpnEntriesRead, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
+        return NDDE_INVALID_PARAMETER;
+    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
+    std::vector<std::string> names;
     size_t chars = 1;
-    for (const auto &kv : g_ndde_shares) chars += kv.second.share_name.size() + 1;
+    pthread_mutex_lock(&g_ndde_mu);
+    for (const auto &kv : g_ndde_shares) {
+        names.push_back(kv.second.share_name);
+        chars += kv.second.share_name.size() + 1;
+    }
+    pthread_mutex_unlock(&g_ndde_mu);
     size_t need = chars * sizeof(WCHAR);
     *lpcbTotal = (DWORD)need;
     if (!lpBuffer || cBufSize < need) {
         *lpnEntriesRead = 0;
-        pthread_mutex_unlock(&g_ndde_mu);
         return NDDE_BUF_TOO_SMALL;
     }
     WCHAR *p = (WCHAR *)lpBuffer;
-    DWORD cnt = 0;
-    for (const auto &kv : g_ndde_shares) {
-        for (char c : kv.second.share_name) *p++ = (WCHAR)(unsigned char)c;
+    for (const auto &nm : names) {
+        for (char c : nm) *p++ = (WCHAR)(unsigned char)c;
         *p++ = 0;
-        cnt++;
     }
     *p = 0;
-    *lpnEntriesRead = cnt;
-    pthread_mutex_unlock(&g_ndde_mu);
+    *lpnEntriesRead = (DWORD)names.size();
     return NDDE_NO_ERROR;
 }
 
@@ -1373,15 +1787,21 @@ static WINAPI UINT tt_NDdeShareGetInfoA(LPSTR lpszServer, LPSTR lpszShareName, U
 {
     (void)lpszServer;
     if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpszShareName || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    if (!lpcbTotal || !tt_mem_writable(lpcbTotal, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
+    if (lpnItems && !tt_mem_writable(lpnItems, sizeof(WORD))) return NDDE_INVALID_PARAMETER;
+    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
+    std::string nm;
+    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    DdeShareEntry e;
     pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    auto it = g_ndde_shares.find(lower_str(nm));
     if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    const DdeShareEntry &e = it->second;
+    e = it->second;
+    pthread_mutex_unlock(&g_ndde_mu);
     size_t need = sizeof(NDDESHAREINFO_A) + e.share_name.size() + 1 + e.app_topic_list.size() + e.item_list.size();
     *lpcbTotal = (DWORD)need;
     if (lpnItems) *lpnItems = (WORD)e.cNumItems;
-    if (!lpBuffer || cBufSize < need) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    if (!lpBuffer || cBufSize < need) return NDDE_BUF_TOO_SMALL;
     NDDESHAREINFO_A *si = (NDDESHAREINFO_A *)lpBuffer;
     char *cur = (char *)(si + 1);
     si->lRevision = e.lRevision;
@@ -1398,7 +1818,6 @@ static WINAPI UINT tt_NDdeShareGetInfoA(LPSTR lpszServer, LPSTR lpszShareName, U
     si->cNumItems = e.cNumItems;
     si->lpszItemList = cur;
     memcpy(cur, e.item_list.data(), e.item_list.size());
-    pthread_mutex_unlock(&g_ndde_mu);
     return NDDE_NO_ERROR;
 }
 
@@ -1406,15 +1825,21 @@ static WINAPI UINT tt_NDdeShareGetInfoW(LPWSTR lpszServer, LPWSTR lpszShareName,
 {
     (void)lpszServer;
     if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpszShareName || !lpcbTotal) return NDDE_INVALID_PARAMETER;
+    if (!lpcbTotal || !tt_mem_writable(lpcbTotal, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
+    if (lpnItems && !tt_mem_writable(lpnItems, sizeof(WORD))) return NDDE_INVALID_PARAMETER;
+    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
+    std::string nm;
+    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    DdeShareEntry e;
     pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(w2a(lpszShareName)));
+    auto it = g_ndde_shares.find(lower_str(nm));
     if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    const DdeShareEntry &e = it->second;
+    e = it->second;
+    pthread_mutex_unlock(&g_ndde_mu);
     size_t need = sizeof(NDDESHAREINFO_W) + (e.share_name.size() + 1 + e.app_topic_list.size() + e.item_list.size()) * sizeof(WCHAR);
     *lpcbTotal = (DWORD)need;
     if (lpnItems) *lpnItems = (WORD)e.cNumItems;
-    if (!lpBuffer || cBufSize < need) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    if (!lpBuffer || cBufSize < need) return NDDE_BUF_TOO_SMALL;
     NDDESHAREINFO_W *si = (NDDESHAREINFO_W *)lpBuffer;
     WCHAR *cur = (WCHAR *)(si + 1);
     si->lRevision = e.lRevision;
@@ -1431,7 +1856,6 @@ static WINAPI UINT tt_NDdeShareGetInfoW(LPWSTR lpszServer, LPWSTR lpszShareName,
     si->cNumItems = e.cNumItems;
     si->lpszItemList = cur;
     for (char c : e.item_list) *cur++ = (WCHAR)(unsigned char)c;
-    pthread_mutex_unlock(&g_ndde_mu);
     return NDDE_NO_ERROR;
 }
 
@@ -1439,19 +1863,28 @@ static WINAPI UINT tt_NDdeShareSetInfoA(LPSTR lpszServer, LPSTR lpszShareName, U
 {
     (void)lpszServer; (void)sParmNum;
     if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpszShareName || !lpBuffer || cBufSize < sizeof(NDDESHAREINFO_A)) return NDDE_INVALID_PARAMETER;
+    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_A) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_A)))
+        return NDDE_INVALID_PARAMETER;
+    std::string nm;
+    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
     const NDDESHAREINFO_A *si = (const NDDESHAREINFO_A *)lpBuffer;
-    std::vector<char> atl;
+    std::vector<char> atl, items;
     if (!ndde_valid_apptopic_a(si->lpszAppTopicList, &atl)) return NDDE_INVALID_TOPIC;
+    if (!ndde_read_items_a(si->lpszItemList, items)) return NDDE_INVALID_ITEM_LIST;
+    LONG share_type = si->lShareType, shared_flag = si->fSharedFlag, svc = si->fService;
+    LONG start_app = si->fStartAppFlag, cmd_show = si->nCmdShow, c_items = si->cNumItems;
+    std::string key = lower_str(nm);
     pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    auto it = g_ndde_shares.find(key);
     if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    it->second.lShareType = si->lShareType;
+    it->second.lShareType = share_type;
     it->second.app_topic_list = std::move(atl);
-    it->second.fSharedFlag = si->fSharedFlag;
-    it->second.fService = si->fService;
-    it->second.fStartAppFlag = si->fStartAppFlag;
-    it->second.nCmdShow = si->nCmdShow;
+    it->second.fSharedFlag = shared_flag;
+    it->second.fService = svc;
+    it->second.fStartAppFlag = start_app;
+    it->second.nCmdShow = cmd_show;
+    it->second.cNumItems = c_items;
+    it->second.item_list = std::move(items);
     it->second.qModifyId[0]++;
     pthread_mutex_unlock(&g_ndde_mu);
     return NDDE_NO_ERROR;
@@ -1461,72 +1894,114 @@ static WINAPI UINT tt_NDdeShareSetInfoW(LPWSTR lpszServer, LPWSTR lpszShareName,
 {
     (void)lpszServer; (void)sParmNum;
     if (nLevel != 2) return NDDE_INVALID_LEVEL;
-    if (!lpszShareName || !lpBuffer || cBufSize < sizeof(NDDESHAREINFO_W)) return NDDE_INVALID_PARAMETER;
+    if (!lpBuffer || cBufSize < sizeof(NDDESHAREINFO_W) || !tt_mem_readable(lpBuffer, sizeof(NDDESHAREINFO_W)))
+        return NDDE_INVALID_PARAMETER;
+    std::string nm;
+    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
     const NDDESHAREINFO_W *si = (const NDDESHAREINFO_W *)lpBuffer;
-    std::vector<char> atl;
+    std::vector<char> atl, items;
     if (!ndde_valid_apptopic_w(si->lpszAppTopicList, &atl)) return NDDE_INVALID_TOPIC;
+    if (!ndde_read_items_w(si->lpszItemList, items)) return NDDE_INVALID_ITEM_LIST;
+    LONG share_type = si->lShareType, shared_flag = si->fSharedFlag, svc = si->fService;
+    LONG start_app = si->fStartAppFlag, cmd_show = si->nCmdShow, c_items = si->cNumItems;
+    std::string key = lower_str(nm);
     pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(w2a(lpszShareName)));
+    auto it = g_ndde_shares.find(key);
     if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    it->second.lShareType = si->lShareType;
+    it->second.lShareType = share_type;
     it->second.app_topic_list = std::move(atl);
-    it->second.fSharedFlag = si->fSharedFlag;
-    it->second.fService = si->fService;
-    it->second.fStartAppFlag = si->fStartAppFlag;
-    it->second.nCmdShow = si->nCmdShow;
+    it->second.fSharedFlag = shared_flag;
+    it->second.fService = svc;
+    it->second.fStartAppFlag = start_app;
+    it->second.nCmdShow = cmd_show;
+    it->second.cNumItems = c_items;
+    it->second.item_list = std::move(items);
     it->second.qModifyId[0]++;
     pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
+}
+
+static UINT ndde_get_sec_impl(const std::string &nm, void *pSD, DWORD cbSD, DWORD *lpcbReq)
+{
+    if (!lpcbReq || !tt_mem_writable(lpcbReq, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
+    if (pSD && cbSD && !tt_mem_writable(pSD, cbSD)) return NDDE_INVALID_PARAMETER;
+    std::vector<uint8_t> sd;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(lower_str(nm));
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    sd = it->second.sec_desc;
+    pthread_mutex_unlock(&g_ndde_mu);
+    DWORD need = (DWORD)sd.size();
+    *lpcbReq = need;
+    if (need > cbSD) return NDDE_BUF_TOO_SMALL;
+    if (need && (!pSD || !tt_mem_writable(pSD, need))) return NDDE_INVALID_PARAMETER;
+    if (need) memcpy(pSD, sd.data(), need);
     return NDDE_NO_ERROR;
 }
 
 static WINAPI UINT tt_NDdeGetShareSecurityA(LPSTR lpszServer, LPSTR lpszShareName, DWORD si, void *pSD, DWORD cbSD, DWORD *lpcbReq)
 {
     (void)lpszServer; (void)si;
-    if (!lpszShareName || !lpcbReq) return NDDE_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(lpszShareName));
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    DWORD need = (DWORD)it->second.sec_desc.size();
-    *lpcbReq = need;
-    if (need > cbSD) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
-    if (need && pSD) memcpy(pSD, it->second.sec_desc.data(), need);
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
+    std::string nm;
+    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_get_sec_impl(nm, pSD, cbSD, lpcbReq);
 }
 
 static WINAPI UINT tt_NDdeGetShareSecurityW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD si, void *pSD, DWORD cbSD, DWORD *lpcbReq)
 {
-    std::string nm = w2a(lpszShareName);
-    return tt_NDdeGetShareSecurityA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, si, pSD, cbSD, lpcbReq);
+    (void)lpszServer; (void)si;
+    std::string nm;
+    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_get_sec_impl(nm, pSD, cbSD, lpcbReq);
+}
+
+static UINT ndde_set_sec_impl(const std::string &nm, void *pSD)
+{
+    if (!pSD || !tt_mem_readable(pSD, 20)) return NDDE_INVALID_SECURITY_DESC;
+    typedef BOOL (WINAPI *is_valid_sd_t)(void *);
+    typedef DWORD (WINAPI *get_sd_len_t)(void *);
+    auto fn_valid = sat_api<is_valid_sd_t>("advapi32", "IsValidSecurityDescriptor");
+    auto fn_len   = sat_api<get_sd_len_t>("advapi32", "GetSecurityDescriptorLength");
+    DWORD sd_len = 20;
+    if (fn_valid && !fn_valid(pSD)) return NDDE_INVALID_SECURITY_DESC;
+    if (fn_len) {
+        DWORD l = fn_len(pSD);
+        if (l < 20 || l > 65536) return NDDE_INVALID_SECURITY_DESC;
+        sd_len = l;
+    }
+    if (!tt_mem_readable(pSD, sd_len)) return NDDE_INVALID_SECURITY_DESC;
+    std::vector<uint8_t> sd(sd_len);
+    memcpy(sd.data(), pSD, sd_len);
+    std::string key = lower_str(nm);
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(key);
+    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    it->second.sec_desc = std::move(sd);
+    pthread_mutex_unlock(&g_ndde_mu);
+    return NDDE_NO_ERROR;
 }
 
 static WINAPI UINT tt_NDdeSetShareSecurityA(LPSTR lpszServer, LPSTR lpszShareName, DWORD si, void *pSD)
 {
     (void)lpszServer; (void)si;
-    if (!lpszShareName) return NDDE_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(lpszShareName));
-    if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    if (pSD && tt_mem_readable(pSD, 20)) {
-        const uint8_t *b = (const uint8_t *)pSD;
-        it->second.sec_desc.assign(b, b + 20);
-    }
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
+    std::string nm;
+    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_set_sec_impl(nm, pSD);
 }
 
 static WINAPI UINT tt_NDdeSetShareSecurityW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD si, void *pSD)
 {
-    std::string nm = w2a(lpszShareName);
-    return tt_NDdeSetShareSecurityA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, si, pSD);
+    (void)lpszServer; (void)si;
+    std::string nm;
+    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_set_sec_impl(nm, pSD);
 }
 
-static WINAPI UINT tt_NDdeSetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName, DWORD dwTrustOptions)
+static UINT ndde_set_trusted_impl(const std::string &nm, DWORD dwTrustOptions)
 {
-    (void)lpszServer;
-    if (!lpszShareName) return NDDE_INVALID_PARAMETER;
+    std::string key = lower_str(nm);
     pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(lpszShareName));
+    auto it = g_ndde_shares.find(key);
     if (it == g_ndde_shares.end()) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
     it->second.trusted = (dwTrustOptions & 0x80000000u) == 0; /* NDDE_TRUST_SHARE_DEL */
     it->second.trust_options = dwTrustOptions;
@@ -1534,53 +2009,85 @@ static WINAPI UINT tt_NDdeSetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName
     return NDDE_NO_ERROR;
 }
 
+static WINAPI UINT tt_NDdeSetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName, DWORD dwTrustOptions)
+{
+    (void)lpszServer;
+    std::string nm;
+    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_set_trusted_impl(nm, dwTrustOptions);
+}
+
 static WINAPI UINT tt_NDdeSetTrustedShareW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD dwTrustOptions)
 {
-    std::string nm = w2a(lpszShareName);
-    return tt_NDdeSetTrustedShareA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, dwTrustOptions);
+    (void)lpszServer;
+    std::string nm;
+    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_set_trusted_impl(nm, dwTrustOptions);
+}
+
+static UINT ndde_get_trusted_impl(const std::string &nm, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
+{
+    if (lpdwOpts && !tt_mem_writable(lpdwOpts, sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
+    if (lpdwId0  && !tt_mem_writable(lpdwId0,  sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
+    if (lpdwId1  && !tt_mem_writable(lpdwId1,  sizeof(DWORD))) return NDDE_INVALID_PARAMETER;
+    std::string key = lower_str(nm);
+    DWORD opts = 0, id0 = 0, id1 = 0;
+    pthread_mutex_lock(&g_ndde_mu);
+    auto it = g_ndde_shares.find(key);
+    if (it == g_ndde_shares.end() || !it->second.trusted) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
+    opts = it->second.trust_options;
+    id0 = it->second.serial_id[0];
+    id1 = it->second.serial_id[1];
+    pthread_mutex_unlock(&g_ndde_mu);
+    if (lpdwOpts) *lpdwOpts = opts;
+    if (lpdwId0)  *lpdwId0 = id0;
+    if (lpdwId1)  *lpdwId1 = id1;
+    return NDDE_NO_ERROR;
 }
 
 static WINAPI UINT tt_NDdeGetTrustedShareA(LPSTR lpszServer, LPSTR lpszShareName, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
 {
     (void)lpszServer;
-    if (!lpszShareName) return NDDE_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_ndde_mu);
-    auto it = g_ndde_shares.find(lower_str(lpszShareName));
-    if (it == g_ndde_shares.end() || !it->second.trusted) { pthread_mutex_unlock(&g_ndde_mu); return NDDE_SHARE_NOT_EXIST; }
-    if (lpdwOpts) *lpdwOpts = it->second.trust_options;
-    if (lpdwId0) *lpdwId0 = it->second.serial_id[0];
-    if (lpdwId1) *lpdwId1 = it->second.serial_id[1];
-    pthread_mutex_unlock(&g_ndde_mu);
-    return NDDE_NO_ERROR;
+    std::string nm;
+    if (!ndde_read_str_a(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_get_trusted_impl(nm, lpdwOpts, lpdwId0, lpdwId1);
 }
 
 static WINAPI UINT tt_NDdeGetTrustedShareW(LPWSTR lpszServer, LPWSTR lpszShareName, DWORD *lpdwOpts, DWORD *lpdwId0, DWORD *lpdwId1)
 {
-    std::string nm = w2a(lpszShareName);
-    return tt_NDdeGetTrustedShareA(nullptr, lpszShareName ? (LPSTR)nm.c_str() : nullptr, lpdwOpts, lpdwId0, lpdwId1);
+    (void)lpszServer;
+    std::string nm;
+    if (!ndde_read_str_w(lpszShareName, nm, 512)) return NDDE_INVALID_PARAMETER;
+    return ndde_get_trusted_impl(nm, lpdwOpts, lpdwId0, lpdwId1);
 }
 
 static WINAPI UINT tt_NDdeTrustedShareEnumA(LPSTR lpszServer, UINT nLevel, BYTE *lpBuffer, DWORD cBufSize, DWORD *lpnEntries, DWORD *lpcbTotal)
 {
     (void)lpszServer;
     if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntries || !lpcbTotal) return NDDE_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_ndde_mu);
+    if (!lpnEntries || !lpcbTotal ||
+        !tt_mem_writable(lpnEntries, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
+        return NDDE_INVALID_PARAMETER;
+    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
+    std::vector<std::string> names;
     size_t need = 1;
-    for (const auto &kv : g_ndde_shares) if (kv.second.trusted) need += kv.second.share_name.size() + 1;
-    *lpcbTotal = (DWORD)need;
-    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
-    char *p = (char *)lpBuffer;
-    DWORD cnt = 0;
+    pthread_mutex_lock(&g_ndde_mu);
     for (const auto &kv : g_ndde_shares) {
-        if (!kv.second.trusted) continue;
-        size_t l = kv.second.share_name.size() + 1;
-        memcpy(p, kv.second.share_name.c_str(), l);
-        p += l; cnt++;
+        if (kv.second.trusted) {
+            names.push_back(kv.second.share_name);
+            need += kv.second.share_name.size() + 1;
+        }
+    }
+    pthread_mutex_unlock(&g_ndde_mu);
+    *lpcbTotal = (DWORD)need;
+    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; return NDDE_BUF_TOO_SMALL; }
+    char *p = (char *)lpBuffer;
+    for (const auto &nm : names) {
+        memcpy(p, nm.c_str(), nm.size() + 1);
+        p += nm.size() + 1;
     }
     *p = '\0';
-    *lpnEntries = cnt;
-    pthread_mutex_unlock(&g_ndde_mu);
+    *lpnEntries = (DWORD)names.size();
     return NDDE_NO_ERROR;
 }
 
@@ -1588,23 +2095,30 @@ static WINAPI UINT tt_NDdeTrustedShareEnumW(LPWSTR lpszServer, UINT nLevel, BYTE
 {
     (void)lpszServer;
     if (nLevel != 0) return NDDE_INVALID_LEVEL;
-    if (!lpnEntries || !lpcbTotal) return NDDE_INVALID_PARAMETER;
-    pthread_mutex_lock(&g_ndde_mu);
+    if (!lpnEntries || !lpcbTotal ||
+        !tt_mem_writable(lpnEntries, sizeof(DWORD)) || !tt_mem_writable(lpcbTotal, sizeof(DWORD)))
+        return NDDE_INVALID_PARAMETER;
+    if (lpBuffer && cBufSize && !tt_mem_writable(lpBuffer, cBufSize)) return NDDE_INVALID_PARAMETER;
+    std::vector<std::string> names;
     size_t chars = 1;
-    for (const auto &kv : g_ndde_shares) if (kv.second.trusted) chars += kv.second.share_name.size() + 1;
+    pthread_mutex_lock(&g_ndde_mu);
+    for (const auto &kv : g_ndde_shares) {
+        if (kv.second.trusted) {
+            names.push_back(kv.second.share_name);
+            chars += kv.second.share_name.size() + 1;
+        }
+    }
+    pthread_mutex_unlock(&g_ndde_mu);
     size_t need = chars * sizeof(WCHAR);
     *lpcbTotal = (DWORD)need;
-    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; pthread_mutex_unlock(&g_ndde_mu); return NDDE_BUF_TOO_SMALL; }
+    if (!lpBuffer || cBufSize < need) { *lpnEntries = 0; return NDDE_BUF_TOO_SMALL; }
     WCHAR *p = (WCHAR *)lpBuffer;
-    DWORD cnt = 0;
-    for (const auto &kv : g_ndde_shares) {
-        if (!kv.second.trusted) continue;
-        for (char c : kv.second.share_name) *p++ = (WCHAR)(unsigned char)c;
-        *p++ = 0; cnt++;
+    for (const auto &nm : names) {
+        for (char c : nm) *p++ = (WCHAR)(unsigned char)c;
+        *p++ = 0;
     }
     *p = 0;
-    *lpnEntries = cnt;
-    pthread_mutex_unlock(&g_ndde_mu);
+    *lpnEntries = (DWORD)names.size();
     return NDDE_NO_ERROR;
 }
 
@@ -1728,11 +2242,16 @@ struct IComThreadingInfo_sat : tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentApartmentType(DWORD *pAptType) = 0;
 };
 
-static bool g_wminet_allow_qi = false;
+static std::atomic<bool> g_wminet_allow_qi{false};
+
+static bool com_ptr_valid(const void *p)
+{
+    return p && tt_mem_readable(p, sizeof(void *)) && tt_mem_readable(*(void *const *)p, sizeof(void *));
+}
 
 static WINAPI HRESULT tt_wminet_Initialize(BOOLEAN bAllow)
 {
-    g_wminet_allow_qi = bAllow != 0;
+    g_wminet_allow_qi.store(bAllow != 0, std::memory_order_relaxed);
     return S_OK;
 }
 
@@ -1767,7 +2286,7 @@ static WINAPI HRESULT tt_wminet_CreateInstanceEnumWmi(BSTR strFilter, LONG lFlag
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
     *ppEnum = nullptr;
-    if (!pNs) return E_INVALIDARG;
+    if (!com_ptr_valid(pNs)) return E_INVALIDARG;
     return pNs->CreateInstanceEnum(strFilter, lFlags, pCtx, ppEnum);
 }
 
@@ -1778,7 +2297,7 @@ static WINAPI HRESULT tt_wminet_ExecQueryWmi(BSTR strLang, BSTR strQuery, LONG l
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
     *ppEnum = nullptr;
-    if (!pNs) return E_INVALIDARG;
+    if (!com_ptr_valid(pNs)) return E_INVALIDARG;
     return pNs->ExecQuery(strLang, strQuery, lFlags, pCtx, ppEnum);
 }
 
@@ -1788,39 +2307,42 @@ static WINAPI HRESULT tt_wminet_CloneEnumWbemClassObject(IEnumWbemClassObject **
     (void)authLevel; (void)impLevel; (void)strUser; (void)strPass; (void)strAuth;
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
     *ppEnum = nullptr;
-    if (!pCur) return E_INVALIDARG;
+    if (!com_ptr_valid(pCur)) return E_INVALIDARG;
     return pCur->Clone(ppEnum);
 }
 
 static WINAPI HRESULT tt_wminet_Get(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
 {
     (void)vFunc;
-    return ptr ? ptr->Get(wszName, lFlags, pVal, pvtType, plFlavor) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->Get(wszName, lFlags, pVal, pvtType, plFlavor) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_Put(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG vtType)
 {
     (void)vFunc;
-    return ptr ? ptr->Put(wszName, lFlags, pVal, vtType) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->Put(wszName, lFlags, pVal, vtType) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_Delete(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName)
 {
     (void)vFunc;
-    return ptr ? ptr->Delete(wszName) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->Delete(wszName) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_GetObjectText(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrText)
 {
     (void)vFunc;
-    return ptr ? ptr->GetObjectText(lFlags, pstrText) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->GetObjectText(lFlags, pstrText) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreadingInfo_sat *ptr, DWORD *aptType)
 {
     (void)vFunc;
-    if (!aptType) return E_POINTER;
-    if (ptr) return ptr->GetCurrentApartmentType(aptType);
+    if (!aptType || !tt_mem_writable(aptType, sizeof(DWORD))) return E_POINTER;
+    if (ptr) {
+        if (!com_ptr_valid(ptr)) return E_INVALIDARG;
+        return ptr->GetCurrentApartmentType(aptType);
+    }
     *aptType = 1; /* APTTYPE_MTA */
     return S_OK;
 }
@@ -1828,61 +2350,61 @@ static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreading
 static WINAPI HRESULT tt_wminet_GetNames(int vFunc, IWbemClassObject *ptr, LPCWSTR wszQual, LONG lFlags, VARIANT *pQualVal, SAFEARRAY **pNames)
 {
     (void)vFunc;
-    return ptr ? ptr->GetNames(wszQual, lFlags, pQualVal, pNames) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->GetNames(wszQual, lFlags, pQualVal, pNames) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_BeginEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
 {
     (void)vFunc;
-    return ptr ? ptr->BeginEnumeration(lEnumFlags) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->BeginEnumeration(lEnumFlags) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_Next(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
 {
     (void)vFunc;
-    return ptr ? ptr->Next(lFlags, pstrName, pVal, pvtType, plFlavor) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->Next(lFlags, pstrName, pVal, pvtType, plFlavor) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_BeginMethodEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
 {
     (void)vFunc;
-    return ptr ? ptr->BeginMethodEnumeration(lEnumFlags) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->BeginMethodEnumeration(lEnumFlags) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_NextMethod(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
 {
     (void)vFunc;
-    return ptr ? ptr->NextMethod(lFlags, pstrName, ppIn, ppOut) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->NextMethod(lFlags, pstrName, ppIn, ppOut) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_EndMethodEnumeration(int vFunc, IWbemClassObject *ptr)
 {
     (void)vFunc;
-    return ptr ? ptr->EndMethodEnumeration() : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->EndMethodEnumeration() : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_GetMethod(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
 {
     (void)vFunc;
-    return ptr ? ptr->GetMethod(wszName, lFlags, ppIn, ppOut) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->GetMethod(wszName, lFlags, ppIn, ppOut) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_GetMethodQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszMethod, IWbemQualifierSet **ppQual)
 {
     (void)vFunc;
-    return ptr ? ptr->GetMethodQualifierSet(wszMethod, ppQual) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->GetMethodQualifierSet(wszMethod, ppQual) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_GetPropertyQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszProp, IWbemQualifierSet **ppQual)
 {
     (void)vFunc;
-    return ptr ? ptr->GetPropertyQualifierSet(wszProp, ppQual) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->GetPropertyQualifierSet(wszProp, ppQual) : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_wminet_QualifierSet_Get(int vFunc, IWbemQualifierSet *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *plFlavor)
 {
     (void)vFunc;
-    return ptr ? ptr->Get(wszName, lFlags, pVal, plFlavor) : E_INVALIDARG;
+    return com_ptr_valid(ptr) ? ptr->Get(wszName, lFlags, pVal, plFlavor) : E_INVALIDARG;
 }
 
 /* ==================================================================
@@ -1916,12 +2438,12 @@ static WINAPI HRESULT tt_MimeOleGetAllocator(void **ppMalloc)
 
 static WINAPI HRESULT tt_MimeOleGetInternat(void **ppInternat)
 {
-    return create_inetcomm_object(CLSID_IMimeSecurity_, IID_IMimeInternational_, ppInternat);
+    return create_inetcomm_service(IID_IMimeInternational_, ppInternat);
 }
 
 static WINAPI HRESULT tt_MimeOleGetPropertySchema(void **ppSchema)
 {
-    return create_inetcomm_object(CLSID_IMimeSecurity_, IID_IMimePropertySchema_, ppSchema);
+    return create_inetcomm_service(IID_IMimePropertySchema_, ppSchema);
 }
 
 static WINAPI HRESULT tt_CreateSMTPTransport(void **ppTransport) { return create_inetcomm_object(CLSID_ISMTPTransport_, IID_ISMTPTransport_, ppTransport); }
@@ -1938,8 +2460,11 @@ static WINAPI HRESULT tt_MimeOleFindCharset(LPCSTR pszCharset, HANDLE *phCharset
 {
     if (!pszCharset || !phCharset || !tt_mem_writable(phCharset, sizeof(HANDLE))) return E_INVALIDARG;
     *phCharset = nullptr;
+    size_t slen = 0;
+    if (!tt_safe_strnlen(pszCharset, 1, 128, &slen)) return E_INVALIDARG;
+    std::string cs(pszCharset, slen);
     for (const auto &c : kCharsets) {
-        if (!strcasecmp(c.name, pszCharset)) {
+        if (!strcasecmp(c.name, cs.c_str())) {
             *phCharset = (HANDLE)(uintptr_t)c.handle;
             return S_OK;
         }
@@ -1991,8 +2516,11 @@ static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOrig
 
 static WINAPI HRESULT tt_inetcomm_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!rclsid || !riid || !ppv) return E_INVALIDARG;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (!is_known_inetcomm_clsid(*rclsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_inetcomm_object);
     if (!cf) return E_OUTOFMEMORY;
     HRESULT hr = cf->QueryInterface(*riid, ppv);
@@ -2162,10 +2690,17 @@ static WINAPI DWORD tt_drvGetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_S
         pthread_mutex_unlock(&g_misc_mu);
         return ERROR_INSUFFICIENT_BUFFER;
     }
-    if (it != g_serial_cfg.end()) memcpy(lpCC, it->second.data(), need);
+    if (!tt_mem_writable(lpCC, need)) {
+        pthread_mutex_unlock(&g_misc_mu);
+        return ERROR_INVALID_PARAMETER;
+    }
+    std::vector<uint8_t> snap;
+    bool has_saved = (it != g_serial_cfg.end());
+    if (has_saved) snap = it->second;
+    pthread_mutex_unlock(&g_misc_mu);
+    if (has_saved) memcpy(lpCC, snap.data(), need);
     else fill_default_commconfig(lpCC);
     *lpdwSize = need;
-    pthread_mutex_unlock(&g_misc_mu);
     return ERROR_SUCCESS;
 }
 
@@ -2178,12 +2713,13 @@ static WINAPI DWORD tt_drvGetDefaultCommConfigA(LPCSTR lpszDevice, COMMCONFIG_SA
 
 static WINAPI DWORD tt_drvSetDefaultCommConfigW(LPCWSTR lpszDevice, COMMCONFIG_SAT *lpCC, DWORD dwSize)
 {
-    if (!lpszDevice || !lpCC || dwSize < sizeof(COMMCONFIG_SAT) || !tt_mem_readable(lpCC, dwSize))
+    if (!lpszDevice || !lpCC || dwSize < sizeof(COMMCONFIG_SAT) || dwSize > 65536 || !tt_mem_readable(lpCC, dwSize))
         return ERROR_INVALID_PARAMETER;
     std::string key = lower_str(w2a(lpszDevice));
+    std::vector<uint8_t> data(dwSize);
+    memcpy(data.data(), lpCC, dwSize);
     pthread_mutex_lock(&g_misc_mu);
-    const uint8_t *b = (const uint8_t *)lpCC;
-    g_serial_cfg[key].assign(b, b + dwSize);
+    g_serial_cfg[key] = std::move(data);
     pthread_mutex_unlock(&g_misc_mu);
     return ERROR_SUCCESS;
 }
@@ -2364,7 +2900,7 @@ static WINAPI BOOL tt_cdtDrawExt(HDC hdc, INT x, INT y, INT dx, INT dy, INT card
     DWORD fill_col = face_up ? (type == 2 ? 0x00000000u : 0x00FFFFFFu) : (color ? color : 0x00800000u);
     HBRUSH br = fn_csb(fill_col);
     void *pen = fn_cpen ? fn_cpen(0, 1, 0x00000000u) : nullptr;
-    void *old_br = fn_sel(hdc, br);
+    void *old_br = br ? fn_sel(hdc, br) : nullptr;
     void *old_pen = pen ? fn_sel(hdc, pen) : nullptr;
     fn_rr(hdc, x, y, x + dx, y + dy, 6, 6);
     if (face_up && fn_tout) {
@@ -2372,11 +2908,13 @@ static WINAPI BOOL tt_cdtDrawExt(HDC hdc, INT x, INT y, INT dx, INT dy, INT card
         static const char suits[4] = { 'C', 'D', 'H', 'S' };
         int suit = card & 3, rank = card >> 2;
         bool red = (suit == 1 || suit == 2);
-        if (fn_sbkm) fn_sbkm(hdc, 1); /* TRANSPARENT */
-        if (fn_stc) fn_stc(hdc, red ? 0x000000CCu : 0x00000000u);
+        int old_bkm = fn_sbkm ? fn_sbkm(hdc, 1) : 0; /* TRANSPARENT */
+        DWORD old_tc = fn_stc ? fn_stc(hdc, red ? 0x000000CCu : 0x00000000u) : 0xFFFFFFFFu;
         char lbl[8];
         int n = snprintf(lbl, sizeof(lbl), "%s%c", ranks[rank % 13], suits[suit]);
         fn_tout(hdc, x + 5, y + 4, lbl, n);
+        if (fn_stc && old_tc != 0xFFFFFFFFu) fn_stc(hdc, old_tc);
+        if (fn_sbkm && old_bkm != 0) fn_sbkm(hdc, old_bkm);
     }
     if (old_pen) fn_sel(hdc, old_pen);
     if (old_br) fn_sel(hdc, old_br);
@@ -2452,8 +2990,11 @@ static WINAPI HRESULT tt_StiCreateInstanceA(HINSTANCE hinst, DWORD dwVer, void *
 
 static WINAPI HRESULT tt_sti_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!rclsid || !riid || !ppv) return E_INVALIDARG;
-    if (!(*rclsid == CLSID_StillImage_)) { *ppv = nullptr; return (HRESULT)0x80040111; }
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (!(*rclsid == CLSID_StillImage_)) return (HRESULT)0x80040111;
     GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_still_image);
     if (!cf) return E_OUTOFMEMORY;
     HRESULT hr = cf->QueryInterface(*riid, ppv);
@@ -2467,6 +3008,8 @@ static WINAPI HRESULT tt_sti_DllGetClassObject(const GUID *rclsid, const GUID *r
 struct NtPrintMonInfo {
     std::vector<std::u16string> names;
 };
+
+static std::unordered_set<NtPrintMonInfo *> g_ntprint_handles;
 
 struct MONITOR_INFO_2W_SAT {
     LPWSTR pName;
@@ -2498,12 +3041,20 @@ static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerNa
         }
     }
     if (mi->names.empty()) mi->names.push_back(u"Local Port");
+    pthread_mutex_lock(&g_misc_mu);
+    g_ntprint_handles.insert(mi);
+    pthread_mutex_unlock(&g_misc_mu);
     return (HANDLE)mi;
 }
 
 static WINAPI void tt_PSetupDestroyMonitorInfo(HANDLE hMonInfo)
 {
-    delete (NtPrintMonInfo *)hMonInfo;
+    if (!hMonInfo) return;
+    NtPrintMonInfo *mi = (NtPrintMonInfo *)hMonInfo;
+    pthread_mutex_lock(&g_misc_mu);
+    size_t erased = g_ntprint_handles.erase(mi);
+    pthread_mutex_unlock(&g_misc_mu);
+    if (erased) delete mi;
 }
 
 static WINAPI BOOL tt_PSetupEnumMonitor(HANDLE hMonInfo, DWORD dwIndex, LPWSTR pBuffer, DWORD *pdwSize)
@@ -2513,18 +3064,31 @@ static WINAPI BOOL tt_PSetupEnumMonitor(HANDLE hMonInfo, DWORD dwIndex, LPWSTR p
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::u16string nm;
+    pthread_mutex_lock(&g_misc_mu);
+    if (!g_ntprint_handles.count(mi)) {
+        pthread_mutex_unlock(&g_misc_mu);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     if (dwIndex >= mi->names.size()) {
+        pthread_mutex_unlock(&g_misc_mu);
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
         return FALSE;
     }
-    const auto &nm = mi->names[dwIndex];
+    nm = mi->names[dwIndex];
+    pthread_mutex_unlock(&g_misc_mu);
     DWORD need = (DWORD)(nm.size() + 1);
     if (!pBuffer || *pdwSize < need) {
         *pdwSize = need;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    memcpy(pBuffer, nm.c_str(), need * sizeof(WCHAR));
+    if (!tt_mem_writable(pBuffer, (size_t)need * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memcpy(pBuffer, nm.c_str(), (size_t)need * sizeof(WCHAR));
     *pdwSize = need;
     return TRUE;
 }
@@ -2754,7 +3318,18 @@ static WINAPI void tt_srvsvc_ServiceMain(DWORD argc, LPWSTR *argv)
 /* twaindsm (1) & twain_32 (1) */
 static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, uint32_t DG, uint16_t DAT, uint16_t MSG, void *pData)
 {
-    (void)pOrigin;
+    if (!pOrigin || !tt_mem_readable(pOrigin, sizeof(TW_IDENTITY_))) {
+        pthread_mutex_lock(&g_twain_mu);
+        g_twain_cc = 9; /* TWCC_BADVALUE */
+        pthread_mutex_unlock(&g_twain_mu);
+        return 1; /* TWRC_FAILURE */
+    }
+    if (pDest != nullptr && !tt_mem_readable(pDest, sizeof(TW_IDENTITY_))) {
+        pthread_mutex_lock(&g_twain_mu);
+        g_twain_cc = 9;
+        pthread_mutex_unlock(&g_twain_mu);
+        return 1;
+    }
     pthread_mutex_lock(&g_twain_mu);
     uint16_t rc = 1; /* TWRC_FAILURE */
     if (pDest != nullptr) {
@@ -2764,7 +3339,9 @@ static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, 
     }
     if (DG == 1 /* DG_CONTROL */) {
         if (DAT == 4 /* DAT_PARENT */) {
-            if (MSG == 0x0301 /* MSG_OPENDSM */) {
+            if (pData && !tt_mem_readable(pData, sizeof(HWND))) {
+                g_twain_cc = 9; /* TWCC_BADVALUE */
+            } else if (MSG == 0x0301 /* MSG_OPENDSM */) {
                 g_twain_dsm_open = true;
                 g_twain_cc = 0;
                 rc = 0; /* TWRC_SUCCESS */
@@ -2786,7 +3363,9 @@ static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, 
                 g_twain_cc = 9; /* TWCC_BADVALUE */
             }
         } else if (DAT == 3 /* DAT_IDENTITY */) {
-            if (MSG == 4 /* MSG_GETFIRST */ || MSG == 5 /* MSG_GETNEXT */) {
+            if (pData && !tt_mem_writable(pData, sizeof(TW_IDENTITY_))) {
+                g_twain_cc = 9;
+            } else if (MSG == 4 /* MSG_GETFIRST */ || MSG == 5 /* MSG_GETNEXT */) {
                 g_twain_cc = 0;
                 rc = 7; /* TWRC_ENDOFLIST */
             } else if (MSG == 3 /* MSG_GETDEFAULT */ || MSG == 0x0401 /* MSG_OPENDS */) {
@@ -2831,7 +3410,11 @@ static HRESULT create_pstore_com(const GUID &, const GUID &riid, void **ppv)
 
 static WINAPI HRESULT tt_pstorec_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!rclsid || !riid || !ppv) return E_INVALIDARG;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (!(*rclsid == CLSID_PStoreBase_)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     GenericClassFactory *cf = new (std::nothrow) GenericClassFactory(*rclsid, create_pstore_com);
     if (!cf) return E_OUTOFMEMORY;
     HRESULT hr = cf->QueryInterface(*riid, ppv);
@@ -2863,7 +3446,7 @@ static const GUID tt_IID_ISecurityInformation =
 
 static WINAPI HANDLE tt_CreateSecurityPage(ISecurityInformation_sat *psi)
 {
-    if (!psi || !tt_mem_readable(psi, sizeof(void *))) {
+    if (!com_ptr_valid(psi)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -2875,7 +3458,7 @@ static WINAPI HANDLE tt_CreateSecurityPage(ISecurityInformation_sat *psi)
 static WINAPI BOOL tt_EditSecurity(HWND hwndOwner, ISecurityInformation_sat *psi)
 {
     (void)hwndOwner;
-    if (!psi || !tt_mem_readable(psi, sizeof(void *))) {
+    if (!com_ptr_valid(psi)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

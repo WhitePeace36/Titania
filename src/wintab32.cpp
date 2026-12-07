@@ -305,21 +305,58 @@ static UINT wt_copy_str(bool wide, const char *s, LPVOID out)
     size_t len = strlen(s) + 1;
     if (wide) {
         UINT bytes = (UINT)(len * sizeof(WCHAR));
-        if (out && tt_mem_writable(out, bytes)) {
+        if (out) {
+            if (!tt_mem_writable(out, bytes)) return 0;
             WCHAR *w = (WCHAR *)out;
             for (size_t i = 0; i < len; i++) w[i] = (WCHAR)(unsigned char)s[i];
         }
         return bytes;
     }
-    if (out && tt_mem_writable(out, len)) memcpy(out, s, len);
+    if (out) {
+        if (!tt_mem_writable(out, len)) return 0;
+        memcpy(out, s, len);
+    }
     return (UINT)len;
 }
 
 template <typename T>
 static UINT wt_copy_val(const T &v, LPVOID out)
 {
-    if (out && tt_mem_writable(out, sizeof(T))) memcpy(out, &v, sizeof(T));
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(T))) return 0;
+        memcpy(out, &v, sizeof(T));
+    }
     return (UINT)sizeof(T);
+}
+
+static UINT wt_copy_raw(const void *src, size_t bytes, LPVOID out)
+{
+    if (out) {
+        if (!tt_mem_writable(out, bytes)) return 0;
+        memcpy(out, src, bytes);
+    }
+    return (UINT)bytes;
+}
+
+static bool wt_read_str_a(LPCSTR s, std::string &out)
+{
+    out.clear();
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_strnlen(s, 1, 4096, &len)) return false;
+    out.assign(s, len);
+    return true;
+}
+
+static bool wt_read_str_w(LPCWSTR s, std::string &out)
+{
+    out.clear();
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(s, 4096, &len)) return false;
+    out.reserve(len);
+    for (size_t i = 0; i < len; i++) out.push_back(s[i] < 128 ? (char)s[i] : '?');
+    return true;
 }
 
 static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput)
@@ -329,8 +366,34 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
         return (UINT)(wide ? sizeof(LOGCONTEXTW) : sizeof(LOGCONTEXTA));
     }
     if (wCategory == WTI_INTERFACE) {
+        if (nIndex == 0) {
+            /* Packed WTI_INTERFACE block: WINTABID string + 2 WORDs + 7 UINTs */
+            const char *id = "Titania Wintab 1.4";
+            size_t slen = strlen(id) + 1;
+            std::vector<uint8_t> blk;
+            if (wide) {
+                for (size_t i = 0; i < slen; i++) {
+                    WCHAR wch = (WCHAR)(unsigned char)id[i];
+                    blk.insert(blk.end(), (const uint8_t *)&wch, (const uint8_t *)&wch + sizeof(WCHAR));
+                }
+            } else {
+                blk.insert(blk.end(), (const uint8_t *)id, (const uint8_t *)id + slen);
+            }
+            auto push_v = [&](const auto &v) {
+                blk.insert(blk.end(), (const uint8_t *)&v, (const uint8_t *)&v + sizeof(v));
+            };
+            push_v((WORD)0x0104);
+            push_v((WORD)0x0104);
+            push_v((UINT)1);
+            push_v((UINT)3);
+            push_v((UINT)32);
+            push_v((UINT)(CXO_SYSTEM | CXO_PEN | CXO_MESSAGES | CXO_CSRMESSAGES));
+            push_v((UINT)sizeof(SavedCtxBlob));
+            push_v((UINT)0);
+            push_v((UINT)8);
+            return wt_copy_raw(blk.data(), blk.size(), lpOutput);
+        }
         switch (nIndex) {
-        case 0: return wt_copy_str(wide, "Titania Wintab 1.4", lpOutput);
         case 1: return wt_copy_str(wide, "Titania Wintab 1.4", lpOutput); /* IFC_WINTABID */
         case 2: return wt_copy_val<WORD>(0x0104, lpOutput);               /* IFC_SPECVERSION */
         case 3: return wt_copy_val<WORD>(0x0104, lpOutput);               /* IFC_IMPLVERSION */
@@ -428,11 +491,9 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
         case 15: { AXIS ax = { 0, 8191,  TU_NONE,   0 };           return wt_copy_val(ax, lpOutput); }
         case 16: { AXIS ax = { 0, 1023,  TU_NONE,   0 };           return wt_copy_val(ax, lpOutput); }
         case 17: { AXIS ax[3] = { {0, 3599, TU_CIRCLE, 10u << 16}, {-900, 900, TU_CIRCLE, 10u << 16}, {0, 3599, TU_CIRCLE, 10u << 16} };
-                   if (lpOutput && tt_mem_writable(lpOutput, sizeof(ax))) memcpy(lpOutput, ax, sizeof(ax));
-                   return (UINT)sizeof(ax); }
+                   return wt_copy_raw(ax, sizeof(ax), lpOutput); }
         case 18: { AXIS ax[3] = { {-900, 900, TU_CIRCLE, 10u << 16}, {-900, 900, TU_CIRCLE, 10u << 16}, {0, 3599, TU_CIRCLE, 10u << 16} };
-                   if (lpOutput && tt_mem_writable(lpOutput, sizeof(ax))) memcpy(lpOutput, ax, sizeof(ax));
-                   return (UINT)sizeof(ax); }
+                   return wt_copy_raw(ax, sizeof(ax), lpOutput); }
         case 19: return wt_copy_str(wide, "TITANIA_TAB_001", lpOutput);
         default: return 0;
         }
@@ -448,14 +509,14 @@ static UINT wt_info_impl(bool wide, UINT wCategory, UINT nIndex, LPVOID lpOutput
         case 4: return wt_copy_val(c.buttons, lpOutput);
         case 5: return wt_copy_val<BYTE>(3, lpOutput);
         case 6: return wt_copy_str(wide, "Tip", lpOutput);
-        case 7: if (lpOutput && tt_mem_writable(lpOutput, 32)) memcpy(lpOutput, c.log_btn_map, 32); return 32;
-        case 8: if (lpOutput && tt_mem_writable(lpOutput, 32)) memcpy(lpOutput, c.sys_btn_map, 32); return 32;
+        case 7: return wt_copy_raw(c.log_btn_map, 32, lpOutput);
+        case 8: return wt_copy_raw(c.sys_btn_map, 32, lpOutput);
         case 9: return wt_copy_val<BYTE>(0, lpOutput);
-        case 10: if (lpOutput && tt_mem_writable(lpOutput, sizeof(c.np_marks))) memcpy(lpOutput, c.np_marks, sizeof(c.np_marks)); return (UINT)sizeof(c.np_marks);
-        case 11: if (lpOutput && tt_mem_writable(lpOutput, sizeof(c.np_resp))) memcpy(lpOutput, c.np_resp, sizeof(c.np_resp)); return (UINT)sizeof(c.np_resp);
+        case 10: return wt_copy_raw(c.np_marks, sizeof(c.np_marks), lpOutput);
+        case 11: return wt_copy_raw(c.np_resp, sizeof(c.np_resp), lpOutput);
         case 12: return wt_copy_val<BYTE>(0, lpOutput);
-        case 13: if (lpOutput && tt_mem_writable(lpOutput, sizeof(c.tp_marks))) memcpy(lpOutput, c.tp_marks, sizeof(c.tp_marks)); return (UINT)sizeof(c.tp_marks);
-        case 14: if (lpOutput && tt_mem_writable(lpOutput, sizeof(c.tp_resp))) memcpy(lpOutput, c.tp_resp, sizeof(c.tp_resp)); return (UINT)sizeof(c.tp_resp);
+        case 13: return wt_copy_raw(c.tp_marks, sizeof(c.tp_marks), lpOutput);
+        case 14: return wt_copy_raw(c.tp_resp, sizeof(c.tp_resp), lpOutput);
         case 15: return wt_copy_val(c.phys_id, lpOutput);
         case 16: return wt_copy_val<UINT>(0, lpOutput);
         case 17: return wt_copy_val<WTPKT>(PK_X | PK_Y, lpOutput);
@@ -690,14 +751,28 @@ static int wt_packets_fetch(HCTX hCtx, int cMaxPkts, LPVOID lpPkts, bool remove)
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return 0; }
     int n = std::min<int>(cMaxPkts, (int)st->queue.size());
-    uint8_t *dst = (uint8_t *)lpPkts;
+    WTPKT mask = st->ctx.lcPktData;
+    WtPacket dummy{};
+    size_t pkt_sz = pack_packet(dummy, mask, nullptr);
+    size_t total_bytes = 0;
+    if (lpPkts && n > 0) {
+        if (__builtin_mul_overflow((size_t)n, pkt_sz, &total_bytes) ||
+            (total_bytes > 0 && !tt_mem_writable(lpPkts, total_bytes))) {
+            pthread_mutex_unlock(&g_wt_mu);
+            return 0;
+        }
+    }
+    std::vector<uint8_t> staged;
+    if (lpPkts && total_bytes > 0) staged.resize(total_bytes);
+    uint8_t *dst = staged.empty() ? nullptr : staged.data();
     for (int i = 0; i < n; i++) {
         const WtPacket &pkt = remove ? st->queue.front() : st->queue[(size_t)i];
-        size_t sz = pack_packet(pkt, st->ctx.lcPktData, dst);
+        size_t sz = pack_packet(pkt, mask, dst);
         if (dst) dst += sz;
         if (remove) st->queue.pop_front();
     }
     pthread_mutex_unlock(&g_wt_mu);
+    if (lpPkts && !staged.empty()) memcpy(lpPkts, staged.data(), staged.size());
     return n;
 }
 
@@ -709,11 +784,18 @@ static WINAPI BOOL tt_WTPacket(HCTX hCtx, UINT wSerial, LPVOID lpPkt)
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    WTPKT mask = st->ctx.lcPktData;
     for (auto it = st->queue.begin(); it != st->queue.end(); ++it) {
         if (it->pkSerialNumber == wSerial) {
-            if (lpPkt) pack_packet(*it, st->ctx.lcPktData, (uint8_t *)lpPkt);
+            size_t pkt_sz = pack_packet(*it, mask, nullptr);
+            if (lpPkt && pkt_sz > 0 && !tt_mem_writable(lpPkt, pkt_sz)) {
+                pthread_mutex_unlock(&g_wt_mu);
+                return FALSE;
+            }
+            WtPacket copy = *it;
             st->queue.erase(st->queue.begin(), it + 1);
             pthread_mutex_unlock(&g_wt_mu);
+            if (lpPkt) pack_packet(copy, mask, (uint8_t *)lpPkt);
             return TRUE;
         }
     }
@@ -723,21 +805,42 @@ static WINAPI BOOL tt_WTPacket(HCTX hCtx, UINT wSerial, LPVOID lpPkt)
 
 static int wt_data_fetch(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts, LPVOID lpPkts, INT *lpNPkts, bool remove)
 {
-    if (lpNPkts && tt_mem_writable(lpNPkts, sizeof(INT))) *lpNPkts = 0;
+    if (lpNPkts && !tt_mem_writable(lpNPkts, sizeof(INT))) return 0;
+    if (lpNPkts) *lpNPkts = 0;
+    if (cMaxPkts < 0) return 0;
     pthread_mutex_lock(&g_wt_mu);
     ContextState *st = find_ctx_locked(hCtx);
     if (!st) { pthread_mutex_unlock(&g_wt_mu); return 0; }
+    WTPKT mask = st->ctx.lcPktData;
+    WtPacket dummy{};
+    size_t pkt_sz = pack_packet(dummy, mask, nullptr);
     int total_in_range = 0, copied = 0;
-    uint8_t *dst = (uint8_t *)lpPkts;
+    for (const auto &pkt : st->queue) {
+        if (pkt.pkSerialNumber >= wBegin && pkt.pkSerialNumber <= wEnd) {
+            total_in_range++;
+            if (copied < cMaxPkts) copied++;
+        }
+    }
+    size_t total_bytes = 0;
+    if (lpPkts && copied > 0) {
+        if (__builtin_mul_overflow((size_t)copied, pkt_sz, &total_bytes) ||
+            (total_bytes > 0 && !tt_mem_writable(lpPkts, total_bytes))) {
+            pthread_mutex_unlock(&g_wt_mu);
+            return 0;
+        }
+    }
+    std::vector<uint8_t> staged;
+    if (lpPkts && total_bytes > 0) staged.resize(total_bytes);
+    uint8_t *dst = staged.empty() ? nullptr : staged.data();
+    int written = 0;
     std::deque<WtPacket> remain;
     for (const auto &pkt : st->queue) {
         bool in_range = (pkt.pkSerialNumber >= wBegin && pkt.pkSerialNumber <= wEnd);
         if (in_range) {
-            total_in_range++;
-            if (copied < cMaxPkts) {
-                size_t sz = pack_packet(pkt, st->ctx.lcPktData, dst);
+            if (written < copied) {
+                size_t sz = pack_packet(pkt, mask, dst);
                 if (dst) dst += sz;
-                copied++;
+                written++;
             }
             if (!remove) remain.push_back(pkt);
         } else {
@@ -746,7 +849,8 @@ static int wt_data_fetch(HCTX hCtx, UINT wBegin, UINT wEnd, int cMaxPkts, LPVOID
     }
     if (remove) st->queue.swap(remain);
     pthread_mutex_unlock(&g_wt_mu);
-    if (lpNPkts && tt_mem_writable(lpNPkts, sizeof(INT))) *lpNPkts = copied;
+    if (lpPkts && !staged.empty()) memcpy(lpPkts, staged.data(), staged.size());
+    if (lpNPkts) *lpNPkts = copied;
     return total_in_range;
 }
 
@@ -903,11 +1007,15 @@ static WINAPI BOOL tt_WTMgrCsrExt(HMGR hMgr, UINT wCursor, UINT wExt, LPVOID lpD
 
 static WINAPI BOOL tt_WTMgrConfigReplaceExA(HMGR hMgr, BOOL fInstall, LPSTR lpszModule, LPSTR lpszCfgProc)
 {
+    std::string mod, proc;
+    if (fInstall) {
+        if (!wt_read_str_a(lpszModule, mod) || !wt_read_str_a(lpszCfgProc, proc)) return FALSE;
+    }
     pthread_mutex_lock(&g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
     if (fInstall) {
-        g_cfg_replace_mod = lpszModule ? lpszModule : "";
-        g_cfg_replace_proc = lpszCfgProc ? lpszCfgProc : "";
+        g_cfg_replace_mod = std::move(mod);
+        g_cfg_replace_proc = std::move(proc);
     } else {
         g_cfg_replace_mod.clear();
         g_cfg_replace_proc.clear();
@@ -918,20 +1026,32 @@ static WINAPI BOOL tt_WTMgrConfigReplaceExA(HMGR hMgr, BOOL fInstall, LPSTR lpsz
 
 static WINAPI BOOL tt_WTMgrConfigReplaceExW(HMGR hMgr, BOOL fInstall, LPWSTR lpszModule, LPSTR lpszCfgProc)
 {
-    std::string mod;
-    if (lpszModule) {
-        for (const WCHAR *p = lpszModule; *p; p++) mod.push_back(*p < 128 ? (char)*p : '?');
+    std::string mod, proc;
+    if (fInstall) {
+        if (!wt_read_str_w(lpszModule, mod) || !wt_read_str_a(lpszCfgProc, proc)) return FALSE;
     }
-    return tt_WTMgrConfigReplaceExA(hMgr, fInstall, lpszModule ? (LPSTR)mod.c_str() : nullptr, lpszCfgProc);
+    pthread_mutex_lock(&g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return FALSE; }
+    if (fInstall) {
+        g_cfg_replace_mod = std::move(mod);
+        g_cfg_replace_proc = std::move(proc);
+    } else {
+        g_cfg_replace_mod.clear();
+        g_cfg_replace_proc.clear();
+    }
+    pthread_mutex_unlock(&g_wt_mu);
+    return TRUE;
 }
 
 static WINAPI HWTHOOK tt_WTMgrPacketHookExA(HMGR hMgr, int nType, LPSTR lpszModule, LPSTR lpszHookProc)
 {
     if (!lpszModule || !lpszHookProc) return nullptr;
+    std::string mod, proc;
+    if (!wt_read_str_a(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
     pthread_mutex_lock(&g_wt_mu);
     if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
     HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
-    g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, lpszModule, lpszHookProc };
+    g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
     pthread_mutex_unlock(&g_wt_mu);
     return hk;
 }
@@ -939,9 +1059,14 @@ static WINAPI HWTHOOK tt_WTMgrPacketHookExA(HMGR hMgr, int nType, LPSTR lpszModu
 static WINAPI HWTHOOK tt_WTMgrPacketHookExW(HMGR hMgr, int nType, LPWSTR lpszModule, LPSTR lpszHookProc)
 {
     if (!lpszModule || !lpszHookProc) return nullptr;
-    std::string mod;
-    for (const WCHAR *p = lpszModule; *p; p++) mod.push_back(*p < 128 ? (char)*p : '?');
-    return tt_WTMgrPacketHookExA(hMgr, nType, (LPSTR)mod.c_str(), lpszHookProc);
+    std::string mod, proc;
+    if (!wt_read_str_w(lpszModule, mod) || !wt_read_str_a(lpszHookProc, proc)) return nullptr;
+    pthread_mutex_lock(&g_wt_mu);
+    if (!g_managers.count((uintptr_t)hMgr)) { pthread_mutex_unlock(&g_wt_mu); return nullptr; }
+    HWTHOOK hk = (HWTHOOK)(uintptr_t)(g_next_hook++);
+    g_hooks[(uintptr_t)hk] = { hk, hMgr, nType, std::move(mod), std::move(proc) };
+    pthread_mutex_unlock(&g_wt_mu);
+    return hk;
 }
 
 static WINAPI BOOL tt_WTMgrPacketUnhook(HWTHOOK hHook)

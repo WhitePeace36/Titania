@@ -292,21 +292,37 @@ struct MapiAllocHdr {
     uint32_t magic;
     uint32_t size;
     MapiAllocHdr *next;
-    uintptr_t pad; /* ensure 16-byte payload alignment on both 32 & 64-bit */
+    uintptr_t is_root; /* 1 for MAPIAllocateBuffer root, 0 for MAPIAllocateMore child */
 };
 static_assert(sizeof(MapiAllocHdr) % 8 == 0, "MapiAllocHdr alignment");
 
 static constexpr uint32_t MAPI_ALLOC_MAGIC = 0x4D415049u; /* 'MAPI' */
+static constexpr size_t MAX_MAPI_STREAM_BYTES = 64u << 20; /* 64 MiB safety cap */
 static pthread_mutex_t g_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<void *> g_live_allocs;
+
+static inline bool checked_mul_sz(size_t a, size_t b, size_t *out)
+{
+    return !__builtin_mul_overflow(a, b, out);
+}
+
+static inline bool checked_add_align8_u32(size_t &cb, size_t add)
+{
+    if (add > UINT32_MAX - 7u) return false;
+    size_t aligned = (add + 7u) & ~(size_t)7u;
+    size_t sum = 0;
+    if (__builtin_add_overflow(cb, aligned, &sum) || sum > UINT32_MAX) return false;
+    cb = sum;
+    return true;
+}
 
 static SCODE mapi_alloc_buffer(ULONG cbSize, LPVOID *lppBuffer)
 {
     if (!lppBuffer || !tt_mem_writable(lppBuffer, sizeof(LPVOID)))
         return MAPI_E_INVALID_PARAMETER;
     *lppBuffer = nullptr;
-    size_t total = sizeof(MapiAllocHdr) + (size_t)cbSize;
-    if (total < sizeof(MapiAllocHdr))
+    size_t total = 0;
+    if (__builtin_add_overflow(sizeof(MapiAllocHdr), (size_t)cbSize, &total))
         return MAPI_E_NOT_ENOUGH_MEMORY;
     MapiAllocHdr *hdr = (MapiAllocHdr *)tt_heap_alloc(total, true);
     if (!hdr)
@@ -314,6 +330,7 @@ static SCODE mapi_alloc_buffer(ULONG cbSize, LPVOID *lppBuffer)
     hdr->magic = MAPI_ALLOC_MAGIC;
     hdr->size = cbSize;
     hdr->next = nullptr;
+    hdr->is_root = 1;
     void *user = (void *)(hdr + 1);
     pthread_mutex_lock(&g_alloc_mu);
     g_live_allocs.insert(user);
@@ -336,14 +353,15 @@ static SCODE mapi_alloc_more(ULONG cbSize, LPVOID lpObject, LPVOID *lppBuffer)
     if (!valid_parent)
         return MAPI_E_INVALID_PARAMETER;
 
-    size_t total = sizeof(MapiAllocHdr) + (size_t)cbSize;
-    if (total < sizeof(MapiAllocHdr))
+    size_t total = 0;
+    if (__builtin_add_overflow(sizeof(MapiAllocHdr), (size_t)cbSize, &total))
         return MAPI_E_NOT_ENOUGH_MEMORY;
     MapiAllocHdr *hdr = (MapiAllocHdr *)tt_heap_alloc(total, true);
     if (!hdr)
         return MAPI_E_NOT_ENOUGH_MEMORY;
     hdr->magic = MAPI_ALLOC_MAGIC;
     hdr->size = cbSize;
+    hdr->is_root = 0;
 
     pthread_mutex_lock(&g_alloc_mu);
     if (g_live_allocs.count(lpObject) == 0) {
@@ -362,6 +380,11 @@ static SCODE mapi_alloc_more(ULONG cbSize, LPVOID lpObject, LPVOID *lppBuffer)
     return S_OK;
 }
 
+static WINAPI SCODE mapi_alloc_more_cb(ULONG cbSize, LPVOID lpObject, LPVOID *lppBuffer)
+{
+    return mapi_alloc_more(cbSize, lpObject, lppBuffer);
+}
+
 static ULONG mapi_free_buffer(LPVOID lpBuffer)
 {
     if (!lpBuffer)
@@ -373,11 +396,17 @@ static ULONG mapi_free_buffer(LPVOID lpBuffer)
         return (ULONG)MAPI_E_INVALID_PARAMETER;
     }
     MapiAllocHdr *cur = ((MapiAllocHdr *)lpBuffer) - 1;
+    if (cur->magic != MAPI_ALLOC_MAGIC || cur->is_root != 1) {
+        /* Reject freeing a MAPIAllocateMore child directly to prevent dangling parent->next UAF */
+        pthread_mutex_unlock(&g_alloc_mu);
+        return (ULONG)MAPI_E_INVALID_PARAMETER;
+    }
     std::vector<MapiAllocHdr *> to_free;
     while (cur && cur->magic == MAPI_ALLOC_MAGIC) {
         MapiAllocHdr *nxt = cur->next;
         cur->magic = 0;
         cur->next = nullptr;
+        cur->is_root = 0;
         g_live_allocs.erase((void *)(cur + 1));
         to_free.push_back(cur);
         cur = nxt;
@@ -418,11 +447,14 @@ struct MapiDefaultMalloc final : IMalloc_ {
     LPVOID WINAPI Realloc(LPVOID pv, SIZE_T cb) override {
         if (!pv) return Alloc(cb);
         if (cb == 0) { Free(pv); return nullptr; }
-        SIZE_T old_sz = GetSize(pv);
+        pthread_mutex_lock(&g_alloc_mu);
+        bool is_root = g_live_allocs.count(pv) != 0 && (((MapiAllocHdr *)pv) - 1)->is_root == 1;
+        SIZE_T old_sz = is_root ? (SIZE_T)(((MapiAllocHdr *)pv) - 1)->size : (SIZE_T)-1;
+        pthread_mutex_unlock(&g_alloc_mu);
+        if (!is_root) return nullptr;
         LPVOID np = Alloc(cb);
         if (!np) return nullptr;
-        if (old_sz != (SIZE_T)-1)
-            memcpy(np, pv, std::min(old_sz, cb));
+        memcpy(np, pv, std::min(old_sz, cb));
         Free(pv);
         return np;
     }
@@ -498,36 +530,44 @@ static ULONG prop_data_size(const SPropValue *p)
         if (pt & MV_FLAG) {
             USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
             ULONG c = p->Value.MVl.cValues;
+            size_t bytes = 0;
             ULONG total = 0;
             switch (base) {
-            case PT_I2: return c * sizeof(SHORT);
-            case PT_LONG: return c * sizeof(LONG);
-            case PT_R4: return c * sizeof(float);
-            case PT_DOUBLE: case PT_APPTIME: return c * sizeof(DOUBLE);
-            case PT_CURRENCY: case PT_I8: return c * sizeof(LONGLONG);
-            case PT_SYSTIME: return c * sizeof(MapiFileTime);
-            case PT_CLSID: return c * sizeof(GUID);
+            case PT_I2: return checked_mul_sz(c, sizeof(SHORT), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
+            case PT_LONG: return checked_mul_sz(c, sizeof(LONG), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
+            case PT_R4: return checked_mul_sz(c, sizeof(float), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
+            case PT_DOUBLE: case PT_APPTIME: return checked_mul_sz(c, sizeof(DOUBLE), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
+            case PT_CURRENCY: case PT_I8: return checked_mul_sz(c, sizeof(LONGLONG), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
+            case PT_SYSTIME: return checked_mul_sz(c, sizeof(MapiFileTime), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
+            case PT_CLSID: return checked_mul_sz(c, sizeof(GUID), &bytes) && bytes <= UINT32_MAX ? (ULONG)bytes : 0;
             case PT_BINARY:
-                if (!p->Value.MVbin.lpbin && c) return 0;
-                for (ULONG i = 0; i < c; i++) total += p->Value.MVbin.lpbin[i].cb;
+                if (!c) return 0;
+                if (!p->Value.MVbin.lpbin || !checked_mul_sz(c, sizeof(SBinary), &bytes) || !tt_mem_readable(p->Value.MVbin.lpbin, bytes)) return 0;
+                for (ULONG i = 0; i < c; i++) {
+                    if (__builtin_add_overflow(total, p->Value.MVbin.lpbin[i].cb, &total)) return 0;
+                }
                 return total;
             case PT_STRING8:
-                if (!p->Value.MVszA.lppszA && c) return 0;
+                if (!c) return 0;
+                if (!p->Value.MVszA.lppszA || !checked_mul_sz(c, sizeof(LPSTR), &bytes) || !tt_mem_readable(p->Value.MVszA.lppszA, bytes)) return 0;
                 for (ULONG i = 0; i < c; i++) {
                     if (p->Value.MVszA.lppszA[i]) {
                         size_t l = 0;
-                        if (tt_safe_strnlen(p->Value.MVszA.lppszA[i], 1, 1u << 20, &l))
-                            total += (ULONG)(l + 1);
+                        if (tt_safe_strnlen(p->Value.MVszA.lppszA[i], 1, 1u << 20, &l)) {
+                            if (__builtin_add_overflow(total, (ULONG)(l + 1), &total)) return 0;
+                        }
                     }
                 }
                 return total;
             case PT_UNICODE:
-                if (!p->Value.MVszW.lppszW && c) return 0;
+                if (!c) return 0;
+                if (!p->Value.MVszW.lppszW || !checked_mul_sz(c, sizeof(LPWSTR), &bytes) || !tt_mem_readable(p->Value.MVszW.lppszW, bytes)) return 0;
                 for (ULONG i = 0; i < c; i++) {
                     if (p->Value.MVszW.lppszW[i]) {
                         size_t l = 0;
-                        if (tt_safe_wcsnlen(p->Value.MVszW.lppszW[i], 1u << 20, &l))
-                            total += (ULONG)((l + 1) * sizeof(WCHAR));
+                        if (tt_safe_wcsnlen(p->Value.MVszW.lppszW[i], 1u << 20, &l)) {
+                            if (__builtin_add_overflow(total, (ULONG)((l + 1) * sizeof(WCHAR)), &total)) return 0;
+                        }
                     }
                 }
                 return total;
@@ -562,29 +602,33 @@ static bool prop_bad_one(const SPropValue *p)
         if (c == 0) return false;
         USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
         if (!p->Value.MVl.lpl) return true;
+        size_t bytes = 0;
+        auto chk = [&](const void *ptr, size_t elem) -> bool {
+            return !checked_mul_sz(c, elem, &bytes) || !tt_mem_readable(ptr, bytes);
+        };
         switch (base) {
-        case PT_I2: return !tt_mem_readable(p->Value.MVi.lpi, c * sizeof(SHORT));
-        case PT_LONG: return !tt_mem_readable(p->Value.MVl.lpl, c * sizeof(LONG));
-        case PT_R4: return !tt_mem_readable(p->Value.MVflt.lpflt, c * sizeof(float));
-        case PT_DOUBLE: case PT_APPTIME: return !tt_mem_readable(p->Value.MVdbl.lpdbl, c * sizeof(DOUBLE));
-        case PT_CURRENCY: case PT_I8: return !tt_mem_readable(p->Value.MVli.lpli, c * sizeof(LONGLONG));
-        case PT_SYSTIME: return !tt_mem_readable(p->Value.MVft.lpft, c * sizeof(MapiFileTime));
-        case PT_CLSID: return !tt_mem_readable(p->Value.MVguid.lpguid, c * sizeof(GUID));
+        case PT_I2: return chk(p->Value.MVi.lpi, sizeof(SHORT));
+        case PT_LONG: return chk(p->Value.MVl.lpl, sizeof(LONG));
+        case PT_R4: return chk(p->Value.MVflt.lpflt, sizeof(float));
+        case PT_DOUBLE: case PT_APPTIME: return chk(p->Value.MVdbl.lpdbl, sizeof(DOUBLE));
+        case PT_CURRENCY: case PT_I8: return chk(p->Value.MVli.lpli, sizeof(LONGLONG));
+        case PT_SYSTIME: return chk(p->Value.MVft.lpft, sizeof(MapiFileTime));
+        case PT_CLSID: return chk(p->Value.MVguid.lpguid, sizeof(GUID));
         case PT_BINARY:
-            if (!tt_mem_readable(p->Value.MVbin.lpbin, c * sizeof(SBinary))) return true;
+            if (chk(p->Value.MVbin.lpbin, sizeof(SBinary))) return true;
             for (ULONG i = 0; i < c; i++)
                 if (p->Value.MVbin.lpbin[i].cb && (!p->Value.MVbin.lpbin[i].lpb || !tt_mem_readable(p->Value.MVbin.lpbin[i].lpb, p->Value.MVbin.lpbin[i].cb)))
                     return true;
             return false;
         case PT_STRING8:
-            if (!tt_mem_readable(p->Value.MVszA.lppszA, c * sizeof(LPSTR))) return true;
+            if (chk(p->Value.MVszA.lppszA, sizeof(LPSTR))) return true;
             for (ULONG i = 0; i < c; i++) {
                 size_t l = 0;
                 if (!p->Value.MVszA.lppszA[i] || !tt_safe_strnlen(p->Value.MVszA.lppszA[i], 1, 1u << 20, &l)) return true;
             }
             return false;
         case PT_UNICODE:
-            if (!tt_mem_readable(p->Value.MVszW.lppszW, c * sizeof(LPWSTR))) return true;
+            if (chk(p->Value.MVszW.lppszW, sizeof(LPWSTR))) return true;
             for (ULONG i = 0; i < c; i++) {
                 size_t l = 0;
                 if (!p->Value.MVszW.lppszW[i] || !tt_safe_wcsnlen(p->Value.MVszW.lppszW[i], 1u << 20, &l)) return true;
@@ -599,69 +643,89 @@ static bool prop_bad_one(const SPropValue *p)
 static SCODE count_props_impl(INT cValues, const SPropValue *lpProps, ULONG *lpcb)
 {
     if (cValues < 0) return MAPI_E_INVALID_PARAMETER;
-    if (cValues > 0 && (!lpProps || !tt_mem_readable(lpProps, (size_t)cValues * sizeof(SPropValue))))
+    if (lpcb && !tt_mem_writable(lpcb, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
+    size_t props_bytes = 0;
+    if (!checked_mul_sz((size_t)cValues, sizeof(SPropValue), &props_bytes)) return MAPI_E_INVALID_PARAMETER;
+    if (cValues > 0 && (!lpProps || !tt_mem_readable(lpProps, props_bytes)))
         return MAPI_E_INVALID_PARAMETER;
-    size_t cb = align8((size_t)cValues * sizeof(SPropValue));
+    size_t cb = 0;
+    if (!checked_add_align8_u32(cb, props_bytes)) return MAPI_E_INVALID_PARAMETER;
     for (INT i = 0; i < cValues; i++) {
         const SPropValue &p = lpProps[i];
         USHORT pt = PROP_TYPE(p.ulPropTag);
         if (!is_valid_prop_type(pt)) return MAPI_E_INVALID_PARAMETER;
         switch (pt) {
         case PT_CLSID:
-            if (p.Value.lpguid) cb += align8(sizeof(GUID));
+            if (p.Value.lpguid) {
+                if (!tt_mem_readable(p.Value.lpguid, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
+                if (!checked_add_align8_u32(cb, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
+            }
             break;
         case PT_STRING8:
             if (p.Value.lpszA) {
                 size_t l = 0;
                 if (!tt_safe_strnlen(p.Value.lpszA, 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                cb += align8(l + 1);
+                if (!checked_add_align8_u32(cb, l + 1)) return MAPI_E_INVALID_PARAMETER;
             }
             break;
         case PT_UNICODE:
             if (p.Value.lpszW) {
                 size_t l = 0;
                 if (!tt_safe_wcsnlen(p.Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                cb += align8((l + 1) * sizeof(WCHAR));
+                if (!checked_add_align8_u32(cb, (l + 1) * sizeof(WCHAR))) return MAPI_E_INVALID_PARAMETER;
             }
             break;
         case PT_BINARY:
-            if (p.Value.bin.cb) cb += align8(p.Value.bin.cb);
+            if (p.Value.bin.cb) {
+                if (!p.Value.bin.lpb || !tt_mem_readable(p.Value.bin.lpb, p.Value.bin.cb)) return MAPI_E_INVALID_PARAMETER;
+                if (!checked_add_align8_u32(cb, p.Value.bin.cb)) return MAPI_E_INVALID_PARAMETER;
+            }
             break;
         default:
             if (pt & MV_FLAG) {
                 ULONG c = p.Value.MVl.cValues;
                 USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
                 if (c) {
+                    size_t arr_bytes = 0;
+                    auto chk_arr = [&](const void *ptr, size_t elem) -> bool {
+                        if (!ptr || !checked_mul_sz(c, elem, &arr_bytes) || !tt_mem_readable(ptr, arr_bytes)) return false;
+                        return checked_add_align8_u32(cb, arr_bytes);
+                    };
                     switch (base) {
-                    case PT_I2: cb += align8(c * sizeof(SHORT)); break;
-                    case PT_LONG: cb += align8(c * sizeof(LONG)); break;
-                    case PT_R4: cb += align8(c * sizeof(float)); break;
-                    case PT_DOUBLE: case PT_APPTIME: cb += align8(c * sizeof(DOUBLE)); break;
-                    case PT_CURRENCY: case PT_I8: cb += align8(c * sizeof(LONGLONG)); break;
-                    case PT_SYSTIME: cb += align8(c * sizeof(MapiFileTime)); break;
-                    case PT_CLSID: cb += align8(c * sizeof(GUID)); break;
+                    case PT_I2: if (!chk_arr(p.Value.MVi.lpi, sizeof(SHORT))) return MAPI_E_INVALID_PARAMETER; break;
+                    case PT_LONG: if (!chk_arr(p.Value.MVl.lpl, sizeof(LONG))) return MAPI_E_INVALID_PARAMETER; break;
+                    case PT_R4: if (!chk_arr(p.Value.MVflt.lpflt, sizeof(float))) return MAPI_E_INVALID_PARAMETER; break;
+                    case PT_DOUBLE: case PT_APPTIME: if (!chk_arr(p.Value.MVdbl.lpdbl, sizeof(DOUBLE))) return MAPI_E_INVALID_PARAMETER; break;
+                    case PT_CURRENCY: case PT_I8: if (!chk_arr(p.Value.MVli.lpli, sizeof(LONGLONG))) return MAPI_E_INVALID_PARAMETER; break;
+                    case PT_SYSTIME: if (!chk_arr(p.Value.MVft.lpft, sizeof(MapiFileTime))) return MAPI_E_INVALID_PARAMETER; break;
+                    case PT_CLSID: if (!chk_arr(p.Value.MVguid.lpguid, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER; break;
                     case PT_BINARY:
-                        cb += align8(c * sizeof(SBinary));
-                        for (ULONG j = 0; j < c; j++)
-                            if (p.Value.MVbin.lpbin[j].cb) cb += align8(p.Value.MVbin.lpbin[j].cb);
+                        if (!chk_arr(p.Value.MVbin.lpbin, sizeof(SBinary))) return MAPI_E_INVALID_PARAMETER;
+                        for (ULONG j = 0; j < c; j++) {
+                            if (p.Value.MVbin.lpbin[j].cb) {
+                                if (!p.Value.MVbin.lpbin[j].lpb || !tt_mem_readable(p.Value.MVbin.lpbin[j].lpb, p.Value.MVbin.lpbin[j].cb))
+                                    return MAPI_E_INVALID_PARAMETER;
+                                if (!checked_add_align8_u32(cb, p.Value.MVbin.lpbin[j].cb)) return MAPI_E_INVALID_PARAMETER;
+                            }
+                        }
                         break;
                     case PT_STRING8:
-                        cb += align8(c * sizeof(LPSTR));
+                        if (!chk_arr(p.Value.MVszA.lppszA, sizeof(LPSTR))) return MAPI_E_INVALID_PARAMETER;
                         for (ULONG j = 0; j < c; j++) {
                             if (p.Value.MVszA.lppszA[j]) {
                                 size_t l = 0;
                                 if (!tt_safe_strnlen(p.Value.MVszA.lppszA[j], 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                                cb += align8(l + 1);
+                                if (!checked_add_align8_u32(cb, l + 1)) return MAPI_E_INVALID_PARAMETER;
                             }
                         }
                         break;
                     case PT_UNICODE:
-                        cb += align8(c * sizeof(LPWSTR));
+                        if (!chk_arr(p.Value.MVszW.lppszW, sizeof(LPWSTR))) return MAPI_E_INVALID_PARAMETER;
                         for (ULONG j = 0; j < c; j++) {
                             if (p.Value.MVszW.lppszW[j]) {
                                 size_t l = 0;
                                 if (!tt_safe_wcsnlen(p.Value.MVszW.lppszW[j], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
-                                cb += align8((l + 1) * sizeof(WCHAR));
+                                if (!checked_add_align8_u32(cb, (l + 1) * sizeof(WCHAR))) return MAPI_E_INVALID_PARAMETER;
                             }
                         }
                         break;
@@ -819,6 +883,7 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
     switch (pt) {
     case PT_CLSID:
         if (lpSrc->Value.lpguid) {
+            if (!tt_mem_readable(lpSrc->Value.lpguid, sizeof(GUID))) return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
             SCODE sc = alloc(sizeof(GUID), &mem);
             if (sc != S_OK) return sc;
@@ -828,31 +893,38 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
         break;
     case PT_STRING8:
         if (lpSrc->Value.lpszA) {
-            size_t l = strlen(lpSrc->Value.lpszA) + 1;
+            size_t l = 0;
+            if (!tt_safe_strnlen(lpSrc->Value.lpszA, 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
-            SCODE sc = alloc((ULONG)l, &mem);
+            SCODE sc = alloc((ULONG)(l + 1), &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, lpSrc->Value.lpszA, l);
+            memcpy(mem, lpSrc->Value.lpszA, l + 1);
             lpDest->Value.lpszA = (LPSTR)mem;
         }
         break;
     case PT_UNICODE:
         if (lpSrc->Value.lpszW) {
-            size_t l = (tt_wcslen(lpSrc->Value.lpszW) + 1) * sizeof(WCHAR);
+            size_t l = 0;
+            if (!tt_safe_wcsnlen(lpSrc->Value.lpszW, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+            size_t bytes = (l + 1) * sizeof(WCHAR);
             LPVOID mem = nullptr;
-            SCODE sc = alloc((ULONG)l, &mem);
+            SCODE sc = alloc((ULONG)bytes, &mem);
             if (sc != S_OK) return sc;
-            memcpy(mem, lpSrc->Value.lpszW, l);
+            memcpy(mem, lpSrc->Value.lpszW, bytes);
             lpDest->Value.lpszW = (LPWSTR)mem;
         }
         break;
     case PT_BINARY:
-        if (lpSrc->Value.bin.cb && lpSrc->Value.bin.lpb) {
+        if (lpSrc->Value.bin.cb) {
+            if (!lpSrc->Value.bin.lpb || !tt_mem_readable(lpSrc->Value.bin.lpb, lpSrc->Value.bin.cb))
+                return MAPI_E_INVALID_PARAMETER;
             LPVOID mem = nullptr;
             SCODE sc = alloc(lpSrc->Value.bin.cb, &mem);
             if (sc != S_OK) return sc;
             memcpy(mem, lpSrc->Value.bin.lpb, lpSrc->Value.bin.cb);
             lpDest->Value.bin.lpb = (BYTE *)mem;
+        } else {
+            lpDest->Value.bin.lpb = nullptr;
         }
         break;
     default:
@@ -861,10 +933,14 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
             if (!c) { lpDest->Value.MVl.lpl = nullptr; break; }
             USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
             auto copy_arr = [&](size_t elem) -> SCODE {
+                size_t bytes = 0;
+                if (!lpSrc->Value.MVl.lpl || !checked_mul_sz(c, elem, &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(lpSrc->Value.MVl.lpl, bytes))
+                    return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
-                SCODE sc = alloc((ULONG)(c * elem), &mem);
+                SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
-                memcpy(mem, lpSrc->Value.MVl.lpl, c * elem);
+                memcpy(mem, lpSrc->Value.MVl.lpl, bytes);
                 lpDest->Value.MVl.lpl = (LONG *)mem;
                 return S_OK;
             };
@@ -877,13 +953,19 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
             case PT_SYSTIME: return copy_arr(sizeof(MapiFileTime));
             case PT_CLSID: return copy_arr(sizeof(GUID));
             case PT_BINARY: {
+                size_t bytes = 0;
+                if (!lpSrc->Value.MVbin.lpbin || !checked_mul_sz(c, sizeof(SBinary), &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(lpSrc->Value.MVbin.lpbin, bytes))
+                    return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
-                SCODE sc = alloc((ULONG)(c * sizeof(SBinary)), &mem);
+                SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
                 SBinary *arr = (SBinary *)mem;
                 for (ULONG i = 0; i < c; i++) {
                     arr[i].cb = lpSrc->Value.MVbin.lpbin[i].cb;
-                    if (arr[i].cb && lpSrc->Value.MVbin.lpbin[i].lpb) {
+                    if (arr[i].cb) {
+                        if (!lpSrc->Value.MVbin.lpbin[i].lpb || !tt_mem_readable(lpSrc->Value.MVbin.lpbin[i].lpb, arr[i].cb))
+                            return MAPI_E_INVALID_PARAMETER;
                         LPVOID b = nullptr;
                         sc = alloc(arr[i].cb, &b);
                         if (sc != S_OK) return sc;
@@ -895,17 +977,22 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 break;
             }
             case PT_STRING8: {
+                size_t bytes = 0;
+                if (!lpSrc->Value.MVszA.lppszA || !checked_mul_sz(c, sizeof(LPSTR), &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(lpSrc->Value.MVszA.lppszA, bytes))
+                    return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
-                SCODE sc = alloc((ULONG)(c * sizeof(LPSTR)), &mem);
+                SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
                 LPSTR *arr = (LPSTR *)mem;
                 for (ULONG i = 0; i < c; i++) {
                     if (lpSrc->Value.MVszA.lppszA[i]) {
-                        size_t l = strlen(lpSrc->Value.MVszA.lppszA[i]) + 1;
+                        size_t l = 0;
+                        if (!tt_safe_strnlen(lpSrc->Value.MVszA.lppszA[i], 1, 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
                         LPVOID s = nullptr;
-                        sc = alloc((ULONG)l, &s);
+                        sc = alloc((ULONG)(l + 1), &s);
                         if (sc != S_OK) return sc;
-                        memcpy(s, lpSrc->Value.MVszA.lppszA[i], l);
+                        memcpy(s, lpSrc->Value.MVszA.lppszA[i], l + 1);
                         arr[i] = (LPSTR)s;
                     } else arr[i] = nullptr;
                 }
@@ -913,17 +1000,23 @@ static SCODE prop_copy_more_impl(SPropValue *lpDest, const SPropValue *lpSrc, PF
                 break;
             }
             case PT_UNICODE: {
+                size_t bytes = 0;
+                if (!lpSrc->Value.MVszW.lppszW || !checked_mul_sz(c, sizeof(LPWSTR), &bytes) || bytes > UINT32_MAX ||
+                    !tt_mem_readable(lpSrc->Value.MVszW.lppszW, bytes))
+                    return MAPI_E_INVALID_PARAMETER;
                 LPVOID mem = nullptr;
-                SCODE sc = alloc((ULONG)(c * sizeof(LPWSTR)), &mem);
+                SCODE sc = alloc((ULONG)bytes, &mem);
                 if (sc != S_OK) return sc;
                 LPWSTR *arr = (LPWSTR *)mem;
                 for (ULONG i = 0; i < c; i++) {
                     if (lpSrc->Value.MVszW.lppszW[i]) {
-                        size_t l = (tt_wcslen(lpSrc->Value.MVszW.lppszW[i]) + 1) * sizeof(WCHAR);
+                        size_t l = 0;
+                        if (!tt_safe_wcsnlen(lpSrc->Value.MVszW.lppszW[i], 1u << 20, &l)) return MAPI_E_INVALID_PARAMETER;
+                        size_t sb = (l + 1) * sizeof(WCHAR);
                         LPVOID s = nullptr;
-                        sc = alloc((ULONG)l, &s);
+                        sc = alloc((ULONG)sb, &s);
                         if (sc != S_OK) return sc;
-                        memcpy(s, lpSrc->Value.MVszW.lppszW[i], l);
+                        memcpy(s, lpSrc->Value.MVszW.lppszW[i], sb);
                         arr[i] = (LPWSTR)s;
                     } else arr[i] = nullptr;
                 }
@@ -1067,8 +1160,19 @@ struct IPropDataImpl final : IPropData_ {
         : alloc_(a), alloc_more_(m), free_(f) {}
     ~IPropDataImpl() {
         for (auto &e : props_)
-            if (e.val) free_(e.val);
+            if (e.val) mapi_free_buffer(e.val);
         pthread_mutex_destroy(&mu_);
+    }
+
+    static bool read_tag_array(SPropTagArray *lpTags, std::vector<ULONG> &out) {
+        if (!lpTags) return true;
+        if (!tt_mem_readable(lpTags, sizeof(ULONG))) return false;
+        ULONG c = lpTags->cValues;
+        size_t bytes = 0;
+        if (!checked_mul_sz(c, sizeof(ULONG), &bytes)) return false;
+        if (c && !tt_mem_readable(lpTags->aulPropTag, bytes)) return false;
+        out.assign(lpTags->aulPropTag, lpTags->aulPropTag + c);
+        return true;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
@@ -1088,88 +1192,122 @@ struct IPropDataImpl final : IPropData_ {
         return r;
     }
     HRESULT WINAPI GetLastError(HRESULT, ULONG, void **lppMAPIError) override {
-        if (lppMAPIError) *lppMAPIError = nullptr;
+        if (lppMAPIError && tt_mem_writable(lppMAPIError, sizeof(void *))) *lppMAPIError = nullptr;
         return S_OK;
     }
     HRESULT WINAPI SaveChanges(ULONG) override { return S_OK; }
 
     HRESULT WINAPI GetProps(SPropTagArray *lpTags, ULONG ulFlags, ULONG *lpcValues, SPropValue **lppProps) override {
         (void)ulFlags;
-        if (!lpcValues || !lppProps) return MAPI_E_INVALID_PARAMETER;
+        if (!lpcValues || !lppProps || !tt_mem_writable(lpcValues, sizeof(ULONG)) || !tt_mem_writable(lppProps, sizeof(void *)))
+            return MAPI_E_INVALID_PARAMETER;
         *lpcValues = 0;
         *lppProps = nullptr;
+        std::vector<ULONG> want_tags;
+        if (!read_tag_array(lpTags, want_tags)) return MAPI_E_INVALID_PARAMETER;
+
+        /* Snapshot matching properties under mu_ using internal MAPI allocator (never call guest alloc_ under mu_) */
+        std::vector<SPropValue *> snap;
+        std::vector<ULONG> tags_out;
         pthread_mutex_lock(&mu_);
-        ULONG count = lpTags ? lpTags->cValues : (ULONG)props_.size();
-        if (count == 0) {
-            pthread_mutex_unlock(&mu_);
-            return S_OK;
+        if (!lpTags) {
+            for (const auto &e : props_) tags_out.push_back(e.val->ulPropTag);
+        } else {
+            tags_out = want_tags;
+        }
+        snap.resize(tags_out.size(), nullptr);
+        for (size_t i = 0; i < tags_out.size(); i++) {
+            ULONG wantTag = tags_out[i];
+            for (const auto &e : props_) {
+                if (PROP_ID(e.val->ulPropTag) == PROP_ID(wantTag) &&
+                    (PROP_TYPE(wantTag) == PT_UNSPECIFIED || PROP_TYPE(e.val->ulPropTag) == PROP_TYPE(wantTag))) {
+                    LPVOID dup = nullptr;
+                    if (mapi_alloc_buffer(sizeof(SPropValue), &dup) == S_OK) {
+                        if (prop_copy_more_impl((SPropValue *)dup, e.val, mapi_alloc_more_cb, dup) == S_OK)
+                            snap[i] = (SPropValue *)dup;
+                        else
+                            mapi_free_buffer(dup);
+                    }
+                    break;
+                }
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+
+        ULONG count = (ULONG)tags_out.size();
+        if (count == 0) return S_OK;
+        size_t alloc_bytes = 0;
+        if (!checked_mul_sz(count, sizeof(SPropValue), &alloc_bytes) || alloc_bytes > UINT32_MAX) {
+            for (SPropValue *p : snap) if (p) mapi_free_buffer(p);
+            return MAPI_E_NOT_ENOUGH_MEMORY;
         }
         LPVOID buf = nullptr;
-        SCODE sc = alloc_(count * sizeof(SPropValue), &buf);
-        if (sc != S_OK) {
-            pthread_mutex_unlock(&mu_);
-            return sc;
+        SCODE sc = alloc_((ULONG)alloc_bytes, &buf);
+        if (sc != S_OK || !buf) {
+            for (SPropValue *p : snap) if (p) mapi_free_buffer(p);
+            return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
         }
         SPropValue *out = (SPropValue *)buf;
         bool had_err = false;
         for (ULONG i = 0; i < count; i++) {
-            const SPropValue *found = nullptr;
-            ULONG wantTag = lpTags ? lpTags->aulPropTag[i] : props_[i].val->ulPropTag;
-            for (const auto &e : props_) {
-                if (PROP_ID(e.val->ulPropTag) == PROP_ID(wantTag) &&
-                    (PROP_TYPE(wantTag) == PT_UNSPECIFIED || PROP_TYPE(e.val->ulPropTag) == PROP_TYPE(wantTag))) {
-                    found = e.val;
-                    break;
-                }
-            }
-            if (found) {
-                sc = prop_copy_more_impl(&out[i], found, alloc_more_, out);
+            if (snap[i]) {
+                sc = prop_copy_more_impl(&out[i], snap[i], alloc_more_, out);
                 if (sc != S_OK) {
-                    pthread_mutex_unlock(&mu_);
+                    for (SPropValue *p : snap) if (p) mapi_free_buffer(p);
                     free_(out);
                     return sc;
                 }
             } else {
-                out[i].ulPropTag = CHANGE_PROP_TYPE(wantTag, PT_ERROR);
+                out[i].ulPropTag = CHANGE_PROP_TYPE(tags_out[i], PT_ERROR);
                 out[i].dwAlignPad = 0;
                 out[i].Value.err = MAPI_E_NOT_FOUND;
                 had_err = true;
             }
         }
-        pthread_mutex_unlock(&mu_);
+        for (SPropValue *p : snap) if (p) mapi_free_buffer(p);
         *lpcValues = count;
         *lppProps = out;
         return had_err ? MAPI_W_ERRORS_RETURNED : S_OK;
     }
 
     HRESULT WINAPI GetPropList(ULONG, SPropTagArray **lppTags) override {
-        if (!lppTags) return MAPI_E_INVALID_PARAMETER;
+        if (!lppTags || !tt_mem_writable(lppTags, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+        *lppTags = nullptr;
+        std::vector<ULONG> tags;
         pthread_mutex_lock(&mu_);
-        ULONG c = (ULONG)props_.size();
-        LPVOID mem = nullptr;
-        SCODE sc = alloc_(sizeof(ULONG) + c * sizeof(ULONG), &mem);
-        if (sc != S_OK) { pthread_mutex_unlock(&mu_); return sc; }
-        SPropTagArray *arr = (SPropTagArray *)mem;
-        arr->cValues = c;
-        for (ULONG i = 0; i < c; i++) arr->aulPropTag[i] = props_[i].val->ulPropTag;
+        tags.reserve(props_.size());
+        for (const auto &e : props_) tags.push_back(e.val->ulPropTag);
         pthread_mutex_unlock(&mu_);
+        size_t arr_bytes = 0, total = 0;
+        if (!checked_mul_sz(tags.size(), sizeof(ULONG), &arr_bytes) ||
+            __builtin_add_overflow(sizeof(ULONG), arr_bytes, &total) || total > UINT32_MAX)
+            return MAPI_E_NOT_ENOUGH_MEMORY;
+        LPVOID mem = nullptr;
+        SCODE sc = alloc_((ULONG)total, &mem);
+        if (sc != S_OK || !mem) return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
+        SPropTagArray *arr = (SPropTagArray *)mem;
+        arr->cValues = (ULONG)tags.size();
+        for (size_t i = 0; i < tags.size(); i++) arr->aulPropTag[i] = tags[i];
         *lppTags = arr;
         return S_OK;
     }
 
     HRESULT WINAPI OpenProperty(ULONG, const GUID *, ULONG, ULONG, tt::IUnknown **lppUnk) override {
-        if (lppUnk) *lppUnk = nullptr;
+        if (lppUnk && tt_mem_writable(lppUnk, sizeof(void *))) *lppUnk = nullptr;
         return MAPI_E_NO_SUPPORT;
     }
 
     HRESULT WINAPI SetProps(ULONG cValues, SPropValue *lpProps, SPropProblemArray **lppProblems) override {
-        if (lppProblems) *lppProblems = nullptr;
-        if (cValues && !lpProps) return MAPI_E_INVALID_PARAMETER;
-        pthread_mutex_lock(&mu_);
-        if (obj_access_ == 1) { /* IPROP_READONLY */
-            pthread_mutex_unlock(&mu_);
-            return MAPI_E_NO_ACCESS;
+        if (lppProblems) {
+            if (!tt_mem_writable(lppProblems, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+            *lppProblems = nullptr;
         }
+        size_t pbytes = 0;
+        if (!checked_mul_sz(cValues, sizeof(SPropValue), &pbytes)) return MAPI_E_INVALID_PARAMETER;
+        if (cValues && (!lpProps || !tt_mem_readable(lpProps, pbytes))) return MAPI_E_INVALID_PARAMETER;
+
+        /* Clone incoming properties into internal MAPI buffers BEFORE acquiring mu_ */
+        std::vector<SPropValue *> staged(cValues, nullptr);
         std::vector<SPropProblem> probs;
         for (ULONG i = 0; i < cValues; i++) {
             USHORT pt = PROP_TYPE(lpProps[i].ulPropTag);
@@ -1178,20 +1316,38 @@ struct IPropDataImpl final : IPropData_ {
                 continue;
             }
             LPVOID mem = nullptr;
-            SCODE sc = alloc_(sizeof(SPropValue), &mem);
-            if (sc != S_OK) { pthread_mutex_unlock(&mu_); return sc; }
-            SPropValue *copy = (SPropValue *)mem;
-            sc = prop_copy_more_impl(copy, &lpProps[i], alloc_more_, copy);
-            if (sc != S_OK) { free_(copy); pthread_mutex_unlock(&mu_); return sc; }
+            SCODE sc = mapi_alloc_buffer(sizeof(SPropValue), &mem);
+            if (sc != S_OK) {
+                for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                return sc;
+            }
+            sc = prop_copy_more_impl((SPropValue *)mem, &lpProps[i], mapi_alloc_more_cb, mem);
+            if (sc != S_OK) {
+                mapi_free_buffer(mem);
+                for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+                return sc;
+            }
+            staged[i] = (SPropValue *)mem;
+        }
 
+        std::vector<SPropValue *> to_free;
+        pthread_mutex_lock(&mu_);
+        if (obj_access_ == 1) { /* IPROP_READONLY */
+            pthread_mutex_unlock(&mu_);
+            for (SPropValue *p : staged) if (p) mapi_free_buffer(p);
+            return MAPI_E_NO_ACCESS;
+        }
+        for (ULONG i = 0; i < cValues; i++) {
+            SPropValue *copy = staged[i];
+            if (!copy) continue;
             bool replaced = false;
             for (auto &e : props_) {
                 if (PROP_ID(e.val->ulPropTag) == PROP_ID(copy->ulPropTag)) {
                     if (e.access == 1) {
-                        free_(copy);
-                        probs.push_back({ i, lpProps[i].ulPropTag, MAPI_E_NO_ACCESS });
+                        to_free.push_back(copy);
+                        probs.push_back({ i, copy->ulPropTag, MAPI_E_NO_ACCESS });
                     } else {
-                        free_(e.val);
+                        to_free.push_back(e.val);
                         e.val = copy;
                     }
                     replaced = true;
@@ -1200,49 +1356,68 @@ struct IPropDataImpl final : IPropData_ {
             }
             if (!replaced) props_.push_back({ copy, 2 });
         }
+        pthread_mutex_unlock(&mu_);
+        for (SPropValue *p : to_free) mapi_free_buffer(p);
+
         if (lppProblems && !probs.empty()) {
-            LPVOID mem = nullptr;
-            if (alloc_((ULONG)(sizeof(ULONG) + probs.size() * sizeof(SPropProblem)), &mem) == S_OK) {
-                SPropProblemArray *pa = (SPropProblemArray *)mem;
-                pa->cProblem = (ULONG)probs.size();
-                memcpy(pa->aProblem, probs.data(), probs.size() * sizeof(SPropProblem));
-                *lppProblems = pa;
+            size_t pb = 0, tot = 0;
+            if (checked_mul_sz(probs.size(), sizeof(SPropProblem), &pb) &&
+                !__builtin_add_overflow(sizeof(ULONG), pb, &tot) && tot <= UINT32_MAX) {
+                LPVOID mem = nullptr;
+                if (alloc_((ULONG)tot, &mem) == S_OK && mem) {
+                    SPropProblemArray *pa = (SPropProblemArray *)mem;
+                    pa->cProblem = (ULONG)probs.size();
+                    memcpy(pa->aProblem, probs.data(), pb);
+                    *lppProblems = pa;
+                }
             }
         }
-        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
 
     HRESULT WINAPI DeleteProps(SPropTagArray *lpTags, SPropProblemArray **lppProblems) override {
-        if (lppProblems) *lppProblems = nullptr;
+        if (lppProblems) {
+            if (!tt_mem_writable(lppProblems, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+            *lppProblems = nullptr;
+        }
         if (!lpTags) return MAPI_E_INVALID_PARAMETER;
+        std::vector<ULONG> del_tags;
+        if (!read_tag_array(lpTags, del_tags)) return MAPI_E_INVALID_PARAMETER;
+
+        std::vector<SPropProblem> probs;
+        std::vector<SPropValue *> to_free;
         pthread_mutex_lock(&mu_);
         if (obj_access_ == 1) { pthread_mutex_unlock(&mu_); return MAPI_E_NO_ACCESS; }
-        std::vector<SPropProblem> probs;
-        for (ULONG i = 0; i < lpTags->cValues; i++) {
-            USHORT id = PROP_ID(lpTags->aulPropTag[i]);
+        for (size_t i = 0; i < del_tags.size(); i++) {
+            USHORT id = PROP_ID(del_tags[i]);
             for (auto it = props_.begin(); it != props_.end(); ++it) {
                 if (PROP_ID(it->val->ulPropTag) == id) {
                     if (it->access == 1) {
-                        probs.push_back({ i, lpTags->aulPropTag[i], MAPI_E_NO_ACCESS });
+                        probs.push_back({ (ULONG)i, del_tags[i], MAPI_E_NO_ACCESS });
                     } else {
-                        free_(it->val);
+                        to_free.push_back(it->val);
                         props_.erase(it);
                     }
                     break;
                 }
             }
         }
+        pthread_mutex_unlock(&mu_);
+        for (SPropValue *p : to_free) mapi_free_buffer(p);
+
         if (lppProblems && !probs.empty()) {
-            LPVOID mem = nullptr;
-            if (alloc_((ULONG)(sizeof(ULONG) + probs.size() * sizeof(SPropProblem)), &mem) == S_OK) {
-                SPropProblemArray *pa = (SPropProblemArray *)mem;
-                pa->cProblem = (ULONG)probs.size();
-                memcpy(pa->aProblem, probs.data(), probs.size() * sizeof(SPropProblem));
-                *lppProblems = pa;
+            size_t pb = 0, tot = 0;
+            if (checked_mul_sz(probs.size(), sizeof(SPropProblem), &pb) &&
+                !__builtin_add_overflow(sizeof(ULONG), pb, &tot) && tot <= UINT32_MAX) {
+                LPVOID mem = nullptr;
+                if (alloc_((ULONG)tot, &mem) == S_OK && mem) {
+                    SPropProblemArray *pa = (SPropProblemArray *)mem;
+                    pa->cProblem = (ULONG)probs.size();
+                    memcpy(pa->aProblem, probs.data(), pb);
+                    *lppProblems = pa;
+                }
             }
         }
-        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
 
@@ -1302,11 +1477,17 @@ struct IPropDataImpl final : IPropData_ {
 
     HRESULT WINAPI HrSetPropAccess(SPropTagArray *lpTags, ULONG *rgulAccess) override {
         if (!lpTags || !rgulAccess) return MAPI_E_INVALID_PARAMETER;
+        std::vector<ULONG> tags;
+        if (!read_tag_array(lpTags, tags)) return MAPI_E_INVALID_PARAMETER;
+        size_t abytes = 0;
+        if (!checked_mul_sz(tags.size(), sizeof(ULONG), &abytes)) return MAPI_E_INVALID_PARAMETER;
+        if (!tags.empty() && !tt_mem_readable(rgulAccess, abytes)) return MAPI_E_INVALID_PARAMETER;
+        std::vector<ULONG> acc(rgulAccess, rgulAccess + tags.size());
         pthread_mutex_lock(&mu_);
-        for (ULONG i = 0; i < lpTags->cValues; i++) {
+        for (size_t i = 0; i < tags.size(); i++) {
             for (auto &e : props_) {
-                if (PROP_ID(e.val->ulPropTag) == PROP_ID(lpTags->aulPropTag[i])) {
-                    e.access = rgulAccess[i];
+                if (PROP_ID(e.val->ulPropTag) == PROP_ID(tags[i])) {
+                    e.access = acc[i];
                     break;
                 }
             }
@@ -1316,22 +1497,33 @@ struct IPropDataImpl final : IPropData_ {
     }
 
     HRESULT WINAPI HrGetPropAccess(SPropTagArray **lppTags, ULONG **lprgulAccess) override {
-        if (!lppTags || !lprgulAccess) return MAPI_E_INVALID_PARAMETER;
+        if (!lppTags || !lprgulAccess || !tt_mem_writable(lppTags, sizeof(void *)) || !tt_mem_writable(lprgulAccess, sizeof(void *)))
+            return MAPI_E_INVALID_PARAMETER;
+        *lppTags = nullptr;
+        *lprgulAccess = nullptr;
+        std::vector<ULONG> tags, acc;
         pthread_mutex_lock(&mu_);
-        ULONG c = (ULONG)props_.size();
+        tags.reserve(props_.size());
+        acc.reserve(props_.size());
+        for (const auto &e : props_) { tags.push_back(e.val->ulPropTag); acc.push_back(e.access); }
+        pthread_mutex_unlock(&mu_);
+
+        ULONG c = (ULONG)tags.size();
+        size_t arr_b = 0, ttot = 0;
+        if (!checked_mul_sz(c, sizeof(ULONG), &arr_b) || __builtin_add_overflow(sizeof(ULONG), arr_b, &ttot) || ttot > UINT32_MAX)
+            return MAPI_E_NOT_ENOUGH_MEMORY;
         LPVOID tmem = nullptr, amem = nullptr;
-        SCODE sc = alloc_(sizeof(ULONG) + c * sizeof(ULONG), &tmem);
-        if (sc != S_OK) { pthread_mutex_unlock(&mu_); return sc; }
-        sc = alloc_(c ? c * sizeof(ULONG) : sizeof(ULONG), &amem);
-        if (sc != S_OK) { free_(tmem); pthread_mutex_unlock(&mu_); return sc; }
+        SCODE sc = alloc_((ULONG)ttot, &tmem);
+        if (sc != S_OK || !tmem) return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
+        sc = alloc_(c ? (ULONG)arr_b : (ULONG)sizeof(ULONG), &amem);
+        if (sc != S_OK || !amem) { free_(tmem); return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY; }
         SPropTagArray *ta = (SPropTagArray *)tmem;
         ULONG *aa = (ULONG *)amem;
         ta->cValues = c;
         for (ULONG i = 0; i < c; i++) {
-            ta->aulPropTag[i] = props_[i].val->ulPropTag;
-            aa[i] = props_[i].access;
+            ta->aulPropTag[i] = tags[i];
+            aa[i] = acc[i];
         }
-        pthread_mutex_unlock(&mu_);
         *lppTags = ta;
         *lprgulAccess = aa;
         return S_OK;
@@ -1382,8 +1574,40 @@ struct MapiMemoryStream final : IStream_ {
     std::string path_;
     bool delete_on_close_ = false;
     bool writable_ = true;
+    IStream_ *rtf_backing_ = nullptr; /* non-null when opened with WrapCompressedRTFStream(MAPI_MODIFY) */
+    bool rtf_dirty_ = false;
+
+    HRESULT flush_rtf_locked() {
+        if (!rtf_backing_ || !rtf_dirty_) return S_OK;
+        std::vector<uint8_t> copy = data_;
+        IStream_ *back = rtf_backing_;
+        back->AddRef();
+        rtf_dirty_ = false;
+        pthread_mutex_unlock(&mu_);
+        HRESULT hr = S_OK;
+        if (copy.size() <= UINT32_MAX - 16u) {
+            uint32_t raw_sz = (uint32_t)copy.size();
+            uint32_t hdr[4] = { raw_sz + 12u, raw_sz, 0x414C454Du /* 'MELA' */, 0u };
+            ULONGLONG newp = 0;
+            back->Seek(0, 0, &newp);
+            ULONG wr = 0;
+            hr = back->Write(hdr, sizeof(hdr), &wr);
+            if (SUCCEEDED(hr) && raw_sz) hr = back->Write(copy.data(), raw_sz, &wr);
+            if (SUCCEEDED(hr)) back->SetSize((ULONGLONG)sizeof(hdr) + raw_sz);
+        }
+        back->Release();
+        pthread_mutex_lock(&mu_);
+        return hr;
+    }
 
     ~MapiMemoryStream() {
+        if (rtf_backing_) {
+            pthread_mutex_lock(&mu_);
+            (void)flush_rtf_locked();
+            pthread_mutex_unlock(&mu_);
+            rtf_backing_->Release();
+            rtf_backing_ = nullptr;
+        }
         if (fd_ >= 0) close(fd_);
         if (delete_on_close_ && !path_.empty()) unlink(path_.c_str());
         pthread_mutex_destroy(&mu_);
@@ -1406,12 +1630,15 @@ struct MapiMemoryStream final : IStream_ {
         return r;
     }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
-        if (!pv && cb) return E_POINTER;
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
+        if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         ULONG got = 0;
+        HRESULT hr = S_OK;
         if (fd_ >= 0) {
             ssize_t r = pread(fd_, pv, cb, (off_t)pos_);
-            if (r > 0) { got = (ULONG)r; pos_ += (size_t)r; }
+            if (r < 0) hr = (HRESULT)0x8003001E; /* STG_E_READFAULT */
+            else if (r > 0) { got = (ULONG)r; pos_ += (size_t)r; }
         } else {
             size_t avail = pos_ < data_.size() ? data_.size() - pos_ : 0;
             size_t n = std::min<size_t>(cb, avail);
@@ -1420,44 +1647,66 @@ struct MapiMemoryStream final : IStream_ {
         }
         pthread_mutex_unlock(&mu_);
         if (pcbRead) *pcbRead = got;
+        if (FAILED(hr)) return hr;
         return got < cb ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override {
         if (!writable_) return (HRESULT)0x80030005; /* STG_E_ACCESSDENIED */
-        if (!pv && cb) return E_POINTER;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return E_POINTER;
+        if (cb && (!pv || !tt_mem_readable(pv, cb))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         ULONG put = 0;
+        HRESULT hr = S_OK;
         if (fd_ >= 0) {
             ssize_t w = pwrite(fd_, pv, cb, (off_t)pos_);
-            if (w > 0) { put = (ULONG)w; pos_ += (size_t)w; }
+            if (w < 0) hr = (HRESULT)0x8003001D; /* STG_E_WRITEFAULT */
+            else if (w > 0) { put = (ULONG)w; pos_ += (size_t)w; }
         } else {
-            if (pos_ + cb > data_.size()) data_.resize(pos_ + cb);
+            size_t end = 0;
+            if (__builtin_add_overflow(pos_, (size_t)cb, &end) || end > MAX_MAPI_STREAM_BYTES) {
+                pthread_mutex_unlock(&mu_);
+                return (HRESULT)0x80030070; /* STG_E_MEDIUMFULL */
+            }
+            if (end > data_.size()) data_.resize(end);
             if (cb) memcpy(data_.data() + pos_, pv, cb);
-            pos_ += cb;
+            pos_ = end;
             put = cb;
+            rtf_dirty_ = true;
         }
         pthread_mutex_unlock(&mu_);
         if (pcbWritten) *pcbWritten = put;
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPos) override {
+        if (plibNewPos && !tt_mem_writable(plibNewPos, sizeof(ULONGLONG))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         size_t sz = data_.size();
         if (fd_ >= 0) { struct stat st{}; if (!fstat(fd_, &st)) sz = (size_t)st.st_size; }
         int64_t base = (dwOrigin == 0) ? 0 : (dwOrigin == 1) ? (int64_t)pos_ : (dwOrigin == 2) ? (int64_t)sz : -1;
-        if (base < 0 || base + dlibMove < 0) { pthread_mutex_unlock(&mu_); return (HRESULT)0x80030019; /* STG_E_SEEKERROR */ }
-        pos_ = (size_t)(base + dlibMove);
+        int64_t target = 0;
+        if (base < 0 || __builtin_add_overflow(base, (int64_t)dlibMove, &target) || target < 0 ||
+            (uint64_t)target > (uint64_t)MAX_MAPI_STREAM_BYTES) {
+            pthread_mutex_unlock(&mu_);
+            return (HRESULT)0x80030019; /* STG_E_SEEKERROR */
+        }
+        pos_ = (size_t)target;
         if (plibNewPos) *plibNewPos = pos_;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override {
         if (!writable_) return (HRESULT)0x80030005;
+        if (libNewSize > MAX_MAPI_STREAM_BYTES) return (HRESULT)0x80030070;
         pthread_mutex_lock(&mu_);
-        if (fd_ >= 0) (void)ftruncate(fd_, (off_t)libNewSize);
-        else data_.resize((size_t)libNewSize);
+        HRESULT hr = S_OK;
+        if (fd_ >= 0) {
+            if (ftruncate(fd_, (off_t)libNewSize) < 0) hr = (HRESULT)0x8003001D;
+        } else {
+            data_.resize((size_t)libNewSize);
+            rtf_dirty_ = true;
+        }
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI CopyTo(IStream_ *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override {
         if (!pstm) return E_POINTER;
@@ -1473,16 +1722,21 @@ struct MapiMemoryStream final : IStream_ {
             tot_w += w;
             if (FAILED(hr)) break;
         }
-        if (pcbRead) *pcbRead = tot_r;
-        if (pcbWritten) *pcbWritten = tot_w;
+        if (pcbRead && tt_mem_writable(pcbRead, sizeof(ULONGLONG))) *pcbRead = tot_r;
+        if (pcbWritten && tt_mem_writable(pcbWritten, sizeof(ULONGLONG))) *pcbWritten = tot_w;
         return S_OK;
     }
-    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Commit(DWORD) override {
+        pthread_mutex_lock(&mu_);
+        HRESULT hr = flush_rtf_locked();
+        pthread_mutex_unlock(&mu_);
+        return hr;
+    }
     HRESULT WINAPI Revert() override { return S_OK; }
     HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
     HRESULT WINAPI Stat(STATSTG_ *pstat, DWORD) override {
-        if (!pstat) return E_POINTER;
+        if (!pstat || !tt_mem_writable(pstat, sizeof(STATSTG_))) return E_POINTER;
         memset(pstat, 0, sizeof(*pstat));
         pstat->type = 2; /* STGTY_STREAM */
         pthread_mutex_lock(&mu_);
@@ -1492,7 +1746,7 @@ struct MapiMemoryStream final : IStream_ {
         return S_OK;
     }
     HRESULT WINAPI Clone(IStream_ **ppstm) override {
-        if (!ppstm) return E_POINTER;
+        if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return E_POINTER;
         *ppstm = nullptr;
         return E_NOTIMPL;
     }
@@ -1513,6 +1767,7 @@ static bool decompress_lzfu(const uint8_t *in, size_t in_len, std::vector<uint8_
     memcpy(&magic,     in + 8, 4);
     memcpy(&crc,       in + 12, 4);
     (void)crc;
+    if (raw_size > MAX_MAPI_STREAM_BYTES) return false;
     if (magic == 0x414C454Du) { /* 'MELA' uncompressed */
         size_t avail = std::min<size_t>(raw_size, in_len - 16);
         out.assign(in + 16, in + 16 + avail);
@@ -1525,12 +1780,14 @@ static bool decompress_lzfu(const uint8_t *in, size_t in_len, std::vector<uint8_
     size_t dpos = sizeof(LZFU_INIT_DICT) - 1; /* 207 */
     memcpy(dict, LZFU_INIT_DICT, dpos);
     out.clear();
-    out.reserve(std::min<size_t>(raw_size, 1u << 24));
+    size_t max_out = std::min<size_t>(raw_size ? (size_t)raw_size : MAX_MAPI_STREAM_BYTES, MAX_MAPI_STREAM_BYTES);
+    out.reserve(std::min<size_t>(max_out, 1u << 20));
     size_t pos = 16;
-    size_t limit = std::min<size_t>(in_len, (size_t)comp_size + 4);
-    while (pos < limit) {
+    uint64_t comp_end = (uint64_t)comp_size + 4u;
+    size_t limit = (comp_end < (uint64_t)in_len) ? (size_t)comp_end : in_len;
+    while (pos < limit && out.size() < max_out) {
         uint8_t ctrl = in[pos++];
-        for (int bit = 0; bit < 8 && pos < limit; bit++) {
+        for (int bit = 0; bit < 8 && pos < limit && out.size() < max_out; bit++) {
             if (ctrl & (1u << bit)) {
                 if (pos + 2 > limit) return true;
                 uint16_t ref = (uint16_t)((in[pos] << 8) | in[pos + 1]);
@@ -1538,7 +1795,7 @@ static bool decompress_lzfu(const uint8_t *in, size_t in_len, std::vector<uint8_
                 size_t offset = (ref >> 4) & 0xFFFu;
                 size_t len = (ref & 0xFu) + 2;
                 if (offset == (dpos & 0xFFFu)) return true; /* end marker */
-                for (size_t k = 0; k < len; k++) {
+                for (size_t k = 0; k < len && out.size() < max_out; k++) {
                     uint8_t c = dict[(offset + k) & 0xFFFu];
                     dict[dpos++ & 0xFFFu] = c;
                     out.push_back(c);
@@ -1744,7 +2001,7 @@ static WINAPI SCODE tt_CreateIProp(const GUID *lpInterface, PFN_ALLOCATEBUFFER l
     if (lpInterface && !(*lpInterface == IID_IMAPIPropData_) && !(*lpInterface == IID_IMAPIProp_) && !(*lpInterface == IID_IUnknown))
         return E_NOINTERFACE;
     PFN_ALLOCATEBUFFER a = lpAlloc ? lpAlloc : tt_MAPIAllocateBuffer;
-    PFN_ALLOCATEMORE m = lpMore ? lpMore : tt_MAPIAllocateMore;
+    PFN_ALLOCATEMORE m = lpMore ? lpMore : mapi_alloc_more_cb;
     PFN_FREEBUFFER f = lpFree ? lpFree : tt_MAPIFreeBuffer;
     IPropDataImpl *obj = new (std::nothrow) IPropDataImpl(a, m, f);
     if (!obj) return MAPI_E_NOT_ENOUGH_MEMORY;
@@ -1829,21 +2086,29 @@ static WINAPI HRESULT tt_WrapCompressedRTFStream(void *lpCompressed, ULONG ulFla
 {
     if (!lpCompressed || !lppUncompressed || !tt_mem_writable(lppUncompressed, sizeof(void *)))
         return MAPI_E_INVALID_PARAMETER;
+    if (!tt_mem_readable(lpCompressed, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *lppUncompressed = nullptr;
     IStream_ *src = (IStream_ *)lpCompressed;
     std::vector<uint8_t> raw;
-    if (!(ulFlags & 0x00000001u)) { /* not MAPI_MODIFY: decompress existing content */
+    bool modify = (ulFlags & 0x00000001u) != 0; /* MAPI_MODIFY */
+    if (!modify) {
         uint8_t buf[4096];
         for (;;) {
             ULONG got = 0;
             HRESULT hr = src->Read(buf, sizeof(buf), &got);
-            if (got) raw.insert(raw.end(), buf, buf + got);
-            if (FAILED(hr) || got < sizeof(buf)) break;
+            if (got) {
+                if (raw.size() + got > MAX_MAPI_STREAM_BYTES) return MAPI_E_NOT_ENOUGH_MEMORY;
+                raw.insert(raw.end(), buf, buf + got);
+            }
+            if (FAILED(hr) || got == 0) break;
         }
     }
     MapiMemoryStream *out = new (std::nothrow) MapiMemoryStream();
     if (!out) return MAPI_E_NOT_ENOUGH_MEMORY;
-    if (!raw.empty()) {
+    if (modify) {
+        src->AddRef();
+        out->rtf_backing_ = src;
+    } else if (!raw.empty()) {
         if (!decompress_lzfu(raw.data(), raw.size(), out->data_)) {
             delete out;
             return MAPI_E_CORRUPT_DATA;
@@ -1860,6 +2125,7 @@ static WINAPI BOOL tt_FBinFromHex(LPSTR lpsz, BYTE *lpb)
     size_t len = 0;
     if (!tt_safe_strnlen(lpsz, 1, 1u << 20, &len)) return FALSE;
     if (len & 1u) return FALSE;
+    if (lpb && len > 0 && !tt_mem_writable(lpb, len / 2)) return FALSE;
     auto hex_nibble = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -1878,8 +2144,10 @@ static WINAPI void tt_HexFromBin(BYTE *lpb, int cb, LPSTR lpsz)
 {
     static const char hex[] = "0123456789ABCDEF";
     if (!lpsz || cb < 0) return;
+    size_t out_bytes = 0;
+    if (!checked_mul_sz((size_t)cb, 2, &out_bytes) || out_bytes == SIZE_MAX) return;
     if (cb > 0 && (!lpb || !tt_mem_readable(lpb, (size_t)cb))) return;
-    if (!tt_mem_writable(lpsz, (size_t)cb * 2 + 1)) return;
+    if (!tt_mem_writable(lpsz, out_bytes + 1)) return;
     for (int i = 0; i < cb; i++) {
         lpsz[i * 2]     = hex[(lpb[i] >> 4) & 0xF];
         lpsz[i * 2 + 1] = hex[lpb[i] & 0xF];
@@ -1889,13 +2157,15 @@ static WINAPI void tt_HexFromBin(BYTE *lpb, int cb, LPSTR lpsz)
 
 static WINAPI void tt_SwapPlong(ULONG *lpData, ULONG cLongs)
 {
-    if (!lpData || !cLongs || !tt_mem_writable(lpData, (size_t)cLongs * sizeof(ULONG))) return;
+    size_t bytes = 0;
+    if (!lpData || !cLongs || !checked_mul_sz(cLongs, sizeof(ULONG), &bytes) || !tt_mem_writable(lpData, bytes)) return;
     for (ULONG i = 0; i < cLongs; i++) lpData[i] = __builtin_bswap32(lpData[i]);
 }
 
 static WINAPI void tt_SwapPword(USHORT *lpData, ULONG cWords)
 {
-    if (!lpData || !cWords || !tt_mem_writable(lpData, (size_t)cWords * sizeof(USHORT))) return;
+    size_t bytes = 0;
+    if (!lpData || !cWords || !checked_mul_sz(cWords, sizeof(USHORT), &bytes) || !tt_mem_writable(lpData, bytes)) return;
     for (ULONG i = 0; i < cWords; i++) lpData[i] = __builtin_bswap16(lpData[i]);
 }
 
@@ -2218,7 +2488,10 @@ static WINAPI SCODE tt_ScCopyProps(INT cValues, SPropValue *lpProps, LPVOID lpDs
 
 static WINAPI SCODE tt_ScRelocProps(INT cValues, SPropValue *lpProps, LPVOID lpBaseOld, LPVOID lpBaseNew, ULONG *lpcb)
 {
-    if (cValues < 0 || (cValues > 0 && !lpProps)) return MAPI_E_INVALID_PARAMETER;
+    if (cValues < 0) return MAPI_E_INVALID_PARAMETER;
+    size_t props_bytes = 0;
+    if (!checked_mul_sz((size_t)cValues, sizeof(SPropValue), &props_bytes)) return MAPI_E_INVALID_PARAMETER;
+    if (cValues > 0 && (!lpProps || !tt_mem_writable(lpProps, props_bytes))) return MAPI_E_INVALID_PARAMETER;
     ptrdiff_t delta = (BYTE *)lpBaseNew - (BYTE *)lpBaseOld;
     auto reloc = [&](void *&ptr) { if (ptr) ptr = (BYTE *)ptr + delta; };
     for (INT i = 0; i < cValues; i++) {
@@ -2238,15 +2511,23 @@ static WINAPI SCODE tt_ScRelocProps(INT cValues, SPropValue *lpProps, LPVOID lpB
                 void *q = p.Value.MVl.lpl;
                 reloc(q);
                 p.Value.MVl.lpl = (LONG *)q;
+                if (!q) return MAPI_E_INVALID_PARAMETER;
+                size_t arr_bytes = 0;
                 if (base == PT_BINARY) {
+                    if (!checked_mul_sz(c, sizeof(SBinary), &arr_bytes) || !tt_mem_writable(p.Value.MVbin.lpbin, arr_bytes))
+                        return MAPI_E_INVALID_PARAMETER;
                     for (ULONG j = 0; j < c; j++) {
                         void *b = p.Value.MVbin.lpbin[j].lpb; reloc(b); p.Value.MVbin.lpbin[j].lpb = (BYTE *)b;
                     }
                 } else if (base == PT_STRING8) {
+                    if (!checked_mul_sz(c, sizeof(LPSTR), &arr_bytes) || !tt_mem_writable(p.Value.MVszA.lppszA, arr_bytes))
+                        return MAPI_E_INVALID_PARAMETER;
                     for (ULONG j = 0; j < c; j++) {
                         void *s = p.Value.MVszA.lppszA[j]; reloc(s); p.Value.MVszA.lppszA[j] = (LPSTR)s;
                     }
                 } else if (base == PT_UNICODE) {
+                    if (!checked_mul_sz(c, sizeof(LPWSTR), &arr_bytes) || !tt_mem_writable(p.Value.MVszW.lppszW, arr_bytes))
+                        return MAPI_E_INVALID_PARAMETER;
                     for (ULONG j = 0; j < c; j++) {
                         void *s = p.Value.MVszW.lppszW[j]; reloc(s); p.Value.MVszW.lppszW[j] = (LPWSTR)s;
                     }
@@ -2261,7 +2542,7 @@ static WINAPI SCODE tt_ScRelocProps(INT cValues, SPropValue *lpProps, LPVOID lpB
 
 static WINAPI SCODE tt_ScDupPropset(INT cValues, SPropValue *lpProps, PFN_ALLOCATEBUFFER lpAlloc, SPropValue **lppNewProps)
 {
-    if (!lpAlloc || !lppNewProps) return MAPI_E_INVALID_PARAMETER;
+    if (!lpAlloc || !lppNewProps || !tt_mem_writable(lppNewProps, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *lppNewProps = nullptr;
     ULONG cb = 0;
     SCODE sc = count_props_impl(cValues, lpProps, &cb);
@@ -2283,7 +2564,8 @@ static WINAPI ULONG tt_FBadRow(SRow *lpRow)
 {
     if (!lpRow || !tt_mem_readable(lpRow, sizeof(SRow))) return TRUE;
     if (lpRow->cValues == 0) return FALSE;
-    if (!lpRow->lpProps || !tt_mem_readable(lpRow->lpProps, (size_t)lpRow->cValues * sizeof(SPropValue))) return TRUE;
+    size_t bytes = 0;
+    if (!lpRow->lpProps || !checked_mul_sz(lpRow->cValues, sizeof(SPropValue), &bytes) || !tt_mem_readable(lpRow->lpProps, bytes)) return TRUE;
     for (ULONG i = 0; i < lpRow->cValues; i++)
         if (prop_bad_one(&lpRow->lpProps[i])) return TRUE;
     return FALSE;
@@ -2293,7 +2575,8 @@ static WINAPI ULONG tt_FBadRowSet(SRowSet *lpRowSet)
 {
     if (!lpRowSet || !tt_mem_readable(lpRowSet, sizeof(ULONG))) return TRUE;
     if (lpRowSet->cRows == 0) return FALSE;
-    if (!tt_mem_readable(lpRowSet->aRow, (size_t)lpRowSet->cRows * sizeof(SRow))) return TRUE;
+    size_t bytes = 0;
+    if (!checked_mul_sz(lpRowSet->cRows, sizeof(SRow), &bytes) || !tt_mem_readable(lpRowSet->aRow, bytes)) return TRUE;
     for (ULONG i = 0; i < lpRowSet->cRows; i++)
         if (tt_FBadRow(&lpRowSet->aRow[i])) return TRUE;
     return FALSE;
@@ -2302,7 +2585,8 @@ static WINAPI ULONG tt_FBadRowSet(SRowSet *lpRowSet)
 static WINAPI ULONG tt_FBadColumnSet(SPropTagArray *lpCols)
 {
     if (!lpCols || !tt_mem_readable(lpCols, sizeof(ULONG))) return TRUE;
-    if (!tt_mem_readable(lpCols->aulPropTag, (size_t)lpCols->cValues * sizeof(ULONG))) return TRUE;
+    size_t bytes = 0;
+    if (!checked_mul_sz(lpCols->cValues, sizeof(ULONG), &bytes) || (bytes && !tt_mem_readable(lpCols->aulPropTag, bytes))) return TRUE;
     for (ULONG i = 0; i < lpCols->cValues; i++) {
         USHORT pt = PROP_TYPE(lpCols->aulPropTag[i]);
         if (pt == PT_ERROR || !is_valid_prop_type(pt)) return TRUE;
@@ -2314,7 +2598,8 @@ static WINAPI ULONG tt_FBadEntryList(SBinaryArray *lpList)
 {
     if (!lpList || !tt_mem_readable(lpList, sizeof(SBinaryArray))) return TRUE;
     if (lpList->cValues == 0) return FALSE;
-    if (!lpList->lpbin || !tt_mem_readable(lpList->lpbin, (size_t)lpList->cValues * sizeof(SBinary))) return TRUE;
+    size_t bytes = 0;
+    if (!lpList->lpbin || !checked_mul_sz(lpList->cValues, sizeof(SBinary), &bytes) || !tt_mem_readable(lpList->lpbin, bytes)) return TRUE;
     for (ULONG i = 0; i < lpList->cValues; i++)
         if (lpList->lpbin[i].cb && (!lpList->lpbin[i].lpb || !tt_mem_readable(lpList->lpbin[i].lpb, lpList->lpbin[i].cb)))
             return TRUE;
@@ -2324,7 +2609,8 @@ static WINAPI ULONG tt_FBadEntryList(SBinaryArray *lpList)
 static WINAPI ULONG tt_FBadRglpszA(LPSTR *lppszA, ULONG cStrings)
 {
     if (!cStrings) return FALSE;
-    if (!lppszA || !tt_mem_readable(lppszA, (size_t)cStrings * sizeof(LPSTR))) return TRUE;
+    size_t bytes = 0;
+    if (!lppszA || !checked_mul_sz(cStrings, sizeof(LPSTR), &bytes) || !tt_mem_readable(lppszA, bytes)) return TRUE;
     for (ULONG i = 0; i < cStrings; i++) {
         size_t len = 0;
         if (!lppszA[i] || !tt_safe_strnlen(lppszA[i], 1, 1u << 20, &len)) return TRUE;
@@ -2335,7 +2621,8 @@ static WINAPI ULONG tt_FBadRglpszA(LPSTR *lppszA, ULONG cStrings)
 static WINAPI ULONG tt_FBadRglpszW(LPWSTR *lppszW, ULONG cStrings)
 {
     if (!cStrings) return FALSE;
-    if (!lppszW || !tt_mem_readable(lppszW, (size_t)cStrings * sizeof(LPWSTR))) return TRUE;
+    size_t bytes = 0;
+    if (!lppszW || !checked_mul_sz(cStrings, sizeof(LPWSTR), &bytes) || !tt_mem_readable(lppszW, bytes)) return TRUE;
     for (ULONG i = 0; i < cStrings; i++) {
         size_t len = 0;
         if (!lppszW[i] || !tt_safe_wcsnlen(lppszW[i], 1u << 20, &len)) return TRUE;
@@ -2398,6 +2685,16 @@ static WINAPI ULONG tt_MAPISendDocuments(ULONG_PTR ulUIParam, LPSTR lpszDelimCha
     return MAPI_E_NOT_SUPPORTED_S;
 }
 
+static bool read_safe_opt_str(LPCSTR p, size_t max_len, std::string &out)
+{
+    out.clear();
+    if (!p) return true;
+    size_t len = 0;
+    if (!tt_safe_strnlen(p, 1, max_len, &len)) return false;
+    out.assign(p, len);
+    return true;
+}
+
 static WINAPI ULONG tt_MAPISaveMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, MapiMessageA *lpMessage, ULONG flFlags, ULONG ulReserved, LPSTR lpszMessageID)
 {
     (void)ulUIParam; (void)flFlags; (void)ulReserved;
@@ -2405,21 +2702,22 @@ static WINAPI ULONG tt_MAPISaveMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, Ma
         return MAPI_E_INVALID_MESSAGE;
     if (!lpszMessageID || !tt_mem_writable(lpszMessageID, 64))
         return MAPI_E_FAILURE_SIMPLE;
+    StoredMail m;
+    if (!read_safe_opt_str(lpMessage->lpszSubject, 1u << 16, m.subject) ||
+        !read_safe_opt_str(lpMessage->lpszNoteText, 1u << 20, m.note) ||
+        !read_safe_opt_str(lpMessage->lpszMessageType, 256, m.msg_type) ||
+        !read_safe_opt_str(lpMessage->lpszDateReceived, 128, m.date_recv))
+        return MAPI_E_INVALID_MESSAGE;
+    m.flags = lpMessage->flFlags;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
         pthread_mutex_unlock(&g_mapi_mu);
         return MAPI_E_INVALID_SESSION;
     }
-    StoredMail m;
     char idbuf[64];
     snprintf(idbuf, sizeof(idbuf), "TTMAIL-%08llX", (unsigned long long)g_next_mail_id++);
     m.id = idbuf;
-    if (lpMessage->lpszSubject) m.subject = lpMessage->lpszSubject;
-    if (lpMessage->lpszNoteText) m.note = lpMessage->lpszNoteText;
-    if (lpMessage->lpszMessageType) m.msg_type = lpMessage->lpszMessageType;
-    if (lpMessage->lpszDateReceived) m.date_recv = lpMessage->lpszDateReceived;
-    m.flags = lpMessage->flFlags;
-    g_mail_store.push_back(m);
+    g_mail_store.push_back(std::move(m));
     strcpy(lpszMessageID, idbuf);
     pthread_mutex_unlock(&g_mapi_mu);
     return MAPI_SUCCESS_SUCCESS;
@@ -2430,21 +2728,24 @@ static WINAPI ULONG tt_MAPIFindNext(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LP
     (void)ulUIParam; (void)flFlags; (void)ulReserved;
     if (!lpszMessageID || !tt_mem_writable(lpszMessageID, 64))
         return MAPI_E_FAILURE_SIMPLE;
+    std::string mtype, seed;
+    if (!read_safe_opt_str(lpszMessageType, 256, mtype) || !read_safe_opt_str(lpszSeedMessageID, 256, seed))
+        return MAPI_E_FAILURE_SIMPLE;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
         pthread_mutex_unlock(&g_mapi_mu);
         return MAPI_E_INVALID_SESSION;
     }
     size_t start = 0;
-    if (lpszSeedMessageID && lpszSeedMessageID[0]) {
+    if (!seed.empty()) {
         bool found_seed = false;
         for (size_t i = 0; i < g_mail_store.size(); i++) {
-            if (g_mail_store[i].id == lpszSeedMessageID) { start = i + 1; found_seed = true; break; }
+            if (g_mail_store[i].id == seed) { start = i + 1; found_seed = true; break; }
         }
         if (!found_seed) { pthread_mutex_unlock(&g_mapi_mu); return MAPI_E_NO_MESSAGES_S; }
     }
     for (size_t i = start; i < g_mail_store.size(); i++) {
-        if (lpszMessageType && lpszMessageType[0] && g_mail_store[i].msg_type != lpszMessageType)
+        if (!mtype.empty() && g_mail_store[i].msg_type != mtype)
             continue;
         strcpy(lpszMessageID, g_mail_store[i].id.c_str());
         pthread_mutex_unlock(&g_mapi_mu);
@@ -2459,52 +2760,54 @@ static WINAPI ULONG tt_MAPIReadMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LP
     (void)ulUIParam; (void)flFlags; (void)ulReserved;
     if (!lpszMessageID || !lppMessage || !tt_mem_writable(lppMessage, sizeof(MapiMessageA *)))
         return MAPI_E_INVALID_MESSAGE;
+    std::string msgid;
+    if (!read_safe_opt_str(lpszMessageID, 256, msgid))
+        return MAPI_E_INVALID_MESSAGE;
     *lppMessage = nullptr;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
         pthread_mutex_unlock(&g_mapi_mu);
         return MAPI_E_INVALID_SESSION;
     }
+    StoredMail copy;
+    bool found = false;
     for (const auto &m : g_mail_store) {
-        if (m.id == lpszMessageID) {
-            LPVOID base = nullptr;
-            if (mapi_alloc_buffer(sizeof(MapiMessageA), &base) != S_OK) {
-                pthread_mutex_unlock(&g_mapi_mu);
-                return MAPI_E_INSUFFICIENT_MEMORY;
-            }
-            MapiMessageA *out = (MapiMessageA *)base;
-            auto dup_str = [&](const std::string &s) -> LPSTR {
-                if (s.empty()) return nullptr;
-                LPVOID p = nullptr;
-                if (mapi_alloc_more((ULONG)(s.size() + 1), base, &p) != S_OK) return nullptr;
-                memcpy(p, s.c_str(), s.size() + 1);
-                return (LPSTR)p;
-            };
-            out->lpszSubject = dup_str(m.subject);
-            out->lpszNoteText = dup_str(m.note);
-            out->lpszMessageType = dup_str(m.msg_type);
-            out->lpszDateReceived = dup_str(m.date_recv);
-            out->flFlags = m.flags;
-            *lppMessage = out;
-            pthread_mutex_unlock(&g_mapi_mu);
-            return MAPI_SUCCESS_SUCCESS;
-        }
+        if (m.id == msgid) { copy = m; found = true; break; }
     }
     pthread_mutex_unlock(&g_mapi_mu);
-    return MAPI_E_INVALID_MESSAGE;
+    if (!found) return MAPI_E_INVALID_MESSAGE;
+    LPVOID base = nullptr;
+    if (mapi_alloc_buffer(sizeof(MapiMessageA), &base) != S_OK)
+        return MAPI_E_INSUFFICIENT_MEMORY;
+    MapiMessageA *out = (MapiMessageA *)base;
+    auto dup_str = [&](const std::string &s) -> LPSTR {
+        if (s.empty()) return nullptr;
+        LPVOID p = nullptr;
+        if (mapi_alloc_more((ULONG)(s.size() + 1), base, &p) != S_OK) return nullptr;
+        memcpy(p, s.c_str(), s.size() + 1);
+        return (LPSTR)p;
+    };
+    out->lpszSubject = dup_str(copy.subject);
+    out->lpszNoteText = dup_str(copy.note);
+    out->lpszMessageType = dup_str(copy.msg_type);
+    out->lpszDateReceived = dup_str(copy.date_recv);
+    out->flFlags = copy.flags;
+    *lppMessage = out;
+    return MAPI_SUCCESS_SUCCESS;
 }
 
 static WINAPI ULONG tt_MAPIDeleteMail(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LPSTR lpszMessageID, ULONG flFlags, ULONG ulReserved)
 {
     (void)ulUIParam; (void)flFlags; (void)ulReserved;
-    if (!lpszMessageID) return MAPI_E_INVALID_MESSAGE;
+    std::string msgid;
+    if (!lpszMessageID || !read_safe_opt_str(lpszMessageID, 256, msgid)) return MAPI_E_INVALID_MESSAGE;
     pthread_mutex_lock(&g_mapi_mu);
     if (lhSession && !g_sessions.count(lhSession)) {
         pthread_mutex_unlock(&g_mapi_mu);
         return MAPI_E_INVALID_SESSION;
     }
     for (auto it = g_mail_store.begin(); it != g_mail_store.end(); ++it) {
-        if (it->id == lpszMessageID) {
+        if (it->id == msgid) {
             g_mail_store.erase(it);
             pthread_mutex_unlock(&g_mapi_mu);
             return MAPI_SUCCESS_SUCCESS;
@@ -2519,21 +2822,24 @@ static WINAPI ULONG tt_MAPIResolveName(ULONG_PTR lhSession, ULONG_PTR ulUIParam,
     (void)lhSession; (void)ulUIParam; (void)flFlags; (void)ulReserved;
     if (!lpszName || !lppRecip || !tt_mem_writable(lppRecip, sizeof(MapiRecipDescA *)))
         return MAPI_E_FAILURE_SIMPLE;
+    std::string name;
+    if (!read_safe_opt_str(lpszName, 4096, name))
+        return MAPI_E_FAILURE_SIMPLE;
     *lppRecip = nullptr;
     LPVOID base = nullptr;
     if (mapi_alloc_buffer(sizeof(MapiRecipDescA), &base) != S_OK)
         return MAPI_E_INSUFFICIENT_MEMORY;
     MapiRecipDescA *r = (MapiRecipDescA *)base;
     r->ulRecipClass = 1; /* MAPI_TO */
-    size_t len = strlen(lpszName) + 1;
+    size_t len = name.size() + 1;
     LPVOID name_buf = nullptr, addr_buf = nullptr;
     if (mapi_alloc_more((ULONG)len, base, &name_buf) != S_OK ||
         mapi_alloc_more((ULONG)(len + 5), base, &addr_buf) != S_OK) {
         mapi_free_buffer(base);
         return MAPI_E_INSUFFICIENT_MEMORY;
     }
-    memcpy(name_buf, lpszName, len);
-    snprintf((char *)addr_buf, len + 5, "SMTP:%s", lpszName);
+    memcpy(name_buf, name.c_str(), len);
+    snprintf((char *)addr_buf, len + 5, "SMTP:%s", name.c_str());
     r->lpszName = (LPSTR)name_buf;
     r->lpszAddress = (LPSTR)addr_buf;
     *lppRecip = r;
@@ -2546,7 +2852,8 @@ static WINAPI ULONG tt_MAPIAddress(ULONG_PTR lhSession, ULONG_PTR ulUIParam, LPS
 {
     (void)ulUIParam; (void)lpszCaption; (void)nEditFields; (void)lpszLabels; (void)flFlags;
     if (ulReserved != 0) return MAPI_E_FAILURE_SIMPLE;
-    if (nRecips && (!lpRecips || !tt_mem_readable(lpRecips, (size_t)nRecips * sizeof(MapiRecipDescA))))
+    size_t rbytes = 0;
+    if (nRecips && (!lpRecips || !checked_mul_sz(nRecips, sizeof(MapiRecipDescA), &rbytes) || !tt_mem_readable(lpRecips, rbytes)))
         return MAPI_E_FAILURE_SIMPLE;
     if (lhSession) {
         pthread_mutex_lock(&g_mapi_mu);

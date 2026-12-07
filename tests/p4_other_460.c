@@ -108,11 +108,13 @@ static void test_mapi(void)
     free_buf_t   pFree  = (free_buf_t)GetProcAddress(hStub, "MAPIFreeBuffer");
     CHECK(pAlloc && pMore && pFree, "MAPI alloc/more/free exports");
 
-    /* Linked allocation chain */
+    /* Linked allocation chain + child-free rejection (#2) */
     void *base = NULL, *child = NULL;
     CHECK(pAlloc(64, &base) == S_OK && base != NULL, "MAPIAllocateBuffer");
     CHECK(pMore(32, base, &child) == S_OK && child != NULL, "MAPIAllocateMore");
     strcpy((char *)child, "hello-mapi");
+    CHECK(pFree(child) != S_OK, "MAPIFreeBuffer(child) rejected");
+    CHECK(strcmp((char *)child, "hello-mapi") == 0, "child intact after rejected child free");
     CHECK(pFree(base) == S_OK, "MAPIFreeBuffer(base)");
     CHECK(pFree(NULL) == S_OK, "MAPIFreeBuffer(NULL)");
     CHECK(pAlloc(16, NULL) != S_OK, "MAPIAllocateBuffer(NULL out) rejected");
@@ -128,6 +130,7 @@ static void test_mapi(void)
         CHECK(strcmp(hex, "DEADBEEF") == 0, "HexFromBin got %s", hex);
         CHECK(pBinFromHex(hex, back) && memcmp(raw, back, 4) == 0, "FBinFromHex round-trip");
         CHECK(!pBinFromHex((char *)"ZZ", back), "FBinFromHex invalid rejected");
+        CHECK(!pBinFromHex(hex, (BYTE *)(uintptr_t)0x100), "FBinFromHex unwritable out rejected");
     }
 
     /* FILETIME 64-bit math */
@@ -166,6 +169,7 @@ static void test_mapi(void)
         CHECK(!pBadProp(&props[0]) && pBadProp(NULL), "FBadProp");
         ULONG cb = 0;
         CHECK(pCount(2, props, &cb) == S_OK && cb >= 2 * sizeof(SPropValue_) + 6, "ScCountProps cb=%lu", (unsigned long)cb);
+        CHECK(pCount(0x40000000, props, &cb) != S_OK, "ScCountProps overflow cValues rejected");
         SPropValue_ *dup = NULL;
         CHECK(pDup(2, props, pAlloc, &dup) == S_OK && dup && strcmp(dup[0].Value.lpszA, "Alice") == 0 && dup[1].Value.l == 1234, "ScDupPropset");
         if (dup) pFree(dup);
@@ -227,6 +231,28 @@ static void test_mapi(void)
                 uncomp->lpVtbl->Read(uncomp, buf, sizeof(buf) - 1, &rd);
                 CHECK(rd == rlen && strcmp(buf, rtf) == 0, "WrapCompressedRTFStream content='%s'", buf);
                 uncomp->lpVtbl->Release(uncomp);
+            }
+            /* MAPI_MODIFY write-back test (#7) */
+            IStream *wr_stm = NULL;
+            comp->lpVtbl->Seek(comp, zero, STREAM_SEEK_SET, NULL);
+            CHECK(pWrapRtf(comp, 0x00000001 /* MAPI_MODIFY */, &wr_stm) == S_OK && wr_stm, "WrapCompressedRTFStream(MAPI_MODIFY)");
+            if (wr_stm) {
+                const char *rtf2 = "{\\rtf1 updated!}";
+                ULONG wr2 = 0;
+                wr_stm->lpVtbl->Write(wr_stm, rtf2, (ULONG)strlen(rtf2), &wr2);
+                CHECK(wr_stm->lpVtbl->Commit(wr_stm, 0) == S_OK, "WrapCompressedRTFStream Commit");
+                wr_stm->lpVtbl->Release(wr_stm);
+
+                IStream *rd2 = NULL;
+                comp->lpVtbl->Seek(comp, zero, STREAM_SEEK_SET, NULL);
+                CHECK(pWrapRtf(comp, 0, &rd2) == S_OK && rd2, "WrapCompressedRTFStream re-open after modify");
+                if (rd2) {
+                    char buf2[64] = {0};
+                    ULONG got2 = 0;
+                    rd2->lpVtbl->Read(rd2, buf2, sizeof(buf2) - 1, &got2);
+                    CHECK(got2 == strlen(rtf2) && strcmp(buf2, rtf2) == 0, "MAPI_MODIFY write-back='%s'", buf2);
+                    rd2->lpVtbl->Release(rd2);
+                }
             }
             comp->lpVtbl->Release(comp);
         }
@@ -329,6 +355,57 @@ static void test_wpcap(void)
         CHECK(pFilt(&prog, &h2, pkt_udp53) == 0, "pcap_offline_filter rejects UDP:53");
         pFCode(&prog);
 
+        /* Crafted cBPF regression tests (#1): BPF_JA 0xFFFFFFFF infinite loop & BPF_IND overflow */
+        {
+            struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } bad_ja[2] = {
+                { 0x05 /* BPF_JMP|BPF_JA */, 0, 0, 0xFFFFFFFFu },
+                { 0x06 /* BPF_RET|BPF_K */,  0, 0, 65535u }
+            };
+            bpf_program_ bp_ja = { 2, bad_ja };
+            CHECK(pFilt(&bp_ja, &h1, pkt_tcp80) == 0, "cBPF BPF_JA wraparound safely returns 0");
+
+            struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } bad_ind[3] = {
+                { 0x01 /* BPF_LDX|BPF_W|BPF_IMM */, 0, 0, 8u },
+                { 0x40 /* BPF_LD|BPF_W|BPF_IND */,  0, 0, 0xFFFFFFFCu },
+                { 0x06 /* BPF_RET|BPF_K */,         0, 0, 65535u }
+            };
+            bpf_program_ bp_ind = { 3, bad_ind };
+            CHECK(pFilt(&bp_ind, &h1, pkt_tcp80) == 0, "cBPF BPF_IND overflow safely returns 0");
+        }
+
+        /* Big-endian .pcap header version swap test (#9) */
+        {
+            typedef int (__cdecl *ver_fn_t)(void *);
+            ver_fn_t pMaj = (ver_fn_t)GetProcAddress(h, "pcap_major_version");
+            ver_fn_t pMin = (ver_fn_t)GetProcAddress(h, "pcap_minor_version");
+            char tmpdir_be[MAX_PATH], be_path[MAX_PATH];
+            GetTempPathA(MAX_PATH, tmpdir_be);
+            snprintf(be_path, sizeof(be_path), "%sp460_be.pcap", tmpdir_be);
+            FILE *fp = fopen(be_path, "wb");
+            if (fp) {
+                /* Big-endian PCAP magic: A1 B2 C3 D4 (read as 0xD4C3B2A1 LE), major=2, minor=4, snaplen=65535, linktype=1 */
+                unsigned char be_hdr[24] = {
+                    0xA1, 0xB2, 0xC3, 0xD4,
+                    0x00, 0x02, 0x00, 0x04,
+                    0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0xFF, 0xFF,
+                    0x00, 0x00, 0x00, 0x01
+                };
+                fwrite(be_hdr, 1, sizeof(be_hdr), fp);
+                fclose(fp);
+                void *rd_be = pOff(be_path, errbuf);
+                CHECK(rd_be != NULL, "pcap_open_offline(big-endian) err=%s", errbuf);
+                if (rd_be) {
+                    if (pMaj && pMin) {
+                        CHECK(pMaj(rd_be) == 2 && pMin(rd_be) == 4, "big-endian pcap version=%d.%d", pMaj(rd_be), pMin(rd_be));
+                    }
+                    pClose(rd_be);
+                }
+                DeleteFileA(be_path);
+            }
+        }
+
         /* .pcap dump + offline read round-trip */
         char tmpdir[MAX_PATH], pcap_path[MAX_PATH];
         GetTempPathA(MAX_PATH, tmpdir);
@@ -398,6 +475,8 @@ static void test_wintab(void)
 
     WORD specVer = 0;
     CHECK(pInfo(1 /* WTI_INTERFACE */, 2 /* IFC_SPECVERSION */, &specVer) == sizeof(WORD) && specVer >= 0x0104, "WTInfoW specVer=0x%04x", specVer);
+    CHECK(pInfo(1, 2, (LPVOID)(uintptr_t)0x100) == 0, "WTInfoW unwritable output returns 0 (#19)");
+    CHECK(pInfo(1, 0, NULL) > 40, "WTInfoW WTI_INTERFACE index 0 returns full block size (#19)");
     LOGCONTEXTW_ lc;
     memset(&lc, 0, sizeof(lc));
     CHECK(pInfo(3 /* WTI_DEFCONTEXT */, 0, &lc) == sizeof(lc), "WTInfoW WTI_DEFCONTEXT");
@@ -472,6 +551,53 @@ static void test_nddeapi(void)
     CHECK(pGet(NULL, (char *)"Share460$", 2, buf, sizeof(buf), &avail, &items) == 0, "NDdeShareGetInfoA");
     CHECK(strcmp(((NDDESHAREINFO_A_ *)buf)->lpszShareName, "Share460$") == 0, "NDdeShareGetInfoA name");
     CHECK(pEnum(NULL, 0, buf, sizeof(buf), &entries, &avail) == 0 && entries >= 1, "NDdeShareEnumA");
+
+    /* NDDE regression tests (#12, #20): NDdeGetErrorStringW bytes, NDdeSetShareSecurityA(NULL), NDdeShareAddW item list */
+    {
+        typedef UINT (WINAPI *errw_t)(UINT, LPWSTR, DWORD);
+        typedef UINT (WINAPI *setsec_t)(LPSTR, LPSTR, DWORD, void *);
+        typedef UINT (WINAPI *addw_t)(LPWSTR, UINT, void *, BYTE *, DWORD);
+        typedef UINT (WINAPI *getw_t)(LPWSTR, LPWSTR, UINT, BYTE *, DWORD, DWORD *, WORD *);
+        typedef UINT (WINAPI *delw_t)(LPWSTR, LPWSTR, UINT);
+        errw_t pErrW = (errw_t)GetProcAddress(h, "NDdeGetErrorStringW");
+        setsec_t pSetSec = (setsec_t)GetProcAddress(h, "NDdeSetShareSecurityA");
+        addw_t pAddW = (addw_t)GetProcAddress(h, "NDdeShareAddW");
+        getw_t pGetW = (getw_t)GetProcAddress(h, "NDdeShareGetInfoW");
+        delw_t pDelW = (delw_t)GetProcAddress(h, "NDdeShareDelW");
+        if (pErrW) {
+            WCHAR werr[128] = {0};
+            /* 10 bytes is too small for "The operation completed successfully." in UTF-16 */
+            CHECK(pErrW(0, werr, 10) == 2 /* NDDE_BUF_TOO_SMALL */, "NDdeGetErrorStringW cBufSize in bytes");
+            CHECK(pErrW(0, werr, sizeof(werr)) == 0 && werr[0] == L'T', "NDdeGetErrorStringW full buffer");
+        }
+        if (pSetSec) {
+            CHECK(pSetSec(NULL, (char *)"Share460$", 0, NULL) == 26 /* NDDE_INVALID_SECURITY_DESC */, "NDdeSetShareSecurityA(NULL) rejected");
+        }
+        if (pAddW && pGetW && pDelW) {
+            struct {
+                LONG lRevision; LPWSTR lpszShareName; LONG lShareType; LPWSTR lpszAppTopicList;
+                LONG fSharedFlag, fService, fStartAppFlag, nCmdShow; LONG qModifyId[2]; LONG cNumItems; LPWSTR lpszItemList;
+            } siw;
+            memset(&siw, 0, sizeof(siw));
+            siw.lRevision = 1;
+            siw.lpszShareName = (LPWSTR)L"ShareW460$";
+            siw.lShareType = 1;
+            siw.lpszAppTopicList = (LPWSTR)L"AppW|TopicW\0";
+            siw.cNumItems = 1;
+            siw.lpszItemList = (LPWSTR)L"ItemOne\0";
+            CHECK(pAddW(NULL, 2, NULL, (BYTE *)&siw, sizeof(siw)) == 0, "NDdeShareAddW with item list");
+            BYTE wbuf[512];
+            DWORD wavail = 0; WORD witems = 0;
+            CHECK(pGetW(NULL, (LPWSTR)L"ShareW460$", 2, wbuf, sizeof(wbuf), &wavail, &witems) == 0, "NDdeShareGetInfoW");
+            typedef struct {
+                LONG lRevision; LPWSTR lpszShareName; LONG lShareType; LPWSTR lpszAppTopicList;
+                LONG fSharedFlag, fService, fStartAppFlag, nCmdShow; LONG qModifyId[2]; LONG cNumItems; LPWSTR lpszItemList;
+            } NDDESHAREINFO_W_;
+            CHECK(wcscmp(((NDDESHAREINFO_W_ *)wbuf)->lpszItemList, L"ItemOne") == 0, "NDdeShareAddW preserved item list");
+            CHECK(pDelW(NULL, (LPWSTR)L"ShareW460$", 0) == 0, "NDdeShareDelW");
+        }
+    }
+
     CHECK(pDel(NULL, (char *)"Share460$", 0) == 0, "NDdeShareDelA");
 }
 
@@ -551,6 +677,78 @@ static void test_satellites(void)
         CHECK(pCSys && pCSys(17, &csys) == 0 && csys != NULL, "CDLocateCSystem(AES128)");
         CHECK(pCSum && pCSum(1, &csum) == 0 && csum != NULL, "CDLocateCheckSum(CRC32)");
         CHECK(pRng  && pRng(0, &rng) == 0 && rng != NULL, "CDLocateRng(0)");
+
+        /* Real RC4, AES-128-CTS, AES-256-CTS, and streaming HMAC-SHA1-96 round-trips (#5) */
+        typedef struct {
+            ULONG EncryptionType, BlockSize, ExportableEncryptionType, KeySize, HeaderSize, PreferredCheckSum, Attributes;
+            LPCWSTR Name;
+            LONG (WINAPI *Initialize)(const BYTE *, ULONG, ULONG, void **);
+            LONG (WINAPI *Encrypt)(void *, const BYTE *, ULONG, BYTE *, ULONG *);
+            LONG (WINAPI *Decrypt)(void *, const BYTE *, ULONG, BYTE *, ULONG *);
+            LONG (WINAPI *Finish)(void **);
+        } CRYPTO_SYSTEM_T_;
+        typedef struct {
+            ULONG CheckSumType, CheckSumSize, Attributes;
+            LONG (WINAPI *Initialize)(ULONG, void **);
+            LONG (WINAPI *Sum)(void *, ULONG, const BYTE *);
+            LONG (WINAPI *Finalize)(void *, BYTE *);
+            LONG (WINAPI *Finish)(void **);
+            void *InitializeEx;
+            LONG (WINAPI *InitializeEx2)(const BYTE *, ULONG, ULONG, ULONG, void **);
+        } CHECKSUM_FN_T_;
+
+        /* RC4-HMAC (23) on < 16 byte buffer */
+        CRYPTO_SYSTEM_T_ *rc4 = NULL;
+        if (pCSys && pCSys(23, (void **)&rc4) == 0 && rc4) {
+            BYTE key[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+            BYTE pt[7] = { 'h','e','l','l','o','!','?' }, ct[7] = {0}, dec[7] = {0};
+            void *ctx = NULL; ULONG outl = 0;
+            CHECK(rc4->Initialize(key, 16, 0, &ctx) == 0 && ctx, "RC4 Initialize");
+            CHECK(rc4->Encrypt(ctx, pt, 7, ct, &outl) == 0 && outl == 7 && memcmp(ct, pt, 7) != 0, "RC4 Encrypt 7 bytes");
+            CHECK(rc4->Decrypt(ctx, ct, 7, dec, &outl) == 0 && outl == 7 && memcmp(dec, pt, 7) == 0, "RC4 Decrypt round-trip");
+            rc4->Finish(&ctx);
+        }
+        /* AES-128-CTS (17) on 21-byte non-block-aligned buffer (no plaintext tail!) */
+        CRYPTO_SYSTEM_T_ *aes128 = (CRYPTO_SYSTEM_T_ *)csys;
+        if (aes128) {
+            BYTE key[16] = { 0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f };
+            BYTE pt[21] = "AES-CTS-21-byte-test!";
+            BYTE ct[21] = {0}, dec[21] = {0};
+            void *ctx = NULL; ULONG outl = 0;
+            CHECK(aes128->Initialize(key, 16, 0, &ctx) == 0 && ctx, "AES128 Initialize");
+            CHECK(aes128->Encrypt(ctx, pt, 21, ct, &outl) == 0 && outl == 21, "AES128-CTS Encrypt 21B");
+            CHECK(memcmp(ct, pt, 21) != 0 && memcmp(ct + 16, pt + 16, 5) != 0, "AES128-CTS tail encrypted (not plaintext)");
+            CHECK(aes128->Decrypt(ctx, ct, 21, dec, &outl) == 0 && outl == 21 && memcmp(dec, pt, 21) == 0, "AES128-CTS Decrypt round-trip");
+            CHECK(aes128->Encrypt(ctx, pt, 10, ct, &outl) != 0, "AES128-CTS < 16B rejected");
+            aes128->Finish(&ctx);
+        }
+        /* AES-256-CTS (18) on 37-byte buffer */
+        CRYPTO_SYSTEM_T_ *aes256 = NULL;
+        if (pCSys && pCSys(18, (void **)&aes256) == 0 && aes256) {
+            BYTE key[32]; for (int i = 0; i < 32; i++) key[i] = (BYTE)(0x40 + i);
+            BYTE pt[37]; for (int i = 0; i < 37; i++) pt[i] = (BYTE)(0x61 + (i % 26));
+            BYTE ct[37] = {0}, dec[37] = {0};
+            void *ctx = NULL; ULONG outl = 0;
+            CHECK(aes256->Initialize(key, 32, 0, &ctx) == 0 && ctx, "AES256 Initialize");
+            CHECK(aes256->Encrypt(ctx, pt, 37, ct, &outl) == 0 && outl == 37 && memcmp(ct + 32, pt + 32, 5) != 0, "AES256-CTS Encrypt 37B");
+            CHECK(aes256->Decrypt(ctx, ct, 37, dec, &outl) == 0 && outl == 37 && memcmp(dec, pt, 37) == 0, "AES256-CTS Decrypt 37B");
+            aes256->Finish(&ctx);
+        }
+        /* Streaming HMAC-SHA1-96 (15) */
+        CHECKSUM_FN_T_ *hmac1 = NULL;
+        if (pCSum && pCSum(15, (void **)&hmac1) == 0 && hmac1 && hmac1->InitializeEx2) {
+            const BYTE key[4] = { 'J','e','f','e' };
+            const BYTE msg[12] = "hello world!";
+            BYTE mac1[12] = {0}, mac2[12] = {0};
+            void *c1 = NULL, *c2 = NULL;
+            CHECK(hmac1->InitializeEx2(key, 4, 0, 0, &c1) == 0 && c1, "HMAC InitEx2 #1");
+            CHECK(hmac1->Sum(c1, 12, msg) == 0 && hmac1->Finalize(c1, mac1) == 0, "HMAC 1-chunk");
+            hmac1->Finish(&c1);
+            CHECK(hmac1->InitializeEx2(key, 4, 0, 0, &c2) == 0 && c2, "HMAC InitEx2 #2");
+            CHECK(hmac1->Sum(c2, 5, msg) == 0 && hmac1->Sum(c2, 7, msg + 5) == 0 && hmac1->Finalize(c2, mac2) == 0, "HMAC 2-chunk");
+            hmac1->Finish(&c2);
+            CHECK(memcmp(mac1, mac2, 12) == 0, "HMAC streaming matches single-shot");
+        }
     }
 
     /* inetcomm */
@@ -560,9 +758,15 @@ static void test_satellites(void)
         typedef HRESULT (WINAPI *vstm_t)(IStream **);
         typedef HRESULT (WINAPI *cmsg_t)(IUnknown *, void **);
         typedef HRESULT (WINAPI *fcs_t)(LPCSTR, HANDLE *);
+        typedef HRESULT (WINAPI *getobj_t)(void **);
+        typedef HRESULT (WINAPI *dgco_t)(const GUID *, const GUID *, void **);
         vstm_t pVStm = (vstm_t)GetProcAddress(hIc, "MimeOleCreateVirtualStream");
         cmsg_t pCMsg = (cmsg_t)GetProcAddress(hIc, "MimeOleCreateMessage");
         fcs_t  pFcs  = (fcs_t)GetProcAddress(hIc, "MimeOleFindCharset");
+        getobj_t pInternat = (getobj_t)GetProcAddress(hIc, "MimeOleGetInternat");
+        getobj_t pSchema   = (getobj_t)GetProcAddress(hIc, "MimeOleGetPropertySchema");
+        getobj_t pAlloc    = (getobj_t)GetProcAddress(hIc, "MimeOleGetAllocator");
+        dgco_t   pDgco     = (dgco_t)GetProcAddress(hIc, "DllGetClassObject");
         IStream *stm = NULL;
         CHECK(pVStm && pVStm(&stm) == S_OK && stm, "MimeOleCreateVirtualStream");
         if (stm) {
@@ -578,6 +782,23 @@ static void test_satellites(void)
         IUnknown *msg = NULL;
         CHECK(pCMsg && pCMsg(NULL, (void **)&msg) == S_OK && msg, "MimeOleCreateMessage");
         if (msg) msg->lpVtbl->Release(msg);
+        IUnknown *intl = NULL, *schema = NULL;
+        CHECK(pInternat && pInternat((void **)&intl) == S_OK && intl != NULL, "MimeOleGetInternat (#4)");
+        if (intl) intl->lpVtbl->Release(intl);
+        CHECK(pSchema && pSchema((void **)&schema) == S_OK && schema != NULL, "MimeOleGetPropertySchema (#4)");
+        if (schema) schema->lpVtbl->Release(schema);
+        IMalloc *ma = NULL;
+        if (pAlloc && pAlloc((void **)&ma) == S_OK && ma) {
+            void *p = ma->lpVtbl->Alloc(ma, 32);
+            CHECK(p != NULL, "MimeAllocator Alloc");
+            CHECK(ma->lpVtbl->Realloc(ma, p, 0) == NULL, "MimeAllocator Realloc(p, 0) frees & returns NULL (#16)");
+            ma->lpVtbl->Release(ma);
+        }
+        if (pDgco) {
+            GUID bogus = { 0x12345678, 0x1111, 0x2222, { 1,2,3,4,5,6,7,8 } };
+            void *cf = NULL;
+            CHECK(pDgco(&bogus, &IID_IClassFactory, &cf) == (HRESULT)0x80040111 && cf == NULL, "inetcomm DllGetClassObject rejects unknown CLSID (#14)");
+        }
         HANDLE hcs = NULL;
         CHECK(pFcs && pFcs("utf-8", &hcs) == S_OK && hcs != NULL, "MimeOleFindCharset(utf-8)");
     }
@@ -587,11 +808,43 @@ static void test_satellites(void)
     CHECK(hPs != NULL, "LoadLibrary(pstorec.dll)");
     if (hPs) {
         typedef HRESULT (WINAPI *psc_t)(void **, const GUID *, void *, DWORD);
+        typedef HRESULT (WINAPI *dgco_t)(const GUID *, const GUID *, void **);
         psc_t pCreate = (psc_t)GetProcAddress(hPs, "PStoreCreateInstance");
-        IUnknown *ps = NULL;
+        dgco_t pDgco = (dgco_t)GetProcAddress(hPs, "DllGetClassObject");
+        typedef struct IPStoreVtbl_ {
+            HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+            ULONG (WINAPI *AddRef)(void *);
+            ULONG (WINAPI *Release)(void *);
+            void *m[13]; /* GetInfo..EnumSubtypes */
+            HRESULT (WINAPI *DeleteItem)(void *, DWORD, const GUID *, const GUID *, LPCWSTR, void *, DWORD);
+            HRESULT (WINAPI *ReadItem)(void *, DWORD, const GUID *, const GUID *, LPCWSTR, DWORD *, BYTE **, void *, DWORD);
+            HRESULT (WINAPI *WriteItem)(void *, DWORD, const GUID *, const GUID *, LPCWSTR, DWORD, BYTE *, void *, DWORD, DWORD);
+        } IPStoreVtbl_;
+        typedef struct { IPStoreVtbl_ *lpVtbl; } IPStore_;
+        IPStore_ *ps = NULL;
         CHECK(pCreate && pCreate((void **)&ps, NULL, NULL, 0) == S_OK && ps, "PStoreCreateInstance");
-        if (ps) ps->lpVtbl->Release(ps);
+        if (ps) {
+            /* Full-GUID key test (#13): two GUIDs with identical Data1 must not collide */
+            GUID g1 = { 0xAABBCCDD, 0x1111, 0x2222, { 0,1,2,3,4,5,6,1 } };
+            GUID g2 = { 0xAABBCCDD, 0x1111, 0x2222, { 0,1,2,3,4,5,6,2 } };
+            BYTE v1[3] = { 'o','n','e' }, v2[3] = { 't','w','o' };
+            CHECK(ps->lpVtbl->WriteItem(ps, 0, &g1, &g1, L"k", 3, v1, NULL, 0, 0) == S_OK, "PStore WriteItem g1");
+            CHECK(ps->lpVtbl->WriteItem(ps, 0, &g2, &g1, L"k", 3, v2, NULL, 0, 0) == S_OK, "PStore WriteItem g2");
+            DWORD cb1 = 0, cb2 = 0; BYTE *b1 = NULL, *b2 = NULL;
+            CHECK(ps->lpVtbl->ReadItem(ps, 0, &g1, &g1, L"k", &cb1, &b1, NULL, 0) == S_OK && cb1 == 3 && memcmp(b1, v1, 3) == 0, "PStore ReadItem g1 no collision");
+            CHECK(ps->lpVtbl->ReadItem(ps, 0, &g2, &g1, L"k", &cb2, &b2, NULL, 0) == S_OK && cb2 == 3 && memcmp(b2, v2, 3) == 0, "PStore ReadItem g2 no collision");
+            if (b1) CoTaskMemFree(b1);
+            if (b2) CoTaskMemFree(b2);
+            ps->lpVtbl->DeleteItem(ps, 0, &g1, &g1, L"k", NULL, 0);
+            ps->lpVtbl->DeleteItem(ps, 0, &g2, &g1, L"k", NULL, 0);
+            ps->lpVtbl->Release(ps);
+        }
         CHECK(pCreate && pCreate(NULL, NULL, NULL, 0) != S_OK, "PStoreCreateInstance(NULL) rejected");
+        if (pDgco) {
+            GUID bogus = { 0x87654321, 0x3333, 0x4444, { 9,8,7,6,5,4,3,2 } };
+            void *cf = NULL;
+            CHECK(pDgco(&bogus, &IID_IClassFactory, &cf) == (HRESULT)0x80040111 && cf == NULL, "pstorec DllGetClassObject rejects unknown CLSID (#14)");
+        }
     }
 
     /* twaindsm & twain_32 */
@@ -604,10 +857,13 @@ static void test_satellites(void)
         dsm_t pDsm2 = (dsm_t)GetProcAddress(hT2, "DSM_Entry");
         CHECK(pDsm1 && pDsm2, "DSM_Entry exports");
         if (pDsm1 && pDsm2) {
+            BYTE origin[256];
+            memset(origin, 0, sizeof(origin));
             HWND parent = NULL;
-            CHECK(pDsm1(NULL, NULL, 1 /* DG_CONTROL */, 4 /* DAT_PARENT */, 0x0301 /* MSG_OPENDSM */, &parent) == 0, "DSM_Entry OPENDSM");
-            CHECK(pDsm2(NULL, NULL, 1, 3 /* DAT_IDENTITY */, 4 /* MSG_GETFIRST */, NULL) == 7 /* TWRC_ENDOFLIST */, "DSM_Entry GETFIRST");
-            CHECK(pDsm1(NULL, NULL, 1, 4, 0x0302 /* MSG_CLOSEDSM */, &parent) == 0, "DSM_Entry CLOSEDSM");
+            CHECK(pDsm1(NULL, NULL, 1, 4, 0x0301, &parent) == 1 /* TWRC_FAILURE */, "DSM_Entry NULL pOrigin rejected (#15)");
+            CHECK(pDsm1(origin, NULL, 1 /* DG_CONTROL */, 4 /* DAT_PARENT */, 0x0301 /* MSG_OPENDSM */, &parent) == 0, "DSM_Entry OPENDSM");
+            CHECK(pDsm2(origin, NULL, 1, 3 /* DAT_IDENTITY */, 4 /* MSG_GETFIRST */, NULL) == 7 /* TWRC_ENDOFLIST */, "DSM_Entry GETFIRST");
+            CHECK(pDsm1(origin, NULL, 1, 4, 0x0302 /* MSG_CLOSEDSM */, &parent) == 0, "DSM_Entry CLOSEDSM");
         }
     }
 
@@ -690,6 +946,9 @@ static void test_satellites(void)
             DWORD msz = 128;
             CHECK(pE && pE(mi, 0, mname, &msz) && mname[0] != 0, "PSetupEnumMonitor(0)");
             pD(mi);
+            pD(mi); /* double-destroy safety (#15) */
+            msz = 128;
+            CHECK(!pE(mi, 0, mname, &msz), "PSetupEnumMonitor after destroy rejected (#15)");
         }
     }
 
