@@ -731,6 +731,9 @@ static WINAPI BOOL tt_QueryActCtxSettingsW(DWORD flags, HANDLE h, LPCWSTR ns, LP
         "http://schemas.microsoft.com/SMI/2016/WindowsSettings", "http://schemas.microsoft.com/SMI/2017/WindowsSettings",
         "http://schemas.microsoft.com/SMI/2019/WindowsSettings", "http://schemas.microsoft.com/SMI/2020/WindowsSettings" };
     if (flags || !name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t slen = 0;
+    if (ns && (!tt_safe_wcsnlen(ns, 32768, &slen) || slen >= 32768)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!tt_safe_wcsnlen(name, 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     const char *nsu = known[0];
     if (ns) {
         tt::U8 n8(ns);
@@ -819,7 +822,7 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     ULONG size = 0;
     if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t slen = 0;
-    if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     if (ext || id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
     std::vector<WCHAR> wbuf(slen + 1);
@@ -861,7 +864,7 @@ static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULO
 {
     if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     size_t slen = 0;
-    if (!tt_safe_strnlen(str, 1, 32768, &slen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!tt_safe_strnlen(str, 1, 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     std::string s(str, slen);
     WCHAR *w = tt_acp2w(s.c_str(), -1);
     BOOL r = tt_FindActCtxSectionStringW(flags, ext, id, w, data);
@@ -1089,8 +1092,8 @@ static WINAPI NTSTATUS tt_RtlQueryActivationContextApplicationSettings(DWORD fla
     if (size > SIZE_MAX / sizeof(WCHAR)) return (NTSTATUS)0xC000000D;
     if (buf && size && !tt_probe_write_range(buf, size * sizeof(WCHAR), &pst)) return pst;
     size_t nlen = 0;
-    if (ns && !tt_safe_wcsnlen(ns, 32768, &nlen)) return (NTSTATUS)0xC0000005;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) return (NTSTATUS)0xC0000005;
+    if (ns && (!tt_safe_wcsnlen(ns, 32768, &nlen) || nlen >= 32768)) return (NTSTATUS)0xC0000005;
+    if (name && (!tt_safe_wcsnlen(name, 32768, &nlen) || nlen >= 32768)) return (NTSTATUS)0xC0000005;
     DWORD saved = tt_get_last_error();
     BOOL ok = tt_QueryActCtxSettingsW(flags, (HANDLE)h, ns, name, buf, size, retlen);
     DWORD err = tt_get_last_error();

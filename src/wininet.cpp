@@ -1773,7 +1773,8 @@ static WINAPI BOOL tt_InternetCombineUrlW(const WCHAR *base, const WCHAR *rel, W
 {
     size_t n1 = 0, n2 = 0;
     if (!base || !rel || !len || !tt_mem_writable(len, sizeof *len) ||
-        !tt_safe_wcsnlen(base, 32768, &n1) || !tt_safe_wcsnlen(rel, 32768, &n2)) {
+        !tt_safe_wcsnlen(base, 32768, &n1) || n1 >= 32768 ||
+        !tt_safe_wcsnlen(rel, 32768, &n2) || n2 >= 32768) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1797,7 +1798,8 @@ static WINAPI BOOL tt_InternetCombineUrlA(const char *base, const char *rel, cha
 {
     size_t n1 = 0, n2 = 0;
     if (!base || !rel || !len || !tt_mem_writable(len, sizeof *len) ||
-        !tt_safe_strnlen(base, 1, 32768, &n1) || !tt_safe_strnlen(rel, 1, 32768, &n2)) {
+        !tt_safe_strnlen(base, 1, 32768, &n1) || n1 >= 32768 ||
+        !tt_safe_strnlen(rel, 1, 32768, &n2) || n2 >= 32768) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

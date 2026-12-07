@@ -84,10 +84,14 @@ static bool is_local_server(const WCHAR *name)
 static tt_wstr read_str_arg(const void *p, bool wide)
 {
     if (!p) return tt_wstr();
-    NTSTATUS st = 0;
-    if (!tt_probe_read_range(p, wide ? 2 : 1, &st)) return tt_wstr();
-    if (wide) return tt_wstr((const WCHAR *)p);
-    return tt_ws_from_acp((const char *)p);
+    size_t n = 0;
+    if (wide) {
+        if (!tt_safe_wcsnlen((const WCHAR *)p, 32768, &n) || n >= 32768) return tt_wstr();
+        return tt_wstr((const WCHAR *)p, n);
+    }
+    if (!tt_safe_strnlen(p, 1, 32768, &n) || n >= 32768) return tt_wstr();
+    std::string a((const char *)p, n);
+    return tt_ws_from_acp(a.c_str());
 }
 
 /* Buffer packer matching winspool.cpp layout (structs at front, strings/DEVMODEs trailing) */
@@ -2520,7 +2524,7 @@ static WINAPI LPWSTR tt_AllocSplStr(LPCWSTR s)
 {
     if (!s) return nullptr;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(s, 65536, &len)) { tt_set_last_error(ERR_INVALID_PARAM_); return nullptr; }
+    if (!tt_safe_wcsnlen(s, 65536, &len) || len >= 65536) { tt_set_last_error(ERR_INVALID_PARAM_); return nullptr; }
     size_t bytes = 0;
     if (!tt::checked_mul<size_t>(len + 1, sizeof(WCHAR), &bytes)) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return nullptr; }
     WCHAR *r = (WCHAR *)tt_heap_alloc(bytes, false);
@@ -2648,12 +2652,13 @@ std::set<local_port_handle *> lmon_handles;
 WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
 {
     NTSTATUS st = 0;
-    if (!name || !tt_probe_read_range(name, 2, &st) || !*name ||
+    size_t nlen = 0;
+    if (!name || !tt_safe_wcsnlen(name, 32768, &nlen) || nlen == 0 || nlen >= 32768 ||
         !ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     local_port_handle *h = new local_port_handle();
-    h->name = name;
+    h->name.assign(name, nlen);
     { std::lock_guard<std::mutex> g(lmon_mu); lmon_handles.insert(h); }
     *ph = (HANDLE)h;
     return TRUE;
@@ -2938,8 +2943,9 @@ static WINAPI void *tt_InitializePrintMonitorUI(void)
 static WINAPI void tt_PrintUIEntryW(HWND hwnd, HINSTANCE hinst, LPCWSTR cmdline, DWORD nCmdShow)
 {
     (void)hinst; (void)nCmdShow;
-    if (!cmdline || !*cmdline) return;
-    tt_wstr cmd(cmdline);
+    size_t clen = 0;
+    if (!cmdline || !tt_safe_wcsnlen(cmdline, 32768, &clen) || clen == 0 || clen >= 32768) return;
+    tt_wstr cmd(cmdline, clen);
     /* Parse standard PrintUIEntryW flags: /y (set default), /n "name", /p (properties), /dl (delete local) */
     bool set_def = false, props = false, del_local = false;
     tt_wstr printer_name;
@@ -3151,7 +3157,7 @@ static WINAPI DWORD spl_DeletePrinterKeyW(HANDLE h, LPCWSTR key_name)
     tt_wstr sub;
     if (key_name) {
         size_t klen = 0;
-        if (!tt_safe_wcsnlen(key_name, 32768, &klen)) return ERR_INVALID_PARAM_;
+        if (!tt_safe_wcsnlen(key_name, 32768, &klen) || klen >= 32768) return ERR_INVALID_PARAM_;
         sub = lower_w(tt_wstr(key_name, klen));
         while (!sub.empty() && sub.back() == '\\') sub.pop_back();
     }
@@ -3256,7 +3262,7 @@ static WINAPI BOOL spl_ReallocSplStr(LPWSTR *ppstr, LPCWSTR str)
     }
     if (str) {
         size_t slen = 0;
-        if (!tt_safe_wcsnlen(str, 65536, &slen)) {
+        if (!tt_safe_wcsnlen(str, 65536, &slen) || slen >= 65536) {
             tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
         }
     }
@@ -3296,7 +3302,7 @@ static WINAPI LPBYTE spl_PackStrings(LPCWSTR *src, LPBYTE dst, const DWORD *offs
             *slot = nullptr;
         } else {
             size_t slen = 0;
-            if (!tt_safe_wcsnlen(s, 32768, &slen)) break;
+            if (!tt_safe_wcsnlen(s, 32768, &slen) || slen >= 32768) break;
             size_t bytes = (slen + 1) * sizeof(WCHAR);
             if ((uintptr_t)end < bytes) break;
             LPBYTE new_end = end - bytes;
@@ -3357,7 +3363,7 @@ static WINAPI DWORD spl_FormatPrinterForRegistryKey(LPCWSTR src, LPWSTR dst, DWO
 {
     NTSTATUS st = 0;
     size_t len = 0, dst_bytes = 0;
-    if (!src || !dst || !cch || !tt_safe_wcsnlen(src, 32768, &len) ||
+    if (!src || !dst || !cch || !tt_safe_wcsnlen(src, 32768, &len) || len >= 32768 ||
         !tt::checked_mul<size_t>(cch, sizeof(WCHAR), &dst_bytes) ||
         !tt_probe_write_range(dst, dst_bytes, &st))
         return ERR_INVALID_PARAM_;
@@ -3370,7 +3376,7 @@ static WINAPI DWORD spl_FormatRegistryKeyForPrinter(LPCWSTR src, LPWSTR dst, DWO
 {
     NTSTATUS st = 0;
     size_t len = 0, dst_bytes = 0;
-    if (!src || !dst || !cch || !tt_safe_wcsnlen(src, 32768, &len) ||
+    if (!src || !dst || !cch || !tt_safe_wcsnlen(src, 32768, &len) || len >= 32768 ||
         !tt::checked_mul<size_t>(cch, sizeof(WCHAR), &dst_bytes) ||
         !tt_probe_write_range(dst, dst_bytes, &st))
         return ERR_INVALID_PARAM_;
@@ -3856,7 +3862,7 @@ static WINAPI BOOL pui_ConstructPrinterFriendlyName(LPCWSTR prn_name, LPWSTR buf
 {
     NTSTATUS st = 0;
     size_t slen = 0;
-    if (!prn_name || !tt_safe_wcsnlen(prn_name, 32768, &slen) ||
+    if (!prn_name || !tt_safe_wcsnlen(prn_name, 32768, &slen) || slen >= 32768 ||
         !pcch || !tt_probe_write_range(pcch, sizeof(DWORD), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }

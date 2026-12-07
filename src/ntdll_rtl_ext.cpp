@@ -567,9 +567,10 @@ static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out
     out = base;
     if (path) {
         size_t len = 0;
-        if (!tt_safe_wcsnlen(path, 32768, &len)) return ST_ACCESS_VIOLATION;
+        if (!tt_safe_wcsnlen(path, 32768, &len) || len >= 32768) return ST_ACCESS_VIOLATION;
         out.append((const char16_t *)path, len);
     }
+    if (out.size() > 32767) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
 }
 
@@ -1039,7 +1040,7 @@ static WINAPI NTSTATUS tt_RtlCheckRegistryKey(ULONG rel, WCHAR *path)
 {
     if (rel & RTL_REG_HANDLE) return validate_reg_handle((HANDLE)path);
     size_t plen = 0;
-    if (path && !tt_safe_wcsnlen(path, 32768, &plen)) return ST_ACCESS_VIOLATION;
+    if (path && (!tt_safe_wcsnlen(path, 32768, &plen) || plen >= 32768)) return ST_ACCESS_VIOLATION;
     if (!(rel & 0xFFu) && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
     if ((rel & 0xFFu) <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
     HANDLE hk = nullptr;
@@ -1057,7 +1058,7 @@ static WINAPI NTSTATUS tt_RtlCreateRegistryKey(ULONG rel, WCHAR *path)
     if (rel & RTL_REG_HANDLE) return validate_reg_handle((HANDLE)path);
     ULONG base_rel = rel & ~RTL_REG_OPTIONAL;
     size_t plen = 0;
-    if (path && !tt_safe_wcsnlen(path, 32768, &plen)) return ST_ACCESS_VIOLATION;
+    if (path && (!tt_safe_wcsnlen(path, 32768, &plen) || plen >= 32768)) return ST_ACCESS_VIOLATION;
     if (!base_rel && plen == 0) return ST_OBJECT_PATH_SYNTAX_BAD;
     if (base_rel <= RTL_REG_USER && plen == 0) return ST_SUCCESS;
     HANDLE hk = nullptr;
@@ -1075,7 +1076,7 @@ static WINAPI NTSTATUS tt_RtlDeleteRegistryValue(ULONG rel, const WCHAR *path, c
     LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
     if (!delv) return ST_NOT_IMPLEMENTED;
     size_t vlen = 0;
-    if (value_name && !tt_safe_wcsnlen(value_name, 32768, &vlen)) return ST_ACCESS_VIOLATION;
+    if (value_name && (!tt_safe_wcsnlen(value_name, 32768, &vlen) || vlen >= 32768)) return ST_ACCESS_VIOLATION;
     UNICODE_STRING vs = {};
     vs.Length = vs.MaximumLength = (USHORT)(vlen * 2);
     vs.Buffer = (WCHAR *)value_name;
@@ -1095,7 +1096,7 @@ static WINAPI NTSTATUS tt_RtlWriteRegistryValue(ULONG rel, const WCHAR *path, co
     LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
     if (!setv) return ST_NOT_IMPLEMENTED;
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) return ST_ACCESS_VIOLATION;
+    if (name && (!tt_safe_wcsnlen(name, 32768, &nlen) || nlen >= 32768)) return ST_ACCESS_VIOLATION;
     UNICODE_STRING vs = {};
     vs.Length = vs.MaximumLength = (USHORT)(nlen * 2);
     vs.Buffer = (WCHAR *)name;
@@ -1161,20 +1162,25 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (!dlen) {
                 if (type == 1 || type == 2 || type == 6) {
                     size_t n = 0;
-                    if (!tt_safe_wcsnlen((const WCHAR *)data, 32768, &n)) return ST_ACCESS_VIOLATION;
+                    if (!tt_safe_wcsnlen((const WCHAR *)data, 32767, &n) || n >= 32767) return ST_ACCESS_VIOLATION;
                     dlen = (ULONG)((n + 1) * 2);
                 } else if (type == 7) {
                     const WCHAR *w = (const WCHAR *)data;
-                    ULONG total = 0;
+                    size_t total = 0;
+                    constexpr size_t MAX_MSZ_BYTES = 65534;
                     for (;;) {
+                        size_t rem_chars = (MAX_MSZ_BYTES - total) / sizeof(WCHAR);
+                        if (rem_chars == 0) return ST_INVALID_PARAMETER;
                         size_t n = 0;
-                        if (!tt_safe_wcsnlen(w, 32768, &n)) return ST_ACCESS_VIOLATION;
-                        total += (ULONG)((n + 1) * 2);
+                        if (!tt_safe_wcsnlen(w, rem_chars, &n) || n >= rem_chars) return ST_ACCESS_VIOLATION;
+                        total += (n + 1) * sizeof(WCHAR);
                         if (!n) break;
                         w += n + 1;
                     }
-                    dlen = total;
+                    dlen = (ULONG)total;
                 }
+            } else if (!tt_probe_read_range(data, dlen, &st)) {
+                return st;
             }
         }
 
@@ -1278,7 +1284,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 h = nullptr;
                 if (!q.Name || !okey) { ret = ST_INVALID_PARAMETER; break; }
                 size_t slen = 0;
-                if (!tt_safe_wcsnlen(q.Name, 32768, &slen)) { ret = ST_ACCESS_VIOLATION; break; }
+                if (!tt_safe_wcsnlen(q.Name, 32768, &slen) || slen >= 32768) { ret = ST_ACCESS_VIOLATION; break; }
                 UNICODE_STRING sub_us = make_ustr((USHORT)(slen * 2), (USHORT)(slen * 2), (WCHAR *)q.Name);
                 OA_ oa = {};
                 oa.Length = sizeof(OA_);
@@ -1330,7 +1336,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (count == 0 && (q.Flags & RTL_QREG_REQUIRED)) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
         } else {
             size_t nlen = 0;
-            if (!tt_safe_wcsnlen(q.Name, 32768, &nlen)) { ret = ST_ACCESS_VIOLATION; break; }
+            if (!tt_safe_wcsnlen(q.Name, 32768, &nlen) || nlen >= 32768) { ret = ST_ACCESS_VIOLATION; break; }
             UNICODE_STRING vn = make_ustr((USHORT)(nlen * 2), (USHORT)(nlen * 2), (WCHAR *)q.Name);
             ULONG need = 0;
             std::vector<BYTE> buf(256);
@@ -1731,14 +1737,14 @@ static WINAPI ULONG tt_RtlDosSearchPath_U(const WCHAR *paths, const WCHAR *searc
     NTSTATUS st = ST_SUCCESS;
     if (!search) return 0;
     size_t slen = 0;
-    if (!tt_safe_wcsnlen(search, 32768, &slen)) return 0;
+    if (!tt_safe_wcsnlen(search, 32768, &slen) || slen >= 32768) return 0;
     if (paths) {
         size_t plen = 0;
-        if (!tt_safe_wcsnlen(paths, 65536, &plen)) return 0;
+        if (!tt_safe_wcsnlen(paths, 65536, &plen) || plen >= 65536) return 0;
     }
     if (ext) {
         size_t elen = 0;
-        if (!tt_safe_wcsnlen(ext, 1024, &elen)) return 0;
+        if (!tt_safe_wcsnlen(ext, 1024, &elen) || elen >= 1024) return 0;
     }
     LOOKUP_API(spw, "kernel32", SearchPathW, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **));
     if (!spw) return 0;

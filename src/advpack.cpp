@@ -258,7 +258,7 @@ bool probe_wstr(const WCHAR *s, ustr &out, size_t max_chars = MAX_ADV_STR)
 {
     if (!s) { out.clear(); return true; }
     size_t n = 0;
-    if (!tt_safe_wcsnlen(s, max_chars, &n)) return false;
+    if (!tt_safe_wcsnlen(s, max_chars, &n) || n >= max_chars) return false;
     out.assign((const char16_t *)s, n);
     return true;
 }
@@ -267,7 +267,7 @@ bool probe_astr(const char *s, ustr &out, size_t max_chars = MAX_ADV_STR)
 {
     if (!s) { out.clear(); return true; }
     size_t n = 0;
-    if (!tt_safe_strnlen(s, 1, max_chars, &n)) return false;
+    if (!tt_safe_strnlen(s, 1, max_chars, &n) || n >= max_chars) return false;
     std::string a(s, n);
     out = ansi_to_u16(a.c_str());
     return true;
@@ -280,8 +280,8 @@ bool probe_wmultisz(const WCHAR *s, std::vector<ustr> &out)
     const WCHAR *p = s;
     size_t total = 0;
     while (total < MAX_LIST_CHARS) {
-        size_t len = 0;
-        if (!tt_safe_wcsnlen(p, MAX_LIST_CHARS - total, &len)) return false;
+        size_t len = 0, rem = MAX_LIST_CHARS - total;
+        if (!tt_safe_wcsnlen(p, rem, &len) || len >= rem) return false;
         if (len == 0) return true;
         out.emplace_back((const char16_t *)p, len);
         p += len + 1;
@@ -297,8 +297,8 @@ bool probe_amultisz(const char *s, std::vector<ustr> &out)
     const char *p = s;
     size_t total = 0;
     while (total < MAX_LIST_CHARS) {
-        size_t len = 0;
-        if (!tt_safe_strnlen(p, 1, MAX_LIST_CHARS - total, &len)) return false;
+        size_t len = 0, rem = MAX_LIST_CHARS - total;
+        if (!tt_safe_strnlen(p, 1, rem, &len) || len >= rem) return false;
         if (len == 0) return true;
         std::string a(p, len);
         out.push_back(ansi_to_u16(a.c_str()));

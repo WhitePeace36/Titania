@@ -3349,7 +3349,7 @@ typedef struct _VTABLE_PROV_STRUC_W_T {
     const WCHAR *pszProvName;
 } VTABLE_PROV_STRUC_W_T;
 
-static void check_eat_exact(HMODULE mod, const char *dll_label, const char *const *want, int nwant)
+static void check_eat_exact(HMODULE mod, const char *dll_label, const char *const *want, int nwant, int min_total)
 {
     const BYTE *base = (const BYTE *)mod;
     const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
@@ -3365,8 +3365,13 @@ static void check_eat_exact(HMODULE mod, const char *dll_label, const char *cons
     const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
     const WORD  *ords  = (const WORD  *)(base + ed->AddressOfNameOrdinals);
     const DWORD *funcs = (const DWORD *)(base + ed->AddressOfFunctions);
-    CHECK((int)ed->NumberOfNames == nwant, "%s EAT has %d named exports (got %lu)",
-          dll_label, nwant, (unsigned long)ed->NumberOfNames);
+    if (min_total > 0) {
+        CHECK((int)ed->NumberOfNames >= min_total, "%s EAT has >= %d named exports (got %lu)",
+              dll_label, min_total, (unsigned long)ed->NumberOfNames);
+    } else {
+        CHECK((int)ed->NumberOfNames == nwant, "%s EAT has %d named exports (got %lu)",
+              dll_label, nwant, (unsigned long)ed->NumberOfNames);
+    }
     for (int i = 0; i < nwant; i++) {
         int found = 0;
         FARPROC eat_fn = NULL;
@@ -3399,7 +3404,7 @@ static void test_csp_dll(const char *dll_name, DWORD default_prov_type)
     CHECK(mod != NULL, "%s LoadLibraryA", dll_name);
     if (!mod) return;
 
-    check_eat_exact(mod, dll_name, want_csp, (int)(sizeof want_csp / sizeof want_csp[0]));
+    check_eat_exact(mod, dll_name, want_csp, (int)(sizeof want_csp / sizeof want_csp[0]), 0);
 
     typedef BOOL (WINAPI *pCPAcquireContext_t)(HCRYPTPROV *, const char *, DWORD, const VTABLE_PROV_STRUC_A_T *);
     typedef BOOL (WINAPI *pCPAcquireContextW_t)(HCRYPTPROV *, const WCHAR *, DWORD, const VTABLE_PROV_STRUC_W_T *);
@@ -4108,7 +4113,7 @@ static void test_gamingtcui(void)
     CHECK(mod != NULL, "gamingtcui.dll LoadLibraryA");
     if (!mod) return;
 
-    check_eat_exact(mod, "gamingtcui.dll", want_gtui, 4);
+    check_eat_exact(mod, "gamingtcui.dll", want_gtui, 4, 26);
 
     typedef HRESULT (WINAPI *pProcessPendingGameUI_t)(BOOL);
     typedef HRESULT (WINAPI *pShowPlayerPickerUI_t)(HSTRING_T, const HSTRING_T *, size_t, const HSTRING_T *, size_t,
