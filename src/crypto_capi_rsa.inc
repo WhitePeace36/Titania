@@ -17,9 +17,17 @@ constexpr DWORD NTE_BAD_KEYSET__ = 0x80090016, NTE_EXISTS__ = 0x8009000F, NTE_KE
                 NTE_PROV_TYPE_NO_MATCH__ = 0x8009001B, NTE_NO_KEY__ = 0x8009000D, NTE_BAD_SIGNATURE__ = 0x80090006, NTE_BAD_KEYSET_PARAM__ = 0x8009001F,
                 NTE_PERM__ = 0x80090010, NTE_BAD_PUBLIC_KEY__ = 0x80090015, NTE_BAD_VER__ = 0x80090007;
 const struct { const char *name; DWORD type; } prov_names[] = {
-    { "Microsoft Base Cryptographic Provider v1.0", 1 }, { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
-    { "Microsoft Strong Cryptographic Provider", 1 }, { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 },
-    { "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24 }, { "Microsoft RSA SChannel Cryptographic Provider", 12 },
+    { "Microsoft Base Cryptographic Provider v1.0", 1 },
+    { "Microsoft Enhanced Cryptographic Provider v1.0", 1 },
+    { "Microsoft Strong Cryptographic Provider", 1 },
+    { "Microsoft RSA Signature Cryptographic Provider", 2 },
+    { "Microsoft Base DSS Cryptographic Provider", 3 },
+    { "Microsoft RSA SChannel Cryptographic Provider", 12 },
+    { "Microsoft Base DSS and Diffie-Hellman Cryptographic Provider", 13 },
+    { "Microsoft Enhanced DSS and Diffie-Hellman Cryptographic Provider", 13 },
+    { "Microsoft DH SChannel Cryptographic Provider", 18 },
+    { "Microsoft Enhanced RSA and AES Cryptographic Provider", 24 },
+    { "Microsoft Enhanced RSA and AES Cryptographic Provider (Prototype)", 24 },
 };
 std::string user_container()
 {
@@ -29,7 +37,19 @@ std::string user_container()
     if (f && f(name, &n)) return name;
     return "user";
 }
-std::string container_dir(const std::string &name, bool machine) { return cr::key_dir("capi", machine) + "/" + cr::hex_name(name); }
+bool is_long_container(const std::string &name) { return name.size() > 100; }
+std::string container_dir_leaf(const std::string &name)
+{
+    if (!is_long_container(name)) return cr::hex_name(name);
+    unsigned char d[32] = {}; unsigned dl = 0;
+    EVP_Digest(name.data(), name.size(), d, &dl, EVP_sha256(), NULL);
+    static const char hx[] = "0123456789abcdef";
+    std::string o = "h_";
+    o.reserve(66);
+    for (unsigned i = 0; i < 32; i++) { o += hx[d[i] >> 4]; o += hx[d[i] & 15]; }
+    return o;
+}
+std::string container_dir(const std::string &name, bool machine) { return cr::key_dir("capi", machine) + "/" + container_dir_leaf(name); }
 std::string key_file(capi_prov *p, DWORD spec) { return container_dir(p->container, p->machine) + "/" + (spec == AT_KEYEXCHANGE_ ? "1.key" : "2.key"); }
 bool dir_exists(const std::string &d) { struct stat st; return !stat(d.c_str(), &st) && S_ISDIR(st.st_mode); }
 void rm_tree(const std::string &d)
@@ -236,12 +256,18 @@ EVP_PKEY *capi_container_key(const std::string &container, DWORD spec, bool mach
 /* ---- providers ---- */
 static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *provname, DWORD type, DWORD flags)
 {
-    if (!out) return fail(ERROR_INVALID_PARAMETER);
-    *out = 0;
+    bool del = (flags & CRYPT_DELETEKEYSET_) != 0;
+    if (!del) {
+        if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
+        ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+    } else if (out) {
+        if (!tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
+        ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+    }
     if (flags & ~(CRYPT_VERIFYCONTEXT_ | CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_ | CRYPT_MACHINE_KEYSET_ | CRYPT_SILENT_ | CRYPT_DEFAULT_CONTAINER_OPTIONAL_)) return fail(NTE_BAD_FLAGS);
     DWORD vc = flags & CRYPT_VERIFYCONTEXT_;
     if (vc && vc != CRYPT_VERIFYCONTEXT_) return fail(NTE_BAD_FLAGS);
-    if ((flags & CRYPT_NEWKEYSET_) && (flags & CRYPT_DELETEKEYSET_)) return fail(NTE_BAD_FLAGS);
+    if ((flags & CRYPT_NEWKEYSET_) && del) return fail(NTE_BAD_FLAGS);
     if (!type) return fail(NTE_BAD_PROV_TYPE__);
     std::string name;
     if (provname && !provname->empty()) {
@@ -249,46 +275,96 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         for (auto &pn : prov_names) if (!strcasecmp(pn.name, provname->c_str())) {
             known = true; name = pn.name;
             if (pn.type != type && !(pn.type == 1 && (type == 1 || type == 24)) && !(pn.type == 24 && type == 1)) return fail(NTE_PROV_TYPE_NO_MATCH__);
+            break;
         }
         if (!known) return fail(NTE_KEYSET_NOT_DEF__);
     } else {
-        if (type != 1 && type != 24 && type != 12) return fail(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */);
-        name = type == 24 ? "Microsoft Enhanced RSA and AES Cryptographic Provider" : type == 12 ? "Microsoft RSA SChannel Cryptographic Provider" : "Microsoft Strong Cryptographic Provider";
+        for (auto &pt : prov_types) if (pt.type == type) { name = pt.def_prov; break; }
+        if (name.empty()) return fail(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */);
     }
     bool machine = flags & CRYPT_MACHINE_KEYSET_;
     if ((flags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_) {   /* the common case: no container, no file system */
         if (flags & (CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_)) return fail(NTE_BAD_FLAGS);
         capi_prov *p = new capi_prov();
         p->base = name == "Microsoft Base Cryptographic Provider v1.0"; p->name = name; p->type = type; p->machine = machine;
-        *out = (ULONG_PTR)capi_reg(p);
+        ULONG_PTR h = (ULONG_PTR)capi_reg(p);
+        memcpy(out, &h, sizeof h);
         return TRUE;
     }
-    std::string container = cont && !cont->empty() ? *cont : user_container();
+    bool want_default = !cont || cont->empty();
+    std::string container = want_default ? user_container() : *cont;
     std::string dir = container_dir(container, machine);
-    if (flags & CRYPT_DELETEKEYSET_) {
+    if (del) {
         if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
         rm_tree(dir);
         return TRUE;
     }
+    bool opt_no_container = false;
     if (flags & CRYPT_NEWKEYSET_) {
         if (dir_exists(dir)) return fail(NTE_EXISTS__);
         if (mkdir(dir.c_str(), 0700)) return fail(NTE_PERM__);
-    } else if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
+        if (is_long_container(container)) {
+            int nfd = open((dir + "/name").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (nfd >= 0) {
+                size_t off = 0;
+                while (off < container.size()) {
+                    ssize_t w = write(nfd, container.data() + off, container.size() - off);
+                    if (w <= 0) break;
+                    off += (size_t)w;
+                }
+                close(nfd);
+            }
+        }
+    } else if (!dir_exists(dir)) {
+        if ((flags & CRYPT_DEFAULT_CONTAINER_OPTIONAL_) && want_default) opt_no_container = true;
+        else return fail(NTE_BAD_KEYSET__);
+    }
     capi_prov *p = new capi_prov();
-    p->verify = false; p->machine = machine; p->container = container; p->name = name; p->type = type;
+    p->verify = opt_no_container; p->machine = machine; p->container = opt_no_container ? "" : container; p->name = name; p->type = type;
     p->base = name == "Microsoft Base Cryptographic Provider v1.0";
-    load_keys(p);
-    *out = (ULONG_PTR)capi_reg(p);
+    if (!opt_no_container) load_keys(p);
+    ULONG_PTR h = (ULONG_PTR)capi_reg(p);
+    memcpy(out, &h, sizeof h);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptAcquireContextW(ULONG_PTR *out, const WCHAR *cont, const WCHAR *prov, DWORD type, DWORD flags)
 {
-    std::string c = cr::w2u(cont), pn = cr::w2u(prov);
+    std::string c, pn;
+    if (cont) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(cont, 4096, &len) || len >= 4096) return fail(ERROR_INVALID_PARAMETER);
+        std::vector<WCHAR> tmp(len + 1, 0);
+        if (len) memcpy(tmp.data(), cont, len * sizeof(WCHAR));
+        c = cr::w2u(tmp.data());
+    }
+    if (prov) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(prov, 512, &len) || len >= 512) return fail(ERROR_INVALID_PARAMETER);
+        std::vector<WCHAR> tmp(len + 1, 0);
+        if (len) memcpy(tmp.data(), prov, len * sizeof(WCHAR));
+        pn = cr::w2u(tmp.data());
+    }
     return acquire(out, cont ? &c : nullptr, prov ? &pn : nullptr, type, flags);
 }
 static WINAPI BOOL tt_CryptAcquireContextA(ULONG_PTR *out, const char *cont, const char *prov, DWORD type, DWORD flags)
 {
-    std::string c = cont ? cont : "", pn = prov ? prov : "";
+    std::string c, pn;
+    if (cont) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(cont, 1, 4096, &len) || len >= 4096) return fail(ERROR_INVALID_PARAMETER);
+        if (len) {
+            std::vector<WCHAR> w = acp_to_w(cont, len);
+            c = cr::w2u(w.data());
+        }
+    }
+    if (prov) {
+        size_t len = 0;
+        if (!tt_safe_strnlen(prov, 1, 512, &len) || len >= 512) return fail(ERROR_INVALID_PARAMETER);
+        if (len) {
+            std::vector<WCHAR> w = acp_to_w(prov, len);
+            pn = cr::w2u(w.data());
+        }
+    }
     return acquire(out, cont ? &c : nullptr, prov ? &pn : nullptr, type, flags);
 }
 static WINAPI BOOL tt_CryptReleaseContext(ULONG_PTR h, DWORD flags)
@@ -328,7 +404,7 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
         return put(p->container.c_str(), (DWORD)p->container.size() + 1);
     }
     case 16: return put(&p->type, 4);                                                               /* PP_PROVTYPE */
-    case 39: { DWORD v = AT_KEYEXCHANGE_ | AT_SIGNATURE_; return put(&v, 4); }                       /* PP_KEYSPEC */
+    case 39: { DWORD v = (p->type == 2 || p->type == 3) ? AT_SIGNATURE_ : (AT_KEYEXCHANGE_ | AT_SIGNATURE_); return put(&v, 4); } /* PP_KEYSPEC */
     case 27: { DWORD v = p->machine ? CRYPT_MACHINE_KEYSET_ : 0; return put(&v, 4); }               /* PP_KEYSET_TYPE */
     case 1: case 22: {                                                                              /* PP_ENUMALGS, PP_ENUMALGS_EX */
         if (flags & 1 /* CRYPT_FIRST */) enum_alg_pos = 0;
@@ -350,7 +426,24 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
     case 2: {                                                                                       /* PP_ENUMCONTAINERS */
         if (flags & 1) enum_cont_pos = 0;
         std::vector<std::string> names;
-        if (DIR *d = opendir(cr::key_dir("capi", p->machine).c_str())) { while (dirent *e = readdir(d)) if (e->d_name[0] != '.') names.push_back(cr::unhex_name(e->d_name)); closedir(d); }
+        std::string base = cr::key_dir("capi", p->machine);
+        if (DIR *d = opendir(base.c_str())) {
+            while (dirent *e = readdir(d)) {
+                if (e->d_name[0] == '.') continue;
+                if (!strncmp(e->d_name, "h_", 2)) {
+                    int nfd = open((base + "/" + e->d_name + "/name").c_str(), O_RDONLY | O_CLOEXEC);
+                    if (nfd >= 0) {
+                        std::string nm; char buf[512]; ssize_t r;
+                        while ((r = read(nfd, buf, sizeof buf)) > 0) nm.append(buf, (size_t)r);
+                        close(nfd);
+                        if (!nm.empty()) names.push_back(std::move(nm));
+                    }
+                } else {
+                    names.push_back(cr::unhex_name(e->d_name));
+                }
+            }
+            closedir(d);
+        }
         std::sort(names.begin(), names.end());
         DWORD maxl = 1; for (auto &x : names) maxl = std::max(maxl, (DWORD)x.size() + 1);
         if (enum_cont_pos >= names.size()) return fail(ERROR_NO_MORE_ITEMS);

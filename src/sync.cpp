@@ -389,6 +389,10 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
         }
     }
     extern DWORD tt_spawn_pid(HANDLE h);
+    extern bool tt_spawn_ended(HANDLE h);
+    extern void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying);
+    extern __thread bool tt_hb_peer_dead;
+    tt_hb_peer_dead = false;
     auto pid_of = [](HANDLE p) -> pid_t { return p == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)tt_spawn_pid(p); };
     pid_t spid = pid_of(sp), tpid = pid_of(tp), me = getpid();
     if (!spid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -420,6 +424,15 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
      * any same-user process with PROCESS_DUP_HANDLE, as on Windows. */
     if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (tpid && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40)) return fail(ERROR_ACCESS_DENIED);
+    /* Windows ObDuplicateObject acquires rundown protection on SourceProcess before resolving SourceHandle:
+     * a terminated/exited source process fails with STATUS_PROCESS_IS_TERMINATING -> ERROR_ACCESS_DENIED
+     * (and never contacts a reused PID). */
+    if (sp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(sp)) {
+        tt_spawn_sync_exited(sp, false);
+        tt_hb_peer_dead = true;
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
 
     /* the object: ours, or pulled out of the source process */
     tt_object *o = NULL; DWORD granted = 0;
@@ -434,9 +447,20 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
             HANDLE self = tt_spawn_open_access((DWORD)me, want);
             if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             if (tpid == me) { if (inherit) tt_handle_set_flags(self, 1, 1); memcpy(dst, &self, sizeof self); return TRUE; }
+            if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
+                tt_handle_close(self);
+                tt_spawn_sync_exited(tp, false);
+                tt_hb_peer_dead = true;
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
             uint32_t v = tt_hbroker_put(tpid, self, want, inherit, &err);
             tt_handle_close(self);
-            if (!v) { tt_set_last_error(err); return FALSE; }
+            if (!v) {
+                if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
+                tt_set_last_error(err);
+                return FALSE;
+            }
             if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
             return TRUE;
         }
@@ -467,9 +491,20 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
                 memcpy(dst, &tok, sizeof tok);
                 return TRUE;
             }
+            if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
+                tt_handle_close(tok);
+                tt_spawn_sync_exited(tp, false);
+                tt_hb_peer_dead = true;
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
             uint32_t v = tt_hbroker_put(tpid, tok, tt_handle_access(tok), inherit, &err);
             tt_handle_close(tok);
-            if (!v) { tt_set_last_error(err); return FALSE; }
+            if (!v) {
+                if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
+                tt_set_last_error(err);
+                return FALSE;
+            }
             if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
             return TRUE;
         }
@@ -477,11 +512,19 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* (nothing to close) */
         granted = tt_handle_access(src);
     } else if (!tpid) {   /* only close it, over there */
-        if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) { tt_set_last_error(err); return FALSE; }
+        if (!tt_hbroker_close(spid, (uint32_t)(uintptr_t)src, &err)) {
+            if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);
+            tt_set_last_error(err);
+            return FALSE;
+        }
         return TRUE;
     } else {
         o = tt_hbroker_get(spid, (uint32_t)(uintptr_t)src, close_src, &granted, &err);
-        if (!o) { tt_set_last_error(err); return FALSE; }
+        if (!o) {
+            if (tt_hb_peer_dead) tt_spawn_sync_exited(sp, true);
+            tt_set_last_error(err);
+            return FALSE;
+        }
         close_src = false;   /* done over there */
     }
     DWORD want;
@@ -493,11 +536,20 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
         if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         memcpy(dst, &nh, sizeof nh);
     } else {   /* into another process: through a temporary handle of ours */
+        if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
+            tt_object_release(o);
+            tt_spawn_sync_exited(tp, false);
+            tt_hb_peer_dead = true;
+            return fail(ERROR_ACCESS_DENIED);
+        }
         HANDLE tmp = tt_handle_alloc_access(o, want);
         if (!tmp) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         uint32_t v = tt_hbroker_put(tpid, tmp, want, inherit, &err);
         tt_handle_close(tmp);
-        if (!v) return fail(err);
+        if (!v) {
+            if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
+            return fail(err);
+        }
         if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
     }
     if (close_src) tt_handle_close(src);

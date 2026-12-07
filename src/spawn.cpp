@@ -79,9 +79,40 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 /* ================================================================== child side */
 
 static void monitor_add(tt_object *o);
+static void process_finish(tt_object *o, bool from_monitor);
+static uint8_t probe_pid_wow64(pid_t pid)
+{
+    if (pid <= 0) return 0;
+    if (pid == getpid()) return TT_64 ? 1 : 2;
+    char path[64]; snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
+    unsigned char hdr[5] = {};
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, hdr, 5);
+    close(fd);
+    if (n != 5) return 0;
+    return hdr[4] == 1 /* ELFCLASS32 */ ? 2 : 1;
+}
+static uint8_t probe_pe_wow64(const std::string &path)
+{
+    if (path.empty()) return 0;
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    uint8_t dos[64] = {};
+    ssize_t n = read(fd, dos, sizeof dos);
+    if (n < 64 || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return 0; }
+    uint32_t pe_off = 0;
+    memcpy(&pe_off, dos + 60, 4);
+    uint8_t pe[6] = {};
+    n = pe_off <= 0x1000000u ? pread(fd, pe, sizeof pe, (off_t)pe_off) : -1;
+    close(fd);
+    if (n != 6 || pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return 0;
+    uint16_t mach = 0;
+    memcpy(&mach, pe + 4, 2);
+    return mach == 0x014Cu ? 2 : mach == 0x8664u ? 1 : 0;
+}
 /* handles crossing a process boundary (inheritance, DuplicateHandle through the broker): an
  * object as a record plus an fd (a key: its path), and back. Threads, ports and the like stay home. */
-static void monitor_add(tt_object *o);
 /* our own copy of an object's fd: CreateProcess moves it above the child's targets itself (fd_at_least) and the
  * broker passes it over a socket, so any free number does. (A fixed base of 1024 failed under a descriptor limit
  * of 1024, bug 269: every inherited handle was lost; otherwise it grew the fd table past 1024: an RCU stall.) */
@@ -136,12 +167,31 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         break;
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER: {
         tt_obj_lock(o.get());
+        errno = 0;
         bool ok = tt_shobj_promote(o.get());
+        int perr = errno;
         tt_obj_unlock(o.get());
         if (ok) src = o->sh->fd;
+        else if (perr == EMFILE || perr == ENFILE || perr == ENOMEM) { *fd_out = -2; return false; }
         break;
     }
-    case TT_OBJ_PROCESS: e->a = (uint64_t)o->u.process.pid; return true;
+    case TT_OBJ_PROCESS: {
+        if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0) {
+            struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
+            if (poll(&pf, 1, 0) != 0) process_finish(o.get(), false);
+        }
+        tt_obj_lock(o.get());
+        bool exited = o->u.process.exited;
+        DWORD status = o->u.process.status;
+        pid_t pid = o->u.process.pid;
+        pid_t ppid = o->u.process.ppid;
+        uint8_t wow64 = __atomic_load_n(&o->u.process.wow64, __ATOMIC_ACQUIRE);
+        tt_obj_unlock(o.get());
+        e->a = (uint64_t)(uint32_t)pid;
+        e->b = ((uint64_t)(uint32_t)status << 32) | (uint64_t)(uint32_t)ppid;
+        e->flags = (exited ? 1u : 0u) | (wow64 == 2 ? 2u : wow64 == 1 ? 4u : 0u);
+        return true;
+    }
     case TT_OBJ_KEY: {   /* no fd: the key's path (registry.cpp), the registry is the prefix's */
         extern bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view);
         int view;
@@ -149,6 +199,21 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         e->a = (uint64_t)view;
         return true;
     }
+    case TT_OBJ_CUSTOM:
+        if (o->u.custom.kind == 'K') {
+            extern int tt_token_export_fd(void *tok_ptr, uint32_t *size_out);
+            uint32_t sz = 0;
+            int tfd = tt_token_export_fd(o->u.custom.data, &sz);
+            if (tfd < 0) { if (tfd == -2) *fd_out = -2; return false; }
+            int dfd = export_dup(tfd);
+            close(tfd);
+            if (dfd < 0) { *fd_out = -2; return false; }
+            e->flags = (uint32_t)'K';
+            e->a = (uint64_t)sz;
+            *fd_out = dfd;
+            return true;
+        }
+        return false;
     default: return false;
     }
     if (src < 0) return false;
@@ -201,14 +266,65 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         break;
     }
     case TT_OBJ_PROCESS: {
-        if ((pid_t)e->a == getpid()) { o = tt_object_new(TT_OBJ_PROCESS); o->u.process.pid = getpid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_; break; }
-        int pfd = pidfd_open((pid_t)e->a);
-        if (pfd < 0) break;
+        pid_t pid = (pid_t)(uint32_t)e->a;
+        pid_t ppid = (pid_t)(uint32_t)e->b;
+        DWORD status = (DWORD)(e->b >> 32);
+        uint8_t wow64 = (e->flags & 2u) ? 2 : (e->flags & 4u) ? 1 : 0;
+        if (pid == getpid() && !(e->flags & 1u)) {
+            o = tt_object_new(TT_OBJ_PROCESS);
+            o->u.process.pid = getpid();
+            o->u.process.ppid = (pid_t)tt_parent_pid();
+            o->u.process.pidfd = pidfd_open(getpid());
+            o->u.process.status = STILL_ACTIVE_;
+            o->u.process.wow64 = TT_64 ? 1 : 2;
+            break;
+        }
+        if (e->flags & 1u) {
+            /* Already-exited process handle: preserve signaled state, exit code, ppid, and WOW64 bit */
+            o = tt_object_new(TT_OBJ_PROCESS);
+            o->u.process.pid = pid;
+            o->u.process.ppid = ppid;
+            o->u.process.pidfd = -1;
+            o->u.process.status = status;
+            o->u.process.exited = true;
+            o->u.process.wow64 = wow64;
+            break;
+        }
+        int pfd = pidfd_open(pid);
+        if (pfd < 0) {
+            if (errno == ESRCH) {
+                /* Process exited between export and import: preserve as signaled exited process handle */
+                o = tt_object_new(TT_OBJ_PROCESS);
+                o->u.process.pid = pid;
+                o->u.process.ppid = ppid;
+                o->u.process.pidfd = -1;
+                o->u.process.status = (status && status != STILL_ACTIVE_) ? status : 0;
+                o->u.process.exited = true;
+                o->u.process.wow64 = wow64;
+            }
+            break;
+        }
         o = tt_object_new(TT_OBJ_PROCESS);
-        o->u.process.pid = (pid_t)e->a; o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = parent_of((pid_t)e->a);
+        o->u.process.pid = pid; o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
+        o->u.process.ppid = ppid ? ppid : parent_of(pid);
+        if (!wow64) {
+            struct pollfd pf = { pfd, POLLIN, 0 };
+            if (poll(&pf, 1, 0) == 0) {
+                uint8_t w = probe_pid_wow64(pid);
+                if (w && poll(&pf, 1, 0) == 0) wow64 = w;
+            }
+        }
+        o->u.process.wow64 = wow64;
         monitor_add(o);
         break;
     }
+    case TT_OBJ_CUSTOM:
+        if (e->flags == (uint32_t)'K') {
+            extern tt_object *tt_token_import_fd(int fd, uint32_t size);
+            o = tt_token_import_fd(fd, (uint32_t)e->a);
+            fd = -1;
+        }
+        break;
     }
     if (!o && fd >= 0) close(fd);
     return o;
@@ -471,6 +587,45 @@ static void rthread_end_seen(tt_object *t)
     rthread_signal(t, code);
     tt_object_release(t);
 }
+/* Reap and publish a process object's exit once, coordinated between monitor_main and synchronous callers
+ * (tt_spawn_sync_exited / tt_object_export) via tt_obj_lock(o) so waitid runs once without losing si_status
+ * or racing monitor_main's epoll reference. */
+static void process_finish(tt_object *o, bool from_monitor)
+{
+    if (from_monitor) epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, o->u.process.pidfd, NULL);
+    tt_obj_lock(o);
+    if (o->u.process.exited) {
+        tt_obj_unlock(o);
+        if (from_monitor) tt_object_release(o);   /* the monitor's reference */
+        return;
+    }
+    siginfo_t si = {};
+    int wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED | WNOHANG);
+    if (wr == 0 && si.si_pid == 0) {
+        /* pidfd reported readable before reapable state settled */
+        if (!from_monitor) { tt_obj_unlock(o); return; }
+        tt_obj_unlock(o);
+        wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED);
+        tt_obj_lock(o);
+        if (o->u.process.exited) {
+            tt_obj_unlock(o);
+            tt_object_release(o);
+            return;
+        }
+    }
+    bool have = wr == 0 && si.si_pid != 0;
+    DWORD code = exit_code_of(o, &si, have);
+    o->u.process.status = code;
+    __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
+    tt_obj_wake_locked(o);
+    tt_object *mt = o->u.process.main_thread;   /* its primary thread ended with it */
+    o->u.process.main_thread = NULL;
+    tt_obj_unlock(o);
+    TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
+    if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
+    jobs_process_exited(o, code);
+    if (from_monitor) tt_object_release(o);   /* the monitor's reference */
+}
 static void *monitor_main(void *)
 {
     pthread_setname_np(pthread_self(), "tt-children");
@@ -481,21 +636,7 @@ static void *monitor_main(void *)
         for (int i = 0; i < n; i++) {
             tt_object *o = (tt_object *)ev[i].data.ptr;
             if (o->type == TT_OBJ_THREAD) { rthread_end_seen(o); continue; }
-            siginfo_t si = {};
-            bool have = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED) == 0;
-            epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, o->u.process.pidfd, NULL);
-            DWORD code = exit_code_of(o, &si, have);
-            TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
-            tt_obj_lock(o);
-            o->u.process.status = code;
-            o->u.process.exited = true;
-            tt_obj_wake_locked(o);
-            tt_object *mt = o->u.process.main_thread;   /* its primary thread ended with it */
-            o->u.process.main_thread = NULL;
-            tt_obj_unlock(o);
-            if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
-            jobs_process_exited(o, code);
-            tt_object_release(o);   /* the monitor's reference */
+            process_finish(o, true);
         }
     }
 }
@@ -991,6 +1132,17 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         else { DWORD c = o->u.process.status; tt_obj_unlock(o); rthread_signal(t, c); }
     }
     t->u.thread.tid = main_tid_wait(o);
+    if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0) {
+        struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
+        if (poll(&pf, 1, 0) == 0) {
+            uint8_t w = probe_pid_wow64(pid);
+            if (w && poll(&pf, 1, 0) == 0) __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
+        }
+    }
+    if (!__atomic_load_n(&o->u.process.wow64, __ATOMIC_ACQUIRE)) {
+        uint8_t w = probe_pe_wow64(opt.exe);
+        if (w) __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
+    }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);   /* the children list */
     {
         tt::ScopedLock l(children_lock);
@@ -1407,6 +1559,23 @@ bool tt_spawn_ended(HANDLE h)
     struct pollfd pf = { o->u.process.pidfd, POLLIN, 0 };
     return o->u.process.pidfd < 0 || poll(&pf, 1, 0) != 0;
 }
+/* Synchronize o->u.process.exited when the kernel has already marked pidfd readable (or, with wait_if_dying,
+ * wait briefly up to 50 ms after a dead-broker failure for _exit() to complete), so an immediate
+ * WaitForSingleObject(h, 0) deterministically sees WAIT_OBJECT_0 instead of racing monitor_main. */
+void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return;
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o) return;
+    if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return;
+    int pfd = o->u.process.pidfd;
+    if (pfd < 0) return;
+    struct pollfd pf = { pfd, POLLIN, 0 };
+    int pr = poll(&pf, 1, 0);
+    if (pr == 0 && wait_if_dying) pr = poll(&pf, 1, 50);
+    if (pr <= 0) return;
+    process_finish(o.get(), false);
+}
 DWORD tt_spawn_pid(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
@@ -1444,6 +1613,7 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access)
     if (pid == (DWORD)getpid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
         o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
+        o->u.process.wow64 = TT_64 ? 1 : 2;
         HANDLE h = tt_handle_alloc_access(o, access);
         if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
         return h;
@@ -1464,6 +1634,13 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access)
     }
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
     o->u.process.pid = (pid_t)pid; o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = parent_of((pid_t)pid);
+    {
+        struct pollfd pf = { fd, POLLIN, 0 };
+        if (poll(&pf, 1, 0) == 0) {
+            uint8_t w = probe_pid_wow64((pid_t)pid);
+            if (w && poll(&pf, 1, 0) == 0) o->u.process.wow64 = w;
+        }
+    }
     monitor_add(o);
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }

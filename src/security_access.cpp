@@ -1,5 +1,7 @@
 /* security_access.cpp: access checks, restricted tokens, LSA, the ntdll token calls, ETW, the exports (split from security.cpp) */
 #include "security_internal.h"
+#include <errno.h>
+#include <sys/mman.h>
 
 /* ------------------------------------------------------------------ access checks */
 
@@ -744,6 +746,62 @@ void tt_token_adopt(const uint8_t *blob, uint32_t size, bool impersonation)
     set_thread_token(tt_current(), t);
 }
 void tt_token_release(void *t) { token_unref((token *)t); }
+/* cross-process token handle export/import (spawn.cpp tt_object_export / tt_object_import):
+ * serializes the token blob into an anonymous memfd so both hbroker (DuplicateHandle) and
+ * CreateProcess handle inheritance carry the full token state cleanly across 32/64-bit processes */
+int tt_token_export_fd(void *tok_ptr, uint32_t *size_out)
+{
+    if (!tok_ptr || !size_out) return -1;
+    token *t = (token *)tok_ptr;
+    std::vector<uint8_t> buf;
+    uint32_t n = 0;
+    for (int tries = 0; tries < 8; tries++) {
+        n = token_blob(t, NULL, 0);
+        if (!n || n > 256u * 1024u) return -1;
+        buf.resize(n);
+        if (token_blob(t, buf.data(), n) == n) break;
+        if (tries == 7) return -1;
+    }
+    int fd = memfd_create("titania-tok", MFD_CLOEXEC);
+    if (fd < 0) return (errno == EMFILE || errno == ENFILE || errno == ENOMEM) ? -2 : -1;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, buf.data() + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            return (e == ENOMEM || e == ENOSPC) ? -2 : -1;
+        }
+        off += (size_t)w;
+    }
+    *size_out = n;
+    return fd;
+}
+tt_object *tt_token_import_fd(int fd, uint32_t size)
+{
+    if (fd < 0) return NULL;
+    if (size < sizeof(tok_blob) || size > 256u * 1024u) { close(fd); return NULL; }
+    std::vector<uint8_t> buf(size);
+    size_t off = 0;
+    while (off < size) {
+        ssize_t r = pread(fd, buf.data() + off, size - off, (off_t)off);
+        if (r < 0) { if (errno == EINTR) continue; close(fd); return NULL; }
+        if (r == 0) { close(fd); return NULL; }
+        off += (size_t)r;
+    }
+    close(fd);
+    tok_blob hdr;
+    memcpy(&hdr, buf.data(), sizeof hdr);
+    if (hdr.magic != TOK_BLOB_MAGIC || hdr.size != size) return NULL;
+    token *t = token_new(hdr.kind ? hdr.kind : KIND_PRIMARY);
+    if (!token_unblob(t, buf.data(), size)) { token_unref(t); return NULL; }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.kind = 'K';
+    o->u.custom.destroy = tt_token_release;
+    o->u.custom.data = t;
+    return o;
+}
 
 typedef BOOL (WINAPI *create_process_w_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
 static BOOL create_process_w(const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)

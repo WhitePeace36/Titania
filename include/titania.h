@@ -1008,8 +1008,8 @@ typedef struct tt_object {
         struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended, byid; uint16_t machine; int end_fd; uint32_t rsusp; void *rtoken; } thread;   /* rtoken: SetThreadToken on a child's primary thread (security.cpp); byid: any thread of another process by its id (machine: that process's) */
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; int hold, slot; bool held; void *rsec; } mapping;   /* held: a file-backed named section's name hold (hold, holder slot); rsec: a SEC_RESERVE section's commit state (kernel32_vm.cpp) */
-        struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up; struct tt_spawn_shared *shared; uint32_t job_id;
-                 uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; struct tt_wpm_cache *wpm; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; ctrl_*: our child's console process group, attached to our console;
+        struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up; uint8_t wow64; struct tt_spawn_shared *shared; uint32_t job_id;
+                 uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; struct tt_wpm_cache *wpm; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; wow64: 0 unknown, 1 64-bit, 2 32-bit; ctrl_*: our child's console process group, attached to our console;
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
         /* registry key (registry.cpp): its node and WOW64 view (32/64); cr: opened through HKEY_CLASSES_ROOT, node is
          * the HKCU\Software\Classes half and mnode the HKLM one; cr_user: opened on the user's half (else the HKLM one); the

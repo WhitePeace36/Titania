@@ -643,12 +643,13 @@ void *listener(void *arg)
         }
     }
 }
-int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL)
+int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL, bool *transport_err = NULL)
 {
     *reply_fd = -1;   /* callers close it on every path, also when no reply came */
+    if (transport_err) *transport_err = false;
     uint64_t start = tt_proc_start(pid);
     sockaddr_un a; socklen_t al = addr_of(pid, start, &a);
-    if (!al) return ERROR_INVALID_HANDLE;   /* gone, or no runtime directory */
+    if (!al) { if (transport_err) *transport_err = true; return ERROR_INVALID_HANDLE; }   /* gone, or no runtime directory */
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
     /* Windows are owned by processes that listen already: no socket there is no reaching them (a stale or
@@ -686,17 +687,18 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
         if ((e != ECONNREFUSED && e != ENOENT && e != EAGAIN) || (win && e == ENOENT) || (fast && !fast_retry) || !tt_proc_alive(pid, start)
             || ++tries > max_tries || (brief && left_ms() <= 10)) {
             close(s);
+            if (transport_err) *transport_err = true;
             return win && e != ENOENT && tt_proc_alive(pid, start) ? 1460 /* ERROR_TIMEOUT */ : ERROR_INVALID_HANDLE;
         }
         usleep(10000);
     }
     static const int send_delay = test_delay("TITANIA_TEST_HB_SEND_DELAY");   /* (test hook: the listener accepts first) */
     if (send_delay) usleep((useconds_t)send_delay * 1000);
-    if (brief) { long l = left_ms(); if (l <= 0) { close(s); return 1460; } set_timeouts(s, (int)l); }
+    if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } set_timeouts(s, (int)l); }
     if (fast) set_timeouts(s, (m.flags & 8) ? 1000 : 5000);
     bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd);
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
-    if (!ok) return win && (errno == EAGAIN || errno == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */;
+    if (!ok) { if (transport_err) *transport_err = true; return win && (errno == EAGAIN || errno == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
     return reply->status;
 }
 }
@@ -913,15 +915,22 @@ void tt_hbroker_stop(void)
     if (addr_of(me, tt_proc_start(me), &a)) unlink(a.sun_path);
 }
 
+/* set when tt_hbroker_put/get/close failed because the peer process is dead/exiting/unreachable (transport error,
+ * distinct from a live peer's reply such as ERROR_INVALID_HANDLE); also used by tt_NtDuplicateObject for
+ * STATUS_PROCESS_IS_TERMINATING (0xC000010A) */
+__thread bool tt_hb_peer_dead;
 /* one of our handles into another process; the new value there, or 0 with *err */
 uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err)
 {
+    tt_hb_peer_dead = false;
     hb_msg m = {}; int fd; std::string path;
     if (!tt_object_export(h, &m.e, &fd, &path)) { *err = fd == -2 ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_HANDLE; return 0; }
     m.op = HB_PUT; m.flags = inherit ? 1 : 0; m.access = access ? access : m.e.pad;
     snprintf(m.path, sizeof m.path, "%s", path.c_str());
-    hb_msg r; int rfd;
-    *err = (DWORD)call(pid, m, fd, &r, &rfd);
+    hb_msg r; int rfd; bool dead = false;
+    *err = (DWORD)call(pid, m, fd, &r, &rfd, NULL, &dead);
+    tt_hb_peer_dead = dead;
+    if (dead) *err = ERROR_ACCESS_DENIED;
     if (fd >= 0) close(fd);
     if (rfd >= 0) close(rfd);
     return *err ? 0 : r.handle;
@@ -929,9 +938,12 @@ uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *
 /* another process's handle as a new object here (with its granted access), or NULL with *err */
 tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err)
 {
+    tt_hb_peer_dead = false;
     hb_msg m = {}; m.op = HB_GET; m.handle = handle; m.flags = close_source ? 2 : 0;
-    hb_msg r; int fd;
-    *err = (DWORD)call(pid, m, -1, &r, &fd);
+    hb_msg r; int fd; bool dead = false;
+    *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &dead);
+    tt_hb_peer_dead = dead;
+    if (dead) *err = ERROR_ACCESS_DENIED;
     if (*err) { if (fd >= 0) close(fd); return NULL; }
     *access = r.e.pad;
     tt_object *o = tt_object_import(&r.e, fd, r.path[0] ? r.path : NULL);
@@ -940,9 +952,12 @@ tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *
 }
 bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
 {
+    tt_hb_peer_dead = false;
     hb_msg m = {}; m.op = HB_CLOSE; m.handle = handle;
-    hb_msg r; int fd;
-    *err = (DWORD)call(pid, m, -1, &r, &fd);
+    hb_msg r; int fd; bool dead = false;
+    *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &dead);
+    tt_hb_peer_dead = dead;
+    if (dead) *err = ERROR_ACCESS_DENIED;
     if (fd >= 0) close(fd);
     return !*err;
 }

@@ -324,17 +324,30 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
 int tt_process_is_32bit(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1 || !h) return TT_64 ? 0 : 1;
-    extern DWORD tt_spawn_pid(HANDLE h);
-    DWORD pid = tt_spawn_pid(h);
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o) return -1;
+    uint8_t w = __atomic_load_n(&o->u.process.wow64, __ATOMIC_ACQUIRE);
+    if (w) return w == 2 ? 1 : 0;
+    pid_t pid = o->u.process.pid;
     if (!pid) return -1;
-    if (pid == (DWORD)getpid()) return TT_64 ? 0 : 1;
-    char path[64]; snprintf(path, sizeof path, "/proc/%u/exe", (unsigned)pid);
+    if (pid == getpid()) {
+        w = TT_64 ? 1 : 2;
+        __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
+        return w == 2 ? 1 : 0;
+    }
+    /* Never open /proc/<pid>/exe for an exited process handle (avoids PID reuse). */
+    extern bool tt_spawn_ended(HANDLE h);
+    if (tt_spawn_ended(h)) return -1;
+    char path[64]; snprintf(path, sizeof path, "/proc/%d/exe", (int)pid);
     unsigned char hdr[5] = {};
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     ssize_t n = read(fd, hdr, 5);
     close(fd);
-    return n == 5 && hdr[4] == 1 /* ELFCLASS32 */ ? 1 : 0;
+    if (n != 5 || tt_spawn_ended(h)) return -1;
+    w = hdr[4] == 1 /* ELFCLASS32 */ ? 2 : 1;
+    __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
+    return w == 2 ? 1 : 0;
 }
 static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 {
@@ -400,12 +413,12 @@ void tt_exit_process(int code)
     { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
-    { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file */
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
+    { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file, last before _exit so peers never race a dead broker while we flush/save */
     exit_by_signal();
     _exit(code);
 }

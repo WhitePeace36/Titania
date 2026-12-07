@@ -93,6 +93,7 @@ volatile int tt_dbg_on;
 DWORD tt_main_thread_id(void);   /* process.cpp */
 HANDLE tt_spawn_open(DWORD pid);   /* spawn.cpp */
 DWORD tt_spawn_pid(HANDLE h);
+bool tt_spawn_ended(HANDLE h);
 int tt_process_is_32bit(HANDLE h);
 bool tt_pid_alive(pid_t pid);
 HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process.cpp: CreateThread without a TEB */
@@ -672,6 +673,7 @@ bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this)
     DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
     if (!pid) return false;
     if (pid == (DWORD)getpid()) { *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0; *only_this = no_inherit; return true; }
+    if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) return true;   /* exited: never query a reused PID */
     uint32_t out = 0;
     if (!tt_hbroker_debug((pid_t)pid, HD_QUERY, 0, -1, &out)) { *debugged = out & 1; *only_this = (out & 2) != 0; }
     return true;
@@ -1727,6 +1729,7 @@ static WINAPI BOOL tt_DebugBreakProcess(HANDLE h)
     DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
     if (!pid) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (pid == (DWORD)getpid()) { if (DWORD e = breakin()) { tt_set_last_error(e); return FALSE; } return TRUE; }
+    if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint32_t out;
     DWORD err = tt_hbroker_debug((pid_t)pid, HD_BREAK, 0, -1, &out);
     if (err) { tt_set_last_error(err); return FALSE; }

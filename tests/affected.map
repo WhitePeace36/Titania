@@ -209,7 +209,8 @@ src/winrt_net.cpp       ^(netprofm|export_parity|comrt)\b
 src/hnetcfg.cpp         ^(qwave|comrt|export_parity)\b
 src/fwpuclnt.cpp        ^(qwave|export_parity)\b
 src/websocket.cpp       ^(WinHTTP|export_parity|builtin)\b
-src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin)\b
+src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466)\b
+src/crypto_capi_rsa.inc ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466)\b
 src/gamingtcui.cpp      ^(wintrust_cryptnet|export_parity|builtin)\b
 src/cabinet.cpp         ^(dbghelp|msi|export_parity|builtin)\b
 src/rstrtmgr.cpp        ^(msi|export_parity|builtin)\b
@@ -338,3 +339,4 @@ src/kernel32_heap.cpp   ^(realgame_bdo_heap_464|heapexec|kernelext|ntdll|rtl|vm|
 src/process_env.cpp     ^(realgame_bdo_heap_464|process|rtl|ntdll|kernelext)\b
 tests/realgame_bdo_heap_464.c ^realgame_bdo_heap_464\b
 tests/deadlock_smoothness_465.c ^deadlock_smoothness_465\b
+tests/realgame_gw2_cef_466.c ^realgame_gw2_cef_466\b

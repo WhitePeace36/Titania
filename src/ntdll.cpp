@@ -2306,6 +2306,13 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     NTSTATUS pst = 0;
     if (dst && !tt_probe_write_range(dst, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
     FN(dh, "kernel32", DuplicateHandle, BOOL (WINAPI *DuplicateHandle_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD));
+    extern __thread bool tt_hb_peer_dead;
+    auto dup_err_to_nt = [](DWORD e, bool dead) -> NTSTATUS_ {
+        if (e == ERROR_ACCESS_DENIED) return dead ? (NTSTATUS_)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */ : ST_ACCESS_DENIED;
+        if (e == ERROR_NOT_ENOUGH_MEMORY) return (NTSTATUS_)0xC0000017u;     /* STATUS_NO_MEMORY */
+        if (e == ERROR_TOO_MANY_OPEN_FILES) return (NTSTATUS_)0xC000011Fu;   /* STATUS_TOO_MANY_OPENED_FILES */
+        return ST_INVALID_HANDLE;
+    };
     DWORD saved = tt_get_last_error();
     if (tt_is_pseudo_token(src)) {
         if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) return ST_ACCESS_DENIED;
@@ -2339,19 +2346,21 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
         HANDLE tmp = NULL;
         BOOL ok = dh((HANDLE)(LONG_PTR)-1, tok, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts | 1 /* DUPLICATE_CLOSE_SOURCE */);
         DWORD de = tt_get_last_error();
+        bool dead = tt_hb_peer_dead;
         tt_set_last_error(saved);
         if (ok) { if (dst) memcpy(dst, &tmp, sizeof tmp); return ST_SUCCESS; }
-        return de == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;
+        return dup_err_to_nt(de, dead);
     }
     HANDLE tmp = NULL;
     BOOL ok = dh(sp, src, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts);
     DWORD err = tt_get_last_error();
+    bool dead = tt_hb_peer_dead;
     tt_set_last_error(saved);
     if (ok) {
         if (dst) memcpy(dst, &tmp, sizeof tmp);
         return ST_SUCCESS;
     }
-    return err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;   /* S1: no PROCESS_DUP_HANDLE */
+    return dup_err_to_nt(err, dead);
 }
 extern bool tt_token_pseudo_ref(HANDLE h, void **tok_out, DWORD *err);   /* security.cpp */
 extern void tt_token_release(void *t);                                    /* security_access.cpp */
