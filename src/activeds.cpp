@@ -10,6 +10,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include <vector>
 
 namespace {
 
@@ -20,8 +21,42 @@ constexpr DWORD ADS_SECURE_AUTHENTICATION = 1;
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 typedef WCHAR *BSTR_;
-struct VARIANT_ { USHORT vt, r1, r2, r3; union { LONG lVal; ULONG ulVal; BSTR_ bstrVal; void *parray; void *byref; struct { void *a, *b; } rec; }; };
+struct VARIANT_ { USHORT vt, r1, r2, r3; union { LONG lVal; ULONG ulVal; SHORT iVal; USHORT uiVal; BYTE bVal; SHORT boolVal; double dblVal; int64_t llVal; uint64_t ullVal; BSTR_ bstrVal; void *parray; void *byref; struct { void *a, *b; } rec; }; };
 static_assert(sizeof(VARIANT_) == (TT_64 ? 24 : 16));
+
+/* ADSVALUE / ADSTYPE layout matching Windows iads.h on both x64 and i386 (24 bytes, union at offset 8) */
+constexpr DWORD ADSTYPE_INVALID_ = 0;
+constexpr DWORD ADSTYPE_DN_STRING_ = 1;
+constexpr DWORD ADSTYPE_CASE_EXACT_STRING_ = 2;
+constexpr DWORD ADSTYPE_CASE_IGNORE_STRING_ = 3;
+constexpr DWORD ADSTYPE_PRINTABLE_STRING_ = 4;
+constexpr DWORD ADSTYPE_NUMERIC_STRING_ = 5;
+constexpr DWORD ADSTYPE_BOOLEAN_ = 6;
+constexpr DWORD ADSTYPE_INTEGER_ = 7;
+constexpr DWORD ADSTYPE_OCTET_STRING_ = 8;
+constexpr DWORD ADSTYPE_UTC_TIME_ = 9;
+constexpr DWORD ADSTYPE_LARGE_INTEGER_ = 10;
+constexpr DWORD ADSTYPE_PROV_SPECIFIC_ = 11;
+constexpr DWORD ADSTYPE_OBJECT_CLASS_ = 12;
+constexpr DWORD ADSTYPE_NT_SECURITY_DESCRIPTOR_ = 25;
+
+struct SYSTEMTIME_ { WORD wYear, wMonth, wDayOfWeek, wDay, wHour, wMinute, wSecond, wMilliseconds; };
+struct ADS_OCTET_STRING_ { DWORD dwLength; BYTE *lpValue; };
+struct ADSVALUE_ {
+    DWORD dwType;
+    DWORD _pad;
+    union {
+        WCHAR *strVal;
+        DWORD Boolean;
+        LONG Integer;
+        ADS_OCTET_STRING_ OctetString;
+        SYSTEMTIME_ UTCTime;
+        int64_t LargeInteger;
+        BYTE raw[16];
+    };
+};
+static_assert(sizeof(ADSVALUE_) == 24);
+static_assert(__builtin_offsetof(ADSVALUE_, Integer) == 8);
 
 TT_GUID(IID_IEnumVARIANT, 0x00020404, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IADsOpenDSObject, 0xddf2891e, 0x0f9c, 0x11d0, 0x8a, 0xd4, 0x00, 0xc0, 0x4f, 0xd8, 0xd5, 0x03);
@@ -102,7 +137,7 @@ static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len
 /* "\xx" per byte (lowercase hex), the form of binary values in LDAP search filters; FreeADsMem frees it */
 static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *src, DWORD len, WCHAR **out)
 {
-    if (!out || (len && !src)) return E_ADS_BAD_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(*out)) || (len && (!src || !tt_mem_readable(src, len)))) return E_ADS_BAD_PARAMETER;
     if (len > 0x10000000) return E_OUTOFMEMORY;
     WCHAR *r = (WCHAR *)tt_AllocADsMem((len * 3 + 1) * sizeof(WCHAR));
     if (!r) return E_OUTOFMEMORY;
@@ -111,6 +146,300 @@ static WINAPI HRESULT tt_ADsEncodeBinaryData(const BYTE *src, DWORD len, WCHAR *
     r[len * 3] = 0;
     *out = r;
     return S_OK;
+}
+
+static int hex_nibble(WCHAR c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static WINAPI HRESULT tt_ADsDecodeBinaryData(const WCHAR *src, BYTE **out, ULONG *out_len)
+{
+    if (!out || !out_len || !tt_mem_writable(out, sizeof(*out)) || !tt_mem_writable(out_len, sizeof(*out_len)))
+        return E_ADS_BAD_PARAMETER;
+    *out = nullptr;
+    *out_len = 0;
+    if (!src || !tt_mem_readable(src, sizeof(WCHAR))) return E_ADS_BAD_PARAMETER;
+    std::vector<BYTE> decoded;
+    for (size_t i = 0; ; i++) {
+        if (!tt_mem_readable(src + i, sizeof(WCHAR))) return E_ADS_BAD_PARAMETER;
+        WCHAR c = src[i];
+        if (!c) break;
+        if (c == '\\') {
+            if (!tt_mem_readable(src + i + 1, 2 * sizeof(WCHAR))) return E_ADS_BAD_PARAMETER;
+            int hi = hex_nibble(src[i + 1]);
+            int lo = hex_nibble(src[i + 2]);
+            if (hi < 0 || lo < 0) return E_ADS_BAD_PARAMETER;
+            decoded.push_back((BYTE)((hi << 4) | lo));
+            i += 2;
+        } else {
+            if (c > 0xFF) return E_ADS_BAD_PARAMETER;
+            decoded.push_back((BYTE)c);
+        }
+    }
+    DWORD alloc_sz = (DWORD)(decoded.empty() ? 1 : decoded.size());
+    BYTE *buf = (BYTE *)tt_AllocADsMem(alloc_sz);
+    if (!buf) return E_OUTOFMEMORY;
+    if (!decoded.empty()) memcpy(buf, decoded.data(), decoded.size());
+    *out = buf;
+    *out_len = (ULONG)decoded.size();
+    return S_OK;
+}
+
+static bool ads_is_string_type(DWORD t)
+{
+    return t == ADSTYPE_DN_STRING_ || t == ADSTYPE_CASE_EXACT_STRING_ ||
+           t == ADSTYPE_CASE_IGNORE_STRING_ || t == ADSTYPE_PRINTABLE_STRING_ ||
+           t == ADSTYPE_NUMERIC_STRING_ || t == ADSTYPE_OBJECT_CLASS_;
+}
+
+static bool ads_is_octet_type(DWORD t)
+{
+    return t == ADSTYPE_OCTET_STRING_ || t == ADSTYPE_PROV_SPECIFIC_ ||
+           t == ADSTYPE_NT_SECURITY_DESCRIPTOR_;
+}
+
+static WINAPI void tt_AdsFreeAdsValues(ADSVALUE_ *vals, DWORD count)
+{
+    if (!vals || !count) return;
+    if ((uint64_t)count > (uint64_t)SIZE_MAX / sizeof(ADSVALUE_) || !tt_mem_writable(vals, (size_t)count * sizeof(ADSVALUE_)))
+        return;
+    for (DWORD i = 0; i < count; i++) {
+        if (ads_is_string_type(vals[i].dwType) && vals[i].strVal) {
+            tt_FreeADsStr(vals[i].strVal);
+            vals[i].strVal = nullptr;
+        } else if (ads_is_octet_type(vals[i].dwType) && vals[i].OctetString.lpValue) {
+            tt_FreeADsMem(vals[i].OctetString.lpValue);
+            vals[i].OctetString.lpValue = nullptr;
+            vals[i].OctetString.dwLength = 0;
+        }
+        vals[i].dwType = ADSTYPE_INVALID_;
+    }
+}
+
+static HRESULT single_ads_to_variant(const ADSVALUE_ &av, VARIANT_ &v)
+{
+    memset(&v, 0, sizeof v);
+    switch (av.dwType) {
+    case ADSTYPE_DN_STRING_:
+    case ADSTYPE_CASE_EXACT_STRING_:
+    case ADSTYPE_CASE_IGNORE_STRING_:
+    case ADSTYPE_PRINTABLE_STRING_:
+    case ADSTYPE_NUMERIC_STRING_:
+    case ADSTYPE_OBJECT_CLASS_: {
+        auto alloc = api<BSTR_ (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
+        if (!alloc) return E_FAIL;
+        v.vt = VT_BSTR;
+        v.bstrVal = av.strVal ? alloc(av.strVal) : alloc((const WCHAR *)u"");
+        return v.bstrVal ? S_OK : E_OUTOFMEMORY;
+    }
+    case ADSTYPE_BOOLEAN_:
+        v.vt = VT_BOOL;
+        v.boolVal = av.Boolean ? (SHORT)-1 : (SHORT)0;
+        return S_OK;
+    case ADSTYPE_INTEGER_:
+        v.vt = VT_I4;
+        v.lVal = av.Integer;
+        return S_OK;
+    case ADSTYPE_LARGE_INTEGER_:
+        v.vt = VT_I8;
+        v.llVal = av.LargeInteger;
+        return S_OK;
+    case ADSTYPE_UTC_TIME_: {
+        auto st2vt = api<INT (WINAPI *)(const SYSTEMTIME_ *, double *)>("oleaut32", "SystemTimeToVariantTime");
+        double dt = 0.0;
+        if (st2vt && st2vt(&av.UTCTime, &dt)) {
+            v.vt = VT_DATE;
+            v.dblVal = dt;
+            return S_OK;
+        }
+        v.vt = VT_DATE;
+        v.dblVal = 0.0;
+        return S_OK;
+    }
+    case ADSTYPE_OCTET_STRING_:
+    case ADSTYPE_PROV_SPECIFIC_:
+    case ADSTYPE_NT_SECURITY_DESCRIPTOR_: {
+        auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
+        auto access = api<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayAccessData");
+        auto unaccess = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayUnaccessData");
+        auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
+        if (!create || !access || !unaccess || !destroy) return E_FAIL;
+        DWORD n = av.OctetString.dwLength;
+        if (n && (!av.OctetString.lpValue || !tt_mem_readable(av.OctetString.lpValue, n))) return E_ADS_BAD_PARAMETER;
+        void *sa = create(VT_UI1, 0, n);
+        if (!sa) return E_OUTOFMEMORY;
+        if (n) {
+            void *data = nullptr;
+            HRESULT hr = access(sa, &data);
+            if (hr != S_OK) { destroy(sa); return hr; }
+            memcpy(data, av.OctetString.lpValue, n);
+            unaccess(sa);
+        }
+        v.vt = VT_ARRAY | VT_UI1;
+        v.parray = sa;
+        return S_OK;
+    }
+    default:
+        return E_ADS_BAD_PARAMETER;
+    }
+}
+
+static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVALUE_ **out_vals, DWORD *out_count)
+{
+    if (!out_vals || !out_count || !tt_mem_writable(out_vals, sizeof(*out_vals)) || !tt_mem_writable(out_count, sizeof(*out_count)))
+        return E_ADS_BAD_PARAMETER;
+    *out_vals = nullptr;
+    *out_count = 0;
+    if (!count) return S_OK;
+    if (!vars || (uint64_t)count > (uint64_t)SIZE_MAX / sizeof(VARIANT_) || !tt_mem_readable(vars, (size_t)count * sizeof(VARIANT_)))
+        return E_ADS_BAD_PARAMETER;
+    if ((uint64_t)count > 0x1000000u) return E_OUTOFMEMORY;
+
+    ADSVALUE_ *arr = (ADSVALUE_ *)tt_AllocADsMem(count * (DWORD)sizeof(ADSVALUE_));
+    if (!arr) return E_OUTOFMEMORY;
+
+    for (DWORD i = 0; i < count; i++) {
+        const VARIANT_ &v = vars[i];
+        switch (v.vt) {
+        case VT_BSTR:
+            arr[i].dwType = ADSTYPE_CASE_IGNORE_STRING_;
+            arr[i].strVal = tt_AllocADsStr(v.bstrVal ? v.bstrVal : (const WCHAR *)u"");
+            if (!arr[i].strVal) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_OUTOFMEMORY; }
+            break;
+        case VT_BOOL:
+            arr[i].dwType = ADSTYPE_BOOLEAN_;
+            arr[i].Boolean = v.boolVal ? 1u : 0u;
+            break;
+        case VT_I4:
+        case VT_UI4:
+            arr[i].dwType = ADSTYPE_INTEGER_;
+            arr[i].Integer = v.lVal;
+            break;
+        case VT_I2:
+            arr[i].dwType = ADSTYPE_INTEGER_;
+            arr[i].Integer = (LONG)v.iVal;
+            break;
+        case VT_UI1:
+            arr[i].dwType = ADSTYPE_INTEGER_;
+            arr[i].Integer = (LONG)v.bVal;
+            break;
+        case VT_I8:
+        case VT_UI8:
+            arr[i].dwType = ADSTYPE_LARGE_INTEGER_;
+            arr[i].LargeInteger = v.llVal;
+            break;
+        case VT_DATE: {
+            arr[i].dwType = ADSTYPE_UTC_TIME_;
+            auto vt2st = api<INT (WINAPI *)(double, SYSTEMTIME_ *)>("oleaut32", "VariantTimeToSystemTime");
+            if (vt2st) vt2st(v.dblVal, &arr[i].UTCTime);
+            break;
+        }
+        case (VT_ARRAY | VT_UI1): {
+            if (!v.parray) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER; }
+            auto lbound = api<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
+            auto ubound = api<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
+            auto access = api<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayAccessData");
+            auto unaccess = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayUnaccessData");
+            if (!lbound || !ubound || !access || !unaccess) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_FAIL; }
+            LONG lb = 0, ub = -1;
+            if (lbound(v.parray, 1, &lb) != S_OK || ubound(v.parray, 1, &ub) != S_OK || ub < lb - 1) {
+                tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
+            }
+            DWORD n = (DWORD)(ub - lb + 1);
+            BYTE *dst = n ? (BYTE *)tt_AllocADsMem(n) : nullptr;
+            if (n && !dst) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_OUTOFMEMORY; }
+            if (n) {
+                void *src = nullptr;
+                if (access(v.parray, &src) != S_OK) { tt_FreeADsMem(dst); tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_FAIL; }
+                memcpy(dst, src, n);
+                unaccess(v.parray);
+            }
+            arr[i].dwType = ADSTYPE_OCTET_STRING_;
+            arr[i].OctetString.dwLength = n;
+            arr[i].OctetString.lpValue = dst;
+            break;
+        }
+        default:
+            tt_AdsFreeAdsValues(arr, i);
+            tt_FreeADsMem(arr);
+            return E_ADS_BAD_PARAMETER;
+        }
+    }
+    *out_vals = arr;
+    *out_count = count;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_PropVariantToAdsType2(VARIANT_ *vars, DWORD count, ADSVALUE_ **out_vals, DWORD *out_count,
+    const WCHAR *server, void *creds, DWORD flags, void *reserved)
+{
+    (void)server; (void)creds; (void)flags; (void)reserved;
+    return tt_PropVariantToAdsType(vars, count, out_vals, out_count);
+}
+
+static WINAPI HRESULT tt_AdsTypeToPropVariant(ADSVALUE_ *vals, DWORD count, VARIANT_ *out_var)
+{
+    if (!out_var || !tt_mem_writable(out_var, sizeof(*out_var))) return E_ADS_BAD_PARAMETER;
+    if (!count) {
+        memset(out_var, 0, sizeof(*out_var));
+        out_var->vt = VT_EMPTY;
+        return S_OK;
+    }
+    if (!vals || (uint64_t)count > (uint64_t)SIZE_MAX / sizeof(ADSVALUE_) || !tt_mem_readable(vals, (size_t)count * sizeof(ADSVALUE_)))
+        return E_ADS_BAD_PARAMETER;
+    if (count == 1) return single_ads_to_variant(vals[0], *out_var);
+
+    auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
+    auto put = api<HRESULT (WINAPI *)(void *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
+    auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
+    auto vclear = api<HRESULT (WINAPI *)(VARIANT_ *)>("oleaut32", "VariantClear");
+    if (!create || !put || !destroy || !vclear) return E_FAIL;
+    void *sa = create(VT_VARIANT, 0, count);
+    if (!sa) return E_OUTOFMEMORY;
+    for (LONG i = 0; i < (LONG)count; i++) {
+        VARIANT_ v = {};
+        HRESULT hr = single_ads_to_variant(vals[i], v);
+        if (hr == S_OK) hr = put(sa, &i, &v);
+        vclear(&v);
+        if (hr != S_OK) { destroy(sa); return hr; }
+    }
+    memset(out_var, 0, sizeof(*out_var));
+    out_var->vt = VT_ARRAY | VT_VARIANT;
+    out_var->parray = sa;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AdsTypeToPropVariant2(ADSVALUE_ *vals, DWORD count, VARIANT_ *out_var,
+    const WCHAR *server, void *creds, DWORD flags, void *reserved)
+{
+    (void)server; (void)creds; (void)flags; (void)reserved;
+    return tt_AdsTypeToPropVariant(vals, count, out_var);
+}
+
+static WINAPI HRESULT tt_ConvertSecDescriptorToVariant(const WCHAR *server, void *creds, DWORD flags,
+    BYTE *sd, DWORD sd_len, VARIANT_ *out_var)
+{
+    (void)server; (void)creds; (void)flags;
+    if (!out_var || !tt_mem_writable(out_var, sizeof(*out_var))) return E_ADS_BAD_PARAMETER;
+    memset(out_var, 0, sizeof(*out_var));
+    if (!sd || !sd_len || !tt_mem_readable(sd, sd_len)) return E_ADS_BAD_PARAMETER;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_ConvertSecurityDescriptorToSecDes(const WCHAR *server, void *creds, DWORD flags,
+    void *secdes_obj, BYTE **out_sd, DWORD *out_len, DWORD info)
+{
+    (void)server; (void)creds; (void)flags; (void)info;
+    if (!out_sd || !out_len || !tt_mem_writable(out_sd, sizeof(*out_sd)) || !tt_mem_writable(out_len, sizeof(*out_len)))
+        return E_ADS_BAD_PARAMETER;
+    *out_sd = nullptr;
+    *out_len = 0;
+    if (!secdes_obj) return E_ADS_BAD_PARAMETER;
+    return E_NOTIMPL;
 }
 
 /* a VT_ARRAY | VT_VARIANT of `count` items made by `item` */
@@ -233,4 +562,6 @@ static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void *
 TT_EXPORTS("activeds", activeds,
     TT_X(ADsGetObject), TT_X(ADsBuildEnumerator), TT_X(ADsFreeEnumerator), TT_X(ADsEnumerateNext), TT_X(ADsBuildVarArrayStr),
     TT_X(ADsBuildVarArrayInt), TT_X(ADsOpenObject), TT_X(ADsSetLastError), TT_X(ADsGetLastError), TT_X(AllocADsMem), TT_X(FreeADsMem),
-    TT_X(ReallocADsMem), TT_X(AllocADsStr), TT_X(FreeADsStr), TT_X(ReallocADsStr), TT_X(ADsEncodeBinaryData))
+    TT_X(ReallocADsMem), TT_X(AllocADsStr), TT_X(FreeADsStr), TT_X(ReallocADsStr), TT_X(ADsEncodeBinaryData),
+    TT_X(ADsDecodeBinaryData), TT_X(AdsFreeAdsValues), TT_X(PropVariantToAdsType), TT_X(AdsTypeToPropVariant),
+    TT_X(AdsTypeToPropVariant2), TT_X(PropVariantToAdsType2), TT_X(ConvertSecDescriptorToVariant), TT_X(ConvertSecurityDescriptorToSecDes))

@@ -1061,9 +1061,729 @@ static WINAPI HRESULT tt_GetUserLanguages(WCHAR delim, void **langs)
     return wcs((const WCHAR *)joined.c_str(), (uint32_t)joined.size(), langs);
 }
 
+namespace {
+
+pthread_mutex_t g_bcp47_lock = PTHREAD_MUTEX_INITIALIZER;
+std::u16string g_bcp47_app_override;
+std::u16string g_bcp47_app_manifest;
+std::u16string g_bcp47_user_disp_override;
+std::u16string g_bcp47_starting_disp = u"en-US";
+std::u16string g_bcp47_prev_disp;
+std::u16string g_bcp47_input_override;
+std::u16string g_bcp47_user_langs_custom;
+bool g_bcp47_http_opt_out = false;
+bool g_bcp47_locale_opt_out = false;
+
+HRESULT bcp47_make_hstr(const std::u16string &s, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto wcs = api_web<HRESULT (WINAPI *)(const WCHAR *, uint32_t, void **)>("combase", "WindowsCreateString");
+    if (!wcs) return E_FAIL_;
+    return wcs((const WCHAR *)s.c_str(), (uint32_t)s.size(), out);
+}
+
+bool bcp47_read_hstr(void *h, std::u16string &out)
+{
+    out.clear();
+    if (!h) return true;
+    auto raw = api_web<const WCHAR *(WINAPI *)(void *, uint32_t *)>("combase", "WindowsGetStringRawBuffer");
+    if (!raw) return false;
+    uint32_t len = 0;
+    const WCHAR *p = raw(h, &len);
+    if (!p || !len) return true;
+    out.assign((const char16_t *)p, len);
+    return true;
+}
+
+std::vector<std::u16string> bcp47_split_subtags(const std::u16string &norm)
+{
+    std::vector<std::u16string> parts;
+    size_t pos = 0;
+    while (pos <= norm.size()) {
+        size_t sep = norm.find(u'-', pos);
+        size_t end = (sep == std::u16string::npos) ? norm.size() : sep;
+        if (end > pos) parts.push_back(norm.substr(pos, end - pos));
+        if (sep == std::u16string::npos) break;
+        pos = sep + 1;
+    }
+    return parts;
+}
+
+std::u16string bcp47_default_user_lang()
+{
+    {
+        pthread_mutex_lock(&g_bcp47_lock);
+        std::u16string c = g_bcp47_user_langs_custom;
+        pthread_mutex_unlock(&g_bcp47_lock);
+        if (!c.empty()) return c;
+    }
+    auto gudl = api_web<int (WINAPI *)(WCHAR *, int)>("kernel32", "GetUserDefaultLocaleName");
+    WCHAR loc[128] = {};
+    if (gudl && gudl(loc, 128) > 0 && loc[0]) {
+        std::u16string raw, norm;
+        if (read_guest_wstr_web(loc, raw) && normalize_and_validate_bcp47(raw, norm))
+            return norm;
+    }
+    return u"en-US";
+}
+
+bool bcp47_lcid_to_tag(DWORD lcid, std::u16string &out)
+{
+    auto l2n = api_web<int (WINAPI *)(DWORD, WCHAR *, int, DWORD)>("kernel32", "LCIDToLocaleName");
+    if (l2n) {
+        WCHAR buf[128] = {};
+        if (l2n(lcid, buf, 128, 0) > 0 && buf[0]) {
+            std::u16string raw, norm;
+            if (read_guest_wstr_web(buf, raw) && normalize_and_validate_bcp47(raw, norm)) {
+                out = std::move(norm);
+                return true;
+            }
+        }
+    }
+    if (lcid == 0x0409 || lcid == 0x0400 || lcid == 0x0800) { out = u"en-US"; return true; }
+    if (lcid == 0x0407) { out = u"de-DE"; return true; }
+    if (lcid == 0x040C) { out = u"fr-FR"; return true; }
+    if (lcid == 0x0411) { out = u"ja-JP"; return true; }
+    if (lcid == 0x0804) { out = u"zh-CN"; return true; }
+    if (lcid == 0x0412) { out = u"ko-KR"; return true; }
+    return false;
+}
+
+double bcp47_tag_distance(const std::u16string &n1, const std::u16string &n2)
+{
+    if (n1 == n2) return 0.0;
+    auto p1 = bcp47_split_subtags(n1);
+    auto p2 = bcp47_split_subtags(n2);
+    if (p1.empty() || p2.empty()) return 1.0;
+    if (p1[0] != p2[0]) return 1.0;
+    /* Same primary language */
+    if (p1.size() >= 2 && p2.size() >= 2 && p1[1] == p2[1]) return 0.1;
+    return 0.25;
+}
+
+std::u16string bcp47_extract_region(const std::u16string &norm)
+{
+    auto parts = bcp47_split_subtags(norm);
+    for (size_t i = 1; i < parts.size(); i++) {
+        if (parts[i].size() == 1) break; /* extension singleton */
+        if (parts[i].size() == 2 && is_ascii_alpha_bcp(parts[i][0]) && is_ascii_alpha_bcp(parts[i][1]))
+            return parts[i];
+        if (parts[i].size() == 3 && is_ascii_digit_bcp(parts[i][0]) && is_ascii_digit_bcp(parts[i][1]) && is_ascii_digit_bcp(parts[i][2]))
+            return parts[i];
+    }
+    return {};
+}
+
+std::u16string bcp47_extract_script(const std::u16string &norm)
+{
+    auto parts = bcp47_split_subtags(norm);
+    if (parts.size() >= 2 && parts[1].size() == 4) {
+        bool alpha = true;
+        for (char16_t c : parts[1]) if (!is_ascii_alpha_bcp(c)) alpha = false;
+        if (alpha) return parts[1];
+    }
+    return {};
+}
+
+} // anonymous namespace
+
+static WINAPI HRESULT tt_Bcp47IsWellFormed(void *tag, BOOL *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = FALSE;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || raw.empty()) return S_OK;
+    *out = normalize_and_validate_bcp47(raw, norm) ? TRUE : FALSE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_Bcp47Normalize(void *tag, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    return bcp47_make_hstr(norm, out);
+}
+
+static WINAPI HRESULT tt_Bcp47FromLcid(DWORD lcid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string tag;
+    if (!bcp47_lcid_to_tag(lcid, tag)) return E_INVALIDARG_;
+    return bcp47_make_hstr(tag, out);
+}
+
+static WINAPI HRESULT tt_Bcp47FromHkl(void *hkl, void **out)
+{
+    DWORD lcid = (DWORD)((uintptr_t)hkl & 0xFFFFu);
+    if (!lcid) lcid = 0x0409;
+    return tt_Bcp47FromLcid(lcid, out);
+}
+
+static WINAPI HRESULT tt_Bcp47BufferFromLcid(DWORD lcid, WCHAR *buf, DWORD *cch)
+{
+    if (!cch || !tt_mem_writable(cch, sizeof(*cch))) return E_POINTER;
+    std::u16string tag;
+    if (!bcp47_lcid_to_tag(lcid, tag)) return E_INVALIDARG_;
+    DWORD need = (DWORD)(tag.size() + 1);
+    if (!buf || *cch < need) {
+        *cch = need;
+        return E_NOT_SUFFICIENT_BUF_;
+    }
+    if (!tt_mem_writable(buf, (size_t)need * sizeof(WCHAR))) return E_POINTER;
+    memcpy(buf, tag.data(), tag.size() * sizeof(WCHAR));
+    buf[tag.size()] = 0;
+    *cch = need;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_LcidFromBcp47(void *tag, DWORD *lcid)
+{
+    if (!lcid || !tt_mem_writable(lcid, sizeof(*lcid))) return E_POINTER;
+    *lcid = 0;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    auto n2l = api_web<DWORD (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "LocaleNameToLCID");
+    if (n2l) {
+        DWORD v = n2l((const WCHAR *)norm.c_str(), 0);
+        if (v) { *lcid = v; return S_OK; }
+    }
+    if (norm == u"en-US" || norm == u"en") { *lcid = 0x0409; return S_OK; }
+    if (norm == u"de-DE" || norm == u"de") { *lcid = 0x0407; return S_OK; }
+    if (norm == u"fr-FR" || norm == u"fr") { *lcid = 0x040C; return S_OK; }
+    if (norm == u"ja-JP" || norm == u"ja") { *lcid = 0x0411; return S_OK; }
+    *lcid = 0x1000; /* LOCALE_CUSTOM_UNSPECIFIED */
+    return S_OK;
+}
+
+static WINAPI BOOL tt_IsTransientLcid(DWORD lcid)
+{
+    return (lcid == 0x1000u || lcid == 0x0C00u || (lcid >= 0x2000u && lcid <= 0x4C00u && (lcid & 0x03FFu) == 0)) ? TRUE : FALSE;
+}
+
+static WINAPI HRESULT tt_Bcp47GetAbbreviation(void *tag, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    auto parts = bcp47_split_subtags(norm);
+    std::u16string abbr = parts.empty() ? u"EN" : parts[0];
+    for (char16_t &c : abbr) if (c >= 'a' && c <= 'z') c = (char16_t)(c - 'a' + 'A');
+    return bcp47_make_hstr(abbr, out);
+}
+
+static WINAPI HRESULT tt_Bcp47GetIsoLanguageCode(void *tag, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    auto parts = bcp47_split_subtags(norm);
+    return bcp47_make_hstr(parts.empty() ? std::u16string() : parts[0], out);
+}
+
+static WINAPI HRESULT tt_Bcp47GetIsoScriptCode(void *tag, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    std::u16string sc = bcp47_extract_script(norm);
+    if (sc.empty()) sc = u"Latn";
+    return bcp47_make_hstr(sc, out);
+}
+
+static WINAPI HRESULT tt_Bcp47GetUnIsoRegionCode(void *tag, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    return bcp47_make_hstr(bcp47_extract_region(norm), out);
+}
+
+static WINAPI HRESULT tt_GetUnIsoRegionCode(void *tag, void **out)
+{
+    return tt_Bcp47GetUnIsoRegionCode(tag, out);
+}
+
+static WINAPI HRESULT tt_Bcp47GetNeutralForm(void *tag, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    auto parts = bcp47_split_subtags(norm);
+    std::u16string neutral = parts[0];
+    std::u16string sc = bcp47_extract_script(norm);
+    if (!sc.empty()) { neutral.push_back(u'-'); neutral.append(sc); }
+    return bcp47_make_hstr(neutral, out);
+}
+
+static WINAPI HRESULT tt_Bcp47GetMuiForm(void *tag, void **out) { return tt_Bcp47Normalize(tag, out); }
+static WINAPI HRESULT tt_Bcp47GetNlsForm(void *tag, void **out) { return tt_Bcp47Normalize(tag, out); }
+static WINAPI HRESULT tt_Bcp47GetLanguageName(void *tag, void **out) { return tt_Bcp47Normalize(tag, out); }
+
+static WINAPI HRESULT tt_Bcp47GetDirectionality(void *tag, DWORD *dir)
+{
+    if (!dir || !tt_mem_writable(dir, sizeof(*dir))) return E_POINTER;
+    *dir = 0; /* LTR */
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    auto parts = bcp47_split_subtags(norm);
+    if (!parts.empty()) {
+        const auto &l = parts[0];
+        if (l == u"ar" || l == u"he" || l == u"fa" || l == u"ur" || l == u"yi" || l == u"ps" || l == u"sd" || l == u"ug" || l == u"dv" || l == u"syr")
+            *dir = 1; /* RTL */
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_Bcp47GetDistance(void *tag1, void *tag2, double *distance)
+{
+    if (!distance || !tt_mem_writable(distance, sizeof(*distance))) return E_POINTER;
+    *distance = 1.0;
+    std::u16string r1, r2, n1, n2;
+    if (!tag1 || !tag2 || !bcp47_read_hstr(tag1, r1) || !bcp47_read_hstr(tag2, r2) ||
+        !normalize_and_validate_bcp47(r1, n1) || !normalize_and_validate_bcp47(r2, n2))
+        return E_INVALIDARG_;
+    *distance = bcp47_tag_distance(n1, n2);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_Bcp47FindClosestLanguage(void *target, void *candidates, WCHAR delim, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string rt, nt, rc;
+    if (!target || !candidates || !bcp47_read_hstr(target, rt) || !bcp47_read_hstr(candidates, rc) ||
+        !normalize_and_validate_bcp47(rt, nt))
+        return E_INVALIDARG_;
+    char16_t sep = delim ? (char16_t)delim : u';';
+    std::u16string best;
+    double best_d = 2.0;
+    size_t pos = 0;
+    while (pos <= rc.size()) {
+        size_t s = rc.find(sep, pos);
+        size_t end = (s == std::u16string::npos) ? rc.size() : s;
+        std::u16string item = rc.substr(pos, end - pos);
+        std::u16string ni;
+        if (normalize_and_validate_bcp47(item, ni)) {
+            double d = bcp47_tag_distance(nt, ni);
+            if (d < best_d) { best_d = d; best = ni; }
+        }
+        if (s == std::u16string::npos) break;
+        pos = s + 1;
+    }
+    if (best.empty()) return E_INVALIDARG_;
+    return bcp47_make_hstr(best, out);
+}
+
+static WINAPI HRESULT tt_Bcp47GetExtensionSingletons(void *tag, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    auto parts = bcp47_split_subtags(norm);
+    std::u16string singletons;
+    for (size_t i = 1; i < parts.size(); i++) {
+        if (parts[i].size() == 1) singletons.push_back(parts[i][0]);
+    }
+    return bcp47_make_hstr(singletons, out);
+}
+
+static WINAPI HRESULT tt_Bcp47GetExtensionSubstring(void *tag, WCHAR singleton, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    char16_t key = (char16_t)singleton;
+    if (key >= 'A' && key <= 'Z') key = (char16_t)(key - 'A' + 'a');
+    auto parts = bcp47_split_subtags(norm);
+    std::u16string res;
+    bool in_ext = false;
+    for (size_t i = 1; i < parts.size(); i++) {
+        if (parts[i].size() == 1) {
+            if (in_ext) break;
+            if (parts[i][0] == key) in_ext = true;
+            continue;
+        }
+        if (in_ext) {
+            if (!res.empty()) res.push_back(u'-');
+            res.append(parts[i]);
+        }
+    }
+    return bcp47_make_hstr(res, out);
+}
+
+static WINAPI HRESULT tt_Bcp47FromCompactTagInternal(DWORD compact, void **out)
+{
+    return tt_Bcp47FromLcid(compact ? compact : 0x0409u, out);
+}
+
+static WINAPI HRESULT tt_CompactTagFromBcp47Internal(void *tag, DWORD *compact)
+{
+    return tt_LcidFromBcp47(tag, compact);
+}
+
+static WINAPI HRESULT tt_Bcp47GetSubtagMapInternal(void *tag, void **out)
+{
+    return tt_Bcp47Normalize(tag, out);
+}
+
+/* Override & profile state APIs */
+static WINAPI HRESULT tt_ClearApplicationLanguageOverride(void)
+{
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_app_override.clear(); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetApplicationLanguageOverride(void **out)
+{
+    pthread_mutex_lock(&g_bcp47_lock); std::u16string s = g_bcp47_app_override; pthread_mutex_unlock(&g_bcp47_lock);
+    return bcp47_make_hstr(s, out);
+}
+static WINAPI HRESULT tt_SetApplicationLanguageOverride(void *tag)
+{
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw)) return E_INVALIDARG_;
+    if (raw.empty()) return tt_ClearApplicationLanguageOverride();
+    if (!normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_app_override = std::move(norm); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ClearApplicationManifestLanguages(void)
+{
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_app_manifest.clear(); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetApplicationManifestLanguages(WCHAR delim, void **out)
+{
+    (void)delim;
+    pthread_mutex_lock(&g_bcp47_lock); std::u16string s = g_bcp47_app_manifest; pthread_mutex_unlock(&g_bcp47_lock);
+    if (s.empty()) s = u"en-US";
+    return bcp47_make_hstr(s, out);
+}
+static WINAPI HRESULT tt_SetApplicationManifestLanguages(void *langs)
+{
+    std::u16string raw;
+    if (!langs || !bcp47_read_hstr(langs, raw)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_app_manifest = std::move(raw); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetApplicationLanguages(WCHAR delim, void **out)
+{
+    pthread_mutex_lock(&g_bcp47_lock);
+    std::u16string s = !g_bcp47_app_override.empty() ? g_bcp47_app_override : g_bcp47_app_manifest;
+    pthread_mutex_unlock(&g_bcp47_lock);
+    if (!s.empty()) return bcp47_make_hstr(s, out);
+    return tt_GetUserLanguages(delim, out);
+}
+
+static WINAPI HRESULT tt_ClearHttpAcceptLanguageOptOut(void)
+{
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_http_opt_out = false; pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetHttpAcceptLanguageOptOut(BOOL *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    pthread_mutex_lock(&g_bcp47_lock); *out = g_bcp47_http_opt_out ? TRUE : FALSE; pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_SetHttpAcceptLanguageOptOut(BOOL val)
+{
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_http_opt_out = (val != 0); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ClearUserDisplayLanguageOverride(void)
+{
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_user_disp_override.clear(); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetUserDisplayLanguageOverride(void **out)
+{
+    pthread_mutex_lock(&g_bcp47_lock); std::u16string s = g_bcp47_user_disp_override; pthread_mutex_unlock(&g_bcp47_lock);
+    return bcp47_make_hstr(s, out);
+}
+static WINAPI HRESULT tt_SetUserDisplayLanguageOverride(void *tag)
+{
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw)) return E_INVALIDARG_;
+    if (raw.empty()) return tt_ClearUserDisplayLanguageOverride();
+    if (!normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_user_disp_override = std::move(norm); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ClearUserLocaleFromLanguageProfileOptOut(void)
+{
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_locale_opt_out = false; pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetUserLocaleFromLanguageProfileOptOut(BOOL *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    pthread_mutex_lock(&g_bcp47_lock); *out = g_bcp47_locale_opt_out ? TRUE : FALSE; pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_SetUserLocaleFromLanguageProfileOptOut(BOOL val)
+{
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_locale_opt_out = (val != 0); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetStartingUserDisplayLanguage(void **out)
+{
+    pthread_mutex_lock(&g_bcp47_lock); std::u16string s = g_bcp47_starting_disp; pthread_mutex_unlock(&g_bcp47_lock);
+    return bcp47_make_hstr(s, out);
+}
+static WINAPI HRESULT tt_SetStartingUserDisplayLanguage(void *tag)
+{
+    std::u16string raw, norm;
+    if (!tag || !bcp47_read_hstr(tag, raw) || !normalize_and_validate_bcp47(raw, norm)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_starting_disp = std::move(norm); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetPendingUserDisplayLanguage(void **out)
+{
+    pthread_mutex_lock(&g_bcp47_lock);
+    std::u16string s = !g_bcp47_user_disp_override.empty() ? g_bcp47_user_disp_override : g_bcp47_starting_disp;
+    pthread_mutex_unlock(&g_bcp47_lock);
+    return bcp47_make_hstr(s, out);
+}
+static WINAPI HRESULT tt_SetPreviousUserDisplayLanguages(void *langs)
+{
+    std::u16string raw;
+    if (langs && !bcp47_read_hstr(langs, raw)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_prev_disp = std::move(raw); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetUserLanguagesForUser(void *user_sid, WCHAR delim, void **out)
+{
+    (void)user_sid;
+    return tt_GetUserLanguages(delim, out);
+}
+static WINAPI HRESULT tt_GetUserLanguagesForAllUsers(WCHAR delim, void **out)
+{
+    return tt_GetUserLanguages(delim, out);
+}
+static WINAPI HRESULT tt_GetDisplayLanguagesForAllUsers(WCHAR delim, void **out)
+{
+    return tt_GetUserLanguages(delim, out);
+}
+static WINAPI HRESULT tt_AppendUserLanguages(void *langs)
+{
+    std::u16string raw;
+    if (!langs || !bcp47_read_hstr(langs, raw)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock);
+    if (g_bcp47_user_langs_custom.empty()) g_bcp47_user_langs_custom = raw;
+    else { g_bcp47_user_langs_custom.push_back(u';'); g_bcp47_user_langs_custom.append(raw); }
+    pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_AppendUserLanguageInternal(void *lang, DWORD flags)
+{
+    (void)flags;
+    return tt_AppendUserLanguages(lang);
+}
+static WINAPI HRESULT tt_SetUserLanguagesInternal(void *langs, DWORD flags)
+{
+    (void)flags;
+    std::u16string raw;
+    if (!langs || !bcp47_read_hstr(langs, raw)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_user_langs_custom = std::move(raw); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+static WINAPI HRESULT tt_SetUserLanguagesInternalCore(void *langs, DWORD flags, void *reserved)
+{
+    (void)reserved;
+    return tt_SetUserLanguagesInternal(langs, flags);
+}
+
+static WINAPI HRESULT tt_GetAppropriateUserLocaleForUserLanguages(void **out)
+{
+    return bcp47_make_hstr(bcp47_default_user_lang(), out);
+}
+static WINAPI HRESULT tt_GetAppropriateUserPreferredAndDisplayLanguagesForUser(void *user_sid, WCHAR delim, void **out)
+{
+    (void)user_sid;
+    return tt_GetUserLanguages(delim, out);
+}
+static WINAPI HRESULT tt_GetClosestMatchingUserLanguage(void *candidates, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    void *user_h = nullptr;
+    HRESULT hr = tt_GetUserLanguages(u';', &user_h);
+    if (hr < 0) return hr;
+    hr = tt_Bcp47FindClosestLanguage(user_h, candidates, u';', out);
+    auto del = api_web<HRESULT (WINAPI *)(void *)>("combase", "WindowsDeleteString");
+    if (del && user_h) del(user_h);
+    if (hr < 0) return bcp47_make_hstr(bcp47_default_user_lang(), out);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetRelevantLocalesFromLanguageTags(void *tags, WCHAR delim, void **out)
+{
+    (void)delim;
+    std::u16string raw;
+    if (!tags || !bcp47_read_hstr(tags, raw) || raw.empty()) return bcp47_make_hstr(bcp47_default_user_lang(), out);
+    return bcp47_make_hstr(raw, out);
+}
+static WINAPI HRESULT tt_GetSerializedUserLanguageProfile(void **out)
+{
+    return bcp47_make_hstr(bcp47_default_user_lang(), out);
+}
+static WINAPI HRESULT tt_GetSerializedUserLanguagesForUser(void *user_sid, void **out)
+{
+    (void)user_sid;
+    return bcp47_make_hstr(bcp47_default_user_lang(), out);
+}
+static WINAPI HRESULT tt_LanguageListAsMuiForm(void *langs, WCHAR delim, void **out)
+{
+    (void)delim;
+    std::u16string raw;
+    if (!langs || !bcp47_read_hstr(langs, raw)) return E_INVALIDARG_;
+    return bcp47_make_hstr(raw, out);
+}
+static WINAPI HRESULT tt_ResolveLanguages(void *preferred, void *available, WCHAR delim, void **out)
+{
+    (void)available; (void)delim;
+    std::u16string raw;
+    if (preferred && bcp47_read_hstr(preferred, raw) && !raw.empty())
+        return bcp47_make_hstr(raw, out);
+    return bcp47_make_hstr(bcp47_default_user_lang(), out);
+}
+
+static WINAPI HRESULT tt_GetUserLanguageInputMethods(void *lang, WCHAR delim, void **out)
+{
+    (void)lang; (void)delim;
+    return bcp47_make_hstr(u"0409:00000409", out);
+}
+static WINAPI HRESULT tt_GetUserLanguageInputMethodsForUser(void *user_sid, void *lang, WCHAR delim, void **out)
+{
+    (void)user_sid; (void)lang; (void)delim;
+    return bcp47_make_hstr(u"0409:00000409", out);
+}
+static WINAPI HRESULT tt_SetUserLanguageInputMethods(void *lang, void *methods)
+{
+    (void)lang; (void)methods;
+    return S_OK;
+}
+static WINAPI HRESULT tt_AppendUserLanguageInputMethods(void *lang, void *methods)
+{
+    (void)lang; (void)methods;
+    return S_OK;
+}
+static WINAPI HRESULT tt_RemoveUserLanguageInputMethods(void *lang, void *methods)
+{
+    (void)lang; (void)methods;
+    return S_OK;
+}
+static WINAPI HRESULT tt_RemoveInputsForAllLanguagesInternal(void) { return S_OK; }
+static WINAPI HRESULT tt_GetInputMethodOverrideForUser(void *user_sid, void **out)
+{
+    (void)user_sid;
+    pthread_mutex_lock(&g_bcp47_lock); std::u16string s = g_bcp47_input_override; pthread_mutex_unlock(&g_bcp47_lock);
+    return bcp47_make_hstr(s, out);
+}
+static WINAPI HRESULT tt_SetInputMethodOverride(void *method)
+{
+    std::u16string raw;
+    if (method && !bcp47_read_hstr(method, raw)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_bcp47_lock); g_bcp47_input_override = std::move(raw); pthread_mutex_unlock(&g_bcp47_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_bcp47_DllGetActivationFactory(void *classid, void **factory)
+{
+    (void)classid;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+
 TT_EXPORTS("bcp47langs", bcp47langs,
+    TT_X(GetUnIsoRegionCode),
+    TT_X(AppendUserLanguageInputMethods),
+    TT_X(AppendUserLanguageInternal),
+    TT_X(AppendUserLanguages),
+    TT_X(Bcp47BufferFromLcid),
+    TT_X(Bcp47FindClosestLanguage),
+    TT_X(Bcp47FromCompactTagInternal),
+    TT_X(Bcp47FromHkl),
+    TT_X(Bcp47FromLcid),
+    TT_X(Bcp47GetAbbreviation),
+    TT_X(Bcp47GetDirectionality),
+    TT_X(Bcp47GetDistance),
+    TT_X(Bcp47GetExtensionSingletons),
+    TT_X(Bcp47GetExtensionSubstring),
+    TT_X(Bcp47GetIsoLanguageCode),
+    TT_X(Bcp47GetIsoScriptCode),
+    TT_X(Bcp47GetLanguageName),
+    TT_X(Bcp47GetMuiForm),
+    TT_X(Bcp47GetNeutralForm),
+    TT_X(Bcp47GetNlsForm),
+    TT_X(Bcp47GetSubtagMapInternal),
+    TT_X(Bcp47GetUnIsoRegionCode),
+    TT_X(Bcp47IsWellFormed),
+    TT_X(Bcp47Normalize),
+    TT_X(ClearApplicationLanguageOverride),
+    TT_X(ClearApplicationManifestLanguages),
+    TT_X(ClearHttpAcceptLanguageOptOut),
+    TT_X(ClearUserDisplayLanguageOverride),
+    TT_X(ClearUserLocaleFromLanguageProfileOptOut),
+    TT_X(CompactTagFromBcp47Internal),
+    TT_X(GetApplicationLanguageOverride),
+    TT_X(GetApplicationLanguages),
+    TT_X(GetApplicationManifestLanguages),
+    TT_X(GetAppropriateUserLocaleForUserLanguages),
+    TT_X(GetAppropriateUserPreferredAndDisplayLanguagesForUser),
+    TT_X(GetClosestMatchingUserLanguage),
+    TT_X(GetDisplayLanguagesForAllUsers),
     TT_X(GetFontFallbackLanguageList),
-    TT_X(GetUserLanguages))
+    TT_X(GetHttpAcceptLanguageOptOut),
+    TT_X(GetInputMethodOverrideForUser),
+    TT_X(GetPendingUserDisplayLanguage),
+    TT_X(GetRelevantLocalesFromLanguageTags),
+    TT_X(GetSerializedUserLanguageProfile),
+    TT_X(GetSerializedUserLanguagesForUser),
+    TT_X(GetStartingUserDisplayLanguage),
+    TT_X(GetUserDisplayLanguageOverride),
+    TT_X(GetUserLanguageInputMethods),
+    TT_X(GetUserLanguageInputMethodsForUser),
+    TT_X(GetUserLanguages),
+    TT_X(GetUserLanguagesForAllUsers),
+    TT_X(GetUserLanguagesForUser),
+    TT_X(GetUserLocaleFromLanguageProfileOptOut),
+    TT_X(IsTransientLcid),
+    TT_X(LanguageListAsMuiForm),
+    TT_X(LcidFromBcp47),
+    TT_X(RemoveInputsForAllLanguagesInternal),
+    TT_X(RemoveUserLanguageInputMethods),
+    TT_X(ResolveLanguages),
+    TT_X(SetApplicationLanguageOverride),
+    TT_X(SetApplicationManifestLanguages),
+    TT_X(SetHttpAcceptLanguageOptOut),
+    TT_X(SetInputMethodOverride),
+    TT_X(SetPreviousUserDisplayLanguages),
+    TT_X(SetStartingUserDisplayLanguage),
+    TT_X(SetUserDisplayLanguageOverride),
+    TT_X(SetUserLanguageInputMethods),
+    TT_X(SetUserLanguagesInternal),
+    TT_X(SetUserLanguagesInternalCore),
+    TT_X(SetUserLocaleFromLanguageProfileOptOut),
+    { "DllGetActivationFactory", (void *)tt_bcp47_DllGetActivationFactory },
+    { "DllGetClassObject", (void *)tt_web_DllGetClassObject_none })
 
 /* ================================================================== scrrun.dll export (1) */
 

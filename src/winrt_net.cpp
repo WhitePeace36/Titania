@@ -1786,6 +1786,66 @@ HRESULT get_netinfo_factory(const GUID &iid, void **out) { return netinfo_factor
 
 bool media_streaming_mode = false;
 
+pthread_mutex_t teredo_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<uintptr_t> teredo_handles;
+uintptr_t next_teredo_handle = 0x54455201u;
+
+bool parse_raw_u16_hostname(const std::u16string &raw, parsed_host &out)
+{
+    if (raw.empty()) return false;
+    for (char16_t c : raw) if (c < 0x21 || c == 0x7f) return false;
+    if (raw.front() == '(') return parse_bluetooth(raw, out);
+    bool bracket_err = false;
+    if (parse_ipv6(raw, out, &bracket_err)) return true;
+    if (bracket_err) return false;
+    if (parse_ipv4(raw, out)) return true;
+    return parse_domain(raw, out);
+}
+
+bool sockaddr_to_host_and_port(const void *sa, parsed_host &out, uint16_t *out_port)
+{
+    if (!sa || !tt_mem_readable(sa, sizeof(uint16_t))) return false;
+    uint16_t fam = 0;
+    memcpy(&fam, sa, sizeof fam);
+    if (fam == 2 /* AF_INET */) {
+        if (!tt_mem_readable(sa, 16)) return false;
+        const uint8_t *b = (const uint8_t *)sa;
+        uint16_t port_be = 0;
+        memcpy(&port_be, b + 2, 2);
+        if (out_port) *out_port = ntohs(port_be);
+        in_addr a4 = {};
+        memcpy(&a4, b + 4, 4);
+        char buf[INET_ADDRSTRLEN] = {};
+        if (!inet_ntop(AF_INET, &a4, buf, sizeof buf)) return false;
+        out.type = HOST_IPV4;
+        out.raw = out.display = out.canonical = utf8_to_u16(buf);
+        return true;
+    }
+    if (fam == 23 /* Windows AF_INET6 */ || fam == AF_INET6) {
+        if (!tt_mem_readable(sa, 28)) return false;
+        const uint8_t *b = (const uint8_t *)sa;
+        uint16_t port_be = 0;
+        memcpy(&port_be, b + 2, 2);
+        if (out_port) *out_port = ntohs(port_be);
+        in6_addr a6 = {};
+        memcpy(&a6, b + 8, 16);
+        uint32_t scope = 0;
+        memcpy(&scope, b + 24, 4);
+        char buf[INET6_ADDRSTRLEN] = {};
+        if (!inet_ntop(AF_INET6, &a6, buf, sizeof buf)) return false;
+        std::string s(buf);
+        if (scope) {
+            char scoped[INET6_ADDRSTRLEN + 16];
+            snprintf(scoped, sizeof scoped, "%s%%%u", buf, scope);
+            s = scoped;
+        }
+        out.type = HOST_IPV6;
+        out.raw = out.display = out.canonical = utf8_to_u16(s);
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 TT_WINRT_CLASS(net_hostname, u"Windows.Networking.HostName", get_hostname_factory)
@@ -1796,6 +1856,158 @@ static WINAPI HRESULT tt_SetSocketMediaStreamingMode(BOOL value)
 {
     __atomic_store_n(&media_streaming_mode, value != 0, __ATOMIC_RELAXED);
     return S_OK;
+}
+
+/* windows.networking.hostname.dll C exports (6) */
+static WINAPI HRESULT tt_CreateHostNameFromString(const WCHAR *name, IHostName **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!name || !tt_mem_readable(name, sizeof(WCHAR))) return E_INVALIDARG;
+    std::u16string raw;
+    for (size_t i = 0; i < 512; i++) {
+        if (!tt_mem_readable(name + i, sizeof(WCHAR))) return E_INVALIDARG;
+        if (!name[i]) break;
+        raw.push_back((char16_t)name[i]);
+    }
+    parsed_host ph;
+    if (!parse_raw_u16_hostname(raw, ph)) return E_INVALIDARG;
+    *out = new HostNameObj(std::move(ph));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_CreateHostNameFromSockAddr(const void *sa, IHostName **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    parsed_host ph;
+    if (!sockaddr_to_host_and_port(sa, ph, nullptr)) return E_INVALIDARG;
+    *out = new HostNameObj(std::move(ph));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_CreateEndpointPairFromSockAddrs(const void *local_sa, const void *remote_sa, IEndpointPair **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    IHostName *lh = nullptr, *rh = nullptr;
+    std::u16string ls_u16, rs_u16;
+    if (local_sa) {
+        parsed_host ph;
+        uint16_t port = 0;
+        if (!sockaddr_to_host_and_port(local_sa, ph, &port)) return E_INVALIDARG;
+        lh = new HostNameObj(std::move(ph));
+        if (port) {
+            char pbuf[16]; snprintf(pbuf, sizeof pbuf, "%u", (unsigned)port);
+            ls_u16 = utf8_to_u16(pbuf);
+        }
+    }
+    if (remote_sa) {
+        parsed_host ph;
+        uint16_t port = 0;
+        if (!sockaddr_to_host_and_port(remote_sa, ph, &port)) {
+            if (lh) lh->Release();
+            return E_INVALIDARG;
+        }
+        rh = new HostNameObj(std::move(ph));
+        if (port) {
+            char pbuf[16]; snprintf(pbuf, sizeof pbuf, "%u", (unsigned)port);
+            rs_u16 = utf8_to_u16(pbuf);
+        }
+    }
+    if (!lh && !rh) return E_INVALIDARG;
+    HSTRING lhs = nullptr, rhs = nullptr;
+    if (!ls_u16.empty()) u16_to_hstr(ls_u16, &lhs);
+    if (!rs_u16.empty()) u16_to_hstr(rs_u16, &rhs);
+    *out = new EndpointPairObj(lh, lhs, rh, rhs);
+    if (lhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(lhs); }
+    if (rhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(rhs); }
+    if (lh) lh->Release();
+    if (rh) rh->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_CreateNetworkAdapterFromGuid(const GUID *id, INetworkAdapter **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!id || !tt_mem_readable(id, sizeof(GUID))) return E_INVALIDARG;
+    std::vector<adapter_snap> snaps = connected_snaps();
+    for (const adapter_snap &s : snaps) {
+        if (!memcmp(&s.guid, id, sizeof(GUID))) {
+            *out = new NetworkAdapterObj(s);
+            return S_OK;
+        }
+    }
+    adapter_snap synth;
+    synth.guid = *id;
+    *out = new NetworkAdapterObj(synth);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetAllHostNames(IVectorView_Obj **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    INetworkInformationStatics *st = nullptr;
+    HRESULT hr = netinfo_factory.QueryInterface(IID_INetworkInformationStatics_, (void **)&st);
+    if (hr < 0 || !st) return hr < 0 ? hr : E_FAIL;
+    hr = st->GetHostNames(out);
+    st->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_GetSortedEndpointPairs(IIterable_Obj *endpoints, uint32_t options, IVectorView_Obj **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    INetworkInformationStatics *st = nullptr;
+    HRESULT hr = netinfo_factory.QueryInterface(IID_INetworkInformationStatics_, (void **)&st);
+    if (hr < 0 || !st) return hr < 0 ? hr : E_FAIL;
+    hr = st->GetSortedEndpointPairs(endpoints, options, out);
+    st->Release();
+    return hr;
+}
+
+/* windows.networking.connectivity.dll C exports (5) */
+static WINAPI HRESULT tt_SetHostNameMediaStreamingMode(BOOL value)
+{
+    return tt_SetSocketMediaStreamingMode(value);
+}
+
+static WINAPI HRESULT tt_FixDisabledComponentsForTeredo(void)
+{
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_RefreshTeredoClientState(void)
+{
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(HANDLE *out_handle)
+{
+    if (!out_handle || !tt_mem_writable(out_handle, sizeof(*out_handle))) return E_POINTER;
+    *out_handle = nullptr;
+    tt::ScopedLock l(teredo_lock);
+    uintptr_t h = next_teredo_handle++;
+    if (!h) h = next_teredo_handle = 0x54455201u;
+    teredo_handles.push_back(h);
+    *out_handle = (HANDLE)h;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_TeredoExtReleaseTeredoConsumerHandle(HANDLE handle)
+{
+    if (!handle) return E_INVALIDARG;
+    tt::ScopedLock l(teredo_lock);
+    for (auto it = teredo_handles.begin(); it != teredo_handles.end(); ++it) {
+        if (*it == (uintptr_t)handle) {
+            teredo_handles.erase(it);
+            return S_OK;
+        }
+    }
+    return E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_winnet_DllGetActivationFactory(HSTRING classid, tt::IActivationFactory **factory)
@@ -1848,6 +2060,12 @@ TT_EXPORTS("windows.networking", windows_networking,
     { "DllUnregisterServer", (void *)tt_winrt_net_DllRegisterServer })
 
 TT_EXPORTS("windows.networking.hostname", windows_networking_hostname,
+    TT_X(CreateEndpointPairFromSockAddrs),
+    TT_X(CreateHostNameFromSockAddr),
+    TT_X(CreateHostNameFromString),
+    TT_X(CreateNetworkAdapterFromGuid),
+    TT_X(GetAllHostNames),
+    TT_X(GetSortedEndpointPairs),
     { "DllGetActivationFactory", (void *)tt_hostname_DllGetActivationFactory },
     { "DllGetClassObject", (void *)tt_winrt_net_DllGetClassObject },
     { "DllCanUnloadNow", (void *)tt_winrt_net_DllCanUnloadNow },
@@ -1855,6 +2073,11 @@ TT_EXPORTS("windows.networking.hostname", windows_networking_hostname,
     { "DllUnregisterServer", (void *)tt_winrt_net_DllRegisterServer })
 
 TT_EXPORTS("windows.networking.connectivity", windows_networking_connectivity,
+    TT_X(SetHostNameMediaStreamingMode),
+    TT_X(FixDisabledComponentsForTeredo),
+    TT_X(RefreshTeredoClientState),
+    TT_X(TeredoExtAcquireTeredoConsumerHandle),
+    TT_X(TeredoExtReleaseTeredoConsumerHandle),
     { "DllGetActivationFactory", (void *)tt_conn_DllGetActivationFactory },
     { "DllGetClassObject", (void *)tt_winrt_net_DllGetClassObject },
     { "DllCanUnloadNow", (void *)tt_winrt_net_DllCanUnloadNow },

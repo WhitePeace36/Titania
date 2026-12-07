@@ -51,10 +51,25 @@ typedef void (CDECL *cfp_free_t)(void *);
 struct embedded_font {
     HANDLE gdi_res = nullptr;
     std::vector<uint8_t> data;
+    std::u16string win_family;
+    std::string mac_family;
 };
 
 std::mutex t2_mu;
 std::set<embedded_font *> t2_fonts;
+std::set<std::string> t2_disabled_faces;
+
+std::string ascii_lower(const char *s)
+{
+    std::string r;
+    if (!s) return r;
+    for (; *s; s++) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        r.push_back(c);
+    }
+    return r;
+}
 
 uint16_t be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 uint32_t be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
@@ -214,7 +229,20 @@ static WINAPI LONG tt_TTIsEmbeddingEnabledForFacename(LPCSTR facename, BOOL *ena
     NTSTATUS st = 0;
     if (!facename || !tt_probe_read_range(facename, 1, &st) || !*facename) return T2_E_FACENAMEINVALID;
     if (!enabled || !tt_probe_write_range(enabled, sizeof(BOOL), &st)) return T2_E_PBENABLEDINVALID;
-    *enabled = TRUE;
+    std::string key = ascii_lower(facename);
+    std::lock_guard<std::mutex> g(t2_mu);
+    *enabled = t2_disabled_faces.count(key) ? FALSE : TRUE;
+    return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
+{
+    NTSTATUS st = 0;
+    if (!facename || !tt_probe_read_range(facename, 1, &st) || !*facename) return T2_E_FACENAMEINVALID;
+    std::string key = ascii_lower(facename);
+    std::lock_guard<std::mutex> g(t2_mu);
+    if (enable) t2_disabled_faces.erase(key);
+    else t2_disabled_faces.insert(key);
     return T2_E_NONE;
 }
 
@@ -292,6 +320,12 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
 
     embedded_font *ef = new embedded_font();
     ef->data.assign(sfnt, sfnt + sfnt_len);
+    if (szWinFamilyName && tt_probe_read_range(szWinFamilyName, sizeof(WCHAR), &st)) {
+        for (size_t i = 0; i < 64 && szWinFamilyName[i]; i++) ef->win_family.push_back((char16_t)szWinFamilyName[i]);
+    }
+    if (szMacFamilyName && tt_probe_read_range(szMacFamilyName, 1, &st)) {
+        for (size_t i = 0; i < 64 && szMacFamilyName[i]; i++) ef->mac_family.push_back(szMacFamilyName[i]);
+    }
     DWORD num_fonts = 0;
     ef->gdi_res = AddFontMemResourceEx_(ef->data.data(), (DWORD)ef->data.size(), nullptr, &num_fonts);
     if (!ef->gdi_res) {
@@ -362,6 +396,182 @@ static WINAPI LONG tt_TTEmbedFont(HDC hdc, ULONG ulFlags, ULONG ulCharSet, ULONG
         off += w;
     }
     return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTEmbedFontEx(HDC hdc, ULONG ulFlags, ULONG ulCharSet, ULONG *pulPrivStatus,
+    ULONG *pulStatus, void *lpfnWriteToStream, void *lpvWriteStream,
+    ULONG *pulCharCodeSet, USHORT usCharCodeCount, USHORT usLanguage, void *pTTEmbedInfo)
+{
+    NTSTATUS st = 0;
+    if (usCharCodeCount && (!pulCharCodeSet || !tt_probe_read_range(pulCharCodeSet, (size_t)usCharCodeCount * sizeof(ULONG), &st)))
+        return T2_E_INVALIDPARAM;
+    return tt_TTEmbedFont(hdc, ulFlags, ulCharSet, pulPrivStatus, pulStatus,
+                          lpfnWriteToStream, lpvWriteStream, nullptr, 0, usLanguage, pTTEmbedInfo);
+}
+
+static WINAPI LONG tt_TTEmbedFontFromFileA(HDC hdc, LPCSTR szFontFileName, USHORT usTTCIndex,
+    ULONG ulFlags, ULONG ulCharSet, ULONG *pulPrivStatus, ULONG *pulStatus,
+    void *lpfnWriteToStream, void *lpvWriteStream,
+    USHORT *pusCharCodeSet, USHORT usCharCodeCount, USHORT usLanguage, void *pTTEmbedInfo)
+{
+    (void)hdc; (void)ulFlags; (void)ulCharSet; (void)pusCharCodeSet; (void)usCharCodeCount; (void)usLanguage; (void)pTTEmbedInfo;
+    NTSTATUS st = 0;
+    if (!szFontFileName || !tt_probe_read_range(szFontFileName, 1, &st) || !*szFontFileName) return T2_E_INVALIDPARAM;
+    if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
+    if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
+    if (!lpfnWriteToStream) return T2_E_WRITETOSTREAMFAILED;
+
+    UI("kernel32", CreateFileA, HANDLE (WINAPI *)(LPCSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+    UI("kernel32", GetFileSize, DWORD (WINAPI *)(HANDLE, DWORD *));
+    UI("kernel32", ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
+    UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
+    if (!CreateFileA_ || !GetFileSize_ || !ReadFile_ || !CloseHandle_) return T2_E_ERRORACCESSINGFONTDATA;
+
+    HANDLE hf = CreateFileA_(szFontFileName, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (!hf || hf == (HANDLE)(LONG_PTR)-1) return T2_E_ERRORACCESSINGFONTDATA;
+    DWORD hi = 0;
+    DWORD fsz = GetFileSize_(hf, &hi);
+    if (hi != 0 || fsz == 0xFFFFFFFFu || fsz < 12 || fsz > 32u * 1024u * 1024u) {
+        CloseHandle_(hf);
+        return T2_E_NOTATRUETYPEFONT;
+    }
+    std::vector<uint8_t> buf(fsz);
+    DWORD rd = 0;
+    BOOL ok = ReadFile_(hf, buf.data(), fsz, &rd, nullptr);
+    CloseHandle_(hf);
+    if (!ok || rd < 12) return T2_E_ERRORACCESSINGFONTDATA;
+    buf.resize(rd);
+    if (!is_valid_sfnt(buf.data(), buf.size())) return T2_E_NOTATRUETYPEFONT;
+
+    const uint8_t *out_ptr = buf.data();
+    size_t out_len = buf.size();
+    std::vector<uint8_t> face;
+    if (be32(buf.data()) == 0x74746366u) {
+        if (!extract_ttc_face(buf.data(), buf.size(), usTTCIndex, face)) return T2_E_NOTATRUETYPEFONT;
+        out_ptr = face.data();
+        out_len = face.size();
+    }
+
+    ULONG perm = sfnt_embed_type(out_ptr, out_len);
+    *pulPrivStatus = perm;
+    *pulStatus = 0;
+    if (perm == EMBED_NOEMBEDDING_) return T2_E_PERMISSIONSINVALID;
+
+    write_embed_proc_t writer = (write_embed_proc_t)lpfnWriteToStream;
+    size_t off = 0;
+    while (off < out_len) {
+        ULONG chunk = (ULONG)((out_len - off) > 8192 ? 8192 : (out_len - off));
+        ULONG w = writer(lpvWriteStream, (void *)(out_ptr + off), chunk);
+        if (w == 0 || w > chunk) return T2_E_WRITETOSTREAMFAILED;
+        off += w;
+    }
+    return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTCharToUnicode(HDC hdc, UCHAR *pucCharCodes, ULONG ulCharCodeSize,
+    USHORT *pusShortCodes, ULONG ulShortCodeSize, ULONG ulFlags)
+{
+    (void)ulFlags;
+    if (!valid_dc(hdc)) return T2_E_HDCINVALID;
+    NTSTATUS st = 0;
+    if (!pucCharCodes || !ulCharCodeSize || !tt_probe_read_range(pucCharCodes, ulCharCodeSize, &st))
+        return T2_E_INVALIDPARAM;
+    if (!pusShortCodes || !ulShortCodeSize ||
+        ulShortCodeSize > SIZE_MAX / sizeof(USHORT) ||
+        !tt_probe_write_range(pusShortCodes, (size_t)ulShortCodeSize * sizeof(USHORT), &st))
+        return T2_E_INVALIDPARAM;
+    UI("kernel32", MultiByteToWideChar, int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int));
+    if (MultiByteToWideChar_) {
+        int n = MultiByteToWideChar_(0 /* CP_ACP */, 0, (const char *)pucCharCodes, (int)ulCharCodeSize,
+                                     (WCHAR *)pusShortCodes, (int)ulShortCodeSize);
+        if (n <= 0) return T2_E_INVALIDPARAM;
+        return T2_E_NONE;
+    }
+    if (ulShortCodeSize < ulCharCodeSize) return T2_E_INVALIDPARAM;
+    for (ULONG i = 0; i < ulCharCodeSize; i++) pusShortCodes[i] = (USHORT)pucCharCodes[i];
+    return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTGetEmbeddedFontInfo(ULONG ulFlags, ULONG *pulPrivStatus, ULONG ulPrivs,
+    ULONG *pulStatus, void *lpfnReadFromStream, void *lpvReadStream, void *pTTLoadInfo)
+{
+    (void)ulFlags; (void)ulPrivs; (void)pTTLoadInfo;
+    NTSTATUS st = 0;
+    if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
+    if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
+    if (!lpfnReadFromStream) return T2_E_READFROMSTREAMFAILED;
+    *pulPrivStatus = 0;
+    *pulStatus = 0;
+
+    read_embed_proc_t reader = (read_embed_proc_t)lpfnReadFromStream;
+    std::vector<uint8_t> raw;
+    uint8_t chunk[8192];
+    constexpr size_t MAX_FONT_BYTES = 32u * 1024u * 1024u;
+    for (;;) {
+        ULONG got = reader(lpvReadStream, chunk, sizeof chunk);
+        if (got == 0) break;
+        if (got > sizeof chunk || got > MAX_FONT_BYTES - raw.size()) return T2_E_READFROMSTREAMFAILED;
+        raw.insert(raw.end(), chunk, chunk + got);
+    }
+    if (raw.size() < 12) return T2_E_NOTATRUETYPEFONT;
+
+    const uint8_t *sfnt = nullptr;
+    size_t sfnt_len = 0;
+    if (!extract_sfnt_payload(raw, &sfnt, &sfnt_len)) return T2_E_NOTATRUETYPEFONT;
+    *pulPrivStatus = sfnt_embed_type(sfnt, sfnt_len);
+    *pulStatus = 0;
+    return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTGetNewFontName(HANDLE *phFontReference, LPWSTR wzWinFamilyName, LONG cchMaxWinName,
+    LPSTR szMacFamilyName, LONG cchMaxMacName)
+{
+    NTSTATUS st = 0;
+    if (!phFontReference || !tt_probe_read_range(phFontReference, sizeof(HANDLE), &st)) return T2_E_INVALIDPARAM;
+    std::u16string wname;
+    std::string mname;
+    {
+        std::lock_guard<std::mutex> g(t2_mu);
+        auto it = t2_fonts.find((embedded_font *)(*phFontReference));
+        if (it == t2_fonts.end()) return T2_E_INVALIDPARAM;
+        wname = (*it)->win_family;
+        mname = (*it)->mac_family;
+    }
+    if (wzWinFamilyName && cchMaxWinName > 0) {
+        if ((size_t)cchMaxWinName > SIZE_MAX / sizeof(WCHAR) ||
+            !tt_probe_write_range(wzWinFamilyName, (size_t)cchMaxWinName * sizeof(WCHAR), &st))
+            return T2_E_INVALIDPARAM;
+        size_t n = wname.size();
+        if (n >= (size_t)cchMaxWinName) n = (size_t)cchMaxWinName - 1;
+        if (n) memcpy(wzWinFamilyName, wname.data(), n * sizeof(WCHAR));
+        wzWinFamilyName[n] = 0;
+    }
+    if (szMacFamilyName && cchMaxMacName > 0) {
+        if (!tt_probe_write_range(szMacFamilyName, (size_t)cchMaxMacName, &st))
+            return T2_E_INVALIDPARAM;
+        size_t n = mname.size();
+        if (n >= (size_t)cchMaxMacName) n = (size_t)cchMaxMacName - 1;
+        if (n) memcpy(szMacFamilyName, mname.data(), n);
+        szMacFamilyName[n] = 0;
+    }
+    return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTRunValidationTests(HDC hdc, void *pTestParam)
+{
+    if (!valid_dc(hdc)) return T2_E_HDCINVALID;
+    NTSTATUS st = 0;
+    if (!pTestParam || !tt_probe_read_range(pTestParam, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
+    UI("gdi32", GetFontData, DWORD (WINAPI *)(HDC, DWORD, DWORD, void *, DWORD));
+    if (!GetFontData_) return T2_E_NOTATRUETYPEFONT;
+    DWORD sz = GetFontData_(hdc, 0, 0, nullptr, 0);
+    if (sz == 0xFFFFFFFFu || sz < 12) return T2_E_NOTATRUETYPEFONT;
+    return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTRunValidationTestsEx(HDC hdc, void *pTestParam)
+{
+    return tt_TTRunValidationTests(hdc, pTestParam);
 }
 
 /* ================================================================== fontsub (1 export, CDECL!) */
@@ -443,20 +653,34 @@ static WINAPI void tt_ServiceMain(DWORD argc, LPWSTR *argv)
     SetServiceStatus_(hstat, &ss);
 }
 
-/* ================================================================== Export tables (13 exports) */
+/* ================================================================== Export tables (27 exports) */
 
 TT_EXPORTS("t2embed", t2embed_mod,
+    TT_X(TTCharToUnicode),
     TT_X(TTDeleteEmbeddedFont),
     TT_X(TTEmbedFont),
+    TT_X(TTEmbedFontEx),
+    TT_X(TTEmbedFontFromFileA),
+    TT_X(TTEnableEmbeddingForFacename),
+    TT_X(TTGetEmbeddedFontInfo),
     TT_X(TTGetEmbeddingType),
+    TT_X(TTGetNewFontName),
     TT_X(TTIsEmbeddingEnabled),
     TT_X(TTIsEmbeddingEnabledForFacename),
     TT_X(TTLoadEmbeddedFont),
+    TT_X(TTRunValidationTests),
+    TT_X(TTRunValidationTestsEx),
+    { "_TTCharToUnicode@24", (void *)tt_TTCharToUnicode },
+    { "_TTDeleteEmbeddedFont@12", (void *)tt_TTDeleteEmbeddedFont },
     { "_TTEmbedFont@44", (void *)tt_TTEmbedFont },
+    { "_TTEmbedFontFromFileA@52", (void *)tt_TTEmbedFontFromFileA },
+    { "_TTEnableEmbeddingForFacename@8", (void *)tt_TTEnableEmbeddingForFacename },
+    { "_TTGetEmbeddedFontInfo@28", (void *)tt_TTGetEmbeddedFontInfo },
     { "_TTGetEmbeddingType@8", (void *)tt_TTGetEmbeddingType },
     { "_TTIsEmbeddingEnabled@8", (void *)tt_TTIsEmbeddingEnabled },
     { "_TTIsEmbeddingEnabledForFacename@8", (void *)tt_TTIsEmbeddingEnabledForFacename },
-    { "_TTLoadEmbeddedFont@40", (void *)tt_TTLoadEmbeddedFont })
+    { "_TTLoadEmbeddedFont@40", (void *)tt_TTLoadEmbeddedFont },
+    { "_TTRunValidationTests@8", (void *)tt_TTRunValidationTests })
 
 TT_EXPORTS("fontsub", fontsub_mod,
     TT_X(CreateFontPackage))

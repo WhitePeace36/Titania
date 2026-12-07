@@ -1585,6 +1585,34 @@ pthread_mutex_t g_appconstrain_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<AppNotifyReg> g_appconstrain_regs;
 uintptr_t g_appconstrain_next = 0x41430001u;
 
+/* CoreMessaging shared Msg* buffer pool */
+struct MsgSharedBuf {
+    std::atomic<LONG> refs { 1 };
+    std::vector<BYTE> data;
+};
+pthread_mutex_t g_msg_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<MsgSharedBuf *> g_msg_bufs;
+
+/* TwinAPI Bi* / Psm* tracking state */
+struct PsmTimerRec {
+    uint64_t start_ns = 0;
+    uint64_t limit_ns = 0;
+    bool running = false;
+};
+pthread_mutex_t g_bi_psm_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<void *> g_bi_allocs;
+std::vector<std::pair<uintptr_t, PsmTimerRec>> g_psm_timers;
+uintptr_t g_psm_next_timer = 0x50530001u;
+uintptr_t g_bi_next_evt = 0x42490001u;
+std::vector<uintptr_t> g_bi_evts;
+
+uint64_t cm_mono_ns()
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
 }   /* namespace */
 
 TT_WINRT_CLASS(DispatcherQueue, u"Windows.System.DispatcherQueue", dq_factory)
@@ -1596,6 +1624,165 @@ static WINAPI HRESULT tt_CreateDispatcherQueueController(DispatcherQueueOptions_
 {
     return create_dq_controller_impl(options, dispatcherQueueController);
 }
+
+static WINAPI HRESULT tt_CreateDispatcherQueueForCurrentThread(IDispatcherQueueController_CM **dispatcherQueueController)
+{
+    if (!dispatcherQueueController || !tt_mem_writable(dispatcherQueueController, sizeof(*dispatcherQueueController)))
+        return E_POINTER;
+    DispatcherQueueOptions_ opts = {};
+    opts.dwSize = sizeof(opts);
+    opts.threadType = DQTYPE_CURRENT_;
+    opts.apartmentType = DQTAT_NONE_;
+    return create_dq_controller_impl(opts, dispatcherQueueController);
+}
+
+static WINAPI HRESULT tt_GetDispatcherQueueForCurrentThread(IDispatcherQueue_CM **result)
+{
+    if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
+    *result = nullptr;
+    DWORD tid = cm_current_tid();
+    DispatcherQueueImpl *q = nullptr;
+    pthread_mutex_lock(&g_dq_table_lock);
+    for (const auto &p : g_tid_queues) {
+        if (p.first == tid) { if (p.second->try_addref()) q = p.second; break; }
+    }
+    pthread_mutex_unlock(&g_dq_table_lock);
+    *result = q;
+    return S_OK;
+}
+
+/* CoreUICall* CDECL varargs messaging entry points (undecorated in libcoremessaging.a) */
+static CDECL HRESULT tt_CoreUICallComputeMaximumMessageSize(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+static CDECL HRESULT tt_CoreUICallCreateConversationHost(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+static CDECL HRESULT tt_CoreUICallCreateEndpointHost(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+static CDECL HRESULT tt_CoreUICallCreateEndpointHostWithSendPriority(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+static CDECL HRESULT tt_CoreUICallGetAddressOfParameterInBuffer(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+static CDECL HRESULT tt_CoreUICallReceive(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+static CDECL HRESULT tt_CoreUICallSend(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+static CDECL HRESULT tt_CoreUICallSendVaList(void *a1, ...) { (void)a1; return E_NOTIMPL; }
+
+/* CoreUI* WINAPI entry points (exact libcoremessaging.a @N) */
+static WINAPI HRESULT tt_CoreUIConfigureTestHost(void) { return S_OK; }
+static WINAPI HRESULT tt_CoreUIConfigureUserIntegration(DWORD flags) { (void)flags; return S_OK; }
+static WINAPI HRESULT tt_CoreUICreate(void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CoreUICreateAnonymousStream(void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CoreUICreateEx(DWORD flags, void **out)
+{
+    (void)flags;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CoreUIInitializeTestService(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return S_OK; }
+static WINAPI HRESULT tt_CoreUIOpenExisting(void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CoreUIRouteToTestRegistrar(void *a1, void *a2) { (void)a1; (void)a2; return E_NOTIMPL; }
+static WINAPI HRESULT tt_CoreUIUninitializeTestService(void) { return S_OK; }
+
+/* Msg* shared buffer/blob/string helpers (exact libcoremessaging.a @N) */
+static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
+    if (size > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
+    auto *b = new MsgSharedBuf();
+    if (size) b->data.assign((const BYTE *)data, (const BYTE *)data + size);
+    pthread_mutex_lock(&g_msg_lock);
+    g_msg_bufs.push_back(b);
+    pthread_mutex_unlock(&g_msg_lock);
+    *out = b;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MsgBlobCreateStack(void *buf, DWORD buf_sz, const void *data, DWORD size)
+{
+    if (!buf || !tt_mem_writable(buf, buf_sz)) return E_POINTER;
+    if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
+    if (size > buf_sz) return E_INVALIDARG;
+    if (size) memcpy(buf, data, size);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MsgBufferShare(void *msg, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!msg) return E_INVALIDARG;
+    pthread_mutex_lock(&g_msg_lock);
+    bool found = false;
+    for (auto *b : g_msg_bufs) {
+        if ((void *)b == msg) { b->refs.fetch_add(1, std::memory_order_relaxed); found = true; break; }
+    }
+    pthread_mutex_unlock(&g_msg_lock);
+    if (!found) return E_INVALIDARG;
+    *out = msg;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MsgRelease(void *msg)
+{
+    if (!msg) return S_OK;
+    MsgSharedBuf *del = nullptr;
+    pthread_mutex_lock(&g_msg_lock);
+    for (auto it = g_msg_bufs.begin(); it != g_msg_bufs.end(); ++it) {
+        if ((void *)(*it) == msg) {
+            if ((*it)->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                del = *it;
+                g_msg_bufs.erase(it);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_msg_lock);
+    delete del;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (cch > 32u * 1024u * 1024u) return E_OUTOFMEMORY;
+    size_t bytes = (size_t)cch * sizeof(WCHAR);
+    if (bytes && (!str || !tt_mem_readable(str, bytes))) return E_INVALIDARG;
+    auto *b = new MsgSharedBuf();
+    b->data.resize(bytes + sizeof(WCHAR), 0);
+    if (bytes) memcpy(b->data.data(), str, bytes);
+    pthread_mutex_lock(&g_msg_lock);
+    g_msg_bufs.push_back(b);
+    pthread_mutex_unlock(&g_msg_lock);
+    *out = b;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MsgStringCreateStack(void *buf, DWORD buf_sz, const WCHAR *str, DWORD cch)
+{
+    if (!buf || !tt_mem_writable(buf, buf_sz)) return E_POINTER;
+    size_t bytes = (size_t)cch * sizeof(WCHAR);
+    if (bytes && (!str || !tt_mem_readable(str, bytes))) return E_INVALIDARG;
+    if (bytes + sizeof(WCHAR) > buf_sz) return E_INVALIDARG;
+    if (bytes) memcpy(buf, str, bytes);
+    memset((BYTE *)buf + bytes, 0, sizeof(WCHAR));
+    return S_OK;
+}
+
+static WINAPI void tt_cm_ServiceMain(DWORD argc, LPWSTR *argv) { (void)argc; (void)argv; }
+static WINAPI void tt_cm_SvchostPushServiceGlobals(void *globals) { (void)globals; }
 
 static WINAPI HRESULT tt_cm_DllCanUnloadNow() { return S_FALSE; }
 
@@ -1689,16 +1876,618 @@ static WINAPI void tt_UnregisterAppConstrainedChangeNotification(void *registrat
     pthread_mutex_unlock(&g_appconstrain_lock);
 }
 
+/* ---- twinapi.appcore.dll Bi* & Psm* complete surface (120 exports -> 124/124) ---- */
+
+static WINAPI HRESULT tt_ValidateSystemShutdown(DWORD flags) { (void)flags; return S_OK; }
+
+/* Bi* Background Infrastructure APIs */
+static WINAPI void tt_BiPlmFreeMemory(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    for (auto it = g_bi_allocs.begin(); it != g_bi_allocs.end(); ++it) {
+        if (*it == p) { g_bi_allocs.erase(it); owned = true; break; }
+    }
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    if (owned) tt_heap_free(p);
+}
+static WINAPI void tt_BiPtFreeMemory(void *p) { tt_BiPlmFreeMemory(p); }
+
+static WINAPI DWORD tt_BiGetCancellationTimeoutInMs(DWORD *out_ms)
+{
+    if (!out_ms || !tt_mem_writable(out_ms, sizeof(*out_ms))) return 87 /* ERROR_INVALID_PARAMETER */;
+    *out_ms = 5000;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_BiIsApplicationTerminateSensitive(const WCHAR *pkg, BOOLEAN *sensitive)
+{
+    (void)pkg;
+    if (!sensitive || !tt_mem_writable(sensitive, sizeof(*sensitive))) return (NTSTATUS)0xC000000D;
+    *sensitive = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BiIsApplicationTerminateSensitiveForUser(void *sid, const WCHAR *pkg, BOOLEAN *sensitive)
+{
+    (void)sid;
+    return tt_BiIsApplicationTerminateSensitive(pkg, sensitive);
+}
+
+static WINAPI NTSTATUS tt_BiEnumerateWorkItemsForPackageNameAndUser(void *sid, const WCHAR *pkg, DWORD flags, DWORD *count, void **items)
+{
+    (void)sid; (void)pkg; (void)flags;
+    if (!count || !tt_mem_writable(count, sizeof(*count))) return (NTSTATUS)0xC000000D;
+    *count = 0;
+    if (items) {
+        if (!tt_mem_writable(items, sizeof(*items))) return (NTSTATUS)0xC000000D;
+        *items = nullptr;
+    }
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_BiGetActiveBackgroundTasksEvent(HANDLE *ev)
+{
+    if (!ev || !tt_mem_writable(ev, sizeof(*ev))) return (NTSTATUS)0xC000000D;
+    *ev = nullptr;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BiGetActiveBackgroundTasksEventForUser(void *sid, HANDLE *ev)
+{
+    (void)sid;
+    return tt_BiGetActiveBackgroundTasksEvent(ev);
+}
+
+static WINAPI NTSTATUS tt_BiActivateWorkItemForUser(void *sid, const GUID *id) { (void)sid; (void)id; return 0; }
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageName(const WCHAR *pkg, DWORD state, DWORD flags) { (void)pkg; (void)state; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPackageNameForUser(void *sid, const WCHAR *pkg, DWORD state, DWORD flags) { (void)sid; (void)pkg; (void)state; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPsmKey(const WCHAR *key, DWORD state, DWORD flags) { (void)key; (void)state; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiChangeApplicationStateForPsmKeyForUser(void *sid, const WCHAR *key, DWORD state, DWORD flags) { (void)sid; (void)key; (void)state; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiChangeSessionState(DWORD session_id, DWORD state) { (void)session_id; (void)state; return 0; }
+static WINAPI NTSTATUS tt_BiChangeUserState(void *sid, DWORD state) { (void)sid; (void)state; return 0; }
+static WINAPI NTSTATUS tt_BiNotifyNewSession(DWORD session_id) { (void)session_id; return 0; }
+static WINAPI NTSTATUS tt_BiNotifyNewSessionComplete(DWORD session_id) { (void)session_id; return 0; }
+static WINAPI NTSTATUS tt_BiNotifyNewUser(void *sid) { (void)sid; return 0; }
+static WINAPI NTSTATUS tt_BiQueryWorkItemForUser(void *sid, const GUID *id, void **out)
+{
+    (void)sid; (void)id;
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    return (NTSTATUS)0xC0000225 /* STATUS_NOT_FOUND */;
+}
+static WINAPI NTSTATUS tt_BiResetActiveSessionForPackage(const WCHAR *pkg) { (void)pkg; return 0; }
+static WINAPI NTSTATUS tt_BiResetActiveUserForPackage(void *sid, const WCHAR *pkg) { (void)sid; (void)pkg; return 0; }
+static WINAPI NTSTATUS tt_BiSetActiveSessionForPackage(const WCHAR *pkg, DWORD session_id) { (void)pkg; (void)session_id; return 0; }
+static WINAPI NTSTATUS tt_BiSetActiveUserForPackage(void *sid, const WCHAR *pkg) { (void)sid; (void)pkg; return 0; }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHost(const WCHAR *pkg, DWORD flags) { (void)pkg; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHost2(const WCHAR *pkg, DWORD flags, void *reserved) { (void)pkg; (void)flags; (void)reserved; return 0; }
+static WINAPI NTSTATUS tt_BiTerminateApplicationHostForUser(void *sid, const WCHAR *pkg, DWORD flags) { (void)sid; (void)pkg; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiUpdateBackgroundAccessApplicationsForUser(void *sid, DWORD count, void *apps) { (void)sid; (void)count; (void)apps; return 0; }
+static WINAPI NTSTATUS tt_BiUpdateLockScreenApplications(void *sid, DWORD count, void *apps) { (void)sid; (void)count; (void)apps; return 0; }
+
+/* BiPt* Broker Infrastructure Platform APIs */
+static WINAPI NTSTATUS tt_BiPtCreateEvent(GUID *out_id, DWORD flags, void *sd)
+{
+    (void)flags; (void)sd;
+    if (!out_id || !tt_mem_writable(out_id, sizeof(*out_id))) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    uintptr_t n = g_bi_next_evt++;
+    g_bi_evts.push_back(n);
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    memset(out_id, 0, sizeof(*out_id));
+    out_id->d1 = (DWORD)n;
+    out_id->d2 = 0x4249;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BiPtCreateEventForApp(const WCHAR *app, GUID *out_id, DWORD flags, void *sd)
+{
+    (void)app;
+    return tt_BiPtCreateEvent(out_id, flags, sd);
+}
+static WINAPI NTSTATUS tt_BiPtCreateEventForPackageName(const WCHAR *pkg, GUID *out_id, DWORD flags, void *sd)
+{
+    (void)pkg;
+    return tt_BiPtCreateEvent(out_id, flags, sd);
+}
+static WINAPI NTSTATUS tt_BiPtDeleteEvent(const GUID *id)
+{
+    if (!id || !tt_mem_readable(id, sizeof(*id))) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    for (auto it = g_bi_evts.begin(); it != g_bi_evts.end(); ++it) {
+        if ((DWORD)(*it) == id->d1 && id->d2 == 0x4249) { g_bi_evts.erase(it); break; }
+    }
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    return 0;
+}
+static WINAPI NTSTATUS tt_BiPtActivateDeferredWorkItem(const GUID *id) { (void)id; return 0; }
+static WINAPI NTSTATUS tt_BiPtActivateInBackground(const GUID *id, DWORD flags) { (void)id; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiPtActivateInBackgroundEx(const GUID *id, DWORD flags, void *ext) { (void)id; (void)flags; (void)ext; return 0; }
+static WINAPI NTSTATUS tt_BiPtActivateWorkItem(const GUID *id) { (void)id; return 0; }
+static WINAPI NTSTATUS tt_BiPtAssociateActivationProxy(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+static WINAPI NTSTATUS tt_BiPtAssociateApplicationEntryPoint(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+static WINAPI NTSTATUS tt_BiPtAssociateApplicationExtensionClass(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+static WINAPI NTSTATUS tt_BiPtCancelWorkItem(const GUID *id) { (void)id; return 0; }
+static WINAPI NTSTATUS tt_BiPtCancelWorkItemEx(const GUID *id, DWORD flags) { (void)id; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiPtDisableWorkItem(const GUID *id) { (void)id; return 0; }
+static WINAPI NTSTATUS tt_BiPtDisassociateWorkItem(const GUID *id, DWORD flags) { (void)id; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiPtDisassociateWorkItemEx(const GUID *id, DWORD flags, void *ext) { (void)id; (void)flags; (void)ext; return 0; }
+static WINAPI NTSTATUS tt_BiPtEnableWorkItem(const GUID *id) { (void)id; return 0; }
+static WINAPI NTSTATUS tt_BiPtEnumerateBrokeredEvents(DWORD *count, void **events)
+{
+    if (!count || !tt_mem_writable(count, sizeof(*count))) return (NTSTATUS)0xC000000D;
+    *count = 0;
+    if (events && tt_mem_writable(events, sizeof(*events))) *events = nullptr;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BiPtEnumerateBrokeredEventsEx(DWORD flags, DWORD *count, void **events)
+{
+    (void)flags;
+    return tt_BiPtEnumerateBrokeredEvents(count, events);
+}
+static WINAPI NTSTATUS tt_BiPtEnumerateWorkItemsForPackageName(const WCHAR *pkg, DWORD *count, void **items)
+{
+    (void)pkg;
+    return tt_BiPtEnumerateBrokeredEvents(count, items);
+}
+static WINAPI NTSTATUS tt_BiPtEnumerateWorkItemsForPackageNameEx(const WCHAR *pkg, DWORD flags, DWORD *count, void **items)
+{
+    (void)pkg; (void)flags;
+    return tt_BiPtEnumerateBrokeredEvents(count, items);
+}
+static WINAPI NTSTATUS tt_BiPtGetStatusStateNameFromBrokerEventId(const GUID *id, void *state_name)
+{
+    (void)id;
+    if (state_name && tt_mem_writable(state_name, sizeof(uint64_t))) memset(state_name, 0, sizeof(uint64_t));
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI NTSTATUS tt_BiPtQueryBrokerEventId(const GUID *work_item, GUID *event_id)
+{
+    (void)work_item;
+    if (event_id && tt_mem_writable(event_id, sizeof(*event_id))) memset(event_id, 0, sizeof(*event_id));
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI NTSTATUS tt_BiPtQueryBrokeredEvent(const GUID *id, void **out)
+{
+    (void)id;
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI NTSTATUS tt_BiPtQuerySystemStateBroadcastChannels(DWORD *count, void **channels)
+{
+    return tt_BiPtEnumerateBrokeredEvents(count, channels);
+}
+static WINAPI NTSTATUS tt_BiPtQueryWorkItem(const GUID *id, void **out)
+{
+    (void)id;
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI NTSTATUS tt_BiPtQueryWorkItemEx(const GUID *id, DWORD flags, void **out)
+{
+    (void)flags;
+    return tt_BiPtQueryWorkItem(id, out);
+}
+static WINAPI NTSTATUS tt_BiPtQueryWorkItemStatusStateName(const GUID *id, void *state_name)
+{
+    return tt_BiPtGetStatusStateNameFromBrokerEventId(id, state_name);
+}
+static WINAPI NTSTATUS tt_BiPtSignalEvent(const GUID *id, void *data, DWORD len) { (void)id; (void)data; (void)len; return 0; }
+static WINAPI NTSTATUS tt_BiPtSignalEventEx(const GUID *id, void *data, DWORD len, DWORD flags) { (void)id; (void)data; (void)len; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_BiPtSignalMultipleEvents(DWORD count, const GUID *ids, void *data, DWORD len) { (void)count; (void)ids; (void)data; (void)len; return 0; }
+static WINAPI NTSTATUS tt_BiPtSignalTriggerEvent(const GUID *id, void *data, DWORD len) { (void)id; (void)data; (void)len; return 0; }
+static WINAPI NTSTATUS tt_BiPtSignalTriggerEventEx(const GUID *id, void *data, DWORD len, DWORD flags) { (void)id; (void)data; (void)len; (void)flags; return 0; }
+
+/* Psm* Process State Manager APIs */
+static WINAPI NTSTATUS tt_PsmQueryCurrentAppState(HANDLE proc, DWORD *state)
+{
+    (void)proc;
+    if (!state || !tt_mem_writable(state, sizeof(*state))) return (NTSTATUS)0xC000000D;
+    *state = 1; /* PsmAppStateActive */
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmIsProcessInApplication(HANDLE proc, const WCHAR *app, BOOLEAN *in_app)
+{
+    (void)proc; (void)app;
+    if (!in_app || !tt_mem_writable(in_app, sizeof(*in_app))) return (NTSTATUS)0xC000000D;
+    *in_app = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmIsProcessInApplication2(HANDLE proc, const WCHAR *app, DWORD flags, BOOLEAN *in_app)
+{
+    (void)flags;
+    return tt_PsmIsProcessInApplication(proc, app, in_app);
+}
+static WINAPI NTSTATUS tt_PsmRegisterAppStateChangeNotification(void *routine, void *context, void **registration)
+{
+    return tt_RegisterAppStateChangeNotification(routine, context, registration) == 0 ? 0 : (NTSTATUS)0xC000000D;
+}
+static WINAPI void tt_PsmUnregisterAppStateChangeNotification(void *registration)
+{
+    tt_UnregisterAppStateChangeNotification(registration);
+}
+static WINAPI NTSTATUS tt_PsmTimerInitialize(void **timer)
+{
+    if (!timer || !tt_mem_writable(timer, sizeof(*timer))) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    uintptr_t h = g_psm_next_timer++;
+    g_psm_timers.push_back({ h, PsmTimerRec{} });
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    *timer = (void *)h;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmTimerStart(void *timer, uint64_t limit_100ns)
+{
+    if (!timer) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    for (auto &p : g_psm_timers) {
+        if (p.first == (uintptr_t)timer) {
+            p.second.start_ns = cm_mono_ns();
+            p.second.limit_ns = limit_100ns * 100ull;
+            p.second.running = true;
+            pthread_mutex_unlock(&g_bi_psm_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    return (NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */;
+}
+static WINAPI NTSTATUS tt_PsmTimerElapsedResourceTimeGet(void *timer, uint64_t *elapsed_100ns)
+{
+    if (!elapsed_100ns || !tt_mem_writable(elapsed_100ns, sizeof(*elapsed_100ns))) return (NTSTATUS)0xC000000D;
+    *elapsed_100ns = 0;
+    if (!timer) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    for (const auto &p : g_psm_timers) {
+        if (p.first == (uintptr_t)timer) {
+            if (p.second.running) {
+                uint64_t now = cm_mono_ns();
+                *elapsed_100ns = (now > p.second.start_ns) ? (now - p.second.start_ns) / 100ull : 0;
+            }
+            pthread_mutex_unlock(&g_bi_psm_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    return (NTSTATUS)0xC0000008;
+}
+static WINAPI NTSTATUS tt_PsmTimerRemainingResourceTimeGet(void *timer, uint64_t *rem_100ns)
+{
+    if (!rem_100ns || !tt_mem_writable(rem_100ns, sizeof(*rem_100ns))) return (NTSTATUS)0xC000000D;
+    *rem_100ns = 0;
+    if (!timer) return (NTSTATUS)0xC000000D;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    for (const auto &p : g_psm_timers) {
+        if (p.first == (uintptr_t)timer) {
+            if (p.second.running) {
+                uint64_t now = cm_mono_ns();
+                uint64_t elapsed = (now > p.second.start_ns) ? (now - p.second.start_ns) : 0;
+                *rem_100ns = (p.second.limit_ns > elapsed) ? (p.second.limit_ns - elapsed) / 100ull : 0;
+            }
+            pthread_mutex_unlock(&g_bi_psm_lock);
+            return 0;
+        }
+    }
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    return (NTSTATUS)0xC0000008;
+}
+static WINAPI NTSTATUS tt_PsmTimerCleanup(void *timer)
+{
+    if (!timer) return 0;
+    pthread_mutex_lock(&g_bi_psm_lock);
+    for (auto it = g_psm_timers.begin(); it != g_psm_timers.end(); ++it) {
+        if (it->first == (uintptr_t)timer) { g_psm_timers.erase(it); break; }
+    }
+    pthread_mutex_unlock(&g_bi_psm_lock);
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_PsmApplyTaskCompletion(void *a1, void *a2) { (void)a1; (void)a2; return 0; }
+static WINAPI NTSTATUS tt_PsmBlockAppStateChangeCompletion(void *a1) { (void)a1; return 0; }
+static WINAPI NTSTATUS tt_PsmDisconnect(void *a1) { (void)a1; return 0; }
+static WINAPI NTSTATUS tt_PsmGetSessionInfo(DWORD sid, void *buf, DWORD *len)
+{
+    (void)sid; (void)buf;
+    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmInitializeExtension(void *a1, void *a2) { (void)a1; (void)a2; return 0; }
+static WINAPI NTSTATUS tt_PsmQueryApplicationInformation(void *a1, DWORD cls, void *buf, DWORD len, DWORD *ret_len)
+{
+    (void)a1; (void)cls; (void)buf; (void)len;
+    if (ret_len && tt_mem_writable(ret_len, sizeof(*ret_len))) *ret_len = 0;
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationInformation2(void *a1, void *a2, DWORD cls, void *buf, DWORD len, DWORD *ret_len)
+{
+    (void)a2;
+    return tt_PsmQueryApplicationInformation(a1, cls, buf, len, ret_len);
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationInterferenceCount(void *a1, DWORD *count)
+{
+    (void)a1;
+    if (!count || !tt_mem_writable(count, sizeof(*count))) return (NTSTATUS)0xC000000D;
+    *count = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationInterferenceCount2(void *a1, void *a2, DWORD *count)
+{
+    (void)a2;
+    return tt_PsmQueryApplicationInterferenceCount(a1, count);
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationList(void *a1, void *buf, DWORD *len)
+{
+    (void)a1; (void)buf;
+    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationList2(void *a1, void *a2, void *buf, DWORD *len)
+{
+    (void)a2;
+    return tt_PsmQueryApplicationList(a1, buf, len);
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationProperties(void *a1, void *props, DWORD *len)
+{
+    (void)a1; (void)props;
+    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationProperties2(void *a1, void *a2, void *props, DWORD *len)
+{
+    (void)a2;
+    return tt_PsmQueryApplicationProperties(a1, props, len);
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationProperties3(void *a1, void *a2, DWORD flags, void *props, DWORD *len)
+{
+    (void)a2; (void)flags;
+    return tt_PsmQueryApplicationProperties(a1, props, len);
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationPropertiesByUser(void *sid, void *a2, void *props, DWORD *len)
+{
+    (void)sid;
+    return tt_PsmQueryApplicationProperties(a2, props, len);
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationResourceUsage(void *a1, void *usage, DWORD *len)
+{
+    (void)a1; (void)usage;
+    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationResourceUsage2(void *a1, void *a2, void *usage, DWORD *len)
+{
+    (void)a2;
+    return tt_PsmQueryApplicationResourceUsage(a1, usage, len);
+}
+static WINAPI NTSTATUS tt_PsmQueryApplicationResourceUsageForTimer(void *timer, void *usage, DWORD *len)
+{
+    return tt_PsmQueryApplicationResourceUsage(timer, usage, len);
+}
+static WINAPI NTSTATUS tt_PsmQueryMaxMemoryUsage(void *a1, uint64_t *bytes)
+{
+    (void)a1;
+    if (bytes && tt_mem_writable(bytes, sizeof(*bytes))) *bytes = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmQueryMaxMemoryUsage2(void *a1, void *a2, uint64_t *bytes) { (void)a2; return tt_PsmQueryMaxMemoryUsage(a1, bytes); }
+static WINAPI NTSTATUS tt_PsmQueryMemoryUsage(void *a1, uint64_t *bytes) { return tt_PsmQueryMaxMemoryUsage(a1, bytes); }
+static WINAPI NTSTATUS tt_PsmQueryMemoryUsage2(void *a1, void *a2, uint64_t *bytes) { (void)a2; return tt_PsmQueryMaxMemoryUsage(a1, bytes); }
+static WINAPI NTSTATUS tt_PsmQueryMemoryUsageByUser(void *sid, uint64_t *bytes) { return tt_PsmQueryMaxMemoryUsage(sid, bytes); }
+static WINAPI NTSTATUS tt_PsmQuerySharedCommitByUser(void *sid, uint64_t *bytes) { return tt_PsmQueryMaxMemoryUsage(sid, bytes); }
+static WINAPI NTSTATUS tt_PsmQueryProcessList(void *a1, DWORD *pids, DWORD *count)
+{
+    (void)a1; (void)pids;
+    if (count && tt_mem_writable(count, sizeof(*count))) *count = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmQueryProcessList2(void *a1, void *a2, DWORD *pids, DWORD *count) { (void)a2; return tt_PsmQueryProcessList(a1, pids, count); }
+static WINAPI NTSTATUS tt_PsmQueryTaskCompletionInformation(void *a1, void *info, DWORD *len)
+{
+    (void)a1; (void)info;
+    if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmQueryTaskCompletionInformation2(void *a1, void *a2, void *info, DWORD *len)
+{
+    (void)a2;
+    return tt_PsmQueryTaskCompletionInformation(a1, info, len);
+}
+static WINAPI NTSTATUS tt_PsmRegisterAppPriorityNotification(void *cb, void *ctx, void **reg)
+{
+    return tt_RegisterAppStateChangeNotification(cb, ctx, reg) == 0 ? 0 : (NTSTATUS)0xC000000D;
+}
+static WINAPI NTSTATUS tt_PsmRegisterApplicationNotification(void *a1, void *cb, void *ctx, void **reg)
+{
+    (void)a1;
+    return tt_RegisterAppStateChangeNotification(cb, ctx, reg) == 0 ? 0 : (NTSTATUS)0xC000000D;
+}
+static WINAPI NTSTATUS tt_PsmRegisterApplicationNotification2(void *a1, void *a2, void *cb, void *ctx, void **reg)
+{
+    (void)a1; (void)a2;
+    return tt_RegisterAppStateChangeNotification(cb, ctx, reg) == 0 ? 0 : (NTSTATUS)0xC000000D;
+}
+static WINAPI NTSTATUS tt_PsmRegisterDynamicProcess(HANDLE proc, void *info) { (void)proc; (void)info; return 0; }
+static WINAPI NTSTATUS tt_PsmRegisterKeyNotification(void *key, void *cb, void *ctx, void **reg)
+{
+    (void)key;
+    return tt_RegisterAppStateChangeNotification(cb, ctx, reg) == 0 ? 0 : (NTSTATUS)0xC000000D;
+}
+static WINAPI NTSTATUS tt_PsmRegisterManagerType(DWORD type, void **handle)
+{
+    (void)type;
+    if (handle && tt_mem_writable(handle, sizeof(*handle))) *handle = (void *)(uintptr_t)0x504D0001u;
+    return 0;
+}
+static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsage(void *a1) { (void)a1; return 0; }
+static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsage2(void *a1, void *a2) { (void)a1; (void)a2; return 0; }
+static WINAPI NTSTATUS tt_PsmResetMaxMemoryUsageByUser(void *sid) { (void)sid; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationPriority(void *a1, DWORD prio) { (void)a1; (void)prio; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationPriority2(void *a1, void *a2, DWORD prio) { (void)a1; (void)a2; (void)prio; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationProperties(void *a1, void *props) { (void)a1; (void)props; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationProperties2(void *a1, void *a2, void *props) { (void)a1; (void)a2; (void)props; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationProperties3(void *a1, void *a2, DWORD flags, void *props) { (void)a1; (void)a2; (void)flags; (void)props; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationPropertiesByUser(void *sid, void *a2, void *props) { (void)sid; (void)a2; (void)props; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationState(void *a1, DWORD state) { (void)a1; (void)state; return 0; }
+static WINAPI NTSTATUS tt_PsmSetApplicationState2(void *a1, void *a2, DWORD state) { (void)a1; (void)a2; (void)state; return 0; }
+static WINAPI NTSTATUS tt_PsmShutdownApplication(void *a1, DWORD flags) { (void)a1; (void)flags; return 0; }
+static WINAPI NTSTATUS tt_PsmUnblockAppStateChangeCompletion(void *a1) { (void)a1; return 0; }
+static WINAPI NTSTATUS tt_PsmWaitForAppResume(void *a1, DWORD timeout_ms) { (void)a1; (void)timeout_ms; return 0; }
+
 TT_EXPORTS("coremessaging", coremessaging,
+    TT_X(CoreUICallComputeMaximumMessageSize),
+    TT_X(CoreUICallCreateConversationHost),
+    TT_X(CoreUICallCreateEndpointHost),
+    TT_X(CoreUICallCreateEndpointHostWithSendPriority),
+    TT_X(CoreUICallGetAddressOfParameterInBuffer),
+    TT_X(CoreUICallReceive),
+    TT_X(CoreUICallSend),
+    TT_X(CoreUICallSendVaList),
+    TT_X(CoreUIConfigureTestHost),
+    TT_X(CoreUIConfigureUserIntegration),
+    TT_X(CoreUICreate),
+    TT_X(CoreUICreateAnonymousStream),
+    TT_X(CoreUICreateEx),
+    TT_X(CoreUIInitializeTestService),
+    TT_X(CoreUIOpenExisting),
+    TT_X(CoreUIRouteToTestRegistrar),
+    TT_X(CoreUIUninitializeTestService),
     TT_X(CreateDispatcherQueueController),
+    TT_X(CreateDispatcherQueueForCurrentThread),
+    TT_X(GetDispatcherQueueForCurrentThread),
+    TT_X(MsgBlobCreateShared),
+    TT_X(MsgBlobCreateStack),
+    TT_X(MsgBufferShare),
+    TT_X(MsgRelease),
+    TT_X(MsgStringCreateShared),
+    TT_X(MsgStringCreateStack),
+    { "ServiceMain", (void *)tt_cm_ServiceMain },
+    { "SvchostPushServiceGlobals", (void *)tt_cm_SvchostPushServiceGlobals },
     { "DllCanUnloadNow", (void *)tt_cm_DllCanUnloadNow },
-    { "DllGetActivationFactory", (void *)tt_cm_DllGetActivationFactory })
+    { "DllGetActivationFactory", (void *)tt_cm_DllGetActivationFactory },
+    { "DllGetClassObject", (void *)tt_ta_DllGetClassObject })
 
 TT_EXPORTS("twinapi.appcore", twinapi_appcore,
     TT_X(RegisterAppStateChangeNotification),
     TT_X(UnregisterAppStateChangeNotification),
     TT_X(RegisterAppConstrainedChangeNotification),
     TT_X(UnregisterAppConstrainedChangeNotification),
+    TT_X(ValidateSystemShutdown),
+    TT_X(BiActivateWorkItemForUser),
+    TT_X(BiChangeApplicationStateForPackageName),
+    TT_X(BiChangeApplicationStateForPackageNameForUser),
+    TT_X(BiChangeApplicationStateForPsmKey),
+    TT_X(BiChangeApplicationStateForPsmKeyForUser),
+    TT_X(BiChangeSessionState),
+    TT_X(BiChangeUserState),
+    TT_X(BiEnumerateWorkItemsForPackageNameAndUser),
+    TT_X(BiGetActiveBackgroundTasksEvent),
+    TT_X(BiGetActiveBackgroundTasksEventForUser),
+    TT_X(BiGetCancellationTimeoutInMs),
+    TT_X(BiIsApplicationTerminateSensitive),
+    TT_X(BiIsApplicationTerminateSensitiveForUser),
+    TT_X(BiNotifyNewSession),
+    TT_X(BiNotifyNewSessionComplete),
+    TT_X(BiNotifyNewUser),
+    TT_X(BiPlmFreeMemory),
+    TT_X(BiPtActivateDeferredWorkItem),
+    TT_X(BiPtActivateInBackground),
+    TT_X(BiPtActivateInBackgroundEx),
+    TT_X(BiPtActivateWorkItem),
+    TT_X(BiPtAssociateActivationProxy),
+    TT_X(BiPtAssociateApplicationEntryPoint),
+    TT_X(BiPtAssociateApplicationExtensionClass),
+    TT_X(BiPtCancelWorkItem),
+    TT_X(BiPtCancelWorkItemEx),
+    TT_X(BiPtCreateEvent),
+    TT_X(BiPtCreateEventForApp),
+    TT_X(BiPtCreateEventForPackageName),
+    TT_X(BiPtDeleteEvent),
+    TT_X(BiPtDisableWorkItem),
+    TT_X(BiPtDisassociateWorkItem),
+    TT_X(BiPtDisassociateWorkItemEx),
+    TT_X(BiPtEnableWorkItem),
+    TT_X(BiPtEnumerateBrokeredEvents),
+    TT_X(BiPtEnumerateBrokeredEventsEx),
+    TT_X(BiPtEnumerateWorkItemsForPackageName),
+    TT_X(BiPtEnumerateWorkItemsForPackageNameEx),
+    TT_X(BiPtFreeMemory),
+    TT_X(BiPtGetStatusStateNameFromBrokerEventId),
+    TT_X(BiPtQueryBrokerEventId),
+    TT_X(BiPtQueryBrokeredEvent),
+    TT_X(BiPtQuerySystemStateBroadcastChannels),
+    TT_X(BiPtQueryWorkItem),
+    TT_X(BiPtQueryWorkItemEx),
+    TT_X(BiPtQueryWorkItemStatusStateName),
+    TT_X(BiPtSignalEvent),
+    TT_X(BiPtSignalEventEx),
+    TT_X(BiPtSignalMultipleEvents),
+    TT_X(BiPtSignalTriggerEvent),
+    TT_X(BiPtSignalTriggerEventEx),
+    TT_X(BiQueryWorkItemForUser),
+    TT_X(BiResetActiveSessionForPackage),
+    TT_X(BiResetActiveUserForPackage),
+    TT_X(BiSetActiveSessionForPackage),
+    TT_X(BiSetActiveUserForPackage),
+    TT_X(BiTerminateApplicationHost),
+    TT_X(BiTerminateApplicationHost2),
+    TT_X(BiTerminateApplicationHostForUser),
+    TT_X(BiUpdateBackgroundAccessApplicationsForUser),
+    TT_X(BiUpdateLockScreenApplications),
+    TT_X(PsmApplyTaskCompletion),
+    TT_X(PsmBlockAppStateChangeCompletion),
+    TT_X(PsmDisconnect),
+    TT_X(PsmGetSessionInfo),
+    TT_X(PsmInitializeExtension),
+    TT_X(PsmIsProcessInApplication),
+    TT_X(PsmIsProcessInApplication2),
+    TT_X(PsmQueryApplicationInformation),
+    TT_X(PsmQueryApplicationInformation2),
+    TT_X(PsmQueryApplicationInterferenceCount),
+    TT_X(PsmQueryApplicationInterferenceCount2),
+    TT_X(PsmQueryApplicationList),
+    TT_X(PsmQueryApplicationList2),
+    TT_X(PsmQueryApplicationProperties),
+    TT_X(PsmQueryApplicationProperties2),
+    TT_X(PsmQueryApplicationProperties3),
+    TT_X(PsmQueryApplicationPropertiesByUser),
+    TT_X(PsmQueryApplicationResourceUsage),
+    TT_X(PsmQueryApplicationResourceUsage2),
+    TT_X(PsmQueryApplicationResourceUsageForTimer),
+    TT_X(PsmQueryCurrentAppState),
+    TT_X(PsmQueryMaxMemoryUsage),
+    TT_X(PsmQueryMaxMemoryUsage2),
+    TT_X(PsmQueryMemoryUsage),
+    TT_X(PsmQueryMemoryUsage2),
+    TT_X(PsmQueryMemoryUsageByUser),
+    TT_X(PsmQueryProcessList),
+    TT_X(PsmQueryProcessList2),
+    TT_X(PsmQuerySharedCommitByUser),
+    TT_X(PsmQueryTaskCompletionInformation),
+    TT_X(PsmQueryTaskCompletionInformation2),
+    TT_X(PsmRegisterAppPriorityNotification),
+    TT_X(PsmRegisterAppStateChangeNotification),
+    TT_X(PsmRegisterApplicationNotification),
+    TT_X(PsmRegisterApplicationNotification2),
+    TT_X(PsmRegisterDynamicProcess),
+    TT_X(PsmRegisterKeyNotification),
+    TT_X(PsmRegisterManagerType),
+    TT_X(PsmResetMaxMemoryUsage),
+    TT_X(PsmResetMaxMemoryUsage2),
+    TT_X(PsmResetMaxMemoryUsageByUser),
+    TT_X(PsmSetApplicationPriority),
+    TT_X(PsmSetApplicationPriority2),
+    TT_X(PsmSetApplicationProperties),
+    TT_X(PsmSetApplicationProperties2),
+    TT_X(PsmSetApplicationProperties3),
+    TT_X(PsmSetApplicationPropertiesByUser),
+    TT_X(PsmSetApplicationState),
+    TT_X(PsmSetApplicationState2),
+    TT_X(PsmShutdownApplication),
+    TT_X(PsmTimerCleanup),
+    TT_X(PsmTimerElapsedResourceTimeGet),
+    TT_X(PsmTimerInitialize),
+    TT_X(PsmTimerRemainingResourceTimeGet),
+    TT_X(PsmTimerStart),
+    TT_X(PsmUnblockAppStateChangeCompletion),
+    TT_X(PsmUnregisterAppStateChangeNotification),
+    TT_X(PsmWaitForAppResume),
     { "DllCanUnloadNow", (void *)tt_ta_DllCanUnloadNow },
     { "DllGetActivationFactory", (void *)tt_ta_DllGetActivationFactory },
     { "DllGetClassObject", (void *)tt_ta_DllGetClassObject })

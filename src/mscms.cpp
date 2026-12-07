@@ -16,6 +16,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -1806,37 +1807,157 @@ static WINAPI BOOL tt_EnumColorProfilesA(LPCSTR machine, ENUMTYPEA_ *record, BYT
 
 /* ------------------------------------------------------------------ WCS APIs */
 
+namespace {
+std::unordered_map<std::string, BOOL> g_wcs_per_user;
+std::unordered_map<std::string, std::u16string> g_wcs_default_profiles;
+DWORD g_wcs_default_intent[2] = { 0, 0 };
+BOOL g_wcs_cal_enabled = FALSE;
+std::unordered_map<uintptr_t, std::string> g_displays;
+uintptr_t g_next_display = 0x44530001u;
+std::unordered_map<std::string, std::vector<BYTE>> g_device_configs;
+std::unordered_map<uintptr_t, bool> g_dccw_lists;
+uintptr_t g_next_dccw_list = 0x44430001u;
+
+std::string wcs_profile_key(int scope, LPCWSTR device, int type, int sub, DWORD id)
+{
+    std::string k = std::to_string(scope) + "|" + std::to_string(type) + "|" + std::to_string(sub) + "|" + std::to_string(id) + "|";
+    if (device && tt_mem_readable(device, sizeof(WCHAR)) && device[0]) {
+        tt::U8 u(device);
+        k += u.c_str();
+    }
+    return k;
+}
+
+std::string wcs_per_user_key(LPCWSTR device, DWORD cls)
+{
+    std::string k = std::to_string(cls) + "|";
+    if (device && tt_mem_readable(device, sizeof(WCHAR)) && device[0]) {
+        tt::U8 u(device);
+        k += u.c_str();
+    }
+    return k;
+}
+
+DWORD wcs_cdt_bytes_per_channel(DWORD cdt)
+{
+    switch (cdt) {
+    case 1: /* COLOR_BYTE */ return 1;
+    case 2: /* COLOR_WORD */ return 2;
+    case 3: /* COLOR_FLOAT */ return 4;
+    case 4: /* COLOR_S2DOT13FIXED */ return 2;
+    case 7: /* COLOR_FLOAT16 */ return 2;
+    default: return 0;
+    }
+}
+
+double wcs_read_channel(const BYTE *p, DWORD cdt, DWORD ch)
+{
+    switch (cdt) {
+    case 1: return p[ch] / 255.0;
+    case 2: { uint16_t v = 0; memcpy(&v, p + (size_t)ch * 2, 2); return v / 65535.0; }
+    case 3: { float v = 0.0f; memcpy(&v, p + (size_t)ch * 4, 4); return (double)v; }
+    case 4: { int16_t v = 0; memcpy(&v, p + (size_t)ch * 2, 2); return v / 8192.0; }
+    default: return 0.0;
+    }
+}
+
+void wcs_write_channel(BYTE *p, DWORD cdt, DWORD ch, double val)
+{
+    double cl = std::clamp(val, 0.0, 1.0);
+    switch (cdt) {
+    case 1: p[ch] = (BYTE)llround(cl * 255.0); break;
+    case 2: { uint16_t v = (uint16_t)llround(cl * 65535.0); memcpy(p + (size_t)ch * 2, &v, 2); break; }
+    case 3: { float v = (float)val; memcpy(p + (size_t)ch * 4, &v, 4); break; }
+    case 4: { int16_t v = (int16_t)std::clamp<long long>(llround(val * 8192.0), -32768, 32767); memcpy(p + (size_t)ch * 2, &v, 2); break; }
+    default: break;
+    }
+}
+} // anonymous namespace
+
 static WINAPI BOOL tt_WcsGetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL *use)
 {
-    (void)device; (void)cls;
     if (!use || !tt_mem_writable(use, sizeof(*use))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *use = FALSE;
+    if (!device || !tt_mem_readable(device, sizeof(WCHAR)) || !device[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string k = wcs_per_user_key(device, cls);
+    tt::ScopedLock lk(g_cms_lock);
+    auto it = g_wcs_per_user.find(k);
+    *use = (it != g_wcs_per_user.end()) ? it->second : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WcsSetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL use)
+{
+    if (!device || !tt_mem_readable(device, sizeof(WCHAR)) || !device[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string k = wcs_per_user_key(device, cls);
+    tt::ScopedLock lk(g_cms_lock);
+    g_wcs_per_user[k] = use ? TRUE : FALSE;
     return TRUE;
 }
 
 static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, int type, int sub, DWORD id, DWORD *size)
 {
-    (void)scope; (void)device; (void)type; (void)sub; (void)id;
-    if (!size || !tt_mem_writable(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (scope < 0 || scope > 1 || !size || !tt_mem_writable(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string k = wcs_profile_key(scope, device, type, sub, id);
+    tt::ScopedLock lk(g_cms_lock);
+    auto it = g_wcs_default_profiles.find(k);
+    if (it != g_wcs_default_profiles.end()) {
+        *size = (DWORD)((it->second.size() + 1) * sizeof(WCHAR));
+        return TRUE;
+    }
     *size = (DWORD)sizeof(u"" SRGB_NAME);
     return TRUE;
 }
 
 static WINAPI BOOL tt_WcsGetDefaultColorProfile(int scope, LPCWSTR device, int type, int sub, DWORD id, DWORD size, LPWSTR buf)
 {
-    (void)scope; (void)device; (void)type; (void)sub; (void)id;
-    static const char16_t name[] = u"" SRGB_NAME;
-    if (!buf || size < sizeof name) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(buf, sizeof name)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (scope < 0 || scope > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string prof = u"" SRGB_NAME;
+    {
+        std::string k = wcs_profile_key(scope, device, type, sub, id);
+        tt::ScopedLock lk(g_cms_lock);
+        auto it = g_wcs_default_profiles.find(k);
+        if (it != g_wcs_default_profiles.end()) prof = it->second;
+    }
+    DWORD need = (DWORD)((prof.size() + 1) * sizeof(WCHAR));
+    if (!buf || size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     free(srgb_path());
-    memcpy(buf, name, sizeof name);
+    memcpy(buf, prof.c_str(), need);
     return TRUE;
+}
+
+static WINAPI BOOL tt_WcsSetDefaultColorProfile(int scope, LPCWSTR device, int type, int sub, DWORD id, LPCWSTR profile_name)
+{
+    if (scope < 0 || scope > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string k = wcs_profile_key(scope, device, type, sub, id);
+    tt::ScopedLock lk(g_cms_lock);
+    if (!profile_name) {
+        g_wcs_default_profiles.erase(k);
+        return TRUE;
+    }
+    if (!tt_mem_readable(profile_name, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string p;
+    for (size_t i = 0; i < 512 && profile_name[i]; i++) p.push_back((char16_t)profile_name[i]);
+    if (p.empty()) g_wcs_default_profiles.erase(k);
+    else g_wcs_default_profiles[k] = std::move(p);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WcsAssociateColorProfileWithDevice(DWORD scope, LPCWSTR profile, LPCWSTR device)
+{
+    if (scope > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_AssociateColorProfileWithDeviceW(nullptr, profile, device);
+}
+
+static WINAPI BOOL tt_WcsDisassociateColorProfileFromDevice(DWORD scope, LPCWSTR profile, LPCWSTR device)
+{
+    if (scope > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_DisassociateColorProfileFromDeviceW(nullptr, profile, device);
 }
 
 static WINAPI BOOL tt_WcsEnumColorProfilesSize(DWORD scope, ENUMTYPEW_ *record, DWORD *size)
 {
-    (void)scope;
-    if (!record || !size || !tt_mem_writable(size, sizeof(*size))) {
+    if (scope > 1 || !record || !size || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1846,13 +1967,32 @@ static WINAPI BOOL tt_WcsEnumColorProfilesSize(DWORD scope, ENUMTYPEW_ *record, 
     return TRUE;
 }
 
+static WINAPI BOOL tt_WcsEnumColorProfiles(DWORD scope, ENUMTYPEW_ *record, BYTE *buf, DWORD size, DWORD *nprofiles)
+{
+    if (scope > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD sz = size;
+    return tt_EnumColorProfilesW(nullptr, record, buf, &sz, nprofiles);
+}
+
 static WINAPI BOOL tt_WcsGetDefaultRenderingIntent(DWORD scope, DWORD *intent)
 {
     if (scope > 1 || !intent || !tt_mem_writable(intent, sizeof(*intent))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *intent = 0; /* INTENT_PERCEPTUAL */
+    tt::ScopedLock lk(g_cms_lock);
+    *intent = g_wcs_default_intent[scope];
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WcsSetDefaultRenderingIntent(DWORD scope, DWORD intent)
+{
+    if (scope > 1 || intent > 3) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_cms_lock);
+    g_wcs_default_intent[scope] = intent;
     return TRUE;
 }
 
@@ -1862,7 +2002,104 @@ static WINAPI BOOL tt_WcsGetCalibrationManagementState(BOOL *enabled)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *enabled = FALSE;
+    tt::ScopedLock lk(g_cms_lock);
+    *enabled = g_wcs_cal_enabled;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WcsSetCalibrationManagementState(BOOL enabled)
+{
+    tt::ScopedLock lk(g_cms_lock);
+    g_wcs_cal_enabled = enabled ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WcsGpCanInstallOrUninstallProfiles(BOOL *can_install)
+{
+    if (!can_install || !tt_mem_writable(can_install, sizeof(*can_install))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *can_install = TRUE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WcsCheckColors(HANDLE h, DWORD ncolors, DWORD n_in_ch, DWORD cdt_in,
+                                     DWORD cb_in, void *in_data, BYTE *result)
+{
+    TransformObj *t = get_transform(h);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD bpc = wcs_cdt_bytes_per_channel(cdt_in);
+    if (!bpc || !n_in_ch || n_in_ch > 8 || !in_data || !result) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint64_t need_in = (uint64_t)ncolors * (uint64_t)n_in_ch * (uint64_t)bpc;
+    if (need_in > cb_in || (cb_in && !tt_mem_readable(in_data, cb_in)) || (ncolors && !tt_mem_writable(result, ncolors))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const BYTE *sp = (const BYTE *)in_data;
+    size_t stride = (size_t)n_in_ch * bpc;
+    for (DWORD i = 0; i < ncolors; i++) {
+        const BYTE *c = sp + (size_t)i * stride;
+        double rgb_in[3] = {
+            wcs_read_channel(c, cdt_in, 0),
+            n_in_ch > 1 ? wcs_read_channel(c, cdt_in, 1) : wcs_read_channel(c, cdt_in, 0),
+            n_in_ch > 2 ? wcs_read_channel(c, cdt_in, 2) : wcs_read_channel(c, cdt_in, 0)
+        };
+        double xyz[3], rgb_out[3];
+        COLOR_ col = {};
+        col.rgb.red = (WORD)std::clamp<long long>(llround(rgb_in[0] * 65535.0), 0, 65535);
+        col.rgb.green = (WORD)std::clamp<long long>(llround(rgb_in[1] * 65535.0), 0, 65535);
+        col.rgb.blue = (WORD)std::clamp<long long>(llround(rgb_in[2] * 65535.0), 0, 65535);
+        color_to_xyz(t->src, col, COLOR_RGB_, xyz);
+        double ex = xyz_to_rgb(t->dst, xyz, rgb_out);
+        result[i] = ex <= 1e-4 ? 0 : (BYTE)std::clamp<int>((int)llround(ex * 255.0), 1, 255);
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WcsTranslateColors(HANDLE h, DWORD ncolors, DWORD n_in_ch, DWORD cdt_in, DWORD cb_in, void *in_data,
+                                         DWORD n_out_ch, DWORD cdt_out, DWORD cb_out, void *out_data)
+{
+    TransformObj *t = get_transform(h);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    DWORD ibpc = wcs_cdt_bytes_per_channel(cdt_in), obpc = wcs_cdt_bytes_per_channel(cdt_out);
+    if (!ibpc || !obpc || !n_in_ch || n_in_ch > 8 || !n_out_ch || n_out_ch > 8 || !in_data || !out_data) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint64_t need_in = (uint64_t)ncolors * (uint64_t)n_in_ch * (uint64_t)ibpc;
+    uint64_t need_out = (uint64_t)ncolors * (uint64_t)n_out_ch * (uint64_t)obpc;
+    if (need_in > cb_in || need_out > cb_out ||
+        (cb_in && !tt_mem_readable(in_data, cb_in)) ||
+        (cb_out && !tt_mem_writable(out_data, cb_out))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const BYTE *sp = (const BYTE *)in_data;
+    BYTE *dp = (BYTE *)out_data;
+    size_t istr = (size_t)n_in_ch * ibpc, ostr = (size_t)n_out_ch * obpc;
+    for (DWORD i = 0; i < ncolors; i++) {
+        const BYTE *in_c = sp + (size_t)i * istr;
+        BYTE *out_c = dp + (size_t)i * ostr;
+        double r = wcs_read_channel(in_c, cdt_in, 0);
+        double g = n_in_ch > 1 ? wcs_read_channel(in_c, cdt_in, 1) : r;
+        double b = n_in_ch > 2 ? wcs_read_channel(in_c, cdt_in, 2) : r;
+        COLOR_ cin = {}, cout_ = {};
+        cin.rgb.red = (WORD)std::clamp<long long>(llround(r * 65535.0), 0, 65535);
+        cin.rgb.green = (WORD)std::clamp<long long>(llround(g * 65535.0), 0, 65535);
+        cin.rgb.blue = (WORD)std::clamp<long long>(llround(b * 65535.0), 0, 65535);
+        double xyz[3];
+        color_to_xyz(t->src, cin, COLOR_RGB_, xyz);
+        xyz_to_color(t->dst, xyz, COLOR_RGB_, cout_);
+        double out_vals[3] = { cout_.rgb.red / 65535.0, cout_.rgb.green / 65535.0, cout_.rgb.blue / 65535.0 };
+        for (DWORD ch = 0; ch < n_out_ch; ch++) {
+            double v = (ch < 3) ? out_vals[ch] : ((ch < n_in_ch) ? wcs_read_channel(in_c, cdt_in, ch) : 1.0);
+            wcs_write_channel(out_c, cdt_out, ch, v);
+        }
+    }
     return TRUE;
 }
 
@@ -2394,6 +2631,256 @@ static WINAPI BOOL tt_SpoolerCopyFileEvent(LPWSTR printer, LPWSTR key, DWORD eve
     return TRUE;
 }
 
+/* ------------------------------------------------------------------ Internal / Display / ColorCpl / Dccw APIs */
+
+static WINAPI HANDLE tt_OpenDisplay(LPCWSTR machine, LPCWSTR name, DWORD access, DWORD flags)
+{
+    (void)access; (void)flags;
+    if (machine && tt_mem_readable(machine, sizeof(WCHAR)) && machine[0]) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return nullptr;
+    }
+    if (!name || !tt_mem_readable(name, sizeof(WCHAR)) || !name[0]) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    tt::U8 u(name);
+    tt::ScopedLock lk(g_cms_lock);
+    uintptr_t h = g_next_display++;
+    if (!h) h = g_next_display = 0x44530001u;
+    g_displays[h] = u.c_str();
+    return (HANDLE)h;
+}
+
+static WINAPI BOOL tt_CloseDisplay(HANDLE h)
+{
+    if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock lk(g_cms_lock);
+    if (!g_displays.erase((uintptr_t)h)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DeviceRenameEvent(LPCWSTR old_name, LPCWSTR new_name, DWORD flags)
+{
+    (void)flags;
+    if (!old_name || !new_name || !tt_mem_readable(old_name, sizeof(WCHAR)) || !tt_mem_readable(new_name, sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternalGetDeviceConfig(LPCWSTR machine, LPCWSTR device, DWORD cls, DWORD type, void *data, DWORD *size)
+{
+    if (machine && tt_mem_readable(machine, sizeof(WCHAR)) && machine[0]) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    if (!device || !tt_mem_readable(device, sizeof(WCHAR)) || !size || !tt_mem_writable(size, sizeof(*size))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt::U8(device).c_str();
+    tt::ScopedLock lk(g_cms_lock);
+    auto it = g_device_configs.find(k);
+    if (it == g_device_configs.end()) {
+        *size = 0;
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    DWORD need = (DWORD)it->second.size();
+    if (!data || *size < need) {
+        *size = need;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (need && !tt_mem_writable(data, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (need) memcpy(data, it->second.data(), need);
+    *size = need;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternalSetDeviceConfig(LPCWSTR machine, LPCWSTR device, DWORD cls, DWORD type, void *data, DWORD size)
+{
+    if (machine && tt_mem_readable(machine, sizeof(WCHAR)) && machine[0]) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    if (!device || !tt_mem_readable(device, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (size && (!data || !tt_mem_readable(data, size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (size > 16u * 1024u * 1024u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt::U8(device).c_str();
+    tt::ScopedLock lk(g_cms_lock);
+    if (size) g_device_configs[k].assign((const BYTE *)data, (const BYTE *)data + size);
+    else g_device_configs.erase(k);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternalGetPS2CSAFromLCS(LOGCOLORSPACEW_ *lcs, BYTE *buf, DWORD *size, BOOL *binary)
+{
+    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) || !size || !tt_mem_writable(size, sizeof(*size))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (binary && !tt_mem_writable(binary, sizeof(*binary))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (binary) *binary = FALSE;
+    static const char csa[] = "[ /CIEBasedABC << /DecodeLMN [ {2.2 exp} bind dup dup ] /MatrixLMN [ 0.4361 0.2225 0.0139 0.3851 0.7169 0.0971 0.1431 0.0606 0.7142 ] /WhitePoint [ 0.9642 1.0 0.8249 ] >> ]";
+    DWORD need = (DWORD)sizeof(csa);
+    if (!buf || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memcpy(buf, csa, need);
+    *size = need;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternalGetPS2ColorRenderingDictionary(HANDLE h, DWORD intent, BYTE *buf, DWORD *size, BOOL *binary)
+{
+    return tt_GetPS2ColorRenderingDictionary(h, intent, buf, size, binary);
+}
+
+static WINAPI BOOL tt_InternalGetPS2ColorSpaceArray(HANDLE h, DWORD intent, DWORD csa_type, BYTE *buf, DWORD *size, BOOL *binary)
+{
+    return tt_GetPS2ColorSpaceArray(h, intent, csa_type, buf, size, binary);
+}
+
+static WINAPI BOOL tt_InternalGetPS2PreviewCRD(HANDLE h, HANDLE htarget, DWORD intent, BYTE *buf, DWORD *size, BOOL *binary)
+{
+    (void)htarget;
+    return tt_GetPS2ColorRenderingDictionary(h, intent, buf, size, binary);
+}
+
+static WINAPI BOOL tt_InternalRefreshCalibration(LPCWSTR device, DWORD flags)
+{
+    (void)device; (void)flags;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternalWcsAssociateColorProfileWithDevice(DWORD scope, LPCWSTR profile, LPCWSTR device, DWORD flags, void *reserved)
+{
+    (void)flags; (void)reserved;
+    return tt_WcsAssociateColorProfileWithDevice(scope, profile, device);
+}
+
+static WINAPI HRESULT tt_ColorCplInitialize(void) { return S_OK; }
+static WINAPI HRESULT tt_ColorCplUninitialize(void) { return S_OK; }
+
+static WINAPI HRESULT tt_ColorCplGetDefaultProfileScope(LPCWSTR device, DWORD cls, DWORD *scope, BOOL *is_default)
+{
+    (void)device; (void)cls;
+    if (!scope || !tt_mem_writable(scope, sizeof(*scope))) return E_INVALIDARG;
+    *scope = 0;
+    if (is_default) {
+        if (!tt_mem_writable(is_default, sizeof(*is_default))) return E_INVALIDARG;
+        *is_default = TRUE;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplGetDefaultRenderingIntentScope(DWORD *scope)
+{
+    if (!scope || !tt_mem_writable(scope, sizeof(*scope))) return E_INVALIDARG;
+    *scope = 0;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplGetProfileProperties(LPCWSTR path, void *props)
+{
+    if (!path || !tt_mem_readable(path, sizeof(WCHAR)) || !props || !tt_mem_writable(props, sizeof(DWORD)))
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplReleaseProfileProperties(void *props)
+{
+    (void)props;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplHasSystemWideAssociationListChanged(LPCWSTR device, DWORD cls, BOOL *changed)
+{
+    (void)device; (void)cls;
+    if (!changed || !tt_mem_writable(changed, sizeof(*changed))) return E_INVALIDARG;
+    *changed = FALSE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplResetSystemWideAssociationListChangedWarning(LPCWSTR device, DWORD cls)
+{
+    (void)device; (void)cls;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplLoadAssociationList(DWORD scope, LPCWSTR device, DWORD cls, DWORD flags, void **list)
+{
+    (void)scope; (void)device; (void)cls; (void)flags;
+    if (!list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
+    *list = nullptr;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplSaveAssociationList(DWORD scope, LPCWSTR device, DWORD cls, DWORD flags, void *list)
+{
+    (void)scope; (void)device; (void)cls; (void)flags; (void)list;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplMergeAssociationLists(void *list1, void *list2)
+{
+    (void)list1; (void)list2;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplOverwritePerUserAssociationList(LPCWSTR device, DWORD cls)
+{
+    (void)device; (void)cls;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ColorCplSetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL use)
+{
+    return tt_WcsSetUsePerUserProfiles(device, cls, use) ? S_OK : E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_DccwCreateDisplayProfileAssociationList(void **list)
+{
+    if (!list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
+    tt::ScopedLock lk(g_cms_lock);
+    uintptr_t h = g_next_dccw_list++;
+    if (!h) h = g_next_dccw_list = 0x44430001u;
+    g_dccw_lists[h] = true;
+    *list = (void *)h;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DccwReleaseDisplayProfileAssociationList(void *list)
+{
+    if (!list) return E_INVALIDARG;
+    tt::ScopedLock lk(g_cms_lock);
+    if (!g_dccw_lists.erase((uintptr_t)list)) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DccwGetDisplayProfileAssociationList(LPCWSTR device, void *list, DWORD *count)
+{
+    (void)device; (void)list;
+    if (count) {
+        if (!tt_mem_writable(count, sizeof(*count))) return E_INVALIDARG;
+        *count = 0;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DccwSetDisplayProfileAssociationList(LPCWSTR device, void *list, DWORD flags)
+{
+    (void)device; (void)list; (void)flags;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DccwGetGamutSize(LPCWSTR profile, float *gamut)
+{
+    if (!profile || !tt_mem_readable(profile, sizeof(WCHAR)) || !gamut || !tt_mem_writable(gamut, sizeof(*gamut)))
+        return E_INVALIDARG;
+    *gamut = 1.0f;
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_mscms_DllCanUnloadNow(void) { return 1 /* S_FALSE */; }
 
 TT_EXPORTS("mscms", mscms,
@@ -2411,8 +2898,13 @@ TT_EXPORTS("mscms", mscms,
     TT_X(AssociateColorProfileWithDeviceW), TT_X(AssociateColorProfileWithDeviceA),
     TT_X(DisassociateColorProfileFromDeviceW), TT_X(DisassociateColorProfileFromDeviceA),
     TT_X(EnumColorProfilesW), TT_X(EnumColorProfilesA),
-    TT_X(WcsGetUsePerUserProfiles), TT_X(WcsGetDefaultColorProfileSize), TT_X(WcsGetDefaultColorProfile),
-    TT_X(WcsEnumColorProfilesSize), TT_X(WcsGetDefaultRenderingIntent), TT_X(WcsGetCalibrationManagementState),
+    TT_X(WcsGetUsePerUserProfiles), TT_X(WcsSetUsePerUserProfiles),
+    TT_X(WcsGetDefaultColorProfileSize), TT_X(WcsGetDefaultColorProfile), TT_X(WcsSetDefaultColorProfile),
+    TT_X(WcsAssociateColorProfileWithDevice), TT_X(WcsDisassociateColorProfileFromDevice),
+    TT_X(WcsEnumColorProfilesSize), TT_X(WcsEnumColorProfiles),
+    TT_X(WcsGetDefaultRenderingIntent), TT_X(WcsSetDefaultRenderingIntent),
+    TT_X(WcsGetCalibrationManagementState), TT_X(WcsSetCalibrationManagementState),
+    TT_X(WcsGpCanInstallOrUninstallProfiles), TT_X(WcsCheckColors), TT_X(WcsTranslateColors),
     TT_X(WcsOpenColorProfileW), TT_X(WcsOpenColorProfileA), TT_X(WcsCreateIccProfile),
     TT_X(CreateProfileFromLogColorSpaceW), TT_X(CreateProfileFromLogColorSpaceA), TT_X(CreateDeviceLinkProfile),
     TT_X(CreateColorTransformW), TT_X(CreateColorTransformA), TT_X(CreateMultiProfileTransform),
@@ -2422,4 +2914,19 @@ TT_EXPORTS("mscms", mscms,
     TT_X(GetNamedProfileInfo), TT_X(ConvertColorNameToIndex), TT_X(ConvertIndexToColorName),
     TT_X(GetPS2ColorRenderingDictionary), TT_X(GetPS2ColorRenderingIntent), TT_X(GetPS2ColorSpaceArray),
     TT_X(GenerateCopyFilePaths), TT_X(SpoolerCopyFileEvent),
+    TT_X(OpenDisplay), TT_X(CloseDisplay), TT_X(DeviceRenameEvent),
+    TT_X(InternalGetDeviceConfig), TT_X(InternalSetDeviceConfig),
+    TT_X(InternalGetPS2CSAFromLCS), TT_X(InternalGetPS2ColorRenderingDictionary),
+    TT_X(InternalGetPS2ColorSpaceArray), TT_X(InternalGetPS2PreviewCRD),
+    TT_X(InternalRefreshCalibration), TT_X(InternalWcsAssociateColorProfileWithDevice),
+    TT_X(ColorCplInitialize), TT_X(ColorCplUninitialize),
+    TT_X(ColorCplGetDefaultProfileScope), TT_X(ColorCplGetDefaultRenderingIntentScope),
+    TT_X(ColorCplGetProfileProperties), TT_X(ColorCplReleaseProfileProperties),
+    TT_X(ColorCplHasSystemWideAssociationListChanged), TT_X(ColorCplResetSystemWideAssociationListChangedWarning),
+    TT_X(ColorCplLoadAssociationList), TT_X(ColorCplSaveAssociationList),
+    TT_X(ColorCplMergeAssociationLists), TT_X(ColorCplOverwritePerUserAssociationList),
+    TT_X(ColorCplSetUsePerUserProfiles),
+    TT_X(DccwCreateDisplayProfileAssociationList), TT_X(DccwReleaseDisplayProfileAssociationList),
+    TT_X(DccwGetDisplayProfileAssociationList), TT_X(DccwSetDisplayProfileAssociationList),
+    TT_X(DccwGetGamutSize),
     { "DllCanUnloadNow", (void *)tt_mscms_DllCanUnloadNow })
