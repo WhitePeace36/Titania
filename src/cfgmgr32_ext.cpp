@@ -2368,28 +2368,52 @@ static WINAPI DWORD tt_CM_Import_PowerScheme(const WCHAR *path, GUID_ **dst, voi
 static std::mutex g_cm_power_lock;
 static GUID_ g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
 
-static WINAPI DWORD tt_CM_RestoreAll_DefaultPowerSchemes(void *ctx)
+static WINAPI DWORD tt_CM_RestoreAll_DefaultPowerSchemes(DWORD *pError)
 {
-    if (ctx != nullptr) return ERROR_INVALID_PARAMETER;
-    std::lock_guard<std::mutex> lk(g_cm_power_lock);
-    g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
+    if (pError) {
+        if (!tt_mem_writable(pError, sizeof(*pError))) return ERROR_INVALID_PARAMETER;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_cm_power_lock);
+        g_cm_active_power_scheme = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
+    }
+    if (pError) {
+        DWORD ok = ERROR_SUCCESS;
+        memcpy(pError, &ok, sizeof(ok));
+    }
     return ERROR_SUCCESS;
 }
-static WINAPI DWORD tt_CM_Restore_DefaultPowerScheme(const GUID_ *scheme, void *ctx)
+static WINAPI DWORD tt_CM_Restore_DefaultPowerScheme(const GUID_ *scheme, DWORD *pError)
 {
-    (void)ctx;
-    if (!scheme || !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
-    std::lock_guard<std::mutex> lk(g_cm_power_lock);
-    g_cm_active_power_scheme = *scheme;
+    if (pError && !tt_mem_writable(pError, sizeof(*pError))) return ERROR_INVALID_PARAMETER;
+    if (!scheme || !tt_mem_readable(scheme, sizeof(*scheme))) {
+        if (pError) { DWORD err = ERROR_INVALID_PARAMETER; memcpy(pError, &err, sizeof(err)); }
+        return ERROR_INVALID_PARAMETER;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_cm_power_lock);
+        g_cm_active_power_scheme = *scheme;
+    }
+    if (pError) {
+        DWORD ok = ERROR_SUCCESS;
+        memcpy(pError, &ok, sizeof(ok));
+    }
     return ERROR_SUCCESS;
 }
-static WINAPI DWORD tt_CM_Set_ActiveScheme(const GUID_ *scheme, void *ctx)
+static WINAPI DWORD tt_CM_Set_ActiveScheme(const GUID_ *scheme, DWORD *pError)
 {
-    (void)ctx;
-    if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
+    if (pError && !tt_mem_writable(pError, sizeof(*pError))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) {
+        if (pError) { DWORD err = ERROR_INVALID_PARAMETER; memcpy(pError, &err, sizeof(err)); }
+        return ERROR_INVALID_PARAMETER;
+    }
     if (scheme) {
         std::lock_guard<std::mutex> lk(g_cm_power_lock);
         g_cm_active_power_scheme = *scheme;
+    }
+    if (pError) {
+        DWORD ok = ERROR_SUCCESS;
+        memcpy(pError, &ok, sizeof(ok));
     }
     return ERROR_SUCCESS;
 }

@@ -1602,14 +1602,29 @@ static WINAPI BOOL tt_ImmIMPSetIMEA(HWND hWnd, void *lpIme)
 }
 static WINAPI BOOL tt_ImmIMPSetIMEW(HWND hWnd, void *lpIme) { return tt_ImmIMPSetIMEA(hWnd, lpIme); }
 
+struct IMEINFO_ {
+    DWORD dwPrivateDataSize;
+    DWORD fdwProperty;
+    DWORD fdwConversionCaps;
+    DWORD fdwSentenceCaps;
+    DWORD fdwUICaps;
+    DWORD fdwSCSCaps;
+    DWORD fdwSelectCaps;
+};
+static_assert(sizeof(IMEINFO_) == 28, "IMEINFO size");
+
 struct IMEDPI_ {
     void     *pNext;
     HINSTANCE hInst;
     void     *hKL;
+    IMEINFO_  ImeInfo;
     DWORD     dwCodePage;
-    UINT      cLockObj;
+    WCHAR     szUIClass[16];
+    DWORD     cLockObj;
     DWORD     dwFlags;
+    void     *pfn[20]; /* ImeInquire..ImeEscape/Notify/Select/SetActiveContext/ToAsciiEx/etc. */
 };
+static_assert(sizeof(IMEDPI_) >= 160, "IMEDPI_ full layout size");
 static std::unordered_map<void *, IMEDPI_ *> g_ime_dpis;
 static std::unordered_set<HINSTANCE> g_imm_clients;
 static std::unordered_map<HWND, BOOL> g_console_ime_active;
@@ -1700,6 +1715,7 @@ static WINAPI void *tt_ImmLockImeDpi(void *hkl)
         it->second->cLockObj++;
         return it->second;
     }
+    if (g_ime_dpis.size() >= 64) return nullptr;
     IMEDPI_ *dpi = new IMEDPI_{};
     dpi->hKL = hkl;
     dpi->dwCodePage = 65001u;
@@ -1857,7 +1873,7 @@ static WINAPI LONG tt_CtfImmTIMActivate(void *hkl, DWORD flags)
 {
     if (flags & ~0xFFFFu) return (LONG)0x80070057u; /* E_INVALIDARG */
     tt::ScopedLock l(imm_lock);
-    if (tsf_disabled_process) return (LONG)0x80004005u; /* E_FAIL */
+    if (tsf_disabled_process || tsf_disabled_threads.count(current_tid())) return (LONG)0x80004005u; /* E_FAIL */
     if (hkl) active_ime_layouts[current_tid()] = hkl;
     g_ctf_cicero_started = TRUE;
     return 0;

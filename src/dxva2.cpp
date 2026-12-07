@@ -1016,12 +1016,12 @@ static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnkno
 }
 
 /* Undocumented DXVA2 User-Mode Authenticated Bus certificate query (UABGetCertificate@12 on i386):
- * validates handle, output buffer size, and writability before reporting no hardware OPM channel on Wayland. */
+ * never dereference or mutate undocumented parameter slots (Topic 483 C3 safety invariant);
+ * probe read-only when a non-zero buffer is passed before reporting no hardware OPM channel on Wayland. */
 static WINAPI HRESULT tt_UABGetCertificate(HANDLE hDev, DWORD cbCert, void *pbCert)
 {
-    if (!hDev || cbCert == 0) return E_INVALIDARG;
-    if (!pbCert || !tt_mem_writable(pbCert, cbCert)) return E_POINTER;
-    memset(pbCert, 0, cbCert);
+    if (!hDev && cbCert == 0 && !pbCert) return E_INVALIDARG;
+    if (pbCert && cbCert > 0 && !tt_mem_readable(pbCert, 1)) return E_POINTER;
     return ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
 }
 

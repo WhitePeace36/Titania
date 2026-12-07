@@ -35,19 +35,94 @@ static LRESULT CALLBACK dummy_io_proc(char *lpmmioinfo, UINT uMsg, LPARAM lParam
     return 0;
 }
 
+static volatile int g_midi_cb_calls = 0;
+static UINT g_midi_cb_msg = 0;
+static DWORD_PTR g_midi_cb_inst = 0;
+static DWORD_PTR g_midi_cb_p1 = 0;
+static DWORD_PTR g_midi_cb_p2 = 0;
+
+static void CALLBACK test_midi_cb(HANDLE hmo, UINT wMsg, DWORD_PTR dwInstance, DWORD_PTR dwParam1, DWORD_PTR dwParam2)
+{
+    (void)hmo;
+    g_midi_cb_calls++;
+    g_midi_cb_msg = wMsg;
+    g_midi_cb_inst = dwInstance;
+    g_midi_cb_p1 = dwParam1;
+    g_midi_cb_p2 = dwParam2;
+}
+
+#pragma pack(push, 1)
+typedef struct {
+    DWORD dwStreamID;
+    UINT  wDeviceID;
+} TT_MIDIOPENSTRMID;
+
+typedef struct {
+    HANDLE            hMidi;
+    DWORD_PTR         dwCallback;
+    DWORD_PTR         dwInstance;
+    DWORD_PTR         dnDevNode;
+    DWORD             cIds;
+    TT_MIDIOPENSTRMID rgIds;
+} TT_MIDIOPENDESC;
+#pragma pack(pop)
+
 static void test_p1_2_audio(void)
 {
     HMODULE hMidimap = LoadLibraryA("midimap.dll");
     CHECK(hMidimap != NULL, "LoadLibrary(midimap.dll)");
     if (hMidimap) {
         typedef void (WINAPI *modm_cb_t)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
+        typedef DWORD (WINAPI *mod_msg_t)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR);
         modm_cb_t pCb = (modm_cb_t)GetProcAddress(hMidimap, "modmCallback");
-        CHECK(pCb != NULL, "midimap!modmCallback resolved");
-        if (pCb) {
+        mod_msg_t pMod = (mod_msg_t)GetProcAddress(hMidimap, "modMessage");
+        CHECK(pCb != NULL && pMod != NULL, "midimap!modmCallback & modMessage resolved");
+        if (pCb && pMod) {
             /* Invalid message and unknown instance must be safely ignored */
             pCb(NULL, 0, 0, 0, 0);
             pCb(NULL, 0x3C7 /* MOM_OPEN */, 0xDEADBEEFu, 0, 0);
-            g_pass++;
+
+            /* C1 regression: positive delivery via CALLBACK_FUNCTION (0x30000 -> DCB_FUNCTION=3) */
+            TT_MIDIOPENDESC desc;
+            memset(&desc, 0, sizeof(desc));
+            desc.hMidi = (HANDLE)0x1234;
+            desc.dwCallback = (DWORD_PTR)test_midi_cb;
+            desc.dwInstance = (DWORD_PTR)0x55AA1234u;
+            DWORD_PTR user_id = 0;
+            DWORD mr = pMod(0, 3 /* MODM_OPEN */, (DWORD_PTR)&user_id, (DWORD_PTR)&desc, 0x00030000u /* CALLBACK_FUNCTION */);
+            CHECK(mr == 0 && user_id != 0, "midimap MODM_OPEN CALLBACK_FUNCTION");
+            if (mr == 0 && user_id != 0) {
+                g_midi_cb_calls = 0;
+                g_midi_cb_msg = 0;
+                g_midi_cb_inst = 0;
+                g_midi_cb_p1 = 0;
+                g_midi_cb_p2 = 0;
+                pCb(NULL, 0x3C9 /* MOM_DONE */, user_id, 0x1111u, 0x2222u);
+                CHECK(g_midi_cb_calls == 1 && g_midi_cb_msg == 0x3C9u &&
+                      g_midi_cb_inst == (DWORD_PTR)0x55AA1234u &&
+                      g_midi_cb_p1 == 0x1111u && g_midi_cb_p2 == 0x2222u,
+                      "C1: modmCallback delivers CALLBACK_FUNCTION via DriverCallback");
+                CHECK(pMod(0, 4 /* MODM_CLOSE */, user_id, 0, 0) == 0, "midimap MODM_CLOSE CALLBACK_FUNCTION");
+            }
+
+            /* C1 regression: positive delivery via CALLBACK_EVENT (0x50000 -> DCB_EVENT=5) */
+            HANDLE hEv = CreateEventA(NULL, TRUE, FALSE, NULL);
+            CHECK(hEv != NULL, "CreateEventA for midimap CALLBACK_EVENT");
+            if (hEv) {
+                memset(&desc, 0, sizeof(desc));
+                desc.hMidi = (HANDLE)0x5678;
+                desc.dwCallback = (DWORD_PTR)hEv;
+                user_id = 0;
+                mr = pMod(0, 3 /* MODM_OPEN */, (DWORD_PTR)&user_id, (DWORD_PTR)&desc, 0x00050000u /* CALLBACK_EVENT */);
+                CHECK(mr == 0 && user_id != 0, "midimap MODM_OPEN CALLBACK_EVENT");
+                if (mr == 0 && user_id != 0) {
+                    ResetEvent(hEv);
+                    pCb(NULL, 0x3C9 /* MOM_DONE */, user_id, 0, 0);
+                    CHECK(WaitForSingleObject(hEv, 0) == WAIT_OBJECT_0, "C1: modmCallback signals CALLBACK_EVENT");
+                    CHECK(pMod(0, 4 /* MODM_CLOSE */, user_id, 0, 0) == 0, "midimap MODM_CLOSE CALLBACK_EVENT");
+                }
+                CloseHandle(hEv);
+            }
         }
     }
 
@@ -81,7 +156,8 @@ static void test_p1_2_audio(void)
         if (pDrv) {
             CHECK(pDrv(0, NULL, 1 /* DRV_LOAD */, 0, 0) == 1, "msacm32 DriverProc DRV_LOAD");
             CHECK(pDrv(0, NULL, 7 /* DRV_QUERYCONFIGURE */, 0, 0) == 0, "msacm32 DriverProc DRV_QUERYCONFIGURE");
-            CHECK(pDrv(0, NULL, 8 /* DRV_CONFIGURE */, 0, 0) == 2, "msacm32 DriverProc DRV_CONFIGURE");
+            CHECK(pDrv(0, NULL, 8 /* DRV_CONFIGURE */, 0, 0) == 1 /* DRVCNF_OK */, "M1: msacm32 DriverProc DRV_CONFIGURE == DRVCNF_OK(1)");
+            CHECK(pDrv(0, NULL, 9 /* DRV_INSTALL */, 0, 0) == 2 /* DRVCNF_RESTART */, "M1: msacm32 DriverProc DRV_INSTALL == DRVCNF_RESTART(2)");
         }
     }
 }
@@ -265,16 +341,28 @@ static void test_p1_3_input(HWND hwnd)
     HMODULE hSetup = LoadLibraryA("setupapi.dll");
     CHECK(hCfg != NULL && hSetup != NULL, "LoadLibrary(cfgmgr32/setupapi)");
     if (hCfg) {
-        typedef DWORD (WINAPI *cm_restore_t)(void *);
+        typedef DWORD (WINAPI *cm_restore_t)(DWORD *);
+        typedef DWORD (WINAPI *cm_scheme_t)(const GUID *, DWORD *);
         typedef DWORD (WINAPI *cmp_init_t)(ULONG);
         typedef DWORD (WINAPI *cmp_logon_t)(ULONG, DWORD);
         cm_restore_t pRes = (cm_restore_t)GetProcAddress(hCfg, "CM_RestoreAll_DefaultPowerSchemes");
+        cm_scheme_t pSetSch = (cm_scheme_t)GetProcAddress(hCfg, "CM_Set_ActiveScheme");
+        cm_scheme_t pResSch = (cm_scheme_t)GetProcAddress(hCfg, "CM_Restore_DefaultPowerScheme");
         cmp_init_t pInit = (cmp_init_t)GetProcAddress(hCfg, "CMP_Init_Detection");
         cmp_logon_t pLogon = (cmp_logon_t)GetProcAddress(hCfg, "CMP_Report_LogOn");
-        CHECK(pRes && pInit && pLogon, "cfgmgr32 CM/CMP exports resolved");
+        CHECK(pRes && pSetSch && pResSch && pInit && pLogon, "cfgmgr32 CM/CMP exports resolved");
         if (pRes) {
+            DWORD err = 0xDEADBEEFu;
             CHECK(pRes(NULL) == ERROR_SUCCESS, "CM_RestoreAll_DefaultPowerSchemes(NULL)");
-            CHECK(pRes((void *)1) == ERROR_INVALID_PARAMETER, "CM_RestoreAll_DefaultPowerSchemes rejects non-NULL");
+            CHECK(pRes(&err) == ERROR_SUCCESS && err == ERROR_SUCCESS, "H3: CM_RestoreAll_DefaultPowerSchemes(&err)");
+            CHECK(pRes((DWORD *)g_bad_ptr) == ERROR_INVALID_PARAMETER, "H3: CM_RestoreAll_DefaultPowerSchemes rejects unwritable pError");
+        }
+        if (pSetSch && pResSch) {
+            GUID g = { 0x381b4222u, 0xf694u, 0x41f0u, { 0x96u, 0x85u, 0xffu, 0x5bu, 0xb2u, 0x60u, 0xdfu, 0x2eu } };
+            DWORD err = 0xCAFEBABEu;
+            CHECK(pSetSch(&g, &err) == ERROR_SUCCESS && err == ERROR_SUCCESS, "H3: CM_Set_ActiveScheme writes *pError=ERROR_SUCCESS");
+            err = 0xCAFEBABEu;
+            CHECK(pResSch(&g, &err) == ERROR_SUCCESS && err == ERROR_SUCCESS, "H3: CM_Restore_DefaultPowerScheme writes *pError=ERROR_SUCCESS");
         }
         if (pInit) {
             CHECK(pInit(0) != 0, "CMP_Init_Detection(0) fails");
@@ -315,8 +403,9 @@ static void test_p1_4_video(void)
         CHECK(pThunk != NULL, "msvfw32!ICMThunk resolved");
         CHECK(GetProcAddress(hVfw, "StretchDIB") != NULL, "msvfw32!StretchDIB resolved");
         if (pThunk) {
-            CHECK(pThunk(1, 0, 0, 0) == -6 /* ICERR_BADPARAM */, "ICMThunk msg=0 -> BADPARAM");
-            CHECK(pThunk(0, 1, 0, 0) == -8 /* ICERR_BADHANDLE */, "ICMThunk hic=0 -> BADHANDLE");
+            CHECK(pThunk(0, 0, 0, 0) == -1 /* ICERR_UNSUPPORTED */, "H2: ICMThunk(0,0,0,0) -> UNSUPPORTED");
+            CHECK(pThunk(1, 0, 0, 0) == -6 /* ICERR_BADPARAM */, "ICMThunk hic!=0,msg=0 -> BADPARAM");
+            CHECK(pThunk(0, 1, 0, 0) == -8 /* ICERR_BADHANDLE */, "ICMThunk hic=0,msg!=0 -> BADHANDLE");
             CHECK(pThunk(1, 1, 0, 0) == -1 /* ICERR_UNSUPPORTED */, "ICMThunk unsupported");
         }
     }
@@ -330,11 +419,10 @@ static void test_p1_4_video(void)
         if (pUab) {
             BYTE buf[16];
             memset(buf, 0xAA, sizeof(buf));
-            CHECK(pUab(NULL, 16, buf) == E_INVALIDARG, "UABGetCertificate rejects NULL handle");
-            CHECK(pUab((HANDLE)1, 0, buf) == E_INVALIDARG, "UABGetCertificate rejects 0 size");
+            CHECK(pUab(NULL, 0, NULL) == E_INVALIDARG, "UABGetCertificate(NULL,0,NULL) -> E_INVALIDARG");
             CHECK(pUab((HANDLE)1, 16, g_bad_ptr) == E_POINTER, "UABGetCertificate rejects bad ptr");
             HRESULT hr = pUab((HANDLE)1, 16, buf);
-            CHECK(FAILED(hr) && buf[0] == 0, "UABGetCertificate zeroes buf and returns OPM error");
+            CHECK(FAILED(hr) && buf[0] == 0xAA, "H1: UABGetCertificate preserves caller buffer and returns OPM error");
         }
     }
 
@@ -348,13 +436,12 @@ static void test_p1_4_video(void)
         if (pCrabis && pHelper) {
             void *dummy_in = (void *)0x1234;
             void *out_p = (void *)0x5678;
-            CHECK(pCrabis(NULL, &out_p) == E_INVALIDARG && out_p == NULL, "SelectCrabis rejects NULL src");
+            CHECK(pCrabis(NULL, NULL) == E_NOTIMPL, "H2: SelectCrabis(NULL,NULL) == E_NOTIMPL");
+            CHECK(pHelper(NULL, NULL) == E_NOTIMPL, "H2: SelectHelper(NULL,NULL) == E_NOTIMPL");
             CHECK(pCrabis(&dummy_in, g_bad_ptr) == E_POINTER, "SelectCrabis rejects bad dst");
-            out_p = (void *)0x5678;
-            CHECK(pCrabis(&dummy_in, &out_p) == E_NOINTERFACE && out_p == NULL, "SelectCrabis valid args");
-            out_p = (void *)0x5678;
-            CHECK(pHelper(&dummy_in, &out_p) == E_NOINTERFACE && out_p == NULL, "SelectHelper valid args");
-            CHECK(pHelper(g_bad_ptr, &out_p) == E_INVALIDARG, "SelectHelper rejects bad src");
+            CHECK(pCrabis(&dummy_in, &out_p) == E_NOINTERFACE && out_p == (void *)0x5678, "H2: SelectCrabis preserves arg2");
+            CHECK(pHelper(&dummy_in, &out_p) == E_NOINTERFACE && out_p == (void *)0x5678, "H2: SelectHelper preserves arg2");
+            CHECK(pHelper(g_bad_ptr, &out_p) == E_POINTER, "SelectHelper rejects bad src");
         }
     }
 }
@@ -390,7 +477,7 @@ static void test_p1_8_game_core(HWND hwnd)
         typedef HRESULT (WINAPI *ttc_t)(DWORD, BOOL, POINT, int);
         typedef HRESULT (WINAPI *bind_t)(HWND, void *, void *);
         typedef HRESULT (WINAPI *unbind_t)(HWND, void *);
-        typedef HRESULT (WINAPI *upd_t)(HWND, ULONGLONG, DWORD, void *, void *);
+        typedef HRESULT (WINAPI *upd_t)(HWND, ULONGLONG, DWORD, HMONITOR, const RECT *);
         typedef HRESULT (WINAPI *fsd_t)(void *);
         typedef HRESULT (WINAPI *flick_t)(DWORD, DWORD, DWORD);
 
@@ -416,11 +503,12 @@ static void test_p1_8_game_core(HWND hwnd)
         CHECK(pBind && pBind(hwnd, dummy_sc, NULL) == S_OK, "DwmpDxBindSwapChain valid");
         CHECK(pUnbind && pUnbind(NULL, dummy_sc) == E_INVALIDARG && pUnbind(hwnd, dummy_sc) == S_OK, "DwmpDxUnbindSwapChain");
         RECT dirty = { 0, 0, 10, 10 };
-        CHECK(pUpd && pUpd(NULL, 1, 0, &dirty, NULL) == E_INVALIDARG && pUpd(hwnd, 1, 0, g_bad_ptr, NULL) == E_INVALIDARG, "DwmpDxUpdateWindowSharedSurface invalid");
-        CHECK(pUpd && pUpd(hwnd, 1, 0, &dirty, NULL) == S_OK, "DwmpDxUpdateWindowSharedSurface valid");
+        HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
+        CHECK(pUpd && pUpd(NULL, 1, 0, hMon, &dirty) == E_INVALIDARG && pUpd(hwnd, 1, 0, hMon, (const RECT *)g_bad_ptr) == E_INVALIDARG, "H4: DwmpDxUpdateWindowSharedSurface invalid");
+        CHECK(pUpd && pUpd(hwnd, 1, 0, hMon, &dirty) == S_OK, "H4: DwmpDxUpdateWindowSharedSurface valid HMONITOR + RECT");
         DWORD fake_sd = 1;
         CHECK(pFsd && pFsd(NULL) == E_INVALIDARG && pFsd(g_bad_ptr) == E_INVALIDARG && pFsd(&fake_sd) == S_OK, "DwmpFreeSecurityDescriptor");
-        CHECK(pFlick && pFlick(999, 0, 0) == E_INVALIDARG && pFlick(1, 0, 0) == S_OK, "DwmpRenderFlick");
+        CHECK(pFlick && pFlick(0x10005u, 0, 0) == S_OK && pFlick(1, 0x10000u, 0) == E_INVALIDARG, "L1: DwmpRenderFlick accepts full FLICK_DATA");
     }
 
     /* imm32 upgraded functions */
@@ -467,6 +555,24 @@ static void test_p1_8_game_core(HWND hwnd)
         CHECK(pExW && pExW(hwnd, 0) == 0, "ImmSendIMEMessageExW");
         CHECK(pDef && pDef(0, 0, 0) == 0, "ImmSendMessageToActiveDefImeWndW");
         CHECK(pLD && pUD && pLD(NULL) == NULL, "ImmLockImeDpi(NULL)");
+        {
+            /* M2 regression: verify IMEDPI_ has full readable layout (>= 160 bytes) and unlocks cleanly */
+            typedef HKL (WINAPI *inst_ime_t)(LPCWSTR, LPCWSTR);
+            inst_ime_t pInstIme = (inst_ime_t)GetProcAddress(hImm, "ImmInstallIMEW");
+            if (pInstIme && pLD && pUD) {
+                HKL hkl = pInstIme(L"testime491.ime", L"Test IME 491");
+                if (hkl) {
+                    unsigned char *dpi = (unsigned char *)pLD(hkl);
+                    CHECK(dpi != NULL, "M2: ImmLockImeDpi returns non-NULL for installed IME HKL");
+                    if (dpi) {
+                        volatile unsigned char tail = dpi[159];
+                        (void)tail;
+                        g_pass++;
+                        pUD(dpi);
+                    }
+                }
+            }
+        }
         DWORD pen_val = 1;
         CHECK(pPen && pPen(hwnd, g_bad_ptr) == FALSE && pPen(hwnd, &pen_val) == FALSE, "ImmPenAuxInput");
         CHECK(pPut && pPut(himc) == 0, "ImmPutImeMenuItemsIntoMappedFile");
@@ -480,6 +586,15 @@ static void test_p1_8_game_core(HWND hwnd)
         CHECK(pCn && pCn(NULL, 0, 0) == (LONG)E_INVALIDARG && pCn(himc, 0, 0) == 0, "CtfImmNotify");
         CHECK(pRem && pRem(NULL, 0x10000u) == (LONG)E_INVALIDARG && pRem(NULL, 0) == 0, "CtfImmSetDefaultRemoteKeyboardLayout");
         CHECK(pTim && pTim(NULL, 0x10000u) == (LONG)E_INVALIDARG && pTim(NULL, 0) == 0, "CtfImmTIMActivate");
+        {
+            /* L3 regression: per-thread TSF disable causes CtfImmTIMActivate to fail */
+            typedef BOOL (WINAPI *dtsf_t)(DWORD);
+            dtsf_t pDtsf = (dtsf_t)GetProcAddress(hImm, "ImmDisableTextFrameService");
+            if (pDtsf && pTim) {
+                CHECK(pDtsf(GetCurrentThreadId()) == TRUE, "ImmDisableTextFrameService(current thread)");
+                CHECK(pTim(NULL, 0) == (LONG)E_FAIL, "L3: CtfImmTIMActivate respects per-thread TSF disable");
+            }
+        }
         if (himc && pDestroy) pDestroy(himc);
     }
 
@@ -488,10 +603,14 @@ static void test_p1_8_game_core(HWND hwnd)
     CHECK(hAdv != NULL, "LoadLibrary(advapi32.dll)");
     if (hAdv) {
         typedef BOOL (WINAPI *cpl_t)(DWORD);
+        typedef BOOL (WINAPI *cpl0_t)(void);
         typedef DWORD (WINAPI *ts_t)(DWORD, DWORD, void *, DWORD);
         cpl_t pCpl = (cpl_t)GetProcAddress(hAdv, "CredProfileLoadedEx");
+        cpl0_t pCpl0 = (cpl0_t)GetProcAddress(hAdv, "CredProfileLoaded");
+        cpl0_t pCpu0 = (cpl0_t)GetProcAddress(hAdv, "CredProfileUnloaded");
         ts_t pTs = (ts_t)GetProcAddress(hAdv, "I_ScSendTSMessage");
         CHECK(pCpl && pCpl(0) == TRUE && pCpl(0x100u) == FALSE, "CredProfileLoadedEx");
+        CHECK(pCpu0 && pCpl0 && pCpu0() == TRUE && pCpl0() == TRUE, "M3: CredProfileLoaded succeeds after CredProfileUnloaded");
         DWORD payload = 42;
         CHECK(pTs && pTs(0, 1, &payload, sizeof(payload)) == ERROR_INVALID_PARAMETER, "I_ScSendTSMessage op=0");
         CHECK(pTs && pTs(1, 1, g_bad_ptr, 4) == ERROR_INVALID_PARAMETER, "I_ScSendTSMessage bad ptr");
@@ -674,10 +793,10 @@ static void test_p2_1_launcher_ui(HWND hwnd)
             CHECK(p110(hwnd, g_bad_ptr, 0) == E_POINTER && p110(NULL, NULL, 0) == E_INVALIDARG && p110(hwnd, NULL, 0) == S_FALSE, "EXPLORERFRAME_110");
             GUID iid = {0};
             void *out_p = (void *)1;
-            CHECK(p111(hwnd, &iid, (void **)g_bad_ptr) == E_POINTER, "EXPLORERFRAME_111 bad ppv");
-            CHECK(p111(hwnd, &iid, &out_p) == E_NOINTERFACE && out_p == NULL, "EXPLORERFRAME_111 valid");
+            CHECK(p111(hwnd, &iid, (void **)g_bad_ptr) == E_POINTER, "EXPLORERFRAME_111 bad arg3");
+            CHECK(p111(hwnd, &iid, &out_p) == E_NOINTERFACE && out_p == (void *)1, "L2: EXPLORERFRAME_111 preserves arg3");
             DWORD out_d = 99;
-            CHECK(p134(hwnd, 0, g_bad_ptr) == E_POINTER && p134(hwnd, 0, &out_d) == S_FALSE && out_d == 0, "EXPLORERFRAME_134");
+            CHECK(p134(hwnd, 0, g_bad_ptr) == E_POINTER && p134(hwnd, 0, &out_d) == S_FALSE && out_d == 99, "L2: EXPLORERFRAME_134 preserves arg3");
         }
     }
 

@@ -288,7 +288,6 @@ struct dwm_tether_entry {
 std::unordered_map<DWORD, dwm_tether_entry> g_dwm_tethers;
 std::unordered_map<HWND, void *> g_dwm_swapchains;
 std::unordered_map<HWND, uint64_t> g_dwm_surface_updates;
-std::unordered_set<void *> g_dwm_sds;
 DWORD g_dwm_last_flick_action = 0;
 
 bool dwm_is_window(HWND h)
@@ -374,9 +373,9 @@ static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterL
     if (pUpdateId && tt_mem_writable(pUpdateId, sizeof(ULONGLONG))) *pUpdateId = 0;
     return (LONG)E_NOTIMPL;
 }
-static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updateId, DWORD flags, void *pDirtyRect, void *pReserved)
+static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updateId, DWORD flags, HMONITOR hMonitor, const RECT *pDirtyRect)
 {
-    (void)flags; (void)pReserved;
+    (void)flags; (void)hMonitor;
     if (!hwnd || !dwm_is_window(hwnd)) return DWM_E_INVALIDARG;
     if (pDirtyRect && !tt_mem_readable(pDirtyRect, sizeof(RECT))) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
@@ -409,10 +408,11 @@ static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a
 { (void)hwnd; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return (LONG)E_NOTIMPL; }
 static WINAPI LONG tt_DwmpRenderFlick(DWORD dwFlickAction, DWORD dwFlags, DWORD dwPtPacked)
 {
-    (void)dwFlags; (void)dwPtPacked;
-    if (dwFlickAction > 32u) return DWM_E_INVALIDARG;
+    (void)dwPtPacked;
+    if (dwFlags & ~0xFFFFu) return DWM_E_INVALIDARG;
+    /* FLICK_DATA packs 5-bit command + direction/modifiers/iActionArgument across all 32 bits. */
     tt::ScopedLock l(dwm_lock);
-    g_dwm_last_flick_action = dwFlickAction;
+    g_dwm_last_flick_action = dwFlickAction & 0x1Fu;
     return DWM_S_OK;
 }
 static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
@@ -424,15 +424,7 @@ static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
 }
 static WINAPI LONG tt_DwmpFreeSecurityDescriptor(void *pSD)
 {
-    if (!pSD) return DWM_E_INVALIDARG;
-    tt::ScopedLock l(dwm_lock);
-    auto it = g_dwm_sds.find(pSD);
-    if (it != g_dwm_sds.end()) {
-        g_dwm_sds.erase(it);
-        tt_heap_free(pSD);
-        return DWM_S_OK;
-    }
-    if (!tt_mem_readable(pSD, sizeof(DWORD))) return DWM_E_INVALIDARG;
+    if (!pSD || !tt_mem_readable(pSD, sizeof(DWORD))) return DWM_E_INVALIDARG;
     return DWM_S_OK;
 }
 

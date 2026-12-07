@@ -3265,12 +3265,12 @@ static WINAPI void tt_StretchDIB(BITMAPINFOHEADER_ *biDst, void *lpDst, int DstX
 }
 
 /* Legacy 16-to-32-bit Installable Compression Manager thunk entry point (undocumented):
- * validates handle and message code, returning ICERR_BADPARAM / ICERR_BADHANDLE / ICERR_UNSUPPORTED. */
+ * validates handle/message combinations without dereferencing slots; (0,0,0,0) returns ICERR_UNSUPPORTED. */
 static WINAPI LRESULT tt_ICMThunk(DWORD arg1, DWORD arg2, DWORD arg3, DWORD arg4)
 {
-    (void)arg3; (void)arg4;
-    if (arg2 == 0) return ICERR_BADPARAM_;
-    if (arg1 == 0) return ICERR_BADHANDLE_;
+    if (arg1 == 0 && arg2 == 0 && arg3 == 0 && arg4 == 0) return ICERR_UNSUPPORTED_;
+    if (arg1 != 0 && arg2 == 0) return ICERR_BADPARAM_;
+    if (arg1 == 0 && arg2 != 0) return ICERR_BADHANDLE_;
     return ICERR_UNSUPPORTED_;
 }
 

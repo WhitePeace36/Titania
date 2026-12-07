@@ -2335,7 +2335,6 @@ static std::atomic<DWORD> g_cred_profile_flags{ 0 };
 static std::atomic<DWORD> g_sc_ts_last_op{ 0 };
 static std::atomic<DWORD> g_sc_ts_last_session{ 0 };
 
-static WINAPI BOOL tt_CredProfileLoaded(void) { return g_cred_profile_loaded.load(std::memory_order_relaxed) ? TRUE : FALSE; }
 static WINAPI BOOL tt_CredProfileLoadedEx(DWORD flags)
 {
     if (flags & ~0x1u) {
@@ -2346,6 +2345,7 @@ static WINAPI BOOL tt_CredProfileLoadedEx(DWORD flags)
     g_cred_profile_loaded.store(true, std::memory_order_relaxed);
     return TRUE;
 }
+static WINAPI BOOL tt_CredProfileLoaded(void) { return tt_CredProfileLoadedEx(0); }
 static WINAPI BOOL tt_CredProfileUnloaded(void)
 {
     g_cred_profile_loaded.store(false, std::memory_order_relaxed);

@@ -6345,25 +6345,19 @@ static WINAPI HRESULT tt_NSSecurityLibraryInit(void)
 
 static WINAPI HRESULT tt_SelectCrabis(void *a, void *b)
 {
-    if (b) {
-        if (!tt_mem_writable(b, sizeof(void *))) return E_POINTER;
-        void *zero = nullptr;
-        memcpy(b, &zero, sizeof(zero));
-    }
-    if (!a || !tt_mem_readable(a, sizeof(void *))) return E_INVALIDARG;
-    if (!b) return E_POINTER;
+    /* Undocumented strmdll helper: probe read-only when non-NULL, never mutate unverified slots. */
+    if (a && !tt_mem_readable(a, sizeof(void *))) return E_POINTER;
+    if (b && !tt_mem_readable(b, sizeof(void *))) return E_POINTER;
+    if (!a || !b) return E_NOTIMPL;
     return E_NOINTERFACE;
 }
 
 static WINAPI HRESULT tt_SelectHelper(void *a, void *b)
 {
-    if (b) {
-        if (!tt_mem_writable(b, sizeof(void *))) return E_POINTER;
-        void *zero = nullptr;
-        memcpy(b, &zero, sizeof(zero));
-    }
-    if (!a || !tt_mem_readable(a, sizeof(void *))) return E_INVALIDARG;
-    if (!b) return E_POINTER;
+    /* Undocumented strmdll helper: probe read-only when non-NULL, never mutate unverified slots. */
+    if (a && !tt_mem_readable(a, sizeof(void *))) return E_POINTER;
+    if (b && !tt_mem_readable(b, sizeof(void *))) return E_POINTER;
+    if (!a || !b) return E_NOTIMPL;
     return E_NOINTERFACE;
 }
 

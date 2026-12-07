@@ -1117,10 +1117,10 @@ static WINAPI LRESULT tt_msacm32_DriverProc(DWORD_PTR dwDevID, HANDLE hDriv, UIN
     case 7 /* DRV_QUERYCONFIGURE */:
         return 0;
     case 8 /* DRV_CONFIGURE */:
-        return 2 /* DRVCNF_OK */;
+        return 1 /* DRVCNF_OK */;
     case 9 /* DRV_INSTALL */:
     case 10 /* DRV_REMOVE */:
-        return 3 /* DRVCNF_RESTART */;
+        return 2 /* DRVCNF_RESTART */;
     case 0x600B /* ACMDM_DRIVER_ABOUT */:
         return MMSYSERR_NOTSUPPORTED;
     default: {

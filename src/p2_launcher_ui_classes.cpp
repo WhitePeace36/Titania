@@ -8236,22 +8236,19 @@ static WINAPI HRESULT tt_EXPLORERFRAME_110(HWND hwnd, void *pUnk, DWORD flags)
     return S_FALSE;
 }
 
-static WINAPI HRESULT tt_EXPLORERFRAME_111(void *pSite, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_EXPLORERFRAME_111(void *pSite, const GUID *riid, void *pArg3)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
+    /* Undocumented ordinal: probe read-only when non-NULL; never mutate unverified parameter slots. */
+    if (pArg3 && !tt_mem_readable(pArg3, sizeof(void *))) return E_POINTER;
     if (!pSite || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     return E_NOINTERFACE;
 }
 
-static WINAPI HRESULT tt_EXPLORERFRAME_134(HWND hwnd, DWORD dwFlags, void *pOut)
+static WINAPI HRESULT tt_EXPLORERFRAME_134(HWND hwnd, DWORD dwFlags, void *pArg3)
 {
     (void)dwFlags;
-    if (pOut) {
-        if (!tt_mem_writable(pOut, sizeof(DWORD))) return E_POINTER;
-        DWORD zero = 0;
-        memcpy(pOut, &zero, sizeof(zero));
-    }
+    /* Undocumented ordinal: probe read-only when non-NULL; never mutate unverified parameter slots. */
+    if (pArg3 && !tt_mem_readable(pArg3, sizeof(DWORD))) return E_POINTER;
     if (!hwnd) return E_INVALIDARG;
     return S_FALSE;
 }
