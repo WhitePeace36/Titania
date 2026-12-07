@@ -1604,27 +1604,24 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
     return r;
 }
 
-/* NtWaitForSingleObject core: validates handle and SYNCHRONIZE access BEFORE probing optional
- * Timeout (Windows ObReferenceObjectByHandle order), preserves exact 100 ns precision, and
+/* NtWaitForSingleObject core: probes optional Timeout BEFORE validating handle and SYNCHRONIZE
+ * access (Windows 10/11 ntoskrnl PreviousMode probe order), preserves exact 100 ns precision, and
  * leaves LastError untouched. */
 WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLONG *timeout)
 {
+    struct timespec ts;
+    const struct timespec *prel = NULL;
+    if (timeout) {
+        int64_t v = 0; NTSTATUS pst = 0;
+        if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
+        prel = nt_timeout_val_to_rel(v, &ts);
+    }
     LONG_PTR hv = (LONG_PTR)h;
     if (__builtin_expect(hv == -4 || hv == -5 || hv == -6, 0))
         return (NTSTATUS)0xC0000024;   /* STATUS_OBJECT_TYPE_MISMATCH (token pseudo-handles) */
     tt_object *o = href(h, 0);
     if (!o && hv != -1) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
     if (o && !wait_access_ok(h)) { oref_drop(o); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
-    struct timespec ts;
-    const struct timespec *prel = NULL;
-    if (timeout) {
-        int64_t v = 0; NTSTATUS pst = 0;
-        if (!tt_probe_read_i64(timeout, &v, &pst)) {
-            if (o) oref_drop(o);
-            return pst;
-        }
-        prel = nt_timeout_val_to_rel(v, &ts);
-    }
     if (!o) {   /* current process pseudo handle (-1): never signaled while we run */
         DWORD err = 0;
         return (NTSTATUS)wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
@@ -1660,6 +1657,13 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
 WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all, bool alertable, const LONGLONG *timeout)
 {
     if (count == 0 || count > 64) return (NTSTATUS)0xC00000EF;   /* STATUS_INVALID_PARAMETER_1 */
+    struct timespec ts;
+    const struct timespec *prel = NULL;
+    if (timeout) {
+        int64_t v = 0; NTSTATUS pst = 0;
+        if (!tt_probe_read_i64(timeout, &v, &pst)) return pst;
+        prel = nt_timeout_val_to_rel(v, &ts);
+    }
     tt_object *objs[64];
     for (DWORD i = 0; i < count; i++) {
         HANDLE h = hs[i];
@@ -1675,13 +1679,6 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
                 if (objs[i] == objs[k]) { drop_all(objs, count); return (NTSTATUS)0xC0000030; }   /* STATUS_INVALID_PARAMETER_MIX */
     for (DWORD i = 0; i < count; i++)
         if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(objs[i]);
-    struct timespec ts;
-    const struct timespec *prel = NULL;
-    if (timeout) {
-        int64_t v = 0; NTSTATUS pst = 0;
-        if (!tt_probe_read_i64(timeout, &v, &pst)) { drop_all(objs, count); return pst; }
-        prel = nt_timeout_val_to_rel(v, &ts);
-    }
     DWORD err = 0;
     DWORD r = wait_core(objs, count, all, prel, alertable, NULL, NULL, &err);
     drop_all(objs, count);

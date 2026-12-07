@@ -1076,14 +1076,14 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
                                                  BOOLEAN single_entry, BOOLEAN restart_scan,
                                                  ULONG *context, ULONG *ret_length)
 {
-    tt::Ref r;
-    if (NTSTATUS hst = typed(dir_handle, TT_OBJ_CUSTOM, r)) return hst;
-    if (r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
-    if (!(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(context, sizeof(ULONG), &pst)) return pst;
     if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
     if (length && !tt_probe_write_range(buffer, length, &pst)) return pst;
+    tt::Ref r;
+    if (NTSTATUS hst = typed(dir_handle, TT_OBJ_CUSTOM, r)) return hst;
+    if (r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    if (!(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
 
     ULONG ctx_in = 0;
     memcpy(&ctx_in, context, sizeof ctx_in);
@@ -1206,25 +1206,25 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
 
 static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_STRING *link_target, ULONG *ret_length)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(link_target, sizeof(UNICODE_STRING), &pst)) return pst;
+    UNICODE_STRING us;
+    memcpy(&us, link_target, sizeof us);
+    if (us.MaximumLength && !tt_probe_write_range(us.Buffer, us.MaximumLength, &pst)) return pst;
+    if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS hst = typed(link_handle, TT_OBJ_CUSTOM, r)) return hst;
     if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
     if (!(tt_handle_access(link_handle) & SYMBOLIC_LINK_QUERY)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(link_target, sizeof(UNICODE_STRING), &pst)) return pst;
-    if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
 
     const std::u16string &target = ((const symlink_obj *)r->u.custom.data)->target;
     ULONG target_bytes = (ULONG)(target.size() * 2);
     ULONG full_len = target_bytes + 2;
 
-    UNICODE_STRING us;
-    memcpy(&us, link_target, sizeof us);
     if (us.MaximumLength < full_len) {
         if (ret_length) memcpy(ret_length, &full_len, sizeof full_len);
         return ST_BUFFER_TOO_SMALL;
     }
-    if (!tt_probe_write_range(us.Buffer, full_len, &pst)) return pst;
     memcpy(us.Buffer, target.data(), target_bytes);
     WCHAR nul = 0;
     memcpy((char *)us.Buffer + target_bytes, &nul, 2);
@@ -1298,12 +1298,12 @@ static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA 
 }
 static NTSTATUS event_op(HANDLE h, int op, LONG *prev)
 {
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     LONG was = tt_event_op_prev(r.get(), op) ? 1 : 0;
     if (prev) memcpy(prev, &was, sizeof was);
     return ST_SUCCESS;
@@ -1318,13 +1318,13 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_EVENT, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* EVENT_QUERY_STATE */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (__builtin_expect(__atomic_load_n(&r->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) tt_sock_ev_flush(r.get());
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     LONG out[2] = { tt_evs(r)->manual ? 0 : 1, (LONG)tt_evs(r)->signaled };
@@ -1384,11 +1384,11 @@ static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
 }
 static WINAPI NTSTATUS tt_NtReleaseMutant(HANDLE h, LONG *prev)
 {
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
     if (st) return st;
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     LONG count = 0;
     if (prev) {
         bool mine, ab;
@@ -1404,13 +1404,13 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* MUTANT_QUERY_STATE */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     LONG count; bool mine, ab;
     mutant_state(r.get(), &count, &mine, &ab);
     struct { LONG CurrentCount; BOOLEAN OwnedByCaller, AbandonedState; BYTE pad[2]; } mi = { count, (BOOLEAN)mine, (BOOLEAN)ab, { 0, 0 } };
@@ -1460,14 +1460,14 @@ static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const
 }
 static WINAPI NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
 {
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* SEMAPHORE_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     if (n <= 0) return ST_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(LONG), &pst)) return pst;
     API(rs, "kernel32", ReleaseSemaphore, BOOL (WINAPI *ReleaseSemaphore_t)(HANDLE, LONG, LONG *));
     LONG p = 0;
     if (!rs(h, n, prev ? &p : NULL))
@@ -1479,13 +1479,13 @@ static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG l
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* SEMAPHORE_QUERY_STATE */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 8, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     LONG out[2] = { tt_sms(r)->count, tt_sms(r)->max };
     tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
@@ -1537,14 +1537,14 @@ static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); boo
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
 static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
+    int64_t due_val = 0; NTSTATUS st = 0;
+    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
+    if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     KeepLastError keep;
-    tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
+    tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    int64_t due_val = 0;
-    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
-    if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     if (period < 0) return ST_INVALID_PARAMETER;
     bool was = prev ? timer_signaled(r.get()) : false;
     API(swt, "kernel32", SetWaitableTimer, BOOL (WINAPI *SetWaitableTimer_t)(HANDLE, const LONGLONG *, LONG, void *, void *, BOOL));
@@ -1555,13 +1555,13 @@ static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, v
 }
 static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
 {
+    NTSTATUS pst = 0;
+    if (state && !tt_probe_write_range(state, sizeof(BOOLEAN), &pst)) return pst;
     KeepLastError keep;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x2 /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (state && !tt_probe_write_range(state, sizeof(BOOLEAN), &pst)) return pst;
     API(cwt, "kernel32", CancelWaitableTimer, BOOL (WINAPI *CancelWaitableTimer_t)(HANDLE));
     if (!cwt(h)) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_HANDLE;
     if (state) { BOOLEAN b = timer_signaled(r.get()) ? 1 : 0; memcpy(state, &b, sizeof b); }
@@ -1572,13 +1572,13 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
 {
     if (cls != 0) return ST_INVALID_INFO_CLASS;
     if (len != 16) return ST_INFO_LENGTH_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(buf, 16, &pst)) return pst;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_TIMER, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* TIMER_QUERY_STATE */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(buf, 16, &pst)) return pst;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     tt_obj_lock(r.get()); tt_shobj_lock(r.get());
     tt_timer_state *ts = tt_tms(r.get());
     bool armed = ts->armed, sig = ts->signaled;
@@ -1595,8 +1595,14 @@ static WINAPI NTSTATUS tt_NtQueryTimer(HANDLE h, int cls, void *buf, ULONG len, 
 
 static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait, BOOLEAN alertable, const LONGLONG *timeout)
 {
-    /* Match Windows 10/11 handle-before-timeout precedence: validate sig & wait handles and access
-     * rights before probing optional Timeout (and before signaling sig). */
+    /* Match Windows 10/11 probe-before-handle precedence: probe optional Timeout before
+     * validating handles/rights (and before signaling sig). */
+    DWORD ms = INFINITE;
+    if (timeout) {
+        int64_t v = 0; NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &v, &st)) return st;
+        ms = timeout_val_ms(v);
+    }
     if (tt_is_pseudo_handle(sig)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref s = tt::handle(sig, 0);
     if (!s) return ST_INVALID_HANDLE;
@@ -1614,12 +1620,6 @@ static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait
     if (o) {
         DWORD wrights = tt_handle_access(wait);
         if (wrights && !(wrights & 0x100000u /* SYNCHRONIZE */)) return ST_ACCESS_DENIED;
-    }
-    DWORD ms = INFINITE;
-    if (timeout) {
-        int64_t v = 0; NTSTATUS st = 0;
-        if (!tt_probe_read_i64(timeout, &v, &st)) return st;
-        ms = timeout_val_ms(v);
     }
     KeepLastError keep;
     API(soaw, "kernel32", SignalObjectAndWait, DWORD (WINAPI *SignalObjectAndWait_t)(HANDLE, HANDLE, DWORD, BOOL));
@@ -1689,6 +1689,11 @@ ACCESS_MASK keyed_rights(ACCESS_MASK a)
 NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool release)
 {
     if ((ULONG_PTR)key & 1) return ST_INVALID_PARAMETER_1;
+    int64_t tv = 0;
+    if (timeout) {
+        NTSTATUS st = 0;
+        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
+    }
     tt::Ref ref;
     keyed_event *k = &global_keyed;
     if (h) {
@@ -1698,11 +1703,6 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
         DWORD rights = tt_handle_access(h);
         if (rights && !(rights & (release ? KEYEDEVENT_WAKE : KEYEDEVENT_WAIT))) return ST_ACCESS_DENIED;
         k = (keyed_event *)ref->u.custom.data;
-    }
-    int64_t tv = 0;
-    if (timeout) {
-        NTSTATUS st = 0;
-        if (!tt_probe_read_i64(timeout, &tv, &st)) return st;
     }
     keyed_bucket *b = keyed_shard(k, key);
     tt_thread *me_t = tt_thread_has_teb() ? tt_current() : nullptr;

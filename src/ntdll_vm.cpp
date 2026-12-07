@@ -1285,10 +1285,10 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
         if (!count) return ST_INVALID_PARAMETER_3;
         if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_)) return ST_ACCESS_VIOLATION;
-        bool self = false;
-        if (NTSTATUS st = vm_check_process(process, 0x18 /* PROCESS_VM_OPERATION | PROCESS_VM_READ */, &self)) return st;
         if (!probe_read_range(info, sizeof(ULONG), &pst)) return pst;
         if (!probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
+        bool self = false;
+        if (NTSTATUS st = vm_check_process(process, 0x18 /* PROCESS_VM_OPERATION | PROCESS_VM_READ */, &self)) return st;
         ULONG flags = 0;
         memcpy(&flags, info, sizeof flags);
         if (flags) return ST_INVALID_PARAMETER_5;
@@ -1325,10 +1325,10 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
         if (info_len != sizeof(ULONG)) return ST_INVALID_PARAMETER_6;
         if (!count) return ST_INVALID_PARAMETER_3;
         if (count > SIZE_MAX / sizeof(VM_RANGE_ENTRY_)) return ST_ACCESS_VIOLATION;
-        bool self = false;
-        if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         if (!probe_read_range(info, sizeof(ULONG), &pst)) return pst;
         if (!probe_read_range(addresses, count * sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
+        bool self = false;
+        if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         ULONG prio = 0;
         memcpy(&prio, info, sizeof prio);
         if (prio > 5) return ST_INVALID_PARAMETER_5;
@@ -1346,10 +1346,10 @@ static WINAPI NTSTATUS tt_NtSetInformationVirtualMemory(HANDLE process, ULONG in
             info_len != offsetof(CFG_CALL_TARGET_LIST_INFO_, Section))
             return ST_INVALID_PARAMETER_6;
         if (count != 1) return ST_INVALID_PARAMETER_3;
-        bool self = false;
-        if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         if (!probe_read_range(info, info_len, &pst)) return pst;
         if (!probe_read_range(addresses, sizeof(VM_RANGE_ENTRY_), &pst)) return pst;
+        bool self = false;
+        if (NTSTATUS st = vm_check_process(process, 0x08 /* PROCESS_VM_OPERATION */, &self)) return st;
         VM_RANGE_ENTRY_ range;
         memcpy(&range, addresses, sizeof range);
         if (!range.NumberOfBytes || range.NumberOfBytes > ~(uintptr_t)0 - (uintptr_t)range.VirtualAddress)

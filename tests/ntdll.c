@@ -5116,15 +5116,20 @@ static void test_topic350_parity(void)
         CHECK(GetLastError() == 0x13572468u);
         guard_p->QuadPart = 0;
         CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
-        /* ARC Raiders Fix 2: NtWaitForSingleObject validates Handle and SYNCHRONIZE access
-         * BEFORE probing optional Timeout (must not fault or consume PAGE_GUARD on bad handle). */
-        CHECK(pNtWaitForSingleObject(NULL, FALSE, bad_neg10000) == ST_INVALID_HANDLE);
-        CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)0xdead0, FALSE, bad_neg10000) == ST_INVALID_HANDLE);
-        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, bad_neg10000) == (NTSTATUS)0xC0000024);
-        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-5, FALSE, bad_neg10000) == (NTSTATUS)0xC0000024);
-        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-6, FALSE, bad_neg10000) == (NTSTATUS)0xC0000024);
+        /* Windows 10/11 probe-before-handle precedence: NtWaitForSingleObject probes optional
+         * Timeout BEFORE validating Handle and SYNCHRONIZE access (matching ARC Raiders probes). */
+        CHECK(pNtWaitForSingleObject(NULL, FALSE, NULL) == ST_INVALID_HANDLE);
+        CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)0xdead0, FALSE, NULL) == ST_INVALID_HANDLE);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, NULL) == (NTSTATUS)0xC0000024);
+        CHECK(pNtWaitForSingleObject(NULL, FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtWaitForSingleObject((HANDLE)(ULONG_PTR)0xdead0, FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-4, FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-5, FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtWaitForSingleObject((HANDLE)(LONG_PTR)-6, FALSE, bad_neg10000) == ST_AV);
+        CHECK(pNtWaitForSingleObject(NULL, FALSE, guard_p) == ST_GUARD);
+        /* Guard page WAS consumed by the probe above; repeating now reaches handle validation */
         CHECK(pNtWaitForSingleObject(NULL, FALSE, guard_p) == ST_INVALID_HANDLE);
-        /* Guard page was NOT consumed by the invalid-handle call above */
+        CHECK(VirtualProtect(guard_p, 0x1000, PAGE_READWRITE | PAGE_GUARD, &oldp));
         CHECK(pNtWaitForSingleObject(ev, FALSE, guard_p) == ST_GUARD);
         CHECK(pNtWaitForSingleObject(ev, FALSE, guard_p) == 0x102 /* STATUS_TIMEOUT */);
         CHECK(GetLastError() == 0x13572468u);
@@ -5134,7 +5139,8 @@ static void test_topic350_parity(void)
                 HANDLE ke = NULL;
                 CHECK(pNtCreateKeyedEvent(&ke, 0x000F0003 /* KEYEDEVENT_ALL_ACCESS, no SYNCHRONIZE */, NULL, 0) == 0 && ke);
                 if (ke) {
-                    CHECK(pNtWaitForSingleObject(ke, FALSE, bad_neg10000) == ST_ACCESS_DENIED);
+                    CHECK(pNtWaitForSingleObject(ke, FALSE, bad_neg10000) == ST_AV);
+                    CHECK(pNtWaitForSingleObject(ke, FALSE, &zero) == ST_ACCESS_DENIED);
                     CHECK(GetLastError() == 0x13572468u);
                     CloseHandle(ke);
                 }
@@ -5623,10 +5629,10 @@ static void test_topic357_parity(void)
                 CHECK(pNtQuerySymbolicLinkObject(ph, &ls, &rl) == ST_MISMATCH);
             }
         }
-        /* Precedence checks for NtWaitForKeyedEvent & NtReleaseKeyedEvent (Topic 448):
+        /* Precedence checks for NtWaitForKeyedEvent & NtReleaseKeyedEvent (Windows 10/11 / Topic 496):
          * 1. Odd key -> STATUS_INVALID_PARAMETER_1
-         * 2. KeyedEventHandle validation -> INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED
-         * 3. Optional Timeout probe -> STATUS_ACCESS_VIOLATION */
+         * 2. Optional Timeout probe -> STATUS_ACCESS_VIOLATION
+         * 3. KeyedEventHandle validation -> INVALID_HANDLE / OBJECT_TYPE_MISMATCH / ACCESS_DENIED */
         {
             const LARGE_INTEGER *bad_to = (const LARGE_INTEGER *)(INT_PTR)-10000;
             typedef NTSTATUS (WINAPI *NKE_Create_t)(HANDLE *, ACCESS_MASK, void *, ULONG);
@@ -5636,14 +5642,16 @@ static void test_topic357_parity(void)
             CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, &zero) == ST_BAD_P1);
             CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, bad_to) == ST_BAD_P1);
             CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, &zero) == ST_MISMATCH);
-            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_MISMATCH);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_AV);
             CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, NULL) == (NTSTATUS)0xC0000008);
-            CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
+            CHECK(pNtWaitForKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == ST_AV);
             CHECK(pNtWaitForKeyedEvent(NULL, (void *)0, FALSE, bad_to) == ST_AV);
             if (pNtReleaseKeyedEvent) {
                 CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)1, FALSE, bad_to) == ST_BAD_P1);
-                CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_MISMATCH);
-                CHECK(pNtReleaseKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, &zero) == ST_MISMATCH);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)(INT_PTR)-1, (void *)0, FALSE, bad_to) == ST_AV);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, NULL) == (NTSTATUS)0xC0000008);
+                CHECK(pNtReleaseKeyedEvent((HANDLE)0xdead0, (void *)0, FALSE, bad_to) == ST_AV);
                 CHECK(pNtReleaseKeyedEvent(NULL, (void *)0, FALSE, bad_to) == ST_AV);
             }
             if (pNtCreateKeyedEvent) {
@@ -5654,13 +5662,14 @@ static void test_topic357_parity(void)
                     if (pNtReleaseKeyedEvent) CHECK(pNtReleaseKeyedEvent(ke, (void *)0, FALSE, bad_to) == ST_AV);
                     HANDLE ke_wake_only = NULL;
                     if (DuplicateHandle(GetCurrentProcess(), ke, GetCurrentProcess(), &ke_wake_only, 2 /* KEYEDEVENT_WAKE */, FALSE, 0)) {
-                        CHECK(pNtWaitForKeyedEvent(ke_wake_only, (void *)0, FALSE, bad_to) == (NTSTATUS)0xC0000022);
+                        CHECK(pNtWaitForKeyedEvent(ke_wake_only, (void *)0, FALSE, bad_to) == ST_AV);
+                        CHECK(pNtWaitForKeyedEvent(ke_wake_only, (void *)0, FALSE, &zero) == (NTSTATUS)0xC0000022);
                         CloseHandle(ke_wake_only);
                     }
                     CloseHandle(ke);
                 }
             }
-            /* Sibling handle-before-timeout/buffer precedence: NtSignalAndWaitForSingleObject & Nt*Timer */
+            /* Sibling probe-before-handle precedence: NtSignalAndWaitForSingleObject & Nt*Timer */
             typedef NTSTATUS (WINAPI *NSAW_t)(HANDLE, HANDLE, BOOLEAN, const LARGE_INTEGER *);
             typedef NTSTATUS (WINAPI *NST_t)(HANDLE, const LARGE_INTEGER *, void *, void *, BOOLEAN, LONG, BOOLEAN *);
             typedef NTSTATUS (WINAPI *NCT_t)(HANDLE, BOOLEAN *);
@@ -5671,25 +5680,34 @@ static void test_topic357_parity(void)
             NQT_t pNQT = (NQT_t)GetProcAddress(nt, "NtQueryTimer");
             HANDLE ev_p = CreateEventA(NULL, FALSE, FALSE, NULL);
             if (pNSAW && ev_p) {
-                CHECK(pNSAW((HANDLE)(INT_PTR)-1, ev_p, FALSE, bad_to) == ST_MISMATCH);
-                CHECK(pNSAW((HANDLE)0xdead0, ev_p, FALSE, bad_to) == (NTSTATUS)0xC0000008);
-                CHECK(pNSAW(ev_p, (HANDLE)(INT_PTR)-4, FALSE, bad_to) == ST_MISMATCH);
-                CHECK(pNSAW(ev_p, (HANDLE)0xdead0, FALSE, bad_to) == (NTSTATUS)0xC0000008);
+                CHECK(pNSAW((HANDLE)(INT_PTR)-1, ev_p, FALSE, bad_to) == ST_AV);
+                CHECK(pNSAW((HANDLE)(INT_PTR)-1, ev_p, FALSE, &zero) == ST_MISMATCH);
+                CHECK(pNSAW((HANDLE)0xdead0, ev_p, FALSE, bad_to) == ST_AV);
+                CHECK(pNSAW((HANDLE)0xdead0, ev_p, FALSE, &zero) == (NTSTATUS)0xC0000008);
+                CHECK(pNSAW(ev_p, (HANDLE)(INT_PTR)-4, FALSE, bad_to) == ST_AV);
+                CHECK(pNSAW(ev_p, (HANDLE)0xdead0, FALSE, bad_to) == ST_AV);
                 CHECK(pNSAW(ev_p, ev_p, FALSE, bad_to) == ST_AV);
                 CHECK(WaitForSingleObject(ev_p, 0) == WAIT_TIMEOUT);   /* bad timeout must NOT signal */
             }
             if (ev_p) CloseHandle(ev_p);
             if (pNST) {
-                CHECK(pNST((HANDLE)(INT_PTR)-1, bad_to, NULL, NULL, FALSE, 0, NULL) == ST_MISMATCH);
-                CHECK(pNST((HANDLE)0xdead0, bad_to, NULL, NULL, FALSE, 0, NULL) == (NTSTATUS)0xC0000008);
+                CHECK(pNST((HANDLE)(INT_PTR)-1, bad_to, NULL, NULL, FALSE, 0, NULL) == ST_AV);
+                CHECK(pNST((HANDLE)0xdead0, bad_to, NULL, NULL, FALSE, 0, NULL) == ST_AV);
+                CHECK(pNST((HANDLE)(INT_PTR)-1, &zero, NULL, NULL, FALSE, 0, NULL) == ST_MISMATCH);
+                CHECK(pNST((HANDLE)0xdead0, &zero, NULL, NULL, FALSE, 0, NULL) == (NTSTATUS)0xC0000008);
             }
             if (pNCT) {
-                CHECK(pNCT((HANDLE)(INT_PTR)-1, (BOOLEAN *)bad_to) == ST_MISMATCH);
-                CHECK(pNCT((HANDLE)0xdead0, (BOOLEAN *)bad_to) == (NTSTATUS)0xC0000008);
+                CHECK(pNCT((HANDLE)(INT_PTR)-1, (BOOLEAN *)bad_to) == ST_AV);
+                CHECK(pNCT((HANDLE)0xdead0, (BOOLEAN *)bad_to) == ST_AV);
+                CHECK(pNCT((HANDLE)(INT_PTR)-1, NULL) == ST_MISMATCH);
+                CHECK(pNCT((HANDLE)0xdead0, NULL) == (NTSTATUS)0xC0000008);
             }
             if (pNQT) {
-                CHECK(pNQT((HANDLE)(INT_PTR)-1, 0, (void *)bad_to, 16, NULL) == ST_MISMATCH);
-                CHECK(pNQT((HANDLE)0xdead0, 0, (void *)bad_to, 16, NULL) == (NTSTATUS)0xC0000008);
+                BYTE qbuf[16];
+                CHECK(pNQT((HANDLE)(INT_PTR)-1, 0, (void *)bad_to, 16, NULL) == ST_AV);
+                CHECK(pNQT((HANDLE)0xdead0, 0, (void *)bad_to, 16, NULL) == ST_AV);
+                CHECK(pNQT((HANDLE)(INT_PTR)-1, 0, qbuf, 16, NULL) == ST_MISMATCH);
+                CHECK(pNQT((HANDLE)0xdead0, 0, qbuf, 16, NULL) == (NTSTATUS)0xC0000008);
             }
         }
 

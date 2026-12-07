@@ -260,6 +260,9 @@ static WINAPI NTSTATUS tt_RtlUTF8ToUnicodeN(WCHAR *d, ULONG db, ULONG *r, const 
 static WINAPI NTSTATUS tt_RtlUnicodeToUTF8N(char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sb) { return utf16_to_utf8(d, dl, r, s, sb); }
 static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *info, ULONG len, ULONG *ret)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     LONG_PTR v = (LONG_PTR)token;
     if (v == -1 || v == -2) return ST_OBJECT_TYPE_MISMATCH;
     if (v != -4 && v != -5 && v != -6) {
@@ -273,9 +276,6 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     } else if (v == -5 && (!tt_thread_has_teb() || !tt_current()->imp_token)) {
         return ST_NO_TOKEN;
     }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
-    if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     auto gti = api<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation");
     DWORD saved = tt_get_last_error();
     DWORD r = 0;

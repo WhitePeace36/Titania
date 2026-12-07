@@ -136,22 +136,38 @@ static void test_nt_precedence_and_handles(void)
     q_sym_t pQSym  = (q_sym_t)(void *)GetProcAddress(nt, "NtQuerySymbolicLinkObject");
 
     CHECK(pSetEv && pResEv && pPulEv && pQEv && pRelMu && pQMu && pRelSem && pQSem && pQDir && pQSym);
-    CHECK_EQ(pSetEv(badh, (LONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pSetEv(selfp, (LONG *)badp), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pResEv(badh, (LONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pPulEv(selfp, (LONG *)badp), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQEv(badh, 0, badp, 8, (ULONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pQEv(selfp, 0, badp, 8, NULL), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pRelMu(badh, (LONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pRelMu(selfp, (LONG *)badp), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQMu(badh, 0, badp, 8, NULL), ST_INVALID_HANDLE);
-    CHECK_EQ(pRelSem(badh, 1, (LONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pRelSem(selfp, 1, (LONG *)badp), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQSem(badh, 0, badp, 8, NULL), ST_INVALID_HANDLE);
-    CHECK_EQ(pQDir(badh, badp, 64, TRUE, TRUE, (ULONG *)badp, (ULONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pQSym(badh, (USTR_ *)badp, (ULONG *)badp), ST_INVALID_HANDLE);
+    /* Group A (Windows 10/11 probe-before-handle precedence, Topic 496): bad user pointers return
+     * STATUS_ACCESS_VIOLATION before ObReferenceObjectByHandle; valid pointers return handle errors. */
+    BYTE qok[64] = { 0 };
+    ULONG qctx = 0, qrl = 0;
+    WCHAR qsym_buf[16] = { 0 };
+    USTR_ qsym = { 0, sizeof qsym_buf, qsym_buf };
+    CHECK_EQ(pSetEv(badh, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pSetEv(selfp, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pSetEv(badh, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pSetEv(selfp, NULL), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pResEv(badh, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pPulEv(selfp, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQEv(badh, 0, badp, 8, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQEv(selfp, 0, badp, 8, NULL), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQEv(badh, 0, qok, 8, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pQEv(selfp, 0, qok, 8, NULL), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pRelMu(badh, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRelMu(selfp, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRelMu(badh, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pQMu(badh, 0, badp, 8, NULL), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQMu(badh, 0, qok, 8, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pRelSem(badh, 1, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRelSem(selfp, 1, (LONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRelSem(badh, 1, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pQSem(badh, 0, badp, 8, NULL), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQSem(badh, 0, qok, 8, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pQDir(badh, badp, 64, TRUE, TRUE, (ULONG *)badp, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQDir(badh, qok, 64, TRUE, TRUE, &qctx, &qrl), ST_INVALID_HANDLE);
+    CHECK_EQ(pQSym(badh, (USTR_ *)badp, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQSym(badh, &qsym, &qrl), ST_INVALID_HANDLE);
 
-    /* H3: IOCP & NtWaitForMultipleObjects */
+    /* H3: IOCP & NtWaitForMultipleObjects (Group A: probe-before-handle) */
     typedef NTSTATUS (WINAPI *rm_iocp_t)(HANDLE, ULONG_PTR *, void **, IOSB_ *, LONGLONG *);
     typedef NTSTATUS (WINAPI *rm_iocpex_t)(HANDLE, void *, ULONG, ULONG *, LONGLONG *, BOOLEAN);
     typedef NTSTATUS (WINAPI *q_iocp_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
@@ -161,12 +177,19 @@ static void test_nt_precedence_and_handles(void)
     q_iocp_t    pQIocp    = (q_iocp_t)(void *)GetProcAddress(nt, "NtQueryIoCompletion");
     wait_m_t    pWaitM    = (wait_m_t)(void *)GetProcAddress(nt, "NtWaitForMultipleObjects");
     CHECK(pRmIocp && pRmIocpEx && pQIocp && pWaitM);
-    CHECK_EQ(pRmIocp(badh, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pRmIocp(selfp, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pRmIocpEx(badh, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_INVALID_HANDLE);
-    CHECK_EQ(pRmIocpEx(selfp, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQIocp(badh, 0, badp, 4, (ULONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pWaitM(1, &badh, 0, FALSE, (const LONGLONG *)badp), ST_INVALID_HANDLE);
+    ULONG_PTR ckey = 0; void *cctx = NULL; IOSB_ ciosb = { 0, 0 }; ULONG cwr = 0;
+    CHECK_EQ(pRmIocp(badh, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocp(selfp, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocp(badh, &ckey, &cctx, &ciosb, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocp(selfp, &ckey, &cctx, &ciosb, NULL), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pRmIocpEx(badh, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocpEx(selfp, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocpEx(badh, qok, 1, &cwr, NULL, FALSE), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocpEx(selfp, qok, 1, &cwr, NULL, FALSE), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pQIocp(badh, 0, badp, 4, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQIocp(badh, 0, qok, 4, &qrl), ST_INVALID_HANDLE);
+    CHECK_EQ(pWaitM(1, &badh, 0, FALSE, (const LONGLONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pWaitM(1, &badh, 0, FALSE, NULL), ST_INVALID_HANDLE);
 
     /* M2 + L2: File I/O handle-before-probe, untouched IOSB on handle error, std handle rejected */
     typedef NTSTATUS (WINAPI *qif_t)(HANDLE, IOSB_ *, void *, ULONG, int);
@@ -187,7 +210,7 @@ static void test_nt_precedence_and_handles(void)
     CHECK_EQ(pQif((HANDLE)(INT_PTR)-11, &sentinel, fbuf, sizeof fbuf, 5), ST_INVALID_HANDLE);
     CHECK_EQ(pQvif((HANDLE)(INT_PTR)-11, &sentinel, fbuf, sizeof fbuf, 4), ST_INVALID_HANDLE);
 
-    /* M1 + M3: Thread / Key / VM / Token / Security handle-before-probe */
+    /* M1 + M3: Thread / Key / VM / Token / Security (Group A: probe-before-handle) */
     typedef NTSTATUS (WINAPI *qit_t)(HANDLE, int, void *, ULONG, ULONG *);
     typedef NTSTATUS (WINAPI *qvk_t)(HANDLE, USTR_ *, int, void *, ULONG, ULONG *);
     typedef NTSTATUS (WINAPI *rvm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
@@ -199,12 +222,18 @@ static void test_nt_precedence_and_handles(void)
     qtok_t pQtok = (qtok_t)(void *)GetProcAddress(nt, "NtQueryInformationToken");
     qsec_t pQsec = (qsec_t)(void *)GetProcAddress(nt, "NtQuerySecurityObject");
     CHECK(pQit && pQvk && pRvm && pQtok && pQsec);
-    CHECK_EQ(pQit(badh, 0, badp, 48, (ULONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pQvk(badh, (USTR_ *)badp, 2, badp, 16, (ULONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pRvm(badh, &fbuf, fbuf, 4, (SIZE_T *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pQtok(badh, 1, badp, 16, (ULONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pQtok(selfp, 1, badp, 16, (ULONG *)badp), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQsec(badh, 1, badp, 16, (ULONG *)badp), ST_INVALID_HANDLE);
+    CHECK_EQ(pQit(badh, 0, badp, 48, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQit(badh, 0, qok, 48, &qrl), ST_INVALID_HANDLE);
+    CHECK_EQ(pQvk(badh, (USTR_ *)badp, 2, badp, 16, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQvk(badh, NULL, 2, qok, 16, &qrl), ST_INVALID_HANDLE);
+    CHECK_EQ(pRvm(badh, &fbuf, fbuf, 4, (SIZE_T *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRvm(badh, &fbuf, fbuf, 4, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pQtok(badh, 1, badp, 16, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQtok(selfp, 1, badp, 16, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQtok(badh, 1, qok, 16, &qrl), ST_INVALID_HANDLE);
+    CHECK_EQ(pQtok(selfp, 1, qok, 16, &qrl), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pQsec(badh, 1, badp, 16, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQsec(badh, 1, qok, 16, &qrl), ST_INVALID_HANDLE);
 
     /* M4: NtQueueApcThreadEx(2), NtSetInformationJobObject(class 7), NtOpenKeyTransacted */
     typedef NTSTATUS (WINAPI *alloc_res_t)(HANDLE *, const void *, ULONG);

@@ -237,6 +237,8 @@ static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, 
 }
 static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 {
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) {
@@ -245,8 +247,6 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
                      h, prev, tt_sud_unwrap_caller(__builtin_return_address(0)));
         return ST_ACCESS_DENIED;
     }
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
     if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && r->u.thread.t == tt_current())
         TT_TRACE("NtSuspendThread(self h=%p, prev=%p) from %p\n",
                  h, prev, tt_sud_unwrap_caller(__builtin_return_address(0)));
@@ -265,11 +265,11 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 }
 static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
 {
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x1002 /* THREAD_SUSPEND_RESUME | THREAD_RESUME */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
     API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
     KeepLastError keep;
     DWORD n = rt(h);
@@ -279,11 +279,11 @@ static WINAPI NTSTATUS tt_NtResumeThread(HANDLE h, ULONG *prev)
 }
 static WINAPI NTSTATUS tt_NtAlertResumeThread(HANDLE h, ULONG *prev)
 {
+    NTSTATUS pst = 0;
+    if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x2 /* THREAD_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (prev && !tt_probe_write_range(prev, sizeof(ULONG), &pst)) return pst;
     if (r->u.thread.t && !r->u.thread.t->finished)
         tt_alert_thread(r->u.thread.t);
     API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
@@ -418,11 +418,11 @@ static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
 }
 static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x8 /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
     API(gtc, "kernel32", GetThreadContext, BOOL (WINAPI *GetThreadContext_t)(HANDLE, void *));
@@ -433,11 +433,11 @@ static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
 }
 static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
     API(stc, "kernel32", SetThreadContext, BOOL (WINAPI *SetThreadContext_t)(HANDLE, const void *));
@@ -547,6 +547,9 @@ static WINAPI NTSTATUS tt_NtFlushProcessWriteBuffers(void) { API(f, "kernel32", 
 
 static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULONG attrs, HANDLE *token)
 {
+    NTSTATUS pst = 0;
+    HANDLE zero = NULL;
+    if (!tt_probe_write_val(token, zero, &pst)) return pst;
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (process != (HANDLE)(LONG_PTR)-1) {
         LONG_PTR v = (LONG_PTR)process;
@@ -555,8 +558,6 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
         if (!any) return ST_INVALID_HANDLE;
         if (any->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
     }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(token, sizeof(HANDLE), &pst)) return pst;
     API(opt, "advapi32", OpenProcessToken, BOOL (WINAPI *OpenProcessToken_t)(HANDLE, DWORD, HANDLE *));
     KeepLastError keep;
     HANDLE out = NULL;
@@ -568,6 +569,9 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
 static WINAPI NTSTATUS tt_NtOpenProcessToken(HANDLE process, DWORD access, HANDLE *token) { return tt_NtOpenProcessTokenEx(process, access, 0, token); }
 static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLEAN as_self, ULONG attrs, HANDLE *token)
 {
+    NTSTATUS pst = 0;
+    HANDLE zero = NULL;
+    if (!tt_probe_write_val(token, zero, &pst)) return pst;
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (thread != (HANDLE)(LONG_PTR)-2) {
         LONG_PTR v = (LONG_PTR)thread;
@@ -576,8 +580,6 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
         if (!any) return ST_INVALID_HANDLE;
         if (any->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
     }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(token, sizeof(HANDLE), &pst)) return pst;
     API(ott, "advapi32", OpenThreadToken, BOOL (WINAPI *OpenThreadToken_t)(HANDLE, DWORD, BOOL, HANDLE *));
     KeepLastError keep;
     HANDLE out = NULL;

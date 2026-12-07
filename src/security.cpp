@@ -1158,6 +1158,8 @@ static NTSTATUS_S sec_token_err_to_nt(HANDLE h, DWORD err)
 
 static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(equal, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
     DWORD err1 = 0, err2 = 0;
     token *t1 = token_of(h1, 0x8 /* TOKEN_QUERY */, &err1);
     if (!t1) return sec_token_err_to_nt(h1, err1);
@@ -1165,8 +1167,6 @@ static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal
     token *t2 = token_of(h2, 0x8 /* TOKEN_QUERY */, &err2);
     if (!t2) return sec_token_err_to_nt(h2, err2);
     Unref u2 = { t2 };
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(equal, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
     if (t1 == t2) {
         BOOLEAN eq = 1;
         memcpy(equal, &eq, sizeof eq);
@@ -1311,10 +1311,6 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
                                           const void *privs_delete, const void *sids_restrict, HANDLE *out)
 {
     if (flags & ~0xFu) return (NTSTATUS_S)0xC000000D;
-    DWORD err = 0;
-    token *src = token_of(existing, 0x2 /* TOKEN_DUPLICATE */, &err);
-    if (!src) return sec_token_err_to_nt(existing, err);
-    struct Unref { token *k; ~Unref() { token_unref(k); } } u_src = { src };
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_S)pst;
     std::vector<sid_buf> dis_sids, res_sids;
@@ -1336,6 +1332,10 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
             }
         }
     }
+    DWORD err = 0;
+    token *src = token_of(existing, 0x2 /* TOKEN_DUPLICATE */, &err);
+    if (!src) return sec_token_err_to_nt(existing, err);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u_src = { src };
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;
     Unref u_new = { n };

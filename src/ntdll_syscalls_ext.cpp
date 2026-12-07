@@ -536,10 +536,10 @@ static WINAPI NTSTATUS tt_NtConnectPort(HANDLE *out, const UNICODE_STRING *port_
 
 static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
 {
-    std::shared_ptr<PortChannel> srv;
-    if (NTSTATUS st = get_port_chan(port_h, true, false, srv)) return st;
     NTSTATUS pst = 0;
     if (!probe_wr(conn_req, sizeof *conn_req, &pst)) return pst;
+    std::shared_ptr<PortChannel> srv;
+    if (NTSTATUS st = get_port_chan(port_h, true, false, srv)) return st;
     pthread_mutex_lock(&srv->mu);
     for (;;) {
         for (auto it = srv->inbox.begin(); it != srv->inbox.end(); ++it) {
@@ -651,10 +651,11 @@ static WINAPI NTSTATUS tt_NtCompleteConnectPort(HANDLE port_h)
 
 static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *req_msg, PORT_MESSAGE_ *reply_msg)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, false, true, ch)) return st;
     NTSTATUS st = 0;
+    if (!probe_rd(req_msg, sizeof *req_msg, &st)) return st;
     if (!probe_wr(reply_msg, sizeof *reply_msg, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_chan(port_h, false, true, ch))) return st;
     PortMsg m;
     if ((st = copy_port_msg_in(req_msg, ch->max_msg_len, m))) return st;
     ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
@@ -697,6 +698,8 @@ static WINAPI NTSTATUS tt_NtRequestWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *r
 
 static WINAPI NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
 {
+    NTSTATUS pst = 0;
+    if (!probe_rd(reply_msg, sizeof *reply_msg, &pst)) return pst;
     std::shared_ptr<PortChannel> ch;
     if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     PortMsg m;
@@ -730,10 +733,9 @@ static WINAPI NTSTATUS tt_NtReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
 static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *port_ctx_out, PORT_MESSAGE_ *reply_msg,
                                                    PORT_MESSAGE_ *recv_msg, const int64_t *timeout)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     NTSTATUS st = 0;
     if (port_ctx_out && !probe_wr(port_ctx_out, sizeof *port_ctx_out, &st)) return st;
+    if (reply_msg && !probe_rd(reply_msg, sizeof *reply_msg, &st)) return st;
     if (!probe_wr(recv_msg, sizeof *recv_msg, &st)) return st;
     struct timespec deadline{};
     bool has_deadline = false;
@@ -743,6 +745,8 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
         memcpy(&tv, timeout, sizeof tv);
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_chan(port_h, true, true, ch))) return st;
     if (reply_msg) {
         if (NTSTATUS rst = tt_NtReplyPort(port_h, reply_msg)) return rst;
     }
@@ -767,10 +771,10 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePort(HANDLE port_h, ULONG_PTR *port_
 
 static WINAPI NTSTATUS tt_NtImpersonateClientOfPort(HANDLE port_h, PORT_MESSAGE_ *msg)
 {
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_chan(port_h, true, true, ch))) return st;
     KeepLastError keep;
     typedef BOOL (WINAPI *imp_t)(int);
     auto fn = (imp_t)tt_builtin_lookup("advapi32", "ImpersonateSelf");
@@ -780,12 +784,12 @@ static WINAPI NTSTATUS tt_NtImpersonateClientOfPort(HANDLE port_h, PORT_MESSAGE_
 static WINAPI NTSTATUS tt_NtReadRequestData(HANDLE port_h, PORT_MESSAGE_ *msg, ULONG data_idx, void *buf, ULONG len, ULONG *ret_len)
 {
     (void)data_idx;
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_rd(msg, sizeof *msg, &st)) return st;
     if (len && !probe_wr(buf, len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_chan(port_h, true, true, ch))) return st;
     if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
     return ST_INVALID_PARAMETER;
 }
@@ -793,12 +797,12 @@ static WINAPI NTSTATUS tt_NtReadRequestData(HANDLE port_h, PORT_MESSAGE_ *msg, U
 static WINAPI NTSTATUS tt_NtWriteRequestData(HANDLE port_h, PORT_MESSAGE_ *msg, ULONG data_idx, void *buf, ULONG len, ULONG *ret_len)
 {
     (void)data_idx;
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     NTSTATUS st = 0;
     if (!probe_rd(msg, sizeof *msg, &st)) return st;
     if (len && !probe_rd(buf, len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_chan(port_h, true, true, ch))) return st;
     if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
     return ST_INVALID_PARAMETER;
 }
@@ -983,8 +987,6 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                                                     void *recv_attr, const int64_t *timeout)
 {
     (void)send_attr; (void)recv_attr;
-    std::shared_ptr<PortChannel> ch;
-    if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
     NTSTATUS st = 0;
     struct timespec deadline{};
     bool has_deadline = false;
@@ -994,6 +996,17 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
         memcpy(&tv, timeout, sizeof tv);
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
+    if (send_msg && !probe_rd(send_msg, sizeof *send_msg, &st)) return st;
+    if (recv_sz) {
+        if (!probe_wr(recv_sz, sizeof *recv_sz, &st)) return st;
+        SIZE_T rlen = 0;
+        memcpy(&rlen, recv_sz, sizeof rlen);
+        if (recv_msg && rlen && !probe_wr(recv_msg, rlen, &st)) return st;
+    } else if (recv_msg && !probe_wr(recv_msg, sizeof *recv_msg, &st)) {
+        return st;
+    }
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_chan(port_h, true, true, ch))) return st;
     bool sync_req = (flags & 0x20000 /* ALPC_MSGFLG_SYNC_REQUEST */) != 0;
     ULONG sent_mid = 0;
     std::shared_ptr<PortChannel> req_target;
@@ -1156,10 +1169,10 @@ static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, voi
     NTSTATUS st = 0;
     if (info_class != 4 /* ObjectHandleFlagInformation */) return ST_INVALID_INFO_CLASS;
     if (len != 2) return ST_INFO_LENGTH_MISMATCH;
+    if (!probe_rd(info, 2, &st)) return st;
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
-    if (!probe_rd(info, 2, &st)) return st;
     BYTE flags[2] = {};
     memcpy(flags, info, 2);
     uint8_t val = (flags[0] ? 1u : 0u) | (flags[1] ? 2u : 0u);
