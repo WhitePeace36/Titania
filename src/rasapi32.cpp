@@ -491,8 +491,11 @@ static WINAPI DWORD tt_RasRenameEntryW(const WCHAR *book, const WCHAR *from, con
 }
 static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const char *to)
 {
+    if (!from || !to) return ERROR_INVALID_PARAMETER;
     wstr wb(book), wf(from), wt(to);
-    if (wb.invalid || wf.invalid || wt.invalid) return ERROR_INVALID_PARAMETER;
+    if (wb.invalid || wf.invalid) return ERROR_INVALID_PARAMETER;
+    if (DWORD r = book_check(wb)) return r;
+    if (wt.invalid) return ERROR_INVALID_NAME;
     return tt_RasRenameEntryW(wb, wf, wt);
 }
 /* a free, well-formed name: 0; no name exists, so ERROR_ALREADY_EXISTS never applies */

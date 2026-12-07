@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <wchar.h>
+#include <locale.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (err=%lu)\n", __LINE__, #c, (unsigned long)GetLastError()); fails++; } } while (0)
@@ -117,6 +118,57 @@ static void test_msvcrt_printf(void)
     CHECK(r == 2);
     CHECK(strcmp(buf, "BB") == 0);
 
+    /* Wide _snwprintf with narrow input (L"%.0hs", L"%.0S", L"%.*hs", L"%.*S", UTF-8 L"%.2hs") */
+    {
+        WCHAR wbuf[64];
+        GuardBuf ga4 = alloc_guarded_bytes(4, 'Q');
+        GuardBuf ga_nul = alloc_guarded_bytes(3, 'M');
+        ((char *)ga_nul.ptr)[2] = '\0';
+
+        /* Zero precision on PAGE_NOACCESS guard page must read 0 bytes */
+        memset(wbuf, 0xCC, sizeof wbuf);
+        r = _snwprintf(wbuf, 64, L"[%.0hs]", (const char *)ga4.guard);
+        CHECK(r == 2);
+        CHECK(wcscmp(wbuf, L"[]") == 0);
+
+        memset(wbuf, 0xCC, sizeof wbuf);
+        r = _snwprintf(wbuf, 64, L"[%.0S]", (const char *)ga4.guard);
+        CHECK(r == 2);
+        CHECK(wcscmp(wbuf, L"[]") == 0);
+
+        /* Positive precision on unterminated 4-byte ASCII buffer before guard page */
+        memset(wbuf, 0xCC, sizeof wbuf);
+        r = _snwprintf(wbuf, 64, L"%.*hs", 4, (const char *)ga4.ptr);
+        CHECK(r == 4);
+        CHECK(wcscmp(wbuf, L"QQQQ") == 0);
+
+        memset(wbuf, 0xCC, sizeof wbuf);
+        r = _snwprintf(wbuf, 64, L"%.4S", (const char *)ga4.ptr);
+        CHECK(r == 4);
+        CHECK(wcscmp(wbuf, L"QQQQ") == 0);
+
+        /* NUL-terminated narrow string shorter than prec before guard page */
+        memset(wbuf, 0xCC, sizeof wbuf);
+        r = _snwprintf(wbuf, 64, L"%.*hs", 10, (const char *)ga_nul.ptr);
+        CHECK(r == 2);
+        CHECK(wcscmp(wbuf, L"MM") == 0);
+
+        /* Multibyte UTF-8: two 2-byte chars (4 bytes) before guard page with prec == 2 WCHARs */
+        setlocale(LC_CTYPE, ".UTF8");
+        GuardBuf gu4 = alloc_guarded_bytes(4, 0);
+        ((unsigned char *)gu4.ptr)[0] = 0xC3; ((unsigned char *)gu4.ptr)[1] = 0xA9;
+        ((unsigned char *)gu4.ptr)[2] = 0xC3; ((unsigned char *)gu4.ptr)[3] = 0xA9;
+        memset(wbuf, 0xCC, sizeof wbuf);
+        r = _snwprintf(wbuf, 64, L"%.2hs", (const char *)gu4.ptr);
+        CHECK(r == 2);
+        CHECK(wbuf[0] == 0x00E9 && wbuf[1] == 0x00E9 && wbuf[2] == 0);
+        setlocale(LC_CTYPE, "C");
+
+        free_guarded(&gu4);
+        free_guarded(&ga_nul);
+        free_guarded(&ga4);
+    }
+
     /* DbgPrint (O_SAFE_PTRS path) */
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
     typedef ULONG (__cdecl *dbgprint_fn)(const char *, ...);
@@ -219,9 +271,11 @@ static void test_rasapi32(void)
 
     typedef DWORD (WINAPI *val_a_fn)(const char *, const char *);
     typedef DWORD (WINAPI *val_w_fn)(const WCHAR *, const WCHAR *);
+    typedef DWORD (WINAPI *ren_a_fn)(const char *, const char *, const char *);
     val_a_fn pValA = (val_a_fn)GetProcAddress(m, "RasValidateEntryNameA");
     val_w_fn pValW = (val_w_fn)GetProcAddress(m, "RasValidateEntryNameW");
-    CHECK(pValA && pValW);
+    ren_a_fn pRenA = (ren_a_fn)GetProcAddress(m, "RasRenameEntryA");
+    CHECK(pValA && pValW && pRenA);
     if (!pValA || !pValW) return;
 
     GuardBuf g32k = alloc_guarded_bytes(32768, 'r');
@@ -231,6 +285,7 @@ static void test_rasapi32(void)
     CHECK(pValA((const char *)g32k.ptr, "ValidEntry") != 0);
     CHECK(pValW(NULL, (const WCHAR *)gw32k.ptr) != 0);
     CHECK(pValW((const WCHAR *)gw32k.ptr, L"ValidEntry") == ERROR_INVALID_PARAMETER);
+    if (pRenA) CHECK(pRenA(NULL, "OldEntry", (const char *)g32k.ptr) == ERROR_INVALID_NAME);
 
     free_guarded(&gw32k);
     free_guarded(&g32k);

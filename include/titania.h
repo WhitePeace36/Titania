@@ -751,7 +751,7 @@ static inline bool tt_safe_wcsnlen(const WCHAR *p, size_t max, size_t *len) { re
 /* NUL-terminated variants: return true ONLY when a NUL terminator is strictly found
  * (*len < max_chars), preventing callers from passing unterminated guest strings into
  * unbounded NUL-scanning APIs or over-reading p[*len]. */
-static inline bool tt_safe_cstrnlen(const void *p, size_t max_chars, size_t *len)
+static inline bool tt_safe_cstrnlen(const char *p, size_t max_chars, size_t *len)
 {
     size_t n = 0;
     if (!tt_safe_strnlen(p, 1, max_chars, &n) || n >= max_chars) return false;

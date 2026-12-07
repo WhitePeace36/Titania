@@ -407,6 +407,79 @@ template <> std::basic_string<WCHAR> from_narrow<WCHAR>(const char *a, size_t n)
     std::u16string u = crt_to_wide(crt_ctype_cp(nullptr), a, n);
     return std::basic_string<WCHAR>((const WCHAR *)u.data(), u.size());
 }
+/* Decode narrow input incrementally into WCHARs without reading past the bytes that form
+ * max_wchars output WCHARs (used for wide %.*hs / %.*S with positive precision). */
+static std::basic_string<WCHAR> from_narrow_bounded_wide(const char *a, size_t max_wchars, bool safe_ptrs, bool &fault)
+{
+    std::basic_string<WCHAR> out;
+    if (!max_wchars) return out;
+    unsigned cp = crt_ctype_cp(nullptr);
+    const char *p = a;
+    auto read_byte = [&](const char *q, unsigned char &b) -> bool {
+        if (safe_ptrs && !tt_mem_readable(q, 1)) { fault = true; return false; }
+        b = (unsigned char)*q;
+        return true;
+    };
+    while (out.size() < max_wchars) {
+        unsigned char b0 = 0;
+        if (!read_byte(p, b0)) return {};
+        if (!b0) break;
+        if (cp == 65001) {
+            if (b0 < 0x80) {
+                out.push_back((WCHAR)b0);
+                p += 1;
+                continue;
+            }
+            size_t seq_len = b0 < 0xC2 ? 1 : b0 < 0xE0 ? 2 : b0 < 0xF0 ? 3 : b0 < 0xF5 ? 4 : 1;
+            char seq[4];
+            seq[0] = (char)b0;
+            size_t k = 1;
+            for (; k < seq_len; k++) {
+                unsigned char bi = 0;
+                if (!read_byte(p + k, bi)) return {};
+                if (!bi || (bi & 0xC0) != 0x80) break;
+                seq[k] = (char)bi;
+            }
+            WCHAR u[2];
+            int nw = tt_utf8_to_utf16(seq, (int)k, u, 2);
+            if (nw > 0) {
+                for (int i = 0; i < nw; i++) out.push_back(u[i]);
+            } else {
+                out.push_back(0xFFFD);
+            }
+            p += k;
+        } else {
+            char c0 = (char)b0;
+            WCHAR w = 0;
+            int r = crt_mb_char(cp, &c0, 1, &w);
+            if (r == 1) {
+                out.push_back(w);
+                p += 1;
+            } else if (r == -2) {
+                unsigned char b1 = 0;
+                if (!read_byte(p + 1, b1)) return {};
+                if (!b1) {
+                    std::u16string u = crt_to_wide(cp, &c0, 1);
+                    if (!u.empty()) out.append((const WCHAR *)u.data(), u.size());
+                    else out.push_back((WCHAR)b0);
+                    p += 1;
+                } else {
+                    char pair[2] = { c0, (char)b1 };
+                    std::u16string u = crt_to_wide(cp, pair, 2);
+                    if (!u.empty()) out.append((const WCHAR *)u.data(), u.size());
+                    else out.push_back(0xFFFD);
+                    p += 2;
+                }
+            } else {
+                std::u16string u = crt_to_wide(cp, &c0, 1);
+                if (!u.empty()) out.append((const WCHAR *)u.data(), u.size());
+                else out.push_back((WCHAR)b0);
+                p += 1;
+            }
+        }
+    }
+    return out;
+}
 template <class C> std::basic_string<C> from_wide(const WCHAR *w, size_t n);
 template <> std::basic_string<WCHAR> from_wide<WCHAR>(const WCHAR *w, size_t n) { return std::basic_string<WCHAR>(w, n); }
 template <> std::string from_wide<char>(const WCHAR *w, size_t n) { return crt_to_narrow(crt_ctype_cp(nullptr), w, n); }
@@ -437,7 +510,8 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
 {
     bool wide = wants_wide<C>(s, opt);
     std::basic_string<C> body;
-    size_t limit = (s.prec < 0 || (!wide && sizeof(C) == 2)) ? (size_t)-1 : (size_t)s.prec;
+    bool narrow_to_wide_prec = !wide && sizeof(C) == 2 && s.prec > 0;
+    size_t limit = (s.prec == 0) ? 0 : (s.prec < 0 || narrow_to_wide_prec) ? (size_t)-1 : (size_t)s.prec;
     size_t probed_n = 0;
     bool have_probed_n = false;
     if ((opt & O_SAFE_PTRS) && ptr) {   /* exactly what the plain loads below read, probed first */
@@ -446,7 +520,7 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
             if (!tt_mem_readable(ptr, 2 * sizeof(void *))) { o.fault = true; return false; }
             memcpy(&len, ptr, 2); memcpy(&b, (const uint8_t *)ptr + sizeof(void *), sizeof b);
             if (b && !(wide && (len & 1)) && !tt_mem_readable(b, len)) { o.fault = true; return false; }
-        } else {
+        } else if (!narrow_to_wide_prec) {
             if (!tt_safe_strnlen(ptr, wide ? 2 : 1, limit, &probed_n)) { o.fault = true; return false; }
             have_probed_n = true;
         }
@@ -460,18 +534,37 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
     }
     if (!ptr) body = widen_ascii<C>(wide && sizeof(C) == 2 ? "(null)" : "(null)");
     else if (s.conv != 'Z') {
-        if (wide) {
-            const WCHAR *w = (const WCHAR *)ptr;
-            size_t n = 0;
-            if (have_probed_n) n = probed_n;
-            else while (n < limit && w[n]) n++;
-            body = from_wide<C>(w, n);
+        if constexpr (sizeof(C) == 2) {
+            if (narrow_to_wide_prec) {
+                body = from_narrow_bounded_wide((const char *)ptr, (size_t)s.prec, (opt & O_SAFE_PTRS) != 0, o.fault);
+                if (o.fault) return false;
+            } else if (wide) {
+                const WCHAR *w = (const WCHAR *)ptr;
+                size_t n = 0;
+                if (have_probed_n) n = probed_n;
+                else while (n < limit && w[n]) n++;
+                body = from_wide<C>(w, n);
+            } else {
+                const char *a = (const char *)ptr;
+                size_t n = 0;
+                if (have_probed_n) n = probed_n;
+                else while (n < limit && a[n]) n++;
+                body = from_narrow<C>(a, n);
+            }
         } else {
-            const char *a = (const char *)ptr;
-            size_t n = 0;
-            if (have_probed_n) n = probed_n;
-            else while (n < limit && a[n]) n++;
-            body = from_narrow<C>(a, n);
+            if (wide) {
+                const WCHAR *w = (const WCHAR *)ptr;
+                size_t n = 0;
+                if (have_probed_n) n = probed_n;
+                else while (n < limit && w[n]) n++;
+                body = from_wide<C>(w, n);
+            } else {
+                const char *a = (const char *)ptr;
+                size_t n = 0;
+                if (have_probed_n) n = probed_n;
+                else while (n < limit && a[n]) n++;
+                body = from_narrow<C>(a, n);
+            }
         }
     }
     cut(body, s.prec);
