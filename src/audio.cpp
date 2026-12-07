@@ -57,8 +57,13 @@ namespace {
 
 const GUID GUID_NULL_ = {};
 
-const PROPERTYKEY *const prop_keys[] = { &PKEY_Device_FriendlyName, &PKEY_Device_DeviceDesc, &PKEY_DeviceInterface_FriendlyName,
-    &PKEY_AudioEndpoint_FormFactor, &PKEY_AudioEndpoint_PhysicalSpeakers, &PKEY_AudioEndpoint_GUID, &PKEY_AudioEngine_DeviceFormat };
+const PROPERTYKEY *const prop_keys[] = {
+    &PKEY_Device_FriendlyName, &PKEY_Device_DeviceDesc, &PKEY_Device_EnumeratorName,
+    &PKEY_Device_ContainerId, &PKEY_Device_InstanceId, &PKEY_DeviceInterface_FriendlyName,
+    &PKEY_AudioEndpoint_FormFactor, &PKEY_AudioEndpoint_Association, &PKEY_AudioEndpoint_PhysicalSpeakers,
+    &PKEY_AudioEndpoint_GUID, &PKEY_AudioEndpoint_FullRangeSpeakers, &PKEY_AudioEndpoint_Supports_EventDriven_Mode,
+    &PKEY_AudioEndpoint_JackSubType, &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
+};
 
 #define STG_E_ACCESSDENIED ((HRESULT)0x80030005)
 #define E_UNEXPECTED_ ((HRESULT)0x8000FFFF)
@@ -231,6 +236,7 @@ struct Device {
     std::string desc;      /* friendly name */
     std::string id;        /* "{0.0.0.00000000}.{guid}" (render) / "{0.0.1.00000000}.{guid}" (capture), like Windows */
     std::string guid;
+    GUID container_guid = {};
     unsigned rate = 48000, channels = 2;
     DWORD mask = 0x3;
     uint32_t index = 0xFFFFFFFF;   /* the backend's object index */
@@ -238,6 +244,7 @@ struct Device {
     /* endpoint volume, guarded by be.vlock */
     Volume vol = {};
     bool mute = false;
+    bool vol_reported = false;     /* server reported non-empty SPA_PROP_channelVolumes */
     /* the last volume/mute we sent: until the server reports it (or 1 s passes), older reports are
      * stale and must not undo it (PipeWire answers before the node has the new volume); the last
      * ignored report is applied when the window closes */
@@ -260,13 +267,24 @@ struct Backend {
     std::vector<IMMNotificationClient *> dev_cbs;
 } be;
 
-std::string endpoint_guid(const std::string &name)
+GUID hash_guid(const std::string &name)
 {
     uint64_t h1 = 0xcbf29ce484222325ull, h2 = 0x84222325cbf29ce4ull;
     for (unsigned char c : name) { h1 = (h1 ^ c) * 0x100000001b3ull; h2 = (h2 ^ c) * 0x100000001b3ull; h2 ^= h2 >> 29; }
+    GUID g;
+    g.d1 = (DWORD)(h1 >> 32);
+    g.d2 = (WORD)((h1 >> 16) & 0xFFFF);
+    g.d3 = (WORD)(h1 & 0xFFFF);
+    for (int i = 0; i < 8; i++) g.d4[i] = (BYTE)((h2 >> (56 - i * 8)) & 0xFF);
+    return g;
+}
+std::string endpoint_guid(const std::string &name)
+{
+    GUID g = hash_guid(name);
     char b[64];
-    snprintf(b, sizeof b, "{%08X-%04X-%04X-%04X-%012llX}", (unsigned)(h1 >> 32), (unsigned)(h1 >> 16) & 0xFFFF, (unsigned)h1 & 0xFFFF,
-             (unsigned)(h2 >> 48), (unsigned long long)(h2 & 0xFFFFFFFFFFFFull));
+    snprintf(b, sizeof b, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
+             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
     return b;
 }
 
@@ -340,7 +358,13 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         d->flow = flow;
         d->name = name;
         d->guid = endpoint_guid(std::string(flow == eRender ? "render:" : "capture:") + name);
+        d->container_guid = hash_guid(std::string("container:") + name);
         d->id = std::string(flow == eRender ? "{0.0.0.00000000}." : "{0.0.1.00000000}.") + d->guid;
+        /* Default to unity volume across all channels so fixed-volume PipeWire nodes (e.g. NOS USB DACs
+         * without SPA_PROP_channelVolumes) never report GetChannelCount() == 0. */
+        d->vol.channels = ch;
+        for (unsigned i = 0; i < ch; i++) d->vol.v[i] = tt_audio_be::VOL_NORM;
+        d->mute = false;
         be.devs[flow].push_back(d);
         added = be.ready;
     } else if (__atomic_load_n(&d->state, __ATOMIC_RELAXED) != DEVICE_STATE_ACTIVE) {
@@ -365,9 +389,10 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     std::string id = d->id;
     pthread_mutex_unlock(&be.lock);
     bool changed = false;
-    if (volp) {
+    if (volp && volp->channels > 0) {
         Volume vol = *volp;
         pthread_mutex_lock(&be.vlock);
+        d->vol_reported = true;
         bool stale = false;
         if (d->want_until) {
             if (tt_audio_be::vol_equal(d->want_vol, vol, 1) && d->want_mute == mute) { d->want_until = 0; d->srv_pending = false; pthread_cond_broadcast(&be.vcond); }   /* our request arrived */
@@ -376,6 +401,13 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
         }
         changed = !stale && (!tt_audio_be::vol_equal(d->vol, vol) || d->mute != mute);
         if (!stale) { d->vol = vol; d->mute = mute; }
+        pthread_mutex_unlock(&be.vlock);
+    } else {
+        pthread_mutex_lock(&be.vlock);
+        if (!d->vol_reported && d->vol.channels != ch) {
+            d->vol.channels = ch;
+            for (unsigned i = 0; i < ch; i++) d->vol.v[i] = tt_audio_be::VOL_NORM;
+        }
         pthread_mutex_unlock(&be.vlock);
     }
     if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
@@ -707,6 +739,7 @@ void backend_init()
         Device *d = new Device();
         d->desc = "Speakers (High Definition Audio Device)";   /* a Windows-style name (bug: "Titania Null Output") */
         d->guid = endpoint_guid("render:");
+        d->container_guid = hash_guid("container:null");
         d->id = "{0.0.0.00000000}." + d->guid;
         d->vol.channels = 2; d->vol.v[0] = d->vol.v[1] = tt_audio_be::VOL_NORM;
         be.devs[eRender].push_back(d);
@@ -2664,24 +2697,53 @@ public:
         if (!v) return E_POINTER;
         memset(v, 0, sizeof *v);
         Device d;
-        { tt::ScopedLock l(be.lock); d.desc = d_->desc; d.guid = d_->guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow; }
+        { tt::ScopedLock l(be.lock); d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow; }
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
             WCHAR *ws = co_u8dup(d.desc.c_str());
             if (!ws) return E_OUTOFMEMORY;
             v->vt = VT_LPWSTR; v->pwszVal = ws;
+        } else if (k == PKEY_Device_EnumeratorName) {
+            WCHAR *ws = co_u8dup("SWD");
+            if (!ws) return E_OUTOFMEMORY;
+            v->vt = VT_LPWSTR; v->pwszVal = ws;
+        } else if (k == PKEY_Device_InstanceId) {
+            std::string inst = "SWD\\MMDEVAPI\\" + d.id;
+            WCHAR *ws = co_u8dup(inst.c_str());
+            if (!ws) return E_OUTOFMEMORY;
+            v->vt = VT_LPWSTR; v->pwszVal = ws;
+        } else if (k == PKEY_Device_ContainerId) {
+            GUID *g = (GUID *)tt_heap_alloc(sizeof(GUID), false);
+            if (!g) return E_OUTOFMEMORY;
+            *g = d.container_guid;
+            v->vt = VT_CLSID; v->puuid = g;
         } else if (k == PKEY_AudioEndpoint_GUID) {
             WCHAR *ws = co_u8dup(d.guid.c_str());
             if (!ws) return E_OUTOFMEMORY;
             v->vt = VT_LPWSTR; v->pwszVal = ws;
         } else if (k == PKEY_AudioEndpoint_FormFactor) {
             v->vt = VT_UI4; v->ulVal = d.flow == eRender ? 1 /* Speakers */ : 4 /* Microphone */;
-        } else if (k == PKEY_AudioEndpoint_PhysicalSpeakers) {
+        } else if (k == PKEY_AudioEndpoint_PhysicalSpeakers || k == PKEY_AudioEndpoint_FullRangeSpeakers) {
             if (d.flow == eRender) { v->vt = VT_UI4; v->ulVal = d.mask; }
-        } else if (k == PKEY_AudioEngine_DeviceFormat) {
+        } else if (k == PKEY_AudioEndpoint_Supports_EventDriven_Mode) {
+            v->vt = VT_UI4; v->ulVal = 1;
+        } else if (k == PKEY_AudioEndpoint_JackSubType) {
+            WCHAR *ws = co_u8dup(d.flow == eRender ? "{DFF21CE1-F70F-11D0-B917-00A0C9223196}" : "{DFF21BE1-F70F-11D0-B917-00A0C9223196}");
+            if (!ws) return E_OUTOFMEMORY;
+            v->vt = VT_LPWSTR; v->pwszVal = ws;
+        } else if (k == PKEY_AudioEndpoint_Association) {
+            WCHAR *ws = co_u8dup("{00000000-0000-0000-0000-000000000000}");
+            if (!ws) return E_OUTOFMEMORY;
+            v->vt = VT_LPWSTR; v->pwszVal = ws;
+        } else if (k == PKEY_AudioEngine_DeviceFormat || k == PKEY_AudioEngine_OEMFormat) {
             WAVEFORMATEXTENSIBLE *wf = make_float_format(d.rate, d.channels, d.mask);
             if (!wf) return E_OUTOFMEMORY;
             v->vt = VT_BLOB; v->blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
             v->blob.pBlobData = (BYTE *)wf;
+        } else if (tt_debug) {
+            TT_TRACE("audio: PropertyStore::GetValue unknown {%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X},%u\n",
+                     (unsigned)k.fmtid.d1, (unsigned)k.fmtid.d2, (unsigned)k.fmtid.d3,
+                     k.fmtid.d4[0], k.fmtid.d4[1], k.fmtid.d4[2], k.fmtid.d4[3],
+                     k.fmtid.d4[4], k.fmtid.d4[5], k.fmtid.d4[6], k.fmtid.d4[7], (unsigned)k.pid);
         }
         return S_OK;   /* unknown keys: VT_EMPTY, like Windows */
     }
@@ -2697,6 +2759,7 @@ public:
     ~Endpoint() { dev_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out) return E_POINTER;
         if (iid == IID_IMMEndpoint) { AddRef(); *out = this; return S_OK; }
         return dev_->QueryInterface(iid, out);   /* IUnknown/IMMDevice answer from the device (tear-off) */
     }

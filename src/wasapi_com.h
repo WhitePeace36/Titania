@@ -117,16 +117,27 @@ TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, 0x00000003, 0x0000, 0x0010, 0x80, 0x00,
 
 TT_GUID(FMTID_Device, 0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0);
 TT_GUID(FMTID_DeviceInterface, 0x026E516E, 0xB814, 0x414B, 0x83, 0xCD, 0x85, 0x6D, 0x6F, 0xEF, 0x48, 0x22);
+TT_GUID(FMTID_DeviceContainer, 0x8C7ED206, 0x3F8A, 0x4827, 0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C);
+TT_GUID(FMTID_DeviceInstance, 0x78C34FC8, 0x104A, 0x4ACA, 0x9E, 0xA4, 0x52, 0x4D, 0x52, 0x99, 0x6E, 0x57);
 TT_GUID(FMTID_AudioEndpoint, 0x1DA5D803, 0xD492, 0x4EDD, 0x8C, 0x23, 0xE0, 0xC0, 0xFF, 0xEE, 0x7F, 0x0E);
 TT_GUID(FMTID_AudioEngine, 0xF19F064D, 0x082C, 0x4E27, 0xBC, 0x73, 0x68, 0x82, 0xA1, 0xBB, 0x8E, 0x4C);
+TT_GUID(FMTID_AudioEngineOEM, 0xE4870E26, 0x3CC5, 0x4CD2, 0xBA, 0x46, 0xCA, 0x0A, 0x9A, 0x70, 0xED, 0x04);
 
 inline constexpr PROPERTYKEY PKEY_Device_FriendlyName = { FMTID_Device, 14 };
 inline constexpr PROPERTYKEY PKEY_Device_DeviceDesc = { FMTID_Device, 2 };
+inline constexpr PROPERTYKEY PKEY_Device_EnumeratorName = { FMTID_Device, 24 };
+inline constexpr PROPERTYKEY PKEY_Device_ContainerId = { FMTID_DeviceContainer, 2 };
+inline constexpr PROPERTYKEY PKEY_Device_InstanceId = { FMTID_DeviceInstance, 256 };
 inline constexpr PROPERTYKEY PKEY_DeviceInterface_FriendlyName = { FMTID_DeviceInterface, 2 };
 inline constexpr PROPERTYKEY PKEY_AudioEndpoint_FormFactor = { FMTID_AudioEndpoint, 0 };
+inline constexpr PROPERTYKEY PKEY_AudioEndpoint_Association = { FMTID_AudioEndpoint, 2 };
 inline constexpr PROPERTYKEY PKEY_AudioEndpoint_PhysicalSpeakers = { FMTID_AudioEndpoint, 3 };
 inline constexpr PROPERTYKEY PKEY_AudioEndpoint_GUID = { FMTID_AudioEndpoint, 4 };
+inline constexpr PROPERTYKEY PKEY_AudioEndpoint_FullRangeSpeakers = { FMTID_AudioEndpoint, 6 };
+inline constexpr PROPERTYKEY PKEY_AudioEndpoint_Supports_EventDriven_Mode = { FMTID_AudioEndpoint, 7 };
+inline constexpr PROPERTYKEY PKEY_AudioEndpoint_JackSubType = { FMTID_AudioEndpoint, 8 };
 inline constexpr PROPERTYKEY PKEY_AudioEngine_DeviceFormat = { FMTID_AudioEngine, 0 };
+inline constexpr PROPERTYKEY PKEY_AudioEngine_OEMFormat = { FMTID_AudioEngineOEM, 3 };
 
 /* ------------------------------------------------------------------ HRESULTs & flags */
 

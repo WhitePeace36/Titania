@@ -15,6 +15,9 @@
 #include <mmsystem.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <propidl.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -361,6 +364,52 @@ static void test_audio_clock_monotonic(void)
         IMMDeviceEnumerator_Release(en);
         CoUninitialize();
         return;
+    }
+
+    /* Battle.net / Vivox MMDevAPI parity checks: PropertyStore standard keys, Endpoint QI(NULL), IAudioEndpointVolume unity channels */
+    {
+        IPropertyStore *ps = NULL;
+        CHECK(SUCCEEDED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps)) && ps);
+        if (ps) {
+            DWORD cnt = 0;
+            CHECK(SUCCEEDED(IPropertyStore_GetCount(ps, &cnt)) && cnt >= 15);
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_Device_ContainerId, &pv)) && pv.vt == VT_CLSID && pv.puuid != NULL);
+            PropVariantClear(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AudioEngine_OEMFormat, &pv)) && pv.vt == VT_BLOB && pv.blob.cbSize >= sizeof(WAVEFORMATEX) && pv.blob.pBlobData != NULL);
+            PropVariantClear(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_Device_InstanceId, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal != NULL && !wcsncmp(pv.pwszVal, L"SWD\\MMDEVAPI\\", 13));
+            PropVariantClear(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_Device_EnumeratorName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal != NULL && !wcscmp(pv.pwszVal, L"SWD"));
+            PropVariantClear(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AudioEndpoint_Supports_EventDriven_Mode, &pv)) && pv.vt == VT_UI4 && pv.ulVal == 1);
+            PropVariantClear(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AudioEndpoint_FullRangeSpeakers, &pv)) && pv.vt == VT_UI4 && pv.ulVal != 0);
+            PropVariantClear(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AudioEndpoint_JackSubType, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal != NULL);
+            PropVariantClear(&pv);
+            CHECK(SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_AudioEndpoint_Association, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal != NULL);
+            PropVariantClear(&pv);
+            IPropertyStore_Release(ps);
+        }
+
+        IMMEndpoint *ep = NULL;
+        CHECK(SUCCEEDED(IMMDevice_QueryInterface(dev, &IID_IMMEndpoint, (void **)&ep)) && ep);
+        if (ep) {
+            CHECK(IMMEndpoint_QueryInterface(ep, &IID_IMMEndpoint, NULL) == E_POINTER);
+            IMMEndpoint_Release(ep);
+        }
+
+        IAudioEndpointVolume *ev = NULL;
+        CHECK(SUCCEEDED(IMMDevice_Activate(dev, &IID_IAudioEndpointVolume, CLSCTX_ALL, NULL, (void **)&ev)) && ev);
+        if (ev) {
+            UINT ch = 0;
+            float sc = -1.0f;
+            CHECK(SUCCEEDED(IAudioEndpointVolume_GetChannelCount(ev, &ch)) && ch >= 1);
+            CHECK(SUCCEEDED(IAudioEndpointVolume_GetChannelVolumeLevelScalar(ev, 0, &sc)) && sc >= 0.0f && sc <= 1.0f);
+            IAudioEndpointVolume_Release(ev);
+        }
     }
 
     IAudioClient *ac = NULL;
