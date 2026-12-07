@@ -1,0 +1,762 @@
+/*
+ * Topic 472: Sparse Satellite Synthetic PE EAT Parity Sweep #6
+ * Verifies 100% Wine .spec PE EAT + GetProcAddress + pure-Windows behavior,
+ * guest pointer probing, and NULL-buffer size queries across all 18 satellites:
+ *   6 grouped: sfc_os, sechost, sspicli, secur32, schannel, cryptbase
+ *  12 isolated: url, shdocvw, prntvpt, fontsub, icmui, mshtml, xolehlp,
+ *               mfplay, scrrun, dpwsockx, midimap, quartz
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <oleauto.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+static int g_fails = 0;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        printf("FAIL %s:%d: %s (err=%lu)\n", __FILE__, __LINE__, #cond, GetLastError()); \
+        g_fails++; \
+    } \
+} while (0)
+
+/* Manual PE Export Address Table (EAT) walker */
+static int pe_eat_has_name(HMODULE mod, const char *want)
+{
+    const uint8_t *base = (const uint8_t *)mod;
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    const IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dd->VirtualAddress || !dd->Size) return 0;
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(base + dd->VirtualAddress);
+    const DWORD *names = (const DWORD *)(base + ed->AddressOfNames);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++) {
+        const char *nm = (const char *)(base + names[i]);
+        if (strcmp(nm, want) == 0) return 1;
+    }
+    return 0;
+}
+
+static void verify_exports(const char *dll, const char *const *names, size_t count)
+{
+    HMODULE h = LoadLibraryA(dll);
+    if (!h) {
+        printf("FAIL: LoadLibraryA(%s) failed (err=%lu)\n", dll, GetLastError());
+        g_fails++;
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        if (!pe_eat_has_name(h, names[i])) {
+            printf("FAIL: %s PE EAT missing %s\n", dll, names[i]);
+            g_fails++;
+        }
+        if (!GetProcAddress(h, names[i])) {
+            printf("FAIL: %s GetProcAddress missing %s\n", dll, names[i]);
+            g_fails++;
+        }
+    }
+    FreeLibrary(h);
+}
+
+/* ================================================================== 1. sfc_os */
+static void test_sfc_os(void)
+{
+    static const char *const kNames[] = {
+        "BeginFileMapEnumeration", "CloseFileMapEnumeration", "GetNextFileMapContent",
+        "SRSetRestorePointA", "SRSetRestorePointW", "SfcClose", "SfcConnectToServer",
+        "SfcFileException", "SfcGetNextProtectedFile", "SfcInitProt", "SfcInitiateScan",
+        "SfcInstallProtectedFiles", "SfcIsFileProtected", "SfcIsKeyProtected",
+        "SfcTerminateWatcherThread", "SfpDeleteCatalog", "SfpInstallCatalog", "SfpVerifyFile"
+    };
+    verify_exports("sfc_os.dll", kNames, sizeof(kNames) / sizeof(kNames[0]));
+
+    HMODULE h = LoadLibraryA("sfc_os.dll");
+    CHECK(h != NULL);
+    if (!h) return;
+
+    BOOL (WINAPI *pBegin)(DWORD, const BYTE *, DWORD, HANDLE *) = (void *)GetProcAddress(h, "BeginFileMapEnumeration");
+    BOOL (WINAPI *pNext)(HANDLE, DWORD, WCHAR *, DWORD *) = (void *)GetProcAddress(h, "GetNextFileMapContent");
+    BOOL (WINAPI *pClose)(HANDLE) = (void *)GetProcAddress(h, "CloseFileMapEnumeration");
+    DWORD (WINAPI *pFileEx)(HANDLE, LPCWSTR, DWORD) = (void *)GetProcAddress(h, "SfcFileException");
+    DWORD (WINAPI *pInitProt)(DWORD, DWORD, DWORD, DWORD, DWORD, HWND, HANDLE) = (void *)GetProcAddress(h, "SfcInitProt");
+    BOOL (WINAPI *pScan)(HANDLE, DWORD) = (void *)GetProcAddress(h, "SfcInitiateScan");
+    BOOL (WINAPI *pInst)(HANDLE, LPCWSTR, BOOL, LPCWSTR, LPCWSTR, LPCWSTR, void *, void *) = (void *)GetProcAddress(h, "SfcInstallProtectedFiles");
+    void (WINAPI *pTerm)(void) = (void *)GetProcAddress(h, "SfcTerminateWatcherThread");
+    void (WINAPI *pSfcClose)(HANDLE) = (void *)GetProcAddress(h, "SfcClose");
+    DWORD (WINAPI *pInstCat)(LPCSTR, LPCSTR, void *) = (void *)GetProcAddress(h, "SfpInstallCatalog");
+    DWORD (WINAPI *pDelCat)(LPCSTR) = (void *)GetProcAddress(h, "SfpDeleteCatalog");
+
+    HANDLE eh = NULL;
+    CHECK(!pBegin(0, NULL, 0, NULL));
+    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pBegin(0, NULL, 0, &eh) && eh != NULL);
+    DWORD sz = 123;
+    SetLastError(0);
+    CHECK(!pNext(eh, 0, NULL, &sz) && GetLastError() == ERROR_NO_MORE_ITEMS && sz == 0);
+    CHECK(pClose(eh));
+    CHECK(!pClose(eh) && GetLastError() == ERROR_INVALID_HANDLE);
+
+    CHECK(pFileEx(NULL, NULL, 0) == ERROR_INVALID_PARAMETER);
+    CHECK(pFileEx(NULL, L"C:\\Windows\\notepad.exe", 0) == ERROR_SUCCESS);
+    CHECK(pInitProt(0, 0, 0, 0, 0, NULL, NULL) == ERROR_SUCCESS);
+    CHECK(pScan(NULL, 0) == TRUE);
+    CHECK(pInst(NULL, L"test.dll", FALSE, NULL, NULL, NULL, NULL, NULL) == TRUE);
+    pTerm();
+    pSfcClose(NULL);
+    CHECK(pInstCat(NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pInstCat("C:\\test.cat", "test.cat", NULL) == ERROR_SUCCESS);
+    CHECK(pDelCat(NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pDelCat("test.cat") == ERROR_SUCCESS);
+
+    FreeLibrary(h);
+}
+
+/* ================================================================== 2. sechost */
+typedef struct { GUID SubCategoryGuid; ULONG AuditingInformation; GUID CategoryGuid; } AUDIT_POL_;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_;
+
+static void test_sechost(void)
+{
+    static const char *const kNames[] = {
+        "AuditComputeEffectivePolicyBySid", "AuditEnumerateCategories", "AuditEnumeratePerUserPolicy",
+        "AuditEnumerateSubCategories", "AuditFree", "AuditLookupCategoryNameW", "AuditLookupSubCategoryNameW",
+        "AuditQueryGlobalSaclW", "AuditQueryPerUserPolicy", "AuditQuerySecurity", "AuditQuerySystemPolicy",
+        "AuditSetGlobalSaclW", "AuditSetPerUserPolicy", "AuditSetSecurity", "AuditSetSystemPolicy",
+        "BuildSecurityDescriptorForSharingAccess", "BuildSecurityDescriptorForSharingAccessEx",
+        "CapabilityCheck", "CapabilityCheckForSingleSessionSku", "RpcClientCapabilityCheck",
+        "ConvertSDToStringSDRootDomainW", "ConvertStringSDToSDDomainA", "ConvertStringSDToSDDomainW",
+        "ConvertStringSDToSDRootDomainW", "CreateServiceEx",
+        "CredBackupCredentials", "CredEncryptAndMarshalBinaryBlob", "CredFindBestCredentialA",
+        "CredFindBestCredentialW", "CredGetTargetInfoA", "CredGetTargetInfoW", "CredIsProtectedA",
+        "CredIsProtectedW", "CredParseUserNameWithType", "CredProfileLoaded", "CredProfileLoadedEx",
+        "CredProfileUnloaded", "CredProtectA", "CredProtectW", "CredReadByTokenHandle",
+        "CredRestoreCredentials", "CredUnprotectA", "CredUnprotectW",
+        "CredWriteDomainCredentialsA", "CredWriteDomainCredentialsW",
+        "CredpConvertCredential", "CredpConvertOneCredentialSize", "CredpConvertTargetInfo",
+        "CredpDecodeCredential", "CredpEncodeCredential", "CredpEncodeSecret",
+        "EnumerateIdentityProviders", "EtwQueryRealtimeConsumer", "FreeTransientObjectSecurityDescriptor",
+        "GetDefaultIdentityProvider", "GetIdentityProviderInfoByGUID", "GetIdentityProviderInfoByName",
+        "GetServiceDirectory", "GetServiceRegistryStateKey",
+        "I_QueryTagInformation", "I_RegisterSvchostNotificationCallback",
+        "I_ScBroadcastServiceControlMessage", "I_ScIsSecurityProcess", "I_ScPnPGetServiceName",
+        "I_ScQueryServiceConfig", "I_ScRegisterPreshutdownRestart", "I_ScReparseServiceDatabase",
+        "I_ScRpcBindA", "I_ScRpcBindW", "I_ScSendPnPMessage", "I_ScSendTSMessage",
+        "I_ScSetServiceBitsA", "I_ScSetServiceBitsW", "I_ScValidatePnPService",
+        "LocalGetConditionForString", "LocalGetReferencedTokenTypesForCondition", "LocalGetStringForCondition",
+        "LocalRpcBindingCreateWithSecurity", "LocalRpcBindingSetAuthInfoEx",
+        "LookupAccountNameLocalA", "LookupAccountNameLocalW",
+        "LsaCreateSecret", "LsaDelete", "LsaICLookupNames", "LsaICLookupNamesWithCreds",
+        "LsaICLookupSids", "LsaICLookupSidsWithCreds", "LsaLookupClose", "LsaLookupFreeMemory",
+        "LsaLookupGetDomainInfo", "LsaLookupManageSidNameMapping", "LsaLookupOpenLocalPolicy",
+        "LsaLookupSids2", "LsaLookupTranslateNames", "LsaLookupTranslateSids", "LsaLookupUserAccountType",
+        "LsaOpenSecret", "LsaQuerySecret", "NotifyServiceStatusChange", "NotifyServiceStatusChangeA",
+        "QueryLocalUserServiceName", "QueryServiceDynamicInformation", "QueryTransientObjectSecurityDescriptor",
+        "QueryUserServiceName", "QueryUserServiceNameForContext", "ReleaseIdentityProviderEnumContext",
+        "SetLocalRpcServerInterfaceSecurity", "SetLocalRpcServerProtseqSecurity",
+        "SubscribeServiceChangeNotifications", "UnsubscribeServiceChangeNotifications", "WaitServiceState"
+    };
+    verify_exports("sechost.dll", kNames, sizeof(kNames) / sizeof(kNames[0]));
+
+    HMODULE h = LoadLibraryA("sechost.dll");
+    CHECK(h != NULL);
+    if (!h) return;
+
+    /* Audit APIs */
+    BOOLEAN (WINAPI *pEnumCats)(GUID **, ULONG *) = (void *)GetProcAddress(h, "AuditEnumerateCategories");
+    BOOLEAN (WINAPI *pEnumSubs)(const GUID *, BOOLEAN, GUID **, ULONG *) = (void *)GetProcAddress(h, "AuditEnumerateSubCategories");
+    BOOLEAN (WINAPI *pCatName)(const GUID *, LPWSTR *) = (void *)GetProcAddress(h, "AuditLookupCategoryNameW");
+    BOOLEAN (WINAPI *pSubName)(const GUID *, LPWSTR *) = (void *)GetProcAddress(h, "AuditLookupSubCategoryNameW");
+    BOOLEAN (WINAPI *pSetSys)(const AUDIT_POL_ *, ULONG) = (void *)GetProcAddress(h, "AuditSetSystemPolicy");
+    BOOLEAN (WINAPI *pEff)(const void *, const GUID *, ULONG, AUDIT_POL_ **) = (void *)GetProcAddress(h, "AuditComputeEffectivePolicyBySid");
+    void (WINAPI *pAuditFree)(void *) = (void *)GetProcAddress(h, "AuditFree");
+
+    GUID *cats = NULL; ULONG ncats = 0;
+    CHECK(!pEnumCats(NULL, &ncats));
+    CHECK(pEnumCats(&cats, &ncats) && cats != NULL && ncats == 9);
+    LPWSTR cname = NULL;
+    CHECK(pCatName(&cats[0], &cname) && cname != NULL && wcscmp(cname, L"System") == 0);
+    pAuditFree(cname);
+    GUID *subs = NULL; ULONG nsubs = 0;
+    CHECK(pEnumSubs(&cats[0], FALSE, &subs, &nsubs) && subs != NULL && nsubs >= 1);
+    LPWSTR sname = NULL;
+    CHECK(pSubName(&subs[0], &sname) && sname != NULL && sname[0] != 0);
+    pAuditFree(sname);
+
+    AUDIT_POL_ sp = { subs[0], 3, cats[0] };
+    CHECK(pSetSys(&sp, 1));
+    static const BYTE kSid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 }; /* S-1-5-18 */
+    AUDIT_POL_ *eff = NULL;
+    CHECK(pEff(kSid, &subs[0], 1, &eff) && eff != NULL && eff[0].AuditingInformation == 3);
+    pAuditFree(eff);
+    pAuditFree(subs);
+    pAuditFree(cats);
+
+    /* CredProtectW / CredIsProtectedW / CredUnprotectW round-trip + size query */
+    BOOL (WINAPI *pProtW)(BOOL, WCHAR *, DWORD, WCHAR *, DWORD *, DWORD *) = (void *)GetProcAddress(h, "CredProtectW");
+    BOOL (WINAPI *pIsProtW)(WCHAR *, DWORD *) = (void *)GetProcAddress(h, "CredIsProtectedW");
+    BOOL (WINAPI *pUnprotW)(BOOL, WCHAR *, DWORD, WCHAR *, DWORD *) = (void *)GetProcAddress(h, "CredUnprotectW");
+    WCHAR secret_w[] = L"MySecret123!";
+    DWORD out_cch = 0, ptype = 0;
+    CHECK(!pProtW(FALSE, secret_w, (DWORD)wcslen(secret_w) + 1, NULL, &out_cch, &ptype));
+    CHECK(GetLastError() == ERROR_INSUFFICIENT_BUFFER && out_cch > 10);
+    WCHAR prot_w[256] = {0};
+    DWORD cap_w = 256;
+    CHECK(pProtW(FALSE, secret_w, (DWORD)wcslen(secret_w) + 1, prot_w, &cap_w, &ptype) && ptype == 1);
+    DWORD detected = 99;
+    CHECK(pIsProtW(prot_w, &detected) && detected == 1);
+    CHECK(pIsProtW(secret_w, &detected) && detected == 0);
+    DWORD dec_cch = 0;
+    CHECK(!pUnprotW(FALSE, prot_w, cap_w, NULL, &dec_cch) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    WCHAR dec_w[128] = {0};
+    DWORD dec_cap = 128;
+    CHECK(pUnprotW(FALSE, prot_w, cap_w, dec_w, &dec_cap) && wcscmp(dec_w, secret_w) == 0);
+
+    /* CredProtectA / CredUnprotectA round-trip */
+    BOOL (WINAPI *pProtA)(BOOL, char *, DWORD, char *, DWORD *, DWORD *) = (void *)GetProcAddress(h, "CredProtectA");
+    BOOL (WINAPI *pUnprotA)(BOOL, char *, DWORD, char *, DWORD *) = (void *)GetProcAddress(h, "CredUnprotectA");
+    char secret_a[] = "AnsiPass42";
+    char prot_a[256] = {0}; DWORD pa_cap = 256;
+    CHECK(pProtA(FALSE, secret_a, (DWORD)strlen(secret_a) + 1, prot_a, &pa_cap, &ptype));
+    char dec_a[128] = {0}; DWORD da_cap = 128;
+    CHECK(pUnprotA(FALSE, prot_a, pa_cap, dec_a, &da_cap) && strcmp(dec_a, secret_a) == 0);
+
+    /* CredParseUserNameWithType */
+    LONG (WINAPI *pParseU)(US_ *, US_ *, US_ *, ULONG *) = (void *)GetProcAddress(h, "CredParseUserNameWithType");
+    WCHAR domuser[] = L"CORP\\alice";
+    US_ full_us = { (USHORT)(wcslen(domuser) * 2), (USHORT)((wcslen(domuser) + 1) * 2), domuser };
+    US_ u_out = {0}, d_out = {0}; ULONG utype = 0;
+    CHECK(pParseU(&full_us, &u_out, &d_out, &utype) == 0 && utype == 2 && d_out.Length == 8 && u_out.Length == 10);
+
+    /* CapabilityCheck */
+    BOOL (WINAPI *pCap)(HANDLE, LPCWSTR, BOOL *) = (void *)GetProcAddress(h, "CapabilityCheck");
+    BOOL has_cap = FALSE;
+    CHECK(!pCap(NULL, NULL, &has_cap));
+    CHECK(pCap(NULL, L"internetClient", &has_cap) && has_cap == TRUE);
+
+    /* LSA secrets */
+    LONG (WINAPI *pOpenPol)(void *, DWORD, HANDLE *) = (void *)GetProcAddress(h, "LsaLookupOpenLocalPolicy");
+    LONG (WINAPI *pClosePol)(HANDLE) = (void *)GetProcAddress(h, "LsaLookupClose");
+    LONG (WINAPI *pCreateSec)(HANDLE, US_ *, DWORD, HANDLE *) = (void *)GetProcAddress(h, "LsaCreateSecret");
+    LONG (WINAPI *pOpenSec)(HANDLE, US_ *, DWORD, HANDLE *) = (void *)GetProcAddress(h, "LsaOpenSecret");
+    LONG (WINAPI *pQuerySec)(HANDLE, void **, int64_t *, void **, int64_t *) = (void *)GetProcAddress(h, "LsaQuerySecret");
+    LONG (WINAPI *pDelSec)(HANDLE) = (void *)GetProcAddress(h, "LsaDelete");
+    struct { ULONG Len; HANDLE Root; void *Name; ULONG Attr; void *Sd; void *Qos; } oa = { sizeof(oa), NULL, NULL, 0, NULL, NULL };
+    HANDLE pol = NULL, sh = NULL, sh2 = NULL;
+    CHECK(pOpenPol(&oa, 0x00000800 /* POLICY_LOOKUP_NAMES */, &pol) == 0 && pol != NULL);
+    WCHAR sname_w[] = L"L$TestSecret472";
+    US_ sname_us = { (USHORT)(wcslen(sname_w) * 2), (USHORT)((wcslen(sname_w) + 1) * 2), sname_w };
+    CHECK(pCreateSec(pol, &sname_us, 0xF0000, &sh) == 0 && sh != NULL);
+    CHECK(pOpenSec(pol, &sname_us, 0xF0000, &sh2) == 0 && sh2 == sh);
+    void *cv = (void *)1;
+    CHECK(pQuerySec(sh, &cv, NULL, NULL, NULL) == 0 && cv == NULL);
+    CHECK(pDelSec(sh) == 0);
+    CHECK(pOpenSec(pol, &sname_us, 0xF0000, &sh2) == (LONG)0xC0000034);
+    CHECK(pClosePol(pol) == 0);
+
+    /* GetServiceDirectory (size query + full), GetServiceRegistryStateKey, QueryServiceDynamicInformation */
+    DWORD (WINAPI *pSvcDir)(HANDLE, DWORD, WCHAR *, DWORD, DWORD *) = (void *)GetProcAddress(h, "GetServiceDirectory");
+    DWORD (WINAPI *pSvcReg)(HANDLE, DWORD, DWORD, HKEY *) = (void *)GetProcAddress(h, "GetServiceRegistryStateKey");
+    BOOL (WINAPI *pDynInfo)(HANDLE, DWORD, void **) = (void *)GetProcAddress(h, "QueryServiceDynamicInformation");
+    DWORD req = 0;
+    CHECK(pSvcDir(NULL, 0, NULL, 0, &req) == ERROR_INSUFFICIENT_BUFFER && req > 5);
+    WCHAR sdir[260] = {0};
+    CHECK(pSvcDir(NULL, 0, sdir, 260, &req) == ERROR_SUCCESS && sdir[0] == L'C');
+    HKEY skey = NULL;
+    CHECK(pSvcReg(NULL, 0, KEY_READ, &skey) == ERROR_SUCCESS && skey != NULL);
+    if (skey) RegCloseKey(skey);
+    void *dinfo = NULL;
+    CHECK(!pDynInfo((HANDLE)(uintptr_t)1, 99, &dinfo) && GetLastError() == ERROR_INVALID_LEVEL);
+    CHECK(pDynInfo((HANDLE)(uintptr_t)1, 1, &dinfo) && dinfo != NULL && *(DWORD *)dinfo == 1);
+    if (dinfo) LocalFree(dinfo);
+
+    /* Subscribe / Unsubscribe */
+    DWORD (WINAPI *pSub)(HANDLE, DWORD, void *, void *, void **) = (void *)GetProcAddress(h, "SubscribeServiceChangeNotifications");
+    void (WINAPI *pUnsub)(void *) = (void *)GetProcAddress(h, "UnsubscribeServiceChangeNotifications");
+    void *sub = NULL;
+    CHECK(pSub((HANDLE)(uintptr_t)1, 1, (void *)(uintptr_t)1, NULL, &sub) == ERROR_SUCCESS && sub != NULL);
+    pUnsub(sub);
+
+    FreeLibrary(h);
+}
+
+/* ================================================================== 3 & 4. sspicli & secur32 */
+typedef struct {
+    WCHAR *TargetName, *NetbiosServerName, *DnsServerName;
+    WCHAR *NetbiosDomainName, *DnsDomainName, *DnsTreeName, *PackageName;
+    ULONG Flags;
+    DWORD CredTypeCount;
+    DWORD *CredTypes;
+} CTI_W_;
+
+typedef struct { ULONG cbBuffer, BufferType; void *pvBuffer; } SBUF_;
+typedef struct { ULONG ulVersion, cBuffers; SBUF_ *pBuffers; } SBUFD_;
+
+static void test_sspicli_secur32(void)
+{
+    static const char *const kSspicli[] = {
+        "ChangeAccountPasswordA", "ChangeAccountPasswordW",
+        "CredMarshalTargetInfo", "CredUnmarshalTargetInfo",
+        "GetSecurityUserInfo", "LogonUserExExW",
+        "QueryContextAttributesExA", "QueryContextAttributesExW",
+        "QueryCredentialsAttributesExA", "QueryCredentialsAttributesExW",
+        "SaslAcceptSecurityContext", "SaslEnumerateProfilesA", "SaslEnumerateProfilesW",
+        "SaslGetContextOption", "SaslGetProfilePackageA", "SaslGetProfilePackageW",
+        "SaslIdentifyPackageA", "SaslIdentifyPackageW",
+        "SaslInitializeSecurityContextA", "SaslInitializeSecurityContextW", "SaslSetContextOption",
+        "SecCacheSspiPackages", "SecDeleteUserModeContext",
+        "SeciAllocateAndSetCallFlags", "SeciAllocateAndSetIPAddress", "SeciFreeCallContext",
+        "SeciIsProtectedUser", "SecInitUserModeContext",
+        "SetCredentialsAttributesA", "SetCredentialsAttributesW",
+        "SspiCompareAuthIdentities", "SspiCopyAuthIdentity",
+        "SspiDecryptAuthIdentity", "SspiDecryptAuthIdentityEx",
+        "SspiEncryptAuthIdentity", "SspiEncryptAuthIdentityEx",
+        "SspiExcludePackage", "SspiGetComputerNameForSPN", "SspiGetTargetHostName",
+        "SspiIsAuthIdentityEncrypted", "SspiPrepareForCredRead",
+        "SspiUnmarshalAuthIdentityInternal", "SspiValidateAuthIdentity"
+    };
+    static const char *const kSecur32[] = {
+        "GetSecurityUserInfo", "SaslAcceptSecurityContext",
+        "SaslEnumerateProfilesA", "SaslEnumerateProfilesW",
+        "SaslGetProfilePackageA", "SaslGetProfilePackageW",
+        "SaslIdentifyPackageA", "SaslIdentifyPackageW",
+        "SaslInitializeSecurityContextA", "SaslInitializeSecurityContextW",
+        "SecCacheSspiPackages", "SecDeleteUserModeContext",
+        "SecGetLocaleSpecificEncryptionRules", "SecInitUserModeContext",
+        "SecpFreeMemory", "SecpTranslateName", "SecpTranslateNameEx"
+    };
+    verify_exports("sspicli.dll", kSspicli, sizeof(kSspicli) / sizeof(kSspicli[0]));
+    verify_exports("secur32.dll", kSecur32, sizeof(kSecur32) / sizeof(kSecur32[0]));
+
+    HMODULE hs = LoadLibraryA("sspicli.dll");
+    HMODULE h32 = LoadLibraryA("secur32.dll");
+    CHECK(hs != NULL && h32 != NULL);
+    if (!hs || !h32) return;
+
+    LONG (WINAPI *pFreeCtx)(void *) = (void *)GetProcAddress(h32, "FreeContextBuffer");
+    LONG (WINAPI *pLsaFreeRet)(void *) = (void *)GetProcAddress(h32, "LsaFreeReturnBuffer");
+    LONG (WINAPI *pSaslEnumA)(char **, ULONG *) = (void *)GetProcAddress(hs, "SaslEnumerateProfilesA");
+    LONG (WINAPI *pSaslEnumW)(WCHAR **, ULONG *) = (void *)GetProcAddress(h32, "SaslEnumerateProfilesW");
+    LONG (WINAPI *pSaslPkgA)(char *, void **) = (void *)GetProcAddress(hs, "SaslGetProfilePackageA");
+    LONG (WINAPI *pSaslIdA)(void *, void **) = (void *)GetProcAddress(hs, "SaslIdentifyPackageA");
+    LONG (WINAPI *pSaslGetOpt)(void *, ULONG, void *, ULONG, ULONG *) = (void *)GetProcAddress(hs, "SaslGetContextOption");
+    LONG (WINAPI *pGetUserInfo)(const void *, ULONG, void **) = (void *)GetProcAddress(h32, "GetSecurityUserInfo");
+
+    char *profsA = NULL; ULONG cntA = 0;
+    CHECK(pSaslEnumA(&profsA, &cntA) == 0 && profsA != NULL && cntA == 2 && strcmp(profsA, "GSSAPI") == 0);
+    CHECK(pFreeCtx(profsA) == 0);
+
+    WCHAR *profsW = NULL; ULONG cntW = 0;
+    CHECK(pSaslEnumW(&profsW, &cntW) == 0 && profsW != NULL && cntW == 2 && wcscmp(profsW, L"GSSAPI") == 0);
+    CHECK(pFreeCtx(profsW) == 0);
+
+    void *pkgInfo = NULL;
+    CHECK(pSaslPkgA("GSSAPI", &pkgInfo) == 0 && pkgInfo != NULL);
+    CHECK(pFreeCtx(pkgInfo) == 0);
+    CHECK(pSaslPkgA("UnknownSaslMech", &pkgInfo) == (LONG)0x80090305);
+
+    char ntlm_tok[16] = "NTLMSSP\0\x01\0\0\0";
+    SBUF_ sb = { 12, 2, ntlm_tok };
+    SBUFD_ sbd = { 0, 1, &sb };
+    pkgInfo = NULL;
+    CHECK(pSaslIdA(&sbd, &pkgInfo) == 0 && pkgInfo != NULL);
+    CHECK(pFreeCtx(pkgInfo) == 0);
+
+    uintptr_t fake_ctx[2] = { 1, 2 };
+    ULONG needed = 0; DWORD opt_val = 0;
+    CHECK(pSaslGetOpt(fake_ctx, 1, NULL, 0, &needed) == (LONG)0x80090321 && needed == 4);
+    CHECK(pSaslGetOpt(fake_ctx, 1, &opt_val, sizeof(opt_val), &needed) == 0 && opt_val == 65536);
+
+    void *uinfo = NULL;
+    CHECK(pGetUserInfo(NULL, 0, &uinfo) == 0 && uinfo != NULL);
+    CHECK(pLsaFreeRet(uinfo) == 0);
+
+    /* SSPI AuthIdentity round-trip */
+    LONG (WINAPI *pEncId)(const WCHAR *, const WCHAR *, const WCHAR *, void **) = (void *)GetProcAddress(hs, "SspiEncodeStringsAsAuthIdentity");
+    void (WINAPI *pFreeId)(void *) = (void *)GetProcAddress(hs, "SspiFreeAuthIdentity");
+    void (WINAPI *pLocalFree)(void *) = (void *)GetProcAddress(hs, "SspiLocalFree");
+    LONG (WINAPI *pValId)(void *) = (void *)GetProcAddress(hs, "SspiValidateAuthIdentity");
+    LONG (WINAPI *pCopyId)(void *, void **) = (void *)GetProcAddress(hs, "SspiCopyAuthIdentity");
+    LONG (WINAPI *pCmpId)(void *, void *, BOOLEAN *, BOOLEAN *) = (void *)GetProcAddress(hs, "SspiCompareAuthIdentities");
+    BOOLEAN (WINAPI *pIsEnc)(void *) = (void *)GetProcAddress(hs, "SspiIsAuthIdentityEncrypted");
+    LONG (WINAPI *pEncryptEx)(ULONG, void *) = (void *)GetProcAddress(hs, "SspiEncryptAuthIdentityEx");
+    LONG (WINAPI *pDecryptEx)(ULONG, void *) = (void *)GetProcAddress(hs, "SspiDecryptAuthIdentityEx");
+    LONG (WINAPI *pGetHost)(const WCHAR *, WCHAR **) = (void *)GetProcAddress(hs, "SspiGetTargetHostName");
+    LONG (WINAPI *pPrepRead)(void *, const WCHAR *, ULONG *, const WCHAR **) = (void *)GetProcAddress(hs, "SspiPrepareForCredRead");
+
+    void *id1 = NULL, *id2 = NULL;
+    CHECK(pEncId(L"alice", L"CORP", L"s3cr3t", &id1) == 0 && id1 != NULL);
+    CHECK(pValId(id1) == 0);
+    CHECK(pValId(NULL) != 0);
+    CHECK(pCopyId(id1, &id2) == 0 && id2 != NULL);
+    BOOLEAN su = FALSE, si = FALSE;
+    CHECK(pCmpId(id1, id2, &su, &si) == 0 && su == TRUE && si == TRUE);
+    CHECK(pIsEnc(id1) == FALSE);
+    CHECK(pEncryptEx(1, id1) == 0 && pIsEnc(id1) == TRUE);
+    CHECK(pDecryptEx(1, id1) == 0 && pIsEnc(id1) == FALSE);
+    CHECK(pCmpId(id1, id2, &su, &si) == 0 && su == TRUE && si == TRUE);
+
+    WCHAR *host = NULL;
+    CHECK(pGetHost(L"HTTP/api.example.com:443/v1", &host) == 0 && host != NULL && wcscmp(host, L"api.example.com") == 0);
+    pLocalFree(host);
+
+    ULONG ct = 0; const WCHAR *ctgt = NULL;
+    CHECK(pPrepRead(id1, L"server.corp", &ct, &ctgt) == 0 && ct == 2 && ctgt != NULL && wcscmp(ctgt, L"server.corp") == 0);
+    pLocalFree((void *)ctgt);
+    pFreeId(id1);
+    pFreeId(id2);
+
+    /* CredMarshalTargetInfo / CredUnmarshalTargetInfo round-trip */
+    LONG (WINAPI *pMarshalTI)(void *, USHORT **, ULONG *) = (void *)GetProcAddress(hs, "CredMarshalTargetInfo");
+    LONG (WINAPI *pUnmarshalTI)(USHORT *, ULONG, void **, ULONG *) = (void *)GetProcAddress(hs, "CredUnmarshalTargetInfo");
+    DWORD ctypes[2] = { 1, 2 };
+    CTI_W_ in_ti = { L"tgt.local", L"SRV", L"srv.local", L"DOM", L"dom.local", NULL, L"Negotiate", 7, 2, ctypes };
+    USHORT *m_buf = NULL; ULONG m_sz = 0;
+    CHECK(pMarshalTI(&in_ti, &m_buf, &m_sz) == 0 && m_buf != NULL && m_sz > 0);
+    CTI_W_ *out_ti = NULL; ULONG actual = 0;
+    CHECK(pUnmarshalTI(m_buf, m_sz, (void **)&out_ti, &actual) == 0 && out_ti != NULL && actual == m_sz);
+    CHECK(wcscmp(out_ti->TargetName, L"tgt.local") == 0 && wcscmp(out_ti->PackageName, L"Negotiate") == 0);
+    CHECK(out_ti->DnsTreeName == NULL && out_ti->Flags == 7 && out_ti->CredTypeCount == 2 && out_ti->CredTypes[1] == 2);
+    LocalFree(m_buf);
+    LocalFree(out_ti);
+
+    /* secur32 encryption rules + SeciIsProtectedUser */
+    LONG (WINAPI *pRules)(ULONG *) = (void *)GetProcAddress(h32, "SecGetLocaleSpecificEncryptionRules");
+    ULONG rules = 99;
+    CHECK(pRules(&rules) == 0 && rules == 0);
+    LONG (WINAPI *pProtU)(BOOLEAN *) = (void *)GetProcAddress(hs, "SeciIsProtectedUser");
+    BOOLEAN pu = TRUE;
+    CHECK(pProtU(&pu) == 0 && pu == FALSE);
+
+    FreeLibrary(h32);
+    FreeLibrary(hs);
+}
+
+/* ================================================================== 5 & 6. schannel & cryptbase */
+static void test_schannel_cryptbase(void)
+{
+    static const char *const kSchan[] = {
+        "CloseSslPerformanceData", "CollectSslPerformanceData", "OpenSslPerformanceData",
+        "SslCrackCertificate", "SslFreeCertificate", "SslGenerateKeyPair",
+        "SslGenerateRandomBits", "SslGetMaximumKeySize", "SslLoadCertificate"
+    };
+    static const char *const kCrypt[] = {
+        "SystemFunction001", "SystemFunction002", "SystemFunction003",
+        "SystemFunction004", "SystemFunction005",
+        "SystemFunction028", "SystemFunction029", "SystemFunction034",
+        "SystemFunction036", "SystemFunction040", "SystemFunction041"
+    };
+    verify_exports("schannel.dll", kSchan, sizeof(kSchan) / sizeof(kSchan[0]));
+    verify_exports("cryptbase.dll", kCrypt, sizeof(kCrypt) / sizeof(kCrypt[0]));
+
+    HMODULE hsch = LoadLibraryA("schannel.dll");
+    CHECK(hsch != NULL);
+    if (hsch) {
+        DWORD (WINAPI *pMaxKey)(DWORD) = (void *)GetProcAddress(hsch, "SslGetMaximumKeySize");
+        void (WINAPI *pRand)(BYTE *, LONG) = (void *)GetProcAddress(hsch, "SslGenerateRandomBits");
+        BOOL (WINAPI *pCrack)(BYTE *, DWORD, DWORD, void **) = (void *)GetProcAddress(hsch, "SslCrackCertificate");
+        void (WINAPI *pFreeC)(void *) = (void *)GetProcAddress(hsch, "SslFreeCertificate");
+        DWORD (WINAPI *pOpenP)(LPCWSTR) = (void *)GetProcAddress(hsch, "OpenSslPerformanceData");
+        DWORD (WINAPI *pColP)(LPCWSTR, void **, DWORD *, DWORD *) = (void *)GetProcAddress(hsch, "CollectSslPerformanceData");
+        DWORD (WINAPI *pCloseP)(void) = (void *)GetProcAddress(hsch, "CloseSslPerformanceData");
+
+        CHECK(pMaxKey(0) == 256);
+        BYTE rbuf[32] = {0};
+        pRand(rbuf, 32);
+        int nz = 0;
+        for (int i = 0; i < 32; i++) if (rbuf[i]) nz++;
+        CHECK(nz > 0);
+        BYTE bad[4] = { 1, 2, 3, 4 };
+        void *cert = (void *)1;
+        CHECK(!pCrack(bad, 4, 0, &cert) && cert == NULL);
+        pFreeC(NULL);
+        CHECK(pOpenP(NULL) == ERROR_SUCCESS);
+        void *dp = NULL; DWORD tot = 99, nobj = 99;
+        CHECK(pColP(NULL, &dp, &tot, &nobj) == ERROR_SUCCESS && tot == 0 && nobj == 0);
+        CHECK(pCloseP() == ERROR_SUCCESS);
+        FreeLibrary(hsch);
+    }
+
+    HMODULE hcb = LoadLibraryA("cryptbase.dll");
+    CHECK(hcb != NULL);
+    if (hcb) {
+        LONG (WINAPI *pSF28)(void *, BYTE *) = (void *)GetProcAddress(hcb, "SystemFunction028");
+        LONG (WINAPI *pSF29)(void *, BYTE *) = (void *)GetProcAddress(hcb, "SystemFunction029");
+        LONG (WINAPI *pSF34)(void *, ULONG, BYTE *) = (void *)GetProcAddress(hcb, "SystemFunction034");
+        BYTE key[16];
+        CHECK(pSF28(NULL, NULL) == (LONG)0xC000000D);
+        CHECK(pSF28(NULL, key) == (LONG)0xC0000008);
+        CHECK(pSF28((void *)(uintptr_t)1, key) == (LONG)0xC0000001);
+        CHECK(pSF29((void *)(uintptr_t)1, key) == (LONG)0xC0000001);
+        CHECK(pSF34((void *)(uintptr_t)1, 0, key) == (LONG)0xC0000001);
+        FreeLibrary(hcb);
+    }
+}
+
+/* ================================================================== 7-18. 12 Small Isolated Satellites */
+static void *__cdecl test_cfp_alloc(size_t n) { return malloc(n); }
+static void *__cdecl test_cfp_realloc(void *p, size_t n) { return realloc(p, n); }
+static void __cdecl test_cfp_free(void *p) { free(p); }
+
+static int g_icm_cb_hit = 0;
+static BOOL WINAPI test_icm_cb(void *cms, LPARAM lp) { (void)cms; g_icm_cb_hit = (int)lp; return TRUE; }
+
+static void test_small_isolated(void)
+{
+    /* url.dll */
+    static const char *const kUrl[] = {
+        "AddMIMEFileTypesPS", "AutodialHookCallback", "DummyEntryPoint", "DummyEntryPointA",
+        "FileProtocolHandler", "FileProtocolHandlerA", "InetIsOffline",
+        "MIMEAssociationDialogA", "MIMEAssociationDialogW",
+        "MailToProtocolHandler", "MailToProtocolHandlerA",
+        "NewsProtocolHandler", "NewsProtocolHandlerA",
+        "OpenURL", "OpenURLA", "TelnetProtocolHandler", "TelnetProtocolHandlerA",
+        "TranslateURLA", "TranslateURLW", "URLAssociationDialogA", "URLAssociationDialogW"
+    };
+    verify_exports("url.dll", kUrl, sizeof(kUrl) / sizeof(kUrl[0]));
+    {
+        HMODULE h = LoadLibraryA("url.dll");
+        HRESULT (WINAPI *pUrlA)(HWND, DWORD, LPCSTR, LPCSTR, LPSTR, UINT) = (void *)GetProcAddress(h, "URLAssociationDialogA");
+        HRESULT (WINAPI *pMimeW)(HWND, DWORD, LPCWSTR, LPCWSTR, LPWSTR, UINT) = (void *)GetProcAddress(h, "MIMEAssociationDialogW");
+        char abuf[64] = "x";
+        CHECK(pUrlA(NULL, 0, NULL, "http://a", abuf, 64) == E_INVALIDARG);
+        CHECK(pUrlA(NULL, 0, "a.url", "http://a", abuf, 64) == S_FALSE && abuf[0] == 0);
+        WCHAR wbuf[64] = L"x";
+        CHECK(pMimeW(NULL, 0, L"a.txt", L"text/plain", wbuf, 64) == S_FALSE && wbuf[0] == 0);
+        FreeLibrary(h);
+    }
+
+    /* shdocvw.dll */
+    static const char *const kShdoc[] = {
+        "AddUrlToFavorites", "DllRegisterWindowClasses", "DoAddToFavDlg", "DoAddToFavDlgW",
+        "DoFileDownload", "DoFileDownloadEx", "DoOrganizeFavDlg", "DoOrganizeFavDlgW",
+        "DoPrivacyDlg", "HlinkFindFrame", "HlinkFrameNavigate", "HlinkFrameNavigateNHL",
+        "IEAboutBox", "IEWriteErrorLog", "ImportPrivacySettings", "InstallReg_RunDLL",
+        "OpenURL", "SHAddSubscribeFavorite", "SHGetIDispatchForFolder",
+        "SetQueryNetSessionCount", "SetShellOfflineState", "SoftwareUpdateMessageBox",
+        "URLQualifyA", "URLQualifyW"
+    };
+    verify_exports("shdocvw.dll", kShdoc, sizeof(kShdoc) / sizeof(kShdoc[0]));
+    {
+        HMODULE h = LoadLibraryA("shdocvw.dll");
+        HRESULT (WINAPI *pQualA)(LPCSTR, DWORD, LPSTR *) = (void *)GetProcAddress(h, "URLQualifyA");
+        DWORD (WINAPI *pUpd)(HWND, LPCWSTR, DWORD, void *) = (void *)GetProcAddress(h, "SoftwareUpdateMessageBox");
+        HRESULT (WINAPI *pOff)(BOOL) = (void *)GetProcAddress(h, MAKEINTRESOURCEA(107));
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(106)) != NULL);
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(108)) != NULL);
+        CHECK(GetProcAddress(h, MAKEINTRESOURCEA(163)) != NULL);
+        char *qout = NULL;
+        CHECK(pQualA("example.com", 3, &qout) == S_OK && qout != NULL && strstr(qout, "example.com") != NULL);
+        if (qout) LocalFree(qout);
+        CHECK(pUpd(NULL, L"dist", 0, NULL) == IDNO);
+        CHECK(pOff && pOff(TRUE) == S_OK && pOff(FALSE) == S_OK);
+        FreeLibrary(h);
+    }
+
+    /* prntvpt.dll */
+    static const char *const kPrnt[] = {
+        "BindPTProviderThunk", "ConvertDevModeToPrintTicketThunk", "ConvertDevModeToPrintTicketThunk2",
+        "ConvertPrintTicketToDevModeThunk", "ConvertPrintTicketToDevModeThunk2",
+        "GetDeviceDefaultPrintTicketThunk", "GetDeviceNamespacesThunk",
+        "GetPrintCapabilitiesThunk", "GetPrintCapabilitiesThunk2", "GetSchemaVersionThunk",
+        "MergeAndValidatePrintTicketThunk", "MergeAndValidatePrintTicketThunk2",
+        "PTCloseProvider", "PTConvertDevModeToPrintTicket", "PTConvertPrintTicketToDevMode",
+        "PTGetPrintCapabilities", "PTMergeAndValidatePrintTicket", "PTOpenProvider",
+        "PTOpenProviderEx", "PTQuerySchemaVersionSupport", "PTReleaseMemory", "UnbindPTProviderThunk"
+    };
+    verify_exports("prntvpt.dll", kPrnt, sizeof(kPrnt) / sizeof(kPrnt[0]));
+    {
+        HMODULE h = LoadLibraryA("prntvpt.dll");
+        DWORD (WINAPI *pVer)(LPCWSTR) = (void *)GetProcAddress(h, "GetSchemaVersionThunk");
+        HRESULT (WINAPI *pOpen)(LPCWSTR, DWORD, void **) = (void *)GetProcAddress(h, "PTOpenProvider");
+        HRESULT (WINAPI *pClose)(void *) = (void *)GetProcAddress(h, "PTCloseProvider");
+        HRESULT (WINAPI *pRel)(void *) = (void *)GetProcAddress(h, "PTReleaseMemory");
+        HRESULT (WINAPI *pDef)(void *, BYTE **, INT *) = (void *)GetProcAddress(h, "GetDeviceDefaultPrintTicketThunk");
+        HRESULT (WINAPI *pNs)(void *, INT *, BSTR *) = (void *)GetProcAddress(h, "GetDeviceNamespacesThunk");
+        HRESULT (WINAPI *pCaps)(void *, BYTE *, INT, BYTE **, INT *) = (void *)GetProcAddress(h, "GetPrintCapabilitiesThunk");
+        HRESULT (WINAPI *pMerge2)(void *, BYTE *, INT, BYTE *, INT, DWORD, BYTE **, INT *, BSTR *) = (void *)GetProcAddress(h, "MergeAndValidatePrintTicketThunk2");
+        CHECK(pVer(NULL) == 0);
+        void *prov = NULL;
+        if (pOpen(L"Microsoft Print to PDF", 1, &prov) == S_OK && prov) {
+            CHECK(pVer(L"Microsoft Print to PDF") == 1);
+            BSTR ns = NULL; INT ns_cb = 0;
+            CHECK(pNs(prov, &ns_cb, &ns) == S_OK && ns != NULL && ns_cb > 0);
+            if (ns) SysFreeString(ns);
+            BYTE *pt = NULL; INT pt_cb = 0;
+            CHECK(pDef(prov, &pt, &pt_cb) == S_OK && pt != NULL && pt_cb > 0);
+            BYTE *caps = NULL; INT caps_cb = 0;
+            CHECK(pCaps(prov, pt, pt_cb, &caps, &caps_cb) == S_OK && caps != NULL && caps_cb > 0);
+            if (caps) pRel(caps);
+            BYTE *res = NULL; INT res_cb = 0; BSTR err = NULL;
+            CHECK(pMerge2(prov, pt, pt_cb, NULL, 0, 2, &res, &res_cb, &err) == (HRESULT)0x00040001 && res != NULL && res_cb > 0);
+            if (res) pRel(res);
+            if (err) SysFreeString(err);
+            if (pt) pRel(pt);
+            CHECK(pClose(prov) == S_OK);
+        }
+        FreeLibrary(h);
+    }
+
+    /* fontsub.dll (CDECL!) */
+    static const char *const kFontsub[] = { "CreateFontPackage", "MergeFontPackage" };
+    verify_exports("fontsub.dll", kFontsub, 2);
+    {
+        HMODULE h = LoadLibraryA("fontsub.dll");
+        ULONG (__cdecl *pMerge)(const unsigned char *, ULONG, const unsigned char *, ULONG,
+                                unsigned char **, ULONG *, ULONG *, unsigned short,
+                                void *, void *, void *, void *) = (void *)GetProcAddress(h, "MergeFontPackage");
+        unsigned char dummy_sfnt[16] = { 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        unsigned char *dest = NULL; ULONG dsz = 0, wr = 0;
+        CHECK(pMerge(NULL, 0, NULL, 0, &dest, &dsz, &wr, 0, test_cfp_alloc, test_cfp_realloc, test_cfp_free, NULL) == 1000);
+        CHECK(pMerge(NULL, 0, dummy_sfnt, sizeof(dummy_sfnt), &dest, &dsz, &wr, 0,
+                     test_cfp_alloc, test_cfp_realloc, test_cfp_free, NULL) == 0 && dest != NULL && wr == 16);
+        free(dest);
+        FreeLibrary(h);
+    }
+
+    /* icmui.dll */
+    static const char *const kIcmui[] = { "SetupColorMatchingA", "SetupColorMatchingW" };
+    verify_exports("icmui.dll", kIcmui, 2);
+    {
+        HMODULE h = LoadLibraryA("icmui.dll");
+        typedef struct {
+            DWORD dwSize, dwVersion, dwFlags; HWND hwndOwner;
+            const char *pSourceName, *pDisplayName, *pPrinterName;
+            DWORD dwRenderIntent, dwProofingIntent;
+            char *pMonitorProfile; DWORD ccMonitorProfile;
+            char *pPrinterProfile; DWORD ccPrinterProfile;
+            char *pTargetProfile; DWORD ccTargetProfile;
+            void *lpfnHook; LPARAM lParam; void *lpfnApplyCallback; LPARAM lParamApplyCallback;
+        } CMS_A_;
+        BOOL (WINAPI *pIcmA)(CMS_A_ *) = (void *)GetProcAddress(h, "SetupColorMatchingA");
+        CMS_A_ cms = {0};
+        CHECK(!pIcmA(&cms));
+        char mon[128] = {0};
+        cms.dwSize = sizeof(cms);
+        cms.dwFlags = 2;
+        cms.pMonitorProfile = mon;
+        cms.ccMonitorProfile = sizeof(mon);
+        cms.lpfnApplyCallback = (void *)test_icm_cb;
+        cms.lParamApplyCallback = 77;
+        g_icm_cb_hit = 0;
+        CHECK(pIcmA(&cms) && strcmp(mon, "sRGB Color Space Profile.icm") == 0 && g_icm_cb_hit == 77);
+        FreeLibrary(h);
+    }
+
+    /* mshtml.dll */
+    static const char *const kMshtml[] = {
+        "CreateHTMLPropertyPage", "DllEnumClassObjects", "MatchExactGetIDsOfNames",
+        "NP_GetEntryPoints", "PrintHTML", "RNIGetCompatibleVersion",
+        "RunHTMLApplication", "ShowHTMLDialog", "ShowModalDialog", "ShowModelessHTMLDialog"
+    };
+    verify_exports("mshtml.dll", kMshtml, sizeof(kMshtml) / sizeof(kMshtml[0]));
+    {
+        HMODULE h = LoadLibraryA("mshtml.dll");
+        HRESULT (WINAPI *pEnum)(int, GUID *, void **) = (void *)GetProcAddress(h, "DllEnumClassObjects");
+        HRESULT (WINAPI *pMatch)(void *, const GUID *, WCHAR **, UINT, DWORD, LONG *, BOOL) = (void *)GetProcAddress(h, "MatchExactGetIDsOfNames");
+        GUID g = {1}; void *u = (void *)1;
+        CHECK(pEnum(0, &g, &u) == S_FALSE && u == NULL);
+        LONG disp[2] = { 5, 6 };
+        CHECK(pMatch(NULL, NULL, NULL, 2, 0, disp, TRUE) == (HRESULT)0x80020006 && disp[0] == -1 && disp[1] == -1);
+        FreeLibrary(h);
+    }
+
+    /* xolehlp.dll (CDECL!) */
+    static const char *const kXole[] = {
+        "DtcGetTransactionManager", "DtcGetTransactionManagerC",
+        "DtcGetTransactionManagerEx", "DtcGetTransactionManagerExA",
+        "DtcGetTransactionManagerExW", "GetDtcLocaleResourceHandle"
+    };
+    verify_exports("xolehlp.dll", kXole, sizeof(kXole) / sizeof(kXole[0]));
+    {
+        HMODULE h = LoadLibraryA("xolehlp.dll");
+        HMODULE (__cdecl *pRes)(void) = (void *)GetProcAddress(h, "GetDtcLocaleResourceHandle");
+        HRESULT (__cdecl *pC)(const char *, const char *, const GUID *, DWORD, WORD, void *, void **) = (void *)GetProcAddress(h, "DtcGetTransactionManagerC");
+        HRESULT (__cdecl *pEx)(const char *, const char *, const GUID *, DWORD, void *, void **) = (void *)GetProcAddress(h, "DtcGetTransactionManagerEx");
+        CHECK(pRes() == h);
+        void *ppv = NULL; GUID iid = {0};
+        CHECK(FAILED(pC(NULL, NULL, &iid, 0, 0, NULL, &ppv)));
+        CHECK(FAILED(pEx(NULL, NULL, &iid, 0, NULL, &ppv)));
+        FreeLibrary(h);
+    }
+
+    /* mfplay.dll */
+    static const char *const kMfplay[] = { "MFPCreateMediaPlayer", "MFPCreateMediaPlayerEx" };
+    verify_exports("mfplay.dll", kMfplay, 2);
+    {
+        HMODULE h = LoadLibraryA("mfplay.dll");
+        HRESULT (WINAPI *pEx)(LPCWSTR, BOOL, DWORD, void *, HWND, void *, void **) = (void *)GetProcAddress(h, "MFPCreateMediaPlayerEx");
+        CHECK(pEx(NULL, FALSE, 0, NULL, NULL, NULL, NULL) == E_POINTER);
+        FreeLibrary(h);
+    }
+
+    /* scrrun.dll */
+    static const char *const kScrrun[] = { "DLLGetDocumentation", "DoOpenPipeStream" };
+    verify_exports("scrrun.dll", kScrrun, 2);
+    {
+        HMODULE h = LoadLibraryA("scrrun.dll");
+        HRESULT (WINAPI *pDoc)(void *, void *, DWORD, DWORD, BSTR *) = (void *)GetProcAddress(h, "DLLGetDocumentation");
+        BSTR b = (BSTR)1;
+        CHECK(pDoc(NULL, NULL, 0, 0, NULL) == E_POINTER);
+        CHECK(pDoc(NULL, NULL, 0, 0, &b) == (HRESULT)0x8002802B && b == NULL);
+        FreeLibrary(h);
+    }
+
+    /* dpwsockx.dll */
+    static const char *const kDpws[] = { "SPInit", "DPWS_GetEnumPort", "DPWS_BuildIPMessageHeader" };
+    verify_exports("dpwsockx.dll", kDpws, 3);
+    {
+        HMODULE h = LoadLibraryA("dpwsockx.dll");
+        HRESULT (WINAPI *pPort)(void *, WORD *) = (void *)GetProcAddress(h, MAKEINTRESOURCEA(3));
+        HRESULT (WINAPI *pHdr)(void *, DWORD, void *) = (void *)GetProcAddress(h, MAKEINTRESOURCEA(4));
+        WORD port = 0;
+        CHECK(pPort && pPort(NULL, &port) == S_OK && port == 47624);
+        BYTE pkt[16] = {0};
+        CHECK(pHdr && pHdr(pkt, 16, NULL) == S_OK && memcmp(pkt + 4, "play", 4) == 0);
+        FreeLibrary(h);
+    }
+
+    /* midimap.dll */
+    static const char *const kMidi[] = { "DriverProc", "modMessage", "modmCallback" };
+    verify_exports("midimap.dll", kMidi, 3);
+    {
+        HMODULE h = LoadLibraryA("midimap.dll");
+        void (WINAPI *pCb)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR) = (void *)GetProcAddress(h, "modmCallback");
+        pCb(NULL, 0, 0, 0, 0);
+        FreeLibrary(h);
+    }
+
+    /* quartz.dll */
+    static const char *const kQuartz[] = {
+        "AMGetErrorTextA", "AMGetErrorTextW", "AmpFactorToDB", "DBToAmpFactor", "GetProxyDllInfo"
+    };
+    verify_exports("quartz.dll", kQuartz, 5);
+    {
+        HMODULE h = LoadLibraryA("quartz.dll");
+        void (WINAPI *pPdi)(const void ***, const GUID **) = (void *)GetProcAddress(h, "GetProxyDllInfo");
+        const void **plist = NULL; const GUID *pclsid = NULL;
+        pPdi(&plist, &pclsid);
+        CHECK(plist != NULL && pclsid != NULL);
+        FreeLibrary(h);
+    }
+}
+
+int main(void)
+{
+    test_sfc_os();
+    test_sechost();
+    test_sspicli_secur32();
+    test_schannel_cryptbase();
+    test_small_isolated();
+
+    if (g_fails) {
+        printf("EAT_SPARSE_GROUPED_472 FAILED (%d failures)\n", g_fails);
+        return 1;
+    }
+    printf("EAT_SPARSE_GROUPED_472 OK\n");
+    return 0;
+}

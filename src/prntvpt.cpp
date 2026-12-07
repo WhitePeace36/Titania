@@ -708,6 +708,145 @@ static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket
     return S_OK;
 }
 
+static WINAPI DWORD tt_GetSchemaVersionThunk(const WCHAR *printer)
+{
+    NTSTATUS st = 0;
+    if (!printer || !tt_probe_read_range(printer, 2, &st) || !*printer) return 0;
+    tt_printer_desc d;
+    if (!tt_printer_find(printer, &d)) return 0;
+    return 1;
+}
+
+static WINAPI HRESULT tt_GetDeviceNamespacesThunk(void *provider, INT *pcb_namespaces, WCHAR **pbstr_namespaces)
+{
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    NTSTATUS st = 0;
+    if (!pcb_namespaces || !pbstr_namespaces ||
+        !tt_probe_write_range(pcb_namespaces, sizeof(INT), &st) ||
+        !tt_probe_write_range(pbstr_namespaces, sizeof(WCHAR *), &st)) return E_INVALIDARG;
+    *pcb_namespaces = 0;
+    *pbstr_namespaces = nullptr;
+    static const char16_t kNs[] = u"http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords\n";
+    UINT len = (UINT)(sizeof(kNs) / sizeof(kNs[0]) - 1);
+    typedef WCHAR *(WINAPI *sas_t)(const WCHAR *, UINT);
+    auto sas = (sas_t)tt_builtin_lookup("oleaut32", "SysAllocStringLen");
+    if (!sas) return E_FAIL;
+    WCHAR *bstr = sas((const WCHAR *)kNs, len);
+    if (!bstr) return E_OUTOFMEMORY;
+    *pbstr_namespaces = bstr;
+    *pcb_namespaces = (INT)(len * sizeof(WCHAR));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetDeviceDefaultPrintTicketThunk(void *provider, BYTE **ppb_ticket, INT *pcb_ticket)
+{
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    NTSTATUS st = 0;
+    if (!ppb_ticket || !pcb_ticket ||
+        !tt_probe_write_range(ppb_ticket, sizeof(BYTE *), &st) ||
+        !tt_probe_write_range(pcb_ticket, sizeof(INT), &st)) return E_INVALIDARG;
+    *ppb_ticket = nullptr;
+    *pcb_ticket = 0;
+    tt_devmodew dm = {};
+    if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    std::string xml = build_print_ticket_xml(dm, 2);
+    BYTE *buf = (BYTE *)tt_heap_alloc(xml.size() + 1, false);
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, xml.data(), xml.size());
+    buf[xml.size()] = 0;
+    *ppb_ticket = buf;
+    *pcb_ticket = (INT)xml.size();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ConvertDevModeToPrintTicketThunk(void *provider, BYTE *dm, ULONG size, DWORD scope, IStream_pt *result_ticket)
+{
+    return tt_PTConvertDevModeToPrintTicket(provider, size, (tt_devmodew *)dm, scope, result_ticket);
+}
+
+static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk(void *provider, BYTE *ticket, ULONG ticket_size, DWORD base_type, DWORD scope, BYTE **pp_dm, ULONG *cb_dm)
+{
+    return tt_ConvertPrintTicketToDevModeThunk2(provider, ticket, ticket_size, base_type, scope, pp_dm, cb_dm, nullptr);
+}
+
+static WINAPI HRESULT tt_GetPrintCapabilitiesThunk(void *provider, BYTE *ticket, INT ticket_size, BYTE **caps, INT *caps_len)
+{
+    return tt_GetPrintCapabilitiesThunk2(provider, ticket, ticket_size, caps, caps_len, nullptr);
+}
+
+static WINAPI HRESULT tt_MergeAndValidatePrintTicketThunk2(void *provider, BYTE *base_ticket, INT base_size,
+                                                           BYTE *delta_ticket, INT delta_size, DWORD scope,
+                                                           BYTE **result_ticket, INT *result_size, WCHAR **err)
+{
+    set_bstr_err(err, nullptr);
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    NTSTATUS st = 0;
+    if (!base_ticket || base_size <= 0 || (size_t)base_size > MAX_PT_BYTES || scope > 2 ||
+        !result_ticket || !result_size ||
+        !tt_probe_write_range(result_ticket, sizeof(BYTE *), &st) ||
+        !tt_probe_write_range(result_size, sizeof(INT), &st)) return E_INVALIDARG;
+    *result_ticket = nullptr;
+    *result_size = 0;
+    if (!tt_probe_read_range(base_ticket, (size_t)base_size, &st)) return E_INVALIDARG;
+    if (delta_ticket && (delta_size < 0 || (size_t)delta_size > MAX_PT_BYTES)) return E_INVALIDARG;
+    if (delta_ticket && delta_size > 0 && !tt_probe_read_range(delta_ticket, (size_t)delta_size, &st)) return E_INVALIDARG;
+
+    tt_devmodew dm = {};
+    if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    std::string bxml;
+    normalize_xml_bytes(base_ticket, (size_t)base_size, bxml);
+    if (!apply_print_ticket_xml(bxml, dm, scope)) {
+        set_bstr_err(err, u"Invalid base PrintTicket XML");
+        return HR_E_PRINTTICKET_FORMAT;
+    }
+    if (delta_ticket && delta_size > 0) {
+        std::string dxml;
+        normalize_xml_bytes(delta_ticket, (size_t)delta_size, dxml);
+        if (!dxml.empty() && !apply_print_ticket_xml(dxml, dm, scope)) {
+            set_bstr_err(err, u"Invalid delta PrintTicket XML");
+            return HR_E_PRINTTICKET_FORMAT;
+        }
+    }
+    std::string out_xml = build_print_ticket_xml(dm, scope);
+    BYTE *buf = (BYTE *)tt_heap_alloc(out_xml.size() + 1, false);
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, out_xml.data(), out_xml.size());
+    buf[out_xml.size()] = 0;
+    *result_ticket = buf;
+    *result_size = (INT)out_xml.size();
+    return HR_S_PT_NO_CONFLICT;
+}
+
+static WINAPI HRESULT tt_MergeAndValidatePrintTicketThunk(void *provider, BYTE *base_ticket, INT base_size,
+                                                          BYTE *delta_ticket, INT delta_size, DWORD scope,
+                                                          IStream_pt *result_stream)
+{
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
+    NTSTATUS st = 0;
+    if (!base_ticket || base_size <= 0 || (size_t)base_size > MAX_PT_BYTES || scope > 2 || !result_stream)
+        return E_INVALIDARG;
+    if (!tt_probe_read_range(base_ticket, (size_t)base_size, &st)) return E_INVALIDARG;
+    if (delta_ticket && (delta_size < 0 || (size_t)delta_size > MAX_PT_BYTES)) return E_INVALIDARG;
+    if (delta_ticket && delta_size > 0 && !tt_probe_read_range(delta_ticket, (size_t)delta_size, &st)) return E_INVALIDARG;
+
+    tt_devmodew dm = {};
+    if (!tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
+    std::string bxml;
+    normalize_xml_bytes(base_ticket, (size_t)base_size, bxml);
+    if (!apply_print_ticket_xml(bxml, dm, scope)) return HR_E_PRINTTICKET_FORMAT;
+    if (delta_ticket && delta_size > 0) {
+        std::string dxml;
+        normalize_xml_bytes(delta_ticket, (size_t)delta_size, dxml);
+        if (!dxml.empty() && !apply_print_ticket_xml(dxml, dm, scope)) return HR_E_PRINTTICKET_FORMAT;
+    }
+    std::string out_xml = build_print_ticket_xml(dm, scope);
+    return write_stream_all(result_stream, out_xml) ? HR_S_PT_NO_CONFLICT : E_FAIL;
+}
+
 TT_EXPORTS("prntvpt", prntvpt_mod,
     TT_X(PTQuerySchemaVersionSupport),
     TT_X(PTOpenProvider),
@@ -720,6 +859,14 @@ TT_EXPORTS("prntvpt", prntvpt_mod,
     TT_X(PTConvertPrintTicketToDevMode),
     TT_X(PTConvertDevModeToPrintTicket),
     TT_X(PTReleaseMemory),
+    TT_X(ConvertDevModeToPrintTicketThunk),
     TT_X(ConvertDevModeToPrintTicketThunk2),
+    TT_X(ConvertPrintTicketToDevModeThunk),
     TT_X(ConvertPrintTicketToDevModeThunk2),
-    TT_X(GetPrintCapabilitiesThunk2))
+    TT_X(GetDeviceDefaultPrintTicketThunk),
+    TT_X(GetDeviceNamespacesThunk),
+    TT_X(GetPrintCapabilitiesThunk),
+    TT_X(GetPrintCapabilitiesThunk2),
+    TT_X(GetSchemaVersionThunk),
+    TT_X(MergeAndValidatePrintTicketThunk),
+    TT_X(MergeAndValidatePrintTicketThunk2))

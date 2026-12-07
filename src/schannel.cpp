@@ -442,6 +442,10 @@ bool ctx_buf_free(void *p)
     return true;
 }
 
+} /* anonymous namespace */
+void *tt_schannel_ctx_buf_alloc(size_t n) { return out_alloc(n); }
+namespace {
+
 bool valid_tls_version(int v)
 {
     return v == TLS1_VERSION || v == TLS1_1_VERSION || v == TLS1_2_VERSION || v == TLS1_3_VERSION;

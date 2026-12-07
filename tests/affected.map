@@ -358,3 +358,5 @@ src/shell_ext.cpp       ^(eat_sparse_p0_467|shelllink|export_parity|builtin)\b
 tests/eat_sparse_p1_468.c ^eat_sparse_p1_468\b
 tests/eat_sparse_p2_469.c ^eat_sparse_p2_469\b
 tests/eat_sparse_p4_471.c ^eat_sparse_p4_471\b
+src/eat_grouped_sat.cpp ^(eat_sparse_grouped_472|security|schannel|p3_sec_442|p3_kernel_453|export_parity|builtin)\b
+tests/eat_sparse_grouped_472.c ^eat_sparse_grouped_472\b

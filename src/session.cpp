@@ -409,6 +409,9 @@ bool lsa_ret_free(void *p)
     free(p);
     return true;
 }
+} /* anonymous namespace */
+void *tt_lsa_ret_alloc(size_t n) { return lsa_ret_alloc(n); }
+namespace {
 bool align8_checked(size_t v, size_t *out)
 {
     size_t t = 0;

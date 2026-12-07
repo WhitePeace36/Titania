@@ -585,7 +585,7 @@ static bool sechost_advapi_name(const char *n)
         "SetServiceStatus", "SetServiceBits", "QueryServiceObjectSecurity", "SetServiceObjectSecurity",
         "NotifyBootConfigStatus", "EnumDependentServicesW", "NotifyServiceStatusChangeW",
         /* Audit */
-        "AuditQuerySystemPolicy",
+        "AuditQuerySystemPolicy", "AuditFree",
         /* Credential Manager */
         "CredWriteW", "CredWriteA", "CredReadW", "CredReadA", "CredDeleteW", "CredDeleteA",
         "CredEnumerateW", "CredEnumerateA", "CredFree", "CredGetSessionTypes",

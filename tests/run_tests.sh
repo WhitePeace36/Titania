@@ -1785,6 +1785,7 @@ run "realgame_gw2_cef_466 (GW2 CEF DuplicateHandle/hbroker/spawn dead-peer & exi
 run "eat_sparse_p1_468 (15 P1/P2 satellites 100% Wine .spec EAT parity: ktmw32, wer, faultrep, wimgapi, mstask, credui, httpapi, fwpuclnt, pdh, propsys, msisip, newdev, cryptdlg, cryptui, cryptnet)" "EAT_SPARSE_P1_468 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p1_468.exe
 run "eat_sparse_p2_469 (13 kernel/storage/UI satellites 100% Wine .spec EAT + IShellItem2::GetPropertyStore PS-2 + COM QI-2/QI-3)" "EAT_SPARSE_P2_469 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p2_469.exe
 run "eat_sparse_p4_471 (13 satellites 100% Wine .spec EAT closure: rpcrt4/iphlpapi/crypt32/msasn1/imm32/hlink/qwave/msdmo/comdlg32/spoolss/localspl/printui/winprint)" "EAT_SPARSE_P4_471 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p4_471.exe
+run "eat_sparse_grouped_472 (100% Wine .spec PE EAT parity across 6 grouped security/SFC satellites + 12 small isolated satellites)" "EAT_SPARSE_GROUPED_472 OK" env TITANIA_PRINT_CUPS=0 WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_grouped_472.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
