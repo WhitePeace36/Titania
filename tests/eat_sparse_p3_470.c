@@ -443,15 +443,28 @@ static void test_mscms(void)
     BOOL (WINAPI *pDelXform)(HANDLE) = (void *)GetProcAddress(m, "DeleteColorTransform");
     BOOL (WINAPI *pWcsTrans)(HANDLE, DWORD, DWORD, DWORD, DWORD, void *, DWORD, DWORD, DWORD, void *) = (void *)GetProcAddress(m, "WcsTranslateColors");
 
+    HANDLE (WINAPI *pCreateIcc)(HANDLE, DWORD) = (void *)GetProcAddress(m, "WcsCreateIccProfile");
+
     DWORD esz = 99;
     CHECK(!pEnumSz(0, (void *)(uintptr_t)0x1, &esz), "M2: WcsEnumColorProfilesSize(bad) should fail");
     CHECK(!pGetDefSz(0, (LPCWSTR)(uintptr_t)0x1, 1, 1, 0, &esz), "L2: WcsGetDefaultColorProfileSize(bad) should fail");
+    CHECK(pCreateIcc != NULL, "WcsCreateIccProfile missing");
+    if (pCreateIcc) {
+        SetLastError(0);
+        CHECK(pCreateIcc((HANDLE)(uintptr_t)0x12345, 0) == NULL && GetLastError() == ERROR_INVALID_HANDLE,
+              "C1-R2: WcsCreateIccProfile(invalid) should fail with ERROR_INVALID_HANDLE (err=%lu)", (unsigned long)GetLastError());
+    }
     if (pOpenProfW && pCloseProf && pCreateXform && pDelXform && pWcsTrans) {
         typedef struct { DWORD dwType; void *pProfileData; DWORD cbDataSize; } PROF_T;
         WCHAR srgb[] = L"sRGB Color Space Profile.icm";
         PROF_T pr = { 1 /* PROFILE_FILENAME */, srgb, sizeof(srgb) };
         HANDLE hp = pOpenProfW(&pr, 1 /* PROFILE_READ */, 1, 3 /* OPEN_EXISTING */);
+        CHECK(hp != NULL, "OpenColorProfileW(sRGB) failed");
         if (hp) {
+            if (pCreateIcc) {
+                HANDLE hicc = pCreateIcc(hp, 0);
+                CHECK(hicc != NULL && hicc != hp && pCloseProf(hicc), "C1-R2: WcsCreateIccProfile(valid) failed");
+            }
             HANDLE hs[2] = { hp, hp };
             DWORD intents[2] = { 0, 0 };
             HANDLE hx = pCreateXform(hs, 2, intents, 2, 0, 0);

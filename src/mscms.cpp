@@ -487,13 +487,19 @@ char *srgb_path(void)
     return strdup(p.c_str());
 }
 
-ProfileObj *get_profile(HANDLE h)
+ProfileObj *get_profile_locked(HANDLE h)
 {
     if (!h) return nullptr;
     auto *p = (ProfileObj *)h;
-    tt::ScopedLock lk(g_cms_lock);
     if (!g_live_profiles.count(p)) return nullptr;
     return p->magic == PROFILE_MAGIC ? p : nullptr;
+}
+
+ProfileObj *get_profile(HANDLE h)
+{
+    if (!h) return nullptr;
+    tt::ScopedLock lk(g_cms_lock);
+    return get_profile_locked(h);
 }
 
 TransformObj *get_transform(HANDLE h)
@@ -2171,7 +2177,7 @@ static WINAPI HANDLE tt_WcsCreateIccProfile(HANDLE wcs_profile, DWORD options)
     std::vector<BYTE> copied;
     {
         tt::ScopedLock lk(g_cms_lock);
-        ProfileObj *src = get_profile(wcs_profile);
+        ProfileObj *src = get_profile_locked(wcs_profile);
         if (!src) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
         copied = (src->data.size() >= 132 && memcmp(src->data.data() + 36, "acsp", 4) == 0)
                ? src->data : build_srgb_icc_profile();
