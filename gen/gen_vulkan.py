@@ -31,6 +31,13 @@ SPECIAL = {
     "vkReleaseSwapchainImagesKHR", "vkReleaseSwapchainImagesEXT",
     "vkSetSwapchainPresentTimingQueueSizeEXT", "vkGetSwapchainTimingPropertiesEXT",
     "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
+    # VK_KHR_external_{memory,semaphore,fence}_win32 handle-type and pNext translation
+    "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties2KHR",
+    "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+    "vkGetPhysicalDeviceExternalSemaphoreProperties", "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
+    "vkGetPhysicalDeviceExternalFenceProperties", "vkGetPhysicalDeviceExternalFencePropertiesKHR",
+    "vkCreateImage", "vkCreateBuffer", "vkAllocateMemory", "vkFreeMemory",
+    "vkCreateSemaphore", "vkDestroySemaphore", "vkCreateFence", "vkDestroyFence",
 }
 GLOBAL = {"vkCreateInstance", "vkEnumerateInstanceExtensionProperties",
           "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion", "vkGetInstanceProcAddr"}

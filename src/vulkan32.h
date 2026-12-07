@@ -79,6 +79,18 @@ static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h);
 static void *vk32_chain_in(vk32_arena *a, const void *w)
 {
     for (const vk32_base *n = (const vk32_base *)w; n; n = (const vk32_base *)n->pNext) {
+        if (n->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
+            n->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR ||
+            n->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR ||
+            n->sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_WIN32_HANDLE_INFO_KHR) {
+            /* All four Win32 external-handle pNext structs have five 32-bit fields (20 bytes)
+             * with identical layout on Windows i386 and Linux i386; preserve them for tt_vk_special_*. */
+            char *h = (char *)vk32_alloc(a, 20);
+            if (!h) return NULL;
+            memcpy(h, n, 20);
+            *(void **)(h + 4) = vk32_chain_in(a, n->pNext);
+            return h;
+        }
         int s = vk32_lookup(n->sType);
         if (s < 0) continue;   /* newer than our headers: the host could not use it either */
         char *h = (char *)vk32_alloc(a, vk32_structs[s].hsize);

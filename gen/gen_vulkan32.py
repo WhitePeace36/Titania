@@ -41,6 +41,13 @@ SPECIAL = {
     # the QPC time domain (vulkan.cpp)
     "vkGetPhysicalDeviceCalibrateableTimeDomainsKHR", "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
     "vkGetCalibratedTimestampsKHR", "vkGetCalibratedTimestampsEXT",
+    # VK_KHR_external_{memory,semaphore,fence}_win32 handle-type and pNext translation
+    "vkGetPhysicalDeviceImageFormatProperties2", "vkGetPhysicalDeviceImageFormatProperties2KHR",
+    "vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+    "vkGetPhysicalDeviceExternalSemaphoreProperties", "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
+    "vkGetPhysicalDeviceExternalFenceProperties", "vkGetPhysicalDeviceExternalFencePropertiesKHR",
+    "vkCreateImage", "vkCreateBuffer", "vkAllocateMemory", "vkFreeMemory",
+    "vkCreateSemaphore", "vkDestroySemaphore", "vkCreateFence", "vkDestroyFence",
 }
 # array members whose count does not follow the naming convention
 COUNT_EXCEPTIONS = {
