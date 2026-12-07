@@ -366,8 +366,18 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
     return ok ? place_new(tmp, path) : (unlink(tmp), false);
 }
 
-/* the file name of an image DLL ("user32.dll", "winspool.drv") and its builtin's name ("user32", "winspool.drv") */
-std::string image_file(const char *d) { return strchr(d, '.') ? std::string(d) : std::string(d) + ".dll"; }
+/* true when d already ends in a known Windows binary/data file extension (never mistake dotted WinRT DLL names
+ * like "windows.storage" or "twinapi.appcore" for having an extension) */
+bool has_file_ext(const char *d)
+{
+    const char *dot = strrchr(d, '.');
+    if (!dot || dot == d) return false;
+    static const char *const exts[] = { ".dll", ".exe", ".drv", ".ocx", ".cpl", ".acm", ".ax", ".sys", ".tlb" };
+    for (const char *ext : exts) if (!strcasecmp(dot, ext)) return true;
+    return false;
+}
+/* the file name of an image DLL ("user32.dll", "windows.storage.dll", "winspool.drv") and its builtin's name */
+std::string image_file(const char *d) { return has_file_ext(d) ? std::string(d) : std::string(d) + ".dll"; }
 
 /* whether b (the first n bytes of a file) is a builtin's image: a DOS header of "MZ" and e_lfanew 0x40 only, then
  * "PE" for x86-64 or x86, as tt_builtin_image_file writes it (a linker writes the DOS header's other fields and a stub
@@ -531,6 +541,13 @@ void tt_builtin_images_install(const char *prefix)
     for (const char *d : image_dlls) {
         snprintf(p, sizeof p, "%s/%s", sys, image_file(d).c_str());
         all &= tt_builtin_image_file(d, img) && write_image(p, img);
+        /* Remove stale extensionless dotted Titania images left by earlier prefixes before has_file_ext() */
+        if (strchr(d, '.') && !has_file_ext(d)) {
+            char stale[4200];
+            snprintf(stale, sizeof stale, "%s/%s", sys, d);
+            struct stat sst;
+            if (!lstat(stale, &sst) && S_ISREG(sst.st_mode) && file_is_image(stale)) unlink(stale);
+        }
     }
     char wbem[4200];
     snprintf(wbem, sizeof wbem, "%s/wbem", sys);
@@ -612,11 +629,11 @@ bool tt_builtin_image_at(const char *unix_path)
     base = base ? base + 1 : unix_path;
     for (const char *d : image_dlls) {   /* review 216 L3: image_file(d) without a string per name */
         size_t n = strlen(d);
-        if (!strncasecmp(base, d, n) && (strchr(d, '.') ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
+        if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
     }
     for (const char *d : wbem_image_dlls) {
         size_t n = strlen(d);
-        if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) return file_is_image(unix_path);
+        if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
     }
     return false;
 }

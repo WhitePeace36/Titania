@@ -75,7 +75,7 @@ struct object {
 std::vector<unsigned char> smbios_table();
 }
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-static void add_s(object &o, const char *n, const std::string &v) { o.props.push_back({ n, CIM_STRING, v, 0, false, 0.0, {}, 0, false, {}, {} }); }
+static void add_s(object &o, const char *n, const std::string &v, int cim = CIM_STRING) { o.props.push_back({ n, cim, v, 0, false, 0.0, {}, 0, false, {}, {} }); }
 static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {}, 0, false, {}, {} }); }
 static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {}, 0, false, {}, {} }); }
 static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false, 0.0, {}, 0, false, {}, {} }); }
@@ -250,12 +250,76 @@ static long long boot_time()   /* /proc/stat btime */
     if (f) fclose(f);
     return t;
 }
+static long long cached_boot_time()
+{
+    static const long long bt = boot_time();
+    return bt;
+}
 static std::string cim_time(long long unix_utc)   /* CIM datetime in UTC ("+000") */
 {
     if (unix_utc < 0) return "20200101000000.000000+000";
     time_t t = (time_t)unix_utc; struct tm tm; gmtime_r(&t, &tm);
     char b[40]; snprintf(b, sizeof b, "%04d%02d%02d%02d%02d%02d.000000+000", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
     return b;
+}
+static std::string cim_time_local(long long unix_sec, long long usec)   /* CIM DMTF datetime in local time ("YYYYMMDDHHMMSS.ffffff±OOO") */
+{
+    if (unix_sec < 0) { unix_sec = (long long)time(nullptr); usec = 0; }
+    if (usec < 0) usec = 0;
+    if (usec > 999999) usec = 999999;
+    time_t t = (time_t)unix_sec;
+    struct tm tm = {};
+    if (!localtime_r(&t, &tm)) return cim_time(unix_sec);
+    long off_min = tm.tm_gmtoff / 60;
+    char sign = off_min < 0 ? '-' : '+';
+    long abs_min = off_min < 0 ? -off_min : off_min;
+    if (abs_min > 999) abs_min = 999;
+    char b[40];
+    snprintf(b, sizeof b, "%04d%02d%02d%02d%02d%02d.%06lld%c%03ld",
+             tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+             usec, sign, abs_min);
+    return b;
+}
+static std::string proc_creation_date(DWORD pid, unsigned *threads_out = nullptr)
+{
+    static const long clk = sysconf(_SC_CLK_TCK);
+    long long bt = cached_boot_time();
+    char spath[64];
+    snprintf(spath, sizeof spath, "/proc/%u/stat", (unsigned)pid);
+    FILE *f = fopen(spath, "r");
+    if (f) {
+        char buf[1024];
+        size_t n = fread(buf, 1, sizeof buf - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+        const char *rp = strrchr(buf, ')');   /* skip comm safely even with spaces or ')' */
+        if (rp) {
+            const char *p = rp + 1;
+            unsigned long long ticks = 0;
+            bool have_ticks = false;
+            for (int field = 3; field <= 22; field++) {
+                while (*p == ' ' || *p == '\t') p++;
+                if (!*p) break;
+                if (field == 20 && threads_out) {
+                    char *end = nullptr;
+                    unsigned long nt = strtoul(p, &end, 10);
+                    if (end != p && nt > 0) *threads_out = (unsigned)nt;
+                } else if (field == 22) {
+                    char *end = nullptr;
+                    ticks = strtoull(p, &end, 10);
+                    if (end != p) have_ticks = true;
+                }
+                while (*p && *p != ' ' && *p != '\t' && *p != '\n') p++;
+            }
+            if (have_ticks && bt >= 0 && clk > 0) {
+                unsigned long long uclk = (unsigned long long)clk;
+                long long sec = bt + (long long)(ticks / uclk);
+                long long usec = (long long)(((ticks % uclk) * 1000000ull) / uclk);
+                return cim_time_local(sec, usec);
+            }
+        }
+    }
+    return cim_time_local((long long)time(nullptr), 0);
 }
 
 static void collect(const std::string &cls, std::vector<object> &out)
@@ -577,12 +641,18 @@ static void collect(const std::string &cls, std::vector<object> &out)
             ps.push_back({ (DWORD)getpid(), (DWORD)tt_parent_pid(), img ? img : "", "" });
             free(img);
         }
+        std::string comp = hostname_upper();
         for (const tt_procinfo &p : ps) {
             object o; o.cls = "Win32_Process";
             std::string name = p.image.substr(p.image.find_last_of("\\/") == std::string::npos ? 0 : p.image.find_last_of("\\/") + 1);
+            unsigned threads = 1;
+            std::string cdate = proc_creation_date(p.pid, &threads);
             add_i(o, "ProcessId", p.pid); add_i(o, "ParentProcessId", p.ppid); add_s(o, "Handle", std::to_string(p.pid));
-            add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
-            add_i(o, "SessionId", 1); add_i(o, "ThreadCount", 1);
+            add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "Description", name);
+            add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
+            add_s(o, "CreationDate", cdate, CIM_DATETIME);
+            add_s(o, "CreationClassName", "Win32_Process"); add_s(o, "CSName", comp);
+            add_i(o, "SessionId", 1); add_i(o, "ThreadCount", threads);
             out.push_back(o);
         }
     } else if (ieq(cls, "Win32_SystemDriver")) {

@@ -510,13 +510,58 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     io->Information = !exists ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
     return ST_SUCCESS;
 }
+static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT_ATTRIBUTES_ *oa,
+                                                            DWORD access, ULONG disp, NTSTATUS_ st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (tt_code_is_titania(caller)) return;
+    static uint32_t count;
+    constexpr uint32_t LIMIT = 2000;
+    uint32_t n = __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
+    if (n >= LIMIT) {
+        if (n == LIMIT) tt_log("NtCreateFile/NtOpenFile: trace limit (%u) reached, suppressing further lines\n", LIMIT);
+        return;
+    }
+    DWORD saved_err = tt_get_last_error();
+    std::string pstr = "(null)";
+    if (oa) {
+        NTSTATUS pst = 0;
+        tt_oa oac;
+        if (!tt_probe_oa(oa, oac, &pst)) {
+            pstr = "(bad-oa)";
+        } else if (!oac.has_name) {
+            pstr = oac.RootDirectory ? "(root-only)" : "(no-name)";
+        } else {
+            std::u16string wpath;
+            if (nt_to_win32_oa(oac, wpath) == ST_SUCCESS && !wpath.empty())
+                pstr = utf8(wpath);
+            else
+                pstr = utf8(oac.name);
+            if (pstr.size() > 260) { pstr.resize(257); pstr += "..."; }
+        }
+    }
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(caller, c, sizeof c);
+    if (is_open)
+        tt_log("NtOpenFile(path=%s, access=0x%x) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)st, c);
+    else
+        tt_log("NtCreateFile(path=%s, access=0x%x, disp=%u) -> 0x%x from %s\n", pstr.c_str(), (unsigned)access, (unsigned)disp, (unsigned)st, c);
+    tt_set_last_error(saved_err);
+}
 static WINAPI NTSTATUS_ tt_NtCreateFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen)
 {
-    return nt_create_file_impl(out, access, oa, io, alloc, attrs, share, disp, opts, ea, ealen, false);
+    NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, alloc, attrs, share, disp, opts, ea, ealen, false);
+    if (__builtin_expect(tt_trace_syscalls, 0))
+        trace_file_open(false, oa, access, disp, st, __builtin_return_address(0));
+    return st;
 }
 static WINAPI NTSTATUS_ tt_NtOpenFile(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG opts)
 {
-    return nt_create_file_impl(out, access, oa, io, NULL, 0, share, 1 /* FILE_OPEN */, opts, NULL, 0, true);
+    NTSTATUS_ st = nt_create_file_impl(out, access, oa, io, NULL, 0, share, 1 /* FILE_OPEN */, opts, NULL, 0, true);
+    if (__builtin_expect(tt_trace_syscalls, 0))
+        trace_file_open(true, oa, access, 1, st, __builtin_return_address(0));
+    return st;
 }
 static WINAPI NTSTATUS_ tt_NtClose(HANDLE h)
 {
