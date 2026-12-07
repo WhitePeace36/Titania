@@ -18,6 +18,7 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "p2_web_ifaces.h"
 #include "com_moniker.h"
 #include <map>
 #include <memory>
@@ -1597,7 +1598,13 @@ public:
     }
     const ParsedUri &parsed() const { return u_; }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IUri_, &IID_IUriPriv_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IUri_, &IID_IUriPriv_ });
+        if (hr == E_NOINTERFACE && out && tt_mem_writable(out, sizeof(void *)) && tt_mem_readable(&iid, sizeof(GUID)))
+            return tt_p2_web_uri_qi(this, static_cast<IUri_ *>(this), iid, out);
+        return hr;
+    }
 
     HRESULT WINAPI GetPropertyBSTR(DWORD uriProp, BSTR *pbstrProperty, DWORD dwFlags) override
     {
@@ -2263,7 +2270,10 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IInternetSecurityManager_, &IID_IInternetSecurityManagerEx_, &IID_IInternetSecurityManagerEx2_ });
+        HRESULT hr = qi(iid, out, { &IID_IInternetSecurityManager_, &IID_IInternetSecurityManagerEx_, &IID_IInternetSecurityManagerEx2_ });
+        if (hr == E_NOINTERFACE && out && tt_mem_writable(out, sizeof(void *)) && tt_mem_readable(&iid, sizeof(GUID)))
+            return tt_p2_web_secmgr_qi(this, nullptr, iid, out);
+        return hr;
     }
     HRESULT WINAPI SetSecuritySite(tt::IUnknown *pSite) override
     {
@@ -3014,7 +3024,13 @@ class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
     int aborted_ = 0;
 public:
     bool is_aborted() const { return __atomic_load_n(&aborted_, __ATOMIC_ACQUIRE) != 0; }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IBinding_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = qi(iid, out, { &IID_IBinding_ });
+        if (hr == E_NOINTERFACE && out && tt_mem_writable(out, sizeof(void *)) && tt_mem_readable(&iid, sizeof(GUID)))
+            return tt_p2_web_binding_qi(this, nullptr, 200, nullptr, nullptr, iid, out);
+        return hr;
+    }
     HRESULT WINAPI Abort() override { __atomic_store_n(&aborted_, 1, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI Suspend() override { return S_OK; }
     HRESULT WINAPI Resume() override { return S_OK; }
@@ -3108,6 +3124,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
         if (iid == IID_IUnknown || iid == IID_IPersist_ || iid == IID_IPersistStream_ ||
             iid == IID_IMoniker_ || iid == IID_IAsyncMoniker_) {
             AddRef();
@@ -3118,7 +3136,12 @@ public:
             *out = new UrlMonikerUriContainer(this);
             return S_OK;
         }
-        *out = nullptr;
+        {
+            std::u16string u = get_url_string();
+            HRESULT hr = tt_p2_web_moniker_proto_qi(this, u.empty() ? nullptr : (const WCHAR *)u.c_str(),
+                                                    200, nullptr, nullptr, iid, out);
+            if (hr == S_OK) return S_OK;
+        }
         return E_NOINTERFACE;
     }
 
@@ -5535,7 +5558,10 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IBindStatusCallback_ });
+        HRESULT hr = qi(iid, out, { &IID_IBindStatusCallback_ });
+        if (hr == E_NOINTERFACE && out && tt_mem_writable(out, sizeof(void *)) && tt_mem_readable(&iid, sizeof(GUID)))
+            return tt_p2_web_bsc_qi(this, bindf_, nullptr, iid, out);
+        return hr;
     }
     HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override
     {

@@ -23,6 +23,7 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "p2_web_ifaces.h"
 #include "com_moniker.h"
 
 #include <cstring>
@@ -2048,6 +2049,13 @@ public:
         if (riid == IID_IMarkupServices_m) {
             AddRef(); *ppv = static_cast<IMarkupServices_m *>(&markup_); return S_OK;
         }
+        {
+            pthread_mutex_lock(&mu_);
+            std::u16string u = url_;
+            pthread_mutex_unlock(&mu_);
+            HRESULT hr = tt_p2_web_secmgr_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()), riid, ppv);
+            if (hr == S_OK) return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3071,7 +3079,7 @@ public:
         if (riid == IID_IUriBuilder_m) {
             AddRef(); *ppv = static_cast<IUriBuilder_m *>(&builder_sub_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_p2_web_uri_qi(this, nullptr, riid, ppv);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3150,6 +3158,7 @@ class ProtocolObj final : public IInternetProtocolEx_m {
     size_t pos_ = 0;
     bool locked_ = false;
     bool aborted_ = false;
+    std::u16string last_url_;
     std::shared_ptr<IInternetProtocolSink_m> filter_sink_;
 
     struct InfoSub final : public IInternetProtocolInfo_m {
@@ -3461,6 +3470,14 @@ public:
         if (kind_ == ProtoKind::DeCompFilter && riid == IID_IInternetProtocolSink_m) {
             AddRef(); *ppv = static_cast<IInternetProtocolSink_m *>(&sink_); return S_OK;
         }
+        {
+            pthread_mutex_lock(&mu_);
+            std::u16string u = last_url_;
+            pthread_mutex_unlock(&mu_);
+            HRESULT hr = tt_p2_web_moniker_proto_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()),
+                                                    200, nullptr, nullptr, riid, ppv);
+            if (hr == S_OK) return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3478,6 +3495,9 @@ public:
         if (pOIProtSink && !probe_com_obj(pOIProtSink)) return E_INVALIDARG;
         std::u16string url;
         if (!read_wstr(szUrl, url)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        last_url_ = url;
+        pthread_mutex_unlock(&mu_);
 
         if (kind_ == ProtoKind::DeCompFilter) {
             auto next = make_com_ref(pOIProtSink, true);
@@ -4044,7 +4064,7 @@ public:
         if (riid == IID_IObjectWithSite_m) {
             AddRef(); *ppv = static_cast<IObjectWithSite_m *>(&site_sub_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_p2_web_bsc_qi(this, 0, nullptr, riid, ppv);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override

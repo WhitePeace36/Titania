@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "p2_web_ifaces.h"
 #include "fingerprint.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
@@ -279,12 +280,24 @@ static VarBox adopt_var(VARIANT v)
     return std::make_shared<VarHolder>(v);
 }
 
-static inline bool probe_com_ptr(const void *p)
+static inline bool probe_com_vtable(const void *p, size_t min_slots)
 {
     if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
     const void *vtbl = nullptr;
     memcpy(&vtbl, p, sizeof(void *));
-    return vtbl != nullptr && tt_mem_readable(vtbl, 3 * sizeof(void *));
+    if (!vtbl) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul(min_slots, sizeof(void *), &bytes) || !tt_mem_readable(vtbl, bytes)) return false;
+    const void *const *slots = static_cast<const void *const *>(vtbl);
+    for (size_t i = 0; i < min_slots; i++) {
+        if (!slots[i]) return false;
+    }
+    return true;
+}
+
+static inline bool probe_com_ptr(const void *p)
+{
+    return probe_com_vtable(p, 3);
 }
 
 static inline bool probe_qi_args(const GUID &iid, void **out, HRESULT *fail_hr)
@@ -6022,7 +6035,7 @@ public:
         if (iid == IID_ISAXAttributes_) {
             AddRef(); *out = static_cast<ISAXAttributes_ *>(&sax_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_p2_web_create_vbsax_attributes(this, iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -6150,6 +6163,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     ComBox<ISAXErrorHandler_> error_;
     ComBox<IUnknown> dtd_;
     ComBox<IUnknown> resolver_;
+    ComBox<IUnknown> vb_content_, vb_error_, vb_dtd_, vb_resolver_;
+    ComBox<IUnknown> sax_lexical_, vb_lexical_, sax_decl_, vb_decl_;
+    ComBox<IUnknown> sax_filter_parent_, vb_filter_parent_;
     std::u16string base_url_, secure_base_url_;
     bool feat_namespaces_ = true;
     bool feat_ns_prefixes_ = false;
@@ -6163,6 +6179,16 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ComBox<ISAXErrorHandler_> e; e.swap(error_);
         ComBox<IUnknown> d; d.swap(dtd_);
         ComBox<IUnknown> r; r.swap(resolver_);
+        ComBox<IUnknown> vc; vc.swap(vb_content_);
+        ComBox<IUnknown> ve; ve.swap(vb_error_);
+        ComBox<IUnknown> vd; vd.swap(vb_dtd_);
+        ComBox<IUnknown> vr; vr.swap(vb_resolver_);
+        ComBox<IUnknown> sl; sl.swap(sax_lexical_);
+        ComBox<IUnknown> vl; vl.swap(vb_lexical_);
+        ComBox<IUnknown> sd; sd.swap(sax_decl_);
+        ComBox<IUnknown> vdc; vdc.swap(vb_decl_);
+        ComBox<IUnknown> sfp; sfp.swap(sax_filter_parent_);
+        ComBox<IUnknown> vfp; vfp.swap(vb_filter_parent_);
         pthread_mutex_destroy(&mu_);
     }
 
@@ -6250,38 +6276,75 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         __atomic_store_n(&aborted_, 0, __ATOMIC_RELEASE);
         ComBox<ISAXContentHandler_> ch;
         ComBox<ISAXErrorHandler_> eh;
+        ComBox<IUnknown> dtd, vb_ch, vb_eh, vb_dtd, sax_lex, vb_lex, sax_decl, vb_decl;
+        std::u16string sys_id;
         bool use_ns = true, ns_pfx = false, prohibit_dtd = false;
         pthread_mutex_lock(&mu_);
         ch = content_;
         eh = error_;
+        dtd = dtd_;
+        vb_ch = vb_content_;
+        vb_eh = vb_error_;
+        vb_dtd = vb_dtd_;
+        sax_lex = sax_lexical_;
+        vb_lex = vb_lexical_;
+        sax_decl = sax_decl_;
+        vb_decl = vb_decl_;
+        sys_id = base_url_;
         use_ns = feat_namespaces_;
         ns_pfx = feat_ns_prefixes_;
         prohibit_dtd = feat_prohibit_dtd_;
         pthread_mutex_unlock(&mu_);
 
+        static const GUID kIID_ISAXLocator = { 0x9B7E472A, 0x0DE4, 0x4640, { 0xBF,0xF3,0x84,0xD3,0x8A,0x05,0x1C,0x31 } };
+        const WCHAR *sys_w = sys_id.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id.c_str());
         xmlDocPtr doc = xmlReadMemory(bytes.data(), (int)bytes.size(), "sax.xml", nullptr,
                                       XML_PARSE_NONET | XML_PARSE_COMPACT | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
         if (!doc) {
-            if (eh) {
-                static const WCHAR kMsg[] = { 'X','M','L',' ','p','a','r','s','e',' ','e','r','r','o','r',0 };
-                eh->ptr->fatalError(nullptr, kMsg, E_FAIL);
+            static const WCHAR kMsg[] = { 'X','M','L',' ','p','a','r','s','e',' ','e','r','r','o','r',0 };
+            if (eh && probe_com_vtable(eh->ptr, 6)) {
+                IUnknown *loc = nullptr;
+                tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
+                eh->ptr->fatalError(loc, kMsg, E_FAIL);
+                if (loc) loc->Release();
             }
+            if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kMsg, E_FAIL);
             return E_FAIL;
         }
         if (prohibit_dtd && (doc->intSubset || doc->extSubset)) {
             xmlFreeDoc(doc);
-            if (eh) {
-                static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
-                eh->ptr->fatalError(nullptr, kDtd, (HRESULT)0xC00CE50Bu);
+            static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
+            if (eh && probe_com_vtable(eh->ptr, 6)) {
+                IUnknown *loc = nullptr;
+                tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
+                eh->ptr->fatalError(loc, kDtd, (HRESULT)0xC00CE50Bu);
+                if (loc) loc->Release();
             }
+            if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kDtd, (HRESULT)0xC00CE50Bu);
             return (HRESULT)0xC00CE50Bu;
         }
 
         HRESULT hr = S_OK;
-        if (ch) {
+        if (ch && probe_com_vtable(ch->ptr, 14)) {
+            IUnknown *loc = nullptr;
+            if (tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc)) >= 0 && loc) {
+                ch->ptr->putDocumentLocator(loc);
+                loc->Release();
+            }
             hr = ch->ptr->startDocument();
             if (hr >= 0 && doc->children) hr = walk_node(doc->children, ch->ptr, use_ns, ns_pfx, 0);
             if (hr >= 0) hr = ch->ptr->endDocument();
+        }
+        if (hr >= 0 && (vb_ch || sax_lex || vb_lex || sax_decl || vb_decl || dtd || vb_dtd)) {
+            hr = tt_p2_web_sax_dispatch_vb(
+                vb_ch ? vb_ch->ptr : nullptr,
+                sax_lex ? sax_lex->ptr : nullptr,
+                vb_lex ? vb_lex->ptr : nullptr,
+                sax_decl ? sax_decl->ptr : nullptr,
+                vb_decl ? vb_decl->ptr : nullptr,
+                dtd ? dtd->ptr : nullptr,
+                vb_dtd ? vb_dtd->ptr : nullptr,
+                doc, sys_w, use_ns, ns_pfx, &aborted_);
         }
         xmlFreeDoc(doc);
         return hr;
@@ -6299,7 +6362,7 @@ public:
         if (iid == IID_IMXReaderControl_) {
             AddRef(); *out = static_cast<IMXReaderControl_ *>(&ctrl_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_p2_web_sax_reader_qi(this, iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -6335,12 +6398,95 @@ public:
         std::u16string p;
         if (!safe_read_wstr(pProp, &p, false)) return E_INVALIDARG;
         tt_VariantInit(pValue);
-        return E_INVALIDARG;
+        ComBox<IUnknown> got;
+        bool known = true;
+        pthread_mutex_lock(&mu_);
+        if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler"))
+            got = sax_lexical_ ? sax_lexical_ : vb_lexical_;
+        else if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler"))
+            got = sax_decl_ ? sax_decl_ : vb_decl_;
+        else if (p == u"__vb_content_handler") got = vb_content_;
+        else if (p == u"__vb_error_handler") got = vb_error_;
+        else if (p == u"__vb_dtd_handler") got = vb_dtd_;
+        else if (p == u"__vb_entity_resolver") got = vb_resolver_;
+        else if (p == u"__sax_filter_parent") got = sax_filter_parent_;
+        else if (p == u"__vb_filter_parent") got = vb_filter_parent_;
+        else
+            known = false;
+        pthread_mutex_unlock(&mu_);
+        if (!known) return E_INVALIDARG;
+        if (got) {
+            got->ptr->AddRef();
+            pValue->vt = VT_UNKNOWN;
+            pValue->punkVal = got->ptr;
+        }
+        return S_OK;
     }
-    HRESULT WINAPI putProperty(const WCHAR *pProp, VARIANT) override
+    HRESULT WINAPI putProperty(const WCHAR *pProp, VARIANT val) override
     {
         std::u16string p;
         if (!safe_read_wstr(pProp, &p, false)) return E_INVALIDARG;
+        VARIANT v;
+        if (unwrap_byref_readonly(&val, &v) < 0) return E_INVALIDARG;
+        IUnknown *raw = ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) ? v.punkVal : nullptr;
+        if (raw && !probe_com_ptr(raw)) return E_INVALIDARG;
+
+        static const GUID kIID_ISAXLex  = { 0x7F85D5F5, 0x47A8, 0x4497, { 0xBD,0xA5,0x84,0xBA,0x04,0x81,0x9E,0xA6 } };
+        static const GUID kIID_IVBLex   = { 0x032AAC35, 0x8C0E, 0x4D9D, { 0x97,0x9F,0xE3,0xB7,0x02,0x93,0x55,0x76 } };
+        static const GUID kIID_ISAXDecl = { 0x862629AC, 0x771A, 0x47B2, { 0x83,0x37,0x4E,0x68,0x43,0xC1,0xBE,0x90 } };
+        static const GUID kIID_IVBDecl  = { 0xE8917260, 0x7579, 0x4BE1, { 0xB5,0xDD,0x7A,0xFB,0xFA,0x6F,0x07,0x7B } };
+
+        if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler")) {
+            ComBox<IUnknown> ns, nv, os, ov;
+            if (raw) {
+                IUnknown *q = nullptr;
+                if (raw->QueryInterface(kIID_ISAXLex, (void **)&q) >= 0 && q) {
+                    if (probe_com_vtable(q, 10)) ns = adopt_com(q);
+                    else if (probe_com_ptr(q)) q->Release();
+                } else if (raw->QueryInterface(kIID_IVBLex, (void **)&q) >= 0 && q) {
+                    if (probe_com_vtable(q, 14)) nv = adopt_com(q);
+                    else if (probe_com_ptr(q)) q->Release();
+                }
+            }
+            pthread_mutex_lock(&mu_);
+            os.swap(sax_lexical_); sax_lexical_ = std::move(ns);
+            ov.swap(vb_lexical_); vb_lexical_ = std::move(nv);
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler")) {
+            ComBox<IUnknown> ns, nv, os, ov;
+            if (raw) {
+                IUnknown *q = nullptr;
+                if (raw->QueryInterface(kIID_ISAXDecl, (void **)&q) >= 0 && q) {
+                    if (probe_com_vtable(q, 7)) ns = adopt_com(q);
+                    else if (probe_com_ptr(q)) q->Release();
+                } else if (raw->QueryInterface(kIID_IVBDecl, (void **)&q) >= 0 && q) {
+                    if (probe_com_vtable(q, 11)) nv = adopt_com(q);
+                    else if (probe_com_ptr(q)) q->Release();
+                }
+            }
+            pthread_mutex_lock(&mu_);
+            os.swap(sax_decl_); sax_decl_ = std::move(ns);
+            ov.swap(vb_decl_); vb_decl_ = std::move(nv);
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        if (p == u"__vb_content_handler" || p == u"__vb_error_handler" ||
+            p == u"__vb_dtd_handler" || p == u"__vb_entity_resolver" ||
+            p == u"__sax_filter_parent" || p == u"__vb_filter_parent") {
+            ComBox<IUnknown> nb, old;
+            if (raw) { raw->AddRef(); nb = adopt_com(raw); }
+            pthread_mutex_lock(&mu_);
+            if (p == u"__vb_content_handler") { old.swap(vb_content_); vb_content_ = std::move(nb); }
+            else if (p == u"__vb_error_handler") { old.swap(vb_error_); vb_error_ = std::move(nb); }
+            else if (p == u"__vb_dtd_handler") { old.swap(vb_dtd_); vb_dtd_ = std::move(nb); }
+            else if (p == u"__vb_entity_resolver") { old.swap(vb_resolver_); vb_resolver_ = std::move(nb); }
+            else if (p == u"__sax_filter_parent") { old.swap(sax_filter_parent_); sax_filter_parent_ = std::move(nb); }
+            else { old.swap(vb_filter_parent_); vb_filter_parent_ = std::move(nb); }
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
         return S_OK;
     }
     HRESULT WINAPI getEntityResolver(IUnknown **pp) override
@@ -6355,7 +6501,7 @@ public:
     HRESULT WINAPI putEntityResolver(IUnknown *r) override
     {
         ComBox<IUnknown> nb, old;
-        if (r) { if (!probe_com_ptr(r)) return E_INVALIDARG; r->AddRef(); nb = adopt_com(r); }
+        if (r) { if (!probe_com_vtable(r, 4)) return E_INVALIDARG; r->AddRef(); nb = adopt_com(r); }
         pthread_mutex_lock(&mu_); old.swap(resolver_); resolver_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -6371,7 +6517,7 @@ public:
     HRESULT WINAPI putContentHandler(ISAXContentHandler_ *c) override
     {
         ComBox<ISAXContentHandler_> nb, old;
-        if (c) { if (!probe_com_ptr(c)) return E_INVALIDARG; c->AddRef(); nb = adopt_com(c); }
+        if (c) { if (!probe_com_vtable(c, 14)) return E_INVALIDARG; c->AddRef(); nb = adopt_com(c); }
         pthread_mutex_lock(&mu_); old.swap(content_); content_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -6387,7 +6533,7 @@ public:
     HRESULT WINAPI putDTDHandler(IUnknown *d) override
     {
         ComBox<IUnknown> nb, old;
-        if (d) { if (!probe_com_ptr(d)) return E_INVALIDARG; d->AddRef(); nb = adopt_com(d); }
+        if (d) { if (!probe_com_vtable(d, 5)) return E_INVALIDARG; d->AddRef(); nb = adopt_com(d); }
         pthread_mutex_lock(&mu_); old.swap(dtd_); dtd_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -6403,7 +6549,7 @@ public:
     HRESULT WINAPI putErrorHandler(ISAXErrorHandler_ *e) override
     {
         ComBox<ISAXErrorHandler_> nb, old;
-        if (e) { if (!probe_com_ptr(e)) return E_INVALIDARG; e->AddRef(); nb = adopt_com(e); }
+        if (e) { if (!probe_com_vtable(e, 6)) return E_INVALIDARG; e->AddRef(); nb = adopt_com(e); }
         pthread_mutex_lock(&mu_); old.swap(error_); error_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -6659,7 +6805,7 @@ public:
         if (iid == IID_ISAXContentHandler_) {
             AddRef(); *out = static_cast<ISAXContentHandler_ *>(&ch_); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_p2_web_mx_writer_qi(this, iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -6810,14 +6956,28 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
         HRESULT WINAPI getDeclaredPrefixes(IDispatch **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = new EmptyDispatchObj();
-            return S_OK;
+            std::vector<std::u16string> list;
+            pthread_mutex_lock(&p_->mu_);
+            const auto &top = p_->stack_.back();
+            list.reserve(top.size());
+            for (const auto &b : top) list.push_back(b.prefix);
+            pthread_mutex_unlock(&p_->mu_);
+            return tt_p2_web_create_ns_prefixes(list, pp);
         }
-        HRESULT WINAPI getPrefixes(BSTR, IDispatch **pp) override
+        HRESULT WINAPI getPrefixes(BSTR uri, IDispatch **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-            *pp = new EmptyDispatchObj();
-            return S_OK;
+            std::u16string u;
+            if (!safe_read_wstr(uri, &u, false) || u.empty()) return E_INVALIDARG;
+            std::vector<std::u16string> list;
+            pthread_mutex_lock(&p_->mu_);
+            for (size_t s = p_->stack_.size(); s > 0; s--) {
+                for (const auto &b : p_->stack_[s - 1]) {
+                    if (b.uri == u) list.push_back(b.prefix);
+                }
+            }
+            pthread_mutex_unlock(&p_->mu_);
+            return tt_p2_web_create_ns_prefixes(list, pp);
         }
         HRESULT WINAPI getURI(BSTR prefix, VARIANT *uri) override
         {
@@ -7184,7 +7344,7 @@ public:
         if (iid == IID_IUnknown || iid == IID_IXMLHTTPRequest2_ || iid == IID_IXMLHTTPRequest3_) {
             AddRef(); *out = static_cast<IXMLHTTPRequest3_ *>(this); return S_OK;
         }
-        return E_NOINTERFACE;
+        return tt_p2_web_xhr_callback_qi(this, iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -7213,10 +7373,21 @@ public:
     }
     HRESULT WINAPI Send(ISequentialStream_ *, ULONGLONG) override
     {
+        ComBox<IUnknown> cb;
+        ComBox<ISequentialStream_> cs;
+        bool ok = false;
         pthread_mutex_lock(&mu_);
-        bool ok = opened_;
+        ok = opened_;
+        cb = callback_;
+        cs = custom_stream_;
         pthread_mutex_unlock(&mu_);
-        return ok ? S_OK : E_UNEXPECTED_;
+        if (!ok) return E_UNEXPECTED_;
+        if (cb) {
+            static const WCHAR kOk[] = { 'O','K',0 };
+            tt_p2_web_xhr_notify_callback(cb->ptr, static_cast<IXMLHTTPRequest3_ *>(this),
+                                          200, kOk, cs ? cs->ptr : nullptr, S_OK);
+        }
+        return S_OK;
     }
     HRESULT WINAPI Abort() override
     {

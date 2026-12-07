@@ -1,0 +1,5553 @@
+/*
+ * p2_web_ifaces.cpp: Real Windows-parity COM interface implementations for P2-2 web/XML:
+ *   - URL Monikers (16 interfaces):
+ *       IBindHost, ISoftDistExt, IInternetHostSecurityManager, IBindStatusCallbackEx,
+ *       IWinInetInfo, IWinInetHttpInfo, IUriBuilderFactory, IAuthenticateEx,
+ *       IHttpNegotiate2, IWinInetHttpTimeouts, IWindowForBindingUI, IHttpSecurity,
+ *       IMonikerProp, IBindProtocol, IGetBindHandle, IBindCallbackRedirect
+ *   - MSXML SAX2 / VBSAX2 / Filters / Namespace / XHR2-3 (22 interfaces):
+ *       ISAXXMLReader, IVBSAXXMLReader, ISAXXMLFilter, IVBSAXXMLFilter, IMXXMLFilter,
+ *       IVBSAXAttributes, IVBSAXContentHandler, ISAXLexicalHandler, IVBSAXLexicalHandler,
+ *       ISAXDeclHandler, IVBSAXDeclHandler, ISAXDTDHandler, IVBSAXDTDHandler,
+ *       ISAXLocator, IVBSAXLocator, IVBSAXErrorHandler, ISAXEntityResolver,
+ *       IVBSAXEntityResolver, IMXNamespacePrefixes, IMXSchemaDeclHandler,
+ *       IXMLHTTPRequest2Callback, IXMLHTTPRequest3Callback
+ *   - MSXML SOM (14 interfaces) + ParseErrorCollection + IDSOControl:
+ *       ISchema, ISchemaItem, ISchemaItemCollection, ISchemaStringCollection,
+ *       ISchemaType, ISchemaComplexType, ISchemaElement, ISchemaAttribute,
+ *       ISchemaAttributeGroup, ISchemaParticle, ISchemaModelGroup, ISchemaAny,
+ *       ISchemaNotation, ISchemaIdentityConstraint,
+ *       IXMLDOMParseErrorCollection, IDSOControl
+ *   (IXMLDOMParseError2, IXMLDOMEntity, IXMLDOMNotation, IXTLRuntime are wired directly
+ *    into src/msxml.cpp alongside ParseError and NodeImpl.)
+ *
+ * All COM interfaces and classes live inside `namespace tt_p2_web_ifaces` (never anonymous
+ * namespace), have no virtual destructors, use 32-bit LONG/int32_t/DWORD matching Windows
+ * ABI on both x86_64 and i386, probe all guest pointers and guest COM vtables, and never
+ * invoke guest callbacks or AddRef/Release while holding any mutex.
+ */
+#include "p2_web_ifaces.h"
+#include "titania.h"
+#include "com.h"
+#include "com_moniker.h"
+#include "oleauto.h"
+#include <libxml/parser.h>
+#include <libxml/tree.h>
+#include <libxml/hash.h>
+#include <pthread.h>
+#include <ctype.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern HRESULT tt_msxml_read_stream(tt::IUnknown *u, std::string *out);
+
+namespace tt_p2_web_ifaces {
+
+using tt::IUnknown;
+
+/* ================================================================== Constants & Helpers */
+
+static constexpr HRESULT E_NOTIMPL_        = (HRESULT)0x80004001;
+static constexpr HRESULT E_NOINTERFACE_    = (HRESULT)0x80004002;
+static constexpr HRESULT E_POINTER_        = (HRESULT)0x80004003;
+static constexpr HRESULT E_FAIL_           = (HRESULT)0x80004005;
+static constexpr HRESULT E_OUTOFMEMORY_    = (HRESULT)0x8007000E;
+static constexpr HRESULT E_INVALIDARG_     = (HRESULT)0x80070057;
+static constexpr HRESULT E_INSUFF_BUF_     = (HRESULT)0x8007007A;
+static constexpr HRESULT E_NOT_FOUND_      = (HRESULT)0x80070490;
+static constexpr HRESULT DISP_E_UNKNOWN_   = (HRESULT)0x80020006;
+static constexpr HRESULT DISP_E_MEMBER_    = (HRESULT)0x80020003;
+
+static constexpr size_t kMaxWstrChars = 1u << 20;
+
+static const GUID IID_IUnknown_  = { 0x00000000, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID IID_IDispatch_ = { 0x00020400, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID IID_IEnumVARIANT_ = { 0x00020404, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID IID_IMoniker_  = { 0x0000000F, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+static const GUID IID_IBinding_  = { 0x79EAC9C0, 0xBAF9, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IUri_      = { 0xA39EE748, 0x6A27, 0x4817, { 0xA6,0xF2,0x13,0x91,0x4B,0xEF,0x58,0x90 } };
+static const GUID IID_IUriBuilder_ = { 0x4221B2E1, 0x8955, 0x46C0, { 0xBD,0x5B,0xDE,0x98,0x97,0x56,0x5D,0xE7 } };
+static const GUID IID_IXMLDOMDocument_ = { 0x2933BF81, 0x7B36, 0x11D2, { 0xB2,0x0E,0x00,0xC0,0x4F,0x98,0x3E,0x60 } };
+static const GUID CLSID_DOMDocument60_ = { 0x88D96A05, 0xF192, 0x11D4, { 0xA6,0x5F,0x00,0x40,0x96,0x32,0x51,0xE5 } };
+
+static bool probe_qi(const GUID &iid, void **out, HRESULT *err)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) { *err = E_POINTER_; return false; }
+    *out = nullptr;
+    if (!tt_mem_readable(&iid, sizeof(GUID))) { *err = E_POINTER_; return false; }
+    return true;
+}
+
+static bool probe_vtable(const void *obj, size_t min_slots)
+{
+    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, obj, sizeof(void *));
+    if (!vt) return false;
+    size_t vt_bytes = 0;
+    if (!tt::checked_mul(min_slots, sizeof(void *), &vt_bytes)) return false;
+    if (!tt_mem_readable(vt, vt_bytes)) return false;
+    const void *const *slots = static_cast<const void *const *>(vt);
+    for (size_t i = 0; i < min_slots; i++) {
+        if (!slots[i]) return false;
+    }
+    return true;
+}
+
+static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null = true)
+{
+    if (!p) {
+        if (!allow_null) return false;
+        out->clear();
+        return true;
+    }
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(p, kMaxWstrChars, &len)) return false;
+    out->assign(reinterpret_cast<const char16_t *>(p), len);
+    return true;
+}
+
+static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
+{
+    if (n < 0) return safe_read_wstr(p, out, true);
+    if (n == 0) { out->clear(); return true; }
+    if (!p || (size_t)n > kMaxWstrChars) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
+    out->assign(reinterpret_cast<const char16_t *>(p), (size_t)n);
+    return true;
+}
+
+static bool safe_read_bstr_ptr(BSTR *pb, std::u16string *out)
+{
+    if (!pb || !tt_mem_readable(pb, sizeof(BSTR))) return false;
+    BSTR b = nullptr;
+    memcpy(&b, pb, sizeof(BSTR));
+    return safe_read_wstr(b, out, true);
+}
+
+static std::u16string utf8_to_u16(const char *s, int len = -1)
+{
+    if (!s) return {};
+    WCHAR *w = tt_u2w(s, len);
+    if (!w) return {};
+    size_t n = tt_wcslen(w);
+    std::u16string out(reinterpret_cast<const char16_t *>(w), n);
+    free(w);
+    return out;
+}
+
+static std::string u16_to_utf8(const std::u16string &s)
+{
+    if (s.empty()) return {};
+    char *u = tt_w2u(reinterpret_cast<const WCHAR *>(s.data()), (int)s.size());
+    if (!u) return {};
+    std::string out(u);
+    free(u);
+    return out;
+}
+
+static BSTR alloc_bstr(const std::u16string &s)
+{
+    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(s.data()), (UINT)s.size());
+}
+
+static BSTR alloc_bstr_utf8(const std::string &s)
+{
+    return alloc_bstr(utf8_to_u16(s.c_str(), (int)s.size()));
+}
+
+static WCHAR *alloc_cotask_wstr(const std::u16string &s)
+{
+    auto alloc_fn = reinterpret_cast<void *(WINAPI *)(SIZE_T)>(tt_builtin_lookup("ole32", "CoTaskMemAlloc"));
+    if (!alloc_fn) return nullptr;
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &bytes)) return nullptr;
+    WCHAR *p = static_cast<WCHAR *>(alloc_fn(bytes));
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    return p;
+}
+
+static HRESULT out_bstr(BSTR *out, const std::u16string &s)
+{
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER_;
+    BSTR b = alloc_bstr(s);
+    if (!b) return E_OUTOFMEMORY_;
+    *out = b;
+    return S_OK;
+}
+
+static HRESULT out_bstr_utf8(BSTR *out, const std::string &s)
+{
+    return out_bstr(out, utf8_to_u16(s.c_str(), (int)s.size()));
+}
+
+static HRESULT out_bstr_optional(BSTR *out, const std::string &s, bool present)
+{
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER_;
+    if (!present) { *out = nullptr; return S_OK; }
+    BSTR b = alloc_bstr_utf8(s);
+    if (!b) return E_OUTOFMEMORY_;
+    *out = b;
+    return S_OK;
+}
+
+template <class T>
+struct ComHolder {
+    T *ptr;
+    explicit ComHolder(T *p) : ptr(p) {}
+    ~ComHolder() { if (ptr) ptr->Release(); }
+};
+
+template <class T>
+using SharedCom = std::shared_ptr<ComHolder<T>>;
+
+template <class T>
+static SharedCom<T> make_shared_com(T *p, bool addref = false)
+{
+    if (!p) return {};
+    if (addref) p->AddRef();
+    return std::make_shared<ComHolder<T>>(p);
+}
+
+template <class T>
+struct ComRef {
+    T *p = nullptr;
+    ComRef() = default;
+    explicit ComRef(T *ptr, bool addref = false) : p(ptr) { if (p && addref) p->AddRef(); }
+    ComRef(const ComRef &o) : p(o.p) { if (p) p->AddRef(); }
+    ComRef(ComRef &&o) noexcept : p(o.p) { o.p = nullptr; }
+    ComRef &operator=(const ComRef &o)
+    {
+        if (this != &o) {
+            T *old = p;
+            p = o.p;
+            if (p) p->AddRef();
+            if (old) old->Release();
+        }
+        return *this;
+    }
+    ComRef &operator=(ComRef &&o) noexcept
+    {
+        if (this != &o) {
+            T *old = p;
+            p = o.p;
+            o.p = nullptr;
+            if (old) old->Release();
+        }
+        return *this;
+    }
+    ~ComRef() { if (p) p->Release(); }
+    void reset(T *np = nullptr, bool addref = false)
+    {
+        T *old = p;
+        p = np;
+        if (p && addref) p->AddRef();
+        if (old) old->Release();
+    }
+    T *detach() { T *r = p; p = nullptr; return r; }
+    void swap(ComRef &o) noexcept { std::swap(p, o.p); }
+    explicit operator bool() const { return p != nullptr; }
+    T *operator->() const { return p; }
+    T *get() const { return p; }
+};
+
+static HRESULT std_get_tic(UINT *n)
+{
+    if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER_;
+    *n = 0;
+    return S_OK;
+}
+
+static HRESULT std_get_ti(ITypeInfo **ti)
+{
+    if (!ti || !tt_mem_writable(ti, sizeof(ITypeInfo *))) return E_POINTER_;
+    *ti = nullptr;
+    return E_NOTIMPL_;
+}
+
+/* Simple IEnumVARIANT for string / COM collections */
+struct IEnumVARIANT_ : IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) = 0;
+};
+
+class StringVariantEnum final : public IEnumVARIANT_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::u16string> items_;
+    size_t pos_ = 0;
+    ~StringVariantEnum() { pthread_mutex_destroy(&mu_); }
+public:
+    explicit StringVariantEnum(std::vector<std::u16string> items, size_t pos = 0)
+        : items_(std::move(items)), pos_(pos) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IEnumVARIANT_) {
+            AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
+    {
+        if (celt > 1 && !pCeltFetched) return E_INVALIDARG_;
+        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER_;
+        if (celt > 0) {
+            size_t bytes = 0;
+            if (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
+                return E_POINTER_;
+        }
+        std::vector<std::u16string> batch;
+        pthread_mutex_lock(&mu_);
+        while (batch.size() < celt && pos_ < items_.size()) batch.push_back(items_[pos_++]);
+        pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < batch.size(); i++) {
+            tt_VariantInit(&rgVar[i]);
+            BSTR b = alloc_bstr(batch[i]);
+            if (!b) {
+                for (size_t j = 0; j < i; j++) tt_VariantClear(&rgVar[j]);
+                if (pCeltFetched) *pCeltFetched = 0;
+                return E_OUTOFMEMORY_;
+            }
+            rgVar[i].vt = VT_BSTR;
+            rgVar[i].bstrVal = b;
+        }
+        if (pCeltFetched) *pCeltFetched = (ULONG)batch.size();
+        return batch.size() == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        pthread_mutex_lock(&mu_);
+        size_t rem = items_.size() - pos_;
+        size_t adv = std::min<size_t>(rem, celt);
+        pos_ += adv;
+        pthread_mutex_unlock(&mu_);
+        return adv == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER_;
+        pthread_mutex_lock(&mu_);
+        auto items = items_;
+        size_t pos = pos_;
+        pthread_mutex_unlock(&mu_);
+        *ppEnum = new StringVariantEnum(std::move(items), pos);
+        return S_OK;
+    }
+};
+
+class DispatchVariantEnum final : public IEnumVARIANT_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<ComRef<IDispatch>> items_;
+    size_t pos_ = 0;
+    ~DispatchVariantEnum()
+    {
+        std::vector<ComRef<IDispatch>> tmp;
+        tmp.swap(items_);
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    explicit DispatchVariantEnum(std::vector<ComRef<IDispatch>> items, size_t pos = 0)
+        : items_(std::move(items)), pos_(pos) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IEnumVARIANT_) {
+            AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
+    {
+        if (celt > 1 && !pCeltFetched) return E_INVALIDARG_;
+        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER_;
+        if (celt > 0) {
+            size_t bytes = 0;
+            if (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
+                return E_POINTER_;
+        }
+        std::vector<IDispatch *> raw;
+        pthread_mutex_lock(&mu_);
+        while (raw.size() < celt && pos_ < items_.size()) raw.push_back(items_[pos_++].get());
+        pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < raw.size(); i++) {
+            tt_VariantInit(&rgVar[i]);
+            rgVar[i].vt = VT_DISPATCH;
+            rgVar[i].pdispVal = raw[i];
+            if (raw[i]) raw[i]->AddRef();
+        }
+        if (pCeltFetched) *pCeltFetched = (ULONG)raw.size();
+        return raw.size() == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        pthread_mutex_lock(&mu_);
+        size_t rem = items_.size() - pos_;
+        size_t adv = std::min<size_t>(rem, celt);
+        pos_ += adv;
+        pthread_mutex_unlock(&mu_);
+        return adv == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER_;
+        std::vector<IDispatch *> raw;
+        size_t pos = 0;
+        pthread_mutex_lock(&mu_);
+        pos = pos_;
+        raw.reserve(items_.size());
+        for (auto &it : items_) raw.push_back(it.get());
+        pthread_mutex_unlock(&mu_);
+        std::vector<ComRef<IDispatch>> copy;
+        copy.reserve(raw.size());
+        for (auto *d : raw) copy.emplace_back(d, true);
+        *ppEnum = new DispatchVariantEnum(std::move(copy), pos);
+        return S_OK;
+    }
+};
+
+/* ================================================================== PART 1: URL MONIKERS (16 INTERFACES) */
+
+/* Official Windows IIDs & CLSIDs */
+static const GUID IID_IBindHost                    = { 0xFC4801A1, 0x2BA9, 0x11CF, { 0xA2,0x29,0x00,0xAA,0x00,0x3D,0x73,0x52 } };
+static const GUID IID_ISoftDistExt                 = { 0xB15B8DC1, 0xC7E1, 0x11D0, { 0x86,0x80,0x00,0xAA,0x00,0xBD,0xCB,0x71 } };
+static const GUID CLSID_SoftDistExt                = { 0xB15B8DC0, 0xC7E1, 0x11D0, { 0x86,0x80,0x00,0xAA,0x00,0xBD,0xCB,0x71 } };
+static const GUID IID_IInternetHostSecurityManager = { 0x3AF280B6, 0xCB3F, 0x11D0, { 0x89,0x1E,0x00,0xC0,0x4F,0xB6,0xBF,0xC4 } };
+static const GUID IID_IBindStatusCallback          = { 0x79EAC9C1, 0xBAF9, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IBindStatusCallbackEx        = { 0xAAA74EF9, 0x8EE7, 0x4659, { 0x88,0xD9,0xF8,0xC5,0x04,0xDA,0x73,0xCC } };
+static const GUID IID_IWinInetInfo                 = { 0x79EAC9D6, 0xBAFA, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IWinInetHttpInfo             = { 0x79EAC9D8, 0xBAFA, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IUriBuilderFactory           = { 0xE982CE48, 0x0B96, 0x440C, { 0xBC,0x37,0x0C,0x86,0x9B,0x27,0xA2,0x9E } };
+static const GUID IID_IAuthenticate                = { 0x79EAC9D0, 0xBAF9, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IAuthenticateEx              = { 0x2AD1EDAF, 0xD83D, 0x48B5, { 0x9A,0xDF,0x03,0xDB,0xE1,0x9F,0x53,0xBD } };
+static const GUID IID_IHttpNegotiate               = { 0x79EAC9D2, 0xBAF9, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IHttpNegotiate2              = { 0x4F9F9FCB, 0xE0F4, 0x48EB, { 0xB7,0xAB,0xFA,0x2E,0xA9,0x36,0x5C,0xB4 } };
+static const GUID IID_IWinInetHttpTimeouts         = { 0xF286FA56, 0xC1FD, 0x4270, { 0x8E,0x67,0xB3,0xEB,0x79,0x0A,0x81,0xE8 } };
+static const GUID IID_IWindowForBindingUI          = { 0x79EAC9D5, 0xBAFA, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IHttpSecurity                = { 0x79EAC9D7, 0xBAFA, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IMonikerProp                 = { 0xA5CA5F7F, 0x1847, 0x4D87, { 0x9C,0x5B,0x91,0x85,0x09,0xF7,0x51,0x1D } };
+static const GUID IID_IBindProtocol                = { 0x79EAC9CD, 0xBAF9, 0x11CE, { 0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B } };
+static const GUID IID_IGetBindHandle               = { 0xAF0FF408, 0x129D, 0x4B20, { 0x91,0xF0,0x02,0xBD,0x23,0xD8,0x83,0x52 } };
+static const GUID IID_IBindCallbackRedirect        = { 0x11C81BC2, 0x121E, 0x4ED5, { 0xB9,0xC4,0xB4,0x30,0xBD,0x54,0xF2,0xC0 } };
+
+struct SOFTDISTINFO_ABI {
+    ULONG  cbSize;
+    DWORD  dwFlags;
+    DWORD  dwAdState;
+    WCHAR *szTitle;
+    WCHAR *szAbstract;
+    WCHAR *szHREF;
+    DWORD  dwInstalledVersionMS;
+    DWORD  dwInstalledVersionLS;
+    DWORD  dwUpdateVersionMS;
+    DWORD  dwUpdateVersionLS;
+    DWORD  dwAdvertisedVersionMS;
+    DWORD  dwAdvertisedVersionLS;
+    DWORD  dwReserved;
+};
+static_assert(sizeof(SOFTDISTINFO_ABI) == (TT_64 ? 72 : 52));
+
+struct CODEBASEHOLD_ABI {
+    DWORD  cbSize;
+    WCHAR *szDistUnit;
+    WCHAR *szCodeBase;
+    DWORD  dwVersionMS;
+    DWORD  dwVersionLS;
+    DWORD  dwStyle;
+};
+static_assert(sizeof(CODEBASEHOLD_ABI) == (TT_64 ? 40 : 24));
+
+struct AUTHENTICATEINFO_ABI {
+    DWORD dwFlags;
+    DWORD dwReserved;
+};
+static_assert(sizeof(AUTHENTICATEINFO_ABI) == 8);
+
+struct IBindHost : IUnknown {
+    virtual HRESULT WINAPI CreateMoniker(WCHAR *szName, ttcom::IBindCtx *pBC, ttcom::IMoniker **ppmk, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI MonikerBindToStorage(ttcom::IMoniker *pMk, ttcom::IBindCtx *pBC, IUnknown *pBSC, const GUID &riid, void **ppvObj) = 0;
+    virtual HRESULT WINAPI MonikerBindToObject(ttcom::IMoniker *pMk, ttcom::IBindCtx *pBC, IUnknown *pBSC, const GUID &riid, void **ppvObj) = 0;
+};
+
+struct ISoftDistExt : IUnknown {
+    virtual HRESULT WINAPI ProcessSoftDist(const WCHAR *szCDFURL, IUnknown *pSoftDistElement, SOFTDISTINFO_ABI *lpsdi) = 0;
+    virtual HRESULT WINAPI GetFirstCodeBase(WCHAR **szCodeBase, DWORD *dwMaxSize) = 0;
+    virtual HRESULT WINAPI GetNextCodeBase(WCHAR **szCodeBase, DWORD *dwMaxSize) = 0;
+    virtual HRESULT WINAPI AsyncInstallDistributionUnit(ttcom::IBindCtx *pbc, void *lpReserved, DWORD flags, const CODEBASEHOLD_ABI *lpcbh) = 0;
+};
+
+struct IInternetHostSecurityManager : IUnknown {
+    virtual HRESULT WINAPI GetSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) = 0;
+    virtual HRESULT WINAPI ProcessUrlAction(DWORD dwAction, BYTE *pPolicy, DWORD cbPolicy, BYTE *pContext, DWORD cbContext, DWORD dwFlags, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI QueryCustomPolicy(const GUID &guidKey, BYTE **ppPolicy, DWORD *pcbPolicy, BYTE *pContext, DWORD cbContext, DWORD dwReserved) = 0;
+};
+
+struct IBindStatusCallback : IUnknown {
+    virtual HRESULT WINAPI OnStartBinding(DWORD dwReserved, IUnknown *pib) = 0;
+    virtual HRESULT WINAPI GetPriority(LONG *pnPriority) = 0;
+    virtual HRESULT WINAPI OnLowResource(DWORD reserved) = 0;
+    virtual HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) = 0;
+    virtual HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) = 0;
+    virtual HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, void *pbindinfo) = 0;
+    virtual HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, void *pformatetc, void *pstgmed) = 0;
+    virtual HRESULT WINAPI OnObjectAvailable(const GUID &riid, IUnknown *punk) = 0;
+};
+
+struct IBindStatusCallbackEx : IBindStatusCallback {
+    virtual HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, void *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) = 0;
+};
+
+struct IWinInetInfo : IUnknown {
+    virtual HRESULT WINAPI QueryOption(DWORD dwOption, void *pBuffer, DWORD *pcbBuf) = 0;
+};
+
+struct IWinInetHttpInfo : IWinInetInfo {
+    virtual HRESULT WINAPI QueryInfo(DWORD dwOption, void *pBuffer, DWORD *pcbBuf, DWORD *pdwFlags, DWORD *pdwReserved) = 0;
+};
+
+struct IUriBuilderFactory : IUnknown {
+    virtual HRESULT WINAPI CreateIUriBuilder(DWORD dwFlags, ULONG_PTR dwReserved, IUnknown **ppIUriBuilder) = 0;
+    virtual HRESULT WINAPI CreateInitializedIUriBuilder(DWORD dwFlags, ULONG_PTR dwReserved, IUnknown **ppIUriBuilder) = 0;
+};
+
+struct IAuthenticate : IUnknown {
+    virtual HRESULT WINAPI Authenticate(HWND *phwnd, WCHAR **pszUsername, WCHAR **pszPassword) = 0;
+};
+
+struct IAuthenticateEx : IAuthenticate {
+    virtual HRESULT WINAPI AuthenticateEx(HWND *phwnd, WCHAR **pszUsername, WCHAR **pszPassword, AUTHENTICATEINFO_ABI *pauthinfo) = 0;
+};
+
+struct IHttpNegotiate : IUnknown {
+    virtual HRESULT WINAPI BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders, DWORD dwReserved, WCHAR **pszAdditionalHeaders) = 0;
+    virtual HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) = 0;
+};
+
+struct IHttpNegotiate2 : IHttpNegotiate {
+    virtual HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) = 0;
+};
+
+struct IWinInetHttpTimeouts : IUnknown {
+    virtual HRESULT WINAPI GetRequestTimeouts(DWORD *connect_timeout, DWORD *send_timeout, DWORD *receive_timeout) = 0;
+};
+
+struct IWindowForBindingUI : IUnknown {
+    virtual HRESULT WINAPI GetWindow(const GUID &rguidReason, HWND *phwnd) = 0;
+};
+
+struct IHttpSecurity : IWindowForBindingUI {
+    virtual HRESULT WINAPI OnSecurityProblem(DWORD dwProblem) = 0;
+};
+
+struct IMonikerProp : IUnknown {
+    virtual HRESULT WINAPI PutProperty(int32_t mkp, const WCHAR *val) = 0;
+};
+
+struct IBinding_um : IUnknown {
+    virtual HRESULT WINAPI Abort() = 0;
+    virtual HRESULT WINAPI Suspend() = 0;
+    virtual HRESULT WINAPI Resume() = 0;
+    virtual HRESULT WINAPI SetPriority(LONG nPriority) = 0;
+    virtual HRESULT WINAPI GetPriority(LONG *pnPriority) = 0;
+    virtual HRESULT WINAPI GetBindResult(GUID *pclsidProtocol, DWORD *pdwResult, WCHAR **pszResult, DWORD *pdwReserved) = 0;
+};
+
+struct IBindProtocol : IUnknown {
+    virtual HRESULT WINAPI CreateBinding(const WCHAR *szUrl, ttcom::IBindCtx *pbc, IUnknown **ppb) = 0;
+};
+
+struct IGetBindHandle : IUnknown {
+    virtual HRESULT WINAPI GetBindHandle(int32_t enumRequestedHandle, HANDLE *pRetHandle) = 0;
+};
+
+struct IBindCallbackRedirect : IUnknown {
+    virtual HRESULT WINAPI Redirect(const WCHAR *lpcUrl, VARIANT_BOOL *vbCancel) = 0;
+};
+
+/* Helper: build a Windows URL security ID ("scheme:host" + 4-byte zone) */
+static std::vector<BYTE> build_security_id(const std::u16string &url_u16)
+{
+    std::string url = u16_to_utf8(url_u16);
+    std::string scheme = "about";
+    std::string host = "blank";
+    DWORD zone = 3; /* URLZONE_INTERNET */
+    size_t sep = url.find("://");
+    if (sep != std::string::npos) {
+        scheme = url.substr(0, sep);
+        for (char &c : scheme) c = (char)tolower((unsigned char)c);
+        size_t hstart = sep + 3;
+        size_t hend = url.find_first_of("/:?#", hstart);
+        host = (hend == std::string::npos) ? url.substr(hstart) : url.substr(hstart, hend - hstart);
+        for (char &c : host) c = (char)tolower((unsigned char)c);
+        if (scheme == "file") zone = 0; /* URLZONE_LOCAL_MACHINE */
+        else if (host == "localhost" || host == "127.0.0.1") zone = 1; /* URLZONE_INTRANET */
+    } else {
+        size_t col = url.find(':');
+        if (col != std::string::npos) {
+            scheme = url.substr(0, col);
+            host = url.substr(col + 1);
+            for (char &c : scheme) c = (char)tolower((unsigned char)c);
+        }
+    }
+    std::string id = scheme + ":" + host;
+    std::vector<BYTE> out(id.begin(), id.end());
+    BYTE zb[4];
+    memcpy(zb, &zone, 4);
+    out.insert(out.end(), zb, zb + 4);
+    return out;
+}
+
+static HRESULT write_security_id(const std::u16string &url, BYTE *pbSecurityId, DWORD *pcbSecurityId)
+{
+    if (!pcbSecurityId || !tt_mem_writable(pcbSecurityId, sizeof(DWORD))) return E_POINTER_;
+    std::vector<BYTE> sid = build_security_id(url);
+    DWORD need = (DWORD)sid.size();
+    DWORD cap = *pcbSecurityId;
+    *pcbSecurityId = need;
+    if (!pbSecurityId || cap < need) return E_INSUFF_BUF_;
+    if (!tt_mem_writable(pbSecurityId, need)) return E_POINTER_;
+    memcpy(pbSecurityId, sid.data(), need);
+    return S_OK;
+}
+
+/* --- 1. IUriBuilderFactory tear-off --- */
+class UriBuilderFactoryObj final : public IUriBuilderFactory {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    void *iuri_;
+    ~UriBuilderFactoryObj() = default;
+public:
+    UriBuilderFactoryObj(IUnknown *owner, void *iuri) : owner_(owner, true), iuri_(iuri) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUriBuilderFactory) { AddRef(); *out = static_cast<IUriBuilderFactory *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IUriBuilderFactory *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI CreateIUriBuilder(DWORD dwFlags, ULONG_PTR dwReserved, IUnknown **ppIUriBuilder) override
+    {
+        if (!ppIUriBuilder || !tt_mem_writable(ppIUriBuilder, sizeof(void *))) return E_POINTER_;
+        *ppIUriBuilder = nullptr;
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, IUnknown **)>(
+            tt_builtin_lookup("urlmon", "CreateIUriBuilder"));
+        if (!fn) return E_NOTIMPL_;
+        return fn(nullptr, dwFlags, dwReserved, ppIUriBuilder);
+    }
+    HRESULT WINAPI CreateInitializedIUriBuilder(DWORD dwFlags, ULONG_PTR dwReserved, IUnknown **ppIUriBuilder) override
+    {
+        if (!ppIUriBuilder || !tt_mem_writable(ppIUriBuilder, sizeof(void *))) return E_POINTER_;
+        *ppIUriBuilder = nullptr;
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(void *, DWORD, ULONG_PTR, IUnknown **)>(
+            tt_builtin_lookup("urlmon", "CreateIUriBuilder"));
+        if (!fn) return E_NOTIMPL_;
+        void *uri_ptr = iuri_;
+        ComRef<IUnknown> queried;
+        if (!uri_ptr && owner_) {
+            IUnknown *u = nullptr;
+            if (owner_->QueryInterface(IID_IUri_, (void **)&u) >= 0 && u) {
+                queried.reset(u, false);
+                uri_ptr = u;
+            }
+        }
+        return fn(uri_ptr, dwFlags, dwReserved, ppIUriBuilder);
+    }
+};
+
+/* --- 2. IInternetHostSecurityManager tear-off --- */
+class HostSecurityManagerObj final : public IInternetHostSecurityManager {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    std::u16string origin_;
+    ~HostSecurityManagerObj() = default;
+public:
+    HostSecurityManagerObj(IUnknown *owner, const WCHAR *origin_url) : owner_(owner, true)
+    {
+        if (origin_url) safe_read_wstr(origin_url, &origin_, true);
+        if (origin_.empty()) origin_ = u"about:blank";
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IInternetHostSecurityManager) {
+            AddRef(); *out = static_cast<IInternetHostSecurityManager *>(this); return S_OK;
+        }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IInternetHostSecurityManager *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI GetSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
+    {
+        (void)dwReserved;
+        return write_security_id(origin_, pbSecurityId, pcbSecurityId);
+    }
+    HRESULT WINAPI ProcessUrlAction(DWORD dwAction, BYTE *pPolicy, DWORD cbPolicy,
+                                    BYTE *pContext, DWORD cbContext, DWORD dwFlags, DWORD dwReserved) override
+    {
+        (void)dwAction; (void)dwFlags; (void)dwReserved;
+        if (cbContext > 0 && (!pContext || !tt_mem_readable(pContext, cbContext))) return E_POINTER_;
+        if (!pPolicy || cbPolicy < sizeof(DWORD)) return E_INVALIDARG_;
+        if (!tt_mem_writable(pPolicy, cbPolicy)) return E_POINTER_;
+        DWORD pol = 0; /* URLPOLICY_ALLOW */
+        memcpy(pPolicy, &pol, sizeof(DWORD));
+        return S_OK;
+    }
+    HRESULT WINAPI QueryCustomPolicy(const GUID &guidKey, BYTE **ppPolicy, DWORD *pcbPolicy,
+                                     BYTE *pContext, DWORD cbContext, DWORD dwReserved) override
+    {
+        (void)dwReserved;
+        if (!tt_mem_readable(&guidKey, sizeof(GUID))) return E_POINTER_;
+        if (cbContext > 0 && (!pContext || !tt_mem_readable(pContext, cbContext))) return E_POINTER_;
+        if (!ppPolicy || !tt_mem_writable(ppPolicy, sizeof(BYTE *))) return E_POINTER_;
+        if (!pcbPolicy || !tt_mem_writable(pcbPolicy, sizeof(DWORD))) return E_POINTER_;
+        *ppPolicy = nullptr;
+        *pcbPolicy = 0;
+        return E_NOT_FOUND_;
+    }
+};
+
+/* --- 3. IWinInetInfo + IWinInetHttpInfo --- */
+class WinInetHttpInfoObj final : public IWinInetHttpInfo {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    std::u16string url_;
+    DWORD status_code_;
+    std::u16string content_type_;
+    std::u16string raw_headers_;
+    ~WinInetHttpInfoObj() = default;
+
+    static HRESULT write_query_bytes(const void *src, DWORD len, void *buf, DWORD *pcbBuf)
+    {
+        if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER_;
+        DWORD cap = *pcbBuf;
+        *pcbBuf = len;
+        if (!buf || cap < len) return S_FALSE;
+        if (len > 0 && !tt_mem_writable(buf, len)) return E_POINTER_;
+        if (len > 0) memcpy(buf, src, len);
+        return S_OK;
+    }
+    static HRESULT write_query_str(const std::u16string &s, bool wide, void *buf, DWORD *pcbBuf)
+    {
+        if (wide) {
+            size_t total = 0;
+            if (!tt::checked_mul(s.size() + 1, sizeof(WCHAR), &total) || total > UINT32_MAX) return E_OUTOFMEMORY_;
+            DWORD bytes = (DWORD)total;
+            if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER_;
+            DWORD cap = *pcbBuf;
+            *pcbBuf = bytes;
+            if (!buf || cap < bytes) return S_FALSE;
+            if (!tt_mem_writable(buf, bytes)) return E_POINTER_;
+            if (!s.empty()) memcpy(buf, s.data(), s.size() * sizeof(WCHAR));
+            static_cast<WCHAR *>(buf)[s.size()] = 0;
+            return S_OK;
+        }
+        std::string a = u16_to_utf8(s);
+        if (a.size() + 1 > UINT32_MAX) return E_OUTOFMEMORY_;
+        DWORD bytes = (DWORD)(a.size() + 1);
+        return write_query_bytes(a.c_str(), bytes, buf, pcbBuf);
+    }
+
+public:
+    WinInetHttpInfoObj(IUnknown *owner, const WCHAR *url, DWORD status_code,
+                       const WCHAR *content_type, const WCHAR *raw_headers)
+        : owner_(owner, true), status_code_(status_code ? status_code : 200)
+    {
+        if (url) safe_read_wstr(url, &url_, true);
+        if (content_type) safe_read_wstr(content_type, &content_type_, true);
+        if (content_type_.empty()) content_type_ = u"application/octet-stream";
+        if (raw_headers) safe_read_wstr(raw_headers, &raw_headers_, true);
+        if (raw_headers_.empty()) {
+            raw_headers_ = u"HTTP/1.1 200 OK\r\nContent-Type: " + content_type_ + u"\r\n\r\n";
+        }
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IWinInetInfo || iid == IID_IWinInetHttpInfo) {
+            AddRef(); *out = static_cast<IWinInetHttpInfo *>(this); return S_OK;
+        }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IWinInetHttpInfo *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI QueryOption(DWORD dwOption, void *pBuffer, DWORD *pcbBuf) override
+    {
+        if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER_;
+        switch (dwOption) {
+        case 34: /* INTERNET_OPTION_URL */
+            return write_query_str(url_, false, pBuffer, pcbBuf);
+        case 9: /* INTERNET_OPTION_HANDLE_TYPE */
+        {
+            DWORD v = 13; /* INTERNET_HANDLE_TYPE_HTTP_REQUEST */
+            return write_query_bytes(&v, sizeof(v), pBuffer, pcbBuf);
+        }
+        case 23: /* INTERNET_OPTION_REQUEST_FLAGS */
+        {
+            DWORD v = 0;
+            return write_query_bytes(&v, sizeof(v), pBuffer, pcbBuf);
+        }
+        case 31: /* INTERNET_OPTION_SECURITY_FLAGS */
+        {
+            DWORD v = (!url_.compare(0, 8, u"https://")) ? 0x00000001u : 0u;
+            return write_query_bytes(&v, sizeof(v), pBuffer, pcbBuf);
+        }
+        case 33: /* INTERNET_OPTION_DATAFILE_NAME */
+            return write_query_str(u"", false, pBuffer, pcbBuf);
+        case 59: /* INTERNET_OPTION_HTTP_VERSION */
+        {
+            struct { DWORD major, minor; } ver = { 1, 1 };
+            return write_query_bytes(&ver, sizeof(ver), pBuffer, pcbBuf);
+        }
+        default:
+            return S_FALSE;
+        }
+    }
+
+    HRESULT WINAPI QueryInfo(DWORD dwOption, void *pBuffer, DWORD *pcbBuf,
+                             DWORD *pdwFlags, DWORD *pdwReserved) override
+    {
+        (void)pdwFlags; (void)pdwReserved;
+        if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER_;
+        bool as_number = (dwOption & 0x20000000u) != 0; /* HTTP_QUERY_FLAG_NUMBER */
+        DWORD base = dwOption & 0x0000FFFFu;
+        switch (base) {
+        case 19: /* HTTP_QUERY_STATUS_CODE */
+            if (as_number) return write_query_bytes(&status_code_, sizeof(status_code_), pBuffer, pcbBuf);
+            return write_query_str(utf8_to_u16(std::to_string(status_code_).c_str()), false, pBuffer, pcbBuf);
+        case 20: /* HTTP_QUERY_STATUS_TEXT */
+            return write_query_str(status_code_ == 200 ? u"OK" : u"Status", false, pBuffer, pcbBuf);
+        case 1:  /* HTTP_QUERY_CONTENT_TYPE */
+            return write_query_str(content_type_, false, pBuffer, pcbBuf);
+        case 5:  /* HTTP_QUERY_CONTENT_LENGTH */
+            if (as_number) { DWORD zero = 0; return write_query_bytes(&zero, sizeof(zero), pBuffer, pcbBuf); }
+            return write_query_str(u"0", false, pBuffer, pcbBuf);
+        case 21: /* HTTP_QUERY_RAW_HEADERS */
+        case 22: /* HTTP_QUERY_RAW_HEADERS_CRLF */
+            return write_query_str(raw_headers_, false, pBuffer, pcbBuf);
+        default:
+            return S_FALSE;
+        }
+    }
+};
+
+/* --- 4. IWinInetHttpTimeouts --- */
+class WinInetHttpTimeoutsObj final : public IWinInetHttpTimeouts {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~WinInetHttpTimeoutsObj() = default;
+public:
+    explicit WinInetHttpTimeoutsObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IWinInetHttpTimeouts) { AddRef(); *out = static_cast<IWinInetHttpTimeouts *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IWinInetHttpTimeouts *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI GetRequestTimeouts(DWORD *connect_timeout, DWORD *send_timeout, DWORD *receive_timeout) override
+    {
+        if (connect_timeout) {
+            if (!tt_mem_writable(connect_timeout, sizeof(DWORD))) return E_POINTER_;
+            *connect_timeout = 60000;
+        }
+        if (send_timeout) {
+            if (!tt_mem_writable(send_timeout, sizeof(DWORD))) return E_POINTER_;
+            *send_timeout = 30000;
+        }
+        if (receive_timeout) {
+            if (!tt_mem_writable(receive_timeout, sizeof(DWORD))) return E_POINTER_;
+            *receive_timeout = 30000;
+        }
+        return S_OK;
+    }
+};
+
+/* --- 5. IGetBindHandle --- */
+class GetBindHandleObj final : public IGetBindHandle {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~GetBindHandleObj() = default;
+public:
+    explicit GetBindHandleObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IGetBindHandle) { AddRef(); *out = static_cast<IGetBindHandle *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IGetBindHandle *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI GetBindHandle(int32_t enumRequestedHandle, HANDLE *pRetHandle) override
+    {
+        if (!pRetHandle || !tt_mem_writable(pRetHandle, sizeof(HANDLE))) return E_POINTER_;
+        *pRetHandle = nullptr;
+        if (enumRequestedHandle < 0 || enumRequestedHandle >= 2) return E_INVALIDARG_;
+        return S_FALSE;
+    }
+};
+
+/* --- 6. IMonikerProp --- */
+class MonikerPropObj final : public IMonikerProp {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::map<int32_t, std::u16string> props_;
+    ~MonikerPropObj() { pthread_mutex_destroy(&mu_); }
+public:
+    explicit MonikerPropObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IMonikerProp) { AddRef(); *out = static_cast<IMonikerProp *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IMonikerProp *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI PutProperty(int32_t mkp, const WCHAR *val) override
+    {
+        if (mkp < 0 || mkp > 4) return E_INVALIDARG_;
+        std::u16string v;
+        if (!safe_read_wstr(val, &v, true)) return E_INVALIDARG_;
+        pthread_mutex_lock(&mu_);
+        props_[mkp] = std::move(v);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+/* --- 7. Binding object created by IBindProtocol::CreateBinding --- */
+class ProtocolBindingObj final : public IBinding_um {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string url_;
+    LONG prio_ = 0;
+    bool aborted_ = false;
+    bool suspended_ = false;
+    ~ProtocolBindingObj() { pthread_mutex_destroy(&mu_); }
+public:
+    explicit ProtocolBindingObj(std::u16string url) : url_(std::move(url)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IBinding_) {
+            AddRef(); *out = static_cast<IBinding_um *>(this); return S_OK;
+        }
+        pthread_mutex_lock(&mu_);
+        std::u16string u = url_;
+        pthread_mutex_unlock(&mu_);
+        return tt_p2_web_binding_qi(this, reinterpret_cast<const WCHAR *>(u.c_str()), 200, nullptr, nullptr, iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI Abort() override { pthread_mutex_lock(&mu_); aborted_ = true; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Suspend() override { pthread_mutex_lock(&mu_); suspended_ = true; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Resume() override { pthread_mutex_lock(&mu_); suspended_ = false; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetPriority(LONG nPriority) override { pthread_mutex_lock(&mu_); prio_ = nPriority; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override
+    {
+        if (!pnPriority || !tt_mem_writable(pnPriority, sizeof(LONG))) return E_POINTER_;
+        pthread_mutex_lock(&mu_); *pnPriority = prio_; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetBindResult(GUID *pclsidProtocol, DWORD *pdwResult, WCHAR **pszResult, DWORD *pdwReserved) override
+    {
+        if (pclsidProtocol) {
+            if (!tt_mem_writable(pclsidProtocol, sizeof(GUID))) return E_POINTER_;
+            memset(pclsidProtocol, 0, sizeof(GUID));
+        }
+        if (pdwResult) {
+            if (!tt_mem_writable(pdwResult, sizeof(DWORD))) return E_POINTER_;
+            pthread_mutex_lock(&mu_);
+            *pdwResult = aborted_ ? (DWORD)0x80004004u : 0u;
+            pthread_mutex_unlock(&mu_);
+        }
+        if (pszResult) {
+            if (!tt_mem_writable(pszResult, sizeof(WCHAR *))) return E_POINTER_;
+            *pszResult = nullptr;
+        }
+        if (pdwReserved) {
+            if (!tt_mem_writable(pdwReserved, sizeof(DWORD))) return E_POINTER_;
+            *pdwReserved = 0;
+        }
+        return S_OK;
+    }
+};
+
+/* --- 8. IBindProtocol --- */
+class BindProtocolObj final : public IBindProtocol {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~BindProtocolObj() = default;
+public:
+    explicit BindProtocolObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IBindProtocol) { AddRef(); *out = static_cast<IBindProtocol *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindProtocol *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI CreateBinding(const WCHAR *szUrl, ttcom::IBindCtx *pbc, IUnknown **ppb) override
+    {
+        (void)pbc;
+        if (!ppb || !tt_mem_writable(ppb, sizeof(void *))) return E_POINTER_;
+        *ppb = nullptr;
+        std::u16string u;
+        if (!safe_read_wstr(szUrl, &u, false) || u.empty()) return E_INVALIDARG_;
+        *ppb = new ProtocolBindingObj(std::move(u));
+        return S_OK;
+    }
+};
+
+/* --- 9. IBindHost --- */
+class BindHostObj final : public IBindHost {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~BindHostObj() = default;
+public:
+    explicit BindHostObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IBindHost) { AddRef(); *out = static_cast<IBindHost *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindHost *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI CreateMoniker(WCHAR *szName, ttcom::IBindCtx *pBC, ttcom::IMoniker **ppmk, DWORD dwReserved) override
+    {
+        (void)pBC; (void)dwReserved;
+        if (!ppmk || !tt_mem_writable(ppmk, sizeof(void *))) return E_POINTER_;
+        *ppmk = nullptr;
+        std::u16string name;
+        if (!safe_read_wstr(szName, &name, false) || name.empty()) return E_INVALIDARG_;
+        auto fn = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IMoniker *, const WCHAR *, ttcom::IMoniker **)>(
+            tt_builtin_lookup("urlmon", "CreateURLMoniker"));
+        if (!fn) return E_NOTIMPL_;
+        return fn(nullptr, reinterpret_cast<const WCHAR *>(name.c_str()), ppmk);
+    }
+
+    HRESULT WINAPI MonikerBindToStorage(ttcom::IMoniker *pMk, ttcom::IBindCtx *pBC,
+                                        IUnknown *pBSC, const GUID &riid, void **ppvObj) override
+    {
+        if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_POINTER_;
+        *ppvObj = nullptr;
+        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER_;
+        if (!probe_vtable(pMk, 10)) return E_INVALIDARG_;
+        if (pBC && !probe_vtable(pBC, 13)) return E_INVALIDARG_;
+        if (pBSC && !probe_vtable(pBSC, 3)) return E_INVALIDARG_;
+
+        ComRef<ttcom::IBindCtx> bc;
+        if (pBC) {
+            bc.reset(pBC, true);
+            if (pBSC) {
+                auto reg = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IBindCtx *, IUnknown *, IUnknown **, DWORD)>(
+                    tt_builtin_lookup("urlmon", "RegisterBindStatusCallback"));
+                if (reg) reg(bc.get(), pBSC, nullptr, 0);
+            }
+        } else {
+            auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown *, IUnknown *, ttcom::IBindCtx **)>(
+                tt_builtin_lookup("urlmon", "CreateAsyncBindCtx"));
+            ttcom::IBindCtx *nbc = nullptr;
+            if (!create_bc || create_bc(0, pBSC, nullptr, &nbc) < 0 || !nbc) return E_FAIL_;
+            bc.reset(nbc, false);
+        }
+        return pMk->BindToStorage(bc.get(), nullptr, riid, ppvObj);
+    }
+
+    HRESULT WINAPI MonikerBindToObject(ttcom::IMoniker *pMk, ttcom::IBindCtx *pBC,
+                                       IUnknown *pBSC, const GUID &riid, void **ppvObj) override
+    {
+        if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_POINTER_;
+        *ppvObj = nullptr;
+        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER_;
+        if (!probe_vtable(pMk, 10)) return E_INVALIDARG_;
+        if (pBC && !probe_vtable(pBC, 13)) return E_INVALIDARG_;
+        if (pBSC && !probe_vtable(pBSC, 3)) return E_INVALIDARG_;
+
+        ComRef<ttcom::IBindCtx> bc;
+        if (pBC) {
+            bc.reset(pBC, true);
+            if (pBSC) {
+                auto reg = reinterpret_cast<HRESULT (WINAPI *)(ttcom::IBindCtx *, IUnknown *, IUnknown **, DWORD)>(
+                    tt_builtin_lookup("urlmon", "RegisterBindStatusCallback"));
+                if (reg) reg(bc.get(), pBSC, nullptr, 0);
+            }
+        } else {
+            auto create_bc = reinterpret_cast<HRESULT (WINAPI *)(DWORD, IUnknown *, IUnknown *, ttcom::IBindCtx **)>(
+                tt_builtin_lookup("urlmon", "CreateAsyncBindCtx"));
+            ttcom::IBindCtx *nbc = nullptr;
+            if (!create_bc || create_bc(0, pBSC, nullptr, &nbc) < 0 || !nbc) return E_FAIL_;
+            bc.reset(nbc, false);
+        }
+        return pMk->BindToObject(bc.get(), nullptr, riid, ppvObj);
+    }
+};
+
+/* --- 10. ISoftDistExt (registered COM class CLSID_SoftDistExt + tear-off) --- */
+class SoftDistExtObj final : public ISoftDistExt {
+    struct CodeBase { std::u16string url; DWORD max_size; };
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<CodeBase> codebases_;
+    size_t cb_idx_ = 0;
+    std::u16string cdf_url_;
+    ~SoftDistExtObj() { pthread_mutex_destroy(&mu_); }
+public:
+    explicit SoftDistExtObj(IUnknown *owner = nullptr) : owner_(owner, owner != nullptr) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISoftDistExt) { AddRef(); *out = static_cast<ISoftDistExt *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<ISoftDistExt *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI ProcessSoftDist(const WCHAR *szCDFURL, IUnknown *pSoftDistElement, SOFTDISTINFO_ABI *lpsdi) override
+    {
+        (void)pSoftDistElement;
+        std::u16string cdf;
+        if (!safe_read_wstr(szCDFURL, &cdf, true)) return E_INVALIDARG_;
+        if (lpsdi) {
+            if (!tt_mem_readable(lpsdi, sizeof(ULONG))) return E_POINTER_;
+            ULONG sz = 0;
+            memcpy(&sz, &lpsdi->cbSize, sizeof(ULONG));
+            if (sz < sizeof(SOFTDISTINFO_ABI) || !tt_mem_writable(lpsdi, sz)) return E_INVALIDARG_;
+            lpsdi->dwFlags = 0;
+            lpsdi->dwAdState = 0;
+            lpsdi->dwInstalledVersionMS = 0;
+            lpsdi->dwInstalledVersionLS = 0;
+            lpsdi->dwUpdateVersionMS = 0;
+            lpsdi->dwUpdateVersionLS = 0;
+            lpsdi->dwAdvertisedVersionMS = 0;
+            lpsdi->dwAdvertisedVersionLS = 0;
+        }
+        pthread_mutex_lock(&mu_);
+        cdf_url_ = cdf;
+        codebases_.clear();
+        if (!cdf.empty()) codebases_.push_back({ cdf, 0 });
+        cb_idx_ = 0;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetFirstCodeBase(WCHAR **szCodeBase, DWORD *dwMaxSize) override
+    {
+        if (!szCodeBase || !tt_mem_writable(szCodeBase, sizeof(WCHAR *))) return E_POINTER_;
+        if (!dwMaxSize || !tt_mem_writable(dwMaxSize, sizeof(DWORD))) return E_POINTER_;
+        *szCodeBase = nullptr;
+        *dwMaxSize = 0;
+        std::u16string url;
+        DWORD max_sz = 0;
+        pthread_mutex_lock(&mu_);
+        cb_idx_ = 0;
+        if (codebases_.empty()) { pthread_mutex_unlock(&mu_); return S_FALSE; }
+        url = codebases_[0].url;
+        max_sz = codebases_[0].max_size;
+        cb_idx_ = 1;
+        pthread_mutex_unlock(&mu_);
+        WCHAR *copy = alloc_cotask_wstr(url);
+        if (!copy) return E_OUTOFMEMORY_;
+        *szCodeBase = copy;
+        *dwMaxSize = max_sz;
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetNextCodeBase(WCHAR **szCodeBase, DWORD *dwMaxSize) override
+    {
+        if (!szCodeBase || !tt_mem_writable(szCodeBase, sizeof(WCHAR *))) return E_POINTER_;
+        if (!dwMaxSize || !tt_mem_writable(dwMaxSize, sizeof(DWORD))) return E_POINTER_;
+        *szCodeBase = nullptr;
+        *dwMaxSize = 0;
+        std::u16string url;
+        DWORD max_sz = 0;
+        pthread_mutex_lock(&mu_);
+        if (cb_idx_ >= codebases_.size()) { pthread_mutex_unlock(&mu_); return S_FALSE; }
+        url = codebases_[cb_idx_].url;
+        max_sz = codebases_[cb_idx_].max_size;
+        cb_idx_++;
+        pthread_mutex_unlock(&mu_);
+        WCHAR *copy = alloc_cotask_wstr(url);
+        if (!copy) return E_OUTOFMEMORY_;
+        *szCodeBase = copy;
+        *dwMaxSize = max_sz;
+        return S_OK;
+    }
+
+    HRESULT WINAPI AsyncInstallDistributionUnit(ttcom::IBindCtx *pbc, void *lpReserved,
+                                                DWORD flags, const CODEBASEHOLD_ABI *lpcbh) override
+    {
+        (void)pbc; (void)lpReserved; (void)flags;
+        if (!lpcbh || !tt_mem_readable(lpcbh, sizeof(CODEBASEHOLD_ABI))) return E_INVALIDARG_;
+        if (lpcbh->cbSize < sizeof(CODEBASEHOLD_ABI)) return E_INVALIDARG_;
+        std::u16string du, cb;
+        if (!safe_read_wstr(lpcbh->szDistUnit, &du, true) || !safe_read_wstr(lpcbh->szCodeBase, &cb, true))
+            return E_INVALIDARG_;
+        return S_OK;
+    }
+};
+
+/* --- 11. IBindStatusCallbackEx --- */
+class BindStatusCallbackExObj final : public IBindStatusCallbackEx {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    DWORD bindf_;
+    ~BindStatusCallbackExObj() = default;
+public:
+    BindStatusCallbackExObj(IUnknown *owner, DWORD bindf) : owner_(owner, true), bindf_(bindf) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IBindStatusCallback || iid == IID_IBindStatusCallbackEx) {
+            AddRef(); *out = static_cast<IBindStatusCallbackEx *>(this); return S_OK;
+        }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindStatusCallbackEx *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI OnStartBinding(DWORD, IUnknown *) override { return S_OK; }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override
+    {
+        if (!pnPriority || !tt_mem_writable(pnPriority, sizeof(LONG))) return E_POINTER_;
+        *pnPriority = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI OnLowResource(DWORD) override { return S_OK; }
+    HRESULT WINAPI OnProgress(ULONG, ULONG, ULONG, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI OnStopBinding(HRESULT, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, void *pbindinfo) override
+    {
+        if (grfBINDF) {
+            if (!tt_mem_writable(grfBINDF, sizeof(DWORD))) return E_POINTER_;
+            *grfBINDF = bindf_;
+        }
+        if (pbindinfo) {
+            if (!tt_mem_readable(pbindinfo, sizeof(ULONG))) return E_POINTER_;
+            ULONG sz = 0;
+            memcpy(&sz, pbindinfo, sizeof(ULONG));
+            if (sz >= sizeof(ULONG) && sz <= 1024) {
+                if (!tt_mem_writable(pbindinfo, sz)) return E_POINTER_;
+                memset(pbindinfo, 0, sz);
+                memcpy(pbindinfo, &sz, sizeof(ULONG));
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI OnDataAvailable(DWORD, DWORD, void *, void *) override { return S_OK; }
+    HRESULT WINAPI OnObjectAvailable(const GUID &, IUnknown *) override { return S_OK; }
+    HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, void *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) override
+    {
+        HRESULT hr = GetBindInfo(grfBINDF, pbindinfo);
+        if (hr < 0) return hr;
+        if (grfBINDF2) {
+            if (!tt_mem_writable(grfBINDF2, sizeof(DWORD))) return E_POINTER_;
+            *grfBINDF2 = 0;
+        }
+        if (pdwReserved) {
+            if (!tt_mem_writable(pdwReserved, sizeof(DWORD))) return E_POINTER_;
+            *pdwReserved = 0;
+        }
+        return S_OK;
+    }
+};
+
+/* --- 12. IAuthenticateEx (: IAuthenticate) --- */
+class AuthenticateExObj final : public IAuthenticateEx {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~AuthenticateExObj() = default;
+public:
+    explicit AuthenticateExObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IAuthenticate || iid == IID_IAuthenticateEx) {
+            AddRef(); *out = static_cast<IAuthenticateEx *>(this); return S_OK;
+        }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IAuthenticateEx *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI Authenticate(HWND *phwnd, WCHAR **pszUsername, WCHAR **pszPassword) override
+    {
+        if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER_;
+        if (!pszUsername || !tt_mem_writable(pszUsername, sizeof(WCHAR *))) return E_POINTER_;
+        if (!pszPassword || !tt_mem_writable(pszPassword, sizeof(WCHAR *))) return E_POINTER_;
+        *phwnd = nullptr;
+        *pszUsername = nullptr;
+        *pszPassword = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI AuthenticateEx(HWND *phwnd, WCHAR **pszUsername, WCHAR **pszPassword, AUTHENTICATEINFO_ABI *pauthinfo) override
+    {
+        if (pauthinfo && !tt_mem_readable(pauthinfo, sizeof(AUTHENTICATEINFO_ABI))) return E_POINTER_;
+        return Authenticate(phwnd, pszUsername, pszPassword);
+    }
+};
+
+/* --- 13. IHttpNegotiate2 (: IHttpNegotiate) --- */
+class HttpNegotiate2Obj final : public IHttpNegotiate2 {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    std::u16string url_;
+    ~HttpNegotiate2Obj() = default;
+public:
+    HttpNegotiate2Obj(IUnknown *owner, const WCHAR *url) : owner_(owner, true)
+    {
+        if (url) safe_read_wstr(url, &url_, true);
+        if (url_.empty()) url_ = u"about:blank";
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IHttpNegotiate || iid == IID_IHttpNegotiate2) {
+            AddRef(); *out = static_cast<IHttpNegotiate2 *>(this); return S_OK;
+        }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IHttpNegotiate2 *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders,
+                                        DWORD dwReserved, WCHAR **pszAdditionalHeaders) override
+    {
+        (void)dwReserved;
+        std::u16string u, h;
+        if (!safe_read_wstr(szURL, &u, true) || !safe_read_wstr(szHeaders, &h, true)) return E_INVALIDARG_;
+        if (pszAdditionalHeaders) {
+            if (!tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *))) return E_POINTER_;
+            *pszAdditionalHeaders = nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders,
+                              const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) override
+    {
+        (void)dwResponseCode;
+        std::u16string rh, qh;
+        if (!safe_read_wstr(szResponseHeaders, &rh, true) || !safe_read_wstr(szRequestHeaders, &qh, true))
+            return E_INVALIDARG_;
+        if (pszAdditionalRequestHeaders) {
+            if (!tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *))) return E_POINTER_;
+            *pszAdditionalRequestHeaders = nullptr;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
+    {
+        (void)dwReserved;
+        return write_security_id(url_, pbSecurityId, pcbSecurityId);
+    }
+};
+
+/* --- 14-15. IWindowForBindingUI + IHttpSecurity --- */
+class HttpSecurityObj final : public IHttpSecurity {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~HttpSecurityObj() = default;
+public:
+    explicit HttpSecurityObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IWindowForBindingUI || iid == IID_IHttpSecurity) {
+            AddRef(); *out = static_cast<IHttpSecurity *>(this); return S_OK;
+        }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IHttpSecurity *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI GetWindow(const GUID &rguidReason, HWND *phwnd) override
+    {
+        if (!tt_mem_readable(&rguidReason, sizeof(GUID))) return E_POINTER_;
+        if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER_;
+        *phwnd = nullptr;
+        return S_FALSE;
+    }
+    HRESULT WINAPI OnSecurityProblem(DWORD dwProblem) override
+    {
+        (void)dwProblem;
+        return S_FALSE;
+    }
+};
+
+/* --- 16. IBindCallbackRedirect --- */
+class BindCallbackRedirectObj final : public IBindCallbackRedirect {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~BindCallbackRedirectObj() = default;
+public:
+    explicit BindCallbackRedirectObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IBindCallbackRedirect) { AddRef(); *out = static_cast<IBindCallbackRedirect *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindCallbackRedirect *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI Redirect(const WCHAR *lpcUrl, VARIANT_BOOL *vbCancel) override
+    {
+        if (!vbCancel || !tt_mem_writable(vbCancel, sizeof(VARIANT_BOOL))) return E_POINTER_;
+        std::u16string u;
+        if (!safe_read_wstr(lpcUrl, &u, false) || u.empty()) return E_INVALIDARG_;
+        *vbCancel = VARIANT_FALSE;
+        return S_OK;
+    }
+};
+
+static HRESULT create_softdist_ext(const GUID &iid, void **out)
+{
+    auto *obj = new SoftDistExtObj(nullptr);
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+
+/* ================================================================== PART 2: MSXML SAX2 / VBSAX2 / FILTERS / XHR2-3 (22 INTERFACES) */
+
+static const GUID IID_ISAXAttributes          = { 0xF078ABE1, 0x45D2, 0x4832, { 0x91,0xEA,0x44,0x66,0xCE,0x2F,0x25,0xC9 } };
+static const GUID IID_IVBSAXAttributes        = { 0x10DC0586, 0x132B, 0x4CAC, { 0x8B,0xB3,0xDB,0x00,0xAC,0x8B,0x7E,0xE0 } };
+static const GUID IID_ISAXContentHandler      = { 0x1545CDFA, 0x9E4E, 0x4497, { 0xA8,0xA4,0x2B,0xF7,0xD0,0x11,0x2C,0x44 } };
+static const GUID IID_IVBSAXContentHandler    = { 0x2ED7290A, 0x4DD5, 0x4B46, { 0xBB,0x26,0x4E,0x41,0x55,0xE7,0x7F,0xAA } };
+static const GUID IID_ISAXLexicalHandler      = { 0x7F85D5F5, 0x47A8, 0x4497, { 0xBD,0xA5,0x84,0xBA,0x04,0x81,0x9E,0xA6 } };
+static const GUID IID_IVBSAXLexicalHandler    = { 0x032AAC35, 0x8C0E, 0x4D9D, { 0x97,0x9F,0xE3,0xB7,0x02,0x93,0x55,0x76 } };
+static const GUID IID_ISAXDeclHandler         = { 0x862629AC, 0x771A, 0x47B2, { 0x83,0x37,0x4E,0x68,0x43,0xC1,0xBE,0x90 } };
+static const GUID IID_IVBSAXDeclHandler       = { 0xE8917260, 0x7579, 0x4BE1, { 0xB5,0xDD,0x7A,0xFB,0xFA,0x6F,0x07,0x7B } };
+static const GUID IID_ISAXDTDHandler          = { 0xE15C1BAF, 0xAFB3, 0x4D60, { 0x8C,0x36,0x19,0xA8,0xC4,0x5D,0xEF,0xED } };
+static const GUID IID_IVBSAXDTDHandler        = { 0x24FB3297, 0x302D, 0x4620, { 0xBA,0x39,0x3A,0x73,0x2D,0x85,0x05,0x58 } };
+static const GUID IID_ISAXLocator             = { 0x9B7E472A, 0x0DE4, 0x4640, { 0xBF,0xF3,0x84,0xD3,0x8A,0x05,0x1C,0x31 } };
+static const GUID IID_IVBSAXLocator           = { 0x796E7AC5, 0x5AA2, 0x4EFF, { 0xAC,0xAD,0x3F,0xAA,0xF0,0x1A,0x32,0x88 } };
+static const GUID IID_ISAXErrorHandler        = { 0xA60511C4, 0xCCF5, 0x479E, { 0x98,0xA3,0xDC,0x8D,0xC5,0x45,0xB7,0xD0 } };
+static const GUID IID_IVBSAXErrorHandler      = { 0xD963D3FE, 0x173C, 0x4862, { 0x90,0x95,0xB9,0x2F,0x66,0x99,0x5F,0x52 } };
+static const GUID IID_ISAXEntityResolver      = { 0x99BCA7BD, 0xE8C4, 0x4D5F, { 0xA0,0xCF,0x6D,0x90,0x79,0x01,0xFF,0x07 } };
+static const GUID IID_IVBSAXEntityResolver    = { 0x0C05D096, 0xF45B, 0x4ACA, { 0xAD,0x1A,0xAA,0x0B,0xC2,0x55,0x18,0xDC } };
+static const GUID IID_ISAXXMLReader           = { 0xA4F96ED0, 0xF829, 0x476E, { 0x81,0xC0,0xCD,0xC7,0xBD,0x2A,0x08,0x02 } };
+static const GUID IID_IVBSAXXMLReader         = { 0x8C033CAA, 0x6CD6, 0x4F73, { 0xB7,0x28,0x45,0x31,0xAF,0x74,0x94,0x5F } };
+static const GUID IID_ISAXXMLFilter           = { 0x70409222, 0xCA09, 0x4475, { 0xAC,0xB8,0x40,0x31,0x2F,0xE8,0xD1,0x45 } };
+static const GUID IID_IVBSAXXMLFilter         = { 0x1299EB1B, 0x5B88, 0x433E, { 0x82,0xDE,0x82,0xCA,0x75,0xAD,0x4E,0x04 } };
+static const GUID IID_IMXXMLFilter            = { 0xC90352F7, 0x643C, 0x4FBC, { 0xBB,0x23,0xE9,0x96,0xEB,0x2D,0x51,0xFD } };
+static const GUID IID_IMXNamespacePrefixes    = { 0xC90352F4, 0x643C, 0x4FBC, { 0xBB,0x23,0xE9,0x96,0xEB,0x2D,0x51,0xFD } };
+static const GUID IID_IMXSchemaDeclHandler    = { 0xFA4BB38C, 0xFAF9, 0x4CCA, { 0x93,0x02,0xD1,0xDD,0x0F,0xE5,0x20,0xDB } };
+static const GUID IID_IMXWriter_ref           = { 0x4D7FF4BA, 0x1565, 0x4EA8, { 0x94,0xE1,0x6E,0x72,0x4A,0x46,0xF9,0x8D } };
+static const GUID IID_IXMLHTTPRequest2Callback = { 0xA44A9299, 0xE321, 0x40DE, { 0x88,0x66,0x34,0x1B,0x41,0x66,0x91,0x62 } };
+static const GUID IID_IXMLHTTPRequest3Callback = { 0xB9E57830, 0x8C6C, 0x4A6F, { 0x9C,0x13,0x47,0x77,0x2B,0xB0,0x47,0xBB } };
+
+struct ISAXLocator : IUnknown {
+    virtual HRESULT WINAPI getColumnNumber(int32_t *nColumn) = 0;
+    virtual HRESULT WINAPI getLineNumber(int32_t *nLine) = 0;
+    virtual HRESULT WINAPI getPublicId(const WCHAR **publicId) = 0;
+    virtual HRESULT WINAPI getSystemId(const WCHAR **systemId) = 0;
+};
+
+struct IVBSAXLocator : IDispatch {
+    virtual HRESULT WINAPI get_columnNumber(int32_t *column) = 0;
+    virtual HRESULT WINAPI get_lineNumber(int32_t *line) = 0;
+    virtual HRESULT WINAPI get_publicId(BSTR *publicId) = 0;
+    virtual HRESULT WINAPI get_systemId(BSTR *systemId) = 0;
+};
+
+struct ISAXAttributes : IUnknown {
+    virtual HRESULT WINAPI getLength(int32_t *length) = 0;
+    virtual HRESULT WINAPI getURI(int32_t nIndex, const WCHAR **pUrl, int32_t *pUriSize) = 0;
+    virtual HRESULT WINAPI getLocalName(int32_t nIndex, const WCHAR **pLocalName, int32_t *pLocalNameLength) = 0;
+    virtual HRESULT WINAPI getQName(int32_t nIndex, const WCHAR **pQName, int32_t *pQNameLength) = 0;
+    virtual HRESULT WINAPI getName(int32_t nIndex, const WCHAR **pUri, int32_t *pUriLength,
+                                   const WCHAR **pLocalName, int32_t *pLocalNameSize,
+                                   const WCHAR **pQName, int32_t *pQNameLength) = 0;
+    virtual HRESULT WINAPI getIndexFromName(const WCHAR *pUri, int32_t cUriLength,
+                                            const WCHAR *pLocalName, int32_t cLocalNameLength, int32_t *index) = 0;
+    virtual HRESULT WINAPI getIndexFromQName(const WCHAR *pQName, int32_t nQNameLength, int32_t *index) = 0;
+    virtual HRESULT WINAPI getType(int32_t nIndex, const WCHAR **pType, int32_t *pTypeLength) = 0;
+    virtual HRESULT WINAPI getTypeFromName(const WCHAR *pUri, int32_t nUri, const WCHAR *pLocalName, int32_t nLocalName,
+                                           const WCHAR **pType, int32_t *nType) = 0;
+    virtual HRESULT WINAPI getTypeFromQName(const WCHAR *pQName, int32_t nQName, const WCHAR **pType, int32_t *nType) = 0;
+    virtual HRESULT WINAPI getValue(int32_t nIndex, const WCHAR **pValue, int32_t *nValue) = 0;
+    virtual HRESULT WINAPI getValueFromName(const WCHAR *pUri, int32_t nUri, const WCHAR *pLocalName, int32_t nLocalName,
+                                            const WCHAR **pValue, int32_t *nValue) = 0;
+    virtual HRESULT WINAPI getValueFromQName(const WCHAR *pQName, int32_t nQName, const WCHAR **pValue, int32_t *nValue) = 0;
+};
+
+struct IVBSAXAttributes : IDispatch {
+    virtual HRESULT WINAPI get_length(int32_t *nLength) = 0;
+    virtual HRESULT WINAPI getURI(int32_t nIndex, BSTR *uri) = 0;
+    virtual HRESULT WINAPI getLocalName(int32_t nIndex, BSTR *localName) = 0;
+    virtual HRESULT WINAPI getQName(int32_t nIndex, BSTR *QName) = 0;
+    virtual HRESULT WINAPI getIndexFromName(BSTR uri, BSTR localName, int32_t *nIndex) = 0;
+    virtual HRESULT WINAPI getIndexFromQName(BSTR QName, int32_t *nIndex) = 0;
+    virtual HRESULT WINAPI getType(int32_t nIndex, BSTR *type) = 0;
+    virtual HRESULT WINAPI getTypeFromName(BSTR uri, BSTR localName, BSTR *type) = 0;
+    virtual HRESULT WINAPI getTypeFromQName(BSTR QName, BSTR *type) = 0;
+    virtual HRESULT WINAPI getValue(int32_t nIndex, BSTR *value) = 0;
+    virtual HRESULT WINAPI getValueFromName(BSTR uri, BSTR localName, BSTR *value) = 0;
+    virtual HRESULT WINAPI getValueFromQName(BSTR QName, BSTR *value) = 0;
+};
+
+struct ISAXContentHandler : IUnknown {
+    virtual HRESULT WINAPI putDocumentLocator(ISAXLocator *pLocator) = 0;
+    virtual HRESULT WINAPI startDocument() = 0;
+    virtual HRESULT WINAPI endDocument() = 0;
+    virtual HRESULT WINAPI startPrefixMapping(const WCHAR *pPrefix, int32_t nPrefix, const WCHAR *pUri, int32_t nUri) = 0;
+    virtual HRESULT WINAPI endPrefixMapping(const WCHAR *pPrefix, int32_t nPrefix) = 0;
+    virtual HRESULT WINAPI startElement(const WCHAR *pNamespaceUri, int32_t nNamespaceUri,
+                                        const WCHAR *pLocalName, int32_t nLocalName,
+                                        const WCHAR *pQName, int32_t nQName, ISAXAttributes *pAttr) = 0;
+    virtual HRESULT WINAPI endElement(const WCHAR *pNamespaceUri, int32_t nNamespaceUri,
+                                      const WCHAR *pLocalName, int32_t nLocalName,
+                                      const WCHAR *pQName, int32_t nQName) = 0;
+    virtual HRESULT WINAPI characters(const WCHAR *pChars, int32_t nChars) = 0;
+    virtual HRESULT WINAPI ignorableWhitespace(const WCHAR *pChars, int32_t nChars) = 0;
+    virtual HRESULT WINAPI processingInstruction(const WCHAR *pTarget, int32_t nTarget, const WCHAR *pData, int32_t nData) = 0;
+    virtual HRESULT WINAPI skippedEntity(const WCHAR *pName, int32_t nName) = 0;
+};
+
+struct IVBSAXContentHandler : IDispatch {
+    virtual HRESULT WINAPI putref_documentLocator(IVBSAXLocator *oLocator) = 0;
+    virtual HRESULT WINAPI startDocument() = 0;
+    virtual HRESULT WINAPI endDocument() = 0;
+    virtual HRESULT WINAPI startPrefixMapping(BSTR *prefix, BSTR *uri) = 0;
+    virtual HRESULT WINAPI endPrefixMapping(BSTR *prefix) = 0;
+    virtual HRESULT WINAPI startElement(BSTR *namespaceURI, BSTR *localName, BSTR *QName, IVBSAXAttributes *oAttributes) = 0;
+    virtual HRESULT WINAPI endElement(BSTR *namespaceURI, BSTR *localName, BSTR *strQName) = 0;
+    virtual HRESULT WINAPI characters(BSTR *chars) = 0;
+    virtual HRESULT WINAPI ignorableWhitespace(BSTR *chars) = 0;
+    virtual HRESULT WINAPI processingInstruction(BSTR *target, BSTR *data) = 0;
+    virtual HRESULT WINAPI skippedEntity(BSTR *name) = 0;
+};
+
+struct ISAXLexicalHandler : IUnknown {
+    virtual HRESULT WINAPI startDTD(const WCHAR *pName, int32_t nName, const WCHAR *pPublicId, int32_t nPublicId,
+                                    const WCHAR *pSystemId, int32_t nSystemId) = 0;
+    virtual HRESULT WINAPI endDTD() = 0;
+    virtual HRESULT WINAPI startEntity(const WCHAR *pName, int32_t nName) = 0;
+    virtual HRESULT WINAPI endEntity(const WCHAR *pName, int32_t nName) = 0;
+    virtual HRESULT WINAPI startCDATA() = 0;
+    virtual HRESULT WINAPI endCDATA() = 0;
+    virtual HRESULT WINAPI comment(const WCHAR *pChars, int32_t nChars) = 0;
+};
+
+struct IVBSAXLexicalHandler : IDispatch {
+    virtual HRESULT WINAPI startDTD(BSTR *name, BSTR *publicId, BSTR *systemId) = 0;
+    virtual HRESULT WINAPI endDTD() = 0;
+    virtual HRESULT WINAPI startEntity(BSTR *name) = 0;
+    virtual HRESULT WINAPI endEntity(BSTR *name) = 0;
+    virtual HRESULT WINAPI startCDATA() = 0;
+    virtual HRESULT WINAPI endCDATA() = 0;
+    virtual HRESULT WINAPI comment(BSTR *chars) = 0;
+};
+
+struct ISAXDeclHandler : IUnknown {
+    virtual HRESULT WINAPI elementDecl(const WCHAR *pName, int32_t nName, const WCHAR *pModel, int32_t nModel) = 0;
+    virtual HRESULT WINAPI attributeDecl(const WCHAR *pElementName, int32_t nElementName,
+                                         const WCHAR *pAttributeName, int32_t nAttributeName,
+                                         const WCHAR *pType, int32_t nType,
+                                         const WCHAR *pValueDefault, int32_t nValueDefault,
+                                         const WCHAR *pValue, int32_t nValue) = 0;
+    virtual HRESULT WINAPI internalEntityDecl(const WCHAR *pName, int32_t nName, const WCHAR *pValue, int32_t nValue) = 0;
+    virtual HRESULT WINAPI externalEntityDecl(const WCHAR *pName, int32_t nName,
+                                              const WCHAR *pPublicId, int32_t nPublicId,
+                                              const WCHAR *pSystemId, int32_t nSystemId) = 0;
+};
+
+struct IVBSAXDeclHandler : IDispatch {
+    virtual HRESULT WINAPI elementDecl(BSTR *name, BSTR *model) = 0;
+    virtual HRESULT WINAPI attributeDecl(BSTR *elementName, BSTR *attributeName, BSTR *type,
+                                         BSTR *valueDefault, BSTR *value) = 0;
+    virtual HRESULT WINAPI internalEntityDecl(BSTR *name, BSTR *value) = 0;
+    virtual HRESULT WINAPI externalEntityDecl(BSTR *name, BSTR *publicId, BSTR *systemId) = 0;
+};
+
+struct ISAXDTDHandler : IUnknown {
+    virtual HRESULT WINAPI notationDecl(const WCHAR *pName, int32_t nName,
+                                        const WCHAR *pPublicId, int32_t nPublicId,
+                                        const WCHAR *pSystemId, int32_t nSystemId) = 0;
+    virtual HRESULT WINAPI unparsedEntityDecl(const WCHAR *pName, int32_t nName,
+                                              const WCHAR *pPublicId, int32_t nPublicId,
+                                              const WCHAR *pSystemId, int32_t nSystemId,
+                                              const WCHAR *pNotationName, int32_t nNotationName) = 0;
+};
+
+struct IVBSAXDTDHandler : IDispatch {
+    virtual HRESULT WINAPI notationDecl(BSTR *name, BSTR *publicId, BSTR *systemId) = 0;
+    virtual HRESULT WINAPI unparsedEntityDecl(BSTR *name, BSTR *publicId, BSTR *systemId, BSTR *notationName) = 0;
+};
+
+struct ISAXErrorHandler : IUnknown {
+    virtual HRESULT WINAPI error(ISAXLocator *pLocator, const WCHAR *pErrorMessage, HRESULT hrErrorCode) = 0;
+    virtual HRESULT WINAPI fatalError(ISAXLocator *pLocator, const WCHAR *pErrorMessage, HRESULT hrErrorCode) = 0;
+    virtual HRESULT WINAPI ignorableWarning(ISAXLocator *pLocator, const WCHAR *pErrorMessage, HRESULT hrErrorCode) = 0;
+};
+
+struct IVBSAXErrorHandler : IDispatch {
+    virtual HRESULT WINAPI error(IVBSAXLocator *locator, BSTR *errorMessage, LONG errorCode) = 0;
+    virtual HRESULT WINAPI fatalError(IVBSAXLocator *locator, BSTR *errorMessage, LONG errorCode) = 0;
+    virtual HRESULT WINAPI ignorableWarning(IVBSAXLocator *locator, BSTR *errorMessage, LONG errorCode) = 0;
+};
+
+struct ISAXEntityResolver : IUnknown {
+    virtual HRESULT WINAPI resolveEntity(const WCHAR *pPublicId, const WCHAR *pSystemId, VARIANT *ret) = 0;
+};
+
+struct IVBSAXEntityResolver : IDispatch {
+    virtual HRESULT WINAPI resolveEntity(BSTR *publicId, BSTR *systemId, VARIANT *ret) = 0;
+};
+
+struct ISAXXMLReader : IUnknown {
+    virtual HRESULT WINAPI getFeature(const WCHAR *pFeature, VARIANT_BOOL *pValue) = 0;
+    virtual HRESULT WINAPI putFeature(const WCHAR *pFeature, VARIANT_BOOL vfValue) = 0;
+    virtual HRESULT WINAPI getProperty(const WCHAR *pProp, VARIANT *pValue) = 0;
+    virtual HRESULT WINAPI putProperty(const WCHAR *pProp, VARIANT value) = 0;
+    virtual HRESULT WINAPI getEntityResolver(ISAXEntityResolver **ppEntityResolver) = 0;
+    virtual HRESULT WINAPI putEntityResolver(ISAXEntityResolver *pEntityResolver) = 0;
+    virtual HRESULT WINAPI getContentHandler(ISAXContentHandler **pContentHandler) = 0;
+    virtual HRESULT WINAPI putContentHandler(ISAXContentHandler *contentHandler) = 0;
+    virtual HRESULT WINAPI getDTDHandler(ISAXDTDHandler **pDTDHandler) = 0;
+    virtual HRESULT WINAPI putDTDHandler(ISAXDTDHandler *pDTDHandler) = 0;
+    virtual HRESULT WINAPI getErrorHandler(ISAXErrorHandler **pErrorHandler) = 0;
+    virtual HRESULT WINAPI putErrorHandler(ISAXErrorHandler *errorHandler) = 0;
+    virtual HRESULT WINAPI getBaseURL(const WCHAR **pBaseUrl) = 0;
+    virtual HRESULT WINAPI putBaseURL(const WCHAR *pBaseUrl) = 0;
+    virtual HRESULT WINAPI getSecureBaseURL(const WCHAR **pSecureBaseUrl) = 0;
+    virtual HRESULT WINAPI putSecureBaseURL(const WCHAR *secureBaseUrl) = 0;
+    virtual HRESULT WINAPI parse(VARIANT varInput) = 0;
+    virtual HRESULT WINAPI parseURL(const WCHAR *url) = 0;
+};
+
+struct IVBSAXXMLReader : IDispatch {
+    virtual HRESULT WINAPI getFeature(BSTR pFeature, VARIANT_BOOL *pValue) = 0;
+    virtual HRESULT WINAPI putFeature(BSTR pFeature, VARIANT_BOOL vfValue) = 0;
+    virtual HRESULT WINAPI getProperty(BSTR pProp, VARIANT *pValue) = 0;
+    virtual HRESULT WINAPI putProperty(BSTR pProp, VARIANT value) = 0;
+    virtual HRESULT WINAPI get_entityResolver(IVBSAXEntityResolver **ppEntityResolver) = 0;
+    virtual HRESULT WINAPI putref_entityResolver(IVBSAXEntityResolver *pEntityResolver) = 0;
+    virtual HRESULT WINAPI get_contentHandler(IVBSAXContentHandler **pContentHandler) = 0;
+    virtual HRESULT WINAPI putref_contentHandler(IVBSAXContentHandler *contentHandler) = 0;
+    virtual HRESULT WINAPI get_dtdHandler(IVBSAXDTDHandler **pDTDHandler) = 0;
+    virtual HRESULT WINAPI putref_dtdHandler(IVBSAXDTDHandler *pDTDHandler) = 0;
+    virtual HRESULT WINAPI get_errorHandler(IVBSAXErrorHandler **pErrorHandler) = 0;
+    virtual HRESULT WINAPI putref_errorHandler(IVBSAXErrorHandler *errorHandler) = 0;
+    virtual HRESULT WINAPI get_baseURL(BSTR *pBaseUrl) = 0;
+    virtual HRESULT WINAPI put_baseURL(BSTR pBaseUrl) = 0;
+    virtual HRESULT WINAPI get_secureBaseURL(BSTR *pSecureBaseUrl) = 0;
+    virtual HRESULT WINAPI put_secureBaseURL(BSTR secureBaseUrl) = 0;
+    virtual HRESULT WINAPI parse(VARIANT varInput) = 0;
+    virtual HRESULT WINAPI parseURL(BSTR url) = 0;
+};
+
+struct ISAXXMLFilter : ISAXXMLReader {
+    virtual HRESULT WINAPI getParent(ISAXXMLReader **pReader) = 0;
+    virtual HRESULT WINAPI putParent(ISAXXMLReader *reader) = 0;
+};
+
+struct IVBSAXXMLFilter : IDispatch {
+    virtual HRESULT WINAPI get_parent(IVBSAXXMLReader **reader) = 0;
+    virtual HRESULT WINAPI putref_parent(IVBSAXXMLReader *reader) = 0;
+};
+
+struct IMXXMLFilter : IDispatch {
+    virtual HRESULT WINAPI getFeature(BSTR strName, VARIANT_BOOL *fValue) = 0;
+    virtual HRESULT WINAPI putFeature(BSTR strName, VARIANT_BOOL fValue) = 0;
+    virtual HRESULT WINAPI getProperty(BSTR strName, VARIANT *varValue) = 0;
+    virtual HRESULT WINAPI putProperty(BSTR strName, VARIANT varValue) = 0;
+    virtual HRESULT WINAPI get_entityResolver(IUnknown **oResolver) = 0;
+    virtual HRESULT WINAPI putref_entityResolver(IUnknown *oResolver) = 0;
+    virtual HRESULT WINAPI get_contentHandler(IUnknown **oHandler) = 0;
+    virtual HRESULT WINAPI putref_contentHandler(IUnknown *oHandler) = 0;
+    virtual HRESULT WINAPI get_dtdHandler(IUnknown **oHandler) = 0;
+    virtual HRESULT WINAPI putref_dtdHandler(IUnknown *oHandler) = 0;
+    virtual HRESULT WINAPI get_errorHandler(IUnknown **oHandler) = 0;
+    virtual HRESULT WINAPI putref_errorHandler(IUnknown *oHandler) = 0;
+};
+
+struct IMXNamespacePrefixes : IDispatch {
+    virtual HRESULT WINAPI get_item(LONG index, BSTR *prefix) = 0;
+    virtual HRESULT WINAPI get_length(LONG *length) = 0;
+    virtual HRESULT WINAPI get__newEnum(IUnknown **ppUnk) = 0;
+};
+
+struct IMXSchemaDeclHandler : IDispatch {
+    virtual HRESULT WINAPI schemaElementDecl(IUnknown *oSchemaElement) = 0;
+};
+
+struct IMXWriter_bridge : IDispatch {
+    virtual HRESULT WINAPI put_output(VARIANT varDestination) = 0;
+    virtual HRESULT WINAPI get_output(VARIANT *pvarDestination) = 0;
+    virtual HRESULT WINAPI put_encoding(BSTR strEncoding) = 0;
+    virtual HRESULT WINAPI get_encoding(BSTR *pstrEncoding) = 0;
+    virtual HRESULT WINAPI put_byteOrderMark(VARIANT_BOOL fWriteByteOrderMark) = 0;
+    virtual HRESULT WINAPI get_byteOrderMark(VARIANT_BOOL *pfWriteByteOrderMark) = 0;
+    virtual HRESULT WINAPI put_indent(VARIANT_BOOL fIndentMode) = 0;
+    virtual HRESULT WINAPI get_indent(VARIANT_BOOL *pfIndentMode) = 0;
+    virtual HRESULT WINAPI put_standalone(VARIANT_BOOL fValue) = 0;
+    virtual HRESULT WINAPI get_standalone(VARIANT_BOOL *pfValue) = 0;
+    virtual HRESULT WINAPI put_omitXMLDeclaration(VARIANT_BOOL fValue) = 0;
+    virtual HRESULT WINAPI get_omitXMLDeclaration(VARIANT_BOOL *pfValue) = 0;
+    virtual HRESULT WINAPI put_version(BSTR strVersion) = 0;
+    virtual HRESULT WINAPI get_version(BSTR *pstrVersion) = 0;
+    virtual HRESULT WINAPI put_disableOutputEscaping(VARIANT_BOOL fValue) = 0;
+    virtual HRESULT WINAPI get_disableOutputEscaping(VARIANT_BOOL *pfValue) = 0;
+    virtual HRESULT WINAPI flush() = 0;
+};
+
+struct XHR_CERT_ABI {
+    DWORD cbCert;
+    BYTE *pbCert;
+};
+static_assert(sizeof(XHR_CERT_ABI) == (TT_64 ? 16 : 8));
+
+struct IXMLHTTPRequest2Callback : IUnknown {
+    virtual HRESULT WINAPI OnRedirect(IUnknown *xhr, const WCHAR *url) = 0;
+    virtual HRESULT WINAPI OnHeadersAvailable(IUnknown *xhr, DWORD status, const WCHAR *msg) = 0;
+    virtual HRESULT WINAPI OnDataAvailable(IUnknown *xhr, IUnknown *stream) = 0;
+    virtual HRESULT WINAPI OnResponseReceived(IUnknown *xhr, IUnknown *stream) = 0;
+    virtual HRESULT WINAPI OnError(IUnknown *xhr, HRESULT error) = 0;
+};
+
+struct IXMLHTTPRequest3Callback : IXMLHTTPRequest2Callback {
+    virtual HRESULT WINAPI OnServerCertificateReceived(IUnknown *xhr, DWORD errors, DWORD count, const XHR_CERT_ABI *certificates) = 0;
+    virtual HRESULT WINAPI OnClientCertificateRequested(IUnknown *xhr, DWORD count, const WCHAR **list) = 0;
+};
+
+/* --- SAXLocatorObj (ISAXLocator + tear-off IVBSAXLocator) --- */
+class SAXLocatorObj final : public ISAXLocator {
+    class VbTearOff final : public IVBSAXLocator {
+        SAXLocatorObj *p_;
+    public:
+        explicit VbTearOff(SAXLocatorObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+        HRESULT WINAPI get_columnNumber(int32_t *col) override { return p_->getColumnNumber(col); }
+        HRESULT WINAPI get_lineNumber(int32_t *line) override { return p_->getLineNumber(line); }
+        HRESULT WINAPI get_publicId(BSTR *pubId) override
+        {
+            if (!pubId || !tt_mem_writable(pubId, sizeof(BSTR))) return E_POINTER_;
+            pthread_mutex_lock(&p_->mu_);
+            std::u16string s = p_->pub_id_;
+            pthread_mutex_unlock(&p_->mu_);
+            return out_bstr(pubId, s);
+        }
+        HRESULT WINAPI get_systemId(BSTR *sysId) override
+        {
+            if (!sysId || !tt_mem_writable(sysId, sizeof(BSTR))) return E_POINTER_;
+            pthread_mutex_lock(&p_->mu_);
+            std::u16string s = p_->sys_id_;
+            pthread_mutex_unlock(&p_->mu_);
+            return out_bstr(sysId, s);
+        }
+    };
+
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    int32_t line_ = 1;
+    int32_t col_ = 1;
+    std::u16string pub_id_;
+    std::u16string sys_id_;
+    VbTearOff vb_{ this };
+
+    ~SAXLocatorObj() { pthread_mutex_destroy(&mu_); }
+public:
+    SAXLocatorObj(IUnknown *owner, int32_t line, int32_t col, const WCHAR *pub_id, const WCHAR *sys_id)
+        : owner_(owner, owner != nullptr), line_(line), col_(col)
+    {
+        if (pub_id) safe_read_wstr(pub_id, &pub_id_, true);
+        if (sys_id) safe_read_wstr(sys_id, &sys_id_, true);
+    }
+
+    void set_pos(int32_t line, int32_t col)
+    {
+        pthread_mutex_lock(&mu_);
+        line_ = line;
+        col_ = col;
+        pthread_mutex_unlock(&mu_);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISAXLocator) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
+        if (iid == IID_IVBSAXLocator) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
+        if (iid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI getColumnNumber(int32_t *nColumn) override
+    {
+        if (!nColumn || !tt_mem_writable(nColumn, sizeof(int32_t))) return E_POINTER_;
+        pthread_mutex_lock(&mu_); *nColumn = col_; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI getLineNumber(int32_t *nLine) override
+    {
+        if (!nLine || !tt_mem_writable(nLine, sizeof(int32_t))) return E_POINTER_;
+        pthread_mutex_lock(&mu_); *nLine = line_; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI getPublicId(const WCHAR **publicId) override
+    {
+        if (!publicId || !tt_mem_writable(publicId, sizeof(void *))) return E_POINTER_;
+        pthread_mutex_lock(&mu_);
+        *publicId = pub_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pub_id_.c_str());
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI getSystemId(const WCHAR **systemId) override
+    {
+        if (!systemId || !tt_mem_writable(systemId, sizeof(void *))) return E_POINTER_;
+        pthread_mutex_lock(&mu_);
+        *systemId = sys_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id_.c_str());
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+/* --- SAXEntityResolverObj (ISAXEntityResolver + IVBSAXEntityResolver) --- */
+class SAXEntityResolverObj final : public ISAXEntityResolver {
+    class VbTearOff final : public IVBSAXEntityResolver {
+        SAXEntityResolverObj *p_;
+    public:
+        explicit VbTearOff(SAXEntityResolverObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+        HRESULT WINAPI resolveEntity(BSTR *publicId, BSTR *systemId, VARIANT *ret) override
+        {
+            if (!ret || !tt_mem_writable(ret, sizeof(VARIANT))) return E_POINTER_;
+            std::u16string pub, sys;
+            if (publicId && !safe_read_bstr_ptr(publicId, &pub)) return E_INVALIDARG_;
+            if (systemId && !safe_read_bstr_ptr(systemId, &sys)) return E_INVALIDARG_;
+            return p_->resolveEntity(reinterpret_cast<const WCHAR *>(pub.c_str()),
+                                     reinterpret_cast<const WCHAR *>(sys.c_str()), ret);
+        }
+    };
+
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    VbTearOff vb_{ this };
+    ~SAXEntityResolverObj() = default;
+public:
+    explicit SAXEntityResolverObj(IUnknown *owner = nullptr) : owner_(owner, owner != nullptr) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISAXEntityResolver) { AddRef(); *out = static_cast<ISAXEntityResolver *>(this); return S_OK; }
+        if (iid == IID_IVBSAXEntityResolver) { AddRef(); *out = static_cast<IVBSAXEntityResolver *>(&vb_); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<ISAXEntityResolver *>(this); return S_OK; }
+        if (iid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXEntityResolver *>(&vb_); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI resolveEntity(const WCHAR *pPublicId, const WCHAR *pSystemId, VARIANT *ret) override
+    {
+        if (!ret || !tt_mem_writable(ret, sizeof(VARIANT))) return E_POINTER_;
+        std::u16string pub, sys;
+        if (!safe_read_wstr(pPublicId, &pub, true) || !safe_read_wstr(pSystemId, &sys, true)) return E_INVALIDARG_;
+        tt_VariantInit(ret);
+        return S_OK;
+    }
+};
+
+/* --- VBSAXAttributesWrapper (IVBSAXAttributes delegating to an ISAXAttributes owner) --- */
+class VBSAXAttributesWrapper final : public IVBSAXAttributes {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ComRef<ISAXAttributes> sax_;
+    ~VBSAXAttributesWrapper() = default;
+
+    static HRESULT bstr_from_sax_slice(const WCHAR *ptr, int32_t len, BSTR *out)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_POINTER_;
+        std::u16string s;
+        if (!safe_read_wstr_len(ptr, len, &s)) return E_FAIL_;
+        return out_bstr(out, s);
+    }
+
+public:
+    VBSAXAttributesWrapper(IUnknown *owner, ISAXAttributes *sax)
+        : owner_(owner, true), sax_(sax, true) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IVBSAXAttributes) { AddRef(); *out = static_cast<IVBSAXAttributes *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXAttributes *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_length(int32_t *nLength) override { return sax_->getLength(nLength); }
+    HRESULT WINAPI getURI(int32_t nIndex, BSTR *uri) override
+    {
+        if (!uri || !tt_mem_writable(uri, sizeof(BSTR))) return E_POINTER_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getURI(nIndex, &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, uri);
+    }
+    HRESULT WINAPI getLocalName(int32_t nIndex, BSTR *localName) override
+    {
+        if (!localName || !tt_mem_writable(localName, sizeof(BSTR))) return E_POINTER_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getLocalName(nIndex, &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, localName);
+    }
+    HRESULT WINAPI getQName(int32_t nIndex, BSTR *QName) override
+    {
+        if (!QName || !tt_mem_writable(QName, sizeof(BSTR))) return E_POINTER_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getQName(nIndex, &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, QName);
+    }
+    HRESULT WINAPI getIndexFromName(BSTR uri, BSTR localName, int32_t *nIndex) override
+    {
+        std::u16string u, l;
+        if (!safe_read_wstr(uri, &u, true) || !safe_read_wstr(localName, &l, true)) return E_INVALIDARG_;
+        return sax_->getIndexFromName(reinterpret_cast<const WCHAR *>(u.c_str()), (int32_t)u.size(),
+                                      reinterpret_cast<const WCHAR *>(l.c_str()), (int32_t)l.size(), nIndex);
+    }
+    HRESULT WINAPI getIndexFromQName(BSTR QName, int32_t *nIndex) override
+    {
+        std::u16string q;
+        if (!safe_read_wstr(QName, &q, true)) return E_INVALIDARG_;
+        return sax_->getIndexFromQName(reinterpret_cast<const WCHAR *>(q.c_str()), (int32_t)q.size(), nIndex);
+    }
+    HRESULT WINAPI getType(int32_t nIndex, BSTR *type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(BSTR))) return E_POINTER_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getType(nIndex, &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, type);
+    }
+    HRESULT WINAPI getTypeFromName(BSTR uri, BSTR localName, BSTR *type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(BSTR))) return E_POINTER_;
+        std::u16string u, l;
+        if (!safe_read_wstr(uri, &u, true) || !safe_read_wstr(localName, &l, true)) return E_INVALIDARG_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getTypeFromName(reinterpret_cast<const WCHAR *>(u.c_str()), (int32_t)u.size(),
+                                           reinterpret_cast<const WCHAR *>(l.c_str()), (int32_t)l.size(), &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, type);
+    }
+    HRESULT WINAPI getTypeFromQName(BSTR QName, BSTR *type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(BSTR))) return E_POINTER_;
+        std::u16string q;
+        if (!safe_read_wstr(QName, &q, true)) return E_INVALIDARG_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getTypeFromQName(reinterpret_cast<const WCHAR *>(q.c_str()), (int32_t)q.size(), &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, type);
+    }
+    HRESULT WINAPI getValue(int32_t nIndex, BSTR *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getValue(nIndex, &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, value);
+    }
+    HRESULT WINAPI getValueFromName(BSTR uri, BSTR localName, BSTR *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER_;
+        std::u16string u, l;
+        if (!safe_read_wstr(uri, &u, true) || !safe_read_wstr(localName, &l, true)) return E_INVALIDARG_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getValueFromName(reinterpret_cast<const WCHAR *>(u.c_str()), (int32_t)u.size(),
+                                            reinterpret_cast<const WCHAR *>(l.c_str()), (int32_t)l.size(), &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, value);
+    }
+    HRESULT WINAPI getValueFromQName(BSTR QName, BSTR *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER_;
+        std::u16string q;
+        if (!safe_read_wstr(QName, &q, true)) return E_INVALIDARG_;
+        const WCHAR *p = nullptr; int32_t n = 0;
+        HRESULT hr = sax_->getValueFromQName(reinterpret_cast<const WCHAR *>(q.c_str()), (int32_t)q.size(), &p, &n);
+        if (hr < 0) return hr;
+        return bstr_from_sax_slice(p, n, value);
+    }
+};
+
+/* Standalone attribute bag implementing both ISAXAttributes and IVBSAXAttributes (for VBSAX/SOM) */
+class StandaloneSAXAttributes final : public ISAXAttributes {
+    struct Entry { std::u16string uri, local, qname, type, value; };
+    LONG refs_ = 1;
+    std::vector<Entry> items_;
+    ~StandaloneSAXAttributes() = default;
+
+    static HRESULT ret_slice(const std::u16string &s, const WCHAR **pp, int32_t *pn)
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER_;
+        if (!pn || !tt_mem_writable(pn, sizeof(int32_t))) return E_POINTER_;
+        *pp = reinterpret_cast<const WCHAR *>(s.c_str());
+        *pn = (int32_t)s.size();
+        return S_OK;
+    }
+
+public:
+    void push(std::u16string uri, std::u16string local, std::u16string qname,
+              std::u16string type, std::u16string value)
+    {
+        items_.push_back({ std::move(uri), std::move(local), std::move(qname), std::move(type), std::move(value) });
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_ISAXAttributes) {
+            AddRef(); *out = static_cast<ISAXAttributes *>(this); return S_OK;
+        }
+        if (iid == IID_IDispatch_ || iid == IID_IVBSAXAttributes) {
+            *out = new VBSAXAttributesWrapper(this, this);
+            return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI getLength(int32_t *length) override
+    {
+        if (!length || !tt_mem_writable(length, sizeof(int32_t))) return E_POINTER_;
+        *length = (int32_t)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI getURI(int32_t i, const WCHAR **p, int32_t *n) override
+    {
+        if (i < 0 || (size_t)i >= items_.size()) return E_INVALIDARG_;
+        return ret_slice(items_[(size_t)i].uri, p, n);
+    }
+    HRESULT WINAPI getLocalName(int32_t i, const WCHAR **p, int32_t *n) override
+    {
+        if (i < 0 || (size_t)i >= items_.size()) return E_INVALIDARG_;
+        return ret_slice(items_[(size_t)i].local, p, n);
+    }
+    HRESULT WINAPI getQName(int32_t i, const WCHAR **p, int32_t *n) override
+    {
+        if (i < 0 || (size_t)i >= items_.size()) return E_INVALIDARG_;
+        return ret_slice(items_[(size_t)i].qname, p, n);
+    }
+    HRESULT WINAPI getName(int32_t i, const WCHAR **pu, int32_t *nu, const WCHAR **pl, int32_t *nl,
+                           const WCHAR **pq, int32_t *nq) override
+    {
+        if (i < 0 || (size_t)i >= items_.size()) return E_INVALIDARG_;
+        const auto &e = items_[(size_t)i];
+        HRESULT hr = ret_slice(e.uri, pu, nu);
+        if (hr < 0) return hr;
+        hr = ret_slice(e.local, pl, nl);
+        if (hr < 0) return hr;
+        return ret_slice(e.qname, pq, nq);
+    }
+    HRESULT WINAPI getIndexFromName(const WCHAR *pu, int32_t nu, const WCHAR *pl, int32_t nl, int32_t *idx) override
+    {
+        if (!idx || !tt_mem_writable(idx, sizeof(int32_t))) return E_POINTER_;
+        std::u16string u, l;
+        if (!safe_read_wstr_len(pu, nu, &u) || !safe_read_wstr_len(pl, nl, &l)) return E_INVALIDARG_;
+        for (size_t i = 0; i < items_.size(); i++) {
+            if (items_[i].uri == u && items_[i].local == l) { *idx = (int32_t)i; return S_OK; }
+        }
+        return E_INVALIDARG_;
+    }
+    HRESULT WINAPI getIndexFromQName(const WCHAR *pq, int32_t nq, int32_t *idx) override
+    {
+        if (!idx || !tt_mem_writable(idx, sizeof(int32_t))) return E_POINTER_;
+        std::u16string q;
+        if (!safe_read_wstr_len(pq, nq, &q)) return E_INVALIDARG_;
+        for (size_t i = 0; i < items_.size(); i++) {
+            if (items_[i].qname == q) { *idx = (int32_t)i; return S_OK; }
+        }
+        return E_INVALIDARG_;
+    }
+    HRESULT WINAPI getType(int32_t i, const WCHAR **p, int32_t *n) override
+    {
+        if (i < 0 || (size_t)i >= items_.size()) return E_INVALIDARG_;
+        return ret_slice(items_[(size_t)i].type, p, n);
+    }
+    HRESULT WINAPI getTypeFromName(const WCHAR *pu, int32_t nu, const WCHAR *pl, int32_t nl, const WCHAR **p, int32_t *n) override
+    {
+        int32_t idx = -1;
+        HRESULT hr = getIndexFromName(pu, nu, pl, nl, &idx);
+        return hr < 0 ? hr : getType(idx, p, n);
+    }
+    HRESULT WINAPI getTypeFromQName(const WCHAR *pq, int32_t nq, const WCHAR **p, int32_t *n) override
+    {
+        int32_t idx = -1;
+        HRESULT hr = getIndexFromQName(pq, nq, &idx);
+        return hr < 0 ? hr : getType(idx, p, n);
+    }
+    HRESULT WINAPI getValue(int32_t i, const WCHAR **p, int32_t *n) override
+    {
+        if (i < 0 || (size_t)i >= items_.size()) return E_INVALIDARG_;
+        return ret_slice(items_[(size_t)i].value, p, n);
+    }
+    HRESULT WINAPI getValueFromName(const WCHAR *pu, int32_t nu, const WCHAR *pl, int32_t nl, const WCHAR **p, int32_t *n) override
+    {
+        int32_t idx = -1;
+        HRESULT hr = getIndexFromName(pu, nu, pl, nl, &idx);
+        return hr < 0 ? hr : getValue(idx, p, n);
+    }
+    HRESULT WINAPI getValueFromQName(const WCHAR *pq, int32_t nq, const WCHAR **p, int32_t *n) override
+    {
+        int32_t idx = -1;
+        HRESULT hr = getIndexFromQName(pq, nq, &idx);
+        return hr < 0 ? hr : getValue(idx, p, n);
+    }
+};
+
+/* --- IMXNamespacePrefixes --- */
+class MXNamespacePrefixesObj final : public IMXNamespacePrefixes {
+    LONG refs_ = 1;
+    std::vector<std::u16string> items_;
+    ~MXNamespacePrefixesObj() = default;
+public:
+    explicit MXNamespacePrefixesObj(std::vector<std::u16string> items) : items_(std::move(items)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_IMXNamespacePrefixes) {
+            AddRef(); *out = static_cast<IMXNamespacePrefixes *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_item(LONG index, BSTR *prefix) override
+    {
+        if (!prefix || !tt_mem_writable(prefix, sizeof(BSTR))) return E_POINTER_;
+        if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG_;
+        return out_bstr(prefix, items_[(size_t)index]);
+    }
+    HRESULT WINAPI get_length(LONG *length) override
+    {
+        if (!length || !tt_mem_writable(length, sizeof(LONG))) return E_POINTER_;
+        *length = (LONG)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI get__newEnum(IUnknown **ppUnk) override
+    {
+        if (!ppUnk || !tt_mem_writable(ppUnk, sizeof(void *))) return E_POINTER_;
+        *ppUnk = new StringVariantEnum(items_);
+        return S_OK;
+    }
+};
+
+/* --- Helper to write raw XML into an MXWriter owner (outside any lock) --- */
+static HRESULT mx_writer_write_raw(IUnknown *owner, const std::u16string &raw)
+{
+    if (!owner || raw.empty()) return S_OK;
+    ISAXContentHandler *ch = nullptr;
+    if (owner->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return S_OK;
+    ComRef<ISAXContentHandler> ch_guard(ch, false);
+
+    IMXWriter_bridge *wr = nullptr;
+    ComRef<IMXWriter_bridge> wr_guard;
+    VARIANT_BOOL prev_esc = VARIANT_FALSE;
+    bool restored = false;
+    if (owner->QueryInterface(IID_IMXWriter_ref, (void **)&wr) >= 0 && wr) {
+        wr_guard.reset(wr, false);
+        if (wr->get_disableOutputEscaping(&prev_esc) >= 0 && prev_esc == VARIANT_FALSE) {
+            wr->put_disableOutputEscaping(VARIANT_TRUE);
+            restored = true;
+        }
+    }
+    HRESULT hr = ch->characters(reinterpret_cast<const WCHAR *>(raw.c_str()), (int32_t)raw.size());
+    if (restored && wr_guard) wr_guard->put_disableOutputEscaping(prev_esc);
+    return hr;
+}
+
+/* --- MXWriter tear-offs: IVBSAXContentHandler, ISAXLexicalHandler, IVBSAXLexicalHandler,
+ *     ISAXDeclHandler, IVBSAXDeclHandler, ISAXDTDHandler, IVBSAXDTDHandler,
+ *     ISAXErrorHandler, IVBSAXErrorHandler, IMXXMLFilter, IMXSchemaDeclHandler --- */
+
+class MXWriterVBContentObj final : public IVBSAXContentHandler {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~MXWriterVBContentObj() = default;
+public:
+    explicit MXWriterVBContentObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IVBSAXContentHandler) { AddRef(); *out = static_cast<IVBSAXContentHandler *>(this); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI putref_documentLocator(IVBSAXLocator *) override { return S_OK; }
+    HRESULT WINAPI startDocument() override
+    {
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->startDocument();
+    }
+    HRESULT WINAPI endDocument() override
+    {
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->endDocument();
+    }
+    HRESULT WINAPI startPrefixMapping(BSTR *prefix, BSTR *uri) override
+    {
+        std::u16string p, u;
+        if (prefix && !safe_read_bstr_ptr(prefix, &p)) return E_INVALIDARG_;
+        if (uri && !safe_read_bstr_ptr(uri, &u)) return E_INVALIDARG_;
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(p.c_str()), (int32_t)p.size(),
+                                      reinterpret_cast<const WCHAR *>(u.c_str()), (int32_t)u.size());
+    }
+    HRESULT WINAPI endPrefixMapping(BSTR *prefix) override
+    {
+        std::u16string p;
+        if (prefix && !safe_read_bstr_ptr(prefix, &p)) return E_INVALIDARG_;
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(p.c_str()), (int32_t)p.size());
+    }
+    HRESULT WINAPI startElement(BSTR *ns, BSTR *ln, BSTR *qn, IVBSAXAttributes *oAttrs) override
+    {
+        std::u16string u, l, q;
+        if (ns && !safe_read_bstr_ptr(ns, &u)) return E_INVALIDARG_;
+        if (ln && !safe_read_bstr_ptr(ln, &l)) return E_INVALIDARG_;
+        if (qn && !safe_read_bstr_ptr(qn, &q)) return E_INVALIDARG_;
+        ComRef<StandaloneSAXAttributes> bag;
+        if (oAttrs && probe_vtable(oAttrs, 19)) {
+            bag.reset(new StandaloneSAXAttributes(), false);
+            int32_t cnt = 0;
+            if (oAttrs->get_length(&cnt) >= 0 && cnt > 0 && cnt < 4096) {
+                for (int32_t i = 0; i < cnt; i++) {
+                    BSTR bu = nullptr, bl = nullptr, bq = nullptr, bt = nullptr, bv = nullptr;
+                    oAttrs->getURI(i, &bu);
+                    oAttrs->getLocalName(i, &bl);
+                    oAttrs->getQName(i, &bq);
+                    oAttrs->getType(i, &bt);
+                    oAttrs->getValue(i, &bv);
+                    std::u16string su, sl, sq, st, sv;
+                    safe_read_wstr(bu, &su, true);
+                    safe_read_wstr(bl, &sl, true);
+                    safe_read_wstr(bq, &sq, true);
+                    safe_read_wstr(bt, &st, true);
+                    safe_read_wstr(bv, &sv, true);
+                    if (bu) tt_SysFreeString(bu);
+                    if (bl) tt_SysFreeString(bl);
+                    if (bq) tt_SysFreeString(bq);
+                    if (bt) tt_SysFreeString(bt);
+                    if (bv) tt_SysFreeString(bv);
+                    bag->push(std::move(su), std::move(sl), std::move(sq), std::move(st), std::move(sv));
+                }
+            }
+        }
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->startElement(reinterpret_cast<const WCHAR *>(u.c_str()), (int32_t)u.size(),
+                                reinterpret_cast<const WCHAR *>(l.c_str()), (int32_t)l.size(),
+                                reinterpret_cast<const WCHAR *>(q.c_str()), (int32_t)q.size(), bag.get());
+    }
+    HRESULT WINAPI endElement(BSTR *ns, BSTR *ln, BSTR *qn) override
+    {
+        std::u16string u, l, q;
+        if (ns && !safe_read_bstr_ptr(ns, &u)) return E_INVALIDARG_;
+        if (ln && !safe_read_bstr_ptr(ln, &l)) return E_INVALIDARG_;
+        if (qn && !safe_read_bstr_ptr(qn, &q)) return E_INVALIDARG_;
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->endElement(reinterpret_cast<const WCHAR *>(u.c_str()), (int32_t)u.size(),
+                              reinterpret_cast<const WCHAR *>(l.c_str()), (int32_t)l.size(),
+                              reinterpret_cast<const WCHAR *>(q.c_str()), (int32_t)q.size());
+    }
+    HRESULT WINAPI characters(BSTR *chars) override
+    {
+        std::u16string s;
+        if (chars && !safe_read_bstr_ptr(chars, &s)) return E_INVALIDARG_;
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->characters(reinterpret_cast<const WCHAR *>(s.c_str()), (int32_t)s.size());
+    }
+    HRESULT WINAPI ignorableWhitespace(BSTR *chars) override { return characters(chars); }
+    HRESULT WINAPI processingInstruction(BSTR *target, BSTR *data) override
+    {
+        std::u16string t, d;
+        if (target && !safe_read_bstr_ptr(target, &t)) return E_INVALIDARG_;
+        if (data && !safe_read_bstr_ptr(data, &d)) return E_INVALIDARG_;
+        ISAXContentHandler *ch = nullptr;
+        if (owner_->QueryInterface(IID_ISAXContentHandler, (void **)&ch) < 0 || !ch) return E_FAIL_;
+        ComRef<ISAXContentHandler> g(ch, false);
+        return ch->processingInstruction(reinterpret_cast<const WCHAR *>(t.c_str()), (int32_t)t.size(),
+                                         reinterpret_cast<const WCHAR *>(d.c_str()), (int32_t)d.size());
+    }
+    HRESULT WINAPI skippedEntity(BSTR *name) override
+    {
+        std::u16string n;
+        if (name && !safe_read_bstr_ptr(name, &n)) return E_INVALIDARG_;
+        return S_OK;
+    }
+};
+
+class MXWriterLexicalObj final : public ISAXLexicalHandler {
+    class VbTearOff final : public IVBSAXLexicalHandler {
+        MXWriterLexicalObj *p_;
+    public:
+        explicit VbTearOff(MXWriterLexicalObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+        HRESULT WINAPI startDTD(BSTR *name, BSTR *pub, BSTR *sys) override
+        {
+            std::u16string n, pb, sy;
+            if (name && !safe_read_bstr_ptr(name, &n)) return E_INVALIDARG_;
+            if (pub && !safe_read_bstr_ptr(pub, &pb)) return E_INVALIDARG_;
+            if (sys && !safe_read_bstr_ptr(sys, &sy)) return E_INVALIDARG_;
+            return p_->startDTD(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size(),
+                                reinterpret_cast<const WCHAR *>(pb.c_str()), (int32_t)pb.size(),
+                                reinterpret_cast<const WCHAR *>(sy.c_str()), (int32_t)sy.size());
+        }
+        HRESULT WINAPI endDTD() override { return p_->endDTD(); }
+        HRESULT WINAPI startEntity(BSTR *name) override
+        {
+            std::u16string n;
+            if (name && !safe_read_bstr_ptr(name, &n)) return E_INVALIDARG_;
+            return p_->startEntity(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size());
+        }
+        HRESULT WINAPI endEntity(BSTR *name) override
+        {
+            std::u16string n;
+            if (name && !safe_read_bstr_ptr(name, &n)) return E_INVALIDARG_;
+            return p_->endEntity(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size());
+        }
+        HRESULT WINAPI startCDATA() override { return p_->startCDATA(); }
+        HRESULT WINAPI endCDATA() override { return p_->endCDATA(); }
+        HRESULT WINAPI comment(BSTR *chars) override
+        {
+            std::u16string c;
+            if (chars && !safe_read_bstr_ptr(chars, &c)) return E_INVALIDARG_;
+            return p_->comment(reinterpret_cast<const WCHAR *>(c.c_str()), (int32_t)c.size());
+        }
+    };
+
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    VbTearOff vb_{ this };
+    ~MXWriterLexicalObj() = default;
+public:
+    explicit MXWriterLexicalObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISAXLexicalHandler) { AddRef(); *out = static_cast<ISAXLexicalHandler *>(this); return S_OK; }
+        if (iid == IID_IVBSAXLexicalHandler) { AddRef(); *out = static_cast<IVBSAXLexicalHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI startDTD(const WCHAR *pName, int32_t nName, const WCHAR *pPub, int32_t nPub,
+                            const WCHAR *pSys, int32_t nSys) override
+    {
+        std::u16string name, pub, sys;
+        if (!safe_read_wstr_len(pName, nName, &name) || !safe_read_wstr_len(pPub, nPub, &pub) ||
+            !safe_read_wstr_len(pSys, nSys, &sys)) return E_INVALIDARG_;
+        std::u16string s = u"<!DOCTYPE " + name;
+        if (!pub.empty()) s += u" PUBLIC \"" + pub + u"\" \"" + sys + u"\"";
+        else if (!sys.empty()) s += u" SYSTEM \"" + sys + u"\"";
+        return mx_writer_write_raw(owner_.get(), s);
+    }
+    HRESULT WINAPI endDTD() override { return mx_writer_write_raw(owner_.get(), u">\r\n"); }
+    HRESULT WINAPI startEntity(const WCHAR *pName, int32_t nName) override
+    {
+        std::u16string n;
+        if (!safe_read_wstr_len(pName, nName, &n)) return E_INVALIDARG_;
+        return S_OK;
+    }
+    HRESULT WINAPI endEntity(const WCHAR *pName, int32_t nName) override
+    {
+        std::u16string n;
+        if (!safe_read_wstr_len(pName, nName, &n)) return E_INVALIDARG_;
+        return S_OK;
+    }
+    HRESULT WINAPI startCDATA() override { return mx_writer_write_raw(owner_.get(), u"<![CDATA["); }
+    HRESULT WINAPI endCDATA() override { return mx_writer_write_raw(owner_.get(), u"]]>"); }
+    HRESULT WINAPI comment(const WCHAR *pChars, int32_t nChars) override
+    {
+        std::u16string c;
+        if (!safe_read_wstr_len(pChars, nChars, &c)) return E_INVALIDARG_;
+        return mx_writer_write_raw(owner_.get(), u"<!--" + c + u"-->");
+    }
+};
+
+class MXWriterDeclObj final : public ISAXDeclHandler {
+    class VbTearOff final : public IVBSAXDeclHandler {
+        MXWriterDeclObj *p_;
+    public:
+        explicit VbTearOff(MXWriterDeclObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+        HRESULT WINAPI elementDecl(BSTR *name, BSTR *model) override
+        {
+            std::u16string n, m;
+            if (name && !safe_read_bstr_ptr(name, &n)) return E_INVALIDARG_;
+            if (model && !safe_read_bstr_ptr(model, &m)) return E_INVALIDARG_;
+            return p_->elementDecl(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size(),
+                                   reinterpret_cast<const WCHAR *>(m.c_str()), (int32_t)m.size());
+        }
+        HRESULT WINAPI attributeDecl(BSTR *en, BSTR *an, BSTR *ty, BSTR *vd, BSTR *val) override
+        {
+            std::u16string s1, s2, s3, s4, s5;
+            if ((en && !safe_read_bstr_ptr(en, &s1)) || (an && !safe_read_bstr_ptr(an, &s2)) ||
+                (ty && !safe_read_bstr_ptr(ty, &s3)) || (vd && !safe_read_bstr_ptr(vd, &s4)) ||
+                (val && !safe_read_bstr_ptr(val, &s5))) return E_INVALIDARG_;
+            return p_->attributeDecl(reinterpret_cast<const WCHAR *>(s1.c_str()), (int32_t)s1.size(),
+                                     reinterpret_cast<const WCHAR *>(s2.c_str()), (int32_t)s2.size(),
+                                     reinterpret_cast<const WCHAR *>(s3.c_str()), (int32_t)s3.size(),
+                                     reinterpret_cast<const WCHAR *>(s4.c_str()), (int32_t)s4.size(),
+                                     reinterpret_cast<const WCHAR *>(s5.c_str()), (int32_t)s5.size());
+        }
+        HRESULT WINAPI internalEntityDecl(BSTR *name, BSTR *value) override
+        {
+            std::u16string n, v;
+            if (name && !safe_read_bstr_ptr(name, &n)) return E_INVALIDARG_;
+            if (value && !safe_read_bstr_ptr(value, &v)) return E_INVALIDARG_;
+            return p_->internalEntityDecl(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size(),
+                                          reinterpret_cast<const WCHAR *>(v.c_str()), (int32_t)v.size());
+        }
+        HRESULT WINAPI externalEntityDecl(BSTR *name, BSTR *pub, BSTR *sys) override
+        {
+            std::u16string n, pb, sy;
+            if (name && !safe_read_bstr_ptr(name, &n)) return E_INVALIDARG_;
+            if (pub && !safe_read_bstr_ptr(pub, &pb)) return E_INVALIDARG_;
+            if (sys && !safe_read_bstr_ptr(sys, &sy)) return E_INVALIDARG_;
+            return p_->externalEntityDecl(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size(),
+                                          reinterpret_cast<const WCHAR *>(pb.c_str()), (int32_t)pb.size(),
+                                          reinterpret_cast<const WCHAR *>(sy.c_str()), (int32_t)sy.size());
+        }
+    };
+
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    VbTearOff vb_{ this };
+    ~MXWriterDeclObj() = default;
+public:
+    explicit MXWriterDeclObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISAXDeclHandler) { AddRef(); *out = static_cast<ISAXDeclHandler *>(this); return S_OK; }
+        if (iid == IID_IVBSAXDeclHandler) { AddRef(); *out = static_cast<IVBSAXDeclHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI elementDecl(const WCHAR *pName, int32_t nName, const WCHAR *pModel, int32_t nModel) override
+    {
+        std::u16string n, m;
+        if (!safe_read_wstr_len(pName, nName, &n) || !safe_read_wstr_len(pModel, nModel, &m)) return E_INVALIDARG_;
+        return mx_writer_write_raw(owner_.get(), u"<!ELEMENT " + n + u" " + m + u">");
+    }
+    HRESULT WINAPI attributeDecl(const WCHAR *pe, int32_t ne, const WCHAR *pa, int32_t na,
+                                 const WCHAR *pt, int32_t nt, const WCHAR *pd, int32_t nd,
+                                 const WCHAR *pv, int32_t nv) override
+    {
+        std::u16string e, a, t, d, v;
+        if (!safe_read_wstr_len(pe, ne, &e) || !safe_read_wstr_len(pa, na, &a) ||
+            !safe_read_wstr_len(pt, nt, &t) || !safe_read_wstr_len(pd, nd, &d) ||
+            !safe_read_wstr_len(pv, nv, &v)) return E_INVALIDARG_;
+        std::u16string s = u"<!ATTLIST " + e + u" " + a + u" " + t;
+        if (!d.empty()) s += u" " + d;
+        if (!v.empty()) s += u" \"" + v + u"\"";
+        s += u">";
+        return mx_writer_write_raw(owner_.get(), s);
+    }
+    HRESULT WINAPI internalEntityDecl(const WCHAR *pn, int32_t nn, const WCHAR *pv, int32_t nv) override
+    {
+        std::u16string n, v;
+        if (!safe_read_wstr_len(pn, nn, &n) || !safe_read_wstr_len(pv, nv, &v)) return E_INVALIDARG_;
+        return mx_writer_write_raw(owner_.get(), u"<!ENTITY " + n + u" \"" + v + u"\">");
+    }
+    HRESULT WINAPI externalEntityDecl(const WCHAR *pn, int32_t nn, const WCHAR *pp, int32_t np,
+                                      const WCHAR *ps, int32_t ns) override
+    {
+        std::u16string n, p, s;
+        if (!safe_read_wstr_len(pn, nn, &n) || !safe_read_wstr_len(pp, np, &p) ||
+            !safe_read_wstr_len(ps, ns, &s)) return E_INVALIDARG_;
+        std::u16string out = u"<!ENTITY " + n;
+        if (!p.empty()) out += u" PUBLIC \"" + p + u"\" \"" + s + u"\"";
+        else out += u" SYSTEM \"" + s + u"\"";
+        out += u">";
+        return mx_writer_write_raw(owner_.get(), out);
+    }
+};
+
+class MXWriterDTDObj final : public ISAXDTDHandler {
+    class VbTearOff final : public IVBSAXDTDHandler {
+        MXWriterDTDObj *p_;
+    public:
+        explicit VbTearOff(MXWriterDTDObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+        HRESULT WINAPI notationDecl(BSTR *name, BSTR *pub, BSTR *sys) override
+        {
+            std::u16string n, pb, sy;
+            if ((name && !safe_read_bstr_ptr(name, &n)) || (pub && !safe_read_bstr_ptr(pub, &pb)) ||
+                (sys && !safe_read_bstr_ptr(sys, &sy))) return E_INVALIDARG_;
+            return p_->notationDecl(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size(),
+                                    reinterpret_cast<const WCHAR *>(pb.c_str()), (int32_t)pb.size(),
+                                    reinterpret_cast<const WCHAR *>(sy.c_str()), (int32_t)sy.size());
+        }
+        HRESULT WINAPI unparsedEntityDecl(BSTR *name, BSTR *pub, BSTR *sys, BSTR *notn) override
+        {
+            std::u16string n, pb, sy, nt;
+            if ((name && !safe_read_bstr_ptr(name, &n)) || (pub && !safe_read_bstr_ptr(pub, &pb)) ||
+                (sys && !safe_read_bstr_ptr(sys, &sy)) || (notn && !safe_read_bstr_ptr(notn, &nt))) return E_INVALIDARG_;
+            return p_->unparsedEntityDecl(reinterpret_cast<const WCHAR *>(n.c_str()), (int32_t)n.size(),
+                                          reinterpret_cast<const WCHAR *>(pb.c_str()), (int32_t)pb.size(),
+                                          reinterpret_cast<const WCHAR *>(sy.c_str()), (int32_t)sy.size(),
+                                          reinterpret_cast<const WCHAR *>(nt.c_str()), (int32_t)nt.size());
+        }
+    };
+
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    VbTearOff vb_{ this };
+    ~MXWriterDTDObj() = default;
+public:
+    explicit MXWriterDTDObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISAXDTDHandler) { AddRef(); *out = static_cast<ISAXDTDHandler *>(this); return S_OK; }
+        if (iid == IID_IVBSAXDTDHandler) { AddRef(); *out = static_cast<IVBSAXDTDHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI notationDecl(const WCHAR *pn, int32_t nn, const WCHAR *pp, int32_t np,
+                                const WCHAR *ps, int32_t ns) override
+    {
+        std::u16string n, p, s;
+        if (!safe_read_wstr_len(pn, nn, &n) || !safe_read_wstr_len(pp, np, &p) ||
+            !safe_read_wstr_len(ps, ns, &s)) return E_INVALIDARG_;
+        std::u16string out = u"<!NOTATION " + n;
+        if (!p.empty()) out += u" PUBLIC \"" + p + u"\"";
+        if (!s.empty()) out += (p.empty() ? u" SYSTEM \"" : u" \"") + s + u"\"";
+        out += u">";
+        return mx_writer_write_raw(owner_.get(), out);
+    }
+    HRESULT WINAPI unparsedEntityDecl(const WCHAR *pn, int32_t nn, const WCHAR *pp, int32_t np,
+                                      const WCHAR *ps, int32_t ns, const WCHAR *pnot, int32_t nnot) override
+    {
+        std::u16string n, p, s, nt;
+        if (!safe_read_wstr_len(pn, nn, &n) || !safe_read_wstr_len(pp, np, &p) ||
+            !safe_read_wstr_len(ps, ns, &s) || !safe_read_wstr_len(pnot, nnot, &nt)) return E_INVALIDARG_;
+        std::u16string out = u"<!ENTITY " + n;
+        if (!p.empty()) out += u" PUBLIC \"" + p + u"\" \"" + s + u"\"";
+        else out += u" SYSTEM \"" + s + u"\"";
+        out += u" NDATA " + nt + u">";
+        return mx_writer_write_raw(owner_.get(), out);
+    }
+};
+
+class MXWriterErrorObj final : public ISAXErrorHandler {
+    class VbTearOff final : public IVBSAXErrorHandler {
+        MXWriterErrorObj *p_;
+    public:
+        explicit VbTearOff(MXWriterErrorObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+        HRESULT WINAPI error(IVBSAXLocator *, BSTR *, LONG) override { return S_OK; }
+        HRESULT WINAPI fatalError(IVBSAXLocator *, BSTR *, LONG) override { return S_OK; }
+        HRESULT WINAPI ignorableWarning(IVBSAXLocator *, BSTR *, LONG) override { return S_OK; }
+    };
+
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    VbTearOff vb_{ this };
+    ~MXWriterErrorObj() = default;
+public:
+    explicit MXWriterErrorObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISAXErrorHandler) { AddRef(); *out = static_cast<ISAXErrorHandler *>(this); return S_OK; }
+        if (iid == IID_IVBSAXErrorHandler) { AddRef(); *out = static_cast<IVBSAXErrorHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI error(ISAXLocator *, const WCHAR *, HRESULT) override { return S_OK; }
+    HRESULT WINAPI fatalError(ISAXLocator *, const WCHAR *, HRESULT) override { return S_OK; }
+    HRESULT WINAPI ignorableWarning(ISAXLocator *, const WCHAR *, HRESULT) override { return S_OK; }
+};
+
+class MXSchemaDeclHandlerObj final : public IMXSchemaDeclHandler {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ~MXSchemaDeclHandlerObj() = default;
+public:
+    explicit MXSchemaDeclHandlerObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IMXSchemaDeclHandler) { AddRef(); *out = static_cast<IMXSchemaDeclHandler *>(this); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+    HRESULT WINAPI schemaElementDecl(IUnknown *oSchemaElement) override
+    {
+        if (oSchemaElement && !probe_vtable(oSchemaElement, 3)) return E_INVALIDARG_;
+        return S_OK;
+    }
+};
+
+/* --- MXXMLFilterObj (IMXXMLFilter) — works on both SAXXMLReader and MXXMLWriter --- */
+class MXXMLFilterObj final : public IMXXMLFilter {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::map<std::u16string, bool> feats_;
+    SharedCom<IUnknown> resolver_, content_, dtd_, error_;
+    ~MXXMLFilterObj()
+    {
+        SharedCom<IUnknown> r, c, d, e;
+        r.swap(resolver_); c.swap(content_); d.swap(dtd_); e.swap(error_);
+        pthread_mutex_destroy(&mu_);
+    }
+
+    ISAXXMLReader *owner_reader()
+    {
+        ISAXXMLReader *r = nullptr;
+        if (owner_ && owner_->QueryInterface(IID_ISAXXMLReader, (void **)&r) >= 0 && r) return r;
+        return nullptr;
+    }
+
+public:
+    explicit MXXMLFilterObj(IUnknown *owner) : owner_(owner, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IMXXMLFilter) { AddRef(); *out = static_cast<IMXXMLFilter *>(this); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI getFeature(BSTR strName, VARIANT_BOOL *fValue) override
+    {
+        if (!fValue || !tt_mem_writable(fValue, sizeof(VARIANT_BOOL))) return E_POINTER_;
+        std::u16string n;
+        if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            return r->getFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
+        }
+        pthread_mutex_lock(&mu_);
+        auto it = feats_.find(n);
+        *fValue = (it != feats_.end() && it->second) ? VARIANT_TRUE : VARIANT_FALSE;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI putFeature(BSTR strName, VARIANT_BOOL fValue) override
+    {
+        std::u16string n;
+        if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            return r->putFeature(reinterpret_cast<const WCHAR *>(n.c_str()), fValue);
+        }
+        pthread_mutex_lock(&mu_);
+        feats_[n] = (fValue != VARIANT_FALSE);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI getProperty(BSTR strName, VARIANT *varValue) override
+    {
+        if (!varValue || !tt_mem_writable(varValue, sizeof(VARIANT))) return E_POINTER_;
+        std::u16string n;
+        if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            return r->getProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
+        }
+        tt_VariantInit(varValue);
+        return S_OK;
+    }
+    HRESULT WINAPI putProperty(BSTR strName, VARIANT varValue) override
+    {
+        std::u16string n;
+        if (!safe_read_wstr(strName, &n, false) || n.empty()) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            return r->putProperty(reinterpret_cast<const WCHAR *>(n.c_str()), varValue);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI get_entityResolver(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            ISAXEntityResolver *er = nullptr;
+            HRESULT hr = r->getEntityResolver(&er);
+            *o = er;
+            return hr;
+        }
+        SharedCom<IUnknown> keep;
+        pthread_mutex_lock(&mu_); keep = resolver_; pthread_mutex_unlock(&mu_);
+        if (keep) keep->ptr->AddRef();
+        *o = keep ? keep->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI putref_entityResolver(IUnknown *o) override
+    {
+        if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            if (!o) {
+                r->putEntityResolver(nullptr);
+                VARIANT v; tt_VariantInit(&v);
+                r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_entity_resolver"), v);
+                return S_OK;
+            }
+            ISAXEntityResolver *ser = nullptr;
+            if (o->QueryInterface(IID_ISAXEntityResolver, reinterpret_cast<void **>(&ser)) >= 0 && ser) {
+                if (!probe_vtable(ser, 4)) {
+                    if (probe_vtable(ser, 3)) ser->Release();
+                    return E_INVALIDARG_;
+                }
+                HRESULT hr = r->putEntityResolver(ser);
+                ser->Release();
+                return hr;
+            }
+            IVBSAXEntityResolver *vber = nullptr;
+            if (o->QueryInterface(IID_IVBSAXEntityResolver, reinterpret_cast<void **>(&vber)) >= 0 && vber) {
+                if (!probe_vtable(vber, 8)) {
+                    if (probe_vtable(vber, 3)) vber->Release();
+                    return E_INVALIDARG_;
+                }
+                VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vber;
+                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_entity_resolver"), v);
+                vber->Release();
+                return hr;
+            }
+            return E_NOINTERFACE_;
+        }
+        SharedCom<IUnknown> next = make_shared_com(o, true), old;
+        pthread_mutex_lock(&mu_); old.swap(resolver_); resolver_.swap(next); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_contentHandler(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            ISAXContentHandler *ch = nullptr;
+            HRESULT hr = r->getContentHandler(&ch);
+            *o = ch;
+            return hr;
+        }
+        SharedCom<IUnknown> keep;
+        pthread_mutex_lock(&mu_); keep = content_; pthread_mutex_unlock(&mu_);
+        if (keep) keep->ptr->AddRef();
+        *o = keep ? keep->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI putref_contentHandler(IUnknown *o) override
+    {
+        if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            if (!o) {
+                r->putContentHandler(nullptr);
+                VARIANT v; tt_VariantInit(&v);
+                r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_content_handler"), v);
+                return S_OK;
+            }
+            ISAXContentHandler *sch = nullptr;
+            if (o->QueryInterface(IID_ISAXContentHandler, reinterpret_cast<void **>(&sch)) >= 0 && sch) {
+                if (!probe_vtable(sch, 14)) {
+                    if (probe_vtable(sch, 3)) sch->Release();
+                    return E_INVALIDARG_;
+                }
+                HRESULT hr = r->putContentHandler(sch);
+                sch->Release();
+                return hr;
+            }
+            IVBSAXContentHandler *vbch = nullptr;
+            if (o->QueryInterface(IID_IVBSAXContentHandler, reinterpret_cast<void **>(&vbch)) >= 0 && vbch) {
+                if (!probe_vtable(vbch, 18)) {
+                    if (probe_vtable(vbch, 3)) vbch->Release();
+                    return E_INVALIDARG_;
+                }
+                VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbch;
+                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_content_handler"), v);
+                vbch->Release();
+                return hr;
+            }
+            return E_NOINTERFACE_;
+        }
+        SharedCom<IUnknown> next = make_shared_com(o, true), old;
+        pthread_mutex_lock(&mu_); old.swap(content_); content_.swap(next); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_dtdHandler(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            ISAXDTDHandler *dh = nullptr;
+            HRESULT hr = r->getDTDHandler(&dh);
+            *o = dh;
+            return hr;
+        }
+        SharedCom<IUnknown> keep;
+        pthread_mutex_lock(&mu_); keep = dtd_; pthread_mutex_unlock(&mu_);
+        if (keep) keep->ptr->AddRef();
+        *o = keep ? keep->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI putref_dtdHandler(IUnknown *o) override
+    {
+        if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            if (!o) {
+                r->putDTDHandler(nullptr);
+                VARIANT v; tt_VariantInit(&v);
+                r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_dtd_handler"), v);
+                return S_OK;
+            }
+            ISAXDTDHandler *sdh = nullptr;
+            if (o->QueryInterface(IID_ISAXDTDHandler, reinterpret_cast<void **>(&sdh)) >= 0 && sdh) {
+                if (!probe_vtable(sdh, 5)) {
+                    if (probe_vtable(sdh, 3)) sdh->Release();
+                    return E_INVALIDARG_;
+                }
+                HRESULT hr = r->putDTDHandler(sdh);
+                sdh->Release();
+                return hr;
+            }
+            IVBSAXDTDHandler *vbdh = nullptr;
+            if (o->QueryInterface(IID_IVBSAXDTDHandler, reinterpret_cast<void **>(&vbdh)) >= 0 && vbdh) {
+                if (!probe_vtable(vbdh, 9)) {
+                    if (probe_vtable(vbdh, 3)) vbdh->Release();
+                    return E_INVALIDARG_;
+                }
+                VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbdh;
+                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_dtd_handler"), v);
+                vbdh->Release();
+                return hr;
+            }
+            return E_NOINTERFACE_;
+        }
+        SharedCom<IUnknown> next = make_shared_com(o, true), old;
+        pthread_mutex_lock(&mu_); old.swap(dtd_); dtd_.swap(next); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_errorHandler(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            ISAXErrorHandler *eh = nullptr;
+            HRESULT hr = r->getErrorHandler(&eh);
+            *o = eh;
+            return hr;
+        }
+        SharedCom<IUnknown> keep;
+        pthread_mutex_lock(&mu_); keep = error_; pthread_mutex_unlock(&mu_);
+        if (keep) keep->ptr->AddRef();
+        *o = keep ? keep->ptr : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI putref_errorHandler(IUnknown *o) override
+    {
+        if (o && !probe_vtable(o, 3)) return E_INVALIDARG_;
+        if (ComRef<ISAXXMLReader> r(owner_reader(), false); r) {
+            if (!o) {
+                r->putErrorHandler(nullptr);
+                VARIANT v; tt_VariantInit(&v);
+                r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_error_handler"), v);
+                return S_OK;
+            }
+            ISAXErrorHandler *seh = nullptr;
+            if (o->QueryInterface(IID_ISAXErrorHandler, reinterpret_cast<void **>(&seh)) >= 0 && seh) {
+                if (!probe_vtable(seh, 6)) {
+                    if (probe_vtable(seh, 3)) seh->Release();
+                    return E_INVALIDARG_;
+                }
+                HRESULT hr = r->putErrorHandler(seh);
+                seh->Release();
+                return hr;
+            }
+            IVBSAXErrorHandler *vbeh = nullptr;
+            if (o->QueryInterface(IID_IVBSAXErrorHandler, reinterpret_cast<void **>(&vbeh)) >= 0 && vbeh) {
+                if (!probe_vtable(vbeh, 10)) {
+                    if (probe_vtable(vbeh, 3)) vbeh->Release();
+                    return E_INVALIDARG_;
+                }
+                VARIANT v; tt_VariantInit(&v); v.vt = VT_UNKNOWN; v.punkVal = vbeh;
+                HRESULT hr = r->putProperty(reinterpret_cast<const WCHAR *>(u"__vb_error_handler"), v);
+                vbeh->Release();
+                return hr;
+            }
+            return E_NOINTERFACE_;
+        }
+        SharedCom<IUnknown> next = make_shared_com(o, true), old;
+        pthread_mutex_lock(&mu_); old.swap(error_); error_.swap(next); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+/* --- SAXXMLReader secondary interfaces: IVBSAXXMLReader, ISAXXMLFilter, IVBSAXXMLFilter --- */
+static HRESULT prop_put_unk(ISAXXMLReader *sax, const char16_t *name, IUnknown *u)
+{
+    VARIANT v;
+    tt_VariantInit(&v);
+    if (u) { v.vt = VT_UNKNOWN; v.punkVal = u; }
+    else { v.vt = VT_EMPTY; }
+    return sax->putProperty(reinterpret_cast<const WCHAR *>(name), v);
+}
+
+template <class T>
+static HRESULT prop_get_iface(ISAXXMLReader *sax, const char16_t *name, T **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = nullptr;
+    VARIANT v;
+    tt_VariantInit(&v);
+    if (sax->getProperty(reinterpret_cast<const WCHAR *>(name), &v) >= 0 &&
+        (v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
+        *out = reinterpret_cast<T *>(v.punkVal);
+    }
+    return S_OK;
+}
+
+class VBSAXXMLReaderObj final : public IVBSAXXMLReader {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ComRef<ISAXXMLReader> sax_;
+    ~VBSAXXMLReaderObj() = default;
+
+public:
+    VBSAXXMLReaderObj(IUnknown *owner, ISAXXMLReader *sax)
+        : owner_(owner, true), sax_(sax, true) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IVBSAXXMLReader) { AddRef(); *out = static_cast<IVBSAXXMLReader *>(this); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI getFeature(BSTR pFeature, VARIANT_BOOL *pValue) override
+    {
+        std::u16string f;
+        if (!safe_read_wstr(pFeature, &f, false) || f.empty()) return E_INVALIDARG_;
+        return sax_->getFeature(reinterpret_cast<const WCHAR *>(f.c_str()), pValue);
+    }
+    HRESULT WINAPI putFeature(BSTR pFeature, VARIANT_BOOL vfValue) override
+    {
+        std::u16string f;
+        if (!safe_read_wstr(pFeature, &f, false) || f.empty()) return E_INVALIDARG_;
+        return sax_->putFeature(reinterpret_cast<const WCHAR *>(f.c_str()), vfValue);
+    }
+    HRESULT WINAPI getProperty(BSTR pProp, VARIANT *pValue) override
+    {
+        std::u16string p;
+        if (!safe_read_wstr(pProp, &p, false) || p.empty()) return E_INVALIDARG_;
+        return sax_->getProperty(reinterpret_cast<const WCHAR *>(p.c_str()), pValue);
+    }
+    HRESULT WINAPI putProperty(BSTR pProp, VARIANT value) override
+    {
+        std::u16string p;
+        if (!safe_read_wstr(pProp, &p, false) || p.empty()) return E_INVALIDARG_;
+        return sax_->putProperty(reinterpret_cast<const WCHAR *>(p.c_str()), value);
+    }
+    HRESULT WINAPI get_entityResolver(IVBSAXEntityResolver **pp) override { return prop_get_iface(sax_.get(), u"__vb_entity_resolver", pp); }
+    HRESULT WINAPI putref_entityResolver(IVBSAXEntityResolver *p) override
+    {
+        if (p && !probe_vtable(p, 8)) return E_INVALIDARG_;
+        return prop_put_unk(sax_.get(), u"__vb_entity_resolver", p);
+    }
+    HRESULT WINAPI get_contentHandler(IVBSAXContentHandler **pp) override { return prop_get_iface(sax_.get(), u"__vb_content_handler", pp); }
+    HRESULT WINAPI putref_contentHandler(IVBSAXContentHandler *p) override
+    {
+        if (p && !probe_vtable(p, 18)) return E_INVALIDARG_;
+        return prop_put_unk(sax_.get(), u"__vb_content_handler", p);
+    }
+    HRESULT WINAPI get_dtdHandler(IVBSAXDTDHandler **pp) override { return prop_get_iface(sax_.get(), u"__vb_dtd_handler", pp); }
+    HRESULT WINAPI putref_dtdHandler(IVBSAXDTDHandler *p) override
+    {
+        if (p && !probe_vtable(p, 9)) return E_INVALIDARG_;
+        return prop_put_unk(sax_.get(), u"__vb_dtd_handler", p);
+    }
+    HRESULT WINAPI get_errorHandler(IVBSAXErrorHandler **pp) override { return prop_get_iface(sax_.get(), u"__vb_error_handler", pp); }
+    HRESULT WINAPI putref_errorHandler(IVBSAXErrorHandler *p) override
+    {
+        if (p && !probe_vtable(p, 10)) return E_INVALIDARG_;
+        return prop_put_unk(sax_.get(), u"__vb_error_handler", p);
+    }
+    HRESULT WINAPI get_baseURL(BSTR *pBaseUrl) override
+    {
+        if (!pBaseUrl || !tt_mem_writable(pBaseUrl, sizeof(BSTR))) return E_POINTER_;
+        const WCHAR *s = nullptr;
+        HRESULT hr = sax_->getBaseURL(&s);
+        if (hr < 0) return hr;
+        std::u16string u;
+        safe_read_wstr(s, &u, true);
+        return out_bstr(pBaseUrl, u);
+    }
+    HRESULT WINAPI put_baseURL(BSTR pBaseUrl) override
+    {
+        std::u16string u;
+        if (!safe_read_wstr(pBaseUrl, &u, true)) return E_INVALIDARG_;
+        return sax_->putBaseURL(reinterpret_cast<const WCHAR *>(u.c_str()));
+    }
+    HRESULT WINAPI get_secureBaseURL(BSTR *pSecureBaseUrl) override
+    {
+        if (!pSecureBaseUrl || !tt_mem_writable(pSecureBaseUrl, sizeof(BSTR))) return E_POINTER_;
+        const WCHAR *s = nullptr;
+        HRESULT hr = sax_->getSecureBaseURL(&s);
+        if (hr < 0) return hr;
+        std::u16string u;
+        safe_read_wstr(s, &u, true);
+        return out_bstr(pSecureBaseUrl, u);
+    }
+    HRESULT WINAPI put_secureBaseURL(BSTR secureBaseUrl) override
+    {
+        std::u16string u;
+        if (!safe_read_wstr(secureBaseUrl, &u, true)) return E_INVALIDARG_;
+        return sax_->putSecureBaseURL(reinterpret_cast<const WCHAR *>(u.c_str()));
+    }
+    HRESULT WINAPI parse(VARIANT varInput) override { return sax_->parse(varInput); }
+    HRESULT WINAPI parseURL(BSTR url) override
+    {
+        std::u16string u;
+        if (!safe_read_wstr(url, &u, false) || u.empty()) return E_INVALIDARG_;
+        return sax_->parseURL(reinterpret_cast<const WCHAR *>(u.c_str()));
+    }
+};
+
+class SAXXMLFilterObj final : public ISAXXMLFilter {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ComRef<ISAXXMLReader> sax_;
+    ~SAXXMLFilterObj() = default;
+public:
+    SAXXMLFilterObj(IUnknown *owner, ISAXXMLReader *sax)
+        : owner_(owner, true), sax_(sax, true) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_ISAXXMLFilter) { AddRef(); *out = static_cast<ISAXXMLFilter *>(this); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI getFeature(const WCHAR *f, VARIANT_BOOL *v) override { return sax_->getFeature(f, v); }
+    HRESULT WINAPI putFeature(const WCHAR *f, VARIANT_BOOL v) override { return sax_->putFeature(f, v); }
+    HRESULT WINAPI getProperty(const WCHAR *p, VARIANT *v) override { return sax_->getProperty(p, v); }
+    HRESULT WINAPI putProperty(const WCHAR *p, VARIANT v) override { return sax_->putProperty(p, v); }
+    HRESULT WINAPI getEntityResolver(ISAXEntityResolver **r) override { return sax_->getEntityResolver(r); }
+    HRESULT WINAPI putEntityResolver(ISAXEntityResolver *r) override { return sax_->putEntityResolver(r); }
+    HRESULT WINAPI getContentHandler(ISAXContentHandler **h) override { return sax_->getContentHandler(h); }
+    HRESULT WINAPI putContentHandler(ISAXContentHandler *h) override { return sax_->putContentHandler(h); }
+    HRESULT WINAPI getDTDHandler(ISAXDTDHandler **h) override { return sax_->getDTDHandler(h); }
+    HRESULT WINAPI putDTDHandler(ISAXDTDHandler *h) override { return sax_->putDTDHandler(h); }
+    HRESULT WINAPI getErrorHandler(ISAXErrorHandler **h) override { return sax_->getErrorHandler(h); }
+    HRESULT WINAPI putErrorHandler(ISAXErrorHandler *h) override { return sax_->putErrorHandler(h); }
+    HRESULT WINAPI getBaseURL(const WCHAR **u) override { return sax_->getBaseURL(u); }
+    HRESULT WINAPI putBaseURL(const WCHAR *u) override { return sax_->putBaseURL(u); }
+    HRESULT WINAPI getSecureBaseURL(const WCHAR **u) override { return sax_->getSecureBaseURL(u); }
+    HRESULT WINAPI putSecureBaseURL(const WCHAR *u) override { return sax_->putSecureBaseURL(u); }
+    HRESULT WINAPI parse(VARIANT v) override { return sax_->parse(v); }
+    HRESULT WINAPI parseURL(const WCHAR *u) override { return sax_->parseURL(u); }
+
+    HRESULT WINAPI getParent(ISAXXMLReader **pReader) override { return prop_get_iface(sax_.get(), u"__sax_filter_parent", pReader); }
+    HRESULT WINAPI putParent(ISAXXMLReader *reader) override
+    {
+        if (reader && !probe_vtable(reader, 21)) return E_INVALIDARG_;
+        return prop_put_unk(sax_.get(), u"__sax_filter_parent", reader);
+    }
+};
+
+class VBSAXXMLFilterObj final : public IVBSAXXMLFilter {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    ComRef<ISAXXMLReader> sax_;
+    ~VBSAXXMLFilterObj() = default;
+public:
+    VBSAXXMLFilterObj(IUnknown *owner, ISAXXMLReader *sax) : owner_(owner, true), sax_(sax, true) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IVBSAXXMLFilter) { AddRef(); *out = static_cast<IVBSAXXMLFilter *>(this); return S_OK; }
+        return owner_->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_parent(IVBSAXXMLReader **reader) override { return prop_get_iface(sax_.get(), u"__vb_filter_parent", reader); }
+    HRESULT WINAPI putref_parent(IVBSAXXMLReader *reader) override
+    {
+        if (reader && !probe_vtable(reader, 25)) return E_INVALIDARG_;
+        return prop_put_unk(sax_.get(), u"__vb_filter_parent", reader);
+    }
+};
+
+/* --- Default IXMLHTTPRequest2Callback / IXMLHTTPRequest3Callback --- */
+class XMLHTTPRequest3CallbackObj final : public IXMLHTTPRequest3Callback {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    DWORD last_status_ = 0;
+    HRESULT last_err_ = S_OK;
+    std::u16string last_redirect_;
+    ~XMLHTTPRequest3CallbackObj() { pthread_mutex_destroy(&mu_); }
+public:
+    explicit XMLHTTPRequest3CallbackObj(IUnknown *owner = nullptr) : owner_(owner, owner != nullptr) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IXMLHTTPRequest2Callback || iid == IID_IXMLHTTPRequest3Callback) {
+            AddRef(); *out = static_cast<IXMLHTTPRequest3Callback *>(this); return S_OK;
+        }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IXMLHTTPRequest3Callback *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI OnRedirect(IUnknown *, const WCHAR *url) override
+    {
+        std::u16string u;
+        if (!safe_read_wstr(url, &u, true)) return E_INVALIDARG_;
+        pthread_mutex_lock(&mu_); last_redirect_ = std::move(u); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI OnHeadersAvailable(IUnknown *, DWORD status, const WCHAR *msg) override
+    {
+        std::u16string m;
+        if (!safe_read_wstr(msg, &m, true)) return E_INVALIDARG_;
+        pthread_mutex_lock(&mu_); last_status_ = status; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI OnDataAvailable(IUnknown *, IUnknown *) override { return S_OK; }
+    HRESULT WINAPI OnResponseReceived(IUnknown *, IUnknown *) override { return S_OK; }
+    HRESULT WINAPI OnError(IUnknown *, HRESULT error) override
+    {
+        pthread_mutex_lock(&mu_); last_err_ = error; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI OnServerCertificateReceived(IUnknown *, DWORD, DWORD count, const XHR_CERT_ABI *certs) override
+    {
+        if (count > 0) {
+            size_t bytes = 0;
+            if (!certs || !tt::checked_mul((size_t)count, sizeof(XHR_CERT_ABI), &bytes) || !tt_mem_readable(certs, bytes))
+                return E_INVALIDARG_;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI OnClientCertificateRequested(IUnknown *, DWORD count, const WCHAR **list) override
+    {
+        if (count > 0) {
+            size_t bytes = 0;
+            if (!list || !tt::checked_mul((size_t)count, sizeof(WCHAR *), &bytes) || !tt_mem_readable(list, bytes))
+                return E_INVALIDARG_;
+        }
+        return S_OK;
+    }
+};
+
+/* --- VBSAX / Lexical / Decl / DTD tree walker (called outside any mutex) --- */
+struct BstrGuard {
+    BSTR b = nullptr;
+    explicit BstrGuard(const std::u16string &s) : b(alloc_bstr(s)) {}
+    ~BstrGuard() { if (b) tt_SysFreeString(b); }
+};
+
+static HRESULT walk_vb_sax_node(xmlNodePtr node,
+                                IVBSAXContentHandler *vb_ch,
+                                ISAXLexicalHandler *sax_lex,
+                                IVBSAXLexicalHandler *vb_lex,
+                                SAXLocatorObj *loc,
+                                bool use_ns, bool ns_prefixes,
+                                volatile LONG *aborted_flag,
+                                int depth)
+{
+    if (depth > 512) return E_FAIL_;
+    for (xmlNodePtr cur = node; cur; cur = cur->next) {
+        if (aborted_flag && __atomic_load_n(aborted_flag, __ATOMIC_ACQUIRE)) return E_FAIL_;
+        if (loc && cur->line > 0) loc->set_pos((int32_t)cur->line, 1);
+
+        if (cur->type == XML_ELEMENT_NODE) {
+            if (vb_ch && use_ns) {
+                for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
+                    BstrGuard bp(ns->prefix ? utf8_to_u16(reinterpret_cast<const char *>(ns->prefix)) : std::u16string());
+                    BstrGuard bu(ns->href ? utf8_to_u16(reinterpret_cast<const char *>(ns->href)) : std::u16string());
+                    HRESULT hr = vb_ch->startPrefixMapping(&bp.b, &bu.b);
+                    if (hr < 0) return hr;
+                }
+            }
+            std::u16string uri = (use_ns && cur->ns && cur->ns->href) ? utf8_to_u16(reinterpret_cast<const char *>(cur->ns->href)) : std::u16string();
+            std::u16string local = cur->name ? utf8_to_u16(reinterpret_cast<const char *>(cur->name)) : std::u16string();
+            std::u16string qname = local;
+            if (cur->ns && cur->ns->prefix) {
+                qname = utf8_to_u16(reinterpret_cast<const char *>(cur->ns->prefix)) + u":" + local;
+            }
+            if (vb_ch) {
+                ComRef<StandaloneSAXAttributes> bag(new StandaloneSAXAttributes(), false);
+                if (ns_prefixes) {
+                    for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
+                        std::u16string aq = ns->prefix ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(ns->prefix))) : u"xmlns";
+                        std::u16string av = ns->href ? utf8_to_u16(reinterpret_cast<const char *>(ns->href)) : std::u16string();
+                        bag->push(std::u16string(), std::u16string(), std::move(aq), u"CDATA", std::move(av));
+                    }
+                }
+                for (xmlAttrPtr a = cur->properties; a; a = a->next) {
+                    std::u16string au = (use_ns && a->ns && a->ns->href) ? utf8_to_u16(reinterpret_cast<const char *>(a->ns->href)) : std::u16string();
+                    std::u16string al = a->name ? utf8_to_u16(reinterpret_cast<const char *>(a->name)) : std::u16string();
+                    std::u16string aq = (a->ns && a->ns->prefix) ? (utf8_to_u16(reinterpret_cast<const char *>(a->ns->prefix)) + u":" + al) : al;
+                    xmlChar *vc = xmlNodeListGetString(cur->doc, a->children, 1);
+                    std::u16string av = vc ? utf8_to_u16(reinterpret_cast<const char *>(vc)) : std::u16string();
+                    if (vc) xmlFree(vc);
+                    bag->push(std::move(au), std::move(al), std::move(aq), u"CDATA", std::move(av));
+                }
+                IVBSAXAttributes *vb_atts = nullptr;
+                bag->QueryInterface(IID_IVBSAXAttributes, (void **)&vb_atts);
+                ComRef<IVBSAXAttributes> vb_atts_g(vb_atts, false);
+                BstrGuard bu(uri), bl(local), bq(qname);
+                HRESULT hr = vb_ch->startElement(&bu.b, &bl.b, &bq.b, vb_atts);
+                if (hr < 0) return hr;
+            }
+            if (cur->children) {
+                HRESULT hr = walk_vb_sax_node(cur->children, vb_ch, sax_lex, vb_lex, loc, use_ns, ns_prefixes, aborted_flag, depth + 1);
+                if (hr < 0) return hr;
+            }
+            if (vb_ch) {
+                BstrGuard bu(uri), bl(local), bq(qname);
+                HRESULT hr = vb_ch->endElement(&bu.b, &bl.b, &bq.b);
+                if (hr < 0) return hr;
+                if (use_ns) {
+                    for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
+                        BstrGuard bp(ns->prefix ? utf8_to_u16(reinterpret_cast<const char *>(ns->prefix)) : std::u16string());
+                        hr = vb_ch->endPrefixMapping(&bp.b);
+                        if (hr < 0) return hr;
+                    }
+                }
+            }
+        } else if (cur->type == XML_TEXT_NODE) {
+            if (vb_ch && cur->content) {
+                BstrGuard bc(utf8_to_u16(reinterpret_cast<const char *>(cur->content)));
+                HRESULT hr = vb_ch->characters(&bc.b);
+                if (hr < 0) return hr;
+            }
+        } else if (cur->type == XML_CDATA_SECTION_NODE) {
+            if (sax_lex) { HRESULT hr = sax_lex->startCDATA(); if (hr < 0) return hr; }
+            if (vb_lex)  { HRESULT hr = vb_lex->startCDATA();  if (hr < 0) return hr; }
+            if (vb_ch && cur->content) {
+                BstrGuard bc(utf8_to_u16(reinterpret_cast<const char *>(cur->content)));
+                HRESULT hr = vb_ch->characters(&bc.b);
+                if (hr < 0) return hr;
+            }
+            if (sax_lex) { HRESULT hr = sax_lex->endCDATA(); if (hr < 0) return hr; }
+            if (vb_lex)  { HRESULT hr = vb_lex->endCDATA();  if (hr < 0) return hr; }
+        } else if (cur->type == XML_COMMENT_NODE) {
+            std::u16string c = cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string();
+            if (sax_lex) {
+                HRESULT hr = sax_lex->comment(reinterpret_cast<const WCHAR *>(c.c_str()), (int32_t)c.size());
+                if (hr < 0) return hr;
+            }
+            if (vb_lex) {
+                BstrGuard bc(c);
+                HRESULT hr = vb_lex->comment(&bc.b);
+                if (hr < 0) return hr;
+            }
+        } else if (cur->type == XML_PI_NODE) {
+            if (vb_ch) {
+                BstrGuard bt(cur->name ? utf8_to_u16(reinterpret_cast<const char *>(cur->name)) : std::u16string());
+                BstrGuard bd(cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string());
+                HRESULT hr = vb_ch->processingInstruction(&bt.b, &bd.b);
+                if (hr < 0) return hr;
+            }
+        }
+    }
+    return S_OK;
+}
+
+/* ================================================================== PART 3: MSXML SOM (14 INTERFACES) + ParseErrorCollection + IDSOControl */
+
+static const GUID IID_ISchemaStringCollection    = { 0x50EA08B1, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaItemCollection      = { 0x50EA08B2, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaItem                = { 0x50EA08B3, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchema                    = { 0x50EA08B4, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaParticle            = { 0x50EA08B5, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaAttribute           = { 0x50EA08B6, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaElement             = { 0x50EA08B7, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaType                = { 0x50EA08B8, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaComplexType         = { 0x50EA08B9, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaAttributeGroup      = { 0x50EA08BA, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaModelGroup          = { 0x50EA08BB, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaAny                 = { 0x50EA08BC, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaIdentityConstraint  = { 0x50EA08BD, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_ISchemaNotation            = { 0x50EA08BE, 0xDD1B, 0x4664, { 0x9A,0x50,0xC2,0xF4,0x0F,0x4B,0xD7,0x9A } };
+static const GUID IID_IXMLDOMParseErrorCollection = { 0x3EFAA429, 0x272F, 0x11D2, { 0x83,0x6F,0x00,0x00,0xF8,0x7A,0x77,0x82 } };
+static const GUID IID_IDSOControl                = { 0x310AFA62, 0x0575, 0x11D2, { 0x9C,0xA9,0x00,0x60,0xB0,0xEC,0x3D,0x39 } };
+static const GUID CLSID_XMLDSOControl            = { 0x550DDA30, 0x0541, 0x11D2, { 0x9C,0xA9,0x00,0x60,0xB0,0xEC,0x3D,0x39 } };
+
+/* SOM enum constants matching msxml6.idl */
+static constexpr int32_t kSomSchema             = 0x1000;
+static constexpr int32_t kSomAttribute          = 0x1001;
+static constexpr int32_t kSomAttributeGroup     = 0x1002;
+static constexpr int32_t kSomNotation           = 0x1003;
+static constexpr int32_t kSomKey                = 0x1101;
+static constexpr int32_t kSomKeyref             = 0x1102;
+static constexpr int32_t kSomUnique             = 0x1103;
+static constexpr int32_t kSomAnyType            = 0x2000;
+static constexpr int32_t kSomDatatypeAnyType    = 0x2101;
+static constexpr int32_t kSomDatatypeAnyURI     = 0x2102;
+static constexpr int32_t kSomDatatypeBoolean    = 0x2104;
+static constexpr int32_t kSomDatatypeDecimal    = 0x2109;
+static constexpr int32_t kSomDatatypeDouble     = 0x210A;
+static constexpr int32_t kSomDatatypeFloat      = 0x210E;
+static constexpr int32_t kSomDatatypeInt        = 0x2113;
+static constexpr int32_t kSomDatatypeInteger    = 0x2114;
+static constexpr int32_t kSomDatatypeLong       = 0x2116;
+static constexpr int32_t kSomDatatypeString     = 0x2125;
+static constexpr int32_t kSomSimpleType         = 0x2200;
+static constexpr int32_t kSomComplexType        = 0x2400;
+static constexpr int32_t kSomAny                = 0x4001;
+static constexpr int32_t kSomAnyAttribute       = 0x4002;
+static constexpr int32_t kSomElement            = 0x4003;
+static constexpr int32_t kSomAll                = 0x4101;
+static constexpr int32_t kSomChoice             = 0x4102;
+static constexpr int32_t kSomSequence           = 0x4103;
+
+struct ISchema;
+struct ISchemaItem;
+struct ISchemaItemCollection;
+struct ISchemaStringCollection;
+struct ISchemaType;
+struct ISchemaComplexType;
+struct ISchemaParticle;
+struct ISchemaElement;
+struct ISchemaAttribute;
+struct ISchemaAttributeGroup;
+struct ISchemaModelGroup;
+struct ISchemaAny;
+struct ISchemaNotation;
+struct ISchemaIdentityConstraint;
+
+struct ISchemaStringCollection : IDispatch {
+    virtual HRESULT WINAPI get_item(LONG index, BSTR *bstr) = 0;
+    virtual HRESULT WINAPI get_length(LONG *length) = 0;
+    virtual HRESULT WINAPI get__newEnum(IUnknown **ppunk) = 0;
+};
+
+struct ISchemaItemCollection : IDispatch {
+    virtual HRESULT WINAPI get_item(LONG index, ISchemaItem **item) = 0;
+    virtual HRESULT WINAPI itemByName(BSTR name, ISchemaItem **item) = 0;
+    virtual HRESULT WINAPI itemByQName(BSTR name, BSTR namespaceURI, ISchemaItem **item) = 0;
+    virtual HRESULT WINAPI get_length(LONG *length) = 0;
+    virtual HRESULT WINAPI get__newEnum(IUnknown **ppunk) = 0;
+};
+
+struct ISchemaItem : IDispatch {
+    virtual HRESULT WINAPI get_name(BSTR *name) = 0;
+    virtual HRESULT WINAPI get_namespaceURI(BSTR *namespaceURI) = 0;
+    virtual HRESULT WINAPI get_schema(ISchema **schema) = 0;
+    virtual HRESULT WINAPI get_id(BSTR *id) = 0;
+    virtual HRESULT WINAPI get_itemType(int32_t *itemType) = 0;
+    virtual HRESULT WINAPI get_unhandledAttributes(IVBSAXAttributes **attributes) = 0;
+    virtual HRESULT WINAPI writeAnnotation(IUnknown *annotationSink, VARIANT_BOOL *isWritten) = 0;
+};
+
+struct ISchema : ISchemaItem {
+    virtual HRESULT WINAPI get_targetNamespace(BSTR *targetNamespace) = 0;
+    virtual HRESULT WINAPI get_version(BSTR *version) = 0;
+    virtual HRESULT WINAPI get_types(ISchemaItemCollection **types) = 0;
+    virtual HRESULT WINAPI get_elements(ISchemaItemCollection **elements) = 0;
+    virtual HRESULT WINAPI get_attributes(ISchemaItemCollection **attributes) = 0;
+    virtual HRESULT WINAPI get_attributeGroups(ISchemaItemCollection **attributeGroups) = 0;
+    virtual HRESULT WINAPI get_modelGroups(ISchemaItemCollection **modelGroups) = 0;
+    virtual HRESULT WINAPI get_notations(ISchemaItemCollection **notations) = 0;
+    virtual HRESULT WINAPI get_schemaLocations(ISchemaStringCollection **schemaLocations) = 0;
+};
+
+struct ISchemaParticle : ISchemaItem {
+    virtual HRESULT WINAPI get_minOccurs(VARIANT *minOccurs) = 0;
+    virtual HRESULT WINAPI get_maxOccurs(VARIANT *maxOccurs) = 0;
+};
+
+struct ISchemaAttribute : ISchemaItem {
+    virtual HRESULT WINAPI get_type(ISchemaType **type) = 0;
+    virtual HRESULT WINAPI get_scope(ISchemaComplexType **scope) = 0;
+    virtual HRESULT WINAPI get_defaultValue(BSTR *defaultValue) = 0;
+    virtual HRESULT WINAPI get_fixedValue(BSTR *fixedValue) = 0;
+    virtual HRESULT WINAPI get_use(int32_t *use) = 0;
+    virtual HRESULT WINAPI get_isReference(VARIANT_BOOL *reference) = 0;
+};
+
+struct ISchemaElement : ISchemaParticle {
+    virtual HRESULT WINAPI get_type(ISchemaType **type) = 0;
+    virtual HRESULT WINAPI get_scope(ISchemaComplexType **scope) = 0;
+    virtual HRESULT WINAPI get_defaultValue(BSTR *defaultValue) = 0;
+    virtual HRESULT WINAPI get_fixedValue(BSTR *fixedValue) = 0;
+    virtual HRESULT WINAPI get_isNillable(VARIANT_BOOL *nillable) = 0;
+    virtual HRESULT WINAPI get_identityConstraints(ISchemaItemCollection **constraints) = 0;
+    virtual HRESULT WINAPI get_substitutionGroup(ISchemaElement **element) = 0;
+    virtual HRESULT WINAPI get_substitutionGroupExclusions(int32_t *exclusions) = 0;
+    virtual HRESULT WINAPI get_disallowedSubstitutions(int32_t *disallowed) = 0;
+    virtual HRESULT WINAPI get_isAbstract(VARIANT_BOOL *abstract) = 0;
+    virtual HRESULT WINAPI get_isReference(VARIANT_BOOL *reference) = 0;
+};
+
+struct ISchemaType : ISchemaItem {
+    virtual HRESULT WINAPI get_baseTypes(ISchemaItemCollection **baseTypes) = 0;
+    virtual HRESULT WINAPI get_final(int32_t *final) = 0;
+    virtual HRESULT WINAPI get_variety(int32_t *variety) = 0;
+    virtual HRESULT WINAPI get_derivedBy(int32_t *derivedBy) = 0;
+    virtual HRESULT WINAPI isValid(BSTR data, VARIANT_BOOL *valid) = 0;
+    virtual HRESULT WINAPI get_minExclusive(BSTR *minExclusive) = 0;
+    virtual HRESULT WINAPI get_minInclusive(BSTR *minInclusive) = 0;
+    virtual HRESULT WINAPI get_maxExclusive(BSTR *maxExclusive) = 0;
+    virtual HRESULT WINAPI get_maxInclusive(BSTR *maxInclusive) = 0;
+    virtual HRESULT WINAPI get_totalDigits(VARIANT *totalDigits) = 0;
+    virtual HRESULT WINAPI get_fractionDigits(VARIANT *fractionDigits) = 0;
+    virtual HRESULT WINAPI get_length(VARIANT *length) = 0;
+    virtual HRESULT WINAPI get_minLength(VARIANT *minLength) = 0;
+    virtual HRESULT WINAPI get_maxLength(VARIANT *maxLength) = 0;
+    virtual HRESULT WINAPI get_enumeration(ISchemaStringCollection **enumeration) = 0;
+    virtual HRESULT WINAPI get_whitespace(int32_t *whitespace) = 0;
+    virtual HRESULT WINAPI get_patterns(ISchemaStringCollection **patterns) = 0;
+};
+
+struct ISchemaComplexType : ISchemaType {
+    virtual HRESULT WINAPI get_isAbstract(VARIANT_BOOL *abstract) = 0;
+    virtual HRESULT WINAPI get_anyAttribute(ISchemaAny **anyAttribute) = 0;
+    virtual HRESULT WINAPI get_attributes(ISchemaItemCollection **attributes) = 0;
+    virtual HRESULT WINAPI get_contentType(int32_t *contentType) = 0;
+    virtual HRESULT WINAPI get_contentModel(ISchemaModelGroup **contentModel) = 0;
+    virtual HRESULT WINAPI get_prohibitedSubstitutions(int32_t *prohibited) = 0;
+};
+
+struct ISchemaAttributeGroup : ISchemaItem {
+    virtual HRESULT WINAPI get_anyAttribute(ISchemaAny **anyAttribute) = 0;
+    virtual HRESULT WINAPI get_attributes(ISchemaItemCollection **attributes) = 0;
+};
+
+struct ISchemaModelGroup : ISchemaParticle {
+    virtual HRESULT WINAPI get_particles(ISchemaItemCollection **particles) = 0;
+};
+
+struct ISchemaAny : ISchemaParticle {
+    virtual HRESULT WINAPI get_namespaces(ISchemaStringCollection **namespaces) = 0;
+    virtual HRESULT WINAPI get_processContents(int32_t *processContents) = 0;
+};
+
+struct ISchemaNotation : ISchemaItem {
+    virtual HRESULT WINAPI get_systemIdentifier(BSTR *uri) = 0;
+    virtual HRESULT WINAPI get_publicIdentifier(BSTR *uri) = 0;
+};
+
+struct ISchemaIdentityConstraint : ISchemaItem {
+    virtual HRESULT WINAPI get_selector(BSTR *selector) = 0;
+    virtual HRESULT WINAPI get_fields(ISchemaStringCollection **fields) = 0;
+    virtual HRESULT WINAPI get_referencedKey(ISchemaIdentityConstraint **key) = 0;
+};
+
+/* --- Immutable SOM data model (cycle-free; shared_ptr owned by every COM wrapper) --- */
+struct SomModel;
+struct SomTypeData;
+struct SomAttrData;
+struct SomElementData;
+struct SomModelGroupData;
+struct SomAnyData;
+struct SomAttrGroupData;
+struct SomNotationData;
+struct SomIdConstraintData;
+
+struct SomBaseData {
+    std::string name;
+    std::string ns_uri;
+    std::string id;
+    int32_t item_type = 0;
+    std::string annotation_xml;
+};
+
+struct SomAnyData : SomBaseData {
+    int32_t min_occurs = 1;
+    int32_t max_occurs = 1; /* -1 = unbounded */
+    std::vector<std::string> namespaces;
+    int32_t process_contents = 3; /* SCHEMAPROCESSCONTENTS_STRICT */
+};
+
+struct SomIdConstraintData : SomBaseData {
+    std::string selector;
+    std::vector<std::string> fields;
+    std::string refer_name;
+    std::weak_ptr<SomIdConstraintData> ref_key;
+};
+
+struct SomNotationData : SomBaseData {
+    std::string sys_id;
+    std::string pub_id;
+};
+
+struct SomAttrData : SomBaseData {
+    std::string type_name;
+    std::shared_ptr<SomTypeData> type;
+    std::string default_val; bool has_default = false;
+    std::string fixed_val;   bool has_fixed = false;
+    int32_t use = 0; /* SCHEMAUSE_OPTIONAL */
+    bool is_ref = false;
+};
+
+struct SomAttrGroupData : SomBaseData {
+    std::shared_ptr<SomAnyData> any_attr;
+    std::vector<std::shared_ptr<SomAttrData>> attrs;
+};
+
+struct SomParticleRef {
+    enum Kind { Elem, Group, Any } kind;
+    std::shared_ptr<SomElementData> elem;
+    std::shared_ptr<SomModelGroupData> group;
+    std::shared_ptr<SomAnyData> any;
+};
+
+struct SomModelGroupData : SomBaseData {
+    int32_t min_occurs = 1;
+    int32_t max_occurs = 1;
+    std::vector<SomParticleRef> particles;
+};
+
+struct SomTypeData : SomBaseData {
+    bool is_complex = false;
+    std::string base_type_name;
+    std::vector<std::shared_ptr<SomTypeData>> base_types;
+    int32_t final_flags = 0;
+    int32_t variety = 0; /* SCHEMATYPEVARIETY_ATOMIC */
+    int32_t derived_by = 0;
+    std::string min_excl; bool has_min_excl = false;
+    std::string min_incl; bool has_min_incl = false;
+    std::string max_excl; bool has_max_excl = false;
+    std::string max_incl; bool has_max_incl = false;
+    int32_t total_digits = -1;
+    int32_t fraction_digits = -1;
+    int32_t length = -1;
+    int32_t min_length = -1;
+    int32_t max_length = -1;
+    std::vector<std::string> enumerations;
+    int32_t whitespace = -1; /* SCHEMAWHITESPACE_NONE */
+    std::vector<std::string> patterns;
+    /* ComplexType fields */
+    bool is_abstract = false;
+    std::shared_ptr<SomAnyData> any_attr;
+    std::vector<std::shared_ptr<SomAttrData>> attrs;
+    int32_t content_type = 0; /* SCHEMACONTENTTYPE_EMPTY */
+    std::shared_ptr<SomModelGroupData> content_model;
+    int32_t prohibited_subs = 0;
+};
+
+struct SomElementData : SomBaseData {
+    int32_t min_occurs = 1;
+    int32_t max_occurs = 1;
+    std::string type_name;
+    std::shared_ptr<SomTypeData> type;
+    std::string default_val; bool has_default = false;
+    std::string fixed_val;   bool has_fixed = false;
+    bool is_nillable = false;
+    std::vector<std::shared_ptr<SomIdConstraintData>> id_constraints;
+    std::string subst_group_name;
+    std::weak_ptr<SomElementData> subst_group;
+    int32_t subst_exclusions = 0;
+    int32_t disallowed_subs = 0;
+    bool is_abstract = false;
+    bool is_ref = false;
+};
+
+struct SomModel {
+    std::string target_ns;
+    std::string version;
+    std::string id;
+    std::string annotation_xml;
+    std::vector<std::shared_ptr<SomTypeData>> types;
+    std::vector<std::shared_ptr<SomElementData>> elements;
+    std::vector<std::shared_ptr<SomAttrData>> attributes;
+    std::vector<std::shared_ptr<SomAttrGroupData>> attr_groups;
+    std::vector<std::shared_ptr<SomModelGroupData>> model_groups;
+    std::vector<std::shared_ptr<SomNotationData>> notations;
+    std::vector<std::string> schema_locations;
+    std::map<std::string, std::shared_ptr<SomTypeData>> builtin_types;
+};
+
+static ISchema *wrap_schema(const std::shared_ptr<SomModel> &m);
+static ISchemaItem *wrap_type(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomTypeData> &d);
+static ISchemaItem *wrap_element(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomElementData> &d);
+static ISchemaItem *wrap_attr(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrData> &d);
+static ISchemaItem *wrap_attr_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrGroupData> &d);
+static ISchemaItem *wrap_model_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomModelGroupData> &d);
+static ISchemaItem *wrap_any(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAnyData> &d);
+static ISchemaItem *wrap_notation(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomNotationData> &d);
+static ISchemaItem *wrap_id_constraint(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomIdConstraintData> &d);
+
+/* --- ISchemaStringCollection --- */
+class SchemaStringCollectionObj final : public ISchemaStringCollection {
+    LONG refs_ = 1;
+    std::vector<std::u16string> items_;
+    ~SchemaStringCollectionObj() = default;
+public:
+    explicit SchemaStringCollectionObj(const std::vector<std::string> &v)
+    {
+        items_.reserve(v.size());
+        for (const auto &s : v) items_.push_back(utf8_to_u16(s.c_str(), (int)s.size()));
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaStringCollection) {
+            AddRef(); *out = static_cast<ISchemaStringCollection *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_item(LONG index, BSTR *bstr) override
+    {
+        if (!bstr || !tt_mem_writable(bstr, sizeof(BSTR))) return E_POINTER_;
+        if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG_;
+        return out_bstr(bstr, items_[(size_t)index]);
+    }
+    HRESULT WINAPI get_length(LONG *length) override
+    {
+        if (!length || !tt_mem_writable(length, sizeof(LONG))) return E_POINTER_;
+        *length = (LONG)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI get__newEnum(IUnknown **ppunk) override
+    {
+        if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER_;
+        *ppunk = new StringVariantEnum(items_);
+        return S_OK;
+    }
+};
+
+/* --- ISchemaItemCollection --- */
+class SchemaItemCollectionObj final : public ISchemaItemCollection {
+    struct Entry { std::string name; std::string ns; ComRef<ISchemaItem> item; };
+    LONG refs_ = 1;
+    std::vector<Entry> items_;
+    ~SchemaItemCollectionObj() = default;
+public:
+    void add(std::string name, std::string ns, ISchemaItem *item)
+    {
+        if (item) items_.push_back({ std::move(name), std::move(ns), ComRef<ISchemaItem>(item, false) });
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItemCollection) {
+            AddRef(); *out = static_cast<ISchemaItemCollection *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_item(LONG index, ISchemaItem **item) override
+    {
+        if (!item || !tt_mem_writable(item, sizeof(void *))) return E_POINTER_;
+        *item = nullptr;
+        if (index < 0 || (size_t)index >= items_.size()) return E_INVALIDARG_;
+        ISchemaItem *p = items_[(size_t)index].item.get();
+        p->AddRef();
+        *item = p;
+        return S_OK;
+    }
+    HRESULT WINAPI itemByName(BSTR name, ISchemaItem **item) override
+    {
+        if (!item || !tt_mem_writable(item, sizeof(void *))) return E_POINTER_;
+        *item = nullptr;
+        std::u16string n16;
+        if (!safe_read_wstr(name, &n16, false)) return E_INVALIDARG_;
+        std::string n = u16_to_utf8(n16);
+        for (auto &e : items_) {
+            if (e.name == n) { e.item->AddRef(); *item = e.item.get(); return S_OK; }
+        }
+        return E_INVALIDARG_;
+    }
+    HRESULT WINAPI itemByQName(BSTR name, BSTR namespaceURI, ISchemaItem **item) override
+    {
+        if (!item || !tt_mem_writable(item, sizeof(void *))) return E_POINTER_;
+        *item = nullptr;
+        std::u16string n16, u16;
+        if (!safe_read_wstr(name, &n16, false) || !safe_read_wstr(namespaceURI, &u16, true)) return E_INVALIDARG_;
+        std::string n = u16_to_utf8(n16), u = u16_to_utf8(u16);
+        for (auto &e : items_) {
+            if (e.name == n && e.ns == u) { e.item->AddRef(); *item = e.item.get(); return S_OK; }
+        }
+        return E_INVALIDARG_;
+    }
+    HRESULT WINAPI get_length(LONG *length) override
+    {
+        if (!length || !tt_mem_writable(length, sizeof(LONG))) return E_POINTER_;
+        *length = (LONG)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI get__newEnum(IUnknown **ppunk) override
+    {
+        if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER_;
+        std::vector<ComRef<IDispatch>> disp;
+        disp.reserve(items_.size());
+        for (auto &e : items_) disp.emplace_back(static_cast<IDispatch *>(e.item.get()), true);
+        *ppunk = new DispatchVariantEnum(std::move(disp));
+        return S_OK;
+    }
+};
+
+/* Common CRTP helper for SOM items inheriting ISchemaItem */
+template <class Iface>
+class SomItemBase : public Iface {
+protected:
+    LONG refs_ = 1;
+    std::shared_ptr<SomModel> model_;
+    SomBaseData base_;
+    SomItemBase(std::shared_ptr<SomModel> m, SomBaseData b) : model_(std::move(m)), base_(std::move(b)) {}
+    ~SomItemBase() = default;
+public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_name(BSTR *name) override { return out_bstr_utf8(name, base_.name); }
+    HRESULT WINAPI get_namespaceURI(BSTR *ns) override { return out_bstr_utf8(ns, base_.ns_uri); }
+    HRESULT WINAPI get_schema(ISchema **schema) override
+    {
+        if (!schema || !tt_mem_writable(schema, sizeof(void *))) return E_POINTER_;
+        *schema = wrap_schema(model_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_id(BSTR *id) override { return out_bstr_optional(id, base_.id, !base_.id.empty()); }
+    HRESULT WINAPI get_itemType(int32_t *itemType) override
+    {
+        if (!itemType || !tt_mem_writable(itemType, sizeof(int32_t))) return E_POINTER_;
+        *itemType = base_.item_type;
+        return S_OK;
+    }
+    HRESULT WINAPI get_unhandledAttributes(IVBSAXAttributes **attributes) override
+    {
+        if (!attributes || !tt_mem_writable(attributes, sizeof(void *))) return E_POINTER_;
+        ComRef<StandaloneSAXAttributes> bag(new StandaloneSAXAttributes(), false);
+        return bag->QueryInterface(IID_IVBSAXAttributes, reinterpret_cast<void **>(attributes));
+    }
+    HRESULT WINAPI writeAnnotation(IUnknown *annotationSink, VARIANT_BOOL *isWritten) override
+    {
+        if (!isWritten || !tt_mem_writable(isWritten, sizeof(VARIANT_BOOL))) return E_POINTER_;
+        if (annotationSink && !probe_vtable(annotationSink, 3)) return E_INVALIDARG_;
+        *isWritten = (!base_.annotation_xml.empty() && annotationSink) ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+};
+
+static HRESULT out_occurs(int32_t val, VARIANT *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER_;
+    tt_VariantInit(out);
+    out->vt = VT_I4;
+    out->lVal = (LONG)val;
+    return S_OK;
+}
+
+static HRESULT out_opt_i4(int32_t val, VARIANT *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER_;
+    tt_VariantInit(out);
+    if (val < 0) { out->vt = VT_EMPTY; return S_OK; }
+    out->vt = VT_I4;
+    out->lVal = (LONG)val;
+    return S_OK;
+}
+
+/* --- Concrete SOM COM classes --- */
+class SchemaObj final : public SomItemBase<ISchema> {
+    ~SchemaObj() = default;
+public:
+    explicit SchemaObj(std::shared_ptr<SomModel> m)
+        : SomItemBase<ISchema>(m, SomBaseData{ "", m->target_ns, m->id, kSomSchema, m->annotation_xml }) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchema) {
+            AddRef(); *out = static_cast<ISchema *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_targetNamespace(BSTR *ns) override { return out_bstr_utf8(ns, model_->target_ns); }
+    HRESULT WINAPI get_version(BSTR *v) override { return out_bstr_utf8(v, model_->version); }
+    HRESULT WINAPI get_types(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &t : model_->types) col->add(t->name, t->ns_uri, wrap_type(model_, t));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_elements(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &e : model_->elements) col->add(e->name, e->ns_uri, wrap_element(model_, e));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &a : model_->attributes) col->add(a->name, a->ns_uri, wrap_attr(model_, a));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_attributeGroups(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &g : model_->attr_groups) col->add(g->name, g->ns_uri, wrap_attr_group(model_, g));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_modelGroups(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &g : model_->model_groups) col->add(g->name, g->ns_uri, wrap_model_group(model_, g));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_notations(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &n : model_->notations) col->add(n->name, n->ns_uri, wrap_notation(model_, n));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_schemaLocations(ISchemaStringCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = new SchemaStringCollectionObj(model_->schema_locations);
+        return S_OK;
+    }
+};
+
+static bool som_validate_value(const SomTypeData &t, const std::string &s)
+{
+    if (!t.enumerations.empty()) {
+        if (std::find(t.enumerations.begin(), t.enumerations.end(), s) == t.enumerations.end())
+            return false;
+    }
+    if (t.length >= 0 && (int32_t)s.size() != t.length) return false;
+    if (t.min_length >= 0 && (int32_t)s.size() < t.min_length) return false;
+    if (t.max_length >= 0 && (int32_t)s.size() > t.max_length) return false;
+
+    int32_t ty = t.item_type;
+    if (ty == kSomSimpleType && !t.base_types.empty()) ty = t.base_types[0]->item_type;
+
+    if (ty == kSomDatatypeBoolean) {
+        return s == "true" || s == "false" || s == "1" || s == "0";
+    }
+    if (ty == kSomDatatypeInt || ty == kSomDatatypeInteger || ty == kSomDatatypeLong) {
+        if (s.empty()) return false;
+        char *end = nullptr;
+        long long v = strtoll(s.c_str(), &end, 10);
+        if (!end || *end != '\0') return false;
+        if (t.has_min_incl && v < strtoll(t.min_incl.c_str(), nullptr, 10)) return false;
+        if (t.has_max_incl && v > strtoll(t.max_incl.c_str(), nullptr, 10)) return false;
+        if (t.has_min_excl && v <= strtoll(t.min_excl.c_str(), nullptr, 10)) return false;
+        if (t.has_max_excl && v >= strtoll(t.max_excl.c_str(), nullptr, 10)) return false;
+        return true;
+    }
+    if (ty == kSomDatatypeDecimal || ty == kSomDatatypeDouble || ty == kSomDatatypeFloat) {
+        if (s.empty()) return false;
+        char *end = nullptr;
+        double v = strtod(s.c_str(), &end);
+        if (!end || *end != '\0' || isnan(v)) return false;
+        if (t.has_min_incl && v < strtod(t.min_incl.c_str(), nullptr)) return false;
+        if (t.has_max_incl && v > strtod(t.max_incl.c_str(), nullptr)) return false;
+        if (t.has_min_excl && v <= strtod(t.min_excl.c_str(), nullptr)) return false;
+        if (t.has_max_excl && v >= strtod(t.max_excl.c_str(), nullptr)) return false;
+        return true;
+    }
+    return true;
+}
+
+class SchemaComplexTypeObj final : public SomItemBase<ISchemaComplexType> {
+    std::shared_ptr<SomTypeData> d_;
+    ~SchemaComplexTypeObj() = default;
+public:
+    SchemaComplexTypeObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomTypeData> d)
+        : SomItemBase<ISchemaComplexType>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaType) {
+            AddRef(); *out = static_cast<ISchemaType *>(this); return S_OK;
+        }
+        if (d_->is_complex && iid == IID_ISchemaComplexType) {
+            AddRef(); *out = static_cast<ISchemaComplexType *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    /* ISchemaType */
+    HRESULT WINAPI get_baseTypes(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &bt : d_->base_types) col->add(bt->name, bt->ns_uri, wrap_type(model_, bt));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_final(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->final_flags; return S_OK; }
+    HRESULT WINAPI get_variety(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->variety; return S_OK; }
+    HRESULT WINAPI get_derivedBy(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->derived_by; return S_OK; }
+    HRESULT WINAPI isValid(BSTR data, VARIANT_BOOL *valid) override
+    {
+        if (!valid || !tt_mem_writable(valid, sizeof(VARIANT_BOOL))) return E_POINTER_;
+        std::u16string s;
+        if (!safe_read_wstr(data, &s, true)) return E_INVALIDARG_;
+        *valid = som_validate_value(*d_, u16_to_utf8(s)) ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI get_minExclusive(BSTR *v) override { return out_bstr_optional(v, d_->min_excl, d_->has_min_excl); }
+    HRESULT WINAPI get_minInclusive(BSTR *v) override { return out_bstr_optional(v, d_->min_incl, d_->has_min_incl); }
+    HRESULT WINAPI get_maxExclusive(BSTR *v) override { return out_bstr_optional(v, d_->max_excl, d_->has_max_excl); }
+    HRESULT WINAPI get_maxInclusive(BSTR *v) override { return out_bstr_optional(v, d_->max_incl, d_->has_max_incl); }
+    HRESULT WINAPI get_totalDigits(VARIANT *v) override { return out_opt_i4(d_->total_digits, v); }
+    HRESULT WINAPI get_fractionDigits(VARIANT *v) override { return out_opt_i4(d_->fraction_digits, v); }
+    HRESULT WINAPI get_length(VARIANT *v) override { return out_opt_i4(d_->length, v); }
+    HRESULT WINAPI get_minLength(VARIANT *v) override { return out_opt_i4(d_->min_length, v); }
+    HRESULT WINAPI get_maxLength(VARIANT *v) override { return out_opt_i4(d_->max_length, v); }
+    HRESULT WINAPI get_enumeration(ISchemaStringCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = new SchemaStringCollectionObj(d_->enumerations);
+        return S_OK;
+    }
+    HRESULT WINAPI get_whitespace(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->whitespace; return S_OK; }
+    HRESULT WINAPI get_patterns(ISchemaStringCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = new SchemaStringCollectionObj(d_->patterns);
+        return S_OK;
+    }
+
+    /* ISchemaComplexType */
+    HRESULT WINAPI get_isAbstract(VARIANT_BOOL *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER_;
+        *v = d_->is_abstract ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI get_anyAttribute(ISchemaAny **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = d_->any_attr ? static_cast<ISchemaAny *>(wrap_any(model_, d_->any_attr)) : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &a : d_->attrs) col->add(a->name, a->ns_uri, wrap_attr(model_, a));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_contentType(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->content_type; return S_OK; }
+    HRESULT WINAPI get_contentModel(ISchemaModelGroup **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = d_->content_model ? static_cast<ISchemaModelGroup *>(wrap_model_group(model_, d_->content_model)) : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_prohibitedSubstitutions(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->prohibited_subs; return S_OK; }
+};
+
+class SchemaElementObj final : public SomItemBase<ISchemaElement> {
+    std::shared_ptr<SomElementData> d_;
+    ~SchemaElementObj() = default;
+public:
+    SchemaElementObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomElementData> d)
+        : SomItemBase<ISchemaElement>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem ||
+            iid == IID_ISchemaParticle || iid == IID_ISchemaElement) {
+            AddRef(); *out = static_cast<ISchemaElement *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_minOccurs(VARIANT *v) override { return out_occurs(d_->min_occurs, v); }
+    HRESULT WINAPI get_maxOccurs(VARIANT *v) override { return out_occurs(d_->max_occurs, v); }
+    HRESULT WINAPI get_type(ISchemaType **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = d_->type ? static_cast<ISchemaType *>(wrap_type(model_, d_->type)) : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_scope(ISchemaComplexType **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_defaultValue(BSTR *v) override { return out_bstr_optional(v, d_->default_val, d_->has_default); }
+    HRESULT WINAPI get_fixedValue(BSTR *v) override { return out_bstr_optional(v, d_->fixed_val, d_->has_fixed); }
+    HRESULT WINAPI get_isNillable(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, 2)) return E_POINTER_; *v = d_->is_nillable ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_identityConstraints(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &ic : d_->id_constraints) col->add(ic->name, ic->ns_uri, wrap_id_constraint(model_, ic));
+        *out = col;
+        return S_OK;
+    }
+    HRESULT WINAPI get_substitutionGroup(ISchemaElement **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto sg = d_->subst_group.lock();
+        *out = sg ? static_cast<ISchemaElement *>(wrap_element(model_, sg)) : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_substitutionGroupExclusions(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->subst_exclusions; return S_OK; }
+    HRESULT WINAPI get_disallowedSubstitutions(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->disallowed_subs; return S_OK; }
+    HRESULT WINAPI get_isAbstract(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, 2)) return E_POINTER_; *v = d_->is_abstract ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_isReference(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, 2)) return E_POINTER_; *v = d_->is_ref ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+};
+
+class SchemaAttributeObj final : public SomItemBase<ISchemaAttribute> {
+    std::shared_ptr<SomAttrData> d_;
+    ~SchemaAttributeObj() = default;
+public:
+    SchemaAttributeObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomAttrData> d)
+        : SomItemBase<ISchemaAttribute>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaAttribute) {
+            AddRef(); *out = static_cast<ISchemaAttribute *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_type(ISchemaType **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = d_->type ? static_cast<ISchemaType *>(wrap_type(model_, d_->type)) : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_scope(ISchemaComplexType **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_defaultValue(BSTR *v) override { return out_bstr_optional(v, d_->default_val, d_->has_default); }
+    HRESULT WINAPI get_fixedValue(BSTR *v) override { return out_bstr_optional(v, d_->fixed_val, d_->has_fixed); }
+    HRESULT WINAPI get_use(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->use; return S_OK; }
+    HRESULT WINAPI get_isReference(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, 2)) return E_POINTER_; *v = d_->is_ref ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
+};
+
+class SchemaAttributeGroupObj final : public SomItemBase<ISchemaAttributeGroup> {
+    std::shared_ptr<SomAttrGroupData> d_;
+    ~SchemaAttributeGroupObj() = default;
+public:
+    SchemaAttributeGroupObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomAttrGroupData> d)
+        : SomItemBase<ISchemaAttributeGroup>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaAttributeGroup) {
+            AddRef(); *out = static_cast<ISchemaAttributeGroup *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_anyAttribute(ISchemaAny **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = d_->any_attr ? static_cast<ISchemaAny *>(wrap_any(model_, d_->any_attr)) : nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &a : d_->attrs) col->add(a->name, a->ns_uri, wrap_attr(model_, a));
+        *out = col;
+        return S_OK;
+    }
+};
+
+class SchemaModelGroupObj final : public SomItemBase<ISchemaModelGroup> {
+    std::shared_ptr<SomModelGroupData> d_;
+    ~SchemaModelGroupObj() = default;
+public:
+    SchemaModelGroupObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomModelGroupData> d)
+        : SomItemBase<ISchemaModelGroup>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem ||
+            iid == IID_ISchemaParticle || iid == IID_ISchemaModelGroup) {
+            AddRef(); *out = static_cast<ISchemaModelGroup *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_minOccurs(VARIANT *v) override { return out_occurs(d_->min_occurs, v); }
+    HRESULT WINAPI get_maxOccurs(VARIANT *v) override { return out_occurs(d_->max_occurs, v); }
+    HRESULT WINAPI get_particles(ISchemaItemCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto *col = new SchemaItemCollectionObj();
+        for (auto &p : d_->particles) {
+            if (p.kind == SomParticleRef::Elem && p.elem) col->add(p.elem->name, p.elem->ns_uri, wrap_element(model_, p.elem));
+            else if (p.kind == SomParticleRef::Group && p.group) col->add(p.group->name, p.group->ns_uri, wrap_model_group(model_, p.group));
+            else if (p.kind == SomParticleRef::Any && p.any) col->add(p.any->name, p.any->ns_uri, wrap_any(model_, p.any));
+        }
+        *out = col;
+        return S_OK;
+    }
+};
+
+class SchemaAnyObj final : public SomItemBase<ISchemaAny> {
+    std::shared_ptr<SomAnyData> d_;
+    ~SchemaAnyObj() = default;
+public:
+    SchemaAnyObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomAnyData> d)
+        : SomItemBase<ISchemaAny>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem ||
+            iid == IID_ISchemaParticle || iid == IID_ISchemaAny) {
+            AddRef(); *out = static_cast<ISchemaAny *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_minOccurs(VARIANT *v) override { return out_occurs(d_->min_occurs, v); }
+    HRESULT WINAPI get_maxOccurs(VARIANT *v) override { return out_occurs(d_->max_occurs, v); }
+    HRESULT WINAPI get_namespaces(ISchemaStringCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = new SchemaStringCollectionObj(d_->namespaces);
+        return S_OK;
+    }
+    HRESULT WINAPI get_processContents(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->process_contents; return S_OK; }
+};
+
+class SchemaNotationObj final : public SomItemBase<ISchemaNotation> {
+    std::shared_ptr<SomNotationData> d_;
+    ~SchemaNotationObj() = default;
+public:
+    SchemaNotationObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomNotationData> d)
+        : SomItemBase<ISchemaNotation>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaNotation) {
+            AddRef(); *out = static_cast<ISchemaNotation *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_systemIdentifier(BSTR *v) override { return out_bstr_optional(v, d_->sys_id, !d_->sys_id.empty()); }
+    HRESULT WINAPI get_publicIdentifier(BSTR *v) override { return out_bstr_optional(v, d_->pub_id, !d_->pub_id.empty()); }
+};
+
+class SchemaIdentityConstraintObj final : public SomItemBase<ISchemaIdentityConstraint> {
+    std::shared_ptr<SomIdConstraintData> d_;
+    ~SchemaIdentityConstraintObj() = default;
+public:
+    SchemaIdentityConstraintObj(std::shared_ptr<SomModel> m, std::shared_ptr<SomIdConstraintData> d)
+        : SomItemBase<ISchemaIdentityConstraint>(std::move(m), *d), d_(std::move(d)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaIdentityConstraint) {
+            AddRef(); *out = static_cast<ISchemaIdentityConstraint *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI get_selector(BSTR *v) override { return out_bstr_utf8(v, d_->selector); }
+    HRESULT WINAPI get_fields(ISchemaStringCollection **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        *out = new SchemaStringCollectionObj(d_->fields);
+        return S_OK;
+    }
+    HRESULT WINAPI get_referencedKey(ISchemaIdentityConstraint **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+        auto rk = d_->ref_key.lock();
+        *out = rk ? static_cast<ISchemaIdentityConstraint *>(wrap_id_constraint(model_, rk)) : nullptr;
+        return S_OK;
+    }
+};
+
+static ISchema *wrap_schema(const std::shared_ptr<SomModel> &m) { return new SchemaObj(m); }
+static ISchemaItem *wrap_type(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomTypeData> &d) { return new SchemaComplexTypeObj(m, d); }
+static ISchemaItem *wrap_element(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomElementData> &d) { return new SchemaElementObj(m, d); }
+static ISchemaItem *wrap_attr(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrData> &d) { return new SchemaAttributeObj(m, d); }
+static ISchemaItem *wrap_attr_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrGroupData> &d) { return new SchemaAttributeGroupObj(m, d); }
+static ISchemaItem *wrap_model_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomModelGroupData> &d) { return new SchemaModelGroupObj(m, d); }
+static ISchemaItem *wrap_any(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAnyData> &d) { return new SchemaAnyObj(m, d); }
+static ISchemaItem *wrap_notation(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomNotationData> &d) { return new SchemaNotationObj(m, d); }
+static ISchemaItem *wrap_id_constraint(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomIdConstraintData> &d) { return new SchemaIdentityConstraintObj(m, d); }
+
+/* --- XSD libxml2 -> SomModel builder --- */
+static std::string xsd_attr(xmlNodePtr n, const char *name, bool *present = nullptr)
+{
+    xmlChar *v = xmlGetNoNsProp(n, reinterpret_cast<const xmlChar *>(name));
+    if (!v) { if (present) *present = false; return {}; }
+    if (present) *present = true;
+    std::string s(reinterpret_cast<const char *>(v));
+    xmlFree(v);
+    return s;
+}
+
+static bool is_xsd_elem(xmlNodePtr n, const char *local)
+{
+    return n && n->type == XML_ELEMENT_NODE && n->name && !strcmp(reinterpret_cast<const char *>(n->name), local);
+}
+
+static std::string strip_prefix(const std::string &qn)
+{
+    size_t c = qn.find(':');
+    return (c == std::string::npos) ? qn : qn.substr(c + 1);
+}
+
+static int32_t parse_occurs(const std::string &s, int32_t def)
+{
+    if (s.empty()) return def;
+    if (s == "unbounded") return -1;
+    return (int32_t)strtol(s.c_str(), nullptr, 10);
+}
+
+static int32_t parse_process_contents(const std::string &s)
+{
+    if (s == "skip") return 1;
+    if (s == "lax") return 2;
+    return 3; /* strict */
+}
+
+static std::shared_ptr<SomTypeData> get_or_make_builtin_type(SomModel &m, const std::string &local)
+{
+    auto it = m.builtin_types.find(local);
+    if (it != m.builtin_types.end()) return it->second;
+    auto t = std::make_shared<SomTypeData>();
+    t->name = local;
+    t->ns_uri = "http://www.w3.org/2001/XMLSchema";
+    t->is_complex = false;
+    t->variety = 0; /* atomic */
+    if (local == "string") t->item_type = kSomDatatypeString;
+    else if (local == "int") t->item_type = kSomDatatypeInt;
+    else if (local == "integer") t->item_type = kSomDatatypeInteger;
+    else if (local == "long") t->item_type = kSomDatatypeLong;
+    else if (local == "boolean") t->item_type = kSomDatatypeBoolean;
+    else if (local == "decimal") t->item_type = kSomDatatypeDecimal;
+    else if (local == "double") t->item_type = kSomDatatypeDouble;
+    else if (local == "float") t->item_type = kSomDatatypeFloat;
+    else if (local == "anyURI") t->item_type = kSomDatatypeAnyURI;
+    else t->item_type = kSomDatatypeAnyType;
+    m.builtin_types[local] = t;
+    return t;
+}
+
+static std::shared_ptr<SomTypeData> resolve_type_ref(SomModel &m, const std::string &qname)
+{
+    if (qname.empty()) return get_or_make_builtin_type(m, "anyType");
+    std::string local = strip_prefix(qname);
+    for (auto &t : m.types) {
+        if (t->name == local) return t;
+    }
+    return get_or_make_builtin_type(m, local);
+}
+
+static std::shared_ptr<SomAnyData> parse_xsd_any(xmlNodePtr n, const std::string &ns, bool is_attr)
+{
+    auto a = std::make_shared<SomAnyData>();
+    a->ns_uri = ns;
+    a->id = xsd_attr(n, "id");
+    a->item_type = is_attr ? kSomAnyAttribute : kSomAny;
+    a->min_occurs = parse_occurs(xsd_attr(n, "minOccurs"), 1);
+    a->max_occurs = parse_occurs(xsd_attr(n, "maxOccurs"), 1);
+    a->process_contents = parse_process_contents(xsd_attr(n, "processContents"));
+    std::string nss = xsd_attr(n, "namespace");
+    if (nss.empty()) a->namespaces.push_back("##any");
+    else {
+        size_t p = 0;
+        while (p < nss.size()) {
+            while (p < nss.size() && isspace((unsigned char)nss[p])) p++;
+            size_t q = p;
+            while (q < nss.size() && !isspace((unsigned char)nss[q])) q++;
+            if (q > p) a->namespaces.push_back(nss.substr(p, q - p));
+            p = q;
+        }
+    }
+    return a;
+}
+
+static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, const std::string &ns, int depth);
+static std::shared_ptr<SomModelGroupData> parse_xsd_model_group(SomModel &m, xmlNodePtr n, const std::string &ns, int depth);
+static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr n, const std::string &ns, int depth);
+
+static std::shared_ptr<SomAttrData> parse_xsd_attr(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
+{
+    auto a = std::make_shared<SomAttrData>();
+    a->ns_uri = ns;
+    a->id = xsd_attr(n, "id");
+    a->item_type = kSomAttribute;
+    std::string ref = xsd_attr(n, "ref");
+    if (!ref.empty()) {
+        a->name = strip_prefix(ref);
+        a->is_ref = true;
+    } else {
+        a->name = xsd_attr(n, "name");
+    }
+    a->default_val = xsd_attr(n, "default", &a->has_default);
+    a->fixed_val = xsd_attr(n, "fixed", &a->has_fixed);
+    std::string use = xsd_attr(n, "use");
+    if (use == "required") a->use = 2;
+    else if (use == "prohibited") a->use = 1;
+    else a->use = 0;
+    a->type_name = xsd_attr(n, "type");
+    if (depth < 16) {
+        for (xmlNodePtr c = n->children; c; c = c->next) {
+            if (is_xsd_elem(c, "simpleType")) a->type = parse_xsd_type(m, c, ns, depth + 1);
+        }
+    }
+    if (!a->type) a->type = resolve_type_ref(m, a->type_name.empty() ? "string" : a->type_name);
+    return a;
+}
+
+static std::shared_ptr<SomIdConstraintData> parse_xsd_id_constraint(xmlNodePtr n, const std::string &ns, int32_t kind)
+{
+    auto ic = std::make_shared<SomIdConstraintData>();
+    ic->name = xsd_attr(n, "name");
+    ic->ns_uri = ns;
+    ic->id = xsd_attr(n, "id");
+    ic->item_type = kind;
+    ic->refer_name = strip_prefix(xsd_attr(n, "refer"));
+    for (xmlNodePtr c = n->children; c; c = c->next) {
+        if (is_xsd_elem(c, "selector")) ic->selector = xsd_attr(c, "xpath");
+        else if (is_xsd_elem(c, "field")) ic->fields.push_back(xsd_attr(c, "xpath"));
+    }
+    return ic;
+}
+
+static std::shared_ptr<SomModelGroupData> parse_xsd_model_group(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
+{
+    auto g = std::make_shared<SomModelGroupData>();
+    g->name = xsd_attr(n, "name");
+    g->ns_uri = ns;
+    g->id = xsd_attr(n, "id");
+    g->min_occurs = parse_occurs(xsd_attr(n, "minOccurs"), 1);
+    g->max_occurs = parse_occurs(xsd_attr(n, "maxOccurs"), 1);
+    if (is_xsd_elem(n, "choice")) g->item_type = kSomChoice;
+    else if (is_xsd_elem(n, "all")) g->item_type = kSomAll;
+    else g->item_type = kSomSequence;
+
+    if (depth < 16) {
+        for (xmlNodePtr c = n->children; c; c = c->next) {
+            if (is_xsd_elem(c, "element")) {
+                g->particles.push_back({ SomParticleRef::Elem, parse_xsd_element(m, c, ns, depth + 1), nullptr, nullptr });
+            } else if (is_xsd_elem(c, "sequence") || is_xsd_elem(c, "choice") || is_xsd_elem(c, "all")) {
+                g->particles.push_back({ SomParticleRef::Group, nullptr, parse_xsd_model_group(m, c, ns, depth + 1), nullptr });
+            } else if (is_xsd_elem(c, "any")) {
+                g->particles.push_back({ SomParticleRef::Any, nullptr, nullptr, parse_xsd_any(c, ns, false) });
+            }
+        }
+    }
+    return g;
+}
+
+static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
+{
+    auto t = std::make_shared<SomTypeData>();
+    t->name = xsd_attr(n, "name");
+    t->ns_uri = ns;
+    t->id = xsd_attr(n, "id");
+    bool is_cx = is_xsd_elem(n, "complexType");
+    t->is_complex = is_cx;
+    t->item_type = is_cx ? kSomComplexType : kSomSimpleType;
+    t->is_abstract = (xsd_attr(n, "abstract") == "true" || xsd_attr(n, "abstract") == "1");
+    bool mixed = (xsd_attr(n, "mixed") == "true" || xsd_attr(n, "mixed") == "1");
+    if (is_cx) t->variety = -1; /* SCHEMATYPEVARIETY_NONE */
+
+    auto parse_facets = [&](xmlNodePtr rest) {
+        t->base_type_name = xsd_attr(rest, "base");
+        t->derived_by = 4; /* RESTRICTION */
+        for (xmlNodePtr f = rest->children; f; f = f->next) {
+            std::string v = xsd_attr(f, "value");
+            if (is_xsd_elem(f, "enumeration")) t->enumerations.push_back(v);
+            else if (is_xsd_elem(f, "pattern")) t->patterns.push_back(v);
+            else if (is_xsd_elem(f, "minInclusive")) { t->min_incl = v; t->has_min_incl = true; }
+            else if (is_xsd_elem(f, "maxInclusive")) { t->max_incl = v; t->has_max_incl = true; }
+            else if (is_xsd_elem(f, "minExclusive")) { t->min_excl = v; t->has_min_excl = true; }
+            else if (is_xsd_elem(f, "maxExclusive")) { t->max_excl = v; t->has_max_excl = true; }
+            else if (is_xsd_elem(f, "length")) t->length = (int32_t)strtol(v.c_str(), nullptr, 10);
+            else if (is_xsd_elem(f, "minLength")) t->min_length = (int32_t)strtol(v.c_str(), nullptr, 10);
+            else if (is_xsd_elem(f, "maxLength")) t->max_length = (int32_t)strtol(v.c_str(), nullptr, 10);
+            else if (is_xsd_elem(f, "totalDigits")) t->total_digits = (int32_t)strtol(v.c_str(), nullptr, 10);
+            else if (is_xsd_elem(f, "fractionDigits")) t->fraction_digits = (int32_t)strtol(v.c_str(), nullptr, 10);
+            else if (is_xsd_elem(f, "whiteSpace")) {
+                if (v == "preserve") t->whitespace = 0;
+                else if (v == "replace") t->whitespace = 1;
+                else if (v == "collapse") t->whitespace = 2;
+            }
+        }
+    };
+
+    if (depth < 16) {
+        for (xmlNodePtr c = n->children; c; c = c->next) {
+            if (is_xsd_elem(c, "restriction")) {
+                parse_facets(c);
+            } else if (is_xsd_elem(c, "list")) {
+                t->variety = 1; /* LIST */
+                t->derived_by = 8;
+            } else if (is_xsd_elem(c, "union")) {
+                t->variety = 2; /* UNION */
+                t->derived_by = 16;
+            } else if (is_xsd_elem(c, "sequence") || is_xsd_elem(c, "choice") || is_xsd_elem(c, "all")) {
+                t->content_model = parse_xsd_model_group(m, c, ns, depth + 1);
+                t->content_type = mixed ? 3 : 2; /* MIXED or ELEMENTONLY */
+            } else if (is_xsd_elem(c, "attribute")) {
+                t->attrs.push_back(parse_xsd_attr(m, c, ns, depth + 1));
+            } else if (is_xsd_elem(c, "anyAttribute")) {
+                t->any_attr = parse_xsd_any(c, ns, true);
+            } else if (is_xsd_elem(c, "simpleContent") || is_xsd_elem(c, "complexContent")) {
+                bool is_sc = is_xsd_elem(c, "simpleContent");
+                if (is_sc) t->content_type = 1; /* TEXTONLY */
+                for (xmlNodePtr cc = c->children; cc; cc = cc->next) {
+                    if (is_xsd_elem(cc, "extension") || is_xsd_elem(cc, "restriction")) {
+                        t->base_type_name = xsd_attr(cc, "base");
+                        t->derived_by = is_xsd_elem(cc, "extension") ? 2 : 4;
+                        for (xmlNodePtr g = cc->children; g; g = g->next) {
+                            if (is_xsd_elem(g, "attribute")) t->attrs.push_back(parse_xsd_attr(m, g, ns, depth + 1));
+                            else if (is_xsd_elem(g, "anyAttribute")) t->any_attr = parse_xsd_any(g, ns, true);
+                            else if (is_xsd_elem(g, "sequence") || is_xsd_elem(g, "choice") || is_xsd_elem(g, "all")) {
+                                t->content_model = parse_xsd_model_group(m, g, ns, depth + 1);
+                                t->content_type = mixed ? 3 : 2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!t->base_type_name.empty()) {
+        t->base_types.push_back(resolve_type_ref(m, t->base_type_name));
+    }
+    return t;
+}
+
+static std::shared_ptr<SomElementData> parse_xsd_element(SomModel &m, xmlNodePtr n, const std::string &ns, int depth)
+{
+    auto e = std::make_shared<SomElementData>();
+    e->ns_uri = ns;
+    e->id = xsd_attr(n, "id");
+    e->item_type = kSomElement;
+    std::string ref = xsd_attr(n, "ref");
+    if (!ref.empty()) { e->name = strip_prefix(ref); e->is_ref = true; }
+    else e->name = xsd_attr(n, "name");
+    e->min_occurs = parse_occurs(xsd_attr(n, "minOccurs"), 1);
+    e->max_occurs = parse_occurs(xsd_attr(n, "maxOccurs"), 1);
+    e->default_val = xsd_attr(n, "default", &e->has_default);
+    e->fixed_val = xsd_attr(n, "fixed", &e->has_fixed);
+    e->is_nillable = (xsd_attr(n, "nillable") == "true" || xsd_attr(n, "nillable") == "1");
+    e->is_abstract = (xsd_attr(n, "abstract") == "true" || xsd_attr(n, "abstract") == "1");
+    e->type_name = xsd_attr(n, "type");
+    e->subst_group_name = strip_prefix(xsd_attr(n, "substitutionGroup"));
+
+    if (depth < 16) {
+        for (xmlNodePtr c = n->children; c; c = c->next) {
+            if (is_xsd_elem(c, "complexType") || is_xsd_elem(c, "simpleType")) {
+                e->type = parse_xsd_type(m, c, ns, depth + 1);
+            } else if (is_xsd_elem(c, "key")) {
+                e->id_constraints.push_back(parse_xsd_id_constraint(c, ns, kSomKey));
+            } else if (is_xsd_elem(c, "keyref")) {
+                e->id_constraints.push_back(parse_xsd_id_constraint(c, ns, kSomKeyref));
+            } else if (is_xsd_elem(c, "unique")) {
+                e->id_constraints.push_back(parse_xsd_id_constraint(c, ns, kSomUnique));
+            }
+        }
+    }
+    /* Resolve keyref -> key (weak_ptr prevents cyclic refcount leaks) */
+    for (auto &ic : e->id_constraints) {
+        if (ic->item_type == kSomKeyref && !ic->refer_name.empty()) {
+            for (auto &k : e->id_constraints) {
+                if (k != ic && k->item_type != kSomKeyref && k->name == ic->refer_name) {
+                    ic->ref_key = k;
+                    break;
+                }
+            }
+        }
+    }
+    if (!e->type) e->type = resolve_type_ref(m, e->type_name);
+    return e;
+}
+
+static std::shared_ptr<SomModel> build_som_model(xmlDocPtr doc, const char *target_ns)
+{
+    auto m = std::make_shared<SomModel>();
+    xmlNodePtr root = doc ? xmlDocGetRootElement(doc) : nullptr;
+    m->target_ns = target_ns ? target_ns : "";
+    if (!root) return m;
+    if (m->target_ns.empty()) m->target_ns = xsd_attr(root, "targetNamespace");
+    m->version = xsd_attr(root, "version");
+    m->id = xsd_attr(root, "id");
+
+    /* First pass: collect named types so element/attr refs resolve cleanly */
+    for (xmlNodePtr c = root->children; c; c = c->next) {
+        if (is_xsd_elem(c, "simpleType") || is_xsd_elem(c, "complexType")) {
+            m->types.push_back(parse_xsd_type(*m, c, m->target_ns, 0));
+        }
+    }
+    /* Second pass: elements, attributes, attributeGroups, groups, notations, imports/includes */
+    for (xmlNodePtr c = root->children; c; c = c->next) {
+        if (is_xsd_elem(c, "element")) {
+            m->elements.push_back(parse_xsd_element(*m, c, m->target_ns, 0));
+        } else if (is_xsd_elem(c, "attribute")) {
+            m->attributes.push_back(parse_xsd_attr(*m, c, m->target_ns, 0));
+        } else if (is_xsd_elem(c, "attributeGroup")) {
+            auto ag = std::make_shared<SomAttrGroupData>();
+            ag->name = xsd_attr(c, "name");
+            ag->ns_uri = m->target_ns;
+            ag->id = xsd_attr(c, "id");
+            ag->item_type = kSomAttributeGroup;
+            for (xmlNodePtr gc = c->children; gc; gc = gc->next) {
+                if (is_xsd_elem(gc, "attribute")) ag->attrs.push_back(parse_xsd_attr(*m, gc, m->target_ns, 1));
+                else if (is_xsd_elem(gc, "anyAttribute")) ag->any_attr = parse_xsd_any(gc, m->target_ns, true);
+            }
+            m->attr_groups.push_back(ag);
+        } else if (is_xsd_elem(c, "group")) {
+            std::string gname = xsd_attr(c, "name");
+            std::shared_ptr<SomModelGroupData> mg;
+            for (xmlNodePtr gc = c->children; gc; gc = gc->next) {
+                if (is_xsd_elem(gc, "sequence") || is_xsd_elem(gc, "choice") || is_xsd_elem(gc, "all")) {
+                    mg = parse_xsd_model_group(*m, gc, m->target_ns, 1);
+                    break;
+                }
+            }
+            if (!mg) { mg = std::make_shared<SomModelGroupData>(); mg->item_type = kSomSequence; mg->ns_uri = m->target_ns; }
+            mg->name = gname;
+            m->model_groups.push_back(mg);
+        } else if (is_xsd_elem(c, "notation")) {
+            auto nt = std::make_shared<SomNotationData>();
+            nt->name = xsd_attr(c, "name");
+            nt->ns_uri = m->target_ns;
+            nt->id = xsd_attr(c, "id");
+            nt->item_type = kSomNotation;
+            nt->pub_id = xsd_attr(c, "public");
+            nt->sys_id = xsd_attr(c, "system");
+            m->notations.push_back(nt);
+        } else if (is_xsd_elem(c, "import") || is_xsd_elem(c, "include")) {
+            std::string loc = xsd_attr(c, "schemaLocation");
+            if (!loc.empty()) m->schema_locations.push_back(loc);
+        }
+    }
+    /* Resolve element substitution groups (weak_ptr prevents cyclic refcount leaks) */
+    for (auto &e : m->elements) {
+        if (!e->subst_group_name.empty()) {
+            for (auto &other : m->elements) {
+                if (other != e && other->name == e->subst_group_name) {
+                    e->subst_group = other;
+                    break;
+                }
+            }
+        }
+    }
+    return m;
+}
+
+/* --- IXMLDOMParseErrorCollection --- */
+struct IXMLDOMParseErrorCollection : IDispatch {
+    virtual HRESULT WINAPI get_item(LONG index, IUnknown **error) = 0;
+    virtual HRESULT WINAPI get_length(LONG *length) = 0;
+    virtual HRESULT WINAPI get_next(IUnknown **error) = 0;
+    virtual HRESULT WINAPI reset() = 0;
+    virtual HRESULT WINAPI get__newEnum(IUnknown **ppunk) = 0;
+};
+
+class ParseErrorCollectionObj final : public IXMLDOMParseErrorCollection {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<ComRef<IUnknown>> items_;
+    size_t pos_ = 0;
+    ~ParseErrorCollectionObj()
+    {
+        std::vector<ComRef<IUnknown>> tmp;
+        tmp.swap(items_);
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    explicit ParseErrorCollectionObj(IUnknown *single_err)
+    {
+        if (single_err) items_.emplace_back(single_err, true);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_IXMLDOMParseErrorCollection) {
+            AddRef(); *out = static_cast<IXMLDOMParseErrorCollection *>(this); return S_OK;
+        }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_item(LONG index, IUnknown **error) override
+    {
+        if (!error || !tt_mem_writable(error, sizeof(void *))) return E_POINTER_;
+        *error = nullptr;
+        IUnknown *raw = nullptr;
+        pthread_mutex_lock(&mu_);
+        if (index >= 0 && (size_t)index < items_.size()) raw = items_[(size_t)index].get();
+        pthread_mutex_unlock(&mu_);
+        if (!raw) return S_FALSE;
+        raw->AddRef();
+        *error = raw;
+        return S_OK;
+    }
+    HRESULT WINAPI get_length(LONG *length) override
+    {
+        if (!length || !tt_mem_writable(length, sizeof(LONG))) return E_POINTER_;
+        pthread_mutex_lock(&mu_); *length = (LONG)items_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_next(IUnknown **error) override
+    {
+        if (!error || !tt_mem_writable(error, sizeof(void *))) return E_POINTER_;
+        *error = nullptr;
+        IUnknown *raw = nullptr;
+        pthread_mutex_lock(&mu_);
+        if (pos_ < items_.size()) raw = items_[pos_++].get();
+        pthread_mutex_unlock(&mu_);
+        if (!raw) return S_FALSE;
+        raw->AddRef();
+        *error = raw;
+        return S_OK;
+    }
+    HRESULT WINAPI reset() override
+    {
+        pthread_mutex_lock(&mu_); pos_ = 0; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get__newEnum(IUnknown **ppunk) override
+    {
+        if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER_;
+        std::vector<IUnknown *> raw;
+        pthread_mutex_lock(&mu_);
+        for (auto &it : items_) raw.push_back(it.get());
+        pthread_mutex_unlock(&mu_);
+        std::vector<ComRef<IDispatch>> disp;
+        for (auto *u : raw) {
+            IDispatch *d = nullptr;
+            if (u && u->QueryInterface(IID_IDispatch_, (void **)&d) >= 0 && d) disp.emplace_back(d, false);
+        }
+        *ppunk = new DispatchVariantEnum(std::move(disp));
+        return S_OK;
+    }
+};
+
+/* --- IDSOControl (CLSID_XMLDSOControl + tear-off on DOMDocument) --- */
+struct IDSOControl : IDispatch {
+    virtual HRESULT WINAPI get_XMLDocument(IUnknown **ppDoc) = 0;
+    virtual HRESULT WINAPI put_XMLDocument(IUnknown *ppDoc) = 0;
+    virtual HRESULT WINAPI get_JavaDSOCompatible(BOOL *fJavaDSOCompatible) = 0;
+    virtual HRESULT WINAPI put_JavaDSOCompatible(BOOL fJavaDSOCompatible) = 0;
+    virtual HRESULT WINAPI get_readyState(LONG *state) = 0;
+};
+
+class DSOControlObj final : public IDSOControl {
+    LONG refs_ = 1;
+    ComRef<IUnknown> owner_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    SharedCom<IUnknown> doc_;
+    BOOL java_compat_ = FALSE;
+    ~DSOControlObj()
+    {
+        SharedCom<IUnknown> d; d.swap(doc_);
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    explicit DSOControlObj(IUnknown *doc_owner = nullptr)
+        : owner_(doc_owner, doc_owner != nullptr), doc_(make_shared_com(doc_owner, true)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        if (!probe_qi(iid, out, &hr)) return hr;
+        if (iid == IID_IDSOControl) { AddRef(); *out = static_cast<IDSOControl *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(iid, out);
+        if (iid == IID_IUnknown_ || iid == IID_IDispatch_) { AddRef(); *out = static_cast<IDSOControl *>(this); return S_OK; }
+        return E_NOINTERFACE_;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_tic(n); }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_ti(ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWN_; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBER_; }
+
+    HRESULT WINAPI get_XMLDocument(IUnknown **ppDoc) override
+    {
+        if (!ppDoc || !tt_mem_writable(ppDoc, sizeof(void *))) return E_POINTER_;
+        *ppDoc = nullptr;
+        SharedCom<IUnknown> keep;
+        pthread_mutex_lock(&mu_); keep = doc_; pthread_mutex_unlock(&mu_);
+        if (keep) {
+            return keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc));
+        }
+        auto cci = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>(
+            tt_builtin_lookup("ole32", "CoCreateInstance"));
+        if (!cci) return E_FAIL_;
+        IUnknown *created = nullptr;
+        HRESULT hr = cci(&CLSID_DOMDocument60_, nullptr, 1, &IID_IXMLDOMDocument_, reinterpret_cast<void **>(&created));
+        if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL_;
+        SharedCom<IUnknown> next = make_shared_com(created, false), old;
+        pthread_mutex_lock(&mu_);
+        if (!doc_) { doc_ = next; keep = doc_; }
+        else { old.swap(next); keep = doc_; }
+        pthread_mutex_unlock(&mu_);
+        return keep->ptr->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(ppDoc));
+    }
+    HRESULT WINAPI put_XMLDocument(IUnknown *ppDoc) override
+    {
+        if (ppDoc && !probe_vtable(ppDoc, 3)) return E_INVALIDARG_;
+        SharedCom<IUnknown> next, old;
+        if (ppDoc) {
+            IUnknown *dom = nullptr;
+            if (ppDoc->QueryInterface(IID_IXMLDOMDocument_, reinterpret_cast<void **>(&dom)) < 0 || !dom)
+                return E_INVALIDARG_;
+            if (!probe_vtable(dom, 3)) return E_INVALIDARG_;
+            next = make_shared_com(dom, false);
+        }
+        pthread_mutex_lock(&mu_);
+        old.swap(doc_);
+        doc_.swap(next);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_JavaDSOCompatible(BOOL *f) override
+    {
+        if (!f || !tt_mem_writable(f, sizeof(BOOL))) return E_POINTER_;
+        pthread_mutex_lock(&mu_); *f = java_compat_; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI put_JavaDSOCompatible(BOOL f) override
+    {
+        pthread_mutex_lock(&mu_); java_compat_ = f ? TRUE : FALSE; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_readyState(LONG *state) override
+    {
+        if (!state || !tt_mem_writable(state, sizeof(LONG))) return E_POINTER_;
+        *state = 4; /* READYSTATE_COMPLETE */
+        return S_OK;
+    }
+};
+
+static HRESULT create_dso_control(const GUID &iid, void **out)
+{
+    auto *obj = new DSOControlObj(nullptr);
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+
+} // namespace tt_p2_web_ifaces
+
+/* ================================================================== COM Class Registrations */
+
+TT_COM_CLASS(urlmon_SoftDistExt,   tt_p2_web_ifaces::CLSID_SoftDistExt,   tt_p2_web_ifaces::create_softdist_ext)
+TT_COM_CLASS(msxml_XMLDSOControl,  tt_p2_web_ifaces::CLSID_XMLDSOControl, tt_p2_web_ifaces::create_dso_control)
+
+__attribute__((constructor)) static void tt_p2_web_ifaces_reg_progids(void)
+{
+    tt_com_register_progid("Microsoft.XMLDSO",   &tt_p2_web_ifaces::CLSID_XMLDSOControl);
+    tt_com_register_progid("Microsoft.XMLDSO.1", &tt_p2_web_ifaces::CLSID_XMLDSOControl);
+    tt_com_register_progid("Msxml2.DSOControl",  &tt_p2_web_ifaces::CLSID_XMLDSOControl);
+}
+
+/* ================================================================== Cross-TU Hook Implementations */
+
+using namespace tt_p2_web_ifaces;
+
+HRESULT tt_p2_web_uri_qi(tt::IUnknown *owner, void *iuri_or_null, const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IUriBuilderFactory) {
+        *out = static_cast<IUriBuilderFactory *>(new UriBuilderFactoryObj(owner, iuri_or_null));
+        return S_OK;
+    }
+    return E_NOINTERFACE_;
+}
+
+HRESULT tt_p2_web_secmgr_qi(tt::IUnknown *owner, const WCHAR *origin_url, const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IInternetHostSecurityManager) {
+        *out = static_cast<IInternetHostSecurityManager *>(new HostSecurityManagerObj(owner, origin_url));
+        return S_OK;
+    }
+    if (iid == IID_IWindowForBindingUI || iid == IID_IHttpSecurity) {
+        *out = static_cast<IHttpSecurity *>(new HttpSecurityObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IBindHost) {
+        *out = static_cast<IBindHost *>(new BindHostObj(owner));
+        return S_OK;
+    }
+    return E_NOINTERFACE_;
+}
+
+HRESULT tt_p2_web_moniker_proto_qi(tt::IUnknown *owner, const WCHAR *url, DWORD status_code,
+                                   const WCHAR *content_type, const WCHAR *raw_headers,
+                                   const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IBindHost) {
+        *out = static_cast<IBindHost *>(new BindHostObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IMonikerProp) {
+        *out = static_cast<IMonikerProp *>(new MonikerPropObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IBindProtocol) {
+        *out = static_cast<IBindProtocol *>(new BindProtocolObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_ISoftDistExt) {
+        *out = static_cast<ISoftDistExt *>(new SoftDistExtObj(owner));
+        return S_OK;
+    }
+    return tt_p2_web_binding_qi(owner, url, status_code, content_type, raw_headers, iid, out);
+}
+
+HRESULT tt_p2_web_binding_qi(tt::IUnknown *owner, const WCHAR *url, DWORD status_code,
+                             const WCHAR *content_type, const WCHAR *raw_headers,
+                             const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IWinInetInfo || iid == IID_IWinInetHttpInfo) {
+        *out = static_cast<IWinInetHttpInfo *>(new WinInetHttpInfoObj(owner, url, status_code, content_type, raw_headers));
+        return S_OK;
+    }
+    if (iid == IID_IWinInetHttpTimeouts) {
+        *out = static_cast<IWinInetHttpTimeouts *>(new WinInetHttpTimeoutsObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IGetBindHandle) {
+        *out = static_cast<IGetBindHandle *>(new GetBindHandleObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IBindHost) {
+        *out = static_cast<IBindHost *>(new BindHostObj(owner));
+        return S_OK;
+    }
+    return E_NOINTERFACE_;
+}
+
+HRESULT tt_p2_web_bsc_qi(tt::IUnknown *owner, DWORD bindf, const WCHAR *url,
+                         const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IBindStatusCallbackEx) {
+        *out = static_cast<IBindStatusCallbackEx *>(new BindStatusCallbackExObj(owner, bindf));
+        return S_OK;
+    }
+    if (iid == IID_IAuthenticate || iid == IID_IAuthenticateEx) {
+        *out = static_cast<IAuthenticateEx *>(new AuthenticateExObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IHttpNegotiate || iid == IID_IHttpNegotiate2) {
+        *out = static_cast<IHttpNegotiate2 *>(new HttpNegotiate2Obj(owner, url));
+        return S_OK;
+    }
+    if (iid == IID_IWindowForBindingUI || iid == IID_IHttpSecurity) {
+        *out = static_cast<IHttpSecurity *>(new HttpSecurityObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IBindCallbackRedirect) {
+        *out = static_cast<IBindCallbackRedirect *>(new BindCallbackRedirectObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IWinInetHttpTimeouts) {
+        *out = static_cast<IWinInetHttpTimeouts *>(new WinInetHttpTimeoutsObj(owner));
+        return S_OK;
+    }
+    return E_NOINTERFACE_;
+}
+
+HRESULT tt_p2_web_create_ns_prefixes(const std::vector<std::u16string> &prefixes, IDispatch **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = new MXNamespacePrefixesObj(prefixes);
+    return S_OK;
+}
+
+HRESULT tt_p2_web_create_vbsax_attributes(tt::IUnknown *owner, const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid != IID_IVBSAXAttributes) return E_NOINTERFACE_;
+    ISAXAttributes *sax = nullptr;
+    if (!owner || owner->QueryInterface(IID_ISAXAttributes, reinterpret_cast<void **>(&sax)) < 0 || !sax)
+        return E_NOINTERFACE_;
+    auto *w = new VBSAXAttributesWrapper(owner, sax);
+    sax->Release();
+    *out = static_cast<IVBSAXAttributes *>(w);
+    return S_OK;
+}
+
+HRESULT tt_p2_web_create_sax_locator(int32_t line, int32_t col, const WCHAR *pub_id,
+                                     const WCHAR *sys_id, const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    auto *loc = new SAXLocatorObj(nullptr, line, col, pub_id, sys_id);
+    hr = loc->QueryInterface(iid, out);
+    loc->Release();
+    return hr;
+}
+
+HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IVBSAXXMLReader || iid == IID_IDispatch_) {
+        ISAXXMLReader *sax = nullptr;
+        if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
+            return E_NOINTERFACE_;
+        auto *vb = new VBSAXXMLReaderObj(owner, sax);
+        sax->Release();
+        *out = static_cast<IVBSAXXMLReader *>(vb);
+        return S_OK;
+    }
+    if (iid == IID_ISAXXMLFilter) {
+        ISAXXMLReader *sax = nullptr;
+        if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
+            return E_NOINTERFACE_;
+        auto *flt = new SAXXMLFilterObj(owner, sax);
+        sax->Release();
+        *out = static_cast<ISAXXMLFilter *>(flt);
+        return S_OK;
+    }
+    if (iid == IID_IVBSAXXMLFilter) {
+        ISAXXMLReader *sax = nullptr;
+        if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
+            return E_NOINTERFACE_;
+        auto *flt = new VBSAXXMLFilterObj(owner, sax);
+        sax->Release();
+        *out = static_cast<IVBSAXXMLFilter *>(flt);
+        return S_OK;
+    }
+    if (iid == IID_IMXXMLFilter) {
+        *out = static_cast<IMXXMLFilter *>(new MXXMLFilterObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_ISAXLocator || iid == IID_IVBSAXLocator) {
+        auto *loc = new SAXLocatorObj(owner, 1, 1, nullptr, nullptr);
+        HRESULT hr = loc->QueryInterface(iid, out);
+        loc->Release();
+        return hr;
+    }
+    if (iid == IID_ISAXEntityResolver || iid == IID_IVBSAXEntityResolver) {
+        auto *er = new SAXEntityResolverObj(owner);
+        HRESULT hr = er->QueryInterface(iid, out);
+        er->Release();
+        return hr;
+    }
+    return E_NOINTERFACE_;
+}
+
+HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
+                                  tt::IUnknown *sax_lexical_handler,
+                                  tt::IUnknown *vb_lexical_handler,
+                                  tt::IUnknown *sax_decl_handler,
+                                  tt::IUnknown *vb_decl_handler,
+                                  tt::IUnknown *sax_dtd_handler,
+                                  tt::IUnknown *vb_dtd_handler,
+                                  xmlDocPtr doc, const WCHAR *sys_id,
+                                  bool use_ns, bool ns_prefixes,
+                                  volatile LONG *aborted_flag)
+{
+    if (!doc) return E_INVALIDARG_;
+    IVBSAXContentHandler *vb_ch = nullptr;
+    ISAXLexicalHandler *sax_lex = nullptr;
+    IVBSAXLexicalHandler *vb_lex = nullptr;
+    ISAXDeclHandler *sax_decl = nullptr;
+    IVBSAXDeclHandler *vb_decl = nullptr;
+    ISAXDTDHandler *sax_dtd = nullptr;
+    IVBSAXDTDHandler *vb_dtd = nullptr;
+
+    if (vb_content_handler && probe_vtable(vb_content_handler, 18))
+        vb_ch = reinterpret_cast<IVBSAXContentHandler *>(vb_content_handler);
+    if (sax_lexical_handler && probe_vtable(sax_lexical_handler, 10))
+        sax_lex = reinterpret_cast<ISAXLexicalHandler *>(sax_lexical_handler);
+    if (vb_lexical_handler && probe_vtable(vb_lexical_handler, 14))
+        vb_lex = reinterpret_cast<IVBSAXLexicalHandler *>(vb_lexical_handler);
+    if (sax_decl_handler && probe_vtable(sax_decl_handler, 7))
+        sax_decl = reinterpret_cast<ISAXDeclHandler *>(sax_decl_handler);
+    if (vb_decl_handler && probe_vtable(vb_decl_handler, 11))
+        vb_decl = reinterpret_cast<IVBSAXDeclHandler *>(vb_decl_handler);
+    if (sax_dtd_handler && probe_vtable(sax_dtd_handler, 5))
+        sax_dtd = reinterpret_cast<ISAXDTDHandler *>(sax_dtd_handler);
+    if (vb_dtd_handler && probe_vtable(vb_dtd_handler, 9))
+        vb_dtd = reinterpret_cast<IVBSAXDTDHandler *>(vb_dtd_handler);
+
+    if (!vb_ch && !sax_lex && !vb_lex && !sax_decl && !vb_decl && !sax_dtd && !vb_dtd)
+        return S_OK;
+
+    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, 1, 1, nullptr, sys_id), false);
+    if (vb_ch) {
+        IVBSAXLocator *vb_loc = nullptr;
+        if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) >= 0 && vb_loc) {
+            vb_ch->putref_documentLocator(vb_loc);
+            vb_loc->Release();
+        }
+        HRESULT hr = vb_ch->startDocument();
+        if (hr < 0) return hr;
+    }
+
+    /* DTD declarations (startDTD / notationDecl / entityDecl / endDTD) */
+    xmlDtdPtr dtd = xmlGetIntSubset(doc);
+    if (dtd && (sax_lex || vb_lex || sax_decl || vb_decl || sax_dtd || vb_dtd)) {
+        std::u16string dname = dtd->name ? utf8_to_u16(reinterpret_cast<const char *>(dtd->name)) : std::u16string();
+        std::u16string dpub  = dtd->ExternalID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->ExternalID)) : std::u16string();
+        std::u16string dsys  = dtd->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(dtd->SystemID)) : std::u16string();
+        if (sax_lex) {
+            HRESULT hr = sax_lex->startDTD(reinterpret_cast<const WCHAR *>(dname.c_str()), (int32_t)dname.size(),
+                                           reinterpret_cast<const WCHAR *>(dpub.c_str()), (int32_t)dpub.size(),
+                                           reinterpret_cast<const WCHAR *>(dsys.c_str()), (int32_t)dsys.size());
+            if (hr < 0) return hr;
+        }
+        if (vb_lex) {
+            BstrGuard bn(dname), bp(dpub), bs(dsys);
+            HRESULT hr = vb_lex->startDTD(&bn.b, &bp.b, &bs.b);
+            if (hr < 0) return hr;
+        }
+        for (xmlNodePtr dc = dtd->children; dc; dc = dc->next) {
+            if (dc->type == XML_ENTITY_DECL) {
+                xmlEntityPtr ent = reinterpret_cast<xmlEntityPtr>(dc);
+                std::u16string en = ent->name ? utf8_to_u16(reinterpret_cast<const char *>(ent->name)) : std::u16string();
+                if (ent->etype == XML_INTERNAL_GENERAL_ENTITY || ent->etype == XML_INTERNAL_PARAMETER_ENTITY) {
+                    std::u16string ev = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
+                    if (sax_decl) {
+                        HRESULT hr = sax_decl->internalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                                  reinterpret_cast<const WCHAR *>(ev.c_str()), (int32_t)ev.size());
+                        if (hr < 0) return hr;
+                    }
+                    if (vb_decl) {
+                        BstrGuard bn(en), bv(ev);
+                        HRESULT hr = vb_decl->internalEntityDecl(&bn.b, &bv.b);
+                        if (hr < 0) return hr;
+                    }
+                } else {
+                    std::u16string ep = ent->ExternalID ? utf8_to_u16(reinterpret_cast<const char *>(ent->ExternalID)) : std::u16string();
+                    std::u16string es = ent->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(ent->SystemID)) : std::u16string();
+                    if (ent->etype == XML_EXTERNAL_GENERAL_UNPARSED_ENTITY) {
+                        std::u16string nt = ent->content ? utf8_to_u16(reinterpret_cast<const char *>(ent->content)) : std::u16string();
+                        if (sax_dtd) {
+                            HRESULT hr = sax_dtd->unparsedEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                                     reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
+                                                                     reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size(),
+                                                                     reinterpret_cast<const WCHAR *>(nt.c_str()), (int32_t)nt.size());
+                            if (hr < 0) return hr;
+                        }
+                        if (vb_dtd) {
+                            BstrGuard bn(en), bp(ep), bs(es), bnt(nt);
+                            HRESULT hr = vb_dtd->unparsedEntityDecl(&bn.b, &bp.b, &bs.b, &bnt.b);
+                            if (hr < 0) return hr;
+                        }
+                    } else {
+                        if (sax_decl) {
+                            HRESULT hr = sax_decl->externalEntityDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                                      reinterpret_cast<const WCHAR *>(ep.c_str()), (int32_t)ep.size(),
+                                                                      reinterpret_cast<const WCHAR *>(es.c_str()), (int32_t)es.size());
+                            if (hr < 0) return hr;
+                        }
+                        if (vb_decl) {
+                            BstrGuard bn(en), bp(ep), bs(es);
+                            HRESULT hr = vb_decl->externalEntityDecl(&bn.b, &bp.b, &bs.b);
+                            if (hr < 0) return hr;
+                        }
+                    }
+                }
+            } else if (dc->type == XML_ELEMENT_DECL) {
+                std::u16string en = dc->name ? utf8_to_u16(reinterpret_cast<const char *>(dc->name)) : std::u16string();
+                std::u16string em = u"ANY";
+                if (sax_decl) {
+                    HRESULT hr = sax_decl->elementDecl(reinterpret_cast<const WCHAR *>(en.c_str()), (int32_t)en.size(),
+                                                       reinterpret_cast<const WCHAR *>(em.c_str()), (int32_t)em.size());
+                    if (hr < 0) return hr;
+                }
+                if (vb_decl) {
+                    BstrGuard bn(en), bm(em);
+                    HRESULT hr = vb_decl->elementDecl(&bn.b, &bm.b);
+                    if (hr < 0) return hr;
+                }
+            }
+        }
+        if (dtd->notations && (sax_dtd || vb_dtd)) {
+            struct NotCtx { ISAXDTDHandler *sd; IVBSAXDTDHandler *vd; HRESULT hr; } nctx{ sax_dtd, vb_dtd, S_OK };
+            xmlHashScan(reinterpret_cast<xmlHashTablePtr>(dtd->notations), [](void *payload, void *data, const xmlChar *) {
+                auto *c = static_cast<NotCtx *>(data);
+                if (c->hr < 0) return;
+                xmlNotationPtr nt = static_cast<xmlNotationPtr>(payload);
+                if (!nt || !nt->name) return;
+                std::u16string nn = utf8_to_u16(reinterpret_cast<const char *>(nt->name));
+                std::u16string np = nt->PublicID ? utf8_to_u16(reinterpret_cast<const char *>(nt->PublicID)) : std::u16string();
+                std::u16string ns = nt->SystemID ? utf8_to_u16(reinterpret_cast<const char *>(nt->SystemID)) : std::u16string();
+                if (c->sd) {
+                    c->hr = c->sd->notationDecl(reinterpret_cast<const WCHAR *>(nn.c_str()), (int32_t)nn.size(),
+                                                reinterpret_cast<const WCHAR *>(np.c_str()), (int32_t)np.size(),
+                                                reinterpret_cast<const WCHAR *>(ns.c_str()), (int32_t)ns.size());
+                    if (c->hr < 0) return;
+                }
+                if (c->vd) {
+                    BstrGuard bn(nn), bp(np), bs(ns);
+                    c->hr = c->vd->notationDecl(&bn.b, &bp.b, &bs.b);
+                }
+            }, &nctx);
+            if (nctx.hr < 0) return nctx.hr;
+        }
+        if (sax_lex) { HRESULT hr = sax_lex->endDTD(); if (hr < 0) return hr; }
+        if (vb_lex)  { HRESULT hr = vb_lex->endDTD();  if (hr < 0) return hr; }
+    }
+
+    HRESULT hr = walk_vb_sax_node(doc->children, vb_ch, sax_lex, vb_lex, loc.get(), use_ns, ns_prefixes, aborted_flag, 0);
+    if (hr < 0) return hr;
+    if (vb_ch) hr = vb_ch->endDocument();
+    return hr;
+}
+
+void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, int32_t col,
+                                   const WCHAR *sys_id, const WCHAR *msg, HRESULT code)
+{
+    if (!vb_err_handler || !probe_vtable(vb_err_handler, 10)) return;
+    auto *eh = reinterpret_cast<IVBSAXErrorHandler *>(vb_err_handler);
+    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, line, col, nullptr, sys_id), false);
+    IVBSAXLocator *vb_loc = nullptr;
+    if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) < 0 || !vb_loc) return;
+    std::u16string m;
+    safe_read_wstr(msg, &m, true);
+    BstrGuard bm(m);
+    eh->fatalError(vb_loc, &bm.b, (LONG)code);
+    vb_loc->Release();
+}
+
+HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IVBSAXContentHandler) {
+        *out = static_cast<IVBSAXContentHandler *>(new MXWriterVBContentObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_ISAXLexicalHandler || iid == IID_IVBSAXLexicalHandler) {
+        auto *o = new MXWriterLexicalObj(owner);
+        HRESULT hr = o->QueryInterface(iid, out);
+        o->Release();
+        return hr;
+    }
+    if (iid == IID_ISAXDeclHandler || iid == IID_IVBSAXDeclHandler) {
+        auto *o = new MXWriterDeclObj(owner);
+        HRESULT hr = o->QueryInterface(iid, out);
+        o->Release();
+        return hr;
+    }
+    if (iid == IID_ISAXDTDHandler || iid == IID_IVBSAXDTDHandler) {
+        auto *o = new MXWriterDTDObj(owner);
+        HRESULT hr = o->QueryInterface(iid, out);
+        o->Release();
+        return hr;
+    }
+    if (iid == IID_ISAXErrorHandler || iid == IID_IVBSAXErrorHandler) {
+        auto *o = new MXWriterErrorObj(owner);
+        HRESULT hr = o->QueryInterface(iid, out);
+        o->Release();
+        return hr;
+    }
+    if (iid == IID_IMXXMLFilter) {
+        *out = static_cast<IMXXMLFilter *>(new MXXMLFilterObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_IMXSchemaDeclHandler) {
+        *out = static_cast<IMXSchemaDeclHandler *>(new MXSchemaDeclHandlerObj(owner));
+        return S_OK;
+    }
+    if (iid == IID_ISAXEntityResolver || iid == IID_IVBSAXEntityResolver) {
+        auto *o = new SAXEntityResolverObj(owner);
+        HRESULT hr = o->QueryInterface(iid, out);
+        o->Release();
+        return hr;
+    }
+    return E_NOINTERFACE_;
+}
+
+HRESULT tt_p2_web_xhr_callback_qi(tt::IUnknown *owner, const GUID &iid, void **out)
+{
+    HRESULT hr = S_OK;
+    if (!probe_qi(iid, out, &hr)) return hr;
+    if (iid == IID_IXMLHTTPRequest2Callback || iid == IID_IXMLHTTPRequest3Callback) {
+        *out = static_cast<IXMLHTTPRequest3Callback *>(new XMLHTTPRequest3CallbackObj(owner));
+        return S_OK;
+    }
+    return E_NOINTERFACE_;
+}
+
+HRESULT tt_p2_web_xhr_notify_callback(tt::IUnknown *guest_cb, tt::IUnknown *xhr,
+                                      DWORD status, const WCHAR *status_text,
+                                      tt::IUnknown *resp_stream, HRESULT err_hr)
+{
+    if (!guest_cb || !probe_vtable(guest_cb, 3)) return S_OK;
+    IXMLHTTPRequest2Callback *cb2 = nullptr;
+    if (guest_cb->QueryInterface(IID_IXMLHTTPRequest2Callback, reinterpret_cast<void **>(&cb2)) < 0 || !cb2)
+        return S_OK;
+    if (!probe_vtable(cb2, 8)) {
+        if (probe_vtable(cb2, 3)) cb2->Release();
+        return S_OK;
+    }
+    ComRef<IXMLHTTPRequest2Callback> guard(cb2, false);
+    if (err_hr < 0) {
+        return cb2->OnError(xhr, err_hr);
+    }
+    HRESULT hr = cb2->OnHeadersAvailable(xhr, status, status_text ? status_text : reinterpret_cast<const WCHAR *>(u"OK"));
+    if (hr < 0) return hr;
+    return cb2->OnResponseReceived(xhr, resp_stream);
+}
+
+HRESULT tt_p2_web_build_schema_som(xmlDocPtr xsd_doc, const char *target_ns,
+                                   const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = nullptr;
+    if (!xsd_doc) return E_INVALIDARG_;
+    auto model = build_som_model(xsd_doc, target_ns);
+    ISchema *sc = wrap_schema(model);
+    HRESULT hr = sc->QueryInterface(iid, out);
+    sc->Release();
+    return hr;
+}
+
+HRESULT tt_p2_web_find_schema_decl(xmlDocPtr xsd_doc, const char *target_ns,
+                                   const char *local_name, bool is_attr,
+                                   const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = nullptr;
+    if (!xsd_doc || !local_name) return E_INVALIDARG_;
+    auto model = build_som_model(xsd_doc, target_ns);
+    if (is_attr) {
+        for (auto &a : model->attributes) {
+            if (a->name == local_name) {
+                ISchemaItem *it = wrap_attr(model, a);
+                HRESULT hr = it->QueryInterface(iid, out);
+                it->Release();
+                return hr;
+            }
+        }
+        for (auto &t : model->types) {
+            for (auto &a : t->attrs) {
+                if (a->name == local_name) {
+                    ISchemaItem *it = wrap_attr(model, a);
+                    HRESULT hr = it->QueryInterface(iid, out);
+                    it->Release();
+                    return hr;
+                }
+            }
+        }
+    } else {
+        for (auto &e : model->elements) {
+            if (e->name == local_name) {
+                ISchemaItem *it = wrap_element(model, e);
+                HRESULT hr = it->QueryInterface(iid, out);
+                it->Release();
+                return hr;
+            }
+        }
+    }
+    return E_FAIL_;
+}
+
+HRESULT tt_p2_web_create_parse_error_collection(tt::IUnknown *err_item_or_null,
+                                                const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = nullptr;
+    auto *col = new ParseErrorCollectionObj(err_item_or_null);
+    HRESULT hr = col->QueryInterface(iid, out);
+    col->Release();
+    return hr;
+}
+
+HRESULT tt_p2_web_create_dso_control_for_doc(tt::IUnknown *doc_owner, const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
+    *out = nullptr;
+    auto *dso = new DSOControlObj(doc_owner);
+    HRESULT hr = dso->QueryInterface(iid, out);
+    dso->Release();
+    return hr;
+}
