@@ -209,14 +209,19 @@ src/winrt_net.cpp       ^(netprofm|export_parity|comrt)\b
 src/hnetcfg.cpp         ^(qwave|comrt|export_parity)\b
 src/fwpuclnt.cpp        ^(qwave|export_parity)\b
 src/websocket.cpp       ^(WinHTTP|export_parity|builtin)\b
+<<<<<<< HEAD
 src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466)\b
 src/crypto_capi_rsa.inc ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466)\b
 src/gamingtcui.cpp      ^(wintrust_cryptnet|export_parity|builtin)\b
+=======
+src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin)\b
+src/gamingtcui.cpp      ^(eat_sparse_p2_469|wintrust_cryptnet|export_parity|builtin)\b
+>>>>>>> acdf9e4a (Sparse satellite PE EAT parity sweep #3 (13 DLLs -> 100% Wine .spec) + COM PS-2/QI-2/QI-3 siblings (topic 469))
 src/cabinet.cpp         ^(dbghelp|msi|export_parity|builtin)\b
 src/rstrtmgr.cpp        ^(msi|export_parity|builtin)\b
 src/wer.cpp             ^(dbghelp|export_parity|builtin)\b
 src/coremessaging.cpp   ^(propsys|comrt|export_parity|builtin)\b
-src/uiautomation.cpp    ^(propsys|user32 resources|comrt|export_parity|builtin)\b
+src/uiautomation.cpp    ^(eat_sparse_p2_469|propsys|user32 resources|comrt|export_parity|builtin)\b
 src/ninput.cpp          ^(propsys|export_parity|builtin)\b
 src/imagehlp.cpp        ^(security|dbghelp|rtl|Authenticode|export_parity|builtin)\b
 src/wldap32.cpp         ^(wldap32|dllpath|export_parity|builtin)\b
@@ -262,7 +267,7 @@ tests/p2_sec_439.c      ^p2_sec_439\b
 src/user32_ui_ext.cpp   ^(p3_ui_core_446|user32ext|export_parity|builtin)\b
 src/gdi_ext.cpp         ^(p3_ui_core_446|gdi|export_parity|builtin)\b
 src/uxtheme_ext.cpp     ^(p3_ui_core_446|comctl32|export_parity|builtin)\b
-src/dwmapi_ext.cpp      ^(p3_ui_core_446|dwm|export_parity|builtin)\b
+src/dwmapi_ext.cpp      ^(eat_sparse_p2_469|p3_ui_core_446|dwm|export_parity|builtin)\b
 tests/p3_ui_core_446.c  ^p3_ui_core_446\b
 src/advpack.cpp         ^(setupapi|p2_inst_440|export_parity|builtin)\b
 src/difxapi.cpp         ^(p2_inst_440|setupapi|export_parity|builtin)\b
@@ -273,7 +278,7 @@ src/shlwapi_ext.cpp     ^(shlwapi|p3_shell_443|export_parity|builtin)\b
 src/shcore_ext.cpp      ^(shlwapi|dpi|p3_shell_443|export_parity|builtin)\b
 src/url_dll.cpp         ^(p3_shell_443|export_parity|builtin)\b
 tests/p3_shell_443.c    ^p3_shell_443\b
-src/shell32_pidl.cpp    ^(p3_shell32_444|filedlg|shelllink|shfileop|shelldefaults|export_parity|builtin)\b
+src/shell32_pidl.cpp    ^(eat_sparse_p2_469|p3_shell32_444|filedlg|shelllink|shfileop|shelldefaults|export_parity|builtin)\b
 src/shell32_fs.cpp      ^(p3_shell32_444|shfileop|shlwapi|registry|export_parity|builtin)\b
 src/shell32_ui.cpp      ^(p3_shell32_444|filedlg|shfileop|shelldefaults|trayicon|oledrag|export_parity|builtin)\b
 tests/p3_shell32_444.c  ^p3_shell32_444\b
@@ -287,7 +292,7 @@ tests/sibling_sweep_455.c ^sibling_sweep_455\b
 src/atl.cpp             ^(p3_kernel_sat_445|export_parity|builtin)\b
 src/atlthunk.cpp        ^(p3_kernel_sat_445|export_parity|builtin)\b
 src/powrprof.cpp        ^(p3_kernel_sat_445|wtsapi|kernelext|export_parity|builtin)\b
-src/p3_kernel_sat.cpp   ^(p3_kernel_sat_445|wtsapi|export_parity|builtin)\b
+src/p3_kernel_sat.cpp   ^(eat_sparse_p2_469|p3_kernel_sat_445|wtsapi|export_parity|builtin)\b
 tests/p3_kernel_sat_445.c ^p3_kernel_sat_445\b
 src/print_internal.h    ^(p3_ui_print_449|printing|export_parity|builtin)\b
 src/winspool_ext.cpp    ^(p3_ui_print_449|printing|export_parity|builtin)\b
@@ -295,7 +300,7 @@ src/prntvpt.cpp         ^(p3_ui_print_449|printing|export_parity|builtin)\b
 src/t2embed.cpp         ^(p3_ui_print_449|gdifont|export_parity|builtin)\b
 src/wing32.cpp          ^(p3_ui_print_449|gdi|export_parity|builtin)\b
 src/comdlg_extra.cpp    ^(p3_ui_print_449|filedlg|printing|export_parity|builtin)\b
-src/ui_satellites.cpp   ^(p3_ui_print_449|export_parity|builtin)\b
+src/ui_satellites.cpp   ^(eat_sparse_p2_469|p3_ui_print_449|export_parity|builtin)\b
 tests/p3_ui_print_449.c ^p3_ui_print_449\b
 src/oleaut32_var.cpp    ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
 src/oleaut32_ext.cpp    ^(p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
@@ -351,3 +356,4 @@ src/dbgeng.cpp          ^(eat_sparse_p0_467|ntdll_ext_433|export_parity|builtin)
 src/mpr.cpp             ^(eat_sparse_p0_467|p2_sec_439|export_parity|builtin)\b
 src/shell_ext.cpp       ^(eat_sparse_p0_467|shelllink|export_parity|builtin)\b
 tests/eat_sparse_p1_468.c ^eat_sparse_p1_468\b
+tests/eat_sparse_p2_469.c ^eat_sparse_p2_469\b

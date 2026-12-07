@@ -153,8 +153,8 @@ struct IShellFolder2_s32 : IShellFolder_s32 {
 struct IPropertyStore_s32 : tt::IUnknown {
     virtual HRESULT WINAPI GetCount(DWORD *cProps) = 0;
     virtual HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY &key, PROPVARIANT *pv) = 0;
-    virtual HRESULT WINAPI SetValue(const PROPERTYKEY &key, const PROPVARIANT &pv) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) = 0;
     virtual HRESULT WINAPI Commit() = 0;
 };
 
@@ -508,6 +508,222 @@ IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
     ps->Release();
     return winner;
 }
+
+/* Standard Windows Shell filesystem PROPERTYKEYs (exact propkey.h GUIDs + PIDs) */
+struct WIN32_FILE_ATTRIBUTE_DATA_s32 {
+    DWORD dwFileAttributes;
+    FILETIME_s32 ftCreationTime;
+    FILETIME_s32 ftLastAccessTime;
+    FILETIME_s32 ftLastWriteTime;
+    DWORD nFileSizeHigh;
+    DWORD nFileSizeLow;
+};
+static_assert(sizeof(WIN32_FILE_ATTRIBUTE_DATA_s32) == 36);
+
+constexpr GUID FMTID_Storage_s32 = { 0xb725f130, 0x47ef, 0x101a, { 0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac } };
+constexpr GUID FMTID_FileName_s32 = { 0x41cf5ae0, 0xf75a, 0x4806, { 0xbd, 0x87, 0x59, 0xc7, 0xd9, 0x24, 0x8e, 0xb9 } };
+constexpr GUID FMTID_ItemPath_s32 = { 0xe3e0584c, 0xb788, 0x4a5a, { 0xbb, 0x20, 0x7f, 0x5a, 0x44, 0xc9, 0xac, 0xdd } };
+constexpr GUID FMTID_ShellDetails_s32 = { 0x28636aa6, 0x953d, 0x11d2, { 0xb5, 0xd6, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0 } };
+constexpr GUID FMTID_FileExt_s32 = { 0xe4f10a3c, 0x49e6, 0x405d, { 0x82, 0x88, 0xa2, 0x3b, 0xd4, 0xee, 0xaa, 0x6c } };
+
+constexpr PROPERTYKEY PKEY_ItemNameDisplay_s32       = { FMTID_Storage_s32, 10 };
+constexpr PROPERTYKEY PKEY_Size_s32                  = { FMTID_Storage_s32, 12 };
+constexpr PROPERTYKEY PKEY_FileAttributes_s32        = { FMTID_Storage_s32, 13 };
+constexpr PROPERTYKEY PKEY_DateModified_s32          = { FMTID_Storage_s32, 14 };
+constexpr PROPERTYKEY PKEY_DateCreated_s32           = { FMTID_Storage_s32, 15 };
+constexpr PROPERTYKEY PKEY_DateAccessed_s32          = { FMTID_Storage_s32, 16 };
+constexpr PROPERTYKEY PKEY_FileName_s32              = { FMTID_FileName_s32, 100 };
+constexpr PROPERTYKEY PKEY_ItemFolderPathDisplay_s32 = { FMTID_ItemPath_s32, 6 };
+constexpr PROPERTYKEY PKEY_ItemPathDisplay_s32       = { FMTID_ItemPath_s32, 7 };
+constexpr PROPERTYKEY PKEY_ItemType_s32              = { FMTID_ShellDetails_s32, 11 };
+constexpr PROPERTYKEY PKEY_ParsingPath_s32           = { FMTID_ShellDetails_s32, 30 };
+constexpr PROPERTYKEY PKEY_FileExtension_s32         = { FMTID_FileExt_s32, 100 };
+
+bool pkey_eq_s32(const PROPERTYKEY &a, const PROPERTYKEY &b)
+{
+    return a.pid == b.pid && a.fmtid == b.fmtid;
+}
+
+bool get_file_attr_data_w(const wstr &p, WIN32_FILE_ATTRIBUTE_DATA_s32 &out)
+{
+    memset(&out, 0, sizeof(out));
+    if (p.empty()) return false;
+    auto fn = TT_BUILTIN_FN("kernel32", GetFileAttributesExW, BOOL, const WCHAR *, int, void *);
+    return fn && fn(p.c_str(), 0 /* GetFileExInfoStandard */, &out);
+}
+
+wstr ext_of_name(const wstr &name)
+{
+    size_t dot = name.find_last_of((WCHAR)u'.');
+    if (dot == wstr::npos || dot == 0 || dot + 1 >= name.size()) return {};
+    return name.substr(dot);
+}
+
+bool set_pv_wstr(PROPVARIANT *pv, const wstr &s)
+{
+    WCHAR *dup = co_dup_wstr(s);
+    if (!dup) return false;
+    pv->vt = VT_LPWSTR;
+    pv->pwszVal = dup;
+    return true;
+}
+
+void set_pv_ft(PROPVARIANT *pv, const FILETIME_s32 &ft)
+{
+    pv->vt = 64 /* VT_FILETIME */;
+    pv->uhVal = ((ULONGLONG)ft.dwHighDateTime << 32) | (ULONGLONG)ft.dwLowDateTime;
+}
+
+/* Synthesize standard filesystem properties for eff_path into *pv (returns true if populated). */
+bool synth_fs_property(const wstr &eff, const PROPERTYKEY &key, PROPVARIANT *pv)
+{
+    if (eff.empty()) return false;
+    wstr base = base_of_path(eff);
+    if (base.empty()) base = eff;
+
+    if (pkey_eq_s32(key, PKEY_ItemNameDisplay_s32) || pkey_eq_s32(key, PKEY_FileName_s32))
+        return set_pv_wstr(pv, base);
+    if (pkey_eq_s32(key, PKEY_ItemPathDisplay_s32) || pkey_eq_s32(key, PKEY_ParsingPath_s32))
+        return set_pv_wstr(pv, eff);
+    if (pkey_eq_s32(key, PKEY_ItemFolderPathDisplay_s32))
+        return set_pv_wstr(pv, dir_of_path(eff));
+
+    WIN32_FILE_ATTRIBUTE_DATA_s32 fad = {};
+    if (!get_file_attr_data_w(eff, fad)) return false;
+    bool is_dir = (fad.dwFileAttributes & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0;
+
+    if (pkey_eq_s32(key, PKEY_FileAttributes_s32)) {
+        pv->vt = VT_UI4;
+        pv->ulVal = fad.dwFileAttributes;
+        return true;
+    }
+    if (pkey_eq_s32(key, PKEY_DateModified_s32)) { set_pv_ft(pv, fad.ftLastWriteTime); return true; }
+    if (pkey_eq_s32(key, PKEY_DateCreated_s32))  { set_pv_ft(pv, fad.ftCreationTime); return true; }
+    if (pkey_eq_s32(key, PKEY_DateAccessed_s32)) { set_pv_ft(pv, fad.ftLastAccessTime); return true; }
+    if (pkey_eq_s32(key, PKEY_Size_s32)) {
+        if (is_dir) return false;
+        pv->vt = VT_UI8;
+        pv->uhVal = ((ULONGLONG)fad.nFileSizeHigh << 32) | (ULONGLONG)fad.nFileSizeLow;
+        return true;
+    }
+    if (pkey_eq_s32(key, PKEY_FileExtension_s32)) {
+        if (is_dir) return false;
+        wstr ext = ext_of_name(base);
+        return ext.empty() ? false : set_pv_wstr(pv, ext);
+    }
+    if (pkey_eq_s32(key, PKEY_ItemType_s32)) {
+        if (is_dir) return set_pv_wstr(pv, wstr(W(u"Directory")));
+        wstr ext = ext_of_name(base);
+        return set_pv_wstr(pv, ext);
+    }
+    return false;
+}
+
+std::vector<PROPERTYKEY> collect_fs_keys(const wstr &eff, IPropertyStore_s32 *overlay)
+{
+    std::vector<PROPERTYKEY> keys;
+    auto push_uniq = [&](const PROPERTYKEY &k) {
+        for (const auto &e : keys) if (pkey_eq_s32(e, k)) return;
+        keys.push_back(k);
+    };
+    if (!eff.empty()) {
+        push_uniq(PKEY_ItemNameDisplay_s32);
+        push_uniq(PKEY_FileName_s32);
+        push_uniq(PKEY_ItemPathDisplay_s32);
+        push_uniq(PKEY_ItemFolderPathDisplay_s32);
+        push_uniq(PKEY_ParsingPath_s32);
+        WIN32_FILE_ATTRIBUTE_DATA_s32 fad = {};
+        if (get_file_attr_data_w(eff, fad)) {
+            bool is_dir = (fad.dwFileAttributes & 0x10u) != 0;
+            push_uniq(PKEY_FileAttributes_s32);
+            push_uniq(PKEY_DateModified_s32);
+            push_uniq(PKEY_DateCreated_s32);
+            push_uniq(PKEY_DateAccessed_s32);
+            push_uniq(PKEY_ItemType_s32);
+            if (!is_dir) {
+                push_uniq(PKEY_Size_s32);
+                if (!ext_of_name(base_of_path(eff)).empty())
+                    push_uniq(PKEY_FileExtension_s32);
+            }
+        }
+    }
+    if (overlay) {
+        DWORD oc = 0;
+        if (overlay->GetCount(&oc) == S_OK) {
+            for (DWORD i = 0; i < oc; i++) {
+                PROPERTYKEY pk = {};
+                if (overlay->GetAt(i, &pk) == S_OK) push_uniq(pk);
+            }
+        }
+    }
+    return keys;
+}
+
+} /* anonymous namespace */
+
+/* Read-through filesystem IPropertyStore (outside anon namespace per Check 10) */
+namespace tt_shell32_pidl_com {
+
+class FsPropertyStoreImpl final : public tt::Com<FsPropertyStoreImpl, IPropertyStore_s32> {
+    wstr path_;
+    IPropertyStore_s32 *overlay_ = nullptr;
+public:
+    FsPropertyStoreImpl(wstr eff_path, IPropertyStore_s32 *overlay)
+        : path_(std::move(eff_path)), overlay_(overlay) {}
+    ~FsPropertyStoreImpl()
+    {
+        if (overlay_) overlay_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IPropertyStore_s32 });
+    }
+    HRESULT WINAPI GetCount(DWORD *cProps) override
+    {
+        if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER;
+        auto keys = collect_fs_keys(path_, overlay_);
+        *cProps = (DWORD)keys.size();
+        return S_OK;
+    }
+    HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
+    {
+        if (!pkey || !tt_mem_writable(pkey, sizeof(*pkey))) return E_POINTER;
+        auto keys = collect_fs_keys(path_, overlay_);
+        if (iProp >= keys.size()) return E_INVALIDARG;
+        *pkey = keys[iProp];
+        return S_OK;
+    }
+    HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
+    {
+        if (!pv || !tt_mem_writable(pv, sizeof(*pv))) return E_POINTER;
+        memset(pv, 0, sizeof(*pv));
+        if (!key || !tt_mem_readable(key, sizeof(*key))) return E_INVALIDARG;
+        PROPERTYKEY k = {};
+        memcpy(&k, key, sizeof(k));
+        if (overlay_) {
+            HRESULT hr = overlay_->GetValue(&k, pv);
+            if (hr == S_OK && pv->vt != VT_EMPTY) return S_OK;
+            clear_propvar(pv);
+        }
+        synth_fs_property(path_, k, pv);
+        return S_OK;
+    }
+    HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
+    {
+        if (!key || !pv || !tt_mem_readable(key, sizeof(*key)) || !tt_mem_readable(pv, sizeof(*pv)))
+            return E_INVALIDARG;
+        if (!overlay_) return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
+        return overlay_->SetValue(key, pv);
+    }
+    HRESULT WINAPI Commit() override
+    {
+        return overlay_ ? overlay_->Commit() : S_OK;
+    }
+};
+
+} /* namespace tt_shell32_pidl_com */
+
+namespace {
 
 /* ------------------------------------------------------------------ IEnumIDList */
 
@@ -931,10 +1147,10 @@ public:
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
-        IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path_, true);
-        if (!ps) return E_OUTOFMEMORY;
-        HRESULT hr = ps->QueryInterface(riid, ppv);
-        ps->Release();
+        IPropertyStore_s32 *overlay = get_or_create_temp_prop_store(path_, true);
+        auto *fs_ps = new tt_shell32_pidl_com::FsPropertyStoreImpl(eff_path(), overlay);
+        HRESULT hr = fs_ps->QueryInterface(riid, ppv);
+        fs_ps->Release();
         return hr;
     }
     HRESULT WINAPI GetPropertyStoreWithCreateObject(DWORD flags, tt::IUnknown *, const GUID &riid, void **ppv) override
@@ -956,10 +1172,14 @@ public:
         if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(*ppropvar))) return E_POINTER;
         memset(ppropvar, 0, sizeof(*ppropvar));
         IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path_, false);
-        if (!ps) return S_OK;
-        HRESULT hr = ps->GetValue(key, ppropvar);
-        ps->Release();
-        return hr;
+        if (ps) {
+            HRESULT hr = ps->GetValue(&key, ppropvar);
+            ps->Release();
+            if (hr == S_OK && ppropvar->vt != VT_EMPTY) return S_OK;
+            clear_propvar(ppropvar);
+        }
+        synth_fs_property(eff_path(), key, ppropvar);
+        return S_OK;
     }
     HRESULT WINAPI GetCLSID(const PROPERTYKEY &key, GUID *pclsid) override
     {
@@ -2156,7 +2376,7 @@ static WINAPI HRESULT tt_SHSetTemporaryPropertyForItem(IShellItem_s32 *psi, cons
     sh_free_mem(p);
     IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path, true);
     if (!ps) return E_OUTOFMEMORY;
-    hr = ps->SetValue(*propkey, *propvar);
+    hr = ps->SetValue(propkey, propvar);
     ps->Release();
     return hr;
 }

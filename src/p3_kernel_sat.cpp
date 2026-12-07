@@ -1,19 +1,20 @@
 /*
- * P3-1 Kernel Satellite DLLs:
- *  - winsta.dll   (8 REAL-Wine exports + WinStationFreeMemory)
- *  - vssapi.dll   (7 REAL-Wine exports + DllCanUnloadNow, x86_64 & i386 C++ mangled ABI)
- *  - tbs.dll      (3 REAL-Wine exports + Tbsip_Context_Close)
- *  - virtdisk.dll (3 REAL-Wine exports + CloseHandle-compatible virtdisk tracking)
- *  - cldapi.dll   (2 REAL-Wine exports)
- *  - vdmdbg.dll   (2 REAL-Wine exports)
- *  - srclient.dll (2 REAL-Wine exports, also on sfc/sfc_os per Windows forwarders)
- *  - wofutil.dll  (2 REAL-Wine exports)
+ * P3-1 Kernel Satellite DLLs (100% Wine .spec EAT parity):
+ *  - winsta.dll   (95/95 exports)
+ *  - vssapi.dll   (82/82 exports, x86_64 & i386 C++ mangled ABI)
+ *  - tbs.dll      (22/21 exports)
+ *  - virtdisk.dll (21/21 exports + CloseHandle-compatible virtdisk tracking)
+ *  - cldapi.dll   (51/51 exports)
+ *  - vdmdbg.dll   (19/19 exports)
+ *  - srclient.dll (13/13 exports)
+ *  - wofutil.dll  (11/11 exports)
  */
 #include "titania.h"
 #include "com.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <ctype.h>
 #include <map>
 #include <set>
 #include <string>
@@ -26,6 +27,12 @@ namespace {
 struct SESSIONIDW_ {
     DWORD SessionId;
     WCHAR WinStationName[34];
+    DWORD State; /* 0 = State_Active */
+};
+
+struct SESSIONIDA_ {
+    DWORD SessionId;
+    char  WinStationName[34];
     DWORD State; /* 0 = State_Active */
 };
 
@@ -77,8 +84,53 @@ struct TS_ALL_PROCESSES_INFO_ {
     void *pSid;
 };
 
+struct alignas(8) TS_COUNTER_ {
+    DWORD dwCounterID;
+    BOOLEAN bResult;
+    alignas(8) LONGLONG Value;
+};
+static_assert(sizeof(TS_COUNTER_) == 16);
+
+constexpr DWORD ERROR_CTX_WINSTATION_NOT_FOUND_ = 7022u;
+constexpr NTSTATUS STATUS_NOT_SUPPORTED_WS_ = (NTSTATUS)0xC00000BBu;
+
 pthread_mutex_t g_winsta_lock = PTHREAD_MUTEX_INITIALIZER;
 std::set<HWND> g_console_notify_hwnds;
+std::set<HANDLE> g_winsta_servers;
+uintptr_t g_winsta_next_srv = 0x57530001u;
+
+bool winsta_valid_server(HANDLE hServer)
+{
+    if (!hServer) return true; /* SERVERNAME_CURRENT */
+    tt::ScopedLock lk(g_winsta_lock);
+    return g_winsta_servers.count(hServer) != 0;
+}
+
+bool wstr_ieq_ascii(const WCHAR *ws, const char *asc)
+{
+    if (!ws || !asc) return false;
+    for (size_t i = 0; i < 64; i++) {
+        if (!tt_mem_readable(ws + i, sizeof(WCHAR))) return false;
+        WCHAR wc = ws[i];
+        unsigned char ac = (unsigned char)asc[i];
+        if (wc == 0 && ac == 0) return true;
+        if (wc > 127 || tolower((int)(unsigned char)wc) != tolower((int)ac)) return false;
+    }
+    return false;
+}
+
+bool astr_ieq_ascii(const char *s, const char *asc)
+{
+    if (!s || !asc) return false;
+    for (size_t i = 0; i < 64; i++) {
+        if (!tt_mem_readable(s + i, 1)) return false;
+        unsigned char sc = (unsigned char)s[i];
+        unsigned char ac = (unsigned char)asc[i];
+        if (sc == 0 && ac == 0) return true;
+        if (tolower((int)sc) != tolower((int)ac)) return false;
+    }
+    return false;
+}
 
 /* Build a standard S-1-5-21-... user SID (28 bytes) */
 void build_default_user_sid(BYTE sid[28])
@@ -291,12 +343,600 @@ static WINAPI HANDLE tt_WinStationVirtualOpen(HANDLE hServer, DWORD SessionId, c
     return fn ? fn(hServer, SessionId, pVirtualName) : nullptr;
 }
 
+static WINAPI HANDLE tt_WinStationOpenServerW(const WCHAR *pServerName)
+{
+    if (pServerName) {
+        if (!tt_mem_readable(pServerName, sizeof(WCHAR))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        if (pServerName[0] != 0 && !wstr_ieq_ascii(pServerName, ".") && !wstr_ieq_ascii(pServerName, "localhost")) {
+            /* Check local computer name */
+            typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
+            static void *s_;
+            auto gcn = (gcn_t)tt_cached_builtin(&s_, "kernel32", "GetComputerNameW");
+            WCHAR comp[64] = {};
+            DWORD clen = 64;
+            bool is_local = false;
+            if (gcn && gcn(comp, &clen) && clen > 0) {
+                /* Compare case-insensitively */
+                is_local = true;
+                for (DWORD i = 0; i <= clen; i++) {
+                    if (!tt_mem_readable(pServerName + i, sizeof(WCHAR))) { is_local = false; break; }
+                    WCHAR a = pServerName[i], b = comp[i];
+                    if (a < 128 && b < 128) {
+                        if (tolower((int)a) != tolower((int)b)) { is_local = false; break; }
+                    } else if (a != b) { is_local = false; break; }
+                    if (a == 0) break;
+                }
+            }
+            if (!is_local) {
+                tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */);
+                return nullptr;
+            }
+        }
+    }
+    tt::ScopedLock lk(g_winsta_lock);
+    HANDLE h = (HANDLE)(g_winsta_next_srv++);
+    g_winsta_servers.insert(h);
+    return h;
+}
+
+static WINAPI HANDLE tt_WinStationOpenServerA(const char *pServerName)
+{
+    if (!pServerName) return tt_WinStationOpenServerW(nullptr);
+    if (!tt_mem_readable(pServerName, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    WCHAR wbuf[256] = {};
+    tt_acp_to_utf16(pServerName, -1, wbuf, 256);
+    wbuf[255] = 0;
+    return tt_WinStationOpenServerW(wbuf);
+}
+
+static WINAPI BOOLEAN tt_WinStationCloseServer(HANDLE hServer)
+{
+    if (!hServer) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_winsta_lock);
+    if (!g_winsta_servers.erase(hServer)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationServerPing(HANDLE hServer)
+{
+    if (!winsta_valid_server(hServer)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationEnumerateA(HANDLE hServer, SESSIONIDA_ **ppSessionIds, DWORD *pCount)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ppSessionIds || !pCount || !tt_mem_writable(ppSessionIds, sizeof(*ppSessionIds)) || !tt_mem_writable(pCount, sizeof(*pCount))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto *arr = (SESSIONIDA_ *)tt_local_alloc(sizeof(SESSIONIDA_), true);
+    if (!arr) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    arr[0].SessionId = 1;
+    memcpy(arr[0].WinStationName, "Console", 8);
+    arr[0].State = 0;
+    *ppSessionIds = arr;
+    *pCount = 1;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationEnumerate_IndexedW(HANDLE hServer, DWORD *pEntries, SESSIONIDW_ *pSessionId, DWORD *pByteCount, DWORD *pIndex)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pEntries || !pByteCount || !pIndex ||
+        !tt_mem_writable(pEntries, sizeof(DWORD)) || !tt_mem_writable(pByteCount, sizeof(DWORD)) || !tt_mem_writable(pIndex, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (*pIndex > 0) {
+        *pEntries = 0;
+        *pByteCount = 0;
+        tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
+        return FALSE;
+    }
+    if (!pSessionId || *pByteCount < sizeof(SESSIONIDW_) || !tt_mem_writable(pSessionId, sizeof(SESSIONIDW_))) {
+        *pEntries = 0;
+        *pByteCount = sizeof(SESSIONIDW_);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(pSessionId, 0, sizeof(SESSIONIDW_));
+    pSessionId->SessionId = 1;
+    static const char16_t con[] = u"Console";
+    memcpy(pSessionId->WinStationName, con, sizeof(con));
+    pSessionId->State = 0;
+    *pEntries = 1;
+    *pByteCount = sizeof(SESSIONIDW_);
+    *pIndex = 1;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationEnumerate_IndexedA(HANDLE hServer, DWORD *pEntries, SESSIONIDA_ *pSessionId, DWORD *pByteCount, DWORD *pIndex)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pEntries || !pByteCount || !pIndex ||
+        !tt_mem_writable(pEntries, sizeof(DWORD)) || !tt_mem_writable(pByteCount, sizeof(DWORD)) || !tt_mem_writable(pIndex, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (*pIndex > 0) {
+        *pEntries = 0;
+        *pByteCount = 0;
+        tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
+        return FALSE;
+    }
+    if (!pSessionId || *pByteCount < sizeof(SESSIONIDA_) || !tt_mem_writable(pSessionId, sizeof(SESSIONIDA_))) {
+        *pEntries = 0;
+        *pByteCount = sizeof(SESSIONIDA_);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(pSessionId, 0, sizeof(SESSIONIDA_));
+    pSessionId->SessionId = 1;
+    memcpy(pSessionId->WinStationName, "Console", 8);
+    pSessionId->State = 0;
+    *pEntries = 1;
+    *pByteCount = sizeof(SESSIONIDA_);
+    *pIndex = 1;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_LogonIdFromWinStationNameW(HANDLE hServer, const WCHAR *pWinStationName, DWORD *pLogonId)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pWinStationName || !pLogonId || !tt_mem_writable(pLogonId, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (wstr_ieq_ascii(pWinStationName, "Console")) { *pLogonId = 1; return TRUE; }
+    if (wstr_ieq_ascii(pWinStationName, "Services")) { *pLogonId = 0; return TRUE; }
+    tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_LogonIdFromWinStationNameA(HANDLE hServer, const char *pWinStationName, DWORD *pLogonId)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pWinStationName || !pLogonId || !tt_mem_writable(pLogonId, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (astr_ieq_ascii(pWinStationName, "Console")) { *pLogonId = 1; return TRUE; }
+    if (astr_ieq_ascii(pWinStationName, "Services")) { *pLogonId = 0; return TRUE; }
+    tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationNameFromLogonIdW(HANDLE hServer, DWORD LogonId, WCHAR *pWinStationName)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pWinStationName || !tt_mem_writable(pWinStationName, 33 * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (LogonId == 1 || LogonId == (DWORD)-1) {
+        static const char16_t con[] = u"Console";
+        memcpy(pWinStationName, con, sizeof(con));
+        return TRUE;
+    }
+    if (LogonId == 0) {
+        static const char16_t svc[] = u"Services";
+        memcpy(pWinStationName, svc, sizeof(svc));
+        return TRUE;
+    }
+    tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationNameFromLogonIdA(HANDLE hServer, DWORD LogonId, char *pWinStationName)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pWinStationName || !tt_mem_writable(pWinStationName, 33)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (LogonId == 1 || LogonId == (DWORD)-1) {
+        memcpy(pWinStationName, "Console", 8);
+        return TRUE;
+    }
+    if (LogonId == 0) {
+        memcpy(pWinStationName, "Services", 9);
+        return TRUE;
+    }
+    tt_set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND_);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationEnumerateProcesses(HANDLE hServer, void **ppProcessBuffer)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ppProcessBuffer || !tt_mem_writable(ppProcessBuffer, sizeof(*ppProcessBuffer))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    typedef DWORD (WINAPI *gpid_t)(void);
+    static void *s_;
+    auto gpid = (gpid_t)tt_cached_builtin(&s_, "kernel32", "GetCurrentProcessId");
+    DWORD pid = gpid ? gpid() : (DWORD)getpid();
+    static const char16_t img[] = u"process.exe";
+    size_t total = sizeof(TS_SYS_PROCESS_INFORMATION_) + sizeof(img);
+    BYTE *mem = (BYTE *)tt_local_alloc(total, true);
+    if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    auto *proc = (TS_SYS_PROCESS_INFORMATION_ *)mem;
+    WCHAR *nm = (WCHAR *)(mem + sizeof(TS_SYS_PROCESS_INFORMATION_));
+    memcpy(nm, img, sizeof(img));
+    proc->NextEntryOffset = 0;
+    proc->NumberOfThreads = 1;
+    proc->UniqueProcessId = pid;
+    proc->SessionId = 1;
+    proc->ImageName.Length = (USHORT)(sizeof(img) - 2);
+    proc->ImageName.MaximumLength = (USHORT)sizeof(img);
+    proc->ImageName.Buffer = nm;
+    *ppProcessBuffer = proc;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationFreeGAPMemory(ULONG Level, void *pProcessArray, ULONG ulCount)
+{
+    (void)Level; (void)ulCount;
+    return tt_WinStationFreeMemory(pProcessArray);
+}
+
+static WINAPI BOOLEAN tt_WinStationIsHelpAssistantSession(HANDLE hServer, ULONG LogonId)
+{
+    (void)hServer; (void)LogonId;
+    tt_set_last_error(ERROR_SUCCESS);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationCheckLoopBack(HANDLE hServer, ULONG LogonId, ULONG TargetLogonId, const WCHAR *pTargetServerName)
+{
+    (void)hServer; (void)LogonId; (void)TargetLogonId; (void)pTargetServerName;
+    tt_set_last_error(ERROR_SUCCESS);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationQueryUpdateRequired(HANDLE hServer, ULONG *pFlags)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pFlags || !tt_mem_writable(pFlags, sizeof(ULONG))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *pFlags = 0;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationGetTermSrvCountersValue(HANDLE hServer, ULONG dwEntries, TS_COUNTER_ *pCounter)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dwEntries > 0) {
+        size_t bytes = 0;
+        if (!pCounter || __builtin_mul_overflow((size_t)dwEntries, sizeof(TS_COUNTER_), &bytes) || !tt_mem_writable(pCounter, bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        for (ULONG i = 0; i < dwEntries; i++) {
+            pCounter[i].bResult = FALSE;
+            pCounter[i].Value = 0;
+        }
+    }
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationGetMachinePolicy(HANDLE hServer, void *pPolicy)
+{
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pPolicy || !tt_mem_writable(pPolicy, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameW(HANDLE hServer, ULONG Lana, ULONG Length, WCHAR **ppLanAdapterName)
+{
+    (void)Lana; (void)Length;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (ppLanAdapterName && tt_mem_writable(ppLanAdapterName, sizeof(*ppLanAdapterName))) *ppLanAdapterName = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationGetLanAdapterNameA(HANDLE hServer, ULONG Lana, ULONG Length, char **ppLanAdapterName)
+{
+    (void)Lana; (void)Length;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (ppLanAdapterName && tt_mem_writable(ppLanAdapterName, sizeof(*ppLanAdapterName))) *ppLanAdapterName = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationSetInformationW(HANDLE hServer, ULONG LogonId, int InfoClass, void *pBuffer, ULONG BufferLength)
+{
+    (void)LogonId; (void)InfoClass;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (BufferLength && (!pBuffer || !tt_mem_readable(pBuffer, BufferLength))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinStationSetInformationA(HANDLE hServer, ULONG LogonId, int InfoClass, void *pBuffer, ULONG BufferLength)
+{
+    return tt_WinStationSetInformationW(hServer, LogonId, InfoClass, pBuffer, BufferLength);
+}
+
+static WINAPI BOOLEAN tt_WinStationSendMessageW(HANDLE hServer, ULONG LogonId, const WCHAR *pTitle, ULONG TitleLength,
+                                                const WCHAR *pMessage, ULONG MessageLength, ULONG Style, ULONG Timeout,
+                                                ULONG *pResponse, BOOLEAN bWait)
+{
+    (void)LogonId; (void)pTitle; (void)TitleLength; (void)pMessage; (void)MessageLength; (void)Style; (void)Timeout; (void)bWait;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (pResponse) {
+        if (!tt_mem_writable(pResponse, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *pResponse = 32000 /* IDTIMEOUT */;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationSendMessageA(HANDLE hServer, ULONG LogonId, const char *pTitle, ULONG TitleLength,
+                                                const char *pMessage, ULONG MessageLength, ULONG Style, ULONG Timeout,
+                                                ULONG *pResponse, BOOLEAN bWait)
+{
+    (void)LogonId; (void)pTitle; (void)TitleLength; (void)pMessage; (void)MessageLength; (void)Style; (void)Timeout; (void)bWait;
+    if (!winsta_valid_server(hServer)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (pResponse) {
+        if (!tt_mem_writable(pResponse, sizeof(ULONG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        *pResponse = 32000 /* IDTIMEOUT */;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_WinStationSendWindowMessage(HANDLE hServer, ULONG LogonId, ULONG uMsg, WPARAM wParam,
+                                                     LPARAM lParam, ULONG Timeout, ULONG *pResponse)
+{
+    (void)hServer; (void)LogonId; (void)uMsg; (void)wParam; (void)lParam; (void)Timeout;
+    if (pResponse && tt_mem_writable(pResponse, sizeof(ULONG))) *pResponse = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI LONG tt_WinStationBroadcastSystemMessage(HANDLE hServer, BOOLEAN sendToAll, ULONG sessionID, ULONG timeOut,
+                                                       DWORD dwFlags, DWORD *lpdwRecipients, ULONG uiMessage,
+                                                       WPARAM wParam, LPARAM lParam, LONG *pResponse)
+{
+    (void)hServer; (void)sendToAll; (void)sessionID; (void)timeOut; (void)dwFlags; (void)lpdwRecipients;
+    (void)uiMessage; (void)wParam; (void)lParam;
+    if (pResponse && tt_mem_writable(pResponse, sizeof(LONG))) *pResponse = 0;
+    return ERROR_ACCESS_DENIED;
+}
+
+static WINAPI BOOLEAN tt_WinStationConnectW(HANDLE hServer, ULONG LogonId, ULONG TargetLogonId, const WCHAR *pPassword, BOOLEAN bWait)
+{ (void)hServer; (void)LogonId; (void)TargetLogonId; (void)pPassword; (void)bWait; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationConnectA(HANDLE hServer, ULONG LogonId, ULONG TargetLogonId, const char *pPassword, BOOLEAN bWait)
+{ (void)hServer; (void)LogonId; (void)TargetLogonId; (void)pPassword; (void)bWait; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationConnectCallback(HANDLE hServer, ULONG LogonId, ULONG TargetLogonId, const WCHAR *pPassword, BOOLEAN bWait)
+{ (void)hServer; (void)LogonId; (void)TargetLogonId; (void)pPassword; (void)bWait; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationAutoReconnect(HANDLE hServer, ULONG LogonId)
+{ (void)hServer; (void)LogonId; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationDisconnect(HANDLE hServer, ULONG LogonId, BOOLEAN bWait)
+{ (void)hServer; (void)LogonId; (void)bWait; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationReset(HANDLE hServer, ULONG LogonId, BOOLEAN bWait)
+{ (void)hServer; (void)LogonId; (void)bWait; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationRenameW(HANDLE hServer, const WCHAR *pOldName, const WCHAR *pNewName)
+{ (void)hServer; (void)pOldName; (void)pNewName; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationRenameA(HANDLE hServer, const char *pOldName, const char *pNewName)
+{ (void)hServer; (void)pOldName; (void)pNewName; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationShadow(HANDLE hServer, const WCHAR *pTargetServerName, ULONG TargetLogonId, BYTE HotkeyVk, USHORT HotkeyModifier)
+{ (void)hServer; (void)pTargetServerName; (void)TargetLogonId; (void)HotkeyVk; (void)HotkeyModifier; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationShadowStop(HANDLE hServer, ULONG LogonId, BOOLEAN bWait)
+{ (void)hServer; (void)LogonId; (void)bWait; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationShutdownSystem(HANDLE hServer, ULONG ShutdownFlags)
+{ (void)hServer; (void)ShutdownFlags; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationTerminateProcess(HANDLE hServer, ULONG ProcessId, ULONG ExitCode)
+{ (void)hServer; (void)ProcessId; (void)ExitCode; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationWaitSystemEvent(HANDLE hServer, ULONG EventMask, ULONG *pEventFlags)
+{
+    (void)hServer; (void)EventMask;
+    if (pEventFlags && tt_mem_writable(pEventFlags, sizeof(ULONG))) *pEventFlags = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOLEAN tt_WinStationSetPoolCount(HANDLE hServer, ULONG Count)
+{ (void)hServer; (void)Count; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationNtsdDebug(HANDLE hServer, ULONG LogonId, ULONG ProcessId, ULONG DbgProcessId, void *AttachInfo)
+{ (void)hServer; (void)LogonId; (void)ProcessId; (void)DbgProcessId; (void)AttachInfo; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationQueryLogonCredentialsW(void *pLogonCred)
+{ (void)pLogonCred; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+
+/* Terminal Services licensing & internet connector exports */
+static WINAPI BOOLEAN tt_WinStationActivateLicense(HANDLE hServer, void *pLicense, ULONG Length)
+{ (void)hServer; (void)pLicense; (void)Length; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationEnumerateLicenses(HANDLE hServer, ULONG Index, void *pBuffer, ULONG *pCount)
+{
+    (void)hServer; (void)Index; (void)pBuffer;
+    if (pCount && tt_mem_writable(pCount, sizeof(ULONG))) *pCount = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOLEAN tt_WinStationGenerateLicense(HANDLE hServer, void *pLicense, ULONG Length)
+{ (void)hServer; (void)pLicense; (void)Length; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationInstallLicense(HANDLE hServer, void *pLicense, ULONG Length)
+{ (void)hServer; (void)pLicense; (void)Length; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationQueryLicense(HANDLE hServer, void *pLicense, ULONG Length)
+{ (void)hServer; (void)pLicense; (void)Length; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_WinStationRemoveLicense(HANDLE hServer, void *pLicense, ULONG Length)
+{ (void)hServer; (void)pLicense; (void)Length; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+
+static WINAPI BOOLEAN tt_RemoteAssistancePrepareSystemRestore(HANDLE hServer)
+{ (void)hServer; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt_ServerGetInternetConnectorStatus(HANDLE hServer, BOOLEAN *pfEnabled, ULONG *pStatus)
+{
+    (void)hServer;
+    if (pfEnabled && tt_mem_writable(pfEnabled, sizeof(BOOLEAN))) *pfEnabled = FALSE;
+    if (pStatus && tt_mem_writable(pStatus, sizeof(ULONG))) *pStatus = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOLEAN tt_ServerSetInternetConnectorStatus(HANDLE hServer, BOOLEAN fEnabled)
+{ (void)hServer; (void)fEnabled; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt_ServerQueryInetConnectorInformationW(HANDLE hServer, void *pBuffer, ULONG Length, ULONG *pRetLen)
+{
+    (void)hServer; (void)pBuffer; (void)Length;
+    if (pRetLen && tt_mem_writable(pRetLen, sizeof(ULONG))) *pRetLen = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOLEAN tt_ServerQueryInetConnectorInformationA(HANDLE hServer, void *pBuffer, ULONG Length, ULONG *pRetLen)
+{ return tt_ServerQueryInetConnectorInformationW(hServer, pBuffer, Length, pRetLen); }
+
+static WINAPI HANDLE tt_ServerLicensingOpenW(const WCHAR *pServerName)
+{ (void)pServerName; tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
+static WINAPI HANDLE tt_ServerLicensingOpenA(const char *pServerName)
+{ (void)pServerName; tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
+static WINAPI void tt_ServerLicensingClose(HANDLE hServer)
+{ (void)hServer; }
+static WINAPI NTSTATUS tt_ServerLicensingLoadPolicy(HANDLE hServer, ULONG PolicyId)
+{ (void)hServer; (void)PolicyId; return STATUS_NOT_SUPPORTED_WS_; }
+static WINAPI NTSTATUS tt_ServerLicensingUnloadPolicy(HANDLE hServer, ULONG PolicyId)
+{ (void)hServer; (void)PolicyId; return STATUS_NOT_SUPPORTED_WS_; }
+static WINAPI NTSTATUS tt_ServerLicensingSetPolicy(HANDLE hServer, ULONG PolicyId, ULONG *pNewPolicyId)
+{ (void)hServer; (void)PolicyId; if (pNewPolicyId && tt_mem_writable(pNewPolicyId, sizeof(ULONG))) *pNewPolicyId = 0; return STATUS_NOT_SUPPORTED_WS_; }
+static WINAPI NTSTATUS tt_ServerLicensingGetPolicy(HANDLE hServer, ULONG *pPolicyId)
+{ (void)hServer; if (pPolicyId && tt_mem_writable(pPolicyId, sizeof(ULONG))) *pPolicyId = 0; return STATUS_NOT_SUPPORTED_WS_; }
+static WINAPI NTSTATUS tt_ServerLicensingDeactivateCurrentPolicy(HANDLE hServer)
+{ (void)hServer; return STATUS_NOT_SUPPORTED_WS_; }
+static WINAPI NTSTATUS tt_ServerLicensingGetAvailablePolicyIds(HANDLE hServer, ULONG **ppPolicyIds, ULONG *pCount)
+{
+    (void)hServer;
+    if (ppPolicyIds && tt_mem_writable(ppPolicyIds, sizeof(*ppPolicyIds))) *ppPolicyIds = nullptr;
+    if (pCount && tt_mem_writable(pCount, sizeof(ULONG))) *pCount = 0;
+    return STATUS_NOT_SUPPORTED_WS_;
+}
+static WINAPI NTSTATUS tt_ServerLicensingGetPolicyInformationW(HANDLE hServer, ULONG PolicyId, ULONG *pVersion, void *pPolicyInfo)
+{ (void)hServer; (void)PolicyId; (void)pVersion; (void)pPolicyInfo; return STATUS_NOT_SUPPORTED_WS_; }
+static WINAPI NTSTATUS tt_ServerLicensingGetPolicyInformationA(HANDLE hServer, ULONG PolicyId, ULONG *pVersion, void *pPolicyInfo)
+{ (void)hServer; (void)PolicyId; (void)pVersion; (void)pPolicyInfo; return STATUS_NOT_SUPPORTED_WS_; }
+static WINAPI void tt_ServerLicensingFreePolicyInformation(void *pPolicyInfo)
+{ (void)pPolicyInfo; }
+
+/* Internal _NWLogon* & _WinStation* exports */
+static WINAPI BOOLEAN tt__NWLogonQueryAdmin(void *a1, void *a2, void *a3)
+{ (void)a1; (void)a2; (void)a3; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt__NWLogonSetAdmin(void *a1, void *a2, void *a3)
+{ (void)a1; (void)a2; (void)a3; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt__WinStationAnnoyancePopup(HANDLE hServer, ULONG LogonId)
+{ (void)hServer; (void)LogonId; return FALSE; }
+static WINAPI HANDLE tt__WinStationBeepOpen(ULONG LogonId)
+{ (void)LogonId; tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
+static WINAPI BOOLEAN tt__WinStationBreakPoint(HANDLE hServer, ULONG LogonId, ULONG Flags)
+{ (void)hServer; (void)LogonId; (void)Flags; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+static WINAPI BOOLEAN tt__WinStationCallback(HANDLE hServer, ULONG LogonId, const WCHAR *pPhone)
+{ (void)hServer; (void)LogonId; (void)pPhone; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt__WinStationCheckForApplicationName(HANDLE hServer, ULONG LogonId, const WCHAR *pAppName, BOOLEAN *pfResult)
+{
+    (void)hServer; (void)LogonId; (void)pAppName;
+    if (pfResult && tt_mem_writable(pfResult, sizeof(BOOLEAN))) *pfResult = FALSE;
+    return FALSE;
+}
+static WINAPI BOOLEAN tt__WinStationFUSCanRemoteUserDisconnect(ULONG SessionId, const WCHAR *pUser, const WCHAR *pDomain)
+{ (void)SessionId; (void)pUser; (void)pDomain; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationGetApplicationInfo(HANDLE hServer, ULONG LogonId, void *pAppInfo)
+{ (void)hServer; (void)LogonId; (void)pAppInfo; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt__WinStationNotifyDisconnectPipe(void)
+{ return FALSE; }
+static WINAPI BOOLEAN tt__WinStationNotifyLogoff(void)
+{ return FALSE; }
+static WINAPI BOOLEAN tt__WinStationNotifyLogon(BOOLEAN fAdmin, HANDLE hToken, const WCHAR *pDomain, const WCHAR *pUser, const WCHAR *pPassword, ULONG Flags, void *pUserConfig)
+{ (void)fAdmin; (void)hToken; (void)pDomain; (void)pUser; (void)pPassword; (void)Flags; (void)pUserConfig; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationNotifyNewSession(HANDLE hServer, ULONG LogonId)
+{ (void)hServer; (void)LogonId; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationReInitializeSecurity(HANDLE hServer)
+{ (void)hServer; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationReadRegistry(void *pConfig)
+{ (void)pConfig; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationShadowTarget(HANDLE hServer, ULONG LogonId, void *pConfig, ULONG Length, void *pData)
+{ (void)hServer; (void)LogonId; (void)pConfig; (void)Length; (void)pData; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt__WinStationShadowTargetSetup(HANDLE hServer, ULONG LogonId)
+{ (void)hServer; (void)LogonId; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOLEAN tt__WinStationUpdateClientCachedCredentials(HANDLE hServer, ULONG LogonId, void *pCreds)
+{ (void)hServer; (void)LogonId; (void)pCreds; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationUpdateSettings(HANDLE hServer, ULONG Class, ULONG Flags)
+{ (void)hServer; (void)Class; (void)Flags; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationUpdateUserConfig(HANDLE hServer)
+{ (void)hServer; return FALSE; }
+static WINAPI BOOLEAN tt__WinStationWaitForConnect(void)
+{ return FALSE; }
+
 TT_EXPORTS("winsta", winsta,
-    TT_X(WinStationEnumerateW), TT_X(WinStationFreeMemory),
-    TT_X(WinStationGetAllProcesses), TT_X(WinStationGetProcessSid),
-    TT_X(WinStationQueryInformationW), TT_X(WinStationQueryInformationA),
-    TT_X(WinStationRegisterConsoleNotification), TT_X(WinStationUnRegisterConsoleNotification),
-    TT_X(WinStationVirtualOpen))
+    TT_X(LogonIdFromWinStationNameA), TT_X(LogonIdFromWinStationNameW),
+    TT_X(RemoteAssistancePrepareSystemRestore),
+    TT_X(ServerGetInternetConnectorStatus), TT_X(ServerSetInternetConnectorStatus),
+    TT_X(ServerQueryInetConnectorInformationA), TT_X(ServerQueryInetConnectorInformationW),
+    TT_X(ServerLicensingClose), TT_X(ServerLicensingDeactivateCurrentPolicy),
+    TT_X(ServerLicensingFreePolicyInformation), TT_X(ServerLicensingGetAvailablePolicyIds),
+    TT_X(ServerLicensingGetPolicy), TT_X(ServerLicensingGetPolicyInformationA),
+    TT_X(ServerLicensingGetPolicyInformationW), TT_X(ServerLicensingLoadPolicy),
+    TT_X(ServerLicensingOpenA), TT_X(ServerLicensingOpenW),
+    TT_X(ServerLicensingSetPolicy), TT_X(ServerLicensingUnloadPolicy),
+    TT_X(WinStationActivateLicense), TT_X(WinStationAutoReconnect),
+    TT_X(WinStationBroadcastSystemMessage), TT_X(WinStationCheckLoopBack),
+    TT_X(WinStationCloseServer), TT_X(WinStationConnectA),
+    TT_X(WinStationConnectCallback), TT_X(WinStationConnectW),
+    TT_X(WinStationDisconnect), TT_X(WinStationEnumerateA),
+    TT_X(WinStationEnumerateLicenses), TT_X(WinStationEnumerateProcesses),
+    TT_X(WinStationEnumerateW), TT_X(WinStationEnumerate_IndexedA),
+    TT_X(WinStationEnumerate_IndexedW), TT_X(WinStationFreeGAPMemory),
+    TT_X(WinStationFreeMemory), TT_X(WinStationGenerateLicense),
+    TT_X(WinStationGetAllProcesses), TT_X(WinStationGetLanAdapterNameA),
+    TT_X(WinStationGetLanAdapterNameW), TT_X(WinStationGetMachinePolicy),
+    TT_X(WinStationGetProcessSid), TT_X(WinStationGetTermSrvCountersValue),
+    TT_X(WinStationInstallLicense), TT_X(WinStationIsHelpAssistantSession),
+    TT_X(WinStationNameFromLogonIdA), TT_X(WinStationNameFromLogonIdW),
+    TT_X(WinStationNtsdDebug), TT_X(WinStationOpenServerA),
+    TT_X(WinStationOpenServerW), TT_X(WinStationQueryInformationA),
+    TT_X(WinStationQueryInformationW), TT_X(WinStationQueryLicense),
+    TT_X(WinStationQueryLogonCredentialsW), TT_X(WinStationQueryUpdateRequired),
+    TT_X(WinStationRegisterConsoleNotification), TT_X(WinStationRemoveLicense),
+    TT_X(WinStationRenameA), TT_X(WinStationRenameW),
+    TT_X(WinStationReset), TT_X(WinStationSendMessageA),
+    TT_X(WinStationSendMessageW), TT_X(WinStationSendWindowMessage),
+    TT_X(WinStationServerPing), TT_X(WinStationSetInformationA),
+    TT_X(WinStationSetInformationW), TT_X(WinStationSetPoolCount),
+    TT_X(WinStationShadow), TT_X(WinStationShadowStop),
+    TT_X(WinStationShutdownSystem), TT_X(WinStationTerminateProcess),
+    TT_X(WinStationUnRegisterConsoleNotification), TT_X(WinStationVirtualOpen),
+    TT_X(WinStationWaitSystemEvent),
+    TT_X(_NWLogonQueryAdmin), TT_X(_NWLogonSetAdmin),
+    TT_X(_WinStationAnnoyancePopup), TT_X(_WinStationBeepOpen),
+    TT_X(_WinStationBreakPoint), TT_X(_WinStationCallback),
+    TT_X(_WinStationCheckForApplicationName), TT_X(_WinStationFUSCanRemoteUserDisconnect),
+    TT_X(_WinStationGetApplicationInfo), TT_X(_WinStationNotifyDisconnectPipe),
+    TT_X(_WinStationNotifyLogoff), TT_X(_WinStationNotifyLogon),
+    TT_X(_WinStationNotifyNewSession), TT_X(_WinStationReInitializeSecurity),
+    TT_X(_WinStationReadRegistry), TT_X(_WinStationShadowTarget),
+    TT_X(_WinStationShadowTargetSetup), TT_X(_WinStationUpdateClientCachedCredentials),
+    TT_X(_WinStationUpdateSettings), TT_X(_WinStationUpdateUserConfig),
+    TT_X(_WinStationWaitForConnect))
 
 /* ================================================================== 2. vssapi.dll */
 
@@ -431,9 +1071,27 @@ struct VssWriterState {
     DWORD usage = 0;
     DWORD source = 0;
     DWORD level = 0;
+    HRESULT last_failure = S_OK;
     bool initialized = false;
     bool subscribed = false;
 };
+
+struct alignas(8) VSS_SNAPSHOT_PROP_ {
+    GUID m_SnapshotId;
+    GUID m_SnapshotSetId;
+    LONG m_lSnapshotsCount;
+    WCHAR *m_pwszSnapshotDeviceObject;
+    WCHAR *m_pwszOriginalVolumeName;
+    WCHAR *m_pwszOriginatingMachine;
+    WCHAR *m_pwszServiceMachine;
+    WCHAR *m_pwszExposedName;
+    WCHAR *m_pwszExposedPath;
+    GUID m_ProviderId;
+    LONG m_lSnapshotAttributes;
+    alignas(8) LONGLONG m_tsCreationTimestamp;
+    LONG m_eStatus;
+};
+static_assert(sizeof(VSS_SNAPSHOT_PROP_) == (TT_64 ? 128 : 96));
 
 pthread_mutex_t g_vss_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<void *, VssWriterState> g_vss_writers;
@@ -460,7 +1118,7 @@ static VSS_THISCALL void vss_writer_dtor(void *self)
     }
 }
 
-/* MSVC mangles CVssWriter::Initialize/Subscribe/Unsubscribe as @@QAG... (STDMETHODCALLTYPE = __stdcall on i386) */
+/* MSVC mangles CVssWriter/CVssJetWriter methods as @@QAG/@@UAG/@@IAG/@@IBG (STDMETHODCALLTYPE = __stdcall on i386) */
 static WINAPI HRESULT vss_writer_initialize(void *self, GUID idWriter, const WCHAR *wszWriterName,
                                             DWORD ut, DWORD st, DWORD nLevel, DWORD dwTimeoutFreeze,
                                             DWORD aws, DWORD bIOThrottlingOnly, const WCHAR *wszWriterInstanceName)
@@ -476,6 +1134,32 @@ static WINAPI HRESULT vss_writer_initialize(void *self, GUID idWriter, const WCH
     w.level = nLevel;
     w.initialized = true;
     return S_OK;
+}
+
+static WINAPI HRESULT vss_jet_writer_initialize(void *self, GUID idWriter, const WCHAR *wszWriterName,
+                                                bool bSystemService, bool bBootableSystemState,
+                                                const WCHAR *wszFilesToInclude, const WCHAR *wszFilesToExclude,
+                                                DWORD dwFlags)
+{
+    (void)bSystemService; (void)bBootableSystemState; (void)wszFilesToInclude; (void)wszFilesToExclude; (void)dwFlags;
+    if (!self || !wszWriterName) return E_INVALIDARG;
+    tt::ScopedLock lk(g_vss_lock);
+    auto &w = g_vss_writers[self];
+    w.id = idWriter;
+    w.name = (const char16_t *)wszWriterName;
+    w.initialized = true;
+    return S_OK;
+}
+
+static WINAPI void vss_jet_writer_uninitialize(void *self)
+{
+    if (!self) return;
+    tt::ScopedLock lk(g_vss_lock);
+    auto it = g_vss_writers.find(self);
+    if (it != g_vss_writers.end()) {
+        it->second.initialized = false;
+        it->second.subscribed = false;
+    }
 }
 
 static WINAPI HRESULT vss_writer_subscribe(void *self, DWORD dwEventFlags)
@@ -498,6 +1182,73 @@ static WINAPI HRESULT vss_writer_unsubscribe(void *self)
     return S_OK;
 }
 
+static WINAPI bool vss_writer_ret_false(const void *self) { (void)self; return false; }
+static WINAPI bool vss_writer_ret_true(void *self) { (void)self; return true; }
+static WINAPI int vss_writer_ret_int0(const void *self) { (void)self; return 0; }
+static WINAPI LONG vss_writer_get_context(const void *self) { (void)self; return 0; }
+static WINAPI int vss_writer_get_current_level(const void *self)
+{
+    if (!self) return 0;
+    tt::ScopedLock lk(g_vss_lock);
+    auto it = g_vss_writers.find(const_cast<void *>(self));
+    return (it != g_vss_writers.end()) ? (int)it->second.level : 0;
+}
+/* MSVC member function returning 16B GUID by value: (this, GUID *sret) -> sret on both x64 & i386 */
+static WINAPI GUID *vss_writer_get_snapshot_set_id(const void *self, GUID *sret)
+{
+    (void)self;
+    if (sret && tt_mem_writable(sret, sizeof(GUID))) memset(sret, 0, sizeof(GUID));
+    return sret;
+}
+static WINAPI const WCHAR *const *vss_writer_get_vol_array(const void *self) { (void)self; return nullptr; }
+static WINAPI UINT vss_writer_get_vol_count(const void *self) { (void)self; return 0; }
+static WINAPI HRESULT vss_writer_get_snap_dev_name(const void *self, const WCHAR *orig, const WCHAR **snap)
+{
+    (void)self; (void)orig;
+    if (!snap || !tt_mem_writable(snap, sizeof(*snap))) return E_INVALIDARG;
+    *snap = nullptr;
+    return S_FALSE;
+}
+static WINAPI HRESULT vss_writer_install_alt(void *self, GUID id1, GUID id2)
+{ (void)self; (void)id1; (void)id2; return E_NOTIMPL; }
+static WINAPI bool vss_writer_is_path_affected(const void *self, const WCHAR *path)
+{ (void)self; (void)path; return false; }
+static WINAPI void vss_writer_void_1(void *self) { (void)self; }
+static WINAPI bool vss_writer_on_io_vol(void *self, WCHAR *vol, GUID g1, GUID g2)
+{ (void)self; (void)vol; (void)g1; (void)g2; return true; }
+static WINAPI bool vss_writer_on_comp(void *self, void *comp)
+{ (void)self; (void)comp; return true; }
+static WINAPI bool vss_writer_on_comp_bool(void *self, void *comp, bool ok)
+{ (void)self; (void)comp; (void)ok; return true; }
+static WINAPI bool vss_writer_on_guid(void *self, GUID g)
+{ (void)self; (void)g; return true; }
+static WINAPI bool vss_writer_on_bool(void *self, bool ok)
+{ (void)self; (void)ok; return true; }
+static WINAPI HRESULT vss_writer_set_failure(void *self, HRESULT hr)
+{
+    if (!self) return E_INVALIDARG;
+    tt::ScopedLock lk(g_vss_lock);
+    auto it = g_vss_writers.find(self);
+    if (it != g_vss_writers.end()) it->second.last_failure = hr;
+    return S_OK;
+}
+
+static WINAPI HRESULT vss_create_snapshot_set_desc(GUID id, LONG ctx, void **ppDesc)
+{
+    (void)id; (void)ctx;
+    if (!ppDesc || !tt_mem_writable(ppDesc, sizeof(*ppDesc))) return E_POINTER;
+    *ppDesc = nullptr;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT vss_load_snapshot_set_desc(const WCHAR *wszXML, void **ppDesc, GUID id)
+{
+    (void)wszXML; (void)id;
+    if (!ppDesc || !tt_mem_writable(ppDesc, sizeof(*ppDesc))) return E_POINTER;
+    *ppDesc = nullptr;
+    return E_NOTIMPL;
+}
+
 } /* anonymous namespace */
 
 static WINAPI HRESULT tt_CreateVssBackupComponentsInternal(void **ppBackup)
@@ -508,24 +1259,269 @@ static WINAPI HRESULT tt_CreateVssBackupComponentsInternal(void **ppBackup)
     return S_OK;
 }
 
+static WINAPI HRESULT tt_CreateVssExamineWriterMetadataInternal(WCHAR *bstrXML, void **ppMetadata)
+{
+    (void)bstrXML;
+    if (!ppMetadata || !tt_mem_writable(ppMetadata, sizeof(*ppMetadata))) return E_POINTER;
+    *ppMetadata = nullptr;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_CreateVssExpressWriterInternal(void **ppWriter)
+{
+    if (!ppWriter || !tt_mem_writable(ppWriter, sizeof(*ppWriter))) return E_POINTER;
+    *ppWriter = nullptr;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_CreateWriter(void *a1, void **ppWriter)
+{
+    (void)a1;
+    if (!ppWriter || !tt_mem_writable(ppWriter, sizeof(*ppWriter))) return E_POINTER;
+    *ppWriter = nullptr;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_CreateWriterEx(void *a1, void **ppWriter)
+{
+    return tt_CreateWriter(a1, ppWriter);
+}
+
+static WINAPI HRESULT tt_GetProviderMgmtInterfaceInternal(GUID ProviderId, GUID InterfaceId, void **ppItf)
+{
+    (void)ProviderId; (void)InterfaceId;
+    if (!ppItf || !tt_mem_writable(ppItf, sizeof(*ppItf))) return E_POINTER;
+    *ppItf = nullptr;
+    return (HRESULT)0x80042308u /* VSS_E_OBJECT_NOT_FOUND */;
+}
+
+static WINAPI HRESULT tt_GetProviderMgmtInterface(GUID ProviderId, GUID InterfaceId, void **ppItf)
+{
+    return tt_GetProviderMgmtInterfaceInternal(ProviderId, InterfaceId, ppItf);
+}
+
+static WINAPI HRESULT tt_IsVolumeSnapshottedInternal(WCHAR *pwszVolumeName, BOOL *pbSnapshotsPresent, LONG *plSnapshotCapability)
+{
+    if (!pwszVolumeName || !tt_mem_readable(pwszVolumeName, sizeof(WCHAR)) || !pwszVolumeName[0])
+        return E_INVALIDARG;
+    if (!pbSnapshotsPresent || !tt_mem_writable(pbSnapshotsPresent, sizeof(BOOL)))
+        return E_INVALIDARG;
+    if (!plSnapshotCapability || !tt_mem_writable(plSnapshotCapability, sizeof(LONG)))
+        return E_INVALIDARG;
+    *pbSnapshotsPresent = FALSE;
+    *plSnapshotCapability = 0;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_IsVolumeSnapshotted(WCHAR *pwszVolumeName, BOOL *pbSnapshotsPresent, LONG *plSnapshotCapability)
+{
+    return tt_IsVolumeSnapshottedInternal(pwszVolumeName, pbSnapshotsPresent, plSnapshotCapability);
+}
+
+static WINAPI HRESULT tt_ShouldBlockRevertInternal(const WCHAR *wszVolumeName, BOOLEAN *pbBlock)
+{
+    if (!wszVolumeName || !tt_mem_readable(wszVolumeName, sizeof(WCHAR)) || !wszVolumeName[0])
+        return E_INVALIDARG;
+    if (!pbBlock || !tt_mem_writable(pbBlock, sizeof(BOOLEAN)))
+        return E_INVALIDARG;
+    *pbBlock = FALSE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_ShouldBlockRevert(const WCHAR *wszVolumeName, BOOLEAN *pbBlock)
+{
+    return tt_ShouldBlockRevertInternal(wszVolumeName, pbBlock);
+}
+
+static WINAPI void tt_VssFreeSnapshotPropertiesInternal(VSS_SNAPSHOT_PROP_ *pProp)
+{
+    if (!pProp || !tt_mem_writable(pProp, sizeof(VSS_SNAPSHOT_PROP_))) return;
+    typedef void (WINAPI *free_t)(void *);
+    static void *s_;
+    auto cofree = (free_t)tt_cached_builtin(&s_, "ole32", "CoTaskMemFree");
+    if (cofree) {
+        if (pProp->m_pwszSnapshotDeviceObject) cofree(pProp->m_pwszSnapshotDeviceObject);
+        if (pProp->m_pwszOriginalVolumeName) cofree(pProp->m_pwszOriginalVolumeName);
+        if (pProp->m_pwszOriginatingMachine) cofree(pProp->m_pwszOriginatingMachine);
+        if (pProp->m_pwszServiceMachine) cofree(pProp->m_pwszServiceMachine);
+        if (pProp->m_pwszExposedName) cofree(pProp->m_pwszExposedName);
+        if (pProp->m_pwszExposedPath) cofree(pProp->m_pwszExposedPath);
+    }
+    memset(pProp, 0, sizeof(VSS_SNAPSHOT_PROP_));
+}
+
+static WINAPI void tt_VssFreeSnapshotProperties(VSS_SNAPSHOT_PROP_ *pProp)
+{
+    tt_VssFreeSnapshotPropertiesInternal(pProp);
+}
+
 static WINAPI HRESULT tt_vssapi_DllCanUnloadNow(void) { return S_FALSE; }
+
+static WINAPI HRESULT tt_vssapi_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    (void)rclsid; (void)riid;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
 
 TT_EXPORTS("vssapi", vssapi,
     TT_X(CreateVssBackupComponentsInternal),
+    TT_X(CreateVssExamineWriterMetadataInternal),
+    TT_X(CreateVssExpressWriterInternal),
+    TT_X(CreateWriter),
+    TT_X(CreateWriterEx),
     { "DllCanUnloadNow", (void *)tt_vssapi_DllCanUnloadNow },
+    { "DllGetClassObject", (void *)tt_vssapi_DllGetClassObject },
+    TT_X(GetProviderMgmtInterface),
+    TT_X(GetProviderMgmtInterfaceInternal),
+    TT_X(IsVolumeSnapshotted),
+    TT_X(IsVolumeSnapshottedInternal),
+    TT_X(ShouldBlockRevert),
+    TT_X(ShouldBlockRevertInternal),
+    TT_X(VssFreeSnapshotProperties),
+    TT_X(VssFreeSnapshotPropertiesInternal),
 #if TT_64
+    { "??0CVssJetWriter@@QEAA@XZ", (void *)vss_writer_ctor },
     { "??0CVssWriter@@QEAA@XZ", (void *)vss_writer_ctor },
+    { "??1CVssJetWriter@@UEAA@XZ", (void *)vss_writer_dtor },
     { "??1CVssWriter@@UEAA@XZ", (void *)vss_writer_dtor },
+    { "?AreComponentsSelected@CVssJetWriter@@IEBA_NXZ", (void *)vss_writer_ret_false },
+    { "?AreComponentsSelected@CVssWriter@@IEBA_NXZ", (void *)vss_writer_ret_false },
     { "?CreateVssBackupComponents@@YAJPEAPEAVIVssBackupComponents@@@Z", (void *)tt_CreateVssBackupComponentsInternal },
+    { "?CreateVssExamineWriterMetadata@@YAJPEAGPEAPEAVIVssExamineWriterMetadata@@@Z", (void *)tt_CreateVssExamineWriterMetadataInternal },
+    { "?CreateVssSnapshotSetDescription@@YAJU_GUID@@JPEAPEAVIVssSnapshotSetDescription@@@Z", (void *)vss_create_snapshot_set_desc },
+    { "?CreateVssSnapshotSetDescription@@YGJU_GUID@@JPAPAVIVssSnapshotSetDescription@@@Z", (void *)vss_create_snapshot_set_desc },
+    { "?GetBackupType@CVssJetWriter@@IEBA?AW4_VSS_BACKUP_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetBackupType@CVssWriter@@IEBA?AW4_VSS_BACKUP_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetContext@CVssJetWriter@@IEBAJXZ", (void *)vss_writer_get_context },
+    { "?GetContext@CVssWriter@@IEBAJXZ", (void *)vss_writer_get_context },
+    { "?GetCurrentLevel@CVssJetWriter@@IEBA?AW4_VSS_APPLICATION_LEVEL@@XZ", (void *)vss_writer_get_current_level },
+    { "?GetCurrentLevel@CVssWriter@@IEBA?AW4_VSS_APPLICATION_LEVEL@@XZ", (void *)vss_writer_get_current_level },
+    { "?GetCurrentSnapshotSetId@CVssJetWriter@@IEBA?AU_GUID@@XZ", (void *)vss_writer_get_snapshot_set_id },
+    { "?GetCurrentSnapshotSetId@CVssWriter@@IEBA?AU_GUID@@XZ", (void *)vss_writer_get_snapshot_set_id },
+    { "?GetCurrentVolumeArray@CVssJetWriter@@IEBAPEAPEBGXZ", (void *)vss_writer_get_vol_array },
+    { "?GetCurrentVolumeArray@CVssWriter@@IEBAPEAPEBGXZ", (void *)vss_writer_get_vol_array },
+    { "?GetCurrentVolumeCount@CVssJetWriter@@IEBAIXZ", (void *)vss_writer_get_vol_count },
+    { "?GetCurrentVolumeCount@CVssWriter@@IEBAIXZ", (void *)vss_writer_get_vol_count },
+    { "?GetRestoreType@CVssJetWriter@@IEBA?AW4_VSS_RESTORE_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetRestoreType@CVssWriter@@IEBA?AW4_VSS_RESTORE_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetSnapshotDeviceName@CVssJetWriter@@IEBAJPEBGPEAPEBG@Z", (void *)vss_writer_get_snap_dev_name },
+    { "?GetSnapshotDeviceName@CVssWriter@@IEBAJPEBGPEAPEBG@Z", (void *)vss_writer_get_snap_dev_name },
+    { "?Initialize@CVssJetWriter@@QEAAJU_GUID@@PEBG_N211K@Z", (void *)vss_jet_writer_initialize },
     { "?Initialize@CVssWriter@@QEAAJU_GUID@@PEBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z", (void *)vss_writer_initialize },
+    { "?InstallAlternateWriter@CVssWriter@@QEAAJU_GUID@@0@Z", (void *)vss_writer_install_alt },
+    { "?IsBootableSystemStateBackedUp@CVssJetWriter@@IEBA_NXZ", (void *)vss_writer_ret_false },
+    { "?IsBootableSystemStateBackedUp@CVssWriter@@IEBA_NXZ", (void *)vss_writer_ret_false },
+    { "?IsPartialFileSupportEnabled@CVssJetWriter@@IEBA_NXZ", (void *)vss_writer_ret_false },
+    { "?IsPartialFileSupportEnabled@CVssWriter@@IEBA_NXZ", (void *)vss_writer_ret_false },
+    { "?IsPathAffected@CVssJetWriter@@IEBA_NPEBG@Z", (void *)vss_writer_is_path_affected },
+    { "?IsPathAffected@CVssWriter@@IEBA_NPEBG@Z", (void *)vss_writer_is_path_affected },
+    { "?LoadVssSnapshotSetDescription@@YAJPEBGPEAPEAVIVssSnapshotSetDescription@@U_GUID@@@Z", (void *)vss_load_snapshot_set_desc },
+    { "?LoadVssSnapshotSetDescription@@YGJPBGPAPAVIVssSnapshotSetDescription@@U_GUID@@@Z", (void *)vss_load_snapshot_set_desc },
+    { "?OnAbortBegin@CVssJetWriter@@UEAAXXZ", (void *)vss_writer_void_1 },
+    { "?OnAbortEnd@CVssJetWriter@@UEAAXXZ", (void *)vss_writer_void_1 },
+    { "?OnBackOffIOOnVolume@CVssWriter@@UEAA_NPEAGU_GUID@@1@Z", (void *)vss_writer_on_io_vol },
+    { "?OnBackupComplete@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnBackupCompleteBegin@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnBackupCompleteEnd@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnBackupShutdown@CVssWriter@@UEAA_NU_GUID@@@Z", (void *)vss_writer_on_guid },
+    { "?OnContinueIOOnVolume@CVssWriter@@UEAA_NPEAGU_GUID@@1@Z", (void *)vss_writer_on_io_vol },
+    { "?OnFreezeBegin@CVssJetWriter@@UEAA_NXZ", (void *)vss_writer_ret_true },
+    { "?OnFreezeEnd@CVssJetWriter@@UEAA_N_N@Z", (void *)vss_writer_on_bool },
+    { "?OnIdentify@CVssJetWriter@@UEAA_NPEAVIVssCreateWriterMetadata@@@Z", (void *)vss_writer_on_comp },
+    { "?OnIdentify@CVssWriter@@UEAA_NPEAVIVssCreateWriterMetadata@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostRestore@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostRestoreBegin@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostRestoreEnd@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnPostSnapshot@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostSnapshot@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPreRestore@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPreRestoreBegin@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPreRestoreEnd@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnPrepareBackup@CVssWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPrepareBackupBegin@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPrepareBackupEnd@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnPrepareSnapshotBegin@CVssJetWriter@@UEAA_NXZ", (void *)vss_writer_ret_true },
+    { "?OnPrepareSnapshotEnd@CVssJetWriter@@UEAA_N_N@Z", (void *)vss_writer_on_bool },
+    { "?OnThawBegin@CVssJetWriter@@UEAA_NXZ", (void *)vss_writer_ret_true },
+    { "?OnThawEnd@CVssJetWriter@@UEAA_N_N@Z", (void *)vss_writer_on_bool },
+    { "?OnVSSApplicationStartup@CVssWriter@@UEAA_NXZ", (void *)vss_writer_ret_true },
+    { "?OnVSSShutdown@CVssWriter@@UEAA_NXZ", (void *)vss_writer_ret_true },
+    { "?SetWriterFailure@CVssJetWriter@@IEAAJJ@Z", (void *)vss_writer_set_failure },
+    { "?SetWriterFailure@CVssWriter@@IEAAJJ@Z", (void *)vss_writer_set_failure },
     { "?Subscribe@CVssWriter@@QEAAJK@Z", (void *)vss_writer_subscribe },
+    { "?Uninitialize@CVssJetWriter@@QEAAXXZ", (void *)vss_jet_writer_uninitialize },
     { "?Unsubscribe@CVssWriter@@QEAAJXZ", (void *)vss_writer_unsubscribe }
 #else
+    { "??0CVssJetWriter@@QAE@XZ", (void *)vss_writer_ctor },
     { "??0CVssWriter@@QAE@XZ", (void *)vss_writer_ctor },
+    { "??1CVssJetWriter@@UAE@XZ", (void *)vss_writer_dtor },
     { "??1CVssWriter@@UAE@XZ", (void *)vss_writer_dtor },
+    { "?AreComponentsSelected@CVssJetWriter@@IBG_NXZ", (void *)vss_writer_ret_false },
+    { "?AreComponentsSelected@CVssWriter@@IBG_NXZ", (void *)vss_writer_ret_false },
     { "?CreateVssBackupComponents@@YGJPAPAVIVssBackupComponents@@@Z", (void *)tt_CreateVssBackupComponentsInternal },
+    { "?CreateVssExamineWriterMetadata@@YGJPAGPAPAVIVssExamineWriterMetadata@@@Z", (void *)tt_CreateVssExamineWriterMetadataInternal },
+    { "?CreateVssSnapshotSetDescription@@YGJU_GUID@@JPAPAVIVssSnapshotSetDescription@@@Z", (void *)vss_create_snapshot_set_desc },
+    { "?GetBackupType@CVssJetWriter@@IBG?AW4_VSS_BACKUP_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetBackupType@CVssWriter@@IBG?AW4_VSS_BACKUP_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetContext@CVssJetWriter@@IBGJXZ", (void *)vss_writer_get_context },
+    { "?GetContext@CVssWriter@@IBGJXZ", (void *)vss_writer_get_context },
+    { "?GetCurrentLevel@CVssJetWriter@@IBG?AW4_VSS_APPLICATION_LEVEL@@XZ", (void *)vss_writer_get_current_level },
+    { "?GetCurrentLevel@CVssWriter@@IBG?AW4_VSS_APPLICATION_LEVEL@@XZ", (void *)vss_writer_get_current_level },
+    { "?GetCurrentSnapshotSetId@CVssJetWriter@@IBG?AU_GUID@@XZ", (void *)vss_writer_get_snapshot_set_id },
+    { "?GetCurrentSnapshotSetId@CVssWriter@@IBG?AU_GUID@@XZ", (void *)vss_writer_get_snapshot_set_id },
+    { "?GetCurrentVolumeArray@CVssJetWriter@@IBGPAPBGXZ", (void *)vss_writer_get_vol_array },
+    { "?GetCurrentVolumeArray@CVssWriter@@IBGPAPBGXZ", (void *)vss_writer_get_vol_array },
+    { "?GetCurrentVolumeCount@CVssJetWriter@@IBGIXZ", (void *)vss_writer_get_vol_count },
+    { "?GetCurrentVolumeCount@CVssWriter@@IBGIXZ", (void *)vss_writer_get_vol_count },
+    { "?GetRestoreType@CVssJetWriter@@IBG?AW4_VSS_RESTORE_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetRestoreType@CVssWriter@@IBG?AW4_VSS_RESTORE_TYPE@@XZ", (void *)vss_writer_ret_int0 },
+    { "?GetSnapshotDeviceName@CVssJetWriter@@IBGJPBGPAPBG@Z", (void *)vss_writer_get_snap_dev_name },
+    { "?GetSnapshotDeviceName@CVssWriter@@IBGJPBGPAPBG@Z", (void *)vss_writer_get_snap_dev_name },
+    { "?Initialize@CVssJetWriter@@QAGJU_GUID@@PBG_N211K@Z", (void *)vss_jet_writer_initialize },
     { "?Initialize@CVssWriter@@QAGJU_GUID@@PBGW4VSS_USAGE_TYPE@@W4VSS_SOURCE_TYPE@@W4_VSS_APPLICATION_LEVEL@@KW4VSS_ALTERNATE_WRITER_STATE@@_N1@Z", (void *)vss_writer_initialize },
+    { "?InstallAlternateWriter@CVssWriter@@QAGJU_GUID@@0@Z", (void *)vss_writer_install_alt },
+    { "?IsBootableSystemStateBackedUp@CVssJetWriter@@IBG_NXZ", (void *)vss_writer_ret_false },
+    { "?IsBootableSystemStateBackedUp@CVssWriter@@IBG_NXZ", (void *)vss_writer_ret_false },
+    { "?IsPartialFileSupportEnabled@CVssJetWriter@@IBG_NXZ", (void *)vss_writer_ret_false },
+    { "?IsPartialFileSupportEnabled@CVssWriter@@IBG_NXZ", (void *)vss_writer_ret_false },
+    { "?IsPathAffected@CVssJetWriter@@IBG_NPBG@Z", (void *)vss_writer_is_path_affected },
+    { "?IsPathAffected@CVssWriter@@IBG_NPBG@Z", (void *)vss_writer_is_path_affected },
+    { "?LoadVssSnapshotSetDescription@@YGJPBGPAPAVIVssSnapshotSetDescription@@U_GUID@@@Z", (void *)vss_load_snapshot_set_desc },
+    { "?OnAbortBegin@CVssJetWriter@@UAGXXZ", (void *)vss_writer_void_1 },
+    { "?OnAbortEnd@CVssJetWriter@@UAGXXZ", (void *)vss_writer_void_1 },
+    { "?OnBackOffIOOnVolume@CVssWriter@@UAG_NPAGU_GUID@@1@Z", (void *)vss_writer_on_io_vol },
+    { "?OnBackupComplete@CVssWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnBackupCompleteBegin@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnBackupCompleteEnd@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnBackupShutdown@CVssWriter@@UAG_NU_GUID@@@Z", (void *)vss_writer_on_guid },
+    { "?OnContinueIOOnVolume@CVssWriter@@UAG_NPAGU_GUID@@1@Z", (void *)vss_writer_on_io_vol },
+    { "?OnFreezeBegin@CVssJetWriter@@UAG_NXZ", (void *)vss_writer_ret_true },
+    { "?OnFreezeEnd@CVssJetWriter@@UAG_N_N@Z", (void *)vss_writer_on_bool },
+    { "?OnIdentify@CVssJetWriter@@UAG_NPAVIVssCreateWriterMetadata@@@Z", (void *)vss_writer_on_comp },
+    { "?OnIdentify@CVssWriter@@UAG_NPAVIVssCreateWriterMetadata@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostRestore@CVssWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostRestoreBegin@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostRestoreEnd@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnPostSnapshot@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPostSnapshot@CVssWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPreRestore@CVssWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPreRestoreBegin@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPreRestoreEnd@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnPrepareBackup@CVssWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPrepareBackupBegin@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@@Z", (void *)vss_writer_on_comp },
+    { "?OnPrepareBackupEnd@CVssJetWriter@@UAG_NPAVIVssWriterComponents@@_N@Z", (void *)vss_writer_on_comp_bool },
+    { "?OnPrepareSnapshotBegin@CVssJetWriter@@UAG_NXZ", (void *)vss_writer_ret_true },
+    { "?OnPrepareSnapshotEnd@CVssJetWriter@@UAG_N_N@Z", (void *)vss_writer_on_bool },
+    { "?OnThawBegin@CVssJetWriter@@UAG_NXZ", (void *)vss_writer_ret_true },
+    { "?OnThawEnd@CVssJetWriter@@UAG_N_N@Z", (void *)vss_writer_on_bool },
+    { "?OnVSSApplicationStartup@CVssWriter@@UAG_NXZ", (void *)vss_writer_ret_true },
+    { "?OnVSSShutdown@CVssWriter@@UAG_NXZ", (void *)vss_writer_ret_true },
+    { "?SetWriterFailure@CVssJetWriter@@IAGJJ@Z", (void *)vss_writer_set_failure },
+    { "?SetWriterFailure@CVssWriter@@IAGJJ@Z", (void *)vss_writer_set_failure },
     { "?Subscribe@CVssWriter@@QAGJK@Z", (void *)vss_writer_subscribe },
+    { "?Uninitialize@CVssJetWriter@@QAGXXZ", (void *)vss_jet_writer_uninitialize },
     { "?Unsubscribe@CVssWriter@@QAGJXZ", (void *)vss_writer_unsubscribe }
 #endif
 )
@@ -779,12 +1775,31 @@ struct STORAGE_DEPENDENCY_INFO_ {
     /* followed by STORAGE_DEPENDENCY_INFO_TYPE_1/2 entries */
 };
 
+struct alignas(8) VIRTUAL_DISK_PROGRESS_ {
+    DWORD OperationStatus;
+    alignas(8) ULONGLONG CurrentValue;
+    alignas(8) ULONGLONG CompletionValue;
+};
+static_assert(sizeof(VIRTUAL_DISK_PROGRESS_) == 24);
+
+struct GET_VIRTUAL_DISK_INFO_HDR_ {
+    DWORD Version;
+    VIRTUAL_STORAGE_TYPE_ VirtualStorageType;
+};
+
+struct GuidLess_ {
+    bool operator()(const GUID &a, const GUID &b) const {
+        return memcmp(&a, &b, sizeof(GUID)) < 0;
+    }
+};
+
 constexpr uint32_t VIRTDISK_OBJ_KIND = 0x5644534Bu;
 
 struct VirtDiskObj {
     VIRTUAL_STORAGE_TYPE_ type = {};
     std::u16string win_path;
     bool attached = false;
+    std::map<GUID, std::vector<BYTE>, GuidLess_> metadata;
 };
 
 pthread_mutex_t g_vd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -806,7 +1821,7 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
                                        DWORD flags, void *params, HANDLE *handle)
 {
     (void)access_mask; (void)flags; (void)params;
-    if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !path || !path[0] || !handle || !tt_mem_writable(handle, sizeof(*handle)))
+    if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0] || !handle || !tt_mem_writable(handle, sizeof(*handle)))
         return ERROR_INVALID_PARAMETER;
     *handle = INVALID_HANDLE_VALUE;
     tt::U8 u(path);
@@ -848,6 +1863,28 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
     return ERROR_SUCCESS;
 }
 
+static WINAPI DWORD tt_CreateVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR *path, DWORD access_mask,
+                                         void *sd, DWORD flags, ULONG provider_flags, void *params,
+                                         void *overlapped, HANDLE *handle)
+{
+    (void)access_mask; (void)sd; (void)flags; (void)provider_flags; (void)params; (void)overlapped;
+    if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0] ||
+        !handle || !tt_mem_writable(handle, sizeof(*handle)))
+        return ERROR_INVALID_PARAMETER;
+    *handle = INVALID_HANDLE_VALUE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_AttachVirtualDisk(HANDLE h, void *sd, DWORD flags, ULONG provider_flags, void *params, void *overlapped)
+{
+    (void)sd; (void)flags; (void)provider_flags; (void)params; (void)overlapped;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
 static WINAPI DWORD tt_DetachVirtualDisk(HANDLE h, DWORD flags, ULONG provider_flags)
 {
     (void)flags; (void)provider_flags;
@@ -880,8 +1917,225 @@ static WINAPI DWORD tt_GetStorageDependencyInformation(HANDLE obj, DWORD flags, 
     return 0xC03A0015u /* ERROR_VIRTDISK_NOT_VIRTUAL_DISK */;
 }
 
+static WINAPI DWORD tt_AddVirtualDiskParent(HANDLE h, const WCHAR *parent_path)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    if (!parent_path || !tt_mem_readable(parent_path, sizeof(WCHAR)) || !parent_path[0]) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_BreakMirrorVirtualDisk(HANDLE h)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_CompactVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
+{
+    (void)flags; (void)params; (void)overlapped;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_ExpandVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
+{
+    (void)flags; (void)params; (void)overlapped;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_MergeVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
+{
+    (void)flags; (void)params; (void)overlapped;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_MirrorVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
+{
+    (void)flags; (void)params; (void)overlapped;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_ResizeVirtualDisk(HANDLE h, DWORD flags, void *params, void *overlapped)
+{
+    (void)flags; (void)params; (void)overlapped;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_GetAllAttachedVirtualDiskPhysicalPaths(ULONG *paths_buf_size, WCHAR *paths_buf)
+{
+    if (!paths_buf_size || !tt_mem_writable(paths_buf_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    if (!paths_buf || *paths_buf_size < sizeof(WCHAR)) {
+        *paths_buf_size = sizeof(WCHAR);
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!tt_mem_writable(paths_buf, sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    paths_buf[0] = 0;
+    *paths_buf_size = sizeof(WCHAR);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_GetVirtualDiskInformation(HANDLE h, ULONG *info_size, void *info, ULONG *size_used)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!info_size || !tt_mem_writable(info_size, sizeof(ULONG)) || !info || *info_size < sizeof(DWORD) ||
+        !tt_mem_writable(info, *info_size))
+        return ERROR_INVALID_PARAMETER;
+    DWORD ver = 0;
+    memcpy(&ver, info, sizeof(ver));
+    if (ver == 6 /* GET_VIRTUAL_DISK_INFO_VIRTUAL_STORAGE_TYPE */) {
+        ULONG need = sizeof(GET_VIRTUAL_DISK_INFO_HDR_);
+        if (size_used && tt_mem_writable(size_used, sizeof(ULONG))) *size_used = need;
+        if (*info_size < need) { *info_size = need; return ERROR_INSUFFICIENT_BUFFER; }
+        GET_VIRTUAL_DISK_INFO_HDR_ out = {};
+        out.Version = 6;
+        out.VirtualStorageType = obj->type;
+        memcpy(info, &out, sizeof(out));
+        *info_size = need;
+        return ERROR_SUCCESS;
+    }
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_SetVirtualDiskInformation(HANDLE h, void *info)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    if (!info || !tt_mem_readable(info, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_GetVirtualDiskPhysicalPath(HANDLE h, ULONG *disk_path_size, WCHAR *disk_path)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!disk_path_size || !tt_mem_writable(disk_path_size, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    (void)disk_path;
+    return 55 /* ERROR_DEV_NOT_EXIST */;
+}
+
+static WINAPI DWORD tt_GetVirtualDiskOperationProgress(HANDLE h, void *overlapped, VIRTUAL_DISK_PROGRESS_ *progress)
+{
+    (void)overlapped;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    if (!progress || !tt_mem_writable(progress, sizeof(VIRTUAL_DISK_PROGRESS_))) return ERROR_INVALID_PARAMETER;
+    memset(progress, 0, sizeof(VIRTUAL_DISK_PROGRESS_));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_SetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG meta_size, const void *meta_data)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!item || !tt_mem_readable(item, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (meta_size > 1048576u || (meta_size > 0 && (!meta_data || !tt_mem_readable(meta_data, meta_size))))
+        return ERROR_INVALID_PARAMETER;
+    GUID g = {};
+    memcpy(&g, item, sizeof(GUID));
+    tt::ScopedLock lk(g_vd_lock);
+    auto &vec = obj->metadata[g];
+    vec.resize(meta_size);
+    if (meta_size) memcpy(vec.data(), meta_data, meta_size);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_GetVirtualDiskMetadata(HANDLE h, const GUID *item, ULONG *meta_size, void *meta_data)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!item || !tt_mem_readable(item, sizeof(GUID)) || !meta_size || !tt_mem_writable(meta_size, sizeof(ULONG)))
+        return ERROR_INVALID_PARAMETER;
+    GUID g = {};
+    memcpy(&g, item, sizeof(GUID));
+    tt::ScopedLock lk(g_vd_lock);
+    auto it = obj->metadata.find(g);
+    if (it == obj->metadata.end()) return ERROR_FILE_NOT_FOUND;
+    ULONG need = (ULONG)it->second.size();
+    if (!meta_data || *meta_size < need) {
+        *meta_size = need;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (need > 0 && !tt_mem_writable(meta_data, need)) return ERROR_INVALID_PARAMETER;
+    if (need > 0) memcpy(meta_data, it->second.data(), need);
+    *meta_size = need;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_DeleteVirtualDiskMetadata(HANDLE h, const GUID *item)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!item || !tt_mem_readable(item, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    GUID g = {};
+    memcpy(&g, item, sizeof(GUID));
+    tt::ScopedLock lk(g_vd_lock);
+    return obj->metadata.erase(g) ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+}
+
+static WINAPI DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, GUID *items)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    VirtDiskObj *obj = virtdisk_get(h, ref);
+    if (!obj) return ERROR_INVALID_HANDLE;
+    if (!num_items || !tt_mem_writable(num_items, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_vd_lock);
+    ULONG count = (ULONG)obj->metadata.size();
+    if (!items || *num_items < count) {
+        *num_items = count;
+        return count ? ERROR_MORE_DATA : ERROR_SUCCESS;
+    }
+    if (count > 0) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)count, sizeof(GUID), &bytes) || !tt_mem_writable(items, bytes))
+            return ERROR_INVALID_PARAMETER;
+        ULONG idx = 0;
+        for (const auto &kv : obj->metadata) items[idx++] = kv.first;
+    }
+    *num_items = count;
+    return ERROR_SUCCESS;
+}
+
 TT_EXPORTS("virtdisk", virtdisk,
-    TT_X(OpenVirtualDisk), TT_X(DetachVirtualDisk), TT_X(GetStorageDependencyInformation))
+    TT_X(AddVirtualDiskParent), TT_X(AttachVirtualDisk), TT_X(BreakMirrorVirtualDisk),
+    TT_X(CompactVirtualDisk), TT_X(CreateVirtualDisk), TT_X(DeleteVirtualDiskMetadata),
+    TT_X(DetachVirtualDisk), TT_X(EnumerateVirtualDiskMetadata), TT_X(ExpandVirtualDisk),
+    TT_X(GetAllAttachedVirtualDiskPhysicalPaths), TT_X(GetStorageDependencyInformation),
+    TT_X(GetVirtualDiskInformation), TT_X(GetVirtualDiskMetadata),
+    TT_X(GetVirtualDiskOperationProgress), TT_X(GetVirtualDiskPhysicalPath),
+    TT_X(MergeVirtualDisk), TT_X(MirrorVirtualDisk), TT_X(OpenVirtualDisk),
+    TT_X(ResizeVirtualDisk), TT_X(SetVirtualDiskInformation), TT_X(SetVirtualDiskMetadata))
 
 /* ================================================================== 5. cldapi.dll */
 
@@ -891,6 +2145,15 @@ struct CF_PLATFORM_INFO_ {
     DWORD RevisionNumber;
     DWORD IntegrationNumber;
 };
+constexpr HRESULT CF_HR_INVALID_HANDLE_     = (HRESULT)0x80070006u;
+constexpr HRESULT CF_HR_NOT_SUPPORTED_      = (HRESULT)0x80070032u;
+constexpr HRESULT CF_HR_NOT_A_CLOUD_FILE_   = (HRESULT)0x80070178u;
+constexpr HRESULT CF_HR_NOT_FOUND_          = (HRESULT)0x80070490u;
+
+bool cf_valid_handle(HANDLE h)
+{
+    return h && h != INVALID_HANDLE_VALUE && tt::handle(h);
+}
 }
 
 static WINAPI HRESULT tt_CfGetPlatformInfo(CF_PLATFORM_INFO_ *info)
@@ -905,23 +2168,348 @@ static WINAPI HRESULT tt_CfGetPlatformInfo(CF_PLATFORM_INFO_ *info)
 static WINAPI HRESULT tt_CfGetPlaceholderInfo(HANDLE file_handle, DWORD info_class, void *buf, DWORD len, DWORD *ret_len)
 {
     if (ret_len && tt_mem_writable(ret_len, sizeof(*ret_len))) *ret_len = 0;
-    if (!file_handle || file_handle == INVALID_HANDLE_VALUE || !tt::handle(file_handle))
-        return (HRESULT)0x80070006u; /* HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE) */
+    if (!cf_valid_handle(file_handle)) return CF_HR_INVALID_HANDLE_;
     if (info_class > 1 || !buf || len == 0 || !tt_mem_writable(buf, len))
         return E_INVALIDARG;
-    /* Local files in prefix are not cloud-filter placeholders */
-    return (HRESULT)0x80070178u; /* HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE) */
+    return CF_HR_NOT_A_CLOUD_FILE_;
 }
 
+static WINAPI DWORD tt_CfGetPlaceholderStateFromAttributeTag(DWORD file_attrs, DWORD reparse_tag)
+{
+    if ((file_attrs & 0x00000400u /* FILE_ATTRIBUTE_REPARSE_POINT */) &&
+        ((reparse_tag & 0xFFFF0FFFu) == 0x9000001Au /* IO_REPARSE_TAG_CLOUD* */))
+        return 0x00000001u /* CF_PLACEHOLDER_STATE_PLACEHOLDER */;
+    return 0u /* CF_PLACEHOLDER_STATE_NO_STATES */;
+}
+
+static WINAPI DWORD tt_CfGetPlaceholderStateFromFileInfo(const void *info_buf, int info_class)
+{
+    if (!info_buf || info_class < 0 || !tt_mem_readable(info_buf, sizeof(DWORD)))
+        return 0xFFFFFFFFu /* CF_PLACEHOLDER_STATE_INVALID */;
+    return 0u /* CF_PLACEHOLDER_STATE_NO_STATES */;
+}
+
+static WINAPI DWORD tt_CfGetPlaceholderStateFromFindData(const void *find_data)
+{
+    if (!find_data || !tt_mem_readable(find_data, 44))
+        return 0xFFFFFFFFu /* CF_PLACEHOLDER_STATE_INVALID */;
+    DWORD attrs = 0, tag = 0;
+    memcpy(&attrs, find_data, sizeof(DWORD));
+    memcpy(&tag, (const BYTE *)find_data + 36, sizeof(DWORD));
+    return tt_CfGetPlaceholderStateFromAttributeTag(attrs, tag);
+}
+
+static WINAPI void tt_CfCloseHandle(HANDLE h)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return;
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static void *s_;
+    auto ch = (ch_t)tt_cached_builtin(&s_, "kernel32", "CloseHandle");
+    if (ch) ch(h);
+}
+
+static WINAPI HRESULT tt_CfOpenFileWithOplock(const WCHAR *file_path, DWORD flags, HANDLE *protected_handle)
+{
+    (void)flags;
+    if (!protected_handle || !tt_mem_writable(protected_handle, sizeof(HANDLE))) return E_INVALIDARG;
+    *protected_handle = INVALID_HANDLE_VALUE;
+    if (!file_path || !tt_mem_readable(file_path, sizeof(WCHAR)) || !file_path[0]) return E_INVALIDARG;
+    return CF_HR_NOT_SUPPORTED_;
+}
+
+static WINAPI HANDLE tt_CfGetWin32HandleFromProtectedHandle(HANDLE protected_handle)
+{
+    return cf_valid_handle(protected_handle) ? protected_handle : INVALID_HANDLE_VALUE;
+}
+
+static WINAPI BOOLEAN tt_CfReferenceProtectedHandle(HANDLE protected_handle)
+{
+    return cf_valid_handle(protected_handle) ? TRUE : FALSE;
+}
+
+static WINAPI void tt_CfReleaseProtectedHandle(HANDLE protected_handle)
+{
+    (void)protected_handle;
+}
+
+static WINAPI HRESULT tt_CfConnectSyncRoot(const WCHAR *sync_root_path, const void *cb_table, const void *cb_ctx,
+                                           DWORD flags, LONGLONG *conn_key)
+{
+    (void)cb_table; (void)cb_ctx; (void)flags;
+    if (conn_key && tt_mem_writable(conn_key, sizeof(LONGLONG))) *conn_key = 0;
+    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0] || !conn_key)
+        return E_INVALIDARG;
+    return CF_HR_NOT_SUPPORTED_;
+}
+
+static WINAPI HRESULT tt_CfDisconnectSyncRoot(LONGLONG conn_key)
+{
+    (void)conn_key;
+    return E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_CfRegisterSyncRoot(const WCHAR *sync_root_path, const void *reg, const void *policies, DWORD flags)
+{
+    (void)reg; (void)policies; (void)flags;
+    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0])
+        return E_INVALIDARG;
+    return CF_HR_NOT_SUPPORTED_;
+}
+
+static WINAPI HRESULT tt_CfUnregisterSyncRoot(const WCHAR *sync_root_path)
+{
+    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0])
+        return E_INVALIDARG;
+    return CF_HR_NOT_FOUND_;
+}
+
+static WINAPI HRESULT tt_CfCreatePlaceholders(const WCHAR *base_dir, void *ph_arr, DWORD ph_count, DWORD flags, DWORD *entries_processed)
+{
+    (void)ph_arr; (void)ph_count; (void)flags;
+    if (entries_processed && tt_mem_writable(entries_processed, sizeof(DWORD))) *entries_processed = 0;
+    if (!base_dir || !tt_mem_readable(base_dir, sizeof(WCHAR)) || !base_dir[0]) return E_INVALIDARG;
+    return CF_HR_NOT_SUPPORTED_;
+}
+
+static WINAPI HRESULT tt_CfConvertToPlaceholder(HANDLE h, const void *id, DWORD id_len, DWORD flags, LONGLONG *usn, void *ov)
+{
+    (void)id; (void)id_len; (void)flags; (void)ov;
+    if (usn && tt_mem_writable(usn, sizeof(LONGLONG))) *usn = 0;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfRevertPlaceholder(HANDLE h, DWORD flags, void *ov)
+{
+    (void)flags; (void)ov;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfHydratePlaceholder(HANDLE h, LONGLONG offset, LONGLONG len, DWORD flags, void *ov)
+{
+    (void)offset; (void)len; (void)flags; (void)ov;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfDehydratePlaceholder(HANDLE h, LONGLONG offset, LONGLONG len, DWORD flags, void *ov)
+{
+    (void)offset; (void)len; (void)flags; (void)ov;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfDehydratePlaceholderEx(HANDLE h, LONGLONG offset, LONGLONG len, DWORD flags, void *ov)
+{
+    return tt_CfDehydratePlaceholder(h, offset, len, flags, ov);
+}
+
+static WINAPI HRESULT tt_CfUpdatePlaceholder(HANDLE h, const void *fs_meta, const void *file_id, DWORD file_id_len,
+                                             const void *dehydrate_arr, DWORD dehydrate_cnt, DWORD flags,
+                                             LONGLONG *usn, void *ov)
+{
+    (void)fs_meta; (void)file_id; (void)file_id_len; (void)dehydrate_arr; (void)dehydrate_cnt; (void)flags; (void)ov;
+    if (usn && tt_mem_writable(usn, sizeof(LONGLONG))) *usn = 0;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfSetPinState(HANDLE h, DWORD pin_state, DWORD flags, void *ov)
+{
+    (void)pin_state; (void)flags; (void)ov;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfSetInSyncState(HANDLE h, DWORD state, DWORD flags, LONGLONG *usn)
+{
+    (void)state; (void)flags;
+    if (usn && tt_mem_writable(usn, sizeof(LONGLONG))) *usn = 0;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfExecute(const void *op_info, void *op_params)
+{
+    if (!op_info || !op_params || !tt_mem_readable(op_info, sizeof(DWORD)) || !tt_mem_readable(op_params, sizeof(DWORD)))
+        return E_INVALIDARG;
+    return CF_HR_NOT_SUPPORTED_;
+}
+
+static WINAPI HRESULT tt_CfGetPlaceholderRangeInfo(HANDLE h, DWORD info_class, LONGLONG offset, LONGLONG len,
+                                                   void *buf, DWORD buf_len, DWORD *ret_len)
+{
+    (void)info_class; (void)offset; (void)len; (void)buf; (void)buf_len;
+    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfGetPlaceholderRangeInfoForHydration(LONGLONG conn_key, LONGLONG xfer_key, LONGLONG file_id,
+                                                               DWORD info_class, LONGLONG offset, LONGLONG len,
+                                                               void *buf, DWORD buf_len, DWORD *ret_len)
+{
+    (void)conn_key; (void)xfer_key; (void)file_id; (void)info_class; (void)offset; (void)len; (void)buf; (void)buf_len;
+    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfGetSyncRootInfoByPath(const WCHAR *path, DWORD info_class, void *buf, DWORD buf_len, DWORD *ret_len)
+{
+    (void)info_class; (void)buf; (void)buf_len;
+    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    if (!path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0]) return E_INVALIDARG;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfGetSyncRootInfoByHandle(HANDLE h, DWORD info_class, void *buf, DWORD buf_len, DWORD *ret_len)
+{
+    (void)info_class; (void)buf; (void)buf_len;
+    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfGetTransferKey(HANDLE h, LONGLONG *xfer_key)
+{
+    if (xfer_key && tt_mem_writable(xfer_key, sizeof(LONGLONG))) *xfer_key = 0;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI void tt_CfReleaseTransferKey(HANDLE h, LONGLONG *xfer_key)
+{
+    (void)h; (void)xfer_key;
+}
+
+static WINAPI HRESULT tt_CfReportProviderProgress(LONGLONG conn_key, LONGLONG xfer_key, LONGLONG total, LONGLONG completed)
+{
+    (void)conn_key; (void)xfer_key; (void)total; (void)completed;
+    return E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_CfReportProviderProgress2(LONGLONG conn_key, LONGLONG xfer_key, LONGLONG req_key,
+                                                   LONGLONG total, LONGLONG completed, DWORD target_session)
+{
+    (void)conn_key; (void)xfer_key; (void)req_key; (void)total; (void)completed; (void)target_session;
+    return E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_CfReportSyncStatus(const WCHAR *sync_root_path, const void *sync_status)
+{
+    (void)sync_status;
+    if (!sync_root_path || !tt_mem_readable(sync_root_path, sizeof(WCHAR)) || !sync_root_path[0]) return E_INVALIDARG;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfQuerySyncProviderStatus(LONGLONG conn_key, DWORD *provider_status)
+{
+    (void)conn_key;
+    if (provider_status && tt_mem_writable(provider_status, sizeof(DWORD))) *provider_status = 0;
+    return E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_CfUpdateSyncProviderStatus(LONGLONG conn_key, DWORD provider_status)
+{
+    (void)conn_key; (void)provider_status;
+    return E_INVALIDARG;
+}
+
+static WINAPI HRESULT tt_CfGetCorrelationVector(HANDLE h, void *cv)
+{
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    if (!cv || !tt_mem_writable(cv, 129)) return E_INVALIDARG;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfSetCorrelationVector(HANDLE h, const void *cv)
+{
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    if (!cv || !tt_mem_readable(cv, 129)) return E_INVALIDARG;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+
+static WINAPI HRESULT tt_CfAbortOperation(HANDLE h, LONGLONG req_key)
+{ (void)h; (void)req_key; return CF_HR_NOT_SUPPORTED_; }
+static WINAPI HRESULT tt_CfOpenAppPolicy(DWORD flags, HANDLE *policy_handle)
+{
+    (void)flags;
+    if (policy_handle && tt_mem_writable(policy_handle, sizeof(HANDLE))) *policy_handle = nullptr;
+    return CF_HR_NOT_SUPPORTED_;
+}
+static WINAPI HRESULT tt_CfCloseAppPolicy(HANDLE policy_handle)
+{ (void)policy_handle; return S_OK; }
+static WINAPI HRESULT tt_CfEnumAppPolicy(HANDLE policy_handle, void *buf, DWORD len, DWORD *ret_len)
+{
+    (void)policy_handle; (void)buf; (void)len;
+    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    return CF_HR_NOT_SUPPORTED_;
+}
+static WINAPI HRESULT tt_CfSetAppPolicy(HANDLE policy_handle, const void *policy)
+{ (void)policy_handle; (void)policy; return CF_HR_NOT_SUPPORTED_; }
+static WINAPI HRESULT tt_CfGetLastSyncStatus(const WCHAR *path, void *buf, DWORD len, DWORD *ret_len)
+{
+    (void)path; (void)buf; (void)len;
+    if (ret_len && tt_mem_writable(ret_len, sizeof(DWORD))) *ret_len = 0;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+static WINAPI HRESULT tt_CfHydratePlaceholderWithAttributionPrivate(HANDLE h, LONGLONG off, LONGLONG len, DWORD flags, const void *attr, void *ov)
+{ (void)h; (void)off; (void)len; (void)flags; (void)attr; (void)ov; return CF_HR_NOT_A_CLOUD_FILE_; }
+static WINAPI HRESULT tt_CfOpenProgressEvent(HANDLE h, HANDLE *evt)
+{
+    (void)h;
+    if (evt && tt_mem_writable(evt, sizeof(HANDLE))) *evt = nullptr;
+    return CF_HR_NOT_SUPPORTED_;
+}
+static WINAPI HRESULT tt_CfQueryProgress(HANDLE h, LONGLONG *total, LONGLONG *completed)
+{
+    if (total && tt_mem_writable(total, sizeof(LONGLONG))) *total = 0;
+    if (completed && tt_mem_writable(completed, sizeof(LONGLONG))) *completed = 0;
+    if (!cf_valid_handle(h)) return CF_HR_INVALID_HANDLE_;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+static WINAPI HRESULT tt_CfLockProperties(HANDLE h, DWORD flags)
+{ (void)h; (void)flags; return CF_HR_NOT_SUPPORTED_; }
+static WINAPI HRESULT tt_CfUnlockProperties(HANDLE h, DWORD flags)
+{ (void)h; (void)flags; return CF_HR_NOT_SUPPORTED_; }
+static WINAPI HRESULT tt_CfRetrieveProperties(HANDLE h, void *props, DWORD count, DWORD *ret_count)
+{
+    (void)h; (void)props; (void)count;
+    if (ret_count && tt_mem_writable(ret_count, sizeof(DWORD))) *ret_count = 0;
+    return CF_HR_NOT_A_CLOUD_FILE_;
+}
+static WINAPI HRESULT tt_CfStoreProperties(HANDLE h, const void *props, DWORD count)
+{ (void)h; (void)props; (void)count; return CF_HR_NOT_A_CLOUD_FILE_; }
+static WINAPI HRESULT tt_CfTestToggleSyncMsgThreadWaitEvent(BOOL enable)
+{ (void)enable; return CF_HR_NOT_SUPPORTED_; }
+
 TT_EXPORTS("cldapi", cldapi,
-    TT_X(CfGetPlatformInfo), TT_X(CfGetPlaceholderInfo))
+    TT_X(CfAbortOperation), TT_X(CfCloseAppPolicy), TT_X(CfCloseHandle),
+    TT_X(CfConnectSyncRoot), TT_X(CfConvertToPlaceholder), TT_X(CfCreatePlaceholders),
+    TT_X(CfDehydratePlaceholder), TT_X(CfDehydratePlaceholderEx), TT_X(CfDisconnectSyncRoot),
+    TT_X(CfEnumAppPolicy), TT_X(CfExecute), TT_X(CfGetCorrelationVector),
+    TT_X(CfGetLastSyncStatus), TT_X(CfGetPlaceholderInfo), TT_X(CfGetPlaceholderRangeInfo),
+    TT_X(CfGetPlaceholderRangeInfoForHydration), TT_X(CfGetPlaceholderStateFromAttributeTag),
+    TT_X(CfGetPlaceholderStateFromFileInfo), TT_X(CfGetPlaceholderStateFromFindData),
+    TT_X(CfGetPlatformInfo), TT_X(CfGetSyncRootInfoByHandle), TT_X(CfGetSyncRootInfoByPath),
+    TT_X(CfGetTransferKey), TT_X(CfGetWin32HandleFromProtectedHandle),
+    TT_X(CfHydratePlaceholder), TT_X(CfHydratePlaceholderWithAttributionPrivate),
+    TT_X(CfLockProperties), TT_X(CfOpenAppPolicy), TT_X(CfOpenFileWithOplock),
+    TT_X(CfOpenProgressEvent), TT_X(CfQueryProgress), TT_X(CfQuerySyncProviderStatus),
+    TT_X(CfReferenceProtectedHandle), TT_X(CfRegisterSyncRoot), TT_X(CfReleaseProtectedHandle),
+    TT_X(CfReleaseTransferKey), TT_X(CfReportProviderProgress), TT_X(CfReportProviderProgress2),
+    TT_X(CfReportSyncStatus), TT_X(CfRetrieveProperties), TT_X(CfRevertPlaceholder),
+    TT_X(CfSetAppPolicy), TT_X(CfSetCorrelationVector), TT_X(CfSetInSyncState),
+    TT_X(CfSetPinState), TT_X(CfStoreProperties), TT_X(CfTestToggleSyncMsgThreadWaitEvent),
+    TT_X(CfUnlockProperties), TT_X(CfUnregisterSyncRoot), TT_X(CfUpdatePlaceholder),
+    TT_X(CfUpdateSyncProviderStatus))
 
 /* ================================================================== 6. vdmdbg.dll */
 
 static WINAPI INT tt_VDMEnumProcessWOW(void *fp, LPARAM lparam)
 {
     (void)fp; (void)lparam;
-    /* No 16-bit NTVDM/WOW processes exist */
     return 0;
 }
 
@@ -931,8 +2519,63 @@ static WINAPI INT tt_VDMEnumTaskWOW(DWORD pid, void *fp, LPARAM lparam)
     return 0;
 }
 
+static WINAPI INT tt_VDMEnumTaskWOWEx(DWORD pid, void *fp, LPARAM lparam)
+{
+    (void)pid; (void)fp; (void)lparam;
+    return 0;
+}
+
+static WINAPI BOOL tt_VDMBreakThread(HANDLE hProcess, HANDLE hThread)
+{ (void)hProcess; (void)hThread; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_VDMDetectWOW(void)
+{ return FALSE; }
+static WINAPI BOOL tt_VDMKillWOW(void)
+{ tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_VDMGetModuleSelector(HANDLE hProcess, HANDLE hThread, UINT wSeg, char *lpModName, WORD *lpSel)
+{
+    (void)hProcess; (void)hThread; (void)wSeg; (void)lpModName;
+    if (lpSel && tt_mem_writable(lpSel, sizeof(WORD))) *lpSel = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI ULONG tt_VDMGetPointer(HANDLE hProcess, HANDLE hThread, WORD wSel, DWORD dwOff, BOOL fProt)
+{ (void)hProcess; (void)hThread; (void)wSel; (void)dwOff; (void)fProt; tt_set_last_error(ERROR_NOT_SUPPORTED); return 0; }
+static WINAPI BOOL tt_VDMGetSelectorModule(HANDLE hProcess, HANDLE hThread, WORD wSel, UINT *lpSeg, char *lpModName, UINT nNameSize, char *lpModPath, UINT nPathSize)
+{
+    (void)hProcess; (void)hThread; (void)wSel; (void)lpModName; (void)nNameSize; (void)lpModPath; (void)nPathSize;
+    if (lpSeg && tt_mem_writable(lpSeg, sizeof(UINT))) *lpSeg = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_VDMGetThreadContext(HANDLE hThread, void *lpContext)
+{ (void)hThread; (void)lpContext; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_VDMSetThreadContext(HANDLE hThread, const void *lpContext)
+{ (void)hThread; (void)lpContext; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_VDMGetThreadSelectorEntry(HANDLE hProcess, HANDLE hThread, WORD wSel, void *lpSelEntry)
+{ (void)hProcess; (void)hThread; (void)wSel; (void)lpSelEntry; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_VDMGlobalFirst(HANDLE hProcess, HANDLE hThread, void *lpGlobal, WORD wFlags, void *lpEventProc, void *lpData)
+{ (void)hProcess; (void)hThread; (void)lpGlobal; (void)wFlags; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+static WINAPI BOOL tt_VDMGlobalNext(HANDLE hProcess, HANDLE hThread, void *lpGlobal, WORD wFlags, void *lpEventProc, void *lpData)
+{ (void)hProcess; (void)hThread; (void)lpGlobal; (void)wFlags; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+static WINAPI BOOL tt_VDMModuleFirst(HANDLE hProcess, HANDLE hThread, void *lpMod, void *lpEventProc, void *lpData)
+{ (void)hProcess; (void)hThread; (void)lpMod; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+static WINAPI BOOL tt_VDMModuleNext(HANDLE hProcess, HANDLE hThread, void *lpMod, void *lpEventProc, void *lpData)
+{ (void)hProcess; (void)hThread; (void)lpMod; (void)lpEventProc; (void)lpData; tt_set_last_error(ERROR_NO_MORE_FILES); return FALSE; }
+static WINAPI BOOL tt_VDMProcessException(void *lpDebugEvent)
+{ (void)lpDebugEvent; return FALSE; }
+static WINAPI BOOL tt_VDMStartTaskInWOW(DWORD pid, char *lpCmdLine, WORD wShow)
+{ (void)pid; (void)lpCmdLine; (void)wShow; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_VDMTerminateTaskWOW(DWORD pid, WORD htask)
+{ (void)pid; (void)htask; tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+
 TT_EXPORTS("vdmdbg", vdmdbg,
-    TT_X(VDMEnumProcessWOW), TT_X(VDMEnumTaskWOW))
+    TT_X(VDMBreakThread), TT_X(VDMDetectWOW), TT_X(VDMEnumProcessWOW),
+    TT_X(VDMEnumTaskWOW), TT_X(VDMEnumTaskWOWEx), TT_X(VDMGetModuleSelector),
+    TT_X(VDMGetPointer), TT_X(VDMGetSelectorModule), TT_X(VDMGetThreadContext),
+    TT_X(VDMGetThreadSelectorEntry), TT_X(VDMGlobalFirst), TT_X(VDMGlobalNext),
+    TT_X(VDMKillWOW), TT_X(VDMModuleFirst), TT_X(VDMModuleNext),
+    TT_X(VDMProcessException), TT_X(VDMSetThreadContext), TT_X(VDMStartTaskInWOW),
+    TT_X(VDMTerminateTaskWOW))
 
 /* ================================================================== 7. srclient.dll (+ sfc / sfc_os) */
 
@@ -961,6 +2604,7 @@ static_assert(sizeof(STATEMGRSTATUS_) == 12);
 
 pthread_mutex_t g_sr_lock = PTHREAD_MUTEX_INITIALIZER;
 LONGLONG g_sr_next_seq = 1;
+std::set<DWORD> g_sr_points;
 
 BOOL sr_set_restore_point(DWORD event_type, LONGLONG seq_in, STATEMGRSTATUS_ *status)
 {
@@ -977,6 +2621,7 @@ BOOL sr_set_restore_point(DWORD event_type, LONGLONG seq_in, STATEMGRSTATUS_ *st
     tt::ScopedLock lk(g_sr_lock);
     if (event_type == 100 /* BEGIN_SYSTEM_CHANGE */ || event_type == 102 /* BEGIN_NESTED_SYSTEM_CHANGE */) {
         LONGLONG seq = g_sr_next_seq++;
+        g_sr_points.insert((DWORD)seq);
         status->nStatus = ERROR_SUCCESS;
         status->llSequenceNumber = seq;
     } else {
@@ -1007,8 +2652,33 @@ static WINAPI BOOL tt_SRSetRestorePointA(RESTOREPOINTINFOA_ *spec, STATEMGRSTATU
     return sr_set_restore_point(spec->dwEventType, spec->llSequenceNumber, status);
 }
 
+static WINAPI BOOL tt_SRSetRestorePointInternal(RESTOREPOINTINFOW_ *spec, STATEMGRSTATUS_ *status, BOOL fForceSwitch)
+{
+    (void)fForceSwitch;
+    return tt_SRSetRestorePointW(spec, status);
+}
+
+static WINAPI DWORD tt_SRRemoveRestorePoint(DWORD dwRPNum)
+{
+    tt::ScopedLock lk(g_sr_lock);
+    return g_sr_points.erase(dwRPNum) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
+static WINAPI DWORD tt_EnableSR(const WCHAR *pszDrive) { (void)pszDrive; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_EnableSREx(const WCHAR *pszDrive, BOOL fWait) { (void)pszDrive; (void)fWait; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_EnableSRInternal(const WCHAR *pszDrive, BOOL fWait) { (void)pszDrive; (void)fWait; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_DisableSR(const WCHAR *pszDrive) { (void)pszDrive; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_DisableSRInternal(const WCHAR *pszDrive, BOOL fWait) { (void)pszDrive; (void)fWait; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_SRNewSystemId(void) { return ERROR_SUCCESS; }
+static WINAPI DWORD tt_SetSRStateAfterSetup(const WCHAR *pszDrive) { (void)pszDrive; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_SysprepCleanup(void) { return ERROR_SUCCESS; }
+static WINAPI DWORD tt_SysprepGeneralize(void) { return ERROR_SUCCESS; }
+
 TT_EXPORTS("srclient", srclient,
-    TT_X(SRSetRestorePointW), TT_X(SRSetRestorePointA))
+    TT_X(DisableSR), TT_X(DisableSRInternal), TT_X(EnableSR), TT_X(EnableSREx),
+    TT_X(EnableSRInternal), TT_X(SRNewSystemId), TT_X(SRRemoveRestorePoint),
+    TT_X(SRSetRestorePointA), TT_X(SRSetRestorePointInternal), TT_X(SRSetRestorePointW),
+    TT_X(SetSRStateAfterSetup), TT_X(SysprepCleanup), TT_X(SysprepGeneralize))
 
 /* ================================================================== 8. wofutil.dll */
 
@@ -1016,7 +2686,7 @@ static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_exter
                                            void *ext_info, ULONG *buf_len)
 {
     (void)ext_info;
-    if (!filepath || !filepath[0]) return E_INVALIDARG;
+    if (!filepath || !tt_mem_readable(filepath, sizeof(WCHAR)) || !filepath[0]) return E_INVALIDARG;
     if (is_external && !tt_mem_writable(is_external, sizeof(*is_external))) return E_POINTER;
     if (provider && !tt_mem_writable(provider, sizeof(*provider))) return E_POINTER;
     if (buf_len && !tt_mem_writable(buf_len, sizeof(*buf_len))) return E_POINTER;
@@ -1035,7 +2705,7 @@ static WINAPI HRESULT tt_WofIsExternalFile(const WCHAR *filepath, BOOL *is_exter
 
 static WINAPI BOOL tt_WofShouldCompressBinaries(const WCHAR *volume, ULONG *algorithm)
 {
-    if (!volume || !volume[0] || !algorithm || !tt_mem_writable(algorithm, sizeof(*algorithm))) {
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !algorithm || !tt_mem_writable(algorithm, sizeof(*algorithm))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -1043,5 +2713,82 @@ static WINAPI BOOL tt_WofShouldCompressBinaries(const WCHAR *volume, ULONG *algo
     return FALSE;
 }
 
+static WINAPI HRESULT tt_WofEnumEntries(const WCHAR *volume, ULONG provider, void *enum_proc, void *user_data)
+{
+    (void)user_data;
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !enum_proc) return E_INVALIDARG;
+    if (provider != 1 && provider != 2) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WofFileEnumFiles(const WCHAR *volume, ULONG algorithm, void *enum_proc, void *user_data)
+{
+    (void)algorithm; (void)user_data;
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !enum_proc) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WofGetDriverVersion(HANDLE file_or_volume, ULONG provider, ULONG *wof_version)
+{
+    if (!wof_version || !tt_mem_writable(wof_version, sizeof(ULONG))) return E_POINTER;
+    if (!file_or_volume || file_or_volume == INVALID_HANDLE_VALUE || (provider != 1 && provider != 2))
+        return E_INVALIDARG;
+    *wof_version = 1;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WofSetFileDataLocation(HANDLE file_handle, ULONG provider, void *ext_info, ULONG length)
+{
+    if (!file_handle || file_handle == INVALID_HANDLE_VALUE || !tt::handle(file_handle))
+        return (HRESULT)0x80070006u;
+    if ((provider != 1 && provider != 2) || !ext_info || !length || !tt_mem_readable(ext_info, length))
+        return E_INVALIDARG;
+    return (HRESULT)0x80070032u /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED) */;
+}
+
+static WINAPI HRESULT tt_WofWimAddEntry(const WCHAR *volume, const WCHAR *wim_path, DWORD wim_type, DWORD wim_index, ULONGLONG *data_source_id)
+{
+    (void)wim_type; (void)wim_index;
+    if (!data_source_id || !tt_mem_writable(data_source_id, sizeof(ULONGLONG))) return E_POINTER;
+    *data_source_id = 0;
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] ||
+        !wim_path || !tt_mem_readable(wim_path, sizeof(WCHAR)) || !wim_path[0])
+        return E_INVALIDARG;
+    return (HRESULT)0x80070032u;
+}
+
+static WINAPI HRESULT tt_WofWimEnumFiles(const WCHAR *volume, ULONGLONG data_source_id, void *enum_proc, void *user_data)
+{
+    (void)data_source_id; (void)user_data;
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] || !enum_proc) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_WofWimRemoveEntry(const WCHAR *volume, ULONGLONG data_source_id)
+{
+    (void)data_source_id;
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0]) return E_INVALIDARG;
+    return (HRESULT)0x80070032u;
+}
+
+static WINAPI HRESULT tt_WofWimSuspendEntry(const WCHAR *volume, ULONGLONG data_source_id)
+{
+    (void)data_source_id;
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0]) return E_INVALIDARG;
+    return (HRESULT)0x80070032u;
+}
+
+static WINAPI HRESULT tt_WofWimUpdateEntry(const WCHAR *volume, ULONGLONG data_source_id, const WCHAR *new_wim_path)
+{
+    (void)data_source_id;
+    if (!volume || !tt_mem_readable(volume, sizeof(WCHAR)) || !volume[0] ||
+        !new_wim_path || !tt_mem_readable(new_wim_path, sizeof(WCHAR)) || !new_wim_path[0])
+        return E_INVALIDARG;
+    return (HRESULT)0x80070032u;
+}
+
 TT_EXPORTS("wofutil", wofutil,
-    TT_X(WofIsExternalFile), TT_X(WofShouldCompressBinaries))
+    TT_X(WofEnumEntries), TT_X(WofFileEnumFiles), TT_X(WofGetDriverVersion),
+    TT_X(WofIsExternalFile), TT_X(WofSetFileDataLocation), TT_X(WofShouldCompressBinaries),
+    TT_X(WofWimAddEntry), TT_X(WofWimEnumFiles), TT_X(WofWimRemoveEntry),
+    TT_X(WofWimSuspendEntry), TT_X(WofWimUpdateEntry))

@@ -1783,6 +1783,7 @@ run "realgame_bdo_heap_464 (isolated LFH ProcessHeap slabs <=16 KiB, PEB->Proces
 run "deadlock_smoothness_465 (UDP burst WSAEventSelect deferred re-arm, SystemTimeOfDayInformation len=32, QPC/timeGetTime parity, WaitOnAddress/CS spin, O(1) WM_MOUSEMOVE+1000 WM_INPUT, lock-free IAudioClock::GetPosition, EfficiencyClass)" "DEADLOCK_SMOOTHNESS_465 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania deadlock_smoothness_465.exe
 run "realgame_gw2_cef_466 (GW2 CEF DuplicateHandle/hbroker/spawn dead-peer & exit-sync parity, token/exited-proc export, IsWow64Process/DebugBreakProcess PID-reuse, CryptAcquireContext flags/providers/long-containers)" "REALGAME_GW2_CEF_466 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania realgame_gw2_cef_466.exe
 run "eat_sparse_p1_468 (15 P1/P2 satellites 100% Wine .spec EAT parity: ktmw32, wer, faultrep, wimgapi, mstask, credui, httpapi, fwpuclnt, pdh, propsys, msisip, newdev, cryptdlg, cryptui, cryptnet)" "EAT_SPARSE_P1_468 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p1_468.exe
+run "eat_sparse_p2_469 (13 kernel/storage/UI satellites 100% Wine .spec EAT + IShellItem2::GetPropertyStore PS-2 + COM QI-2/QI-3)" "EAT_SPARSE_P2_469 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p2_469.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

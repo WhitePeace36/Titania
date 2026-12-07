@@ -338,6 +338,7 @@ struct Stream final : IStream_ {
     uint32_t magic = MAGIC; LONG refs = 1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out) return E_POINTER;
         if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }

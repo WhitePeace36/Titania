@@ -4216,6 +4216,522 @@ static WINAPI HRESULT tt_UiaRaiseChangesEvent(IRawElementProviderSimple_ *provid
 }
 
 static WINAPI HRESULT tt_uia_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_uia_DllRegisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_uia_DllUnregisterServer(void) { return S_OK; }
+
+namespace {
+struct UiaPatternObj {
+    LONG refs = 1;
+    int pattern_id = 0;
+    IUnknown *provider = nullptr;
+};
+struct UiaTextRangeObj {
+    LONG refs = 1;
+    IUnknown *provider = nullptr;
+};
+std::unordered_set<UiaPatternObj *> g_live_patterns;
+std::unordered_set<UiaTextRangeObj *> g_live_textranges;
+
+UiaPatternObj *acquire_pattern(void *hobj)
+{
+    if (!hobj) return nullptr;
+    auto *p = static_cast<UiaPatternObj *>(hobj);
+    pthread_mutex_lock(&g_uia_lock);
+    bool ok = g_live_patterns.find(p) != g_live_patterns.end();
+    if (ok) __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g_uia_lock);
+    return ok ? p : nullptr;
+}
+void release_pattern(UiaPatternObj *p)
+{
+    if (!p) return;
+    IUnknown *prov = nullptr;
+    bool destroy = false;
+    pthread_mutex_lock(&g_uia_lock);
+    if (g_live_patterns.find(p) != g_live_patterns.end()) {
+        if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            g_live_patterns.erase(p);
+            prov = p->provider;
+            p->provider = nullptr;
+            destroy = true;
+        }
+    }
+    pthread_mutex_unlock(&g_uia_lock);
+    if (destroy) {
+        if (prov) prov->Release();
+        delete p;
+    }
+}
+UiaTextRangeObj *acquire_textrange(void *hobj)
+{
+    if (!hobj) return nullptr;
+    auto *r = static_cast<UiaTextRangeObj *>(hobj);
+    pthread_mutex_lock(&g_uia_lock);
+    bool ok = g_live_textranges.find(r) != g_live_textranges.end();
+    if (ok) __atomic_add_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&g_uia_lock);
+    return ok ? r : nullptr;
+}
+void release_textrange(UiaTextRangeObj *r)
+{
+    if (!r) return;
+    IUnknown *prov = nullptr;
+    bool destroy = false;
+    pthread_mutex_lock(&g_uia_lock);
+    if (g_live_textranges.find(r) != g_live_textranges.end()) {
+        if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            g_live_textranges.erase(r);
+            prov = r->provider;
+            r->provider = nullptr;
+            destroy = true;
+        }
+    }
+    pthread_mutex_unlock(&g_uia_lock);
+    if (destroy) {
+        if (prov) prov->Release();
+        delete r;
+    }
+}
+} /* anonymous namespace */
+
+static WINAPI BOOL tt_UiaGetErrorDescription(BSTR *pDescription)
+{
+    if (!pDescription || !tt_mem_writable(pDescription, sizeof(*pDescription))) return FALSE;
+    *pDescription = nullptr;
+    return FALSE;
+}
+
+static WINAPI HRESULT tt_UiaGetPatternProvider(void *huianode, int pattern_id, void **phobj)
+{
+    if (!phobj || !tt_mem_writable(phobj, sizeof(*phobj))) return E_INVALIDARG;
+    *phobj = nullptr;
+    UiaNode *node = acquire_node(huianode);
+    if (!node) return E_INVALIDARG;
+    IRawElementProviderSimple_ *prov = nullptr;
+    HWND hwnd = nullptr;
+    bool disc = false;
+    snapshot_node_provider(node, &prov, &hwnd, &disc);
+    node->Release();
+    (void)hwnd;
+    if (disc) {
+        if (prov) prov->Release();
+        return UIA_E_ELEMENTNOTAVAILABLE_;
+    }
+    IUnknown *pat_unk = nullptr;
+    HRESULT hr = S_OK;
+    if (prov) {
+        hr = prov->GetPatternProvider(pattern_id, &pat_unk);
+        prov->Release();
+    }
+    if (hr < 0) return hr;
+    if (!pat_unk) return S_OK;
+    auto *obj = new UiaPatternObj();
+    obj->pattern_id = pattern_id;
+    obj->provider = pat_unk;
+    pthread_mutex_lock(&g_uia_lock);
+    g_live_patterns.insert(obj);
+    pthread_mutex_unlock(&g_uia_lock);
+    *phobj = obj;
+    return S_OK;
+}
+
+static WINAPI BOOL tt_UiaPatternRelease(void *hobj)
+{
+    if (!hobj) return FALSE;
+    auto *p = static_cast<UiaPatternObj *>(hobj);
+    IUnknown *prov = nullptr;
+    bool found = false, destroy = false;
+    pthread_mutex_lock(&g_uia_lock);
+    if (g_live_patterns.find(p) != g_live_patterns.end()) {
+        found = true;
+        if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            g_live_patterns.erase(p);
+            prov = p->provider;
+            p->provider = nullptr;
+            destroy = true;
+        }
+    }
+    pthread_mutex_unlock(&g_uia_lock);
+    if (!found) return FALSE;
+    if (destroy) {
+        if (prov) prov->Release();
+        delete p;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_UiaTextRangeRelease(void *hobj)
+{
+    if (!hobj) return FALSE;
+    auto *r = static_cast<UiaTextRangeObj *>(hobj);
+    IUnknown *prov = nullptr;
+    bool found = false, destroy = false;
+    pthread_mutex_lock(&g_uia_lock);
+    if (g_live_textranges.find(r) != g_live_textranges.end()) {
+        found = true;
+        if (__atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            g_live_textranges.erase(r);
+            prov = r->provider;
+            r->provider = nullptr;
+            destroy = true;
+        }
+    }
+    pthread_mutex_unlock(&g_uia_lock);
+    if (!found) return FALSE;
+    if (destroy) {
+        if (prov) prov->Release();
+        delete r;
+    }
+    return TRUE;
+}
+
+static WINAPI HRESULT tt_UiaHPatternObjectFromVariant(VARIANT *in_val, void **hobj)
+{
+    if (!in_val || !hobj || !tt_mem_readable(in_val, sizeof(*in_val)) || !tt_mem_writable(hobj, sizeof(*hobj)))
+        return E_INVALIDARG;
+    *hobj = nullptr;
+    VARIANT v = {};
+    memcpy(&v, in_val, sizeof(v));
+    constexpr VARTYPE ptr_vt = TT_64 ? VT_I8 : VT_I4;
+    if (v.vt != VT_UNKNOWN && v.vt != ptr_vt) return E_INVALIDARG;
+    void *raw = (v.vt == VT_UNKNOWN) ? (void *)v.punkVal
+                                     : (TT_64 ? (void *)(intptr_t)v.llVal : (void *)(intptr_t)v.lVal);
+    if (!raw) return S_OK;
+    UiaPatternObj *p = acquire_pattern(raw);
+    if (!p) return E_INVALIDARG;
+    *hobj = p;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_UiaHTextRangeFromVariant(VARIANT *in_val, void **hobj)
+{
+    if (!in_val || !hobj || !tt_mem_readable(in_val, sizeof(*in_val)) || !tt_mem_writable(hobj, sizeof(*hobj)))
+        return E_INVALIDARG;
+    *hobj = nullptr;
+    VARIANT v = {};
+    memcpy(&v, in_val, sizeof(v));
+    constexpr VARTYPE ptr_vt = TT_64 ? VT_I8 : VT_I4;
+    if (v.vt != VT_UNKNOWN && v.vt != ptr_vt) return E_INVALIDARG;
+    void *raw = (v.vt == VT_UNKNOWN) ? (void *)v.punkVal
+                                     : (TT_64 ? (void *)(intptr_t)v.llVal : (void *)(intptr_t)v.lVal);
+    if (!raw) return S_OK;
+    UiaTextRangeObj *r = acquire_textrange(raw);
+    if (!r) return E_INVALIDARG;
+    *hobj = r;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_UiaSetFocus(void *huianode)
+{
+    UiaNode *node = acquire_node(huianode);
+    if (!node) return E_INVALIDARG;
+    IRawElementProviderSimple_ *prov = nullptr;
+    HWND hwnd = nullptr;
+    bool disc = false;
+    snapshot_node_provider(node, &prov, &hwnd, &disc);
+    node->Release();
+    if (disc) {
+        if (prov) prov->Release();
+        return UIA_E_ELEMENTNOTAVAILABLE_;
+    }
+    HRESULT hr = S_OK;
+    if (prov) {
+        IRawElementProviderFragment_ *frag = nullptr;
+        if (prov->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) == S_OK && frag) {
+            hr = frag->SetFocus();
+            frag->Release();
+        }
+        prov->Release();
+    }
+    if (hwnd && is_valid_hwnd(hwnd)) {
+        typedef HWND (WINAPI *sf_t)(HWND);
+        static void *s_;
+        auto sf = (sf_t)tt_cached_builtin(&s_, "user32", "SetFocus");
+        if (sf) sf(hwnd);
+    }
+    return hr;
+}
+
+static WINAPI HRESULT tt_UiaNodeFromPoint(double x, double y, UiaCacheRequest_ *cache_req,
+                                          SAFEARRAY **out_req, BSTR *tree_struct)
+{
+    if (out_req && tt_mem_writable(out_req, sizeof(*out_req))) *out_req = nullptr;
+    if (tree_struct && tt_mem_writable(tree_struct, sizeof(*tree_struct))) *tree_struct = nullptr;
+    if (!cache_req || !out_req || !tree_struct ||
+        !tt_mem_readable(cache_req, sizeof(*cache_req)) ||
+        !tt_mem_writable(out_req, sizeof(*out_req)) ||
+        !tt_mem_writable(tree_struct, sizeof(*tree_struct)))
+        return E_INVALIDARG;
+    typedef HWND (WINAPI *wfp_t)(POINT);
+    static void *s_;
+    auto wfp = (wfp_t)tt_cached_builtin(&s_, "user32", "WindowFromPoint");
+    POINT pt = { (LONG)x, (LONG)y };
+    HWND hwnd = wfp ? wfp(pt) : nullptr;
+    if (!hwnd) hwnd = get_desktop_hwnd();
+    if (!hwnd) return UIA_E_ELEMENTNOTAVAILABLE_;
+    void *hn = nullptr;
+    HRESULT hr = tt_UiaNodeFromHandle(hwnd, &hn);
+    if (hr < 0 || !hn) return hr < 0 ? hr : UIA_E_ELEMENTNOTAVAILABLE_;
+    hr = tt_UiaGetUpdatedCache(hn, cache_req, Norm_None, nullptr, out_req, tree_struct);
+    tt_UiaNodeRelease(hn);
+    return hr;
+}
+
+static WINAPI HRESULT tt_UiaIAccessibleFromProvider(IRawElementProviderSimple_ *prov, DWORD flags, IAccessible_uia_ **pacc, VARIANT *pvarChild)
+{
+    (void)flags;
+    if (pacc && tt_mem_writable(pacc, sizeof(*pacc))) *pacc = nullptr;
+    if (pvarChild && tt_mem_writable(pvarChild, sizeof(*pvarChild))) tt_VariantInit(pvarChild);
+    if (!prov || !pacc || !pvarChild || !tt_mem_readable(prov, sizeof(void *))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_UiaProviderForNonClient(HWND hwnd, LONG idObject, LONG idChild, IRawElementProviderSimple_ **elprov)
+{
+    (void)idObject; (void)idChild;
+    if (!elprov || !tt_mem_writable(elprov, sizeof(*elprov))) return E_INVALIDARG;
+    *elprov = nullptr;
+    if (!is_valid_hwnd(hwnd)) return E_INVALIDARG;
+    return tt_UiaHostProviderFromHwnd(hwnd, elprov);
+}
+
+static WINAPI HRESULT tt_UiaRaiseActiveTextPositionChangedEvent(IRawElementProviderSimple_ *provider, void *textRange)
+{
+    (void)textRange;
+    if (!provider || !tt_mem_readable(provider, sizeof(void *))) return E_INVALIDARG;
+    return S_OK;
+}
+
+/* ---- UIA Pattern & TextRange C APIs (exact i386 @N & x64 signatures) ---- */
+static HRESULT pattern_check(void *hobj)
+{
+    UiaPatternObj *p = acquire_pattern(hobj);
+    if (!p) return E_INVALIDARG;
+    release_pattern(p);
+    return UIA_E_NOTSUPPORTED_;
+}
+static HRESULT textrange_check(void *hobj)
+{
+    UiaTextRangeObj *r = acquire_textrange(hobj);
+    if (!r) return E_INVALIDARG;
+    release_textrange(r);
+    return UIA_E_NOTSUPPORTED_;
+}
+
+static WINAPI HRESULT tt_DockPattern_SetDockPosition(void *hobj, int dockPos)
+{ (void)dockPos; return pattern_check(hobj); }
+static WINAPI HRESULT tt_ExpandCollapsePattern_Collapse(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_ExpandCollapsePattern_Expand(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_GridPattern_GetItem(void *hobj, int row, int col, void **pResult)
+{
+    if (pResult && tt_mem_writable(pResult, sizeof(*pResult))) *pResult = nullptr;
+    (void)row; (void)col;
+    if (!pResult) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_InvokePattern_Invoke(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_ItemContainerPattern_FindItemByProperty(void *hobj, void *pStartAfter, int propId, VARIANT val, void **pFound)
+{
+    if (pFound && tt_mem_writable(pFound, sizeof(*pFound))) *pFound = nullptr;
+    (void)pStartAfter; (void)propId; (void)val;
+    if (!pFound) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_LegacyIAccessiblePattern_DoDefaultAction(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_LegacyIAccessiblePattern_GetIAccessible(void *hobj, void **ppAccessible)
+{
+    if (ppAccessible && tt_mem_writable(ppAccessible, sizeof(*ppAccessible))) *ppAccessible = nullptr;
+    if (!ppAccessible) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_LegacyIAccessiblePattern_Select(void *hobj, LONG flagsSelect)
+{ (void)flagsSelect; return pattern_check(hobj); }
+static WINAPI HRESULT tt_LegacyIAccessiblePattern_SetValue(void *hobj, const WCHAR *szValue)
+{ (void)szValue; return pattern_check(hobj); }
+static WINAPI HRESULT tt_MultipleViewPattern_GetViewName(void *hobj, int viewId, BSTR *ppStr)
+{
+    if (ppStr && tt_mem_writable(ppStr, sizeof(*ppStr))) *ppStr = nullptr;
+    (void)viewId;
+    if (!ppStr) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_MultipleViewPattern_SetCurrentView(void *hobj, int viewId)
+{ (void)viewId; return pattern_check(hobj); }
+static WINAPI HRESULT tt_RangeValuePattern_SetValue(void *hobj, double val)
+{ (void)val; return pattern_check(hobj); }
+static WINAPI HRESULT tt_ScrollItemPattern_ScrollIntoView(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_ScrollPattern_Scroll(void *hobj, int horizAmount, int vertAmount)
+{ (void)horizAmount; (void)vertAmount; return pattern_check(hobj); }
+static WINAPI HRESULT tt_ScrollPattern_SetScrollPercent(void *hobj, double horizPct, double vertPct)
+{ (void)horizPct; (void)vertPct; return pattern_check(hobj); }
+static WINAPI HRESULT tt_SelectionItemPattern_AddToSelection(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_SelectionItemPattern_RemoveFromSelection(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_SelectionItemPattern_Select(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_SynchronizedInputPattern_Cancel(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_SynchronizedInputPattern_StartListening(void *hobj, int inputType)
+{ (void)inputType; return pattern_check(hobj); }
+static WINAPI HRESULT tt_TextPattern_GetSelection(void *hobj, SAFEARRAY **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    if (!pRetVal) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_TextPattern_GetVisibleRanges(void *hobj, SAFEARRAY **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    if (!pRetVal) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_TextPattern_RangeFromChild(void *hobj, void *hnodeChild, void **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    (void)hnodeChild;
+    if (!pRetVal) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_TextPattern_RangeFromPoint(void *hobj, double x, double y, void **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    (void)x; (void)y;
+    if (!pRetVal) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_TextPattern_get_DocumentRange(void *hobj, void **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    if (!pRetVal) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_TextPattern_get_SupportedTextSelection(void *hobj, int *pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = 0;
+    if (!pRetVal) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_AddToSelection(void *hobj)
+{ return textrange_check(hobj); }
+static WINAPI HRESULT tt_TextRange_Clone(void *hobj, void **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_Compare(void *hobj, void *range, BOOL *pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = FALSE;
+    (void)range;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_CompareEndpoints(void *hobj, int endpoint, void *targetRange, int targetEndpoint, int *pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = 0;
+    (void)endpoint; (void)targetRange; (void)targetEndpoint;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_ExpandToEnclosingUnit(void *hobj, int unit)
+{ (void)unit; return textrange_check(hobj); }
+static WINAPI HRESULT tt_TextRange_FindAttribute(void *hobj, int attrId, VARIANT val, BOOL backward, void **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    (void)attrId; (void)val; (void)backward;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_FindText(void *hobj, BSTR text, BOOL backward, BOOL ignoreCase, void **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    (void)text; (void)backward; (void)ignoreCase;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_GetAttributeValue(void *hobj, int attrId, VARIANT *pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) tt_VariantInit(pRetVal);
+    (void)attrId;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_GetBoundingRectangles(void *hobj, SAFEARRAY **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_GetChildren(void *hobj, SAFEARRAY **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_GetEnclosingElement(void *hobj, void **pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_GetText(void *hobj, int maxLength, BSTR *pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = nullptr;
+    (void)maxLength;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_Move(void *hobj, int unit, int count, int *pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = 0;
+    (void)unit; (void)count;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_MoveEndpointByRange(void *hobj, int endpoint, void *targetRange, int targetEndpoint)
+{ (void)endpoint; (void)targetRange; (void)targetEndpoint; return textrange_check(hobj); }
+static WINAPI HRESULT tt_TextRange_MoveEndpointByUnit(void *hobj, int endpoint, int unit, int count, int *pRetVal)
+{
+    if (pRetVal && tt_mem_writable(pRetVal, sizeof(*pRetVal))) *pRetVal = 0;
+    (void)endpoint; (void)unit; (void)count;
+    if (!pRetVal) return E_INVALIDARG;
+    return textrange_check(hobj);
+}
+static WINAPI HRESULT tt_TextRange_RemoveFromSelection(void *hobj)
+{ return textrange_check(hobj); }
+static WINAPI HRESULT tt_TextRange_ScrollIntoView(void *hobj, BOOL alignToTop)
+{ (void)alignToTop; return textrange_check(hobj); }
+static WINAPI HRESULT tt_TextRange_Select(void *hobj)
+{ return textrange_check(hobj); }
+static WINAPI HRESULT tt_TogglePattern_Toggle(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_TransformPattern_Move(void *hobj, double x, double y)
+{ (void)x; (void)y; return pattern_check(hobj); }
+static WINAPI HRESULT tt_TransformPattern_Resize(void *hobj, double width, double height)
+{ (void)width; (void)height; return pattern_check(hobj); }
+static WINAPI HRESULT tt_TransformPattern_Rotate(void *hobj, double degrees)
+{ (void)degrees; return pattern_check(hobj); }
+static WINAPI HRESULT tt_ValuePattern_SetValue(void *hobj, const WCHAR *val)
+{ (void)val; return pattern_check(hobj); }
+static WINAPI HRESULT tt_VirtualizedItemPattern_Realize(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_WindowPattern_Close(void *hobj)
+{ return pattern_check(hobj); }
+static WINAPI HRESULT tt_WindowPattern_SetWindowVisualState(void *hobj, int state)
+{ (void)state; return pattern_check(hobj); }
+static WINAPI HRESULT tt_WindowPattern_WaitForInputIdle(void *hobj, int milliseconds, BOOL *pResult)
+{
+    if (pResult && tt_mem_writable(pResult, sizeof(*pResult))) *pResult = FALSE;
+    (void)milliseconds;
+    if (!pResult) return E_INVALIDARG;
+    return pattern_check(hobj);
+}
 
 static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
@@ -4238,36 +4754,103 @@ static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *r
 TT_EXPORTS("uiautomationcore", uia,
     { "DllCanUnloadNow", (void *)tt_uia_DllCanUnloadNow },
     { "DllGetClassObject", (void *)tt_uia_DllGetClassObject },
-    TT_X(UiaClientsAreListening),
-    TT_X(UiaLookupId),
-    TT_X(UiaReturnRawElementProvider),
-    TT_X(UiaHostProviderFromHwnd),
-    TT_X(UiaProviderFromIAccessible),
-    TT_X(UiaHasServerSideProvider),
-    TT_X(UiaRaiseAutomationEvent),
-    TT_X(UiaRaiseAutomationPropertyChangedEvent),
-    TT_X(UiaRaiseStructureChangedEvent),
-    TT_X(UiaRaiseAsyncContentLoadedEvent),
-    TT_X(UiaRaiseTextEditTextChangedEvent),
-    TT_X(UiaRaiseNotificationEvent),
-    TT_X(UiaRaiseChangesEvent),
-    TT_X(UiaDisconnectProvider),
-    TT_X(UiaDisconnectAllProviders),
-    TT_X(UiaGetReservedMixedAttributeValue),
-    TT_X(UiaGetReservedNotSupportedValue),
-    TT_X(UiaRegisterProviderCallback),
+    { "DllRegisterServer", (void *)tt_uia_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_uia_DllUnregisterServer },
+    TT_X(DockPattern_SetDockPosition),
+    TT_X(ExpandCollapsePattern_Collapse),
+    TT_X(ExpandCollapsePattern_Expand),
+    TT_X(GridPattern_GetItem),
+    TT_X(InvokePattern_Invoke),
+    TT_X(ItemContainerPattern_FindItemByProperty),
+    TT_X(LegacyIAccessiblePattern_DoDefaultAction),
+    TT_X(LegacyIAccessiblePattern_GetIAccessible),
+    TT_X(LegacyIAccessiblePattern_Select),
+    TT_X(LegacyIAccessiblePattern_SetValue),
+    TT_X(MultipleViewPattern_GetViewName),
+    TT_X(MultipleViewPattern_SetCurrentView),
+    TT_X(RangeValuePattern_SetValue),
+    TT_X(ScrollItemPattern_ScrollIntoView),
+    TT_X(ScrollPattern_Scroll),
+    TT_X(ScrollPattern_SetScrollPercent),
+    TT_X(SelectionItemPattern_AddToSelection),
+    TT_X(SelectionItemPattern_RemoveFromSelection),
+    TT_X(SelectionItemPattern_Select),
+    TT_X(SynchronizedInputPattern_Cancel),
+    TT_X(SynchronizedInputPattern_StartListening),
+    TT_X(TextPattern_GetSelection),
+    TT_X(TextPattern_GetVisibleRanges),
+    TT_X(TextPattern_RangeFromChild),
+    TT_X(TextPattern_RangeFromPoint),
+    TT_X(TextPattern_get_DocumentRange),
+    TT_X(TextPattern_get_SupportedTextSelection),
+    TT_X(TextRange_AddToSelection),
+    TT_X(TextRange_Clone),
+    TT_X(TextRange_Compare),
+    TT_X(TextRange_CompareEndpoints),
+    TT_X(TextRange_ExpandToEnclosingUnit),
+    TT_X(TextRange_FindAttribute),
+    TT_X(TextRange_FindText),
+    TT_X(TextRange_GetAttributeValue),
+    TT_X(TextRange_GetBoundingRectangles),
+    TT_X(TextRange_GetChildren),
+    TT_X(TextRange_GetEnclosingElement),
+    TT_X(TextRange_GetText),
+    TT_X(TextRange_Move),
+    TT_X(TextRange_MoveEndpointByRange),
+    TT_X(TextRange_MoveEndpointByUnit),
+    TT_X(TextRange_RemoveFromSelection),
+    TT_X(TextRange_ScrollIntoView),
+    TT_X(TextRange_Select),
+    TT_X(TogglePattern_Toggle),
+    TT_X(TransformPattern_Move),
+    TT_X(TransformPattern_Resize),
+    TT_X(TransformPattern_Rotate),
     TT_X(UiaAddEvent),
-    TT_X(UiaRemoveEvent),
+    TT_X(UiaClientsAreListening),
+    TT_X(UiaDisconnectAllProviders),
+    TT_X(UiaDisconnectProvider),
     TT_X(UiaEventAddWindow),
     TT_X(UiaEventRemoveWindow),
-    TT_X(UiaGetRootNode),
-    TT_X(UiaNodeFromHandle),
-    TT_X(UiaNodeFromProvider),
-    TT_X(UiaNodeFromFocus),
-    TT_X(UiaNodeRelease),
-    TT_X(UiaHUiaNodeFromVariant),
+    TT_X(UiaFind),
+    TT_X(UiaGetErrorDescription),
+    TT_X(UiaGetPatternProvider),
     TT_X(UiaGetPropertyValue),
+    TT_X(UiaGetReservedMixedAttributeValue),
+    TT_X(UiaGetReservedNotSupportedValue),
+    TT_X(UiaGetRootNode),
     TT_X(UiaGetRuntimeId),
     TT_X(UiaGetUpdatedCache),
+    TT_X(UiaHPatternObjectFromVariant),
+    TT_X(UiaHTextRangeFromVariant),
+    TT_X(UiaHUiaNodeFromVariant),
+    TT_X(UiaHasServerSideProvider),
+    TT_X(UiaHostProviderFromHwnd),
+    TT_X(UiaIAccessibleFromProvider),
+    TT_X(UiaLookupId),
     TT_X(UiaNavigate),
-    TT_X(UiaFind))
+    TT_X(UiaNodeFromFocus),
+    TT_X(UiaNodeFromHandle),
+    TT_X(UiaNodeFromPoint),
+    TT_X(UiaNodeFromProvider),
+    TT_X(UiaNodeRelease),
+    TT_X(UiaPatternRelease),
+    TT_X(UiaProviderForNonClient),
+    TT_X(UiaProviderFromIAccessible),
+    TT_X(UiaRaiseActiveTextPositionChangedEvent),
+    TT_X(UiaRaiseAsyncContentLoadedEvent),
+    TT_X(UiaRaiseAutomationEvent),
+    TT_X(UiaRaiseAutomationPropertyChangedEvent),
+    TT_X(UiaRaiseChangesEvent),
+    TT_X(UiaRaiseNotificationEvent),
+    TT_X(UiaRaiseStructureChangedEvent),
+    TT_X(UiaRaiseTextEditTextChangedEvent),
+    TT_X(UiaRegisterProviderCallback),
+    TT_X(UiaRemoveEvent),
+    TT_X(UiaReturnRawElementProvider),
+    TT_X(UiaSetFocus),
+    TT_X(UiaTextRangeRelease),
+    TT_X(ValuePattern_SetValue),
+    TT_X(VirtualizedItemPattern_Realize),
+    TT_X(WindowPattern_Close),
+    TT_X(WindowPattern_SetWindowVisualState),
+    TT_X(WindowPattern_WaitForInputIdle))

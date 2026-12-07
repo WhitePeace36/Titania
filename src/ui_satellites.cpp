@@ -7,18 +7,38 @@
  */
 #include "titania.h"
 #include "ui.h"
+#include <map>
 #include <mutex>
 #include <set>
 #include <string.h>
 #include <vector>
 
-/* ================================================================== dciman32 (4 exports) */
+/* ================================================================== dciman32 (21/21 exports) */
 
 namespace {
+constexpr int DCI_OK_ = 0;
 constexpr int DCI_FAIL_UNSUPPORTED_ = -4;
 constexpr int DCI_FAIL_GENERIC_ = -1;
+
+struct RGNDATAHEADER_dci_ {
+    DWORD dwSize;
+    DWORD iType;
+    DWORD nCount;
+    DWORD nRgnSize;
+    RECT  rcBound;
+};
+static_assert(sizeof(RGNDATAHEADER_dci_) == 32);
+
+struct WinWatchObj {
+    HWND hwnd = nullptr;
+    bool changed = false;
+    void *notify_cb = nullptr;
+    LPARAM notify_param = 0;
+};
+
 std::mutex dci_mu;
 std::set<HDC> dci_providers;
+std::set<WinWatchObj *> dci_watches;
 } /* anonymous namespace */
 
 static WINAPI BOOL tt_DllEntryPoint(HINSTANCE hinst, DWORD reason, void *reserved)
@@ -61,6 +81,168 @@ static WINAPI int tt_DCICreatePrimary(HDC hdc, void **lplpSurface)
     *lplpSurface = nullptr;
     /* Direct primary framebuffer access is unsupported under composited display (Windows Vista+/DWM) */
     return DCI_FAIL_UNSUPPORTED_;
+}
+
+static WINAPI int tt_DCICreateOffscreen(HDC hdc, DWORD dwCompression, DWORD dwRedMask, DWORD dwGreenMask,
+                                        DWORD dwBlueMask, DWORD dwWidth, DWORD dwHeight, DWORD dwDCICaps,
+                                        DWORD dwBitCount, void **lplpSurface)
+{
+    (void)dwCompression; (void)dwRedMask; (void)dwGreenMask; (void)dwBlueMask;
+    (void)dwWidth; (void)dwHeight; (void)dwDCICaps; (void)dwBitCount;
+    if (!hdc || !lplpSurface) return DCI_FAIL_GENERIC_;
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(lplpSurface, sizeof(void *), &st)) return DCI_FAIL_GENERIC_;
+    *lplpSurface = nullptr;
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+static WINAPI int tt_DCICreateOverlay(HDC hdc, void *lpOffscreenSurf, void **lplpSurface)
+{
+    (void)lpOffscreenSurf;
+    if (!hdc || !lplpSurface) return DCI_FAIL_GENERIC_;
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(lplpSurface, sizeof(void *), &st)) return DCI_FAIL_GENERIC_;
+    *lplpSurface = nullptr;
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+static WINAPI int tt_DCIBeginAccess(void *pdci, int x, int y, int dx, int dy)
+{
+    (void)x; (void)y; (void)dx; (void)dy;
+    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+}
+
+static WINAPI void tt_DCIEndAccess(void *pdci) { (void)pdci; }
+static WINAPI void tt_DCIDestroy(void *pdci) { (void)pdci; }
+
+static WINAPI int tt_DCIDraw(void *pdci)
+{
+    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+}
+
+static WINAPI int tt_DCIEnum(HDC hdc, RECT *lprDst, RECT *lprSrc, void *lpFnCallback, void *lpContext)
+{
+    (void)lprDst; (void)lprSrc; (void)lpFnCallback; (void)lpContext;
+    return hdc ? DCI_OK_ : DCI_FAIL_GENERIC_;
+}
+
+static WINAPI int tt_DCISetClipList(void *pdci, void *prd)
+{
+    (void)prd;
+    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+}
+
+static WINAPI int tt_DCISetDestination(void *pdci, RECT *dst, RECT *src)
+{
+    (void)dst; (void)src;
+    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+}
+
+static WINAPI int tt_DCISetSrcDestClip(void *pdci, RECT *srcrc, RECT *destrc, void *prd)
+{
+    (void)srcrc; (void)destrc; (void)prd;
+    return pdci ? DCI_FAIL_UNSUPPORTED_ : DCI_FAIL_GENERIC_;
+}
+
+static DWORD fill_single_rect_rgndata(const RECT &rc, DWORD size, void *prd)
+{
+    constexpr DWORD need = sizeof(RGNDATAHEADER_dci_) + sizeof(RECT);
+    if (!prd || size == 0) return need;
+    if (size < need) return 0;
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(prd, need, &st)) return 0;
+    RGNDATAHEADER_dci_ hdr = {};
+    hdr.dwSize = sizeof(RGNDATAHEADER_dci_);
+    hdr.iType = 1 /* RDH_RECTANGLES */;
+    hdr.nCount = 1;
+    hdr.nRgnSize = sizeof(RECT);
+    hdr.rcBound = rc;
+    memcpy(prd, &hdr, sizeof(hdr));
+    memcpy((BYTE *)prd + sizeof(hdr), &rc, sizeof(RECT));
+    return need;
+}
+
+static WINAPI DWORD tt_GetWindowRegionData(HWND hwnd, DWORD size, void *prd)
+{
+    if (!hwnd) return 0;
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    UI("user32", GetWindowRect, BOOL (WINAPI *)(HWND, RECT *));
+    if (!IsWindow_ || !IsWindow_(hwnd) || !GetWindowRect_) return 0;
+    RECT rc = {};
+    if (!GetWindowRect_(hwnd, &rc)) return 0;
+    return fill_single_rect_rgndata(rc, size, prd);
+}
+
+static WINAPI DWORD tt_GetDCRegionData(HDC hdc, DWORD size, void *prd)
+{
+    if (!hdc) return 0;
+    UI("gdi32", GetClipBox, int (WINAPI *)(HDC, RECT *));
+    RECT rc = { 0, 0, 0, 0 };
+    if (GetClipBox_) {
+        int r = GetClipBox_(hdc, &rc);
+        if (r == 0 /* ERROR */) return 0;
+    }
+    return fill_single_rect_rgndata(rc, size, prd);
+}
+
+static WINAPI HANDLE tt_WinWatchOpen(HWND hwnd)
+{
+    if (!hwnd) return nullptr;
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    if (!IsWindow_ || !IsWindow_(hwnd)) return nullptr;
+    auto *w = new WinWatchObj();
+    w->hwnd = hwnd;
+    std::lock_guard<std::mutex> g(dci_mu);
+    dci_watches.insert(w);
+    return (HANDLE)w;
+}
+
+static WINAPI void tt_WinWatchClose(HANDLE hWW)
+{
+    if (!hWW) return;
+    auto *w = (WinWatchObj *)hWW;
+    bool owned = false;
+    {
+        std::lock_guard<std::mutex> g(dci_mu);
+        owned = dci_watches.erase(w) > 0;
+    }
+    if (owned) delete w;
+}
+
+static WINAPI BOOL tt_WinWatchDidStatusChange(HANDLE hWW)
+{
+    if (!hWW) return FALSE;
+    auto *w = (WinWatchObj *)hWW;
+    std::lock_guard<std::mutex> g(dci_mu);
+    if (!dci_watches.count(w)) return FALSE;
+    BOOL c = w->changed ? TRUE : FALSE;
+    w->changed = false;
+    return c;
+}
+
+static WINAPI UINT tt_WinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, void *prd)
+{
+    (void)prc;
+    if (!hWW) return 0;
+    auto *w = (WinWatchObj *)hWW;
+    HWND hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> g(dci_mu);
+        if (!dci_watches.count(w)) return 0;
+        hwnd = w->hwnd;
+    }
+    return (UINT)tt_GetWindowRegionData(hwnd, size, prd);
+}
+
+static WINAPI BOOL tt_WinWatchNotify(HANDLE hWW, void *NotifyCallback, LPARAM NotifyParam)
+{
+    if (!hWW) return FALSE;
+    auto *w = (WinWatchObj *)hWW;
+    std::lock_guard<std::mutex> g(dci_mu);
+    if (!dci_watches.count(w)) return FALSE;
+    w->notify_cb = NotifyCallback;
+    w->notify_param = NotifyParam;
+    return TRUE;
 }
 
 /* ================================================================== compstui (4 exports) */
@@ -244,7 +426,7 @@ static WINAPI BOOL tt_SetCPSUIUserData(HWND hDlg, ULONG_PTR userData)
     return SetPropW_(hDlg, CPSUI_PROP_NAME, (HANDLE)userData);
 }
 
-/* ================================================================== magnification (2 exports) */
+/* ================================================================== magnification (21/21 exports) */
 
 namespace {
 struct WNDCLASSEXW_mag {
@@ -258,9 +440,52 @@ struct WNDCLASSEXW_mag {
     const WCHAR *lpszMenuName, *lpszClassName;
     HICON hIconSm;
 };
+struct MAGTRANSFORM_ { float v[3][3]; };
+struct MAGCOLOREFFECT_ { float transform[5][5]; };
+static_assert(sizeof(MAGTRANSFORM_) == 36);
+static_assert(sizeof(MAGCOLOREFFECT_) == 100);
+
+MAGTRANSFORM_ mag_identity_xform()
+{
+    MAGTRANSFORM_ t = {};
+    t.v[0][0] = 1.0f; t.v[1][1] = 1.0f; t.v[2][2] = 1.0f;
+    return t;
+}
+MAGCOLOREFFECT_ mag_identity_color()
+{
+    MAGCOLOREFFECT_ c = {};
+    for (int i = 0; i < 5; i++) c.transform[i][i] = 1.0f;
+    return c;
+}
+
+struct MagWindowState {
+    RECT source = {};
+    MAGTRANSFORM_ xform = mag_identity_xform();
+    MAGCOLOREFFECT_ color = mag_identity_color();
+    DWORD filter_mode = 0;
+    std::vector<HWND> filter_hwnds;
+    void *scaling_cb = nullptr;
+    bool bitmap_smoothing = false;
+};
+
 const WCHAR MAG_CLASS[] = { 'M','a','g','n','i','f','i','e','r', 0 };
 std::mutex mag_mu;
 int mag_refcount = 0;
+std::map<HWND, MagWindowState> mag_windows;
+float mag_fs_level = 1.0f;
+int mag_fs_xoff = 0, mag_fs_yoff = 0;
+MAGCOLOREFFECT_ mag_fs_color = mag_identity_color();
+BOOL mag_input_enabled = FALSE;
+RECT mag_input_src = {}, mag_input_dst = {};
+BOOL mag_show_cursor = TRUE;
+BOOL mag_fs_smoothing = FALSE;
+
+bool mag_valid_hwnd(HWND hwnd)
+{
+    if (!hwnd) return false;
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    return IsWindow_ && IsWindow_(hwnd);
+}
 
 WINAPI LRESULT mag_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -301,9 +526,270 @@ static WINAPI BOOL tt_MagUninitialize(void)
     if (mag_refcount <= 0) return FALSE;
     mag_refcount--;
     if (mag_refcount == 0) {
+        mag_windows.clear();
         UI("user32", UnregisterClassW, BOOL (WINAPI *)(const WCHAR *, HINSTANCE));
         if (UnregisterClassW_) UnregisterClassW_(MAG_CLASS, nullptr);
     }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetWindowSource(HWND hwnd, RECT rect)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_windows[hwnd].source = rect;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagGetWindowSource(HWND hwnd, RECT *pRect)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    NTSTATUS st = 0;
+    if (!pRect || !tt_probe_write_range(pRect, sizeof(RECT), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    auto it = mag_windows.find(hwnd);
+    *pRect = (it != mag_windows.end()) ? it->second.source : RECT{ 0, 0, 0, 0 };
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    NTSTATUS st = 0;
+    if (!pTransform || !tt_probe_read_range(pTransform, sizeof(MAGTRANSFORM_), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_windows[hwnd].xform = *pTransform;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagGetWindowTransform(HWND hwnd, MAGTRANSFORM_ *pTransform)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    NTSTATUS st = 0;
+    if (!pTransform || !tt_probe_write_range(pTransform, sizeof(MAGTRANSFORM_), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    auto it = mag_windows.find(hwnd);
+    *pTransform = (it != mag_windows.end()) ? it->second.xform : mag_identity_xform();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetWindowFilterList(HWND hwnd, DWORD dwFilterMode, int count, HWND *pHWND)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (dwFilterMode > 1 || count < 0 || count > 4096) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS st = 0;
+    if (count > 0 && (!pHWND || !tt_probe_read_range(pHWND, (size_t)count * sizeof(HWND), &st))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    auto &ws = mag_windows[hwnd];
+    ws.filter_mode = dwFilterMode;
+    ws.filter_hwnds.assign(pHWND, pHWND + count);
+    return TRUE;
+}
+
+static WINAPI int tt_MagGetWindowFilterList(HWND hwnd, DWORD *pdwFilterMode, int count, HWND *pHWND)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
+    if (count < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    NTSTATUS st = 0;
+    if (pdwFilterMode && !tt_probe_write_range(pdwFilterMode, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    auto it = mag_windows.find(hwnd);
+    DWORD mode = (it != mag_windows.end()) ? it->second.filter_mode : 0;
+    const auto *list = (it != mag_windows.end()) ? &it->second.filter_hwnds : nullptr;
+    int total = list ? (int)list->size() : 0;
+    if (pdwFilterMode) *pdwFilterMode = mode;
+    if (count == 0 || !pHWND) return total;
+    int n = count < total ? count : total;
+    if (n > 0) {
+        if (!tt_probe_write_range(pHWND, (size_t)n * sizeof(HWND), &st)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return -1;
+        }
+        memcpy(pHWND, list->data(), (size_t)n * sizeof(HWND));
+    }
+    return n;
+}
+
+static WINAPI BOOL tt_MagSetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    NTSTATUS st = 0;
+    MAGCOLOREFFECT_ eff = mag_identity_color();
+    if (pEffect) {
+        if (!tt_probe_read_range(pEffect, sizeof(MAGCOLOREFFECT_), &st)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        eff = *pEffect;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_windows[hwnd].color = eff;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagGetColorEffect(HWND hwnd, MAGCOLOREFFECT_ *pEffect)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    NTSTATUS st = 0;
+    if (!pEffect || !tt_probe_write_range(pEffect, sizeof(MAGCOLOREFFECT_), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    auto it = mag_windows.find(hwnd);
+    *pEffect = (it != mag_windows.end()) ? it->second.color : mag_identity_color();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetImageScalingCallback(HWND hwnd, void *callback)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_windows[hwnd].scaling_cb = callback;
+    return TRUE;
+}
+
+static WINAPI void *tt_MagGetImageScalingCallback(HWND hwnd)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
+    std::lock_guard<std::mutex> g(mag_mu);
+    auto it = mag_windows.find(hwnd);
+    return (it != mag_windows.end()) ? it->second.scaling_cb : nullptr;
+}
+
+static WINAPI BOOL tt_MagSetFullscreenTransform(float magLevel, int xOffset, int yOffset)
+{
+    if (!(magLevel >= 1.0f && magLevel <= 4096.0f)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_fs_level = magLevel;
+    mag_fs_xoff = xOffset;
+    mag_fs_yoff = yOffset;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagGetFullscreenTransform(float *pMagLevel, int *pxOffset, int *pyOffset)
+{
+    NTSTATUS st = 0;
+    if (!pMagLevel || !pxOffset || !pyOffset ||
+        !tt_probe_write_range(pMagLevel, sizeof(float), &st) ||
+        !tt_probe_write_range(pxOffset, sizeof(int), &st) ||
+        !tt_probe_write_range(pyOffset, sizeof(int), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    *pMagLevel = mag_fs_level;
+    *pxOffset = mag_fs_xoff;
+    *pyOffset = mag_fs_yoff;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
+{
+    NTSTATUS st = 0;
+    MAGCOLOREFFECT_ eff = mag_identity_color();
+    if (pEffect) {
+        if (!tt_probe_read_range(pEffect, sizeof(MAGCOLOREFFECT_), &st)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        eff = *pEffect;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_fs_color = eff;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagGetFullscreenColorEffect(MAGCOLOREFFECT_ *pEffect)
+{
+    NTSTATUS st = 0;
+    if (!pEffect || !tt_probe_write_range(pEffect, sizeof(MAGCOLOREFFECT_), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    *pEffect = mag_fs_color;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetInputTransform(BOOL fEnabled, const RECT *pRectSource, const RECT *pRectDest)
+{
+    NTSTATUS st = 0;
+    RECT src = {}, dst = {};
+    if (fEnabled) {
+        if (!pRectSource || !pRectDest ||
+            !tt_probe_read_range(pRectSource, sizeof(RECT), &st) ||
+            !tt_probe_read_range(pRectDest, sizeof(RECT), &st)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        src = *pRectSource;
+        dst = *pRectDest;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_input_enabled = fEnabled ? TRUE : FALSE;
+    mag_input_src = src;
+    mag_input_dst = dst;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagGetInputTransform(BOOL *pfEnabled, RECT *pRectSource, RECT *pRectDest)
+{
+    NTSTATUS st = 0;
+    if (!pfEnabled || !pRectSource || !pRectDest ||
+        !tt_probe_write_range(pfEnabled, sizeof(BOOL), &st) ||
+        !tt_probe_write_range(pRectSource, sizeof(RECT), &st) ||
+        !tt_probe_write_range(pRectDest, sizeof(RECT), &st)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> g(mag_mu);
+    *pfEnabled = mag_input_enabled;
+    *pRectSource = mag_input_src;
+    *pRectDest = mag_input_dst;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagShowSystemCursor(BOOL fShowCursor)
+{
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_show_cursor = fShowCursor ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetFullscreenUseBitmapSmoothing(BOOL useSmoothing)
+{
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_fs_smoothing = useSmoothing ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_MagSetLensUseBitmapSmoothing(HWND hwnd, BOOL useSmoothing)
+{
+    if (!mag_valid_hwnd(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    std::lock_guard<std::mutex> g(mag_mu);
+    mag_windows[hwnd].bitmap_smoothing = useSmoothing != FALSE;
     return TRUE;
 }
 
@@ -373,10 +859,27 @@ static WINAPI BOOL tt_SetupColorMatchingW(void *pcms_p)
 /* ================================================================== Export tables (11 exports) */
 
 TT_EXPORTS("dciman32", dciman32_mod,
+    TT_X(DCIBeginAccess),
     TT_X(DCICloseProvider),
+    TT_X(DCICreateOffscreen),
+    TT_X(DCICreateOverlay),
     TT_X(DCICreatePrimary),
+    TT_X(DCIDestroy),
+    TT_X(DCIDraw),
+    TT_X(DCIEndAccess),
+    TT_X(DCIEnum),
     TT_X(DCIOpenProvider),
-    TT_X(DllEntryPoint))
+    TT_X(DCISetClipList),
+    TT_X(DCISetDestination),
+    TT_X(DCISetSrcDestClip),
+    TT_X(DllEntryPoint),
+    TT_X(GetDCRegionData),
+    TT_X(GetWindowRegionData),
+    TT_X(WinWatchClose),
+    TT_X(WinWatchDidStatusChange),
+    TT_X(WinWatchGetClipList),
+    TT_X(WinWatchNotify),
+    TT_X(WinWatchOpen))
 
 TT_EXPORTS("compstui", compstui_mod,
     TT_X(CommonPropertySheetUIA),
@@ -385,7 +888,26 @@ TT_EXPORTS("compstui", compstui_mod,
     TT_X(SetCPSUIUserData))
 
 TT_EXPORTS("magnification", magnification_mod,
+    TT_X(MagGetColorEffect),
+    TT_X(MagGetFullscreenColorEffect),
+    TT_X(MagGetFullscreenTransform),
+    TT_X(MagGetImageScalingCallback),
+    TT_X(MagGetInputTransform),
+    TT_X(MagGetWindowFilterList),
+    TT_X(MagGetWindowSource),
+    TT_X(MagGetWindowTransform),
     TT_X(MagInitialize),
+    TT_X(MagSetColorEffect),
+    TT_X(MagSetFullscreenColorEffect),
+    TT_X(MagSetFullscreenTransform),
+    TT_X(MagSetFullscreenUseBitmapSmoothing),
+    TT_X(MagSetImageScalingCallback),
+    TT_X(MagSetInputTransform),
+    TT_X(MagSetLensUseBitmapSmoothing),
+    TT_X(MagSetWindowFilterList),
+    TT_X(MagSetWindowSource),
+    TT_X(MagSetWindowTransform),
+    TT_X(MagShowSystemCursor),
     TT_X(MagUninitialize))
 
 TT_EXPORTS("icmui", icmui_mod,

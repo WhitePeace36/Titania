@@ -299,7 +299,7 @@ struct Analysis final : IDWriteTextAnalysisSource {
     std::vector<DWRITE_SCRIPT_ANALYSIS_> script;
     std::vector<UINT8> level;
     std::vector<DWRITE_LINE_BREAKPOINT_> breaks;
-    HRESULT WINAPI QueryInterface(const GUID &, void **out) override { *out = NULL; return E_NOINTERFACE; }
+    HRESULT WINAPI QueryInterface(const GUID &, void **out) override { if (!out) return E_POINTER; *out = NULL; return E_NOINTERFACE; }
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI GetTextAtPosition(UINT32 pos, const WCHAR **t, UINT32 *n) override
@@ -312,7 +312,7 @@ struct Analysis final : IDWriteTextAnalysisSource {
 };
 struct AnalysisSink final : IDWriteTextAnalysisSink {
     Analysis *a;
-    HRESULT WINAPI QueryInterface(const GUID &, void **out) override { *out = NULL; return E_NOINTERFACE; }
+    HRESULT WINAPI QueryInterface(const GUID &, void **out) override { if (!out) return E_POINTER; *out = NULL; return E_NOINTERFACE; }
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI SetScriptAnalysis(UINT32 pos, UINT32 len, const DWRITE_SCRIPT_ANALYSIS_ *sa) override { for (UINT32 i = 0; i < len; i++) a->script[pos + i] = *sa; return S_OK; }

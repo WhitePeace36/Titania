@@ -219,6 +219,212 @@ static WINAPI LONG tt_DwmShowContact(DWORD dwPointerID, DWORD eShowContact)
     return DWM_S_OK;
 }
 
+static WINAPI LONG tt_DwmQueryThumbnailSourceSize(HANDLE hThumbnailId, SIZE *pSize)
+{
+    if (!hThumbnailId || !pSize || !tt_mem_writable(pSize, sizeof(SIZE))) return DWM_E_INVALIDARG;
+    HWND src = nullptr;
+    {
+        tt::ScopedLock l(dwm_lock);
+        auto it = thumbs.find(hThumbnailId);
+        if (it == thumbs.end()) return DWM_E_INVALIDARG;
+        src = it->second.src;
+    }
+    tt_window *ws = tt_window_get(src);
+    if (!ws) return DWM_E_HANDLE;
+    RECT rc = {};
+    typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
+    static void *s_;
+    auto gwr = (gwr_t)tt_cached_builtin(&s_, "user32", "GetWindowRect");
+    if (gwr && gwr(src, &rc)) {
+        pSize->cx = rc.right - rc.left;
+        pSize->cy = rc.bottom - rc.top;
+    } else {
+        pSize->cx = 0;
+        pSize->cy = 0;
+    }
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmModifyPreviousDxFrameDuration(HWND hwnd, INT cRefreshes, BOOL fRelative)
+{
+    (void)cRefreshes; (void)fRelative;
+    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmSetDxFrameDuration(HWND hwnd, INT cRefreshes)
+{
+    (void)cRefreshes;
+    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmTransitionOwnedWindow(HWND hwnd, int target)
+{
+    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    if (target < -1 || target > 1) return DWM_E_INVALIDARG;
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmRenderGesture(int gt, UINT cContacts, const DWORD *pdwPointerID, const POINT *pPoints)
+{
+    (void)gt;
+    if (cContacts > 0) {
+        size_t id_bytes = 0, pt_bytes = 0;
+        if (!pdwPointerID || !pPoints ||
+            __builtin_mul_overflow((size_t)cContacts, sizeof(DWORD), &id_bytes) ||
+            __builtin_mul_overflow((size_t)cContacts, sizeof(POINT), &pt_bytes) ||
+            !tt_mem_readable(pdwPointerID, id_bytes) ||
+            !tt_mem_readable(pPoints, pt_bytes))
+            return DWM_E_INVALIDARG;
+    }
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmTetherContact(DWORD dwPointerID, BOOL fEnable, POINT ptTether)
+{
+    (void)dwPointerID; (void)fEnable; (void)ptTether;
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmTetherTextContact(DWORD dwPointerID, BOOL fEnable, POINT ptTether, int state)
+{
+    (void)dwPointerID; (void)fEnable; (void)ptTether; (void)state;
+    return DWM_S_OK;
+}
+
+namespace {
+struct DWM_COLORIZATION_PARAMS_ {
+    DWORD clrColor;
+    DWORD clrAfterGlow;
+    DWORD nIntensity;
+    DWORD clrAfterGlowBalance;
+    DWORD clrBlurBalance;
+    DWORD clrGlassReflectionIntensity;
+    BOOL  fOpaque;
+};
+static_assert(sizeof(DWM_COLORIZATION_PARAMS_) == 28);
+DWM_COLORIZATION_PARAMS_ g_dwm_color_params = { 0xFF336699u, 0xFF336699u, 50u, 10u, 50u, 50u, TRUE };
+} /* anonymous namespace */
+
+static WINAPI LONG tt_DwmpGetColorizationParameters(DWM_COLORIZATION_PARAMS_ *params)
+{
+    if (!params || !tt_mem_writable(params, sizeof(*params))) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    *params = g_dwm_color_params;
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmpSetColorizationParameters(const DWM_COLORIZATION_PARAMS_ *params, UINT unknown)
+{
+    (void)unknown;
+    if (!params || !tt_mem_readable(params, sizeof(*params))) return DWM_E_INVALIDARG;
+    tt::ScopedLock l(dwm_lock);
+    g_dwm_color_params = *params;
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmpDxgiIsThreadDesktopComposited(BOOL *pfIsComposited)
+{
+    if (!pfIsComposited || !tt_mem_writable(pfIsComposited, sizeof(BOOL))) return DWM_E_INVALIDARG;
+    *pfIsComposited = TRUE;
+    return DWM_S_OK;
+}
+
+static WINAPI LONG tt_DwmpEnableDDASupport(void) { return DWM_S_OK; }
+struct LUID_dwm_ { DWORD LowPart; LONG HighPart; };
+static WINAPI LONG tt_DwmpDxGetWindowSharedSurface(HWND hwnd, LUID_dwm_ adapterLuid, HANDLE hMonitor, DWORD dwFlags, DWORD *pFmt, HANDLE *phSurface, ULONGLONG *pUpdateId)
+{
+    (void)hwnd; (void)adapterLuid; (void)hMonitor; (void)dwFlags; (void)pFmt;
+    if (phSurface && tt_mem_writable(phSurface, sizeof(HANDLE))) *phSurface = nullptr;
+    if (pUpdateId && tt_mem_writable(pUpdateId, sizeof(ULONGLONG))) *pUpdateId = 0;
+    return (LONG)E_NOTIMPL;
+}
+static WINAPI LONG tt_DwmpDxUpdateWindowSharedSurface(HWND hwnd, ULONGLONG updateId, DWORD a3, void *a4, void *a5)
+{ (void)hwnd; (void)updateId; (void)a3; (void)a4; (void)a5; return (LONG)E_NOTIMPL; }
+static WINAPI LONG tt_DwmpDxBindSwapChain(HWND hwnd, void *swapChain, void *a3)
+{ (void)hwnd; (void)swapChain; (void)a3; return (LONG)E_NOTIMPL; }
+static WINAPI LONG tt_DwmpDxUnbindSwapChain(HWND hwnd, void *swapChain)
+{ (void)hwnd; (void)swapChain; return (LONG)E_NOTIMPL; }
+static WINAPI LONG tt_DwmpDxUpdateWindowRedirectionBltSurface(HWND hwnd, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9)
+{ (void)hwnd; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return (LONG)E_NOTIMPL; }
+static WINAPI LONG tt_DwmpRenderFlick(DWORD a1, DWORD a2, DWORD a3)
+{ (void)a1; (void)a2; (void)a3; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpAllocateSecurityDescriptor(DWORD a1, void **ppSD)
+{
+    (void)a1;
+    if (ppSD && tt_mem_writable(ppSD, sizeof(*ppSD))) *ppSD = nullptr;
+    return (LONG)E_NOTIMPL;
+}
+static WINAPI LONG tt_DwmpFreeSecurityDescriptor(void *pSD)
+{ (void)pSD; return DWM_S_OK; }
+
+/* Undocumented -noname ordinal Dwmp* exports (mapped in src/ordinals.inc) */
+static WINAPI LONG tt_DwmpRestartComposition(void) { return DWM_S_OK; }
+static WINAPI LONG tt_DwmpSetColorizationColor(DWORD color, BOOL opaque)
+{
+    tt::ScopedLock l(dwm_lock);
+    g_dwm_color_params.clrColor = color;
+    g_dwm_color_params.fOpaque = opaque;
+    return DWM_S_OK;
+}
+static WINAPI LONG tt_DwmpStartOrStopFlip3D(void) { return (LONG)E_NOTIMPL; }
+static WINAPI LONG tt_DwmpIsCompositionCapable(BOOL *pfCapable)
+{
+    if (!pfCapable || !tt_mem_writable(pfCapable, sizeof(BOOL))) return DWM_E_INVALIDARG;
+    *pfCapable = TRUE;
+    return DWM_S_OK;
+}
+static WINAPI LONG tt_DwmpGetGlobalState(DWORD *pState)
+{
+    if (!pState || !tt_mem_writable(pState, sizeof(DWORD))) return DWM_E_INVALIDARG;
+    *pState = 1;
+    return DWM_S_OK;
+}
+static WINAPI LONG tt_DwmpEnableRedirection(BOOL fEnable) { (void)fEnable; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpOpenGraphicsStream(void *a1, void *a2) { (void)a1; (void)a2; return (LONG)E_NOTIMPL; }
+static WINAPI LONG tt_DwmpCloseGraphicsStream(void *a1) { (void)a1; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpSetGraphicsStreamTransformHint(UINT idx, const MilMatrix3x2D_ *m) { (void)idx; (void)m; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpActivateLivePreview(BOOL a1, HWND a2, HWND a3, DWORD a4) { (void)a1; (void)a2; (void)a3; (void)a4; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpQueryThumbnailType(HANDLE h, DWORD *pType)
+{
+    (void)h;
+    if (!pType || !tt_mem_writable(pType, sizeof(DWORD))) return DWM_E_INVALIDARG;
+    *pType = 0;
+    return DWM_S_OK;
+}
+static WINAPI LONG tt_DwmpStartupViaUserInit(void) { return DWM_S_OK; }
+static WINAPI LONG tt_DwmpGetAssessment(DWORD *pVal)
+{
+    if (pVal && tt_mem_writable(pVal, sizeof(DWORD))) *pVal = 0;
+    return (LONG)E_NOTIMPL;
+}
+static WINAPI LONG tt_DwmpGetAssessmentUsage(DWORD *pVal)
+{
+    if (pVal && tt_mem_writable(pVal, sizeof(DWORD))) *pVal = 0;
+    return (LONG)E_NOTIMPL;
+}
+static WINAPI LONG tt_DwmpSetAssessmentUsage(DWORD val) { (void)val; return DWM_S_OK; }
+static WINAPI LONG tt_DwmpIsSessionDWM(BOOL *pfIsDwm)
+{
+    if (!pfIsDwm || !tt_mem_writable(pfIsDwm, sizeof(BOOL))) return DWM_E_INVALIDARG;
+    *pfIsDwm = TRUE;
+    return DWM_S_OK;
+}
+static WINAPI LONG tt_DwmpRegisterThumbnail(HWND dst, HWND src, HANDLE *out)
+{ return tt_DwmRegisterThumbnail(dst, src, out); }
+static WINAPI LONG tt_DwmpDxgiDisableRedirection(void) { return DWM_S_OK; }
+static WINAPI LONG tt_DwmpDxgiEnableRedirection(void) { return DWM_S_OK; }
+static WINAPI LONG tt_DwmpGetCompositionTimingInfoEx(HWND hwnd, void *info)
+{
+    typedef LONG (WINAPI *fn_t)(HWND, void *);
+    static void *s_;
+    auto fn = (fn_t)tt_cached_builtin(&s_, "dwmapi", "DwmGetCompositionTimingInfo");
+    return fn ? fn(hwnd, info) : (LONG)E_NOTIMPL;
+}
+static WINAPI LONG tt_DwmpDxSetContentHostingInformation(HWND hwnd, void *info)
+{ (void)hwnd; (void)info; return (LONG)E_NOTIMPL; }
+
 TT_EXPORTS("dwmapi", dwmapi_ext,
     TT_X(DwmAttachMilContent),
     TT_X(DwmDetachMilContent),
@@ -227,9 +433,49 @@ TT_EXPORTS("dwmapi", dwmapi_ext,
     TT_X(DwmGetGraphicsStreamTransformHint),
     TT_X(DwmGetTransportAttributes),
     TT_X(DwmInvalidateIconicBitmaps),
+    TT_X(DwmModifyPreviousDxFrameDuration),
+    TT_X(DwmQueryThumbnailSourceSize),
     TT_X(DwmRegisterThumbnail),
+    TT_X(DwmRenderGesture),
+    TT_X(DwmSetDxFrameDuration),
     TT_X(DwmSetIconicLivePreviewBitmap),
     TT_X(DwmSetIconicThumbnail),
     TT_X(DwmShowContact),
+    TT_X(DwmTetherContact),
+    TT_X(DwmTetherTextContact),
+    TT_X(DwmTransitionOwnedWindow),
     TT_X(DwmUnregisterThumbnail),
-    TT_X(DwmUpdateThumbnailProperties))
+    TT_X(DwmUpdateThumbnailProperties),
+    TT_X(DwmpActivateLivePreview),
+    TT_X(DwmpAllocateSecurityDescriptor),
+    TT_X(DwmpCloseGraphicsStream),
+    TT_X(DwmpDxBindSwapChain),
+    TT_X(DwmpDxGetWindowSharedSurface),
+    TT_X(DwmpDxSetContentHostingInformation),
+    TT_X(DwmpDxUnbindSwapChain),
+    TT_X(DwmpDxUpdateWindowRedirectionBltSurface),
+    TT_X(DwmpDxUpdateWindowSharedSurface),
+    TT_X(DwmpDxgiDisableRedirection),
+    TT_X(DwmpDxgiEnableRedirection),
+    TT_X(DwmpDxgiIsThreadDesktopComposited),
+    TT_X(DwmpEnableDDASupport),
+    TT_X(DwmpEnableRedirection),
+    TT_X(DwmpFreeSecurityDescriptor),
+    TT_X(DwmpGetAssessment),
+    TT_X(DwmpGetAssessmentUsage),
+    TT_X(DwmpGetColorizationParameters),
+    TT_X(DwmpGetCompositionTimingInfoEx),
+    TT_X(DwmpGetGlobalState),
+    TT_X(DwmpIsCompositionCapable),
+    TT_X(DwmpIsSessionDWM),
+    TT_X(DwmpOpenGraphicsStream),
+    TT_X(DwmpQueryThumbnailType),
+    TT_X(DwmpRegisterThumbnail),
+    TT_X(DwmpRenderFlick),
+    TT_X(DwmpRestartComposition),
+    TT_X(DwmpSetAssessmentUsage),
+    TT_X(DwmpSetColorizationColor),
+    TT_X(DwmpSetColorizationParameters),
+    TT_X(DwmpSetGraphicsStreamTransformHint),
+    TT_X(DwmpStartOrStopFlip3D),
+    TT_X(DwmpStartupViaUserInit))

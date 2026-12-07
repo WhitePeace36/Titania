@@ -1774,4 +1774,100 @@ static WINAPI HRESULT tt_DCompositionCreateSurfaceHandle(DWORD desiredAccess, vo
     *surfaceHandle = h;
     return S_OK;
 }
-TT_EXPORTS("dcomp", dcomp, TT_X(DCompositionCreateDevice), TT_X(DCompositionCreateDevice2), TT_X(DCompositionCreateDevice3), TT_X(DCompositionCreateSurfaceHandle), TT_X(TitaniaDcompTest))
+
+static WINAPI HRESULT tt_DCompositionAttachMouseDragToHwnd(void *visual, HWND hwnd, BOOL enable)
+{
+    (void)enable;
+    if (!visual || !tt_mem_readable(visual, sizeof(void *))) return E_INVALIDARG;
+    tt_window *w = tt_window_get(hwnd);
+    if (!w || w->destroyed) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DCompositionAttachMouseWheelToHwnd(void *visual, HWND hwnd, BOOL enable)
+{
+    (void)enable;
+    if (!visual || !tt_mem_readable(visual, sizeof(void *))) return E_INVALIDARG;
+    tt_window *w = tt_window_get(hwnd);
+    if (!w || w->destroyed) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_dcomp_DwmEnableMMCSS(BOOL fEnable)
+{
+    typedef LONG (WINAPI *fn_t)(BOOL);
+    static void *s_;
+    auto fn = (fn_t)tt_cached_builtin(&s_, "dwmapi", "DwmEnableMMCSS");
+    return fn ? (HRESULT)fn(fEnable) : S_OK;
+}
+
+static WINAPI HRESULT tt_dcomp_DwmFlush(void)
+{
+    typedef LONG (WINAPI *fn_t)(void);
+    static void *s_;
+    auto fn = (fn_t)tt_cached_builtin(&s_, "dwmapi", "DwmFlush");
+    return fn ? (HRESULT)fn() : S_OK;
+}
+
+static WINAPI HRESULT tt_dcomp_DwmpEnableDDASupport(void) { return S_OK; }
+static WINAPI HRESULT tt_dcomp_DllCanUnloadNow(void) { return S_FALSE; }
+
+static WINAPI HRESULT tt_dcomp_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    (void)rclsid; (void)riid;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+
+static WINAPI HRESULT tt_dcomp_DllGetActivationFactory(void *activatableClassId, void **factory)
+{
+    (void)activatableClassId;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+
+static WINAPI HRESULT tt_CreateEffectDescription(void *a1, void **ppOut)
+{
+    (void)a1;
+    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CompileEffectDescription(void *a1, void **ppOut)
+{
+    (void)a1;
+    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_SerializeEffectDescription(void *a1, void **ppOut)
+{
+    (void)a1;
+    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_DeserializeEffectDescription(void *a1, void **ppOut)
+{
+    (void)a1;
+    if (ppOut && tt_mem_writable(ppOut, sizeof(*ppOut))) *ppOut = nullptr;
+    return E_NOTIMPL;
+}
+
+TT_EXPORTS("dcomp", dcomp,
+    TT_X(CompileEffectDescription),
+    TT_X(CreateEffectDescription),
+    TT_X(DCompositionAttachMouseDragToHwnd),
+    TT_X(DCompositionAttachMouseWheelToHwnd),
+    TT_X(DCompositionCreateDevice),
+    TT_X(DCompositionCreateDevice2),
+    TT_X(DCompositionCreateDevice3),
+    TT_X(DCompositionCreateSurfaceHandle),
+    TT_X(DeserializeEffectDescription),
+    { "DllCanUnloadNow", (void *)tt_dcomp_DllCanUnloadNow },
+    { "DllGetActivationFactory", (void *)tt_dcomp_DllGetActivationFactory },
+    { "DllGetClassObject", (void *)tt_dcomp_DllGetClassObject },
+    { "DwmEnableMMCSS", (void *)tt_dcomp_DwmEnableMMCSS },
+    { "DwmFlush", (void *)tt_dcomp_DwmFlush },
+    { "DwmpEnableDDASupport", (void *)tt_dcomp_DwmpEnableDDASupport },
+    TT_X(SerializeEffectDescription),
+    TT_X(TitaniaDcompTest))

@@ -3620,6 +3620,7 @@ UrlMonikerUriContainer::~UrlMonikerUriContainer()
 HRESULT WINAPI UrlMonikerUriContainer::QueryInterface(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
     if (iid == IID_IUriContainer_) { AddRef(); *out = static_cast<IUriContainer_ *>(this); return S_OK; }
     return owner_ ? owner_->QueryInterface(iid, out) : E_NOINTERFACE;
 }

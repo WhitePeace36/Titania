@@ -1170,7 +1170,7 @@ TT_GUID(IID_IMalloc_, 0x00000002, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IUnknown_s, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 struct TaskMalloc final : IMalloc_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { if (iid == IID_IUnknown_s || iid == IID_IMalloc_) { *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
+    { if (!out) return (HRESULT)0x80004003; if (iid == IID_IUnknown_s || iid == IID_IMalloc_) { *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object */
     ULONG WINAPI Release() override { return 1; }
     void *WINAPI Alloc(SIZE_T n) override { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T); return fn ? fn(n) : nullptr; }
@@ -1331,7 +1331,7 @@ struct AgileRef final : IAgileReference_ {
     LONG refs = 1; tt::IUnknown *obj;
     explicit AgileRef(tt::IUnknown *o) : obj(o) { obj->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { if (iid == IID_IUnknown_s || iid == IID_IAgileReference_) { AddRef(); *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
+    { if (!out) return (HRESULT)0x80004003; if (iid == IID_IUnknown_s || iid == IID_IAgileReference_) { AddRef(); *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { obj->Release(); delete this; } return (ULONG)r; }
     HRESULT WINAPI Resolve(const GUID &iid, void **out) override { return obj->QueryInterface(iid, out); }

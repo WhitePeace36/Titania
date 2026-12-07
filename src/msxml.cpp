@@ -1165,6 +1165,7 @@ struct NodeList final : IXMLDOMSelection {
     ~NodeList() { for (auto *i : items) i->Release(); if (owner) owner->Release(); if (doc) doc->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out) return E_POINTER;
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NodeList) || same(iid, IID_Selection)) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
@@ -1220,6 +1221,7 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     Document *cur_doc() const { return owner->doc; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out) return E_POINTER;
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
@@ -1301,6 +1303,7 @@ struct ParseError final : IXMLDOMParseError {
     ParseError(LONG c, LONG l, LONG p, const std::string &r, const std::string &s, const std::string &u) : code(c), line(l), pos(p), reason(r), src(s), url(u) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out) return E_POINTER;
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_ParseError)) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
@@ -1322,6 +1325,7 @@ struct Implementation final : IXMLDOMImplementation {
     LONG refs = 1;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out) return E_POINTER;
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_Implementation)) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
