@@ -220,8 +220,13 @@ const int iostream_vbtable_ostream[2] = { 0, align_up(sizeof(iostream), alignof(
 /* Global standard streams & static initial filebufs */
 struct cin_holder { istream is; ios vbase; };
 struct cout_holder { ostream os; ios vbase; };
+struct iostream_holder { iostream io; ios vbase; };
 static_assert(offsetof(cin_holder, vbase) == align_up(sizeof(istream), alignof(ios)), "cin layout");
 static_assert(offsetof(cout_holder, vbase) == align_up(sizeof(ostream), alignof(ios)), "cout layout");
+static_assert(offsetof(iostream_holder, vbase) == align_up(sizeof(iostream), alignof(ios)), "iostream layout");
+static_assert(sizeof(cin_holder) == (size_t)align_up(sizeof(istream), alignof(ios)) + sizeof(ios), "cin stride");
+static_assert(sizeof(cout_holder) == (size_t)align_up(sizeof(ostream), alignof(ios)) + sizeof(ios), "cout stride");
+static_assert(sizeof(iostream_holder) == (size_t)align_up(sizeof(iostream), alignof(ios)) + sizeof(ios), "iostream stride");
 
 cin_holder g_cin = {};
 cout_holder g_cout = {}, g_cerr = {}, g_clog = {};
@@ -615,7 +620,7 @@ static IRT_MEMBER streambuf *streambuf_vector_dtor(streambuf *self, unsigned fla
         INT_PTR *ptr = (INT_PTR *)self - 1;
         for (INT_PTR i = *ptr; i-- > 0;) streambuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (streambuf *)ptr;
     }
     streambuf_dtor(self);
     if (flags & 1) irt_free(self);
@@ -649,7 +654,12 @@ static IRT_MEMBER int streambuf_allocate(streambuf *self)
 }
 
 static IRT_MEMBER char *streambuf_base(const streambuf *self) { return self ? self->base : nullptr; }
-static IRT_MEMBER int streambuf_blen(const streambuf *self) { return self ? (int)(self->ebuf - self->base) : 0; }
+static IRT_MEMBER int streambuf_blen(const streambuf *self)
+{
+    if (!self || (uintptr_t)self->ebuf <= (uintptr_t)self->base) return 0;
+    uintptr_t d = (uintptr_t)self->ebuf - (uintptr_t)self->base;
+    return d > (uintptr_t)INT_MAX ? INT_MAX : (int)d;
+}
 static IRT_MEMBER char *streambuf_eback(const streambuf *self) { return self ? self->eback : nullptr; }
 static IRT_MEMBER char *streambuf_ebuf(const streambuf *self) { return self ? self->ebuf : nullptr; }
 static IRT_MEMBER char *streambuf_egptr(const streambuf *self) { return self ? self->egptr : nullptr; }
@@ -685,16 +695,16 @@ static IRT_MEMBER void streambuf_pbump(streambuf *self, int count)
 
 static IRT_MEMBER int streambuf_in_avail(const streambuf *self)
 {
-    if (!self) return 0;
-    ptrdiff_t d = self->egptr - self->gptr;
-    return d > 0 ? (int)d : 0;
+    if (!self || (uintptr_t)self->egptr <= (uintptr_t)self->gptr) return 0;
+    uintptr_t d = (uintptr_t)self->egptr - (uintptr_t)self->gptr;
+    return d > (uintptr_t)INT_MAX ? INT_MAX : (int)d;
 }
 
 static IRT_MEMBER int streambuf_out_waiting(const streambuf *self)
 {
-    if (!self) return 0;
-    ptrdiff_t d = self->pptr - self->pbase;
-    return d > 0 ? (int)d : 0;
+    if (!self || (uintptr_t)self->pptr <= (uintptr_t)self->pbase) return 0;
+    uintptr_t d = (uintptr_t)self->pptr - (uintptr_t)self->pbase;
+    return d > (uintptr_t)INT_MAX ? INT_MAX : (int)d;
 }
 
 static IRT_MEMBER int streambuf_overflow(streambuf *self, int c)
@@ -720,11 +730,11 @@ static IRT_MEMBER streampos streambuf_seekpos(streambuf *self, streampos pos, in
 static IRT_MEMBER int streambuf_pbackfail(streambuf *self, int c)
 {
     if (!self) return IRT_EOF;
-    if (self->gptr > self->eback) return (unsigned char)(*--self->gptr = (char)c);
+    if ((uintptr_t)self->gptr > (uintptr_t)self->eback) return (unsigned char)(*--self->gptr = (char)c);
     if (call_sb_seekoff(self, -1, SEEKDIR_cur, OPENMODE_in) == IRT_EOF) return IRT_EOF;
-    if (!self->unbuffered && self->egptr && self->gptr < self->egptr) {
-        ptrdiff_t rem = self->egptr - self->gptr - 1;
-        if (rem > 0) memmove(self->gptr + 1, self->gptr, (size_t)rem);
+    if (!self->unbuffered && self->egptr && (uintptr_t)self->gptr < (uintptr_t)self->egptr) {
+        uintptr_t avail = (uintptr_t)self->egptr - (uintptr_t)self->gptr;
+        if (avail > 1 && avail <= (uintptr_t)INT_MAX) memmove(self->gptr + 1, self->gptr, (size_t)(avail - 1));
         *self->gptr = (char)c;
     }
     return c;
@@ -776,7 +786,8 @@ static IRT_MEMBER void streambuf_setp(streambuf *self, char *pb, char *ep)
 static IRT_MEMBER int streambuf_sync(streambuf *self)
 {
     if (!self) return IRT_EOF;
-    return (self->gptr >= self->egptr && self->pbase >= self->pptr) ? 0 : IRT_EOF;
+    return ((uintptr_t)self->gptr >= (uintptr_t)self->egptr &&
+            (uintptr_t)self->pbase >= (uintptr_t)self->pptr) ? 0 : IRT_EOF;
 }
 
 static IRT_MEMBER void streambuf_unbuffered_set(streambuf *self, int buf)
@@ -814,14 +825,15 @@ static IRT_MEMBER int streambuf_xsgetn(streambuf *self, char *buffer, int count)
         }
     } else {
         while (copied < count) {
-            if (self->gptr >= self->egptr && call_sb_underflow(self) == IRT_EOF)
+            if ((uintptr_t)self->gptr >= (uintptr_t)self->egptr && call_sb_underflow(self) == IRT_EOF)
                 break;
-            int chunk = (int)(self->egptr - self->gptr);
-            if (chunk <= 0) break;
-            if (chunk > count - copied) chunk = count - copied;
-            memcpy(buffer + copied, self->gptr, (size_t)chunk);
+            if ((uintptr_t)self->egptr <= (uintptr_t)self->gptr) break;
+            uintptr_t avail = (uintptr_t)self->egptr - (uintptr_t)self->gptr;
+            size_t want = (size_t)(count - copied);
+            size_t chunk = avail < want ? (size_t)avail : want;
+            memcpy(buffer + copied, self->gptr, chunk);
             self->gptr += chunk;
-            copied += chunk;
+            copied += (int)chunk;
         }
     }
     return copied;
@@ -832,16 +844,17 @@ static IRT_MEMBER int streambuf_xsputn(streambuf *self, const char *data, int le
     if (!self || !data || length <= 0) return 0;
     int copied = 0;
     while (copied < length) {
-        if (self->unbuffered || self->pptr >= self->epptr) {
+        if (self->unbuffered || (uintptr_t)self->pptr >= (uintptr_t)self->epptr) {
             if (call_sb_overflow(self, (unsigned char)data[copied]) == IRT_EOF)
                 break;
             copied++;
         } else {
-            int chunk = (int)(self->epptr - self->pptr);
-            if (chunk > length - copied) chunk = length - copied;
-            memcpy(self->pptr, data + copied, (size_t)chunk);
+            uintptr_t avail = (uintptr_t)self->epptr - (uintptr_t)self->pptr;
+            size_t want = (size_t)(length - copied);
+            size_t chunk = avail < want ? (size_t)avail : want;
+            memcpy(self->pptr, data + copied, chunk);
             self->pptr += chunk;
-            copied += chunk;
+            copied += (int)chunk;
         }
     }
     return copied;
@@ -855,14 +868,14 @@ static IRT_MEMBER int streambuf_sgetc(streambuf *self)
             self->stored_char = call_sb_underflow(self);
         return self->stored_char;
     }
-    if (self->gptr < self->egptr) return (unsigned char)*self->gptr;
+    if ((uintptr_t)self->gptr < (uintptr_t)self->egptr) return (unsigned char)*self->gptr;
     return call_sb_underflow(self);
 }
 
 static IRT_MEMBER int streambuf_sputc(streambuf *self, int ch)
 {
     if (!self) return IRT_EOF;
-    return (self->pptr < self->epptr) ? (unsigned char)(*self->pptr++ = (char)ch) : call_sb_overflow(self, ch);
+    return ((uintptr_t)self->pptr < (uintptr_t)self->epptr) ? (unsigned char)(*self->pptr++ = (char)ch) : call_sb_overflow(self, ch);
 }
 
 static IRT_MEMBER int streambuf_sgetn(streambuf *self, char *buffer, int count)
@@ -884,11 +897,11 @@ static IRT_MEMBER int streambuf_snextc(streambuf *self)
         self->stored_char = call_sb_underflow(self);
         return self->stored_char;
     }
-    if (self->gptr >= self->egptr) {
+    if ((uintptr_t)self->gptr >= (uintptr_t)self->egptr) {
         if (call_sb_underflow(self) == IRT_EOF) return IRT_EOF;
     }
     self->gptr++;
-    return (self->gptr < self->egptr) ? (unsigned char)*self->gptr : call_sb_underflow(self);
+    return ((uintptr_t)self->gptr < (uintptr_t)self->egptr) ? (unsigned char)*self->gptr : call_sb_underflow(self);
 }
 
 static IRT_MEMBER int streambuf_sbumpc(streambuf *self)
@@ -900,11 +913,11 @@ static IRT_MEMBER int streambuf_sbumpc(streambuf *self)
         self->stored_char = IRT_EOF;
         if (ret == IRT_EOF) ret = call_sb_underflow(self);
     } else {
-        if (self->gptr < self->egptr) {
+        if ((uintptr_t)self->gptr < (uintptr_t)self->egptr) {
             ret = (unsigned char)*self->gptr++;
         } else {
             ret = call_sb_underflow(self);
-            if (ret != IRT_EOF && self->gptr < self->egptr) self->gptr++;
+            if (ret != IRT_EOF && (uintptr_t)self->gptr < (uintptr_t)self->egptr) self->gptr++;
         }
     }
     return ret;
@@ -917,14 +930,16 @@ static IRT_MEMBER void streambuf_stossc(streambuf *self)
         if (self->stored_char == IRT_EOF) call_sb_underflow(self);
         else self->stored_char = IRT_EOF;
     } else {
-        if (self->gptr >= self->egptr) call_sb_underflow(self);
-        if (self->gptr < self->egptr) self->gptr++;
+        if ((uintptr_t)self->gptr >= (uintptr_t)self->egptr) call_sb_underflow(self);
+        if ((uintptr_t)self->gptr < (uintptr_t)self->egptr) self->gptr++;
     }
 }
 
 static IRT_MEMBER int streambuf_sputbackc(streambuf *self, char ch)
 {
     if (!self) return IRT_EOF;
+    if (!self->unbuffered && (uintptr_t)self->gptr > (uintptr_t)self->eback)
+        return (unsigned char)(*--self->gptr = ch);
     return call_sb_pbackfail(self, (unsigned char)ch);
 }
 
@@ -1005,7 +1020,7 @@ static IRT_MEMBER filebuf *filebuf_vector_dtor(filebuf *self, unsigned flags)
         INT_PTR *ptr = (INT_PTR *)self - 1;
         for (INT_PTR i = *ptr; i-- > 0;) filebuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (filebuf *)ptr;
     }
     filebuf_dtor(self);
     if (flags & 1) irt_free(self);
@@ -1035,17 +1050,13 @@ static IRT_MEMBER filebuf *filebuf_attach(filebuf *self, filedesc fd)
 static IRT_MEMBER filebuf *filebuf_close(filebuf *self)
 {
     if (!self || self->fd == -1) return nullptr;
-    filebuf *ret;
     streambuf_lock(&self->base);
-    if (call_sb_sync(&self->base) == IRT_EOF || crt_close(self->fd) < 0) {
-        ret = nullptr;
-    } else {
-        self->fd = -1;
-        self->close = 0;
-        ret = self;
-    }
+    int sync_rc = call_sb_sync(&self->base);
+    int close_rc = crt_close(self->fd);
+    self->fd = -1;
+    self->close = 0;
     streambuf_unlock(&self->base);
-    return ret;
+    return (sync_rc == IRT_EOF || close_rc < 0) ? nullptr : self;
 }
 
 static IRT_MEMBER filedesc filebuf_fd(const filebuf *self) { return self ? self->fd : -1; }
@@ -1063,7 +1074,7 @@ static IRT_MEMBER filebuf *filebuf_open(filebuf *self, const char *name, int mod
     if (mode & OPENMODE_app) op_flags |= CRT_O_APPEND;
     if ((mode & OPENMODE_trunc) || ((mode & OPENMODE_out) && !(mode & (OPENMODE_in | OPENMODE_app | OPENMODE_ate))))
         op_flags |= CRT_O_TRUNC;
-    if (!(mode & OPENMODE_nocreate)) op_flags |= CRT_O_CREAT;
+    if ((mode & OPENMODE_out) && !(mode & OPENMODE_nocreate)) op_flags |= CRT_O_CREAT;
     if (mode & OPENMODE_noreplace) op_flags |= CRT_O_EXCL;
     op_flags |= (mode & OPENMODE_binary) ? CRT_O_BINARY : CRT_O_TEXT;
 
@@ -1117,16 +1128,14 @@ static IRT_MEMBER streambuf *filebuf_setbuf(filebuf *self, char *buffer, int len
     if (filebuf_is_open(self) && self->base.base != nullptr) return nullptr;
     streambuf_lock(&self->base);
     if (buffer == nullptr || length <= 0) {
+        streambuf_setb(&self->base, nullptr, nullptr, 0);
         self->base.unbuffered = 1;
     } else {
-        if (self->base.allocated) {
-            irt_free(self->base.base);
-            self->base.allocated = 0;
-        }
-        self->base.base = buffer;
-        self->base.ebuf = buffer + length;
+        streambuf_setb(&self->base, buffer, buffer + length, 0);
         self->base.unbuffered = 0;
     }
+    streambuf_setg(&self->base, nullptr, nullptr, nullptr);
+    streambuf_setp(&self->base, nullptr, nullptr);
     streambuf_unlock(&self->base);
     return &self->base;
 }
@@ -1220,7 +1229,7 @@ static IRT_MEMBER strstreambuf *strstreambuf_dynamic_ctor(strstreambuf *self, in
 static IRT_MEMBER strstreambuf *strstreambuf_funcs_ctor(strstreambuf *self, alloc_fn falloc, free_fn ffree)
 {
     if (!self) return nullptr;
-    strstreambuf_dynamic_ctor(self, 1);
+    strstreambuf_dynamic_ctor(self, 0);
     self->f_alloc = falloc;
     self->f_free = ffree;
     return self;
@@ -1264,7 +1273,7 @@ static IRT_MEMBER strstreambuf *strstreambuf_ubuffer_ctor(strstreambuf *self, un
 
 static IRT_MEMBER strstreambuf *strstreambuf_ctor(strstreambuf *self)
 {
-    return strstreambuf_dynamic_ctor(self, 1);
+    return strstreambuf_dynamic_ctor(self, 0);
 }
 
 static IRT_MEMBER void strstreambuf_dtor(strstreambuf *self)
@@ -1292,7 +1301,7 @@ static IRT_MEMBER strstreambuf *strstreambuf_vector_dtor(strstreambuf *self, uns
         INT_PTR *ptr = (INT_PTR *)self - 1;
         for (INT_PTR i = *ptr; i-- > 0;) strstreambuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (strstreambuf *)ptr;
     }
     strstreambuf_dtor(self);
     if (flags & 1) irt_free(self);
@@ -1313,24 +1322,38 @@ static IRT_MEMBER int strstreambuf_doallocate(strstreambuf *self)
 {
     if (!self) return IRT_EOF;
     char *prev_buffer = self->base.base;
-    ptrdiff_t prev_size = prev_buffer ? (self->base.ebuf - prev_buffer) : 0;
-    int inc = self->increase > 0 ? self->increase : 1;
-    if (prev_size < 0 || (int64_t)prev_size + inc > INT_MAX) return IRT_EOF;
-    LONG new_size = (LONG)prev_size + inc;
+    size_t prev_size = (prev_buffer && (uintptr_t)self->base.ebuf >= (uintptr_t)prev_buffer)
+                       ? (size_t)((uintptr_t)self->base.ebuf - (uintptr_t)prev_buffer) : 0;
+    size_t inc;
+    if (self->increase > 0) {
+        inc = (size_t)self->increase;
+    } else {
+        inc = prev_size >= 64 ? prev_size : 64;
+        if (prev_size < (size_t)INT_MAX && inc > (size_t)INT_MAX - prev_size)
+            inc = (size_t)INT_MAX - prev_size;
+    }
+    if (prev_size > (size_t)INT_MAX || inc == 0 || inc > (size_t)INT_MAX - prev_size)
+        return IRT_EOF;
+    LONG new_size = (LONG)(prev_size + inc);
     char *new_buffer = self->f_alloc ? (char *)self->f_alloc(new_size) : (char *)irt_alloc((size_t)new_size);
     if (!new_buffer) return IRT_EOF;
     if (prev_buffer && self->base.ebuf) {
-        if (prev_size > 0) memcpy(new_buffer, prev_buffer, (size_t)prev_size);
-        ptrdiff_t delta = new_buffer - prev_buffer;
+        size_t eback_off = self->base.egptr ? (size_t)((uintptr_t)self->base.eback - (uintptr_t)prev_buffer) : 0;
+        size_t gptr_off  = self->base.egptr ? (size_t)((uintptr_t)self->base.gptr  - (uintptr_t)prev_buffer) : 0;
+        size_t egptr_off = self->base.egptr ? (size_t)((uintptr_t)self->base.egptr - (uintptr_t)prev_buffer) : 0;
+        size_t pbase_off = self->base.epptr ? (size_t)((uintptr_t)self->base.pbase - (uintptr_t)prev_buffer) : 0;
+        size_t pptr_off  = self->base.epptr ? (size_t)((uintptr_t)self->base.pptr  - (uintptr_t)prev_buffer) : 0;
+        size_t epptr_off = self->base.epptr ? (size_t)((uintptr_t)self->base.epptr - (uintptr_t)prev_buffer) : 0;
+        if (prev_size > 0) memcpy(new_buffer, prev_buffer, prev_size);
         if (self->base.egptr) {
-            self->base.eback += delta;
-            self->base.gptr  += delta;
-            self->base.egptr += delta;
+            self->base.eback = new_buffer + eback_off;
+            self->base.gptr  = new_buffer + gptr_off;
+            self->base.egptr = new_buffer + egptr_off;
         }
         if (self->base.epptr) {
-            self->base.pbase += delta;
-            self->base.pptr  += delta;
-            self->base.epptr += delta;
+            self->base.pbase = new_buffer + pbase_off;
+            self->base.pptr  = new_buffer + pptr_off;
+            self->base.epptr = new_buffer + epptr_off;
         }
         if (self->f_free) self->f_free(prev_buffer);
         else irt_free(prev_buffer);
@@ -1347,7 +1370,7 @@ static IRT_MEMBER void strstreambuf_freeze(strstreambuf *self, int frozen)
 static IRT_MEMBER int strstreambuf_overflow(strstreambuf *self, int c)
 {
     if (!self) return IRT_EOF;
-    if (self->base.pptr >= self->base.epptr) {
+    if ((uintptr_t)self->base.pptr >= (uintptr_t)self->base.epptr) {
         if (!self->dynamic || call_sb_doallocate(&self->base) == IRT_EOF)
             return IRT_EOF;
         if (!self->base.epptr)
@@ -1369,32 +1392,59 @@ static IRT_MEMBER streampos strstreambuf_seekoff(strstreambuf *self, streamoff o
     if (mode & OPENMODE_in) {
         call_sb_underflow(&self->base);
         char *gbase[3] = { self->base.eback, self->base.gptr, self->base.egptr };
-        if (!gbase[dir]) return IRT_EOF;
-        ptrdiff_t new_off = (gbase[dir] - self->base.eback) + offset;
-        if (new_off < 0 || new_off > (self->base.egptr - self->base.eback))
-            return IRT_EOF;
-        self->base.gptr = self->base.eback + new_off;
-        result = (streampos)new_off;
+        if (!gbase[dir] || !self->base.eback) return IRT_EOF;
+        uint64_t cap = (uintptr_t)self->base.egptr >= (uintptr_t)self->base.eback
+                       ? (uint64_t)((uintptr_t)self->base.egptr - (uintptr_t)self->base.eback) : 0;
+        uint64_t rel = (uintptr_t)gbase[dir] >= (uintptr_t)self->base.eback
+                       ? (uint64_t)((uintptr_t)gbase[dir] - (uintptr_t)self->base.eback) : 0;
+        if (offset < 0) {
+            uint64_t neg = (uint64_t)(-(int64_t)offset);
+            if (neg > rel) return IRT_EOF;
+            rel -= neg;
+        } else {
+            uint64_t pos = (uint64_t)offset;
+            if (pos > cap - rel) return IRT_EOF;
+            rel += pos;
+        }
+        if (rel > (uint64_t)INT32_MAX) return IRT_EOF;
+        self->base.gptr = self->base.eback + (size_t)rel;
+        result = (streampos)rel;
     }
     if (mode & OPENMODE_out) {
         if (!self->base.epptr && call_sb_overflow(&self->base, IRT_EOF) == IRT_EOF)
             return IRT_EOF;
         char *pbase[3] = { self->base.pbase, self->base.pptr, self->base.epptr };
-        if (!pbase[dir]) return IRT_EOF;
-        ptrdiff_t new_off = (pbase[dir] - self->base.pbase) + offset;
-        if (new_off < 0) return IRT_EOF;
-        if (self->base.pbase + new_off > self->base.epptr) {
+        if (!pbase[dir] || !self->base.pbase) return IRT_EOF;
+        uint64_t cap = (uintptr_t)self->base.epptr >= (uintptr_t)self->base.pbase
+                       ? (uint64_t)((uintptr_t)self->base.epptr - (uintptr_t)self->base.pbase) : 0;
+        uint64_t rel = (uintptr_t)pbase[dir] >= (uintptr_t)self->base.pbase
+                       ? (uint64_t)((uintptr_t)pbase[dir] - (uintptr_t)self->base.pbase) : 0;
+        if (offset < 0) {
+            uint64_t neg = (uint64_t)(-(int64_t)offset);
+            if (neg > rel) return IRT_EOF;
+            rel -= neg;
+        } else {
+            uint64_t pos = (uint64_t)offset;
+            if (rel > (uint64_t)INT32_MAX || pos > (uint64_t)INT32_MAX - rel) return IRT_EOF;
+            rel += pos;
+        }
+        if (rel > (uint64_t)INT32_MAX) return IRT_EOF;
+        if (rel > cap) {
             if (!self->dynamic) return IRT_EOF;
-            ptrdiff_t need = (self->base.pbase + new_off) - self->base.epptr;
+            uint64_t need = rel - cap;
+            if (need > (uint64_t)INT_MAX) return IRT_EOF;
             int saved_inc = self->increase;
-            if (need > self->increase) self->increase = (int)need;
+            if ((int64_t)need > (int64_t)self->increase) self->increase = (int)need;
             int rc = call_sb_doallocate(&self->base);
             self->increase = saved_inc;
             if (rc == IRT_EOF) return IRT_EOF;
             self->base.epptr = self->base.ebuf;
+            cap = (uintptr_t)self->base.epptr >= (uintptr_t)self->base.pbase
+                  ? (uint64_t)((uintptr_t)self->base.epptr - (uintptr_t)self->base.pbase) : 0;
+            if (rel > cap) return IRT_EOF;
         }
-        self->base.pptr = self->base.pbase + new_off;
-        result = (streampos)new_off;
+        self->base.pptr = self->base.pbase + (size_t)rel;
+        result = (streampos)rel;
     }
     return result;
 }
@@ -1422,15 +1472,15 @@ static IRT_MEMBER int strstreambuf_sync(strstreambuf *self)
 static IRT_MEMBER int strstreambuf_underflow(strstreambuf *self)
 {
     if (!self) return IRT_EOF;
-    if (self->base.gptr < self->base.egptr)
+    if ((uintptr_t)self->base.gptr < (uintptr_t)self->base.egptr)
         return (unsigned char)*self->base.gptr;
-    if (self->base.egptr < self->base.pptr) {
-        ptrdiff_t goff = self->base.eback ? (self->base.gptr - self->base.eback) : 0;
+    if ((uintptr_t)self->base.egptr < (uintptr_t)self->base.pptr) {
+        size_t goff = self->base.eback ? (size_t)((uintptr_t)self->base.gptr - (uintptr_t)self->base.eback) : 0;
         self->base.eback = self->base.base;
         self->base.gptr = self->base.base + goff;
         self->base.egptr = self->base.pptr;
     }
-    return (self->base.gptr < self->base.egptr) ? (unsigned char)*self->base.gptr : IRT_EOF;
+    return ((uintptr_t)self->base.gptr < (uintptr_t)self->base.egptr) ? (unsigned char)*self->base.gptr : IRT_EOF;
 }
 
 /* ================================================================== stdiobuf */
@@ -1475,7 +1525,7 @@ static IRT_MEMBER stdiobuf *stdiobuf_vector_dtor(stdiobuf *self, unsigned flags)
         INT_PTR *ptr = (INT_PTR *)self - 1;
         for (INT_PTR i = *ptr; i-- > 0;) stdiobuf_dtor(self + i);
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (stdiobuf *)ptr;
     }
     stdiobuf_dtor(self);
     if (flags & 1) irt_free(self);
@@ -1499,6 +1549,8 @@ static IRT_MEMBER int stdiobuf_overflow(stdiobuf *self, int c)
         return (c == IRT_EOF) ? 1 : crt_fputc(c, self->file);
     if (streambuf_allocate(&self->base) == IRT_EOF) return IRT_EOF;
     if (!self->base.epptr) {
+        if (self->base.egptr != nullptr)
+            return (c == IRT_EOF) ? 1 : crt_fputc(c, self->file);
         streambuf_setp(&self->base,
             self->base.base + (self->base.ebuf - self->base.base) / 2, self->base.ebuf);
     } else if (self->base.pptr > self->base.pbase) {
@@ -1532,8 +1584,12 @@ static IRT_MEMBER streampos stdiobuf_seekoff(stdiobuf *self, streamoff offset, i
 static IRT_MEMBER int stdiobuf_setrwbuf(stdiobuf *self, int read_size, int write_size)
 {
     if (!self || read_size < 0 || write_size < 0) return 0;
+    if ((int64_t)read_size + (int64_t)write_size > INT_MAX) return 0;
     int buffer_size = read_size + write_size;
     if (!buffer_size) {
+        streambuf_setb(&self->base, nullptr, nullptr, 0);
+        streambuf_setg(&self->base, nullptr, nullptr, nullptr);
+        streambuf_setp(&self->base, nullptr, nullptr);
         self->base.unbuffered = 1;
         return 0;
     }
@@ -1579,6 +1635,7 @@ static IRT_MEMBER int stdiobuf_underflow(stdiobuf *self)
     if (self->base.unbuffered) return crt_fgetc(self->file);
     if (streambuf_allocate(&self->base) == IRT_EOF) return IRT_EOF;
     if (!self->base.egptr) {
+        if (self->base.epptr != nullptr) return crt_fgetc(self->file);
         char *middle = self->base.base + (self->base.ebuf - self->base.base) / 2;
         streambuf_setg(&self->base, self->base.base, middle, middle);
     }
@@ -1645,9 +1702,9 @@ static IRT_MEMBER ios *ios_assign(ios *self, const ios *rhs)
     if (!self->sb) self->state |= IOSTATE_badbit;
     self->tie = rhs->tie;
     self->flags = rhs->flags;
-    self->precision = (char)rhs->precision;
+    self->precision = rhs->precision;
     self->fill = rhs->fill;
-    self->width = (char)rhs->width;
+    self->width = rhs->width;
     return self;
 }
 
@@ -1661,7 +1718,7 @@ static IRT_MEMBER ios *ios_vector_dtor(ios *self, unsigned flags)
         INT_PTR *ptr = (INT_PTR *)self - 1;
         for (INT_PTR i = *ptr; i-- > 0;) ios_dtor(self + i);
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (ios *)ptr;
     }
     ios_dtor(self);
     if (flags & 1) irt_free(self);
@@ -1972,9 +2029,11 @@ static IRT_MEMBER ostream *ostream_vector_dtor(ios *base, unsigned flags)
     ostream *self = ios_to_ostream(base);
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) ostream_vbase_dtor(self + i);
+        size_t stride = (size_t)ostream_vbtable[1] + sizeof(ios);
+        for (INT_PTR i = *ptr; i-- > 0;)
+            ostream_vbase_dtor((ostream *)((char *)self + (size_t)i * stride));
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (ostream *)ptr;
     }
     ostream_vbase_dtor(self);
     if (flags & 1) irt_free(self);
@@ -2339,7 +2398,7 @@ static ostream *ostrstream_internal_sb_ctor(ostream *self, strstreambuf *ssb, BO
     ios *base = ostream_get_ios(self);
     if (base) {
         base->vtable = &ostrstream_vtbl[1];
-        base->delbuf = 1;
+        base->delbuf = ssb ? 1 : 0;
     }
     return self;
 }
@@ -2357,10 +2416,10 @@ static IRT_MEMBER ostream *ostrstream_buffer_ctor(ostream *self, char *buffer, i
 {
     if (!self) return nullptr;
     strstreambuf *ssb = (strstreambuf *)irt_alloc(sizeof(strstreambuf));
-    if (!ssb) return nullptr;
+    if (!ssb) return ostrstream_internal_sb_ctor(self, nullptr, virt_init);
     strstreambuf_buffer_ctor(ssb, buffer, length, buffer);
     if (buffer && (mode & (OPENMODE_app | OPENMODE_ate)))
-        ssb->base.pptr = buffer + strlen(buffer);
+        ssb->base.pptr = buffer + (length > 0 ? strnlen(buffer, (size_t)length) : strlen(buffer));
     return ostrstream_internal_sb_ctor(self, ssb, virt_init);
 }
 
@@ -2368,7 +2427,7 @@ static IRT_MEMBER ostream *ostrstream_ctor(ostream *self, BOOL virt_init)
 {
     if (!self) return nullptr;
     strstreambuf *ssb = (strstreambuf *)irt_alloc(sizeof(strstreambuf));
-    if (!ssb) return nullptr;
+    if (!ssb) return ostrstream_internal_sb_ctor(self, nullptr, virt_init);
     strstreambuf_ctor(ssb);
     return ostrstream_internal_sb_ctor(self, ssb, virt_init);
 }
@@ -2403,11 +2462,10 @@ static IRT_MEMBER ostream *ofstream_buffer_ctor(ostream *self, filedesc fd, char
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
-    filebuf_fd_reserve_ctor(fb, fd, buffer, length);
-    ostream_sb_ctor(self, &fb->base, virt_init);
+    if (fb) filebuf_fd_reserve_ctor(fb, fd, buffer, length);
+    ostream_sb_ctor(self, fb ? &fb->base : nullptr, virt_init);
     ios *base = ostream_get_ios(self);
-    if (base) { base->vtable = &ofstream_vtbl[1]; base->delbuf = 1; }
+    if (base) { base->vtable = &ofstream_vtbl[1]; base->delbuf = fb ? 1 : 0; }
     return self;
 }
 
@@ -2415,11 +2473,10 @@ static IRT_MEMBER ostream *ofstream_fd_ctor(ostream *self, filedesc fd, BOOL vir
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
-    filebuf_fd_ctor(fb, fd);
-    ostream_sb_ctor(self, &fb->base, virt_init);
+    if (fb) filebuf_fd_ctor(fb, fd);
+    ostream_sb_ctor(self, fb ? &fb->base : nullptr, virt_init);
     ios *base = ostream_get_ios(self);
-    if (base) { base->vtable = &ofstream_vtbl[1]; base->delbuf = 1; }
+    if (base) { base->vtable = &ofstream_vtbl[1]; base->delbuf = fb ? 1 : 0; }
     return self;
 }
 
@@ -2427,14 +2484,13 @@ static IRT_MEMBER ostream *ofstream_open_ctor(ostream *self, const char *name, i
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
-    filebuf_ctor(fb);
-    ostream_sb_ctor(self, &fb->base, virt_init);
+    if (fb) filebuf_ctor(fb);
+    ostream_sb_ctor(self, fb ? &fb->base : nullptr, virt_init);
     ios *base = ostream_get_ios(self);
     if (base) {
         base->vtable = &ofstream_vtbl[1];
-        base->delbuf = 1;
-        if (filebuf_open(fb, name, mode | OPENMODE_out, protection) == nullptr)
+        base->delbuf = fb ? 1 : 0;
+        if (!fb || filebuf_open(fb, name, mode | OPENMODE_out, protection) == nullptr)
             base->state |= IOSTATE_failbit;
     }
     return self;
@@ -2580,9 +2636,11 @@ static IRT_MEMBER istream *istream_vector_dtor(ios *base, unsigned flags)
     istream *self = ios_to_istream(base);
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) istream_vbase_dtor(self + i);
+        size_t stride = (size_t)istream_vbtable[1] + sizeof(ios);
+        for (INT_PTR i = *ptr; i-- > 0;)
+            istream_vbase_dtor((istream *)((char *)self + (size_t)i * stride));
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (istream *)ptr;
     }
     istream_vbase_dtor(self);
     if (flags & 1) irt_free(self);
@@ -2653,23 +2711,25 @@ static IRT_MEMBER istream *istream_get_str_delim(istream *self, char *str, int c
     ios *base = istream_get_ios(self);
     int i = 0;
     if (istream_ipfx(self, 1)) {
-        while (i < count - 1) {
-            int ch = base->sb ? streambuf_sgetc(base->sb) : IRT_EOF;
-            if (ch == IRT_EOF) {
-                base->state |= IOSTATE_eofbit;
-                if (!i) base->state |= IOSTATE_failbit;
-                break;
-            }
-            if (ch == delim) {
-                if (self->extract_delim) {
-                    streambuf_stossc(base->sb);
-                    self->count++;
+        if (count > 1) {
+            while (i < count - 1) {
+                int ch = base->sb ? streambuf_sgetc(base->sb) : IRT_EOF;
+                if (ch == IRT_EOF) {
+                    base->state |= IOSTATE_eofbit;
+                    if (!i) base->state |= IOSTATE_failbit;
+                    break;
                 }
-                break;
+                if (ch == delim) {
+                    if (self->extract_delim) {
+                        streambuf_stossc(base->sb);
+                        self->count++;
+                    }
+                    break;
+                }
+                if (str) str[i] = (char)ch;
+                streambuf_stossc(base->sb);
+                i++;
             }
-            if (str) str[i] = (char)ch;
-            streambuf_stossc(base->sb);
-            i++;
         }
         self->count += i;
         istream_isfx(self);
@@ -2721,8 +2781,10 @@ static IRT_MEMBER istream *istream_get_sb(istream *self, streambuf *sb, char del
                 base->state |= IOSTATE_eofbit;
                 break;
             }
-            if (!sb || streambuf_sputc(sb, ch) == IRT_EOF)
+            if (!sb || streambuf_sputc(sb, ch) == IRT_EOF) {
                 base->state |= IOSTATE_failbit;
+                break;
+            }
             self->count++;
         }
         istream_isfx(self);
@@ -2968,8 +3030,8 @@ static IRT_MEMBER istream *istream_read_str(istream *self, char *str)
                 str[count++] = (char)ch;
             }
         }
+        if (str) str[count] = 0;
         if (!count) base->state |= IOSTATE_failbit;
-        else str[count] = 0;
         base->width = 0;
         istream_isfx(self);
     }
@@ -2998,18 +3060,21 @@ static ULONG istream_internal_read_unsigned_integer(istream *self, LONG min_valu
     char buffer[16] = { 0 };
     int num_base = istream_getint(self, buffer);
     errno = 0;
-    unsigned long long v = strtoull(buffer, nullptr, num_base);
     bool neg = buffer[0] == '-';
-    if (errno == ERANGE || (!neg && v > UINT32_MAX)) {
+    if (neg) {
+        long long sv = strtoll(buffer, nullptr, num_base);
+        if (errno == ERANGE || sv < (long long)min_value) {
+            base->state |= IOSTATE_failbit;
+            return max_value;
+        }
+        return (ULONG)sv;
+    }
+    unsigned long long v = strtoull(buffer, nullptr, num_base);
+    if (errno == ERANGE || v > (unsigned long long)max_value) {
         base->state |= IOSTATE_failbit;
         return max_value;
     }
-    ULONG ret = (ULONG)v;
-    if (ret > max_value && ret < (ULONG)min_value) {
-        base->state |= IOSTATE_failbit;
-        ret = max_value;
-    }
-    return ret;
+    return (ULONG)v;
 }
 
 static IRT_MEMBER istream *istream_read_short(istream *self, short *p)
@@ -3120,8 +3185,10 @@ static IRT_MEMBER istream *istream_read_streambuf(istream *self, streambuf *sb)
         if (base->sb) {
             int ch;
             while ((ch = streambuf_sbumpc(base->sb)) != IRT_EOF) {
-                if (!sb || streambuf_sputc(sb, ch) == IRT_EOF)
+                if (!sb || streambuf_sputc(sb, ch) == IRT_EOF) {
                     base->state |= IOSTATE_failbit;
+                    break;
+                }
             }
         }
         istream_isfx(self);
@@ -3199,11 +3266,10 @@ static IRT_MEMBER istream *istrstream_buffer_ctor(istream *self, char *buffer, i
 {
     if (!self) return nullptr;
     strstreambuf *ssb = (strstreambuf *)irt_alloc(sizeof(strstreambuf));
-    if (!ssb) return nullptr;
-    strstreambuf_buffer_ctor(ssb, buffer, length, nullptr);
-    istream_sb_ctor(self, &ssb->base, virt_init);
+    if (ssb) strstreambuf_buffer_ctor(ssb, buffer, length, nullptr);
+    istream_sb_ctor(self, ssb ? &ssb->base : nullptr, virt_init);
     ios *base = istream_get_ios(self);
-    if (base) { base->vtable = &istrstream_vtbl[1]; base->delbuf = 1; }
+    if (base) { base->vtable = &istrstream_vtbl[1]; base->delbuf = ssb ? 1 : 0; }
     return self;
 }
 
@@ -3233,11 +3299,10 @@ static IRT_MEMBER istream *ifstream_buffer_ctor(istream *self, filedesc fd, char
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
-    filebuf_fd_reserve_ctor(fb, fd, buffer, length);
-    istream_sb_ctor(self, &fb->base, virt_init);
+    if (fb) filebuf_fd_reserve_ctor(fb, fd, buffer, length);
+    istream_sb_ctor(self, fb ? &fb->base : nullptr, virt_init);
     ios *base = istream_get_ios(self);
-    if (base) { base->vtable = &ifstream_vtbl[1]; base->delbuf = 1; }
+    if (base) { base->vtable = &ifstream_vtbl[1]; base->delbuf = fb ? 1 : 0; }
     return self;
 }
 
@@ -3245,11 +3310,10 @@ static IRT_MEMBER istream *ifstream_fd_ctor(istream *self, filedesc fd, BOOL vir
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
-    filebuf_fd_ctor(fb, fd);
-    istream_sb_ctor(self, &fb->base, virt_init);
+    if (fb) filebuf_fd_ctor(fb, fd);
+    istream_sb_ctor(self, fb ? &fb->base : nullptr, virt_init);
     ios *base = istream_get_ios(self);
-    if (base) { base->vtable = &ifstream_vtbl[1]; base->delbuf = 1; }
+    if (base) { base->vtable = &ifstream_vtbl[1]; base->delbuf = fb ? 1 : 0; }
     return self;
 }
 
@@ -3257,14 +3321,13 @@ static IRT_MEMBER istream *ifstream_open_ctor(istream *self, const char *name, i
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
-    filebuf_ctor(fb);
-    istream_sb_ctor(self, &fb->base, virt_init);
+    if (fb) filebuf_ctor(fb);
+    istream_sb_ctor(self, fb ? &fb->base : nullptr, virt_init);
     ios *base = istream_get_ios(self);
     if (base) {
         base->vtable = &ifstream_vtbl[1];
-        base->delbuf = 1;
-        if (filebuf_open(fb, name, mode | OPENMODE_in, protection) == nullptr)
+        base->delbuf = fb ? 1 : 0;
+        if (!fb || filebuf_open(fb, name, mode | OPENMODE_in, protection) == nullptr)
             base->state |= IOSTATE_failbit;
     }
     return self;
@@ -3363,9 +3426,8 @@ static IRT_MEMBER iostream *iostream_copy_ctor(iostream *self, const iostream *c
 static IRT_MEMBER void iostream_dtor(ios *base)
 {
     if (!base) return;
-    iostream *self = ios_to_iostream(base);
-    ostream_dtor(ostream_to_ios(&self->base2));
-    istream_dtor(istream_to_ios(&self->base1));
+    ostream_dtor(base);
+    istream_dtor(base);
 }
 
 static IRT_MEMBER iostream *iostream_assign_sb(iostream *self, streambuf *sb)
@@ -3397,9 +3459,11 @@ static IRT_MEMBER iostream *iostream_vector_dtor(ios *base, unsigned flags)
     iostream *self = ios_to_iostream(base);
     if (flags & 2) {
         INT_PTR *ptr = (INT_PTR *)self - 1;
-        for (INT_PTR i = *ptr; i-- > 0;) iostream_vbase_dtor(self + i);
+        size_t stride = (size_t)iostream_vbtable_istream[1] + sizeof(ios);
+        for (INT_PTR i = *ptr; i-- > 0;)
+            iostream_vbase_dtor((iostream *)((char *)self + (size_t)i * stride));
         if (flags & 1) irt_free(ptr);
-        return self;
+        return (iostream *)ptr;
     }
     iostream_vbase_dtor(self);
     if (flags & 1) irt_free(self);
@@ -3443,8 +3507,9 @@ static iostream *iostream_internal_sb_ctor(iostream *self, streambuf *sb, const 
     ios *base = istream_get_ios(&self->base1);
     if (base) {
         if (sb) ios_init(base, sb);
+        else base->state |= IOSTATE_badbit;
         base->vtable = vtbl;
-        base->delbuf = 1;
+        base->delbuf = sb ? 1 : 0;
     }
     return self;
 }
@@ -3458,10 +3523,10 @@ static IRT_MEMBER iostream *strstream_buffer_ctor(iostream *self, char *buffer, 
 {
     if (!self) return nullptr;
     strstreambuf *ssb = (strstreambuf *)irt_alloc(sizeof(strstreambuf));
-    if (!ssb) return nullptr;
+    if (!ssb) return iostream_internal_sb_ctor(self, nullptr, &strstream_vtbl[1], virt_init);
     strstreambuf_buffer_ctor(ssb, buffer, length, buffer);
     if (buffer && (mode & OPENMODE_out) && (mode & (OPENMODE_app | OPENMODE_ate)))
-        ssb->base.pptr = buffer + strlen(buffer);
+        ssb->base.pptr = buffer + (length > 0 ? strnlen(buffer, (size_t)length) : strlen(buffer));
     return iostream_internal_sb_ctor(self, &ssb->base, &strstream_vtbl[1], virt_init);
 }
 
@@ -3469,7 +3534,7 @@ static IRT_MEMBER iostream *strstream_ctor(iostream *self, BOOL virt_init)
 {
     if (!self) return nullptr;
     strstreambuf *ssb = (strstreambuf *)irt_alloc(sizeof(strstreambuf));
-    if (!ssb) return nullptr;
+    if (!ssb) return iostream_internal_sb_ctor(self, nullptr, &strstream_vtbl[1], virt_init);
     strstreambuf_ctor(ssb);
     return iostream_internal_sb_ctor(self, &ssb->base, &strstream_vtbl[1], virt_init);
 }
@@ -3497,7 +3562,7 @@ static IRT_MEMBER iostream *stdiostream_file_ctor(iostream *self, void *file, BO
 {
     if (!self) return nullptr;
     stdiobuf *stb = (stdiobuf *)irt_alloc(sizeof(stdiobuf));
-    if (!stb) return nullptr;
+    if (!stb) return iostream_internal_sb_ctor(self, nullptr, &stdiostream_vtbl[1], virt_init);
     stdiobuf_file_ctor(stb, file);
     return iostream_internal_sb_ctor(self, &stb->base, &stdiostream_vtbl[1], virt_init);
 }
@@ -3517,7 +3582,7 @@ static IRT_MEMBER iostream *fstream_buffer_ctor(iostream *self, filedesc fd, cha
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
+    if (!fb) return iostream_internal_sb_ctor(self, nullptr, &fstream_vtbl[1], virt_init);
     filebuf_fd_reserve_ctor(fb, fd, buffer, length);
     return iostream_internal_sb_ctor(self, &fb->base, &fstream_vtbl[1], virt_init);
 }
@@ -3526,7 +3591,7 @@ static IRT_MEMBER iostream *fstream_fd_ctor(iostream *self, filedesc fd, BOOL vi
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
+    if (!fb) return iostream_internal_sb_ctor(self, nullptr, &fstream_vtbl[1], virt_init);
     filebuf_fd_ctor(fb, fd);
     return iostream_internal_sb_ctor(self, &fb->base, &fstream_vtbl[1], virt_init);
 }
@@ -3535,11 +3600,10 @@ static IRT_MEMBER iostream *fstream_open_ctor(iostream *self, const char *name, 
 {
     if (!self) return nullptr;
     filebuf *fb = (filebuf *)irt_alloc(sizeof(filebuf));
-    if (!fb) return nullptr;
-    filebuf_ctor(fb);
-    iostream_internal_sb_ctor(self, &fb->base, &fstream_vtbl[1], virt_init);
+    if (fb) filebuf_ctor(fb);
+    iostream_internal_sb_ctor(self, fb ? &fb->base : nullptr, &fstream_vtbl[1], virt_init);
     ios *base = istream_get_ios(&self->base1);
-    if (base && filebuf_open(fb, name, mode, protection) == nullptr)
+    if (base && (!fb || filebuf_open(fb, name, mode, protection) == nullptr))
         base->state |= IOSTATE_failbit;
     return self;
 }
@@ -3572,7 +3636,7 @@ static IRT_MEMBER void fstream_open(iostream *self, const char *name, int mode, 
 {
     ios *base = self ? istream_get_ios(&self->base1) : nullptr;
     if (!base) return;
-    if (filebuf_open(fstream_rdbuf(self), name, mode | OPENMODE_out, protection) == nullptr)
+    if (filebuf_open(fstream_rdbuf(self), name, mode, protection) == nullptr)
         ios_clear(base, base->state | IOSTATE_failbit);
 }
 
@@ -3635,6 +3699,7 @@ static CDECL void ios_sync_with_stdio(void)
             istream_assign_sb(&g_cin.is, nullptr);
         }
         g_cin.vbase.delbuf = 1;
+        g_cin.vbase.tie = &g_cout.os;
         ios_setf(&g_cin.vbase, FLAGS_stdio);
 
         if ((nb = (stdiobuf *)irt_alloc(sizeof(stdiobuf)))) {
@@ -3655,6 +3720,7 @@ static CDECL void ios_sync_with_stdio(void)
             ostream_assign_sb(&g_cerr.os, nullptr);
         }
         g_cerr.vbase.delbuf = 1;
+        g_cerr.vbase.tie = &g_cout.os;
         ios_setf(&g_cerr.vbase, FLAGS_unitbuf | FLAGS_stdio);
 
         if ((nb = (stdiobuf *)irt_alloc(sizeof(stdiobuf)))) {
@@ -3665,6 +3731,7 @@ static CDECL void ios_sync_with_stdio(void)
             ostream_assign_sb(&g_clog.os, nullptr);
         }
         g_clog.vbase.delbuf = 1;
+        g_clog.vbase.tie = &g_cout.os;
         ios_setf(&g_clog.vbase, FLAGS_stdio);
     }
     ios_unlockc();
@@ -3933,7 +4000,7 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
     { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
     { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
-    { "??_7istream_withassign@@6B@", (void *)&istream_vtbl[1] },
+    { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
     { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
     { "??_7logic_error@@6B@", (void *)&logic_error_vtbl[1] },
     { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
@@ -4340,7 +4407,7 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
     { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
     { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
-    { "??_7istream_withassign@@6B@", (void *)&istream_vtbl[1] },
+    { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
     { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
     { "??_7logic_error@@6B@", (void *)&logic_error_vtbl[1] },
     { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
@@ -4401,7 +4468,7 @@ TT_EXPORTS("msvcirt", msvcirt_exports,
     { "??_Estrstreambuf@@UAEPAXI@Z", (void *)strstreambuf_vector_dtor },
     { "??_Gexception@@UAEPAXI@Z", (void *)MSVCP_exception_scalar_dtor },
     { "??_Gfilebuf@@UAEPAXI@Z", (void *)filebuf_scalar_dtor },
-    { "??_Gfstream@@UAEPAXI@Z", (void *)iostream_vector_dtor },
+    { "??_Gfstream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
     { "??_Gifstream@@UAEPAXI@Z", (void *)istream_scalar_dtor },
     { "??_Gios@@UAEPAXI@Z", (void *)ios_scalar_dtor },
     { "??_Giostream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
@@ -4782,7 +4849,7 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
     { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
     { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
-    { "??_7istream_withassign@@6B@", (void *)&istream_vtbl[1] },
+    { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
     { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
     { "??_7logic_error@@6B@", (void *)&logic_error_vtbl[1] },
     { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
@@ -4841,7 +4908,7 @@ TT_EXPORTS("msvcrt40", msvcrt40_irt,
     { "??_Estrstream@@UAEPAXI@Z", (void *)iostream_vector_dtor },
     { "??_Estrstreambuf@@UAEPAXI@Z", (void *)strstreambuf_vector_dtor },
     { "??_Gfilebuf@@UAEPAXI@Z", (void *)filebuf_scalar_dtor },
-    { "??_Gfstream@@UAEPAXI@Z", (void *)iostream_vector_dtor },
+    { "??_Gfstream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
     { "??_Gifstream@@UAEPAXI@Z", (void *)istream_scalar_dtor },
     { "??_Gios@@UAEPAXI@Z", (void *)ios_scalar_dtor },
     { "??_Giostream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
@@ -5215,7 +5282,7 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "??_7ios@@6B@", (void *)&ios_vtbl[1] },
     { "??_7iostream@@6B@", (void *)&iostream_vtbl[1] },
     { "??_7istream@@6B@", (void *)&istream_vtbl[1] },
-    { "??_7istream_withassign@@6B@", (void *)&istream_vtbl[1] },
+    { "??_7istream_withassign@@6B@", (void *)&istream_withassign_vtbl[1] },
     { "??_7istrstream@@6B@", (void *)&istrstream_vtbl[1] },
     { "??_7ofstream@@6B@", (void *)&ofstream_vtbl[1] },
     { "??_7ostream@@6B@", (void *)&ostream_vtbl[1] },
@@ -5272,7 +5339,7 @@ TT_EXPORTS("msvcrt20", msvcrt20_irt,
     { "??_Estrstream@@UAEPAXI@Z", (void *)iostream_vector_dtor },
     { "??_Estrstreambuf@@UAEPAXI@Z", (void *)strstreambuf_vector_dtor },
     { "??_Gfilebuf@@UAEPAXI@Z", (void *)filebuf_scalar_dtor },
-    { "??_Gfstream@@UAEPAXI@Z", (void *)iostream_vector_dtor },
+    { "??_Gfstream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },
     { "??_Gifstream@@UAEPAXI@Z", (void *)istream_scalar_dtor },
     { "??_Gios@@UAEPAXI@Z", (void *)ios_scalar_dtor },
     { "??_Giostream@@UAEPAXI@Z", (void *)iostream_scalar_dtor },

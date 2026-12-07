@@ -618,7 +618,10 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
 {
     fn(lname, !strcmp(lname, "advapi32") ? not_advapi32_lacks : (bool (*)(const char *))nullptr);
     const char *grp = builtin_group(lname, false);
-    if (grp && !strcmp(grp, "msvcrt") && strcmp(lname, "msvcrt") != 0) fn("msvcrt", nullptr);
+    if (grp && !strcmp(grp, "msvcrt") && strcmp(lname, "msvcrt") != 0) {
+        fn("msvcrt", nullptr);
+        if (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) fn("msvcirt", nullptr);
+    }
     else if (!strncmp(lname, "xinput", 6) && strcmp(lname, "xinput") != 0) fn("xinput", nullptr);
     else if (!strcmp(lname, "d3dcompiler_46") || !strcmp(lname, "d3dcompiler_47")) fn("d3dcompiler", nullptr);
     else if (!strcmp(lname, "ddraw_")) fn("ddraw", nullptr);
@@ -3766,7 +3769,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         }
         /* Non-base builtins whose group fallback resolves an export owned by another builtin (e.g. shcore -> shlwapi,
          * sechost -> advapi32): route through the owning DLL's in-image thunk for pointer-identity parity.
-         * Never redirect across "msvcrt" group siblings (crtdll/msvcrtd/msvcr70/msvcr71/ucrtbase inherit only from msvcrt). */
+         * Never redirect across "msvcrt" group siblings (crtdll/msvcrtd/msvcr70/msvcr71/msvcrt40/msvcrt20/ucrtbase inherit only from msvcrt). */
         if (lookup && m->builtin_group && strcmp(m->builtin_group, "msvcrt") && !is_base_dll(mlname) && !is_apiset_name(mlname)) {
             const char *owner = find_export_owner(m->builtin_group, mlname, lookup);
             if (owner) {

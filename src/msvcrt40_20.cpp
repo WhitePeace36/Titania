@@ -113,13 +113,13 @@ struct msvcrt20_exception {
     double arg2;
     double retval;
 };
-static int last_matherr_type = 0;
 
 static CDECL int tt_msvcrt20__matherr(msvcrt20_exception *e)
 {
     if (!e || !tt_mem_readable(e, sizeof *e)) return 0;
-    __atomic_store_n(&last_matherr_type, e->type, __ATOMIC_RELAXED);
-    return 0;
+    int type = 0;
+    memcpy(&type, &e->type, sizeof type);
+    return type < 0 ? 0 : 0;
 }
 
 /* msvcrt20 _tcs* / _tccpy / _tclen MBCS exports forwarding to msvcrt _mb* */

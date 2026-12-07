@@ -4,6 +4,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <limits.h>
 #include <math.h>
 #include <setjmp.h>
 #include <stddef.h>
@@ -641,6 +642,334 @@ static void test_msvcrt20(void)
     FreeLibrary(h);
 }
 
+static void test_msvcirt_round2_regressions(HMODULE h)
+{
+    /* Exact MSVC classic iostreams layouts for vector_dtor / vtable checks */
+    struct ios_l {
+        const void *const *vtable;
+        void *sb;
+        int state;
+        int special[4];
+        int delbuf;
+        void *tie;
+        LONG flags;
+        int precision;
+        char fill;
+        int width;
+        int do_lock;
+        CRITICAL_SECTION lock;
+    };
+    struct ostream_l { const int *vbtable; int unknown; };
+    struct istream_l { const int *vbtable; int extract_delim; int count; };
+    struct iostream_l { struct istream_l base1; struct ostream_l base2; };
+    struct ostream_full_l { struct ostream_l o; struct ios_l vbase; };
+    struct istream_full_l { struct istream_l i; struct ios_l vbase; };
+    struct iostream_full_l { struct iostream_l io; struct ios_l vbase; };
+
+    typedef void *(IRT_CALL *ctor0_t)(void *);
+    typedef void *(IRT_CALL *ctor_v0_t)(void *, int);
+    typedef void *(IRT_CALL *ctor_sb_v_t)(void *, void *, int);
+    typedef void *(IRT_CALL *ctor_buf_t)(void *, char *, int, char *);
+    typedef void *(IRT_CALL *ctor_fn_t)(void *, void *(__cdecl *)(LONG), void (__cdecl *)(void *));
+    typedef void *(IRT_CALL *ostr_buf_t)(void *, char *, int, int, int);
+    typedef void (IRT_CALL *dtor0_t)(void *);
+    typedef void *(IRT_CALL *vdtor_flags_t)(void *, unsigned);
+    typedef int (IRT_CALL *sputn_t)(void *, const char *, int);
+    typedef int (IRT_CALL *sgetn_t)(void *, char *, int);
+    typedef int (IRT_CALL *in_avail_t)(const void *);
+    typedef int (IRT_CALL *out_wait_t)(const void *);
+    typedef int (IRT_CALL *delbuf_set_t)(void *, int);
+    typedef int (IRT_CALL *width_set_t)(void *, int);
+    typedef int (IRT_CALL *width_get_t)(const void *);
+    typedef int (IRT_CALL *prec_set_t)(void *, int);
+    typedef int (IRT_CALL *prec_get_t)(const void *);
+    typedef void *(IRT_CALL *ios_assign_t)(void *, const void *);
+    typedef int (IRT_CALL *ios_state_t)(const void *);
+    typedef void *(IRT_CALL *get_str_t)(void *, char *);
+    typedef void *(IRT_CALL *get_uint_t)(void *, unsigned int *);
+    typedef void *(IRT_CALL *if_open_ctor_t)(void *, const char *, int, int, int);
+    typedef void (IRT_CALL *fs_open_t)(void *, const char *, int, int);
+    typedef int (IRT_CALL *is_open_t)(const void *);
+    typedef void (IRT_CALL *close_t)(void *);
+    typedef int (IRT_CALL *setrwbuf_t)(void *, int, int);
+    typedef void *(IRT_CALL *tie_get_t)(const void *);
+
+    /* --- C1: iostream_dtor must NOT corrupt base2.vbtable --- */
+    ctor_v0_t p_strstream_ctor = (ctor_v0_t)gp(h, M("??0strstream@@QEAA@XZ", "??0strstream@@QAE@XZ"));
+    dtor0_t p_iostream_dtor = (dtor0_t)gp(h, M("??1iostream@@UEAA@XZ", "??1iostream@@UAE@XZ"));
+    dtor0_t p_ios_dtor = (dtor0_t)gp(h, M("??1ios@@UEAA@XZ", "??1ios@@UAE@XZ"));
+    if (p_strstream_ctor && p_iostream_dtor && p_ios_dtor) {
+        struct iostream_full_l ss;
+        memset(&ss, 0, sizeof ss);
+        p_strstream_ctor(&ss, 1);
+        const int *orig_vb2 = ss.io.base2.vbtable;
+        CHECK(orig_vb2 != NULL);
+        p_iostream_dtor(&ss.vbase);
+        CHECK(ss.io.base2.vbtable == orig_vb2);
+        p_ios_dtor(&ss.vbase);
+    }
+
+    /* --- C2: vector_dtor array stride + return ptr on ostream/istream/iostream --- */
+    ctor_sb_v_t p_os_sb = (ctor_sb_v_t)gp(h, M("??0ostream@@QEAA@PEAVstreambuf@@@Z", "??0ostream@@QAE@PAVstreambuf@@@Z"));
+    ctor_sb_v_t p_is_sb = (ctor_sb_v_t)gp(h, M("??0istream@@QEAA@PEAVstreambuf@@@Z", "??0istream@@QAE@PAVstreambuf@@@Z"));
+    ctor_sb_v_t p_io_sb = (ctor_sb_v_t)gp(h, M("??0iostream@@QEAA@PEAVstreambuf@@@Z", "??0iostream@@QAE@PAVstreambuf@@@Z"));
+    ctor_fn_t p_ssb_fctor = (ctor_fn_t)gp(h, M("??0strstreambuf@@QEAA@P6APEAXJ@ZP6AXPEAX@Z@Z", "??0strstreambuf@@QAE@P6APAXJ@ZP6AXPAX@Z@Z"));
+    sputn_t p_sputn = (sputn_t)gp(h, M("?sputn@streambuf@@QEAAHPEBDH@Z", "?sputn@streambuf@@QAEHPBDH@Z"));
+    delbuf_set_t p_delbuf = (delbuf_set_t)gp(h, M("?delbuf@ios@@QEAAXH@Z", "?delbuf@ios@@QAEXH@Z"));
+    HMODULE hcrt = GetModuleHandleA("msvcrt.dll");
+    void *(__cdecl *p_new)(size_t) = hcrt ? (void *(__cdecl *)(size_t))GetProcAddress(hcrt, M("??2@YAPEAX_K@Z", "??2@YAPAXI@Z")) : NULL;
+
+    if (p_os_sb && p_is_sb && p_io_sb && p_ssb_fctor && p_sputn && p_delbuf && p_new) {
+        /* Test ostream array delete[] (flags=3) via ios vtable slot 0 */
+        custom_alloc_calls = custom_free_calls = 0;
+        char *raw = (char *)p_new(sizeof(INT_PTR) + 2 * sizeof(struct ostream_full_l));
+        CHECK(raw != NULL);
+        if (raw) {
+            *(INT_PTR *)raw = 2;
+            struct ostream_full_l *arr = (struct ostream_full_l *)(raw + sizeof(INT_PTR));
+            for (int k = 0; k < 2; k++) {
+                void *sb = p_new(256);
+                p_ssb_fctor(sb, custom_alloc, custom_free);
+                p_sputn(sb, "ab", 2);
+                p_os_sb(&arr[k], sb, 1);
+                p_delbuf(&arr[k].vbase, 1);
+            }
+            vdtor_flags_t vd = (vdtor_flags_t)arr[0].vbase.vtable[0];
+            void *ret = vd(&arr[0].vbase, 3);
+            CHECK(ret == raw);
+            CHECK(custom_free_calls == 2);
+        }
+
+        /* Test istream array delete[] (flags=3) via ios vtable slot 0 */
+        custom_alloc_calls = custom_free_calls = 0;
+        raw = (char *)p_new(sizeof(INT_PTR) + 2 * sizeof(struct istream_full_l));
+        CHECK(raw != NULL);
+        if (raw) {
+            *(INT_PTR *)raw = 2;
+            struct istream_full_l *arr = (struct istream_full_l *)(raw + sizeof(INT_PTR));
+            for (int k = 0; k < 2; k++) {
+                void *sb = p_new(256);
+                p_ssb_fctor(sb, custom_alloc, custom_free);
+                p_sputn(sb, "cd", 2);
+                p_is_sb(&arr[k], sb, 1);
+                p_delbuf(&arr[k].vbase, 1);
+            }
+            vdtor_flags_t vd = (vdtor_flags_t)arr[0].vbase.vtable[0];
+            void *ret = vd(&arr[0].vbase, 3);
+            CHECK(ret == raw);
+            CHECK(custom_free_calls == 2);
+        }
+
+        /* Test iostream array delete[] (flags=3) via ios vtable slot 0 */
+        custom_alloc_calls = custom_free_calls = 0;
+        raw = (char *)p_new(sizeof(INT_PTR) + 2 * sizeof(struct iostream_full_l));
+        CHECK(raw != NULL);
+        if (raw) {
+            *(INT_PTR *)raw = 2;
+            struct iostream_full_l *arr = (struct iostream_full_l *)(raw + sizeof(INT_PTR));
+            for (int k = 0; k < 2; k++) {
+                void *sb = p_new(256);
+                p_ssb_fctor(sb, custom_alloc, custom_free);
+                p_sputn(sb, "ef", 2);
+                p_io_sb(&arr[k], sb, 1);
+                p_delbuf(&arr[k].vbase, 1);
+            }
+            vdtor_flags_t vd = (vdtor_flags_t)arr[0].vbase.vtable[0];
+            void *ret = vd(&arr[0].vbase, 3);
+            CHECK(ret == raw);
+            CHECK(custom_free_calls == 2);
+        }
+    }
+
+    /* --- C3: ifstream without nocreate must NOT create missing files; fstream::open(in) --- */
+    if_open_ctor_t p_if_ctor = (if_open_ctor_t)gp(h, M("??0ifstream@@QEAA@PEBDHH@Z", "??0ifstream@@QAE@PBDHH@Z"));
+    is_open_t p_if_isopen = (is_open_t)gp(h, M("?is_open@ifstream@@QEBAHXZ", "?is_open@ifstream@@QBEHXZ"));
+    dtor0_t p_if_vdtor = (dtor0_t)gp(h, M("??_Difstream@@QEAAXXZ", "??_Difstream@@QAEXXZ"));
+    ios_state_t p_fail = (ios_state_t)gp(h, M("?fail@ios@@QEBAHXZ", "?fail@ios@@QBEHXZ"));
+    ctor_v0_t p_fs_ctor = (ctor_v0_t)gp(h, M("??0fstream@@QEAA@XZ", "??0fstream@@QAE@XZ"));
+    fs_open_t p_fs_open = (fs_open_t)gp(h, M("?open@fstream@@QEAAXPEBDHH@Z", "?open@fstream@@QAEXPBDHH@Z"));
+    is_open_t p_fs_isopen = (is_open_t)gp(h, M("?is_open@fstream@@QEBAHXZ", "?is_open@fstream@@QBEHXZ"));
+    close_t p_fs_close = (close_t)gp(h, M("?close@fstream@@QEAAXXZ", "?close@fstream@@QAEXXZ"));
+    dtor0_t p_fs_vdtor = (dtor0_t)gp(h, M("??_Dfstream@@QEAAXXZ", "??_Dfstream@@QAEXXZ"));
+    if (p_if_ctor && p_if_isopen && p_if_vdtor && p_fail && p_fs_ctor && p_fs_open && p_fs_isopen && p_fs_close && p_fs_vdtor) {
+        char tmpdir[MAX_PATH], missing_path[MAX_PATH];
+        GetTempPathA(sizeof tmpdir, tmpdir);
+        snprintf(missing_path, sizeof missing_path, "%sp462_must_not_create_%lu.txt", tmpdir, (unsigned long)GetCurrentProcessId());
+        DeleteFileA(missing_path);
+
+        char ifs[256];
+        memset(ifs, 0, sizeof ifs);
+        p_if_ctor(ifs, missing_path, OPENMODE_in, 420, 1); /* NO OPENMODE_nocreate */
+        CHECK(p_if_isopen(ifs) == 0);
+        CHECK(p_fail(stream_get_ios(ifs)) != 0);
+        CHECK(GetFileAttributesA(missing_path) == INVALID_FILE_ATTRIBUTES);
+        p_if_vdtor(ifs);
+
+        /* fstream::open with OPENMODE_in alone must also NOT create missing_path */
+        char fs[256];
+        memset(fs, 0, sizeof fs);
+        p_fs_ctor(fs, 1);
+        p_fs_open(fs, missing_path, OPENMODE_in, 420);
+        CHECK(p_fs_isopen(fs) == 0);
+        CHECK(GetFileAttributesA(missing_path) == INVALID_FILE_ATTRIBUTES);
+        p_fs_vdtor(fs);
+    }
+
+    /* --- C4: strstreambuf(buf, -1, ...) unbounded buffer sgetn / sputn / in_avail --- */
+    ctor_buf_t p_ssb_bctor = (ctor_buf_t)gp(h, M("??0strstreambuf@@QEAA@PEADH0@Z", "??0strstreambuf@@QAE@PADH0@Z"));
+    dtor0_t p_ssb_dtor = (dtor0_t)gp(h, M("??1strstreambuf@@UEAA@XZ", "??1strstreambuf@@UAE@XZ"));
+    sgetn_t p_sgetn = (sgetn_t)gp(h, M("?sgetn@streambuf@@QEAAHPEADH@Z", "?sgetn@streambuf@@QAEHPADH@Z"));
+    in_avail_t p_in_avail = (in_avail_t)gp(h, M("?in_avail@streambuf@@QEBAHXZ", "?in_avail@streambuf@@QBEHXZ"));
+    out_wait_t p_out_wait = (out_wait_t)gp(h, M("?out_waiting@streambuf@@QEBAHXZ", "?out_waiting@streambuf@@QBEHXZ"));
+    if (p_ssb_bctor && p_ssb_dtor && p_sgetn && p_sputn && p_in_avail && p_out_wait) {
+        char sb[256];
+        char rbuf[32] = "UnboundedReadTest1234";
+        char out[16] = { 0 };
+        p_ssb_bctor(sb, rbuf, -1, NULL);
+        CHECK(p_in_avail(sb) == INT_MAX);
+        CHECK(p_sgetn(sb, out, 9) == 9);
+        CHECK(memcmp(out, "Unbounded", 9) == 0);
+        p_ssb_dtor(sb);
+
+        char wbuf[32] = { 0 };
+        p_ssb_bctor(sb, wbuf, -1, wbuf);
+        CHECK(p_sputn(sb, "WriteUnb", 8) == 8);
+        CHECK(p_out_wait(sb) == 8);
+        CHECK(memcmp(wbuf, "WriteUnb", 8) == 0);
+        p_ssb_dtor(sb);
+    }
+
+    /* --- H5: dynamic strstreambuf geometric growth (>1024 bytes, few allocs) --- */
+    if (p_ssb_fctor && p_ssb_dtor && p_sputn && p_sgetn && p_out_wait) {
+        char sb[256];
+        custom_alloc_calls = custom_free_calls = 0;
+        p_ssb_fctor(sb, custom_alloc, custom_free);
+        char block[128];
+        memset(block, 'A', sizeof block);
+        for (int k = 0; k < 16; k++)
+            CHECK(p_sputn(sb, block, (int)sizeof block) == (int)sizeof block);
+        CHECK(p_out_wait(sb) == 2048);
+        CHECK(custom_alloc_calls <= 16); /* geometric growth, NOT 2048 allocs */
+        p_ssb_dtor(sb);
+        CHECK(custom_free_calls == custom_alloc_calls);
+    }
+
+    /* --- H7: ostrstream_buffer_ctor with non-NUL-terminated buffer + OPENMODE_app --- */
+    ostr_buf_t p_ostr_buf = (ostr_buf_t)gp(h, M("??0ostrstream@@QEAA@PEADHH@Z", "??0ostrstream@@QAE@PADHH@Z"));
+    dtor0_t p_ostr_vdtor = (dtor0_t)gp(h, M("??_Dostrstream@@QEAAXXZ", "??_Dostrstream@@QAEXXZ"));
+    int (IRT_CALL *p_pcount)(const void *) = (int (IRT_CALL *)(const void *))gp(h, M("?pcount@ostrstream@@QEBAHXZ", "?pcount@ostrstream@@QBEHXZ"));
+    if (p_ostr_buf && p_ostr_vdtor && p_pcount) {
+        char nonul[8] = { 'X', 'X', 'X', 'X', 'X', 'X', 'X', 'X' };
+        char os[256];
+        memset(os, 0, sizeof os);
+        p_ostr_buf(os, nonul, 4, OPENMODE_out | OPENMODE_app, 1);
+        CHECK(p_pcount(os) == 4);
+        p_ostr_vdtor(os);
+    }
+
+    /* --- H2: ??_7istream_withassign@@6B@ matches cin's ios::vtable --- */
+    void *p_cin = gp(h, "?cin@@3Vistream_withassign@@A");
+    void *p_vt_iwa = gp(h, "??_7istream_withassign@@6B@");
+    if (p_cin && p_vt_iwa) {
+        struct ios_l *cin_ios = (struct ios_l *)stream_get_ios(p_cin);
+        CHECK(cin_ios->vtable == (const void *const *)p_vt_iwa);
+    }
+
+    /* --- H1 (i386): ??_Gfstream@@UAEPAXI@Z scalar_dtor works cleanly --- */
+#ifndef _WIN64
+    vdtor_flags_t p_gfstream = (vdtor_flags_t)gp(h, "??_Gfstream@@UAEPAXI@Z");
+    if (p_gfstream && p_fs_ctor) {
+        struct iostream_full_l fs;
+        memset(&fs, 0, sizeof fs);
+        p_fs_ctor(&fs, 1);
+        void *ret = p_gfstream(&fs.vbase, 0);
+        CHECK(ret == &fs);
+    }
+#endif
+
+    /* --- H4: msvcrt group isolation (msvcrt.dll must NOT leak msvcrt20/msvcirt exports) --- */
+    if (hcrt) {
+        CHECK(GetProcAddress(hcrt, "_tcsclen") == NULL);
+        CHECK(GetProcAddress(hcrt, M("??0ostrstream@@QEAA@XZ", "??0ostrstream@@QAE@XZ")) == NULL);
+    }
+
+    /* --- M1, M2, M5: unsigned negative overflow, ios::operator= width/precision >127, width(1) NUL --- */
+    ctor0_t p_ios_ctor = (ctor0_t)gp(h, M("??0ios@@IEAA@XZ", "??0ios@@IAE@XZ"));
+    width_set_t p_wset = (width_set_t)gp(h, M("?width@ios@@QEAAHH@Z", "?width@ios@@QAEHH@Z"));
+    width_get_t p_wget = (width_get_t)gp(h, M("?width@ios@@QEBAHXZ", "?width@ios@@QBEHXZ"));
+    prec_set_t p_pset = (prec_set_t)gp(h, M("?precision@ios@@QEAAHH@Z", "?precision@ios@@QAEHH@Z"));
+    prec_get_t p_pget = (prec_get_t)gp(h, M("?precision@ios@@QEBAHXZ", "?precision@ios@@QBEHXZ"));
+    ios_assign_t p_ios_assign = (ios_assign_t)gp(h, M("??4ios@@IEAAAEAV0@AEBV0@@Z", "??4ios@@IAEAAV0@ABV0@@Z"));
+    if (p_ios_ctor && p_ios_dtor && p_wset && p_wget && p_pset && p_pget && p_ios_assign) {
+        struct ios_l a, b;
+        memset(&a, 0, sizeof a);
+        memset(&b, 0, sizeof b);
+        p_ios_ctor(&a);
+        p_ios_ctor(&b);
+        p_wset(&a, 200);
+        p_pset(&a, 150);
+        p_ios_assign(&b, &a);
+        CHECK(p_wget(&b) == 200);
+        CHECK(p_pget(&b) == 150);
+        p_ios_dtor(&b);
+        p_ios_dtor(&a);
+    }
+
+    void *(IRT_CALL *p_istr_ctor)(void *, char *, int, int) =
+        (void *(IRT_CALL *)(void *, char *, int, int))gp(h, M("??0istrstream@@QEAA@PEADH@Z", "??0istrstream@@QAE@PADH@Z"));
+    dtor0_t p_istr_vdtor = (dtor0_t)gp(h, M("??_Distrstream@@QEAAXXZ", "??_Distrstream@@QAEXXZ"));
+    get_uint_t p_is_uint = (get_uint_t)gp(h, M("??5istream@@QEAAAEAV0@AEAI@Z", "??5istream@@QAEAAV0@AAI@Z"));
+    get_str_t p_is_str = (get_str_t)gp(h, M("??5istream@@QEAAAEAV0@PEAD@Z", "??5istream@@QAEAAV0@PAD@Z"));
+    if (p_istr_ctor && p_istr_vdtor && p_is_uint && p_is_str && p_wset && p_fail) {
+        char neg_in[] = "-99999999999999";
+        char is[256];
+        memset(is, 0, sizeof is);
+        p_istr_ctor(is, neg_in, (int)strlen(neg_in), 1);
+        unsigned int u = 0;
+        p_is_uint(is, &u);
+        CHECK(p_fail(stream_get_ios(is)) != 0);
+        p_istr_vdtor(is);
+
+        char word_in[] = "hello";
+        memset(is, 0, sizeof is);
+        p_istr_ctor(is, word_in, (int)strlen(word_in), 1);
+        p_wset(stream_get_ios(is), 1);
+        char buf[8] = "ZZZZZZZ";
+        p_is_str(is, buf);
+        CHECK(buf[0] == '\0');
+        CHECK(p_fail(stream_get_ios(is)) != 0);
+        p_istr_vdtor(is);
+    }
+
+    /* --- H6: stdiobuf setrwbuf overflow & zero-size safety --- */
+    void *(IRT_CALL *p_stb_ctor)(void *, void *) =
+        (void *(IRT_CALL *)(void *, void *))gp(h, M("??0stdiobuf@@QEAA@PEAU_iobuf@@@Z", "??0stdiobuf@@QAE@PAU_iobuf@@@Z"));
+    dtor0_t p_stb_dtor = (dtor0_t)gp(h, M("??1stdiobuf@@UEAA@XZ", "??1stdiobuf@@UAE@XZ"));
+    setrwbuf_t p_setrwbuf = (setrwbuf_t)gp(h, M("?setrwbuf@stdiobuf@@QEAAHHH@Z", "?setrwbuf@stdiobuf@@QAEHHH@Z"));
+    if (p_stb_ctor && p_stb_dtor && p_setrwbuf) {
+        char stb[256];
+        memset(stb, 0, sizeof stb);
+        p_stb_ctor(stb, NULL);
+        CHECK(p_setrwbuf(stb, INT_MAX, 1) == 0);
+        CHECK(p_setrwbuf(stb, 0, 80) == 1);
+        CHECK(p_setrwbuf(stb, 0, 0) == 0);
+        p_stb_dtor(stb);
+    }
+
+    /* --- L1: ios::sync_with_stdio preserves cin/cerr/clog ties to cout --- */
+    void (__cdecl *p_sync_stdio)(void) = (void (__cdecl *)(void))gp(h, "?sync_with_stdio@ios@@SAXXZ");
+    tie_get_t p_tie_get = (tie_get_t)gp(h, M("?tie@ios@@QEBAPEAVostream@@XZ", "?tie@ios@@QBEPAVostream@@XZ"));
+    void *p_cout = gp(h, "?cout@@3Vostream_withassign@@A");
+    void *p_cerr = gp(h, "?cerr@@3Vostream_withassign@@A");
+    void *p_clog = gp(h, "?clog@@3Vostream_withassign@@A");
+    if (p_sync_stdio && p_tie_get && p_cin && p_cout && p_cerr && p_clog) {
+        p_sync_stdio();
+        CHECK(p_tie_get(stream_get_ios(p_cin)) == p_cout);
+        CHECK(p_tie_get(stream_get_ios(p_cerr)) == p_cout);
+        CHECK(p_tie_get(stream_get_ios(p_clog)) == p_cout);
+    }
+}
+
 int main(void)
 {
     HMODULE irt = LoadLibraryA("msvcirt.dll");
@@ -650,6 +979,7 @@ int main(void)
         test_msvcirt_strstreams(irt);
         test_msvcirt_file_streams(irt);
         test_msvcirt_globals_and_exceptions(irt);
+        test_msvcirt_round2_regressions(irt);
         FreeLibrary(irt);
     }
     test_msvcrt40();
