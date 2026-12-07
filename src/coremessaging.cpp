@@ -1773,9 +1773,9 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
 static WINAPI HRESULT tt_MsgStringCreateStack(void *buf, DWORD buf_sz, const WCHAR *str, DWORD cch)
 {
     if (!buf || !tt_mem_writable(buf, buf_sz)) return E_POINTER;
+    if (buf_sz < sizeof(WCHAR) || cch > (buf_sz - sizeof(WCHAR)) / sizeof(WCHAR)) return E_INVALIDARG;
     size_t bytes = (size_t)cch * sizeof(WCHAR);
     if (bytes && (!str || !tt_mem_readable(str, bytes))) return E_INVALIDARG;
-    if (bytes + sizeof(WCHAR) > buf_sz) return E_INVALIDARG;
     if (bytes) memcpy(buf, str, bytes);
     memset((BYTE *)buf + bytes, 0, sizeof(WCHAR));
     return S_OK;
@@ -1824,7 +1824,7 @@ static WINAPI HRESULT tt_ta_DllGetClassObject(const GUID *rclsid, const GUID *ri
 
 static WINAPI ULONG tt_RegisterAppStateChangeNotification(void *routine, void *context, void **registration)
 {
-    if (!registration) return 87 /* ERROR_INVALID_PARAMETER */;
+    if (!registration || !tt_mem_writable(registration, sizeof(*registration))) return 87 /* ERROR_INVALID_PARAMETER */;
     *registration = nullptr;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
     pthread_mutex_lock(&g_appstate_lock);
@@ -1851,7 +1851,7 @@ static WINAPI void tt_UnregisterAppStateChangeNotification(void *registration)
 
 static WINAPI ULONG tt_RegisterAppConstrainedChangeNotification(void *routine, void *context, void **registration)
 {
-    if (!registration) return 87 /* ERROR_INVALID_PARAMETER */;
+    if (!registration || !tt_mem_writable(registration, sizeof(*registration))) return 87 /* ERROR_INVALID_PARAMETER */;
     *registration = nullptr;
     if (!routine) return 87 /* ERROR_INVALID_PARAMETER */;
     pthread_mutex_lock(&g_appconstrain_lock);
@@ -2121,7 +2121,7 @@ static WINAPI NTSTATUS tt_PsmTimerStart(void *timer, uint64_t limit_100ns)
     for (auto &p : g_psm_timers) {
         if (p.first == (uintptr_t)timer) {
             p.second.start_ns = cm_mono_ns();
-            p.second.limit_ns = limit_100ns * 100ull;
+            p.second.limit_ns = (limit_100ns > UINT64_MAX / 100ull) ? UINT64_MAX : (limit_100ns * 100ull);
             p.second.running = true;
             pthread_mutex_unlock(&g_bi_psm_lock);
             return 0;

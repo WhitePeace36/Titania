@@ -232,6 +232,8 @@ static HRESULT single_ads_to_variant(const ADSVALUE_ &av, VARIANT_ &v)
     case ADSTYPE_OBJECT_CLASS_: {
         auto alloc = api<BSTR_ (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
         if (!alloc) return E_FAIL;
+        size_t slen = 0;
+        if (av.strVal && !tt_safe_wcsnlen(av.strVal, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
         v.vt = VT_BSTR;
         v.bstrVal = av.strVal ? alloc(av.strVal) : alloc((const WCHAR *)u"");
         return v.bstrVal ? S_OK : E_OUTOFMEMORY;
@@ -305,11 +307,16 @@ static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVA
     for (DWORD i = 0; i < count; i++) {
         const VARIANT_ &v = vars[i];
         switch (v.vt) {
-        case VT_BSTR:
+        case VT_BSTR: {
+            size_t blen = 0;
+            if (v.bstrVal && !tt_safe_wcsnlen(v.bstrVal, 1048576, &blen)) {
+                tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
+            }
             arr[i].dwType = ADSTYPE_CASE_IGNORE_STRING_;
             arr[i].strVal = tt_AllocADsStr(v.bstrVal ? v.bstrVal : (const WCHAR *)u"");
             if (!arr[i].strVal) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_OUTOFMEMORY; }
             break;
+        }
         case VT_BOOL:
             arr[i].dwType = ADSTYPE_BOOLEAN_;
             arr[i].Boolean = v.boolVal ? 1u : 0u;
@@ -346,10 +353,14 @@ static WINAPI HRESULT tt_PropVariantToAdsType(VARIANT_ *vars, DWORD count, ADSVA
             auto unaccess = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayUnaccessData");
             if (!lbound || !ubound || !access || !unaccess) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_FAIL; }
             LONG lb = 0, ub = -1;
-            if (lbound(v.parray, 1, &lb) != S_OK || ubound(v.parray, 1, &ub) != S_OK || ub < lb - 1) {
+            if (lbound(v.parray, 1, &lb) != S_OK || ubound(v.parray, 1, &ub) != S_OK) {
                 tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
             }
-            DWORD n = (DWORD)(ub - lb + 1);
+            int64_t diff = (int64_t)ub - (int64_t)lb + 1;
+            if (diff < 0 || diff > 0x10000000LL) {
+                tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_ADS_BAD_PARAMETER;
+            }
+            DWORD n = (DWORD)diff;
             BYTE *dst = n ? (BYTE *)tt_AllocADsMem(n) : nullptr;
             if (n && !dst) { tt_AdsFreeAdsValues(arr, i); tt_FreeADsMem(arr); return E_OUTOFMEMORY; }
             if (n) {

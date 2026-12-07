@@ -1087,11 +1087,16 @@ bool bcp47_read_hstr(void *h, std::u16string &out)
 {
     out.clear();
     if (!h) return true;
+    constexpr size_t HSTR_HDR_MIN = TT_64 ? 24u : 20u;
+    if (!tt_mem_readable(h, HSTR_HDR_MIN)) return false;
     auto raw = api_web<const WCHAR *(WINAPI *)(void *, uint32_t *)>("combase", "WindowsGetStringRawBuffer");
     if (!raw) return false;
     uint32_t len = 0;
     const WCHAR *p = raw(h, &len);
-    if (!p || !len) return true;
+    if (!len) return true;
+    if (len > 65536u || !p) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) || !tt_mem_readable(p, bytes)) return false;
     out.assign((const char16_t *)p, len);
     return true;
 }
@@ -1600,7 +1605,7 @@ static WINAPI HRESULT tt_SetUserLanguagesInternal(void *langs, DWORD flags)
 {
     (void)flags;
     std::u16string raw;
-    if (!langs || !bcp47_read_hstr(langs, raw)) return E_INVALIDARG_;
+    if (langs && !bcp47_read_hstr(langs, raw)) return E_INVALIDARG_;
     pthread_mutex_lock(&g_bcp47_lock); g_bcp47_user_langs_custom = std::move(raw); pthread_mutex_unlock(&g_bcp47_lock);
     return S_OK;
 }
@@ -1623,14 +1628,53 @@ static WINAPI HRESULT tt_GetClosestMatchingUserLanguage(void *candidates, void *
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    void *user_h = nullptr;
-    HRESULT hr = tt_GetUserLanguages(u';', &user_h);
-    if (hr < 0) return hr;
-    hr = tt_Bcp47FindClosestLanguage(user_h, candidates, u';', out);
-    auto del = api_web<HRESULT (WINAPI *)(void *)>("combase", "WindowsDeleteString");
-    if (del && user_h) del(user_h);
-    if (hr < 0) return bcp47_make_hstr(bcp47_default_user_lang(), out);
-    return S_OK;
+    std::u16string rc;
+    if (!candidates || !bcp47_read_hstr(candidates, rc)) return E_INVALIDARG_;
+
+    std::vector<std::u16string> cand_tags;
+    for (size_t pos = 0; pos <= rc.size(); ) {
+        size_t s = rc.find(u';', pos);
+        size_t end = (s == std::u16string::npos) ? rc.size() : s;
+        std::u16string ni;
+        if (normalize_and_validate_bcp47(rc.substr(pos, end - pos), ni))
+            cand_tags.push_back(std::move(ni));
+        if (s == std::u16string::npos) break;
+        pos = s + 1;
+    }
+
+    std::u16string user_list;
+    {
+        pthread_mutex_lock(&g_bcp47_lock);
+        user_list = g_bcp47_user_langs_custom;
+        pthread_mutex_unlock(&g_bcp47_lock);
+    }
+    if (user_list.empty()) {
+        void *user_h = nullptr;
+        if (tt_GetUserLanguages(u';', &user_h) == S_OK && user_h) {
+            bcp47_read_hstr(user_h, user_list);
+            auto del = api_web<HRESULT (WINAPI *)(void *)>("combase", "WindowsDeleteString");
+            if (del) del(user_h);
+        }
+    }
+
+    std::u16string best;
+    double best_d = 2.0;
+    for (size_t pos = 0; pos <= user_list.size(); ) {
+        size_t s = user_list.find(u';', pos);
+        size_t end = (s == std::u16string::npos) ? user_list.size() : s;
+        std::u16string nu;
+        if (normalize_and_validate_bcp47(user_list.substr(pos, end - pos), nu)) {
+            for (const auto &nc : cand_tags) {
+                double d = bcp47_tag_distance(nu, nc);
+                if (d < best_d) { best_d = d; best = nc; }
+            }
+        }
+        if (s == std::u16string::npos) break;
+        pos = s + 1;
+    }
+
+    if (best.empty()) return bcp47_make_hstr(bcp47_default_user_lang(), out);
+    return bcp47_make_hstr(best, out);
 }
 static WINAPI HRESULT tt_GetRelevantLocalesFromLanguageTags(void *tags, WCHAR delim, void **out)
 {

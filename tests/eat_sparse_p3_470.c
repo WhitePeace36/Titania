@@ -234,6 +234,58 @@ static void test_esent(void)
     CHECK(pOpenTmp(ses, &cdef, 1, 0, &tmp, &tcid) == 0 && tmp != 0 && tcid != 0, "JetOpenTempTable failed");
     CHECK(pCloseTbl(ses, tmp) == 0, "JetCloseTable(tmp) failed");
 
+    /* Round 2 regressions: H1, H2, H3, M1, L1 */
+    JET_ERR_T (WINAPI *pSetIdxW)(JET_SESID_T, JET_TABLEID_T, const WCHAR *) = (void *)GetProcAddress(m, "JetSetCurrentIndexW");
+    JET_ERR_T (WINAPI *pOpenTmp3)(JET_SESID_T, const JET_COLUMNDEF_T *, ULONG, void *, ULONG, JET_TABLEID_T *, JET_COLUMNID_T *) = (void *)GetProcAddress(m, "JetOpenTempTable3");
+    JET_ERR_T (WINAPI *pGetTblColA)(JET_SESID_T, JET_TABLEID_T, const char *, void *, ULONG, ULONG) = (void *)GetProcAddress(m, "JetGetTableColumnInfoA");
+    JET_ERR_T (WINAPI *pGetColA)(JET_SESID_T, JET_DBID_T, const char *, const char *, void *, ULONG, ULONG) = (void *)GetProcAddress(m, "JetGetColumnInfoA");
+    JET_ERR_T (WINAPI *pSetSysA)(JET_INSTANCE_T *, JET_SESID_T, ULONG, ULONG_PTR, const char *) = (void *)GetProcAddress(m, "JetSetSystemParameterA");
+    JET_ERR_T (WINAPI *pGetSysA)(JET_INSTANCE_T, JET_SESID_T, ULONG, ULONG_PTR *, char *, ULONG) = (void *)GetProcAddress(m, "JetGetSystemParameterA");
+    JET_ERR_T (WINAPI *pRecSz)(JET_SESID_T, JET_TABLEID_T, void *, ULONG) = (void *)GetProcAddress(m, "JetGetRecordSize");
+    JET_ERR_T (WINAPI *pAttachInfoA)(void *, ULONG, ULONG *) = (void *)GetProcAddress(m, "JetGetAttachInfoA");
+    JET_ERR_T (WINAPI *pRetKey)(JET_SESID_T, JET_TABLEID_T, void *, ULONG, ULONG *, ULONG) = (void *)GetProcAddress(m, "JetRetrieveKey");
+
+    /* H1: unreadable non-null string pointers must fail, never crash or coerce to NULL */
+    CHECK(pSetIdxW(ses, tbl, (const WCHAR *)(uintptr_t)0x1) == -1003, "H1: JetSetCurrentIndexW(bad) should fail");
+    CHECK(pSetIdx(ses, tbl, (const char *)(uintptr_t)0x1) == -1003, "H1: JetSetCurrentIndexA(bad) should fail");
+
+    /* H2: i386 mul overflow guards */
+    JET_TABLEID_T bad_tmp = 0;
+    CHECK(pOpenTmp3(ses, &cdef, 0x20000001u, NULL, 0, &bad_tmp, &tcid) == -1003, "H2: JetOpenTempTable3 overflow should fail");
+    CHECK(pSetCols(ses, tbl, &sc, 0x0924924Au) == -1003, "H2: JetSetColumns overflow should fail");
+    CHECK(pRetCols(ses, tbl, &rc, 0x08000001u) == -1003, "H2: JetRetrieveColumns overflow should fail");
+
+    /* H3: JET_ColInfoByColid (6) passes ULONG* colid; JET_ColInfoBase (4) fills 540B JET_COLUMNBASE_A */
+    JET_COLUMNDEF_T byid = {0};
+    CHECK(pGetTblColA(ses, tbl, (const char *)&cid, &byid, sizeof(byid), 6 /* JET_ColInfoByColid */) == 0 && byid.columnid == cid,
+          "H3: JetGetTableColumnInfoA(ByColid) failed");
+    typedef struct {
+        ULONG cbStruct, columnid, coltyp;
+        WORD wCountry, langid, cp, wFiller;
+        ULONG cbMax, grbit;
+        char szBaseTableName[256], szBaseColumnName[256];
+    } JET_COLUMNBASE_A_T;
+    JET_COLUMNBASE_A_T cba = {0};
+    CHECK(sizeof(cba) == 540, "H3: JET_COLUMNBASE_A size=%zu", sizeof(cba));
+    CHECK(pGetTblColA(ses, tbl, "count", &cba, sizeof(cba), 4 /* JET_ColInfoBase */) == 0 &&
+          cba.columnid == cid && strcmp(cba.szBaseTableName, "items") == 0 && strcmp(cba.szBaseColumnName, "count") == 0,
+          "H3: JetGetTableColumnInfoA(ColInfoBase) failed");
+    memset(&cba, 0, sizeof(cba));
+    CHECK(pGetColA(ses, db, "items", "count", &cba, sizeof(cba), 4) == 0 && cba.columnid == cid,
+          "H3: JetGetColumnInfoA(ColInfoBase) failed");
+
+    /* M1: JetGetSystemParameterA preserves truncated output on JET_wrnBufferTruncated (1006) */
+    CHECK(pSetSysA(&inst, 0, 100 /* JET_paramBaseName */, 0, "abcdefghijkl") == 0, "M1: JetSetSystemParameterA failed");
+    char trunc[6] = {0};
+    CHECK(pGetSysA(inst, 0, 100, NULL, trunc, sizeof(trunc)) == 1006 && strcmp(trunc, "abcde") == 0,
+          "M1: JetGetSystemParameterA truncated='%s'", trunc);
+
+    /* L1: full 64B JET_RECSIZE + bad out-pointer checks */
+    uint64_t rsz[8] = { 99, 99, 99, 99, 99, 99, 99, 99 };
+    CHECK(pRecSz(ses, tbl, rsz, 0) == 0 && rsz[0] == 4 && rsz[4] == 1 && rsz[7] == 0, "L1: JetGetRecordSize failed");
+    CHECK(pAttachInfoA((void *)(uintptr_t)0x1, 16, NULL) == -1003, "L1: JetGetAttachInfoA(bad) failed");
+    CHECK(pRetKey(ses, tbl, (void *)(uintptr_t)0x1, 16, NULL, 0) == -1003, "L1: JetRetrieveKey(bad) failed");
+
     CHECK(pCloseTbl(ses, tbl) == 0, "JetCloseTable failed");
     CHECK(pCloseDb(ses, db, 0) == 0, "JetCloseDatabase failed");
     CHECK(pEndSes(ses, 0) == 0, "JetEndSession failed");
@@ -305,6 +357,21 @@ static void test_rasapi32(void)
     DWORD eap_cb = 0;
     CHECK(pGetEapW(NULL, NULL, L"NoSuchEntry", NULL, &eap_cb) == 623 /* ERROR_CANNOT_FIND_PHONEBOOK_ENTRY */, "RasGetEapUserDataW failed");
     CHECK(pRnaVal("ValidConn") == 0, "RnaValidateEntryName failed");
+
+    /* H6 regressions: bad string pointers + RasGetPbkPath i386 mul overflow */
+    DWORD (WINAPI *pGetHras)(LPCWSTR, LPCWSTR, HANDLE *) = (void *)GetProcAddress(m, "RasGetEntryHrasconnW");
+    DWORD (WINAPI *pQRedial)(LPCWSTR, LPCWSTR, BOOL *) = (void *)GetProcAddress(m, "RasQueryRedialOnLinkFailure");
+    DWORD (WINAPI *pClone)(LPCWSTR, LPCWSTR, LPCWSTR) = (void *)GetProcAddress(m, "DwCloneEntry");
+    DWORD (WINAPI *pCustAuthA)(LPCSTR, LPCSTR, BYTE *, DWORD *) = (void *)GetProcAddress(m, "RasGetCustomAuthDataA");
+    DWORD (WINAPI *pPbkPath)(LPCWSTR, LPWSTR, DWORD) = (void *)GetProcAddress(m, "RasGetPbkPath");
+    HANDLE rh = NULL;
+    BOOL rb = FALSE;
+    WCHAR pbuf[8] = {0};
+    CHECK(pGetHras(NULL, (LPCWSTR)(uintptr_t)0x1, &rh) == ERROR_INVALID_PARAMETER, "H6: RasGetEntryHrasconnW(bad) failed");
+    CHECK(pQRedial(NULL, (LPCWSTR)(uintptr_t)0x1, &rb) == ERROR_INVALID_PARAMETER, "H6: RasQueryRedialOnLinkFailure(bad) failed");
+    CHECK(pClone(NULL, (LPCWSTR)(uintptr_t)0x1, NULL) == ERROR_INVALID_PARAMETER, "H6: DwCloneEntry(bad) failed");
+    CHECK(pCustAuthA((LPCSTR)(uintptr_t)0x1, "x", NULL, &eap_cb) == ERROR_INVALID_PARAMETER, "H6: RasGetCustomAuthDataA(bad) failed");
+    CHECK(pPbkPath(NULL, pbuf, 0x80000001u) == ERROR_INVALID_PARAMETER, "H6: RasGetPbkPath overflow failed");
 }
 
 /* ================================================================== 3. mscms.dll */
@@ -367,6 +434,37 @@ static void test_mscms(void)
     float gamut = 0.0f;
     CHECK(pDccwCreate(&dl) == S_OK && dl != NULL && pDccwRel(dl) == S_OK, "Dccw list lifecycle failed");
     CHECK(pDccwGamut(L"sRGB.icm", &gamut) == S_OK && gamut > 0.5f, "DccwGetGamutSize failed");
+
+    /* M2 & L2 regressions: WcsEnumColorProfilesSize bad record, WcsTranslateColors FLOAT16, unreadable device */
+    BOOL (WINAPI *pEnumSz)(DWORD, void *, DWORD *) = (void *)GetProcAddress(m, "WcsEnumColorProfilesSize");
+    HANDLE (WINAPI *pOpenProfW)(void *, DWORD, DWORD, DWORD) = (void *)GetProcAddress(m, "OpenColorProfileW");
+    BOOL (WINAPI *pCloseProf)(HANDLE) = (void *)GetProcAddress(m, "CloseColorProfile");
+    HANDLE (WINAPI *pCreateXform)(HANDLE *, DWORD, DWORD *, DWORD, DWORD, DWORD) = (void *)GetProcAddress(m, "CreateMultiProfileTransform");
+    BOOL (WINAPI *pDelXform)(HANDLE) = (void *)GetProcAddress(m, "DeleteColorTransform");
+    BOOL (WINAPI *pWcsTrans)(HANDLE, DWORD, DWORD, DWORD, DWORD, void *, DWORD, DWORD, DWORD, void *) = (void *)GetProcAddress(m, "WcsTranslateColors");
+
+    DWORD esz = 99;
+    CHECK(!pEnumSz(0, (void *)(uintptr_t)0x1, &esz), "M2: WcsEnumColorProfilesSize(bad) should fail");
+    CHECK(!pGetDefSz(0, (LPCWSTR)(uintptr_t)0x1, 1, 1, 0, &esz), "L2: WcsGetDefaultColorProfileSize(bad) should fail");
+    if (pOpenProfW && pCloseProf && pCreateXform && pDelXform && pWcsTrans) {
+        typedef struct { DWORD dwType; void *pProfileData; DWORD cbDataSize; } PROF_T;
+        WCHAR srgb[] = L"sRGB Color Space Profile.icm";
+        PROF_T pr = { 1 /* PROFILE_FILENAME */, srgb, sizeof(srgb) };
+        HANDLE hp = pOpenProfW(&pr, 1 /* PROFILE_READ */, 1, 3 /* OPEN_EXISTING */);
+        if (hp) {
+            HANDLE hs[2] = { hp, hp };
+            DWORD intents[2] = { 0, 0 };
+            HANDLE hx = pCreateXform(hs, 2, intents, 2, 0, 0);
+            if (hx) {
+                uint16_t in_f16[3] = { 0x3C00u, 0x3800u, 0x0000u }; /* 1.0, 0.5, 0.0 */
+                uint16_t out_f16[3] = { 0, 0, 0 };
+                CHECK(pWcsTrans(hx, 1, 3, 7 /* COLOR_FLOAT16 */, sizeof(in_f16), in_f16, 3, 7, sizeof(out_f16), out_f16) &&
+                      out_f16[0] != 0 && out_f16[1] != 0, "M2: WcsTranslateColors(COLOR_FLOAT16) failed (out=0x%x,0x%x)", out_f16[0], out_f16[1]);
+                pDelXform(hx);
+            }
+            pCloseProf(hp);
+        }
+    }
 }
 
 /* ================================================================== 4. t2embed.dll */
@@ -432,6 +530,13 @@ static void test_coremessaging_and_twinapi(void)
         CHECK(pBufShare(b1, &b2) == S_OK && b2 == b1, "MsgBufferShare failed");
         CHECK(pMsgRel(b2) == S_OK && pMsgRel(b1) == S_OK, "MsgRelease failed");
         CHECK(pCallSend(NULL, 1, 2) == E_NOTIMPL, "CoreUICallSend CDECL failed");
+
+        /* H4 regression: MsgStringCreateStack cch*2 / bytes+2 overflow on i386 */
+        HRESULT (WINAPI *pStrStack)(void *, DWORD, const WCHAR *, DWORD) = (void *)GetProcAddress(cm, "MsgStringCreateStack");
+        WCHAR sbuf[16] = {0};
+        CHECK(pStrStack(sbuf, sizeof(sbuf), L"hi", 0x7FFFFFFFu) == E_INVALIDARG, "H4: MsgStringCreateStack(0x7FFFFFFF) failed");
+        CHECK(pStrStack(sbuf, sizeof(sbuf), L"hi", 0x80000001u) == E_INVALIDARG, "H4: MsgStringCreateStack(0x80000001) failed");
+        CHECK(pStrStack(sbuf, sizeof(sbuf), L"ok", 2) == S_OK && wcscmp(sbuf, L"ok") == 0, "H4: MsgStringCreateStack valid failed");
     }
 
     HMODULE ta = LoadLibraryA("twinapi.appcore.dll");
@@ -467,6 +572,16 @@ static void test_coremessaging_and_twinapi(void)
         uint64_t elap = 999999;
         CHECK(pTmInit(&tm) == 0 && tm != NULL && pTmStart(tm, 10000000ULL) == 0 && pTmElap(tm, &elap) == 0 && pTmClean(tm) == 0,
               "PsmTimer lifecycle failed");
+
+        /* M3 regressions: PsmTimerStart saturation + PsmRegister*Notification bad out-ptr probe */
+        LONG (WINAPI *pTmRem)(void *, uint64_t *) = (void *)GetProcAddress(ta, "PsmTimerRemainingResourceTimeGet");
+        LONG (WINAPI *pPsmReg)(void *, void *, void **) = (void *)GetProcAddress(ta, "PsmRegisterAppStateChangeNotification");
+        tm = NULL;
+        uint64_t rem = 0;
+        CHECK(pTmInit(&tm) == 0 && pTmStart(tm, UINT64_MAX) == 0 && pTmRem(tm, &rem) == 0 && rem > 1000000ULL && pTmClean(tm) == 0,
+              "M3: PsmTimerStart saturation failed (rem=%llu)", (unsigned long long)rem);
+        CHECK(pPsmReg((void *)(uintptr_t)0x1000, NULL, (void **)(uintptr_t)0x1) == (LONG)0xC000000D,
+              "M3: PsmRegisterAppStateChangeNotification(bad reg) failed");
     }
 }
 
@@ -528,6 +643,26 @@ static void test_bcp47langs(void)
         CHECK(pSetOvr(h_en) == S_OK && pGetOvr(&h_out) == S_OK && wcscmp(pRawStr(h_out, NULL), L"en-US") == 0, "AppLanguageOverride failed");
         pDelStr(h_out);
         CHECK(pClrOvr() == S_OK, "ClearApplicationLanguageOverride failed");
+
+        /* H5 & M5 regressions: bad HSTRING probe + multi-language GetClosestMatchingUserLanguage */
+        HRESULT (WINAPI *pSetUL)(void *, DWORD) = (void *)GetProcAddress(m, "SetUserLanguagesInternal");
+        HRESULT (WINAPI *pClosest)(void *, void **) = (void *)GetProcAddress(m, "GetClosestMatchingUserLanguage");
+        BOOL bad_wf = TRUE;
+        void *bad_out = NULL;
+        CHECK(pWellFormed((void *)(uintptr_t)0x1, &bad_wf) == S_OK && bad_wf == FALSE, "H5: Bcp47IsWellFormed(bad) failed");
+        CHECK(pNorm((void *)(uintptr_t)0x1, &bad_out) == E_INVALIDARG, "H5: Bcp47Normalize(bad) failed");
+
+        void *h_ul = NULL, *h_cands = NULL, *h_best = NULL;
+        pCreateStr(L"de-DE;en-US", 11, &h_ul);
+        pCreateStr(L"fr-FR;de-AT;ja-JP", 17, &h_cands);
+        CHECK(pSetUL(h_ul, 0) == S_OK && pClosest(h_cands, &h_best) == S_OK &&
+              wcscmp(pRawStr(h_best, NULL), L"de-AT") == 0, "M5: GetClosestMatchingUserLanguage multi-lang failed");
+        if (h_best) pDelStr(h_best);
+        pDelStr(h_ul);
+        pDelStr(h_cands);
+        pCreateStr(L"", 0, &h_ul);
+        pSetUL(h_ul, 0);
+
         pDelStr(h_en);
         pDelStr(h_ar);
     }
@@ -589,6 +724,19 @@ static void test_activeds(void)
     VARIANT sdvar;
     VariantInit(&sdvar);
     CHECK(pConvSD(NULL, NULL, 0, NULL, 0, &sdvar) == (HRESULT)0x80005008 /* E_ADS_BAD_PARAMETER */, "ConvertSecDescriptorToVariant(NULL) failed");
+
+    /* M4 regression: bad bstrVal / strVal pointers must fail without faulting */
+    VARIANT badv;
+    VariantInit(&badv);
+    badv.vt = VT_BSTR;
+    badv.bstrVal = (BSTR)(uintptr_t)0x1;
+    ADSVALUE_T *bad_av = NULL;
+    DWORD bad_n = 0;
+    CHECK(pV2A(&badv, 1, &bad_av, &bad_n) == (HRESULT)0x80005008, "M4: PropVariantToAdsType(bad bstrVal) failed");
+    ADSVALUE_T bad_in = {0};
+    bad_in.dwType = 3 /* ADSTYPE_CASE_IGNORE_STRING */;
+    bad_in.strVal = (WCHAR *)(uintptr_t)0x1;
+    CHECK(pA2V(&bad_in, 1, &vout) == (HRESULT)0x80005008, "M4: AdsTypeToPropVariant(bad strVal) failed");
 }
 
 /* ================================================================== 9. srvcli.dll */

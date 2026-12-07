@@ -135,18 +135,33 @@ template <typename T> DWORD enum_none(T *buf, DWORD *cb, DWORD *count, bool (*si
     return 0;
 }
 
-/* strings: W as is, A converted from the ANSI code page (NULL stays NULL) */
+/* strings: W as is, A converted from the ANSI code page (NULL stays NULL; unreadable -> invalid=true) */
+static const char *probe_ras_astr(const char *s, bool *invalid)
+{
+    *invalid = false;
+    if (!s) return nullptr;
+    size_t len = 0;
+    if (!tt_safe_strnlen(s, 1, 32768, &len)) { *invalid = true; return nullptr; }
+    return s;
+}
 struct wstr {
-    tt::A16 a; const WCHAR *w;
-    explicit wstr(const WCHAR *s) : a(nullptr), w(s) {}
-    explicit wstr(const char *s) : a(s), w(a.c_str()) {}
+    bool invalid; tt::A16 a; const WCHAR *w;
+    explicit wstr(const WCHAR *s) : invalid(false), a(nullptr), w(s)
+    {
+        size_t len = 0;
+        if (s && !tt_safe_wcsnlen(s, 32768, &len)) { w = nullptr; invalid = true; }
+    }
+    explicit wstr(const char *s) : invalid(false), a(probe_ras_astr(s, &invalid)), w(a.c_str()) {}
     operator const WCHAR *() const { return w; }
 };
 
 /* a phonebook path (NULL or "": the system's) must name a file; it is not read: it holds no entry this machine dials */
 DWORD book_check(const WCHAR *book)
 {
-    if (!book || !*book) return 0;
+    if (!book) return 0;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(book, 32768, &len)) return ERROR_INVALID_PARAMETER;
+    if (!len) return 0;
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     DWORD a = ((gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(book);
     return a == 0xFFFFFFFF || (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) ? ERROR_CANNOT_OPEN_PHONEBOOK : 0;
@@ -779,6 +794,7 @@ template <typename C> static DWORD get_custom_auth_data(const C *book, const C *
     (void)buf;
     if (!entry || !cb || !tt_mem_writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
     DWORD e = book_check(wb);
     if (e) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
@@ -794,6 +810,7 @@ template <typename C> static DWORD get_eap_user_data(HANDLE token, const C *book
     (void)token; (void)buf;
     if (!cb || !tt_mem_writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
     DWORD e = book_check(wb);
     if (e) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
@@ -809,6 +826,7 @@ template <typename C> static DWORD set_eap_user_data(HANDLE token, const C *book
     (void)token;
     if (cb && (!buf || !tt_mem_readable(buf, cb))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
     DWORD e = book_check(wb);
     if (e) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
@@ -834,6 +852,7 @@ template <typename C> static DWORD get_eap_user_identity(const C *book, const C 
     if (!id || !tt_mem_writable(id, sizeof(*id))) return ERROR_INVALID_PARAMETER;
     *id = nullptr;
     wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
     DWORD e = book_check(wb);
     if (e) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
@@ -850,6 +869,7 @@ template <typename C> static DWORD get_subentry_props(const C *book, const C *en
     (void)sub; (void)props; (void)dev_cfg; (void)cb_dev;
     if (!entry || !cb_props || !tt_mem_writable(cb_props, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
     DWORD e = book_check(wb);
     if (e) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
@@ -883,7 +903,8 @@ static WINAPI DWORD tt_RasGetEntryHrasconnW(const WCHAR *book, const WCHAR *entr
     *h = nullptr;
     DWORD e = book_check(book);
     if (e) return e;
-    if (!entry || !*entry) return ERROR_INVALID_PARAMETER;
+    size_t elen = 0;
+    if (!entry || !tt_safe_wcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&ras_conn_lock);
     for (const auto &c : ras_conns) {
         size_t i = 0;
@@ -958,7 +979,8 @@ static WINAPI DWORD tt_RasQueryRedialOnLinkFailure(const WCHAR *book, const WCHA
     *redial = FALSE;
     DWORD e = book_check(book);
     if (e) return e;
-    if (!entry || !*entry) return ERROR_INVALID_PARAMETER;
+    size_t elen = 0;
+    if (!entry || !tt_safe_wcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
     return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
 }
 
@@ -1002,10 +1024,11 @@ static WINAPI DWORD tt_DDMUpdateProtocolConfigInfoFromEntry(void *a1, void *a2) 
 
 static WINAPI DWORD tt_DwCloneEntry(const WCHAR *book, const WCHAR *src, const WCHAR *dst)
 {
-    (void)dst;
+    size_t slen = 0, dlen = 0;
     DWORD e = book_check(book);
     if (e) return e;
-    if (!src || !*src) return ERROR_INVALID_PARAMETER;
+    if (!src || !tt_safe_wcsnlen(src, 32768, &slen) || !slen) return ERROR_INVALID_PARAMETER;
+    if (dst && !tt_safe_wcsnlen(dst, 32768, &dlen)) return ERROR_INVALID_PARAMETER;
     return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
 }
 static WINAPI DWORD tt_DwEnumEntryDetails(const WCHAR *book, void *details, DWORD *cb, DWORD *count)
@@ -1070,7 +1093,9 @@ static WINAPI DWORD tt_RasGetPCscf(HANDLE h, void *buf, DWORD *cb)
 static WINAPI DWORD tt_RasGetPbkPath(const WCHAR *book, WCHAR *out, DWORD cch)
 {
     (void)book;
-    if (!out || !cch || !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!out || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
+        return ERROR_INVALID_PARAMETER;
     out[0] = 0;
     return ERROR_CANNOT_OPEN_PHONEBOOK;
 }

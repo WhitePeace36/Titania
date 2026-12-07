@@ -282,7 +282,7 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     ULONG ulPrivs, ULONG *pulStatus, void *lpfnReadFromStream, void *lpvReadStream,
     LPWSTR szWinFamilyName, LPSTR szMacFamilyName, void *pTTLoadInfo)
 {
-    (void)ulFlags; (void)ulPrivs; (void)szWinFamilyName; (void)szMacFamilyName; (void)pTTLoadInfo;
+    (void)ulFlags; (void)ulPrivs; (void)pTTLoadInfo;
     NTSTATUS st = 0;
     if (!phFontReference || !tt_probe_write_range(phFontReference, sizeof(HANDLE), &st)) return T2_E_INVALIDPARAM;
     if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
@@ -474,9 +474,9 @@ static WINAPI LONG tt_TTCharToUnicode(HDC hdc, UCHAR *pucCharCodes, ULONG ulChar
     (void)ulFlags;
     if (!valid_dc(hdc)) return T2_E_HDCINVALID;
     NTSTATUS st = 0;
-    if (!pucCharCodes || !ulCharCodeSize || !tt_probe_read_range(pucCharCodes, ulCharCodeSize, &st))
+    if (!pucCharCodes || !ulCharCodeSize || ulCharCodeSize > 0x7FFFFFFFu || !tt_probe_read_range(pucCharCodes, ulCharCodeSize, &st))
         return T2_E_INVALIDPARAM;
-    if (!pusShortCodes || !ulShortCodeSize ||
+    if (!pusShortCodes || !ulShortCodeSize || ulShortCodeSize > 0x7FFFFFFFu ||
         ulShortCodeSize > SIZE_MAX / sizeof(USHORT) ||
         !tt_probe_write_range(pusShortCodes, (size_t)ulShortCodeSize * sizeof(USHORT), &st))
         return T2_E_INVALIDPARAM;

@@ -1991,7 +1991,7 @@ static WINAPI HRESULT tt_TeredoExtAcquireTeredoConsumerHandle(HANDLE *out_handle
     *out_handle = nullptr;
     tt::ScopedLock l(teredo_lock);
     uintptr_t h = next_teredo_handle++;
-    if (!h) h = next_teredo_handle = 0x54455201u;
+    if (!h) { h = 0x54455201u; next_teredo_handle = 0x54455202u; }
     teredo_handles.push_back(h);
     *out_handle = (HANDLE)h;
     return S_OK;
@@ -2012,7 +2012,7 @@ static WINAPI HRESULT tt_TeredoExtReleaseTeredoConsumerHandle(HANDLE handle)
 
 static WINAPI HRESULT tt_winnet_DllGetActivationFactory(HSTRING classid, tt::IActivationFactory **factory)
 {
-    if (!factory) return E_POINTER;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
     *factory = nullptr;
     if (!classid) return E_INVALIDARG;
     return CLASS_E_CLASSNOTAVAILABLE_;
@@ -2020,7 +2020,7 @@ static WINAPI HRESULT tt_winnet_DllGetActivationFactory(HSTRING classid, tt::IAc
 
 static WINAPI HRESULT tt_hostname_DllGetActivationFactory(HSTRING classid, tt::IActivationFactory **factory)
 {
-    if (!factory) return E_POINTER;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
     *factory = nullptr;
     if (!classid) return E_INVALIDARG;
     std::u16string cls = hstr_to_u16(classid);
@@ -2033,7 +2033,7 @@ static WINAPI HRESULT tt_hostname_DllGetActivationFactory(HSTRING classid, tt::I
 
 static WINAPI HRESULT tt_conn_DllGetActivationFactory(HSTRING classid, tt::IActivationFactory **factory)
 {
-    if (!factory) return E_POINTER;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
     *factory = nullptr;
     if (!classid) return E_INVALIDARG;
     if (hstr_to_u16(classid) == u"Windows.Networking.Connectivity.NetworkInformation")
@@ -2043,7 +2043,7 @@ static WINAPI HRESULT tt_conn_DllGetActivationFactory(HSTRING classid, tt::IActi
 
 static WINAPI HRESULT tt_winrt_net_DllGetClassObject(const GUID *, const GUID *, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     return CLASS_E_CLASSNOTAVAILABLE_;
 }

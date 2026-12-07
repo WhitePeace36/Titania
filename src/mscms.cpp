@@ -1850,6 +1850,36 @@ DWORD wcs_cdt_bytes_per_channel(DWORD cdt)
     }
 }
 
+double f16_to_f64(uint16_t h)
+{
+    uint32_t sign = (h >> 15) & 1u;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t frac = h & 0x03FFu;
+    double val = 0.0;
+    if (exp == 0) val = ldexp((double)frac, -24);
+    else if (exp == 31) val = frac ? 0.0 : 1e30;
+    else val = ldexp((double)(0x0400u | frac), (int)exp - 25);
+    return sign ? -val : val;
+}
+
+uint16_t f64_to_f16(double d)
+{
+    float f = (float)d;
+    uint32_t bits = 0;
+    memcpy(&bits, &f, 4);
+    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    int32_t exp = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return sign;
+        mant |= 0x800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        return (uint16_t)(sign | (mant >> shift));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint16_t)exp << 10) | (uint16_t)(mant >> 13));
+}
+
 double wcs_read_channel(const BYTE *p, DWORD cdt, DWORD ch)
 {
     switch (cdt) {
@@ -1857,6 +1887,7 @@ double wcs_read_channel(const BYTE *p, DWORD cdt, DWORD ch)
     case 2: { uint16_t v = 0; memcpy(&v, p + (size_t)ch * 2, 2); return v / 65535.0; }
     case 3: { float v = 0.0f; memcpy(&v, p + (size_t)ch * 4, 4); return (double)v; }
     case 4: { int16_t v = 0; memcpy(&v, p + (size_t)ch * 2, 2); return v / 8192.0; }
+    case 7: { uint16_t v = 0; memcpy(&v, p + (size_t)ch * 2, 2); return f16_to_f64(v); }
     default: return 0.0;
     }
 }
@@ -1869,6 +1900,7 @@ void wcs_write_channel(BYTE *p, DWORD cdt, DWORD ch, double val)
     case 2: { uint16_t v = (uint16_t)llround(cl * 65535.0); memcpy(p + (size_t)ch * 2, &v, 2); break; }
     case 3: { float v = (float)val; memcpy(p + (size_t)ch * 4, &v, 4); break; }
     case 4: { int16_t v = (int16_t)std::clamp<long long>(llround(val * 8192.0), -32768, 32767); memcpy(p + (size_t)ch * 2, &v, 2); break; }
+    case 7: { uint16_t v = f64_to_f16(val); memcpy(p + (size_t)ch * 2, &v, 2); break; }
     default: break;
     }
 }
@@ -1896,7 +1928,12 @@ static WINAPI BOOL tt_WcsSetUsePerUserProfiles(LPCWSTR device, DWORD cls, BOOL u
 
 static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, int type, int sub, DWORD id, DWORD *size)
 {
-    if (scope < 0 || scope > 1 || !size || !tt_mem_writable(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t dlen = 0;
+    if (scope < 0 || scope > 1 || !size || !tt_mem_writable(size, sizeof(*size)) ||
+        (device && !tt_safe_wcsnlen(device, 32768, &dlen))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::string k = wcs_profile_key(scope, device, type, sub, id);
     tt::ScopedLock lk(g_cms_lock);
     auto it = g_wcs_default_profiles.find(k);
@@ -1910,7 +1947,11 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfileSize(int scope, LPCWSTR device, i
 
 static WINAPI BOOL tt_WcsGetDefaultColorProfile(int scope, LPCWSTR device, int type, int sub, DWORD id, DWORD size, LPWSTR buf)
 {
-    if (scope < 0 || scope > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t dlen = 0;
+    if (scope < 0 || scope > 1 || (device && !tt_safe_wcsnlen(device, 32768, &dlen))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::u16string prof = u"" SRGB_NAME;
     {
         std::string k = wcs_profile_key(scope, device, type, sub, id);
@@ -1928,16 +1969,20 @@ static WINAPI BOOL tt_WcsGetDefaultColorProfile(int scope, LPCWSTR device, int t
 
 static WINAPI BOOL tt_WcsSetDefaultColorProfile(int scope, LPCWSTR device, int type, int sub, DWORD id, LPCWSTR profile_name)
 {
-    if (scope < 0 || scope > 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t dlen = 0, plen = 0;
+    if (scope < 0 || scope > 1 || (device && !tt_safe_wcsnlen(device, 32768, &dlen))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::string k = wcs_profile_key(scope, device, type, sub, id);
-    tt::ScopedLock lk(g_cms_lock);
     if (!profile_name) {
+        tt::ScopedLock lk(g_cms_lock);
         g_wcs_default_profiles.erase(k);
         return TRUE;
     }
-    if (!tt_mem_readable(profile_name, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string p;
-    for (size_t i = 0; i < 512 && profile_name[i]; i++) p.push_back((char16_t)profile_name[i]);
+    if (!tt_safe_wcsnlen(profile_name, 512, &plen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string p((const char16_t *)profile_name, plen);
+    tt::ScopedLock lk(g_cms_lock);
     if (p.empty()) g_wcs_default_profiles.erase(k);
     else g_wcs_default_profiles[k] = std::move(p);
     return TRUE;
@@ -1962,7 +2007,10 @@ static WINAPI BOOL tt_WcsEnumColorProfilesSize(DWORD scope, ENUMTYPEW_ *record, 
         return FALSE;
     }
     DWORD sz = 0;
-    tt_EnumColorProfilesW(nullptr, record, nullptr, &sz, nullptr);
+    if (!tt_EnumColorProfilesW(nullptr, record, nullptr, &sz, nullptr) &&
+        tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) {
+        return FALSE;
+    }
     *size = sz;
     return TRUE;
 }
@@ -2120,12 +2168,17 @@ static WINAPI HANDLE tt_WcsOpenColorProfileA(PROFILE_ *cdmp, PROFILE_ *camp, PRO
 static WINAPI HANDLE tt_WcsCreateIccProfile(HANDLE wcs_profile, DWORD options)
 {
     (void)options;
-    ProfileObj *src = get_profile(wcs_profile);
-    if (!src) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    std::vector<BYTE> copied;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        ProfileObj *src = get_profile(wcs_profile);
+        if (!src) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+        copied = (src->data.size() >= 132 && memcmp(src->data.data() + 36, "acsp", 4) == 0)
+               ? src->data : build_srgb_icc_profile();
+    }
     auto *p = new ProfileObj();
     p->access = PROFILE_READ_;
-    p->data = (src->data.size() >= 132 && memcmp(src->data.data() + 36, "acsp", 4) == 0)
-            ? src->data : build_srgb_icc_profile();
+    p->data = std::move(copied);
     return register_profile(p);
 }
 
@@ -2636,18 +2689,19 @@ static WINAPI BOOL tt_SpoolerCopyFileEvent(LPWSTR printer, LPWSTR key, DWORD eve
 static WINAPI HANDLE tt_OpenDisplay(LPCWSTR machine, LPCWSTR name, DWORD access, DWORD flags)
 {
     (void)access; (void)flags;
-    if (machine && tt_mem_readable(machine, sizeof(WCHAR)) && machine[0]) {
-        tt_set_last_error(ERROR_NOT_SUPPORTED);
-        return nullptr;
+    size_t mlen = 0, nlen = 0;
+    if (machine) {
+        if (!tt_safe_wcsnlen(machine, 32768, &mlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        if (mlen > 0) { tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
     }
-    if (!name || !tt_mem_readable(name, sizeof(WCHAR)) || !name[0]) {
+    if (!name || !tt_safe_wcsnlen(name, 32768, &nlen) || !nlen) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     tt::U8 u(name);
     tt::ScopedLock lk(g_cms_lock);
     uintptr_t h = g_next_display++;
-    if (!h) h = g_next_display = 0x44530001u;
+    if (!h) { h = 0x44530001u; g_next_display = 0x44530002u; }
     g_displays[h] = u.c_str();
     return (HANDLE)h;
 }
@@ -2675,8 +2729,12 @@ static WINAPI BOOL tt_DeviceRenameEvent(LPCWSTR old_name, LPCWSTR new_name, DWOR
 
 static WINAPI BOOL tt_InternalGetDeviceConfig(LPCWSTR machine, LPCWSTR device, DWORD cls, DWORD type, void *data, DWORD *size)
 {
-    if (machine && tt_mem_readable(machine, sizeof(WCHAR)) && machine[0]) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    if (!device || !tt_mem_readable(device, sizeof(WCHAR)) || !size || !tt_mem_writable(size, sizeof(*size))) {
+    size_t mlen = 0, dlen = 0;
+    if (machine) {
+        if (!tt_safe_wcsnlen(machine, 32768, &mlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (mlen > 0) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    }
+    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen) || !size || !tt_mem_writable(size, sizeof(*size))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2702,8 +2760,12 @@ static WINAPI BOOL tt_InternalGetDeviceConfig(LPCWSTR machine, LPCWSTR device, D
 
 static WINAPI BOOL tt_InternalSetDeviceConfig(LPCWSTR machine, LPCWSTR device, DWORD cls, DWORD type, void *data, DWORD size)
 {
-    if (machine && tt_mem_readable(machine, sizeof(WCHAR)) && machine[0]) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    if (!device || !tt_mem_readable(device, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t mlen = 0, dlen = 0;
+    if (machine) {
+        if (!tt_safe_wcsnlen(machine, 32768, &mlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (mlen > 0) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    }
+    if (!device || !tt_safe_wcsnlen(device, 32768, &dlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size && (!data || !tt_mem_readable(data, size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size > 16u * 1024u * 1024u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt::U8(device).c_str();
@@ -2843,7 +2905,7 @@ static WINAPI HRESULT tt_DccwCreateDisplayProfileAssociationList(void **list)
     if (!list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
     tt::ScopedLock lk(g_cms_lock);
     uintptr_t h = g_next_dccw_list++;
-    if (!h) h = g_next_dccw_list = 0x44430001u;
+    if (!h) { h = 0x44430001u; g_next_dccw_list = 0x44430002u; }
     g_dccw_lists[h] = true;
     *list = (void *)h;
     return S_OK;
