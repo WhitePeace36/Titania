@@ -384,3 +384,5 @@ tests/p1_2_audio_dmusic_480.c ^p1_2_audio_dmusic_480\b
 src/mf_video_classes.cpp ^(p1_4_video_mf_482|mfplat|mfsession|wmvcore|export_parity|builtin)\b
 tests/p1_4_video_mf_482.c ^p1_4_video_mf_482\b
 tests/hardening_safe_cstrnlen_part2_485.c ^hardening_safe_cstrnlen_part2_485\b
+src/dshow_classes.cpp   ^(p1_4_video_dshow_483|dshow|export_parity|builtin)\b
+tests/p1_4_video_dshow_483.c ^p1_4_video_dshow_483\b

@@ -92,6 +92,7 @@ const char *const image_dlls[] = {
     "d3d10_1", "d3drm", "d3dcompiler_47", "ddraw", "dinput8", "dxcore", "winmm", "mmdevapi", "audioses", "avrt", "ksuser", "httpapi", "msacm32", "dsound", "xaudio2_8", "xaudio2_9", "hrtfapo", "quartz", "qedit", "msdmo", "msvfw32", "avifil32", "avicap32", "hid", "winusb",
     "dmusic32", "dmusic", "dmime", "dmloader", "dmsynth", "dmstyle", "dmband", "dmcompos", "dmscript", "dswave",
     "midimap", "msacm32.drv", "imaadp32.acm", "msadp32.acm", "msg711.acm", "msgsm32.acm", "l3codeca.acm",
+    "amstream", "devenum", "qcap", "qasf", "qdvd", "l3codecx.ax", "vidreszr", "wmp", "ksproxy.ax", "strmdll",
     "mcicda", "mciseq", "mciwave", "iccvid", "ir50_32", "iyuv_32", "msrle32", "msvidc32", "mciavi32", "mciqtz32",
     "dplay", "dplayx", "dpnet", "dpnaddr", "dpnlobby", "dpnhpast", "dpnhupnp", "dpvoice", "dpwsockx",
     "xinput1_4", "xinput9_1_0", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "icmp", "sensapi", "qwave", "rasapi32", "tapi32", "wlanapi", "fwpuclnt", "hnetcfg", "webservices", "windows.networking", "windows.networking.connectivity", "windows.networking.hostname", "netprofm",

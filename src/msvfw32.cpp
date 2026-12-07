@@ -3221,6 +3221,7 @@ static WINAPI void tt_StretchDIB(BITMAPINFOHEADER_ *biDst, void *lpDst, int DstX
                                  BITMAPINFOHEADER_ *biSrc, void *lpSrc, int SrcX, int SrcY, int SrcXE, int SrcYE)
 {
     if (!biDst || !lpDst || !biSrc || !lpSrc) return;
+    if (!tt_mem_readable(biDst, sizeof(*biDst)) || !tt_mem_readable(biSrc, sizeof(*biSrc))) return;
     if (biDst->biCompression != BI_RGB_ || biSrc->biCompression != BI_RGB_) return;
     if (biDst->biBitCount != biSrc->biBitCount) return;
     if (biDst->biBitCount != 8 && biDst->biBitCount != 16 && biDst->biBitCount != 24 && biDst->biBitCount != 32) return;
@@ -3230,6 +3231,7 @@ static WINAPI void tt_StretchDIB(BITMAPINFOHEADER_ *biDst, void *lpDst, int DstX
     uint32_t sw = 0, sh = 0, dw = 0, dh = 0;
     if (!dib_image_bytes(biSrc, &src_bytes, &src_stride, &sw, &sh)) return;
     if (!dib_image_bytes(biDst, &dst_bytes, &dst_stride, &dw, &dh)) return;
+    if (!tt_mem_readable(lpSrc, src_bytes) || !tt_mem_writable(lpDst, dst_bytes)) return;
 
     bool src_td = biSrc->biHeight < 0;
     bool dst_td = biDst->biHeight < 0;
@@ -3260,6 +3262,13 @@ static WINAPI void tt_StretchDIB(BITMAPINFOHEADER_ *biDst, void *lpDst, int DstX
             memcpy(drow + (size_t)out_x * bpp, srow + (size_t)sx * bpp, bpp);
         }
     }
+}
+
+/* Legacy 16-to-32-bit Installable Compression Manager thunk entry point (undocumented) */
+static WINAPI LRESULT tt_ICMThunk(DWORD arg1, DWORD arg2, DWORD arg3, DWORD arg4)
+{
+    (void)arg1; (void)arg2; (void)arg3; (void)arg4;
+    return ICERR_UNSUPPORTED_;
 }
 
 /* ------------------------------------------------------------------ Preview File Dialogs */
@@ -3395,6 +3404,7 @@ TT_EXPORTS("msvfw32", msvfw32,
     TT_X(ICInfo),
     TT_X(ICInstall),
     TT_X(ICLocate),
+    TT_X(ICMThunk),
     TT_X(ICOpen),
     TT_X(ICOpenFunction),
     TT_X(ICRemove),

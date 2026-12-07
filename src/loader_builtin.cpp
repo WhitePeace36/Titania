@@ -83,6 +83,9 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "opengl32", "opengl32" }, { "glu32", "glu32" }, { "d3d10", "d3d10" }, { "d3d10_1", "d3d10" }, { "d3drm", "d3drm" },
     /* media and input */
     { "winmm", "winmm" }, { "mmdevapi", "mmdevapi" }, { "audioses", "audioses" }, { "avrt", "avrt" }, { "ksuser", "ksuser" }, { "httpapi", "httpapi" }, { "msacm32", "msacm32" }, { "dsound", "dsound" }, { "quartz", "quartz" }, { "qedit", "qedit" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "hid" }, { "winusb", "winusb" }, { "xinput1_1", "xinput" },
+    /* DirectShow / WMP / KS proxy COM & streaming builtins (src/dshow_classes.cpp) */
+    { "amstream", "amstream" }, { "devenum", "devenum" }, { "qcap", "qcap" }, { "qasf", "qasf" }, { "qdvd", "qdvd" },
+    { "l3codecx.ax", "l3codecx.ax" }, { "vidreszr", "vidreszr" }, { "wmp", "wmp" }, { "ksproxy.ax", "ksproxy.ax" }, { "strmdll", "strmdll" },
     /* audio/video multimedia drivers (src/mm_drivers.cpp, src/vfw_codecs.cpp) */
     { "dmusic32", "dmusic32" }, { "midimap", "midimap" }, { "msacm32.drv", "msacm32.drv" },
     /* DirectMusic & DirectSoundWave (src/dmusic.cpp) */
