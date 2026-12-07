@@ -340,3 +340,13 @@ src/process_env.cpp     ^(realgame_bdo_heap_464|process|rtl|ntdll|kernelext)\b
 tests/realgame_bdo_heap_464.c ^realgame_bdo_heap_464\b
 tests/deadlock_smoothness_465.c ^deadlock_smoothness_465\b
 tests/realgame_gw2_cef_466.c ^realgame_gw2_cef_466\b
+tests/eat_sparse_p0_467.c ^eat_sparse_p0_467\b
+src/cfgmgr32_ext.cpp    ^(eat_sparse_p0_467|setupapi|export_parity|builtin)\b
+src/tdh.cpp             ^(eat_sparse_p0_467|etw|export_parity|builtin)\b
+src/wevtapi.cpp         ^(eat_sparse_p0_467|eventlog|export_parity|builtin)\b
+src/wintrust_cat.cpp    ^(eat_sparse_p0_467|wintrust_cryptnet|authenticode|export_parity|builtin)\b
+src/crypt_sip.cpp       ^(eat_sparse_p0_467|wintrust_cryptnet|authenticode|export_parity|builtin)\b
+src/licensing.cpp       ^(eat_sparse_p0_467|licensing|export_parity|builtin)\b
+src/dbgeng.cpp          ^(eat_sparse_p0_467|ntdll_ext_433|export_parity|builtin)\b
+src/mpr.cpp             ^(eat_sparse_p0_467|p2_sec_439|export_parity|builtin)\b
+src/shell_ext.cpp       ^(eat_sparse_p0_467|shelllink|export_parity|builtin)\b

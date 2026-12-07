@@ -1413,6 +1413,16 @@ static WINAPI HRESULT tt_DebugConnect(const char *remote_options, const IID_ *ri
     return E_NOTIMPL;
 }
 
+static WINAPI HRESULT tt_DebugConnectWide(const WCHAR *remote_options, const IID_ *riid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    size_t len = 0;
+    if (!tt_safe_strnlen(remote_options, 2, 4096, &len) || !len || !riid || !tt_mem_readable(riid, sizeof *riid))
+        return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
 static WINAPI HRESULT tt_DebugExtensionInitialize(ULONG *pVersion, ULONG *pFlags)
 {
     if (!pVersion || !tt_mem_writable(pVersion, sizeof *pVersion) ||
@@ -1427,4 +1437,5 @@ TT_EXPORTS("dbgeng", dbgeng,
     TT_X(DebugCreate),
     TT_X(DebugCreateEx),
     TT_X(DebugConnect),
+    TT_X(DebugConnectWide),
     TT_X(DebugExtensionInitialize))

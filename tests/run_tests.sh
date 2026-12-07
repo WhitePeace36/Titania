@@ -1737,6 +1737,7 @@ run "p3_kernel_sat_445 (esent, mscms, atl/Registrar, atlthunk W^X, powrprof, icu
 run "p3_ui_core_446 (msftedit/riched20 CreateTextServices + IIDs, user32 112, gdi32 46, imm32 62, uxtheme 36, dwmapi 13, comctl32 16, usp10 3, msimg32 2)" "P3_UI_CORE_446 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_ui_core_446.exe
 run "p3_com_oleaut_451 (oleaut32 270 REAL-Wine closure: VARIANT matrix/arith/dec/cy/format/udate/font/picture/CreateDispTypeInfo/CreateTypeLib2 + 10 COM satellite DLLs)" "P3_COM_OLEAUT_451 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_com_oleaut_451.exe
 run "p3_kernel_453 (kernelbase + kernel32 + sechost REAL-Wine closure: AWE physical pages, VM/Heap/FromApp, aux counters, TZ Ex, DeriveCapabilitySidsFromName, Resource EnumEx/UpdateResource, NLS/MUI, volumes/DOS devices/transacted/backup/mailslots, console aliases/ConPTY, UMS, tape, thunks, sechost I_Sc*)" "P3_KERNEL_453 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania p3_kernel_453.exe
+run "eat_sparse_p0_467 (12 P0 Security/Device/COM satellites 100% Wine .spec EAT closure: cfgmgr32 Dev*/SwDevice*/CM_*, coml2 Stg*, oleacc IID/Proxy/Acc*, mpr pwcache/WNet*, dbgeng, amsi Uac*, slc/sppc SAM/SLp*, wintrust WVTAsn1/WTHelper/CI, tdh, wevtapi, authz)" "EAT_SPARSE_P0_467 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania eat_sparse_p0_467.exe
 par_group msi
 #@ wixl
 if want wixl; then

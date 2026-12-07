@@ -1581,6 +1581,8 @@ enum class EvtKind {
     Bookmark,
     PublisherEnum,
     PublisherMetadata,
+    EventMetadataEnum,
+    EventMetadata,
     ObjectArray,
     Event,
 };
@@ -3697,6 +3699,203 @@ static WINAPI BOOL tt_EvtFormatMessage(HANDLE pub_meta, HANDLE event, DWORD msg_
     return TRUE;
 }
 
+static WINAPI HANDLE tt_EvtOpenEventMetadataEnum(HANDLE pub_meta, DWORD flags)
+{
+    if (flags != 0 || !pub_meta) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    auto pm = get_handle(pub_meta);
+    if (!pm || pm->kind != EvtKind::PublisherMetadata) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    return alloc_handle(std::make_shared<EvtObj>(EvtKind::EventMetadataEnum));
+}
+
+static WINAPI HANDLE tt_EvtNextEventMetadata(HANDLE enum_handle, DWORD flags)
+{
+    if (flags != 0 || !enum_handle) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    auto obj = get_handle(enum_handle);
+    if (!obj || obj->kind != EvtKind::EventMetadataEnum) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    tt_set_last_error(ERROR_NO_MORE_ITEMS);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_EvtGetEventMetadataProperty(HANDLE event_meta, DWORD prop_id, DWORD flags,
+                                                  DWORD buf_size, evt_variant *buf, DWORD *buf_used)
+{
+    (void)prop_id;
+    if (flags != 0 || !buf_used || (buf_size > 0 && !buf)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf_used, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    auto obj = get_handle(event_meta);
+    if (!obj || obj->kind != EvtKind::EventMetadata) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    *buf_used = 0;
+    tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_EvtSetObjectArrayProperty(HANDLE object_array, DWORD prop_id, DWORD array_index,
+                                                DWORD flags, evt_variant *prop_val)
+{
+    (void)prop_id;
+    if (flags != 0 || !prop_val) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_mem_readable(prop_val, sizeof(evt_variant))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    auto obj = get_handle(object_array);
+    if (!obj || obj->kind != EvtKind::ObjectArray) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_lock(&obj->lock);
+    size_t n = obj->items.size();
+    pthread_mutex_unlock(&obj->lock);
+    if (array_index >= n) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EvtIntAssertConfig(HANDLE session, const WCHAR *manifest_path, DWORD flags)
+{
+    (void)flags;
+    if (session) {
+        auto s = get_handle(session);
+        if (!s || s->kind != EvtKind::Session) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    }
+    if (!manifest_path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string path;
+    DWORD err = 0;
+    if (!read_guest_wstr(manifest_path, 32768, path, &err)) { tt_set_last_error(err); return FALSE; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_EvtIntRetractConfig(HANDLE session, const WCHAR *manifest_path, DWORD flags)
+{
+    return tt_EvtIntAssertConfig(session, manifest_path, flags);
+}
+
+static WINAPI BOOL tt_EvtIntCreateBinXMLFromCustomXML(const WCHAR *xml, DWORD flags, DWORD buf_size, BYTE *buf, DWORD *buf_used)
+{
+    (void)flags;
+    if (!xml || !buf_used || (buf_size > 0 && !buf)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(buf_used, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    std::u16string s;
+    DWORD err = 0;
+    if (!read_guest_wstr(xml, 65536, s, &err)) { tt_set_last_error(err); return FALSE; }
+    *buf_used = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI HANDLE tt_EvtIntCreateLocalLogfile(const WCHAR *path, DWORD flags)
+{
+    (void)flags;
+    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::u16string p;
+    DWORD err = 0;
+    if (!read_guest_wstr(path, 32768, p, &err)) { tt_set_last_error(err); return nullptr; }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_EvtIntGetClassicLogDisplayName(HANDLE session, const WCHAR *log_name, DWORD locale, DWORD flags,
+                                                     DWORD buf_size, WCHAR *buf, DWORD *buf_used)
+{
+    (void)locale; (void)flags;
+    if (!log_name || !buf_used || (buf_size > 0 && !buf)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf_used, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (session) {
+        auto s = get_handle(session);
+        if (!s || s->kind != EvtKind::Session) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    }
+    std::u16string name;
+    DWORD err = 0;
+    if (!read_guest_wstr(log_name, 512, name, &err)) { tt_set_last_error(err); return FALSE; }
+    if (!write_guest_wstr_chars(name, buf_size, buf, buf_used, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static CDECL BOOL tt_EvtIntRenderResourceEventTemplate(void)
+{
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI DWORD tt_EvtIntReportEventAndSourceAsync(HANDLE session, const WCHAR *provider_name, DWORD event_id,
+                                                       DWORD flags, DWORD category, DWORD type, void *user_sid,
+                                                       WORD num_strings, DWORD data_size, const WCHAR **strings,
+                                                       void *raw_data)
+{
+    (void)event_id; (void)flags; (void)category; (void)type; (void)user_sid; (void)num_strings; (void)data_size; (void)strings; (void)raw_data;
+    if (session) {
+        auto s = get_handle(session);
+        if (!s || s->kind != EvtKind::Session) return ERROR_INVALID_HANDLE;
+    }
+    if (!provider_name) return ERROR_INVALID_PARAMETER;
+    std::u16string prov;
+    DWORD err = 0;
+    if (!read_guest_wstr(provider_name, 512, prov, &err)) return err;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_EvtIntReportAuthzEventAndSourceAsync(HANDLE session, const WCHAR *provider_name, DWORD event_id,
+                                                            DWORD flags, DWORD category, DWORD type, void *user_sid,
+                                                            WORD num_strings, DWORD data_size, const WCHAR **strings,
+                                                            void *raw_data)
+{
+    return tt_EvtIntReportEventAndSourceAsync(session, provider_name, event_id, flags, category, type, user_sid,
+                                              num_strings, data_size, strings, raw_data);
+}
+
+static WINAPI DWORD tt_EvtIntSysprepCleanup(void)
+{
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_EvtIntWriteXmlEventToLocalLogfile(HANDLE logfile, const WCHAR *xml, DWORD flags)
+{
+    (void)flags;
+    if (!xml) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string s;
+    DWORD err = 0;
+    if (!read_guest_wstr(xml, 65536, s, &err)) { tt_set_last_error(err); return FALSE; }
+    auto obj = get_handle(logfile);
+    if (!obj || obj->kind != EvtKind::Log) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
+
 TT_EXPORTS("wevtapi", wevtapi,
     TT_X(EvtArchiveExportedLog),
     TT_X(EvtCancel),
@@ -3708,17 +3907,30 @@ TT_EXPORTS("wevtapi", wevtapi,
     TT_X(EvtFormatMessage),
     TT_X(EvtGetChannelConfigProperty),
     TT_X(EvtGetEventInfo),
+    TT_X(EvtGetEventMetadataProperty),
     TT_X(EvtGetExtendedStatus),
     TT_X(EvtGetLogInfo),
     TT_X(EvtGetObjectArrayProperty),
     TT_X(EvtGetObjectArraySize),
     TT_X(EvtGetPublisherMetadataProperty),
     TT_X(EvtGetQueryInfo),
+    TT_X(EvtIntAssertConfig),
+    TT_X(EvtIntCreateBinXMLFromCustomXML),
+    TT_X(EvtIntCreateLocalLogfile),
+    TT_X(EvtIntGetClassicLogDisplayName),
+    TT_X(EvtIntRenderResourceEventTemplate),
+    TT_X(EvtIntReportAuthzEventAndSourceAsync),
+    TT_X(EvtIntReportEventAndSourceAsync),
+    TT_X(EvtIntRetractConfig),
+    TT_X(EvtIntSysprepCleanup),
+    TT_X(EvtIntWriteXmlEventToLocalLogfile),
     TT_X(EvtNext),
     TT_X(EvtNextChannelPath),
+    TT_X(EvtNextEventMetadata),
     TT_X(EvtNextPublisherId),
     TT_X(EvtOpenChannelConfig),
     TT_X(EvtOpenChannelEnum),
+    TT_X(EvtOpenEventMetadataEnum),
     TT_X(EvtOpenLog),
     TT_X(EvtOpenPublisherEnum),
     TT_X(EvtOpenPublisherMetadata),
@@ -3728,5 +3940,6 @@ TT_EXPORTS("wevtapi", wevtapi,
     TT_X(EvtSaveChannelConfig),
     TT_X(EvtSeek),
     TT_X(EvtSetChannelConfigProperty),
+    TT_X(EvtSetObjectArrayProperty),
     TT_X(EvtSubscribe),
     TT_X(EvtUpdateBookmark))

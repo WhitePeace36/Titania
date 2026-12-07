@@ -632,6 +632,60 @@ static WINAPI HRESULT tt_coml2_StgIsStorageILockBytes(void *lb)
     auto fn = sat_api<HRESULT (WINAPI *)(void *)>("ole32", "StgIsStorageILockBytes");
     return fn ? fn(lb) : E_NOTIMPL;
 }
+static WINAPI HRESULT tt_coml2_Coml2DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !tt_mem_readable(rclsid, sizeof *rclsid) || !riid || !tt_mem_readable(riid, sizeof *riid))
+        return E_INVALIDARG;
+    auto fn = sat_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("ole32", "DllGetClassObject");
+    return fn ? fn(rclsid, riid, ppv) : (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+static WINAPI HRESULT tt_coml2_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD reserved, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, void **)>("ole32", "StgCreateDocfile");
+    return fn ? fn(name, mode, reserved, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgCreateDocfileOnILockBytes(void *lb, DWORD mode, DWORD reserved, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(void *, DWORD, DWORD, void **)>("ole32", "StgCreateDocfileOnILockBytes");
+    return fn ? fn(lb, mode, reserved, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgCreatePropStg(void *unk, const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD reserved, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, const GUID *, DWORD, DWORD, void **)>("ole32", "StgCreatePropStg");
+    return fn ? fn(unk, fmtid, clsid, flags, reserved, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, void *opt, void *sd, const GUID *iid, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *, void *, const GUID *, void **)>("ole32", "StgCreateStorageEx");
+    return fn ? fn(name, mode, fmt, attrs, opt, sd, iid, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgOpenPropStg(void *unk, const GUID *fmtid, DWORD flags, DWORD reserved, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(void *, const GUID *, DWORD, DWORD, void **)>("ole32", "StgOpenPropStg");
+    return fn ? fn(unk, fmtid, flags, reserved, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgOpenStorage(const WCHAR *name, void *priority, DWORD mode, void *exclude, DWORD reserved, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage");
+    return fn ? fn(name, priority, mode, exclude, reserved, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgOpenStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, void *opt, void *sd, const GUID *iid, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *, void *, const GUID *, void **)>("ole32", "StgOpenStorageEx");
+    return fn ? fn(name, mode, fmt, attrs, opt, sd, iid, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgOpenStorageOnILockBytes(void *lb, void *priority, DWORD mode, void *exclude, DWORD reserved, void **out)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(void *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorageOnILockBytes");
+    return fn ? fn(lb, priority, mode, exclude, reserved, out) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_coml2_StgSetTimes(const WCHAR *name, const void *c, const void *a, const void *m)
+{
+    auto fn = sat_api<HRESULT (WINAPI *)(const WCHAR *, const void *, const void *, const void *)>("ole32", "StgSetTimes");
+    return fn ? fn(name, c, a, m) : E_NOTIMPL;
+}
 
 /* ================================================================== olesvr32 (9 exports) */
 
@@ -1588,6 +1642,7 @@ TT_EXPORTS("olecli32", olecli32,
     TT_X(OleSavedClientDoc), TT_X(OleSetHostNames))
 
 TT_EXPORTS("coml2", coml2,
+    { "Coml2DllGetClassObject", (void *)tt_coml2_Coml2DllGetClassObject },
     { "CreateILockBytesOnHGlobal", (void *)tt_coml2_CreateILockBytesOnHGlobal },
     { "FmtIdToPropStgName", (void *)tt_coml2_FmtIdToPropStgName },
     { "GetConvertStg", (void *)tt_coml2_GetConvertStg },
@@ -1595,9 +1650,18 @@ TT_EXPORTS("coml2", coml2,
     { "PropStgNameToFmtId", (void *)tt_coml2_PropStgNameToFmtId },
     { "ReadClassStg", (void *)tt_coml2_ReadClassStg },
     { "ReadClassStm", (void *)tt_coml2_ReadClassStm },
+    { "StgCreateDocfile", (void *)tt_coml2_StgCreateDocfile },
+    { "StgCreateDocfileOnILockBytes", (void *)tt_coml2_StgCreateDocfileOnILockBytes },
     { "StgCreatePropSetStg", (void *)tt_coml2_StgCreatePropSetStg },
+    { "StgCreatePropStg", (void *)tt_coml2_StgCreatePropStg },
+    { "StgCreateStorageEx", (void *)tt_coml2_StgCreateStorageEx },
     { "StgIsStorageFile", (void *)tt_coml2_StgIsStorageFile },
     { "StgIsStorageILockBytes", (void *)tt_coml2_StgIsStorageILockBytes },
+    { "StgOpenPropStg", (void *)tt_coml2_StgOpenPropStg },
+    { "StgOpenStorage", (void *)tt_coml2_StgOpenStorage },
+    { "StgOpenStorageEx", (void *)tt_coml2_StgOpenStorageEx },
+    { "StgOpenStorageOnILockBytes", (void *)tt_coml2_StgOpenStorageOnILockBytes },
+    { "StgSetTimes", (void *)tt_coml2_StgSetTimes },
     { "WriteClassStg", (void *)tt_coml2_WriteClassStg },
     { "WriteClassStm", (void *)tt_coml2_WriteClassStm })
 

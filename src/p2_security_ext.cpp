@@ -193,6 +193,11 @@ struct AuthzState {
     std::unordered_map<HANDLE, AuthzClientCtx> ctxs;
     std::unordered_map<HANDLE, DWORD> results;
     std::unordered_map<std::string, std::u16string> event_sources;
+    std::unordered_set<HANDLE> audit_events;
+    std::unordered_set<HANDLE> audit_event_types;
+    std::unordered_set<HANDLE> audit_queues;
+    std::unordered_set<HANDLE> event_providers;
+    std::unordered_set<void *> audit_params;
 };
 
 AuthzState &authz_state() { static AuthzState s; return s; }
@@ -687,6 +692,701 @@ static WINAPI BOOL tt_AuthzFreeHandle(HANDLE handle)
     auto it = st.results.find(handle);
     if (it == st.results.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     st.results.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzAddSidsToContext(HANDLE client_context, SID_AND_ATTRIBUTES_A_ *sids, DWORD sid_count,
+                                            SID_AND_ATTRIBUTES_A_ *restricted_sids, DWORD restricted_count,
+                                            HANDLE *new_context)
+{
+    if (!new_context || !tt_mem_writable(new_context, sizeof(*new_context))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *new_context = nullptr;
+    if (!client_context) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sid_count > 256 || restricted_count > 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sid_count && (!sids || !tt_mem_readable(sids, sid_count * sizeof(SID_AND_ATTRIBUTES_A_)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (restricted_count && (!restricted_sids || !tt_mem_readable(restricted_sids, restricted_count * sizeof(SID_AND_ATTRIBUTES_A_)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    std::vector<AuthzSidEntry> added;
+    for (DWORD i = 0; i < sid_count; i++) {
+        SID_AND_ATTRIBUTES_A_ sa{};
+        memcpy(&sa, &sids[i], sizeof(sa));
+        std::vector<BYTE> b;
+        if (!copy_sid_bytes(sa.Sid, b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        added.push_back({ std::move(b), sa.Attributes ? sa.Attributes : SE_GROUP_ENABLED_ });
+    }
+    for (DWORD i = 0; i < restricted_count; i++) {
+        SID_AND_ATTRIBUTES_A_ sa{};
+        memcpy(&sa, &restricted_sids[i], sizeof(sa));
+        std::vector<BYTE> b;
+        if (!copy_sid_bytes(sa.Sid, b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        added.push_back({ std::move(b), sa.Attributes | SE_GROUP_USE_FOR_DENY_ONLY_ });
+    }
+
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.ctxs.find(client_context);
+    if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    AuthzClientCtx nc = it->second;
+    nc.dyn_groups_ptr = nullptr;
+    nc.dyn_restricted_ptr = nullptr;
+    for (auto &e : added) nc.groups.push_back(std::move(e));
+    HANDLE h = (HANDLE)(st.next_id++);
+    st.ctxs[h] = std::move(nc);
+    *new_context = h;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzCachedAccessCheck(DWORD flags, HANDLE results_handle, AUTHZ_ACCESS_REQUEST_ *request,
+                                             HANDLE audit_event, AUTHZ_ACCESS_REPLY_ *reply)
+{
+    (void)flags; (void)audit_event;
+    if (!results_handle || !request || !reply ||
+        !tt_mem_readable(request, sizeof(*request)) || !tt_mem_readable(reply, sizeof(*reply))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    AUTHZ_ACCESS_REQUEST_ req{};
+    AUTHZ_ACCESS_REPLY_ rep{};
+    memcpy(&req, request, sizeof(req));
+    memcpy(&rep, reply, sizeof(rep));
+    if (rep.ResultListLength == 0 || rep.ResultListLength > 256 ||
+        !rep.GrantedAccessMask || !rep.Error ||
+        !tt_mem_writable(rep.GrantedAccessMask, rep.ResultListLength * sizeof(DWORD)) ||
+        !tt_mem_writable(rep.Error, rep.ResultListLength * sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (rep.SaclEvaluationResults && !tt_mem_writable(rep.SaclEvaluationResults, rep.ResultListLength * sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD cached = 0;
+    {
+        auto &st = authz_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        auto it = st.results.find(results_handle);
+        if (it == st.results.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        cached = it->second;
+    }
+    bool max_allowed = (req.DesiredAccess & MAXIMUM_ALLOWED_) != 0;
+    DWORD req_bits = map_generic_default(req.DesiredAccess & ~MAXIMUM_ALLOWED_);
+    DWORD granted = 0, err = ERROR_ACCESS_DENIED;
+    if (max_allowed) {
+        granted = cached;
+        err = (granted != 0 || req_bits == 0) ? ERROR_SUCCESS : ERROR_ACCESS_DENIED;
+    } else if ((req_bits & cached) == req_bits) {
+        granted = req_bits;
+        err = ERROR_SUCCESS;
+    }
+    for (DWORD i = 0; i < rep.ResultListLength; i++) {
+        rep.GrantedAccessMask[i] = granted;
+        rep.Error[i] = err;
+        if (rep.SaclEvaluationResults) rep.SaclEvaluationResults[i] = 0;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzInitializeContextFromAuthzContext(DWORD flags, HANDLE client_context,
+                                                             int64_t *expiration_time, LUID_AUTHZ_ identifier,
+                                                             void *dyn_group_args, HANDLE *new_context)
+{
+    (void)flags; (void)dyn_group_args;
+    if (!new_context || !tt_mem_writable(new_context, sizeof(*new_context))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *new_context = nullptr;
+    if (!client_context) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int64_t exp = 0;
+    if (expiration_time) {
+        if (!tt_mem_readable(expiration_time, sizeof(exp))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(&exp, expiration_time, sizeof(exp));
+    }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.ctxs.find(client_context);
+    if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (st.ctxs.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    AuthzClientCtx nc = it->second;
+    nc.dyn_groups_ptr = nullptr;
+    nc.dyn_restricted_ptr = nullptr;
+    nc.id = identifier;
+    if (expiration_time) nc.expire_time = exp;
+    HANDLE h = (HANDLE)(st.next_id++);
+    st.ctxs[h] = std::move(nc);
+    *new_context = h;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzGetInformationFromContext(HANDLE client_context, DWORD info_class, DWORD buf_size,
+                                                     DWORD *size_required, void *buffer)
+{
+    if (!size_required || !tt_mem_writable(size_required, sizeof(*size_required))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *size_required = 0;
+    if (!client_context) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (buf_size > 0 && (!buffer || !tt_mem_writable(buffer, buf_size))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    AuthzClientCtx ctx;
+    {
+        auto &st = authz_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        auto it = st.ctxs.find(client_context);
+        if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        ctx = it->second;
+    }
+
+    switch (info_class) {
+    case 1: { /* AuthzContextInfoUserSid -> TOKEN_USER { SID_AND_ATTRIBUTES User; } + SID bytes */
+        DWORD need = (DWORD)(sizeof(SID_AND_ATTRIBUTES_A_) + ctx.user_sid.size());
+        *size_required = need;
+        if (buf_size < need || !buffer) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        BYTE *dst = (BYTE *)buffer;
+        SID_AND_ATTRIBUTES_A_ sa{};
+        sa.Sid = dst + sizeof(SID_AND_ATTRIBUTES_A_);
+        sa.Attributes = 0;
+        memcpy(dst, &sa, sizeof(sa));
+        if (!ctx.user_sid.empty()) memcpy(dst + sizeof(SID_AND_ATTRIBUTES_A_), ctx.user_sid.data(), ctx.user_sid.size());
+        return TRUE;
+    }
+    case 2: { /* AuthzContextInfoGroupsSids -> TOKEN_GROUPS { DWORD GroupCount; SID_AND_ATTRIBUTES Groups[]; } + SIDs */
+        size_t hdr = sizeof(DWORD) + (sizeof(void *) == 8 ? 4 : 0); /* natural alignment of SID_AND_ATTRIBUTES_A_ */
+        size_t arr = ctx.groups.size() * sizeof(SID_AND_ATTRIBUTES_A_);
+        size_t sids_sz = 0;
+        for (const auto &g : ctx.groups) sids_sz += g.sid.size();
+        DWORD need = (DWORD)(hdr + arr + sids_sz);
+        *size_required = need;
+        if (buf_size < need || !buffer) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        BYTE *dst = (BYTE *)buffer;
+        memset(dst, 0, need);
+        DWORD cnt = (DWORD)ctx.groups.size();
+        memcpy(dst, &cnt, sizeof(cnt));
+        BYTE *sid_cur = dst + hdr + arr;
+        for (size_t i = 0; i < ctx.groups.size(); i++) {
+            SID_AND_ATTRIBUTES_A_ sa{};
+            sa.Sid = sid_cur;
+            sa.Attributes = ctx.groups[i].attrs;
+            memcpy(dst + hdr + i * sizeof(SID_AND_ATTRIBUTES_A_), &sa, sizeof(sa));
+            if (!ctx.groups[i].sid.empty()) {
+                memcpy(sid_cur, ctx.groups[i].sid.data(), ctx.groups[i].sid.size());
+                sid_cur += ctx.groups[i].sid.size();
+            }
+        }
+        return TRUE;
+    }
+    case 3:   /* AuthzContextInfoRestrictedSids */
+    case 4: { /* AuthzContextInfoPrivileges */
+        DWORD need = sizeof(DWORD);
+        *size_required = need;
+        if (buf_size < need || !buffer) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        DWORD zero = 0;
+        memcpy(buffer, &zero, sizeof(zero));
+        return TRUE;
+    }
+    case 5: { /* AuthzContextInfoExpirationTime */
+        DWORD need = sizeof(int64_t);
+        *size_required = need;
+        if (buf_size < need || !buffer) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(buffer, &ctx.expire_time, sizeof(ctx.expire_time));
+        return TRUE;
+    }
+    case 6: { /* AuthzContextInfoServerContext */
+        DWORD need = sizeof(HANDLE);
+        *size_required = need;
+        if (buf_size < need || !buffer) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(buffer, &ctx.rm_handle, sizeof(ctx.rm_handle));
+        return TRUE;
+    }
+    case 7: { /* AuthzContextInfoIdentifier */
+        DWORD need = sizeof(LUID_AUTHZ_);
+        *size_required = need;
+        if (buf_size < need || !buffer) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(buffer, &ctx.id, sizeof(ctx.id));
+        return TRUE;
+    }
+    default:
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+}
+
+static WINAPI BOOL tt_AuthzEvaluateSacl(HANDLE client_context, AUTHZ_ACCESS_REQUEST_ *request, void *sacl,
+                                        DWORD granted_access, BOOL access_granted, BOOL *generate_audit)
+{
+    (void)sacl; (void)granted_access; (void)access_granted;
+    if (!generate_audit || !tt_mem_writable(generate_audit, sizeof(*generate_audit))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *generate_audit = FALSE;
+    if (!client_context || !request || !tt_mem_readable(request, sizeof(*request))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.ctxs.find(client_context) == st.ctxs.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzOpenObjectAudit(DWORD flags, HANDLE client_context, AUTHZ_ACCESS_REQUEST_ *request,
+                                           HANDLE audit_event, void *security, void **optional_security,
+                                           DWORD optional_security_count, AUTHZ_ACCESS_REPLY_ *reply)
+{
+    (void)flags; (void)audit_event; (void)optional_security; (void)optional_security_count;
+    if (!client_context || !request || !security || !reply ||
+        !tt_mem_readable(request, sizeof(*request)) || !tt_mem_readable(reply, sizeof(*reply))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.ctxs.find(client_context) == st.ctxs.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static CDECL BOOL tt_AuthzInitializeObjectAccessAuditEvent(DWORD flags, HANDLE audit_event_type,
+                                                           WCHAR *op_type, WCHAR *obj_type, WCHAR *obj_name,
+                                                           WCHAR *add_info, HANDLE *audit_event,
+                                                           DWORD add_param_count, ...)
+{
+    (void)flags; (void)audit_event_type; (void)add_param_count;
+    if (!audit_event || !tt_mem_writable(audit_event, sizeof(*audit_event))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *audit_event = nullptr;
+    std::u16string tmp;
+    if (!read_wstr_u16(op_type, tmp, 512) || !read_wstr_u16(obj_type, tmp, 512) ||
+        !read_wstr_u16(obj_name, tmp, 512) || !read_wstr_u16(add_info, tmp, 512)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.audit_events.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    HANDLE h = (HANDLE)(st.next_id++);
+    st.audit_events.insert(h);
+    *audit_event = h;
+    return TRUE;
+}
+
+static CDECL BOOL tt_AuthzInitializeObjectAccessAuditEvent2(DWORD flags, HANDLE audit_event_type,
+                                                            WCHAR *op_type, WCHAR *obj_type, WCHAR *obj_name,
+                                                            WCHAR *add_info, WCHAR *add_info2, HANDLE *audit_event,
+                                                            DWORD add_param_count, ...)
+{
+    std::u16string tmp;
+    if (!read_wstr_u16(add_info2, tmp, 512)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_AuthzInitializeObjectAccessAuditEvent(flags, audit_event_type, op_type, obj_type, obj_name,
+                                                    add_info, audit_event, add_param_count);
+}
+
+static WINAPI BOOL tt_AuthzFreeAuditEvent(HANDLE audit_event)
+{
+    if (!audit_event) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.audit_events.find(audit_event);
+    if (it == st.audit_events.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    st.audit_events.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzUninstallSecurityEventSource(DWORD flags, const WCHAR *source_name)
+{
+    if (flags != 0 || !source_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string name;
+    if (!read_wstr_u16(source_name, name, 512) || name.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string key = u16_to_utf8(name);
+    for (char &c : key) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.event_sources.find(key);
+    if (it == st.event_sources.end()) { tt_set_last_error(4312u /* ERROR_OBJECT_NOT_FOUND */); return FALSE; }
+    st.event_sources.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzEnumerateSecurityEventSources(DWORD flags, AUTHZ_SOURCE_SCHEMA_REGISTRATION_ *buffer,
+                                                         DWORD *count, DWORD *length)
+{
+    if (flags != 0 || !count || !length ||
+        !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(length, sizeof(*length))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<std::u16string> names;
+    {
+        auto &st = authz_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        names.reserve(st.event_sources.size());
+        for (const auto &kv : st.event_sources) names.push_back(kv.second);
+    }
+    DWORD cap = *length;
+    size_t need = names.size() * sizeof(AUTHZ_SOURCE_SCHEMA_REGISTRATION_);
+    for (const auto &s : names) need += (s.size() + 1) * sizeof(WCHAR);
+    *count = (DWORD)names.size();
+    *length = (DWORD)need;
+    if (names.empty()) return TRUE;
+    if (!buffer || cap < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buffer, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(buffer, 0, need);
+    BYTE *str_cur = (BYTE *)buffer + names.size() * sizeof(AUTHZ_SOURCE_SCHEMA_REGISTRATION_);
+    for (size_t i = 0; i < names.size(); i++) {
+        WCHAR *dst = (WCHAR *)str_cur;
+        memcpy(dst, names[i].data(), names[i].size() * sizeof(WCHAR));
+        dst[names[i].size()] = 0;
+        buffer[i].szEventSourceName = dst;
+        str_cur += (names[i].size() + 1) * sizeof(WCHAR);
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzRegisterSecurityEventSource(DWORD flags, const WCHAR *source_name, HANDLE *provider)
+{
+    if (flags != 0 || !source_name || !provider || !tt_mem_writable(provider, sizeof(*provider))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *provider = nullptr;
+    std::u16string name;
+    if (!read_wstr_u16(source_name, name, 512) || name.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.event_providers.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    HANDLE h = (HANDLE)(st.next_id++);
+    st.event_providers.insert(h);
+    *provider = h;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzUnregisterSecurityEventSource(DWORD flags, HANDLE *provider)
+{
+    if (flags != 0 || !provider || !tt_mem_writable(provider, sizeof(*provider)) || !*provider) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.event_providers.find(*provider);
+    if (it == st.event_providers.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    st.event_providers.erase(it);
+    *provider = nullptr;
+    return TRUE;
+}
+
+static CDECL BOOL tt_AuthzReportSecurityEvent(DWORD flags, HANDLE provider, DWORD audit_id, void *user_sid,
+                                              DWORD count, ...)
+{
+    (void)flags; (void)audit_id; (void)count;
+    if (!provider) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (user_sid && !probe_guest_sid_len(user_sid, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.event_providers.find(provider) == st.event_providers.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthzReportSecurityEventFromParams(DWORD flags, HANDLE provider, DWORD audit_id,
+                                                         void *user_sid, void *params)
+{
+    (void)flags; (void)audit_id;
+    if (!provider || !params || !tt_mem_readable(params, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (user_sid && !probe_guest_sid_len(user_sid, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.event_providers.find(provider) == st.event_providers.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziAllocateAuditParams(void **ppParams, USHORT num_params)
+{
+    if (!ppParams || !tt_mem_writable(ppParams, sizeof(*ppParams))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *ppParams = nullptr;
+    if (num_params > 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t sz = 32u + (size_t)num_params * 32u;
+    void *mem = calloc(1, sz);
+    if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.audit_params.insert(mem);
+    *ppParams = mem;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziFreeAuditParams(void *pParams)
+{
+    if (!pParams) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.audit_params.find(pParams);
+    if (it == st.audit_params.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    st.audit_params.erase(it);
+    free(pParams);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziCheckContextMembership(HANDLE client_context, void *sid, DWORD flags, BOOL *is_member)
+{
+    (void)flags;
+    if (!is_member || !tt_mem_writable(is_member, sizeof(*is_member))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *is_member = FALSE;
+    if (!client_context || !probe_guest_sid_len(sid, nullptr)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    AuthzClientCtx ctx;
+    {
+        auto &st = authz_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        auto it = st.ctxs.find(client_context);
+        if (it == st.ctxs.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        ctx = it->second;
+    }
+    *is_member = ctx_matches_sid(ctx, sid, false) ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziInitializeAuditEventType(DWORD flags, USHORT category_id, USHORT audit_id,
+                                                     USHORT param_count, HANDLE *event_type)
+{
+    (void)flags; (void)category_id; (void)audit_id; (void)param_count;
+    if (!event_type || !tt_mem_writable(event_type, sizeof(*event_type))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *event_type = nullptr;
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.audit_event_types.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    HANDLE h = (HANDLE)(st.next_id++);
+    st.audit_event_types.insert(h);
+    *event_type = h;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziModifyAuditEventType(DWORD flags, USHORT category_id, USHORT audit_id,
+                                                 USHORT param_count, HANDLE event_type)
+{
+    (void)flags; (void)category_id; (void)audit_id; (void)param_count;
+    if (!event_type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.audit_event_types.find(event_type) == st.audit_event_types.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziFreeAuditEventType(HANDLE event_type)
+{
+    if (!event_type) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.audit_event_types.find(event_type);
+    if (it == st.audit_event_types.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    st.audit_event_types.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziInitializeAuditQueue(HANDLE rm, DWORD flags, DWORD high_water, DWORD low_water, HANDLE *queue)
+{
+    (void)rm; (void)flags; (void)high_water; (void)low_water;
+    if (!queue || !tt_mem_writable(queue, sizeof(*queue))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *queue = nullptr;
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.audit_queues.size() >= 4096) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    HANDLE h = (HANDLE)(st.next_id++);
+    st.audit_queues.insert(h);
+    *queue = h;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziModifyAuditQueue(HANDLE queue, DWORD flags, DWORD high_water, DWORD low_water,
+                                             DWORD thread_prio, DWORD reserved)
+{
+    (void)flags; (void)high_water; (void)low_water; (void)thread_prio; (void)reserved;
+    if (!queue) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.audit_queues.find(queue) == st.audit_queues.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziFreeAuditQueue(HANDLE queue)
+{
+    if (!queue) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.audit_queues.find(queue);
+    if (it == st.audit_queues.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    st.audit_queues.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziInitializeAuditEvent(DWORD flags, HANDLE rm, HANDLE event_type, void *audit_params,
+                                                 HANDLE audit_queue, DWORD timeout, WCHAR *op_type, WCHAR *obj_type,
+                                                 WCHAR *obj_name, WCHAR *add_info, HANDLE *audit_event)
+{
+    (void)rm; (void)audit_params; (void)audit_queue; (void)timeout;
+    return tt_AuthzInitializeObjectAccessAuditEvent(flags, event_type, op_type, obj_type, obj_name, add_info, audit_event, 0);
+}
+
+static WINAPI BOOL tt_AuthziModifyAuditEvent(DWORD flags, HANDLE audit_event, HANDLE event_type, void *audit_params,
+                                             HANDLE audit_queue, DWORD timeout, WCHAR *add_info)
+{
+    (void)flags; (void)event_type; (void)audit_params; (void)audit_queue; (void)timeout;
+    if (!audit_event) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string tmp;
+    if (!read_wstr_u16(add_info, tmp, 512)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.audit_events.find(audit_event) == st.audit_events.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziModifyAuditEvent2(DWORD flags, HANDLE audit_event, HANDLE event_type, void *audit_params,
+                                              HANDLE audit_queue, DWORD timeout, WCHAR *add_info, WCHAR *add_info2)
+{
+    std::u16string tmp;
+    if (!read_wstr_u16(add_info2, tmp, 512)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_AuthziModifyAuditEvent(flags, audit_event, event_type, audit_params, audit_queue, timeout, add_info);
+}
+
+static WINAPI BOOL tt_AuthziLogAuditEvent(DWORD flags, HANDLE audit_event, void *reserved)
+{
+    (void)flags; (void)reserved;
+    if (!audit_event) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto &st = authz_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.audit_events.find(audit_event) == st.audit_events.end()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static CDECL BOOL tt_AuthziInitializeAuditParams(DWORD flags, void **ppParams, void **ppBuf, const WCHAR *szFormat, ...)
+{
+    (void)flags;
+    if (!ppParams || !tt_mem_writable(ppParams, sizeof(*ppParams))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (ppBuf && !tt_mem_writable(ppBuf, sizeof(*ppBuf))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string tmp;
+    if (!read_wstr_u16(szFormat, tmp, 512)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ppBuf) *ppBuf = nullptr;
+    return tt_AuthziAllocateAuditParams(ppParams, 0);
+}
+
+static CDECL BOOL tt_AuthziInitializeAuditParamsWithRM(DWORD flags, HANDLE rm, DWORD num_params, void *pParams, ...)
+{
+    (void)flags; (void)rm; (void)num_params;
+    if (!pParams || !tt_mem_writable(pParams, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziInitializeAuditParamsFromArray(DWORD flags, HANDLE rm, USHORT num_params,
+                                                           void *pParams, void *pParamArray)
+{
+    (void)flags; (void)rm; (void)num_params;
+    if (!pParams || !tt_mem_writable(pParams, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (num_params > 0 && (!pParamArray || !tt_mem_readable(pParamArray, sizeof(DWORD)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AuthziInitializeContextFromSid(DWORD flags, void *user_sid, HANDLE rm, int64_t *exp_time,
+                                                     LUID_AUTHZ_ id, void *dyn_args, HANDLE *out_ctx)
+{
+    return tt_AuthzInitializeContextFromSid(flags, user_sid, rm, exp_time, id, dyn_args, out_ctx);
+}
+
+static WINAPI BOOL tt_AuthziGenerateAdminAlertAuditW(HANDLE rm, const WCHAR *source_name, DWORD audit_id, void *params)
+{
+    (void)rm; (void)audit_id; (void)params;
+    std::u16string name;
+    if (!source_name || !read_wstr_u16(source_name, name, 512) || name.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static CDECL BOOL tt_AuthziSourceAudit(DWORD flags, DWORD category_id, DWORD audit_id, const WCHAR *source_name, ...)
+{
+    (void)flags; (void)category_id; (void)audit_id;
+    std::u16string name;
+    if (!source_name || !read_wstr_u16(source_name, name, 512) || name.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1541,14 +2241,48 @@ static WINAPI NTSTATUS tt_ntlm_SpUserModeInitialize(ULONG lsa_version, ULONG *pa
 } // anonymous namespace
 
 TT_EXPORTS("authz", authz_api,
-    TT_X(AuthzInitializeResourceManager),
+    TT_X(AuthzAccessCheck),
+    TT_X(AuthzAddSidsToContext),
+    TT_X(AuthzCachedAccessCheck),
+    TT_X(AuthzEnumerateSecurityEventSources),
+    TT_X(AuthzEvaluateSacl),
+    TT_X(AuthzFreeAuditEvent),
+    TT_X(AuthzFreeContext),
+    TT_X(AuthzFreeHandle),
     TT_X(AuthzFreeResourceManager),
-    TT_X(AuthzInstallSecurityEventSource),
+    TT_X(AuthzGetInformationFromContext),
+    TT_X(AuthzInitializeContextFromAuthzContext),
     TT_X(AuthzInitializeContextFromSid),
     TT_X(AuthzInitializeContextFromToken),
-    TT_X(AuthzFreeContext),
-    TT_X(AuthzAccessCheck),
-    TT_X(AuthzFreeHandle)
+    TT_X(AuthzInitializeObjectAccessAuditEvent),
+    TT_X(AuthzInitializeObjectAccessAuditEvent2),
+    TT_X(AuthzInitializeResourceManager),
+    TT_X(AuthzInstallSecurityEventSource),
+    TT_X(AuthzOpenObjectAudit),
+    TT_X(AuthzRegisterSecurityEventSource),
+    TT_X(AuthzReportSecurityEvent),
+    TT_X(AuthzReportSecurityEventFromParams),
+    TT_X(AuthzUninstallSecurityEventSource),
+    TT_X(AuthzUnregisterSecurityEventSource),
+    TT_X(AuthziAllocateAuditParams),
+    TT_X(AuthziCheckContextMembership),
+    TT_X(AuthziFreeAuditEventType),
+    TT_X(AuthziFreeAuditParams),
+    TT_X(AuthziFreeAuditQueue),
+    TT_X(AuthziGenerateAdminAlertAuditW),
+    TT_X(AuthziInitializeAuditEvent),
+    TT_X(AuthziInitializeAuditEventType),
+    TT_X(AuthziInitializeAuditParams),
+    TT_X(AuthziInitializeAuditParamsFromArray),
+    TT_X(AuthziInitializeAuditParamsWithRM),
+    TT_X(AuthziInitializeAuditQueue),
+    TT_X(AuthziInitializeContextFromSid),
+    TT_X(AuthziLogAuditEvent),
+    TT_X(AuthziModifyAuditEvent),
+    TT_X(AuthziModifyAuditEvent2),
+    TT_X(AuthziModifyAuditEventType),
+    TT_X(AuthziModifyAuditQueue),
+    TT_X(AuthziSourceAudit)
 )
 
 TT_EXPORTS("ntdsapi", ntdsapi_api,

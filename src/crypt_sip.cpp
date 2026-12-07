@@ -810,6 +810,31 @@ static WINAPI BOOL tt_CryptSIPGetCaps(SIP_SUBJECTINFO_ *pSubjInfo, SIP_CAP_SET_V
     return TRUE;
 }
 
+static WINAPI BOOL tt_CryptSIPGetInfo(void *pInfo)
+{
+    if (!pInfo || !tt_mem_writable(pInfo, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    return fail(ERROR_NOT_SUPPORTED);
+}
+
+static WINAPI BOOL tt_CryptSIPGetRegWorkingFlags(DWORD *pdwState)
+{
+    if (!pdwState || !tt_mem_writable(pdwState, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    *pdwState = 0;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CryptSIPGetSealedDigest(void *pSubjectInfo, const BYTE *pSig, DWORD dwSig,
+                                              BYTE *pbDigest, DWORD *pcbDigest)
+{
+    if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof(DWORD)) ||
+        !pcbDigest || !tt_mem_writable(pcbDigest, sizeof(DWORD)))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (dwSig > 0 && (!pSig || !tt_mem_readable(pSig, dwSig))) return fail(ERROR_INVALID_PARAMETER);
+    if (pbDigest && *pcbDigest > 0 && !tt_mem_writable(pbDigest, *pcbDigest)) return fail(ERROR_INVALID_PARAMETER);
+    *pcbDigest = 0;
+    return fail(ERROR_NOT_SUPPORTED);
+}
+
 TT_EXPORTS("crypt32", crypt32_sip,
     TT_X(CryptSIPRetrieveSubjectGuid), TT_X(CryptSIPRetrieveSubjectGuidForCatalogFile),
     TT_X(CryptSIPLoad), TT_X(CryptSIPAddProvider), TT_X(CryptSIPRemoveProvider),
@@ -818,4 +843,5 @@ TT_EXPORTS("crypt32", crypt32_sip,
 
 TT_EXPORTS("wintrust", wintrust_sip,
     TT_X(CryptSIPGetSignedDataMsg), TT_X(CryptSIPPutSignedDataMsg), TT_X(CryptSIPRemoveSignedDataMsg),
-    TT_X(CryptSIPCreateIndirectData), TT_X(CryptSIPVerifyIndirectData), TT_X(CryptSIPGetCaps))
+    TT_X(CryptSIPCreateIndirectData), TT_X(CryptSIPVerifyIndirectData), TT_X(CryptSIPGetCaps),
+    TT_X(CryptSIPGetInfo), TT_X(CryptSIPGetRegWorkingFlags), TT_X(CryptSIPGetSealedDigest))

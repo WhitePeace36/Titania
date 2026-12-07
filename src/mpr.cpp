@@ -2106,6 +2106,259 @@ static WINAPI DWORD tt_WNetVerifyPasswordA(LPCSTR lpszPassword, BOOL *pfMatch)
     return wnet_ret(WN_NO_NETWORK_);
 }
 
+struct PASSWORD_CACHE_ENTRY_ {
+    WORD cbEntry;
+    WORD cbResource;
+    WORD cbPassword;
+    BYTE iEntry;
+    BYTE nType;
+    BYTE abResource[1];
+};
+
+static WINAPI DWORD tt_WNetGetCachedPassword(LPSTR pbResource, WORD cbResource, LPSTR pbPassword,
+                                             WORD *pcbPassword, BYTE nType)
+{
+    if (!pcbPassword || !tt_mem_writable(pcbPassword, sizeof(WORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (cbResource == 0) return wnet_ret(WN_BAD_VALUE_);
+    if (!pbResource || !tt_mem_readable(pbResource, cbResource)) return wnet_ret(WN_BAD_POINTER_);
+    WORD cap = *pcbPassword;
+    if (cap > 0 && (!pbPassword || !tt_mem_writable(pbPassword, cap))) return wnet_ret(WN_BAD_POINTER_);
+
+    std::string key = pw_cache_key(pbResource, cbResource, nType);
+    std::vector<uint8_t> val;
+    bool found = false;
+    {
+        auto &st = mpr_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        auto it = st.pw_cache.find(key);
+        if (it != st.pw_cache.end()) {
+            val = it->second;
+            found = true;
+        }
+    }
+    if (!found) return wnet_ret(WN_NOT_CONNECTED_);
+    if (val.size() > cap) {
+        *pcbPassword = (WORD)val.size();
+        if (!val.empty()) explicit_bzero(val.data(), val.size());
+        return wnet_ret(WN_MORE_DATA_);
+    }
+    if (!val.empty()) {
+        memcpy(pbPassword, val.data(), val.size());
+        explicit_bzero(val.data(), val.size());
+    }
+    *pcbPassword = (WORD)val.size();
+    return WN_NO_ERROR_;
+}
+
+static WINAPI UINT tt_WNetRemoveCachedPassword(LPSTR pbResource, WORD cbResource, BYTE nType)
+{
+    if (cbResource == 0) return wnet_ret(WN_BAD_VALUE_);
+    if (!pbResource || !tt_mem_readable(pbResource, cbResource)) return wnet_ret(WN_BAD_POINTER_);
+    std::string key = pw_cache_key(pbResource, cbResource, nType);
+    auto &st = mpr_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.pw_cache.find(key);
+    if (it == st.pw_cache.end()) return wnet_ret(WN_NOT_CONNECTED_);
+    if (!it->second.empty()) explicit_bzero(it->second.data(), it->second.size());
+    st.pw_cache.erase(it);
+    return WN_NO_ERROR_;
+}
+
+using ENUMPASSWORDPROC_ = BOOL (WINAPI *)(PASSWORD_CACHE_ENTRY_ *, DWORD);
+
+static WINAPI UINT tt_WNetEnumCachedPasswords(LPSTR pbPrefix, WORD cbPrefix, BYTE nType,
+                                              ENUMPASSWORDPROC_ enumPasswordProc, DWORD param)
+{
+    if (!enumPasswordProc) return wnet_ret(WN_BAD_POINTER_);
+    if (cbPrefix > 0 && (!pbPrefix || !tt_mem_readable(pbPrefix, cbPrefix))) return wnet_ret(WN_BAD_POINTER_);
+    std::string prefix;
+    if (cbPrefix > 0) prefix.assign(pbPrefix, cbPrefix);
+
+    struct SnapEntry {
+        std::string res;
+        std::vector<uint8_t> pw;
+        BYTE type;
+    };
+    std::vector<SnapEntry> snap;
+    {
+        auto &st = mpr_state();
+        std::lock_guard<std::mutex> lk(st.mu);
+        for (const auto &kv : st.pw_cache) {
+            if (kv.first.size() < 2 || kv.first[1] != ':') continue;
+            BYTE etype = (BYTE)kv.first[0];
+            if (nType != 0xFFu && etype != nType) continue;
+            std::string res = kv.first.substr(2);
+            if (cbPrefix > 0 && (res.size() < cbPrefix || memcmp(res.data(), prefix.data(), cbPrefix) != 0))
+                continue;
+            snap.push_back(SnapEntry{ std::move(res), kv.second, etype });
+        }
+    }
+
+    BYTE idx = 0;
+    for (auto &e : snap) {
+        size_t total = offsetof(PASSWORD_CACHE_ENTRY_, abResource) + e.res.size() + e.pw.size();
+        if (total > 0xFFFFu) continue;
+        std::vector<BYTE> buf(total, 0);
+        auto *pce = (PASSWORD_CACHE_ENTRY_ *)buf.data();
+        pce->cbEntry = (WORD)total;
+        pce->cbResource = (WORD)e.res.size();
+        pce->cbPassword = (WORD)e.pw.size();
+        pce->iEntry = idx++;
+        pce->nType = e.type;
+        if (!e.res.empty()) memcpy(pce->abResource, e.res.data(), e.res.size());
+        if (!e.pw.empty()) memcpy(pce->abResource + e.res.size(), e.pw.data(), e.pw.size());
+        BOOL cont = enumPasswordProc(pce, param);
+        explicit_bzero(buf.data(), buf.size());
+        if (!e.pw.empty()) explicit_bzero(e.pw.data(), e.pw.size());
+        if (!cont) break;
+    }
+    for (auto &e : snap) {
+        if (!e.pw.empty()) explicit_bzero(e.pw.data(), e.pw.size());
+    }
+    return WN_NO_ERROR_;
+}
+
+static WINAPI DWORD tt_WNetFormatNetworkNameW(LPCWSTR lpProvider, LPCWSTR lpRemoteName, LPWSTR lpFormattedName,
+                                              DWORD *lpnLength, DWORD dwFlags, DWORD dwAveCharPerLine)
+{
+    (void)dwFlags; (void)dwAveCharPerLine;
+    if (!lpProvider || !lpRemoteName || !lpnLength) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string prov, remote;
+    if (!read_guest_wstr(lpProvider, prov, 256) || !read_guest_wstr(lpRemoteName, remote, 2048))
+        return wnet_ret(WN_BAD_POINTER_);
+    if (prov.empty() || remote.empty()) return wnet_ret(WN_BAD_VALUE_);
+    return write_out_wstr(remote, lpFormattedName, lpnLength);
+}
+
+static WINAPI DWORD tt_WNetFormatNetworkNameA(LPCSTR lpProvider, LPCSTR lpRemoteName, LPSTR lpFormattedName,
+                                              DWORD *lpnLength, DWORD dwFlags, DWORD dwAveCharPerLine)
+{
+    (void)dwFlags; (void)dwAveCharPerLine;
+    if (!lpProvider || !lpRemoteName || !lpnLength) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string prov, remote;
+    if (!read_guest_astr_as_u16(lpProvider, prov, 256) || !read_guest_astr_as_u16(lpRemoteName, remote, 2048))
+        return wnet_ret(WN_BAD_POINTER_);
+    if (prov.empty() || remote.empty()) return wnet_ret(WN_BAD_VALUE_);
+    return write_out_astr(remote, lpFormattedName, lpnLength);
+}
+
+static WINAPI DWORD tt_WNetGetHomeDirectoryW(LPCWSTR lpProviderName, LPWSTR lpDirectory, DWORD *lpBufferSize)
+{
+    if (!lpBufferSize || !tt_mem_writable(lpBufferSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (lpDirectory && *lpBufferSize > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)*lpBufferSize, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpDirectory, bytes))
+            return wnet_ret(WN_BAD_POINTER_);
+    }
+    std::u16string prov;
+    if (!read_guest_wstr(lpProviderName, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NO_NETWORK_);
+}
+
+static WINAPI DWORD tt_WNetGetHomeDirectoryA(LPCSTR lpProviderName, LPSTR lpDirectory, DWORD *lpBufferSize)
+{
+    if (!lpBufferSize || !tt_mem_writable(lpBufferSize, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (lpDirectory && *lpBufferSize > 0 && !tt_mem_writable(lpDirectory, *lpBufferSize))
+        return wnet_ret(WN_BAD_POINTER_);
+    std::u16string prov;
+    if (!read_guest_astr_as_u16(lpProviderName, prov, 256)) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NO_NETWORK_);
+}
+
+static WINAPI DWORD tt_WNetRestoreConnection(HWND hwndParent, LPCWSTR lpDevice)
+{
+    return tt_WNetRestoreConnectionW(hwndParent, lpDevice);
+}
+
+static WINAPI DWORD tt_WNetGetDirectoryTypeA(LPSTR lpName, DWORD *lpType, BOOL bFlushCache)
+{
+    (void)bFlushCache;
+    if (!lpName || !lpType || !tt_mem_writable(lpType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string name;
+    if (!read_guest_astr_as_u16(lpName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
+    *lpType = 0; /* WNDT_NORMAL */
+    return WN_NO_ERROR_;
+}
+
+static WINAPI DWORD tt_WNetGetPropertyTextA(DWORD iButton, DWORD nPropSel, LPSTR lpszName,
+                                            LPSTR lpszButtonName, DWORD nButtonNameLen, DWORD nType)
+{
+    (void)iButton; (void)nPropSel; (void)nType;
+    if (!lpszName || !lpszButtonName) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string name;
+    if (!read_guest_astr_as_u16(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
+    if (nButtonNameLen > 0 && !tt_mem_writable(lpszButtonName, nButtonNameLen)) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+
+static WINAPI DWORD tt_WNetPropertyDialogA(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPSTR lpszName, DWORD nType)
+{
+    (void)hwndParent; (void)iButton; (void)nPropSel; (void)nType;
+    if (!lpszName) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string name;
+    if (!read_guest_astr_as_u16(lpszName, name, 2048)) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+
+static WINAPI DWORD tt_WNetFMXEditPerm(LPSTR lpDriveName, HWND hwndFMX, DWORD nDialogType)
+{
+    (void)hwndFMX; (void)nDialogType;
+    if (!lpDriveName) return wnet_ret(WN_BAD_POINTER_);
+    std::u16string drv;
+    if (!read_guest_astr_as_u16(lpDriveName, drv, 256)) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+
+static WINAPI DWORD tt_WNetFMXGetPermCaps(LPSTR lpDriveName)
+{
+    std::u16string drv;
+    if (lpDriveName && !read_guest_astr_as_u16(lpDriveName, drv, 256)) return 0;
+    return 0;
+}
+
+static WINAPI DWORD tt_WNetFMXGetPermHelp(LPSTR lpDriveName, DWORD nDialogType, BOOL fDirectory,
+                                          void *lpFileNameBuffer, DWORD *lpBufferSize, DWORD *lpdwHelpContext)
+{
+    (void)nDialogType; (void)fDirectory;
+    if (!lpDriveName || !lpBufferSize || !tt_mem_writable(lpBufferSize, sizeof(DWORD)))
+        return wnet_ret(WN_BAD_POINTER_);
+    if (lpdwHelpContext && !tt_mem_writable(lpdwHelpContext, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    if (lpFileNameBuffer && *lpBufferSize > 0 && !tt_mem_writable(lpFileNameBuffer, *lpBufferSize))
+        return wnet_ret(WN_BAD_POINTER_);
+    std::u16string drv;
+    if (!read_guest_astr_as_u16(lpDriveName, drv, 256)) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+
+static WINAPI DWORD tt_WNetLogonNotify(LPCWSTR lpPrimaryAuthenticator, void *lpLogonId, LPCWSTR lpAuthentInfoType,
+                                       void *lpAuthentInfo, LPCWSTR lpPreviousAuthentInfoType, void *lpPreviousAuthentInfo,
+                                       LPWSTR lpStationName, void *StationHandle, LPWSTR *lpLogonScripts)
+{
+    (void)lpLogonId; (void)lpAuthentInfo; (void)lpPreviousAuthentInfo; (void)StationHandle;
+    if (lpLogonScripts) {
+        if (!tt_mem_writable(lpLogonScripts, sizeof(LPWSTR))) return wnet_ret(WN_BAD_POINTER_);
+        *lpLogonScripts = nullptr;
+    }
+    std::u16string tmp;
+    if (!read_guest_wstr(lpPrimaryAuthenticator, tmp, 256) || !read_guest_wstr(lpAuthentInfoType, tmp, 256) ||
+        !read_guest_wstr(lpPreviousAuthentInfoType, tmp, 256) || !read_guest_wstr(lpStationName, tmp, 256))
+        return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+
+static WINAPI DWORD tt_WNetPasswordChangeNotify(LPCWSTR lpAuthentInfoType, void *lpAuthentInfo,
+                                                LPCWSTR lpPreviousAuthentInfoType, void *lpPreviousAuthentInfo,
+                                                LPWSTR lpStationName, void *StationHandle, DWORD dwChangeInfo,
+                                                void *lpReserved)
+{
+    (void)lpAuthentInfo; (void)lpPreviousAuthentInfo; (void)StationHandle; (void)dwChangeInfo; (void)lpReserved;
+    std::u16string tmp;
+    if (!read_guest_wstr(lpAuthentInfoType, tmp, 256) || !read_guest_wstr(lpPreviousAuthentInfoType, tmp, 256) ||
+        !read_guest_wstr(lpStationName, tmp, 256))
+        return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+
 } // anonymous namespace
 
 TT_EXPORTS("mpr", mpr_api,
@@ -2175,10 +2428,26 @@ TT_EXPORTS("mpr", mpr_api,
     TT_X(PwdSetPasswordStatusA),
     TT_X(PwdSetPasswordStatusW),
     TT_X(WNetCachePassword),
+    TT_X(WNetEnumCachedPasswords),
+    TT_X(WNetFMXEditPerm),
+    TT_X(WNetFMXGetPermCaps),
+    TT_X(WNetFMXGetPermHelp),
+    TT_X(WNetFormatNetworkNameA),
+    TT_X(WNetFormatNetworkNameW),
+    TT_X(WNetGetCachedPassword),
+    TT_X(WNetGetDirectoryTypeA),
+    TT_X(WNetGetHomeDirectoryA),
+    TT_X(WNetGetHomeDirectoryW),
+    TT_X(WNetGetPropertyTextA),
     TT_X(WNetLogoffA),
     TT_X(WNetLogoffW),
     TT_X(WNetLogonA),
+    TT_X(WNetLogonNotify),
     TT_X(WNetLogonW),
+    TT_X(WNetPasswordChangeNotify),
+    TT_X(WNetPropertyDialogA),
+    TT_X(WNetRemoveCachedPassword),
+    TT_X(WNetRestoreConnection),
     TT_X(WNetVerifyPasswordA),
     TT_X(WNetVerifyPasswordW)
 )

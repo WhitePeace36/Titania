@@ -245,6 +245,8 @@ std::unordered_map<GUID, std::u16string, GuidHash> sl_offline_cids;
 std::unordered_map<GUID, std::vector<BYTE>, GuidHash> sl_rts_overrides;
 std::vector<std::vector<BYTE>> sl_store_tokens;
 std::unordered_map<std::u16string, SLPluginEntry> sl_plugins;
+std::unordered_map<GUID, std::vector<BYTE>, GuidHash> sl_sam_licenses;
+std::unordered_set<GUID, GuidHash> sl_activation_in_progress;
 DWORD sl_remaining_rearms = 1001u;
 
 std::u16string ascii_lower(const std::u16string &s)
@@ -1769,6 +1771,319 @@ static WINAPI HRESULT tt_SLCallServer(HSLC hSLC, DWORD dwRequestType, UINT cbReq
     return E_NOTIMPL;
 }
 
+static WINAPI HRESULT tt_SLGetInstalledSAMLicenseApplications(UINT *pnReturnedAppIds, SLID **ppReturnedAppIds)
+{
+    if (!pnReturnedAppIds || !ppReturnedAppIds) return E_INVALIDARG;
+    if (!tt_mem_writable(pnReturnedAppIds, sizeof(UINT)) || !tt_mem_writable(ppReturnedAppIds, sizeof(SLID *)))
+        return E_POINTER;
+
+    std::vector<SLID> ids;
+    pthread_mutex_lock(&sl_lock);
+    ids.reserve(sl_sam_licenses.size());
+    for (const auto &kv : sl_sam_licenses) ids.push_back(kv.first);
+    pthread_mutex_unlock(&sl_lock);
+
+    if (ids.empty()) {
+        store_u32(pnReturnedAppIds, 0);
+        store_ptr(ppReturnedAppIds, nullptr);
+        return S_OK;
+    }
+    UINT bytes = (UINT)(ids.size() * sizeof(SLID));
+    BYTE *buf = nullptr;
+    UINT out_bytes = 0;
+    HRESULT hr = sl_return_blob(SL_DATA_BINARY, ids.data(), bytes, nullptr, &out_bytes, &buf);
+    if (hr < 0) return hr;
+    store_u32(pnReturnedAppIds, (UINT)ids.size());
+    store_ptr(ppReturnedAppIds, buf);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLInstallSAMLicense(const SLID *pApplicationId, UINT cbXmlLicenseData, const BYTE *pbXmlLicenseData)
+{
+    if (!pApplicationId || !cbXmlLicenseData || !pbXmlLicenseData || cbXmlLicenseData > SL_MAX_BLOB_BYTES)
+        return E_INVALIDARG;
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (is_null_guid(app_id)) return E_INVALIDARG;
+    if (!tt_mem_readable(pbXmlLicenseData, cbXmlLicenseData)) return E_POINTER;
+
+    std::vector<BYTE> data(cbXmlLicenseData);
+    memcpy(data.data(), pbXmlLicenseData, cbXmlLicenseData);
+    pthread_mutex_lock(&sl_lock);
+    sl_sam_licenses[app_id] = std::move(data);
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLGetSAMLicense(const SLID *pApplicationId, UINT *pcbXmlLicenseData, BYTE **ppbXmlLicenseData)
+{
+    if (!pApplicationId || !pcbXmlLicenseData || !ppbXmlLicenseData) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbXmlLicenseData, sizeof(UINT)) || !tt_mem_writable(ppbXmlLicenseData, sizeof(BYTE *)))
+        return E_POINTER;
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (is_null_guid(app_id)) return E_INVALIDARG;
+
+    std::vector<BYTE> copy;
+    bool found = false;
+    pthread_mutex_lock(&sl_lock);
+    auto it = sl_sam_licenses.find(app_id);
+    if (it != sl_sam_licenses.end()) {
+        copy = it->second;
+        found = true;
+    }
+    pthread_mutex_unlock(&sl_lock);
+    if (!found) {
+        store_u32(pcbXmlLicenseData, 0);
+        store_ptr(ppbXmlLicenseData, nullptr);
+        return SL_E_LICENSE_FILE_NOT_INSTALLED;
+    }
+    return sl_return_blob(SL_DATA_BINARY, copy.data(), (UINT)copy.size(), nullptr, pcbXmlLicenseData, ppbXmlLicenseData);
+}
+
+static WINAPI HRESULT tt_SLUninstallSAMLicense(const SLID *pApplicationId)
+{
+    if (!pApplicationId) return E_INVALIDARG;
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (is_null_guid(app_id)) return E_INVALIDARG;
+
+    pthread_mutex_lock(&sl_lock);
+    size_t erased = sl_sam_licenses.erase(app_id);
+    pthread_mutex_unlock(&sl_lock);
+    return erased ? S_OK : SL_E_LICENSE_FILE_NOT_INSTALLED;
+}
+
+static WINAPI HRESULT tt_SLpGetGenuineLocal(const SLID *pAppId, SL_GENUINE_STATE *pGenuineState, void *pUIOptions)
+{
+    (void)pUIOptions;
+    return tt_SLIsGenuineLocalEx(pAppId, nullptr, pGenuineState);
+}
+
+static WINAPI HRESULT tt_SLpGetMachineUGUID(GUID *pMachineUGuid)
+{
+    if (!pMachineUGuid) return E_INVALIDARG;
+    if (!tt_mem_writable(pMachineUGuid, sizeof(GUID))) return E_POINTER;
+    SLID ug = sl_derive_guid(0x4D41434855474944ULL, &WINDOWS_PRO_SKU_ID, sizeof(WINDOWS_PRO_SKU_ID));
+    memcpy(pMachineUGuid, &ug, sizeof(GUID));
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLpGetGenuineBlob(const SLID *pAppId, DWORD dwFlags, const BYTE *pbChallenge, UINT cbChallenge,
+                                           UINT *pcbBlob, BYTE **ppbBlob)
+{
+    (void)dwFlags;
+    if (!pAppId || !pcbBlob || !ppbBlob) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbBlob, sizeof(UINT)) || !tt_mem_writable(ppbBlob, sizeof(BYTE *))) return E_POINTER;
+    SLID app_id = {};
+    if (!read_guid(pAppId, &app_id)) return E_POINTER;
+    if (cbChallenge > SL_MAX_BLOB_BYTES || (cbChallenge > 0 && !pbChallenge)) return E_INVALIDARG;
+    if (cbChallenge > 0 && !tt_mem_readable(pbChallenge, cbChallenge)) return E_POINTER;
+    if (!(app_id == WINDOWS_APP_ID)) {
+        store_u32(pcbBlob, 0);
+        store_ptr(ppbBlob, nullptr);
+        return SL_E_VALUE_NOT_FOUND;
+    }
+    BYTE blob[32] = {};
+    SLID g1 = sl_derive_guid(0x47454E424C4F4231ULL, &app_id, sizeof(app_id));
+    SLID g2 = sl_derive_guid(0x47454E424C4F4232ULL, pbChallenge ? (const void *)pbChallenge : (const void *)&app_id,
+                             pbChallenge && cbChallenge ? (cbChallenge < 64u ? cbChallenge : 64u) : sizeof(app_id));
+    memcpy(blob, &g1, 16);
+    memcpy(blob + 16, &g2, 16);
+    return sl_return_blob(SL_DATA_BINARY, blob, sizeof(blob), nullptr, pcbBlob, ppbBlob);
+}
+
+static WINAPI HRESULT tt_SLpBeginGenuineTicketTransaction(const SLID *pAppId, LPCWSTR pwszServerUrl, DWORD dwFlags,
+                                                          const BYTE *pbPreviousResponse, UINT cbPreviousResponse,
+                                                          UINT *pcbRequest, BYTE **ppbRequest)
+{
+    (void)dwFlags;
+    if (!pAppId || !pcbRequest || !ppbRequest) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbRequest, sizeof(UINT)) || !tt_mem_writable(ppbRequest, sizeof(BYTE *))) return E_POINTER;
+    store_u32(pcbRequest, 0);
+    store_ptr(ppbRequest, nullptr);
+    SLID app_id = {};
+    if (!read_guid(pAppId, &app_id)) return E_POINTER;
+    if (pwszServerUrl && !probe_wstr(pwszServerUrl)) return E_POINTER;
+    if (cbPreviousResponse > SL_MAX_BLOB_BYTES || (cbPreviousResponse > 0 && !pbPreviousResponse)) return E_INVALIDARG;
+    if (cbPreviousResponse > 0 && !tt_mem_readable(pbPreviousResponse, cbPreviousResponse)) return E_POINTER;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_SLpAuthenticateGenuineTicketResponse(const BYTE *pbResponse, UINT cbResponse,
+                                                              const BYTE *pbPreviousResponse, UINT cbPreviousResponse,
+                                                              LPCWSTR pwszServerUrl)
+{
+    if (!pbResponse || !cbResponse || cbResponse > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (!tt_mem_readable(pbResponse, cbResponse)) return E_POINTER;
+    if (cbPreviousResponse > SL_MAX_BLOB_BYTES || (cbPreviousResponse > 0 && !pbPreviousResponse)) return E_INVALIDARG;
+    if (cbPreviousResponse > 0 && !tt_mem_readable(pbPreviousResponse, cbPreviousResponse)) return E_POINTER;
+    if (pwszServerUrl && !probe_wstr(pwszServerUrl)) return E_POINTER;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_SLpCheckProductKey(LPCWSTR pwszPKeyAlgorithm, LPCWSTR pwszPKeyString,
+                                            UINT cbPKeySpecificData, const BYTE *pbPKeySpecificData, SLID *pPKeyId)
+{
+    if (!pwszPKeyAlgorithm || !pwszPKeyString) return E_INVALIDARG;
+    std::u16string alg, key;
+    if (!read_wstr(pwszPKeyAlgorithm, alg) || !read_wstr(pwszPKeyString, key)) return E_POINTER;
+    if (alg.empty() || key.empty()) return E_INVALIDARG;
+    if (cbPKeySpecificData > SL_MAX_BLOB_BYTES || (cbPKeySpecificData > 0 && !pbPKeySpecificData)) return E_INVALIDARG;
+    if (cbPKeySpecificData > 0 && !tt_mem_readable(pbPKeySpecificData, cbPKeySpecificData)) return E_POINTER;
+    if (pPKeyId) {
+        if (!tt_mem_writable(pPKeyId, sizeof(SLID))) return E_POINTER;
+        SLID id = sl_derive_guid(0x504B455943484B31ULL, key.data(), key.size() * sizeof(char16_t));
+        memcpy(pPKeyId, &id, sizeof(SLID));
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLpGetLicenseAcquisitionInfo(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
+                                                      DWORD dwFlags, UINT *pcbInfo, BYTE **ppbInfo)
+{
+    (void)dwFlags;
+    if (!sl_valid_handle(hSLC)) return E_INVALIDARG;
+    if (!pApplicationId || !pcbInfo || !ppbInfo) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbInfo, sizeof(UINT)) || !tt_mem_writable(ppbInfo, sizeof(BYTE *))) return E_POINTER;
+    store_u32(pcbInfo, 0);
+    store_ptr(ppbInfo, nullptr);
+    SLID app_id = {}, sku_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (pProductSkuId && !read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+    if (!(app_id == WINDOWS_APP_ID)) return SL_E_VALUE_NOT_FOUND;
+    static constexpr char16_t acq_xml[] = u"<LicenseAcquisitionInfo Status=\"Licensed\"/>";
+    return sl_return_sz(acq_xml, nullptr, pcbInfo, ppbInfo);
+}
+
+static WINAPI HRESULT tt_SLpVLActivateProduct(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
+                                              const BYTE *pbData, UINT cbData, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!sl_valid_handle(hSLC) || !pApplicationId) return E_INVALIDARG;
+    SLID app_id = {}, sku_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (pProductSkuId && !read_guid(pProductSkuId, &sku_id)) return E_POINTER;
+    if (cbData > SL_MAX_BLOB_BYTES || (cbData > 0 && !pbData)) return E_INVALIDARG;
+    if (cbData > 0 && !tt_mem_readable(pbData, cbData)) return E_POINTER;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_SLpIAActivateProduct(HSLC hSLC, const SLID *pApplicationId, const SLID *pProductSkuId,
+                                              const BYTE *pbData, UINT cbData, DWORD dwFlags)
+{
+    return tt_SLpVLActivateProduct(hSLC, pApplicationId, pProductSkuId, pbData, cbData, dwFlags);
+}
+
+static WINAPI HRESULT tt_SLpSetActivationInProgress(HSLC hSLC, const SLID *pApplicationId)
+{
+    if (!sl_valid_handle(hSLC) || !pApplicationId) return E_INVALIDARG;
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (is_null_guid(app_id)) return E_INVALIDARG;
+    pthread_mutex_lock(&sl_lock);
+    sl_activation_in_progress.insert(app_id);
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLpClearActivationInProgress(HSLC hSLC, const SLID *pApplicationId)
+{
+    if (!sl_valid_handle(hSLC) || !pApplicationId) return E_INVALIDARG;
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (is_null_guid(app_id)) return E_INVALIDARG;
+    pthread_mutex_lock(&sl_lock);
+    sl_activation_in_progress.erase(app_id);
+    pthread_mutex_unlock(&sl_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLpDepositDownlevelGenuineTicket(const BYTE *pbTicket, UINT cbTicket)
+{
+    if (!pbTicket || !cbTicket || cbTicket > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (!tt_mem_readable(pbTicket, cbTicket)) return E_POINTER;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLpDepositTokenActivationResponse(HSLC hSLC, const SLID *pApplicationId,
+                                                           const BYTE *pbChallenge, UINT cbChallenge,
+                                                           const BYTE *pbResponse, UINT cbResponse)
+{
+    if (!sl_valid_handle(hSLC) || !pApplicationId) return E_INVALIDARG;
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (cbChallenge > SL_MAX_BLOB_BYTES || (cbChallenge > 0 && !pbChallenge)) return E_INVALIDARG;
+    if (cbChallenge > 0 && !tt_mem_readable(pbChallenge, cbChallenge)) return E_POINTER;
+    if (!pbResponse || !cbResponse || cbResponse > SL_MAX_BLOB_BYTES) return E_INVALIDARG;
+    if (!tt_mem_readable(pbResponse, cbResponse)) return E_POINTER;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_SLpGenerateTokenActivationChallenge(HSLC hSLC, const SLID *pApplicationId,
+                                                             UINT *pcbChallenge, BYTE **ppbChallenge)
+{
+    if (!sl_valid_handle(hSLC) || !pApplicationId || !pcbChallenge || !ppbChallenge) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbChallenge, sizeof(UINT)) || !tt_mem_writable(ppbChallenge, sizeof(BYTE *))) return E_POINTER;
+    store_u32(pcbChallenge, 0);
+    store_ptr(ppbChallenge, nullptr);
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_SLpGetMSPidInformation(HSLC hSLC, const SLID *pPKeyId, LPCWSTR pwszValueName,
+                                                SLDATATYPE *peDataType, UINT *pcbValue, BYTE **ppbValue)
+{
+    return tt_SLGetPKeyInformation(hSLC, pPKeyId, pwszValueName, peDataType, pcbValue, ppbValue);
+}
+
+static WINAPI HRESULT tt_SLpGetTokenActivationGrantInfo(HSLC hSLC, const SLID *pApplicationId,
+                                                        UINT *pcbGrantInfo, BYTE **ppbGrantInfo)
+{
+    if (!sl_valid_handle(hSLC) || !pApplicationId || !pcbGrantInfo || !ppbGrantInfo) return E_INVALIDARG;
+    if (!tt_mem_writable(pcbGrantInfo, sizeof(UINT)) || !tt_mem_writable(ppbGrantInfo, sizeof(BYTE *))) return E_POINTER;
+    store_u32(pcbGrantInfo, 0);
+    store_ptr(ppbGrantInfo, nullptr);
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    return SL_E_VALUE_NOT_FOUND;
+}
+
+static WINAPI HRESULT tt_SLpIsCurrentInstalledProductKeyDefaultKey(HSLC hSLC, const SLID *pApplicationId, BOOL *pfIsDefault)
+{
+    if (!sl_valid_handle(hSLC) || !pApplicationId || !pfIsDefault) return E_INVALIDARG;
+    if (!tt_mem_writable(pfIsDefault, sizeof(BOOL))) return E_POINTER;
+    SLID app_id = {};
+    if (!read_guid(pApplicationId, &app_id)) return E_POINTER;
+    if (!(app_id == WINDOWS_APP_ID)) {
+        store_u32(pfIsDefault, FALSE);
+        return SL_E_VALUE_NOT_FOUND;
+    }
+    pthread_mutex_lock(&sl_lock);
+    auto it = sl_current_pkey.find(app_id);
+    BOOL is_def = (it == sl_current_pkey.end() && !sl_default_pkey_uninstalled) ? TRUE : FALSE;
+    pthread_mutex_unlock(&sl_lock);
+    store_u32(pfIsDefault, is_def);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SLpProcessVMPipeMessage(const BYTE *pbRequest, UINT cbRequest, UINT *pcbResponse, BYTE **ppbResponse)
+{
+    if (!pbRequest || !cbRequest || cbRequest > SL_MAX_BLOB_BYTES || !pcbResponse || !ppbResponse) return E_INVALIDARG;
+    if (!tt_mem_readable(pbRequest, cbRequest)) return E_POINTER;
+    if (!tt_mem_writable(pcbResponse, sizeof(UINT)) || !tt_mem_writable(ppbResponse, sizeof(BYTE *))) return E_POINTER;
+    store_u32(pcbResponse, 0);
+    store_ptr(ppbResponse, nullptr);
+    return E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_SLpTriggerServiceWorker(DWORD dwFlags)
+{
+    (void)dwFlags;
+    return S_OK;
+}
+
 TT_EXPORTS("slc", licensing_slc,
     TT_X(SLOpen),
     TT_X(SLClose),
@@ -1798,7 +2113,19 @@ TT_EXPORTS("slc", licensing_slc,
     TT_X(SLFireEvent),
     TT_X(SLRegisterWindowsEvent),
     TT_X(SLUnregisterWindowsEvent),
-    TT_X(SLReArmWindows))
+    TT_X(SLReArmWindows),
+    TT_X(SLGetInstalledSAMLicenseApplications),
+    TT_X(SLGetSAMLicense),
+    TT_X(SLInstallSAMLicense),
+    TT_X(SLUninstallSAMLicense),
+    TT_X(SLpAuthenticateGenuineTicketResponse),
+    TT_X(SLpBeginGenuineTicketTransaction),
+    TT_X(SLpCheckProductKey),
+    TT_X(SLpGetGenuineBlob),
+    TT_X(SLpGetGenuineLocal),
+    TT_X(SLpGetLicenseAcquisitionInfo),
+    TT_X(SLpGetMachineUGUID),
+    TT_X(SLpVLActivateProduct))
 
 TT_EXPORTS("sppc", licensing_sppc,
     TT_X(SLOpen),
@@ -1849,7 +2176,25 @@ TT_EXPORTS("sppc", licensing_sppc,
     TT_X(SLGetEncryptedPIDEx),
     TT_X(SLRegisterPlugin),
     TT_X(SLUnregisterPlugin),
-    TT_X(SLCallServer))
+    TT_X(SLCallServer),
+    TT_X(SLpAuthenticateGenuineTicketResponse),
+    TT_X(SLpBeginGenuineTicketTransaction),
+    TT_X(SLpClearActivationInProgress),
+    TT_X(SLpDepositDownlevelGenuineTicket),
+    TT_X(SLpDepositTokenActivationResponse),
+    TT_X(SLpGenerateTokenActivationChallenge),
+    TT_X(SLpGetGenuineBlob),
+    TT_X(SLpGetGenuineLocal),
+    TT_X(SLpGetLicenseAcquisitionInfo),
+    TT_X(SLpGetMSPidInformation),
+    TT_X(SLpGetMachineUGUID),
+    TT_X(SLpGetTokenActivationGrantInfo),
+    TT_X(SLpIAActivateProduct),
+    TT_X(SLpIsCurrentInstalledProductKeyDefaultKey),
+    TT_X(SLpProcessVMPipeMessage),
+    TT_X(SLpSetActivationInProgress),
+    TT_X(SLpTriggerServiceWorker),
+    TT_X(SLpVLActivateProduct))
 
 /* ==================================================================
  *  amsi.dll (Antimalware Scan Interface)
@@ -2008,6 +2353,31 @@ static WINAPI HRESULT tt_AmsiNotifyOperation(HAMSICONTEXT amsiContext, void *buf
     return S_OK;
 }
 
+static WINAPI HRESULT tt_AmsiUacInitialize(LPCWSTR appName, HAMSICONTEXT *amsiContext)
+{
+    return tt_AmsiInitialize(appName, amsiContext);
+}
+
+static WINAPI void tt_AmsiUacUninitialize(HAMSICONTEXT amsiContext)
+{
+    tt_AmsiUninitialize(amsiContext);
+}
+
+static WINAPI HRESULT tt_AmsiUacScan(HAMSICONTEXT amsiContext, const void *requestContext, AMSI_RESULT *result)
+{
+    if (!amsiContext || !requestContext || !result) return E_INVALIDARG;
+    if (!tt_mem_writable(result, sizeof(AMSI_RESULT))) return E_POINTER;
+    if (!tt_mem_readable(requestContext, sizeof(ULONG))) return E_POINTER;
+    ULONG ctx_len = 0;
+    memcpy(&ctx_len, requestContext, sizeof(ULONG));
+    if (ctx_len < sizeof(ULONG) || ctx_len > 65536u) return E_INVALIDARG;
+    if (!tt_mem_readable(requestContext, ctx_len)) return E_POINTER;
+    if (!amsi_validate(amsiContext, nullptr)) return E_INVALIDARG;
+
+    store_u32(result, AMSI_RESULT_NOT_DETECTED);
+    return S_OK;
+}
+
 TT_EXPORTS("amsi", licensing_amsi,
     TT_X(AmsiInitialize),
     TT_X(AmsiUninitialize),
@@ -2015,7 +2385,10 @@ TT_EXPORTS("amsi", licensing_amsi,
     TT_X(AmsiCloseSession),
     TT_X(AmsiScanBuffer),
     TT_X(AmsiScanString),
-    TT_X(AmsiNotifyOperation))
+    TT_X(AmsiNotifyOperation),
+    TT_X(AmsiUacInitialize),
+    TT_X(AmsiUacScan),
+    TT_X(AmsiUacUninitialize))
 
 /* ==================================================================
  *  wldp.dll (Windows Lockdown Policy)

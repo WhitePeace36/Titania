@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <unordered_map>
 
 extern char **environ;
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
@@ -3831,6 +3832,65 @@ static WINAPI HANDLE tt_GetProcessHandleFromHwnd(HWND hwnd)
     return pOp(0x00100078u /* PROCESS_DUP_HANDLE | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | SYNCHRONIZE */, TRUE, pid);
 }
 
+static const GUID exp_IID_IAccessible = { 0x618736e0u, 0x3c3du, 0x11cfu, { 0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID exp_IID_IAccessibleHandler = { 0x03022430u, 0xabc4u, 0x11d0u, { 0xbd, 0xe2, 0x00, 0xaa, 0x00, 0x1a, 0x19, 0x53 } };
+static const GUID exp_LIBID_Accessibility = { 0x1ea4dbf0u, 0x3c3bu, 0x11cfu, { 0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+
+static WINAPI HRESULT tt_CreateStdAccessibleProxyA(HWND hwnd, const char *pClassName, LONG idObject, const GUID *riid, void **ppvObject)
+{
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject)) return E_INVALIDARG_;
+    *ppvObject = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG_;
+    size_t len = 0;
+    if (pClassName && !tt_safe_strnlen(pClassName, 1, 256, &len)) return E_INVALIDARG_;
+    return tt_CreateStdAccessibleObject(hwnd, idObject, riid, ppvObject);
+}
+
+static WINAPI HRESULT tt_CreateStdAccessibleProxyW(HWND hwnd, const WCHAR *pClassName, LONG idObject, const GUID *riid, void **ppvObject)
+{
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof *ppvObject)) return E_INVALIDARG_;
+    *ppvObject = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG_;
+    size_t len = 0;
+    if (pClassName && !tt_safe_strnlen(pClassName, 2, 256, &len)) return E_INVALIDARG_;
+    return tt_CreateStdAccessibleObject(hwnd, idObject, riid, ppvObject);
+}
+
+static pthread_mutex_t acc_util_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, DWORD> acc_util_state;
+
+static WINAPI HRESULT tt_AccSetRunningUtilityState(HWND hwndApp, DWORD dwUtilityStateMask, DWORD dwUtilityState)
+{
+    if (!hwndApp || !tt_window_get(hwndApp)) return E_INVALIDARG_;
+    if (dwUtilityStateMask & ~0x3u) return E_INVALIDARG_; /* ANRUS_ON_SCREEN_KEYBOARD_ACTIVE | ANRUS_TOUCH_MODIFICATION_ACTIVE */
+    pthread_mutex_lock(&acc_util_lock);
+    DWORD &st = acc_util_state[(uintptr_t)hwndApp];
+    st = (st & ~dwUtilityStateMask) | (dwUtilityState & dwUtilityStateMask);
+    pthread_mutex_unlock(&acc_util_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AccGetRunningUtilityState(HWND hwndApp, DWORD dwUtilityStateMask, DWORD *pdwUtilityState)
+{
+    if (!pdwUtilityState || !tt_mem_writable(pdwUtilityState, sizeof *pdwUtilityState)) return E_INVALIDARG_;
+    *pdwUtilityState = 0;
+    if (!hwndApp || !tt_window_get(hwndApp)) return E_INVALIDARG_;
+    pthread_mutex_lock(&acc_util_lock);
+    auto it = acc_util_state.find((uintptr_t)hwndApp);
+    DWORD st = (it != acc_util_state.end()) ? it->second : 0;
+    pthread_mutex_unlock(&acc_util_lock);
+    *pdwUtilityState = st & dwUtilityStateMask;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AccNotifyTouchInteraction(HWND hwndApp, HWND hwndTarget, POINT ptTarget)
+{
+    (void)ptTarget;
+    if (!hwndApp || !tt_window_get(hwndApp)) return E_INVALIDARG_;
+    if (hwndTarget && !tt_window_get(hwndTarget)) return E_INVALIDARG_;
+    return S_OK;
+}
+
 /* ------------------------------------------------------------------ virtual desktops: there is one */
 
 namespace tt_shell_ext_com {
@@ -3932,6 +3992,11 @@ TT_EXPORTS("dwmapi", dwm_ext, TT_X(DwmDefWindowProc))
 TT_EXPORTS("oleacc", oleacc,
     TT_X(LresultFromObject), TT_X(ObjectFromLresult),
     TT_X(AccessibleObjectFromWindow), TT_X(AccessibleObjectFromEvent), TT_X(AccessibleObjectFromPoint),
-    TT_X(CreateStdAccessibleObject), TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject),
+    TT_X(CreateStdAccessibleObject), TT_X(CreateStdAccessibleProxyA), TT_X(CreateStdAccessibleProxyW),
+    TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject),
     TT_X(GetOleaccVersionInfo), TT_X(GetRoleTextA), TT_X(GetRoleTextW), TT_X(GetStateTextA), TT_X(GetStateTextW),
-    TT_X(GetProcessHandleFromHwnd))
+    TT_X(GetProcessHandleFromHwnd),
+    TT_X(AccSetRunningUtilityState), TT_X(AccGetRunningUtilityState), TT_X(AccNotifyTouchInteraction),
+    { "IID_IAccessible", (void *)&exp_IID_IAccessible },
+    { "IID_IAccessibleHandler", (void *)&exp_IID_IAccessibleHandler },
+    { "LIBID_Accessibility", (void *)&exp_LIBID_Accessibility })
