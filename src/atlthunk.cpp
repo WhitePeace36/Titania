@@ -35,8 +35,8 @@ bool alloc_slab(ThunkSlab &slab)
     int fd = memfd_create("titania_atlthunk", MFD_CLOEXEC);
     if (fd >= 0) {
         if (ftruncate(fd, (off_t)THUNK_PAGE_SIZE) == 0) {
-            void *rw = mmap(nullptr, THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            void *rx = mmap(nullptr, THUNK_PAGE_SIZE, PROT_READ | PROT_EXEC,  MAP_SHARED, fd, 0);
+            void *rw = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            void *rx = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_EXEC,  MAP_SHARED, fd, 0);
             close(fd);
             if (rw != MAP_FAILED && rx != MAP_FAILED) {
                 memset(rw, 0xCC, THUNK_PAGE_SIZE);
@@ -52,7 +52,7 @@ bool alloc_slab(ThunkSlab &slab)
         }
     }
     /* Fallback: single mapping toggled RW <-> RX under g_thunk_lock (never RWX) */
-    void *p = mmap(nullptr, THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *p = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) return false;
     memset(p, 0xCC, THUNK_PAGE_SIZE);
     if (mprotect(p, THUNK_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {

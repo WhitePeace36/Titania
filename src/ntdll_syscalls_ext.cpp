@@ -1645,7 +1645,7 @@ void init_nls_defaults()
 void *get_ro_nls_page(size_t *sz_out)
 {
     static void *page = []() -> void * {
-        void *p = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *p = tt_vm_mmap_user(4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return nullptr;
         /* Minimal valid codepage/NLS table header: CP 1252 / UTF-16 identity mapping */
         uint16_t *w = (uint16_t *)p;

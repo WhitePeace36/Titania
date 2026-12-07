@@ -273,7 +273,7 @@ static void set_gs(void *teb)
 extern "C" void tt_crt_ioinfo_init(void);
 static void peb_init(void)
 {
-    tt_peb = ((uint8_t*)mmap(NULL, PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
     *(ULONG *)(tt_peb + PEB_OSMajorVersion) = TT_WIN_MAJOR;
     *(ULONG *)(tt_peb + PEB_OSMinorVersion) = TT_WIN_MINOR;
     *(USHORT *)(tt_peb + PEB_OSBuildNumber) = TT_WIN_BUILD;
@@ -557,7 +557,7 @@ static uint8_t *thread_block_alloc(void)
     if (block_pool_n) blk = block_pool[--block_pool_n];
     dead_lock_leave();
     if (blk) { memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, TEB_SIZE); return blk; }
-    blk = (uint8_t *)mmap(NULL, THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    blk = (uint8_t *)tt_vm_mmap_user(THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (blk == MAP_FAILED) return NULL;
 #ifdef __x86_64__
     mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
@@ -607,6 +607,11 @@ static void thread_free_memory(tt_thread *t)
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;
     if (t->tls_blocks) { for (int i = 0; i < 64; i++) free(t->tls_blocks[i]); free(t->tls_blocks); t->tls_blocks = NULL; }
     free(t->init_ctx); t->init_ctx = NULL;
+    if (t->owned_stack) {
+        syscall(SYS_munmap, t->owned_stack, t->owned_stack_size);
+        t->owned_stack = NULL;
+        t->owned_stack_size = 0;
+    }
     dead_lock_enter();
     if (block_pool_n < (int)(sizeof block_pool / sizeof block_pool[0])) { block_pool[block_pool_n++] = blk; blk = NULL; }
     dead_lock_leave();
@@ -1056,7 +1061,7 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     tt_nosuspend_enter();
     reap_threads(NULL);
     tt_thread *t = thread_alloc();
-    if (!t) { tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    if (!t) { TT_TRACE("CreateThread: thread_alloc failed (stack=%#zx)\n", (size_t)stack); tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     t->start = start; t->arg = arg;
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
@@ -1066,6 +1071,7 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     t->handle_obj = o;
     HANDLE h = tt_handle_alloc(o);          /* handle holds a reference */
     if (!h) {   /* the handle table is full */
+        TT_TRACE("CreateThread: handle table full\n");
         tt_object_release(o); tt_object_release(o);   /* the creator's and the thread's own reference */
         thread_free_memory(t); tt_thread_unref(t);
         tt_nosuspend_leave();
@@ -1098,11 +1104,38 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     size_t floor = TT_64 ? (8u << 20) : (2u << 20);
     size_t want = (flags & 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? stack : (stack > image ? stack : image);
     size_t ss = want > floor ? want : floor;
-    pthread_attr_setstacksize(&a, ss);
     int fail_ms = __builtin_expect(create_fail_ms, 0) ? __atomic_exchange_n(&create_fail_ms, 0, __ATOMIC_ACQ_REL) : 0;
-    int r = fail_ms ? EAGAIN : pthread_create(&t->pthread, &a, thread_trampoline, t);   /* joinable: reap_threads */
+    int r = 0;
+#ifndef __x86_64__
+    if (tt_max_app_address() < 0xFFFEFFFFu) {
+        /* 32-bit non-LAA: allocate the guest thread's stack explicitly below user_limit and pass it to
+         * pthread_attr_setstack(). This bypasses glibc's internal stack_cache (which may hold freed host
+         * thread stacks above 0x7FFEFFFF from preloaded GPU/audio libraries) and guarantees ESP <= user_limit. */
+        if (ss > (~(size_t)0 - 0x1FFF)) {
+            r = ENOMEM;
+        } else {
+            ss = (ss + 0xFFFu) & ~(size_t)0xFFFu;
+            size_t total = ss + 0x1000u;   /* bottom 4 KiB hard guard page, matching glibc's default */
+            void *stk = tt_vm_mmap_user(total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+            if (stk == MAP_FAILED) {
+                r = ENOMEM;
+            } else {
+                mprotect(stk, 0x1000u, PROT_NONE);
+                t->owned_stack = stk;
+                t->owned_stack_size = total;
+                r = pthread_attr_setstack(&a, (uint8_t *)stk + 0x1000u, ss);
+                if (!r) r = fail_ms ? EAGAIN : pthread_create(&t->pthread, &a, thread_trampoline, t);
+            }
+        }
+    } else
+#endif
+    {
+        pthread_attr_setstacksize(&a, ss);
+        r = fail_ms ? EAGAIN : pthread_create(&t->pthread, &a, thread_trampoline, t);   /* joinable: reap_threads */
+    }
     pthread_attr_destroy(&a);
     if (r) {   /* no memory for the stack, or the system's thread limit. Bug: the TEB and the thread object leaked here */
+        TT_TRACE("CreateThread: thread start failed r=%d ss=%#zx (fail_ms=%d)\n", r, ss, fail_ms);
         if (fail_ms > 0) {   /* the test hook: between the failed start and the cleanup */
             struct timespec ts = { fail_ms / 1000, (long)(fail_ms % 1000) * 1000000 };
             while (nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
@@ -1831,10 +1864,26 @@ int main(int argc, char **argv)
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */
     { extern void tt_proton_host_env_init(void); tt_proton_host_env_init(); }   /* host setenv: before the first thread */
     pthread_attr_t a; pthread_attr_init(&a);
-    pthread_attr_setstacksize(&a, 16u << 20);
+    size_t main_ss = 16u << 20;
+    void *main_stk = NULL;
+#ifndef __x86_64__
+    if (tt_max_app_address() < 0xFFFEFFFFu) {
+        size_t total = main_ss + 0x1000u;
+        void *stk = tt_vm_mmap_user(total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+        if (stk != MAP_FAILED) {
+            mprotect(stk, 0x1000u, PROT_NONE);
+            if (pthread_attr_setstack(&a, (uint8_t *)stk + 0x1000u, main_ss) == 0)
+                main_stk = stk;
+            else
+                munmap(stk, total);
+        }
+    }
+#endif
+    if (!main_stk) pthread_attr_setstacksize(&a, main_ss);
     pthread_t th;
     { extern void tt_anticheat_name_prepare(void); tt_anticheat_name_prepare(); }   /* before the main thread reads it */
     pthread_create(&th, &a, win_main_thread_early, NULL);
+    pthread_attr_destroy(&a);
     pid_t early;
     while (!(early = __atomic_load_n(&main_early_tid, __ATOMIC_ACQUIRE))) tt_futex_wait((uint32_t *)&main_early_tid, 0, NULL);
     tt_spawn_publish_tid_early((DWORD)early);
@@ -1892,6 +1941,7 @@ int main(int argc, char **argv)
     tt_futex_wake(&main_go, 1);
     { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */
     pthread_join(th, NULL);
+    if (main_stk) munmap(main_stk, main_ss + 0x1000u);
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_status);
     return exit_status;
 }

@@ -432,7 +432,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         struct stat st; fstat(fd, &st);
         auto *s = new MappedStream();
         s->size = (size_t)st.st_size; s->mtime = file_time(st);
-        s->map = s->size ? mmap(NULL, s->size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+        s->map = s->size ? tt_vm_mmap_user(s->size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
         close(fd);
         if (s->size && s->map == MAP_FAILED) { s->Release(); return E_FAIL; }
         *stream = s;

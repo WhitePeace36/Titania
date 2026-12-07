@@ -87,7 +87,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
          * where the resource lookups read it (review R1) */
         size_t sec_end = (size_t)pe + 24 + fh->SizeOfOptionalHeader + (size_t)fh->NumberOfSections * 40;
         bool hdr_ok = sec_end <= (size_t)st.st_size && sec_end <= size_headers && (size_t)pe + 24 + 240 <= size_headers;
-        uint8_t *img = size_image && hdr_ok ? (uint8_t *)mmap(NULL, size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
+        uint8_t *img = size_image && hdr_ok ? (uint8_t *)tt_vm_mmap_user(size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
         if (img != MAP_FAILED && size_headers <= size_image && size_headers <= (size_t)st.st_size) {
             for (int i = 0; i < fh->NumberOfSections; i++) {
                 DWORD n = sec[i].SizeOfRawData;

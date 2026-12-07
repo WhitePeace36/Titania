@@ -460,6 +460,8 @@ typedef struct tt_thread {
     void *sio_frame;                /* the owning tt::SyncIo (its stack frame): one below a later wait's frame was unwound */
     void *sio_stack;                /* the stack_base sio_frame lives on (a fiber's stack: frames on others are not compared) */
     void *stack_base, *stack_limit;
+    void *owned_stack;              /* 32-bit non-LAA explicit pthread_attr_setstack allocation (process.cpp) */
+    size_t owned_stack_size;
     struct tt_msgq *msgq;           /* user32 message queue (lazily created) */
     uint32_t alert_word;            /* NtAlertThreadByThreadId (futex; ntdll_obj.cpp) */
     uint32_t user_alerted;          /* KTHREAD.Alerted[UserMode]: NtAlertResumeThread / NtTestAlert / alertable waits */
@@ -583,6 +585,8 @@ fault:
 }
 extern __thread int tt_peek_fault_vm;   /* kernel32_heap.cpp / seh*.cpp: 1 if tt_peek_* consumed a PAGE_GUARD */
 uintptr_t tt_max_app_address(void);     /* kernel32_vm.cpp */
+void tt_vm_seal_above_user_limit(void); /* kernel32_vm.cpp: reserve unmapped gaps above user_limit (32-bit non-LAA) */
+void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off); /* kernel32_vm.cpp: mmap guaranteed <= tt_max_app_address() */
 static inline __attribute__((always_inline)) uintptr_t tt_probe_user_max(void)
 {
 #ifdef __x86_64__

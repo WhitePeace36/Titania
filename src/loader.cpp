@@ -3080,7 +3080,7 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
         int fd = memfd_create("titania-relay", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
         if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-relay", MFD_CLOEXEC);
         void *x = MAP_FAILED;
-        if (fd >= 0 && !ftruncate(fd, (off_t)cap)) x = mmap(NULL, cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        if (fd >= 0 && !ftruncate(fd, (off_t)cap)) x = tt_vm_mmap_user(cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
         if (x == MAP_FAILED) { if (fd >= 0) close(fd); relay_no_memfd = true; }
         else {
             if (relay_pool_fd >= 0) close(relay_pool_fd);   /* full pool stays mapped RX: its trampolines are live */
@@ -3102,7 +3102,7 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
         relay_used += slot_size;
         return true;
     }
-    void *m = mmap(NULL, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *m = tt_vm_mmap_user(page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) return false;
     out->rx = out->w = out->wmap = (uint8_t *)m;
     out->wlen = page;

@@ -715,7 +715,7 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         b->view = view;
         mem = view + delta;
     } else {
-        mem = (uint8_t *)mmap(nullptr, n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        mem = (uint8_t *)tt_vm_mmap_user(n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED) { delete b; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         b->map = mem; b->map_len = n ? n : 1;
     }

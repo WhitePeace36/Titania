@@ -1146,6 +1146,7 @@ static bool beyond_limit(const void *addr, size_t size)
 static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
 {
     if (hint) {
+        if (beyond_limit(hint, size)) { errno = EINVAL; return NULL; }
         void *p = mmap(hint, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE | flags_extra, -1, 0);
         if (p == hint) return p;
         if (p != MAP_FAILED) { munmap(p, size); errno = EEXIST; }   /* a kernel without MAP_FIXED_NOREPLACE */
@@ -1153,16 +1154,19 @@ static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
     }
     /* Linux's top-down allocator often lands on a 64 KiB boundary already (Windows-style 64 KiB
      * multiples keep it there): one syscall instead of mmap + two trimming munmaps */
-    uint8_t *first = (uint8_t *)mmap(NULL, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | flags_extra, -1, 0);
+    uint8_t *first = (uint8_t *)tt_vm_mmap_user(size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | flags_extra, -1, 0);
     if (first == MAP_FAILED) return NULL;
     if (!((uintptr_t)first & 0xFFFF)) return first;
     munmap(first, size);
     /* the space just below a top-down mapping is usually free: retry at the boundary below it */
     void *down = (void *)((uintptr_t)first & ~0xFFFFul);
-    void *p = mmap(down, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE | flags_extra, -1, 0);
-    if (p == down) return p;
-    if (p != MAP_FAILED) munmap(p, size);
-    uint8_t *raw = ((uint8_t*)mmap(NULL, size + 0x10000, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | flags_extra, -1, 0));
+    if ((uintptr_t)down >= 0x10000 && !beyond_limit(down, size)) {
+        void *p = mmap(down, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE | flags_extra, -1, 0);
+        if (p == down) return p;
+        if (p != MAP_FAILED) munmap(p, size);
+    }
+    if (size + 0x10000 < size) { errno = ENOMEM; return NULL; }
+    uint8_t *raw = (uint8_t *)tt_vm_mmap_user(size + 0x10000, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | flags_extra, -1, 0);
     if (raw == MAP_FAILED) return NULL;
     uint8_t *al = (uint8_t *)(((uintptr_t)raw + 0xFFFF) & ~0xFFFFul);
     if (al > raw) munmap(raw, al - raw);
@@ -2549,6 +2553,11 @@ static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }
 bool tt_kuser_reserved;   /* 0x7FFE0000 is ours to map over (kuser.cpp) */
 #ifdef __x86_64__
 uintptr_t tt_max_app_address(void) { return (uintptr_t)0x7FFFFFFEFFFFull; }
+void tt_vm_seal_above_user_limit(void) {}
+void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off)
+{
+    return mmap(NULL, size, prot, flags, fd, off);
+}
 static bool beyond_user_space(const void *a) { return (uintptr_t)a > tt_max_app_address(); }   /* the host has nothing of the program's up there */
 /* the initial thread's stack grows on demand, and only into free address space: let it grow now */
 __attribute__((noinline)) static void grow_initial_stack(size_t n)
@@ -2812,32 +2821,124 @@ void tt_address_space_init(const char *exe, char **argv)
      * data, the rest reserved, as on Windows) for tt_kuser_init. Bug while writing this: the first malloc arena
      * landed there, the page was not mapped, and programs reading the tick count from it spun forever. */
     tt_kuser_reserved = mmap((void *)0x7FFE0000, 0x10000, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)0x7FFE0000;
-    /* the free ranges above the limit, from the kernel's list (raw reads: nothing here may map memory up there) */
-    fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    static char buf[1 << 18];   /* the whole list is read before anything is mapped: reserving changes it */
-    size_t n = 0; ssize_t r;
-    while (n < sizeof buf - 1 && (r = read(fd, buf + n, sizeof buf - 1 - n)) > 0) n += (size_t)r;
-    close(fd);
-    buf[n] = 0;
-    uintptr_t cur = user_limit + 1;
-    auto reserve = [](uintptr_t a, uintptr_t e) {
-        return e > a && mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)a;
-    };
-    for (char *l = buf, *nl; (nl = strchr(l, '\n')); l = nl + 1) {
-        *nl = 0;
-        char *end; uintptr_t lo = strtoul(l, &end, 16), hi = *end == '-' ? strtoul(end + 1, NULL, 16) : 0;
-        if (hi <= cur) continue;
-        /* the initial thread's stack grows down on demand: leave it room (less than the kernel's stack guard
-         * gap, where nothing else can be mapped; an inaccessible mapping below does not stop the growth) */
-        uintptr_t stop = strstr(l, "[stack]") && lo > cur + 0x80000 ? lo - 0x80000 : lo;
-        if (lo > cur) reserve(cur, stop);
-        cur = hi;
+    tt_vm_seal_above_user_limit();
+}
+/* Reserve every unmapped gap above user_limit (0x7FFEFFFF on 32-bit non-LAA) with PROT_NONE | MAP_NORESERVE |
+ * MAP_FIXED_NOREPLACE. Safe to re-run at runtime whenever a host library (Vulkan ICD, PipeWire, glibc) unmaps
+ * temporary mappings above 2 GiB and opens a fresh hole that Linux's top-down mmap would otherwise prefer.
+ * Streams /proc/self/maps in fixed static buffers so arbitrary map sizes never truncate or allocate memory. */
+void tt_vm_seal_above_user_limit(void)
+{
+    if (user_limit >= 0xFFFEFFFFu) return;
+    static pthread_mutex_t high_seal_lock = PTHREAD_MUTEX_INITIALIZER;
+    struct high_vma { uintptr_t lo, hi; bool is_stack; };
+    static high_vma hvmas[8192];
+    static char line_buf[8192];
+
+    tt_nosuspend_enter();
+    pthread_mutex_lock(&high_seal_lock);
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        uintptr_t limit_start = user_limit + 1;
+        size_t nvma = 0, carry = 0;
+        bool discard_rest = false, overflowed = false;
+        auto parse_line = [&](char *l) {
+            char *end = NULL;
+            uintptr_t lo = strtoul(l, &end, 16);
+            uintptr_t hi = (end && *end == '-') ? strtoul(end + 1, NULL, 16) : 0;
+            if (hi <= limit_start) return;
+            if (nvma < sizeof hvmas / sizeof hvmas[0]) {
+                hvmas[nvma++] = { lo, hi, strstr(l, "[stack]") != NULL };
+            } else {
+                overflowed = true;
+            }
+        };
+        for (;;) {
+            ssize_t r = read(fd, line_buf + carry, sizeof line_buf - 1 - carry);
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
+            size_t len = carry + (size_t)r;
+            line_buf[len] = 0;
+            char *p = line_buf, *nl;
+            while ((nl = strchr(p, '\n')) != NULL) {
+                *nl = 0;
+                if (!discard_rest) parse_line(p);
+                discard_rest = false;
+                p = nl + 1;
+            }
+            size_t rem = len - (size_t)(p - line_buf);
+            if (rem == sizeof line_buf - 1) {
+                /* Overlong line: parse its address range from the head and skip until '\n'. */
+                if (!discard_rest) parse_line(p);
+                discard_rest = true;
+                carry = 0;
+            } else {
+                if (rem && p != line_buf) memmove(line_buf, p, rem);
+                carry = rem;
+            }
+        }
+        if (carry > 0 && !discard_rest) {
+            line_buf[carry] = 0;
+            parse_line(line_buf);
+        }
+        close(fd);
+
+        uintptr_t cur = limit_start;
+        auto reserve = [](uintptr_t a, uintptr_t e) {
+            return e > a && mmap((void *)a, e - a, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)a;
+        };
+        for (size_t i = 0; i < nvma; i++) {
+            /* the initial thread's stack grows down on demand: leave it 512 KiB of room (less than the
+             * kernel's 1 MiB stack guard gap, where nothing else can be mapped; idempotent on re-seals) */
+            uintptr_t stop = hvmas[i].lo;
+            if (hvmas[i].is_stack) stop = hvmas[i].lo > 0x80000 ? hvmas[i].lo - 0x80000 : 0;
+            if (stop > cur) reserve(cur, stop);
+            if (hvmas[i].hi > cur) cur = hvmas[i].hi;
+        }
+        /* beyond the last mapping, as far as the kernel lets a 32-bit process map (0xFFFFE000 on a 64-bit kernel,
+         * 0xC0000000 on a 32-bit one) */
+        if (!overflowed) {
+            for (uintptr_t top : { 0xFFFFF000u, 0xFFFFE000u, 0xFFFFD000u, 0xFFFF0000u, 0xC0000000u })
+                if (cur < top && reserve(cur, top)) break;
+        }
     }
-    /* beyond the last mapping, as far as the kernel lets a 32-bit process map (0xFFFFE000 on a 64-bit kernel,
-     * 0xC0000000 on a 32-bit one) */
-    for (uintptr_t top : { 0xFFFFF000u, 0xFFFFE000u, 0xFFFFD000u, 0xFFFF0000u, 0xC0000000u })
-        if (cur < top && reserve(cur, top)) break;
+    pthread_mutex_unlock(&high_seal_lock);
+    tt_nosuspend_leave();
+}
+static void seal_high_mapping(void *p, size_t map_len)
+{
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t lim = user_limit + 1;
+    if (a >= lim) {
+        if (mmap(p, map_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+            munmap(p, map_len);
+    } else if (map_len > lim - a) {
+        size_t lo_len = lim - a;
+        size_t hi_len = map_len - lo_len;
+        munmap(p, lo_len);
+        if (mmap((void *)lim, hi_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+            munmap((void *)lim, hi_len);
+    } else {
+        munmap(p, map_len);
+    }
+}
+void *tt_vm_mmap_user(size_t size, int prot, int flags, int fd, off_t off)
+{
+    if (user_limit >= 0xFFFEFFFFu || !size)
+        return mmap(NULL, size, prot, flags, fd, off);
+    size_t map_len = (size + 0xFFFu) & ~(size_t)0xFFFu;
+    if (map_len < size) { errno = ENOMEM; return MAP_FAILED; }
+    for (int attempt = 0; attempt < 16; attempt++) {
+        void *p = mmap(NULL, size, prot, flags, fd, off);
+        if (p == MAP_FAILED) return MAP_FAILED;
+        if (!beyond_limit(p, map_len)) return p;
+        /* A host library or thread unmapped a hole above user_limit: seal this range in place (never
+         * munmap it back into a hole), sweep all remaining high gaps, and retry. */
+        seal_high_mapping(p, map_len);
+        tt_vm_seal_above_user_limit();
+    }
+    errno = ENOMEM;
+    return MAP_FAILED;
 }
 /* Any address above user_limit (2 GiB for non-LAA, 4 GiB for LAA) is beyond Windows user space. */
 static bool beyond_user_space(const void *a)

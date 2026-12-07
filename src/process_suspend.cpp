@@ -1801,6 +1801,50 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 #endif
         return memcmp(&now, &want, sizeof now) ? 1 : 0;
     }
+    if (op == 44) {   /* 32-bit non-LAA test hook: punch a 16 MiB hole above user_limit (arg 0), and with arg 1 also poison glibc's stack_cache */
+#ifndef __x86_64__
+        uintptr_t lim = tt_max_app_address();
+        if (lim >= 0xFFFEFFFFu) return 0;
+        FILE *f = fopen("/proc/self/maps", "r");
+        if (!f) return 0;
+        uintptr_t hole = 0;
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            char *end = NULL;
+            uintptr_t lo = strtoul(line, &end, 16);
+            uintptr_t hi = (end && *end == '-') ? strtoul(end + 1, &end, 16) : 0;
+            while (end && *end == ' ') end++;
+            uintptr_t start = lo > (lim + 1) ? lo : (lim + 1);
+            if (hi > start && hi - start >= (24u << 20) && end && !strncmp(end, "---p", 4)) {
+                /* Pick near the top of the high seal (just below mmap_base, e.g. ~0xf5xxxxxx),
+                 * matching where Vulkan/PipeWire holes open and where Linux top-down mmap lands first. */
+                hole = (hi - (18u << 20)) & ~(uintptr_t)0xFFFFu;
+                break;
+            }
+        }
+        fclose(f);
+        if (!hole) return 0;
+        if (syscall(SYS_munmap, (void *)hole, (size_t)(16u << 20)) != 0) return 0;
+        if (arg == 0) return (LONGLONG)hole;
+        /* Poison glibc's stack_cache with a 2 MiB host-thread stack landing inside the high hole. */
+        pthread_attr_t a; pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 2u << 20);
+        pthread_t th;
+        uintptr_t sp = 0;
+        if (pthread_create(&th, &a, [](void *p) -> void * {
+            int local = 0;
+            *(uintptr_t *)p = (uintptr_t)&local;
+            return NULL;
+        }, &sp) == 0) {
+            pthread_join(th, NULL);
+        }
+        pthread_attr_destroy(&a);
+        return (LONGLONG)sp;
+#else
+        (void)arg;
+        return 0;
+#endif
+    }
     return -1;
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)

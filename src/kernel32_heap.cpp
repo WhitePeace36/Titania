@@ -1949,7 +1949,7 @@ static inline void mem_set_ptr(mem_entry *m, void *p)
 static mem_entry *mem_entry_new(void)
 {
     if (!mem_entries) {
-        void *t = mmap(NULL, MEM_HANDLES * sizeof(mem_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        void *t = tt_vm_mmap_user(MEM_HANDLES * sizeof(mem_entry), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (t == MAP_FAILED) return NULL;
         mem_fresh = (mem_entry *)t;
         __atomic_store_n(&mem_entries, (mem_entry *)t, __ATOMIC_RELEASE);

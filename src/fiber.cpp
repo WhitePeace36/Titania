@@ -161,7 +161,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     size_t size = reserve > commit ? reserve : commit;
     if (size < (256u << 10)) size = 1u << 20;              /* the usual 1 MiB image default */
     size = (size + 0xFFFF) & ~(size_t)0xFFFF;
-    uint8_t *mem = (uint8_t *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
+    uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     mprotect(mem, 4096, PROT_NONE);                          /* guard page */
     tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
