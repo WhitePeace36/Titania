@@ -686,6 +686,246 @@ static void test_curi_loadopts_imgctx_proppage(void)
     }
 }
 
+/* Custom guest IStream returning bogus got > 4096 to verify H1 stack-OOB protection */
+typedef struct {
+    IStream iface;
+    LONG refs;
+    ULONG bogus_got;
+} BogusReadStream;
+
+static HRESULT WINAPI bogus_qi(IStream *iface, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_ISequentialStream) || IsEqualGUID(riid, &IID_IStream)) {
+        IStream_AddRef(iface);
+        *ppv = iface;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI bogus_addref(IStream *iface) { return (ULONG)InterlockedIncrement(&((BogusReadStream *)iface)->refs); }
+static ULONG WINAPI bogus_release(IStream *iface) { return (ULONG)InterlockedDecrement(&((BogusReadStream *)iface)->refs); }
+static HRESULT WINAPI bogus_read(IStream *iface, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    BogusReadStream *s = (BogusReadStream *)iface;
+    (void)pv; (void)cb;
+    if (pcbRead) *pcbRead = s->bogus_got;
+    return S_OK;
+}
+static HRESULT WINAPI bogus_write(IStream *i, const void *p, ULONG c, ULONG *w) { (void)i;(void)p;(void)c;(void)w; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_seek(IStream *i, LARGE_INTEGER m, DWORD o, ULARGE_INTEGER *n) { (void)i;(void)m;(void)o;(void)n; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_setsize(IStream *i, ULARGE_INTEGER s) { (void)i;(void)s; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_copyto(IStream *i, IStream *d, ULARGE_INTEGER c, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)i;(void)d;(void)c;(void)r;(void)w; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_commit(IStream *i, DWORD f) { (void)i;(void)f; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_revert(IStream *i) { (void)i; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_lock(IStream *i, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { (void)i;(void)o;(void)c;(void)t; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_unlock(IStream *i, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { (void)i;(void)o;(void)c;(void)t; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_stat(IStream *i, STATSTG *s, DWORD f) { (void)i;(void)s;(void)f; return E_NOTIMPL; }
+static HRESULT WINAPI bogus_clone(IStream *i, IStream **p) { (void)i;(void)p; return E_NOTIMPL; }
+
+static IStreamVtbl kBogusStreamVtbl = {
+    bogus_qi, bogus_addref, bogus_release, bogus_read, bogus_write,
+    bogus_seek, bogus_setsize, bogus_copyto, bogus_commit, bogus_revert,
+    bogus_lock, bogus_unlock, bogus_stat, bogus_clone
+};
+
+static void test_r1_regressions(void)
+{
+    /* H1: PersistStreamInit::Load rejects guest IStream returning got > 4096 & 0xFFFFFFFF */
+    IHTMLDocument2 *doc2 = NULL;
+    CHECK(CoCreateInstance(&MY_CLSID_HTMLDocument, NULL, CLSCTX_INPROC_SERVER, &IID_IHTMLDocument2, (void **)&doc2) == S_OK && doc2, "H1 doc2");
+    if (doc2) {
+        IPersistStreamInit *psi = NULL;
+        if (IHTMLDocument2_QueryInterface(doc2, &IID_IPersistStreamInit, (void **)&psi) == S_OK && psi) {
+            BogusReadStream bs1 = { { &kBogusStreamVtbl }, 1, 65536 };
+            CHECK(IPersistStreamInit_Load(psi, &bs1.iface) == E_FAIL, "H1: got=65536 must fail with E_FAIL");
+            BogusReadStream bs2 = { { &kBogusStreamVtbl }, 1, 0xFFFFFFFFu };
+            CHECK(IPersistStreamInit_Load(psi, &bs2.iface) == E_FAIL, "H1: got=0xFFFFFFFF must fail with E_FAIL");
+            /* Also test zero-vtable object pointer */
+            void *zero_obj[4] = { NULL, NULL, NULL, NULL };
+            CHECK(IPersistStreamInit_Load(psi, (IStream *)zero_obj) == E_INVALIDARG, "H3: zero-vtable IStream must fail");
+            IPersistStreamInit_Release(psi);
+        }
+
+        /* H2: SAFEARRAY cbElements validation & unreadable SAFEARRAY pointer */
+        BYTE small_buf[1] = { 0 };
+        SAFEARRAY bad_sa;
+        memset(&bad_sa, 0, sizeof bad_sa);
+        bad_sa.cDims = 1;
+        bad_sa.fFeatures = FADF_VARIANT;
+        bad_sa.cbElements = 1;
+        bad_sa.pvData = small_buf;
+        bad_sa.rgsabound[0].cElements = 1;
+        CHECK(IHTMLDocument2_write(doc2, &bad_sa) == E_INVALIDARG, "H2: FADF_VARIANT with cbElements=1 must return E_INVALIDARG");
+        CHECK(IHTMLDocument2_write(doc2, (SAFEARRAY *)(uintptr_t)0x1000) == E_POINTER, "H2: unreadable SAFEARRAY* must return E_POINTER");
+
+        /* H4: VT_BYREF|VT_BSTR works cleanly without reading pointer bytes as WCHARs; VT_ARRAY|VT_BSTR rejected */
+        BSTR byref_bstr = SysAllocString(L"ByRefText");
+        SAFEARRAYBOUND sb = { 1, 0 };
+        SAFEARRAY *sa = SafeArrayCreate(VT_VARIANT, 1, &sb);
+        if (sa) {
+            VARIANT *pv = NULL;
+            SafeArrayAccessData(sa, (void **)&pv);
+            VariantInit(&pv[0]);
+            pv[0].vt = VT_BYREF | VT_BSTR;
+            pv[0].pbstrVal = &byref_bstr;
+            SafeArrayUnaccessData(sa);
+            CHECK(IHTMLDocument2_write(doc2, sa) == S_OK, "H4: write with VT_BYREF|VT_BSTR");
+            /* Clear vt before SafeArrayDestroy so oleaut doesn't double-free stack ptr */
+            SafeArrayAccessData(sa, (void **)&pv);
+            pv[0].vt = VT_EMPTY;
+            SafeArrayUnaccessData(sa);
+            SafeArrayDestroy(sa);
+        }
+        IHTMLElement *body = NULL;
+        if (IHTMLDocument2_get_body(doc2, &body) == S_OK && body) {
+            BSTR html = NULL;
+            CHECK(IHTMLElement_get_innerHTML(body, &html) == S_OK && html && wcsstr(html, L"ByRefText") != NULL, "H4: body contains ByRefText");
+            if (html) SysFreeString(html);
+            IHTMLElement_Release(body);
+        }
+        IDispatch *disp = NULL;
+        if (IHTMLDocument2_QueryInterface(doc2, &IID_IDispatch, (void **)&disp) == S_OK && disp) {
+            VARIANT v_byref;
+            VariantInit(&v_byref);
+            v_byref.vt = VT_BYREF | VT_BSTR;
+            v_byref.pbstrVal = &byref_bstr;
+            DISPPARAMS dp = { &v_byref, NULL, 1, 0 };
+            CHECK(IDispatch_Invoke(disp, 1, &MY_IID_NULL, 0, DISPATCH_PROPERTYPUT, &dp, NULL, NULL, NULL) == S_OK, "H4: Invoke put_title VT_BYREF|VT_BSTR");
+            BSTR got_t = NULL;
+            CHECK(IHTMLDocument2_get_title(doc2, &got_t) == S_OK && got_t && wcscmp(got_t, L"ByRefText") == 0, "H4: title == ByRefText");
+            if (got_t) SysFreeString(got_t);
+
+            VARIANT v_arr;
+            VariantInit(&v_arr);
+            v_arr.vt = VT_ARRAY | VT_BSTR;
+            v_arr.parray = NULL;
+            DISPPARAMS dp2 = { &v_arr, NULL, 1, 0 };
+            CHECK(IDispatch_Invoke(disp, 1, &MY_IID_NULL, 0, DISPATCH_PROPERTYPUT, &dp2, NULL, NULL, NULL) == DISP_E_TYPEMISMATCH,
+                  "H4: Invoke put_title VT_ARRAY|VT_BSTR rejected");
+
+            /* L2: GetIDsOfNames cNames > 1 returns DISP_E_UNKNOWNNAME */
+            LPOLESTR nms[2] = { (LPOLESTR)L"title", (LPOLESTR)L"arg1" };
+            DISPID dids[2] = { 0, 0 };
+            CHECK(IDispatch_GetIDsOfNames(disp, &MY_IID_NULL, nms, 2, 0, dids) == DISP_E_UNKNOWNNAME && dids[0] == 1 && dids[1] == -1,
+                  "L2: GetIDsOfNames cNames==2 returns DISP_E_UNKNOWNNAME");
+            IDispatch_Release(disp);
+        }
+        SysFreeString(byref_bstr);
+
+        /* M1: Exact mshtml.h ELEMENT_TAG_ID constants */
+        IMarkupServices *ms = NULL;
+        if (IHTMLDocument2_QueryInterface(doc2, &IID_IMarkupServices, (void **)&ms) == S_OK && ms) {
+            struct { const WCHAR *name; ELEMENT_TAG_ID id; } tags[] = {
+                { L"a", TAGID_A }, { L"body", TAGID_BODY }, { L"br", TAGID_BR },
+                { L"button", TAGID_BUTTON }, { L"div", TAGID_DIV }, { L"form", TAGID_FORM },
+                { L"head", TAGID_HEAD }, { L"hr", TAGID_HR }, { L"html", TAGID_HTML },
+                { L"iframe", TAGID_IFRAME }, { L"img", TAGID_IMG }, { L"input", TAGID_INPUT },
+                { L"p", TAGID_P }, { L"script", TAGID_SCRIPT }, { L"span", TAGID_SPAN },
+                { L"style", TAGID_STYLE }, { L"table", TAGID_TABLE }, { L"td", TAGID_TD },
+                { L"title", TAGID_TITLE }, { L"tr", TAGID_TR },
+            };
+            for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+                BSTR tn = SysAllocString(tags[i].name);
+                ELEMENT_TAG_ID got_id = TAGID_NULL;
+                CHECK(IMarkupServices_GetTagIDForName(ms, tn, &got_id) == S_OK && got_id == tags[i].id,
+                      "M1: GetTagIDForName(%ls) expected %d got %d", tags[i].name, (int)tags[i].id, (int)got_id);
+                SysFreeString(tn);
+                BSTR rn = NULL;
+                CHECK(IMarkupServices_GetNameForTagID(ms, tags[i].id, &rn) == S_OK && rn && _wcsicmp(rn, tags[i].name) == 0,
+                      "M1: GetNameForTagID(%d) expected %ls", (int)tags[i].id, tags[i].name);
+                if (rn) SysFreeString(rn);
+            }
+            /* M4: Unwritable non-NULL optional out-ptr -> E_POINTER */
+            CHECK(IMarkupServices_ParseString(ms, (OLECHAR *)L"<b>x</b>", 0, (IMarkupContainer **)(uintptr_t)0x1000, NULL, NULL) == E_POINTER,
+                  "M4: ParseString bad ppContainerResult");
+            IMarkupServices_Release(ms);
+        }
+
+        /* M4: Unwritable non-NULL optional out-ptrs on execCommand / execCommandShowHelp / attachEvent */
+        VARIANT v_empty;
+        VariantInit(&v_empty);
+        CHECK(IHTMLDocument2_execCommand(doc2, NULL, VARIANT_FALSE, v_empty, (VARIANT_BOOL *)(uintptr_t)0x1000) == E_POINTER, "M4: execCommand bad pfRet");
+        CHECK(IHTMLDocument2_execCommandShowHelp(doc2, NULL, (VARIANT_BOOL *)(uintptr_t)0x1000) == E_POINTER, "M4: execCommandShowHelp bad pfRet");
+        IHTMLDocument3 *doc3 = NULL;
+        if (IHTMLDocument2_QueryInterface(doc2, &IID_IHTMLDocument3, (void **)&doc3) == S_OK && doc3) {
+            CHECK(IHTMLDocument3_attachEvent(doc3, NULL, NULL, (VARIANT_BOOL *)(uintptr_t)0x1000) == E_POINTER, "M4: attachEvent bad pfRet");
+            IHTMLDocument3_Release(doc3);
+        }
+        IHTMLDocument2_Release(doc2);
+    }
+
+    /* H3 & M2 & L2: CUri IsEqual/SetIUri invalid pointer, self SetIUri, PersistStream::Load invalidating builder, GetClassID(NULL)==E_POINTER */
+    IUri *curi = NULL;
+    if (CoCreateInstance(&MY_CLSID_CUri, NULL, CLSCTX_INPROC_SERVER, &IID_IUri, (void **)&curi) == S_OK && curi) {
+        BOOL eq = FALSE;
+        void *zero_obj[4] = { NULL, NULL, NULL, NULL };
+        CHECK(IUri_IsEqual(curi, (IUri *)(uintptr_t)0x1000, &eq) == E_INVALIDARG, "H3: CUri::IsEqual(0x1000)");
+        CHECK(IUri_IsEqual(curi, (IUri *)zero_obj, &eq) == E_INVALIDARG, "H3: CUri::IsEqual(zero-vtable)");
+        CHECK(IUri_IsEqual(curi, curi, (BOOL *)(uintptr_t)0x1000) == E_POINTER, "H3: CUri::IsEqual(bad out)");
+
+        IUriBuilder *ub = NULL;
+        if (IUri_QueryInterface(curi, &IID_IUriBuilder, (void **)&ub) == S_OK && ub) {
+            CHECK(IUriBuilder_SetIUri(ub, (IUri *)(uintptr_t)0x1000) == E_INVALIDARG, "H3: SetIUri(0x1000)");
+            CHECK(IUriBuilder_SetIUri(ub, (IUri *)zero_obj) == E_INVALIDARG, "H3: SetIUri(zero-vtable)");
+            CHECK(IUriBuilder_SetIUri(ub, curi) == S_OK, "H3: self SetIUri must not cycle/crash");
+            IUriBuilder_Release(ub);
+        }
+        IPersistStream *ps = NULL;
+        if (IUri_QueryInterface(curi, &IID_IPersistStream, (void **)&ps) == S_OK && ps) {
+            CHECK(IPersistStream_GetClassID(ps, NULL) == E_POINTER, "L2: CUri::GetClassID(NULL) == E_POINTER");
+            IPersistStream_Release(ps);
+        }
+        IUri_Release(curi);
+    }
+
+    /* M3: PersistentZoneIdentifier Save rejects invalid zone 999 + GetFullPathNameW path canonicalization */
+    IZoneIdentifier *zi = NULL;
+    if (CoCreateInstance(&MY_CLSID_PersistentZoneIdentifier, NULL, CLSCTX_INPROC_SERVER, &IID_IZoneIdentifier, (void **)&zi) == S_OK && zi) {
+        IPersistFile *pf = NULL;
+        if (IZoneIdentifier_QueryInterface(zi, &IID_IPersistFile, (void **)&pf) == S_OK && pf) {
+            WCHAR tmpdir[MAX_PATH], fullpath[MAX_PATH], dotpath[MAX_PATH];
+            GetTempPathW(MAX_PATH, tmpdir);
+            wsprintfW(fullpath, L"%sp2_zone_m3_%lu.tmp", tmpdir, (unsigned long)GetCurrentProcessId());
+            wsprintfW(dotpath, L"%s.\\p2_zone_m3_%lu.tmp", tmpdir, (unsigned long)GetCurrentProcessId());
+            DeleteFileW(fullpath);
+
+            CHECK(IZoneIdentifier_SetId(zi, 999) == E_INVALIDARG, "M3: SetId(999) == E_INVALIDARG");
+            CHECK(IPersistFile_Save(pf, fullpath, TRUE) == E_INVALIDARG, "M3: Save after SetId(999) must return E_INVALIDARG");
+            CHECK(GetFileAttributesW(fullpath) == INVALID_FILE_ATTRIBUTES, "M3: invalid Save must not create file");
+
+            CHECK(IZoneIdentifier_SetId(zi, URLZONE_INTRANET) == S_OK, "M3: SetId(INTRANET)");
+            CHECK(IPersistFile_Save(pf, dotpath, TRUE) == S_OK, "M3: Save with dotpath");
+
+            IZoneIdentifier *zi2 = NULL;
+            if (CoCreateInstance(&MY_CLSID_PersistentZoneIdentifier, NULL, CLSCTX_INPROC_SERVER, &IID_IZoneIdentifier, (void **)&zi2) == S_OK && zi2) {
+                IPersistFile *pf2 = NULL;
+                if (IZoneIdentifier_QueryInterface(zi2, &IID_IPersistFile, (void **)&pf2) == S_OK && pf2) {
+                    DWORD z = 0;
+                    CHECK(IPersistFile_Load(pf2, fullpath, 0) == S_OK, "M3: Load with canonical fullpath");
+                    CHECK(IZoneIdentifier_GetId(zi2, &z) == S_OK && z == URLZONE_INTRANET, "M3: canonicalized zone == INTRANET");
+                    IPersistFile_Release(pf2);
+                }
+                IZoneIdentifier_Release(zi2);
+            }
+            DeleteFileW(fullpath);
+            IPersistFile_Release(pf);
+        }
+        IZoneIdentifier_Release(zi);
+    }
+
+    /* L2: PropertyPage::GetPageInfo accepts cb == 0 */
+    IPropertyPage *pp = NULL;
+    if (CoCreateInstance(&MY_CLSID_CAnchorBrowsePropertyPage, NULL, CLSCTX_INPROC_SERVER, &IID_IPropertyPage, (void **)&pp) == S_OK && pp) {
+        PROPPAGEINFO ppi;
+        memset(&ppi, 0, sizeof ppi);
+        CHECK(IPropertyPage_GetPageInfo(pp, &ppi) == S_OK && ppi.cb == sizeof(ppi) && ppi.pszTitle != NULL, "L2: GetPageInfo cb==0");
+        if (ppi.pszTitle) CoTaskMemFree(ppi.pszTitle);
+        IPropertyPage_Release(pp);
+    }
+}
+
 int main(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -697,6 +937,7 @@ int main(void)
     test_persistent_zone_identifier();
     test_protocols();
     test_curi_loadopts_imgctx_proppage();
+    test_r1_regressions();
 
     CoUninitialize();
 

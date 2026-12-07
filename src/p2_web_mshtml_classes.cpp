@@ -247,7 +247,54 @@ inline std::shared_ptr<T> make_com_ref(T *p, bool addref = true)
 
 inline bool probe_com_obj(const void *p)
 {
-    return p && tt_mem_readable(p, sizeof(void *));
+    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, p, sizeof vt);
+    return vt && tt_mem_readable(vt, sizeof(void *) * 3);
+}
+
+inline bool extract_variant_bstr(const VARIANT &v, BSTR *out)
+{
+    if (v.vt == VT_BSTR) { *out = v.bstrVal; return true; }
+    if (v.vt == (VT_BYREF | VT_BSTR)) {
+        if (!v.pbstrVal || !tt_mem_readable(v.pbstrVal, sizeof(BSTR))) return false;
+        memcpy(out, v.pbstrVal, sizeof(BSTR));
+        return true;
+    }
+    if (v.vt == (VT_BYREF | VT_VARIANT)) {
+        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
+        VARIANT inner;
+        memcpy(&inner, v.pvarVal, sizeof(VARIANT));
+        if (inner.vt == VT_BSTR) { *out = inner.bstrVal; return true; }
+        if (inner.vt == (VT_BYREF | VT_BSTR)) {
+            if (!inner.pbstrVal || !tt_mem_readable(inner.pbstrVal, sizeof(BSTR))) return false;
+            memcpy(out, inner.pbstrVal, sizeof(BSTR));
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool extract_variant_i4(const VARIANT &v, LONG *out)
+{
+    if (v.vt == VT_I4) { *out = v.lVal; return true; }
+    if (v.vt == (VT_BYREF | VT_I4)) {
+        if (!v.plVal || !tt_mem_readable(v.plVal, sizeof(LONG))) return false;
+        memcpy(out, v.plVal, sizeof(LONG));
+        return true;
+    }
+    if (v.vt == (VT_BYREF | VT_VARIANT)) {
+        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return false;
+        VARIANT inner;
+        memcpy(&inner, v.pvarVal, sizeof(VARIANT));
+        if (inner.vt == VT_I4) { *out = inner.lVal; return true; }
+        if (inner.vt == (VT_BYREF | VT_I4)) {
+            if (!inner.plVal || !tt_mem_readable(inner.plVal, sizeof(LONG))) return false;
+            memcpy(out, inner.plVal, sizeof(LONG));
+            return true;
+        }
+    }
+    return false;
 }
 
 inline bool probe_qi(const GUID &riid, void **ppv, HRESULT *err)
@@ -401,17 +448,16 @@ inline HRESULT write_wstr_result(const std::u16string &val, WCHAR *pwzResult, DW
 {
     if (pcchResult && !tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
     DWORD needed = (DWORD)(val.size() + 1);
-    if (pcchResult) *pcchResult = needed;
     if (!pwzResult || cchResult < needed) {
-        if (cchResult > 0 && pwzResult && !tt_mem_writable(pwzResult, (size_t)cchResult * sizeof(WCHAR)))
-            return E_POINTER;
-        return E_POINTER; /* urlmon ParseUrl/CombineUrl returns E_POINTER when buffer too small */
+        if (pcchResult) *pcchResult = needed;
+        return E_POINTER; /* urlmon ParseUrl/CombineUrl returns E_POINTER with NUL-inclusive count when buffer too small */
     }
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)needed, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
     if (!tt_mem_writable(pwzResult, bytes)) return E_POINTER;
     if (!val.empty()) memcpy(pwzResult, val.data(), val.size() * sizeof(WCHAR));
     pwzResult[val.size()] = 0;
+    if (pcchResult) *pcchResult = (DWORD)val.size(); /* NUL-exclusive on S_OK, matching urlmon.cpp */
     return S_OK;
 }
 
@@ -970,30 +1016,39 @@ static std::u16string strip_html_tags(const std::u16string &html)
     return text;
 }
 
-static void append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
+static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
 {
-    if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY))) return;
-    if (sa->cDims == 0 || !sa->pvData || sa->cbElements == 0) return;
+    if (!sa) return S_OK;
+    if (!tt_mem_readable(sa, sizeof(SAFEARRAY))) return E_POINTER;
+    if (sa->cDims == 0 || sa->cbElements == 0) return S_OK;
     ULONG count = sa->rgsabound[0].cElements;
-    if (count == 0) return;
+    if (count == 0) return S_OK;
+    if (!sa->pvData) return E_INVALIDARG;
     if (count > 4096) count = 4096;
     size_t total_bytes = 0;
-    if (!tt::checked_mul((size_t)count, (size_t)sa->cbElements, &total_bytes)) return;
-    if (!tt_mem_readable(sa->pvData, total_bytes)) return;
+    if (!tt::checked_mul((size_t)count, (size_t)sa->cbElements, &total_bytes)) return E_INVALIDARG;
+    if (!tt_mem_readable(sa->pvData, total_bytes)) return E_POINTER;
 
-    const bool is_variant = ((sa->fFeatures & FADF_VARIANT) != 0) || (sa->cbElements == sizeof(VARIANT));
-    const bool is_bstr = ((sa->fFeatures & FADF_BSTR) != 0) || (!is_variant && sa->cbElements == sizeof(BSTR));
+    const bool is_variant = (sa->cbElements >= sizeof(VARIANT)) &&
+                            (((sa->fFeatures & FADF_VARIANT) != 0) || (sa->cbElements == sizeof(VARIANT)));
+    const bool is_bstr = !is_variant && (sa->cbElements >= sizeof(BSTR)) &&
+                         (((sa->fFeatures & FADF_BSTR) != 0) || (sa->cbElements == sizeof(BSTR)));
+    if (!is_variant && !is_bstr) return E_INVALIDARG;
 
     for (ULONG i = 0; i < count && accum.size() < MAX_WEB_CHARS; i++) {
         if (is_variant) {
-            const VARIANT *v = (const VARIANT *)((const uint8_t *)sa->pvData + (size_t)i * sa->cbElements);
-            VARTYPE vt = (VARTYPE)(v->vt & VT_TYPEMASK);
-            if (vt == VT_BSTR && v->bstrVal) {
-                std::u16string part;
-                if (read_wstr((const WCHAR *)v->bstrVal, part)) accum += part;
-            } else if (vt == VT_I4) {
+            VARIANT v;
+            memcpy(&v, (const uint8_t *)sa->pvData + (size_t)i * sa->cbElements, sizeof(VARIANT));
+            BSTR b = nullptr;
+            LONG iv = 0;
+            if (extract_variant_bstr(v, &b)) {
+                if (b) {
+                    std::u16string part;
+                    if (read_wstr((const WCHAR *)b, part)) accum += part;
+                }
+            } else if (extract_variant_i4(v, &iv)) {
                 char buf[32];
-                int n = snprintf(buf, sizeof buf, "%d", (int)v->lVal);
+                int n = snprintf(buf, sizeof buf, "%d", (int)iv);
                 for (int j = 0; j < n; j++) accum.push_back((char16_t)(unsigned char)buf[j]);
             }
         } else if (is_bstr) {
@@ -1005,6 +1060,7 @@ static void append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
             }
         }
     }
+    return S_OK;
 }
 
 /* ================================================================== 1. HtmlElementObj & HtmlDocumentObj */
@@ -1071,11 +1127,11 @@ public:
         for (UINT i = 0; i < cNames; i++) ids[i] = -1;
         std::u16string nm;
         if (!read_wstr(names[0], nm)) return DISP_E_UNKNOWNNAME;
-        if (eq_ascii_ci(nm, u"innerHTML")) { ids[0] = 1; return S_OK; }
-        if (eq_ascii_ci(nm, u"innerText")) { ids[0] = 2; return S_OK; }
-        if (eq_ascii_ci(nm, u"tagName"))   { ids[0] = 3; return S_OK; }
-        if (eq_ascii_ci(nm, u"id"))        { ids[0] = 4; return S_OK; }
-        if (eq_ascii_ci(nm, u"className")) { ids[0] = 5; return S_OK; }
+        if (eq_ascii_ci(nm, u"innerHTML")) { ids[0] = 1; return (cNames == 1) ? S_OK : DISP_E_UNKNOWNNAME; }
+        if (eq_ascii_ci(nm, u"innerText")) { ids[0] = 2; return (cNames == 1) ? S_OK : DISP_E_UNKNOWNNAME; }
+        if (eq_ascii_ci(nm, u"tagName"))   { ids[0] = 3; return (cNames == 1) ? S_OK : DISP_E_UNKNOWNNAME; }
+        if (eq_ascii_ci(nm, u"id"))        { ids[0] = 4; return (cNames == 1) ? S_OK : DISP_E_UNKNOWNNAME; }
+        if (eq_ascii_ci(nm, u"className")) { ids[0] = 5; return (cNames == 1) ? S_OK : DISP_E_UNKNOWNNAME; }
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res,
@@ -1100,12 +1156,12 @@ public:
         }
         if (is_put && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
             p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) {
-            const VARIANT &arg = p->rgvarg[0];
-            if ((arg.vt & VT_TYPEMASK) == VT_BSTR) {
-                if (id == 1) return put_innerHTML(arg.bstrVal);
-                if (id == 2) return put_innerText(arg.bstrVal);
-                if (id == 4) return put_id(arg.bstrVal);
-                if (id == 5) return put_className(arg.bstrVal);
+            BSTR b = nullptr;
+            if (extract_variant_bstr(p->rgvarg[0], &b)) {
+                if (id == 1) return put_innerHTML(b);
+                if (id == 2) return put_innerText(b);
+                if (id == 4) return put_id(b);
+                if (id == 5) return put_className(b);
             }
             return DISP_E_TYPEMISMATCH;
         }
@@ -1118,8 +1174,16 @@ public:
         std::u16string k;
         if (!name || !read_wstr((const WCHAR *)name, k)) return E_INVALIDARG;
         std::u16string v;
-        if ((val.vt & VT_TYPEMASK) == VT_BSTR) {
-            if (!read_bstr_or_empty(val.bstrVal, v)) return E_INVALIDARG;
+        BSTR vb = nullptr;
+        if (extract_variant_bstr(val, &vb)) {
+            if (!read_bstr_or_empty(vb, v)) return E_INVALIDARG;
+        } else if (val.vt != VT_EMPTY && val.vt != VT_NULL) {
+            LONG iv = 0;
+            if (extract_variant_i4(val, &iv)) {
+                char buf[32];
+                int n = snprintf(buf, sizeof buf, "%d", (int)iv);
+                for (int j = 0; j < n; j++) v.push_back((char16_t)(unsigned char)buf[j]);
+            }
         }
         pthread_mutex_lock(&mu_);
         attrs_[to_lower_ascii(k)] = std::move(v);
@@ -1420,7 +1484,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI get_uniqueID(BSTR *p) override { return alloc_bstr_out(u"ms__id1", p); }
         HRESULT WINAPI attachEvent(BSTR, IDispatch *, VARIANT_BOOL *pfResult) override
         {
-            if (pfResult && tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) *pfResult = VARIANT_TRUE;
+            if (pfResult) {
+                if (!tt_mem_writable(pfResult, sizeof(VARIANT_BOOL))) return E_POINTER;
+                *pfResult = VARIANT_TRUE;
+            }
             return S_OK;
         }
         HRESULT WINAPI detachEvent(BSTR, IDispatch *) override { return S_OK; }
@@ -1537,8 +1604,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 HRESULT hr = pStm->Read(chunk, sizeof chunk, &got);
                 if (err_hr(hr)) return hr;
                 if (got == 0) break;
-                size_t take = got;
-                if (raw.size() + take > MAX_DOC_BYTES) take = MAX_DOC_BYTES - raw.size();
+                if (got > sizeof chunk) return E_FAIL;
+                size_t remain = MAX_DOC_BYTES - raw.size();
+                size_t take = (got < remain) ? (size_t)got : remain;
                 raw.insert(raw.end(), chunk, chunk + take);
                 if (hr == S_FALSE) break;
             }
@@ -1792,7 +1860,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI InsertText(WCHAR *, LONG, void *) override { return S_OK; }
         HRESULT WINAPI ParseString(WCHAR *pchHTML, DWORD, void **ppContainerResult, void *, void *) override
         {
-            if (ppContainerResult && tt_mem_writable(ppContainerResult, sizeof(void *))) *ppContainerResult = nullptr;
+            if (ppContainerResult) {
+                if (!tt_mem_writable(ppContainerResult, sizeof(void *))) return E_POINTER;
+                *ppContainerResult = nullptr;
+            }
             if (!pchHTML) return E_INVALIDARG;
             std::u16string html;
             if (!read_wstr(pchHTML, html)) return E_INVALIDARG;
@@ -1811,38 +1882,40 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             if (tag) tt_SysFreeString(tag);
             return hr;
         }
+        struct TagEntry { const char16_t *name; DWORD id; };
+        static const TagEntry *tag_table(size_t *count)
+        {
+            /* Exact Windows SDK / mshtml.h enum _ELEMENT_TAG_ID values */
+            static const TagEntry kTags[] = {
+                { u"a", 2 }, { u"body", 15 }, { u"br", 16 }, { u"button", 17 },
+                { u"div", 30 }, { u"form", 37 }, { u"head", 47 }, { u"hr", 48 },
+                { u"html", 49 }, { u"iframe", 51 }, { u"img", 52 }, { u"input", 53 },
+                { u"p", 73 }, { u"script", 83 }, { u"span", 86 }, { u"style", 89 },
+                { u"table", 92 }, { u"td", 95 }, { u"title", 100 }, { u"tr", 101 },
+            };
+            *count = sizeof(kTags) / sizeof(kTags[0]);
+            return kTags;
+        }
         HRESULT WINAPI GetTagIDForName(BSTR bstrName, DWORD *ptagId) override
         {
             if (!ptagId || !tt_mem_writable(ptagId, sizeof(DWORD))) return E_POINTER;
             *ptagId = 0; /* TAGID_NULL */
             std::u16string nm;
             if (!bstrName || !read_wstr((const WCHAR *)bstrName, nm)) return E_INVALIDARG;
-            struct TagEntry { const char16_t *name; DWORD id; };
-            static const TagEntry kTags[] = {
-                { u"a", 2 }, { u"body", 14 }, { u"br", 15 }, { u"button", 16 },
-                { u"div", 30 }, { u"form", 40 }, { u"head", 44 }, { u"hr", 51 },
-                { u"html", 52 }, { u"iframe", 54 }, { u"img", 55 }, { u"input", 56 },
-                { u"p", 77 }, { u"script", 87 }, { u"span", 91 }, { u"style", 95 },
-                { u"table", 98 }, { u"td", 100 }, { u"title", 104 }, { u"tr", 105 },
-            };
-            for (const TagEntry &t : kTags) {
-                if (eq_ascii_ci(nm, t.name)) { *ptagId = t.id; return S_OK; }
+            size_t n = 0;
+            const TagEntry *tags = tag_table(&n);
+            for (size_t i = 0; i < n; i++) {
+                if (eq_ascii_ci(nm, tags[i].name)) { *ptagId = tags[i].id; return S_OK; }
             }
             *ptagId = 1; /* TAGID_UNKNOWN */
             return S_OK;
         }
         HRESULT WINAPI GetNameForTagID(DWORD tagId, BSTR *pbstrName) override
         {
-            struct TagEntry { DWORD id; const char16_t *name; };
-            static const TagEntry kTags[] = {
-                { 2, u"a" }, { 14, u"body" }, { 15, u"br" }, { 16, u"button" },
-                { 30, u"div" }, { 40, u"form" }, { 44, u"head" }, { 51, u"hr" },
-                { 52, u"html" }, { 54, u"iframe" }, { 55, u"img" }, { 56, u"input" },
-                { 77, u"p" }, { 87, u"script" }, { 91, u"span" }, { 95, u"style" },
-                { 98, u"table" }, { 100, u"td" }, { 104, u"title" }, { 105, u"tr" },
-            };
-            for (const TagEntry &t : kTags) {
-                if (t.id == tagId) return alloc_bstr_out(t.name, pbstrName);
+            size_t n = 0;
+            const TagEntry *tags = tag_table(&n);
+            for (size_t i = 0; i < n; i++) {
+                if (tags[i].id == tagId) return alloc_bstr_out(tags[i].name, pbstrName);
             }
             return alloc_bstr_out(u"", pbstrName);
         }
@@ -2012,7 +2085,7 @@ public:
             { u"write", 9 }, { u"writeln", 10 }, { u"open", 11 }, { u"close", 12 }, { u"clear", 13 },
         };
         for (const DispEntry &e : kProps) {
-            if (eq_ascii_ci(nm, e.name)) { ids[0] = e.id; return S_OK; }
+            if (eq_ascii_ci(nm, e.name)) { ids[0] = e.id; return (cNames == 1) ? S_OK : DISP_E_UNKNOWNNAME; }
         }
         return DISP_E_UNKNOWNNAME;
     }
@@ -2047,27 +2120,28 @@ public:
         }
         if (is_put && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
             p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) {
-            const VARIANT &arg = p->rgvarg[0];
-            if ((arg.vt & VT_TYPEMASK) != VT_BSTR) return DISP_E_TYPEMISMATCH;
-            if (id == 1) return put_title(arg.bstrVal);
-            if (id == 2) return put_URL(arg.bstrVal);
-            if (id == 5) return put_domain(arg.bstrVal);
-            if (id == 6) return put_cookie(arg.bstrVal);
-            if (id == 7) return put_charset(arg.bstrVal);
-            if (id == 8) return put_designMode(arg.bstrVal);
+            BSTR b = nullptr;
+            if (!extract_variant_bstr(p->rgvarg[0], &b)) return DISP_E_TYPEMISMATCH;
+            if (id == 1) return put_title(b);
+            if (id == 2) return put_URL(b);
+            if (id == 5) return put_domain(b);
+            if (id == 6) return put_cookie(b);
+            if (id == 7) return put_charset(b);
+            if (id == 8) return put_designMode(b);
             return DISP_E_MEMBERNOTFOUND;
         }
         if (is_method) {
             if (id == 9 || id == 10) {
                 if (p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs > 0 && p->rgvarg) {
+                    UINT cnt = (p->cArgs > 4096) ? 4096 : p->cArgs;
                     size_t bytes = 0;
-                    if (tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &bytes) && tt_mem_readable(p->rgvarg, bytes)) {
+                    if (tt::checked_mul((size_t)cnt, sizeof(VARIANT), &bytes) && tt_mem_readable(p->rgvarg, bytes)) {
                         std::u16string txt;
-                        for (UINT i = p->cArgs; i > 0; i--) {
-                            const VARIANT &arg = p->rgvarg[i - 1];
-                            if ((arg.vt & VT_TYPEMASK) == VT_BSTR && arg.bstrVal) {
+                        for (UINT i = cnt; i > 0 && txt.size() < MAX_WEB_CHARS; i--) {
+                            BSTR b = nullptr;
+                            if (extract_variant_bstr(p->rgvarg[i - 1], &b) && b) {
                                 std::u16string s;
-                                if (read_wstr((const WCHAR *)arg.bstrVal, s)) txt += s;
+                                if (read_wstr((const WCHAR *)b, s)) txt += s;
                             }
                         }
                         if (id == 10) txt += u"\r\n";
@@ -2261,14 +2335,18 @@ public:
     {
         if (!psarray) return S_OK;
         std::u16string txt;
-        append_safearray_text(psarray, txt);
+        HRESULT hr = append_safearray_text(psarray, txt);
+        if (err_hr(hr)) return hr;
         if (!txt.empty()) ingest_html(txt, true);
         return S_OK;
     }
     HRESULT WINAPI writeln(SAFEARRAY *psarray) override
     {
         std::u16string txt;
-        if (psarray) append_safearray_text(psarray, txt);
+        if (psarray) {
+            HRESULT hr = append_safearray_text(psarray, txt);
+            if (err_hr(hr)) return hr;
+        }
         txt += u"\r\n";
         ingest_html(txt, true);
         return S_OK;
@@ -2339,12 +2417,18 @@ public:
     }
     HRESULT WINAPI execCommand(BSTR, VARIANT_BOOL, VARIANT, VARIANT_BOOL *pfRet) override
     {
-        if (pfRet && tt_mem_writable(pfRet, sizeof(VARIANT_BOOL))) *pfRet = VARIANT_FALSE;
+        if (pfRet) {
+            if (!tt_mem_writable(pfRet, sizeof(VARIANT_BOOL))) return E_POINTER;
+            *pfRet = VARIANT_FALSE;
+        }
         return S_OK;
     }
     HRESULT WINAPI execCommandShowHelp(BSTR, VARIANT_BOOL *pfRet) override
     {
-        if (pfRet && tt_mem_writable(pfRet, sizeof(VARIANT_BOOL))) *pfRet = VARIANT_FALSE;
+        if (pfRet) {
+            if (!tt_mem_writable(pfRet, sizeof(VARIANT_BOOL))) return E_POINTER;
+            *pfRet = VARIANT_FALSE;
+        }
         return S_OK;
     }
     HRESULT WINAPI createElement(BSTR eTag, IHTMLElement_m **newElem) override
@@ -2558,9 +2642,22 @@ static std::unordered_map<std::u16string, DWORD> g_zone_store;
 
 static std::u16string normalize_zone_path(const std::u16string &p)
 {
+    std::u16string src = p;
+    auto gfp = lookup_api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW");
+    if (gfp && !p.empty()) {
+        WCHAR buf[1024];
+        DWORD n = gfp((const WCHAR *)p.c_str(), (DWORD)(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
+        if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) {
+            src.assign((const char16_t *)buf, n);
+        } else if (n >= sizeof(buf) / sizeof(buf[0]) && n <= MAX_WEB_CHARS) {
+            std::u16string dyn(n, 0);
+            DWORD n2 = gfp((const WCHAR *)p.c_str(), n, (WCHAR *)dyn.data(), nullptr);
+            if (n2 > 0 && n2 < n) src.assign(dyn.data(), n2);
+        }
+    }
     std::u16string out;
-    out.reserve(p.size());
-    for (char16_t c : p) {
+    out.reserve(src.size());
+    for (char16_t c : src) {
         if (c == u'/') c = u'\\';
         else c = ascii_lower16(c);
         out.push_back(c);
@@ -2657,6 +2754,13 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
                 if (path.empty()) return E_INVALIDARG;
                 fRemember = FALSE;
             }
+            /* Reject saving an invalid (non-removed, unknown) zone before touching disk or store */
+            pthread_mutex_lock(&o_->mu_);
+            bool removed = o_->removed_;
+            DWORD z = o_->zone_;
+            pthread_mutex_unlock(&o_->mu_);
+            if (!removed && !is_known_zone(z)) return E_INVALIDARG;
+
             auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
             auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
             auto gle = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
@@ -2670,8 +2774,12 @@ class PersistentZoneIdentifierObj final : public IZoneIdentifier_m {
                 ch(h);
             }
             pthread_mutex_lock(&o_->mu_);
-            bool removed = o_->removed_;
-            DWORD z = o_->zone_;
+            removed = o_->removed_;
+            z = o_->zone_;
+            if (!removed && !is_known_zone(z)) {
+                pthread_mutex_unlock(&o_->mu_);
+                return E_INVALIDARG;
+            }
             if (fRemember) o_->save_file_ = path;
             o_->dirty_ = false;
             pthread_mutex_unlock(&o_->mu_);
@@ -2811,7 +2919,7 @@ class CUriObj final : public IUri_m {
         ULONG WINAPI Release() override { return o_->Release(); }
         HRESULT WINAPI GetClassID(GUID *pClassID) override
         {
-            if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_INVALIDARG;
+            if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
             *pClassID = CLSID_CUri;
             return S_OK;
         }
@@ -2837,11 +2945,13 @@ class CUriObj final : public IUri_m {
             if (!create_u) return E_FAIL;
             IUri_m *nu = nullptr;
             hr = create_u((const WCHAR *)s.c_str(), Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m, 0, &nu);
-            if (err_hr(hr)) return hr;
+            if (err_hr(hr) || !nu) return err_hr(hr) ? hr : E_FAIL;
             auto next = make_com_ref(nu, false);
             std::shared_ptr<IUri_m> old;
+            std::shared_ptr<IUriBuilder_m> old_builder;
             pthread_mutex_lock(&o_->mu_);
             old = std::move(o_->inner_);
+            old_builder = std::move(o_->builder_);
             o_->inner_ = std::move(next);
             o_->loaded_ = true;
             pthread_mutex_unlock(&o_->mu_);
@@ -2881,7 +2991,7 @@ class CUriObj final : public IUri_m {
                     tt_SysFreeString(raw);
                 }
             }
-            *pcbSize = (ULONGLONG)(8 + len * sizeof(WCHAR));
+            *pcbSize = 8ULL + (ULONGLONG)len * sizeof(WCHAR);
             return S_OK;
         }
     };
@@ -2896,7 +3006,17 @@ class CUriObj final : public IUri_m {
         HRESULT WINAPI CreateUri(DWORD f, DWORD a, ULONG_PTR r, IUri_m **out) override { auto b = o_->acquire_builder(); return b ? b->CreateUri(f, a, r, out) : E_FAIL; }
         HRESULT WINAPI CreateUriWithFlags(DWORD f, DWORD bf, DWORD a, ULONG_PTR r, IUri_m **out) override { auto b = o_->acquire_builder(); return b ? b->CreateUriWithFlags(f, bf, a, r, out) : E_FAIL; }
         HRESULT WINAPI GetIUri(IUri_m **out) override { auto b = o_->acquire_builder(); return b ? b->GetIUri(out) : E_FAIL; }
-        HRESULT WINAPI SetIUri(IUri_m *p) override { auto b = o_->acquire_builder(); return b ? b->SetIUri(p) : E_FAIL; }
+        HRESULT WINAPI SetIUri(IUri_m *p) override
+        {
+            if (p && !probe_com_obj(p)) return E_INVALIDARG;
+            auto b = o_->acquire_builder();
+            if (!b) return E_FAIL;
+            if (p == static_cast<IUri_m *>(o_)) {
+                auto in = o_->acquire_inner();
+                return b->SetIUri(in.get());
+            }
+            return b->SetIUri(p);
+        }
         HRESULT WINAPI GetFragment(DWORD *n, const WCHAR **p) override { auto b = o_->acquire_builder(); return b ? b->GetFragment(n, p) : E_FAIL; }
         HRESULT WINAPI GetHost(DWORD *n, const WCHAR **p) override { auto b = o_->acquire_builder(); return b ? b->GetHost(n, p) : E_FAIL; }
         HRESULT WINAPI GetPassword(DWORD *n, const WCHAR **p) override { auto b = o_->acquire_builder(); return b ? b->GetPassword(n, p) : E_FAIL; }
@@ -2986,7 +3106,12 @@ public:
     HRESULT WINAPI GetScheme(DWORD *out) override                            { CURI_FWD(u->GetScheme(out)); }
     HRESULT WINAPI GetZone(DWORD *out) override                              { CURI_FWD(u->GetZone(out)); }
     HRESULT WINAPI GetProperties(DWORD *out) override                        { CURI_FWD(u->GetProperties(out)); }
-    HRESULT WINAPI IsEqual(IUri_m *other, BOOL *out) override                { CURI_FWD(u->IsEqual(other, out)); }
+    HRESULT WINAPI IsEqual(IUri_m *other, BOOL *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BOOL))) return E_POINTER;
+        if (other && !probe_com_obj(other)) return E_INVALIDARG;
+        CURI_FWD(u->IsEqual(other, out));
+    }
 #undef CURI_FWD
 };
 
@@ -3251,24 +3376,12 @@ class ProtocolObj final : public IInternetProtocolEx_m {
 
     bool load_res_url(const std::u16string &url, std::vector<uint8_t> &out)
     {
-        /* Format: res://<module>/[<type>/]<name> */
+        /* Format: res://<module_path>/[<type>/]<name> */
         if (!starts_with_ci(url, u"res://")) return false;
         std::u16string rest = url.substr(6);
         for (char16_t &c : rest) if (c == u'\\') c = u'/';
-        size_t s1 = rest.find(u'/');
-        if (s1 == std::u16string::npos || s1 == 0) return false;
-        std::u16string mod = rest.substr(0, s1);
-        std::u16string tail = rest.substr(s1 + 1);
-        if (tail.empty()) return false;
-        std::u16string type_str, name_str;
-        size_t s2 = tail.find(u'/');
-        if (s2 != std::u16string::npos) {
-            type_str = tail.substr(0, s2);
-            name_str = tail.substr(s2 + 1);
-        } else {
-            name_str = tail;
-        }
-        if (name_str.empty()) return false;
+        size_t last_slash = rest.rfind(u'/');
+        if (last_slash == std::u16string::npos || last_slash == 0 || last_slash + 1 >= rest.size()) return false;
 
         auto llx = lookup_api<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW");
         auto fl  = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
@@ -3278,17 +3391,30 @@ class ProtocolObj final : public IInternetProtocolEx_m {
         auto sr  = lookup_api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource");
         if (!llx || !fl || !fr || !lr || !lkr || !sr) return false;
 
+        std::u16string name_str = rest.substr(last_slash + 1);
+        std::u16string type_str;
+        std::u16string mod = rest.substr(0, last_slash);
         HMODULE hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
+        if (!hm) {
+            size_t prev_slash = mod.rfind(u'/');
+            if (prev_slash != std::u16string::npos && prev_slash > 0 && prev_slash + 1 < mod.size()) {
+                type_str = mod.substr(prev_slash + 1);
+                mod = mod.substr(0, prev_slash);
+                hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
+            }
+        }
         if (!hm) return false;
 
         auto make_res_id = [](const std::u16string &s) -> const WCHAR * {
-            if (!s.empty() && s[0] == u'#') {
+            if (s.size() > 1 && s[0] == u'#') {
                 uint32_t v = 0;
-                for (size_t i = 1; i < s.size() && s[i] >= u'0' && s[i] <= u'9'; i++) {
+                bool all_digits = true;
+                for (size_t i = 1; i < s.size(); i++) {
+                    if (s[i] < u'0' || s[i] > u'9') { all_digits = false; break; }
                     v = v * 10 + (uint32_t)(s[i] - u'0');
-                    if (v > 0xFFFF) return (const WCHAR *)s.c_str();
+                    if (v > 0xFFFF) { all_digits = false; break; }
                 }
-                if (v > 0) return (const WCHAR *)(uintptr_t)v;
+                if (all_digits && v > 0) return (const WCHAR *)(uintptr_t)v;
             }
             return (const WCHAR *)s.c_str();
         };
@@ -3512,8 +3638,14 @@ public:
         if (!probe_com_obj(pUri)) return E_INVALIDARG;
         BSTR raw = nullptr;
         HRESULT hr = pUri->GetRawUri(&raw);
-        if (err_hr(hr) || !raw) hr = pUri->GetAbsoluteUri(&raw);
-        if (err_hr(hr) || !raw) return INET_E_INVALID_URL_m;
+        if (err_hr(hr) || !raw) {
+            if (raw) { tt_SysFreeString(raw); raw = nullptr; }
+            hr = pUri->GetAbsoluteUri(&raw);
+        }
+        if (err_hr(hr) || !raw) {
+            if (raw) tt_SysFreeString(raw);
+            return INET_E_INVALID_URL_m;
+        }
         hr = Start((const WCHAR *)raw, pOIProtSink, pOIBindInfo, grfPI, dwReserved);
         tt_SysFreeString(raw);
         return hr;
@@ -3799,7 +3931,7 @@ public:
     HRESULT WINAPI GetPageInfo(PROPPAGEINFO_m *pPageInfo) override
     {
         if (!pPageInfo || !tt_mem_writable(pPageInfo, sizeof(PROPPAGEINFO_m))) return E_POINTER;
-        if (pPageInfo->cb < sizeof(PROPPAGEINFO_m)) return E_INVALIDARG;
+        if (pPageInfo->cb != 0 && pPageInfo->cb < sizeof(PROPPAGEINFO_m)) return E_INVALIDARG;
         pPageInfo->cb = sizeof(PROPPAGEINFO_m);
         pPageInfo->pszTitle = tt_co_wcsdup(title_);
         pPageInfo->size = { 320, 240 };
@@ -3938,8 +4070,11 @@ public:
     HRESULT WINAPI GetBindString(ULONG, WCHAR **ppwzStr, ULONG cEl, ULONG *pcElFetched) override
     {
         if (pcElFetched && !tt_mem_writable(pcElFetched, sizeof(ULONG))) return E_POINTER;
+        if (cEl > 0 && ppwzStr) {
+            if (!tt_mem_writable(ppwzStr, sizeof(WCHAR *))) return E_POINTER;
+            *ppwzStr = nullptr;
+        }
         if (pcElFetched) *pcElFetched = 0;
-        if (cEl > 0 && ppwzStr && tt_mem_writable(ppwzStr, sizeof(WCHAR *))) *ppwzStr = nullptr;
         return S_OK;
     }
 };
