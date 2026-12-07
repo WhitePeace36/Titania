@@ -1015,15 +1015,11 @@ static WINAPI HRESULT tt_OPMGetVideoOutputsFromIDirect3DDevice9Object(tt::IUnkno
     return vos == 0 ? ERROR_GRAPHICS_COPP_NOT_SUPPORTED_ : ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
 }
 
-/* Undocumented DXVA2 User-Mode Authenticated Bus certificate query (no HDCP/OPM hardware channel on Wayland) */
-static WINAPI HRESULT tt_UABGetCertificate(HANDLE dev, DWORD cert_type, DWORD *cert_len, BYTE *cert_buf)
+/* Undocumented DXVA2 User-Mode Authenticated Bus certificate query (UABGetCertificate@12 on i386;
+ * no HDCP/OPM hardware channel on Wayland — never dereference undocumented parameter slots). */
+static WINAPI HRESULT tt_UABGetCertificate(HANDLE a, DWORD b, void *c)
 {
-    (void)dev; (void)cert_type;
-    if (cert_len) {
-        if (!tt_mem_writable(cert_len, sizeof(*cert_len))) return E_POINTER;
-        *cert_len = 0;
-    }
-    if (cert_buf && (!cert_len || !tt_mem_writable(cert_buf, 1))) return E_POINTER;
+    (void)a; (void)b; (void)c;
     return ERROR_GRAPHICS_OPM_NOT_SUPPORTED_;
 }
 

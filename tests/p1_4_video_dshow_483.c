@@ -5,6 +5,7 @@
 #define COBJMACROS
 #define INITGUID
 #define _WIN32_WINNT 0x0A00
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -90,8 +91,11 @@ typedef struct T_IWMResizerPropsVtbl {
     HRESULT (WINAPI *QueryInterface)(T_IWMResizerProps *, REFIID, void **);
     ULONG   (WINAPI *AddRef)(T_IWMResizerProps *);
     ULONG   (WINAPI *Release)(T_IWMResizerProps *);
-    HRESULT (WINAPI *SetFullCropRegion)(T_IWMResizerProps *, LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG);
+    HRESULT (WINAPI *SetResizerQuality)(T_IWMResizerProps *, LONG);
     HRESULT (WINAPI *SetInterlaceMode)(T_IWMResizerProps *, LONG);
+    HRESULT (WINAPI *SetClipRegion)(T_IWMResizerProps *, LONG, LONG, LONG, LONG);
+    HRESULT (WINAPI *SetFullCropRegion)(T_IWMResizerProps *, LONG, LONG, LONG, LONG, LONG, LONG, LONG, LONG);
+    HRESULT (WINAPI *GetFullCropRegion)(T_IWMResizerProps *, LONG *, LONG *, LONG *, LONG *, LONG *, LONG *, LONG *, LONG *);
 } T_IWMResizerPropsVtbl;
 struct T_IWMResizerProps { const T_IWMResizerPropsVtbl *lpVtbl; };
 
@@ -291,6 +295,16 @@ static void test_devenum(void)
                 CHECK_HR(IPropertyBag_Read(bag, L"CLSID", &v, NULL), S_OK);
                 CHECK(v.vt == VT_BSTR && v.bstrVal != NULL && v.bstrVal[0] == L'{');
                 VariantClear(&v);
+                /* H3 regression: uninitialized caller VARIANT with garbage bstrVal + type coercion VT_I4 -> VT_BSTR */
+                if (count == 1) {
+                    VARIANT dirty;
+                    memset(&dirty, 0xCC, sizeof(dirty));
+                    dirty.vt = VT_BSTR;
+                    dirty.bstrVal = (BSTR)(uintptr_t)0xdeadbeef;
+                    CHECK_HR(IPropertyBag_Read(bag, L"WaveOutId", &dirty, NULL), S_OK);
+                    CHECK(dirty.vt == VT_BSTR && dirty.bstrVal != NULL && dirty.bstrVal != (BSTR)(uintptr_t)0xdeadbeef);
+                    VariantClear(&dirty);
+                }
                 IPropertyBag_Release(bag);
             }
             LPOLESTR dn = NULL;
@@ -349,11 +363,29 @@ static void test_filter_mapper_and_seeking(void)
             CHECK_HR(IFilterMapper_EnumMatchingFilters(fm1, &erf, 0x200000, FALSE, T_GUID_NULL, T_GUID_NULL, FALSE, FALSE, T_GUID_NULL, T_GUID_NULL), S_OK);
             CHECK(erf != NULL);
             if (erf) {
-                REGFILTER *rf = NULL;
+                REGFILTER *rf = NULL, *rf2 = NULL;
                 ULONG got = 0;
                 CHECK_HR(IEnumRegFilters_Next(erf, 1, &rf, &got), S_OK);
                 CHECK(got == 1 && rf != NULL && rf->Name != NULL);
+                /* C1 regression: exercise Skip, Reset, and Clone via SDK macros */
+                CHECK_HR(IEnumRegFilters_Skip(erf, 1), S_OK);
+                IEnumRegFilters *cloned = NULL;
+                CHECK_HR(IEnumRegFilters_Clone(erf, NULL), E_POINTER);
+                CHECK_HR(IEnumRegFilters_Clone(erf, &cloned), S_OK);
+                CHECK(cloned != NULL);
+                if (cloned) {
+                    REGFILTER *rfc = NULL;
+                    ULONG gc = 0;
+                    CHECK_HR(IEnumRegFilters_Next(cloned, 1, &rfc, &gc), S_OK);
+                    CHECK(gc == 1 && rfc != NULL);
+                    if (rfc) CoTaskMemFree(rfc);
+                    IEnumRegFilters_Release(cloned);
+                }
+                CHECK_HR(IEnumRegFilters_Reset(erf), S_OK);
+                CHECK_HR(IEnumRegFilters_Next(erf, 1, &rf2, &got), S_OK);
+                CHECK(got == 1 && rf2 != NULL && rf && IsEqualGUID(&rf->Clsid, &rf2->Clsid));
                 if (rf) CoTaskMemFree(rf);
+                if (rf2) CoTaskMemFree(rf2);
                 IEnumRegFilters_Release(erf);
             }
             IFilterMapper_Release(fm1);
@@ -404,6 +436,8 @@ static void test_filter_mapper_and_seeking(void)
             CHECK_HR(IMediaSeeking_GetRate(ms, &rate), S_OK);
             CHECK(rate > 1.49 && rate < 1.51);
             CHECK_HR(IMediaSeeking_SetRate(ms, 0.0), E_INVALIDARG);
+            CHECK_HR(IMediaPosition_put_CurrentPosition(mp, 1e20), E_INVALIDARG);
+            CHECK_HR(IMediaPosition_put_StopTime(mp, NAN), E_INVALIDARG);
             CHECK_HR(ISeekingPassThru_Init(spt, FALSE, NULL), E_POINTER);
         }
         if (mp) IMediaPosition_Release(mp);
@@ -458,10 +492,16 @@ static void test_amstream(void)
             IAudioData *ad = NULL;
             CHECK_HR(CoCreateInstance(&T_CLSID_AMAudioData, NULL, CLSCTX_INPROC_SERVER, &IID_IAudioData, (void **)&ad), S_OK);
             if (ad) {
-                BYTE pcm[128] = { 0 };
-                CHECK_HR(IAudioData_SetBuffer(ad, sizeof(pcm), pcm, 0), S_OK);
+                /* H4 regression: SetBuffer(cb, NULL, 0) allocates internal buffer */
+                CHECK_HR(IAudioData_SetBuffer(ad, 256, NULL, 0), S_OK);
                 DWORD len = 0, act = 99;
                 BYTE *ptr = NULL;
+                CHECK_HR(IAudioData_GetInfo(ad, &len, &ptr, &act), S_OK);
+                CHECK(len == 256 && ptr != NULL && act == 0);
+                if (ptr) { ptr[0] = 0x5A; ptr[255] = 0xA5; }
+                /* Switching to caller buffer frees internal buffer cleanly */
+                BYTE pcm[128] = { 0 };
+                CHECK_HR(IAudioData_SetBuffer(ad, sizeof(pcm), pcm, 0), S_OK);
                 CHECK_HR(IAudioData_GetInfo(ad, &len, &ptr, &act), S_OK);
                 CHECK(len == sizeof(pcm) && ptr == pcm && act == 0);
                 CHECK_HR(IAudioData_SetActual(ad, 64), S_OK);
@@ -479,9 +519,14 @@ static void test_amstream(void)
     IMediaStream *found = NULL;
     CHECK_HR(IAMMultiMediaStream_GetMediaStream(amm, &MSPID_PrimaryVideo, &found), S_OK);
     CHECK(found != NULL);
-    if (found) IMediaStream_Release(found);
-
-    IAMMultiMediaStream_Release(amm);
+    /* C5 regression: release parent AMMultiMediaStream while stream survives -> weak back-pointer cleared, no UAF */
+    CHECK(IAMMultiMediaStream_Release(amm) == 0);
+    if (found) {
+        IMultiMediaStream *parent = (IMultiMediaStream *)(uintptr_t)0x1234;
+        CHECK_HR(IMediaStream_GetMultiMediaStream(found, &parent), MS_E_NOSTREAM);
+        CHECK(parent == NULL);
+        IMediaStream_Release(found);
+    }
 }
 
 static void test_qcap_qasf_qdvd_qedit_resizer_wmp(void)
@@ -512,6 +557,13 @@ static void test_qcap_qasf_qdvd_qedit_resizer_wmp(void)
                 DWORD mode = 0;
                 CHECK_HR(IFileSinkFilter2_GetMode(sink2, &mode), S_OK);
                 CHECK(mode == AM_FILE_OVERWRITE);
+                /* H2 regression: invalid pbFormat in AM_MEDIA_TYPE -> E_POINTER (no SIGSEGV) */
+                AM_MEDIA_TYPE bad_mt;
+                memset(&bad_mt, 0, sizeof(bad_mt));
+                bad_mt.majortype = MEDIATYPE_Stream;
+                bad_mt.cbFormat = 64;
+                bad_mt.pbFormat = (BYTE *)(uintptr_t)0x1234;
+                CHECK_HR(IFileSinkFilter_SetFileName(sink, L"C:\\bad.avi", &bad_mt), E_POINTER);
                 IFileSinkFilter2_Release(sink2);
             }
             IFileSinkFilter_Release(sink);
@@ -524,13 +576,26 @@ static void test_qcap_qasf_qdvd_qedit_resizer_wmp(void)
         ICaptureGraphBuilder2_Release(cgb2);
     }
 
-    /* DMOWrapperFilter wrapping CResizerDMO */
+    /* DMOWrapperFilter wrapping CResizerDMO (C4 regression: COM identity + re-init safety) */
     IDMOWrapperFilter *dmo_wrap = NULL;
     CHECK_HR(CoCreateInstance(&T_CLSID_DMOWrapperFilter, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDMOWrapperFilter, (void **)&dmo_wrap), S_OK);
     if (dmo_wrap) {
         CHECK_HR(IDMOWrapperFilter_Init(dmo_wrap, &T_CLSID_CResizerDMO, &T_GUID_NULL), S_OK);
         IBaseFilter *bf = NULL;
+        IMediaObject *wrap_mo = NULL;
+        T_IWMResizerProps *wrap_rp = NULL;
         CHECK_HR(IDMOWrapperFilter_QueryInterface(dmo_wrap, &IID_IBaseFilter, (void **)&bf), S_OK);
+        CHECK_HR(IDMOWrapperFilter_QueryInterface(dmo_wrap, &IID_IMediaObject, (void **)&wrap_mo), S_OK);
+        CHECK_HR(IDMOWrapperFilter_QueryInterface(dmo_wrap, &T_IID_IWMResizerProps, (void **)&wrap_rp), S_OK);
+        if (bf && wrap_mo && wrap_rp) {
+            check_com_identity((IUnknown *)dmo_wrap, (IUnknown *)bf);
+            check_com_identity((IUnknown *)dmo_wrap, (IUnknown *)wrap_mo);
+            check_com_identity((IUnknown *)dmo_wrap, (IUnknown *)wrap_rp);
+            IBaseFilter *back = NULL;
+            CHECK_HR(IMediaObject_QueryInterface(wrap_mo, &IID_IBaseFilter, (void **)&back), S_OK);
+            CHECK(back != NULL);
+            if (back) IBaseFilter_Release(back);
+        }
         if (bf) {
             IEnumPins *ep = NULL;
             CHECK_HR(IBaseFilter_EnumPins(bf, &ep), S_OK);
@@ -539,11 +604,17 @@ static void test_qcap_qasf_qdvd_qedit_resizer_wmp(void)
                 ULONG got = 0;
                 IEnumPins_Next(ep, 4, pins, &got);
                 CHECK(got == 2);
+                /* Second Init must fail with E_UNEXPECTED and MUST NOT free live pins */
+                CHECK_HR(IDMOWrapperFilter_Init(dmo_wrap, &T_CLSID_CResizerDMO, &T_GUID_NULL), E_UNEXPECTED);
+                PIN_DIRECTION dir = PINDIR_OUTPUT;
+                if (got >= 1) CHECK_HR(IPin_QueryDirection(pins[0], &dir), S_OK);
                 for (ULONG k = 0; k < got; k++) IPin_Release(pins[k]);
                 IEnumPins_Release(ep);
             }
             IBaseFilter_Release(bf);
         }
+        if (wrap_rp) wrap_rp->lpVtbl->Release(wrap_rp);
+        if (wrap_mo) IMediaObject_Release(wrap_mo);
         IDMOWrapperFilter_Release(dmo_wrap);
     }
 
@@ -620,7 +691,7 @@ static void test_qcap_qasf_qdvd_qedit_resizer_wmp(void)
         IMediaDet_Release(md);
     }
 
-    /* CResizerDMO */
+    /* CResizerDMO (C2 + H2 + L1 regression) */
     IMediaObject *mo = NULL;
     CHECK_HR(CoCreateInstance(&T_CLSID_CResizerDMO, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaObject, (void **)&mo), S_OK);
     if (mo) {
@@ -631,14 +702,35 @@ static void test_qcap_qasf_qdvd_qedit_resizer_wmp(void)
         memset(&mt, 0, sizeof(mt));
         CHECK_HR(IMediaObject_GetInputType(mo, 0, 0, &mt), S_OK);
         CHECK(IsEqualGUID(&mt.majortype, &MEDIATYPE_Video));
+        /* H2 regression: invalid pbFormat pointer -> E_POINTER */
+        DMO_MEDIA_TYPE bad_mt = mt;
+        bad_mt.cbFormat = 128;
+        bad_mt.pbFormat = (BYTE *)(uintptr_t)0x1234;
+        CHECK_HR(IMediaObject_SetInputType(mo, 0, &bad_mt, 0), E_POINTER);
         CHECK_HR(IMediaObject_SetInputType(mo, 0, &mt, 0), S_OK);
         CHECK_HR(IMediaObject_SetOutputType(mo, 0, &mt, 0), S_OK);
+        /* L1 regression: ProcessOutput requires cOut == 1 */
+        DMO_OUTPUT_DATA_BUFFER ob;
+        memset(&ob, 0, sizeof(ob));
+        DWORD st = 99;
+        CHECK_HR(IMediaObject_ProcessOutput(mo, 0, 0, &ob, &st), E_INVALIDARG);
+        CHECK_HR(IMediaObject_ProcessOutput(mo, 0, 2, &ob, &st), E_INVALIDARG);
+        CHECK_HR(IMediaObject_ProcessOutput(mo, 0, 1, &ob, &st), S_FALSE);
+        CHECK(st == 0);
+        /* C2 regression: all 5 Windows SDK IWMResizerProps methods in exact wmcodecdsp.h order */
         T_IWMResizerProps *rp = NULL;
         CHECK_HR(IMediaObject_QueryInterface(mo, &T_IID_IWMResizerProps, (void **)&rp), S_OK);
         if (rp) {
             check_com_identity((IUnknown *)mo, (IUnknown *)rp);
-            CHECK_HR(rp->lpVtbl->SetFullCropRegion(rp, 0, 0, 640, 480, 0, 0, 320, 240), S_OK);
+            CHECK_HR(rp->lpVtbl->SetResizerQuality(rp, 1), S_OK);
             CHECK_HR(rp->lpVtbl->SetInterlaceMode(rp, 0), S_OK);
+            CHECK_HR(rp->lpVtbl->SetClipRegion(rp, 10, 20, 300, 200), S_OK);
+            CHECK_HR(rp->lpVtbl->SetClipRegion(rp, 0, 0, -1, 100), E_INVALIDARG);
+            CHECK_HR(rp->lpVtbl->SetFullCropRegion(rp, 1, 2, 640, 480, 3, 4, 320, 240), S_OK);
+            LONG sx = 0, sy = 0, sw = 0, sh = 0, dx = 0, dy = 0, dw = 0, dh = 0;
+            CHECK_HR(rp->lpVtbl->GetFullCropRegion(rp, &sx, &sy, &sw, &sh, &dx, &dy, &dw, &dh), S_OK);
+            CHECK(sx == 1 && sy == 2 && sw == 640 && sh == 480 && dx == 3 && dy == 4 && dw == 320 && dh == 240);
+            CHECK_HR(rp->lpVtbl->GetFullCropRegion(rp, NULL, &sy, &sw, &sh, &dx, &dy, &dw, &dh), E_POINTER);
             rp->lpVtbl->Release(rp);
         }
         IMediaObject_Release(mo);
@@ -839,17 +931,17 @@ static void test_exports(void)
         }
     }
 
-    /* dxva2 (UABGetCertificate) */
+    /* dxva2 (C3 regression: UABGetCertificate@12 takes 3 args, does not dereference undocumented arg 3) */
     HMODULE dx2 = LoadLibraryW(L"dxva2.dll");
     CHECK(dx2 != NULL);
     if (dx2) {
-        typedef HRESULT (WINAPI *p_uab)(HANDLE, DWORD, DWORD *, BYTE *);
+        typedef HRESULT (WINAPI *p_uab)(HANDLE, DWORD, void *);
         p_uab uab = (p_uab)GetProcAddress(dx2, "UABGetCertificate");
         CHECK(uab != NULL);
         if (uab) {
-            DWORD sz = 123;
-            HRESULT hr = uab(NULL, 0, &sz, NULL);
-            CHECK(FAILED(hr) && sz == 0);
+            DWORD sentinel = 0x12345678;
+            HRESULT hr = uab(NULL, 0, &sentinel);
+            CHECK(FAILED(hr) && sentinel == 0x12345678);
         }
     }
 }
