@@ -496,18 +496,6 @@ static bool hidden_ext(const char *n)
         "VK_GOOGLE_display_timing", "VK_KHR_shared_presentable_image", "VK_KHR_surface_protected_capabilities",
         "VK_EXT_full_screen_exclusive", "VK_AMD_display_native_hdr", "VK_KHR_maintenance7", NULL };
     for (int i = 0; hide[i]; i++) if (!strcmp(n, hide[i])) return true;
-#ifndef __x86_64__
-    /* 32-bit: these extensions pass structures through unions whose active member depends on another
-     * field (descriptor data, acceleration structure geometry, indirect execution sets); the layout
-     * conversion copies unions verbatim, so they are not offered. DXVK falls back to descriptor sets. */
-    static const char *const hide32[] = {
-        "VK_EXT_descriptor_heap", "VK_EXT_descriptor_buffer", "VK_ARM_tensors", "VK_EXT_device_generated_commands",
-        "VK_NV_cluster_acceleration_structure", "VK_KHR_acceleration_structure", "VK_KHR_ray_tracing_pipeline",
-        "VK_KHR_ray_query", "VK_KHR_ray_tracing_maintenance1", "VK_KHR_ray_tracing_position_fetch",
-        "VK_NV_ray_tracing_motion_blur", "VK_NV_partitioned_acceleration_structure", "VK_NV_displacement_micromap",
-        "VK_EXT_opacity_micromap", "VK_NV_ray_tracing_linear_swept_spheres", NULL };
-    for (int i = 0; hide32[i]; i++) if (!strcmp(n, hide32[i])) return true;
-#endif
     return false;
 }
 static bool hidden_func(const char *n)

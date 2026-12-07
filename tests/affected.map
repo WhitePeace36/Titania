@@ -88,6 +88,7 @@ src/user32_xproc.cpp    ^xwindow|embedded|^winhier
 src/user32_pointer.cpp  ^user32|export_parity|syscall
 src/dde.cpp             ^(user32|export_parity|builtin)\b
 src/vulkan.cpp          ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
+src/vulkan32.h          ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11
 gen/gen_vulkan*.py      ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
 src/builtin_programs.cpp ^(lutris tool|builtin|msi|services|comlocal|steambridge|anticheat|setupapi)
 src/netsh.cpp           ^builtinprog
@@ -416,3 +417,4 @@ tests/i386_user_limit_500.c ^i386_user_limit_500\b
 tests/realgame_run14_501.c ^realgame_run14_501\b
 tests/vk_rswap_timing_504.c ^vk_rswap_timing_504\b
 tests/vk_external_win32_502.c ^vk_external_win32_502\b
+tests/vk32_tagged_unions_505.c ^vk32_tagged_unions_505\b

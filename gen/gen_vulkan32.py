@@ -54,6 +54,74 @@ COUNT_EXCEPTIONS = {
     ("VkWriteDescriptorSet", "pImageInfo"): "descriptorCount",
     ("VkWriteDescriptorSet", "pBufferInfo"): "descriptorCount",
     ("VkWriteDescriptorSet", "pTexelBufferView"): "descriptorCount",
+    ("VkAccelerationStructureBuildGeometryInfoKHR", "ppGeometries"): "geometryCount",
+    ("VkIndirectExecutionSetShaderInfoEXT", "pSetLayoutInfos"): "shaderCount",
+    ("VkSubpassDescription2", "pResolveAttachments"): "colorAttachmentCount",
+}
+# discriminated unions whose arms differ in Win/Linux i386 layout or reach converting structs:
+# (parent_struct, union_member): (discriminator_member, [(enum_name, union_arm_member), ...])
+TAGGED_UNIONS = {
+    ("VkAccelerationStructureGeometryKHR", "geometry"): ("geometryType", [
+        ("VK_GEOMETRY_TYPE_TRIANGLES_KHR", "triangles"),
+        ("VK_GEOMETRY_TYPE_AABBS_KHR", "aabbs"),
+        ("VK_GEOMETRY_TYPE_INSTANCES_KHR", "instances"),
+    ]),
+    ("VkDescriptorGetInfoEXT", "data"): ("type", [
+        ("VK_DESCRIPTOR_TYPE_SAMPLER", "pSampler"),
+        ("VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER", "pCombinedImageSampler"),
+        ("VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT", "pInputAttachmentImage"),
+        ("VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE", "pSampledImage"),
+        ("VK_DESCRIPTOR_TYPE_STORAGE_IMAGE", "pStorageImage"),
+        ("VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM", "pSampledImage"),
+        ("VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM", "pSampledImage"),
+        ("VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER", "pUniformTexelBuffer"),
+        ("VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER", "pStorageTexelBuffer"),
+        ("VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER", "pUniformBuffer"),
+        ("VK_DESCRIPTOR_TYPE_STORAGE_BUFFER", "pStorageBuffer"),
+        ("VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR", "accelerationStructure"),
+        ("VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV", "accelerationStructure"),
+        ("VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV", "accelerationStructure"),
+    ]),
+    ("VkResourceDescriptorInfoEXT", "data"): ("type", [
+        ("VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE", "pImage"),
+        ("VK_DESCRIPTOR_TYPE_STORAGE_IMAGE", "pImage"),
+        ("VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT", "pImage"),
+        ("VK_DESCRIPTOR_TYPE_SAMPLE_WEIGHT_IMAGE_QCOM", "pImage"),
+        ("VK_DESCRIPTOR_TYPE_BLOCK_MATCH_IMAGE_QCOM", "pImage"),
+        ("VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER", "pTexelBuffer"),
+        ("VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER", "pTexelBuffer"),
+        ("VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER", "pAddressRange"),
+        ("VK_DESCRIPTOR_TYPE_STORAGE_BUFFER", "pAddressRange"),
+        ("VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR", "pAddressRange"),
+        ("VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_NV", "pAddressRange"),
+        ("VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV", "pAddressRange"),
+        ("VK_DESCRIPTOR_TYPE_TENSOR_ARM", "pTensorARM"),
+    ]),
+    ("VkDescriptorSetAndBindingMappingEXT", "sourceData"): ("source", [
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT", "constantOffset"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT", "pushIndex"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT", "indirectIndex"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_ARRAY_EXT", "indirectIndexArray"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_RESOURCE_HEAP_DATA_EXT", "heapData"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_DATA_EXT", "pushDataOffset"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_PUSH_ADDRESS_EXT", "pushAddressOffset"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_INDIRECT_ADDRESS_EXT", "indirectAddress"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT", "shaderRecordIndex"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_DATA_EXT", "shaderRecordDataOffset"),
+        ("VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT", "shaderRecordAddressOffset"),
+    ]),
+    ("VkIndirectExecutionSetCreateInfoEXT", "info"): ("type", [
+        ("VK_INDIRECT_EXECUTION_SET_INFO_TYPE_PIPELINES_EXT", "pPipelineInfo"),
+        ("VK_INDIRECT_EXECUTION_SET_INFO_TYPE_SHADER_OBJECTS_EXT", "pShaderInfo"),
+    ]),
+    ("VkClusterAccelerationStructureInputInfoNV", "opInput"): ("opType", [
+        ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_MOVE_OBJECTS_NV", "pMoveObjects"),
+        ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_CLUSTERS_BOTTOM_LEVEL_NV", "pClustersBottomLevel"),
+        ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_NV", "pTriangleClusters"),
+        ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_BUILD_TRIANGLE_CLUSTER_TEMPLATE_NV", "pTriangleClusters"),
+        ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_INSTANTIATE_TRIANGLE_CLUSTER_NV", "pTriangleClusters"),
+        ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_GET_CLUSTER_TEMPLATE_INDICES_NV", "pTriangleClusters"),
+    ]),
 }
 GLOBAL = {"vkCreateInstance", "vkEnumerateInstanceExtensionProperties",
           "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion", "vkGetInstanceProcAddr"}
@@ -88,7 +156,12 @@ def main():
 
     consts = {m.group(1): int(m.group(2)) for m in re.finditer(r'#define\s+(\w+)\s+(\d+)U?\b', src)}
     handles = {m.group(2): m.group(1) == "VK_DEFINE_HANDLE" for m in re.finditer(r'(VK_DEFINE_HANDLE|VK_DEFINE_NON_DISPATCHABLE_HANDLE)\((\w+)\)', src)}
-    enums = set(m.group(1) for m in re.finditer(r'typedef\s+enum\s+(\w+)\s*\{', src))
+    enums = set()
+    enum_vals = set()
+    for m in re.finditer(r'typedef\s+enum\s+(\w+)\s*\{(.*?)\}\s*\w+\s*;', src, re.S):
+        enums.add(m.group(1))
+        for e in re.finditer(r'\b(VK_\w+)\s*=', m.group(2)):
+            enum_vals.add(e.group(1))
     typedefs = {}
     for m in re.finditer(r'typedef\s+([\w ]+?)\s+(\w+)\s*;', src):
         t = m.group(1).replace("struct ", "").replace("union ", "").strip()
@@ -190,9 +263,14 @@ def main():
         if n in needs: return needs[n]
         if n in stack: return False
         st = ok[n]
-        if st.union:   # the active member is unknown: unions are copied verbatim
-            needs[n] = False
-            return False
+        if st.union:
+            w, h = st.layout["win"], st.layout["host"]
+            r = w[0] != h[0]
+            for (base, ptr, name, dims, const, bits) in st.members:
+                t = resolve(base)
+                if t in ok and t != n and need(t, stack + (n,)): r = True
+            needs[n] = r
+            return r
         r = diff(n) or any(mm[2] == "pNext" for mm in st.members)
         for (base, ptr, name, dims, const, bits) in st.members:
             t = resolve(base)
@@ -201,11 +279,88 @@ def main():
         return r
     for n in ok: need(n)
 
-    conv = [n for n in ok if needs[n]]
+    conv = [n for n in ok if not ok[n].union and needs[n]]
     for i, n in enumerate(conv): ok[n].sidx = i
+
+    # Verify every union that differs in size or reaches a converting struct is covered by TAGGED_UNIONS
+    converting_unions = {n for n, st in ok.items() if st.union and needs[n]}
+    for n, st in ok.items():
+        if st.union: continue
+        for (base, ptr, name, dims, const, bits) in st.members:
+            t = resolve(base)
+            if t in converting_unions:
+                if ptr or dims:
+                    raise RuntimeError(f"gen_vulkan32: converting union {t} used as ptr/array in {n}.{name}")
+                if (n, name) not in TAGGED_UNIONS:
+                    raise RuntimeError(f"gen_vulkan32: unregistered converting union {t} in {n}.{name}")
+
+    union_arms_code = []
+    unions_code = []
+    union_idx = {}
+    arm_pos = 0
+    for (parent, umem), (disc_name, arms) in TAGGED_UNIONS.items():
+        if parent not in ok or ok[parent].union or not needs[parent]:
+            raise RuntimeError(f"gen_vulkan32: invalid TAGGED_UNIONS parent {parent}")
+        pst = ok[parent]
+        pw, ph = pst.layout["win"], pst.layout["host"]
+        uinfo = dinfo = None
+        for i, (base, ptr, mname, dims, const, bits) in enumerate(pst.members):
+            if mname == umem: uinfo = (resolve(base), ptr, dims, pw[2][i], ph[2][i])
+            if mname == disc_name: dinfo = (resolve(base), ptr, dims, pw[2][i], ph[2][i])
+        if not uinfo or uinfo[1] or uinfo[2] or uinfo[0] not in ok or not ok[uinfo[0]].union:
+            raise RuntimeError(f"gen_vulkan32: {parent}.{umem} is not an inline union")
+        if not dinfo or dinfo[1] or dinfo[2] or not dinfo[3] or not dinfo[4] or dinfo[3][1] != 4 or dinfo[4][1] != 4:
+            raise RuntimeError(f"gen_vulkan32: {parent}.{disc_name} is not a 32-bit discriminator")
+        uname = uinfo[0]
+        ust = ok[uname]
+        uw, uh = ust.layout["win"], ust.layout["host"]
+        umembers = {mm[2]: (idx, mm) for idx, mm in enumerate(ust.members)}
+        seen_enums, mapped_arms = set(), set()
+        first_arm = arm_pos
+        for enum_name, arm_name in arms:
+            if enum_name not in enum_vals:
+                raise RuntimeError(f"gen_vulkan32: unknown discriminator enum {enum_name} for {parent}.{umem}")
+            if enum_name in seen_enums:
+                raise RuntimeError(f"gen_vulkan32: duplicate discriminator {enum_name} for {parent}.{umem}")
+            seen_enums.add(enum_name)
+            if arm_name not in umembers:
+                raise RuntimeError(f"gen_vulkan32: unknown union arm {uname}.{arm_name} for {parent}.{umem}")
+            mapped_arms.add(arm_name)
+            midx, (abase, aptr, aname, adims, aconst, abits) = umembers[arm_name]
+            awo, aho = uw[2][midx], uh[2][midx]
+            at = resolve(abase)
+            if aptr == 1 and at in ok and needs[at]:
+                if adims: raise RuntimeError(f"gen_vulkan32: unsupported array pointer arm {uname}.{arm_name}")
+                kind = "VK32_PTR" if aconst else "VK32_OUTPTR"
+                union_arms_code.append(f"    {{ (int32_t){enum_name}, {kind}, 4, {ok[at].sidx} }},   /* {parent}.{umem}.{arm_name} ({at}*) */")
+            elif not aptr and at in ok and needs[at]:
+                if adims: raise RuntimeError(f"gen_vulkan32: unsupported inline array arm {uname}.{arm_name}")
+                union_arms_code.append(f"    {{ (int32_t){enum_name}, VK32_INLINE, 1, {ok[at].sidx} }},   /* {parent}.{umem}.{arm_name} ({at}) */")
+            else:
+                if awo[1] != aho[1]:
+                    raise RuntimeError(f"gen_vulkan32: size mismatch on raw union arm {uname}.{arm_name}: win={awo[1]} host={aho[1]}")
+                union_arms_code.append(f"    {{ (int32_t){enum_name}, VK32_COPY, {awo[1]}, 0 }},   /* {parent}.{umem}.{arm_name} */")
+            arm_pos += 1
+        for midx, (abase, aptr, aname, adims, aconst, abits) in enumerate(ust.members):
+            at = resolve(abase)
+            awo, aho = uw[2][midx], uh[2][midx]
+            if ((at in ok and needs[at]) or awo[1] != aho[1]) and aname not in mapped_arms:
+                raise RuntimeError(f"gen_vulkan32: unmapped converting union arm {uname}.{aname} in {parent}.{umem}")
+        uidx = len(unions_code)
+        unions_code.append(f"    {{ {first_arm}, {arm_pos - first_arm} }},   /* {parent}.{umem} ({uname}) */")
+        union_idx[(parent, umem)] = (uidx, dinfo[3][0], dinfo[4][0])
+
     o = ["/* generated by gen/gen_vulkan32.py - do not edit */"]
     o.append("#define VKT_WINAPI __attribute__((stdcall))")
     o.append("static void *tt_vk_dev_dispatch(void *handle, int idx);")
+    o.append("static const vk32_union_arm vk32_union_arms[] = {")
+    o.extend(union_arms_code)
+    o.append("    { 0, 0, 0, 0 }")
+    o.append("};")
+    o.append("static const vk32_union vk32_unions[] = {")
+    o.extend(unions_code)
+    o.append("    { 0, 0 }")
+    o.append("};")
     # member programs
     o.append("static const vk32_member vk32_members[] = {")
     starts, pos = {}, 0
@@ -237,6 +392,9 @@ def main():
             for x in dims: cnt *= x
             if name == "pNext" and ptr == 1:
                 o.append(f"    {{ VK32_PNEXT, {wo[0]}, {ho[0]}, 4, -1, -1, 0 }},   /* {n}.{name} */"); pos += 1
+            elif (n, name) in union_idx:
+                uidx, dwo, dho = union_idx[(n, name)]
+                o.append(f"    {{ VK32_UNION, {wo[0]}, {ho[0]}, 0, {dwo}, {dho}, {uidx} }},   /* {n}.{name} ({t}) */"); pos += 1
             elif ptr == 1 and t in ok and needs[t]:
                 took = count_for(name)
                 cw, ch = (took[1], took[2]) if took else (-1, -1)
@@ -300,6 +458,8 @@ def main():
         pre, post, call = [], [], []
         for i, (p, an, alloc, t, ptr, const) in enumerate(args):
             if alloc: call.append("NULL"); continue
+            if t in converting_unions:
+                raise RuntimeError(f"gen_vulkan32: converting union {t} passed directly to command {name}")
             if ptr == 1 and t in ok and needs[t]:
                 cnt = "1"
                 if i > 0:
@@ -349,10 +509,9 @@ def main():
     o.append("};")
     o.append(f"#define TT_VK_NFUNCS {len(cmds)}")
     open(sys.argv[2], "w").write("\n".join(o) + "\n")
-    bad_unions = [n for n, st in ok.items() if st.union and st.layout["win"][0] != st.layout["host"][0]]
-    if bad_unions: print("gen_vulkan32: unions with different sizes (copied best effort): " + ", ".join(bad_unions))
     print(f"gen_vulkan32: {len(cmds)} commands ({nconv} converting), {len(conv)} converted structs "
-          f"({sum(1 for n in conv if differs[n])} with different layouts), {len(structs) - len(ok)} structs not laid out")
+          f"({sum(1 for n in conv if differs[n])} with different layouts), {len(unions_code)} tagged unions ({arm_pos} arms), "
+          f"{len(structs) - len(ok)} structs not laid out")
 
 if __name__ == "__main__":
     main()
