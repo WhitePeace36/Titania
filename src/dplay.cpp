@@ -32,6 +32,9 @@
 #include <string>
 #include <vector>
 
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern HRESULT tt_p123_create_dp8_threadpool(const GUID &iid, void **out);
+
 namespace tt_dplay {
 
 /* ================================================================== GUIDs */
@@ -67,6 +70,8 @@ static const GUID CLSID_DirectPlay8Server_             = { 0xda825e1b, 0x6830, 0
 static const GUID CLSID_DirectPlay8Address_            = { 0x934a9523, 0xa3ca, 0x4bc5, { 0xad,0xa0,0xd6,0xd9,0x5d,0x97,0x94,0x21 } };
 static const GUID CLSID_DirectPlay8LobbiedApplication_ = { 0x667955ad, 0x6b3b, 0x43ca, { 0xb9,0x49,0xbc,0x69,0xb5,0xba,0xff,0x7f } };
 static const GUID CLSID_DirectPlay8LobbyClient_        = { 0x3b2b6775, 0x70b6, 0x45af, { 0x8d,0xea,0xa2,0x09,0xc6,0x95,0x59,0xf3 } };
+static const GUID CLSID_DirectPlay8ThreadPool_         = { 0xfc47060e, 0x6153, 0x4b34, { 0xb9,0x75,0x8e,0x41,0x21,0xeb,0x7f,0x3c } };
+static const GUID IID_IDirectPlay8ThreadPool_          = { 0x0d22ee73, 0x4a46, 0x4a0d, { 0x89,0xb2,0x04,0x5b,0x4d,0x66,0x64,0x25 } };
 static const GUID IID_IDirectPlay8Peer_                = { 0x5102dacf, 0x241b, 0x11d3, { 0xae,0xa7,0x00,0x60,0x97,0xb0,0x14,0x11 } };
 static const GUID IID_IDirectPlay8Client_              = { 0x5102dacd, 0x241b, 0x11d3, { 0xae,0xa7,0x00,0x60,0x97,0xb0,0x14,0x11 } };
 static const GUID IID_IDirectPlay8Server_              = { 0x5102dace, 0x241b, 0x11d3, { 0xae,0xa7,0x00,0x60,0x97,0xb0,0x14,0x11 } };
@@ -2083,7 +2088,8 @@ static bool dp_clsid_in_dll(DPDllKind dll, const GUID &clsid)
     case DPDllKind::DPNet:
         return guid_eq(clsid, CLSID_DirectPlay8Peer_) || guid_eq(clsid, CLSID_DirectPlay8Client_) ||
                guid_eq(clsid, CLSID_DirectPlay8Server_) || guid_eq(clsid, CLSID_DirectPlay8Address_) ||
-               guid_eq(clsid, CLSID_DirectPlay8LobbiedApplication_) || guid_eq(clsid, CLSID_DirectPlay8LobbyClient_);
+               guid_eq(clsid, CLSID_DirectPlay8LobbiedApplication_) || guid_eq(clsid, CLSID_DirectPlay8LobbyClient_) ||
+               guid_eq(clsid, CLSID_DirectPlay8ThreadPool_);
     case DPDllKind::DPNhPast:
         return guid_eq(clsid, CLSID_DirectPlayNATHelpPAST_);
     case DPDllKind::DPNhUpnp:
@@ -2102,6 +2108,9 @@ static HRESULT dp_get_class_object(DPDllKind dll, const GUID *rclsid, const GUID
     if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
     if (!dp_clsid_in_dll(dll, *rclsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+    if (dll == DPDllKind::DPNet && guid_eq(*rclsid, CLSID_DirectPlay8ThreadPool_)) {
+        return ::tt_com_builtin_class_object(*rclsid, *riid, ppv);
+    }
     auto *cf = new (std::nothrow) DPClassFactory();
     if (!cf) return E_OUTOFMEMORY;
     cf->vtbl = k_dpcf_vtbl;
@@ -2295,6 +2304,9 @@ static HRESULT WINAPI tt_DirectPlay8Create(const GUID *pcIID, void **ppvInterfac
     if (!pcIID || !tt_mem_readable(pcIID, sizeof(GUID))) return E_INVALIDARG;
     GUID iid = {};
     memcpy(&iid, pcIID, sizeof(GUID));
+    if (guid_eq(iid, IID_IDirectPlay8ThreadPool_)) {
+        return ::tt_p123_create_dp8_threadpool(iid, ppvInterface);
+    }
     if (!guid_eq(iid, IID_IDirectPlay8Peer_) && !guid_eq(iid, IID_IDirectPlay8Client_) &&
         !guid_eq(iid, IID_IDirectPlay8Server_) && !guid_eq(iid, IID_IDirectPlay8Address_) &&
         !guid_eq(iid, IID_IDirectPlay8AddressIP_) && !guid_eq(iid, IID_IDirectPlay8LobbiedApplication_) &&

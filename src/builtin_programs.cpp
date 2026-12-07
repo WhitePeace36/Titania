@@ -110,6 +110,7 @@ const char *const image_dlls[] = {
     "clusapi", "ndfapi", "query", "mprapi", "msports", "traffic",
     "uianimation", "directmanipulation", "msimtf", "browseui", "explorerframe", "thumbcache",
     "msctfp", "tiptsf",
+    "ddrawex", "msxml", "adsldp", "comsvcs", "packager",
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };

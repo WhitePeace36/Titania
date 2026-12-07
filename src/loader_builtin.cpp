@@ -145,6 +145,9 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "browseui", "browseui" }, { "explorerframe", "explorerframe" }, { "thumbcache", "thumbcache" },
     /* Topic 491: P2-1 TSF proxy and touch keyboard satellites (isolated) */
     { "msctfp", "msctfp" }, { "tiptsf", "tiptsf" },
+    /* Topic 489: P1/P2/P3 COM class satellites (all isolated) */
+    { "ddrawex", "ddrawex" }, { "msxml", "msxml" }, { "adsldp", "adsldp" },
+    { "comsvcs", "comsvcs" }, { "packager", "packager" },
 };
 
 /* listed DLLs never load from disk; ucrtbase/msvcr* and API sets are served by builtin_group() */
