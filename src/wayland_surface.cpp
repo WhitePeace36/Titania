@@ -961,7 +961,7 @@ static void ksi_inactive(void *d, struct zwp_keyboard_shortcuts_inhibitor_v1 *i)
     if (ww->ksi == i) {
         /* taken back while active and focused: the user's deactivation (not the initial state); a
          * leave in the same read makes it the focus change instead (ksi_focus_lost) */
-        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = wl.batch; }
+        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = __atomic_load_n(&wl.batch, __ATOMIC_RELAXED); }
         ww->ksi_active = false;
         changed = update_inhibit_locked(ww);
     }
@@ -1008,7 +1008,7 @@ int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww ? 0 : ww->ksi ? (ww
  * focus change (a compositor may send it before the leave), not the user's choice */
 void tt_wl::ksi_focus_lost(struct tt_wl_window *ww)
 {
-    if (ww && ww->ksi_revoked && ww->ksi_revoke_batch == wl.batch) ww->ksi_revoked = false;
+    if (ww && ww->ksi_revoked && ww->ksi_revoke_batch == __atomic_load_n(&wl.batch, __ATOMIC_RELAXED)) ww->ksi_revoked = false;
 }
 /* test hook: the compositor deactivates ww's inhibitor (what its escape shortcut does), then the state;
  * leave: and the keyboard leaves ww in the same read */
@@ -1018,7 +1018,7 @@ int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave)
     tt_wl_lock();
     bool changed = false;
     if (ww->ksi) {
-        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = wl.batch; }
+        if (ww->ksi_active && wl.keyboard_focus == ww && ww->fullscreen) { ww->ksi_revoked = true; ww->ksi_revoke_batch = __atomic_load_n(&wl.batch, __ATOMIC_RELAXED); }
         ww->ksi_active = false;
         changed |= update_inhibit_locked(ww);
     }
@@ -1396,6 +1396,7 @@ static void child_token_done(void *d, struct xdg_activation_token_v1 *t, const c
     else { c->tok = token && *token && strlen(token) < TT_WL_TOKEN_MAX ? strdup(token) : NULL; c->done = true; pthread_cond_broadcast(&child_cond); }
     pthread_mutex_unlock(&child_lock);
     xdg_activation_token_v1_destroy(t);
+    wl_mark_flush();
 }
 static const struct xdg_activation_token_v1_listener child_token_listener = { child_token_done };
 static int child_tokens, child_requests;   /* test hooks: tokens made for children, asked for them */
@@ -1474,7 +1475,7 @@ int tt_wl_test_attention(struct tt_wl_window *ww, int what)
 
 /* ------------------------------------------------------------------ xdg shell */
 
-static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { xdg_wm_base_pong(b, serial); }
+static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial) { (void)d; xdg_wm_base_pong(b, serial); wl_mark_flush(); }
 const struct xdg_wm_base_listener tt_wl::wm_base_listener = { wm_ping };
 
 /* A resize the compositor runs ends with the first configure without the resizing state: the pointer
@@ -1591,6 +1592,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     }
     bool inhibit_changed = update_inhibit_locked(ww);
     tt_wl_unlock();
+    wl_mark_flush();
     if (inhibit_changed) flush();
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
 }

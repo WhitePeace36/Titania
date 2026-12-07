@@ -414,13 +414,13 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
     pthread_mutex_lock(&q->lock);
     unsigned used = (unsigned)((q->tail - q->head + QMAX) % QMAX);
     if (used + n >= QMAX) { pthread_mutex_unlock(&q->lock); return false; }   /* no room: the caller runs the rest now */
-    int i = (q->head - (int)n + QMAX) % QMAX;
-    q->head = i;
+    int start = (q->head - (int)n + QMAX) % QMAX;
+    int i = start;
     DWORD t = msg_time();
     auto put = [&](UINT m, WPARAM wp, LPARAM lp, uint16_t qs, uint64_t xc) {
         q->ring[i] = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos_get() };
         q->hw[i] = false; q->qs[i] = qs; q->xc[i] = xc; q->pointer_frame_id[i] = 0; q->extra[i] = 0; q->input_src[i] = 0;
-        __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
+        if (qs & QS_INTERNAL_) __atomic_add_fetch(&q->internal_pending, 1, __ATOMIC_RELEASE);
         i = (i + 1) % QMAX;
     };
     uint64_t none = key_chars_pack(nullptr, 0, false, false);   /* TranslateMessage adds nothing */
@@ -434,6 +434,10 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
         put(WM_KEYUP, 0x2E, (LPARAM)0xC0000001, QS_POSTED_, 0);
     }
     put(TT_WM_CALL, (WPARAM)fn, (LPARAM)arg, QS_INTERNAL_ | QS_KEY_, 0);
+    __atomic_store_n(&q->head, start, __ATOMIC_RELEASE);
+    uint32_t ch_bits = qs_report(QS_INTERNAL_ | QS_KEY_);
+    if (nback || ndel) ch_bits |= QS_POSTED_;
+    __atomic_or_fetch(&q->changed, ch_bits, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
     tt_thread_wake_msg(w->thread);
     return true;
@@ -529,6 +533,7 @@ void tt_user_on_focus(tt_window *w, bool focused)
             lock_from_warp = false;
             pointer_locked = false;
             locked_moved = false;
+            pointer_mode_cache_invalidate_locked();
             pthread_mutex_unlock(&input_state_lock);
             tt_wl_pointer_unlock_nowarp();
             tt_wnf_foreground(false);
@@ -613,6 +618,45 @@ static bool raw_foreground(void)
     return tt_window_get(active_hwnd) != NULL;
 }
 
+/* Deferred raw-input wakes & note_input() during a Wayland dispatch batch (event_thread):
+ * every individual RAWINPUT is still appended to the target queue in exact 1:1 order, while
+ * futex wakeups and note_input() coalesce to once at the end of the dispatch batch so the
+ * raw-input thread does not wake mid-batch and ping-pong q->lock + raw_lock. */
+static __thread tt_thread *raw_batch_wakes[8];
+static __thread int raw_batch_nwakes;
+static void wake_raw_target(tt_thread *t)
+{
+    if (!t) return;
+    if (input_batch_depth > 0) {
+        for (int i = 0; i < raw_batch_nwakes; i++)
+            if (raw_batch_wakes[i] == t) return;
+        if (raw_batch_nwakes < 8) {
+            tt_thread_ref(t);
+            raw_batch_wakes[raw_batch_nwakes++] = t;
+            return;
+        }
+    }
+    tt_thread_wake_msg(t);
+}
+void tt_user_input_batch_begin(void) { input_batch_depth++; }
+void tt_user_input_batch_end(void)
+{
+    if (input_batch_depth <= 0) { input_batch_depth = 0; return; }
+    if (--input_batch_depth > 0) return;
+    if (input_batch_noted) {
+        input_batch_noted = false;
+        note_input();
+    }
+    int n = raw_batch_nwakes;
+    raw_batch_nwakes = 0;
+    for (int i = 0; i < n; i++) {
+        tt_thread *t = raw_batch_wakes[i];
+        raw_batch_wakes[i] = NULL;
+        tt_thread_wake_msg(t);
+        tt_thread_unref(t);
+    }
+}
+
 /* queue a WM_INPUT with its data: the ring entry is made only when the queue has room (bug: it was made
  * first, so every event the full queue dropped overwrote the data of a queued one, and after a long UI
  * stall every queued WM_INPUT had lost its data, button and key events included). On a full queue a
@@ -667,7 +711,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
-    tt_thread_wake_msg(t);
+    wake_raw_target(t);
     return true;
 }
 
@@ -1044,9 +1088,11 @@ void tt_user_on_pointer_relative(double dx, double dy, double udx, double udy, b
             vcur_x += dx; vcur_y += dy;
             clamp_clip();
             LONG nx = (LONG)vcur_x, ny = (LONG)vcur_y;
-            cursor_pos_store(nx, ny);
-            if (nx != old.x || ny != old.y) locked_moved = true;
-            pw = pointer_window;
+            if (nx != old.x || ny != old.y) {
+                cursor_pos_store(nx, ny);
+                locked_moved = true;
+                pw = pointer_window;
+            }
         }
         pthread_mutex_unlock(&input_state_lock);
     }

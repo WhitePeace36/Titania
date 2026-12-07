@@ -84,7 +84,7 @@ const struct zwp_linux_dmabuf_feedback_v1_listener tt_wl::dfb_listener = { dfb_d
 void tt_wl::dmabuf_fb_end(struct dmabuf_fb *f)
 {
     if (!f) return;
-    if (f->obj) zwp_linux_dmabuf_feedback_v1_destroy(f->obj);
+    if (f->obj) { zwp_linux_dmabuf_feedback_v1_destroy(f->obj); wl_mark_flush(); }
     f->obj = NULL;
     if (f->table) munmap(f->table, f->table_size);
     f->table = NULL; f->table_size = 0;

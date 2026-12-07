@@ -54,6 +54,7 @@ static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     sync_gl_children(ww, false);
     wl_surface_commit(ww->surface);
     tt_wl_unlock();
+    wl_mark_flush();
 }
 static const struct xdg_surface_listener popup_surface_listener = { popup_xdg_configure };
 
@@ -175,6 +176,7 @@ static void old_surface_done(void *d, struct wl_callback *cb, uint32_t t)
     if (o->fs) wp_fractional_scale_v1_destroy(o->fs);
     wl_surface_destroy(o->s);
     tt_wl_unlock();
+    wl_mark_flush();
     delete o;
 }
 static const struct wl_callback_listener old_surface_listener = { old_surface_done };

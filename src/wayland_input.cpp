@@ -60,6 +60,7 @@ static void cursor_buf_release(void *d, struct wl_buffer *b)
     if (cb->busy) cb->busy--;
     if (cb->retire && cb->busy == 0) {
         wl_buffer_destroy(cb->buf);
+        wl_mark_flush();
         delete cb;
     }
     tt_wl_unlock();
@@ -167,16 +168,19 @@ static void apply_cursor(void)
         if (sver >= 3) wl_surface_set_buffer_scale(ccur.surface, bscale);
         if (ccur.viewport) wp_viewport_set_destination(ccur.viewport, dw, dh);
         wl_surface_commit(ccur.surface);
+        wl_mark_flush();
     } else if (wl.cursor_idc == 0) {
         wl_pointer_set_cursor(wl.pointer, wl.pointer_serial, NULL, 0, 0);
         clear_cursor_shape();
         set_active_cursor_buf(NULL);
+        wl_mark_flush();
     } else {
         if (wl.cursor_mgr) {
             if (!wl.cursor_dev) wl.cursor_dev = wp_cursor_shape_manager_v1_get_pointer(wl.cursor_mgr, wl.pointer);
             if (wl.cursor_dev) {
                 wp_cursor_shape_device_v1_set_shape(wl.cursor_dev, wl.pointer_serial, idc_to_shape(wl.cursor_idc));
                 set_active_cursor_buf(NULL);
+                wl_mark_flush();
             }
         }
         /* without cursor-shape-v1 the compositor keeps its last cursor for system cursors */
@@ -484,7 +488,8 @@ void tt_wl::drop_lock(bool unlock)
         wl_surface_commit(pw.lock_ww->vk_surface);
     pw.hint_vk_pending = false;
     zwp_locked_pointer_v1_destroy(wl.locked);
-    wl.locked = NULL; wl.locked_surface = NULL;
+    __atomic_store_n(&wl.locked, (struct zwp_locked_pointer_v1 *)NULL, __ATOMIC_RELEASE);
+    wl.locked_surface = NULL;
     /* the hint may never have been committed (no frame since): the warp puts the pointer there */
     if (unlock && pw.hint_ww && pw.hint_ww == pw.lock_ww) warp_send(pw.hint_ww, pw.hint_x, pw.hint_y);
     pw.lock_ww = pw.hint_ww = NULL;
@@ -492,6 +497,7 @@ void tt_wl::drop_lock(bool unlock)
     /* SetCursor may have arrived while the pointer lock was held (SDL3 exits relative mouse mode by
      * calling SetCursor before ClipCursor(NULL)); re-apply after destroying the lock so the compositor restores it */
     if (unlock) apply_cursor();
+    wl_mark_flush();
 }
 /* under the lock: ClipCursor's rectangle on the confining window's surface (surface units, clamped to it); false: the
  * whole surface (no region) or nothing of it (*empty) */
@@ -547,6 +553,7 @@ void tt_wl::update_constraint(struct tt_wl_window *no_commit)
     if (wl.confined && (wl.confined_surface != cs || (rgn_changed && c_vk))) {
         zwp_confined_pointer_v1_destroy(wl.confined);
         wl.confined = NULL; wl.confined_surface = NULL;
+        wl_mark_flush();
     } else if (rgn_changed) {
         /* same toplevel surface, other rectangle: the confinement stays engaged; double-buffered on our surface */
         struct wl_region *r = NULL;
@@ -555,12 +562,15 @@ void tt_wl::update_constraint(struct tt_wl_window *no_commit)
         if (r) wl_region_destroy(r);
         if (cw->configured && cw->shown && cw != no_commit) wl_surface_commit(cs);
         wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
+        wl_mark_flush();
     }
     if (ls && !wl.locked) {
         pw.lock_ww = lw; pw.lock_vk = l_vk; pw.hint_ww = NULL; pw.hint_sent = false; pw.hint_vk_pending = false;
         wl.locked_surface = ls;
-        wl.locked = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
-        zwp_locked_pointer_v1_add_listener(wl.locked, &locked_listener, NULL);
+        struct zwp_locked_pointer_v1 *lp = zwp_pointer_constraints_v1_lock_pointer(wl.constraints, ls, wl.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
+        __atomic_store_n(&wl.locked, lp, __ATOMIC_RELEASE);
+        zwp_locked_pointer_v1_add_listener(lp, &locked_listener, NULL);
+        wl_mark_flush();
     }
     if (cs && !wl.confined) {
         struct wl_region *r = NULL;
@@ -568,6 +578,7 @@ void tt_wl::update_constraint(struct tt_wl_window *no_commit)
         wl.confined_surface = cs; wl.confined_has_rgn = has_rgn; memcpy(wl.confined_rgn, rgn, sizeof rgn);
         wl.confined = zwp_pointer_constraints_v1_confine_pointer(wl.constraints, cs, wl.pointer, r, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
         if (r) wl_region_destroy(r);
+        wl_mark_flush();
     }
     tt_wl_unlock();
 }
@@ -775,6 +786,7 @@ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y)
 {
     (void)d; (void)t;
+    if (__atomic_load_n(&wl.locked, __ATOMIC_ACQUIRE)) return;
     tt_wl_lock();
     struct tt_wl_window *ww = wl.pointer_focus;
     tt_window *win = ww ? ww->win : NULL;

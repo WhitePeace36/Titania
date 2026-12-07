@@ -180,7 +180,8 @@ WINAPI void tt_user32::tt_PostQuitMessage(int code)
 {
     struct tt_msgq *q = my_queue();
     pthread_mutex_lock(&q->lock);
-    q->quit = true; q->quit_code = code;
+    q->quit_code = code;
+    __atomic_store_n(&q->quit, true, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&q->lock);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_POSTED_, __ATOMIC_RELEASE);
     tt_thread_wake_msg(q->owner);
@@ -270,14 +271,15 @@ bool tt_user32::hwnd_matches(HWND filter, HWND h)
 static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax) || (m >= fmin && m <= fmax); }
 static void remove_entry(struct tt_msgq *q, int i)
 {
-    /* remove entry i, keeping order and tracking coalesce_mm_idx */
+    /* remove entry i, keeping order and tracking coalesce_mm_idx and internal_pending */
+    if (q->qs[i] & QS_INTERNAL_) __atomic_sub_fetch(&q->internal_pending, 1, __ATOMIC_RELEASE);
     if (q->coalesce_mm_idx >= 0) {
         if (q->coalesce_mm_idx == i) q->coalesce_mm_idx = -1;
         else if (((q->coalesce_mm_idx - q->head + QMAX) % QMAX) < ((i - q->head + QMAX) % QMAX))
             q->coalesce_mm_idx = (q->coalesce_mm_idx + 1) % QMAX;
     }
     for (int j = i; j != q->head; ) { int p = (j + QMAX - 1) % QMAX; q->ring[j] = q->ring[p]; q->hw[j] = q->hw[p]; q->qs[j] = q->qs[p]; q->xc[j] = q->xc[p]; q->pointer_frame_id[j] = q->pointer_frame_id[p]; q->extra[j] = q->extra[p]; q->input_src[j] = q->input_src[p]; j = p; }
-    q->head = (q->head + 1) % QMAX;
+    __atomic_store_n(&q->head, (q->head + 1) % QMAX, __ATOMIC_RELEASE);
 }
 /* an internal entry left the queue (under q->lock): the class it was reported as is no longer "new"
  * unless another entry of that class is still there (bug: the bit outlived the entry, and a wait whose
@@ -355,7 +357,7 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
         }
         if (pass == 0 && q->quit && (mask & QS_POSTMESSAGE_) && range_matches(fmin, fmax, WM_QUIT)) {
             *out = (MSG){ NULL, WM_QUIT, (WPARAM)q->quit_code, 0, msg_time(), cursor_pos_get() };
-            if (remove) q->quit = false;
+            if (remove) __atomic_store_n(&q->quit, false, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&q->lock);
             return true;
         }
@@ -421,6 +423,7 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool 
 static int64_t next_timer_ms(void)
 {
     struct tt_msgq *q = my_queue();
+    if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
     int64_t best = -1; uint64_t now = now_ms();
     pthread_mutex_lock(&q->lock);
     for (tt_timer *t = q->timers; t; t = t->next) { int64_t d = t->due > now ? (int64_t)(t->due - now) : 0; if (best < 0 || d < best) best = d; }
@@ -459,6 +462,7 @@ static uint32_t queue_wake_bits(struct tt_msgq *q)
 /* ms until the next timer comes due that was not seen due yet (-1: none) */
 static int64_t next_unseen_timer_ms(struct tt_msgq *q)
 {
+    if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
     int64_t best = -1; uint64_t now = now_ms();
     pthread_mutex_lock(&q->lock);
     for (tt_timer *t = q->timers; t; t = t->next) {
@@ -543,7 +547,18 @@ static WINAPI int tt_TitaniaWlTestPace(HWND h, int op, LONGLONG *out, int max, v
 }
 static WINAPI BOOL tt_TitaniaWlTestPointer(HWND h, int x, int y, UINT button, BOOL down, UINT serial)
 {
-    tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
+    if (!test_hooks_on()) return FALSE;
+    tt_window *w = tt_window_get(h);
+    if (button == 9) {
+        /* inject relative pointer motion (headless-safe): serial > 1 runs a batched dispatch burst */
+        if (w) tt_user_on_pointer_enter(w, true);
+        UINT n = serial ? serial : 1;
+        if (n > 1) tt_user_input_batch_begin();
+        for (UINT i = 0; i < n; i++)
+            tt_user_on_pointer_relative((double)x, (double)y, (double)x, (double)y, down != FALSE);
+        if (n > 1) tt_user_input_batch_end();
+        return TRUE;
+    }
     if (!w || !w->wl) return FALSE;
     if (button == 1) { tt_wl_test_reenter(w->wl); return TRUE; }   /* the compositor's move or resize ends */
     if (button == 2 || button == 3) { tt_wl_test_resizing(w->wl, button == 2); return TRUE; }   /* a configure with / without the resizing state */
@@ -729,6 +744,21 @@ static __thread bool mw_available;
 static bool msgwait_ready_ex(bool internal)
 {
     struct tt_msgq *q = my_queue();
+    /* Lock-free fast path when no timers exist (queue_wake_bits has no timer side effects):
+     * avoids q->lock + ring scan on every MsgWaitForMultipleObjectsEx probe/wakeup. */
+    if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) {
+        uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
+        if (ch & mw_mask) return true;
+        bool has_internal = internal && __atomic_load_n(&q->internal_pending, __ATOMIC_ACQUIRE) > 0;
+        if (!has_internal) {
+            if (!mw_available) return false;
+            if (__atomic_load_n(&q->head, __ATOMIC_ACQUIRE) == __atomic_load_n(&q->tail, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
+                !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE) &&
+                (!(mw_mask & QS_PAINT_) || !__atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE)))
+                return false;
+        }
+    }
     uint32_t wake = queue_wake_bits(q);
     if (internal && (wake & QS_INTERNAL_)) return true;
     uint32_t ch = __atomic_load_n(&q->changed, __ATOMIC_ACQUIRE);
@@ -779,7 +809,8 @@ static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DW
         } else
             r = tt_wait_ex(n, hs, all, wait, alertable, msgwait_ready);
         if (r == WAIT_OBJECT_0 + n) {
-            if (queue_wake_bits(q) & QS_INTERNAL_) drain_internal(q);
+            if (__atomic_load_n(&q->internal_pending, __ATOMIC_ACQUIRE) > 0 && (queue_wake_bits(q) & QS_INTERNAL_))
+                drain_internal(q);
             if (!msgwait_ready_ex(false)) continue;   /* only Titania's own */
         }
         if (r == WAIT_TIMEOUT && timer_cut) continue;

@@ -41,6 +41,7 @@ static void drain_deferred(void)
     __atomic_store_n(&deferred_count, 0, __ATOMIC_RELEASE);
     tt_wl_unlock();
     for (auto &d : todo) d.first(d.second);
+    if (!todo.empty()) wl_mark_flush();
 }
 
 /* ------------------------------------------------------------------ outputs */
@@ -190,12 +191,14 @@ void tt_wl::pres_defer_remove(struct tt_wl_window *ww)
     pres_deferred.erase(std::remove(pres_deferred.begin(), pres_deferred.end(), ww), pres_deferred.end());
     pres_update_due_locked();
 }
-static void pres_rearm_due(void)
+static void pres_rearm_due(int64_t *now_out)
 {
     int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
     if (!due) return;
     int64_t now = mono_ns();
+    if (now_out) *now_out = now;
     if (now < due) return;
+    bool rearmed = false;
     tt_wl_lock();
     size_t w = 0;
     for (size_t i = 0; i < pres_deferred.size(); i++) {
@@ -207,6 +210,7 @@ static void pres_rearm_due(void)
         if (now >= ww->pres_next_ns) {
             ww->pres_next_ns = 0;
             pres_request(ww, true);
+            rearmed = true;
             continue;
         }
         pres_deferred[w++] = ww;
@@ -214,12 +218,14 @@ static void pres_rearm_due(void)
     pres_deferred.resize(w);
     pres_update_due_locked();
     tt_wl_unlock();
+    if (rearmed) wl_mark_flush();
 }
-static int pres_poll_timeout_ms(void)
+static int pres_poll_timeout_ms(int64_t cached_now)
 {
     int64_t due = __atomic_load_n(&pres_next_due_ns, __ATOMIC_ACQUIRE);
     if (!due) return -1;
-    int64_t rem = due - mono_ns();
+    int64_t now = cached_now ? cached_now : mono_ns();
+    int64_t rem = due - now;
     if (rem <= 0) return 0;
     return (int)std::min<int64_t>(60000, (rem + 999999) / 1000000);
 }
@@ -683,6 +689,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, xdg_toplevel_icon_manager_v1_interface.name)) { ti_icon.mgr = BIND(xdg_toplevel_icon_manager_v1_interface, 1); xdg_toplevel_icon_manager_v1_add_listener(ti_icon.mgr, &icon_manager_listener, NULL); }
     else if (!strcmp(iface, kde_output_order_v1_interface.name)) { wl.kde_order = BIND(kde_output_order_v1_interface, 1); kde_output_order_v1_add_listener(wl.kde_order, &order_listener, NULL); }
     tt_wl_unlock();
+    wl_mark_flush();
 }
 static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
 {
@@ -718,13 +725,18 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         break;
     }
     tt_wl_unlock();
-    if (removed) tt_user_on_monitors_changed();
+    if (removed) { wl_mark_flush(); tt_user_on_monitors_changed(); }
 }
 
 
 static const struct wl_registry_listener registry_listener = { reg_global, reg_remove };
 
 /* ------------------------------------------------------------------ event thread */
+
+struct wl_input_batch_scope {
+    wl_input_batch_scope() { tt_user_input_batch_begin(); }
+    ~wl_input_batch_scope() { tt_user_input_batch_end(); }
+};
 
 static void *event_thread(void *p)
 {
@@ -736,15 +748,18 @@ static void *event_thread(void *p)
     if (const char *h = getenv("TITANIA_TEST_HOOKS"); h && h[0] == '1')
         if (const char *v = getenv("TITANIA_TEST_WL_SLOW_POLL_MS")) slow_poll_ms = (unsigned)atoi(v);
     for (;;) {
-        pres_rearm_due();
-        tt_wl_lock(); wl.batch++; tt_wl_unlock();   /* a new read: events dispatched below came together */
+        int64_t poll_now = 0;
+        pres_rearm_due(&poll_now);
+        __atomic_add_fetch(&wl.batch, 1, __ATOMIC_RELAXED);   /* a new read: events dispatched below came together */
         /* a protocol error (or a lost connection) makes prepare_read and dispatch fail for good:
          * this loop spun on them, and the process went on with windows that never got a configure */
         bool dead = false;
         for (;;) {
             while (wl_display_prepare_read(wl.display) != 0) {
-                if (wl_display_dispatch_pending(wl.display) < 0) { dead = true; break; }
+                wl_input_batch_scope batch;
+                int dp = wl_display_dispatch_pending(wl.display);
                 flush_pointer_rel();
+                if (dp < 0) { dead = true; break; }
             }
             if (dead) break;
             /* Check pw.queue while reader_count >= 1 (so no other thread can read the fd) without
@@ -764,18 +779,26 @@ static void *event_thread(void *p)
             break;
         }
         if (dead) break;
-        wl_display_flush(wl.display);
+        if (__atomic_load_n(&wl.flush_needed, __ATOMIC_ACQUIRE) &&
+            __atomic_exchange_n(&wl.flush_needed, false, __ATOMIC_ACQ_REL)) {
+            if (wl_display_flush(wl.display) < 0 && errno == EAGAIN)
+                __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
+        }
         if (slow_poll_ms) usleep(slow_poll_ms * 1000);
         struct pollfd fds[2] = { { fd, POLLIN, 0 }, { wl.repeat_fd, POLLIN, 0 } };
-        if (poll(fds, wl.repeat_fd >= 0 ? 2 : 1, pres_poll_timeout_ms()) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
+        if (poll(fds, wl.repeat_fd >= 0 ? 2 : 1, pres_poll_timeout_ms(poll_now)) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
         if (fds[0].revents & POLLIN) { if (wl_display_read_events(wl.display) < 0) break; }
         else wl_display_cancel_read(wl.display);
         /* the compositor's last events (a protocol error is sent just before the hangup) are
          * dispatched before leaving: the error is only set when its event is dispatched (bug: a
          * hangup in the same poll as the error event left "Wayland connection lost" without the
          * cause, wl_display_get_error() 0) */
-        int pending = wl_display_dispatch_pending(wl.display);
-        flush_pointer_rel();
+        int pending;
+        {
+            wl_input_batch_scope batch;
+            pending = wl_display_dispatch_pending(wl.display);
+            flush_pointer_rel();
+        }
         drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;
         warp_dispatch();

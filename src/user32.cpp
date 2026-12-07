@@ -67,7 +67,13 @@ volatile uint64_t *tt_user32::last_input_word(void)
     if (!__atomic_compare_exchange_n(&input_word, &expected, w, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && p) munmap(p, 4096);
     return __atomic_load_n(&input_word, __ATOMIC_ACQUIRE);
 }
-void tt_user32::note_input(void) { raise_word(last_input_word()); }
+__thread int tt_user32::input_batch_depth;
+__thread bool tt_user32::input_batch_noted;
+void tt_user32::note_input(void)
+{
+    if (input_batch_depth > 0) { input_batch_noted = true; return; }
+    raise_word(last_input_word());
+}
 void tt_user_note_input(void) { note_input(); }   /* wayland.cpp: the seat's idle notifier resumed */
 alignas(8) POINT tt_user32::cursor_pos;        /* virtual cursor in screen coordinates (8-byte packed atomic) */
 double tt_user32::vcur_x, tt_user32::vcur_y;
@@ -199,6 +205,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     q->ring[slot] = (MSG){ h, m, w, l, msg_time(), cursor_pos_get() };
     q->hw[slot] = hw;
     q->qs[slot] = qs;
+    if (qs & QS_INTERNAL_) __atomic_add_fetch(&q->internal_pending, 1, __ATOMIC_RELEASE);
     q->xc[slot] = xc;
     q->pointer_frame_id[slot] = pointer_frame_id;
     q->extra[slot] = (in_send_input && !(qs & (QS_POSTED_ | QS_INTERNAL_))) ? (LPARAM)injected_extra : 0;

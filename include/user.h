@@ -278,6 +278,8 @@ void tt_user_on_kb_locks(uint32_t group, bool caps, bool num);   /* wl_keyboard.
 void tt_user_on_pointer_motion(tt_window *w, double sx, double sy);
 /* absolute: the same motion already came as an absolute position (it does not move the locked virtual cursor) */
 void tt_user_on_pointer_relative(double dx, double dy, double dx_unaccel, double dy_unaccel, bool absolute);
+void tt_user_input_batch_begin(void);
+void tt_user_input_batch_end(void);
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down);
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120);
 void tt_user_on_pointer_enter(tt_window *w, bool entered);

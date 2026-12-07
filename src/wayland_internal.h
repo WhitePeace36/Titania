@@ -221,7 +221,8 @@ struct tt_wl_state {
     struct zwp_relative_pointer_v1 *relptr;
     struct zwp_pointer_constraints_v1 *constraints;
     struct zwp_locked_pointer_v1 *locked;
-    unsigned batch;                 /* event-thread reads so far (events of one read came together) */
+    unsigned batch;                 /* atomic: event-thread reads so far (events of one read came together) */
+    bool flush_needed = true;       /* atomic: outbound Wayland requests queued that event_thread should flush */
     struct zwp_confined_pointer_v1 *confined;
     struct wl_surface *locked_surface, *confined_surface;   /* what they were made for (replace_surface) */
     struct wp_cursor_shape_manager_v1 *cursor_mgr;
@@ -411,6 +412,17 @@ extern uint32_t clip_await_serial;
 using namespace tt_wl;
 
 /* hot helpers, inline in every file */
-static inline void flush(void) { if (wl.display) wl_display_flush(wl.display); }
+static inline void wl_mark_flush(void)
+{
+    if (!__atomic_load_n(&wl.flush_needed, __ATOMIC_RELAXED))
+        __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
+}
+static inline void flush(void)
+{
+    if (!wl.display) return;
+    __atomic_store_n(&wl.flush_needed, false, __ATOMIC_RELAXED);
+    if (wl_display_flush(wl.display) < 0 && errno == EAGAIN)
+        __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
+}
 static inline int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 static inline struct tt_wl_window *surface_window(struct wl_surface *s) { return s ? (struct tt_wl_window *)wl_surface_get_user_data(s) : NULL; }

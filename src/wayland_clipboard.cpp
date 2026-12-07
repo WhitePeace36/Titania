@@ -31,6 +31,7 @@ static void src_drop(struct wl_data_source *s)
 {
     for (size_t i = 0; i < clip_srcs.size(); i++) if (clip_srcs[i].s == s) { clip_srcs.erase(clip_srcs.begin() + (long)i); break; }
     wl_data_source_destroy(s);
+    wl_mark_flush();
 }
 static bool is_marker(const char *m) { size_t n = strlen(clip_marker); return n && !strncmp(m, clip_marker, n) && (!m[n] || m[n] == ';'); }
 static bool is_ours(const clip_offer *c) { if (c) for (const std::string &m : c->mimes) if (is_marker(m.c_str())) return true; return false; }
@@ -45,7 +46,7 @@ static void offer_free(clip_offer *c)
 {
     if (!c) return;
     for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == c) { clip_offers.erase(clip_offers.begin() + (long)i); break; }
-    if (c->offer) wl_data_offer_destroy(c->offer);
+    if (c->offer) { wl_data_offer_destroy(c->offer); wl_mark_flush(); }
     delete c;
 }
 static void offer_offer(void *d, struct wl_data_offer *o, const char *mime)

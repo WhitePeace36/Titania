@@ -189,6 +189,7 @@ struct tt_msgq {
     tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
     tt_thread *owner;
     int paint_hint;            /* set when a window of this thread may need WM_PAINT (see peek) */
+    int internal_pending;      /* count of QS_INTERNAL_ entries currently in the ring (atomic, kept under q->lock) */
     int users;                 /* other threads using it now (queue_ref): a retired queue is freed at 0 */
     int xwait_fd1;             /* eventfd + 1 (0: none yet; fd 0 is valid): wakes the thread while it waits for another process's reply */
     int xwaiting;              /* 1 while it does: queue_sent writes xwait_fd */
@@ -332,6 +333,8 @@ void msg_wtoa(MSG *m, bool remove);
 int MulDiv_(int a, int b, int c);
 void nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r);
 void note_input(void);
+extern __thread int input_batch_depth;
+extern __thread bool input_batch_noted;
 void OffsetRect_(RECT *r, int dx, int dy);
 void overlay_uncover(tt_window *ov);
 extern __thread uint32_t paint_seq;
@@ -339,6 +342,7 @@ extern bool pointer_locked;
 extern bool locked_moved;
 extern bool lock_from_warp;
 void update_pointer_mode(void);   /* the pointer lock and ClipCursor confinement the cursor, the clip and the active window ask for */
+void pointer_mode_cache_invalidate_locked(void);   /* caller holds input_state_lock */
 bool pointer_message(UINT m, WPARAM wp, LPARAM lp);
 extern tt_window *pointer_window;
 void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp, uint16_t input_src = 0);

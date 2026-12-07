@@ -6,6 +6,28 @@
 static bool dinput_exclusive_mouse;
 static tt_window *cursor_root(POINT pt);
 static bool cursor_blank;   /* the custom cursor shown has no visible pixel */
+struct pointer_mode_cache {
+    bool valid;
+    bool hidden;
+    bool clip_active;
+    bool lock_from_warp;
+    bool dinput_exclusive;
+    bool locked;
+    HWND active;
+    tt_window *confine_win;
+    struct tt_wl_window *confine_wl;
+    RECT confine_rect;
+};
+static pointer_mode_cache pm_cache;
+void tt_user32::pointer_mode_cache_invalidate_locked(void) { pm_cache.valid = false; }
+static inline RECT clip_rect_relative(tt_window *cw, const RECT &cr)
+{
+    LONG ox, oy; surface_origin(cw, &ox, &oy);
+    auto sat_sub = [](LONG a, LONG b) -> LONG {
+        return (LONG)std::clamp((int64_t)a - (int64_t)b, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
+    };
+    return { sat_sub(cr.left, ox), sat_sub(cr.top, oy), sat_sub(cr.right, ox), sat_sub(cr.bottom, oy) };
+}
 bool tt_user32::lock_from_warp;   /* pointer lock started by SetCursorPos while hidden (cleared on ClipCursor(NULL), cursor shown, or focus loss) */
 static bool cursor_hidden(void) { return show_cursor_count < 0 || current_cursor == NULL || cursor_blank; }
 static __attribute__((noinline)) void log_pointer_mode(const char *what, bool prev_lock, bool lock, bool confine, bool hidden, bool clip, bool pinned, bool warp, bool dinput, HWND act)
@@ -53,20 +75,22 @@ void tt_user32::update_pointer_mode(void)
     /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
      * compositor may engage (and warp the pointer into) before the lock replaces it */
     if (lock && !prev_lock) { pointer_locked = true; locked_moved = false; }
+    pm_cache.valid = false;
     pthread_mutex_unlock(&input_state_lock);
     if (lock && !prev_lock) tt_wl_pointer_lock(true);
     /* the clip confines the pointer to the active window's surface; while locked the Wayland side keeps only the lock.
      * Always told (bug: a ClipCursor(NULL) with the cursor hidden left the confinement in place) */
     tt_window *cw = ca ? tt_window_get(act) : NULL;
     bool confine = false;
+    tt_window *confine_win = NULL;
+    struct tt_wl_window *confine_wl = NULL;
+    RECT confine_rel = {};
     if (cw && cw->wl && __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
         confine = !lock;
-        LONG ox, oy; surface_origin(cw, &ox, &oy);
-        auto sat_sub = [](LONG a, LONG b) -> LONG {
-            return (LONG)std::clamp((int64_t)a - (int64_t)b, (int64_t)INT32_MIN, (int64_t)INT32_MAX);
-        };
-        RECT r = { sat_sub(cr.left, ox), sat_sub(cr.top, oy), sat_sub(cr.right, ox), sat_sub(cr.bottom, oy) };
-        tt_wl_pointer_confine(cw, &r);
+        confine_win = cw;
+        confine_wl = cw->wl;
+        confine_rel = clip_rect_relative(cw, cr);
+        tt_wl_pointer_confine(cw, &confine_rel);
     } else tt_wl_pointer_confine(NULL, NULL);
     if (__builtin_expect(tt_debug, 0)) {
         static bool last_confine;
@@ -110,6 +134,28 @@ void tt_user32::update_pointer_mode(void)
             pthread_mutex_unlock(&input_state_lock);
             tt_wl_pointer_unlock_nowarp();
         }
+    }
+    if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act) {
+        pthread_mutex_lock(&input_state_lock);
+        if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == act &&
+            cursor_hidden() == hidden &&
+            clip_active == ca &&
+            (!ca || memcmp(&clip_rect, &cr, sizeof cr) == 0) &&
+            lock_from_warp == warp_lock &&
+            dinput_exclusive_mouse == di &&
+            pointer_locked == lock) {
+            pm_cache.valid = true;
+            pm_cache.hidden = hidden;
+            pm_cache.clip_active = ca;
+            pm_cache.lock_from_warp = warp_lock;
+            pm_cache.dinput_exclusive = di;
+            pm_cache.locked = lock;
+            pm_cache.active = act;
+            pm_cache.confine_win = confine_win;
+            pm_cache.confine_wl = confine_wl;
+            pm_cache.confine_rect = confine_rel;
+        }
+        pthread_mutex_unlock(&input_state_lock);
     }
 }
 
@@ -395,8 +441,8 @@ static tt_window *cursor_root(POINT pt)
  * Windows), and the Wayland pointer follows (a warp, or the locked pointer's position hint) */
 static void cursor_moved(POINT old, POINT cur)
 {
-    track_motion();
     if (old.x == cur.x && old.y == cur.y) return;
+    track_motion();
     tt_window *t = cursor_root(cur);
     if (t && t->wl) { LONG ox, oy; surface_origin(t, &ox, &oy); tt_wl_warp_pointer(t->wl, (double)cur.x - ox, (double)cur.y - oy); }
     bool prev_sys = in_system_cursor_move;
@@ -428,6 +474,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
         lock_from_warp = true;
         pointer_locked = true;
         locked_moved = false;
+        pm_cache.valid = false;
         do_lock = true;
         ca = clip_active;
         di = dinput_exclusive_mouse;
@@ -444,34 +491,80 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
 {
     RECT c;
     bool changed = false;
+    POINT old = {}, cur = {};
+    bool clamped = false;
     if (r) {
         memcpy(&c, r, sizeof c);
         if (c.left > c.right || c.top > c.bottom) {
             if (__builtin_expect(tt_debug, 0)) log_clip_cursor(&c, false);
             return FALSE;   /* an inverted rectangle fails, as on Windows */
         }
+        bool hidden = cursor_hidden();
+        HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED);
+        tt_window *cw = tt_window_get(act);
+        tt_window *cwin = (cw && cw->wl) ? cw : NULL;
+        struct tt_wl_window *cwl = cwin ? cwin->wl : NULL;
+        RECT rel = cwin ? clip_rect_relative(cwin, c) : RECT{};
+        bool skip_mode = false;
         pthread_mutex_lock(&input_state_lock);
         changed = !clip_active || memcmp(&clip_rect, &c, sizeof c) != 0;
         clip_rect = c; clip_active = true;
+        if (!changed && pm_cache.valid &&
+            pm_cache.hidden == hidden &&
+            pm_cache.clip_active &&
+            pm_cache.lock_from_warp == lock_from_warp &&
+            pm_cache.dinput_exclusive == dinput_exclusive_mouse &&
+            pm_cache.locked == pointer_locked &&
+            pm_cache.active == act &&
+            pm_cache.confine_win == cwin &&
+            pm_cache.confine_wl == cwl &&
+            (!cwin || memcmp(&pm_cache.confine_rect, &rel, sizeof rel) == 0)) {
+            skip_mode = true;
+            old = cursor_pos_get();
+            clamp_clip();
+            cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
+            if (cur.x != old.x || cur.y != old.y) {
+                cursor_pos_store(cur.x, cur.y);
+                clamped = true;
+            }
+        }
         pthread_mutex_unlock(&input_state_lock);
+        if (skip_mode) {
+            if (clamped) cursor_moved(old, cur);
+            return TRUE;
+        }
     } else {
+        bool hidden = cursor_hidden();
+        HWND act = __atomic_load_n(&active_hwnd, __ATOMIC_RELAXED);
+        bool skip_mode = false;
         pthread_mutex_lock(&input_state_lock);
         changed = clip_active || lock_from_warp;
         clip_active = false;
         lock_from_warp = false;
+        if (!changed && pm_cache.valid &&
+            pm_cache.hidden == hidden &&
+            !pm_cache.clip_active &&
+            !pm_cache.lock_from_warp &&
+            pm_cache.dinput_exclusive == dinput_exclusive_mouse &&
+            pm_cache.locked == pointer_locked &&
+            pm_cache.active == act &&
+            pm_cache.confine_win == NULL) {
+            skip_mode = true;
+        }
         pthread_mutex_unlock(&input_state_lock);
+        if (skip_mode) return TRUE;
     }
     if (__builtin_expect(tt_debug, 0) && changed) log_clip_cursor(r ? &c : NULL, true);
     update_pointer_mode();
-    POINT old = {}, cur = {};
-    bool clamped = false;
     pthread_mutex_lock(&input_state_lock);
     if (clip_active) {   /* a cursor outside the new rectangle moves into it at once */
         old = cursor_pos_get();
         clamp_clip();
         cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
-        cursor_pos_store(cur.x, cur.y);
-        clamped = true;
+        if (cur.x != old.x || cur.y != old.y) {
+            cursor_pos_store(cur.x, cur.y);
+            clamped = true;
+        }
     }
     pthread_mutex_unlock(&input_state_lock);
     if (clamped) cursor_moved(old, cur);
