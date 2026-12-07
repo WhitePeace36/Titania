@@ -1041,7 +1041,8 @@ pthread_mutex_t tt_env_lock = PTHREAD_MUTEX_INITIALIZER;
 char **tt_env;      /* UTF-8 "NAME=value" */
 int tt_env_n;
 static bool peb_env_active;
-static void *peb_env_retired[8];
+static constexpr unsigned PEB_ENV_RETIRED_N = 16;
+static void *peb_env_retired[PEB_ENV_RETIRED_N];
 static unsigned peb_env_retired_idx;
 
 /* Build a double-NUL-terminated UTF-16 environment block directly from tt_env[] into VirtualAlloc memory
@@ -1075,33 +1076,42 @@ static WCHAR *env_block_w_locked(size_t *out_alloc_bytes)
 }
 
 /* Refresh PEB->ProcessParameters->Environment and EnvironmentSize (caller holds tt_env_lock).
- * Previous blocks are retired through a bounded ring so lockless readers see an intact snapshot. */
-static void peb_env_sync_locked(void)
+ * Previous blocks are retired through a bounded ring so lockless readers see an intact snapshot;
+ * returns any evicted retired block for the caller to VirtualFree AFTER releasing tt_env_lock. */
+static void *peb_env_sync_locked(void)
 {
-    if (!peb_env_active || !tt_peb) return;
+    if (!peb_env_active || !tt_peb) return NULL;
     RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-    if (!pp) return;
+    if (!pp) return NULL;
     size_t alloc_sz = 0;
     WCHAR *w = env_block_w_locked(&alloc_sz);
-    if (!w) return;
+    if (!w) return NULL;
     void *old = __atomic_load_n(&pp->Environment, __ATOMIC_RELAXED);
-    pp->EnvironmentSize = alloc_sz;
-    pp->EnvironmentVersion++;
-    __atomic_store_n(&pp->Environment, (void *)w, __ATOMIC_RELEASE);
-    if (old) {
-        void *evict = peb_env_retired[peb_env_retired_idx];
-        peb_env_retired[peb_env_retired_idx] = old;
-        peb_env_retired_idx = (peb_env_retired_idx + 1u) & 7u;
-        if (evict) tt_virtual_free(evict, 0, 0x8000 /* MEM_RELEASE */);
+    SIZE_T old_sz = __atomic_load_n(&pp->EnvironmentSize, __ATOMIC_RELAXED);
+    if (alloc_sz > old_sz) {
+        __atomic_store_n(&pp->Environment, (void *)w, __ATOMIC_RELEASE);
+        __atomic_store_n(&pp->EnvironmentSize, (SIZE_T)alloc_sz, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&pp->EnvironmentSize, (SIZE_T)alloc_sz, __ATOMIC_RELEASE);
+        __atomic_store_n(&pp->Environment, (void *)w, __ATOMIC_RELEASE);
     }
+    __atomic_fetch_add(&pp->EnvironmentVersion, (SIZE_T)1, __ATOMIC_RELEASE);
+    void *evict = NULL;
+    if (old) {
+        evict = peb_env_retired[peb_env_retired_idx];
+        peb_env_retired[peb_env_retired_idx] = old;
+        peb_env_retired_idx = (peb_env_retired_idx + 1u) & (PEB_ENV_RETIRED_N - 1u);
+    }
+    return evict;
 }
 
 void tt_process::peb_env_sync(void)
 {
     pthread_mutex_lock(&tt_env_lock);
     peb_env_active = true;
-    peb_env_sync_locked();
+    void *evict = peb_env_sync_locked();
     pthread_mutex_unlock(&tt_env_lock);
+    if (evict) tt_virtual_free(evict, 0, 0x8000 /* MEM_RELEASE */);
 }
 
 int tt_process::env_find(const char *name, size_t nl)
@@ -1114,10 +1124,11 @@ int tt_process::env_find(const char *name, size_t nl)
 void tt_env_set(const char *name, const char *value)
 {
     pthread_mutex_lock(&tt_env_lock);
-    env_set_locked(name, strlen(name), value);
+    void *evict = env_set_locked(name, strlen(name), value);
     pthread_mutex_unlock(&tt_env_lock);
+    if (evict) tt_virtual_free(evict, 0, 0x8000 /* MEM_RELEASE */);
 }
-void tt_process::env_set_locked(const char *name, size_t nl, const char *value)
+void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
 {
     int i = env_find(name, nl);
     if (!value) {
@@ -1128,7 +1139,7 @@ void tt_process::env_set_locked(const char *name, size_t nl, const char *value)
         if (i >= 0) { free(tt_env[i]); tt_env[i] = e; }
         else { tt_env = ((char**)realloc(tt_env, sizeof(char *) * (tt_env_n + 2))); tt_env[tt_env_n++] = e; tt_env[tt_env_n] = NULL; }
     }
-    peb_env_sync_locked();
+    return peb_env_sync_locked();
 }
 
 /* returns malloc'd copy or NULL */
@@ -1541,8 +1552,9 @@ static WINAPI BOOL tt_SetEnvironmentStringsW(LPWSTR env)
     int old_n = tt_env_n;
     tt_env = next;
     tt_env_n = next_n;
-    peb_env_sync_locked();
+    void *evict = peb_env_sync_locked();
     pthread_mutex_unlock(&tt_env_lock);
+    if (evict) tt_virtual_free(evict, 0, 0x8000 /* MEM_RELEASE */);
     for (int i = 0; i < old_n; i++) free(old[i]);
     free(old);
     return TRUE;
@@ -1569,10 +1581,18 @@ static WINAPI BOOL tt_FreeEnvironmentStringsA(LPSTR p)
 static WINAPI BOOL tt_FreeEnvironmentStringsW(LPWSTR p)
 {
     if (!p) return TRUE;
+    bool owned_by_peb = false;
+    pthread_mutex_lock(&tt_env_lock);
     if (tt_peb) {
         RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
-        if (pp && __atomic_load_n(&pp->Environment, __ATOMIC_ACQUIRE) == (void *)p) return TRUE;
+        if (pp && __atomic_load_n(&pp->Environment, __ATOMIC_ACQUIRE) == (void *)p)
+            owned_by_peb = true;
     }
+    for (unsigned i = 0; !owned_by_peb && i < PEB_ENV_RETIRED_N; i++) {
+        if (peb_env_retired[i] == (void *)p) owned_by_peb = true;
+    }
+    pthread_mutex_unlock(&tt_env_lock);
+    if (owned_by_peb) return TRUE;
     tt_virtual_free(p, 0, 0x8000 /* MEM_RELEASE */);
     return TRUE;
 }

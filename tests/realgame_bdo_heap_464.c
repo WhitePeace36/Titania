@@ -28,15 +28,22 @@
 #include <stdint.h>
 #include <string.h>
 #include <malloc.h>
+#include <direct.h>
 
 static int g_fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); g_fails++; } } while (0)
 
 typedef LONG NTSTATUS;
+typedef struct { USHORT Length; USHORT MaximumLength; WCHAR *Buffer; } UNICODE_STRING_;
 typedef void *(WINAPI *CoTaskMemAlloc_t)(SIZE_T);
 typedef void *(WINAPI *CoTaskMemRealloc_t)(void *, SIZE_T);
 typedef void  (WINAPI *CoTaskMemFree_t)(void *);
 typedef NTSTATUS (WINAPI *RtlQueryHeapInformation_t)(HANDLE, ULONG, PVOID, SIZE_T, PSIZE_T);
+typedef NTSTATUS (WINAPI *RtlCreateProcessParametersEx_t)(PVOID *, const UNICODE_STRING_ *, const UNICODE_STRING_ *, const UNICODE_STRING_ *, const UNICODE_STRING_ *, PVOID, const UNICODE_STRING_ *, const UNICODE_STRING_ *, const UNICODE_STRING_ *, const UNICODE_STRING_ *, ULONG);
+typedef NTSTATUS (WINAPI *RtlDestroyProcessParameters_t)(PVOID);
+typedef NTSTATUS (WINAPI *RtlCreateEnvironment_t)(BOOLEAN, WCHAR **);
+typedef NTSTATUS (WINAPI *RtlDestroyEnvironment_t)(WCHAR *);
+typedef NTSTATUS (WINAPI *RtlSetCurrentEnvironment_t)(WCHAR *, WCHAR **);
 
 static BYTE *get_peb(void)
 {
@@ -251,14 +258,56 @@ static DWORD WINAPI lock_probe_thread(void *arg)
     return p ? 1 : 0;
 }
 
+/* H4: HeapCompact must wait for HeapLock */
+static volatile LONG g_compact_done;
+static DWORD WINAPI compact_probe_thread(void *arg)
+{
+    (void)arg;
+    HeapCompact(GetProcessHeap(), 0);
+    InterlockedExchange(&g_compact_done, 1);
+    return 0;
+}
+
+/* M1: HeapFree blocked on HeapLock must not clear block magic before unlock */
+static volatile LONG g_free_done;
+static DWORD WINAPI free_probe_thread(void *arg)
+{
+    BOOL ok = HeapFree(GetProcessHeap(), 0, arg);
+    InterlockedExchange(&g_free_done, ok ? 1 : -1);
+    return 0;
+}
+
+/* M1: Concurrent double-free race on an LFH block */
+static HANDLE g_df_start;
+static void *volatile g_df_ptr;
+static volatile LONG g_df_ok;
+static volatile LONG g_df_err;
+static DWORD WINAPI double_free_worker(void *arg)
+{
+    (void)arg;
+    WaitForSingleObject(g_df_start, 10000);
+    SetLastError(0);
+    if (HeapFree(GetProcessHeap(), 0, g_df_ptr)) {
+        InterlockedIncrement(&g_df_ok);
+    } else if (GetLastError() == ERROR_INVALID_PARAMETER) {
+        InterlockedIncrement(&g_df_err);
+    }
+    return 0;
+}
+
 static void test_mt_and_heap_apis(void)
 {
     HANDLE ph = GetProcessHeap();
     g_mt_fails = 0;
     HANDLE ths[4];
+    /* H3: Concurrent HeapValidate(ph, 0, NULL) while 4 workers hammer LFH slabs */
     for (int i = 0; i < 4; i++) {
         ths[i] = CreateThread(NULL, 0, mt_heap_worker, (void *)(ULONG_PTR)(i + 1), 0, NULL);
         CHECK(ths[i] != NULL);
+    }
+    for (int v = 0; v < 24; v++) {
+        CHECK(HeapValidate(ph, 0, NULL));
+        Sleep(1);
     }
     CHECK(WaitForMultipleObjects(4, ths, TRUE, 60000) == WAIT_OBJECT_0);
     for (int i = 0; i < 4; i++) CloseHandle(ths[i]);
@@ -326,17 +375,106 @@ static void test_mt_and_heap_apis(void)
     if (pb) CHECK(HeapFree(priv, 0, pb));
     if (priv) CHECK(HeapDestroy(priv));
 
-    /* HeapLock / HeapUnlock on ProcessHeap blocks another thread's LFH HeapAlloc */
+    /* HeapLock / HeapUnlock on ProcessHeap blocks another thread's LFH HeapAlloc, HeapCompact (H4),
+     * and HeapFree (M1 — block magic must stay intact until unlock) */
     g_lock_done = 0;
+    g_compact_done = 0;
+    g_free_done = 0;
+    void *locked_blk = HeapAlloc(ph, 0, 416);
+    CHECK(locked_blk != NULL);
     CHECK(HeapLock(ph));
     void *self_blk = HeapAlloc(ph, 0, 416);
     CHECK(self_blk != NULL && HeapFree(ph, 0, self_blk));
     HANDLE lt = CreateThread(NULL, 0, lock_probe_thread, NULL, 0, NULL);
-    CHECK(lt != NULL);
-    CHECK(WaitForSingleObject(lt, 200) == WAIT_TIMEOUT && g_lock_done == 0);
+    HANDLE ct = CreateThread(NULL, 0, compact_probe_thread, NULL, 0, NULL);
+    HANDLE ft = CreateThread(NULL, 0, free_probe_thread, locked_blk, 0, NULL);
+    CHECK(lt != NULL && ct != NULL && ft != NULL);
+    CHECK(WaitForSingleObject(lt, 150) == WAIT_TIMEOUT && g_lock_done == 0);
+    CHECK(g_compact_done == 0);
+    CHECK(g_free_done == 0);
+    /* M1: locked_blk MUST still validate while main thread holds HeapLock */
+    CHECK(HeapValidate(ph, 0, locked_blk) && HeapSize(ph, 0, locked_blk) == 416);
     CHECK(HeapUnlock(ph));
     CHECK(WaitForSingleObject(lt, 10000) == WAIT_OBJECT_0 && g_lock_done == 1);
+    CHECK(WaitForSingleObject(ct, 10000) == WAIT_OBJECT_0 && g_compact_done == 1);
+    CHECK(WaitForSingleObject(ft, 10000) == WAIT_OBJECT_0 && g_free_done == 1);
+    CHECK(!HeapValidate(ph, 0, locked_blk));
     CloseHandle(lt);
+    CloseHandle(ct);
+    CloseHandle(ft);
+
+    /* M1: Concurrent double-free of an LFH block: exactly 1 succeeds, 1 fails with ERROR_INVALID_PARAMETER */
+    g_df_start = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(g_df_start != NULL);
+    for (int r = 0; r < 16; r++) {
+        g_df_ptr = HeapAlloc(ph, 0, 128);
+        g_df_ok = 0;
+        g_df_err = 0;
+        ResetEvent(g_df_start);
+        HANDLE df1 = CreateThread(NULL, 0, double_free_worker, NULL, 0, NULL);
+        HANDLE df2 = CreateThread(NULL, 0, double_free_worker, NULL, 0, NULL);
+        SetEvent(g_df_start);
+        WaitForSingleObject(df1, 10000);
+        WaitForSingleObject(df2, 10000);
+        CloseHandle(df1);
+        CloseHandle(df2);
+        CHECK(g_df_ok == 1 && g_df_err == 1);
+    }
+    CloseHandle(g_df_start);
+
+    /* M2: Interior LFH pointer with fake glibc chunk headers must be rejected safely (never abort) */
+    BYTE *fake_host = (BYTE *)HeapAlloc(ph, HEAP_ZERO_MEMORY, 256);
+    CHECK(fake_host != NULL);
+    if (fake_host) {
+        SIZE_T *w = (SIZE_T *)(fake_host + 32);
+        w[1] = 0x21;  /* fake glibc size=32 | PREV_INUSE right before fake_host + 48 */
+        w[5] = 0x21;  /* fake next chunk size=32 | PREV_INUSE */
+        SetLastError(0);
+        CHECK(!HeapFree(ph, 0, fake_host + 48) && GetLastError() == ERROR_INVALID_PARAMETER);
+        /* L3: Misaligned HeapSize must fail cleanly without faulting */
+        SetLastError(0);
+        CHECK(HeapSize(ph, 0, fake_host + 1) == (SIZE_T)-1 && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(HeapValidate(ph, 0, fake_host) && HeapFree(ph, 0, fake_host));
+    }
+
+    /* L4: HeapSetInformation(priv, HeapCompatibilityInformation, 2) visible via RtlQueryHeapInformation */
+    HANDLE priv2 = HeapCreate(0, 0, 0);
+    CHECK(priv2 != NULL);
+    if (priv2) {
+        ULONG two = 2;
+        CHECK(HeapSetInformation(priv2, HeapCompatibilityInformation, &two, sizeof two));
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        RtlQueryHeapInformation_t pRtlQryHeap = (RtlQueryHeapInformation_t)(void *)GetProcAddress(nt, "RtlQueryHeapInformation");
+        if (pRtlQryHeap) {
+            ULONG val = 99; SIZE_T out_sz = 0;
+            CHECK(pRtlQryHeap(priv2, 0, &val, sizeof val, &out_sz) == 0 && val == 2 && out_sz == sizeof(ULONG));
+        }
+        CHECK(HeapDestroy(priv2));
+    }
+
+    /* L2 + Category A: CRT allocators (_strdup, _wcsdup, _dupenv_s, _getcwd) live on PROCESS_HEAP */
+    {
+        char *sd = _strdup("titania_464_strdup");
+        CHECK(sd != NULL && strcmp(sd, "titania_464_strdup") == 0 && HeapValidate(ph, 0, sd));
+        free(sd);
+
+        WCHAR *wd = _wcsdup(L"titania_464_wcsdup");
+        CHECK(wd != NULL && wcscmp(wd, L"titania_464_wcsdup") == 0 && HeapValidate(ph, 0, wd));
+        free(wd);
+
+        CHECK(SetEnvironmentVariableA("TITANIA_DUPENV_464", "ok_464"));
+        char *de = NULL; size_t del = 0;
+        CHECK(_dupenv_s(&de, &del, "TITANIA_DUPENV_464") == 0 && de != NULL && del == 7 &&
+              strcmp(de, "ok_464") == 0 && HeapValidate(ph, 0, de));
+        free(de);
+        CHECK(SetEnvironmentVariableA("TITANIA_DUPENV_464", NULL));
+
+        char *cw = _getcwd(NULL, 0);
+        CHECK(cw != NULL && cw[0] != 0 && HeapValidate(ph, 0, cw));
+        free(cw);
+
+        CHECK(_heapmin() == 0);
+    }
 }
 
 /* ---- 4: PEB->ProcessParameters->Environment & EnvironmentSize ---- */
@@ -403,6 +541,50 @@ static void test_peb_environment(void)
     peb_env = *(const WCHAR **)(pp + 0x48);
 #endif
     CHECK(peb_env != NULL && !env_block_contains(peb_env, L"TITANIA_BDO_TEST_464=0x28de/0x1142_OK"));
+
+    /* H1: FreeEnvironmentStringsW on a RETIRED PEB env block must NOT double-free it when ring wraps */
+    const WCHAR *retired_candidate = peb_env;
+    CHECK(SetEnvironmentVariableW(L"TITANIA_H1_464", L"step0"));   /* moves retired_candidate into peb_env_retired[] */
+    CHECK(FreeEnvironmentStringsW((LPWSTR)retired_candidate));      /* must be a safe no-op */
+    for (int i = 1; i <= 24; i++) {
+        WCHAR val[32];
+        swprintf(val, 32, L"step%d", i);
+        CHECK(SetEnvironmentVariableW(L"TITANIA_H1_464", val));
+    }
+    CHECK(SetEnvironmentVariableW(L"TITANIA_H1_464", NULL));
+
+    /* H2: RtlCreateProcessParametersEx(Environment=NULL) + RtlSetCurrentEnvironment concurrent stress */
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    RtlCreateProcessParametersEx_t pCreatePP = (RtlCreateProcessParametersEx_t)(void *)GetProcAddress(nt, "RtlCreateProcessParametersEx");
+    RtlDestroyProcessParameters_t pDestroyPP = (RtlDestroyProcessParameters_t)(void *)GetProcAddress(nt, "RtlDestroyProcessParameters");
+    RtlCreateEnvironment_t pCreateEnv = (RtlCreateEnvironment_t)(void *)GetProcAddress(nt, "RtlCreateEnvironment");
+    RtlDestroyEnvironment_t pDestroyEnv = (RtlDestroyEnvironment_t)(void *)GetProcAddress(nt, "RtlDestroyEnvironment");
+    RtlSetCurrentEnvironment_t pSetEnv = (RtlSetCurrentEnvironment_t)(void *)GetProcAddress(nt, "RtlSetCurrentEnvironment");
+    if (pCreatePP && pDestroyPP && pCreateEnv && pDestroyEnv && pSetEnv) {
+        WCHAR *saved_env = NULL;
+        WCHAR *clone_env = NULL;
+        CHECK(pCreateEnv(TRUE, &clone_env) == 0 && clone_env != NULL);
+        if (clone_env) {
+            CHECK(pSetEnv(clone_env, &saved_env) == 0 && saved_env != NULL);
+            if (saved_env) {
+                /* Restore original environment in a single SetEnvironmentStringsW swap */
+                WCHAR *discard = NULL;
+                CHECK(pSetEnv(saved_env, &discard) == 0);
+                if (discard) pDestroyEnv(discard);
+            }
+        }
+        WCHAR img_buf[] = L"C:\\test.exe";
+        UNICODE_STRING_ img = { (USHORT)(wcslen(img_buf) * sizeof(WCHAR)), (USHORT)((wcslen(img_buf) + 1) * sizeof(WCHAR)), img_buf };
+        for (int i = 0; i < 32; i++) {
+            WCHAR val[32];
+            swprintf(val, 32, L"pp_%d", i);
+            SetEnvironmentVariableW(L"TITANIA_H2_464", val);
+            PVOID out_pp = NULL;
+            CHECK(pCreatePP(&out_pp, &img, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1 /* NORMALIZED */) == 0 && out_pp != NULL);
+            if (out_pp) pDestroyPP(out_pp);
+        }
+        SetEnvironmentVariableW(L"TITANIA_H2_464", NULL);
+    }
 }
 
 /* ---- 5: Universal PROTON_HEAP_ZERO_MEMORY=1 verification (run in child process) ---- */
@@ -530,6 +712,43 @@ static int run_zero_mode_checks(void)
     CHECK(al2 != NULL && ((ULONG_PTR)al2 & 63) == 0 && all_zero(al2, 160));
     if (al2) _aligned_free(al2);
 
+    /* H5: Grandchild spawned with PROTON_HEAP_ZERO_MEMORY=0 under a =1 parent must NOT zero reused memory */
+    {
+        WCHAR exe[MAX_PATH];
+        DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
+        CHECK(n > 0 && n < MAX_PATH);
+        WCHAR cmd[MAX_PATH + 32];
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --child-nozero", exe);
+        CHECK(SetEnvironmentVariableW(L"PROTON_HEAP_ZERO_MEMORY", L"0"));
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof si); si.cb = sizeof si;
+        memset(&pi, 0, sizeof pi);
+        BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(SetEnvironmentVariableW(L"PROTON_HEAP_ZERO_MEMORY", L"1"));
+        CHECK(ok);
+        if (ok) {
+            CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
+            DWORD code = 99;
+            CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+
+    return g_fails;
+}
+
+static int run_nozero_mode_checks(void)
+{
+    HANDLE ph = GetProcessHeap();
+    BYTE *a = (BYTE *)HeapAlloc(ph, 0, 256);
+    CHECK(a != NULL);
+    if (a) { memset(a, 0xCC, 256); HeapFree(ph, 0, a); }
+    BYTE *a2 = (BYTE *)HeapAlloc(ph, 0, 256);
+    /* tcache LIFO reuses the exact same 256B slot; bytes after the 1-pointer freelist link MUST remain 0xCC! */
+    CHECK(a2 == a && a2[32] == 0xCC && a2[255] == 0xCC);
+    if (a2) HeapFree(ph, 0, a2);
     return g_fails;
 }
 
@@ -564,6 +783,11 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--child-zero") == 0) {
         int r = run_zero_mode_checks();
         if (!r) printf("CHILD_ZERO OK\n");
+        return r;
+    }
+    if (argc > 1 && strcmp(argv[1], "--child-nozero") == 0) {
+        int r = run_nozero_mode_checks();
+        if (!r) printf("CHILD_NOZERO OK\n");
         return r;
     }
 

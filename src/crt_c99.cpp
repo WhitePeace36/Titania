@@ -226,7 +226,7 @@ static CDECL size_t tt__aligned_msize(void *p, size_t al, size_t off)
 }
 /* _heapmin: give free memory back to the system */
 extern "C" int malloc_trim(size_t);
-static CDECL int tt__heapmin(void) { tt_nosuspend_enter(); malloc_trim(0); tt_nosuspend_leave(); return 0; }   /* (a no-suspend region: see HeapCompact) */
+static CDECL int tt__heapmin(void) { tt_heap_compact_process(); tt_nosuspend_enter(); malloc_trim(0); tt_nosuspend_leave(); return 0; }   /* (a no-suspend region: see HeapCompact) */
 
 /* ------------------------------------------------------------------ conio: the console, not stdio. Input
  * comes from the terminal raw (no echo, no line buffering); _ungetch pushes one character back */

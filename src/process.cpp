@@ -320,8 +320,9 @@ static bool env_path_merge(const std::string &dirs)
         path += d;
         changed = true;
     }
-    if (changed) env_set_locked("PATH", 4, path.c_str());
+    void *evict = changed ? env_set_locked("PATH", 4, path.c_str()) : NULL;
     pthread_mutex_unlock(&tt_env_lock);
+    if (evict) tt_virtual_free(evict, 0, 0x8000 /* MEM_RELEASE */);
     return changed;
 }
 

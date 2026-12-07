@@ -4140,12 +4140,9 @@ static WINAPI NTSTATUS_ tt_RtlCreateProcessParametersEx(
     const WCHAR *env_src = (const WCHAR *)Environment;
     WCHAR *env_owned = nullptr;
     if (!env_src) {
-        if (cur_params && cur_params->Environment) {
-            env_src = (const WCHAR *)cur_params->Environment;
-        } else {
-            auto get_env = (WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
-            if (get_env) env_src = env_owned = get_env();
-        }
+        auto get_env = (WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetEnvironmentStringsW");
+        if (get_env) env_src = env_owned = get_env();
+        else if (cur_params && cur_params->Environment) env_src = (const WCHAR *)cur_params->Environment;
     }
     size_t env_bytes = env_src ? pp_env_bytes(env_src) : 0;
 

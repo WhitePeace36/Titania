@@ -29,7 +29,14 @@ static CDECL size_t tt_strspn(const char *s, const char *a) { return strspn(s, a
 static CDECL size_t tt_strcspn(const char *s, const char *a) { return strcspn(s, a); }
 static CDECL char *tt_strtok(char *s, const char *d) { static __thread char *save; return strtok_r(s, d, &save); }
 static CDECL char *tt_strtok_s(char *s, const char *d, char **ctx) { return strtok_r(s, d, ctx); }
-static CDECL char *tt__strdup(const char *s) { return s ? strdup(s) : NULL; }
+static CDECL char *tt__strdup(const char *s)
+{
+    if (!s) return NULL;
+    size_t l = strlen(s) + 1;
+    char *d = (char *)tt_heap_alloc(l, false);
+    if (d) memcpy(d, s, l);
+    return d;
+}
 /* _strlwr/_strupr: ASCII letters (the "C" locale; Titania's narrow strings are UTF-8, whose other bytes
  * keep their case), and only the bytes that change are written: a string literal that is already in
  * the case passes. The _s forms refuse a missing or unterminated buffer (EINVAL; unterminated empties
@@ -213,7 +220,23 @@ static CDECL char *tt_getenv(const char *n)
     free(v); return r;
 }
 static CDECL int tt_getenv_s(size_t *len, char *buf, size_t n, const char *name) { char *v = env_get_a(name); if (tt_debug) tt_trace_env("getenv_s", name, __builtin_return_address(0), v); if (!v) { *len = 0; if (buf && n) buf[0] = 0; return 0; } *len = strlen(v) + 1; if (buf && n >= *len) memcpy(buf, v, *len); free(v); return 0; }
-static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { *out = NULL; char *v = env_get_a(name); if (tt_debug) tt_trace_env("_dupenv_s", name, __builtin_return_address(0), v); if (v) { size_t l = strlen(v) + 1; *out = ((char*)malloc(l)); memcpy(*out, v, l); if (len) *len = l; free(v); } else if (len) *len = 0; return 0; }
+static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name)
+{
+    if (!out || !name) { if (out) *out = NULL; if (len) *len = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    *out = NULL;
+    char *v = env_get_a(name);
+    if (tt_debug) tt_trace_env("_dupenv_s", name, __builtin_return_address(0), v);
+    if (v) {
+        size_t l = strlen(v) + 1;
+        char *d = (char *)tt_heap_alloc(l, false);
+        if (!d) { free(v); if (len) *len = 0; errno = ENOMEM; return ENOMEM; }
+        memcpy(d, v, l);
+        *out = d;
+        if (len) *len = l;
+        free(v);
+    } else if (len) *len = 0;
+    return 0;
+}
 /* callers pass WCHAR strings from packed structs (PIDLs, dialog templates) at odd addresses */
 template <class C> static inline C rd_ch(const C *p) { C v; memcpy(&v, p, sizeof v); return v; }
 template <class C> static inline void wr_ch(C *p, C v) { memcpy(p, &v, sizeof v); }
@@ -384,7 +407,7 @@ static CDECL WCHAR *tt_wcspbrk(const WCHAR *s, const WCHAR *a) { for (; rd16(s);
 static CDECL size_t tt_wcsspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) { const WCHAR *p = a; while (rd16(p) && rd16(p) != rd16(s + n)) p++; if (!rd16(p)) break; } return n; }
 static CDECL size_t tt_wcscspn(const WCHAR *s, const WCHAR *a) { size_t n = 0; for (; rd16(s + n); n++) for (const WCHAR *p = a; rd16(p); p++) if (rd16(p) == rd16(s + n)) return n; return n; }
 /* _wcsdup(NULL) is NULL, errno untouched (bug: it read through the null pointer) */
-static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = (tt_wcslen_impl(s) + 1) * 2; WCHAR *d = ((WCHAR*)malloc(l)); if (d) memcpy(d, s, l); return d; }
+static CDECL WCHAR *tt__wcsdup(const WCHAR *s) { if (!s) return NULL; size_t l = (tt_wcslen_impl(s) + 1) * 2; WCHAR *d = (WCHAR *)tt_heap_alloc(l, false); if (d) memcpy(d, s, l); return d; }
 static __thread WCHAR *wcstok_tls;
 static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
 {

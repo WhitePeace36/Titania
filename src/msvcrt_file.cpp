@@ -188,11 +188,22 @@ static CDECL int tt__mkdir(const char *p) { return crt_acp1(p, [](const WCHAR *w
 static CDECL int tt__chdir(const char *p) { return u8_chdir(tt::AU(p)); }
 static CDECL char *tt__getcwd(char *b, int n)
 {
+    if ((b && n <= 0) || (!b && n < 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     char *u = u8_getcwd(NULL, 0);
     if (!u) return NULL;
     char *a = tt_u2a(u, -1, tt_acp); free(u);
-    if (!b) return a;                                        /* caller frees (malloc) */
-    snprintf(b, n, "%s", a); free(a);
+    if (!a) { errno = ENOMEM; return NULL; }
+    size_t need = strlen(a) + 1;
+    if (!b) {
+        size_t cap = (size_t)n > need ? (size_t)n : need;
+        char *r = (char *)tt_heap_alloc(cap, false);
+        if (!r) { free(a); errno = ENOMEM; return NULL; }
+        memcpy(r, a, need);
+        free(a);
+        return r;
+    }
+    if ((size_t)n < need) { free(a); errno = ERANGE; return NULL; }
+    memcpy(b, a, need); free(a);
     return b;
 }
 /* _chmod: only _S_IWRITE matters on Windows (the read-only attribute) */

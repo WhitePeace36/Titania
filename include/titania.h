@@ -870,6 +870,7 @@ BOOL tt_free_library(HMODULE h);
 /* the process heap: HeapAlloc, LocalAlloc, GlobalAlloc, CoTaskMemAlloc, SysAllocString and the CRT
  * malloc all allocate here, so mixing them works as on Windows */
 HANDLE tt_get_process_heap(void);
+void tt_heap_compact_process(void);
 void *tt_heap_alloc(size_t n, bool zero);
 void *tt_heap_realloc(void *p, size_t n, bool zero_new);
 bool tt_heap_resize_in_place(void *p, size_t n);        /* without moving it; false when it would have to */

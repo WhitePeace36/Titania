@@ -111,15 +111,20 @@ static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
     if (!env) return ST_INVALID_PARAMETER;
     std::vector<ustring> prev = entries(NULL), next = entries(env);
     if (old && !(*old = alloc_block(prev))) return ST_NO_MEMORY;
-    API(sev, "kernel32", SetEnvironmentVariableW, BOOL (WINAPI *SetEnvironmentVariableW_t)(const WCHAR *, const WCHAR *));
-    KeepLastError keep;
-    for (const ustring &e : prev) {
-        size_t eq = e.find(u'=', 1);
-        if (eq != ustring::npos) sev((const WCHAR *)e.substr(0, eq).c_str(), NULL);
-    }
+    std::vector<WCHAR> block;
     for (const ustring &e : next) {
         size_t eq = e.find(u'=', 1);
-        if (eq != ustring::npos) sev((const WCHAR *)e.substr(0, eq).c_str(), (const WCHAR *)e.substr(eq + 1).c_str());
+        if (eq == ustring::npos) continue;
+        block.insert(block.end(), (const WCHAR *)e.data(), (const WCHAR *)e.data() + e.size());
+        block.push_back(0);
+    }
+    block.push_back(0);
+    if (block.size() == 1) block.push_back(0);
+    API(ses, "kernel32", SetEnvironmentStringsW, BOOL (WINAPI *SetEnvironmentStringsW_t)(LPWSTR));
+    KeepLastError keep;
+    if (!ses || !ses(block.data())) {
+        if (old) { free_block(*old); *old = NULL; }
+        return ST_NO_MEMORY;
     }
     free_block(env);
     return ST_SUCCESS;

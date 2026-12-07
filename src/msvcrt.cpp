@@ -1078,8 +1078,8 @@ static CDECL int tt__splitpath_s(const char *p, char *d, size_t dn, char *di, si
 { (void)dn; (void)din; (void)fn; (void)en; tt__splitpath(p, d, di, f, e); return 0; }
 
 /* C++ operator new/delete (mingw libstdc++ is static; MSVC programs use msvcp/vcruntime) */
-static CDECL void *tt__Znwm(size_t n) { return malloc(n ? n : 1); }
-static CDECL void tt__ZdlPv(void *p) { free(p); }
+static CDECL void *tt__Znwm(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
+static CDECL void tt__ZdlPv(void *p) { tt_heap_free(p); }
 
 /* data exports */
 static int crt_argc_data;

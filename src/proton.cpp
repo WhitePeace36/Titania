@@ -69,11 +69,12 @@ bool tt_proton_heap_zero, tt_proton_force_laa;
 static bool env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
 static bool env_on_win(const char *n)
 {
-    if (env_on(n)) return true;
-    char *v = tt_env_get(n);
-    bool r = v && *v && strcmp(v, "0");
-    free(v);
-    return r;
+    if (char *v = tt_env_get(n)) {
+        bool r = *v && strcmp(v, "0");
+        free(v);
+        return r;
+    }
+    return env_on(n);
 }
 static bool is_dir(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISDIR(st.st_mode); }
 static time_t mtime(const std::string &p) { struct stat st; return stat(p.c_str(), &st) ? 0 : st.st_mtime; }
