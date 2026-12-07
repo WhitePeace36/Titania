@@ -2202,37 +2202,19 @@ static WINAPI HRESULT tt_HlinkGetValueFromParams(const WCHAR *pwzParams, const W
 
 static std::string u16_to_utf8_hl(const std::u16string &s)
 {
-    std::string out;
-    out.reserve(s.size());
-    for (char16_t c : s) {
-        if (c < 0x80) out.push_back((char)c);
-        else if (c < 0x800) {
-            out.push_back((char)(0xC0 | (c >> 6)));
-            out.push_back((char)(0x80 | (c & 0x3F)));
-        } else {
-            out.push_back((char)(0xE0 | (c >> 12)));
-            out.push_back((char)(0x80 | ((c >> 6) & 0x3F)));
-            out.push_back((char)(0x80 | (c & 0x3F)));
-        }
-    }
-    return out;
+    if (s.empty()) return {};
+    tt::U8 u((const WCHAR *)s.c_str(), (int)s.size());
+    return u.c_str() ? std::string(u.c_str()) : std::string();
 }
 
 static std::u16string utf8_to_u16_hl(const std::string &s)
 {
-    std::u16string out;
-    size_t i = 0;
-    while (i < s.size()) {
-        unsigned char c = (unsigned char)s[i];
-        if (c < 0x80) { out.push_back(c); i++; }
-        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
-            out.push_back((char16_t)(((c & 0x1F) << 6) | ((unsigned char)s[i + 1] & 0x3F)));
-            i += 2;
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
-            out.push_back((char16_t)(((c & 0x0F) << 12) | (((unsigned char)s[i + 1] & 0x3F) << 6) | ((unsigned char)s[i + 2] & 0x3F)));
-            i += 3;
-        } else { out.push_back('?'); i++; }
-    }
+    if (s.empty()) return {};
+    int need = tt_utf8_to_utf16(s.data(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return {};
+    std::u16string out((size_t)need, 0);
+    int n = tt_utf8_to_utf16(s.data(), (int)s.size(), (WCHAR *)out.data(), need);
+    if (n > 0 && n < need) out.resize((size_t)n);
     return out;
 }
 
@@ -2361,6 +2343,9 @@ static WINAPI HRESULT tt_HlinkResolveShortcutToString(const WCHAR *pwzShortcutFi
     std::string url_line;
     bool in_section = false;
     size_t pos = 0;
+    if (data.size() >= 3 && (unsigned char)data[0] == 0xEF &&
+        (unsigned char)data[1] == 0xBB && (unsigned char)data[2] == 0xBF)
+        pos = 3;
     while (pos < data.size()) {
         size_t eol = data.find('\n', pos);
         if (eol == std::string::npos) eol = data.size();

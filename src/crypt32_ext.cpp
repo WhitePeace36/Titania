@@ -1191,6 +1191,7 @@ struct crypt_async_handle {
     DWORD magic = 0x43595341u; /* 'ASYC' */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     std::vector<async_param_item> params;
+    ~crypt_async_handle() { pthread_mutex_destroy(&lock); }
 };
 
 pthread_mutex_t g_async_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1375,7 +1376,10 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         auto get_prop = api<BOOL (WINAPI *)(const CERT_CONTEXT *, DWORD, void *, DWORD *)>("crypt32", "CertGetCertificateContextProperty");
         BYTE hash[64]; DWORD cb = sizeof(hash);
         DWORD prop = 3 /* CERT_SHA1_HASH_PROP_ID */;
-        if (info->SubjectAlgorithm.pszObjId && !strcmp(info->SubjectAlgorithm.pszObjId, "1.2.840.113549.2.5"))
+        size_t oid_len = 0;
+        if (info->SubjectAlgorithm.pszObjId &&
+            tt_safe_strnlen(info->SubjectAlgorithm.pszObjId, 1, 128, &oid_len) &&
+            oid_len == 18 && memcmp(info->SubjectAlgorithm.pszObjId, "1.2.840.113549.2.5", 18) == 0)
             prop = 4 /* CERT_MD5_HASH_PROP_ID */;
         if (get_prop && get_prop((const CERT_CONTEXT *)pvSubject, prop, hash, &cb) && cb > 0)
             id_bytes.assign(hash, hash + cb);
@@ -1396,7 +1400,14 @@ static WINAPI CTL_ENTRY *tt_CertFindSubjectInCTL(DWORD dwEncodingType, DWORD dwS
         tt_set_last_error(E_NOT_FOUND);
         return nullptr;
     }
-    for (DWORD i = 0; i < info->cCTLEntry; i++) {
+    DWORD count = info->cCTLEntry <= 65536u ? info->cCTLEntry : 65536u;
+    size_t tbl_bytes = 0;
+    if (!tt::checked_mul<size_t>(count, sizeof(CTL_ENTRY), &tbl_bytes) ||
+        (uintptr_t)info->rgCTLEntry + tbl_bytes < (uintptr_t)info->rgCTLEntry) {
+        tt_set_last_error(E_INVALIDARG_);
+        return nullptr;
+    }
+    for (DWORD i = 0; i < count; i++) {
         CTL_ENTRY *e = &info->rgCTLEntry[i];
         if (!tt_mem_readable(e, sizeof(CTL_ENTRY))) break;
         if (e->SubjectIdentifier.cbData == id_bytes.size() && e->SubjectIdentifier.pbData &&
@@ -1489,14 +1500,22 @@ static WINAPI BOOL tt_CryptDecodeMessage(DWORD dwMsgTypeFlags, void *pDecryptPar
 
     if (pcbDecoded) {
         DWORD need = 0;
-        if (get_param(hmsg, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &need)) {
-            DWORD cap = *pcbDecoded;
-            *pcbDecoded = need;
-            if (pbDecoded) {
-                if (cap < need) { close_msg(hmsg); return fail(234 /* ERROR_MORE_DATA */); }
-                if (!tt_mem_writable(pbDecoded, need)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
-                get_param(hmsg, 2, 0, pbDecoded, &need);
+        if (!get_param(hmsg, 2 /* CMSG_CONTENT_PARAM */, 0, nullptr, &need)) {
+            DWORD e = tt_get_last_error();
+            close_msg(hmsg);
+            return fail(e ? e : E_ASN1_CORRUPT);
+        }
+        DWORD cap = *pcbDecoded;
+        *pcbDecoded = need;
+        if (pbDecoded) {
+            if (cap < need) { close_msg(hmsg); return fail(234 /* ERROR_MORE_DATA */); }
+            if (need && !tt_mem_writable(pbDecoded, need)) { close_msg(hmsg); return fail(E_INVALIDARG_); }
+            if (!get_param(hmsg, 2, 0, pbDecoded, &need)) {
+                DWORD e = tt_get_last_error();
+                close_msg(hmsg);
+                return fail(e ? e : E_ASN1_CORRUPT);
             }
+            *pcbDecoded = need;
         }
     }
     if (pdwInnerContentType) *pdwInnerContentType = 1 /* CMSG_DATA */;
@@ -1524,9 +1543,10 @@ static WINAPI BOOL tt_CryptSignMessageWithKey(void *pSignPara, const BYTE *pbToB
     if (!create_hash || !hash_data || !sign_hash || !destroy_hash) return fail(E_NOTIMPL_);
 
     DWORD alg = 0x8004 /* CALG_SHA1 */;
-    if (sp.HashAlgorithm.pszObjId && tt_mem_readable(sp.HashAlgorithm.pszObjId, 1)) {
-        if (!strcmp(sp.HashAlgorithm.pszObjId, "2.16.840.1.101.3.4.2.1")) alg = 0x800C /* CALG_SHA_256 */;
-        else if (!strcmp(sp.HashAlgorithm.pszObjId, "1.2.840.113549.2.5")) alg = 0x8003 /* CALG_MD5 */;
+    size_t oid_len = 0;
+    if (sp.HashAlgorithm.pszObjId && tt_safe_strnlen(sp.HashAlgorithm.pszObjId, 1, 128, &oid_len)) {
+        if (oid_len == 22 && memcmp(sp.HashAlgorithm.pszObjId, "2.16.840.1.101.3.4.2.1", 22) == 0) alg = 0x800C /* CALG_SHA_256 */;
+        else if (oid_len == 18 && memcmp(sp.HashAlgorithm.pszObjId, "1.2.840.113549.2.5", 18) == 0) alg = 0x8003 /* CALG_MD5 */;
     }
     ULONG_PTR hh = 0;
     if (!create_hash(sp.hCryptProv, alg, 0, 0, &hh)) return FALSE;

@@ -1528,7 +1528,27 @@ static WINAPI BOOL tt_ImmLoadLayout(void *hkl, void *pImeInfoEx)
     return FALSE;
 }
 static WINAPI void *tt_ImmLockClientImc(void *himc) { return tt_ImmLockIMC(himc); }
-static WINAPI void tt_ImmUnlockClientImc(void *pClientImc) { tt_ImmUnlockIMC(pClientImc); }
+static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
+{
+    if (!pClientImc) return;
+    imc *found = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (pClientImc == &default_imc.ic || pClientImc == &default_imc) {
+            found = &default_imc;
+        } else {
+            for (imc *p : locked_imcs) {
+                if (&p->ic == pClientImc || p == pClientImc) { found = p; break; }
+            }
+            if (!found) {
+                for (imc *p : live_imcs) {
+                    if (&p->ic == pClientImc || p == pClientImc) { found = p; break; }
+                }
+            }
+        }
+    }
+    if (found) tt_ImmUnlockIMC(found);
+}
 static WINAPI void *tt_ImmLockImeDpi(void *hkl) { (void)hkl; return nullptr; }
 static WINAPI void tt_ImmUnlockImeDpi(void *pImeDpi) { (void)pImeDpi; }
 static WINAPI BOOL tt_ImmPenAuxInput(HWND hWnd, void *pData) { (void)hWnd; (void)pData; return FALSE; }

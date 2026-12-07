@@ -187,6 +187,22 @@ static void test_hlink(void)
             if (loc && pCoFree) pCoFree(loc);
             if (pCoFree) pCoFree(scpath);
         }
+        /* L3: UTF-8 BOM + 4-byte UTF-8 (surrogate pair U+1F600 = D83D DE00) in .url */
+        WCHAR bom_path[MAX_PATH] = {};
+        swprintf(bom_path, MAX_PATH, L"%stt_471_bom.url", tmpdir);
+        HANDLE hf = CreateFileW(bom_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            static const char bom_url[] = "\xEF\xBB\xBF[InternetShortcut]\r\nURL=https://example.com/\xF0\x9F\x98\x80\r\n";
+            DWORD wr = 0;
+            WriteFile(hf, bom_url, (DWORD)(sizeof(bom_url) - 1), &wr, NULL);
+            CloseHandle(hf);
+            LPWSTR tgt = NULL;
+            hr = pResolveSc(bom_path, &tgt, NULL);
+            CHECK(hr == S_OK && tgt && wcslen(tgt) == 22 && tgt[20] == 0xD83D && tgt[21] == 0xDE00,
+                  "HlinkResolveShortcutToString BOM+surrogate (hr=0x%lx)", (unsigned long)hr);
+            if (tgt && pCoFree) pCoFree(tgt);
+            DeleteFileW(bom_path);
+        }
     }
 
     typedef HRESULT (WINAPI *ssr_t)(ULONG, LPCWSTR);
@@ -287,7 +303,76 @@ static void test_print_satellites(void)
         WCHAR k1[64] = {}, k2[64] = {};
         CHECK(pFmtTo(L"\\\\srv\\prn", k1, 64) == ERROR_SUCCESS && wcscmp(k1, L",,srv,prn") == 0, "FormatPrinterForRegistryKey");
         CHECK(pFmtFrom(k1, k2, 64) == ERROR_SUCCESS && wcscmp(k2, L"\\\\srv\\prn") == 0, "FormatRegistryKeyForPrinter");
+        /* H7: i386 cch*2 overflow check & bad-ptr ReallocSplMem */
+        CHECK(pFmtTo(L"abc", k1, 0x80000000u) == ERROR_INVALID_PARAMETER, "FormatPrinterForRegistryKey overflow cch rejected");
+        CHECK(pRealloc((void *)(uintptr_t)0x1000, 16, 32) == NULL, "ReallocSplMem bad old_mem rejected");
         CHECK(pPipe() == FALSE, "IsNamedPipeRpcCall");
+    }
+
+    /* C3: RouterAllocPrinterNotifyInfo capacity enforcement in AppendPrinterNotifyInfoData */
+    {
+        typedef void *(WINAPI *ralloc_t)(DWORD);
+        typedef BOOL (WINAPI *rfree_t)(void *);
+        typedef BOOL (WINAPI *rapp_t)(void *, const void *, DWORD);
+        ralloc_t pRAlloc = (ralloc_t)GetProcAddress(hss, "RouterAllocPrinterNotifyInfo");
+        rfree_t pRFree = (rfree_t)GetProcAddress(hss, "RouterFreePrinterNotifyInfo");
+        rapp_t pRApp = (rapp_t)GetProcAddress(hss, "AppendPrinterNotifyInfoData");
+        if (pRAlloc && pRFree && pRApp) {
+            typedef struct { DWORD Version; DWORD Flags; DWORD Count; BYTE aData[64]; } PNI_;
+            BYTE item[64] = { 1, 2, 3, 4 };
+            PNI_ *pni = (PNI_ *)pRAlloc(1);
+            CHECK(pni != NULL && pni->Count == 0, "RouterAllocPrinterNotifyInfo(1)");
+            if (pni) {
+                CHECK(pRApp(pni, item, 0) == TRUE && pni->Count == 1, "AppendPrinterNotifyInfoData #1 fits");
+                CHECK(pRApp(pni, item, 0) == FALSE && GetLastError() == ERROR_INSUFFICIENT_BUFFER && pni->Count == 1,
+                      "AppendPrinterNotifyInfoData #2 rejected at capacity");
+                CHECK(pRFree(pni) == TRUE, "RouterFreePrinterNotifyInfo");
+            }
+            PNI_ forged = { 2, 0, 0, { 0 } };
+            CHECK(pRApp(&forged, item, 0) == FALSE, "AppendPrinterNotifyInfoData forged struct rejected");
+        }
+    }
+
+    /* H7 + M4: PackStrings & MarshallDownStructure / MarshallUpStructure bounds */
+    {
+        typedef LPBYTE (WINAPI *pack_t)(LPCWSTR *, LPBYTE, const DWORD *, LPBYTE);
+        typedef BOOL (WINAPI *mdown_t)(LPBYTE, const DWORD *, DWORD, DWORD);
+        typedef BOOL (WINAPI *mup_t)(DWORD, LPBYTE, const DWORD *, DWORD, DWORD);
+        pack_t pPack = (pack_t)GetProcAddress(hss, "PackStrings");
+        mdown_t pMDown = (mdown_t)GetProcAddress(hss, "MarshallDownStructure");
+        mup_t pMUp = (mup_t)GetProcAddress(hss, "MarshallUpStructure");
+        if (pPack && pMDown && pMUp) {
+            BYTE buf[256] = {};
+            LPCWSTR srcs[2] = { L"Hello", L"World" };
+            DWORD offs[3] = { 0, (DWORD)sizeof(LPWSTR), 0xFFFFFFFFu };
+            LPBYTE end = pPack(srcs, buf, offs, buf + sizeof(buf));
+            LPWSTR *slots = (LPWSTR *)buf;
+            CHECK(end > buf && slots[0] && wcscmp(slots[0], L"Hello") == 0 && slots[1] && wcscmp(slots[1], L"World") == 0,
+                  "PackStrings valid roundtrip");
+            /* PackStrings rejects tight buffer without underflowing end */
+            BYTE tiny[sizeof(LPWSTR) * 2] = {};
+            LPBYTE tend = pPack(srcs, tiny, offs, tiny + sizeof(tiny));
+            CHECK(tend == tiny + sizeof(tiny), "PackStrings tight buffer preserves end");
+            /* MarshallDown / MarshallUp roundtrip + OOB offset rejection */
+            uintptr_t orig0 = (uintptr_t)slots[0];
+            CHECK(pMDown(buf, offs, sizeof(buf), 0) == TRUE, "MarshallDownStructure valid");
+            CHECK((uintptr_t)slots[0] == orig0 - (uintptr_t)buf, "MarshallDownStructure relativized");
+            CHECK(pMUp(sizeof(buf), buf, offs, sizeof(LPWSTR) * 2, 0) == TRUE && (uintptr_t)slots[0] == orig0,
+                  "MarshallUpStructure restored");
+            DWORD bad_offs[2] = { 1024, 0xFFFFFFFFu };
+            CHECK(pMDown(buf, bad_offs, sizeof(buf), 0) == FALSE, "MarshallDownStructure OOB offset rejected");
+            CHECK(pMUp(sizeof(buf), buf, bad_offs, sizeof(LPWSTR) * 2, 0) == FALSE, "MarshallUpStructure OOB offset rejected");
+        }
+    }
+
+    /* M5: DeletePrinterKeyW invalid handle rejected */
+    {
+        typedef DWORD (WINAPI *dpk_t)(HANDLE, LPCWSTR);
+        dpk_t pDpk = (dpk_t)GetProcAddress(hss, "DeletePrinterKeyW");
+        if (pDpk) {
+            CHECK(pDpk((HANDLE)(uintptr_t)0x123456, L"SomeKey") == ERROR_INVALID_HANDLE,
+                  "DeletePrinterKeyW invalid handle rejected");
+        }
     }
 }
 
@@ -348,6 +433,17 @@ static void test_crypt32(void)
         ULONG_PTR prov = 1;
         CHECK(!pImp8(params, 0, &prov, NULL) && prov == 0, "CryptImportPKCS8(empty) by-value ABI");
     }
+
+    /* M2: CryptDecodeMessage rejects corrupt blob cleanly */
+    typedef BOOL (WINAPI *decmsg_t)(DWORD, void *, void *, DWORD, const BYTE *, DWORD, DWORD, DWORD *, DWORD *, BYTE *, DWORD *, void **, const void **);
+    decmsg_t pDecMsg = (decmsg_t)GetProcAddress(hm, "CryptDecodeMessage");
+    if (pDecMsg) {
+        BYTE junk[8] = { 0xFF, 0xEE, 0xDD, 0xCC, 1, 2, 3, 4 };
+        DWORD mtype = 99, cb = 16;
+        BYTE out[16] = {};
+        CHECK(!pDecMsg(0x3F, NULL, NULL, 0, junk, sizeof(junk), 0, &mtype, NULL, out, &cb, NULL, NULL),
+              "CryptDecodeMessage rejects corrupt blob");
+    }
 }
 
 /* ---- 7. imm32 ---- */
@@ -396,6 +492,31 @@ static void test_imm32(void)
         CHECK(pIcic() == TRUE, "CtfImmCiceroStarted=TRUE");
         pScic(FALSE);
         CHECK(pIcic() == FALSE, "CtfImmCiceroStarted=FALSE");
+    }
+
+    /* H5: ImmLockClientImc / ImmUnlockClientImc lock count roundtrip */
+    {
+        typedef void *(WINAPI *cr_t)(void);
+        typedef BOOL (WINAPI *ds_t)(void *);
+        typedef void *(WINAPI *lc_t)(void *);
+        typedef void (WINAPI *uc_t)(void *);
+        typedef DWORD (WINAPI *gc_t)(void *);
+        cr_t pCr = (cr_t)GetProcAddress(hm, "ImmCreateContext");
+        ds_t pDs = (ds_t)GetProcAddress(hm, "ImmDestroyContext");
+        lc_t pLc = (lc_t)GetProcAddress(hm, "ImmLockClientImc");
+        uc_t pUc = (uc_t)GetProcAddress(hm, "ImmUnlockClientImc");
+        gc_t pGc = (gc_t)GetProcAddress(hm, "ImmGetIMCLockCount");
+        if (pCr && pDs && pLc && pUc && pGc) {
+            void *himc = pCr();
+            CHECK(himc != NULL, "ImmCreateContext");
+            if (himc) {
+                void *ic = pLc(himc);
+                CHECK(ic != NULL && pGc(himc) == 1, "ImmLockClientImc lock_count==1");
+                pUc(ic);
+                CHECK(pGc(himc) == 0, "ImmUnlockClientImc restores lock_count==0");
+                CHECK(pDs(himc) == TRUE, "ImmDestroyContext after ImmUnlockClientImc");
+            }
+        }
     }
 }
 
@@ -462,7 +583,87 @@ static void test_msasn1(void)
         }
         pClEnc(enc);
     }
+
+    /* C2 + H6 + M6 + L4: PER integer overflow, EOD-before-alloc, and O(1) zero/skip regressions */
+    {
+        typedef int (WINAPI *ebits_t)(void *, uint32_t, const BYTE *);
+        typedef int (WINAPI *dbits_t)(void *, uint32_t, BYTE *);
+        typedef int (WINAPI *ezero_t)(void *, uint32_t);
+        typedef int (WINAPI *dskip_t)(void *, uint32_t);
+        typedef int (WINAPI *dcs_t)(void *, void *, uint32_t);
+        typedef int (WINAPI *dzcs_t)(void *, uint32_t, char *, uint32_t);
+        typedef int (WINAPI *dos_t)(void *, void *);
+        ebits_t pEBits = (ebits_t)GetProcAddress(hm, "ASN1PEREncBits");
+        dbits_t pDBits = (dbits_t)GetProcAddress(hm, "ASN1PERDecBits");
+        ezero_t pEZero = (ezero_t)GetProcAddress(hm, "ASN1PEREncZero");
+        dskip_t pDSkip = (dskip_t)GetProcAddress(hm, "ASN1PERDecSkipBits");
+        dcs_t pDChar = (dcs_t)GetProcAddress(hm, "ASN1PERDecCharString");
+        dzcs_t pDZChar = (dzcs_t)GetProcAddress(hm, "ASN1PERDecZeroCharStringNoAlloc");
+        dos_t pDOct = (dos_t)GetProcAddress(hm, "ASN1PERDecOctetString_NoSize");
+        BYTE w2[32] = {};
+        void *e2 = NULL, *d2 = NULL;
+        if (pEBits && pDBits && pEZero && pDSkip && pDChar && pDZChar && pDOct &&
+            pCEnc(mod, &e2, w2, sizeof(w2), NULL) == 0 && e2) {
+            BYTE one = 0xAA;
+            CHECK(pEBits(e2, 0xFFFFFFFCu, &one) == 0, "ASN1PEREncBits 32-bit wrap rejected");
+            CHECK(pEZero(e2, 40) == 1 && pEncB(e2, 1) == 1 && pEncFl(e2) == 1, "ASN1PEREncZero(40)+Bool");
+            if (pCDec(mod, &d2, w2, sizeof(w2), NULL) == 0 && d2) {
+                uint8_t b = 0;
+                CHECK(pDBits(d2, 0xFFFFFFFCu, &one) == 0, "ASN1PERDecBits 32-bit wrap rejected");
+                CHECK(pDSkip(d2, 40) == 1 && pDecB(d2, &b) == 1 && b == 1, "ASN1PERDecSkipBits(40)+Bool");
+                CHECK(pDZChar(d2, 0, NULL, 8) == 0, "ASN1PERDecZeroCharStringNoAlloc NULL rejected");
+                pClDec(d2);
+            }
+            pClEnc(e2);
+        }
+        /* Craft wire with 0xC0 0xFF 0xFF 0xFF 0xFF (length 0xFFFFFFFF): must fail cleanly without overflow/OOM */
+        BYTE evil[8] = { 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0 };
+        void *d3 = NULL;
+        if (pDChar && pCDec(mod, &d3, evil, sizeof(evil), NULL) == 0 && d3) {
+            struct { uint32_t len; char *val; } cs = { 0, NULL };
+            CHECK(pDChar(d3, &cs, 8) == 0 && cs.val == NULL, "ASN1PERDecCharString 0xFFFFFFFF rejected");
+            pClDec(d3);
+        }
+        /* Craft wire with 0xC0 0x01 0x00 0x00 0x00 (16 MiB length on 8-byte buffer): EOD check before alloc */
+        BYTE short_huge[8] = { 0xC0, 0x01, 0x00, 0x00, 0x00, 0, 0, 0 };
+        void *d4 = NULL;
+        if (pDOct && pCDec(mod, &d4, short_huge, sizeof(short_huge), NULL) == 0 && d4) {
+            struct { uint32_t len; BYTE *val; } oct = { 0, NULL };
+            CHECK(pDOct(d4, &oct) == 0 && oct.val == NULL, "ASN1PERDecOctetString_NoSize short-buf EOD rejected");
+            pClDec(d4);
+        }
+    }
     pClMod(mod);
+}
+
+static uint32_t bswap32_u(uint32_t x)
+{
+    return ((x & 0xFFu) << 24) | ((x & 0xFF00u) << 8) | ((x >> 8) & 0xFF00u) | ((x >> 24) & 0xFFu);
+}
+
+static void (WINAPI *g_rpcss_free_fn)(void *) = NULL;
+static void *(WINAPI *g_rpcss_alloc_fn)(SIZE_T) = NULL;
+static int g_rpcss_custom_freed = 0;
+static int g_rpcss_in_free = 0;
+static void WINAPI test_reentrant_rpcss_free(void *p)
+{
+    if (g_rpcss_in_free) {
+        HeapFree(GetProcessHeap(), 0, p);
+        return;
+    }
+    g_rpcss_in_free = 1;
+    g_rpcss_custom_freed++;
+    /* H2: reentrant RpcSsAllocate + RpcSsFree during RpcSsDisableAllocate must not invalidate iterator */
+    if (g_rpcss_alloc_fn && g_rpcss_free_fn) {
+        void *tmp = g_rpcss_alloc_fn(16);
+        if (tmp) g_rpcss_free_fn(tmp);
+    }
+    HeapFree(GetProcessHeap(), 0, p);
+    g_rpcss_in_free = 0;
+}
+static void *WINAPI test_custom_rpcss_alloc(SIZE_T sz)
+{
+    return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sz ? sz : 1);
 }
 
 /* ---- 9. iphlpapi ---- */
@@ -494,12 +695,58 @@ static void test_iphlpapi(void)
         CHECK(pMac("bad", mac) == ERROR_INVALID_PARAMETER, "ConvertStringToInterfacePhysicalAddress invalid");
     }
     if (pN2F && pF2N) {
-        ULONG ntp_in[2] = { 3900000000u, 0x80000000u }, ntp_out[2] = {};
+        /* M7: NTP timestamps are network byte order (big-endian) */
+        ULONG ntp_in[2] = { bswap32_u(3900000000u), bswap32_u(0x80000000u) }, ntp_out[2] = {};
         uint64_t ft = 0;
-        CHECK(pN2F(ntp_in, &ft, 0) && pF2N(&ft, ntp_out) && ntp_out[0] == ntp_in[0], "NTP<->FILETIME roundtrip");
+        uint64_t want_ft = (9435484800ULL + 3900000000ULL) * 10000000ULL + 5000000ULL;
+        CHECK(pN2F(ntp_in, &ft, 0) && ft == want_ft, "NTPTimeToNTFileTime network byte order");
+        CHECK(pF2N(&ft, ntp_out) && ntp_out[0] == ntp_in[0] && ntp_out[1] == ntp_in[1], "NTTimeToNTPTime network byte order roundtrip");
     }
     if (pLoc) {
         CHECK(pLoc(0x0100007Fu /* 127.0.0.1 in net order */) == TRUE, "IsLocalAddress(127.0.0.1)");
+    }
+
+    /* H1: InternalGetIpNetTable2 exact 3-arg (@12 on i386) ABI */
+    {
+        typedef DWORD (WINAPI *ignt2_t)(DWORD, DWORD, void **);
+        typedef void (WINAPI *fmib_t)(void *);
+        ignt2_t pIgnt2 = (ignt2_t)GetProcAddress(hm, "InternalGetIpNetTable2");
+        fmib_t pFreeMib = (fmib_t)GetProcAddress(hm, "FreeMibTable");
+        if (pIgnt2 && pFreeMib) {
+            void *tbl = NULL;
+            DWORD r = pIgnt2(0, 2 /* AF_INET */, &tbl);
+            CHECK(r == 0 && tbl != NULL, "InternalGetIpNetTable2(0, AF_INET, &tbl) r=%lu", (unsigned long)r);
+            if (tbl) pFreeMib(tbl);
+        }
+    }
+
+    /* M3: GetIfEntryFromStack honors idx; InternalGetTcpTable2 / InternalGetTcp6Table2 return properly sized tables */
+    {
+        typedef DWORD (WINAPI *gbi_t)(DWORD, DWORD *);
+        typedef DWORD (WINAPI *gies_t)(void *, DWORD, BOOL);
+        typedef DWORD (WINAPI *itcp_t)(void **, HANDLE, DWORD);
+        gbi_t pGbi = (gbi_t)GetProcAddress(hm, "GetBestInterface");
+        gies_t pGies = (gies_t)GetProcAddress(hm, "GetIfEntryFromStack");
+        itcp_t pTcp2 = (itcp_t)GetProcAddress(hm, "InternalGetTcpTable2");
+        itcp_t pTcp6_2 = (itcp_t)GetProcAddress(hm, "InternalGetTcp6Table2");
+        if (pGbi && pGies) {
+            DWORD lo_idx = 0;
+            if (pGbi(0x0100007Fu, &lo_idx) == 0 && lo_idx != 0) {
+                BYTE row[1024] = {}; /* MIB_IFROW is 860 bytes */
+                DWORD r = pGies(row, lo_idx, FALSE);
+                DWORD got_idx = 0;
+                memcpy(&got_idx, row + 512, 4); /* offsetof(MIB_IFROW, dwIndex) == 512 */
+                CHECK(r == 0 && got_idx == lo_idx, "GetIfEntryFromStack sets dwIndex=%lu (got %lu, r=%lu)",
+                      (unsigned long)lo_idx, (unsigned long)got_idx, (unsigned long)r);
+            }
+        }
+        if (pTcp2 && pTcp6_2) {
+            void *t4 = NULL, *t6 = NULL;
+            CHECK(pTcp2(&t4, GetProcessHeap(), 0) == 0 && t4 != NULL, "InternalGetTcpTable2");
+            CHECK(pTcp6_2(&t6, GetProcessHeap(), 0) == 0 && t6 != NULL, "InternalGetTcp6Table2");
+            if (t4) HeapFree(GetProcessHeap(), 0, t4);
+            if (t6) HeapFree(GetProcessHeap(), 0, t6);
+        }
     }
 }
 
@@ -518,13 +765,18 @@ static void test_rpcrt4(void)
         "I_RpcServerAllocateIpPort", "NdrGetDcomProtocolVersion",
         "char_from_ndr", "short_from_ndr", "long_from_ndr", "NdrMesProcEncodeDecode2"
     };
-    /* 523+ code exports on x64 (520+ on i386 where x64-only NdrClientCall3/Ndr64* omit) + 8 real data-table exports via GetProcAddress */
+    /* L1: NdrClientCall is i386-only -> 522 code exports on x64, 520 on i386 (+ 8 data-table exports via GetProcAddress) */
 #ifdef _WIN64
-    check_dll_eat("rpcrt4.dll", 523, probes, 32);
+    check_dll_eat("rpcrt4.dll", 522, probes, 32);
 #else
     check_dll_eat("rpcrt4.dll", 520, probes, 32);
 #endif
     HMODULE hm = GetModuleHandleA("rpcrt4.dll");
+#ifdef _WIN64
+    CHECK(GetProcAddress(hm, "NdrClientCall") == NULL, "NdrClientCall omitted on x86_64");
+#else
+    CHECK(GetProcAddress(hm, "NdrClientCall") != NULL, "NdrClientCall present on i386");
+#endif
 
     typedef SIZE_T (WINAPI *wlen_t)(const WCHAR *);
     typedef void (WINAPI *wcpy_t)(WCHAR *, const WCHAR *);
@@ -579,6 +831,136 @@ static void test_rpcrt4(void)
         CHECK(m != NULL, "I_RpcRequestMutex");
         pCmu(m);
         pDmu(m);
+    }
+
+    /* C1: Verify 4-byte Windows ULONG writes (no 8-byte LP64 OOB write on x64!) & NdrTypeFlags 4-byte stride */
+    {
+        typedef struct { void *Handle; ULONG DataRep; void *Buffer; UINT BufferLength; } RPC_MSG_MIN_;
+        typedef void (WINAPI *lfn_t)(RPC_MSG_MIN_ *, uint32_t *);
+        typedef void (WINAPI *lfnt_t)(unsigned char **, uint32_t *, int);
+        typedef void (WINAPI *lafn_t)(RPC_MSG_MIN_ *, uint32_t, uint32_t, uint32_t *);
+        typedef uint32_t (WINAPI *ntf_t)(unsigned char);
+        typedef void (WINAPI *ppull_t)(char *, void *, uint32_t, uint32_t *);
+        lfn_t pLfn = (lfn_t)GetProcAddress(hm, "long_from_ndr");
+        lfnt_t pLfnt = (lfnt_t)GetProcAddress(hm, "long_from_ndr_temp");
+        lafn_t pLafn = (lafn_t)GetProcAddress(hm, "long_array_from_ndr");
+        ntf_t pNtf = (ntf_t)GetProcAddress(hm, "NdrGetTypeFlags");
+        ppull_t pPull = (ppull_t)GetProcAddress(hm, "NdrPipePull");
+        const uint32_t *flags_tbl = (const uint32_t *)GetProcAddress(hm, "NdrTypeFlags");
+
+        if (pLfn && pLfnt && pLafn) {
+            uint32_t src = 0x11223344u;
+            RPC_MSG_MIN_ msg = { NULL, 0x10u, &src, 4 };
+            uint32_t out[2] = { 0, 0xDEADBEEFu };
+            pLfn(&msg, &out[0]);
+            CHECK(out[0] == 0x11223344u && out[1] == 0xDEADBEEFu, "long_from_ndr 4-byte write (canary=0x%08x)", out[1]);
+            unsigned char *bp = (unsigned char *)&src;
+            out[0] = 0; out[1] = 0xCAFEBABEu;
+            pLfnt(&bp, &out[0], 0);
+            CHECK(out[0] == 0x11223344u && out[1] == 0xCAFEBABEu, "long_from_ndr_temp 4-byte write (canary=0x%08x)", out[1]);
+            /* Overflow check on i386/x64: lo=0x40000001, hi=0x40000002 must not OOB */
+            pLafn(&msg, 0x40000001u, 0x40000002u, out);
+            CHECK(out[1] == 0xCAFEBABEu, "long_array_from_ndr overflow rejected cleanly");
+        }
+        if (pNtf && flags_tbl) {
+            CHECK(flags_tbl[0x08] == pNtf(0x08) && flags_tbl[0x08] != 0, "NdrTypeFlags 4-byte stride matches NdrGetTypeFlags");
+        }
+        if (pPull) {
+            uint32_t act[2] = { 99, 0xA5A55A5Au };
+            pPull(NULL, NULL, 16, &act[0]);
+            CHECK(act[0] == 0 && act[1] == 0xA5A55A5Au, "NdrPipePull 4-byte write (canary=0x%08x)", act[1]);
+        }
+    }
+
+    /* H2: Reentrant RpcSsDisableAllocate with custom free_fn calling RpcSsFree */
+    {
+        typedef void (WINAPI *scaf_t)(void *(WINAPI *)(SIZE_T), void (WINAPI *)(void *));
+        scaf_t pScaf = (scaf_t)GetProcAddress(hm, "RpcSsSetClientAllocFree");
+        if (pScaf && pEn && pAl && pFr && pDis) {
+            g_rpcss_alloc_fn = pAl;
+            g_rpcss_free_fn = pFr;
+            g_rpcss_custom_freed = 0;
+            pEn();
+            pScaf(test_custom_rpcss_alloc, test_reentrant_rpcss_free);
+            void *p1 = pAl(32);
+            void *p2 = pAl(48);
+            CHECK(p1 != NULL && p2 != NULL, "RpcSsAllocate custom alloc");
+            pDis();
+            CHECK(g_rpcss_custom_freed == 2, "RpcSsDisableAllocate reentrant custom free_fn called twice (%d)", g_rpcss_custom_freed);
+            pScaf(NULL, NULL);
+            g_rpcss_alloc_fn = NULL;
+            g_rpcss_free_fn = NULL;
+        }
+    }
+
+    /* H3: Recursive GlobalMutexRequestExternal / ClearExternal */
+    {
+        typedef void (WINAPI *gmu_t)(void);
+        gmu_t pReq = (gmu_t)GetProcAddress(hm, "GlobalMutexRequestExternal");
+        gmu_t pClr = (gmu_t)GetProcAddress(hm, "GlobalMutexClearExternal");
+        if (pReq && pClr) {
+            pReq();
+            pReq();
+            pClr();
+            pClr();
+            CHECK(1, "GlobalMutexRequestExternal recursive acquisition ok");
+        }
+    }
+
+    /* H4 + L4: RpcErrorAddRecord / Enumeration / ResetEnumeration & I_RpcReallocPipeBuffer bad-ptr */
+    {
+        typedef struct {
+            ULONG Version; LPWSTR ComputerName; ULONG ProcessID;
+            union { SYSTEMTIME SystemTime; FILETIME FileTime; } u;
+            ULONG GeneratingComponent; ULONG Status; USHORT DetectionLocation; USHORT Flags; int NumberOfParameters;
+            BYTE Params[96];
+        } EE_INFO_;
+        typedef struct { ULONG Signature; void *Head; void *CurrentPos; } EE_ENUM_;
+        typedef LONG (WINAPI *eadd_t)(EE_INFO_ *);
+        typedef LONG (WINAPI *eclr_t)(void);
+        typedef LONG (WINAPI *est_t)(EE_ENUM_ *);
+        typedef LONG (WINAPI *enum_t)(EE_ENUM_ *, int *);
+        typedef LONG (WINAPI *erst_t)(EE_ENUM_ *);
+        typedef LONG (WINAPI *eend_t)(EE_ENUM_ *);
+        typedef LONG (WINAPI *rpb_t)(void *, ULONG);
+        typedef LONG (WINAPI *tdga_t)(void *, void **, ULONG *, void **);
+        eadd_t pEAdd = (eadd_t)GetProcAddress(hm, "RpcErrorAddRecord");
+        eclr_t pEClr = (eclr_t)GetProcAddress(hm, "RpcErrorClearInformation");
+        est_t pESt = (est_t)GetProcAddress(hm, "RpcErrorStartEnumeration");
+        enum_t pENum = (enum_t)GetProcAddress(hm, "RpcErrorNumberOfRecords");
+        erst_t pERst = (erst_t)GetProcAddress(hm, "RpcErrorResetEnumeration");
+        eend_t pEEnd = (eend_t)GetProcAddress(hm, "RpcErrorEndEnumeration");
+        rpb_t pRpb = (rpb_t)GetProcAddress(hm, "I_RpcReallocPipeBuffer");
+        tdga_t pTdga = (tdga_t)GetProcAddress(hm, "I_RpcTransDatagramAllocate");
+        if (pEAdd && pEClr && pESt && pENum && pERst && pEEnd) {
+            pEClr();
+            EE_INFO_ rec = {};
+            rec.Version = 1;
+            rec.ComputerName = L"TESTHOST";
+            rec.Status = 5;
+            CHECK(pEAdd(&rec) == 0, "RpcErrorAddRecord");
+            EE_ENUM_ eh = {};
+            int nrec = 0;
+            CHECK(pESt(&eh) == 0 && pENum(&eh, &nrec) == 0 && nrec == 1, "RpcErrorStartEnumeration/NumberOfRecords=%d", nrec);
+            CHECK(pERst(&eh) == 0 && eh.CurrentPos == eh.Head, "RpcErrorResetEnumeration restores CurrentPos==Head");
+            CHECK(pEEnd(&eh) == 0, "RpcErrorEndEnumeration");
+            pEClr();
+        }
+        if (pRpb) {
+            struct { void *Handle; ULONG DataRep; void *Buffer; UINT BufferLength; } bad_msg = { NULL, 0, (void *)(uintptr_t)0x1000, 16 };
+            CHECK(pRpb(&bad_msg, 32) == 87 /* ERROR_INVALID_PARAMETER */, "I_RpcReallocPipeBuffer bad old buffer rejected");
+        }
+        if (pTdga) {
+            void *pkt = NULL, *addr = (void *)(uintptr_t)1;
+            ULONG len = 0;
+            CHECK(pTdga(NULL, &pkt, &len, &addr) == 0 && pkt != NULL && len == 1024 && addr == NULL,
+                  "I_RpcTransDatagramAllocate writes back *len=%lu", (unsigned long)len);
+            if (pkt) {
+                typedef LONG (WINAPI *tdgf_t)(void *, void *);
+                tdgf_t pTdgf = (tdgf_t)GetProcAddress(hm, "I_RpcTransDatagramFree");
+                if (pTdgf) pTdgf(NULL, pkt);
+            }
+        }
     }
 }
 
