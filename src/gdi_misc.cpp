@@ -36,7 +36,15 @@ static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
     ((unlock_t)tt_builtin_lookup("kernel32", "GlobalUnlock"))(mem);
     return br;
 }
-static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old) { (void)h; (void)x; (void)y; (void)old; return FALSE; }   /* does nothing since Windows 2000 */
+static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old)
+{
+    (void)x; (void)y;
+    gdi_guard g;
+    if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (old && !tt_mem_writable(old, sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* Obsolete since Windows 2000: validates DC/out-pointer, leaves *old untouched, returns FALSE. */
+    return FALSE;
+}
 static WINAPI BOOL tt_UpdateColors(HDC h) { return gdi_get_dc(h) != nullptr; }   /* a true colour display: nothing to remap */
 static WINAPI BOOL tt_GdiIsMetaFileDC(HDC h) { gdi_guard g; gdi_obj *o = gdi_get(h); return o && (o->type == G_METADC || o->type == G_ENHMETADC); }
 static WINAPI BOOL tt_GdiIsPlayMetafileDC(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc && dc->playing > 0; }
@@ -464,8 +472,14 @@ static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r)
         if ((r[i] >> 8) != (i & 255)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     return TRUE;
 }
-/* a printer DC spooling as EMF: Titania's printer DCs render each page into a bitmap, so none is */
-static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h) { (void)h; return FALSE; }
+/* a printer DC spooling as EMF: true only if the DC is a valid printing metafile DC */
+static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return FALSE;
+    return (dc->print && dc->mf) ? TRUE : FALSE;
+}
 
 /* COLORADJUSTMENT { caSize, caFlags, caIlluminantIndex, caRed/Green/BlueGamma, caReferenceBlack/White, caContrast,
  * caBrightness, caColorfulness, caRedGreenTint }: kept per DC within the documented ranges (StretchBlt's HALFTONE

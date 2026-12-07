@@ -1659,7 +1659,12 @@ static WINAPI NTSTATUS tt_RtlWow64GetCpuAreaInfo(WOW64_CPURESERVED_ *cpu, ULONG 
 
 static WINAPI NTSTATUS tt_RtlWow64GetCurrentCpuArea(USHORT *machine, void **ctx, void **ctx_ex)
 {
-    (void)machine; (void)ctx; (void)ctx_ex;
+    if (machine && !tt_mem_writable(machine, sizeof(*machine))) return ST_ACCESS_VIOLATION;
+    if (ctx && !tt_mem_writable(ctx, sizeof(*ctx))) return ST_ACCESS_VIOLATION;
+    if (ctx_ex && !tt_mem_writable(ctx_ex, sizeof(*ctx_ex))) return ST_ACCESS_VIOLATION;
+    if (machine) *machine = 0;
+    if (ctx) *ctx = nullptr;
+    if (ctx_ex) *ctx_ex = nullptr;
     /* Native x64 / standalone i386 threads have no WOW64 CPU area */
     return ST_NOT_SUPPORTED;
 }

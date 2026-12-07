@@ -1190,7 +1190,21 @@ static WINAPI BOOL tt_wglUseFontOutlinesA(HDC dc, DWORD a, DWORD b, DWORD c, flo
  * The palette calls use the DC's pixel format: none set gives ERROR_INVALID_PIXEL_FORMAT. */
 static WINAPI BOOL tt_wglDescribeLayerPlane(HDC dc, int fmt, int plane, UINT n, void *out)
 {
-    (void)dc; (void)fmt; (void)plane; (void)n; (void)out;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!out || n < 32u /* sizeof(LAYERPLANEDESCRIPTOR) */ || !tt_mem_writable(out, n)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    int max_fmt = tt_wglDescribePixelFormat(dc, 1, 0, nullptr);
+    if (fmt <= 0 || (max_fmt > 0 && fmt > max_fmt)) {
+        tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
+        return FALSE;
+    }
+    if (plane == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* EGL configs expose 0 overlay/underlay planes, so no layer plane index exists */
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }

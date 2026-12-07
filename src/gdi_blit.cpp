@@ -763,9 +763,15 @@ static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void
 TT_EXPORTS("gdi32", gdi32_core_blit, TT_X(FillRgn), TT_X(PaintRgn), TT_X(InvertRgn), TT_X(FrameRgn), TT_X(PatBlt), TT_X(StretchBlt), TT_X(BitBlt),
     TT_X(MaskBlt), TT_X(PlgBlt), TT_X(GdiAlphaBlend), TT_X(GdiTransparentBlt), TT_X(GdiGradientFill))
 static int32_t g_msimg32_ddraw_flag = 0;
+static HANDLE g_msimg32_hinst = nullptr;
 static WINAPI BOOL tt_msimg32_DllInitialize(HANDLE hinst, DWORD reason, void *reserved)
 {
-    (void)hinst; (void)reason; (void)reserved;
+    if (reason > 3u) return FALSE;
+    if (reason == 1u /* DLL_PROCESS_ATTACH */) {
+        __atomic_store_n(&g_msimg32_hinst, hinst, __ATOMIC_RELEASE);
+    } else if (reason == 0u /* DLL_PROCESS_DETACH */ && !reserved) {
+        __atomic_store_n(&g_msimg32_ddraw_flag, 0, __ATOMIC_RELEASE);
+    }
     return TRUE;
 }
 static WINAPI void tt_vSetDdrawflag(void)

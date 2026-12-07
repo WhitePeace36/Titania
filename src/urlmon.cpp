@@ -19,6 +19,7 @@
 #include "com.h"
 #include "oleauto.h"
 #include "com_moniker.h"
+#include <map>
 #include <memory>
 #include <pthread.h>
 #include <stddef.h>
@@ -331,6 +332,7 @@ static WINAPI HRESULT tt_RegisterFormatEnumerator(ttcom::IBindCtx *pBC, IEnumFOR
 static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR *szURL, ttcom::IMoniker **ppmk, DWORD dwFlags);
 static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_ *pstgmedDest);
 static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo);
+static WINAPI HRESULT tt_GetClassFileOrMime(ttcom::IBindCtx *pBC, const WCHAR *szFilename, void *pBuffer, DWORD cbSize, const WCHAR *szMime, DWORD dwReserved, GUID *pclsid);
 
 namespace {
 
@@ -5002,6 +5004,34 @@ static WINAPI HRESULT tt_UrlMkSetSessionOption(DWORD dwOption, void *pBuffer, DW
     return E_INVALIDARG_;
 }
 
+struct HIT_LOGGING_INFO_ {
+    DWORD dwStructSize;
+    char *lpszLoggedUrlName;
+    WORD StartTime[8];
+    WORD EndTime[8];
+    char *lpszExtendedInfo;
+};
+static_assert(sizeof(HIT_LOGGING_INFO_) == (TT_64 ? 56 : 44));
+
+static pthread_mutex_t g_urlmon_ext_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::map<std::string, WORD> g_media_type_cf;
+static std::map<std::pair<void *, std::string>, GUID> g_media_type_cls;
+struct SoftDistAdState {
+    DWORD ad_state = 0;
+    DWORD ver_ms = 0;
+    DWORD ver_ls = 0;
+};
+static std::map<std::u16string, SoftDistAdState> g_softdist_ads;
+static std::vector<std::string> g_hit_log_urls;
+static DWORD g_zones_reinit_gen = 1;
+
+static std::string to_lower_ascii_str(const std::string &s)
+{
+    std::string out = s;
+    for (char &c : out) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    return out;
+}
+
 static WINAPI HRESULT tt_RegisterMediaTypes(UINT ctypes, const char *const *rgszTypes, WORD *rgcfTypes)
 {
     if (ctypes == 0 || !rgszTypes || !rgcfTypes) return E_INVALIDARG_;
@@ -5022,8 +5052,94 @@ static WINAPI HRESULT tt_RegisterMediaTypes(UINT ctypes, const char *const *rgsz
         if (!cf) return E_FAIL_;
         WORD w = (WORD)cf;
         memcpy(rgcfTypes + i, &w, sizeof w);
+        pthread_mutex_lock(&g_urlmon_ext_lock);
+        g_media_type_cf[to_lower_ascii_str(name_s)] = w;
+        pthread_mutex_unlock(&g_urlmon_ext_lock);
     }
     return S_OK;
+}
+
+static WINAPI HRESULT tt_FindMediaType(const char *rgszTypes, WORD *rgcfTypes)
+{
+    if (!rgszTypes || !rgcfTypes) return E_INVALIDARG_;
+    if (!tt_mem_writable(rgcfTypes, sizeof(WORD))) return E_POINTER;
+    std::string name_s;
+    if (!read_guest_astr(rgszTypes, name_s) || name_s.empty()) return E_INVALIDARG_;
+    std::string low = to_lower_ascii_str(name_s);
+    {
+        pthread_mutex_lock(&g_urlmon_ext_lock);
+        auto it = g_media_type_cf.find(low);
+        if (it != g_media_type_cf.end()) {
+            WORD w = it->second;
+            pthread_mutex_unlock(&g_urlmon_ext_lock);
+            memcpy(rgcfTypes, &w, sizeof w);
+            return S_OK;
+        }
+        pthread_mutex_unlock(&g_urlmon_ext_lock);
+    }
+    auto regcf = api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA");
+    if (!regcf) return E_FAIL_;
+    UINT cf = regcf(name_s.c_str());
+    if (!cf) return E_FAIL_;
+    WORD w = (WORD)cf;
+    memcpy(rgcfTypes, &w, sizeof w);
+    pthread_mutex_lock(&g_urlmon_ext_lock);
+    g_media_type_cf[low] = w;
+    pthread_mutex_unlock(&g_urlmon_ext_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_RegisterMediaTypeClass(ttcom::IBindCtx *pBC, UINT ctypes, const char *const *rgszTypes,
+                                                const GUID *rgclsID, DWORD reserved)
+{
+    if (reserved != 0 || ctypes == 0 || !rgszTypes || !rgclsID) return E_INVALIDARG_;
+    size_t ptr_bytes = 0, cls_bytes = 0;
+    if (!tt::checked_mul((size_t)ctypes, sizeof(const char *), &ptr_bytes) || !tt_mem_readable(rgszTypes, ptr_bytes))
+        return E_POINTER;
+    if (!tt::checked_mul((size_t)ctypes, sizeof(GUID), &cls_bytes) || !tt_mem_readable(rgclsID, cls_bytes))
+        return E_POINTER;
+    std::vector<std::pair<std::string, GUID>> items;
+    items.reserve(ctypes);
+    for (UINT i = 0; i < ctypes; i++) {
+        const char *name = nullptr;
+        memcpy(&name, rgszTypes + i, sizeof name);
+        if (!name) return E_INVALIDARG_;
+        std::string s;
+        if (!read_guest_astr(name, s) || s.empty()) return E_POINTER;
+        GUID g = {};
+        memcpy(&g, rgclsID + i, sizeof g);
+        items.emplace_back(to_lower_ascii_str(s), g);
+    }
+    pthread_mutex_lock(&g_urlmon_ext_lock);
+    for (const auto &it : items)
+        g_media_type_cls[{ (void *)pBC, it.first }] = it.second;
+    pthread_mutex_unlock(&g_urlmon_ext_lock);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_FindMediaTypeClass(ttcom::IBindCtx *pBC, const char *szType, GUID *pclsID, DWORD reserved)
+{
+    if (reserved != 0 || !szType || !pclsID) return E_INVALIDARG_;
+    if (!tt_mem_writable(pclsID, sizeof(GUID))) return E_POINTER;
+    memset(pclsID, 0, sizeof(GUID));
+    std::string type_s;
+    if (!read_guest_astr(szType, type_s) || type_s.empty()) return E_INVALIDARG_;
+    std::string low = to_lower_ascii_str(type_s);
+    {
+        pthread_mutex_lock(&g_urlmon_ext_lock);
+        auto it = g_media_type_cls.find({ (void *)pBC, low });
+        if (it == g_media_type_cls.end() && pBC != nullptr)
+            it = g_media_type_cls.find({ nullptr, low });
+        if (it != g_media_type_cls.end()) {
+            GUID g = it->second;
+            pthread_mutex_unlock(&g_urlmon_ext_lock);
+            memcpy(pclsID, &g, sizeof g);
+            return S_OK;
+        }
+        pthread_mutex_unlock(&g_urlmon_ext_lock);
+    }
+    std::u16string wtype = ascii_to_u16(type_s.c_str());
+    return tt_GetClassFileOrMime(pBC, nullptr, nullptr, 0, (const WCHAR *)wtype.c_str(), 0, pclsID);
 }
 
 static WINAPI HRESULT tt_GetClassFileOrMime(ttcom::IBindCtx *pBC, const WCHAR *szFilename, void *pBuffer, DWORD cbSize,
@@ -5250,7 +5366,29 @@ static WINAPI HRESULT tt_GetSoftwareUpdateInfo(const WCHAR *szDistUnit, SOFTDIST
     if (sz < sizeof(SOFTDISTINFO_) || !tt_mem_writable(psdi, sizeof(SOFTDISTINFO_))) return E_INVALIDARG_;
     std::u16string unit;
     if (!read_guest_wstr(szDistUnit, unit)) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_urlmon_ext_lock);
+    auto it = g_softdist_ads.find(unit);
+    if (it != g_softdist_ads.end()) {
+        psdi->dwAdState = it->second.ad_state;
+        psdi->dwAdvertisedVersionMS = it->second.ver_ms;
+        psdi->dwAdvertisedVersionLS = it->second.ver_ls;
+        pthread_mutex_unlock(&g_urlmon_ext_lock);
+        return S_OK;
+    }
+    pthread_mutex_unlock(&g_urlmon_ext_lock);
     return S_FALSE;
+}
+
+static WINAPI HRESULT tt_SetSoftwareUpdateAdvertisementState(const WCHAR *szDistUnit, DWORD dwAdState,
+                                                             DWORD dwAdvertisedVersionMS, DWORD dwAdvertisedVersionLS)
+{
+    if (!szDistUnit || dwAdState > 3u) return E_INVALIDARG_;
+    std::u16string unit;
+    if (!read_guest_wstr(szDistUnit, unit) || unit.empty()) return E_INVALIDARG_;
+    pthread_mutex_lock(&g_urlmon_ext_lock);
+    g_softdist_ads[unit] = SoftDistAdState{ dwAdState, dwAdvertisedVersionMS, dwAdvertisedVersionLS };
+    pthread_mutex_unlock(&g_urlmon_ext_lock);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_Extract(void *dest, const char *szCabName)
@@ -5439,6 +5577,257 @@ static WINAPI HRESULT tt_URLOpenPullStreamW(tt::IUnknown *pCaller, const WCHAR *
     HRESULT hr = url_open_stream_impl(szURL, 0x1 | 0x80 /* BINDF_ASYNCHRONOUS | BINDF_PULLDATA */, lpfnCB, &stm);
     if (stm) stm->Release();
     return hr;
+}
+
+static WINAPI HRESULT tt_URLOpenPullStreamA(tt::IUnknown *pCaller, const char *szURL, DWORD dwReserved,
+                                            IBindStatusCallback_ *lpfnCB)
+{
+    if (!szURL) return E_INVALIDARG_;
+    std::u16string wurl;
+    if (!acp_to_u16_um(szURL, wurl)) return E_INVALIDARG_;
+    return tt_URLOpenPullStreamW(pCaller, (const WCHAR *)wurl.c_str(), dwReserved, lpfnCB);
+}
+
+static WINAPI HRESULT tt_URLDownloadW(tt::IUnknown *pCaller, const WCHAR *szURL, DWORD dwType,
+                                      IBindStatusCallback_ *lpfnCB, DWORD dwReserved)
+{
+    (void)pCaller; (void)dwType; (void)dwReserved;
+    if (!szURL) return E_INVALIDARG_;
+    IStream_um *stm = nullptr;
+    HRESULT hr = url_open_stream_impl(szURL, 0, lpfnCB, &stm);
+    if (stm) stm->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_URLDownloadA(tt::IUnknown *pCaller, const char *szURL, DWORD dwType,
+                                      IBindStatusCallback_ *lpfnCB, DWORD dwReserved)
+{
+    if (!szURL) return E_INVALIDARG_;
+    std::u16string wurl;
+    if (!acp_to_u16_um(szURL, wurl)) return E_INVALIDARG_;
+    return tt_URLDownloadW(pCaller, (const WCHAR *)wurl.c_str(), dwType, lpfnCB, dwReserved);
+}
+
+static WINAPI HRESULT tt_AsyncGetClassBits(const GUID *rclsid, const WCHAR *pszTYPE, const WCHAR *pszExt,
+                                           DWORD dwFileVersionMS, DWORD dwFileVersionLS, const WCHAR *pszCodeBase,
+                                           ttcom::IBindCtx *pbc, DWORD dwClassContext, void *pvReserved,
+                                           const GUID *riid, DWORD flags)
+{
+    (void)dwFileVersionMS; (void)dwFileVersionLS; (void)pbc; (void)dwClassContext; (void)flags;
+    if (pvReserved != nullptr) return E_INVALIDARG_;
+    if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID))) return E_INVALIDARG_;
+    if (riid && !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    std::u16string tmp;
+    if (pszTYPE && !read_guest_wstr(pszTYPE, tmp)) return E_INVALIDARG_;
+    if (pszExt && !read_guest_wstr(pszExt, tmp)) return E_INVALIDARG_;
+    if (pszCodeBase && !read_guest_wstr(pszCodeBase, tmp)) return E_INVALIDARG_;
+    /* Check whether class is already locally registered */
+    auto cogco = api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject");
+    if (cogco) {
+        void *cf = nullptr;
+        static const GUID kIUnk = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        HRESULT hr = cogco(rclsid, dwClassContext ? dwClassContext : 1 /* CLSCTX_INPROC_SERVER */, nullptr, riid ? riid : &kIUnk, &cf);
+        if (SUCCEEDED(hr) && cf) {
+            static_cast<tt::IUnknown *>(cf)->Release();
+            return S_OK;
+        }
+    }
+    return (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
+}
+
+static WINAPI DWORD tt_CDLGetLongPathNameW(WCHAR *lpszLongPath, const WCHAR *lpszShortPath, DWORD cchBuffer)
+{
+    if (!lpszShortPath) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::u16string short_s;
+    if (!read_guest_wstr(lpszShortPath, short_s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (cchBuffer > 0) {
+        size_t bytes = 0;
+        if (!lpszLongPath || !tt::checked_mul((size_t)cchBuffer, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpszLongPath, bytes)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    auto glpn = api<DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD)>("kernel32", "GetLongPathNameW");
+    if (glpn) {
+        DWORD r = glpn((const WCHAR *)short_s.c_str(), lpszLongPath, cchBuffer);
+        if (r > 0) return r;
+    }
+    /* Fallback: return short path unchanged when file is absent */
+    DWORD need = (DWORD)(short_s.size() + 1);
+    if (!lpszLongPath || cchBuffer < need) return need;
+    if (!short_s.empty()) memcpy(lpszLongPath, short_s.data(), short_s.size() * sizeof(WCHAR));
+    lpszLongPath[short_s.size()] = 0;
+    return (DWORD)short_s.size();
+}
+
+static WINAPI DWORD tt_CDLGetLongPathNameA(char *lpszLongPath, const char *lpszShortPath, DWORD cchBuffer)
+{
+    if (!lpszShortPath) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    std::string short_s;
+    if (!read_guest_astr(lpszShortPath, short_s)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (cchBuffer > 0 && (!lpszLongPath || !tt_mem_writable(lpszLongPath, cchBuffer))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    auto glpn = api<DWORD (WINAPI *)(const char *, char *, DWORD)>("kernel32", "GetLongPathNameA");
+    if (glpn) {
+        DWORD r = glpn(short_s.c_str(), lpszLongPath, cchBuffer);
+        if (r > 0) return r;
+    }
+    DWORD need = (DWORD)(short_s.size() + 1);
+    if (!lpszLongPath || cchBuffer < need) return need;
+    memcpy(lpszLongPath, short_s.c_str(), need);
+    return (DWORD)short_s.size();
+}
+
+static WINAPI HRESULT tt_CoInstall(ttcom::IBindCtx *pbc, DWORD dwFlags, uCLSSPEC_ *pClassSpec,
+                                   void *pQuery, WCHAR *pszCodeBase)
+{
+    (void)pbc; (void)dwFlags; (void)pQuery;
+    if (!pClassSpec || !tt_mem_readable(pClassSpec, sizeof(uCLSSPEC_))) return E_INVALIDARG_;
+    if (pszCodeBase) {
+        std::u16string cb;
+        if (!read_guest_wstr(pszCodeBase, cb)) return E_INVALIDARG_;
+    }
+    uCLSSPEC_ spec = {};
+    memcpy(&spec, pClassSpec, sizeof spec);
+    if (spec.tyspec == 0 /* TYSPEC_CLSID */) {
+        auto cogco = api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject");
+        if (cogco) {
+            void *cf = nullptr;
+            static const GUID kIUnk = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+            HRESULT hr = cogco(&spec.tagged_union.clsid, 1, nullptr, &kIUnk, &cf);
+            if (SUCCEEDED(hr) && cf) {
+                static_cast<tt::IUnknown *>(cf)->Release();
+                return S_OK;
+            }
+        }
+    }
+    return (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
+}
+
+static WINAPI HRESULT tt_PrivateCoInstall(ttcom::IBindCtx *pbc, DWORD dwFlags, uCLSSPEC_ *pClassSpec,
+                                          void *pQuery, WCHAR *pszCodeBase)
+{
+    return tt_CoInstall(pbc, dwFlags, pClassSpec, pQuery, pszCodeBase);
+}
+
+static WINAPI HRESULT tt_GetClassURL(const WCHAR *szURL, GUID *pClsID)
+{
+    if (!szURL || !pClsID) return E_INVALIDARG_;
+    if (!tt_mem_writable(pClsID, sizeof(GUID))) return E_POINTER;
+    return tt_GetClassFileOrMime(nullptr, szURL, nullptr, 0, nullptr, 0, pClsID);
+}
+
+static WINAPI HRESULT tt_GetComponentIDFromCLSSPEC(uCLSSPEC_ *pClassspec, char **ppszComponentID)
+{
+    if (!pClassspec || !ppszComponentID) return E_INVALIDARG_;
+    if (!tt_mem_readable(pClassspec, sizeof(uCLSSPEC_))) return E_POINTER;
+    if (!tt_mem_writable(ppszComponentID, sizeof(*ppszComponentID))) return E_POINTER;
+    *ppszComponentID = nullptr;
+    uCLSSPEC_ spec = {};
+    memcpy(&spec, pClassspec, sizeof spec);
+    std::string id;
+    if (spec.tyspec == 0 /* TYSPEC_CLSID */) {
+        const GUID &g = spec.tagged_union.clsid;
+        char buf[64];
+        snprintf(buf, sizeof buf, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                 (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
+                 g.d4[0], g.d4[1], g.d4[2], g.d4[3],
+                 g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+        id = buf;
+    } else if (spec.tyspec == 1 || spec.tyspec == 2 || spec.tyspec == 3 || spec.tyspec == 4) {
+        const WCHAR *ws = spec.tagged_union.pFileExt;
+        std::u16string u;
+        if (!ws || !read_guest_wstr(ws, u) || u.empty()) return E_INVALIDARG_;
+        id = ascii_lower((const WCHAR *)u.c_str(), u.size());
+    } else {
+        return E_INVALIDARG_;
+    }
+    auto alloc = api<void *(WINAPI *)(size_t)>("ole32", "CoTaskMemAlloc");
+    if (!alloc) return E_OUTOFMEMORY_;
+    char *out = (char *)alloc(id.size() + 1);
+    if (!out) return E_OUTOFMEMORY_;
+    memcpy(out, id.c_str(), id.size() + 1);
+    *ppszComponentID = out;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetMarkOfTheWeb(const char *pszUrl, const char *pszFile, DWORD dwFlags, char **ppszMark)
+{
+    (void)pszFile; (void)dwFlags;
+    if (!pszUrl || !ppszMark) return E_INVALIDARG_;
+    if (!tt_mem_writable(ppszMark, sizeof(*ppszMark))) return E_POINTER;
+    *ppszMark = nullptr;
+    std::string url;
+    if (!read_guest_astr(pszUrl, url) || url.empty() || url.size() > 9999) return E_INVALIDARG_;
+    char hdr[64];
+    snprintf(hdr, sizeof hdr, "<!-- saved from url=(%04u)", (unsigned)url.size());
+    std::string mark = std::string(hdr) + url + " -->\r\n";
+    auto alloc = api<void *(WINAPI *)(size_t)>("ole32", "CoTaskMemAlloc");
+    if (!alloc) return E_OUTOFMEMORY_;
+    char *out = (char *)alloc(mark.size() + 1);
+    if (!out) return E_OUTOFMEMORY_;
+    memcpy(out, mark.c_str(), mark.size() + 1);
+    *ppszMark = out;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_IEInstallScope(DWORD *pdwScope)
+{
+    if (!pdwScope || !tt_mem_writable(pdwScope, sizeof(*pdwScope))) return E_INVALIDARG_;
+    *pdwScope = 1u; /* INSTALLSCOPE_MACHINE / GLOBAL */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_IsJITInProgress(void)
+{
+    return S_FALSE;
+}
+
+static WINAPI DWORD tt_UrlMkBuildVersion(void)
+{
+    return 0x000B0000u; /* IE 11 / Win10 urlmon build version */
+}
+
+static WINAPI BOOL tt_WriteHitLogging(const HIT_LOGGING_INFO_ *lpLogginginfo)
+{
+    if (!lpLogginginfo || !tt_mem_readable(lpLogginginfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD sz = 0;
+    memcpy(&sz, &lpLogginginfo->dwStructSize, sizeof sz);
+    if (sz < sizeof(HIT_LOGGING_INFO_) || !tt_mem_readable(lpLogginginfo, sizeof(HIT_LOGGING_INFO_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    HIT_LOGGING_INFO_ info = {};
+    memcpy(&info, lpLogginginfo, sizeof info);
+    std::string url;
+    if (!info.lpszLoggedUrlName || !read_guest_astr(info.lpszLoggedUrlName, url) || url.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (info.lpszExtendedInfo) {
+        std::string ext;
+        if (!read_guest_astr(info.lpszExtendedInfo, ext)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    pthread_mutex_lock(&g_urlmon_ext_lock);
+    if (g_hit_log_urls.size() >= 64) g_hit_log_urls.erase(g_hit_log_urls.begin());
+    g_hit_log_urls.push_back(std::move(url));
+    pthread_mutex_unlock(&g_urlmon_ext_lock);
+    return TRUE;
+}
+
+static WINAPI HRESULT tt_ZonesReInit(DWORD dwReserved)
+{
+    if (dwReserved != 0) return E_INVALIDARG_;
+    __atomic_add_fetch(&g_zones_reinit_gen, 1, __ATOMIC_ACQ_REL);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_URLDownloadToFileW(tt::IUnknown *pCaller, const WCHAR *szURL, const WCHAR *szFileName,
@@ -5649,8 +6038,28 @@ TT_EXPORTS("urlmon", urlmon_mime,
     TT_X(URLOpenBlockingStreamW),
     TT_X(URLOpenStreamA),
     TT_X(URLOpenStreamW),
+    TT_X(URLOpenPullStreamA),
     TT_X(URLOpenPullStreamW),
+    TT_X(URLDownloadA),
+    TT_X(URLDownloadW),
     TT_X(URLDownloadToFileA),
     TT_X(URLDownloadToFileW),
     TT_X(URLDownloadToCacheFileA),
-    TT_X(URLDownloadToCacheFileW))
+    TT_X(URLDownloadToCacheFileW),
+    TT_X(AsyncGetClassBits),
+    TT_X(CDLGetLongPathNameA),
+    TT_X(CDLGetLongPathNameW),
+    TT_X(CoInstall),
+    TT_X(PrivateCoInstall),
+    TT_X(FindMediaType),
+    TT_X(FindMediaTypeClass),
+    TT_X(RegisterMediaTypeClass),
+    TT_X(GetClassURL),
+    TT_X(GetComponentIDFromCLSSPEC),
+    TT_X(GetMarkOfTheWeb),
+    TT_X(IEInstallScope),
+    TT_X(IsJITInProgress),
+    TT_X(SetSoftwareUpdateAdvertisementState),
+    TT_X(UrlMkBuildVersion),
+    TT_X(WriteHitLogging),
+    TT_X(ZonesReInit))

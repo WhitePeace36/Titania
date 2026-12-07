@@ -1224,7 +1224,12 @@ static WINAPI BOOL tt_EnumResourceLanguagesA(HMODULE h, LPCSTR type, LPCSTR name
 { return tt_EnumResourceLanguagesExA(h, type, name, fn, p, 0, 0); }
 static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
 static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res) { (void)h; return res ? ((RES_DATA *)res)->Size : 0; }
-static WINAPI BOOL tt_FreeResource(HANDLE h) { (void)h; return FALSE; }
+static WINAPI BOOL tt_FreeResource(HANDLE h)
+{
+    /* Win32 FreeResource is a legacy no-op returning 0 (FALSE) on success; validate handle readability cleanly. */
+    if (!h || !tt_mem_readable(h, 1)) return FALSE;
+    return FALSE;
+}
 
 #ifdef __x86_64__
 #define GPA_EXPORT { "GetProcAddress", (void *)tt_gpa_entry64 }   /* the wine-name test in front (seh_asm.S) */

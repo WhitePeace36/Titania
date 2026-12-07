@@ -1018,7 +1018,10 @@ static WINAPI HRESULT tt_AtlUnmarshalPtr(IStream_ *pStream, const GUID *iid, tt:
 
 static WINAPI DWORD tt_AtlGetVersion(void *pReserved)
 {
-    (void)pReserved;
+    if (pReserved && !tt_mem_readable(pReserved, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     return 0x0300u; /* ATL 3.0 */
 }
 

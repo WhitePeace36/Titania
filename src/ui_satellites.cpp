@@ -41,9 +41,19 @@ std::set<HDC> dci_providers;
 std::set<WinWatchObj *> dci_watches;
 } /* anonymous namespace */
 
+static HINSTANCE g_dci_hinst = nullptr;
+
 static WINAPI BOOL tt_DllEntryPoint(HINSTANCE hinst, DWORD reason, void *reserved)
 {
-    (void)hinst; (void)reason; (void)reserved;
+    if (reason > 3u) return FALSE;
+    if (reason == 1u /* DLL_PROCESS_ATTACH */) {
+        std::lock_guard<std::mutex> g(dci_mu);
+        g_dci_hinst = hinst;
+    } else if (reason == 0u /* DLL_PROCESS_DETACH */ && !reserved) {
+        std::lock_guard<std::mutex> g(dci_mu);
+        for (WinWatchObj *w : dci_watches) delete w;
+        dci_watches.clear();
+    }
     return TRUE;
 }
 

@@ -650,16 +650,43 @@ static WINAPI DWORD tt_GetFirmwareEnvironmentVariableW(const WCHAR *name, const 
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableExA(const char *name, const char *guid, void *buf, DWORD size, DWORD *attrs)
 { tt::A16 n(name), g(guid); return fw_get(n, g, buf, size, attrs); }
 static WINAPI DWORD tt_GetFirmwareEnvironmentVariableA(const char *name, const char *guid, void *buf, DWORD size) { return tt_GetFirmwareEnvironmentVariableExA(name, guid, buf, size, NULL); }
-/* writing EFI variables is the host's business: never from a Windows program */
-static BOOL fw_set(void)
+/* writing EFI variables is the host's business: validate UEFI, privilege, and arguments in Windows order, then refuse */
+static BOOL fw_set(const WCHAR *name, const WCHAR *guid, const void *val, DWORD size)
 {
-    tt_set_last_error(!uefi() ? ERROR_INVALID_FUNCTION : !tt_privilege_enabled(22) ? ERROR_PRIVILEGE_NOT_HELD_ : ERROR_ACCESS_DENIED);
+    if (!uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
+    if (!name || !guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(name, sizeof(WCHAR)) || !tt_mem_readable(guid, sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (size > 0 && (!val || !tt_mem_readable(val, size))) {
+        tt_set_last_error(val ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::U8 n(name), g(guid);
+    if (!*n.c_str() || !*g.c_str()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string gs = g.c_str();
+    if (gs.size() == 38 && gs.front() == '{' && gs.back() == '}') gs = gs.substr(1, 36);
+    if (gs.size() != 36 || gs[8] != '-' || gs[13] != '-' || gs[18] != '-' || gs[23] != '-') {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_ACCESS_DENIED);
     return FALSE;
 }
-static WINAPI BOOL tt_SetFirmwareEnvironmentVariableW(const WCHAR *n, const WCHAR *g, void *v, DWORD s) { (void)n; (void)g; (void)v; (void)s; return fw_set(); }
-static WINAPI BOOL tt_SetFirmwareEnvironmentVariableA(const char *n, const char *g, void *v, DWORD s) { (void)n; (void)g; (void)v; (void)s; return fw_set(); }
-static WINAPI BOOL tt_SetFirmwareEnvironmentVariableExW(const WCHAR *n, const WCHAR *g, void *v, DWORD s, DWORD a) { (void)n; (void)g; (void)v; (void)s; (void)a; return fw_set(); }
-static WINAPI BOOL tt_SetFirmwareEnvironmentVariableExA(const char *n, const char *g, void *v, DWORD s, DWORD a) { (void)n; (void)g; (void)v; (void)s; (void)a; return fw_set(); }
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableW(const WCHAR *n, const WCHAR *g, void *v, DWORD s) { return fw_set(n, g, v, s); }
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableA(const char *n, const char *g, void *v, DWORD s)
+{
+    if (!uefi()) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    if (!tt_privilege_enabled(22)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD_); return FALSE; }
+    if (!n || !g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(n, 1) || !tt_mem_readable(g, 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    tt::A16 nw(n), gw(g);
+    return fw_set(nw, gw, v, s);
+}
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableExW(const WCHAR *n, const WCHAR *g, void *v, DWORD s, DWORD a) { (void)a; return fw_set(n, g, v, s); }
+static WINAPI BOOL tt_SetFirmwareEnvironmentVariableExA(const char *n, const char *g, void *v, DWORD s, DWORD a) { (void)a; return tt_SetFirmwareEnvironmentVariableA(n, g, v, s); }
 
 TT_EXPORTS("kernel32", firmware, TT_X(IsSystemResumeAutomatic), TT_X(GetFirmwareEnvironmentVariableW),
     TT_X(GetFirmwareEnvironmentVariableA), TT_X(GetFirmwareEnvironmentVariableExW), TT_X(GetFirmwareEnvironmentVariableExA),

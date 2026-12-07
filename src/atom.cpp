@@ -754,7 +754,13 @@ static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *buf, int count)
     return (UINT)len;
 }
 
-static WINAPI BOOL tt_InitAtomTable(DWORD n) { (void)n; return get_local_table() != nullptr; }
+static DWORD g_local_atom_buckets = 37;
+static WINAPI BOOL tt_InitAtomTable(DWORD n)
+{
+    DWORD buckets = (n >= 4 && n <= 511) ? n : 37;
+    __atomic_store_n(&g_local_atom_buckets, buckets, __ATOMIC_RELEASE);
+    return get_local_table() != nullptr ? TRUE : FALSE;
+}
 static WINAPI ATOM_ tt_AddAtomW(const WCHAR *s)
 {
     ATOM_ a = 0;

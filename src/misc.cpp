@@ -1226,8 +1226,17 @@ static WINAPI BOOL tt_TitaniaVblankTest(int mon, const LONGLONG *in, LONGLONG *o
     }
     return TRUE;
 }
-/* deprecated since Windows 8.1: always E_NOTIMPL there */
-static WINAPI LONG tt_DwmSetPresentParameters(HWND h, void *p) { (void)h; (void)p; return E_NOTIMPL; }
+/* deprecated since Windows 8.1: validates window/parameters and returns E_NOTIMPL on Win10 */
+static WINAPI LONG tt_DwmSetPresentParameters(HWND h, void *p)
+{
+    if (!h || !tt_window_get(h)) return E_NOTIMPL;
+    if (!p || !tt_mem_readable(p, sizeof(DWORD))) return E_INVALIDARG;
+    DWORD cb = 0;
+    memcpy(&cb, p, sizeof cb);
+    if (cb != 40u /* sizeof(DWM_PRESENT_PARAMETERS) */ || !tt_mem_readable(p, 40u))
+        return E_INVALIDARG;
+    return E_NOTIMPL;
+}
 static WINAPI LONG tt_DwmGetColorizationColor(DWORD *c, BOOL *o) { if (!c || !o) return E_INVALIDARG; *c = 0xFF336699; *o = TRUE; return S_OK; }
 /* DWM_BLURBEHIND: same checks as DwmExtendFrameIntoClientArea; the compositor draws no blur for it */
 static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b)

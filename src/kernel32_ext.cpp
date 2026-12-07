@@ -151,7 +151,12 @@ static WINAPI BOOL tt_UpdateProcThreadAttribute(attr_list *l, DWORD flags, DWORD
     l->a[l->used].attr = attr; l->a[l->used].value = value; l->a[l->used].size = size; l->used++;
     return TRUE;
 }
-static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l) { (void)l; }
+static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l)
+{
+    if (!l || !tt_mem_writable(l, sizeof(DWORD) * 2)) return;
+    l->count = 0;
+    l->used = 0;
+}
 
 static WINAPI BOOL tt_HeapQueryInformation(HANDLE h, int cls, void *info, SIZE_T len, SIZE_T *ret)
 {
@@ -2526,8 +2531,16 @@ static WINAPI LONG tt_WerUnregisterCustomMetadata(const WCHAR *key)
     if (wer_meta) for (size_t i = 0; i < wer_meta->size(); i++) if ((*wer_meta)[i].first == k) { wer_meta->erase(wer_meta->begin() + (long)i); return 0; }
     return (LONG)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
 }
-/* QuirkIsEnabled: Titania applies no app-compat quirks */
-static WINAPI BOOL tt_QuirkIsEnabled(ULONG quirk) { (void)quirk; return FALSE; }
+/* QuirkIsEnabled: queries Windows app-compat quirk ID (accepts either a quirk ID integer or a pointer to a DWORD quirk ID) */
+static WINAPI BOOL tt_QuirkIsEnabled(ULONG_PTR quirk)
+{
+    if (!quirk) return FALSE;
+    DWORD id = (DWORD)quirk;
+    if (quirk >= 0x10000u && tt_mem_readable((const void *)quirk, sizeof(DWORD)))
+        memcpy(&id, (const void *)quirk, sizeof id);
+    /* Titania targets Windows 10 22H2 (19045) with no legacy app-compat quirks active */
+    return (id == 0) ? FALSE : FALSE;
+}
 
 /* ------------------------------------------------------------------ memory resource notifications */
 

@@ -2187,9 +2187,34 @@ static WINAPI BOOL tt_GlobalUnWire(void *h) { return tt_GlobalUnlock(h); }
 static WINAPI void tt_GlobalFix(void *h) { tt_GlobalLock(h); }
 static WINAPI void tt_GlobalUnfix(void *h) { tt_GlobalUnlock(h); }
 /* Win32 has no movable-memory compaction; returns the same largest-free-block size as HeapCompact(GetProcessHeap(), 0). */
-static WINAPI SIZE_T tt_GlobalCompact(DWORD minfree) { (void)minfree; return tt_HeapCompact((HANDLE)process_heap(), 0); }
-static WINAPI SIZE_T tt_LocalCompact(UINT minfree) { (void)minfree; return tt_HeapCompact((HANDLE)process_heap(), 0); }
-static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n) { (void)h; (void)n; return tt_HeapCompact((HANDLE)process_heap(), 0); }
+static WINAPI SIZE_T tt_GlobalCompact(DWORD minfree)
+{
+    HANDLE h = (HANDLE)process_heap();
+    if (!h) return 0;
+    SIZE_T avail = tt_HeapCompact(h, 0);
+    if (minfree > 0 && avail < (SIZE_T)minfree) avail = tt_HeapCompact(h, 0);
+    return avail;
+}
+static WINAPI SIZE_T tt_LocalCompact(UINT minfree)
+{
+    HANDLE h = (HANDLE)process_heap();
+    if (!h) return 0;
+    SIZE_T avail = tt_HeapCompact(h, 0);
+    if (minfree > 0 && avail < (SIZE_T)minfree) avail = tt_HeapCompact(h, 0);
+    return avail;
+}
+static WINAPI SIZE_T tt_LocalShrink(void *h, UINT n)
+{
+    if (h && !mem_handle_shaped(h) && !mem_fixed_valid(h)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    HANDLE heap = (HANDLE)process_heap();
+    if (!heap) return 0;
+    SIZE_T avail = tt_HeapCompact(heap, 0);
+    if (n > 0 && avail < (SIZE_T)n) avail = tt_HeapCompact(heap, 0);
+    return avail;
+}
 /* the same for Titania's own code (ole32's HGLOBAL streams): global memory by handle */
 void *tt_global_alloc(unsigned flags, size_t n) { return tt_GlobalAlloc(flags, n); }
 void *tt_global_realloc(void *h, size_t n, unsigned flags) { return tt_GlobalReAlloc(h, n, flags); }

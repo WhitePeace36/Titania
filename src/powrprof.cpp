@@ -275,6 +275,7 @@ pthread_mutex_t g_pwr_lock = PTHREAD_MUTEX_INITIALIZER;
 bool g_pwr_inited = false;
 GUID g_active_scheme_guid = GUID_BALANCED;
 UINT g_active_legacy_id = 0;
+bool g_admin_policy_set = false;
 GLOBAL_POWER_POLICY_ g_global_policy = {};
 std::map<UINT, LegacyScheme> g_legacy_schemes;
 std::set<PwrNotifyEntry *> g_live_pwr_notify;
@@ -545,14 +546,34 @@ static WINAPI BOOLEAN tt_IsPwrShutdownAllowed(void)  { return TRUE; }
 
 static WINAPI BOOLEAN tt_IsAdminOverrideActive(ADMINISTRATOR_POWER_POLICY_ *papp)
 {
-    (void)papp;
-    return FALSE;
+    if (!papp || !tt_mem_readable(papp, sizeof(*papp))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    ADMINISTRATOR_POWER_POLICY_ copy = {};
+    memcpy(&copy, papp, sizeof copy);
+    /* Active only when non-default policy overrides are present and policy enforcement is enabled */
+    bool non_zero = (copy.MinSleep != 0 || copy.MaxSleep != 0 ||
+                     copy.MinVideoTimeout != 0 || copy.MaxVideoTimeout != 0 ||
+                     copy.MinSpindownTimeout != 0 || copy.MaxSpindownTimeout != 0);
+    tt::ScopedLock lk(g_pwr_lock);
+    init_power_state_locked();
+    return (non_zero && g_admin_policy_set) ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_SetSuspendState(BOOLEAN hibernate, BOOLEAN force_critical, BOOLEAN disable_wake)
 {
-    (void)hibernate; (void)force_critical; (void)disable_wake;
-    /* Never suspend the host OS; report privilege/policy refusal cleanly */
+    (void)force_critical; (void)disable_wake;
+    extern bool tt_privilege_enabled(DWORD luid);
+    if (!tt_privilege_enabled(19 /* SE_SHUTDOWN_PRIVILEGE */)) {
+        tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
+        return FALSE;
+    }
+    if (hibernate && !tt_IsPwrHibernateAllowed()) {
+        tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */);
+        return FALSE;
+    }
+    /* Never suspend the host OS; report policy/access refusal cleanly */
     tt_set_last_error(ERROR_ACCESS_DENIED);
     return FALSE;
 }

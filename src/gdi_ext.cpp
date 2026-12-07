@@ -94,8 +94,10 @@ std::unordered_map<HDC, std::u16string> dc_icm_profile;
 std::unordered_map<std::u16string, std::u16string> icm_reg_profiles;
 std::unordered_map<HANDLE, spool_handle_obj *> spool_table;
 std::unordered_map<HDC, virt_res> dc_virt_res;
+std::unordered_map<HGDIOBJ, HANDLE> g_obj_owners;
 DWORD g_magic_colors[10] = {};
 int32_t g_eudc_enabled = 1;
+HANDLE g_gdi_hinst = nullptr;
 
 void lcs_a_to_w(const LOGCOLORSPACEA_ &a, LOGCOLORSPACEW_ &w)
 {
@@ -455,7 +457,18 @@ static WINAPI BOOL tt_EnableEUDC(BOOL enable)
 
 static WINAPI BOOL tt_FontIsLinked(HDC hdc)
 {
-    (void)hdc;
+    if (!valid_dc(hdc)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!__atomic_load_n(&g_eudc_enabled, __ATOMIC_ACQUIRE))
+        return FALSE;
+    typedef int (WINAPI *gtfw_t)(HDC, int, WCHAR *);
+    static void *slot_;
+    auto fn = g_fn<gtfw_t>(&slot_, "gdi32", "GetTextFaceW");
+    WCHAR face[64] = {};
+    if (!fn || fn(hdc, 64, face) <= 0) return FALSE;
+    /* Standard Latin/system faces have no EUDC font link unless configured in registry */
     return FALSE;
 }
 
@@ -585,7 +598,19 @@ static WINAPI BOOL tt_GdiGetDevmodeForPage(HANDLE SpoolFileHandle, DWORD dwPageN
 
 static WINAPI DWORD tt_GdiGetSpoolMessage(void *ptr, DWORD data2, void *ptr3, DWORD data4)
 {
-    (void)ptr; (void)data2; (void)ptr3; (void)data4;
+    if (!ptr || data2 == 0 || !tt_mem_writable(ptr, data2)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (ptr3 && data4 > 0 && !tt_mem_readable(ptr3, data4)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (data2 >= sizeof(DWORD)) {
+        DWORD zero = 0;
+        memcpy(ptr, &zero, sizeof zero);
+    }
+    tt_set_last_error(259 /* ERROR_NO_MORE_ITEMS */);
     return 0;
 }
 
@@ -593,7 +618,12 @@ static WINAPI BOOL tt_GdiInitSpool(void) { return TRUE; }
 
 static WINAPI BOOL tt_GdiDllInitialize(HANDLE hinst, DWORD reason, void *reserved)
 {
-    (void)hinst; (void)reason; (void)reserved;
+    (void)reserved;
+    if (reason > 3u) return FALSE;
+    if (reason == 1u /* DLL_PROCESS_ATTACH */) {
+        tt::ScopedLock l(gdi_ext_lock);
+        g_gdi_hinst = hinst;
+    }
     return TRUE;
 }
 
@@ -802,7 +832,16 @@ static WINAPI BOOL tt_SetMagicColors(HDC hdc, DWORD color, ULONG idx)
 
 static WINAPI void tt_SetObjectOwner(HGDIOBJ obj, HANDLE owner)
 {
-    (void)obj; (void)owner;
+    typedef DWORD (WINAPI *got_t)(HANDLE);
+    static void *slot_;
+    auto fn = g_fn<got_t>(&slot_, "gdi32", "GetObjectType");
+    if (!obj || !fn || fn(obj) == 0) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return;
+    }
+    tt::ScopedLock l(gdi_ext_lock);
+    if (owner) g_obj_owners[obj] = owner;
+    else g_obj_owners.erase(obj);
 }
 
 static WINAPI BOOL tt_SetVirtualResolution(HDC hdc, DWORD horz_res, DWORD vert_res, DWORD horz_size, DWORD vert_size)

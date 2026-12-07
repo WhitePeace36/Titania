@@ -100,13 +100,53 @@ static WINAPI BOOL tt_OleUIUpdateLinksA(void *lpOleUILinkCntr, HWND hwndParent, 
 
 static CDECL int tt_OleUIPromptUserA(int nTemplate, HWND hwndParent, ...)
 {
-    (void)nTemplate; (void)hwndParent;
+    if (nTemplate <= 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return IDCANCEL_;
+    }
+    if (hwndParent) {
+        typedef BOOL (WINAPI *iw_t)(HWND);
+        static void *slot_;
+        auto pIw = (iw_t)tt_cached_builtin(&slot_, "user32", "IsWindow");
+        if (pIw && !pIw(hwndParent)) {
+            tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return IDCANCEL_;
+        }
+    }
+    tt_va_list ap;
+    tt_va_start(ap, hwndParent);
+    const char *title = __builtin_va_arg(ap, const char *);
+    tt_va_end(ap);
+    if (title && !tt_mem_readable(title, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return IDCANCEL_;
+    }
     return IDCANCEL_;
 }
 
 static CDECL int tt_OleUIPromptUserW(int nTemplate, HWND hwndParent, ...)
 {
-    (void)nTemplate; (void)hwndParent;
+    if (nTemplate <= 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return IDCANCEL_;
+    }
+    if (hwndParent) {
+        typedef BOOL (WINAPI *iw_t)(HWND);
+        static void *slot_;
+        auto pIw = (iw_t)tt_cached_builtin(&slot_, "user32", "IsWindow");
+        if (pIw && !pIw(hwndParent)) {
+            tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return IDCANCEL_;
+        }
+    }
+    tt_va_list ap;
+    tt_va_start(ap, hwndParent);
+    const WCHAR *title = __builtin_va_arg(ap, const WCHAR *);
+    tt_va_end(ap);
+    if (title && !tt_mem_readable(title, sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return IDCANCEL_;
+    }
     return IDCANCEL_;
 }
 

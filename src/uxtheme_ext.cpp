@@ -705,10 +705,33 @@ static WINAPI DWORD tt_GetImmersiveColorFromColorSetEx(UINT dwImmersiveColorSet,
     }
 }
 
+static DWORD g_immersive_color_set = 0;
+static int32_t g_immersive_color_set_loaded = 0;
+
 static WINAPI DWORD tt_GetImmersiveUserColorSetPreference(BOOL bForceCheckRegistry, BOOL bSkipCheckOnFail)
 {
-    (void)bForceCheckRegistry; (void)bSkipCheckOnFail;
-    return 0;
+    if (!bForceCheckRegistry && __atomic_load_n(&g_immersive_color_set_loaded, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&g_immersive_color_set, __ATOMIC_ACQUIRE);
+    typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    static void *slot_;
+    auto pRgv = (rgv_t)tt_cached_builtin(&slot_, "advapi32", "RegGetValueW");
+    DWORD val = 0, cb = sizeof(val);
+    bool ok = false;
+    if (pRgv) {
+        LONG r = pRgv((HANDLE)(ULONG_PTR)0x80000001u /* HKEY_CURRENT_USER */,
+                      (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
+                      (const WCHAR *)u"ColorSet_Version3",
+                      0x00000010u /* RRF_RT_REG_DWORD */, nullptr, &val, &cb);
+        if (r == 0 && cb == sizeof(val)) ok = true;
+    }
+    if (ok) {
+        __atomic_store_n(&g_immersive_color_set, val, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_immersive_color_set_loaded, 1, __ATOMIC_RELEASE);
+        return val;
+    }
+    if (bSkipCheckOnFail)
+        __atomic_store_n(&g_immersive_color_set_loaded, 1, __ATOMIC_RELEASE);
+    return __atomic_load_n(&g_immersive_color_set, __ATOMIC_ACQUIRE);
 }
 
 TT_EXPORTS("uxtheme", uxtheme_ext,

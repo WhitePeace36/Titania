@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -437,6 +438,9 @@ pthread_mutex_t se_lock = PTHREAD_MUTEX_INITIALIZER;
 DWORD g_se_shim_count = 0;
 DWORD g_se_max_shim_count = 64;
 DWORD g_debug_level = 0;
+int g_se_init_phase = 0;
+std::unordered_set<void *> g_se_loaded_entries;
+std::unordered_set<void *> g_se_shim_dlls;
 std::unordered_map<std::u16string, DWORD> g_entry_flags;
 
 /* ---- String & Path Utilities ---- */
@@ -3622,8 +3626,23 @@ static WINAPI DWORD tt_SdbQueryApphelpInformation(HANDLE hApphelpInfo, DWORD dwC
 
 static WINAPI HMODULE tt_SdbOpenApphelpResourceFile(LPCWSTR szPath)
 {
-    (void)szPath;
-    return nullptr;
+    std::u16string path;
+    if (szPath) {
+        if (!read_wstr(szPath, path) || path.empty()) {
+            tt_set_last_error(szPath && !probe_wstr(szPath) ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+    } else {
+        path = u"C:\\Windows\\AppPatch\\apph_sp.sdb";
+    }
+    typedef HMODULE (WINAPI *lle_t)(LPCWSTR, HANDLE, DWORD);
+    static void *slot_;
+    auto pLle = (lle_t)tt_cached_builtin(&slot_, "kernel32", "LoadLibraryExW");
+    if (!pLle) {
+        tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
+        return nullptr;
+    }
+    return pLle((LPCWSTR)path.c_str(), nullptr, 0x00000002u /* LOAD_LIBRARY_AS_DATAFILE */);
 }
 
 static WINAPI BOOL tt_SdbCreateHelpCenterURL(LPCWSTR szBase, DWORD dwId, LPWSTR szOut, DWORD cchOut)
@@ -3725,7 +3744,15 @@ static WINAPI TAGREF tt_SdbFindFirstMsiPackage_Str(HSDB hsdb, LPCWSTR szPackageI
 
 static WINAPI TAGREF tt_SdbFindNextMsiPackage(HSDB hsdb, void *pFindInfo)
 {
-    (void)hsdb; (void)pFindInfo;
+    if (!sdb_valid_handle(hsdb)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return TAGREF_NULL_;
+    }
+    if (!pFindInfo || !tt_mem_writable(pFindInfo, sizeof(DWORD))) {
+        tt_set_last_error(pFindInfo ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+        return TAGREF_NULL_;
+    }
+    store_u32(pFindInfo, 0);
     return TAGREF_NULL_;
 }
 
@@ -3743,7 +3770,20 @@ static WINAPI BOOL tt_SdbGetMsiPackageInformation(HSDB hsdb, TAGREF trPackage, v
 
 static WINAPI BOOL tt_SdbCreateMsiTransformFile(HSDB hsdb, LPCWSTR szFileName, void *pTransformInfo)
 {
-    (void)hsdb; (void)szFileName; (void)pTransformInfo;
+    if (!sdb_valid_handle(hsdb)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    std::u16string fname;
+    if (!szFileName || !read_wstr(szFileName, fname) || fname.empty()) {
+        tt_set_last_error(szFileName && !probe_wstr(szFileName) ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!pTransformInfo || !tt_mem_readable(pTransformInfo, sizeof(DWORD))) {
+        tt_set_last_error(pTransformInfo ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
     return FALSE;
 }
 
@@ -4146,19 +4186,57 @@ static WINAPI BOOL tt_SetPermLayers(LPCWSTR path, LPCWSTR layers, BOOL machine)
 
 static WINAPI BOOL tt_SE_InstallBeforeInit(const void *pImageName, void *pAppCompatData)
 {
-    (void)pImageName; (void)pAppCompatData;
+    if (pImageName && !tt_mem_readable(pImageName, sizeof(UNICODE_STRING))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (pAppCompatData && !tt_mem_readable(pAppCompatData, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    pthread_mutex_lock(&se_lock);
+    g_se_init_phase = 1;
+    pthread_mutex_unlock(&se_lock);
     return TRUE;
 }
 
 static WINAPI BOOL tt_SE_InstallAfterInit(const void *pImageName, void *pAppCompatData)
 {
-    (void)pImageName; (void)pAppCompatData;
+    if (pImageName && !tt_mem_readable(pImageName, sizeof(UNICODE_STRING))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (pAppCompatData && !tt_mem_readable(pAppCompatData, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    pthread_mutex_lock(&se_lock);
+    g_se_init_phase = 2;
+    pthread_mutex_unlock(&se_lock);
     return TRUE;
 }
 
-static WINAPI void tt_SE_DllLoaded(void *pLdrEntry) { (void)pLdrEntry; }
-static WINAPI void tt_SE_DllUnloaded(void *pLdrEntry) { (void)pLdrEntry; }
-static WINAPI void tt_SE_LdrEntryRemoved(void *pLdrEntry) { (void)pLdrEntry; }
+static WINAPI void tt_SE_DllLoaded(void *pLdrEntry)
+{
+    if (!pLdrEntry || !tt_mem_readable(pLdrEntry, sizeof(void *))) return;
+    pthread_mutex_lock(&se_lock);
+    g_se_loaded_entries.insert(pLdrEntry);
+    pthread_mutex_unlock(&se_lock);
+}
+static WINAPI void tt_SE_DllUnloaded(void *pLdrEntry)
+{
+    if (!pLdrEntry) return;
+    pthread_mutex_lock(&se_lock);
+    g_se_loaded_entries.erase(pLdrEntry);
+    pthread_mutex_unlock(&se_lock);
+}
+static WINAPI void tt_SE_LdrEntryRemoved(void *pLdrEntry)
+{
+    if (!pLdrEntry) return;
+    pthread_mutex_lock(&se_lock);
+    g_se_loaded_entries.erase(pLdrEntry);
+    pthread_mutex_unlock(&se_lock);
+}
 static WINAPI void tt_SE_ProcessDying(void) {}
 
 static WINAPI void *tt_SE_GetProcAddressLoad(void *pModule, const char *szProcName, void *pOrigProc)
@@ -4192,19 +4270,52 @@ static WINAPI DWORD tt_SE_GetMaxShimCount(void)
 
 static WINAPI BOOL tt_SE_IsShimDll(void *pBase)
 {
-    (void)pBase;
-    return FALSE;
+    if (!pBase || !tt_mem_readable(pBase, 2)) {
+        tt_set_last_error(pBase ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pthread_mutex_lock(&se_lock);
+    bool is_shim = g_se_shim_dlls.find(pBase) != g_se_shim_dlls.end();
+    pthread_mutex_unlock(&se_lock);
+    return is_shim ? TRUE : FALSE;
 }
 
 static CDECL BOOL tt_ShimDbgPrint(DWORD level, LPCSTR fn, LPCSTR fmt, ...)
 {
-    (void)level; (void)fn; (void)fmt;
+    if (!fmt || !tt_mem_readable(fmt, 1)) return FALSE;
+    if (fn && !tt_mem_readable(fn, 1)) return FALSE;
+    char msg[512] = {};
+    typedef int (CDECL *vsn_t)(char *, size_t, const char *, void *);
+    static void *slot_;
+    auto pVsn = (vsn_t)tt_cached_builtin(&slot_, "msvcrt", "_vsnprintf");
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    if (pVsn) {
+        pVsn(msg, sizeof(msg) - 1, fmt, (void *)ap);
+        msg[sizeof(msg) - 1] = '\0';
+    }
+    tt_va_end(ap);
+    pthread_mutex_lock(&se_lock);
+    DWORD dbg_lvl = g_debug_level;
+    pthread_mutex_unlock(&se_lock);
+    if (level <= dbg_lvl || dbg_lvl > 0)
+        TT_TRACE("apphelp[L%u] %s: %s\n", (unsigned)level, fn ? fn : "", msg);
     return TRUE;
 }
 
 static WINAPI BOOL tt_ShimDumpCache(HWND hwnd, HINSTANCE hinst, LPCSTR cmdline, int show)
 {
-    (void)hwnd; (void)hinst; (void)cmdline; (void)show;
+    if (cmdline && !tt_mem_readable(cmdline, 1)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    size_t hcnt = 0, mcnt = 0;
+    pthread_mutex_lock(&sdb_lock);
+    hcnt = sdb_handles.size();
+    for (const auto &kv : sdb_handles) mcnt += kv.second.active_matches.size();
+    pthread_mutex_unlock(&sdb_lock);
+    TT_TRACE("apphelp: ShimDumpCache(%p, %p, %d): %zu handles, %zu matches\n",
+             hwnd, hinst, show, hcnt, mcnt);
     return TRUE;
 }
 

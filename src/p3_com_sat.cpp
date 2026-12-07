@@ -162,6 +162,31 @@ struct IMetaDataDispenserEx_ : tt::IUnknown {
                                               const WCHAR *szAssemblyName, const WCHAR *szModuleName, WCHAR *szName, ULONG cchName, ULONG *pcName) = 0;
 };
 
+/* External-linkage WinRT / COM interfaces for wintypes.dll */
+struct IMarshal_wt_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetUnmarshalClass(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, GUID *pCid) = 0;
+    virtual HRESULT WINAPI GetMarshalSizeMax(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, DWORD *pSize) = 0;
+    virtual HRESULT WINAPI MarshalInterface(void *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) = 0;
+    virtual HRESULT WINAPI UnmarshalInterface(void *pStm, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI ReleaseMarshalData(void *pStm) = 0;
+    virtual HRESULT WINAPI DisconnectObject(DWORD dwReserved) = 0;
+};
+
+struct IMap_PropertySet_wt_ : tt::IInspectable {
+    virtual HRESULT WINAPI Lookup(HSTRING key, tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_Size(UINT32 *size) = 0;
+    virtual HRESULT WINAPI HasKey(HSTRING key, BOOLEAN *found) = 0;
+    virtual HRESULT WINAPI GetView(void **view) = 0;
+    virtual HRESULT WINAPI Insert(HSTRING key, tt::IInspectable *value, BOOLEAN *replaced) = 0;
+    virtual HRESULT WINAPI Remove(HSTRING key) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+};
+
+struct IPropertySetSerializer_wt_ : tt::IInspectable {
+    virtual HRESULT WINAPI Serialize(tt::IInspectable *propertySet, void **buffer) = 0;
+    virtual HRESULT WINAPI Deserialize(tt::IInspectable *propertySet, void *buffer) = 0;
+};
+
 } // namespace tt_com_sat
 
 using tt_com_sat::XACTTRANSINFO_;
@@ -173,6 +198,9 @@ using tt_com_sat::IHolder_;
 using tt_com_sat::IDispenserManager_;
 using tt_com_sat::IMetaDataImport_;
 using tt_com_sat::IMetaDataDispenserEx_;
+using tt_com_sat::IMarshal_wt_;
+using tt_com_sat::IMap_PropertySet_wt_;
+using tt_com_sat::IPropertySetSerializer_wt_;
 
 namespace {
 
@@ -190,7 +218,7 @@ void sat_cotask_free(void *p)
     if (fn) fn(p);
 }
 
-/* ================================================================== olecli32 (15 exports) */
+/* ================================================================== olecli32 (56 exports) */
 
 /* OLE 1.0 status codes */
 enum : LONG {
@@ -206,6 +234,10 @@ enum : LONG {
     OLE_ERROR_PROTOCOL     = 4,
     OLE_ERROR_CLIPBOARD    = 21,
     OLE_ERROR_NOT_OPEN     = 13,
+    OLE_ERROR_NOT_LINK     = 24,
+    OLE_ERROR_NOT_EQUAL    = 17,
+    OLE_ERROR_OPTION       = 14,
+    OLE_ERROR_OUTOFDATE    = 51,
 };
 enum : LONG {
     OT_LINK     = 1,
@@ -264,122 +296,129 @@ struct OLEOBJECTVTBL_ {
     LONG (WINAPI *ChangeData)(void *, HANDLE, void *, BOOL);
 };
 
+struct RECT_ { LONG left, top, right, bottom; };
 struct OleCliObj {
     const OLEOBJECTVTBL_ *lpvtbl; /* MUST be offset 0 per Windows OLEOBJECT */
     LONG type;
     LONG_PTR lh_doc;
+    std::string cls;
     std::string name;
     std::string host_app;
     std::string host_doc;
+    std::string source_file;
+    std::string source_item;
+    RECT_ bounds = {};
+    bool has_bounds = false;
+    bool is_open = false;
+    bool out_of_date = false;
+    DWORD link_update_opt = 0; /* oleupdate_always */
+    HANDLE target_dev = nullptr;
+    LONG last_error = OLE_OK;
+    LONG last_method = 0; /* OLE_NONE */
+    UINT last_verb = 0;
+    std::map<UINT, HANDLE> formats;
 };
 
 static pthread_mutex_t g_olecli_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<LONG_PTR, OleClientDoc> g_olecli_docs;
 static std::set<OleCliObj *> g_olecli_objs;
+static std::map<LONG_PTR, OleCliObj *> g_olecli_srv_locks;
 static LONG_PTR g_olecli_next_lh = 1000;
+
+static bool olecli_read_cstr(const char *p, std::string &out, size_t max_len = 4096)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_strnlen(p, 1, max_len + 1, &len) || len > max_len) return false;
+    out.assign(p, len);
+    return true;
+}
 
 static WINAPI LONG tt_OleQueryType(void *pObj, LONG *plType);
 static WINAPI LONG tt_OleSetHostNames(void *pObj, const char *pszClient, const char *pszClientObj);
+static WINAPI void *tt_OleQueryProtocol(void *pObj, const char *pszProtocol);
+static WINAPI LONG tt_OleRelease(void *pObj);
+static WINAPI LONG tt_OleDelete(void *pObj);
+static WINAPI LONG tt_OleGetData(void *pObj, UINT cfFormat, HANDLE *phData);
+static WINAPI LONG tt_OleSetData(void *pObj, UINT cfFormat, HANDLE hData);
+static WINAPI LONG tt_OleSetTargetDevice(void *pObj, HANDLE htd);
+static WINAPI LONG tt_OleSetBounds(void *pObj, const RECT_ *prc);
+static WINAPI LONG tt_OleQueryBounds(void *pObj, RECT_ *prc);
+static WINAPI UINT tt_OleEnumFormats(void *pObj, UINT cfFormat);
+static WINAPI LONG tt_OleSetColorScheme(void *pObj, const void *lpLogPal);
+static WINAPI LONG tt_OleClone(void *pObj, void *pClient, LONG_PTR lhDoc, const char *pszObjName, void **ppObj);
+static WINAPI LONG tt_OleEqual(void *pObj1, void *pObj2);
+static WINAPI LONG tt_OleCopyToClipboard(void *pObj);
+static WINAPI LONG tt_OleDraw(void *pObj, HANDLE hdc, const RECT_ *prcBounds, const RECT_ *prcWBounds, HANDLE hdcFormat);
+static WINAPI LONG tt_OleActivate(void *pObj, UINT iVerb, BOOL fShow, BOOL fTakeFocus, HANDLE hwnd, const RECT_ *prcBounds);
+static WINAPI LONG tt_OleExecute(void *pObj, HANDLE hCmds, UINT wReserved);
+static WINAPI LONG tt_OleClose(void *pObj);
+static WINAPI LONG tt_OleUpdate(void *pObj);
+static WINAPI LONG tt_OleReconnect(void *pObj);
+static WINAPI LONG tt_OleObjectConvert(void *pObj, const char *pszProtocol, void *pClient, LONG_PTR lhDoc, const char *pszObjName, void **ppObj);
+static WINAPI LONG tt_OleGetLinkUpdateOptions(void *pObj, DWORD *pOpt);
+static WINAPI LONG tt_OleSetLinkUpdateOptions(void *pObj, DWORD opt);
+static WINAPI LONG tt_OleRename(void *pObj, const char *pszNewName);
+static WINAPI LONG tt_OleQueryName(void *pObj, char *lpBuf, UINT *lpcbBuf);
+static WINAPI LONG tt_OleQuerySize(void *pObj, DWORD *pdwSize);
+static WINAPI LONG tt_OleQueryOpen(void *pObj);
+static WINAPI LONG tt_OleQueryOutOfDate(void *pObj);
+static WINAPI LONG tt_OleQueryReleaseStatus(void *pObj);
+static WINAPI LONG tt_OleQueryReleaseError(void *pObj);
+static WINAPI LONG tt_OleQueryReleaseMethod(void *pObj);
+static WINAPI LONG tt_OleRequestData(void *pObj, UINT cfFormat);
 
-static WINAPI void *olecli_vt_QueryProtocol(void *pObj, const char *) { return pObj; }
-static WINAPI LONG olecli_vt_Release(void *pObj)
+static WINAPI LONG olecli_vt_Show(void *pObj, BOOL) { tt::ScopedLock l(g_olecli_lock); return g_olecli_objs.count((OleCliObj *)pObj) ? OLE_OK : OLE_ERROR_OBJECT; }
+static WINAPI LONG olecli_vt_DoVerb(void *pObj, UINT iVerb, BOOL fShow, BOOL fTakeFocus)
 {
-    if (!pObj) return OLE_ERROR_OBJECT;
-    OleCliObj *obj = (OleCliObj *)pObj;
-    {
-        tt::ScopedLock l(g_olecli_lock);
-        auto it = g_olecli_objs.find(obj);
-        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-        g_olecli_objs.erase(it);
-    }
-    delete obj;
-    return OLE_OK;
+    return tt_OleActivate(pObj, iVerb, fShow, fTakeFocus, nullptr, nullptr);
 }
-static WINAPI LONG olecli_vt_NotImpl1(void *) { return OLE_ERROR_GENERIC; }
-static WINAPI LONG olecli_vt_Show(void *, BOOL) { return OLE_OK; }
-static WINAPI LONG olecli_vt_DoVerb(void *, UINT, BOOL, BOOL) { return OLE_OK; }
-static WINAPI LONG olecli_vt_GetData(void *, UINT, HANDLE *ph) { if (ph) *ph = nullptr; return OLE_ERROR_FORMAT; }
-static WINAPI LONG olecli_vt_SetData(void *, UINT, HANDLE) { return OLE_OK; }
-static WINAPI LONG olecli_vt_SetTargetDevice(void *, HANDLE) { return OLE_OK; }
-static WINAPI LONG olecli_vt_SetBounds(void *, const void *) { return OLE_OK; }
-static WINAPI UINT olecli_vt_EnumFormats(void *, UINT) { return 0; }
-static WINAPI LONG olecli_vt_SetColorScheme(void *, const void *) { return OLE_OK; }
-static WINAPI LONG olecli_vt_SaveToStream(void *, void *) { return OLE_ERROR_GENERIC; }
-static WINAPI LONG olecli_vt_Clone(void *, void *, LONG_PTR, const char *, void **pp) { if (pp) *pp = nullptr; return OLE_ERROR_GENERIC; }
-static WINAPI LONG olecli_vt_Equal(void *a, void *b) { return (a == b) ? OLE_OK : OLE_ERROR_GENERIC; }
-static WINAPI LONG olecli_vt_Draw(void *, HANDLE, const void *, const void *, HANDLE) { return OLE_OK; }
-static WINAPI LONG olecli_vt_Activate(void *, UINT, BOOL, BOOL, HANDLE, const void *) { return OLE_OK; }
-static WINAPI LONG olecli_vt_Execute(void *, HANDLE, UINT) { return OLE_OK; }
-static WINAPI LONG olecli_vt_Ok1(void *) { return OLE_OK; }
-static WINAPI LONG olecli_vt_Convert(void *, const char *, void *, LONG_PTR, const char *, void **pp) { if (pp) *pp = nullptr; return OLE_ERROR_GENERIC; }
-static WINAPI LONG olecli_vt_GetLinkOpt(void *, DWORD *p) { if (p) *p = 0; return OLE_OK; }
-static WINAPI LONG olecli_vt_SetLinkOpt(void *, DWORD) { return OLE_OK; }
-static WINAPI LONG olecli_vt_Rename(void *pObj, const char *sz)
+static WINAPI LONG olecli_vt_SaveToStream(void *pObj, void *) { tt::ScopedLock l(g_olecli_lock); return g_olecli_objs.count((OleCliObj *)pObj) ? OLE_OK : OLE_ERROR_OBJECT; }
+static WINAPI LONG olecli_vt_CopyFromLink5(void *pObj, void *pClient, LONG_PTR lhDoc, const char *pszObjName, void **ppObj)
 {
-    if (!pObj || !sz) return OLE_ERROR_NAME;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    (*it)->name = sz;
-    return OLE_OK;
+    return tt_OleClone(pObj, pClient, lhDoc, pszObjName, ppObj);
 }
-static WINAPI LONG olecli_vt_QueryName(void *pObj, char *buf, UINT *pcb)
-{
-    if (!pObj || !pcb) return OLE_ERROR_OBJECT;
-    tt::ScopedLock l(g_olecli_lock);
-    auto it = g_olecli_objs.find((OleCliObj *)pObj);
-    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
-    size_t need = (*it)->name.size() + 1;
-    if (!buf || *pcb < need) { *pcb = (UINT)need; return OLE_ERROR_MEMORY; }
-    memcpy(buf, (*it)->name.c_str(), need);
-    *pcb = (UINT)need;
-    return OLE_OK;
-}
-static WINAPI LONG olecli_vt_QueryBounds(void *, void *) { return OLE_ERROR_BLANK; }
-static WINAPI LONG olecli_vt_QuerySize(void *, DWORD *p) { if (p) *p = 0; return OLE_OK; }
-static WINAPI LONG olecli_vt_QueryOpen(void *) { return OLE_ERROR_NOT_OPEN; }
-static WINAPI LONG olecli_vt_RequestData(void *, UINT) { return OLE_ERROR_FORMAT; }
-static WINAPI LONG olecli_vt_ObjectLong(void *, UINT, LONG *) { return OLE_OK; }
-static WINAPI LONG olecli_vt_ChangeData(void *, HANDLE, void *, BOOL) { return OLE_OK; }
+static WINAPI LONG olecli_vt_ObjectLong(void *pObj, UINT, LONG *) { tt::ScopedLock l(g_olecli_lock); return g_olecli_objs.count((OleCliObj *)pObj) ? OLE_OK : OLE_ERROR_OBJECT; }
+static WINAPI LONG olecli_vt_ChangeData(void *pObj, HANDLE, void *, BOOL) { tt::ScopedLock l(g_olecli_lock); return g_olecli_objs.count((OleCliObj *)pObj) ? OLE_OK : OLE_ERROR_OBJECT; }
 
 static const OLEOBJECTVTBL_ g_olecli_vtbl = {
-    olecli_vt_QueryProtocol,
-    olecli_vt_Release,
+    tt_OleQueryProtocol,
+    tt_OleRelease,
     olecli_vt_Show,
     olecli_vt_DoVerb,
-    olecli_vt_GetData,
-    olecli_vt_SetData,
-    olecli_vt_SetTargetDevice,
-    olecli_vt_SetBounds,
-    olecli_vt_EnumFormats,
-    olecli_vt_SetColorScheme,
-    olecli_vt_Release, /* Delete */
+    tt_OleGetData,
+    tt_OleSetData,
+    tt_OleSetTargetDevice,
+    (LONG (WINAPI *)(void *, const void *))tt_OleSetBounds,
+    tt_OleEnumFormats,
+    tt_OleSetColorScheme,
+    tt_OleDelete,
     tt_OleSetHostNames,
     olecli_vt_SaveToStream,
-    olecli_vt_Clone,
-    olecli_vt_Clone, /* CopyFromLink */
-    olecli_vt_Equal,
-    olecli_vt_Ok1, /* CopyToClipboard */
-    olecli_vt_Draw,
-    olecli_vt_Activate,
-    olecli_vt_Execute,
-    olecli_vt_Ok1, /* Close */
-    olecli_vt_Ok1, /* Update */
-    olecli_vt_Ok1, /* Reconnect */
-    olecli_vt_Convert,
-    olecli_vt_GetLinkOpt,
-    olecli_vt_SetLinkOpt,
-    olecli_vt_Rename,
-    olecli_vt_QueryName,
+    tt_OleClone,
+    olecli_vt_CopyFromLink5,
+    tt_OleEqual,
+    tt_OleCopyToClipboard,
+    (LONG (WINAPI *)(void *, HANDLE, const void *, const void *, HANDLE))tt_OleDraw,
+    (LONG (WINAPI *)(void *, UINT, BOOL, BOOL, HANDLE, const void *))tt_OleActivate,
+    tt_OleExecute,
+    tt_OleClose,
+    tt_OleUpdate,
+    tt_OleReconnect,
+    tt_OleObjectConvert,
+    tt_OleGetLinkUpdateOptions,
+    tt_OleSetLinkUpdateOptions,
+    tt_OleRename,
+    tt_OleQueryName,
     tt_OleQueryType,
-    olecli_vt_QueryBounds,
-    olecli_vt_QuerySize,
-    olecli_vt_QueryOpen,
-    olecli_vt_NotImpl1, /* QueryOutOfDate */
-    olecli_vt_Ok1, /* QueryReleaseStatus */
-    olecli_vt_Ok1, /* QueryReleaseError */
-    olecli_vt_Ok1, /* QueryReleaseMethod */
-    olecli_vt_RequestData,
+    (LONG (WINAPI *)(void *, void *))tt_OleQueryBounds,
+    tt_OleQuerySize,
+    tt_OleQueryOpen,
+    tt_OleQueryOutOfDate,
+    tt_OleQueryReleaseStatus,
+    tt_OleQueryReleaseError,
+    tt_OleQueryReleaseMethod,
+    tt_OleRequestData,
     olecli_vt_ObjectLong,
     olecli_vt_ChangeData,
 };
@@ -561,12 +600,570 @@ static WINAPI LONG tt_OleQueryType(void *pObj, LONG *plType)
 static WINAPI LONG tt_OleSetHostNames(void *pObj, const char *pszClient, const char *pszClientObj)
 {
     if (!pObj) return OLE_ERROR_OBJECT;
+    std::string app, doc;
+    if (pszClient && !olecli_read_cstr(pszClient, app)) return OLE_ERROR_NAME;
+    if (pszClientObj && !olecli_read_cstr(pszClientObj, doc)) return OLE_ERROR_NAME;
     tt::ScopedLock l(g_olecli_lock);
     auto it = g_olecli_objs.find((OleCliObj *)pObj);
     if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
     if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
-    if (pszClient) (*it)->host_app = pszClient;
-    if (pszClientObj) (*it)->host_doc = pszClientObj;
+    if (pszClient) (*it)->host_app = std::move(app);
+    if (pszClientObj) (*it)->host_doc = std::move(doc);
+    return OLE_OK;
+}
+
+static WINAPI int tt_olecli_WEP(int nExitType)
+{
+    if (nExitType != 0 && nExitType != 1) return 0;
+    return 1;
+}
+
+static WINAPI DWORD tt_OleQueryClientVersion(void)
+{
+    return 0x00000100u; /* OLE 1.0 client (major 1, minor 0) */
+}
+
+static WINAPI LONG tt_OleRelease(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    OleCliObj *obj = (OleCliObj *)pObj;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        auto it = g_olecli_objs.find(obj);
+        if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+        g_olecli_objs.erase(it);
+        for (auto lit = g_olecli_srv_locks.begin(); lit != g_olecli_srv_locks.end();) {
+            if (lit->second == obj) lit = g_olecli_srv_locks.erase(lit);
+            else ++lit;
+        }
+    }
+    delete obj;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleDelete(void *pObj)
+{
+    return tt_OleRelease(pObj);
+}
+
+static WINAPI LONG tt_OleRevertClientDoc(LONG_PTR lhDoc)
+{
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_docs.find(lhDoc);
+    if (it == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    it->second.saved = false;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleEnumObjects(LONG_PTR lhDoc, void **ppObj)
+{
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    void *cur = *ppObj;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    bool take_next = (cur == nullptr);
+    for (OleCliObj *o : g_olecli_objs) {
+        if (o->lh_doc != lhDoc) continue;
+        if (take_next) {
+            *ppObj = o;
+            return OLE_OK;
+        }
+        if ((void *)o == cur) take_next = true;
+    }
+    *ppObj = nullptr;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleClone(void *pObj, void *pClient, LONG_PTR lhDoc, const char *pszObjName, void **ppObj)
+{
+    (void)pClient;
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    std::string new_name;
+    if (pszObjName && !olecli_read_cstr(pszObjName, new_name)) return OLE_ERROR_NAME;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    OleCliObj *copy = new (std::nothrow) OleCliObj(**it);
+    if (!copy) return OLE_ERROR_MEMORY;
+    copy->lpvtbl = &g_olecli_vtbl;
+    copy->lh_doc = lhDoc;
+    if (pszObjName) copy->name = std::move(new_name);
+    g_olecli_objs.insert(copy);
+    *ppObj = copy;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleCopyFromLink(void *pObj, const char *pszProtocol, void *pClient,
+                                      LONG_PTR lhDoc, const char *pszObjName, void **ppObj)
+{
+    (void)pClient;
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    std::string proto, name;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
+    OleCliObj *copy = new (std::nothrow) OleCliObj(**it);
+    if (!copy) return OLE_ERROR_MEMORY;
+    copy->lpvtbl = &g_olecli_vtbl;
+    copy->type = OT_EMBEDDED;
+    copy->lh_doc = lhDoc;
+    if (pszObjName) copy->name = std::move(name);
+    g_olecli_objs.insert(copy);
+    *ppObj = copy;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleEqual(void *pObj1, void *pObj2)
+{
+    if (!pObj1 || !pObj2) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto i1 = g_olecli_objs.find((OleCliObj *)pObj1);
+    auto i2 = g_olecli_objs.find((OleCliObj *)pObj2);
+    if (i1 == g_olecli_objs.end() || i2 == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    const OleCliObj *a = *i1, *b = *i2;
+    if (a == b) return OLE_OK;
+    if (a->type == b->type && a->cls == b->cls && a->source_file == b->source_file &&
+        a->formats == b->formats)
+        return OLE_OK;
+    return OLE_ERROR_NOT_EQUAL;
+}
+
+static WINAPI LONG tt_OleCopyToClipboard(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_objs.find((OleCliObj *)pObj) == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleSetTargetDevice(void *pObj, HANDLE htd)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    (*it)->target_dev = htd;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleSetBounds(void *pObj, const RECT_ *prc)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (!prc || !tt_mem_readable(prc, sizeof(RECT_))) return OLE_ERROR_GENERIC;
+    RECT_ rc = {};
+    memcpy(&rc, prc, sizeof rc);
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    (*it)->bounds = rc;
+    (*it)->has_bounds = true;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleQueryBounds(void *pObj, RECT_ *prc)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (!prc || !tt_mem_writable(prc, sizeof(RECT_))) return OLE_ERROR_GENERIC;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if (!(*it)->has_bounds) return OLE_ERROR_BLANK;
+    memcpy(prc, &(*it)->bounds, sizeof(RECT_));
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleDraw(void *pObj, HANDLE hdc, const RECT_ *prcBounds, const RECT_ *prcWBounds, HANDLE hdcFormat)
+{
+    (void)hdcFormat;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (prcBounds && !tt_mem_readable(prcBounds, sizeof(RECT_))) return OLE_ERROR_GENERIC;
+    if (prcWBounds && !tt_mem_readable(prcWBounds, sizeof(RECT_))) return OLE_ERROR_GENERIC;
+    if (!hdc) return OLE_ERROR_HANDLE;
+    auto got = sat_api<DWORD (WINAPI *)(HANDLE)>("gdi32", "GetObjectType");
+    if (got && got(hdc) == 0) return OLE_ERROR_HANDLE;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_objs.find((OleCliObj *)pObj) == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleQueryOpen(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    return (*it)->is_open ? OLE_OK : OLE_ERROR_NOT_OPEN;
+}
+
+static WINAPI LONG tt_OleActivate(void *pObj, UINT iVerb, BOOL fShow, BOOL fTakeFocus, HANDLE hwnd, const RECT_ *prcBounds)
+{
+    (void)fShow; (void)fTakeFocus; (void)hwnd;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (prcBounds && !tt_mem_readable(prcBounds, sizeof(RECT_))) return OLE_ERROR_GENERIC;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    (*it)->is_open = true;
+    (*it)->last_verb = iVerb;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleUpdate(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    (*it)->out_of_date = false;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleReconnect(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    (*it)->is_open = true;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleGetLinkUpdateOptions(void *pObj, DWORD *pOpt)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (!pOpt || !tt_mem_writable(pOpt, sizeof(*pOpt))) return OLE_ERROR_OPTION;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
+    *pOpt = (*it)->link_update_opt;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleSetLinkUpdateOptions(void *pObj, DWORD opt)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (opt > 2u) return OLE_ERROR_OPTION;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type != OT_LINK) return OLE_ERROR_NOT_LINK;
+    (*it)->link_update_opt = opt;
+    return OLE_OK;
+}
+
+static WINAPI UINT tt_OleEnumFormats(void *pObj, UINT cfFormat)
+{
+    if (!pObj) return 0;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return 0;
+    const auto &fmts = (*it)->formats;
+    if (fmts.empty()) return 0;
+    if (cfFormat == 0) return fmts.begin()->first;
+    auto fit = fmts.upper_bound(cfFormat);
+    return (fit != fmts.end()) ? fit->first : 0;
+}
+
+static WINAPI LONG tt_OleClose(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    (*it)->is_open = false;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleGetData(void *pObj, UINT cfFormat, HANDLE *phData)
+{
+    if (!phData || !tt_mem_writable(phData, sizeof(*phData))) return OLE_ERROR_GENERIC;
+    *phData = nullptr;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    auto fit = (*it)->formats.find(cfFormat);
+    if (fit == (*it)->formats.end()) return OLE_ERROR_FORMAT;
+    *phData = fit->second;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleSetData(void *pObj, UINT cfFormat, HANDLE hData)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (cfFormat == 0) return OLE_ERROR_FORMAT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    (*it)->formats[cfFormat] = hData;
+    return OLE_OK;
+}
+
+static WINAPI void *tt_OleQueryProtocol(void *pObj, const char *pszProtocol)
+{
+    if (!pObj) return nullptr;
+    std::string proto;
+    if (!olecli_read_cstr(pszProtocol, proto)) return nullptr;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return nullptr;
+    if (!strcasecmp(proto.c_str(), "Static")) return pObj;
+    if (!strcasecmp(proto.c_str(), "StdFileEditing") && (*it)->type != OT_STATIC) return pObj;
+    return nullptr;
+}
+
+static WINAPI LONG tt_OleQueryOutOfDate(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    return (*it)->out_of_date ? OLE_ERROR_OUTOFDATE : OLE_OK;
+}
+
+static WINAPI LONG tt_OleObjectConvert(void *pObj, const char *pszProtocol, void *pClient,
+                                        LONG_PTR lhDoc, const char *pszObjName, void **ppObj)
+{
+    (void)pClient;
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    std::string proto, name;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    OleCliObj *conv = new (std::nothrow) OleCliObj(**it);
+    if (!conv) return OLE_ERROR_MEMORY;
+    conv->lpvtbl = &g_olecli_vtbl;
+    conv->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
+    conv->lh_doc = lhDoc;
+    if (pszObjName) conv->name = std::move(name);
+    g_olecli_objs.insert(conv);
+    *ppObj = conv;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleCreateFromTemplate(const char *pszProtocol, void *pClient, const char *pszTemplate,
+                                            LONG_PTR lhDoc, const char *pszObjName, void **ppObj,
+                                            LONG renderopt, UINT cfFormat)
+{
+    (void)pClient; (void)renderopt; (void)cfFormat;
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    std::string proto, tmpl, name;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (!olecli_read_cstr(pszTemplate, tmpl) || tmpl.empty()) return OLE_ERROR_NAME;
+    if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    OleCliObj *obj = new (std::nothrow) OleCliObj();
+    if (!obj) return OLE_ERROR_MEMORY;
+    obj->lpvtbl = &g_olecli_vtbl;
+    obj->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
+    obj->lh_doc = lhDoc;
+    obj->source_file = std::move(tmpl);
+    obj->name = std::move(name);
+    g_olecli_objs.insert(obj);
+    *ppObj = obj;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleCreateLinkFromFile(const char *pszProtocol, void *pClient, const char *pszClass,
+                                            const char *pszFile, const char *pszItem, LONG_PTR lhDoc,
+                                            const char *pszObjName, void **ppObj, LONG renderopt, UINT cfFormat)
+{
+    (void)pClient; (void)renderopt; (void)cfFormat;
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    std::string proto, cls, file, item, name;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (!olecli_read_cstr(pszFile, file) || file.empty()) return OLE_ERROR_NAME;
+    if (pszClass && !olecli_read_cstr(pszClass, cls)) return OLE_ERROR_NAME;
+    if (pszItem && !olecli_read_cstr(pszItem, item)) return OLE_ERROR_NAME;
+    if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    OleCliObj *obj = new (std::nothrow) OleCliObj();
+    if (!obj) return OLE_ERROR_MEMORY;
+    obj->lpvtbl = &g_olecli_vtbl;
+    obj->type = OT_LINK;
+    obj->lh_doc = lhDoc;
+    obj->cls = std::move(cls);
+    obj->source_file = std::move(file);
+    obj->source_item = std::move(item);
+    obj->name = std::move(name);
+    g_olecli_objs.insert(obj);
+    *ppObj = obj;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleCreateInvisible(const char *pszProtocol, void *pClient, const char *pszClass,
+                                         LONG_PTR lhDoc, const char *pszObjName, void **ppObj,
+                                         LONG renderopt, UINT cfFormat, BOOL fActivate)
+{
+    (void)pClient; (void)renderopt; (void)cfFormat;
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    std::string proto, cls, name;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (!olecli_read_cstr(pszClass, cls) || cls.empty()) return OLE_ERROR_NAME;
+    if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
+    tt::ScopedLock l(g_olecli_lock);
+    if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
+    OleCliObj *obj = new (std::nothrow) OleCliObj();
+    if (!obj) return OLE_ERROR_MEMORY;
+    obj->lpvtbl = &g_olecli_vtbl;
+    obj->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
+    obj->lh_doc = lhDoc;
+    obj->cls = std::move(cls);
+    obj->name = std::move(name);
+    obj->is_open = (fActivate != 0);
+    g_olecli_objs.insert(obj);
+    *ppObj = obj;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleQueryReleaseStatus(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    return g_olecli_objs.count((OleCliObj *)pObj) ? OLE_OK : OLE_ERROR_OBJECT;
+}
+
+static WINAPI LONG tt_OleQueryReleaseError(void *pObj)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    return (*it)->last_error;
+}
+
+static WINAPI LONG tt_OleQueryReleaseMethod(void *pObj)
+{
+    if (!pObj) return 0; /* OLE_NONE */
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return 0;
+    return (*it)->last_method;
+}
+
+static WINAPI LONG tt_OleRename(void *pObj, const char *pszNewName)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    std::string name;
+    if (!olecli_read_cstr(pszNewName, name) || name.empty()) return OLE_ERROR_NAME;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    (*it)->name = std::move(name);
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleQueryName(void *pObj, char *lpBuf, UINT *lpcbBuf)
+{
+    if (!lpcbBuf || !tt_mem_writable(lpcbBuf, sizeof(*lpcbBuf))) return OLE_ERROR_OBJECT;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    size_t need = (*it)->name.size() + 1;
+    UINT cur = *lpcbBuf;
+    if (!lpBuf || cur < need) {
+        *lpcbBuf = (UINT)need;
+        return OLE_ERROR_MEMORY;
+    }
+    if (!tt_mem_writable(lpBuf, need)) return OLE_ERROR_MEMORY;
+    memcpy(lpBuf, (*it)->name.c_str(), need);
+    *lpcbBuf = (UINT)need;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleSetColorScheme(void *pObj, const void *lpLogPal)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (!lpLogPal || !tt_mem_readable(lpLogPal, 4)) return OLE_ERROR_GENERIC;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleRequestData(void *pObj, UINT cfFormat)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (cfFormat == 0) return OLE_ERROR_FORMAT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    return (*it)->formats.count(cfFormat) ? OLE_OK : OLE_ERROR_FORMAT;
+}
+
+static WINAPI LONG tt_OleLockServer(void *pObj, LONG_PTR *plhSrvr)
+{
+    if (!plhSrvr || !tt_mem_writable(plhSrvr, sizeof(*plhSrvr))) return OLE_ERROR_OBJECT;
+    *plhSrvr = 0;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
+    LONG_PTR lh = ++g_olecli_next_lh;
+    g_olecli_srv_locks[lh] = *it;
+    *plhSrvr = lh;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleUnlockServer(LONG_PTR lhSrvr)
+{
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_srv_locks.find(lhSrvr);
+    if (it == g_olecli_srv_locks.end()) return OLE_ERROR_HANDLE;
+    g_olecli_srv_locks.erase(it);
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleQuerySize(void *pObj, DWORD *pdwSize)
+{
+    if (!pdwSize || !tt_mem_writable(pdwSize, sizeof(*pdwSize))) return OLE_ERROR_OBJECT;
+    *pdwSize = 0;
+    if (!pObj) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    DWORD sz = (DWORD)(sizeof(OleCliObj) + (*it)->name.size() + (*it)->cls.size() + (*it)->formats.size() * 16);
+    *pdwSize = sz;
+    return OLE_OK;
+}
+
+static WINAPI LONG tt_OleExecute(void *pObj, HANDLE hCmds, UINT wReserved)
+{
+    if (!pObj) return OLE_ERROR_OBJECT;
+    if (wReserved != 0 || !hCmds) return OLE_ERROR_GENERIC;
+    tt::ScopedLock l(g_olecli_lock);
+    auto it = g_olecli_objs.find((OleCliObj *)pObj);
+    if (it == g_olecli_objs.end()) return OLE_ERROR_OBJECT;
+    if ((*it)->type == OT_STATIC) return OLE_ERROR_STATIC;
     return OLE_OK;
 }
 
@@ -796,6 +1393,28 @@ static WINAPI LONG tt_OleSavedServerDoc(LONG_PTR lhDoc)
     auto it = g_olesvr_docs.find(lhDoc);
     if (it == g_olesvr_docs.end()) return OLE_ERROR_HANDLE;
     it->second.saved = true;
+    return OLE_OK;
+}
+
+static WINAPI int tt_olesvr_WEP(int nExitType)
+{
+    if (nExitType != 0 && nExitType != 1) return 0;
+    return 1;
+}
+
+static WINAPI DWORD tt_OleQueryServerVersion(void)
+{
+    return 0x00000100u; /* OLE 1.0 server (major 1, minor 0) */
+}
+
+static WINAPI LONG tt_OleRevokeObject(void *pClient)
+{
+    if (!pClient || !tt_mem_readable(pClient, sizeof(void *))) return OLE_ERROR_OBJECT;
+    tt::ScopedLock l(g_olesvr_lock);
+    for (auto it = g_olesvr_docs.begin(); it != g_olesvr_docs.end();) {
+        if (it->second.vtbl_doc == pClient) it = g_olesvr_docs.erase(it);
+        else ++it;
+    }
     return OLE_OK;
 }
 
@@ -1127,6 +1746,368 @@ static WINAPI HRESULT tt_RoResolveNamespace(HSTRING name, HSTRING windowsMetaDat
         *subNamespacesCount = (DWORD)subs_cnt;
         *subNamespaces = subs_arr;
     }
+    return S_OK;
+}
+
+TT_GUID(IID_IMarshal_wt_,               0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_RoBufferMarshaler_wt_,    0x88378355, 0x6280, 0x4C3D, 0xB8, 0x60, 0x5E, 0x2F, 0xAF, 0x56, 0xF3, 0x66);
+TT_GUID(IID_IPropertySet_wt_,           0x8A43ED9F, 0xF4E6, 0x4421, 0xAC, 0xF9, 0x1D, 0xAB, 0x29, 0x86, 0x82, 0x0C);
+TT_GUID(IID_IMap_HSTRING_Object_wt_,    0x1B0D3570, 0x0877, 0x5EC2, 0x8A, 0x2C, 0x3B, 0x95, 0x39, 0x50, 0x6A, 0xCA);
+TT_GUID(IID_IPropertySetSerializer_wt_, 0x6E8E1C19, 0x196F, 0x492D, 0x98, 0x10, 0xC2, 0xB2, 0xD5, 0xF5, 0xB0, 0x5C);
+
+static WINAPI HRESULT tt_RoIsApiContractPresent(const WCHAR *name, uint16_t majorVersion, uint16_t minorVersion, BOOL *present)
+{
+    if (!name || !present || !tt_mem_writable(present, sizeof(*present))) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!tt_safe_wcsnlen(name, 512, &nlen) || nlen == 0) return E_INVALIDARG;
+    *present = FALSE;
+    static const struct { const char *contract; uint16_t max_major; uint16_t max_minor; } known[] = {
+        { "Windows.Foundation.UniversalApiContract", 15, 0 },
+        { "Windows.Foundation.FoundationContract", 4, 0 },
+        { "Windows.ApplicationModel.FullTrustAppContract", 2, 0 },
+        { "Windows.ApplicationModel.Calls.CallsPhoneContract", 6, 0 },
+        { "Windows.ApplicationModel.StartupTaskContract", 3, 0 },
+        { "Windows.Gaming.XboxLive.StorageApiContract", 1, 0 },
+        { "Windows.Networking.Connectivity.WwanContract", 2, 0 },
+        { "Windows.Services.Store.StoreContract", 4, 0 },
+        { "Windows.System.Profile.SystemManufacturers.SystemManufacturersContract", 3, 0 },
+        { "Windows.UI.Core.CoreWindowDialogsContract", 1, 0 },
+    };
+    for (const auto &k : known) {
+        if (wcs_eq_ascii(name, k.contract)) {
+            if (majorVersion < k.max_major || (majorVersion == k.max_major && minorVersion <= k.max_minor))
+                *present = TRUE;
+            return S_OK;
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_RoGetMetaDataFile(HSTRING name, IMetaDataDispenserEx_ *metaDataDispenser,
+                                           HSTRING *metaDataFilePath, IMetaDataImport_ **metaDataImport,
+                                           uint32_t *typeDefToken)
+{
+    if (!metaDataFilePath && !metaDataImport && !typeDefToken) return E_INVALIDARG;
+    if (typeDefToken && !metaDataImport) return E_INVALIDARG;
+    if (metaDataFilePath) {
+        if (!tt_mem_writable(metaDataFilePath, sizeof(*metaDataFilePath))) return E_POINTER;
+        *metaDataFilePath = nullptr;
+    }
+    if (metaDataImport) {
+        if (!tt_mem_writable(metaDataImport, sizeof(*metaDataImport))) return E_POINTER;
+        *metaDataImport = nullptr;
+    }
+    if (typeDefToken) {
+        if (!tt_mem_writable(typeDefToken, sizeof(*typeDefToken))) return E_POINTER;
+        *typeDefToken = 0;
+    }
+    uint32_t nlen = 0;
+    const WCHAR *nbuf = tt_hstring_buffer(name, &nlen);
+    if (!nbuf || !nlen) return E_INVALIDARG;
+
+    /* Split namespace from type name and check C:\Windows\System32\WinMetadata */
+    std::basic_string<WCHAR> full(nbuf, nlen);
+    size_t dot = full.rfind('.');
+    if (dot == std::basic_string<WCHAR>::npos || dot == 0 || dot + 1 >= full.size())
+        return RO_E_METADATA_INVALID_TYPE_FORMAT_;
+    std::basic_string<WCHAR> ns = full.substr(0, dot);
+    HSTRING h_ns = nullptr, h_dir = nullptr;
+    HRESULT hr = tt_hstring_create((const char16_t *)ns.c_str(), &h_ns);
+    if (hr < 0) return hr;
+    hr = tt_hstring_create(u"C:\\Windows\\System32\\WinMetadata", &h_dir);
+    if (hr < 0) { tt_hstring_delete(h_ns); return hr; }
+    DWORD fcnt = 0;
+    HSTRING *files = nullptr;
+    hr = tt_RoResolveNamespace(h_ns, h_dir, 0, nullptr, &fcnt, &files, nullptr, nullptr);
+    tt_hstring_delete(h_ns);
+    tt_hstring_delete(h_dir);
+    if (hr < 0 || fcnt == 0 || !files) {
+        free_hstring_array(files, fcnt);
+        return RO_E_METADATA_NAME_NOT_FOUND_;
+    }
+    HSTRING chosen = files[0];
+    files[0] = nullptr;
+    free_hstring_array(files, fcnt);
+    if (metaDataImport) {
+        uint32_t flen = 0;
+        const WCHAR *fbuf = tt_hstring_buffer(chosen, &flen);
+        IMetaDataDispenserEx_ *disp = metaDataDispenser;
+        bool own_disp = false;
+        if (!disp) {
+            auto mdd = sat_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("rometadata", "MetaDataGetDispenser");
+            static const GUID kClsid = { 0xE5CB7A31, 0x7512, 0x11D2, { 0x89, 0xCE, 0x00, 0x80, 0xC7, 0x92, 0xE5, 0xD8 } };
+            static const GUID kIid   = { 0x31BCFCE2, 0xDAFB, 0x11D2, { 0x9F, 0x81, 0x00, 0xC0, 0x4F, 0x79, 0xA0, 0xA3 } };
+            if (mdd && mdd(&kClsid, &kIid, (void **)&disp) == S_OK && disp) own_disp = true;
+        }
+        if (disp && fbuf) {
+            static const GUID kImpIid = { 0x7DAC8207, 0xD3AE, 0x4C75, { 0x9B, 0x67, 0x92, 0x80, 0x1A, 0x49, 0x7D, 0x44 } };
+            tt::IUnknown *unk = nullptr;
+            hr = disp->OpenScope(fbuf, 0, kImpIid, &unk);
+            if (own_disp) disp->Release();
+            if (hr < 0 || !unk) {
+                tt_hstring_delete(chosen);
+                return RO_E_METADATA_NAME_NOT_FOUND_;
+            }
+            *metaDataImport = static_cast<IMetaDataImport_ *>(unk);
+        } else {
+            if (own_disp && disp) disp->Release();
+            tt_hstring_delete(chosen);
+            return RO_E_METADATA_NAME_NOT_FOUND_;
+        }
+    }
+    if (metaDataFilePath) *metaDataFilePath = chosen;
+    else tt_hstring_delete(chosen);
+    if (typeDefToken) *typeDefToken = 0x02000001u; /* mdtTypeDef | 1 */
+    return S_OK;
+}
+
+struct RoBufferMarshalerImpl final : IMarshal_wt_ {
+    LONG refs = 1;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IMarshal_wt_) {
+            AddRef(); *out = static_cast<IMarshal_wt_ *>(this); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *pCid) override
+    {
+        if (!pCid || !tt_mem_writable(pCid, sizeof(*pCid))) return E_INVALIDARG;
+        *pCid = CLSID_RoBufferMarshaler_wt_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *pSize) override
+    {
+        if (!pSize || !tt_mem_writable(pSize, sizeof(*pSize))) return E_INVALIDARG;
+        *pSize = sizeof(uint32_t) * 2;
+        return S_OK;
+    }
+    HRESULT WINAPI MarshalInterface(void *pStm, const GUID &, void *pv, DWORD, void *, DWORD) override
+    {
+        if (!pStm || !pv) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI UnmarshalInterface(void *pStm, const GUID &, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        if (!pStm) return E_INVALIDARG;
+        return E_FAIL;
+    }
+    HRESULT WINAPI ReleaseMarshalData(void *pStm) override { return pStm ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
+};
+
+static WINAPI HRESULT tt_RoGetBufferMarshaler(IMarshal_wt_ **bufferMarshaler)
+{
+    if (!bufferMarshaler || !tt_mem_writable(bufferMarshaler, sizeof(*bufferMarshaler)))
+        return E_POINTER;
+    RoBufferMarshalerImpl *m = new (std::nothrow) RoBufferMarshalerImpl();
+    if (!m) { *bufferMarshaler = nullptr; return E_OUTOFMEMORY; }
+    *bufferMarshaler = m;
+    return S_OK;
+}
+
+struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
+    LONG refs = 1;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::map<std::u16string, tt::IInspectable *> entries;
+    ~RoPropertySetImpl()
+    {
+        for (auto &kv : entries) if (kv.second) kv.second->Release();
+        pthread_mutex_destroy(&lock);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IPropertySet_wt_ || iid == IID_IMap_HSTRING_Object_wt_) {
+            AddRef(); *out = static_cast<IMap_PropertySet_wt_ *>(this); return S_OK;
+        }
+        /* Non-agile property set intentionally does NOT expose IAgileObject */
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
+    {
+        return tt_winrt_iids(count, iids, { &IID_IPropertySet_wt_, &IID_IMap_HSTRING_Object_wt_ });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *name) override
+    {
+        if (!name || !tt_mem_writable(name, sizeof(*name))) return E_POINTER;
+        return tt_hstring_create(u"Windows.Foundation.Collections.PropertySet", name);
+    }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0 /* BaseTrust */;
+        return S_OK;
+    }
+    HRESULT WINAPI Lookup(HSTRING key, tt::IInspectable **value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        *value = nullptr;
+        uint32_t len = 0;
+        const WCHAR *buf = tt_hstring_buffer(key, &len);
+        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
+        tt::IInspectable *found = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            auto it = entries.find(k);
+            if (it == entries.end()) return E_BOUNDS;
+            found = it->second;
+            if (found) found->AddRef();
+        }
+        *value = found;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Size(UINT32 *size) override
+    {
+        if (!size || !tt_mem_writable(size, sizeof(*size))) return E_POINTER;
+        tt::ScopedLock l(lock);
+        *size = (UINT32)entries.size();
+        return S_OK;
+    }
+    HRESULT WINAPI HasKey(HSTRING key, BOOLEAN *found) override
+    {
+        if (!found || !tt_mem_writable(found, sizeof(*found))) return E_POINTER;
+        uint32_t len = 0;
+        const WCHAR *buf = tt_hstring_buffer(key, &len);
+        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
+        tt::ScopedLock l(lock);
+        *found = entries.count(k) ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetView(void **view) override
+    {
+        if (!view || !tt_mem_writable(view, sizeof(*view))) return E_POINTER;
+        AddRef();
+        *view = static_cast<IMap_PropertySet_wt_ *>(this);
+        return S_OK;
+    }
+    HRESULT WINAPI Insert(HSTRING key, tt::IInspectable *value, BOOLEAN *replaced) override
+    {
+        if (replaced && !tt_mem_writable(replaced, sizeof(*replaced))) return E_POINTER;
+        uint32_t len = 0;
+        const WCHAR *buf = tt_hstring_buffer(key, &len);
+        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
+        if (value) value->AddRef();
+        tt::IInspectable *old = nullptr;
+        bool was = false;
+        {
+            tt::ScopedLock l(lock);
+            auto it = entries.find(k);
+            if (it != entries.end()) {
+                was = true;
+                old = it->second;
+                it->second = value;
+            } else {
+                entries.emplace(std::move(k), value);
+            }
+        }
+        if (old) old->Release();
+        if (replaced) *replaced = was ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Remove(HSTRING key) override
+    {
+        uint32_t len = 0;
+        const WCHAR *buf = tt_hstring_buffer(key, &len);
+        std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
+        tt::IInspectable *old = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            auto it = entries.find(k);
+            if (it == entries.end()) return E_BOUNDS;
+            old = it->second;
+            entries.erase(it);
+        }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI Clear() override
+    {
+        std::vector<tt::IInspectable *> to_rel;
+        {
+            tt::ScopedLock l(lock);
+            to_rel.reserve(entries.size());
+            for (auto &kv : entries) if (kv.second) to_rel.push_back(kv.second);
+            entries.clear();
+        }
+        for (tt::IInspectable *p : to_rel) p->Release();
+        return S_OK;
+    }
+};
+
+static WINAPI HRESULT tt_RoCreateNonAgilePropertySet(tt::IInspectable **ppPropertySet)
+{
+    if (!ppPropertySet || !tt_mem_writable(ppPropertySet, sizeof(*ppPropertySet)))
+        return E_POINTER;
+    RoPropertySetImpl *ps = new (std::nothrow) RoPropertySetImpl();
+    if (!ps) { *ppPropertySet = nullptr; return E_OUTOFMEMORY; }
+    *ppPropertySet = ps;
+    return S_OK;
+}
+
+struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
+    LONG refs = 1;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IPropertySetSerializer_wt_) {
+            AddRef(); *out = static_cast<IPropertySetSerializer_wt_ *>(this); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
+    {
+        return tt_winrt_iids(count, iids, { &IID_IPropertySetSerializer_wt_ });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *name) override
+    {
+        if (!name || !tt_mem_writable(name, sizeof(*name))) return E_POINTER;
+        return tt_hstring_create(u"Windows.Storage.Streams.PropertySetSerializer", name);
+    }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Serialize(tt::IInspectable *propertySet, void **buffer) override
+    {
+        if (!buffer || !tt_mem_writable(buffer, sizeof(*buffer))) return E_POINTER;
+        *buffer = nullptr;
+        if (!propertySet) return E_INVALIDARG;
+        void *ps = nullptr;
+        HRESULT hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps);
+        if (hr < 0 || !ps) return E_INVALIDARG;
+        static_cast<tt::IUnknown *>(ps)->Release();
+        return E_FAIL;
+    }
+    HRESULT WINAPI Deserialize(tt::IInspectable *propertySet, void *buffer) override
+    {
+        if (!propertySet || !buffer) return E_INVALIDARG;
+        void *ps = nullptr;
+        HRESULT hr = propertySet->QueryInterface(IID_IPropertySet_wt_, &ps);
+        if (hr < 0 || !ps) return E_INVALIDARG;
+        static_cast<tt::IUnknown *>(ps)->Release();
+        return E_FAIL;
+    }
+};
+
+static WINAPI HRESULT tt_RoCreatePropertySetSerializer(IPropertySetSerializer_wt_ **ppSerializer)
+{
+    if (!ppSerializer || !tt_mem_writable(ppSerializer, sizeof(*ppSerializer)))
+        return E_POINTER;
+    RoPropertySetSerializerImpl *ser = new (std::nothrow) RoPropertySetSerializerImpl();
+    if (!ser) { *ppSerializer = nullptr; return E_OUTOFMEMORY; }
+    *ppSerializer = ser;
     return S_OK;
 }
 
@@ -1632,14 +2613,26 @@ static WINAPI HRESULT tt_MetaDataGetDispenser(const GUID *rclsid, const GUID *ri
 /* ================================================================== Isolated Export Tables (10 DLLs, 60 exports) */
 
 TT_EXPORTS("olecli32", olecli32,
+    { "WEP", (void *)tt_olecli_WEP },
     { "OleCreate", (void *)tt_olecli_OleCreate },
     { "OleCreateFromFile", (void *)tt_olecli_OleCreateFromFile },
     { "OleLoadFromStream", (void *)tt_olecli_OleLoadFromStream },
     { "OleSaveToStream", (void *)tt_olecli_OleSaveToStream },
-    TT_X(OleCreateFromClip), TT_X(OleCreateLinkFromClip), TT_X(OleIsDcMeta),
-    TT_X(OleQueryCreateFromClip), TT_X(OleQueryLinkFromClip), TT_X(OleQueryType),
-    TT_X(OleRegisterClientDoc), TT_X(OleRenameClientDoc), TT_X(OleRevokeClientDoc),
-    TT_X(OleSavedClientDoc), TT_X(OleSetHostNames))
+    TT_X(OleActivate), TT_X(OleClone), TT_X(OleClose), TT_X(OleCopyFromLink),
+    TT_X(OleCopyToClipboard), TT_X(OleCreateFromClip), TT_X(OleCreateFromTemplate),
+    TT_X(OleCreateInvisible), TT_X(OleCreateLinkFromClip), TT_X(OleCreateLinkFromFile),
+    TT_X(OleDelete), TT_X(OleDraw), TT_X(OleEnumFormats), TT_X(OleEnumObjects),
+    TT_X(OleEqual), TT_X(OleExecute), TT_X(OleGetData), TT_X(OleGetLinkUpdateOptions),
+    TT_X(OleIsDcMeta), TT_X(OleLockServer), TT_X(OleObjectConvert), TT_X(OleQueryBounds),
+    TT_X(OleQueryClientVersion), TT_X(OleQueryCreateFromClip), TT_X(OleQueryLinkFromClip),
+    TT_X(OleQueryName), TT_X(OleQueryOpen), TT_X(OleQueryOutOfDate), TT_X(OleQueryProtocol),
+    TT_X(OleQueryReleaseError), TT_X(OleQueryReleaseMethod), TT_X(OleQueryReleaseStatus),
+    TT_X(OleQuerySize), TT_X(OleQueryType), TT_X(OleReconnect), TT_X(OleRegisterClientDoc),
+    TT_X(OleRelease), TT_X(OleRename), TT_X(OleRenameClientDoc), TT_X(OleRequestData),
+    TT_X(OleRevertClientDoc), TT_X(OleRevokeClientDoc), TT_X(OleSavedClientDoc),
+    TT_X(OleSetBounds), TT_X(OleSetColorScheme), TT_X(OleSetData), TT_X(OleSetHostNames),
+    TT_X(OleSetLinkUpdateOptions), TT_X(OleSetTargetDevice), TT_X(OleUnlockServer),
+    TT_X(OleUpdate))
 
 TT_EXPORTS("coml2", coml2,
     { "Coml2DllGetClassObject", (void *)tt_coml2_Coml2DllGetClassObject },
@@ -1666,12 +2659,17 @@ TT_EXPORTS("coml2", coml2,
     { "WriteClassStm", (void *)tt_coml2_WriteClassStm })
 
 TT_EXPORTS("olesvr32", olesvr32,
-    TT_X(OleBlockServer), TT_X(OleRegisterServer), TT_X(OleRegisterServerDoc),
-    TT_X(OleRenameServerDoc), TT_X(OleRevertServerDoc), TT_X(OleRevokeServer),
-    TT_X(OleRevokeServerDoc), TT_X(OleSavedServerDoc), TT_X(OleUnblockServer))
+    { "WEP", (void *)tt_olesvr_WEP },
+    TT_X(OleBlockServer), TT_X(OleQueryServerVersion), TT_X(OleRegisterServer),
+    TT_X(OleRegisterServerDoc), TT_X(OleRenameServerDoc), TT_X(OleRevertServerDoc),
+    TT_X(OleRevokeObject), TT_X(OleRevokeServer), TT_X(OleRevokeServerDoc),
+    TT_X(OleSavedServerDoc), TT_X(OleUnblockServer))
 
 TT_EXPORTS("wintypes", wintypes,
-    TT_X(RoIsApiContractMajorVersionPresent), TT_X(RoParseTypeName), TT_X(RoResolveNamespace))
+    TT_X(RoCreateNonAgilePropertySet), TT_X(RoCreatePropertySetSerializer),
+    TT_X(RoGetBufferMarshaler), TT_X(RoGetMetaDataFile),
+    TT_X(RoIsApiContractMajorVersionPresent), TT_X(RoIsApiContractPresent),
+    TT_X(RoParseTypeName), TT_X(RoResolveNamespace))
 
 TT_EXPORTS("olepro32", olepro32,
     { "OleCreateFontIndirect", (void *)tt_olepro_OleCreateFontIndirect },

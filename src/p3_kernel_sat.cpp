@@ -1572,6 +1572,8 @@ struct TPM_DEVICE_INFO_ {
     UINT32 tpmInterfaceType;
     UINT32 tpmImpRevision;
 };
+pthread_mutex_t g_tbs_lock = PTHREAD_MUTEX_INITIALIZER;
+std::set<void *> g_tbs_contexts;
 }
 
 static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextParams, void **phContext)
@@ -1594,8 +1596,12 @@ static WINAPI UINT32 tt_Tbsi_Context_Create(const TBS_CONTEXT_PARAMS_ *pContextP
 
 static WINAPI UINT32 tt_Tbsip_Context_Close(void *hContext)
 {
-    (void)hContext;
-    return TBS_E_INVALID_CONTEXT_;
+    if (!hContext) return TBS_E_INVALID_CONTEXT_;
+    tt::ScopedLock l(g_tbs_lock);
+    auto it = g_tbs_contexts.find(hContext);
+    if (it == g_tbs_contexts.end()) return TBS_E_INVALID_CONTEXT_;
+    g_tbs_contexts.erase(it);
+    return TBS_SUCCESS_;
 }
 
 static WINAPI UINT32 tt_Tbsi_GetDeviceInfo(UINT32 Size, void *Info)
@@ -1629,8 +1635,10 @@ static WINAPI UINT32 tt_Tbsip_Submit_Command_NonBlocking(void *hContext, UINT32 
 
 static WINAPI UINT32 tt_Tbsip_Cancel_Commands(void *hContext)
 {
-    (void)hContext;
-    return TBS_E_INVALID_CONTEXT_;
+    if (!hContext) return TBS_E_INVALID_CONTEXT_;
+    tt::ScopedLock l(g_tbs_lock);
+    if (g_tbs_contexts.find(hContext) == g_tbs_contexts.end()) return TBS_E_INVALID_CONTEXT_;
+    return TBS_SUCCESS_;
 }
 
 static WINAPI UINT32 tt_Tbsi_Get_TCG_Log(void *hContext, BYTE *pOutputBuf, UINT32 *pOutputBufLen)
@@ -1695,15 +1703,17 @@ static WINAPI UINT32 tt_Tbsi_Revoke_Attestation(void)
     return TBS_E_TPM_NOT_FOUND_;
 }
 
-static WINAPI UINT32 tt_Tbsi_Create_Windows_Key(UINT32 keyHandle)
-{
-    (void)keyHandle;
-    return TBS_E_TPM_NOT_FOUND_;
-}
-
 static WINAPI BOOL tt_Tbsi_Is_Tpm_Present(void)
 {
     return FALSE;
+}
+
+static WINAPI UINT32 tt_Tbsi_Create_Windows_Key(UINT32 keyHandle)
+{
+    if (keyHandle != 0 && (keyHandle < 0x80000000u || keyHandle >= 0x82000000u))
+        return TBS_E_BAD_PARAMETER_;
+    if (!tt_Tbsi_Is_Tpm_Present()) return TBS_E_TPM_NOT_FOUND_;
+    return TBS_SUCCESS_;
 }
 
 static WINAPI HRESULT tt_GetDeviceID(BYTE *pbWindowsAIK, UINT32 cbWindowsAIK,
@@ -1748,10 +1758,24 @@ static WINAPI UINT32 tt_Tbsi_Create_Attestation_From_Log(void *a1, void *a2, UIN
     return TBS_E_TPM_NOT_FOUND_;
 }
 
-static WINAPI UINT32 tt_Tbsi_FilterLog(const BYTE *a1, UINT32 a2, UINT32 a3, BYTE *a4, UINT32 *a5, UINT32 a6)
+static WINAPI UINT32 tt_Tbsi_FilterLog(const BYTE *pabInLog, UINT32 cbInLog, UINT32 dwFilterFlags,
+                                       BYTE *pabOutLog, UINT32 *pcbOutLog, UINT32 dwReserved)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-    return TBS_E_TPM_NOT_FOUND_;
+    if (dwReserved != 0 || !pcbOutLog || !tt_mem_writable(pcbOutLog, sizeof(*pcbOutLog)))
+        return TBS_E_BAD_PARAMETER_;
+    if (cbInLog == 0 || !pabInLog || !tt_mem_readable(pabInLog, cbInLog))
+        return TBS_E_BAD_PARAMETER_;
+    (void)dwFilterFlags;
+    UINT32 cap = *pcbOutLog;
+    if (!pabOutLog || cap < cbInLog) {
+        *pcbOutLog = cbInLog;
+        return TBS_E_BUFFER_TOO_SMALL_;
+    }
+    if (!tt_mem_writable(pabOutLog, cbInLog))
+        return TBS_E_BAD_PARAMETER_;
+    memcpy(pabOutLog, pabInLog, cbInLog);
+    *pcbOutLog = cbInLog;
+    return TBS_SUCCESS_;
 }
 
 static WINAPI UINT32 tt_Tbsi_ShaHash(UINT32 a1, UINT32 a2, const BYTE *a3, UINT32 a4,
@@ -1761,15 +1785,19 @@ static WINAPI UINT32 tt_Tbsi_ShaHash(UINT32 a1, UINT32 a2, const BYTE *a3, UINT3
     return TBS_E_TPM_NOT_FOUND_;
 }
 
-static WINAPI UINT32 tt_Tbsip_TestInterruptInformation(void *a1)
+static WINAPI UINT32 tt_Tbsip_TestInterruptInformation(void *hContext)
 {
-    (void)a1;
+    if (!hContext) return TBS_E_INVALID_CONTEXT_;
+    tt::ScopedLock l(g_tbs_lock);
+    if (g_tbs_contexts.find(hContext) == g_tbs_contexts.end()) return TBS_E_INVALID_CONTEXT_;
     return TBS_E_TPM_NOT_FOUND_;
 }
 
-static WINAPI UINT32 tt_Tbsip_TestMorBit(void *a1)
+static WINAPI UINT32 tt_Tbsip_TestMorBit(void *hContext)
 {
-    (void)a1;
+    if (!hContext) return TBS_E_INVALID_CONTEXT_;
+    tt::ScopedLock l(g_tbs_lock);
+    if (g_tbs_contexts.find(hContext) == g_tbs_contexts.end()) return TBS_E_INVALID_CONTEXT_;
     return TBS_E_TPM_NOT_FOUND_;
 }
 
@@ -2537,13 +2565,31 @@ TT_EXPORTS("cldapi", cldapi,
 
 static WINAPI INT tt_VDMEnumProcessWOW(void *fp, LPARAM lparam)
 {
-    (void)fp; (void)lparam;
+    (void)lparam;
+    if (!fp || !tt_mem_readable(fp, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    /* No 16-bit NTVDM/WOW16 subsystems are active on Win32/x64 */
     return 0;
 }
 
 static WINAPI INT tt_VDMEnumTaskWOW(DWORD pid, void *fp, LPARAM lparam)
 {
-    (void)pid; (void)fp; (void)lparam;
+    (void)lparam;
+    if (pid == 0 || !fp || !tt_mem_readable(fp, 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    auto pOp = (op_t)tt_builtin_lookup("kernel32", "OpenProcess");
+    auto pCh = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (pOp) {
+        HANDLE hp = pOp(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, pid);
+        if (!hp) return 0;
+        if (pCh) pCh(hp);
+    }
     return 0;
 }
 

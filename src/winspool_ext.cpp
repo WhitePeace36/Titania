@@ -2350,7 +2350,19 @@ static WINAPI BOOL tt_PrinterProperties(HWND hwnd, HANDLE hp)
 
 static WINAPI HANDLE tt_ConnectToPrinterDlg(HWND hwnd, DWORD flags)
 {
-    (void)hwnd; (void)flags;
+    if (flags != 0) {
+        tt_set_last_error(ERR_INVALID_PARAM_);
+        return nullptr;
+    }
+    if (hwnd) {
+        typedef BOOL (WINAPI *iw_t)(HWND);
+        static void *slot_;
+        auto pIw = (iw_t)tt_cached_builtin(&slot_, "user32", "IsWindow");
+        if (pIw && !pIw(hwnd)) {
+            tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+            return nullptr;
+        }
+    }
     tt_set_last_error(0);
     return nullptr;
 }
@@ -2402,7 +2414,18 @@ static WINAPI BOOL tt_SpoolerInit(void)
     return TRUE;
 }
 
-static WINAPI DWORD tt_PerfOpen(LPWSTR lpDeviceNames) { (void)lpDeviceNames; return ERR_SUCCESS_; }
+static int32_t g_perf_open_count = 0;
+static WINAPI DWORD tt_PerfOpen(LPWSTR lpDeviceNames)
+{
+    if (lpDeviceNames) {
+        NTSTATUS st = 0;
+        if (!tt_probe_read_range(lpDeviceNames, sizeof(WCHAR), &st))
+            return ERR_INVALID_PARAM_;
+    }
+    tt_SpoolerInit();
+    __atomic_add_fetch(&g_perf_open_count, 1, __ATOMIC_ACQ_REL);
+    return ERR_SUCCESS_;
+}
 static WINAPI DWORD tt_PerfCollect(LPWSTR lpValueName, void **lppData, DWORD *lpcbTotalBytes, DWORD *lpNumObjectTypes)
 {
     (void)lpValueName; (void)lppData;
@@ -2545,8 +2568,17 @@ static WINAPI HANDLE tt_RevertToPrinterSelf(void)
 }
 static WINAPI BOOL tt_ImpersonatePrinterClient(HANDLE hToken)
 {
-    (void)hToken;
-    return TRUE;
+    if (!hToken) {
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    if (hToken == (HANDLE)(ULONG_PTR)1) return TRUE;
+    typedef BOOL (WINAPI *stt_t)(HANDLE *, HANDLE);
+    static void *slot_;
+    auto pStt = (stt_t)tt_cached_builtin(&slot_, "advapi32", "SetThreadToken");
+    if (pStt) return pStt(nullptr, hToken);
+    tt_set_last_error(ERR_INVALID_HANDLE_);
+    return FALSE;
 }
 static WINAPI BOOL tt_InitializeRouter(void) { return tt_SpoolerInit(); }
 static WINAPI BOOL tt_IsLocalCall(void) { return TRUE; }

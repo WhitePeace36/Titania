@@ -52,6 +52,19 @@ struct legacy_hook_rec { int id; void *fn; HANDLE hhook; };
 std::vector<legacy_hook_rec> g_legacy_hooks;
 bool g_user_api_hook_set = false;
 std::vector<uint8_t> g_user_api_hook_bytes;
+std::unordered_map<HWND, HWND> g_delegated_input;
+std::unordered_map<DWORD, DWORD> g_sys_thread_flags;
+std::unordered_map<DWORD, int> g_msg_queue_size;
+std::unordered_map<ULONG_PTR, std::vector<DWORD>> g_saved_sys_colors;
+ULONG_PTR g_next_syscolor_handle = 1;
+DWORD g_app_compat_flags = 0;
+DWORD g_app_compat_flags2 = 0;
+std::unordered_set<HWND> g_print_redirected;
+int32_t g_imm_entry_table_init = 0;
+HINSTANCE g_user32_hinst = nullptr;
+const void *g_wow_handlers = nullptr;
+UINT g_last_signal_code = 0;
+DWORD g_last_signal_id = 0;
 
 std::u16string acp_to_u16(const char *s)
 {
@@ -1044,8 +1057,19 @@ static WINAPI BOOL tt_WINNLSGetEnableStatus(HWND hwnd)
 
 static WINAPI UINT tt_WINNLSGetIMEHotkey(HWND hwnd)
 {
-    (void)hwnd;
-    return 0;
+    if (hwnd && !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    {
+        tt::ScopedLock l(uext_lock);
+        auto it = g_winnls_enabled.find(hwnd);
+        if (it != g_winnls_enabled.end() && !it->second) return 0;
+    }
+    typedef UINT (WINAPI *ihk_t)(HWND);
+    static void *slot_;
+    auto fn = u_fn<ihk_t>(&slot_, "imm32", "ImmWINNLSGetIMEHotkey");
+    return fn ? fn(hwnd) : 0;
 }
 
 /* ---- Undocumented & internal user32 helpers ---- */
@@ -1182,23 +1206,91 @@ static WINAPI LPWSTR tt_CharPrevExW(WORD codepage, LPCWSTR start, LPCWSTR ptr, D
 
 static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e, void *f)
 {
-    (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
-    return FALSE;
+    (void)c; (void)d; (void)e; (void)f;
+    if (!a || !b || a == b) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    HWND src = (HWND)a, dst = (HWND)b;
+    if (!tt_window_get(src) || !tt_window_get(dst)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    g_delegated_input[src] = dst;
+    return TRUE;
 }
 static WINAPI BOOL tt_UndelegateInput(void *a, void *b)
 {
-    (void)a; (void)b;
+    if (!a) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    HWND src = (HWND)a;
+    tt::ScopedLock l(uext_lock);
+    auto it = g_delegated_input.find(src);
+    if (it != g_delegated_input.end()) {
+        if (!b || it->second == (HWND)b) {
+            g_delegated_input.erase(it);
+            return TRUE;
+        }
+    }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
     return FALSE;
 }
 
+struct DRAGINFO_U32_ {
+    HWND hwndSource;
+    HWND hwndSink;
+    WORD wFmt;
+    ULONG_PTR dwData;
+    POINT pt;
+    BOOL bDrop;
+};
+
 static WINAPI DWORD tt_DragObject(HWND hwndParent, HWND hwndFrom, UINT fmt, ULONG_PTR data, HCURSOR hcur)
 {
-    (void)hwndParent; (void)hwndFrom; (void)fmt; (void)data; (void)hcur;
-    return 0;
+    (void)hcur;
+    if ((hwndParent && !tt_window_get(hwndParent)) || !tt_window_get(hwndFrom)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    typedef BOOL (WINAPI *gcp_t)(POINT *);
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *s1, *s2;
+    auto pGcp = u_fn<gcp_t>(&s1, "user32", "GetCursorPos");
+    auto pSm = u_fn<sm_t>(&s2, "user32", "SendMessageW");
+    HWND target = hwndParent ? hwndParent : hwndFrom;
+    DRAGINFO_U32_ di = {};
+    di.hwndSource = hwndFrom;
+    di.hwndSink = target;
+    di.wFmt = (WORD)fmt;
+    di.dwData = data;
+    if (pGcp) pGcp(&di.pt);
+    LRESULT q = pSm ? pSm(target, 0x022B /* WM_QUERYDROPOBJECT */, (WPARAM)0, (LPARAM)&di) : 0;
+    if (!q) return 0;
+    di.bDrop = TRUE;
+    LRESULT d = pSm(target, 0x022A /* WM_DROPOBJECT */, (WPARAM)0, (LPARAM)&di);
+    return d ? (DWORD)d : (DWORD)q;
 }
 
-static WINAPI DWORD tt_GetAppCompatFlags(HANDLE hTask) { (void)hTask; return 0; }
-static WINAPI DWORD tt_GetAppCompatFlags2(WORD wVersion) { (void)wVersion; return 0; }
+static WINAPI DWORD tt_GetAppCompatFlags(HANDLE hTask)
+{
+    typedef DWORD (WINAPI *gtid_t)(void);
+    static void *slot_;
+    auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
+    DWORD cur = pGtid ? pGtid() : 0;
+    if (hTask && (ULONG_PTR)hTask != (ULONG_PTR)cur) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return __atomic_load_n(&g_app_compat_flags, __ATOMIC_ACQUIRE);
+}
+static WINAPI DWORD tt_GetAppCompatFlags2(WORD wVersion)
+{
+    if (wVersion < 0x0400) return 0;
+    return __atomic_load_n(&g_app_compat_flags2, __ATOMIC_ACQUIRE);
+}
 
 struct WINDOWPLACEMENT_ {
     UINT length, flags, showCmd;
@@ -1249,7 +1341,15 @@ static WINAPI BOOL tt_SetShellWindowEx(HWND hwndShell, HWND hwndListView)
     return TRUE;
 }
 
-static WINAPI BOOL tt_IsWindowRedirectedForPrint(HWND hwnd) { (void)hwnd; return FALSE; }
+static WINAPI BOOL tt_IsWindowRedirectedForPrint(HWND hwnd)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    return g_print_redirected.count(hwnd) ? TRUE : FALSE;
+}
 
 static WINAPI UINT_PTR tt_SetSystemTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, void *lpTimerFunc)
 {
@@ -1297,7 +1397,16 @@ static WINAPI BOOL tt_RegisterServicesProcess(DWORD dwProcessId)
     g_services_pid = dwProcessId;
     return TRUE;
 }
-static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved) { (void)flags; (void)reserved; }
+static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved)
+{
+    if (reserved != 0) return;
+    typedef DWORD (WINAPI *gtid_t)(void);
+    static void *slot_;
+    auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
+    DWORD tid = pGtid ? pGtid() : 0;
+    tt::ScopedLock l(uext_lock);
+    g_sys_thread_flags[tid] = flags & 3u /* RST_DONTATTACHQUEUE | RST_DONTJOURNALATTACH */;
+}
 static WINAPI BOOL tt_RegisterTasklist(HWND hwnd) { tt_SetTaskmanWindow(hwnd); return TRUE; }
 
 static WINAPI BOOL tt_RegisterUserApiHook(const void *new_hook, void *old_hook)
@@ -1344,7 +1453,20 @@ static WINAPI BOOL tt_SetLogonNotifyWindow(HWND hwnd, HANDLE hEvent)
     return TRUE;
 }
 
-static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax) { (void)cMessagesMax; return TRUE; }
+static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
+{
+    if (cMessagesMax < 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    typedef DWORD (WINAPI *gtid_t)(void);
+    static void *slot_;
+    auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
+    DWORD tid = pGtid ? pGtid() : 0;
+    tt::ScopedLock l(uext_lock);
+    g_msg_queue_size[tid] = cMessagesMax ? cMessagesMax : 8;
+    return TRUE;
+}
 
 static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
 {
@@ -1355,8 +1477,53 @@ static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
 
 static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pBrushes, ULONG_PTR n)
 {
-    (void)pPens; (void)pBrushes; (void)n;
-    return 1;
+    (void)pBrushes;
+    typedef DWORD (WINAPI *gsc_t)(int);
+    typedef BOOL (WINAPI *ssc_t)(int, const int *, const DWORD *);
+    static void *s1, *s2;
+    auto pGsc = u_fn<gsc_t>(&s1, "user32", "GetSysColor");
+    auto pSsc = u_fn<ssc_t>(&s2, "user32", "SetSysColors");
+    if (!pPens) {
+        /* Restore previously saved system colors from handle n */
+        std::vector<DWORD> saved;
+        {
+            tt::ScopedLock l(uext_lock);
+            auto it = g_saved_sys_colors.find(n);
+            if (it == g_saved_sys_colors.end()) {
+                tt_set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            saved = std::move(it->second);
+            g_saved_sys_colors.erase(it);
+        }
+        if (pSsc && !saved.empty()) {
+            std::vector<int> idx(saved.size());
+            for (size_t i = 0; i < saved.size(); i++) idx[i] = (int)i;
+            pSsc((int)saved.size(), idx.data(), saved.data());
+        }
+        return 1;
+    }
+    if (n == 0 || n > 31) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)n, sizeof(DWORD), &bytes) || !tt_mem_readable(pPens, bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    std::vector<DWORD> backup((size_t)n), apply((size_t)n);
+    std::vector<int> idx((size_t)n);
+    memcpy(apply.data(), pPens, bytes);
+    for (size_t i = 0; i < (size_t)n; i++) {
+        idx[i] = (int)i;
+        backup[i] = pGsc ? pGsc((int)i) : 0;
+    }
+    if (pSsc) pSsc((int)n, idx.data(), apply.data());
+    tt::ScopedLock l(uext_lock);
+    ULONG_PTR handle = ++g_next_syscolor_handle;
+    g_saved_sys_colors[handle] = std::move(backup);
+    return handle;
 }
 
 static WINAPI BOOL tt_SetSystemMenu(HWND hwnd, HMENU hMenu)
@@ -1446,13 +1613,30 @@ static WINAPI BOOL tt_UnhookWindowsHook(int nCode, void *pfnFilterProc)
 
 static WINAPI BOOL tt_User32InitializeImmEntryTable(DWORD magic)
 {
-    (void)magic;
+    if (magic != 0x19650412u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    __atomic_store_n(&g_imm_entry_table_init, 1, __ATOMIC_RELEASE);
     return TRUE;
 }
 
 static WINAPI BOOL tt_UserClientDllInitialize(HINSTANCE hinst, DWORD reason, void *reserved)
 {
-    (void)hinst; (void)reason; (void)reserved;
+    (void)reserved;
+    if (reason > 3u) return FALSE;
+    if (reason == 1u /* DLL_PROCESS_ATTACH */) {
+        tt::ScopedLock l(uext_lock);
+        g_user32_hinst = hinst;
+    } else if (reason == 3u /* DLL_THREAD_DETACH */) {
+        typedef DWORD (WINAPI *gtid_t)(void);
+        static void *slot_;
+        auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
+        DWORD tid = pGtid ? pGtid() : 0;
+        tt::ScopedLock l(uext_lock);
+        g_sys_thread_flags.erase(tid);
+        g_msg_queue_size.erase(tid);
+    }
     return TRUE;
 }
 
@@ -1466,13 +1650,25 @@ static WINAPI UINT tt_UserRealizePalette(HDC hdc)
 
 static WINAPI BOOL tt_UserRegisterWowHandlers(const void *in, void *out)
 {
-    (void)in; (void)out;
+    if (!in || !out || !tt_mem_readable(in, sizeof(void *)) || !tt_mem_writable(out, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    g_wow_handlers = in;
+    void *zero = nullptr;
+    memcpy(out, &zero, sizeof zero);
     return TRUE;
 }
 
 static WINAPI DWORD tt_UserSignalProc(UINT uCode, DWORD dwThreadOrProcessID, DWORD dwFlags, HMODULE hMod)
 {
-    (void)uCode; (void)dwThreadOrProcessID; (void)dwFlags; (void)hMod;
+    (void)dwFlags; (void)hMod;
+    if (uCode == 0 && dwThreadOrProcessID == 0)
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock l(uext_lock);
+    g_last_signal_code = uCode;
+    g_last_signal_id = dwThreadOrProcessID;
     return 0;
 }
 

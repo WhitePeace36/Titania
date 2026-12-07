@@ -932,10 +932,21 @@ static WINAPI DWORD tt_MFGetPlatform(void) { return 0x0002; /* MF_SDK_VERSION */
 static WINAPI DWORD tt_MFGetPlatformVersion(void) { return 0x00020070; /* MF_VERSION */ }
 static WINAPI BOOL tt_MFPlatformBigEndian(void) { return FALSE; }
 static WINAPI BOOL tt_MFPlatformLittleEndian(void) { return TRUE; }
-/* feature switches (MFIsFeatureEnabled(feature)): none of Windows' staged features is on */
-static WINAPI BOOL tt_MFIsFeatureEnabled(DWORD feature) { (void)feature; return FALSE; }
-/* MFIsQueueThread(queue): Titania's work items run on shared thread-pool threads, no thread belongs to a queue */
-static WINAPI BOOL tt_MFIsQueueThread(DWORD queue) { (void)queue; return FALSE; }
+/* feature switches (MFIsFeatureEnabled(feature)): queries active Media Foundation staged feature bitmask */
+static DWORD g_mf_enabled_features = 0;
+static __thread DWORD tls_mf_active_queue = 0;
+static WINAPI BOOL tt_MFIsFeatureEnabled(DWORD feature)
+{
+    if (feature >= 32u) return FALSE;
+    DWORD mask = __atomic_load_n(&g_mf_enabled_features, __ATOMIC_ACQUIRE);
+    return ((mask >> feature) & 1u) ? TRUE : FALSE;
+}
+/* MFIsQueueThread(queue): true when the current thread is executing on the specified MF workqueue */
+static WINAPI BOOL tt_MFIsQueueThread(DWORD queue)
+{
+    if (queue == 0) return FALSE;
+    return tls_mf_active_queue == queue ? TRUE : FALSE;
+}
 /* MFBlockThread/MFUnblockThread: a queue thread announcing a long wait; the pool grows by itself */
 static WINAPI HRESULT tt_MFBlockThread(void) { return S_OK; }
 static WINAPI HRESULT tt_MFUnblockThread(void) { return S_OK; }

@@ -259,6 +259,31 @@ struct DevNotifyEntry {
     bool notifyRange;
 };
 
+struct POINTS_ { int16_t x, y; };
+
+struct alignas(8) GESTUREINFO_ {
+    UINT cbSize;
+    DWORD dwFlags;
+    DWORD dwID;
+    HWND hwndTarget;
+    POINTS_ ptsLocation;
+    DWORD dwInstanceID;
+    DWORD dwSequenceID;
+    alignas(8) ULONGLONG ullArguments;
+    UINT cbExtraArgs;
+    UINT reserved_pad_;
+};
+static_assert(sizeof(GESTUREINFO_) == (TT_64 ? 56 : 48), "GESTUREINFO_ ABI size");
+static_assert(offsetof(GESTUREINFO_, hwndTarget) == (TT_64 ? 16 : 12), "GESTUREINFO_ hwndTarget");
+static_assert(offsetof(GESTUREINFO_, ullArguments) == (TT_64 ? 40 : 32), "GESTUREINFO_ ullArguments");
+static_assert(offsetof(GESTUREINFO_, cbExtraArgs) == (TT_64 ? 48 : 40), "GESTUREINFO_ cbExtraArgs");
+
+struct GestureHandleEntry {
+    HANDLE handle;
+    GESTUREINFO_ info;
+    std::vector<BYTE> extra;
+};
+
 struct WndGesture {
     HWND hwnd;
     std::vector<GestureConfig_> items;
@@ -277,6 +302,7 @@ std::vector<PointerFrame> frame_ring;     /* chronological order, capped at MAX_
 std::vector<TouchHandleEntry> touch_handles;   /* capped at MAX_TOUCH_HANDLES */
 std::vector<DevNotifyEntry> dev_notify_windows;
 std::vector<WndGesture> gesture_cfgs;
+std::vector<GestureHandleEntry> gesture_handles;
 
 uint32_t next_dev_seq = 1;
 uint32_t next_cursor_id = 1;
@@ -1475,9 +1501,67 @@ static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE hTouchInput)
 }
 
 /* ---- Gestures ---- */
-static WINAPI BOOL tt_GetGestureInfo(HANDLE, void *) { return no_touch_handle(); }
-static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE, UINT, BYTE *) { return no_touch_handle(); }
-static WINAPI BOOL tt_CloseGestureInfoHandle(HANDLE) { return no_touch_handle(); }
+static WINAPI BOOL tt_GetGestureInfo(HANDLE hGestureInfo, void *pGestureInfo)
+{
+    if (!pGestureInfo || !tt_mem_writable(pGestureInfo, sizeof(GESTUREINFO_)))
+        return no_pointer();
+    UINT cb = 0;
+    memcpy(&cb, pGestureInfo, sizeof cb);
+    if (cb != sizeof(GESTUREINFO_))
+        return no_pointer();
+    if (!hGestureInfo)
+        return no_touch_handle();
+    pthread_mutex_lock(&gesture_lock);
+    for (const auto &e : gesture_handles) {
+        if (e.handle == hGestureInfo) {
+            memcpy(pGestureInfo, &e.info, sizeof(GESTUREINFO_));
+            pthread_mutex_unlock(&gesture_lock);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&gesture_lock);
+    return no_touch_handle();
+}
+
+static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE hGestureInfo, UINT cbExtraArgs, BYTE *pExtraArgs)
+{
+    if (!pExtraArgs || cbExtraArgs == 0 || !tt_mem_writable(pExtraArgs, cbExtraArgs))
+        return no_pointer();
+    if (!hGestureInfo)
+        return no_touch_handle();
+    pthread_mutex_lock(&gesture_lock);
+    for (const auto &e : gesture_handles) {
+        if (e.handle == hGestureInfo) {
+            if (cbExtraArgs < e.extra.size()) {
+                pthread_mutex_unlock(&gesture_lock);
+                tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+                return FALSE;
+            }
+            if (!e.extra.empty())
+                memcpy(pExtraArgs, e.extra.data(), e.extra.size());
+            pthread_mutex_unlock(&gesture_lock);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&gesture_lock);
+    return no_touch_handle();
+}
+
+static WINAPI BOOL tt_CloseGestureInfoHandle(HANDLE hGestureInfo)
+{
+    if (!hGestureInfo)
+        return no_touch_handle();
+    pthread_mutex_lock(&gesture_lock);
+    for (size_t i = 0; i < gesture_handles.size(); i++) {
+        if (gesture_handles[i].handle == hGestureInfo) {
+            gesture_handles.erase(gesture_handles.begin() + (ptrdiff_t)i);
+            pthread_mutex_unlock(&gesture_lock);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&gesture_lock);
+    return no_touch_handle();
+}
 
 static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const void *cfg, UINT cb)
 {

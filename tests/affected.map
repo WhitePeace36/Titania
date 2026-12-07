@@ -368,3 +368,4 @@ src/snmp_net_ext.cpp    ^(wine_impl_sec_bt_snmp_474|export_parity|builtin)\b
 tests/hardening_ovf_lp64_478.c ^hardening_ovf_lp64_478\b
 src/windows_storage.cpp ^(wine_impl_storage_icu_wsock_475|p3_shell32_444|export_parity|builtin)\b
 tests/wine_impl_storage_icu_wsock_475.c ^wine_impl_storage_icu_wsock_475\b
+tests/stub_burn_476.c   ^stub_burn_476\b

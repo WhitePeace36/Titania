@@ -126,6 +126,7 @@ std::unordered_set<DWORD> registered_ime_hkls;  /* explicitly registered IME HKL
 std::unordered_map<DWORD, installed_ime> installed_imes;
 std::vector<reg_word> registered_words;
 std::unordered_map<DWORD, HWND> ime_windows;   /* ImmGetDefaultIMEWnd per thread */
+std::unordered_map<DWORD, void *> active_ime_layouts; /* ImmActivateLayout per thread */
 DWORD g_ctf_toolbar_state = 0;
 DWORD g_next_installed_hkl = 0xE0100409u;
 
@@ -1002,15 +1003,65 @@ static WINAPI BOOL tt_ImmSetCompositionFontA(void *himc, const LOGFONTA_ *lplf)
     return tt_ImmSetCompositionFontW(himc, &w);
 }
 
+struct CANDIDATELIST_IMM_ {
+    DWORD dwSize;
+    DWORD dwStyle;
+    DWORD dwCount;
+    DWORD dwSelection;
+    DWORD dwPageStart;
+    DWORD dwPageSize;
+    DWORD dwOffset[1];
+};
+static_assert(sizeof(CANDIDATELIST_IMM_) == 28, "CANDIDATELIST ABI size");
+
 static WINAPI DWORD tt_ImmGetConversionListW(void *hkl, void *himc, LPCWSTR lpSrc, void *lpDst, DWORD dwBufLen, UINT uFlag)
 {
-    (void)hkl; (void)himc; (void)lpSrc; (void)lpDst; (void)dwBufLen; (void)uFlag;
-    return 0;
+    (void)hkl;
+    imc_ref c = ctx_of(himc);
+    if (!c || !lpSrc) return 0;
+    if (uFlag != 1 /* GCL_CONVERSION */ && uFlag != 2 /* GCL_REVERSECONVERSION */ && uFlag != 3 /* GCL_REVERSE_LENGTH */)
+        return 0;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(lpSrc, 4096, &len) || len == 0) return 0;
+    size_t str_bytes = (len + 1) * sizeof(WCHAR);
+    DWORD need = (DWORD)(sizeof(CANDIDATELIST_IMM_) + str_bytes);
+    if (uFlag == 3 /* GCL_REVERSE_LENGTH */ || dwBufLen == 0) return need;
+    if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
+    CANDIDATELIST_IMM_ hdr = {};
+    hdr.dwSize = need;
+    hdr.dwStyle = 1 /* IME_CAND_READ */;
+    hdr.dwCount = 1;
+    hdr.dwSelection = 0;
+    hdr.dwPageStart = 0;
+    hdr.dwPageSize = 1;
+    hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
+    memcpy(lpDst, &hdr, sizeof hdr);
+    memcpy((BYTE *)lpDst + sizeof hdr, lpSrc, str_bytes);
+    return need;
 }
 static WINAPI DWORD tt_ImmGetConversionListA(void *hkl, void *himc, LPCSTR lpSrc, void *lpDst, DWORD dwBufLen, UINT uFlag)
 {
-    (void)hkl; (void)himc; (void)lpSrc; (void)lpDst; (void)dwBufLen; (void)uFlag;
-    return 0;
+    (void)hkl;
+    imc_ref c = ctx_of(himc);
+    if (!c || !lpSrc) return 0;
+    if (uFlag != 1 && uFlag != 2 && uFlag != 3) return 0;
+    size_t len = 0;
+    if (!tt_safe_strnlen(lpSrc, 1, 4096, &len) || len == 0) return 0;
+    size_t str_bytes = len + 1;
+    DWORD need = (DWORD)(sizeof(CANDIDATELIST_IMM_) + str_bytes);
+    if (uFlag == 3 || dwBufLen == 0) return need;
+    if (!lpDst || dwBufLen < need || !tt_mem_writable(lpDst, need)) return 0;
+    CANDIDATELIST_IMM_ hdr = {};
+    hdr.dwSize = need;
+    hdr.dwStyle = 1;
+    hdr.dwCount = 1;
+    hdr.dwSelection = 0;
+    hdr.dwPageStart = 0;
+    hdr.dwPageSize = 1;
+    hdr.dwOffset[0] = sizeof(CANDIDATELIST_IMM_);
+    memcpy(lpDst, &hdr, sizeof hdr);
+    memcpy((BYTE *)lpDst + sizeof hdr, lpSrc, str_bytes);
+    return need;
 }
 
 static WINAPI DWORD tt_ImmGetGuideLineW(void *himc, DWORD dwIndex, LPWSTR lpBuf, DWORD dwBufLen)
@@ -1170,8 +1221,26 @@ static WINAPI void tt_CtfImmRestoreToolbarWnd(DWORD dwShowFlags)
     g_ctf_toolbar_state = dwShowFlags;
 }
 
-static WINAPI BOOL tt_ImmActivateLayout(void *hkl) { (void)hkl; return TRUE; }
-static WINAPI BOOL tt_ImmFreeLayout(DWORD dwFlags) { (void)dwFlags; return TRUE; }
+static WINAPI BOOL tt_ImmActivateLayout(void *hkl)
+{
+    if (!hkl) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(imm_lock);
+    active_ime_layouts[current_tid()] = hkl;
+    return TRUE;
+}
+static WINAPI BOOL tt_ImmFreeLayout(DWORD dwFlags)
+{
+    if (dwFlags & ~0x00000031u /* IACE_CHILDREN | IACE_DEFAULT | IACE_IGNORENOCONTEXT */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(imm_lock);
+    active_ime_layouts.erase(current_tid());
+    return TRUE;
+}
 static WINAPI BOOL tt_ImmLoadIME(void *hkl) { return tt_ImmIsIME(hkl); }
 
 static WINAPI HANDLE tt_ImmCreateIMCC(DWORD dwSize)
@@ -1410,8 +1479,18 @@ static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag)
 
 static WINAPI BOOL tt_ImmTranslateMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    (void)hWnd; (void)msg; (void)wParam; (void)lParam;
-    return FALSE;
+    (void)lParam;
+    if (!tt_window_get(hWnd)) return FALSE;
+    if (msg != 0x0100 /* WM_KEYDOWN */ && msg != 0x0101 /* WM_KEYUP */ &&
+        msg != 0x0104 /* WM_SYSKEYDOWN */ && msg != 0x0105 /* WM_SYSKEYUP */ &&
+        msg != 0x0290 /* WM_IME_KEYDOWN */ && msg != 0x0291 /* WM_IME_KEYUP */)
+        return FALSE;
+    imc_ref c = window_ctx(hWnd);
+    if (!c) return FALSE;
+    tt::ScopedLock l(imm_lock);
+    if (!c->open || !c->composing) return FALSE;
+    c->last_vk = (UINT)wParam;
+    return (wParam == 0xE5u /* VK_PROCESSKEY */) ? TRUE : FALSE;
 }
 
 /* the test hook: text-input events without an input method (TITANIA_TEST_HOOKS=1 only) */
@@ -1475,7 +1554,18 @@ static WINAPI BOOL tt_ImmWINNLSGetEnableStatus(HWND hWnd)
 
 static WINAPI UINT tt_ImmWINNLSGetIMEHotkey(HWND hWnd)
 {
-    (void)hWnd;
+    if (hWnd && !tt_window_get(hWnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    tt::ScopedLock l(imm_lock);
+    auto eit = g_winnls_enabled.find(hWnd);
+    if (eit != g_winnls_enabled.end() && !eit->second) return 0;
+    static const DWORD k_ids[] = { 0x30u /* IME_JHOTKEY_CLOSE_OPEN */, 0x10u /* IME_CHOTKEY_IME_NONIME_TOGGLE */, 0x50u /* IME_KHOTKEY_ENGLISH */ };
+    for (DWORD id : k_ids) {
+        auto it = g_hotkeys.find(id);
+        if (it != g_hotkeys.end() && it->second.vk) return it->second.vk;
+    }
     return 0;
 }
 
