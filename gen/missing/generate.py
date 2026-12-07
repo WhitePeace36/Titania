@@ -190,7 +190,7 @@ TASKS = {
 # ------------------------------------------------------------------ tick state of an earlier run
 prev = {}
 for fn in os.listdir(OUT):
-    if fn.endswith('.md'):
+    if fn.endswith('.md') and fn != 'DONE.md':   # DONE.md: kept as it is below
         for line in open(os.path.join(OUT, fn), errors='replace'):
             m = (re.match(r'- \[([ xX])\] interface `([^`]+)` · (.+?) · \d+ methods', line) or
                  re.match(r'- \[([ xX])\] (?:class )?`([^`]+)` · ([^ ·]+)', line))
@@ -359,10 +359,13 @@ if verified and not A.prune:
     old = os.path.join(OUT, 'DONE.md')
     keep = open(old).read().splitlines() if os.path.exists(old) else ['# Verified as implemented', '', 'Items that were ticked or listed earlier and that the measurement now finds implemented.', '']
     keep += ['- [x] `%s` · %s · ✅ verified on %s' % (name, dll, commit) for dll, name in sorted(verified)]
-    first = {}   # one line per function, the first verification: `verified` holds DONE.md's own items too
+    seen, out = set(), []   # one line per function, its first verification
     for ln in keep:
-        first.setdefault(ln.split(' · ✅')[0] if ' · ✅' in ln else ln, ln)
-    open(old, 'w').write('\n'.join(first.values()) + '\n')
+        key = ln.split(' · ✅')[0]
+        if key == ln or key not in seen:
+            out.append(ln)
+        seen.add(key)
+    open(old, 'w').write('\n'.join(out) + '\n')
 
 # README
 rd = ['# What Titania still lacks for Windows parity', '',

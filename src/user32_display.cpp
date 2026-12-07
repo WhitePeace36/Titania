@@ -6,8 +6,9 @@ extern int tt_mouse_buttons_swapped;
 
 typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; WCHAR szDevice[32]; } MONITORINFOEXW;
 typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; char szDevice[32]; } MONITORINFOEXA;
-int tt_user32::window_monitor(const tt_window *w)
+int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
 {
+    if (on_screen) *on_screen = true;
     if (w->fullscreen) return w->fs_monitor;
     int mon1 = __atomic_load_n(&w->inherited_mon1, __ATOMIC_ACQUIRE);
     if (mon1 > 0 && mon1 - 1 < tt_wl_monitor_count())
@@ -21,28 +22,38 @@ int tt_user32::window_monitor(const tt_window *w)
             if (foreign_parent_origin(w, &x, &y)) OffsetRect_(&r, x, y);
         }
     }
-    return monitor_from_rect(&r);
+    return monitor_from_rect(&r, on_screen);
+}
+/* MonitorFromWindow/Rect/Point: monitor i, or for something on no monitor: the nearest (i) with MONITOR_DEFAULTTONEAREST,
+ * the primary (always index 0) with MONITOR_DEFAULTTOPRIMARY, else NULL */
+static HMONITOR monitor_by_flags(int i, bool on_screen, DWORD f)
+{
+    if (on_screen || (f & 2 /* MONITOR_DEFAULTTONEAREST */)) return HMONITOR_OF(i);
+    return (f & 1 /* MONITOR_DEFAULTTOPRIMARY */) ? HMONITOR_OF(0) : NULL;
 }
 static WINAPI HMONITOR tt_MonitorFromWindow(HWND h, DWORD f)
 {
-    (void)f; tt_window *w = tt_window_get(h);
+    bool on_screen;
+    if (tt_window *w = tt_window_get(h)) {
+        int i = window_monitor(w, &on_screen);
+        return monitor_by_flags(i, on_screen, f);
+    }
     tt_xwin_info xi;
-    if (!w) return HMONITOR_OF(foreign(h, &xi) ? xi.monitor : 0);
-    return HMONITOR_OF(window_monitor(w));
+    if (foreign(h, &xi)) {
+        monitor_from_rect(&xi.window, &on_screen);
+        return monitor_by_flags(xi.monitor, on_screen, f);
+    }
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return (f & 3) ? HMONITOR_OF(0) : NULL;
 }
-/* on no monitor: NULL with MONITOR_DEFAULTTONULL (0), the primary with MONITOR_DEFAULTTOPRIMARY, else the nearest */
-static HMONITOR monitor_by_flags(const RECT *r, DWORD f)
+static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
 {
+    if (!r) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
     bool on_screen;
     int i = monitor_from_rect(r, &on_screen);
-    if (!on_screen && !(f & 2 /* MONITOR_DEFAULTTONEAREST */)) {
-        if (!(f & 1 /* MONITOR_DEFAULTTOPRIMARY */)) return NULL;
-        for (i = tt_wl_monitor_count() - 1; i > 0 && !tt_wl_monitor(i)->primary; i--) { }
-    }
-    return HMONITOR_OF(i);
+    return monitor_by_flags(i, on_screen, f);
 }
-static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p.y, p.x, p.y }; return monitor_by_flags(&r, f); }
-static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f) { return monitor_by_flags(r, f); }
+static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p.y, p.x, p.y }; return tt_MonitorFromRect(&r, f); }
 /* MONITORINFO (40 bytes) or MONITORINFOEX: Windows accepts exactly sizeof(MONITORINFO) and the EX size of the
  * call's character set (GetMonitorInfoA also takes MONITORINFOEXW, it passes anything but MONITORINFOEXA on to the
  * W call); any other cbSize fails with nothing written (Wine's monitor tests: 0, size +-1, -1, 0xdeadbeef). Bug: any

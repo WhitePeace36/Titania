@@ -50,16 +50,16 @@ static bool wait_window_gone(HWND h, pid_t pid, uint64_t deadline)
 static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
 {
     (void)shutdown;
+    if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     pid_t pid = tt_window_get(h) ? 0 : tt_xwin_owner(h, NULL);   /* 0: a window of this process */
     if (!pid && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     uint64_t deadline = tt_monotonic_100ns() + 50000000ull;   /* 5 s, Windows' hung-app time */
     bool answered = smto(h, 0x0010 /* WM_CLOSE */, 0, 0, 0x2 /* SMTO_ABORTIFHUNG */, 5000, NULL, 2);
     tt_window *w = tt_window_get(h);
     /* many programs only note WM_CLOSE and then save and close from their main loop: give them the rest of the time */
     bool wait = answered && !(w && w->thread == tt_ensure_thread());
     if (wait_window_gone(h, pid, wait ? deadline : 0)) return TRUE;
-    if (!force) return FALSE;
+    if (!force) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return FALSE; }
     w = tt_window_get(h);
     if (w) {
         if (w->thread == tt_ensure_thread()) return tt_DestroyWindow(h);

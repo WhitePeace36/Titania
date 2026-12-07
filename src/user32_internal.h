@@ -323,7 +323,7 @@ extern __thread DWORD last_msg_time;
 bool lb_strings(tt_window *w, UINT m);
 void mark_needs_paint(tt_window *w);
 int monitor_from_rect(const RECT *r, bool *on_screen = nullptr);
-int window_monitor(const tt_window *w);
+int window_monitor(const tt_window *w, bool *on_screen = nullptr);
 int monitor_h(tt_monitor *m);
 int monitor_index(HMONITOR h);
 RECT monitor_rect(int i);

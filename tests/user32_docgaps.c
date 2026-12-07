@@ -96,6 +96,18 @@ static void test_popup(void)
     CHECK(!MonitorFromPoint(far_pt, MONITOR_DEFAULTTONULL) && !MonitorFromRect(&off, MONITOR_DEFAULTTONULL));
     CHECK(MonitorFromPoint(far_pt, MONITOR_DEFAULTTOPRIMARY) == prim && MonitorFromRect(&off, MONITOR_DEFAULTTOPRIMARY) == prim);
     CHECK(MonitorFromPoint(far_pt, MONITOR_DEFAULTTONEAREST) != NULL);
+    HWND w = mkwnd(NULL);
+    CHECK(MonitorFromWindow(w, MONITOR_DEFAULTTONULL) == prim);
+    SetWindowPos(w, NULL, 30000, 30000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    GetWindowRect(w, &off);
+    if (!MonitorFromRect(&off, MONITOR_DEFAULTTONULL)) {   /* it was moved off the screen */
+        CHECK(!MonitorFromWindow(w, MONITOR_DEFAULTTONULL));
+        CHECK(MonitorFromWindow(w, MONITOR_DEFAULTTOPRIMARY) == prim && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) != NULL);
+    } else CHECK(!"the window moved off the screen");
+    DestroyWindow(w);
+    FAILS_WITH(MonitorFromWindow(w, MONITOR_DEFAULTTONULL), ERROR_INVALID_WINDOW_HANDLE);
+    CHECK(MonitorFromWindow(NULL, MONITOR_DEFAULTTOPRIMARY) == prim && MonitorFromWindow(NULL, MONITOR_DEFAULTTONEAREST) == prim);
+    CHECK(!MonitorFromRect(NULL, MONITOR_DEFAULTTOPRIMARY));
     SIZE neg = { -1, 5 };
     FAILS_WITH(pCalculatePopupWindowPosition(&c, &neg, 0, NULL, &r), ERROR_INVALID_PARAMETER);
     FAILS_WITH(pCalculatePopupWindowPosition(NULL, &s, 0, NULL, &r), ERROR_INVALID_PARAMETER);
@@ -216,12 +228,13 @@ static void test_endtask(const char *self)
 {
     FAILS_WITH(pEndTask(NULL, FALSE, TRUE), ERROR_INVALID_WINDOW_HANDLE);
     FAILS_WITH(pEndTask(HWND_BROADCAST, FALSE, TRUE), ERROR_INVALID_WINDOW_HANDLE);
-    CHECK(!pEndTask(GetDesktopWindow(), FALSE, TRUE));
+    FAILS_WITH(pEndTask(GetDesktopWindow(), FALSE, TRUE), ERROR_ACCESS_DENIED);
     HWND h = mkwnd(NULL);
     CHECK(pEndTask(h, FALSE, FALSE) && !IsWindow(h));
     h = mkwnd(NULL);
     refuse_close = 1;
-    CHECK(!pEndTask(h, FALSE, FALSE) && IsWindow(h));
+    FAILS_WITH(pEndTask(h, FALSE, FALSE), ERROR_TIMEOUT);
+    CHECK(IsWindow(h));
     CHECK(pEndTask(h, FALSE, TRUE) && !IsWindow(h));
     refuse_close = 0;
 
