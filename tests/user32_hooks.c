@@ -44,16 +44,23 @@ static LRESULT CALLBACK cr_proc(int c, WPARAM w, LPARAM l)
     if (s->message == watch) { note(&cr, c, w, l); cr.cwp = *s; s->lResult = 999; }
     return CallNextHookEx(NULL, c, w, l);
 }
+/* a hook that waits: the input behind it queues */
+static volatile LONG hold; static HANDLE held, go;
+static void hold_here(void) { if (hold) { hold = 0; SetEvent(held); WaitForSingleObject(go, 5000); } }
+static POINT kl_move; static BOOL kl_moves;
 static SHORT kl_async;
 static LRESULT CALLBACK kl_proc(int c, WPARAM w, LPARAM l)
 {
     note(&kl, c, w, l); kl.kb = *(KBDLLHOOKSTRUCT *)l; kl_async = GetAsyncKeyState((int)kl.kb.vkCode);
+    if (kl_moves) SetCursorPos(kl_move.x, kl_move.y);
+    hold_here();
     return kl.ret ? kl.ret : CallNextHookEx(NULL, c, w, l);
 }
 static POINT ml_cursor;
 static LRESULT CALLBACK ml_proc(int c, WPARAM w, LPARAM l)
 {
     note(&ml, c, w, l); ml.ms = *(MSLLHOOKSTRUCT *)l; GetCursorPos(&ml_cursor);
+    hold_here();
     return ml.ret ? ml.ret : CallNextHookEx(NULL, c, w, l);
 }
 static LRESULT CALLBACK cbt_proc(int c, WPARAM w, LPARAM l)
@@ -301,12 +308,144 @@ static void ll_cases(DWORD owner)
     CHECK(ml.wp == WM_RBUTTONDOWN && !(GetAsyncKeyState(VK_RBUTTON) & 0x8000) && !get(&m, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE));
     ml.ret = 0;
 }
+/* input as the compositor's event thread delivers it (TitaniaTestHostInput): the hooks' thread passes it on, in order */
+static BOOL (WINAPI *host)(HWND, int, int, int); static BOOL (WINAPI *wlfocus)(HWND, BOOL);
+enum { IN_KEY, IN_MOTION, IN_RELATIVE, IN_BUTTON, IN_ENTER, IN_FOCUS, IN_NUMLOCK };
+static BOOL until(int vk, BOOL down) { for (int i = 0; i < 5000; i++) { if (!(GetAsyncKeyState(vk) & 0x8000) == !down) return TRUE; Sleep(1); } return FALSE; }
+static void settled(void)   /* everything injected so far is through: a key behind it is */
+{
+    CHECK(host(win, IN_KEY, 67 /* KEY_F9 */, 1) && until(VK_F9, TRUE) && host(win, IN_KEY, 67, 0) && until(VK_F9, FALSE));
+}
+static void hold_next(int what, int x, int y) { ResetEvent(go); hold = 1; CHECK(host(win, what, x, y) && WaitForSingleObject(held, 5000) == WAIT_OBJECT_0); }
+static void let_go(void) { SetEvent(go); settled(); }
+static BOOL at(LONG x, LONG y) { POINT p; GetCursorPos(&p); if (p.x == x && p.y == y) return TRUE; printf("cursor %ld,%ld, not %ld,%ld\n", p.x, p.y, x, y); return FALSE; }
+static void test_deferred(void)
+{
+    MSG m; POINT o;
+    host = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaTestHostInput");
+    wlfocus = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestFocus");
+    if (!host || !wlfocus || !host(win, IN_KEY, 67, 0)) { printf("FAIL: no test hooks\n"); fails++; return; }
+    settled(); drain(); clear();
+
+    /* keys: in order, through the hook's thread, dropped */
+    CHECK(host(win, IN_KEY, 30 /* KEY_A */, 1) && host(win, IN_KEY, 30, 0) && host(win, IN_KEY, 31 /* KEY_S */, 1) && host(win, IN_KEY, 31, 0));
+    settled();
+    WPARAM seq[6] = { 0 };
+    for (int n = 0; n < 6 && get(&m, WM_KEYDOWN, WM_KEYUP, PM_REMOVE); n++) seq[n] = m.wParam | (m.message == WM_KEYUP ? 0x100 : 0);
+    CHECK(seq[0] == 'A' && seq[1] == ('A' | 0x100) && seq[2] == 'S' && seq[3] == ('S' | 0x100));
+    CHECK(kl.n == 6 && kl.tid == ll_tid && !(kl.kb.flags & LLKHF_INJECTED) && kl.kb.scanCode == 0x43);
+    hold_next(IN_KEY, 32 /* KEY_D */, 1);
+    kl.ret = 1; SetEvent(go);
+    for (int i = 0; i < 100; i++) Sleep(1);
+    CHECK(!(GetAsyncKeyState('D') & 0x8000) && !get(&m, WM_KEYDOWN, WM_KEYUP, PM_REMOVE));
+    kl.ret = 0;
+
+    /* motion */
+    CHECK(host(win, IN_MOTION, 0, 0)); settled(); GetCursorPos(&o);
+    drain(); clear();
+    CHECK(host(win, IN_MOTION, 40, 50)); settled();
+    CHECK(ml.n == 1 && ml.tid == ll_tid && ml.wp == WM_MOUSEMOVE && ml.ms.pt.x == o.x + 40 && ml.ms.pt.y == o.y + 50 && !ml.ms.flags);
+    CHECK(at(o.x + 40, o.y + 50) && get(&m, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) && m.hwnd == win && m.pt.x == o.x + 40);
+    hold_next(IN_MOTION, 41, 51);   /* what waits behind a hook is one motion, to the last place */
+    CHECK(at(o.x + 40, o.y + 50) && host(win, IN_MOTION, 42, 52) && host(win, IN_MOTION, 43, 53) && host(win, IN_MOTION, 44, 54));
+    let_go();
+    CHECK(ml.n == 3 && at(o.x + 44, o.y + 54));
+    /* a position from before SetCursorPos does not undo it, one from after it counts */
+    hold_next(IN_MOTION, 60, 60);
+    CHECK(host(win, IN_MOTION, 70, 70) && SetCursorPos(o.x + 10, o.y + 20));
+    let_go();
+    CHECK(at(o.x + 10, o.y + 20));
+    hold_next(IN_MOTION, 60, 60);
+    CHECK(host(win, IN_MOTION, 70, 70) && SetCursorPos(o.x + 10, o.y + 20) && host(win, IN_MOTION, 80, 81));
+    let_go();
+    CHECK(at(o.x + 80, o.y + 81));
+    /* the same when SetCursorPos with a hidden cursor starts mouse-look (the pointer lock) */
+    CHECK(host(win, IN_ENTER, 1, 0));
+    hold_next(IN_MOTION, 60, 60);
+    while (ShowCursor(FALSE) >= 0) {}
+    CHECK(SetCursorPos(o.x + 100, o.y + 100));
+    let_go();
+    CHECK(at(o.x + 100, o.y + 100));
+    /* relative motion adds to it: what the user moved while the game centred the cursor is not lost */
+    hold_next(IN_RELATIVE, 5, 7);
+    CHECK(host(win, IN_RELATIVE, 1, 2) && SetCursorPos(o.x + 120, o.y + 120) && host(win, IN_RELATIVE, 1, 1));
+    let_go();
+    CHECK(at(o.x + 127, o.y + 130));
+    /* and is void once the lock ended, also when there is a new one */
+    hold_next(IN_RELATIVE, 5, 7);
+    while (ShowCursor(TRUE) < 0) {}
+    while (ShowCursor(FALSE) >= 0) {}
+    CHECK(SetCursorPos(o.x + 100, o.y + 100));
+    let_go();
+    CHECK(at(o.x + 100, o.y + 100));
+    while (ShowCursor(TRUE) < 0) {}
+    drain();
+
+    /* a window destroyed while its events wait: not active, not under the pointer; the keys and buttons still count */
+    HWND w2 = CreateWindowExW(0, L"hooktest", L"second", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 300, 300, 200, 150, NULL, NULL, NULL, NULL);
+    CHECK(w2 && SetActiveWindow(win) && GetActiveWindow() == win);
+    SetFocus(win); drain(); clear();
+    SetCursorPos(o.x + 100, o.y + 100);
+    hold_next(IN_KEY, 30, 1);
+    CHECK(host(w2, IN_FOCUS, 1, 0) && host(w2, IN_ENTER, 1, 0) && host(w2, IN_MOTION, 5, 5) && host(w2, IN_KEY, 31, 1) && host(w2, IN_BUTTON, 0x111 /* BTN_RIGHT */, 1));
+    CHECK(DestroyWindow(w2));
+    let_go();
+    CHECK(GetActiveWindow() == win && GetForegroundWindow() == win && GetFocus() == win && at(o.x + 100, o.y + 100));
+    CHECK((GetAsyncKeyState('A') & 0x8000) && (GetAsyncKeyState('S') & 0x8000) && (GetAsyncKeyState(VK_RBUTTON) & 0x8000));
+    CHECK(host(win, IN_KEY, 30, 0) && host(win, IN_KEY, 31, 0) && host(win, IN_BUTTON, 0x111, 0));
+    settled(); drain();
+
+    /* a focus-out from one of the program's threads (ShowWindow) does not overtake a key: the key would stick */
+    hold_next(IN_KEY, 30, 1);
+    CHECK(wlfocus(win, FALSE));
+    let_go();
+    CHECK(!(GetAsyncKeyState('A') & 0x8000));
+    int down = 0, kill = 0;
+    while (get(&m, 0, 0, PM_REMOVE)) {
+        if (m.message == WM_KEYDOWN && m.wParam == 'A') down++;
+        if (m.message == WM_KILLFOCUS) kill++;
+        if (m.message == WM_PAINT) DispatchMessageW(&m);
+    }
+    CHECK(down == 1 && kill == 1);
+    CHECK(wlfocus(win, TRUE)); drain();
+
+    /* raw input does not wait for the hook */
+    RAWINPUTDEVICE rid = { 1, 6, RIDEV_INPUTSINK, win };
+    CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
+    hold_next(IN_KEY, 30, 1);
+    CHECK(get(&m, WM_INPUT, WM_INPUT, PM_REMOVE) && !get(&m, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE));
+    /* repeats behind a waiting press are dropped, or they are worked off long after the release */
+    clear();
+    for (int i = 0; i < 10; i++) CHECK(host(win, IN_KEY, 30, 1 | 2));
+    let_go();
+    CHECK(kl.n <= 3);   /* one repeat, F9 down and up */
+    rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
+    CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
+    /* Num Lock changed behind a waiting key: the next key knows */
+    for (int on = 1; on >= 0; on--) {
+        CHECK(host(win, IN_NUMLOCK, !on, 0)); settled(); drain();
+        hold_next(IN_KEY, 30, 1);
+        CHECK(host(win, IN_NUMLOCK, on, 0) && host(win, IN_KEY, 79 /* KEY_KP1 */, 1));
+        let_go();
+        CHECK(get(&m, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) && m.wParam == 'A' && get(&m, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) && m.wParam == (on ? VK_NUMPAD1 : VK_END));
+        CHECK(host(win, IN_KEY, 79, 0) && host(win, IN_KEY, 30, 0));
+        settled();
+    }
+    drain();
+}
 static void test_lowlevel(void)
 {
     MSG m;
     HHOOK a = SetWindowsHookExW(WH_KEYBOARD_LL, kl_proc, NULL, 0), b = SetWindowsHookExW(WH_MOUSE_LL, ml_proc, NULL, 0);
     CHECK(a && b);
     ll_cases(me);   /* the sending thread's own hooks: called in SendInput */
+    /* what a hook does while SendInput waits is not injected input */
+    drain(); GetCursorPos(&kl_move); kl_move.x += 9; kl_moves = TRUE;
+    key('P', FALSE, 0x99);
+    kl_moves = FALSE;
+    CHECK(get(&m, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) && GetMessageExtraInfo() == 0);
+    CHECK(get(&m, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) && m.wParam == 'P' && GetMessageExtraInfo() == 0x99);
+    key('P', TRUE, 0); drain();
     /* a second one in front on another thread; both are called, each on its thread */
     HANDLE t = start_ll(FALSE);
     clear();
@@ -320,26 +459,7 @@ static void test_lowlevel(void)
 
     t = start_ll(FALSE);
     ll_cases(ll_tid);
-    /* input as the compositor's event thread delivers it (0x10000: from a host thread): the hooks' thread passes it on */
-    BOOL (WINAPI *inject)(UINT, BOOL, UINT) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaInjectKey");
-    if (inject && inject(0, FALSE, 0)) {
-        drain(); clear();
-        CHECK(inject(0x10000 | 30 /* KEY_A */, TRUE, 'a') && inject(0x10000 | 30, FALSE, 0) && inject(0x10000 | 31 /* KEY_S */, TRUE, 's') && inject(0x10000 | 31, FALSE, 0));
-        WPARAM seq[4] = { 0 }; int n = 0;
-        ULONGLONG end = GetTickCount64() + 5000;
-        while (n < 4 && GetTickCount64() < end) {
-            if (get(&m, WM_KEYDOWN, WM_KEYUP, PM_REMOVE)) seq[n++] = m.wParam | (m.message == WM_KEYUP ? 0x100 : 0);
-            else MsgWaitForMultipleObjects(0, NULL, FALSE, 50, QS_ALLINPUT);
-        }
-        CHECK(n == 4 && seq[0] == 'A' && seq[1] == ('A' | 0x100) && seq[2] == 'S' && seq[3] == ('S' | 0x100));
-        CHECK(kl.n == 4 && kl.tid == ll_tid && !(kl.kb.flags & LLKHF_INJECTED) && kl.kb.scanCode == 31);
-        kl.ret = 1;
-        CHECK(inject(0x10000 | 32 /* KEY_D */, TRUE, 'd'));
-        for (end = GetTickCount64() + 5000; kl.n < 5 && GetTickCount64() < end;) Sleep(1);
-        Sleep(50);
-        CHECK(kl.n == 5 && !get(&m, WM_KEYDOWN, WM_KEYUP, PM_REMOVE) && !(GetAsyncKeyState('D') & 0x8000));
-        kl.ret = 0;
-    } else { printf("FAIL: no test hooks\n"); fails++; }
+    test_deferred();
     stop_ll(t);
 
     /* a hook whose thread does not retrieve messages: input goes on after a limited wait, and then without one */
@@ -380,6 +500,8 @@ static LRESULT CALLBACK create_a(int c, WPARAM w, LPARAM l)
     if (c == HCBT_CREATEWND) { CREATESTRUCTA *cs = ((CBT_CREATEWNDA *)l)->lpcs; if (cs->lpszName && !strcmp(cs->lpszName, "hooked title")) create_wide |= 2; }
     return CallNextHookEx(NULL, c, w, l);
 }
+static HWND put_after;
+static LRESULT CALLBACK create_z(int c, WPARAM w, LPARAM l) { if (c == HCBT_CREATEWND) ((CBT_CREATEWNDW *)l)->hwndInsertAfter = put_after; return CallNextHookEx(NULL, c, w, l); }
 static void test_cbt(void)
 {
     HHOOK h = SetWindowsHookExW(WH_CBT, cbt_proc, NULL, me);
@@ -437,6 +559,15 @@ static void test_cbt(void)
         DestroyWindow(w2);
     }
     CHECK(UnhookWindowsHookEx(a) && UnhookWindowsHookEx(b) && UnhookWindowsHookEx(c));
+    HWND k[3];
+    for (int i = 0; i < 3; i++) {
+        a = i == 2 ? SetWindowsHookExA(WH_CBT, create_z, NULL, me) : NULL;   /* (of the other kind: through the translated structure) */
+        put_after = k[0];
+        k[i] = CreateWindowExW(0, L"hooktest", L"", WS_CHILD, 0, 0, 5, 5, child, NULL, NULL, NULL);
+        if (a) UnhookWindowsHookEx(a);
+    }
+    CHECK(GetWindow(k[0], GW_HWNDNEXT) == k[2] && GetWindow(k[2], GW_HWNDNEXT) == k[1]);
+    for (int i = 0; i < 3; i++) DestroyWindow(k[i]);
 }
 
 /* ---- the chain ---- */
@@ -522,6 +653,75 @@ static void test_threads(void)
     FAILS_WITH(SetWindowsHookExW(WH_GETMESSAGE, gm_proc, NULL, tid), ERROR_INVALID_PARAMETER);
 }
 
+/* ---- hooks that do not return, and a global hook's DLL ---- */
+static void *jump[5]; static int jumps;   /* (the builtin pair: no unwinding, the frames are just gone, as after an exception) */
+static LRESULT CALLBACK jumper(int c, WPARAM w, LPARAM l) { (void)c; (void)w; (void)l; jumps++; __builtin_longjmp(jump, 1); return 0; }
+static __attribute__((noinline)) void peek_and_jump(void)
+{
+    MSG m;
+    if (!__builtin_setjmp(jump)) { PeekMessageW(&m, NULL, WM_APP, WM_APP, PM_REMOVE); printf("FAIL: the hook returned\n"); fails++; }
+}
+static void *ll_jump[5]; static volatile LONG ll_calls;
+static LRESULT CALLBACK ll_jumper(int c, WPARAM w, LPARAM l) { if (InterlockedIncrement(&ll_calls) == 1) __builtin_longjmp(ll_jump, 1); return CallNextHookEx(NULL, c, w, l); }
+static DWORD WINAPI ll_jump_owner(void *a)
+{
+    (void)a;
+    CHECK(SetWindowsHookExW(WH_KEYBOARD_LL, ll_jumper, NULL, 0));
+    SetEvent(ll_ready);
+    if (__builtin_setjmp(ll_jump)) {}
+    while (MsgWaitForMultipleObjects(1, &ll_stop, FALSE, 10000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) drain();
+    return 0;
+}
+static HHOOK lost;
+static DWORD WINAPI dies(void *a) { (void)a; lost = SetWindowsHookExW(WH_GETMESSAGE, gm_proc, GetModuleHandleW(NULL), 0); SetEvent(ll_ready); Sleep(INFINITE); return 0; }
+static void test_leaving(void)
+{
+    MSG m;
+    drain(); clear();
+    /* more often than hooks may nest */
+    HHOOK h = SetWindowsHookExW(WH_GETMESSAGE, jumper, NULL, me);
+    for (int i = 0; i < 60; i++) { PostMessageW(win, WM_APP, 0, 0); peek_and_jump(); }
+    CHECK(jumps == 60 && UnhookWindowsHookEx(h));
+    h = SetWindowsHookExW(WH_GETMESSAGE, gm_proc, NULL, me);
+    PostMessageW(win, WM_APP, 0, 0);
+    CHECK(get(&m, WM_APP, WM_APP, PM_REMOVE) && gm.n == 1 && UnhookWindowsHookEx(h));
+    FAILS_WITH(CallNextHookEx(NULL, 0, 0, 0), ERROR_INVALID_HOOK_HANDLE);   /* none is running */
+
+    /* a low-level one: its event goes on without it after the wait, and it is called for the next */
+    ResetEvent(ll_stop);
+    HANDLE t = CreateThread(NULL, 0, ll_jump_owner, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(ll_ready, 5000) == WAIT_OBJECT_0);
+    key('J', FALSE, 0); key('J', TRUE, 0);
+    CHECK(ll_calls == 2);
+    stop_ll(t); drain();
+
+    /* a global hook keeps its DLL, until it is unhooked; a hook on one of this process's threads does not */
+    static const WCHAR dll[] = L"unload_dep.dll";
+    for (int global = 1; global >= 0; global--) {
+        HMODULE mod = LoadLibraryW(dll);
+        CHECK(mod != NULL);
+        h = SetWindowsHookExW(WH_GETMESSAGE, gm_proc, mod, global ? 0 : me);
+        CHECK(h && FreeLibrary(mod) && (GetModuleHandleW(dll) != NULL) == global);
+        clear(); PostMessageW(win, WM_APP, 0, 0);
+        CHECK(get(&m, WM_APP, WM_APP, PM_REMOVE) && gm.n == 1 && UnhookWindowsHookEx(h) && !GetModuleHandleW(dll));
+    }
+    /* also when it never returned */
+    HMODULE mod = LoadLibraryW(dll);
+    h = SetWindowsHookExW(WH_GETMESSAGE, jumper, mod, 0);
+    PostMessageW(win, WM_APP, 0, 0); peek_and_jump();
+    CHECK(h && FreeLibrary(mod) && UnhookWindowsHookEx(h));
+    CallNextHookEx(NULL, 0, 0, 0);   /* (the next hook call finds it gone) */
+    CHECK(!GetModuleHandleW(dll));
+
+    /* the thread of a global hook is terminated: the hook goes with it */
+    t = CreateThread(NULL, 0, dies, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(ll_ready, 5000) == WAIT_OBJECT_0 && lost && TerminateThread(t, 0) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CloseHandle(t);
+    FAILS_WITH(UnhookWindowsHookEx(lost), ERROR_INVALID_HOOK_HANDLE);
+    clear(); PostMessageW(win, WM_APP, 0, 0);
+    CHECK(get(&m, WM_APP, WM_APP, PM_REMOVE) && gm.n == 0);
+}
+
 /* ---- WH_MSGFILTER from the modal loops ---- */
 static int filter_dialog, filter_menu, dlg_app; static HWND dlg;
 static LRESULT CALLBACK filter(int c, WPARAM w, LPARAM l)
@@ -561,6 +761,7 @@ int main(void)
     CHECK(RegisterClassW(&wc));
     me = GetCurrentThreadId();
     ll_ready = CreateEventW(NULL, FALSE, FALSE, NULL); ll_stop = CreateEventW(NULL, TRUE, FALSE, NULL); ll_hang = CreateEventW(NULL, TRUE, FALSE, NULL);
+    held = CreateEventW(NULL, FALSE, FALSE, NULL); go = CreateEventW(NULL, TRUE, FALSE, NULL);
     th_ready = CreateEventW(NULL, FALSE, FALSE, NULL); th_go = CreateEventW(NULL, FALSE, FALSE, NULL);
     win = CreateWindowExW(0, L"hooktest", L"hooks", WS_OVERLAPPEDWINDOW, 20, 20, 400, 300, NULL, NULL, NULL, NULL);
     child = CreateWindowExW(0, L"hooktest", L"child", WS_CHILD | WS_VISIBLE, 300, 200, 50, 30, win, NULL, NULL, NULL);
@@ -569,7 +770,7 @@ int main(void)
     drain();
 #define RUN(f) do { printf("%s\n", #f); fflush(stdout); f(); fflush(stdout); } while (0)
     RUN(test_args); RUN(test_getmessage); RUN(test_keyboard); RUN(test_mouse); RUN(test_callwndproc); RUN(test_lowlevel);
-    RUN(test_cbt); RUN(test_chain); RUN(test_threads); RUN(test_msgfilter);
+    RUN(test_cbt); RUN(test_chain); RUN(test_threads); RUN(test_leaving); RUN(test_msgfilter);
     printf(fails ? "USER32_HOOKS: %d failures\n" : "USER32_HOOKS OK\n", fails);
     return fails != 0;
 }

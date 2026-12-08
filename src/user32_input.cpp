@@ -75,7 +75,7 @@ void tt_user32::update_pointer_mode(void)
     prev_lock = pointer_locked;
     /* a new lock first: told the clip before it, the Wayland side made a confinement for one flush, which the
      * compositor may engage (and warp the pointer into) before the lock replaces it */
-    if (lock && !prev_lock) { pointer_locked = true; locked_moved = false; }
+    if (lock && !prev_lock) set_pointer_locked(true);
     uint64_t gen = ++pm_gen;
     pm_cache.valid = false;
     pthread_mutex_unlock(&input_state_lock);
@@ -121,8 +121,7 @@ void tt_user32::update_pointer_mode(void)
             bool late_move = false;
             pthread_mutex_lock(&input_state_lock);
             if (!moved && locked_moved) { late_move = true; cur = cursor_pos_get(); }
-            pointer_locked = false;
-            locked_moved = false;
+            set_pointer_locked(false);
             pthread_mutex_unlock(&input_state_lock);
             if (late_move) {
                 tt_window *t = cursor_root(cur);
@@ -131,8 +130,7 @@ void tt_user32::update_pointer_mode(void)
             tt_wl_pointer_lock(false);
         } else {
             pthread_mutex_lock(&input_state_lock);
-            pointer_locked = false;
-            locked_moved = false;
+            set_pointer_locked(false);
             pthread_mutex_unlock(&input_state_lock);
             tt_wl_pointer_unlock_nowarp();
         }
@@ -466,6 +464,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     clamp_clip();
     cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
     cursor_pos_store(cur.x, cur.y);
+    cursor_moved_by_program();
     pthread_mutex_unlock(&input_state_lock);
     cursor_moved(old, cur);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a
@@ -476,8 +475,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     pthread_mutex_lock(&input_state_lock);
     if (!pointer_locked && hidden && act) {
         lock_from_warp = true;
-        pointer_locked = true;
-        locked_moved = false;
+        set_pointer_locked(true);
         pointer_mode_cache_invalidate_locked();
         do_lock = true;
         ca = clip_active;
@@ -530,6 +528,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
             cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
             if (cur.x != old.x || cur.y != old.y) {
                 cursor_pos_store(cur.x, cur.y);
+                cursor_moved_by_program();
                 clamped = true;
             }
         }
@@ -569,6 +568,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
         cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
         if (cur.x != old.x || cur.y != old.y) {
             cursor_pos_store(cur.x, cur.y);
+            cursor_moved_by_program();
             clamped = true;
         }
     }

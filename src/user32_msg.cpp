@@ -520,24 +520,11 @@ __thread DWORD tt_user32::last_msg_time;   /* GetMessageTime/GetMessagePos: the 
 static __thread POINT last_msg_pt;
 static WINAPI LONG tt_GetMessageTime(void) { return (LONG)last_msg_time; }
 /* the test hook (TITANIA_TEST_HOOKS=1): a key from the compositor (evdev code), as wl_keyboard
- * delivers it to the active window; evdev 0 only says whether the hook is there, | 0x10000: from a host thread, as the
- * Wayland connection's is (the low-level hooks treat it apart) */
-struct test_key { UINT evdev; BOOL down; UINT utf32; };
-static void *test_key_thread(void *a)
-{
-    const test_key *k = (const test_key *)a;
-    tt_user_on_key(tt_window_get(active_hwnd), k->evdev, k->down, 0, k->utf32, false);
-    return nullptr;
-}
+ * delivers it to the active window; evdev 0 only says whether the hook is there */
 static WINAPI BOOL tt_TitaniaInjectKey(UINT evdev, BOOL down, UINT utf32)
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return FALSE;
-    if (evdev & 0x10000) {
-        test_key k = { evdev & 0xFFFF, down, utf32 };
-        pthread_t t;
-        return !pthread_create(&t, nullptr, test_key_thread, &k) && !pthread_join(t, nullptr);
-    }
     if (evdev && !tt_wl_test_key(evdev, down)) tt_user_on_key(tt_window_get(active_hwnd), evdev, down, 0, utf32, false);
     return TRUE;
 }
@@ -634,6 +621,29 @@ static WINAPI BOOL tt_TitaniaWlTestFocus(HWND h, BOOL focused)
     if (!w) return FALSE;
     tt_user_on_focus(w, focused != FALSE);
     return TRUE;
+}
+/* test hook: input from a host thread, as the Wayland connection's is (the low-level hooks treat it apart). what: 0 a key
+ * (evdev code x, y: 1 down, 2 repeat), 1 motion to x, y on h's surface, 2 relative motion, 3 a button (evdev code x, y down),
+ * 4 the pointer enters (x) or leaves h, 5 the keyboard focus does, 6 Num Lock is x */
+static WINAPI BOOL tt_TitaniaTestHostInput(HWND h, int what, int x, int y)
+{
+    if (!test_hooks_on()) return FALSE;
+    struct args { tt_window *w; int what, x, y; } a = { tt_window_get(h), what, x, y };
+    if (!a.w) return FALSE;
+    pthread_t t;
+    return !pthread_create(&t, nullptr, [](void *p) -> void * {
+        const args &i = *(const args *)p;
+        switch (i.what) {
+        case 0: tt_user_on_key(i.w, (uint32_t)i.x, i.y & 1, 0, 0, i.y & 2); break;
+        case 1: tt_user_on_pointer_motion(i.w, i.x, i.y); break;
+        case 2: tt_user_on_pointer_relative(i.x, i.y, i.x, i.y, false); break;
+        case 3: tt_user_on_pointer_button(i.w, (uint32_t)i.x, i.y); break;
+        case 4: tt_user_on_pointer_enter(i.w, i.x); break;
+        case 5: tt_user_on_focus(i.w, i.x); break;
+        case 6: tt_user_on_kb_locks(0, false, i.x); break;
+        }
+        return nullptr;
+    }, &a) && !pthread_join(t, nullptr);
 }
 static WINAPI int tt_TitaniaWlTestGrab(UINT *serial, int *edges)
 {
@@ -1064,7 +1074,7 @@ static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
 
 TT_EXPORTS("user32", user32_testhooks_msg, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),
     TT_X(TitaniaWlTestCompose), TT_X(TitaniaWlTestFrames), TT_X(TitaniaWlTestPointer), TT_X(TitaniaWlTestGrab), TT_X(TitaniaWlTestPace),
-    TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaWlTestFocus), TT_X(TitaniaDmabufTest))
+    TT_X(TitaniaXpTest), TT_X(TitaniaXembedTest), TT_X(TitaniaWlTestFocus), TT_X(TitaniaTestHostInput), TT_X(TitaniaDmabufTest))
 TT_EXPORTS("user32", user32_msg, TT_X(GetMessageTime), TT_X(GetMessagePos), TT_X(EndTask),
     { "GetUnpredictedMessagePos", (void *)tt_GetMessagePos },   /* no touch prediction here: the position is the real one */
     TT_X(GetMessageExtraInfo), TT_X(SetMessageExtraInfo), TT_X(SendMessageW), TT_X(SendMessageA),

@@ -708,6 +708,8 @@ $(BUILD)/tests/redist_msxml.exe: tests/redist_msxml.c tests/redist_msxml_srv.c |
 # DLL unloading: a DLL importing another one, a DLL forwarding exports to it
 $(BUILD)/tests/unload.exe: tests/unload.c $(BUILD)/tests/unload_dll.dll $(BUILD)/tests/unload_fwd.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/user32_hooks.exe: tests/user32_hooks.c $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/unmap_pe_image_510.exe: tests/unmap_pe_image_510.c $(BUILD)/tests/unload_dep.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/gpahook.dll: tests/gpahook_dll.c | $(BUILD)/tests

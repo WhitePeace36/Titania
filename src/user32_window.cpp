@@ -278,6 +278,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             w->normal_rect = w->rect = (RECT){ cs.x, cs.y, cs.x + std::max(cs.cx, 0), cs.y + std::max(cs.cy, 0) };
             update_client(w);
         }
+        if (cbt.insert_after) set_zorder(w, cbt.insert_after);
     }
     MINMAXINFO mmi = { { 0, 0 }, { mr.right - mr.left, mr.bottom - mr.top }, { 0, 0 }, { 1, 1 }, { 32767, 32767 } };
     call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
@@ -593,7 +594,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     call_wndproc(w, WM_NCDESTROY, 0, 0);
     bool uncover = w->visible && (tt_is_child(w));
-    w->destroyed = true;
+    __atomic_store_n(&w->destroyed, true, __ATOMIC_SEQ_CST);   /* before the focus, active and pointer window are looked at below (focus_event, pointer_motion) */
     if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
     if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }

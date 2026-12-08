@@ -8,10 +8,10 @@
  * hook sees this process only, a low-level hook the input this process receives (Wayland tells a client of no other), and a
  * hook for another process's thread is refused (ERROR_ACCESS_DENIED) instead of never being called.
  * WH_SHELL, WH_FOREGROUNDIDLE, WH_DEBUG and WH_HARDWARE hooks can be installed and are never called.
+ * Caps Lock and Num Lock belong to the compositor: one whose key a low-level hook drops still toggles.
  *
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
 #include "user32_internal.h"
-#include "module_lookup.h"
 #include <deque>
 
 typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
@@ -34,7 +34,8 @@ struct tt_hook {
     uint32_t users;
     HANDLE handle;
     tt_thread *owner, *target;   /* who installed it; the thread it is for (NULL: global). Pinned */
-    uint32_t ll_pending;         /* low-level events queued to `owner` and not finished */
+    HMODULE mod;                 /* a global hook's DLL, referenced (set_hook) */
+    uint32_t ll_pending;         /* low-level events queued to `owner` that it has not come to */
     bool ll_late;                /* ... one of them missed its time */
     tt_hook *next;
 };
@@ -42,9 +43,6 @@ static tt_hook *hook_list;
 static uint32_t hook_serial;
 static pthread_mutex_t hook_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: the list, hook_mask, the low-level queue */
 uint32_t tt_user32::hook_mask;
-static __thread tt_hook *cur_hook;      /* the hook running on this thread (CallNextHookEx goes on behind it) */
-static __thread bool cur_unicode;       /* the kind its parameters are in */
-static __thread int hook_depth;
 
 static bool is_ll(int id) { return id == WH_KEYBOARD_LL_ || id == WH_MOUSE_LL_; }
 static void mask_update_locked(void)
@@ -60,20 +58,61 @@ static tt_hook *hook_hold_locked(tt_hook *from, int id, const tt_thread *me)
         if (!h->dead && h->id == id && (!h->target || h->target == me)) { h->users++; return h; }
     return NULL;
 }
-static void hook_free_locked(tt_hook *h)
+/* Frees the unhooked entries that nobody runs, after unhooking those of ended threads that hooks_thread_exit did not see
+ * (TerminateThread; a hook installed while its thread ended). A global hook's DLL may go with it and run its DllMain: no
+ * lock is held, and host threads and ending threads leave their entries to the next call. */
+static void hooks_reap(void)
 {
-    for (tt_hook **p = &hook_list; *p; p = &(*p)->next) if (*p == h) { *p = h->next; break; }
-    free(h);
+    if (!tt_thread_has_teb()) return;
+    tt_hook *gone = NULL;
+    pthread_mutex_lock(&hook_lock);
+    for (tt_hook **p = &hook_list; *p;) {
+        tt_hook *h = *p;
+        if (__atomic_load_n(&(h->target ? h->target : h->owner)->finished, __ATOMIC_ACQUIRE)) h->dead = true;
+        if (h->dead && !h->users) { *p = h->next; h->next = gone; gone = h; }
+        else p = &h->next;
+    }
+    mask_update_locked();
+    pthread_mutex_unlock(&hook_lock);
+    while (tt_hook *h = gone) {
+        gone = h->next;
+        if (h->mod) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(h->mod);
+        free(h);
+    }
 }
 static void hook_put(tt_hook *h)
 {
-    tt::ScopedLock l(hook_lock);
-    if (!--h->users && h->dead) hook_free_locked(h);
+    pthread_mutex_lock(&hook_lock);
+    bool last = !--h->users && h->dead;
+    pthread_mutex_unlock(&hook_lock);
+    if (last) hooks_reap();
 }
-static void hook_kill_locked(tt_hook *h)
+
+/* The hooks running on this thread, the innermost last. A hook may leave by an exception or a longjmp, past hook_invoke:
+ * its record stays and is dropped when a later call finds it at or below its own stack address, where no caller can be.
+ * Only addresses of the current stack are compared: another fiber's hook may still be running. */
+enum { HOOK_DEPTH = 25 };   /* Windows' limit of nested hook calls */
+struct hook_frame { uintptr_t sp; tt_hook *hook; bool unicode /* the kind its parameters are in */; };
+static __thread hook_frame frames[HOOK_DEPTH];
+static __thread int nframes;
+static bool on_stack(uintptr_t sp) { return sp >= TEB_FIELD(uintptr_t, TEB_StackLimit) && sp < TEB_FIELD(uintptr_t, TEB_StackBase); }
+static void frame_drop(int i)   /* and the hook's hold */
 {
-    h->dead = true;
-    if (!h->users) hook_free_locked(h);
+    tt_hook *h = frames[i].hook;
+    nframes--;
+    memmove(&frames[i], &frames[i + 1], (size_t)(nframes - i) * sizeof frames[0]);
+    hook_put(h);
+}
+static void frames_unwound(uintptr_t sp)
+{
+    if (!on_stack(sp)) return;
+    for (int i = nframes - 1; i >= 0; i--)
+        if (on_stack(frames[i].sp) && frames[i].sp <= sp) { frame_drop(i); i = nframes; }   /* (a DllMain may have called hooks) */
+}
+static const hook_frame *current_frame(uintptr_t sp)
+{
+    for (int i = nframes - 1; i >= 0; i--) if (!on_stack(sp) || on_stack(frames[i].sp)) return &frames[i];
+    return NULL;
 }
 /* HCBT_CREATEWND for a hook of the other kind (SetWindowsHookExA / W): the create structure's strings in its kind. What a
  * hook may change (the place, the size, the z-order) comes back. */
@@ -88,21 +127,16 @@ static LRESULT call_create_hook(tt_hook *h, int code, WPARAM wp, LPARAM lp)
         return r;
     });
 }
-/* calls a held hook and lets it go. Beyond 25 nested calls it is skipped, as on Windows. The thread's state is kept in
- * values, never in pointers to this frame: a hook may leave by an exception. */
-static LRESULT hook_invoke(tt_hook *h, int code, WPARAM wp, LPARAM lp, bool unicode)
+/* calls a held hook and lets it go. Beyond HOOK_DEPTH nested calls it is skipped, as on Windows */
+static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARAM wp, LPARAM lp, bool unicode)
 {
-    LRESULT r = 0;
-    if (hook_depth < 25) {
-        tt_hook *prev = cur_hook; bool prev_unicode = cur_unicode;
-        bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
-        cur_hook = h; cur_unicode = create ? h->unicode : unicode;
-        hook_depth++;
-        r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp);
-        hook_depth--;
-        cur_hook = prev; cur_unicode = prev_unicode;
-    }
-    hook_put(h);
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    frames_unwound(sp);
+    if (nframes == HOOK_DEPTH) { hook_put(h); return 0; }
+    bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
+    frames[nframes++] = { sp, h, create ? h->unicode : unicode };
+    LRESULT r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp);
+    for (int i = nframes - 1; i >= 0; i--) if (frames[i].sp == sp) { frame_drop(i); break; }
     return r;
 }
 __attribute__((noinline)) LRESULT tt_user32::call_hooks(int id, int code, WPARAM wp, LPARAM lp, bool unicode)
@@ -131,16 +165,19 @@ static LRESULT ll_run(tt_sent *s)
     pthread_mutex_lock(&hook_lock);
     tt_hook *h = hook_list;
     while (h && (h->handle != (HANDLE)s->cb_data || h->dead)) h = h->next;
-    if (h) h->users += 2;   /* the call's, and one for the count below */
+    if (h) { h->users++; __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELEASE); }   /* (before the call: it may not return) */
     pthread_mutex_unlock(&hook_lock);
-    if (!h) return 0;
-    LRESULT r = hook_invoke(h, (int)s->msg, s->w, (LPARAM)&((ll_sent *)s)->d, true);
-    __atomic_sub_fetch(&h->ll_pending, 1, __ATOMIC_RELEASE);
-    hook_put(h);
-    return r;
+    return h ? hook_invoke(h, (int)s->msg, s->w, (LPARAM)&((ll_sent *)s)->d, true) : 0;
 }
+/* what runs while SendInput waits for a hook, the hook included, is not itself injected */
+struct injection_pause {
+    bool in = in_send_input; ULONG_PTR extra = injected_extra;
+    injection_pause() { in_send_input = false; injected_extra = 0; }
+    ~injection_pause() { in_send_input = in; injected_extra = extra; }
+};
 static LRESULT ll_invoke(tt_hook *h, int code, WPARAM wp, const void *data)   /* h held; lets it go */
 {
+    injection_pause pause;
     tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     if (h->owner == me) return hook_invoke(h, code, wp, (LPARAM)data, true);
     /* a thread that let an event time out and still has not come to it: the next ones do not wait for it, or each key and
@@ -217,14 +254,16 @@ static void *ll_thread(void *)
     }
     return nullptr;
 }
-/* true: the event is delivered by the low-level hooks' thread (e.run there), behind those before it. False on that thread
- * and on the program's threads (SendInput), which wait for a hook themselves. mask: what of hook_mask asks for it (the
- * event's own hook, HOOK_LL_BUSY while others wait). Motion nobody looked at yet is merged.
+/* true: the event is delivered by the low-level hooks' thread (e.run there), behind those before it. mask: what of
+ * hook_mask asks for it (the event's own hook, HOOK_LL_BUSY while others wait). False on that thread, and on the program's
+ * threads for an event with a hook of its own (SendInput: they wait for it themselves); one that only keeps the order
+ * (HOOK_LL_BUSY alone: a focus-out from ShowWindow) queues from any thread. merge: motion nobody looked at yet is one
+ * event, a key's repeats are dropped behind its waiting press, or a slow hook would work them off long after the release.
  * shortcut: text the input method commits (tt_post_thread_call_input) does not queue here and may overtake a key waiting
  * for its hook; give it an ll_event too if a program with both shows up. */
 __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t mask, ll_merge merge)
 {
-    if (ll_self || tt_thread_has_teb()) return false;
+    if (ll_self || (mask != HOOK_LL_BUSY && tt_thread_has_teb())) return false;
     tt::ScopedLock l(hook_lock);
     if (!(hook_mask & mask)) return false;
     if (!ll_queue) {
@@ -235,7 +274,8 @@ __attribute__((noinline)) bool tt_user32::ll_defer(const ll_event &e, uint32_t m
         pthread_detach(t);
     }
     ll_event *last = ll_queue->empty() ? nullptr : &ll_queue->back();
-    if (merge != LL_KEEP && last && last->run == e.run && last->w == e.w) {
+    if (merge != LL_KEEP && last && last->run == e.run && last->w == e.w && last->epoch == e.epoch && last->a == e.a) {
+        if (merge == LL_REPEAT) return true;
         last->x = merge == LL_ADD ? last->x + e.x : e.x;
         last->y = merge == LL_ADD ? last->y + e.y : e.y;
         return true;
@@ -276,11 +316,23 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     if (tid && (journal || is_ll(id) || id == WH_SYSMSGFILTER_)) return hook_fail(1429 /* ERROR_GLOBAL_ONLY_HOOK */);
     if (journal) return hook_fail(ERROR_ACCESS_DENIED);   /* Windows: only for UI Access programs */
     if (!tid && !mod && !is_ll(id)) return hook_fail(1428 /* ERROR_HOOK_NEEDS_HMOD */);
-    if (mod && !tt::with_module_by_addr(mod, [](tt_module *m) { return m != nullptr; })) return hook_fail(ERROR_MOD_NOT_FOUND);
+    /* Windows loads a global hook's DLL into the processes that call it, so it stays while the hook does. For a thread of
+     * this process the module is documented to be NULL and the procedure the program's own: no reference, a DLL may unhook in
+     * its DLL_PROCESS_DETACH. A low-level hook's DLL is not loaded anywhere either. */
+    HMODULE ref = NULL;
+    bool global = !tid && !is_ll(id);
+    if (mod && !TT_BUILTIN_FN("kernel32", GetModuleHandleExW, BOOL, DWORD, LPCWSTR, HMODULE *)(4 /* FROM_ADDRESS */ | (global ? 0 : 2 /* UNCHANGED_REFCOUNT */), (LPCWSTR)mod, &ref))
+        return hook_fail(ERROR_MOD_NOT_FOUND);
+    if (id == 9 /* WH_DEBUG */ || id == 10 /* WH_SHELL */ || id == 11 /* WH_FOREGROUNDIDLE */) TT_FIXME("SetWindowsHookEx(%d): WH_DEBUG, WH_SHELL and WH_FOREGROUNDIDLE hooks are never called\n", id);
+    hooks_reap();
     tt_thread *me = tt_ensure_thread(), *target = NULL;
     if (tid && !(target = thread_by_id(tid))) return hook_fail(foreign_thread(tid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
     tt_hook *h = (tt_hook *)calloc(1, sizeof *h);
-    if (!h) return hook_fail(ERROR_NOT_ENOUGH_MEMORY);
+    if (!h) {
+        if (global) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(ref);
+        return hook_fail(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    if (global) h->mod = ref;
     tt_thread_pin(me);
     h->id = id; h->fn = (HOOKPROC_)fn; h->unicode = unicode; h->owner = me; h->target = target;
     pthread_mutex_lock(&hook_lock);
@@ -298,35 +350,41 @@ static WINAPI HANDLE tt_SetWindowsHookExA(int id, void *fn, HINSTANCE m, DWORD t
 static WINAPI HANDLE tt_SetWindowsHookExAW(int id, void *fn, HINSTANCE m, DWORD tid, DWORD flags) { return set_hook(id, fn, m, tid, !(flags & 2 /* HF_ANSI */)); }
 static WINAPI BOOL tt_UnhookWindowsHookEx(HANDLE hh)
 {
+    hooks_reap();   /* (a hook whose thread ended is gone already) */
     pthread_mutex_lock(&hook_lock);
     tt_hook *h = hook_list;
     while (h && (h->handle != hh || h->dead)) h = h->next;
-    if (h) { hook_kill_locked(h); mask_update_locked(); }
+    if (h) h->dead = true;
     pthread_mutex_unlock(&hook_lock);
-    if (!h) tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */);
-    return h != NULL;
+    if (!h) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return FALSE; }
+    hooks_reap();
+    return TRUE;
 }
-/* a thread ends: the hooks on it go, and the global ones it installed. One it installed on another thread stays (an overlay
- * hooks the game's thread from a short-lived one). */
+/* this thread ends: the hooks on it go, and the global ones it installed. One it installed on another thread stays (an
+ * overlay hooks the game's thread from a short-lived one). They are only marked: no DllMain may run here any more. */
 void tt_user32::hooks_thread_exit(tt_thread *t)
 {
-    if (!(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
+    if (!nframes && !(__atomic_load_n(&hook_mask, __ATOMIC_ACQUIRE) & ~HOOK_LL_BUSY)) return;
     tt::ScopedLock l(hook_lock);
-    for (tt_hook *h = hook_list, *n; h; h = n) { n = h->next; if (!h->dead && (h->target ? h->target == t : h->owner == t)) hook_kill_locked(h); }
+    while (nframes) frames[--nframes].hook->users--;   /* ended inside a hook, or hooks that never returned */
+    for (tt_hook *h = hook_list; h; h = h->next) if ((h->target ? h->target : h->owner) == t) h->dead = true;
     mask_update_locked();
 }
 /* the next hook behind the one running on this thread, whatever the handle says (NULL too), as on Windows */
 static WINAPI LRESULT tt_CallNextHookEx(HANDLE hh, int code, WPARAM wp, LPARAM lp)
 {
     (void)hh;
-    tt_hook *cur = cur_hook;
-    if (!cur) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return 0; }
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    frames_unwound(sp);
+    const hook_frame *f = current_frame(sp);
+    if (!f) { tt_set_last_error(1404 /* ERROR_INVALID_HOOK_HANDLE */); return 0; }
+    tt_hook *cur = f->hook;
     tt_thread *me = tt_ensure_thread();
     pthread_mutex_lock(&hook_lock);
     tt_hook *n = hook_hold_locked(cur->next, cur->id, me);
     pthread_mutex_unlock(&hook_lock);
     if (!n) return 0;
-    if (!is_ll(n->id)) return hook_invoke(n, code, wp, lp, cur_unicode);
+    if (!is_ll(n->id)) return hook_invoke(n, code, wp, lp, f->unicode);
     if (n->owner != me && !tt_mem_readable((const void *)lp, n->id == WH_KEYBOARD_LL_ ? sizeof(KBDLLHOOKSTRUCT_) : sizeof(MSLLHOOKSTRUCT_))) { hook_put(n); return 0; }
     return ll_invoke(n, code, wp, (const void *)lp);
 }

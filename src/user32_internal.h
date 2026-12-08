@@ -279,8 +279,9 @@ bool input_hook_eats(const MSG *m, bool remove, LPARAM extra);
 bool mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra);
 bool ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt);
 bool ll_mouse_eaten(UINT msg, POINT pt, WORD data);
-struct ll_event { void (*run)(const ll_event &e); tt_window *w; uint32_t a, b, c, d; double x, y; };
-enum ll_merge { LL_KEEP, LL_REPLACE, LL_ADD };   /* into the last waiting event of the same kind and window: not, its x/y, their sum */
+/* (w may be destroyed when it runs; its struct stays) */
+struct ll_event { void (*run)(const ll_event &e); tt_window *w; uint32_t a, b, c, d; double x, y; uint32_t epoch; HANDLE hkl; };
+enum ll_merge { LL_KEEP, LL_REPLACE, LL_ADD, LL_REPEAT };   /* into the last waiting event of the same kind, window, a and epoch: not, its x/y, their sum, dropped */
 bool ll_defer(const ll_event &e, uint32_t mask, ll_merge merge = LL_KEEP);
 static inline bool ll_waits(uint32_t mask) { return __builtin_expect(__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & mask, 0); }
 LRESULT call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp);
@@ -362,6 +363,9 @@ void overlay_uncover(tt_window *ov);
 extern __thread uint32_t paint_seq;
 extern bool pointer_locked;
 extern bool locked_moved;
+extern uint32_t cursor_epoch, lock_epoch;   /* the program moved the cursor or the pointer lock changed; the latter alone (motion that waited for a hook) */
+void set_pointer_locked(bool locked);   /* caller holds input_state_lock */
+static inline void cursor_moved_by_program(void) { __atomic_store_n(&cursor_epoch, cursor_epoch + 1, __ATOMIC_RELAXED); }   /* caller holds input_state_lock */
 extern bool lock_from_warp;
 void update_pointer_mode(void);   /* the pointer lock and ClipCursor confinement the cursor, the clip and the active window ask for */
 void pointer_mode_cache_invalidate_locked(void);   /* caller holds input_state_lock */
