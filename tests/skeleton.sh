@@ -184,7 +184,8 @@ TITANIA_PREFIX=$P "$R" "$EXE" restored >"$T/o4.txt" 2>&1 || { cat "$T/o4.txt"; f
 [ -d "$P/drive_c/users/Public/Music" ] && [ -f "$P/drive_c/windows/system32/drivers/etc/networks" ] && [ -d "$P/drive_c/windows/system32/spool/drivers/color" ] ||
     fail "the upgrade did not recreate the folders and files"
 cmp -s "$T/hosts.user" "$P/drive_c/windows/system32/drivers/etc/hosts" || fail "the upgrade changed the user's hosts file"
-[ "$(ls -d "$P"/drive_c/windows/system32/spool* "$P"/drive_c/windows/System32 2>/dev/null | wc -l)" = 1 ] || fail "a second folder in another case"
+[ "$(find "$P/drive_c/windows" -maxdepth 1 -iname system32 | wc -l) $(find "$P/drive_c/windows/system32" -maxdepth 1 -iname spool | wc -l)" = "1 1" ] ||
+    fail "a second folder in another case"
 "$R" --check-prefix "$P" >"$T/c4.txt" 2>&1; rc=$?
 [ $rc = 0 ] && ! grep -q '^MISSING' "$T/c4.txt" || { cat "$T/c4.txt"; fail "--check-prefix after the upgrade (exit $rc)"; }
 [ "$(grep -c '^differs' "$T/c4.txt")" = 2 ] || { grep '^differs' "$T/c4.txt"; fail "after the upgrade only the user's two changed values differ"; }
