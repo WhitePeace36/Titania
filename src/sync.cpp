@@ -153,17 +153,25 @@ tt_object *tt_handle_get(HANDLE h, int type)
     }
 }
 
-/* expect: close h only while it still refers to that object (a sweep that found it earlier) */
-bool tt_handle_close_if(HANDLE h, tt_object *expect)
+/* expect: close h only while it still refers to that object (a sweep that found it earlier).
+ * Returns 0 on close, STATUS_HANDLE_NOT_CLOSABLE (0xC0000235) if HANDLE_FLAG_PROTECT_FROM_CLOSE
+ * is set on a live handle, or STATUS_INVALID_HANDLE (0xC0000008) otherwise. */
+static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
 {
     uintptr_t v = (uintptr_t)h;
-    if (v / 4 >= MAX_HANDLES || v < 4) return false;
+    if (v / 4 >= MAX_HANDLES || v < 4) return (NTSTATUS)0xC0000008;
     pthread_mutex_lock(&handle_lock);
     tt_object *o = handles[v / 4];
-    if ((handle_flags[v / 4] & 2) || (expect && o != expect)) o = NULL;   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
-    else __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
+    if (!o || (expect && o != expect)) {
+        pthread_mutex_unlock(&handle_lock);
+        return (NTSTATUS)0xC0000008;
+    }
+    if (handle_flags[v / 4] & 2) {   /* HANDLE_FLAG_PROTECT_FROM_CLOSE */
+        pthread_mutex_unlock(&handle_lock);
+        return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
+    }
+    __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&handle_lock);
-    if (!o) return false;
     /* the last handle: Windows cleans the object up (pending I/O ends cancelled; threads waiting
      * on a completion port return), even while references (pending operations) keep it alive */
     if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -173,9 +181,11 @@ bool tt_handle_close_if(HANDLE h, tt_object *expect)
         if (o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
     }
     tt_object_release(o);
-    return true;
+    return 0;
 }
-bool tt_handle_close(HANDLE h) { return tt_handle_close_if(h, nullptr); }
+bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
+bool tt_handle_close(HANDLE h) { return handle_close_impl(h, nullptr) == 0; }
+NTSTATUS tt_handle_close_nt(HANDLE h) { return handle_close_impl(h, nullptr); }
 
 void tt_handle_set_flags(HANDLE h, uint8_t mask, uint8_t value)
 {
@@ -228,8 +238,9 @@ int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
 
 static WINAPI BOOL tt_CloseHandle(HANDLE h)
 {
-    if (h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2) return TRUE;
-    if (!tt_handle_close(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    LONG_PTR hv = (LONG_PTR)h;
+    if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return TRUE;
+    if (handle_close_impl(h, nullptr) != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return TRUE;
 }
 
@@ -263,12 +274,12 @@ extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);
 /* file rights: generic rights mapped (FILE_GENERIC_READ/WRITE/EXECUTE, FILE_ALL_ACCESS) */
 DWORD tt_file_access(DWORD a)
 {
-    DWORD r = a & 0x00FFFFFF;
-    if (a & 0x80000000) r |= 0x120089;
-    if (a & 0x40000000) r |= 0x120116;
-    if (a & 0x20000000) r |= 0x1200A0;
-    if (a & (0x10000000 | 0x02000000)) r |= 0x1F01FF;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
-    return r ? r : 0x100000;   /* no rights at all: keep it distinguishable from "unrestricted" */
+    DWORD r = a & 0x001FFFFFu;
+    if (a & 0x80000000u) r |= 0x00120089u;
+    if (a & 0x40000000u) r |= 0x00120116u;
+    if (a & 0x20000000u) r |= 0x001200A0u;
+    if (a & (0x10000000u | 0x02000000u)) r |= 0x001F01FFu;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
+    return r;
 }
 static constexpr DWORD TT_ACCESS_TRACKED_ = 0x00800000u;   /* matches handle_granted_access() in ntdll.cpp */
 static DWORD map_sync_access(DWORD a, DWORD gr, DWORD gw, DWORD gx, DWORD ga)
@@ -296,9 +307,9 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         extern bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWORD *want);
         return tt_key_dup_access(own_src, granted, access, opts, want);
     }
-    if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock && !o->u.file.is_dir) {
+    if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
         if (opts & 2 || (access & 0x02000000)) { *want = granted; return true; }
-        *want = tt_file_access(access);
+        *want = tt_file_access(access) | TT_ACCESS_TRACKED_;
         return true;
     }
     if (o->type == TT_OBJ_CUSTOM) {
@@ -1539,6 +1550,34 @@ static TT_AI bool handle_has_right(HANDLE h, DWORD right)
     DWORD a = __atomic_load_n(&handle_access[v / 4], __ATOMIC_RELAXED);
     return __builtin_expect(!a || (a & right) != 0, 1);
 }
+/* Waitable NT object types: dispatcher objects (Event, Mutant, Semaphore, Timer, Thread, Process,
+ * File/Socket, IoCompletion) plus waitable custom objects (Job, DebugObject, KeyedEvent with
+ * ObpDefaultObject, console screen buffer, mailslot, HTTP request queue). Non-waitable types
+ * (Key, Section/Mapping, Find, Token, Directory, SymbolicLink, WaitCompletionPacket, etc.) fail
+ * with STATUS_OBJECT_TYPE_MISMATCH / STATUS_INVALID_HANDLE instead of returning signaled. */
+static TT_AI bool obj_waitable(const tt_object *o)
+{
+    constexpr uint32_t mask = (1u << TT_OBJ_FILE) | (1u << TT_OBJ_EVENT) | (1u << TT_OBJ_MUTEX) |
+                              (1u << TT_OBJ_SEMAPHORE) | (1u << TT_OBJ_THREAD) | (1u << TT_OBJ_PROCESS) |
+                              (1u << TT_OBJ_TIMER) | (1u << TT_OBJ_IOCP) | (1u << TT_OBJ_SOCKET);
+    unsigned t = (unsigned)o->type;
+    if (__builtin_expect(t < 32 && ((mask >> t) & 1u), 1)) return true;
+    if (t == TT_OBJ_CUSTOM) {
+        switch (o->u.custom.kind) {
+        case 'J':           /* Job */
+        case 'D':           /* DebugObject */
+        case 0x4E544442:    /* DBG_OBJ_KIND (DebugObject) */
+        case 0x4E544B45:    /* KEYED_KIND (KeyedEvent: Windows ObpDefaultObject, waitable with SYNCHRONIZE) */
+        case 0x43534231:    /* CSB_KIND (Console screen buffer) */
+        case 0x4D534C54:    /* KIND_MAILSLOT (Mailslot) */
+        case 0x48545450:    /* TT_HTTP_QUEUE_KIND (HTTP request queue) */
+            return true;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
 static TT_AI bool wait_access_ok(HANDLE h) { return handle_has_right(h, 0x100000u /* SYNCHRONIZE */); }
 /* handles -> referenced objects. single: WaitForSingleObject rules (pseudo handles allowed).
  * Returns false with *err; on success *count_out objects hold references. */
@@ -1567,6 +1606,7 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
         objs[i] = h == (HANDLE)(LONG_PTR)-2 ? NULL : href(h, 0);   /* no pseudo handles here */
         if (!objs[i]) { drop_all(objs, i); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
         if (!wait_access_ok(h)) { drop_all(objs, i + 1); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+        if (__builtin_expect(!obj_waitable(objs[i]), 0)) { drop_all(objs, i + 1); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     }
     if (all)   /* the same object twice: STATUS_INVALID_PARAMETER_MIX */
         for (DWORD i = 1; i < count; i++)
@@ -1599,6 +1639,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
         }
     }
     if (!wait_access_ok(h)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+    if (__builtin_expect(!obj_waitable(o), 0)) { oref_drop(o); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
     bool tried = false;
     if (!o->sh) {
@@ -1643,6 +1684,11 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
     tt_object *o = href(h, 0);
     if (!o && hv != -1) return (NTSTATUS)0xC0000008;   /* STATUS_INVALID_HANDLE */
     if (o && !wait_access_ok(h)) { oref_drop(o); return (NTSTATUS)0xC0000022; }   /* STATUS_ACCESS_DENIED */
+    if (__builtin_expect(o && !obj_waitable(o), 0)) {
+        NTSTATUS st = o->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
+        oref_drop(o);
+        return st;
+    }
     if (!o) {   /* current process pseudo handle (-1): never signaled while we run */
         DWORD err = 0;
         return (NTSTATUS)wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
@@ -1693,6 +1739,11 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
         objs[i] = hv == -2 ? NULL : href(h, 0);   /* no pseudo handles here */
         if (!objs[i]) { drop_all(objs, i); return (NTSTATUS)0xC0000008; }
         if (!wait_access_ok(h)) { drop_all(objs, i + 1); return (NTSTATUS)0xC0000022; }
+        if (__builtin_expect(!obj_waitable(objs[i]), 0)) {
+            NTSTATUS st = objs[i]->type == TT_OBJ_FIND ? (NTSTATUS)0xC0000008 : (NTSTATUS)0xC0000024;
+            drop_all(objs, i + 1);
+            return st;
+        }
     }
     if (all)
         for (DWORD i = 1; i < count; i++)
@@ -1783,6 +1834,10 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
     }
     if (!o && wv != -1) { oref_drop(s); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     if (o && !wait_access_ok(w)) { oref_drop(o); oref_drop(s); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
+    if (__builtin_expect(o && !obj_waitable(o), 0)) {
+        DWORD err = o->type == TT_OBJ_FIND ? ERROR_INVALID_HANDLE : ms_soaw_type_mismatch(__builtin_return_address(0));
+        oref_drop(o); oref_drop(s); tt_set_last_error(err); return WAIT_FAILED;
+    }
     if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
     DWORD err = 0;
     struct timespec ts;

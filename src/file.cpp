@@ -94,7 +94,13 @@ DWORD tt_path_error(const char *unix_path, int e)
  * data). It answers attribute queries as the link (REPARSE_POINT, size 0), FSCTL_GET_REPARSE_POINT, and deletes or
  * renames the link. A directory link is a directory (FILE_FLAG_BACKUP_SEMANTICS, CREATE_NEW: ERROR_FILE_EXISTS); it
  * cannot be overwritten (ERROR_ACCESS_DENIED). */
-static HANDLE open_link(const char *up, DWORD rights, DWORD share, DWORD disp, DWORD flags, bool dir)
+static constexpr DWORD TT_FILE_ACCESS_TRACKED = 0x00800000u;   /* matches TT_ACCESS_TRACKED_ in sync.cpp */
+static inline DWORD win32_file_granted(DWORD acc, DWORD flags)
+{
+    /* Windows kernelbase!CreateFileW always adds SYNCHRONIZE | FILE_READ_ATTRIBUTES (and DELETE for DELETE_ON_CLOSE). */
+    return tt_file_access(acc | 0x00100080u | ((flags & FILE_FLAG_DELETE_ON_CLOSE) ? 0x00010000u : 0)) | TT_FILE_ACCESS_TRACKED;
+}
+static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share, DWORD disp, DWORD flags, bool dir)
 {
     (void)share;   /* a link has no share state of its own (tt_share_open keys regular files and directories) */
     DWORD e = 0;
@@ -111,7 +117,7 @@ static HANDLE open_link(const char *up, DWORD rights, DWORD share, DWORD disp, D
     o->u.file.link = TT_FILE_LINK;
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     tt_set_last_error(disp == OPEN_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
-    return tt_handle_alloc(o);
+    return tt_handle_alloc_access(o, granted);
 }
 /* a TT_FILE_LINK handle's stat (st: its fstat, NULL to ask only) as Windows sees the link: a directory or a file of
  * size 0, by what the link names now; returns REPARSE_POINT (| DIRECTORY), 0 for any other handle */
@@ -161,6 +167,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
     DWORD rights = tt_file_access(acc) & ~0x100000u;
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
     if (flags & FILE_FLAG_DELETE_ON_CLOSE) rights |= 0x10000 /* DELETE */;
+    DWORD granted = win32_file_granted(acc, flags);
     char *up = tt_win_to_unix(wpath);
     int of = O_CLOEXEC;
     bool rd = acc & (GENERIC_READ | GENERIC_ALL | 1), wr = acc & (GENERIC_WRITE | GENERIC_ALL | 2 | FILE_APPEND_DATA);
@@ -176,7 +183,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         existed = link != TT_LINK_NONE && link != TT_LINK_DANGLING;
         if (link == TT_LINK_NONE) link = TT_LINK_DANGLING;   /* removed meanwhile: as dangling, the open below decides */
         if ((flags & FILE_FLAG_OPEN_REPARSE_POINT) && (link == TT_LINK_DIR || link == TT_LINK_DANGLING)) {
-            HANDLE h = open_link(up, rights, share, disp, flags, link == TT_LINK_DIR);
+            HANDLE h = open_link(up, rights, granted, share, disp, flags, link == TT_LINK_DIR);
             free(up);
             return h;
         }
@@ -201,7 +208,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
-        return tt_handle_alloc(o);
+        return tt_handle_alloc_access(o, granted);
     }
     if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); tt_set_last_error(123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE; }
     /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another
@@ -244,7 +251,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
     o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
     free(up);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
-    return tt_handle_alloc(o);
+    return tt_handle_alloc_access(o, granted);
 }
 
 /* CreateFile with SECURITY_ATTRIBUTES: the inherit flag, and a new file keeps the descriptor (an
@@ -279,6 +286,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     DWORD rights = tt_file_access(acc) & ~0x100000u;
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
     if (flags & FILE_FLAG_DELETE_ON_CLOSE) rights |= 0x10000 /* DELETE */;
+    DWORD granted = win32_file_granted(acc, flags);
     struct stat st;
     if (lstat(up, &st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool follow_root = false;
@@ -307,7 +315,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
             o->u.file.link = TT_FILE_LINK;
             o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
             tt_set_last_error(0);
-            HANDLE h = tt_handle_alloc(o);
+            HANDLE h = tt_handle_alloc_access(o, granted);
             if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
             if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
             return h;
@@ -332,7 +340,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         tt_set_last_error(0);
-        HANDLE h = tt_handle_alloc(o);
+        HANDLE h = tt_handle_alloc_access(o, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
         return h;
@@ -361,7 +369,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && S_ISREG(ns.st_mode);
     o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
     tt_set_last_error(0);
-    HANDLE h = tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
     return h;
@@ -547,6 +555,10 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (o && o->u.file.pipe) return tt_pipe_io(h, o.get(), buf, n, nread, ov, false);   /* named pipe ends (pipe.cpp) */
     if (fd < 0) return FALSE;
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
+    if (fd > 2 && !o->u.file.pipe) {
+        DWORD a = tt_handle_access(h);
+        if (a && !(a & 1 /* FILE_READ_DATA */)) { TT_TRACE("ReadFile(%p): handle without read access (%#x)\n", h, a); if (nread) *nread = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
     if (ov) tt_overlapped_start(ov);
     bool seek = ov && seekable(o.get(), fd);
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { if (nread) *nread = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -617,11 +629,11 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (o->u.file.pipe) return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true);   /* named pipe ends (pipe.cpp) */
     if (fd < 0) return FALSE;
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
-    if (ov) tt_overlapped_start(ov);
-    if (fd > 2 && !o->u.file.pipe) {   /* a duplicate made without write rights */
+    if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
         DWORD a = tt_handle_access(h);
         if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, a); if (written) *written = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     }
+    if (ov) tt_overlapped_start(ov);
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { if (written) *written = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
@@ -869,6 +881,8 @@ static NTSTATUS nt_file_validate_event(HANDLE ev, tt::Ref &eobj)
     eobj = tt::handle(ev, 0);
     if (!eobj) return (NTSTATUS)0xC0000008;
     if (eobj->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
+    DWORD ea = tt_handle_access(ev);
+    if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
     return STATUS_SUCCESS;
 }
 /* the transfer's OVERLAPPED lives in NtReadFile/NtWriteFile's frame: its hEvent's low bit keeps it off the handle's

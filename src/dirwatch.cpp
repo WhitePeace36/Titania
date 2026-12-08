@@ -498,6 +498,10 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
+    {
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
     if (!filter || (filter & ~0x17Fu) || ((uintptr_t)buf & 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
     dw_completion comp;
@@ -578,6 +582,10 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(iosb, sizeof(NT_IOSB_), &pst)) return pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    {
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) return (NTSTATUS)0xC0000022;
+    }
     if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) return (NTSTATUS)0xC000000D;
     tt::Ref ev_ref;
     if (event) {
@@ -586,6 +594,8 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         ev_ref = tt::handle(event, 0);
         if (!ev_ref) return (NTSTATUS)0xC0000008;
         if (ev_ref->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
+        DWORD ea = tt_handle_access(event);
+        if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
     }
 
     bool async = o->u.file.overlapped || event != nullptr || apc != nullptr;

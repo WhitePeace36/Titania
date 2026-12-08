@@ -640,6 +640,8 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
         tt::Ref e = tt::handle(ev, 0);
         if (!e) return (NTSTATUS)0xC0000008;
         if (e->type != TT_OBJ_EVENT) return (NTSTATUS)0xC0000024;
+        DWORD ea = tt_handle_access(ev);
+        if (ea && !(ea & 0x2 /* EVENT_MODIFY_STATE */)) return (NTSTATUS)0xC0000022;
         tt_event_reset(e.get());
     }
     DWORD saved = tt_get_last_error();

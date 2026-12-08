@@ -1849,6 +1849,7 @@ run "user32_docgaps (CalculatePopupWindowPosition, EndTask, feedback settings, E
 run "user32_hooks (SetWindowsHookEx: every type that fires, parameters, dropping, threads, chain, low-level hooks from the event thread)" "USER32_HOOKS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania user32_hooks.exe
 run "mssip32_lru_521 (mssip32.dll P1 SIP parity + crypt32 refcounted I_Crypt*Lru* cache)" "MSSIP32_LRU_521 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania mssip32_lru_521.exe
 run "ac_probes_527 (zero-syscall tt_probe_*, PAGE_GUARD, pseudo-token parity in NtCallbackReturn/NtCreateUserProcess/NtPowerInformation/NtRaiseException)" "AC_PROBES_527 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ac_probes_527.exe
+run "ac_nt_parity_526 (NtClose protected-handle status, NtRead/WriteVirtualMemory probing, FileRename overflow, file/dir access rights, NtSetInformationThread unknown classes, non-waitable wait parity)" "AC_NT_PARITY_526 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ac_nt_parity_526.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
