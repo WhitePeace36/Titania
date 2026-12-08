@@ -146,7 +146,7 @@ static __thread volatile sig_atomic_t in_fatal_crash;
  * falling back to cached load-time m->pdata/m->npdata if the PE headers were wiped. Async-signal-safe. */
 static inline bool module_pdata(const tt_module *m, RUNTIME_FUNCTION **out_tab, DWORD *out_count)
 {
-    if (!m || m->builtin || !m->base || m->size < 0x40) return false;
+    if (!m || !m->base || m->size < 0x40) return false;
     uint16_t mz = 0, magic = 0;
     uint32_t lfanew = 0, sig = 0, nrva = 0, exc_rva = 0, exc_sz = 0;
     if (tt_peek_u16(m->base, &mz) && mz == 0x5A4Du &&
@@ -177,8 +177,8 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     DWORD64 mod_base = 0;
     bool mod_known = false;
     auto probe = [&](tt_module *m) -> RUNTIME_FUNCTION * {
-        if (!m || m->builtin) return NULL;
-        mod_known = true;
+        if (!m) return NULL;
+        mod_known = !m->builtin;
         mod_base = (DWORD64)m->base;
         RUNTIME_FUNCTION *tab = NULL;
         DWORD ntab = 0;
@@ -199,10 +199,8 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     };
     RUNTIME_FUNCTION *fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
                                     : tt::with_module_by_addr_signal((void *)pc, probe);
-    if (mod_known) {
-        *known_code = true;
-        *base = mod_base;
-    }
+    if (mod_known) *known_code = true;
+    if (mod_base) *base = mod_base;
     if (!fe && !in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
         __atomic_fetch_add(&dyn_readers, 1, __ATOMIC_SEQ_CST);
         dyn_snap *s = __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE);
@@ -240,6 +238,8 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     return fe;
 }
 
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a builtin's lazy sections, built on first access */
+
 static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *base, ULONG *len)
 {
     if (base) *base = 0;
@@ -248,7 +248,7 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
     DWORD64 mod_base = 0;
     ULONG mod_len = 0;
     bool hit = tt::with_module_by_addr((void *)pc, [&](tt_module *m) {
-        if (!m || m->builtin) return false;
+        if (!m) return false;
         mod_base = (DWORD64)m->base;
         RUNTIME_FUNCTION *tab = NULL;
         DWORD ntab = 0;
@@ -261,6 +261,7 @@ static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *b
     });
     if (mod_base && base) *base = mod_base;
     if (hit) {
+        tt_lazy_export_dir(mod_tab, mod_len);
         if (len) *len = mod_len;
         return mod_tab;
     }

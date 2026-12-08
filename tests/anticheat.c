@@ -384,11 +384,15 @@ static void cmd_eos_maps(int backed)
         HMODULE m = GetModuleHandleA(dlls[d]);
         CHECK(m != NULL);
         if (!m) continue;
-        uintptr_t check[3] = { (uintptr_t)m, (uintptr_t)m + 0x1000, d == 2 ? (uintptr_t)GetProcAddress(m, "GetProcAddress") : 0 };
-        const char *wantp[3] = { "r--", "r--", "r-x" };
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)m;
+        const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const BYTE *)m + dos->e_lfanew);
+        DWORD exp_rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+        uintptr_t check[4] = { (uintptr_t)m, (uintptr_t)m + 0x1000, (uintptr_t)m + exp_rva,
+                               d == 2 ? (uintptr_t)GetProcAddress(m, "GetProcAddress") : 0 };
+        const char *wantp[4] = { "r--", "r-x", "r--", "r-x" };
         size_t slen = strlen(dlls[d]);
         int want = backed == 2 ? d != 2 : backed;
-        for (int k = 0; k < (d == 2 ? 3 : 2); k++) {
+        for (int k = 0; k < (d == 2 ? 4 : 3); k++) {
             int ok = 0;
             for (char *l = maps; l && *l; ) {
                 char *nl = strchr(l, '\n');

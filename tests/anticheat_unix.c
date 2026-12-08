@@ -107,11 +107,14 @@ void *dlopen(const char *path, int flags)
                     while (mlen + 1 < 512 * 1024 && (r = read(mfd, mbuf + mlen, 512 * 1024 - 1 - mlen)) > 0) mlen += (size_t)r;
                     close(mfd);
                     mbuf[mlen] = 0;
+                    uint32_t pe_off = *(const uint32_t *)(k32 + 0x3c);
+                    uint32_t exp_rva = *(const uint32_t *)(k32 + pe_off + 0x88);
                     int hdr_ok = maps_has_vma(mbuf, (uintptr_t)k32, "r--", "/kernel32.dll");
-                    int dir_ok = maps_has_vma(mbuf, (uintptr_t)k32 + 0x1000, "r--", "/kernel32.dll");
+                    int txt_ok = maps_has_vma(mbuf, (uintptr_t)k32 + 0x1000, "r-x", "/kernel32.dll");
+                    int dir_ok = exp_rva && maps_has_vma(mbuf, (uintptr_t)k32 + exp_rva, "r--", "/kernel32.dll");
                     uint8_t *gpa = dir_ok ? find_export_gpa(k32) : NULL;
                     int gpa_ok = gpa && maps_has_vma(mbuf, (uintptr_t)gpa, "r-x", "/kernel32.dll");
-                    maps_ok = hdr_ok && dir_ok && gpa_ok;
+                    maps_ok = hdr_ok && txt_ok && dir_ok && gpa_ok;
                     if (gpa) {
                         pro_ok = 1;
                         for (int i = 0; i < 14; i++)

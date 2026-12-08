@@ -1491,11 +1491,15 @@ static void *export_target(void *p)
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
     if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) &&
         ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;
+    /* In-image .data export (e.g. LdrSystemDllInitBlock, _fltused) */
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_READONLY) return p;
     return NULL;
 #else
     /* On i386 every base-DLL code export resolves to in-image code (14-byte Win32 hotpatch/hook-safe
-     * prologue + FF 25 abs32 thunk, or CC C3 Dbg*BreakPoint), and Wow64Transition lives in .data. */
-    if (!memcmp(p, "\xCC\xC3", 2)) return p;
+     * prologue + FF 25 abs32 thunk, CC C3 Dbg*BreakPoint, or C3 KiFastSystemCallRet), and
+     * Wow64Transition / LdrSystemDllInitBlock / _fltused live in .data. */
+    if (!memcmp(p, "\xCC\xC3", 2) || ((BYTE *)p)[0] == 0xC3) return p;
     if (!memcmp(p, "\x8B\xFF\x8B\xC0\x8B\xC9", 6) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
     /* In-image .data export (e.g. Wow64Transition) */
     MEMORY_BASIC_INFORMATION mbi;
@@ -1629,7 +1633,7 @@ static void test_gpa_in_image(void)
         0x48, 0x8B, 0x54, 0x24, 0x10,   /* mov rdx, [rsp+0x10] */
     };
     CHECK(!memcmp(gpa, gpa_head, sizeof gpa_head) && gpa[24] == 0xFF && gpa[25] == 0x25 && gpa[30] == 0xCC &&
-          !RtlLookupFunctionEntry((DWORD64)gpa, &ib, NULL));
+          RtlLookupFunctionEntry((DWORD64)gpa, &ib, NULL) != NULL && ib == (DWORD64)k);
     /* a verbatim-copy 14-byte detour (like EOS EAC's push/mov/ret hook): copy the first 14 bytes unchanged into a
      * trampoline followed by a 14-byte jump back to gpa + 14, and patch gpa[0..13] with push lo32; mov [rsp+4], hi32; ret */
     BYTE *tr = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE), saved[14];
@@ -1746,8 +1750,10 @@ static void test_builtin_export_dir(void)
         CHECK(VirtualQuery(kb + va, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == kb && mi.Protect == PAGE_READONLY);
         CHECK(VirtualQuery(kb, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == kb && mi.BaseAddress == kb);
         IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(kh);
-        CHECK(kh->FileHeader.NumberOfSections >= 1 && !memcmp(sec[0].Name, ".rdata", 7) && va >= sec[0].VirtualAddress && va < sec[0].VirtualAddress + sec[0].Misc.VirtualSize
-              && !(sec[0].Characteristics & IMAGE_SCN_MEM_EXECUTE));
+        CHECK(kh->FileHeader.NumberOfSections >= 2 && !memcmp(sec[0].Name, ".text", 6) && sec[0].VirtualAddress == 0x1000 &&
+              (sec[0].Characteristics & IMAGE_SCN_MEM_EXECUTE) &&
+              !memcmp(sec[1].Name, ".rdata", 7) && va >= sec[1].VirtualAddress && va < sec[1].VirtualAddress + sec[1].Misc.VirtualSize
+              && !(sec[1].Characteristics & IMAGE_SCN_MEM_EXECUTE));
         HMODULE u = GetModuleHandleA("user32.dll") ? GetModuleHandleA("user32.dll") : LoadLibraryA("user32.dll");
         CHECK(u && VirtualQuery(u, &mi, sizeof mi) == sizeof mi && mi.Type == MEM_IMAGE && mi.AllocationBase == (void *)u);
     }
@@ -1830,14 +1836,9 @@ static void test_builtin_export_dir(void)
         }
         /* a name that only starts like one is no Wine name (a CRT function through ntdll: unaffected) */
         CHECK(GetProcAddress(GetModuleHandleA("ntdll.dll"), "wcslen") != NULL);
-        /* a data export (the CRT's variables in ntdll): the 32-bit directory has it; a 64-bit thunk cannot stand
-         * for data, so it is left out there */
+        /* _fltused: real in-image .data export on both x64 and i386 (value == 1), matching GetProcAddress */
         void *data = export_by_walk(GetModuleHandleA("ntdll.dll"), "_fltused", &d);
-#ifdef _WIN64
-        CHECK(!data);
-#else
-        CHECK(!data || data == (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "_fltused"));
-#endif
+        CHECK(data && data == (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "_fltused") && *(const int *)data == 1);
     }
     HMODULE k = GetModuleHandleA("kernel32.dll");
     DWORD in_dir = 0;
@@ -2032,7 +2033,8 @@ static void test_builtin_export_dir(void)
                     const char *nm = (const char *)(mb + en[k]);
                     int in_text = r >= t_lo && r < t_hi;
                     int in_fwd = r >= edd->VirtualAddress && r < edd->VirtualAddress + edd->Size;
-                    int in_data = !strcmp(nm, "Wow64Transition") && r >= d_lo && r + sizeof(void *) <= d_hi;
+                    int in_data = (!strcmp(nm, "Wow64Transition") || !strcmp(nm, "LdrSystemDllInitBlock") || !strcmp(nm, "_fltused"))
+                                  && r >= d_lo && r + sizeof(int) <= d_hi;
                     if (!r || r >= bh->OptionalHeader.SizeOfImage || (!in_text && !in_fwd && !in_data)) bad_rva++;
                 }
                 CHECK(bad_rva == 0);
@@ -2111,7 +2113,7 @@ static void test_builtin_export_dir(void)
             }
 #endif
             IMAGE_DATA_DIRECTORY *edd = &nh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-            CHECK(edd->VirtualAddress == 0x1000 && edd->Size > 0 && edd->VirtualAddress + edd->Size <= nh->OptionalHeader.SizeOfImage);
+            CHECK(edd->VirtualAddress > 0x1000 && edd->Size > 0 && edd->VirtualAddress + edd->Size <= nh->OptionalHeader.SizeOfImage);
             IMAGE_EXPORT_DIRECTORY *eed = (IMAGE_EXPORT_DIRECTORY *)(mb + edd->VirtualAddress);
             CHECK(eed->Base == 1 && eed->NumberOfNames >= nonbase[i].min_names && eed->NumberOfFunctions >= eed->NumberOfNames);
             CHECK(!_stricmp((const char *)(mb + eed->Name), nonbase[i].dll));
@@ -2150,7 +2152,7 @@ static void test_builtin_export_dir(void)
             BYTE *wb = (BYTE *)wnc;
             IMAGE_NT_HEADERS *wh = (IMAGE_NT_HEADERS *)(wb + ((IMAGE_DOS_HEADER *)wb)->e_lfanew);
             IMAGE_DATA_DIRECTORY *wdd = &wh->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-            CHECK(wdd->VirtualAddress == 0x1000 && wdd->Size > 0);
+            CHECK(wdd->VirtualAddress > 0x1000 && wdd->Size > 0);
             IMAGE_EXPORT_DIRECTORY *wed = (IMAGE_EXPORT_DIRECTORY *)(wb + wdd->VirtualAddress);
             CHECK(wed->NumberOfNames > 0 && !_stricmp((const char *)(wb + wed->Name), "windows.networking.connectivity.dll"));
             export_dir_matches_getprocaddress_min(wnc, 1);

@@ -286,18 +286,131 @@ typedef struct LIST_ENTRY { struct LIST_ENTRY *Flink, *Blink; } LIST_ENTRY;
 #define LDRP_PROCESS_ATTACH_CALLED  0x00080000u
 #define LDRP_IMAGE_NOT_AT_BASE      0x00200000u
 
+typedef struct _RTL_BALANCED_NODE {
+    struct _RTL_BALANCED_NODE *Left;
+    struct _RTL_BALANCED_NODE *Right;
+    ULONG_PTR ParentValue;
+} RTL_BALANCED_NODE;
+static_assert(sizeof(RTL_BALANCED_NODE) == (TT_64 ? 0x18 : 0x0C), "RTL_BALANCED_NODE.size");
+
+enum {
+    LdrModulesPlaceHolder = 0,
+    LdrModulesMapping = 1,
+    LdrModulesMapped = 2,
+    LdrModulesWaitingForDependencies = 3,
+    LdrModulesSnapping = 4,
+    LdrModulesSnapped = 5,
+    LdrModulesCondensed = 6,
+    LdrModulesReadyToInit = 7,
+    LdrModulesInitializing = 8,
+    LdrModulesReadyToRun = 9,
+};
+enum {
+    LoadReasonStaticDependency = 0,
+    LoadReasonStaticForwarderDependency = 1,
+    LoadReasonDynamicForwarderDependency = 2,
+    LoadReasonDelayloadDependency = 3,
+    LoadReasonDynamicLoad = 4,
+    LoadReasonAsImageLoad = 5,
+    LoadReasonAsDataLoad = 6,
+    LoadReasonUnknown = -1,
+};
+
+typedef struct _LDR_DDAG_NODE {
+    LIST_ENTRY Modules;
+    PVOID ServiceTagList;
+    LONG LoadCount;
+    ULONG LoadWhileUnloadingCount;
+    ULONG LowestLink;
+    TT_PAD64(pad0)
+    PVOID DependenciesTail;
+    PVOID IncomingDependenciesTail;
+    LONG State;
+    TT_PAD64(pad1)
+    PVOID CondenseLink;
+    ULONG PreorderNumber;
+    TT_PAD64(pad2)
+} LDR_DDAG_NODE;
+static_assert(offsetof(LDR_DDAG_NODE, LoadCount) == (TT_64 ? 0x18 : 0x0C), "LDR_DDAG_NODE.LoadCount");
+static_assert(offsetof(LDR_DDAG_NODE, State) == (TT_64 ? 0x38 : 0x20), "LDR_DDAG_NODE.State");
+static_assert(sizeof(LDR_DDAG_NODE) == (TT_64 ? 0x50 : 0x2C), "LDR_DDAG_NODE.size");
+
 typedef struct {
     LIST_ENTRY InLoadOrderLinks, InMemoryOrderLinks, InInitializationOrderLinks;
     PVOID DllBase, EntryPoint; ULONG SizeOfImage; TT_PAD64(pad0)
     UNICODE_STRING FullDllName, BaseDllName;
     ULONG Flags; USHORT LoadCount, TlsIndex;
     LIST_ENTRY HashLinks;
-    ULONG TimeDateStamp;
+    ULONG TimeDateStamp; TT_PAD64(pad1)
+    PVOID EntryPointActivationContext;
+    PVOID Lock;
+    LDR_DDAG_NODE *DdagNode;
+    LIST_ENTRY NodeModuleLink;
+    PVOID LoadContext;
+    PVOID ParentDllBase;
+    PVOID SwitchBackContext;
+    RTL_BALANCED_NODE BaseAddressIndexNode;
+    RTL_BALANCED_NODE MappingInfoIndexNode;
+    ULONG_PTR OriginalBase;
+    alignas(8) LONGLONG LoadTime;
+    ULONG BaseNameHashValue;
+    ULONG LoadReason;
+    ULONG ImplicitPathOptions;
+    ULONG ReferenceCount;
+    ULONG DependentLoadFlags;
+    BYTE SigningLevel;
+    BYTE pad2[3];
 } LDR_DATA_TABLE_ENTRY;
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, DllBase) == (TT_64 ? 0x30 : 0x18), "LDR_DATA_TABLE_ENTRY.DllBase");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, FullDllName) == (TT_64 ? 0x48 : 0x24), "LDR_DATA_TABLE_ENTRY.FullDllName");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, BaseDllName) == (TT_64 ? 0x58 : 0x2C), "LDR_DATA_TABLE_ENTRY.BaseDllName");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, Flags) == (TT_64 ? 0x68 : 0x34), "LDR_DATA_TABLE_ENTRY.Flags");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, HashLinks) == (TT_64 ? 0x70 : 0x3C), "LDR_DATA_TABLE_ENTRY.HashLinks");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, TimeDateStamp) == (TT_64 ? 0x80 : 0x44), "LDR_DATA_TABLE_ENTRY.TimeDateStamp");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, EntryPointActivationContext) == (TT_64 ? 0x88 : 0x48), "LDR_DATA_TABLE_ENTRY.EntryPointActivationContext");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, DdagNode) == (TT_64 ? 0x98 : 0x50), "LDR_DATA_TABLE_ENTRY.DdagNode");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, NodeModuleLink) == (TT_64 ? 0xA0 : 0x54), "LDR_DATA_TABLE_ENTRY.NodeModuleLink");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, BaseAddressIndexNode) == (TT_64 ? 0xC8 : 0x68), "LDR_DATA_TABLE_ENTRY.BaseAddressIndexNode");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, OriginalBase) == (TT_64 ? 0xF8 : 0x80), "LDR_DATA_TABLE_ENTRY.OriginalBase");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, LoadTime) == (TT_64 ? 0x100 : 0x88), "LDR_DATA_TABLE_ENTRY.LoadTime");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, BaseNameHashValue) == (TT_64 ? 0x108 : 0x90), "LDR_DATA_TABLE_ENTRY.BaseNameHashValue");
+static_assert(offsetof(LDR_DATA_TABLE_ENTRY, LoadReason) == (TT_64 ? 0x10C : 0x94), "LDR_DATA_TABLE_ENTRY.LoadReason");
+static_assert(sizeof(LDR_DATA_TABLE_ENTRY) == (TT_64 ? 0x120 : 0xA8), "LDR_DATA_TABLE_ENTRY.size");
+
 typedef struct {
-    ULONG Length; BOOLEAN Initialized; PVOID SsHandle;
+    ULONG Length; BOOLEAN Initialized; BYTE pad0[3]; PVOID SsHandle;
     LIST_ENTRY InLoadOrderModuleList, InMemoryOrderModuleList, InInitializationOrderModuleList;
+    PVOID EntryInProgress;
+    BOOLEAN ShutdownInProgress; BYTE pad1[3]; TT_PAD64(pad2)
+    HANDLE ShutdownThreadId;
 } PEB_LDR_DATA;
+static_assert(offsetof(PEB_LDR_DATA, InLoadOrderModuleList) == (TT_64 ? 0x10 : 0x0C), "PEB_LDR_DATA.InLoadOrderModuleList");
+static_assert(offsetof(PEB_LDR_DATA, EntryInProgress) == (TT_64 ? 0x40 : 0x24), "PEB_LDR_DATA.EntryInProgress");
+static_assert(offsetof(PEB_LDR_DATA, ShutdownInProgress) == (TT_64 ? 0x48 : 0x28), "PEB_LDR_DATA.ShutdownInProgress");
+static_assert(offsetof(PEB_LDR_DATA, ShutdownThreadId) == (TT_64 ? 0x50 : 0x2C), "PEB_LDR_DATA.ShutdownThreadId");
+static_assert(sizeof(PEB_LDR_DATA) == (TT_64 ? 0x58 : 0x30), "PEB_LDR_DATA.size");
+
+/* Windows 10 2004-22H2 ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes on both x64 and WoW64 x86) */
+typedef struct {
+    ULONG Size;
+    ULONG _pad0;
+    alignas(8) uint64_t SystemDllWowRelocation;
+    alignas(8) uint64_t SystemDllNativeRelocation;
+    alignas(8) uint64_t Wow64SharedInformation[16];
+    ULONG RngData;
+    ULONG Flags;
+    alignas(8) uint64_t MitigationOptionsMap[3];
+    alignas(8) uint64_t MitigationAuditOptionsMap[3];
+    alignas(8) uint64_t HotPatchState;
+    alignas(8) uint64_t CfgBitMap;
+    alignas(8) uint64_t CfgBitMapSize;
+    alignas(8) uint64_t Wow64CfgBitMap;
+} PS_SYSTEM_DLL_INIT_BLOCK;
+static_assert(offsetof(PS_SYSTEM_DLL_INIT_BLOCK, Wow64SharedInformation) == 0x18, "PS_SYSTEM_DLL_INIT_BLOCK.Wow64SharedInformation");
+static_assert(offsetof(PS_SYSTEM_DLL_INIT_BLOCK, RngData) == 0x98, "PS_SYSTEM_DLL_INIT_BLOCK.RngData");
+static_assert(offsetof(PS_SYSTEM_DLL_INIT_BLOCK, MitigationOptionsMap) == 0xA0, "PS_SYSTEM_DLL_INIT_BLOCK.MitigationOptionsMap");
+static_assert(offsetof(PS_SYSTEM_DLL_INIT_BLOCK, CfgBitMap) == 0xD8, "PS_SYSTEM_DLL_INIT_BLOCK.CfgBitMap");
+static_assert(sizeof(PS_SYSTEM_DLL_INIT_BLOCK) == 0xF0, "PS_SYSTEM_DLL_INIT_BLOCK.size");
 
 typedef struct {
     USHORT Flags;
@@ -805,6 +918,7 @@ typedef struct tt_module {
     bool imports_bound;       /* resolve_imports checked its import directory and loaded what it names */
     signed char wine_names;   /* GetProcAddress of wine_* / __wine_* names from this module's code: 1 resolves, -1 not, 0 not known yet (loader_api.cpp) */
     int refcount;
+    uintptr_t original_base;
     LDR_DATA_TABLE_ENTRY *ldr;
     struct tt_module **fwd_deps;  /* targets of its forwarded exports: one reference each, released at unload */
     int nfwd_deps;
@@ -841,10 +955,17 @@ static inline void tt_module_sync_loadcount(tt_module *m)
 {
     if (!m || !m->ldr) return;
     extern tt_module *tt_main_module;
-    USHORT lc = (m->builtin || m == tt_main_module || m->pinned)
+    bool pinned = (m->builtin || m == tt_main_module || m->pinned);
+    USHORT lc = pinned
                 ? (USHORT)0xFFFFu
                 : (USHORT)(m->refcount <= 0 ? 0 : (m->refcount >= 0xFFFF ? 0xFFFF : m->refcount));
     __atomic_store_n(&m->ldr->LoadCount, lc, __ATOMIC_RELEASE);
+    ULONG rc = pinned ? 1u : (ULONG)(m->refcount <= 0 ? 0 : m->refcount);
+    __atomic_store_n(&m->ldr->ReferenceCount, rc, __ATOMIC_RELEASE);
+    if (m->ldr->DdagNode) {
+        LONG dlc = pinned ? -1 : (LONG)(m->refcount <= 0 ? 0 : m->refcount);
+        __atomic_store_n(&m->ldr->DdagNode->LoadCount, dlc, __ATOMIC_RELEASE);
+    }
 }
 
 extern tt_module *tt_modules;
@@ -940,6 +1061,7 @@ static inline DWORD tt_call_entry(DWORD (WINAPI *fn)(void *), void *arg, unsigne
 enum { TT_STUBS_NTDLL = 0, TT_STUBS_WIN32U = 1 };
 int tt_syscall_stub_index(int set, const char *name);   /* -1: not a stub of the set */
 size_t tt_syscall_stub_span(int set);
+uint32_t tt_syscall_stub_count(int set);
 void tt_syscall_write_stubs(int set, uint8_t *at);
 void tt_syscall_stack_init(void *lo, void *top);
 bool tt_syscall_on_stack(uintptr_t sp);

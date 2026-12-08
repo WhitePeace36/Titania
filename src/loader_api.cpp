@@ -328,6 +328,7 @@ static void unload_module(tt_module *m)
      * MEM_PRIVATE allocations. */
     extern bool tt_unmap_view_local(const void *p, bool exact_base);
     tt_unmap_view_local(c.base, true);
+    if (c.ldr) free(c.ldr->DdagNode);
     free(c.ldr);
     free(c.unix_path);
     free(c.win_path);

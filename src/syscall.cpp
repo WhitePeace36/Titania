@@ -401,6 +401,7 @@ static const size_t W32_TABLE_SPAN = (8 * NW32 + 0xFFF) & ~(size_t)0xFFF;
 static_assert((W32_TABLE_OFF & 0xFFF) == 0 && W32_TABLE_OFF + W32_TABLE_SPAN == TABLE_SPAN, "win32u table pages are page-aligned");
 static_assert(TABLE_PAGE + TABLE_SPAN <= 0x7FFF0000, "the table stays inside the 64 KiB at 0x7FFE0000");
 size_t tt_syscall_stub_span(int set) { return ((set == TT_STUBS_WIN32U ? NW32 : NSYS) * 32 + 0xFFF) & ~(size_t)0xFFF; }
+uint32_t tt_syscall_stub_count(int set) { return set == TT_STUBS_WIN32U ? NW32 : NSYS; }
 /* the stubs of every number of the set into at (tt_syscall_stub_span() bytes): ntdll's in number order, win32u's in
  * name order (= number order). win32u's have the same bytes as ntdll's on Windows. A number whose export is not a
  * system call stub on Windows (NtQuerySystemTime) keeps its place with "mov eax, n; jmp [table]". */
@@ -1607,9 +1608,32 @@ __asm__(".pushsection .text\n"
         ".size tt_wow64_transition, .-tt_wow64_transition\n"
         ".popsection\n");
 void *tt_syscall_wow64_transition(void) { return tt_wow64_transition; }
-/* ntdll!Wow64Transition: the pointer Windows 10's WOW64 stubs call through (code that makes its own stubs reads it) */
+/* ntdll!Wow64Transition & i386 KiFastSystemCall / KiFastSystemCallRet / KiIntSystemCall:
+ * 32-bit Windows programs and anti-cheats inspect or invoke KiFastSystemCall (eax = syscall #,
+ * [esp] = stub return, [esp+4] = caller return, [esp+8..] = args), KiFastSystemCallRet (ret),
+ * and KiIntSystemCall (same stack layout). Dispatch directly through tt_wow64_transition with
+ * distinct code entry addresses so GetProcAddress returns distinct non-NULL pointers. */
+extern "C" char tt_KiFastSystemCall[], tt_KiFastSystemCallRet[], tt_KiIntSystemCall[];
+__asm__(".pushsection .text\n"
+        ".globl tt_KiFastSystemCall\n.hidden tt_KiFastSystemCall\n.type tt_KiFastSystemCall,@function\n"
+        "tt_KiFastSystemCall:\n"
+        "    jmp tt_wow64_transition\n"
+        ".size tt_KiFastSystemCall, .-tt_KiFastSystemCall\n"
+        ".globl tt_KiFastSystemCallRet\n.hidden tt_KiFastSystemCallRet\n.type tt_KiFastSystemCallRet,@function\n"
+        "tt_KiFastSystemCallRet:\n"
+        "    ret\n"
+        ".size tt_KiFastSystemCallRet, .-tt_KiFastSystemCallRet\n"
+        ".globl tt_KiIntSystemCall\n.hidden tt_KiIntSystemCall\n.type tt_KiIntSystemCall,@function\n"
+        "tt_KiIntSystemCall:\n"
+        "    jmp tt_wow64_transition\n"
+        ".size tt_KiIntSystemCall, .-tt_KiIntSystemCall\n"
+        ".popsection\n");
 static void *wow64_transition_ptr = tt_wow64_transition;
-TT_EXPORTS("ntdll", syscall_wow64, { "Wow64Transition", (void *)&wow64_transition_ptr })
+TT_EXPORTS("ntdll", syscall_wow64,
+    { "Wow64Transition", (void *)&wow64_transition_ptr },
+    { "KiFastSystemCall", (void *)tt_KiFastSystemCall },
+    { "KiFastSystemCallRet", (void *)tt_KiFastSystemCallRet },
+    { "KiIntSystemCall", (void *)tt_KiIntSystemCall })
 void tt_syscall_thread_init(void) {}
 void tt_syscall_stack_init(void *, void *) {}
 bool tt_syscall_on_stack(uintptr_t) { return false; }
