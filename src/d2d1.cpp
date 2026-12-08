@@ -18,7 +18,7 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: effects (ID2D1Effect), image brushes, meshes, printing, SVG, ink, gradient meshes, ID2D1Factory2+ / ID2D1DeviceContext1+.
+ * Not yet: effects (ID2D1Effect), meshes, printing, SVG, ink, gradient meshes, ID2D1Factory2+ / ID2D1DeviceContext1+.
  */
 #include "d2d1_internal.h"
 namespace d2d {
@@ -409,6 +409,7 @@ BrushCore *brush_core(ID2D1Brush *b)
     return c;
 }
 /* a brush of its own with the same properties (the application may change or release the original) */
+bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img); }
 ID2D1Brush *brush_clone(const BrushCore &c)
 {
     D2D1_BRUSH_PROPERTIES p = { c.opacity, c.xf };
@@ -416,6 +417,7 @@ ID2D1Brush *brush_clone(const BrushCore &c)
     case BR_SOLID: return new SolidBrush(c.factory, c.color, &p);
     case BR_LINEAR: return new LinearBrush(c.factory, { c.p0, c.p1 }, &p, c.stops);
     case BR_RADIAL: return new RadialBrush(c.factory, { c.p0, c.p1, c.rx, c.ry }, &p, c.stops);
+    case BR_IMAGE: return new ImageBrush(c.factory, c.img, { c.src, c.exx, c.exy, c.interp }, &p);
     default: return new BitmapBrush(c.factory, c.bmp, c.exx, c.exy, c.interp, &p);
     }
 }

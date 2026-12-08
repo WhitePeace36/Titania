@@ -36,6 +36,7 @@ HRESULT WINAPI CommandList::Close()
 }
 
 /* ---- recording ---- */
+#define TRY(e) do { HRESULT hr_ = (e); if (FAILED(hr_)) return hr_; } while (0)
 void CommandList::sync(const ListState &s)
 {
     bool all = !synced;   /* everything once: a sink has no state before that */
@@ -56,6 +57,7 @@ HRESULT CommandList::brush(ID2D1Brush *b, void **out)
     if (!c) return E_INVALIDARG;
     if (c->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     if (c->bmp && c->bmp->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    if (c->img) TRY(check_image(c->img));
     ID2D1Brush *n = brush_clone(*c);
     refs.push_back(n);
     *out = n;
@@ -85,7 +87,6 @@ HRESULT CommandList::check_image(ID2D1Image *img)
     if (depth <= l->depth) depth = l->depth + 1;
     return S_OK;
 }
-#define TRY(e) do { HRESULT hr_ = (e); if (FAILED(hr_)) return hr_; } while (0)
 static void rects(ListOp &o, const D2D1_RECT_F *a, const D2D1_RECT_F *b)
 {
     if (a) { o.r[0] = *a; o.has0 = true; }

@@ -43,6 +43,7 @@ TT_GUID(IID_ID2D1CommandSink, 0x54d7898a, 0xa061, 0x40a7, 0xbe, 0xc7, 0xe4, 0x65
 TT_GUID(IID_ID2D1CommandSink1, 0x9eb767fd, 0x4269, 0x4467, 0xb8, 0xc2, 0xeb, 0x30, 0xcb, 0x30, 0x57, 0x43);
 TT_GUID(IID_ID2D1CommandSink4, 0xc78a6519, 0x40d6, 0x4218, 0xb2, 0xde, 0xbe, 0xee, 0xb7, 0x44, 0xbb, 0x3e);
 TT_GUID(IID_ID2D1CommandList, 0xb4f34a19, 0x2383, 0x4d76, 0x94, 0xf6, 0xec, 0x34, 0x36, 0x57, 0xc3, 0xdc);
+TT_GUID(IID_ID2D1ImageBrush, 0xfe9e984d, 0x3f95, 0x407c, 0xb5, 0xdb, 0xcb, 0x94, 0xd4, 0xe8, 0xf8, 0x7c);
 TT_GUID(IID_TT_D2D1CommandList, 0x7a17a2d9, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Brush, 0x7a17a2d3, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Bitmap, 0x7a17a2d4, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
@@ -221,6 +222,18 @@ struct ID2D1BitmapBrush : ID2D1Brush {
     virtual UINT32 WINAPI GetInterpolationMode() = 0;
     virtual void WINAPI GetBitmap(ID2D1Bitmap **b) = 0;
 };
+struct ID2D1ImageBrush : ID2D1Brush {
+    virtual void WINAPI SetImage(ID2D1Image *img) = 0;
+    virtual void WINAPI SetExtendModeX(UINT32 m) = 0;
+    virtual void WINAPI SetExtendModeY(UINT32 m) = 0;
+    virtual void WINAPI SetInterpolationMode(UINT32 m) = 0;
+    virtual void WINAPI SetSourceRectangle(const D2D1_RECT_F *r) = 0;
+    virtual void WINAPI GetImage(ID2D1Image **img) = 0;
+    virtual UINT32 WINAPI GetExtendModeX() = 0;
+    virtual UINT32 WINAPI GetExtendModeY() = 0;
+    virtual UINT32 WINAPI GetInterpolationMode() = 0;
+    virtual void WINAPI GetSourceRectangle(D2D1_RECT_F *r) = 0;
+};
 struct ID2D1BitmapBrush1 : ID2D1BitmapBrush {
     virtual void WINAPI SetInterpolationMode1(UINT32 m) = 0;
     virtual UINT32 WINAPI GetInterpolationMode1() = 0;
@@ -342,7 +355,7 @@ struct ID2D1DeviceContext : ID2D1RenderTarget {
     virtual HRESULT WINAPI CreateBitmapFromDxgiSurface(tt::IUnknown *surface, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) = 0;
     virtual HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **out) = 0;
     virtual HRESULT WINAPI CreateGradientStopCollection1(const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 pre, UINT32 post, UINT32 precision, UINT32 extend, UINT32 interp, ID2D1GradientStopCollection1 **out) = 0;
-    virtual HRESULT WINAPI CreateImageBrush(ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES *ip, const D2D1_BRUSH_PROPERTIES *p, tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI CreateImageBrush(ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES *ip, const D2D1_BRUSH_PROPERTIES *p, ID2D1ImageBrush **out) = 0;
     virtual HRESULT WINAPI CreateBitmapBrush1(ID2D1Bitmap *b, const D2D1_BITMAP_BRUSH_PROPERTIES1 *bp, const D2D1_BRUSH_PROPERTIES *p, ID2D1BitmapBrush1 **out) = 0;
     virtual HRESULT WINAPI CreateCommandList(ID2D1CommandList **out) = 0;
     virtual BOOL WINAPI IsDxgiFormatSupported(UINT32 fmt) = 0;
@@ -617,8 +630,10 @@ struct Device final : tt::Com<Device, ID2D1Device> {
         faces.clear();
         shelf_x = shelf_y = shelf_h = 0;
     }
+    int tiles = 0;   /* image brush tiles being drawn: for a draw that may already have picked its mask */
     void masks_trim(size_t budget)
     {
+        if (tiles) return;
         while ((mask_bytes > budget || masks.size() >= MASK_CACHE_ENTRIES) && !lru.empty()) mask_erase(masks.find(lru.front()));
     }
     UINT64 max_texture_memory = ~0ull;
@@ -778,7 +793,7 @@ struct GradientStops final : tt::Com<GradientStops, ID2D1GradientStopCollection1
         return r.srv;
     }
 };
-enum { BR_SOLID, BR_LINEAR, BR_RADIAL, BR_BITMAP };
+enum { BR_SOLID, BR_LINEAR, BR_RADIAL, BR_BITMAP, BR_IMAGE };
 struct BrushCore {
     tt::IUnknown *self;
     Factory *factory;
@@ -791,6 +806,8 @@ struct BrushCore {
     GradientStops *stops = nullptr;
     Bitmap *bmp = nullptr;
     UINT32 exx = 0, exy = 0, interp = 1;   /* D2D1_INTERPOLATION_MODE */
+    ID2D1Image *img = nullptr;
+    D2D1_RECT_F src = {};                  /* of the image */
 };
 template <class D, class I> struct BrushT : tt::Com<D, I> {
     BrushCore core;
@@ -800,7 +817,7 @@ template <class D, class I> struct BrushT : tt::Com<D, I> {
         if (p) { core.opacity = p->opacity; core.xf = p->transform; }
         f->AddRef();
     }
-    ~BrushT() { if (core.stops) core.stops->Release(); if (core.bmp) core.bmp->Release(); core.factory->Release(); }
+    ~BrushT() { if (core.stops) core.stops->Release(); if (core.bmp) core.bmp->Release(); if (core.img) core.img->Release(); core.factory->Release(); }
     HRESULT brush_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> extra)
     {
         if (!out) return E_POINTER;
@@ -864,6 +881,29 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
     void WINAPI GetBitmap(ID2D1Bitmap **b) override { *b = core.bmp; if (core.bmp) core.bmp->AddRef(); }
     void WINAPI SetInterpolationMode1(UINT32 m) override { if (m <= 5) core.interp = m; }
     UINT32 WINAPI GetInterpolationMode1() override { return core.interp; }
+};
+/* an image Titania can draw: a bitmap or a command list */
+bool is_image(ID2D1Image *img);
+struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
+    ImageBrush(Factory *f, ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES &ip, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_IMAGE, p)
+    { core.img = img; if (img) img->AddRef(); core.src = ip.sourceRectangle; core.exx = ip.extendModeX; core.exy = ip.extendModeY; core.interp = ip.interpolationMode; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1ImageBrush }); }
+    void WINAPI SetImage(ID2D1Image *img) override
+    {
+        if (img && !is_image(img)) return;
+        if (img) img->AddRef();
+        if (core.img) core.img->Release();
+        core.img = img;
+    }
+    void WINAPI SetExtendModeX(UINT32 m) override { if (m <= 2) core.exx = m; }
+    void WINAPI SetExtendModeY(UINT32 m) override { if (m <= 2) core.exy = m; }
+    void WINAPI SetInterpolationMode(UINT32 m) override { if (m <= 5) core.interp = m; }
+    void WINAPI SetSourceRectangle(const D2D1_RECT_F *r) override { if (r) core.src = *r; }
+    void WINAPI GetImage(ID2D1Image **img) override { *img = core.img; if (core.img) core.img->AddRef(); }
+    UINT32 WINAPI GetExtendModeX() override { return core.exx; }
+    UINT32 WINAPI GetExtendModeY() override { return core.exy; }
+    UINT32 WINAPI GetInterpolationMode() override { return core.interp; }
+    void WINAPI GetSourceRectangle(D2D1_RECT_F *r) override { if (r) *r = core.src; }
 };
 
 struct Layer final : tt::Com<Layer, ID2D1Layer> {

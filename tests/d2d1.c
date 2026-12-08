@@ -2085,6 +2085,223 @@ static void test_command_list(void)
     ID3D11Texture2D_Release(tex);
 }
 
+/* ---- image brushes: no C declarations either; the ID2D1Brush methods are the first eight slots ---- */
+#define IB_IMAGE(b, v) VT(b, 8, void *)(b, v)
+#define IB_EXX(b, v) VT(b, 9, UINT32)(b, v)
+#define IB_EXY(b, v) VT(b, 10, UINT32)(b, v)
+#define IB_INTERP(b, v) VT(b, 11, UINT32)(b, v)
+#define IB_SRC(b, v) VT(b, 12, const D2D1_RECT_F *)(b, v)
+#define IB_GET_IMAGE(b, v) VT(b, 13, ID2D1Image **)(b, v)
+#define IB_GET(b, slot) ((UINT32 (WINAPI *)(void *))(*(void ***)(b))[slot])(b)
+#define IB_GET_SRC(b, v) VT(b, 17, D2D1_RECT_F *)(b, v)
+DEFINE_GUID(IID_ImageBrush, 0xfe9e984d, 0x3f95, 0x407c, 0xb5, 0xdb, 0xcb, 0x94, 0xd4, 0xe8, 0xf8, 0x7c);
+static HRESULT fill_brush(ID2D1DeviceContext *dc, ID2D1Brush *b)
+{
+    D2D1_RECT_F all = { 0, 0, 64, 64 };
+    ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+    clear(AS_RT(dc), 0, 0, 0, 1);
+    ID2D1RenderTarget_FillRectangle(AS_RT(dc), &all, b);
+    return end(AS_RT(dc));
+}
+static void test_image_brush(void)
+{
+    ID3D11Texture2D *tex;
+    ID2D1Bitmap1 *target = NULL;
+    ID2D1DeviceContext *dc = make_dc(&tex, &target);
+    ID2D1RenderTarget *rt = AS_RT(dc);
+    HRESULT hr;
+    enum { RED = 0xffff0000, GRN = 0xff00ff00, BLU = 0xff0000ff, WHT = 0xffffffff, BLK = 0xff000000 };
+    DWORD px[16] = { RED, RED, GRN, GRN, RED, RED, GRN, GRN, BLU, BLU, WHT, WHT, BLU, BLU, WHT, WHT };
+    ID2D1Bitmap *bmp = bitmap(rt, 4, 4, px);
+    ID2D1Brush *b = NULL;
+    ID2D1Image *got = (ID2D1Image *)1;
+
+    /* properties */
+    D2D1_IMAGE_BRUSH_PROPERTIES ip = { { 1, 1, 3, 3 }, D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+    hr = ID2D1DeviceContext_CreateImageBrush(dc, NULL, &ip, NULL, (ID2D1ImageBrush **)&b);
+    ok(hr == S_OK && b, "CreateImageBrush without an image: %#lx", hr);
+    IB_GET_IMAGE(b, &got);
+    ok(!got, "no image: %p", got);
+    ok(IB_GET(b, 14) == D2D1_EXTEND_MODE_WRAP && IB_GET(b, 15) == D2D1_EXTEND_MODE_CLAMP && IB_GET(b, 16) == 0 && ID2D1Brush_GetOpacity(b) == 1, "brush properties");
+    D2D1_RECT_F sr = { 0 };
+    IB_GET_SRC(b, &sr);
+    ok(sr.left == 1 && sr.bottom == 3, "source rectangle");
+    IB_EXX(b, 7); IB_INTERP(b, 9);   /* not modes */
+    ok(IB_GET(b, 14) == D2D1_EXTEND_MODE_WRAP && IB_GET(b, 16) == 0, "bad modes change nothing");
+    hr = fill_brush(dc, b);
+    ok(hr == S_OK, "a brush without an image: %#lx", hr);
+    readback(tex);
+    ok_px(10, 10, BLK, 2);
+    IUnknown *unk = NULL;
+    ok(ID2D1Brush_QueryInterface(b, &IID_ImageBrush, (void **)&unk) == S_OK && unk == (IUnknown *)b, "QueryInterface ID2D1ImageBrush");
+    if (unk) IUnknown_Release(unk);
+    ok(ID2D1Brush_QueryInterface(b, &IID_ID2D1BitmapBrush, (void **)&unk) == E_NOINTERFACE, "an image brush is no bitmap brush");
+    IB_IMAGE(b, bmp);
+    IB_GET_IMAGE(b, &got);
+    ok(got == (ID2D1Image *)bmp, "GetImage");
+    if (got) ID2D1Image_Release(got);
+    IB_IMAGE(b, b);   /* no image: refused */
+    IB_GET_IMAGE(b, &got);
+    ok(got == (ID2D1Image *)bmp, "SetImage of something else");
+    if (got) ID2D1Image_Release(got);
+    ok(ID2D1DeviceContext_CreateImageBrush(dc, NULL, NULL, NULL, (ID2D1ImageBrush **)&unk) == E_INVALIDARG && !unk, "CreateImageBrush without properties");
+    D2D1_IMAGE_BRUSH_PROPERTIES bad = ip;
+    bad.extendModeY = 3;
+    ok(ID2D1DeviceContext_CreateImageBrush(dc, (ID2D1Image *)bmp, &bad, NULL, (ID2D1ImageBrush **)&unk) == E_INVALIDARG, "extend mode 3");
+    ok(ID2D1DeviceContext_CreateImageBrush(dc, (ID2D1Image *)b, &ip, NULL, (ID2D1ImageBrush **)&unk) == E_INVALIDARG, "a brush is no image");
+
+    /* part of a bitmap, 4 times as big: 4x4 pixels of R G / B W */
+    D2D1_MATRIX_3X2_F four = { 4, 0, 0, 4, 0, 0 };
+    ID2D1Brush_SetTransform(b, &four);
+    hr = fill_brush(dc, b);
+    ok(hr == S_OK, "part of a bitmap: %#lx", hr);
+    readback(tex);
+    ok_px(1, 1, RED, 2); ok_px(3, 3, RED, 2); ok_px(4, 1, GRN, 2); ok_px(1, 5, BLU, 2); ok_px(6, 6, WHT, 2);
+    ok_px(9, 1, RED, 2); ok_px(13, 1, GRN, 2); ok_px(57, 60, BLU, 2); ok_px(61, 60, WHT, 2);   /* wrap in x, the last row in y */
+    IB_EXX(b, D2D1_EXTEND_MODE_MIRROR);
+    IB_EXY(b, D2D1_EXTEND_MODE_WRAP);
+    fill_brush(dc, b);
+    readback(tex);
+    ok_px(5, 1, GRN, 2); ok_px(9, 1, GRN, 2); ok_px(13, 1, RED, 2); ok_px(17, 1, RED, 2); ok_px(1, 9, RED, 2); ok_px(1, 13, BLU, 2);
+    /* half outside the bitmap: transparent there, also where it is clamped; the brush moves with its transform */
+    D2D1_RECT_F half_out = { 2, 2, 6, 6 };
+    D2D1_MATRIX_3X2_F moved = { 4, 0, 0, 4, 16, 8 };
+    IB_SRC(b, &half_out);
+    IB_EXX(b, D2D1_EXTEND_MODE_CLAMP);
+    IB_EXY(b, D2D1_EXTEND_MODE_CLAMP);
+    ID2D1Brush_SetTransform(b, &moved);
+    ID2D1Brush_SetOpacity(b, 0.5f);
+    fill_brush(dc, b);
+    readback(tex);
+    ok_px(17, 9, 0xff808080, 2); ok_px(23, 15, 0xff808080, 2); ok_px(25, 9, BLK, 2); ok_px(17, 17, BLK, 2); ok_px(60, 60, BLK, 2);
+    ok_px(2, 2, 0xff808080, 2);    /* the first pixel, clamped */
+    ID2D1Brush_SetOpacity(b, 1);
+    /* the whole bitmap, and rectangles that hold nothing */
+    D2D1_RECT_F whole = { 0, 0, 4, 4 }, none = { 2, 2, 2, 3 }, turned = { 3, 3, 1, 1 }, nan_rc = { 0, 0, NAN, 4 };
+    IB_SRC(b, &whole);
+    ID2D1Brush_SetTransform(b, &four);
+    fill_brush(dc, b);
+    readback(tex);
+    ok_px(1, 1, RED, 2); ok_px(9, 1, GRN, 2); ok_px(60, 60, WHT, 2);
+    const D2D1_RECT_F *empty[3] = { &none, &turned, &nan_rc };
+    for (int i = 0; i < 3; i++) {
+        IB_SRC(b, empty[i]);
+        hr = fill_brush(dc, b);
+        ok(hr == S_OK, "empty source rectangle %d: %#lx", i, hr);
+        readback(tex);
+        ok_px(1, 1, BLK, 2);
+    }
+    /* through a geometry's mask (cached from the second time), as a stroke and as an opacity brush */
+    ID2D1EllipseGeometry *eg = NULL;
+    D2D1_ELLIPSE el = { { 32, 32 }, 20, 20 };
+    ID2D1Factory_CreateEllipseGeometry(factory, &el, &eg);
+    D2D1_RECT_F mid = { 1, 1, 3, 3 }, right = { 40, 0, 64, 64 };
+    IB_SRC(b, &mid);
+    IB_EXX(b, D2D1_EXTEND_MODE_WRAP);
+    for (int i = 0; i < 3; i++) {
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 0, 0, 0, 1);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)eg, b, NULL);
+        ID2D1RenderTarget_DrawRectangle(rt, &right, b, 4, NULL);
+        hr = end(rt);
+        ok(hr == S_OK, "image brush in a geometry: %#lx", hr);
+        readback(tex);
+        ok_px(33, 32, BLU, 2); ok_px(29, 32, WHT, 2); ok_px(2, 2, BLK, 2); ok_px(41, 60, BLU, 2);
+    }
+    ID2D1EllipseGeometry_Release(eg);
+
+    /* a command list as the image: drawn with the pixels of the target */
+    ID2D1SolidColorBrush *green = solid(rt, 0, 1, 0, 1), *red = solid(rt, 1, 0, 0, 1);
+    ID2D1Image *l = list_begin(dc);
+    D2D1_RECT_F left4 = { 0, 0, 4, 8 };
+    ID2D1RenderTarget_FillRectangle(rt, &left4, (ID2D1Brush *)green);
+    hr = end(rt);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    D2D1_IMAGE_BRUSH_PROPERTIES lp = { { 0, 0, 8, 8 }, D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_INTERPOLATION_MODE_LINEAR };
+    ID2D1Brush *lb = NULL;
+    D2D1_BRUSH_PROPERTIES twice = { 1, { { { 2, 0, 0, 2, 0, 0 } } } };
+    hr = ID2D1DeviceContext_CreateImageBrush(dc, l, &lp, &twice, (ID2D1ImageBrush **)&lb);
+    ok(hr == S_OK, "CreateImageBrush of a list: %#lx", hr);
+    hr = fill_brush(dc, lb);
+    ok(hr == D2DERR_WRONG_STATE, "a brush of an open list: %#lx", hr);
+    LIST_CLOSE(l);
+    ok(ID2D1Image_Release(l) == 1, "the brush keeps the list");
+    hr = fill_brush(dc, lb);
+    ok(hr == S_OK, "a brush of a list: %#lx", hr);
+    readback(tex);
+    ok_px(1, 1, GRN, 2); ok_px(7, 1, GRN, 2); ok_px(8, 1, BLK, 2); ok_px(15, 1, BLK, 2); ok_px(16, 1, GRN, 2); ok_px(55, 40, GRN, 2); ok_px(56, 40, BLK, 2);
+    /* an enormous source rectangle: only what can be seen is drawn */
+    D2D1_RECT_F huge = { 0, 0, 1e6f, 1e6f }, tail = { 2, 0, 1e30f, 1e30f };
+    IB_EXX(lb, D2D1_EXTEND_MODE_CLAMP);
+    IB_EXY(lb, D2D1_EXTEND_MODE_CLAMP);
+    IB_SRC(lb, &huge);
+    hr = fill_brush(dc, lb);
+    ok(hr == S_OK, "a brush of 1e6 x 1e6: %#lx", hr);
+    readback(tex);
+    ok_px(7, 1, GRN, 2); ok_px(9, 1, BLK, 2); ok_px(1, 15, GRN, 2); ok_px(1, 17, BLK, 2); ok_px(60, 60, BLK, 2);
+    IB_SRC(lb, &tail);
+    hr = fill_brush(dc, lb);
+    ok(hr == S_OK, "a brush of 1e30 x 1e30: %#lx", hr);
+    readback(tex);
+    ok_px(1, 1, GRN, 2); ok_px(5, 1, BLK, 2);
+    /* repeated and enormous: stretched from what memory allows, no failure */
+    IB_EXX(lb, D2D1_EXTEND_MODE_WRAP);
+    IB_SRC(lb, &huge);
+    hr = fill_brush(dc, lb);
+    ok(hr == S_OK, "a repeated brush of 1e6: %#lx", hr);
+
+    /* recorded in a list, as the opacity brush of a layer, and while the mask cache is in use */
+    D2D1_RECT_F eight = { 0, 0, 8, 8 }, all = { 0, 0, 64, 64 };
+    IB_SRC(lb, &eight);
+    IB_EXY(lb, D2D1_EXTEND_MODE_WRAP);
+    ID2D1Image *l2 = list_begin(dc);
+    ID2D1RenderTarget_FillRectangle(rt, &all, lb);
+    list_end(dc, l2, target);
+    IB_SRC(lb, &none);   /* the list has a copy */
+    hr = draw_image(dc, l2, NULL, NULL, 0, NULL, 0, 1);
+    ok(hr == S_OK, "an image brush in a list: %#lx", hr);
+    readback(tex);
+    ok_px(7, 1, GRN, 2); ok_px(8, 1, BLK, 2); ok_px(16, 33, GRN, 2);
+    ID2D1Image_Release(l2);
+    IB_SRC(lb, &eight);
+    D2D1_LAYER_PARAMETERS layer = { { 0, 0, 64, 64 }, NULL, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 1, lb, D2D1_LAYER_OPTIONS_NONE };
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_PushLayer(rt, &layer, NULL);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)red);
+    ID2D1RenderTarget_PopLayer(rt);
+    hr = end(rt);
+    ok(hr == S_OK, "an image brush as a layer's opacity: %#lx", hr);
+    readback(tex);
+    ok_px(7, 1, RED, 2); ok_px(8, 1, BLK, 2); ok_px(17, 33, RED, 2);
+
+    /* pixel units of the list at another DPI */
+    l = list_begin(dc);
+    D2D1_RECT_F p8 = { 8, 8, 16, 16 }, d32 = { 0, 0, 32, 32 };
+    ID2D1DeviceContext_SetUnitMode(dc, D2D1_UNIT_MODE_PIXELS);
+    ID2D1RenderTarget_FillRectangle(rt, &p8, (ID2D1Brush *)green);
+    ID2D1DeviceContext_SetUnitMode(dc, D2D1_UNIT_MODE_DIPS);
+    ID2D1RenderTarget_FillRectangle(rt, &p8, (ID2D1Brush *)red);
+    list_end(dc, l, target);
+    IB_IMAGE(lb, l);
+    ID2D1Image_Release(l);
+    IB_SRC(lb, &d32);
+    ID2D1Brush_SetTransform(lb, &identity);
+    ID2D1RenderTarget_SetDpi(rt, 192, 192);
+    hr = fill_brush(dc, lb);
+    ok(hr == S_OK, "unit modes in a brush: %#lx", hr);
+    readback(tex);
+    ok_px(7, 10, BLK, 2); ok_px(8, 10, GRN, 2); ok_px(15, 15, GRN, 2); ok_px(16, 16, RED, 2); ok_px(31, 31, RED, 2); ok_px(32, 32, BLK, 2);
+    ID2D1RenderTarget_SetDpi(rt, 96, 96);
+
+    ok(ID2D1Brush_Release(lb) == 0, "brush freed");
+    ok(ID2D1Brush_Release(b) == 0, "brush freed");
+    ok(ID2D1Bitmap_Release(bmp) == 0, "the bitmap is free again");
+    REL(green); REL(red); REL(target);
+    ok(ID2D1RenderTarget_Release(rt) == 0, "context freed");
+    ID3D11Texture2D_Release(tex);
+}
+
 /* a DC render target composes over the DC's pixels */
 static void test_dc_target(void)
 {
@@ -2304,6 +2521,7 @@ int main(int argc, char **argv)
             test_dxgi_target();
             test_device_context();
             test_command_list();
+            test_image_brush();
             test_linear_targets();
             test_dc_target();
             test_wic_target();

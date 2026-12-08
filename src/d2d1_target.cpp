@@ -35,6 +35,7 @@ static tt::IUnknown *dwrite_factory()
 }
 
 struct TextRenderer;
+static void scratch_release(struct ContextObj *c);
 struct RT {
     tt::IUnknown *self = nullptr;   /* the object that owns this core */
     Factory *factory = nullptr;
@@ -53,6 +54,8 @@ struct RT {
     HRESULT error = S_OK;
     std::vector<ClipEntry> clips;
     std::vector<Bitmap *> pool;   /* layer textures */
+    struct ContextObj *scratch = nullptr;   /* draws the tiles of image brushes: */
+    std::vector<Bitmap *> tiles;            /* the last ones; a draw uses at most one */
     bool opacity = false;   /* the current draw has an opacity brush: */
     Params op;
     void *op_srv, *op_samp;
@@ -223,25 +226,37 @@ struct RT {
             *samp = dev->sampler(true, 0, 0);
             return *srv != nullptr;
         }
-        case BR_BITMAP: {
-            Bitmap *bm = c->bmp;
-            if (!bm || !bm->w || !bm->h) return false;
-            if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
-            if (!bm->srv) { set_error(D2DERR_INVALID_CALL); return false; }
-            if (!invert(m, &inv)) return false;
-            float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
-            p.m0[0] = inv._11 / W; p.m0[1] = inv._21 / W; p.m0[2] = inv._31 / W;
-            p.m1[0] = inv._12 / H; p.m1[1] = inv._22 / H; p.m1[2] = inv._32 / H;
-            p.mode[0] = 3;
-            p.misc[1] = bm->pf.alphaMode == D2D1_ALPHA_MODE_IGNORE ? 1.f : 0.f;
-            p.misc[3] = fmt_linear(bm->pf.format) ? 1.f : 0.f;
-            *srv = bm->srv;
-            *samp = dev->sampler(c->interp != 0, c->exx, c->exy);
-            return true;
+        case BR_BITMAP: return bitmap_brush(c, c->bmp, m, p, srv, samp);
+        case BR_IMAGE: {
+            Bitmap *bm = bitmap_of(c->img);
+            if (bm && c->src.left == 0 && c->src.top == 0 && c->src.right == bm->w * 96.f / bm->dpix && c->src.bottom == bm->h * 96.f / bm->dpiy)
+                return bitmap_brush(c, bm, m, p, srv, samp);
+            Mat t;
+            bm = image_tile(*c, m, &t);
+            return bm && bitmap_brush(c, bm, mul(t, m), p, srv, samp);
         }
         }
         return false;
     }
+    /* m: the bitmap's DIPs to device pixels */
+    bool bitmap_brush(const BrushCore *c, Bitmap *bm, const Mat &m, Params &p, void **srv, void **samp)
+    {
+        Mat inv;
+        if (!bm || !bm->w || !bm->h) return false;
+        if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
+        if (!bm->srv) { set_error(D2DERR_INVALID_CALL); return false; }
+        if (!invert(m, &inv)) return false;
+        float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
+        p.m0[0] = inv._11 / W; p.m0[1] = inv._21 / W; p.m0[2] = inv._31 / W;
+        p.m1[0] = inv._12 / H; p.m1[1] = inv._22 / H; p.m1[2] = inv._32 / H;
+        p.mode[0] = 3;
+        p.misc[1] = bm->pf.alphaMode == D2D1_ALPHA_MODE_IGNORE ? 1.f : 0.f;
+        p.misc[3] = fmt_linear(bm->pf.format) ? 1.f : 0.f;
+        *srv = bm->srv;
+        *samp = dev->sampler(c->interp != 0, c->exx, c->exy);
+        return true;
+    }
+    Bitmap *image_tile(const BrushCore &c, const Mat &m, Mat *to_brush);
     /* the alpha of b on top of the brush already in p, until the caller has drawn and clears `opacity`;
      * false: nothing to draw */
     bool setup_opacity(ID2D1Brush *b, Params &p)
@@ -853,6 +868,8 @@ RT::~RT()
         }
         if (dev) leave();
         for (Bitmap *b : pool) b->Release();
+        for (Bitmap *b : tiles) b->Release();
+        scratch_release(scratch);
         if (target) target->Release();
         set_list(nullptr);
         if (params) params->Release();
@@ -1482,8 +1499,14 @@ template <class I> struct DCFront : RTFront<I> {
         *out = g;
         return S_OK;
     }
-    HRESULT WINAPI CreateImageBrush(ID2D1Image *, const D2D1_IMAGE_BRUSH_PROPERTIES *, const D2D1_BRUSH_PROPERTIES *, tt::IUnknown **out) override
-    { if (out) *out = nullptr; TT_FIXME("d2d1: image brushes are not implemented\n"); return E_NOTIMPL; }
+    HRESULT WINAPI CreateImageBrush(ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES *ip, const D2D1_BRUSH_PROPERTIES *p, ID2D1ImageBrush **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!ip || ip->extendModeX > 2 || ip->extendModeY > 2 || ip->interpolationMode > 5 || (img && !is_image(img))) return E_INVALIDARG;
+        *out = new ImageBrush(r->factory, img, *ip, p);
+        return S_OK;
+    }
     HRESULT WINAPI CreateBitmapBrush1(ID2D1Bitmap *b, const D2D1_BITMAP_BRUSH_PROPERTIES1 *bp, const D2D1_BRUSH_PROPERTIES *p, ID2D1BitmapBrush1 **out) override
     {
         RTL;
@@ -1788,6 +1811,81 @@ struct ContextObj final : tt::Com<ContextObj, DCFront<ID2D1DeviceContext>> {
         return rt_qi(this, &core, iid, out, {});
     }
 };
+
+static void rt_setup(RT &c, Factory *f, Device *d, RTKind k, float dx, float dy);
+static void scratch_release(ContextObj *c) { if (c) c->Release(); }
+/* One axis of a tile: the brush's [0, len] at about `scale` texels per unit. With the clamp extend mode only
+ * the part that can be seen (v0..v1) and the edges it needs, otherwise whole, as the sampler repeats it. */
+struct TileAxis {
+    double k = 1, first = 0;   /* texels per unit, the first texel */
+    UINT32 n = 1;
+    TileAxis(double len, double scale, bool clamp, double v0, double v1, double cap)
+    {
+        for (;;) {
+            double all = fmax(1, round(len * scale)), hi = all;
+            k = all / len;
+            if (clamp) {
+                first = fmin(fmax(floor(v0 * k) - 1, 0), all - 1);
+                hi = fmin(fmax(ceil(v1 * k) + 1, first + 1), all);
+            }
+            if (hi - first <= cap) { n = (UINT32)(hi - first); return; }
+            scale *= cap / (hi - first) * 0.99;
+        }
+    }
+};
+/* The source rectangle of an image brush as a texture the sampler can extend (the upper left corner of the
+ * rectangle is the brush's origin): bitmaps with their own pixels, command lists with the device's.
+ * Drawn again for every use: what a list or bitmap shows may have changed. m: brush to device;
+ * to_brush: the tile's texels to the brush. NULL: nothing to draw.
+ * shortcut: a repeated list is at most 4096 texels wide, then stretched; draw the visible repeats if that shows. */
+Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
+{
+    double w = (double)c.src.right - c.src.left, h = (double)c.src.bottom - c.src.top;
+    Mat inv;
+    ClipInfo ci;
+    if (!c.img || !(w > 0 && h > 0) || !isfinite(w) || !isfinite(h) || !invert(m, &inv) || !clip_info(ci, false)) return nullptr;
+    Bitmap *bm = bitmap_of(c.img);
+    D2D1_RECT_F vis = bounds_of(inv, { (float)ci.sc.l, (float)ci.sc.t, (float)ci.sc.r, (float)ci.sc.b });
+    double sx = bm ? bm->dpix / 96 : hypot(m._11, m._12), sy = bm ? bm->dpiy / 96 : hypot(m._21, m._22);
+    if (!isfinite(sx) || !isfinite(sy) || !isfinite(vis.left) || !isfinite(vis.top) || !isfinite(vis.right) || !isfinite(vis.bottom)) return nullptr;
+    const double repeat = 4096, whole = MAX_BITMAP;
+    TileAxis x(w, sx, c.exx == 0, vis.left, vis.right, c.exx == 0 ? whole : fmax(repeat, bm ? bm->w : 0));
+    TileAxis y(h, sy, c.exy == 0, vis.top, vis.bottom, c.exy == 0 ? whole : fmax(repeat, bm ? bm->h : 0));
+
+    bool deep = fmt_linear(target->pf.format) || (bm && bm->pf.format != DXGI_FORMAT_B8G8R8A8_UNORM_ && bm->pf.format != DXGI_FORMAT_B8G8R8X8_UNORM_ && bm->pf.format != DXGI_FORMAT_R8G8B8A8_UNORM_);
+    D2D1_PIXEL_FORMAT f = { deep ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
+    Bitmap *t = nullptr;
+    for (size_t i = 0; i < tiles.size(); i++)
+        if (tiles[i]->w == x.n && tiles[i]->h == y.n && tiles[i]->pf.format == f.format) { t = tiles[i]; tiles.erase(tiles.begin() + i); break; }
+    if (!t) {
+        HRESULT hr = bitmap_create(dev, { x.n, y.n }, nullptr, 0, f, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &t);
+        if (FAILED(hr)) { set_error(hr); return nullptr; }
+        if (tiles.size() >= 4) { tiles.front()->Release(); tiles.erase(tiles.begin()); }   /* commands keep their textures */
+    }
+    tiles.push_back(t);
+    if (!scratch) {
+        scratch = new ContextObj();
+        dev->AddRef();
+        rt_setup(scratch->core, factory, dev, RT_CONTEXT, 96, 96);
+    }
+    RT &s = scratch->core;
+    s.set_target(t);
+    s.dpix = dpix; s.dpiy = dpiy; s.unit = unit;   /* for lists with pixel units */
+    bool px = unit == D2D1_UNIT_MODE_PIXELS;
+    double ux = px ? 1 : 96 / dpix, uy = px ? 1 : 96 / dpiy;
+    s.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-c.src.left * x.k - x.first) * ux), (float)((-c.src.top * y.k - y.first) * uy) };
+    s.error = S_OK;
+    s.drawing = true;
+    dev->tiles++;
+    s.clear(nullptr);
+    scratch->DrawImage(c.img, nullptr, nullptr, c.interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    dev->tiles--;
+    s.drawing = false;
+    s.set_target(nullptr);
+    if (FAILED(s.error)) { set_error(s.error); return nullptr; }
+    *to_brush = { (float)(1 / x.k), 0, 0, (float)(1 / y.k), (float)(x.first / x.k), (float)(y.first / y.k) };
+    return t;
+}
 
 struct BMIH { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; };
 HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
