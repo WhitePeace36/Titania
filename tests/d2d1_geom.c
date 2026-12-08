@@ -188,6 +188,7 @@ static void test_combine(void)
     HRESULT hr = combine(a, b, D2D1_COMBINE_MODE_UNION, NULL);
     ok_result(hr, 1, 175, .001);
     ok(got_bounds(0, 0, 15, 15) && fig[1] == 8, "union: %d points", fig[1]);
+    ok(got_winding(7, 7) == -1, "the outermost figures are counterclockwise: %d", got_winding(7, 7));
     ok(got_winding(1, 1) && got_winding(14, 14) && !got_winding(1, 14) && !got_winding(14, 1), "union: points");
     hr = combine(a, b, D2D1_COMBINE_MODE_INTERSECT, NULL);
     ok_result(hr, 1, 25, .001);
@@ -455,6 +456,15 @@ static double tri_area(void)
     }
     return a;
 }
+/* as Microsoft documents them; y points down */
+static int all_clockwise(void)
+{
+    for (int i = 0; i < ntri; i++) {
+        P p = tris[i].point1, q = tris[i].point2, r = tris[i].point3;
+        if (!(((double)q.x - p.x) * ((double)r.y - p.y) > ((double)q.y - p.y) * ((double)r.x - p.x))) return 0;
+    }
+    return 1;
+}
 /* how many triangles cover a point */
 static int tri_cover(double x, double y)
 {
@@ -464,7 +474,7 @@ static int tri_cover(double x, double y)
     return n;
 }
 #define ok_tris(hr, count, area, tol) do { double a_ = tri_area(); \
-    ok((hr) == S_OK && !closes && ((count) < 0 || ntri == (count)) && fabs(a_ - (area)) <= (tol), \
+    ok((hr) == S_OK && !closes && all_clockwise() && ((count) < 0 || ntri == (count)) && fabs(a_ - (area)) <= (tol), \
        "%#lx, %d triangles, area %f, closes %d", (long)(hr), ntri, a_, closes); } while (0)
 static void test_tessellate(void)
 {
@@ -545,7 +555,7 @@ static void test_random(void)
         double area = got_area();
         if (mode == 4) {
             hr = tessellate(a.g, NULL);
-            if (hr != S_OK || fabs(tri_area() - area) > .01) { bad++; printf("case %d: %#lx, the triangles have %f, the outline %f\n", it, hr, tri_area(), area); }
+            if (hr != S_OK || !all_clockwise() || fabs(tri_area() - area) > .01) { bad++; printf("case %d: %#lx, the triangles have %f, the outline %f\n", it, hr, tri_area(), area); }
         }
         for (int i = 0; i < 50; i++) {
             double x = (rnd() % 7000) / 100. - 5, y = (rnd() % 7000) / 100. - 5, d = 1e30;
@@ -553,8 +563,8 @@ static void test_random(void)
             if (d < 1e-3) continue;
             int want = mode == 0 ? ia || ib : mode == 1 ? ia && ib : mode == 2 ? ia != ib : mode == 3 ? ia && !ib : ia;
             samples++;
-            /* 0 or the same sign everywhere: right with both fill modes */
-            if (w != want || (mode == 4 && tri_cover(x, y) != want)) { bad++; printf("case %d, mode %d: winding %d at %f,%f instead of %d\n", it, mode, w, x, y, want); break; }
+            /* 0 outside and one turn counterclockwise inside: right with both fill modes */
+            if (w != -want || (mode == 4 && tri_cover(x, y) != want)) { bad++; printf("case %d, mode %d: winding %d at %f,%f instead of %d\n", it, mode, w, x, y, want); break; }
         }
         REL(a.g);
         REL(b.g);

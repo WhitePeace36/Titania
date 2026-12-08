@@ -453,7 +453,9 @@ static void result_loops(const Arrangement &arr, UINT32 mode, std::vector<Poly> 
             if (r.p.empty() || f.x != r.p.back().x || f.y != r.p.back().y) r.p.push_back(f);
         }
         while (r.p.size() > 1 && r.p[0].x == r.p.back().x && r.p[0].y == r.p.back().y) r.p.pop_back();
-        if (r.p.size() >= 3 && !is_sliver(r.p)) out.push_back(std::move(r));
+        if (r.p.size() < 3 || is_sliver(r.p)) return;
+        std::reverse(r.p.begin() + 1, r.p.end());   /* Outline's outermost figures are documented as counterclockwise (y points down) */
+        out.push_back(std::move(r));
     });
 }
 }
@@ -492,11 +494,11 @@ HRESULT tessellate(const Filled &a, std::vector<D2D1_TRIANGLE> &out)
     add_diagonals(arr.pt, edges);
     trace(arr.pt, edges, false, [&](const uint32_t *v, size_t n) {
         cut_monotone(arr.pt, v, n, [&](uint32_t i, uint32_t j, uint32_t k) {
-            int o = orient(arr.pt[i], arr.pt[j], arr.pt[k]);
-            if (o < 0) std::swap(j, k);
             Pt p = arr.to_float(arr.pt[i]), q = arr.to_float(arr.pt[j]), r = arr.to_float(arr.pt[k]);
-            /* no area, or none left in floats */
-            if (!o || ((double)q.x - p.x) * ((double)r.y - p.y) == ((double)q.y - p.y) * ((double)r.x - p.x)) return;
+            /* from the floats: rounding can turn a very thin triangle over, or leave it no area */
+            double area = ((double)q.x - p.x) * ((double)r.y - p.y) - ((double)q.y - p.y) * ((double)r.x - p.x);
+            if (area == 0) return;
+            if (area < 0) std::swap(q, r);
             out.push_back({ { p.x, p.y }, { q.x, q.y }, { r.x, r.y } });
         });
     });

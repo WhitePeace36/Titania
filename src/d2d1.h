@@ -273,13 +273,13 @@ struct Poly { std::vector<Pt> p; bool closed = false, filled = true; };
 void flatten(const Path &p, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points = SIZE_MAX);
 
 /* boolean operations (src/d2d1_clip.cpp). The result: closed loops that do not cross themselves or each other,
- * holes turning the other way, so both fill modes give the same area. D2DERR_BAD_NUMBER: a point is not
+ * counterclockwise (y points down), holes clockwise, so both fill modes give the same area. D2DERR_BAD_NUMBER: a point is not
  * finite; E_OUTOFMEMORY: too many points or crossings */
 constexpr size_t MAX_CLIP_POINTS = 1u << 20;
 struct Filled { std::vector<Poly> polys; bool nonzero = false; };
 HRESULT combine(const Filled &a, const Filled *b, UINT32 mode, std::vector<Poly> &out);   /* b NULL: a alone (union) */
 HRESULT compare(const Filled &a, const Filled &b, UINT32 *relation);   /* D2D1_GEOMETRY_RELATION of a to b */
-HRESULT tessellate(const Filled &a, std::vector<D2D1_TRIANGLE> &out);   /* they do not overlap, and turn the same way */
+HRESULT tessellate(const Filled &a, std::vector<D2D1_TRIANGLE> &out);   /* they do not overlap; clockwise, as documented */
 
 struct StrokeProps {
     UINT32 start_cap = D2D1_CAP_STYLE_FLAT, end_cap = D2D1_CAP_STYLE_FLAT, dash_cap = D2D1_CAP_STYLE_FLAT, join = D2D1_LINE_JOIN_MITER;
