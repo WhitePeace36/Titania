@@ -439,9 +439,11 @@ void read_localized_strings(IDWriteLocalizedStrings *ls, std::vector<std::pair<w
 {
     if (!ls) return;
     UINT32 n = ls->GetCount();
+    if (n > 4096) n = 4096;
     for (UINT32 i = 0; i < n; i++) {
         UINT32 llen = 0, slen = 0;
         if (FAILED(ls->GetLocaleNameLength(i, &llen)) || FAILED(ls->GetStringLength(i, &slen))) continue;
+        if (llen > 65536 || slen > 65536) continue;
         ws loc, val;
         if (llen) {
             std::vector<WCHAR> lb(llen + 1);
@@ -665,16 +667,16 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet> {
         *fontset = NULL;
         if (!family) return E_INVALIDARG;
         ws fam = W(family);
-        std::vector<std::pair<long, size_t>> scored;
+        std::vector<std::pair<int64_t, size_t>> scored;
         for (size_t i = 0; i < entries.size(); i++) {
             const FontSetEntry &e = *entries[i];
             if (!e.matches_family(fam)) continue;
-            long s = (long)abs(e.stretch - stretch) * 100000;
+            int64_t s = llabs((int64_t)e.stretch - (int64_t)stretch) * 100000;
             if (e.style != style) s += (style == 0 || e.style == 0) ? 20000 : 10000;
-            int wd = e.weight - weight;
+            int64_t wd = (int64_t)e.weight - (int64_t)weight;
             if (weight < 400) s += wd <= 0 ? -wd : 1000 + wd;
             else if (weight > 500) s += wd >= 0 ? wd : 1000 - wd;
-            else s += (e.weight >= weight && e.weight <= 500) ? wd : 2000 + abs(wd);
+            else s += (e.weight >= weight && e.weight <= 500) ? wd : 2000 + llabs(wd);
             scored.push_back({ s, i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -684,22 +686,26 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet> {
         *fontset = fs;
         return S_OK;
     }
-    /* Slot 12: GetMatchingFonts(props, count, &fontset) */
+    /* Slot 12: GetMatchingFonts(props, count, &fontset)
+     * Duplicate propertyIds are ORed; distinct propertyIds are ANDed. */
     HRESULT WINAPI GetMatchingFonts(const DWRITE_FONT_PROPERTY_ *props, UINT32 count, IDWriteFontSet **fontset) override
     {
         if (!fontset) return E_INVALIDARG;
         *fontset = NULL;
         if (count && !props) return E_INVALIDARG;
+        uint32_t needed = 0;
         for (UINT32 i = 0; i < count; i++) {
             if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
+            needed |= 1u << (unsigned)props[i].propertyId;
         }
         auto *fs = new FontSet();
         for (const auto &e : entries) {
-            bool ok = true;
+            uint32_t matched = 0;
             for (UINT32 i = 0; i < count; i++) {
-                if (!e->matches_prop(props[i])) { ok = false; break; }
+                uint32_t bit = 1u << (unsigned)props[i].propertyId;
+                if (!(matched & bit) && e->matches_prop(props[i])) matched |= bit;
             }
-            if (ok) fs->entries.push_back(e);
+            if (matched == needed) fs->entries.push_back(e);
         }
         *fontset = fs;
         return S_OK;
@@ -821,8 +827,9 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder> {
         }
         /* External IDWriteFontSet implementation: extract references and properties */
         UINT32 count = fontset->GetFontCount();
+        if (count > 65536) count = 65536;
         std::vector<std::shared_ptr<FontSetEntry>> added;
-        added.reserve(count);
+        added.reserve(std::min<UINT32>(count, 4096));
         for (UINT32 i = 0; i < count; i++) {
             IDWriteFontFaceReference *ref = NULL;
             if (FAILED(fontset->GetFontFaceReference(i, &ref)) || !ref) continue;
@@ -950,7 +957,8 @@ HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteF
     } else {
         /* External IDWriteFontSet implementation */
         UINT32 count = fontset->GetFontCount();
-        descs.reserve(count);
+        if (count > 65536) count = 65536;
+        descs.reserve(std::min<UINT32>(count, 4096));
         for (UINT32 i = 0; i < count; i++) {
             IDWriteFontFaceReference *ref = NULL;
             if (FAILED(fontset->GetFontFaceReference(i, &ref)) || !ref) continue;

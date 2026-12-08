@@ -225,6 +225,7 @@ struct FontEntry {
     std::string path;                 /* unix path (system and local files) */
     tt::ComPtr<IDWriteFontFile> file; /* set for custom-loaded files */
     int index = 0;
+    int sims = 0;
     int weight = 400, stretch = 5, style = 0;
     ws family, face_name, full_name, postscript;
     int family_idx = 0;
@@ -357,15 +358,15 @@ CollectionData *system_collection(void) { pthread_once(&system_once, build_syste
  * then weight (CSS rules: lighter first below 400, heavier first above 500) */
 int match_font(const CollectionData *c, const FamilyEntry &f, int weight, int stretch, int style)
 {
-    int best = -1; long best_score = 0;
+    int best = -1; int64_t best_score = 0;
     for (int fi : f.fonts) {
         const FontEntry &e = c->fonts[fi];
-        long s = (long)abs(e.stretch - stretch) * 100000;
+        int64_t s = llabs((int64_t)e.stretch - (int64_t)stretch) * 100000;
         if (e.style != style) s += (style == 0 || e.style == 0) ? 20000 : 10000;
-        int wd = e.weight - weight;
+        int64_t wd = (int64_t)e.weight - (int64_t)weight;
         if (weight < 400) s += wd <= 0 ? -wd : 1000 + wd;
         else if (weight > 500) s += wd >= 0 ? wd : 1000 - wd;
-        else s += (e.weight >= weight && e.weight <= 500) ? wd : 2000 + abs(wd);
+        else s += (e.weight >= weight && e.weight <= 500) ? wd : 2000 + llabs(wd);
         if (best < 0 || s < best_score) { best = fi; best_score = s; }
     }
     return best;
@@ -1179,7 +1180,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList1> {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font(coll.get(), data, fonts[i], 0);
+        *font = new_font(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
         return S_OK;
     }
     int WINAPI GetFontLocality(UINT32 i) override { return i < fonts.size() ? DWRITE_LOCALITY_LOCAL_ : DWRITE_LOCALITY_REMOTE_; }
@@ -1188,7 +1189,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList1> {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font_obj(coll.get(), data, fonts[i], 0);
+        *font = new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
         return S_OK;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
@@ -1197,7 +1198,7 @@ struct FontListObj final : tt::Com<FontListObj, IDWriteFontList1> {
         *reference = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
         const FontEntry &fe = data->fonts[fonts[i]];
-        return dwrite_create_font_face_ref(fe.file.get(), fe.path, (UINT32)fe.index, 0, reference);
+        return dwrite_create_font_face_ref(fe.file.get(), fe.path, (UINT32)fe.index, fe.sims, reference);
     }
 };
 
@@ -1232,7 +1233,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font(coll.get(), data, fonts[i], 0);
+        *font = new_font(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
         return S_OK;
     }
     HRESULT WINAPI GetFamilyNames(IDWriteLocalizedStrings **names) override { if (!names) return E_INVALIDARG; *names = strings_of(data->families[family].name); return S_OK; }
@@ -1243,7 +1244,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         int fi = match_font(data, data->families[family], weight, stretch, style);
         if (fi < 0) return DWRITE_E_NOFONT;
         const FontEntry &e = data->fonts[fi];
-        int sims = 0;
+        int sims = e.sims;
         if (weight >= 600 && e.weight <= 500) sims |= 1;                       /* bold simulation */
         if (style != 0 && e.style == 0) sims |= 2;                             /* oblique simulation */
         *font = new_font(coll.get(), data, fi, sims);
@@ -1255,10 +1256,10 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         auto *l = new FontListObj();
         coll->AddRef(); l->coll = tt::ComPtr<IDWriteFontCollection>(coll.get()); l->data = data;
         /* best matches first */
-        std::vector<std::pair<long, int>> scored;
+        std::vector<std::pair<int64_t, int>> scored;
         for (int fi : fonts) {
             const FontEntry &e = data->fonts[fi];
-            long s = (long)abs(e.stretch - stretch) * 100000 + (e.style != style ? 10000 : 0) + abs(e.weight - weight);
+            int64_t s = llabs((int64_t)e.stretch - (int64_t)stretch) * 100000 + (e.style != style ? 10000 : 0) + llabs((int64_t)e.weight - (int64_t)weight);
             scored.push_back({ s, fi });
         }
         std::sort(scored.begin(), scored.end());
@@ -1272,7 +1273,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
-        *font = new_font_obj(coll.get(), data, fonts[i], 0);
+        *font = new_font_obj(coll.get(), data, fonts[i], data->fonts[fonts[i]].sims);
         return S_OK;
     }
     HRESULT WINAPI GetFontFaceReference(UINT32 i, IDWriteFontFaceReference **reference) override
@@ -1281,7 +1282,7 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
         *reference = NULL;
         if (i >= fonts.size()) return E_INVALIDARG;
         const FontEntry &fe = data->fonts[fonts[i]];
-        return dwrite_create_font_face_ref(fe.file.get(), fe.path, (UINT32)fe.index, 0, reference);
+        return dwrite_create_font_face_ref(fe.file.get(), fe.path, (UINT32)fe.index, fe.sims, reference);
     }
 };
 
@@ -1295,7 +1296,7 @@ std::vector<DWriteFontDesc> descs_from_collection_data(const CollectionData *d)
         desc.unix_path = fe.path;
         desc.file = fe.file;
         desc.index = (UINT32)fe.index;
-        desc.sims = 0;
+        desc.sims = fe.sims;
         desc.weight = fe.weight;
         desc.stretch = fe.stretch;
         desc.style = fe.style;
@@ -1366,16 +1367,17 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection1> {
             tt::ScopedLock g(fontset_lock);
             if (fontset) { *out = fontset.get(); (*out)->AddRef(); return S_OK; }
         }
-        IDWriteFontSet *built = NULL;
+        IDWriteFontSet *built = NULL, *discard = NULL;
         HRESULT hr = dwrite_create_font_set_from_descs(descs_from_collection_data(data), &built);
         if (hr) return hr;
         {
             tt::ScopedLock g(fontset_lock);
             if (!fontset) fontset = tt::ComPtr<IDWriteFontSet>(built);
-            else built->Release();
+            else discard = built;
             *out = fontset.get();
             (*out)->AddRef();
         }
+        if (discard) discard->Release();
         return S_OK;
     }
     HRESULT WINAPI GetFontFamily(UINT32 i, IDWriteFontFamily1 **family) override
@@ -1546,14 +1548,22 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
     HRESULT WINAPI CreateBitmapRenderTarget(HDC dc, UINT32 w, UINT32 h, void **t) override { (void)dc; (void)w; (void)h; if (t) *t = NULL; return E_NOTIMPL; }
 
     /* ---- IDWriteGdiInterop1 */
+    static void copy_lf_face(const LOGFONTW_ *lf, WCHAR face[33])
+    {
+        size_t n = 0;
+        while (n < 32 && lf->lfFaceName[n]) { face[n] = lf->lfFaceName[n]; n++; }
+        face[n] = 0;
+    }
     HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFontCollection *coll, IDWriteFont **font) override
     {
         if (!font) return E_INVALIDARG;
         *font = NULL;
         if (!lf) return E_INVALIDARG;
+        WCHAR face[33];
+        copy_lf_face(lf, face);
         IDWriteFontCollection *c = coll ? coll : (IDWriteFontCollection *)get_system_coll();
         UINT32 idx = 0; BOOL exists = FALSE;
-        HRESULT hr = c->FindFamilyName(lf->lfFaceName, &idx, &exists);
+        HRESULT hr = c->FindFamilyName(face, &idx, &exists);
         if (FAILED(hr)) return hr;
         if (!exists) return DWRITE_E_NOFONT;
         IDWriteFontFamily *f = NULL;
@@ -1607,7 +1617,9 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         if (!subset) return E_INVALIDARG;
         *subset = NULL;
         if (!lf || !fontset) return E_INVALIDARG;
-        return fontset->GetMatchingFonts(lf->lfFaceName, lf->lfWeight ? (int)lf->lfWeight : 400, 5, lf->lfItalic ? 2 : 0, subset);
+        WCHAR face[33];
+        copy_lf_face(lf, face);
+        return fontset->GetMatchingFonts(face, lf->lfWeight ? (int)lf->lfWeight : 400, 5, lf->lfItalic ? 2 : 0, subset);
     }
 };
 
@@ -1908,11 +1920,6 @@ bool dwrite_font_files_equal(IDWriteFontFile *a, IDWriteFontFile *b)
     if (FAILED(a->GetReferenceKey(&ka, &sa)) || FAILED(b->GetReferenceKey(&kb, &sb))) return false;
     return sa == sb && (sa == 0 || (ka && kb && memcmp(ka, kb, sa) == 0));
 }
-std::shared_ptr<FaceData> dwrite_open_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 index)
-{
-    if (index > (UINT32)INT32_MAX) return nullptr;
-    return unix_path.empty() ? open_font_file_face(file, (int)index) : open_face_file(unix_path, (int)index);
-}
 bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::ComPtr<IDWriteFontFile> *file, UINT32 *index, int *sims)
 {
     if (!face) return false;
@@ -1924,16 +1931,17 @@ bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::Com
         return true;
     }
     UINT32 n = 0;
-    if (FAILED(face->GetFiles(&n, NULL)) || n == 0) return false;
+    if (FAILED(face->GetFiles(&n, NULL)) || n == 0 || n > 256) return false;
     std::vector<IDWriteFontFile *> files(n, NULL);
-    if (FAILED(face->GetFiles(&n, files.data())) || n == 0 || !files[0]) {
+    UINT32 got = n;
+    if (FAILED(face->GetFiles(&got, files.data())) || got == 0 || !files[0]) {
         for (IDWriteFontFile *p : files) if (p) p->Release();
         return false;
     }
     if (unix_path) *unix_path = dwrite_font_file_unix_path(files[0]);
     if (file) *file = tt::ComPtr<IDWriteFontFile>(files[0]);   /* adopts files[0] ref */
     else files[0]->Release();
-    for (UINT32 i = 1; i < n; i++) if (files[i]) files[i]->Release();
+    for (size_t i = 1; i < files.size(); i++) if (files[i]) files[i]->Release();
     if (index) *index = face->GetIndex();
     if (sims) *sims = face->GetSimulations();
     return true;
@@ -1949,10 +1957,12 @@ HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, I
     auto *data = new CollectionData();
     data->fonts.reserve(descs.size());
     for (DWriteFontDesc &d : descs) {
+        if (d.index > (UINT32)INT32_MAX) continue;
         FontEntry fe;
         fe.path = std::move(d.unix_path);
         fe.file = std::move(d.file);
         fe.index = (int)d.index;
+        fe.sims = d.sims & 3;
         fe.weight = d.weight;
         fe.stretch = d.stretch;
         fe.style = d.style;

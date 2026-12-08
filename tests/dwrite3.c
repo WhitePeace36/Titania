@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#include <limits.h>
 #include <windows.h>
 #include <dwrite_3.h>
 
@@ -538,7 +539,7 @@ static void test_fontset_and_builder(IDWriteFactory3 *f, const WCHAR *font_path)
         IDWriteStringList_Release(de_list);
     }
 
-    /* Multi-property AND filter */
+    /* Multi-property AND filter across distinct propertyIds */
     DWRITE_FONT_PROPERTY and_props[] = {
         { DWRITE_FONT_PROPERTY_ID_WEIGHT, L"800", L"" },
         { DWRITE_FONT_PROPERTY_ID_SEMANTIC_TAG, L"TitaniaTag", L"" },
@@ -546,6 +547,102 @@ static void test_fontset_and_builder(IDWriteFactory3 *f, const WCHAR *font_path)
     IDWriteFontSet *and_sub = NULL;
     CHECK(IDWriteFontSet_GetMatchingFonts(built, and_props, 2, &and_sub) == S_OK && and_sub && IDWriteFontSet_GetFontCount(and_sub) == 1);
     if (and_sub) IDWriteFontSet_Release(and_sub);
+
+    /* Duplicate propertyId OR semantics + distinct propertyId AND semantics */
+    DWRITE_FONT_PROPERTY or_props[] = {
+        { DWRITE_FONT_PROPERTY_ID_FAMILY_NAME, L"TitaniaCustomEN", L"en-us" },
+        { DWRITE_FONT_PROPERTY_ID_FAMILY_NAME, L"Arial", L"en-us" },
+    };
+    IDWriteFontSet *or_sub = NULL;
+    CHECK(IDWriteFontSet_GetMatchingFonts(built, or_props, 2, &or_sub) == S_OK && or_sub &&
+          IDWriteFontSet_GetFontCount(or_sub) == 1 + IDWriteFontSet_GetFontCount(sub1));
+    if (or_sub) IDWriteFontSet_Release(or_sub);
+
+    DWRITE_FONT_PROPERTY or_and_props[] = {
+        { DWRITE_FONT_PROPERTY_ID_FAMILY_NAME, L"TitaniaCustomEN", L"en-us" },
+        { DWRITE_FONT_PROPERTY_ID_FAMILY_NAME, L"Arial", L"en-us" },
+        { DWRITE_FONT_PROPERTY_ID_SEMANTIC_TAG, L"TitaniaTag", L"" },
+    };
+    IDWriteFontSet *or_and_sub = NULL;
+    CHECK(IDWriteFontSet_GetMatchingFonts(built, or_and_props, 3, &or_and_sub) == S_OK && or_and_sub &&
+          IDWriteFontSet_GetFontCount(or_and_sub) == 1);
+    if (or_and_sub) IDWriteFontSet_Release(or_and_sub);
+
+    /* Extreme weight/stretch values: no signed overflow in scoring */
+    IDWriteFontSet *ext_min = NULL, *ext_max = NULL;
+    CHECK(IDWriteFontSet_GetMatchingFonts_(sys, L"Arial", (DWRITE_FONT_WEIGHT)INT_MIN, (DWRITE_FONT_STRETCH)INT_MIN, DWRITE_FONT_STYLE_NORMAL, &ext_min) == S_OK &&
+          ext_min && IDWriteFontSet_GetFontCount(ext_min) == occ);
+    CHECK(IDWriteFontSet_GetMatchingFonts_(sys, L"Arial", (DWRITE_FONT_WEIGHT)INT_MAX, (DWRITE_FONT_STRETCH)INT_MAX, DWRITE_FONT_STYLE_ITALIC, &ext_max) == S_OK &&
+          ext_max && IDWriteFontSet_GetFontCount(ext_max) == occ);
+    if (ext_min) IDWriteFontSet_Release(ext_min);
+    if (ext_max) IDWriteFontSet_Release(ext_max);
+
+    /* Simulation preservation across FontSetBuilder -> CreateFontCollectionFromFontSet,
+     * plus non-NUL-terminated 32-char LOGFONTW::lfFaceName safety */
+    {
+        IDWriteFontSetBuilder *sb = NULL;
+        CHECK(IDWriteFactory3_CreateFontSetBuilder(f, &sb) == S_OK && sb);
+        IDWriteFontFaceReference *sim_ref = NULL;
+        CHECK(IDWriteFactory3_CreateFontFaceReference(f, font_path, NULL, 0,
+            DWRITE_FONT_SIMULATIONS_BOLD | DWRITE_FONT_SIMULATIONS_OBLIQUE, &sim_ref) == S_OK && sim_ref);
+        /* Exactly 32 characters (fills LOGFONTW::lfFaceName with zero NUL terminator) */
+        static const WCHAR fam32[] = L"TitaniaThirtyTwoCharFamilyName01";
+        DWRITE_FONT_PROPERTY sim_props[] = {
+            { DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, fam32, L"en-us" },
+            { DWRITE_FONT_PROPERTY_ID_FAMILY_NAME, fam32, L"en-us" },
+            { DWRITE_FONT_PROPERTY_ID_FACE_NAME, L"Bold Oblique", L"en-us" },
+        };
+        CHECK(IDWriteFontSetBuilder_AddFontFaceReference_(sb, sim_ref, sim_props, 3) == S_OK);
+        IDWriteFontFaceReference_Release(sim_ref);
+        IDWriteFontSet *sim_set = NULL;
+        CHECK(IDWriteFontSetBuilder_CreateFontSet(sb, &sim_set) == S_OK && sim_set);
+        IDWriteFontCollection1 *sim_coll = NULL;
+        CHECK(IDWriteFactory3_CreateFontCollectionFromFontSet(f, sim_set, &sim_coll) == S_OK && sim_coll);
+        if (sim_coll) {
+            IDWriteFontFamily1 *sfam = NULL;
+            CHECK(IDWriteFontCollection1_GetFontFamily(sim_coll, 0, &sfam) == S_OK && sfam);
+            if (sfam) {
+                IDWriteFont3 *sf3 = NULL;
+                IDWriteFontFaceReference *sref = NULL;
+                CHECK(IDWriteFontFamily1_GetFont(sfam, 0, &sf3) == S_OK && sf3);
+                CHECK(IDWriteFontFamily1_GetFontFaceReference(sfam, 0, &sref) == S_OK && sref);
+                if (sf3) {
+                    CHECK(IDWriteFont3_GetSimulations(sf3) == (DWRITE_FONT_SIMULATIONS_BOLD | DWRITE_FONT_SIMULATIONS_OBLIQUE));
+                    IDWriteFont3_Release(sf3);
+                }
+                if (sref) {
+                    CHECK(IDWriteFontFaceReference_GetSimulations(sref) == (DWRITE_FONT_SIMULATIONS_BOLD | DWRITE_FONT_SIMULATIONS_OBLIQUE));
+                    IDWriteFontFaceReference_Release(sref);
+                }
+                IDWriteFontFamily1_Release(sfam);
+            }
+            /* Non-NUL-terminated 32-WCHAR LOGFONTW::lfFaceName with sentinel right after struct */
+            struct { LOGFONTW lf; WCHAR sentinel[4]; } lf_guard;
+            memset(&lf_guard, 0, sizeof lf_guard);
+            memcpy(lf_guard.lf.lfFaceName, fam32, 32 * sizeof(WCHAR));
+            lf_guard.sentinel[0] = L'X'; lf_guard.sentinel[1] = L'Y'; lf_guard.sentinel[2] = L'Z'; lf_guard.sentinel[3] = 0;
+
+            IDWriteGdiInterop *g0 = NULL; IDWriteGdiInterop1 *g1 = NULL;
+            CHECK(IDWriteFactory3_GetGdiInterop(f, &g0) == S_OK && g0);
+            CHECK(IDWriteGdiInterop_QueryInterface(g0, &IID_IDWriteGdiInterop1, (void **)&g1) == S_OK && g1);
+            if (g1) {
+                IDWriteFont *gf = NULL;
+                CHECK(IDWriteGdiInterop1_CreateFontFromLOGFONT(g1, &lf_guard.lf, (IDWriteFontCollection *)sim_coll, &gf) == S_OK && gf);
+                if (gf) {
+                    CHECK(IDWriteFont_GetSimulations(gf) == (DWRITE_FONT_SIMULATIONS_BOLD | DWRITE_FONT_SIMULATIONS_OBLIQUE));
+                    IDWriteFont_Release(gf);
+                }
+                IDWriteFontSet *gfs = NULL;
+                CHECK(IDWriteGdiInterop1_GetMatchingFontsByLOGFONT(g1, &lf_guard.lf, sim_set, &gfs) == S_OK && gfs && IDWriteFontSet_GetFontCount(gfs) == 1);
+                if (gfs) IDWriteFontSet_Release(gfs);
+                IDWriteGdiInterop1_Release(g1);
+            }
+            if (g0) IDWriteGdiInterop_Release(g0);
+            IDWriteFontCollection1_Release(sim_coll);
+        }
+        if (sim_set) IDWriteFontSet_Release(sim_set);
+        IDWriteFontSetBuilder_Release(sb);
+    }
 
     /* CreateFontCollectionFromFontSet + IDWriteGdiInterop1 */
     IDWriteFontCollection1 *custom_coll = BAD;

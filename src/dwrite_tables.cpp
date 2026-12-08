@@ -432,26 +432,41 @@ std::u16string lcid_to_locale(UINT16 lcid)
     switch (lcid) {
     case 0x0409: return u"en-us";
     case 0x0809: return u"en-gb";
+    case 0x0c09: return u"en-au";
+    case 0x1009: return u"en-ca";
     case 0x0407: return u"de-de";
+    case 0x0807: return u"de-ch";
+    case 0x0c07: return u"de-at";
     case 0x040c: return u"fr-fr";
+    case 0x0c0c: return u"fr-ca";
     case 0x040a: return u"es-es";
+    case 0x080a: return u"es-mx";
     case 0x0410: return u"it-it";
     case 0x0411: return u"ja-jp";
     case 0x0412: return u"ko-kr";
     case 0x0804: return u"zh-cn";
     case 0x0404: return u"zh-tw";
+    case 0x0c04: return u"zh-hk";
     case 0x0419: return u"ru-ru";
+    case 0x0422: return u"uk-ua";
     case 0x0416: return u"pt-br";
     case 0x0816: return u"pt-pt";
     case 0x0413: return u"nl-nl";
     case 0x0415: return u"pl-pl";
+    case 0x0405: return u"cs-cz";
+    case 0x040e: return u"hu-hu";
+    case 0x0418: return u"ro-ro";
+    case 0x0408: return u"el-gr";
+    case 0x0406: return u"da-dk";
+    case 0x040b: return u"fi-fi";
+    case 0x0414: return u"nb-no";
     case 0x041d: return u"sv-se";
     case 0x041f: return u"tr-tr";
     case 0x0401: return u"ar-sa";
     case 0x040d: return u"he-il";
     case 0x041e: return u"th-th";
     case 0x042a: return u"vi-vn";
-    default: return u"en-us";
+    default: return {};
     }
 }
 std::u16string utf8_to_u16(const char *s)
@@ -467,6 +482,7 @@ std::u16string utf8_to_u16(const char *s)
 std::vector<std::pair<std::u16string, std::u16string>> sfnt_names_locked(FT_Face f, UINT16 name_id)
 {
     std::vector<std::pair<std::u16string, std::u16string>> ms, mac;
+    std::u16string unknown_ms;
     FT_UInt count = FT_Get_Sfnt_Name_Count(f);
     if (count > 4096) count = 4096;
     for (FT_UInt i = 0; i < count; i++) {
@@ -482,6 +498,10 @@ std::vector<std::pair<std::u16string, std::u16string>> sfnt_names_locked(FT_Face
             }
             if (val.empty()) continue;
             std::u16string loc = lcid_to_locale(sn.language_id);
+            if (loc.empty()) {
+                if (unknown_ms.empty()) unknown_ms = std::move(val);
+                continue;
+            }
             bool dup = false;
             for (const auto &e : ms) if (e.first == loc) { dup = true; break; }
             if (!dup) ms.push_back({ std::move(loc), std::move(val) });
@@ -492,7 +512,9 @@ std::vector<std::pair<std::u16string, std::u16string>> sfnt_names_locked(FT_Face
             if (!val.empty() && mac.empty()) mac.push_back({ u"en-us", std::move(val) });
         }
     }
-    return !ms.empty() ? ms : mac;
+    if (!ms.empty()) return ms;
+    if (!unknown_ms.empty()) return { { u"en-us", std::move(unknown_ms) } };
+    return mac;
 }
 } // namespace
 
@@ -543,7 +565,8 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names(
         auto r = sfnt_names_locked(d->face, id);
         if (!r.empty()) return r;
     }
-    std::u16string fb = utf8_to_u16(d->face->family_name ? d->face->family_name : "Unknown");
+    std::u16string fb = utf8_to_u16(d->face->family_name);
+    if (fb.empty()) fb = u"Unknown";
     return { { u"en-us", std::move(fb) } };
 }
 
@@ -554,6 +577,7 @@ std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names(Fa
         auto r = sfnt_names_locked(d->face, id);
         if (!r.empty()) return r;
     }
-    std::u16string fb = utf8_to_u16(d->face->style_name ? d->face->style_name : "Regular");
+    std::u16string fb = utf8_to_u16(d->face->style_name);
+    if (fb.empty()) fb = u"Regular";
     return { { u"en-us", std::move(fb) } };
 }

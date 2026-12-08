@@ -500,7 +500,6 @@ struct FaceData {
 
 /* ================================================================== text analysis (SDK layouts) */
 
-#define E_NOT_SUFFICIENT_BUFFER_ ((HRESULT)0x8007007A)
 struct DWRITE_SCRIPT_ANALYSIS_ { UINT16 script; int shapes; };   /* shapes: DWRITE_SCRIPT_SHAPES (1 = NO_VISUAL) */
 struct DWRITE_LINE_BREAKPOINT_ { UINT8 breakConditionBefore : 2, breakConditionAfter : 2, isWhitespace : 1, isSoftHyphen : 1, padding : 2; };
 struct DWRITE_SHAPING_TEXT_PROPERTIES_ { UINT16 isShapedAlone : 1, reserved1 : 1, canBreakShapingAfter : 1, reserved : 13; };
@@ -605,7 +604,6 @@ HRESULT dwrite_create_face_from_file(IDWriteFontFile *file, const std::string &u
 IDWriteFontFile *dwrite_local_file(const std::string &unix_path);
 std::string dwrite_font_file_unix_path(IDWriteFontFile *file);
 bool dwrite_font_files_equal(IDWriteFontFile *a, IDWriteFontFile *b);
-std::shared_ptr<FaceData> dwrite_open_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 index);
 bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::ComPtr<IDWriteFontFile> *file, UINT32 *index, int *sims);
 std::vector<DWriteFontDesc> dwrite_system_font_descs(void);
 HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, IDWriteFontSet *source_set, IDWriteFontCollection1 **out);
