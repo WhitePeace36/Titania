@@ -579,6 +579,11 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
         if (custom_kind == 0x50524F46) return u"Profile";
         if (custom_kind == 0x53455353) return u"Session";
         if (custom_kind == 0x50414354) return u"ActivityReference";
+        if (custom_kind == 'T') return u"TmTx";
+        if (custom_kind == 'M') return u"TmTm";
+        if (custom_kind == 'R') return u"TmRm";
+        if (custom_kind == 'E') return u"TmEn";
+        if (custom_kind == 0x52545831) return u"RegistryTransaction";
         return u"Object";
     default: return u"Object";
     }

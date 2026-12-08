@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "ntdll_alpc_internal.h"
+#include "ktm_internal.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -87,11 +88,8 @@ constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
 constexpr NTSTATUS ST_VARIABLE_NOT_FOUND       = (NTSTATUS)0xC0000100;
 constexpr NTSTATUS ST_INVALID_LDT_DESCRIPTOR   = (NTSTATUS)0xC000011A;
 constexpr NTSTATUS ST_DEBUGGER_INACTIVE        = (NTSTATUS)0xC0000354;
-constexpr NTSTATUS ST_TX_ALREADY_COMMITTED     = (NTSTATUS)0xC0190005;
-constexpr NTSTATUS ST_TX_ALREADY_ABORTED       = (NTSTATUS)0xC0190006;
 
 constexpr int KIND_MAILSLOT    = 0x4D534C54; /* 'MSLT' - mailslot server handle */
-constexpr int KIND_TX          = 'T';        /* matches src/ktm.cpp tx_state */
 
 using tt_alpc::KIND_PORT_CONN;
 using tt_alpc::KIND_PORT_COMM;
@@ -1133,64 +1131,21 @@ static WINAPI NTSTATUS tt_NtAlpcImpersonateClientOfPort(HANDLE port_h, PORT_MESS
 
 /* ================================================================== Transactions / Object / PrivateNamespace */
 
-namespace {
-struct tx_state_ext { DWORD state; }; /* ABI-identical to src/ktm.cpp tx_state */
-void tx_ext_destroy(void *p) { delete (tx_state_ext *)p; }
-} // namespace
-
 static WINAPI NTSTATUS tt_NtCreateTransaction(HANDLE *out, DWORD access, const OA_ *oa, void *uow, HANDLE tm,
                                               ULONG opts, ULONG iso, ULONG iso_flags, const int64_t *timeout,
                                               const UNICODE_STRING *desc)
 {
-    (void)access; (void)uow; (void)tm; (void)opts; (void)iso; (void)iso_flags;
-    NTSTATUS st = 0;
-    if (!probe_wr(out, sizeof *out, &st)) return st;
-    OA_ oa_copy{}; std::u16string nm; bool has_nm = false;
-    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st)) return st;
-    if (timeout) {
-        int64_t tv = 0;
-        if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
-    }
-    if (desc) {
-        std::u16string d;
-        if (!read_us(desc, d, &st)) return st;
-    }
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return ST_NO_MEMORY;
-    o->u.custom.kind = KIND_TX;
-    o->u.custom.data = new tx_state_ext{ 0 };
-    o->u.custom.destroy = tx_ext_destroy;
-    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x0012003Fu);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    return tt_ktm::nt_create_transaction(out, access, oa, uow, tm, opts, iso, iso_flags, timeout, desc);
 }
 
 static WINAPI NTSTATUS tt_NtCommitTransaction(HANDLE h, BOOLEAN wait)
 {
-    (void)wait;
-    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_TX) return ST_OBJECT_TYPE_MISMATCH;
-    auto *t = (tx_state_ext *)r->u.custom.data;
-    if (t->state == 2) return ST_TX_ALREADY_ABORTED;
-    t->state = 1;
-    return ST_OK;
+    return tt_ktm::nt_commit_transaction(h, wait);
 }
 
 static WINAPI NTSTATUS tt_NtRollbackTransaction(HANDLE h, BOOLEAN wait)
 {
-    (void)wait;
-    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_TX) return ST_OBJECT_TYPE_MISMATCH;
-    auto *t = (tx_state_ext *)r->u.custom.data;
-    if (t->state == 1) return ST_TX_ALREADY_COMMITTED;
-    t->state = 2;
-    return ST_OK;
+    return tt_ktm::nt_rollback_transaction(h, wait);
 }
 
 static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, void *info, ULONG len)

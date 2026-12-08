@@ -23,7 +23,8 @@ typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SI
 
 /* Windows 10 2004-22H2 numbers (the same on every x64 build since Windows 8 for these) */
 enum { N_WAIT_SINGLE = 0x04, N_CLOSE = 0x0F, N_ALLOC = 0x18, N_QUERY_PROCESS = 0x19, N_FREE = 0x1E, N_QUERY_VM = 0x23,
-       N_UNIMPL_SYS = 0x96 /* NtCommitComplete */, N_YIELD = 0x46 };
+       N_COMMIT_COMPLETE = 0x96 /* NtCommitComplete (implemented in Wave 8) */, N_YIELD = 0x46,
+       N_OUT_OF_RANGE = 0x1DA /* 474: first slot past 0x000..0x1D9 (all 474 ntdll syscalls implemented) */ };
 
 static unsigned char *code;   /* RWX scratch for generated stubs */
 static void *emit(size_t at, const unsigned char *b, size_t n)
@@ -35,6 +36,7 @@ static void *emit(size_t at, const unsigned char *b, size_t n)
 
 typedef NTSTATUS (WINAPI *f0)(void);
 typedef NTSTATUS (WINAPI *f1)(HANDLE);
+typedef NTSTATUS (WINAPI *f2)(HANDLE, void *);
 typedef NTSTATUS (WINAPI *f3)(HANDLE, BOOLEAN, void *);
 typedef NTSTATUS (WINAPI *f4)(HANDLE, void **, SIZE_T *, ULONG);
 typedef NTSTATUS (WINAPI *f5)(HANDLE, ULONG, void *, ULONG, ULONG *);
@@ -84,7 +86,7 @@ static void *raw_stub_args(size_t slot, DWORD n, int args)
     return emit(slot * 64, b, sizeof b);
 }
 static const int nargs_of[] = { [N_WAIT_SINGLE] = 3, [N_CLOSE] = 1, [N_ALLOC] = 6, [N_QUERY_PROCESS] = 5, [N_FREE] = 4,
-                                 [N_QUERY_VM] = 6, [N_UNIMPL_SYS] = 0 /* called without */, [N_YIELD] = 0 };
+                                 [N_QUERY_VM] = 6, [N_COMMIT_COMPLETE] = 2, [N_YIELD] = 0 };
 /* the stub pops what the test's call passes: nothing for the numbers that must fail */
 static void *raw_stub(size_t slot, DWORD n) { return raw_stub_args(slot, n, !(n & 0x1000) && (n & 0xFFF) < sizeof nargs_of / sizeof nargs_of[0] ? nargs_of[n & 0xFFF] : 0); }
 #endif
@@ -136,13 +138,14 @@ static void test_calls(const char *how, void *(*make)(size_t, DWORD))
     /* NtYieldExecution: no arguments */
     st = ((f0)make(6, N_YIELD))();
     CHECK(st == ST_SUCCESS || st == 0x40000024 /* STATUS_NO_YIELD_PERFORMED */);
-    /* a number past the table, past the second service table (win32k, win32u's): STATUS_INVALID_SYSTEM_SERVICE */
+    /* a number past the table (0x1DA = first past 474/474, 0x0FFF, 0x1FFF): STATUS_INVALID_SYSTEM_SERVICE */
+    CHECKX(((f0)make(7, N_OUT_OF_RANGE))(), ST_INVALID_SYSTEM_SERVICE);
     CHECKX(((f0)make(7, 0x0FFF))(), ST_INVALID_SYSTEM_SERVICE);
     CHECKX(((f0)make(7, 0x1FFF))(), ST_INVALID_SYSTEM_SERVICE);
     /* bits above 13 are not the number's (Windows' kernel looks at bits 0-12) */
     CHECKX(((f1)make(8, 0x30000 | N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
-    /* a Windows system call Titania does not implement (NtCommitComplete): STATUS_NOT_IMPLEMENTED */
-    CHECKX(((f0)make(7, N_UNIMPL_SYS))(), ST_NOT_IMPLEMENTED);
+    /* NtCommitComplete (0x96) is now implemented (474/474 ntdll syscalls wired): invalid handle -> ST_INVALID_HANDLE */
+    CHECKX(((f2)make(7, N_COMMIT_COMPLETE))((HANDLE)(ULONG_PTR)0x7FFFFFF0, NULL), ST_INVALID_HANDLE);
 }
 
 static DWORD WINAPI thread_calls(void *p)
@@ -226,12 +229,12 @@ static void test_stubs(void)
     }
     /* NtContinue with a NULL context: STATUS_ACCESS_VIOLATION */
     CHECKX(((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))GetProcAddress(nt, "NtContinue"))(NULL, FALSE), (NTSTATUS)0xC0000005);
-    /* a number Titania does not implement has its export and stub too (NtCommitComplete, 0x96), as on Windows */
+    /* NtCommitComplete (0x96) has its export and stub too, now wired (474/474 ntdll syscalls implemented) */
     unsigned char *a = (unsigned char *)GetProcAddress(nt, "ZwCommitComplete");
     CHECK(a != NULL && a == (unsigned char *)GetProcAddress(nt, "NtCommitComplete") && dir_lookup(nt, "ZwCommitComplete") == a);
     if (a) {
         CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x96\x00\x00\x00", 8));
-        CHECKX(((f0)a)(), ST_NOT_IMPLEMENTED);
+        CHECKX(((f2)a)((HANDLE)(ULONG_PTR)0x7FFFFFF0, NULL), ST_INVALID_HANDLE);
     }
     /* SysWhispers2 / FreshyCalls: the Zw exports sorted by address, the index is the number (every number up to
      * the last has one; NtQuerySystemTime's export, 0x5A, is not a stub but keeps its place) */
@@ -241,10 +244,13 @@ static void test_stubs(void)
     DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
     WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
     static unsigned char *zw[1024]; size_t nz = 0;
-    for (DWORD i = 0; i < ed->NumberOfNames && nz < 1024; i++)
-        if (!strncmp((char *)b + names[i], "Zw", 2)) zw[nz++] = b + funcs[ords[i]];
+    for (DWORD i = 0; i < ed->NumberOfNames && nz < 1024; i++) {
+        const char *en = (char *)b + names[i];
+        /* ZwGetPlugPlayEvent is a legacy pre-Vista non-SSN export (Wave 6), not in Win10's 0x000..0x1D9 table */
+        if (!strncmp(en, "Zw", 2) && strcmp(en, "ZwGetPlugPlayEvent")) zw[nz++] = b + funcs[ords[i]];
+    }
     for (size_t i = 1; i < nz; i++) for (size_t j = i; j && zw[j - 1] > zw[j]; j--) { unsigned char *t = zw[j]; zw[j] = zw[j - 1]; zw[j - 1] = t; }
-    CHECK(nz > 0x1C0);   /* Windows 10 19041: 0x1D6 numbers */
+    CHECKX(nz, 474);   /* Windows 10 19045: all 474/474 numbers 0x000..0x1D9 wired */
     int bad = 0;
     for (size_t i = 0; i < nz; i++) {
         DWORD num;
@@ -1503,12 +1509,24 @@ static void test_sysret_regs(void)
         CHECKX(p.r11, p.efl);
     }
 
-    /* 3. Unimplemented syscall (NtCommitComplete) */
-    run_sysret_probe(N_UNIMPL_SYS, 0, 0, f1, 0, &p);
-    CHECKX(p.status, ST_NOT_IMPLEMENTED);
+    /* 3. NtCommitComplete (0x96, now wired) + unimplemented win32k NTSTATUS syscall */
+    run_sysret_probe(N_COMMIT_COMPLETE, 0x7FFFFFF0, 0, f1, 0, &p);
+    CHECKX(p.status, ST_INVALID_HANDLE);
     CHECKX(p.rcx, p.want_rip);
     CHECKX(p.r11 & mask, f1);
     CHECKX(p.efl & mask, f1);
+    {
+        HMODULE w32 = LoadLibraryA("win32u.dll");
+        unsigned char *dc = w32 ? (unsigned char *)GetProcAddress(w32, "NtDCompositionBeginFrame") : NULL;
+        if (dc) {
+            DWORD n_dc = 0; memcpy(&n_dc, dc + 4, 4);
+            run_sysret_probe(n_dc, 0, 0, f1, 0, &p);
+            CHECKX(p.status, ST_NOT_IMPLEMENTED);
+            CHECKX(p.rcx, p.want_rip);
+            CHECKX(p.r11 & mask, f1);
+            CHECKX(p.efl & mask, f1);
+        }
+    }
 
     /* 4. Invalid SSN (0x0FFF -> STATUS_INVALID_SYSTEM_SERVICE) */
     run_sysret_probe(0x0FFF, 0, 0, f1, 0, &p);

@@ -662,10 +662,10 @@ static void test_ntdll_subsystems(void)
     HANDLE tx1 = NULL, tx2 = NULL;
     CHECK(pCTx(&tx1, 0x12003F, NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == 0 && tx1 != NULL, "NtCreateTransaction 1");
     CHECK(pCommit(tx1, TRUE) == 0, "NtCommitTransaction");
-    CHECK(pRollback(tx1, TRUE) == (NTSTATUS)0xC0190005, "NtRollbackTransaction after commit");
+    CHECK(pRollback(tx1, TRUE) == (NTSTATUS)0xC0190016, "NtRollbackTransaction after commit");
     CHECK(pCTx(&tx2, 0x12003F, NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == 0 && tx2 != NULL, "NtCreateTransaction 2");
     CHECK(pRollback(tx2, TRUE) == 0, "NtRollbackTransaction");
-    CHECK(pCommit(tx2, TRUE) == (NTSTATUS)0xC0190006, "NtCommitTransaction after rollback");
+    CHECK(pCommit(tx2, TRUE) == (NTSTATUS)0xC0190015, "NtCommitTransaction after rollback");
     CHECK(pCommit((HANDLE)(LONG_PTR)-1, TRUE) == (NTSTATUS)0xC0000024, "NtCommitTransaction pseudo-handle");
     CloseHandle(tx1); CloseHandle(tx2);
 

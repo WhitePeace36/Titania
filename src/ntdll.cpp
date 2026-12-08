@@ -2288,6 +2288,11 @@ static const char *object_type_name(const tt_object *o)
         if (o->u.custom.kind == 0x50524F46) return "Profile";
         if (o->u.custom.kind == 0x53455353) return "Session";
         if (o->u.custom.kind == 0x50414354) return "ActivityReference";
+        if (o->u.custom.kind == 'T') return "TmTx";
+        if (o->u.custom.kind == 'M') return "TmTm";
+        if (o->u.custom.kind == 'R') return "TmRm";
+        if (o->u.custom.kind == 'E') return "TmEn";
+        if (o->u.custom.kind == 0x52545831) return "RegistryTransaction";
         return "Unknown";
     default: return "Unknown";
     }
@@ -3426,7 +3431,7 @@ static NTSTATUS_ tx_ref_opt(HANDLE tx)
     if (tt_is_pseudo_handle(tx)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref tr = tt::handle(tx, 0);
     if (!tr) return ST_INVALID_HANDLE;
-    if (tr->type != TT_OBJ_CUSTOM || tr->u.custom.kind != 'T') return ST_OBJECT_TYPE_MISMATCH;
+    if (tr->type != TT_OBJ_CUSTOM || (tr->u.custom.kind != 'T' && tr->u.custom.kind != 0x52545831)) return ST_OBJECT_TYPE_MISMATCH;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)

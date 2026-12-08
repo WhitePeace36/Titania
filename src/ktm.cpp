@@ -5,6 +5,7 @@
  * storage), so CommitTransaction succeeds and RollbackTransaction reports ERROR_NOT_SUPPORTED.
  */
 #include "titania.h"
+#include "ktm_internal.h"
 #include <atomic>
 #include <cstring>
 #include <mutex>
@@ -13,6 +14,26 @@
 #include <vector>
 
 namespace {
+
+using tt_ktm::KtmGuid;
+using tt_ktm::KtmGuidKey;
+using tt_ktm::KtmGuidKeyHash;
+using tt_ktm::KtmRef;
+using tt_ktm::KtmRegistry;
+using tt_ktm::TRANSACTION_NOTIFICATION_;
+using tt_ktm::enlist_destroy;
+using tt_ktm::enlist_state;
+using tt_ktm::guid_key;
+using tt_ktm::ktm_reg;
+using tt_ktm::make_guid;
+using tt_ktm::reg_erase_if_match_locked;
+using tt_ktm::reg_insert_locked;
+using tt_ktm::rm_destroy;
+using tt_ktm::rm_state;
+using tt_ktm::tm_destroy;
+using tt_ktm::tm_state;
+using tt_ktm::tx_destroy;
+using tt_ktm::tx_state;
 
 constexpr DWORD KTM_ERR_INVALID_PARAMETER             = 87u;
 constexpr DWORD KTM_ERR_NOT_SUPPORTED                 = 50u;
@@ -26,51 +47,6 @@ constexpr DWORD KTM_ERR_TRANSACTION_NOT_ACTIVE        = 6701u;
 constexpr DWORD KTM_ERR_ENLISTMENT_NOT_SUPERIOR       = 6715u;
 constexpr DWORD KTM_ERR_TIMEOUT                       = 1460u;
 
-struct KtmGuid {
-    DWORD Data1;
-    WORD  Data2;
-    WORD  Data3;
-    BYTE  Data4[8];
-};
-static_assert(sizeof(KtmGuid) == 16);
-
-struct KtmGuidKey {
-    uint64_t lo, hi;
-    bool operator==(const KtmGuidKey &o) const { return lo == o.lo && hi == o.hi; }
-};
-struct KtmGuidKeyHash {
-    size_t operator()(const KtmGuidKey &k) const {
-        return std::hash<uint64_t>{}(k.lo) ^ (std::hash<uint64_t>{}(k.hi) * 0x9e3779b97f4a7c15ULL);
-    }
-};
-
-static KtmGuidKey guid_key(const KtmGuid &g)
-{
-    KtmGuidKey k{};
-    memcpy(&k.lo, &g, 8);
-    memcpy(&k.hi, (const BYTE *)&g + 8, 8);
-    return k;
-}
-
-static KtmGuid make_guid()
-{
-    static std::atomic<uint64_t> seq{1};
-    uint64_t n = seq.fetch_add(1, std::memory_order_relaxed);
-    KtmGuid g{};
-    g.Data1 = (DWORD)(0x4B544D00u ^ (n & 0xFFFFFFFFu));
-    g.Data2 = (WORD)((n >> 32) & 0xFFFFu);
-    g.Data3 = (WORD)(0x4000u | ((n >> 48) & 0x0FFFu));
-    g.Data4[0] = 0x80u;
-    g.Data4[1] = 0x4Bu;
-    g.Data4[2] = 0x54u;
-    g.Data4[3] = 0x4Du;
-    g.Data4[4] = (BYTE)(n & 0xFFu);
-    g.Data4[5] = (BYTE)((n >> 8) & 0xFFu);
-    g.Data4[6] = (BYTE)((n >> 16) & 0xFFu);
-    g.Data4[7] = (BYTE)((n >> 24) & 0xFFu);
-    return g;
-}
-
 static bool read_optional_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 1024)
 {
     out.clear();
@@ -81,149 +57,10 @@ static bool read_optional_wstr(const WCHAR *s, std::u16string &out, size_t max_c
     return true;
 }
 
-struct tx_state {
-    DWORD state = 0;      /* 0 active, 1 committed, 2 rolled back */
-    KtmGuid id{};
-    DWORD iso = 0;
-    DWORD isof = 0;
-    DWORD timeout = 0;
-    std::u16string desc;
-};
-
-struct tm_state {
-    KtmGuid id{};
-    std::u16string log_name;
-    ULONG create_opts = 0;
-    ULONG commit_strength = 0;
-    int64_t vclock = 1;
-    bool recovered = false;
-    bool volatile_tm = true;
-};
-
-struct rm_state {
-    KtmGuid id{};
-    KtmGuid tm_id{};
-    std::u16string desc;
-    DWORD create_opts = 0;
-    bool recovered = false;
-    HANDLE iocp = nullptr;
-    ULONG_PTR iocp_key = 0;
-};
-
-struct enlist_state {
-    KtmGuid id{};
-    KtmGuid rm_id{};
-    KtmGuid tx_id{};
-    DWORD mask = 0;
-    DWORD create_opts = 0;
-    void *key = nullptr;
-    DWORD phase = 0; /* 0 active, 1 preprepared, 2 prepared, 3 committed, 4 rolledback, 5 readonly */
-    std::vector<BYTE> recovery_info;
-};
-
-struct KtmRegistry {
-    std::mutex mu;
-    std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> txs;
-    std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> tms;
-    std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> rms;
-    std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> enlists;
-};
-
-KtmRegistry &ktm_reg()
-{
-    static KtmRegistry r;
-    return r;
-}
-
-struct TRANSACTION_NOTIFICATION_ {
-    void               *TransactionKey;
-    ULONG               TransactionNotification;
-    alignas(8) int64_t  TmVirtualClock;
-    ULONG               ArgumentLength;
-};
-static_assert(sizeof(TRANSACTION_NOTIFICATION_) == (TT_64 ? 32 : 24), "TRANSACTION_NOTIFICATION ABI size");
-
 constexpr size_t KTM_OVERLAPPED_SIZE = sizeof(ULONG_PTR) * 3 + 8; /* 32 on x64, 20 on i386 */
 static_assert(KTM_OVERLAPPED_SIZE == (TT_64 ? 32 : 20), "OVERLAPPED ABI size");
 
-template <class T>
-struct KtmRef {
-    tt::Ref obj;
-    T *ptr = nullptr;
-    explicit operator bool() const { return ptr != nullptr; }
-    T *operator->() const { return ptr; }
-};
-
-/* Try to insert o into map[key]; fail with false if a live object already owns key. */
-static bool reg_insert_locked(std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> &m,
-                              const KtmGuid &id, tt_object *o)
-{
-    KtmGuidKey k = guid_key(id);
-    auto it = m.find(k);
-    if (it != m.end()) {
-        if (__atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0)
-            return false;
-        it->second = o;
-        return true;
-    }
-    m.emplace(k, o);
-    return true;
-}
-
-/* Erase map[key] only if it still points to this exact state object p (H1). */
-static void reg_erase_if_match_locked(std::unordered_map<KtmGuidKey, tt_object *, KtmGuidKeyHash> &m,
-                                      const KtmGuid &id, void *p)
-{
-    auto it = m.find(guid_key(id));
-    if (it != m.end() && it->second->u.custom.data == p)
-        m.erase(it);
-}
-
 } // namespace
-
-static void tx_destroy(void *p)
-{
-    auto *t = (tx_state *)p;
-    if (t) {
-        auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
-        reg_erase_if_match_locked(reg.txs, t->id, p);
-        delete t;
-    }
-}
-
-static void tm_destroy(void *p)
-{
-    auto *m = (tm_state *)p;
-    if (m) {
-        auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
-        reg_erase_if_match_locked(reg.tms, m->id, p);
-        delete m;
-    }
-}
-
-static void rm_destroy(void *p)
-{
-    auto *r = (rm_state *)p;
-    if (r) {
-        auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
-        reg_erase_if_match_locked(reg.rms, r->id, p);
-        delete r;
-    }
-}
-
-static void enlist_destroy(void *p)
-{
-    auto *e = (enlist_state *)p;
-    if (e) {
-        auto &reg = ktm_reg();
-        std::lock_guard<std::mutex> lk(reg.mu);
-        reg_erase_if_match_locked(reg.enlists, e->id, p);
-        delete e;
-    }
-}
 
 static KtmRef<tx_state> tx_get(HANDLE h)
 {
@@ -296,6 +133,8 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
     t->iso = iso;
     t->isof = isof;
     t->timeout = timeout;
+    t->timeout_100ns = timeout ? -((int64_t)timeout * 10000LL) : 0;
+    t->create_seq = tt_ktm::next_tx_seq();
     t->desc = std::move(dstr);
     o->u.custom.kind = 'T';
     o->u.custom.data = t;
@@ -366,10 +205,15 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
 {
     auto t = tx_get(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
-    if (t->state == 2) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_ABORTED); return FALSE; }
-    t->state = 1;
+    KtmGuid tx_id{};
+    {
+        auto &reg = ktm_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        if (t->state == 2) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_ABORTED); return FALSE; }
+        t->state = 1;
+        tx_id = t->id;
+    }
+    tt_ktm::tx_notify_enlistments(tx_id, tt_ktm::NOTIFY_COMMIT, 1);
     return TRUE;
 }
 
@@ -478,6 +322,7 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
     }
     auto *m = new tm_state();
     m->id = make_guid();
+    m->log_id = make_guid();
     m->log_name = std::move(lname);
     m->create_opts = create_opts;
     m->commit_strength = commit_strength;
@@ -891,6 +736,7 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
     }
     auto *e = new enlist_state();
     e->id = make_guid();
+    e->tm_id = r->tm_id;
     e->rm_id = r->id;
     e->tx_id = t->id;
     e->mask = notif_mask;
