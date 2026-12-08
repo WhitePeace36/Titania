@@ -141,10 +141,14 @@ for f, s in text.items():
         macros[m.group(1)] = m.group(2).replace('\\\n', ' ')
 
 
+def is_export_macro(val):
+    return 'TT_X' in val or 'WS_X' in val or bool(re.search(r'\{\s*"[^"]+"\s*,', val))
+
+
 def expand(body, depth=0):
     if depth > 4:
         return body
-    return re.sub(r'\b([A-Z][A-Z0-9_]{3,})\b', lambda m: expand(macros[m.group(1)], depth + 1) if m.group(1) in macros and 'TT_X' in macros[m.group(1)] else m.group(0), body)
+    return re.sub(r'\b([A-Z][A-Z0-9_]{3,})\b', lambda m: expand(macros[m.group(1)], depth + 1) if m.group(1) in macros and is_export_macro(macros[m.group(1)]) else m.group(0), body)
 
 
 def iter_tt_exports(s):
@@ -269,6 +273,26 @@ def lookup(d, name):
     if d == 'kernelbase':
         for dll in ('shlwapi', 'psapi', 'version', 'wmi'):
             r = lookup(dll, name)
+            if r: return r
+        if name.startswith(('Char', 'IsChar')) or name in ('LoadStringA', 'LoadStringW'):
+            r = tables.get('user32', {}).get(name)
+            if r: return r
+        if name in ('CommandLineToArgvW', 'SHCoCreateInstance'):
+            r = tables.get('shell32', {}).get(name)
+            if r: return r
+        if name in ('DsCrackNamesW', 'DsFreeDomainControllerInfoW', 'DsFreeNameResultW',
+                    'DsFreePasswordCredentials', 'DsGetDomainControllerInfoW',
+                    'DsMakePasswordCredentialsW', 'DsUnBindW'):
+            r = tables.get('ntdsapi', {}).get(name)
+            if r: return r
+        if name in ('InternetTimeFromSystemTimeA', 'InternetTimeFromSystemTimeW',
+                    'InternetTimeToSystemTimeA', 'InternetTimeToSystemTimeW'):
+            r = tables.get('wininet', {}).get(name)
+            if r: return r
+        if name in ('__wgetmainargs', '_amsg_exit', '_c_exit', '_cexit', '_exit',
+                    '_initterm', '_initterm_e', '_invalid_parameter', '_onexit',
+                    '_purecall', '_time64', 'atexit', 'exit', 'time', 'wprintf'):
+            r = tables.get('msvcrt', {}).get(name)
             if r: return r
     if d == 'comctl32_v6':   # Wine's side-by-side build; Titania's comctl32 is the v6 one (actctx.cpp)
         return lookup('comctl32', name)

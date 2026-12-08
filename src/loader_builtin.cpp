@@ -718,6 +718,43 @@ bool tt_loader::ntdll_has_zw_alias(const char *nt_name)
     return nt_name && nt_name[0] == 'N' && nt_name[1] == 't' && nt_name[2] >= 'A' && nt_name[2] <= 'Z' &&
            strcmp(nt_name, "NtCurrentTeb") && strcmp(nt_name, "NtGetTickCount");
 }
+/* Exact cross-DLL allowlists for kernelbase forwards (shared with visit_base_sources in loader.cpp
+ * so synthetic PE EAT and builtin_lookup_uncached stay 100% identical with zero group leakage). */
+namespace tt_loader {
+bool kernelbase_ntdsapi_name(const char *n)
+{
+    static const char *const exact[] = {
+        "DsCrackNamesW", "DsFreeDomainControllerInfoW", "DsFreeNameResultW",
+        "DsFreePasswordCredentials", "DsGetDomainControllerInfoW",
+        "DsMakePasswordCredentialsW", "DsUnBindW",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+bool kernelbase_wininet_name(const char *n)
+{
+    static const char *const exact[] = {
+        "InternetTimeFromSystemTimeA", "InternetTimeFromSystemTimeW",
+        "InternetTimeToSystemTimeA", "InternetTimeToSystemTimeW",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+bool kernelbase_shell32_name(const char *n)
+{
+    return !strcmp(n, "CommandLineToArgvW") || !strcmp(n, "SHCoCreateInstance");
+}
+bool kernelbase_msvcrt_name(const char *n)
+{
+    static const char *const exact[] = {
+        "__wgetmainargs", "_amsg_exit", "_c_exit", "_cexit", "_exit",
+        "_initterm", "_initterm_e", "_invalid_parameter", "_onexit",
+        "_purecall", "_time64", "atexit", "exit", "time", "wprintf",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+}
 static void *builtin_lookup_uncached(const char *dll, const char *lname, const char *func)
 {
     if (is_apiset_name(lname)) {
@@ -736,7 +773,8 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
             if (ntdll_has_zw_alias(nt)) fn = builtin_lookup_name(dll, nt);
         }
     }
-    /* kernelbase (Windows 8+) also exports shlwapi path/string, psapi, version, wmi ETW, and user32 Char* functions */
+    /* kernelbase (Windows 8+) also exports shlwapi path/string, psapi, version, wmi ETW, user32 Char*,
+     * shell32 CommandLineToArgvW/SHCoCreateInstance, ntdsapi Ds*, wininet InternetTime*, and MinWin CRT */
     if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#' && !is_per_dll_export(func)) {
         fn = builtin_lookup_own_only("shlwapi", func);
         if (!fn) fn = builtin_lookup_own_only("psapi", func);
@@ -744,8 +782,14 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
         if (!fn) fn = builtin_lookup_own_only("wmi", func);
         if (!fn && (!strncmp(func, "Char", 4) || !strncmp(func, "IsChar", 6) || !strcmp(func, "LoadStringA") || !strcmp(func, "LoadStringW")))
             fn = builtin_lookup_own_only("user32", func);
-        if (!fn && !strcmp(func, "CommandLineToArgvW"))
+        if (!fn && kernelbase_shell32_name(func))
             fn = builtin_lookup_own_only("shell32", func);
+        if (!fn && kernelbase_ntdsapi_name(func))
+            fn = builtin_lookup_own_only("ntdsapi", func);
+        if (!fn && kernelbase_wininet_name(func))
+            fn = builtin_lookup_own_only("wininet", func);
+        if (!fn && kernelbase_msvcrt_name(func))
+            fn = builtin_lookup_own_only("msvcrt", func);
     }
     /* Windows 8+ Uniscribe in gdi32, BCrypt* in ncrypt, mswsock exports in wsock32, propsys exports in urlmon */
     if (!fn && !strcmp(lname, "gdi32") && (!strncmp(func, "Script", 6) || !strcmp(func, "LpkPresent"))) fn = builtin_lookup_own_only("usp10", func);

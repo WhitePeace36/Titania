@@ -460,3 +460,4 @@ src/ntdll_csr.cpp       ^(ntdll_wave6_534|ntdll|rtl|p3_ntdll_452|export_parity|b
 src/ntdll_memstream.cpp ^(ntdll_wave6_534|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
 src/ntdll_propset.cpp   ^(ntdll_wave6_534|ntdll|rtl|registry|p3_ntdll_452|export_parity|builtin)\b
 tests/ntdll_wave6_534.c ^ntdll_wave6_534\b
+tests/base_fwd_538.c ^base_fwd_538\b

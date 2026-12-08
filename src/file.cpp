@@ -926,7 +926,7 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     tt::Ref fobj, eobj;
     if (NTSTATUS vst = nt_file_validate_handle(h, true, fobj)) return vst;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
+    if (!tt_probe_write_iosb(io, &pst)) return pst;
     int64_t off_val = 0;
     bool has_off = off != nullptr;
     if (has_off && !tt_probe_read_i64(off, &off_val, &pst)) return pst;
@@ -958,7 +958,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     tt::Ref fobj, eobj;
     if (NTSTATUS vst = nt_file_validate_handle(h, false, fobj)) return vst;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
+    if (!tt_probe_write_iosb(io, &pst)) return pst;
     int64_t off_val = 0;
     bool has_off = off != nullptr;
     if (has_off && !tt_probe_read_i64(off, &off_val, &pst)) return pst;

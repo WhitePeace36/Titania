@@ -429,9 +429,11 @@ static bool kernelbase_ntdll_name(const char *n)
     return (!strncmp(n, "Etw", 3) && n[3] >= 'A' && n[3] <= 'Z') ||
            !strcmp(n, "__chkstk") || !strcmp(n, "__C_specific_handler") || !strcmp(n, "_local_unwind");
 }
-static bool kernelbase_shell32_name(const char *n)
-{
-    return !strcmp(n, "CommandLineToArgvW");
+namespace tt_loader {
+bool kernelbase_ntdsapi_name(const char *n);
+bool kernelbase_wininet_name(const char *n);
+bool kernelbase_shell32_name(const char *n);
+bool kernelbase_msvcrt_name(const char *n);
 }
 static bool urlmon_propsys_name(const char *n)
 {
@@ -465,7 +467,10 @@ static void visit_base_sources(const char *lname, F &&fn)
         fn("wmi", (bool (*)(const char *))nullptr);
         fn("shlwapi", (bool (*)(const char *))nullptr);
         fn("user32", kernelbase_user32_name);
-        fn("shell32", kernelbase_shell32_name);
+        fn("shell32", tt_loader::kernelbase_shell32_name);
+        fn("ntdsapi", tt_loader::kernelbase_ntdsapi_name);
+        fn("wininet", tt_loader::kernelbase_wininet_name);
+        fn("msvcrt", tt_loader::kernelbase_msvcrt_name);
         fn("ntdll", kernelbase_ntdll_name);
     }
 }

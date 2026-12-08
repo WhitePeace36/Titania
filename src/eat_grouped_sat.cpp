@@ -84,7 +84,9 @@ constexpr DWORD ERR_INSUFFICIENT_BUF_    = 122;
 constexpr DWORD ERR_INVALID_LEVEL_       = 124;
 constexpr DWORD ERR_NO_MORE_ITEMS_       = 259;
 constexpr DWORD ERR_NOT_FOUND_           = 1168;
+constexpr DWORD ERR_INVALID_SD_          = 1338;
 constexpr DWORD ERR_INVALID_DATA_        = 13;
+constexpr DWORD ERR_RPC_PROTSEQ_NOT_SUPP_ = 1703;
 constexpr DWORD ERR_RPC_UNAVAIL_         = 1722;
 
 struct sat_unicode_string {
@@ -2970,15 +2972,146 @@ static WINAPI DWORD tt_LocalRpcBindingSetAuthInfoEx(void *binding, const WCHAR *
     return ERR_CALL_NOT_IMPL_;
 }
 
+struct LocalRpcSecPolicy {
+    std::vector<uint8_t> sd;
+    DWORD flags;
+};
+
+struct IdpEnumCtx {
+    DWORD flags;
+    size_t index;
+};
+
+std::mutex g_local_rpc_sec_mu;
+std::map<uintptr_t, LocalRpcSecPolicy> g_local_rpc_if_sec;
+std::map<std::pair<std::u16string, std::u16string>, LocalRpcSecPolicy> g_local_rpc_protseq_sec;
+
+std::mutex g_idp_enum_mu;
+std::map<uintptr_t, IdpEnumCtx> g_idp_enum_ctxs;
+uintptr_t g_idp_enum_next_id = 0x49440001u;
+
+bool sechost_probe_sid_or_acl(const uint8_t *p, bool is_sid, size_t *out_len)
+{
+    if (!tt_mem_readable(p, 8)) return false;
+    if (is_sid) {
+        uint8_t sub_cnt = p[1];
+        if (sub_cnt > 15) return false;
+        size_t len = 8u + 4u * (size_t)sub_cnt;
+        if (!tt_mem_readable(p, len)) return false;
+        *out_len = len;
+        return true;
+    }
+    WORD acl_sz = 0;
+    memcpy(&acl_sz, p + 2, 2);
+    if (acl_sz < 8) return false;
+    if (!tt_mem_readable(p, acl_sz)) return false;
+    *out_len = acl_sz;
+    return true;
+}
+
+bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
+{
+    out.clear();
+    if (!sd || !tt_mem_readable(sd, 4)) return false;
+    uint8_t rev = 0;
+    WORD ctrl = 0;
+    memcpy(&rev, sd, 1);
+    memcpy(&ctrl, (const uint8_t *)sd + 2, 2);
+    if (rev != 1) return false;
+    auto fn_valid = SAT_API("advapi32", IsValidSecurityDescriptor, BOOL, const void *);
+    if (!fn_valid) return false;
+    if (ctrl & 0x8000u) { /* SE_SELF_RELATIVE */
+        if (!tt_mem_readable(sd, 20)) return false;
+        const uint8_t *base = (const uint8_t *)sd;
+        size_t max_end = 20;
+        for (int i = 0; i < 4; i++) {
+            DWORD off = 0;
+            memcpy(&off, base + 4 + 4 * i, 4);
+            if (!off) continue;
+            if (off < 20 || (off & 3u) != 0 || off > 0x100000u) return false;
+            size_t plen = 0;
+            if (!sechost_probe_sid_or_acl(base + off, i < 2, &plen)) return false;
+            if (plen > 0x100000u - (size_t)off) return false;
+            if ((size_t)off + plen > max_end) max_end = (size_t)off + plen;
+        }
+        if (!fn_valid(sd)) return false;
+        out.assign(base, base + max_end);
+        return true;
+    }
+    /* Absolute SECURITY_DESCRIPTOR: 4-byte header (+ 4-byte pad on x64) + 4 pointers. */
+    constexpr size_t ptr_off = sizeof(void *);
+    constexpr size_t abs_sz = 5 * sizeof(void *);
+    if (!tt_mem_readable(sd, abs_sz)) return false;
+    const uint8_t *base = (const uint8_t *)sd;
+    for (int i = 0; i < 4; i++) {
+        if (i == 2 && !(ctrl & 0x10u)) continue; /* SE_SACL_PRESENT */
+        if (i == 3 && !(ctrl & 0x04u)) continue; /* SE_DACL_PRESENT */
+        const uint8_t *part = nullptr;
+        memcpy(&part, base + ptr_off + (size_t)i * sizeof(void *), sizeof(part));
+        if (!part) continue;
+        size_t plen = 0;
+        if (!sechost_probe_sid_or_acl(part, i < 2, &plen)) return false;
+    }
+    if (!fn_valid(sd)) return false;
+    auto fn_make_rel = SAT_API("advapi32", MakeSelfRelativeSD, BOOL, void *, void *, DWORD *);
+    if (fn_make_rel) {
+        DWORD need = 0;
+        fn_make_rel((void *)sd, nullptr, &need);
+        if (need >= 20 && need <= 0x100000u) {
+            out.resize(need);
+            if (fn_make_rel((void *)sd, out.data(), &need)) {
+                out.resize(need);
+                return true;
+            }
+            out.clear();
+        }
+    }
+    out.assign(base, base + abs_sz);
+    return true;
+}
+
+bool sechost_known_rpc_protseq(const std::string &s)
+{
+    return ieq_ascii(s, "ncalrpc") || ieq_ascii(s, "ncacn_np") ||
+           ieq_ascii(s, "ncacn_ip_tcp") || ieq_ascii(s, "ncacn_http") ||
+           ieq_ascii(s, "ncadg_ip_udp");
+}
+
 static WINAPI DWORD tt_SetLocalRpcServerInterfaceSecurity(void *if_spec, void *sd, DWORD flags)
 {
-    (void)if_spec; (void)sd; (void)flags;
+    if (!if_spec || !tt_mem_readable(if_spec, sizeof(DWORD)))
+        return ERR_INVALID_PARAM_;
+    std::vector<uint8_t> sd_bytes;
+    if (sd && !sechost_validate_and_copy_sd(sd, sd_bytes))
+        return ERR_INVALID_SD_;
+    uintptr_t key = (uintptr_t)if_spec;
+    std::lock_guard<std::mutex> lk(g_local_rpc_sec_mu);
+    if (g_local_rpc_if_sec.size() >= 1024 && !g_local_rpc_if_sec.count(key))
+        g_local_rpc_if_sec.erase(g_local_rpc_if_sec.begin());
+    g_local_rpc_if_sec[key] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
     return ERR_OK_;
 }
 
 static WINAPI DWORD tt_SetLocalRpcServerProtseqSecurity(const WCHAR *protseq, const WCHAR *ep, void *sd, DWORD flags)
 {
-    (void)protseq; (void)ep; (void)sd; (void)flags;
+    std::u16string ps_u16;
+    if (!read_wstr(protseq, 256, ps_u16) || ps_u16.empty())
+        return ERR_INVALID_PARAM_;
+    std::string ps_ascii = u16_to_ascii(ps_u16);
+    if (!sechost_known_rpc_protseq(ps_ascii))
+        return ERR_RPC_PROTSEQ_NOT_SUPP_;
+    for (char &c : ps_ascii) c = (char)std::tolower((unsigned char)c);
+    std::u16string ep_u16;
+    if (ep && !read_wstr(ep, 512, ep_u16))
+        return ERR_INVALID_PARAM_;
+    std::vector<uint8_t> sd_bytes;
+    if (sd && !sechost_validate_and_copy_sd(sd, sd_bytes))
+        return ERR_INVALID_SD_;
+    auto key = std::make_pair(ascii_to_u16(ps_ascii), std::move(ep_u16));
+    std::lock_guard<std::mutex> lk(g_local_rpc_sec_mu);
+    if (g_local_rpc_protseq_sec.size() >= 1024 && !g_local_rpc_protseq_sec.count(key))
+        g_local_rpc_protseq_sec.erase(g_local_rpc_protseq_sec.begin());
+    g_local_rpc_protseq_sec[std::move(key)] = LocalRpcSecPolicy{ std::move(sd_bytes), flags };
     return ERR_OK_;
 }
 
@@ -2994,11 +3127,28 @@ static WINAPI DWORD tt_EtwQueryRealtimeConsumer(HANDLE h_trace, void *info, ULON
 
 static WINAPI DWORD tt_EnumerateIdentityProviders(DWORD flags, void **enum_ctx, void **info_out)
 {
-    (void)flags;
-    if (enum_ctx && !tt_mem_writable(enum_ctx, sizeof(*enum_ctx))) return ERR_INVALID_PARAM_;
-    if (info_out && !tt_mem_writable(info_out, sizeof(*info_out))) return ERR_INVALID_PARAM_;
-    if (enum_ctx) *enum_ctx = nullptr;
-    if (info_out) *info_out = nullptr;
+    if (!enum_ctx || !tt_mem_writable(enum_ctx, sizeof(*enum_ctx))) return ERR_INVALID_PARAM_;
+    if (!info_out || !tt_mem_writable(info_out, sizeof(*info_out))) return ERR_INVALID_PARAM_;
+    *info_out = nullptr;
+    void *cur = nullptr;
+    memcpy(&cur, enum_ctx, sizeof(cur));
+    std::lock_guard<std::mutex> lk(g_idp_enum_mu);
+    if (cur != nullptr) {
+        auto it = g_idp_enum_ctxs.find((uintptr_t)cur);
+        if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
+        return ERR_NO_MORE_ITEMS_;
+    }
+    if (g_idp_enum_ctxs.size() >= 1024)
+        g_idp_enum_ctxs.erase(g_idp_enum_ctxs.begin());
+    uintptr_t id = g_idp_enum_next_id++;
+    if (!id) id = g_idp_enum_next_id++;
+    while (g_idp_enum_ctxs.count(id)) {
+        id = g_idp_enum_next_id++;
+        if (!id) id = g_idp_enum_next_id++;
+    }
+    g_idp_enum_ctxs.emplace(id, IdpEnumCtx{ flags, 0 });
+    void *handle = (void *)id;
+    memcpy(enum_ctx, &handle, sizeof(handle));
     return ERR_NO_MORE_ITEMS_;
 }
 
@@ -3029,7 +3179,11 @@ static WINAPI DWORD tt_GetIdentityProviderInfoByName(const WCHAR *name, void **i
 
 static WINAPI DWORD tt_ReleaseIdentityProviderEnumContext(void *ctx)
 {
-    (void)ctx;
+    if (!ctx) return ERR_INVALID_PARAM_;
+    std::lock_guard<std::mutex> lk(g_idp_enum_mu);
+    auto it = g_idp_enum_ctxs.find((uintptr_t)ctx);
+    if (it == g_idp_enum_ctxs.end()) return ERR_INVALID_HANDLE_;
+    g_idp_enum_ctxs.erase(it);
     return ERR_OK_;
 }
 
