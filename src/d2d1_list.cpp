@@ -463,8 +463,10 @@ struct Measure final : SinkT<Measure> {
     }
     HRESULT WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *) override
     {
-        /* shortcut: the box around any cap, up to half a stroke width too big; exact bounds need the stroked outline */
-        float h = fabsf(w) / 2;
+        /* shortcut: the box around a square cap (its corners stick out of a slanted line), too big for the others;
+         * exact bounds need the stroked outline */
+        float dx = fabsf(p1.x - p0.x), dy = fabsf(p1.y - p0.y), d = hypotf(dx, dy);
+        float h = fabsf(w) / 2 * (d > 0 ? (dx + dy) / d : 1);
         return put(bounds_of(xf(), { fminf(p0.x, p1.x) - h, fminf(p0.y, p1.y) - h, fmaxf(p0.x, p1.x) + h, fmaxf(p0.y, p1.y) + h }));
     }
     HRESULT WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *s) override { return stroked(g, w, s); }

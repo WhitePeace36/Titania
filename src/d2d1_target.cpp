@@ -1112,7 +1112,8 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     FLock l(dev->factory);
     RT *r = rt_of(rto);
     if (!r) return E_INVALIDARG;
-    if (!r->target || !r->target->tex) return D2DERR_WRONG_STATE;
+    if (!r->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
+    if (!r->target->tex) return D2DERR_WRONG_STATE;
     if (r->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (r->target->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     D2D1_RECT_U s = src ? *src : D2D1_RECT_U{ 0, 0, r->width(), r->height() };
@@ -1678,21 +1679,26 @@ template <class I> struct DCFront : RTFront<I> {
     template <class F> void as_image(const Mat &world, const D2D1_RECT_F *rect, const D2D1_RECT_F *bounds, bool layer, UINT32 composite, F draw)
     {
         Mat xf = r->xf;
-        bool bounded = composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY, turned = world._12 != 0 || world._21 != 0;
-        size_t depth = r->clips.size();
+        bool bounded = composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY, mask = rect && (world._12 != 0 || world._21 != 0);
+        size_t depth = r->clips.size(), pushed = 0;
+        static const D2D1_RECT_F everything = { -INFINITY, -INFINITY, INFINITY, INFINITY };
+        D2D1_LAYER_PARAMETERS lp = { rect && !mask ? *rect : everything, nullptr, r->aa, IDENTITY, 1, nullptr, 0 };
         r->xf = world;
-        if (bounded) r->push_clip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
-        if (layer || (rect && turned)) {
-            static const D2D1_RECT_F everything = { -INFINITY, -INFINITY, INFINITY, INFINITY };
-            D2D1_LAYER_PARAMETERS lp = { rect && !turned ? *rect : everything, nullptr, r->aa, IDENTITY, 1, nullptr, 0 };
+        if (bounded) { r->push_clip(bounds, D2D1_ANTIALIAS_MODE_ALIASED); pushed++; }
+        /* a turned rectangle is the mask of a layer, which only touches the mask's box; the composite modes
+         * also change what is around it and need a layer without one */
+        if (composite || (layer && !mask)) { r->push_layer(&lp, nullptr, r->dev->composite_blend(composite)); pushed++; }
+        else if (rect && !mask) { r->push_clip(rect, r->aa); pushed++; }
+        if (mask) {
             ID2D1RectangleGeometry *g = nullptr;
-            if (rect && turned && SUCCEEDED(r->factory->CreateRectangleGeometry(rect, &g))) lp.geometricMask = g;
-            r->push_layer(&lp, nullptr, r->dev->composite_blend(composite));
+            r->factory->CreateRectangleGeometry(rect, &g);
+            lp.geometricMask = g;
+            r->push_layer(&lp, nullptr);
+            pushed++;
             if (g) g->Release();
-        } else if (rect) r->push_clip(rect, r->aa);
+        }
         r->xf = xf;
-        bool ready = r->clips.size() == depth + bounded + (layer || rect);   /* a layer without memory for it: not drawn */
-        if (ready) draw();
+        if (r->clips.size() == depth + pushed) draw();   /* fewer: no memory for a layer */
         while (r->clips.size() > depth) {
             if (r->clips.back().layer) r->pop_layer();
             else r->pop_clip();
@@ -1861,7 +1867,7 @@ struct TileAxis {
                 first = fmin(fmax(floor(v0 * k) - 1, 0), all - 1);
                 hi = fmin(fmax(ceil(v1 * k) + 1, first + 1), all);
             }
-            if (hi - first <= cap) { n = (UINT32)(hi - first); return; }
+            if (hi - first <= cap) { n = (UINT32)fmax(1, hi - first); return; }   /* 0: positions doubles cannot tell apart */
             scale *= cap / (hi - first) * 0.99;
         }
     }

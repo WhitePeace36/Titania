@@ -1970,6 +1970,19 @@ static void test_command_list(void)
     ok_px(34, 1, 0xffff0000, 2);
     ok_px(38, 11, 0xff0000ff, 2);
     ok_px(38, 13, 0xffff0000, 2);
+    /* turned, with modes that also change what is around the image: transparent there */
+    for (int i = 0; i < 2; i++) {
+        hr = draw_image(dc, l, NULL, &part, i ? 3 /* DESTINATION_IN */ : 10 /* SOURCE_COPY */, &turn, 1, 1);
+        ok(hr == S_OK, "DrawImage turned, composite mode: %#lx", hr);
+        readback(tex);
+        ok_px(38, 1, i ? 0xffff0000 : 0xff00ff00, 2); ok_px(34, 1, 0, 2); ok_px(60, 60, 0, 2); ok_px(2, 2, 0, 2);
+    }
+    D2D1_RECT_F outside = { 500, 500, 510, 510 };
+    D2D1_POINT_2F off_target = { 500, 0 };
+    hr = draw_image(dc, l, &off_target, &outside, 10, &turn, 1, 1);
+    ok(hr == S_OK, "SOURCE_COPY of nothing: %#lx", hr);
+    readback(tex);
+    ok_px(30, 30, 0, 2);
     D2D1_RECT_F lb = { 0 };
     hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
     ok(hr == S_OK && lb.left == 8 && lb.top == 8 && lb.right == 24 && lb.bottom == 16, "bounds of the list: %#lx %f %f %f %f", hr, lb.left, lb.top, lb.right, lb.bottom);
@@ -2067,6 +2080,30 @@ static void test_command_list(void)
     hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
     ok(hr == S_OK && lb.left < -1e30f && lb.right > 1e30f, "bounds of Clear: %g %g", lb.left, lb.right);
     ID2D1Image_Release(l);
+
+    /* the bounds hold the corners of square caps */
+    D2D1_STROKE_STYLE_PROPERTIES sq = { D2D1_CAP_STYLE_SQUARE, D2D1_CAP_STYLE_SQUARE, 0, 0, 10, D2D1_DASH_STYLE_SOLID, 0 };
+    D2D1_POINT_2F d0 = { 20, 20 }, d1 = { 40, 40 };
+    ID2D1Factory_CreateStrokeStyle(factory, &sq, NULL, 0, &st);
+    l = list_begin(dc);
+    ID2D1RenderTarget_DrawLine(rt, d0, d1, (ID2D1Brush *)br, 10, st);
+    list_end(dc, l, target);
+    ID2D1StrokeStyle_Release(st);
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+    ok(hr == S_OK && fabsf(lb.left - 12.929f) < 0.01f && fabsf(lb.bottom - 47.071f) < 0.01f, "bounds of a slanted line: %#lx %f %f", hr, lb.left, lb.bottom);
+    ID2D1Image_Release(l);
+
+    /* a context without a bitmap has nothing to copy from */
+    bmp = bitmap(rt, 2, 2, bits);
+    l = list_begin(dc);
+    hr = ID2D1Bitmap_CopyFromRenderTarget(bmp, NULL, rt, NULL);
+    ok(hr == D2DERR_RECREATE_TARGET, "CopyFromRenderTarget from a list: %#lx", hr);
+    list_end(dc, l, NULL);
+    hr = ID2D1Bitmap_CopyFromRenderTarget(bmp, NULL, rt, NULL);
+    ok(hr == D2DERR_RECREATE_TARGET, "CopyFromRenderTarget without a target: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    ID2D1Image_Release(l);
+    ID2D1Bitmap_Release(bmp);
 
     /* misuse */
     l = list_begin(dc);
@@ -2331,6 +2368,14 @@ static void test_image_brush(void)
     ok(hr == S_OK, "a brush of 1e30 x 1e30: %#lx", hr);
     readback(tex);
     ok_px(1, 1, GRN, 2); ok_px(5, 1, BLK, 2);
+    /* so far out that neighbouring texels are the same number */
+    D2D1_MATRIX_3X2_F far_out = { 1, 0, 0, 1, -1e20f, 0 };
+    D2D1_RECT_F endless = { 0, 0, 1e30f, 8 };
+    IB_SRC(lb, &endless);
+    ID2D1Brush_SetTransform(lb, &far_out);
+    hr = fill_brush(dc, lb);
+    ok(hr == S_OK, "a brush 1e20 away: %#lx", hr);
+    ID2D1Brush_SetTransform(lb, &twice.transform);
     /* repeated and enormous: stretched from what memory allows, no failure */
     IB_EXX(lb, D2D1_EXTEND_MODE_WRAP);
     IB_SRC(lb, &huge);
