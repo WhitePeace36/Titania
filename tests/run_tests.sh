@@ -1847,6 +1847,7 @@ run "x64_thunk_prologue_516: TITANIA_DEBUG=1 (VirtualQuery is_builtin_pe_thunk_s
 run "ntdll_hook_space_518 (x64 ntdll >= 64 MiB upward VirtualAlloc headroom, 24-byte clean prologue, E9 rel32 + FF 25 detours)" "NTDLL_HOOK_SPACE_518 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_hook_space_518.exe
 run "user32_docgaps (CalculatePopupWindowPosition, EndTask, feedback settings, EvaluateProximityToPolygon, CreateDesktopEx)" "USER32_DOCGAPS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_docgaps.exe
 run "user32_hooks (SetWindowsHookEx: every type that fires, parameters, dropping, threads, chain, low-level hooks from the event thread)" "USER32_HOOKS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania user32_hooks.exe
+run "mssip32_lru_521 (mssip32.dll P1 SIP parity + crypt32 refcounted I_Crypt*Lru* cache)" "MSSIP32_LRU_521 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania mssip32_lru_521.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

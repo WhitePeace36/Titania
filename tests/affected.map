@@ -196,7 +196,7 @@ tests/dssenh.c          ^dssenh\b
 src/opencl.cpp          ^(licensing|export_parity|builtin)\b
 src/fusion.cpp          ^fusion
 src/wintrust_cat.cpp    ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|builtin|apiset_parity_447)
-src/crypt_sip.cpp       ^(Authenticode|wintrust_cryptnet|crypt32|export_parity)
+src/crypt_sip.cpp       ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|mssip32_lru_521)
 src/cryptnet.cpp        ^(wintrust_cryptnet|crypt32|export_parity|builtin)
 src/cryptdlg.cpp        ^(wintrust_cryptnet|export_parity|builtin)
 src/cryptxml.cpp        ^(wintrust_cryptnet|crypt32|export_parity|builtin)
@@ -285,7 +285,7 @@ src/shell32_fs.cpp      ^(p3_shell32_444|shfileop|shlwapi|registry|export_parity
 src/shell32_ui.cpp      ^(p3_shell32_444|filedlg|shfileop|shelldefaults|trayicon|oledrag|export_parity|builtin)\b
 tests/p3_shell32_444.c  ^p3_shell32_444\b
 src/advapi32_ext.cpp    ^(p3_sec_442|security|services|eventlog|credman|export_parity|builtin)\b
-src/crypt32_ext.cpp     ^(p3_sec_442|crypt32|Authenticode|export_parity|builtin)\b
+src/crypt32_ext.cpp     ^(p3_sec_442|crypt32|Authenticode|export_parity|builtin|mssip32_lru_521)\b
 tests/p3_sec_442.c      ^p3_sec_442\b
 src/oledlg.cpp          ^(apiset_parity_447|export_parity|builtin)\b
 src/wmi.cpp             ^(wmi|apiset_parity_447|compat)\b

@@ -59,7 +59,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" },
     /* security and crypto */
     { "bcrypt", "bcrypt" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "ncrypt" }, { "crypt32", "crypt32" },
-    { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "cryptnet" }, { "softpub", "softpub" }, { "cryptdlg", "cryptdlg" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "wevtapi" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "ktmw32" }, { "mscms", "mscms" }, { "wintrust", "wintrust" }, { "winscard", "winscard" },
+    { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "cryptnet" }, { "softpub", "softpub" }, { "cryptdlg", "cryptdlg" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "mssip32", "mssip32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "wevtapi" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "ktmw32" }, { "mscms", "mscms" }, { "wintrust", "wintrust" }, { "winscard", "winscard" },
     { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" },
     { "kerberos", "kerberos" }, { "msv1_0", "msv1_0" },
     { "slc", "slc" }, { "sppc", "sppc" }, { "amsi", "amsi" }, { "wldp", "wldp" }, { "apphelp", "apphelp" },
