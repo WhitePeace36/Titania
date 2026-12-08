@@ -39,6 +39,11 @@ TT_GUID(IID_ID2D1Factory1, 0xbb12d362, 0xdaee, 0x4b9a, 0xaa, 0x1d, 0x14, 0xba, 0
 TT_GUID(IID_ID2D1Multithread, 0x31e6e7bc, 0xe0ff, 0x4d46, 0x8c, 0x64, 0xa0, 0xa8, 0xc4, 0x1c, 0x15, 0xd3);
 TT_GUID(IID_ID2D1Device, 0x47dd575d, 0xac05, 0x4cdd, 0x80, 0x49, 0x9b, 0x02, 0xcd, 0x16, 0xf4, 0x4c);
 TT_GUID(IID_ID2D1DeviceContext, 0xe8f7fe7a, 0x191c, 0x466d, 0xad, 0x95, 0x97, 0x56, 0x78, 0xbd, 0xa9, 0x98);
+TT_GUID(IID_ID2D1CommandSink, 0x54d7898a, 0xa061, 0x40a7, 0xbe, 0xc7, 0xe4, 0x65, 0xbc, 0xba, 0x2c, 0x4f);
+TT_GUID(IID_ID2D1CommandSink1, 0x9eb767fd, 0x4269, 0x4467, 0xb8, 0xc2, 0xeb, 0x30, 0xcb, 0x30, 0x57, 0x43);
+TT_GUID(IID_ID2D1CommandSink4, 0xc78a6519, 0x40d6, 0x4218, 0xb2, 0xde, 0xbe, 0xee, 0xb7, 0x44, 0xbb, 0x3e);
+TT_GUID(IID_ID2D1CommandList, 0xb4f34a19, 0x2383, 0x4d76, 0x94, 0xf6, 0xec, 0x34, 0x36, 0x57, 0xc3, 0xdc);
+TT_GUID(IID_TT_D2D1CommandList, 0x7a17a2d9, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Brush, 0x7a17a2d3, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Bitmap, 0x7a17a2d4, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1RenderTarget, 0x7a17a2d5, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
@@ -223,6 +228,48 @@ struct ID2D1BitmapBrush1 : ID2D1BitmapBrush {
 struct ID2D1Layer : ID2D1Resource {
     virtual D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *ret) = 0;
 };
+/* implemented by applications (ID2D1CommandList::Stream) and by Titania's players */
+struct ID2D1CommandSink : tt::IUnknown {
+    virtual HRESULT WINAPI BeginDraw() = 0;
+    virtual HRESULT WINAPI EndDraw() = 0;
+    virtual HRESULT WINAPI SetAntialiasMode(UINT32 m) = 0;
+    virtual HRESULT WINAPI SetTags(D2D1_TAG t1, D2D1_TAG t2) = 0;
+    virtual HRESULT WINAPI SetTextAntialiasMode(UINT32 m) = 0;
+    virtual HRESULT WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) = 0;
+    virtual HRESULT WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) = 0;
+    virtual HRESULT WINAPI SetPrimitiveBlend(UINT32 b) = 0;
+    virtual HRESULT WINAPI SetUnitMode(UINT32 m) = 0;
+    virtual HRESULT WINAPI Clear(const D2D1_COLOR_F *c) = 0;
+    virtual HRESULT WINAPI DrawGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring) = 0;
+    virtual HRESULT WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) = 0;
+    virtual HRESULT WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) = 0;
+    virtual HRESULT WINAPI DrawRectangle(const D2D1_RECT_F *r, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) = 0;
+    virtual HRESULT WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp) = 0;
+    virtual HRESULT WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) = 0;
+    virtual HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *mf, const D2D1_POINT_2F *offset) = 0;
+    virtual HRESULT WINAPI FillMesh(tt::IUnknown *mesh, ID2D1Brush *b) = 0;
+    virtual HRESULT WINAPI FillOpacityMask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) = 0;
+    virtual HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity) = 0;
+    virtual HRESULT WINAPI FillRectangle(const D2D1_RECT_F *r, ID2D1Brush *b) = 0;
+    virtual HRESULT WINAPI PushAxisAlignedClip(const D2D1_RECT_F *r, UINT32 aa) = 0;
+    virtual HRESULT WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) = 0;
+    virtual HRESULT WINAPI PopAxisAlignedClip() = 0;
+    virtual HRESULT WINAPI PopLayer() = 0;
+};
+struct ID2D1CommandSink1 : ID2D1CommandSink { virtual HRESULT WINAPI SetPrimitiveBlend1(UINT32 b) = 0; };   /* MIN and ADD */
+struct ID2D1CommandSink2 : ID2D1CommandSink1 {
+    virtual HRESULT WINAPI DrawInk(tt::IUnknown *ink, ID2D1Brush *b, tt::IUnknown *style) = 0;
+    virtual HRESULT WINAPI DrawGradientMesh(tt::IUnknown *mesh) = 0;
+    virtual HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *mf, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) = 0;
+};
+struct ID2D1CommandSink3 : ID2D1CommandSink2 {
+    virtual HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *batch, UINT32 start, UINT32 n, ID2D1Bitmap *bmp, UINT32 interp, UINT32 options) = 0;
+};
+struct ID2D1CommandSink4 : ID2D1CommandSink3 { virtual HRESULT WINAPI SetPrimitiveBlend2(UINT32 b) = 0; };   /* MAX */
+struct ID2D1CommandList : ID2D1Image {
+    virtual HRESULT WINAPI Stream(ID2D1CommandSink *sink) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+};
 struct ID2D1Device;
 struct ID2D1RenderTarget : ID2D1Resource {
     virtual HRESULT WINAPI CreateBitmap(D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES *props, ID2D1Bitmap **out) = 0;
@@ -297,7 +344,7 @@ struct ID2D1DeviceContext : ID2D1RenderTarget {
     virtual HRESULT WINAPI CreateGradientStopCollection1(const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 pre, UINT32 post, UINT32 precision, UINT32 extend, UINT32 interp, ID2D1GradientStopCollection1 **out) = 0;
     virtual HRESULT WINAPI CreateImageBrush(ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES *ip, const D2D1_BRUSH_PROPERTIES *p, tt::IUnknown **out) = 0;
     virtual HRESULT WINAPI CreateBitmapBrush1(ID2D1Bitmap *b, const D2D1_BITMAP_BRUSH_PROPERTIES1 *bp, const D2D1_BRUSH_PROPERTIES *p, ID2D1BitmapBrush1 **out) = 0;
-    virtual HRESULT WINAPI CreateCommandList(tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI CreateCommandList(ID2D1CommandList **out) = 0;
     virtual BOOL WINAPI IsDxgiFormatSupported(UINT32 fmt) = 0;
     virtual BOOL WINAPI IsBufferPrecisionSupported(UINT32 p) = 0;
     virtual HRESULT WINAPI GetImageLocalBounds(ID2D1Image *img, D2D1_RECT_F *r) = 0;
@@ -315,7 +362,7 @@ struct ID2D1DeviceContext : ID2D1RenderTarget {
     virtual void WINAPI DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring) = 0;
     virtual void WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) = 0;
     virtual void WINAPI DrawGdiMetafile(tt::IUnknown *mf, const D2D1_POINT_2F *offset) = 0;
-    virtual void WINAPI DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src, const void *perspective) = 0;
+    virtual void WINAPI DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *perspective) = 0;
     virtual void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) = 0;
     virtual HRESULT WINAPI InvalidateEffectInputRectangle(tt::IUnknown *e, UINT32 i, const D2D1_RECT_F *r) = 0;
     virtual HRESULT WINAPI GetEffectInvalidRectangleCount(tt::IUnknown *e, UINT32 *n) = 0;
@@ -490,7 +537,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
     void *dev = nullptr, *ctx = nullptr, *ctx1 = nullptr, *state = nullptr;
     void *vs = nullptr, *ps = nullptr, *rs = nullptr, *cb = nullptr, *mask = nullptr, *mask_srv = nullptr;
     void *ps_op = nullptr, *cb_op = nullptr;   /* draws with an opacity brush (made on first use) */
-    void *blend[5] = {};                 /* D2D1_PRIMITIVE_BLEND: source over, copy, min, add, max */
+    void *blend[5 + 13] = {};            /* D2D1_PRIMITIVE_BLEND: source over, copy, min, add, max; D2D1_COMPOSITE_MODE on first use */
     void *samplers[2][3][3] = {};        /* [linear][address u][address v] */
     bool own;                            /* our device: no application state to keep */
     /* D2D's pipeline is bound (and on the application's device its state swapped in) while in;
@@ -534,6 +581,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
     }
     void setup_pipeline();
     bool opacity_pipeline();
+    UINT composite_blend(UINT32 mode);   /* the index in blend[] */
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
     /* glyph atlas (shelf packed; emptied when full) and the instance buffer of glyph quads */
@@ -592,7 +640,8 @@ struct Device final : tt::Com<Device, ID2D1Device> {
     ~Device()
     {
         if (factory->idev == this) factory->idev = nullptr;
-        for (void *p : { state, vs, ps, ps_op, cb_op, rs, cb, mask, mask_srv, blend[0], blend[1], blend[2], blend[3], blend[4] }) d3d::release(p);
+        for (void *p : { state, vs, ps, ps_op, cb_op, rs, cb, mask, mask_srv }) d3d::release(p);
+        for (void *b : blend) d3d::release(b);
         for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);
         drop_cmds();
         atlas_reset();
@@ -850,6 +899,78 @@ struct StateBlock final : tt::Com<StateBlock, ID2D1DrawingStateBlock1> {
     void WINAPI GetDescription1(D2D1_DRAWING_STATE_DESCRIPTION1 *o) override { if (o) *o = d; }
     void WINAPI SetDescription1(const D2D1_DRAWING_STATE_DESCRIPTION1 *i) override { if (i) d = *i; }
 };
+/* ---- command lists (src/d2d1_list.cpp) ---- */
+/* the drawing state of a render target; a list records it when a drawing call finds it changed */
+struct ListState {
+    UINT32 aa = 0, blend = 0, unit = 0, text_aa = 0;
+    D2D1_TAG t1 = 0, t2 = 0;
+    Mat xf = IDENTITY;
+    IDWriteRenderingParams *params = nullptr;
+};
+struct ListOp {
+    enum : UINT32 { AA, TEXT_AA, TAGS, PARAMS, TRANSFORM, BLEND, UNIT, CLEAR, GLYPHS, LINE, GEOMETRY, RECTANGLE, BITMAP, IMAGE,
+                    OPACITY_MASK, FILL_GEOMETRY, FILL_RECTANGLE, PUSH_CLIP, PUSH_LAYER, POP_CLIP, POP_LAYER };
+    UINT32 op = 0, u = 0, u2 = 0;
+    bool has0 = false, has1 = false;   /* r[0], r[1] (p[0]) were given */
+    float f = 0;
+    union { D2D1_RECT_F r[2]; Mat m; D2D1_COLOR_F c; D2D1_POINT_2F p[2]; D2D1_TAG t[2]; };
+    void *o[3] = {};                   /* the objects (kept alive by refs) or a block of the list's data */
+    ListOp() : r() {}
+};
+struct CommandList final : tt::Com<CommandList, ID2D1CommandList> {
+    Device *dev;
+    const void *owner;              /* the context that created it: no other may record into it */
+    struct RT *attached = nullptr;  /* whose target it is (that holds a reference) */
+    bool closed = false;
+    bool group = false;             /* cannot be drawn straight onto a target: clears or blends against its own pixels */
+    bool synced = false, drawn = false;
+    int depth = 0;                  /* of the lists nested in it; limited, as drawing and freeing recurse */
+    ListState st;                   /* the state recorded last */
+    std::vector<ListOp> ops;
+    std::vector<tt::IUnknown *> refs;
+    std::vector<void *> blocks;
+    std::vector<uint8_t> open;      /* the pushes not popped yet: ListOp::PUSH_CLIP or PUSH_LAYER */
+    CommandList(Device *d, const void *o) : dev(d), owner(o) { dev->AddRef(); }
+    ~CommandList();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_TT_D2D1CommandList) { AddRef(); *out = this; return S_OK; }
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
+    HRESULT WINAPI Stream(ID2D1CommandSink *sink) override;
+    HRESULT WINAPI Close() override;
+    /* recording; a failure is the drawing call's error */
+    void sync(const ListState &s);
+    HRESULT clear(const D2D1_COLOR_F *c);
+    HRESULT glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring);
+    HRESULT line(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, float w, ID2D1StrokeStyle *s);
+    HRESULT geometry(ID2D1Geometry *g, ID2D1Brush *b, float w, ID2D1StrokeStyle *s);
+    HRESULT rectangle(const D2D1_RECT_F &r, ID2D1Brush *b, float w, ID2D1StrokeStyle *s);
+    HRESULT bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp);
+    HRESULT image(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite);
+    HRESULT opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src);
+    HRESULT fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity);
+    HRESULT fill_rectangle(const D2D1_RECT_F &r, ID2D1Brush *b);
+    HRESULT push_clip(const D2D1_RECT_F &r, UINT32 aa);
+    HRESULT push_layer(const D2D1_LAYER_PARAMETERS &p, ID2D1Layer *layer);
+    HRESULT pop(UINT32 push);
+    bool balance();                 /* pops what is still pushed; true: there was something */
+private:
+    ListOp &add(UINT32 op) { ListOp &o = ops.emplace_back(); o.op = op; return o; }
+    ListOp &add_draw(UINT32 op) { drawn = true; if (st.blend) group = true; return add(op); }
+    template <class T> T *keep(T *o) { if (o) { o->AddRef(); refs.push_back(o); } return o; }
+    HRESULT brush(ID2D1Brush *b, void **out);
+    HRESULT stroke_style(ID2D1StrokeStyle *s);
+    HRESULT check_geometry(ID2D1Geometry *g);
+    HRESULT check_image(ID2D1Image *img);
+};
+CommandList *list_of(ID2D1Image *img);
+void rt_detach_list(struct RT *rt);   /* the list was closed while it was rt's target */
+/* the list onto dc; base[unit]: the transform its coordinates in that unit mode (D2D1_UNIT_MODE) get */
+HRESULT list_play(CommandList *l, ID2D1DeviceContext *dc, const Mat base[2]);
+HRESULT list_bounds(CommandList *l, const Mat base[2], D2D1_RECT_F *out);
+D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r);   /* the box of the transformed rectangle */
 /* defined in one of d2d1.cpp and d2d1_target.cpp and used by the other */
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,
                              UINT32 options, Bitmap **out);

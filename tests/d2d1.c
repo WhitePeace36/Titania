@@ -1546,6 +1546,545 @@ static void test_device_context(void)
     ID3D11Texture2D_Release(tex);
 }
 
+/* ---- command lists ---- */
+/* mingw has no C declarations for these: methods by vtable slot, and a sink of our own */
+#define VT(o, slot, ...) ((HRESULT (WINAPI *)(void *, ##__VA_ARGS__))(*(void ***)(o))[slot])
+#define LIST_STREAM(l, sink) VT(l, 4, void *)(l, sink)
+#define LIST_CLOSE(l) VT(l, 5)(l)
+struct sink;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(struct sink *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(struct sink *);
+    ULONG (WINAPI *Release)(struct sink *);
+    HRESULT (WINAPI *BeginDraw)(struct sink *);
+    HRESULT (WINAPI *EndDraw)(struct sink *);
+    HRESULT (WINAPI *SetAntialiasMode)(struct sink *, UINT32);
+    HRESULT (WINAPI *SetTags)(struct sink *, D2D1_TAG, D2D1_TAG);
+    HRESULT (WINAPI *SetTextAntialiasMode)(struct sink *, UINT32);
+    HRESULT (WINAPI *SetTextRenderingParams)(struct sink *, void *);
+    HRESULT (WINAPI *SetTransform)(struct sink *, const D2D1_MATRIX_3X2_F *);
+    HRESULT (WINAPI *SetPrimitiveBlend)(struct sink *, UINT32);
+    HRESULT (WINAPI *SetUnitMode)(struct sink *, UINT32);
+    HRESULT (WINAPI *Clear)(struct sink *, const D2D1_COLOR_F *);
+    HRESULT (WINAPI *DrawGlyphRun)(struct sink *, D2D1_POINT_2F, const DWRITE_GLYPH_RUN *, const DWRITE_GLYPH_RUN_DESCRIPTION *, ID2D1Brush *, UINT32);
+    HRESULT (WINAPI *DrawLine)(struct sink *, D2D1_POINT_2F, D2D1_POINT_2F, ID2D1Brush *, FLOAT, ID2D1StrokeStyle *);
+    HRESULT (WINAPI *DrawGeometry)(struct sink *, ID2D1Geometry *, ID2D1Brush *, FLOAT, ID2D1StrokeStyle *);
+    HRESULT (WINAPI *DrawRectangle)(struct sink *, const D2D1_RECT_F *, ID2D1Brush *, FLOAT, ID2D1StrokeStyle *);
+    HRESULT (WINAPI *DrawBitmap)(struct sink *, ID2D1Bitmap *, const D2D1_RECT_F *, FLOAT, UINT32, const D2D1_RECT_F *, const FLOAT *);
+    HRESULT (WINAPI *DrawImage)(struct sink *, ID2D1Image *, const D2D1_POINT_2F *, const D2D1_RECT_F *, UINT32, UINT32);
+    HRESULT (WINAPI *DrawGdiMetafile)(struct sink *, void *, const D2D1_POINT_2F *);
+    HRESULT (WINAPI *FillMesh)(struct sink *, void *, ID2D1Brush *);
+    HRESULT (WINAPI *FillOpacityMask)(struct sink *, ID2D1Bitmap *, ID2D1Brush *, const D2D1_RECT_F *, const D2D1_RECT_F *);
+    HRESULT (WINAPI *FillGeometry)(struct sink *, ID2D1Geometry *, ID2D1Brush *, ID2D1Brush *);
+    HRESULT (WINAPI *FillRectangle)(struct sink *, const D2D1_RECT_F *, ID2D1Brush *);
+    HRESULT (WINAPI *PushAxisAlignedClip)(struct sink *, const D2D1_RECT_F *, UINT32);
+    HRESULT (WINAPI *PushLayer)(struct sink *, const D2D1_LAYER_PARAMETERS1 *, ID2D1Layer *);
+    HRESULT (WINAPI *PopAxisAlignedClip)(struct sink *);
+    HRESULT (WINAPI *PopLayer)(struct sink *);
+    HRESULT (WINAPI *SetPrimitiveBlend1)(struct sink *, UINT32);
+    HRESULT (WINAPI *DrawInk)(struct sink *, void *, ID2D1Brush *, void *);
+    HRESULT (WINAPI *DrawGradientMesh)(struct sink *, void *);
+    HRESULT (WINAPI *DrawGdiMetafile1)(struct sink *, void *, const D2D1_RECT_F *, const D2D1_RECT_F *);
+    HRESULT (WINAPI *DrawSpriteBatch)(struct sink *, void *, UINT32, UINT32, ID2D1Bitmap *, UINT32, UINT32);
+    HRESULT (WINAPI *SetPrimitiveBlend2)(struct sink *, UINT32);
+} sink_vtbl;
+/* log: a letter per call; the letter `fail` makes that call fail */
+struct sink { const sink_vtbl *vt; LONG refs; int version; char log[256]; char fail; D2D1_MATRIX_3X2_F xf; D2D1_COLOR_F color; D2D1_TAG tags[2];
+              UINT32 glyphs, chars, blends[4]; UINT16 first_glyph; WCHAR text[8]; D2D1_RECT_F layer; FLOAT layer_op; int layer_brush; UINT32 image_mode; };
+DEFINE_GUID(IID_Sink0, 0x54d7898a, 0xa061, 0x40a7, 0xbe, 0xc7, 0xe4, 0x65, 0xbc, 0xba, 0x2c, 0x4f);
+DEFINE_GUID(IID_Sink1, 0x9eb767fd, 0x4269, 0x4467, 0xb8, 0xc2, 0xeb, 0x30, 0xcb, 0x30, 0x57, 0x43);
+DEFINE_GUID(IID_Sink4, 0xc78a6519, 0x40d6, 0x4218, 0xb2, 0xde, 0xbe, 0xee, 0xb7, 0x44, 0xbb, 0x3e);
+static HRESULT note(struct sink *s, char c)
+{
+    size_t n = strlen(s->log);
+    if (n + 1 < sizeof s->log) { s->log[n] = c; s->log[n + 1] = 0; }
+    return s->fail == c ? E_ABORT : S_OK;
+}
+static HRESULT WINAPI k_qi(struct sink *s, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_Sink0) || (s->version >= 1 && IsEqualGUID(iid, &IID_Sink1)) || (s->version >= 4 && IsEqualGUID(iid, &IID_Sink4))) {
+        s->refs++; *out = s; return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI k_addref(struct sink *s) { return ++s->refs; }
+static ULONG WINAPI k_release(struct sink *s) { return --s->refs; }
+static HRESULT WINAPI k_begin(struct sink *s) { return note(s, '('); }
+static HRESULT WINAPI k_end(struct sink *s) { return note(s, ')'); }
+static HRESULT WINAPI k_aa(struct sink *s, UINT32 m) { return note(s, 'a'); }
+static HRESULT WINAPI k_tags(struct sink *s, D2D1_TAG a, D2D1_TAG b) { s->tags[0] = a; s->tags[1] = b; return note(s, 't'); }
+static HRESULT WINAPI k_taa(struct sink *s, UINT32 m) { return note(s, 'x'); }
+static HRESULT WINAPI k_params(struct sink *s, void *p) { return note(s, 'p'); }
+static HRESULT WINAPI k_xf(struct sink *s, const D2D1_MATRIX_3X2_F *m) { s->xf = *m; return note(s, 'm'); }
+static HRESULT WINAPI k_blend(struct sink *s, UINT32 b) { s->blends[0] = b; return note(s, 'b'); }
+static HRESULT WINAPI k_unit(struct sink *s, UINT32 u) { return note(s, 'u'); }
+static HRESULT WINAPI k_clear(struct sink *s, const D2D1_COLOR_F *c) { s->color = *c; return note(s, 'C'); }
+static HRESULT WINAPI k_glyphs(struct sink *s, D2D1_POINT_2F o, const DWRITE_GLYPH_RUN *r, const DWRITE_GLYPH_RUN_DESCRIPTION *d, ID2D1Brush *b, UINT32 m)
+{
+    s->glyphs = r->glyphCount;
+    s->first_glyph = r->glyphIndices[0];
+    if (d) { s->chars = d->stringLength; memcpy(s->text, d->string, min(d->stringLength, 7) * 2); }
+    return note(s, 'G');
+}
+static HRESULT WINAPI k_line(struct sink *s, D2D1_POINT_2F a, D2D1_POINT_2F b, ID2D1Brush *br, FLOAT w, ID2D1StrokeStyle *st) { ok(a.x == 1 && b.y == 4 && w == 2, "line arguments"); return note(s, 'L'); }
+static HRESULT WINAPI k_geom(struct sink *s, ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *st) { return note(s, 'g'); }
+static HRESULT WINAPI k_rect(struct sink *s, const D2D1_RECT_F *r, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *st) { return note(s, 'r'); }
+static HRESULT WINAPI k_bitmap(struct sink *s, ID2D1Bitmap *b, const D2D1_RECT_F *d, FLOAT o, UINT32 i, const D2D1_RECT_F *src, const FLOAT *p) { ok(!d && src && src->right == 1 && !p && o == 0.25f, "bitmap arguments"); return note(s, 'B'); }
+static HRESULT WINAPI k_image(struct sink *s, ID2D1Image *i, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32 in, UINT32 c) { s->image_mode = c; return note(s, 'I'); }
+static HRESULT WINAPI k_meta(struct sink *s, void *m, const D2D1_POINT_2F *o) { return note(s, '?'); }
+static HRESULT WINAPI k_mesh(struct sink *s, void *m, ID2D1Brush *b) { return note(s, '?'); }
+static HRESULT WINAPI k_mask(struct sink *s, ID2D1Bitmap *m, ID2D1Brush *b, const D2D1_RECT_F *d, const D2D1_RECT_F *src) { return note(s, 'M'); }
+static HRESULT WINAPI k_fgeom(struct sink *s, ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *o) { return note(s, o ? 'O' : 'F'); }
+static HRESULT WINAPI k_frect(struct sink *s, const D2D1_RECT_F *r, ID2D1Brush *b) { ((color_fn)((ID2D1SolidColorBrush *)b)->lpVtbl->GetColor)(b, &s->color); return note(s, 'R'); }
+static HRESULT WINAPI k_pclip(struct sink *s, const D2D1_RECT_F *r, UINT32 a) { return note(s, '['); }
+static HRESULT WINAPI k_player(struct sink *s, const D2D1_LAYER_PARAMETERS1 *p, ID2D1Layer *l) { s->layer = p->contentBounds; s->layer_op = p->opacity; s->layer_brush = p->opacityBrush != NULL; return note(s, '{'); }
+static HRESULT WINAPI k_oclip(struct sink *s) { return note(s, ']'); }
+static HRESULT WINAPI k_olayer(struct sink *s) { return note(s, '}'); }
+static HRESULT WINAPI k_blend1(struct sink *s, UINT32 b) { s->blends[1] = b; return note(s, '1'); }
+static HRESULT WINAPI k_ink(struct sink *s, void *i, ID2D1Brush *b, void *st) { return note(s, '?'); }
+static HRESULT WINAPI k_gmesh(struct sink *s, void *m) { return note(s, '?'); }
+static HRESULT WINAPI k_meta1(struct sink *s, void *m, const D2D1_RECT_F *d, const D2D1_RECT_F *r) { return note(s, '?'); }
+static HRESULT WINAPI k_sprites(struct sink *s, void *b, UINT32 a, UINT32 n, ID2D1Bitmap *bm, UINT32 i, UINT32 o) { return note(s, '?'); }
+static HRESULT WINAPI k_blend2(struct sink *s, UINT32 b) { s->blends[2] = b; return note(s, '2'); }
+static const sink_vtbl k_vt = { k_qi, k_addref, k_release, k_begin, k_end, k_aa, k_tags, k_taa, k_params, k_xf, k_blend, k_unit, k_clear, k_glyphs, k_line, k_geom, k_rect,
+    k_bitmap, k_image, k_meta, k_mesh, k_mask, k_fgeom, k_frect, k_pclip, k_player, k_oclip, k_olayer, k_blend1, k_ink, k_gmesh, k_meta1, k_sprites, k_blend2 };
+static HRESULT stream(void *list, struct sink *s, int version, char fail)
+{
+    memset(s, 0, sizeof *s);
+    s->vt = &k_vt; s->refs = 1; s->version = version; s->fail = fail;
+    HRESULT hr = LIST_STREAM(list, s);
+    ok(s->refs == 1, "the sink has %ld references after Stream", s->refs);
+    return hr;
+}
+
+/* a context on dev that draws into a 64x64 texture */
+static ID2D1DeviceContext *make_dc(ID3D11Texture2D **tex, ID2D1Bitmap1 **target)
+{
+    IDXGIDevice *xd = NULL;
+    IDXGISurface *surf = NULL;
+    ID2D1Device *d2 = NULL;
+    ID2D1DeviceContext *dc = NULL;
+    ID2D1Factory1 *f1 = NULL;
+    ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd);
+    ID2D1Factory_QueryInterface(factory, &IID_ID2D1Factory1, (void **)&f1);
+    HRESULT hr = ID2D1Factory1_CreateDevice(f1, xd, &d2);
+    ok(hr == S_OK, "CreateDevice: %#lx", hr);
+    hr = ID2D1Device_CreateDeviceContext(d2, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc);
+    ok(hr == S_OK, "CreateDeviceContext: %#lx", hr);
+    *tex = make_texture(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, DXGI_FORMAT_B8G8R8A8_UNORM);
+    ID3D11Texture2D_QueryInterface(*tex, &IID_IDXGISurface, (void **)&surf);
+    D2D1_BITMAP_PROPERTIES1 bp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, NULL };
+    hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(dc, surf, &bp, target);
+    ok(hr == S_OK, "CreateBitmapFromDxgiSurface: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)*target);
+    IDXGISurface_Release(surf); IDXGIDevice_Release(xd); ID2D1Factory1_Release(f1); REL(d2);
+    return dc;
+}
+static ID2D1Image *list_begin(ID2D1DeviceContext *dc)
+{
+    ID2D1Image *l = NULL;
+    HRESULT hr = ID2D1DeviceContext_CreateCommandList(dc, (ID2D1CommandList **)&l);
+    ok(hr == S_OK && l, "CreateCommandList: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, l);
+    ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+    return l;
+}
+static void list_end(ID2D1DeviceContext *dc, ID2D1Image *l, ID2D1Bitmap1 *target)
+{
+    HRESULT hr = end(AS_RT(dc));
+    ok(hr == S_OK, "EndDraw of a recording: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    hr = LIST_CLOSE(l);
+    ok(hr == S_OK, "Close: %#lx", hr);
+}
+static HRESULT draw_image(ID2D1DeviceContext *dc, ID2D1Image *img, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32 mode, const D2D1_MATRIX_3X2_F *m, float bg_r, float bg_a)
+{
+    ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+    ID2D1RenderTarget_SetTransform(AS_RT(dc), &identity);
+    clear(AS_RT(dc), bg_r, 0, 0, bg_a);
+    if (m) ID2D1RenderTarget_SetTransform(AS_RT(dc), m);
+    ID2D1DeviceContext_DrawImage(dc, img, o, r, D2D1_INTERPOLATION_MODE_LINEAR, mode);
+    D2D1_MATRIX_3X2_F now;
+    ID2D1RenderTarget_GetTransform(AS_RT(dc), &now);
+    ok(!memcmp(&now, m ? m : &identity, sizeof now), "DrawImage keeps the context's transform");
+    ID2D1RenderTarget_SetTransform(AS_RT(dc), &identity);
+    return end(AS_RT(dc));
+}
+
+static void test_command_list(void)
+{
+    ID3D11Texture2D *tex;
+    ID2D1Bitmap1 *target = NULL;
+    ID2D1DeviceContext *dc = make_dc(&tex, &target);
+    ID2D1RenderTarget *rt = AS_RT(dc);
+    struct sink sk;
+    HRESULT hr;
+
+    /* the target, and what the list keeps */
+    ID2D1Image *l = list_begin(dc), *got = NULL;
+    D2D1_SIZE_U ps = rt_pixel_size(rt);
+    D2D1_PIXEL_FORMAT pf = rt_format(rt);
+    ok(!ps.width && !ps.height && pf.format == DXGI_FORMAT_UNKNOWN && pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN, "a list as the target: %ux%u format %u", ps.width, ps.height, pf.format);
+    ID2D1DeviceContext_GetTarget(dc, &got);
+    ok(got == l, "GetTarget: the list");
+    if (got) ID2D1Image_Release(got);
+    DWORD bits[4] = { 0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff };
+    ID2D1Bitmap *bmp = bitmap(rt, 2, 2, bits);
+    D2D1_RECT_F one = { 0, 0, 1, 1 }, eight = { 0, 0, 8, 8 };
+    ID2D1RenderTarget_DrawBitmap(rt, bmp, NULL, 0.25f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &one);
+    ULONG rc = ID2D1Bitmap_Release(bmp);
+    ok(rc == 1, "bitmap references in the list: %lu", rc);
+    ID2D1SolidColorBrush *br = solid(rt, 1, 0, 0, 1);
+    ID2D1RenderTarget_SetTags(rt, 0x100000005ull, 6);
+    ID2D1RenderTarget_FillRectangle(rt, &eight, (ID2D1Brush *)br);
+    D2D1_COLOR_F blue = { 0, 0, 1, 1 };
+    ID2D1SolidColorBrush_SetColor(br, &blue);   /* the list has a copy of the red one */
+    D2D1_ELLIPSE el = { { 20, 20 }, 4, 4 };
+    ID2D1RenderTarget_FillEllipse(rt, &el, (ID2D1Brush *)br);
+    ID2D1RenderTarget_DrawEllipse(rt, &el, (ID2D1Brush *)br, 1, NULL);
+    ID2D1RectangleGeometry *rg = NULL;
+    ID2D1Factory_CreateRectangleGeometry(factory, &eight, &rg);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)rg, (ID2D1Brush *)br, NULL);
+    rc = ID2D1RectangleGeometry_Release(rg);
+    ok(rc == 1, "geometry references in the list: %lu", rc);
+    D2D1_STROKE_STYLE_PROPERTIES sp = { 0, 0, 0, 0, 10, D2D1_DASH_STYLE_DASH, 0 };
+    ID2D1StrokeStyle *st = NULL;
+    ID2D1Factory_CreateStrokeStyle(factory, &sp, NULL, 0, &st);
+    D2D1_POINT_2F p0 = { 1, 2 }, p1 = { 3, 4 };
+    ID2D1RenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)br, 2, st);
+    rc = ID2D1StrokeStyle_Release(st);
+    ok(rc == 1, "stroke style references in the list: %lu", rc);
+    D2D1_MATRIX_3X2_F shift = { 1, 0, 0, 1, 4, 5 };
+    ID2D1RenderTarget_SetTransform(rt, &shift);
+    ID2D1RenderTarget_DrawRectangle(rt, &eight, (ID2D1Brush *)br, 1, NULL);
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &eight, D2D1_ANTIALIAS_MODE_ALIASED);
+    D2D1_LAYER_PARAMETERS lp = { { 1, 2, 3, 4 }, NULL, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 0.5f, (ID2D1Brush *)br, D2D1_LAYER_OPTIONS_NONE };
+    ID2D1RenderTarget_PushLayer(rt, &lp, NULL);
+    ID2D1RenderTarget_PopLayer(rt);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    IDWriteFactory *dw = NULL;
+    IDWriteFontFace *face = font_face(&dw);
+    UINT16 gi[2] = { 0, 0 };
+    if (face) {
+        UINT32 cp[2] = { 'A', 'B' };
+        WCHAR str[3] = L"AB";
+        UINT16 map[2] = { 0, 1 };
+        FLOAT adv[2] = { 10, 10 };
+        IDWriteFontFace_GetGlyphIndices(face, cp, 2, gi);
+        DWRITE_GLYPH_RUN run = { face, 16, 2, gi, adv, NULL, FALSE, 0 };
+        DWRITE_GLYPH_RUN_DESCRIPTION rd = { L"en-us", str, 2, map, 0 };
+        dc->lpVtbl->DrawGlyphRun(dc, p0, &run, &rd, (ID2D1Brush *)br, DWRITE_MEASURING_MODE_NATURAL);
+        UINT16 keep0 = gi[0];
+        gi[0] = 999; str[0] = 'Z';   /* the list has its own arrays */
+        gi[1] = keep0;
+    }
+    ID2D1RenderTarget_SetTags(rt, 0, 0);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    hr = stream(l, &sk, 4, 0);
+    ok(hr == D2DERR_WRONG_STATE && !sk.log[0], "Stream of an open list: %#lx %s", hr, sk.log);
+    /* closed while it is the target */
+    hr = LIST_CLOSE(l);
+    ok(hr == S_OK, "Close of the target: %#lx", hr);
+    ID2D1DeviceContext_GetTarget(dc, &got);
+    ok(!got, "the closed list is no target any more");
+    if (got) ID2D1Image_Release(got);
+    ok(LIST_CLOSE(l) == D2DERR_WRONG_STATE, "Close twice");
+    hr = end(rt);
+    ok(hr == S_OK, "EndDraw after Close: %#lx", hr);
+    rc = ID2D1SolidColorBrush_Release(br);
+    ok(rc == 0, "brush references in the list: %lu", rc);
+
+    hr = stream(l, &sk, 4, 0);
+    ok(hr == S_OK, "Stream: %#lx", hr);
+    ok(!strcmp(sk.log, face ? "(abuxtmBtRFgFLmr[{}]G)" : "(abuxtmBtRFgFLmr[{}])"), "the calls: %s", sk.log);
+    ok(sk.color.r == 1 && sk.color.b == 0, "the brush as it was when recorded: %f %f", sk.color.r, sk.color.b);
+    ok(sk.tags[0] == 0x100000005ull && sk.tags[1] == 6 && sk.xf._31 == 4 && sk.xf._32 == 5, "tags and transform");
+    ok(sk.layer.left == 1 && sk.layer.bottom == 4 && sk.layer_op == 0.5f && sk.layer_brush, "layer parameters");
+    if (face) {
+        ok(sk.glyphs == 2 && sk.first_glyph == gi[1] && sk.chars == 2 && sk.text[0] == 'A' && sk.text[1] == 'B', "glyph run: %u %u %u", sk.glyphs, sk.first_glyph, sk.chars);
+        IDWriteFontFace_Release(face);
+    }
+    if (dw) IDWriteFactory_Release(dw);
+    /* a failing sink ends it */
+    hr = stream(l, &sk, 4, 'R');
+    ok(hr == E_ABORT && !strcmp(sk.log, "(abuxtmBtR"), "failing sink: %#lx %s", hr, sk.log);
+    hr = stream(l, &sk, 4, '(');
+    ok(hr == E_ABORT && !strcmp(sk.log, "("), "BeginDraw failed: %#lx %s", hr, sk.log);
+    hr = stream(l, &sk, 4, ')');
+    ok(hr == E_ABORT, "EndDraw failed: %#lx", hr);
+    ok(LIST_STREAM(l, NULL) == E_INVALIDARG, "Stream(NULL)");
+    ID2D1DeviceContext_SetTarget(dc, l);   /* closed: no target */
+    ID2D1DeviceContext_GetTarget(dc, &got);
+    ok(!got, "a closed list as the target");
+    if (got) ID2D1Image_Release(got);
+    IUnknown *unk = NULL;
+    ok(IUnknown_QueryInterface((IUnknown *)l, &IID_ID2D1CommandList, (void **)&unk) == S_OK && unk == (IUnknown *)l, "QueryInterface ID2D1CommandList");
+    if (unk) IUnknown_Release(unk);
+    ok(IUnknown_QueryInterface((IUnknown *)l, &IID_ID2D1Bitmap, (void **)&unk) == E_NOINTERFACE && !unk, "a list is no bitmap");
+    rc = ID2D1Image_Release(l);
+    ok(rc == 0, "list references: %lu", rc);
+
+    /* blend modes of later sink versions */
+    l = list_begin(dc);
+    br = solid(rt, 0, 1, 0, 1);
+    D2D1_PRIMITIVE_BLEND order[4] = { D2D1_PRIMITIVE_BLEND_COPY, D2D1_PRIMITIVE_BLEND_MIN, D2D1_PRIMITIVE_BLEND_ADD, 4 /* MAX */ };
+    for (int i = 0; i < 4; i++) {
+        ID2D1DeviceContext_SetPrimitiveBlend(dc, order[i]);
+        ID2D1RenderTarget_FillRectangle(rt, &eight, (ID2D1Brush *)br);
+    }
+    ID2D1DeviceContext_SetPrimitiveBlend(dc, D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    list_end(dc, l, target);
+    stream(l, &sk, 4, 0);
+    ok(!strcmp(sk.log, "(abuxtmR1R1R2R)") && sk.blends[0] == 1 && sk.blends[1] == 3 && sk.blends[2] == 4, "blend modes, sink 4: %s", sk.log);
+    stream(l, &sk, 1, 0);
+    ok(!strcmp(sk.log, "(abuxtmR1R1RbR)") && sk.blends[0] == 0, "blend modes, sink 1: %s", sk.log);
+    stream(l, &sk, 0, 0);
+    ok(!strcmp(sk.log, "(abuxtmRbRbRbR)") && sk.blends[0] == 0, "blend modes, sink 0: %s", sk.log);
+    ID2D1Image_Release(l);
+
+    /* drawn: the transparent Clear at the start leaves the target alone; offset, transform, clip, layer */
+    ID2D1SolidColorBrush *blue_br = solid(rt, 0, 0, 1, 1), *half = solid(rt, 0, 0, 0, 0.5f);
+    D2D1_RECT_F b1 = { 8, 8, 16, 16 }, clip = { 0, 0, 12, 64 }, all = { 0, 0, 64, 64 };
+    D2D1_MATRIX_3X2_F twice = { 2, 0, 0, 2, 0, 0 };
+    l = list_begin(dc);
+    ID2D1RenderTarget_Clear(rt, NULL);
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &clip, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1RenderTarget_FillRectangle(rt, &b1, (ID2D1Brush *)br);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    ID2D1RenderTarget_SetTransform(rt, &twice);
+    D2D1_RECT_F b2 = { 10, 4, 12, 8 };
+    ID2D1RenderTarget_FillRectangle(rt, &b2, (ID2D1Brush *)blue_br);   /* 20,8 - 24,16 */
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    list_end(dc, l, target);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
+    ok(hr == S_OK, "DrawImage of a list: %#lx", hr);
+    readback(tex);
+    ok_px(2, 2, 0xffff0000, 2);
+    ok_px(10, 10, 0xff00ff00, 2);
+    ok_px(14, 10, 0xffff0000, 2);   /* clipped in the list */
+    ok_px(22, 10, 0xff0000ff, 2);
+    ok_px(26, 10, 0xffff0000, 2);
+    D2D1_POINT_2F off = { 20, 30 };
+    D2D1_RECT_F part = { 10, 10, 22, 14 };
+    hr = draw_image(dc, l, &off, &part, 0, NULL, 1, 1);
+    ok(hr == S_OK, "DrawImage with an offset and a rectangle: %#lx", hr);
+    readback(tex);
+    ok_px(21, 31, 0xff00ff00, 2);   /* list 11,11 */
+    ok_px(19, 31, 0xffff0000, 2);
+    ok_px(21, 35, 0xffff0000, 2);   /* below the rectangle */
+    ok_px(31, 31, 0xff0000ff, 2);   /* list 21,11 */
+    ok_px(33, 31, 0xffff0000, 2);   /* right of the rectangle */
+    D2D1_MATRIX_3X2_F turn = { 0, 1, -1, 0, 40, 0 };   /* (x, y) -> (40 - y, x) */
+    hr = draw_image(dc, l, NULL, &part, 0, &turn, 1, 1);
+    ok(hr == S_OK, "DrawImage turned: %#lx", hr);
+    readback(tex);
+    ok_px(38, 1, 0xff00ff00, 2);    /* list 11,11 is 1,1 of the image */
+    ok_px(34, 1, 0xffff0000, 2);
+    ok_px(38, 11, 0xff0000ff, 2);
+    ok_px(38, 13, 0xffff0000, 2);
+    D2D1_RECT_F lb = { 0 };
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+    ok(hr == S_OK && lb.left == 8 && lb.top == 8 && lb.right == 24 && lb.bottom == 16, "bounds of the list: %#lx %f %f %f %f", hr, lb.left, lb.top, lb.right, lb.bottom);
+    ID2D1RenderTarget_SetTransform(rt, &twice);
+    hr = ID2D1DeviceContext_GetImageWorldBounds(dc, l, &lb);
+    ok(hr == S_OK && lb.left == 16 && lb.right == 48, "world bounds: %#lx %f %f", hr, lb.left, lb.right);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+
+    /* a list in a list; the state around it stays */
+    ID2D1Image *outer = list_begin(dc);
+    D2D1_POINT_2F o8 = { 8, 16 };
+    ID2D1DeviceContext_DrawImage(dc, l, &o8, NULL, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    ID2D1RenderTarget_FillRectangle(rt, &one, (ID2D1Brush *)br);
+    list_end(dc, outer, target);
+    ID2D1Image_Release(l);
+    hr = draw_image(dc, outer, NULL, NULL, 0, &twice, 1, 1);
+    ok(hr == S_OK, "nested lists: %#lx", hr);
+    readback(tex);
+    ok_px(1, 1, 0xff00ff00, 2);
+    ok_px(34, 50, 0xff00ff00, 2);   /* (9 + 8, 9 + 16) * 2 */
+    ok_px(58, 50, 0xff0000ff, 2);
+    ok_px(4, 4, 0xffff0000, 2);
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, outer, &lb);
+    ok(hr == S_OK && lb.left == 0 && lb.top == 0 && lb.right == 32 && lb.bottom == 32, "nested bounds: %f %f %f %f", lb.left, lb.top, lb.right, lb.bottom);
+    ID2D1Image_Release(outer);
+
+    /* Clear and blending inside the list work on its own pixels */
+    l = list_begin(dc);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)br);
+    ID2D1RenderTarget_Clear(rt, NULL);   /* the green is gone, the target below stays */
+    ID2D1RenderTarget_FillRectangle(rt, &b1, (ID2D1Brush *)blue_br);
+    ID2D1DeviceContext_SetPrimitiveBlend(dc, D2D1_PRIMITIVE_BLEND_COPY);
+    D2D1_RECT_F inner = { 10, 10, 12, 12 };
+    ID2D1RenderTarget_FillRectangle(rt, &inner, (ID2D1Brush *)half);
+    ID2D1DeviceContext_SetPrimitiveBlend(dc, D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    list_end(dc, l, target);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
+    ok(hr == S_OK, "a list with Clear: %#lx", hr);
+    readback(tex);
+    ok_px(2, 2, 0xffff0000, 2);
+    ok_px(9, 9, 0xff0000ff, 2);
+    ok_px(11, 11, 0xff800000, 2);   /* half transparent black over the red target */
+    /* composite modes: blue (8,8)-(16,16) over half transparent red, and the area outside it */
+    static const struct { DWORD in, out; } want[13] = {
+        { 0xff0000ff, 0x80800000 }, { 0xff80007f, 0x80800000 }, { 0x80000080, 0 }, { 0x80800000, 0 }, { 0x7f00007f, 0 }, { 0, 0x80800000 }, { 0x80000080, 0x80800000 },
+        { 0xff80007f, 0 }, { 0x7f00007f, 0x80800000 }, { 0xff8000ff, 0x80800000 }, { 0xff0000ff, 0 }, { 0xff0000ff, 0x80800000 }, { 0x800000ff, 0x80800000 } };
+    DWORD bluepx[64];
+    for (int i = 0; i < 64; i++) bluepx[i] = 0xff0000ff;
+    ID2D1Bitmap *bb = bitmap(rt, 8, 8, bluepx);
+    D2D1_POINT_2F at8 = { 8, 8 };
+    for (UINT32 mode = 0; mode < 13; mode++)
+        for (int as_bitmap = 0; as_bitmap < 2; as_bitmap++) {
+            hr = draw_image(dc, as_bitmap ? (ID2D1Image *)bb : l, as_bitmap ? &at8 : NULL, NULL, mode, NULL, 1, 0.5f);
+            ok(hr == S_OK, "composite mode %u: %#lx", mode, hr);
+            readback(tex);
+            DWORD g = at(9, 14), h = at(40, 40);
+            ok(near_color(g, want[mode].in, 3) && near_color(h, want[mode].out, 3), "composite mode %u (bitmap %d): inside %08lx want %08lx, outside %08lx want %08lx", mode, as_bitmap,
+               (unsigned long)g, (unsigned long)want[mode].in, (unsigned long)h, (unsigned long)want[mode].out);
+        }
+    hr = draw_image(dc, l, NULL, NULL, 13, NULL, 0, 1);
+    ok(hr == E_INVALIDARG, "composite mode 13: %#lx", hr);
+    hr = draw_image(dc, NULL, NULL, NULL, 0, NULL, 0, 1);
+    ok(hr == E_INVALIDARG, "DrawImage(NULL): %#lx", hr);
+    ID2D1Bitmap_Release(bb);
+    ID2D1Image_Release(l);
+
+    /* the pixels of a list are those of the target it is drawn on */
+    l = list_begin(dc);
+    ID2D1DeviceContext_SetUnitMode(dc, D2D1_UNIT_MODE_PIXELS);
+    ID2D1RenderTarget_FillRectangle(rt, &b1, (ID2D1Brush *)br);
+    ID2D1DeviceContext_SetUnitMode(dc, D2D1_UNIT_MODE_DIPS);
+    ID2D1RenderTarget_FillRectangle(rt, &b1, (ID2D1Brush *)blue_br);
+    list_end(dc, l, target);
+    ID2D1RenderTarget_SetDpi(rt, 192, 192);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
+    ok(hr == S_OK, "unit modes: %#lx", hr);
+    readback(tex);
+    ok_px(10, 10, 0xff00ff00, 2);
+    ok_px(20, 20, 0xff0000ff, 2);
+    ok_px(34, 34, 0xffff0000, 2);
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+    ok(hr == S_OK && lb.left == 4 && lb.right == 16, "bounds in DIPs at 192 dpi: %f %f", lb.left, lb.right);
+    ID2D1RenderTarget_SetDpi(rt, 96, 96);
+    ID2D1Image_Release(l);
+
+    /* opacity mask, opacity brush, text through a layout-less run and a Clear with a colour: bounds and errors */
+    l = list_begin(dc);
+    clear(rt, 0, 1, 0, 1);
+    list_end(dc, l, target);
+    hr = draw_image(dc, l, NULL, &b1, 0, NULL, 1, 1);
+    ok(hr == S_OK, "a list that is only Clear: %#lx", hr);
+    readback(tex);
+    ok_px(4, 4, 0xff00ff00, 2);     /* 8x8 of it at the origin */
+    ok_px(10, 4, 0xffff0000, 2);
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+    ok(hr == S_OK && lb.left < -1e30f && lb.right > 1e30f, "bounds of Clear: %g %g", lb.left, lb.right);
+    ID2D1Image_Release(l);
+
+    /* misuse */
+    l = list_begin(dc);
+    ID2D1DeviceContext_DrawImage(dc, l, NULL, NULL, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);   /* itself */
+    hr = end(rt);
+    ok(hr == D2DERR_WRONG_STATE, "a list drawn into itself: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    hr = end(rt);
+    ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH, "pop without push: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &one, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1RenderTarget_PopLayer(rt);
+    hr = end(rt);
+    ok(hr == D2DERR_POP_CALL_DID_NOT_MATCH_PUSH, "PopLayer for a clip: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &one, D2D1_ANTIALIAS_MODE_ALIASED);
+    hr = end(rt);
+    ok(hr == D2DERR_PUSH_POP_UNBALANCED, "unbalanced: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_FillRectangle(rt, &one, NULL);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "no brush: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 0, 1);
+    ok(hr == D2DERR_WRONG_STATE, "DrawImage of an open list: %#lx", hr);
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+    ok(hr == D2DERR_WRONG_STATE, "bounds of an open list: %#lx", hr);
+    ok(LIST_CLOSE(l) == S_OK, "Close after errors");
+    stream(l, &sk, 4, 0);
+    ok(!strcmp(sk.log, "(abuxtm[][])"), "pushes that were never popped are: %s", sk.log);
+    ID2D1Image_Release(l);
+    /* the target becomes a list in the middle of drawing, with a layer open: the earlier drawing arrives */
+    ID2D1DeviceContext_CreateCommandList(dc, (ID2D1CommandList **)&l);
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 1, 1);
+    D2D1_LAYER_PARAMETERS plain = { { 0, 0, 32, 32 }, NULL, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 1, NULL, D2D1_LAYER_OPTIONS_NONE };
+    ID2D1RenderTarget_PushLayer(rt, &plain, NULL);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)br);
+    ID2D1DeviceContext_SetTarget(dc, l);
+    ID2D1RenderTarget_FillRectangle(rt, &one, (ID2D1Brush *)br);
+    hr = end(rt);
+    ok(hr == D2DERR_PUSH_POP_UNBALANCED, "a layer open across SetTarget: %#lx", hr);
+    readback(tex);
+    ok_px(10, 10, 0xff00ff00, 2);
+    ok_px(40, 40, 0xff0000ff, 2);
+    ID2D1DeviceContext_GetTarget(dc, &got);
+    ok(got == l, "the list is still the target");
+    if (got) ID2D1Image_Release(got);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    ok(LIST_CLOSE(l) == S_OK, "Close");
+    stream(l, &sk, 4, 0);
+    ok(!strcmp(sk.log, "(abuxtmR)"), "recorded after the switch: %s", sk.log);
+    ID2D1Image_Release(l);
+    /* lists in lists in lists: drawn, until it is too deep */
+    l = list_begin(dc);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)br);
+    list_end(dc, l, target);
+    int levels = 0;
+    for (hr = S_OK; hr == S_OK && levels < 1000; levels++) {
+        ID2D1Image *next = list_begin(dc);
+        ID2D1DeviceContext_DrawImage(dc, l, NULL, NULL, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        hr = end(rt);
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+        LIST_CLOSE(next);
+        if (hr == S_OK) { ID2D1Image_Release(l); l = next; }
+        else ID2D1Image_Release(next);
+    }
+    ok(levels > 32 && hr == D2DERR_CYCLIC_GRAPH, "nesting: %#lx after %d levels", hr, levels);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
+    ok(hr == S_OK, "the deepest list: %#lx", hr);
+    readback(tex);
+    ok_px(10, 10, 0xff00ff00, 2);
+    ok(ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb) == S_OK && lb.right == 64, "its bounds: %f", lb.right);
+    ID2D1Image_Release(l);
+    /* never used, and of another context */
+    ID2D1DeviceContext_CreateCommandList(dc, (ID2D1CommandList **)&l);
+    ID3D11Texture2D *tex2;
+    ID2D1Bitmap1 *target2 = NULL;
+    ID2D1DeviceContext *dc2 = make_dc(&tex2, &target2);
+    ID2D1DeviceContext_SetTarget(dc2, l);
+    ID2D1DeviceContext_GetTarget(dc2, &got);
+    ok(!got, "a list of another context as the target");
+    if (got) ID2D1Image_Release(got);
+    hr = LIST_CLOSE(l);
+    ok(hr == S_OK, "Close of an empty list: %#lx", hr);
+    stream(l, &sk, 4, 0);
+    ok(!strcmp(sk.log, "()"), "an empty list: %s", sk.log);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
+    ok(hr == S_OK, "DrawImage of an empty list: %#lx", hr);
+    ok(ID2D1DeviceContext_CreateCommandList(dc, NULL) == E_POINTER, "CreateCommandList(NULL)");
+    ID2D1Image_Release(l);
+    /* a context destroyed while it records: the list lives on */
+    l = list_begin(dc2);
+    ID2D1RenderTarget_FillRectangle(AS_RT(dc2), &one, (ID2D1Brush *)br);
+    REL(target2); REL(dc2); ID3D11Texture2D_Release(tex2);
+    ok(LIST_CLOSE(l) == S_OK, "Close without its context");
+    stream(l, &sk, 4, 0);
+    ok(!strcmp(sk.log, "(abuxtmR)"), "recorded before the context went: %s", sk.log);
+    ok(ID2D1Image_Release(l) == 0, "list freed");
+
+    REL(br); REL(blue_br); REL(half); REL(target); REL(dc);
+    ID3D11Texture2D_Release(tex);
+}
+
 /* a DC render target composes over the DC's pixels */
 static void test_dc_target(void)
 {
@@ -1764,6 +2303,7 @@ int main(int argc, char **argv)
         if (SUCCEEDED(hr)) {
             test_dxgi_target();
             test_device_context();
+            test_command_list();
             test_linear_targets();
             test_dc_target();
             test_wic_target();

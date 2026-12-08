@@ -1,0 +1,527 @@
+/* d2d1_list.cpp: ID2D1CommandList: what a device context draws while a list is its target, kept as
+ * one ListOp per call and replayed into an ID2D1CommandSink: the application's (Stream) or one of the
+ * two here, which draw the list on a context (list_play) or measure it (list_bounds).
+ *
+ * Brushes are copied (the application may change them afterwards), other objects are referenced.
+ * The drawing state is recorded when a drawing call finds it changed, so the setters cost nothing.
+ * Only closed lists can be drawn and nothing is added to a closed one: lists cannot contain themselves. */
+#include "d2d1_internal.h"
+#include <float.h>
+
+namespace d2d {
+
+CommandList *list_of(ID2D1Image *img)
+{
+    CommandList *l = nullptr;
+    if (!img || FAILED(img->QueryInterface(IID_TT_D2D1CommandList, (void **)&l))) return nullptr;
+    l->Release();   /* the caller's reference keeps it */
+    return l;
+}
+CommandList::~CommandList()
+{
+    for (tt::IUnknown *o : refs) o->Release();
+    for (void *b : blocks) free(b);
+    dev->Release();
+}
+HRESULT WINAPI CommandList::Close()
+{
+    FLock l(dev->factory);
+    if (closed) return D2DERR_WRONG_STATE;
+    balance();
+    closed = true;
+    AddRef();   /* the target's reference may be the last one */
+    if (attached) rt_detach_list(attached);
+    Release();
+    return S_OK;
+}
+
+/* ---- recording ---- */
+void CommandList::sync(const ListState &s)
+{
+    bool all = !synced;   /* everything once: a sink has no state before that */
+    synced = true;
+    if (all || s.aa != st.aa) add(ListOp::AA).u = s.aa;
+    if (all || s.blend != st.blend) add(ListOp::BLEND).u = s.blend;
+    if (all || s.unit != st.unit) add(ListOp::UNIT).u = s.unit;
+    if (all || s.text_aa != st.text_aa) add(ListOp::TEXT_AA).u = s.text_aa;
+    if (all || s.t1 != st.t1 || s.t2 != st.t2) { ListOp &o = add(ListOp::TAGS); o.t[0] = s.t1; o.t[1] = s.t2; }
+    if (all || memcmp(&s.xf, &st.xf, sizeof s.xf)) add(ListOp::TRANSFORM).m = s.xf;
+    if (s.params != st.params) add(ListOp::PARAMS).o[0] = keep(s.params);
+    st = s;
+}
+/* a copy of the brush as it is now */
+HRESULT CommandList::brush(ID2D1Brush *b, void **out)
+{
+    BrushCore *c = brush_core(b);
+    if (!c) return E_INVALIDARG;
+    if (c->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+    if (c->bmp && c->bmp->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    ID2D1Brush *n = brush_clone(*c);
+    refs.push_back(n);
+    *out = n;
+    return S_OK;
+}
+HRESULT CommandList::stroke_style(ID2D1StrokeStyle *s)
+{
+    StrokeProps sp;
+    return !s || stroke_props_of(s, &sp) ? S_OK : E_INVALIDARG;
+}
+HRESULT CommandList::check_geometry(ID2D1Geometry *g)
+{
+    GeometryImpl *gi = geometry_impl(g);
+    if (!gi) return E_INVALIDARG;
+    HRESULT hr = geometry_factory(gi) == dev->factory ? S_OK : D2DERR_WRONG_FACTORY;
+    geometry_release(gi);
+    return hr;
+}
+HRESULT CommandList::check_image(ID2D1Image *img)
+{
+    if (Bitmap *b = bitmap_of(img)) return b->dev->dev == dev->dev ? S_OK : D2DERR_WRONG_RESOURCE_DOMAIN;
+    CommandList *l = list_of(img);
+    if (!l) return E_INVALIDARG;
+    if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+    if (!l->closed) return D2DERR_WRONG_STATE;
+    if (l->depth >= 64) return D2DERR_CYCLIC_GRAPH;
+    if (depth <= l->depth) depth = l->depth + 1;
+    return S_OK;
+}
+#define TRY(e) do { HRESULT hr_ = (e); if (FAILED(hr_)) return hr_; } while (0)
+static void rects(ListOp &o, const D2D1_RECT_F *a, const D2D1_RECT_F *b)
+{
+    if (a) { o.r[0] = *a; o.has0 = true; }
+    if (b) { o.r[1] = *b; o.has1 = true; }
+}
+HRESULT CommandList::clear(const D2D1_COLOR_F *c)
+{
+    D2D1_COLOR_F col = c ? *c : D2D1_COLOR_F{ 0, 0, 0, 0 };
+    if (drawn || col.a != 0) group = true;   /* the usual transparent Clear at the start changes nothing */
+    if (col.a != 0) drawn = true;
+    add(ListOp::CLEAR).c = col;
+    return S_OK;
+}
+HRESULT CommandList::glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring)
+{
+    if (!run || !run->fontFace || !run->glyphCount) return S_OK;   /* like drawing it */
+    if (!run->glyphIndices) return E_INVALIDARG;
+    void *br;
+    TRY(brush(b, &br));
+    /* the runs and their arrays in one block, the arrays by falling alignment */
+    struct Block { DWRITE_GLYPH_RUN run; DWRITE_GLYPH_RUN_DESCRIPTION desc; };
+    size_t n = run->glyphCount, chars = desc && desc->string ? desc->stringLength : 0, map = desc && desc->clusterMap ? desc->stringLength : 0, loc = 0;
+    if (n > (1u << 24) || chars > (1u << 24) || map > (1u << 24)) return E_OUTOFMEMORY;
+    if (desc && desc->localeName) while (desc->localeName[loc++]) {}
+    size_t size = sizeof(Block) + n * (sizeof(DWRITE_GLYPH_OFFSET) + sizeof(FLOAT) + sizeof(UINT16)) + (chars + map + loc) * 2;
+    uint8_t *p = (uint8_t *)malloc(size);
+    if (!p) return E_OUTOFMEMORY;
+    blocks.push_back(p);
+    Block *k = (Block *)p;
+    p += sizeof *k;
+    auto copy = [&p](auto *&field, size_t count) {
+        if (!field) return;
+        size_t bytes = count * sizeof *field;
+        memcpy(p, field, bytes);
+        field = (decltype(+field))p;
+        p += bytes;
+    };
+    k->run = *run;
+    copy(k->run.glyphOffsets, n);
+    copy(k->run.glyphAdvances, n);
+    copy(k->run.glyphIndices, n);
+    if (desc) {
+        k->desc = *desc;
+        copy(k->desc.clusterMap, map);
+        copy(k->desc.string, chars);
+        copy(k->desc.localeName, loc);
+    }
+    keep(run->fontFace);
+    ListOp &o = add_draw(ListOp::GLYPHS);
+    o.p[0] = origin;
+    o.u = measuring;
+    o.o[0] = &k->run;
+    o.o[1] = desc ? &k->desc : nullptr;
+    o.o[2] = br;
+    return S_OK;
+}
+HRESULT CommandList::line(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, float w, ID2D1StrokeStyle *s)
+{
+    void *br;
+    TRY(stroke_style(s));
+    TRY(brush(b, &br));
+    ListOp &o = add_draw(ListOp::LINE);
+    o.p[0] = p0; o.p[1] = p1; o.f = w;
+    o.o[1] = br; o.o[2] = keep(s);
+    return S_OK;
+}
+HRESULT CommandList::geometry(ID2D1Geometry *g, ID2D1Brush *b, float w, ID2D1StrokeStyle *s)
+{
+    void *br;
+    TRY(check_geometry(g));
+    TRY(stroke_style(s));
+    TRY(brush(b, &br));
+    ListOp &o = add_draw(ListOp::GEOMETRY);
+    o.f = w;
+    o.o[0] = keep(g); o.o[1] = br; o.o[2] = keep(s);
+    return S_OK;
+}
+HRESULT CommandList::rectangle(const D2D1_RECT_F &r, ID2D1Brush *b, float w, ID2D1StrokeStyle *s)
+{
+    void *br;
+    TRY(stroke_style(s));
+    TRY(brush(b, &br));
+    ListOp &o = add_draw(ListOp::RECTANGLE);
+    o.r[0] = r; o.f = w;
+    o.o[1] = br; o.o[2] = keep(s);
+    return S_OK;
+}
+HRESULT CommandList::bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp)
+{
+    if (!bitmap_of(bmp)) return E_INVALIDARG;
+    TRY(check_image(bmp));
+    void *block = nullptr;
+    if (persp) {
+        if (!(block = malloc(sizeof *persp))) return E_OUTOFMEMORY;
+        memcpy(block, persp, sizeof *persp);
+        blocks.push_back(block);
+    }
+    ListOp &o = add_draw(ListOp::BITMAP);
+    rects(o, dst, src);
+    o.f = opacity; o.u = interp;
+    o.o[0] = keep(bmp); o.o[1] = block;
+    return S_OK;
+}
+HRESULT CommandList::image(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
+{
+    TRY(check_image(img));
+    ListOp &o = add_draw(ListOp::IMAGE);
+    if (composite != D2D1_COMPOSITE_MODE_SOURCE_OVER) group = true;
+    rects(o, nullptr, rect);
+    if (offset) { o.p[0] = *offset; o.has0 = true; }
+    o.u = interp; o.u2 = composite;
+    o.o[0] = keep(img);
+    return S_OK;
+}
+HRESULT CommandList::opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
+{
+    if (st.aa != D2D1_ANTIALIAS_MODE_ALIASED) return D2DERR_WRONG_STATE;
+    if (!bitmap_of(mask)) return E_INVALIDARG;
+    void *br;
+    TRY(check_image(mask));
+    TRY(brush(b, &br));
+    ListOp &o = add_draw(ListOp::OPACITY_MASK);
+    rects(o, dst, src);
+    o.o[0] = keep(mask); o.o[1] = br;
+    return S_OK;
+}
+HRESULT CommandList::fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity)
+{
+    void *br, *ob = nullptr;
+    TRY(check_geometry(g));
+    BrushCore *c = brush_core(b);
+    if (opacity && c && c->kind != BR_BITMAP) return D2DERR_INCOMPATIBLE_BRUSH_TYPES;
+    TRY(brush(b, &br));
+    if (opacity) TRY(brush(opacity, &ob));
+    ListOp &o = add_draw(ListOp::FILL_GEOMETRY);
+    o.o[0] = keep(g); o.o[1] = br; o.o[2] = ob;
+    return S_OK;
+}
+HRESULT CommandList::fill_rectangle(const D2D1_RECT_F &r, ID2D1Brush *b)
+{
+    void *br;
+    TRY(brush(b, &br));
+    ListOp &o = add_draw(ListOp::FILL_RECTANGLE);
+    o.r[0] = r; o.o[1] = br;
+    return S_OK;
+}
+HRESULT CommandList::push_clip(const D2D1_RECT_F &r, UINT32 aa)
+{
+    ListOp &o = add(ListOp::PUSH_CLIP);
+    o.r[0] = r; o.u = aa;
+    open.push_back(ListOp::PUSH_CLIP);
+    return S_OK;
+}
+HRESULT CommandList::push_layer(const D2D1_LAYER_PARAMETERS &p, ID2D1Layer *layer)
+{
+    void *ob = nullptr;
+    if (p.geometricMask) TRY(check_geometry(p.geometricMask));
+    if (p.opacityBrush) TRY(brush(p.opacityBrush, &ob));
+    auto *block = (D2D1_LAYER_PARAMETERS *)malloc(sizeof p);
+    if (!block) return E_OUTOFMEMORY;
+    blocks.push_back(block);
+    *block = p;
+    keep(p.geometricMask);
+    block->opacityBrush = (ID2D1Brush *)ob;
+    ListOp &o = add(ListOp::PUSH_LAYER);
+    o.o[0] = block; o.o[1] = keep(layer);
+    open.push_back(ListOp::PUSH_LAYER);
+    return S_OK;
+}
+HRESULT CommandList::pop(UINT32 push)
+{
+    if (open.empty() || open.back() != push) return D2DERR_POP_CALL_DID_NOT_MATCH_PUSH;
+    open.pop_back();
+    add(push == ListOp::PUSH_CLIP ? ListOp::POP_CLIP : ListOp::POP_LAYER);
+    return S_OK;
+}
+bool CommandList::balance()
+{
+    bool any = !open.empty();
+    while (!open.empty()) pop(open.back());
+    return any;
+}
+
+/* ---- replay ---- */
+/* blend modes the first sink version does not know go to the version that does; without it source over */
+static HRESULT sink_blend(ID2D1CommandSink *sink, UINT32 b)
+{
+    if (b <= D2D1_PRIMITIVE_BLEND_COPY) return sink->SetPrimitiveBlend(b);
+    HRESULT hr;
+    void *s = nullptr;
+    if (b == D2D1_PRIMITIVE_BLEND_MAX) {
+        if (SUCCEEDED(sink->QueryInterface(IID_ID2D1CommandSink4, &s)) && s) {
+            hr = ((ID2D1CommandSink4 *)s)->SetPrimitiveBlend2(b);
+            ((ID2D1CommandSink4 *)s)->Release();
+            return hr;
+        }
+    } else if (SUCCEEDED(sink->QueryInterface(IID_ID2D1CommandSink1, &s)) && s) {
+        hr = ((ID2D1CommandSink1 *)s)->SetPrimitiveBlend1(b);
+        ((ID2D1CommandSink1 *)s)->Release();
+        return hr;
+    }
+    return sink->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+}
+static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o)
+{
+    const D2D1_RECT_F *r0 = o.has0 ? &o.r[0] : nullptr, *r1 = o.has1 ? &o.r[1] : nullptr;
+    auto *b1 = (ID2D1Brush *)o.o[1];
+    auto *s2 = (ID2D1StrokeStyle *)o.o[2];
+    switch (o.op) {
+    case ListOp::AA: return k->SetAntialiasMode(o.u);
+    case ListOp::TEXT_AA: return k->SetTextAntialiasMode(o.u);
+    case ListOp::TAGS: return k->SetTags(o.t[0], o.t[1]);
+    case ListOp::PARAMS: return k->SetTextRenderingParams((IDWriteRenderingParams *)o.o[0]);
+    case ListOp::TRANSFORM: return k->SetTransform(&o.m);
+    case ListOp::BLEND: return sink_blend(k, o.u);
+    case ListOp::UNIT: return k->SetUnitMode(o.u);
+    case ListOp::CLEAR: return k->Clear(&o.c);
+    case ListOp::GLYPHS: return k->DrawGlyphRun(o.p[0], (DWRITE_GLYPH_RUN *)o.o[0], (DWRITE_GLYPH_RUN_DESCRIPTION *)o.o[1], (ID2D1Brush *)o.o[2], o.u);
+    case ListOp::LINE: return k->DrawLine(o.p[0], o.p[1], b1, o.f, s2);
+    case ListOp::GEOMETRY: return k->DrawGeometry((ID2D1Geometry *)o.o[0], b1, o.f, s2);
+    case ListOp::RECTANGLE: return k->DrawRectangle(&o.r[0], b1, o.f, s2);
+    case ListOp::BITMAP: return k->DrawBitmap((ID2D1Bitmap *)o.o[0], r0, o.f, o.u, r1, (D2D1_MATRIX_4X4_F *)o.o[1]);
+    case ListOp::IMAGE: return k->DrawImage((ID2D1Image *)o.o[0], o.has0 ? &o.p[0] : nullptr, r1, o.u, o.u2);
+    case ListOp::OPACITY_MASK: return k->FillOpacityMask((ID2D1Bitmap *)o.o[0], b1, r0, r1);
+    case ListOp::FILL_GEOMETRY: return k->FillGeometry((ID2D1Geometry *)o.o[0], b1, (ID2D1Brush *)o.o[2]);
+    case ListOp::FILL_RECTANGLE: return k->FillRectangle(&o.r[0], b1);
+    case ListOp::PUSH_CLIP: return k->PushAxisAlignedClip(&o.r[0], o.u);
+    case ListOp::PUSH_LAYER: return k->PushLayer((D2D1_LAYER_PARAMETERS *)o.o[0], (ID2D1Layer *)o.o[1]);
+    case ListOp::POP_CLIP: return k->PopAxisAlignedClip();
+    case ListOp::POP_LAYER: return k->PopLayer();
+    }
+    return D2DERR_INTERNAL_ERROR;
+}
+/* a closed list does not change any more: no lock while the application's sink runs */
+HRESULT WINAPI CommandList::Stream(ID2D1CommandSink *sink)
+{
+    if (!sink) return E_INVALIDARG;
+    {
+        FLock l(dev->factory);
+        if (!closed) return D2DERR_WRONG_STATE;
+    }
+    AddRef();   /* the sink may release the list */
+    HRESULT hr = sink->BeginDraw();
+    for (size_t i = 0; SUCCEEDED(hr) && i < ops.size(); i++) hr = sink_op(sink, ops[i]);
+    if (SUCCEEDED(hr)) hr = sink->EndDraw();
+    Release();
+    return hr;
+}
+
+/* Titania's own sinks: the transform of the coordinates, nothing for the rest */
+template <class D> struct SinkT : tt::Com<D, ID2D1CommandSink4> {
+    const Mat *base;
+    Mat m = IDENTITY;
+    UINT32 unit = 0;
+    explicit SinkT(const Mat *b) : base(b) {}
+    Mat xf() const { return mul(m, base[unit]); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return this->qi(iid, out, { &IID_ID2D1CommandSink, &IID_ID2D1CommandSink1, &IID_ID2D1CommandSink4 }); }
+    HRESULT WINAPI BeginDraw() override { return S_OK; }
+    HRESULT WINAPI EndDraw() override { return S_OK; }
+    HRESULT WINAPI SetAntialiasMode(UINT32) override { return S_OK; }
+    HRESULT WINAPI SetTags(D2D1_TAG, D2D1_TAG) override { return S_OK; }
+    HRESULT WINAPI SetTextAntialiasMode(UINT32) override { return S_OK; }
+    HRESULT WINAPI SetTextRenderingParams(IDWriteRenderingParams *) override { return S_OK; }
+    HRESULT WINAPI SetTransform(const D2D1_MATRIX_3X2_F *x) override { m = *x; return S_OK; }
+    HRESULT WINAPI SetPrimitiveBlend(UINT32) override { return S_OK; }
+    HRESULT WINAPI SetUnitMode(UINT32 u) override { unit = u == D2D1_UNIT_MODE_PIXELS; return S_OK; }
+    HRESULT WINAPI SetPrimitiveBlend1(UINT32 b) override { return this->SetPrimitiveBlend(b); }
+    HRESULT WINAPI SetPrimitiveBlend2(UINT32 b) override { return this->SetPrimitiveBlend(b); }
+    /* never recorded */
+    HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *, const D2D1_POINT_2F *) override { return E_NOTIMPL; }
+    HRESULT WINAPI FillMesh(tt::IUnknown *, ID2D1Brush *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DrawInk(tt::IUnknown *, ID2D1Brush *, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DrawGradientMesh(tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *, const D2D1_RECT_F *, const D2D1_RECT_F *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DrawSpriteBatch(tt::IUnknown *, UINT32, UINT32, ID2D1Bitmap *, UINT32, UINT32) override { return E_NOTIMPL; }
+};
+struct Player final : SinkT<Player> {
+    ID2D1DeviceContext *dc;
+    bool drawn = false;
+    Player(ID2D1DeviceContext *c, const Mat *b) : SinkT(b), dc(c) {}
+    HRESULT done() { drawn = true; return S_OK; }   /* drawing errors are the context's */
+    HRESULT apply() { Mat x = xf(); dc->SetTransform(&x); return S_OK; }
+    HRESULT WINAPI BeginDraw() override { dc->SetTextRenderingParams(nullptr); return apply(); }
+    HRESULT WINAPI SetAntialiasMode(UINT32 a) override { dc->SetAntialiasMode(a); return S_OK; }
+    HRESULT WINAPI SetTags(D2D1_TAG t1, D2D1_TAG t2) override { dc->SetTags(t1, t2); return S_OK; }
+    HRESULT WINAPI SetTextAntialiasMode(UINT32 a) override { dc->SetTextAntialiasMode(a); return S_OK; }
+    HRESULT WINAPI SetTextRenderingParams(IDWriteRenderingParams *p) override { dc->SetTextRenderingParams(p); return S_OK; }
+    HRESULT WINAPI SetTransform(const D2D1_MATRIX_3X2_F *x) override { m = *x; return apply(); }
+    HRESULT WINAPI SetPrimitiveBlend(UINT32 b) override { dc->SetPrimitiveBlend(b); return S_OK; }
+    HRESULT WINAPI SetUnitMode(UINT32 u) override { SinkT::SetUnitMode(u); dc->SetUnitMode(u); return apply(); }
+    HRESULT WINAPI Clear(const D2D1_COLOR_F *c) override
+    {
+        if (!drawn && c->a == 0) return S_OK;   /* of the list's own pixels: transparent already */
+        dc->Clear(c);
+        return done();
+    }
+    HRESULT WINAPI DrawGlyphRun(D2D1_POINT_2F o, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *d, ID2D1Brush *b, UINT32 mm) override
+    { dc->DrawGlyphRun1(o, run, d, b, mm); return done(); }
+    HRESULT WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override { dc->DrawLine(p0, p1, b, w, s); return done(); }
+    HRESULT WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override { dc->DrawGeometry(g, b, w, s); return done(); }
+    HRESULT WINAPI DrawRectangle(const D2D1_RECT_F *r, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override { dc->DrawRectangle(r, b, w, s); return done(); }
+    HRESULT WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT op, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp) override
+    { dc->DrawBitmap1(bmp, dst, op, interp, src, persp); return done(); }
+    HRESULT WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32 interp, UINT32 comp) override
+    { dc->DrawImage(img, o, r, interp, comp); return done(); }
+    HRESULT WINAPI FillOpacityMask(ID2D1Bitmap *mk, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { dc->FillOpacityMask1(mk, b, dst, src); return done(); }
+    HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *ob) override { dc->FillGeometry(g, b, ob); return done(); }
+    HRESULT WINAPI FillRectangle(const D2D1_RECT_F *r, ID2D1Brush *b) override { dc->FillRectangle(r, b); return done(); }
+    HRESULT WINAPI PushAxisAlignedClip(const D2D1_RECT_F *r, UINT32 a) override { dc->PushAxisAlignedClip(r, a); return S_OK; }
+    /* without the recorded ID2D1Layer, which may be in use around the list */
+    HRESULT WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *) override { dc->PushLayer1(p, nullptr); return S_OK; }
+    HRESULT WINAPI PopAxisAlignedClip() override { dc->PopAxisAlignedClip(); return S_OK; }
+    HRESULT WINAPI PopLayer() override { dc->PopLayer(); return S_OK; }
+};
+HRESULT list_play(CommandList *l, ID2D1DeviceContext *dc, const Mat base[2])
+{
+    auto *p = new Player(dc, base);
+    HRESULT hr = l->Stream(p);
+    p->Release();
+    return hr;
+}
+
+/* ---- bounds ---- */
+D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r)
+{
+    Pt c[4] = { apply(m, { r.left, r.top }), apply(m, { r.right, r.top }), apply(m, { r.left, r.bottom }), apply(m, { r.right, r.bottom }) };
+    D2D1_RECT_F o = { INFINITY, INFINITY, -INFINITY, -INFINITY };
+    for (Pt q : c) o = { fminf(o.left, q.x), fminf(o.top, q.y), fmaxf(o.right, q.x), fmaxf(o.bottom, q.y) };
+    return o;
+}
+struct Measure final : SinkT<Measure> {
+    static constexpr D2D1_RECT_F NOTHING = { INFINITY, INFINITY, -INFINITY, -INFINITY };
+    D2D1_RECT_F acc = NOTHING;
+    std::vector<D2D1_RECT_F> clips;
+    using SinkT::SinkT;
+    static D2D1_RECT_F cut(const D2D1_RECT_F &a, const D2D1_RECT_F &b)
+    { return { fmaxf(a.left, b.left), fmaxf(a.top, b.top), fminf(a.right, b.right), fminf(a.bottom, b.bottom) }; }
+    HRESULT put(D2D1_RECT_F r)
+    {
+        if (!clips.empty()) r = cut(r, clips.back());
+        if (r.left < r.right && r.top < r.bottom)
+            acc = { fminf(acc.left, r.left), fminf(acc.top, r.top), fmaxf(acc.right, r.right), fmaxf(acc.bottom, r.bottom) };
+        return S_OK;
+    }
+    HRESULT push(D2D1_RECT_F r) { if (!clips.empty()) r = cut(r, clips.back()); clips.push_back(r); return S_OK; }
+    HRESULT stroked(ID2D1Geometry *g, float w, ID2D1StrokeStyle *s)
+    {
+        D2D1_RECT_F r;
+        Mat x = xf();
+        HRESULT hr = g->GetWidenedBounds(w, s, &x, 0.25f, &r);
+        return FAILED(hr) ? hr : put(r);
+    }
+    HRESULT WINAPI Clear(const D2D1_COLOR_F *c) override
+    {
+        if (c->a != 0) return put({ -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX });
+        if (clips.empty()) acc = NOTHING;   /* what was drawn before is gone */
+        return S_OK;
+    }
+    HRESULT WINAPI DrawGlyphRun(D2D1_POINT_2F o, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *, ID2D1Brush *, UINT32) override
+    {
+        PathSink *ps = path_sink_create();
+        HRESULT hr = run->fontFace->GetGlyphRunOutline(run->fontEmSize, run->glyphIndices, run->glyphAdvances, run->glyphOffsets, run->glyphCount,
+                                                      run->isSideways, run->bidiLevel & 1, path_sink_iface(ps));
+        if (SUCCEEDED(hr)) {
+            std::vector<Poly> polys;
+            flatten(path_sink_path(ps), mul(Mat{ 1, 0, 0, 1, o.x, o.y }, xf()), 0.1f, polys, false);
+            D2D1_RECT_F r;
+            poly_bounds(polys, &r);
+            if (!polys.empty()) put(r);
+        }
+        path_sink_release(ps);
+        return hr;
+    }
+    HRESULT WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *) override
+    {
+        /* shortcut: the box around any cap, up to half a stroke width too big; exact bounds need the stroked outline */
+        float h = fabsf(w) / 2;
+        return put(bounds_of(xf(), { fminf(p0.x, p1.x) - h, fminf(p0.y, p1.y) - h, fmaxf(p0.x, p1.x) + h, fmaxf(p0.y, p1.y) + h }));
+    }
+    HRESULT WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *s) override { return stroked(g, w, s); }
+    HRESULT WINAPI DrawRectangle(const D2D1_RECT_F *r, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *) override
+    { float h = fabsf(w) / 2; return put(bounds_of(xf(), { r->left - h, r->top - h, r->right + h, r->bottom + h })); }
+    HRESULT WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT, UINT32, const D2D1_RECT_F *, const D2D1_MATRIX_4X4_F *) override
+    {
+        D2D1_RECT_F all = { 0, 0, 0, 0 };
+        if (Bitmap *b = bitmap_of(bmp)) all = { 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
+        return put(bounds_of(xf(), dst ? *dst : all));
+    }
+    HRESULT WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32, UINT32) override
+    {
+        D2D1_RECT_F b;
+        float dx = (o ? o->x : 0) - (r ? r->left : 0), dy = (o ? o->y : 0) - (r ? r->top : 0);
+        if (r) b = *r;
+        else if (Bitmap *bm = bitmap_of(img)) b = { 0, 0, bm->w * 96.f / bm->dpix, bm->h * 96.f / bm->dpiy };
+        else if (CommandList *l = list_of(img)) {
+            static const Mat same[2] = { IDENTITY, IDENTITY };
+            HRESULT hr = list_bounds(l, same, &b);
+            if (FAILED(hr)) return hr;
+            if (!(b.left < b.right)) return S_OK;
+        } else return E_INVALIDARG;
+        return put(bounds_of(mul(Mat{ 1, 0, 0, 1, dx, dy }, xf()), b));
+    }
+    HRESULT WINAPI FillOpacityMask(ID2D1Bitmap *mk, ID2D1Brush *, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { return DrawBitmap(mk, dst, 1, 0, src, nullptr); }
+    HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *, ID2D1Brush *) override
+    {
+        D2D1_RECT_F r;
+        Mat x = xf();
+        HRESULT hr = g->GetBounds(&x, &r);
+        return FAILED(hr) ? hr : put(r);
+    }
+    HRESULT WINAPI FillRectangle(const D2D1_RECT_F *r, ID2D1Brush *) override { return put(bounds_of(xf(), *r)); }
+    HRESULT WINAPI PushAxisAlignedClip(const D2D1_RECT_F *r, UINT32) override { return push(bounds_of(xf(), *r)); }
+    HRESULT WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *) override
+    {
+        const D2D1_RECT_F &c = p->contentBounds;
+        D2D1_RECT_F r = { -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX };
+        if (isfinite(c.left) && isfinite(c.top) && isfinite(c.right) && isfinite(c.bottom)) r = bounds_of(xf(), c);
+        if (p->geometricMask) {
+            D2D1_RECT_F g;
+            Mat x = mul(p->maskTransform, xf());
+            HRESULT hr = p->geometricMask->GetBounds(&x, &g);
+            if (FAILED(hr)) return hr;
+            r = cut(r, g);
+        }
+        return push(r);
+    }
+    HRESULT WINAPI PopAxisAlignedClip() override { clips.pop_back(); return S_OK; }
+    HRESULT WINAPI PopLayer() override { clips.pop_back(); return S_OK; }
+};
+HRESULT list_bounds(CommandList *l, const Mat base[2], D2D1_RECT_F *out)
+{
+    auto *p = new Measure(base);
+    HRESULT hr = l->Stream(p);
+    if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
+    p->Release();
+    return hr;
+}
+
+} // namespace d2d

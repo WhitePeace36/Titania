@@ -18,6 +18,7 @@ struct ClipEntry {
     Mask mask;
     ID2D1Brush *opacity_brush = nullptr;   /* a snapshot, with the device transform PushLayer was called under */
     Mat brush_xf = IDENTITY;
+    UINT blend = 0;   /* how PopLayer composites it (Device::blend) */
 };
 static tt::IUnknown *dwrite_factory()
 {
@@ -39,6 +40,7 @@ struct RT {
     Factory *factory = nullptr;
     Device *dev = nullptr;
     Bitmap *target = nullptr;
+    CommandList *list = nullptr;   /* the target of a context that records (target is NULL then) */
     RTKind kind;
     float dpix = 96, dpiy = 96;
     D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
@@ -83,6 +85,14 @@ struct RT {
         target = b;
         if (dev && dev->bound == this) dev->bound = nullptr;   /* the next draw records the new one */
     }
+    void set_list(CommandList *l)
+    {
+        if (l == list) return;
+        if (l) { l->AddRef(); l->attached = this; }
+        if (list) { list->attached = nullptr; list->Release(); }
+        list = l;
+    }
+    void sync_list() { list->sync({ aa, blend, unit, text_aa, tag1, tag2, xf, params }); }
     /* the commands recorded next draw into this target */
     void enter()
     {
@@ -635,6 +645,26 @@ struct RT {
         if (!run->isSideways && glyph_run_atlas(origin, run, p, srv, samp)) return;
         outline_run(origin, run, p, srv, samp);
     }
+    void draw_glyphs(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring)
+    {
+        if (__builtin_expect(list != nullptr, 0)) record([&] { return list->glyphs(origin, run, desc, b, measuring); });
+        else glyph_run(origin, run, b);
+    }
+    void fill_rect(const D2D1_RECT_F &rc, ID2D1Brush *b)
+    {
+        if (__builtin_expect(list != nullptr, 0)) { record([&] { return list->fill_rectangle(rc, b); }); return; }
+        if (!can_draw()) return;
+        Params p; void *srv, *samp;
+        if (setup_brush(b, p, &srv, &samp)) fill_rect_params(rc, p, srv, samp);
+    }
+    /* a drawing call while a command list is the target */
+    template <class F> void record(F f)
+    {
+        if (!drawing) return;
+        sync_list();
+        HRESULT hr = f();
+        if (FAILED(hr)) set_error(hr);
+    }
     void outline_run(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, Params &p, void *srv, void *samp)
     {
         PathSink *ps = path_sink_create();
@@ -650,6 +680,7 @@ struct RT {
     }
     void clear(const D2D1_COLOR_F *col)
     {
+        if (__builtin_expect(list != nullptr, 0)) { record([&] { return list->clear(col); }); return; }
         if (!can_draw()) return;
         D2D1_COLOR_F c = col ? *col : D2D1_COLOR_F{ 0, 0, 0, 0 };
         float a = pf.alphaMode == D2D1_ALPHA_MODE_IGNORE ? 1.f : c.a;
@@ -676,20 +707,19 @@ struct RT {
     void push_clip(const D2D1_RECT_F *r, UINT32 mode)
     {
         if (!r) { set_error(E_INVALIDARG); return; }
-        Mat m = dev_xf();
-        Pt c[4] = { apply(m, { r->left, r->top }), apply(m, { r->right, r->top }), apply(m, { r->left, r->bottom }), apply(m, { r->right, r->bottom }) };
+        if (list) { record([&] { return list->push_clip(*r, mode); }); return; }
         ClipEntry e;
-        e.r = { INFINITY, INFINITY, -INFINITY, -INFINITY };
-        for (Pt q : c) { e.r.left = fminf(e.r.left, q.x); e.r.top = fminf(e.r.top, q.y); e.r.right = fmaxf(e.r.right, q.x); e.r.bottom = fmaxf(e.r.bottom, q.y); }
+        e.r = bounds_of(dev_xf(), *r);
         e.aa = mode == D2D1_ANTIALIAS_MODE_PER_PRIMITIVE;
         clips.push_back(std::move(e));
     }
     void pop_clip()
     {
+        if (list) { record([&] { return list->pop(ListOp::PUSH_CLIP); }); return; }
         if (clips.empty() || clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
         clips.pop_back();
     }
-    void push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer);
+    void push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT blend_ = 0);
     void pop_layer();
     void unwind_layer(ClipEntry &e, bool composite);
     void draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options);
@@ -714,9 +744,10 @@ struct RT {
     }
 };
 
-void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer)
+void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT blend_)
 {
     if (!lp) { set_error(E_INVALIDARG); return; }
+    if (list) { record([&] { return list->push_layer(*lp, layer); }); return; }
     Layer *lo = nullptr;
     if (layer && FAILED(layer->QueryInterface(IID_TT_D2D1Layer, (void **)&lo))) { set_error(E_INVALIDARG); return; }
     if (lo && lo->in_use) { lo->Release(); set_error(D2DERR_LAYER_ALREADY_IN_USE); return; }
@@ -729,13 +760,11 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer)
     e.layer_obj = lo;
     if (lo) lo->in_use = true;
     e.opacity = lp->opacity;
+    e.blend = blend_;
     /* content bounds (infinite by default) */
     const D2D1_RECT_F &cb = lp->contentBounds;
     if (isfinite(cb.left) && isfinite(cb.top) && isfinite(cb.right) && isfinite(cb.bottom)) {
-        Mat m = dev_xf();
-        Pt c[4] = { apply(m, { cb.left, cb.top }), apply(m, { cb.right, cb.top }), apply(m, { cb.left, cb.bottom }), apply(m, { cb.right, cb.bottom }) };
-        e.r = { INFINITY, INFINITY, -INFINITY, -INFINITY };
-        for (Pt q : c) { e.r.left = fminf(e.r.left, q.x); e.r.top = fminf(e.r.top, q.y); e.r.right = fmaxf(e.r.right, q.x); e.r.bottom = fmaxf(e.r.bottom, q.y); }
+        e.r = bounds_of(dev_xf(), cb);
     } else e.r = { -1e9f, -1e9f, 1e9f, 1e9f };
     if (lp->geometricMask) {
         GeometryImpl *g = geometry_impl(lp->geometricMask);
@@ -781,7 +810,7 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
         p.misc[3] = fmt_linear(layer_tex->pf.format) ? 1.f : 0.f;
         ClipInfo ci;
         UINT32 saved_blend = blend;
-        blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
+        blend = e.blend;
         bool visible = true;
         if (e.opacity_brush) {
             Mat saved_xf = xf;
@@ -806,6 +835,7 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
 }
 void RT::pop_layer()
 {
+    if (list) { record([&] { return list->pop(ListOp::PUSH_LAYER); }); return; }
     if (clips.empty() || !clips.back().layer) { set_error(D2DERR_POP_CALL_DID_NOT_MATCH_PUSH); return; }
     ClipEntry e = std::move(clips.back());
     clips.pop_back();
@@ -824,6 +854,7 @@ RT::~RT()
         if (dev) leave();
         for (Bitmap *b : pool) b->Release();
         if (target) target->Release();
+        set_list(nullptr);
         if (params) params->Release();
     }
     d3d::release(swapchain);
@@ -892,12 +923,14 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
     if (t1) *t1 = 0;
     if (t2) *t2 = 0;
     if (!drawing) return D2DERR_WRONG_STATE;
+    if (list && list->balance()) set_error(D2DERR_PUSH_POP_UNBALANCED);
     if (!clips.empty()) {
         while (!clips.empty()) {
             ClipEntry e = std::move(clips.back());
             clips.pop_back();
             if (e.layer) unwind_layer(e, true);
         }
+        if (list) set_target(nullptr);   /* the layer was pushed before the list became the target */
         set_error(D2DERR_PUSH_POP_UNBALANCED);
     }
     leave();
@@ -964,20 +997,16 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer> {
         if (effect && SUCCEEDED(effect->QueryInterface(IID_ID2D1Brush, (void **)&b)) && b) { b->Release(); return b; }
         return brush;
     }
-    HRESULT WINAPI DrawGlyphRun(void *, FLOAT x, FLOAT y, UINT32, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *, tt::IUnknown *effect) override
-    { rt->glyph_run({ x, y }, run, brush_of(effect)); return S_OK; }
+    HRESULT WINAPI DrawGlyphRun(void *, FLOAT x, FLOAT y, UINT32 measuring, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, tt::IUnknown *effect) override
+    { rt->draw_glyphs({ x, y }, run, desc, brush_of(effect), measuring); return S_OK; }
     HRESULT WINAPI DrawUnderline(void *, FLOAT x, FLOAT y, const DWRITE_UNDERLINE *u, tt::IUnknown *effect) override
     {
-        if (!u || !rt->can_draw()) return S_OK;
-        Params p; void *srv, *samp;
-        if (rt->setup_brush(brush_of(effect), p, &srv, &samp)) rt->fill_rect_params({ x, y + u->offset, x + u->width, y + u->offset + u->thickness }, p, srv, samp);
+        if (u) rt->fill_rect({ x, y + u->offset, x + u->width, y + u->offset + u->thickness }, brush_of(effect));
         return S_OK;
     }
     HRESULT WINAPI DrawStrikethrough(void *, FLOAT x, FLOAT y, const DWRITE_STRIKETHROUGH *s, tt::IUnknown *effect) override
     {
-        if (!s || !rt->can_draw()) return S_OK;
-        Params p; void *srv, *samp;
-        if (rt->setup_brush(brush_of(effect), p, &srv, &samp)) rt->fill_rect_params({ x, y + s->offset, x + s->width, y + s->offset + s->thickness }, p, srv, samp);
+        if (s) rt->fill_rect({ x, y + s->offset, x + s->width, y + s->offset + s->thickness }, brush_of(effect));
         return S_OK;
     }
     HRESULT WINAPI DrawInlineObject(void *ctx, FLOAT x, FLOAT y, IDWriteInlineObject *o, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
@@ -989,7 +1018,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer> {
 void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options)
 {
     if (!layout) { set_error(E_INVALIDARG); return; }
-    if (!can_draw()) return;
+    if (!list && !can_draw()) return;
     auto *r = new TextRenderer(this, b, options);
     HRESULT hr = d3d::call<HRESULT>(layout, 58 /* IDWriteTextLayout::Draw */, (void *)nullptr, (IDWriteTextRenderer *)r, origin.x, origin.y);
     if (FAILED(hr)) set_error(hr);
@@ -998,7 +1027,7 @@ void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1
 void RT::draw_text(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options)
 {
     if ((!s && n) || !fmt || !rect) { set_error(E_INVALIDARG); return; }
-    if (!can_draw() || !n) return;
+    if ((!list && !can_draw()) || !n) return;
     tt::IUnknown *f = dwrite_factory();
     if (!f) return;
     tt::IUnknown *layout = nullptr;
@@ -1077,11 +1106,15 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     return copy_in(p.x, p.y, { s.left, s.top, 0, s.right, s.bottom, 1 }, r->target->tex);
 }
 
+void rt_detach_list(RT *rt) { rt->set_list(nullptr); }
+
 struct BitmapRTObj;
 static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D1_SIZE_U *px, const D2D1_PIXEL_FORMAT *fmt, UINT32 options, tt::IUnknown **out);
 
 /* ---- ID2D1RenderTarget: every method forwards to the core (under the factory lock) ---- */
 #define RTL FLock lock_(r->factory)
+/* while a command list is the target, the call goes into it instead */
+#define RECORD(call) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return r->list->call; }); return; } } while (0)
 template <class I> struct RTFront : I {
     RT *r = nullptr;
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = r->factory; r->factory->AddRef(); }
@@ -1198,6 +1231,7 @@ template <class I> struct RTFront : I {
     void WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
         RTL;
+        RECORD(line(p0, p1, b, w, s));
         Path p;
         Figure f;
         f.pts = { { p0.x, p0.y }, { p1.x, p1.y } };
@@ -1209,6 +1243,7 @@ template <class I> struct RTFront : I {
     {
         RTL;
         if (!rc) { r->set_error(E_INVALIDARG); return; }
+        RECORD(rectangle(*rc, b, w, s));
         Path p;
         path_rect(p, *rc);
         r->stroke_path(p, b, w, s);
@@ -1217,14 +1252,24 @@ template <class I> struct RTFront : I {
     {
         RTL;
         if (!rc) { r->set_error(E_INVALIDARG); return; }
-        if (!r->can_draw()) return;
-        Params p; void *srv, *samp;
-        if (r->setup_brush(b, p, &srv, &samp)) r->fill_rect_params(*rc, p, srv, samp);
+        r->fill_rect(*rc, b);
     }
+    /* a command sink only knows geometries */
+    HRESULT record_shape(const D2D1_ROUNDED_RECT *rr, const D2D1_ELLIPSE *e, bool fill, ID2D1Brush *b, float w, ID2D1StrokeStyle *s)
+    {
+        ID2D1Geometry *g = nullptr;
+        HRESULT hr = rr ? r->factory->CreateRoundedRectangleGeometry(rr, (ID2D1RoundedRectangleGeometry **)&g) : r->factory->CreateEllipseGeometry(e, (ID2D1EllipseGeometry **)&g);
+        if (FAILED(hr)) return hr;
+        hr = fill ? r->list->fill_geometry(g, b, nullptr) : r->list->geometry(g, b, w, s);
+        g->Release();
+        return hr;
+    }
+#define RECORD_SHAPE(...) do { if (__builtin_expect(r->list != nullptr, 0)) { r->record([&] { return record_shape(__VA_ARGS__); }); return; } } while (0)
     void WINAPI DrawRoundedRectangle(const D2D1_ROUNDED_RECT *rr, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
         RTL;
         if (!rr) { r->set_error(E_INVALIDARG); return; }
+        RECORD_SHAPE(rr, nullptr, false, b, w, s);
         if (r->draw_shape(*rr, b, fabsf(w), s)) return;
         Path p;
         path_rounded_rect(p, *rr);
@@ -1234,6 +1279,7 @@ template <class I> struct RTFront : I {
     {
         RTL;
         if (!rr) { r->set_error(E_INVALIDARG); return; }
+        RECORD_SHAPE(rr, nullptr, true, b, 0, nullptr);
         if (r->draw_shape(*rr, b, -1, nullptr)) return;
         Path p;
         path_rounded_rect(p, *rr);
@@ -1244,6 +1290,7 @@ template <class I> struct RTFront : I {
     {
         RTL;
         if (!e) { r->set_error(E_INVALIDARG); return; }
+        RECORD_SHAPE(nullptr, e, false, b, w, s);
         if (r->draw_shape(ellipse_rr(*e), b, fabsf(w), s)) return;
         Path p;
         path_ellipse(p, *e);
@@ -1253,6 +1300,7 @@ template <class I> struct RTFront : I {
     {
         RTL;
         if (!e) { r->set_error(E_INVALIDARG); return; }
+        RECORD_SHAPE(nullptr, e, true, b, 0, nullptr);
         if (r->draw_shape(ellipse_rr(*e), b, -1, nullptr)) return;
         Path p;
         path_ellipse(p, *e);
@@ -1262,6 +1310,7 @@ template <class I> struct RTFront : I {
     void WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *s) override
     {
         RTL;
+        RECORD(geometry(g, b, w, s));
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) { r->set_error(E_INVALIDARG); return; }
         ID2D1Factory *gf = nullptr;
@@ -1275,6 +1324,7 @@ template <class I> struct RTFront : I {
     void WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity) override
     {
         RTL;
+        RECORD(fill_geometry(g, b, opacity));
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) { r->set_error(E_INVALIDARG); return; }
         BrushCore *bc = opacity ? brush_core(b) : nullptr;
@@ -1292,20 +1342,22 @@ template <class I> struct RTFront : I {
     {
         RTL;
         if (content > 2) { r->set_error(E_INVALIDARG); return; }
+        RECORD(opacity_mask(mask, b, dst, src));
         r->fill_opacity_mask(mask, b, dst, src);
     }
     void WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src) override
     {
         RTL;
         if (interp > 1) { r->set_error(E_INVALIDARG); return; }
+        RECORD(bitmap(bmp, dst, opacity, interp, src, nullptr));
         r->draw_bitmap(bmp, dst, opacity, interp == 1, src);
     }
     void WINAPI DrawText(const WCHAR *s, UINT32 n, IDWriteTextFormat *fmt, const D2D1_RECT_F *rect, ID2D1Brush *b, UINT32 options, UINT32) override
     { RTL; r->draw_text(s, n, fmt, rect, b, options); }
     void WINAPI DrawTextLayout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1Brush *b, UINT32 options) override
     { RTL; r->draw_text_layout(origin, layout, b, options); }
-    void WINAPI DrawGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, UINT32) override
-    { RTL; r->glyph_run(origin, run, b); }
+    void WINAPI DrawGlyphRun(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, ID2D1Brush *b, UINT32 measuring) override
+    { RTL; r->draw_glyphs(origin, run, nullptr, b, measuring); }
     void WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) override { RTL; if (m) r->xf = *m; }
     void WINAPI GetTransform(D2D1_MATRIX_3X2_F *m) override { RTL; if (m) *m = r->xf; }
     void WINAPI SetAntialiasMode(UINT32 m) override { RTL; if (m <= 1) r->aa = m; }
@@ -1318,7 +1370,14 @@ template <class I> struct RTFront : I {
     { RTL; if (!p) return; *p = r->params; if (r->params) r->params->AddRef(); }
     void WINAPI SetTags(D2D1_TAG t1, D2D1_TAG t2) override { RTL; r->tag1 = t1; r->tag2 = t2; }
     void WINAPI GetTags(D2D1_TAG *t1, D2D1_TAG *t2) override { RTL; if (t1) *t1 = r->tag1; if (t2) *t2 = r->tag2; }
-    void WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override { RTL; r->push_layer(p, layer); }
+    void WINAPI PushLayer(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override
+    {
+        RTL;
+        if (!p) { r->set_error(E_INVALIDARG); return; }
+        D2D1_LAYER_PARAMETERS q = *p;
+        q.layerOptions = 0;   /* D2D1_LAYER_OPTIONS (ClearType) is not D2D1_LAYER_OPTIONS1 */
+        r->push_layer(&q, layer);
+    }
     void WINAPI PopLayer() override { RTL; r->pop_layer(); }
     HRESULT WINAPI Flush(D2D1_TAG *t1, D2D1_TAG *t2) override { RTL; return r->flush(t1, t2); }
     void WINAPI SaveDrawingState(ID2D1DrawingStateBlock *b) override
@@ -1437,18 +1496,44 @@ template <class I> struct DCFront : RTFront<I> {
         *out = new BitmapBrush(r->factory, bm, d.extendModeX, d.extendModeY, d.interpolationMode, p);
         return S_OK;
     }
-    HRESULT WINAPI CreateCommandList(tt::IUnknown **out) override
-    { if (out) *out = nullptr; TT_FIXME("d2d1: command lists are not implemented\n"); return E_NOTIMPL; }
+    HRESULT WINAPI CreateCommandList(ID2D1CommandList **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = new CommandList(r->dev, r);
+        return S_OK;
+    }
     BOOL WINAPI IsDxgiFormatSupported(UINT32 f) override
     {
         return f == DXGI_FORMAT_B8G8R8A8_UNORM_ || f == DXGI_FORMAT_R8G8B8A8_UNORM_ || f == DXGI_FORMAT_B8G8R8X8_UNORM_ || f == DXGI_FORMAT_A8_UNORM_ ||
                f == FMT_BGRA8_SRGB || f == FMT_RGBA8_SRGB || f == FMT_RGBA16F;
     }
     BOOL WINAPI IsBufferPrecisionSupported(UINT32 p) override { return p == 1 /* 8BPC_UNORM */ || p == 2 /* 8BPC_UNORM_SRGB */ || p == 4 /* 16BPC_FLOAT */; }
+    /* world: a command list's units to this context's; out[unit]: the same for coordinates of a unit mode
+     * (the pixels of a list are those of the context it is drawn on) */
+    void list_bases(const Mat &world, Mat out[2])
+    {
+        float sx = r->dpix / 96, sy = r->dpiy / 96;
+        Mat up = { sx, 0, 0, sy, 0, 0 }, down = { 1 / sx, 0, 0, 1 / sy, 0, 0 };
+        bool px = r->unit == D2D1_UNIT_MODE_PIXELS;
+        out[px] = world;
+        out[!px] = px ? mul(mul(up, world), down) : mul(mul(down, world), up);
+    }
+    HRESULT image_bounds(CommandList *l, const Mat &world, D2D1_RECT_F *out)
+    {
+        Mat base[2];
+        list_bases(world, base);
+        bool px = r->unit == D2D1_UNIT_MODE_PIXELS;
+        /* measured in this context's units whatever the list's are */
+        base[!px] = mul(base[!px], px ? Mat{ r->dpix / 96, 0, 0, r->dpiy / 96, 0, 0 } : Mat{ 96 / r->dpix, 0, 0, 96 / r->dpiy, 0, 0 });
+        return list_bounds(l, base, out);
+    }
     HRESULT WINAPI GetImageLocalBounds(ID2D1Image *img, D2D1_RECT_F *out) override
     {
+        RTL;
+        if (!out) return E_INVALIDARG;
+        if (CommandList *l = list_of(img)) return image_bounds(l, IDENTITY, out);
         Bitmap *b = bitmap_of(img);
-        if (!b || !out) return E_INVALIDARG;
+        if (!b) return E_INVALIDARG;
         if (r->unit == D2D1_UNIT_MODE_PIXELS) *out = { 0, 0, (float)b->w, (float)b->h };
         else *out = { 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
         return S_OK;
@@ -1456,13 +1541,12 @@ template <class I> struct DCFront : RTFront<I> {
     HRESULT WINAPI GetImageWorldBounds(ID2D1Image *img, D2D1_RECT_F *out) override
     {
         RTL;
+        if (!out) return E_INVALIDARG;
+        if (CommandList *cl = list_of(img)) return image_bounds(cl, r->xf, out);
         D2D1_RECT_F l;
         HRESULT hr = GetImageLocalBounds(img, &l);
-        if (FAILED(hr)) return hr;
-        Pt c[4] = { apply(r->xf, { l.left, l.top }), apply(r->xf, { l.right, l.top }), apply(r->xf, { l.left, l.bottom }), apply(r->xf, { l.right, l.bottom }) };
-        *out = { INFINITY, INFINITY, -INFINITY, -INFINITY };
-        for (Pt q : c) { out->left = fminf(out->left, q.x); out->top = fminf(out->top, q.y); out->right = fmaxf(out->right, q.x); out->bottom = fmaxf(out->bottom, q.y); }
-        return S_OK;
+        if (SUCCEEDED(hr)) *out = bounds_of(r->xf, l);
+        return hr;
     }
     HRESULT WINAPI GetGlyphRunWorldBounds(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32, D2D1_RECT_F *out) override
     {
@@ -1484,42 +1568,118 @@ template <class I> struct DCFront : RTFront<I> {
     void WINAPI SetTarget(ID2D1Image *img) override
     {
         RTL;
-        if (!img) { r->set_target(nullptr); return; }
+        if (!img) { r->set_target(nullptr); r->set_list(nullptr); return; }
+        if (CommandList *l = list_of(img)) {
+            bool usable = l->owner == r && !l->closed;   /* only its context records into a list, until it is closed */
+            r->set_target(nullptr);
+            r->set_list(usable ? l : nullptr);
+            r->pf = { DXGI_FORMAT_UNKNOWN_, D2D1_ALPHA_MODE_UNKNOWN };
+            if (!usable) r->set_error(D2DERR_INVALID_TARGET);
+            return;
+        }
         Bitmap *b = bitmap_of(img);
         if (!b) { r->set_error(E_INVALIDARG); return; }
         if (b->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
-        if (!b->rtv) { r->set_error((HRESULT)0x88990024 /* D2DERR_INVALID_TARGET */); return; }
+        if (!b->rtv) { r->set_error(D2DERR_INVALID_TARGET); return; }
+        r->set_list(nullptr);
         r->set_target(b);
         r->pf = b->pf;
         if (!r->drawing) r->leave();
     }
-    void WINAPI GetTarget(ID2D1Image **img) override { RTL; if (!img) return; *img = r->target; if (r->target) r->target->AddRef(); }
+    void WINAPI GetTarget(ID2D1Image **img) override
+    {
+        RTL;
+        if (!img) return;
+        *img = r->list ? (ID2D1Image *)r->list : r->target;
+        if (*img) (*img)->AddRef();
+    }
     void WINAPI SetRenderingControls(const D2D1_RENDERING_CONTROLS *c) override { RTL; if (c) r->controls = *c; }
     void WINAPI GetRenderingControls(D2D1_RENDERING_CONTROLS *c) override { RTL; if (c) *c = r->controls; }
     void WINAPI SetPrimitiveBlend(UINT32 b) override { RTL; if (b <= 4) r->blend = b; }
     UINT32 WINAPI GetPrimitiveBlend() override { return r->blend; }
     void WINAPI SetUnitMode(UINT32 m) override { RTL; if (m <= 1) r->unit = m; }
     UINT32 WINAPI GetUnitMode() override { return r->unit; }
-    void WINAPI DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *, ID2D1Brush *b, UINT32) override
-    { RTL; r->glyph_run(origin, run, b); }
+    void WINAPI DrawGlyphRun1(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, ID2D1Brush *b, UINT32 measuring) override
+    { RTL; r->draw_glyphs(origin, run, desc, b, measuring); }
     void WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite) override
     {
         RTL;
+        if (interp > 5 || composite > D2D1_COMPOSITE_MODE_MASK_INVERT) { r->set_error(E_INVALIDARG); return; }
+        RECORD(image(img, offset, rect, interp, composite));
         Bitmap *b = bitmap_of(img);
-        if (!b) { TT_FIXME("d2d1: DrawImage of effects and command lists is not implemented\n"); return; }
-        if (composite != 0) TT_FIXME("d2d1: DrawImage composite mode %u is drawn as source-over\n", composite);
-        float W = b->w * 96.f / b->dpix, H = b->h * 96.f / b->dpiy;
-        D2D1_RECT_F s = rect ? *rect : D2D1_RECT_F{ 0, 0, W, H };
+        CommandList *l = b ? nullptr : list_of(img);
+        if (!b && !l) { r->set_error(E_INVALIDARG); return; }
         D2D1_POINT_2F o = offset ? *offset : D2D1_POINT_2F{ 0, 0 };
-        D2D1_RECT_F d = { o.x, o.y, o.x + (s.right - s.left), o.y + (s.bottom - s.top) };
-        r->draw_bitmap(b, &d, 1, interp != 0, &s);
+        if (b) {
+            float W = b->w * 96.f / b->dpix, H = b->h * 96.f / b->dpiy;
+            D2D1_RECT_F s = rect ? *rect : D2D1_RECT_F{ 0, 0, W, H };
+            D2D1_RECT_F d = { o.x, o.y, o.x + (s.right - s.left), o.y + (s.bottom - s.top) };
+            if (!composite) { r->draw_bitmap(b, &d, 1, interp != 0, &s); return; }
+            if (!r->can_draw()) return;
+            as_image(r->xf, nullptr, &d, true, composite, [&] {
+                UINT32 blend = r->blend;
+                r->blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
+                r->draw_bitmap(b, &d, 1, interp != 0, &s);
+                r->blend = blend;
+            });
+            return;
+        }
+        if (!r->can_draw()) return;
+        if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
+        if (!l->closed) { r->set_error(D2DERR_WRONG_STATE); return; }
+        Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), base[2];
+        D2D1_RECT_F bounds = { 0, 0, 0, 0 };
+        if (composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
+            HRESULT hr = rect ? S_OK : image_bounds(l, IDENTITY, &bounds);
+            if (FAILED(hr)) { r->set_error(hr); return; }
+            if (rect) bounds = *rect;
+        }
+        list_bases(world, base);
+        UINT32 aa = r->aa, text_aa = r->text_aa, blend = r->blend, unit = r->unit;
+        D2D1_TAG t1 = r->tag1, t2 = r->tag2;
+        Mat xf = r->xf;
+        IDWriteRenderingParams *params = r->params;
+        if (params) params->AddRef();
+        as_image(world, rect, &bounds, l->group || composite, composite, [&] {
+            HRESULT hr = list_play(l, this, base);
+            if (FAILED(hr)) r->set_error(hr);
+            r->aa = aa; r->text_aa = text_aa; r->blend = blend; r->unit = unit; r->tag1 = t1; r->tag2 = t2; r->xf = xf;
+        });
+        this->SetTextRenderingParams(params);
+        if (params) params->Release();
+    }
+    /* draw() as one image: cut to rect (NULL: not at all; both rectangles under world), through a layer of its
+     * own when layer is set, composited with the mode */
+    template <class F> void as_image(const Mat &world, const D2D1_RECT_F *rect, const D2D1_RECT_F *bounds, bool layer, UINT32 composite, F draw)
+    {
+        Mat xf = r->xf;
+        bool bounded = composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY, turned = world._12 != 0 || world._21 != 0;
+        size_t depth = r->clips.size();
+        r->xf = world;
+        if (bounded) r->push_clip(bounds, D2D1_ANTIALIAS_MODE_ALIASED);
+        if (layer || (rect && turned)) {
+            static const D2D1_RECT_F everything = { -INFINITY, -INFINITY, INFINITY, INFINITY };
+            D2D1_LAYER_PARAMETERS lp = { rect && !turned ? *rect : everything, nullptr, r->aa, IDENTITY, 1, nullptr, 0 };
+            ID2D1RectangleGeometry *g = nullptr;
+            if (rect && turned && SUCCEEDED(r->factory->CreateRectangleGeometry(rect, &g))) lp.geometricMask = g;
+            r->push_layer(&lp, nullptr, r->dev->composite_blend(composite));
+            if (g) g->Release();
+        } else if (rect) r->push_clip(rect, r->aa);
+        r->xf = xf;
+        bool ready = r->clips.size() == depth + bounded + (layer || rect);   /* a layer without memory for it: not drawn */
+        if (ready) draw();
+        while (r->clips.size() > depth) {
+            if (r->clips.back().layer) r->pop_layer();
+            else r->pop_clip();
+        }
     }
     void WINAPI DrawGdiMetafile(tt::IUnknown *, const D2D1_POINT_2F *) override { TT_FIXME("d2d1: DrawGdiMetafile is not implemented\n"); }
-    void WINAPI DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src, const void *persp) override
+    void WINAPI DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp) override
     {
         RTL;
-        if (persp) TT_FIXME("d2d1: DrawBitmap perspective transforms are not implemented\n");
         if (interp > 5) { r->set_error(E_INVALIDARG); return; }
+        RECORD(bitmap(bmp, dst, opacity, interp, src, persp));
+        if (persp) TT_FIXME("d2d1: DrawBitmap perspective transforms are not implemented\n");
         r->draw_bitmap(bmp, dst, opacity, interp != 0, src);
     }
     void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override { RTL; r->push_layer(p, layer); }
@@ -1528,7 +1688,7 @@ template <class I> struct DCFront : RTFront<I> {
     HRESULT WINAPI GetEffectInvalidRectangles(tt::IUnknown *, D2D1_RECT_F *, UINT32) override { return E_INVALIDARG; }
     HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *, const D2D1_RECT_F *, const void *, D2D1_RECT_F *, UINT32) override { return E_INVALIDARG; }
     void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
-    { RTL; r->fill_opacity_mask(mask, b, dst, src); }
+    { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
 };
 
 /* every render target also answers ID2D1DeviceContext, with a tear-off over the same core */
@@ -1679,7 +1839,7 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
 {
     if (options > 1) return E_INVALIDARG;
     D2D1_PIXEL_FORMAT pf = fmt ? *fmt : D2D1_PIXEL_FORMAT{ 0, 0 };
-    if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = parent->pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? DXGI_FORMAT_B8G8R8A8_UNORM_ : parent->pf.format;
+    if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = parent->pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ || !parent->pf.format ? DXGI_FORMAT_B8G8R8A8_UNORM_ : parent->pf.format;
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
     if (!format_ok(pf) || pf.format == DXGI_FORMAT_A8_UNORM_) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     float dx = parent->dpix, dy = parent->dpiy;

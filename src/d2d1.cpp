@@ -1,7 +1,7 @@
 /*
  * Direct2D (d2d1.dll) on Direct3D 11 (DXVK). Design: docs/arch/graphics.md, "Direct2D".
  * Files: d2d1_internal.h (GUIDs, D3D11/DXGI and D2D interfaces, the factory, device and resource classes),
- * d2d1.cpp (their code, exports), d2d1_target.cpp (render targets and their interfaces), d2d1_geom.cpp.
+ * d2d1.cpp (their code, exports), d2d1_target.cpp (render targets and their interfaces), d2d1_list.cpp (command lists), d2d1_geom.cpp.
  *
  * Every drawing call becomes one quad on the target's D3D11 device: geometry (shapes, paths,
  * strokes, glyph outlines) is flattened and rasterised on the CPU into an 8-bit coverage mask
@@ -18,7 +18,7 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: effects (ID2D1Effect), image brushes, command lists, meshes, printing, SVG, ink, gradient meshes, ID2D1Factory2+ / ID2D1DeviceContext1+.
+ * Not yet: effects (ID2D1Effect), image brushes, meshes, printing, SVG, ink, gradient meshes, ID2D1Factory2+ / ID2D1DeviceContext1+.
  */
 #include "d2d1_internal.h"
 namespace d2d {
@@ -149,6 +149,22 @@ bool Device::opacity_pipeline()
     d3d::BUFFER_DESC bd = { sizeof(Params), d3d::USAGE_DYNAMIC, d3d::BIND_CONSTANT_BUFFER, d3d::CPU_WRITE, 0, 0 };
     if (!cb_op && FAILED(d3d::create_buffer(dev, &bd, &cb_op))) cb_op = nullptr;
     return ps_op && cb_op;
+}
+/* the blend state of a composite mode (premultiplied source and destination); plain source over on failure */
+UINT Device::composite_blend(UINT32 mode)
+{
+    enum { ZERO = 1, ONE = 2, SRC_A = 5, INV_SRC_A = 6, DST_A = 7, INV_DST_A = 8, INV_DST_COLOR = 10 };
+    static const UINT f[13][2] = { { ONE, INV_SRC_A }, { INV_DST_A, ONE }, { DST_A, ZERO }, { ZERO, SRC_A }, { INV_DST_A, ZERO }, { ZERO, INV_SRC_A },
+        { DST_A, INV_SRC_A }, { INV_DST_A, SRC_A }, { INV_DST_A, INV_SRC_A }, { ONE, ONE }, { ONE, ZERO }, { ONE, ZERO }, { INV_DST_COLOR, INV_SRC_A } };
+    if (mode == 0 || mode >= 13) return 0;
+    void *&s = blend[5 + mode];
+    if (!s) {
+        bool invert_mode = mode == D2D1_COMPOSITE_MODE_MASK_INVERT;   /* changes colours only */
+        d3d::BLEND_DESC b = {};
+        b.RenderTarget[0] = { TRUE, f[mode][0], f[mode][1], 1 /* ADD */, invert_mode ? (UINT)ZERO : f[mode][0], invert_mode ? (UINT)ONE : f[mode][1], 1, 0xf };
+        if (FAILED(d3d::create_blend(dev, &b, &s))) { s = nullptr; return 0; }
+    }
+    return 5 + mode;
 }
 void Device::submit()
 {

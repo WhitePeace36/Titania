@@ -193,7 +193,7 @@ the factory. The effects framework and the shader compiler entry points return `
   GCN1 test machine (the test uses a fake device). The driver's own shader intrinsics
   (`IAmdExtD3DShaderIntrinsics`) answer `E_NOTIMPL`.
 
-## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_shaders.hlsl`)
+## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_list.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_shaders.hlsl`)
 
 d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels on the GPU:
 - **Geometry** (`d2d1_geom.cpp`): paths (lines, Beziers, SVG-style arcs split into cubics of at
@@ -236,7 +236,12 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - **Text**: glyph outlines come from `IDWriteFontFace::GetGlyphRunOutline` (into the atlas, or
   filled like any geometry). DrawText/DrawTextLayout go through DirectWrite's text layouts and an
   `IDWriteTextRenderer`, called only through COM interfaces.
-- Not implemented (FIXME, E_NOTIMPL): effects, command lists, image brushes, meshes, colour contexts, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
+- **Command lists** (`d2d1_list.cpp`): while a list is a context's target (`RT::list`), each drawing method adds one `ListOp` instead of
+  drawing. Brushes are copied, everything else is referenced, and state is recorded when a draw finds it changed. `Stream` replays into the
+  application's `ID2D1CommandSink` (blend modes a sink version lacks fall back to source over). `DrawImage` plays the list back on the
+  context, straight onto the target, or through a layer when it clears, blends or is composited with another mode; composite modes are
+  blend states of that layer. Image bounds come from a third sink that measures. `FillMesh`, ink, sprites and metafiles are not recorded.
+- Not implemented (FIXME, E_NOTIMPL): effects, image brushes, meshes, colour contexts, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
   `CompareWithGeometry`. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
