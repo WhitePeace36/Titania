@@ -243,7 +243,8 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   blend states of that layer. Image bounds come from a third sink that measures. `FillMesh`, ink, sprites and metafiles are not recorded.
 - **Image brushes**: the whole of a bitmap is a bitmap brush. Any other source rectangle, and command lists, are drawn into a tile texture
   first (`RT::image_tile`), by a context of the render target's own in the same batch, and the sampler extends that.
-- Not implemented (FIXME, E_NOTIMPL): effects, meshes, colour contexts, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
+- **Colour contexts** hold a colour space or an ICC profile and are kept by bitmaps; nothing converts colours with them (the colour management effect would).
+- Not implemented (FIXME, E_NOTIMPL): effects, meshes, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
   `CompareWithGeometry`. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)

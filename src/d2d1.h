@@ -80,6 +80,7 @@ struct D2D1_FACTORY_OPTIONS { UINT32 debugLevel; };
 struct D2D1_CREATION_PROPERTIES { UINT32 threadingMode, debugLevel, options; };
 struct D2D1_MAPPED_RECT { UINT32 pitch; BYTE *bits; };
 struct D2D1_RENDERING_CONTROLS { UINT32 bufferPrecision; D2D1_SIZE_U tileSize; };
+enum : UINT32 { D2D1_COLOR_SPACE_CUSTOM = 0, D2D1_COLOR_SPACE_SRGB = 1, D2D1_COLOR_SPACE_SCRGB = 2 };
 struct D2D1_MATRIX_4X4_F { FLOAT m[16]; };
 struct D2D1_POINT_DESCRIPTION { D2D1_POINT_2F point, unitTangentVector; UINT32 endSegment, endFigure; FLOAT lengthToEndSegment; };
 

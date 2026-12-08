@@ -2302,6 +2302,110 @@ static void test_image_brush(void)
     ID3D11Texture2D_Release(tex);
 }
 
+/* ---- colour contexts (by vtable slot: GetColorSpace 4, GetProfileSize 5, GetProfile 6) ---- */
+DEFINE_GUID(IID_ColorContext, 0x1c4820bb, 0x5771, 0x4518, 0xa5, 0x81, 0x2f, 0xe4, 0xdd, 0x0e, 0xc6, 0x57);
+#define CC_U32(c, slot) ((UINT32 (WINAPI *)(void *))(*(void ***)(c))[slot])(c)
+#define CC_PROFILE(c, p, n) VT(c, 6, BYTE *, UINT32)(c, p, n)
+static void test_color_context(void)
+{
+    ID3D11Texture2D *tex;
+    ID2D1Bitmap1 *target = NULL;
+    ID2D1DeviceContext *dc = make_dc(&tex, &target);
+    ID2D1ColorContext *c = NULL, *got = (ID2D1ColorContext *)1;
+    BYTE icc[200] = { 0 }, buf[300];
+    HRESULT hr;
+    for (int i = 128; i < 200; i++) icc[i] = (BYTE)i;
+    icc[3] = 200;
+    memcpy(icc + 36, "acsp", 4);
+
+    for (UINT32 space = 1; space <= 2; space++) {
+        hr = ID2D1DeviceContext_CreateColorContext(dc, space, NULL, 0, &c);
+        ok(hr == S_OK && c, "CreateColorContext(%u): %#lx", space, hr);
+        ok(CC_U32(c, 4) == space && CC_U32(c, 5) == 0 && CC_PROFILE(c, NULL, 0) == S_OK, "space %u: %u, profile of %u bytes", space, CC_U32(c, 4), CC_U32(c, 5));
+        ok(IUnknown_Release((IUnknown *)c) == 0, "freed");
+        hr = ID2D1DeviceContext_CreateColorContext(dc, space, icc, sizeof icc, &c);
+        ok(hr == E_INVALIDARG && !c, "space %u with a profile: %#lx", space, hr);
+    }
+    ok(ID2D1DeviceContext_CreateColorContext(dc, 3, NULL, 0, &c) == E_INVALIDARG, "space 3");
+    ok(ID2D1DeviceContext_CreateColorContext(dc, 1, NULL, 0, NULL) == E_POINTER, "no result pointer");
+    ok(ID2D1DeviceContext_CreateColorContext(dc, 0, NULL, 0, &c) == E_INVALIDARG, "custom without a profile");
+    ok(ID2D1DeviceContext_CreateColorContext(dc, 0, icc, 100, &c) == E_INVALIDARG, "a profile shorter than its header");
+    ok(ID2D1DeviceContext_CreateColorContext(dc, 0, icc + 4, 190, &c) == E_INVALIDARG, "no ICC profile");
+    hr = ID2D1DeviceContext_CreateColorContext(dc, 0, icc, sizeof icc, &c);
+    ok(hr == S_OK && CC_U32(c, 4) == 0 && CC_U32(c, 5) == 200, "custom: %#lx", hr);
+    memset(buf, 0, sizeof buf);
+    ok(CC_PROFILE(c, buf, 199) == D2DERR_INSUFFICIENT_BUFFER, "GetProfile with a small buffer");
+    ok(CC_PROFILE(c, buf, 300) == S_OK && !memcmp(buf, icc, 200) && !buf[200], "GetProfile");
+    ok(CC_PROFILE(c, NULL, 300) == E_INVALIDARG, "GetProfile(NULL)");
+    IUnknown *unk = NULL;
+    ok(IUnknown_QueryInterface((IUnknown *)c, &IID_ColorContext, (void **)&unk) == S_OK && unk == (IUnknown *)c, "QueryInterface ID2D1ColorContext");
+    if (unk) IUnknown_Release(unk);
+
+    /* a bitmap keeps it */
+    D2D1_SIZE_U four = { 4, 4 };
+    D2D1_BITMAP_PROPERTIES1 bp = { { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, 0, c };
+    ID2D1Bitmap1 *bmp = NULL;
+    hr = dc->lpVtbl->CreateBitmap(dc, four, NULL, 0, &bp, &bmp);
+    ok(hr == S_OK, "CreateBitmap with a colour context: %#lx", hr);
+    bmp->lpVtbl->GetColorContext(bmp, &got);
+    ok(got == c, "GetColorContext: %p", got);
+    if (got) IUnknown_Release((IUnknown *)got);
+    REL(bmp);
+    target->lpVtbl->GetColorContext(target, &got);
+    ok(!got, "a bitmap without one: %p", got);
+    bp.colorContext = (ID2D1ColorContext *)target;
+    hr = dc->lpVtbl->CreateBitmap(dc, four, NULL, 0, &bp, &bmp);
+    ok(hr == E_INVALIDARG && !bmp, "a bitmap as the colour context: %#lx", hr);
+    ok(IUnknown_Release((IUnknown *)c) == 0, "freed");
+
+    /* from a file */
+    WCHAR path[MAX_PATH];
+    GetTempPathW(MAX_PATH - 16, path);
+    wcscat(path, L"d2d1-test.icc");
+    DeleteFileW(path);
+    hr = ID2D1DeviceContext_CreateColorContextFromFilename(dc, path, &c);
+    ok(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !c, "no file: %#lx", hr);
+    for (int good = 0; good < 2; good++) {
+        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD n;
+        ok(f != INVALID_HANDLE_VALUE, "CreateFileW: %lu", GetLastError());
+        WriteFile(f, icc, good ? 200 : 20, &n, NULL);
+        CloseHandle(f);
+        hr = ID2D1DeviceContext_CreateColorContextFromFilename(dc, path, &c);
+        if (!good) { ok(hr == E_INVALIDARG && !c, "20 bytes: %#lx", hr); continue; }
+        ok(hr == S_OK && CC_U32(c, 4) == 0 && CC_PROFILE(c, buf, 300) == S_OK && !memcmp(buf, icc, 200), "from a file: %#lx", hr);
+        if (c) IUnknown_Release((IUnknown *)c);
+    }
+    ok(DeleteFileW(path), "the file is closed: %lu", GetLastError());
+    ok(ID2D1DeviceContext_CreateColorContextFromFilename(dc, NULL, &c) == E_INVALIDARG, "no name");
+
+    /* from WIC */
+    IWICImagingFactory *wf = NULL;
+    IWICColorContext *wc = NULL;
+    hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wf);
+    ok(hr == S_OK, "WIC: %#lx", hr);
+    if (wf) {
+        IWICImagingFactory_CreateColorContext(wf, &wc);
+        hr = ID2D1DeviceContext_CreateColorContextFromWicColorContext(dc, wc, &c);
+        ok(hr == E_INVALIDARG && !c, "an empty WIC context: %#lx", hr);
+        IWICColorContext_InitializeFromMemory(wc, icc, 200);
+        hr = ID2D1DeviceContext_CreateColorContextFromWicColorContext(dc, wc, &c);
+        ok(hr == S_OK && CC_U32(c, 4) == 0 && CC_U32(c, 5) == 200, "a WIC profile: %#lx", hr);
+        if (c) IUnknown_Release((IUnknown *)c);
+        IWICColorContext_Release(wc);
+        IWICImagingFactory_CreateColorContext(wf, &wc);
+        IWICColorContext_InitializeFromExifColorSpace(wc, 1);
+        hr = ID2D1DeviceContext_CreateColorContextFromWicColorContext(dc, wc, &c);
+        ok(hr == S_OK && CC_U32(c, 4) == 1, "EXIF sRGB: %#lx", hr);
+        if (c) IUnknown_Release((IUnknown *)c);
+        IWICColorContext_Release(wc);
+        IWICImagingFactory_Release(wf);
+    }
+    ok(ID2D1DeviceContext_CreateColorContextFromWicColorContext(dc, NULL, &c) == E_INVALIDARG, "no WIC context");
+    REL(target); REL(dc);
+    ID3D11Texture2D_Release(tex);
+}
+
 /* a DC render target composes over the DC's pixels */
 static void test_dc_target(void)
 {
@@ -2522,6 +2626,7 @@ int main(int argc, char **argv)
             test_device_context();
             test_command_list();
             test_image_brush();
+            test_color_context();
             test_linear_targets();
             test_dc_target();
             test_wic_target();

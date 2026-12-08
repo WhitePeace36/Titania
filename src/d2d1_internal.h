@@ -44,6 +44,8 @@ TT_GUID(IID_ID2D1CommandSink1, 0x9eb767fd, 0x4269, 0x4467, 0xb8, 0xc2, 0xeb, 0x3
 TT_GUID(IID_ID2D1CommandSink4, 0xc78a6519, 0x40d6, 0x4218, 0xb2, 0xde, 0xbe, 0xee, 0xb7, 0x44, 0xbb, 0x3e);
 TT_GUID(IID_ID2D1CommandList, 0xb4f34a19, 0x2383, 0x4d76, 0x94, 0xf6, 0xec, 0x34, 0x36, 0x57, 0xc3, 0xdc);
 TT_GUID(IID_ID2D1ImageBrush, 0xfe9e984d, 0x3f95, 0x407c, 0xb5, 0xdb, 0xcb, 0x94, 0xd4, 0xe8, 0xf8, 0x7c);
+TT_GUID(IID_ID2D1ColorContext, 0x1c4820bb, 0x5771, 0x4518, 0xa5, 0x81, 0x2f, 0xe4, 0xdd, 0x0e, 0xc6, 0x57);
+TT_GUID(IID_TT_D2D1ColorContext, 0x7a17a2da, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1CommandList, 0x7a17a2d9, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Brush, 0x7a17a2d3, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Bitmap, 0x7a17a2d4, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
@@ -222,6 +224,20 @@ struct ID2D1BitmapBrush : ID2D1Brush {
     virtual UINT32 WINAPI GetInterpolationMode() = 0;
     virtual void WINAPI GetBitmap(ID2D1Bitmap **b) = 0;
 };
+struct ID2D1ColorContext : ID2D1Resource {
+    virtual UINT32 WINAPI GetColorSpace() = 0;
+    virtual UINT32 WINAPI GetProfileSize() = 0;
+    virtual HRESULT WINAPI GetProfile(BYTE *profile, UINT32 n) = 0;
+};
+/* called on the application's object */
+struct IWICColorContext_ : tt::IUnknown {
+    virtual HRESULT WINAPI InitializeFromFilename(const WCHAR *name) = 0;
+    virtual HRESULT WINAPI InitializeFromMemory(const BYTE *d, UINT n) = 0;
+    virtual HRESULT WINAPI InitializeFromExifColorSpace(UINT v) = 0;
+    virtual HRESULT WINAPI GetType(DWORD *t) = 0;   /* WICColorContextType: nothing, profile, EXIF colour space */
+    virtual HRESULT WINAPI GetProfileBytes(UINT n, BYTE *buf, UINT *actual) = 0;
+    virtual HRESULT WINAPI GetExifColorSpace(UINT *v) = 0;
+};
 struct ID2D1ImageBrush : ID2D1Brush {
     virtual void WINAPI SetImage(ID2D1Image *img) = 0;
     virtual void WINAPI SetExtendModeX(UINT32 m) = 0;
@@ -351,7 +367,7 @@ struct ID2D1DeviceContext : ID2D1RenderTarget {
     virtual HRESULT WINAPI CreateBitmapFromWicBitmap1(IWICBitmapSource_ *src, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) = 0;
     virtual HRESULT WINAPI CreateColorContext(UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out) = 0;
     virtual HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *name, ID2D1ColorContext **out) = 0;
-    virtual HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *wic, ID2D1ColorContext **out) = 0;
+    virtual HRESULT WINAPI CreateColorContextFromWicColorContext(IWICColorContext_ *wic, ID2D1ColorContext **out) = 0;
     virtual HRESULT WINAPI CreateBitmapFromDxgiSurface(tt::IUnknown *surface, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) = 0;
     virtual HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **out) = 0;
     virtual HRESULT WINAPI CreateGradientStopCollection1(const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 pre, UINT32 post, UINT32 precision, UINT32 extend, UINT32 interp, ID2D1GradientStopCollection1 **out) = 0;
@@ -681,6 +697,31 @@ enum : UINT32 { FMT_RGBA16F = 10, FMT_RGBA8_SRGB = 29, FMT_BGRA8_SRGB = 91 };
 static inline bool fmt_linear(UINT32 f) { return f == FMT_RGBA16F || f == FMT_RGBA8_SRGB || f == FMT_BGRA8_SRGB; }
 enum { MAX_BITMAP = 16384 };
 
+/* A colour space or ICC profile as an object. shortcut: drawing ignores it, like Windows outside the colour
+ * management effect; that effect is what needs it. */
+struct ColorContext final : tt::Com<ColorContext, ID2D1ColorContext> {
+    Factory *factory;
+    UINT32 space;
+    std::vector<BYTE> profile;   /* D2D1_COLOR_SPACE_CUSTOM */
+    ColorContext(Factory *f, UINT32 s, std::vector<BYTE> &&p) : factory(f), space(s), profile(std::move(p)) { f->AddRef(); }
+    ~ColorContext() { factory->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_TT_D2D1ColorContext) { AddRef(); *out = this; return S_OK; }
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1ColorContext });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
+    UINT32 WINAPI GetColorSpace() override { return space; }
+    UINT32 WINAPI GetProfileSize() override { return (UINT32)profile.size(); }
+    HRESULT WINAPI GetProfile(BYTE *out, UINT32 n) override
+    {
+        if (n < profile.size()) return D2DERR_INSUFFICIENT_BUFFER;
+        if (profile.empty()) return S_OK;
+        if (!out) return E_INVALIDARG;
+        memcpy(out, profile.data(), profile.size());
+        return S_OK;
+    }
+};
 struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     Device *dev;
     void *tex = nullptr, *srv = nullptr, *rtv = nullptr;
@@ -688,8 +729,9 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     D2D1_PIXEL_FORMAT pf = {};
     float dpix = 96, dpiy = 96;
     bool mapped = false;
+    ColorContext *color = nullptr;
     explicit Bitmap(Device *d) : dev(d) { dev->AddRef(); }
-    ~Bitmap() { d3d::release(rtv); d3d::release(srv); d3d::release(tex); dev->Release(); }
+    ~Bitmap() { if (color) color->Release(); d3d::release(rtv); d3d::release(srv); d3d::release(tex); dev->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (out && iid == IID_TT_D2D1Bitmap) { AddRef(); *out = this; return S_OK; }
@@ -703,7 +745,7 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     HRESULT WINAPI CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp, const D2D1_RECT_U *src) override;
     HRESULT WINAPI CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnknown *rt, const D2D1_RECT_U *src) override;
     HRESULT WINAPI CopyFromMemory(const D2D1_RECT_U *dst, const void *data, UINT32 pitch) override;
-    void WINAPI GetColorContext(ID2D1ColorContext **c) override { if (c) *c = nullptr; }
+    void WINAPI GetColorContext(ID2D1ColorContext **c) override { if (!c) return; *c = color; if (color) color->AddRef(); }
     UINT32 WINAPI GetOptions() override { return options; }
     HRESULT WINAPI GetSurface(tt::IUnknown **s) override
     {
@@ -1015,6 +1057,11 @@ D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r);   /* the box of the t
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,
                              UINT32 options, Bitmap **out);
 HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float dy, Bitmap **out);
+HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out);
+HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out);
+HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorContext **out);
+/* after creating a bitmap (hr) with a colour context from its properties: both or nothing */
+HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **b);
 BrushCore *brush_core(ID2D1Brush *b);
 ID2D1Brush *brush_clone(const BrushCore &c);
 HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 gamma, UINT32 extend, GradientStops **out);

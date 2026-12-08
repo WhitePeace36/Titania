@@ -421,6 +421,80 @@ ID2D1Brush *brush_clone(const BrushCore &c)
     default: return new BitmapBrush(c.factory, c.bmp, c.exx, c.exy, c.interp, &p);
     }
 }
+/* ---- colour contexts ---- */
+HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    std::vector<BYTE> p;
+    if (space == D2D1_COLOR_SPACE_CUSTOM) {
+        if (!profile || n < 128 || memcmp(profile + 36, "acsp", 4)) return E_INVALIDARG;   /* no ICC header */
+        p.assign(profile, profile + n);
+    } else if (space > D2D1_COLOR_SPACE_SCRGB || profile || n) return E_INVALIDARG;
+    *out = new ColorContext(f, space, std::move(p));
+    return S_OK;
+}
+HRESULT color_context_from_file(Factory *f, const WCHAR *name, ID2D1ColorContext **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!name) return E_INVALIDARG;
+    auto create = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_builtin_lookup("kernel32", "CreateFileW");
+    auto size_of = (BOOL (WINAPI *)(HANDLE, int64_t *))tt_builtin_lookup("kernel32", "GetFileSizeEx");
+    auto read = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_builtin_lookup("kernel32", "ReadFile");
+    auto close = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    auto last_error = (DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetLastError");
+    auto failure = [&] { DWORD e = last_error(); return e ? (HRESULT)(0x80070000u | (e & 0xffff)) : E_FAIL; };
+    HANDLE h = create(name, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (h == (HANDLE)(intptr_t)-1) return failure();
+    int64_t n = 0;
+    DWORD got = 0;
+    HRESULT hr = S_OK;
+    std::vector<BYTE> p;
+    if (!size_of(h, &n)) hr = failure();
+    else if (n < 128 || n > 256 << 20) hr = E_INVALIDARG;   /* no profile */
+    else {
+        p.resize((size_t)n);
+        if (!read(h, p.data(), (DWORD)n, &got, nullptr)) hr = failure();
+    }
+    close(h);
+    return FAILED(hr) ? hr : color_context_create(f, D2D1_COLOR_SPACE_CUSTOM, p.data(), got, out);
+}
+HRESULT color_context_from_wic(Factory *f, IWICColorContext_ *wic, ID2D1ColorContext **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!wic) return E_INVALIDARG;
+    DWORD type = 0;
+    HRESULT hr = wic->GetType(&type);
+    if (FAILED(hr)) return hr;
+    if (type == 1 /* WICColorContextProfile */) {
+        UINT n = 0, got = 0;
+        if (FAILED(hr = wic->GetProfileBytes(0, nullptr, &n))) return hr;
+        if (n < 128 || n > 256u << 20) return E_INVALIDARG;
+        std::vector<BYTE> p(n);
+        if (FAILED(hr = wic->GetProfileBytes(n, p.data(), &got))) return hr;
+        return color_context_create(f, D2D1_COLOR_SPACE_CUSTOM, p.data(), std::min(n, got), out);
+    }
+    UINT exif = 0;
+    if (type != 2 /* WICColorContextExifColorSpace */) return E_INVALIDARG;
+    if (FAILED(hr = wic->GetExifColorSpace(&exif))) return hr;
+    if (exif == 1) return color_context_create(f, D2D1_COLOR_SPACE_SRGB, nullptr, 0, out);
+    TT_FIXME("d2d1: no colour context for EXIF colour space %u\n", exif);   /* 2, Adobe RGB, needs a profile of it */
+    return E_INVALIDARG;
+}
+HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **b)
+{
+    if (FAILED(hr) || !props || !props->colorContext) return hr;
+    ColorContext *c = nullptr;
+    auto *bm = (Bitmap *)*b;
+    if (FAILED(props->colorContext->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c))) hr = E_INVALIDARG;
+    else if (c->factory != bm->dev->factory) { c->Release(); hr = D2DERR_WRONG_FACTORY; }
+    else { bm->color = c; return hr; }
+    bm->Release();
+    *b = nullptr;
+    return hr;
+}
 /* ---- layers and drawing state blocks ---- */
 StateBlock *state_block_of(ID2D1DrawingStateBlock *b)
 {

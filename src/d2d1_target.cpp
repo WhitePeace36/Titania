@@ -1447,7 +1447,7 @@ template <class I> struct DCFront : RTFront<I> {
         if (!props) return E_INVALIDARG;
         float dx, dy;
         if (!dpi_pair(props->dpiX, props->dpiY, &dx, &dy, r->dpix)) return E_INVALIDARG;
-        return rt_create_bitmap(r, size, data, pitch, props->pixelFormat, dx, dy, props->bitmapOptions, (Bitmap **)out);
+        return bitmap_color(rt_create_bitmap(r, size, data, pitch, props->pixelFormat, dx, dy, props->bitmapOptions, (Bitmap **)out), props, out);
     }
     HRESULT WINAPI CreateBitmapFromWicBitmap1(IWICBitmapSource_ *src, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) override
     {
@@ -1456,14 +1456,11 @@ template <class I> struct DCFront : RTFront<I> {
         *out = nullptr;
         float dx = 96, dy = 96;
         if (props && !dpi_pair(props->dpiX, props->dpiY, &dx, &dy, 96)) return E_INVALIDARG;
-        return rt_bitmap_from_wic(r, src, props ? &props->pixelFormat : nullptr, dx, dy, props ? props->bitmapOptions : 0, (Bitmap **)out);
+        return bitmap_color(rt_bitmap_from_wic(r, src, props ? &props->pixelFormat : nullptr, dx, dy, props ? props->bitmapOptions : 0, (Bitmap **)out), props, out);
     }
-    HRESULT WINAPI CreateColorContext(UINT32, const BYTE *, UINT32, ID2D1ColorContext **out) override
-    { if (out) *out = nullptr; TT_FIXME("d2d1: colour contexts are not implemented\n"); return E_NOTIMPL; }
-    HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *, ID2D1ColorContext **out) override
-    { if (out) *out = nullptr; TT_FIXME("d2d1: colour contexts are not implemented\n"); return E_NOTIMPL; }
-    HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *, ID2D1ColorContext **out) override
-    { if (out) *out = nullptr; TT_FIXME("d2d1: colour contexts are not implemented\n"); return E_NOTIMPL; }
+    HRESULT WINAPI CreateColorContext(UINT32 space, const BYTE *profile, UINT32 n, ID2D1ColorContext **out) override { return color_context_create(r->factory, space, profile, n, out); }
+    HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *name, ID2D1ColorContext **out) override { return color_context_from_file(r->factory, name, out); }
+    HRESULT WINAPI CreateColorContextFromWicColorContext(IWICColorContext_ *wic, ID2D1ColorContext **out) override { return color_context_from_wic(r->factory, wic, out); }
     HRESULT WINAPI CreateBitmapFromDxgiSurface(tt::IUnknown *surface, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) override
     {
         RTL;
@@ -1483,7 +1480,7 @@ template <class I> struct DCFront : RTFront<I> {
         }
         d3d::release(d);
         d3d::release(tex);
-        return hr;
+        return bitmap_color(hr, props, out);
     }
     HRESULT WINAPI CreateEffect(const GUID &, tt::IUnknown **out) override
     { if (out) *out = nullptr; TT_FIXME("d2d1: effects are not implemented\n"); return (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */; }
