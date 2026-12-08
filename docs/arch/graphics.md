@@ -457,9 +457,18 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   visuals (`Cut`: the inverse transform, the rectangle, the radii) are cut in a second pixel shader with smooth
   edges (`gen/gen_dcomp_shaders.py` -> `src/dcomp_general.inc`), up to 4 nested per visual, further ones as their
   bounds. Radii that do not fit shrink together.
+- Animations (`src/dcomp_anim.h`): a property that is given an `IDCompositionAnimation` keeps a copy of its curve
+  (as documented). It begins with the frame of the Commit that first shows it (or at `SetAbsoluteBeginTime`); before
+  its first segment the property stays what it was. A compose evaluates the scene for the next frame of
+  `GetFrameStatistics`' clock and notes when a value changes next (constant segments need no compose).
+- The animator (`src/dcomp_animator.inc`, reasoning there): a thread that composes the moving targets once per vblank,
+  skipping frames the program's own presents composed. It exists only while something moves. It needs
+  `ID3D11Multithread` protection, which the first animated Commit or Present turns on and leaves on; it enters the
+  context, then only tries dcomp's lock. Devices made `D3D11_CREATE_DEVICE_SINGLETHREADED`, programs that turn the
+  protection off and D3D12 swapchains have no animator: the value of the moment at each Commit and Present.
 - Test hook: `TitaniaDcompTest` (with `TITANIA_TEST_HOOKS=1`) keeps a copy of each composed frame and reads its pixels.
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).
-- Not composed: 3D transforms, effects, animations, HDR metadata, YUV swapchains; 3D transform/effect/animation objects, surface
+- Not composed: 3D transforms, effects, HDR metadata, YUV swapchains; 3D transform/effect objects, surface
   factories, `CreateSurfaceFromHandle/Hwnd` and `Scroll` are E_NOTIMPL; `IDCompositionDevice4`+ is not
   offered.
 - WebView2 (runtime 158): with its GPU compositor and with the software one (`--disable-gpu`, Edge's

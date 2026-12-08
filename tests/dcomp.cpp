@@ -9,6 +9,7 @@
  *   dcomp.exe off        with TITANIA_DCOMP=0: no DirectComposition (E_NOTIMPL). Prints DCOMP OFF OK. */
 #include <stdio.h>
 #include <string.h>
+#include <initializer_list>
 #include <windows.h>
 #include <initguid.h>
 #include <d3d11.h>
@@ -142,9 +143,9 @@ static void test_api(HWND w, HWND w2)
     CHECK_HR(d->CreateSurface(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
     CHECK(s == NULL);
     /* not implemented, honestly */
-    IDCompositionAnimation *an = (IDCompositionAnimation *)1;
-    CHECK_HR(d->CreateAnimation(&an), E_NOTIMPL);
-    CHECK(an == NULL);
+    IDCompositionEffectGroup *eg = (IDCompositionEffectGroup *)1;
+    CHECK_HR(d->CreateEffectGroup(&eg), E_NOTIMPL);
+    CHECK(eg == NULL);
     CHECK_HR(d->Commit(), S_OK);   /* nothing to show */
     a->Release(); b->Release(); c->Release(); t->Release();
     if (d3) d3->Release();
@@ -619,6 +620,230 @@ static void test_clips(Shown &o)
     PX(0, 0, 0xFF0000); PX(99, 59, 0xFFFFFF);
     CHECK(ro->Release() == 0); CHECK(c->Release() == 0); CHECK(big->Release() == 0);
 }
+/* ---- animations */
+static LARGE_INTEGER qpc(double ahead = 0)
+{
+    LARGE_INTEGER n, f; QueryPerformanceCounter(&n); QueryPerformanceFrequency(&f);
+    n.QuadPart += (LONGLONG)(ahead * f.QuadPart);
+    return n;
+}
+static double seconds(LARGE_INTEGER a, LARGE_INTEGER b) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return (double)(b.QuadPart - a.QuadPart) / f.QuadPart; }
+static long long frames() { return hook_fn(0) & 0xFFFFFFFF; }
+/* where the first pixel that is not black stands in row y of the newest composed frame; -1: none */
+static int left_edge(int y)
+{
+    hook_fn(6);
+    int x = 0;
+    while (x < 400 && (hook_fn(0x40000000 | y << 14 | x) & 0xFFFFFF) == 0) x++;
+    long long v = hook_fn(0x40000000 | y << 14);
+    hook_fn(3);
+    return v < 0 || x == 400 ? -1 : x;
+}
+static bool animator_gone(int ms = 3000) { while (hook_fn(5) && ms > 0) { pump(10); ms -= 10; } return !hook_fn(5); }
+static void test_animation_api(Shown &o, IDCompositionDesktopDevice *other)
+{
+    IDCompositionDesktopDevice *d = o.d; IDCompositionVisual2 *v = o.v;
+    IDCompositionAnimation *a = NULL, *oa = NULL; IDCompositionRectangleClip *c = NULL; IDCompositionMatrixTransform *m = NULL;
+    CHECK_HR(d->CreateAnimation(NULL), E_INVALIDARG);
+    CHECK_HR(d->CreateAnimation(&a), S_OK); CHECK_HR(other->CreateAnimation(&oa), S_OK);
+    CHECK_HR(d->CreateRectangleClip(&c), S_OK); CHECK_HR(d->CreateMatrixTransform(&m), S_OK);
+    if (!a || !oa || !c || !m) return;
+    CHECK_HR(v->SetOffsetX(a), E_INVALIDARG);      /* no segments: no value */
+    CHECK_HR(a->AddRepeat(1.0, 0.5), E_INVALIDARG);   /* nothing to repeat */
+    CHECK_HR(a->AddCubic(-1.0, 0, 0, 0, 0), E_INVALIDARG); CHECK_HR(a->AddCubic(NAN_, 0, 0, 0, 0), E_INVALIDARG); CHECK_HR(a->AddCubic(0, 0, INF_, 0, 0), E_INVALIDARG);
+    CHECK_HR(a->AddSinusoidal(0, 0, 0, NAN_, 0), E_INVALIDARG); CHECK_HR(a->End(0, NAN_), E_INVALIDARG);
+    CHECK_HR(a->AddCubic(1.0, 5, 0, 0, 0), S_OK);
+    CHECK_HR(a->AddCubic(1.0, 5, 0, 0, 0), E_INVALIDARG); CHECK_HR(a->AddSinusoidal(0.5, 5, 0, 0, 0), E_INVALIDARG);   /* not after the last */
+    CHECK_HR(a->AddRepeat(2.0, 0.0), E_INVALIDARG); CHECK_HR(a->AddRepeat(2.0, 2.5), E_INVALIDARG); CHECK_HR(a->AddRepeat(2.0, INF_), E_INVALIDARG);
+    CHECK_HR(a->AddRepeat(2.0, 1.0), S_OK);
+    CHECK_HR(a->End(2.0, 1), E_INVALIDARG); CHECK_HR(a->End(3.0, 1), S_OK);
+    CHECK_HR(a->AddCubic(4.0, 0, 0, 0, 0), E_INVALIDARG);   /* it has ended */
+    CHECK_HR(a->Reset(), S_OK);
+    CHECK_HR(a->AddCubic(0.0, 0, 0, 0, 0), S_OK);
+    CHECK_HR(oa->AddCubic(0.0, 0, 0, 0, 0), S_OK);
+    /* every property takes one of its device's and nothing else */
+    IDCompositionAnimation *none = NULL, *wrong = (IDCompositionAnimation *)c;
+    for (IDCompositionAnimation *x : { none, oa, wrong }) {
+        CHECK_HR(v->SetOffsetX(x), E_INVALIDARG); CHECK_HR(v->SetOffsetY(x), E_INVALIDARG);
+        CHECK_HR(c->SetLeft(x), E_INVALIDARG); CHECK_HR(c->SetBottomRightRadiusY(x), E_INVALIDARG); CHECK_HR(m->SetMatrixElement(0, 0, x), E_INVALIDARG);
+    }
+    CHECK_HR(m->SetMatrixElement(3, 0, a), E_INVALIDARG);
+    CHECK(a->Release() == 0); CHECK(oa->Release() == 0); CHECK(c->Release() == 0); CHECK(m->Release() == 0);
+}
+/* the values: animations whose begin time makes them constant by now, or that are checked against the clock */
+static void test_animation(Shown &o)
+{
+    IDCompositionDesktopDevice *d = o.d; IDCompositionVisual2 *v = o.v;
+    IDCompositionAnimation *a = NULL;
+    CHECK_HR(d->CreateAnimation(&a), S_OK);
+    if (!a) return;
+    CHECK(hook_fn(5) == 0);   /* no thread while nothing is animated */
+    /* ended long ago: the end's value; then a zero-frequency sine: its phase (90 degrees: bias + amplitude) */
+    CHECK_HR(a->SetAbsoluteBeginTime(qpc(-10)), S_OK); CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->End(1.0, 77), S_OK);
+    CHECK_HR(v->SetOffsetX(a), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(left_edge(10) == 77);
+    CHECK(animator_gone());
+    CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddSinusoidal(0, 100, 30, 0, 90), S_OK);
+    CHECK_HR(v->SetOffsetX(a), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(left_edge(10) == 130);
+    /* before its first segment an animation leaves the property where it was */
+    CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(1000, 5, 0, 0, 0), S_OK);
+    CHECK_HR(v->SetOffsetX(a), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(left_edge(10) == 130);
+    long long n0 = frames();
+    pump(150);
+    CHECK(frames() == n0);   /* it waits for the segment: nothing to compose */
+
+    /* 60 pixels a second for 1.5 s, to 100: nothing before the Commit, then on its way without any call of ours */
+    CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(0, 10, 60, 0, 0), S_OK); CHECK_HR(a->End(1.5, 100), S_OK);
+    CHECK_HR(v->SetOffsetX(a), S_OK);
+    CHECK_HR(a->Reset(), S_OK);   /* the property has its copy */
+    pump(50);
+    CHECK(left_edge(10) == 130);
+    DCOMPOSITION_FRAME_STATISTICS st; CHECK_HR(d->GetFrameStatistics(&st), S_OK);
+    double rate = (double)st.currentCompositionRate.Numerator / st.currentCompositionRate.Denominator;
+    n0 = frames();
+    LARGE_INTEGER t0 = qpc();
+    CHECK_HR(d->Commit(), S_OK);
+    int last = 0, seen = 0;
+    for (;;) {
+        pump(100);
+        double lo = seconds(t0, qpc());
+        int x = left_edge(10);
+        double hi = seconds(t0, qpc());
+        if (hi > 1.3) break;
+        /* a frame may be up to 0.3 s old here (a busy machine), or made for a refresh to come */
+        if (x < 10 + 60 * (lo - 0.3) - 2 || x > 10 + 60 * (hi + 0.1) + 2 || x < last) { printf("FAIL line %d: at %.3f..%.3f s the visual stands at %d (before: %d)\n", __LINE__, lo, hi, x, last); fails++; }
+        if (x > last) seen++;
+        last = x;
+    }
+    CHECK(seen >= 3);
+    CHECK(animator_gone());
+    double took = seconds(t0, qpc());
+    long long n1 = frames();
+    CHECK(left_edge(10) == 100);   /* the end's value */
+    printf("animation: %lld frames in %.2f s at %.1f Hz\n", n1 - n0, took, rate);
+    CHECK(n1 - n0 <= (long long)(took * rate) + 4 && n1 - n0 >= 10);   /* once per refresh at most */
+    pump(200);
+    CHECK(frames() == n1 && hook_fn(5) == 0);   /* over: no composing, no thread */
+
+    /* a constant stretch composes nothing until its end; a transform's and a clip's properties */
+    IDCompositionTranslateTransform *tr = NULL; IDCompositionTransform *g = NULL; IDCompositionRectangleClip *c = NULL;
+    CHECK_HR(d->CreateTranslateTransform(&tr), S_OK); CHECK_HR(d->CreateRectangleClip(&c), S_OK);
+    if (!tr || !c) return;
+    IDCompositionTransform *two[2] = { tr, tr };
+    CHECK_HR(d->CreateTransformGroup(two, 2, &g), S_OK);
+    CHECK_HR(a->AddCubic(0, 20, 0, 0, 0), S_OK); CHECK_HR(a->End(0.6, 40), S_OK);
+    CHECK_HR(tr->SetOffsetX(a), S_OK); CHECK_HR(v->SetOffsetX(0.0f), S_OK); CHECK_HR(v->SetTransform(g), S_OK);
+    n0 = frames();
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(left_edge(10) == 40);   /* 20 twice */
+    CHECK(animator_gone());
+    CHECK(left_edge(10) == 80);
+    CHECK(frames() - n0 <= 5);
+    CHECK_HR(v->SetTransform((IDCompositionTransform *)NULL), S_OK);
+    CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(0, 5, 20, 0, 0), S_OK); CHECK_HR(a->End(0.5, 30), S_OK);
+    CHECK_HR(c->SetTop(0.0f), S_OK); CHECK_HR(c->SetLeft(a), S_OK); CHECK_HR(c->SetTopLeftRadiusX(a), S_OK); CHECK_HR(c->SetTopLeftRadiusY(a), S_OK);
+    CHECK_HR(v->SetClip(c), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(animator_gone());
+    PX(29, 40, 0); PX(30, 40, 0xFF0000); PX(33, 3, 0); PX(45, 10, 0xFF0000);   /* from 30, the corner round by 30 */
+    CHECK_HR(v->SetClip((IDCompositionClip *)NULL), S_OK);
+
+    /* a repeat goes on for good, within its piece; a number instead ends it */
+    CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(0, 50, 200, 0, 0), S_OK); CHECK_HR(a->AddRepeat(0.25, 0.25), S_OK);
+    CHECK_HR(v->SetOffsetX(a), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    pump(400);
+    int lo = 400, hi = 0;
+    for (int i = 0; i < 25; i++) { pump(23); int x = left_edge(10); if (x < lo) lo = x; if (x > hi) hi = x; }
+    printf("repeat: %d..%d\n", lo, hi);
+    CHECK(lo >= 50 && hi <= 100 && hi - lo >= 10);
+    CHECK(hook_fn(5) == 1);
+    CHECK_HR(v->SetOffsetX(60.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(animator_gone());
+    CHECK(left_edge(10) == 60);
+    CHECK_HR(v->SetOffsetX(0.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(g->Release() == 0); CHECK(tr->Release() == 0); CHECK(c->Release() == 0); CHECK(a->Release() == 0);
+}
+/* an unprotected device whose program goes on drawing while the animator composes, and Commits inside Enter/Leave (a
+ * lock order inversion would hang here); a single-threaded device has no animator */
+static void test_animation_threads(UINT flags)
+{
+    ID3D11Device *dev = NULL; ID3D11DeviceContext *ctx = NULL; IDCompositionDesktopDevice *d = NULL; Shown o; IDCompositionAnimation *a = NULL; ID3D11Multithread *mt = NULL;
+    CHECK_HR(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT | flags, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx), S_OK);
+    if (!dev) return;
+    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
+    if (!d || !o.open(dev, ctx, d)) return;
+    CHECK_HR(d->CreateAnimation(&a), S_OK);
+    CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->AddRepeat(1.0, 1.0), S_OK);
+    CHECK_HR(o.v->SetOffsetX(a), S_OK);
+    ctx->QueryInterface(__uuidof(ID3D11Multithread), (void **)&mt);
+    CHECK(mt && !mt->GetMultithreadProtected());
+    CHECK_HR(d->Commit(), S_OK);
+    if (flags & D3D11_CREATE_DEVICE_SINGLETHREADED) {
+        CHECK(hook_fn(5) == 0 && !mt->GetMultithreadProtected());
+        long long n = frames();
+        pump(300);
+        CHECK(frames() == n);          /* nobody else may touch the device ... */
+        CHECK(left_edge(10) < 30);
+        CHECK_HR(d->Commit(), S_OK);   /* ... and every Commit shows the value of the moment */
+        CHECK(frames() == n + 1);
+        CHECK(left_edge(10) >= 25);
+    } else {
+        CHECK(hook_fn(5) == 1 && mt->GetMultithreadProtected());
+        /* draw: each clear and copy arrives whole, the bound state stays the program's */
+        D3D11_TEXTURE2D_DESC td = { 64, 64, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0 };
+        ID3D11Texture2D *t = NULL, *st = NULL; ID3D11RenderTargetView *rtv = NULL, *got = NULL;
+        CHECK_HR(dev->CreateTexture2D(&td, NULL, &t), S_OK); CHECK_HR(dev->CreateRenderTargetView(t, NULL, &rtv), S_OK);
+        td.BindFlags = 0; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        CHECK_HR(dev->CreateTexture2D(&td, NULL, &st), S_OK);
+        long long n0 = frames(); int bad = 0;
+        LARGE_INTEGER t0 = qpc();
+        for (int i = 0; seconds(t0, qpc()) < 1.0 && rtv && st; i++) {
+            float c[4] = { (i & 255) / 255.0f, 0, 1, 1 };
+            ctx->OMSetRenderTargets(1, &rtv, NULL);
+            ctx->ClearRenderTargetView(rtv, c);
+            for (int k = 0; k < 50; k++) ctx->CopySubresourceRegion(st, 0, 0, 0, 0, t, 0, NULL);
+            ctx->OMGetRenderTargets(1, &got, NULL);
+            if (got != rtv) bad++;
+            if (got) got->Release();
+            D3D11_MAPPED_SUBRESOURCE m;
+            if (FAILED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) { bad++; continue; }
+            if (*(unsigned *)m.pData != (0xFF0000FFu | (unsigned)(i & 255) << 16)) bad++;
+            ctx->Unmap(st, 0);
+        }
+        CHECK(bad == 0);
+        CHECK(frames() - n0 >= 10);   /* it moved meanwhile */
+        t0 = qpc();
+        for (int i = 0; i < 100; i++) {
+            mt->Enter();
+            CHECK_HR(o.v->SetOffsetY((float)(i & 3)), S_OK);
+            CHECK_HR(d->Commit(), S_OK);
+            mt->Leave();
+            if (i % 10 == 0) pump(5);
+        }
+        printf("100 commits inside Enter/Leave: %.2f s\n", seconds(t0, qpc()));
+        CHECK(seconds(t0, qpc()) < 5);
+        CHECK((hook_fn(1) >> 32) == 0);   /* never two presents of one window at once */
+        /* the program turns the protection off again: the animator leaves the device alone */
+        mt->SetMultithreadProtected(FALSE);
+        CHECK(animator_gone());
+        ctx->ClearState();
+        if (rtv) rtv->Release();
+        if (t) t->Release();
+        if (st) st->Release();
+    }
+    /* the window and its objects go while it is animated */
+    a->Release(); mt->Release();
+    o.close();
+    d->Release(); ctx->Release(); dev->Release();
+}
 /* objects set on visuals (needs the test hook: the composed pixels) */
 static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
@@ -628,8 +853,12 @@ static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx)
     if (!d || !other || !o.open(dev, ctx, d)) return;
     test_transforms(o, other);
     test_clips(o);
+    test_animation_api(o, other);
+    test_animation(o);
     o.close();
     CHECK(other->Release() == 0); CHECK(d->Release() == 0);   /* every object let go of its device */
+    test_animation_threads(0);
+    test_animation_threads(D3D11_CREATE_DEVICE_SINGLETHREADED);
 }
 /* review 107 R-L8: Present's flags as DXGI checks them */
 static void test_present_flags(IDXGISwapChain1 *sc)

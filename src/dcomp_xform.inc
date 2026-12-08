@@ -1,42 +1,97 @@
-/* dcomp.cpp's transform objects. One kind of object behind all of them (Xform: its kind, its properties, its 4x4
+/* dcomp.cpp's animation and transform objects. */
+
+/* IDCompositionAnimation: builds a curve; a property that follows it keeps the curve as it was then */
+struct Animation final : Obj<IDCompAnimation> {
+    std::shared_ptr<Curve> c = std::make_shared<Curve>();
+    using Obj::Obj;
+    void destroy() override { delete this; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionAnimation, &IID_tt_dcomp_animation }); }
+    Curve &edit() { if (c.use_count() > 1) c = std::make_shared<Curve>(*c); return *c; }   /* under the lock */
+    HRESULT add(Curve::Kind kind, double at, double a, double b = 0, double d = 0, double e = 0)
+    {
+        if (!isfinite(at) || !isfinite(a) || !isfinite(b) || !isfinite(d) || !isfinite(e) || at < 0) return E_INVALIDARG;
+        Lock l;
+        /* in ascending order, nothing after the end; a repeat needs something before it to repeat */
+        if (!c->segs.empty() && (at <= c->segs.back().at || c->segs.back().kind == Curve::END)) return E_INVALIDARG;
+        if (kind == Curve::REPEAT && (c->segs.empty() || a <= 0 || a > at)) return E_INVALIDARG;
+        edit().segs.push_back({ at, kind, { a, b, d, e } });
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override { Lock l; c = std::make_shared<Curve>(); return S_OK; }
+    HRESULT WINAPI SetAbsoluteBeginTime(int64_t qpc) override { Lock l; edit().begin = qpc; return S_OK; }
+    HRESULT WINAPI AddCubic(double at, float c0, float c1, float c2, float c3) override { return add(Curve::CUBIC, at, c0, c1, c2, c3); }
+    HRESULT WINAPI AddSinusoidal(double at, float bias, float amplitude, float frequency, float phase) override { return add(Curve::SINUS, at, bias, amplitude, frequency, phase); }
+    HRESULT WINAPI AddRepeat(double at, double duration) override { return add(Curve::REPEAT, at, duration); }
+    HRESULT WINAPI End(double at, float value) override { return add(Curve::END, at, value); }
+};
+HRESULT core_animation(Core *c, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = static_cast<IDCompAnimation *>(new Animation(c));
+    return S_OK;
+}
+/* (under the lock) the curve of an animation object the program hands in; NULL: not one of this device, or it is empty */
+std::shared_ptr<const Curve> curve_of(void *animation, Core *c)
+{
+    void *x = NULL;
+    tt::IUnknown *o = (tt::IUnknown *)animation;
+    if (!o || o->QueryInterface(IID_tt_dcomp_animation, &x) < 0 || !x) return NULL;
+    o->Release();   /* (the caller's reference keeps it) */
+    Animation *a = static_cast<Animation *>((IDCompAnimation *)x);
+    return a->core == c && !a->c->segs.empty() ? a->c : NULL;
+}
+
+/* Transforms. One kind of object behind all of them (Xform: its kind, its properties, its 4x4
  * matrix); the COM classes below only name the properties. A visual or a group holds references to the objects it
  * uses and sees their changes at the next Commit. A group takes its members when it is made, so there are no
  * loops; members may be shared (matrix() runs once per object and Commit, however often it is used). */
+M44 xform_matrix(XKind kind, const float *p)
+{
+    M44 m = ident44;
+    switch (kind) {
+    case X_TRANSLATE2: return translate44(p[0], p[1], p[2]);
+    case X_SCALE2: m.m[0][0] = p[0]; m.m[1][1] = p[1]; m.m[2][2] = p[2]; return about(m, p[3], p[4], p[5]);
+    case X_ROTATE2: return about(rotate44(p[0], p[1], p[2], p[3]), p[4], p[5], p[6]);
+    case X_SKEW2:   /* D2D's Matrix3x2F::Skew */
+        m.m[0][1] = (float)tan(p[1] * M_PI / 180); m.m[1][0] = (float)tan(p[0] * M_PI / 180);
+        return about(m, p[3], p[4], p[5]);
+    case X_MATRIX2: memcpy(m.m, p, sizeof m.m); return m;
+    case X_GROUP2: break;   /* (its members') */
+    }
+    return m;
+}
+struct Frozen;
+struct Begin;
 struct Xform {
     tt::IUnknown *self;          /* the COM object (its reference count) */
     Core *owner;
     XKind kind;
     /* translate: x y z; scale: x y z, centre x y z; rotate: angle, axis x y z, centre x y z; skew: angle x y, -,
      * centre x y z; matrix: m[row][column]. A 2D object leaves the defaults in the rest. */
-    float p[16] = {};
+    Val p[16];
     std::vector<Xform *> members;   /* a group's, in the order they apply; referenced */
     int depth = 0;               /* of groups within groups */
-    uint64_t seen = 0;           /* the Commit m was computed for */
-    M44 m;
+    uint64_t seen = 0;           /* the snapshot m and moves are of */
+    M44 m; bool moves = false;   /* moves: something is animated, here or in a member; m is then its state without */
+    uint64_t frozen_in = 0; int frozen = 0;   /* the snapshot it is in as Frozen, and where */
     Xform(tt::IUnknown *s, Core *c, XKind k) : self(s), owner(c), kind(k)
     {
-        if (k == X_SCALE2) p[0] = p[1] = p[2] = 1;
-        if (k == X_ROTATE2) p[3] = 1;
-        if (k == X_MATRIX2) p[0] = p[5] = p[10] = p[15] = 1;
+        if (k == X_SCALE2) p[0].v = p[1].v = p[2].v = 1;
+        if (k == X_ROTATE2) p[3].v = 1;
+        if (k == X_MATRIX2) p[0].v = p[5].v = p[10].v = p[15].v = 1;
     }
-    const M44 &matrix(uint64_t commit)
+    const M44 &matrix(uint64_t snapshot)
     {
-        if (seen == commit) return m;
-        seen = commit;
-        switch (kind) {
-        case X_TRANSLATE2: m = translate44(p[0], p[1], p[2]); break;
-        case X_SCALE2: m = ident44; m.m[0][0] = p[0]; m.m[1][1] = p[1]; m.m[2][2] = p[2]; m = about(m, p[3], p[4], p[5]); break;
-        case X_ROTATE2: m = about(rotate44(p[0], p[1], p[2], p[3]), p[4], p[5], p[6]); break;
-        case X_SKEW2:
-            m = ident44;   /* D2D's Matrix3x2F::Skew */
-            m.m[0][1] = (float)tan(p[1] * M_PI / 180); m.m[1][0] = (float)tan(p[0] * M_PI / 180);
-            m = about(m, p[3], p[4], p[5]);
-            break;
-        case X_MATRIX2: memcpy(m.m, p, sizeof m.m); break;
-        case X_GROUP2: m = ident44; for (Xform *x : members) m = then(m, x->matrix(commit)); break;
-        }
+        if (seen == snapshot) return m;
+        seen = snapshot;
+        float f[16];
+        moves = false;
+        for (int i = 0; i < 16; i++) { f[i] = p[i].v; moves |= p[i].c != NULL; }
+        m = xform_matrix(kind, f);
+        for (Xform *x : members) { m = then(m, x->matrix(snapshot)); moves |= x->moves; }
         return m;
     }
+    int freeze(std::vector<Frozen> &out, uint64_t snapshot, Begin &begin);   /* (dcomp.cpp, at Scene) */
 };
 /* the transform behind an object the program hands in; NULL: not one of ours, or another device's */
 Xform *as_xform(tt::IUnknown *o, Core *c)
@@ -56,9 +111,8 @@ template <class I> struct XObj : Obj<I>, Xform {
         if (out && g == IID_tt_dcomp_xform) { this->AddRef(); *out = static_cast<Xform *>(this); return S_OK; }
         return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, &IID_IDCompositionTransform, iid });
     }
-    HRESULT set(int i, float v) { if (!isfinite(v)) return E_INVALIDARG; Lock l; this->touch(); p[i] = v; return S_OK; }
 };
-#define TT_XPROP(n, i) HRESULT WINAPI n##A(void *) override { return E_NOTIMPL; } HRESULT WINAPI n(float v) override { return set(i, v); }
+#define TT_XPROP(n, i) HRESULT WINAPI n##A(void *a) override { return follow(p[i], a); } HRESULT WINAPI n(float v) override { return set(p[i], v); }
 struct Translate2 final : XObj<IDCompTranslateTransform> {
     explicit Translate2(Core *c) : XObj(c, X_TRANSLATE2, &IID_IDCompositionTranslateTransform) {}
     TT_XPROP(SetOffsetX, 0) TT_XPROP(SetOffsetY, 1)
@@ -83,11 +137,11 @@ struct Matrix2 final : XObj<IDCompMatrixTransform> {
     {
         if (!all_finite(&v.m11, 6)) return E_INVALIDARG;
         Lock l; touch();
-        for (int r = 0; r < 3; r++) for (int c = 0; c < 2; c++) p[at(r, c)] = (&v.m11)[r * 2 + c];
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 2; c++) p[at(r, c)].set((&v.m11)[r * 2 + c]);
         return S_OK;
     }
-    HRESULT WINAPI SetMatrixElementA(int, int, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetMatrixElement(int row, int col, float v) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : set(i, v); }
+    HRESULT WINAPI SetMatrixElementA(int row, int col, void *a) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : follow(p[i], a); }
+    HRESULT WINAPI SetMatrixElement(int row, int col, float v) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : set(p[i], v); }
 };
 struct Group2 final : XObj<IDCompTransform> { explicit Group2(Core *c) : XObj(c, X_GROUP2, &IID_IDCompositionTransform) {} };
 
