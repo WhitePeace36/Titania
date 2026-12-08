@@ -183,14 +183,12 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByTypeResultListAndAuditAlarm(const UNI
     if (!probe_opt_us(type_name, &pst)) return (NTSTATUS_S)pst;
     if (!probe_opt_us(obj_name, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(on_close, sizeof(BOOLEAN), &pst)) return (NTSTATUS_S)pst;
-    token *imp = thread_token(tt_current());
-    if (!imp) return ST_NO_IMPERSONATION_TOK;
-    token_unref(imp);
     BYTE priv_buf[64] = {};
     ULONG priv_len = sizeof priv_buf;
     NTSTATUS_S st = nt_access_check_result_list(sd, self_sid, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */,
                                                 desired, list, nlist, map, priv_buf, &priv_len,
                                                 granted_list, status_list);
+    if (st == (NTSTATUS_S)0xC000007C /* STATUS_NO_TOKEN */) return ST_NO_IMPERSONATION_TOK;
     if (st == ST_OK) {
         BOOLEAN no_close = FALSE;
         memcpy(on_close, &no_close, sizeof no_close);
@@ -314,7 +312,7 @@ static WINAPI NTSTATUS_S tt_NtCreateTokenEx(HANDLE *out, DWORD access, const voi
     if (mandatory_policy) {
         ULONG pol = 0;
         if (!tt_probe_read_val((const ULONG *)mandatory_policy, &pol, &pst)) return (NTSTATUS_S)pst;
-        if (pol & ~0x7u /* TOKEN_MANDATORY_POLICY_VALID_MASK */) return ST_INVALID_PARAMETER;
+        if (pol & ~0x3u /* TOKEN_MANDATORY_POLICY_VALID_MASK */) return ST_INVALID_PARAMETER;
     }
     return nt_create_token_impl(out, access, oa, token_type, auth_id, expire, user, groups, privs,
                                 owner, primary_group, default_dacl, source);
@@ -393,7 +391,14 @@ static WINAPI NTSTATUS_S tt_NtImpersonateThread(HANDLE server_thread_h, HANDLE c
     token *src = thread_token(cli);
     bool src_owned = (src != nullptr);
     if (!src) src = process_token();
-    token *dup = token_copy(src, imp_kind((int)sqos.ImpersonationLevel));
+    if (src_owned && token_type_imp(src) && (int)sqos.ImpersonationLevel > (int)(src->kind & 0xFFu)) {
+        token_unref(src);
+        return ST_BAD_IMPERSONATION_LVL;
+    }
+    DWORD new_kind = imp_kind((int)sqos.ImpersonationLevel)
+                   | (src->kind & IMP_ANONYMOUS)
+                   | (sqos.ImpersonationLevel == 0 ? IMP_ANONYMOUS : 0u);
+    token *dup = token_copy(src, new_kind);
     if (src_owned) token_unref(src);
     if (!dup) return ST_INSUFFICIENT_RES;
     set_thread_token(srv, dup);

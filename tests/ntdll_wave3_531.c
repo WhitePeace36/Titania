@@ -370,6 +370,14 @@ static void test_wnf(void)
     CHECK(memcmp(deliv_buf + dd->StateDataOffset, payload, sizeof payload) == 0);
     CHECKX(f_getcomp(NULL, NULL, 0, 0, deliv_buf, sizeof deliv_buf), ST_NO_MORE_ENTRIES);
 
+    /* DeleteWnfStateData also notifies subscribers and signals the notification event */
+    ResetEvent(ev);
+    CHECKX(f_deldata(&sname, NULL), ST_SUCCESS);
+    CHECKX(WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
+    CHECKX(f_getcomp(NULL, NULL, 0, 0, deliv_buf, sizeof deliv_buf), ST_SUCCESS);
+    CHECKX(((WNF_DELIV_ *)deliv_buf)->StateDataSize, 0);
+    CHECKX(f_getcomp(NULL, NULL, 0, 0, deliv_buf, sizeof deliv_buf), ST_NO_MORE_ENTRIES);
+
     /* Unsubscribe, DeleteWnfStateData, DeleteWnfStateName */
     CHECKX(f_unsub(&sname), ST_SUCCESS);
     CHECKX(f_unsub(&sname), ST_OBJECT_NAME_NOT_FOUND);
@@ -398,6 +406,24 @@ static void test_wnf(void)
     CHECKX(f_delname(&s2), ST_SUCCESS);
     CHECKX(f_delname(&s3), ST_SUCCESS);
     CloseHandle(ev);
+}
+
+struct wf_wait_ctx {
+    HANDLE wf;
+    NTSTATUS (WINAPI *wait_fn)(HANDLE, void *, ULONG, ULONG *, void *);
+    HANDLE started;
+    NTSTATUS st;
+    ULONG got;
+};
+static DWORD WINAPI wf_wait_thread(void *arg)
+{
+    struct wf_wait_ctx *c = (struct wf_wait_ctx *)arg;
+    FIOCI_ pk[2];
+    memset(pk, 0, sizeof pk);
+    c->got = 99;
+    SetEvent(c->started);
+    c->st = c->wait_fn(c->wf, pk, 2, &c->got, NULL);
+    return 0;
 }
 
 /* ================================================================== 2. WorkerFactory */
@@ -523,6 +549,29 @@ static void test_workerfactory(void)
     CHECKX(f_query(wf, 7, &bi, sizeof bi, NULL), ST_SUCCESS);
     CHECKX(bi.Shutdown, TRUE);
     CHECKX(f_wait(wf, pkt, 1, &got, NULL), ST_TIMEOUT);
+
+    /* Concurrent shutdown wakes a thread already blocked in NtWaitForWorkViaWorkerFactory (infinite timeout)
+     * without closing/breaking the shared IOCP. */
+    HANDLE wf_inf = NULL;
+    CHECKX(f_create(&wf_inf, 0xF003F, NULL, iocp, GetCurrentProcess(), (void *)0x1000, NULL, 2, 0, 0), ST_SUCCESS);
+    struct wf_wait_ctx wctx = { wf_inf, f_wait, CreateEventW(NULL, TRUE, FALSE, NULL), -1, 99 };
+    HANDLE wt = CreateThread(NULL, 0, wf_wait_thread, &wctx, 0, NULL);
+    CHECK(wt != NULL);
+    CHECKX(WaitForSingleObject(wctx.started, 2000), WAIT_OBJECT_0);
+    Sleep(30);
+    LONG pend2 = -1;
+    CHECKX(f_shut(wf_inf, &pend2), ST_SUCCESS);
+    CHECKX(WaitForSingleObject(wt, 3000), WAIT_OBJECT_0);
+    CHECKX(wctx.st, ST_TIMEOUT);
+    CHECKX(wctx.got, 0);
+    CloseHandle(wt);
+    CloseHandle(wctx.started);
+    CloseHandle(wf_inf);
+    /* Shared IOCP is still open and delivers packets normally */
+    CHECK(PostQueuedCompletionStatus(iocp, 0x77, 0x3333, (LPOVERLAPPED)(uintptr_t)0x4444));
+    DWORD cb = 0; ULONG_PTR ck = 0; LPOVERLAPPED cov = NULL;
+    CHECK(GetQueuedCompletionStatus(iocp, &cb, &ck, &cov, 500));
+    CHECKX(cb, 0x77); CHECKX(ck, 0x3333);
 
     CloseHandle(wf);
     CloseHandle(iocp);
@@ -767,6 +816,12 @@ static void test_security(void)
     BOOLEAN on_close = TRUE;
 
     CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_NO_IMPERSONATION_TOK);
+    /* Probe-before-impersonation check: bad ptr / PAGE_GUARD must beat ST_NO_IMPERSONATION_TOK */
+    CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, NULL, ast, &on_close), ST_AV);
+    arm_guard(guard_page);
+    CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, (ACCESS_MASK *)guard_page, ast, &on_close), ST_GUARD);
+    arm_guard(guard_page);
+    CHECKX(f_acrla(&subsys, NULL, &tname, &oname, guard_page, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_GUARD);
     CHECKX(f_acrlah(&subsys, NULL, itok, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_SUCCESS);
     CHECKX(on_close, FALSE);
     CHECKX(ast[0], ST_SUCCESS);
@@ -787,6 +842,15 @@ static void test_security(void)
     on_close = TRUE;
     CHECKX(f_acrla(&subsys, NULL, &tname, &oname, &sd, NULL, 0x1, 0, 0, otl, 2, &gm, FALSE, granted, ast, &on_close), ST_SUCCESS);
     CHECKX(on_close, FALSE);
+    CHECK(RevertToSelf());
+
+    /* NtImpersonateThread: reject elevation from Identification -> Impersonation, and preserve SecurityAnonymous */
+    SECURITY_QUALITY_OF_SERVICE sqos_id = { sizeof sqos_id, SecurityIdentification, SECURITY_DYNAMIC_TRACKING, FALSE };
+    SECURITY_QUALITY_OF_SERVICE sqos_anon = { sizeof sqos_anon, SecurityAnonymous, SECURITY_DYNAMIC_TRACKING, FALSE };
+    CHECKX(f_impt((HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-2, &sqos_id), ST_SUCCESS);
+    CHECKX(f_impt((HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-2, &sqos), ST_BAD_IMPERSONATION_LVL);
+    CHECKX(f_impt((HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-2, &sqos_anon), ST_SUCCESS);
+    CHECKX(f_impt((HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-2, &sqos_id), ST_BAD_IMPERSONATION_LVL);
     CHECK(RevertToSelf());
 
     /* NtRevertContainerImpersonation */
@@ -817,7 +881,7 @@ static void test_security(void)
                   NULL, NULL, NULL, NULL, NULL, &mpol, NULL, &tpg, NULL, &tsrc), ST_SUCCESS);
     CHECK(new_tok != NULL);
     CloseHandle(new_tok);
-    ULONG bad_mpol = 0x100;
+    ULONG bad_mpol = 0x4; /* bit 2 is outside TOKEN_MANDATORY_POLICY_VALID_MASK (0x3) */
     CHECKX(f_ctex(&new_tok, TOKEN_ALL_ACCESS, NULL, TokenPrimary, &auth_id, &exp_time, &tuser,
                   NULL, NULL, NULL, NULL, NULL, &bad_mpol, NULL, &tpg, NULL, &tsrc), ST_INVALID_PARAMETER);
     arm_guard(guard_page);

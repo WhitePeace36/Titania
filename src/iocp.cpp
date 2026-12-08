@@ -127,8 +127,8 @@ struct packet { ULONG_PTR key; void *ov; DWORD status; ULONG_PTR bytes; uint64_t
  * the packet to the most recent waiter (Windows releases port waiters LIFO) and bumps that thread's
  * wake word, the one alertable waits sleep on, so an APC queued to it (tt_queue_apc bumps the same
  * word) ends the wait as well. */
-enum { W_WAITING, W_PACKET, W_ABANDONED, W_GONE };
-struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; };
+enum { W_WAITING, W_PACKET, W_ABANDONED, W_GONE, W_CANCELLED };
+struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; const uint32_t *cancel_flag; };
 struct port {
     uint32_t lock = 0;                   /* 0 free, 1 locked, 2 locked with sleepers */
     packet *ring = nullptr; uint32_t cap = 0, head = 0, count = 0;
@@ -199,16 +199,17 @@ __thread unsigned spin_misses, spin_skips;
 
 enum { PR_OK, PR_TIMEOUT, PR_ABANDONED, PR_ALERTED };
 /* GetQueuedCompletionStatus(Ex), NtRemoveIoCompletion(Ex): up to max packets, waiting up to ms */
-int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool alertable)
+int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag = nullptr)
 {
     *got = 0;
     tt_thread *me = tt_current();
     port_lock(p);
+    if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) { port_unlock(p); return PR_TIMEOUT; }
     if (p->count) { *got = ring_take(p, out, max); publish_count(p); port_unlock(p); return PR_OK; }
     if (p->closed) { port_unlock(p); return PR_ABANDONED; }
     if (alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE)) { port_unlock(p); return PR_ALERTED; }
     if (ms == 0) { port_unlock(p); return PR_TIMEOUT; }
-    waiter w = { me, {}, W_WAITING, p->waiters };
+    waiter w = { me, {}, W_WAITING, p->waiters, cancel_flag };
     p->waiters = &w;
     port_unlock(p);
 
@@ -219,8 +220,9 @@ int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool al
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) != W_WAITING) break;
-        bool alerted = alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE);
-        if (!alerted && !spun) {
+        bool cancelled = cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE);
+        bool alerted = !cancelled && alertable && __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE);
+        if (!cancelled && !alerted && !spun) {
             spun = true;
             int n = __atomic_load_n(&spin_iters, __ATOMIC_RELAXED);
             if (n < 0) { n = tt_wait_spin_budget(); __atomic_store_n(&spin_iters, n, __ATOMIC_RELAXED); }
@@ -238,7 +240,7 @@ int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool al
         }
         struct timespec rel, *prel = NULL;
         bool expired = false;
-        if (!alerted && ms != INFINITE) {
+        if (!cancelled && !alerted && ms != INFINITE) {
             if (!have_deadline) {
                 rel.tv_sec = ms / 1000;
                 rel.tv_nsec = (long)(ms % 1000) * 1000000L;
@@ -256,20 +258,23 @@ int port_remove(port *p, packet *out, size_t max, size_t *got, DWORD ms, bool al
                 prel = &rel;
             }
         }
-        if (alerted || expired) {
+        if (cancelled || alerted || expired) {
             port_lock(p);
             bool mine = __atomic_load_n(&w.state, __ATOMIC_RELAXED) == W_WAITING && unlink_waiter(p, &w);
             if (mine) w.state = W_GONE;
             port_unlock(p);
             if (mine) { r = alerted ? PR_ALERTED : PR_TIMEOUT; break; }
-            continue;   /* a packet (or the close) came first */
+            continue;   /* a packet (or close/cancel) came first */
         }
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == W_WAITING) tt_futex_wait(&me->wake_seq, seq, prel);
+        if (__atomic_load_n(&w.state, __ATOMIC_ACQUIRE) == W_WAITING &&
+            !(cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)))
+            tt_futex_wait(&me->wake_seq, seq, prel);
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
     uint32_t st = __atomic_load_n(&w.state, __ATOMIC_ACQUIRE);
     if (st == W_ABANDONED) return PR_ABANDONED;
+    if (st == W_CANCELLED) return PR_TIMEOUT;
     if (st != W_PACKET) return r;
     out[0] = w.pk;
     *got = 1;
@@ -1444,14 +1449,14 @@ static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count
 
 /* WorkerFactory (ntdll_workerfactory.cpp): dequeue completion mini-packets directly from a referenced
  * TT_OBJ_IOCP object into a caller-validated buffer of FILE_IO_COMPLETION_INFORMATION entries. */
-LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable)
+LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag)
 {
     if (got) *got = 0;
     port *p = port_of(o);
     if (!p || !max) return (LONG)0xC000000D;
     packet pk[64];
     size_t n = 0;
-    int r = port_remove(p, pk, max > 64 ? 64 : max, &n, ms, alertable);
+    int r = port_remove(p, pk, max > 64 ? 64 : max, &n, ms, alertable, cancel_flag);
     if (got) *got = n;
     if (r == PR_ALERTED) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 : 0x102;
@@ -1461,6 +1466,32 @@ LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *go
         memcpy(out + i, &fi, sizeof fi);
     }
     return 0;
+}
+
+void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag)
+{
+    if (!o || !cancel_flag) return;
+    port *p = port_of(o);
+    if (!p) return;
+    std::vector<tt_thread *> to_wake;
+    port_lock(p);
+    for (waiter **pp = &p->waiters; *pp; ) {
+        waiter *w = *pp;
+        if (w->cancel_flag == cancel_flag) {
+            *pp = w->next;
+            tt_thread *t = w->t;
+            tt_thread_ref(t);
+            __atomic_store_n(&w->state, (uint32_t)W_CANCELLED, __ATOMIC_RELEASE);
+            to_wake.push_back(t);
+        } else {
+            pp = &w->next;
+        }
+    }
+    port_unlock(p);
+    for (tt_thread *t : to_wake) {
+        wake_thread(t);
+        tt_thread_unref(t);
+    }
 }
 
 /* ---- WaitCompletionPacket syscalls (Windows 10 ntdll) ---- */

@@ -15,7 +15,8 @@
 #include <string.h>
 #include <unistd.h>
 
-extern LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable);
+extern LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag);
+extern void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag);
 
 namespace {
 
@@ -141,6 +142,7 @@ struct worker_factory_obj {
     NTSTATUS last_thread_creation_status = 0;
     bool paused = false;
     bool shutdown = false;
+    uint32_t shutdown_flag = 0;
 
     ~worker_factory_obj()
     {
@@ -421,8 +423,10 @@ static WINAPI NTSTATUS tt_NtShutdownWorkerFactory(HANDLE h, LONG *pending_worker
     {
         tt::ScopedLock lk(wf->lock);
         wf->shutdown = true;
+        __atomic_store_n(&wf->shutdown_flag, 1u, __ATOMIC_RELEASE);
         cur_pending = (LONG)wf->pending_workers;
     }
+    tt_iocp_cancel_waiters(wf->iocp, &wf->shutdown_flag);
     memcpy(pending_worker_count, &cur_pending, sizeof cur_pending);
     return ST_OK;
 }
@@ -458,7 +462,7 @@ static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_pac
     }
 
     size_t got = 0;
-    LONG st = tt_iocp_dequeue_fioci(wf->iocp, mini_packets, count, &got, wait_ms, false);
+    LONG st = tt_iocp_dequeue_fioci(wf->iocp, mini_packets, count, &got, wait_ms, false, &wf->shutdown_flag);
 
     {
         tt::ScopedLock lk(wf->lock);

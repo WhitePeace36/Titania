@@ -451,14 +451,29 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateData(const uint64_t *state, const voi
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
     if (explicit_scope && !tt_probe_read_range(explicit_scope, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
-    tt::ScopedLock lk(wnf_store_lock);
-    auto &stmap = wnf_states();
-    auto it = stmap.find((uint64_t)state_val);
-    if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
-    if (!it->second.data.empty()) {
-        it->second.data.clear();
-        it->second.stamp++;
-        if (it->second.stamp == 0) it->second.stamp = 1;
+    tt_object *ev_to_signal = nullptr;
+    {
+        tt::ScopedLock lk(wnf_store_lock);
+        auto &stmap = wnf_states();
+        auto it = stmap.find((uint64_t)state_val);
+        if (it == stmap.end()) return ST_OBJECT_NAME_NOT_FOUND;
+        if (!it->second.data.empty()) {
+            it->second.data.clear();
+            it->second.stamp++;
+            if (it->second.stamp == 0) it->second.stamp = 1;
+            bool any_sub = false;
+            for (wnf_ksub &ks : wnf_ksubs()) {
+                if (ks.state == it->second.name) {
+                    ks.pending = true;
+                    any_sub = true;
+                }
+            }
+            if (any_sub) wnf_signal_notify_locked(&ev_to_signal);
+        }
+    }
+    if (ev_to_signal) {
+        tt_event_set(ev_to_signal);
+        tt_object_release(ev_to_signal);
     }
     return ST_SUCCESS;
 }

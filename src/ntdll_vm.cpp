@@ -1781,18 +1781,8 @@ bool awe_ensure_fd_locked(uint64_t need_slots)
     return true;
 }
 
-NTSTATUS awe_alloc_core(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array)
+NTSTATUS awe_alloc_probed(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR want, ULONG_PTR *pfn_array)
 {
-    NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
-    ULONG_PTR want = 0;
-    memcpy(&want, num_pages, sizeof want);
-    if (want > 0) {
-        size_t bytes = 0;
-        if (!pfn_array || !tt::checked_mul((size_t)want, sizeof(ULONG_PTR), &bytes))
-            return ST_ACCESS_VIOLATION;
-        if (!tt_probe_write_range(pfn_array, bytes, &pst)) return pst;
-    }
     if (NTSTATUS st = process_status(process)) return st;
     if (want == 0) return ST_SUCCESS;
     if (want > (ULONG_PTR)(64 * 1024)) {
@@ -1822,6 +1812,21 @@ NTSTATUS awe_alloc_core(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_arr
     }
     memcpy(num_pages, &allocated, sizeof allocated);
     return ST_SUCCESS;
+}
+
+NTSTATUS awe_alloc_core(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
+    ULONG_PTR want = 0;
+    memcpy(&want, num_pages, sizeof want);
+    if (want > 0) {
+        size_t bytes = 0;
+        if (!pfn_array || !tt::checked_mul((size_t)want, sizeof(ULONG_PTR), &bytes))
+            return ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(pfn_array, bytes, &pst)) return pst;
+    }
+    return awe_alloc_probed(process, num_pages, want, pfn_array);
 }
 
 } // namespace
@@ -1871,7 +1876,7 @@ static WINAPI NTSTATUS tt_NtAllocateUserPhysicalPagesEx(HANDLE process, ULONG_PT
             }
         }
     }
-    return awe_alloc_core(process, num_pages, pfn_array);
+    return awe_alloc_probed(process, num_pages, want, pfn_array);
 }
 
 static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num_pages, const ULONG_PTR *pfn_array)
@@ -2197,9 +2202,9 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         o->u.custom.kind = PART_OBJ_KIND;
         o->u.custom.data = mp;
         o->u.custom.destroy = part_destroy;
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL); /* registry ref before handle publication */
         HANDLE h = tt_handle_alloc_access(o, granted);
-        if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        if (!h) { tt_object_release(o); tt_object_release(o); return ST_NO_MEMORY; }
         v.push_back({ std::move(obj_name), o });
         if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
         memcpy(out_handle, &h, sizeof h);
