@@ -882,11 +882,12 @@ static int process_info_tests(void)
         PCHECK(GetProcessMitigationPolicy(child, ProcessExtensionPointDisablePolicy, &cep, sizeof cep) && cep.Flags == 0);
         v = 0; PCHECK(sip(child, 31, &v, 4) == (LONG)0xC0000022);
         TerminateProcess(child, 0); WaitForSingleObject(child, 5000);
-        /* ended: every setting is set, to no effect, as on Windows while a handle keeps the process object (review 248
-         * L2: the priority class succeeded and reniced whatever has its pid now, the others were ACCESS_DENIED); read as
-         * the defaults */
+        /* ended: a setting is set, to no effect, as on Windows while a handle keeps the process object (review 248 L2:
+         * the priority class succeeded and reniced whatever has its pid now, the others were ACCESS_DENIED); read as the
+         * defaults. The affinity mask is refused (Wine's kernel32 loader test: STATUS_PROCESS_IS_TERMINATING) */
         PFAST("ended", SetPriorityClass(child, IDLE_PRIORITY_CLASS));
-        PFAST("ended", SetProcessAffinityMask(child, csm));
+        SetLastError(0); PFAST("ended", !SetProcessAffinityMask(child, csm) && GetLastError() == ERROR_ACCESS_DENIED);
+        PFAST("ended", sip(child, 21, &csm, sizeof csm) == (LONG)0xC000010A);
         PFAST("ended", SetProcessPriorityBoost(child, TRUE));
         PFAST("ended", SetProcessWorkingSetSize(child, 1 << 20, 4 << 20));
         v = 1; PFAST("ended", sip(child, 33, &v, 4) == 0);

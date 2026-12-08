@@ -1557,17 +1557,24 @@ LONG tt_process_info_serve(bool set, int cls, uint8_t d[24], DWORD il)
     return ST_INVALID_INFO_CLASS;
 }
 /* the caller's side: h names another process (its rights checked); *reached false: it did not answer (not a Titania
- * process, stopped, of a higher integrity level). A set on a process that has ended succeeds and changes nothing, for
- * every class alike (review 248 L2): Windows keeps the process object, and its settings, until the last handle goes */
+ * process, stopped, of a higher integrity level). A set on a process that has ended succeeds and changes nothing (review
+ * 248 L2): Windows keeps the process object, and its settings, until the last handle goes. Only the affinity mask is
+ * refused then, STATUS_PROCESS_IS_TERMINATING (Wine's kernel32 loader test) */
 LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached)
 {
     extern bool tt_spawn_ended(HANDLE h);
+    const LONG ended = cls == 21 ? (LONG)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : ST_SUCCESS;
     pid_t pid; *reached = false;
-    if (tt_vm_target(h, 0, &pid) || !pid) return ST_ACCESS_DENIED;
-    /* before sending (review 248 R-L1: its pid may be another Titania process's by now); a query of it reads the defaults */
-    if (tt_spawn_ended(h)) { *reached = set; return set ? ST_SUCCESS : ST_ACCESS_DENIED; }
+    /* before sending (review 248 R-L1: its pid may be another Titania process's by now); a query of it reads the defaults.
+     * Asked again when tt_vm_target refuses: it does for an ended process, also one that ended while it waited */
+    DWORD e = tt_vm_target(h, 0, &pid);
+    if (e || !pid || tt_spawn_ended(h)) {
+        if (!set || e == ERROR_INVALID_HANDLE || !tt_spawn_ended(h)) return ST_ACCESS_DENIED;   /* (closed meanwhile) */
+        *reached = true;
+        return ended;
+    }
     LONG st = tt_hbroker_pinfo(pid, set, cls, d, reached);
-    if (!*reached && set && tt_spawn_ended(h)) { *reached = true; return ST_SUCCESS; }   /* (it ended meanwhile) */
+    if (!*reached && set && tt_spawn_ended(h)) { *reached = true; return ended; }   /* (it ended meanwhile) */
     return st;
 }
 static LONG proc_debug_flags = -1;                                 /* ProcessDebugFlags once set (-1: from the debugger state) */
