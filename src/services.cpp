@@ -249,8 +249,14 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
         return false;
     }
 
+    /* the 64-bit SCM has no Sysnative alias; tt_win_to_unix has it in a 32-bit process, also with redirection off */
+    if (!TT_64 && !strncasecmp(win.c_str(), "C:\\windows\\Sysnative", 20) && (!win[20] || win[20] == '\\')) {
+        out_err = win[20] ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND;
+        return false;
+    }
+
     struct ScmRedirGuard {
-        bool saved;
+        DWORD saved;
         ScmRedirGuard() : saved(tt_wow64_fsredir_off) { tt_wow64_fsredir_off = true; }
         ~ScmRedirGuard() { tt_wow64_fsredir_off = saved; }
     } redir_;

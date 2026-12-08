@@ -346,16 +346,17 @@ static void normalize_win_path(char *p, bool rooted)
 }
 /* WOW64 file-system redirection: in a 32-bit process, C:\windows\system32 is SysWOW64 (except the
  * directories Windows exempts: catroot, catroot2, driverstore, drivers\etc, logfiles, spool) and
- * C:\windows\Sysnative is the real system32; Wow64DisableWow64FsRedirection turns it off per thread.
+ * C:\windows\Sysnative is the real system32; Wow64DisableWow64FsRedirection turns it off per thread,
+ * but not Sysnative (Wine's ntdll directory test: the same file with redirection on and off).
  * It applies to every form that names C:\windows\system32: drive-absolute, \\?\ and \\.\ (and NT
  * \??\ paths, which arrive here as drive paths), root-relative (\windows\system32 on drive C:) and
  * relative paths that the current directory completes into it. As on Windows, another route to the
  * same directory (Z:\<prefix>\drive_c\...) is not redirected.
  * rest: the path after "C:\", normalised, '/'-separated; a malloc'd rewritten path, or NULL. */
-__thread bool tt_wow64_fsredir_off;
+__thread DWORD tt_wow64_fsredir_off;   /* the value itself is kept: RtlWow64EnableFsRedirectionEx returns it */
 static char *wow64_redirect(const char *rest)
 {
-    if (TT_64 || tt_wow64_fsredir_off || strncasecmp(rest, "windows/", 8)) return NULL;
+    if (TT_64 || strncasecmp(rest, "windows/", 8)) return NULL;
     const char *r = rest + 8;
     size_t n = strlen(rest) + 16;
     char *out;
@@ -364,7 +365,7 @@ static char *wow64_redirect(const char *rest)
         snprintf(out, n, "windows/system32%s", r + 9);
         return out;
     }
-    if (strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return NULL;
+    if (tt_wow64_fsredir_off || strncasecmp(r, "system32", 8) || (r[8] && r[8] != '/')) return NULL;
     const char *sub = r[8] ? r + 9 : "";
     static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
     for (const char *e : exempt) {

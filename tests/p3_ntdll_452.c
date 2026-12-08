@@ -686,7 +686,27 @@ static void test_time_context_heap_tp_actctx_misc(void)
     CHECK(pWowMach() == 0x014C, "RtlWow64GetCurrentMachine x86");
 #endif
     CHECK(pWowSup(0x014C, &sup) == 0 && sup, "RtlWow64IsWowGuestMachineSupported");
+    NTSTATUS (WINAPI *pWowFs)(BOOLEAN) = (void *)GET_PROC(g_ntdll, RtlWow64EnableFsRedirection);
+#ifdef _WIN64
+    CHECK(pWowFsEx(1, &old_fs) == (NTSTATUS)0xC0000002 && old_fs == 99, "RtlWow64EnableFsRedirectionEx x64: not WOW64");
+    CHECK(pWowFs(FALSE) == (NTSTATUS)0xC0000002, "RtlWow64EnableFsRedirection x64: not WOW64");
+#else
     CHECK(pWowFsEx(1, &old_fs) == 0 && old_fs == 0 && pWowFsEx(0, &old_fs) == 0 && old_fs == 1, "RtlWow64EnableFsRedirectionEx");
+    CHECK(pWowFsEx(123, &old_fs) == 0 && pWowFsEx(0, &old_fs) == 0 && old_fs == 123, "RtlWow64EnableFsRedirectionEx keeps the value");
+    CHECK(pWowFsEx(1, NULL) == (NTSTATUS)0xC0000005 && pWowFsEx(0, &old_fs) == 0 && old_fs == 0, "RtlWow64EnableFsRedirectionEx NULL changes nothing");
+    /* bug: the paths did not follow ntdll's switch; Sysnative works with redirection on and off */
+    HANDLE rf = CreateFileA("C:\\windows\\Sysnative\\tt_redir452.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(rf != INVALID_HANDLE_VALUE, "a file in the real system32");
+    CloseHandle(rf);
+#define REDIR_SEES(p) (GetFileAttributesA("C:\\windows\\" p "\\tt_redir452.txt") != INVALID_FILE_ATTRIBUTES)
+    CHECK(!REDIR_SEES("system32") && REDIR_SEES("Sysnative"), "redirection on");
+    CHECK(pWowFs(FALSE) == 0 && REDIR_SEES("system32") && REDIR_SEES("Sysnative"), "RtlWow64EnableFsRedirection(FALSE)");
+    void *wow_old = NULL;
+    CHECK(Wow64DisableWow64FsRedirection(&wow_old) && wow_old == (void *)1 && Wow64RevertWow64FsRedirection(wow_old), "kernel32 reads ntdll's switch");
+    CHECK(pWowFs(TRUE) == 0 && !REDIR_SEES("system32") && REDIR_SEES("Sysnative"), "RtlWow64EnableFsRedirection(TRUE)");
+#undef REDIR_SEES
+    DeleteFileA("C:\\windows\\Sysnative\\tt_redir452.txt");
+#endif
 
     /* WinSqm */
     BOOL (WINAPI *pSqmOpt)(void) = (void *)GET_PROC(g_ntdll, WinSqmIsOptedIn);

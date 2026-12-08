@@ -457,15 +457,15 @@ static WINAPI UINT tt_GetSystemWow64DirectoryA(LPSTR b, UINT n)
 static WINAPI BOOL tt_Wow64DisableWow64FsRedirection(void **old)
 {
     if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
-    if (!old) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    *old = (void *)(uintptr_t)tt_wow64_fsredir_off;
+    NTSTATUS st;
+    if (!old || !tt_probe_write_val(old, (void *)(uintptr_t)tt_wow64_fsredir_off, &st)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     tt_wow64_fsredir_off = true;
     return TRUE;
 }
 static WINAPI BOOL tt_Wow64RevertWow64FsRedirection(void *old)
 {
     if (TT_64) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
-    tt_wow64_fsredir_off = old != NULL;
+    tt_wow64_fsredir_off = (DWORD)(uintptr_t)old;
     return TRUE;
 }
 static WINAPI BOOLEAN tt_Wow64EnableWow64FsRedirection(BOOLEAN on)

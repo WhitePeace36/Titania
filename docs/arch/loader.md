@@ -21,7 +21,8 @@ resolves imports, applies section protections, and handles:
   The file system redirects the same way (`tt_win_to_unix`): in a 32-bit process
   `C:\windows\system32` is `SysWOW64` except `catroot`, `catroot2`, `driverstore`, `drivers\etc`,
   `logfiles` and `spool`, `C:\windows\Sysnative` is the real `system32`, and
-  `Wow64DisableWow64FsRedirection`/`Revert`/`Enable` switch it per thread (64-bit processes are not
+  `Wow64DisableWow64FsRedirection`/`Revert`/`Enable` and ntdll's `RtlWow64EnableFsRedirection{,Ex}`
+  switch it per thread, except `Sysnative`, which always works (64-bit processes are not
   WOW64: the calls fail with `ERROR_INVALID_FUNCTION`, as on Windows). Drive-absolute, `\\?\`, `\\.\`,
   NT, root-relative (`\windows\system32`) and relative paths are redirected: a 32-bit process keeps
   the Windows string of its current directory (`GetCurrentDirectory` says `C:\windows\system32` after

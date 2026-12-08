@@ -2627,7 +2627,7 @@ static UINT custom_action(Package *p, const ustr &action, bool &handled);
  * redirection off; custom actions, which run in msiexec processes of their package's architecture on
  * Windows, see the process's normal redirection. */
 struct Wow64Redir {
-    bool saved;
+    DWORD saved;
     explicit Wow64Redir(bool off) : saved(tt_wow64_fsredir_off) { tt_wow64_fsredir_off = off; }
     ~Wow64Redir() { tt_wow64_fsredir_off = saved; }
 };
@@ -2636,7 +2636,7 @@ struct Wow64Redir {
 static __thread int action_depth;
 static __thread bool caller_redir_off;
 struct ActionRedir {
-    bool saved;
+    DWORD saved;
     ActionRedir() : saved(tt_wow64_fsredir_off) { if (!action_depth++) caller_redir_off = saved; tt_wow64_fsredir_off = true; }
     ~ActionRedir() { action_depth--; tt_wow64_fsredir_off = saved; }
 };

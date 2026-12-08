@@ -2273,6 +2273,8 @@ static void test_wow64(void)
     CHECK(exists("C:\\windows\\system32\\tt_wow.txt") && !exists("C:\\windows\\system32\\tt_native.txt") && exists("C:\\windows\\Sysnative\\tt_native.txt"));
     SetLastError(0xdeadbeef);
     CHECK(!Wow64DisableWow64FsRedirection(NULL) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);   /* bug: an unwritable pointer crashed */
+    CHECK(!Wow64DisableWow64FsRedirection((void **)8) && GetLastError() == ERROR_NOACCESS && exists("C:\\windows\\system32\\tt_wow.txt"));
     CHECK(Wow64EnableWow64FsRedirection(FALSE) && !exists("C:\\windows\\system32\\tt_wow.txt"));
     CHECK(Wow64EnableWow64FsRedirection(TRUE) && exists("C:\\windows\\system32\\tt_wow.txt"));
     DeleteFileA("C:\\windows\\Sysnative\\tt_native.txt");

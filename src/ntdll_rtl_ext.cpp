@@ -616,7 +616,6 @@ static pthread_mutex_t g_peb_lock = []() {
 }();
 
 static __thread HANDLE g_current_tx = nullptr;
-static __thread ULONG g_wow64_fs_redir_disabled = 0;
 
 struct NTUSER_PFN_STATE_ {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1595,18 +1594,22 @@ static WINAPI NTSTATUS tt_RtlCopyContext(CONTEXT *dst, DWORD flags, CONTEXT *src
 
 /* ================================================================== Wow64 exports */
 
+/* the switch kernel32's Wow64DisableWow64FsRedirection sets too (bug: a variable of its own, no path followed it);
+ * a 64-bit process is not a WOW64 process */
 static WINAPI NTSTATUS tt_RtlWow64EnableFsRedirection(BOOLEAN enable)
 {
-    g_wow64_fs_redir_disabled = enable ? 0u : 1u;
+    if (TT_64) return (NTSTATUS)0xC0000002;   /* STATUS_NOT_IMPLEMENTED */
+    tt_wow64_fsredir_off = !enable;
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlWow64EnableFsRedirectionEx(ULONG disable, ULONG *old_val)
 {
     NTSTATUS st = ST_SUCCESS;
+    if (TT_64) return (NTSTATUS)0xC0000002;   /* STATUS_NOT_IMPLEMENTED */
     if (!old_val) return ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_val(old_val, g_wow64_fs_redir_disabled, &st)) return st;
-    g_wow64_fs_redir_disabled = disable;
+    if (!tt_probe_write_val(old_val, (ULONG)tt_wow64_fsredir_off, &st)) return st;
+    tt_wow64_fsredir_off = disable;
     return ST_SUCCESS;
 }
 
