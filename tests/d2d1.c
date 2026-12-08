@@ -2128,13 +2128,50 @@ static void test_command_list(void)
     hr = end(rt);
     ok(hr == E_INVALIDARG, "no brush: %#lx", hr);
     ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    ID2D1Image_Release(l);
+    ID2D1DeviceContext_CreateCommandList(dc, (ID2D1CommandList **)&l);
     hr = draw_image(dc, l, NULL, NULL, 0, NULL, 0, 1);
     ok(hr == D2DERR_WRONG_STATE, "DrawImage of an open list: %#lx", hr);
     hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
     ok(hr == D2DERR_WRONG_STATE, "bounds of an open list: %#lx", hr);
-    ok(LIST_CLOSE(l) == S_OK, "Close after errors");
+    ok(LIST_CLOSE(l) == S_OK, "errors on another target are not the list's");
+    ID2D1Image_Release(l);
+    l = list_begin(dc);
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &one, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(LIST_CLOSE(l) == S_OK, "Close with a clip pushed");
+    end(rt);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
     stream(l, &sk, 4, 0);
-    ok(!strcmp(sk.log, "(abuxtm[][])"), "pushes that were never popped are: %s", sk.log);
+    ok(!strcmp(sk.log, "(abuxtm[])"), "a push that was never popped is: %s", sk.log);
+    ID2D1Image_Release(l);
+    /* the first error while recording stays in the list */
+    l = list_begin(dc);
+    ID2D1RenderTarget_FillRectangle(rt, &one, (ID2D1Brush *)br);
+    ID2D1RenderTarget_FillRectangle(rt, &one, NULL);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "EndDraw: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_FillRectangle(rt, &one, (ID2D1Brush *)br);
+    hr = end(rt);
+    ok(hr == S_OK, "the context goes on: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    hr = LIST_CLOSE(l);
+    ok(hr == E_INVALIDARG, "Close after an error: %#lx", hr);
+    hr = LIST_CLOSE(l);
+    ok(hr == D2DERR_WRONG_STATE, "Close again: %#lx", hr);
+    hr = stream(l, &sk, 4, 0);
+    ok(hr == E_INVALIDARG && !sk.log[0], "Stream after an error: %#lx, calls %s", hr, sk.log);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 0, 1);
+    ok(hr == E_INVALIDARG, "DrawImage after an error: %#lx", hr);
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+    ok(hr == E_INVALIDARG, "bounds after an error: %#lx", hr);
+    ID2D1Image *user = list_begin(dc);
+    ID2D1DeviceContext_DrawImage(dc, l, NULL, NULL, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "recorded into another list: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    ID2D1Image_Release(user);
     ID2D1Image_Release(l);
     /* the target becomes a list in the middle of drawing, with a layer open: the earlier drawing arrives */
     ID2D1DeviceContext_CreateCommandList(dc, (ID2D1CommandList **)&l);
@@ -2154,9 +2191,8 @@ static void test_command_list(void)
     ok(got == l, "the list is still the target");
     if (got) ID2D1Image_Release(got);
     ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
-    ok(LIST_CLOSE(l) == S_OK, "Close");
-    stream(l, &sk, 4, 0);
-    ok(!strcmp(sk.log, "(abuxtmR)"), "recorded after the switch: %s", sk.log);
+    hr = LIST_CLOSE(l);
+    ok(hr == D2DERR_PUSH_POP_UNBALANCED, "Close: %#lx", hr);   /* EndDraw failed while it was the target */
     ID2D1Image_Release(l);
     /* lists in lists in lists: drawn, until it is too deep */
     l = list_begin(dc);

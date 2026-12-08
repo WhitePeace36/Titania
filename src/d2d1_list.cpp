@@ -31,8 +31,9 @@ HRESULT WINAPI CommandList::Close()
     closed = true;
     AddRef();   /* the target's reference may be the last one */
     if (attached) rt_detach_list(attached);
+    HRESULT hr = error;
     Release();
-    return S_OK;
+    return hr;
 }
 
 /* ---- recording ---- */
@@ -83,7 +84,7 @@ HRESULT CommandList::check_image(ID2D1Image *img)
     CommandList *l = list_of(img);
     if (!l) return E_INVALIDARG;
     if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    if (!l->closed) return D2DERR_WRONG_STATE;
+    TRY(l->usable());
     if (l->depth >= MAX_LIST_DEPTH) return D2DERR_CYCLIC_GRAPH;
     if (depth <= l->depth) depth = l->depth + 1;
     return S_OK;
@@ -327,7 +328,7 @@ HRESULT WINAPI CommandList::Stream(ID2D1CommandSink *sink)
     if (!sink) return E_INVALIDARG;
     {
         FLock l(dev->factory);
-        if (!closed) return D2DERR_WRONG_STATE;
+        TRY(usable());
     }
     AddRef();   /* the sink may release the list */
     HRESULT hr = sink->BeginDraw();

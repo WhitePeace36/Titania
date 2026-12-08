@@ -240,7 +240,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   drawing. Brushes are copied, everything else is referenced, and state is recorded when a draw finds it changed. `Stream` replays into the
   application's `ID2D1CommandSink` (blend modes a sink version lacks fall back to source over). `DrawImage` plays the list back on the
   context, straight onto the target, or through a layer when it clears, blends or is composited with another mode; composite modes are
-  blend states of that layer. Image bounds come from a third sink that measures. `FillMesh`, ink, sprites and metafiles are not recorded.
+  blend states of that layer. An error while recording stays in the list: `Close`, `Stream` and drawing it return it. Image bounds come from a third sink that measures. `FillMesh`, ink, sprites and metafiles are not recorded.
 - **Image brushes**: the whole of a bitmap is a bitmap brush. Any other source rectangle, and command lists, are drawn into a tile texture
   first (`RT::image_tile`), by a context of the render target's own in the same batch, and the sampler extends that.
 - **Colour contexts** hold a colour space or an ICC profile and are kept by bitmaps; nothing converts colours with them (the colour management effect would).

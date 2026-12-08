@@ -78,7 +78,11 @@ struct RT {
     ~RT();
     UINT32 width() const { return target ? target->w : 0; }
     UINT32 height() const { return target ? target->h : 0; }
-    void set_error(HRESULT hr) { if (error == S_OK) { error = hr; etag1 = tag1; etag2 = tag2; } }
+    void set_error(HRESULT hr)
+    {
+        if (error == S_OK) { error = hr; etag1 = tag1; etag2 = tag2; }
+        if (list && list->error == S_OK) list->error = hr;
+    }
     Mat dev_xf() const
     {
         if (unit == D2D1_UNIT_MODE_PIXELS) return xf;
@@ -1648,7 +1652,7 @@ template <class I> struct DCFront : RTFront<I> {
         }
         if (!r->can_draw()) return;
         if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
-        if (!l->closed) { r->set_error(D2DERR_WRONG_STATE); return; }
+        if (FAILED(l->usable())) { r->set_error(l->usable()); return; }
         /* recording keeps to this depth already: a second barrier in front of the stack's end */
         if (r->dev->replay_depth > MAX_LIST_DEPTH) { r->set_error(D2DERR_CYCLIC_GRAPH); return; }
         Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), base[2];

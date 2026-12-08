@@ -1047,6 +1047,8 @@ struct CommandList final : tt::Com<CommandList, ID2D1CommandList> {
     const void *owner;              /* the context that created it: no other may record into it */
     struct RT *attached = nullptr;  /* whose target it is (that holds a reference) */
     bool closed = false;
+    HRESULT error = S_OK;           /* the context's first one while this was its target: Close and every use return it */
+    HRESULT usable() const { return closed ? error : D2DERR_WRONG_STATE; }
     bool group = false;             /* cannot be drawn straight onto a target: clears or blends against its own pixels */
     bool synced = false, drawn = false;
     int depth = 0;                  /* of the lists nested in it; limited, as drawing and freeing recurse */
