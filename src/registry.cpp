@@ -3505,14 +3505,34 @@ bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view)
     *path = (a == &reg.machine ? "M" : "U") + utf8(p);
     return true;
 }
-/* NtSaveMergedKeys (ntdll_sysadmin_syscalls.cpp): low's subtree with high's values and subkeys laid over it, written
- * as one hive file (as RegSaveKey: a new file, without volatile keys or HKLM's closed subkeys). The caller checked
- * SeBackupPrivilege; both handles need KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS and must be different keys */
-static void overlay_tree(Key *dst, const Key *src)
+/* NtSaveMergedKeys (ntdll_sysadmin_syscalls.cpp): low's persistent subtree with high's persistent values and subkeys
+ * laid over it, written as one hive file (as RegSaveKey: a new file, without volatile keys or HKLM's closed subkeys).
+ * The caller checked SeBackupPrivilege; both handles need KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS and must be different keys */
+static Key *clone_persistent(const Key *src)
 {
+    Key *k = new Key;
+    k->name = src->name;
+    if (!src->vol) {
+        k->values.assign(src->values);
+        k->write_time = src->write_time;
+        for (auto &c : src->children) {
+            if (c.second->vol) continue;
+            Key *d = clone_persistent(c.second);
+            d->parent = k;
+            k->children.set(c.first, d);
+        }
+    }
+    return k;
+}
+static void overlay_persistent(Key *dst, const Key *src)
+{
+    if (src->vol) return;
     for (auto &v : src->values) dst->values.set(v.first, v.second);
     if (src->write_time > dst->write_time) dst->write_time = src->write_time;
-    for (auto &c : src->children) overlay_tree(child(dst, c.second->name, true, nullptr, c.second->vol, false), c.second);
+    for (auto &c : src->children) {
+        if (c.second->vol) continue;
+        overlay_persistent(child(dst, c.second->name, true, nullptr, false, false), c.second);
+    }
 }
 LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
 {
@@ -3520,15 +3540,27 @@ LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     tt::ScopedLock l(reg.lock);
-    Key *hk = key_of(high), *lk = key_of(low);
-    if (!hk || !lk) return ERROR_INVALID_HANDLE;
-    if (LONG e = need(high, hk, KEY_QUERY | KEY_ENUM)) return e;
-    if (LONG e = need(low, lk, KEY_QUERY | KEY_ENUM)) return e;
+    Key *hk = key_of(high);
+    if (!hk) return no_key();
+    Key *lk = key_of(low);
+    if (!lk) return no_key();
+    constexpr DWORD req = KEY_QUERY | KEY_ENUM;
+    if (!is_predefined(high)) {
+        DWORD a = tt_handle_access(high);
+        if (a && (a & req) != req) return ERROR_ACCESS_DENIED;
+    }
+    if (!is_predefined(low)) {
+        DWORD a = tt_handle_access(low);
+        if (a && (a & req) != req) return ERROR_ACCESS_DENIED;
+    }
+    if (LONG e = need(high, hk, req)) return e;
+    if (LONG e = need(low, lk, req)) return e;
     if (hk == lk) return ERROR_INVALID_PARAMETER;
     struct stat st;
     if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;
-    Key *merged = clone(lk);
-    overlay_tree(merged, hk);
+    Key *merged = clone_persistent(lk);
+    if (hk->vol && lk->vol) merged->vol = true;
+    overlay_persistent(merged, hk);
     if (lk == &reg.machine || hk == &reg.machine) drop_closed(merged);
     bool ok = save_tree(merged, path, false);
     int e = errno;

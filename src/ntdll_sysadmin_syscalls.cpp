@@ -56,6 +56,9 @@ constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024;
 constexpr NTSTATUS ST_OBJECT_NAME_COLLISION = (NTSTATUS)0xC0000035;
 constexpr NTSTATUS ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A;
 constexpr NTSTATUS ST_PRIVILEGE_NOT_HELD   = (NTSTATUS)0xC0000061;
+constexpr NTSTATUS ST_NO_TOKEN             = (NTSTATUS)0xC000007C;
+constexpr NTSTATUS ST_DISK_FULL            = (NTSTATUS)0xC000007F;
+constexpr NTSTATUS ST_SHARING_VIOLATION    = (NTSTATUS)0xC0000043;
 constexpr NTSTATUS ST_VARIABLE_NOT_FOUND   = (NTSTATUS)0xC0000100;
 constexpr NTSTATUS ST_NOT_SUPPORTED        = (NTSTATUS)0xC00000BB;
 constexpr NTSTATUS ST_KEY_DELETED          = (NTSTATUS)0xC000017C;
@@ -64,8 +67,8 @@ constexpr NTSTATUS ST_NOT_FOUND            = (NTSTATUS)0xC0000225;
 /* privilege LUIDs */
 constexpr DWORD SE_TCB = 7, SE_BACKUP = 17, SE_RESTORE = 18, SE_SHUTDOWN = 19, SE_SYSTEM_ENVIRONMENT = 22;
 
-/* registry rights (specific bits; registry.cpp tracks a handle's rights when KEY_TRACKED is set) */
-constexpr DWORD KEY_TRACKED_ = 0x08000000u, KEY_QUERY_VALUE_ = 0x1u, KEY_SET_VALUE_ = 0x2u, KEY_CREATE_SUB_KEY_ = 0x4u,
+/* registry rights (specific bits) */
+constexpr DWORD KEY_QUERY_VALUE_ = 0x1u, KEY_SET_VALUE_ = 0x2u, KEY_CREATE_SUB_KEY_ = 0x4u,
                 KEY_ENUMERATE_SUB_KEYS_ = 0x8u;
 constexpr DWORD KEY_READ_ = 0x00020019u;
 constexpr DWORD FILE_WRITE_DATA_ = 0x2u;
@@ -91,7 +94,6 @@ constexpr ULONG BOOT_OPTIONS_FIELD_VALID = 0x7;   /* COUNTDOWN | NEXT_BOOT_ENTRY
 constexpr ULONG EFI_VARIABLE_VALID_ATTRS = 0x7F;  /* NV | BS | RT | HW_ERROR | AUTH_WRITE | TIME_AUTH_WRITE | APPEND */
 
 inline ULONG align4(ULONG v) { return (v + 3u) & ~3u; }
-inline bool is_pseudo(HANDLE h) { return tt_is_pseudo_handle(h); }
 
 /* ---- caller memory ---- */
 
@@ -114,6 +116,10 @@ bool read_us(const US_ *us, std::u16string &out, NTSTATUS *st)
     if (!rd(us, sizeof(US_), sizeof(ULONG), st)) return false;
     US_ u;
     memcpy(&u, us, sizeof u);
+    if (u.Length & 1u) {
+        if (st) *st = ST_INVALID_PARAMETER;
+        return false;
+    }
     if (!u.Length) return true;
     if (!rd(u.Buffer, u.Length, sizeof(WCHAR), st)) return false;
     out.resize(u.Length / 2);
@@ -172,7 +178,7 @@ NTSTATUS key_handle(HANDLE k, DWORD rights, tt::Ref *ref_out = nullptr)
     tt::Ref r;
     if (NTSTATUS st = tt_nt_ref(k, TT_OBJ_KEY, r)) return st;
     DWORD a = tt_handle_access(k);
-    if ((a & KEY_TRACKED_) && (a & rights) != rights) return ST_ACCESS_DENIED;
+    if (rights && a && (a & rights) != rights) return ST_ACCESS_DENIED;
     if (ref_out) *ref_out = std::move(r);
     return ST_OK;
 }
@@ -274,8 +280,12 @@ NTSTATUS reg_error_status(LONG e)
     case 5: return ST_ACCESS_DENIED;
     case 6: return ST_INVALID_HANDLE;
     case 8: case 14: return ST_NO_MEMORY;
+    case 32: return ST_SHARING_VIOLATION;      /* ERROR_SHARING_VIOLATION */
+    case 39: case 112: return ST_DISK_FULL;    /* ERROR_HANDLE_DISK_FULL / ERROR_DISK_FULL */
     case 87: return ST_INVALID_PARAMETER;
-    case 183: return ST_OBJECT_NAME_COLLISION;  /* ERROR_ALREADY_EXISTS */
+    case 109: return (NTSTATUS)0xC000014B;     /* ERROR_BROKEN_PIPE: STATUS_PIPE_BROKEN */
+    case 183: return ST_OBJECT_NAME_COLLISION; /* ERROR_ALREADY_EXISTS */
+    case 997: return (NTSTATUS)0x00000103;     /* ERROR_IO_PENDING: STATUS_PENDING */
     case 1018: return ST_KEY_DELETED;
     case 1314: return ST_PRIVILEGE_NOT_HELD;
     default: return ST_UNSUCCESSFUL;
@@ -646,7 +656,11 @@ NTSTATUS copy_temp_to_handle(const std::u16string &tmp, HANDLE file)
     DWORD got = 0, put = 0;
     NTSTATUS st = ST_OK;
     while (rf(h, b.data(), (DWORD)b.size(), &got, nullptr) && got)
-        if (!wf(file, b.data(), got, &put, nullptr) || put != got) { st = ST_ACCESS_DENIED; break; }
+        if (!wf(file, b.data(), got, &put, nullptr) || put != got) {
+            DWORD err = tt_get_last_error();
+            st = err ? reg_error_status((LONG)err) : ST_UNSUCCESSFUL;
+            break;
+        }
     tt_handle_close(h);
     return st;
 }
@@ -802,6 +816,7 @@ static WINAPI NTSTATUS tt_NtQueryOpenSubKeysEx(const void *target, ULONG buf_len
  * them (Windows: HKEY_CURRENT_USER over .DEFAULT); SeBackupPrivilege, both keys readable, a file handle */
 static WINAPI NTSTATUS tt_NtSaveMergedKeys(HANDLE high, HANDLE low, HANDLE file)
 {
+    TT_REG_CALL;
     if (reg_priv_missing(SE_BACKUP)) return ST_PRIVILEGE_NOT_HELD;
     tt::Ref hr, lr, fr;
     if (NTSTATUS st = key_handle(high, KEY_QUERY_VALUE_ | KEY_ENUMERATE_SUB_KEYS_, &hr)) return st;
@@ -849,9 +864,14 @@ static WINAPI NTSTATUS tt_NtLoadKey3(const void *target, const void *source, ULO
         else token = h;
     }
     if (token) {
-        tt::Ref r;
-        if (NTSTATUS e = tt_nt_ref(token, TT_OBJ_CUSTOM, r)) return e;
-        if (r->u.custom.kind != TOKEN_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        if (tt_is_pseudo_token(token)) {
+            if (token == (HANDLE)(LONG_PTR)-5 && (!tt_thread_has_teb() || !tt_current()->imp_token))
+                return ST_NO_TOKEN;
+        } else {
+            tt::Ref r;
+            if (NTSTATUS e = tt_nt_ref(token, TT_OBJ_CUSTOM, r)) return e;
+            if (r->u.custom.kind != TOKEN_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        }
     }
     static void *slot;
     NtLoadKeyEx_t load = (NtLoadKeyEx_t)tt_cached_builtin(&slot, "ntdll", "NtLoadKeyEx");
@@ -1075,14 +1095,10 @@ static WINAPI BOOLEAN tt_NtIsSystemResumeAutomatic(void) { return FALSE; }
 static WINAPI NTSTATUS tt_NtLockProductActivationKeys(ULONG *private_ver, ULONG *safe_mode)
 {
     NTSTATUS st = 0;
-    if (private_ver) {
-        if (!wr(private_ver, sizeof(ULONG), sizeof(ULONG), &st)) return st;
-        put_ulong(private_ver, 7749);
-    }
-    if (safe_mode) {
-        if (!wr(safe_mode, sizeof(ULONG), sizeof(ULONG), &st)) return st;
-        put_ulong(safe_mode, 0);
-    }
+    if (private_ver && !wr(private_ver, sizeof(ULONG), sizeof(ULONG), &st)) return st;
+    if (safe_mode && !wr(safe_mode, sizeof(ULONG), sizeof(ULONG), &st)) return st;
+    if (private_ver) put_ulong(private_ver, 7749);
+    if (safe_mode) put_ulong(safe_mode, 0);
     return ST_OK;
 }
 
@@ -1091,7 +1107,9 @@ static WINAPI NTSTATUS tt_NtManageHotPatch(ULONG cls, void *info, ULONG len, ULO
 {
     if (cls > 10u) return ST_INVALID_INFO_CLASS;
     NTSTATUS st = 0;
-    if (len && !wr(info, len, sizeof(ULONG), &st)) return st;
+    /* Load/Unload/Apply classes (0, 1, 3, 4, 7) are input-only; Query/Create classes write back to info */
+    bool in_only = (cls == 0u || cls == 1u || cls == 3u || cls == 4u || cls == 7u);
+    if (len && !(in_only ? rd(info, len, sizeof(ULONG), &st) : wr(info, len, sizeof(ULONG), &st))) return st;
     if (ret_len) {
         if (!wr(ret_len, sizeof(ULONG), sizeof(ULONG), &st)) return st;
         put_ulong(ret_len, 0);

@@ -39,8 +39,10 @@ typedef LONG NTSTATUS;
 #define ST_OBJECT_NAME_NOT_FOUND  ((NTSTATUS)0xC0000034)
 #define ST_OBJECT_PATH_NOT_FOUND  ((NTSTATUS)0xC000003A)
 #define ST_PRIVILEGE_NOT_HELD     ((NTSTATUS)0xC0000061)
+#define ST_NO_TOKEN               ((NTSTATUS)0xC000007C)
 #define ST_VARIABLE_NOT_FOUND     ((NTSTATUS)0xC0000100)
 #define ST_NOT_SUPPORTED          ((NTSTATUS)0xC00000BB)
+#define ST_KEY_DELETED            ((NTSTATUS)0xC000017C)
 #define ST_NOT_FOUND              ((NTSTATUS)0xC0000225)
 
 typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } US_;
@@ -251,11 +253,12 @@ static void test_registry(void)
     HKEY wk = NULL;
     CHECKX(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Wave7Test", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &wk, NULL), 0);
 
-    /* NtCompactKeys: count 0, real keys, pseudo/invalid handles, bad array pointers */
+    /* NtCompactKeys: count 0, real keys, elevated rights check (M2), pseudo/invalid handles, bad array pointers */
     CHECKX(pCK(0, NULL), ST_SUCCESS);
     HANDLE ks[2] = { (HANDLE)wk, (HANDLE)wk };
     CHECKX(pCK(2, ks), ST_SUCCESS);
     CHECKX(zCK(1, ks), ST_SUCCESS);
+    CHECKX(pCK(1, &sys), ST_ACCESS_DENIED);   /* sys opened KEY_READ only -> lacks KEY_SET_VALUE|KEY_CREATE_SUB_KEY */
     for (int i = 0; i < 5; i++) { HANDLE p = pseudo[i]; CHECKX(pCK(1, &p), ST_OBJECT_TYPE_MISMATCH); }
     HANDLE bogus = BOGUS_HANDLE;
     CHECKX(pCK(1, &bogus), ST_INVALID_HANDLE);
@@ -382,12 +385,41 @@ static void test_registry(void)
     RegSetValueExW(lo, L"C", 0, REG_DWORD, (BYTE *)&v3, 4);
     RegCreateKeyExW(hi, L"S1", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL); if (sub) RegCloseKey(sub);
     RegCreateKeyExW(lo, L"S2", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &sub, NULL); if (sub) RegCloseKey(sub);
+    /* M1: volatile vs non-volatile overlap — low\VolHi is volatile while high\VolHi is persistent (must survive);
+     * low\PersLo is persistent while high\PersLo is volatile (high's volatile value must NOT overwrite/persist). */
+    HKEY vh_lo = NULL, vh_hi = NULL, pl_lo = NULL, pl_hi = NULL;
+    DWORD v10 = 10, v20 = 20, v30 = 30, v40 = 40;
+    CHECKX(RegCreateKeyExW(lo, L"VolHi", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &vh_lo, NULL), 0);
+    if (vh_lo) { RegSetValueExW(vh_lo, L"VL", 0, REG_DWORD, (BYTE *)&v10, 4); RegCloseKey(vh_lo); }
+    CHECKX(RegCreateKeyExW(hi, L"VolHi", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &vh_hi, NULL), 0);
+    if (vh_hi) { RegSetValueExW(vh_hi, L"PH", 0, REG_DWORD, (BYTE *)&v20, 4); RegCloseKey(vh_hi); }
+    CHECKX(RegCreateKeyExW(lo, L"PersLo", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &pl_lo, NULL), 0);
+    if (pl_lo) { RegSetValueExW(pl_lo, L"PL", 0, REG_DWORD, (BYTE *)&v30, 4); RegCloseKey(pl_lo); }
+    CHECKX(RegCreateKeyExW(hi, L"PersLo", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &pl_hi, NULL), 0);
+    if (pl_hi) { RegSetValueExW(pl_hi, L"VH", 0, REG_DWORD, (BYTE *)&v40, 4); RegCloseKey(pl_hi); }
     WCHAR dir[MAX_PATH], path[MAX_PATH];
     GetTempPathW(MAX_PATH, dir);
     GetTempFileNameW(dir, L"w7m", 0, path);
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(f != INVALID_HANDLE_VALUE);
     if (backup) {
+        /* M2: write-only key handle rejected in elevated mode */
+        HKEY wo = NULL;
+        CHECKX(RegOpenKeyExW(wk, L"High", 0, KEY_SET_VALUE, &wo), 0);
+        if (wo) {
+            CHECKX(pM((HANDLE)wo, (HANDLE)lo, f), ST_ACCESS_DENIED);
+            CHECKX(pM((HANDLE)hi, (HANDLE)wo, f), ST_ACCESS_DENIED);
+            RegCloseKey(wo);
+        }
+        /* Minor 1: deleted key handle returns STATUS_KEY_DELETED */
+        HKEY delk = NULL;
+        CHECKX(RegCreateKeyExW(wk, L"DelKey", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &delk, NULL), 0);
+        if (delk) {
+            CHECKX(RegDeleteKeyW(wk, L"DelKey"), 0);
+            CHECKX(pM((HANDLE)delk, (HANDLE)lo, f), ST_KEY_DELETED);
+            CHECKX(pM((HANDLE)hi, (HANDLE)delk, f), ST_KEY_DELETED);
+            RegCloseKey(delk);
+        }
         CHECKX(pM((HANDLE)hi, (HANDLE)lo, f), ST_SUCCESS);
         CHECKX(pM((HANDLE)hi, (HANDLE)hi, f), ST_INVALID_PARAMETER);
         CHECKX(pM((HANDLE)hi, (HANDLE)lo, (HANDLE)wk), ST_OBJECT_TYPE_MISMATCH);
@@ -406,6 +438,22 @@ static void test_registry(void)
             CHECKX(RegOpenKeyExW(app, L"S1", 0, KEY_READ, &s), 0); if (s) RegCloseKey(s);
             s = NULL;
             CHECKX(RegOpenKeyExW(app, L"S2", 0, KEY_READ, &s), 0); if (s) RegCloseKey(s);
+            /* M1 verification: high\VolHi persistent subtree survived (and low\VolHi volatile did not) */
+            s = NULL;
+            CHECKX(RegOpenKeyExW(app, L"VolHi", 0, KEY_READ, &s), 0);
+            if (s) {
+                sz = 4; CHECKX(RegQueryValueExW(s, L"PH", NULL, NULL, (BYTE *)&v, &sz), 0); CHECKX(v, 20);
+                sz = 4; CHECK(RegQueryValueExW(s, L"VL", NULL, NULL, (BYTE *)&v, &sz) == ERROR_FILE_NOT_FOUND);
+                RegCloseKey(s);
+            }
+            /* M1 verification: low\PersLo persistent survived while high\PersLo volatile was not persisted */
+            s = NULL;
+            CHECKX(RegOpenKeyExW(app, L"PersLo", 0, KEY_READ, &s), 0);
+            if (s) {
+                sz = 4; CHECKX(RegQueryValueExW(s, L"PL", NULL, NULL, (BYTE *)&v, &sz), 0); CHECKX(v, 30);
+                sz = 4; CHECK(RegQueryValueExW(s, L"VH", NULL, NULL, (BYTE *)&v, &sz) == ERROR_FILE_NOT_FOUND);
+                RegCloseKey(s);
+            }
             RegCloseKey(app);
         }
     } else {
@@ -448,12 +496,16 @@ static void test_registry(void)
     CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 1, KEY_READ, (HANDLE *)guard_page, NULL), ST_GUARD);
     ext[1].Type = 3; ext[1].Handle = ev;   /* not a token */
     CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_OBJECT_TYPE_MISMATCH);
+    /* M4: pseudo-token handles (-5 -> STATUS_NO_TOKEN when not impersonating; -4/-6 accepted by token check) */
+    ext[1].Type = 3; ext[1].Handle = (HANDLE)(LONG_PTR)-5;
+    CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_NO_TOKEN);
     ext[1].Type = 1; ext[1].Handle = (HANDLE)(LONG_PTR)-1;   /* trust class key: a pseudo handle */
     CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_OBJECT_TYPE_MISMATCH);
     /* a real load and unload of a saved hive (SeRestorePrivilege; RegSaveKey needs SeBackupPrivilege) */
     if (backup && restore && RegSaveKeyW(lo, hive, NULL) == 0) {
+        ext[1].Type = 3; ext[1].Handle = (HANDLE)(LONG_PTR)-4;   /* NtCurrentProcessToken() */
         root = NULL;
-        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 1, KEY_READ, &root, NULL), ST_SUCCESS);
+        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_SUCCESS);
         CHECK(root != NULL);
         if (root) {
             DWORD v = 0, sz = 4;
@@ -463,8 +515,14 @@ static void test_registry(void)
         }
         typedef NTSTATUS (WINAPI *unload_t)(OA_ *);
         CHECKX(((unload_t)ntn("UnloadKey"))(&oa_tgt), ST_SUCCESS);
+        ext[1].Type = 3; ext[1].Handle = (HANDLE)(LONG_PTR)-6;   /* NtCurrentThreadEffectiveToken() */
+        root = NULL;
+        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_SUCCESS);
+        if (root) pClose(root);
+        CHECKX(((unload_t)ntn("UnloadKey"))(&oa_tgt), ST_SUCCESS);
     } else if (!restore) {
-        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 1, KEY_READ, &root, NULL), ST_PRIVILEGE_NOT_HELD);
+        ext[1].Type = 3; ext[1].Handle = (HANDLE)(LONG_PTR)-4;
+        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_PRIVILEGE_NOT_HELD);
     }
     DeleteFileW(hive);
     CloseHandle(ev);
@@ -578,6 +636,8 @@ static void test_boot(void)
     INIT_US(val, L"1");
     memset(&empty, 0, sizeof empty);
     CHECKX(pSev(NULL, &val), ST_AV);
+    US_ odd_us = { 1, 2, nm.Buffer };   /* Minor 3: odd UNICODE_STRING.Length rejected */
+    CHECKX(pSev(&odd_us, &val), ST_INVALID_PARAMETER);
     US_ gnm = { 16, 16, (WCHAR *)guard_page };
     arm_guard(guard_page);
     CHECKX(pSev(&gnm, &val), ST_GUARD);
@@ -782,6 +842,11 @@ static void test_misc(HANDLE file)
     arm_guard(guard_page);
     CHECKX(pLpak((ULONG *)(guard_page + 1), NULL), ST_MISALIGNED);
     CHECKX(pLpak(NULL, (ULONG *)guard_page), ST_GUARD);
+    /* Minor 2: no partial write to private_ver when safe_mode probe fails */
+    ver = 0x12345678u;
+    arm_guard(guard_page);
+    CHECKX(pLpak(&ver, (ULONG *)guard_page), ST_GUARD);
+    CHECKX(ver, 0x12345678u);
 
     /* NtManageHotPatch */
     CHECKX(pMhp(11, buf, 16, &rl), ST_INVALID_INFO_CLASS);
@@ -790,6 +855,16 @@ static void test_misc(HANDLE file)
     CHECKX(rl, 0);
     arm_guard(guard_page);
     CHECKX(pMhp(2, guard_page, 16, NULL), ST_GUARD);
+    /* Minor 5: input-only classes read-probe (accept PAGE_READONLY), query classes write-probe */
+    void *ro_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(ro_page != NULL);
+    if (ro_page) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(ro_page, 4096, PAGE_READONLY, &oldp));
+        CHECKX(pMhp(0, ro_page, 16, NULL), ST_NOT_SUPPORTED);
+        CHECKX(pMhp(2, ro_page, 16, NULL), ST_AV);
+        VirtualFree(ro_page, 0, MEM_RELEASE);
+    }
 
     /* NtSetSystemPowerState: parameters, SeShutdownPrivilege, then never */
     CHECKX(pSsps(0, 1, 0), ST_INVALID_PARAMETER);
