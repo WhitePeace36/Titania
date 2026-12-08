@@ -517,9 +517,16 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
  * compositor keeps every GDI buffer; letting go releases them as wl_buffer.release would */
 bool tt_wl_test_hold(struct tt_wl_window *ww, bool hold)
 {
-    if (!ww || !wl.ok || !ww->surface) return false;
-    if (hold) { tt_wl_lock(); for (int i = 0; i < 3; i++) ww->gdi[i].busy++; tt_wl_unlock(); }
-    else for (int i = 0; i < 3; i++) gdi_buf_release(&ww->gdi[i], NULL);
+    if (!ww || !wl.ok) return false;
+    tt_wl_lock();
+    if (!ww->surface) { tt_wl_unlock(); return false; }
+    if (hold) {
+        for (int i = 0; i < 3; i++) ww->gdi[i].busy++;
+        tt_wl_unlock();
+        return true;
+    }
+    tt_wl_unlock();
+    for (int i = 0; i < 3; i++) gdi_buf_release(&ww->gdi[i], NULL);
     return true;
 }
 /* a pixel of the frame committed last (0xFFFFFFFF: none) */
@@ -1004,7 +1011,15 @@ void tt_wl::update_inhibit(struct tt_wl_window *ww)
 }
 /* test hooks: 0 no inhibitor, 1 inhibitor the compositor has not activated (yet), 2 active, 3 none: the
  * user deactivated it in this fullscreen session */
-int tt_wl_test_inhibit(struct tt_wl_window *ww) { return !ww ? 0 : ww->ksi ? (ww->ksi_active ? 2 : 1) : ww->ksi_revoked ? 3 : 0; }
+static int test_inhibit_locked(struct tt_wl_window *ww) { return !ww ? 0 : ww->ksi ? (ww->ksi_active ? 2 : 1) : ww->ksi_revoked ? 3 : 0; }
+int tt_wl_test_inhibit(struct tt_wl_window *ww)
+{
+    if (!ww) return 0;
+    tt_wl_lock();
+    int r = test_inhibit_locked(ww);
+    tt_wl_unlock();
+    return r;
+}
 /* under the lock: ww lost the keyboard. A deactivation that came in the same read was part of the
  * focus change (a compositor may send it before the leave), not the user's choice */
 void tt_wl::ksi_focus_lost(struct tt_wl_window *ww)
@@ -1012,7 +1027,7 @@ void tt_wl::ksi_focus_lost(struct tt_wl_window *ww)
     if (ww && ww->ksi_revoked && ww->ksi_revoke_batch == __atomic_load_n(&wl.batch, __ATOMIC_RELAXED)) ww->ksi_revoked = false;
 }
 /* test hook: the compositor deactivates ww's inhibitor (what its escape shortcut does), then the state;
- * leave: and the keyboard leaves ww in the same read */
+ * leave: and the keyboard leaves in the same read */
 int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave)
 {
     if (!ww) return 0;
@@ -1024,9 +1039,10 @@ int tt_wl_test_inhibit_deactivate(struct tt_wl_window *ww, bool leave)
         changed |= update_inhibit_locked(ww);
     }
     if (leave) { ksi_focus_lost(ww); changed |= update_inhibit_locked(ww); }
+    int r = test_inhibit_locked(ww);
     tt_wl_unlock();
     if (changed) flush();
-    return tt_wl_test_inhibit(ww);
+    return r;
 }
 
 /* ------------------------------------------------------------------ xdg-toplevel-icon-v1
@@ -1085,7 +1101,14 @@ static void apply_icon(struct tt_wl_window *ww)
     }
     if (ww->configured && ww->shown && ww->surface) wl_surface_commit(ww->surface);   /* double-buffered */
 }
-bool tt_wl_icon_known(struct tt_wl_window *ww) { return ww && ww->icon_images; }
+bool tt_wl_icon_known(struct tt_wl_window *ww)
+{
+    if (!ww) return false;
+    tt_wl_lock();
+    bool r = ww->icon_images != NULL;
+    tt_wl_unlock();
+    return r;
+}
 int tt_wl::icon_sets;   /* image sets alive (test hook: freed with their window) */
 void tt_wl_set_icon(struct tt_wl_window *ww, const std::vector<tt_wl_icon_image> &images)
 {
@@ -1562,6 +1585,7 @@ static void top_configure(void *d, struct xdg_toplevel *t, int32_t w, int32_t h,
         else if (*s >= 5 && *s <= 8) pending_tiled = true; /* XDG_TOPLEVEL_STATE_TILED_LEFT..BOTTOM */
     }
     tt_wl_lock();
+    if (!ww || !t || ww->top != t) { tt_wl_unlock(); return; }
     ww->pending_w = w; ww->pending_h = h;
     ww->pending_fs = pending_fs; ww->pending_max = pending_max; ww->pending_act = pending_act;
     ww->pending_tiled = pending_tiled;
@@ -1572,9 +1596,19 @@ static void top_close(void *d, struct xdg_toplevel *t)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     tt_wl_lock();
-    tt_window *win = ww ? ww->win : NULL;
+    tt_window *win = (ww && t && ww->top == t && ww->shown) ? ww->win : NULL;
     tt_wl_unlock();
     if (win) tt_user_on_close(win);
+}
+void tt_wl::test_stale_top_close(struct tt_wl_window *ww)
+{
+    if (!ww) return;
+    /* Deliver a stale xdg_toplevel.close (mismatched proxy) and, when hidden, current proxy: both must be ignored. */
+    top_close(ww, (struct xdg_toplevel *)(uintptr_t)0x1);
+    tt_wl_lock();
+    struct xdg_toplevel *cur = ww->shown ? NULL : ww->top;
+    tt_wl_unlock();
+    if (cur) top_close(ww, cur);
 }
 static void top_bounds(void *d, struct xdg_toplevel *t, int32_t w, int32_t h) {}
 static void top_caps(void *d, struct xdg_toplevel *t, struct wl_array *c) {}

@@ -52,6 +52,10 @@ dialogs = {}      # xdg_dialog_v1 id -> Top
 decos = {}        # zxdg_toplevel_decoration_v1 id -> Top
 sub_parent = {}   # wl_surface id (subsurface) -> parent wl_surface id
 vp_surf = {}      # wp_viewport id -> wl_surface id
+popups = {}       # xdg_popup id -> {'xdg', 'surf', 'parent_xdg', 'parent_layer', 'grab'}
+popup_grab_stack = []   # live grabbing xdg_popup ids, bottom to top
+layer_surfs = {}  # zwlr_layer_surface_v1 id -> wl_surface id
+surf_roles = {}   # wl_surface id -> 'toplevel' | 'popup' | 'layer'
 dialog_mgr = False
 
 # cursor / pointer protocol state
@@ -269,12 +273,62 @@ for raw in sys.stdin:
         xdg_surf[a[0][1]] = a[1][1]
         acked.discard(a[0][1])
     elif iface == 'xdg_surface' and req == 'get_toplevel':
+        sid = xdg_surf.get(oid)
+        if sid is not None and surf_roles.get(sid) not in (None, 'toplevel'):
+            failures.append(f'wl_surface#{sid} got xdg_toplevel after role {surf_roles[sid]}')
+        if sid is not None:
+            surf_roles[sid] = 'toplevel'
         t = Top(a[0][1], oid)
         tops[t.oid] = t
         order.append(t)
+    elif iface == 'xdg_surface' and req == 'get_popup':
+        pid = a[0][1]
+        px = a[1][1] if len(a) > 1 and a[1] is not None else None
+        sid = xdg_surf.get(oid)
+        if sid is not None and surf_roles.get(sid) not in (None, 'popup'):
+            failures.append(f'wl_surface#{sid} got xdg_popup after role {surf_roles[sid]}')
+        if sid is not None:
+            surf_roles[sid] = 'popup'
+        if px is not None and px not in xdg_surf:
+            failures.append(f'xdg_popup#{pid} created on dead/unknown parent xdg_surface#{px}')
+        popups[pid] = {'xdg': oid, 'surf': sid, 'parent_xdg': px, 'parent_layer': None, 'grab': False}
+    elif iface == 'zwlr_layer_shell_v1' and req == 'get_layer_surface':
+        ls = a[0][1]
+        sid = a[1][1]
+        if surf_roles.get(sid) not in (None, 'layer'):
+            failures.append(f'wl_surface#{sid} got layer_surface after role {surf_roles[sid]}')
+        surf_roles[sid] = 'layer'
+        layer_surfs[ls] = sid
+    elif iface == 'zwlr_layer_surface_v1' and req == 'get_popup':
+        pid = a[0][1]
+        if pid in popups:
+            popups[pid]['parent_layer'] = oid
+    elif iface == 'zwlr_layer_surface_v1' and req == 'destroy':
+        for cid, cp in list(popups.items()):
+            if cp['parent_layer'] == oid:
+                failures.append(f'zwlr_layer_surface_v1#{oid} destroyed with live child xdg_popup#{cid}')
+        layer_surfs.pop(oid, None)
+    elif iface == 'xdg_popup' and oid in popups:
+        if req == 'grab':
+            popups[oid]['grab'] = True
+            if oid not in popup_grab_stack:
+                popup_grab_stack.append(oid)
+        elif req == 'destroy':
+            if oid in popup_grab_stack and popup_grab_stack[-1] != oid:
+                failures.append(f'xdg_wm_base::not_the_topmost_popup: destroyed xdg_popup#{oid} while xdg_popup#{popup_grab_stack[-1]} is topmost')
+            px = popups[oid]['xdg']
+            for cid, cp in list(popups.items()):
+                if cid != oid and cp['parent_xdg'] == px:
+                    failures.append(f'xdg_popup#{oid} destroyed with live child xdg_popup#{cid}')
+            if oid in popup_grab_stack:
+                popup_grab_stack.remove(oid)
+            del popups[oid]
     elif iface == 'xdg_surface' and req == 'ack_configure':
         acked.add(oid)
     elif iface == 'xdg_surface' and req == 'destroy':
+        for cid, cp in list(popups.items()):
+            if cp['parent_xdg'] == oid:
+                failures.append(f'xdg_surface#{oid} destroyed with live child xdg_popup#{cid}')
         xdg_surf.pop(oid, None)
         acked.discard(oid)
     elif iface == 'wl_surface' and req == 'attach':
@@ -310,6 +364,7 @@ for raw in sys.stdin:
         cur_role_surfaces.discard(oid)
         surf_had_pre_role_commit.discard(oid)
         surf_last_bid.pop(oid, None)
+        surf_roles.pop(oid, None)
     elif iface == 'wl_subcompositor' and req == 'get_subsurface':
         sub_parent[a[1][1]] = a[2][1]
     elif iface == 'wp_viewporter' and req == 'get_viewport':

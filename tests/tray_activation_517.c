@@ -244,21 +244,41 @@ static void test_wayland_tray_popup(HWND tray_hwnd, NOTIFYICONDATAW *d)
         for (int i = 0; i < 40 && (hints(sub, 0x4A) & 4) == 0; i++) pump(25);
         int sub_st = hints(sub, 0x4A);
         CHECK((sub_st & 0x0B) == 0x0B);   /* is_popup | popup!=NULL | parent->is_layer */
+
+        /* Topic 522: 2nd-level nested #32768 submenu under layer-shell parent, plus hiding parent
+         * layer surface while nested child popups are still active (top-down teardown). */
+        HWND sub2 = CreateWindowExW(0, L"#32768", L"", WS_POPUP,
+                                    nx + 360, ny + 20, 120, 80, popup, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(sub2 != NULL);
+        ShowWindow(sub2, SW_SHOWNOACTIVATE);
+        for (int i = 0; i < 40 && (hints(sub2, 0x4A) & 4) == 0; i++) pump(25);
+        CHECK((hints(sub2, 0x4A) & 0x03) == 0x03);   /* is_popup | popup!=NULL */
+        /* Hide sub BEFORE sub2: top-down grab-stack teardown must unmap sub2 first */
         ShowWindow(sub, SW_HIDE);
         pump(50);
+        CHECK((hints(sub2, 0x4A) & 2) == 0 && (hints(sub, 0x4A) & 2) == 0);
+        /* Re-show sub & sub2, then hide parent layer surface directly while both are live */
+        ShowWindow(sub2, SW_HIDE);
+        ShowWindow(sub, SW_SHOWNOACTIVATE);
+        pump(50);
+        ShowWindow(sub2, SW_SHOWNOACTIVATE);
+        pump(50);
+        CHECK((hints(sub, 0x4A) & 2) != 0 && (hints(sub2, 0x4A) & 2) != 0);
+        ShowWindow(popup, SW_HIDE);
+        pump(100);
+        CHECK(hints(popup, 0x44) == 0);
+        CHECK((hints(sub2, 0x4A) & 2) == 0 && (hints(sub, 0x4A) & 2) == 0);
+        DestroyWindow(sub2);
         DestroyWindow(sub);
         pump(50);
-
-        /* Parent layer surface must still be alive and mapped after child popup teardown */
-        CHECK(hints(popup, 0x44) == 1);
     } else {
+        CHECK(hints(popup, 0x44) == 0);
+        ShowWindow(popup, SW_HIDE);
+        pump(100);
         CHECK(hints(popup, 0x44) == 0);
     }
 
-    /* Clean hide & destroy */
-    ShowWindow(popup, SW_HIDE);
-    pump(100);
-    CHECK(hints(popup, 0x44) == 0);
+    /* Clean destroy */
     DestroyWindow(popup);
     pump(50);
 

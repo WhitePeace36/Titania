@@ -1295,6 +1295,184 @@ static void test_proto_owned(void)
     pump_for(100);
 }
 
+/* Topic 522: xdg_popup top-down teardown (nested grabbing menus + tooltip, parent hide, parent destroy) */
+static void test_proto_popups(void)
+{
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSW tc = { 0 };
+    tc.lpfnWndProc = DefWindowProcW;
+    tc.hInstance = hi;
+    tc.lpszClassName = L"tooltips_class32";
+    RegisterClassW(&tc);
+
+    HWND p = CreateWindowExW(0, L"WlHints", L"popowner", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 300, 200, NULL, NULL, hi, NULL);
+    pump_for(300);
+    expect("popowner mapped=1");
+
+    /* 1. Nested grabbing popups + child tooltip: hide parent popup M1 before M2 and TT.
+     * wlproto.py enforces strict top-down teardown (no not_the_topmost_popup / live child xdg_popup). */
+    HWND m1 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 60, 60, 120, 100, p, NULL, hi, NULL);
+    ShowWindow(m1, SW_SHOWNOACTIVATE);
+    pump_for(100);
+    HWND m2 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 160, 70, 120, 100, p, NULL, hi, NULL);
+    ShowWindow(m2, SW_SHOWNOACTIVATE);
+    pump_for(100);
+    HWND tt = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"tooltips_class32", L"", WS_POPUP, 180, 90, 80, 24, m2, NULL, hi, NULL);
+    ShowWindow(tt, SW_SHOWNOACTIVATE);
+    pump_for(100);
+    ShowWindow(m1, SW_HIDE);
+    pump_for(100);
+    DestroyWindow(tt);
+    DestroyWindow(m2);
+    DestroyWindow(m1);
+    pump_for(50);
+
+    /* 2. Hide parent toplevel P while grabbing menu + nested submenu + tooltip are active */
+    HWND m3 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 60, 60, 120, 100, p, NULL, hi, NULL);
+    ShowWindow(m3, SW_SHOWNOACTIVATE);
+    pump_for(80);
+    HWND m4 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 160, 70, 120, 100, p, NULL, hi, NULL);
+    ShowWindow(m4, SW_SHOWNOACTIVATE);
+    pump_for(80);
+    HWND tt2 = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"tooltips_class32", L"", WS_POPUP, 80, 80, 90, 24, p, NULL, hi, NULL);
+    ShowWindow(tt2, SW_SHOWNOACTIVATE);
+    pump_for(80);
+    ShowWindow(p, SW_HIDE);
+    pump_for(150);
+    expect("popowner mapped=0");
+    DestroyWindow(tt2);
+    DestroyWindow(m4);
+    DestroyWindow(m3);
+
+    /* 3. Re-show P, open child popups, and DestroyWindow(P) while they are still shown */
+    ShowWindow(p, SW_SHOW);
+    pump_for(300);
+    expect("popowner mapped=1");
+    HWND m5 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 60, 60, 120, 100, p, NULL, hi, NULL);
+    ShowWindow(m5, SW_SHOWNOACTIVATE);
+    pump_for(80);
+    HWND tt3 = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"tooltips_class32", L"", WS_POPUP, 80, 80, 90, 24, p, NULL, hi, NULL);
+    ShowWindow(tt3, SW_SHOWNOACTIVATE);
+    pump_for(80);
+    DestroyWindow(p);
+    pump_for(150);
+    if (IsWindow(tt3)) DestroyWindow(tt3);
+    if (IsWindow(m5)) DestroyWindow(m5);
+    pump_for(50);
+}
+
+/* Topic 522: Wayland popup_done focus cleanup, hide during interactive grab, stale top_close */
+static int lc_close, lc_inact, lc_act, lc_cancel, lc_exitsizemove, lc_saw_grab;
+static BOOL lc_start_move;
+static LRESULT CALLBACK lc_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_CLOSE) { lc_close++; return 0; }
+    if (m == WM_ACTIVATE) {
+        if (LOWORD(wp) == WA_INACTIVE) lc_inact++;
+        else lc_act++;
+    }
+    if (m == WM_CANCELMODE) { lc_cancel++; return 0; }
+    if (m == WM_LBUTTONDOWN && lc_start_move) {
+        lc_start_move = FALSE;
+        SendMessageW(h, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        return 0;
+    }
+    if (m == WM_ENTERSIZEMOVE) SetTimer(h, 522, 60, NULL);
+    if (m == WM_TIMER && wp == 522) {
+        KillTimer(h, 522);
+        lc_saw_grab = (hints(h, 0x4C) & 0x200) != 0;
+        ShowWindow(h, SW_HIDE);
+        return 0;
+    }
+    if (m == WM_EXITSIZEMOVE) lc_exitsizemove++;
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void test_wayland_popup_lifecycle(void)
+{
+    HINSTANCE hi = GetModuleHandleW(NULL);
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = lc_proc; wc.hInstance = hi; wc.lpszClassName = L"WlHintsLc";
+    RegisterClassW(&wc);
+
+    HWND p = CreateWindowExW(0, L"WlHintsLc", L"lc_parent", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60, 60, 320, 220, NULL, NULL, hi, NULL);
+    CHECK(p != NULL);
+    pump_for(300);
+    hints(p, 12);   /* kb_enter(p) */
+    pump_for(50);
+    CHECK(hints(p, 10) == 1);
+
+    /* 1. popup_done without kb_enter(p): unmaps immediately and releases leaked focus */
+    HWND m1 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 80, 80, 120, 100, p, NULL, hi, NULL);
+    CHECK(m1 != NULL);
+    SetWindowLongPtrW(m1, GWLP_WNDPROC, (LONG_PTR)lc_proc);
+    ShowWindow(m1, SW_SHOWNOACTIVATE);
+    pump_for(150);
+    CHECK((hints(m1, 0x4A) & 3) == 3);
+    CHECK((hints(NULL, 0x4C) & 0xFF) == 1);
+    hints(p, 11);   /* kb_leave(p) while grabbing popup is active -> keyboard_grabbed_away */
+    CHECK((hints(NULL, 0x4C) & 0x100) != 0);
+    CHECK(hints(p, 10) == 1);
+    lc_inact = 0; lc_cancel = 0;
+    CHECK(hints(m1, 0x4B) == 0);   /* popup_done(m1) + flush batch */
+    CHECK((hints(m1, 0x4A) & 2) == 0);
+    CHECK((hints(NULL, 0x4C) & 0x1FF) == 0);
+    CHECK(hints(p, 10) == 0);
+    pump_for(100);
+    CHECK(lc_cancel >= 1);
+    CHECK(lc_inact >= 1);
+    DestroyWindow(m1);
+
+    /* 2. popup_done followed by kb_enter(p) in the same batch: parent stays focused with no spurious unfocus */
+    hints(p, 12);
+    pump_for(50);
+    CHECK(hints(p, 10) == 1);
+    HWND m2 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 80, 80, 120, 100, p, NULL, hi, NULL);
+    CHECK(m2 != NULL);
+    ShowWindow(m2, SW_SHOWNOACTIVATE);
+    pump_for(150);
+    CHECK((hints(NULL, 0x4C) & 0xFF) == 1);
+    hints(p, 11);
+    CHECK((hints(NULL, 0x4C) & 0x100) != 0);
+    lc_inact = 0;
+    CHECK(hints(m2, 0x4E) == 0);   /* popup_done(m2) without flushing batch yet */
+    hints(p, 12);                  /* kb_enter(p) in same batch returns focus to parent */
+    pump_for(100);
+    CHECK((hints(m2, 0x4A) & 2) == 0);
+    CHECK((hints(NULL, 0x4C) & 0x1FF) == 0);
+    CHECK(hints(p, 10) == 1);
+    CHECK(lc_inact == 0);
+    DestroyWindow(m2);
+
+    /* 3. Stale top_close ignored (mismatched proxy while shown, current proxy while hidden) */
+    lc_close = 0;
+    hints(p, 0x4D);
+    pump_for(50);
+    CHECK(lc_close == 0);
+    ShowWindow(p, SW_HIDE);
+    pump_for(100);
+    hints(p, 0x4D);
+    pump_for(50);
+    CHECK(lc_close == 0);
+    ShowWindow(p, SW_SHOW);
+    pump_for(250);
+
+    /* 4. Hide during interactive move grab clears wl.grab_ww and ends the modal loop (WM_EXITSIZEMOVE) */
+    BOOL (WINAPI *ptr)(HWND, int, int, UINT, BOOL, UINT) = (void *)GetProcAddress(GetModuleHandleW(L"user32.dll"), "TitaniaWlTestPointer");
+    if (ptr && ptr(p, 60, 60, 0, FALSE, 0)) {
+        lc_exitsizemove = 0; lc_saw_grab = 0;
+        ptr(p, 60, 60, 0x110, TRUE, 5220);
+        SendMessageW(p, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        CHECK(lc_saw_grab == 1);
+        CHECK(lc_exitsizemove >= 1);
+        CHECK((hints(p, 0x4C) & 0x200) == 0);
+        ptr(p, 60, 60, 0x110, FALSE, 5221);
+        pump_for(50);
+    }
+
+    DestroyWindow(p);
+    pump_for(50);
+}
+
 /* SDL3-style 32-bpp BITMAPV5HEADER BI_BITFIELDS custom cursor helper for proto checks */
 static HCURSOR make_proto_cursor(DWORD fill, DWORD hx, DWORD hy)
 {
@@ -1910,6 +2088,7 @@ int main(int argc, char **argv)
         pump_for(300);
         test_proto_reshow();
         test_proto_owned();
+        test_proto_popups();
         test_proto_cursor();
     } else if (wayland) {
         if (!fake || !warps || warps(NULL, NULL) < 0) { printf("FAIL: TITANIA_TEST_HOOKS=1 is needed\n"); return 1; }
@@ -1933,6 +2112,7 @@ int main(int argc, char **argv)
         test_icon_wayland();
         test_dialog();
         test_foreground_wayland();
+        test_wayland_popup_lifecycle();
         /* Deadlock SetWindowLong(strip WS_CAPTION) -> SetWindowPos(no SWP_FRAMECHANGED) WM_SIZE + fullscreen check */
         {
             int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);

@@ -544,7 +544,7 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
         kbd_ww = wl.keyboard_focus;
         kbd_win = kbd_ww ? kbd_ww->win : NULL;
         wl.keyboard_focus = NULL;
-        keyboard_grabbed_away = false;
+        clear_grab_focus_loss_locked();
         if (kbd_ww) ksi_focus_lost(kbd_ww);
         if (wl.xkb_state) { xkb_state_unref(wl.xkb_state); wl.xkb_state = NULL; }
         if (wl.keymap) { xkb_keymap_unref(wl.keymap); wl.keymap = NULL; }
