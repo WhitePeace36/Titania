@@ -293,7 +293,7 @@ tests/apiset_parity_447.c ^apiset_parity_447\b
 tests/sibling_sweep_455.c ^sibling_sweep_455\b
 src/atl.cpp             ^(p3_kernel_sat_445|export_parity|builtin)\b
 src/atlthunk.cpp        ^(p3_kernel_sat_445|i386_user_limit_500|export_parity|builtin)\b
-src/powrprof.cpp        ^(p3_kernel_sat_445|wtsapi|kernelext|export_parity|builtin)\b
+src/powrprof.cpp        ^(p3_kernel_sat_445|wtsapi|kernelext|export_parity|builtin|ntdll|ac_probes_527)\b
 src/p3_kernel_sat.cpp   ^(eat_sparse_p2_469|p3_kernel_sat_445|wtsapi|export_parity|builtin)\b
 tests/p3_kernel_sat_445.c ^p3_kernel_sat_445\b
 src/print_internal.h    ^(p3_ui_print_449|printing|export_parity|builtin)\b
@@ -433,3 +433,4 @@ tests/x64_thunk_prologue_516.c ^x64_thunk_prologue_516\b
 tests/ntdll_hook_space_518.c ^ntdll_hook_space_518\b
 tests/user32_docgaps.c ^user32_docgaps\b
 tests/user32_hooks.c ^user32_hooks\b
+tests/ac_probes_527.c ^ac_probes_527\b

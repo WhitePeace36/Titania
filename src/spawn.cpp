@@ -1884,6 +1884,9 @@ NTSTATUS probe_job_oa(const JOA *oa, probed_job_oa *out, bool capture_sd)
     if (capture_sd && out->oa.SecurityDescriptor) {
         if (!job_probe_sd_read(out->oa.SecurityDescriptor, &st)) return st;
     }
+    if (out->oa.SecurityQualityOfService) {
+        if (!tt_probe_read_range(out->oa.SecurityQualityOfService, 12 /* sizeof(SECURITY_QUALITY_OF_SERVICE) */, &st)) return st;
+    }
     if (out->local_oa.RootDirectory && is_pseudo_handle(out->local_oa.RootDirectory))
         return J_OBJECT_TYPE_MISMATCH;
     out->present = true;
@@ -2543,7 +2546,8 @@ NTSTATUS read_pp_buf(const void *base, bool normalized, const UNICODE_STRING &u,
         if (off > UINTPTR_MAX - (uintptr_t)base) return UP_ACCESS_VIOLATION;
         addr = (uintptr_t)base + off;
     }
-    if (!tt_mem_readable((const void *)addr, u.Length)) return UP_ACCESS_VIOLATION;
+    NTSTATUS pst = UP_ACCESS_VIOLATION;
+    if (!tt_probe_read_range((const void *)addr, u.Length, &pst)) return pst;
     ptr = (const uint8_t *)addr;
     return UP_SUCCESS;
 }
@@ -2575,8 +2579,9 @@ NTSTATUS read_pp_bytes(const void *base, bool normalized, const UNICODE_STRING &
 NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
 {
     out.clear();
+    NTSTATUS pst = UP_ACCESS_VIOLATION;
     if (env_size == 1) {
-        if (!tt_mem_readable(env, 1)) return UP_ACCESS_VIOLATION;
+        if (!tt_probe_read_range(env, 1, &pst)) return pst;
         out.assign(2, u'\0');
         return UP_SUCCESS;
     }
@@ -2593,7 +2598,7 @@ NTSTATUS read_pp_env(const void *env, SIZE_T env_size, ws &out)
         if (chunk > to_page) chunk = to_page;
         if (chunk < 2) chunk = 2;   /* straddles page boundary */
         if (chunk - 1 > UINTPTR_MAX - cur) return UP_ACCESS_VIOLATION;
-        if (!tt_mem_readable((const void *)cur, chunk)) return UP_ACCESS_VIOLATION;
+        if (!tt_probe_read_range((const void *)cur, chunk, &pst)) return pst;
         SIZE_T nchars = chunk / 2;
         for (SIZE_T i = 0; i < nchars; i++) {
             char16_t ch;
@@ -2799,57 +2804,55 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     KeepLastError keep;
 
     /* 1. Probe mandatory output pointers and CreateInfo */
-    if (!ProcessHandle || !tt_mem_writable(ProcessHandle, sizeof(HANDLE))) return UP_ACCESS_VIOLATION;
-    if (!ThreadHandle || !tt_mem_writable(ThreadHandle, sizeof(HANDLE))) return UP_ACCESS_VIOLATION;
-    if (!CreateInfo || !tt_mem_writable(CreateInfo, sizeof(PS_CREATE_INFO_))) return UP_ACCESS_VIOLATION;
+    NTSTATUS pst = UP_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(ProcessHandle, sizeof(HANDLE), &pst)) return pst;
+    if (!tt_probe_write_range(ThreadHandle, sizeof(HANDLE), &pst)) return pst;
+    if (!tt_probe_write_range(CreateInfo, sizeof(PS_CREATE_INFO_), &pst)) return pst;
 
     PS_CREATE_INFO_ ci = {};
     memcpy(&ci, CreateInfo, sizeof ci);
     if (ci.Size != sizeof(PS_CREATE_INFO_) || ci.State != PsCreateInitialState) return UP_INVALID_PARAMETER;
     USHORT prohibited_chars = (USHORT)(ci.InitState.InitFlags >> 16);
 
-    /* 2. Validate flags and optional OBJECT_ATTRIBUTES */
+    /* 2. Validate flags and optional OBJECT_ATTRIBUTES (including ObjectName & SecurityDescriptor) */
     if (ProcessFlags & ~UP_PROC_LEGAL_MASK) return UP_INVALID_PARAMETER;
     if (ThreadFlags & ~UP_THR_LEGAL_MASK) return UP_INVALID_PARAMETER;
 
-    bool proc_inherit = false, thread_inherit = false;
-    if (ProcessObjectAttributes) {
-        if (!tt_mem_readable(ProcessObjectAttributes, sizeof(JOA))) return UP_ACCESS_VIOLATION;
-        JOA oa = {};
-        memcpy(&oa, ProcessObjectAttributes, sizeof oa);
-        if (oa.Length != sizeof(JOA)) return UP_INVALID_PARAMETER;
-        proc_inherit = (oa.Attributes & J_OBJ_INHERIT) != 0;
-    }
-    if (ThreadObjectAttributes) {
-        if (!tt_mem_readable(ThreadObjectAttributes, sizeof(JOA))) return UP_ACCESS_VIOLATION;
-        JOA oa = {};
-        memcpy(&oa, ThreadObjectAttributes, sizeof oa);
-        if (oa.Length != sizeof(JOA)) return UP_INVALID_PARAMETER;
-        thread_inherit = (oa.Attributes & J_OBJ_INHERIT) != 0;
-    }
+    probed_job_oa proc_oa, thr_oa;
+    if (NTSTATUS st = probe_job_oa(ProcessObjectAttributes, &proc_oa, true)) return st;
+    if (NTSTATUS st = probe_job_oa(ThreadObjectAttributes, &thr_oa, true)) return st;
+    bool proc_inherit = proc_oa.present && (proc_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
+    bool thread_inherit = thr_oa.present && (thr_oa.local_oa.Attributes & J_OBJ_INHERIT) != 0;
 
-    /* 3. Validate and read RTL_USER_PROCESS_PARAMETERS */
+    /* 3. Validate and read RTL_USER_PROCESS_PARAMETERS (probe MIN_RUPP first so PAGE_GUARD is never swallowed) */
     if (!ProcessParameters) return UP_INVALID_PARAMETER;
     constexpr size_t MIN_RUPP = offsetof(UP_RUPP_, StartingX);
     constexpr size_t MID_RUPP = offsetof(UP_RUPP_, CurrentDirectores);
     UP_RUPP_ pp = {};
     size_t pp_avail = 0;
-    if (tt_mem_readable(ProcessParameters, sizeof(UP_RUPP_))) {
-        memcpy(&pp, ProcessParameters, sizeof(UP_RUPP_));
-        pp_avail = sizeof(UP_RUPP_);
-    } else if (tt_mem_readable(ProcessParameters, MID_RUPP)) {
-        memcpy(&pp, ProcessParameters, MID_RUPP);
-        pp_avail = MID_RUPP;
-    } else if (tt_mem_readable(ProcessParameters, MIN_RUPP)) {
-        memcpy(&pp, ProcessParameters, MIN_RUPP);
-        pp_avail = MIN_RUPP;
+    if (!tt_probe_read_range(ProcessParameters, MIN_RUPP, &pst)) return pst;
+    memcpy(&pp, ProcessParameters, MIN_RUPP);
+    pp_avail = MIN_RUPP;
+    if (pp.Length >= MIN_RUPP && pp.Length < sizeof(UP_RUPP_)) {
+        if (pp.Length > MIN_RUPP) {
+            if (!tt_probe_read_range((const uint8_t *)ProcessParameters + MIN_RUPP, pp.Length - MIN_RUPP, &pst))
+                return pst;
+            memcpy((uint8_t *)&pp + MIN_RUPP, (const uint8_t *)ProcessParameters + MIN_RUPP, pp.Length - MIN_RUPP);
+            pp_avail = pp.Length;
+        }
     } else {
-        return UP_ACCESS_VIOLATION;
-    }
-    /* Bound read fields by declared Length so older/shorter structs never read adjacent garbage */
-    if (pp.Length >= MIN_RUPP && pp.Length < pp_avail) {
-        memset((uint8_t *)&pp + pp.Length, 0, sizeof(UP_RUPP_) - pp.Length);
-        pp_avail = pp.Length;
+        if (tt_probe_read_range((const uint8_t *)ProcessParameters + MIN_RUPP, MID_RUPP - MIN_RUPP, &pst)) {
+            memcpy((uint8_t *)&pp + MIN_RUPP, (const uint8_t *)ProcessParameters + MIN_RUPP, MID_RUPP - MIN_RUPP);
+            pp_avail = MID_RUPP;
+            if (tt_probe_read_range((const uint8_t *)ProcessParameters + MID_RUPP, sizeof(UP_RUPP_) - MID_RUPP, &pst)) {
+                memcpy((uint8_t *)&pp + MID_RUPP, (const uint8_t *)ProcessParameters + MID_RUPP, sizeof(UP_RUPP_) - MID_RUPP);
+                pp_avail = sizeof(UP_RUPP_);
+            } else if (pst == (NTSTATUS)0x80000001u) {
+                return pst;
+            }
+        } else if (pst == (NTSTATUS)0x80000001u) {
+            return pst;
+        }
     }
     bool pp_norm = (pp.Flags & 1u) != 0;
     ws pp_curdir, pp_image, pp_cmd, pp_title;
@@ -2866,14 +2869,15 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
 
     /* 4. Validate and parse PS_ATTRIBUTE_LIST */
     if (!AttributeList) return UP_INVALID_PARAMETER;
-    if (!tt_mem_readable(AttributeList, sizeof(SIZE_T))) return UP_ACCESS_VIOLATION;
     SIZE_T total_len = 0;
-    memcpy(&total_len, AttributeList, sizeof total_len);
+    if (!tt_probe_read_val(&AttributeList->TotalLength, &total_len, &pst)) return pst;
     if (total_len < sizeof(SIZE_T) || (total_len - sizeof(SIZE_T)) % sizeof(PS_ATTRIBUTE_) != 0)
         return UP_INFO_LENGTH_MISMATCH;
     SIZE_T attr_count = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE_);
     if (attr_count > 256) return UP_INFO_LENGTH_MISMATCH;
-    if (!tt_mem_readable(AttributeList, total_len)) return UP_ACCESS_VIOLATION;
+    if (total_len > sizeof(SIZE_T) &&
+        !tt_probe_read_range((const uint8_t *)AttributeList + sizeof(SIZE_T), total_len - sizeof(SIZE_T), &pst))
+        return pst;
 
     bool has_image_name = false, has_parent = false, has_token = false, has_debug = false;
     bool has_std_info = false, has_req_machine = false, has_handle_list_attr = false;
@@ -2894,7 +2898,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         case UP_ATTR_IMAGE_NAME: {
             if (has_image_name) return UP_INVALID_PARAMETER;
             if (a.Size == 0 || a.Size > 0xFFFEu || (a.Size & 1)) return UP_OBJECT_NAME_INVALID;
-            if (!a.ValuePtr || !tt_mem_readable(a.ValuePtr, a.Size)) return UP_ACCESS_VIOLATION;
+            if (!tt_probe_read_range(a.ValuePtr, a.Size, &pst)) return pst;
             nt_image_name.resize(a.Size / 2);
             memcpy(nt_image_name.data(), a.ValuePtr, a.Size);
             has_image_name = true;
@@ -2902,22 +2906,22 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         }
         case UP_ATTR_CLIENT_ID: {
             if (a.Size < sizeof(CLIENT_ID_)) return UP_INFO_LENGTH_MISMATCH;
-            if (!a.ValuePtr || !tt_mem_writable(a.ValuePtr, sizeof(CLIENT_ID_))) return UP_ACCESS_VIOLATION;
-            if (a.ReturnLength && !tt_mem_writable(a.ReturnLength, sizeof(SIZE_T))) return UP_ACCESS_VIOLATION;
+            if (!tt_probe_write_range(a.ValuePtr, sizeof(CLIENT_ID_), &pst)) return pst;
+            if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
             out_cid.push_back({ a.ValuePtr, a.ReturnLength });
             break;
         }
         case UP_ATTR_TEB_ADDRESS: {
             if (a.Size < sizeof(void *)) return UP_INFO_LENGTH_MISMATCH;
-            if (!a.ValuePtr || !tt_mem_writable(a.ValuePtr, sizeof(void *))) return UP_ACCESS_VIOLATION;
-            if (a.ReturnLength && !tt_mem_writable(a.ReturnLength, sizeof(SIZE_T))) return UP_ACCESS_VIOLATION;
+            if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
+            if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
             out_teb.push_back({ a.ValuePtr, a.ReturnLength });
             break;
         }
         case UP_ATTR_IMAGE_INFO: {
             if (a.Size < sizeof(SECTION_IMAGE_INFORMATION_)) return UP_INFO_LENGTH_MISMATCH;
-            if (!a.ValuePtr || !tt_mem_writable(a.ValuePtr, sizeof(SECTION_IMAGE_INFORMATION_))) return UP_ACCESS_VIOLATION;
-            if (a.ReturnLength && !tt_mem_writable(a.ReturnLength, sizeof(SIZE_T))) return UP_ACCESS_VIOLATION;
+            if (!tt_probe_write_range(a.ValuePtr, sizeof(SECTION_IMAGE_INFORMATION_), &pst)) return pst;
+            if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
             out_img.push_back({ a.ValuePtr, a.ReturnLength });
             break;
         }
@@ -2926,6 +2930,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
             if (a.Size != sizeof(HANDLE)) return UP_INFO_LENGTH_MISMATCH;
             HANDLE parent = (HANDLE)a.Value;
             if (parent != (HANDLE)(LONG_PTR)-1) {
+                if (tt_is_pseudo_handle(parent)) return UP_OBJECT_TYPE_MISMATCH;
                 tt::Ref r = tt::handle(parent, 0);
                 if (!r) return UP_INVALID_HANDLE;
                 if (r->type != TT_OBJ_PROCESS) return UP_OBJECT_TYPE_MISMATCH;
@@ -2951,7 +2956,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         case UP_ATTR_HANDLE_LIST: {
             if (has_handle_list_attr) return UP_INVALID_PARAMETER;
             if (a.Size > 65536 || a.Size % sizeof(HANDLE) != 0) return UP_INFO_LENGTH_MISMATCH;
-            if (a.Size > 0 && (!a.ValuePtr || !tt_mem_readable(a.ValuePtr, a.Size))) return UP_ACCESS_VIOLATION;
+            if (a.Size > 0 && !tt_probe_read_range(a.ValuePtr, a.Size, &pst)) return pst;
             has_handle_list_attr = true;
             if (ProcessFlags & UP_PROC_INHERIT_HANDLES) {
                 has_handle_list = true;
@@ -2963,7 +2968,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         }
         case UP_ATTR_JOB_LIST: {
             if (a.Size > 65536 || a.Size % sizeof(HANDLE) != 0) return UP_INFO_LENGTH_MISMATCH;
-            if (a.Size > 0 && (!a.ValuePtr || !tt_mem_readable(a.ValuePtr, a.Size))) return UP_ACCESS_VIOLATION;
+            if (a.Size > 0 && !tt_probe_read_range(a.ValuePtr, a.Size, &pst)) return pst;
             size_t cnt = a.Size / sizeof(HANDLE);
             if (job_list.size() + cnt > 4096) return UP_INFO_LENGTH_MISMATCH;
             size_t old_n = job_list.size();
@@ -2974,9 +2979,8 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         case UP_ATTR_STD_HANDLE_INFO: {
             if (has_std_info) return UP_INVALID_PARAMETER;
             if (a.Size != sizeof(PS_STD_HANDLE_INFO_)) return UP_INFO_LENGTH_MISMATCH;
-            if (!a.ValuePtr || !tt_mem_readable(a.ValuePtr, sizeof(PS_STD_HANDLE_INFO_))) return UP_ACCESS_VIOLATION;
             PS_STD_HANDLE_INFO_ sh = {};
-            memcpy(&sh, a.ValuePtr, sizeof sh);
+            if (!tt_probe_read_val((const PS_STD_HANDLE_INFO_ *)a.ValuePtr, &sh, &pst)) return pst;
             if ((sh.Flags & 3u) >= 3u) return UP_INVALID_PARAMETER;
             std_handle_state = (int)(sh.Flags & 3u);
             has_std_info = true;

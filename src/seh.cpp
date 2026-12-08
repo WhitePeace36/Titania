@@ -2534,12 +2534,13 @@ extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg)
 }
 static WINAPI NTSTATUS tt_NtRaiseException(EXCEPTION_RECORD *rec, CONTEXT *ctx, BOOLEAN first_chance)
 {
-    if (!rec || !ctx) return (NTSTATUS)0xC0000005;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(rec, sizeof(EXCEPTION_RECORD), &pst)) return pst;
+    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
     EXCEPTION_RECORD local_rec;
     alignas(16) CONTEXT local_ctx;
-    if (!tt_seh_safe_read((uintptr_t)rec, &local_rec, sizeof local_rec) ||
-        !tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
-        return (NTSTATUS)0xC0000005;
+    memcpy(&local_rec, rec, sizeof local_rec);
+    memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (local_rec.NumberParameters > EXCEPTION_MAXIMUM_PARAMETERS) return (NTSTATUS)0xC000000D;
     if (first_chance) {
         dispatch_exception(&local_rec, &local_ctx);

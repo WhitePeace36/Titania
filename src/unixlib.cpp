@@ -233,10 +233,19 @@ static WINAPI NTSTATUS tt_NtCallbackReturn(void *ret, ULONG ret_len, NTSTATUS st
 {
     cb_frame *f = cb_top;
     if (!f) return ST_NO_CALLBACK_ACTIVE;
-    if (ret_len > cb_buf_size) { void *n = realloc(cb_buf, ret_len); if (!n) { status = ST_NO_MEMORY; ret_len = 0; } else { cb_buf = n; cb_buf_size = ret_len; } }
-    if (ret_len && ret) memcpy(cb_buf, ret, ret_len);
+    if (ret_len) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(ret, ret_len, &pst)) return pst;
+        if (ret_len > cb_buf_size) {
+            void *n = realloc(cb_buf, ret_len);
+            if (!n) return ST_NO_MEMORY;
+            cb_buf = n;
+            cb_buf_size = ret_len;
+        }
+        memcpy(cb_buf, ret, ret_len);
+    }
     f->ret = ret_len ? cb_buf : nullptr;
-    f->ret_len = ret && ret_len ? ret_len : 0;
+    f->ret_len = ret_len;
     f->status = status;
     tt_real_siglongjmp(f->jb, 1);
 }

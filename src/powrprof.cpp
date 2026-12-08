@@ -467,50 +467,60 @@ void fill_capabilities(SYSTEM_POWER_CAPABILITIES_ *cap)
 
 static WINAPI LONG tt_CallNtPowerInformation(int level, void *in, ULONG inl, void *out, ULONG outl)
 {
-    (void)in; (void)inl;
+    NTSTATUS pst = 0;
+    if (inl > 0 && !tt_probe_read_range(in, inl, &pst)) return (LONG)pst;
+    if (outl > 0 && !tt_probe_write_range(out, outl, &pst)) return (LONG)pst;
     switch (level) {
     case 11: { /* ProcessorInformation */
         long n = sysconf(_SC_NPROCESSORS_CONF);
         if (n < 1) n = 1;
         size_t need = (size_t)n * sizeof(PROC_POWER_INFO_);
         if (!out || outl < need) return (LONG)0xC0000023u; /* STATUS_BUFFER_TOO_SMALL */
-        if (!tt_mem_writable(out, need)) return (LONG)0xC0000005u; /* STATUS_ACCESS_VIOLATION */
-        PROC_POWER_INFO_ *p = (PROC_POWER_INFO_ *)out;
         for (long i = 0; i < n; i++) {
             std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/";
             long mx = read_sysfs_long(base + "cpuinfo_max_freq");
             long cur = read_sysfs_long(base + "scaling_cur_freq");
             long lim = read_sysfs_long(base + "scaling_max_freq");
-            p[i] = {};
-            p[i].Number = (ULONG)i;
-            p[i].MaxMhz = mx > 0 ? (ULONG)(mx / 1000) : 2000;
-            p[i].CurrentMhz = cur > 0 ? (ULONG)(cur / 1000) : p[i].MaxMhz;
-            p[i].MhzLimit = lim > 0 ? (ULONG)(lim / 1000) : p[i].MaxMhz;
-            p[i].MaxIdleState = 1;
+            PROC_POWER_INFO_ info = {};
+            info.Number = (ULONG)i;
+            info.MaxMhz = mx > 0 ? (ULONG)(mx / 1000) : 2000;
+            info.CurrentMhz = cur > 0 ? (ULONG)(cur / 1000) : info.MaxMhz;
+            info.MhzLimit = lim > 0 ? (ULONG)(lim / 1000) : info.MaxMhz;
+            info.MaxIdleState = 1;
+            memcpy((BYTE *)out + (size_t)i * sizeof(info), &info, sizeof(info));
         }
         return 0;
     }
-    case 14: case 15: /* LastWakeTime, LastSleepTime */
+    case 14: case 15: { /* LastWakeTime, LastSleepTime */
         if (!out || outl < 8) return (LONG)0xC0000023u;
-        if (!tt_mem_writable(out, 8)) return (LONG)0xC0000005u;
-        *(ULONGLONG *)out = 0;
+        ULONGLONG zero = 0;
+        memcpy(out, &zero, sizeof zero);
         return 0;
-    case 16: /* SystemExecutionState */
+    }
+    case 16: { /* SystemExecutionState */
         if (!out || outl < 4) return (LONG)0xC0000023u;
-        if (!tt_mem_writable(out, 4)) return (LONG)0xC0000005u;
-        *(ULONG *)out = 0x80000000u;
+        ULONG state = 0x80000000u;
+        memcpy(out, &state, sizeof state);
         return 0;
-    case 4: /* SystemPowerCapabilities */
+    }
+    case 4: { /* SystemPowerCapabilities */
         if (!out || outl < sizeof(SYSTEM_POWER_CAPABILITIES_)) return (LONG)0xC0000023u;
-        if (!tt_mem_writable(out, sizeof(SYSTEM_POWER_CAPABILITIES_))) return (LONG)0xC0000005u;
-        fill_capabilities((SYSTEM_POWER_CAPABILITIES_ *)out);
+        SYSTEM_POWER_CAPABILITIES_ cap;
+        fill_capabilities(&cap);
+        memcpy(out, &cap, sizeof cap);
         return 0;
-    case 5: /* SystemBatteryState */
+    }
+    case 5: { /* SystemBatteryState */
         if (!out) return (LONG)0xC000000Du;
-        if (outl && !tt_mem_writable(out, outl)) return (LONG)0xC0000005u;
-        memset(out, 0, outl);
-        if (outl >= 4) { ((BYTE *)out)[0] = 1; ((BYTE *)out)[1] = on_battery_machine(); }
+        if (outl) {
+            memset(out, 0, outl);
+            if (outl >= 4) {
+                BYTE hdr[2] = { 1, (BYTE)on_battery_machine() };
+                memcpy(out, hdr, sizeof hdr);
+            }
+        }
         return 0;
+    }
     }
     return (LONG)0xC000000Du; /* STATUS_INVALID_PARAMETER */
 }

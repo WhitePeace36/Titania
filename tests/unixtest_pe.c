@@ -28,6 +28,21 @@ static NTSTATUS WINAPI cb_ping(void *args, ULONG len)
 {
     NTSTATUS (WINAPI *ret)(void *, ULONG, NTSTATUS) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCallbackReturn");
     char reply[5] = "pong";
+    /* Topic 527: NtCallbackReturn must probe guest ret before memcpy/realloc (no host SIGSEGV,
+     * preserving STATUS_ACCESS_VIOLATION and STATUS_GUARD_PAGE_VIOLATION while leaving callback active). */
+    CHECK(ret(NULL, 16, 0x55) == (NTSTATUS)0xC0000005);
+    CHECK(ret((void *)(ULONG_PTR)0x1000, 16, 0x55) == (NTSTATUS)0xC0000005);
+    BYTE *gp = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(gp != NULL);
+    if (gp) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(gp, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(ret(gp, 16, 0x55) == (NTSTATUS)0x80000001);   /* STATUS_GUARD_PAGE_VIOLATION */
+        /* Cross-page straddle into PAGE_GUARD page 2 */
+        CHECK(VirtualProtect(gp + 4096, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp));
+        CHECK(ret(gp + 4092, 8, 0x55) == (NTSTATUS)0x80000001);
+        VirtualFree(gp, 0, MEM_RELEASE);
+    }
     /* review 88 L6: a callback that returns from inside an SEH frame (__try): the frame on its stack stays linked in
      * TEB.ExceptionList unless KeUserModeCallback restores the chain */
     struct { void *prev, *handler; } frame;
