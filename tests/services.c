@@ -739,8 +739,12 @@ static void test_kernel_driver(SC_HANDLE scm)
     CHECK(QueryServiceConfigW(drv, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof qbuf, &qneed) && !_wcsicmp(qc->lpBinaryPathName, L"\\??\\C:\\no_such_dir_524\\drv.sys"));
     SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_PATH_NOT_FOUND);
 
-    /* 4c. Unmapped NT paths must return ERROR_PATH_NOT_FOUND (never fall back to host CWD) */
-    const WCHAR *unmapped[] = { L"\\??\\PhysicalDrive0", L"\\??\\", L"\\??\\GLOBALROOT\\Device\\Null", L"\\Device\\Null" };
+    /* 4c. Unmapped NT paths must return ERROR_PATH_NOT_FOUND (never fall back to host CWD or C:\Device\...) */
+    const WCHAR *unmapped[] = {
+        L"\\??\\PhysicalDrive0", L"\\??\\", L"\\??\\GLOBALROOT\\Device\\Null", L"\\Device\\Null",
+        L"\\??\\Volume{00000000-0000-0000-0000-000000000000}\\foo.sys",
+        L"\\Device\\HarddiskVolume999\\foo.sys", L"\\Device\\HarddiskVolumeABC\\foo.sys"
+    };
     for (unsigned i = 0; i < sizeof unmapped / sizeof *unmapped; i++) {
         CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, unmapped[i], NULL, NULL, NULL, NULL, NULL, NULL));
         SetLastError(0xdeadbeef);
@@ -782,6 +786,10 @@ static void test_kernel_driver(SC_HANDLE scm)
     CreateDirectoryW(sys_drv_dir, NULL);
     swprintf(sys_drv_file, MAX_PATH, L"%ls\\t524_sys.sys", sys_drv_dir);
     if (write_minimal_pe(sys_drv_file, 0x8664, 0x020B, 0xF0, 0x40 + 24 + 0xF0)) {
+        /* Native 64-bit SCM has no Sysnative alias on either x64 or i386 WOW64 */
+        CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"C:\\Windows\\Sysnative\\drivers\\t524_sys.sys", NULL, NULL, NULL, NULL, NULL, NULL));
+        SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_PATH_NOT_FOUND);
+
         CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"%SystemRoot%\\System32\\drivers\\t524_sys.sys", NULL, NULL, NULL, NULL, NULL, NULL));
         CHECK(QueryServiceConfigW(drv, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof qbuf, &qneed) && !_wcsicmp(qc->lpBinaryPathName, L"\\SystemRoot\\System32\\drivers\\t524_sys.sys"));
         SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);

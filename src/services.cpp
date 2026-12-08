@@ -15,6 +15,7 @@
  * the SCM and to services follows their security descriptors (service_grant).
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -172,8 +173,7 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
 
     /* Unwrap NT/Win32 object namespace prefixes (\??\, \\?\, \DosDevices\, \GLOBAL??\, plus GLOBALROOT\). */
     bool explicit_nt = false;
-    bool verbatim = false;
-    if (!strncmp(p.c_str(), "\\\\?\\", 4)) { p = p.substr(4); explicit_nt = true; verbatim = true; }
+    if (!strncmp(p.c_str(), "\\\\?\\", 4)) { p = p.substr(4); explicit_nt = true; }
     else if (!strncmp(p.c_str(), "\\??\\", 4)) { p = p.substr(4); explicit_nt = true; }
     else if (!strncasecmp(p.c_str(), "\\DosDevices\\", 12)) { p = p.substr(12); explicit_nt = true; }
     else if (!strncasecmp(p.c_str(), "\\GLOBAL??\\", 10)) { p = p.substr(10); explicit_nt = true; }
@@ -191,12 +191,7 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
         return false;
     }
 
-    auto rewrite_sysnative = [](std::string &rel) {
-        if (!TT_64 && !strncasecmp(rel.c_str(), "windows\\sysnative\\", 18))
-            rel = std::string("windows\\system32\\") + rel.substr(18);
-    };
-
-    /* Map to a normalized, root-clamped Win32/device path that cannot traverse above drive_c or fall back to CWD. */
+    /* Map to a normalized, root-clamped Win32 drive path that cannot traverse above drive_c or fall back to CWD. */
     std::string win;
     if (!strncasecmp(p.c_str(), "UNC\\", 4)) {
         out_err = ERROR_PATH_NOT_FOUND;
@@ -208,41 +203,46 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
         size_t off = !strncasecmp(p.c_str(), "\\SystemRoot\\", 12) ? 12
                    : !strncasecmp(p.c_str(), "SystemRoot\\", 11) ? 11
                    : !strncasecmp(p.c_str(), "%SystemRoot%\\", 13) ? 13 : 9;
-        std::string rest = normalize_win_components(p.substr(off), !verbatim);
+        std::string rest = normalize_win_components(p.substr(off), true);
         if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
-        std::string full_rel = std::string("windows\\") + rest;
-        rewrite_sysnative(full_rel);
-        win = std::string("C:\\") + full_rel;
+        win = std::string("C:\\windows\\") + rest;
     } else if (p.size() >= 3 && isalpha((unsigned char)p[0]) && p[1] == ':' && p[2] == '\\') {
-        std::string rest = normalize_win_components(p.substr(3), !verbatim);
+        std::string rest = normalize_win_components(p.substr(3), true);
         if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
-        if (p[0] == 'C' || p[0] == 'c') rewrite_sysnative(rest);
         win = p.substr(0, 3) + rest;
     } else if ((!explicit_nt && !strncasecmp(p.c_str(), "\\Device\\HarddiskVolume", 22)) ||
                (explicit_nt && !strncasecmp(p.c_str(), "Device\\HarddiskVolume", 21))) {
         size_t base_off = explicit_nt ? 21 : 22;
         size_t sl = p.find('\\', base_off);
         if (sl == std::string::npos || sl == base_off) { out_err = ERROR_PATH_NOT_FOUND; return false; }
-        std::string rest = normalize_win_components(p.substr(sl + 1), !verbatim);
+        std::string vol_str = p.substr(base_off, sl - base_off);
+        if (vol_str[0] < '1' || vol_str[0] > '9') { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        for (char c : vol_str) if (c < '0' || c > '9') { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        std::string want = std::string("\\Device\\HarddiskVolume") + vol_str;
+        char letter = 0;
+        for (char l = 'A'; l <= 'Z'; l++) {
+            if (tt_fp::nt_volume(l) == want) { letter = l; break; }
+        }
+        if (!letter) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        std::string rest = normalize_win_components(p.substr(sl + 1), true);
         if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
-        win = std::string(explicit_nt ? "\\" : "") + p.substr(0, sl + 1) + rest;
+        win = std::string(1, letter) + ":\\" + rest;
     } else if (explicit_nt && !strncasecmp(p.c_str(), "Volume{", 7) && p.size() >= 45 && p[43] == '}' && p[44] == '\\') {
-        std::string rest = normalize_win_components(p.substr(45), !verbatim);
+        char letter = tt_fp::volume_letter(p.substr(6, 38));
+        if (!letter) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        std::string rest = normalize_win_components(p.substr(45), true);
         if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
-        win = std::string("\\\\?\\") + p.substr(0, 45) + rest;
+        win = std::string(1, letter) + ":\\" + rest;
     } else if (!explicit_nt && p[0] == '\\' && (p.size() < 2 || p[1] != '\\') && strncasecmp(p.c_str(), "\\Device\\", 8)) {
         /* Root-relative path on C: (e.g. \windows\system32\drivers\foo.sys) */
         std::string rest = normalize_win_components(p.substr(1), true);
         if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
-        rewrite_sysnative(rest);
         win = std::string("C:\\") + rest;
     } else if (!explicit_nt && p[0] != '\\' && !(p.size() >= 2 && p[1] == ':')) {
         /* Relative driver path (e.g. System32\drivers\foo.sys -> C:\windows\System32\drivers\foo.sys) */
         std::string rest = normalize_win_components(p, true);
         if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
-        std::string full_rel = std::string("windows\\") + rest;
-        rewrite_sysnative(full_rel);
-        win = std::string("C:\\") + full_rel;
+        win = std::string("C:\\windows\\") + rest;
     } else {
         /* Unmapped NT namespace object (\??\PhysicalDrive0, \??\, \Device\Null, bare drive "C:", etc.) */
         out_err = ERROR_PATH_NOT_FOUND;
@@ -259,7 +259,7 @@ bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWO
     std::string up = u;
     free(u);
     while (up.size() > 1 && up.back() == '/') up.pop_back();
-    if (up.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+    if (up.empty() || up[0] != '/') { out_err = ERROR_PATH_NOT_FOUND; return false; }
     struct stat st;
     if (!stat(up.c_str(), &st)) {
         if (!S_ISREG(st.st_mode)) { out_err = ERROR_ACCESS_DENIED; return false; }
