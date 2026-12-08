@@ -659,7 +659,10 @@ tt___chkstk_end:
 tt_manual_builtin_tramp:
     .cfi_startproc
     pushq %rbp                         /* [rbp] = guest rbp; manual_builtin_frame *f is at 8(%rbp) */
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     pushq %rax                         /* -8(%rbp)  */
     pushq %rcx                         /* -16(%rbp) */
     pushq %rdx                         /* -24(%rbp) */
@@ -687,6 +690,8 @@ tt_manual_builtin_tramp:
     popq %rcx
     popq %rax
     popq %rbp
+    .cfi_restore %rbp
+    .cfi_def_cfa %rsp, 8
     addq $16, %rsp                     /* point %rsp at f->rip (40-byte iretq frame) */
     iretq
     .cfi_endproc

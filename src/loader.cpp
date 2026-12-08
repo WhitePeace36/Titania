@@ -2064,7 +2064,10 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
         for (size_t i = 0; i < dl; i++) lname[i] = (char)tolower((unsigned char)dll[i]);
     if (!lname[0]) return 0;
     if (!strcmp(lname, "win32u")) tt_win32u_init();
-    builtin_layout L = layout_of(lname, true);
+    uint32_t rsrc_sz = (nt->OptionalHeader.NumberOfRvaAndSizes > DIR_RESOURCE &&
+                        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size <= size)
+                       ? nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size : 0;
+    builtin_layout L = layout_of(lname, true, rsrc_sz);
     if (!L.dir) return 0;
     /* from here it is one: filled cleanly or refused */
     if ((table_rva & 0xFFF) || table_rva > size || table_size > size - table_rva) return -1;
@@ -2099,7 +2102,7 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
      * call (a hook engine patching up to 24 bytes, Topic 525); f itself for anything else (the caller checks FF 25) */
     auto jmp_at = [&](uint32_t f) -> uint32_t {
 #ifdef __x86_64__
-        static_assert(K32_BODY_JMP == NT_BODY_JMP, "one head length for thunks and kernel32's body");
+        static_assert((uint32_t)K32_BODY_JMP == (uint32_t)NT_BODY_JMP, "one head length for thunks and kernel32's body");
         if (f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) return f + K32_BODY_JMP;
 #endif
         if (f <= size - (NT_BODY_JMP + 6) && (!memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP) || entry_at(f))) return f + NT_BODY_JMP;
@@ -2265,8 +2268,10 @@ static uint8_t *manual_builtin_image(uintptr_t slot, size_t *size)
         for (int i = 0; i < nt->FileHeader.NumberOfSections && !in_data; i++)
             in_data = !memcmp(sec[i].Name, ".data", 6) && slot - p >= sec[i].VirtualAddress && slot - p + 8 <= (uint64_t)sec[i].VirtualAddress + sec[i].VirtualSize;
         if (!in_data) continue;
+        bool readable = true;
         for (size_t at = 0x1000; at < img; at += 0x1000)   /* builtin_view_fill reads anywhere in [p, p + img) */
-            if (!tt_peek_u8(b + at, &b0)) return nullptr;
+            if (!tt_peek_u8(b + at, &b0)) { readable = false; break; }
+        if (!readable) continue;
         *size = img;
         return (uint8_t *)p;
     }

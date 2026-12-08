@@ -323,7 +323,7 @@ static void test_kernel32_manual(void)
     manual_img_free(&img);
 }
 
-/* 4: Manually mapped ntdll.dll — RtlNtStatusToDosError */
+/* 4: Manually mapped ntdll.dll — RtlNtStatusToDosError + nt_body threadpool slots (.data+0x08 / +0x10) */
 static void test_ntdll_manual(void)
 {
     printf("ntdll\n");
@@ -331,12 +331,19 @@ static void test_ntdll_manual(void)
     CHECK(manual_map_sys_dll("ntdll.dll", 0, 0, &img));
     if (!img.base) return;
 
+    CHECK(img.data_ptr != NULL && img.data_size >= 0x30);
+    const uint64_t *nt_slots = (const uint64_t *)(const void *)img.data_ptr;
+    /* Before fill, all 6 nt_body pointer slots (0x00..0x28), including TppWorkerThread (0x08) & TppWaiterpThread (0x10), hold SENTINEL */
+    for (int i = 0; i < 6; i++) CHECK(nt_slots[i] == SENTINEL);
+
     typedef ULONG (NTAPI *fn_RtlNtStatusToDosError)(NTSTATUS);
     fn_RtlNtStatusToDosError pConv = (fn_RtlNtStatusToDosError)manual_find_export(&img, "RtlNtStatusToDosError");
     CHECK(pConv != NULL);
     if (pConv) {
         CHECK(pConv((NTSTATUS)0xC0000005) == ERROR_NOACCESS);
         CHECK(pConv((NTSTATUS)0x00000000) == ERROR_SUCCESS);
+        /* After fill, all 6 nt_body slots including .data+0x08 (TppWorkerThread) and .data+0x10 (TppWaiterpThread) are populated */
+        for (int i = 0; i < 6; i++) CHECK(nt_slots[i] != SENTINEL && nt_slots[i] != 0);
     }
     manual_img_free(&img);
 }
