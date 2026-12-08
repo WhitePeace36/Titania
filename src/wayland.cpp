@@ -764,6 +764,7 @@ static void *event_thread(void *p)
                 wl_input_batch_scope batch;
                 int dp = wl_display_dispatch_pending(wl.display);
                 flush_pointer_rel();
+                flush_layer_kb_leaves();
                 if (dp < 0) { dead = true; break; }
             }
             if (dead) break;
@@ -803,6 +804,7 @@ static void *event_thread(void *p)
             wl_input_batch_scope batch;
             pending = wl_display_dispatch_pending(wl.display);
             flush_pointer_rel();
+            flush_layer_kb_leaves();
         }
         drain_deferred();
         if (pending < 0 || (fds[0].revents & (POLLERR | POLLHUP))) break;

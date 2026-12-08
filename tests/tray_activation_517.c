@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
+#include <commctrl.h>
 #include <shellapi.h>
 
 static int fails;
@@ -198,6 +199,60 @@ static void test_wayland_tray_popup(HWND tray_hwnd, NOTIFYICONDATAW *d)
     if (has_activation) {
         CHECK(hints(NULL, 0x40) > used0);
         CHECK(hints(NULL, 0x41) == 0);
+    }
+
+    /* Regression test (Finding #1): hide and re-show the SAME layer-shell tray popup HWND cleanly
+     * without hitting zwlr_layer_shell_v1::error::already_constructed or buffer-at-creation errors. */
+    ShowWindow(popup, SW_HIDE);
+    pump(100);
+    CHECK(hints(popup, 0x44) == 0);
+
+    trigger(d, L"reset");   /* change tip so the second tok_ctx emits NewTitle */
+    trigger(d, L"tok_ctx");
+    CHECK(wait_for(3, 5000));
+    ShowWindow(popup, SW_SHOWNOACTIVATE);
+    pump(150);
+    if (has_layer == 1) {
+        CHECK(hints(popup, 0x44) == 1);
+        int pos2 = hints(popup, 0x46);
+        int sz2 = hints(popup, 0x47);
+        int nx = px > 40 ? px - 40 : px + 20;
+        int ny = py > 30 ? py - 30 : py + 20;
+        CHECK((short)(pos2 & 0xFFFF) == nx && (short)((pos2 >> 16) & 0xFFFF) == ny);
+        CHECK((short)(sz2 & 0xFFFF) == 260 && (short)((sz2 >> 16) & 0xFFFF) == 280);
+
+        /* Regression test (Finding #4b): child tooltips_class32 and #32768 xdg_popups owned by an
+         * active layer-shell tray popup must attach via zwlr_layer_surface_v1.get_popup and configure
+         * cleanly on KWin without protocol errors. */
+        InitCommonControls();
+        HWND tip = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"tooltips_class32", L"Tip",
+                                   WS_POPUP, nx + 20, ny + 20, 120, 28, popup, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(tip != NULL);
+        ShowWindow(tip, SW_SHOWNOACTIVATE);
+        for (int i = 0; i < 40 && (hints(tip, 0x4A) & 4) == 0; i++) pump(25);
+        int tip_st = hints(tip, 0x4A);
+        CHECK((tip_st & 0x0F) == 0x0F);   /* is_popup | popup!=NULL | configured | parent->is_layer */
+        ShowWindow(tip, SW_HIDE);
+        pump(50);
+        DestroyWindow(tip);
+        pump(50);
+
+        HWND sub = CreateWindowExW(0, L"#32768", L"", WS_POPUP,
+                                   nx + 240, ny + 10, 140, 100, popup, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(sub != NULL);
+        ShowWindow(sub, SW_SHOWNOACTIVATE);
+        for (int i = 0; i < 40 && (hints(sub, 0x4A) & 4) == 0; i++) pump(25);
+        int sub_st = hints(sub, 0x4A);
+        CHECK((sub_st & 0x0B) == 0x0B);   /* is_popup | popup!=NULL | parent->is_layer */
+        ShowWindow(sub, SW_HIDE);
+        pump(50);
+        DestroyWindow(sub);
+        pump(50);
+
+        /* Parent layer surface must still be alive and mapped after child popup teardown */
+        CHECK(hints(popup, 0x44) == 1);
+    } else {
+        CHECK(hints(popup, 0x44) == 0);
     }
 
     /* Clean hide & destroy */

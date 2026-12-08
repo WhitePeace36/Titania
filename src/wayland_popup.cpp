@@ -20,7 +20,7 @@ static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, 
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_window *win = NULL;
-    int px = 0, py = 0;
+    int px = 0, py = 0, rw = w, rh = h;
     tt_wl_lock();
     /* a configure for an older placement than the last one asked for is stale; tooltips (no input)
      * keep the place the application gave them: a quickly moved tooltip (tracking) could otherwise
@@ -28,10 +28,21 @@ static void popup_configure(void *d, struct xdg_popup *p, int32_t x, int32_t y, 
     if (ww->popup == p && ww->win && ww->parent && ww->parent->win && ww->repositioned_token == ww->reposition_token && ww->grab) {
         if (w > 0 && h > 0) { ww->surf_w = w; ww->surf_h = h; }
         RECT pr; tt_window_surface_rect(ww->parent->win, &pr);
-        win = ww->win; px = pr.left + x; py = pr.top + y;
+        double inv_x = 1.0, inv_y = 1.0;
+        if (ww->parent->is_layer) {
+            int paw = ww->parent->app_w > 0 ? ww->parent->app_w : (pr.right - pr.left);
+            int pah = ww->parent->app_h > 0 ? ww->parent->app_h : (pr.bottom - pr.top);
+            if (ww->parent->surf_w > 0 && paw > 0) inv_x = (double)paw / (double)ww->parent->surf_w;
+            if (ww->parent->surf_h > 0 && pah > 0) inv_y = (double)pah / (double)ww->parent->surf_h;
+        }
+        win = ww->win;
+        px = pr.left + (int)lround(x * inv_x);
+        py = pr.top + (int)lround(y * inv_y);
+        rw = (int)lround(w * inv_x);
+        rh = (int)lround(h * inv_y);
     }
     tt_wl_unlock();
-    if (win) tt_user_on_popup_configure(win, px, py, w, h);
+    if (win) tt_user_on_popup_configure(win, px, py, rw, rh);
 }
 static void popup_done(void *d, struct xdg_popup *p)
 {
@@ -58,17 +69,28 @@ static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
 }
 static const struct xdg_surface_listener popup_surface_listener = { popup_xdg_configure };
 
-static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww)
+static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_out = NULL, int *sh_out = NULL)
 {
     RECT me, pr;
     tt_window_surface_rect(ww->win, &me);
     tt_window_surface_rect(ww->parent->win, &pr);
     int pw = ww->parent->surf_w > 0 ? ww->parent->surf_w : 1, ph = ww->parent->surf_h > 0 ? ww->parent->surf_h : 1;
-    int x = me.left - pr.left, y = me.top - pr.top;
+    double sx = 1.0, sy = 1.0;
+    if (ww->parent->is_layer) {
+        int paw = ww->parent->app_w > 0 ? ww->parent->app_w : (pr.right - pr.left);
+        int pah = ww->parent->app_h > 0 ? ww->parent->app_h : (pr.bottom - pr.top);
+        if (paw > 0) sx = (double)pw / (double)paw;
+        if (pah > 0) sy = (double)ph / (double)pah;
+    }
+    int x = (int)lround((me.left - pr.left) * sx), y = (int)lround((me.top - pr.top) * sy);
+    int sw = std::max(1, (int)lround((ww->app_w > 0 ? ww->app_w : 1) * sx));
+    int sh = std::max(1, (int)lround((ww->app_h > 0 ? ww->app_h : 1) * sy));
+    if (sw_out) *sw_out = sw;
+    if (sh_out) *sh_out = sh;
     /* the anchor point must lie on the parent; past its edges the offset carries the rest */
     int ax = x < 0 ? 0 : x >= pw ? pw - 1 : x, ay = y < 0 ? 0 : y >= ph ? ph - 1 : y;
     struct xdg_positioner *pos = xdg_wm_base_create_positioner(wl.wm_base);
-    xdg_positioner_set_size(pos, ww->app_w > 0 ? ww->app_w : 1, ww->app_h > 0 ? ww->app_h : 1);
+    xdg_positioner_set_size(pos, sw, sh);
     /* a drop-down right below its owner (a combo box's list, a menu bar's menu): anchored to the
      * owner's rectangle, so a flip for lack of room puts it above the owner instead of over it */
     if (ww->grab && ww->win->owner) {
@@ -76,7 +98,8 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww)
         static gwr_t gwr = (gwr_t)tt_builtin_lookup("user32", "GetWindowRect");
         RECT o;
         if (gwr && gwr(ww->win->owner, &o)) {
-            int ox = o.left - pr.left, oy = o.top - pr.top, ow = o.right - o.left, oh = o.bottom - o.top;
+            int ox = (int)lround((o.left - pr.left) * sx), oy = (int)lround((o.top - pr.top) * sy);
+            int ow = (int)lround((o.right - o.left) * sx), oh = (int)lround((o.bottom - o.top) * sy);
             if (abs(x - ox) <= 4 && abs(y - (oy + oh)) <= 4 && ow > 0 && oh > 0 && ox >= 0 && oy >= 0 && ox + ow <= pw && oy + oh <= ph) {
                 xdg_positioner_set_anchor_rect(pos, ox, oy, ow, oh);
                 xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
@@ -105,8 +128,10 @@ struct tt_wl_window *tt_wl_create_popup(tt_window *w, struct tt_wl_window *paren
 }
 static void popup_map(struct tt_wl_window *ww)
 {
-    if (!ww->parent || !ww->parent->xdg) return;
     if (ww->grab && ngrab && grab_stack[ngrab - 1] != ww) ww->parent = grab_stack[ngrab - 1];   /* nested menus */
+    if (!ww->parent) return;
+    bool parent_layer = ww->parent->is_layer && ww->parent->layer_surf != NULL;
+    if (!parent_layer && !ww->parent->xdg) return;
     if (!ww->surface) {
         ww->surface = wl_compositor_create_surface(wl.compositor);
         wl_surface_set_user_data(ww->surface, ww);
@@ -119,9 +144,16 @@ static void popup_map(struct tt_wl_window *ww)
     }
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     xdg_surface_add_listener(ww->xdg, &popup_surface_listener, ww);
-    struct xdg_positioner *pos = popup_positioner(ww);
+    int sw = ww->app_w > 0 ? ww->app_w : 1, sh = ww->app_h > 0 ? ww->app_h : 1;
+    struct xdg_positioner *pos = popup_positioner(ww, &sw, &sh);
+    ww->surf_w = sw; ww->surf_h = sh;
     ww->repositioned_token = ww->reposition_token;   /* a new popup: its first configure is current */
-    ww->popup = xdg_surface_get_popup(ww->xdg, ww->parent->xdg, pos);
+    if (parent_layer) {
+        ww->popup = xdg_surface_get_popup(ww->xdg, NULL, pos);
+        zwlr_layer_surface_v1_get_popup(ww->parent->layer_surf, ww->popup);
+    } else {
+        ww->popup = xdg_surface_get_popup(ww->xdg, ww->parent->xdg, pos);
+    }
     xdg_positioner_destroy(pos);
     xdg_popup_add_listener(ww->popup, &popup_listener, ww);
     if (ww->grab && wl.seat) {
@@ -151,7 +183,9 @@ void tt_wl_popup_update(struct tt_wl_window *ww)
     ww->surf_w = ww->app_w; ww->surf_h = ww->app_h;
     if (ww->shown && ww->popup && ww->parent && ww->parent->win) {
         if (xdg_popup_get_version(ww->popup) >= XDG_POPUP_REPOSITION_SINCE_VERSION) {
-            struct xdg_positioner *pos = popup_positioner(ww);
+            int sw = ww->app_w, sh = ww->app_h;
+            struct xdg_positioner *pos = popup_positioner(ww, &sw, &sh);
+            ww->surf_w = sw; ww->surf_h = sh;
             xdg_popup_reposition(ww->popup, pos, ++ww->reposition_token);
             xdg_positioner_destroy(pos);
         } else if (!ww->grab) { popup_unmap(ww); popup_map(ww); }   /* old compositors: map it again */
@@ -307,6 +341,7 @@ static void layer_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t 
 static void layer_closed(void *d, struct zwlr_layer_surface_v1 *ls)
 {
     struct tt_wl_window *ww = (struct tt_wl_window *)d;
+    int lost = 0;
     tt_wl_lock();
     tt_window *win = (ww && ww->layer_surf == ls) ? ww->win : NULL;
     if (ww && ww->layer_surf == ls) {
@@ -316,9 +351,15 @@ static void layer_closed(void *d, struct zwlr_layer_surface_v1 *ls)
         ww->is_layer = false;
         ww->shown = false;
         ww->configured = false;
+        pres_defer_remove(ww);
+        update_inhibit_locked(ww);
+        if (ww->surface) lost = replace_surface(ww, false);
+        else update_constraint();
     }
     tt_wl_unlock();
     wl_mark_flush();
+    if (win && (lost & 1)) { tt_user_on_pointer_enter(win, false); tt_user_on_pointer_buttons_lost(); }
+    if (win && (lost & 2)) tt_user_on_focus(win, false);
     if (win) tt_user_on_popup_done(win);
 }
 static const struct zwlr_layer_surface_v1_listener layer_surface_listener = { layer_configure, layer_closed };
@@ -380,6 +421,7 @@ static bool compute_layer_geom(struct tt_wl_window *ww, struct wl_output **out_o
 static bool should_use_layer(struct tt_wl_window *ww, struct wl_output **out_out, int *mon_out, int *lx_out, int *ly_out, int *lw_out, int *lh_out)
 {
     if (!wl.layer_shell || !ww || !ww->win || ww->is_popup) return false;
+    if (ww->win->minimized || ww->win->fullscreen || ww->fullscreen) return false;
     if (!tray_menu_pending() && nlayer == 0) return false;
     DWORD style = ww->win->style, ex = ww->win->exstyle;
     /* unowned (no visible/mapped Wayland owner) borderless tool popup: WS_POPUP, !WS_CHILD, !WS_DLGFRAME/WS_CAPTION, WS_EX_TOOLWINDOW */
@@ -400,6 +442,7 @@ static void create_layer_role(struct tt_wl_window *ww, struct wl_output *target_
     ww->layer_x = lx; ww->layer_y = ly;
     ww->layer_w = lw; ww->layer_h = lh;
     ww->surf_w = lw; ww->surf_h = lh;
+    if (ww->in_on) send_input_region(ww);
     ww->layer_surf = zwlr_layer_shell_v1_get_layer_surface(wl.layer_shell, ww->surface, target_out,
                                                            ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "titania-tray-menu");
     zwlr_layer_surface_v1_add_listener(ww->layer_surf, &layer_surface_listener, ww);
@@ -415,19 +458,39 @@ static void create_layer_role(struct tt_wl_window *ww, struct wl_output *target_
     TT_TRACE("wayland: layer_surface hwnd=%p pos=(%d,%d) size=%dx%d mon=%d\n", ww->win ? ww->win->hwnd : NULL, lx, ly, lw, lh, mon_idx);
 }
 
-bool tt_wl_layer_update(struct tt_wl_window *ww)
+static bool layer_update_locked(struct tt_wl_window *ww, int *lost_out, tt_window **win_out, bool *sent_out)
 {
-    if (!ww || !wl.ok) return false;
-    tt_wl_lock();
-    if (!ww->is_layer || !ww->layer_surf || !ww->win) { tt_wl_unlock(); return false; }
+    if (!ww->is_layer || !ww->layer_surf || !ww->win) return false;
     RECT sr;
     tt_window_surface_rect(ww->win, &sr);
+    int old_app_w = ww->app_w, old_app_h = ww->app_h;
     ww->app_w = std::max(1, (int)(sr.right - sr.left));
     ww->app_h = std::max(1, (int)(sr.bottom - sr.top));
+    bool app_changed = (ww->app_w != old_app_w || ww->app_h != old_app_h);
+    struct wl_output *target_out = NULL;
     int lx = ww->layer_x, ly = ww->layer_y, lw = ww->layer_w, lh = ww->layer_h, mon = ww->layer_mon;
-    if (compute_layer_geom(ww, NULL, &mon, &lx, &ly, &lw, &lh)) {
+    if (compute_layer_geom(ww, &target_out, &mon, &lx, &ly, &lw, &lh)) {
+        if (mon != ww->layer_mon && target_out) {
+            layer_remove(ww);
+            zwlr_layer_surface_v1_destroy(ww->layer_surf);
+            ww->layer_surf = NULL;
+            ww->is_layer = false;
+            ww->configured = false;
+            pres_defer_remove(ww);
+            int lost = ww->surface ? replace_surface(ww, false) : 0;
+            if (!ww->surface) create_bare_surface(ww, false);
+            if (ww->surface) {
+                create_layer_role(ww, target_out, mon, lx, ly, lw, lh);
+                if (ww->shown) wl_surface_commit(ww->surface);
+            }
+            if (lost_out) *lost_out = lost;
+            if (win_out) *win_out = ww->win;
+            if (sent_out) *sent_out = true;
+            return true;
+        }
         bool dirty = false;
-        if (lw != ww->layer_w || lh != ww->layer_h) {
+        bool size_changed = (lw != ww->layer_w || lh != ww->layer_h);
+        if (size_changed) {
             zwlr_layer_surface_v1_set_size(ww->layer_surf, (uint32_t)lw, (uint32_t)lh);
             ww->layer_w = lw; ww->layer_h = lh;
             ww->surf_w = lw; ww->surf_h = lh;
@@ -438,16 +501,40 @@ bool tt_wl_layer_update(struct tt_wl_window *ww)
             ww->layer_x = lx; ww->layer_y = ly;
             dirty = true;
         }
-        if (ww->configured && ww->shown && ww->surface) {
-            update_vk_viewport(ww);
-            attach_background(ww);
-            wl_surface_commit(ww->surface);
-        } else if (dirty && ww->shown && ww->surface) {
-            wl_surface_commit(ww->surface);
+        if ((size_changed || app_changed) && ww->in_on) {
+            send_input_region(ww);
+            dirty = true;
+        }
+        if (dirty || app_changed) {
+            if (ww->configured && ww->shown && ww->surface) {
+                update_vk_viewport(ww);
+                attach_background(ww);
+                sync_gl_children(ww, false);
+                update_constraint(ww);
+                wl_surface_commit(ww->surface);
+                if (sent_out) *sent_out = true;
+            } else if (ww->shown && ww->surface) {
+                wl_surface_commit(ww->surface);
+                if (sent_out) *sent_out = true;
+            }
         }
     }
+    return true;
+}
+
+bool tt_wl_layer_update(struct tt_wl_window *ww)
+{
+    if (!ww || !wl.ok) return false;
+    int lost = 0;
+    tt_window *win = NULL;
+    bool sent = false;
+    tt_wl_lock();
+    bool handled = layer_update_locked(ww, &lost, &win, &sent);
     tt_wl_unlock();
-    flush();
+    if (!handled) return false;
+    if (sent) flush();
+    if (win && (lost & 1)) { tt_user_on_pointer_enter(win, false); tt_user_on_pointer_buttons_lost(); }
+    if (win && (lost & 2)) tt_user_on_focus(win, false);
     return true;
 }
 
@@ -458,8 +545,9 @@ int tt_wl_test_layer(struct tt_wl_window *ww, int what)
     tt_wl_lock();
     int r = -1;
     if (what == 0) r = ww->is_layer && ww->layer_surf ? 1 : 0;
-    else if (what == 2) r = (ww->layer_x & 0xFFFF) | ((ww->layer_y & 0xFFFF) << 16);
-    else if (what == 3) r = (ww->layer_w & 0xFFFF) | ((ww->layer_h & 0xFFFF) << 16);
+    else if (what == 2) r = (int)((unsigned)(ww->layer_x & 0xFFFF) | ((unsigned)(ww->layer_y & 0xFFFF) << 16));
+    else if (what == 3) r = (int)((unsigned)(ww->layer_w & 0xFFFF) | ((unsigned)(ww->layer_h & 0xFFFF) << 16));
+    else if (what == 4) r = (ww->is_popup ? 1 : 0) | (ww->popup ? 2 : 0) | (ww->configured ? 4 : 0) | (ww->parent && ww->parent->is_layer ? 8 : 0);
     tt_wl_unlock();
     return r;
 }
@@ -482,13 +570,15 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         struct wl_output *target_out = NULL;
         int mon_idx = -1, lx = 0, ly = 0, lw = 0, lh = 0;
         if (should_use_layer(ww, &target_out, &mon_idx, &lx, &ly, &lw, &lh)) {
-            if (ww->surface && ww->surf_role == 1) {
-                /* This wl_surface already carried an xdg role; tear it down and replace with a bare surface. */
-                drop_dialog(ww);
-                if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
-                if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
-                owner_gone(ww);
-                if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+            if (ww->surface && ww->surf_role != 0) {
+                /* This wl_surface already carried a role; tear it down and replace with a fresh bare surface. */
+                if (ww->surf_role == 1) {
+                    drop_dialog(ww);
+                    if (ww->deco) { zxdg_toplevel_decoration_v1_destroy(ww->deco); ww->deco = NULL; }
+                    if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
+                    owner_gone(ww);
+                    if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
+                }
                 lost = replace_surface(ww, false);
             } else if (!ww->surface) {
                 create_bare_surface(ww, false);
@@ -506,6 +596,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             } else if (!ww->surface) {
                 create_surfaces(ww);
             } else if (!ww->xdg) {
+                if (!ww->fifo && !ww->timer) pace_attach(ww);
                 create_roles(ww);
             }
             if (ww->surface) {
@@ -531,8 +622,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             layer_remove(ww);
             if (ww->layer_surf) { zwlr_layer_surface_v1_destroy(ww->layer_surf); ww->layer_surf = NULL; }
             ww->is_layer = false;
-            if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
-            if (queued) lost = replace_surface(ww, false);
+            if (ww->surface) lost = replace_surface(ww, false);
             else update_constraint();
         } else {
             if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
@@ -655,8 +745,20 @@ void tt_wl_set_title(struct tt_wl_window *ww, const char *title)
 void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
 {
     if (!ww) return;
-    if (ww->is_layer && tt_wl_layer_update(ww)) return;
+    int lost = 0;
+    tt_window *win = NULL;
+    bool sent = false;
     tt_wl_lock();
+    if (wl.ok && ww->is_layer) {
+        ww->resizable = resizable;
+        if (layer_update_locked(ww, &lost, &win, &sent)) {
+            tt_wl_unlock();
+            if (sent) flush();
+            if (win && (lost & 1)) { tt_user_on_pointer_enter(win, false); tt_user_on_pointer_buttons_lost(); }
+            if (win && (lost & 2)) tt_user_on_focus(win, false);
+            return;
+        }
+    }
     if (w <= 0) w = 1;
     if (h <= 0) h = 1;
     ww->app_w = w; ww->app_h = h;

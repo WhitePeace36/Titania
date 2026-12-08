@@ -639,7 +639,7 @@ bool tt_wl_commit_alpha(struct tt_wl_window *ww)
     return done;
 }
 /* SetWindowRgn: where the window takes pointer input (buffer pixels; NULL: everywhere). Under the lock. */
-static void send_input_region(struct tt_wl_window *ww)
+void tt_wl::send_input_region(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->popup) return;
     int n = 0;

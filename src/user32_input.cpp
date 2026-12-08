@@ -436,18 +436,21 @@ void tt_user_set_cursor_pos_hint(int x, int y)
         }
         if (!mapped && m && m->logical_w > 0 && m->logical_h > 0 &&
             x >= m->x && x < m->x + m->logical_w && y >= m->y && y < m->y + m->logical_h) {
-            double s = proc_dpi_aware() ? m->scale : 1.0;
-            wx = mr.left + (int)lround((x - m->x) * s);
-            wy = mr.top + (int)lround((y - m->y) * s);
+            double sx = (double)(mr.right - mr.left) / (double)m->logical_w;
+            double sy = (double)(mr.bottom - mr.top) / (double)m->logical_h;
+            wx = mr.left + (int)lround((x - m->x) * sx);
+            wy = mr.top + (int)lround((y - m->y) * sy);
             mapped = true;
         }
     }
     if (!mapped && nmon > 0) {
         tt_monitor *p = tt_wl_monitor(0);
-        if (p) {
-            double s = proc_dpi_aware() ? p->scale : 1.0;
-            wx = (int)lround((x - p->x) * s);
-            wy = (int)lround((y - p->y) * s);
+        RECT mr0 = monitor_rect(0);
+        if (p && p->logical_w > 0 && p->logical_h > 0) {
+            double sx = (double)(mr0.right - mr0.left) / (double)p->logical_w;
+            double sy = (double)(mr0.bottom - mr0.top) / (double)p->logical_h;
+            wx = mr0.left + (int)lround((x - p->x) * sx);
+            wy = mr0.top + (int)lround((y - p->y) * sy);
         }
     }
     if (v.right > v.left && v.bottom > v.top) {

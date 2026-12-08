@@ -916,6 +916,31 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     update_constraint();
 }
 void tt_wl::stop_repeat(void) { struct itimerspec its = { 0 }; if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL); wl.repeat_key = 0; }
+/* Deferred layer-surface dismissals from kb_leave, drained at the end of the event_thread
+ * dispatch batch so focus moving between two is_layer surfaces (e.g. parent tray menu -> submenu)
+ * in the same batch does not dismiss the parent. Protected by tt_wl_lock(). */
+static std::vector<struct tt_wl_window *> pending_layer_leaves;
+static int pending_layer_leave_count;
+void tt_wl::flush_layer_kb_leaves(void)
+{
+    if (!__atomic_load_n(&pending_layer_leave_count, __ATOMIC_ACQUIRE)) return;
+    std::vector<tt_window *> to_dismiss;
+    tt_wl_lock();
+    if (!pending_layer_leaves.empty()) {
+        struct tt_wl_window *kf = wl.keyboard_focus;
+        bool on_layer = kf && kf->is_layer && kf->shown;
+        if (!on_layer && !ngrab) {
+            for (struct tt_wl_window *ww : pending_layer_leaves) {
+                if (ww && ww->is_layer && ww->shown && ww->win && ww != kf)
+                    to_dismiss.push_back(ww->win);
+            }
+        }
+        pending_layer_leaves.clear();
+    }
+    __atomic_store_n(&pending_layer_leave_count, 0, __ATOMIC_RELEASE);
+    tt_wl_unlock();
+    for (tt_window *win : to_dismiss) tt_user_on_popup_done(win);
+}
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s)
 {
     stop_repeat();
@@ -924,7 +949,11 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (ww && ww->is_popup) { tt_wl_unlock(); return; }
     if (ngrab) { keyboard_grabbed_away = true; tt_wl_unlock(); return; }   /* to our own menu: the window stays active */
     tt_window *win = ww ? ww->win : NULL;
-    bool dismiss_layer = ww && ww->is_layer && ww->shown && win;
+    if (ww && ww->is_layer && ww->shown && win) {
+        if (std::find(pending_layer_leaves.begin(), pending_layer_leaves.end(), ww) == pending_layer_leaves.end())
+            pending_layer_leaves.push_back(ww);
+        __atomic_store_n(&pending_layer_leave_count, 1, __ATOMIC_RELEASE);
+    }
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     /* not for a surface we destroyed or hid (ShowWindow(SW_HIDE) unmaps it, shown is cleared first): the compositor moving
      * the focus away from it is no other program's doing; the process stays the foreground one, as on Windows (a splash
@@ -933,7 +962,6 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     ksi_focus_lost(ww);
     tt_wl_unlock();
     if (win) tt_user_on_focus(win, false);
-    if (dismiss_layer) tt_user_on_popup_done(win);
     update_inhibit(ww);
     update_constraint();
 }
@@ -947,7 +975,7 @@ int tt_wl_test_keyboard(struct tt_wl_window *ww, bool enter)
     tt_wl_unlock();
     if (!surf) return -1;
     if (enter) { struct wl_array keys; wl_array_init(&keys); kb_enter(NULL, NULL, serial, surf, &keys); wl_array_release(&keys); }
-    else kb_leave(NULL, NULL, serial, surf);
+    else { kb_leave(NULL, NULL, serial, surf); flush_layer_kb_leaves(); }
     tt_wl_lock();
     int r = wl.focus_away;
     tt_wl_unlock();

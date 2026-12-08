@@ -239,6 +239,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 0x44: return tt_wl_test_layer(w->wl, 0);
     case 0x46: return tt_wl_test_layer(w->wl, 2);
     case 0x47: return tt_wl_test_layer(w->wl, 3);
+    case 0x4A: return tt_wl_test_layer(w->wl, 4);
     }
     if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;
