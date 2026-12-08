@@ -23,7 +23,7 @@ typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SI
 
 /* Windows 10 2004-22H2 numbers (the same on every x64 build since Windows 8 for these) */
 enum { N_WAIT_SINGLE = 0x04, N_CLOSE = 0x0F, N_ALLOC = 0x18, N_QUERY_PROCESS = 0x19, N_FREE = 0x1E, N_QUERY_VM = 0x23,
-       N_UNIMPL_SYS = 0x6a /* NtAddBootEntry */, N_YIELD = 0x46 };
+       N_UNIMPL_SYS = 0x96 /* NtCommitComplete */, N_YIELD = 0x46 };
 
 static unsigned char *code;   /* RWX scratch for generated stubs */
 static void *emit(size_t at, const unsigned char *b, size_t n)
@@ -141,7 +141,7 @@ static void test_calls(const char *how, void *(*make)(size_t, DWORD))
     CHECKX(((f0)make(7, 0x1FFF))(), ST_INVALID_SYSTEM_SERVICE);
     /* bits above 13 are not the number's (Windows' kernel looks at bits 0-12) */
     CHECKX(((f1)make(8, 0x30000 | N_CLOSE))((HANDLE)(ULONG_PTR)0x7FFFFFF0), ST_INVALID_HANDLE);
-    /* a Windows system call Titania does not implement (NtMapUserPhysicalPagesScatter): STATUS_NOT_IMPLEMENTED */
+    /* a Windows system call Titania does not implement (NtCommitComplete): STATUS_NOT_IMPLEMENTED */
     CHECKX(((f0)make(7, N_UNIMPL_SYS))(), ST_NOT_IMPLEMENTED);
 }
 
@@ -226,11 +226,11 @@ static void test_stubs(void)
     }
     /* NtContinue with a NULL context: STATUS_ACCESS_VIOLATION */
     CHECKX(((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))GetProcAddress(nt, "NtContinue"))(NULL, FALSE), (NTSTATUS)0xC0000005);
-    /* a number Titania does not implement has its export and stub too (NtAddBootEntry, 0x6a), as on Windows */
-    unsigned char *a = (unsigned char *)GetProcAddress(nt, "ZwAddBootEntry");
-    CHECK(a != NULL && a == (unsigned char *)GetProcAddress(nt, "NtAddBootEntry") && dir_lookup(nt, "ZwAddBootEntry") == a);
+    /* a number Titania does not implement has its export and stub too (NtCommitComplete, 0x96), as on Windows */
+    unsigned char *a = (unsigned char *)GetProcAddress(nt, "ZwCommitComplete");
+    CHECK(a != NULL && a == (unsigned char *)GetProcAddress(nt, "NtCommitComplete") && dir_lookup(nt, "ZwCommitComplete") == a);
     if (a) {
-        CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x6A\x00\x00\x00", 8));
+        CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x96\x00\x00\x00", 8));
         CHECKX(((f0)a)(), ST_NOT_IMPLEMENTED);
     }
     /* SysWhispers2 / FreshyCalls: the Zw exports sorted by address, the index is the number (every number up to
@@ -1503,7 +1503,7 @@ static void test_sysret_regs(void)
         CHECKX(p.r11, p.efl);
     }
 
-    /* 3. Unimplemented syscall (NtAddBootEntry) */
+    /* 3. Unimplemented syscall (NtCommitComplete) */
     run_sysret_probe(N_UNIMPL_SYS, 0, 0, f1, 0, &p);
     CHECKX(p.status, ST_NOT_IMPLEMENTED);
     CHECKX(p.rcx, p.want_rip);

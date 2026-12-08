@@ -1221,6 +1221,18 @@ static WINAPI NTSTATUS_S tt_NtAllocateLocallyUniqueId(LUID_ *luid)
     return 0;
 }
 
+/* NtAllocateUuids' node id: random per process, or the one LocalSystem set with NtSetUuidSeed
+ * (ntdll_sysadmin_syscalls.cpp) */
+static pthread_mutex_t uuid_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool uuid_seed_given = false;
+static BYTE uuid_given_seed[6] = {};
+void tt_uuid_set_seed(const BYTE seed[6])
+{
+    tt::ScopedLock l(uuid_lock);
+    memcpy(uuid_given_seed, seed, sizeof uuid_given_seed);
+    uuid_seed_given = true;
+}
+
 static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out, ULONG *seq_out, BYTE *seed_out)
 {
     NTSTATUS pst = 0;
@@ -1229,7 +1241,6 @@ static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out
         !tt_probe_write_range(seq_out, sizeof(ULONG), &pst) ||
         !tt_probe_write_range(seed_out, 6, &pst))
         return (NTSTATUS_S)pst;
-    static pthread_mutex_t uuid_lock = PTHREAD_MUTEX_INITIALIZER;
     static bool uuid_inited = false;
     static uint64_t uuid_last_end = 0;
     static ULONG uuid_seq = 0;
@@ -1266,7 +1277,7 @@ static WINAPI NTSTATUS_S tt_NtAllocateUuids(uint64_t *time_out, ULONG *range_out
         }
         uuid_last_end = t + kUuidRange;
         seq = uuid_seq;
-        memcpy(seed, uuid_seed, 6);
+        memcpy(seed, uuid_seed_given ? uuid_given_seed : uuid_seed, 6);
     }
     ULONG range = kUuidRange;
     memcpy(time_out, &t, sizeof t);

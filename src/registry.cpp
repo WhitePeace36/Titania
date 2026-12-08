@@ -3505,6 +3505,36 @@ bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view)
     *path = (a == &reg.machine ? "M" : "U") + utf8(p);
     return true;
 }
+/* NtSaveMergedKeys (ntdll_sysadmin_syscalls.cpp): low's subtree with high's values and subkeys laid over it, written
+ * as one hive file (as RegSaveKey: a new file, without volatile keys or HKLM's closed subkeys). The caller checked
+ * SeBackupPrivilege; both handles need KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS and must be different keys */
+static void overlay_tree(Key *dst, const Key *src)
+{
+    for (auto &v : src->values) dst->values.set(v.first, v.second);
+    if (src->write_time > dst->write_time) dst->write_time = src->write_time;
+    for (auto &c : src->children) overlay_tree(child(dst, c.second->name, true, nullptr, c.second->vol, false), c.second);
+}
+LONG tt_reg_save_merged(HANDLE high, HANDLE low, const char16_t *file)
+{
+    if (!file || !*file) return ERROR_INVALID_PARAMETER;
+    std::string path = host_path(file);
+    if (path.empty()) return ERROR_PATH_NOT_FOUND;
+    tt::ScopedLock l(reg.lock);
+    Key *hk = key_of(high), *lk = key_of(low);
+    if (!hk || !lk) return ERROR_INVALID_HANDLE;
+    if (LONG e = need(high, hk, KEY_QUERY | KEY_ENUM)) return e;
+    if (LONG e = need(low, lk, KEY_QUERY | KEY_ENUM)) return e;
+    if (hk == lk) return ERROR_INVALID_PARAMETER;
+    struct stat st;
+    if (!stat(path.c_str(), &st)) return ERROR_ALREADY_EXISTS;
+    Key *merged = clone(lk);
+    overlay_tree(merged, hk);
+    if (lk == &reg.machine || hk == &reg.machine) drop_closed(merged);
+    bool ok = save_tree(merged, path, false);
+    int e = errno;
+    destroy(merged);
+    return ok ? ERROR_SUCCESS : e == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED;
+}
 tt_object *tt_key_import(const char *path, uint32_t flags, int view)
 {
     if (!path || (path[0] != 'M' && path[0] != 'U')) return nullptr;
