@@ -510,9 +510,12 @@ static void test_disk(void)
         IMAGE_SECTION_HEADER *fs = IMAGE_FIRST_SECTION(fh), *ms = IMAGE_FIRST_SECTION(mh);
         if (memcmp(fs, ms, fh->FileHeader.NumberOfSections * sizeof *fs)) { printf("FAIL: %s: section table differs\n", dlls[i]); fails++; continue; }
 #ifdef _WIN64
-        for (WORD s = 0; s < fh->FileHeader.NumberOfSections; s++) {   /* every section's file data is memory's */
+        for (WORD s = 0; s < fh->FileHeader.NumberOfSections; s++) {   /* every read-only section's file data is memory's */
             DWORD raw = fs[s].SizeOfRawData;
-            if (raw && (fs[s].PointerToRawData + raw > size || memcmp(f + fs[s].PointerToRawData, b + fs[s].VirtualAddress, raw)))
+            if (!raw) continue;
+            if (fs[s].PointerToRawData + raw > size) { printf("FAIL: %s: section %.8s exceeds file\n", dlls[i], (char *)fs[s].Name); fails++; continue; }
+            if (fs[s].Characteristics & IMAGE_SCN_MEM_WRITE) continue;   /* .data holds runtime pointers in memory, sentinels on disk */
+            if (memcmp(f + fs[s].PointerToRawData, b + fs[s].VirtualAddress, raw))
             { printf("FAIL: %s: section %.8s differs from memory\n", dlls[i], (char *)fs[s].Name); fails++; }
         }
 #endif

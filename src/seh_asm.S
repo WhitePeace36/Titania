@@ -647,6 +647,49 @@ tt___chkstk_u3:
     ret
     .cfi_endproc
 tt___chkstk_end:
+
+/* Topic 525: host-syscall-stack trampoline entered from seh.cpp's fault_handler via tt_manual_builtin_fault when a
+ * hand-mapped x64 builtin copy executes `jmp qword ptr [rip + disp]` through a sentinel slot in .data.
+ * Entry: %rsp points to a 16-byte-aligned 64-byte manual_builtin_frame {slot, pad0, rip, cs, rflags, rsp, ss, pad1}.
+ * Saves all 9 SysV volatile GPRs + XMM0..15/x87/MXCSR (fxsave on 16-byte-aligned stack), calls tt_fill_manual_builtin(f)
+ * in normal thread context, restores every register and returns to f->rip (resolved host target, or original jmp_rip to
+ * raise real Windows SEH #GP on failure) via iretq with zero red-zone reads and zero bytes written to the guest stack. */
+    .globl tt_manual_builtin_tramp
+    .type tt_manual_builtin_tramp, @function
+tt_manual_builtin_tramp:
+    .cfi_startproc
+    pushq %rbp                         /* [rbp] = guest rbp; manual_builtin_frame *f is at 8(%rbp) */
+    movq %rsp, %rbp
+    pushq %rax                         /* -8(%rbp)  */
+    pushq %rcx                         /* -16(%rbp) */
+    pushq %rdx                         /* -24(%rbp) */
+    pushq %rsi                         /* -32(%rbp) */
+    pushq %rdi                         /* -40(%rbp) */
+    pushq %r8                          /* -48(%rbp) */
+    pushq %r9                          /* -56(%rbp) */
+    pushq %r10                         /* -64(%rbp) */
+    pushq %r11                         /* -72(%rbp) */
+    andq $-16, %rsp                    /* guarantee 16-byte alignment for fxsave and SysV call */
+    subq $0x200, %rsp
+    fxsave (%rsp)
+    cld
+    leaq 8(%rbp), %rdi                 /* arg1: manual_builtin_frame *f */
+    call tt_fill_manual_builtin
+    fxrstor (%rsp)
+    leaq -72(%rbp), %rsp               /* back to saved r11 (no red-zone dependency) */
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    popq %rbp
+    addq $16, %rsp                     /* point %rsp at f->rip (40-byte iretq frame) */
+    iretq
+    .cfi_endproc
 #else   /* ======================================================================= i386 */
 /*
  * x86: stdcall entry points that capture their caller's context and continue in C.

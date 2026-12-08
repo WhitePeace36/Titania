@@ -1902,6 +1902,7 @@ static void reraise_sigabrt(bool force_dfl)
     syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), SIGABRT);
     if (!has_prev) _exit(128 + SIGABRT);
 }
+extern "C" bool tt_manual_builtin_fault(void *uc, uintptr_t pc);   /* loader.cpp (Topic 525) */
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -2047,6 +2048,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         tt_syscall_redirect(uc, (uintptr_t)pc + 2, true);
         return;
     }
+    /* Topic 525: a hand-mapped copy of an x64 builtin's system32 file jumped through a sentinel slot in .data
+     * (#GP with error code 0): fill the copy's table on the host syscall stack outside the signal handler. */
+    if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13
+        && uc->uc_mcontext.gregs[REG_ERR] == 0 && (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) != 0x23u
+        && tt_manual_builtin_fault(uc, (uintptr_t)pc))
+        return;
     if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_ERR] == 0x14a
         && tt_peek_u16((const void *)pc, &insn) && insn == 0x29CD) {
         char msg[96] = "titania: __fastfail(0x", *p = msg + 22;

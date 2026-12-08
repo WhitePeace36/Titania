@@ -761,6 +761,15 @@ extern "C" const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN] = {
 #endif
 enum : uint32_t { NT_BODY_JMP = TT_BUILTIN_THUNK_HEAD_LEN };
 static_assert(NT_BODY_JMP == sizeof tt_builtin_thunk_head && NT_BODY_JMP + 6 <= LAZY_THUNK, "lazy export thunk fits its slot");
+#ifdef __x86_64__
+/* Topic 525: the value of every used function-table (.data) slot in an x86-64 builtin's system32 file. A program that
+ * maps the file by hand (CreateFile/ReadFile + VirtualAlloc + section copies, never LoadLibrary: Black Ops Cold War's
+ * gdi32.dll!GdiDllInitialize) runs a thunk whose jmp [rip + disp] reads it: the value is non-canonical on 4- and 5-level
+ * paging (bits 63..56 differ), so the jmp takes a #GP on itself instead of jumping to 0, and the fault handler fills the
+ * copy's table from its export directory (tt_manual_builtin_fault). Opaque binary, no text, never a pointer or zero. */
+static constexpr uint64_t TT_MANUAL_BUILTIN_SENTINEL = 0x4B7E1D93A5C04B7EULL;
+static_assert((TT_MANUAL_BUILTIN_SENTINEL >> 56) != 0 && (TT_MANUAL_BUILTIN_SENTINEL >> 56) != 0xFF, "sentinel is non-canonical on LA57");
+#endif
 static int lazy_dir_count;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
 static bool relay_enabled(void);
@@ -1132,7 +1141,8 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
 static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, uint8_t *dir, uint32_t dir_end,
                           uint32_t thunk_end, uint32_t table_span, uint32_t reloc_span, uint8_t *thunks,
                           uint8_t *table, uint32_t table_rva, bool relay = false, uint32_t image_base = 0,
-                          uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, uint32_t data_rva = 0)
+                          uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, uint32_t data_rva = 0,
+                          bool sentinel_table = false)
 {
     builtin_eat_plan plan;
     if (!collect_builtin_exports(lname, plan)) { if (reloc_used) *reloc_used = 0; return false; }
@@ -1219,7 +1229,12 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
         (void)image_base; (void)reloc; (void)reloc_used; (void)data_rva; (void)reloc_span;
 #endif
         auto emit_thunk = [&](size_t ti, void *fn, const char *en, WORD relay_ord) -> uint32_t {
-            if (table) {
+            if (table && sentinel_table) {
+#ifdef __x86_64__
+                /* the system32 file (tt_builtin_image_file): a used slot holds the sentinel, never a host address */
+                memcpy(table + PTR * ti, &TT_MANUAL_BUILTIN_SENTINEL, PTR);
+#endif
+            } else if (table) {
                 /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
                  * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
                 void *to = relay ? relay_wrap(fn, label, en, relay_ord) : fn;
@@ -1319,7 +1334,7 @@ static bool lazy_dir_fill(const char *lname, const uint8_t *base, bool stubs, ui
                     }
                 }
                 if (has_special) {
-                    if (table) {
+                    if (table && !sentinel_table) {   /* the file: no thunk jumps through this slot, it stays zero */
                         void *to = relay ? relay_wrap(fn, label, en, 0) : fn;
                         memcpy(table + PTR * i, &to, PTR);
                     }
@@ -1753,7 +1768,8 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
     return unwrap_relay(p);
 }
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
- * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (no raw data). */
+ * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (i386: no raw data)
+ * or the sentinels of its used slots (x86-64: Topic 525). */
 static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_base)
 {
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
@@ -1795,7 +1811,18 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
 #endif
     if (L.rsrc_span) add(".rsrc", L.rsrc_rva, L.rsrc_size, L.rsrc_span, 0x40000040 /* initialized data, read */, true);
     if (L.reloc_rva) add(".reloc", L.reloc_rva, L.reloc_span, L.reloc_span, 0x42000040 /* initialized data, discardable, read */, true);
-    if (L.data_rva) add(".data", L.data_rva, L.table_rva + L.table_span - L.data_rva, 0, 0x40000040, false);
+    if (L.data_rva) {
+        const uint32_t data_span = L.table_rva + L.table_span - L.data_rva;
+#ifdef __x86_64__
+        /* x86-64: .data has file data (the sentinels of tt_builtin_image_file) and is initialized, read/write data as
+         * Windows' .data, so a hand-mapped copy gets its table and section scanners skip it as the writable section
+         * it is; .rdata, .text and .rsrc stay identical on disk and in memory */
+        add(".data", L.data_rva, data_span, data_span, 0xC0000040 /* initialized data, read, write */, true);
+        nt->OptionalHeader.SizeOfInitializedData += data_span;
+#else
+        add(".data", L.data_rva, data_span, 0, 0x40000040, false);
+#endif
+    }
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = LAZY_DIR_AT;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = L.dir_end - LAZY_DIR_AT;
@@ -1824,7 +1851,9 @@ static void raise_page_code(uint8_t *at)
  * read a system DLL from disk: protectors take ntdll's system call numbers from its file when they find no Wine
  * (AION 2's), integrity checks compare disk and memory. On both x86-64 and i386 the headers, export directory,
  * .text thunks (relocated via .reloc on i386), ntdll's stubs/body, .rsrc and kernelbase's page match memory;
- * the thunks' table (.data) is zeros on disk, as a DLL's IAT. Other builtins: their header page. */
+ * the thunks' table (.data) is not on disk on i386; on x86-64 it is, with TT_MANUAL_BUILTIN_SENTINEL in each slot a thunk
+ * or ntdll's/kernel32's body jumps through and zeros (sparse) elsewhere, so a copy mapped by hand faults into
+ * tt_manual_builtin_fault instead of jumping to 0. Other builtins: their header page. */
 bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
@@ -1834,7 +1863,11 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
         L = layout_of(lname, true, (uint32_t)rsrc.size());
     }
+#ifdef __x86_64__
+    size_t fsize = !L.dir ? 0x1000 : L.size;
+#else
     size_t fsize = !L.dir ? 0x1000 : L.data_rva ? L.data_rva : L.size;
+#endif
     out.assign(fsize, 0);
     const uint64_t image_base = TT_64 ? 0x180000000ull : 0x10000000ull;
     builtin_headers(out.data(), L, image_base);
@@ -1842,17 +1875,26 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     uint8_t *b = out.data();
     uint32_t reloc_bytes = 0;
     if (!lazy_dir_fill(lname, nullptr, L.stubs, b + LAZY_DIR_AT, L.dir_end, L.thunk_end, L.table_span, L.reloc_span,
-                       b + L.dir_end, nullptr, L.table_rva, false, (uint32_t)image_base,
-                       L.reloc_rva ? b + L.reloc_rva : nullptr, &reloc_bytes, L.data_rva)) {
+                       b + L.dir_end, TT_64 ? b + L.table_rva : nullptr, L.table_rva, false, (uint32_t)image_base,
+                       L.reloc_rva ? b + L.reloc_rva : nullptr, &reloc_bytes, L.data_rva, /*sentinel_table=*/true)) {
         memset(b + LAZY_DIR_AT, 0, L.thunk_end - LAZY_DIR_AT);   /* an empty directory, as memory has then */
         if (L.reloc_rva) memset(b + L.reloc_rva, 0, L.reloc_span);
+        if (TT_64) memset(b + L.table_rva, 0, L.table_span);
         reloc_bytes = 0;
     }
 #ifdef __x86_64__
     (void)reloc_bytes;
     if (L.stubs) tt_syscall_write_stubs(stub_set(lname), b + L.thunk_end);
-    if (L.nt_body) nt_body_code(b + L.nt_body_rva, L.nt_body_rva, L.data_rva);
-    if (L.body) k32_body_code(b + L.body_rva, L.body_rva, L.data_rva);
+    /* the body pages' pointers (start of .data): RtlUserThreadStart, TppWorkerThread, TppWaiterpThread,
+     * KiUserExceptionDispatcher, KiUserApcDispatcher, LdrInitializeThunk / kernel32's GetProcAddress */
+    if (L.nt_body) {
+        nt_body_code(b + L.nt_body_rva, L.nt_body_rva, L.data_rva);
+        for (uint32_t off = 0; off <= 0x28; off += 8) memcpy(b + L.data_rva + off, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+    }
+    if (L.body) {
+        k32_body_code(b + L.body_rva, L.body_rva, L.data_rva);
+        memcpy(b + L.data_rva, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+    }
 #else
     if (L.reloc_rva) patch_reloc_header(b, reloc_bytes, false);
     if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva);
@@ -1888,7 +1930,9 @@ void tt_builtin_file_back_base_dlls(void)
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != map_len) { close(fd); continue; }
+        /* the file holds the whole image (.data's sentinels last, Topic 525); only [0, map_len) is compared and mapped,
+         * .data stays this module's filled table */
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || (size_t)st.st_size != L.size) { close(fd); continue; }
         /* The file may be another runtime's or stale (write_image failed, kept or renamed one in between): its thunks
          * would jump through this table's wrong slots. Compare everything mapped but page 0 (restored from memory below)
          * and map this same fd: write_image only renames, so what was compared is what gets mapped. */
@@ -1926,13 +1970,66 @@ void tt_builtin_file_back_base_dlls(void)
 }
 #endif
 
+#ifdef __x86_64__
+extern "C" int tt_vm_program_prot(const void *addr);   /* kernel32_vm.cpp: the program's memory, or -1 */
+/* Topic 525: the table pages of a copy mapped by hand, writable while tt_fill_manual_builtin fills them. Read/write
+ * pages are written as they are (an RWX VirtualAlloc stays PAGE_EXECUTE_READWRITE); read-only and execute-read ones
+ * get write access through VirtualProtect's path (its bookkeeping stays right) and their protection back afterwards;
+ * no-access, guard and other memory stays untouched (the wanted slot's function is still returned). */
+struct manual_table_unlock {
+    enum { MAX_PAGES = 160 };   /* a base DLL's .data: 0x1000 + LAZY_TABLE = 129 pages */
+    uintptr_t lo = 0;
+    size_t pages = 0;
+    int8_t st[MAX_PAGES] = {};   /* 0 not looked at, 1 writable, 2 made writable (old[] restores it), -1 not writable */
+    DWORD old[MAX_PAGES] = {};
+    manual_table_unlock(const uint8_t *table, size_t size)
+        : lo((uintptr_t)table & ~(uintptr_t)0xFFF), pages(size ? ((((uintptr_t)table + size + 0xFFF) & ~(uintptr_t)0xFFF) - lo) >> 12 : 0) {}
+    manual_table_unlock(const manual_table_unlock &) = delete;
+    manual_table_unlock &operator=(const manual_table_unlock &) = delete;
+    bool writable(const void *at)
+    {
+        size_t i = ((uintptr_t)at - lo) >> 12;
+        if ((uintptr_t)at < lo || i >= pages || i >= MAX_PAGES) return false;
+        if (!st[i]) {
+            void *pg = (void *)(lo + (i << 12));
+            int p = tt_vm_program_prot(pg);
+            st[i] = -1;
+            if (p >= 0 && !(p & 0x100)) {
+                switch (p & 0xFF) {
+                case 0x04: case 0x08: case 0x40: case 0x80: st[i] = 1; break;
+                case 0x02: case 0x20: {
+                    DWORD o = 0;
+                    if (tt_virtual_protect_nt(pg, 0x1000, (p & 0xFF) == 0x02 ? 0x04 : 0x40, &o) == 0) { old[i] = o; st[i] = 2; }
+                    break;
+                }
+                default: break;
+                }
+            }
+        }
+        return st[i] > 0;
+    }
+    ~manual_table_unlock()
+    {
+        for (size_t i = 0; i < pages && i < MAX_PAGES; i++) {
+            DWORD o = 0;
+            if (st[i] == 2) tt_virtual_protect_nt((void *)(lo + (i << 12)), 0x1000, old[i], &o);
+        }
+    }
+};
+#endif
+
 /* Review 216 M2: another mapping of a builtin's system32 file than its module (a SEC_IMAGE view of it, a renamed copy
- * loaded with LoadLibrary: "a clean copy of ntdll") has the file's thunks, which jump through a table that is zeros on
- * disk. Its table is filled here from its own directory, as the module's is: the thunk of each name jumps to the
- * builtin function of that name (the directory's Name, "ntdll.dll", names the builtin). base: the laid-out view of
- * size bytes, writable, before the sections get their protection. 1: filled, 0: not a builtin's image file (nothing to
- * do), -1: one that cannot be filled cleanly (the caller refuses it: ERROR_BAD_EXE_FORMAT, never code jumping to 0). */
-int tt_builtin_image_view_fill(uint8_t *base, size_t size)
+ * loaded with LoadLibrary: "a clean copy of ntdll") has the file's thunks, which jump through the file's table (zeros on
+ * i386, sentinels on x86-64). Its table is filled here from its own directory, as the module's is: the thunk of each name
+ * jumps to the builtin function of that name (the directory's Name, "ntdll.dll", names the builtin). base: the laid-out
+ * view of size bytes, writable, before the sections get their protection. 1: filled, 0: not a builtin's image file
+ * (nothing to do), -1: one that cannot be filled cleanly (the caller refuses it: ERROR_BAD_EXE_FORMAT, never code
+ * jumping to 0).
+ * manual (x86-64, Topic 525, tt_fill_manual_builtin): a copy the program mapped by hand and runs already: only slots
+ * still holding the sentinel are written (atomically; a slot the program changed stays), page protections are kept
+ * (manual_table_unlock), an entry that cannot be resolved is skipped instead of refusing the image, and *want_fn gets
+ * the function of the slot at address want_slot. */
+static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t want_slot, void **want_fn)
 {
     extern bool tt_builtin_image_header(const uint8_t *b, size_t n);   /* builtin_programs.cpp */
     if (size < 0x1000 || !tt_builtin_image_header(base, size)) return 0;
@@ -1940,14 +2037,15 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
     if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) return 0;   /* the loader refuses it */
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= DIR_EXPORT || !nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress)
         return 0;   /* a header page: no thunks */
-    /* a builtin's file: a "Name" of a builtin DLL with an export directory and a table (.data without file data).
-     * Anything else with such a bare DOS header (programs and tests write minimal PE files too) is no business of this */
+    /* a builtin's file: a "Name" of a builtin DLL with an export directory and a table (.data without file data, or on
+     * x86-64 with the file data of its sentinels). Anything else with such a bare DOS header (programs and tests write
+     * minimal PE files too) is no business of this */
     size_t sec_at = 0x40 + 24 + nt->FileHeader.SizeOfOptionalHeader;
     if (sec_at + 40ull * nt->FileHeader.NumberOfSections > 0x1000) return 0;
     const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)(base + sec_at);
     uint32_t table_rva = 0, table_size = 0, text_rva = 0, text_size = 0;
     for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
-        if (!memcmp(sec[i].Name, ".data", 6) && !sec[i].SizeOfRawData) { table_rva = sec[i].VirtualAddress; table_size = sec[i].VirtualSize; }
+        if (!memcmp(sec[i].Name, ".data", 6) && sec[i].SizeOfRawData <= sec[i].VirtualSize) { table_rva = sec[i].VirtualAddress; table_size = sec[i].VirtualSize; }
         if (!memcmp(sec[i].Name, ".text", 6)) { text_rva = sec[i].VirtualAddress; text_size = sec[i].VirtualSize; }
     }
     uint32_t dir_rva = nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress;
@@ -1981,15 +2079,53 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
               lazy_dir_fill(lname, nullptr, false, dir, L.dir_end, L.thunk_end, L.table_span, 0, thunks, table, L.table_rva) ? 1 : -1;
     const IMAGE_EXPORT_DIRECTORY *fed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)dir;
     uint8_t *view_table = base + table_rva;
-    if (ret > 0) mprotect(view_table, (table_size + 0xFFF) & ~(size_t)0xFFF, PROT_READ | PROT_WRITE);
+    if (ret > 0 && !manual) mprotect(view_table, (table_size + 0xFFF) & ~(size_t)0xFFF, PROT_READ | PROT_WRITE);
     constexpr size_t PTR = sizeof(void *);
+#ifdef __x86_64__
+    manual_table_unlock unlock(manual ? view_table : nullptr, manual ? table_size : 0);
+#else
+    (void)manual;
+#endif
+    /* f is where this layout puts an export thunk, one of ntdll's entry thunks or kernel32's GetProcAddress body */
+    auto entry_at = [&](uint32_t f) -> bool {
+        if (f >= L.dir_end && f < L.thunk_end) return (f - L.dir_end) % LAZY_THUNK == 0;
+        if (L.nt_body && f >= L.nt_body_rva && f - L.nt_body_rva < 0x1000) return (f - L.nt_body_rva) % 0x20 == 0;
+#ifdef __x86_64__
+        if (L.body && f == L.body_rva) return true;
+#endif
+        return false;
+    };
+    /* where the FF 25 of the thunk or body at f is: after its head, also when a detour replaced the head before the first
+     * call (a hook engine patching up to 24 bytes, Topic 525); f itself for anything else (the caller checks FF 25) */
+    auto jmp_at = [&](uint32_t f) -> uint32_t {
+#ifdef __x86_64__
+        static_assert(K32_BODY_JMP == NT_BODY_JMP, "one head length for thunks and kernel32's body");
+        if (f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) return f + K32_BODY_JMP;
+#endif
+        if (f <= size - (NT_BODY_JMP + 6) && (!memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP) || entry_at(f))) return f + NT_BODY_JMP;
+        return f;
+    };
+    /* the function of the table slot at RVA slot */
+    auto put = [&](int64_t slot, void *fn) {
+        uint8_t *at = view_table + (slot - table_rva);
+        if (want_fn && (uintptr_t)at == want_slot) *want_fn = fn;
+#ifdef __x86_64__
+        if (manual) {
+            int64_t cur;
+            if (!tt_peek_i64(at, &cur) || (uint64_t)cur != TT_MANUAL_BUILTIN_SENTINEL) return;   /* filled, or the program's */
+            if (unlock.writable(at)) __atomic_store_n((uint64_t *)(void *)at, (uint64_t)(uintptr_t)fn, __ATOMIC_RELEASE);
+            return;
+        }
+#endif
+        memcpy(at, &fn, PTR);
+    };
     for (size_t i = 0; ret > 0 && i < n; i++) {
         uint32_t name_rva, f;
         uint16_t ord;
         memcpy(&name_rva, base + ed->AddressOfNames + 4 * i, 4);
         memcpy(&ord, base + ed->AddressOfNameOrdinals + 2 * i, 2);
         const char *name = str_at(name_rva);
-        if (!name || ord >= ed->NumberOfFunctions) { ret = -1; break; }
+        if (!name || ord >= ed->NumberOfFunctions) { if (manual) continue; ret = -1; break; }
         memcpy(&f, base + ed->AddressOfFunctions + 4 * (size_t)ord, 4);
 #ifndef __x86_64__
         if ((!strcmp(lname, "ntdll") || !strcmp(lname, "win32u")) && !strcmp(name, "Wow64Transition")) {
@@ -2004,12 +2140,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
          * thunks need their entry; forwarders, syscall stubs and DbgBreakPoint/DbgUserBreakPoint are self-contained */
         if (f >= dir_rva && f - dir_rva < dir_size) continue;
         if (f < text_rva || f - text_rva >= text_size) continue;
-        uint32_t j = f;
-#ifdef __x86_64__
-        if (f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) j = f + K32_BODY_JMP;
-        else
-#endif
-        if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
+        uint32_t j = jmp_at(f);
         if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
 #ifdef __x86_64__
         int32_t disp; memcpy(&disp, base + j + 2, 4);
@@ -2020,7 +2151,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         if (abs_slot < ref_base) { ret = -1; break; }
         int64_t slot = (int64_t)(abs_slot - ref_base);
 #endif
-        if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { ret = -1; break; }
+        if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { if (manual) continue; ret = -1; break; }
         size_t lo = 0, hi = fed->NumberOfNames;   /* the name in this process's directory */
         void *fn = nullptr;
         while (lo < hi) {
@@ -2030,8 +2161,8 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
             if (!c) { memcpy(&fn, table + PTR * mid, PTR); break; }
             if (c < 0) lo = mid + 1; else hi = mid;
         }
-        if (!fn) { ret = -1; break; }   /* a name this runtime has no function for (a file of another runtime) */
-        memcpy(view_table + (slot - table_rva), &fn, PTR);
+        if (!fn) { if (manual) continue; ret = -1; break; }   /* a name this runtime has no function for (a file of another runtime) */
+        put(slot, fn);
     }
     /* Fill any remaining ordinal-only export thunks (e.g. xinput1_4!#101..#104) not covered by names. */
     for (size_t oi = 0; ret > 0 && oi < ed->NumberOfFunctions; oi++) {
@@ -2039,8 +2170,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         memcpy(&f, base + ed->AddressOfFunctions + 4 * oi, 4);
         if (!f || (f >= dir_rva && f - dir_rva < dir_size)) continue;
         if (f < text_rva || f - text_rva >= text_size) continue;
-        uint32_t j = f;
-        if (f <= size - (NT_BODY_JMP + 6) && !memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP)) j = f + NT_BODY_JMP;
+        uint32_t j = jmp_at(f);
         if (j > size - 6 || base[j] != 0xFF || base[j + 1] != 0x25) continue;
 #ifdef __x86_64__
         int32_t disp; memcpy(&disp, base + j + 2, 4);
@@ -2051,27 +2181,188 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
         if (abs_slot < ref_base) { ret = -1; break; }
         int64_t slot = (int64_t)(abs_slot - ref_base);
 #endif
-        if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { ret = -1; break; }
+        if (slot < table_rva || slot + (int64_t)PTR > (int64_t)table_rva + table_size || (slot - table_rva) % (int64_t)PTR) { if (manual) continue; ret = -1; break; }
         void *existing = nullptr;
         memcpy(&existing, view_table + (slot - table_rva), PTR);
+#ifdef __x86_64__
+        if (existing && (uint64_t)(uintptr_t)existing != TT_MANUAL_BUILTIN_SENTINEL) continue;   /* filled by its name */
+#else
         if (existing) continue;
+#endif
         uint64_t ord_num = (uint64_t)ed->Base + oi;
-        if (ord_num < fed->Base || ord_num - fed->Base >= fed->NumberOfFunctions) { ret = -1; break; }
+        if (ord_num < fed->Base || ord_num - fed->Base >= fed->NumberOfFunctions) { if (manual) continue; ret = -1; break; }
         uint32_t ff = 0;
         memcpy(&ff, dir + (fed->AddressOfFunctions - LAZY_DIR_AT) + 4u * (size_t)(ord_num - fed->Base), 4);
-        if (ff < L.dir_end || ff >= L.thunk_end || (ff - L.dir_end) % LAZY_THUNK != 0) { ret = -1; break; }
+        if (ff < L.dir_end || ff >= L.thunk_end || (ff - L.dir_end) % LAZY_THUNK != 0) { if (manual) continue; ret = -1; break; }
         size_t ti = (size_t)(ff - L.dir_end) / LAZY_THUNK;
-        if (ti * PTR + PTR > L.table_span) { ret = -1; break; }
+        if (ti * PTR + PTR > L.table_span) { if (manual) continue; ret = -1; break; }
         void *fn = nullptr;
         memcpy(&fn, table + PTR * ti, PTR);
-        if (!fn) { ret = -1; break; }
-        memcpy(view_table + (slot - table_rva), &fn, PTR);
+        if (!fn) { if (manual) continue; ret = -1; break; }
+        put(slot, fn);
     }
+#ifdef __x86_64__
+    /* ntdll's thread pool entry thunks (no export names: thread start addresses only) jump through .data + 0x08 / + 0x10 */
+    if (ret > 0 && L.nt_body && table_rva == L.data_rva && table_size >= 0x18) {
+        put((int64_t)table_rva + 0x08, (void *)tt_tp_worker_main);
+        put((int64_t)table_rva + 0x10, (void *)tt_tp_waiter_main);
+    }
+#endif
     if (dir) munmap(dir, span);
     if (thunks) munmap(thunks, tspan);
     if (table) munmap(table, L.table_span);
     return ret;
 }
+int tt_builtin_image_view_fill(uint8_t *base, size_t size) { return builtin_view_fill(base, size, false, 0, nullptr); }
+
+#ifdef __x86_64__
+/* Topic 525: a copy of a builtin's system32 file the program mapped by hand ran a thunk (or ntdll's/kernel32's body)
+ * whose jmp [rip + disp] read a slot still holding TT_MANUAL_BUILTIN_SENTINEL and took a #GP on itself. The fault
+ * handler (tt_manual_builtin_fault, async-signal-safe) moves the thread onto its host syscall stack into
+ * tt_manual_builtin_tramp (seh_asm.S), which saves the program's volatile registers and FPU/SSE state and calls
+ * tt_fill_manual_builtin outside the signal handler: the copy's table is filled from its own export directory and the
+ * thread goes on at the slot's function with every register as the jmp left it (no byte of the program's stack is
+ * written). A slot that cannot be filled: the jmp runs once more and its #GP goes to the program's handlers. */
+struct manual_builtin_frame {   /* on the host syscall stack; the layout is tt_manual_builtin_tramp's */
+    uint64_t slot;     /* 0x00: the slot the jmp read */
+    uint64_t pad0;     /* 0x08 */
+    uint64_t rip;      /* 0x10: iretq frame: the jmp (in), where the thread goes on (out) */
+    uint64_t cs;       /* 0x18 */
+    uint64_t rflags;   /* 0x20: the program's flags */
+    uint64_t rsp;      /* 0x28 */
+    uint64_t ss;       /* 0x30 */
+    uint64_t pad1;     /* 0x38 */
+};
+static_assert(sizeof(manual_builtin_frame) == 64 && offsetof(manual_builtin_frame, rip) == 0x10, "seh_asm.S frame layout");
+extern "C" void tt_manual_builtin_tramp(void);   /* seh_asm.S */
+extern "C" void tt_ucontext_force_cs64(void *ucv);   /* seh.cpp */
+static __thread uintptr_t manual_skip_rip;   /* a jmp whose slot could not be filled: its next #GP is the program's */
+static bool manual_target_ok(uint64_t v)
+{
+    uint8_t b;
+    return v >= 0x10000 && tt_peek_u8((const void *)(uintptr_t)v, &b);
+}
+
+/* the image of a hand-mapped builtin copy holding the table slot: a builtin's header page at most 4 MiB below it (a
+ * base DLL's image is about 3 MiB) whose .data covers the slot, every page of the image readable. Null: none */
+static uint8_t *manual_builtin_image(uintptr_t slot, size_t *size)
+{
+    extern bool tt_builtin_image_header(const uint8_t *b, size_t n);   /* builtin_programs.cpp */
+    const uintptr_t top = slot & ~(uintptr_t)0xFFF;
+    for (uintptr_t p = top; p >= 0x10000 && top - p <= ((uintptr_t)4 << 20); p -= 0x1000) {
+        uint8_t b0;
+        if (!tt_peek_u8((const void *)p, &b0)) return nullptr;   /* the copy is contiguous: no header below a hole */
+        const uint8_t *b = (const uint8_t *)p;
+        if (b0 != 'M' || !tt_builtin_image_header(b, 0x1000)) continue;
+        const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(b + 0x40);
+        if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) continue;
+        size_t img = nt->OptionalHeader.SizeOfImage;
+        if (img < 0x2000 || img > ((size_t)8 << 20) || slot - p > img - 8) continue;
+        size_t sec_at = 0x40 + 24 + nt->FileHeader.SizeOfOptionalHeader;
+        if (sec_at + 40ull * nt->FileHeader.NumberOfSections > 0x1000) continue;
+        const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)(b + sec_at);
+        bool in_data = false;
+        for (int i = 0; i < nt->FileHeader.NumberOfSections && !in_data; i++)
+            in_data = !memcmp(sec[i].Name, ".data", 6) && slot - p >= sec[i].VirtualAddress && slot - p + 8 <= (uint64_t)sec[i].VirtualAddress + sec[i].VirtualSize;
+        if (!in_data) continue;
+        for (size_t at = 0x1000; at < img; at += 0x1000)   /* builtin_view_fill reads anywhere in [p, p + img) */
+            if (!tt_peek_u8(b + at, &b0)) return nullptr;
+        *size = img;
+        return (uint8_t *)p;
+    }
+    return nullptr;
+}
+/* the function the slot gets: the slot's value when another thread filled it meanwhile, else what filling the copy's
+ * table gives it. One thread fills at a time; null: none (not a builtin copy, an unknown name, unreadable) */
+static void *manual_builtin_resolve(uintptr_t slot)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    void *fn = nullptr;
+    tt_nosuspend_enter();   /* a suspended filler would stall every thread that faults on a copy */
+    pthread_mutex_lock(&lock);
+    int64_t v = 0;
+    if (!tt_peek_i64((const void *)slot, &v)) {
+        /* unmapped meanwhile: the jmp's #GP (or its access violation) is the program's */
+    } else if ((uint64_t)v != TT_MANUAL_BUILTIN_SENTINEL) {
+        fn = manual_target_ok((uint64_t)v) ? (void *)(uintptr_t)v : nullptr;
+    } else {
+        size_t size = 0;
+        uint8_t *base = manual_builtin_image(slot, &size);
+        int r = base ? builtin_view_fill(base, size, true, slot, &fn) : 0;
+        if (fn && !manual_target_ok((uint64_t)(uintptr_t)fn)) fn = nullptr;
+        TT_TRACE("loader: hand-mapped builtin at %p (fill %d): slot %p -> %p\n", (void *)base, r, (void *)slot, fn);
+    }
+    pthread_mutex_unlock(&lock);
+    tt_nosuspend_leave();
+    return fn;
+}
+/* tt_manual_builtin_tramp's call (normal thread context on the host syscall stack, SysV): the program's last error and
+ * errno stay as they were, so the function the jmp reaches (kernel32!GetLastError too) sees the caller's state */
+extern "C" void tt_fill_manual_builtin(manual_builtin_frame *f)
+{
+    int saved_errno = errno;
+    DWORD saved_error = tt_get_last_error();
+    if (void *fn = manual_builtin_resolve((uintptr_t)f->slot)) {
+        f->rip = (uint64_t)(uintptr_t)fn;
+        f->rflags = (f->rflags & 0x250ED5u) | 0x202u;   /* CF PF AF ZF SF DF OF RF AC ID, IF; no TF in host code */
+    } else {
+        manual_skip_rip = (uintptr_t)f->rip;   /* back to the jmp: its #GP goes to the program's handlers */
+        f->rflags = (f->rflags & 0x250FD5u) | 0x202u;   /* preserve TF too for the program's SEH CONTEXT */
+    }
+    tt_set_last_error(saved_error);
+    errno = saved_errno;
+}
+/* seh.cpp fault_handler, async-signal-safe (no locks, no allocation, no byte of the program's stack): a #GP (error code
+ * 0) of a 64-bit program thread at pc. true: it was a hand-mapped builtin's jmp [rip + disp] through a sentinel slot and
+ * the thread now runs tt_manual_builtin_tramp on its syscall stack, or the slot was filled meanwhile and the jmp runs
+ * again; false: a #GP for the program's handlers. */
+extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    uintptr_t skip = manual_skip_rip;
+    manual_skip_rip = 0;
+    if (skip == pc) return false;
+    uint16_t op;
+    uint32_t disp;
+    int64_t v;
+    if (!tt_peek_u16((const void *)pc, &op) || op != 0x25FF || !tt_peek_u32((const void *)(pc + 2), &disp)) return false;
+    uintptr_t slot = pc + 6 + (uintptr_t)(intptr_t)(int32_t)disp;
+    if (!tt_peek_i64((const void *)slot, &v)) return false;
+    static __thread uintptr_t again_pc;
+    static __thread int again;
+    if ((uint64_t)v != TT_MANUAL_BUILTIN_SENTINEL) {
+        /* another thread filled the slot between this jmp's read and here (a jmp to a canonical address never takes a
+         * #GP): run it again, a few times at most */
+        if (!manual_target_ok((uint64_t)v)) return false;
+        if (again_pc != pc) { again_pc = pc; again = 0; }
+        return ++again <= 3;
+    }
+    again_pc = 0;
+    uintptr_t sys_sp = tt_sys_stack_cur, guest_rsp = (uintptr_t)g[REG_RSP];
+    if (!sys_sp) return false;   /* no syscall stack to fill on: the program's access violation, never its stack */
+    if (guest_rsp >= tt_sys_stack_lo && guest_rsp <= tt_sys_stack_top) {   /* the program runs on it (a callback) */
+        uintptr_t cand = (guest_rsp - 256u) & ~(uintptr_t)15u;
+        if (cand < sys_sp) sys_sp = cand;
+    }
+    if (sys_sp < tt_sys_stack_lo || sys_sp - tt_sys_stack_lo < 0x10000) return false;   /* room for the fill */
+    manual_builtin_frame *f = (manual_builtin_frame *)((sys_sp - sizeof(manual_builtin_frame)) & ~(uintptr_t)15u);
+    uint16_t cs, ss;
+    __asm__("movw %%cs, %0; movw %%ss, %1" : "=r"(cs), "=r"(ss));
+    f->slot = slot;
+    f->pad0 = 0;
+    f->rip = pc;
+    f->cs = cs;
+    f->rflags = (uint64_t)g[REG_EFL];
+    f->rsp = guest_rsp;
+    f->ss = ss;
+    f->pad1 = 0;
+    g[REG_RSP] = (greg_t)(uintptr_t)f;
+    g[REG_RIP] = (greg_t)(uintptr_t)tt_manual_builtin_tramp;
+    g[REG_EFL] &= ~(greg_t)(0x100 | 0x400 | 0x40000);   /* the runtime's code: no single step, DF clear, no alignment check */
+    tt_ucontext_force_cs64(ucv);
+    return true;
+}
+#endif
 
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
  * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are

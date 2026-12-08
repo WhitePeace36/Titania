@@ -353,7 +353,7 @@ if [ $X = x64 ]; then
     # a system32 file that differs from memory (another runtime's, stale) is never mapped over the module (review 257e H1)
     S32=$TITANIA_PREFIX/drive_c/windows/system32
     mv "$S32/kernel32.dll" "$T/k32-ours.dll"; cp "$T/k32-ours.dll" "$T/k32-other.dll"
-    printf '\220' | dd of="$T/k32-other.dll" bs=1 seek=$(($(stat -c %s "$T/k32-other.dll") - 1)) conv=notrunc 2>/dev/null
+    printf '\220' | dd of="$T/k32-other.dll" bs=1 seek=1048576 conv=notrunc 2>/dev/null   # .text (LAZY_DIR_END): inside mapped [0, data_rva)
     ln -s "$T/k32-other.dll" "$S32/kernel32.dll"   # a link: kept as "not ours", never rewritten
     out=$(run "$EMPTY" TITANIA_ANTICHEAT=1 EAC_LAUNCHERDIR=/nowhere -- anticheat.exe eos-maps 2)
     ck "EOS game: a differing system32 kernel32.dll is not mapped, the others are, and it is said once" 'printf "%s" "$out" | grep -q "^ANTICHEAT OK" && [ "$(grep -c "differs from this runtime" "$T/err")" = 1 ]'
