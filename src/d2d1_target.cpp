@@ -1436,7 +1436,7 @@ template <class I> struct RTFront : I {
     }
 };
 
-/* ---- ID2D1DeviceContext ---- */
+/* ---- ID2D1DeviceContext and ID2D1DeviceContext1 ---- */
 template <class I> struct DCFront : RTFront<I> {
     using RTFront<I>::r;
     HRESULT WINAPI CreateBitmap1(D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) override
@@ -1693,6 +1693,36 @@ template <class I> struct DCFront : RTFront<I> {
             else r->pop_clip();
         }
     }
+    HRESULT create_realization(ID2D1Geometry *g, bool stroked, float w, ID2D1StrokeStyle *s, ID2D1GeometryRealization **out)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        GeometryImpl *gi = geometry_impl(g);
+        if (!gi) return E_INVALIDARG;
+        bool ours = geometry_factory(gi) == r->factory;
+        geometry_release(gi);
+        if (!ours) return D2DERR_WRONG_FACTORY;
+        StrokeProps sp;
+        if (s && !stroke_props_of(s, &sp)) return E_INVALIDARG;
+        D2D1_RECT_F b;
+        HRESULT hr = g->GetBounds(nullptr, &b);   /* a path without its figures yet: D2DERR_WRONG_STATE */
+        if (FAILED(hr)) return hr;
+        *out = new Realization(r->dev, g, stroked, w, s);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateFilledGeometryRealization(ID2D1Geometry *g, FLOAT, ID2D1GeometryRealization **out) override { RTL; return create_realization(g, false, 0, nullptr, out); }
+    HRESULT WINAPI CreateStrokedGeometryRealization(ID2D1Geometry *g, FLOAT, FLOAT w, ID2D1StrokeStyle *s, ID2D1GeometryRealization **out) override
+    { RTL; return create_realization(g, true, w, s, out); }
+    void WINAPI DrawGeometryRealization(ID2D1GeometryRealization *gr, ID2D1Brush *b) override
+    {
+        RTL;
+        Realization *z = nullptr;
+        if (!gr || FAILED(gr->QueryInterface(IID_TT_D2D1Realization, (void **)&z))) { r->set_error(E_INVALIDARG); return; }
+        if (z->dev->dev != r->dev->dev) r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN);
+        else if (z->stroked) this->DrawGeometry(z->geometry, b, z->width, z->style);
+        else this->FillGeometry(z->geometry, b, nullptr);
+        z->Release();
+    }
     void WINAPI DrawGdiMetafile(tt::IUnknown *, const D2D1_POINT_2F *) override { TT_FIXME("d2d1: DrawGdiMetafile is not implemented\n"); }
     void WINAPI DrawBitmap1(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp) override
     {
@@ -1711,14 +1741,15 @@ template <class I> struct DCFront : RTFront<I> {
     { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
 };
 
-/* every render target also answers ID2D1DeviceContext, with a tear-off over the same core */
-struct DCTearOff final : DCFront<ID2D1DeviceContext> {
+/* every render target also answers ID2D1DeviceContext and ID2D1DeviceContext1, with a tear-off over the same core */
+static bool is_context_iid(const GUID &iid) { return iid == IID_ID2D1DeviceContext || iid == IID_ID2D1DeviceContext1; }
+struct DCTearOff final : DCFront<ID2D1DeviceContext1> {
     tt::IUnknown *outer;
     LONG refs = 1;
     DCTearOff(RT *core, tt::IUnknown *o) : outer(o) { r = core; outer->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_ID2D1DeviceContext)) { AddRef(); *out = this; return S_OK; }
+        if (out && is_context_iid(iid)) { AddRef(); *out = this; return S_OK; }
         return outer->QueryInterface(iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -1738,7 +1769,7 @@ template <class T> static HRESULT rt_qi(T *self, RT *core, const GUID &iid, void
     bool match = iid == IID_IUnknown || iid == IID_ID2D1Resource_ || iid == IID_ID2D1RenderTarget;
     for (const GUID *g : own) match = match || iid == *g;
     if (match) { self->AddRef(); *out = self; return S_OK; }
-    if (iid == IID_ID2D1DeviceContext) { *out = static_cast<ID2D1DeviceContext *>(new DCTearOff(core, self)); return S_OK; }
+    if (is_context_iid(iid)) { *out = static_cast<ID2D1DeviceContext1 *>(new DCTearOff(core, self)); return S_OK; }
     return E_NOINTERFACE;
 }
 
@@ -1799,12 +1830,12 @@ struct DCRTObj final : tt::Com<DCRTObj, RTFront<ID2D1DCRenderTarget>> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return rt_qi(this, &core, iid, out, { &IID_ID2D1DCRenderTarget }); }
     HRESULT WINAPI BindDC(HDC dc, const RECT *rc) override;
 };
-struct ContextObj final : tt::Com<ContextObj, DCFront<ID2D1DeviceContext>> {
+struct ContextObj final : tt::Com<ContextObj, DCFront<ID2D1DeviceContext1>> {
     RT core;
     ContextObj() { r = &core; core.self = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_ID2D1DeviceContext) { AddRef(); *out = static_cast<ID2D1DeviceContext *>(this); return S_OK; }
+        if (out && is_context_iid(iid)) { AddRef(); *out = static_cast<ID2D1DeviceContext1 *>(this); return S_OK; }
         return rt_qi(this, &core, iid, out, {});
     }
 };
@@ -2097,7 +2128,7 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     *out = o;
     return S_OK;
 }
-HRESULT WINAPI Device::CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out)
+HRESULT WINAPI Device::CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
@@ -2108,7 +2139,7 @@ HRESULT WINAPI Device::CreateDeviceContext(UINT32 options, ID2D1DeviceContext **
     *out = o;
     return S_OK;
 }
-HRESULT WINAPI Factory::CreateDevice(tt::IUnknown *dxgi_device, ID2D1Device **out)
+HRESULT WINAPI Factory::CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **out)
 {
     FLock l(this);
     if (!out) return E_POINTER;

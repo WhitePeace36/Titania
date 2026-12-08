@@ -46,6 +46,11 @@ TT_GUID(IID_ID2D1CommandList, 0xb4f34a19, 0x2383, 0x4d76, 0x94, 0xf6, 0xec, 0x34
 TT_GUID(IID_ID2D1ImageBrush, 0xfe9e984d, 0x3f95, 0x407c, 0xb5, 0xdb, 0xcb, 0x94, 0xd4, 0xe8, 0xf8, 0x7c);
 TT_GUID(IID_ID2D1ColorContext, 0x1c4820bb, 0x5771, 0x4518, 0xa5, 0x81, 0x2f, 0xe4, 0xdd, 0x0e, 0xc6, 0x57);
 TT_GUID(IID_TT_D2D1ColorContext, 0x7a17a2da, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
+TT_GUID(IID_ID2D1Factory2, 0x94f81a73, 0x9212, 0x4376, 0x9c, 0x58, 0xb1, 0x6a, 0x3a, 0x0d, 0x39, 0x92);
+TT_GUID(IID_ID2D1Device1, 0xd21768e1, 0x23a4, 0x4823, 0xa1, 0x4b, 0x7c, 0x3e, 0xba, 0x85, 0xd6, 0x58);
+TT_GUID(IID_ID2D1DeviceContext1, 0xd37f57e4, 0x6908, 0x459f, 0xa1, 0x99, 0xe7, 0x2f, 0x24, 0xf7, 0x99, 0x87);
+TT_GUID(IID_ID2D1GeometryRealization, 0xa16907d7, 0xbc02, 0x4801, 0x99, 0xe8, 0x8c, 0xf7, 0xf4, 0x85, 0xf7, 0x74);
+TT_GUID(IID_TT_D2D1Realization, 0x7a17a2db, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1CommandList, 0x7a17a2d9, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Brush, 0x7a17a2d3, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
 TT_GUID(IID_TT_D2D1Bitmap, 0x7a17a2d4, 0x9e0a, 0x4c11, 0x8f, 0x3e, 0x54, 0x69, 0x74, 0x61, 0x6e, 0x69);
@@ -399,12 +404,23 @@ struct ID2D1DeviceContext : ID2D1RenderTarget {
     virtual HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *e, const D2D1_RECT_F *r, const void *desc, D2D1_RECT_F *in, UINT32 n) = 0;
     virtual void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) = 0;
 };
+struct ID2D1GeometryRealization : ID2D1Resource {};
+struct ID2D1DeviceContext1 : ID2D1DeviceContext {
+    virtual HRESULT WINAPI CreateFilledGeometryRealization(ID2D1Geometry *g, FLOAT tolerance, ID2D1GeometryRealization **out) = 0;
+    virtual HRESULT WINAPI CreateStrokedGeometryRealization(ID2D1Geometry *g, FLOAT tolerance, FLOAT w, ID2D1StrokeStyle *s, ID2D1GeometryRealization **out) = 0;
+    virtual void WINAPI DrawGeometryRealization(ID2D1GeometryRealization *gr, ID2D1Brush *b) = 0;
+};
 struct ID2D1Device : ID2D1Resource {
     virtual HRESULT WINAPI CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out) = 0;
     virtual HRESULT WINAPI CreatePrintControl(tt::IUnknown *wic, tt::IUnknown *target, const void *props, tt::IUnknown **out) = 0;
     virtual void WINAPI SetMaximumTextureMemory(UINT64 n) = 0;
     virtual UINT64 WINAPI GetMaximumTextureMemory() = 0;
     virtual void WINAPI ClearResources(UINT32 ms) = 0;
+};
+struct ID2D1Device1 : ID2D1Device {
+    virtual UINT32 WINAPI GetRenderingPriority() = 0;
+    virtual void WINAPI SetRenderingPriority(UINT32 p) = 0;
+    virtual HRESULT WINAPI CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out) = 0;
 };
 struct ID2D1Factory : tt::IUnknown {
     virtual HRESULT WINAPI ReloadSystemMetrics() = 0;
@@ -440,7 +456,8 @@ struct ID2D1Multithread : tt::IUnknown {
     virtual void WINAPI Leave() = 0;
 };
 
-struct Factory final : tt::Com<Factory, ID2D1Factory1> {
+struct ID2D1Factory2 : ID2D1Factory1 { virtual HRESULT WINAPI CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **out) = 0; };
+struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     bool mt;
     pthread_mutex_t lock;
     void *d3d = nullptr;   /* the D3D11 device of HWND, DC and WIC targets (created on first use) */
@@ -482,7 +499,8 @@ struct Factory final : tt::Com<Factory, ID2D1Factory1> {
     HRESULT WINAPI CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, const D2D1_HWND_RENDER_TARGET_PROPERTIES *hp, ID2D1HwndRenderTarget **out) override;
     HRESULT WINAPI CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out) override;
     HRESULT WINAPI CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1DCRenderTarget **out) override;
-    HRESULT WINAPI CreateDevice(tt::IUnknown *dxgi_device, ID2D1Device **out) override;
+    HRESULT WINAPI CreateDevice(tt::IUnknown *dxgi_device, ID2D1Device **out) override { return CreateDevice1(dxgi_device, (ID2D1Device1 **)out); }
+    HRESULT WINAPI CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **out) override;
     HRESULT WINAPI CreateStrokeStyle1(const D2D1_STROKE_STYLE_PROPERTIES1 *p, const FLOAT *dashes, UINT32 n, ID2D1StrokeStyle1 **out) override
     { if (!out) return E_POINTER; *out = nullptr; if (!p) return E_INVALIDARG; return create_stroke_style(this, *p, dashes, n, out); }
     HRESULT WINAPI CreatePathGeometry1(ID2D1PathGeometry1 **out) override { if (!out) return E_POINTER; return create_path_geometry(this, out); }
@@ -561,7 +579,7 @@ template <class K> struct BytesHash {
     }
 };
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };
-struct Device final : tt::Com<Device, ID2D1Device> {
+struct Device final : tt::Com<Device, ID2D1Device1> {
     Factory *factory;
     void *dev = nullptr, *ctx = nullptr, *ctx1 = nullptr, *state = nullptr;
     void *vs = nullptr, *ps = nullptr, *rs = nullptr, *cb = nullptr, *mask = nullptr, *mask_srv = nullptr;
@@ -663,7 +681,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
         ULONG r;
         {
             FLock l(f);
-            r = tt::Com<Device, ID2D1Device>::Release();
+            r = tt::Com<Device, ID2D1Device1>::Release();
         }
         f->Release();
         return r;
@@ -683,14 +701,18 @@ struct Device final : tt::Com<Device, ID2D1Device> {
     }
     HRESULT init(void *d3d_dev);
     void *sampler(bool linear, UINT ex, UINT ey);
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Device }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Device, &IID_ID2D1Device1 }); }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
-    HRESULT WINAPI CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out) override;
+    HRESULT WINAPI CreateDeviceContext(UINT32 options, ID2D1DeviceContext **out) override { return CreateDeviceContext1(options, (ID2D1DeviceContext1 **)out); }
+    HRESULT WINAPI CreateDeviceContext1(UINT32 options, ID2D1DeviceContext1 **out) override;
     HRESULT WINAPI CreatePrintControl(tt::IUnknown *, tt::IUnknown *, const void *, tt::IUnknown **out) override
     { if (out) *out = nullptr; TT_FIXME("d2d1: printing is not implemented\n"); return E_NOTIMPL; }
     void WINAPI SetMaximumTextureMemory(UINT64 n) override { max_texture_memory = n; }
     UINT64 WINAPI GetMaximumTextureMemory() override { return max_texture_memory; }
     void WINAPI ClearResources(UINT32) override {}
+    UINT32 priority = 0;   /* D2D1_RENDERING_PRIORITY: a hint; the GPU has no second queue for it here */
+    UINT32 WINAPI GetRenderingPriority() override { return priority; }
+    void WINAPI SetRenderingPriority(UINT32 p) override { if (p <= 1) priority = p; }
 };
 enum : UINT32 { FMT_RGBA16F = 10, FMT_RGBA8_SRGB = 29, FMT_BGRA8_SRGB = 91 };
 /* the format stores linear light: D2D's sRGB colours are converted when drawn */
@@ -980,6 +1002,24 @@ struct StateBlock final : tt::Com<StateBlock, ID2D1DrawingStateBlock1> {
     void WINAPI GetTextRenderingParams(IDWriteRenderingParams **p) override { if (!p) return; *p = params; if (params) params->AddRef(); }
     void WINAPI GetDescription1(D2D1_DRAWING_STATE_DESCRIPTION1 *o) override { if (o) *o = d; }
     void WINAPI SetDescription1(const D2D1_DRAWING_STATE_DESCRIPTION1 *i) override { if (i) d = *i; }
+};
+/* A geometry and how to draw it. The pixels are realised by the mask cache, at the scale they are drawn with
+ * (so the flattening tolerance does not matter); geometries do not change. */
+struct Realization final : tt::Com<Realization, ID2D1GeometryRealization> {
+    Device *dev;
+    ID2D1Geometry *geometry;
+    bool stroked;
+    float width;
+    ID2D1StrokeStyle *style;
+    Realization(Device *d, ID2D1Geometry *g, bool st, float w, ID2D1StrokeStyle *s) : dev(d), geometry(g), stroked(st), width(w), style(s)
+    { d->AddRef(); g->AddRef(); if (s) s->AddRef(); }
+    ~Realization() { if (style) style->Release(); geometry->Release(); dev->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (out && iid == IID_TT_D2D1Realization) { AddRef(); *out = this; return S_OK; }
+        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1GeometryRealization });
+    }
+    void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
 };
 /* ---- command lists (src/d2d1_list.cpp) ---- */
 /* the drawing state of a render target; a list records it when a drawing call finds it changed */

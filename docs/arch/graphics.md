@@ -244,6 +244,10 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - **Image brushes**: the whole of a bitmap is a bitmap brush. Any other source rectangle, and command lists, are drawn into a tile texture
   first (`RT::image_tile`), by a context of the render target's own in the same batch, and the sampler extends that.
 - **Colour contexts** hold a colour space or an ICC profile and are kept by bitmaps; nothing converts colours with them (the colour management effect would).
+- **Interface versions**: `ID2D1Factory2`, `ID2D1Device1`, `ID2D1DeviceContext1`. Geometry realisations hold the geometry and stroke and are
+  drawn through the mask cache. `QueryInterface` refuses the next versions because most of their methods are missing.
+  `ID2D1DeviceContext2` needs ink, gradient meshes, image sources, 3D lookup tables, metafiles and transformed image sources.
+  Version 3 adds sprite batches, 4 SVG glyphs and colour bitmap glyphs, 5 SVG documents and `ID2D1ColorContext1`, 6 `BlendImage`.
 - Not implemented (FIXME, E_NOTIMPL): effects, meshes, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
   `CompareWithGeometry`. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 

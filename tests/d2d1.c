@@ -2406,6 +2406,108 @@ static void test_color_context(void)
     ID3D11Texture2D_Release(tex);
 }
 
+/* ---- ID2D1Factory2, ID2D1Device1, ID2D1DeviceContext1: their methods follow the last of the version before ---- */
+DEFINE_GUID(IID_Factory2, 0x94f81a73, 0x9212, 0x4376, 0x9c, 0x58, 0xb1, 0x6a, 0x3a, 0x0d, 0x39, 0x92);
+DEFINE_GUID(IID_Factory3, 0x0869759f, 0x4f00, 0x413f, 0xb0, 0x3e, 0x2b, 0xda, 0x45, 0x40, 0x4d, 0x0f);
+DEFINE_GUID(IID_Device1, 0xd21768e1, 0x23a4, 0x4823, 0xa1, 0x4b, 0x7c, 0x3e, 0xba, 0x85, 0xd6, 0x58);
+DEFINE_GUID(IID_Device2, 0xa44472e1, 0x8dfb, 0x4e60, 0x84, 0x92, 0x6e, 0x28, 0x61, 0xc9, 0xca, 0x8b);
+DEFINE_GUID(IID_DeviceContext1, 0xd37f57e4, 0x6908, 0x459f, 0xa1, 0x99, 0xe7, 0x2f, 0x24, 0xf7, 0x99, 0x87);
+DEFINE_GUID(IID_DeviceContext2, 0x394ea6a3, 0x0c34, 0x4321, 0x95, 0x0b, 0x6c, 0xa2, 0x0f, 0x0b, 0xe6, 0xc7);
+DEFINE_GUID(IID_Realization, 0xa16907d7, 0xbc02, 0x4801, 0x99, 0xe8, 0x8c, 0xf7, 0xf4, 0x85, 0xf7, 0x74);
+#define SLOTS(type) (sizeof(type) / sizeof(void *))
+#define DC1_FILLED(dc, g, out) VT(dc, SLOTS(ID2D1DeviceContextVtbl), void *, FLOAT, IUnknown **)(dc, g, 0.25f, out)
+#define DC1_STROKED(dc, g, w, s, out) VT(dc, SLOTS(ID2D1DeviceContextVtbl) + 1, void *, FLOAT, FLOAT, void *, IUnknown **)(dc, g, 0.25f, w, s, out)
+#define DC1_DRAW(dc, gr, b) VT(dc, SLOTS(ID2D1DeviceContextVtbl) + 2, void *, void *)(dc, gr, b)
+static void test_versions(void)
+{
+    IUnknown *f2 = NULL, *d1 = NULL, *dc1 = NULL, *unk = NULL, *fill = NULL, *stroke = NULL;
+    IDXGIDevice *xd = NULL;
+    HRESULT hr = ID2D1Factory_QueryInterface(factory, &IID_Factory2, (void **)&f2);
+    ok(hr == S_OK && f2, "ID2D1Factory2: %#lx", hr);
+    if (!f2) return;
+    ok(ID2D1Factory_QueryInterface(factory, &IID_Factory3, (void **)&unk) == E_NOINTERFACE && !unk, "ID2D1Factory3 is not there");
+    ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd);
+    hr = VT(f2, SLOTS(ID2D1Factory1Vtbl), void *, IUnknown **)(f2, xd, &d1);
+    ok(hr == S_OK && d1, "ID2D1Factory2::CreateDevice: %#lx", hr);
+    hr = VT(f2, SLOTS(ID2D1Factory1Vtbl), void *, IUnknown **)(f2, NULL, &unk);
+    ok(hr == E_INVALIDARG && !unk, "CreateDevice(NULL): %#lx", hr);
+    IDXGIDevice_Release(xd);
+    IUnknown_Release(f2);
+    if (!d1) return;
+    UINT slot = SLOTS(ID2D1DeviceVtbl);
+    ok(IUnknown_QueryInterface(d1, &IID_Device1, (void **)&unk) == S_OK && unk == d1, "ID2D1Device1");
+    if (unk) IUnknown_Release(unk);
+    ok(IUnknown_QueryInterface(d1, &IID_Device2, (void **)&unk) == E_NOINTERFACE && !unk, "ID2D1Device2 is not there");
+    ok(CC_U32(d1, slot) == 0, "priority: %u", CC_U32(d1, slot));
+    VT(d1, slot + 1, UINT32)(d1, 1);
+    ok(CC_U32(d1, slot) == 1, "SetRenderingPriority(LOW)");
+    VT(d1, slot + 1, UINT32)(d1, 5);
+    ok(CC_U32(d1, slot) == 1, "SetRenderingPriority(5)");
+    hr = VT(d1, slot + 2, UINT32, IUnknown **)(d1, 0, &dc1);
+    ok(hr == S_OK && dc1, "ID2D1Device1::CreateDeviceContext: %#lx", hr);
+    ok(VT(d1, slot + 2, UINT32, IUnknown **)(d1, 9, &unk) == E_INVALIDARG && !unk, "device context options 9");
+    if (dc1) {
+        ok(IUnknown_QueryInterface(dc1, &IID_DeviceContext1, (void **)&unk) == S_OK && unk == dc1, "ID2D1DeviceContext1");
+        if (unk) IUnknown_Release(unk);
+        ok(IUnknown_QueryInterface(dc1, &IID_DeviceContext2, (void **)&unk) == E_NOINTERFACE && !unk, "ID2D1DeviceContext2 is not there");
+        ok(IUnknown_Release(dc1) == 0, "context freed");
+    }
+    ok(IUnknown_Release(d1) == 0, "device freed");
+
+    /* geometry realisations */
+    ID3D11Texture2D *tex;
+    ID2D1Bitmap1 *target = NULL;
+    ID2D1DeviceContext *dc = make_dc(&tex, &target);
+    ID2D1RenderTarget *rt = AS_RT(dc);
+    D2D1_RECT_F r = { 8, 8, 24, 24 };
+    ID2D1RectangleGeometry *g = NULL;
+    ID2D1Factory_CreateRectangleGeometry(factory, &r, &g);
+    ID2D1SolidColorBrush *green = solid(rt, 0, 1, 0, 1), *blue = solid(rt, 0, 0, 1, 1);
+    hr = DC1_FILLED(dc, g, &fill);
+    ok(hr == S_OK && fill, "CreateFilledGeometryRealization: %#lx", hr);
+    hr = DC1_STROKED(dc, g, 4.0f, NULL, &stroke);
+    ok(hr == S_OK && stroke, "CreateStrokedGeometryRealization: %#lx", hr);
+    ok(DC1_FILLED(dc, NULL, &unk) == E_INVALIDARG && !unk, "no geometry");
+    ok(DC1_FILLED(dc, g, NULL) == E_POINTER, "no result pointer");
+    ok(DC1_STROKED(dc, g, 4.0f, g, &unk) == E_INVALIDARG && !unk, "a geometry as the stroke style");
+    ID2D1PathGeometry *open_path = NULL;
+    ID2D1Factory_CreatePathGeometry(factory, &open_path);
+    hr = DC1_FILLED(dc, open_path, &unk);
+    ok(hr == D2DERR_WRONG_STATE && !unk, "a path without figures yet: %#lx", hr);
+    ID2D1PathGeometry_Release(open_path);
+    ID2D1RectangleGeometry_Release(g);   /* the realisations keep it */
+    if (!fill || !stroke) return;
+    ok(IUnknown_QueryInterface(fill, &IID_Realization, (void **)&unk) == S_OK && unk == fill, "ID2D1GeometryRealization");
+    if (unk) IUnknown_Release(unk);
+    D2D1_MATRIX_3X2_F moved = { 1, 0, 0, 1, 16, 16 };
+    ID2D1Image *l = NULL;
+    for (int i = 0; i < 4; i++) {   /* from the second time with the cached mask; at last through a command list */
+        if (i == 3) l = list_begin(dc);
+        else { ID2D1RenderTarget_BeginDraw(rt); clear(rt, 1, 0, 0, 1); }
+        DC1_DRAW(dc, fill, green);
+        ID2D1RenderTarget_SetTransform(rt, &moved);
+        DC1_DRAW(dc, stroke, blue);
+        ID2D1RenderTarget_SetTransform(rt, &identity);
+        if (i == 3) { list_end(dc, l, target); hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1); ID2D1Image_Release(l); }
+        else hr = end(rt);
+        ok(hr == S_OK, "DrawGeometryRealization: %#lx", hr);
+        readback(tex);
+        ok_px(7, 10, 0xffff0000, 2); ok_px(8, 10, 0xff00ff00, 2); ok_px(20, 20, 0xff00ff00, 2);
+        ok_px(22, 30, 0xff0000ff, 2); ok_px(25, 30, 0xff0000ff, 2); ok_px(30, 30, 0xffff0000, 2); ok_px(41, 41, 0xff0000ff, 2); ok_px(42, 42, 0xffff0000, 2);
+    }
+    ID2D1RenderTarget_BeginDraw(rt);
+    DC1_DRAW(dc, NULL, green);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "DrawGeometryRealization(NULL): %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    DC1_DRAW(dc, fill, NULL);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "DrawGeometryRealization without a brush: %#lx", hr);
+    ok(IUnknown_Release(fill) == 0 && IUnknown_Release(stroke) == 0, "realisations freed");
+    REL(green); REL(blue); REL(target); REL(dc);
+    ID3D11Texture2D_Release(tex);
+}
+
 /* a DC render target composes over the DC's pixels */
 static void test_dc_target(void)
 {
@@ -2627,6 +2729,7 @@ int main(int argc, char **argv)
             test_command_list();
             test_image_brush();
             test_color_context();
+            test_versions();
             test_linear_targets();
             test_dc_target();
             test_wic_target();

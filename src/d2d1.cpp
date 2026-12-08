@@ -18,7 +18,7 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: effects (ID2D1Effect), meshes, printing, SVG, ink, gradient meshes, ID2D1Factory2+ / ID2D1DeviceContext1+.
+ * Not yet: effects (ID2D1Effect), meshes, printing, SVG, ink, gradient meshes, ID2D1Factory3+ / ID2D1Device2+ / ID2D1DeviceContext2+.
  */
 #include "d2d1_internal.h"
 namespace d2d {
@@ -31,7 +31,7 @@ ID2D1Factory *factory_iface(Factory *f) { return f; }
 HRESULT WINAPI Factory::QueryInterface(const GUID &iid, void **out)
 {
     if (out && iid == IID_ID2D1Multithread) { *out = static_cast<ID2D1Multithread *>(new Multithread(this)); return S_OK; }
-    return qi(iid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1 });
+    return qi(iid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2 });
 }
 
 UINT system_dpi()
