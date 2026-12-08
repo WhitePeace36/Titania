@@ -683,7 +683,6 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     case 68: need = 72; break; /* FileStatInformation */
     case 70: need = 96; break; /* FileStatLxInformation */
     case 71: need = 4;  break; /* FileCaseSensitiveInformation */
-    case 74: need = 72; break; /* FileStatBasicInformation */
     default: return ST_INVALID_INFO_CLASS;
     }
     if (!info || len < need) return (NTSTATUS_)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
@@ -2343,6 +2342,11 @@ static const nt_obj_type_desc nt_object_types[] = {
     { "Device",        0x00120089, 0x00120116, 0x001200A0, 0x001F01FF, 0x001F01FF },
     { "WindowStation", 0x0002037F, 0x0002001C, 0x00020000, 0x000F037F, 0x000F037F },
     { "Desktop",       0x00020041, 0x000200BE, 0x00020100, 0x000F01FF, 0x000F01FF },
+    { "ALPC Port",     0x00020001, 0x00020001, 0x00020001, 0x001F0001, 0x001F0001 },
+    { "EventPair",     0x00020000, 0x00020000, 0x00120000, 0x001F0000, 0x001F0000 },
+    { "Profile",       0x00020001, 0x00020001, 0x00020001, 0x000F0001, 0x000F0001 },
+    { "Session",       0x00020001, 0x00020002, 0x00020000, 0x000F0003, 0x000F0003 },
+    { "ActivityReference", 0x00020001, 0x00020001, 0x00020001, 0x001F0001, 0x001F0001 },
 };
 static constexpr size_t NT_OBJECT_TYPE_COUNT = sizeof nt_object_types / sizeof nt_object_types[0];
 static int find_obj_type_index(const char *name)

@@ -31,6 +31,7 @@ constexpr NTSTATUS ST_ACCESS_DENIED            = (NTSTATUS)0xC0000022;
 constexpr NTSTATUS ST_BUFFER_TOO_SMALL         = (NTSTATUS)0xC0000023;
 constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH     = (NTSTATUS)0xC0000024;
 constexpr NTSTATUS ST_PRIVILEGE_NOT_HELD       = (NTSTATUS)0xC0000061;
+constexpr NTSTATUS ST_INVALID_SID              = (NTSTATUS)0xC0000078;
 constexpr NTSTATUS ST_PROFILING_NOT_STOPPED    = (NTSTATUS)0xC00000B7;
 constexpr NTSTATUS ST_PROFILING_NOT_STARTED    = (NTSTATUS)0xC00000B8;
 constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
@@ -98,7 +99,7 @@ DWORD map_profile_access(DWORD access)
     if (access & 0x40000000u /* GENERIC_WRITE */)   r |= 0x00020001u;
     if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= 0x00020001u;
     if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= PROFILE_ALL_ACCESS_;
-    return r ? r : 0x80000000u; /* tracked zero-rights sentinel */
+    return r ? r : 0x00800000u; /* TT_ACCESS_NONE */
 }
 
 struct ProfileObj {
@@ -231,18 +232,19 @@ static WINAPI NTSTATUS tt_NtInitializeEnclave(HANDLE proc, void *base_addr, void
     return ST_NOT_SUPPORTED;
 }
 
-static WINAPI NTSTATUS tt_NtCallEnclave(void *routine, void *reserved, ULONG flags, void **param_ret)
+static WINAPI NTSTATUS tt_NtCallEnclave(void *routine, void *reserved, BOOLEAN wait_for_thread, void **param_ret)
 {
-    (void)reserved;
+    (void)reserved; (void)wait_for_thread;
     NTSTATUS st = 0;
     if (!probe_rd(param_ret, sizeof *param_ret, &st) || !probe_wr(param_ret, sizeof *param_ret, &st)) return st;
-    if (!routine || flags > 1u) return ST_INVALID_PARAMETER;
+    if (!routine) return ST_INVALID_PARAMETER;
     return ST_NOT_SUPPORTED;
 }
 
-static WINAPI NTSTATUS tt_NtTerminateEnclave(void *base_addr, ULONG flags)
+static WINAPI NTSTATUS tt_NtTerminateEnclave(void *base_addr, BOOLEAN wait_for_thread)
 {
-    if (!base_addr || (flags & ~1u)) return ST_INVALID_PARAMETER;
+    (void)wait_for_thread;
+    if (!base_addr) return ST_INVALID_PARAMETER;
     return ST_NOT_SUPPORTED;
 }
 
@@ -343,7 +345,9 @@ static WINAPI NTSTATUS tt_NtCopyFileChunk(HANDLE src_h, HANDLE dst_h, HANDLE eve
     if (src_key && !probe_rd(src_key, sizeof *src_key, &st)) return st;
     if (dst_key && !probe_rd(dst_key, sizeof *dst_key, &st)) return st;
 
-    if (flags != 0 || src_off < 0 || dst_off < 0) return ST_INVALID_PARAMETER;
+    if (flags != 0 || src_off < 0 || dst_off < 0 ||
+        src_off > INT64_MAX - (int64_t)length || dst_off > INT64_MAX - (int64_t)length)
+        return ST_INVALID_PARAMETER;
 
     if (ev_ref) tt_event_reset(ev_ref.get());
 
@@ -409,7 +413,14 @@ static WINAPI NTSTATUS tt_NtQueryQuotaInformationFile(HANDLE file_h, IOSB_ *iosb
     if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
     if (len && !probe_wr(buf, len, &st)) return st;
     if (sid_list_len && !probe_rd(sid_list, sid_list_len, &st)) return st;
-    if (start_sid && !probe_rd(start_sid, 8, &st)) return st;
+    if (start_sid) {
+        if (!probe_rd(start_sid, 8, &st)) return st;
+        BYTE rev = 0, sub_cnt = 0;
+        memcpy(&rev, start_sid, 1);
+        memcpy(&sub_cnt, (const BYTE *)start_sid + 1, 1);
+        if (rev != 1 || sub_cnt > 15) return ST_INVALID_SID;
+        if (!probe_rd(start_sid, 8u + 4u * (size_t)sub_cnt, &st)) return st;
+    }
     if (!buf || len == 0) return ST_INVALID_PARAMETER;
 
     IOSB_ io = { { ST_NO_MORE_ENTRIES }, 0 };

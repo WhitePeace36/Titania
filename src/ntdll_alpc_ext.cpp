@@ -173,8 +173,15 @@ static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *rep
         if (it != ch->replies.end()) {
             PortMsg rep = std::move(it->second);
             ch->replies.erase(it);
+            ch->aborted_replies.erase(mid);
             pthread_mutex_unlock(&ch->mu);
             return copy_port_msg_out(rep, reply_msg, nullptr);
+        }
+        auto ait = ch->aborted_replies.find(mid);
+        if (ait != ch->aborted_replies.end()) {
+            ch->aborted_replies.erase(ait);
+            pthread_mutex_unlock(&ch->mu);
+            return ST_PORT_DISCONNECTED;
         }
         if (ch->disconnected) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
         pthread_cond_wait(&ch->cv, &ch->mu);
@@ -191,7 +198,6 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPortEx(HANDLE *out, const OA_ *conn_port_
                                               void *out_attr, void *in_attr,
                                               const int64_t *timeout)
 {
-    (void)out_attr; (void)in_attr;
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
     if (!conn_port_oa) return ST_INVALID_PARAMETER;
@@ -202,6 +208,9 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPortEx(HANDLE *out, const OA_ *conn_port_
     if (conn_oa_copy.SecurityDescriptor &&
         !tt_sec::probe_sd_read((const SD_ *)conn_oa_copy.SecurityDescriptor, &st)) return st;
     if (server_sec_req && !tt_sec::probe_sd_read((const SD_ *)server_sec_req, &st)) return st;
+    /* Probe ALPC_MESSAGE_ATTRIBUTES 8-byte headers (AllocatedAttributes + ValidAttributes) */
+    if (out_attr && !probe_rd(out_attr, 8, &st)) return st;
+    if (in_attr && (!probe_rd(in_attr, 8, &st) || !probe_wr(in_attr, 8, &st))) return st;
     if (!has_name) return ST_OBJECT_NAME_INVALID;
     return alpc_connect_common(out, name, client_port_oa, port_attr, flags, conn_msg, conn_msg_sz, timeout);
 }
@@ -250,15 +259,20 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
         tt::Ref sr = tt::handle(section_h, 0);
         if (!sr) return ST_INVALID_HANDLE;
         if (sr->type != TT_OBJ_MAPPING || sr->u.mapping.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
-        actual_sz = section_size ? section_size : (SIZE_T)sr->u.mapping.size;
-        if (actual_sz == 0 || actual_sz > sr->u.mapping.size) return ST_INVALID_PARAMETER;
+        DWORD srights = tt_handle_access(section_h);
+        if (srights && (srights & 0x0006u /* SECTION_MAP_WRITE | SECTION_MAP_READ */) != 0x0006u)
+            return ST_ACCESS_DENIED;
+        uint64_t req_sz = section_size ? (uint64_t)section_size : sr->u.mapping.size;
+        if (req_sz == 0 || req_sz > sr->u.mapping.size || req_sz > (uint64_t)MAX_ALPC_SECTION_BYTES)
+            return ST_INVALID_PARAMETER;
+        actual_sz = (SIZE_T)req_sz;
         sec_fd = dup(sr->u.mapping.fd);
         if (sec_fd < 0) return ST_NO_MEMORY;
     } else {
         if (section_size == 0 || section_size > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
         SIZE_T rounded = (section_size + 4095u) & ~(SIZE_T)4095u;
         if (rounded < section_size || rounded > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
-        sec_fd = memfd_create("titania-alpc-sec", MFD_CLOEXEC);
+        sec_fd = memfd_create("alpc-sec", MFD_CLOEXEC);
         if (sec_fd < 0) return ST_NO_MEMORY;
         if (ftruncate(sec_fd, (off_t)rounded) != 0) {
             close(sec_fd);
@@ -325,7 +339,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
         if (dup_fd < 0) return ST_NO_MEMORY;
     }
 
-    void *base = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
+    void *base = tt_vm_mmap_user(map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
     close(dup_fd);
     if (base == MAP_FAILED) return ST_NO_MEMORY;
 
@@ -537,6 +551,13 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
         ALPC_SERVER_INFORMATION_ si{};
         if (!probe_rd(info, sizeof si, &st)) return st;
         memcpy(&si, info, sizeof si);
+        if (!si.In.ThreadHandle) return ST_INVALID_HANDLE;
+        if ((LONG_PTR)si.In.ThreadHandle != -2) {
+            if (is_pseudo_handle(si.In.ThreadHandle)) return ST_OBJECT_TYPE_MISMATCH;
+            tt::Ref tr = tt::handle(si.In.ThreadHandle, 0);
+            if (!tr) return ST_INVALID_HANDLE;
+            if (tr->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
+        }
         if (port_h) {
             std::shared_ptr<PortChannel> ch;
             if ((st = get_port_checked(port_h, true, true, 0, ch))) return st;

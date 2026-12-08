@@ -48,7 +48,9 @@ typedef LONG NTSTATUS;
 #define ST_OBJECT_TYPE_MISMATCH   ((NTSTATUS)0xC0000024)
 #define ST_OBJECT_NAME_NOT_FOUND  ((NTSTATUS)0xC0000034)
 #define ST_OBJECT_NAME_COLLISION  ((NTSTATUS)0xC0000035)
+#define ST_PORT_DISCONNECTED      ((NTSTATUS)0xC0000037)
 #define ST_PRIVILEGE_NOT_HELD     ((NTSTATUS)0xC0000061)
+#define ST_INVALID_SID            ((NTSTATUS)0xC0000078)
 #define ST_PROFILING_NOT_STOPPED  ((NTSTATUS)0xC00000B7)
 #define ST_PROFILING_NOT_STARTED  ((NTSTATUS)0xC00000B8)
 #define ST_NOT_SUPPORTED          ((NTSTATUS)0xC00000BB)
@@ -263,6 +265,17 @@ static void check_obj_type(HANDLE h, const WCHAR *want_type)
     CHECK(tname->Length == wcslen(want_type) * 2 && memcmp(tname->Buffer, want_type, tname->Length) == 0);
 }
 
+static void check_granted_access(HANDLE h, DWORD want_access)
+{
+    typedef NTSTATUS (WINAPI *qo_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+    qo_t pQO = (qo_t)ntn("QueryObject");
+    struct { ULONG Attributes; DWORD GrantedAccess; ULONG HandleCount; ULONG PointerCount; ULONG Pad[10]; } bi;
+    memset(&bi, 0, sizeof bi);
+    ULONG rl = 0;
+    CHECKX(pQO(h, 0 /* ObjectBasicInformation */, &bi, sizeof bi, &rl), ST_SUCCESS);
+    CHECKX(bi.GrantedAccess, want_access);
+}
+
 /* ---- 0. Verify all 56 paired Nt/Zw exports & syscall stub numbers ---- */
 static void test_exports_and_stubs(void)
 {
@@ -367,6 +380,39 @@ static DWORD WINAPI alpc_server_thread(void *arg)
     if (pRWR(c->listen_port, rep) != ST_SUCCESS) return 5;
     if (rep->u1.s1.DataLength == 4 && memcmp(repbuf + sizeof(PORT_MSG_), "DONE", 4) == 0)
         c->ok = 2;
+    return 0;
+}
+
+typedef struct { HANDLE listen_port; HANDLE server_comm; NTSTATUS rwr_st; } ALPC_DISC_CTX_;
+static DWORD WINAPI alpc_disconnect_server(void *arg)
+{
+    ALPC_DISC_CTX_ *c = (ALPC_DISC_CTX_ *)arg;
+    typedef NTSTATUS (WINAPI *swr_t)(HANDLE, DWORD, PORT_MSG_ *, void *, PORT_MSG_ *, SIZE_T *, void *, const LONGLONG *);
+    typedef NTSTATUS (WINAPI *acc_t)(HANDLE *, HANDLE, DWORD, const OA_ *, const ALPC_PORT_ATTR_ *, void *, PORT_MSG_ *, void *, BOOLEAN);
+    typedef NTSTATUS (WINAPI *rwr_t)(HANDLE, PORT_MSG_ *);
+    swr_t pSWR = (swr_t)ntn("AlpcSendWaitReceivePort");
+    acc_t pAcc = (acc_t)ntn("AlpcAcceptConnectPort");
+    rwr_t pRWR = (rwr_t)ntn("ReplyWaitReplyPort");
+
+    BYTE rbuf[256];
+    SIZE_T rsz = sizeof rbuf;
+    if (pSWR(c->listen_port, 0, NULL, NULL, (PORT_MSG_ *)rbuf, &rsz, NULL, NULL) != ST_SUCCESS) return 1;
+    PORT_MSG_ *conn = (PORT_MSG_ *)rbuf;
+    BYTE abuf[128]; memset(abuf, 0, sizeof abuf);
+    PORT_MSG_ *amsg = (PORT_MSG_ *)abuf;
+    amsg->MessageId = conn->MessageId;
+    amsg->u1.s1.TotalLength = (USHORT)sizeof(PORT_MSG_);
+    if (pAcc(&c->server_comm, c->listen_port, 0, NULL, NULL, NULL, amsg, NULL, TRUE) != ST_SUCCESS) return 2;
+
+    /* Receive sync request, then call NtReplyWaitReplyPort on listen_port; client closes without replying! */
+    rsz = sizeof rbuf;
+    if (pSWR(c->listen_port, 0, NULL, NULL, (PORT_MSG_ *)rbuf, &rsz, NULL, NULL) != ST_SUCCESS) return 3;
+    PORT_MSG_ *req = (PORT_MSG_ *)rbuf;
+    BYTE repbuf[128]; memset(repbuf, 0, sizeof repbuf);
+    PORT_MSG_ *rep = (PORT_MSG_ *)repbuf;
+    rep->MessageId = req->MessageId;
+    rep->u1.s1.TotalLength = (USHORT)sizeof(PORT_MSG_);
+    c->rwr_st = pRWR(c->listen_port, rep);
     return 0;
 }
 
@@ -497,7 +543,7 @@ static void test_alpc_lpc(void)
     CloseHandle(th);
     CHECKX(sctx.ok, 2);
 
-    /* Port Section + Section View (real shared memory read/write!) */
+    /* Port Section + Section View (real shared memory read/write + i386 user-VA limit!) */
     HANDLE alpc_sec = NULL;
     SIZE_T actual_sz = 0;
     CHECKX(pCPS(cli_port, 0, NULL, 8192, &alpc_sec, &actual_sz), ST_SUCCESS);
@@ -508,6 +554,9 @@ static void test_alpc_lpc(void)
     va.ViewSize = 4096;
     CHECKX(pCSV(cli_port, 0, &va), ST_SUCCESS);
     CHECK(va.ViewBase != NULL && va.ViewSize == 4096);
+#ifndef _WIN64
+    CHECK((ULONG_PTR)va.ViewBase < 0x80000000u);
+#endif
     strcpy((char *)va.ViewBase, "ALPC_VIEW_OK");
     CHECK(strcmp((char *)va.ViewBase, "ALPC_VIEW_OK") == 0);
     CHECKX(pDSV(cli_port, 0, va.ViewBase), ST_SUCCESS);
@@ -515,12 +564,16 @@ static void test_alpc_lpc(void)
     CHECKX(pDPS(cli_port, 0, alpc_sec), ST_SUCCESS);
     CHECKX(pDPS(cli_port, 0, alpc_sec), ST_NOT_FOUND);
 
-    /* Port Section backed by real CreateFileMapping handle */
+    /* Port Section backed by real CreateFileMapping handle + read-only access check */
     HANDLE fm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
     CHECK(fm != NULL);
     CHECKX(pCPS(cli_port, 0, fm, 4096, &alpc_sec, &actual_sz), ST_SUCCESS);
     CHECKX(actual_sz, 4096);
     CHECKX(pDPS(cli_port, 0, alpc_sec), ST_SUCCESS);
+    HANDLE fm_ro = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), fm, GetCurrentProcess(), &fm_ro, FILE_MAP_READ, FALSE, 0));
+    CHECKX(pCPS(cli_port, 0, fm_ro, 4096, &alpc_sec, &actual_sz), ST_ACCESS_DENIED);
+    CloseHandle(fm_ro);
     CloseHandle(fm);
 
     /* Resource Reserve */
@@ -562,6 +615,12 @@ static void test_alpc_lpc(void)
     sinfo.In.ThreadHandle = GetCurrentThread();
     CHECKX(pAQI(NULL, 4 /* AlpcServerInformation */, &sinfo, sizeof sinfo, &rl), ST_SUCCESS);
     CHECKX(sinfo.Out.ConnectedProcessId, (ULONG_PTR)GetCurrentProcessId());
+    memset(&sinfo, 0, sizeof sinfo);
+    sinfo.In.ThreadHandle = (HANDLE)(ULONG_PTR)0xDEAD1234;
+    CHECKX(pAQI(NULL, 4, &sinfo, sizeof sinfo, &rl), ST_INVALID_HANDLE);
+    memset(&sinfo, 0, sizeof sinfo);
+    sinfo.In.ThreadHandle = (HANDLE)(LONG_PTR)-1;
+    CHECKX(pAQI(NULL, 4, &sinfo, sizeof sinfo, &rl), ST_OBJECT_TYPE_MISMATCH);
 
     HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
     ALPC_ASSOC_IOCP_ assoc = { (void *)(ULONG_PTR)0x77, iocp };
@@ -609,11 +668,22 @@ static void test_alpc_lpc(void)
     arm_guard(guard_page);
     CHECKX(pICC(cli_port, (PORT_MSG_ *)guard_page, 0), ST_GUARD);
 
-    /* Raw syscall + reduced access DuplicateHandle check */
-    HANDLE ro_port = NULL;
+    /* Raw syscall + reduced/zero access DuplicateHandle check (TT_ACCESS_NONE, no 0x80000000 leak!) */
+    HANDLE ro_port = NULL, z_port = NULL;
     CHECK(DuplicateHandle(GetCurrentProcess(), cli_port, GetCurrentProcess(), &ro_port, READ_CONTROL, FALSE, 0));
     CHECKX(pCRR(ro_port, 0, 64, &res_id), ST_ACCESS_DENIED);
     CloseHandle(ro_port);
+    CHECK(DuplicateHandle(GetCurrentProcess(), cli_port, GetCurrentProcess(), &z_port, 0, FALSE, 0));
+    check_granted_access(z_port, 0);
+    CHECKX(pCRR(z_port, 0, 64, &res_id), ST_ACCESS_DENIED);
+    CloseHandle(z_port);
+
+    /* NtAlpcConnectPortEx out_attr/in_attr PAGE_GUARD probing */
+    HANDLE dummy_cli = NULL;
+    arm_guard(guard_page);
+    CHECKX(pACEx(&dummy_cli, &poa, NULL, NULL, 0, NULL, NULL, NULL, guard_page, NULL, NULL), ST_GUARD);
+    arm_guard(guard_page);
+    CHECKX(pACEx(&dummy_cli, &poa, NULL, NULL, 0, NULL, NULL, NULL, NULL, guard_page, NULL), ST_GUARD);
 
     aqi_t rawAQI = (aqi_t)emit_raw(0, 0x0089, 5);
     CHECKX(rawAQI(sctx.server_comm, 0, &bi, sizeof bi, &rl), ST_SUCCESS);
@@ -621,6 +691,27 @@ static void test_alpc_lpc(void)
     CloseHandle(cli_port);
     CloseHandle(sctx.server_comm);
     CloseHandle(sctx.listen_port);
+
+    /* R1 #6: NtReplyWaitReplyPort on listening port wakes cleanly when client disconnects */
+    US_ dname; INIT_US(dname, L"\\RPC Control\\Wave4DiscPort");
+    OA_ doa; INIT_OA(doa); doa.ObjectName = &dname;
+    ALPC_DISC_CTX_ dctx; memset(&dctx, 0, sizeof dctx);
+    CHECKX(pACP(&dctx.listen_port, &doa, &pattr), ST_SUCCESS);
+    HANDLE dth = CreateThread(NULL, 0, alpc_disconnect_server, &dctx, 0, NULL);
+    CHECK(dth != NULL);
+    HANDLE dcli = NULL;
+    CHECKX(pACEx(&dcli, &doa, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL), ST_SUCCESS);
+    memset(sbuf, 0, sizeof sbuf);
+    sm->u1.s1.TotalLength = (USHORT)sizeof(PORT_MSG_);
+    rsz = sizeof rbuf;
+    CHECKX(pSWR(dcli, 0x20000, sm, NULL, (PORT_MSG_ *)rbuf, &rsz, NULL, NULL), ST_SUCCESS);
+    /* Close client port WITHOUT replying: server's NtReplyWaitReplyPort must wake with ST_PORT_DISCONNECTED */
+    CloseHandle(dcli);
+    CHECK(WaitForSingleObject(dth, 5000) == WAIT_OBJECT_0);
+    CloseHandle(dth);
+    CHECKX(dctx.rwr_st, ST_PORT_DISCONNECTED);
+    if (dctx.server_comm) CloseHandle(dctx.server_comm);
+    CloseHandle(dctx.listen_port);
 }
 
 /* ---- 2. EventPair (8 syscalls) ---- */
@@ -690,13 +781,17 @@ static void test_eventpair(void)
     CHECKX(pSL(ep4), ST_SUCCESS);
     CHECKX(pWL(ep2), ST_SUCCESS);
 
-    /* Access check via DuplicateHandle with READ_CONTROL only */
-    HANDLE ro = NULL;
+    /* Access check via DuplicateHandle with READ_CONTROL and 0 (no 0x80000000 leak!) */
+    HANDLE ro = NULL, zr = NULL;
     CHECK(DuplicateHandle(GetCurrentProcess(), ep, GetCurrentProcess(), &ro, READ_CONTROL, FALSE, 0));
     CHECKX(pSH(ro), ST_ACCESS_DENIED);
     CHECKX(pWL(ro), ST_ACCESS_DENIED);
     CHECKX(pSLWH(ro), ST_ACCESS_DENIED);
     CloseHandle(ro);
+    CHECK(DuplicateHandle(GetCurrentProcess(), ep, GetCurrentProcess(), &zr, 0, FALSE, 0));
+    check_granted_access(zr, 0);
+    CHECKX(pSH(zr), ST_ACCESS_DENIED);
+    CloseHandle(zr);
 
     /* Errors: pseudo-handles, wrong handle type, PAGE_GUARD, NULL */
     CHECKX(pSH((HANDLE)(LONG_PTR)-1), ST_OBJECT_TYPE_MISMATCH);
@@ -763,14 +858,16 @@ static void test_enclave(void)
 
     void *retv = NULL;
     CHECKX(pCall((void *)0x10000, NULL, 0, &retv), ST_NOT_SUPPORTED);
-    CHECKX(pCall((void *)0x10000, NULL, 5, &retv), ST_INVALID_PARAMETER);
+    /* R1 #3: BOOLEAN WaitForThread ignores dirty upper 24 bits */
+    CHECKX(pCall((void *)0x10000, NULL, 0xABCD0001u, &retv), ST_NOT_SUPPORTED);
+    CHECKX(pCall(NULL, NULL, 0, &retv), ST_INVALID_PARAMETER);
     CHECKX(pCall((void *)0x10000, NULL, 0, NULL), ST_AV);
     arm_guard(guard_page);
     CHECKX(pCall((void *)0x10000, NULL, 0, (void **)guard_page), ST_GUARD);
 
     CHECKX(pTE((void *)0x10000, 0), ST_NOT_SUPPORTED);
     CHECKX(pTE(NULL, 0), ST_INVALID_PARAMETER);
-    CHECKX(pTE((void *)0x10000, 2), ST_INVALID_PARAMETER);
+    CHECKX(pTE((void *)0x10000, 0xDEAD0000u), ST_NOT_SUPPORTED);
 
     te_t rawTE = (te_t)emit_raw(3, 0x01c0, 2);
     CHECKX(rawTE((void *)0x10000, 1), ST_NOT_SUPPORTED);
@@ -803,12 +900,16 @@ static void test_profile_aux(void)
     CHECKX(pStop(ph), ST_SUCCESS);
     CHECKX(pStop(ph), ST_PROFILING_NOT_STARTED);
 
-    /* Reduced access check */
-    HANDLE ro = NULL;
+    /* Reduced & zero access check (no 0x80000000 leak!) */
+    HANDLE ro = NULL, zr = NULL;
     CHECK(DuplicateHandle(GetCurrentProcess(), ph, GetCurrentProcess(), &ro, READ_CONTROL, FALSE, 0));
     CHECKX(pStart(ro), ST_ACCESS_DENIED);
     CHECKX(pStop(ro), ST_ACCESS_DENIED);
     CloseHandle(ro);
+    CHECK(DuplicateHandle(GetCurrentProcess(), ph, GetCurrentProcess(), &zr, 0, FALSE, 0));
+    check_granted_access(zr, 0);
+    CHECKX(pStart(zr), ST_ACCESS_DENIED);
+    CloseHandle(zr);
     CloseHandle(ph);
 
     /* NtCreateProfileEx */
@@ -892,10 +993,14 @@ static void test_file_quota_copy(void)
     CHECK(ReadFile(hf_dst, verify, 20, &rd, NULL) && rd == 20);
     CHECK(memcmp(verify, "____ABCDEFGHIJ______", 20) == 0);
 
-    /* EOF, bad flags, pseudo-handle, PAGE_GUARD, access check */
+    /* EOF, signed offset overflow, bad flags, pseudo-handle, PAGE_GUARD, access check */
     soff = 999;
     CHECKX(pCFC(hf_src, hf_dst, NULL, &io, 10, &soff, &doff, NULL, NULL, 0), ST_END_OF_FILE);
-    soff = 0;
+    soff = 0x7FFFFFFFFFFFFFFDLL;
+    CHECKX(pCFC(hf_src, hf_dst, NULL, &io, 10, &soff, &doff, NULL, NULL, 0), ST_INVALID_PARAMETER);
+    soff = 0; doff = 0x7FFFFFFFFFFFFFFDLL;
+    CHECKX(pCFC(hf_src, hf_dst, NULL, &io, 10, &soff, &doff, NULL, NULL, 0), ST_INVALID_PARAMETER);
+    soff = 0; doff = 4;
     CHECKX(pCFC(hf_src, hf_dst, NULL, &io, 10, &soff, &doff, NULL, NULL, 1), ST_INVALID_PARAMETER);
     CHECKX(pCFC((HANDLE)(LONG_PTR)-1, hf_dst, NULL, &io, 10, &soff, &doff, NULL, NULL, 0), ST_OBJECT_TYPE_MISMATCH);
     arm_guard(guard_page);
@@ -905,11 +1010,21 @@ static void test_file_quota_copy(void)
     CHECK(hf_ro != INVALID_HANDLE_VALUE);
     CHECKX(pCFC(hf_src, hf_ro, NULL, &io, 4, &soff, &doff, NULL, NULL, 0), ST_ACCESS_DENIED);
 
-    /* Quota syscalls */
+    /* Quota syscalls (+ full SID probing!) */
     BYTE qbuf[64] = {0};
     CHECKX(pQQ(hf_src, &io, qbuf, sizeof qbuf, TRUE, NULL, 0, NULL, TRUE), ST_NO_MORE_ENTRIES);
     CHECKX(pQQ(hf_src, &io, NULL, 0, TRUE, NULL, 0, NULL, TRUE), ST_INVALID_PARAMETER);
     CHECKX(pQQ((HANDLE)(LONG_PTR)-1, &io, qbuf, sizeof qbuf, TRUE, NULL, 0, NULL, TRUE), ST_OBJECT_TYPE_MISMATCH);
+    BYTE bad_sid[8] = { 2, 1, 0, 0, 0, 0, 0, 5 };
+    CHECKX(pQQ(hf_src, &io, qbuf, sizeof qbuf, TRUE, NULL, 0, bad_sid, TRUE), ST_INVALID_SID);
+    unsigned char *sid_two = (unsigned char *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(sid_two != NULL);
+    unsigned char *straddle = sid_two + 4096 - 8; /* 8-byte header in page 0, subauthorities in page 1 */
+    memset(straddle, 0, 8);
+    straddle[0] = 1; straddle[1] = 2; /* rev=1, SubAuthorityCount=2 -> total 16B */
+    arm_guard(sid_two + 4096);
+    CHECKX(pQQ(hf_src, &io, qbuf, sizeof qbuf, TRUE, NULL, 0, straddle, TRUE), ST_GUARD);
+    VirtualFree(sid_two, 0, MEM_RELEASE);
     arm_guard(guard_page);
     CHECKX(pQQ(hf_src, &io, guard_page, 16, TRUE, NULL, 0, NULL, TRUE), ST_GUARD);
 
@@ -958,6 +1073,7 @@ static void test_file_quota_copy(void)
     CHECKX(pQIBN(&soa, &io, &cs_flags, sizeof cs_flags, 71), ST_SUCCESS);
     CHECKX(cs_flags, 0);
     CHECKX(pQIBN(&soa, &io, &fstat, 8, 68), ST_INFO_LENGTH_MISMATCH);
+    CHECKX(pQIBN(&soa, &io, &fstat, sizeof fstat, 74), ST_INVALID_INFO_CLASS);
     CHECKX(pQIBN(&soa, &io, &fstat, sizeof fstat, 999), ST_INVALID_INFO_CLASS);
     arm_guard(guard_page);
     CHECKX(pQIBN(&soa, (IOSB_ *)guard_page, &fstat, sizeof fstat, 68), ST_GUARD);
@@ -1052,6 +1168,11 @@ static void test_proc_obj_session(void)
     CHECK(DuplicateHandle(GetCurrentProcess(), sh, GetCurrentProcess(), &sh_ro, 1 /* QUERY only */, FALSE, 0));
     CHECKX(pNCSess(sh_ro, 1, &ts, 1, 2, 1, NULL, 0), ST_ACCESS_DENIED);
     CloseHandle(sh_ro);
+    HANDLE sh_z = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), sh, GetCurrentProcess(), &sh_z, 0, FALSE, 0));
+    check_granted_access(sh_z, 0);
+    CHECKX(pNCSess(sh_z, 1, &ts, 1, 2, 1, NULL, 0), ST_ACCESS_DENIED);
+    CloseHandle(sh_z);
     CHECKX(pNCSess((HANDLE)(LONG_PTR)-1, 1, &ts, 1, 2, 1, NULL, 0), ST_OBJECT_TYPE_MISMATCH);
     arm_guard(guard_page);
     CHECKX(pNCSess(sh, 1, (const LONGLONG *)guard_page, 1, 2, 1, NULL, 0), ST_GUARD);
@@ -1076,10 +1197,13 @@ static void test_proc_obj_session(void)
     CloseHandle(j1);
 
     /* NtAcquireProcessActivityReference */
-    HANDLE act = NULL;
+    HANDLE act = NULL, act_z = NULL;
     CHECKX(pAPAR(&act, GetCurrentProcess(), 0), ST_SUCCESS);
     CHECK(act != NULL);
     check_obj_type(act, L"ActivityReference");
+    CHECK(DuplicateHandle(GetCurrentProcess(), act, GetCurrentProcess(), &act_z, 0, FALSE, 0));
+    check_granted_access(act_z, 0);
+    CloseHandle(act_z);
     CloseHandle(act);
     CHECKX(pAPAR(&act, GetCurrentProcess(), 9), ST_INVALID_PARAMETER);
     CHECKX(pAPAR(&act, (HANDLE)(LONG_PTR)-2, 0), ST_OBJECT_TYPE_MISMATCH);
@@ -1094,11 +1218,13 @@ static void test_proc_obj_session(void)
     arm_guard(guard_page);
     CHECKX(pCProc((HANDLE *)guard_page, PROCESS_ALL_ACCESS, NULL, GetCurrentProcess(), FALSE, NULL, NULL, NULL), ST_GUARD);
 
-    /* CrossVm Event / Mutant / AcquireCrossVmMutant (handle-before-timeout precedence!) */
+    /* CrossVm Event / Mutant / AcquireCrossVmMutant (handle-before-timeout precedence + VMID probe!) */
     GUID g1 = { 0x11223344, 0x5566, 0x7788, { 1, 2, 3, 4, 5, 6, 7, 8 } };
     HANDLE cxh = NULL;
-    CHECKX(pCCVE(&cxh, EVENT_ALL_ACCESS, NULL, 0, NULL, &g1), ST_NOT_SUPPORTED);
+    CHECKX(pCCVE(&cxh, EVENT_ALL_ACCESS, NULL, 0, &g1, &g1), ST_NOT_SUPPORTED);
     CHECKX(pCCVE(&cxh, EVENT_ALL_ACCESS, NULL, 0, NULL, NULL), ST_INVALID_PARAMETER);
+    arm_guard(guard_page);
+    CHECKX(pCCVE(&cxh, EVENT_ALL_ACCESS, NULL, 0, (void *)guard_page, &g1), ST_GUARD);
     arm_guard(guard_page);
     CHECKX(pCCVE(&cxh, EVENT_ALL_ACCESS, NULL, 0, NULL, (const GUID *)guard_page), ST_GUARD);
 

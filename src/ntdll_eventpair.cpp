@@ -70,7 +70,7 @@ DWORD map_eventpair_access(DWORD access)
     if (access & 0x40000000u /* GENERIC_WRITE */)   r |= STANDARD_RIGHTS_WRITE_;
     if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= STANDARD_RIGHTS_EXECUTE_ | SYNCHRONIZE_;
     if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= EVENT_PAIR_ALL_ACCESS_;
-    return r ? r : 0x80000000u; /* tracked zero-rights sentinel */
+    return r ? r : 0x00800000u; /* TT_ACCESS_NONE */
 }
 
 struct EventPairObj {

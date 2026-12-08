@@ -152,11 +152,13 @@ using tt_alpc::nt_timeout_to_mono;
 
 DWORD tt_port_rights(DWORD access)
 {
-    if (access & 0x10000000u /* GENERIC_ALL */) access |= tt_alpc::PORT_ALL_ACCESS;
-    if (access & 0x80000000u /* GENERIC_READ */) access |= 0x00020001u;
-    if (access & 0x40000000u /* GENERIC_WRITE */) access |= 0x00020001u;
-    if (access & 0x20000000u /* GENERIC_EXECUTE */) access |= 0x00020001u;
-    return access & tt_alpc::PORT_ALL_ACCESS;
+    DWORD r = access & tt_alpc::PORT_ALL_ACCESS;
+    if (access & 0x10000000u /* GENERIC_ALL */)     r |= tt_alpc::PORT_ALL_ACCESS;
+    if (access & 0x80000000u /* GENERIC_READ */)    r |= 0x00020001u;
+    if (access & 0x40000000u /* GENERIC_WRITE */)   r |= 0x00020001u;
+    if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= 0x00020001u;
+    if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= tt_alpc::PORT_ALL_ACCESS;
+    return r ? r : 0x00800000u; /* TT_ACCESS_NONE */
 }
 
 namespace tt_alpc {
@@ -258,12 +260,16 @@ void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
 {
     std::shared_ptr<PortChannel> peer;
     std::vector<std::shared_ptr<PortChannel>> pending_cli;
+    std::vector<std::pair<ULONG, std::shared_ptr<PortChannel>>> pending_waiters;
     pthread_mutex_lock(&ch->mu);
     ch->disconnected = true;
     peer = ch->peer.lock();
     ch->peer.reset();
     for (auto &kv : ch->pending_connects) {
         if (auto c = kv.second.lock()) pending_cli.push_back(std::move(c));
+    }
+    for (auto &kv : ch->pending_replies) {
+        if (auto w = kv.second.lock()) pending_waiters.emplace_back(kv.first, std::move(w));
     }
     ch->pending_connects.clear();
     ch->pending_replies.clear();
@@ -284,6 +290,13 @@ void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
         c->disconnected = true;
         pthread_cond_broadcast(&c->cv);
         pthread_mutex_unlock(&c->mu);
+    }
+    for (auto &pw : pending_waiters) {
+        if (pw.second.get() == ch.get()) continue;
+        pthread_mutex_lock(&pw.second->mu);
+        pw.second->aborted_replies.insert(pw.first);
+        pthread_cond_broadcast(&pw.second->cv);
+        pthread_mutex_unlock(&pw.second->mu);
     }
 }
 

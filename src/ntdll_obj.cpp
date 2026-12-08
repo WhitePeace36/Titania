@@ -1270,17 +1270,24 @@ static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG
     if (len && !obj_probe_read_range(info, len, &pst)) return pst;
 
     auto *so = (symlink_obj *)r->u.custom.data;
+    if (!so) return ST_INVALID_HANDLE;
     switch (info_class) {
-    case 1: /* SymbolicLinkGlobalInformation */
+    case 1: { /* SymbolicLinkGlobalInformation */
         if (len != sizeof(ULONG)) return (NTSTATUS)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
         if (!info) return STATUS_ACCESS_VIOLATION;
-        memcpy(&so->global_info, info, sizeof(ULONG));
+        ULONG v = 0;
+        memcpy(&v, info, sizeof v);
+        __atomic_store_n(&so->global_info, v, __ATOMIC_RELEASE);
         return ST_SUCCESS;
-    case 2: /* SymbolicLinkAccessMask */
+    }
+    case 2: { /* SymbolicLinkAccessMask */
         if (len != sizeof(ACCESS_MASK)) return (NTSTATUS)0xC0000004;
         if (!info) return STATUS_ACCESS_VIOLATION;
-        memcpy(&so->access_mask, info, sizeof(ACCESS_MASK));
+        ACCESS_MASK v = 0;
+        memcpy(&v, info, sizeof v);
+        __atomic_store_n(&so->access_mask, v, __ATOMIC_RELEASE);
         return ST_SUCCESS;
+    }
     default:
         return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
     }
@@ -2144,7 +2151,7 @@ DWORD map_session_access(DWORD a)
     if (a & 0x20000000u) g |= 0x00020000u;
     if (a & 0x10000000u) g |= SESSION_ALL_ACCESS_;
     if (a & 0x02000000u) g |= SESSION_ALL_ACCESS_;
-    return g ? g : 0x80000000u;
+    return g ? g : 0x00800000u; /* TT_ACCESS_NONE */
 }
 
 struct PactObj {
@@ -2167,8 +2174,12 @@ DWORD tt_session_rights(DWORD access) { return map_session_access(access); }
 DWORD tt_pact_rights(DWORD access)
 {
     DWORD g = access & 0x001F0001u;
-    if (access & 0x12000000u) g |= 0x001F0001u;
-    return g ? g : 0x80000000u;
+    if (access & 0x80000000u /* GENERIC_READ */)    g |= 0x00020001u;
+    if (access & 0x40000000u /* GENERIC_WRITE */)   g |= 0x00020001u;
+    if (access & 0x20000000u /* GENERIC_EXECUTE */) g |= 0x00020001u;
+    if (access & 0x10000000u /* GENERIC_ALL */)     g |= 0x001F0001u;
+    if (access & 0x02000000u /* MAXIMUM_ALLOWED */) g |= 0x001F0001u;
+    return g ? g : 0x00800000u; /* TT_ACCESS_NONE */
 }
 
 /* Shared helper for ntdll_eventpair.cpp: resolve \BaseNamedObjects / \Sessions\N\BaseNamedObjects / RootDirectory */
@@ -2237,8 +2248,8 @@ static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_s
     if (!tt_privilege_enabled(7 /* SeTcbPrivilege */)) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
 
     auto *so = (SessionObj *)r->u.custom.data;
-    so->seq = change_seq;
-    so->state = new_state;
+    __atomic_store_n(&so->seq, change_seq, __ATOMIC_RELEASE);
+    __atomic_store_n(&so->state, new_state, __ATOMIC_RELEASE);
     return ST_SUCCESS;
 }
 
@@ -2334,9 +2345,9 @@ static WINAPI NTSTATUS tt_NtCreateProcess(HANDLE *out, ACCESS_MASK access, const
 }
 
 static WINAPI NTSTATUS tt_NtCreateCrossVmEvent(HANDLE *out, ACCESS_MASK access, const OA *oa,
-                                               ULONG flags, void *reserved, const void *event_guid)
+                                               ULONG flags, const void *vmid, const void *event_guid)
 {
-    (void)access; (void)flags; (void)reserved;
+    (void)access; (void)flags;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (oa) {
@@ -2345,6 +2356,7 @@ static WINAPI NTSTATUS tt_NtCreateCrossVmEvent(HANDLE *out, ACCESS_MASK access, 
         if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     }
+    if (vmid && !obj_probe_read_range(vmid, 16, &pst)) return pst;
     if (!event_guid) return ST_INVALID_PARAMETER;
     if (!obj_probe_read_range(event_guid, 16, &pst)) return pst;
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */

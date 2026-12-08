@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tt_alpc {
@@ -220,6 +221,7 @@ struct PortChannel {
     std::unordered_map<ULONG, PortMsg> replies;
     std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_connects;
     std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_replies;
+    std::unordered_set<ULONG> aborted_replies;
     std::vector<BYTE> connect_reply_data;
 
     /* Extended ALPC state (guarded by mu) */
