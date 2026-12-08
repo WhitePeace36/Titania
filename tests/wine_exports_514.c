@@ -226,12 +226,15 @@ int main(void)
         CHECK(pUnix2Nt("/tmp", wbuf, &sz) == ST_SUCCESS);
         CHECK(sz == need && !wcscmp(wbuf, L"\\??\\Z:\\tmp"));
 
-        /* Round-trip: kernel32!wine_get_unix_file_name -> ntdll!wine_unix_to_nt_file_name -> ntdll!wine_nt_to_unix_file_name */
+        /* Round-trip: kernel32!wine_get_unix_file_name -> ntdll!wine_unix_to_nt_file_name -> ntdll!wine_nt_to_unix_file_name.
+         * The Unix name is the file an open would reach, so WOW64's file system redirection applies (checked against
+         * Wine 11.23): a 32-bit process's system32 is syswow64, unless it turned the redirection off. */
+        const WCHAR *sys32 = sizeof(void *) == 4 ? L"C:\\windows\\syswow64" : L"C:\\windows\\system32";
         char *u_sys32 = pGetUnix(L"C:\\windows\\system32");
         CHECK(u_sys32 && u_sys32[0] == '/');
         if (u_sys32) {
             WCHAR *d_sys32 = pGetDos(u_sys32);
-            CHECK(d_sys32 && !_wcsicmp(d_sys32, L"C:\\windows\\system32"));
+            CHECK(d_sys32 && !_wcsicmp(d_sys32, sys32));
 
             sz = 512;
             CHECK(pUnix2Nt(u_sys32, wbuf, &sz) == ST_SUCCESS);
@@ -250,6 +253,26 @@ int main(void)
 
             if (d_sys32) HeapFree(GetProcessHeap(), 0, d_sys32);
             HeapFree(GetProcessHeap(), 0, u_sys32);
+        }
+        if (sizeof(void *) == 4) {
+            static const struct { const WCHAR *dos, *back, *back_off; } rd[] = {   /* back_off: redirection off */
+                { L"C:\\windows\\system32",              L"C:\\windows\\syswow64",              L"C:\\windows\\system32" },
+                { L"C:\\windows\\system32\\no514.txt",  L"C:\\windows\\syswow64\\no514.txt",  L"C:\\windows\\system32\\no514.txt" },
+                { L"C:\\windows\\syswow64",              L"C:\\windows\\syswow64",              L"C:\\windows\\syswow64" },
+                { L"C:\\windows\\sysnative",             L"C:\\windows\\system32",              L"C:\\windows\\system32" },
+            };
+            for (int off = 0; off < 2; off++) {
+                PVOID old = NULL;
+                if (off) CHECK(Wow64DisableWow64FsRedirection(&old));
+                for (size_t i = 0; i < sizeof rd / sizeof *rd; i++) {
+                    char *u = pGetUnix(rd[i].dos);
+                    WCHAR *d = u ? pGetDos(u) : NULL;
+                    if (!d || _wcsicmp(d, off ? rd[i].back_off : rd[i].back)) { printf("FAIL %ls (redirection %s) -> %s -> %ls\n", rd[i].dos, off ? "off" : "on", u ? u : "NULL", d ? d : L"NULL"); fails++; }
+                    if (d) HeapFree(GetProcessHeap(), 0, d);
+                    if (u) HeapFree(GetProcessHeap(), 0, u);
+                }
+                if (off) CHECK(Wow64RevertWow64FsRedirection(old));
+            }
         }
     }
 
