@@ -346,8 +346,10 @@ static void test_system_font(IDWriteFactory2 *f, IDWriteFontCollection *coll)
     CHECK(IDWriteFont3_GetLocality(f3) == DWRITE_LOCALITY_LOCAL);
     CHECK(IDWriteFontFamily_GetFirstMatchingFont(fam, 700, 5, 0, &bold) == S_OK);
     CHECK(IDWriteFont3_Equals(f3, font) == TRUE && IDWriteFont3_Equals(f3, bold) == FALSE && IDWriteFont3_Equals(f3, NULL) == FALSE);
-    CHECK(FAILED(IDWriteFont3_CreateFontFace(f3, &fc3)) && !fc3);
-    CHECK(FAILED(IDWriteFont3_GetFontFaceReference(f3, &ref)) && !ref);
+    CHECK(IDWriteFont3_CreateFontFace(f3, &fc3) == S_OK && fc3);
+    CHECK(IDWriteFont3_GetFontFaceReference(f3, &ref) == S_OK && ref);
+    if (fc3) IDWriteFontFace3_Release(fc3);
+    if (ref) IDWriteFontFaceReference_Release(ref);
     IDWriteFont_Release(bold);
     IDWriteFontFace1_Release(fc1); IDWriteFontFace_Release(face);
     IDWriteFont3_Release(f3); IDWriteFont2_Release(f2); IDWriteFont1_Release(f1); IDWriteFont_Release(font); IDWriteFontFamily_Release(fam);
@@ -641,7 +643,7 @@ int main(void)
     if (!f) { printf("DWRITE2 FAIL\n"); return 1; }
     CHECK(IDWriteFactory2_QueryInterface(f, &IID_IDWriteFactory1, (void **)&f1) == S_OK && (void *)f1 == (void *)f);
     CHECK(IDWriteFactory2_QueryInterface(f, &IID_IDWriteFactory, (void **)&f0) == S_OK && (void *)f0 == (void *)f);
-    CHECK(IDWriteFactory2_QueryInterface(f, &IID_IDWriteFactory3, (void **)&f3) == E_NOINTERFACE && !f3);
+    CHECK(IDWriteFactory2_QueryInterface(f, &IID_IDWriteFactory4, (void **)&f3) == E_NOINTERFACE && !f3);
     IDWriteFactory_Release(f0); IDWriteFactory1_Release(f1);
     IDWriteFontCollection *coll = NULL;
     CHECK(IDWriteFactory2_GetSystemFontCollection(f, &coll, FALSE) == S_OK && coll);

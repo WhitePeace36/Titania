@@ -1,7 +1,8 @@
 /*
  * DirectWrite: the SDK interfaces and structures (vtable order and layouts as in dwrite.h) and what
  * the parts of the builtin share: src/dwrite.cpp (fonts, faces, rasterization), src/dwrite_tables.cpp
- * (what the DirectWrite 1 and 2 font interfaces read from a face, color glyph runs),
+ * (what the DirectWrite 1, 2 and 3 font interfaces read from a face, color glyph runs),
+ * src/dwrite_fontset.cpp (DirectWrite 3 font sets, builder, references, string lists, download queue),
  * src/dwrite_fallback.cpp (font fallback), src/dwrite_text.cpp (text analyzer, shaping, number
  * substitution, typography) and src/dwrite_layout.cpp (text formats and layouts).
  */
@@ -60,6 +61,20 @@ TT_GUID(IID_IDWriteRenderingParams2, 0xf9d711c3, 0x9777, 0x40ae, 0x87, 0xe8, 0x3
 TT_GUID(IID_IDWriteFontFallback, 0xefa008f9, 0xf7a1, 0x48bf, 0xb0, 0x5c, 0xf2, 0x24, 0x71, 0x3c, 0xc0, 0xff);
 TT_GUID(IID_IDWriteFontFallbackBuilder, 0xfd882d06, 0x8aba, 0x4fb8, 0xb8, 0x49, 0x8b, 0xe8, 0xb7, 0x3e, 0x14, 0xde);
 TT_GUID(IID_IDWriteColorGlyphRunEnumerator, 0xd31fbe17, 0xf157, 0x41a2, 0x8d, 0x24, 0xcb, 0x77, 0x9e, 0x05, 0x60, 0xe8);
+/* DirectWrite 3 (dwrite_3.h) */
+TT_GUID(IID_IDWriteFontDownloadListener, 0xb06fe5b9, 0x43ec, 0x4393, 0x88, 0x1b, 0xdb, 0xe4, 0xdc, 0x72, 0xfd, 0xa7);
+TT_GUID(IID_IDWriteFontDownloadQueue, 0xb71e6052, 0x5aea, 0x4fa3, 0x83, 0x2e, 0xf6, 0x0d, 0x43, 0x1f, 0x7e, 0x91);
+TT_GUID(IID_IDWriteRenderingParams3, 0xb7924baa, 0x391b, 0x412a, 0x8c, 0x5c, 0xe4, 0x4c, 0xc2, 0xd8, 0x67, 0xdc);
+TT_GUID(IID_IDWriteStringList, 0xcfee3140, 0x1157, 0x47ca, 0x8b, 0x85, 0x31, 0xbf, 0xcf, 0x3f, 0x2d, 0x0e);
+TT_GUID(IID_IDWriteFontSet, 0x53585141, 0xd9f8, 0x4095, 0x83, 0x21, 0xd7, 0x3c, 0xf6, 0xbd, 0x11, 0x6b);
+TT_GUID(IID_IDWriteFontCollection1, 0x53585141, 0xd9f8, 0x4095, 0x83, 0x21, 0xd7, 0x3c, 0xf6, 0xbd, 0x11, 0x6c);
+TT_GUID(IID_IDWriteFontFaceReference, 0x5e7fa7ca, 0xdde3, 0x424c, 0x89, 0xf0, 0x9f, 0xcd, 0x6f, 0xed, 0x58, 0xcd);
+TT_GUID(IID_IDWriteFontList1, 0xda20d8ef, 0x812a, 0x4c43, 0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xde);
+TT_GUID(IID_IDWriteFontFamily1, 0xda20d8ef, 0x812a, 0x4c43, 0x98, 0x02, 0x62, 0xec, 0x4a, 0xbd, 0x7a, 0xdf);
+TT_GUID(IID_IDWriteFontFace3, 0xd37d7598, 0x09be, 0x4222, 0xa2, 0x36, 0x20, 0x81, 0x34, 0x1c, 0xc1, 0xf2);
+TT_GUID(IID_IDWriteFontSetBuilder, 0x2f642afe, 0x9c68, 0x4f40, 0xb8, 0xbe, 0x45, 0x74, 0x01, 0xaf, 0xcb, 0x3d);
+TT_GUID(IID_IDWriteFactory3, 0x9a1b41c3, 0xd3bb, 0x466a, 0x87, 0xfc, 0xfe, 0x67, 0x55, 0x6a, 0x3b, 0x65);
+TT_GUID(IID_IDWriteGdiInterop1, 0x4556be70, 0x3abd, 0x4f70, 0x90, 0xbe, 0x42, 0x17, 0x80, 0xa6, 0xf5, 0x15);
 
 /* ================================================================== interfaces (SDK vtable order) */
 
@@ -67,6 +82,9 @@ struct IDWriteFontCollection; struct IDWriteFontFamily; struct IDWriteFont; stru
 struct IDWriteFontFile; struct IDWriteFontFileLoader; struct IDWriteFontFileStream; struct IDWriteLocalizedStrings;
 struct IDWriteRenderingParams; struct IDWriteGlyphRunAnalysis; struct IDWriteGdiInterop; struct IDWriteFontList;
 struct IDWriteFontCollectionLoader; struct IDWriteFontFileEnumerator; struct IDWriteFactory_;
+struct IDWriteFontFaceReference; struct IDWriteFontFace3; struct IDWriteFontSet;
+struct IDWriteFontDownloadQueue; struct IDWriteStringList; struct IDWriteRenderingParams3;
+struct IDWriteFontCollection1; struct IDWriteFontFamily1; struct IDWriteFontSetBuilder;
 
 struct DWRITE_FONT_METRICS_ { UINT16 designUnitsPerEm, ascent, descent; INT16 lineGap; UINT16 capHeight, xHeight; INT16 underlinePosition; UINT16 underlineThickness; INT16 strikethroughPosition; UINT16 strikethroughThickness; };
 struct DWRITE_GLYPH_METRICS_ { INT32 leftSideBearing; UINT32 advanceWidth; INT32 rightSideBearing, topSideBearing; UINT32 advanceHeight; INT32 bottomSideBearing, verticalOriginY; };
@@ -99,6 +117,54 @@ struct DWRITE_COLOR_GLYPH_RUN_ {
 };
 static_assert(sizeof(DWRITE_FONT_METRICS1_) == 48 && offsetof(DWRITE_FONT_METRICS1_, glyphBoxLeft) == 20 && sizeof(DWRITE_CARET_METRICS_) == 6 &&
               sizeof(DWRITE_COLOR_GLYPH_RUN_) == (sizeof(void *) == 8 ? 88 : 64), "DirectWrite 1 and 2 layouts");
+
+/* DirectWrite 3 enums and structs. DWRITE_RENDERING_MODE1_ is a distinct enum type so virtual methods
+ * taking it in IDWriteFontFace3 / IDWriteFactory3 get their own vtable slots instead of overriding v2. */
+enum DWRITE_LOCALITY_ : int {
+    DWRITE_LOCALITY_REMOTE_ = 0,
+    DWRITE_LOCALITY_PARTIAL_ = 1,
+    DWRITE_LOCALITY_LOCAL_ = 2,
+};
+enum DWRITE_RENDERING_MODE1_ : int {
+    DWRITE_RENDERING_MODE1_DEFAULT_ = 0,
+    DWRITE_RENDERING_MODE1_ALIASED_ = 1,
+    DWRITE_RENDERING_MODE1_GDI_CLASSIC_ = 2,
+    DWRITE_RENDERING_MODE1_GDI_NATURAL_ = 3,
+    DWRITE_RENDERING_MODE1_NATURAL_ = 4,
+    DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_ = 5,
+    DWRITE_RENDERING_MODE1_OUTLINE_ = 6,
+    DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC_DOWNSAMPLED_ = 7,
+};
+enum DWRITE_FONT_PROPERTY_ID_ : int {
+    DWRITE_FONT_PROPERTY_ID_NONE_ = 0,
+    DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME_ = 1,
+    DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME_ = 2,
+    DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME_ = 3,
+    DWRITE_FONT_PROPERTY_ID_FULL_NAME_ = 4,
+    DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME_ = 5,
+    DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME_ = 6,
+    DWRITE_FONT_PROPERTY_ID_DESIGN_SCRIPT_LANGUAGE_TAG_ = 7,
+    DWRITE_FONT_PROPERTY_ID_SUPPORTED_SCRIPT_LANGUAGE_TAG_ = 8,
+    DWRITE_FONT_PROPERTY_ID_SEMANTIC_TAG_ = 9,
+    DWRITE_FONT_PROPERTY_ID_WEIGHT_ = 10,
+    DWRITE_FONT_PROPERTY_ID_STRETCH_ = 11,
+    DWRITE_FONT_PROPERTY_ID_STYLE_ = 12,
+    DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FACE_NAME_ = 13,
+    DWRITE_FONT_PROPERTY_ID_TOTAL_RS3_ = 14,
+};
+struct DWRITE_FONT_PROPERTY_ {
+    int propertyId;
+    const WCHAR *propertyValue;
+    const WCHAR *localeName;
+};
+struct FONTSIGNATURE_ {
+    DWORD fsUsb[4];
+    DWORD fsCsb[2];
+};
+static_assert(sizeof(DWRITE_FONT_PROPERTY_) == (sizeof(void *) == 8 ? 24 : 12) &&
+              offsetof(DWRITE_FONT_PROPERTY_, propertyValue) == (sizeof(void *) == 8 ? 8 : 4) &&
+              offsetof(DWRITE_FONT_PROPERTY_, localeName) == (sizeof(void *) == 8 ? 16 : 8) &&
+              sizeof(FONTSIGNATURE_) == 24 && sizeof(FILETIME) == 8, "DirectWrite 3 layouts");
 
 struct IDWriteGeometrySink : tt::IUnknown {   /* ID2D1SimplifiedGeometrySink, implemented by the caller */
     virtual void WINAPI SetFillMode(int mode) = 0;
@@ -273,9 +339,9 @@ struct IDWriteFont2 : IDWriteFont1 {
 };
 /* The SDK gives IDWriteFont3 the IID of IDWriteFont2, so whoever asks for either gets this vtable. */
 struct IDWriteFont3 : IDWriteFont2 {
-    virtual HRESULT WINAPI CreateFontFace(void **face3) = 0;
+    virtual HRESULT WINAPI CreateFontFace(IDWriteFontFace3 **face3) = 0;
     virtual BOOL WINAPI Equals(IDWriteFont *font) = 0;
-    virtual HRESULT WINAPI GetFontFaceReference(void **reference) = 0;
+    virtual HRESULT WINAPI GetFontFaceReference(IDWriteFontFaceReference **reference) = 0;
     virtual BOOL WINAPI HasCharacter(UINT32 cp) = 0;
     virtual int WINAPI GetLocality() = 0;
 };
@@ -304,6 +370,115 @@ struct IDWriteFactory2 : IDWriteFactory1 {
         const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **layers) = 0;
     virtual HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT gray_contrast, FLOAT cleartype, int geometry, int mode, int grid_fit, IDWriteRenderingParams2 **p) = 0;
     virtual HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, const DWRITE_MATRIX_ *t, int mode, int measuring, int grid_fit, int antialias, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) = 0;
+};
+
+/* ---- DirectWrite 3 (dwrite_3.h). Same-interface overloads are declared in MSVC COM vtable order
+ * (which reverses C++ SDK declaration order; matches mingw dwrite_3.h C Vtbl). */
+/* implemented by the caller: global scope (see CLAUDE.md, devirtualisation) */
+struct IDWriteFontDownloadListener : tt::IUnknown {
+    virtual void WINAPI DownloadCompleted(IDWriteFontDownloadQueue *queue, tt::IUnknown *context, HRESULT result) = 0;
+};
+struct IDWriteFontDownloadQueue : tt::IUnknown {
+    virtual HRESULT WINAPI AddListener(IDWriteFontDownloadListener *listener, UINT32 *token) = 0;
+    virtual HRESULT WINAPI RemoveListener(UINT32 token) = 0;
+    virtual BOOL WINAPI IsEmpty() = 0;
+    virtual HRESULT WINAPI BeginDownload(tt::IUnknown *context) = 0;
+    virtual HRESULT WINAPI CancelDownload() = 0;
+    virtual UINT64 WINAPI GetGenerationCount() = 0;
+};
+struct IDWriteRenderingParams3 : IDWriteRenderingParams2 {
+    virtual DWRITE_RENDERING_MODE1_ WINAPI GetRenderingMode1() = 0;
+};
+struct IDWriteStringList : tt::IUnknown {
+    virtual UINT32 WINAPI GetCount() = 0;
+    virtual HRESULT WINAPI GetLocaleNameLength(UINT32 i, UINT32 *len) = 0;
+    virtual HRESULT WINAPI GetLocaleName(UINT32 i, WCHAR *buf, UINT32 size) = 0;
+    virtual HRESULT WINAPI GetStringLength(UINT32 i, UINT32 *len) = 0;
+    virtual HRESULT WINAPI GetString(UINT32 i, WCHAR *buf, UINT32 size) = 0;
+};
+struct IDWriteFontFaceReference : tt::IUnknown {
+    virtual HRESULT WINAPI CreateFontFace(IDWriteFontFace3 **fontface) = 0;
+    virtual HRESULT WINAPI CreateFontFaceWithSimulations(int simulations, IDWriteFontFace3 **fontface) = 0;
+    virtual BOOL WINAPI Equals(IDWriteFontFaceReference *reference) = 0;
+    virtual UINT32 WINAPI GetFontFaceIndex() = 0;
+    virtual int WINAPI GetSimulations() = 0;
+    virtual HRESULT WINAPI GetFontFile(IDWriteFontFile **fontfile) = 0;
+    virtual UINT64 WINAPI GetLocalFileSize() = 0;
+    virtual UINT64 WINAPI GetFileSize() = 0;
+    virtual HRESULT WINAPI GetFileTime(FILETIME *writetime) = 0;
+    virtual int WINAPI GetLocality() = 0;
+    virtual HRESULT WINAPI EnqueueFontDownloadRequest() = 0;
+    virtual HRESULT WINAPI EnqueueCharacterDownloadRequest(const WCHAR *chars, UINT32 count) = 0;
+    virtual HRESULT WINAPI EnqueueGlyphDownloadRequest(const UINT16 *glyphs, UINT32 count) = 0;
+    virtual HRESULT WINAPI EnqueueFileFragmentDownloadRequest(UINT64 offset, UINT64 size) = 0;
+};
+struct IDWriteFontFace3 : IDWriteFontFace2 {
+    virtual HRESULT WINAPI GetFontFaceReference(IDWriteFontFaceReference **reference) = 0;
+    virtual void WINAPI GetPanose(DWRITE_PANOSE_ *panose) = 0;
+    virtual int WINAPI GetWeight() = 0;
+    virtual int WINAPI GetStretch() = 0;
+    virtual int WINAPI GetStyle() = 0;
+    virtual HRESULT WINAPI GetFamilyNames(IDWriteLocalizedStrings **names) = 0;
+    virtual HRESULT WINAPI GetFaceNames(IDWriteLocalizedStrings **names) = 0;
+    virtual HRESULT WINAPI GetInformationalStrings(int id, IDWriteLocalizedStrings **strings, BOOL *exists) = 0;
+    virtual BOOL WINAPI HasCharacter(UINT32 cp) = 0;
+    virtual HRESULT WINAPI GetRecommendedRenderingMode(FLOAT em, FLOAT dpi_x, FLOAT dpi_y, const DWRITE_MATRIX_ *t, BOOL sideways, int threshold, int measuring,
+        IDWriteRenderingParams *params, DWRITE_RENDERING_MODE1_ *mode, int *grid_fit) = 0;
+    virtual BOOL WINAPI IsCharacterLocal(UINT32 cp) = 0;
+    virtual BOOL WINAPI IsGlyphLocal(UINT16 glyph) = 0;
+    virtual HRESULT WINAPI AreCharactersLocal(const WCHAR *chars, UINT32 count, BOOL enqueue_if_not, BOOL *are_local) = 0;
+    virtual HRESULT WINAPI AreGlyphsLocal(const UINT16 *glyphs, UINT32 count, BOOL enqueue_if_not, BOOL *are_local) = 0;
+};
+struct IDWriteFontList1 : IDWriteFontList {
+    virtual int WINAPI GetFontLocality(UINT32 index) = 0;
+    virtual HRESULT WINAPI GetFont(UINT32 index, IDWriteFont3 **font) = 0;
+    virtual HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference **reference) = 0;
+};
+struct IDWriteFontFamily1 : IDWriteFontFamily {
+    virtual int WINAPI GetFontLocality(UINT32 index) = 0;
+    virtual HRESULT WINAPI GetFont(UINT32 index, IDWriteFont3 **font) = 0;
+    virtual HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference **reference) = 0;
+};
+struct IDWriteFontCollection1 : IDWriteFontCollection {
+    virtual HRESULT WINAPI GetFontSet(IDWriteFontSet **fontset) = 0;
+    virtual HRESULT WINAPI GetFontFamily(UINT32 index, IDWriteFontFamily1 **family) = 0;
+};
+struct IDWriteFontSet : tt::IUnknown {
+    virtual UINT32 WINAPI GetFontCount() = 0;
+    virtual HRESULT WINAPI GetFontFaceReference(UINT32 index, IDWriteFontFaceReference **reference) = 0;
+    virtual HRESULT WINAPI FindFontFaceReference(IDWriteFontFaceReference *reference, UINT32 *index, BOOL *exists) = 0;
+    virtual HRESULT WINAPI FindFontFace(IDWriteFontFace *fontface, UINT32 *index, BOOL *exists) = 0;
+    virtual HRESULT WINAPI GetPropertyValues(int id, IDWriteStringList **values) = 0;
+    virtual HRESULT WINAPI GetPropertyValues(int id, const WCHAR *preferred_locales, IDWriteStringList **values) = 0;
+    virtual HRESULT WINAPI GetPropertyValues(UINT32 index, int id, BOOL *exists, IDWriteLocalizedStrings **values) = 0;
+    virtual HRESULT WINAPI GetPropertyOccurrenceCount(const DWRITE_FONT_PROPERTY_ *property, UINT32 *count) = 0;
+    virtual HRESULT WINAPI GetMatchingFonts(const WCHAR *family, int weight, int stretch, int style, IDWriteFontSet **fontset) = 0;
+    virtual HRESULT WINAPI GetMatchingFonts(const DWRITE_FONT_PROPERTY_ *props, UINT32 count, IDWriteFontSet **fontset) = 0;
+};
+struct IDWriteFontSetBuilder : tt::IUnknown {
+    virtual HRESULT WINAPI AddFontFaceReference(IDWriteFontFaceReference *ref, const DWRITE_FONT_PROPERTY_ *props, UINT32 prop_count) = 0;
+    virtual HRESULT WINAPI AddFontFaceReference(IDWriteFontFaceReference *ref) = 0;
+    virtual HRESULT WINAPI AddFontSet(IDWriteFontSet *fontset) = 0;
+    virtual HRESULT WINAPI CreateFontSet(IDWriteFontSet **fontset) = 0;
+};
+struct IDWriteFactory3 : IDWriteFactory2 {
+    virtual HRESULT WINAPI CreateGlyphRunAnalysis(const DWRITE_GLYPH_RUN_ *run, const DWRITE_MATRIX_ *t, DWRITE_RENDERING_MODE1_ mode, int measuring,
+        int grid_fit, int antialias, FLOAT x, FLOAT y, IDWriteGlyphRunAnalysis **a) = 0;
+    virtual HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT gray_contrast, FLOAT cleartype, int geometry,
+        DWRITE_RENDERING_MODE1_ mode, int grid_fit, IDWriteRenderingParams3 **p) = 0;
+    virtual HRESULT WINAPI CreateFontFaceReference(IDWriteFontFile *file, UINT32 index, int sims, IDWriteFontFaceReference **ref) = 0;
+    virtual HRESULT WINAPI CreateFontFaceReference(const WCHAR *path, const FILETIME *writetime, UINT32 index, int sims, IDWriteFontFaceReference **ref) = 0;
+    virtual HRESULT WINAPI GetSystemFontSet(IDWriteFontSet **fontset) = 0;
+    virtual HRESULT WINAPI CreateFontSetBuilder(IDWriteFontSetBuilder **builder) = 0;
+    virtual HRESULT WINAPI CreateFontCollectionFromFontSet(IDWriteFontSet *fontset, IDWriteFontCollection1 **collection) = 0;
+    virtual HRESULT WINAPI GetSystemFontCollection(BOOL include_downloadable, IDWriteFontCollection1 **collection, BOOL check_for_updates) = 0;
+    virtual HRESULT WINAPI GetFontDownloadQueue(IDWriteFontDownloadQueue **queue) = 0;
+};
+struct IDWriteGdiInterop1 : IDWriteGdiInterop {
+    virtual HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFontCollection *coll, IDWriteFont **font) = 0;
+    virtual HRESULT WINAPI GetFontSignature(IDWriteFontFace *face, FONTSIGNATURE_ *sig) = 0;
+    virtual HRESULT WINAPI GetFontSignature(IDWriteFont *font, FONTSIGNATURE_ *sig) = 0;
+    virtual HRESULT WINAPI GetMatchingFontsByLOGFONT(const LOGFONTW_ *lf, IDWriteFontSet *fontset, IDWriteFontSet **subset) = 0;
 };
 
 /* an opened face: a file (mapped) or memory, with its own lock (FT_Face is not thread-safe) */
@@ -409,6 +584,39 @@ constexpr UINT32 DWRITE_MAX_GLYPHS = 1u << 24;   /* in one run; more is E_OUTOFM
 /* the font's advances for a run that has none, in the measuring mode */
 HRESULT dwrite_run_advances(const DWRITE_GLYPH_RUN_ *run, int measuring, FLOAT ppd, const DWRITE_MATRIX_ *t, std::vector<FLOAT> &adv);
 HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *run, int measuring, const DWRITE_MATRIX_ *t, UINT32 palette, IDWriteColorGlyphRunEnumerator **out);
+/* DirectWrite 3 face table readers (src/dwrite_tables.cpp) */
+void dwrite_face_style_props(FaceData *d, int *weight, int *stretch, int *style);
+void dwrite_face_font_signature(FaceData *d, FONTSIGNATURE_ *sig);
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_info_strings(FaceData *d, int info_id);
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names(FaceData *d);
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names(FaceData *d);
+
+/* DirectWrite 3 shared helpers between src/dwrite.cpp and src/dwrite_fontset.cpp */
+struct DWriteFontDesc {
+    std::string unix_path;
+    tt::ComPtr<IDWriteFontFile> file;
+    UINT32 index = 0;
+    int sims = 0;
+    int weight = 400, stretch = 5, style = 0;
+    std::u16string family, face_name, full_name, postscript;
+};
+IDWriteLocalizedStrings *dwrite_make_localized_strings(std::vector<std::pair<std::u16string, std::u16string>> items);
+HRESULT dwrite_create_face_from_file(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFace3 **out, std::shared_ptr<FaceData> d = nullptr);
+IDWriteFontFile *dwrite_local_file(const std::string &unix_path);
+std::string dwrite_font_file_unix_path(IDWriteFontFile *file);
+bool dwrite_font_files_equal(IDWriteFontFile *a, IDWriteFontFile *b);
+std::shared_ptr<FaceData> dwrite_open_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 index);
+bool dwrite_face_identity(IDWriteFontFace *face, std::string *unix_path, tt::ComPtr<IDWriteFontFile> *file, UINT32 *index, int *sims);
+std::vector<DWriteFontDesc> dwrite_system_font_descs(void);
+HRESULT dwrite_create_collection_from_descs(std::vector<DWriteFontDesc> descs, IDWriteFontSet *source_set, IDWriteFontCollection1 **out);
+
+/* src/dwrite_fontset.cpp */
+HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &unix_path, UINT32 index, int sims, IDWriteFontFaceReference **out);
+HRESULT dwrite_create_font_set_from_descs(const std::vector<DWriteFontDesc> &descs, IDWriteFontSet **out);
+HRESULT dwrite_get_system_font_set(IDWriteFontSet **out);
+HRESULT dwrite_create_font_set_builder(IDWriteFontSetBuilder **out);
+HRESULT dwrite_create_collection_from_font_set(IDWriteFontSet *fontset, IDWriteFontCollection1 **out);
+HRESULT dwrite_create_download_queue(IDWriteFontDownloadQueue **out);
 
 /* src/dwrite_fallback.cpp */
 HRESULT dwrite_system_fallback(IDWriteFontFallback **out);

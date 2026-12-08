@@ -721,6 +721,7 @@ par_group dwrite
 run "dwrite (system collection, names, matching, faces, tables, loaders, outlines, rasterization, GDI interop, text analyzer, shaping, typography, layouts)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_TEST_HARFBUZZ=$DW_HB ../titania dwrite.exe
 run "dwrite without HarfBuzz (the cmap shaper)" "DWRITE OK" env TITANIA_STRICT=1 TITANIA_DWRITE_NO_HARFBUZZ=1 ../titania dwrite.exe
 run "dwrite2 (DirectWrite 1 and 2: font and face metrics, ranges, kerning, vertical glyphs, rendering modes, fallback, color glyph runs, damaged tables)" "DWRITE2 OK" env TITANIA_STRICT=1 ../titania dwrite2.exe
+run "dwrite3 (DirectWrite 3: factory3, fontset, builder, fontfaceref, fontface3, font3, fontlist1, fontfamily1, collection1, stringlist, downloadqueue, gdiinterop1)" "DWRITE3 OK" env TITANIA_STRICT=1 ../titania dwrite3.exe
 par_group ""
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
 run "gdiplus (startup, PNG/BMP/JPEG decode from strict streams and files, LockBits, drawing to bitmaps and DIB HDCs, text, codecs, save round trips, NotImplemented where Windows has it)" "GDIPLUS OK" ../titania gdiplus.exe

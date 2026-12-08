@@ -11,6 +11,8 @@
  */
 #include "dwrite.h"
 #include FT_TRUETYPE_TABLES_H
+#include FT_TRUETYPE_IDS_H
+#include FT_SFNT_NAMES_H
 #include FT_GASP_H
 #include FT_COLOR_H
 #include <math.h>
@@ -387,4 +389,171 @@ HRESULT dwrite_translate_color_run(FLOAT x, FLOAT y, const DWRITE_GLYPH_RUN_ *ru
     run->fontFace->AddRef(); r->face = tt::ComPtr<IDWriteFontFace>(run->fontFace);
     r->AddRef(); *out = r.get();
     return S_OK;
+}
+
+/* ================================================================== DirectWrite 3 face metadata */
+
+void dwrite_face_style_props(FaceData *d, int *weight, int *stretch, int *style)
+{
+    tt::ScopedLock l(d->lock);
+    FT_Face f = d->face;
+    const TT_OS2 *o = os2_of(f);
+    int w = o && o->usWeightClass ? (int)o->usWeightClass : (f->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400);
+    if (w < 1) w = 1;
+    if (w > 999) w = 999;
+    int st = o && o->usWidthClass >= 1 && o->usWidthClass <= 9 ? (int)o->usWidthClass : 5;
+    int sl = 0;
+    if (o && (o->fsSelection & 0x0200)) sl = 1; /* OBLIQUE */
+    else if ((o && (o->fsSelection & 0x0001)) || (f->style_flags & FT_STYLE_FLAG_ITALIC)) sl = 2; /* ITALIC */
+    if (weight) *weight = w;
+    if (stretch) *stretch = st;
+    if (style) *style = sl;
+}
+
+void dwrite_face_font_signature(FaceData *d, FONTSIGNATURE_ *sig)
+{
+    memset(sig, 0, sizeof *sig);
+    tt::ScopedLock l(d->lock);
+    const TT_OS2 *o = os2_of(d->face);
+    if (!o) return;
+    sig->fsUsb[0] = (DWORD)o->ulUnicodeRange1;
+    sig->fsUsb[1] = (DWORD)o->ulUnicodeRange2;
+    sig->fsUsb[2] = (DWORD)o->ulUnicodeRange3;
+    sig->fsUsb[3] = (DWORD)o->ulUnicodeRange4;
+    if (o->version >= 1) {
+        sig->fsCsb[0] = (DWORD)o->ulCodePageRange1;
+        sig->fsCsb[1] = (DWORD)o->ulCodePageRange2;
+    }
+}
+
+namespace {
+std::u16string lcid_to_locale(UINT16 lcid)
+{
+    switch (lcid) {
+    case 0x0409: return u"en-us";
+    case 0x0809: return u"en-gb";
+    case 0x0407: return u"de-de";
+    case 0x040c: return u"fr-fr";
+    case 0x040a: return u"es-es";
+    case 0x0410: return u"it-it";
+    case 0x0411: return u"ja-jp";
+    case 0x0412: return u"ko-kr";
+    case 0x0804: return u"zh-cn";
+    case 0x0404: return u"zh-tw";
+    case 0x0419: return u"ru-ru";
+    case 0x0416: return u"pt-br";
+    case 0x0816: return u"pt-pt";
+    case 0x0413: return u"nl-nl";
+    case 0x0415: return u"pl-pl";
+    case 0x041d: return u"sv-se";
+    case 0x041f: return u"tr-tr";
+    case 0x0401: return u"ar-sa";
+    case 0x040d: return u"he-il";
+    case 0x041e: return u"th-th";
+    case 0x042a: return u"vi-vn";
+    default: return u"en-us";
+    }
+}
+std::u16string utf8_to_u16(const char *s)
+{
+    if (!s || !*s) return {};
+    WCHAR *w = tt_u2w(s, -1);
+    if (!w) return {};
+    std::u16string r((const char16_t *)w);
+    free(w);
+    return r;
+}
+/* Read all localized entries for one OpenType SFNT name_id (caller holds d->lock). */
+std::vector<std::pair<std::u16string, std::u16string>> sfnt_names_locked(FT_Face f, UINT16 name_id)
+{
+    std::vector<std::pair<std::u16string, std::u16string>> ms, mac;
+    FT_UInt count = FT_Get_Sfnt_Name_Count(f);
+    if (count > 4096) count = 4096;
+    for (FT_UInt i = 0; i < count; i++) {
+        FT_SfntName sn;
+        if (FT_Get_Sfnt_Name(f, i, &sn) || sn.name_id != name_id || !sn.string || !sn.string_len || sn.string_len > 65536) continue;
+        if (sn.platform_id == TT_PLATFORM_MICROSOFT &&
+            (sn.encoding_id == TT_MS_ID_UNICODE_CS || sn.encoding_id == TT_MS_ID_SYMBOL_CS) && (sn.string_len & 1) == 0) {
+            std::u16string val;
+            val.reserve(sn.string_len / 2);
+            for (FT_UInt k = 0; k + 1 < sn.string_len; k += 2) {
+                char16_t ch = (char16_t)(((unsigned)sn.string[k] << 8) | sn.string[k + 1]);
+                if (ch) val.push_back(ch);
+            }
+            if (val.empty()) continue;
+            std::u16string loc = lcid_to_locale(sn.language_id);
+            bool dup = false;
+            for (const auto &e : ms) if (e.first == loc) { dup = true; break; }
+            if (!dup) ms.push_back({ std::move(loc), std::move(val) });
+        } else if (sn.platform_id == TT_PLATFORM_MACINTOSH && sn.encoding_id == TT_MAC_ID_ROMAN && sn.language_id == 0) {
+            std::u16string val;
+            val.reserve(sn.string_len);
+            for (FT_UInt k = 0; k < sn.string_len; k++) if (sn.string[k]) val.push_back((char16_t)sn.string[k]);
+            if (!val.empty() && mac.empty()) mac.push_back({ u"en-us", std::move(val) });
+        }
+    }
+    return !ms.empty() ? ms : mac;
+}
+} // namespace
+
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_info_strings(FaceData *d, int info_id)
+{
+    int sfnt_id = -1;
+    switch (info_id) {
+    case 1: sfnt_id = TT_NAME_ID_COPYRIGHT; break;
+    case 2: sfnt_id = TT_NAME_ID_VERSION_STRING; break;
+    case 3: sfnt_id = TT_NAME_ID_TRADEMARK; break;
+    case 4: sfnt_id = TT_NAME_ID_MANUFACTURER; break;
+    case 5: sfnt_id = TT_NAME_ID_DESIGNER; break;
+    case 6: sfnt_id = TT_NAME_ID_DESIGNER_URL; break;
+    case 7: sfnt_id = TT_NAME_ID_DESCRIPTION; break;
+    case 8: sfnt_id = TT_NAME_ID_VENDOR_URL; break;
+    case 9: sfnt_id = TT_NAME_ID_LICENSE; break;
+    case 10: sfnt_id = TT_NAME_ID_LICENSE_URL; break;
+    case 11: sfnt_id = TT_NAME_ID_FONT_FAMILY; break;
+    case 12: sfnt_id = TT_NAME_ID_FONT_SUBFAMILY; break;
+    case 13: sfnt_id = TT_NAME_ID_TYPOGRAPHIC_FAMILY; break;
+    case 14: sfnt_id = TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY; break;
+    case 15: sfnt_id = TT_NAME_ID_SAMPLE_TEXT; break;
+    case 16: sfnt_id = TT_NAME_ID_FULL_NAME; break;
+    case 17: sfnt_id = TT_NAME_ID_PS_NAME; break;
+    case 18: sfnt_id = TT_NAME_ID_CID_FINDFONT_NAME; break;
+    case 19: sfnt_id = TT_NAME_ID_WWS_FAMILY; break;
+    default: return {};
+    }
+    tt::ScopedLock l(d->lock);
+    auto r = sfnt_names_locked(d->face, (UINT16)sfnt_id);
+    if (!r.empty()) return r;
+    /* Fallback to FreeType strings when the font has no explicit SFNT name entry */
+    std::u16string fb;
+    if (info_id == 11 || info_id == 13 || info_id == 19) fb = utf8_to_u16(d->face->family_name);
+    else if (info_id == 12 || info_id == 14) fb = utf8_to_u16(d->face->style_name ? d->face->style_name : "Regular");
+    else if (info_id == 16) {
+        std::u16string fam = utf8_to_u16(d->face->family_name), st = utf8_to_u16(d->face->style_name);
+        fb = fam.empty() ? st : st.empty() ? fam : (fam + u" " + st);
+    } else if (info_id == 17) fb = utf8_to_u16(FT_Get_Postscript_Name(d->face));
+    if (!fb.empty()) r.push_back({ u"en-us", std::move(fb) });
+    return r;
+}
+
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_family_names(FaceData *d)
+{
+    tt::ScopedLock l(d->lock);
+    for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_FAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_FAMILY, (UINT16)TT_NAME_ID_FONT_FAMILY }) {
+        auto r = sfnt_names_locked(d->face, id);
+        if (!r.empty()) return r;
+    }
+    std::u16string fb = utf8_to_u16(d->face->family_name ? d->face->family_name : "Unknown");
+    return { { u"en-us", std::move(fb) } };
+}
+
+std::vector<std::pair<std::u16string, std::u16string>> dwrite_face_face_names(FaceData *d)
+{
+    tt::ScopedLock l(d->lock);
+    for (UINT16 id : { (UINT16)TT_NAME_ID_WWS_SUBFAMILY, (UINT16)TT_NAME_ID_TYPOGRAPHIC_SUBFAMILY, (UINT16)TT_NAME_ID_FONT_SUBFAMILY }) {
+        auto r = sfnt_names_locked(d->face, id);
+        if (!r.empty()) return r;
+    }
+    std::u16string fb = utf8_to_u16(d->face->style_name ? d->face->style_name : "Regular");
+    return { { u"en-us", std::move(fb) } };
 }
