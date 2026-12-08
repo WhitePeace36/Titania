@@ -703,9 +703,12 @@ static void *shlwapi_wrap_alias(const char *func)
     if (!strcmp(func + n - 5, "WrapW") || !strcmp(func + n - 5, "WrapA")) { memcpy(t, func, n - 5); t[n - 5] = func[n - 1]; t[n - 4] = 0; }
     else if (!strcmp(func + n - 4, "Wrap")) { memcpy(t, func, n - 4); t[n - 4] = 0; }
     else return NULL;
-    static const char *const wrap_dlls[] = { "user32", "kernel32", "gdi32", "comdlg32", "version", "winmm", "mpr" };
+    static const char *const wrap_dlls[] = {
+        "user32", "kernel32", "kernelbase", "advapi32", "shell32", "ole32",
+        "gdi32", "comdlg32", "version", "winmm", "mpr"
+    };
     for (const char *d : wrap_dlls)
-        if (void *fn = builtin_lookup_name(d, t)) return fn;
+        if (void *fn = builtin_lookup_own_only(d, t)) return fn;
     return NULL;
 }
 /* Every Nt[A-Z]* system call in ntdll has an identical Zw* alias on Windows; only the pure user-mode
@@ -758,10 +761,11 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
     /* msvcrt40 and msvcrt20 forward classic C++ iostreams to msvcirt */
     if (!fn && (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) && func[0] != '#' && !is_per_dll_export(func))
         fn = builtin_lookup_own_only("msvcirt", func);
-    /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32) */
+    /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String, *RestrictedErrorInfo: kernel32) */
     if (!fn && !strcmp(lname, "combase") && func[0] != '#' && !is_per_dll_export(func) &&
         ((!strncmp(func, "Ro", 2) && func[2] >= 'A' && func[2] <= 'Z') ||
-         (!strncmp(func, "Windows", 7) && (strstr(func, "String") != nullptr || !strcmp(func, "WindowsIsStringEmpty")))))
+         (!strncmp(func, "Windows", 7) && (strstr(func, "String") != nullptr || !strcmp(func, "WindowsIsStringEmpty"))) ||
+         !strcmp(func, "GetRestrictedErrorInfo") || !strcmp(func, "SetRestrictedErrorInfo")))
         fn = builtin_lookup_own_only("kernel32", func);
     /* the UCRT's "_o_" exports (api-ms-win-crt-private, ucrtbase) are the plain functions under another
      * name: _o_malloc is malloc (Steam's binaries import them) */

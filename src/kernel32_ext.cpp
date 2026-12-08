@@ -1998,6 +1998,11 @@ DWORD tt_vm_write(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done,
          * query first, a parse of /proc/self/maps for heap and stack memory, on every write) */
         SIZE_T got = 0;
         DWORD e = vm_write(addr, buf, n, &got);
+        if (e && n && got < n && tt_lazy_export_dir((const char *)addr + got, n - got)) {
+            SIZE_T more = 0;
+            e = vm_write((char *)addr + got, (const char *)buf + got, n - got, &more);
+            got += more;
+        }
         if (got || !unprotect) { if (done) *done = got; return e; }
     }
     vm_region g;
@@ -2684,7 +2689,10 @@ bool tt_mem_writable(void *p, size_t n)
     for (;;) {   /* the first byte of the range, then the first byte of every further page */
         char b;
         struct iovec l = { &b, 1 }, r = { (void *)a, 1 };
-        if (process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 || process_vm_writev(pid, &l, 1, &r, 1, 0) != 1) return false;
+        if ((process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 || process_vm_writev(pid, &l, 1, &r, 1, 0) != 1) &&
+            (!tt_lazy_export_dir((const void *)a, 1) ||
+             process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 || process_vm_writev(pid, &l, 1, &r, 1, 0) != 1))
+            return false;
         uintptr_t next = (a | 4095) + 1;
         if (next == 0 || next > last) return true;
         a = next;

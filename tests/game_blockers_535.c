@@ -163,6 +163,44 @@ static void test_builtin_sections_and_data_rw(void)
         *gdi_tail = 0x55AA55AA55AA55AAULL;
         CHECK(*gdi_tail == 0x55AA55AA55AA55AAULL, "gdi32 .data write");
         *gdi_tail = saved_gdi;
+
+        /* Unmaterialized x64 builtin .data (d.table): NtWriteVirtualMemory & tt_mem_writable must succeed on first touch */
+        typedef NTSTATUS (WINAPI *fn_NtWriteVM)(HANDLE, PVOID, const void *, SIZE_T, SIZE_T *);
+        fn_NtWriteVM pNtWriteVM = (fn_NtWriteVM)(void *)GetProcAddress(nt, "NtWriteVirtualMemory");
+        HMODULE fresh1 = LoadLibraryA("winmm.dll");
+        CHECK(pNtWriteVM && fresh1, "load winmm for unmaterialized NtWriteVirtualMemory");
+        if (pNtWriteVM && fresh1) {
+            const IMAGE_SECTION_HEADER *f1_data = find_sec(fresh1, ".data");
+            CHECK(f1_data && f1_data->Misc.VirtualSize >= 8, "winmm .data");
+            if (f1_data && f1_data->Misc.VirtualSize >= 8) {
+                BYTE *slot = (BYTE *)fresh1 + f1_data->VirtualAddress + f1_data->Misc.VirtualSize - 8;
+                uint64_t val = 0x1122334455667788ULL, zero = 0;
+                SIZE_T written = 0;
+                /* Do NOT call VirtualQuery or GetProcAddress(fresh1) before NtWriteVirtualMemory */
+                CHECK(pNtWriteVM(GetCurrentProcess(), slot, &val, sizeof val, &written) == ST_SUCCESS && written == sizeof val,
+                      "NtWriteVirtualMemory on unmaterialized winmm!.data");
+                CHECK(*(volatile uint64_t *)slot == val, "winmm!.data value mismatch");
+                CHECK(pNtWriteVM(GetCurrentProcess(), slot, &zero, sizeof zero, &written) == ST_SUCCESS && written == sizeof zero,
+                      "restore winmm!.data");
+            }
+        }
+        typedef NTSTATUS (WINAPI *fn_ApiSetPres)(const USTR *, BOOLEAN *);
+        fn_ApiSetPres pApiSetPres = (fn_ApiSetPres)(void *)GetProcAddress(nt, "ApiSetQueryApiSetPresence");
+        HMODULE fresh2 = LoadLibraryA("msimg32.dll");
+        CHECK(pApiSetPres && fresh2, "load msimg32 for unmaterialized tt_mem_writable");
+        if (pApiSetPres && fresh2) {
+            const IMAGE_SECTION_HEADER *f2_data = find_sec(fresh2, ".data");
+            CHECK(f2_data && f2_data->Misc.VirtualSize >= 8, "msimg32 .data");
+            if (f2_data && f2_data->Misc.VirtualSize >= 8) {
+                BOOLEAN *slot = (BOOLEAN *)((BYTE *)fresh2 + f2_data->VirtualAddress + f2_data->Misc.VirtualSize - 1);
+                static WCHAR wapi[] = L"api-ms-win-core-fibers-l1-1-2";
+                USTR us = { (USHORT)(wcslen(wapi) * 2), (USHORT)((wcslen(wapi) + 1) * 2), wapi };
+                /* ApiSetQueryApiSetPresence calls tt_mem_writable(present, 1) before writing */
+                CHECK(pApiSetPres(&us, slot) == ST_SUCCESS && *slot == TRUE,
+                      "tt_mem_writable on unmaterialized msimg32!.data");
+                *slot = 0;
+            }
+        }
     }
 #endif
 }
@@ -218,11 +256,27 @@ static void test_no_host_elf_pointer_leaks(void)
     }
 
     /* Legitimate combase WinRT exports must resolve to in-image PE addresses */
-    static const char *const cb_ok[] = { "RoInitialize", "WindowsCreateString" };
+    static const char *const cb_ok[] = {
+        "RoInitialize", "WindowsCreateString", "GetRestrictedErrorInfo", "SetRestrictedErrorInfo",
+    };
     for (size_t i = 0; i < sizeof cb_ok / sizeof cb_ok[0]; i++) {
         FARPROC p = GetProcAddress(cb, cb_ok[i]);
         CHECK(p != NULL && ptr_in_module(cb, (const void *)p),
               "combase!%s=%p not in image", cb_ok[i], (void *)p);
+    }
+
+    /* Legitimate gdi32 Uniscribe exports must resolve to in-image PE addresses */
+    HMODULE gdi = LoadLibraryA("gdi32.dll");
+    CHECK(gdi != NULL, "load gdi32");
+    if (gdi) {
+        static const char *const gdi_ok[] = {
+            "ScriptSubstituteSingleGlyph", "ScriptPositionSingleGlyph", "LpkPresent",
+        };
+        for (size_t i = 0; i < sizeof gdi_ok / sizeof gdi_ok[0]; i++) {
+            FARPROC p = GetProcAddress(gdi, gdi_ok[i]);
+            CHECK(p != NULL && ptr_in_module(gdi, (const void *)p),
+                  "gdi32!%s=%p not in image", gdi_ok[i], (void *)p);
+        }
     }
 }
 

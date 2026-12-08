@@ -473,7 +473,8 @@ static bool shfolder_name(const char *n) { return !strncmp(n, "SHGetFolderPath",
 static bool combase_winrt_name(const char *n)
 {
     return (!strncmp(n, "Ro", 2) && n[2] >= 'A' && n[2] <= 'Z') ||
-           (!strncmp(n, "Windows", 7) && (strstr(n, "String") != nullptr || !strcmp(n, "WindowsIsStringEmpty")));
+           (!strncmp(n, "Windows", 7) && (strstr(n, "String") != nullptr || !strcmp(n, "WindowsIsStringEmpty"))) ||
+           !strcmp(n, "GetRestrictedErrorInfo") || !strcmp(n, "SetRestrictedErrorInfo");
 }
 /* cryptsp re-exports advapi32's CryptoAPI and SystemFunction006-035 except the advapi32-only aliases 017/019 */
 static bool cryptsp_name(const char *n)
@@ -588,10 +589,7 @@ static bool shcore_shell32_name(const char *n)
 }
 static bool gdi32_usp10_name(const char *n)
 {
-    return (!strncmp(n, "Script", 6) &&
-            strcmp(n, "ScriptPositionSingleGlyph") != 0 &&
-            strcmp(n, "ScriptSubstituteSingleGlyph") != 0) ||
-           !strcmp(n, "LpkPresent");
+    return !strncmp(n, "Script", 6) || !strcmp(n, "LpkPresent");
 }
 static bool ncrypt_bcrypt_name(const char *n) { return !strncmp(n, "BCrypt", 6); }
 static bool comctl32_shlwapi_name(const char *n)
@@ -1877,7 +1875,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
  * verbatim into a trampoline and jumps back to gpa + len never hits a RIP-relative operand or int3: mov r8,[rsp] (the
  * caller), Win64 shadow-space saves of rcx/rdx (the ABI gives every caller 32 bytes at [rsp+8]) and reloads that are
  * only padding (a hooker copying up to 24 bytes still copies whole plain instructions), then the
- * indirect tail jump through the pointer at the start of .data (the next page) to the builtin, which still sees the
+ * indirect tail jump through the pointer at .data + 0x200 (K32_DATA_PTRS_OFF) to the builtin, which still sees the
  * caller at [rsp]. rsp never moves, so the leaf unwind rule is exact at every instruction (no .pdata needed). int3 after it. */
 static const uint8_t k32_body_head[] = {
     0x4C, 0x8B, 0x04, 0x24,         /* mov r8, [rsp] */
@@ -1901,9 +1899,9 @@ static WINAPI FARPROC k32_body_missing(HMODULE, LPCSTR) { tt_set_last_error(ERRO
 static uint8_t *k32_body, *k32_body_base, *k32_body_ptrs;   /* the body, kernel32's module base and pointer page (find_export) */
 /* ntdll's in-image entry thunks on x86-64: 24 bytes of plain, register/flag/memory-preserving instructions
  * (hookable without relocating a RIP-relative jmp, matching k32_body_code), then jmp [rip + disp] through the
- * pointer page at ptr_rva (start of .data: slot 0 RtlUserThreadStart, 1 TppWorkerThread, 2 TppWaiterpThread,
- * 3 KiUserExceptionDispatcher, 4 KiUserApcDispatcher, 5 LdrInitializeThunk), plus in-image int3;ret stubs for
- * DbgUserBreakPoint and DbgBreakPoint. Disk bytes match memory. */
+ * pointer slots at ptr_rva (.data + 0x200, NT_DATA_PTRS_OFF: slot 0 RtlUserThreadStart, 1 TppWorkerThread,
+ * 2 TppWaiterpThread, 3 KiUserExceptionDispatcher, 4 KiUserApcDispatcher, 5 LdrInitializeThunk), plus in-image
+ * int3;ret stubs for DbgUserBreakPoint and DbgBreakPoint. Disk bytes match memory. */
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
 static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 {
@@ -2156,7 +2154,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         (void)reloc_bytes;
         if (L.pdata_rva) patch_pdata_header(b, pdata_bytes, false);
         if (L.stubs) tt_syscall_write_stubs(stub_set(lname), b + L.stubs_rva);
-        /* the body pages' pointers (start of .data): RtlUserThreadStart, TppWorkerThread, TppWaiterpThread,
+        /* the body pages' pointers (.data + 0x200): RtlUserThreadStart, TppWorkerThread, TppWaiterpThread,
          * KiUserExceptionDispatcher, KiUserApcDispatcher, LdrInitializeThunk / kernel32's GetProcAddress,
          * plus deterministic on-disk _fltused = 1 and LdrSystemDllInitBlock.Size = 0xF0. */
         if (L.nt_body) {
@@ -4444,6 +4442,19 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 if (strcmp(owner, mlname) != 0)
                     if (void *r = resolve_forwarder_target(m, owner, lookup, 0, depth)) return r;
             }
+        }
+        /* MinGW import libraries bind some kernelbase-only / ntdll-only / advapi32-lacks symbols to
+         * kernel32.dll or advapi32.dll (tt_get_proc_address rejects these before calling find_export,
+         * while PE import resolution calls find_export directly): route to the real owning DLL's
+         * in-image thunk rather than failing or leaking raw host ELF pointers. */
+        if (lookup && !strcmp(mlname, "kernel32")) {
+            if (is_kernelbase_only(lookup))
+                if (void *r = resolve_forwarder_target(m, "kernelbase", lookup, 0, depth)) return r;
+            if (is_ntdll_only(lookup))
+                if (void *r = resolve_forwarder_target(m, "ntdll", lookup, 0, depth)) return r;
+        }
+        if (lookup && !strcmp(mlname, "advapi32") && advapi32_lacks(lookup)) {
+            if (void *r = resolve_forwarder_target(m, "kernelbase", lookup, 0, depth)) return r;
         }
         void *fn = name ? tt_builtin_lookup(m->name, name) : tt_builtin_lookup(m->name, ord);
         if (!fn) return NULL;
