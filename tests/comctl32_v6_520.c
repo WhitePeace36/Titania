@@ -564,6 +564,306 @@ static void test_imagelist_writeex_readex(HMODULE cc)
     DeleteObject(bm1);
 }
 
+static void test_r1_regressions(HMODULE cc)
+{
+    pfn_ImageList_CoCreateInstance pCoCreate = (pfn_ImageList_CoCreateInstance)GetProcAddress(cc, "ImageList_CoCreateInstance");
+    pfn_HIMAGELIST_QueryInterface pQI = (pfn_HIMAGELIST_QueryInterface)GetProcAddress(cc, "HIMAGELIST_QueryInterface");
+    pfn_ImageList_WriteEx pWriteEx = (pfn_ImageList_WriteEx)GetProcAddress(cc, "ImageList_WriteEx");
+    pfn_ImageList_ReadEx pReadEx = (pfn_ImageList_ReadEx)GetProcAddress(cc, "ImageList_ReadEx");
+    CHECK(pCoCreate && pQI && pWriteEx && pReadEx, "R1 regression proc lookups");
+    if (!pCoCreate || !pQI || !pWriteEx || !pReadEx) return;
+
+    /* 1. Finding 1: Unified HIMAGELIST <-> IImageList COM identity & refcount lifetime */
+    HIMAGELIST himl = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 2, 2);
+    CHECK(himl != NULL, "R1 ImageList_Create");
+    HBITMAP bm = make_solid_dib(16, 16, 0xFF11AA22u);
+    HBITMAP mk = make_corner_mask_1bpp(16, 16);
+    CHECK(ImageList_Add(himl, bm, mk) == 0, "R1 ImageList_Add");
+
+    Iml2Obj *p1 = NULL, *p2 = NULL;
+    IUnknown *u1 = NULL, *u2 = NULL;
+    CHECK(pQI(himl, &kIID_IImageList, (void **)&p1) == S_OK && p1 == (Iml2Obj *)himl,
+          "R1 HIMAGELIST_QueryInterface(IImageList) == himl");
+    CHECK(pQI(himl, &kIID_IImageList2, (void **)&p2) == S_OK && p2 == (Iml2Obj *)himl,
+          "R1 HIMAGELIST_QueryInterface(IImageList2) == himl");
+    if (p1 && p2) {
+        CHECK(p1->lpVtbl->QueryInterface(p1, &kIID_IUnknown, (void **)&u1) == S_OK, "R1 p1 QI IUnknown");
+        CHECK(p2->lpVtbl->QueryInterface(p2, &kIID_IUnknown, (void **)&u2) == S_OK, "R1 p2 QI IUnknown");
+        CHECK(u1 != NULL && u1 == u2 && (void *)u1 == (void *)himl, "R1 COM identity across HIMAGELIST & QI");
+        /* Destroy original HIMAGELIST while COM refs remain alive -> no UAF */
+        CHECK(ImageList_Destroy(himl) == TRUE, "R1 ImageList_Destroy releases 1 ref");
+        int cnt = -1;
+        CHECK(p1->lpVtbl->GetImageCount(p1, &cnt) == S_OK && cnt == 1, "R1 p1 survives ImageList_Destroy");
+
+        /* Duplicate also returns unified refcounted com_IImageList */
+        HIMAGELIST dup = ImageList_Duplicate((HIMAGELIST)p1);
+        CHECK(dup != NULL && dup != himl, "R1 ImageList_Duplicate");
+        if (dup) {
+            Iml2Obj *pdup = NULL;
+            CHECK(pQI(dup, &kIID_IImageList, (void **)&pdup) == S_OK && pdup == (Iml2Obj *)dup,
+                  "R1 Duplicate COM identity");
+            CHECK(ImageList_Destroy(dup) == TRUE, "R1 Destroy dup while COM ref live");
+            if (pdup) {
+                int dcnt = -1;
+                CHECK(pdup->lpVtbl->GetImageCount(pdup, &dcnt) == S_OK && dcnt == 1, "R1 pdup survives Destroy");
+                CHECK(pdup->lpVtbl->Release(pdup) == 0, "R1 pdup final Release == 0");
+            }
+        }
+
+        /* Drag image QI holds drag_lock & refcount -> survives EndDrag */
+        CHECK(ImageList_BeginDrag((HIMAGELIST)p1, 0, 3, 5) == TRUE, "R1 BeginDrag");
+        CHECK(ImageList_DragMove(11, 22) == TRUE, "R1 DragMove");
+        POINT dpt = { -1, -1 }, dhot = { -1, -1 };
+        Iml2Obj *pDrag = NULL;
+        CHECK(p1->lpVtbl->GetDragImage(p1, &dpt, &dhot, &kIID_IImageList, (void **)&pDrag) == S_OK && pDrag != NULL,
+              "R1 IImageList::GetDragImage");
+        CHECK(dpt.x == 11 && dpt.y == 22 && dhot.x == 3 && dhot.y == 5, "R1 GetDragImage coords/hotspot");
+        ImageList_EndDrag();
+        if (pDrag) {
+            int dcnt = -1, dcx = 0, dcy = 0;
+            CHECK(pDrag->lpVtbl->GetImageCount(pDrag, &dcnt) == S_OK && dcnt == 1, "R1 pDrag survives EndDrag");
+            CHECK(pDrag->lpVtbl->GetIconSize(pDrag, &dcx, &dcy) == S_OK && dcx == 16 && dcy == 16, "R1 pDrag size intact");
+            CHECK(pDrag->lpVtbl->Release(pDrag) == 0, "R1 pDrag final Release == 0");
+        }
+
+        if (u1) IUnknown_Release(u1);
+        if (u2) IUnknown_Release(u2);
+        p2->lpVtbl->Release(p2);
+        CHECK(p1->lpVtbl->Release(p1) == 0, "R1 final p1 Release == 0");
+    }
+
+    /* Probing bogus/unmapped HIMAGELIST handles does not fault */
+    HIMAGELIST bogus_h = (HIMAGELIST)(INT_PTR)0x1234;
+    CHECK(ImageList_GetImageCount(bogus_h) == 0, "R1 bogus HIMAGELIST GetImageCount == 0");
+    CHECK(ImageList_Destroy(bogus_h) == FALSE, "R1 bogus HIMAGELIST Destroy == FALSE");
+    void *pv = (void *)(INT_PTR)0x5678;
+    CHECK(pQI(bogus_h, &kIID_IImageList, &pv) == E_INVALIDARG && pv == NULL, "R1 bogus HIMAGELIST QI -> E_INVALIDARG");
+
+    /* 2. Finding 4: v5 IMAGELISTDRAWPARAMS at end of page + unwritable out-pointers */
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    DWORD pgsz = si.dwPageSize ? si.dwPageSize : 4096;
+    BYTE *pages = (BYTE *)VirtualAlloc(NULL, pgsz * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(pages != NULL, "R1 VirtualAlloc guard pages");
+    if (pages) {
+        DWORD old_prot = 0;
+        CHECK(VirtualProtect(pages + pgsz, pgsz, PAGE_NOACCESS, &old_prot) != FALSE, "R1 VirtualProtect NOACCESS");
+        BYTE *noacc = pages + pgsz;
+
+        HIMAGELIST hl = ImageList_Create(16, 16, ILC_COLOR32, 1, 1);
+        CHECK(hl != NULL && ImageList_Add(hl, bm, NULL) == 0, "R1 guard test list");
+        Iml2Obj *iml = NULL;
+        CHECK(pQI(hl, &kIID_IImageList2, (void **)&iml) == S_OK && iml != NULL, "R1 guard test QI");
+        if (iml) {
+            size_t v5_sz = offsetof(IMAGELISTDRAWPARAMS, fState);
+            IMAGELISTDRAWPARAMS *v5p = (IMAGELISTDRAWPARAMS *)(noacc - v5_sz);
+            memset(v5p, 0, v5_sz);
+            v5p->cbSize = (DWORD)v5_sz;
+            v5p->himl = hl;
+            v5p->i = 0;
+            HDC dc = CreateCompatibleDC(NULL);
+            HBITMAP dst_bm = make_solid_dib(16, 16, 0xFF000000u);
+            HGDIOBJ old_obj = SelectObject(dc, dst_bm);
+            v5p->hdcDst = dc;
+            v5p->cx = 16;
+            v5p->cy = 16;
+            v5p->rgbBk = CLR_NONE;
+            v5p->rgbFg = CLR_NONE;
+            v5p->fStyle = ILD_NORMAL;
+            CHECK(iml->lpVtbl->Draw(iml, v5p) == S_OK, "R1 iml_Draw v5 struct at page edge");
+            CHECK(ImageList_DrawIndirect(v5p) == TRUE, "R1 ImageList_DrawIndirect v5 struct at page edge");
+            CHECK(iml->lpVtbl->Draw(iml, (IMAGELISTDRAWPARAMS *)noacc) == E_INVALIDARG, "R1 iml_Draw NOACCESS -> E_INVALIDARG");
+
+            /* Unwritable out-pointer probes */
+            CHECK(iml->lpVtbl->Add(iml, bm, NULL, (int *)noacc) == E_POINTER, "R1 iml_Add bad pi -> E_POINTER");
+            CHECK(iml->lpVtbl->GetIcon(iml, 0, 0, (HICON *)noacc) == E_POINTER, "R1 iml_GetIcon bad out -> E_POINTER");
+            CHECK(iml->lpVtbl->GetImageInfo(iml, 0, (IMAGEINFO *)noacc) == E_POINTER, "R1 iml_GetImageInfo bad inf -> E_POINTER");
+            CHECK(iml->lpVtbl->GetImageRect(iml, 0, (RECT *)noacc) == E_POINTER, "R1 iml_GetImageRect bad r -> E_POINTER");
+            CHECK(iml->lpVtbl->GetBkColor(iml, (COLORREF *)noacc) == E_POINTER, "R1 iml_GetBkColor bad out -> E_POINTER");
+            CHECK(iml->lpVtbl->SetBkColor(iml, RGB(1, 2, 3), (COLORREF *)noacc) == E_POINTER, "R1 iml_SetBkColor bad old -> E_POINTER");
+            CHECK(iml->lpVtbl->GetOverlayImage(iml, 1, (int *)noacc) == E_POINTER, "R1 iml_GetOverlayImage bad pi -> E_POINTER");
+            CHECK(iml->lpVtbl->GetItemFlags(iml, 0, (DWORD *)noacc) == E_POINTER, "R1 iml_GetItemFlags bad pf -> E_POINTER");
+            int oy = 0;
+            CHECK(iml->lpVtbl->GetOriginalSize(iml, 0, 0, (int *)noacc, &oy) == E_INVALIDARG, "R1 iml_GetOriginalSize bad cx -> E_INVALIDARG");
+            void *dg_out = NULL;
+            CHECK(iml->lpVtbl->GetDragImage(iml, (POINT *)noacc, NULL, &kIID_IImageList, &dg_out) == E_POINTER,
+                  "R1 iml_GetDragImage bad pt -> E_POINTER");
+
+            SelectObject(dc, old_obj);
+            DeleteObject(dst_bm);
+            DeleteDC(dc);
+            iml->lpVtbl->Release(iml);
+        }
+        if (hl) ImageList_Destroy(hl);
+        VirtualFree(pages, 0, MEM_RELEASE);
+    }
+
+    /* 3. Finding 2: 64 MiB flat-strip OOM amplification bomb rejected (1-bpp 8192x4096 -> 128 MiB 32-bpp) */
+    {
+        #pragma pack(push, 1)
+        struct {
+            uint16_t magic, ver, count, max_count, grow, cx, cy;
+            uint32_t bk;
+            uint16_t flags;
+            int16_t ov[4];
+        } ilh;
+        struct {
+            uint16_t bfType;
+            uint32_t bfSize;
+            uint16_t bfRes1, bfRes2;
+            uint32_t bfOffBits;
+        } bmfh;
+        struct {
+            uint32_t biSize;
+            int32_t biWidth, biHeight;
+            uint16_t biPlanes, biBitCount;
+            uint32_t biCompression, biSizeImage;
+            int32_t biXPels, biYPels;
+            uint32_t biClrUsed, biClrImportant;
+        } bmih;
+        #pragma pack(pop)
+        const int W = 8192, H = 4096;
+        const uint32_t raw_bytes = (uint32_t)((W / 8) * H); /* 4 MiB 1-bpp, expands to 128 MiB 32-bpp */
+        memset(&ilh, 0, sizeof(ilh));
+        ilh.magic = 0x4C49u; ilh.ver = 0x0101u;
+        ilh.count = 256; ilh.max_count = 256; ilh.grow = 1;
+        ilh.cx = 32; ilh.cy = 4096; ilh.bk = CLR_NONE; ilh.flags = ILC_COLOR;
+        for (int i = 0; i < 4; i++) ilh.ov[i] = -1;
+
+        memset(&bmfh, 0, sizeof(bmfh));
+        bmfh.bfType = 0x4D42u;
+        bmfh.bfOffBits = (uint32_t)(sizeof(bmfh) + sizeof(bmih) + 8);
+        bmfh.bfSize = bmfh.bfOffBits + raw_bytes;
+
+        memset(&bmih, 0, sizeof(bmih));
+        bmih.biSize = sizeof(bmih);
+        bmih.biWidth = W; bmih.biHeight = H;
+        bmih.biPlanes = 1; bmih.biBitCount = 1;
+        bmih.biSizeImage = raw_bytes; bmih.biClrUsed = 2;
+        uint32_t pal[2] = { 0x00000000u, 0x00FFFFFFu };
+
+        IStream *stm_oom = NULL;
+        if (CreateStreamOnHGlobal(NULL, TRUE, &stm_oom) == S_OK && stm_oom) {
+            ULONG wr = 0;
+            IStream_Write(stm_oom, &ilh, sizeof(ilh), &wr);
+            IStream_Write(stm_oom, &bmfh, sizeof(bmfh), &wr);
+            IStream_Write(stm_oom, &bmih, sizeof(bmih), &wr);
+            IStream_Write(stm_oom, pal, sizeof(pal), &wr);
+            BYTE zeros[4096];
+            memset(zeros, 0, sizeof(zeros));
+            uint32_t rem = raw_bytes;
+            while (rem > 0) {
+                ULONG chunk = rem > sizeof(zeros) ? (ULONG)sizeof(zeros) : (ULONG)rem;
+                IStream_Write(stm_oom, zeros, chunk, &wr);
+                rem -= chunk;
+            }
+            LARGE_INTEGER z; z.QuadPart = 0;
+            IStream_Seek(stm_oom, z, STREAM_SEEK_SET, NULL);
+            void *oom_out = (void *)(INT_PTR)0x1234;
+            CHECK(FAILED(pReadEx(ILP_DOWNLEVEL, stm_oom, &kIID_IImageList, &oom_out)) && oom_out == NULL,
+                  "R1 il_read_stream rejects >64 MiB 32-bpp OOM amplification bomb");
+            IStream_Release(stm_oom);
+        }
+    }
+
+    /* 4. Finding 3: Non-1-bpp mask DIB rejected & hdr.flags vs ext.flags mismatch rejected */
+    {
+        HIMAGELIST hm = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK | 0x00010000u, 1, 1);
+        CHECK(hm != NULL && ImageList_Add(hm, bm, mk) == 0, "R1 Finding 3 source list");
+        IStream *stm_v6 = NULL;
+        if (hm && CreateStreamOnHGlobal(NULL, TRUE, &stm_v6) == S_OK && stm_v6) {
+            CHECK(pWriteEx(hm, ILP_NORMAL, stm_v6) == S_OK, "R1 WriteEx v6 for tamper tests");
+            STATSTG stg; memset(&stg, 0, sizeof(stg));
+            CHECK(IStream_Stat(stm_v6, &stg, STATFLAG_NONAME) == S_OK && stg.cbSize.QuadPart > 128, "R1 Stat v6");
+            DWORD sz = (DWORD)stg.cbSize.QuadPart;
+            BYTE *buf = (BYTE *)HeapAlloc(GetProcessHeap(), 0, sz);
+            if (buf) {
+                LARGE_INTEGER z; z.QuadPart = 0;
+                ULONG rd = 0;
+                IStream_Seek(stm_v6, z, STREAM_SEEK_SET, NULL);
+                IStream_Read(stm_v6, buf, sz, &rd);
+
+                /* 4a: Corrupt ext.flags low 16 bits (at sz - 26) so (ext.flags & 0xFFFF) != hdr.flags */
+                BYTE *buf_flag = (BYTE *)HeapAlloc(GetProcessHeap(), 0, sz);
+                if (buf_flag) {
+                    memcpy(buf_flag, buf, sz);
+                    uint32_t ext_flags = 0;
+                    memcpy(&ext_flags, buf_flag + sz - 26, 4);
+                    ext_flags ^= ILC_MASK;
+                    memcpy(buf_flag + sz - 26, &ext_flags, 4);
+                    IStream *s_flag = NULL;
+                    if (CreateStreamOnHGlobal(NULL, TRUE, &s_flag) == S_OK && s_flag) {
+                        ULONG wr = 0;
+                        IStream_Write(s_flag, buf_flag, sz, &wr);
+                        IStream_Seek(s_flag, z, STREAM_SEEK_SET, NULL);
+                        void *out = (void *)(INT_PTR)0x1234;
+                        CHECK(FAILED(pReadEx(ILP_NORMAL, s_flag, &kIID_IImageList2, &out)) && out == NULL,
+                              "R1 ReadEx rejects hdr.flags vs ext.flags mismatch");
+                        IStream_Release(s_flag);
+                    }
+                    HeapFree(GetProcessHeap(), 0, buf_flag);
+                }
+
+                /* 4b: Replace mask DIB with a valid 24-bpp DIB -> must be rejected (require_1bpp) */
+                /* Stream layout: 28-byte il_stream_hdr + color DIB (bfSize at offset 28+2) + mask DIB */
+                uint32_t color_dib_sz = 0;
+                memcpy(&color_dib_sz, buf + 28 + 2, 4);
+                if (28 + color_dib_sz < sz) {
+                    #pragma pack(push, 1)
+                    struct { uint16_t bfType; uint32_t bfSize; uint16_t r1, r2; uint32_t bfOffBits; } mbmfh;
+                    struct { uint32_t biSize; int32_t w, h; uint16_t pl, bpp; uint32_t comp, img; int32_t xp, yp; uint32_t cu, ci; } mbmih;
+                    #pragma pack(pop)
+                    uint32_t m24_img = 16 * 3 * 16; /* 16x16 24-bpp, stride 48 */
+                    memset(&mbmfh, 0, sizeof(mbmfh));
+                    mbmfh.bfType = 0x4D42u;
+                    mbmfh.bfOffBits = (uint32_t)(sizeof(mbmfh) + sizeof(mbmih));
+                    mbmfh.bfSize = mbmfh.bfOffBits + m24_img;
+                    memset(&mbmih, 0, sizeof(mbmih));
+                    mbmih.biSize = sizeof(mbmih); mbmih.w = 16; mbmih.h = 16;
+                    mbmih.pl = 1; mbmih.bpp = 24; mbmih.img = m24_img;
+
+                    IStream *s_mask24 = NULL;
+                    if (CreateStreamOnHGlobal(NULL, TRUE, &s_mask24) == S_OK && s_mask24) {
+                        ULONG wr = 0;
+                        IStream_Write(s_mask24, buf, 28 + color_dib_sz, &wr);
+                        IStream_Write(s_mask24, &mbmfh, sizeof(mbmfh), &wr);
+                        IStream_Write(s_mask24, &mbmih, sizeof(mbmih), &wr);
+                        BYTE pix[16 * 3 * 16];
+                        memset(pix, 0xFF, sizeof(pix));
+                        IStream_Write(s_mask24, pix, sizeof(pix), &wr);
+                        IStream_Write(s_mask24, buf + sz - 26, 26, &wr);
+                        IStream_Seek(s_mask24, z, STREAM_SEEK_SET, NULL);
+                        void *out = (void *)(INT_PTR)0x1234;
+                        CHECK(FAILED(pReadEx(ILP_NORMAL, s_mask24, &kIID_IImageList2, &out)) && out == NULL,
+                              "R1 ReadEx rejects non-1-bpp (24-bpp) mask DIB");
+                        IStream_Release(s_mask24);
+                    }
+                }
+                HeapFree(GetProcessHeap(), 0, buf);
+            }
+            IStream_Release(stm_v6);
+        }
+        if (hm) ImageList_Destroy(hm);
+    }
+
+    /* 5. Finding 6: SetIconSize > 32768 cap & rclsid checked before punkOuter */
+    {
+        HIMAGELIST hs = ImageList_Create(16, 16, ILC_COLOR32, 1, 1);
+        CHECK(hs != NULL, "R1 SetIconSize cap list");
+        if (hs) {
+            CHECK(ImageList_SetIconSize(hs, 32769, 16) == FALSE, "R1 SetIconSize cx > 32768 rejected");
+            CHECK(ImageList_SetIconSize(hs, 16, 32769) == FALSE, "R1 SetIconSize cy > 32768 rejected");
+            ImageList_Destroy(hs);
+        }
+        void *out = (void *)(INT_PTR)0x1234;
+        CHECK(pCoCreate(&kGUID_Bogus, (const IUnknown *)(INT_PTR)0x1000, &kIID_IImageList2, &out) == CLASS_E_CLASSNOTAVAILABLE && out == NULL,
+              "R1 ImageList_CoCreateInstance checks rclsid before punkOuter");
+    }
+
+    DeleteObject(bm);
+    DeleteObject(mk);
+}
+
 int main(void)
 {
     InitCommonControls();
@@ -574,6 +874,7 @@ int main(void)
     test_draw_shadow_text(cc);
     test_imagelist_cocreateinstance(cc);
     test_imagelist_writeex_readex(cc);
+    test_r1_regressions(cc);
 
     if (!fails) printf("COMCTL32_V6_520 OK\n");
     return fails;

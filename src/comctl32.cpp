@@ -321,17 +321,10 @@ constexpr uint32_t IL_MAGIC = 0x534C4D49;   /* "IMLS" */
 constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
 constexpr UINT ILC_MASK = 1;
 struct com_IImageList;
-struct com_IImageListVtbl;
-extern const com_IImageListVtbl iml_vtbl;
+com_IImageList *iml_from_handle(void *h);
+com_IImageList *iml_alloc(imagelist *state);
 ULONG WINAPI iml_Release(com_IImageList *self);
-void *iml_get_himl(void *h);
-imagelist *il(void *h)
-{
-    if (!h) return NULL;
-    if (*(const void *const *)h == (const void *)&iml_vtbl) h = iml_get_himl(h);
-    imagelist *p = (imagelist *)h;
-    return p && p->magic == IL_MAGIC ? p : NULL;
-}
+imagelist *il(void *h);
 struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; };
 bool bitmap_info(HANDLE bmp, BITMAP_ *b)
 {
@@ -376,14 +369,22 @@ void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
     HANDLE br = g32<csb_t>("CreateSolidBrush")(bk); RECT r = { x, y, x + cx, y + cy }; u32<fr_t>("FillRect")(dc, &r, br); g32<do_t>("DeleteObject")(br);
 }
 }
-static WINAPI void *tt_ImageList_Create(int cx, int cy, UINT flags, int initial, int grow)
+static imagelist *il_alloc_state(int cx, int cy, UINT flags, int initial, int grow)
 {
-    if (cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768) return NULL;
+    if (cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768) return nullptr;
     imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, grow > 0 ? grow : 1, {}, CLR_NONE_, {} };
-    if (!p) return NULL;
+    if (!p) return nullptr;
     for (int &o : p->overlay) o = -1;
     p->images.reserve((size_t)(initial > 0 ? std::min(initial, 65535) : 4));
     return p;
+}
+static WINAPI void *tt_ImageList_Create(int cx, int cy, UINT flags, int initial, int grow)
+{
+    imagelist *p = il_alloc_state(cx, cy, flags, initial, grow);
+    if (!p) return NULL;
+    com_IImageList *obj = iml_alloc(p);
+    if (!obj) { tt::kill_magic(p->magic); delete p; return NULL; }
+    return obj;
 }
 static void destroy_icon(HANDLE icon)
 {
@@ -394,15 +395,9 @@ static void destroy_icon(HANDLE icon)
 }
 static WINAPI BOOL tt_ImageList_Destroy(void *h)
 {
-    if (!h) return FALSE;
-    if (*(const void *const *)h == (const void *)&iml_vtbl) {
-        iml_Release((com_IImageList *)h);
-        return TRUE;
-    }
-    imagelist *p = il(h);
-    if (!p) return FALSE;
-    for (image &i : p->images) destroy_icon(i.icon);
-    tt::kill_magic(p->magic); delete p;
+    com_IImageList *c = iml_from_handle(h);
+    if (!c) return FALSE;
+    iml_Release(c);
     return TRUE;
 }
 static WINAPI int tt_ImageList_GetImageCount(void *h) { imagelist *p = il(h); return p ? (int)p->images.size() : 0; }
@@ -479,11 +474,11 @@ static WINAPI HANDLE tt_ImageList_GetIcon(void *h, int i, UINT flags)
     static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     return ci ? ci(p->images[(size_t)i].icon) : NULL;   /* the caller destroys what it gets */
 }
-static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy) { imagelist *p = il(h); if (!p || !cx || !cy) return FALSE; *cx = p->cx; *cy = p->cy; return TRUE; }
+static WINAPI BOOL tt_ImageList_GetIconSize(void *h, int *cx, int *cy) { imagelist *p = il(h); if (!p || !cx || !cy || !tt_mem_writable(cx, sizeof(int)) || !tt_mem_writable(cy, sizeof(int))) return FALSE; *cx = p->cx; *cy = p->cy; return TRUE; }
 static WINAPI BOOL tt_ImageList_SetIconSize(void *h, int cx, int cy)
 {
     imagelist *p = il(h);
-    if (!p || cx <= 0 || cy <= 0) return FALSE;
+    if (!p || cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768) return FALSE;
     for (image &im : p->images) destroy_icon(im.icon);
     p->cx = cx; p->cy = cy; p->images.clear();
     return TRUE;
@@ -492,7 +487,7 @@ struct IMAGEINFO_ { HANDLE hbmImage, hbmMask; int Unused1, Unused2; LONG left, t
 static WINAPI BOOL tt_ImageList_GetImageInfo(void *h, int i, IMAGEINFO_ *info)
 {
     imagelist *p = il(h);
-    if (!p || !info || i < 0 || (size_t)i >= p->images.size()) return FALSE;
+    if (!p || !info || !tt_mem_writable(info, sizeof(IMAGEINFO_)) || i < 0 || (size_t)i >= p->images.size()) return FALSE;
     memset(info, 0, sizeof *info);
     const image &im = p->images[(size_t)i];
     if (im.s) { info->hbmImage = im.s->bmp; info->hbmMask = im.s->mask; }
@@ -502,7 +497,7 @@ static WINAPI BOOL tt_ImageList_GetImageInfo(void *h, int i, IMAGEINFO_ *info)
 static WINAPI BOOL tt_ImageList_GetImageRect(void *h, int i, RECT *r)
 {
     imagelist *p = il(h);
-    if (!p || !r || i < 0 || (size_t)i >= p->images.size()) return FALSE;
+    if (!p || !r || !tt_mem_writable(r, sizeof(RECT)) || i < 0 || (size_t)i >= p->images.size()) return FALSE;
     const image &im = p->images[(size_t)i];
     *r = { im.index * p->cx, 0, im.index * p->cx + p->cx, p->cy };
     return TRUE;
@@ -561,8 +556,13 @@ static WINAPI BOOL tt_ImageList_Draw(void *h, int i, HDC dc, int x, int y, UINT 
 struct IMAGELISTDRAWPARAMS_ { DWORD cbSize; void *himl; int i; HDC hdcDst; int x, y, cx, cy, xBitmap, yBitmap; COLORREF rgbBk, rgbFg; UINT fStyle; DWORD dwRop, fState, Frame; COLORREF crEffect; };
 static WINAPI BOOL tt_ImageList_DrawIndirect(IMAGELISTDRAWPARAMS_ *d)
 {
-    if (!d || d->cbSize < offsetof(IMAGELISTDRAWPARAMS_, fState)) return FALSE;
-    return tt_ImageList_DrawEx(d->himl, d->i, d->hdcDst, d->x, d->y, d->cx, d->cy, d->rgbBk, d->rgbFg, d->fStyle);
+    constexpr DWORD kV5Size = (DWORD)offsetof(IMAGELISTDRAWPARAMS_, fState);
+    if (!d || !tt_mem_readable(d, sizeof(DWORD)) || d->cbSize < kV5Size) return FALSE;
+    DWORD copy_sz = std::min(d->cbSize, (DWORD)sizeof(IMAGELISTDRAWPARAMS_));
+    if (!tt_mem_readable(d, copy_sz)) return FALSE;
+    IMAGELISTDRAWPARAMS_ cp = {};
+    memcpy(&cp, d, copy_sz);
+    return tt_ImageList_DrawEx(cp.himl, cp.i, cp.hdcDst, cp.x, cp.y, cp.cx, cp.cy, cp.rgbBk, cp.rgbFg, cp.fStyle);
 }
 /* ImageList_Copy: ILCF_MOVE (0) copies src's image over dst's, ILCF_SWAP (1) exchanges them */
 static WINAPI BOOL tt_ImageList_Copy(void *dst, int id, void *src, int is, UINT flags)
@@ -613,16 +613,24 @@ static WINAPI void *tt_ImageList_Duplicate(void *h)
 {
     imagelist *p = il(h);
     if (!p) return NULL;
-    imagelist *c = new imagelist(*p);
+    imagelist *c = new (std::nothrow) imagelist(*p);
+    if (!c) return NULL;
     typedef HANDLE (WINAPI *ci_t)(HANDLE);
     static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
     for (image &im : c->images) if (im.icon && ci) im.icon = ci(im.icon);
-    return c;
+    com_IImageList *obj = iml_alloc(c);
+    if (!obj) {
+        for (image &im : c->images) destroy_icon(im.icon);
+        tt::kill_magic(c->magic);
+        delete c;
+        return NULL;
+    }
+    return obj;
 }
 /* image list dragging: tracks the active temporary drag image list, coordinates, hotspot, lock window and visibility */
 namespace {
 struct drag_state {
-    imagelist *himl = nullptr;
+    com_IImageList *himl = nullptr;
     HWND hwnd = nullptr;
     int x = 0, y = 0;
     int dx_hot = 0, dy_hot = 0;
@@ -636,16 +644,17 @@ static WINAPI BOOL tt_ImageList_BeginDrag(void *h, int i, int x, int y)
 {
     imagelist *src = il(h);
     if (!src || i < 0 || (size_t)i >= src->images.size()) return FALSE;
-    imagelist *tmp = (imagelist *)tt_ImageList_Create(src->cx, src->cy, src->flags, 1, 1);
+    com_IImageList *tmp = (com_IImageList *)tt_ImageList_Create(src->cx, src->cy, src->flags, 1, 1);
     if (!tmp) return FALSE;
-    tmp->bk = src->bk;
+    imagelist *tp = il(tmp);
+    tp->bk = src->bk;
     image im = src->images[(size_t)i];
     if (im.icon) {
         typedef HANDLE (WINAPI *ci_t)(HANDLE);
         static void *ci_slot_; ci_t const ci = (ci_t)tt_cached_builtin(&ci_slot_, "user32", "CopyIcon");
         if (ci) im.icon = ci(im.icon);
     }
-    tmp->images.push_back(im);
+    tp->images.push_back(im);
     bool busy = false;
     {
         tt::ScopedLock l(drag_lock);
@@ -708,7 +717,7 @@ static WINAPI BOOL tt_ImageList_DragShowNolock(BOOL show)
 }
 static WINAPI void tt_ImageList_EndDrag(void)
 {
-    imagelist *old = nullptr;
+    com_IImageList *old = nullptr;
     {
         tt::ScopedLock l(drag_lock);
         old = drag.himl;
@@ -718,6 +727,8 @@ static WINAPI void tt_ImageList_EndDrag(void)
 }
 static WINAPI void *tt_ImageList_GetDragImage(POINT *pt, POINT *hotspot)
 {
+    if (pt && !tt_mem_writable(pt, sizeof(POINT))) return NULL;
+    if (hotspot && !tt_mem_writable(hotspot, sizeof(POINT))) return NULL;
     tt::ScopedLock l(drag_lock);
     if (!drag.active || !drag.himl) return NULL;
     if (pt) { pt->x = drag.x; pt->y = drag.y; }
@@ -833,17 +844,17 @@ static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int d
 
 static WINAPI BOOL tt_ImageList_SetDragCursorImage(void *himlDrag, int iDrag, int dxHotspot, int dyHotspot)
 {
-    imagelist *snap = nullptr;
+    com_IImageList *snap = nullptr;
     {
         tt::ScopedLock l(drag_lock);
         if (!drag.active || !drag.himl) return FALSE;
-        snap = (imagelist *)tt_ImageList_Duplicate(drag.himl);
+        snap = (com_IImageList *)tt_ImageList_Duplicate(drag.himl);
     }
     if (!snap) return FALSE;
-    imagelist *merged = (imagelist *)tt_ImageList_Merge(snap, 0, himlDrag, iDrag, dxHotspot, dyHotspot);
+    com_IImageList *merged = (com_IImageList *)tt_ImageList_Merge(snap, 0, himlDrag, iDrag, dxHotspot, dyHotspot);
     tt_ImageList_Destroy(snap);
     if (!merged) return FALSE;
-    imagelist *old = nullptr;
+    com_IImageList *old = nullptr;
     {
         tt::ScopedLock l(drag_lock);
         if (!drag.active) {
@@ -1032,25 +1043,33 @@ struct com_IImageListVtbl {
 };
 struct com_IImageList {
     const com_IImageListVtbl *lpVtbl;
+    uint32_t magic;
     LONG ref;
-    void *himl;
-    bool owns_himl;
+    imagelist *state;
     com_IUnknown_il *callback;
 };
 
 extern const com_IImageListVtbl iml_vtbl;
 
-void *iml_get_himl(void *h)
+com_IImageList *iml_from_handle(void *h)
 {
-    return ((com_IImageList *)h)->himl;
+    if (!h || !tt_mem_readable(h, sizeof(com_IImageList))) return nullptr;
+    com_IImageList *c = (com_IImageList *)h;
+    if (c->lpVtbl != &iml_vtbl || c->magic != IL_MAGIC) return nullptr;
+    return c;
 }
 
-void *iml_unwrap(void *u)
+com_IImageList *iml_alloc(imagelist *state)
 {
-    if (!u || !tt_mem_readable(u, sizeof(com_IImageList))) return nullptr;
-    com_IImageList *c = (com_IImageList *)u;
-    if (c->lpVtbl != &iml_vtbl) return nullptr;
-    return c->himl;
+    return new (std::nothrow) com_IImageList{ &iml_vtbl, IL_MAGIC, 1, state, nullptr };
+}
+
+imagelist *il(void *h)
+{
+    com_IImageList *c = iml_from_handle(h);
+    if (!c) return nullptr;
+    imagelist *p = __atomic_load_n(&c->state, __ATOMIC_ACQUIRE);
+    return (p && p->magic == IL_MAGIC) ? p : nullptr;
 }
 
 bool iml_iid_supported(const GUID *riid)
@@ -1066,19 +1085,7 @@ HRESULT iml_create_empty(const GUID *riid, void **ppv)
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     if (!iml_iid_supported(riid)) return E_NOINTERFACE;
-    com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, 1, nullptr, true, nullptr };
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = obj;
-    return S_OK;
-}
-
-HRESULT iml_wrap_new(void *himl, bool owns_himl, const GUID *riid, void **ppv)
-{
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr;
-    if (!il(himl) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
-    com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, 1, himl, owns_himl, nullptr };
+    com_IImageList *obj = iml_alloc(nullptr);
     if (!obj) return E_OUTOFMEMORY;
     *ppv = obj;
     return S_OK;
@@ -1103,94 +1110,175 @@ ULONG WINAPI iml_Release(com_IImageList *self)
     if (r == 0) {
         if (self->callback && self->callback->lpVtbl && self->callback->lpVtbl->Release)
             self->callback->lpVtbl->Release(self->callback);
-        if (self->owns_himl && self->himl) tt_ImageList_Destroy(self->himl);
+        imagelist *p = __atomic_exchange_n(&self->state, (imagelist *)nullptr, __ATOMIC_ACQ_REL);
+        if (p) {
+            for (image &i : p->images) destroy_icon(i.icon);
+            tt::kill_magic(p->magic);
+            delete p;
+        }
         self->lpVtbl = nullptr;
-        self->himl = nullptr;
+        tt::kill_magic(self->magic);
         delete self;
     }
     return (ULONG)r;
 }
-HRESULT WINAPI iml_Add(com_IImageList *s, HANDLE b, HANDLE m, int *pi) { int r = tt_ImageList_Add(s->himl, b, m); if (pi) *pi = r; return r >= 0 ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_ReplaceIcon(com_IImageList *s, int i, HANDLE ic, int *pi) { int r = tt_ImageList_ReplaceIcon(s->himl, i, ic); if (pi) *pi = r; return r >= 0 ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_SetOverlayImage(com_IImageList *s, int i, int ov) { return tt_ImageList_SetOverlayImage(s->himl, i, ov) ? 0 : (HRESULT)0x80070057; }
-HRESULT WINAPI iml_Replace(com_IImageList *s, int i, HANDLE b, HANDLE m) { return tt_ImageList_Replace(s->himl, i, b, m) ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_AddMasked(com_IImageList *s, HANDLE b, COLORREF c, int *pi) { int r = tt_ImageList_AddMasked(s->himl, b, c); if (pi) *pi = r; return r >= 0 ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_Draw(com_IImageList *s, IMAGELISTDRAWPARAMS_ *d) { if (!d) return (HRESULT)0x80070057; IMAGELISTDRAWPARAMS_ cp = *d; cp.himl = s->himl; return tt_ImageList_DrawIndirect(&cp) ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_Remove(com_IImageList *s, int i) { return tt_ImageList_Remove(s->himl, i) ? 0 : (HRESULT)0x80070057; }
-HRESULT WINAPI iml_GetIcon(com_IImageList *s, int i, UINT f, HANDLE *out) { if (!out) return (HRESULT)0x80004003; *out = tt_ImageList_GetIcon(s->himl, i, f); return *out ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_GetImageInfo(com_IImageList *s, int i, IMAGEINFO_ *inf) { return tt_ImageList_GetImageInfo(s->himl, i, inf) ? 0 : (HRESULT)0x80004005; }
+HRESULT WINAPI iml_Add(com_IImageList *s, HANDLE b, HANDLE m, int *pi)
+{
+    if (pi && !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
+    int r = tt_ImageList_Add(s, b, m);
+    if (pi) *pi = r;
+    return r >= 0 ? S_OK : E_FAIL;
+}
+HRESULT WINAPI iml_ReplaceIcon(com_IImageList *s, int i, HANDLE ic, int *pi)
+{
+    if (pi && !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
+    int r = tt_ImageList_ReplaceIcon(s, i, ic);
+    if (pi) *pi = r;
+    return r >= 0 ? S_OK : E_FAIL;
+}
+HRESULT WINAPI iml_SetOverlayImage(com_IImageList *s, int i, int ov) { return tt_ImageList_SetOverlayImage(s, i, ov) ? S_OK : E_INVALIDARG; }
+HRESULT WINAPI iml_Replace(com_IImageList *s, int i, HANDLE b, HANDLE m) { return tt_ImageList_Replace(s, i, b, m) ? S_OK : E_FAIL; }
+HRESULT WINAPI iml_AddMasked(com_IImageList *s, HANDLE b, COLORREF c, int *pi)
+{
+    if (pi && !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
+    int r = tt_ImageList_AddMasked(s, b, c);
+    if (pi) *pi = r;
+    return r >= 0 ? S_OK : E_FAIL;
+}
+HRESULT WINAPI iml_Draw(com_IImageList *s, IMAGELISTDRAWPARAMS_ *d)
+{
+    constexpr DWORD kV5Size = (DWORD)offsetof(IMAGELISTDRAWPARAMS_, fState);
+    if (!d || !tt_mem_readable(d, sizeof(DWORD)) || d->cbSize < kV5Size) return E_INVALIDARG;
+    DWORD copy_sz = std::min(d->cbSize, (DWORD)sizeof(IMAGELISTDRAWPARAMS_));
+    if (!tt_mem_readable(d, copy_sz)) return E_INVALIDARG;
+    IMAGELISTDRAWPARAMS_ cp = {};
+    memcpy(&cp, d, copy_sz);
+    cp.cbSize = sizeof(cp);
+    cp.himl = s;
+    return tt_ImageList_DrawIndirect(&cp) ? S_OK : E_FAIL;
+}
+HRESULT WINAPI iml_Remove(com_IImageList *s, int i) { return tt_ImageList_Remove(s, i) ? S_OK : E_INVALIDARG; }
+HRESULT WINAPI iml_GetIcon(com_IImageList *s, int i, UINT f, HANDLE *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return E_POINTER;
+    *out = tt_ImageList_GetIcon(s, i, f);
+    return *out ? S_OK : E_FAIL;
+}
+HRESULT WINAPI iml_GetImageInfo(com_IImageList *s, int i, IMAGEINFO_ *inf)
+{
+    if (!inf || !tt_mem_writable(inf, sizeof(IMAGEINFO_))) return E_POINTER;
+    return tt_ImageList_GetImageInfo(s, i, inf) ? S_OK : E_FAIL;
+}
 HRESULT WINAPI iml_Copy(com_IImageList *s, int dst, void *src, int isrc, UINT f)
 {
-    void *sh = src ? iml_unwrap(src) : s->himl;
-    if (!sh) return (HRESULT)0x80070057;
-    return tt_ImageList_Copy(s->himl, dst, sh, isrc, f) ? 0 : (HRESULT)0x80004005;
+    com_IImageList *sh = src ? iml_from_handle(src) : s;
+    if (!sh) return E_INVALIDARG;
+    return tt_ImageList_Copy(s, dst, sh, isrc, f) ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_Merge(com_IImageList *s, int i1, void *u2, int i2, int dx, int dy, const GUID *riid, void **ppv)
 {
-    void *h2 = u2 ? iml_unwrap(u2) : s->himl;
-    if (!h2) return (HRESULT)0x80070057;
-    void *m = tt_ImageList_Merge(s->himl, i1, h2, i2, dx, dy);
-    if (!m) return (HRESULT)0x80004005;
-    HRESULT hr = iml_wrap_new(m, true, riid, ppv);
-    if (hr < 0) tt_ImageList_Destroy(m);
-    return hr;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    com_IImageList *h2 = u2 ? iml_from_handle(u2) : s;
+    if (!h2) return E_INVALIDARG;
+    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    void *m = tt_ImageList_Merge(s, i1, h2, i2, dx, dy);
+    if (!m) return E_FAIL;
+    *ppv = m;
+    return S_OK;
 }
 HRESULT WINAPI iml_Clone(com_IImageList *s, const GUID *riid, void **ppv)
 {
-    void *c = tt_ImageList_Duplicate(s->himl);
-    if (!c) return (HRESULT)0x80004005;
-    HRESULT hr = iml_wrap_new(c, true, riid, ppv);
-    if (hr < 0) tt_ImageList_Destroy(c);
-    return hr;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    void *c = tt_ImageList_Duplicate(s);
+    if (!c) return E_FAIL;
+    *ppv = c;
+    return S_OK;
 }
-HRESULT WINAPI iml_GetImageRect(com_IImageList *s, int i, RECT *r) { return tt_ImageList_GetImageRect(s->himl, i, r) ? 0 : (HRESULT)0x80070057; }
+HRESULT WINAPI iml_GetImageRect(com_IImageList *s, int i, RECT *r)
+{
+    if (!r || !tt_mem_writable(r, sizeof(RECT))) return E_POINTER;
+    return tt_ImageList_GetImageRect(s, i, r) ? S_OK : E_INVALIDARG;
+}
 HRESULT WINAPI iml_GetIconSize(com_IImageList *s, int *cx, int *cy)
 {
     if (!cx || !cy || !tt_mem_writable(cx, sizeof(int)) || !tt_mem_writable(cy, sizeof(int))) return E_INVALIDARG;
-    if (!s->himl) { *cx = 0; *cy = 0; return S_OK; }
-    return tt_ImageList_GetIconSize(s->himl, cx, cy) ? S_OK : E_INVALIDARG;
+    if (!il(s)) { *cx = 0; *cy = 0; return S_OK; }
+    return tt_ImageList_GetIconSize(s, cx, cy) ? S_OK : E_INVALIDARG;
 }
-HRESULT WINAPI iml_SetIconSize(com_IImageList *s, int cx, int cy) { return tt_ImageList_SetIconSize(s->himl, cx, cy) ? 0 : (HRESULT)0x80070057; }
-HRESULT WINAPI iml_GetImageCount(com_IImageList *s, int *pi) { if (!pi || !tt_mem_writable(pi, sizeof(int))) return E_POINTER; *pi = tt_ImageList_GetImageCount(s->himl); return S_OK; }
-HRESULT WINAPI iml_SetImageCount(com_IImageList *s, UINT n) { return tt_ImageList_SetImageCount(s->himl, n) ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_SetBkColor(com_IImageList *s, COLORREF c, COLORREF *old) { COLORREF o = tt_ImageList_SetBkColor(s->himl, c); if (old) *old = o; return 0; }
-HRESULT WINAPI iml_GetBkColor(com_IImageList *s, COLORREF *out) { if (!out) return (HRESULT)0x80004003; *out = tt_ImageList_GetBkColor(s->himl); return 0; }
-HRESULT WINAPI iml_BeginDrag(com_IImageList *s, int i, int x, int y) { return tt_ImageList_BeginDrag(s->himl, i, x, y) ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_EndDrag(com_IImageList *) { tt_ImageList_EndDrag(); return 0; }
-HRESULT WINAPI iml_DragEnter(com_IImageList *, HWND w, int x, int y) { return tt_ImageList_DragEnter(w, x, y) ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_DragLeave(com_IImageList *, HWND w) { return tt_ImageList_DragLeave(w) ? 0 : (HRESULT)0x80004005; }
-HRESULT WINAPI iml_DragMove(com_IImageList *, int x, int y) { return tt_ImageList_DragMove(x, y) ? 0 : (HRESULT)0x80004005; }
+HRESULT WINAPI iml_SetIconSize(com_IImageList *s, int cx, int cy) { return tt_ImageList_SetIconSize(s, cx, cy) ? S_OK : E_INVALIDARG; }
+HRESULT WINAPI iml_GetImageCount(com_IImageList *s, int *pi) { if (!pi || !tt_mem_writable(pi, sizeof(int))) return E_POINTER; *pi = tt_ImageList_GetImageCount(s); return S_OK; }
+HRESULT WINAPI iml_SetImageCount(com_IImageList *s, UINT n) { return tt_ImageList_SetImageCount(s, n) ? S_OK : E_FAIL; }
+HRESULT WINAPI iml_SetBkColor(com_IImageList *s, COLORREF c, COLORREF *old)
+{
+    if (old && !tt_mem_writable(old, sizeof(COLORREF))) return E_POINTER;
+    COLORREF o = tt_ImageList_SetBkColor(s, c);
+    if (old) *old = o;
+    return S_OK;
+}
+HRESULT WINAPI iml_GetBkColor(com_IImageList *s, COLORREF *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(COLORREF))) return E_POINTER;
+    *out = tt_ImageList_GetBkColor(s);
+    return S_OK;
+}
+HRESULT WINAPI iml_BeginDrag(com_IImageList *s, int i, int x, int y) { return tt_ImageList_BeginDrag(s, i, x, y) ? S_OK : E_FAIL; }
+HRESULT WINAPI iml_EndDrag(com_IImageList *) { tt_ImageList_EndDrag(); return S_OK; }
+HRESULT WINAPI iml_DragEnter(com_IImageList *, HWND w, int x, int y) { return tt_ImageList_DragEnter(w, x, y) ? S_OK : E_FAIL; }
+HRESULT WINAPI iml_DragLeave(com_IImageList *, HWND w) { return tt_ImageList_DragLeave(w) ? S_OK : E_FAIL; }
+HRESULT WINAPI iml_DragMove(com_IImageList *, int x, int y) { return tt_ImageList_DragMove(x, y) ? S_OK : E_FAIL; }
 HRESULT WINAPI iml_SetDragCursorImage(com_IImageList *, void *u, int i, int x, int y)
 {
-    void *uh = iml_unwrap(u);
-    if (!uh) return (HRESULT)0x80070057;
-    return tt_ImageList_SetDragCursorImage(uh, i, x, y) ? 0 : (HRESULT)0x80004005;
+    com_IImageList *uh = iml_from_handle(u);
+    if (!uh) return E_INVALIDARG;
+    return tt_ImageList_SetDragCursorImage(uh, i, x, y) ? S_OK : E_FAIL;
 }
-HRESULT WINAPI iml_DragShowNolock(com_IImageList *, BOOL show) { return tt_ImageList_DragShowNolock(show) ? 0 : (HRESULT)0x80004005; }
+HRESULT WINAPI iml_DragShowNolock(com_IImageList *, BOOL show) { return tt_ImageList_DragShowNolock(show) ? S_OK : E_FAIL; }
 HRESULT WINAPI iml_GetDragImage(com_IImageList *, POINT *pt, POINT *hot, const GUID *riid, void **ppv)
 {
-    void *d = tt_ImageList_GetDragImage(pt, hot);
-    if (!d) return (HRESULT)0x80004005;
-    return iml_wrap_new(d, false, riid, ppv);
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (pt && !tt_mem_writable(pt, sizeof(POINT))) return E_POINTER;
+    if (hot && !tt_mem_writable(hot, sizeof(POINT))) return E_POINTER;
+    tt::ScopedLock l(drag_lock);
+    if (!drag.active || !drag.himl) return E_FAIL;
+    HRESULT hr = iml_QI(drag.himl, riid, ppv);
+    if (hr >= 0) {
+        if (pt) { pt->x = drag.x; pt->y = drag.y; }
+        if (hot) { hot->x = drag.dx_hot; hot->y = drag.dy_hot; }
+    }
+    return hr;
 }
-HRESULT WINAPI iml_GetItemFlags(com_IImageList *, int, DWORD *pf) { if (pf) *pf = 0; return 0; }
+HRESULT WINAPI iml_GetItemFlags(com_IImageList *, int, DWORD *pf)
+{
+    if (pf && !tt_mem_writable(pf, sizeof(DWORD))) return E_POINTER;
+    if (pf) *pf = 0;
+    return S_OK;
+}
 HRESULT WINAPI iml_GetOverlayImage(com_IImageList *s, int ov, int *pi)
 {
-    imagelist *p = il(s->himl);
-    if (!p || !pi || ov < 1 || ov > 15) return (HRESULT)0x80070057;
+    if (!pi || !tt_mem_writable(pi, sizeof(int))) return E_POINTER;
+    imagelist *p = il(s);
+    if (!p || ov < 1 || ov > 15) return E_INVALIDARG;
     *pi = p->overlay[ov];
-    return 0;
+    return S_OK;
 }
 /* IImageList2 methods (slots 32..43) */
 HRESULT WINAPI iml_Resize(com_IImageList *s, int cx, int cy)
 {
-    return tt_ImageList_SetIconSize(s->himl, cx, cy) ? 0 : (HRESULT)0x80070057;
+    return tt_ImageList_SetIconSize(s, cx, cy) ? S_OK : E_INVALIDARG;
 }
 HRESULT WINAPI iml_GetOriginalSize(com_IImageList *s, int image, DWORD flags, int *cx, int *cy)
 {
     (void)flags;
-    imagelist *p = il(s->himl);
-    if (!p || !cx || !cy || image < 0 || (size_t)image >= p->images.size()) return E_INVALIDARG;
+    if (!cx || !cy || !tt_mem_writable(cx, sizeof(int)) || !tt_mem_writable(cy, sizeof(int))) return E_INVALIDARG;
+    imagelist *p = il(s);
+    if (!p || image < 0 || (size_t)image >= p->images.size()) return E_INVALIDARG;
     const struct image &im = p->images[(size_t)image];
     *cx = im.orig_cx > 0 ? im.orig_cx : p->cx;
     *cy = im.orig_cy > 0 ? im.orig_cy : p->cy;
@@ -1198,7 +1286,7 @@ HRESULT WINAPI iml_GetOriginalSize(com_IImageList *s, int image, DWORD flags, in
 }
 HRESULT WINAPI iml_SetOriginalSize(com_IImageList *s, int image, int cx, int cy)
 {
-    imagelist *p = il(s->himl);
+    imagelist *p = il(s);
     if (!p || image < 0 || (size_t)image >= p->images.size() || cx <= 0 || cy <= 0) return E_INVALIDARG;
     p->images[(size_t)image].orig_cx = cx;
     p->images[(size_t)image].orig_cy = cy;
@@ -1209,47 +1297,50 @@ HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
     com_IUnknown_il *cb = (com_IUnknown_il *)cb_ptr;
     if (cb) {
         if (!tt_mem_readable(cb, sizeof(void *)) || !cb->lpVtbl || !tt_mem_readable(cb->lpVtbl, sizeof(com_IUnknownVtbl_il)))
-            return (HRESULT)0x80070057;
+            return E_INVALIDARG;
         if (cb->lpVtbl->AddRef) cb->lpVtbl->AddRef(cb);
     }
     if (s->callback && s->callback->lpVtbl && s->callback->lpVtbl->Release)
         s->callback->lpVtbl->Release(s->callback);
     s->callback = cb;
-    return 0;
+    return S_OK;
 }
 HRESULT WINAPI iml_GetCallback(com_IImageList *s, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return (HRESULT)0x80004003;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057;
-    if (!s->callback || !s->callback->lpVtbl || !s->callback->lpVtbl->QueryInterface) return (HRESULT)0x80004002;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!s->callback || !s->callback->lpVtbl || !s->callback->lpVtbl->QueryInterface) return E_NOINTERFACE;
     return s->callback->lpVtbl->QueryInterface(s->callback, riid, ppv);
 }
 HRESULT WINAPI iml_ForceImagePresent(com_IImageList *s, int image, DWORD flags)
 {
     (void)flags;
-    imagelist *p = il(s->himl);
-    if (!p || image < 0 || (size_t)image >= p->images.size()) return (HRESULT)0x80070057;
-    return 0;
+    imagelist *p = il(s);
+    if (!p || image < 0 || (size_t)image >= p->images.size()) return E_INVALIDARG;
+    return S_OK;
 }
 HRESULT WINAPI iml_DiscardImages(com_IImageList *s, int first, int last, DWORD flags)
 {
     (void)flags;
-    imagelist *p = il(s->himl);
-    if (!p || first < 0 || (last >= 0 && last < first)) return (HRESULT)0x80070057;
-    return 0;
+    imagelist *p = il(s);
+    if (!p || first < 0 || (last >= 0 && last < first)) return E_INVALIDARG;
+    return S_OK;
 }
 HRESULT WINAPI iml_PreloadImages(com_IImageList *s, IMAGELISTDRAWPARAMS_ *params)
 {
-    imagelist *p = il(s->himl);
-    if (!p || !params) return (HRESULT)0x80070057;
-    return 0;
+    imagelist *p = il(s);
+    constexpr DWORD kV5Size = (DWORD)offsetof(IMAGELISTDRAWPARAMS_, fState);
+    if (!p || !params || !tt_mem_readable(params, sizeof(DWORD)) || params->cbSize < kV5Size) return E_INVALIDARG;
+    DWORD copy_sz = std::min(params->cbSize, (DWORD)sizeof(IMAGELISTDRAWPARAMS_));
+    if (!tt_mem_readable(params, copy_sz)) return E_INVALIDARG;
+    return S_OK;
 }
 HRESULT WINAPI iml_GetStatistics(com_IImageList *s, IMAGELISTSTATS_ *stats)
 {
     if (!stats || !tt_mem_writable(stats, sizeof(IMAGELISTSTATS_)) || stats->cbSize != sizeof(IMAGELISTSTATS_))
         return E_INVALIDARG;
-    imagelist *p = il(s->himl);
+    imagelist *p = il(s);
     if (!p) {
         stats->cAlloc = 0; stats->cUsed = 0; stats->cStandby = 0;
         return S_OK;
@@ -1263,14 +1354,18 @@ HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int
 {
     if (!s || cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768 || initial < 0 || grow < 0)
         return E_INVALIDARG;
-    imagelist *p = il(s->himl);
+    imagelist *p = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
     if (!p) {
-        void *h = tt_ImageList_Create(cx, cy, flags, initial, grow > 0 ? grow : 1);
-        if (!h) return E_OUTOFMEMORY;
-        s->himl = h;
-        s->owns_himl = true;
-        return S_OK;
+        imagelist *fresh = il_alloc_state(cx, cy, flags, initial, grow > 0 ? grow : 1);
+        if (!fresh) return E_OUTOFMEMORY;
+        imagelist *expected = nullptr;
+        if (__atomic_compare_exchange_n(&s->state, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return S_OK;
+        tt::kill_magic(fresh->magic);
+        delete fresh;
+        return (HRESULT)0x8000FFFF; /* E_UNEXPECTED: lost concurrent initialization race */
     }
+    if (p->magic != IL_MAGIC) return E_FAIL;
     for (image &im : p->images) destroy_icon(im.icon);
     p->images.clear();
     p->cx = cx; p->cy = cy; p->flags = flags; p->grow = grow > 0 ? grow : 1;
@@ -1282,14 +1377,14 @@ HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int
 HRESULT WINAPI iml_Replace2(com_IImageList *s, int i, HANDLE img, HANDLE mask, void *unk, DWORD flags)
 {
     (void)unk; (void)flags;
-    return tt_ImageList_Replace(s->himl, i, img, mask) ? 0 : (HRESULT)0x80004005;
+    return tt_ImageList_Replace(s, i, img, mask) ? S_OK : E_FAIL;
 }
 HRESULT WINAPI iml_ReplaceFromImageList(com_IImageList *s, int i, void *src_iml, int src, void *unk, DWORD flags)
 {
     (void)unk; (void)flags;
-    void *sh = iml_unwrap(src_iml);
-    if (!sh) return (HRESULT)0x80070057;
-    return tt_ImageList_Copy(s->himl, i, sh, src, 0) ? 0 : (HRESULT)0x80004005;
+    com_IImageList *sh = iml_from_handle(src_iml);
+    if (!sh) return E_INVALIDARG;
+    return tt_ImageList_Copy(s, i, sh, src, 0) ? S_OK : E_FAIL;
 }
 const com_IImageListVtbl iml_vtbl = {
     iml_QI, iml_AddRef, iml_Release, iml_Add, iml_ReplaceIcon, iml_SetOverlayImage, iml_Replace, iml_AddMasked,
@@ -1315,17 +1410,19 @@ static WINAPI HRESULT tt_ImageList_CoCreateInstance(const GUID *rclsid, const vo
     *ppv = nullptr;
     if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID)) || !riid || !tt_mem_readable(riid, sizeof(GUID)))
         return E_INVALIDARG;
-    if (punkOuter) return CLASS_E_NOAGGREGATION;
     if (memcmp(rclsid, &CLSID_ImageList_il, sizeof(GUID)) != 0)
         return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+    if (punkOuter) return CLASS_E_NOAGGREGATION;
     return iml_create_empty(riid, ppv);
 }
 
 static WINAPI HRESULT tt_HIMAGELIST_QueryInterface(void *himl, const GUID *riid, void **ppv)
 {
-    if (himl && tt_mem_readable(himl, sizeof(void *)) && *(const void *const *)himl == (const void *)&iml_vtbl)
-        return iml_QI((com_IImageList *)himl, riid, ppv);
-    return iml_wrap_new(himl, false, riid, ppv);
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    com_IImageList *c = iml_from_handle(himl);
+    if (!c) return E_INVALIDARG;
+    return iml_QI(c, riid, ppv);
 }
 
 namespace {
@@ -1408,7 +1505,7 @@ HRESULT il_write_mask_dib(com_IStream *stm, int w, int h, const uint8_t *mask_bg
     return S_OK;
 }
 
-HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h)
+HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h, bool require_1bpp = false)
 {
     *out_dib = nullptr; *out_w = 0; *out_h = 0;
     il_bmfh bmfh = {};
@@ -1420,9 +1517,12 @@ HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h)
     if (hr < 0) return hr;
     if (bmih.biSize != sizeof(il_bmih) || bmih.biPlanes != 1u || bmih.biCompression != 0u)
         return E_FAIL;
-    if (bmih.biBitCount != 1 && bmih.biBitCount != 4 && bmih.biBitCount != 8 &&
-        bmih.biBitCount != 16 && bmih.biBitCount != 24 && bmih.biBitCount != 32)
+    if (require_1bpp) {
+        if (bmih.biBitCount != 1u) return E_FAIL;
+    } else if (bmih.biBitCount != 1 && bmih.biBitCount != 4 && bmih.biBitCount != 8 &&
+               bmih.biBitCount != 16 && bmih.biBitCount != 24 && bmih.biBitCount != 32) {
         return E_FAIL;
+    }
     int64_t h64 = bmih.biHeight < 0 ? -(int64_t)bmih.biHeight : (int64_t)bmih.biHeight;
     if (bmih.biWidth <= 0 || bmih.biWidth > 32768 || h64 <= 0 || h64 > 4096)
         return E_FAIL;
@@ -1536,7 +1636,7 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
     for (size_t i = 0; i < count; i++) {
         COLORREF draw_bk = has_mask ? 0 : (p->bk == CLR_NONE_ ? 0 : p->bk);
         UINT style = has_mask ? 0x20u /* ILD_IMAGE */ : 0u;
-        tt_ImageList_DrawEx(p, (int)i, dc, (int)i * p->cx, 0, p->cx, p->cy, draw_bk, CLR_NONE_, style);
+        tt_ImageList_DrawEx(h, (int)i, dc, (int)i * p->cx, 0, p->cx, p->cy, draw_bk, CLR_NONE_, style);
     }
     pSo(dc, old_color);
 
@@ -1644,7 +1744,7 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
 
     bool has_mask = (hdr.flags & ILC_MASK) != 0;
     if (has_mask) {
-        hr = il_read_dib(stm, &mask_dib, &mw, &mh);
+        hr = il_read_dib(stm, &mask_dib, &mw, &mh, true);
         if (hr < 0) { pDo(color_dib); return hr; }
         if (mw < cw || mh < ch) { pDo(mask_dib); pDo(color_dib); return E_FAIL; }
     }
@@ -1653,10 +1753,10 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     bool has_v6_ext = (hdr.version == IL_STREAM_VER_V6);
     if (has_v6_ext) {
         hr = stm_read_all_hr(stm, &ext, sizeof(ext));
-        if (hr < 0) {
+        if (hr < 0 || (ext.flags & 0xFFFFu) != (uint32_t)hdr.flags) {
             if (mask_dib) pDo(mask_dib);
             pDo(color_dib);
-            return hr;
+            return hr < 0 ? hr : E_FAIL;
         }
     }
 
@@ -1672,15 +1772,17 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
     if (hdr.count > 0) {
         int cols = cw / hdr.cx;
         int rows = ch / hdr.cy;
-        uint64_t cap = 0, flat_w64 = 0;
+        uint64_t cap = 0, flat_w64 = 0, flat_px64 = 0, flat_bytes64 = 0;
         if (cols <= 0 || rows <= 0 || !tt::checked_mul((uint64_t)cols, (uint64_t)rows, &cap) || cap < (uint64_t)hdr.count ||
-            !tt::checked_mul((uint64_t)hdr.count, (uint64_t)hdr.cx, &flat_w64) || flat_w64 > 32768ull) {
+            !tt::checked_mul((uint64_t)hdr.count, (uint64_t)hdr.cx, &flat_w64) || flat_w64 > 32768ull ||
+            !tt::checked_mul(flat_w64, (uint64_t)hdr.cy, &flat_px64) ||
+            !tt::checked_mul(flat_px64, 4ull, &flat_bytes64) || flat_bytes64 > 64ull * 1024ull * 1024ull) {
             tt_ImageList_Destroy(h);
             if (mask_dib) pDo(mask_dib);
             pDo(color_dib);
             return E_FAIL;
         }
-        if (rows == 1 && cols == (int)hdr.count) {
+        if (rows == 1 && cols == (int)hdr.count && cw == (int)flat_w64 && ch == (int)hdr.cy) {
             if (tt_ImageList_Add(h, color_dib, mask_dib) < 0) {
                 tt_ImageList_Destroy(h);
                 if (mask_dib) pDo(mask_dib);
@@ -1699,15 +1801,21 @@ HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
             auto pSo = g32<so_t>("SelectObject");
             auto pBb = g32<bb_t>("BitBlt");
             auto pDd = g32<dd_t>("DeleteDC");
-            HDC sdc = pCcdc ? pCcdc(NULL) : NULL;
-            HDC ddc = pCcdc ? pCcdc(NULL) : NULL;
-            HANDLE flat_c = (sdc && ddc && pCb) ? pCb((int)flat_w64, hdr.cy, 1, 32, NULL) : NULL;
+            if (!pCcdc || !pCb || !pSo || !pBb || !pDd) {
+                tt_ImageList_Destroy(h);
+                if (mask_dib) pDo(mask_dib);
+                pDo(color_dib);
+                return E_FAIL;
+            }
+            HDC sdc = pCcdc(NULL);
+            HDC ddc = pCcdc(NULL);
+            HANDLE flat_c = (sdc && ddc) ? pCb((int)flat_w64, hdr.cy, 1, 32, NULL) : NULL;
             HANDLE flat_m = (flat_c && mask_dib) ? pCb((int)flat_w64, hdr.cy, 1, 1, NULL) : NULL;
             if (!flat_c || (mask_dib && !flat_m)) {
                 if (flat_m) pDo(flat_m);
                 if (flat_c) pDo(flat_c);
-                if (sdc && pDd) pDd(sdc);
-                if (ddc && pDd) pDd(ddc);
+                if (sdc) pDd(sdc);
+                if (ddc) pDd(ddc);
                 tt_ImageList_Destroy(h);
                 if (mask_dib) pDo(mask_dib);
                 pDo(color_dib);
@@ -1784,9 +1892,8 @@ static WINAPI HRESULT tt_ImageList_ReadEx(DWORD dwFlags, void *pstm_ptr, const G
     void *h = nullptr;
     HRESULT hr = il_read_stream(dwFlags, pstm_ptr, &h);
     if (hr < 0) return hr;
-    hr = iml_wrap_new(h, true, riid, ppv);
-    if (hr < 0) tt_ImageList_Destroy(h);
-    return hr;
+    *ppv = h;
+    return S_OK;
 }
 
 /* comctl32 v6 DrawShadowText: soft alpha-blended shadow at (ixOffset, iyOffset) + foreground text */
@@ -1956,6 +2063,8 @@ static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *pr
 
                 if (old_font) pSo(memdc, old_font);
                 pSo(memdc, old_bmp);
+                pDo(dib);
+            } else if (dib) {
                 pDo(dib);
             }
             if (memdc) pDd(memdc);
