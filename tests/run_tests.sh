@@ -200,7 +200,7 @@ ci_skip() {
 }
 # TITANIA_TEST_ONLY: picked NAME... is any of the names selected; want TAG: has a block between two "#@ TAG" lines
 # (all of the tag's blocks) a selected run/skip name, as written here: its setup (servers, compositors, fixtures)
-# runs only then
+# runs only then. picked takes the run line's whole name: make check-affected selects by ^whole name$
 picked() { [ -z "$TITANIA_TEST_ONLY" ] || printf '%s\n' "$@" | grep -qE -- "$TITANIA_TEST_ONLY"; }
 want() {
     [ -z "$TITANIA_TEST_ONLY" ] && return 0
@@ -1101,7 +1101,7 @@ wayland_tests() {  # compositor-label
         env D7VK_DEPS="${TITANIA_D7VK_DEPS:-$PWD/deps}" sh ../../tests/d7vk.sh "$PWD/$B" draw
     # DirectDraw's last frame on screen: fullscreen 640x480x8 scaled to the output, top half red, bottom half blue,
     # green squares from a palette change after the flip
-    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "DirectDraw pixels on screen"; then
+    if [ -n "$WL_SHOT" ] && command -v weston-screenshooter >/dev/null && picked "DirectDraw pixels on screen (8-bit flip chain, palette, scaled fullscreen)"; then
         sd=$(mktemp -d)
         (cd $T && TITANIA_STRICT=1 exec ../titania ddraw.exe 3000 popup >"$sd/out" 2>&1) & gp=$!
         i=0; while [ $i -lt 600 ] && kill -0 $gp 2>/dev/null && ! grep -q 'DDRAW SHOWN' "$sd/out"; do sleep 0.1; i=$((i+1)); done
@@ -1389,7 +1389,7 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want clipsea
     CPID=$!   # waits on the socket and on the server's SERVING, not fixed sleeps (load)
     timeout 20 sh -c 'until [ -S "$1" ] || ! kill -0 $2 2>/dev/null; do sleep 0.1; done' - "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/titania-clip-$$" $CPID
     if kill -0 $CPID 2>/dev/null; then
-        if picked "clipboard across processes on a seat"; then
+        if picked "clipboard across processes on a seat (wl_data_device: text, PNG, uri-list, cut, HTML Format, RTF, registered and delayed formats)"; then
             sout=$(mktemp)
             (cd $T && WAYLAND_DISPLAY=titania-clip-$$ exec ../titania clipboard.exe serve 9000 >"$sout" 2>&1) & cp=$!
             timeout 30 sh -c 'until grep -q SERVING "$1" || ! kill -0 $2 2>/dev/null; do sleep 0.1; done' - "$sout" $cp

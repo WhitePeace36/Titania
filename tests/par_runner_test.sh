@@ -102,7 +102,7 @@ ck "Makefile TITANIA_TEST_JOBS=5 in the environment: 5" '[ "$(mj TITANIA_TEST_JO
 
 # 5. tests/affected.py parses both run and run_serial cleanly
 py_chk=$(python3 -I - <<'EOF'
-import sys
+import re, sys
 sys.path.insert(0, 'tests')
 import affected as a
 txt = a.read('tests/run_tests.sh')
@@ -112,6 +112,9 @@ assert any(n.startswith('sync (') for n in names), 'sync (run_serial) missing'
 assert any(n.startswith('kernelext (') for n in names), 'kernelext (run_serial) missing'
 assert any(n.startswith('parallel test runner (') for n in names), 'parallel test runner missing'
 assert any(n.startswith('mfsession resume') for n in names), 'mfsession resume (run_serial) missing'
+# bug: "clipboard across processes on a seat" ran without its server: its setup's picked had only the name's start
+short = [n for n in re.findall(r'picked "([^"$]+)"', txt) if n not in names]
+assert not short, f'picked with a name no run line has: {short}'
 print(f'AFFECTED_OK count={len(ents)}')
 EOF
 )
