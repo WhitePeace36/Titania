@@ -17,7 +17,9 @@ struct ClipEntry {
     bool has_mask = false;
     Mask mask;
     ID2D1Brush *opacity_brush = nullptr;   /* a snapshot, with the device transform PushLayer was called under */
-    Mat brush_xf = IDENTITY;
+    Mat brush_xf = IDENTITY;   /* the context's transform, units and DPI at PushLayer, for it */
+    UINT32 brush_unit = 0;
+    float brush_dpix = 96, brush_dpiy = 96;
     UINT blend = 0;   /* how PopLayer composites it (Device::blend) */
 };
 static tt::IUnknown *dwrite_factory()
@@ -804,7 +806,7 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
         if (FAILED(hr)) { if (lo) { lo->in_use = false; lo->Release(); } set_error(hr); return; }
     }
     dev->record(Device::C_CLEAR, t->rtv);   /* transparent */
-    if (ob) { e.opacity_brush = brush_clone(*ob); e.brush_xf = dev_xf(); }
+    if (ob) { e.opacity_brush = brush_clone(*ob); e.brush_xf = xf; e.brush_unit = unit; e.brush_dpix = dpix; e.brush_dpiy = dpiy; }
     e.tex = t;
     e.saved = target;   /* keeps the reference */
     target = nullptr;
@@ -829,13 +831,10 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
         blend = e.blend;
         bool visible = true;
         if (e.opacity_brush) {
-            Mat saved_xf = xf;
-            UINT32 saved_unit = unit;
-            xf = e.brush_xf;
-            unit = D2D1_UNIT_MODE_PIXELS;   /* brush_xf goes to device pixels already */
+            auto swap = [&] { std::swap(xf, e.brush_xf); std::swap(unit, e.brush_unit); std::swap(dpix, e.brush_dpix); std::swap(dpiy, e.brush_dpiy); };
+            swap();
             visible = setup_opacity(e.opacity_brush, p);
-            xf = saved_xf;
-            unit = saved_unit;
+            swap();
         }
         if (visible && clip_info(ci, false)) {
             void *samp = dev->sampler(false, 0, 0);

@@ -2361,6 +2361,27 @@ static void test_image_brush(void)
     readback(tex);
     ok_px(7, 1, RED, 2); ok_px(8, 1, BLK, 2); ok_px(17, 33, RED, 2);
 
+    /* the same at 192 DPI, whatever the context's units, transform and DPI are at PopLayer */
+    D2D1_MATRIX_3X2_F far_away = { 3, 0, 0, 3, 50, 50 };
+    ID2D1Brush_SetTransform(lb, &identity);
+    for (int i = 0; i < 3; i++) {
+        ID2D1RenderTarget_SetDpi(rt, 192, 192);
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 0, 0, 0, 1);
+        ID2D1RenderTarget_PushLayer(rt, &layer, NULL);
+        ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)red);
+        if (i == 1) ID2D1DeviceContext_SetUnitMode(dc, D2D1_UNIT_MODE_PIXELS);
+        if (i == 2) { ID2D1RenderTarget_SetDpi(rt, 96, 96); ID2D1RenderTarget_SetTransform(rt, &far_away); }
+        ID2D1RenderTarget_PopLayer(rt);
+        ID2D1DeviceContext_SetUnitMode(dc, D2D1_UNIT_MODE_DIPS);
+        ID2D1RenderTarget_SetTransform(rt, &identity);
+        hr = end(rt);
+        ok(hr == S_OK, "a layer's image brush at 192 DPI (%d): %#lx", i, hr);
+        readback(tex);
+        ok_px(1, 1, RED, 2); ok_px(7, 1, RED, 2); ok_px(8, 1, BLK, 2); ok_px(15, 1, BLK, 2); ok_px(16, 33, RED, 2); ok_px(24, 33, BLK, 2);
+    }
+    ID2D1RenderTarget_SetDpi(rt, 96, 96);
+
     /* pixel units of the list at another DPI */
     l = list_begin(dc);
     D2D1_RECT_F p8 = { 8, 8, 16, 16 }, d32 = { 0, 0, 32, 32 };
