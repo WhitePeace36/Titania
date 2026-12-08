@@ -203,7 +203,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   aliased mode samples pixel centres (top-left rule), like the shader's aliased shapes. Dashes are walked in double precision and only
   inside the visible area; past 2^20 dash transitions the stroke is drawn solid (FIXME).
 - **Boolean operations** (`d2d1_clip.cpp`: `CombineWithGeometry`, `Outline`, `CompareWithGeometry`,
-  `Tessellate`): the flattened figures go onto an integer grid (51 bits) with exact orientation tests, edges
+  `Tessellate`, `ComputeArea` of paths and groups): the flattened figures go onto an integer grid (51 bits) with exact orientation tests, edges
   are cut until they only meet in end points, a sweep labels them with both winding numbers, and the edges
   around the result are followed into simple loops (lines only, no Beziers). `Tessellate` cuts the result into
   x-monotone pieces and those into triangles, without new points. Limits: 2^20 edges after cutting (about

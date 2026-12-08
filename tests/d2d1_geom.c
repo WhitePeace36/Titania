@@ -525,6 +525,67 @@ static void test_tessellate(void)
     REL(g);
 }
 
+/* ---- ComputeArea ---- */
+static void area_is(int line, ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf, double want, double tol)
+{
+    FLOAT a = -1;
+    HRESULT hr = ID2D1Geometry_ComputeArea(g, xf, .1f, &a);
+    ok(hr == S_OK && fabs(a - want) <= tol, "line %d: %#lx, area %f instead of %f", line, hr, a, want);
+}
+#define ok_area(g, xf, want, tol) area_is(__LINE__, g, xf, want, tol)
+static void area_fails(int line, ID2D1Geometry *g, HRESULT want)
+{
+    FLOAT a = 123;
+    HRESULT hr = ID2D1Geometry_ComputeArea(g, NULL, .1f, &a);
+    ok(hr == want && a == 123, "line %d: %#lx instead of %#lx, area %f", line, hr, want, a);
+}
+#define ok_area_fails(g, hr) area_fails(__LINE__, g, hr)
+static void test_area(void)
+{
+    static const D2D1_MATRIX_3X2_F mirror = { -2, 0, 0, 3, 5, 5 };
+    /* two figures that overlap, the alternate rule: what Windows gives (Wine's test) */
+    static const P two[9] = { { 0, 0 }, { 100, 0 }, { 100, 100 }, { 0, 100 }, { 50, 50 }, { -100, -100 }, { 60, 40 }, { -100, 100 }, { -50, 0 } };
+    ID2D1Geometry *g = path(D2D1_FILL_MODE_ALTERNATE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, two, (int[]){ 5, 4, 0 });
+    ok_area(g, NULL, 17019.48, .01);
+    ok_area(g, &mirror, 17019.48 * 6, .1);
+    REL(g);
+    /* a square in a square, the same way round and the other way */
+    static const P sq[2][8] = { { { 0, 0 }, { 10, 0 }, { 10, 10 }, { 0, 10 }, { 2, 2 }, { 8, 2 }, { 8, 8 }, { 2, 8 } },
+                                { { 0, 0 }, { 10, 0 }, { 10, 10 }, { 0, 10 }, { 2, 8 }, { 8, 8 }, { 8, 2 }, { 2, 2 } } };
+    for (int i = 0; i < 4; i++) {
+        g = path(i & 1, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, sq[i >> 1], (int[]){ 4, 4, 0 });
+        ok_area(g, NULL, i == 1 ? 100 : 64, .001);
+        REL(g);
+    }
+    /* a group of two overlapping rectangles */
+    ID2D1Geometry *r[2] = { rect(0, 0, 10, 10), rect(5, 5, 15, 15) };
+    for (int mode = 0; mode < 2; mode++) {
+        ID2D1GeometryGroup *gg = NULL;
+        ID2D1Factory_CreateGeometryGroup(factory, mode, r, 2, &gg);
+        ok_area(G(gg), NULL, mode ? 175 : 150, .001);
+        REL(gg);
+    }
+    /* simple shapes, also transformed, inside out and flat */
+    ID2D1TransformedGeometry *t = NULL;
+    ID2D1Factory_CreateTransformedGeometry(factory, r[0], &mirror, &t);
+    ok_area(G(t), NULL, 600, .001);
+    ok_area(r[0], &mirror, 600, .001);
+    REL(t);
+    g = rect(50, 0, 40, 100); ok_area(g, NULL, 1000, .001); REL(g);
+    g = rect(5, 0, 5, 100); ok_area(g, NULL, 0, 0); REL(g);
+    g = ellipse(1, 2, 100, 50); ok_area(g, NULL, M_PI * 5000, 30); REL(g);
+    /* no number to give: an error, the caller's value stays */
+    g = open_path(); ok_area_fails(g, D2DERR_WRONG_STATE); REL(g);
+    g = rect(0, 0, NAN, 1); ok_area_fails(g, D2DERR_BAD_NUMBER); REL(g);
+    static const P nan_[3] = { { 0, 0 }, { NAN, 0 }, { 5, 5 } };
+    g = path(D2D1_FILL_MODE_WINDING, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, nan_, (int[]){ 3, 0 });
+    ok_area_fails(g, D2DERR_BAD_NUMBER);
+    REL(g);
+    g = star(5001, 2500, 100, D2D1_FILL_MODE_WINDING); ok_area_fails(g, E_OUTOFMEMORY); REL(g);
+    ok(ID2D1Geometry_ComputeArea(r[0], NULL, .1f, NULL) == E_INVALIDARG, "no area");
+    REL(r[0]); REL(r[1]);
+}
+
 /* ---- random polygons, the results sampled at points ---- */
 static unsigned seed = 12345;
 static unsigned rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -839,6 +900,7 @@ int main(int argc, char **argv)
     test_compare();
     test_bands();
     test_tessellate();
+    test_area();
     test_random();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
         /* not linked: "nogpu" has to run without a d3d11.dll */

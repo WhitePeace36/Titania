@@ -186,11 +186,11 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
 }
 
 /* ---- polygons ---- */
-static float signed_area(const std::vector<Pt> &p)
+static double signed_area(const std::vector<Pt> &p)
 {
     double a = 0;
     for (size_t i = 0, n = p.size(); i < n; i++) { const Pt &u = p[i], &v = p[(i + 1) % n]; a += (double)u.x * v.y - (double)v.x * u.y; }
-    return (float)(a / 2);
+    return a / 2;
 }
 static void add_poly(std::vector<Poly> &out, std::vector<Pt> &&pts)
 {
@@ -590,6 +590,7 @@ struct GeometryImpl {
     Factory *factory = nullptr;
     Path path;
     bool ready = true;   /* a path geometry: closed without error */
+    bool simple = false; /* one figure that cannot cross itself (rectangle, ellipse, rounded rectangle, also transformed) */
     uint64_t id = 0;     /* never reused: the key of cached coverage masks (the path never changes once ready) */
 };
 static uint64_t next_geometry_id = 1;
@@ -698,12 +699,6 @@ static void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySi
         sink->AddLines((const D2D1_POINT_2F *)p.p.data() + 1, (UINT32)p.p.size() - 1);
         sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     }
-}
-static float area_of(const std::vector<Poly> &polys)
-{
-    float a = 0;
-    for (const Poly &p : polys) a += fabsf(signed_area(p.p));
-    return a;
 }
 
 /* the ID2D1Geometry methods, shared by every geometry class */
@@ -850,9 +845,18 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
     {
         if (!core.ready) return D2DERR_WRONG_STATE;
         if (!area) return E_INVALIDARG;
-        std::vector<Poly> polys;
-        flatten(core.path, xf ? *xf : IDENTITY, tol > 0 ? tol : 0.25f, polys, false);
-        *area = area_of(polys);
+        Filled a;
+        std::vector<Poly> loops;
+        this->area(core, xf, tol, a);
+        /* the fill mode decides what holes and overlaps count; the loops' signed areas add up to the filled area */
+        if (!core.simple) {
+            HRESULT hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
+            if (FAILED(hr)) return hr;   /* D2DERR_BAD_NUMBER, E_OUTOFMEMORY: no number would be right, and *area stays as it is */
+        }
+        double sum = 0;
+        for (const Poly &p : core.simple ? a.polys : loops) sum += signed_area(p.p);
+        if (!isfinite(sum)) return D2DERR_BAD_NUMBER;   /* a simple shape with points that are not (finite floats cannot overflow a double here) */
+        *area = (FLOAT)fabs(sum);
         return S_OK;
     }
     HRESULT WINAPI ComputeLength(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *length) override
@@ -920,19 +924,19 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
 
 struct RectGeometry final : Geom<RectGeometry, ID2D1RectangleGeometry> {
     D2D1_RECT_F r;
-    RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { path_rect(core.path, r); }
+    RectGeometry(Factory *f, const D2D1_RECT_F &r_) : Geom(f), r(r_) { path_rect(core.path, r); core.simple = true; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RectangleGeometry }); }
     void WINAPI GetRect(D2D1_RECT_F *out) override { *out = r; }
 };
 struct RoundedRectGeometry final : Geom<RoundedRectGeometry, ID2D1RoundedRectangleGeometry> {
     D2D1_ROUNDED_RECT r;
-    RoundedRectGeometry(Factory *f, const D2D1_ROUNDED_RECT &r_) : Geom(f), r(r_) { path_rounded_rect(core.path, r); }
+    RoundedRectGeometry(Factory *f, const D2D1_ROUNDED_RECT &r_) : Geom(f), r(r_) { path_rounded_rect(core.path, r); core.simple = true; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1RoundedRectangleGeometry }); }
     void WINAPI GetRoundedRect(D2D1_ROUNDED_RECT *out) override { *out = r; }
 };
 struct EllipseGeometry final : Geom<EllipseGeometry, ID2D1EllipseGeometry> {
     D2D1_ELLIPSE e;
-    EllipseGeometry(Factory *f, const D2D1_ELLIPSE &e_) : Geom(f), e(e_) { path_ellipse(core.path, e); }
+    EllipseGeometry(Factory *f, const D2D1_ELLIPSE &e_) : Geom(f), e(e_) { path_ellipse(core.path, e); core.simple = true; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return geo_qi(iid, out, { &IID_ID2D1EllipseGeometry }); }
     void WINAPI GetEllipse(D2D1_ELLIPSE *out) override { *out = e; }
 };
@@ -1138,6 +1142,7 @@ HRESULT create_transformed_geometry(Factory *f, ID2D1Geometry *src, const D2D1_M
     auto *x = new XformGeometry(f, src, m);
     x->core.path = gi->path;
     x->core.ready = gi->ready;
+    x->core.simple = gi->simple;
     path_transform(x->core.path, m);
     geometry_release(gi);
     *out = x;
