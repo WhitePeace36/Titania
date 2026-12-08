@@ -32,6 +32,9 @@
 #include "tearing-control-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
 #include "kde-output-order-v1-client-protocol.h"   /* optional, KWin only */
+#define namespace layer_namespace
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"   /* optional: KWin, Sway, Hyprland, wlroots */
+#undef namespace
 #include "ext-idle-notify-v1-client-protocol.h"
 #include "presentation-time-client-protocol.h"
 #include "fifo-v1-client-protocol.h"
@@ -149,6 +152,12 @@ struct tt_wl_window {
     struct tt_wl_window *parent;
     bool is_popup, grab, mapped_parent_fallback;
     uint32_t reposition_token, repositioned_token;   /* the last reposition asked for, and the last one the compositor applied */
+    /* zwlr_layer_surface_v1: unowned tray popup menus positioned at screen coordinates */
+    struct zwlr_layer_surface_v1 *layer_surf;
+    bool is_layer;
+    uint8_t surf_role;         /* 0 none, 1 xdg, 2 layer (a wl_surface's role is permanent in Wayland) */
+    int layer_x, layer_y, layer_w, layer_h;
+    int layer_mon;
     struct wp_content_type_v1 *ctype, *vk_ctype;   /* content-type-v1: "game" on toplevel and content subsurface */
     int ctype_value;
     struct zwp_keyboard_shortcuts_inhibitor_v1 *ksi;   /* compositor shortcuts inhibited while fullscreen and focused */
@@ -239,6 +248,7 @@ struct tt_wl_state {
     uint32_t dmabuf_version;                 /* 4: feedback objects instead of modifier events */
     int test_scanout; uint64_t test_scanout_mod;   /* test hook (tt_wl_test_dmabuf_scanout): what counts as scan-out, the list's order */
     struct xdg_activation_v1 *activation;
+    struct zwlr_layer_shell_v1 *layer_shell;
     struct zwp_text_input_manager_v3 *ti_mgr;
     struct zwp_text_input_v3 *text_input;     /* the input method (imm.cpp) */
     struct wl_data_device_manager *data_device_mgr;
@@ -344,8 +354,13 @@ extern bool clip_pending;
 void clip_set_locked(uint32_t serial);
 void clip_set_pending(uint32_t serial);
 bool configure_current(struct tt_wl_window *ww, struct xdg_surface *x);
+void create_bare_surface(struct tt_wl_window *ww, bool with_pace);
 void create_roles(struct tt_wl_window *ww);
 void create_surfaces(struct tt_wl_window *ww);
+bool toplevel_mapped(struct tt_wl_window *p);
+bool startup_activate(struct tt_wl_window *ww);
+bool tray_menu_pending(void);
+void dismiss_layers_locked(std::vector<tt_window *> &out);
 void cursor_scale_changed(void);
 void clear_cursor_cache(void);
 extern const struct wl_data_device_listener data_device_listener;

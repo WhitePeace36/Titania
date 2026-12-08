@@ -235,6 +235,11 @@ bool  tt_cursoricon_pixels(HICON icon, std::vector<uint32_t> &premul, int *w, in
 int   tt_wl_activate(struct tt_wl_window *ww);   /* SetForegroundWindow: 1 asked for (or nothing to ask), 0 another program is in front */
 bool  tt_wl_may_activate(void);                  /* this process may bring its windows to the front (AllowSetForegroundWindow) */
 void  tt_wl_take_startup_token(void);            /* XDG_ACTIVATION_TOKEN out of the host environment (at start, one thread) */
+void  tt_wl_set_activation_token(const char *token);   /* runtime activation token from desktop shell (SNI ProvideXdgActivationToken / notification) */
+bool  tt_wl_has_runtime_token(void);             /* true if an unexpired runtime activation token is currently pending */
+void  tt_wl_note_tray_menu(void);                /* mark a short window during which unowned tray popups may use zwlr_layer_shell_v1 */
+bool  tt_wl_layer_update(struct tt_wl_window *ww);     /* update position/size of an active layer-shell tray popup; false if not a layer surface */
+int   tt_wl_test_layer(struct tt_wl_window *ww, int what);   /* test hook: layer-shell state */
 int   tt_wl_test_activate(struct tt_wl_window *ww, int what);
 void  tt_wl_get_client_size(struct tt_wl_window *ww, int *w, int *h);
 void  tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y);   /* the client area's place in the surface */
@@ -278,6 +283,8 @@ void  tt_wl_popup_update(struct tt_wl_window *ww);   /* the popup window moved o
  * settled: the fullscreen request (tt_wl_set_fullscreen) the compositor had answered when this arrived, 0 none */
 void tt_user_on_configure(tt_window *w, int width, int height, bool fullscreen, bool maximized, bool activated, bool sized, uint32_t settled);
 void tt_user_monitor_size(int mon, int *w, int *h);   /* a monitor's size in the process's pixels (display mode, DPI awareness) */
+RECT tt_user_monitor_rect(int mon);                   /* a monitor's virtual-screen rectangle as GetMonitorInfo reports it */
+void tt_user_set_cursor_pos_hint(int x, int y);       /* update GetCursorPos() from compositor logical desktop coordinates (tray clicks) */
 void tt_user_on_close(tt_window *w);
 void tt_user_on_focus(tt_window *w, bool focused);
 void tt_user_on_key(tt_window *w, uint32_t evdev, bool down, uint32_t keysym_lower, uint32_t utf32, bool repeat);

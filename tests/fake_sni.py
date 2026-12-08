@@ -53,6 +53,26 @@ def on_title(service):
     elif t == "goA":
         it.Activate(5, 6); it.Activate(5, 6)
         out("CLICKED", service)
+    elif t == "tok_empty":
+        it.ProvideXdgActivationToken("")
+        it.SecondaryActivate(0, 0)
+        out("TOK_EMPTY", service)
+    elif t == "tok_ctx":
+        it.ProvideXdgActivationToken("tray-ctx-token-517")
+        it.ContextMenu(800, 600)
+        out("TOK_CTX", service)
+    elif t == "tok_replace":
+        it.ProvideXdgActivationToken("tok-first")
+        it.ProvideXdgActivationToken("tok-second")
+        it.Activate(512, 384)
+        out("TOK_REPLACE", service)
+    elif t == "tok_act":
+        it.ProvideXdgActivationToken("tray-act-token-517")
+        it.Activate(640, 480)
+        out("TOK_ACT", service)
+    elif t == "tok_zero":
+        it.SecondaryActivate(0, 0)
+        out("TOK_ZERO", service)
 
 class Watcher(dbus.service.Object):
     @dbus.service.method("org.kde.StatusNotifierWatcher", in_signature="s", out_signature="", sender_keyword="sender")
@@ -85,6 +105,8 @@ class Notifications(dbus.service.Object):
         out("NOTIFY icon=%s summary=%s body=%s image=%s replaces=%d app=%s" % (icon, summary, body, "%dx%d" % (img[0], img[1]) if img else "none", replaces, app))
         if body == "click":
             GLib.timeout_add(50, lambda: (self.ActionInvoked(dbus.UInt32(nid), "default"), False)[1])
+        elif body == "tok_click":
+            GLib.timeout_add(50, lambda: (self.ActivationToken(dbus.UInt32(nid), "balloon-token-517"), self.ActionInvoked(dbus.UInt32(nid), "default"), False)[2])
         elif body == "timeout":
             GLib.timeout_add(50, lambda: (self.NotificationClosed(dbus.UInt32(nid), dbus.UInt32(1)), False)[1])
         return dbus.UInt32(nid)
@@ -92,6 +114,9 @@ class Notifications(dbus.service.Object):
     def CloseNotification(self, nid):
         out("CLOSE")
         self.NotificationClosed(dbus.UInt32(nid), dbus.UInt32(3))
+    @dbus.service.signal("org.freedesktop.Notifications", signature="us")
+    def ActivationToken(self, nid, token):
+        pass
     @dbus.service.signal("org.freedesktop.Notifications", signature="us")
     def ActionInvoked(self, nid, key):
         pass

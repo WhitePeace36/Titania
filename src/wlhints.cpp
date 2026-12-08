@@ -214,6 +214,9 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
 {
     if (what == 0x20) return hooks_on() ? tt_wl_test_icon(nullptr, 2) : -1;
     if (what >= 0x40 && what <= 0x43) return hooks_on() ? tt_wl_test_activate(nullptr, what == 0x43 ? 6 : what - 0x40 + 2) : -1;
+    if (what == 0x45) return hooks_on() ? tt_wl_test_layer(nullptr, 1) : -1;
+    if (what == 0x48) return hooks_on() ? tt_wl_test_activate(nullptr, 7) : -1;
+    if (what == 0x49) return hooks_on() ? tt_wl_test_activate(nullptr, 8) : -1;
     tt_window *w = hooks_on() ? tt_window_get(h) : nullptr;
     if (what == 0x30 && w) { tt_user_on_pointer_enter(w, true); return 0; }   /* as the backend's wl_pointer.enter on h */
     if (!w || !w->wl) return -1;
@@ -233,6 +236,9 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     case 10: return tt_wl_test_activate(w->wl, 5);
     case 11: return tt_wl_test_keyboard(w->wl, false);
     case 12: return tt_wl_test_keyboard(w->wl, true);
+    case 0x44: return tt_wl_test_layer(w->wl, 0);
+    case 0x46: return tt_wl_test_layer(w->wl, 2);
+    case 0x47: return tt_wl_test_layer(w->wl, 3);
     }
     if (what >= 0x100) return tt_wl_test_icon(w->wl, what);
     return -1;

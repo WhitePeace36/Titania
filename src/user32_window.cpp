@@ -691,8 +691,12 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (w->maximized && !w->minimized) w->style |= WS_MAXIMIZE; else w->style &= ~WS_MAXIMIZE;
     }
     /* the app brings a minimized window back: the compositor still has it minimized (no unset_minimized in
-     * xdg-shell), so ask for activation as Windows activates it (a no-op when it has the focus already) */
-    if (was_min && !w->minimized && cmd != 4 && w->wl) tt_wl_activate(w->wl);
+     * xdg-shell), so ask for activation as Windows activates it (a no-op when it has the focus already).
+     * Likewise, if a tray/notification ProvideXdgActivationToken just arrived and the app activates an
+     * already-visible background window via ShowWindow(SW_SHOW/SW_SHOWNORMAL/SW_RESTORE/SW_SHOWMAXIMIZED),
+     * consume the token to raise and focus it. */
+    if (w->wl && !w->minimized && cmd != 4 && cmd != 8 && (was_min || (was && show && tt_wl_has_runtime_token())))
+        tt_wl_activate(w->wl);
     if (show != was) window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
     /* not a window created or shown minimized: a compositor may focus that one as it maps it */
     w->restore_on_focus = w->minimized && (was_min ? w->restore_on_focus : was);

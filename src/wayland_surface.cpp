@@ -1122,7 +1122,7 @@ int tt_wl_test_icon(struct tt_wl_window *ww, int what)
  * dialog. Without xdg_wm_dialog_v1 only the parent is set. */
 struct tt_wl_dlg_t tt_wl::dlg;
 /* a toplevel that can be a parent: xdg-shell takes a parent that is not mapped for none */
-static bool toplevel_mapped(struct tt_wl_window *p) { return p && p->top && !p->is_popup && p->shown && p->configured; }
+bool tt_wl::toplevel_mapped(struct tt_wl_window *p) { return p && p->top && !p->is_popup && p->shown && p->configured; }
 static void apply_left_out(void);
 /* under the lock: the parent and dialog state on ww's current toplevel */
 static void apply_dialog(struct tt_wl_window *ww)
@@ -1278,18 +1278,62 @@ void tt_wl_demand_attention(struct tt_wl_window *ww)
  * window take the focus as it maps. The variable is taken out of the host environment at start, so it is used once and
  * never inherited stale. */
 static pthread_mutex_t startup_lock = PTHREAD_MUTEX_INITIALIZER;
-static char *startup_token;   /* until used; under startup_lock */
-static int startup_used;      /* test hook: activate requests made with it */
+static char *startup_token;         /* until used; under startup_lock */
+static int64_t startup_expire_ns;   /* 0: env XDG_ACTIVATION_TOKEN (no expiry); >0: CLOCK_MONOTONIC deadline for runtime token */
+static int startup_used;            /* test hook: activate requests made with it */
+static constexpr int64_t TRAY_TOKEN_TTL_NS = 5000000000LL;   /* 5 seconds */
+static int64_t tray_menu_until_ns;  /* atomic CLOCK_MONOTONIC deadline (2s after SNI ContextMenu) */
+static constexpr int64_t TRAY_MENU_TTL_NS = 2000000000LL;    /* 2 seconds */
+
+static void prune_startup_token_locked(void)
+{
+    if (startup_token && startup_expire_ns > 0 && mono_ns() > startup_expire_ns) {
+        free(startup_token);
+        startup_token = NULL;
+        startup_expire_ns = 0;
+    }
+}
 void tt_wl_take_startup_token(void)
 {
     const char *t = getenv("XDG_ACTIVATION_TOKEN");
     size_t n = t ? strlen(t) : 0;
-    if (n && n < TT_WL_TOKEN_MAX) startup_token = strdup(t);   /* (before any other thread) */
+    if (n && n < TT_WL_TOKEN_MAX) { startup_token = strdup(t); startup_expire_ns = 0; }   /* (before any other thread) */
     unsetenv("XDG_ACTIVATION_TOKEN");
+}
+void tt_wl_set_activation_token(const char *token)
+{
+    if (!token || !*token) return;
+    size_t n = strlen(token);
+    if (n >= TT_WL_TOKEN_MAX) return;
+    char *copy = strdup(token);
+    if (!copy) return;
+    pthread_mutex_lock(&startup_lock);
+    free(startup_token);
+    startup_token = copy;
+    startup_expire_ns = mono_ns() + TRAY_TOKEN_TTL_NS;
+    pthread_mutex_unlock(&startup_lock);
+}
+bool tt_wl_has_runtime_token(void)
+{
+    pthread_mutex_lock(&startup_lock);
+    prune_startup_token_locked();
+    bool r = startup_token != NULL && startup_expire_ns > 0;
+    pthread_mutex_unlock(&startup_lock);
+    return r;
+}
+void tt_wl_note_tray_menu(void)
+{
+    __atomic_store_n(&tray_menu_until_ns, mono_ns() + TRAY_MENU_TTL_NS, __ATOMIC_RELEASE);
+}
+bool tt_wl::tray_menu_pending(void)
+{
+    int64_t until = __atomic_load_n(&tray_menu_until_ns, __ATOMIC_ACQUIRE);
+    return until > 0 && mono_ns() <= until;
 }
 static bool have_startup_token(void)
 {
     pthread_mutex_lock(&startup_lock);
+    prune_startup_token_locked();
     bool r = startup_token != NULL;
     pthread_mutex_unlock(&startup_lock);
     return r;
@@ -1297,13 +1341,15 @@ static bool have_startup_token(void)
 static char *take_startup_token(void)
 {
     pthread_mutex_lock(&startup_lock);
+    prune_startup_token_locked();
     char *t = startup_token;
     startup_token = NULL;
+    startup_expire_ns = 0;
     pthread_mutex_unlock(&startup_lock);
     return t;
 }
-/* under the lock: activate ww with the launcher's token; false: there is none (left) */
-static bool startup_activate(struct tt_wl_window *ww)
+/* under the lock: activate ww with the launcher's or desktop shell's token; false: there is none (left) */
+bool tt_wl::startup_activate(struct tt_wl_window *ww)
 {
     if (!wl.activation || !ww->surface) return false;
     char *t = take_startup_token();
@@ -1337,22 +1383,24 @@ static bool focus_request(struct tt_wl_window *ww)
  * process's (until input elsewhere), not one window's, and the splash's focus makes the input-serial tokens for the
  * windows after it. Do not make it per window. A SetForegroundWindow made before the map asks for the focus now, or
  * flashes when it was denied (another program in front). */
-static void activate_mapped(struct tt_wl_window *ww)
+static bool activate_mapped(struct tt_wl_window *ww)
 {
-    if (!ww->top || ww->is_popup) return;
+    if (!ww->top || ww->is_popup) return false;
     bool want = ww->want_focus, flash = ww->want_attention;
     ww->want_focus = ww->want_attention = false;
     /* shown minimized (SW_SHOWMINIMIZED, WS_MINIMIZE): a compositor ignores set_minimized before the map (KWin
      * focused the window instead, and the focus restored it) */
-    if (ww->win && ww->win->minimized) { xdg_toplevel_set_minimized(ww->top); return; }
-    if (ww->win && (ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) && !want) return;
-    if (wl.keyboard_focus == ww) return;
+    if (ww->win && ww->win->minimized) { xdg_toplevel_set_minimized(ww->top); return false; }
+    bool rt_tok = tt_wl_has_runtime_token();
+    if (ww->win && (ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) && !want && !rt_tok) return false;
+    if (wl.keyboard_focus == ww) return false;
     /* (a WS_EX_NOACTIVATE window the compositor focused anyway is not one: on Windows it never has the focus) */
     struct tt_wl_window *f = wl.keyboard_focus;
-    if (f && !(f->win && (f->win->exstyle & 0x08000000))) { if (want) focus_request(ww); return; }
-    if (startup_activate(ww)) return;
-    if (want && focus_request(ww)) return;
+    if (f && !(f->win && (f->win->exstyle & 0x08000000)) && !rt_tok) { if (want) focus_request(ww); return false; }
+    if (startup_activate(ww)) return true;
+    if (want && focus_request(ww)) return false;
     if (flash && wl.focus_away) demand_attention_locked(ww);
+    return false;
 }
 int tt_wl_activate(struct tt_wl_window *ww)
 {
@@ -1364,7 +1412,8 @@ int tt_wl_activate(struct tt_wl_window *ww)
         ww->want_focus = true;
         if (wl.focus_away && !have_startup_token()) r = 0;        /* nothing will be able to ask (review 241 L3) */
     }
-    else if (wl.keyboard_focus ? focus_request(ww) || startup_activate(ww) : startup_activate(ww) || focus_request(ww)) {}   /* (ours: the launcher's token stays for a child) */
+    else if ((wl.keyboard_focus && !tt_wl_has_runtime_token()) ? (focus_request(ww) || startup_activate(ww))
+                                                               : (startup_activate(ww) || focus_request(ww))) {}   /* (ours: the launcher's token stays for a child) */
     else if (wl.keyboard_focus) {}                                /* ours, but the compositor has no xdg_activation_v1 */
     else if (wl.focus_away) r = 0;                                /* another program is in front: not ours to take */
     tt_wl_unlock();
@@ -1376,6 +1425,7 @@ bool tt_wl_may_activate(void)
     if (!wl.ok) return true;
     tt_wl_lock();
     pthread_mutex_lock(&startup_lock);
+    prune_startup_token_locked();
     bool r = wl.keyboard_focus || !wl.focus_away || startup_token;
     pthread_mutex_unlock(&startup_lock);
     tt_wl_unlock();
@@ -1441,20 +1491,28 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap)
     }
     if (ok || !buf || cap < 2) return ok;
     pthread_mutex_lock(&startup_lock);
-    ok = startup_token && strlen(startup_token) < cap;
+    prune_startup_token_locked();
+    ok = startup_token && startup_expire_ns == 0 && strlen(startup_token) < cap;
     if (ok) strcpy(buf, startup_token);
     pthread_mutex_unlock(&startup_lock);
     return ok;
 }
 /* test hooks: [0] focus tokens asked for ww, [1] activate requests made with them, [2] activate requests made with the
- * launcher's token (any ww), [3] the launcher's token is still unused, [4] tokens made for children, [5] ww has the keyboard
- * focus, [6] tokens asked for children (any ww) */
+ * launcher's/runtime token (any ww), [3] an activation token is still unused, [4] tokens made for children, [5] ww has
+ * the keyboard focus, [6] tokens asked for children (any ww), [7] an unexpired runtime token is pending, [8] force-expire
+ * any pending runtime token (for TTL testing) */
 int tt_wl_test_activate(struct tt_wl_window *ww, int what)
 {
-    if ((what >= 2 && what <= 4) || what == 6) {
+    if ((what >= 2 && what <= 4) || what == 6 || what == 7 || what == 8) {
         pthread_mutex_lock(&startup_lock);
-        int r = what == 2 ? __atomic_load_n(&startup_used, __ATOMIC_RELAXED) : what == 3 ? startup_token != NULL
-              : what == 4 ? __atomic_load_n(&child_tokens, __ATOMIC_RELAXED) : __atomic_load_n(&child_requests, __ATOMIC_RELAXED);
+        if (what == 8 && startup_token && startup_expire_ns > 0) startup_expire_ns = 1;
+        prune_startup_token_locked();
+        int r = what == 2 ? __atomic_load_n(&startup_used, __ATOMIC_RELAXED)
+              : what == 3 ? (startup_token != NULL)
+              : what == 4 ? __atomic_load_n(&child_tokens, __ATOMIC_RELAXED)
+              : what == 6 ? __atomic_load_n(&child_requests, __ATOMIC_RELAXED)
+              : what == 7 ? (startup_token != NULL && startup_expire_ns > 0)
+              : 0;
         pthread_mutex_unlock(&startup_lock);
         return r;
     }
@@ -1581,7 +1639,8 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;
     ww->configured = true;
-    if (mapped_now) { owner_mapped(ww); activate_mapped(ww); }
+    bool activated_now = false;
+    if (mapped_now) { owner_mapped(ww); activated_now = activate_mapped(ww); }
     tt_window *w = ww->win;
     bool fs = ww->cfg_fullscreen, mx = ww->cfg_maximized, act = ww->activated;
     if (__builtin_expect(tt_debug, 0)) {
@@ -1594,7 +1653,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     bool inhibit_changed = update_inhibit_locked(ww);
     tt_wl_unlock();
     wl_mark_flush();
-    if (inhibit_changed) flush();
+    if (inhibit_changed || activated_now) flush();
     if (w) tt_user_on_configure(w, report_w, report_h, fs, mx, act, sized, settled);
 }
 const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure };
@@ -1618,19 +1677,25 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
 }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 
-void tt_wl::create_surfaces(struct tt_wl_window *ww)
+void tt_wl::create_bare_surface(struct tt_wl_window *ww, bool with_pace)
 {
     if (ww->surface || !wl.ok) return;
     ww->surface = wl_compositor_create_surface(wl.compositor);
     static uint64_t serials;   /* under tt_wl_lock */
     ww->surf_serial = ++serials;
+    ww->surf_role = 0;
     wl_surface_add_listener(ww->surface, &surface_listener, ww);
     if (wl.viewporter) ww->viewport = wp_viewporter_get_viewport(wl.viewporter, ww->surface);
     if (wl.fscale_mgr) { ww->fscale = wp_fractional_scale_manager_v1_get_fractional_scale(wl.fscale_mgr, ww->surface); wp_fractional_scale_v1_add_listener(ww->fscale, &fscale_listener, ww); }
     if (ww->in_on) send_input_region(ww);   /* SetWindowRgn before the first show */
-    pace_attach(ww);
-    create_roles(ww);
+    if (with_pace) pace_attach(ww);
     tt_milestone(TT_MS_WINDOW, "window");
+}
+void tt_wl::create_surfaces(struct tt_wl_window *ww)
+{
+    if (ww->surface || !wl.ok) return;
+    create_bare_surface(ww, true);
+    create_roles(ww);
 }
 /* The role objects of a toplevel surface, with everything they carry: app_id, title, the
  * decoration mode, fixed size limits, fullscreen, maximized. At the first show and again after each hide
@@ -1638,6 +1703,7 @@ void tt_wl::create_surfaces(struct tt_wl_window *ww)
  * same surface), so a window shown again looks as before. Under the lock. */
 void tt_wl::create_roles(struct tt_wl_window *ww)
 {
+    ww->surf_role = 1;
     ww->xdg = xdg_wm_base_get_xdg_surface(wl.wm_base, ww->surface);
     xdg_surface_add_listener(ww->xdg, &xdg_surface_listener, ww);
     ww->top = xdg_surface_get_toplevel(ww->xdg);

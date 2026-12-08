@@ -214,6 +214,7 @@ const char *const INTROSPECT =
     "<method name=\"Activate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>"
     "<method name=\"SecondaryActivate\"><arg name=\"x\" type=\"i\" direction=\"in\"/><arg name=\"y\" type=\"i\" direction=\"in\"/></method>"
     "<method name=\"Scroll\"><arg name=\"delta\" type=\"i\" direction=\"in\"/><arg name=\"orientation\" type=\"s\" direction=\"in\"/></method>"
+    "<method name=\"ProvideXdgActivationToken\"><arg name=\"token\" type=\"s\" direction=\"in\"/></method>"
     "<signal name=\"NewTitle\"/><signal name=\"NewIcon\"/><signal name=\"NewToolTip\"/><signal name=\"NewStatus\"><arg name=\"status\" type=\"s\"/></signal>"
     "</interface><interface name=\"org.freedesktop.DBus.Properties\"/><interface name=\"org.freedesktop.DBus.Introspectable\"/></node>\n";
 bool sni_iface(const char *i) { return !i || !strcmp(i, "org.kde.StatusNotifierItem") || !strcmp(i, "org.freedesktop.StatusNotifierItem"); }
@@ -250,6 +251,7 @@ void handle_call(Icon *ic, DBusMessage *m)
     } else if (iface && !strcmp(iface, "org.freedesktop.DBus.Peer") && !strcmp(member, "Ping")) {
         r = dbus.new_method_return(m);
     } else if (sni_iface(iface) && !strcmp(member, "Activate") && get_ii(m, &x, &y)) {
+        if (x || y) tt_user_set_cursor_pos_hint(x, y);
         uint64_t t = now_ms();
         bool dbl = ic->last_click && t - ic->last_click < 500;   /* GetDoubleClickTime's default */
         ic->last_click = dbl ? 0 : t;
@@ -258,15 +260,22 @@ void handle_call(Icon *ic, DBusMessage *m)
         if (ic->version >= 3) post(ic, NIN_SELECT_, x, y);
         r = dbus.new_method_return(m);
     } else if (sni_iface(iface) && !strcmp(member, "ContextMenu") && get_ii(m, &x, &y)) {
+        if (x || y) tt_user_set_cursor_pos_hint(x, y);
+        tt_wl_note_tray_menu();
         post(ic, 0x0204 /* WM_RBUTTONDOWN */, x, y);
         post(ic, 0x0205 /* WM_RBUTTONUP */, x, y);
         if (ic->version >= 3) post(ic, 0x007B /* WM_CONTEXTMENU */, x, y);
         r = dbus.new_method_return(m);
     } else if (sni_iface(iface) && !strcmp(member, "SecondaryActivate") && get_ii(m, &x, &y)) {
+        if (x || y) tt_user_set_cursor_pos_hint(x, y);
         post(ic, 0x0207 /* WM_MBUTTONDOWN */, x, y);
         post(ic, 0x0208 /* WM_MBUTTONUP */, x, y);
         r = dbus.new_method_return(m);
-    } else if (sni_iface(iface) && (!strcmp(member, "Scroll") || !strcmp(member, "ProvideXdgActivationToken"))) {
+    } else if (sni_iface(iface) && !strcmp(member, "ProvideXdgActivationToken")) {
+        const char *tok = get_s(m, 0);
+        if (tok && *tok) tt_wl_set_activation_token(tok);
+        r = dbus.new_method_return(m);
+    } else if (sni_iface(iface) && !strcmp(member, "Scroll")) {
         r = dbus.new_method_return(m);   /* the notification area has no wheel messages */
     } else r = dbus.new_error(m, "org.freedesktop.DBus.Error.UnknownMethod", "no such method");
     send_and_unref(ic->c, r);
@@ -442,7 +451,10 @@ void handle_mon_signal(DBusMessage *m)
     dbus.iter_get_basic(&it, &id);
     Icon *ic = icon_of_balloon(id);
     if (!ic) return;
-    if (dbus.is_signal(m, "org.freedesktop.Notifications", "ActionInvoked")) {
+    if (dbus.is_signal(m, "org.freedesktop.Notifications", "ActivationToken")) {
+        const char *tok = get_s(m, 1);
+        if (tok && *tok) tt_wl_set_activation_token(tok);
+    } else if (dbus.is_signal(m, "org.freedesktop.Notifications", "ActionInvoked")) {
         ic->balloon_clicked = true;
         post(ic, NIN_BALLOONUSERCLICK_);
     } else if (dbus.is_signal(m, "org.freedesktop.Notifications", "NotificationClosed")) {

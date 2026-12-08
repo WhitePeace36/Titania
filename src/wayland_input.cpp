@@ -812,8 +812,11 @@ void tt_wl::ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t 
     bool end_grab = wl.grab_ww != NULL;
     struct tt_wl_window *ww = wl.pointer_focus;
     tt_window *win = ww ? ww->win : NULL;
+    std::vector<tt_window *> dismiss_layers;
+    if (pressed && ww && !ww->is_layer && !ww->is_popup) dismiss_layers_locked(dismiss_layers);
     tt_wl_unlock();
     if (end_grab) grab_end();   /* the compositor did not take the drag (or gave it back) */
+    for (tt_window *lw : dismiss_layers) tt_user_on_popup_done(lw);
     if (win) tt_user_on_pointer_button(win, button, pressed);
 }
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t value)
@@ -921,6 +924,7 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (ww && ww->is_popup) { tt_wl_unlock(); return; }
     if (ngrab) { keyboard_grabbed_away = true; tt_wl_unlock(); return; }   /* to our own menu: the window stays active */
     tt_window *win = ww ? ww->win : NULL;
+    bool dismiss_layer = ww && ww->is_layer && ww->shown && win;
     if (wl.keyboard_focus == ww) wl.keyboard_focus = NULL;
     /* not for a surface we destroyed or hid (ShowWindow(SW_HIDE) unmaps it, shown is cleared first): the compositor moving
      * the focus away from it is no other program's doing; the process stays the foreground one, as on Windows (a splash
@@ -929,6 +933,7 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     ksi_focus_lost(ww);
     tt_wl_unlock();
     if (win) tt_user_on_focus(win, false);
+    if (dismiss_layer) tt_user_on_popup_done(win);
     update_inhibit(ww);
     update_constraint();
 }

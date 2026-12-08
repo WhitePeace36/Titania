@@ -670,6 +670,10 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     }
     else if (!strcmp(iface, wp_linux_drm_syncobj_manager_v1_interface.name)) wl.syncobj_mgr = BIND(wp_linux_drm_syncobj_manager_v1_interface, 1);
     else if (!strcmp(iface, xdg_activation_v1_interface.name)) wl.activation = BIND(xdg_activation_v1_interface, 1);
+    else if (!strcmp(iface, zwlr_layer_shell_v1_interface.name)) {
+        const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_LAYER_SHELL");   /* tests: a compositor without it */
+        if (!(h && h[0] == '1' && n && n[0] == '1')) wl.layer_shell = BIND(zwlr_layer_shell_v1_interface, 4);
+    }
     else if (!strcmp(iface, wl_output_interface.name)) add_output(BIND(wl_output_interface, 4), name);
     else if (!strcmp(iface, wp_presentation_interface.name)) { wl.presentation = BIND(wp_presentation_interface, 1); wp_presentation_add_listener(wl.presentation, &pres_listener, NULL); }
     /* the pacing managers only when TITANIA_COMMIT_PACING asks for them (read before the registry) */
@@ -870,9 +874,9 @@ static void wl_init(void)
         std::swap(wl.output_names[0], wl.output_names[i]);
         break;
     }
-    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu) dialog=%d\n",
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu) dialog=%d layer-shell=%d\n",
              wl.nmonitors, wl.nmonitors ? wl.monitors[0]->name : "(none)", wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
-             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size(), !!dlg.mgr);
+             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size(), !!dlg.mgr, !!wl.layer_shell);
     pthread_create(&wl.thread, NULL, event_thread, NULL);
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }

@@ -417,6 +417,50 @@ static WINAPI TT_NOSP BOOL tt_GetCursorPos(POINT *p)
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_GetPhysicalCursorPos(POINT *p) { return tt_GetCursorPos(p); }
+/* Update GetCursorPos() from compositor logical desktop coordinates (e.g. StatusNotifierItem tray clicks)
+ * without warping the Wayland pointer or posting synthetic WM_MOUSEMOVE. Safe from native threads (no TEB). */
+void tt_user_set_cursor_pos_hint(int x, int y)
+{
+    int nmon = tt_wl_monitor_count();
+    RECT v = monitor_rect(0);
+    int wx = x, wy = y;
+    bool mapped = false;
+    for (int i = 0; i < nmon; i++) {
+        tt_monitor *m = tt_wl_monitor(i);
+        RECT mr = monitor_rect(i);
+        if (i > 0) {
+            v.left = std::min(v.left, mr.left);
+            v.top = std::min(v.top, mr.top);
+            v.right = std::max(v.right, mr.right);
+            v.bottom = std::max(v.bottom, mr.bottom);
+        }
+        if (!mapped && m && m->logical_w > 0 && m->logical_h > 0 &&
+            x >= m->x && x < m->x + m->logical_w && y >= m->y && y < m->y + m->logical_h) {
+            double s = proc_dpi_aware() ? m->scale : 1.0;
+            wx = mr.left + (int)lround((x - m->x) * s);
+            wy = mr.top + (int)lround((y - m->y) * s);
+            mapped = true;
+        }
+    }
+    if (!mapped && nmon > 0) {
+        tt_monitor *p = tt_wl_monitor(0);
+        if (p) {
+            double s = proc_dpi_aware() ? p->scale : 1.0;
+            wx = (int)lround((x - p->x) * s);
+            wy = (int)lround((y - p->y) * s);
+        }
+    }
+    if (v.right > v.left && v.bottom > v.top) {
+        wx = (int)std::clamp<LONG>((LONG)wx, v.left, v.right - 1);
+        wy = (int)std::clamp<LONG>((LONG)wy, v.top, v.bottom - 1);
+    }
+    pthread_mutex_lock(&input_state_lock);
+    vcur_x = wx;
+    vcur_y = wy;
+    clamp_clip();
+    cursor_pos_store((LONG)vcur_x, (LONG)vcur_y);
+    pthread_mutex_unlock(&input_state_lock);
+}
 /* the top-level window under the cursor, cheaply: the locked pointer's window, the one the pointer is
  * on, the capture's, when the cursor is inside it; only else the full lookup (window_from_point
  * scans and sorts the window table twice: ~20 us, SetCursorPos runs per mouse report in mouse-look) */

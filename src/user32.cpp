@@ -752,6 +752,7 @@ bool tt_user32::sync_backend(tt_window *w)
 {
     if (!w->wl) return false;
     if (w->wl_popup) { tt_wl_popup_update(w->wl); return false; }   /* placed relative to its parent surface */
+    if (tt_wl_layer_update(w->wl)) return false;                   /* positioned tray layer surface */
     int mon = 0;
     bool fs = covers_monitor(w, &mon);
     bool client_changed = false;
