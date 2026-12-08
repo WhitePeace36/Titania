@@ -792,7 +792,9 @@ int main(int argc, char **argv)
     test_tessellate();
     test_random();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
-        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx);
+        /* not linked: "nogpu" has to run without a d3d11.dll */
+        PFN_D3D11_CREATE_DEVICE create = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(LoadLibraryA("d3d11.dll"), "D3D11CreateDevice");
+        hr = create ? create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx) : E_FAIL;
         ok(hr == S_OK, "D3D11CreateDevice: %#lx", hr);
         if (SUCCEEDED(hr)) {
             test_mesh();
