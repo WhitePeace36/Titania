@@ -1371,7 +1371,7 @@ static const struct stub_args stub_args_byname[] = {
     { "I_BrowserSetNetlogonState", 16 },
     { "I_CertUpdateStore", 16 },
     { "I_CryptCreateLruCache", 8 },
-    { "I_CryptCreateLruEntry", 12 },
+    { "I_CryptCreateLruEntry", 16 },
     { "I_CryptDetachTls", 4 },
     { "I_CryptFindLruEntry", 8 },
     { "I_CryptFindLruEntryData", 12 },

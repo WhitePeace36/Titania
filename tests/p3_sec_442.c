@@ -774,28 +774,36 @@ static void test_crypt32(void)
     }
 
     typedef BOOL (WINAPI *pCreateLru)(void *, void **);
-    typedef BOOL (WINAPI *pCreateEntry)(void *, ULONG_PTR, ULONG_PTR);
-    typedef void *(WINAPI *pFindData)(ULONG_PTR, ULONG_PTR, ULONG_PTR);
-    typedef DWORD (WINAPI *pFlushLru)(void *, ULONG_PTR, ULONG_PTR);
-    typedef void *(WINAPI *pFreeLru)(void *, ULONG_PTR, ULONG_PTR);
+    typedef BOOL (WINAPI *pCreateEntry)(void *, const CRYPT_DATA_BLOB *, void *, void **);
+    typedef BOOL (WINAPI *pInsertEntry)(void *, void *);
+    typedef void (WINAPI *pReleaseEntry)(void *);
+    typedef void *(WINAPI *pFindData)(void *, const CRYPT_DATA_BLOB *, void **);
+    typedef DWORD (WINAPI *pFlushLru)(void *, DWORD, void *);
+    typedef void *(WINAPI *pFreeLru)(void *, DWORD, void *);
     pCreateLru clru = (pCreateLru)GetProcAddress(c32, "I_CryptCreateLruCache");
     pCreateEntry cent = (pCreateEntry)GetProcAddress(c32, "I_CryptCreateLruEntry");
+    pInsertEntry ient = (pInsertEntry)GetProcAddress(c32, "I_CryptInsertLruEntry");
+    pReleaseEntry rent = (pReleaseEntry)GetProcAddress(c32, "I_CryptReleaseLruEntry");
     pFindData fdat = (pFindData)GetProcAddress(c32, "I_CryptFindLruEntryData");
     pFlushLru flru = (pFlushLru)GetProcAddress(c32, "I_CryptFlushLruCache");
     pFreeLru frlru = (pFreeLru)GetProcAddress(c32, "I_CryptFreeLruCache");
-    CHECK(clru && cent && fdat && flru && frlru, "I_Crypt*Lru resolved");
-    if (clru && cent && fdat && flru && frlru) {
+    CHECK(clru && cent && ient && rent && fdat && flru && frlru, "I_Crypt*Lru resolved");
+    if (clru && cent && ient && rent && fdat && flru && frlru) {
         DWORD cfg[8] = {0};
         void *cache = NULL;
         CHECK(clru(cfg, &cache) && cache != NULL, "I_CryptCreateLruCache");
         CRYPT_DATA_BLOB k = { 4, (BYTE *)"k442" };
-        CHECK(cent(cache, (ULONG_PTR)&k, (ULONG_PTR)0x4420), "I_CryptCreateLruEntry");
+        void *created_ent = NULL;
+        CHECK(cent(cache, &k, (void *)(ULONG_PTR)0x4420, &created_ent) && created_ent != NULL, "I_CryptCreateLruEntry");
+        CHECK(ient(created_ent, NULL), "I_CryptInsertLruEntry");
+        rent(created_ent);
         void *ent_ptr = NULL;
-        CHECK(fdat((ULONG_PTR)cache, (ULONG_PTR)&k, (ULONG_PTR)&ent_ptr) == (void *)(ULONG_PTR)0x4420 && ent_ptr != NULL,
+        CHECK(fdat(cache, &k, &ent_ptr) == (void *)(ULONG_PTR)0x4420 && ent_ptr != NULL,
               "I_CryptFindLruEntryData");
-        flru(cache, 0, 0);
-        CHECK(fdat((ULONG_PTR)cache, (ULONG_PTR)&k, 0) == NULL, "I_CryptFlushLruCache cleared");
-        frlru(cache, 0, 0);
+        rent(ent_ptr);
+        flru(cache, 0, NULL);
+        CHECK(fdat(cache, &k, NULL) == NULL, "I_CryptFlushLruCache cleared");
+        frlru(cache, 0, NULL);
     }
 
     typedef HCRYPTPROV (WINAPI *pGetDefProv)(ALG_ID);

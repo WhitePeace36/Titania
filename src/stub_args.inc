@@ -500,7 +500,7 @@ static const struct stub_args { const char *name; unsigned short bytes; } stub_a
     { "crypt32!CryptUnregisterOIDInfo", 4 },
     { "crypt32!I_CertUpdateStore", 16 },
     { "crypt32!I_CryptCreateLruCache", 8 },
-    { "crypt32!I_CryptCreateLruEntry", 12 },
+    { "crypt32!I_CryptCreateLruEntry", 16 },
     { "crypt32!I_CryptDetachTls", 4 },
     { "crypt32!I_CryptFindLruEntry", 8 },
     { "crypt32!I_CryptFindLruEntryData", 12 },

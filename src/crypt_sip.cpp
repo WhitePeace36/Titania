@@ -21,6 +21,7 @@ using namespace cr;
 namespace {
 
 constexpr DWORD MAX_PATH_ = 260;
+constexpr DWORD MAX_SIP_BLOB_BYTES = 256u * 1024u * 1024u;
 constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
 constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2;
 constexpr DWORD TRUST_E_SUBJECT_FORM_UNKNOWN_ = 0x800B0003;
@@ -198,7 +199,9 @@ bool read_subject_bytes(const SIP_SUBJECTINFO_ *si, std::vector<unsigned char> &
 {
     if (!si) return false;
     if (si->dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ && si->psBlob && tt_mem_readable(si->psBlob, sizeof *si->psBlob)) {
-        if (!si->psBlob->pbMemObject || !si->psBlob->cbMemObject ||
+        if (si->psBlob->cbStruct < sizeof *si->psBlob ||
+            !si->psBlob->pbMemObject || !si->psBlob->cbMemObject ||
+            si->psBlob->cbMemObject > MAX_SIP_BLOB_BYTES ||
             !tt_mem_readable(si->psBlob->pbMemObject, si->psBlob->cbMemObject)) return false;
         out.assign(si->psBlob->pbMemObject, si->psBlob->pbMemObject + si->psBlob->cbMemObject);
         return true;
@@ -453,7 +456,7 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
     /* Custom SIP providers */
     HANDLE open_h = hFileIn;
     bool opened = false;
-    if (!have_handle && fileName) {
+    if (!have_handle && have_name) {
         typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         open_h = ((cf_t)tt_builtin_lookup("kernel32", "CreateFileW"))(fileName, 0x80000000 /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
         opened = (open_h != (HANDLE)(intptr_t)-1);
@@ -461,7 +464,7 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
     bool custom = false;
     if (open_h && open_h != (HANDLE)(intptr_t)-1)
         custom = try_custom_is_my_file_type("IsMyFileType", false, open_h, fileName, pgSubject);
-    if (!custom && fileName)
+    if (!custom && have_name)
         custom = try_custom_is_my_file_type("IsMyFileType2", true, open_h, fileName, pgSubject);
     if (opened) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(open_h);
     if (custom) return true;
@@ -580,8 +583,9 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     }
     if (!has_sig && pSubjectInfo->dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ &&
         pSubjectInfo->psBlob && tt_mem_readable(pSubjectInfo->psBlob, sizeof *pSubjectInfo->psBlob) &&
+        pSubjectInfo->psBlob->cbStruct >= sizeof *pSubjectInfo->psBlob &&
         pSubjectInfo->psBlob->pbMemSignedMsg && pSubjectInfo->psBlob->cbMemSignedMsg &&
-        pSubjectInfo->psBlob->cbMemSignedMsg <= (256u * 1024u * 1024u) &&
+        pSubjectInfo->psBlob->cbMemSignedMsg <= MAX_SIP_BLOB_BYTES &&
         tt_mem_readable(pSubjectInfo->psBlob->pbMemSignedMsg, pSubjectInfo->psBlob->cbMemSignedMsg)) {
         sig.assign(pSubjectInfo->psBlob->pbMemSignedMsg,
                    pSubjectInfo->psBlob->pbMemSignedMsg + pSubjectInfo->psBlob->cbMemSignedMsg);
@@ -613,7 +617,8 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
         pSubjectInfo->cbSize < sizeof *pSubjectInfo ||
         !pdwIndex || !tt_mem_writable(pdwIndex, sizeof *pdwIndex) ||
-        !cbSignedDataMsg || !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg))
+        !cbSignedDataMsg || cbSignedDataMsg > MAX_SIP_BLOB_BYTES ||
+        !pbSignedDataMsg || !tt_mem_readable(pbSignedDataMsg, cbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
@@ -626,9 +631,6 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
             return d.pfPut(pSubjectInfo, dwEncodingType, pdwIndex, cbSignedDataMsg, pbSignedDataMsg);
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
-
-    constexpr DWORD MAX_SIG_BYTES = 256u * 1024u * 1024u;
-    if (cbSignedDataMsg > MAX_SIG_BYTES) return fail(ERROR_INVALID_PARAMETER);
 
     std::vector<unsigned char> f;
     if (!read_subject_bytes(pSubjectInfo, f)) return fail(ERROR_FILE_NOT_FOUND_);

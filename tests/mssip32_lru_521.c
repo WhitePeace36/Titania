@@ -2,12 +2,13 @@
  * Topic 521 verification:
  *   1. mssip32.dll P1 SIP parity (LoadLibrary, on-disk stub, clean 9-export PE EAT,
  *      all 7 CryptSIP* exports + DllRegisterServer/DllUnregisterServer, size-query,
- *      buffer-too-small, MSSIP_ADDINFO_BLOB, real PE sign/read/verify/remove,
- *      cbSize / NULL / read-only output pointer hardening).
- *   2. crypt32.dll I_Crypt*Lru* refcounted LRU cache (Create/AddRef/Release/Insert/
- *      Find/FindData/Remove/Touch/GetData/GetIdentifier/Flush/Free, deferred free
- *      callback only when refcount hits 0, real LRU eviction order, free-cache-with-
- *      held-entry safety, NULL/invalid args, multithreaded concurrency stress).
+ *      buffer-too-small, MSSIP_ADDINFO_BLOB + cbStruct validation, real PE sign/read/
+ *      verify/remove, cbSize / NULL / read-only output pointer hardening).
+ *   2. crypt32.dll I_Crypt*Lru* refcounted LRU cache (4-arg CreateLruEntry uninserted
+ *      lifecycle, AddRef/Release/Insert/Find/FindData/Remove/EnumMatching/Touch/
+ *      GetData/GetIdentifier/Flush/Free, cMaxEntries==0 unlimited, LRU_SUPPRESS_REMOVAL_NOTIFICATION,
+ *      NULL/invalid BLOB rejection, deferred free callback only at refcount==0,
+ *      real LRU eviction order, free-cache-with-held-entry safety, MT stress).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -176,7 +177,7 @@ static void test_mssip32(void)
     SetLastError(0);
     CHECK(!pVerify(&si, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "VerifyIndirectData(NULL ind)");
 
-    /* PutSignedDataMsg invalid args + real put */
+    /* PutSignedDataMsg invalid args (incl. oversized >256 MiB rejected before readability probe) + real put */
     SetLastError(0);
     CHECK(!pPut(&bad_si, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &idx, sizeof dummy_sig, dummy_sig) &&
           GetLastError() == ERROR_INVALID_PARAMETER, "PutSignedDataMsg(cbSize=0)");
@@ -186,6 +187,9 @@ static void test_mssip32(void)
     SetLastError(0);
     CHECK(!pPut(&si, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &idx, 0, dummy_sig) &&
           GetLastError() == ERROR_INVALID_PARAMETER, "PutSignedDataMsg(cb=0)");
+    SetLastError(0);
+    CHECK(!pPut(&si, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &idx, 0x20000000u, dummy_sig) &&
+          GetLastError() == ERROR_INVALID_PARAMETER, "PutSignedDataMsg(>256MiB cap)");
     CHECK(pPut(&si, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, &idx, sizeof dummy_sig, dummy_sig) && idx == 0,
           "PutSignedDataMsg real PE");
     CHECK(pVerify(&si, ind), "VerifyIndirectData still matches after PutSignedDataMsg");
@@ -226,7 +230,7 @@ static void test_mssip32(void)
           memcmp(got_sig, dummy_sig, sizeof dummy_sig) == 0,
           "GetSignedDataMsg real read matches bytes");
 
-    /* MSSIP_ADDINFO_BLOB pbMemSignedMsg path */
+    /* MSSIP_ADDINFO_BLOB pbMemSignedMsg path + psBlob->cbStruct validation */
     MS_ADDINFO_BLOB blob;
     memset(&blob, 0, sizeof blob);
     blob.cbStruct = sizeof blob;
@@ -245,6 +249,21 @@ static void test_mssip32(void)
     CHECK(pGet(&si_blob, &b_enc, 0, &b_len, got_sig) && b_len == sizeof dummy_sig &&
           memcmp(got_sig, dummy_sig, sizeof dummy_sig) == 0,
           "GetSignedDataMsg MSSIP_ADDINFO_BLOB read");
+
+    /* Truncated psBlob->cbStruct must be rejected */
+    MS_ADDINFO_BLOB bad_blob = blob;
+    bad_blob.cbStruct = 4;
+    bad_blob.cbMemObject = sizeof dummy_sig;
+    bad_blob.pbMemObject = dummy_sig;
+    si_blob.psBlob = &bad_blob;
+    b_len = 0;
+    SetLastError(0);
+    CHECK(!pGet(&si_blob, &b_enc, 0, &b_len, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND,
+          "GetSignedDataMsg rejects psBlob->cbStruct < sizeof(MS_ADDINFO_BLOB)");
+    DWORD bad_cb_ind = 0;
+    SetLastError(0);
+    CHECK(!pCreate(&si_blob, &bad_cb_ind, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND,
+          "CreateIndirectData rejects psBlob->cbStruct < sizeof(MS_ADDINFO_BLOB)");
 
     /* RemoveSignedDataMsg */
     SetLastError(0);
@@ -308,6 +327,8 @@ static void test_mssip32(void)
 
 /* ================================================================== I_Crypt*Lru* tests */
 
+#define LRU_SUPPRESS_REMOVAL_NOTIFICATION 0x1u
+
 typedef struct {
     DWORD dwFlags;
     void *pfnHash;
@@ -320,9 +341,6 @@ static CRITICAL_SECTION g_cb_cs;
 static LONG g_cb_count = 0;
 static void *g_cb_last_data = NULL;
 static void *g_cb_last_ctx = NULL;
-static int g_cb_log_n = 0;
-static void *g_cb_log_data[64];
-static void *g_cb_log_ctx[64];
 
 static void reset_cb_log(void)
 {
@@ -330,7 +348,6 @@ static void reset_cb_log(void)
     g_cb_count = 0;
     g_cb_last_data = NULL;
     g_cb_last_ctx = NULL;
-    g_cb_log_n = 0;
     LeaveCriticalSection(&g_cb_cs);
 }
 
@@ -340,32 +357,39 @@ static void WINAPI test_lru_on_removal(void *pvData, void *pvCtx)
     g_cb_count++;
     g_cb_last_data = pvData;
     g_cb_last_ctx = pvCtx;
-    if (g_cb_log_n < 64) {
-        g_cb_log_data[g_cb_log_n] = pvData;
-        g_cb_log_ctx[g_cb_log_n] = pvCtx;
-        g_cb_log_n++;
-    }
     LeaveCriticalSection(&g_cb_cs);
 }
 
 typedef BOOL  (WINAPI *pCreateLru_t)(void *, void **);
-typedef BOOL  (WINAPI *pCreateEnt_t)(void *, ULONG_PTR, ULONG_PTR);
-typedef void *(WINAPI *pFindEnt_t)(ULONG_PTR, ULONG_PTR);
-typedef void *(WINAPI *pFindData_t)(ULONG_PTR, ULONG_PTR, ULONG_PTR);
+typedef BOOL  (WINAPI *pCreateEnt_t)(void *, const CRYPT_DATA_BLOB *, void *, void **);
+typedef void *(WINAPI *pFindEnt_t)(void *, const CRYPT_DATA_BLOB *);
+typedef void *(WINAPI *pFindData_t)(void *, const CRYPT_DATA_BLOB *, void **);
 typedef void  (WINAPI *pAddRefEnt_t)(void *);
 typedef void  (WINAPI *pReleaseEnt_t)(void *);
 typedef BOOL  (WINAPI *pInsertEnt_t)(void *, void *);
 typedef void  (WINAPI *pRemoveEnt_t)(void *, DWORD, void *);
+typedef void *(WINAPI *pEnumMatch_t)(void *);
 typedef void  (WINAPI *pTouchEnt_t)(void *, DWORD);
 typedef void *(WINAPI *pGetData_t)(void *);
 typedef CRYPT_DATA_BLOB *(WINAPI *pGetId_t)(void *);
-typedef DWORD (WINAPI *pFlushLru_t)(void *, ULONG_PTR, ULONG_PTR);
-typedef void *(WINAPI *pFreeLru_t)(void *, ULONG_PTR, ULONG_PTR);
+typedef DWORD (WINAPI *pFlushLru_t)(void *, DWORD, void *);
+typedef void *(WINAPI *pFreeLru_t)(void *, DWORD, void *);
+
+static BOOL create_and_insert(pCreateEnt_t pCreateEnt, pInsertEnt_t pInsert, pReleaseEnt_t pRelease,
+                              void *cache, const CRYPT_DATA_BLOB *k, void *data)
+{
+    void *h = NULL;
+    if (!pCreateEnt(cache, k, data, &h) || !h) return FALSE;
+    BOOL ok = pInsert(h, NULL);
+    pRelease(h);
+    return ok;
+}
 
 typedef struct {
     void *cache;
     int tid;
     pCreateEnt_t pCreateEnt;
+    pInsertEnt_t pInsert;
     pFindEnt_t pFindEnt;
     pAddRefEnt_t pAddRef;
     pReleaseEnt_t pRelease;
@@ -386,8 +410,12 @@ static DWORD WINAPI lru_mt_worker(LPVOID arg)
         char kbuf[16];
         int klen = sprintf(kbuf, "t%d_%d", a->tid, i % 16);
         CRYPT_DATA_BLOB kb = { (DWORD)klen, (BYTE *)kbuf };
-        a->pCreateEnt(a->cache, (ULONG_PTR)&kb, (ULONG_PTR)(0x10000 + a->tid * 1000 + i));
-        void *h = a->pFindEnt((ULONG_PTR)a->cache, (ULONG_PTR)&kb);
+        void *hNew = NULL;
+        if (a->pCreateEnt(a->cache, &kb, (void *)(ULONG_PTR)(0x10000 + a->tid * 1000 + i), &hNew) && hNew) {
+            a->pInsert(hNew, NULL);
+            a->pRelease(hNew);
+        }
+        void *h = a->pFindEnt(a->cache, &kb);
         if (h) {
             a->pAddRef(h);
             a->pTouch(h, 0);
@@ -413,6 +441,7 @@ static void test_crypt32_lru(void)
     pReleaseEnt_t pRelease    = (pReleaseEnt_t)GetProcAddress(c32, "I_CryptReleaseLruEntry");
     pInsertEnt_t  pInsert     = (pInsertEnt_t)GetProcAddress(c32, "I_CryptInsertLruEntry");
     pRemoveEnt_t  pRemove     = (pRemoveEnt_t)GetProcAddress(c32, "I_CryptRemoveLruEntry");
+    pEnumMatch_t  pEnumMatch  = (pEnumMatch_t)GetProcAddress(c32, "I_CryptEnumMatchingLruEntries");
     pTouchEnt_t   pTouch      = (pTouchEnt_t)GetProcAddress(c32, "I_CryptTouchLruEntry");
     pGetData_t    pGetData    = (pGetData_t)GetProcAddress(c32, "I_CryptGetLruEntryData");
     pGetId_t      pGetId      = (pGetId_t)GetProcAddress(c32, "I_CryptGetLruEntryIdentifier");
@@ -420,26 +449,33 @@ static void test_crypt32_lru(void)
     pFreeLru_t    pFree       = (pFreeLru_t)GetProcAddress(c32, "I_CryptFreeLruCache");
 
     CHECK(pCreateLru && pCreateEnt && pFindEnt && pFindData && pAddRef && pRelease &&
-          pInsert && pRemove && pTouch && pGetData && pGetId && pFlush && pFree,
-          "all 13 I_Crypt*Lru* exports resolved");
+          pInsert && pRemove && pEnumMatch && pTouch && pGetData && pGetId && pFlush && pFree,
+          "all 14 I_Crypt*Lru* exports resolved");
     if (!(pCreateLru && pCreateEnt && pFindEnt && pFindData && pAddRef && pRelease &&
-          pInsert && pRemove && pTouch && pGetData && pGetId && pFlush && pFree))
+          pInsert && pRemove && pEnumMatch && pTouch && pGetData && pGetId && pFlush && pFree))
         return;
 
-    /* 1. NULL / invalid args safety */
-    void *cache = NULL;
+    /* 1. NULL / invalid args & invalid BLOB rejection */
+    void *cache = (void *)(ULONG_PTR)0xDEAD;
     LRU_CFG_T cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.pfnOnRemoval = test_lru_on_removal;
     cfg.cMaxEntries = 2;
 
-    CHECK(!pCreateLru(NULL, &cache), "CreateLruCache(NULL cfg)");
+    CHECK(!pCreateLru(NULL, &cache) && cache == NULL, "CreateLruCache(NULL cfg) zeroes *out");
     CHECK(!pCreateLru(&cfg, NULL), "CreateLruCache(NULL out)");
-    CHECK(!pCreateEnt(NULL, 0, 0), "CreateLruEntry(NULL cache)");
-    CHECK(pFindEnt(0, 0) == NULL, "FindLruEntry(NULL)");
-    CHECK(pFindData(0, 0, 0) == NULL, "FindLruEntryData(NULL)");
+    void *hTmp = (void *)(ULONG_PTR)0xBEEF;
+    CRYPT_DATA_BLOB kA = { 4, (BYTE *)"keyA" };
+    CRYPT_DATA_BLOB badBlobNull = { 4, NULL };
+    CRYPT_DATA_BLOB badBlobHuge = { 70000, (BYTE *)"x" };
+
+    CHECK(!pCreateEnt(NULL, &kA, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(NULL cache) zeroes *phEntry");
+    CHECK(!pCreateEnt(NULL, &kA, NULL, NULL), "CreateLruEntry(NULL phEntry)");
+    CHECK(pFindEnt(NULL, NULL) == NULL, "FindLruEntry(NULL)");
+    CHECK(pFindData(NULL, NULL, NULL) == NULL, "FindLruEntryData(NULL)");
     CHECK(!pInsert(NULL, NULL), "InsertLruEntry(NULL)");
     CHECK(!pInsert((void *)(ULONG_PTR)0x1234, NULL), "InsertLruEntry(bogus)");
+    CHECK(pEnumMatch(NULL) == NULL && pEnumMatch((void *)(ULONG_PTR)0x1234) == NULL, "EnumMatchingLruEntries(invalid)");
     pAddRef(NULL);
     pAddRef((void *)(ULONG_PTR)0x1234);
     pRelease(NULL);
@@ -449,22 +485,43 @@ static void test_crypt32_lru(void)
     pTouch(NULL, 0);
     CHECK(pGetData(NULL) == NULL && pGetData((void *)(ULONG_PTR)0x1234) == NULL, "GetLruEntryData(invalid)");
     CHECK(pGetId(NULL) == NULL && pGetId((void *)(ULONG_PTR)0x1234) == NULL, "GetLruEntryIdentifier(invalid)");
-    pFlush(NULL, 0, 0);
-    pFree(NULL, 0, 0);
+    pFlush(NULL, 0, NULL);
+    pFree(NULL, 0, NULL);
 
-    /* 2. Refcount lifecycle: AddRef / Remove / Insert / Release -> free callback ONLY at refcount == 0 */
+    /* 2. 4-arg CreateLruEntry uninserted lifecycle + NULL/bad BLOB rejection */
     reset_cb_log();
     CHECK(pCreateLru(&cfg, &cache) && cache != NULL, "CreateLruCache(max=2, on_removal)");
 
-    CRYPT_DATA_BLOB kA = { 4, (BYTE *)"keyA" };
+    hTmp = (void *)(ULONG_PTR)0xBEEF;
+    CHECK(!pCreateEnt(cache, NULL, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(NULL BLOB) rejected");
+    CHECK(!pCreateEnt(cache, &badBlobNull, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(pbData=NULL, cbData=4) rejected");
+    CHECK(!pCreateEnt(cache, &badBlobHuge, NULL, &hTmp) && hTmp == NULL, "CreateLruEntry(cbData>65536) rejected");
+    CHECK(pFindEnt(cache, NULL) == NULL, "FindLruEntry(NULL BLOB) returns NULL");
+    CHECK(pFindEnt(cache, &badBlobNull) == NULL, "FindLruEntry(bad BLOB) returns NULL");
+    CHECK(pFindData(cache, NULL, NULL) == NULL, "FindLruEntryData(NULL BLOB) returns NULL");
+
+    void *dataUnins = (void *)(ULONG_PTR)0xA000;
+    void *hUnins = NULL;
+    CHECK(pCreateEnt(cache, &kA, dataUnins, &hUnins) && hUnins != NULL, "CreateLruEntry creates uninserted entry");
+    CHECK(pFindEnt(cache, &kA) == NULL, "uninserted entry is NOT visible to FindLruEntry");
+    CHECK(pGetData(hUnins) == dataUnins, "GetLruEntryData works on uninserted entry");
+    CHECK(g_cb_count == 0, "no callback while uninserted entry has ref=1");
+    pRelease(hUnins);
+    CHECK(g_cb_count == 1 && g_cb_last_data == dataUnins, "ReleaseLruEntry on uninserted entry frees it");
+
+    /* 3. Refcount lifecycle: Create -> Insert -> Find -> AddRef -> Remove -> Re-insert -> Release */
+    reset_cb_log();
     void *dataA = (void *)(ULONG_PTR)0xA001;
     void *ctx1 = (void *)(ULONG_PTR)0xC001;
     void *ctx2 = (void *)(ULONG_PTR)0xC002;
 
-    CHECK(pCreateEnt(cache, (ULONG_PTR)&kA, (ULONG_PTR)dataA), "CreateLruEntry(A)");
-    CHECK(g_cb_count == 0, "no callback on Create");
+    void *hCreate = NULL;
+    CHECK(pCreateEnt(cache, &kA, dataA, &hCreate) && hCreate != NULL, "CreateLruEntry(A)");
+    CHECK(pInsert(hCreate, NULL), "InsertLruEntry(A)"); /* refs: 1(caller) + 1(cache) = 2 */
+    pRelease(hCreate); /* refs: 1(cache) */
+    CHECK(g_cb_count == 0, "callback NOT called after releasing caller ref while cached");
 
-    void *hA = pFindEnt((ULONG_PTR)cache, (ULONG_PTR)&kA); /* refs: 1(cache) + 1(hA) = 2 */
+    void *hA = pFindEnt(cache, &kA); /* refs: 1(cache) + 1(hA) = 2 */
     CHECK(hA != NULL, "FindLruEntry(A)");
     CHECK(pGetData(hA) == dataA, "GetLruEntryData(hA)");
     CRYPT_DATA_BLOB *gotId = pGetId(hA);
@@ -472,7 +529,7 @@ static void test_crypt32_lru(void)
 
     pAddRef(hA); /* refs = 3 */
     pRemove(hA, 0, ctx1); /* detached from cache, refs = 2 */
-    CHECK(pFindEnt((ULONG_PTR)cache, (ULONG_PTR)&kA) == NULL, "RemoveLruEntry detaches A from cache");
+    CHECK(pFindEnt(cache, &kA) == NULL, "RemoveLruEntry detaches A from cache");
     CHECK(g_cb_count == 0, "callback NOT called while refcount == 2");
 
     pRelease(hA); /* refs = 1 */
@@ -480,7 +537,7 @@ static void test_crypt32_lru(void)
 
     /* Re-insert detached entry while still holding ref */
     CHECK(pInsert(hA, NULL), "InsertLruEntry re-inserts detached entry A"); /* refs = 2 */
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&kA, 0) == dataA, "FindLruEntryData finds re-inserted A");
+    CHECK(pFindData(cache, &kA, NULL) == dataA, "FindLruEntryData finds re-inserted A");
 
     pRemove(hA, 0, ctx2); /* detached again, refs = 1 */
     pRemove(hA, 0, ctx1); /* idempotent second Remove must not drop refcount again! */
@@ -494,7 +551,7 @@ static void test_crypt32_lru(void)
     pRelease(hA);
     CHECK(g_cb_count == 1, "double ReleaseLruEntry is safe no-op");
 
-    /* 3. Real LRU eviction order (cMaxEntries = 2) + eviction with held caller ref */
+    /* 4. Real LRU eviction order (cMaxEntries = 2) + eviction with held caller ref */
     reset_cb_log();
     CRYPT_DATA_BLOB k1 = { 2, (BYTE *)"K1" };
     CRYPT_DATA_BLOB k2 = { 2, (BYTE *)"K2" };
@@ -505,49 +562,47 @@ static void test_crypt32_lru(void)
     void *d3 = (void *)(ULONG_PTR)0x1003;
     void *d4 = (void *)(ULONG_PTR)0x1004;
 
-    CHECK(pCreateEnt(cache, (ULONG_PTR)&k1, (ULONG_PTR)d1), "Create K1");
-    CHECK(pCreateEnt(cache, (ULONG_PTR)&k2, (ULONG_PTR)d2), "Create K2");
-    /* Touch K1 via FindLruEntryData(entry_out=0) so K2 becomes LRU, K1 becomes MRU */
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k1, 0) == d1, "FindData K1 touches MRU");
-    CHECK(pCreateEnt(cache, (ULONG_PTR)&k3, (ULONG_PTR)d3), "Create K3 evicts LRU (K2)");
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, cache, &k1, d1), "Create+Insert K1");
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, cache, &k2, d2), "Create+Insert K2");
+    /* Touch K1 via FindLruEntryData(phEntry=NULL) so K2 becomes LRU, K1 becomes MRU */
+    CHECK(pFindData(cache, &k1, NULL) == d1, "FindData K1 touches MRU");
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, cache, &k3, d3), "Create+Insert K3 evicts LRU (K2)");
     CHECK(g_cb_count == 1 && g_cb_last_data == d2, "LRU evicted K2 (not K1)");
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k2, 0) == NULL, "K2 gone after eviction");
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k1, 0) == d1, "K1 still cached");
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k3, 0) == d3, "K3 cached");
+    CHECK(pFindData(cache, &k2, NULL) == NULL, "K2 gone after eviction");
+    CHECK(pFindData(cache, &k1, NULL) == d1, "K1 still cached");
+    CHECK(pFindData(cache, &k3, NULL) == d3, "K3 cached");
 
     /* Hold caller ref on K1, touch K3 so K1 is LRU, insert K4 -> K1 evicted from cache but callback deferred */
     void *h1 = NULL;
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k1, (ULONG_PTR)&h1) == d1 && h1 != NULL, "FindData K1 with out handle");
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k3, 0) == d3, "touch K3 -> K1 is LRU");
-    CHECK(pCreateEnt(cache, (ULONG_PTR)&k4, (ULONG_PTR)d4), "Create K4 evicts K1");
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k1, 0) == NULL, "K1 evicted from cache");
+    CHECK(pFindData(cache, &k1, &h1) == d1 && h1 != NULL, "FindData K1 with out handle");
+    CHECK(pFindData(cache, &k3, NULL) == d3, "touch K3 -> K1 is LRU");
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, cache, &k4, d4), "Create+Insert K4 evicts K1");
+    CHECK(pFindData(cache, &k1, NULL) == NULL, "K1 evicted from cache");
     CHECK(g_cb_count == 1, "evicted K1 callback deferred while caller holds h1");
     pRelease(h1);
     CHECK(g_cb_count == 2 && g_cb_last_data == d1, "Release(h1) fires deferred callback for K1");
 
-    /* 4. FlushLruCache & FreeLruCache with held caller refs */
+    /* 5. FlushLruCache & FreeLruCache with held caller refs */
     reset_cb_log();
     void *ctxFlush = (void *)(ULONG_PTR)0xF105;
     void *ctxFree  = (void *)(ULONG_PTR)0xF2EE;
-    void *h3 = pFindEnt((ULONG_PTR)cache, (ULONG_PTR)&k3); /* hold K3 across Flush */
+    void *h3 = pFindEnt(cache, &k3); /* hold K3 across Flush */
     CHECK(h3 != NULL, "Find K3 before Flush");
-    pFlush(cache, 0, (ULONG_PTR)ctxFlush);
-    /* K4 had no caller ref -> freed immediately with ctxFlush; K3 still held -> deferred */
+    pFlush(cache, 0, ctxFlush);
     CHECK(g_cb_count == 1 && g_cb_last_data == d4 && g_cb_last_ctx == ctxFlush,
           "Flush immediately frees unheld K4, defers held K3");
-    CHECK(pFindData((ULONG_PTR)cache, (ULONG_PTR)&k3, 0) == NULL, "K3 cleared from cache by Flush");
+    CHECK(pFindData(cache, &k3, NULL) == NULL, "K3 cleared from cache by Flush");
 
-    /* Put K2 in cache, hold ref across FreeLruCache */
-    CHECK(pCreateEnt(cache, (ULONG_PTR)&k2, (ULONG_PTR)d2), "Create K2 before Free");
-    void *h2 = pFindEnt((ULONG_PTR)cache, (ULONG_PTR)&k2);
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, cache, &k2, d2), "Create+Insert K2 before Free");
+    void *h2 = pFindEnt(cache, &k2);
     CHECK(h2 != NULL, "Find K2 before Free");
-    pFree(cache, 0, (ULONG_PTR)ctxFree);
+    pFree(cache, 0, ctxFree);
     CHECK(g_cb_count == 1, "FreeLruCache defers held K2 callback");
-    /* Dead cache and detached entry after FreeLruCache must fail cleanly without UAF */
-    CHECK(!pCreateEnt(cache, (ULONG_PTR)&k1, (ULONG_PTR)d1), "CreateLruEntry on freed cache rejected");
+    hTmp = (void *)(ULONG_PTR)0xBEEF;
+    CHECK(!pCreateEnt(cache, &k1, d1, &hTmp) && hTmp == NULL, "CreateLruEntry on freed cache rejected");
     CHECK(!pInsert(h2, NULL), "InsertLruEntry after cache freed rejected cleanly");
     CHECK(!pInsert(h3, NULL), "InsertLruEntry on previously flushed entry after cache freed rejected cleanly");
-    pFree(cache, 0, 0); /* double FreeLruCache is safe */
+    pFree(cache, 0, NULL); /* double FreeLruCache is safe */
 
     pRelease(h3);
     CHECK(g_cb_count == 2 && g_cb_last_data == d3 && g_cb_last_ctx == ctxFlush,
@@ -556,7 +611,71 @@ static void test_crypt32_lru(void)
     CHECK(g_cb_count == 3 && g_cb_last_data == d2 && g_cb_last_ctx == ctxFree,
           "Release(h2) after FreeLruCache fires callback with Free context");
 
-    /* 5. Multithreaded stress test: 4 threads x 300 entries = 1200 creates -> 1200 callbacks */
+    /* 6. cMaxEntries == 0 (unlimited) + I_CryptEnumMatchingLruEntries over duplicate keys */
+    reset_cb_log();
+    LRU_CFG_T unlim_cfg;
+    memset(&unlim_cfg, 0, sizeof unlim_cfg);
+    unlim_cfg.pfnOnRemoval = test_lru_on_removal;
+    unlim_cfg.cMaxEntries = 0; /* unlimited */
+    void *ucache = NULL;
+    CHECK(pCreateLru(&unlim_cfg, &ucache) && ucache != NULL, "CreateLruCache(cMaxEntries=0 unlimited)");
+
+    for (int i = 0; i < 160; i++) {
+        char kbuf[16];
+        int klen = sprintf(kbuf, "u%d", i);
+        CRYPT_DATA_BLOB kb = { (DWORD)klen, (BYTE *)kbuf };
+        CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, ucache, &kb, (void *)(ULONG_PTR)(0x5000 + i)),
+              "insert into unlimited cache");
+    }
+    CHECK(g_cb_count == 0, "cMaxEntries==0 unlimited cache performed zero evictions for 160 entries");
+
+    /* Insert 3 entries sharing duplicate key "dup" */
+    CRYPT_DATA_BLOB kDup = { 3, (BYTE *)"dup" };
+    void *dup1 = (void *)(ULONG_PTR)0xD001;
+    void *dup2 = (void *)(ULONG_PTR)0xD002;
+    void *dup3 = (void *)(ULONG_PTR)0xD003;
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, ucache, &kDup, dup1), "insert dup1");
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, ucache, &kDup, dup2), "insert dup2");
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, ucache, &kDup, dup3), "insert dup3");
+
+    void *seen[4] = {0};
+    int n_seen = 0;
+    for (void *he = pFindEnt(ucache, &kDup); he != NULL; he = pEnumMatch(he)) {
+        if (n_seen < 4) seen[n_seen] = pGetData(he);
+        n_seen++;
+    }
+    CHECK(n_seen == 3 && seen[0] == dup3 && seen[1] == dup2 && seen[2] == dup1,
+          "I_CryptEnumMatchingLruEntries walks all 3 duplicate-key entries and terminates");
+    CHECK(g_cb_count == 0, "EnumMatchingLruEntries did not evict or drop cache refs");
+
+    /* 7. LRU_SUPPRESS_REMOVAL_NOTIFICATION on Remove / Flush / Free */
+    void *hDup = pFindEnt(ucache, &kDup);
+    CHECK(hDup != NULL, "Find dup for suppress test");
+    pRemove(hDup, LRU_SUPPRESS_REMOVAL_NOTIFICATION, NULL);
+    /* Re-insert resets suppress_removal -> subsequent normal Remove fires callback */
+    CHECK(pInsert(hDup, NULL), "re-insert after suppressed remove");
+    pRemove(hDup, 0, NULL);
+    pRelease(hDup);
+    CHECK(g_cb_count == 1 && g_cb_last_data == dup3, "re-insert reset suppress_removal so normal Remove fired callback");
+
+    /* Suppress on Remove without re-insert -> NO callback */
+    reset_cb_log();
+    void *hDup2 = pFindEnt(ucache, &kDup);
+    CHECK(hDup2 != NULL, "Find dup2 for suppress-no-callback test");
+    pRemove(hDup2, LRU_SUPPRESS_REMOVAL_NOTIFICATION, NULL);
+    pRelease(hDup2);
+    CHECK(g_cb_count == 0, "Remove with LRU_SUPPRESS_REMOVAL_NOTIFICATION suppressed callback");
+
+    /* Suppress on Flush -> NO callbacks for all remaining 161 entries */
+    pFlush(ucache, LRU_SUPPRESS_REMOVAL_NOTIFICATION, NULL);
+    CHECK(g_cb_count == 0, "Flush with LRU_SUPPRESS_REMOVAL_NOTIFICATION suppressed all callbacks");
+
+    /* Suppress on Free -> NO callback */
+    CHECK(create_and_insert(pCreateEnt, pInsert, pRelease, ucache, &k1, d1), "insert before suppressed Free");
+    pFree(ucache, LRU_SUPPRESS_REMOVAL_NOTIFICATION, NULL);
+    CHECK(g_cb_count == 0, "Free with LRU_SUPPRESS_REMOVAL_NOTIFICATION suppressed callback");
+
+    /* 8. Multithreaded stress test: 4 threads x 300 entries = 1200 creates -> 1200 callbacks */
     g_mt_freed = 0;
     LRU_CFG_T mt_cfg;
     memset(&mt_cfg, 0, sizeof mt_cfg);
@@ -571,6 +690,7 @@ static void test_crypt32_lru(void)
         args[t].cache = mt_cache;
         args[t].tid = t;
         args[t].pCreateEnt = pCreateEnt;
+        args[t].pInsert = pInsert;
         args[t].pFindEnt = pFindEnt;
         args[t].pAddRef = pAddRef;
         args[t].pRelease = pRelease;
@@ -580,7 +700,7 @@ static void test_crypt32_lru(void)
     }
     WaitForMultipleObjects(4, th, TRUE, 30000);
     for (int t = 0; t < 4; t++) CloseHandle(th[t]);
-    pFree(mt_cache, 0, 0);
+    pFree(mt_cache, 0, NULL);
     CHECK(g_mt_freed == 1200, "MT LRU stress freed all 1200 entries with zero leaks/double-frees");
 
     DeleteCriticalSection(&g_cb_cs);

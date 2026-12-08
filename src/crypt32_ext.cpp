@@ -123,11 +123,14 @@ struct keyid_entry { keyid_key k; std::vector<BYTE> data; };
 std::vector<keyid_entry> g_keyid_props;
 
 /* ---- LRU Cache ---- */
+constexpr DWORD LRU_SUPPRESS_REMOVAL_NOTIFICATION_ = 0x1u;
+
 struct lru_cache;
 struct lru_entry {
     DWORD magic = 0x4555524C; /* 'LRUE' */
-    int refs = 1;             /* 1 while in cache + 1 per external caller ref */
+    int refs = 1;             /* 1 for caller on Create + 1 while linked in cache + 1 per Find/AddRef */
     bool in_cache = false;
+    bool suppress_removal = false;
     lru_cache *cache = nullptr;
     std::vector<BYTE> key;
     BLOB key_blob{};
@@ -137,7 +140,7 @@ struct lru_entry {
 };
 struct lru_cache {
     DWORD magic = 0x4355524C; /* 'LRUC' */
-    DWORD max_entries = 128;
+    DWORD max_entries = 0;    /* 0 = unlimited */
     void (WINAPI *on_removal)(void *, void *) = nullptr;
     std::vector<lru_entry *> entries; /* LRU at front(), MRU at back() */
 };
@@ -148,7 +151,7 @@ std::unordered_set<lru_entry *> g_lru_entries;
 static void lru_destroy_entry(lru_entry *e)
 {
     if (!e) return;
-    auto cb = e->on_removal;
+    auto cb = e->suppress_removal ? nullptr : e->on_removal;
     void *data = e->data;
     void *ctx = e->removal_ctx;
     e->magic = 0;
@@ -156,16 +159,16 @@ static void lru_destroy_entry(lru_entry *e)
     if (cb) cb(data, ctx);
 }
 
-static void lru_extract_key(ULONG_PTR id_arg, std::vector<BYTE> &key)
+static bool lru_extract_key(const BLOB *id, std::vector<BYTE> &key)
 {
-    const BLOB *id = (const BLOB *)id_arg;
-    if (id && tt_mem_readable(id, sizeof(BLOB)) && id->cbData > 0 && id->cbData <= 65536 &&
-        id->pbData && tt_mem_readable(id->pbData, id->cbData)) {
+    if (!id || !tt_mem_readable(id, sizeof(BLOB)) || id->cbData > 65536) return false;
+    if (id->cbData > 0) {
+        if (!id->pbData || !tt_mem_readable(id->pbData, id->cbData)) return false;
         key.assign(id->pbData, id->pbData + id->cbData);
     } else {
-        key.resize(sizeof(ULONG_PTR));
-        memcpy(key.data(), &id_arg, sizeof(ULONG_PTR));
+        key.clear();
     }
+    return true;
 }
 
 /* Must be called with lru_table_lock held. Moves e to MRU back of c->entries if present. */
@@ -178,13 +181,14 @@ static void lru_touch_locked(lru_cache *c, lru_entry *e)
     }
 }
 
-/* Must be called with lru_table_lock held. Evicts front() if over max_entries; returns entry to destroy outside lock or nullptr. */
+/* Must be called with lru_table_lock held. Evicts front() if over max_entries (0 = unlimited); returns entry to destroy outside lock or nullptr. */
 static lru_entry *lru_evict_if_full_locked(lru_cache *c)
 {
-    if (c->entries.size() <= c->max_entries) return nullptr;
+    if (c->max_entries == 0 || c->entries.size() <= c->max_entries) return nullptr;
     lru_entry *evicted = c->entries.front();
     c->entries.erase(c->entries.begin());
     evicted->in_cache = false;
+    evicted->suppress_removal = false;
     evicted->removal_ctx = nullptr;
     if (--evicted->refs <= 0) {
         g_lru_entries.erase(evicted);
@@ -870,15 +874,14 @@ static_assert(sizeof(LRU_CONFIG_) == (sizeof(void *) == 8 ? 32 : 20), "LRU_CONFI
 
 static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
 {
-    if (!config || !out || !tt_mem_readable(config, 20) || !tt_mem_writable(out, sizeof(void *)))
-        return fail(E_INVALIDARG_);
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return fail(E_INVALIDARG_);
+    *out = nullptr;
+    if (!config || !tt_mem_readable(config, sizeof(LRU_CONFIG_))) return fail(E_INVALIDARG_);
+    LRU_CONFIG_ cfg{};
+    memcpy(&cfg, config, sizeof cfg);
     auto *c = new lru_cache();
-    if (tt_mem_readable(config, sizeof(LRU_CONFIG_))) {
-        LRU_CONFIG_ cfg{};
-        memcpy(&cfg, config, sizeof cfg);
-        if (cfg.cMaxEntries > 0 && cfg.cMaxEntries <= 65536) c->max_entries = cfg.cMaxEntries;
-        c->on_removal = cfg.pfnOnRemoval;
-    }
+    c->max_entries = cfg.cMaxEntries; /* 0 = unlimited */
+    c->on_removal = cfg.pfnOnRemoval;
     {
         tt::ScopedLock lk(lru_table_lock);
         g_lru_caches.insert(c);
@@ -887,29 +890,28 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
     return TRUE;
 }
 
-static WINAPI BOOL tt_I_CryptCreateLruEntry(void *h, ULONG_PTR id_ptr, ULONG_PTR data_ptr)
+static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifier, void *pvData, void **phEntry)
 {
-    if (!h) return fail(E_INVALIDARG_);
+    if (!phEntry || !tt_mem_writable(phEntry, sizeof(void *))) return fail(E_INVALIDARG_);
+    *phEntry = nullptr;
+    if (!hCache) return fail(E_INVALIDARG_);
     std::vector<BYTE> key;
-    lru_extract_key(id_ptr, key);
+    if (!lru_extract_key(pIdentifier, key)) return fail(E_INVALIDARG_);
     auto *e = new lru_entry();
     e->key = std::move(key);
     e->key_blob.cbData = (DWORD)e->key.size();
     e->key_blob.pbData = e->key.empty() ? nullptr : e->key.data();
-    e->data = (void *)data_ptr;
-    lru_entry *evicted = nullptr;
+    e->data = pvData;
     bool ok = false;
     {
         tt::ScopedLock lk(lru_table_lock);
-        auto *c = (lru_cache *)h;
+        auto *c = (lru_cache *)hCache;
         if (g_lru_caches.count(c)) {
             e->cache = c;
             e->on_removal = c->on_removal;
-            e->in_cache = true;
+            e->in_cache = false;
             e->refs = 1;
             g_lru_entries.insert(e);
-            c->entries.push_back(e);
-            evicted = lru_evict_if_full_locked(c);
             ok = true;
         }
     }
@@ -918,18 +920,18 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *h, ULONG_PTR id_ptr, ULONG_PTR
         delete e;
         return fail(E_INVALIDARG_);
     }
-    if (evicted) lru_destroy_entry(evicted);
+    *phEntry = e;
     return TRUE;
 }
 
-static void *lru_find_internal(ULONG_PTR h_arg, ULONG_PTR id_arg, bool add_ref, void **data_out)
+static void *lru_find_internal(void *hCache, const BLOB *pIdentifier, bool add_ref, void **data_out)
 {
     if (data_out) *data_out = nullptr;
-    if (!h_arg) return nullptr;
+    if (!hCache) return nullptr;
     std::vector<BYTE> key;
-    lru_extract_key(id_arg, key);
+    if (!lru_extract_key(pIdentifier, key)) return nullptr;
     tt::ScopedLock lk(lru_table_lock);
-    auto *c = (lru_cache *)h_arg;
+    auto *c = (lru_cache *)hCache;
     if (!g_lru_caches.count(c)) return nullptr;
     for (auto it = c->entries.rbegin(); it != c->entries.rend(); ++it) {
         lru_entry *e = *it;
@@ -943,21 +945,21 @@ static void *lru_find_internal(ULONG_PTR h_arg, ULONG_PTR id_arg, bool add_ref, 
     return nullptr;
 }
 
-static WINAPI void *tt_I_CryptFindLruEntry(ULONG_PTR h_arg, ULONG_PTR id_arg)
+static WINAPI void *tt_I_CryptFindLruEntry(void *hCache, const BLOB *pIdentifier)
 {
-    return lru_find_internal(h_arg, id_arg, true, nullptr);
+    return lru_find_internal(hCache, pIdentifier, true, nullptr);
 }
 
-static WINAPI void *tt_I_CryptFindLruEntryData(ULONG_PTR h_arg, ULONG_PTR id_arg, ULONG_PTR entry_out_arg)
+static WINAPI void *tt_I_CryptFindLruEntryData(void *hCache, const BLOB *pIdentifier, void **phEntry)
 {
-    bool want_handle = (entry_out_arg != 0);
+    bool want_handle = (phEntry != nullptr);
     if (want_handle) {
-        if (!tt_mem_writable((void *)entry_out_arg, sizeof(void *))) return nullptr;
-        *(void **)entry_out_arg = nullptr;
+        if (!tt_mem_writable(phEntry, sizeof(void *))) return nullptr;
+        *phEntry = nullptr;
     }
     void *data = nullptr;
-    void *found = lru_find_internal(h_arg, id_arg, want_handle, &data);
-    if (want_handle) *(void **)entry_out_arg = found;
+    void *found = lru_find_internal(hCache, pIdentifier, want_handle, &data);
+    if (want_handle) *phEntry = found;
     return data;
 }
 
@@ -1008,6 +1010,7 @@ static WINAPI BOOL tt_I_CryptInsertLruEntry(void *hEntry, void *pvReserved)
             lru_touch_locked(c, e);
         } else {
             e->in_cache = true;
+            e->suppress_removal = false;
             e->removal_ctx = nullptr;
             if (e->refs < INT_MAX) e->refs++;
             c->entries.push_back(e);
@@ -1020,7 +1023,6 @@ static WINAPI BOOL tt_I_CryptInsertLruEntry(void *hEntry, void *pvReserved)
 
 static WINAPI void tt_I_CryptRemoveLruEntry(void *hEntry, DWORD dwFlags, void *pvRemovalContext)
 {
-    (void)dwFlags;
     if (!hEntry) return;
     lru_entry *to_destroy = nullptr;
     {
@@ -1033,6 +1035,7 @@ static WINAPI void tt_I_CryptRemoveLruEntry(void *hEntry, DWORD dwFlags, void *p
             if (it != vec.end()) vec.erase(it);
         }
         e->in_cache = false;
+        e->suppress_removal = (dwFlags & LRU_SUPPRESS_REMOVAL_NOTIFICATION_) != 0;
         e->removal_ctx = pvRemovalContext;
         if (--e->refs <= 0) {
             g_lru_entries.erase(e);
@@ -1040,6 +1043,46 @@ static WINAPI void tt_I_CryptRemoveLruEntry(void *hEntry, DWORD dwFlags, void *p
         }
     }
     if (to_destroy) lru_destroy_entry(to_destroy);
+}
+
+static WINAPI void *tt_I_CryptEnumMatchingLruEntries(void *hPrevEntry)
+{
+    if (!hPrevEntry) return nullptr;
+    lru_entry *next = nullptr;
+    lru_entry *to_destroy = nullptr;
+    {
+        tt::ScopedLock lk(lru_table_lock);
+        auto *prev = (lru_entry *)hPrevEntry;
+        if (!g_lru_entries.count(prev)) return nullptr;
+        if (prev->in_cache && prev->cache && g_lru_caches.count(prev->cache)) {
+            auto &vec = prev->cache->entries;
+            auto it = std::find(vec.begin(), vec.end(), prev);
+            if (it != vec.end()) {
+                while (it != vec.begin()) {
+                    --it;
+                    if ((*it)->key == prev->key) {
+                        next = *it;
+                        if (next->refs < INT_MAX) next->refs++;
+                        break;
+                    }
+                }
+            }
+        }
+        if (--prev->refs <= 0) {
+            if (prev->in_cache) {
+                if (prev->cache && g_lru_caches.count(prev->cache)) {
+                    auto &vec = prev->cache->entries;
+                    auto it = std::find(vec.begin(), vec.end(), prev);
+                    if (it != vec.end()) vec.erase(it);
+                }
+                prev->in_cache = false;
+            }
+            g_lru_entries.erase(prev);
+            to_destroy = prev;
+        }
+    }
+    if (to_destroy) lru_destroy_entry(to_destroy);
+    return next;
 }
 
 static WINAPI void tt_I_CryptTouchLruEntry(void *hEntry, DWORD dwFlags)
@@ -1068,18 +1111,19 @@ static WINAPI BLOB *tt_I_CryptGetLruEntryIdentifier(void *hEntry)
     return g_lru_entries.count(e) ? &e->key_blob : nullptr;
 }
 
-static WINAPI DWORD tt_I_CryptFlushLruCache(void *h, ULONG_PTR flags, ULONG_PTR reserved)
+static WINAPI DWORD tt_I_CryptFlushLruCache(void *hCache, DWORD dwFlags, void *pvRemovalContext)
 {
-    (void)flags;
-    if (!h) return 0;
+    if (!hCache) return 0;
+    const bool suppress = (dwFlags & LRU_SUPPRESS_REMOVAL_NOTIFICATION_) != 0;
     std::vector<lru_entry *> to_destroy;
     {
         tt::ScopedLock lk(lru_table_lock);
-        auto *c = (lru_cache *)h;
+        auto *c = (lru_cache *)hCache;
         if (!g_lru_caches.count(c)) return 0;
         for (auto *e : c->entries) {
             e->in_cache = false;
-            e->removal_ctx = (void *)reserved;
+            e->suppress_removal = suppress;
+            e->removal_ctx = pvRemovalContext;
             if (--e->refs <= 0) {
                 g_lru_entries.erase(e);
                 to_destroy.push_back(e);
@@ -1091,19 +1135,20 @@ static WINAPI DWORD tt_I_CryptFlushLruCache(void *h, ULONG_PTR flags, ULONG_PTR 
     return 0;
 }
 
-static WINAPI void *tt_I_CryptFreeLruCache(void *h, ULONG_PTR flags, ULONG_PTR reserved)
+static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pvRemovalContext)
 {
-    (void)flags;
-    if (!h) return nullptr;
+    if (!hCache) return nullptr;
+    const bool suppress = (dwFlags & LRU_SUPPRESS_REMOVAL_NOTIFICATION_) != 0;
     std::vector<lru_entry *> to_destroy;
     {
         tt::ScopedLock lk(lru_table_lock);
-        auto *c = (lru_cache *)h;
+        auto *c = (lru_cache *)hCache;
         if (g_lru_caches.erase(c) == 0) return nullptr;
         for (auto *e : c->entries) {
             e->in_cache = false;
             e->cache = nullptr;
-            e->removal_ctx = (void *)reserved;
+            e->suppress_removal = suppress;
+            e->removal_ctx = pvRemovalContext;
             if (--e->refs <= 0) {
                 g_lru_entries.erase(e);
                 to_destroy.push_back(e);
@@ -1858,7 +1903,7 @@ TT_EXPORTS("crypt32", crypt32_ext,
     TT_X(I_CryptCreateLruCache), TT_X(I_CryptCreateLruEntry), TT_X(I_CryptFindLruEntry),
     TT_X(I_CryptFindLruEntryData), TT_X(I_CryptFlushLruCache), TT_X(I_CryptFreeLruCache),
     TT_X(I_CryptAddRefLruEntry), TT_X(I_CryptInsertLruEntry), TT_X(I_CryptReleaseLruEntry),
-    TT_X(I_CryptRemoveLruEntry), TT_X(I_CryptTouchLruEntry),
+    TT_X(I_CryptRemoveLruEntry), TT_X(I_CryptEnumMatchingLruEntries), TT_X(I_CryptTouchLruEntry),
     TT_X(I_CryptGetLruEntryData), TT_X(I_CryptGetLruEntryIdentifier),
     TT_X(I_CryptGetDefaultCryptProv), TT_X(I_CryptGetDefaultCryptProvForEncrypt),
     TT_X(I_CryptReadTrustedPublisherDWORDValueFromRegistry),
