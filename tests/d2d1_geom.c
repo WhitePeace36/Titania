@@ -1,5 +1,5 @@
 /* Direct2D's geometry operations (src/d2d1_clip.cpp, src/d2d1_geom.cpp): CombineWithGeometry and Outline into
- * sinks the program implements itself, CompareWithGeometry. Results are checked by area, bounds and point containment. */
+ * sinks the program implements itself, CompareWithGeometry, Tessellate. Results are checked by area, bounds and point containment. */
 #define COBJMACROS
 #define CINTERFACE
 #include <stdio.h>
@@ -398,6 +398,87 @@ static void test_compare(void)
     for (int i = 0; i < (int)ARRAYSIZE(done); i++) ok(REL(done[i]) == 0, "geometry %d is still referenced", i);
 }
 
+/* ---- triangles ---- */
+static D2D1_TRIANGLE *tris;
+static int ntri, tri_calls;
+static void WINAPI tess_add(void *t, const D2D1_TRIANGLE *p, UINT32 n)
+{
+    (void)t; tri_calls++;
+    tris = realloc(tris, (ntri + n) * sizeof *tris);
+    memcpy(tris + ntri, p, n * sizeof *p);
+    ntri += n;
+}
+static HRESULT WINAPI tess_close(void *t) { (void)t; tri_calls++; closes++; return S_OK; }
+static const void *tess_vt[] = { sink_qi, sink_ref, sink_ref, tess_add, tess_close };
+static const void **tess_obj = tess_vt;
+static HRESULT tessellate(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf)
+{
+    ntri = tri_calls = closes = 0;
+    return g->lpVtbl->Tessellate(g, xf, .1f, (ID2D1TessellationSink *)&tess_obj);
+}
+static double tri_area(void)
+{
+    double a = 0;
+    for (int i = 0; i < ntri; i++) {
+        P p = tris[i].point1, q = tris[i].point2, r = tris[i].point3;
+        a += fabs(((double)q.x - p.x) * ((double)r.y - p.y) - ((double)q.y - p.y) * ((double)r.x - p.x)) / 2;
+    }
+    return a;
+}
+/* how many triangles cover a point */
+static int tri_cover(double x, double y)
+{
+    int n = 0;
+    double d = 1e30;
+    for (int i = 0; i < ntri; i++) n += winding(&tris[i].point1, 3, x, y, &d) != 0;
+    return n;
+}
+#define ok_tris(hr, count, area, tol) do { double a_ = tri_area(); \
+    ok((hr) == S_OK && !closes && ((count) < 0 || ntri == (count)) && fabs(a_ - (area)) <= (tol), \
+       "%#lx, %d triangles, area %f, closes %d", (long)(hr), ntri, a_, closes); } while (0)
+static void test_tessellate(void)
+{
+    static const D2D1_MATRIX_3X2_F twice = { 2, 0, 0, 2, 100, 0 };
+    ID2D1Geometry *g = rect(0, 0, 10, 10);
+    HRESULT hr = tessellate(g, NULL);
+    ok_tris(hr, 2, 100, .001);
+    hr = tessellate(g, &twice);
+    ok_tris(hr, 2, 400, .001);
+    ok(tri_cover(105, 13) == 1 && !tri_cover(5, 3), "transform");
+    ok(g->lpVtbl->Tessellate(g, NULL, .1f, NULL) == E_INVALIDARG, "no sink");
+    REL(g);
+    g = ellipse(0, 0, 100, 50);
+    hr = tessellate(g, NULL);
+    ok_tris(hr, -1, M_PI * 5000, 50);
+    REL(g);
+    /* a square with two holes, one touching the border and the other hole */
+    static const P holes[12] = { { 0, 0 }, { 20, 0 }, { 20, 20 }, { 0, 20 }, { 0, 10 }, { 5, 5 }, { 10, 10 }, { 5, 15 }, { 10, 10 }, { 15, 5 }, { 18, 10 }, { 15, 15 } };
+    g = path(D2D1_FILL_MODE_ALTERNATE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, holes, (int[]){ 4, 4, 4, 0 });
+    hr = tessellate(g, NULL);
+    ok_tris(hr, -1, 400 - 50 - 40, .001);
+    ok(!tri_cover(5, 10.5) && !tri_cover(14, 10.5) && tri_cover(10, 3) == 1 && tri_cover(10, 17) == 1, "holes");
+    REL(g);
+    g = star(101, 50, 100, D2D1_FILL_MODE_WINDING);
+    outline(g, NULL);
+    hr = tessellate(g, NULL);
+    ok_tris(hr, -1, got_area(), .1);
+    REL(g);
+    /* nothing to fill: no triangles */
+    g = path(D2D1_FILL_MODE_WINDING, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, holes, (int[]){ 4, 0 });
+    hr = tessellate(g, NULL);
+    ok_tris(hr, 0, 0, 0);
+    ok(!tri_calls, "%d calls without triangles", tri_calls);
+    REL(g);
+    g = open_path();
+    hr = tessellate(g, NULL);
+    ok(hr == D2DERR_WRONG_STATE && !tri_calls, "open path: %#lx", hr);
+    REL(g);
+    g = rect(0, 0, INFINITY, 1);
+    hr = tessellate(g, NULL);
+    ok(hr == D2DERR_BAD_NUMBER && !tri_calls, "infinite: %#lx", hr);
+    REL(g);
+}
+
 /* ---- random polygons, the results sampled at points ---- */
 static unsigned seed = 12345;
 static unsigned rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -431,6 +512,11 @@ static void test_random(void)
         int mode = rnd() % 5;   /* 4: Outline */
         HRESULT hr = mode < 4 ? combine(a.g, b.g, mode, NULL) : outline(a.g, NULL);
         if (hr != S_OK || !order_ok || closes) { bad++; printf("case %d: %#lx, order %d\n", it, hr, order_ok); }
+        double area = got_area();
+        if (mode == 4) {
+            hr = tessellate(a.g, NULL);
+            if (hr != S_OK || fabs(tri_area() - area) > .01) { bad++; printf("case %d: %#lx, the triangles have %f, the outline %f\n", it, hr, tri_area(), area); }
+        }
         for (int i = 0; i < 50; i++) {
             double x = (rnd() % 7000) / 100. - 5, y = (rnd() % 7000) / 100. - 5, d = 1e30;
             int ia = random_contains(&a, x, y, &d), ib = random_contains(&b, x, y, &d), w = got_winding(x, y);
@@ -438,7 +524,7 @@ static void test_random(void)
             int want = mode == 0 ? ia || ib : mode == 1 ? ia && ib : mode == 2 ? ia != ib : mode == 3 ? ia && !ib : ia;
             samples++;
             /* 0 or the same sign everywhere: right with both fill modes */
-            if (w != want) { bad++; printf("case %d, mode %d: winding %d at %f,%f instead of %d\n", it, mode, w, x, y, want); break; }
+            if (w != want || (mode == 4 && tri_cover(x, y) != want)) { bad++; printf("case %d, mode %d: winding %d at %f,%f instead of %d\n", it, mode, w, x, y, want); break; }
         }
         REL(a.g);
         REL(b.g);
@@ -457,6 +543,7 @@ int main(void)
     test_combine();
     test_outline();
     test_compare();
+    test_tessellate();
     test_random();
     REL(factory2);
     REL(factory);

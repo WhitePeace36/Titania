@@ -807,10 +807,17 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         emit_path(core.path, xf, option == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, tol, sink);
         return S_OK;
     }
-    HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *, FLOAT, ID2D1TessellationSink *) override
+    HRESULT WINAPI Tessellate(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1TessellationSink *sink) override
     {
-        TT_FIXME("d2d1: ID2D1Geometry::Tessellate is not implemented\n");
-        return E_NOTIMPL;
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!sink) return E_INVALIDARG;
+        Filled a;
+        std::vector<D2D1_TRIANGLE> t;
+        area(core, xf, tol, a);
+        HRESULT hr = tessellate(a, t);
+        if (FAILED(hr)) return hr;
+        if (!t.empty()) sink->AddTriangles(t.data(), (UINT32)t.size());
+        return S_OK;
     }
     /* nothing is written to the sink when the operation fails */
     HRESULT WINAPI CombineWithGeometry(ID2D1Geometry *g, UINT32 mode, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override

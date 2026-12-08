@@ -1,6 +1,6 @@
 /*
  * Direct2D (d2d1.dll): boolean operations on filled outlines, for ID2D1Geometry::CombineWithGeometry,
- * Outline and CompareWithGeometry.
+ * Outline, CompareWithGeometry and Tessellate.
  *
  * 1. The points go onto an integer grid (51 bits, far finer than the floats they come from), where every
  *    orientation test is exact: no epsilons, the same result on x64 and i386.
@@ -9,6 +9,8 @@
  * 3. A sweep in x gives each edge the winding numbers of both operands on its two sides. The edges with the
  *    result on exactly one side are its boundary; following them around gives simple loops, holes turning
  *    the other way.
+ * 4. Triangles: a second sweep adds diagonals between points of the boundary until no area has a notch to the
+ *    left or right (x-monotone pieces), and each piece is cut from left to right.
  * Outlines that would need too many pieces or comparisons (the crossings grow with the square of the input)
  * fail with E_OUTOFMEMORY.
  * Design: docs/arch/graphics.md, "Direct2D".
@@ -310,9 +312,9 @@ void Arrangement::boundary(UINT32 mode, std::vector<DirEdge> &out) const
 }
 
 /* follows the edges around the areas on their left: loop(points) for each way round. At a point where several
- * loops meet, the next edge is the first one clockwise from the edge that came in, so loops never cross; a loop
- * that comes through a point twice is given as two loops */
-template <class F> static void trace(const std::vector<GP> &pt, const std::vector<DirEdge> &edges, F loop)
+ * loops meet, the next edge is the first one clockwise from the edge that came in, so loops never cross.
+ * simple: a loop that comes through a point twice is given as two loops */
+template <class F> static void trace(const std::vector<GP> &pt, const std::vector<DirEdge> &edges, bool simple, F loop)
 {
     struct End { uint32_t at, edge; bool out; };
     std::vector<End> ends;
@@ -321,9 +323,11 @@ template <class F> static void trace(const std::vector<GP> &pt, const std::vecto
     auto dir = [&](const End &e) { return pt[e.out ? edges[e.edge].to : edges[e.edge].from] - pt[e.at]; };
     std::sort(ends.begin(), ends.end(), [&](const End &a, const End &b) {
         if (a.at != b.at) return a.at < b.at;
-        GP d = dir(a), e = dir(b);   /* counterclockwise from +x */
+        GP d = dir(a), e = dir(b);   /* counterclockwise from +x; a diagonal runs both ways: in before out */
         bool dh = d.y < 0 || (d.y == 0 && d.x < 0), eh = e.y < 0 || (e.y == 0 && e.x < 0);
-        return dh != eh ? eh : cross_sign(d, e) > 0;
+        if (dh != eh) return eh;
+        int c = cross_sign(d, e);
+        return c ? c > 0 : !a.out && b.out;
     });
     std::vector<uint32_t> next(edges.size(), NONE);
     for (size_t i = 0; i < ends.size();) {
@@ -336,24 +340,72 @@ template <class F> static void trace(const std::vector<GP> &pt, const std::vecto
         i = j;
     }
     std::vector<bool> used(edges.size());
-    std::vector<uint32_t> pos(pt.size(), NONE), chain;
+    std::vector<uint32_t> pos(simple ? pt.size() : 0, NONE), chain;
     for (uint32_t first = 0; first < edges.size(); first++) {
         uint32_t e = first;
         chain.clear();
         for (; e != NONE && !used[e]; e = next[e]) {
             used[e] = true;
             uint32_t v = edges[e].from;
-            if (pos[v] != NONE) {
+            if (simple && pos[v] != NONE) {
                 uint32_t from = pos[v];
                 loop(chain.data() + from, chain.size() - from);
                 for (size_t i = from; i < chain.size(); i++) pos[chain[i]] = NONE;
                 chain.resize(from);
             }
-            pos[v] = (uint32_t)chain.size();
+            if (simple) pos[v] = (uint32_t)chain.size();
             chain.push_back(v);
         }
         if (e == first && !chain.empty()) loop(chain.data(), chain.size());
-        for (uint32_t v : chain) pos[v] = NONE;
+        if (simple) for (uint32_t v : chain) pos[v] = NONE;
+    }
+}
+
+/* adds the diagonals (both ways) that make every area x-monotone: a point without an edge to its left or right
+ * inside an area is joined to the nearest point on that side */
+static void add_diagonals(const std::vector<GP> &pt, std::vector<DirEdge> &bound)
+{
+    std::vector<Edge> edges(bound.size());   /* boundary() keeps the order sweep() needs */
+    for (size_t i = 0; i < bound.size(); i++) edges[i] = { std::min(bound[i].from, bound[i].to), std::max(bound[i].from, bound[i].to), {}, {} };
+    /* for the area above an edge at the sweep's x: its last point, and whether that one still needs an edge to the right */
+    struct Last { uint32_t v; bool open; };
+    std::vector<Last> last(bound.size());
+    auto inside = [&](uint32_t e) { return e != NONE && bound[e].from < bound[e].to; };
+    auto connect = [&](uint32_t a, uint32_t b) { bound.push_back({ a, b }); bound.push_back({ b, a }); };
+    sweep(pt, edges, [&](uint32_t v, uint32_t lo, const uint32_t *ends, uint32_t n_ends, const uint32_t *starts, uint32_t n_starts) {
+        if (!n_ends && !n_starts) return;
+        if (inside(lo) && (!n_ends || last[lo].open)) connect(v, last[lo].v);
+        for (uint32_t i = 0; i < n_ends; i++) if (inside(ends[i]) && last[ends[i]].open) connect(v, last[ends[i]].v);
+        if (inside(lo)) last[lo] = { v, !n_starts };
+        for (uint32_t i = 0; i < n_starts; i++) if (inside(starts[i])) last[starts[i]] = { v, false };
+    });
+}
+
+/* cuts an x-monotone polygon (its inside on the left) into triangles: tri(a, b, c) */
+template <class F> static void cut_monotone(const std::vector<GP> &pt, const uint32_t *v, size_t n, F tri)
+{
+    struct Pos { uint32_t v; bool upper; };
+    std::vector<Pos> seq, stack;
+    size_t first = std::min_element(v, v + n) - v, fwd = 1, back = 1;
+    seq.push_back({ v[first], false });
+    while (seq.size() < n) {   /* both sides from left to right */
+        uint32_t l = v[(first + fwd) % n], u = v[(first + n - back) % n];
+        if (l <= u) { seq.push_back({ l, false }); fwd++; } else { seq.push_back({ u, true }); back++; }
+    }
+    for (size_t i = 0; i < n; i++) {
+        Pos p = seq[i];
+        if (i >= 2 && (p.upper != stack.back().upper || i == n - 1)) {   /* the other side sees everything left over */
+            for (size_t k = 1; k < stack.size(); k++) tri(p.v, stack[k - 1].v, stack[k].v);
+            stack.erase(stack.begin(), stack.end() - 1);
+        } else {
+            for (; stack.size() >= 2; stack.pop_back()) {
+                uint32_t a = stack[stack.size() - 2].v, b = stack.back().v;
+                int o = orient(pt[a], pt[b], pt[p.v]);
+                if (p.upper ? o >= 0 : o <= 0) break;
+                tri(p.v, a, b);
+            }
+        }
+        stack.push_back(p);
     }
 }
 
@@ -375,7 +427,7 @@ static void result_loops(const Arrangement &arr, UINT32 mode, std::vector<Poly> 
     std::vector<DirEdge> edges;
     arr.boundary(mode, edges);
     std::vector<GP> q;
-    trace(arr.pt, edges, [&](const uint32_t *v, size_t n) {
+    trace(arr.pt, edges, true, [&](const uint32_t *v, size_t n) {
         /* from the leftmost point, which is a corner; without the points in the middle of straight edges */
         size_t first = std::min_element(v, v + n) - v;
         q.clear();
@@ -422,6 +474,28 @@ HRESULT compare(const Filled &a, const Filled &b, UINT32 *relation)
     *relation = empty(D2D1_COMBINE_MODE_INTERSECT) ? D2D1_GEOMETRY_RELATION_DISJOINT
               : empty(D2D1_COMBINE_MODE_EXCLUDE) ? D2D1_GEOMETRY_RELATION_IS_CONTAINED
               : empty(REVERSE_EXCLUDE) ? D2D1_GEOMETRY_RELATION_CONTAINS : D2D1_GEOMETRY_RELATION_OVERLAP;
+    return S_OK;
+}
+
+HRESULT tessellate(const Filled &a, std::vector<D2D1_TRIANGLE> &out)
+{
+    const Filled *in[2] = { &a, nullptr };
+    Arrangement arr;
+    HRESULT hr = arr.build(in);
+    if (FAILED(hr)) return hr;
+    std::vector<DirEdge> edges;
+    arr.boundary(D2D1_COMBINE_MODE_UNION, edges);
+    add_diagonals(arr.pt, edges);
+    trace(arr.pt, edges, false, [&](const uint32_t *v, size_t n) {
+        cut_monotone(arr.pt, v, n, [&](uint32_t i, uint32_t j, uint32_t k) {
+            int o = orient(arr.pt[i], arr.pt[j], arr.pt[k]);
+            if (o < 0) std::swap(j, k);
+            Pt p = arr.to_float(arr.pt[i]), q = arr.to_float(arr.pt[j]), r = arr.to_float(arr.pt[k]);
+            /* no area, or none left in floats */
+            if (!o || ((double)q.x - p.x) * ((double)r.y - p.y) == ((double)q.y - p.y) * ((double)r.x - p.x)) return;
+            out.push_back({ { p.x, p.y }, { q.x, q.y }, { r.x, r.y } });
+        });
+    });
     return S_OK;
 }
 

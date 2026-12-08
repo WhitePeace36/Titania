@@ -1,7 +1,8 @@
 /*
  * Direct2D (d2d1.dll), shared between src/d2d1.cpp (factory, devices, brushes, bitmaps; with
  * src/d2d1_internal.h), src/d2d1_target.cpp (render targets, text), src/d2d1_geom.cpp (geometries,
- * flattening, stroking, the coverage rasterizer) and src/d2d1_clip.cpp (boolean operations).
+ * flattening, stroking, the coverage rasterizer) and src/d2d1_clip.cpp (boolean operations,
+ * triangles).
  * Design: docs/arch/graphics.md, "Direct2D".
  *
  * Interfaces have external linkage on purpose: Titania calls methods of application objects
@@ -275,6 +276,7 @@ constexpr size_t MAX_CLIP_POINTS = 1u << 21;
 struct Filled { std::vector<Poly> polys; bool nonzero = false; };
 HRESULT combine(const Filled &a, const Filled *b, UINT32 mode, std::vector<Poly> &out);   /* b NULL: a alone (union) */
 HRESULT compare(const Filled &a, const Filled &b, UINT32 *relation);   /* D2D1_GEOMETRY_RELATION of a to b */
+HRESULT tessellate(const Filled &a, std::vector<D2D1_TRIANGLE> &out);   /* they do not overlap, and turn the same way */
 
 struct StrokeProps {
     UINT32 start_cap = D2D1_CAP_STYLE_FLAT, end_cap = D2D1_CAP_STYLE_FLAT, dash_cap = D2D1_CAP_STYLE_FLAT, join = D2D1_LINE_JOIN_MITER;
