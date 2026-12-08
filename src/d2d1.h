@@ -1,8 +1,8 @@
 /*
  * Direct2D (d2d1.dll), shared between src/d2d1.cpp (factory, devices, brushes, bitmaps; with
  * src/d2d1_internal.h), src/d2d1_target.cpp (render targets, text), src/d2d1_geom.cpp (geometries,
- * flattening, stroking, the coverage rasterizer) and src/d2d1_clip.cpp (boolean operations,
- * triangles).
+ * flattening, stroking, the coverage rasterizer), src/d2d1_clip.cpp (boolean operations,
+ * triangles) and src/d2d1_mesh.cpp (meshes).
  * Design: docs/arch/graphics.md, "Direct2D".
  *
  * Interfaces have external linkage on purpose: Titania calls methods of application objects
@@ -176,6 +176,9 @@ struct ID2D1TessellationSink : tt::IUnknown {
     virtual void WINAPI AddTriangles(const D2D1_TRIANGLE *t, UINT32 n) = 0;
     virtual HRESULT WINAPI Close() = 0;
 };
+struct ID2D1Mesh : ID2D1Resource {
+    virtual HRESULT WINAPI Open(ID2D1TessellationSink **sink) = 0;
+};
 struct ID2D1StrokeStyle : ID2D1Resource {
     virtual UINT32 WINAPI GetStartCap() = 0;
     virtual UINT32 WINAPI GetEndCap() = 0;
@@ -295,6 +298,13 @@ bool stroke_props_of(ID2D1StrokeStyle *s, StrokeProps *out);   /* false: not a T
 struct Mask { int x0 = 0, y0 = 0, w = 0, h = 0; std::vector<uint8_t> a; };
 struct IRect { int l, t, r, b; };
 bool rasterize(const std::vector<Poly> &polys, bool nonzero, const IRect &clip, bool aliased, Mask &out);
+
+/* meshes (src/d2d1_mesh.cpp) */
+struct Factory;
+HRESULT create_mesh(Factory *f, tt::IUnknown **out);
+HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, const std::vector<D2D1_TRIANGLE> **out);   /* fails for what is not a closed mesh of f */
+bool rasterize_triangles(const std::vector<D2D1_TRIANGLE> &triangles, const Mat &m, const IRect &clip, Mask &count);   /* aliased; how many triangles cover each pixel */
+bool mask_layer(const Mask &count, int layer, Mask &out);   /* where the count is above layer; false: nowhere */
 
 /* bounds and hit tests */
 void poly_bounds(const std::vector<Poly> &polys, D2D1_RECT_F *r);

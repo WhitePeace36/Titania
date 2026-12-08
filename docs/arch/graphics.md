@@ -193,7 +193,7 @@ the factory. The effects framework and the shader compiler entry points return `
   GCN1 test machine (the test uses a fake device). The driver's own shader intrinsics
   (`IAmdExtD3DShaderIntrinsics`) answer `E_NOTIMPL`.
 
-## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_list.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_clip.cpp`, `src/d2d1_shaders.hlsl`)
+## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_list.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_clip.cpp`, `src/d2d1_mesh.cpp`, `src/d2d1_shaders.hlsl`)
 
 d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels on the GPU:
 - **Geometry** (`d2d1_geom.cpp`): paths (lines, Beziers, SVG-style arcs split into cubics of at
@@ -202,11 +202,16 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   rasteriser (exact coverage per pixel, one row at a time) turns polygons into an 8-bit mask;
   aliased mode samples pixel centres (top-left rule), like the shader's aliased shapes. Dashes are walked in double precision and only
   inside the visible area; past 2^20 dash transitions the stroke is drawn solid (FIXME).
-- **Boolean operations** (`d2d1_clip.cpp`: `CombineWithGeometry`, `Outline`, `CompareWithGeometry`, `Tessellate`): the flattened figures
-  go onto an integer grid (51 bits) with exact orientation tests, edges are cut until they only meet in end
-  points, a sweep labels them with both winding numbers, and the edges around the result are followed into
-  simple loops. `Tessellate` cuts the result into x-monotone pieces and those into triangles, without new points. The result has lines only (no Beziers). Limits: 2^20 edges after cutting and about a second of
-  comparisons, then `E_OUTOFMEMORY`; a point that is not finite is `D2DERR_BAD_NUMBER`. Tested in `tests/d2d1_geom.c`.
+- **Boolean operations** (`d2d1_clip.cpp`: `CombineWithGeometry`, `Outline`, `CompareWithGeometry`,
+  `Tessellate`): the flattened figures go onto an integer grid (51 bits) with exact orientation tests, edges
+  are cut until they only meet in end points, a sweep labels them with both winding numbers, and the edges
+  around the result are followed into simple loops (lines only, no Beziers). `Tessellate` cuts the result into
+  x-monotone pieces and those into triangles, without new points. Limits: 2^20 edges after cutting (about
+  140 MB) and about a second of comparisons, then `E_OUTOFMEMORY`; a point that is not finite is
+  `D2DERR_BAD_NUMBER`. Tested in `tests/d2d1_geom.c`.
+- **Meshes** (`d2d1_mesh.cpp`): `FillMesh` needs the aliased mode (`D2DERR_WRONG_STATE` otherwise). The
+  triangles are counted per pixel on the CPU; where n of them overlap the brush is blended n times, as
+  Direct3D would. Not cached.
 - **Fast paths**: axis-aligned rectangles, rounded rectangles and ellipses (under scale and
   translation) skip the mask: the pixel shader computes their coverage from a distance to the
   outline (aliased: pixel centres, top-left rule). Masks of `ID2D1Geometry` fills and strokes are
@@ -253,7 +258,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   drawn through the mask cache. `QueryInterface` refuses the next versions because most of their methods are missing.
   `ID2D1DeviceContext2` needs ink, gradient meshes, image sources, 3D lookup tables, metafiles and transformed image sources.
   Version 3 adds sprite batches, 4 SVG glyphs and colour bitmap glyphs, 5 SVG documents and `ID2D1ColorContext1`, 6 `BlendImage`.
-- Not implemented (FIXME, E_NOTIMPL): effects, meshes, printing, SVG, ink. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
+- Not implemented (FIXME, E_NOTIMPL): effects, printing, SVG, ink. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 

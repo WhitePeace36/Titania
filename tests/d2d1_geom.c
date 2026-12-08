@@ -1,5 +1,6 @@
 /* Direct2D's geometry operations (src/d2d1_clip.cpp, src/d2d1_geom.cpp): CombineWithGeometry and Outline into
- * sinks the program implements itself, CompareWithGeometry, Tessellate. Results are checked by area, bounds and point containment. */
+ * sinks the program implements itself, CompareWithGeometry, Tessellate; meshes, drawn on DXVK's D3D11 and read
+ * back (not with "d2d1_geom.exe nogpu"). Results are checked by area, bounds and point containment. */
 #define COBJMACROS
 #define CINTERFACE
 #include <stdio.h>
@@ -7,6 +8,8 @@
 #include <float.h>
 #include <windows.h>
 #include <initguid.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <d2d1.h>
 
 static int failures, checks;
@@ -532,7 +535,222 @@ static void test_random(void)
     ok(!bad && samples > 100000, "random: %d bad, %d samples", bad, samples);
 }
 
-int main(void)
+/* ---- meshes ---- */
+#define W 64
+static ID3D11Device *dev;
+static ID3D11DeviceContext *ctx;
+static DWORD pix[W][W];
+static ID2D1RenderTarget *target(ID2D1Factory *f, ID3D11Texture2D **tex)
+{
+    D3D11_TEXTURE2D_DESC d = { W, W, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
+    D2D1_RENDER_TARGET_PROPERTIES p = { D2D1_RENDER_TARGET_TYPE_DEFAULT, { DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT };
+    IDXGISurface *surf = NULL;
+    ID2D1RenderTarget *rt = NULL;
+    ID3D11Device_CreateTexture2D(dev, &d, NULL, tex);
+    ID3D11Texture2D_QueryInterface(*tex, &IID_IDXGISurface, (void **)&surf);
+    HRESULT hr = ID2D1Factory_CreateDxgiSurfaceRenderTarget(f, surf, &p, &rt);
+    ok(hr == S_OK && rt, "target: %#lx", hr);
+    REL(surf);
+    return rt;
+}
+static void readback(ID3D11Texture2D *t)
+{
+    D3D11_TEXTURE2D_DESC d = { W, W, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, { 1, 0 }, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0 };
+    ID3D11Texture2D *s = NULL;
+    D3D11_MAPPED_SUBRESOURCE m;
+    ID3D11Device_CreateTexture2D(dev, &d, NULL, &s);
+    ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)s, (ID3D11Resource *)t);
+    memset(pix, 0, sizeof pix);
+    HRESULT hr = ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)s, 0, D3D11_MAP_READ, 0, &m);
+    ok(hr == S_OK, "read back: %#lx", hr);
+    if (SUCCEEDED(hr)) {
+        for (int y = 0; y < W; y++) memcpy(pix[y], (BYTE *)m.pData + y * m.RowPitch, W * 4);
+        ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)s, 0);
+    }
+    REL(s);
+}
+static int red(int x, int y) { return pix[y][x] >> 16 & 0xff; }
+static ID2D1Mesh *mesh(ID2D1RenderTarget *rt, const D2D1_TRIANGLE *t, int n)
+{
+    ID2D1Mesh *m = NULL;
+    ID2D1TessellationSink *s = NULL;
+    HRESULT hr = rt->lpVtbl->CreateMesh(rt, &m);
+    ok(hr == S_OK && m, "CreateMesh: %#lx", hr);
+    m->lpVtbl->Open(m, &s);
+    if (n) s->lpVtbl->AddTriangles(s, t, n);
+    hr = s->lpVtbl->Close(s);
+    ok(hr == S_OK, "mesh: %#lx", hr);
+    REL(s);
+    return m;
+}
+/* one FillMesh between BeginDraw and EndDraw on black; EndDraw's result */
+static HRESULT draw(ID2D1RenderTarget *rt, ID2D1Mesh *m, ID2D1Brush *b, D2D1_ANTIALIAS_MODE aa)
+{
+    D2D1_COLOR_F black = { 0, 0, 0, 1 };
+    ID2D1RenderTarget_SetAntialiasMode(rt, aa);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_Clear(rt, &black);
+    rt->lpVtbl->FillMesh(rt, m, b);
+    return ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+}
+static int has_iface(void *obj, REFIID iid)
+{
+    IUnknown *u = NULL;
+    HRESULT hr = IUnknown_QueryInterface((IUnknown *)obj, iid, (void **)&u);
+    if (u) REL(u);
+    ok(u ? hr == S_OK : hr == E_NOINTERFACE, "QueryInterface: %#lx %p", hr, u);
+    return u != NULL;
+}
+static void test_mesh_object(ID2D1RenderTarget *rt)
+{
+    ID2D1Mesh *m = NULL;
+    ID2D1TessellationSink *s = NULL, *s2 = (void *)1;
+    ID2D1Factory *f = NULL;
+    HRESULT hr = rt->lpVtbl->CreateMesh(rt, &m);
+    ok(hr == S_OK && m, "CreateMesh: %#lx", hr);
+    if (!m) return;
+    ok(has_iface(m, &IID_ID2D1Resource) && has_iface(m, &IID_ID2D1Mesh) && !has_iface(m, &IID_ID2D1TessellationSink), "the mesh's interfaces");
+    ID2D1Resource_GetFactory((ID2D1Resource *)m, &f);
+    ok(f == factory, "the mesh's factory");
+    REL(f);
+    hr = m->lpVtbl->Open(m, &s);
+    ok(hr == S_OK && s, "Open: %#lx", hr);
+    ok(has_iface(s, &IID_ID2D1TessellationSink) && !has_iface(s, &IID_ID2D1Mesh), "the sink's interfaces");
+    hr = m->lpVtbl->Open(m, &s2);
+    ok(hr == D2DERR_WRONG_STATE && !s2, "Open twice: %#lx %p", hr, s2);
+    hr = s->lpVtbl->Close(s);
+    ok(hr == S_OK, "Close without triangles: %#lx", hr);
+    hr = s->lpVtbl->Close(s);
+    ok(hr == D2DERR_WRONG_STATE, "Close twice: %#lx", hr);
+    REL(s);
+    s2 = (void *)1;
+    hr = m->lpVtbl->Open(m, &s2);
+    ok(hr == D2DERR_WRONG_STATE && !s2, "Open after Close: %#lx %p", hr, s2);
+    ok(REL(m) == 0, "the mesh is still referenced");
+}
+static void test_mesh(void)
+{
+    /* a square of two triangles that turn opposite ways */
+    static const D2D1_TRIANGLE square[2] = { { { 10, 10 }, { 30, 10 }, { 30, 30 } }, { { 10, 10 }, { 10, 30 }, { 30, 30 } } };
+    static const D2D1_TRIANGLE overlap[2] = { { { 10, 10 }, { 50, 10 }, { 10, 50 } }, { { 10, 10 }, { 30, 10 }, { 10, 30 } } };
+    static const D2D1_TRIANGLE odd[4] = { { { NAN, 0 }, { 60, 0 }, { 60, 60 } }, { { 0, 0 }, { INFINITY, 0 }, { 60, 60 } }, { { 5, 5 }, { 5, 5 }, { 40, 40 } },
+                                          { { -1e30f, -1e30f }, { 1e30f, -1e30f }, { 0, 20 } } };
+    ID3D11Texture2D *tex = NULL, *tex2 = NULL;
+    ID2D1RenderTarget *rt = target(factory, &tex), *rt2 = target(factory2, &tex2);
+    if (!rt || !rt2) return;
+    test_mesh_object(rt);
+    ID2D1SolidColorBrush *full = NULL, *half = NULL;
+    D2D1_COLOR_F c = { 1, 0, 0, 1 }, black = { 0, 0, 0, 1 };
+    ID2D1RenderTarget_CreateSolidColorBrush(rt, &c, NULL, &full);
+    c.a = .5f;
+    ID2D1RenderTarget_CreateSolidColorBrush(rt, &c, NULL, &half);
+    ID2D1Brush *F = (ID2D1Brush *)full, *H = (ID2D1Brush *)half;
+
+    ID2D1Mesh *m = mesh(rt, square, 2);
+    HRESULT hr = draw(rt, m, H, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == S_OK, "FillMesh: %#lx", hr);
+    readback(tex);
+    int wrong = 0;   /* every pixel once, also on the common edge */
+    for (int y = 0; y < W; y++) for (int x = 0; x < W; x++) wrong += abs(red(x, y) - (x >= 10 && x < 30 && y >= 10 && y < 30 ? 128 : 0)) > 1;
+    ok(!wrong, "square: %d wrong pixels", wrong);
+    /* transform, DPI and clip */
+    D2D1_MATRIX_3X2_F shift = { 1, 0, 0, 1, -5, 0 }, identity = { 1, 0, 0, 1, 0, 0 };
+    D2D1_RECT_F clip = { 0, 0, 20, 64 };
+    ID2D1RenderTarget_SetTransform(rt, &shift);
+    ID2D1RenderTarget_SetDpi(rt, 192, 192);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_Clear(rt, &black);
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &clip, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->lpVtbl->FillMesh(rt, m, F);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    ID2D1RenderTarget_SetDpi(rt, 96, 96);
+    readback(tex);
+    wrong = 0;   /* 5..25 x 10..30 up to x = 15 (the clip moves with the transform), twice as big */
+    for (int y = 0; y < W; y++) for (int x = 0; x < W; x++) wrong += red(x, y) != (x >= 10 && x < 30 && y >= 20 && y < 60 ? 255 : 0);
+    ok(hr == S_OK && !wrong, "transform and clip: %#lx, %d wrong pixels", hr, wrong);
+
+    /* not aliased, no mesh, a foreign object, no brush, the mesh of another factory: EndDraw's error, nothing drawn */
+    hr = draw(rt, m, F, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    ok(hr == D2DERR_WRONG_STATE, "antialiased: %#lx", hr);
+    readback(tex);
+    ok(!red(20, 20), "antialiased: drawn");
+    hr = draw(rt, NULL, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == E_INVALIDARG, "no mesh: %#lx", hr);
+    hr = draw(rt, (ID2D1Mesh *)&foreign_obj, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == E_INVALIDARG && foreign_refs == 1, "foreign mesh: %#lx, %d references", hr, foreign_refs);
+    hr = draw(rt, m, NULL, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == E_INVALIDARG, "no brush: %#lx", hr);
+    ID2D1Mesh *m2 = mesh(rt2, square, 2);
+    hr = draw(rt, m2, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == D2DERR_WRONG_FACTORY, "another factory's mesh: %#lx", hr);
+    REL(m2);
+    /* not closed: new, open, its sink released */
+    ID2D1TessellationSink *s = NULL;
+    rt->lpVtbl->CreateMesh(rt, &m2);
+    hr = draw(rt, m2, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == D2DERR_WRONG_STATE, "new mesh: %#lx", hr);
+    m2->lpVtbl->Open(m2, &s);
+    s->lpVtbl->AddTriangles(s, square, 2);
+    hr = draw(rt, m2, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == D2DERR_WRONG_STATE, "open mesh: %#lx", hr);
+    REL(s);
+    hr = draw(rt, m2, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == D2DERR_WRONG_STATE, "mesh never closed: %#lx", hr);
+    hr = m2->lpVtbl->Open(m2, &s);
+    ok(hr == D2DERR_WRONG_STATE && !s, "Open after that: %#lx", hr);
+    REL(m2);
+    REL(m);
+
+    /* every triangle is drawn for itself */
+    m = mesh(rt, overlap, 2);
+    hr = draw(rt, m, H, D2D1_ANTIALIAS_MODE_ALIASED);
+    readback(tex);
+    ok(hr == S_OK && abs(red(15, 15) - 191) <= 2 && abs(red(35, 15) - 128) <= 1 && !red(45, 45), "overlap: %#lx, %d %d %d", hr, red(15, 15), red(35, 15), red(45, 45));
+    REL(m);
+    /* numbers that are none, no area, far outside; no triangles at all */
+    m = mesh(rt, odd, 4);
+    hr = draw(rt, m, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    readback(tex);
+    ok(hr == S_OK && !red(50, 40) && !red(30, 30) && red(1, 1) == 255, "odd triangles: %#lx, %d %d %d", hr, red(50, 40), red(30, 30), red(1, 1));
+    REL(m);
+    m = mesh(rt, NULL, 0);
+    hr = draw(rt, m, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == S_OK, "empty mesh: %#lx", hr);
+    REL(m);
+
+    /* a tessellated ring covers the same pixels as the geometry itself, each once */
+    static DWORD want[W][W];
+    ID2D1Geometry *out = ellipse(32, 32, 29.3f, 25.1f), *in = ellipse(30, 31, 12.2f, 15.7f);
+    ID2D1PathGeometry *ring = (ID2D1PathGeometry *)open_path();
+    ID2D1GeometrySink *gs = NULL;
+    ID2D1PathGeometry_Open(ring, &gs);
+    out->lpVtbl->CombineWithGeometry(out, in, D2D1_COMBINE_MODE_EXCLUDE, NULL, .1f, (ID2D1SimplifiedGeometrySink *)gs);
+    ID2D1GeometrySink_Close(gs);
+    REL(gs);
+    rt->lpVtbl->CreateMesh(rt, &m);
+    m->lpVtbl->Open(m, &s);
+    hr = G(ring)->lpVtbl->Tessellate(G(ring), NULL, .1f, s);
+    ok(hr == S_OK && s->lpVtbl->Close(s) == S_OK, "Tessellate into a mesh: %#lx", hr);
+    REL(s);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_Clear(rt, &black);
+    ID2D1RenderTarget_FillGeometry(rt, G(ring), H, NULL);
+    hr = ID2D1RenderTarget_EndDraw(rt, NULL, NULL);
+    readback(tex);
+    memcpy(want, pix, sizeof pix);
+    ok(hr == S_OK && red(5, 32) && !red(30, 31), "the ring as a geometry: %#lx", hr);
+    hr = draw(rt, m, H, D2D1_ANTIALIAS_MODE_ALIASED);
+    readback(tex);
+    wrong = 0;
+    for (int y = 0; y < W; y++) for (int x = 0; x < W; x++) wrong += pix[y][x] != want[y][x];
+    ok(hr == S_OK && wrong <= 2, "the ring as a mesh: %#lx, %d other pixels", hr, wrong);   /* a centre may lie on the rounded outline */
+    void *done[] = { m, out, in, ring, full, half, rt, rt2, tex, tex2 };
+    for (int i = 0; i < (int)ARRAYSIZE(done); i++) REL(done[i]);
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory);
@@ -545,6 +763,15 @@ int main(void)
     test_compare();
     test_tessellate();
     test_random();
+    if (argc < 2 || strcmp(argv[1], "nogpu")) {
+        hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx);
+        ok(hr == S_OK, "D3D11CreateDevice: %#lx", hr);
+        if (SUCCEEDED(hr)) {
+            test_mesh();
+            REL(ctx);
+            REL(dev);
+        }
+    }
     REL(factory2);
     REL(factory);
     printf("%d checks, %d failures\n%s\n", checks, failures, failures ? "D2D1 GEOM FAIL" : "D2D1 GEOM OK");

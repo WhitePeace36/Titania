@@ -1272,7 +1272,9 @@ wayland_tests() {  # compositor-label
     if have_dll d3d11.dll && have_dll dxgi.dll; then
         run "d2d1 (Direct2D on DXVK: geometry, shapes, brushes, bitmaps, paths, strokes, layers, text, DXGI/context/DC/WIC/HWND targets)" "D2D1 OK" env TITANIA_STRICT=1 ../titania d2d1.exe
     else run "d2d1 (Direct2D without a GPU: factory, geometry, matrices)" "D2D1 OK" env TITANIA_STRICT=1 ../titania d2d1.exe nogpu; fi
-    run "d2d1_geom (Direct2D geometry operations: combine, outline, compare, tessellate)" "D2D1 GEOM OK" env TITANIA_STRICT=1 ../titania d2d1_geom.exe
+    if have_dll d3d11.dll && have_dll dxgi.dll; then
+        run "d2d1_geom (Direct2D geometry operations: combine, outline, compare, tessellate; meshes on DXVK)" "D2D1 GEOM OK" env TITANIA_STRICT=1 ../titania d2d1_geom.exe
+    else run "d2d1_geom (Direct2D geometry operations without a GPU)" "D2D1 GEOM OK" env TITANIA_STRICT=1 ../titania d2d1_geom.exe nogpu; fi
     # the same draw-heavy workload on every DXVK front end (d3d10.dll is Titania's, over d3d10core)
     if have_dll d3d8.dll && have_dll d3d9.dll && have_dll d3d10core.dll && have_dll d3d11.dll; then
         for api in d3d8 d3d9 d3d10 d3d11; do
