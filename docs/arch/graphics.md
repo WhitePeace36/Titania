@@ -214,8 +214,10 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   extend modes). Coverage comes from a mask (R8 1024x1024, tiled), the glyph atlas, an analytic
   shape or nothing, times an optional analytic clip. sRGB and FP16 targets store linear light:
   the shader converts D2D's sRGB colours (blending is then linear). `PushLayer` draws into a pooled target-sized
-  texture that PopLayer composites with the layer's opacity, geometric mask and content bounds
-  (opacity brushes: FIXME). The shaders are SM4 DXBC checked in as
+  texture that PopLayer composites with the layer's opacity, geometric mask, content bounds and opacity
+  brush (copied at PushLayer, with its transform). Opacity brushes (FillGeometry, layers) and `FillOpacityMask`
+  use a second pixel shader, `ps_op`: the brush times the alpha of a second brush; the batch switches to it
+  only around such a draw, and a solid opacity brush is just a factor. The shaders are SM4 DXBC checked in as
   `d2d1_shaders.h` (`make d2d1-shaders`, vkd3d-compiler); nothing compiles at run time.
 - **Batching**: draws are recorded per device (constants, texture uploads, target switches) and
   submitted at EndDraw/Flush, before a bitmap is read or written, or when the batch is full. On an
@@ -234,8 +236,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - **Text**: glyph outlines come from `IDWriteFontFace::GetGlyphRunOutline` (into the atlas, or
   filled like any geometry). DrawText/DrawTextLayout go through DirectWrite's text layouts and an
   `IDWriteTextRenderer`, called only through COM interfaces.
-- Not implemented (FIXME, E_NOTIMPL): effects, command lists, image brushes, meshes, opacity
-  masks, colour contexts, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
+- Not implemented (FIXME, E_NOTIMPL): effects, command lists, image brushes, meshes, colour contexts, printing, SVG, ink, `CombineWithGeometry`/`Outline`/`Tessellate`/
   `CompareWithGeometry`. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)

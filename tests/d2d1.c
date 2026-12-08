@@ -1076,6 +1076,205 @@ static void test_glyph_atlas(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
 }
 
 /* sRGB and half-float targets store linear light: colours are converted, blending is linear */
+static ID2D1Bitmap *bitmap_fmt(ID2D1RenderTarget *rt, UINT w, UINT h, const void *bits, UINT pitch, DXGI_FORMAT fmt, D2D1_ALPHA_MODE alpha)
+{
+    D2D1_BITMAP_PROPERTIES bp = { { fmt, alpha }, 96, 96 };
+    D2D1_SIZE_U sz = { w, h };
+    ID2D1Bitmap *b = NULL;
+    HRESULT hr = ID2D1RenderTarget_CreateBitmap(rt, sz, bits, pitch, &bp, &b);
+    ok(hr == S_OK && b, "CreateBitmap: %#lx", hr);
+    return b;
+}
+static ID2D1Bitmap *bitmap(ID2D1RenderTarget *rt, UINT w, UINT h, const DWORD *bits)
+{ return bitmap_fmt(rt, w, h, bits, w * 4, DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED); }
+
+/* opacity brushes in FillGeometry and layers, FillOpacityMask */
+static void test_opacity(ID2D1RenderTarget *rt, ID3D11Texture2D *tex)
+{
+    HRESULT hr;
+    ID2D1DeviceContext *dc = NULL;
+    ID2D1RenderTarget_QueryInterface(rt, &IID_ID2D1DeviceContext, (void **)&dc);
+    ID2D1SolidColorBrush *white = solid(rt, 1, 1, 1, 1), *half = solid(rt, 0, 0, 0, 0.5f), *red = solid(rt, 1, 0, 0, 1);
+    DWORD green = 0xff00ff00, two_px[2] = { 0xffffffff, 0x40404040 };
+    ID2D1Bitmap *gb = bitmap(rt, 1, 1, &green), *ab = bitmap(rt, 2, 1, two_px);
+    ID2D1Bitmap *xb = bitmap_fmt(rt, 2, 1, two_px, 8, DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
+    ID2D1BitmapBrush *gbr = NULL, *abr = NULL, *xbr = NULL;
+    D2D1_BITMAP_BRUSH_PROPERTIES near_props = { D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+    D2D1_BRUSH_PROPERTIES wide = { 1, { 16, 0, 0, 16, 0, 0 } };
+    RT_BMB(rt, gb, &near_props, NULL, &gbr);
+    RT_BMB(rt, ab, &near_props, &wide, &abr);
+    RT_BMB(rt, xb, &near_props, &wide, &xbr);
+    D2D1_GRADIENT_STOP stops[2] = { { 0, { 1, 1, 1, 0 } }, { 1, { 1, 1, 1, 1 } } }, step[4] = { { 0, { 0, 0, 0, 1 } }, { 0.5f, { 0, 0, 0, 1 } }, { 0.5f, { 0, 0, 0, 0 } }, { 1, { 0, 0, 0, 0 } } };
+    ID2D1GradientStopCollection *gs = NULL, *ss = NULL;
+    RT_GSC(rt, stops, 2, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &gs);
+    RT_GSC(rt, step, 4, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, &ss);
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES lp = { { 0, 0 }, { 32, 0 } };
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES rp = { { 16, 56 }, { 0, 0 }, 16, 16 };
+    ID2D1LinearGradientBrush *lin = NULL, *lstep = NULL;
+    ID2D1RadialGradientBrush *rad = NULL;
+    ID2D1RenderTarget_CreateLinearGradientBrush(rt, &lp, NULL, gs, &lin);
+    ID2D1RenderTarget_CreateLinearGradientBrush(rt, &lp, NULL, ss, &lstep);
+    ID2D1RenderTarget_CreateRadialGradientBrush(rt, &rp, NULL, gs, &rad);
+    ID2D1RectangleGeometry *geo[6];
+    for (int i = 0; i < 6; i++) {
+        D2D1_RECT_F r = { i == 5 ? 32 : 0, i == 5 ? 0 : i * 12, i == 5 ? 64 : 32, i == 5 ? 12 : i * 12 + (i == 4 ? 16 : 12) };
+        ID2D1Factory_CreateRectangleGeometry(factory, &r, &geo[i]);
+    }
+    /* three frames: drawn directly, from a new cached mask, from the cache */
+    for (int pass = 0; pass < 3; pass++) {
+        ID2D1RenderTarget_BeginDraw(rt);
+        clear(rt, 0, 0, 0, 1);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[0], (ID2D1Brush *)gbr, (ID2D1Brush *)abr);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[1], (ID2D1Brush *)gbr, (ID2D1Brush *)half);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[2], (ID2D1Brush *)gbr, (ID2D1Brush *)lin);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[3], (ID2D1Brush *)gbr, (ID2D1Brush *)xbr);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[4], (ID2D1Brush *)gbr, (ID2D1Brush *)rad);
+        ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[5], (ID2D1Brush *)gbr, NULL);   /* the plain shader is back */
+        hr = end(rt);
+        ok(hr == S_OK, "opacity brushes, pass %d: %#lx", pass, hr);
+        readback(tex);
+        ok_px(4, 4, 0xff00ff00, 2);       /* bitmap: alpha 1 */
+        ok_px(28, 4, 0xff004000, 2);      /* alpha 0x40 */
+        ok_px(10, 18, 0xff008000, 2);     /* solid: only its alpha counts */
+        ok_px(16, 30, 0xff008400, 4);     /* linear: 16.5/32 */
+        ok_px(2, 30, 0xff001400, 4);
+        ok_px(4, 42, 0xff00ff00, 2);      /* alpha ignored: opaque */
+        ok_px(28, 42, 0xff00ff00, 2);
+        ok_px(16, 56, 0xff000b00, 4);     /* radial: 0.7/16 from the centre */
+        ok_px(28, 56, 0xff00c700, 4);     /* 12.5/16 */
+        ok_px(40, 4, 0xff00ff00, 2);
+    }
+    /* the opacity brush's opacity counts too; a null bitmap paints nothing */
+    ID2D1BitmapBrush *none = NULL;
+    RT_BMB(rt, NULL, NULL, NULL, &none);
+    ID2D1LinearGradientBrush_SetOpacity(lstep, 0.5f);
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[0], (ID2D1Brush *)gbr, (ID2D1Brush *)lstep);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[1], (ID2D1Brush *)gbr, (ID2D1Brush *)none);
+    ok(end(rt) == S_OK, "opacity of the opacity brush");
+    readback(tex);
+    ok_px(4, 4, 0xff008000, 2);
+    ok_px(28, 4, 0xff000000, 2);
+    ok_px(4, 18, 0xff000000, 2);
+    ID2D1LinearGradientBrush_SetOpacity(lstep, 1);
+    /* only bitmap brushes take an opacity brush */
+    D2D1_TAG t1 = 0, t2 = 0;
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_SetTags(rt, 3, 4);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)geo[0], (ID2D1Brush *)white, (ID2D1Brush *)abr);
+    ID2D1RenderTarget_SetTags(rt, 0, 0);
+    hr = ID2D1RenderTarget_EndDraw(rt, &t1, &t2);
+    ok(hr == D2DERR_INCOMPATIBLE_BRUSH_TYPES && t1 == 3 && t2 == 4, "solid brush with an opacity brush: %#lx", hr);
+
+    /* FillOpacityMask */
+    BYTE mbits[8] = { 0xff, 0, 0, 0, 0x80, 0xff, 0, 0 };   /* 2x2, pitch 4 */
+    ID2D1Bitmap *mask = bitmap_fmt(rt, 2, 2, mbits, 4, DXGI_FORMAT_A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    D2D1_RECT_F dst = { 8, 8, 10, 10 }, big = { 32, 32, 64, 64 }, one = { 0, 1, 1, 2 };
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1RenderTarget_FillOpacityMask(rt, mask, (ID2D1Brush *)red, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dst, NULL);
+    ID2D1RenderTarget_FillOpacityMask(rt, mask, (ID2D1Brush *)lin, D2D1_OPACITY_MASK_CONTENT_TEXT_NATURAL, NULL, NULL);
+    ID2D1RenderTarget_FillOpacityMask(rt, mask, (ID2D1Brush *)white, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &big, &one);
+    if (dc) {
+        D2D1_RECT_F d2 = { 20, 8, 22, 10 };
+        dc->lpVtbl->FillOpacityMask(dc, mask, (ID2D1Brush *)red, &d2, NULL);
+    }
+    hr = end(rt);
+    ok(hr == S_OK, "FillOpacityMask: %#lx", hr);
+    readback(tex);
+    for (int x = 8; x <= 20; x += 12) {
+        if (x == 20 && !dc) break;
+        ok_px(x, 8, 0xffff0000, 2);
+        ok_px(x + 1, 8, 0xff000000, 2);
+        ok_px(x, 9, 0xff800000, 2);
+        ok_px(x + 1, 9, 0xffff0000, 2);
+        ok_px(x + 2, 9, 0xff000000, 2);
+        ok_px(x - 1, 8, 0xff000000, 2);
+    }
+    ok_px(1, 1, 0xff0c0c0c, 3);           /* gradient brush at 1.5/32 through a full mask pixel */
+    ok_px(2, 2, 0xff000000, 2);
+    ok_px(48, 60, 0xff808080, 0x30);      /* the stretched lower left mask pixel */
+    ok_px(30, 48, 0xff000000, 2);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_FillOpacityMask(rt, mask, (ID2D1Brush *)red, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dst, NULL);
+    hr = end(rt);
+    ok(hr == D2DERR_WRONG_STATE, "FillOpacityMask without the aliased mode: %#lx", hr);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_FillOpacityMask(rt, mask, (ID2D1Brush *)red, 9, &dst, NULL);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "FillOpacityMask with a bad content: %#lx", hr);
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_FillOpacityMask(rt, NULL, (ID2D1Brush *)red, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &dst, NULL);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "FillOpacityMask without a mask: %#lx", hr);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    /* layers: the opacity brush is taken as it is at PushLayer, in the space of its transform */
+    ID2D1Layer *layer = NULL;
+    ID2D1RenderTarget_CreateLayer(rt, NULL, &layer);
+    D2D1_LAYER_PARAMETERS ly = { { -INFINITY, -INFINITY, INFINITY, INFINITY }, NULL, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 1, (ID2D1Brush *)lstep, D2D1_LAYER_OPTIONS_NONE };
+    D2D1_MATRIX_3X2_F shift = { 1, 0, 0, 1, 32, 0 };
+    D2D1_RECT_F all = { 0, 0, 64, 64 };
+    ID2D1EllipseGeometry *circle = NULL;
+    D2D1_ELLIPSE e = { { 48, 48 }, 8, 8 };
+    ID2D1Factory_CreateEllipseGeometry(factory, &e, &circle);
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 0, 0, 0, 1);
+    D2D1_RECT_F top = { 0, 0, 64, 32 };
+    ID2D1RenderTarget_PushAxisAlignedClip(rt, &top, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1RenderTarget_SetTransform(rt, &shift);
+    ID2D1RenderTarget_PushLayer(rt, &ly, layer);
+    ID2D1RenderTarget_SetTransform(rt, &identity);
+    ID2D1LinearGradientBrush_SetOpacity(lstep, 0);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)white);
+    ID2D1RenderTarget_PopLayer(rt);
+    ID2D1LinearGradientBrush_SetOpacity(lstep, 1);
+    ID2D1RenderTarget_PopAxisAlignedClip(rt);
+    ly.geometricMask = (ID2D1Geometry *)circle;   /* with a geometric mask and a solid opacity brush */
+    ly.opacityBrush = (ID2D1Brush *)half;
+    ly.opacity = 0.5f;
+    ID2D1RenderTarget_PushLayer(rt, &ly, layer);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)white);
+    ID2D1RenderTarget_PopLayer(rt);
+    ly.opacityBrush = (ID2D1Brush *)lstep;        /* and a gradient whose edge (x = 16) is left of it */
+    ly.opacity = 1;
+    ID2D1RenderTarget_PushLayer(rt, &ly, layer);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)red);
+    ID2D1RenderTarget_PopLayer(rt);
+    hr = end(rt);
+    ok(hr == S_OK, "layers with opacity brushes: %#lx", hr);
+    readback(tex);
+    ok_px(8, 8, 0xffffffff, 2);           /* clamped left of the shifted gradient */
+    ok_px(40, 8, 0xffffffff, 2);          /* 8/32 */
+    ok_px(56, 8, 0xff000000, 2);          /* 24/32 */
+    ok_px(40, 34, 0xff000000, 2);
+    ok_px(48, 48, 0xff404040, 2);
+    ok_px(36, 36, 0xff000000, 2);
+    ly.opacityBrush = (ID2D1Brush *)circle;       /* not a brush */
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushLayer(rt, &ly, layer);
+    hr = end(rt);
+    ok(hr == E_INVALIDARG, "a geometry as the opacity brush: %#lx", hr);
+    ly.opacityBrush = NULL;
+    ID2D1RenderTarget_BeginDraw(rt);
+    ID2D1RenderTarget_PushLayer(rt, &ly, layer);  /* the failed push did not keep the layer */
+    ID2D1RenderTarget_PopLayer(rt);
+    hr = end(rt);
+    ok(hr == S_OK, "layer after the failed push: %#lx", hr);
+
+    /* nobody keeps the brushes or bitmaps */
+    ID2D1Bitmap_Release(gb); ID2D1Bitmap_Release(ab); ID2D1Bitmap_Release(xb);
+    ok(ID2D1BitmapBrush_Release(gbr) == 0 && ID2D1BitmapBrush_Release(abr) == 0 && ID2D1BitmapBrush_Release(xbr) == 0, "brushes freed");
+    ok(ID2D1Bitmap_Release(mask) == 0 && ID2D1LinearGradientBrush_Release(lstep) == 0, "mask and gradient brush freed");
+    for (int i = 0; i < 6; i++) ID2D1RectangleGeometry_Release(geo[i]);
+    REL(none); REL(lin); REL(rad); REL(gs); REL(ss); REL(layer); REL(circle); REL(white); REL(half); REL(red);
+    if (dc) REL(dc);
+}
+
 static float half_to_float(WORD h)
 {
     int e = (h >> 10) & 31, m = h & 1023;
@@ -1173,6 +1372,7 @@ static void test_dxgi_target(void)
     test_text(rt, tex);
     test_regressions(rt, tex);
     test_glyph_atlas(rt, tex);
+    test_opacity(rt, tex);
 
     /* DPI: 192 halves the size in DIPs and doubles what is drawn */
     ID2D1RenderTarget_SetDpi(rt, 192, 192);

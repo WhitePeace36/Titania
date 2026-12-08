@@ -106,6 +106,9 @@ inline void tex_desc(void *tex, TEX2D_DESC *d) { call<void>(tex, 10, d); }
 /* ID3D11DeviceContext */
 inline void vs_cb(void *c, void *b) { call<void>(c, 7, (UINT)0, (UINT)1, &b); }
 inline void ps_srv(void *c, void *a, void *b) { void *v[2] = { a, b }; call<void>(c, 8, (UINT)0, (UINT)2, v); }
+/* what the opacity shader adds: the second brush's constants, texture and sampler */
+inline void ps_opacity(void *c, void *cb, void *srv, void *samp)
+{ call<void>(c, 16, (UINT)1, (UINT)1, &cb); call<void>(c, 8, (UINT)3, (UINT)1, &srv); call<void>(c, 10, (UINT)1, (UINT)1, &samp); }
 inline void ps_shader(void *c, void *s) { call<void>(c, 9, s, (void *)nullptr, (UINT)0); }
 inline void ps_sampler(void *c, void *s) { call<void>(c, 10, (UINT)0, (UINT)1, &s); }
 inline void vs_shader(void *c, void *s) { call<void>(c, 11, s, (void *)nullptr, (UINT)0); }
@@ -486,6 +489,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
     Factory *factory;
     void *dev = nullptr, *ctx = nullptr, *ctx1 = nullptr, *state = nullptr;
     void *vs = nullptr, *ps = nullptr, *rs = nullptr, *cb = nullptr, *mask = nullptr, *mask_srv = nullptr;
+    void *ps_op = nullptr, *cb_op = nullptr;   /* draws with an opacity brush (made on first use) */
     void *blend[5] = {};                 /* D2D1_PRIMITIVE_BLEND: source over, copy, min, add, max */
     void *samplers[2][3][3] = {};        /* [linear][address u][address v] */
     bool own;                            /* our device: no application state to keep */
@@ -499,7 +503,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
      * resources (Windows' Direct2D batches the same way). On the application's device that is one
      * state swap per batch, and D3D11 calls of the application between two D2D calls only ever see
      * its own state. */
-    enum { C_TARGET, C_CLEAR, C_UPDATE, C_DRAW };
+    enum { C_TARGET, C_CLEAR, C_UPDATE, C_DRAW, C_OPACITY, C_OPACITY_END };
     struct Cmd { UINT op; void *res, *srv, *samp, *mask; int x0, y0, x1, y1; UINT blend, inst; size_t off, len; float col[4]; };
     std::vector<Cmd> cmds;
     std::vector<uint8_t> data;
@@ -529,6 +533,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
         bound = nullptr;
     }
     void setup_pipeline();
+    bool opacity_pipeline();
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
     /* glyph atlas (shelf packed; emptied when full) and the instance buffer of glyph quads */
@@ -587,7 +592,7 @@ struct Device final : tt::Com<Device, ID2D1Device> {
     ~Device()
     {
         if (factory->idev == this) factory->idev = nullptr;
-        for (void *p : { state, vs, ps, rs, cb, mask, mask_srv, blend[0], blend[1], blend[2], blend[3], blend[4] }) d3d::release(p);
+        for (void *p : { state, vs, ps, ps_op, cb_op, rs, cb, mask, mask_srv, blend[0], blend[1], blend[2], blend[3], blend[4] }) d3d::release(p);
         for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);
         drop_cmds();
         atlas_reset();
@@ -850,6 +855,7 @@ HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitc
                              UINT32 options, Bitmap **out);
 HRESULT bitmap_wrap(Device *d, void *tex, D2D1_PIXEL_FORMAT pf, float dx, float dy, Bitmap **out);
 BrushCore *brush_core(ID2D1Brush *b);
+ID2D1Brush *brush_clone(const BrushCore &c);
 HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 gamma, UINT32 extend, GradientStops **out);
 bool format_ok(const D2D1_PIXEL_FORMAT &pf);
 HRESULT make_device(Factory *f, void *d3d_dev, bool own, Device **out);

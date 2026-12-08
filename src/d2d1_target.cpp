@@ -16,6 +16,8 @@ struct ClipEntry {
     float opacity = 1;
     bool has_mask = false;
     Mask mask;
+    ID2D1Brush *opacity_brush = nullptr;   /* a snapshot, with the device transform PushLayer was called under */
+    Mat brush_xf = IDENTITY;
 };
 static tt::IUnknown *dwrite_factory()
 {
@@ -49,6 +51,9 @@ struct RT {
     HRESULT error = S_OK;
     std::vector<ClipEntry> clips;
     std::vector<Bitmap *> pool;   /* layer textures */
+    bool opacity = false;   /* the current draw has an opacity brush: */
+    Params op;
+    void *op_srv, *op_samp;
     /* HWND */
     HWND hwnd = nullptr;
     void *swapchain = nullptr;
@@ -125,6 +130,10 @@ struct RT {
         p.misc[2] = fmt_linear(target->pf.format) ? 1.f : 0.f;
         size_t off = dev->push_data(&p, sizeof p);
         if (instances) dev->push_data(inst, instances * 32);
+        if (__builtin_expect(opacity, 0)) {
+            size_t ooff = dev->push_data(&op, sizeof op);
+            dev->record(Device::C_OPACITY, nullptr, op_srv, op_samp).off = ooff;
+        }
         auto &c = dev->record(Device::C_DRAW, nullptr, srv, samp ? samp : dev->sampler(false, 0, 0),
                               mask_srv ? mask_srv : p.mode[1] == 1 ? dev->mask_srv : nullptr);
         c.off = off;
@@ -132,6 +141,7 @@ struct RT {
         c.len = instances * 32;
         c.blend = blend;
         c.x0 = q.l; c.y0 = q.t; c.x1 = q.r; c.y1 = q.b;
+        if (__builtin_expect(opacity, 0)) dev->record(Device::C_OPACITY_END);
     }
     void draw_mask(Params &p, void *srv, void *samp, const ClipInfo &ci, const Mask &m)
     {
@@ -222,6 +232,20 @@ struct RT {
         }
         return false;
     }
+    /* the alpha of b on top of the brush already in p, until the caller has drawn and clears `opacity`;
+     * false: nothing to draw */
+    bool setup_opacity(ID2D1Brush *b, Params &p)
+    {
+        if (!setup_brush(b, op, &op_srv, &op_samp)) return false;
+        if (op.mode[0] == 0) { p.misc[0] *= op.misc[0] * op.color[3]; return true; }   /* solid: only a factor */
+        return use_opacity();
+    }
+    bool use_opacity()
+    {
+        opacity = dev->opacity_pipeline();
+        if (!opacity) set_error(E_FAIL);
+        return opacity;
+    }
     void fill_polys(const std::vector<Poly> &polys, bool nonzero, bool aliased, Params &p, void *srv, void *samp)
     {
         ClipInfo ci;
@@ -230,14 +254,16 @@ struct RT {
         if (!rasterize(polys, nonzero, ci.sc, aliased, m)) return;
         draw_mask(p, srv, samp, ci, m);
     }
-    void fill_path(const Path &path, ID2D1Brush *b, bool aliased)
+    void fill_path(const Path &path, ID2D1Brush *b, bool aliased, ID2D1Brush *opacity_brush = nullptr)
     {
         if (!can_draw()) return;
         Params p; void *srv, *samp;
         if (!setup_brush(b, p, &srv, &samp)) return;
+        if (opacity_brush && !setup_opacity(opacity_brush, p)) return;
         std::vector<Poly> polys;
         flatten(path, dev_xf(), 0.2f, polys, false);
         fill_polys(polys, path.fill_mode == D2D1_FILL_MODE_WINDING, aliased, p, srv, samp);
+        opacity = false;
     }
     /* a user-space rectangle with an already set-up brush: analytic coverage when it stays axis-aligned */
     void fill_rect_params(const D2D1_RECT_F &r, Params &p, void *srv, void *samp)
@@ -357,7 +383,7 @@ struct RT {
     /* FillGeometry/DrawGeometry through the mask cache: the coverage of an immutable geometry is
      * rasterised once per 2x2 transform, fractional offset and stroke, and drawn from its own
      * texture at any integer offset. false: not cacheable, draw it directly */
-    bool draw_cached(GeometryImpl *gi, ID2D1Brush *b, bool stroke_it, float width_, ID2D1StrokeStyle *style)
+    bool draw_cached(GeometryImpl *gi, ID2D1Brush *b, bool stroke_it, float width_, ID2D1StrokeStyle *style, ID2D1Brush *opacity_brush = nullptr)
     {
         uint64_t id = geometry_id(gi);
         if (!id) return false;
@@ -413,49 +439,71 @@ struct RT {
                 }
                 slot.x0 = mk.x0; slot.y0 = mk.y0; slot.w = mk.w; slot.h = mk.h;
             }
-            return draw_slot(dev->mask_insert(k, slot), ix, iy, b);
+            return draw_slot(dev->mask_insert(k, slot), ix, iy, b, opacity_brush);
         }
         dev->lru.splice(dev->lru.end(), dev->lru, it->second.pos);
-        return draw_slot(it->second, ix, iy, b);
+        return draw_slot(it->second, ix, iy, b, opacity_brush);
     }
-    bool draw_slot(MaskSlot &sl, float ix, float iy, ID2D1Brush *b)
+    bool draw_slot(MaskSlot &sl, float ix, float iy, ID2D1Brush *b, ID2D1Brush *opacity_brush)
     {
         if (sl.empty) return true;
         Params p; void *srv, *samp;
         if (!setup_brush(b, p, &srv, &samp)) return true;
         ClipInfo ci;
         if (!clip_info(ci, false)) return true;
+        if (opacity_brush && !setup_opacity(opacity_brush, p)) return true;
         int x = (int)ix + sl.x0, y = (int)iy + sl.y0;
         p.mode[1] = 1;
         p.vp[2] = (float)x; p.vp[3] = (float)y;
         draw_quad(p, srv, samp, ci, { x, y, x + sl.w, y + sl.h }, sl.srv);
+        opacity = false;
         return true;
     }
-    void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float opacity, bool linear, const D2D1_RECT_F *src)
+    void draw_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float alpha, bool linear, const D2D1_RECT_F *src)
     {
-        if (!can_draw()) return;
+        Params p; D2D1_RECT_F d; Bitmap *bm;
+        if (!can_draw() || !setup_bitmap(bmp, dst, src, p, &d, &bm)) return;
+        p.misc[0] = alpha;
+        fill_rect_params(d, p, bm->srv, dev->sampler(linear, 0, 0));
+    }
+    /* the bitmap's src rectangle stretched to dst (NULL: all of it, at its size) as a brush; false: nothing to draw */
+    bool setup_bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, const D2D1_RECT_F *src, Params &p, D2D1_RECT_F *out, Bitmap **obm)
+    {
         Bitmap *bm = bitmap_of(bmp);
-        if (!bm) { set_error(E_INVALIDARG); return; }
-        if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
-        if (!bm->srv) { if (bm->w && bm->h) set_error(D2DERR_INVALID_CALL); return; }
+        if (!bm) { set_error(E_INVALIDARG); return false; }
+        if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
+        if (!bm->srv) { if (bm->w && bm->h) set_error(D2DERR_INVALID_CALL); return false; }
         float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
         D2D1_RECT_F d = dst ? *dst : D2D1_RECT_F{ 0, 0, W, H }, s = src ? *src : D2D1_RECT_F{ 0, 0, W, H };
-        if (d.right == d.left || d.bottom == d.top) return;
+        if (d.right == d.left || d.bottom == d.top) return false;
         /* source rectangle: DIPs of the bitmap -> texture coordinates */
         float sl = s.left / W, sr = s.right / W, st = s.top / H, sb = s.bottom / H;
         Mat inv;
-        if (!invert(dev_xf(), &inv)) return;
+        if (!invert(dev_xf(), &inv)) return false;
         float kx = (sr - sl) / (d.right - d.left), ox = sl - d.left * kx;
         float ky = (sb - st) / (d.bottom - d.top), oy = st - d.top * ky;
-        Params p;
         memset(&p, 0, sizeof p);
         p.m0[0] = inv._11 * kx; p.m0[1] = inv._21 * kx; p.m0[2] = inv._31 * kx + ox;
         p.m1[0] = inv._12 * ky; p.m1[1] = inv._22 * ky; p.m1[2] = inv._32 * ky + oy;
         p.mode[0] = 3;
-        p.misc[0] = opacity;
+        p.misc[0] = 1;
         p.misc[1] = bm->pf.alphaMode == D2D1_ALPHA_MODE_IGNORE ? 1.f : 0.f;
         p.misc[3] = fmt_linear(bm->pf.format) ? 1.f : 0.f;
-        fill_rect_params(d, p, bm->srv, dev->sampler(linear, 0, 0));
+        *out = d;
+        *obm = bm;
+        return true;
+    }
+    /* the brush through the alpha of a bitmap */
+    void fill_opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
+    {
+        if (!can_draw()) return;
+        if (aa != D2D1_ANTIALIAS_MODE_ALIASED) { set_error(D2DERR_WRONG_STATE); return; }   /* as documented */
+        Params p; void *srv, *samp; D2D1_RECT_F d; Bitmap *bm;
+        if (!setup_brush(b, p, &srv, &samp) || !setup_bitmap(mask, dst, src, op, &d, &bm)) return;
+        op_srv = bm->srv;
+        op_samp = dev->sampler(true, 0, 0);
+        if (use_opacity()) fill_rect_params(d, p, srv, samp);
+        opacity = false;
     }
     /* a glyph's coverage in the atlas (rasterised on first use); false: it does not fit */
     bool glyph_slot(const GlyphKey &k, const Mat &m, GlyphSlot *out, bool *reset)
@@ -673,7 +721,8 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer)
     if (layer && FAILED(layer->QueryInterface(IID_TT_D2D1Layer, (void **)&lo))) { set_error(E_INVALIDARG); return; }
     if (lo && lo->in_use) { lo->Release(); set_error(D2DERR_LAYER_ALREADY_IN_USE); return; }
     if (!can_draw()) { if (lo) lo->Release(); return; }
-    if (lp->opacityBrush) TT_FIXME("d2d1: layer opacity brushes are not implemented\n");
+    BrushCore *ob = lp->opacityBrush ? brush_core(lp->opacityBrush) : nullptr;
+    if (lp->opacityBrush && (!ob || ob->factory != factory)) { if (lo) lo->Release(); set_error(ob ? D2DERR_WRONG_FACTORY : E_INVALIDARG); return; }
     ClipEntry e;
     e.layer = true;
     e.aa = true;
@@ -710,6 +759,7 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer)
         if (FAILED(hr)) { if (lo) { lo->in_use = false; lo->Release(); } set_error(hr); return; }
     }
     dev->record(Device::C_CLEAR, t->rtv);   /* transparent */
+    if (ob) { e.opacity_brush = brush_clone(*ob); e.brush_xf = dev_xf(); }
     e.tex = t;
     e.saved = target;   /* keeps the reference */
     target = nullptr;
@@ -732,14 +782,26 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
         ClipInfo ci;
         UINT32 saved_blend = blend;
         blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
-        if (clip_info(ci, false)) {
+        bool visible = true;
+        if (e.opacity_brush) {
+            Mat saved_xf = xf;
+            UINT32 saved_unit = unit;
+            xf = e.brush_xf;
+            unit = D2D1_UNIT_MODE_PIXELS;   /* brush_xf goes to device pixels already */
+            visible = setup_opacity(e.opacity_brush, p);
+            xf = saved_xf;
+            unit = saved_unit;
+        }
+        if (visible && clip_info(ci, false)) {
             void *samp = dev->sampler(false, 0, 0);
             if (e.has_mask) draw_mask(p, layer_tex->srv, samp, ci, e.mask);
             else draw_quad(p, layer_tex->srv, samp, ci, ci.sc);
         }
         blend = saved_blend;
+        opacity = false;
     }
     pool.push_back(layer_tex);
+    if (e.opacity_brush) e.opacity_brush->Release();
     if (e.layer_obj) { e.layer_obj->in_use = false; e.layer_obj->Release(); }
 }
 void RT::pop_layer()
@@ -1215,18 +1277,23 @@ template <class I> struct RTFront : I {
         RTL;
         GeometryImpl *gi = geometry_impl(g);
         if (!gi) { r->set_error(E_INVALIDARG); return; }
-        if (opacity) TT_FIXME("d2d1: FillGeometry with an opacity brush is not implemented (drawn without)\n");
+        BrushCore *bc = opacity ? brush_core(b) : nullptr;
         ID2D1Factory *gf = nullptr;
         g->GetFactory(&gf);
         if (gf != r->factory) r->set_error(D2DERR_WRONG_FACTORY);
         else if (!r->can_draw()) {}
-        else if (!r->draw_cached(gi, b, false, 0, nullptr)) r->fill_path(geometry_path(gi), b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED);
+        else if (bc && bc->kind != BR_BITMAP) r->set_error(D2DERR_INCOMPATIBLE_BRUSH_TYPES);   /* only bitmap brushes take an opacity brush */
+        else if (!r->draw_cached(gi, b, false, 0, nullptr, opacity)) r->fill_path(geometry_path(gi), b, r->aa == D2D1_ANTIALIAS_MODE_ALIASED, opacity);
         if (gf) gf->Release();
         geometry_release(gi);
     }
     void WINAPI FillMesh(tt::IUnknown *, ID2D1Brush *) override { TT_FIXME("d2d1: FillMesh is not implemented\n"); }
-    void WINAPI FillOpacityMask(ID2D1Bitmap *, ID2D1Brush *, UINT32, const D2D1_RECT_F *, const D2D1_RECT_F *) override
-    { TT_FIXME("d2d1: FillOpacityMask is not implemented\n"); }
+    void WINAPI FillOpacityMask(ID2D1Bitmap *mask, ID2D1Brush *b, UINT32 content, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
+    {
+        RTL;
+        if (content > 2) { r->set_error(E_INVALIDARG); return; }
+        r->fill_opacity_mask(mask, b, dst, src);
+    }
     void WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT opacity, UINT32 interp, const D2D1_RECT_F *src) override
     {
         RTL;
@@ -1460,8 +1527,8 @@ template <class I> struct DCFront : RTFront<I> {
     HRESULT WINAPI GetEffectInvalidRectangleCount(tt::IUnknown *, UINT32 *n) override { if (n) *n = 0; return E_INVALIDARG; }
     HRESULT WINAPI GetEffectInvalidRectangles(tt::IUnknown *, D2D1_RECT_F *, UINT32) override { return E_INVALIDARG; }
     HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *, const D2D1_RECT_F *, const void *, D2D1_RECT_F *, UINT32) override { return E_INVALIDARG; }
-    void WINAPI FillOpacityMask1(ID2D1Bitmap *, ID2D1Brush *, const D2D1_RECT_F *, const D2D1_RECT_F *) override
-    { TT_FIXME("d2d1: FillOpacityMask is not implemented\n"); }
+    void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
+    { RTL; r->fill_opacity_mask(mask, b, dst, src); }
 };
 
 /* every render target also answers ID2D1DeviceContext, with a tear-off over the same core */

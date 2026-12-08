@@ -19,10 +19,20 @@ cbuffer cb : register(b0) {
     float4 shp0;    /* rounded rectangle: centre xy, half size zw (device pixels) */
     float4 shp1;    /* xy corner radii, z half stroke width (0: fill), w 1: aliased */
 };
+/* ps_op only: the opacity brush, as a second brush (the same layout as cb, set up like any brush) */
+cbuffer cb_op : register(b1) {
+    float4 unused0[3];
+    float4 om0, om1, ograd;
+    float4 unused1[2];
+    uint4 omode;
+    float4 omisc;
+};
 Texture2D tex : register(t0);
 Texture2D<float> mask : register(t1);
 Buffer<float4> glyphs : register(t2);   /* per instance: quad (device pixels), then xy mask origin */
 SamplerState smp : register(s0);
+Texture2D otex : register(t3);
+SamplerState osmp : register(s1);
 
 struct VOut {
     float4 pos : SV_Position;
@@ -91,7 +101,7 @@ float3 to_srgb(float3 c)
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1 / 2.4) - 0.055;
 }
 
-float4 ps(VOut i) : SV_Target
+float4 shade(VOut i)
 {
     float2 p = i.pos.xy;
     float2 b = float2(dot(m0.xy, p) + m0.z, dot(m1.xy, p) + m1.z);
@@ -121,4 +131,28 @@ float4 ps(VOut i) : SV_Target
     else if (mode.y == 4) cov *= shape_cov(p);
     if (mode.w == 1) cov *= box(p, clip);
     return c * cov;
+}
+
+float4 ps(VOut i) : SV_Target { return shade(i); }
+
+/* the brush times the alpha of a second one (never solid: that is a factor in misc.x): FillGeometry's
+ * and layers' opacity brushes, FillOpacityMask */
+float4 ps_op(VOut i) : SV_Target
+{
+    float2 p = i.pos.xy;
+    float2 b = float2(dot(om0.xy, p) + om0.z, dot(om1.xy, p) + om1.z);
+    float a = 1;
+    if (omode.x == 3) {
+        if (omisc.y == 0) a = otex.SampleLevel(osmp, b, 0).a;
+    } else {
+        float t = b.x;
+        if (omode.x == 2) {
+            float2 d = b - ograd.xy;
+            float q = dot(d, d), h = dot(ograd.xy, d), k = dot(ograd.xy, ograd.xy) - 1;
+            float s = (-h + sqrt(max(h * h - q * k, 0))) / q;
+            t = q > 0 ? 1 / s : 0;
+        }
+        a = otex.SampleLevel(osmp, float2(extend(t, omode.z) * (255.0 / 256.0) + 0.5 / 256.0, 0.5), 0).a;
+    }
+    return shade(i) * (a * omisc.x);
 }

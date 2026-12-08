@@ -18,8 +18,7 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet (part 1): effects (ID2D1Effect), image brushes, command lists, meshes, opacity masks and
- * opacity brushes, printing, SVG, ink, gradient meshes, ID2D1Factory2+ / ID2D1DeviceContext1+.
+ * Not yet: effects (ID2D1Effect), image brushes, command lists, meshes, printing, SVG, ink, gradient meshes, ID2D1Factory2+ / ID2D1DeviceContext1+.
  */
 #include "d2d1_internal.h"
 namespace d2d {
@@ -143,6 +142,14 @@ void Device::setup_pipeline()
     d3d::rs_state(c, rs);
     d3d::om_ds(c);
 }
+/* the shader for draws with an opacity brush and its constants, on first use */
+bool Device::opacity_pipeline()
+{
+    if (!ps_op && FAILED(d3d::create_ps(dev, d2d1_ps_op, sizeof d2d1_ps_op, &ps_op))) ps_op = nullptr;
+    d3d::BUFFER_DESC bd = { sizeof(Params), d3d::USAGE_DYNAMIC, d3d::BIND_CONSTANT_BUFFER, d3d::CPU_WRITE, 0, 0 };
+    if (!cb_op && FAILED(d3d::create_buffer(dev, &bd, &cb_op))) cb_op = nullptr;
+    return ps_op && cb_op;
+}
 void Device::submit()
 {
     if (cmds.empty()) { bound = nullptr; return; }
@@ -184,6 +191,20 @@ void Device::submit()
             else d3d::draw(c, 4);
             break;
         }
+        case C_OPACITY: {
+            d3d::MAPPED m;
+            if (SUCCEEDED(d3d::map(c, cb_op, d3d::MAP_WRITE_DISCARD, &m))) {
+                memcpy(m.pData, &data[k.off], sizeof(Params));
+                d3d::unmap(c, cb_op);
+            }
+            d3d::ps_shader(c, ps_op);
+            d3d::ps_opacity(c, cb_op, k.srv, k.samp);
+            break;
+        }
+        case C_OPACITY_END:
+            d3d::ps_shader(c, ps);
+            d3d::ps_opacity(c, cb_op, nullptr, nullptr);
+            break;
         }
     }
     d3d::ps_srv(c, nullptr, nullptr);
@@ -370,6 +391,17 @@ BrushCore *brush_core(ID2D1Brush *b)
     if (!b || FAILED(b->QueryInterface(IID_TT_D2D1Brush, (void **)&c))) return nullptr;
     c->self->Release();
     return c;
+}
+/* a brush of its own with the same properties (the application may change or release the original) */
+ID2D1Brush *brush_clone(const BrushCore &c)
+{
+    D2D1_BRUSH_PROPERTIES p = { c.opacity, c.xf };
+    switch (c.kind) {
+    case BR_SOLID: return new SolidBrush(c.factory, c.color, &p);
+    case BR_LINEAR: return new LinearBrush(c.factory, { c.p0, c.p1 }, &p, c.stops);
+    case BR_RADIAL: return new RadialBrush(c.factory, { c.p0, c.p1, c.rx, c.ry }, &p, c.stops);
+    default: return new BitmapBrush(c.factory, c.bmp, c.exx, c.exy, c.interp, &p);
+    }
 }
 /* ---- layers and drawing state blocks ---- */
 StateBlock *state_block_of(ID2D1DrawingStateBlock *b)
