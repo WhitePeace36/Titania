@@ -2184,7 +2184,11 @@ static void test_suspend_in_locks(void)
     for (int kind = 0; kind < SL_KINDS; kind++) {
         /* suspend at arbitrary points, do the same work with the worker stopped, resume */
         sl_stop = 0; sl_iter = 0;
+        LONG started = sl_started;
         HANDLE w = CreateThread(NULL, 0, sl_worker, (void *)(ULONG_PTR)kind, 0, NULL);
+        /* in its start routine first: stopped in its DLL_THREAD_ATTACH/TLS callbacks it holds the loader lock (on Windows
+         * too), and the thread the "thread start" work waits for would never start */
+        while (w && sl_started == started) SwitchToThread();
         int rounds = kind == 5 || kind == 2 ? 150 : 400, stopped_moves = 0;
         for (int r = 0; r < rounds; r++) {
             sl_phase = (++step << 16) | (kind << 8) | 0;
