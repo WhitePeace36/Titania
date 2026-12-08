@@ -89,12 +89,15 @@ static void hook_put(tt_hook *h)
 }
 
 /* The hooks running on this thread, the innermost last. A hook may leave by an exception or a longjmp, past hook_invoke:
- * its record stays and is dropped when a later call finds it at or below its own stack address, where no caller can be.
+ * its record stays and is dropped when a later call finds it at or below its own stack address, where no caller can be,
+ * or finds its mark overwritten: the hook around it went on and called from deeper in the stack. (Not told by the handle
+ * given to CallNextHookEx: Windows ignores it, and programs pass another hook's.)
  * Only addresses of the current stack are compared: another fiber's hook may still be running. */
 enum { HOOK_DEPTH = 25 };   /* Windows' limit of nested hook calls */
-struct hook_frame { uintptr_t sp; tt_hook *hook; bool unicode /* the kind its parameters are in */; };
+struct hook_frame { uintptr_t sp; const volatile uintptr_t *mark; uintptr_t serial; tt_hook *hook; bool unicode /* the kind its parameters are in */; };
 static __thread hook_frame frames[HOOK_DEPTH];
 static __thread int nframes;
+static __thread uintptr_t frame_serial;
 static bool on_stack(uintptr_t sp) { return sp >= TEB_FIELD(uintptr_t, TEB_StackLimit) && sp < TEB_FIELD(uintptr_t, TEB_StackBase); }
 static void frame_drop(int i)   /* and the hook's hold */
 {
@@ -107,7 +110,7 @@ static void frames_unwound(uintptr_t sp)
 {
     if (!on_stack(sp)) return;
     for (int i = nframes - 1; i >= 0; i--)
-        if (on_stack(frames[i].sp) && frames[i].sp <= sp) { frame_drop(i); i = nframes; }   /* (a DllMain may have called hooks) */
+        if (on_stack(frames[i].sp) && (frames[i].sp <= sp || *frames[i].mark != frames[i].serial)) { frame_drop(i); i = nframes; }   /* (a DllMain may have called hooks) */
 }
 static const hook_frame *current_frame(uintptr_t sp)
 {
@@ -134,7 +137,8 @@ static __attribute__((noinline)) LRESULT hook_invoke(tt_hook *h, int code, WPARA
     frames_unwound(sp);
     if (nframes == HOOK_DEPTH) { hook_put(h); return 0; }
     bool create = h->id == WH_CBT_ && code == HCBT_CREATEWND_ && lp;
-    frames[nframes++] = { sp, h, create ? h->unicode : unicode };
+    volatile uintptr_t mark = (uintptr_t)0x9E3779B97F4A7C15ull * ++frame_serial;   /* no value a stack is likely to hold */
+    frames[nframes++] = { sp, &mark, mark, h, create ? h->unicode : unicode };
     LRESULT r = create && h->unicode != unicode ? call_create_hook(h, code, wp, lp) : h->fn(code, wp, lp);
     for (int i = nframes - 1; i >= 0; i--) if (frames[i].sp == sp) { frame_drop(i); break; }
     return r;

@@ -542,18 +542,16 @@ static void focus_event(tt_window *w, bool focused)
          * compositor activated the window, or it had it when the window was deactivated) */
         tt_window *f = tt_window_get(focus_hwnd);
         HWND keep = f && is_descendant(f, w->hwnd) ? f->hwnd : w->hwnd;
-        set_active(w); focus_hwnd = keep;
+        set_active(w);
+        __atomic_store_n(&focus_hwnd, keep, __ATOMIC_SEQ_CST);   /* before the second look at `destroyed` below */
         tt_wnf_foreground(true);   /* the session's foreground process (wnf.cpp: GameInput's focus policy) */
         /* a child of another process embedded under it had the focus when it was deactivated: it gets it back */
         HWND back = tt_xembed_activate(w->hwnd, true);
-        if (back) focus_hwnd = back;
-        __atomic_store_n(&wl_focus_hwnd, w->hwnd, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
+        if (back) __atomic_store_n(&focus_hwnd, back, __ATOMIC_SEQ_CST);
         if (!alive(w)) {   /* destroyed meanwhile: destroy_window may have looked before all this was set */
-            HWND a = w->hwnd, k = back ? back : keep, l = w->hwnd;
+            HWND a = w->hwnd, k = back ? back : keep;
             __atomic_compare_exchange_n(&active_hwnd, &a, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
             __atomic_compare_exchange_n(&focus_hwnd, &k, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
-            __atomic_compare_exchange_n(&wl_focus_hwnd, &l, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
             if (!__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED)) tt_wnf_foreground(false);
             return;
         }
@@ -588,14 +586,22 @@ static void focus_event(tt_window *w, bool focused)
         if (focus_hwnd == w->hwnd) focus_hwnd = NULL;
         /* an embedded child of another process under it loses the focus and the capture (it is told) */
         if (HWND gone = tt_xembed_activate(w->hwnd, false)) if (focus_hwnd == gone) focus_hwnd = NULL;
-        if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
-        __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
     }
+}
+/* for raw input, which does not wait for low-level hooks: neither does this (or input is lost after a switch to the game) */
+static void raw_focus(tt_window *w, bool focused)
+{
+    HWND h = w->hwnd;
+    if (focused) __atomic_store_n(&wl_focus_hwnd, h, __ATOMIC_SEQ_CST);
+    if (!focused || !alive(w))   /* destroyed: destroy_window may have looked before it was set */
+        __atomic_compare_exchange_n(&wl_focus_hwnd, &h, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
 }
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
     if (!focused) altgr_ctrl = false;   /* not with the rest: key_input reads it before the keys queue */
+    raw_focus(w, focused);
     if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { focus_event(e.w, e.a); }, w, focused }, HOOK_LL_BUSY)) return;
     focus_event(w, focused);
 }
@@ -781,6 +787,7 @@ void tt_user32::post_raw(RAWINPUT *ri)
     tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
     if (!t) t = tt_window_get(focus_hwnd);
     if (!t) t = tt_window_get(active_hwnd);
+    if (!t) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));   /* the focus event waits for a low-level hook */
     if (!t) return;
     ri->wParam = fg ? 0 /* RIM_INPUT */ : 1 /* RIM_INPUTSINK */;
     if (in_send_input) { if (ri->dwType == 0) ri->d.mouse.ulExtraInformation = (ULONG)injected_extra; else ri->d.kb.ExtraInformation = (ULONG)injected_extra; }

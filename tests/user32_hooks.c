@@ -424,7 +424,18 @@ static void test_deferred(void)
     for (int i = 0; i < 10; i++) CHECK(host(win, IN_KEY, 30, 1 | 2));
     let_go();
     CHECK(kl.n <= 3);   /* one repeat, F9 down and up */
-    rid.dwFlags = RIDEV_REMOVE; rid.hwndTarget = NULL;
+    /* nor for a focus event that waits for it, without a sink and a target window */
+    rid.dwFlags = 0; rid.hwndTarget = NULL;
+    CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid) && host(win, IN_KEY, 30, 0) && wlfocus(win, FALSE));
+    settled(); drain();
+    hold_next(IN_KEY, 30, 1);
+    CHECK(!get(&m, WM_INPUT, WM_INPUT, PM_REMOVE));   /* not in the foreground */
+    CHECK(host(win, IN_FOCUS, 1, 0) && host(win, IN_KEY, 31, 1));
+    CHECK(get(&m, WM_INPUT, WM_INPUT, PM_REMOVE) && m.hwnd == win && m.wParam == RIM_INPUT && !get(&m, WM_SETFOCUS, WM_SETFOCUS, PM_REMOVE));
+    let_go();
+    CHECK(GetActiveWindow() == win && host(win, IN_KEY, 30, 0) && host(win, IN_KEY, 31, 0));
+    settled(); drain();
+    rid.dwFlags = RIDEV_REMOVE;
     CHECK(RegisterRawInputDevices(&rid, 1, sizeof rid));
     /* Num Lock changed behind a waiting key: the next key knows */
     for (int on = 1; on >= 0; on--) {
@@ -666,6 +677,20 @@ static __attribute__((noinline)) void peek_and_jump(void)
     MSG m;
     if (!__builtin_setjmp(jump)) { PeekMessageW(&m, NULL, WM_APP, WM_APP, PM_REMOVE); printf("FAIL: the hook returned\n"); fails++; }
 }
+/* a hook inside which another one left, and which then goes on from deeper in the stack than that one was */
+static __attribute__((noinline)) LRESULT next_from_below(int c, WPARAM w, LPARAM l)
+{
+    volatile char deep[32768];
+    for (size_t i = 0; i < sizeof deep; i++) deep[i] = 0x55;
+    LRESULT r = CallNextHookEx(NULL, c, w, l);
+    return r + (deep[100] != 0x55);
+}
+static LRESULT CALLBACK around(int c, WPARAM w, LPARAM l)
+{
+    MSG f = { 0 };
+    if (!__builtin_setjmp(jump)) { CallMsgFilterW(&f, 1); printf("FAIL: the inner hook returned\n"); fails++; }
+    return next_from_below(c, w, l);
+}
 static void *ll_jump[5]; static volatile LONG ll_calls;
 static LRESULT CALLBACK ll_jumper(int c, WPARAM w, LPARAM l) { if (InterlockedIncrement(&ll_calls) == 1) __builtin_longjmp(ll_jump, 1); return CallNextHookEx(NULL, c, w, l); }
 static DWORD WINAPI ll_jump_owner(void *a)
@@ -691,6 +716,13 @@ static void test_leaving(void)
     PostMessageW(win, WM_APP, 0, 0);
     CHECK(get(&m, WM_APP, WM_APP, PM_REMOVE) && gm.n == 1 && UnhookWindowsHookEx(h));
     FAILS_WITH(CallNextHookEx(NULL, 0, 0, 0), ERROR_INVALID_HOOK_HANDLE);   /* none is running */
+
+    /* the next hook is the next of the one that goes on, not of the one that left inside it */
+    HHOOK first = SetWindowsHookExW(WH_GETMESSAGE, gm_proc, NULL, me), inner = SetWindowsHookExW(WH_MSGFILTER, jumper, NULL, me);
+    h = SetWindowsHookExW(WH_GETMESSAGE, around, NULL, me);
+    jumps = 0; clear(); PostMessageW(win, WM_APP, 0, 0);
+    CHECK(get(&m, WM_APP, WM_APP, PM_REMOVE) && jumps == 1 && gm.n == 1);
+    CHECK(UnhookWindowsHookEx(h) && UnhookWindowsHookEx(inner) && UnhookWindowsHookEx(first));
 
     /* a low-level one: its event goes on without it after the wait, and it is called for the next */
     ResetEvent(ll_stop);
