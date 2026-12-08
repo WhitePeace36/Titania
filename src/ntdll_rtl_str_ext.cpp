@@ -7,6 +7,7 @@
 #include "nls.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <string>
 #include <string.h>
 #include <stdlib.h>
@@ -248,11 +249,17 @@ static WINAPI NTSTATUS tt_RtlpEnsureBufferSize(ULONG flags, RTL_BUFFER_ *buf, SI
     RTL_BUFFER_ b = {};
     if (!tt_probe_read_val(buf, &b, &st)) return st;
     if (!tt_probe_write_range(buf, sizeof(*buf), &st)) return st;
-    if (req_size <= b.Size) return ST_SUCCESS;
+    if (req_size <= b.Size) {
+        if (req_size > 0) {
+            if (!b.Buffer) return ST_INVALID_PARAMETER;
+            if (!tt_probe_write_range(b.Buffer, req_size, &st)) return st;
+        }
+        return ST_SUCCESS;
+    }
     if (req_size > (SIZE_T)0x40000000u) return ST_NO_MEMORY;
     if (b.StaticBuffer && req_size <= b.StaticSize) {
+        if (!tt_probe_write_range(b.StaticBuffer, req_size, &st)) return st;
         if (b.Buffer != b.StaticBuffer) {
-            if (!tt_probe_write_range(b.StaticBuffer, req_size, &st)) return st;
             if (!(flags & 1u) && b.Buffer && b.Size) {
                 if (!tt_probe_read_range(b.Buffer, b.Size, &st)) return st;
                 memcpy(b.StaticBuffer, b.Buffer, b.Size);
@@ -283,21 +290,25 @@ static WINAPI NTSTATUS tt_RtlpEnsureBufferSize(ULONG flags, RTL_BUFFER_ *buf, SI
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlMultiAppendUnicodeStringBuffer(RTL_UNICODE_STRING_BUFFER_ *dst,
-    ULONG count, const UNICODE_STRING *srcs)
+static NTSTATUS multi_append_ustr_buf_impl(RTL_UNICODE_STRING_BUFFER_ *dst,
+    ULONG count, const UNICODE_STRING *srcs, bool probe_srcs)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!dst) return ST_INVALID_PARAMETER;
     RTL_UNICODE_STRING_BUFFER_ d = {};
     if (!tt_probe_read_val(dst, &d, &st)) return st;
     if (!tt_probe_write_range(dst, sizeof(*dst), &st)) return st;
-    if (d.String.Length & 1u) return ST_INVALID_PARAMETER;
+    if ((d.String.Length & 1u) || d.String.Length > d.String.MaximumLength ||
+        (d.String.Length > 0 && !d.String.Buffer))
+        return ST_INVALID_PARAMETER;
+    if (d.String.Length > 0 && !tt_probe_read_range(d.String.Buffer, d.String.Length, &st))
+        return st;
     if (count == 0) return ST_SUCCESS;
     if (!srcs) return ST_INVALID_PARAMETER;
     size_t arr_bytes = 0;
     if (count > 65536u || !tt::checked_mul((size_t)count, sizeof(UNICODE_STRING), &arr_bytes))
         return ST_INVALID_PARAMETER;
-    if (!tt_probe_read_range(srcs, arr_bytes, &st)) return st;
+    if (probe_srcs && !tt_probe_read_range(srcs, arr_bytes, &st)) return st;
     std::vector<UNICODE_STRING> snap(count);
     memcpy(snap.data(), srcs, arr_bytes);
     SIZE_T total = d.String.Length;
@@ -306,7 +317,7 @@ static WINAPI NTSTATUS tt_RtlMultiAppendUnicodeStringBuffer(RTL_UNICODE_STRING_B
             return ST_INVALID_PARAMETER;
         if (snap[i].Length > 0) {
             if (!snap[i].Buffer) return ST_INVALID_PARAMETER;
-            if (!tt_probe_read_range(snap[i].Buffer, snap[i].Length, &st)) return st;
+            if (probe_srcs && !tt_probe_read_range(snap[i].Buffer, snap[i].Length, &st)) return st;
         }
         if (total + snap[i].Length > 0xFFFCu) return ST_NAME_TOO_LONG;
         total += snap[i].Length;
@@ -321,8 +332,7 @@ static WINAPI NTSTATUS tt_RtlMultiAppendUnicodeStringBuffer(RTL_UNICODE_STRING_B
         }
     }
     SIZE_T orig_len = d.String.Length;
-    if (orig_len > 0 && d.String.Buffer && d.String.Buffer != (WCHAR *)d.ByteBuffer.Buffer) {
-        if (!tt_probe_read_range(d.String.Buffer, orig_len, &st)) return st;
+    if (orig_len > 0 && d.String.Buffer != (WCHAR *)d.ByteBuffer.Buffer) {
         std::vector<BYTE> orig((const BYTE *)d.String.Buffer, (const BYTE *)d.String.Buffer + orig_len);
         st = tt_RtlpEnsureBufferSize(1u /* NO_COPY */, &dst->ByteBuffer, total + sizeof(WCHAR));
         if (st != ST_SUCCESS) return st;
@@ -340,6 +350,12 @@ static WINAPI NTSTATUS tt_RtlMultiAppendUnicodeStringBuffer(RTL_UNICODE_STRING_B
     SIZE_T cap = dst->ByteBuffer.Size;
     dst->String.MaximumLength = (USHORT)(cap > 0xFFFEu ? 0xFFFEu : cap);
     return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlMultiAppendUnicodeStringBuffer(RTL_UNICODE_STRING_BUFFER_ *dst,
+    ULONG count, const UNICODE_STRING *srcs)
+{
+    return multi_append_ustr_buf_impl(dst, count, srcs, true);
 }
 
 static WINAPI NTSTATUS tt_RtlAppendPathElement(ULONG flags, RTL_UNICODE_STRING_BUFFER_ *path,
@@ -372,7 +388,7 @@ static WINAPI NTSTATUS tt_RtlAppendPathElement(ULONG flags, RTL_UNICODE_STRING_B
         parts[0].MaximumLength = sizeof(WCHAR);
         parts[0].Buffer = &sep_ch;
         parts[1] = e;
-        return tt_RtlMultiAppendUnicodeStringBuffer(path, 2, parts);
+        return multi_append_ustr_buf_impl(path, 2, parts, false);
     }
     if (has_base && base_ends_sep && elem_starts_sep) {
         e.Buffer += 1;
@@ -380,7 +396,7 @@ static WINAPI NTSTATUS tt_RtlAppendPathElement(ULONG flags, RTL_UNICODE_STRING_B
         e.MaximumLength = (USHORT)(e.MaximumLength - sizeof(WCHAR));
         if (e.Length == 0) return ST_SUCCESS;
     }
-    return tt_RtlMultiAppendUnicodeStringBuffer(path, 1, &e);
+    return multi_append_ustr_buf_impl(path, 1, &e, false);
 }
 
 static WINAPI NTSTATUS tt_RtlGetLengthWithoutTrailingPathSeperators(ULONG flags,
@@ -415,7 +431,7 @@ static WINAPI NTSTATUS tt_RtlGetLengthWithoutLastFullDosOrNtPathElement(ULONG fl
 
 typedef NTSTATUS (WINAPI *rtl_len_fn_t)(ULONG flags, const UNICODE_STRING *str, ULONG *len_chars);
 
-static WINAPI NTSTATUS tt_RtlpApplyLengthFunction(ULONG flags, SIZE_T struct_size,
+static WINAPI NTSTATUS tt_RtlpApplyLengthFunction(ULONG flags, ULONG struct_size,
     void *str_or_buf, rtl_len_fn_t fn)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -666,9 +682,11 @@ static WINAPI NTSTATUS tt_RtlConsoleMultiByteToUnicodeN(WCHAR *dst, ULONG max_ds
     if (wcap > 0 && (!dst || !tt_probe_write_range(dst, (size_t)wcap * sizeof(WCHAR), &st)))
         return dst ? st : ST_ACCESS_VIOLATION;
     if (src_bytes == 0 || wcap == 0) return ST_SUCCESS;
-    int got = tt_mb_to_utf16(tt_oemcp, src, (int)src_bytes, dst, (int)wcap);
-    if (got < 0) got = 0;
-    if ((ULONG)got > wcap) got = (int)wcap;
+    int slen = (src_bytes > (ULONG)INT_MAX) ? INT_MAX : (int)src_bytes;
+    int dcap = (wcap > (ULONG)INT_MAX) ? INT_MAX : (int)wcap;
+    int got = tt_mb_to_utf16(tt_oemcp, src, slen, dst, dcap);
+    if (got < 0) got = dcap; /* Truncated: dcap UTF-16 code units were written */
+    if (got > dcap) got = dcap;
     if (res_bytes) *res_bytes = (ULONG)got * sizeof(WCHAR);
     if (special_char) {
         ULONG sp = 0;
@@ -878,6 +896,7 @@ static WINAPI NTSTATUS tt_RtlGenerate8dot3Name(const UNICODE_STRING *name,
         c.ExtensionLength = (ULONG)(elen * sizeof(WCHAR));
     }
 
+    if (c.NameLength > 8) c.NameLength = 8;
     c.LastIndexValue++;
     WCHAR out[13];
     size_t out_n = 0;
@@ -896,9 +915,10 @@ static WINAPI NTSTATUS tt_RtlGenerate8dot3Name(const UNICODE_STRING *name,
         char digits[16];
         int dlen = snprintf(digits, sizeof(digits), "%u", (unsigned)idx);
         if (dlen < 1) dlen = 1;
-        if (dlen > 4) dlen = 4;
-        size_t base_keep = c.NameLength < 2 ? c.NameLength : 2;
-        if (base_keep + 4 + 1 + (size_t)dlen > 8) base_keep = 8 - 5 - (size_t)dlen;
+        if (dlen > 3) dlen = 3; /* 4 hex checksum + '~' + up to 3 digits <= 8 chars */
+        size_t max_base = (5u + (size_t)dlen < 8u) ? (8u - 5u - (size_t)dlen) : 0u;
+        size_t base_keep = c.NameLength < 2 ? (size_t)c.NameLength : 2u;
+        if (base_keep > max_base) base_keep = max_base;
         for (size_t i = 0; i < base_keep; i++) out[out_n++] = c.NameBuffer[i];
         static const char kHex[] = "0123456789ABCDEF";
         out[out_n++] = (WCHAR)kHex[(c.Checksum >> 12) & 0xFu];

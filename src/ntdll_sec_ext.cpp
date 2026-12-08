@@ -1198,12 +1198,10 @@ static WINAPI NTSTATUS tt_RtlCopySidAndAttributesArray(ULONG count, const SID_AT
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlCreateAndSetSD(const RTL_ACE_DATA_ *ace_data, ULONG ace_count,
-    void *owner_sid, void *group_sid, void **new_sd)
+static NTSTATUS create_and_set_sd_impl(const RTL_ACE_DATA_ *ace_data, ULONG ace_count,
+    void *owner_sid, void *group_sid, void **out_sd)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!new_sd) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_val(new_sd, (void *)nullptr, &st)) return st;
     if (owner_sid) {
         if (!probe_sid_read(owner_sid, &st)) return st;
         if (!sid_valid(owner_sid)) return ST_INVALID_SID;
@@ -1273,7 +1271,20 @@ static WINAPI NTSTATUS tt_RtlCreateAndSetSD(const RTL_ACE_DATA_ *ace_data, ULONG
     void *out = tt_heap_alloc(blob.size(), false);
     if (!out) return ST_NO_MEMORY;
     memcpy(out, blob.data(), blob.size());
-    *new_sd = out;
+    *out_sd = out;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlCreateAndSetSD(const RTL_ACE_DATA_ *ace_data, ULONG ace_count,
+    void *owner_sid, void *group_sid, void **new_sd)
+{
+    NTSTATUS st = ST_SUCCESS;
+    if (!new_sd) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_val(new_sd, (void *)nullptr, &st)) return st;
+    void *built = nullptr;
+    st = create_and_set_sd_impl(ace_data, ace_count, owner_sid, group_sid, &built);
+    if (st != ST_SUCCESS) return st;
+    *new_sd = built;
     return ST_SUCCESS;
 }
 
@@ -1286,11 +1297,13 @@ static WINAPI NTSTATUS tt_RtlCreateUserSecurityObject(const RTL_ACE_DATA_ *ace_d
     GENERIC_MAPPING_ gm = {};
     if (!tt_probe_read_val(map, &gm, &st)) return st;
     void *creator_sd = nullptr;
-    st = tt_RtlCreateAndSetSD(ace_data, ace_count, owner_sid, group_sid, &creator_sd);
+    st = create_and_set_sd_impl(ace_data, ace_count, owner_sid, group_sid, &creator_sd);
     if (st != ST_SUCCESS) return st;
     /* SEF_AVOID_PRIVILEGE_CHECK (0x08) | SEF_AVOID_OWNER_CHECK (0x10) allows service/system SIDs */
-    st = tt_RtlNewSecurityObjectEx(nullptr, (SD_ *)creator_sd, new_sd, nullptr, is_dir, 0x18u, nullptr, &gm);
+    void *result = nullptr;
+    st = tt_RtlNewSecurityObjectEx(nullptr, (SD_ *)creator_sd, &result, nullptr, is_dir, 0x18u, nullptr, &gm);
     tt_heap_free(creator_sd);
+    if (st == ST_SUCCESS) *new_sd = result;
     return st;
 }
 
@@ -1405,22 +1418,37 @@ static WINAPI NTSTATUS tt_RtlMapSecurityErrorToNtStatus(LONG sec_err)
 }
 
 static WINAPI NTSTATUS tt_RtlNewInstanceSecurityObject(BOOLEAN parent_changed, BOOLEAN creator_changed,
-    const LUID_ *old_mod, const LUID_ *new_mod, SD_ *parent, SD_ *creator,
+    const LUID_ *old_mod, LUID_ *new_mod, SD_ *parent, SD_ *creator,
     void **new_sd, BOOLEAN is_dir, HANDLE tok, GENERIC_MAPPING_ *map)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!new_sd) return ST_INVALID_PARAMETER;
+    if (!new_sd || !new_mod || !map) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_val(new_sd, (void *)nullptr, &st)) return st;
-    if (!parent_changed && !creator_changed) {
-        if (old_mod && new_mod) {
-            LUID_ o = {}, n = {};
-            if (!tt_probe_read_val(old_mod, &o, &st) || !tt_probe_read_val(new_mod, &n, &st)) return st;
-            if (o.lo == n.lo && o.hi == n.hi) return ST_SUCCESS;
-        } else if (!old_mod && !new_mod) {
-            return ST_SUCCESS;
-        }
+    if (!tt_probe_write_range(new_mod, sizeof(*new_mod), &st)) return st;
+    LUID_ old_val = {};
+    if (old_mod && !tt_probe_read_val(old_mod, &old_val, &st)) return st;
+    GENERIC_MAPPING_ gm = {};
+    if (!tt_probe_read_val(map, &gm, &st)) return st;
+    if (parent && !probe_sd_read(parent, &st)) return st;
+    if (creator && !probe_sd_read(creator, &st)) return st;
+
+    TokRef t(tok ? tok : (HANDLE)(LONG_PTR)-6, 0x8);
+    if (!t) return tok ? ST_INVALID_HANDLE : ST_NO_TOKEN;
+    LUID_ cur_mod = {};
+    {
+        tt::ScopedLock lk(t->lock);
+        cur_mod = t->modified;
     }
-    return tt_RtlNewSecurityObject(parent, creator, new_sd, is_dir, tok, map);
+    *new_mod = cur_mod;
+
+    if (!parent_changed && !creator_changed && old_mod &&
+        old_val.lo == cur_mod.lo && old_val.hi == cur_mod.hi) {
+        return ST_SUCCESS;
+    }
+    void *result = nullptr;
+    st = tt_RtlNewSecurityObject(parent, creator, &result, is_dir, tok, &gm);
+    if (st == ST_SUCCESS) *new_sd = result;
+    return st;
 }
 
 static WINAPI NTSTATUS tt_RtlNewSecurityGrantedAccess(DWORD desired, void *privs_buf, ULONG *privs_len,
@@ -1474,7 +1502,8 @@ static WINAPI NTSTATUS tt_RtlQuerySecurityObject(const SD_ *obj_sd, DWORD info,
     if (!probe_sd_read(obj_sd, &st)) return st;
     sd_view v = {};
     if (!view_sd(obj_sd, (size_t)-1, v)) return ST_INVALID_SECURITY_DESCR;
-    std::vector<BYTE> blob = build_sd(v, info & 0x1Fu);
+    DWORD what = (info & 0x0Fu) | ((info & 0x10u) ? 0x08u : 0u);
+    std::vector<BYTE> blob = build_sd(v, what);
     if ((obj_sd->Control & SE_RM_CONTROL_VALID_) && blob.size() >= sizeof(SD_REL_)) {
         SD_REL_ *r = (SD_REL_ *)blob.data();
         r->Sbz1 = obj_sd->Sbz1;
@@ -1495,28 +1524,53 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD2(SD_ *sd, ULONG *buf_size)
     ULONG cap = 0;
     if (!tt_probe_read_val(buf_size, &cap, &st)) return st;
     if (!tt_probe_write_range(buf_size, sizeof(*buf_size), &st)) return st;
-    if (!probe_sd_read(sd, &st)) return st;
-    if (sd->Revision != 1) return ST_UNKNOWN_REVISION;
-    if (!(sd->Control & SE_SELF_RELATIVE_)) return ST_BAD_DESCRIPTOR_FORMAT;
-    if (!valid_sd_inner(sd)) return ST_INVALID_SECURITY_DESCR;
+    if (!tt_probe_read_range(sd, sizeof(SD_REL_), &st)) return st;
     SD_REL_ r = {};
     memcpy(&r, sd, sizeof(SD_REL_));
+    if (r.Revision != 1) return ST_UNKNOWN_REVISION;
+    if (!(r.Control & SE_SELF_RELATIVE_)) return ST_BAD_DESCRIPTOR_FORMAT;
+
+    /* Only inspect present parts; validate offset alignment/bounds and probe BEFORE dereferencing */
+    const BYTE *base = (const BYTE *)sd;
+    DWORD o_off = r.Owner;
+    DWORD g_off = r.Group;
+    DWORD s_off = (r.Control & SE_SACL_PRESENT_) ? r.Sacl : 0u;
+    DWORD d_off = (r.Control & SE_DACL_PRESENT_) ? r.Dacl : 0u;
+
     ULONG min_off = ~0u, max_end = 0;
-    auto scan_part = [&](ULONG off, ULONG sz) -> bool {
-        if (!off) return true;
-        if (off < sizeof(SD_REL_)) return false;
-        ULONG end = 0;
-        if (!tt::checked_add(off, sz, &end)) return false;
+    auto check_sid_part = [&](DWORD off) -> NTSTATUS {
+        if (!off) return ST_SUCCESS;
+        if (off < sizeof(SD_REL_) || (off & 3u)) return ST_INVALID_SECURITY_DESCR;
+        const BYTE *p = base + off;
+        if (!probe_sid_read(p, &st)) return st;
+        if (!sid_valid(p)) return ST_INVALID_SECURITY_DESCR;
+        ULONG sz = sid_len(p), end = 0;
+        if (!tt::checked_add((ULONG)off, sz, &end)) return ST_INVALID_SECURITY_DESCR;
         if (off < min_off) min_off = off;
         if (end > max_end) max_end = end;
-        return true;
+        return ST_SUCCESS;
     };
-    const BYTE *base = (const BYTE *)sd;
-    if (!scan_part(r.Owner, r.Owner ? sid_len(base + r.Owner) : 0) ||
-        !scan_part(r.Group, r.Group ? sid_len(base + r.Group) : 0) ||
-        !scan_part(r.Sacl,  r.Sacl  ? ((const ACL_ *)(base + r.Sacl))->AclSize : 0) ||
-        !scan_part(r.Dacl,  r.Dacl  ? ((const ACL_ *)(base + r.Dacl))->AclSize : 0))
-        return ST_INVALID_SECURITY_DESCR;
+    auto check_acl_part = [&](DWORD off) -> NTSTATUS {
+        if (!off) return ST_SUCCESS;
+        if (off < sizeof(SD_REL_) || (off & 3u)) return ST_INVALID_SECURITY_DESCR;
+        const BYTE *p = base + off;
+        if (!probe_acl_read(p, &st)) return st;
+        const ACL_ *a = (const ACL_ *)p;
+        if (!acl_ok(a)) return ST_INVALID_SECURITY_DESCR;
+        ULONG sz = a->AclSize, end = 0;
+        if (!tt::checked_add((ULONG)off, sz, &end)) return ST_INVALID_SECURITY_DESCR;
+        if (off < min_off) min_off = off;
+        if (end > max_end) max_end = end;
+        return ST_SUCCESS;
+    };
+    if ((st = check_sid_part(o_off)) != ST_SUCCESS) return st;
+    if ((st = check_sid_part(g_off)) != ST_SUCCESS) return st;
+    if ((st = check_acl_part(s_off)) != ST_SUCCESS) return st;
+    if ((st = check_acl_part(d_off)) != ST_SUCCESS) return st;
+
+    sd_view v = {};
+    if (!view_sd(sd, (size_t)-1, v)) return ST_INVALID_SECURITY_DESCR;
+
     constexpr ULONG kDelta = (ULONG)(sizeof(SD_) - sizeof(SD_REL_));
     ULONG need = (ULONG)sizeof(SD_);
     if (max_end > 0) {
@@ -1534,10 +1588,10 @@ static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD2(SD_ *sd, ULONG *buf_size)
     sd->Revision = r.Revision;
     sd->Sbz1 = r.Sbz1;
     sd->Control = (WORD)(r.Control & ~SE_SELF_RELATIVE_);
-    if (r.Owner) sd->Owner = (BYTE *)sd + r.Owner + kDelta;
-    if (r.Group) sd->Group = (BYTE *)sd + r.Group + kDelta;
-    if (r.Sacl)  sd->Sacl  = (BYTE *)sd + r.Sacl  + kDelta;
-    if (r.Dacl)  sd->Dacl  = (BYTE *)sd + r.Dacl  + kDelta;
+    if (o_off) sd->Owner = (BYTE *)sd + o_off + kDelta;
+    if (g_off) sd->Group = (BYTE *)sd + g_off + kDelta;
+    if (s_off) sd->Sacl  = (BYTE *)sd + s_off + kDelta;
+    if (d_off) sd->Dacl  = (BYTE *)sd + d_off + kDelta;
     return ST_SUCCESS;
 }
 

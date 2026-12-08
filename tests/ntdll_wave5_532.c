@@ -309,12 +309,54 @@ static void test_security(void)
     CHECK(p_RtlSetSecurityObjectEx(DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &mod_sd, &user_sd, 0, &gm, NULL) == ST_SUCCESS, "RtlSetSecurityObjectEx ok");
     CHECK(p_RtlDeleteSecurityObject(&user_sd) == ST_SUCCESS && user_sd == NULL, "DeleteSecurityObject");
 
-    /* 7. RtlNewInstanceSecurityObject */
-    LUID l1 = { 10, 0 }, l2 = { 10, 0 }, l3 = { 11, 0 };
-    PSECURITY_DESCRIPTOR inst_sd = (PVOID)(uintptr_t)0x1234;
-    CHECK(p_RtlNewInstanceSecurityObject(FALSE, FALSE, &l1, &l2, NULL, NULL, &inst_sd, FALSE, NULL, &gm) == ST_SUCCESS && inst_sd == NULL, "NewInstance unchanged -> NULL");
-    CHECK(p_RtlNewInstanceSecurityObject(FALSE, FALSE, &l1, &l3, NULL, NULL, &inst_sd, FALSE, NULL, &gm) == ST_SUCCESS && inst_sd != NULL, "NewInstance luid changed -> new SD");
+    /* 7. RtlNewInstanceSecurityObject (NewClientTokenModifiedId is OUT PLUID) */
+    LUID bad_old = { 0xDEADBEEFu, 0x1234 }, cur_mod = { 0, 0 }, cur_mod2 = { 0, 0 };
+    PSECURITY_DESCRIPTOR inst_sd = NULL;
+    CHECK(p_RtlNewInstanceSecurityObject(FALSE, FALSE, &bad_old, &cur_mod, NULL, NULL, &inst_sd, FALSE, NULL, &gm) == ST_SUCCESS && inst_sd != NULL, "NewInstance old!=token -> new SD");
     if (inst_sd) p_RtlDeleteSecurityObject(&inst_sd);
+    inst_sd = (PVOID)(uintptr_t)0x1234;
+    CHECK(p_RtlNewInstanceSecurityObject(FALSE, FALSE, &cur_mod, &cur_mod2, NULL, NULL, &inst_sd, FALSE, NULL, &gm) == ST_SUCCESS && inst_sd == NULL, "NewInstance unchanged -> NULL");
+    CHECK(cur_mod2.LowPart == cur_mod.LowPart && cur_mod2.HighPart == cur_mod.HighPart, "NewInstance wrote OUT new_mod");
+    CHECK(p_RtlNewInstanceSecurityObject(TRUE, FALSE, &cur_mod, &cur_mod2, (PSECURITY_DESCRIPTOR)(uintptr_t)0x1000, NULL, &inst_sd, FALSE, NULL, &gm) == ST_ACCESS_VIOLATION, "NewInstance bad parent -> AV");
+
+    /* 7b. RtlQuerySecurityObject with LABEL_SECURITY_INFORMATION (0x10) */
+    {
+        SID_IDENTIFIER_AUTHORITY ml_auth = { { 0, 0, 0, 0, 0, 16 } };
+        PSID sid_med = NULL;
+        CHECK(AllocateAndInitializeSid(&ml_auth, 1, 0x2000, 0, 0, 0, 0, 0, 0, 0, &sid_med), "alloc ml sid");
+        RTL_ACE_DATA_T ml_ace = { 0x11 /* SYSTEM_MANDATORY_LABEL_ACE_TYPE */, 0, 0, 0, 1, &sid_med };
+        PSECURITY_DESCRIPTOR ml_sd = NULL;
+        CHECK(p_RtlCreateAndSetSD(&ml_ace, 1, sid_sys, sid_world, &ml_sd) == ST_SUCCESS && ml_sd != NULL, "CreateAndSetSD ML");
+        BYTE ml_out[256];
+        ULONG ml_sz = sizeof(ml_out);
+        CHECK(p_RtlQuerySecurityObject(ml_sd, 0x10 /* LABEL_SECURITY_INFORMATION */, ml_out, ml_sz, &ml_sz) == ST_SUCCESS, "QuerySecObj LABEL");
+        SECURITY_DESCRIPTOR_RELATIVE *ml_rel = (SECURITY_DESCRIPTOR_RELATIVE *)ml_out;
+        CHECK((ml_rel->Control & SE_SACL_PRESENT) && ml_rel->Sacl != 0, "QuerySecObj LABEL includes SACL");
+        p_RtlFreeHeap(GetProcessHeap(), 0, ml_sd);
+        FreeSid(sid_med);
+    }
+
+    /* 7c. RtlSelfRelativeToAbsoluteSD2 bad/absent offsets */
+    {
+        BYTE bad_sr[128];
+        memset(bad_sr, 0, sizeof(bad_sr));
+        SECURITY_DESCRIPTOR_RELATIVE *r = (SECURITY_DESCRIPTOR_RELATIVE *)bad_sr;
+        r->Revision = 1;
+        r->Control = SE_SELF_RELATIVE;
+        r->Owner = 4; /* < 20 */
+        ULONG sz = sizeof(bad_sr);
+        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == (NTSTATUS)0xC0000079, "SelfRelToAbs2 off<20 -> INVALID_SD");
+        r->Owner = 21; /* misaligned */
+        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == (NTSTATUS)0xC0000079, "SelfRelToAbs2 misaligned -> INVALID_SD");
+        r->Owner = 0x70000000u; /* unmapped */
+        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == ST_ACCESS_VIOLATION, "SelfRelToAbs2 unmapped -> AV");
+        /* Absent SACL (SE_SACL_PRESENT clear) with huge offset must not fault and must produce Sacl==NULL */
+        r->Owner = 0;
+        r->Sacl = 0x70000000u;
+        sz = sizeof(bad_sr);
+        CHECK(p_RtlSelfRelativeToAbsoluteSD2(bad_sr, &sz) == ST_SUCCESS, "SelfRelToAbs2 absent SACL ignored");
+        CHECK(((SECURITY_DESCRIPTOR *)bad_sr)->Sacl == NULL, "SelfRelToAbs2 absent SACL -> NULL");
+    }
 
     /* 8. RtlNewSecurityGrantedAccess */
     ACCESS_MASK granted = 0;
@@ -346,7 +388,7 @@ static void test_path_string_nls_bsd(void)
     RESOLVE(RtlAppendPathElement, NTSTATUS, (ULONG, RTL_UNICODE_STRING_BUFFER_T *, const USTRING *));
     RESOLVE(RtlGetLengthWithoutTrailingPathSeperators, NTSTATUS, (ULONG, const USTRING *, PULONG));
     RESOLVE(RtlGetLengthWithoutLastFullDosOrNtPathElement, NTSTATUS, (ULONG, const USTRING *, PULONG));
-    RESOLVE(RtlpApplyLengthFunction, NTSTATUS, (ULONG, SIZE_T, PVOID, PVOID));
+    RESOLVE(RtlpApplyLengthFunction, NTSTATUS, (ULONG, ULONG, PVOID, PVOID));
     RESOLVE(RtlNtPathNameToDosPathName, NTSTATUS, (ULONG, RTL_UNICODE_STRING_BUFFER_T *, PULONG, PWSTR *));
     RESOLVE(RtlDosSearchPath_Ustr, NTSTATUS, (ULONG, const USTRING *, const USTRING *, const USTRING *, USTRING *, USTRING *, const USTRING **, SIZE_T *, SIZE_T *));
     RESOLVE(RtlValidateUnicodeString, NTSTATUS, (ULONG, const USTRING *));
@@ -398,6 +440,33 @@ static void test_path_string_nls_bsd(void)
     USTRING u3 = { (USHORT)(wcslen(p3) * 2), (USHORT)(sizeof(p3)), p3 };
 
     CHECK(p_RtlpEnsureBufferSize(0, &ubuf.ByteBuffer, 32) == ST_SUCCESS && ubuf.ByteBuffer.Size >= 32, "EnsureBufferSize grow");
+    /* Fast-path probe checks: NULL Buffer and PAGE_READONLY Buffer */
+    {
+        RTL_BUFFER_T null_b;
+        memset(&null_b, 0, sizeof(null_b));
+        null_b.Size = 64;
+        CHECK(p_RtlpEnsureBufferSize(0, &null_b, 16) == ST_INVALID_PARAMETER, "EnsureBufferSize fast-path NULL buf");
+
+        PVOID ro_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+        CHECK(ro_page != NULL, "VirtualAlloc RO page");
+        if (ro_page) {
+            RTL_BUFFER_T ro_b;
+            memset(&ro_b, 0, sizeof(ro_b));
+            ro_b.Buffer = (PUCHAR)ro_page;
+            ro_b.StaticBuffer = (PUCHAR)ro_page;
+            ro_b.Size = 64;
+            ro_b.StaticSize = 128;
+            CHECK(p_RtlpEnsureBufferSize(0, &ro_b, 16) == ST_ACCESS_VIOLATION, "EnsureBufferSize fast-path RO -> AV");
+            CHECK(p_RtlpEnsureBufferSize(0, &ro_b, 96) == ST_ACCESS_VIOLATION, "EnsureBufferSize static-path RO -> AV");
+            VirtualFree(ro_page, 0, MEM_RELEASE);
+        }
+
+        RTL_UNICODE_STRING_BUFFER_T bad_dst;
+        memset(&bad_dst, 0, sizeof(bad_dst));
+        bad_dst.String.Length = 10;
+        bad_dst.String.MaximumLength = 4;
+        CHECK(p_RtlMultiAppendUnicodeStringBuffer(&bad_dst, 1, &u1) == ST_INVALID_PARAMETER, "MultiAppend Length>MaxLength");
+    }
     CHECK(p_RtlAppendPathElement(0, &ubuf, &u1) == ST_SUCCESS, "AppendPathElement 1");
     CHECK(p_RtlAppendPathElement(0, &ubuf, &u2) == ST_SUCCESS, "AppendPathElement 2");
     CHECK(p_RtlAppendPathElement(0, &ubuf, &u3) == ST_SUCCESS, "AppendPathElement 3");
@@ -481,6 +550,10 @@ static void test_path_string_nls_bsd(void)
     CHECK(p_RtlConsoleMultiByteToUnicodeN(con_w, sizeof(con_w), &con_bytes, "Hello", 5, &con_spec) == ST_SUCCESS, "ConsoleMBToU plain");
     CHECK(con_bytes == 10 && con_spec == 0 && wcsncmp(con_w, L"Hello", 5) == 0, "ConsoleMBToU plain result");
     CHECK(p_RtlConsoleMultiByteToUnicodeN(con_w, sizeof(con_w), &con_bytes, "A\x07" "B", 3, &con_spec) == ST_SUCCESS && con_spec == 2, "ConsoleMBToU special=%lu", (unsigned long)con_spec);
+    /* Truncation must report actual written bytes and still scan special_char */
+    con_bytes = 0; con_spec = 0;
+    CHECK(p_RtlConsoleMultiByteToUnicodeN(con_w, 4, &con_bytes, "A\x07" "BCDE", 6, &con_spec) == ST_SUCCESS, "ConsoleMBToU truncated");
+    CHECK(con_bytes == 4 && con_spec == 2, "ConsoleMBToU truncated bytes=%lu spec=%lu", (unsigned long)con_bytes, (unsigned long)con_spec);
 
     /* 13. RtlConvertUiListToApiList */
     WCHAR ui_raw[] = L"alpha, beta ; gamma";
@@ -526,6 +599,12 @@ static void test_path_string_nls_bsd(void)
     u83.Buffer = s83_2; u83.MaximumLength = sizeof(s83_2);
     CHECK(p_RtlGenerate8dot3Name(&u_lfn, FALSE, &gctx, &u83) == ST_SUCCESS, "Gen8dot3 #2");
     CHECK(wcsncmp(s83_2, L"MYVERY~2.HTM", 12) == 0, "Gen8dot3 #2=%ls", s83_2);
+    /* Regression: LastIndexValue >= 1000 must not underflow base_keep or overrun stack */
+    gctx.CheckSumInserted = TRUE;
+    gctx.LastIndexValue = 999;
+    WCHAR s83_big[16] = { 0 };
+    u83.Buffer = s83_big; u83.MaximumLength = sizeof(s83_big);
+    CHECK(p_RtlGenerate8dot3Name(&u_lfn, FALSE, &gctx, &u83) == ST_SUCCESS && u83.Length <= 24, "Gen8dot3 idx=1000 len=%u", u83.Length);
 
     /* 17-20. BootStatusData (4 exports) */
     CHECK(p_RtlCreateBootStatusDataFile(NULL) == ST_SUCCESS, "CreateBootStatusDataFile");
@@ -657,6 +736,8 @@ static void test_rangelist(void)
     p_RtlInitializeRangeList(&extra);
     CHECK(p_RtlAddRange(&extra, 0x5000, 0x5FFF, 0, 0, NULL, ownA) == ST_SUCCESS, "AddRange extra");
     CHECK(p_RtlMergeRangeLists(&merged, &rl, &extra, 0) == ST_SUCCESS && merged.Count == 3, "MergeRangeLists");
+    CHECK(p_RtlMergeRangeLists(&rl, &rl, &extra, 0) == ST_INVALID_PARAMETER, "MergeRangeLists alias list1");
+    CHECK(p_RtlMergeRangeLists(&extra, &rl, &extra, 0) == ST_INVALID_PARAMETER, "MergeRangeLists alias list2");
     CHECK(p_RtlInvertRangeList(&inv, &rl) == ST_SUCCESS && inv.Count == 3, "InvertRangeList count=%lu", (unsigned long)inv.Count);
     CHECK(p_RtlGetFirstRange(&inv, &it, &r) == ST_SUCCESS && r->Start == 0 && r->End == 0xFFF, "Invert[0]");
     CHECK(p_RtlGetNextRange(&it, &r, TRUE) == ST_SUCCESS && r->Start == 0x2000 && r->End == 0x2FFF, "Invert[1]");
@@ -720,6 +801,8 @@ static void test_pfx(void)
     CHECK(p_PfxInsertPrefix(&tbl, &a_ab, &e_ab), "PfxInsert \\a\\b");
     CHECK(p_PfxInsertPrefix(&tbl, &a_AB, &e_AB), "PfxInsert \\A\\B");
     CHECK(!p_PfxInsertPrefix(&tbl, &a_a, &e_dup), "PfxInsert duplicate rejected");
+    /* Re-inserting an already-linked entry must return FALSE without corrupting the live table */
+    CHECK(!p_PfxInsertPrefix(&tbl, &a_a, &e_a), "PfxInsert already-linked entry rejected");
 
     char q1[] = "\\a\\b\\file.txt";
     char q2[] = "\\a\\other";

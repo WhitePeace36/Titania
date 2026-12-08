@@ -291,7 +291,10 @@ static WINAPI NTSTATUS tt_RtlDeleteRange(RTL_RANGE_LIST_ *list, ULONGLONG start,
                 /* Split into [ce.Start, start - 1] and [end + 1, ce.End] */
                 RTL_RANGE_ENTRY_ *right = alloc_entry(end + 1, ce->Range.End,
                     ce->Range.Attributes, ce->Range.Flags, ce->Range.UserData, ce->Range.Owner);
-                if (!right) return ST_INSUFFICIENT_RESOURCES;
+                if (!right) {
+                    if (found) list->Stamp++;
+                    return ST_INSUFFICIENT_RESOURCES;
+                }
                 ce->Range.End = start - 1;
                 insert_sorted(list, right);
                 found = true;
@@ -453,6 +456,7 @@ static WINAPI NTSTATUS tt_RtlMergeRangeLists(RTL_RANGE_LIST_ *merged, RTL_RANGE_
 {
     NTSTATUS st = ST_SUCCESS;
     if (!merged || !list1 || !list2) return ST_INVALID_PARAMETER;
+    if (merged == list1 || merged == list2) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(merged, sizeof(*merged), &st) ||
         !tt_probe_read_range(list1, sizeof(*list1), &st) ||
         !tt_probe_read_range(list2, sizeof(*list2), &st)) return st;

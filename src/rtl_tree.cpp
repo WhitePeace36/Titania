@@ -816,11 +816,6 @@ static WINAPI BOOLEAN tt_PfxInsertPrefix(PREFIX_TABLE_ *table, PFX_STRING_ *pref
         return FALSE;
 
     SHORT nlen = pfx_name_length(prefix->Buffer, prefix->Length);
-    entry->NameLength = nlen;
-    entry->Prefix = prefix;
-    entry->NextPrefixTree = NULL;
-    init_links(&entry->Links);
-
     PREFIX_TABLE_ENTRY_ **prev = &table->NextPrefixTree;
     PREFIX_TABLE_ENTRY_ *bucket = table->NextPrefixTree;
     while (bucket && bucket->NameLength > nlen) {
@@ -829,37 +824,41 @@ static WINAPI BOOLEAN tt_PfxInsertPrefix(PREFIX_TABLE_ *table, PFX_STRING_ *pref
     }
 
     if (!bucket || bucket->NameLength < nlen) {
+        entry->NameLength = nlen;
+        entry->Prefix = prefix;
         entry->NodeTypeCode = PFX_NTC_ROOT_;
         entry->NextPrefixTree = bucket;
+        init_links(&entry->Links);
         *prev = entry;
         return TRUE;
     }
 
-    /* Bucket for nlen exists: insert into its splay tree */
+    /* Bucket for nlen exists: search BEFORE mutating entry so duplicates/re-inserts stay intact */
     SPLAY *cur = &bucket->Links;
+    bool go_left = false;
     for (;;) {
         PREFIX_TABLE_ENTRY_ *ce = pfx_from_links(cur);
+        if (ce == entry) return FALSE;
         const char *cb = ce->Prefix ? ce->Prefix->Buffer : NULL;
         USHORT cl = ce->Prefix ? ce->Prefix->Length : 0;
         int cmp = pfx_cmp_bytes(prefix->Buffer, prefix->Length, cb, cl);
         if (cmp == 0) return FALSE; /* Duplicate prefix */
         if (cmp < 0) {
-            if (!cur->LeftChild) {
-                cur->LeftChild = &entry->Links;
-                entry->Links.Parent = cur;
-                break;
-            }
+            if (!cur->LeftChild) { go_left = true; break; }
             cur = cur->LeftChild;
         } else {
-            if (!cur->RightChild) {
-                cur->RightChild = &entry->Links;
-                entry->Links.Parent = cur;
-                break;
-            }
+            if (!cur->RightChild) { go_left = false; break; }
             cur = cur->RightChild;
         }
     }
+    entry->NameLength = nlen;
+    entry->Prefix = prefix;
+    entry->NextPrefixTree = NULL;
     entry->NodeTypeCode = PFX_NTC_CHILD_;
+    init_links(&entry->Links);
+    if (go_left) cur->LeftChild = &entry->Links;
+    else cur->RightChild = &entry->Links;
+    entry->Links.Parent = cur;
     SPLAY *nr = splay(&entry->Links);
     pfx_replace_root(table, bucket, pfx_from_links(nr));
     return TRUE;
