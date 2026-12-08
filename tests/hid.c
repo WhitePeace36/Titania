@@ -958,30 +958,36 @@ static void test_winusb(void)
 #undef WU
     if (!pWinUsb_Initialize || !pWinUsb_ParseConfigurationDescriptor || !pWinUsb_ParseDescriptors || !pWinUsb_ControlTransfer) return;
 
-    /* WinUsb_Initialize: no device Titania lists is bound to WinUSB */
+    /* WinUsb_Initialize: no device Titania lists is bound to WinUSB. The documentation does not say what a failed call
+     * leaves in its output parameters; Titania gives them a defined value (no handle, 0 bytes), so a program that
+     * ignores the result does not go on with an uninitialised handle or length. In/out lengths stay as they were. */
     WINUSB_INTERFACE_HANDLE ih = (WINUSB_INTERFACE_HANDLE)0x1234;
     HANDLE h = CreateFileW(pad_path, 0, 3, NULL, OPEN_EXISTING, 0, NULL);
     SetLastError(0xdeadbeef);
-    CHECK(!pWinUsb_Initialize(h, &ih) && GetLastError() == ERROR_INVALID_FUNCTION && ih == (WINUSB_INTERFACE_HANDLE)0x1234);
+    CHECK(!pWinUsb_Initialize(h, &ih) && GetLastError() == ERROR_INVALID_FUNCTION && ih == NULL);
     CloseHandle(h);
     SetLastError(0xdeadbeef);
     CHECK(!pWinUsb_Initialize(INVALID_HANDLE_VALUE, &ih) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
     CHECK(!pWinUsb_Initialize(NULL, &ih) && GetLastError() == ERROR_INVALID_HANDLE);
     /* so no interface handle exists */
+    ih = (WINUSB_INTERFACE_HANDLE)0x1234;
     UCHAR buf[64]; ULONG got = 0xdead;
     SetLastError(0xdeadbeef);
     CHECK(!pWinUsb_Free(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
-    CHECK(!pWinUsb_ReadPipe(ih, 0x81, buf, sizeof buf, &got, NULL) && GetLastError() == ERROR_INVALID_HANDLE && got == 0xdead);
+    CHECK(!pWinUsb_ReadPipe(ih, 0x81, buf, sizeof buf, &got, NULL) && GetLastError() == ERROR_INVALID_HANDLE && got == 0);
+    got = 0xdead;
     WINUSB_SETUP_PACKET sp = { 0x80, 6, 0x100, 0, 18 };
     SetLastError(0xdeadbeef);
-    CHECK(!pWinUsb_ControlTransfer(ih, sp, buf, 18, &got, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!pWinUsb_ControlTransfer(ih, sp, buf, 18, &got, NULL) && GetLastError() == ERROR_INVALID_HANDLE && got == 0);
+    got = 0xdead;
     SetLastError(0xdeadbeef);
-    CHECK(!pWinUsb_GetDescriptor(ih, 1, 0, 0, buf, sizeof buf, &got) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!pWinUsb_GetDescriptor(ih, 1, 0, 0, buf, sizeof buf, &got) && GetLastError() == ERROR_INVALID_HANDLE && got == 0);
+    got = 0xdead;
     SetLastError(0xdeadbeef);
     CHECK(!pWinUsb_AbortPipe(ih, 0x81) && GetLastError() == ERROR_INVALID_HANDLE);
-    {   /* every other call on an interface handle fails the same way and writes nothing */
+    {   /* every other call on an interface handle fails the same way */
         WINUSB_INTERFACE_HANDLE assoc = (WINUSB_INTERFACE_HANDLE)0x5678;
         USB_INTERFACE_DESCRIPTOR ifd; WINUSB_PIPE_INFORMATION pi; UCHAR alt = 0x77; ULONG len = sizeof buf; OVERLAPPED ov = { 0 }; DWORD n = 0xdead;
         memset(&ifd, 0x55, sizeof ifd);
@@ -1004,7 +1010,7 @@ static void test_winusb(void)
         WU_FAILS(pWinUsb_WritePipe(ih, 0x01, buf, 8, &got, NULL));
 #undef WU_FAILS
         for (int i = 0; i < k; i++) CHECK(!r[i] && e[i] == ERROR_INVALID_HANDLE);
-        CHECK(assoc == (WINUSB_INTERFACE_HANDLE)0x5678 && alt == 0x77 && n == 0xdead && len == sizeof buf && ifd.bLength == 0x55 && got == 0xdead);
+        CHECK(assoc == NULL && alt == 0x77 && n == 0xdead && len == sizeof buf && ifd.bLength == 0x55 && got == 0);
     }
 
     /* the descriptor parsers: configuration 1 with interface 0 (HID, alt 0 and 1) and interface 1 (vendor) */
