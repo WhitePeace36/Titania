@@ -215,6 +215,17 @@ HRESULT CommandList::opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_R
     o.o[0] = keep(mask); o.o[1] = br;
     return S_OK;
 }
+HRESULT CommandList::mesh(tt::IUnknown *m, ID2D1Brush *b)
+{
+    MeshTriangles t;
+    void *br;
+    TRY(mesh_triangles(m, dev->factory, t));
+    if (st.aa != D2D1_ANTIALIAS_MODE_ALIASED) return D2DERR_WRONG_STATE;
+    TRY(brush(b, &br));
+    ListOp &o = add_draw(ListOp::MESH);
+    o.o[0] = keep(t.keep.get()); o.o[1] = br;
+    return S_OK;
+}
 HRESULT CommandList::fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity)
 {
     void *br, *ob = nullptr;
@@ -313,6 +324,7 @@ static HRESULT sink_op(ID2D1CommandSink *k, const ListOp &o)
     case ListOp::BITMAP: return k->DrawBitmap((ID2D1Bitmap *)o.o[0], r0, o.f, o.u, r1, (D2D1_MATRIX_4X4_F *)o.o[1]);
     case ListOp::IMAGE: return k->DrawImage((ID2D1Image *)o.o[0], o.has0 ? &o.p[0] : nullptr, r1, o.u, o.u2);
     case ListOp::OPACITY_MASK: return k->FillOpacityMask((ID2D1Bitmap *)o.o[0], b1, r0, r1);
+    case ListOp::MESH: return k->FillMesh((tt::IUnknown *)o.o[0], b1);
     case ListOp::FILL_GEOMETRY: return k->FillGeometry((ID2D1Geometry *)o.o[0], b1, (ID2D1Brush *)o.o[2]);
     case ListOp::FILL_RECTANGLE: return k->FillRectangle(&o.r[0], b1);
     case ListOp::PUSH_CLIP: return k->PushAxisAlignedClip(&o.r[0], o.u);
@@ -359,7 +371,6 @@ template <class D> struct SinkT : tt::Com<D, ID2D1CommandSink4> {
     HRESULT WINAPI SetPrimitiveBlend2(UINT32 b) override { return this->SetPrimitiveBlend(b); }
     /* never recorded */
     HRESULT WINAPI DrawGdiMetafile(tt::IUnknown *, const D2D1_POINT_2F *) override { return E_NOTIMPL; }
-    HRESULT WINAPI FillMesh(tt::IUnknown *, ID2D1Brush *) override { return E_NOTIMPL; }
     HRESULT WINAPI DrawInk(tt::IUnknown *, ID2D1Brush *, tt::IUnknown *) override { return E_NOTIMPL; }
     HRESULT WINAPI DrawGradientMesh(tt::IUnknown *) override { return E_NOTIMPL; }
     HRESULT WINAPI DrawGdiMetafile1(tt::IUnknown *, const D2D1_RECT_F *, const D2D1_RECT_F *) override { return E_NOTIMPL; }
@@ -395,6 +406,7 @@ struct Player final : SinkT<Player> {
     HRESULT WINAPI DrawImage(ID2D1Image *img, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32 interp, UINT32 comp) override
     { dc->DrawImage(img, o, r, interp, comp); return done(); }
     HRESULT WINAPI FillOpacityMask(ID2D1Bitmap *mk, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { dc->FillOpacityMask1(mk, b, dst, src); return done(); }
+    HRESULT WINAPI FillMesh(tt::IUnknown *m, ID2D1Brush *b) override { dc->FillMesh(m, b); return done(); }
     HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *ob) override { dc->FillGeometry(g, b, ob); return done(); }
     HRESULT WINAPI FillRectangle(const D2D1_RECT_F *r, ID2D1Brush *b) override { dc->FillRectangle(r, b); return done(); }
     HRESULT WINAPI PushAxisAlignedClip(const D2D1_RECT_F *r, UINT32 a) override { dc->PushAxisAlignedClip(r, a); return S_OK; }
@@ -441,6 +453,15 @@ struct Measure final : SinkT<Measure> {
         HRESULT hr = g->GetWidenedBounds(w, s, &x, 0.25f, &r);
         return FAILED(hr) ? hr : put(r);
     }
+    static D2D1_RECT_F grow(const D2D1_RECT_F &r, float h) { return { r.left - h, r.top - h, r.right + h, r.bottom + h }; }
+    /* the transform moves the line, not the pen (then h is half a hairline for that type) */
+    static bool fixed_pen(ID2D1StrokeStyle *s, float &h)
+    {
+        StrokeProps sp;
+        if (!s || !stroke_props_of(s, &sp) || sp.transform_type == D2D1_STROKE_TRANSFORM_TYPE_NORMAL) return false;
+        if (sp.transform_type == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE) h = 0.5f;
+        return true;
+    }
     HRESULT WINAPI Clear(const D2D1_COLOR_F *c) override
     {
         if (c->a != 0) return put({ -FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX });
@@ -462,17 +483,38 @@ struct Measure final : SinkT<Measure> {
         path_sink_release(ps);
         return hr;
     }
-    HRESULT WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *) override
+    HRESULT WINAPI DrawLine(D2D1_POINT_2F p0, D2D1_POINT_2F p1, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *s) override
     {
+        Mat x = xf();
+        float h = fabsf(w) / 2;
+        if (fixed_pen(s, h)) {
+            Pt a = apply(x, { p0.x, p0.y }), b = apply(x, { p1.x, p1.y });
+            p0 = { a.x, a.y }; p1 = { b.x, b.y }; x = IDENTITY;
+        }
         /* shortcut: the box around a square cap (its corners stick out of a slanted line), too big for the others;
          * exact bounds need the stroked outline */
         float dx = fabsf(p1.x - p0.x), dy = fabsf(p1.y - p0.y), d = hypotf(dx, dy);
-        float h = fabsf(w) / 2 * (d > 0 ? (dx + dy) / d : 1);
-        return put(bounds_of(xf(), { fminf(p0.x, p1.x) - h, fminf(p0.y, p1.y) - h, fmaxf(p0.x, p1.x) + h, fmaxf(p0.y, p1.y) + h }));
+        h *= d > 0 ? (dx + dy) / d : 1;
+        return put(bounds_of(x, { fminf(p0.x, p1.x) - h, fminf(p0.y, p1.y) - h, fmaxf(p0.x, p1.x) + h, fmaxf(p0.y, p1.y) + h }));
     }
     HRESULT WINAPI DrawGeometry(ID2D1Geometry *g, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *s) override { return stroked(g, w, s); }
-    HRESULT WINAPI DrawRectangle(const D2D1_RECT_F *r, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *) override
-    { float h = fabsf(w) / 2; return put(bounds_of(xf(), { r->left - h, r->top - h, r->right + h, r->bottom + h })); }
+    HRESULT WINAPI DrawRectangle(const D2D1_RECT_F *r, ID2D1Brush *, FLOAT w, ID2D1StrokeStyle *s) override
+    {
+        Mat x = xf();
+        float h = fabsf(w) / 2;
+        if (!fixed_pen(s, h)) return put(bounds_of(x, grow(*r, h)));
+        /* turned or skewed: GetWidenedBounds knows where the corners' miters end */
+        if ((x._12 || x._21) && (x._11 || x._22)) {
+            ID2D1Factory *f = nullptr;
+            ID2D1RectangleGeometry *g = nullptr;
+            s->GetFactory(&f);
+            HRESULT hr = f->CreateRectangleGeometry(r, &g);
+            if (SUCCEEDED(hr)) { hr = stroked(g, w, s); g->Release(); }
+            f->Release();
+            return hr;
+        }
+        return put(grow(bounds_of(x, *r), h));
+    }
     HRESULT WINAPI DrawBitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, FLOAT, UINT32, const D2D1_RECT_F *, const D2D1_MATRIX_4X4_F *) override
     {
         D2D1_RECT_F all = { 0, 0, 0, 0 };
@@ -494,6 +536,13 @@ struct Measure final : SinkT<Measure> {
         return put(bounds_of(mul(Mat{ 1, 0, 0, 1, dx, dy }, xf()), b));
     }
     HRESULT WINAPI FillOpacityMask(ID2D1Bitmap *mk, ID2D1Brush *, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override { return DrawBitmap(mk, dst, 1, 0, src, nullptr); }
+    HRESULT WINAPI FillMesh(tt::IUnknown *m, ID2D1Brush *) override
+    {
+        MeshTriangles t;
+        D2D1_RECT_F r;
+        HRESULT hr = mesh_triangles(m, nullptr, t);
+        return FAILED(hr) ? hr : mesh_bounds(t, xf(), r) ? put(r) : S_OK;
+    }
     HRESULT WINAPI FillGeometry(ID2D1Geometry *g, ID2D1Brush *, ID2D1Brush *) override
     {
         D2D1_RECT_F r;

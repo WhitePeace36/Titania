@@ -1034,7 +1034,7 @@ struct ListState {
 };
 struct ListOp {
     enum : UINT32 { AA, TEXT_AA, TAGS, PARAMS, TRANSFORM, BLEND, UNIT, CLEAR, GLYPHS, LINE, GEOMETRY, RECTANGLE, BITMAP, IMAGE,
-                    OPACITY_MASK, FILL_GEOMETRY, FILL_RECTANGLE, PUSH_CLIP, PUSH_LAYER, POP_CLIP, POP_LAYER };
+                    OPACITY_MASK, MESH, FILL_GEOMETRY, FILL_RECTANGLE, PUSH_CLIP, PUSH_LAYER, POP_CLIP, POP_LAYER };
     UINT32 op = 0, u = 0, u2 = 0;
     bool has0 = false, has1 = false;   /* r[0], r[1] (p[0]) were given */
     float f = 0;
@@ -1077,6 +1077,7 @@ struct CommandList final : tt::Com<CommandList, ID2D1CommandList> {
     HRESULT bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp);
     HRESULT image(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite);
     HRESULT opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src);
+    HRESULT mesh(tt::IUnknown *m, ID2D1Brush *b);
     HRESULT fill_geometry(ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *opacity);
     HRESULT fill_rectangle(const D2D1_RECT_F &r, ID2D1Brush *b);
     HRESULT push_clip(const D2D1_RECT_F &r, UINT32 aa);

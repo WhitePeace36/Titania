@@ -1358,6 +1358,7 @@ template <class I> struct RTFront : I {
     void WINAPI FillMesh(tt::IUnknown *mesh, ID2D1Brush *b) override
     {
         RTL;
+        RECORD(mesh(mesh, b));
         MeshTriangles t;
         HRESULT hr = mesh_triangles(mesh, r->factory, t);
         if (SUCCEEDED(hr) && r->aa != D2D1_ANTIALIAS_MODE_ALIASED) hr = D2DERR_WRONG_STATE;   /* documented: only aliased */

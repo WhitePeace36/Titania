@@ -24,12 +24,14 @@ struct Mesh final : tt::Com<Mesh, ID2D1Mesh> {
     enum { NEW, OPEN, CLOSED, BROKEN } state = NEW;   /* BROKEN: Close failed, or the sink was released without it */
     explicit Mesh(Factory *f) : factory(f) { factory_addref(f); }
     ~Mesh() { free(triangles); factory_release(factory); }
+    void drop() { free(triangles); triangles = nullptr; count = capacity = 0; }
     bool add(const D2D1_TRIANGLE *t, UINT32 n)
     {
         if (n > MAX_TRIANGLES - count) return false;
         if (count + n > capacity) {
             size_t want = std::max(count + n, std::min(capacity * 2, MAX_TRIANGLES));
             void *p = realloc(triangles, want * sizeof *t);
+            if (!p && want > count + n) p = realloc(triangles, (want = count + n) * sizeof *t);
             if (!p) return false;
             triangles = (D2D1_TRIANGLE *)p;
             capacity = want;
@@ -67,6 +69,7 @@ struct MeshSink final : tt::Com<MeshSink, ID2D1TessellationSink> {
         if (closed) return D2DERR_WRONG_STATE;
         closed = true;
         mesh->state = SUCCEEDED(error) ? Mesh::CLOSED : Mesh::BROKEN;
+        if (FAILED(error)) mesh->drop();   /* it can never be drawn */
         return error;
     }
 };
@@ -96,7 +99,7 @@ HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out)
     out.keep = tt::ComPtr<tt::IUnknown>(m);
     out.t = m->triangles;
     out.n = m->count;
-    return m->factory != f ? D2DERR_WRONG_FACTORY : m->state != Mesh::CLOSED ? D2DERR_WRONG_STATE : S_OK;
+    return f && m->factory != f ? D2DERR_WRONG_FACTORY : m->state != Mesh::CLOSED ? D2DERR_WRONG_STATE : S_OK;
 }
 
 /* the corners on the target; false: not all of them are finite */
@@ -108,17 +111,24 @@ static bool corners(const D2D1_TRIANGLE &t, const Mat &m, Pt p[3])
     return std::all_of(p, p + 3, [](Pt q) { return isfinite(q.x) && isfinite(q.y); });
 }
 
+bool mesh_bounds(const MeshTriangles &mesh, const Mat &m, D2D1_RECT_F &out)
+{
+    Pt v[3];
+    out = { INFINITY, INFINITY, -INFINITY, -INFINITY };
+    for (size_t i = 0; i < mesh.n; i++)
+        if (corners(mesh.t[i], m, v)) for (Pt q : v) out = { fminf(out.left, q.x), fminf(out.top, q.y), fmaxf(out.right, q.x), fmaxf(out.bottom, q.y) };
+    return out.left <= out.right;
+}
+
 int rasterize_triangles(const MeshTriangles &mesh, const Mat &m, const IRect &clip, Mask &out)
 {
     Pt v[3];
-    float l = INFINITY, t = INFINITY, r = -INFINITY, b = -INFINITY;
-    for (size_t i = 0; i < mesh.n; i++)
-        if (corners(mesh.t[i], m, v)) for (Pt q : v) { l = fminf(l, q.x); t = fminf(t, q.y); r = fmaxf(r, q.x); b = fmaxf(b, q.y); }
+    D2D1_RECT_F box;
     /* the first pixel whose centre is not left of (above) c, within the clip */
     auto pixel = [](double c, int lo, int hi) { return (int)std::clamp(ceil(c - 0.5), (double)lo, (double)hi); };
-    if (!(l <= r) || clip.l >= clip.r || clip.t >= clip.b) return 0;
-    out.x0 = pixel(l, clip.l, clip.r); out.w = pixel(r, clip.l, clip.r) - out.x0;
-    out.y0 = pixel(t, clip.t, clip.b); out.h = pixel(b, clip.t, clip.b) - out.y0;
+    if (clip.l >= clip.r || clip.t >= clip.b || !mesh_bounds(mesh, m, box)) return 0;
+    out.x0 = pixel(box.left, clip.l, clip.r); out.w = pixel(box.right, clip.l, clip.r) - out.x0;
+    out.y0 = pixel(box.top, clip.t, clip.b); out.h = pixel(box.bottom, clip.t, clip.b) - out.y0;
     if (out.w <= 0 || out.h <= 0) return 0;
     out.a.assign((size_t)out.w * out.h, 0);
     uint8_t most = 0;

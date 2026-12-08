@@ -1,7 +1,8 @@
 /*
  * Direct2D (d2d1.dll) on Direct3D 11 (DXVK). Design: docs/arch/graphics.md, "Direct2D".
  * Files: d2d1_internal.h (GUIDs, D3D11/DXGI and D2D interfaces, the factory, device and resource classes),
- * d2d1.cpp (their code, exports), d2d1_target.cpp (render targets and their interfaces), d2d1_list.cpp (command lists), d2d1_geom.cpp.
+ * d2d1.cpp (their code, exports), d2d1_target.cpp (render targets and their interfaces), d2d1_list.cpp (command lists),
+ * d2d1_geom.cpp (geometries, strokes, masks), d2d1_clip.cpp (boolean operations), d2d1_mesh.cpp.
  *
  * Every drawing call becomes one quad on the target's D3D11 device: geometry (shapes, paths,
  * strokes, glyph outlines) is flattened and rasterised on the CPU into an 8-bit coverage mask
@@ -18,7 +19,7 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: effects (ID2D1Effect), meshes, printing, SVG, ink, gradient meshes, ID2D1Factory3+ / ID2D1Device2+ / ID2D1DeviceContext2+.
+ * Not yet: effects (ID2D1Effect), printing, SVG, ink, gradient meshes, ID2D1Factory3+ / ID2D1Device2+ / ID2D1DeviceContext2+.
  */
 #include "d2d1_internal.h"
 namespace d2d {

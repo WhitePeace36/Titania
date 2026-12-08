@@ -225,7 +225,8 @@ static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const S
     else if (s.join != D2D1_LINE_JOIN_BEVEL && dt >= -0.9999f) {
         Pt mo = (perp(d0) + perp(d1)) * (hw * sg / (1 + dt)), m = v + mo;
         float ml = len(mo), limit = fmaxf(s.miter_limit, 1) * hw, da = dot(a - v, mo) / ml;
-        if (ml <= limit) out.push_back(m);
+        if (!isfinite(ml) || !isfinite(m.x) || !isfinite(m.y)) {}   /* absurdly wide: no miter, or the outline would stay open */
+        else if (ml <= limit) out.push_back(m);
         else if (s.join == D2D1_LINE_JOIN_MITER && da < limit) {   /* clipped at the limit */
             float k = (limit - da) / (ml - da);
             out.push_back(a + (m - a) * k);
@@ -240,7 +241,7 @@ static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool
                         UINT32 cap0, UINT32 cap1, float tol)
 {
     auto add = [&](std::vector<Pt> &&p) { Poly q; q.p = std::move(p); q.closed = true; out.push_back(std::move(q)); };
-    /* drop repeated points */
+    /* drop repeated points, and those that are not finite: their neighbours are joined */
     std::vector<Pt> p;
     for (Pt q : pts) if (isfinite(q.x) && isfinite(q.y) && (p.empty() || q.x != p.back().x || q.y != p.back().y)) p.push_back(q);
     if (closed && p.size() > 1 && p.front().x == p.back().x && p.front().y == p.back().y) p.pop_back();

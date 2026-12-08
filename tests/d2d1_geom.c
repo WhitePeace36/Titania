@@ -716,6 +716,48 @@ static void test_random(void)
     ok(!bad && samples > 100000, "random: %d bad, %d samples", bad, samples);
 }
 
+/* Widen of random lines. With round joins and caps a point is inside exactly when it is nearer to the line than half
+ * the width (if no segment is shorter than that); the other styles cover at least every segment and end where the
+ * longest miter (limit 3) does: it is cut straight, the corners of the cut are sqrt(3 * 3 + 1) half widths away */
+static void test_random_strokes(void)
+{
+    int bad = 0, inside = 0, outside = 0;
+    for (int it = 0; it < 1500 && bad < 5; it++) {
+        P p[12];
+        int n = 2 + rnd() % 9, closed = n > 2 && rnd() % 2, round = it & 1;
+        float hw = 1 + (rnd() % 500) / 100.f;
+        for (int i = 0; i < n;) {
+            p[i] = (P){ (float)(rnd() % 60000) / 1000, (float)(rnd() % 60000) / 1000 };
+            if ((!i || hypotf(p[i].x - p[i - 1].x, p[i].y - p[i - 1].y) > hw) && (i < n - 1 || hypotf(p[i].x - p[0].x, p[i].y - p[0].y) > hw)) i++;
+        }
+        D2D1_LINE_JOIN join = round ? D2D1_LINE_JOIN_ROUND : rnd() % 2 ? D2D1_LINE_JOIN_BEVEL : D2D1_LINE_JOIN_MITER;
+        D2D1_CAP_STYLE cap = round ? D2D1_CAP_STYLE_ROUND : D2D1_CAP_STYLE_FLAT;
+        D2D1_STROKE_STYLE_PROPERTIES sp = { cap, cap, cap, join, 3, D2D1_DASH_STYLE_SOLID, 0 };
+        ID2D1StrokeStyle *s = NULL;
+        ID2D1Factory_CreateStrokeStyle(factory, &sp, NULL, 0, &s);
+        ID2D1Geometry *g = path(0, D2D1_FIGURE_BEGIN_HOLLOW, closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN, p, (int[]){ n, 0 });
+        HRESULT hr = g->lpVtbl->Widen(g, 2 * hw, s, NULL, .001f, new_sink());
+        if (hr != S_OK || !order_ok) { bad++; printf("stroke %d: %#lx, order %d\n", it, hr, order_ok); }
+        for (int i = 0; i < 60; i++) {
+            double x = (rnd() % 8000) / 100. - 10, y = (rnd() % 8000) / 100. - 10, d = 1e30;
+            int beside = 0, w = got_winding(x, y);   /* beside: in the rectangle around a segment */
+            for (int k = 0; k < (closed ? n : n - 1); k++) {
+                P seg[2] = { p[k], p[(k + 1) % n] };
+                double dx = seg[1].x - seg[0].x, dy = seg[1].y - seg[0].y, l = hypot(dx, dy), one = 1e30;
+                double along = ((x - seg[0].x) * dx + (y - seg[0].y) * dy) / l;
+                winding(seg, 2, x, y, &one);
+                d = fmin(d, one);
+                beside |= along > .01 && along < l - .01 && one < hw - .01;
+            }
+            int in = round ? d < hw - .01 : beside, out = d > hw * (round ? 1 : 3.163) + .01;
+            inside += in; outside += out;
+            if ((in && !w) || (out && w)) { bad++; printf("stroke %d: winding %d at %f,%f, %f from the line, half width %f, join %d\n", it, w, x, y, d, hw, join); break; }
+        }
+        REL(g); REL(s);
+    }
+    ok(!bad && inside > 10000 && outside > 10000, "random strokes: %d bad, %d inside, %d outside", bad, inside, outside);
+}
+
 /* ---- meshes ---- */
 #define W 64
 static ID3D11Device *dev;
@@ -981,6 +1023,7 @@ int main(int argc, char **argv)
     test_widened();
     test_stroke_outline();
     test_random();
+    test_random_strokes();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
         /* not linked: "nogpu" has to run without a d3d11.dll */
         PFN_D3D11_CREATE_DEVICE create = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(LoadLibraryA("d3d11.dll"), "D3D11CreateDevice");

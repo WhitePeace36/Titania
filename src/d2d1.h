@@ -304,7 +304,8 @@ bool rasterize(const std::vector<Poly> &polys, bool nonzero, const IRect &clip, 
 struct Factory;
 HRESULT create_mesh(Factory *f, tt::IUnknown **out);
 struct MeshTriangles { tt::ComPtr<tt::IUnknown> keep; const D2D1_TRIANGLE *t = nullptr; size_t n = 0; };   /* keep: the mesh, referenced */
-HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out);   /* fails for what is not a closed mesh of f */
+HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out);   /* fails for what is not a closed mesh of f (NULL: of any factory) */
+bool mesh_bounds(const MeshTriangles &mesh, const Mat &m, D2D1_RECT_F &out);   /* false: nothing to draw */
 int rasterize_triangles(const MeshTriangles &mesh, const Mat &m, const IRect &clip, Mask &count);   /* aliased; how many triangles cover each pixel. Returns the highest count */
 void mask_layer(const Mask &count, int layer, Mask &out);   /* where the count is above layer (which must be below the highest) */
 

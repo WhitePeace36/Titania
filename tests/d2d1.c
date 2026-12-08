@@ -1633,7 +1633,7 @@ static HRESULT WINAPI k_rect(struct sink *s, const D2D1_RECT_F *r, ID2D1Brush *b
 static HRESULT WINAPI k_bitmap(struct sink *s, ID2D1Bitmap *b, const D2D1_RECT_F *d, FLOAT o, UINT32 i, const D2D1_RECT_F *src, const FLOAT *p) { if (!s->fail) ok(!d && src && src->right == 1 && !p && o == 0.25f, "bitmap arguments"); return note(s, 'B'); }
 static HRESULT WINAPI k_image(struct sink *s, ID2D1Image *i, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32 in, UINT32 c) { s->image_mode = c; return note(s, 'I'); }
 static HRESULT WINAPI k_meta(struct sink *s, void *m, const D2D1_POINT_2F *o) { return note(s, '?'); }
-static HRESULT WINAPI k_mesh(struct sink *s, void *m, ID2D1Brush *b) { return note(s, '?'); }
+static HRESULT WINAPI k_mesh(struct sink *s, void *m, ID2D1Brush *b) { return note(s, 'W'); }
 static HRESULT WINAPI k_mask(struct sink *s, ID2D1Bitmap *m, ID2D1Brush *b, const D2D1_RECT_F *d, const D2D1_RECT_F *src) { return note(s, 'M'); }
 static HRESULT WINAPI k_fgeom(struct sink *s, ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *o) { return note(s, o ? 'O' : 'F'); }
 static void (*on_fill)(ID2D1Brush *b);   /* does something to the brushes a sink gets */
@@ -1713,6 +1713,19 @@ static HRESULT draw_image(ID2D1DeviceContext *dc, ID2D1Image *img, const D2D1_PO
     return end(AS_RT(dc));
 }
 
+static ID2D1Mesh *triangle_mesh(ID2D1RenderTarget *rt, const D2D1_TRIANGLE *t, UINT32 n)
+{
+    ID2D1Mesh *m = NULL;
+    ID2D1TessellationSink *s = NULL;
+    HRESULT hr = rt->lpVtbl->CreateMesh(rt, &m);
+    ok(hr == S_OK && m, "CreateMesh: %#lx", hr);
+    m->lpVtbl->Open(m, &s);
+    s->lpVtbl->AddTriangles(s, t, n);
+    hr = s->lpVtbl->Close(s);
+    ok(hr == S_OK, "mesh: %#lx", hr);
+    IUnknown_Release((IUnknown *)s);
+    return m;
+}
 /* one of every drawing call a list records */
 static void list_scene(ID2D1DeviceContext *dc, ID2D1Bitmap *bmp, IDWriteTextLayout *text)
 {
@@ -1734,6 +1747,11 @@ static void list_scene(ID2D1DeviceContext *dc, ID2D1Bitmap *bmp, IDWriteTextLayo
     ID2D1RenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)red, 3, NULL);
     ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_ALIASED);
     ID2D1RenderTarget_FillOpacityMask(rt, bmp, (ID2D1Brush *)red, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &c, NULL);
+    /* the two overlap: blended twice there */
+    static const D2D1_TRIANGLE tri[2] = { { { 44, 2 }, { 62, 2 }, { 62, 22 } }, { { 48, 2 }, { 62, 2 }, { 48, 22 } } };
+    ID2D1Mesh *mesh = triangle_mesh(rt, tri, 2);
+    rt->lpVtbl->FillMesh(rt, mesh, (ID2D1Brush *)blue);
+    IUnknown_Release((IUnknown *)mesh);
     ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     RT_BMB(rt, bmp, NULL, NULL, &bb);
     ID2D1Factory_CreateRectangleGeometry(factory, &d, &g);
@@ -1785,7 +1803,7 @@ static void test_list_scene(void)
     int differ = 0, first = -1;
     for (int i = 0; i < 64 * 64; i++) {
         /* the ellipse and the rounded rectangle are geometries in a list: the edge pixels of stroked masks differ from the shader's shapes */
-        int x = i % 64, y = i / 64, tol = x < 26 && y > 24 ? 64 : 1;
+        int x = i % 64, y = i / 64, tol = x < 26 && y > 24 ? 48 : 1;
         if (!near_color(at(x, y), direct[i], tol) && !differ++) first = i;
     }
     ok(!differ, "%d pixels differ from drawing it directly, first (%d,%d): %08lx, directly %08lx", differ, first % 64, first / 64,
@@ -2092,6 +2110,64 @@ static void test_command_list(void)
     hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
     ok(hr == S_OK && fabsf(lb.left - 12.929f) < 0.01f && fabsf(lb.bottom - 47.071f) < 0.01f, "bounds of a slanted line: %#lx %f %f", hr, lb.left, lb.bottom);
     ID2D1Image_Release(l);
+
+    /* meshes: recorded with a reference, handed to the sink, measured */
+    static const D2D1_TRIANGLE tri = { { 4, 6 }, { 20, 6 }, { 4, 30 } };
+    ID2D1Mesh *mesh = triangle_mesh(rt, &tri, 1);
+    l = list_begin(dc);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_ALIASED);
+    rt->lpVtbl->FillMesh(rt, mesh, (ID2D1Brush *)br);
+    list_end(dc, l, target);
+    rc = IUnknown_Release((IUnknown *)mesh);
+    ok(rc == 1, "mesh references in the list: %lu", rc);
+    hr = stream(l, &sk, 4, 'W');
+    ok(hr == E_ABORT, "the sink gets the mesh: %#lx", hr);
+    hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+    ok(hr == S_OK && lb.left == 4 && lb.top == 6 && lb.right == 20 && lb.bottom == 30, "bounds of a mesh: %#lx %f %f %f %f", hr, lb.left, lb.top, lb.right, lb.bottom);
+    ID2D1Image_Release(l);
+    mesh = triangle_mesh(rt, &tri, 1);
+    l = list_begin(dc);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    rt->lpVtbl->FillMesh(rt, mesh, (ID2D1Brush *)br);
+    hr = end(rt);
+    ok(hr == D2DERR_WRONG_STATE, "an antialiased mesh in a list: %#lx", hr);
+    ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    hr = LIST_CLOSE(l);
+    ok(hr == D2DERR_WRONG_STATE, "Close after it: %#lx", hr);
+    ID2D1Image_Release(l);
+    rc = IUnknown_Release((IUnknown *)mesh);
+    ok(rc == 0, "the refused mesh is not kept: %lu", rc);
+
+    /* the bounds of strokes whose pen the transform does not scale: 10 wide and a hairline, a tenth of the size */
+    ID2D1Factory1 *f1 = NULL;
+    ID2D1Factory_QueryInterface(factory, &IID_ID2D1Factory1, (void **)&f1);
+    for (int type = D2D1_STROKE_TRANSFORM_TYPE_FIXED; type <= D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE; type++) {
+        D2D1_STROKE_STYLE_PROPERTIES1 fp = { 0, 0, 0, D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_SOLID, 0, type };
+        D2D1_MATRIX_3X2_F tenth = { .1f, 0, 0, .1f, 0, 0 }, turned = { .07071068f, .07071068f, -.07071068f, .07071068f, 30, 10 };
+        D2D1_RECT_F big = { 200, 200, 400, 300 };
+        D2D1_POINT_2F f0 = { 200, 200 }, f2 = { 400, 200 };
+        ID2D1StrokeStyle1 *fs = NULL;
+        float h = type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 5 : .5f, c = h * sqrtf(2);
+        hr = f1->lpVtbl->CreateStrokeStyle(f1, &fp, NULL, 0, &fs);
+        ok(hr == S_OK && fs, "stroke style %d: %#lx", type, hr);
+        for (int k = 0; k < 3; k++) {
+            static const char *const what[3] = { "line", "rectangle", "turned rectangle" };
+            D2D1_RECT_F want[3] = { { 20, 20 - h, 40, 20 + h }, { 20 - h, 20 - h, 40 + h, 30 + h }, { 22.92893f - c, 38.28427f - c, 44.14214f + c, 59.49747f + c } };
+            l = list_begin(dc);
+            ID2D1RenderTarget_SetTransform(rt, k == 2 ? &turned : &tenth);
+            if (!k) ID2D1RenderTarget_DrawLine(rt, f0, f2, (ID2D1Brush *)br, type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 10 : 0, (ID2D1StrokeStyle *)fs);
+            else ID2D1RenderTarget_DrawRectangle(rt, &big, (ID2D1Brush *)br, type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 10 : 0, (ID2D1StrokeStyle *)fs);
+            ID2D1RenderTarget_SetTransform(rt, &identity);
+            list_end(dc, l, target);
+            hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+            /* a line's box may be too big at its ends (room for caps), never too small */
+            ok(hr == S_OK && fabsf(lb.top - want[k].top) < .02f && fabsf(lb.bottom - want[k].bottom) < .02f && lb.left < want[k].left + .02f && lb.right > want[k].right - .02f
+               && lb.left > want[k].left - h - .02f && lb.right < want[k].right + h + .02f, "type %d, %s: %#lx %f %f %f %f", type, what[k], hr, lb.left, lb.top, lb.right, lb.bottom);
+            ID2D1Image_Release(l);
+        }
+        IUnknown_Release((IUnknown *)fs);
+    }
+    IUnknown_Release((IUnknown *)f1);
 
     /* a context without a bitmap has nothing to copy from */
     bmp = bitmap(rt, 2, 2, bits);
@@ -3064,7 +3140,9 @@ int main(int argc, char **argv)
     test_math();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
         D3D_FEATURE_LEVEL fl;
-        HRESULT hr = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+        /* not linked: "nogpu" has to run without a d3d11.dll */
+        PFN_D3D11_CREATE_DEVICE create = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(LoadLibraryA("d3d11.dll"), "D3D11CreateDevice");
+        HRESULT hr = !create ? E_FAIL : create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
         ok(hr == S_OK, "D3D11CreateDevice: %#lx", hr);
         if (SUCCEEDED(hr)) {
             test_dxgi_target();
