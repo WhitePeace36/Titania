@@ -3761,7 +3761,7 @@ bool drain(rswap *r, int timeout_ms, bool stop_if_free = false)
             if (timeout_ms < 0) pthread_cond_wait(&r->cv, &r->mu);
             else {
                 timespec ts = mono_deadline((uint64_t)timeout_ms * 1000000ull);
-                pthread_cond_timedwait(&r->cv, &r->mu, &ts);
+                pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
             }
         } else {
             r->polling = true;
@@ -4227,6 +4227,7 @@ static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoK
         tt::ScopedLock l(r->mu);
         for (uint32_t i = 0; i < ri->imageIndexCount; i++)
             if (ri->pImageIndices[i] < r->images.size()) { r->images[ri->pImageIndices[i]].free_ = true; r->images[ri->pImageIndices[i]].point = 0; }
+        pthread_cond_broadcast(&r->cv);   /* an acquire may wait for one */
     }
     return VK_SUCCESS;
 }
@@ -4275,7 +4276,7 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
             if (r->polling || r->reading) {
                 uint64_t wait_ns = rem_ns < 50000000ull ? rem_ns : 50000000ull;
                 timespec ts = mono_deadline(wait_ns);
-                pthread_cond_timedwait(&r->cv, &r->mu, &ts);
+                pthread_cond_clockwait(&r->cv, &r->mu, CLOCK_MONOTONIC, &ts);
                 if (r->lost) return VK_ERROR_SURFACE_LOST_KHR;
                 if (r->completed_present_id >= id) return VK_SUCCESS;
             } else {
