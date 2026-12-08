@@ -1333,6 +1333,8 @@ static void *win_main_thread(void *p)
                 m->ldr->BaseDllName.Buffer = (WCHAR *)bn;
                 m->ldr->BaseDllName.Length = (USHORT)(bl * 2);
                 m->ldr->BaseDllName.MaximumLength = (USHORT)(bl * 2 + 2);
+                extern void tt_ldr_rehash_module(tt_module *m);
+                tt_ldr_rehash_module(m);
             }
             m->win_path = new_path;
             snprintf(m->name, sizeof m->name, "steam.exe");

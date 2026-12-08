@@ -171,18 +171,29 @@ static inline bool module_pdata(const tt_module *m, RUNTIME_FUNCTION **out_tab, 
     return false;
 }
 
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a builtin's lazy sections, built on first access */
+
 static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_code, bool allow_cb = true)
 {
     *known_code = false;
     DWORD64 mod_base = 0;
     bool mod_known = false;
+    RUNTIME_FUNCTION *builtin_tab = NULL;
+    DWORD builtin_len = 0;
     auto probe = [&](tt_module *m) -> RUNTIME_FUNCTION * {
         if (!m) return NULL;
         mod_known = !m->builtin;
         mod_base = (DWORD64)m->base;
+        if (!allow_cb && m->builtin) return NULL;   /* never touch unmaterialized builtin .pdata inside signal handlers */
         RUNTIME_FUNCTION *tab = NULL;
         DWORD ntab = 0;
-        RUNTIME_FUNCTION *f = module_pdata(m, &tab, &ntab) ? search_table(tab, ntab, (DWORD)(pc - mod_base)) : NULL;
+        if (!module_pdata(m, &tab, &ntab)) return NULL;
+        if (m->builtin && !builtin_tab) {
+            builtin_tab = tab;
+            builtin_len = ntab * (DWORD)sizeof(RUNTIME_FUNCTION);
+            return NULL;   /* materialize outside ModListRead before searching */
+        }
+        RUNTIME_FUNCTION *f = search_table(tab, ntab, (DWORD)(pc - mod_base));
         for (int hops = 0; f && hops < 32; hops++) {
             uint32_t uw = 0;
             if (!tt_peek_u32(&f->UnwindData, &uw)) { f = NULL; break; }
@@ -199,6 +210,10 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     };
     RUNTIME_FUNCTION *fe = allow_cb ? tt::with_module_by_addr((void *)pc, probe)
                                     : tt::with_module_by_addr_signal((void *)pc, probe);
+    if (allow_cb && builtin_tab) {
+        tt_lazy_export_dir(builtin_tab, builtin_len);
+        fe = tt::with_module_by_addr((void *)pc, probe);
+    }
     if (mod_known) *known_code = true;
     if (mod_base) *base = mod_base;
     if (!fe && !in_fatal_crash && __atomic_load_n(&dyn_cur, __ATOMIC_ACQUIRE)) {   /* lock-free RCU snapshot: safe inside signal handlers */
@@ -237,8 +252,6 @@ static RUNTIME_FUNCTION *lookup_entry(DWORD64 pc, DWORD64 *base, bool *known_cod
     }
     return fe;
 }
-
-extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a builtin's lazy sections, built on first access */
 
 static WINAPI RUNTIME_FUNCTION *tt_RtlLookupFunctionTable(DWORD64 pc, DWORD64 *base, ULONG *len)
 {

@@ -125,6 +125,15 @@ static void module_link(tt_module *m)
     tt_module_sync_loadcount(m);
 }
 
+void tt_ldr_rehash_module(tt_module *m)
+{
+    if (!m || !m->ldr) return;
+    tt::ScopedLock l(tt_loader_lock);
+    list_unlink(&m->ldr->HashLinks);
+    m->ldr->BaseNameHashValue = ldr_hash_base_name(m->ldr->BaseDllName);
+    list_append(&ldr_hash_table[m->ldr->BaseNameHashValue & 31u], &m->ldr->HashLinks);
+}
+
 /* waits until every module list read section that began before the call has ended: a module
  * unlinked before it can be freed after it (include/titania.h; loader lock held) */
 void tt_loader::modlist_synchronize(void)

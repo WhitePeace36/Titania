@@ -269,6 +269,19 @@ static void test_pe_layout_and_checksum(void)
 }
 
 #ifdef _WIN64
+static volatile LONG g_bp_hits;
+static PVOID g_bp_expected;
+static LONG WINAPI dbgbp_veh(PEXCEPTION_POINTERS ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_BREAKPOINT &&
+        ep->ExceptionRecord->ExceptionAddress == g_bp_expected) {
+        g_bp_hits++;
+        ep->ContextRecord->Rip += 1;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static void test_pdata_and_unwind(void)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -368,6 +381,39 @@ static void test_pdata_and_unwind(void)
         }
     }
     FreeLibrary(gdi);
+
+    /* R2 regression: RtlLookupFunctionEntry on a freshly loaded, unmaterialized builtin (.pdata still PROT_NONE
+     * before any GetProcAddress or .rdata walk) materializes cleanly outside ModListRead. */
+    {
+        HMODULE fresh = LoadLibraryA("powrprof.dll");
+        CHECK(fresh != NULL, "LoadLibraryA(powrprof.dll) failed");
+        if (fresh) {
+            DWORD64 img_base = 0;
+            PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)(uintptr_t)fresh + 0x1000, &img_base, NULL);
+            CHECK(rf != NULL && img_base == (DWORD64)(uintptr_t)fresh && rf->BeginAddress == 0x1000,
+                  "RtlLookupFunctionEntry(unmaterialized powrprof.dll+0x1000) rf=%p base=%#llx",
+                  (void *)rf, (unsigned long long)img_base);
+            FreeLibrary(fresh);
+        }
+    }
+
+    /* R2 regression: SIGTRAP from ntdll!DbgBreakPoint (nt_body) delivers EXCEPTION_BREAKPOINT cleanly via VEH. */
+    {
+        typedef void (WINAPI *DbgBreakPoint_t)(void);
+        DbgBreakPoint_t pBp = (DbgBreakPoint_t)(void *)GetProcAddress(ntdll, "DbgBreakPoint");
+        CHECK(pBp != NULL, "missing ntdll!DbgBreakPoint");
+        if (pBp) {
+            g_bp_hits = 0;
+            g_bp_expected = (PVOID)pBp;
+            PVOID vh = AddVectoredExceptionHandler(1, dbgbp_veh);
+            CHECK(vh != NULL, "AddVectoredExceptionHandler failed");
+            if (vh) {
+                pBp();
+                RemoveVectoredExceptionHandler(vh);
+                CHECK(g_bp_hits == 1, "DbgBreakPoint VEH hits=%ld want 1", (long)g_bp_hits);
+            }
+        }
+    }
 }
 #endif
 
