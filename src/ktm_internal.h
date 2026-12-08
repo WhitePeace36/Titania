@@ -206,6 +206,7 @@ struct rm_state {
     /* Notification queue (always acquire nq_mu independently, NEVER before reg.mu) */
     pthread_mutex_t nq_mu;
     pthread_cond_t nq_cv;
+    bool closed = false;
     std::deque<KtmNotification> nq;
     std::deque<KtmAsyncWaiter> async_waiters;
 
@@ -276,8 +277,12 @@ tt_object *reg_find_addref_locked(std::unordered_map<KtmGuidKey, tt_object *, Kt
 void tx_destroy(void *p);
 void tm_destroy(void *p);
 void rm_destroy(void *p);
+void rm_last_close(void *p);
 void enlist_destroy(void *p);
 void regtx_destroy(void *p);
+
+/* Validate an optional TX / RegistryTransaction handle is live & active (0 = active; else NTSTATUS). */
+NTSTATUS validate_active_tx_or_regtx(HANDLE tx);
 
 /* Push a notification to an RM's queue (or complete an async waiter + IOCP). Never call while holding reg.mu! */
 void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n);

@@ -59,6 +59,7 @@ constexpr NTSTATUS ST_OBJECT_NAME_NOT_FOUND          = (NTSTATUS)0xC0000034;
 constexpr NTSTATUS ST_OBJECT_NAME_COLLISION          = (NTSTATUS)0xC0000035;
 constexpr NTSTATUS ST_OBJECT_PATH_NOT_FOUND          = (NTSTATUS)0xC000003A;
 constexpr NTSTATUS ST_OBJECT_PATH_SYNTAX_BAD         = (NTSTATUS)0xC000003B;
+constexpr NTSTATUS ST_HANDLES_CLOSED                 = (NTSTATUS)0xC000012C;
 constexpr NTSTATUS ST_TRANSACTION_NOT_ACTIVE         = (NTSTATUS)0xC0190003;
 constexpr NTSTATUS ST_TRANSACTION_SUPERIOR_EXISTS    = (NTSTATUS)0xC0190012;
 constexpr NTSTATUS ST_TRANSACTION_REQUEST_NOT_VALID  = (NTSTATUS)0xC0190013;
@@ -261,6 +262,11 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
             if (tt_is_pseudo_handle(oa_copy.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
             tt::Ref rr = tt::handle(oa_copy.RootDirectory, 0);
             if (!rr) return ST_INVALID_HANDLE;
+            if (char *pfx = tt_pns_prefix(rr.get())) {
+                free(pfx);
+            } else if (rr->type != TT_OBJ_CUSTOM || rr->u.custom.kind != 0x4E544449 /* DIR_KIND */) {
+                return ST_OBJECT_TYPE_MISMATCH;
+            }
         }
         return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_OK;
     }
@@ -282,7 +288,12 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
                     if (raw_name[i] == u'\\') return ST_OBJECT_PATH_NOT_FOUND;
                 canon_out = u"KTM";
                 for (const char *c = d; *c; c++) canon_out.push_back((char16_t)(unsigned char)*c);
-                canon_out.append(raw_name.data() + pfx_len, raw_name.size() - pfx_len);
+                bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE_) != 0;
+                for (size_t i = pfx_len; i < raw_name.size(); i++) {
+                    char16_t ch = raw_name[i];
+                    if (ci && ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch - u'A' + u'a');
+                    canon_out.push_back(ch);
+                }
                 return ST_OK;
             }
         }
@@ -367,6 +378,7 @@ NTSTATUS publish_object(tt_object *o, int want_kind, const std::u16string &canon
         }
         const char *name = cn ? cn : u8.c_str();
         o->name = cn ? cn : strdup(name);
+        if (!o->name) { tt_object_release(o); return ST_NO_MEMORY; }
         if (tt_object *ex = tt_named_insert(o)) {
             tt_object_release(o);
             if (ex->type != TT_OBJ_CUSTOM || ex->u.custom.kind != want_kind) {
@@ -532,6 +544,26 @@ void rm_destroy(void *p)
     }
 }
 
+void rm_last_close(void *p)
+{
+    auto *r = (rm_state *)p;
+    if (!r) return;
+    std::deque<KtmAsyncWaiter> cancelled;
+    tt::Ref old_iocp;
+    ULONG_PTR iocp_key = 0;
+    pthread_mutex_lock(&r->nq_mu);
+    r->closed = true;
+    cancelled.swap(r->async_waiters);
+    old_iocp = std::move(r->iocp_obj);
+    iocp_key = r->iocp_key;
+    pthread_cond_broadcast(&r->nq_cv);
+    pthread_mutex_unlock(&r->nq_mu);
+    if (old_iocp) {
+        for (const auto &w : cancelled)
+            tt_iocp_post(old_iocp.get(), iocp_key, (void *)w.ctx, (DWORD)ST_HANDLES_CLOSED, 0);
+    }
+}
+
 void enlist_destroy(void *p)
 {
     auto *e = (enlist_state *)p;
@@ -548,6 +580,27 @@ void regtx_destroy(void *p)
     delete (regtx_state *)p;
 }
 
+NTSTATUS validate_active_tx_or_regtx(HANDLE tx)
+{
+    if (!tx) return ST_OK;
+    if (tt_is_pseudo_handle(tx)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref tr = tt::handle(tx, 0);
+    if (!tr) return ST_INVALID_HANDLE;
+    if (tr->type == TT_OBJ_CUSTOM && tr->u.custom.kind == KIND_TX &&
+        tr->u.custom.destroy == tx_destroy && tr->u.custom.data) {
+        auto &reg = ktm_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        return ((tx_state *)tr->u.custom.data)->state == 0 ? ST_OK : ST_TRANSACTION_NOT_ACTIVE;
+    }
+    if (tr->type == TT_OBJ_CUSTOM && tr->u.custom.kind == KIND_REGTX &&
+        tr->u.custom.destroy == regtx_destroy && tr->u.custom.data) {
+        auto &reg = ktm_reg();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        return ((regtx_state *)tr->u.custom.data)->state == 0 ? ST_OK : ST_TRANSACTION_NOT_ACTIVE;
+    }
+    return ST_OBJECT_TYPE_MISMATCH;
+}
+
 void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
 {
     if (!rm_obj || rm_obj->type != TT_OBJ_CUSTOM || rm_obj->u.custom.kind != KIND_RM || !rm_obj->u.custom.data)
@@ -559,11 +612,16 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
     bool has_waiter = false;
 
     pthread_mutex_lock(&r->nq_mu);
+    if (r->closed) {
+        pthread_mutex_unlock(&r->nq_mu);
+        return;
+    }
     if (!r->async_waiters.empty() && r->iocp_obj) {
         waiter = r->async_waiters.front();
         r->async_waiters.pop_front();
-        iocp_post_obj = tt::Ref(r->iocp_obj.get());
-        if (iocp_post_obj) __atomic_fetch_add(&iocp_post_obj.get()->refs, 1, __ATOMIC_RELAXED);
+        tt_object *raw_iocp = r->iocp_obj.get();
+        __atomic_fetch_add(&raw_iocp->refs, 1, __ATOMIC_RELAXED);
+        iocp_post_obj = tt::Ref(raw_iocp);
         iocp_key = r->iocp_key;
         has_waiter = true;
     } else {
@@ -594,7 +652,7 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n)
                 memcpy(waiter.ret_len, &total, sizeof total);
             written = total;
         } else {
-            comp_st = ST_ACCESS_VIOLATION;
+            comp_st = pst ? pst : ST_ACCESS_VIOLATION;
         }
         tt_iocp_post(iocp_post_obj.get(), iocp_key, (void *)waiter.ctx, (DWORD)comp_st, written);
     }
@@ -820,13 +878,12 @@ static WINAPI NTSTATUS tt_NtOpenTransactionManager(HANDLE *tm_handle, DWORD desi
     if (has_id) {
         auto &reg = tt_ktm::ktm_reg();
         std::lock_guard<std::mutex> lk(reg.mu);
-        found = tt_ktm::reg_find_addref_locked(reg.tms, want_id);
-        if (found && has_lname) {
-            auto *m = (tt_ktm::tm_state *)found->u.custom.data;
-            if (!m || !u16_ieq(m->log_name, lname)) {
-                tt_object_release(found);
+        auto it = reg.tms.find(tt_ktm::guid_key(want_id));
+        if (it != reg.tms.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+            auto *m = (tt_ktm::tm_state *)it->second->u.custom.data;
+            if (has_lname && (!m || !u16_ieq(m->log_name, lname)))
                 return ST_TM_IDENTITY_MISMATCH;
-            }
+            found = tt_ktm::reg_find_addref_locked(reg.tms, want_id);
         }
         if (!found) return ST_TRANSACTIONMANAGER_NOT_FOUND;
     } else if (has_lname) {
@@ -1188,6 +1245,7 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
     o->u.custom.kind = tt_ktm::KIND_RM;
     o->u.custom.data = r;
     o->u.custom.destroy = tt_ktm::rm_destroy;
+    o->u.custom.last_close = tt_ktm::rm_last_close;
 
     {
         auto &reg = tt_ktm::ktm_reg();
@@ -1227,13 +1285,11 @@ static WINAPI NTSTATUS tt_NtOpenResourceManager(HANDLE *rm_handle, DWORD desired
     if (has_id) {
         auto &reg = tt_ktm::ktm_reg();
         std::lock_guard<std::mutex> lk(reg.mu);
-        found = tt_ktm::reg_find_addref_locked(reg.rms, want_id);
-        if (found) {
-            auto *r = (tt_ktm::rm_state *)found->u.custom.data;
-            if (!r || !tt_ktm::guid_eq(r->tm_id, m->id)) {
-                tt_object_release(found);
-                found = nullptr;
-            }
+        auto it = reg.rms.find(tt_ktm::guid_key(want_id));
+        if (it != reg.rms.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+            auto *r = (tt_ktm::rm_state *)it->second->u.custom.data;
+            if (r && tt_ktm::guid_eq(r->tm_id, m->id))
+                found = tt_ktm::reg_find_addref_locked(reg.rms, want_id);
         }
         if (!found) return ST_OBJECT_NAME_NOT_FOUND;
     } else {
@@ -1359,17 +1415,25 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
         return ST_INVALID_PARAMETER;
     }
 
-    auto try_pop_locked = [&](NTSTATUS &pop_st, ULONG &out_len) -> bool {
+    auto try_pop_locked = [&](tt_ktm::KtmNotification &kn_out, NTSTATUS &pop_st, ULONG &out_len) -> bool {
         if (r->nq.empty()) return false;
         const auto &front = r->nq.front();
         ULONG need = (ULONG)(sizeof(tt_ktm::TRANSACTION_NOTIFICATION_) + front.args.size());
         if (notif_len < need) {
             out_len = need;
             pop_st = ST_BUFFER_TOO_SMALL;
+            /* Wake another waiter that may have a larger buffer so it isn't starved */
+            pthread_cond_signal(&r->nq_cv);
             return true;
         }
-        tt_ktm::KtmNotification kn = std::move(r->nq.front());
+        kn_out = std::move(r->nq.front());
         r->nq.pop_front();
+        out_len = need;
+        pop_st = ST_OK;
+        return true;
+    };
+
+    auto write_popped_unlocked = [&](const tt_ktm::KtmNotification &kn, ULONG out_len) {
         tt_ktm::TRANSACTION_NOTIFICATION_ hdr{};
         hdr.TransactionKey = kn.tx_key;
         hdr.TransactionNotification = kn.notif_type;
@@ -1378,17 +1442,23 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
         memcpy(notif_buf, &hdr, sizeof hdr);
         if (!kn.args.empty())
             memcpy((BYTE *)notif_buf + sizeof hdr, kn.args.data(), kn.args.size());
-        out_len = need;
-        pop_st = ST_OK;
-        return true;
+        write_opt_retlen(ret_len, out_len);
     };
 
+    tt_ktm::KtmNotification kn{};
     NTSTATUS pop_st = ST_OK;
     ULONG out_len = 0;
-    if (try_pop_locked(pop_st, out_len)) {
+    if (try_pop_locked(kn, pop_st, out_len)) {
         pthread_mutex_unlock(&r->nq_mu);
-        write_opt_retlen(ret_len, out_len);
+        if (pop_st == ST_OK) write_popped_unlocked(kn, out_len);
+        else write_opt_retlen(ret_len, out_len);
         return pop_st;
+    }
+
+    if (r->closed) {
+        pthread_mutex_unlock(&r->nq_mu);
+        write_opt_retlen(ret_len, 0);
+        return ST_HANDLES_CLOSED;
     }
 
     if (asynchronous) {
@@ -1423,9 +1493,9 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
         ts.tv_sec += (time_t)sec_add;
         ts.tv_nsec += (long)nsec_add;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        while (r->nq.empty()) {
+        while (r->nq.empty() && !r->closed) {
             int rc = pthread_cond_clockwait(&r->nq_cv, &r->nq_mu, CLOCK_MONOTONIC, &ts);
-            if (!r->nq.empty()) break;
+            if (!r->nq.empty() || r->closed) break;
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&r->nq_mu);
                 write_opt_retlen(ret_len, 0);
@@ -1433,13 +1503,19 @@ static WINAPI NTSTATUS tt_NtGetNotificationResourceManager(HANDLE rm_handle, voi
             }
         }
     } else {
-        while (r->nq.empty())
+        while (r->nq.empty() && !r->closed)
             pthread_cond_wait(&r->nq_cv, &r->nq_mu);
     }
 
-    try_pop_locked(pop_st, out_len);
+    bool got = try_pop_locked(kn, pop_st, out_len);
+    bool was_closed = r->closed;
     pthread_mutex_unlock(&r->nq_mu);
-    write_opt_retlen(ret_len, out_len);
+    if (!got) {
+        write_opt_retlen(ret_len, 0);
+        return was_closed ? ST_HANDLES_CLOSED : ST_TIMEOUT;
+    }
+    if (pop_st == ST_OK) write_popped_unlocked(kn, out_len);
+    else write_opt_retlen(ret_len, out_len);
     return pop_st;
 }
 
@@ -1504,13 +1580,11 @@ static WINAPI NTSTATUS tt_NtOpenTransaction(HANDLE *tx_handle, DWORD desired_acc
     if (has_uow) {
         auto &reg = tt_ktm::ktm_reg();
         std::lock_guard<std::mutex> lk(reg.mu);
-        found = tt_ktm::reg_find_addref_locked(reg.txs, want_uow);
-        if (found && tm_ref) {
-            auto *t = (tt_ktm::tx_state *)found->u.custom.data;
-            if (!t || (t->has_tm && !tt_ktm::guid_eq(t->tm_id, tm_ref->id))) {
-                tt_object_release(found);
-                found = nullptr;
-            }
+        auto it = reg.txs.find(tt_ktm::guid_key(want_uow));
+        if (it != reg.txs.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+            auto *t = (tt_ktm::tx_state *)it->second->u.custom.data;
+            if (t && (!tm_ref || !t->has_tm || tt_ktm::guid_eq(t->tm_id, tm_ref->id)))
+                found = tt_ktm::reg_find_addref_locked(reg.txs, want_uow);
         }
         if (!found) return ST_TRANSACTION_NOT_FOUND;
     } else {
@@ -1831,13 +1905,11 @@ static WINAPI NTSTATUS tt_NtOpenEnlistment(HANDLE *en_handle, DWORD desired_acce
     if (has_id) {
         auto &reg = tt_ktm::ktm_reg();
         std::lock_guard<std::mutex> lk(reg.mu);
-        found = tt_ktm::reg_find_addref_locked(reg.enlists, want_id);
-        if (found) {
-            auto *e = (tt_ktm::enlist_state *)found->u.custom.data;
-            if (!e || !tt_ktm::guid_eq(e->rm_id, r->id)) {
-                tt_object_release(found);
-                found = nullptr;
-            }
+        auto it = reg.enlists.find(tt_ktm::guid_key(want_id));
+        if (it != reg.enlists.end() && __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) > 0) {
+            auto *e = (tt_ktm::enlist_state *)it->second->u.custom.data;
+            if (e && tt_ktm::guid_eq(e->rm_id, r->id))
+                found = tt_ktm::reg_find_addref_locked(reg.enlists, want_id);
         }
         if (!found) return ST_ENLISTMENT_NOT_FOUND;
     } else {

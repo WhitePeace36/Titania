@@ -3425,14 +3425,10 @@ static WINAPI NTSTATUS_ tt_NtSetInformationKey(HANDLE k, ULONG cls, const void *
     return reg_status(tt_reg_set_info(k, (int)cls, local, need_len));
 }
 /* transactions are not atomic here (ktm.cpp): validate non-NULL TransactionHandle then delegate */
+namespace tt_ktm { NTSTATUS validate_active_tx_or_regtx(HANDLE tx); }
 static NTSTATUS_ tx_ref_opt(HANDLE tx)
 {
-    if (!tx) return ST_SUCCESS;
-    if (tt_is_pseudo_handle(tx)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref tr = tt::handle(tx, 0);
-    if (!tr) return ST_INVALID_HANDLE;
-    if (tr->type != TT_OBJ_CUSTOM || (tr->u.custom.kind != 'T' && tr->u.custom.kind != 0x52545831)) return ST_OBJECT_TYPE_MISMATCH;
-    return ST_SUCCESS;
+    return (NTSTATUS_)tt_ktm::validate_active_tx_or_regtx(tx);
 }
 static WINAPI NTSTATUS_ tt_NtCreateKeyTransacted(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, HANDLE tx, ULONG *disp)
 { TT_REG_CALL; if (NTSTATUS_ st = tx_ref_opt(tx)) return st; return tt_NtCreateKey(out, access, oa, title, cls, opts, disp); }

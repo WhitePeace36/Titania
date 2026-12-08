@@ -302,6 +302,7 @@ static WINAPI BOOL tt_SetTransactionInformation(HANDLE h, DWORD iso, DWORD isof,
     t->iso = iso;
     t->isof = isof;
     t->timeout = timeout;
+    t->timeout_100ns = timeout ? -((int64_t)timeout * 10000LL) : 0;
     if (desc) t->desc = std::move(dstr);
     return TRUE;
 }
@@ -546,6 +547,7 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
     o->u.custom.kind = 'R';
     o->u.custom.data = r;
     o->u.custom.destroy = rm_destroy;
+    o->u.custom.last_close = tt_ktm::rm_last_close;
     {
         auto &reg = ktm_reg();
         std::lock_guard<std::mutex> lk(reg.mu);
@@ -620,11 +622,18 @@ static WINAPI BOOL tt_SetResourceManagerCompletionPort(HANDLE h, HANDLE iocp, UL
 {
     auto r = rm_get(h);
     if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!iocp) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    auto &reg = ktm_reg();
-    std::lock_guard<std::mutex> lk(reg.mu);
+    tt::Ref iocp_ref;
+    if (!iocp || tt_nt_ref(iocp, TT_OBJ_IOCP, iocp_ref) != 0) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    pthread_mutex_lock(&r->nq_mu);
+    tt::Ref old_iocp = std::move(r->iocp_obj);
     r->iocp = iocp;
+    r->iocp_obj = std::move(iocp_ref);
     r->iocp_key = key;
+    pthread_mutex_unlock(&r->nq_mu);
+    (void)old_iocp;
     return TRUE;
 }
 

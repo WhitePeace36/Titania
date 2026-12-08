@@ -28,6 +28,7 @@ typedef struct { ULONG Length; HANDLE RootDirectory; USTR *ObjectName; ULONG Att
 #define ST_OBJECT_TYPE_MISMATCH           ((NTSTATUS)0xC0000024)
 #define ST_OBJECT_NAME_NOT_FOUND          ((NTSTATUS)0xC0000034)
 #define ST_OBJECT_NAME_COLLISION          ((NTSTATUS)0xC0000035)
+#define ST_HANDLES_CLOSED                 ((NTSTATUS)0xC000012C)
 #define ST_TRANSACTION_NOT_ACTIVE         ((NTSTATUS)0xC0190003)
 #define ST_TRANSACTION_SUPERIOR_EXISTS    ((NTSTATUS)0xC0190012)
 #define ST_TRANSACTION_REQUEST_NOT_VALID  ((NTSTATUS)0xC0190013)
@@ -328,6 +329,20 @@ static DWORD WINAPI commit_worker(void *arg)
     CommitThreadCtx *c = (CommitThreadCtx *)arg;
     Sleep(30);
     return (DWORD)fCommitTx(c->tx, TRUE);
+}
+
+typedef struct {
+    HANDLE rm;
+    volatile NTSTATUS status;
+} CloseWaitCtx;
+
+static DWORD WINAPI close_wait_worker(void *arg)
+{
+    CloseWaitCtx *c = (CloseWaitCtx *)arg;
+    struct { void *key; ULONG notif; LARGE_INTEGER vc; ULONG arglen; } tn;
+    ULONG rlen = 0;
+    c->status = fGetNotifRM(c->rm, &tn, sizeof tn, NULL, &rlen, 0, 0);
+    return 0;
 }
 
 static void test_ktm_lifecycle(void)
@@ -677,8 +692,88 @@ static void test_ktm_lifecycle(void)
     CHECKX(fEnumTxObj(NULL, 4, &cur1, sizeof cur1, &rlen), ST_INVALID_PARAMETER, "EnumTxObj invalid type");
     CHECKX(fEnumTxObj(NULL, 0, &cur1, 16, &rlen), ST_BUFFER_TOO_SMALL, "EnumTxObj small buf");
 
-    /* LastError must remain untouched across all Nt* calls */
-    CHECKX(GetLastError(), 0x13572468u, "LastError preserved across KTM Nt* syscalls");
+    /* M1: closing last RM handle unblocks thread blocked in untimed NtGetNotificationResourceManager
+     * AND cancels queued async waiters on the bound IOCP with STATUS_HANDLES_CLOSED */
+    {
+        HANDLE hRMClose = NULL;
+        CHECKX(fCreateRM(&hRMClose, RESOURCEMANAGER_ALL_ACCESS, hTM, NULL, NULL, 0, NULL), ST_OK, "M1 CreateRM");
+        CloseWaitCtx cw = { hRMClose, 0x77777777 };
+        HANDLE wt2 = CreateThread(NULL, 0, close_wait_worker, &cw, 0, NULL);
+        CHECK(wt2 != NULL, "M1 waiter thread");
+        Sleep(30);
+        CHECK(CloseHandle(hRMClose), "M1 CloseHandle(hRMClose)");
+        CHECK(WaitForSingleObject(wt2, 3000) == WAIT_OBJECT_0, "M1 waiter thread unblocked on RM close");
+        CHECKX(cw.status, ST_HANDLES_CLOSED, "M1 blocked GetNotif returned STATUS_HANDLES_CLOSED");
+        if (wt2) CloseHandle(wt2);
+
+        /* Async waiter cancelled on RM close */
+        HANDLE hRMAsync = NULL;
+        HANDLE iocp2 = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        CHECKX(fCreateRM(&hRMAsync, RESOURCEMANAGER_ALL_ACCESS, hTM, NULL, NULL, 0, NULL), ST_OK, "M1 async CreateRM");
+        struct { HANDLE port; ULONG_PTR key; } rc2 = { iocp2, (ULONG_PTR)0x4321u };
+        CHECKX(fSetRM(hRMAsync, 1, &rc2, sizeof rc2), ST_OK, "M1 async SetRM IOCP");
+        ULONG ar = 0;
+        CHECKX(fGetNotifRM(hRMAsync, &tn, sizeof tn, NULL, &ar, 1, (ULONG_PTR)0x9876u), ST_PENDING, "M1 async pending");
+        CHECK(CloseHandle(hRMAsync), "M1 CloseHandle(hRMAsync)");
+        DWORD abytes = 0; ULONG_PTR akey = 0; OVERLAPPED *aov = NULL;
+        BOOL gq = GetQueuedCompletionStatus(iocp2, &abytes, &akey, &aov, 2000);
+        CHECK(!gq && akey == (ULONG_PTR)0x4321u && aov == (OVERLAPPED *)(ULONG_PTR)0x9876u, "M1 async waiter cancelled via IOCP");
+        CloseHandle(iocp2);
+    }
+
+    /* M3 & m4: ktmw32!SetResourceManagerCompletionPort validates IOCP & binds r->iocp_obj;
+     * ktmw32!SetTransactionInformation syncs timeout_100ns for NtQueryInformationTransaction */
+    {
+        HMODULE ktm = LoadLibraryA("ktmw32.dll");
+        CHECK(ktm != NULL, "load ktmw32.dll");
+        if (ktm) {
+            typedef BOOL (WINAPI *srmcp_t)(HANDLE, HANDLE, ULONG_PTR);
+            typedef BOOL (WINAPI *stxi_t)(HANDLE, DWORD, DWORD, DWORD, LPWSTR);
+            srmcp_t pSetRMCP = (srmcp_t)GetProcAddress(ktm, "SetResourceManagerCompletionPort");
+            stxi_t pSetTxI = (stxi_t)GetProcAddress(ktm, "SetTransactionInformation");
+            CHECK(pSetRMCP && pSetTxI, "ktmw32 exports");
+            if (pSetRMCP && pSetTxI) {
+                HANDLE hRM3 = NULL, iocp3 = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+                HANDLE badEv = CreateEventA(NULL, FALSE, FALSE, NULL);
+                CHECKX(fCreateRM(&hRM3, RESOURCEMANAGER_ALL_ACCESS, hTM, NULL, NULL, 0, NULL), ST_OK, "M3 CreateRM");
+                CHECK(!pSetRMCP(hRM3, badEv, 0x11u) && GetLastError() == ERROR_INVALID_HANDLE, "M3 SetRMCP rejects Event");
+                CHECK(pSetRMCP(hRM3, iocp3, (ULONG_PTR)0xCAFEu), "M3 SetRMCP accepts IOCP");
+                HANDLE hTx6 = NULL, hEn6 = NULL;
+                CHECKX(fCreateTx(&hTx6, TRANSACTION_ALL_ACCESS, NULL, NULL, hTM, 0, 0, 0, NULL, NULL), ST_OK, "M3 CreateTx6");
+                CHECK(pSetTxI(hTx6, 3, 4, 2500, (LPWSTR)L"KtmWin32Sync"), "m4 ktmw32 SetTransactionInformation");
+                BYTE p6[128]; memset(p6, 0, sizeof p6);
+                CHECKX(fQueryTx(hTx6, 1, p6, sizeof p6, &rlen), ST_OK, "m4 NtQueryTx after ktmw32 SetTxInfo");
+                CHECK(*(int64_t *)(p6 + 8) == -25000000LL, "m4 timeout_100ns synced to -25000000");
+                CHECKX(fCreateEn(&hEn6, ENLISTMENT_ALL_ACCESS, hRM3, hTx6, NULL, 0, TRANSACTION_NOTIFY_COMMIT, (void *)(ULONG_PTR)0x4242u), ST_OK, "M3 CreateEn6");
+                ULONG ar3 = 0;
+                memset(&tn, 0, sizeof tn);
+                CHECKX(fGetNotifRM(hRM3, &tn, sizeof tn, NULL, &ar3, 1, (ULONG_PTR)0x3131u), ST_PENDING, "M3 async pending after ktmw32 SetRMCP");
+                CHECKX(fCommitTx(hTx6, TRUE), ST_OK, "M3 CommitTx6");
+                DWORD b3 = 0; ULONG_PTR k3 = 0; OVERLAPPED *ov3 = NULL;
+                CHECK(GetQueuedCompletionStatus(iocp3, &b3, &k3, &ov3, 2000) && k3 == (ULONG_PTR)0xCAFEu &&
+                      ov3 == (OVERLAPPED *)(ULONG_PTR)0x3131u && tn.key == (void *)(ULONG_PTR)0x4242u, "M3 IOCP delivery via ktmw32 SetRMCP");
+                CloseHandle(hEn6); CloseHandle(hTx6); CloseHandle(hRM3); CloseHandle(badEv); CloseHandle(iocp3);
+                SetLastError(0x13572468u); /* restore sentinel after Win32 ktmw32 calls */
+            }
+        }
+    }
+
+    /* m5: case-insensitive KTM directory name match + non-dir RootDirectory without ObjectName rejected */
+    {
+        HANDLE ev_root = CreateEventA(NULL, FALSE, FALSE, NULL);
+        SetLastError(0x13572468u);
+        USTR tx_lower; init_us(&tx_lower, L"\\transaction\\wave8namedtx1");
+        OA tx_lower_oa; init_oa(&tx_lower_oa, &tx_lower, OBJ_CASE_INSENSITIVE_);
+        HANDLE hTxCI = NULL;
+        CHECKX(fOpenTx(&hTxCI, TRANSACTION_QUERY_INFORMATION, &tx_lower_oa, NULL, NULL), ST_OK, "m5 case-insensitive \\Transaction\\ open");
+        if (hTxCI) CloseHandle(hTxCI);
+        OA bad_root_oa; init_oa(&bad_root_oa, NULL, 0);
+        bad_root_oa.RootDirectory = ev_root;
+        HANDLE hBad = NULL;
+        CHECKX(fCreateTM(&hBad, TRANSACTIONMANAGER_ALL_ACCESS, &bad_root_oa, NULL, TRANSACTION_MANAGER_VOLATILE, 0), ST_OBJECT_TYPE_MISMATCH, "m5 non-dir RootDirectory without ObjectName");
+        CHECKX(GetLastError(), 0x13572468u, "LastError preserved across KTM Nt* syscalls");
+        CloseHandle(ev_root);
+    }
 
     CloseHandle(hEnAsync); CloseHandle(hTx5);
     CloseHandle(hEnWake); CloseHandle(hTx4);
@@ -739,6 +834,19 @@ static void test_registry_transactions(void)
         CHECKX(fCreateKeyTx(&hk1, KEY_ALL_ACCESS, &koa, 0, NULL, REG_OPTION_VOLATILE, hRtx, &disp), ST_OK, "NtCreateKeyTransacted with RegistryTransaction");
         CHECKX(fOpenKeyTx(&hk2, KEY_READ, &koa, hRtx), ST_OK, "NtOpenKeyTransacted with RegistryTransaction");
         CHECKX(fOpenKeyTxEx(&hk3, KEY_READ, &koa, 0, hKtmTx), ST_OK, "NtOpenKeyTransactedEx with KTM TX");
+        /* M2: committed/rolled-back KTM TX and RegistryTransaction rejected with STATUS_TRANSACTION_NOT_ACTIVE */
+        HANDLE hKtmDone = NULL, hRtxDone = NULL, hkBad = NULL;
+        CHECKX(fCreateTx(&hKtmDone, TRANSACTION_ALL_ACCESS, NULL, NULL, NULL, 0, 0, 0, NULL, NULL), ST_OK, "M2 CreateTx");
+        CHECKX(fCommitTx(hKtmDone, TRUE), ST_OK, "M2 CommitTx");
+        CHECKX(fCreateKeyTx(&hkBad, KEY_ALL_ACCESS, &koa, 0, NULL, REG_OPTION_VOLATILE, hKtmDone, &disp), ST_TRANSACTION_NOT_ACTIVE, "M2 CreateKeyTx rejects committed KTM TX");
+        CHECKX(fOpenKeyTx(&hkBad, KEY_READ, &koa, hKtmDone), ST_TRANSACTION_NOT_ACTIVE, "M2 OpenKeyTx rejects committed KTM TX");
+        CHECKX(fOpenKeyTxEx(&hkBad, KEY_READ, &koa, 0, hKtmDone), ST_TRANSACTION_NOT_ACTIVE, "M2 OpenKeyTxEx rejects committed KTM TX");
+        CloseHandle(hKtmDone);
+        CHECKX(fCreateRegTx(&hRtxDone, TRANSACTION_ALL_ACCESS, NULL, 0), ST_OK, "M2 CreateRegTx");
+        CHECKX(fRollbackRegTx(hRtxDone, 0), ST_OK, "M2 RollbackRegTx");
+        CHECKX(fCreateKeyTx(&hkBad, KEY_ALL_ACCESS, &koa, 0, NULL, REG_OPTION_VOLATILE, hRtxDone, &disp), ST_TRANSACTION_NOT_ACTIVE, "M2 CreateKeyTx rejects aborted RegTx");
+        CHECKX(fOpenKeyTx(&hkBad, KEY_READ, &koa, hRtxDone), ST_TRANSACTION_NOT_ACTIVE, "M2 OpenKeyTx rejects aborted RegTx");
+        CloseHandle(hRtxDone);
         if (hk3) CloseHandle(hk3);
         if (hk2) CloseHandle(hk2);
         if (hk1) { fDeleteKey(hk1); CloseHandle(hk1); }
