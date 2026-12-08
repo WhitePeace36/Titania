@@ -1112,7 +1112,21 @@ static WINAPI BOOL tt_FlushFileBuffers(HANDLE h)
     extern BOOL tt_comm_flush(tt_object *o);
     if (o && o->u.file.comm) return tt_comm_flush(o.get());
     if (fd < 0) return FALSE;
-    if (fd > 2) fdatasync(fd);
+    if (fd > 2) {
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        if (!acc) {
+            int fl = fcntl(fd, F_GETFL);
+            if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) {
+                tt_set_last_error(ERROR_ACCESS_DENIED);
+                return FALSE;
+            }
+        }
+        fdatasync(fd);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SetEndOfFile(HANDLE h)

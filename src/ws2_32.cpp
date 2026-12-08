@@ -1737,6 +1737,16 @@ void tt_ws2::set_connected(tt_sock *s)
     update_interest(s);
     pthread_mutex_unlock(&s->m);
 }
+void tt_ws2::complete_connecting(tt_sock *s)
+{
+    pthread_mutex_lock(&s->m);
+    if (s->state == ST_CONNECTING) {
+        s->state = ST_CONNECTED; s->connected_at = time(nullptr);
+        post_connected(s);
+        update_interest(s);
+    }
+    pthread_mutex_unlock(&s->m);
+}
 /* Winsock 1.1 blocking hooks (WSASetBlockingHook): a blocking call on a thread with a hook runs it
  * in a loop, as the 1.1 specification describes, until the operation can complete or the hook
  * calls WSACancelBlockingCall (the call then fails with WSAEINTR). Other Winsock calls from inside

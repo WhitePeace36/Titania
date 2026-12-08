@@ -164,7 +164,14 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
     if (!rc) { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); return 0; }
     if (errno != EINPROGRESS) {
-        if (tt_debug) { char b[80] = ""; int e = errno; fmt_peer(ss, b, sizeof b); TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e)); errno = e; }
+        int e = errno;
+        if (e == EISCONN) complete_connecting(r.s);
+        if (tt_debug && (e != EALREADY || tt_debug >= 3)) {
+            char b[80] = "";
+            fmt_peer(ss, b, sizeof b);
+            TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e));
+        }
+        errno = e;
         return fail();
     }
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true);

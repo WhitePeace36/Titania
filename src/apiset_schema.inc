@@ -40,7 +40,7 @@
     AS_ENT("api-ms-win-core-enclave-l1-1-1", "kernelbase"),
     AS_ENT("api-ms-win-core-errorhandling-l1-1-3", "kernelbase"),
     AS_ENT("api-ms-win-core-featurestaging-l1-1-0", "shcore"),
-    AS_ENT("api-ms-win-core-fibers-l1-1-1", "kernelbase"),
+    AS_ENT("api-ms-win-core-fibers-l1-1-2", "kernelbase"),
     AS_ENT("api-ms-win-core-fibers-l2-1-1", "kernelbase"),
     AS_ENT("api-ms-win-core-file-ansi-l1-1-0", "kernel32"),
     AS_ENT("api-ms-win-core-file-ansi-l2-1-0", "kernel32"),

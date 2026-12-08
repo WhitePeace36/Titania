@@ -4324,6 +4324,12 @@ static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
     tt_set_last_error(0);
     return fls_values ? fls_values[i] : NULL;
 }
+/* Win11 24H2 FlsGetValue2: identical to FlsGetValue without modifying LastError. */
+static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
+{
+    if (__builtin_expect(!i || i >= FLS_MAX, 0)) return NULL;
+    return fls_values ? fls_values[i] : NULL;
+}
 static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 {
     if (__builtin_expect(!i || i >= FLS_MAX, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -4335,6 +4341,7 @@ static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
     vals[i] = v;
     return TRUE;
 }
+static WINAPI TT_NOSP BOOL tt_FlsSetValue2(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
 /* fibers: each has its own FLS values; SwitchToFiber swaps the thread's pointer */
 void **tt_fls_swap(void **values) { void **old = fls_values; fls_values = values; return old; }
 static void fls_run_callbacks(void **values)
@@ -4498,7 +4505,7 @@ TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockS
     TT_X(WaitOnAddress), TT_X(WakeByAddressAll), TT_X(WakeByAddressSingle),
     TT_X(InitOnceBeginInitialize), TT_X(InitOnceComplete), TT_X(InitOnceExecuteOnce), TT_X(InitOnceInitialize),
     TT_X(TlsAlloc), TT_X(TlsFree), TT_X(TlsGetValue), TT_X(TlsSetValue),
-    TT_X(FlsAlloc), TT_X(FlsFree), TT_X(FlsGetValue), TT_X(FlsSetValue),
+    TT_X(FlsAlloc), TT_X(FlsFree), TT_X(FlsGetValue), TT_X(FlsGetValue2), TT_X(FlsSetValue), TT_X(FlsSetValue2),
     TT_X(InitializeSListHead), TT_X(InterlockedPushEntrySList), TT_X(InterlockedPopEntrySList),
     TT_X(InterlockedFlushSList), TT_X(QueryDepthSList), TT_X(InterlockedPushListSList), TT_X(InterlockedPushListSListEx))
 

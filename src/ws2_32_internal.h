@@ -273,6 +273,7 @@ bool reuse_locked(tt_sock *s);
 bool selected(const tt_sock *s);
 void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
 void set_connected(tt_sock *s);
+void complete_connecting(tt_sock *s);
 void set_state(tt_sock *s, int state);
 void set_wsa(int e);
 void signal_event(tt_object *ev);

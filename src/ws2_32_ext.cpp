@@ -66,7 +66,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     int rc;
     do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
-    if (rc && errno != EINPROGRESS) { fail(); return FALSE; }
+    if (rc && errno != EINPROGRESS) { int e = errno; if (e == EISCONN) complete_connecting(r.s); errno = e; fail(); return FALSE; }
     set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     op->kind = OP_CONNECT;

@@ -3612,11 +3612,6 @@ static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, c
 }
 /* ================================================================== kernel32 bits found together with these */
 
-typedef void *(WINAPI *fls_get_t)(DWORD);
-typedef BOOL (WINAPI *fls_set_t)(DWORD, void *);
-static WINAPI void *tt_FlsGetValue2(DWORD i) { static void *slot; return ((fls_get_t)tt_cached_builtin(&slot, "kernel32", "FlsGetValue"))(i); }
-static WINAPI BOOL tt_FlsSetValue2(DWORD i, void *v) { static void *slot; return ((fls_set_t)tt_cached_builtin(&slot, "kernel32", "FlsSetValue"))(i, v); }
-
 /* SectionBasicInformation (0) and SectionImageInformation (1, for SEC_IMAGE sections) */
 static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
@@ -5310,5 +5305,4 @@ TT_EXPORTS("ntdll", ntdll_nt,
     { "ZwWaitForSingleObject", (void *)tt_NtWaitForSingleObject },
     { "ZwFreeVirtualMemory", (void *)tt_NtFreeVirtualMemory }, { "ZwProtectVirtualMemory", (void *)tt_NtProtectVirtualMemory },
     { "ZwQueryVirtualMemory", (void *)tt_NtQueryVirtualMemory })
-TT_EXPORTS("kernel32", ntdll_k32, TT_X(FlsGetValue2), TT_X(FlsSetValue2))
 TT_EXPORTS("netapi32", netapi32_ntstr, { "NetpInitOemString", (void *)tt_RtlInitAnsiString })

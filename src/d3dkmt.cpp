@@ -1994,6 +1994,13 @@ static WINAPI NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
     const tt_display_adapter &ad = ent.ad;
 
     switch (d.Type) {
+    case 0: /* KMTQAITYPE_UMDRIVERPRIVATE */ {
+        if (!d.PrivateDriverDataSize) return KMT_STATUS_INVALID_PARAMETER;
+        if (!tt_mem_writable(d.pPrivateDriverData, d.PrivateDriverDataSize)) return KMT_STATUS_ACCESS_VIOLATION;
+        if (tt_debug >= 2)
+            TT_TRACE("d3dkmt: QueryAdapterInfo UMDRIVERPRIVATE size=%u -> NOT_SUPPORTED\n", d.PrivateDriverDataSize);
+        return KMT_STATUS_NOT_SUPPORTED;
+    }
     case 1: /* KMTQAITYPE_UMDRIVERNAME */ {
         if (d.PrivateDriverDataSize < sizeof(KMT_UMDFILENAMEINFO)) return KMT_STATUS_INVALID_PARAMETER;
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(KMT_UMDFILENAMEINFO))) return KMT_STATUS_ACCESS_VIOLATION;

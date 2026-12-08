@@ -658,6 +658,19 @@ const char *tt_loader::ordinal_name(const char *lname, const char *func)
     return NULL;
 }
 static void *builtin_lookup_name(const char *dll, const char *func);
+/* Search ONLY export tables registered directly under `dll` (never expanding to `dll`'s builtin group).
+ * Used for cross-DLL forwards in builtin_lookup_uncached so e.g. kernelbase -> shlwapi never leaks
+ * unrelated user32-group exports like GetKeyState/GetAsyncKeyState as raw host pointers. */
+static void *builtin_lookup_own_only(const char *dll, const char *func)
+{
+    if (hidden_export(func)) return NULL;
+    for (tt_export_table *t = export_tables; t; t = t->next) {
+        if (strcmp(t->dll, dll)) continue;
+        for (size_t i = 0; i < t->count; i++)
+            if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
+    }
+    return NULL;
+}
 /* the final answer per dll!name (the group fallbacks and the ordinal-name table included), memoised:
  * builtin tables do not change after the constructors ran. An open-addressing table of immutable
  * entries: lookups take no lock and allocate nothing (GetProcAddress on a builtin runs this),
@@ -722,31 +735,34 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
     }
     /* kernelbase (Windows 8+) also exports shlwapi path/string, psapi, version, wmi ETW, and user32 Char* functions */
     if (!fn && !strcmp(lname, "kernelbase") && func[0] != '#' && !is_per_dll_export(func)) {
-        fn = builtin_lookup_name("shlwapi", func);
-        if (!fn) fn = builtin_lookup_name("psapi", func);
-        if (!fn) fn = builtin_lookup_name("version", func);
-        if (!fn) fn = builtin_lookup_name("wmi", func);
+        fn = builtin_lookup_own_only("shlwapi", func);
+        if (!fn) fn = builtin_lookup_own_only("psapi", func);
+        if (!fn) fn = builtin_lookup_own_only("version", func);
+        if (!fn) fn = builtin_lookup_own_only("wmi", func);
         if (!fn && (!strncmp(func, "Char", 4) || !strncmp(func, "IsChar", 6) || !strcmp(func, "LoadStringA") || !strcmp(func, "LoadStringW")))
-            fn = builtin_lookup_name("user32", func);
+            fn = builtin_lookup_own_only("user32", func);
         if (!fn && !strcmp(func, "CommandLineToArgvW"))
-            fn = builtin_lookup_name("shell32", func);
+            fn = builtin_lookup_own_only("shell32", func);
     }
     /* Windows 8+ Uniscribe in gdi32, BCrypt* in ncrypt, mswsock exports in wsock32, propsys exports in urlmon */
-    if (!fn && !strcmp(lname, "gdi32") && (!strncmp(func, "Script", 6) || !strcmp(func, "LpkPresent"))) fn = builtin_lookup_name("usp10", func);
-    if (!fn && !strcmp(lname, "ncrypt") && !strncmp(func, "BCrypt", 6)) fn = builtin_lookup_name("bcrypt", func);
-    if (!fn && !strcmp(lname, "wsock32") && func[0] != '#' && !is_per_dll_export(func)) fn = builtin_lookup_name("mswsock", func);
+    if (!fn && !strcmp(lname, "gdi32") && (!strncmp(func, "Script", 6) || !strcmp(func, "LpkPresent"))) fn = builtin_lookup_own_only("usp10", func);
+    if (!fn && !strcmp(lname, "ncrypt") && !strncmp(func, "BCrypt", 6)) fn = builtin_lookup_own_only("bcrypt", func);
+    if (!fn && !strcmp(lname, "wsock32") && func[0] != '#' && !is_per_dll_export(func)) fn = builtin_lookup_own_only("mswsock", func);
     if (!fn && !strcmp(lname, "urlmon") &&
         (!strcmp(func, "InitPropVariantFromBuffer") || !strcmp(func, "InitVariantFromBuffer") ||
          !strcmp(func, "InitVariantFromGUIDAsString") || !strcmp(func, "PropVariantToGUID") ||
          !strcmp(func, "VariantCompare") || !strcmp(func, "VariantToGUID")))
-        fn = builtin_lookup_name("propsys", func);
+        fn = builtin_lookup_own_only("propsys", func);
     /* ntdll also exports a C-runtime subset (_vsnprintf, memcpy, _wcsicmp, ...): the msvcrt implementations */
-    if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_name("msvcrt", func);
+    if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_own_only("msvcrt", func);
     /* msvcrt40 and msvcrt20 forward classic C++ iostreams to msvcirt */
     if (!fn && (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) && func[0] != '#' && !is_per_dll_export(func))
-        fn = builtin_lookup_name("msvcirt", func);
-    /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32 group) */
-    if (!fn && !strcmp(lname, "combase") && func[0] != '#' && !is_per_dll_export(func)) fn = builtin_lookup_name("kernel32", func);
+        fn = builtin_lookup_own_only("msvcirt", func);
+    /* combase (Windows 8+) holds COM (ole32, user32 group) and the WinRT runtime (Ro*, Windows*String: kernel32) */
+    if (!fn && !strcmp(lname, "combase") && func[0] != '#' && !is_per_dll_export(func) &&
+        ((!strncmp(func, "Ro", 2) && func[2] >= 'A' && func[2] <= 'Z') ||
+         (!strncmp(func, "Windows", 7) && (strstr(func, "String") != nullptr || !strcmp(func, "WindowsIsStringEmpty")))))
+        fn = builtin_lookup_own_only("kernel32", func);
     /* the UCRT's "_o_" exports (api-ms-win-crt-private, ucrtbase) are the plain functions under another
      * name: _o_malloc is malloc (Steam's binaries import them) */
     if (!fn && !strncmp(func, "_o_", 3) && func[3] && (!strcmp(lname, "ucrtbase") || !strncmp(lname, "api-ms-win-crt-", 15)))

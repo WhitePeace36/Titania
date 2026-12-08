@@ -446,3 +446,4 @@ tests/ntdll_wave2_529.c ^ntdll_wave2_529\b
 tests/ntdll_wave1_530.c ^ntdll_wave1_530\b
 tests/arc_ntremoveio_536.c ^arc_ntremoveio_536\b
 tests/comctl32_v6_520.c ^comctl32_v6_520\b
+tests/game_blockers_535.c ^game_blockers_535\b

@@ -1261,6 +1261,8 @@ int tt_hid_refresh(void)
         if (match < devs.size()) {
             seen[match] = true;
             tt_hid_dev *d = devs[match];
+            if (strcmp(d->node, f->node) != 0)
+                __atomic_store_n(&d->eacces_logged, false, __ATOMIC_RELAXED);
             snprintf(d->node, sizeof d->node, "%s", f->node);   /* hidrawN may change on reconnect */
             snprintf(d->sysname, sizeof d->sysname, "%s", f->sysname);
             __atomic_store_n(&d->present, true, __ATOMIC_RELEASE);
@@ -1384,8 +1386,11 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     if (rd || wr) {
         fd = open_node(node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
         if (fd < 0) {
-            DWORD e = errno == EACCES || errno == EPERM ? ERROR_ACCESS_DENIED : errno == ENOENT || errno == ENODEV ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(errno);
-            TT_TRACE("hid: open %s: %s\n", node, strerror(errno));
+            int err = errno;
+            bool is_perm = err == EACCES || err == EPERM;
+            DWORD e = is_perm ? ERROR_ACCESS_DENIED : err == ENOENT || err == ENODEV ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(err);
+            if (tt_debug && (!is_perm || tt_debug >= 3 || !__atomic_exchange_n(&d->eacces_logged, true, __ATOMIC_RELAXED)))
+                TT_TRACE("hid: open %s: %s\n", node, strerror(err));
             tt_set_last_error(e);
             return INVALID_HANDLE_VALUE;
         }

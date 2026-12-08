@@ -30,6 +30,7 @@ struct tt_hid_dev {
     uint32_t usb_hash;           /* of the USB device (shared by its interfaces), container ID */
     bool numbered;               /* the device uses report IDs */
     bool present;
+    bool eacces_logged;          /* already logged EACCES/EPERM at tt_debug >= 1 for current node */
     int ncoll;
     tt_hid_coll *coll;
 };
