@@ -555,15 +555,81 @@ static void test_transforms(Shown &o, IDCompositionDesktopDevice *other)
     PX(0, 0, 0xFF0000); PX(99, 59, 0xFFFFFF);
     CHECK(g2->Release() == 0); CHECK(g->Release() == 0); CHECK(ro->Release() == 0); CHECK(sk->Release() == 0); CHECK(mx->Release() == 0); CHECK(mx2->Release() == 0);
 }
-/* objects set on visuals (needs the test hook: the composed pixels) */
-static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDCompositionDesktopDevice *d)
+/* IDCompositionRectangleClip's rounded corners, and clips of rotated visuals (were their bounding boxes) */
+static void test_clips(Shown &o)
 {
-    IDCompositionDesktopDevice *other = NULL; Shown o;
+    IDCompositionDesktopDevice *d = o.d; IDCompositionVisual2 *v = o.v;
+    IDCompositionRectangleClip *c = NULL, *big = NULL;
+    CHECK_HR(d->CreateRectangleClip(NULL), E_INVALIDARG);
+    CHECK_HR(d->CreateRectangleClip(&c), S_OK); CHECK_HR(d->CreateRectangleClip(&big), S_OK);
+    if (!c || !big) return;
+    CHECK_HR(c->SetLeft(NAN_), E_INVALIDARG); CHECK_HR(c->SetTopRightRadiusY(INF_), E_INVALIDARG); CHECK_HR(c->SetBottomLeftRadiusX(-1.0f), E_INVALIDARG);
+    D2D_RECT_F bad = { 0, 0, NAN_, 10 };
+    CHECK_HR(v->SetClip(bad), E_INVALIDARG);
+    /* 100x60 at 50,50: a circle of 20 at the top left, an ellipse of 30x15 at the top right, a square corner, a circle of 10 */
+    CHECK_HR(c->SetLeft(0.0f), S_OK); CHECK_HR(c->SetTop(0.0f), S_OK); CHECK_HR(c->SetRight(100.0f), S_OK); CHECK_HR(c->SetBottom(60.0f), S_OK);
+    CHECK_HR(c->SetTopLeftRadiusX(20.0f), S_OK); CHECK_HR(c->SetTopLeftRadiusY(20.0f), S_OK);
+    CHECK_HR(c->SetTopRightRadiusX(30.0f), S_OK); CHECK_HR(c->SetTopRightRadiusY(15.0f), S_OK);
+    CHECK_HR(c->SetBottomRightRadiusX(10.0f), S_OK); CHECK_HR(c->SetBottomRightRadiusY(10.0f), S_OK);
+    CHECK_HR(v->SetOffsetX(50.0f), S_OK); CHECK_HR(v->SetOffsetY(50.0f), S_OK);
+    CHECK_HR(v->SetClip(c), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(50, 50, 0); PX(55, 55, 0); PX(50, 60, 0); PX(56, 56, 0xFF0000); PX(50, 70, 0xFF0000); PX(70, 50, 0xFF0000);
+    near_px(55, 56, 0xB00000, 14, __LINE__);   /* the edge is smooth: 0.69 of the pixel */
+    PX(145, 55, 0); PX(140, 55, 0xFFFFFF); PX(149, 65, 0xFFFFFF); PX(119, 50, 0xFFFFFF);
+    PX(50, 109, 0xFF0000); PX(149, 109, 0); PX(146, 106, 0xFFFFFF); PX(150, 80, 0); PX(100, 110, 0);
+    /* a radius of one axis only is a square corner; the clip's changes show at the next Commit */
+    CHECK_HR(c->SetTopLeftRadiusY(0.0f), S_OK);
+    PX(50, 50, 0);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(50, 50, 0xFF0000);
+    /* too large radii shrink together: 100 in a 100x60 rectangle becomes 30 */
+    CHECK_HR(c->SetTopLeftRadiusX(100.0f), S_OK); CHECK_HR(c->SetTopLeftRadiusY(100.0f), S_OK); CHECK_HR(c->SetTopRightRadiusX(100.0f), S_OK); CHECK_HR(c->SetTopRightRadiusY(100.0f), S_OK);
+    CHECK_HR(c->SetBottomLeftRadiusX(100.0f), S_OK); CHECK_HR(c->SetBottomLeftRadiusY(100.0f), S_OK); CHECK_HR(c->SetBottomRightRadiusX(100.0f), S_OK); CHECK_HR(c->SetBottomRightRadiusY(100.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(50, 80, 0xFF0000); PX(55, 55, 0); PX(60, 60, 0xFF0000); PX(80, 50, 0xFF0000); PX(149, 80, 0xFFFFFF); PX(144, 104, 0);
+    /* the parent's round clip cuts the child: the window's corner */
+    CHECK_HR(v->SetClip((IDCompositionClip *)NULL), S_OK); CHECK_HR(v->SetOffsetX(0.0f), S_OK); CHECK_HR(v->SetOffsetY(0.0f), S_OK);
+    CHECK_HR(big->SetLeft(0.0f), S_OK); CHECK_HR(big->SetTop(0.0f), S_OK);   /* the other sides: unbounded */
+    CHECK_HR(big->SetTopLeftRadiusX(40.0f), S_OK); CHECK_HR(big->SetTopLeftRadiusY(40.0f), S_OK);
+    CHECK_HR(o.root->SetClip(big), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(5, 5, 0); PX(13, 13, 0xFF0000); PX(0, 45, 0xFF0000); PX(99, 0, 0xFFFFFF); PX(99, 59, 0xFFFFFF);
+    /* both: the child's own capsule as well */
+    CHECK_HR(v->SetClip(c), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(5, 5, 0); PX(13, 13, 0xFF0000); PX(99, 0, 0); PX(99, 59, 0); PX(99, 30, 0xFFFFFF);
+    CHECK_HR(o.root->SetClip((IDCompositionClip *)NULL), S_OK);
+    /* a plain rectangle on a visual turned by 45 degrees: a diamond, not its bounding box */
+    IDCompositionRotateTransform *ro = NULL;
+    CHECK_HR(d->CreateRotateTransform(&ro), S_OK);
+    if (!ro) return;
+    CHECK_HR(ro->SetAngle(45.0f), S_OK); CHECK_HR(ro->SetCenterX(50.0f), S_OK); CHECK_HR(ro->SetCenterY(30.0f), S_OK);
+    CHECK_HR(v->SetTransform(ro), S_OK); CHECK_HR(v->SetOffsetX(100.0f), S_OK); CHECK_HR(v->SetOffsetY(100.0f), S_OK);
+    D2D_RECT_F mid = { 30, 10, 70, 50 };
+    CHECK_HR(v->SetClip(mid), S_OK);
+    CHECK_HR(d->Commit(), S_OK);   /* centre 150,130, the corners 28.3 from it */
+    PX(160, 140, 0xFFFFFF); PX(140, 120, 0xFF0000); PX(168, 148, 0); PX(132, 112, 0); PX(150, 105, 0xFF0000); PX(150, 100, 0); PX(176, 130, 0xFFFFFF); PX(180, 130, 0);
+    /* none: a plain copy again, no quad drawn */
+    CHECK_HR(v->SetClip((IDCompositionClip *)NULL), S_OK); CHECK_HR(v->SetTransform((IDCompositionTransform *)NULL), S_OK);
+    CHECK_HR(v->SetOffsetX(0.0f), S_OK); CHECK_HR(v->SetOffsetY(0.0f), S_OK);
+    long long q = hook_fn(0) >> 32;
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(hook_fn(0) >> 32 == q);
+    PX(0, 0, 0xFF0000); PX(99, 59, 0xFFFFFF);
+    CHECK(ro->Release() == 0); CHECK(c->Release() == 0); CHECK(big->Release() == 0);
+}
+/* objects set on visuals (needs the test hook: the composed pixels) */
+static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx)
+{
+    IDCompositionDesktopDevice *d = NULL, *other = NULL; Shown o;   /* a device of its own: no other window is composed */
+    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
     CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&other), S_OK);
-    if (!other || !o.open(dev, ctx, d)) return;
+    if (!d || !other || !o.open(dev, ctx, d)) return;
     test_transforms(o, other);
+    test_clips(o);
     o.close();
-    other->Release();
+    CHECK(other->Release() == 0); CHECK(d->Release() == 0);   /* every object let go of its device */
 }
 /* review 107 R-L8: Present's flags as DXGI checks them */
 static void test_present_flags(IDXGISwapChain1 *sc)
@@ -811,7 +877,7 @@ int main(int argc, char **argv)
     bb = NULL;
     test_present_flags(sc);
     if (hook() >= 0) test_threads(d, sc, kid, w);
-    if (hook() >= 0) test_objects(dev, ctx, d);
+    if (hook() >= 0) test_objects(dev, ctx);
     test_d3d12(fac, sd, d);
     /* the swapchain is no visual's content any more: it presents as before (nothing shown) */
     CHECK_HR(root->SetContent(NULL), S_OK);

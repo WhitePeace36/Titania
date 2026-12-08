@@ -54,4 +54,17 @@ inline bool is_affine(const Hom &h) { return h.m[0][2] == 0 && h.m[1][2] == 0 &&
 inline Hom moved(Hom h, float x, float y) { for (auto &r : h.m) { r[0] += x * r[2]; r[1] += y * r[2]; } return h; }
 /* (x, y, 1) * h: the point is x' / w', y' / w' where w' > 0 (behind the viewer otherwise) */
 inline void apply(const Hom &h, float x, float y, float out[3]) { for (int j = 0; j < 3; j++) out[j] = h.m[0][j] * x + h.m[1][j] * y + h.m[2][j]; }
+/* false: h has no inverse (a plane seen edge-on) */
+inline bool invert(const Hom &h, Hom *out)
+{
+    double c[3][3], det = 0;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            int a = (i + 1) % 3, b = (i + 2) % 3, e = (j + 1) % 3, f = (j + 2) % 3;
+            c[i][j] = (double)h.m[a][e] * h.m[b][f] - (double)h.m[a][f] * h.m[b][e];
+        }
+    for (int j = 0; j < 3; j++) det += h.m[0][j] * c[0][j];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) out->m[j][i] = (float)(c[i][j] / det);
+    return det != 0 && all_finite(&out->m[0][0], 9);
+}
 } // namespace tt_dcomp

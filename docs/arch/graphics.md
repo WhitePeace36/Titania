@@ -453,10 +453,13 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
 - Transform objects (`src/dcomp_xform.inc`): one `Xform` (kind, properties, 4x4 matrix) behind every interface;
   groups take their members at creation (no loops; shared members are computed once per Commit; nesting ends at
   256). NaN and infinite values are E_INVALIDARG everywhere.
+- Clips: an upright rectangle is the quad's scissor (or the copy's box). Round corners and clips of rotated or skewed
+  visuals (`Cut`: the inverse transform, the rectangle, the radii) are cut in a second pixel shader with smooth
+  edges (`gen/gen_dcomp_shaders.py` -> `src/dcomp_general.inc`), up to 4 nested per visual, further ones as their
+  bounds. Radii that do not fit shrink together.
 - Test hook: `TitaniaDcompTest` (with `TITANIA_TEST_HOOKS=1`) keeps a copy of each composed frame and reads its pixels.
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).
-- Not composed: 3D transforms, effects, animations, rounded clip corners, clips of rotated visuals
-  (their bounding boxes), HDR metadata, YUV swapchains; 3D transform/effect/animation objects, surface
+- Not composed: 3D transforms, effects, animations, HDR metadata, YUV swapchains; 3D transform/effect/animation objects, surface
   factories, `CreateSurfaceFromHandle/Hwnd` and `Scroll` are E_NOTIMPL; `IDCompositionDevice4`+ is not
   offered.
 - WebView2 (runtime 158): with its GPU compositor and with the software one (`--disable-gpu`, Edge's
