@@ -10,7 +10,7 @@
 #include <initguid.h>
 #include <d3d11.h>
 #include <dxgi.h>
-#include <d2d1.h>
+#include <d2d1_1.h>
 
 static int failures, checks;
 #define ok(c, ...) do { checks++; if (!(c)) { failures++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -586,6 +586,49 @@ static void test_area(void)
     REL(r[0]); REL(r[1]);
 }
 
+/* ---- GetWidenedBounds, StrokeContainsPoint and Widen with the stroke transform types and caps ---- */
+static void test_widened(void)
+{
+    static const D2D1_MATRIX_3X2_F twice = { 2, 0, 0, 2, 0, 0 };
+    static const P line[2] = { { 0, 0 }, { 10, 0 } }, diagonal[2] = { { 0, 0 }, { 10, 10 } };
+    ID2D1Factory1 *f1 = NULL;
+    HRESULT hr = IUnknown_QueryInterface((IUnknown *)factory, &IID_ID2D1Factory1, (void **)&f1);
+    ok(hr == S_OK && f1, "Factory1: %#lx", hr);
+    if (!f1) return;
+    ID2D1Geometry *g = path(0, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, line, (int[]){ 2, 0 });
+    for (int type = 0; type < 3; type++) {
+        static const float half[3] = { 8, 4, .5f };   /* 8 wide and twice as big, 8 wide, one wide */
+        D2D1_STROKE_STYLE_PROPERTIES1 p = { D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_SOLID, 0, type };
+        ID2D1StrokeStyle1 *s = NULL;
+        D2D1_RECT_F b = { 0 };
+        BOOL in = FALSE, out = TRUE;
+        float h = half[type];
+        hr = f1->lpVtbl->CreateStrokeStyle(f1, &p, NULL, 0, &s);
+        ok(hr == S_OK && s, "stroke style %d: %#lx", type, hr);
+        hr = g->lpVtbl->GetWidenedBounds(g, 8, (ID2D1StrokeStyle *)s, &twice, .1f, &b);
+        ok(hr == S_OK && fabsf(b.left) < .01f && fabsf(b.right - 20) < .01f && fabsf(b.top + h) < .01f && fabsf(b.bottom - h) < .01f,
+           "type %d: %#lx, %f %f %f %f", type, hr, b.left, b.top, b.right, b.bottom);
+        g->lpVtbl->StrokeContainsPoint(g, (P){ 10, h - .2f }, 8, (ID2D1StrokeStyle *)s, &twice, .1f, &in);
+        g->lpVtbl->StrokeContainsPoint(g, (P){ 10, h + .2f }, 8, (ID2D1StrokeStyle *)s, &twice, .1f, &out);
+        ok(in && !out, "type %d: contains %d %d", type, in, out);
+        hr = g->lpVtbl->Widen(g, 8, (ID2D1StrokeStyle *)s, &twice, .1f, new_sink());
+        ok(hr == S_OK && got_bounds(0, -h, 20, h), "type %d: Widen: %#lx", type, hr);
+        REL(s);
+    }
+    REL(g);
+    /* square caps on a diagonal line: their corners are sqrt 2 times the half width from its ends */
+    g = path(0, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, diagonal, (int[]){ 2, 0 });
+    D2D1_STROKE_STYLE_PROPERTIES p = { D2D1_CAP_STYLE_SQUARE, D2D1_CAP_STYLE_SQUARE, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10, D2D1_DASH_STYLE_SOLID, 0 };
+    ID2D1StrokeStyle *s = NULL;
+    D2D1_RECT_F b = { 0 };
+    ID2D1Factory_CreateStrokeStyle(factory, &p, NULL, 0, &s);
+    hr = g->lpVtbl->GetWidenedBounds(g, 4, s, NULL, .1f, &b);
+    float h = 2 * sqrtf(2);
+    ok(hr == S_OK && fabsf(b.left + h) < .01f && fabsf(b.top + h) < .01f && fabsf(b.right - 10 - h) < .01f && fabsf(b.bottom - 10 - h) < .01f,
+       "square caps: %#lx, %f %f %f %f", hr, b.left, b.top, b.right, b.bottom);
+    REL(s); REL(g); REL(f1);
+}
+
 /* ---- random polygons, the results sampled at points ---- */
 static unsigned seed = 12345;
 static unsigned rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -901,6 +944,7 @@ int main(int argc, char **argv)
     test_bands();
     test_tessellate();
     test_area();
+    test_widened();
     test_random();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
         /* not linked: "nogpu" has to run without a d3d11.dll */

@@ -736,6 +736,11 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         float sc = max_scale(m);
         if (!(tol > 0)) tol = 0.25f;
         std::vector<Poly> lines;
+        if (sp.transform_type != D2D1_STROKE_TRANSFORM_TYPE_NORMAL) {   /* the transform moves the line, not the pen; a hairline's is one wide */
+            flatten(core.path, m, tol, lines, true);
+            stroke(lines, sp.transform_type == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE ? 1 : width, sp, tol, out);
+            return S_OK;
+        }
         flatten(core.path, IDENTITY, sc > 0 ? tol / sc : tol, lines, true);
         stroke(lines, width, sp, sc > 0 ? tol / sc : tol, out);
         for (Poly &p : out) for (Pt &q : p.p) q = apply(m, q);
