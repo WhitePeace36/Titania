@@ -430,7 +430,10 @@ HRESULT color_context_create(Factory *f, UINT32 space, const BYTE *profile, UINT
     if (space == D2D1_COLOR_SPACE_CUSTOM) {
         if (!profile || n < 128 || memcmp(profile + 36, "acsp", 4)) return E_INVALIDARG;   /* no ICC header */
         p.assign(profile, profile + n);
-    } else if (space > D2D1_COLOR_SPACE_SCRGB || profile || n) return E_INVALIDARG;
+        /* documented: the header's model field tells sRGB and scRGB profiles. 'sRGB' is what the usual sRGB profile
+         * has there; what Windows takes for scRGB is not documented, so such a profile stays custom */
+        if (!memcmp(profile + 52, "sRGB", 4)) space = D2D1_COLOR_SPACE_SRGB;
+    } else if (space > D2D1_COLOR_SPACE_SCRGB) return E_INVALIDARG;   /* the others ignore the profile */
     *out = new ColorContext(f, space, std::move(p));
     return S_OK;
 }

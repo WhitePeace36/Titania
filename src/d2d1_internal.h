@@ -726,7 +726,7 @@ enum { MAX_BITMAP = 16384 };
 struct ColorContext final : tt::Com<ColorContext, ID2D1ColorContext> {
     Factory *factory;
     UINT32 space;
-    std::vector<BYTE> profile;   /* D2D1_COLOR_SPACE_CUSTOM */
+    std::vector<BYTE> profile;   /* when it was made from one */
     ColorContext(Factory *f, UINT32 s, std::vector<BYTE> &&p) : factory(f), space(s), profile(std::move(p)) { f->AddRef(); }
     ~ColorContext() { factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override

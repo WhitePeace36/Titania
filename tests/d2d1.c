@@ -2622,7 +2622,8 @@ static void test_color_context(void)
         ok(CC_U32(c, 4) == space && CC_U32(c, 5) == 0 && CC_PROFILE(c, NULL, 0) == S_OK, "space %u: %u, profile of %u bytes", space, CC_U32(c, 4), CC_U32(c, 5));
         ok(IUnknown_Release((IUnknown *)c) == 0, "freed");
         hr = ID2D1DeviceContext_CreateColorContext(dc, space, icc, sizeof icc, &c);
-        ok(hr == E_INVALIDARG && !c, "space %u with a profile: %#lx", space, hr);
+        ok(hr == S_OK && c && CC_U32(c, 4) == space && CC_U32(c, 5) == 0, "space %u ignores a profile: %#lx", space, hr);
+        if (c) IUnknown_Release((IUnknown *)c);
     }
     ok(ID2D1DeviceContext_CreateColorContext(dc, 3, NULL, 0, &c) == E_INVALIDARG, "space 3");
     ok(ID2D1DeviceContext_CreateColorContext(dc, 1, NULL, 0, NULL) == E_POINTER, "no result pointer");
@@ -2638,6 +2639,14 @@ static void test_color_context(void)
     IUnknown *unk = NULL;
     ok(IUnknown_QueryInterface((IUnknown *)c, &IID_ColorContext, (void **)&unk) == S_OK && unk == (IUnknown *)c, "QueryInterface ID2D1ColorContext");
     if (unk) IUnknown_Release(unk);
+
+    /* the model field of the header tells an sRGB profile */
+    ID2D1ColorContext *s = NULL;
+    memcpy(icc + 52, "sRGB", 4);
+    hr = ID2D1DeviceContext_CreateColorContext(dc, 0, icc, sizeof icc, &s);
+    ok(hr == S_OK && CC_U32(s, 4) == 1 && CC_U32(s, 5) == 200 && CC_PROFILE(s, buf, 300) == S_OK && !memcmp(buf, icc, 200), "an sRGB profile: %#lx", hr);
+    if (s) IUnknown_Release((IUnknown *)s);
+    memset(icc + 52, 0, 4);
 
     /* a bitmap keeps it */
     D2D1_SIZE_U four = { 4, 4 };
