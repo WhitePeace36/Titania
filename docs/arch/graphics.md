@@ -202,7 +202,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   rasteriser (exact coverage per pixel, one row at a time) turns polygons into an 8-bit mask;
   aliased mode samples pixel centres (top-left rule), like the shader's aliased shapes. Dashes are walked in double precision and only
   inside the visible area; past 2^20 dash transitions the stroke is drawn solid (FIXME).
-- **Boolean operations** (`d2d1_clip.cpp`: `CombineWithGeometry`, `Outline`): the flattened figures
+- **Boolean operations** (`d2d1_clip.cpp`: `CombineWithGeometry`, `Outline`, `CompareWithGeometry`): the flattened figures
   go onto an integer grid (51 bits) with exact orientation tests, edges are cut until they only meet in end
   points, a sweep labels them with both winding numbers, and the edges around the result are followed into
   simple loops. The result has lines only (no Beziers). Limits: 2^21 edges after cutting and about a second of
@@ -253,8 +253,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   drawn through the mask cache. `QueryInterface` refuses the next versions because most of their methods are missing.
   `ID2D1DeviceContext2` needs ink, gradient meshes, image sources, 3D lookup tables, metafiles and transformed image sources.
   Version 3 adds sprite batches, 4 SVG glyphs and colour bitmap glyphs, 5 SVG documents and `ID2D1ColorContext1`, 6 `BlendImage`.
-- Not implemented (FIXME, E_NOTIMPL): effects, meshes, printing, SVG, ink, `Tessellate`/
-  `CompareWithGeometry`. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
+- Not implemented (FIXME, E_NOTIMPL): effects, meshes, printing, SVG, ink, `Tessellate`. Grayscale antialiasing only (no ClearType). Tested in `tests/d2d1.c`.
 
 ## GDI (`src/gdi.cpp`, `src/gdi_draw.cpp`, `src/gdi_text.cpp`)
 

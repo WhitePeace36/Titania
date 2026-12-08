@@ -1,6 +1,6 @@
 /*
- * Direct2D (d2d1.dll): boolean operations on filled outlines, for ID2D1Geometry::CombineWithGeometry and
- * Outline.
+ * Direct2D (d2d1.dll): boolean operations on filled outlines, for ID2D1Geometry::CombineWithGeometry,
+ * Outline and CompareWithGeometry.
  *
  * 1. The points go onto an integer grid (51 bits, far finer than the floats they come from), where every
  *    orientation test is exact: no epsilons, the same result on x64 and i386.
@@ -25,6 +25,7 @@ constexpr size_t MAX_PIECES = MAX_CLIP_POINTS;   /* edges after cutting: about 1
 constexpr uint64_t MAX_WORK = 1ull << 30;        /* about a second */
 constexpr int MAX_ROUNDS = 64;
 constexpr uint32_t NONE = ~0u;
+constexpr UINT32 REVERSE_EXCLUDE = 4;            /* besides D2D1_COMBINE_MODE: the second without the first */
 
 struct GP { int64_t x, y; };
 static inline bool operator==(GP a, GP b) { return a.x == b.x && a.y == b.y; }
@@ -298,6 +299,7 @@ void Arrangement::boundary(UINT32 mode, std::vector<DirEdge> &out) const
         case D2D1_COMBINE_MODE_UNION: return x || y;
         case D2D1_COMBINE_MODE_INTERSECT: return x && y;
         case D2D1_COMBINE_MODE_XOR: return x != y;
+        case REVERSE_EXCLUDE: return y && !x;
         default: return x && !y;
         }
     };
@@ -407,6 +409,20 @@ HRESULT combine(const Filled &a, const Filled *b, UINT32 mode, std::vector<Poly>
     HRESULT hr = arr.build(in);
     if (SUCCEEDED(hr)) result_loops(arr, mode, out);
     return hr;
+}
+
+HRESULT compare(const Filled &a, const Filled &b, UINT32 *relation)
+{
+    const Filled *in[2] = { &a, &b };
+    Arrangement arr;
+    HRESULT hr = arr.build(in);
+    if (FAILED(hr)) return hr;
+    auto empty = [&](UINT32 mode) { std::vector<Poly> loops; result_loops(arr, mode, loops); return loops.empty(); };
+    /* shared edges and corners are no overlap; of equal geometries each is contained in the other */
+    *relation = empty(D2D1_COMBINE_MODE_INTERSECT) ? D2D1_GEOMETRY_RELATION_DISJOINT
+              : empty(D2D1_COMBINE_MODE_EXCLUDE) ? D2D1_GEOMETRY_RELATION_IS_CONTAINED
+              : empty(REVERSE_EXCLUDE) ? D2D1_GEOMETRY_RELATION_CONTAINS : D2D1_GEOMETRY_RELATION_OVERLAP;
+    return S_OK;
 }
 
 } // namespace d2d

@@ -1,5 +1,5 @@
 /* Direct2D's geometry operations (src/d2d1_clip.cpp, src/d2d1_geom.cpp): CombineWithGeometry and Outline into
- * sinks the program implements itself. Results are checked by area, bounds and point containment. */
+ * sinks the program implements itself, CompareWithGeometry. Results are checked by area, bounds and point containment. */
 #define COBJMACROS
 #define CINTERFACE
 #include <stdio.h>
@@ -338,6 +338,66 @@ static void test_outline(void)
     REL(g);
 }
 
+static void relation(int line, ID2D1Geometry *a, ID2D1Geometry *b, const D2D1_MATRIX_3X2_F *xf, HRESULT want_hr, int want)
+{
+    D2D1_GEOMETRY_RELATION r = 99;
+    HRESULT hr = a->lpVtbl->CompareWithGeometry(a, b, xf, .1f, &r);
+    ok(hr == want_hr && (int)r == want, "line %d: %#lx, relation %d instead of %d", line, hr, r, want);
+}
+#define ok_rel(a, b, xf, want) relation(__LINE__, a, b, xf, S_OK, D2D1_GEOMETRY_RELATION_##want)
+#define ok_rel_fails(a, b, hr) relation(__LINE__, a, b, NULL, hr, D2D1_GEOMETRY_RELATION_UNKNOWN)
+static void test_compare(void)
+{
+    static const D2D1_MATRIX_3X2_F half = { .5f, 0, 0, .5f, 0, 0 }, twice = { 2, 0, 0, 2, 0, 0 }, turn = { 0, 1, -1, 0, 0, 0 }, away = { 1, 0, 0, 1, 500, 0 };
+    ID2D1Geometry *a = rect(0, 0, 10, 10), *b = rect(5, 5, 15, 15), *edge = rect(10, 0, 20, 10), *corner = rect(10, 10, 20, 20), *in = rect(0, 0, 5, 10);
+    ok_rel(a, b, NULL, OVERLAP);
+    ok_rel(a, edge, NULL, DISJOINT);
+    ok_rel(a, corner, NULL, DISJOINT);
+    ok_rel(a, a, &away, DISJOINT);
+    ok_rel(a, in, NULL, CONTAINS);       /* also with common edges */
+    ok_rel(in, a, NULL, IS_CONTAINED);
+    ok_rel(a, a, NULL, IS_CONTAINED);
+    ok_rel(a, a, &half, CONTAINS);
+    ok_rel(a, a, &twice, IS_CONTAINED);
+    /* curves: a circle against itself, turned (the points differ by rounding), smaller and bigger, and its box */
+    ID2D1Geometry *c = ellipse(0, 0, 100, 100), *box = rect(-100, -100, 100, 100);
+    ok_rel(c, c, NULL, IS_CONTAINED);
+    ok_rel(c, c, &turn, IS_CONTAINED);
+    ok_rel(c, c, &half, CONTAINS);
+    ok_rel(c, c, &twice, IS_CONTAINED);
+    ok_rel(c, box, NULL, IS_CONTAINED);
+    ok_rel(box, c, NULL, CONTAINS);
+    ok_rel(box, c, &turn, CONTAINS);
+    /* inside a hole is outside; crossing without a corner inside the other */
+    static const P ring[8] = { { 0, 0 }, { 10, 0 }, { 10, 10 }, { 0, 10 }, { 2, 2 }, { 8, 2 }, { 8, 8 }, { 2, 8 } };
+    ID2D1Geometry *r = path(D2D1_FILL_MODE_ALTERNATE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, ring, (int[]){ 4, 4, 0 });
+    ID2D1Geometry *hole = rect(2, 2, 8, 8), *wide = rect(-5, 4, 15, 6), *all = rect(-FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX);
+    ok_rel(r, hole, NULL, DISJOINT);
+    ok_rel(r, wide, NULL, OVERLAP);
+    ok_rel(a, wide, NULL, OVERLAP);
+    ok_rel(r, a, NULL, IS_CONTAINED);
+    ok_rel(a, all, NULL, IS_CONTAINED);
+    ok_rel(all, r, NULL, CONTAINS);
+    /* nothing overlaps an empty geometry */
+    ID2D1Geometry *none = path(D2D1_FILL_MODE_ALTERNATE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, ring, (int[]){ 0 });
+    ok_rel(a, none, NULL, DISJOINT);
+    ok_rel(none, a, NULL, DISJOINT);
+
+    ID2D1Geometry *open = open_path(), *other = NULL, *nan_ = rect(0, NAN, 5, 5);
+    D2D1_RECT_F rc = { 0, 0, 1, 1 };
+    ID2D1Factory_CreateRectangleGeometry(factory2, &rc, (ID2D1RectangleGeometry **)&other);
+    ok_rel_fails(a, NULL, E_INVALIDARG);
+    ok_rel_fails(a, open, D2DERR_WRONG_STATE);
+    ok_rel_fails(open, a, D2DERR_WRONG_STATE);
+    ok_rel_fails(a, other, D2DERR_WRONG_FACTORY);
+    ok_rel_fails(a, (ID2D1Geometry *)&foreign_obj, E_INVALIDARG);
+    ok_rel_fails(a, nan_, D2DERR_BAD_NUMBER);
+    HRESULT hr = a->lpVtbl->CompareWithGeometry(a, b, NULL, .1f, NULL);
+    ok(hr == E_INVALIDARG, "no relation: %#lx", hr);
+    ID2D1Geometry *done[] = { a, b, edge, corner, in, c, box, r, hole, wide, all, none, open, other, nan_ };
+    for (int i = 0; i < (int)ARRAYSIZE(done); i++) ok(REL(done[i]) == 0, "geometry %d is still referenced", i);
+}
+
 /* ---- random polygons, the results sampled at points ---- */
 static unsigned seed = 12345;
 static unsigned rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -396,6 +456,7 @@ int main(void)
     if (!factory || !factory2) { printf("D2D1 GEOM FAIL (no factory)\n"); return 1; }
     test_combine();
     test_outline();
+    test_compare();
     test_random();
     REL(factory2);
     REL(factory);

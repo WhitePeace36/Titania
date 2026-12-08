@@ -789,11 +789,16 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         geometry_release(gi);
         return hr;
     }
-    HRESULT WINAPI CompareWithGeometry(ID2D1Geometry *, const D2D1_MATRIX_3X2_F *, FLOAT, UINT32 *rel) override
+    HRESULT WINAPI CompareWithGeometry(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, UINT32 *rel) override
     {
-        TT_FIXME("d2d1: ID2D1Geometry::CompareWithGeometry is not implemented\n");
-        if (rel) *rel = 0;
-        return E_NOTIMPL;
+        if (rel) *rel = D2D1_GEOMETRY_RELATION_UNKNOWN;
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!rel) return E_INVALIDARG;
+        Filled a, b;
+        HRESULT hr = other_area(g, xf, tol, b);
+        if (FAILED(hr)) return hr;
+        area(core, nullptr, tol, a);
+        return compare(a, b, rel);
     }
     HRESULT WINAPI Simplify(UINT32 option, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
