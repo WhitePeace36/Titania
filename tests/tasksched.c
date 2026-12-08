@@ -1102,7 +1102,14 @@ static void test_start_service(void)
     BOOL ok = StartServiceW(h, 0, NULL);
     if (!ok) printf("FAIL StartService(Schedule): %lu\n", GetLastError()), fails++;
     SERVICE_STATUS_PROCESS st = {}; DWORD n;
-    CHECK(QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&st, sizeof st, &n) && st.dwCurrentState == SERVICE_RUNNING && st.dwProcessId >= 1000);
+    CHECK(QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&st, sizeof st, &n) && st.dwCurrentState == SERVICE_RUNNING);
+    /* a process that runs the service, not the made-up PID of a standard service that is only marked as started (a PID
+     * says nothing by its size: in a new PID namespace the real ones are small) */
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, st.dwProcessId);
+    WCHAR img[MAX_PATH] = L""; DWORD il = MAX_PATH;
+    CHECK(p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT && st.dwProcessId != GetCurrentProcessId());
+    CHECK(p && QueryFullProcessImageNameW(p, 0, img, &il) && wcslen(img) > 12 && !_wcsicmp(img + wcslen(img) - 12, L"\\svchost.exe"));
+    if (p) CloseHandle(p);
     SetLastError(0xdeadbeef);
     CHECK(!StartServiceW(h, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING);
     CloseServiceHandle(h); CloseServiceHandle(m);
