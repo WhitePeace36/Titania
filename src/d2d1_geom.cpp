@@ -192,83 +192,100 @@ static double signed_area(const std::vector<Pt> &p)
     for (size_t i = 0, n = p.size(); i < n; i++) { const Pt &u = p[i], &v = p[(i + 1) % n]; a += (double)u.x * v.y - (double)v.x * u.y; }
     return a / 2;
 }
-static void add_poly(std::vector<Poly> &out, std::vector<Pt> &&pts)
-{
-    if (pts.size() < 3) return;
-    if (signed_area(pts) < 0) std::reverse(pts.begin(), pts.end());
-    Poly p; p.p = std::move(pts); p.closed = true;
-    out.push_back(std::move(p));
-}
-static void add_circle(std::vector<Poly> &out, Pt c, float r, float tol)
-{
-    if (!(r > 0)) return;
-    float nf = ceilf(PI / acosf(fmaxf(-1, fminf(1, 1 - tol / r))));
-    int n = nf >= 8 && nf <= 256 ? (int)nf : nf > 256 ? 256 : 8;
-    std::vector<Pt> pts(n);
-    for (int i = 0; i < n; i++) { float t = 2 * PI * i / n; pts[i] = { c.x + r * cosf(t), c.y + r * sinf(t) }; }
-    add_poly(out, std::move(pts));
-}
 static Pt perp(Pt d) { return { -d.y, d.x }; }
 
-static void add_cap(std::vector<Poly> &out, Pt p, Pt d /* outward unit */, float hw, UINT32 cap, float tol)
+/* the points between v + o and v + o turned by angle (both without) */
+static void add_arc(std::vector<Pt> &out, Pt v, Pt o, float angle, float tol)
 {
-    Pt n = perp(d) * hw;
+    float full = PI / acosf(std::clamp(1 - tol / len(o), -1.f, 1.f)), nf = ceilf(std::clamp(full, 8.f, 256.f) * fabsf(angle) / (2 * PI));
+    int n = nf >= 1 ? (int)nf : 1;
+    Pt q = perp(o);
+    for (int i = 1; i < n; i++) { float t = angle * i / n; out.push_back(v + o * cosf(t) + q * sinf(t)); }
+}
+/* from the right side of the line to its left, around the end p (d: outward) */
+static void add_cap(std::vector<Pt> &out, Pt p, Pt d, float hw, UINT32 cap, float tol)
+{
+    Pt n = perp(d) * hw, e = d * hw;
+    out.push_back(p - n);
     switch (cap) {
-    case D2D1_CAP_STYLE_SQUARE: add_poly(out, { p + n, p + n + d * hw, p - n + d * hw, p - n }); break;
-    case D2D1_CAP_STYLE_ROUND: add_circle(out, p, hw, tol); break;
-    case D2D1_CAP_STYLE_TRIANGLE: add_poly(out, { p + n, p + d * hw, p - n }); break;
+    case D2D1_CAP_STYLE_SQUARE: out.push_back(p - n + e); out.push_back(p + n + e); break;
+    case D2D1_CAP_STYLE_ROUND: add_arc(out, p, n * -1, PI, tol); break;
+    case D2D1_CAP_STYLE_TRIANGLE: out.push_back(p + e); break;
     default: break;
     }
+    out.push_back(p + n);
 }
-static void add_join(std::vector<Poly> &out, Pt v, Pt d0, Pt d1, float hw, const StrokeProps &s, UINT32 join, float tol)
+/* the outer side of a bend at v, from the end of one segment's edge to the start of the next one's */
+static void add_join(std::vector<Pt> &out, Pt v, Pt d0, Pt d1, float hw, const StrokeProps &s, float tol)
 {
-    float cr = cross(d0, d1), dt = dot(d0, d1);
-    if (fabsf(cr) < 1e-6f && dt > 0) return;   /* straight on */
-    if (join == D2D1_LINE_JOIN_ROUND) { add_circle(out, v, hw, tol); return; }
-    float sg = cr > 0 ? -1.f : 1.f;
+    float cr = cross(d0, d1), dt = dot(d0, d1), sg = cr > 0 ? -1.f : 1.f;
     Pt a = v + perp(d0) * (hw * sg), b = v + perp(d1) * (hw * sg);
-    if (join == D2D1_LINE_JOIN_BEVEL || dt < -0.9999f) { add_poly(out, { v, a, b }); return; }
-    Pt mo = (perp(d0) + perp(d1)) * (hw * sg / (1 + dt));
-    float ml = len(mo), limit = fmaxf(s.miter_limit, 1) * hw;
-    if (ml <= limit) { add_poly(out, { v, a, v + mo, b }); return; }
-    if (join == D2D1_LINE_JOIN_MITER_OR_BEVEL) { add_poly(out, { v, a, b }); return; }
-    /* MITER: clipped at the limit */
-    Pt u = mo * (1 / ml), m = v + mo;
-    float da = dot(a - v, u);
-    if (da >= limit) { add_poly(out, { v, a, b }); return; }
-    float ka = (limit - da) / dot(m - a, u), kb = (limit - dot(b - v, u)) / dot(m - b, u);
-    add_poly(out, { v, a, a + (m - a) * ka, b + (m - b) * kb, b });
+    out.push_back(a);
+    if (s.join == D2D1_LINE_JOIN_ROUND) add_arc(out, v, a - v, -sg * atan2f(fabsf(cr), dt), tol);   /* straight back, cr is 0 of either sign: the side decides */
+    else if (s.join != D2D1_LINE_JOIN_BEVEL && dt >= -0.9999f) {
+        Pt mo = (perp(d0) + perp(d1)) * (hw * sg / (1 + dt)), m = v + mo;
+        float ml = len(mo), limit = fmaxf(s.miter_limit, 1) * hw, da = dot(a - v, mo) / ml;
+        if (ml <= limit) out.push_back(m);
+        else if (s.join == D2D1_LINE_JOIN_MITER && da < limit) {   /* clipped at the limit */
+            float k = (limit - da) / (ml - da);
+            out.push_back(a + (m - a) * k);
+            out.push_back(b + (m - b) * k);
+        }
+    }
+    out.push_back(b);
 }
-/* one polyline (no dashes) */
-static void stroke_line(std::vector<Poly> &out, std::vector<Pt> pts, bool closed, float hw, const StrokeProps &s,
+/* one polyline (no dashes): a single outline (closed: one per side). Polygons per segment and join would overlap on
+ * the inner side of every bend, and the rasterizer, which adds up areas, would count the pixels at the edge twice */
+static void stroke_line(std::vector<Poly> &out, const std::vector<Pt> &pts, bool closed, float hw, const StrokeProps &s,
                         UINT32 cap0, UINT32 cap1, float tol)
 {
+    auto add = [&](std::vector<Pt> &&p) { Poly q; q.p = std::move(p); q.closed = true; out.push_back(std::move(q)); };
     /* drop repeated points */
     std::vector<Pt> p;
-    for (Pt q : pts) if (p.empty() || q.x != p.back().x || q.y != p.back().y) p.push_back(q);
+    for (Pt q : pts) if (isfinite(q.x) && isfinite(q.y) && (p.empty() || q.x != p.back().x || q.y != p.back().y)) p.push_back(q);
     if (closed && p.size() > 1 && p.front().x == p.back().x && p.front().y == p.back().y) p.pop_back();
+    if (p.empty()) return;
+    std::vector<Pt> side[2];   /* right (-perp) and left (+perp) edge, both along the line */
     if (p.size() == 1) {
         /* zero length: only square, round and triangle caps draw (a dot) */
-        if (closed) return;
-        add_cap(out, p[0], { -1, 0 }, hw, cap0, tol);
-        add_cap(out, p[0], { 1, 0 }, hw, cap1, tol);
+        if (closed || (cap0 == D2D1_CAP_STYLE_FLAT && cap1 == D2D1_CAP_STYLE_FLAT)) return;
+        add_cap(side[0], p[0], { 1, 0 }, hw, cap1, tol);
+        add_cap(side[0], p[0], { -1, 0 }, hw, cap0, tol);
+        add(std::move(side[0]));
         return;
     }
-    if (p.size() < 2) return;
-    if (closed && p.size() < 3) closed = false;
+    if (p.size() < 3) closed = false;
     size_t n = p.size(), segs = closed ? n : n - 1;
-    std::vector<Pt> dirs(segs);
-    for (size_t i = 0; i < segs; i++) { Pt d = p[(i + 1) % n] - p[i]; dirs[i] = d * (1 / len(d)); }
+    struct Seg { Pt d; float len, used[2]; };   /* used: how much of each edge the inner corners at its ends cut off */
+    std::vector<Seg> seg(segs);
     for (size_t i = 0; i < segs; i++) {
-        Pt a = p[i], b = p[(i + 1) % n], nn = perp(dirs[i]) * hw;
-        add_poly(out, { a + nn, b + nn, b - nn, a - nn });
+        double dx = (double)p[(i + 1) % n].x - p[i].x, dy = (double)p[(i + 1) % n].y - p[i].y, L = sqrt(dx * dx + dy * dy);
+        seg[i] = { { (float)(dx / L), (float)(dy / L) }, (float)L, { 0, 0 } };
     }
-    for (size_t i = 1; i < segs; i++) add_join(out, p[i], dirs[i - 1], dirs[i], hw, s, s.join, tol);
-    if (closed) add_join(out, p[0], dirs[segs - 1], dirs[0], hw, s, s.join, tol);
-    else {
-        add_cap(out, p[0], dirs[0] * -1, hw, cap0, tol);
-        add_cap(out, p[n - 1], dirs[segs - 1], hw, cap1, tol);
+    side[0].reserve(2 * n + 8); side[1].reserve(2 * n + 8);
+    if (!closed) add_cap(side[0], p[0], seg[0].d * -1, hw, cap0, tol);   /* ends where the right edge starts */
+    for (size_t i = closed ? 0 : 1; i < segs; i++) {
+        Seg &a = seg[i ? i - 1 : segs - 1], &b = seg[i];
+        Pt v = p[i], o = perp(b.d) * hw;
+        float cr = cross(a.d, b.d), dt = dot(a.d, b.d);
+        if (fabsf(cr) < 1e-6f && dt > 0) { side[0].push_back(v - o); side[1].push_back(v + o); continue; }   /* straight on */
+        int in = cr > 0;
+        add_join(side[!in], v, a.d, b.d, hw, s, tol);
+        /* inner side: where the two edges meet, if both are long enough (also for the corner that is cut off).
+         * Otherwise through v: that covers the same area, only with an overlap */
+        float cut = hw * fabsf(cr) / (1 + dt), need = fmaxf(cut, hw * fabsf(cr));
+        Pt o0 = perp(a.d) * hw;
+        if (!in) { o = o * -1; o0 = o0 * -1; }
+        if (dt >= -0.9999f && need <= a.len && need <= b.len && a.used[in] + cut <= a.len * 1.0001f && b.used[in] + cut <= b.len * 1.0001f) {
+            a.used[in] += cut; b.used[in] += cut;
+            side[in].push_back(v + (o0 + o) * (1 / (1 + dt)));
+        } else { side[in].push_back(v + o0); side[in].push_back(v); side[in].push_back(v + o); }
     }
+    if (!closed) add_cap(side[0], p[n - 1], seg[segs - 1].d, hw, cap1, tol);
+    std::reverse(side[1].begin(), side[1].end());
+    if (closed) add(std::move(side[1]));
+    else side[0].insert(side[0].end(), side[1].begin(), side[1].end());
+    add(std::move(side[0]));
 }
 /* the part [t0, t1] of segment a-b inside r (Liang-Barsky); false: none */
 static bool clip_seg(Pt a, Pt b, const D2D1_RECT_F &r, double &t0, double &t1)

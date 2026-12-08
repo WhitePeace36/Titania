@@ -198,7 +198,9 @@ the factory. The effects framework and the shader compiler entry points return `
 d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels on the GPU:
 - **Geometry** (`d2d1_geom.cpp`): paths (lines, Beziers, SVG-style arcs split into cubics of at
   most 90 degrees) are flattened in device space (Wang's formula, 0.2 px tolerance). Strokes become
-  polygons (one quad per segment, join and cap polygons, dashes), filled nonzero. A signed-area
+  one outline per line or dash (closed lines: one per side), filled nonzero; they must not overlap themselves at
+  bends, because the rasteriser adds up areas (a line that crosses itself still gets too dark edge pixels at the
+  crossing). A signed-area
   rasteriser (exact coverage per pixel, one row at a time) turns polygons into an 8-bit mask;
   aliased mode samples pixel centres (top-left rule), like the shader's aliased shapes. Dashes are walked in double precision and only
   inside the visible area; past 2^20 dash transitions the stroke is drawn solid (FIXME).

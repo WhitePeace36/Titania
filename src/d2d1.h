@@ -287,7 +287,8 @@ struct StrokeProps {
     UINT32 dash_style = D2D1_DASH_STYLE_SOLID, transform_type = D2D1_STROKE_TRANSFORM_TYPE_NORMAL;
     std::vector<float> dashes;   /* custom pattern (in stroke widths) */
 };
-/* widens polylines into positively oriented polygons (fill them with the nonzero rule) */
+/* widens polylines into outlines; filled with the nonzero rule all of them together are the stroke (the inner edge
+ * of a closed line turns the other way) */
 /* vis: dashes only inside this rectangle (the polylines' space, inflated by the stroke's reach); the
  * dash phase still runs through the rest. NULL: everywhere */
 void stroke(const std::vector<Poly> &in, float width, const StrokeProps &s, float tol, std::vector<Poly> &out,

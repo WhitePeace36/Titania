@@ -629,6 +629,40 @@ static void test_widened(void)
     REL(s); REL(g); REL(f1);
 }
 
+/* Widen gives the outlines that are drawn. Their signed areas add up to the stroke's only if nothing is covered twice;
+ * the antialiased edge pixels of every bend, round join and round cap were too dark when they did not */
+static void widen_is(int line, ID2D1Geometry *g, float width, D2D1_CAP_STYLE cap, D2D1_LINE_JOIN join, int figures, double area, double tol)
+{
+    D2D1_STROKE_STYLE_PROPERTIES p = { cap, cap, cap, join, 10, D2D1_DASH_STYLE_SOLID, 0 };
+    ID2D1StrokeStyle *s = NULL;
+    ID2D1Factory_CreateStrokeStyle(factory, &p, NULL, 0, &s);
+    HRESULT hr = g->lpVtbl->Widen(g, width, s, NULL, .001f, new_sink());
+    ok(hr == S_OK && order_ok && nfig == figures && fabs(got_area() - area) <= tol, "line %d: %#lx, %d figures, area %f instead of %f", line, hr, nfig, got_area(), area);
+    REL(s);
+}
+#define ok_widen(g, width, cap, join, figures, area, tol) widen_is(__LINE__, g, width, cap, join, figures, area, tol)
+static void test_stroke_outline(void)
+{
+    static const P bend[3] = { { 0, 0 }, { 50, 0 }, { 50, 50 } }, back[3] = { { 0, 0 }, { 50, 0 }, { 20, 0 } };
+    ID2D1Geometry *g = rect(0, 0, 100, 50);
+    ok_widen(g, 4, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 2, 1200, .01);
+    REL(g);
+    g = path(0, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, bend, (int[]){ 3, 0 });
+    ok_widen(g, 4, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 1, 400, .01);
+    ok_widen(g, 4, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_BEVEL, 1, 398, .01);
+    ok_widen(g, 4, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND, 1, 396 + M_PI, .05);
+    ok_widen(g, 4, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, 1, 396 + 5 * M_PI, .1);
+    ok_widen(g, 4, D2D1_CAP_STYLE_SQUARE, D2D1_LINE_JOIN_MITER, 1, 416, .01);
+    ok_widen(g, 4, D2D1_CAP_STYLE_TRIANGLE, D2D1_LINE_JOIN_MITER, 1, 408, .01);
+    REL(g);
+    /* straight back: the round join is at the far end, and nothing is cancelled out */
+    g = path(0, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_OPEN, back, (int[]){ 3, 0 });
+    ok_widen(g, 10, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_ROUND, 1, 800 + 12.5 * M_PI, .1);
+    ok(got_winding(10, 3) && got_winding(30, 3) && got_winding(30, -3) && got_winding(48, 3) && got_winding(48, -3) && got_winding(54, .5) && !got_winding(56, 0),
+       "straight back: %d %d %d %d", got_winding(10, 3), got_winding(30, 3), got_winding(48, -3), got_winding(54, .5));
+    REL(g);
+}
+
 /* ---- random polygons, the results sampled at points ---- */
 static unsigned seed = 12345;
 static unsigned rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
@@ -945,6 +979,7 @@ int main(int argc, char **argv)
     test_tessellate();
     test_area();
     test_widened();
+    test_stroke_outline();
     test_random();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
         /* not linked: "nogpu" has to run without a d3d11.dll */
