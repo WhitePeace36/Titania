@@ -300,19 +300,28 @@ static void test_family2_etw_perf_cursor(HMODULE adv)
 
     DWORD nSub = 99, nVal = 0, maxVn = 0, maxVd = 0;
     FILETIME ft = {0, 0};
+    SetLastError(0x13579BDFu);
     CHECK(pPQInfo(HKEY_PERFORMANCE_DATA, NULL, NULL, &nSub, NULL, NULL, &nVal, &maxVn, &maxVd, NULL, &ft) == ERROR_SUCCESS);
-    CHECK(nSub == 0 && nVal == 1 && maxVd >= sizeof(TT_PERF_DATA_BLOCK));
+    CHECK(GetLastError() == 0x13579BDFu); /* M3: LastError preserved */
+    CHECK(nSub == 0 && nVal == 1 && maxVn == 6 && maxVd >= sizeof(TT_PERF_DATA_BLOCK)); /* M5: WCHAR units */
+
+    maxVn = 0;
+    CHECK(pPQInfo(HKEY_PERFORMANCE_TEXT, NULL, NULL, &nSub, NULL, NULL, &nVal, &maxVn, &maxVd, NULL, &ft) == ERROR_SUCCESS);
+    CHECK(nVal == 2 && maxVn == 7); /* M5: WCHAR count for "Counter" */
 
     WCHAR globalStr[] = L"Global";
     TT_UNICODE_STRING usGlobal = make_us(globalStr);
     DWORD vtype = 0, cbData = 8, cbLen = 0;
     BYTE smallBuf[8] = {0};
+    CHECK(pPQVal(HKEY_PERFORMANCE_DATA, &usGlobal, NULL, &vtype, smallBuf, NULL, &cbLen) == ERROR_INVALID_PARAMETER); /* Minor: lpData && !lpcbData */
     CHECK(pPQVal(HKEY_PERFORMANCE_DATA, &usGlobal, NULL, &vtype, smallBuf, &cbData, &cbLen) == ERROR_MORE_DATA);
     CHECK(cbData >= sizeof(TT_PERF_DATA_BLOCK));
 
     BYTE perfBuf[512] = {0};
     cbData = sizeof(perfBuf);
+    SetLastError(0x13579BDFu);
     CHECK(pPQVal(HKEY_PERFORMANCE_DATA, &usGlobal, NULL, &vtype, perfBuf, &cbData, &cbLen) == ERROR_SUCCESS);
+    CHECK(GetLastError() == 0x13579BDFu); /* M3: LastError preserved */
     CHECK(vtype == REG_BINARY && cbData == cbLen && cbData >= sizeof(TT_PERF_DATA_BLOCK));
     TT_PERF_DATA_BLOCK *pdb = (TT_PERF_DATA_BLOCK *)perfBuf;
     CHECK(pdb->Signature[0] == L'P' && pdb->Signature[1] == L'E' &&
@@ -320,12 +329,17 @@ static void test_family2_etw_perf_cursor(HMODULE adv)
     CHECK(pdb->LittleEndian == 1 && pdb->Version == 1 && pdb->TotalByteLength == cbData);
     CHECK(pdb->SystemNameOffset == sizeof(TT_PERF_DATA_BLOCK) && pdb->SystemNameLength >= 4);
 
-    /* HKEY_PERFORMANCE_TEXT Counter query */
+    /* HKEY_PERFORMANCE_TEXT Counter query: exact double-NUL REG_MULTI_SZ (not triple-NUL) */
     WCHAR cntStr[] = L"Counter";
     TT_UNICODE_STRING usCnt = make_us(cntStr);
     cbData = sizeof(perfBuf);
     CHECK(pPQVal(HKEY_PERFORMANCE_TEXT, &usCnt, NULL, &vtype, perfBuf, &cbData, &cbLen) == ERROR_SUCCESS);
-    CHECK(vtype == REG_MULTI_SZ && cbData > 8);
+    CHECK(vtype == REG_MULTI_SZ && cbData >= 6);
+    {
+        const WCHAR *ws = (const WCHAR *)perfBuf;
+        size_t wn = cbData / sizeof(WCHAR);
+        CHECK(wn >= 3 && ws[wn - 1] == 0 && ws[wn - 2] == 0 && ws[wn - 3] != 0);
+    }
 
     /* PerfRegEnumValue */
     usName.Length = 0;
@@ -415,11 +429,17 @@ static void test_family2_etw_perf_cursor(HMODULE adv)
     CHECK(parsed.Header.ThreadId == 101 && parsed.MofLength == 8 && memcmp(parsed.MofData, "PAYLOAD1", 8) == 0);
     CHECK(pParseEv(NULL, 64, 0, &parsed) == ERROR_INVALID_PARAMETER);
 
-    /* Cursor iteration via WmiGetNextEvent */
+    /* Cursor iteration via WmiGetNextEvent + M1 guest heap pointer verification */
     TT_EVENT_TRACE ev1, ev2, ev3;
     memset(&ev1, 0, sizeof(ev1));
     memset(&ev2, 0, sizeof(ev2));
     CHECK(pNextEv(hCur, &ev1) == ERROR_SUCCESS && ev1.Header.ThreadId == 101 && ev1.MofLength == 8);
+    CHECK(ev1.MofData != NULL && memcmp(ev1.MofData, "PAYLOAD1", 8) == 0);
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        memset(&mbi, 0, sizeof(mbi));
+        CHECK(VirtualQuery(ev1.MofData, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT);
+    }
     CHECK(pNextEv(hCur, &ev2) == ERROR_SUCCESS && ev2.Header.ThreadId == 303 && ev2.MofLength == 4);
     CHECK(pNextEv(hCur, &ev3) == ERROR_NO_MORE_ITEMS);
 
@@ -607,10 +627,28 @@ static void test_family4_elf_and_np(HMODULE adv)
     CHECK(pClearA(hLogA, NULL) == 0);
     CHECK(pNumRec(hLog, &count) == 0 && count == 0);
 
-    /* Error paths */
+    /* Error paths + M2 bad UserSid probing + M3 LastError preservation */
+    SetLastError(0x13579BDFu);
     CHECK(pFlush((HANDLE)(uintptr_t)0xBADF00D) == (NTSTATUS)0xC0000008u);
+    CHECK(GetLastError() == 0x13579BDFu);
     CHECK(pNumRec(hLog, NULL) == (NTSTATUS)0xC000000Du);
     CHECK(pOpenW(NULL, NULL, &hLog) == (NTSTATUS)0xC000000Du);
+    CHECK(GetLastError() == 0x13579BDFu);
+
+    /* M2: unmapped & invalid UserSid must fail cleanly without crashing (Elf* + ReportEventW/A) */
+    void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(noacc != NULL);
+    BYTE badSid[16] = { 2, 1, 0, 0, 0, 0, 0, 5, 1, 0, 0, 0 }; /* invalid revision=2 */
+    SetLastError(0x13579BDFu);
+    CHECK(pRepW(hSrcW, EVENTLOG_INFORMATION_TYPE, 1, 1010, noacc, 0, 0, NULL, NULL, 0, NULL, NULL) == (NTSTATUS)0xC0000005u);
+    CHECK(pRepA(hSrcA, EVENTLOG_INFORMATION_TYPE, 1, 1011, noacc, 0, 0, NULL, NULL, 0, NULL, NULL) == (NTSTATUS)0xC0000005u);
+    CHECK(pRepW(hSrcW, EVENTLOG_INFORMATION_TYPE, 1, 1012, badSid, 0, 0, NULL, NULL, 0, NULL, NULL) == (NTSTATUS)0xC0000078u);
+    CHECK(GetLastError() == 0x13579BDFu);
+    CHECK(!ReportEventW(hSrcW, EVENTLOG_INFORMATION_TYPE, 1, 1013, noacc, 0, 0, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ReportEventA(hSrcA, EVENTLOG_INFORMATION_TYPE, 1, 1014, badSid, 0, 0, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_SID);
+    VirtualFree(noacc, 0, MEM_RELEASE);
 
     CHECK(pDereg(hSrcA) == 0);
     CHECK(pDeregW(hSrcW) == 0);
@@ -620,16 +658,19 @@ static void test_family4_elf_and_np(HMODULE adv)
     DeleteFileW(bakW);
     DeleteFileA(bakA);
 
-    /* NpGetUserName */
+    /* NpGetUserName + M3 LastError preservation */
     WCHAR pipeName[128];
     swprintf(pipeName, 128, L"\\\\.\\pipe\\adv537_np_%lu", (unsigned long)GetCurrentProcessId());
     HANDLE hPipe = CreateNamedPipeW(pipeName, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 512, 512, 0, NULL);
     CHECK(hPipe != INVALID_HANDLE_VALUE);
     WCHAR userBuf[128] = {0};
+    SetLastError(0x13579BDFu);
     CHECK(pNpUser(hPipe, userBuf, 128) == ERROR_SUCCESS && userBuf[0] != 0);
+    CHECK(GetLastError() == 0x13579BDFu);
     CHECK(pNpUser(hPipe, userBuf, 1) == ERROR_INSUFFICIENT_BUFFER);
     CHECK(pNpUser(INVALID_HANDLE_VALUE, userBuf, 128) == ERROR_INVALID_HANDLE);
     CHECK(pNpUser(hPipe, NULL, 128) == ERROR_INVALID_PARAMETER);
+    CHECK(GetLastError() == 0x13579BDFu);
     CloseHandle(hPipe);
 }
 
@@ -705,10 +746,37 @@ static void test_family5_basereg_remotereg(HMODULE adv)
     CHECK(pRQVal(hRoot, &usVal, &outType, (BYTE *)&outVal, &outCb, &outLen) == ERROR_SUCCESS);
     CHECK(outType == REG_DWORD && outVal == 0xCAFEBABEu && outCb == 4 && outLen == 4);
 
-    /* RemoteRegQueryInfoKeyWrapper */
+    /* RemoteRegQueryInfoKeyWrapper (including M5 empty-class with MaximumLength == 0) */
     DWORD nsub = 0, nval = 0;
-    CHECK(pRQInfo(hRoot, NULL, &nsub, NULL, NULL, &nval, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
-    CHECK(nsub == 1 && nval == 1);
+    TT_UNICODE_STRING emptyCls = { 10, 0, NULL };
+    CHECK(pRQInfo(hRoot, &emptyCls, &nsub, NULL, NULL, &nval, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+    CHECK(nsub == 1 && nval == 1 && emptyCls.Length == 0);
+
+    /* M4: BaseRegCreateKey must reject invalid/unreadable RPC_SECURITY_DESCRIPTOR without creating key */
+    {
+        typedef struct { BYTE *lpSD; DWORD cbIn; DWORD cbOut; } TT_RPC_SD;
+        typedef struct { DWORD nLength; TT_RPC_SD sd; BOOLEAN bInherit; } TT_RPC_SA;
+        WCHAR badSdSub[] = L"BadSdShouldNotExist";
+        TT_UNICODE_STRING usBadSd = make_us(badSdSub);
+        HKEY hBad = NULL;
+        TT_RPC_SA rsa;
+        memset(&rsa, 0, sizeof(rsa));
+        rsa.nLength = sizeof(rsa);
+        rsa.sd.lpSD = NULL;
+        rsa.sd.cbIn = 32;
+        CHECK(pCreate(hRoot, &usBadSd, NULL, 0, KEY_ALL_ACCESS, &rsa, &hBad, NULL) == ERROR_INVALID_PARAMETER);
+        BYTE shortSd[8] = { 1, 0, 0, 0, 0, 0, 0, 0 };
+        rsa.sd.lpSD = shortSd;
+        rsa.sd.cbIn = 8;
+        CHECK(pCreate(hRoot, &usBadSd, NULL, 0, KEY_ALL_ACCESS, &rsa, &hBad, NULL) == ERROR_INVALID_SECURITY_DESCR);
+        BYTE badRevSd[24];
+        memset(badRevSd, 0, sizeof(badRevSd));
+        badRevSd[0] = 2;
+        rsa.sd.lpSD = badRevSd;
+        rsa.sd.cbIn = sizeof(badRevSd);
+        CHECK(pCreate(hRoot, &usBadSd, NULL, 0, KEY_ALL_ACCESS, &rsa, &hBad, NULL) == ERROR_INVALID_SECURITY_DESCR);
+        CHECK(pOpen(hRoot, &usBadSd, 0, KEY_READ, &hBad) == ERROR_FILE_NOT_FOUND);
+    }
 
     /* RemoteRegEnumKeyWrapper */
     WCHAR kbuf[64] = {0};
@@ -814,9 +882,12 @@ static void test_family6_scm_idle_misc(HMODULE adv)
           GetLastError() == ERROR_INVALID_PARAMETER);
 
     DWORD gstate = 99;
+    SetLastError(0x13579BDFu);
     CHECK(pGrpSt(scm, NULL, &gstate) == ERROR_SUCCESS && (gstate == 0 || gstate == 1));
+    CHECK(GetLastError() == 0x13579BDFu); /* M3: LastError preserved even after EnumServicesStatusExW ERROR_MORE_DATA */
     CHECK(pGrpSt(scm, NULL, NULL) == ERROR_INVALID_PARAMETER);
     CHECK(pGrpSt((SC_HANDLE)(uintptr_t)0xBAD, NULL, &gstate) != ERROR_SUCCESS);
+    CHECK(GetLastError() == 0x13579BDFu);
     CloseServiceHandle(scm);
 
     /* I_ScSetServiceBit callable */
@@ -828,17 +899,25 @@ static void test_family6_scm_idle_misc(HMODULE adv)
     pMidlFree(mem);
     pMidlFree(NULL);
 
-    /* Idle tasks lifecycle */
+    /* Idle tasks lifecycle + M3 LastError preservation */
     HANDLE hIt = NULL, hStart = NULL, hStop = NULL;
+    SetLastError(0x13579BDFu);
     CHECK(pRegIdle(1, &hIt, &hStart, &hStop) == ERROR_SUCCESS && hIt && hStart && hStop);
+    CHECK(GetLastError() == 0x13579BDFu);
     CHECK(WaitForSingleObject(hStart, 0) == WAIT_TIMEOUT);
+    SetLastError(0x13579BDFu);
     CHECK(pIdle() == ERROR_SUCCESS);
+    CHECK(GetLastError() == 0x13579BDFu);
     CHECK(WaitForSingleObject(hStart, 500) == WAIT_OBJECT_0);
     ResetEvent(hStart);
     CHECK(WaitForSingleObject(hStart, 0) == WAIT_TIMEOUT);
+    SetLastError(0x13579BDFu);
     pIdleW(NULL, NULL, NULL, 0);
+    CHECK(GetLastError() == 0x13579BDFu);
     CHECK(WaitForSingleObject(hStart, 500) == WAIT_OBJECT_0);
+    SetLastError(0x13579BDFu);
     pUnregId(hIt, hStart, hStop);
+    CHECK(GetLastError() == 0x13579BDFu);
     CHECK(pRegIdle(1, NULL, &hStart, &hStop) == ERROR_INVALID_PARAMETER);
 
     /* Wow64Win32ApiEntry */

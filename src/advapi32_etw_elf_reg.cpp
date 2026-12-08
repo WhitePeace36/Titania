@@ -47,6 +47,10 @@ constexpr DWORD ERR_NO_MORE_ITEMS_        = 259;
 constexpr DWORD ERR_NO_SYSTEM_RESOURCES_  = 1450;
 constexpr DWORD ERR_SERVICE_NOT_EXIST_    = 1060;
 constexpr DWORD ERR_WMI_INSTANCE_NOT_FND_ = 4201;
+constexpr DWORD ERR_INVALID_SID_          = 1337;
+constexpr DWORD ERR_INVALID_SEC_DESCR_    = 1338;
+constexpr DWORD ERR_EVENTLOG_CORRUPT_     = 1500;
+constexpr DWORD ERR_EVENTLOG_FULL_        = 1502;
 constexpr DWORD ERR_RPC_SERVER_UNAVAIL_   = 1722;
 constexpr DWORD ERR_RPC_NULL_REF_PTR_     = 1780;
 
@@ -63,9 +67,20 @@ constexpr NTSTATUS ST_BUFFER_TOO_SMALL_   = (NTSTATUS)0xC0000023u;
 constexpr NTSTATUS ST_OBJ_NAME_NOT_FOUND_ = (NTSTATUS)0xC0000034u;
 constexpr NTSTATUS ST_OBJ_NAME_COLLISION_ = (NTSTATUS)0xC0000035u;
 constexpr NTSTATUS ST_OBJ_PATH_NOT_FOUND_ = (NTSTATUS)0xC000003Au;
+constexpr NTSTATUS ST_INVALID_SID_        = (NTSTATUS)0xC0000078u;
+constexpr NTSTATUS ST_LOG_FILE_FULL_      = (NTSTATUS)0xC0000188u;
+constexpr NTSTATUS ST_EVENTLOG_CORRUPT_   = (NTSTATUS)0xC000018Eu;
 constexpr NTSTATUS ST_BUFFER_OVERFLOW_    = (NTSTATUS)0x80000005u;
 constexpr NTSTATUS ST_RPC_SERVER_UNAVAIL_ = (NTSTATUS)0xC0020017u;
 constexpr NTSTATUS ST_RPC_NULL_REF_PTR_   = (NTSTATUS)0xC0030009u;
+
+struct SaveLastError {
+    DWORD saved;
+    SaveLastError() : saved(tt_get_last_error()) {}
+    ~SaveLastError() { tt_set_last_error(saved); }
+    SaveLastError(const SaveLastError &) = delete;
+    SaveLastError &operator=(const SaveLastError &) = delete;
+};
 
 constexpr ULONG OPERATION_API_VERSION_             = 1;
 constexpr ULONG OPERATION_START_TRACE_CUR_THREAD_  = 0x1;
@@ -103,10 +118,34 @@ static NTSTATUS win32_to_ntstatus(DWORD err)
     case ERR_MORE_DATA_:           return ST_BUFFER_OVERFLOW_;
     case ERR_ALREADY_EXISTS_:
     case ERR_FILE_EXISTS_:         return ST_OBJ_NAME_COLLISION_;
+    case ERR_INVALID_SID_:         return ST_INVALID_SID_;
+    case ERR_EVENTLOG_CORRUPT_:    return ST_EVENTLOG_CORRUPT_;
+    case ERR_EVENTLOG_FULL_:       return ST_LOG_FILE_FULL_;
     case ERR_RPC_SERVER_UNAVAIL_:  return ST_RPC_SERVER_UNAVAIL_;
     case ERR_RPC_NULL_REF_PTR_:    return ST_RPC_NULL_REF_PTR_;
     default:                       return ST_UNSUCCESSFUL_;
     }
+}
+
+static bool probe_user_sid(const void *sid, NTSTATUS *out_st)
+{
+    if (!sid) return true;
+    if (!tt_mem_readable(sid, 8)) {
+        if (out_st) *out_st = ST_ACCESS_VIOLATION_;
+        return false;
+    }
+    BYTE hdr[2] = {};
+    memcpy(hdr, sid, sizeof(hdr));
+    if (hdr[0] != 1 || hdr[1] > 15) {
+        if (out_st) *out_st = ST_INVALID_SID_;
+        return false;
+    }
+    size_t full_len = 8u + 4u * (size_t)hdr[1];
+    if (!tt_mem_readable(sid, full_len)) {
+        if (out_st) *out_st = ST_ACCESS_VIOLATION_;
+        return false;
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------ ABI-pinned Windows structs */
@@ -417,6 +456,7 @@ static int perf_hkey_kind(HANDLE h)
 
 static std::vector<BYTE> build_perf_data_block()
 {
+    SaveLastError save_le;
     WCHAR comp_buf[64] = {};
     DWORD comp_len = 64;
     typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
@@ -469,9 +509,9 @@ static std::vector<BYTE> build_perf_text_multi_sz(bool help)
     static const char16_t kHelp[]    = u"1\0" u"1847\0" u"3\0" u"System performance counters\0"
                                        u"5\0" u"Memory performance counters\0" u"239\0" u"Processor performance counters\0";
     const char16_t *p = help ? kHelp : kCounter;
+    /* Literals end with explicit '\0' plus the compiler's implicit '\0' (double-NUL REG_MULTI_SZ). */
     size_t units = help ? (sizeof(kHelp) / sizeof(char16_t)) : (sizeof(kCounter) / sizeof(char16_t));
-    /* Include extra terminating NUL for REG_MULTI_SZ double-NUL termination. */
-    std::vector<BYTE> out((units + 1) * sizeof(WCHAR), 0);
+    std::vector<BYTE> out(units * sizeof(WCHAR), 0);
     memcpy(out.data(), p, units * sizeof(WCHAR));
     return out;
 }
@@ -489,7 +529,8 @@ struct TraceCursorSlot {
     ULONG cursor_pos = WMI_BUFFER_HDR_SIZE_;
     LONGLONG perf_freq = 10000000LL;
     LONGLONG start_time = 0;
-    std::vector<BYTE> etl_data;
+    BYTE *etl_data = nullptr; /* Guest Win32 heap allocation (tt_heap_alloc / tt_heap_free) */
+    size_t etl_size = 0;
 };
 
 static pthread_mutex_t cursor_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -507,9 +548,10 @@ static TraceCursorSlot *find_cursor_locked(ULONGLONG h)
     return &trace_cursors[idx];
 }
 
-static bool load_etl_file_if_present(const WCHAR *path, std::vector<BYTE> &out)
+static bool load_etl_file_if_present(const WCHAR *path, BYTE **out_buf, size_t *out_size)
 {
-    out.clear();
+    *out_buf = nullptr;
+    *out_size = 0;
     if (!path) return false;
     size_t plen = 0;
     if (!tt_safe_cwcsnlen(path, MAX_STR_CHARS_, &plen) || plen == 0) return false;
@@ -527,18 +569,25 @@ static bool load_etl_file_if_present(const WCHAR *path, std::vector<BYTE> &out)
     LONGLONG fsz = 0;
     bool ok = false;
     if (gfs(f, &fsz) && fsz > 0 && (uint64_t)fsz <= MAX_ETL_FILE_BYTES_) {
-        out.resize((size_t)fsz);
-        DWORD total = 0;
-        ok = true;
-        while (total < (DWORD)fsz) {
-            DWORD chunk = 0;
-            if (!rf(f, out.data() + total, (DWORD)fsz - total, &chunk, nullptr) || chunk == 0) {
-                ok = false;
-                break;
+        BYTE *buf = static_cast<BYTE *>(tt_heap_alloc((size_t)fsz, false));
+        if (buf) {
+            DWORD total = 0;
+            ok = true;
+            while (total < (DWORD)fsz) {
+                DWORD chunk = 0;
+                if (!rf(f, buf + total, (DWORD)fsz - total, &chunk, nullptr) || chunk == 0) {
+                    ok = false;
+                    break;
+                }
+                total += chunk;
             }
-            total += chunk;
+            if (ok) {
+                *out_buf = buf;
+                *out_size = (size_t)fsz;
+            } else {
+                tt_heap_free(buf);
+            }
         }
-        if (!ok) out.clear();
     }
     ch(f);
     return ok;
@@ -854,6 +903,8 @@ static WINAPI LONG tt_PerfRegQueryValue(
     DWORD *lpType, BYTE *lpData, DWORD *lpcbData, DWORD *lpcbLen)
 {
     (void)lpReserved;
+    SaveLastError save_le;
+    if (lpData && !lpcbData) return (LONG)ERR_INVALID_PARAMETER_;
     if (lpType && !tt_mem_writable(lpType, sizeof(DWORD))) return (LONG)ERR_INVALID_PARAMETER_;
     if (lpcbData && !tt_mem_writable(lpcbData, sizeof(DWORD))) return (LONG)ERR_INVALID_PARAMETER_;
     if (lpcbLen && !tt_mem_writable(lpcbLen, sizeof(DWORD))) return (LONG)ERR_INVALID_PARAMETER_;
@@ -923,6 +974,8 @@ static WINAPI LONG tt_PerfRegEnumValue(
     DWORD *lpType, BYTE *lpData, DWORD *lpcbData, DWORD *lpcbLen)
 {
     (void)lpReserved;
+    SaveLastError save_le;
+    if (lpData && !lpcbData) return (LONG)ERR_INVALID_PARAMETER_;
     if (!lpValueName || !tt_mem_writable(lpValueName, sizeof(UNICODE_STRING)))
         return (LONG)ERR_INVALID_PARAMETER_;
     if (lpType && !tt_mem_writable(lpType, sizeof(DWORD))) return (LONG)ERR_INVALID_PARAMETER_;
@@ -986,7 +1039,11 @@ static WINAPI LONG tt_PerfRegEnumValue(
     LONG r = fn(hKey, dwIndex, nbuf.data(), &ncch, nullptr,
                 lpType ? &ty : nullptr, lpData, lpcbData ? &cb : nullptr);
     if (r != (LONG)ERR_SUCCESS_) {
-        if (r == (LONG)ERR_MORE_DATA_ && lpcbData) memcpy(lpcbData, &cb, sizeof(cb));
+        if (r == (LONG)ERR_MORE_DATA_) {
+            if (lpType) memcpy(lpType, &ty, sizeof(ty));
+            if (lpcbData) memcpy(lpcbData, &cb, sizeof(cb));
+            if (lpcbLen) { DWORD z = 0; memcpy(lpcbLen, &z, sizeof(z)); }
+        }
         return r;
     }
     std::u16string wname(reinterpret_cast<const char16_t *>(nbuf.data()), ncch);
@@ -1001,6 +1058,23 @@ static WINAPI LONG tt_PerfRegEnumValue(
     return (LONG)ERR_SUCCESS_;
 }
 
+static LONG write_optional_class_string(UNICODE_STRING *lpClass, const std::u16string &wcls)
+{
+    if (!lpClass) return (LONG)ERR_SUCCESS_;
+    if (!tt_mem_writable(lpClass, sizeof(UNICODE_STRING))) return (LONG)ERR_INVALID_PARAMETER_;
+    if (wcls.empty()) {
+        UNICODE_STRING u{};
+        memcpy(&u, lpClass, sizeof(u));
+        if (u.MaximumLength < sizeof(WCHAR)) {
+            u.Length = 0;
+            memcpy(lpClass, &u, sizeof(u));
+            return (LONG)ERR_SUCCESS_;
+        }
+        return write_unicode_string(lpClass, u"", false);
+    }
+    return write_unicode_string(lpClass, wcls, true);
+}
+
 static WINAPI LONG tt_PerfRegQueryInfoKey(
     HANDLE hKey, UNICODE_STRING *lpClass, DWORD *lpReserved,
     DWORD *lpcSubKeys, DWORD *lpcbMaxSubKeyLen, DWORD *lpcbMaxClassLen,
@@ -1008,6 +1082,7 @@ static WINAPI LONG tt_PerfRegQueryInfoKey(
     DWORD *lpcbSecurityDescriptor, FILETIME_ *lpftLastWriteTime)
 {
     (void)lpReserved;
+    SaveLastError save_le;
     auto probe_opt_dw = [](DWORD *p) -> bool { return !p || tt_mem_writable(p, sizeof(DWORD)); };
     if (!probe_opt_dw(lpcSubKeys) || !probe_opt_dw(lpcbMaxSubKeyLen) || !probe_opt_dw(lpcbMaxClassLen) ||
         !probe_opt_dw(lpcValues) || !probe_opt_dw(lpcbMaxValueNameLen) || !probe_opt_dw(lpcbMaxValueLen) ||
@@ -1018,10 +1093,8 @@ static WINAPI LONG tt_PerfRegQueryInfoKey(
 
     int pk = perf_hkey_kind(hKey);
     if (pk != 0) {
-        if (lpClass) {
-            LONG wr = write_unicode_string(lpClass, u"", false);
-            if (wr != (LONG)ERR_SUCCESS_ && wr != (LONG)ERR_MORE_DATA_) return wr;
-        }
+        LONG wr = write_optional_class_string(lpClass, u"");
+        if (wr != (LONG)ERR_SUCCESS_) return wr;
         auto set_dw = [](DWORD *p, DWORD v) { if (p) memcpy(p, &v, sizeof(v)); };
         set_dw(lpcSubKeys, 0);
         set_dw(lpcbMaxSubKeyLen, 0);
@@ -1029,12 +1102,12 @@ static WINAPI LONG tt_PerfRegQueryInfoKey(
         if (pk == 1) {
             std::vector<BYTE> blk = build_perf_data_block();
             set_dw(lpcValues, 1);
-            set_dw(lpcbMaxValueNameLen, 6 * sizeof(WCHAR));
+            set_dw(lpcbMaxValueNameLen, 6); /* WCHAR count for "Global" per [MS-RRP] */
             set_dw(lpcbMaxValueLen, (DWORD)blk.size());
         } else {
             std::vector<BYTE> txt = build_perf_text_multi_sz(true);
             set_dw(lpcValues, 2);
-            set_dw(lpcbMaxValueNameLen, 7 * sizeof(WCHAR));
+            set_dw(lpcbMaxValueNameLen, 7); /* WCHAR count for "Counter" per [MS-RRP] */
             set_dw(lpcbMaxValueLen, (DWORD)txt.size());
         }
         set_dw(lpcbSecurityDescriptor, 0);
@@ -1061,7 +1134,7 @@ static WINAPI LONG tt_PerfRegQueryInfoKey(
 
     if (lpClass) {
         std::u16string wcls(reinterpret_cast<const char16_t *>(cls_buf), cls_cch);
-        LONG wr = write_unicode_string(lpClass, wcls, true);
+        LONG wr = write_optional_class_string(lpClass, wcls);
         if (wr != (LONG)ERR_SUCCESS_) return wr;
     }
     auto set_dw = [](DWORD *p, DWORD v) { if (p) memcpy(p, &v, sizeof(v)); };
@@ -1100,18 +1173,20 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
     ETW_TRACE_LOGFILE_ lf{};
     memcpy(&lf, Logfile, sizeof(lf));
 
-    std::vector<BYTE> file_bytes;
+    BYTE *file_bytes = nullptr;
+    size_t file_size = 0;
     if (lf.LogFileName) {
         size_t flen = 0;
         if (!tt_safe_cwcsnlen(reinterpret_cast<const WCHAR *>(lf.LogFileName), MAX_STR_CHARS_, &flen)) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return INVALID_TRACE_HANDLE_;
         }
-        load_etl_file_if_present(reinterpret_cast<const WCHAR *>(lf.LogFileName), file_bytes);
+        load_etl_file_if_present(reinterpret_cast<const WCHAR *>(lf.LogFileName), &file_bytes, &file_size);
     }
     if (lf.LoggerName) {
         size_t llen = 0;
         if (!tt_safe_cwcsnlen(reinterpret_cast<const WCHAR *>(lf.LoggerName), MAX_STR_CHARS_, &llen)) {
+            if (file_bytes) tt_heap_free(file_bytes);
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return INVALID_TRACE_HANDLE_;
         }
@@ -1135,13 +1210,15 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
                 trace_cursors[i].cursor_pos = WMI_BUFFER_HDR_SIZE_;
                 trace_cursors[i].perf_freq = 10000000LL;
                 trace_cursors[i].start_time = now_ft;
-                trace_cursors[i].etl_data = std::move(file_bytes);
+                trace_cursors[i].etl_data = file_bytes;
+                trace_cursors[i].etl_size = file_size;
                 handle = ((ULONGLONG)g << 16) | (ULONGLONG)i;
                 break;
             }
         }
     }
     if (handle == INVALID_TRACE_HANDLE_) {
+        if (file_bytes) tt_heap_free(file_bytes);
         tt_set_last_error(ERR_NO_SYSTEM_RESOURCES_);
         return INVALID_TRACE_HANDLE_;
     }
@@ -1161,12 +1238,17 @@ static WINAPI ULONGLONG tt_WmiOpenTraceWithCursor(void *Logfile)
 
 static WINAPI ULONG tt_WmiCloseTraceWithCursor(ULONGLONG TraceHandle)
 {
-    tt::ScopedLock l(cursor_lock);
-    TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
-    if (!slot) return ERR_INVALID_HANDLE_;
-    slot->gen = 0;
-    slot->etl_data.clear();
-    slot->etl_data.shrink_to_fit();
+    BYTE *old_buf = nullptr;
+    {
+        tt::ScopedLock l(cursor_lock);
+        TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
+        if (!slot) return ERR_INVALID_HANDLE_;
+        old_buf = slot->etl_data;
+        slot->gen = 0;
+        slot->etl_data = nullptr;
+        slot->etl_size = 0;
+    }
+    if (old_buf) tt_heap_free(old_buf);
     return ERR_SUCCESS_;
 }
 
@@ -1189,12 +1271,12 @@ static WINAPI ULONG tt_WmiGetTraceHeader(ULONGLONG TraceHandle, ULONG BufferOffs
     tt::ScopedLock l(cursor_lock);
     TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
     if (!slot) return ERR_INVALID_HANDLE_;
-    if (slot->etl_data.empty() || BufferOffset >= slot->etl_data.size() ||
-        slot->etl_data.size() - BufferOffset < sizeof(ETW_EVENT_TRACE_HEADER_))
+    if (!slot->etl_data || BufferOffset >= slot->etl_size ||
+        slot->etl_size - BufferOffset < sizeof(ETW_EVENT_TRACE_HEADER_))
         return ERR_NO_MORE_ITEMS_;
     ETW_EVENT_TRACE_HEADER_ hdr{};
-    memcpy(&hdr, slot->etl_data.data() + BufferOffset, sizeof(hdr));
-    if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_) || hdr.Size > slot->etl_data.size() - BufferOffset)
+    memcpy(&hdr, slot->etl_data + BufferOffset, sizeof(hdr));
+    if (hdr.Size < sizeof(ETW_EVENT_TRACE_HEADER_) || hdr.Size > slot->etl_size - BufferOffset)
         return ERR_INVALID_DATA_;
     memcpy(EventHeader, &hdr, sizeof(hdr));
     return ERR_SUCCESS_;
@@ -1222,6 +1304,7 @@ static WINAPI void tt_WdmWmiServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
 
 static WINAPI ULONG tt_WmiConvertTimestamp(const LONGLONG *InTime, LONGLONG *OutTime)
 {
+    SaveLastError save_le;
     if (!InTime || !OutTime ||
         !tt_mem_readable(InTime, sizeof(LONGLONG)) ||
         !tt_mem_writable(OutTime, sizeof(LONGLONG)))
@@ -1257,18 +1340,18 @@ static WINAPI ULONG tt_WmiGetNextEvent(ULONGLONG TraceHandle, void *EventTrace)
     tt::ScopedLock l(cursor_lock);
     TraceCursorSlot *slot = find_cursor_locked(TraceHandle);
     if (!slot) return ERR_INVALID_HANDLE_;
-    if (slot->etl_data.empty() || slot->cursor_pos >= slot->etl_data.size() ||
-        slot->etl_data.size() - slot->cursor_pos < sizeof(ETW_EVENT_TRACE_HEADER_))
+    if (!slot->etl_data || slot->cursor_pos >= slot->etl_size ||
+        slot->etl_size - slot->cursor_pos < sizeof(ETW_EVENT_TRACE_HEADER_))
         return ERR_NO_MORE_ITEMS_;
 
     ULONG ev_size = 0;
-    ULONG st = parse_event_from_buffer(slot->etl_data.data(), (ULONG)slot->etl_data.size(),
+    ULONG st = parse_event_from_buffer(slot->etl_data, (ULONG)slot->etl_size,
                                        slot->cursor_pos, reinterpret_cast<ETW_EVENT_TRACE_ *>(EventTrace),
                                        &ev_size);
     if (st != ERR_SUCCESS_) return st;
     ULONG step = (ev_size + 7u) & ~7u;
-    if (step == 0 || step > slot->etl_data.size() - slot->cursor_pos)
-        slot->cursor_pos = (ULONG)slot->etl_data.size();
+    if (step == 0 || step > slot->etl_size - slot->cursor_pos)
+        slot->cursor_pos = (ULONG)slot->etl_size;
     else
         slot->cursor_pos += step;
     return ERR_SUCCESS_;
@@ -1392,6 +1475,7 @@ static WINAPI ULONG tt_WmiReceiveNotificationsW(ULONG HandleCount, HANDLE *Handl
 
 static WINAPI NTSTATUS tt_ElfBackupEventLogFileA(HANDLE LogHandle, const ANSI_STRING_ *BackupFileName)
 {
+    SaveLastError save_le;
     std::string file;
     if (!read_ansi_string(BackupFileName, file, false) || file.empty()) return ST_INVALID_PARAMETER_;
     typedef BOOL (WINAPI *bela_t)(HANDLE, const char *);
@@ -1402,6 +1486,7 @@ static WINAPI NTSTATUS tt_ElfBackupEventLogFileA(HANDLE LogHandle, const ANSI_ST
 
 static WINAPI NTSTATUS tt_ElfBackupEventLogFileW(HANDLE LogHandle, const UNICODE_STRING *BackupFileName)
 {
+    SaveLastError save_le;
     std::u16string file;
     if (!read_unicode_string(BackupFileName, file, false) || file.empty()) return ST_INVALID_PARAMETER_;
     typedef BOOL (WINAPI *belw_t)(HANDLE, const WCHAR *);
@@ -1412,6 +1497,7 @@ static WINAPI NTSTATUS tt_ElfBackupEventLogFileW(HANDLE LogHandle, const UNICODE
 
 static WINAPI NTSTATUS tt_ElfChangeNotify(HANDLE LogHandle, HANDLE Event)
 {
+    SaveLastError save_le;
     typedef BOOL (WINAPI *ncel_t)(HANDLE, HANDLE);
     auto fn = lookup_api<ncel_t>("advapi32", "NotifyChangeEventLog");
     if (!fn) return ST_NOT_IMPLEMENTED_;
@@ -1420,6 +1506,7 @@ static WINAPI NTSTATUS tt_ElfChangeNotify(HANDLE LogHandle, HANDLE Event)
 
 static WINAPI NTSTATUS tt_ElfClearEventLogFileA(HANDLE LogHandle, const ANSI_STRING_ *BackupFileName)
 {
+    SaveLastError save_le;
     std::string file;
     if (!read_ansi_string(BackupFileName, file, true)) return ST_INVALID_PARAMETER_;
     typedef BOOL (WINAPI *cela_t)(HANDLE, const char *);
@@ -1430,6 +1517,7 @@ static WINAPI NTSTATUS tt_ElfClearEventLogFileA(HANDLE LogHandle, const ANSI_STR
 
 static WINAPI NTSTATUS tt_ElfClearEventLogFileW(HANDLE LogHandle, const UNICODE_STRING *BackupFileName)
 {
+    SaveLastError save_le;
     std::u16string file;
     if (!read_unicode_string(BackupFileName, file, true)) return ST_INVALID_PARAMETER_;
     typedef BOOL (WINAPI *celw_t)(HANDLE, const WCHAR *);
@@ -1441,6 +1529,7 @@ static WINAPI NTSTATUS tt_ElfClearEventLogFileW(HANDLE LogHandle, const UNICODE_
 
 static WINAPI NTSTATUS tt_ElfCloseEventLog(HANDLE LogHandle)
 {
+    SaveLastError save_le;
     typedef BOOL (WINAPI *cel_t)(HANDLE);
     auto fn = lookup_api<cel_t>("advapi32", "CloseEventLog");
     if (!fn) return ST_NOT_IMPLEMENTED_;
@@ -1449,6 +1538,7 @@ static WINAPI NTSTATUS tt_ElfCloseEventLog(HANDLE LogHandle)
 
 static WINAPI NTSTATUS tt_ElfDeregisterEventSource(HANDLE LogHandle)
 {
+    SaveLastError save_le;
     typedef BOOL (WINAPI *des_t)(HANDLE);
     auto fn = lookup_api<des_t>("advapi32", "DeregisterEventSource");
     if (!fn) return ST_NOT_IMPLEMENTED_;
@@ -1462,6 +1552,7 @@ static WINAPI NTSTATUS tt_ElfDeregisterEventSourceW(HANDLE LogHandle)
 
 static WINAPI NTSTATUS tt_ElfFlushEventLog(HANDLE LogHandle)
 {
+    SaveLastError save_le;
     /* Verify handle validity via GetNumberOfEventLogRecords; Titania writes records synchronously. */
     typedef BOOL (WINAPI *gnr_t)(HANDLE, DWORD *);
     auto fn = lookup_api<gnr_t>("advapi32", "GetNumberOfEventLogRecords");
@@ -1472,6 +1563,7 @@ static WINAPI NTSTATUS tt_ElfFlushEventLog(HANDLE LogHandle)
 
 static WINAPI NTSTATUS tt_ElfNumberOfRecords(HANDLE LogHandle, ULONG *NumberOfRecords)
 {
+    SaveLastError save_le;
     if (!NumberOfRecords || !tt_mem_writable(NumberOfRecords, sizeof(ULONG))) return ST_INVALID_PARAMETER_;
     typedef BOOL (WINAPI *gnr_t)(HANDLE, DWORD *);
     auto fn = lookup_api<gnr_t>("advapi32", "GetNumberOfEventLogRecords");
@@ -1484,6 +1576,7 @@ static WINAPI NTSTATUS tt_ElfNumberOfRecords(HANDLE LogHandle, ULONG *NumberOfRe
 
 static WINAPI NTSTATUS tt_ElfOldestRecord(HANDLE LogHandle, ULONG *OldestRecordNumber)
 {
+    SaveLastError save_le;
     if (!OldestRecordNumber || !tt_mem_writable(OldestRecordNumber, sizeof(ULONG))) return ST_INVALID_PARAMETER_;
     typedef BOOL (WINAPI *gor_t)(HANDLE, DWORD *);
     auto fn = lookup_api<gor_t>("advapi32", "GetOldestEventLogRecord");
@@ -1497,6 +1590,7 @@ static WINAPI NTSTATUS tt_ElfOldestRecord(HANDLE LogHandle, ULONG *OldestRecordN
 static WINAPI NTSTATUS tt_ElfOpenBackupEventLogA(
     const ANSI_STRING_ *UNCServerName, const ANSI_STRING_ *BackupFileName, HANDLE *LogHandle)
 {
+    SaveLastError save_le;
     if (!LogHandle || !tt_mem_writable(LogHandle, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
     std::string srv, file;
     if (!read_ansi_string(UNCServerName, srv, true) ||
@@ -1514,6 +1608,7 @@ static WINAPI NTSTATUS tt_ElfOpenBackupEventLogA(
 static WINAPI NTSTATUS tt_ElfOpenBackupEventLogW(
     const UNICODE_STRING *UNCServerName, const UNICODE_STRING *BackupFileName, HANDLE *LogHandle)
 {
+    SaveLastError save_le;
     if (!LogHandle || !tt_mem_writable(LogHandle, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
     std::u16string srv, file;
     if (!read_unicode_string(UNCServerName, srv, true) ||
@@ -1532,6 +1627,7 @@ static WINAPI NTSTATUS tt_ElfOpenBackupEventLogW(
 static WINAPI NTSTATUS tt_ElfOpenEventLogA(
     const ANSI_STRING_ *UNCServerName, const ANSI_STRING_ *SourceName, HANDLE *LogHandle)
 {
+    SaveLastError save_le;
     if (!LogHandle || !tt_mem_writable(LogHandle, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
     std::string srv, src;
     if (!read_ansi_string(UNCServerName, srv, true) ||
@@ -1549,6 +1645,7 @@ static WINAPI NTSTATUS tt_ElfOpenEventLogA(
 static WINAPI NTSTATUS tt_ElfOpenEventLogW(
     const UNICODE_STRING *UNCServerName, const UNICODE_STRING *SourceName, HANDLE *LogHandle)
 {
+    SaveLastError save_le;
     if (!LogHandle || !tt_mem_writable(LogHandle, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
     std::u16string srv, src;
     if (!read_unicode_string(UNCServerName, srv, true) ||
@@ -1568,6 +1665,7 @@ static WINAPI NTSTATUS tt_ElfReadEventLogA(
     HANDLE LogHandle, ULONG ReadFlags, ULONG RecordOffset,
     void *Buffer, ULONG NumberOfBytesToRead, ULONG *NumberOfBytesRead, ULONG *MinNumberOfBytesNeeded)
 {
+    SaveLastError save_le;
     if (!NumberOfBytesRead || !MinNumberOfBytesNeeded ||
         !tt_mem_writable(NumberOfBytesRead, sizeof(ULONG)) ||
         !tt_mem_writable(MinNumberOfBytesNeeded, sizeof(ULONG)))
@@ -1588,6 +1686,7 @@ static WINAPI NTSTATUS tt_ElfReadEventLogW(
     HANDLE LogHandle, ULONG ReadFlags, ULONG RecordOffset,
     void *Buffer, ULONG NumberOfBytesToRead, ULONG *NumberOfBytesRead, ULONG *MinNumberOfBytesNeeded)
 {
+    SaveLastError save_le;
     if (!NumberOfBytesRead || !MinNumberOfBytesNeeded ||
         !tt_mem_writable(NumberOfBytesRead, sizeof(ULONG)) ||
         !tt_mem_writable(MinNumberOfBytesNeeded, sizeof(ULONG)))
@@ -1607,6 +1706,7 @@ static WINAPI NTSTATUS tt_ElfReadEventLogW(
 static WINAPI NTSTATUS tt_ElfRegisterEventSourceA(
     const ANSI_STRING_ *UNCServerName, const ANSI_STRING_ *SourceName, HANDLE *LogHandle)
 {
+    SaveLastError save_le;
     if (!LogHandle || !tt_mem_writable(LogHandle, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
     std::string srv, src;
     if (!read_ansi_string(UNCServerName, srv, true) ||
@@ -1624,6 +1724,7 @@ static WINAPI NTSTATUS tt_ElfRegisterEventSourceA(
 static WINAPI NTSTATUS tt_ElfRegisterEventSourceW(
     const UNICODE_STRING *UNCServerName, const UNICODE_STRING *SourceName, HANDLE *LogHandle)
 {
+    SaveLastError save_le;
     if (!LogHandle || !tt_mem_writable(LogHandle, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
     std::u16string srv, src;
     if (!read_unicode_string(UNCServerName, srv, true) ||
@@ -1663,8 +1764,11 @@ static WINAPI NTSTATUS tt_ElfReportEventA(
     void *Data, USHORT Flags, ULONG *RecordNumber, ULONG *TimeWritten)
 {
     (void)Flags;
+    SaveLastError save_le;
     if (RecordNumber && !tt_mem_writable(RecordNumber, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
     if (TimeWritten && !tt_mem_writable(TimeWritten, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
+    NTSTATUS sid_st = ST_SUCCESS_;
+    if (!probe_user_sid(UserSid, &sid_st)) return sid_st;
     if (DataSize > 0 && (!Data || !tt_mem_readable(Data, DataSize))) return ST_INVALID_PARAMETER_;
     if (NumStrings > 0 && !Strings) return ST_INVALID_PARAMETER_;
 
@@ -1701,8 +1805,11 @@ static WINAPI NTSTATUS tt_ElfReportEventW(
     void *Data, USHORT Flags, ULONG *RecordNumber, ULONG *TimeWritten)
 {
     (void)Flags;
+    SaveLastError save_le;
     if (RecordNumber && !tt_mem_writable(RecordNumber, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
     if (TimeWritten && !tt_mem_writable(TimeWritten, sizeof(ULONG))) return ST_ACCESS_VIOLATION_;
+    NTSTATUS sid_st = ST_SUCCESS_;
+    if (!probe_user_sid(UserSid, &sid_st)) return sid_st;
     if (DataSize > 0 && (!Data || !tt_mem_readable(Data, DataSize))) return ST_INVALID_PARAMETER_;
     if (NumStrings > 0 && !Strings) return ST_INVALID_PARAMETER_;
 
@@ -1750,6 +1857,7 @@ static WINAPI NTSTATUS tt_ElfReportEventAndSourceW(
 
 static WINAPI ULONG tt_NpGetUserName(HANDLE hNamedPipe, LPWSTR lpUserName, DWORD nMaxUserNameSize)
 {
+    SaveLastError save_le;
     if (!hNamedPipe || hNamedPipe == (HANDLE)(intptr_t)-1) return ERR_INVALID_HANDLE_;
     if (!lpUserName || nMaxUserNameSize == 0) return ERR_INVALID_PARAMETER_;
     size_t out_bytes = 0;
@@ -1824,10 +1932,20 @@ static WINAPI LONG tt_BaseRegCreateKey(
         memcpy(&rsa, lpSecurityAttributes, sizeof(rsa));
         sa.nLength = sizeof(sa);
         sa.bInheritHandle = rsa.bInheritHandle ? TRUE : FALSE;
-        if (rsa.RpcSecurityDescriptor.lpSecurityDescriptor &&
-            rsa.RpcSecurityDescriptor.cbInSecurityDescriptor >= 20 &&
-            tt_mem_readable(rsa.RpcSecurityDescriptor.lpSecurityDescriptor,
-                            rsa.RpcSecurityDescriptor.cbInSecurityDescriptor)) {
+        if (rsa.RpcSecurityDescriptor.lpSecurityDescriptor != nullptr ||
+            rsa.RpcSecurityDescriptor.cbInSecurityDescriptor != 0) {
+            if (!rsa.RpcSecurityDescriptor.lpSecurityDescriptor)
+                return (LONG)ERR_INVALID_PARAMETER_;
+            if (rsa.RpcSecurityDescriptor.cbInSecurityDescriptor < 20 ||
+                rsa.RpcSecurityDescriptor.cbInSecurityDescriptor > (1u << 20))
+                return (LONG)ERR_INVALID_SEC_DESCR_;
+            if (!tt_mem_readable(rsa.RpcSecurityDescriptor.lpSecurityDescriptor,
+                                 rsa.RpcSecurityDescriptor.cbInSecurityDescriptor))
+                return (LONG)ERR_INVALID_PARAMETER_;
+            BYTE hdr[2] = {};
+            memcpy(hdr, rsa.RpcSecurityDescriptor.lpSecurityDescriptor, sizeof(hdr));
+            if (hdr[0] != 1 || hdr[1] != 0)
+                return (LONG)ERR_INVALID_SEC_DESCR_;
             sa.lpSecurityDescriptor = rsa.RpcSecurityDescriptor.lpSecurityDescriptor;
         }
         psa = &sa;
@@ -1990,6 +2108,7 @@ static WINAPI LONG tt_BaseRegUnLoadKey(HANDLE hKey, const UNICODE_STRING *lpSubK
 
 static WINAPI LONG tt_RegConnectRegistryExA(LPCSTR lpMachineName, HANDLE hKey, ULONG Flags, HANDLE *phkResult)
 {
+    SaveLastError save_le;
     if (Flags != 0 || !phkResult || !tt_mem_writable(phkResult, sizeof(HANDLE)))
         return (LONG)ERR_INVALID_PARAMETER_;
     if (lpMachineName) {
@@ -2004,6 +2123,7 @@ static WINAPI LONG tt_RegConnectRegistryExA(LPCSTR lpMachineName, HANDLE hKey, U
 
 static WINAPI LONG tt_RegConnectRegistryExW(LPCWSTR lpMachineName, HANDLE hKey, ULONG Flags, HANDLE *phkResult)
 {
+    SaveLastError save_le;
     if (Flags != 0 || !phkResult || !tt_mem_writable(phkResult, sizeof(HANDLE)))
         return (LONG)ERR_INVALID_PARAMETER_;
     if (lpMachineName) {
@@ -2098,8 +2218,16 @@ static WINAPI BOOL tt_CreateProcessAsUserSecure(
     BOOL bInheritHandles, DWORD dwCreationFlags, void *lpEnvironment,
     LPCWSTR lpCurrentDirectory, void *lpStartupInfo, void *lpProcessInformation)
 {
-    if (!lpStartupInfo || !tt_mem_readable(lpStartupInfo, sizeof(DWORD)) ||
+    constexpr size_t STARTUPINFO_MIN_SIZE = TT_64 ? 104u : 68u;
+    if (!lpStartupInfo || !tt_mem_readable(lpStartupInfo, STARTUPINFO_MIN_SIZE) ||
         !lpProcessInformation || !tt_mem_writable(lpProcessInformation, 2 * sizeof(HANDLE) + 2 * sizeof(DWORD))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    size_t slen = 0;
+    if ((lpApplicationName && !tt_safe_cwcsnlen(lpApplicationName, MAX_STR_CHARS_, &slen)) ||
+        (lpCommandLine && !tt_safe_cwcsnlen(lpCommandLine, MAX_STR_CHARS_, &slen)) ||
+        (lpCurrentDirectory && !tt_safe_cwcsnlen(lpCurrentDirectory, MAX_STR_CHARS_, &slen))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -2139,7 +2267,7 @@ static WINAPI BOOL tt_EnumServiceGroupA(
         return FALSE;
     }
 
-    if (!pszGroupName || glen == 0) {
+    if (!pszGroupName) {
         typedef BOOL (WINAPI *essa_t)(HANDLE, DWORD, DWORD, BYTE *, DWORD, DWORD *, DWORD *, DWORD *);
         auto fn = lookup_api<essa_t>("advapi32", "EnumServicesStatusA");
         if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPL_); return FALSE; }
@@ -2192,7 +2320,7 @@ static WINAPI BOOL tt_EnumServiceGroupW(
         return FALSE;
     }
 
-    if (!pszGroupName || glen == 0) {
+    if (!pszGroupName) {
         typedef BOOL (WINAPI *essw_t)(HANDLE, DWORD, DWORD, BYTE *, DWORD, DWORD *, DWORD *, DWORD *);
         auto fn = lookup_api<essw_t>("advapi32", "EnumServicesStatusW");
         if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPL_); return FALSE; }
@@ -2222,6 +2350,7 @@ static WINAPI BOOL tt_EnumServiceGroupW(
 
 static WINAPI DWORD tt_I_ScGetCurrentGroupStateW(HANDLE hSCManager, LPWSTR pszGroupName, DWORD *pdwGroupState)
 {
+    SaveLastError save_le;
     if (!pdwGroupState || !tt_mem_writable(pdwGroupState, sizeof(DWORD)))
         return ERR_INVALID_PARAMETER_;
     if (pszGroupName) {
@@ -2273,6 +2402,7 @@ static WINAPI void tt_MIDL_user_free_Ext(void *p)
 
 static WINAPI DWORD tt_ProcessIdleTasks(void)
 {
+    SaveLastError save_le;
     typedef BOOL (WINAPI *se_t)(HANDLE);
     auto se = lookup_api<se_t>("kernel32", "SetEvent");
     tt::ScopedLock l(idle_lock);
@@ -2293,6 +2423,7 @@ static WINAPI void tt_ProcessIdleTasksW(HANDLE hwnd, HANDLE hinst, LPWSTR lpszCm
 static WINAPI DWORD tt_RegisterIdleTask(
     DWORD TaskId, HANDLE *ItHandle, HANDLE *StartEvent, HANDLE *StopEvent)
 {
+    SaveLastError save_le;
     if (!ItHandle || !StartEvent || !StopEvent ||
         !tt_mem_writable(ItHandle, sizeof(HANDLE)) ||
         !tt_mem_writable(StartEvent, sizeof(HANDLE)) ||
@@ -2353,6 +2484,7 @@ static WINAPI DWORD tt_RegisterIdleTask(
 
 static WINAPI void tt_UnregisterIdleTask(HANDLE ItHandle, HANDLE StartEvent, HANDLE StopEvent)
 {
+    SaveLastError save_le;
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     auto ch = lookup_api<ch_t>("kernel32", "CloseHandle");
     HANDLE own_ev = nullptr;

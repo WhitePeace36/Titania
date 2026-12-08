@@ -434,9 +434,16 @@ BOOL report(HANDLE h, WORD type, WORD cat, DWORD id, const void *sid, const std:
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     DWORD sidlen = 0;
     if (sid) {
-        const uint8_t *s = (const uint8_t *)sid;
-        if (s[0] != 1 || s[1] > 15) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
-        sidlen = 8 + 4u * s[1];
+        if (!tt_mem_readable(sid, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        uint8_t shdr[2] = {};
+        memcpy(shdr, sid, sizeof(shdr));
+        if (shdr[0] != 1 || shdr[1] > 15) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+        sidlen = 8 + 4u * shdr[1];
+        if (!tt_mem_readable(sid, sidlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
+    if (dlen > 0 && (!data || !tt_mem_readable(data, dlen))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     /* Windows' limits: 31,839 characters a string; here also a record of at most 256 KiB (a bigger one could
      * not be read back): a lower bound first (nothing huge is built), the record's real size below */
@@ -545,15 +552,40 @@ static WINAPI BOOL tt_CloseEventLog(HANDLE h) { return close_handle(h); }
 static WINAPI BOOL tt_ReportEventW(HANDLE h, WORD type, WORD cat, DWORD id, void *sid, WORD n, DWORD dlen, const WCHAR **strs, void *data)
 {
     if ((n && !strs) || (dlen && !data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && !tt_mem_readable(strs, (size_t)n * sizeof(const WCHAR *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<std::u16string> v;
-    for (WORD i = 0; i < n; i++) v.push_back(strs[i] ? (const char16_t *)strs[i] : u"");
+    v.reserve(n);
+    for (WORD i = 0; i < n; i++) {
+        const WCHAR *sp = nullptr;
+        memcpy(&sp, strs + i, sizeof(sp));
+        if (sp) {
+            size_t slen = 0;
+            if (!tt_safe_cwcsnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            v.emplace_back(reinterpret_cast<const char16_t *>(sp), slen);
+        } else {
+            v.emplace_back();
+        }
+    }
     return report(h, type, cat, id, sid, v, dlen, data);
 }
 static WINAPI BOOL tt_ReportEventA(HANDLE h, WORD type, WORD cat, DWORD id, void *sid, WORD n, DWORD dlen, const char **strs, void *data)
 {
     if ((n && !strs) || (dlen && !data)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n && !tt_mem_readable(strs, (size_t)n * sizeof(const char *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<std::u16string> v;
-    for (WORD i = 0; i < n; i++) { tt::A16 w(strs[i] ? strs[i] : ""); v.push_back(w.c_str() ? (const char16_t *)w.c_str() : u""); }
+    v.reserve(n);
+    for (WORD i = 0; i < n; i++) {
+        const char *sp = nullptr;
+        memcpy(&sp, strs + i, sizeof(sp));
+        if (sp) {
+            size_t slen = 0;
+            if (!tt_safe_cstrnlen(sp, 32768, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            tt::A16 w(sp);
+            v.push_back(w.c_str() ? (const char16_t *)w.c_str() : u"");
+        } else {
+            v.emplace_back();
+        }
+    }
     return report(h, type, cat, id, sid, v, dlen, data);
 }
 static WINAPI BOOL tt_ReadEventLogW(HANDLE h, DWORD flags, DWORD off, void *buf, DWORD n, DWORD *read, DWORD *needed) { return read_log(h, flags, off, buf, n, read, needed, false); }
