@@ -300,7 +300,7 @@ static void test_file_dir_access(void)
     CHECK(ev_full && DuplicateHandle(GetCurrentProcess(), ev_full, GetCurrentProcess(), &ev_nomod, SYNCHRONIZE, FALSE, 0), "dup ev_nomod");
 
     IOSB_ io;
-    BYTE buf[256];
+    BYTE buf[1024];   /* FileAllInformation has the path in it: 256 was too small in a long folder */
     ULONG acc_info = 0;
     LARGE_INTEGER zero; zero.QuadPart = 0;
     LARGE_INTEGER one; one.QuadPart = 1;
