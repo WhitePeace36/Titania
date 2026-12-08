@@ -464,7 +464,7 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     clamp_clip();
     cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
     cursor_pos_store(cur.x, cur.y);
-    cursor_moved_by_program();
+    if (cur.x != old.x || cur.y != old.y) cursor_moved_by_program();   /* else the user's waiting motion still counts */
     pthread_mutex_unlock(&input_state_lock);
     cursor_moved(old, cur);
     /* a hidden cursor moved by the application: mouse-look, the pointer is locked and drives a

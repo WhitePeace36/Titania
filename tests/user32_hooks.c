@@ -356,9 +356,14 @@ static void test_deferred(void)
     let_go();
     CHECK(at(o.x + 10, o.y + 20));
     hold_next(IN_MOTION, 60, 60);
-    CHECK(host(win, IN_MOTION, 70, 70) && SetCursorPos(o.x + 10, o.y + 20) && host(win, IN_MOTION, 80, 81));
+    CHECK(host(win, IN_MOTION, 70, 70) && SetCursorPos(o.x + 12, o.y + 22) && host(win, IN_MOTION, 80, 81));
     let_go();
     CHECK(at(o.x + 80, o.y + 81));
+    /* SetCursorPos to where the cursor is moves nothing and voids nothing */
+    hold_next(IN_MOTION, 60, 61);
+    CHECK(at(o.x + 80, o.y + 81) && SetCursorPos(o.x + 80, o.y + 81));
+    let_go();
+    CHECK(at(o.x + 60, o.y + 61));
     /* the same when SetCursorPos with a hidden cursor starts mouse-look (the pointer lock) */
     CHECK(host(win, IN_ENTER, 1, 0));
     hold_next(IN_MOTION, 60, 60);
