@@ -53,7 +53,8 @@ struct RT {
     bool drawing = false;
     HRESULT error = S_OK;
     std::vector<ClipEntry> clips;
-    std::vector<Bitmap *> pool;   /* layer textures */
+    std::vector<Bitmap *> pool;   /* layer textures, the last used at the end */
+    size_t pool_max = 8;
     struct ContextObj *scratch = nullptr;   /* draws the tiles of image brushes: */
     std::vector<Bitmap *> tiles;            /* the last ones; a draw uses at most one */
     bool opacity = false;   /* the current draw has an opacity brush: */
@@ -794,11 +795,11 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
     }
     /* the layer's own texture, transparent */
     Bitmap *t = nullptr;
+    D2D1_PIXEL_FORMAT f = { target->pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED };
+    if (f.format == DXGI_FORMAT_B8G8R8X8_UNORM_) f.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
     for (size_t i = 0; i < pool.size(); i++)
-        if (pool[i]->w == width() && pool[i]->h == height() && pool[i]->pf.format == target->pf.format) { t = pool[i]; pool.erase(pool.begin() + i); break; }
+        if (pool[i]->w == width() && pool[i]->h == height() && pool[i]->pf.format == f.format) { t = pool[i]; pool.erase(pool.begin() + i); break; }
     if (!t) {
-        D2D1_PIXEL_FORMAT f = { target->pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED };
-        if (f.format == DXGI_FORMAT_B8G8R8X8_UNORM_) f.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
         HRESULT hr = bitmap_create(dev, { width(), height() }, nullptr, 0, f, dpix, dpiy, D2D1_BITMAP_OPTIONS_TARGET, &t);
         if (FAILED(hr)) { if (lo) { lo->in_use = false; lo->Release(); } set_error(hr); return; }
     }
@@ -845,6 +846,7 @@ void RT::unwind_layer(ClipEntry &e, bool composite)
         opacity = false;
     }
     pool.push_back(layer_tex);
+    if (pool.size() > pool_max) { pool.front()->Release(); pool.erase(pool.begin()); }   /* the target's size may never come back */
     if (e.opacity_brush) e.opacity_brush->Release();
     if (e.layer_obj) { e.layer_obj->in_use = false; e.layer_obj->Release(); }
 }
@@ -1895,6 +1897,7 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
         scratch = new ContextObj();
         dev->AddRef();
         rt_setup(scratch->core, factory, dev, RT_CONTEXT, 96, 96);
+        scratch->core.pool_max = 4;   /* its size changes with every tile */
     }
     RT &s = scratch->core;
     s.set_target(t);

@@ -2388,6 +2388,65 @@ static void test_image_brush(void)
     ID3D11Texture2D_Release(tex);
 }
 
+/* every live texture and view holds a reference to the device */
+static ULONG device_refs(void) { ID3D11Device_AddRef(dev); return ID3D11Device_Release(dev); }
+static void test_layer_textures(void)
+{
+    ID3D11Texture2D *tex;
+    ID2D1Bitmap1 *target = NULL, *x8 = NULL;
+    ID2D1DeviceContext *dc = make_dc(&tex, &target);
+    ID2D1RenderTarget *rt = AS_RT(dc);
+    ID2D1SolidColorBrush *green = solid(rt, 0, 1, 0, 1);
+    D2D1_RECT_F eight = { 0, 0, 8, 8 }, all = { 0, 0, 64, 64 };
+    ULONG early = 0, late;
+    HRESULT hr;
+    /* an image brush with another scale each frame, over a list that needs a layer */
+    ID2D1Image *l = list_begin(dc);
+    ID2D1DeviceContext_SetPrimitiveBlend(dc, D2D1_PRIMITIVE_BLEND_COPY);
+    ID2D1RenderTarget_FillRectangle(rt, &eight, (ID2D1Brush *)green);
+    ID2D1DeviceContext_SetPrimitiveBlend(dc, D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+    list_end(dc, l, target);
+    D2D1_IMAGE_BRUSH_PROPERTIES ip = { { 0, 0, 16, 16 }, D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_INTERPOLATION_MODE_LINEAR };
+    ID2D1Brush *b = NULL;
+    ID2D1DeviceContext_CreateImageBrush(dc, l, &ip, NULL, (ID2D1ImageBrush **)&b);
+    for (int i = 0; i < 80; i++) {
+        D2D1_MATRIX_3X2_F m = { 1 + i * 0.25f, 0, 0, 1 + i * 0.25f, 0, 0 };
+        ID2D1Brush_SetTransform(b, &m);
+        hr = fill_brush(dc, b);
+        if (hr != S_OK) { ok(0, "frame %d: %#lx", i, hr); break; }
+        if (i == 19) early = device_refs();
+    }
+    late = device_refs();
+    ok(late <= early, "textures for an animated image brush: %lu device references after 20 frames, %lu after 80", early, late);
+    REL(b);
+    ID2D1Image_Release(l);
+    /* layers on a target without alpha: their textures have alpha, and are used again */
+    D2D1_SIZE_U sz = { 64, 64 };
+    D2D1_BITMAP_PROPERTIES1 bp = { { DXGI_FORMAT_B8G8R8X8_UNORM, D2D1_ALPHA_MODE_IGNORE }, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, NULL };
+    early = device_refs();
+    hr = dc->lpVtbl->CreateBitmap(dc, sz, NULL, 0, &bp, &x8);
+    ok(hr == S_OK && device_refs() > early, "a B8G8R8X8 target: %#lx, %lu device references, %lu before", hr, device_refs(), early);
+    if (x8) {
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)x8);
+        D2D1_LAYER_PARAMETERS lp = { { 0, 0, 64, 64 }, NULL, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 0.5f, NULL, D2D1_LAYER_OPTIONS_NONE };
+        for (int i = 0; i < 6; i++) {
+            ID2D1RenderTarget_BeginDraw(rt);
+            ID2D1RenderTarget_PushLayer(rt, &lp, NULL);
+            ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)green);
+            ID2D1RenderTarget_PopLayer(rt);
+            hr = end(rt);
+            ok(hr == S_OK, "a layer on B8G8R8X8: %#lx", hr);
+            if (i == 0) early = device_refs();
+        }
+        late = device_refs();
+        ok(late == early, "layers on B8G8R8X8: %lu device references after one frame, %lu after six", early, late);
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+        REL(x8);
+    }
+    REL(green); REL(target); REL(dc);
+    ID3D11Texture2D_Release(tex);
+}
+
 /* ---- colour contexts (by vtable slot: GetColorSpace 4, GetProfileSize 5, GetProfile 6) ---- */
 DEFINE_GUID(IID_ColorContext, 0x1c4820bb, 0x5771, 0x4518, 0xa5, 0x81, 0x2f, 0xe4, 0xdd, 0x0e, 0xc6, 0x57);
 #define CC_U32(c, slot) ((UINT32 (WINAPI *)(void *))(*(void ***)(c))[slot])(c)
@@ -2815,6 +2874,7 @@ int main(int argc, char **argv)
             test_command_list();
             test_list_scene();
             test_image_brush();
+            test_layer_textures();
             test_color_context();
             test_versions();
             test_linear_targets();
