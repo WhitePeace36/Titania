@@ -148,12 +148,10 @@ static WINAPI LONG tt_RtlUnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     return fn ? fn(ep) : 0;
 }
 
-static WINAPI LONG tt_RtlUnhandledExceptionFilter2(EXCEPTION_POINTERS *ep, const char *func_name)
+static WINAPI LONG tt_RtlUnhandledExceptionFilter2(EXCEPTION_POINTERS *ep, ULONG flags)
 {
-    if (tt_debug && func_name) {
-        char fbuf[128];
-        safe_copy_cstr(func_name, fbuf, sizeof(fbuf), "(null)");
-        TT_TRACE("RtlUnhandledExceptionFilter2(%p, %s)\n", ep, fbuf);
+    if (tt_debug) {
+        TT_TRACE("RtlUnhandledExceptionFilter2(%p, flags=%#lx)\n", ep, (unsigned long)flags);
     }
     return tt_RtlUnhandledExceptionFilter(ep);
 }
@@ -177,9 +175,10 @@ static_assert(sizeof(RTL_STACK_CONTEXT_ENTRY_) == (TT_64 ? 16 : 8), "RTL_STACK_C
     if (!tt_probe_read_val(&ctx->NumberOfFrames, &max_frames, &pst)) return 0;
     if (max_frames == 0) return 0;
     if (max_frames > 64) max_frames = 64;
-    size_t entries_bytes = 0;
-    if (__builtin_mul_overflow((size_t)max_frames, sizeof(RTL_STACK_CONTEXT_ENTRY_), &entries_bytes)) return 0;
-    if (!tt_probe_write_range(ctx->Entry, entries_bytes, &pst)) return 0;
+    size_t entries_bytes = 0, total_bytes = 0;
+    if (__builtin_mul_overflow((size_t)max_frames, sizeof(RTL_STACK_CONTEXT_ENTRY_), &entries_bytes) ||
+        __builtin_add_overflow(offsetof(RTL_STACK_CONTEXT_, Entry), entries_bytes, &total_bytes)) return 0;
+    if (!tt_probe_write_range(ctx, total_bytes, &pst)) return 0;
 
     void *bt[64] = {};
     USHORT captured = capture_pe_caller_bt(__builtin_frame_address(0), max_frames, bt);
@@ -416,6 +415,7 @@ struct RTL_TRACE_DATABASE_ {
     SIZE_T NoOfTraces;
     RTL_TRACE_HASH_FN HashFunction;
     pthread_mutex_t Lock;
+    pthread_t LockOwner;
     ULONG LockDepth;
     RTL_TRACE_BLOCK_ **Buckets;
 };
@@ -484,6 +484,7 @@ static WINAPI RTL_TRACE_DATABASE_ *tt_RtlTraceDatabaseCreate(ULONG buckets, SIZE
     db->CurrentSize = init_bytes;
     db->NoOfTraces = 0;
     db->HashFunction = hash_fn;
+    db->LockOwner = 0;
     db->LockDepth = 0;
     __atomic_store_n(&db->Magic, kTraceDbMagic, __ATOMIC_RELEASE);
     return db;
@@ -631,6 +632,10 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseEnumerate(RTL_TRACE_DATABASE_ *db, RTL_
 
     RTL_TRACE_BLOCK_ *cur = enumerator->Block;
     if (cur) {
+        if (!tt_probe_read_range(cur, sizeof(*cur), &pst) || cur->Magic != kTraceBlockMagic) {
+            pthread_mutex_unlock(&db->Lock);
+            return FALSE;
+        }
         cur = cur->Next;
         if (!cur) enumerator->Index++;
     }
@@ -652,6 +657,7 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseLock(RTL_TRACE_DATABASE_ *db)
         pthread_mutex_unlock(&db->Lock);
         return FALSE;
     }
+    db->LockOwner = pthread_self();
     db->LockDepth++;
     return TRUE;
 }
@@ -659,9 +665,15 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseLock(RTL_TRACE_DATABASE_ *db)
 static WINAPI BOOLEAN tt_RtlTraceDatabaseUnlock(RTL_TRACE_DATABASE_ *db)
 {
     if (!valid_trace_db(db)) return FALSE;
-    if (db->LockDepth == 0) return FALSE;
+    if (pthread_mutex_trylock(&db->Lock) != 0) return FALSE;
+    if (db->LockDepth == 0 || !pthread_equal(db->LockOwner, pthread_self())) {
+        pthread_mutex_unlock(&db->Lock);
+        return FALSE;
+    }
     db->LockDepth--;
-    pthread_mutex_unlock(&db->Lock);
+    if (db->LockDepth == 0) db->LockOwner = 0;
+    pthread_mutex_unlock(&db->Lock); /* release trylock recursion */
+    pthread_mutex_unlock(&db->Lock); /* release caller's Lock() acquisition */
     return TRUE;
 }
 

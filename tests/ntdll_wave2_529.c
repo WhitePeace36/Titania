@@ -178,7 +178,7 @@ typedef struct {
 typedef struct {
     ULONG NumberOfAllocations;
     ULONG NumberOfFrees;
-    ULONG BytesAllocated;
+    SIZE_T BytesAllocated;
 } RTL_HEAP_TAG_INFO_T;
 
 static int g_fail = 0;
@@ -222,7 +222,7 @@ RESOLVE(NTSTATUS, WINAPI, DbgQueryDebugFilterState, (ULONG, ULONG))
 RESOLVE(NTSTATUS, WINAPI, DbgSetDebugFilterState, (ULONG, ULONG, BOOLEAN))
 RESOLVE(ULONG,    __cdecl, DbgPrintReturnControlC, (const char *, ...))
 RESOLVE(LONG,     WINAPI, RtlUnhandledExceptionFilter, (EXCEPTION_POINTERS *))
-RESOLVE(LONG,     WINAPI, RtlUnhandledExceptionFilter2, (EXCEPTION_POINTERS *, const char *))
+RESOLVE(LONG,     WINAPI, RtlUnhandledExceptionFilter2, (EXCEPTION_POINTERS *, ULONG))
 RESOLVE(ULONG,    WINAPI, RtlCaptureStackContext, (ULONG_PTR *, void *, RTL_STACK_CONTEXT_T *))
 RESOLVE(void,     WINAPI, RtlAssert2, (void *, void *, ULONG, const char *, ULONG))
 RESOLVE(void,     WINAPI, RtlApplicationVerifierStop, (ULONG_PTR, const char *, ULONG_PTR, const char *, ULONG_PTR, const char *, ULONG_PTR, const char *, ULONG_PTR, const char *))
@@ -262,7 +262,7 @@ RESOLVE(void,     WINAPI, RtlpNotOwnerCriticalSection, (void *))
 RESOLVE(NTSTATUS, WINAPI, RtlCancelTimer, (HANDLE, HANDLE))
 RESOLVE(NTSTATUS, WINAPI, RtlSetTimer, (HANDLE, HANDLE *, WAITORTIMERCALLBACK, void *, DWORD, DWORD, ULONG))
 RESOLVE(NTSTATUS, WINAPI, RtlDeleteTimerQueue, (HANDLE))
-RESOLVE(BOOLEAN,  WINAPI, RtlRegisterSecureMemoryCacheCallback, (BOOLEAN (WINAPI *)(void *, SIZE_T)))
+RESOLVE(NTSTATUS, WINAPI, RtlRegisterSecureMemoryCacheCallback, (NTSTATUS (WINAPI *)(void *, SIZE_T)))
 RESOLVE(BOOLEAN,  WINAPI, RtlFlushSecureMemoryCache, (void *, SIZE_T))
 
 /* Existing helpers */
@@ -559,6 +559,10 @@ static void test_group1(void)
     p_LdrDestroyOutOfProcessImage(&oop);
     CHECK(oop.HeadersBuffer.Buffer == NULL, "LdrDestroyOutOfProcessImage zeroed");
     CHECK(p_LdrCreateOutOfProcessImage(0, GetCurrentProcess(), 0, &oop) == STATUS_INVALID_PARAMETER, "CreateOOP 0 handle");
+#ifndef _WIN64
+    CHECK(p_LdrCreateOutOfProcessImage(0, GetCurrentProcess(), 0x100000000ULL | (ULONGLONG)(uintptr_t)pe, &oop) == STATUS_INVALID_PARAMETER,
+          "CreateOOP high32 rejected on i386");
+#endif
 
     /* Alternate resource modules */
     void *alt_base = (void *)0x1;
@@ -658,6 +662,11 @@ static USHORT __attribute__((noinline)) log_backtrace_helper(void)
     return p_RtlLogStackBackTrace();
 }
 
+static DWORD WINAPI non_owner_unlock_worker(void *arg)
+{
+    return p_RtlTraceDatabaseUnlock(arg) ? 1u : 0u;
+}
+
 static void test_group2(void)
 {
     /* Debug filter state */
@@ -682,7 +691,7 @@ static void test_group2(void)
     CONTEXT ctx = {};
     EXCEPTION_POINTERS ep = { &er, &ctx };
     CHECK(p_RtlUnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION, "RtlUEF custom filter");
-    CHECK(p_RtlUnhandledExceptionFilter2(&ep, "test_group2") == EXCEPTION_CONTINUE_EXECUTION, "RtlUEF2 custom filter");
+    CHECK(p_RtlUnhandledExceptionFilter2(&ep, 0) == EXCEPTION_CONTINUE_EXECUTION, "RtlUEF2 custom filter");
     SetUnhandledExceptionFilter(prev);
 
     /* RtlCaptureStackContext */
@@ -750,6 +759,18 @@ static void test_group2(void)
         if (eb == b2) seen_b2++;
     }
     CHECK(seen == 2 && seen_b1 == 1 && seen_b2 == 1, "TraceDB enum seen=%d b1=%d b2=%d", seen, seen_b1, seen_b2);
+    /* Bad enumerator->Block pointer must not crash */
+    RTL_TRACE_ENUMERATE_T bad_en = { db, 0, (RTL_TRACE_BLOCK_T *)0x10 };
+    CHECK(p_RtlTraceDatabaseEnumerate(db, &bad_en, &eb) == FALSE, "TraceDB enum bad Block ptr");
+
+    /* Non-owner thread must NOT unlock or corrupt owner's lock depth */
+    HANDLE uthr = CreateThread(NULL, 0, non_owner_unlock_worker, db, 0, NULL);
+    WaitForSingleObject(uthr, 5000);
+    DWORD ures = 99;
+    GetExitCodeThread(uthr, &ures);
+    CloseHandle(uthr);
+    CHECK(ures == 0, "TraceDB non-owner unlock must return FALSE");
+
     CHECK(p_RtlTraceDatabaseUnlock(db) == TRUE, "TraceDB unlock");
     CHECK(p_RtlTraceDatabaseUnlock(db) == FALSE, "TraceDB extra unlock");
 
@@ -843,18 +864,18 @@ static void WINAPI test_timer_cb(void *ctx, BOOLEAN fired)
 static volatile LONG g_sec_cb1_hits = 0, g_sec_cb2_hits = 0;
 static void *g_sec_last_addr = NULL;
 static SIZE_T g_sec_last_len = 0;
-static BOOLEAN WINAPI sec_mem_cb1(void *addr, SIZE_T len)
+static NTSTATUS WINAPI sec_mem_cb_fail(void *addr, SIZE_T len)
+{
+    (void)addr; (void)len;
+    InterlockedIncrement(&g_sec_cb2_hits);
+    return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED (non-success) */
+}
+static NTSTATUS WINAPI sec_mem_cb_ok(void *addr, SIZE_T len)
 {
     g_sec_last_addr = addr;
     g_sec_last_len = len;
     InterlockedIncrement(&g_sec_cb1_hits);
-    return TRUE;
-}
-static BOOLEAN WINAPI sec_mem_cb2(void *addr, SIZE_T len)
-{
-    (void)addr; (void)len;
-    InterlockedIncrement(&g_sec_cb2_hits);
-    return FALSE;
+    return STATUS_SUCCESS;
 }
 
 static volatile LONG g_not_owner_caught = 0;
@@ -987,11 +1008,19 @@ static void test_group3(void)
     ULONG tag = p_RtlCreateTagHeap(priv, 0, L"W2_", kTagNames);
     USHORT tag_idx = (USHORT)(tag >> 18);
     CHECK(tag != 0 && tag_idx >= 1, "RtlCreateTagHeap tag=0x%lx idx=%u", (unsigned long)tag, tag_idx);
-    RTL_HEAP_TAG_INFO_T ti = {};
+    CHECK(p_RtlCreateTagHeap(priv, 0, NULL, (const WCHAR *)0x10) == 0, "RtlCreateTagHeap bad tag_names ptr");
+    RTL_HEAP_TAG_INFO_T ti;
+    memset(&ti, 0xCC, sizeof(ti));
     WCHAR *tname1 = p_RtlQueryTagHeap(priv, 0, tag_idx, FALSE, &ti);
+    CHECK(ti.NumberOfAllocations == 0 && ti.NumberOfFrees == 0 && ti.BytesAllocated == 0,
+          "RtlQueryTagHeap full SIZE_T BytesAllocated zeroed");
     WCHAR *tname2 = p_RtlQueryTagHeap(priv, 0, (USHORT)(tag_idx + 1), TRUE, &ti);
     CHECK(tname1 && wcscmp(tname1, L"W2_Wave2Alpha") == 0, "RtlQueryTagHeap tag1");
     CHECK(tname2 && wcscmp(tname2, L"W2_Wave2Beta") == 0, "RtlQueryTagHeap tag2");
+    /* Pointer stability across growth of tag table (std::deque) */
+    for (int k = 0; k < 64; k++) p_RtlCreateTagHeap(priv, 0, L"G_", L"Item\0");
+    CHECK(wcscmp(tname1, L"W2_Wave2Alpha") == 0 && wcscmp(tname2, L"W2_Wave2Beta") == 0,
+          "RtlQueryTagHeap pointer stable across growth");
     CHECK(p_RtlQueryTagHeap(priv, 0, 999, FALSE, NULL) == NULL, "RtlQueryTagHeap absent");
 
     HeapFree(priv, 0, blk);
@@ -1031,14 +1060,15 @@ static void test_group3(void)
     CHECK(p_RtlDeleteTimerQueue(tq) == STATUS_SUCCESS, "RtlDeleteTimerQueue");
     CloseHandle(g_timer_ev);
 
-    /* Secure Memory Cache Callbacks */
+    /* Secure Memory Cache Callbacks (NTSTATUS semantics) */
     CHECK(p_RtlFlushSecureMemoryCache((void *)0x1000, 4096) == FALSE, "FlushSecMem before reg");
-    CHECK(p_RtlRegisterSecureMemoryCacheCallback(NULL) == FALSE, "RegSecMem NULL");
-    CHECK(p_RtlRegisterSecureMemoryCacheCallback(sec_mem_cb1) == TRUE, "RegSecMem cb1");
-    CHECK(p_RtlRegisterSecureMemoryCacheCallback(sec_mem_cb2) == TRUE, "RegSecMem cb2");
-    CHECK(p_RtlRegisterSecureMemoryCacheCallback(sec_mem_cb1) == TRUE, "RegSecMem cb1 dup");
-    CHECK(p_RtlFlushSecureMemoryCache((void *)0xABC000, 8192) == TRUE, "FlushSecMem after reg");
-    CHECK(g_sec_cb1_hits == 1 && g_sec_cb2_hits == 1 && g_sec_last_addr == (void *)0xABC000 && g_sec_last_len == 8192,
+    CHECK(p_RtlRegisterSecureMemoryCacheCallback(NULL) == STATUS_INVALID_PARAMETER, "RegSecMem NULL");
+    CHECK(p_RtlRegisterSecureMemoryCacheCallback(sec_mem_cb_fail) == STATUS_SUCCESS, "RegSecMem fail cb");
+    CHECK(p_RtlFlushSecureMemoryCache((void *)0x1000, 4096) == FALSE, "FlushSecMem only failing cb -> FALSE");
+    CHECK(p_RtlRegisterSecureMemoryCacheCallback(sec_mem_cb_ok) == STATUS_SUCCESS, "RegSecMem ok cb");
+    CHECK(p_RtlRegisterSecureMemoryCacheCallback(sec_mem_cb_ok) == STATUS_SUCCESS, "RegSecMem ok cb dup");
+    CHECK(p_RtlFlushSecureMemoryCache((void *)0xABC000, 8192) == TRUE, "FlushSecMem with NT_SUCCESS cb -> TRUE");
+    CHECK(g_sec_cb1_hits == 1 && g_sec_cb2_hits == 2 && g_sec_last_addr == (void *)0xABC000 && g_sec_last_len == 8192,
           "SecMem hits=%ld/%ld addr=%p len=%llu", (long)g_sec_cb1_hits, (long)g_sec_cb2_hits, g_sec_last_addr, (unsigned long long)g_sec_last_len);
 }
 

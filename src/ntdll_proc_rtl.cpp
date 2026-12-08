@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include <algorithm>
+#include <deque>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -302,23 +303,32 @@ static WINAPI NTSTATUS tt_RtlRemoteCall(HANDLE process, HANDLE thread, void *cal
     NTSTATUS st = gctx(thread, &ctx);
     if (!st) {
 #if TT_64
-        uintptr_t sp = (uintptr_t)ctx.Rsp;
+        uintptr_t orig_sp = (uintptr_t)ctx.Rsp;
         uintptr_t orig_rip = (uintptr_t)ctx.Rip;
         size_t total_args = (size_t)arg_count + (pass_context ? 1u : 0u);
         size_t frame_args = total_args > 4 ? total_args : 4;
-        size_t needed = (pass_context ? ((sizeof(CONTEXT) + 15u) & ~(size_t)15u) : 0u) +
-                        (frame_args + 2u) * sizeof(ULONG_PTR);
-        if (sp < needed + 0x100u || !tt_probe_write_range((void *)(sp - needed), needed, &pst)) {
-            st = pst ? pst : ST_ACCESS_VIOLATION;
-        } else {
-            uintptr_t saved_ctx_addr = 0;
-            if (pass_context) {
+        size_t slots_bytes = (frame_args + 1u) * sizeof(ULONG_PTR);
+        uintptr_t sp = orig_sp;
+        uintptr_t saved_ctx_addr = 0;
+        bool sp_ok = true;
+        if (pass_context) {
+            if (sp < sizeof(CONTEXT) + 0x100u) sp_ok = false;
+            else {
                 sp = (sp - sizeof(CONTEXT)) & ~(uintptr_t)15u;
-                memcpy((void *)sp, &ctx, sizeof(CONTEXT));
                 saved_ctx_addr = sp;
             }
-            sp = (sp - (frame_args + 1u) * sizeof(ULONG_PTR)) & ~(uintptr_t)15u;
-            sp -= sizeof(ULONG_PTR); /* return address slot -> 16n+8 alignment on entry */
+        }
+        if (sp_ok) {
+            if (sp < slots_bytes + sizeof(ULONG_PTR) + 0x100u) sp_ok = false;
+            else {
+                sp = (sp - slots_bytes) & ~(uintptr_t)15u;
+                sp -= sizeof(ULONG_PTR); /* return address slot -> 16n+8 alignment on entry */
+            }
+        }
+        if (!sp_ok || sp >= orig_sp || !tt_probe_write_range((void *)sp, orig_sp - sp, &pst)) {
+            st = pst ? pst : ST_ACCESS_VIOLATION;
+        } else {
+            if (pass_context) memcpy((void *)saved_ctx_addr, &ctx, sizeof(CONTEXT));
             ULONG_PTR *slots = (ULONG_PTR *)sp;
             slots[0] = orig_rip;
             ULONG_PTR eff_args[17] = {};
@@ -335,21 +345,28 @@ static WINAPI NTSTATUS tt_RtlRemoteCall(HANDLE process, HANDLE thread, void *cal
             st = sctx(thread, &ctx);
         }
 #else
-        uintptr_t sp = (uintptr_t)ctx.Esp;
+        uintptr_t orig_sp = (uintptr_t)ctx.Esp;
         uintptr_t orig_eip = (uintptr_t)ctx.Eip;
         size_t total_args = (size_t)arg_count + (pass_context ? 1u : 0u);
-        size_t needed = (pass_context ? ((sizeof(CONTEXT) + 15u) & ~(size_t)15u) : 0u) +
-                        (total_args + 2u) * sizeof(DWORD);
-        if (sp < needed + 0x100u || !tt_probe_write_range((void *)(sp - needed), needed, &pst)) {
-            st = pst ? pst : ST_ACCESS_VIOLATION;
-        } else {
-            uintptr_t saved_ctx_addr = 0;
-            if (pass_context) {
+        size_t slots_bytes = (total_args + 1u) * sizeof(DWORD);
+        uintptr_t sp = orig_sp;
+        uintptr_t saved_ctx_addr = 0;
+        bool sp_ok = true;
+        if (pass_context) {
+            if (sp < sizeof(CONTEXT) + 0x100u) sp_ok = false;
+            else {
                 sp = (sp - sizeof(CONTEXT)) & ~(uintptr_t)15u;
-                memcpy((void *)sp, &ctx, sizeof(CONTEXT));
                 saved_ctx_addr = sp;
             }
-            sp -= (total_args + 1u) * sizeof(DWORD);
+        }
+        if (sp_ok) {
+            if (sp < slots_bytes + 0x100u) sp_ok = false;
+            else sp -= slots_bytes;
+        }
+        if (!sp_ok || sp >= orig_sp || !tt_probe_write_range((void *)sp, orig_sp - sp, &pst)) {
+            st = pst ? pst : ST_ACCESS_VIOLATION;
+        } else {
+            if (pass_context) memcpy((void *)saved_ctx_addr, &ctx, sizeof(CONTEXT));
             DWORD *slots = (DWORD *)sp;
             slots[0] = (DWORD)orig_eip;
             size_t pos = 1;
@@ -403,19 +420,20 @@ static_assert(sizeof(RTL_HEAP_USAGE_) == (TT_64 ? 0x80 : 0x40), "RTL_HEAP_USAGE 
 struct RTL_HEAP_TAG_INFO_ {
     ULONG NumberOfAllocations;
     ULONG NumberOfFrees;
-    ULONG BytesAllocated;
+    SIZE_T BytesAllocated;
 };
-static_assert(sizeof(RTL_HEAP_TAG_INFO_) == 12, "RTL_HEAP_TAG_INFO size");
+static_assert(offsetof(RTL_HEAP_TAG_INFO_, BytesAllocated) == 8, "RTL_HEAP_TAG_INFO.BytesAllocated");
+static_assert(sizeof(RTL_HEAP_TAG_INFO_) == (TT_64 ? 16 : 12), "RTL_HEAP_TAG_INFO size");
 
 struct HeapTagRecord {
     WCHAR name[25]; /* Windows MAX_PATH_TAG_NAME = 24 chars + NUL */
     ULONG allocs;
     ULONG frees;
-    ULONG bytes;
+    SIZE_T bytes;
 };
 
 struct HeapTagTable {
-    std::vector<HeapTagRecord> tags; /* 0-indexed => tag_index = idx + 1 */
+    std::deque<HeapTagRecord> tags; /* pointer-stable on push_back; 0-indexed => tag_index = idx + 1 */
 };
 
 pthread_mutex_t g_heap_extra_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -546,7 +564,9 @@ static WINAPI ULONG tt_RtlCreateTagHeap(HANDLE heap, ULONG flags, const WCHAR *t
     std::vector<std::u16string> names;
     if (tag_names) {
         const WCHAR *p = tag_names;
-        if (*p == '!') {
+        uint16_t first = 0;
+        if (!tt_peek_u16(p, &first)) return 0;
+        if (first == '!') {
             /* "!Prefix" resets or sets default prefix; skip '!' */
             size_t len = 0;
             if (!tt_safe_wcsnlen(p + 1, 256, &len)) return 0;
@@ -695,21 +715,21 @@ static WINAPI NTSTATUS tt_RtlCancelTimer(HANDLE queue, HANDLE timer)
 
 namespace {
 
-typedef BOOLEAN (WINAPI *SECURE_MEM_CB)(void *, SIZE_T);
+typedef NTSTATUS (WINAPI *SECURE_MEM_CB)(void *, SIZE_T);
 pthread_mutex_t g_sec_mem_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<SECURE_MEM_CB> g_sec_mem_cbs;
 
 } // namespace
 
-static WINAPI BOOLEAN tt_RtlRegisterSecureMemoryCacheCallback(SECURE_MEM_CB callback)
+static WINAPI NTSTATUS tt_RtlRegisterSecureMemoryCacheCallback(SECURE_MEM_CB callback)
 {
-    if (!callback) return FALSE;
+    if (!callback) return ST_INVALID_PARAMETER;
     tt::ScopedLock l(g_sec_mem_lock);
     for (SECURE_MEM_CB existing : g_sec_mem_cbs) {
-        if (existing == callback) return TRUE;
+        if (existing == callback) return ST_SUCCESS;
     }
     g_sec_mem_cbs.push_back(callback);
-    return TRUE;
+    return ST_SUCCESS;
 }
 
 static WINAPI BOOLEAN tt_RtlFlushSecureMemoryCache(void *addr, SIZE_T len)
@@ -722,12 +742,12 @@ static WINAPI BOOLEAN tt_RtlFlushSecureMemoryCache(void *addr, SIZE_T len)
     if (snap.empty()) return FALSE;
     bool any_flushed = false;
     for (SECURE_MEM_CB cb : snap) {
-        BOOLEAN r = FALSE;
+        NTSTATUS r = ST_UNSUCCESSFUL;
         {
             tt::AppCall app;
             r = cb(addr, len);
         }
-        if (r) any_flushed = true;
+        if (r >= 0) any_flushed = true; /* NT_SUCCESS(r) */
     }
     return any_flushed ? TRUE : FALSE;
 }

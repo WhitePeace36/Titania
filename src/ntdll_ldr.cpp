@@ -595,7 +595,9 @@ bool parse_pe_buffer(const uint8_t *b, size_t len, ParsedPeFile *pe)
     memcpy(&csum, b + opt_off + 64, 4);
     memcpy(&ndirs, b + opt_off + (pe64 ? 108 : 92), 4);
     size_t dd_off = opt_off + (pe64 ? 112 : 96);
+    uint32_t max_opt_dirs = (uint32_t)(((size_t)opt_sz - min_opt) / 8u);
     if (ndirs > 16) ndirs = 16;
+    if (ndirs > max_opt_dirs) ndirs = max_opt_dirs;
     size_t dd_bytes = 0;
     if (__builtin_mul_overflow((size_t)ndirs, (size_t)8, &dd_bytes) || dd_off > len || dd_bytes > len - dd_off)
         ndirs = 0;
@@ -903,15 +905,17 @@ bool resolve_module_image(HMODULE h, const uint8_t **base_out, size_t *size_out)
         const uint8_t *b = (const uint8_t *)((uintptr_t)h & ~(uintptr_t)3u);
         NTSTATUS pst = 0;
         if (!tt_probe_read_range(b, 0x40, &pst) || b[0] != 'M' || b[1] != 'Z') return false;
-        uint32_t e = 0;
-        memcpy(&e, b + 0x3C, 4);
-        if (e > 0x100000u || !tt_probe_read_range(b + e, 24 + 68, &pst)) return false;
-        if (memcmp(b + e, "PE\0\0", 4) != 0) return false;
-        uint32_t soi = 0;
-        memcpy(&soi, b + e + 24 + 56, 4);
-        if (soi < 0x100 || !tt_probe_read_range(b, soi, &pst)) return false;
+        /* Use actual mapped region size (never trust PE header SizeOfImage for datafiles) */
+        struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(p0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(p1) };
+        KeepLastError keep;
+        API(vq, "kernel32", VirtualQuery, SIZE_T (WINAPI *VirtualQuery_t)(const void *, MBI_ *, SIZE_T));
+        MBI_ mbi = {};
+        if (!vq || !vq(b, &mbi, sizeof(mbi)) || mbi.State != 0x1000u /* MEM_COMMIT */ || mbi.RegionSize < 0x40)
+            return false;
+        size_t mapped_sz = (size_t)mbi.RegionSize;
+        if (!tt_probe_read_range(b, mapped_sz, &pst)) return false;
         *base_out = b;
-        *size_out = soi;
+        *size_out = mapped_sz;
         return true;
     }
     size_t sz = 0;
@@ -1191,6 +1195,9 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     if (!tt_probe_write_range(image, sizeof(LDR_OUT_OF_PROCESS_IMAGE_), &pst)) return pst;
     if (flags & ~0x3u) return ST_INVALID_PARAMETER;
     if (!dll_handle) return ST_INVALID_PARAMETER;
+#if !TT_64
+    if ((dll_handle >> 32) != 0) return ST_INVALID_PARAMETER;
+#endif
     NTSTATUS proc_err = ST_SUCCESS;
     if (!is_self_process_handle(process, &proc_err)) return proc_err;
 
@@ -1236,6 +1243,9 @@ static WINAPI NTSTATUS tt_LdrFindCreateProcessManifest(ULONG flags, LDR_OUT_OF_P
     if (!tt_probe_read_range(image, sizeof(*image), &pst)) return pst;
     if (!tt_probe_write_range(out_entry, sizeof(*out_entry), &pst)) return pst;
     if (!image->DllHandle) return ST_INVALID_PARAMETER;
+#if !TT_64
+    if ((image->DllHandle >> 32) != 0) return ST_INVALID_PARAMETER;
+#endif
 
     ULONG_PTR local_path[3] = { 24 /* RT_MANIFEST */, 1 /* CREATEPROCESS_MANIFEST_RESOURCE_ID */, 0 };
     ULONG eff_level = level;
@@ -1271,6 +1281,9 @@ static WINAPI NTSTATUS tt_LdrAccessOutOfProcessResource(ULONG flags, LDR_OUT_OF_
     if (out_addr && !tt_probe_write_range(out_addr, sizeof(uint64_t), &pst)) return pst;
     if (out_size && !tt_probe_write_range(out_size, sizeof(ULONG), &pst)) return pst;
     if (!image->DllHandle) return ST_INVALID_PARAMETER;
+#if !TT_64
+    if ((image->DllHandle >> 32) != 0) return ST_INVALID_PARAMETER;
+#endif
 
     const uint8_t *base = nullptr;
     size_t img_size = 0;
@@ -1357,21 +1370,21 @@ static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lan
             const uint8_t *b = nullptr;
             size_t sz = 0;
             resolve_module_image(alt, &b, &sz);
+            HMODULE duplicate_to_free = nullptr;
             {
                 tt::ScopedLock l(g_alt_res_lock);
                 auto it = g_alt_res_map.find(h);
                 if (it != g_alt_res_map.end()) {
-                    HMODULE existing = it->second.alt_mod;
-                    SIZE_T esz = it->second.size;
-                    free_alt_mod(alt);
-                    *out_base = (void *)existing;
-                    if (out_size) *out_size = esz;
-                    return ST_SUCCESS;
+                    duplicate_to_free = alt;
+                    *out_base = (void *)it->second.alt_mod;
+                    if (out_size) *out_size = it->second.size;
+                } else {
+                    g_alt_res_map[h] = { alt, sz, lang_id, flags };
+                    *out_base = (void *)alt;
+                    if (out_size) *out_size = sz;
                 }
-                g_alt_res_map[h] = { alt, sz, lang_id, flags };
             }
-            *out_base = (void *)alt;
-            if (out_size) *out_size = sz;
+            if (duplicate_to_free) free_alt_mod(duplicate_to_free);
             return ST_SUCCESS;
         }
     }
@@ -1604,8 +1617,15 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         }
     }
 
-    if (redirected.empty()) {
-        /* Probe active SxS activation context DLL redirection section */
+    if (redirected.empty() && query.size() <= 0x7FFFu) {
+        /* Probe active SxS activation context DLL redirection section (matches src/actctx.cpp KEYED_DATA) */
+        struct KEYED_DATA_ASM_META_ {
+            void *lpInformation;
+            void *lpSectionBase;
+            ULONG ulSectionLength;
+            void *lpSectionGlobalDataBase;
+            ULONG ulSectionGlobalDataLength;
+        };
         struct ACTCTX_SECTION_KEYED_DATA_ {
             ULONG cbSize, ulDataFormatVersion;
             void *lpData; ULONG ulLength;
@@ -1613,8 +1633,10 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
             void *lpSectionBase; ULONG ulSectionTotalLength;
             HANDLE hActCtx; ULONG ulAssemblyRosterIndex;
             ULONG ulFlags;
-            struct { HANDLE hActCtx; ULONG ulAssemblyRosterIndex; } AssemblyMetadataInformation;
+            KEYED_DATA_ASM_META_ AssemblyMetadata;
         };
+        static_assert(sizeof(KEYED_DATA_ASM_META_) == (TT_64 ? 40 : 20), "ACTCTX_SECTION_KEYED_DATA_ASSEMBLY_METADATA ABI");
+        static_assert(sizeof(ACTCTX_SECTION_KEYED_DATA_) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
         API(find_sxs, "ntdll", RtlFindActivationContextSectionString,
             NTSTATUS (WINAPI *RtlFindActivationContextSectionString_t)(ULONG, const void *, ULONG, const UNICODE_STRING *, void *));
         if (find_sxs) {
