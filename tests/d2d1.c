@@ -1627,10 +1627,10 @@ static HRESULT WINAPI k_glyphs(struct sink *s, D2D1_POINT_2F o, const DWRITE_GLY
     if (d) { s->chars = d->stringLength; memcpy(s->text, d->string, min(d->stringLength, 7) * 2); }
     return note(s, 'G');
 }
-static HRESULT WINAPI k_line(struct sink *s, D2D1_POINT_2F a, D2D1_POINT_2F b, ID2D1Brush *br, FLOAT w, ID2D1StrokeStyle *st) { ok(a.x == 1 && b.y == 4 && w == 2, "line arguments"); return note(s, 'L'); }
+static HRESULT WINAPI k_line(struct sink *s, D2D1_POINT_2F a, D2D1_POINT_2F b, ID2D1Brush *br, FLOAT w, ID2D1StrokeStyle *st) { if (!s->fail) ok(a.x == 1 && b.y == 4 && w == 2, "line arguments"); return note(s, 'L'); }
 static HRESULT WINAPI k_geom(struct sink *s, ID2D1Geometry *g, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *st) { return note(s, 'g'); }
 static HRESULT WINAPI k_rect(struct sink *s, const D2D1_RECT_F *r, ID2D1Brush *b, FLOAT w, ID2D1StrokeStyle *st) { return note(s, 'r'); }
-static HRESULT WINAPI k_bitmap(struct sink *s, ID2D1Bitmap *b, const D2D1_RECT_F *d, FLOAT o, UINT32 i, const D2D1_RECT_F *src, const FLOAT *p) { ok(!d && src && src->right == 1 && !p && o == 0.25f, "bitmap arguments"); return note(s, 'B'); }
+static HRESULT WINAPI k_bitmap(struct sink *s, ID2D1Bitmap *b, const D2D1_RECT_F *d, FLOAT o, UINT32 i, const D2D1_RECT_F *src, const FLOAT *p) { if (!s->fail) ok(!d && src && src->right == 1 && !p && o == 0.25f, "bitmap arguments"); return note(s, 'B'); }
 static HRESULT WINAPI k_image(struct sink *s, ID2D1Image *i, const D2D1_POINT_2F *o, const D2D1_RECT_F *r, UINT32 in, UINT32 c) { s->image_mode = c; return note(s, 'I'); }
 static HRESULT WINAPI k_meta(struct sink *s, void *m, const D2D1_POINT_2F *o) { return note(s, '?'); }
 static HRESULT WINAPI k_mesh(struct sink *s, void *m, ID2D1Brush *b) { return note(s, '?'); }
@@ -1712,6 +1712,92 @@ static HRESULT draw_image(ID2D1DeviceContext *dc, ID2D1Image *img, const D2D1_PO
     return end(AS_RT(dc));
 }
 
+/* one of every drawing call a list records */
+static void list_scene(ID2D1DeviceContext *dc, ID2D1Bitmap *bmp, IDWriteTextLayout *text)
+{
+    ID2D1RenderTarget *rt = AS_RT(dc);
+    ID2D1SolidColorBrush *red = solid(rt, 1, 0, 0, 1), *blue = solid(rt, 0, 0, 1, 0.5f);
+    ID2D1BitmapBrush *bb = NULL;
+    ID2D1RectangleGeometry *g = NULL;
+    D2D1_RECT_F a = { 2, 2, 20, 20 }, b = { 30, 4, 50, 18.5f }, c = { 24, 24, 40, 40 }, d = { 44, 24, 60, 40 };
+    D2D1_ELLIPSE el = { { 12, 32 }, 8, 6 };
+    D2D1_ROUNDED_RECT rr = { { 4, 42, 24, 60 }, 5, 5 };
+    D2D1_POINT_2F p0 = { 28, 60 }, p1 = { 60, 44 }, at0 = { 2, 2 };
+    ID2D1RenderTarget_FillRectangle(rt, &a, (ID2D1Brush *)red);
+    ID2D1RenderTarget_DrawRectangle(rt, &a, (ID2D1Brush *)blue, 3, NULL);
+    ID2D1RenderTarget_DrawBitmap(rt, bmp, &b, 0.75f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL);
+    ID2D1RenderTarget_FillEllipse(rt, &el, (ID2D1Brush *)blue);
+    ID2D1RenderTarget_DrawEllipse(rt, &el, (ID2D1Brush *)red, 1, NULL);
+    ID2D1RenderTarget_FillRoundedRectangle(rt, &rr, (ID2D1Brush *)red);
+    ID2D1RenderTarget_DrawRoundedRectangle(rt, &rr, (ID2D1Brush *)blue, 2, NULL);
+    ID2D1RenderTarget_DrawLine(rt, p0, p1, (ID2D1Brush *)red, 3, NULL);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_ALIASED);
+    ID2D1RenderTarget_FillOpacityMask(rt, bmp, (ID2D1Brush *)red, D2D1_OPACITY_MASK_CONTENT_GRAPHICS, &c, NULL);
+    ID2D1RenderTarget_SetAntialiasMode(rt, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    RT_BMB(rt, bmp, NULL, NULL, &bb);
+    ID2D1Factory_CreateRectangleGeometry(factory, &d, &g);
+    ID2D1RenderTarget_FillGeometry(rt, (ID2D1Geometry *)g, (ID2D1Brush *)bb, (ID2D1Brush *)blue);
+    D2D1_LAYER_PARAMETERS lp = { { 0, 0, 64, 64 }, (ID2D1Geometry *)g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, identity, 0.5f, NULL, D2D1_LAYER_OPTIONS_NONE };
+    ID2D1RenderTarget_PushLayer(rt, &lp, NULL);
+    ID2D1RenderTarget_DrawLine(rt, p1, at0, (ID2D1Brush *)red, 6, NULL);
+    ID2D1RenderTarget_PopLayer(rt);
+    if (text) ID2D1RenderTarget_DrawTextLayout(rt, at0, text, (ID2D1Brush *)blue, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    ID2D1RectangleGeometry_Release(g);
+    REL(bb); REL(red); REL(blue);
+}
+static void test_list_scene(void)
+{
+    static DWORD direct[64 * 64];
+    ID3D11Texture2D *tex;
+    ID2D1Bitmap1 *target = NULL;
+    ID2D1DeviceContext *dc = make_dc(&tex, &target);
+    ID2D1RenderTarget *rt = AS_RT(dc);
+    DWORD bits[4] = { 0xffff0000, 0x80008000, 0xff0000ff, 0x40404040 };
+    ID2D1Bitmap *bmp = bitmap(rt, 2, 2, bits);
+    IDWriteFactory *dw = NULL;
+    IDWriteTextFormat *fmt = NULL;
+    IDWriteTextLayout *text = NULL;
+    IDWriteFontFace *face = font_face(&dw);
+    if (face && SUCCEEDED(IDWriteFactory_CreateTextFormat(dw, L"Arial", NULL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 24, L"en-us", &fmt))) {
+        IDWriteFactory_CreateTextLayout(dw, L"Hg", 2, fmt, 60, 60, &text);
+        DWRITE_TEXT_RANGE all = { 0, 2 };
+        if (text) IDWriteTextLayout_SetUnderline(text, TRUE, all);
+    }
+    ID2D1RenderTarget_BeginDraw(rt);
+    clear(rt, 1, 0, 0, 0.5f);
+    list_scene(dc, bmp, text);
+    HRESULT hr = end(rt);
+    ok(hr == S_OK, "the scene: %#lx", hr);
+    readback(tex);
+    for (int i = 0; i < 64 * 64; i++) direct[i] = at(i % 64, i / 64);
+    ID2D1Image *l = list_begin(dc);
+    list_scene(dc, bmp, text);
+    list_end(dc, l, target);
+    struct sink sk;
+    if (text) {
+        hr = stream(l, &sk, 4, 'G');
+        ok(hr == E_ABORT && sk.glyphs == 2 && sk.chars == 2 && sk.text[0] == 'H', "text of a layout: %#lx, %u glyphs, %u characters", hr, sk.glyphs, sk.chars);
+    }
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 0.5f);
+    ok(hr == S_OK, "the scene from a list: %#lx", hr);
+    readback(tex);
+    int differ = 0, first = -1;
+    for (int i = 0; i < 64 * 64; i++) {
+        /* the ellipse and the rounded rectangle are geometries in a list: the edge pixels of stroked masks differ from the shader's shapes */
+        int x = i % 64, y = i / 64, tol = x < 26 && y > 24 ? 64 : 1;
+        if (!near_color(at(x, y), direct[i], tol) && !differ++) first = i;
+    }
+    ok(!differ, "%d pixels differ from drawing it directly, first (%d,%d): %08lx, directly %08lx", differ, first % 64, first / 64,
+       (unsigned long)at(first % 64, first / 64), (unsigned long)direct[first < 0 ? 0 : first]);
+    ok(ID2D1Image_Release(l) == 0, "list freed");
+    ok(ID2D1Bitmap_Release(bmp) == 0, "bitmap freed");
+    if (text) IDWriteTextLayout_Release(text);
+    if (fmt) IDWriteTextFormat_Release(fmt);
+    if (face) IDWriteFontFace_Release(face);
+    if (dw) IDWriteFactory_Release(dw);
+    REL(target); REL(dc);
+    ID3D11Texture2D_Release(tex);
+}
 static void test_command_list(void)
 {
     ID3D11Texture2D *tex;
@@ -2727,6 +2813,7 @@ int main(int argc, char **argv)
             test_dxgi_target();
             test_device_context();
             test_command_list();
+            test_list_scene();
             test_image_brush();
             test_color_context();
             test_versions();
