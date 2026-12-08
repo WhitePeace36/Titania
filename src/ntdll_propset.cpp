@@ -1520,5 +1520,6 @@ TT_EXPORTS("ntdll", ntdll_propset,
     TT_X(RtlApplyRXactNoFlush),
     TT_X(RtlInitializeRXact),
     TT_X(RtlStartRXact),
-    TT_X(NtGetPlugPlayEvent),
-    { "ZwGetPlugPlayEvent", (void *)tt_NtGetPlugPlayEvent })
+    /* Legacy pre-Win8 non-syscall PnP export: kept without a Zw* alias (excluded in
+     * ntdll_has_zw_alias) so Zw* exports remain strictly the 474 Win10 22H2 syscalls. */
+    TT_X(NtGetPlugPlayEvent))

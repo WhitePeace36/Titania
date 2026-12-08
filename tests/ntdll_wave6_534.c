@@ -306,8 +306,8 @@ static void test_all_exports_resolve(HMODULE ntdll)
         /* RtlRXact (7) */
         "RtlAbortRXact", "RtlAddActionToRXact", "RtlAddAttributeActionToRXact",
         "RtlApplyRXact", "RtlApplyRXactNoFlush", "RtlInitializeRXact", "RtlStartRXact",
-        /* Legacy PlugPlay (2) */
-        "NtGetPlugPlayEvent", "ZwGetPlugPlayEvent"
+        /* Legacy PlugPlay (1 — non-syscall; no Zw* alias so Zw* stays strictly the 474 Win10 syscalls) */
+        "NtGetPlugPlayEvent"
     };
     size_t n = sizeof(names) / sizeof(names[0]);
     for (size_t i = 0; i < n; i++) {
@@ -985,7 +985,8 @@ static void test_plugplay(HMODULE ntdll)
     typedef NTSTATUS (WINAPI *pnp_t)(ULONG, ULONG, void *, ULONG);
     pnp_t pNt = (pnp_t)GetProcAddress(ntdll, "NtGetPlugPlayEvent");
     pnp_t pZw = (pnp_t)GetProcAddress(ntdll, "ZwGetPlugPlayEvent");
-    CHECK(pNt != NULL && pZw != NULL, "Nt/ZwGetPlugPlayEvent resolved");
+    CHECK(pNt != NULL, "NtGetPlugPlayEvent resolved");
+    CHECK(pZw == NULL, "ZwGetPlugPlayEvent absent (non-syscall Nt* must not pollute Zw* SSN table)");
 
     BYTE buf[0x60];
     CHECK(pNt(1, 0, buf, sizeof(buf)) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent res1!=0");
@@ -995,7 +996,6 @@ static void test_plugplay(HMODULE ntdll)
     CHECK(pNt(0, 0, buf, 0x10) == STATUS_BUFFER_TOO_SMALL, "NtGetPlugPlayEvent small buf");
     CHECK(pNt(0, 0, (void *)(uintptr_t)0x100, sizeof(buf)) == STATUS_ACCESS_VIOLATION, "NtGetPlugPlayEvent bad ptr");
     CHECK(pNt(0, 0, buf, sizeof(buf)) == STATUS_NOT_IMPLEMENTED, "NtGetPlugPlayEvent valid");
-    CHECK(pZw(0, 0, buf, sizeof(buf)) == STATUS_NOT_IMPLEMENTED, "ZwGetPlugPlayEvent valid");
 }
 
 int main(void)

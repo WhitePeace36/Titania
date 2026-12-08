@@ -1282,6 +1282,7 @@ void tt_thread_wake_msg(tt_thread *t)
 
 /* ---- waiting ---- */
 static WINAPI __attribute__((noinline, cold)) void ms_sock_ev_flush(tt_object *o) { tt_sock_ev_flush(o); }
+static WINAPI __attribute__((noinline, cold)) void ms_proc_sync(tt_object *o) { tt_spawn_sync_obj(o); }
 static WINAPI __attribute__((noinline, cold)) bool ms_call_extra(bool (*f)(void)) { return f(); }
 /* Spinning before sleeping. A thread about to sleep in a wait first watches its wait block for
  * a few microseconds: when the object comes within that time (thread ping-pong, job queues, a
@@ -1648,8 +1649,11 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
         for (DWORD i = 1; i < count; i++)
             for (DWORD k = 0; k < i; k++)
                 if (objs[i] == objs[k]) { drop_all(objs, count); tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }
-    for (DWORD i = 0; i < count; i++)
+    for (DWORD i = 0; i < count; i++) {
         if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(objs[i]);
+        if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
+            ms_proc_sync(objs[i]);
+    }
     DWORD err = 0;
     struct timespec ts;
     DWORD r = wait_core(objs, count, all, ms_to_rel(timeout, &ts), alertable, extra, NULL, &err);
@@ -1677,6 +1681,8 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
     if (!wait_access_ok(h)) { oref_drop(o); tt_set_last_error(ERROR_ACCESS_DENIED); return WAIT_FAILED; }
     if (__builtin_expect(!obj_waitable(o), 0)) { oref_drop(o); tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
+    if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
+        ms_proc_sync(o);
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
@@ -1730,6 +1736,8 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
         return (NTSTATUS)wait_core(NULL, 0, false, prel, alertable, NULL, NULL, &err);
     }
     if (__builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
+    if (__builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
+        ms_proc_sync(o);
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
@@ -1785,8 +1793,11 @@ WINAPI TT_NOSP NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all
         for (DWORD i = 1; i < count; i++)
             for (DWORD k = 0; k < i; k++)
                 if (objs[i] == objs[k]) { drop_all(objs, count); return (NTSTATUS)0xC0000030; }   /* STATUS_INVALID_PARAMETER_MIX */
-    for (DWORD i = 0; i < count; i++)
+    for (DWORD i = 0; i < count; i++) {
         if (__builtin_expect(__atomic_load_n(&objs[i]->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(objs[i]);
+        if (__builtin_expect(objs[i]->type == TT_OBJ_PROCESS && !__atomic_load_n(&objs[i]->u.process.exited, __ATOMIC_ACQUIRE), 0))
+            ms_proc_sync(objs[i]);
+    }
     DWORD err = 0;
     DWORD r = wait_core(objs, count, all, prel, alertable, NULL, NULL, &err);
     drop_all(objs, count);
@@ -1875,6 +1886,8 @@ static WINAPI TT_NOSP DWORD tt_SignalObjectAndWait(HANDLE sig, HANDLE w, DWORD m
         oref_drop(o); oref_drop(s); tt_set_last_error(err); return WAIT_FAILED;
     }
     if (o && __builtin_expect(__atomic_load_n(&o->sock_ev_dirty, __ATOMIC_ACQUIRE) != 0, 0)) ms_sock_ev_flush(o);
+    if (o && __builtin_expect(o->type == TT_OBJ_PROCESS && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE), 0))
+        ms_proc_sync(o);
     DWORD err = 0;
     struct timespec ts;
     DWORD r = wait_core(o ? &o : NULL, o ? 1 : 0, false, ms_to_rel(ms, &ts), alertable, NULL, s, &err);

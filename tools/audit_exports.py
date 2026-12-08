@@ -32,7 +32,7 @@ DEFAULT_WINE_DLLS = os.environ.get(
     "WINE_DLLS", os.path.expanduser("~/Projects/titania-deps/wine-upstream/src/dlls")
 )
 CORE_AW_DLLS = ("user32", "kernel32", "advapi32", "gdi32", "shell32")
-NO_ZW_NT_EXPORTS = frozenset(("NtCurrentTeb", "NtGetTickCount"))
+NO_ZW_NT_EXPORTS = frozenset(("NtCurrentTeb", "NtGetTickCount", "NtGetPlugPlayEvent"))
 
 # Fallback builtins handled in builtin_group() outside builtins[]
 EXTRA_BUILTINS = (

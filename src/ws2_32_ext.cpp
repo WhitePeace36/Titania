@@ -601,7 +601,8 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     tt_object *old = ev_bind_set_locked(s, e);
     __atomic_store_n(&s->mask, mask, __ATOMIC_RELAXED); __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
     s->hwnd = nullptr; s->wmsg = 0;   /* cancels WSAAsyncSelect */
-    if (tt_debug > 1) TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
+    if (tt_debug > (s->state == ST_CONNECTING ? 2 : 1))
+        TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
     if (e && (s->recorded & mask)) signal_event(e);
     update_interest(s);

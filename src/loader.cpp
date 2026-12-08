@@ -1406,6 +1406,15 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             if (thunks) memcpy(thunks + ti * LAZY_THUNK, cc_slot, LAZY_THUNK);
             if (disk_sum) pe_sum_at(sum, L.thunk_rva + ti * LAZY_THUNK, cc_slot, LAZY_THUNK);
         };
+#ifdef __x86_64__
+        /* Emit .pdata RUNTIME_FUNCTION entries in strictly ascending RVA order: syscall stubs first
+         * (at LAZY_TEXT_AT, before export thunks), then export thunks (at L.thunk_rva), then raise/nt_body/body. */
+        if (L.stubs) {
+            uint32_t nstubs = tt_syscall_stub_count(stub_set(lname));
+            for (uint32_t sn = 0; sn < nstubs; sn++)
+                pdata_add(L.stubs_rva + 32u * sn, L.stubs_rva + 32u * sn + 32u);
+        }
+#endif
         auto emit_thunk = [&](size_t ti, void *fn, const char *en, WORD relay_ord) -> uint32_t {
             if (sentinel_table) {
 #ifdef __x86_64__
@@ -1582,12 +1591,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             if (dir) memcpy(dir + (L.unwind_rva - at), leaf_unwind, sizeof leaf_unwind);
             if (disk_sum) pe_sum_at(sum, L.unwind_rva, leaf_unwind, sizeof leaf_unwind);
         }
-        /* Remaining .text code regions in strictly ascending RVA order: syscall stubs, raise, nt_body, kernel32 body. */
-        if (L.stubs) {
-            uint32_t nstubs = tt_syscall_stub_count(stub_set(lname));
-            for (uint32_t sn = 0; sn < nstubs; sn++)
-                pdata_add(L.stubs_rva + 32u * sn, L.stubs_rva + 32u * sn + 32u);
-        }
+        /* Remaining .text code regions in strictly ascending RVA order: raise, nt_body, kernel32 body. */
         if (L.raise) pdata_add(L.raise_rva, L.raise_rva + 1u);
         if (L.nt_body) {
             pdata_add(L.nt_body_rva + NT_BODY_UTS_OFF,    L.nt_body_rva + NT_BODY_UTS_OFF + NT_BODY_JMP + 6u);
@@ -1827,15 +1831,16 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
             L.dir = true;
     }
     if (!L.dir) { L.size = 0x1000; return L; }
-    L.thunk_rva = LAZY_TEXT_AT;
-    L.thunk_end = L.thunk_rva + thunk_span;
-    L.size = L.thunk_end;
+    L.size = LAZY_TEXT_AT;
     L.raise = !strcmp(lname, "kernelbase");
     L.nt_body = !strcmp(lname, "ntdll");
 #ifdef __x86_64__
     extern bool tt_syscall_stubs_active(void);
     L.stubs = stub_set(lname) >= 0 && tt_syscall_stubs_active();
     if (L.stubs) {
+        /* Place syscall stubs FIRST in .text (at LAZY_TEXT_AT, before export thunks) so all
+         * Nt* / Zw* syscall stubs 0..NSYS-1 sit contiguously in ascending SSN order ahead of
+         * non-syscall Nt* / Ntdll* exports (RVA-sorted SSN resolver parity). */
         L.stubs_rva = (uint32_t)L.size;
         L.stubs_span = (uint32_t)tt_syscall_stub_span(stub_set(lname));
         L.size += L.stubs_span;
@@ -1843,6 +1848,9 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
 #else
     L.w32_data = !strcmp(lname, "win32u");
 #endif
+    L.thunk_rva = (uint32_t)L.size;
+    L.thunk_end = L.thunk_rva + thunk_span;
+    L.size = L.thunk_end;
     if (L.raise) { L.raise_rva = (uint32_t)L.size; L.size += 0x1000; }
     if (L.nt_body) { L.nt_body_rva = (uint32_t)L.size; L.size += 0x1000; }
 #ifdef __x86_64__
@@ -2063,7 +2071,7 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     };
     /* Windows PE section order: .text (Section[0] at 0x1000, BaseOfCode=0x1000), .rdata, .pdata (x64),
      * .rsrc, .reloc (i386), .data. */
-    uint32_t code_at = L.thunk_rva;
+    uint32_t code_at = LAZY_TEXT_AT;
     uint32_t code_span = L.text_end - code_at;
     add(".text", code_at, code_span, code_span, 0x60000020 /* code, execute, read */, true);
     nt->OptionalHeader.BaseOfCode = code_at; nt->OptionalHeader.SizeOfCode = code_span;
@@ -2699,7 +2707,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     tt_memory_register_flags(m->base, m->size, 0x02 /* PAGE_READONLY */, 0x1000000 /* MEM_IMAGE */, m->base, 4);
     uint32_t disk_sum = 0;
     if (dir) {   /* .text [0x1000, L.text_end) is executable; x86-64 .data [L.data_rva, end) is read/write */
-        tt_memory_register_flags(m->base + L.thunk_rva, L.text_end - L.thunk_rva, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
+        tt_memory_register_flags(m->base + LAZY_TEXT_AT, L.text_end - LAZY_TEXT_AT, 0x20 /* PAGE_EXECUTE_READ */, 0x1000000, m->base, 4);
 #ifdef __x86_64__
         if (L.data_rva) {
             const uint32_t data_span = L.table_rva + L.table_span - L.data_rva;
@@ -2708,8 +2716,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
 #endif
 #ifdef __x86_64__
         if (L.stubs) {
-            /* ntdll's (win32u's) system call stubs after the thunks (syscall.cpp): built now, they are what Nt and Zw
-             * (win32u's Nt names) resolve to */
+            /* ntdll's (win32u's) system call stubs at the start of .text before the thunks (syscall.cpp):
+             * built now, they are what Nt and Zw (win32u's Nt names) resolve to */
             int set = stub_set(lname_noext);
             size_t span = L.stubs_span;
             uint8_t *at = m->base + L.stubs_rva;

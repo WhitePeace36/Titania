@@ -465,3 +465,4 @@ tests/ntdll_wave6_534.c ^ntdll_wave6_534\b
 tests/base_fwd_538.c ^base_fwd_538\b
 src/advapi32_etw_elf_reg.cpp ^(advapi32_etw_elf_537|etw|eventlog|registry|services|export_parity|builtin)\b
 tests/advapi32_etw_elf_537.c ^advapi32_etw_elf_537\b
+tests/game_p0_540.c ^game_p0_540\b

@@ -644,12 +644,19 @@ static void process_finish(tt_object *o, bool from_monitor)
         return;
     }
     if (o->u.process.reaping) {
-        /* monitor_main is currently inside blocking waitid(WEXITED) for this child: never race it
-         * with a WNOHANG waitid that could get ECHILD and publish status=0. */
+        /* Another thread (monitor_main or a synchronous caller) is inside blocking waitid(WEXITED)
+         * for this child: never race it with a WNOHANG waitid that could get ECHILD and publish status=0.
+         * Sleep on reap_seq via futex until reaping completes instead of a short sched_yield spin. */
         if (!from_monitor) {
-            for (int tries = 0; tries < 2000 && !o->u.process.exited && o->u.process.reaping; tries++) {
+            uint64_t deadline = tt_monotonic_100ns() + 50000000ull;   /* 5 s safety cap */
+            while (!o->u.process.exited && o->u.process.reaping) {
+                uint64_t now = tt_monotonic_100ns();
+                if (now >= deadline) break;
+                uint64_t rem_ns = (deadline - now) * 100ull;
+                struct timespec ts = { (time_t)(rem_ns / 1000000000ull), (long)(rem_ns % 1000000000ull) };
+                uint32_t seq = __atomic_load_n(&o->u.process.reap_seq, __ATOMIC_ACQUIRE);
                 tt_obj_unlock(o);
-                sched_yield();
+                syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
                 tt_obj_lock(o);
             }
             tt_obj_unlock(o);
@@ -662,17 +669,22 @@ static void process_finish(tt_object *o, bool from_monitor)
     siginfo_t si = {};
     int wr;
     do { wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED | WNOHANG); } while (wr < 0 && errno == EINTR);
+    bool woke_reap = false;
     if (wr == 0 && si.si_pid == 0) {
-        /* pidfd reported readable before reapable state settled */
-        if (!from_monitor) { tt_obj_unlock(o); return; }
+        /* pidfd is already POLLIN (dying multi-threaded child whose sibling threads are still tearing
+         * down into EXIT_ZOMBIE): block in waitid(WEXITED) for both monitor_main and synchronous
+         * callers so exited=true is guaranteed before returning (Battle.net Mojo IsProcessDead race). */
         o->u.process.reaping = true;
+        woke_reap = true;
         tt_obj_unlock(o);
         do { wr = waitid((idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED); } while (wr < 0 && errno == EINTR);
         tt_obj_lock(o);
         o->u.process.reaping = false;
         if (o->u.process.exited) {
+            __atomic_add_fetch(&o->u.process.reap_seq, 1, __ATOMIC_RELEASE);
             tt_obj_unlock(o);
-            tt_object_release(o);
+            syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+            if (from_monitor) tt_object_release(o);
             return;
         }
     }
@@ -680,10 +692,12 @@ static void process_finish(tt_object *o, bool from_monitor)
     DWORD code = exit_code_of(o, &si, have);
     o->u.process.status = code;
     __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
+    if (woke_reap) __atomic_add_fetch(&o->u.process.reap_seq, 1, __ATOMIC_RELEASE);
     tt_obj_wake_locked(o);
     tt_object *mt = o->u.process.main_thread;   /* its primary thread ended with it */
     o->u.process.main_thread = NULL;
     tt_obj_unlock(o);
+    if (woke_reap) syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
     if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
     jobs_process_exited(o, code);
@@ -1622,9 +1636,18 @@ bool tt_spawn_ended(HANDLE h)
     if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return true;
     return o->u.process.pidfd < 0 || pidfd_readable(o->u.process.pidfd, 0);
 }
+/* Synchronize o->u.process.exited for an already-referenced TT_OBJ_PROCESS when pidfd is readable. */
+void tt_spawn_sync_obj(tt_object *o)
+{
+    if (!o || o->type != TT_OBJ_PROCESS) return;
+    if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return;
+    int pfd = o->u.process.pidfd;
+    if (pfd < 0 || !pidfd_readable(pfd, 0)) return;
+    process_finish(o, false);
+}
 /* Synchronize o->u.process.exited when the kernel has already marked pidfd readable (or, with wait_if_dying,
- * wait briefly up to 50 ms after a dead-broker failure for _exit() to complete), so an immediate
- * WaitForSingleObject(h, 0) deterministically sees WAIT_OBJECT_0 instead of racing monitor_main. */
+ * wait up to 1000 ms after a dead-broker failure for _exit() / SIGKILL teardown to complete), so an
+ * immediate WaitForSingleObject(h, 0) deterministically sees WAIT_OBJECT_0 instead of racing monitor_main. */
 void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return;
@@ -1632,8 +1655,18 @@ void tt_spawn_sync_exited(HANDLE h, bool wait_if_dying)
     if (!o) return;
     if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return;
     int pfd = o->u.process.pidfd;
-    if (pfd < 0) return;
-    if (!pidfd_readable(pfd, wait_if_dying ? 50 : 0)) return;
+    if (pfd < 0) {
+        if (o->u.process.pid == getpid()) return;
+        tt_obj_lock(o.get());
+        if (!o->u.process.exited) {
+            o->u.process.status = exit_code_of(o.get(), nullptr, false);
+            __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
+            tt_obj_wake_locked(o.get());
+        }
+        tt_obj_unlock(o.get());
+        return;
+    }
+    if (!pidfd_readable(pfd, wait_if_dying ? 1000 : 0)) return;
     process_finish(o.get(), false);
 }
 DWORD tt_spawn_pid(HANDLE h)
@@ -1971,6 +2004,7 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
              !tt_process_access_ok(ph, 0x0001 /* PROCESS_TERMINATE */)))
             return J_ACCESS_DENIED;
     }
+    if (ph != (HANDLE)(LONG_PTR)-1) tt_spawn_sync_obj(proc_ref.get());
     tt::ScopedLock l(job_lock);
     if (ph == (HANDLE)(LONG_PTR)-1 || self_process(proc_ref.get())) {
         if (!j->has_self) { j->has_self = true; j->total++; job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); }

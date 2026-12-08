@@ -629,6 +629,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
     if (!is_self) {
         tt::Ref pr = tt::handle(hp, TT_OBJ_PROCESS);
         if (pr) {
+            tt_spawn_sync_obj(pr.get());
             s->proc.ParentProcessId = (DWORD)pr->u.process.ppid;
             if (__atomic_load_n(&pr->u.process.exited, __ATOMIC_ACQUIRE)) s->proc.ExitStatus = pr->u.process.status;
         }
@@ -837,6 +838,7 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 if (flags & PSS_CAPTURE_HANDLE_TYPE_) {
                     switch (o->type) {
                     case TT_OBJ_PROCESS:
+                        tt_spawn_sync_obj(o.get());
                         tt_obj_lock(o.get());
                         e.Flags |= 0x08;
                         e.TypeSpecificInformation.Process.ExitStatus = o->u.process.exited ? o->u.process.status : 259;

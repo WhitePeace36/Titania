@@ -113,6 +113,7 @@ static const char *primary_key_prop(const std::string &cls)
         ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory"))
         return "Name";
     if (ieq(cls, "Win32_NetworkAdapterConfiguration")) return "Index";
+    if (ieq(cls, "Win32_IP4RouteTable")) return "Destination";
     if (ieq(cls, "Win32_Process")) return "Handle";
     if (ieq(cls, "MSSmBios_RawSMBiosTables") || ieq(cls, "WmiMonitorID") ||
         ieq(cls, "WmiMonitorBasicDisplayParams") || ieq(cls, "MSAcpi_ThermalZoneTemperature"))
@@ -138,6 +139,8 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
     if (ieq(cls, "Win32_ComputerSystemProduct"))
         return ieq(name, "IdentifyingNumber") || ieq(name, "Name") || ieq(name, "Version");
     if (ieq(cls, "Win32_NetworkAdapterConfiguration")) return ieq(name, "Index");
+    if (ieq(cls, "Win32_IP4RouteTable"))
+        return ieq(name, "Destination") || ieq(name, "Mask") || ieq(name, "NextHop") || ieq(name, "InterfaceIndex");
     if (ieq(cls, "Win32_Process")) return ieq(name, "Handle");
     if (ieq(cls, "MSSmBios_RawSMBiosTables") || ieq(cls, "WmiMonitorID") ||
         ieq(cls, "WmiMonitorBasicDisplayParams") || ieq(cls, "MSAcpi_ThermalZoneTemperature"))
@@ -602,6 +605,49 @@ static void collect(const std::string &cls, std::vector<object> &out)
             out.push_back(o);
         }
         if (ifas) freeifaddrs(ifas);
+    } else if (ieq(cls, "Win32_IP4RouteTable")) {
+        FILE *f = fopen(tt_fp::host_path("/proc/net/route").c_str(), "r");
+        if (f) {
+            char line[512];
+            if (fgets(line, sizeof line, f)) {
+                while (fgets(line, sizeof line, f)) {
+                    char ifname[64];
+                    unsigned dest = 0, gw = 0, flags = 0, ref = 0, use = 0, metric = 0, mask = 0;
+                    if (sscanf(line, "%63s %x %x %x %u %u %u %x",
+                               ifname, &dest, &gw, &flags, &ref, &use, &metric, &mask) != 8)
+                        continue;
+                    if (!(flags & 1u /* RTF_UP */)) continue;
+                    unsigned ifi = if_nametoindex(ifname);
+                    uint32_t d_be = dest, m_be = mask, g_be = gw;
+                    char dbuf[INET_ADDRSTRLEN] = "0.0.0.0";
+                    char mbuf[INET_ADDRSTRLEN] = "0.0.0.0";
+                    char gbuf[INET_ADDRSTRLEN] = "0.0.0.0";
+                    inet_ntop(AF_INET, &d_be, dbuf, sizeof dbuf);
+                    inet_ntop(AF_INET, &m_be, mbuf, sizeof mbuf);
+                    inet_ntop(AF_INET, &g_be, gbuf, sizeof gbuf);
+                    object o;
+                    o.cls = "Win32_IP4RouteTable";
+                    add_s(o, "Destination", dbuf);
+                    add_s(o, "Mask", mbuf);
+                    add_s(o, "NextHop", gbuf);
+                    add_i(o, "InterfaceIndex", (long long)ifi, CIM_SINT32);
+                    add_i(o, "Metric1", (long long)metric, CIM_SINT32);
+                    add_i(o, "Metric2", -1, CIM_SINT32);
+                    add_i(o, "Metric3", -1, CIM_SINT32);
+                    add_i(o, "Metric4", -1, CIM_SINT32);
+                    add_i(o, "Metric5", -1, CIM_SINT32);
+                    add_i(o, "Type", gw ? 4 : 3, CIM_UINT32);
+                    add_i(o, "Protocol", 3, CIM_UINT32);
+                    add_i(o, "Age", 0, CIM_SINT32);
+                    add_s(o, "Name", dbuf);
+                    add_s(o, "Caption", dbuf);
+                    add_s(o, "Description", dbuf);
+                    add_s(o, "Status", "OK");
+                    out.push_back(std::move(o));
+                }
+            }
+            fclose(f);
+        }
     } else if (ieq(cls, "Win32_VideoController")) {
         for (int i = 0; i < 8; i++) {
             char p[128]; snprintf(p, sizeof p, "/sys/class/drm/card%d/device/vendor", i);
@@ -947,7 +993,17 @@ struct expr {
     bool is_str = false;
     std::unique_ptr<expr> lhs, rhs;
 };
-struct query { std::string cls; std::vector<std::string> props; std::unique_ptr<expr> where; bool ok = false; };
+struct query {
+    std::string cls;
+    std::vector<std::string> props;
+    std::unique_ptr<expr> where;
+    bool is_assoc = false;
+    std::string assoc_class;
+    std::string result_class;
+    std::string role;
+    std::string result_role;
+    bool ok = false;
+};
 }
 static void add_where_eq(std::unique_ptr<expr> &w, const std::string &prop, const std::string &val, bool is_str)
 {
@@ -957,6 +1013,96 @@ static void add_where_eq(std::unique_ptr<expr> &w, const std::string &prop, cons
     auto a = std::make_unique<expr>();
     a->kind = expr::E_AND; a->lhs = std::move(w); a->rhs = std::move(c);
     w = std::move(a);
+}
+static bool parse_assoc_object_path(const std::string &raw, std::string &cls_out, std::unique_ptr<expr> &where_out)
+{
+    size_t a = 0, b = raw.size();
+    while (a < b && isspace((unsigned char)raw[a])) a++;
+    while (b > a && isspace((unsigned char)raw[b - 1])) b--;
+    std::string p = raw.substr(a, b - a);
+    if (p.empty()) return false;
+    /* Strip optional \\server\ns: or ns: prefix before class name */
+    size_t scan = 0;
+    if (p.size() >= 2 && ((p[0] == '\\' && p[1] == '\\') || (p[0] == '/' && p[1] == '/'))) {
+        size_t s = p.find_first_of("\\/", 2);
+        if (s == std::string::npos) return false;
+        scan = s + 1;
+    }
+    size_t colon = std::string::npos;
+    for (size_t k = scan; k < p.size(); k++) {
+        char c = p[k];
+        if (c == ':') { colon = k; break; }
+        if (c == '.' || c == '=' || c == '"' || c == '\'') break;
+    }
+    if (colon != std::string::npos) p = p.substr(colon + 1);
+    else if (scan > 0) return false;
+    if (p.empty()) return false;
+
+    size_t sep = p.find_first_of(".=");
+    cls_out = p.substr(0, sep);
+    while (!cls_out.empty() && isspace((unsigned char)cls_out.back())) cls_out.pop_back();
+    if (cls_out.empty()) return false;
+    if (sep == std::string::npos) return true;
+
+    auto read_val = [](const std::string &s, size_t &vp, bool allow_comma, std::string &out, bool &is_str) -> bool {
+        while (vp < s.size() && isspace((unsigned char)s[vp])) vp++;
+        if (vp >= s.size()) return false;
+        out.clear();
+        if (s[vp] == '\'' || s[vp] == '"') {
+            char qc = s[vp++];
+            is_str = true;
+            while (vp < s.size() && s[vp] != qc) {
+                if (s[vp] == '\\' && vp + 1 < s.size()) vp++;
+                out += s[vp++];
+            }
+            if (vp >= s.size() || s[vp] != qc) return false;
+            vp++;
+        } else {
+            is_str = false;
+            size_t start = vp;
+            while (vp < s.size() && (!allow_comma || s[vp] != ',') && !isspace((unsigned char)s[vp])) vp++;
+            if (vp == start) return false;
+            out = s.substr(start, vp - start);
+        }
+        while (vp < s.size() && isspace((unsigned char)s[vp])) vp++;
+        return true;
+    };
+
+    if (p[sep] == '=') {
+        size_t vp = sep + 1;
+        std::string val;
+        bool is_str = false;
+        if (!read_val(p, vp, false, val, is_str) || vp != p.size()) return false;
+        const char *kp = primary_key_prop(cls_out);
+        if (!kp) return false;
+        add_where_eq(where_out, kp, val, is_str);
+        return true;
+    }
+
+    std::string rest = p.substr(sep + 1);
+    if (rest.empty()) return false;
+    size_t pos = 0;
+    while (pos < rest.size()) {
+        while (pos < rest.size() && isspace((unsigned char)rest[pos])) pos++;
+        size_t eq = rest.find('=', pos);
+        if (eq == std::string::npos) return false;
+        std::string k = rest.substr(pos, eq - pos);
+        while (!k.empty() && isspace((unsigned char)k.back())) k.pop_back();
+        if (k.empty()) return false;
+        size_t vp = eq + 1;
+        std::string val;
+        bool is_str = false;
+        if (!read_val(rest, vp, true, val, is_str)) return false;
+        add_where_eq(where_out, k, val, is_str);
+        if (vp < rest.size()) {
+            if (rest[vp] != ',') return false;
+            vp++;
+            while (vp < rest.size() && isspace((unsigned char)rest[vp])) vp++;
+            if (vp >= rest.size()) return false;
+        }
+        pos = vp;
+    }
+    return true;
 }
 static query parse_wql(const std::string &q)
 {
@@ -982,7 +1128,83 @@ static query parse_wql(const std::string &q)
         i += strlen(kw);
         return true;
     };
-    if (!ieq(word(), "SELECT")) return r;
+    std::string first = word();
+    if (ieq(first, "ASSOCIATORS")) {
+        if (!ieq(word(), "OF")) return r;
+        ws();
+        if (i >= q.size() || q[i] != '{') return r;
+        i++;
+        size_t path_start = i;
+        char in_quote = 0;
+        bool found_close = false;
+        while (i < q.size()) {
+            char ch = q[i];
+            if (in_quote) {
+                if (ch == '\\' && i + 1 < q.size()) { i += 2; continue; }
+                if (ch == in_quote) in_quote = 0;
+                i++;
+            } else {
+                if (ch == '\'' || ch == '"') { in_quote = ch; i++; }
+                else if (ch == '}') { found_close = true; break; }
+                else i++;
+            }
+        }
+        if (!found_close) return r;
+        std::string obj_path = q.substr(path_start, i - path_start);
+        i++;   /* consume '}' */
+        if (!parse_assoc_object_path(obj_path, r.cls, r.where)) return r;
+        ws();
+        if (i < q.size() && q[i] != ';') {
+            if (!take_kw("WHERE")) return r;
+            bool got_clause = false;
+            for (;;) {
+                ws();
+                if (i >= q.size() || q[i] == ';') break;
+                std::string kw = word();
+                if (kw.empty()) return r;
+                if (ieq(kw, "ClassDefsOnly") || ieq(kw, "SchemaOnly")) {
+                    got_clause = true;
+                    continue;
+                }
+                if (!ieq(kw, "AssocClass") && !ieq(kw, "ResultClass") &&
+                    !ieq(kw, "Role") && !ieq(kw, "ResultRole") &&
+                    !ieq(kw, "RequiredQualifier") && !ieq(kw, "RequiredAssocQualifier"))
+                    return r;
+                ws();
+                if (i >= q.size() || q[i] != '=') return r;
+                i++;
+                ws();
+                std::string val;
+                if (i < q.size() && (q[i] == '\'' || q[i] == '"')) {
+                    char qc = q[i++];
+                    bool closed = false;
+                    while (i < q.size()) {
+                        char ch = q[i++];
+                        if (ch == '\\' && i < q.size()) val += q[i++];
+                        else if (ch == qc) { closed = true; break; }
+                        else val += ch;
+                    }
+                    if (!closed) return r;
+                } else {
+                    val = word();
+                    if (val.empty()) return r;
+                }
+                if (ieq(kw, "AssocClass")) r.assoc_class = std::move(val);
+                else if (ieq(kw, "ResultClass")) r.result_class = std::move(val);
+                else if (ieq(kw, "Role")) r.role = std::move(val);
+                else if (ieq(kw, "ResultRole")) r.result_role = std::move(val);
+                got_clause = true;
+            }
+            if (!got_clause) return r;
+        }
+        ws();
+        if (i < q.size() && q[i] == ';') { i++; ws(); }
+        if (i < q.size()) return r;
+        r.is_assoc = true;
+        r.ok = true;
+        return r;
+    }
+    if (!ieq(first, "SELECT")) return r;
     for (;;) {
         std::string w = word();
         if (w.empty()) return r;
@@ -2591,8 +2813,116 @@ class Services final : public tt::Com<Services, IWbemServices> {
     pthread_mutex_t async_lock_;
     std::vector<async_op *> active_ops_;
 
+    HRESULT run_assoc(const query &q, std::vector<object> &out)
+    {
+        if (!cimv2_) return WBEM_E_INVALID_CLASS;
+        std::vector<object> src_all;
+        collect(q.cls, src_all);
+        if (src_all.size() == 1 && src_all[0].cls.empty()) {
+            TT_TRACE("wmi: unknown class %s\n", q.cls.c_str());
+            return WBEM_E_INVALID_CLASS;
+        }
+        std::vector<object> matched;
+        for (auto &o : src_all) {
+            o.ns = ns_;
+            if (matches(o, q.where)) matched.push_back(std::move(o));
+        }
+        if (matched.empty()) return S_OK;
+
+        auto want = [&](const char *ac, const char *rc) -> bool {
+            return (q.assoc_class.empty() || ieq(q.assoc_class, ac)) &&
+                   (q.result_class.empty() || ieq(q.result_class, rc));
+        };
+        auto emit = [&](object &&o) {
+            o.ns = ns_;
+            std::string rp = make_relpath(o);
+            if (!rp.empty()) {
+                for (const auto &e : out) if (ieq(make_relpath(e), rp)) return;
+            }
+            out.push_back(std::move(o));
+        };
+
+        if (ieq(q.cls, "Win32_LogicalDisk")) {
+            if (want("Win32_LogicalDiskToPartition", "Win32_DiskPartition")) {
+                std::vector<object> parts;
+                collect("Win32_DiskPartition", parts);
+                bool found = false;
+                for (auto &p : parts) {
+                    const prop *di = find_prop(p, "DiskIndex"), *pi = find_prop(p, "Index");
+                    if (di && pi && di->n == 0 && pi->n == 0) { emit(std::move(p)); found = true; break; }
+                }
+                if (!found && !parts.empty()) emit(std::move(parts[0]));
+            }
+        } else if (ieq(q.cls, "Win32_DiskPartition")) {
+            if (want("Win32_DiskDriveToDiskPartition", "Win32_DiskDrive")) {
+                std::vector<object> drives;
+                collect("Win32_DiskDrive", drives);
+                for (const auto &m : matched) {
+                    const prop *di = find_prop(m, "DiskIndex");
+                    if (!di) continue;
+                    for (const auto &d : drives) {
+                        const prop *idx = find_prop(d, "Index");
+                        if (idx && idx->n == di->n) { object copy = d; emit(std::move(copy)); }
+                    }
+                }
+            }
+            if (want("Win32_LogicalDiskToPartition", "Win32_LogicalDisk")) {
+                bool need_c = false;
+                for (const auto &m : matched) {
+                    const prop *di = find_prop(m, "DiskIndex"), *pi = find_prop(m, "Index");
+                    if (di && pi && di->n == 0 && pi->n == 0) { need_c = true; break; }
+                }
+                if (need_c) {
+                    std::vector<object> lds;
+                    collect("Win32_LogicalDisk", lds);
+                    for (auto &ld : lds) emit(std::move(ld));
+                }
+            }
+        } else if (ieq(q.cls, "Win32_DiskDrive")) {
+            if (want("Win32_DiskDriveToDiskPartition", "Win32_DiskPartition")) {
+                std::vector<object> parts;
+                collect("Win32_DiskPartition", parts);
+                for (const auto &m : matched) {
+                    const prop *idx = find_prop(m, "Index");
+                    if (!idx) continue;
+                    for (const auto &p : parts) {
+                        const prop *di = find_prop(p, "DiskIndex");
+                        if (di && di->n == idx->n) { object copy = p; emit(std::move(copy)); }
+                    }
+                }
+            }
+        } else if (ieq(q.cls, "Win32_NetworkAdapter")) {
+            if (want("Win32_NetworkAdapterSetting", "Win32_NetworkAdapterConfiguration")) {
+                std::vector<object> cfgs;
+                collect("Win32_NetworkAdapterConfiguration", cfgs);
+                for (const auto &m : matched) {
+                    const prop *idx = find_prop(m, "Index");
+                    if (!idx) continue;
+                    for (const auto &c : cfgs) {
+                        const prop *ci = find_prop(c, "Index");
+                        if (ci && ci->n == idx->n) { object copy = c; emit(std::move(copy)); }
+                    }
+                }
+            }
+        } else if (ieq(q.cls, "Win32_NetworkAdapterConfiguration")) {
+            if (want("Win32_NetworkAdapterSetting", "Win32_NetworkAdapter")) {
+                std::vector<object> nics;
+                collect("Win32_NetworkAdapter", nics);
+                for (const auto &m : matched) {
+                    const prop *idx = find_prop(m, "Index");
+                    if (!idx) continue;
+                    for (const auto &n : nics) {
+                        const prop *ni = find_prop(n, "Index");
+                        if (ni && ni->n == idx->n) { object copy = n; emit(std::move(copy)); }
+                    }
+                }
+            }
+        }
+        return S_OK;
+    }
     HRESULT run_objects(const query &q, std::vector<object> &out)
     {
+        if (q.is_assoc) return run_assoc(q, out);
         std::vector<object> all;
         if (cimv2_) {
             collect(q.cls, all);

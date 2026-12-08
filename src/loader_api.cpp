@@ -501,6 +501,8 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
         h = NULL;
     }
     pthread_mutex_unlock(&tt_loader_lock);
+    if (!(flags & 4) && __builtin_expect(tt_trace_syscalls || (!h && tt_debug >= 2), 0))
+        trace_gmh(wide ? "GetModuleHandleExW" : "GetModuleHandleExA", u8, h, caller);
     free(u8);
     if (!h) {
         if ((flags & 4) && tt_debug) tt_trace_builtin_probe(wide ? "GetModuleHandleExW" : "GetModuleHandleExA", name, caller);

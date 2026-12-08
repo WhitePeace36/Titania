@@ -1868,6 +1868,7 @@ run "base_fwd_538 (kernelbase cross-DLL forwards + kernelbase_only hygiene, sech
 run "advapi32_etw_elf_537 (Wave ADV-2: 82 advapi32 exports — OperationStart/End, RegDeleteKeyTransactedA, ETW scenarios, PerfReg, WMI trace cursors/multi, Elf* EventLog, NpGetUserName, BaseReg/RemoteReg, SCM group/idle)" "ADVAPI32_ETW_ELF_537 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania advapi32_etw_elf_537.exe
 run "ntdll_wave7_539 (ntdll Wave 7: 45 syscalls - registry admin, boot/UEFI/driver entries, power/MUI/licensing/PnP/VDM - + LdrAlternateResourcesEnabled)" "NTDLL_WAVE7_539 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave7_539.exe
 run "ntdll_wave7_539 with TITANIA_UAC=1 (Wave 7 privilege gates of an unelevated caller: SeBackup/SeRestore/SeSystemEnvironment not held)" "NTDLL_WAVE7_539 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_UAC=1 ../titania ntdll_wave7_539.exe
+run "game_p0_540 (ntdll stub-first .text layout & NtReleaseSemaphore parity, Battle.net Mojo process-exit race, WMI IP4RouteTable & ASSOCIATORS OF, ProcessConsoleHostProcess & RtlAreLongPathsEnabled)" "GAME_P0_540 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania game_p0_540.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

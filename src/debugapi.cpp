@@ -1028,6 +1028,7 @@ DWORD query_dead_exit_code(tt_object *o)
     if (!o) return 0;
     DWORD code = 0x103;
     for (int i = 0; i < 200; i++) {
+        tt_spawn_sync_obj(o);
         tt_obj_lock(o);
         bool exited = o->u.process.exited;
         if (exited) code = o->u.process.status;
@@ -1035,9 +1036,13 @@ DWORD query_dead_exit_code(tt_object *o)
         if (exited) break;
         if (o->u.process.pidfd < 0) break;
         pollfd p = { o->u.process.pidfd, POLLIN, 0 };
-        if (poll(&p, 1, 10) > 0) break;
+        if (poll(&p, 1, 10) > 0) {
+            tt_spawn_sync_obj(o);
+            break;
+        }
     }
     for (int i = 0; i < 50 && code == 0x103; i++) {
+        tt_spawn_sync_obj(o);
         tt_obj_lock(o);
         if (o->u.process.exited) code = o->u.process.status;
         tt_obj_unlock(o);

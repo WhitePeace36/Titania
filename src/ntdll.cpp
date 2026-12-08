@@ -1718,7 +1718,9 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
-    if (len && !tt_probe_write_aligned(buf, len, (cls == 30 && len == sizeof(HANDLE)) ? 4u : 1u, &pst)) return (NTSTATUS_)pst;
+    size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
+                     : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
+    if (len && !tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
@@ -1899,6 +1901,12 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *s = (WCHAR *)(b + sizeof(UNICODE_STRING));
         memcpy(s, p.c_str(), (p.size() + 1) * 2);
         u->Length = (USHORT)(p.size() * 2); u->MaximumLength = (USHORT)(p.size() * 2 + 2); u->Buffer = s;
+        return ST_SUCCESS;
+    }
+    case 49: {   /* ProcessConsoleHostProcess: ULONG_PTR console host PID/flags (0 when no conhost) */
+        if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
+        ULONG_PTR host = 0;
+        memcpy(b, &host, sizeof host);
         return ST_SUCCESS;
     }
     case 52: {   /* ProcessMitigationPolicy: PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}; the caller names the policy */
@@ -5373,9 +5381,14 @@ static WINAPI HANDLE tt_CsrGetProcessId(void)
 {
     return (HANDLE)(ULONG_PTR)400u;
 }
+/* RtlAreLongPathsEnabled (Win10 1607+): Titania supports long paths transparently. */
+static WINAPI BOOLEAN tt_RtlAreLongPathsEnabled(void)
+{
+    return TRUE;
+}
 
 TT_EXPORTS("ntdll", ntdll_nt,
-    TT_X(CsrGetProcessId),
+    TT_X(CsrGetProcessId), TT_X(RtlAreLongPathsEnabled),
     TT_X(RtlWow64GetProcessMachines), TT_X(NtRaiseHardError), { "ZwRaiseHardError", (void *)tt_NtRaiseHardError },
     TT_X(RtlIsProcessorFeaturePresent), TT_X(RtlGetThreadErrorMode), TT_X(RtlSetThreadErrorMode),
     TT_X(RtlCreateQueryDebugBuffer), TT_X(RtlDestroyQueryDebugBuffer),
