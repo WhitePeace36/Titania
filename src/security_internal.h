@@ -15,6 +15,8 @@ struct ACL_ { BYTE AclRevision, Sbz1; WORD AclSize, AceCount, Sbz2; };
 struct LUID_ { DWORD lo; LONG hi; };
 typedef LONG NTSTATUS_S;
 struct GENERIC_MAPPING_ { DWORD GenericRead, GenericWrite, GenericExecute, GenericAll; };
+struct OBJECT_TYPE_LIST_ { WORD Level, Sbz; GUID *ObjectType; };
+static_assert(sizeof(OBJECT_TYPE_LIST_) == (TT_64 ? 16 : 8), "OBJECT_TYPE_LIST ABI size");
 #ifndef ERROR_NO_TOKEN
 #define ERROR_NO_TOKEN 1008
 #endif
@@ -280,4 +282,15 @@ constexpr int LSA_KIND_SECRET         = 0x4C534153; /* 'LSAS' */
 LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out = nullptr);
 HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *) = nullptr);
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out);
+/* Wave 3 security syscall helpers (defined in security_access.cpp / security.cpp). */
+NTSTATUS_S token_err_to_nt_ext(HANDLE h, DWORD err);
+NTSTATUS_S nt_access_check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
+                                       const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,
+                                       void *privs, ULONG *privlen, DWORD *granted_list, NTSTATUS_S *status_list);
+NTSTATUS_S nt_create_token_impl(HANDLE *out, DWORD access, const void *oa, int token_type,
+                                const LUID_ *auth_id, const int64_t *expire, const void *user,
+                                const void *groups, const void *privs, const void *owner,
+                                const void *primary_group, const void *default_dacl, const void *source);
+NTSTATUS_S nt_filter_token_impl(HANDLE existing, ULONG flags, const void *sids_disable,
+                                const void *privs_delete, const void *sids_restrict, HANDLE *out);
 }

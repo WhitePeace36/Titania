@@ -350,6 +350,16 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
                 *want = (opts & 2) ? granted : tt_wcp_rights(access);
                 return true;
             }
+            if (o->u.custom.kind == 0x57464143 /* WF_OBJ_KIND */) {
+                extern DWORD tt_wf_rights(DWORD access); /* ntdll_workerfactory.cpp */
+                *want = (opts & 2) ? granted : tt_wf_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x4D505254 /* PART_OBJ_KIND */) {
+                extern DWORD tt_part_rights(DWORD access); /* ntdll_vm.cpp */
+                *want = (opts & 2) ? granted : tt_part_rights(access);
+                return true;
+            }
             /* other custom kinds (SCM, etc.): do not apply keyed-event mapping */
             if (opts & 2) *want = granted;
         }

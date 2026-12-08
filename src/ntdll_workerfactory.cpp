@@ -1,0 +1,484 @@
+/*
+ * Windows 10 WorkerFactory kernel object & syscalls (ntdll.dll):
+ *   NtCreateWorkerFactory, NtQueryInformationWorkerFactory, NtSetInformationWorkerFactory,
+ *   NtReleaseWorkerFactoryWorker, NtShutdownWorkerFactory, NtWaitForWorkViaWorkerFactory,
+ *   NtWorkerFactoryWorkerReady (and Zw* pairs).
+ *
+ * Backed by a real TT_OBJ_CUSTOM ('WFAC') object holding an object reference to its
+ * TT_OBJ_IOCP completion port, tracking start routine/parameter, stack sizes, timeouts,
+ * min/max/pending/waiting/total worker counts, pause/shutdown state, and access rights.
+ */
+#include "titania.h"
+#include "nt_due.h"
+#include <pthread.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+
+extern LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable);
+
+namespace {
+
+constexpr int WF_OBJ_KIND = 0x57464143; /* 'WFAC' */
+
+constexpr NTSTATUS ST_OK                   = 0;
+constexpr NTSTATUS ST_TIMEOUT              = (NTSTATUS)0x00000102;
+constexpr NTSTATUS ST_INVALID_INFO_CLASS   = (NTSTATUS)0xC0000003;
+constexpr NTSTATUS ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004;
+constexpr NTSTATUS ST_ACCESS_VIOLATION     = (NTSTATUS)0xC0000005;
+constexpr NTSTATUS ST_INVALID_HANDLE       = (NTSTATUS)0xC0000008;
+constexpr NTSTATUS ST_INVALID_PARAMETER    = (NTSTATUS)0xC000000D;
+constexpr NTSTATUS ST_NO_MEMORY            = (NTSTATUS)0xC0000017;
+constexpr NTSTATUS ST_ACCESS_DENIED        = (NTSTATUS)0xC0000022;
+constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024;
+
+/* WorkerFactory specific access rights */
+constexpr DWORD WF_RELEASE_WORKER    = 0x0001u;
+constexpr DWORD WF_WAIT              = 0x0002u;
+constexpr DWORD WF_SET_INFORMATION   = 0x0004u;
+constexpr DWORD WF_QUERY_INFORMATION = 0x0008u;
+constexpr DWORD WF_READY_WORKER      = 0x0010u;
+constexpr DWORD WF_SHUTDOWN          = 0x0020u;
+constexpr DWORD WF_ALL_ACCESS        = 0x000F003Fu;
+
+constexpr DWORD STANDARD_RIGHTS_READ_    = 0x00020000u;
+constexpr DWORD STANDARD_RIGHTS_WRITE_   = 0x00020000u;
+constexpr DWORD STANDARD_RIGHTS_EXECUTE_ = 0x00020000u;
+
+DWORD map_wf_access(DWORD access)
+{
+    DWORD r = access & 0x01FFFFFFu;
+    if (access & 0x10000000u /* GENERIC_ALL */)     r |= WF_ALL_ACCESS;
+    if (access & 0x80000000u /* GENERIC_READ */)    r |= STANDARD_RIGHTS_READ_ | WF_QUERY_INFORMATION;
+    if (access & 0x40000000u /* GENERIC_WRITE */)   r |= STANDARD_RIGHTS_WRITE_ | WF_RELEASE_WORKER | WF_WAIT |
+                                                         WF_SET_INFORMATION | WF_READY_WORKER | WF_SHUTDOWN;
+    if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= STANDARD_RIGHTS_EXECUTE_;
+    if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= WF_ALL_ACCESS;
+    return r ? r : 0x80000000u; /* tracked zero-rights handle */
+}
+
+bool is_pseudo_handle(HANDLE h)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
+}
+
+struct WF_IOSB_ {
+    union { NTSTATUS Status; void *Pointer; };
+    ULONG_PTR Information;
+};
+struct WF_FIOCI_ {
+    ULONG_PTR KeyContext;
+    ULONG_PTR ApcContext;
+    WF_IOSB_ IoStatusBlock;
+};
+static_assert(sizeof(WF_FIOCI_) == (TT_64 ? 32 : 16), "FILE_IO_COMPLETION_INFORMATION ABI size");
+
+struct WF_DEFERRED_WORK_ {
+    void *AlpcSendMessagePort;
+    void *AlpcSendMessage;
+    ULONG AlpcSendMessageFlags;
+    ULONG Flags;
+};
+static_assert(sizeof(WF_DEFERRED_WORK_) == (TT_64 ? 24 : 16), "WORKER_FACTORY_DEFERRED_WORK ABI size");
+
+struct WORKER_FACTORY_BASIC_INFORMATION_ {
+    alignas(8) int64_t Timeout;
+    alignas(8) int64_t RetryTimeout;
+    alignas(8) int64_t IdleTimeout;
+    BOOLEAN Paused;
+    BOOLEAN TimerSet;
+    BOOLEAN QueuedToExWorker;
+    BOOLEAN MayCreate;
+    BOOLEAN CreateInProgress;
+    BOOLEAN InsertedIntoQueue;
+    BOOLEAN Shutdown;
+    ULONG BindingCount;
+    ULONG ThreadMinimum;
+    ULONG ThreadMaximum;
+    ULONG PendingWorkerCount;
+    ULONG WaitingWorkerCount;
+    ULONG TotalWorkerCount;
+    ULONG ReleaseCount;
+    alignas(8) int64_t InfiniteWaitGoal;
+    void *StartRoutine;
+    void *StartParameter;
+    HANDLE ProcessId;
+    SIZE_T StackReserve;
+    SIZE_T StackCommit;
+    NTSTATUS LastThreadCreationStatus;
+};
+static_assert(sizeof(WORKER_FACTORY_BASIC_INFORMATION_) == (TT_64 ? 120 : 96), "WORKER_FACTORY_BASIC_INFORMATION ABI size");
+static_assert(offsetof(WORKER_FACTORY_BASIC_INFORMATION_, Paused) == 24, "WFBI::Paused offset");
+static_assert(offsetof(WORKER_FACTORY_BASIC_INFORMATION_, BindingCount) == 32, "WFBI::BindingCount offset");
+static_assert(offsetof(WORKER_FACTORY_BASIC_INFORMATION_, InfiniteWaitGoal) == 64, "WFBI::InfiniteWaitGoal offset");
+static_assert(offsetof(WORKER_FACTORY_BASIC_INFORMATION_, StartRoutine) == 72, "WFBI::StartRoutine offset");
+
+struct worker_factory_obj {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    tt_object *iocp = nullptr;
+    DWORD process_id = 0;
+    void *start_routine = nullptr;
+    void *start_parameter = nullptr;
+    SIZE_T stack_reserve = 0;
+    SIZE_T stack_commit = 0;
+    int64_t timeout = 0;
+    int64_t retry_timeout = 0;
+    int64_t idle_timeout = 0;
+    bool has_timeout = false;
+    ULONG binding_count = 0;
+    ULONG thread_min = 0;
+    ULONG thread_max = 0;
+    ULONG thread_soft_max = 0;
+    ULONG pending_workers = 0;
+    ULONG waiting_workers = 0;
+    ULONG total_workers = 0;
+    ULONG release_count = 0;
+    int64_t infinite_wait_goal = 0;
+    ULONG flags = 0;
+    ULONG callback_type = 0;
+    LONG thread_base_priority = 0;
+    NTSTATUS last_thread_creation_status = 0;
+    bool paused = false;
+    bool shutdown = false;
+
+    ~worker_factory_obj()
+    {
+        if (iocp) tt_object_release(iocp);
+        pthread_mutex_destroy(&lock);
+    }
+};
+
+void wf_destroy(void *p)
+{
+    delete (worker_factory_obj *)p;
+}
+
+NTSTATUS wf_ref(HANDLE h, DWORD want_right, tt::Ref &out_ref, worker_factory_obj **wf_out)
+{
+    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != WF_OBJ_KIND || !r->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    DWORD acc = tt_handle_access(h);
+    if (acc && want_right && !(acc & want_right)) return ST_ACCESS_DENIED;
+    *wf_out = (worker_factory_obj *)r->u.custom.data;
+    out_ref = std::move(r);
+    return ST_OK;
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desired_access, const void *oa,
+                                                HANDLE iocp_handle, HANDLE process_handle, void *start_routine,
+                                                void *start_parameter, ULONG max_thread_count,
+                                                SIZE_T stack_reserve, SIZE_T stack_commit)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
+    tt_oa oa_copy;
+    if (oa) {
+        if (!tt_probe_oa(oa, oa_copy, &pst)) return pst;
+        if (oa_copy.Length != sizeof(tt_oa_raw)) return ST_INVALID_PARAMETER;
+    }
+
+    /* Validate CompletionPortHandle (must be TT_OBJ_IOCP with IO_COMPLETION_MODIFY_STATE). */
+    if (is_pseudo_handle(iocp_handle)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref iocp_ref = tt::handle(iocp_handle, 0);
+    if (!iocp_ref) return ST_INVALID_HANDLE;
+    if (iocp_ref->type != TT_OBJ_IOCP) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD iocp_acc = tt_handle_access(iocp_handle);
+    if (iocp_acc && !(iocp_acc & 0x2u /* IO_COMPLETION_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+
+    /* Validate WorkerProcessHandle (-1 or TT_OBJ_PROCESS with PROCESS_CREATE_THREAD). */
+    DWORD target_pid = (DWORD)getpid();
+    if (process_handle != (HANDLE)(LONG_PTR)-1) {
+        if (is_pseudo_handle(process_handle)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref proc_ref = tt::handle(process_handle, 0);
+        if (!proc_ref) return ST_INVALID_HANDLE;
+        if (proc_ref->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+        if (!tt_process_access_ok(process_handle, 0x0002u /* PROCESS_CREATE_THREAD */))
+            return ST_ACCESS_DENIED;
+        if (proc_ref->u.process.pid) target_pid = (DWORD)proc_ref->u.process.pid;
+    }
+
+    worker_factory_obj *wf = new worker_factory_obj();
+    wf->iocp = iocp_ref.release();
+    wf->process_id = target_pid;
+    wf->start_routine = start_routine;
+    wf->start_parameter = start_parameter;
+    wf->thread_max = max_thread_count;
+    wf->stack_reserve = stack_reserve;
+    wf->stack_commit = stack_commit;
+
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) {
+        delete wf;
+        return ST_NO_MEMORY;
+    }
+    o->u.custom.kind = WF_OBJ_KIND;
+    o->u.custom.data = wf;
+    o->u.custom.destroy = wf_destroy;
+
+    HANDLE h = tt_handle_alloc_access(o, map_wf_access(desired_access));
+    if (!h) {
+        tt_object_release(o);
+        return ST_NO_MEMORY;
+    }
+    if (oa && (oa_copy.Attributes & 0x2u /* OBJ_INHERIT */))
+        tt_handle_set_flags(h, 1, 1);
+    memcpy(out_handle, &h, sizeof h);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtQueryInformationWorkerFactory(HANDLE h, ULONG info_class, void *buf,
+                                                          ULONG len, ULONG *ret_len)
+{
+    NTSTATUS pst = 0;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof(ULONG), &pst)) return pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+
+    tt::Ref ref;
+    worker_factory_obj *wf = nullptr;
+    if (NTSTATUS err = wf_ref(h, WF_QUERY_INFORMATION, ref, &wf)) return err;
+
+    ULONG need = 0;
+    switch (info_class) {
+    case 0: /* WorkerFactoryTimeout */
+    case 1: /* WorkerFactoryRetryTimeout */
+    case 2: /* WorkerFactoryIdleTimeout */
+        need = sizeof(int64_t);
+        break;
+    case 3: /* WorkerFactoryBindingCount */
+    case 4: /* WorkerFactoryThreadMinimum */
+    case 5: /* WorkerFactoryThreadMaximum */
+    case 6: /* WorkerFactoryPaused */
+    case 11: /* WorkerFactoryThreadBasePriority */
+    case 13: /* WorkerFactoryFlags */
+    case 14: /* WorkerFactoryThreadSoftMaximum */
+        need = sizeof(ULONG);
+        break;
+    case 7: /* WorkerFactoryBasicInformation */
+        need = sizeof(WORKER_FACTORY_BASIC_INFORMATION_);
+        break;
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
+
+    if (ret_len) memcpy(ret_len, &need, sizeof need);
+    if (info_class == 6 && len == 1) {
+        /* Windows accepts either BOOLEAN (1) or ULONG (4) for WorkerFactoryPaused */
+        tt::ScopedLock lk(wf->lock);
+        BOOLEAN v = wf->paused ? TRUE : FALSE;
+        memcpy(buf, &v, 1);
+        if (ret_len) { ULONG one = 1; memcpy(ret_len, &one, sizeof one); }
+        return ST_OK;
+    }
+    if (len != need) return ST_INFO_LENGTH_MISMATCH;
+
+    tt::ScopedLock lk(wf->lock);
+    switch (info_class) {
+    case 0: memcpy(buf, &wf->timeout, sizeof wf->timeout); break;
+    case 1: memcpy(buf, &wf->retry_timeout, sizeof wf->retry_timeout); break;
+    case 2: memcpy(buf, &wf->idle_timeout, sizeof wf->idle_timeout); break;
+    case 3: memcpy(buf, &wf->binding_count, sizeof wf->binding_count); break;
+    case 4: memcpy(buf, &wf->thread_min, sizeof wf->thread_min); break;
+    case 5: memcpy(buf, &wf->thread_max, sizeof wf->thread_max); break;
+    case 6: { ULONG v = wf->paused ? 1u : 0u; memcpy(buf, &v, sizeof v); break; }
+    case 7: {
+        WORKER_FACTORY_BASIC_INFORMATION_ bi = {};
+        bi.Timeout = wf->timeout;
+        bi.RetryTimeout = wf->retry_timeout;
+        bi.IdleTimeout = wf->idle_timeout;
+        bi.Paused = wf->paused ? TRUE : FALSE;
+        bi.MayCreate = (!wf->paused && !wf->shutdown) ? TRUE : FALSE;
+        bi.Shutdown = wf->shutdown ? TRUE : FALSE;
+        bi.BindingCount = wf->binding_count;
+        bi.ThreadMinimum = wf->thread_min;
+        bi.ThreadMaximum = wf->thread_max;
+        bi.PendingWorkerCount = wf->pending_workers;
+        bi.WaitingWorkerCount = wf->waiting_workers;
+        bi.TotalWorkerCount = wf->total_workers;
+        bi.ReleaseCount = wf->release_count;
+        bi.InfiniteWaitGoal = wf->infinite_wait_goal;
+        bi.StartRoutine = wf->start_routine;
+        bi.StartParameter = wf->start_parameter;
+        bi.ProcessId = (HANDLE)(uintptr_t)wf->process_id;
+        bi.StackReserve = wf->stack_reserve;
+        bi.StackCommit = wf->stack_commit;
+        bi.LastThreadCreationStatus = wf->last_thread_creation_status;
+        memcpy(buf, &bi, sizeof bi);
+        break;
+    }
+    case 11: memcpy(buf, &wf->thread_base_priority, sizeof wf->thread_base_priority); break;
+    case 13: memcpy(buf, &wf->flags, sizeof wf->flags); break;
+    case 14: memcpy(buf, &wf->thread_soft_max, sizeof wf->thread_soft_max); break;
+    }
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtSetInformationWorkerFactory(HANDLE h, ULONG info_class, const void *buf, ULONG len)
+{
+    NTSTATUS pst = 0;
+    if (len && !tt_probe_read_range(buf, len, &pst)) return pst;
+
+    tt::Ref ref;
+    worker_factory_obj *wf = nullptr;
+    if (NTSTATUS err = wf_ref(h, WF_SET_INFORMATION, ref, &wf)) return err;
+
+    switch (info_class) {
+    case 0: /* WorkerFactoryTimeout */
+    case 1: /* WorkerFactoryRetryTimeout */
+    case 2: /* WorkerFactoryIdleTimeout */ {
+        if (len != sizeof(int64_t)) return ST_INFO_LENGTH_MISMATCH;
+        int64_t v = 0;
+        memcpy(&v, buf, sizeof v);
+        tt::ScopedLock lk(wf->lock);
+        if (info_class == 0) { wf->timeout = v; wf->has_timeout = true; }
+        else if (info_class == 1) wf->retry_timeout = v;
+        else wf->idle_timeout = v;
+        return ST_OK;
+    }
+    case 3: /* WorkerFactoryBindingCount */
+    case 4: /* WorkerFactoryThreadMinimum */
+    case 5: /* WorkerFactoryThreadMaximum */
+    case 8: /* WorkerFactoryAdjustThreadGoal */
+    case 9: /* WorkerFactoryCallbackType */
+    case 11: /* WorkerFactoryThreadBasePriority (recorded only; never alters Linux scheduling) */
+    case 12: /* WorkerFactoryTimeoutWaiters */
+    case 13: /* WorkerFactoryFlags */
+    case 14: /* WorkerFactoryThreadSoftMaximum */ {
+        if (len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG v = 0;
+        memcpy(&v, buf, sizeof v);
+        tt::ScopedLock lk(wf->lock);
+        if (info_class == 3) wf->binding_count = v;
+        else if (info_class == 4) wf->thread_min = v;
+        else if (info_class == 5) wf->thread_max = v;
+        else if (info_class == 8) wf->infinite_wait_goal = (int64_t)(int32_t)v;
+        else if (info_class == 9) wf->callback_type = v;
+        else if (info_class == 11) wf->thread_base_priority = (LONG)v;
+        else if (info_class == 13) wf->flags = v;
+        else if (info_class == 14) wf->thread_soft_max = v;
+        return ST_OK;
+    }
+    case 6: /* WorkerFactoryPaused */ {
+        if (len != 1 && len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG v = 0;
+        if (len == 1) { uint8_t b = 0; memcpy(&b, buf, 1); v = b; }
+        else memcpy(&v, buf, sizeof v);
+        tt::ScopedLock lk(wf->lock);
+        wf->paused = (v != 0);
+        return ST_OK;
+    }
+    case 10: /* WorkerFactoryStackInformation */ {
+        if (len != 2 * sizeof(SIZE_T)) return ST_INFO_LENGTH_MISMATCH;
+        SIZE_T s[2] = {};
+        memcpy(s, buf, sizeof s);
+        tt::ScopedLock lk(wf->lock);
+        wf->stack_reserve = s[0];
+        wf->stack_commit = s[1];
+        return ST_OK;
+    }
+    case 15: /* WorkerFactoryThreadCpuSets */
+        if (len % sizeof(ULONG) != 0) return ST_INFO_LENGTH_MISMATCH;
+        return ST_OK;
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
+}
+
+static WINAPI NTSTATUS tt_NtReleaseWorkerFactoryWorker(HANDLE h)
+{
+    tt::Ref ref;
+    worker_factory_obj *wf = nullptr;
+    if (NTSTATUS err = wf_ref(h, WF_RELEASE_WORKER, ref, &wf)) return err;
+    tt::ScopedLock lk(wf->lock);
+    if (!wf->shutdown) wf->release_count++;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtWorkerFactoryWorkerReady(HANDLE h)
+{
+    tt::Ref ref;
+    worker_factory_obj *wf = nullptr;
+    if (NTSTATUS err = wf_ref(h, WF_READY_WORKER, ref, &wf)) return err;
+    tt::ScopedLock lk(wf->lock);
+    if (wf->pending_workers > 0) wf->pending_workers--;
+    wf->total_workers++;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtShutdownWorkerFactory(HANDLE h, LONG *pending_worker_count)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(pending_worker_count, sizeof(LONG), &pst)) return pst;
+    tt::Ref ref;
+    worker_factory_obj *wf = nullptr;
+    if (NTSTATUS err = wf_ref(h, WF_SHUTDOWN, ref, &wf)) return err;
+    LONG cur_pending = 0;
+    {
+        tt::ScopedLock lk(wf->lock);
+        wf->shutdown = true;
+        cur_pending = (LONG)wf->pending_workers;
+    }
+    memcpy(pending_worker_count, &cur_pending, sizeof cur_pending);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtWaitForWorkViaWorkerFactory(HANDLE h, void *mini_packets, ULONG count,
+                                                        ULONG *packets_returned, void *deferred_work)
+{
+    if (!count) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    size_t buf_bytes = 0;
+    if (!mini_packets || !tt::checked_mul((size_t)count, sizeof(WF_FIOCI_), &buf_bytes))
+        return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(mini_packets, buf_bytes, &pst)) return pst;
+    if (!tt_probe_write_range(packets_returned, sizeof(ULONG), &pst)) return pst;
+    if (deferred_work && !tt_probe_read_range(deferred_work, sizeof(WF_DEFERRED_WORK_), &pst))
+        return pst;
+
+    tt::Ref ref;
+    worker_factory_obj *wf = nullptr;
+    if (NTSTATUS err = wf_ref(h, WF_WAIT, ref, &wf)) return err;
+
+    DWORD wait_ms = INFINITE;
+    {
+        tt::ScopedLock lk(wf->lock);
+        if (wf->shutdown) {
+            ULONG z = 0;
+            memcpy(packets_returned, &z, sizeof z);
+            return ST_TIMEOUT;
+        }
+        if (wf->has_timeout)
+            wait_ms = tt_nt_timeout_val_ms(wf->timeout);
+        wf->waiting_workers++;
+    }
+
+    size_t got = 0;
+    LONG st = tt_iocp_dequeue_fioci(wf->iocp, mini_packets, count, &got, wait_ms, false);
+
+    {
+        tt::ScopedLock lk(wf->lock);
+        if (wf->waiting_workers > 0) wf->waiting_workers--;
+    }
+
+    ULONG ret_n = (ULONG)got;
+    memcpy(packets_returned, &ret_n, sizeof ret_n);
+    return (NTSTATUS)st;
+}
+
+#define WF_NTZW(n) TT_X(Nt##n), { "Zw" #n, (void *)tt_Nt##n }
+
+DWORD tt_wf_rights(DWORD access) { return map_wf_access(access); }
+
+TT_EXPORTS("ntdll", ntdll_workerfactory,
+    WF_NTZW(CreateWorkerFactory),
+    WF_NTZW(QueryInformationWorkerFactory),
+    WF_NTZW(ReleaseWorkerFactoryWorker),
+    WF_NTZW(SetInformationWorkerFactory),
+    WF_NTZW(ShutdownWorkerFactory),
+    WF_NTZW(WaitForWorkViaWorkerFactory),
+    WF_NTZW(WorkerFactoryWorkerReady))

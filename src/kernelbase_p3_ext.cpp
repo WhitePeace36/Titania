@@ -43,6 +43,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+
+extern NTSTATUS tt_nt_awe_allocate(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array);
+extern NTSTATUS tt_nt_awe_free(HANDLE process, ULONG_PTR *num_pages, const ULONG_PTR *pfn_array);
+extern NTSTATUS tt_nt_awe_map(void *addr, ULONG_PTR num_pages, const ULONG_PTR *pfn_array);
 #include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
@@ -156,74 +160,31 @@ static bool check_process_handle(HANDLE h, DWORD want_access, bool require_curre
 }
 
 /* ============================================================================
- * 1. AWE Physical Pages (memfd-backed real physical page pool, C1 hardened)
+ * 1. AWE Physical Pages (delegates to unified memfd-backed pool in ntdll_vm.cpp)
  * ============================================================================ */
 
-static pthread_mutex_t g_awe_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_awe_fd = -1;
-static uint64_t g_awe_capacity_pages = 0;
-static std::vector<uint64_t> g_awe_free_slots;
-static std::unordered_map<ULONG_PTR, uint64_t> g_awe_pfn_to_slot;
-static std::unordered_map<uintptr_t, ULONG_PTR> g_awe_va_to_pfn;
-static ULONG_PTR g_awe_next_pfn = 0x1000;
-
-static bool awe_ensure_fd_locked(uint64_t need_slots)
+static DWORD awe_nt_to_win32(NTSTATUS st)
 {
-    if (g_awe_fd < 0) {
-        g_awe_fd = (int)syscall(SYS_memfd_create, "titania_awe", 1u /* MFD_CLOEXEC */);
-        if (g_awe_fd < 0) return false;
+    switch ((DWORD)st) {
+    case 0xC0000005u: /* STATUS_ACCESS_VIOLATION */
+    case 0x80000001u: /* STATUS_GUARD_PAGE_VIOLATION */ return ERROR_NOACCESS;
+    case 0xC0000008u: /* STATUS_INVALID_HANDLE */
+    case 0xC0000024u: /* STATUS_OBJECT_TYPE_MISMATCH */ return ERROR_INVALID_HANDLE;
+    case 0xC0000022u: /* STATUS_ACCESS_DENIED */ return ERROR_ACCESS_DENIED;
+    case 0xC0000017u: /* STATUS_NO_MEMORY */ return ERROR_NOT_ENOUGH_MEMORY;
+    case 0xC00000BBu: /* STATUS_NOT_SUPPORTED */ return ERROR_NOT_SUPPORTED;
+    case 0xC0000141u: /* STATUS_INVALID_ADDRESS */ return ERROR_INVALID_ADDRESS;
+    default: return ERROR_INVALID_PARAMETER;
     }
-    if (need_slots > g_awe_capacity_pages) {
-        uint64_t new_cap = std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64);
-        if (new_cap > (uint64_t)(256 * 1024)) return false;
-        if (ftruncate(g_awe_fd, (off_t)(new_cap * 4096ull)) != 0) return false;
-        for (uint64_t s = g_awe_capacity_pages; s < new_cap; s++)
-            g_awe_free_slots.push_back(s);
-        g_awe_capacity_pages = new_cap;
-    }
-    return true;
 }
 
 static WINAPI BOOL tt_AllocateUserPhysicalPages(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array)
 {
-    DWORD perr = 0;
-    if (!check_process_handle(process, 0x0008u /* PROCESS_VM_OPERATION */, true, &perr)) {
-        tt_set_last_error(perr);
+    NTSTATUS st = tt_nt_awe_allocate(process, num_pages, pfn_array);
+    if (st != 0) {
+        tt_set_last_error(awe_nt_to_win32(st));
         return FALSE;
     }
-    if (!num_pages || !probe_write(num_pages, sizeof(*num_pages))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-    ULONG_PTR want = *num_pages;
-    if (want == 0) return TRUE;
-    if (want > (ULONG_PTR)(64 * 1024) || want > (ULONG_PTR)(SIZE_MAX / sizeof(ULONG_PTR))) {
-        *num_pages = 0;
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    if (!pfn_array || !probe_write(pfn_array, (size_t)want * sizeof(ULONG_PTR))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-
-    tt::ScopedLock lk(g_awe_lock);
-    uint64_t need = g_awe_pfn_to_slot.size() + (uint64_t)want;
-    if (!awe_ensure_fd_locked(need)) {
-        *num_pages = 0;
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    ULONG_PTR allocated = 0;
-    for (ULONG_PTR i = 0; i < want && !g_awe_free_slots.empty(); i++) {
-        uint64_t slot = g_awe_free_slots.back();
-        g_awe_free_slots.pop_back();
-        ULONG_PTR pfn = g_awe_next_pfn++;
-        while (pfn == 0 || g_awe_pfn_to_slot.count(pfn)) pfn = g_awe_next_pfn++;
-        g_awe_pfn_to_slot[pfn] = slot;
-        pfn_array[allocated++] = pfn;
-    }
-    *num_pages = allocated;
     return TRUE;
 }
 
@@ -238,160 +199,21 @@ static WINAPI BOOL tt_AllocateUserPhysicalPagesNuma(HANDLE process, ULONG_PTR *n
 
 static WINAPI BOOL tt_FreeUserPhysicalPages(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array)
 {
-    DWORD perr = 0;
-    if (!check_process_handle(process, 0x0008u /* PROCESS_VM_OPERATION */, true, &perr)) {
-        tt_set_last_error(perr);
+    NTSTATUS st = tt_nt_awe_free(process, num_pages, pfn_array);
+    if (st != 0) {
+        tt_set_last_error(awe_nt_to_win32(st));
         return FALSE;
     }
-    if (!num_pages || !probe_write(num_pages, sizeof(*num_pages))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-    ULONG_PTR count = *num_pages;
-    if (count == 0) return TRUE;
-    if (count > (ULONG_PTR)(SIZE_MAX / sizeof(ULONG_PTR)) || !pfn_array ||
-        !probe_read(pfn_array, (size_t)count * sizeof(ULONG_PTR))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-
-    tt::ScopedLock lk(g_awe_lock);
-    /* Validate all PFNs first and reject duplicates. */
-    std::unordered_set<ULONG_PTR> seen;
-    seen.reserve((size_t)count);
-    for (ULONG_PTR i = 0; i < count; i++) {
-        if (!g_awe_pfn_to_slot.count(pfn_array[i]) || !seen.insert(pfn_array[i]).second) {
-            *num_pages = 0;
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-    }
-
-    /* Unmap any active VA pages still referencing the PFNs being freed (C1 stale alias fix). */
-    for (auto vit = g_awe_va_to_pfn.begin(); vit != g_awe_va_to_pfn.end(); ) {
-        if (seen.count(vit->second)) {
-            uintptr_t va = vit->first;
-            if (tt_vm_awe_validate_range((void *)va, 4096u)) {
-                (void)mmap((void *)va, 4096u, PROT_NONE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-            }
-            vit = g_awe_va_to_pfn.erase(vit);
-        } else {
-            ++vit;
-        }
-    }
-
-    ULONG_PTR freed = 0;
-    static const uint8_t zeros[4096] = {};
-    for (ULONG_PTR i = 0; i < count; i++) {
-        auto it = g_awe_pfn_to_slot.find(pfn_array[i]);
-        if (it == g_awe_pfn_to_slot.end()) continue;
-        uint64_t slot = it->second;
-        g_awe_pfn_to_slot.erase(it);
-        if (g_awe_fd >= 0) {
-            size_t zoff = 0;
-            while (zoff < sizeof(zeros)) {
-                ssize_t w = pwrite(g_awe_fd, zeros + zoff, sizeof(zeros) - zoff, (off_t)(slot * 4096ull + zoff));
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) break;
-                zoff += (size_t)w;
-            }
-        }
-        g_awe_free_slots.push_back(slot);
-        freed++;
-    }
-    *num_pages = freed;
     return TRUE;
 }
 
 static WINAPI BOOL tt_MapUserPhysicalPages(void *addr, ULONG_PTR num_pages, ULONG_PTR *pfn_array)
 {
-    if (!addr || ((uintptr_t)addr & 0xFFFu) != 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    NTSTATUS st = tt_nt_awe_map(addr, num_pages, pfn_array);
+    if (st != 0) {
+        tt_set_last_error(awe_nt_to_win32(st));
         return FALSE;
     }
-    if (num_pages == 0) return TRUE;
-    if (num_pages > (ULONG_PTR)(SIZE_MAX / 4096u) || num_pages > (ULONG_PTR)(SIZE_MAX / sizeof(ULONG_PTR))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    size_t total_bytes = (size_t)num_pages * 4096u;
-    if ((uintptr_t)addr + total_bytes < (uintptr_t)addr) {
-        tt_set_last_error(ERROR_INVALID_ADDRESS);
-        return FALSE;
-    }
-    if (pfn_array && !probe_read(pfn_array, (size_t)num_pages * sizeof(ULONG_PTR))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-
-    /* Hold g_awe_lock (ordering: g_awe_lock -> mem_lock inside tt_vm_awe_validate_range). */
-    tt::ScopedLock lk(g_awe_lock);
-    if (!tt_vm_awe_validate_range(addr, total_bytes)) {
-        tt_set_last_error(ERROR_INVALID_ADDRESS);
-        return FALSE;
-    }
-
-    uint8_t *base = (uint8_t *)addr;
-    if (!pfn_array) {
-        void *r = mmap(base, total_bytes, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-        if (r == MAP_FAILED) {
-            tt_set_last_error(ERROR_INVALID_ADDRESS);
-            return FALSE;
-        }
-        for (ULONG_PTR i = 0; i < num_pages; i++)
-            g_awe_va_to_pfn.erase((uintptr_t)(base + i * 4096u));
-        return TRUE;
-    }
-
-    if (g_awe_fd < 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    /* Validate all PFNs and reject duplicates within pfn_array (Windows forbids duplicate PFNs in one call). */
-    std::vector<uint64_t> slots;
-    slots.reserve((size_t)num_pages);
-    std::unordered_set<ULONG_PTR> dup_check;
-    dup_check.reserve((size_t)num_pages);
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
-        auto it = g_awe_pfn_to_slot.find(pfn_array[i]);
-        if (it == g_awe_pfn_to_slot.end() || !dup_check.insert(pfn_array[i]).second) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
-        }
-        slots.push_back(it->second);
-    }
-
-    /* Save previous mappings for rollback on partial mmap failure. */
-    std::vector<std::pair<bool, uint64_t>> prev_slots((size_t)num_pages, { false, 0 });
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
-        auto pit = g_awe_va_to_pfn.find((uintptr_t)(base + i * 4096u));
-        if (pit != g_awe_va_to_pfn.end()) {
-            auto sit = g_awe_pfn_to_slot.find(pit->second);
-            if (sit != g_awe_pfn_to_slot.end()) prev_slots[(size_t)i] = { true, sit->second };
-        }
-    }
-
-    for (ULONG_PTR i = 0; i < num_pages; i++) {
-        void *r = mmap(base + i * 4096u, 4096u, PROT_READ | PROT_WRITE,
-                       MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(slots[(size_t)i] * 4096ull));
-        if (r == MAP_FAILED) {
-            for (ULONG_PTR j = 0; j < i; j++) {
-                if (prev_slots[(size_t)j].first) {
-                    (void)mmap(base + j * 4096u, 4096u, PROT_READ | PROT_WRITE,
-                               MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(prev_slots[(size_t)j].second * 4096ull));
-                } else {
-                    (void)mmap(base + j * 4096u, 4096u, PROT_NONE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
-                }
-            }
-            tt_set_last_error(ERROR_INVALID_ADDRESS);
-            return FALSE;
-        }
-    }
-    for (ULONG_PTR i = 0; i < num_pages; i++)
-        g_awe_va_to_pfn[(uintptr_t)(base + i * 4096u)] = pfn_array[i];
     return TRUE;
 }
 
@@ -2712,18 +2534,6 @@ static WINAPI BOOLEAN tt_RtlIsEcCode(ULONG_PTR addr)
 }
 
 } // namespace
-
-void tt_awe_on_virtual_free(void *base, size_t size)
-{
-    if (!base || !size) return;
-    uintptr_t lo = (uintptr_t)base;
-    uintptr_t hi = (lo <= UINTPTR_MAX - size) ? (lo + size) : UINTPTR_MAX;
-    tt::ScopedLock lk(g_awe_lock);
-    for (auto it = g_awe_va_to_pfn.begin(); it != g_awe_va_to_pfn.end(); ) {
-        if (it->first >= lo && it->first < hi) it = g_awe_va_to_pfn.erase(it);
-        else ++it;
-    }
-}
 
 void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled)
 {

@@ -22,10 +22,15 @@
 #include <stdio.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+#include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+extern bool tt_vm_awe_validate_range(const void *addr, size_t size);   /* kernel32_vm.cpp */
 
 extern bool tt_fd_path(int fd, std::string *out);
 extern NTSTATUS tt_vm_target_nt(HANDLE process, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
@@ -1620,6 +1625,835 @@ static WINAPI BOOL tt_VirtualUnlock(void *addr, SIZE_T size)
     return TRUE;
 }
 
+/* ============================================================================
+ * Wave 3 VM / AWE / Memory Partitions / PSS VA Bulk / CMF Module syscalls
+ * ============================================================================ */
+namespace {
+
+constexpr NTSTATUS ST_INVALID_INFO_CLASS_  = (NTSTATUS)0xC0000003;
+constexpr NTSTATUS ST_INFO_LEN_MISMATCH_   = (NTSTATUS)0xC0000004;
+constexpr NTSTATUS ST_BUFFER_TOO_SMALL_    = (NTSTATUS)0xC0000023;
+constexpr NTSTATUS ST_INSUFFICIENT_RES_    = (NTSTATUS)0xC000009A;
+
+constexpr int PART_OBJ_KIND = 0x4D505254; /* 'MPRT' */
+constexpr DWORD PART_QUERY_ACCESS  = 0x0001u;
+constexpr DWORD PART_MODIFY_ACCESS = 0x0002u;
+constexpr DWORD PART_ALL_ACCESS    = 0x000F0003u;
+
+DWORD map_part_access(DWORD access)
+{
+    DWORD r = access & 0x01FFFFFFu;
+    if (access & 0x10000000u /* GENERIC_ALL */)     r |= PART_ALL_ACCESS;
+    if (access & 0x80000000u /* GENERIC_READ */)    r |= 0x00020000u | PART_QUERY_ACCESS;
+    if (access & 0x40000000u /* GENERIC_WRITE */)   r |= 0x00020000u | PART_MODIFY_ACCESS;
+    if (access & 0x20000000u /* GENERIC_EXECUTE */) r |= 0x00020000u;
+    if (access & 0x02000000u /* MAXIMUM_ALLOWED */) r |= PART_ALL_ACCESS;
+    return r ? r : 0x80000000u; /* tracked zero-rights handle */
+}
+
+struct mem_partition_obj {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    ULONG id = 0;
+    ULONG attributes = 0;
+    std::u16string name;
+    ~mem_partition_obj() { pthread_mutex_destroy(&lock); }
+};
+
+pthread_mutex_t g_part_lock = PTHREAD_MUTEX_INITIALIZER;
+ULONG g_next_part_id = 1;
+struct named_part_entry { std::u16string name; tt_object *obj; };
+std::vector<named_part_entry> &named_parts()
+{
+    static std::vector<named_part_entry> v;
+    return v;
+}
+std::u16string part_norm_name(const std::u16string &s, bool ci)
+{
+    if (!ci) return s;
+    std::u16string out = s;
+    for (char16_t &c : out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+    return out;
+}
+void part_destroy(void *p)
+{
+    delete (mem_partition_obj *)p;
+}
+tt_object *get_system_partition()
+{
+    static tt_object *sys_part = []() -> tt_object * {
+        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        if (!o) return nullptr;
+        mem_partition_obj *mp = new mem_partition_obj();
+        mp->id = 0;
+        mp->name = u"\\KernelObjects\\MemoryPartition0";
+        o->u.custom.kind = PART_OBJ_KIND;
+        o->u.custom.data = mp;
+        o->u.custom.destroy = part_destroy;
+        return o;
+    }();
+    return sys_part;
+}
+NTSTATUS part_ref(HANDLE h, DWORD want_right, tt::Ref &out_ref, mem_partition_obj **mp_out)
+{
+    if (is_pseudo_handle(h, true)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != PART_OBJ_KIND || !r->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    DWORD acc = tt_handle_access(h);
+    if (acc && want_right && !(acc & want_right)) return ST_ACCESS_DENIED;
+    *mp_out = (mem_partition_obj *)r->u.custom.data;
+    out_ref = std::move(r);
+    return ST_SUCCESS;
+}
+
+struct MEMORY_PARTITION_CONFIGURATION_INFORMATION_ {
+    ULONG Flags;
+    ULONG NumaNode;
+    ULONG Channel;
+    ULONG NumberOfNumaNodes;
+    SIZE_T ResidentAvailablePages;
+    SIZE_T CommittedPages;
+    SIZE_T CommitLimit;
+    SIZE_T PeakCommitment;
+    SIZE_T TotalNumberOfPages;
+    SIZE_T AvailablePages;
+    SIZE_T ZeroPages;
+    SIZE_T FreePages;
+    SIZE_T StandbyPages;
+    SIZE_T StandbyPageCountByPriority[8];
+    SIZE_T RepurposedPagesByPriority[8];
+    SIZE_T MaximumCommitLimit;
+    SIZE_T DonatedPagesToPartitions;
+    ULONG PartitionId;
+};
+static_assert(sizeof(MEMORY_PARTITION_CONFIGURATION_INFORMATION_) == (TT_64 ? 240 : 128),
+              "MEMORY_PARTITION_CONFIGURATION_INFORMATION ABI size");
+static_assert(offsetof(MEMORY_PARTITION_CONFIGURATION_INFORMATION_, ResidentAvailablePages) == 16,
+              "MPCI::ResidentAvailablePages offset");
+static_assert(offsetof(MEMORY_PARTITION_CONFIGURATION_INFORMATION_, StandbyPageCountByPriority) == (TT_64 ? 88 : 52),
+              "MPCI::StandbyPageCountByPriority offset");
+
+struct NTPSS_MEMORY_BULK_INFORMATION_ {
+    ULONG QueryFlags;
+    ULONG NumberOfEntries;
+    void *NextValidAddress;
+};
+static_assert(sizeof(NTPSS_MEMORY_BULK_INFORMATION_) == (TT_64 ? 16 : 12), "NTPSS_MEMORY_BULK_INFORMATION ABI size");
+static_assert(offsetof(NTPSS_MEMORY_BULK_INFORMATION_, NextValidAddress) == 8, "NTPSS_MEMORY_BULK_INFORMATION::NextValidAddress");
+
+/* Unified memfd-backed AWE physical page pool (shared by ntdll Nt* and kernelbase Win32 wrappers). */
+pthread_mutex_t g_awe_lock = PTHREAD_MUTEX_INITIALIZER;
+int g_awe_fd = -1;
+uint64_t g_awe_capacity_pages = 0;
+std::vector<uint64_t> &awe_free_slots()
+{
+    static std::vector<uint64_t> v;
+    return v;
+}
+std::unordered_map<ULONG_PTR, uint64_t> &awe_pfn_to_slot()
+{
+    static std::unordered_map<ULONG_PTR, uint64_t> m;
+    return m;
+}
+std::unordered_map<uintptr_t, ULONG_PTR> &awe_va_to_pfn()
+{
+    static std::unordered_map<uintptr_t, ULONG_PTR> m;
+    return m;
+}
+ULONG_PTR g_awe_next_pfn = 0x1000;
+
+bool awe_ensure_fd_locked(uint64_t need_slots)
+{
+    if (g_awe_fd < 0) {
+        g_awe_fd = (int)syscall(SYS_memfd_create, "titania_awe", 1u /* MFD_CLOEXEC */);
+        if (g_awe_fd < 0) return false;
+    }
+    if (need_slots > g_awe_capacity_pages) {
+        uint64_t new_cap = std::max(need_slots, g_awe_capacity_pages ? g_awe_capacity_pages * 2 : (uint64_t)64);
+        if (new_cap > (uint64_t)(256 * 1024)) return false;
+        if (ftruncate(g_awe_fd, (off_t)(new_cap * 4096ull)) != 0) return false;
+        auto &slots = awe_free_slots();
+        for (uint64_t s = g_awe_capacity_pages; s < new_cap; s++)
+            slots.push_back(s);
+        g_awe_capacity_pages = new_cap;
+    }
+    return true;
+}
+
+NTSTATUS awe_alloc_core(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
+    ULONG_PTR want = 0;
+    memcpy(&want, num_pages, sizeof want);
+    if (want > 0) {
+        size_t bytes = 0;
+        if (!pfn_array || !tt::checked_mul((size_t)want, sizeof(ULONG_PTR), &bytes))
+            return ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(pfn_array, bytes, &pst)) return pst;
+    }
+    if (NTSTATUS st = process_status(process)) return st;
+    if (want == 0) return ST_SUCCESS;
+    if (want > (ULONG_PTR)(64 * 1024)) {
+        ULONG_PTR z = 0;
+        memcpy(num_pages, &z, sizeof z);
+        return ST_NO_MEMORY;
+    }
+
+    tt::ScopedLock lk(g_awe_lock);
+    auto &p2s = awe_pfn_to_slot();
+    auto &slots = awe_free_slots();
+    uint64_t need = (uint64_t)p2s.size() + (uint64_t)want;
+    if (!awe_ensure_fd_locked(need)) {
+        ULONG_PTR z = 0;
+        memcpy(num_pages, &z, sizeof z);
+        return ST_NO_MEMORY;
+    }
+    ULONG_PTR allocated = 0;
+    for (ULONG_PTR i = 0; i < want && !slots.empty(); i++) {
+        uint64_t slot = slots.back();
+        slots.pop_back();
+        ULONG_PTR pfn = g_awe_next_pfn++;
+        while (pfn == 0 || p2s.count(pfn)) pfn = g_awe_next_pfn++;
+        p2s[pfn] = slot;
+        memcpy(pfn_array + allocated, &pfn, sizeof pfn);
+        allocated++;
+    }
+    memcpy(num_pages, &allocated, sizeof allocated);
+    return ST_SUCCESS;
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_NtAllocateUserPhysicalPages(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array)
+{
+    return awe_alloc_core(process, num_pages, pfn_array);
+}
+
+static WINAPI NTSTATUS tt_NtAllocateUserPhysicalPagesEx(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array,
+                                                        const EXT_PARAM *params, ULONG param_count)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
+    ULONG_PTR want = 0;
+    memcpy(&want, num_pages, sizeof want);
+    if (want > 0) {
+        size_t bytes = 0;
+        if (!pfn_array || !tt::checked_mul((size_t)want, sizeof(ULONG_PTR), &bytes))
+            return ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(pfn_array, bytes, &pst)) return pst;
+    }
+    if (param_count) {
+        size_t pbytes = 0;
+        if (!params || !tt::checked_mul((size_t)param_count, sizeof(EXT_PARAM), &pbytes))
+            return params ? ST_ACCESS_VIOLATION : ST_INVALID_PARAMETER;
+        if (!probe_read_range(params, pbytes, &pst)) return pst;
+        unsigned seen = 0;
+        for (ULONG i = 0; i < param_count; i++) {
+            EXT_PARAM ep;
+            memcpy(&ep, params + i, sizeof ep);
+            unsigned type = (unsigned)(ep.Type & 0xFFu);
+            if (type < 32) {
+                if ((seen >> type) & 1u) return ST_INVALID_PARAMETER;
+                seen |= 1u << type;
+            }
+            if (type == 2 /* MemExtendedParameterNumaNode */) {
+                if (ep.ULong != 0 && ep.ULong != 0xFFFFFFFFu) return ST_INVALID_PARAMETER;
+            } else if (type == 3 /* MemExtendedParameterPartitionHandle */) {
+                tt::Ref pref;
+                mem_partition_obj *mp = nullptr;
+                if (NTSTATUS perr = part_ref(ep.Handle, PART_MODIFY_ACCESS, pref, &mp)) return perr;
+            } else if (type == 5 /* MemExtendedParameterAttributeFlags */) {
+                if (ep.ULong64) return ST_NOT_SUPPORTED;
+            } else {
+                return ST_INVALID_PARAMETER;
+            }
+        }
+    }
+    return awe_alloc_core(process, num_pages, pfn_array);
+}
+
+static WINAPI NTSTATUS tt_NtFreeUserPhysicalPages(HANDLE process, ULONG_PTR *num_pages, const ULONG_PTR *pfn_array)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(num_pages, sizeof *num_pages, &pst)) return pst;
+    ULONG_PTR count = 0;
+    memcpy(&count, num_pages, sizeof count);
+    if (count > 0) {
+        size_t bytes = 0;
+        if (!pfn_array || !tt::checked_mul((size_t)count, sizeof(ULONG_PTR), &bytes))
+            return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(pfn_array, bytes, &pst)) return pst;
+    }
+    if (NTSTATUS st = process_status(process)) return st;
+    if (count == 0) return ST_SUCCESS;
+
+    std::vector<ULONG_PTR> pfns((size_t)count);
+    memcpy(pfns.data(), pfn_array, (size_t)count * sizeof(ULONG_PTR));
+
+    tt::ScopedLock lk(g_awe_lock);
+    auto &p2s = awe_pfn_to_slot();
+    auto &v2p = awe_va_to_pfn();
+    auto &slots = awe_free_slots();
+
+    std::unordered_set<ULONG_PTR> seen;
+    seen.reserve((size_t)count);
+    for (ULONG_PTR pfn : pfns) {
+        if (!p2s.count(pfn) || !seen.insert(pfn).second) {
+            ULONG_PTR z = 0;
+            memcpy(num_pages, &z, sizeof z);
+            return ST_INVALID_PARAMETER;
+        }
+    }
+
+    for (auto vit = v2p.begin(); vit != v2p.end(); ) {
+        if (seen.count(vit->second)) {
+            uintptr_t va = vit->first;
+            if (tt_vm_awe_validate_range((void *)va, 4096u)) {
+                (void)mmap((void *)va, 4096u, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+            }
+            vit = v2p.erase(vit);
+        } else {
+            ++vit;
+        }
+    }
+
+    ULONG_PTR freed = 0;
+    static const uint8_t zeros[4096] = {};
+    for (ULONG_PTR pfn : pfns) {
+        auto it = p2s.find(pfn);
+        if (it == p2s.end()) continue;
+        uint64_t slot = it->second;
+        p2s.erase(it);
+        if (g_awe_fd >= 0) {
+            size_t zoff = 0;
+            while (zoff < sizeof(zeros)) {
+                ssize_t w = pwrite(g_awe_fd, zeros + zoff, sizeof(zeros) - zoff, (off_t)(slot * 4096ull + zoff));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) break;
+                zoff += (size_t)w;
+            }
+        }
+        slots.push_back(slot);
+        freed++;
+    }
+    memcpy(num_pages, &freed, sizeof freed);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtMapUserPhysicalPages(void *addr, ULONG_PTR num_pages, const ULONG_PTR *pfn_array)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (num_pages > 0 && pfn_array) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &bytes)) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(pfn_array, bytes, &pst)) return pst;
+    }
+    if (!addr || ((uintptr_t)addr & 0xFFFu) != 0) return ST_INVALID_PARAMETER;
+    if (num_pages == 0) return ST_SUCCESS;
+    size_t total_bytes = 0;
+    if (!tt::checked_mul((size_t)num_pages, (size_t)4096u, &total_bytes)) return ST_INVALID_PARAMETER;
+    if ((uintptr_t)addr + total_bytes < (uintptr_t)addr) return ST_INVALID_ADDRESS;
+
+    std::vector<ULONG_PTR> pfns;
+    if (pfn_array) {
+        pfns.resize((size_t)num_pages);
+        memcpy(pfns.data(), pfn_array, (size_t)num_pages * sizeof(ULONG_PTR));
+    }
+
+    tt::ScopedLock lk(g_awe_lock);
+    if (!tt_vm_awe_validate_range(addr, total_bytes)) return ST_INVALID_ADDRESS;
+
+    uint8_t *base = (uint8_t *)addr;
+    auto &v2p = awe_va_to_pfn();
+    auto &p2s = awe_pfn_to_slot();
+
+    if (!pfn_array) {
+        void *r = mmap(base, total_bytes, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        if (r == MAP_FAILED) return ST_INVALID_ADDRESS;
+        for (ULONG_PTR i = 0; i < num_pages; i++)
+            v2p.erase((uintptr_t)(base + i * 4096u));
+        return ST_SUCCESS;
+    }
+
+    if (g_awe_fd < 0) return ST_INVALID_PARAMETER;
+    std::vector<uint64_t> slots;
+    slots.reserve((size_t)num_pages);
+    std::unordered_set<ULONG_PTR> dup_check;
+    dup_check.reserve((size_t)num_pages);
+    for (ULONG_PTR pfn : pfns) {
+        auto it = p2s.find(pfn);
+        if (it == p2s.end() || !dup_check.insert(pfn).second) return ST_INVALID_PARAMETER;
+        slots.push_back(it->second);
+    }
+
+    std::vector<std::pair<bool, uint64_t>> prev_slots((size_t)num_pages, { false, 0 });
+    for (ULONG_PTR i = 0; i < num_pages; i++) {
+        auto pit = v2p.find((uintptr_t)(base + i * 4096u));
+        if (pit != v2p.end()) {
+            auto sit = p2s.find(pit->second);
+            if (sit != p2s.end()) prev_slots[(size_t)i] = { true, sit->second };
+        }
+    }
+
+    for (ULONG_PTR i = 0; i < num_pages; i++) {
+        void *r = mmap(base + i * 4096u, 4096u, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(slots[(size_t)i] * 4096ull));
+        if (r == MAP_FAILED) {
+            for (ULONG_PTR j = 0; j < i; j++) {
+                if (prev_slots[(size_t)j].first) {
+                    (void)mmap(base + j * 4096u, 4096u, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(prev_slots[(size_t)j].second * 4096ull));
+                } else {
+                    (void)mmap(base + j * 4096u, 4096u, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+                }
+            }
+            return ST_INVALID_ADDRESS;
+        }
+    }
+    for (ULONG_PTR i = 0; i < num_pages; i++)
+        v2p[(uintptr_t)(base + i * 4096u)] = pfns[(size_t)i];
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtMapUserPhysicalPagesScatter(void *const *virtual_addrs, ULONG_PTR num_pages,
+                                                        const ULONG_PTR *pfn_array)
+{
+    if (num_pages == 0) return ST_SUCCESS;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    size_t va_bytes = 0, pfn_bytes = 0;
+    if (!virtual_addrs || !tt::checked_mul((size_t)num_pages, sizeof(void *), &va_bytes))
+        return ST_ACCESS_VIOLATION;
+    if (!probe_read_range(virtual_addrs, va_bytes, &pst)) return pst;
+    if (pfn_array) {
+        if (!tt::checked_mul((size_t)num_pages, sizeof(ULONG_PTR), &pfn_bytes)) return ST_ACCESS_VIOLATION;
+        if (!probe_read_range(pfn_array, pfn_bytes, &pst)) return pst;
+    }
+
+    std::vector<void *> vas((size_t)num_pages);
+    memcpy(vas.data(), virtual_addrs, va_bytes);
+    std::vector<ULONG_PTR> pfns;
+    if (pfn_array) {
+        pfns.resize((size_t)num_pages);
+        memcpy(pfns.data(), pfn_array, pfn_bytes);
+    }
+
+    std::unordered_set<uintptr_t> seen_va;
+    seen_va.reserve((size_t)num_pages);
+    for (void *va : vas) {
+        uintptr_t a = (uintptr_t)va;
+        if (!a || (a & 0xFFFu) != 0 || !seen_va.insert(a).second) return ST_INVALID_PARAMETER;
+    }
+
+    tt::ScopedLock lk(g_awe_lock);
+    auto &v2p = awe_va_to_pfn();
+    auto &p2s = awe_pfn_to_slot();
+
+    for (void *va : vas) {
+        if (!tt_vm_awe_validate_range(va, 4096u)) return ST_INVALID_ADDRESS;
+    }
+
+    if (!pfn_array) {
+        for (void *va : vas) {
+            void *r = mmap(va, 4096u, PROT_NONE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+            if (r == MAP_FAILED) return ST_INVALID_ADDRESS;
+            v2p.erase((uintptr_t)va);
+        }
+        return ST_SUCCESS;
+    }
+
+    std::vector<std::pair<bool, uint64_t>> target_slots((size_t)num_pages, { false, 0 });
+    std::unordered_set<ULONG_PTR> dup_pfn;
+    dup_pfn.reserve((size_t)num_pages);
+    for (ULONG_PTR i = 0; i < num_pages; i++) {
+        ULONG_PTR pfn = pfns[(size_t)i];
+        if (pfn == 0) continue; /* 0 PFN in scatter unmaps that VA slot */
+        if (g_awe_fd < 0) return ST_INVALID_PARAMETER;
+        auto it = p2s.find(pfn);
+        if (it == p2s.end() || !dup_pfn.insert(pfn).second) return ST_INVALID_PARAMETER;
+        target_slots[(size_t)i] = { true, it->second };
+    }
+
+    std::vector<std::pair<bool, uint64_t>> prev_slots((size_t)num_pages, { false, 0 });
+    for (ULONG_PTR i = 0; i < num_pages; i++) {
+        auto pit = v2p.find((uintptr_t)vas[(size_t)i]);
+        if (pit != v2p.end()) {
+            auto sit = p2s.find(pit->second);
+            if (sit != p2s.end()) prev_slots[(size_t)i] = { true, sit->second };
+        }
+    }
+
+    for (ULONG_PTR i = 0; i < num_pages; i++) {
+        void *r = nullptr;
+        if (target_slots[(size_t)i].first) {
+            r = mmap(vas[(size_t)i], 4096u, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(target_slots[(size_t)i].second * 4096ull));
+        } else {
+            r = mmap(vas[(size_t)i], 4096u, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        }
+        if (r == MAP_FAILED) {
+            for (ULONG_PTR j = 0; j < i; j++) {
+                if (prev_slots[(size_t)j].first) {
+                    (void)mmap(vas[(size_t)j], 4096u, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_FIXED, g_awe_fd, (off_t)(prev_slots[(size_t)j].second * 4096ull));
+                } else {
+                    (void)mmap(vas[(size_t)j], 4096u, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+                }
+            }
+            return ST_INVALID_ADDRESS;
+        }
+    }
+    for (ULONG_PTR i = 0; i < num_pages; i++) {
+        if (target_slots[(size_t)i].first) v2p[(uintptr_t)vas[(size_t)i]] = pfns[(size_t)i];
+        else v2p.erase((uintptr_t)vas[(size_t)i]);
+    }
+    return ST_SUCCESS;
+}
+
+/* Shared internal hooks for kernelbase_p3_ext.cpp Win32 AWE wrappers. */
+NTSTATUS tt_nt_awe_allocate(HANDLE process, ULONG_PTR *num_pages, ULONG_PTR *pfn_array)
+{
+    return tt_NtAllocateUserPhysicalPages(process, num_pages, pfn_array);
+}
+NTSTATUS tt_nt_awe_free(HANDLE process, ULONG_PTR *num_pages, const ULONG_PTR *pfn_array)
+{
+    return tt_NtFreeUserPhysicalPages(process, num_pages, pfn_array);
+}
+NTSTATUS tt_nt_awe_map(void *addr, ULONG_PTR num_pages, const ULONG_PTR *pfn_array)
+{
+    return tt_NtMapUserPhysicalPages(addr, num_pages, pfn_array);
+}
+void tt_awe_on_virtual_free(void *base, size_t size)
+{
+    if (!base || !size) return;
+    uintptr_t lo = (uintptr_t)base;
+    uintptr_t hi = (lo <= UINTPTR_MAX - size) ? (lo + size) : UINTPTR_MAX;
+    tt::ScopedLock lk(g_awe_lock);
+    auto &v2p = awe_va_to_pfn();
+    for (auto it = v2p.begin(); it != v2p.end(); ) {
+        if (it->first >= lo && it->first < hi) it = v2p.erase(it);
+        else ++it;
+    }
+}
+
+static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle, DWORD desired_access,
+                                            const OA *oa, ULONG preferred_node)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
+    probed_oa poa;
+    if (NTSTATUS st = probe_oa_copy(oa, &poa, true)) return st;
+    if (preferred_node != 0 && preferred_node != 0xFFFFFFFFu) return ST_INVALID_PARAMETER;
+
+    tt::Ref parent_ref;
+    mem_partition_obj *parent_mp = nullptr;
+    if (parent_h) {
+        if (NTSTATUS perr = part_ref(parent_h, PART_MODIFY_ACCESS, parent_ref, &parent_mp))
+            return perr;
+    }
+
+    std::u16string obj_name;
+    bool has_name = false;
+    if (poa.present && poa.oa.ObjectName && poa.us.Length) {
+        obj_name.assign((const char16_t *)poa.buf.data(), poa.buf.size());
+        has_name = true;
+    }
+
+    DWORD granted = map_part_access(desired_access);
+    if (has_name) {
+        bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
+        std::u16string key = part_norm_name(obj_name, ci);
+        tt::ScopedLock lk(g_part_lock);
+        auto &v = named_parts();
+        for (auto it = v.begin(); it != v.end(); ) {
+            if (__atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
+                tt_object_release(it->obj);
+                it = v.erase(it);
+                continue;
+            }
+            if (part_norm_name(it->name, ci) == key) {
+                if (!(poa.oa.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
+                __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
+                HANDLE h = tt_handle_alloc_access(it->obj, granted);
+                if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
+                if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+                memcpy(out_handle, &h, sizeof h);
+                return ST_OBJECT_NAME_EXISTS;
+            }
+            ++it;
+        }
+        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        if (!o) return ST_NO_MEMORY;
+        mem_partition_obj *mp = new mem_partition_obj();
+        mp->id = g_next_part_id++;
+        mp->name = obj_name;
+        o->u.custom.kind = PART_OBJ_KIND;
+        o->u.custom.data = mp;
+        o->u.custom.destroy = part_destroy;
+        HANDLE h = tt_handle_alloc_access(o, granted);
+        if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        v.push_back({ std::move(obj_name), o });
+        if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+        memcpy(out_handle, &h, sizeof h);
+        return ST_SUCCESS;
+    }
+
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return ST_NO_MEMORY;
+    mem_partition_obj *mp = new mem_partition_obj();
+    {
+        tt::ScopedLock lk(g_part_lock);
+        mp->id = g_next_part_id++;
+    }
+    o->u.custom.kind = PART_OBJ_KIND;
+    o->u.custom.data = mp;
+    o->u.custom.destroy = part_destroy;
+    HANDLE h = tt_handle_alloc_access(o, granted);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (poa.present && (poa.oa.Attributes & OBJ_INHERIT)) tt_handle_set_flags(h, 1, 1);
+    memcpy(out_handle, &h, sizeof h);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtOpenPartition(HANDLE *out_handle, DWORD desired_access, const OA *oa)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(out_handle, sizeof(HANDLE), &pst)) return pst;
+    if (!oa) return ST_INVALID_PARAMETER;
+    probed_oa poa;
+    if (NTSTATUS st = probe_oa_copy(oa, &poa, false)) return st;
+    if (!poa.oa.ObjectName || poa.us.Length == 0) return (NTSTATUS)0xC0000033 /* STATUS_OBJECT_NAME_INVALID */;
+
+    std::u16string name((const char16_t *)poa.buf.data(), poa.buf.size());
+    bool ci = (poa.oa.Attributes & 0x40u /* OBJ_CASE_INSENSITIVE */) != 0;
+    std::u16string key_ci = part_norm_name(name, true);
+    DWORD granted = map_part_access(desired_access);
+
+    if (key_ci == u"\\kernelobjects\\memorypartition0") {
+        tt_object *sys_o = get_system_partition();
+        if (!sys_o) return ST_NO_MEMORY;
+        __atomic_add_fetch(&sys_o->refs, 1, __ATOMIC_ACQ_REL);
+        HANDLE h = tt_handle_alloc_access(sys_o, granted);
+        if (!h) { tt_object_release(sys_o); return ST_NO_MEMORY; }
+        if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+        memcpy(out_handle, &h, sizeof h);
+        return ST_SUCCESS;
+    }
+
+    std::u16string key = part_norm_name(name, ci);
+    tt::ScopedLock lk(g_part_lock);
+    auto &v = named_parts();
+    for (auto it = v.begin(); it != v.end(); ) {
+        if (__atomic_load_n(&it->obj->handles, __ATOMIC_ACQUIRE) <= 0) {
+            tt_object_release(it->obj);
+            it = v.erase(it);
+            continue;
+        }
+        if (part_norm_name(it->name, ci) == key) {
+            __atomic_add_fetch(&it->obj->refs, 1, __ATOMIC_ACQ_REL);
+            HANDLE h = tt_handle_alloc_access(it->obj, granted);
+            if (!h) { tt_object_release(it->obj); return ST_NO_MEMORY; }
+            if (poa.oa.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+            memcpy(out_handle, &h, sizeof h);
+            return ST_SUCCESS;
+        }
+        ++it;
+    }
+    return ST_OBJECT_NAME_NOT_FOUND;
+}
+
+static WINAPI NTSTATUS tt_NtManagePartition(HANDLE target_h, HANDLE source_h, ULONG info_class,
+                                            void *info_buf, ULONG info_len)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    bool is_query = (info_class == 0 || info_class == 5 || info_class == 7 || info_class == 9 || info_class == 10);
+    if (info_len) {
+        if (is_query) {
+            if (!tt_probe_write_range(info_buf, info_len, &pst)) return pst;
+        } else {
+            if (!probe_read_range(info_buf, info_len, &pst)) return pst;
+        }
+    }
+    tt::Ref tref, sref;
+    mem_partition_obj *tmp = nullptr, *smp = nullptr;
+    if (NTSTATUS err = part_ref(target_h, is_query ? PART_QUERY_ACCESS : PART_MODIFY_ACCESS, tref, &tmp))
+        return err;
+    if (source_h) {
+        if (NTSTATUS err = part_ref(source_h, PART_QUERY_ACCESS, sref, &smp))
+            return err;
+    }
+    if (info_class >= 15) return ST_INVALID_INFO_CLASS_;
+
+    if (info_class == 0 /* SystemMemoryPartitionInformation */) {
+        constexpr ULONG base_sz = (ULONG)offsetof(MEMORY_PARTITION_CONFIGURATION_INFORMATION_, StandbyPageCountByPriority);
+        constexpr ULONG full_sz = (ULONG)sizeof(MEMORY_PARTITION_CONFIGURATION_INFORMATION_);
+        if (info_len < base_sz || !info_buf) return ST_INFO_LEN_MISMATCH_;
+
+        MEMORY_PARTITION_CONFIGURATION_INFORMATION_ cfg = {};
+        memcpy(&cfg, info_buf, std::min<ULONG>(info_len, 12u)); /* Flags, NumaNode, Channel input fields */
+        if (cfg.NumaNode != 0 && cfg.NumaNode != 0xFFFFFFFFu) return ST_INVALID_PARAMETER;
+
+        long phys = sysconf(_SC_PHYS_PAGES);
+        long avail = sysconf(_SC_AVPHYS_PAGES);
+        SIZE_T total_p = phys > 0 ? (SIZE_T)phys : (SIZE_T)(1024 * 1024);
+        SIZE_T avail_p = avail > 0 ? (SIZE_T)avail : total_p / 2;
+        if (avail_p > total_p) avail_p = total_p;
+
+        cfg.NumberOfNumaNodes = 1;
+        cfg.ResidentAvailablePages = avail_p;
+        cfg.CommittedPages = total_p - avail_p;
+        cfg.CommitLimit = total_p;
+        cfg.PeakCommitment = cfg.CommittedPages;
+        cfg.TotalNumberOfPages = total_p;
+        cfg.AvailablePages = avail_p;
+        cfg.FreePages = avail_p;
+        cfg.ZeroPages = avail_p / 2;
+        cfg.StandbyPages = avail_p / 4;
+        cfg.MaximumCommitLimit = total_p;
+        {
+            tt::ScopedLock lk(tmp->lock);
+            cfg.PartitionId = tmp->id;
+        }
+        memcpy(info_buf, &cfg, std::min<ULONG>(info_len, full_sz));
+        return ST_SUCCESS;
+    }
+    if (info_class == 6 /* SetAttributes */ || info_class == 12 /* ClearAttributes */) {
+        if (info_len != sizeof(ULONG) || !info_buf) return ST_INFO_LEN_MISMATCH_;
+        ULONG bits = 0;
+        memcpy(&bits, info_buf, sizeof bits);
+        tt::ScopedLock lk(tmp->lock);
+        if (info_class == 6) tmp->attributes |= bits;
+        else tmp->attributes &= ~bits;
+        return ST_SUCCESS;
+    }
+    return ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS tt_NtReplacePartitionUnit(const UNICODE_STRING *target_path,
+                                                 const UNICODE_STRING *spare_path, ULONG flags)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    std::u16string tstr, sstr;
+    if (!target_path || !spare_path) return ST_INVALID_PARAMETER;
+    if (!tt_probe_unicode_string(target_path, tstr, &pst)) return pst;
+    if (!tt_probe_unicode_string(spare_path, sstr, &pst)) return pst;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    return ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_addr, void *bulk_info,
+                                                  SIZE_T bulk_len, SIZE_T *ret_len)
+{
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
+    if (!bulk_info) return ST_ACCESS_VIOLATION;
+    if (bulk_len && !tt_probe_write_range(bulk_info, bulk_len, &pst)) return pst;
+
+    /* Validate ProcessHandle: requires PROCESS_QUERY_INFORMATION (0x0400) | PROCESS_VM_READ (0x0010). */
+    bool is_self = false;
+    if (process == (HANDLE)(LONG_PTR)-1) {
+        is_self = true;
+    } else {
+        if (is_pseudo_handle(process, true)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref pr = tt::handle(process, 0);
+        if (!pr) return ST_INVALID_HANDLE;
+        if (pr->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
+        DWORD acc = tt_handle_access(process);
+        if (acc && ((acc & 0x0410u) != 0x0410u)) return ST_ACCESS_DENIED;
+        is_self = (pr->u.process.pid == 0 || pr->u.process.pid == getpid());
+    }
+
+    constexpr SIZE_T hdr_sz = sizeof(NTPSS_MEMORY_BULK_INFORMATION_);
+    if (bulk_len < hdr_sz) {
+        if (ret_len) {
+            SIZE_T need = hdr_sz + sizeof(MBI);
+            memcpy(ret_len, &need, sizeof need);
+        }
+        return ST_INFO_LEN_MISMATCH_;
+    }
+
+    NTPSS_MEMORY_BULK_INFORMATION_ hdr = {};
+    memcpy(&hdr, bulk_info, hdr_sz);
+    if (hdr.QueryFlags & ~0x7u) return ST_INVALID_PARAMETER;
+
+    SIZE_T max_entries = (bulk_len - hdr_sz) / sizeof(MBI);
+    if (max_entries == 0) {
+        if (ret_len) {
+            SIZE_T need = hdr_sz + sizeof(MBI);
+            memcpy(ret_len, &need, sizeof need);
+        }
+        return ST_BUFFER_TOO_SMALL_;
+    }
+
+    API(nqvm, "ntdll", NtQueryVirtualMemory,
+        NTSTATUS (WINAPI *NtQueryVirtualMemory_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *));
+    if (!nqvm) return ST_NOT_SUPPORTED;
+
+    uintptr_t limit = tt_max_app_address();
+    uintptr_t cur = (uintptr_t)base_addr & ~(uintptr_t)0xFFFu;
+    if (cur >= limit) {
+        hdr.NumberOfEntries = 0;
+        hdr.NextValidAddress = nullptr;
+        memcpy(bulk_info, &hdr, hdr_sz);
+        if (ret_len) { SIZE_T used = hdr_sz; memcpy(ret_len, &used, sizeof used); }
+        return ST_SUCCESS;
+    }
+
+    ULONG count = 0;
+    uint8_t *dst = (uint8_t *)bulk_info + hdr_sz;
+    void *next_va = nullptr;
+    while (cur < limit) {
+        if (count >= max_entries) {
+            next_va = (void *)cur;
+            break;
+        }
+        MBI m = {};
+        SIZE_T mret = 0;
+        NTSTATUS qst = is_self ? (query((void *)cur, &m) ? ST_SUCCESS : ST_INVALID_PARAMETER)
+                               : nqvm(process, (void *)cur, 0 /* MemoryBasicInformation */, &m, sizeof m, &mret);
+        if (qst != ST_SUCCESS || m.RegionSize == 0) break;
+        memcpy(dst + (size_t)count * sizeof(MBI), &m, sizeof m);
+        count++;
+        uintptr_t adv = (uintptr_t)m.BaseAddress + m.RegionSize;
+        if (adv <= cur || adv >= limit) break;
+        cur = adv;
+    }
+
+    hdr.NumberOfEntries = count;
+    hdr.NextValidAddress = next_va;
+    memcpy(bulk_info, &hdr, hdr_sz);
+    if (ret_len) {
+        SIZE_T used = hdr_sz + (size_t)count * sizeof(MBI);
+        memcpy(ret_len, &used, sizeof used);
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtMapCMFModule(ULONG what, ULONG index, ULONG *cache_index_out,
+                                         ULONG *cache_flags_out, ULONG *view_size_out, void **base_out)
+{
+    (void)index;
+    NTSTATUS pst = ST_ACCESS_VIOLATION;
+    if (cache_index_out && !tt_probe_write_range(cache_index_out, sizeof *cache_index_out, &pst)) return pst;
+    if (cache_flags_out && !tt_probe_write_range(cache_flags_out, sizeof *cache_flags_out, &pst)) return pst;
+    if (view_size_out && !tt_probe_write_range(view_size_out, sizeof *view_size_out, &pst)) return pst;
+    if (base_out && !tt_probe_write_range(base_out, sizeof *base_out, &pst)) return pst;
+    if (what > 2) return ST_INVALID_PARAMETER;
+    return ST_OBJECT_NAME_NOT_FOUND;
+}
+
+#define VM_NTZW(n) TT_X(Nt##n), { "Zw" #n, (void *)tt_Nt##n }
+
+DWORD tt_part_rights(DWORD access) { return map_part_access(access); }
+
 TT_EXPORTS("ntdll", ntdll_vm,
     TT_X(NtCreateSection), TT_X(NtCreateSectionEx), TT_X(NtOpenSection), TT_X(NtExtendSection), TT_X(NtMapViewOfSection), TT_X(NtMapViewOfSectionEx),
     TT_X(NtUnmapViewOfSection), TT_X(NtUnmapViewOfSectionEx), TT_X(NtAreMappedFilesTheSame), TT_X(NtAllocateVirtualMemory), TT_X(NtAllocateVirtualMemoryEx),
@@ -1628,7 +2462,11 @@ TT_EXPORTS("ntdll", ntdll_vm,
     { "ZwExtendSection", (void *)tt_NtExtendSection },
     { "ZwMapViewOfSection", (void *)tt_NtMapViewOfSection }, { "ZwUnmapViewOfSection", (void *)tt_NtUnmapViewOfSection },
     { "ZwAllocateVirtualMemory", (void *)tt_NtAllocateVirtualMemory }, { "ZwAllocateVirtualMemoryEx", (void *)tt_NtAllocateVirtualMemoryEx },
-    { "ZwFlushVirtualMemory", (void *)tt_NtFlushVirtualMemory }, { "ZwSetInformationVirtualMemory", (void *)tt_NtSetInformationVirtualMemory })
+    { "ZwFlushVirtualMemory", (void *)tt_NtFlushVirtualMemory }, { "ZwSetInformationVirtualMemory", (void *)tt_NtSetInformationVirtualMemory },
+    VM_NTZW(AllocateUserPhysicalPages), VM_NTZW(AllocateUserPhysicalPagesEx),
+    VM_NTZW(FreeUserPhysicalPages), VM_NTZW(MapUserPhysicalPages), VM_NTZW(MapUserPhysicalPagesScatter),
+    VM_NTZW(CreatePartition), VM_NTZW(OpenPartition), VM_NTZW(ManagePartition), VM_NTZW(ReplacePartitionUnit),
+    VM_NTZW(PssCaptureVaSpaceBulk), VM_NTZW(MapCMFModule))
 TT_EXPORTS("kernel32", vm_k32,
     TT_X(MapViewOfFile3), TT_X(MapViewOfFile3FromApp), TT_X(MapViewOfFileFromApp), TT_X(MapViewOfFileExNuma), TT_X(MapViewOfFileNuma2),
     TT_X(CreateFileMappingNumaW), TT_X(CreateFileMappingFromApp), TT_X(CreateFileMapping2), TT_X(VirtualAlloc2), TT_X(VirtualAlloc2FromApp),

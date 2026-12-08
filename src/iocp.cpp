@@ -1442,6 +1442,27 @@ static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count
     return 0;
 }
 
+/* WorkerFactory (ntdll_workerfactory.cpp): dequeue completion mini-packets directly from a referenced
+ * TT_OBJ_IOCP object into a caller-validated buffer of FILE_IO_COMPLETION_INFORMATION entries. */
+LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable)
+{
+    if (got) *got = 0;
+    port *p = port_of(o);
+    if (!p || !max) return (LONG)0xC000000D;
+    packet pk[64];
+    size_t n = 0;
+    int r = port_remove(p, pk, max > 64 ? 64 : max, &n, ms, alertable);
+    if (got) *got = n;
+    if (r == PR_ALERTED) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
+    if (r != PR_OK) return r == PR_ABANDONED ? 0x80 : 0x102;
+    FIOCI_ *out = (FIOCI_ *)fioci_buf;
+    for (size_t i = 0; i < n; i++) {
+        FIOCI_ fi = { pk[i].key, (ULONG_PTR)pk[i].ov, { (LONG)pk[i].status, pk[i].bytes } };
+        memcpy(out + i, &fi, sizeof fi);
+    }
+    return 0;
+}
+
 /* ---- WaitCompletionPacket syscalls (Windows 10 ntdll) ---- */
 namespace {
 pthread_mutex_t wcp_name_lock = PTHREAD_MUTEX_INITIALIZER;

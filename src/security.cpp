@@ -1384,6 +1384,12 @@ static WINAPI NTSTATUS_S tt_NtFilterToken(HANDLE existing, ULONG flags, const vo
     return 0;
 }
 
+NTSTATUS_S tt_sec::nt_filter_token_impl(HANDLE existing, ULONG flags, const void *sids_disable,
+                                        const void *privs_delete, const void *sids_restrict, HANDLE *out)
+{
+    return tt_NtFilterToken(existing, flags, sids_disable, privs_delete, sids_restrict, out);
+}
+
 /* RtlAddProcessTrustLabelAce: validates type (SYSTEM_PROCESS_TRUST_LABEL_ACE_TYPE = 0x14),
  * access mask (SYSTEM_PROCESS_TRUST_LABEL_VALID_MASK = 0x00FFFFFF), SID, ACL revision/integrity
  * and remaining capacity, then appends a SYSTEM_PROCESS_TRUST_LABEL_ACE. */

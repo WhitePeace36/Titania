@@ -23,7 +23,7 @@ typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SI
 
 /* Windows 10 2004-22H2 numbers (the same on every x64 build since Windows 8 for these) */
 enum { N_WAIT_SINGLE = 0x04, N_CLOSE = 0x0F, N_ALLOC = 0x18, N_QUERY_PROCESS = 0x19, N_FREE = 0x1E, N_QUERY_VM = 0x23,
-       N_UNIMPL_SYS = 0x03 /* NtMapUserPhysicalPagesScatter */, N_YIELD = 0x46 };
+       N_UNIMPL_SYS = 0x6a /* NtAddBootEntry */, N_YIELD = 0x46 };
 
 static unsigned char *code;   /* RWX scratch for generated stubs */
 static void *emit(size_t at, const unsigned char *b, size_t n)
@@ -226,11 +226,11 @@ static void test_stubs(void)
     }
     /* NtContinue with a NULL context: STATUS_ACCESS_VIOLATION */
     CHECKX(((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))GetProcAddress(nt, "NtContinue"))(NULL, FALSE), (NTSTATUS)0xC0000005);
-    /* a number Titania does not implement has its export and stub too (NtMapUserPhysicalPagesScatter, 0x03), as on Windows */
-    unsigned char *a = (unsigned char *)GetProcAddress(nt, "ZwMapUserPhysicalPagesScatter");
-    CHECK(a != NULL && a == (unsigned char *)GetProcAddress(nt, "NtMapUserPhysicalPagesScatter") && dir_lookup(nt, "ZwMapUserPhysicalPagesScatter") == a);
+    /* a number Titania does not implement has its export and stub too (NtAddBootEntry, 0x6a), as on Windows */
+    unsigned char *a = (unsigned char *)GetProcAddress(nt, "ZwAddBootEntry");
+    CHECK(a != NULL && a == (unsigned char *)GetProcAddress(nt, "NtAddBootEntry") && dir_lookup(nt, "ZwAddBootEntry") == a);
     if (a) {
-        CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x03\x00\x00\x00", 8));
+        CHECK(!memcmp(a, "\x4C\x8B\xD1\xB8\x6A\x00\x00\x00", 8));
         CHECKX(((f0)a)(), ST_NOT_IMPLEMENTED);
     }
     /* SysWhispers2 / FreshyCalls: the Zw exports sorted by address, the index is the number (every number up to
@@ -1503,7 +1503,7 @@ static void test_sysret_regs(void)
         CHECKX(p.r11, p.efl);
     }
 
-    /* 3. Unimplemented syscall (NtMapUserPhysicalPagesScatter) */
+    /* 3. Unimplemented syscall (NtAddBootEntry) */
     run_sysret_probe(N_UNIMPL_SYS, 0, 0, f1, 0, &p);
     CHECKX(p.status, ST_NOT_IMPLEMENTED);
     CHECKX(p.rcx, p.want_rip);

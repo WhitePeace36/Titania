@@ -1817,14 +1817,6 @@ static WINAPI NTSTATUS tt_NtCreateThread(HANDLE *out, DWORD access, const OA_ *o
     return r;
 }
 
-static WINAPI NTSTATUS tt_NtWorkerFactoryWorkerReady(HANDLE h)
-{
-    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref r = tt::handle(h, 0);
-    if (!r) return ST_INVALID_HANDLE;
-    return ST_NOT_IMPLEMENTED;
-}
-
 static WINAPI NTSTATUS tt_NtCreatePagingFile(const UNICODE_STRING *name, const int64_t *min_sz,
                                              const int64_t *max_sz, const int64_t *actual_sz)
 {
@@ -2646,7 +2638,6 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     TT_NTZW(QueryInstallUILanguage),
     /* Thread / WorkerFactory / Virtual (4) */
     TT_NTZW(CreateThread),
-    TT_NTZW(WorkerFactoryWorkerReady),
     TT_NTZW(CreatePagingFile),
     TT_NTZW(SetLdtEntries),
     /* System / Power / Debug / Profile / Time / Trace / Driver (14) */

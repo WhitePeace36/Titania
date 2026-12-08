@@ -261,6 +261,9 @@ tests/p2_web_436.c      ^p2_web_436\b
 src/msisip.cpp          ^(Authenticode|ntdll_ext_433|msi|export_parity|builtin)\b
 src/dbgeng.cpp          ^(dbghelp|ntdll_ext_433|export_parity|builtin)\b
 src/ntdll_syscalls_ext.cpp ^(ntdll|ntdll_ext_433|security|iocp|syscall|export_parity|builtin)\b
+src/ntdll_workerfactory.cpp ^(ntdll_wave3_531|ntdll|iocp|syscall|export_parity|builtin)\b
+src/ntdll_sec_syscalls.cpp ^(ntdll_wave3_531|ac_syscalls_528|ntdll|security|syscall|export_parity|builtin)\b
+tests/ntdll_wave3_531.c ^ntdll_wave3_531\b
 tests/ntdll_ext_433.c   ^ntdll_ext_433\b
 src/credui.cpp          ^(p2_sec_439|credman|export_parity|builtin)\b
 src/cryptui.cpp         ^(p2_sec_439|crypt32|export_parity|builtin)\b

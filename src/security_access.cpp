@@ -23,7 +23,6 @@
 #define ST_PRIVILEGE_NOT_HELD_ ((NTSTATUS_S)0xC0000061)
 #define ST_NO_TOKEN_ ((NTSTATUS_S)0xC000007C)
 typedef LONG NTSTATUS_S;
-struct OBJECT_TYPE_LIST_ { WORD Level, Sbz; GUID *ObjectType; };
 struct ac_out { DWORD granted; NTSTATUS_S status; int nused; DWORD used[2]; };
 
 /* Map token_of() error + handle to NTSTATUS: -1, -2, and any live non-token handle -> STATUS_OBJECT_TYPE_MISMATCH. */
@@ -41,6 +40,7 @@ static NTSTATUS_S token_err_to_nt(HANDLE h, DWORD err)
     if (err == ERROR_NO_TOKEN) return ST_NO_TOKEN_;
     return is_wrong_type_for_token(h) ? ST_OBJECT_TYPE_MISMATCH_ : (NTSTATUS_S)0xC0000008;
 }
+NTSTATUS_S tt_sec::token_err_to_nt_ext(HANDLE h, DWORD err) { return token_err_to_nt(h, err); }
 /* the ACE applies to the object type being checked: an object ACE naming an ObjectType counts only
  * for that type (types: the GUIDs of the node and its ancestors in an OBJECT_TYPE_LIST, none in a
  * plain AccessCheck) */
@@ -381,6 +381,65 @@ static WINAPI NTSTATUS_S tt_NtAccessCheckByType(SD_ *sd, void *self, HANDLE toke
                                                 const GENERIC_MAPPING_ *map, void *privs, DWORD *privlen, DWORD *granted, NTSTATUS_S *status)
 {
     return nt_access_check(sd, token, desired, map, self, list, nlist, privs, privlen, granted, status, true);
+}
+
+NTSTATUS_S tt_sec::nt_access_check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,
+                                               const OBJECT_TYPE_LIST_ *list, ULONG nlist, const GENERIC_MAPPING_ *map,
+                                               void *privs, ULONG *privlen, DWORD *granted_list, NTSTATUS_S *status_list)
+{
+    NTSTATUS pst = 0;
+    if (!nlist) return (NTSTATUS_S)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    size_t list_bytes = 0, out_bytes = 0;
+    if (!tt::checked_mul((size_t)nlist, sizeof(OBJECT_TYPE_LIST_), &list_bytes) ||
+        !tt::checked_mul((size_t)nlist, sizeof(DWORD), &out_bytes))
+        return (NTSTATUS_S)0xC0000005;
+    if (!tt_probe_write_range(granted_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
+    if (!tt_probe_write_range(status_list, out_bytes, &pst)) return (NTSTATUS_S)pst;
+    if (self && !probe_sid_read(self, &pst)) return (NTSTATUS_S)pst;
+    if (!tt_probe_read_range(list, list_bytes, &pst)) return (NTSTATUS_S)pst;
+    std::vector<OBJECT_TYPE_LIST_> lcopy(nlist);
+    memcpy(lcopy.data(), list, list_bytes);
+    std::vector<GUID> guids(nlist);
+    for (ULONG i = 0; i < nlist; i++) {
+        if (lcopy[i].ObjectType) {
+            if (!tt_probe_read_range(lcopy[i].ObjectType, 16, &pst)) return (NTSTATUS_S)pst;
+            memcpy(&guids[i], lcopy[i].ObjectType, 16);
+        }
+    }
+    token *tk = nullptr;
+    GENERIC_MAPPING_ lmap = {};
+    DWORD plen = 0;
+    NTSTATUS_S st = access_check_args(sd, token_h, desired, map, privs, privlen, &tk, &lmap, &plen);
+    struct Unref { token *k; ~Unref() { token_unref(k); } } u = { tk };
+    if (st) return st;
+    if (lcopy[0].Level != 0 || !lcopy[0].ObjectType) return (NTSTATUS_S)0xC000000D;
+    for (ULONG i = 1; i < nlist; i++) {
+        if (!lcopy[i].ObjectType || lcopy[i].Level < 1 || lcopy[i].Level > 4 ||
+            lcopy[i].Level > lcopy[i - 1].Level + 1)
+            return (NTSTATUS_S)0xC000000D;
+    }
+    ac_out priv_res = {};
+    std::vector<DWORD> g_out(nlist);
+    std::vector<NTSTATUS_S> s_out(nlist);
+    for (ULONG i = 0; i < nlist; i++) {
+        const GUID *types[5];
+        int n = 0;
+        for (ULONG j = i + 1, lvl = (ULONG)lcopy[i].Level + 1; j-- > 0 && n < 5; ) {
+            if ((ULONG)lcopy[j].Level < lvl) {
+                types[n++] = &guids[j];
+                lvl = lcopy[j].Level;
+            }
+        }
+        ac_out r = {};
+        access_check(sd, tk, desired, &lmap, self, types, n, r);
+        if (i == 0) priv_res = r;
+        g_out[i] = r.status ? 0u : r.granted;
+        s_out[i] = r.status;
+    }
+    if (!put_privs(priv_res, (DWORD *)privs, plen, privlen)) return (NTSTATUS_S)0xC0000023;
+    memcpy(granted_list, g_out.data(), out_bytes);
+    memcpy(status_list, s_out.data(), out_bytes);
+    return 0;
 }
 /* NtPrivilegeCheck: PrivilegeCheck's NTSTATUS form */
 static WINAPI NTSTATUS_S tt_NtPrivilegeCheck(HANDLE token_h, DWORD *set, BOOLEAN *result)
@@ -1714,6 +1773,15 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (oa && (oa_copy.attrs & 2 /* OBJ_INHERIT */)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return 0;
+}
+
+NTSTATUS_S tt_sec::nt_create_token_impl(HANDLE *out, DWORD access, const void *oa, int token_type,
+                                        const LUID_ *auth_id, const int64_t *expire, const void *user,
+                                        const void *groups, const void *privs, const void *owner,
+                                        const void *primary_group, const void *default_dacl, const void *source)
+{
+    return tt_NtCreateToken(out, access, (const obj_attrs_ *)oa, token_type, auth_id, expire, user,
+                            groups, privs, owner, primary_group, default_dacl, source);
 }
 
 /* NtQuerySecurityAttributesToken: the token's claim attributes (all of them, or those named) as a
