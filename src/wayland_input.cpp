@@ -912,7 +912,8 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     wl.last_serial = serial;
     if (ww) { wl.focus_away = false; __atomic_add_fetch(&wl.focus_epoch, 1, __ATOMIC_RELEASE); }
     if (ww && ww->is_popup) {   /* our grabbing menu has the keyboard: keys still go to its owner */
-        while (ww->is_popup && ww->parent) ww = ww->parent;
+        int depth = 0;
+        while (ww->is_popup && ww->parent && depth++ < 16) ww = ww->parent;
         wl.keyboard_focus = ww;
         tt_wl_unlock();
         clip_set_pending(serial);
@@ -925,6 +926,9 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (was_grabbed) clear_grab_focus_loss_locked();
     struct tt_wl_window *lost_prev = (was_grabbed && prev && prev != ww) ? prev : NULL;
     tt_window *lost_win = lost_prev ? lost_prev->win : NULL;
+    tt_window *dismiss_layer = (lost_prev && lost_prev->is_layer && lost_prev->shown && (!ww || !ww->is_layer)) ? lost_win : NULL;
+    if (dismiss_layer && !pending_layer_leaves.empty())
+        pending_layer_leaves.erase(std::remove(pending_layer_leaves.begin(), pending_layer_leaves.end(), lost_prev), pending_layer_leaves.end());
     if (lost_prev) ksi_focus_lost(lost_prev);
     tt_window *win = (!back && ww) ? ww->win : NULL;
     tt_wl_unlock();
@@ -934,6 +938,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     update_inhibit(ww);
     if (win) tt_user_on_focus(win, true);
     update_constraint();
+    if (dismiss_layer) tt_user_on_popup_done(dismiss_layer);
 }
 void tt_wl::stop_repeat(void) { struct itimerspec its = { 0 }; if (wl.repeat_fd >= 0) timerfd_settime(wl.repeat_fd, 0, &its, NULL); wl.repeat_key = 0; }
 /* Deferred layer-surface dismissals and post-grab focus loss, drained at the end of the event_thread
@@ -986,7 +991,7 @@ static void kb_leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     stop_repeat();
     tt_wl_lock();
     struct tt_wl_window *ww = surface_window(s);
-    if (ww && ww->is_popup) {
+    if (!ww || ww->is_popup) {
         if (ngrab == 0 && keyboard_grabbed_away) mark_grab_focus_loss_locked();
         tt_wl_unlock();
         return;
@@ -1017,9 +1022,14 @@ int tt_wl_test_keyboard(struct tt_wl_window *ww, bool enter)
     struct wl_surface *surf = ww ? ww->surface : NULL;
     uint32_t serial = wl.last_serial;
     tt_wl_unlock();
-    if (!surf) return -1;
-    if (enter) { struct wl_array keys; wl_array_init(&keys); kb_enter(NULL, NULL, serial, surf, &keys); wl_array_release(&keys); }
-    else { kb_leave(NULL, NULL, serial, surf); flush_layer_kb_leaves(); }
+    if (ww && !surf) return -1;
+    if (enter) {
+        if (!surf) return -1;
+        struct wl_array keys; wl_array_init(&keys); kb_enter(NULL, NULL, serial, surf, &keys); wl_array_release(&keys);
+    } else {
+        kb_leave(NULL, NULL, serial, surf);
+        flush_layer_kb_leaves();
+    }
     tt_wl_lock();
     int r = wl.focus_away;
     tt_wl_unlock();

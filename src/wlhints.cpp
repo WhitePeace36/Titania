@@ -219,6 +219,7 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     if (what == 0x49) return hooks_on() ? tt_wl_test_activate(nullptr, 8) : -1;
     tt_window *w = hooks_on() ? tt_window_get(h) : nullptr;
     if (what == 0x4C) return hooks_on() ? tt_wl_test_layer(w ? w->wl : nullptr, 6) : -1;
+    if (what == 0x4F) return hooks_on() ? tt_wl_test_keyboard(nullptr, false) : -1;
     if (what == 0x30 && w) { tt_user_on_pointer_enter(w, true); return 0; }   /* as the backend's wl_pointer.enter on h */
     if (!w || !w->wl) return -1;
     switch (what) {

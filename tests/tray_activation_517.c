@@ -245,6 +245,38 @@ static void test_wayland_tray_popup(HWND tray_hwnd, NOTIFYICONDATAW *d)
         int sub_st = hints(sub, 0x4A);
         CHECK((sub_st & 0x0B) == 0x0B);   /* is_popup | popup!=NULL | parent->is_layer */
 
+        /* Topic 522 R2 (#2): focus moving from a grabbing submenu on a layer-shell tray menu
+         * directly to a non-layer toplevel in the same batch must still dismiss the layer menu. */
+        HWND other = CreateWindowExW(0, L"TrayAct517", L"OtherTop", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                     40, 40, 200, 150, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        CHECK(other != NULL);
+        pump(150);
+        ShowWindow(sub, SW_HIDE);
+        ShowWindow(sub, SW_SHOWNOACTIVATE);
+        for (int i = 0; i < 40 && (hints(sub, 0x4A) & 4) == 0; i++) pump(25);
+        CHECK((hints(sub, 0x4A) & 0x0B) == 0x0B);
+        CHECK((hints(NULL, 0x4C) & 0xFF) >= 1);
+        hints(popup, 12);   /* kb_enter(layer popup) */
+        pump(30);
+        CHECK(hints(popup, 10) == 1);
+        hints(popup, 11);   /* kb_leave(layer popup) while sub holds grab -> keyboard_grabbed_away */
+        CHECK((hints(NULL, 0x4C) & 0x100) != 0);
+        hints(sub, 12);     /* kb_enter(sub) -> walks to layer popup */
+        cancel_modes = 0;
+        CHECK(hints(sub, 0x4E) == 0);   /* popup_done(sub) without flush yet */
+        hints(other, 12);               /* kb_enter(non-layer toplevel) in same batch */
+        pump(100);
+        CHECK(cancel_modes >= 1);       /* layer tray menu received WM_CANCELMODE */
+        CHECK(hints(other, 10) == 1 && hints(popup, 10) == 0);
+        CHECK((hints(NULL, 0x4C) & 0x1FF) == 0);
+        DestroyWindow(other);
+        pump(50);
+        /* Re-show sub for the nested teardown check below */
+        ShowWindow(sub, SW_HIDE);
+        ShowWindow(sub, SW_SHOWNOACTIVATE);
+        for (int i = 0; i < 40 && (hints(sub, 0x4A) & 4) == 0; i++) pump(25);
+        CHECK((hints(sub, 0x4A) & 0x0B) == 0x0B);
+
         /* Topic 522: 2nd-level nested #32768 submenu under layer-shell parent, plus hiding parent
          * layer surface while nested child popups are still active (top-down teardown). */
         HWND sub2 = CreateWindowExW(0, L"#32768", L"", WS_POPUP,

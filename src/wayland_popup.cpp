@@ -307,7 +307,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     embeds_detach(old);   /* embedded children of other processes: their subsurfaces go with it (placed anew on the new one) */
     int lost = (wl.pointer_focus == ww ? 1 : 0) | (wl.keyboard_focus == ww ? 2 : 0);
     if (lost & 1) { wl.pointer_focus = NULL; wl.pointer_serial = 0; wl.buttons_down = 0; }
-    if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); clear_grab_focus_loss_locked(); }
+    if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); if (ngrab == 0) clear_grab_focus_loss_locked(); ksi_focus_lost(ww); }
     wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
     ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL;
@@ -701,6 +701,13 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
         }
     } else if (!show && ww->shown) {
         unmap_child_popups(ww);
+        if (keyboard_grabbed_away && wl.keyboard_focus == ww) {
+            wl.keyboard_focus = NULL;
+            stop_repeat();
+            if (ngrab == 0) clear_grab_focus_loss_locked();
+            ksi_focus_lost(ww);
+            lost |= 2;
+        }
         if (wl.grab_ww == ww) {
             grab_win = ww->win;
             wl.grab_ww = NULL;
@@ -723,7 +730,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             layer_remove(ww);
             if (ww->layer_surf) { zwlr_layer_surface_v1_destroy(ww->layer_surf); ww->layer_surf = NULL; }
             ww->is_layer = false;
-            if (ww->surface) lost = replace_surface(ww, false);
+            if (ww->surface) lost |= replace_surface(ww, false);
             else update_constraint();
         } else {
             if (ww->surface && !queued) { wl_surface_attach(ww->surface, NULL, 0, 0); ww->attached_buf = NULL; wl_surface_commit(ww->surface); }
@@ -733,8 +740,9 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             if (ww->top) { xdg_toplevel_destroy(ww->top); ww->top = NULL; }
             owner_gone(ww);
             if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
-            if (queued) lost = replace_surface(ww, true);
+            if (queued) lost |= replace_surface(ww, true);
             else if (ww->surface) { create_roles(ww); update_constraint(); }
+            else if (lost & 2) update_constraint();
         }
     }
     tt_window *w = ww->win;

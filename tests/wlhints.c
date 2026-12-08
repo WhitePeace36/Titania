@@ -1469,6 +1469,50 @@ static void test_wayland_popup_lifecycle(void)
         pump_for(50);
     }
 
+    /* 5. kb_leave(NULL) after DestroyWindow(popup) releases leaked keyboard focus & grab state (R1 #1) */
+    ShowWindow(p, SW_SHOW);
+    pump_for(200);
+    hints(p, 12);
+    pump_for(50);
+    CHECK(hints(p, 10) == 1);
+    HWND m3 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 80, 80, 120, 100, p, NULL, hi, NULL);
+    CHECK(m3 != NULL);
+    ShowWindow(m3, SW_SHOWNOACTIVATE);
+    pump_for(150);
+    CHECK((hints(NULL, 0x4C) & 0xFF) == 1);
+    hints(p, 11);   /* keyboard_grabbed_away = true */
+    CHECK((hints(NULL, 0x4C) & 0x100) != 0);
+    CHECK(hints(p, 10) == 1);
+    lc_inact = 0;
+    DestroyWindow(m3);   /* destroys popup surface; ngrab -> 0 */
+    CHECK((hints(NULL, 0x4C) & 0xFF) == 0);
+    CHECK(hints(NULL, 0x4F) >= 0);   /* kb_leave(NULL) + flush batch */
+    CHECK((hints(NULL, 0x4C) & 0x1FF) == 0);
+    CHECK(hints(p, 10) == 0);
+    pump_for(100);
+    CHECK(lc_inact >= 1);
+
+    /* 6. ShowWindow(parent, SW_HIDE) while keyboard_grabbed_away clears wl.keyboard_focus immediately (R1 #3) */
+    hints(p, 12);
+    pump_for(50);
+    CHECK(hints(p, 10) == 1);
+    HWND m4 = CreateWindowExW(0, L"#32768", L"", WS_POPUP, 80, 80, 120, 100, p, NULL, hi, NULL);
+    CHECK(m4 != NULL);
+    ShowWindow(m4, SW_SHOWNOACTIVATE);
+    pump_for(150);
+    CHECK((hints(NULL, 0x4C) & 0xFF) == 1);
+    hints(p, 11);   /* keyboard_grabbed_away = true */
+    CHECK((hints(NULL, 0x4C) & 0x100) != 0);
+    CHECK(hints(p, 10) == 1);
+    lc_inact = 0;
+    ShowWindow(p, SW_HIDE);
+    CHECK((hints(m4, 0x4A) & 2) == 0);
+    CHECK((hints(NULL, 0x4C) & 0x1FF) == 0);
+    CHECK(hints(p, 10) == 0);
+    pump_for(100);
+    CHECK(lc_inact >= 1);
+    DestroyWindow(m4);
+
     DestroyWindow(p);
     pump_for(50);
 }
