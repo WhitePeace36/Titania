@@ -207,7 +207,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   are cut until they only meet in end points, a sweep labels them with both winding numbers, and the edges
   around the result are followed into simple loops (lines only, no Beziers). `Tessellate` cuts the result into
   x-monotone pieces and those into triangles, without new points. Limits: 2^20 edges after cutting (about
-  140 MB) and about a second of comparisons, then `E_OUTOFMEMORY`; a point that is not finite is
+  140 MB; on i386 2^18) and about a second of work, then `E_OUTOFMEMORY`; a point that is not finite is
   `D2DERR_BAD_NUMBER`. Tested in `tests/d2d1_geom.c`.
 - **Meshes** (`d2d1_mesh.cpp`): `FillMesh` needs the aliased mode (`D2DERR_WRONG_STATE` otherwise). The
   triangles are counted per pixel on the CPU; where n of them overlap the brush is blended n times, as

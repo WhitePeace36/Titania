@@ -636,7 +636,7 @@ struct StrokeStyle final : tt::Com<StrokeStyle, ID2D1StrokeStyle1> {
 bool stroke_props_of(ID2D1StrokeStyle *s, StrokeProps *out)
 {
     StrokeStyle *st = nullptr;
-    if (!s || FAILED(s->QueryInterface(IID_TT_D2D1StrokeStyle, (void **)&st))) return false;
+    if (!s || FAILED(s->QueryInterface(IID_TT_D2D1StrokeStyle, (void **)&st)) || !st) return false;
     *out = st->p;
     st->Release();
     return true;

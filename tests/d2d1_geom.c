@@ -174,6 +174,11 @@ static void WINAPI foreign_call(void *t) { (void)t; ok(0, "a method of a foreign
 static const void *foreign_vt[] = { foreign_qi, foreign_addref, foreign_release, F4, F4, F4, F4 };
 static const void **foreign_obj = foreign_vt;
 
+/* one that says S_OK to everything and gives nothing */
+static HRESULT WINAPI liar_qi(void *t, REFIID iid, void **out) { (void)t; (void)iid; *out = NULL; return S_OK; }
+static const void *liar_vt[] = { liar_qi, foreign_addref, foreign_release, F4, F4, F4, F4 };
+static const void **liar_obj = liar_vt;
+
 static ID2D1Geometry *open_path(void)
 {
     ID2D1PathGeometry *g = NULL;
@@ -278,6 +283,7 @@ static void test_combine(void)
     ok_fails(combine(open, a, D2D1_COMBINE_MODE_UNION, NULL), D2DERR_WRONG_STATE);
     ok_fails(combine(a, other, D2D1_COMBINE_MODE_UNION, NULL), D2DERR_WRONG_FACTORY);
     ok_fails(combine(a, (ID2D1Geometry *)&foreign_obj, D2D1_COMBINE_MODE_UNION, NULL), E_INVALIDARG);
+    ok_fails(combine(a, (ID2D1Geometry *)&liar_obj, D2D1_COMBINE_MODE_UNION, NULL), E_INVALIDARG);
     ok(foreign_refs == 1, "the foreign object has %d references", foreign_refs);
 
     ID2D1Geometry *done[] = { a, b, c, d, e, G(ring), c1, c2, all, far_, nan_, inf, open, other };
@@ -665,6 +671,19 @@ static void test_mesh_object(ID2D1RenderTarget *rt)
     ok(hr == D2DERR_WRONG_STATE && !s2, "Open after Close: %#lx %p", hr, s2);
     ok(REL(m) == 0, "the mesh is still referenced");
 }
+/* a brush of the program's around a real one, which releases the last reference to the mesh being drawn */
+static ID2D1Mesh *victim;
+static ID2D1Brush *inner;
+static int victim_refs = -1;
+static HRESULT WINAPI evil_qi(void *t, REFIID iid, void **out)
+{
+    (void)t;
+    if (victim) victim_refs = REL(victim);
+    victim = NULL;
+    return IUnknown_QueryInterface((IUnknown *)inner, iid, out);
+}
+static const void *evil_vt[] = { evil_qi, foreign_addref, foreign_release, F4, F4 };
+static const void **evil_obj = evil_vt;
 static void test_mesh(void)
 {
     /* a square of two triangles that turn opposite ways */
@@ -717,6 +736,8 @@ static void test_mesh(void)
     ok(hr == E_INVALIDARG, "no mesh: %#lx", hr);
     hr = draw(rt, (ID2D1Mesh *)&foreign_obj, F, D2D1_ANTIALIAS_MODE_ALIASED);
     ok(hr == E_INVALIDARG && foreign_refs == 1, "foreign mesh: %#lx, %d references", hr, foreign_refs);
+    hr = draw(rt, (ID2D1Mesh *)&liar_obj, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == E_INVALIDARG, "QueryInterface without an object: %#lx", hr);
     hr = draw(rt, m, NULL, D2D1_ANTIALIAS_MODE_ALIASED);
     ok(hr == E_INVALIDARG, "no brush: %#lx", hr);
     ID2D1Mesh *m2 = mesh(rt2, square, 2);
@@ -738,6 +759,24 @@ static void test_mesh(void)
     hr = m2->lpVtbl->Open(m2, &s);
     ok(hr == D2DERR_WRONG_STATE && !s, "Open after that: %#lx", hr);
     REL(m2);
+    REL(m);
+    victim = mesh(rt, square, 2);
+    inner = F;
+    hr = draw(rt, victim, (ID2D1Brush *)&evil_obj, D2D1_ANTIALIAS_MODE_ALIASED);
+    readback(tex);
+    ok(hr == S_OK && victim_refs == 1 && red(20, 20) == 255, "mesh released while it is drawn: %#lx, %d references, %d", hr, victim_refs, red(20, 20));
+    /* more triangles than any process has: Close fails, and the mesh cannot be drawn */
+    rt->lpVtbl->CreateMesh(rt, &m);
+    m->lpVtbl->Open(m, &s);
+    s->lpVtbl->AddTriangles(s, square, 2);
+    s->lpVtbl->AddTriangles(s, square, 0xffffffff);
+    hr = s->lpVtbl->Close(s);
+    ok(hr == E_OUTOFMEMORY, "4 billion triangles: %#lx", hr);
+    hr = s->lpVtbl->Close(s);
+    ok(hr == D2DERR_WRONG_STATE, "Close after that: %#lx", hr);
+    REL(s);
+    hr = draw(rt, m, F, D2D1_ANTIALIAS_MODE_ALIASED);
+    ok(hr == D2DERR_WRONG_STATE, "draw after that: %#lx", hr);
     REL(m);
 
     /* every triangle is drawn for itself */

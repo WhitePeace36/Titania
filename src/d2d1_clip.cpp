@@ -179,6 +179,7 @@ HRESULT Arrangement::cut(bool *changed)
 {
     struct Box { int64_t lo, hi, lo2, hi2; uint32_t seg; };
     struct Cut { uint32_t seg; double at; GP p; };
+    work += segs.size() * 64;   /* sorting and merging */
     /* sweep along the axis on which the edges are shorter: fewer overlap at a time */
     double sx = 0, sy = 0;
     for (const Seg &s : segs) { sx += (double)(s.b.x - s.a.x); sy += fabs((double)(s.b.y - s.a.y)); }

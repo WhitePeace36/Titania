@@ -1358,16 +1358,19 @@ template <class I> struct RTFront : I {
     void WINAPI FillMesh(tt::IUnknown *mesh, ID2D1Brush *b) override
     {
         RTL;
-        const std::vector<D2D1_TRIANGLE> *t = nullptr;
-        HRESULT hr = mesh_triangles(mesh, r->factory, &t);
+        MeshTriangles t;
+        HRESULT hr = mesh_triangles(mesh, r->factory, t);
         if (SUCCEEDED(hr) && r->aa != D2D1_ANTIALIAS_MODE_ALIASED) hr = D2DERR_WRONG_STATE;   /* documented: only aliased */
         if (FAILED(hr)) { r->set_error(hr); return; }
         if (!r->can_draw()) return;
         Params p; void *srv, *samp;
         ClipInfo ci;
         Mask count, m;
-        if (!r->setup_brush(b, p, &srv, &samp) || !r->clip_info(ci, false) || !rasterize_triangles(*t, r->dev_xf(), ci.sc, count)) return;
-        for (int layer = 0; mask_layer(count, layer, m); layer++) r->draw_mask(p, srv, samp, ci, m);
+        if (!r->setup_brush(b, p, &srv, &samp) || !r->clip_info(ci, false)) return;
+        for (int layer = 0, n = rasterize_triangles(t, r->dev_xf(), ci.sc, count); layer < n; layer++) {
+            mask_layer(count, layer, m);
+            r->draw_mask(p, srv, samp, ci, m);
+        }
     }
     void WINAPI FillOpacityMask(ID2D1Bitmap *mask, ID2D1Brush *b, UINT32 content, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
     {

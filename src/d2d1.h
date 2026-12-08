@@ -275,7 +275,7 @@ void flatten(const Path &p, const Mat &m, float tol, std::vector<Poly> &out, boo
 /* boolean operations (src/d2d1_clip.cpp). The result: closed loops that do not cross themselves or each other,
  * counterclockwise (y points down), holes clockwise, so both fill modes give the same area. D2DERR_BAD_NUMBER: a point is not
  * finite; E_OUTOFMEMORY: too many points or crossings */
-constexpr size_t MAX_CLIP_POINTS = 1u << 20;
+constexpr size_t MAX_CLIP_POINTS = sizeof(void *) == 4 ? 1u << 18 : 1u << 20;   /* a 32-bit process may not have more than about 35 MB left */
 struct Filled { std::vector<Poly> polys; bool nonzero = false; };
 HRESULT combine(const Filled &a, const Filled *b, UINT32 mode, std::vector<Poly> &out);   /* b NULL: a alone (union) */
 HRESULT compare(const Filled &a, const Filled &b, UINT32 *relation);   /* D2D1_GEOMETRY_RELATION of a to b */
@@ -302,9 +302,10 @@ bool rasterize(const std::vector<Poly> &polys, bool nonzero, const IRect &clip, 
 /* meshes (src/d2d1_mesh.cpp) */
 struct Factory;
 HRESULT create_mesh(Factory *f, tt::IUnknown **out);
-HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, const std::vector<D2D1_TRIANGLE> **out);   /* fails for what is not a closed mesh of f */
-bool rasterize_triangles(const std::vector<D2D1_TRIANGLE> &triangles, const Mat &m, const IRect &clip, Mask &count);   /* aliased; how many triangles cover each pixel */
-bool mask_layer(const Mask &count, int layer, Mask &out);   /* where the count is above layer; false: nowhere */
+struct MeshTriangles { tt::ComPtr<tt::IUnknown> keep; const D2D1_TRIANGLE *t = nullptr; size_t n = 0; };   /* keep: the mesh, referenced */
+HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out);   /* fails for what is not a closed mesh of f */
+int rasterize_triangles(const MeshTriangles &mesh, const Mat &m, const IRect &clip, Mask &count);   /* aliased; how many triangles cover each pixel. Returns the highest count */
+void mask_layer(const Mask &count, int layer, Mask &out);   /* where the count is above layer (which must be below the highest) */
 
 /* bounds and hit tests */
 void poly_bounds(const std::vector<Poly> &polys, D2D1_RECT_F *r);
