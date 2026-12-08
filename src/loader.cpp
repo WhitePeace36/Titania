@@ -504,24 +504,33 @@ static bool shcore_dpi_name(const char *n)
     return !strcmp(n, "GetDpiForMonitor") || !strcmp(n, "GetScaleFactorForMonitor") ||
            !strcmp(n, "SetProcessDpiAwareness") || !strcmp(n, "GetProcessDpiAwareness");
 }
-static bool shcore_shlwapi_name(const char *n)
+/* Windows 8.1+: the code of these is in shcore; shlwapi exports them as forwarders (so both DLLs give one address) */
+static bool shlwapi_fwd_shcore_name(const char *n)
 {
     static const char *const exact[] = {
         "SHCreateStreamOnFileA", "SHCreateStreamOnFileW", "SHCreateStreamOnFileEx", "SHCreateMemStream",
         "SHOpenRegStreamA", "SHOpenRegStreamW", "SHOpenRegStream2A", "SHOpenRegStream2W",
-        "SHRegDuplicateHKey", "SHStrDupA", "SHStrDupW",
-        "SHUnicodeToAnsi", "SHAnsiToUnicode", "SHUnicodeToUnicode", "SHAnsiToAnsi",
-        "SHCopyKeyA", "SHCopyKeyW", "SHDeleteKeyA", "SHDeleteKeyW", "SHDeleteValueA", "SHDeleteValueW",
-        "SHGetValueA", "SHGetValueW", "SHSetValueA", "SHSetValueW", "SHQueryValueExA", "SHQueryValueExW",
-        "SHEnumKeyExA", "SHEnumKeyExW", "SHEnumValueA", "SHEnumValueW", "SHQueryInfoKeyA", "SHQueryInfoKeyW",
-        "IStream_Read", "IStream_Write", "IStream_Reset", "IStream_Size", "IStream_ReadPidl", "IStream_WritePidl",
+        "SHUnicodeToUnicode", "SHAnsiToAnsi", "SHCopyKeyA", "SHCopyKeyW", "SHDeleteKeyA", "SHDeleteKeyW",
+        "SHEnumKeyExA", "SHEnumKeyExW", "SHEnumValueA", "SHEnumValueW",
+        "IStream_Read", "IStream_Write", "IStream_Reset", "IStream_Size",
         "IUnknown_AtomicRelease", "IUnknown_GetSite", "IUnknown_QueryService", "IUnknown_Set", "IUnknown_SetSite",
         "SHCreateThread", "SHCreateThreadRef", "SHGetThreadRef", "SHSetThreadRef", "SHReleaseThreadRef",
         "IsOS", "SHDeleteEmptyKeyA", "SHDeleteEmptyKeyW", "SHRegGetIntW",
-        "SHRegGetPathA", "SHRegGetPathW", "SHRegGetValueA", "SHRegGetValueW", "SHRegSetPathA", "SHRegSetPathW",
     };
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
+}
+/* shcore's exports whose tables are shlwapi's: the forwarded ones and those both DLLs export as functions of their own */
+static bool shcore_shlwapi_name(const char *n)
+{
+    static const char *const both[] = {
+        "SHRegDuplicateHKey", "SHStrDupA", "SHStrDupW", "SHUnicodeToAnsi", "SHAnsiToUnicode",
+        "SHDeleteValueA", "SHDeleteValueW", "SHGetValueA", "SHGetValueW", "SHSetValueA", "SHSetValueW",
+        "SHQueryValueExA", "SHQueryValueExW", "SHQueryInfoKeyA", "SHQueryInfoKeyW", "IStream_ReadPidl", "IStream_WritePidl",
+        "SHRegGetPathA", "SHRegGetPathW", "SHRegGetValueA", "SHRegGetValueW", "SHRegSetPathA", "SHRegSetPathW",
+    };
+    for (const char *e : both) if (!strcmp(n, e)) return true;
+    return shlwapi_fwd_shcore_name(n);
 }
 static bool shcore_shell32_name(const char *n)
 {
@@ -868,9 +877,11 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
         if (!strcmp(name, "DelayLoadFailureHook")) return "KERNEL32.DelayLoadFailureHook";
         if (!strcmp(name, "_SHGetInstanceExplorer")) return "SHCORE.GetProcessReference";
         if (!strcmp(name, "wvsprintfWrapW")) return "USER32.wvsprintfW";
+        if (shlwapi_fwd_shcore_name(name)) return join_str(buf, bufsz, "SHCORE.", name);
     } else if (!strcmp(lname, "shell32")) {
         if (!strcmp(name, "SHGetInstanceExplorer")) return "SHCORE.GetProcessReference";
         if (!strcmp(name, "SHSetInstanceExplorer")) return "SHCORE.SetProcessReference";
+        if (shcore_shell32_name(name)) return join_str(buf, bufsz, "SHCORE.", name);
     } else if (!strcmp(lname, "icmp")) {
         return join_str(buf, bufsz, "IPHLPAPI.", name);
     } else if (!strcmp(lname, "synchronization")) {

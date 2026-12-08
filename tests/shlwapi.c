@@ -2006,6 +2006,22 @@ static void test_misc_helpers(void)
         CHECK(pCreateRef && pSetRef && pReleaseRef && pGetThreadRef && pSetProc && pGetProc);
         CHECK(GetProcAddress(shc, "SHCreateThreadRef") == (FARPROC)pCreateRef && GetProcAddress(shl, "_SHGetInstanceExplorer") == (FARPROC)pGetProc);
         CHECK(GetProcAddress(GetModuleHandleA("shell32.dll") ? GetModuleHandleA("shell32.dll") : LoadLibraryA("shell32.dll"), "SHGetInstanceExplorer") == (FARPROC)pGetProc);
+        /* the same for every function whose code is in shcore (bug: each DLL gave an address of its own) */
+        static const char *const fwd[] = {
+            "SHCreateStreamOnFileA", "SHCreateStreamOnFileW", "SHCreateStreamOnFileEx", "SHCreateMemStream", "SHOpenRegStreamA", "SHOpenRegStreamW",
+            "SHOpenRegStream2A", "SHOpenRegStream2W", "SHUnicodeToUnicode", "SHAnsiToAnsi", "SHCopyKeyA", "SHCopyKeyW", "SHDeleteKeyA", "SHDeleteKeyW",
+            "SHEnumKeyExA", "SHEnumKeyExW", "SHEnumValueA", "SHEnumValueW", "IStream_Read", "IStream_Write", "IStream_Reset", "IStream_Size",
+            "IUnknown_AtomicRelease", "IUnknown_GetSite", "IUnknown_QueryService", "IUnknown_Set", "IUnknown_SetSite", "SHCreateThread",
+            "SHCreateThreadRef", "SHGetThreadRef", "SHSetThreadRef", "SHReleaseThreadRef", "IsOS", "SHDeleteEmptyKeyA", "SHDeleteEmptyKeyW", "SHRegGetIntW" };
+        for (size_t i = 0; i < sizeof fwd / sizeof *fwd; i++) {
+            FARPROC a = GetProcAddress(shl, fwd[i]), b = GetProcAddress(shc, fwd[i]);
+            if (!a || a != b) { printf("FAIL %s: shlwapi %p, shcore %p\n", fwd[i], (void *)a, (void *)b); fails++; }
+        }
+        static const char *const fwd32[] = { "CommandLineToArgvW", "GetCurrentProcessExplicitAppUserModelID", "SetCurrentProcessExplicitAppUserModelID" };
+        for (size_t i = 0; i < sizeof fwd32 / sizeof *fwd32; i++) {
+            FARPROC a = GetProcAddress(GetModuleHandleA("shell32.dll"), fwd32[i]), b = GetProcAddress(shc, fwd32[i]);
+            if (!a || a != b) { printf("FAIL %s: shell32 %p, shcore %p\n", fwd32[i], (void *)a, (void *)b); fails++; }
+        }
         if (pCreateRef && pSetRef && pReleaseRef && pGetThreadRef && pSetProc && pGetProc) {
             LONG tc = 0xdead, pc = 0xdead; IUnknown *tobj = NULL, *pobj = NULL, *u;
             /* SHCreateThreadRef / SHGetThreadRef / SHSetThreadRef / SHReleaseThreadRef (Wine's thread.c) */
