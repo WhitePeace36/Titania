@@ -18,6 +18,10 @@
 #include <d3d12.h>
 #include <d3d11_4.h>
 __CRT_UUID_DECL(IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0)   /* missing in mingw's dcomp.h */
+__CRT_UUID_DECL(IDCompositionEffect, 0xec81b08f, 0xbfcb, 0x4e8d, 0xb1, 0x93, 0xa9, 0x15, 0x58, 0x79, 0x99, 0xe8)
+__CRT_UUID_DECL(IDCompositionTransform3D, 0x71185722, 0x246b, 0x41f2, 0xaa, 0xd1, 0x04, 0x43, 0xf7, 0xf4, 0xbf, 0xc2)
+__CRT_UUID_DECL(IDCompositionTransform, 0xfd55faa7, 0x37e0, 0x4c20, 0x95, 0xd2, 0x9b, 0xe4, 0x5b, 0xc3, 0x3f, 0x55)
+__CRT_UUID_DECL(IDCompositionScaleTransform, 0x71fde914, 0x40ef, 0x45ef, 0xbd, 0x51, 0x68, 0xb0, 0x37, 0xc3, 0x39, 0xf9)
 static_assert(sizeof(DXGI_FRAME_STATISTICS) == 32 && alignof(DXGI_FRAME_STATISTICS) == 8 &&
               __builtin_offsetof(DXGI_FRAME_STATISTICS, SyncQPCTime) == 16 &&
               __builtin_offsetof(DXGI_FRAME_STATISTICS, SyncGPUTime) == 24);
@@ -137,10 +141,10 @@ static void test_api(HWND w, HWND w2)
     IDCompositionSurface *s = (IDCompositionSurface *)1;
     CHECK_HR(d->CreateSurface(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
     CHECK(s == NULL);
-    /* not implemented, honestly: transforms and animations as objects */
-    IDCompositionTranslateTransform *tr = (IDCompositionTranslateTransform *)1;
-    CHECK_HR(d->CreateTranslateTransform(&tr), E_NOTIMPL);
-    CHECK(tr == NULL);
+    /* not implemented, honestly */
+    IDCompositionAnimation *an = (IDCompositionAnimation *)1;
+    CHECK_HR(d->CreateAnimation(&an), E_NOTIMPL);
+    CHECK(an == NULL);
     CHECK_HR(d->Commit(), S_OK);   /* nothing to show */
     a->Release(); b->Release(); c->Release(); t->Release();
     if (d3) d3->Release();
@@ -402,6 +406,165 @@ static void test_d3d12(IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &sd0, IDC
     dev->Release();
 }
 static long long (WINAPI *hook_fn)(int);
+
+/* ---- what is composed, read back from Titania's copy of the last composed frame (test hook) */
+static bool near_px(int x, int y, unsigned want, int tol, int line)
+{
+    long long v = hook_fn(0x40000000 | y << 14 | x);
+    for (int i = 0; i < 24; i += 8) if (v < 0 || abs((int)(v >> i & 255) - (int)(want >> i & 255)) > tol) {
+        printf("FAIL line %d: pixel %d,%d is %06llx, want %06x\n", line, x, y, v & 0xFFFFFF, want); fails++;
+        return false;
+    }
+    return true;
+}
+#define PX(x, y, want) near_px(x, y, want, 3, __LINE__)
+static const float NAN_ = __builtin_nanf(""), INF_ = __builtin_inff();
+struct Shown {   /* a window of 400x300 (black) and its tree: a 100x60 visual v (white with a red left half) under root */
+    ID3D11Device *dev; ID3D11DeviceContext *ctx; IDCompositionDesktopDevice *d;
+    HWND w; IDCompositionTarget *t; IDCompositionVisual2 *root, *v; IDCompositionSurface *s;
+    IDCompositionSurface *surface(int w_, int h_, float r, float g, float b, int redw = 0)
+    {
+        IDCompositionSurface *o = NULL; ID3D11Texture2D *tex = NULL; POINT off;
+        CHECK_HR(d->CreateSurface(w_, h_, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &o), S_OK);
+        if (!o) ExitProcess(1);
+        CHECK_HR(o->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+        if (tex) {
+            clear(dev, ctx, tex, r, g, b);
+            if (redw) { unsigned *p = (unsigned *)malloc(redw * h_ * 4); for (int i = 0; i < redw * h_; i++) p[i] = 0xFFFF0000; D3D11_BOX bx = { 0, 0, 0, (UINT)redw, (UINT)h_, 1 }; ctx->UpdateSubresource(tex, 0, &bx, p, redw * 4, 0); free(p); }
+            tex->Release();
+        }
+        CHECK_HR(o->EndDraw(), S_OK);
+        return o;
+    }
+    bool open(ID3D11Device *dev_, ID3D11DeviceContext *ctx_, IDCompositionDesktopDevice *d_)
+    {
+        dev = dev_; ctx = ctx_; d = d_; t = NULL; root = v = NULL;
+        RECT rr = { 0, 0, 400, 300 }; AdjustWindowRect(&rr, WS_OVERLAPPEDWINDOW, FALSE);
+        w = CreateWindowW(L"dcomptest", L"objects", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60, 60, rr.right - rr.left, rr.bottom - rr.top, NULL, NULL, GetModuleHandleW(NULL), NULL);
+        pump(100);
+        CHECK_HR(d->CreateTargetForHwnd(w, TRUE, &t), S_OK);
+        CHECK_HR(d->CreateVisual(&root), S_OK); CHECK_HR(d->CreateVisual(&v), S_OK);
+        if (!t || !root || !v) { fails++; return false; }
+        s = surface(100, 60, 1, 1, 1, 50);
+        CHECK_HR(v->SetContent(s), S_OK);
+        CHECK_HR(root->AddVisual(v, FALSE, NULL), S_OK);
+        CHECK_HR(t->SetRoot(root), S_OK);
+        hook_fn(3);
+        return true;
+    }
+    void close()
+    {
+        hook_fn(4);
+        CHECK_HR(t->SetRoot(NULL), S_OK);
+        CHECK_HR(d->Commit(), S_OK);
+        t->Release(); root->Release(); v->Release(); s->Release();
+        DestroyWindow(w);
+    }
+};
+/* IDCompositionTransform objects: what they take, and where a visual ends up with them */
+static void test_transforms(Shown &o, IDCompositionDesktopDevice *other)
+{
+    IDCompositionDesktopDevice *d = o.d; IDCompositionVisual2 *v = o.v;
+    IDCompositionTranslateTransform *tr = NULL; IDCompositionScaleTransform *sc = NULL; IDCompositionRotateTransform *ro = NULL;
+    IDCompositionSkewTransform *sk = NULL; IDCompositionMatrixTransform *mx = NULL, *mx2 = NULL;
+    CHECK_HR(d->CreateTranslateTransform(NULL), E_INVALIDARG);
+    CHECK_HR(d->CreateTranslateTransform(&tr), S_OK); CHECK_HR(d->CreateScaleTransform(&sc), S_OK); CHECK_HR(d->CreateRotateTransform(&ro), S_OK);
+    CHECK_HR(d->CreateSkewTransform(&sk), S_OK); CHECK_HR(d->CreateMatrixTransform(&mx), S_OK); CHECK_HR(other->CreateMatrixTransform(&mx2), S_OK);
+    if (!tr || !sc || !ro || !sk || !mx || !mx2) return;
+    /* a transform is an effect, a 3D transform and a 2D one, but no other kind */
+    IUnknown *q = NULL;
+    CHECK_HR(tr->QueryInterface(__uuidof(IDCompositionTransform), (void **)&q), S_OK); if (q) q->Release();
+    CHECK_HR(tr->QueryInterface(__uuidof(IDCompositionEffect), (void **)&q), S_OK); if (q) q->Release();
+    CHECK_HR(tr->QueryInterface(__uuidof(IDCompositionTransform3D), (void **)&q), S_OK); if (q) q->Release();
+    CHECK_HR(tr->QueryInterface(__uuidof(IDCompositionScaleTransform), (void **)&q), E_NOINTERFACE);
+    CHECK(q == NULL);
+    /* values: no NaN, no infinity; matrix elements in range */
+    CHECK_HR(tr->SetOffsetX(NAN_), E_INVALIDARG); CHECK_HR(sc->SetScaleY(INF_), E_INVALIDARG); CHECK_HR(ro->SetAngle(-INF_), E_INVALIDARG);
+    CHECK_HR(v->SetOffsetX(NAN_), E_INVALIDARG);
+    D2D_MATRIX_3X2_F bad = { { { 1, 0, 0, NAN_, 0, 0 } } };
+    CHECK_HR(mx->SetMatrix(bad), E_INVALIDARG); CHECK_HR(v->SetTransform(bad), E_INVALIDARG);
+    CHECK_HR(mx->SetMatrixElement(3, 0, 1.0f), E_INVALIDARG); CHECK_HR(mx->SetMatrixElement(0, 2, 1.0f), E_INVALIDARG); CHECK_HR(mx->SetMatrixElement(-1, 0, 1.0f), E_INVALIDARG);
+    /* objects: another device's, or no transform at all */
+    CHECK_HR(v->SetTransform(mx2), E_INVALIDARG);
+    CHECK_HR(v->SetTransform((IDCompositionTransform *)v), E_INVALIDARG);
+    IDCompositionTransform *g = (IDCompositionTransform *)1, *g2 = NULL;
+    IDCompositionTransform *in[3] = { sc, NULL, tr };
+    CHECK_HR(d->CreateTransformGroup(in, 3, &g), E_INVALIDARG);
+    CHECK(g == NULL);
+    in[1] = mx2; CHECK_HR(d->CreateTransformGroup(in, 3, &g), E_INVALIDARG);
+    CHECK_HR(d->CreateTransformGroup(NULL, 1, &g), E_INVALIDARG);
+    CHECK_HR(d->CreateTransformGroup(in, 1, NULL), E_INVALIDARG);
+
+    /* plain translation; nothing changes before the Commit */
+    CHECK_HR(tr->SetOffsetX(30.0f), S_OK); CHECK_HR(tr->SetOffsetY(40.0f), S_OK);
+    CHECK_HR(v->SetTransform(tr), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(30, 40, 0xFF0000); PX(79, 99, 0xFF0000); PX(80, 99, 0xFFFFFF); PX(129, 99, 0xFFFFFF); PX(130, 99, 0); PX(29, 40, 0); PX(30, 100, 0);
+    long long n0 = hook_fn(0) & 0xFFFFFFFF;
+    CHECK_HR(tr->SetOffsetX(200.0f), S_OK);   /* the visual uses it: the next Commit shows it */
+    PX(30, 40, 0xFF0000);
+    CHECK((hook_fn(0) & 0xFFFFFFFF) == n0);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(30, 40, 0); PX(200, 40, 0xFF0000); PX(299, 99, 0xFFFFFF); PX(300, 99, 0);
+    /* the offset comes after the transform */
+    CHECK_HR(sc->SetScaleX(2.0f), S_OK); CHECK_HR(sc->SetScaleY(0.5f), S_OK); CHECK_HR(sc->SetCenterX(50.0f), S_OK); CHECK_HR(sc->SetCenterY(30.0f), S_OK);
+    CHECK_HR(v->SetTransform(sc), S_OK); CHECK_HR(v->SetOffsetX(100.0f), S_OK); CHECK_HR(v->SetOffsetY(50.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);   /* 100x60 about 50,30: -50..150 x 15..45, moved by 100,50 */
+    PX(52, 67, 0xFF0000); PX(145, 92, 0xFF0000); PX(155, 92, 0xFFFFFF); PX(247, 67, 0xFFFFFF); PX(48, 80, 0); PX(252, 80, 0); PX(100, 62, 0); PX(100, 97, 0);
+    /* 90 degrees clockwise about the visual's corner: x goes down, y to the left */
+    CHECK_HR(ro->SetAngle(90.0f), S_OK);
+    CHECK_HR(v->SetTransform(ro), S_OK); CHECK_HR(v->SetOffsetX(200.0f), S_OK); CHECK_HR(v->SetOffsetY(100.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(199, 100, 0xFF0000); PX(140, 145, 0xFF0000); PX(140, 155, 0xFFFFFF); PX(199, 199, 0xFFFFFF); PX(199, 200, 0); PX(139, 120, 0); PX(200, 120, 0);
+    /* skew: x moves by tan(45) * y */
+    CHECK_HR(sk->SetAngleX(45.0f), S_OK);
+    CHECK_HR(v->SetTransform(sk), S_OK); CHECK_HR(v->SetOffsetX(0.0f), S_OK); CHECK_HR(v->SetOffsetY(0.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(3, 1, 0xFF0000); PX(3, 10, 0); PX(98, 10, 0xFFFFFF); PX(108, 10, 0xFFFFFF); PX(112, 10, 0); PX(45, 50, 0); PX(55, 50, 0xFF0000); PX(148, 50, 0xFFFFFF);
+    /* a matrix and its elements */
+    D2D_MATRIX_3X2_F m = { { { 1, 0, 0, 1, 10, 20 } } };
+    CHECK_HR(mx->SetMatrix(m), S_OK); CHECK_HR(mx->SetMatrixElement(2, 0, 250.0f), S_OK);
+    CHECK_HR(v->SetTransform(mx), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(250, 20, 0xFF0000); PX(349, 79, 0xFFFFFF); PX(249, 20, 0); PX(250, 19, 0);
+    /* a group applies its members in their order: scaled by 2 about 0,0, then moved by 100,0; members may repeat */
+    CHECK_HR(sc->SetScaleY(2.0f), S_OK); CHECK_HR(sc->SetCenterX(0.0f), S_OK); CHECK_HR(sc->SetCenterY(0.0f), S_OK);
+    CHECK_HR(tr->SetOffsetX(50.0f), S_OK); CHECK_HR(tr->SetOffsetY(0.0f), S_OK);
+    IDCompositionTransform *in2[3] = { sc, tr, tr };
+    CHECK_HR(d->CreateTransformGroup(in2, 3, &g), S_OK);
+    CHECK_HR(v->SetTransform(g), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(102, 2, 0xFF0000); PX(198, 118, 0xFF0000); PX(202, 2, 0xFFFFFF); PX(298, 118, 0xFFFFFF); PX(98, 2, 0); PX(302, 2, 0); PX(102, 122, 0);
+    CHECK_HR(tr->SetOffsetX(25.0f), S_OK);   /* a member's change reaches the group */
+    tr->Release(); sc->Release();            /* (the group keeps its members) */
+    CHECK_HR(d->Commit(), S_OK);
+    PX(52, 2, 0xFF0000); PX(252, 2, 0);
+    /* groups of groups, each the same one twice: 2^60 paths to one object, one matrix each */
+    CHECK_HR(ro->SetAngle(0.0f), S_OK);
+    g2 = ro; g2->AddRef();
+    for (int i = 0; i < 60 && g2; i++) { IDCompositionTransform *two[2] = { g2, g2 }, *n = NULL; CHECK_HR(d->CreateTransformGroup(two, 2, &n), S_OK); g2->Release(); g2 = n; }
+    CHECK_HR(v->SetTransform(g2), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(0, 0, 0xFF0000); PX(99, 59, 0xFFFFFF); PX(100, 59, 0);
+    HRESULT hr = S_OK; int deep = 0;
+    for (; deep < 5000 && hr == S_OK; deep++) { IDCompositionTransform *n = NULL; hr = d->CreateTransformGroup(&g2, 1, &n); if (n) { g2->Release(); g2 = n; } }
+    CHECK(hr == E_INVALIDARG && deep < 5000);   /* nested without end: refused, no stack overflow */
+    /* none: the identity again; the program's references were the last */
+    CHECK_HR(v->SetTransform((IDCompositionTransform *)NULL), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(0, 0, 0xFF0000); PX(99, 59, 0xFFFFFF);
+    CHECK(g2->Release() == 0); CHECK(g->Release() == 0); CHECK(ro->Release() == 0); CHECK(sk->Release() == 0); CHECK(mx->Release() == 0); CHECK(mx2->Release() == 0);
+}
+/* objects set on visuals (needs the test hook: the composed pixels) */
+static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDCompositionDesktopDevice *d)
+{
+    IDCompositionDesktopDevice *other = NULL; Shown o;
+    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&other), S_OK);
+    if (!other || !o.open(dev, ctx, d)) return;
+    test_transforms(o, other);
+    o.close();
+    other->Release();
+}
 /* review 107 R-L8: Present's flags as DXGI checks them */
 static void test_present_flags(IDXGISwapChain1 *sc)
 {
@@ -648,6 +811,7 @@ int main(int argc, char **argv)
     bb = NULL;
     test_present_flags(sc);
     if (hook() >= 0) test_threads(d, sc, kid, w);
+    if (hook() >= 0) test_objects(dev, ctx, d);
     test_d3d12(fac, sd, d);
     /* the swapchain is no visual's content any more: it presents as before (nothing shown) */
     CHECK_HR(root->SetContent(NULL), S_OK);

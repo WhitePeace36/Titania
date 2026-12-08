@@ -19,12 +19,12 @@
  * at the first DComp device (a load-time import: Chromium and ANGLE make the device first). D3D12 command
  * queues get a swapchain of their own (D12: copied into a window swapchain of the queue's). Composing uses the content device's immediate context: Commit
  * on the rendering thread, or with multithread protection on (ID3D11Multithread), as for any D3D11 use.
- * Composition (below, "composition"): 2D affine transforms and offsets, rectangle clips (as bounding boxes in
- * the target; IDCompositionRectangleClip objects without rounded corners), inherited opacity, premultiplied
- * alpha, the visual order of AddVisual; copies where they suffice, quads drawn otherwise. Not done: 3D
- * transforms, effects, animations. Changes apply when composed (Commit or a present of a swapchain shown),
- * not strictly at the Commit that made them.
- * Honest E_NOTIMPL: transform, effect and animation objects, surface factories, CreateSurfaceFromHandle/
+ * Composition (below, "composition"): a Commit takes a snapshot of its targets' trees (Scene), which is what every
+ * compose until the next Commit shows; the pixels of surfaces are not part of it (EndDraw's are shown by any
+ * compose). 2D transforms (matrices and transform objects, dcomp_xform.inc) and offsets, rectangle clips (as
+ * bounding boxes in the target, without rounded corners), inherited opacity, premultiplied alpha, the visual
+ * order of AddVisual; copies where they suffice, quads drawn otherwise. Not done: 3D transforms, effects, animations.
+ * Honest E_NOTIMPL: 3D transform, effect and animation objects, surface factories, CreateSurfaceFromHandle/
  * Hwnd, Scroll; IDCompositionDevice4 and later are not offered (Chromium checks them and goes without).
  */
 #include "titania.h"
@@ -32,6 +32,7 @@
 #include "com.h"
 #include "user.h"
 #include "xwindow.h"
+#include "dcomp_math.h"
 #include <vector>
 #include <algorithm>
 #include <math.h>
@@ -60,6 +61,14 @@ TT_GUID(IID_IDCompositionSurface, 0xbb8a4953, 0x2c99, 0x4f5a, 0x96, 0xf5, 0x48, 
 TT_GUID(IID_IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0);
 TT_GUID(IID_IDCompositionClip, 0x64ac3703, 0x9d3f, 0x45ec, 0xa1, 0x09, 0x7c, 0xac, 0x0e, 0x7a, 0x13, 0xa7);
 TT_GUID(IID_IDCompositionRectangleClip, 0x9842ad7d, 0xd9cf, 0x4908, 0xae, 0xd7, 0x48, 0xb5, 0x1d, 0xa5, 0xe7, 0xc2);
+TT_GUID(IID_IDCompositionEffect, 0xec81b08f, 0xbfcb, 0x4e8d, 0xb1, 0x93, 0xa9, 0x15, 0x58, 0x79, 0x99, 0xe8);
+TT_GUID(IID_IDCompositionTransform3D, 0x71185722, 0x246b, 0x41f2, 0xaa, 0xd1, 0x04, 0x43, 0xf7, 0xf4, 0xbf, 0xc2);
+TT_GUID(IID_IDCompositionTransform, 0xfd55faa7, 0x37e0, 0x4c20, 0x95, 0xd2, 0x9b, 0xe4, 0x5b, 0xc3, 0x3f, 0x55);
+TT_GUID(IID_IDCompositionTranslateTransform, 0x06791122, 0xc6f0, 0x417d, 0x83, 0x23, 0x26, 0x9e, 0x98, 0x7f, 0x59, 0x54);
+TT_GUID(IID_IDCompositionScaleTransform, 0x71fde914, 0x40ef, 0x45ef, 0xbd, 0x51, 0x68, 0xb0, 0x37, 0xc3, 0x39, 0xf9);
+TT_GUID(IID_IDCompositionRotateTransform, 0x641ed83c, 0xae96, 0x46c5, 0x90, 0xdc, 0x32, 0x77, 0x4c, 0xc5, 0xc6, 0xd5);
+TT_GUID(IID_IDCompositionSkewTransform, 0xe57aa735, 0xdcdb, 0x4c72, 0x9c, 0x61, 0x05, 0x91, 0xf5, 0x88, 0x89, 0xee);
+TT_GUID(IID_IDCompositionMatrixTransform, 0x16cdff07, 0xc503, 0x419c, 0x83, 0xf2, 0x09, 0x65, 0xc7, 0xaf, 0x1f, 0xa6);
 TT_GUID(IID_tt_dcomp_surface_handle, 0x44435348, 0x1234, 0x4567, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67);
 constexpr int DCOMP_SURFACE_HANDLE_KIND = 0x44435348;   /* "DCSH": TT_OBJ_CUSTOM kind for DCompositionCreateSurfaceHandle */
 constexpr DWORD COMPOSITIONOBJECT_READ_ = 0x0001;
@@ -72,6 +81,8 @@ struct DcompSurfaceHandleState {
 uint64_t next_surface_handle_id = 1;
 /* ours: which object a pointer the program hands back really is (never answered to anyone else) */
 TT_GUID(IID_tt_dcomp_object, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x01);
+/* ours too: the Xform behind a transform object */
+TT_GUID(IID_tt_dcomp_xform, 0x7a1e0d0c, 0x5b9e, 0x4c61, 0x9f, 0x2d, 0x10, 0x7d, 0xc0, 0x4d, 0x50, 0x03);
 
 } // namespace
 
@@ -107,19 +118,30 @@ struct IDCompVirtualSurface : IDCompSurface {
     virtual HRESULT WINAPI Resize(UINT w, UINT h) = 0;
     virtual HRESULT WINAPI Trim(const RECT *rects, UINT n) = 0;
 };
+#define TT_PROP(n) virtual HRESULT WINAPI n##A(void *anim) = 0; virtual HRESULT WINAPI n(float v) = 0;
 struct IDCompRectClip : tt::IUnknown {
-#define TT_CLIPPROP(n) virtual HRESULT WINAPI n##A(void *anim) = 0; virtual HRESULT WINAPI n(float v) = 0;
-    TT_CLIPPROP(SetLeft) TT_CLIPPROP(SetTop) TT_CLIPPROP(SetRight) TT_CLIPPROP(SetBottom)
-    TT_CLIPPROP(SetTopLeftRadiusX) TT_CLIPPROP(SetTopLeftRadiusY) TT_CLIPPROP(SetTopRightRadiusX) TT_CLIPPROP(SetTopRightRadiusY)
-    TT_CLIPPROP(SetBottomLeftRadiusX) TT_CLIPPROP(SetBottomLeftRadiusY) TT_CLIPPROP(SetBottomRightRadiusX) TT_CLIPPROP(SetBottomRightRadiusY)
-#undef TT_CLIPPROP
+    TT_PROP(SetLeft) TT_PROP(SetTop) TT_PROP(SetRight) TT_PROP(SetBottom)
+    TT_PROP(SetTopLeftRadiusX) TT_PROP(SetTopLeftRadiusY) TT_PROP(SetTopRightRadiusX) TT_PROP(SetTopRightRadiusY)
+    TT_PROP(SetBottomLeftRadiusX) TT_PROP(SetBottomLeftRadiusY) TT_PROP(SetBottomRightRadiusX) TT_PROP(SetBottomRightRadiusY)
 };
+/* IDCompositionTransform : IDCompositionTransform3D : IDCompositionEffect : IUnknown, none with methods */
+struct IDCompTransform : tt::IUnknown {};
+struct IDCompTranslateTransform : IDCompTransform { TT_PROP(SetOffsetX) TT_PROP(SetOffsetY) };
+struct IDCompScaleTransform : IDCompTransform { TT_PROP(SetScaleX) TT_PROP(SetScaleY) TT_PROP(SetCenterX) TT_PROP(SetCenterY) };
+struct IDCompRotateTransform : IDCompTransform { TT_PROP(SetAngle) TT_PROP(SetCenterX) TT_PROP(SetCenterY) };
+struct IDCompSkewTransform : IDCompTransform { TT_PROP(SetAngleX) TT_PROP(SetAngleY) TT_PROP(SetCenterX) TT_PROP(SetCenterY) };
+struct IDCompMatrixTransform : IDCompTransform {
+    virtual HRESULT WINAPI SetMatrix(const M3x2 &m) = 0;
+    virtual HRESULT WINAPI SetMatrixElementA(int row, int col, void *anim) = 0;
+    virtual HRESULT WINAPI SetMatrixElement(int row, int col, float v) = 0;
+};
+#undef TT_PROP
 struct IDCompVisual : tt::IUnknown {
     virtual HRESULT WINAPI SetOffsetXA(void *anim) = 0;
     virtual HRESULT WINAPI SetOffsetX(float v) = 0;
     virtual HRESULT WINAPI SetOffsetYA(void *anim) = 0;
     virtual HRESULT WINAPI SetOffsetY(float v) = 0;
-    virtual HRESULT WINAPI SetTransformO(void *t) = 0;
+    virtual HRESULT WINAPI SetTransformO(tt::IUnknown *t) = 0;
     virtual HRESULT WINAPI SetTransform(const M3x2 &m) = 0;
     virtual HRESULT WINAPI SetTransformParent(IDCompVisual *v) = 0;
     virtual HRESULT WINAPI SetEffect(void *e) = 0;
@@ -166,7 +188,7 @@ struct IDCompDevice2 : tt::IUnknown {
     virtual HRESULT WINAPI CreateRotateTransform(void **out) = 0;
     virtual HRESULT WINAPI CreateSkewTransform(void **out) = 0;
     virtual HRESULT WINAPI CreateMatrixTransform(void **out) = 0;
-    virtual HRESULT WINAPI CreateTransformGroup(void **in, UINT n, void **out) = 0;
+    virtual HRESULT WINAPI CreateTransformGroup(tt::IUnknown **in, UINT n, void **out) = 0;
     virtual HRESULT WINAPI CreateTranslateTransform3D(void **out) = 0;
     virtual HRESULT WINAPI CreateScaleTransform3D(void **out) = 0;
     virtual HRESULT WINAPI CreateRotateTransform3D(void **out) = 0;
@@ -205,7 +227,7 @@ struct IDCompDevice1 : tt::IUnknown {
     virtual HRESULT WINAPI CreateRotateTransform(void **out) = 0;
     virtual HRESULT WINAPI CreateSkewTransform(void **out) = 0;
     virtual HRESULT WINAPI CreateMatrixTransform(void **out) = 0;
-    virtual HRESULT WINAPI CreateTransformGroup(void **in, UINT n, void **out) = 0;
+    virtual HRESULT WINAPI CreateTransformGroup(tt::IUnknown **in, UINT n, void **out) = 0;
     virtual HRESULT WINAPI CreateTranslateTransform3D(void **out) = 0;
     virtual HRESULT WINAPI CreateScaleTransform3D(void **out) = 0;
     virtual HRESULT WINAPI CreateRotateTransform3D(void **out) = 0;
@@ -263,6 +285,7 @@ struct IDXGISwapChain4_ : tt::IUnknown {
 
 namespace {
 using namespace tt_dcomp_com;
+using namespace tt_dcomp;
 
 /* calls into DXVK's objects by their vtable slots (d3d11.h / dxgi1_6.h; checked against the SDK headers) */
 template <class F> F vf(void *o, int slot) { return (F)(*(void ***)o)[slot]; }
@@ -724,6 +747,9 @@ HRESULT core_surface(Core *c, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, v
 HRESULT core_clip(Core *c, IDCompRectClip **out);
 HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
 HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
+enum XKind { X_TRANSLATE2, X_SCALE2, X_ROTATE2, X_SKEW2, X_MATRIX2, X_GROUP2 };
+HRESULT core_xform(Core *c, XKind kind, void **out);
+HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, void **out);
 HRESULT nimpl(void **out) { if (out) *out = NULL; return E_NOTIMPL; }
 
 #define TT_DEV2_COMMON \
@@ -735,12 +761,12 @@ HRESULT nimpl(void **out) { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI GetFrameStatistics(FrameStats *s) override { return core_stats(s); } \
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, w, h, f, a, false, (void **)out); } \
     HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, w, h, f, a, true, (void **)out); } \
-    HRESULT WINAPI CreateTranslateTransform(void **out) override { return nimpl(out); } \
-    HRESULT WINAPI CreateScaleTransform(void **out) override { return nimpl(out); } \
-    HRESULT WINAPI CreateRotateTransform(void **out) override { return nimpl(out); } \
-    HRESULT WINAPI CreateSkewTransform(void **out) override { return nimpl(out); } \
-    HRESULT WINAPI CreateMatrixTransform(void **out) override { return nimpl(out); } \
-    HRESULT WINAPI CreateTransformGroup(void **, UINT, void **out) override { return nimpl(out); } \
+    HRESULT WINAPI CreateTranslateTransform(void **out) override { return core_xform(core, X_TRANSLATE2, out); } \
+    HRESULT WINAPI CreateScaleTransform(void **out) override { return core_xform(core, X_SCALE2, out); } \
+    HRESULT WINAPI CreateRotateTransform(void **out) override { return core_xform(core, X_ROTATE2, out); } \
+    HRESULT WINAPI CreateSkewTransform(void **out) override { return core_xform(core, X_SKEW2, out); } \
+    HRESULT WINAPI CreateMatrixTransform(void **out) override { return core_xform(core, X_MATRIX2, out); } \
+    HRESULT WINAPI CreateTransformGroup(tt::IUnknown **in, UINT n, void **out) override { return core_xform_group(core, in, n, out); } \
     HRESULT WINAPI CreateTranslateTransform3D(void **out) override { return nimpl(out); } \
     HRESULT WINAPI CreateScaleTransform3D(void **out) override { return nimpl(out); } \
     HRESULT WINAPI CreateRotateTransform3D(void **out) override { return nimpl(out); } \
@@ -827,12 +853,14 @@ template <class I> struct Obj : I {
     }
 };
 
+#include "dcomp_xform.inc"
+
 struct RectClip final : Obj<IDCompRectClip> {
     RectF r = { -8388608.0f, -8388608.0f, 8388608.0f, 8388608.0f };   /* unset sides: unbounded */
     using Obj::Obj;
-    void destroy() override { Lock l; touch(); delete this; }
+    void destroy() override { delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionClip, &IID_IDCompositionRectangleClip }); }
-    HRESULT set(float &f, float v) { Lock l; touch(); f = v; return S_OK; }
+    HRESULT set(float &f, float v) { if (!isfinite(v)) return E_INVALIDARG; Lock l; touch(); f = v; return S_OK; }
     HRESULT WINAPI SetLeftA(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI SetLeft(float v) override { return set(r.l, v); }
     HRESULT WINAPI SetTopA(void *) override { return E_NOTIMPL; }
@@ -842,7 +870,7 @@ struct RectClip final : Obj<IDCompRectClip> {
     HRESULT WINAPI SetBottomA(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI SetBottom(float v) override { return set(r.b, v); }
     /* rounded corners: kept as square ones (not drawn) */
-#define TT_RADIUS(n) HRESULT WINAPI n##A(void *) override { return E_NOTIMPL; } HRESULT WINAPI n(float v) override { return v < 0 ? E_INVALIDARG : S_OK; }
+#define TT_RADIUS(n) HRESULT WINAPI n##A(void *) override { return E_NOTIMPL; } HRESULT WINAPI n(float v) override { return !isfinite(v) || v < 0 ? E_INVALIDARG : S_OK; }
     TT_RADIUS(SetTopLeftRadiusX) TT_RADIUS(SetTopLeftRadiusY) TT_RADIUS(SetTopRightRadiusX) TT_RADIUS(SetTopRightRadiusY)
     TT_RADIUS(SetBottomLeftRadiusX) TT_RADIUS(SetBottomLeftRadiusY) TT_RADIUS(SetBottomRightRadiusX) TT_RADIUS(SetBottomRightRadiusY)
 #undef TT_RADIUS
@@ -853,7 +881,7 @@ struct Surface final : Obj<IDCompVirtualSurface> {
     UINT w = 0, h = 0, fmt = 0, alpha = 0;
     bool virt = false, drawing = false;
     using Obj::Obj;
-    void destroy() override { Lock l; touch(); rel(tex); delete this; }
+    void destroy() override { rel(tex); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!virt && iid == IID_IDCompositionVirtualSurface) { if (out) *out = NULL; return out ? E_NOINTERFACE : E_POINTER; }
@@ -923,7 +951,7 @@ struct SurfaceHandleContent final : Obj<tt::IUnknown> {
     void destroy() override
     {
         tt_object *o = obj;
-        { Lock l; touch(); obj = NULL; }
+        { Lock l; obj = NULL; }
         if (o) tt_object_release(o);
         delete this;
     }
@@ -936,6 +964,7 @@ struct SurfaceHandleContent final : Obj<tt::IUnknown> {
 struct Visual final : Obj<IDCompVisual> {
     float ox = 0, oy = 0;
     M3x2 m = { 1, 0, 0, 1, 0, 0 };
+    Xform *xf = NULL;             /* the transform object instead of m; referenced */
     bool has_clip = false; RectF clip = {};
     RectClip *clipobj = NULL;
     tt::IUnknown *content = NULL; bool content_sc = false, content_handle = false;   /* a composition swapchain, surface, or surface handle */
@@ -949,17 +978,32 @@ struct Visual final : Obj<IDCompVisual> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return answer(iid, out, { &IID_IDCompositionVisual, &IID_IDCompositionVisual2, &IID_IDCompositionVisualDebug, &IID_IDCompositionVisual3 }); }
     HRESULT WINAPI SetOffsetXA(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetOffsetX(float v) override { Lock l; touch(); ox = v; return S_OK; }
+    HRESULT set(float &f, float v) { if (!isfinite(v)) return E_INVALIDARG; Lock l; touch(); f = v; return S_OK; }
+    HRESULT WINAPI SetOffsetX(float v) override { return set(ox, v); }
     HRESULT WINAPI SetOffsetYA(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetOffsetY(float v) override { Lock l; touch(); oy = v; return S_OK; }
-    HRESULT WINAPI SetTransformO(void *t) override { if (t) return E_INVALIDARG; Lock l; touch(); m = { 1, 0, 0, 1, 0, 0 }; return S_OK; }   /* we make no transform objects */
-    HRESULT WINAPI SetTransform(const M3x2 &v) override { Lock l; touch(); m = v; return S_OK; }
+    HRESULT WINAPI SetOffsetY(float v) override { return set(oy, v); }
+    void transform(Xform *x, const M3x2 &v)   /* under the lock: the object, or the matrix */
+    {
+        touch();
+        if (x) x->self->AddRef();
+        if (xf) xf->self->Release();
+        xf = x; m = v;
+    }
+    HRESULT WINAPI SetTransformO(tt::IUnknown *t) override
+    {
+        Lock l;
+        Xform *x = as_xform(t, core);
+        if (t && !x) return E_INVALIDARG;
+        transform(x, { 1, 0, 0, 1, 0, 0 });
+        return S_OK;
+    }
+    HRESULT WINAPI SetTransform(const M3x2 &v) override { if (!all_finite(&v.m11, 6)) return E_INVALIDARG; Lock l; transform(NULL, v); return S_OK; }
     HRESULT WINAPI SetTransformParent(IDCompVisual *) override { return S_OK; }
     HRESULT WINAPI SetEffect(void *e) override { return e ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetBitmapInterpolationMode(int mode) override { return mode < 0 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetBorderMode(int mode) override { return mode < 0 || mode > 2 ? E_INVALIDARG : S_OK; }
     HRESULT WINAPI SetClipO(tt::IUnknown *c) override;
-    HRESULT WINAPI SetClip(const RectF &r) override { Lock l; touch(); if (clipobj) { clipobj->Release(); clipobj = NULL; } has_clip = true; clip = r; return S_OK; }
+    HRESULT WINAPI SetClip(const RectF &r) override { if (!all_finite(&r.l, 4)) return E_INVALIDARG; Lock l; touch(); if (clipobj) { clipobj->Release(); clipobj = NULL; } has_clip = true; clip = r; return S_OK; }
     HRESULT WINAPI SetContent(tt::IUnknown *c) override;
     HRESULT WINAPI AddVisual(IDCompVisual *v, BOOL above, IDCompVisual *refv) override;
     HRESULT WINAPI RemoveVisual(IDCompVisual *v) override;
@@ -975,12 +1019,12 @@ struct Visual final : Obj<IDCompVisual> {
     HRESULT WINAPI SetOffsetZA(void *) override { return E_NOTIMPL; }
     HRESULT WINAPI SetOffsetZ(float) override { return S_OK; }
     HRESULT WINAPI SetOpacityA(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetOpacity(float v) override { Lock l; touch(); opacity = v; return S_OK; }
-    HRESULT WINAPI SetTransform3DO(void *t) override { if (t) return E_INVALIDARG; Lock l; touch(); m = { 1, 0, 0, 1, 0, 0 }; return S_OK; }
+    HRESULT WINAPI SetOpacity(float v) override { return set(opacity, v); }
+    HRESULT WINAPI SetTransform3DO(void *t) override { if (t) return E_INVALIDARG; Lock l; transform(NULL, { 1, 0, 0, 1, 0, 0 }); return S_OK; }
     HRESULT WINAPI SetTransform3D(const float *v) override
     {   /* the 2D part of a 4x4 matrix (row vectors: translation in the fourth row) */
-        if (!v) return E_INVALIDARG;
-        Lock l; touch(); m = { v[0], v[1], v[4], v[5], v[12], v[13] };
+        if (!v || !all_finite(v, 16)) return E_INVALIDARG;
+        Lock l; transform(NULL, { v[0], v[1], v[4], v[5], v[12], v[13] });
         return S_OK;
     }
     HRESULT WINAPI SetVisible(BOOL v) override { Lock l; touch(); visible = v != FALSE; return S_OK; }
@@ -995,6 +1039,25 @@ template <class T> T *ours(tt::IUnknown *p)
 }
 Visual *as_visual(IDCompVisual *v) { return v ? static_cast<Visual *>(ours<IDCompVisual>(v)) : NULL; }
 
+/* What a target shows: its tree as the last Commit found it, since a present composes at any time and must not
+ * show changes the program has not committed. Flat, parents before their children. */
+struct Node {
+    int parent;                  /* its index, -1: the root */
+    Hom m;                       /* the visual's space to its parent's */
+    bool visible, has_clip; RectF clip;
+    float opacity;
+    tt::IUnknown *content; bool content_sc, content_handle;   /* as Visual's; referenced */
+    /* in the target (place): the transform, the clips on the way as bounds, the inherited opacity (0: nothing shown) */
+    Hom g; RECT cut; float alpha;
+};
+struct Scene {
+    std::vector<Node> nodes;
+    Scene() = default;
+    Scene(Scene &&o) : nodes(std::move(o.nodes)) { o.nodes.clear(); }
+    Scene &operator=(Scene &&o) { std::swap(nodes, o.nodes); return *this; }
+    ~Scene() { for (Node &n : nodes) if (n.content) n.content->Release(); }
+    bool shows(void *content) const { for (const Node &n : nodes) if (n.content == content) return true; return false; }
+};
 struct Target final : Obj<IDCompTarget> {
     HWND hwnd = NULL; bool topmost = false;
     Visual *root = NULL;
@@ -1002,7 +1065,8 @@ struct Target final : Obj<IDCompTarget> {
     Pipe *pipe = NULL;                       /* drawing on chain_dev (scaled, translucent content) */
     void *bb = NULL, *rtv = NULL;            /* chain's buffer 0 and its render target view (kept: review 107 M3) */
     UINT cw = 0, ch = 0;
-    uint64_t composed_gen = 0;               /* core->gen when last composed */
+    Scene scene;
+    uint64_t scene_gen = 0, composed_gen = 0;   /* core->gen of the Commit that made scene; scene_gen when last composed */
     /* one compose + present of chain at a time, in order (review 107 R-M2): set under the lock when compose hands the
      * chain out, cleared under the lock after its Present; others wait (idle_cv). pending: a compose that could not
      * wait (DO_NOT_WAIT, or the wait timed out), done by the presenting thread after its present. */
@@ -1011,7 +1075,7 @@ struct Target final : Obj<IDCompTarget> {
     using Obj::Obj;
     void destroy() override
     {
-        Lock l; touch();
+        Lock l;
         targets.erase(std::remove(targets.begin(), targets.end(), this), targets.end());
         if (root) { root->target = NULL; root->Release(); }
         rel(rtv); rel(bb); rel(chain); rel(chain_dev);
@@ -1035,10 +1099,11 @@ struct Target final : Obj<IDCompTarget> {
 
 void Visual::destroy()
 {
-    Lock l; touch();
+    Lock l;
     for (Visual *k : kids) { k->parent = NULL; k->Release(); }
     kids.clear();
     if (clipobj) clipobj->Release();
+    if (xf) xf->self->Release();
     if (content) content->Release();
     delete this;
 }
@@ -1132,71 +1197,84 @@ HRESULT WINAPI Visual::RemoveAllVisuals()
 }
 
 /* ------------------------------------------------------------------ composition
- * Each content becomes an item: its texture, the 2D affine transform from its pixels to the target's (the
+ * Each content becomes an item: its texture, the transform from its pixels to the target's (the
  * visuals' transforms and offsets down the tree), the clip (axis-aligned bounds of the clips on the way, in
  * target pixels), the inherited opacity, and whether its alpha counts (premultiplied) or not. An item placed
  * at whole pixels without scale, fully opaque or the first one, is copied (CopySubresourceRegion); the
  * others are drawn as a textured quad with premultiplied blending, in a device context state of our own
  * (SwapDeviceContextState: the program's pipeline state is untouched). */
 #include "dcomp_quad.inc"
-struct Aff { float a, b, c, d, e, f; };   /* x' = a x + c y + e, y' = b x + d y + f (D2D_MATRIX_3X2_F) */
-Aff then(const Aff &x, const Aff &y)      /* x first, then y */
-{
-    return { x.a * y.a + x.b * y.c, x.a * y.b + x.b * y.d, x.c * y.a + x.d * y.c, x.c * y.b + x.d * y.d,
-             x.e * y.a + x.f * y.c + y.e, x.e * y.b + x.f * y.d + y.f };
-}
-void apply(const Aff &m, float x, float y, float *ox, float *oy) { *ox = m.a * x + m.c * y + m.e; *oy = m.b * x + m.d * y + m.f; }
-struct Item { void *tex; Aff m; RECT clip; float opacity; bool opaque; UINT w, h; };   /* tex referenced; w x h: the part shown */
+struct Item { void *tex; Hom m; RECT clip; float opacity; bool opaque; UINT w, h; };   /* tex referenced; w x h: the part shown */
 const RECT everything = { -0x40000000, -0x40000000, 0x40000000, 0x40000000 };
 RECT isect(RECT a, RECT b) { return { std::max(a.left, b.left), std::max(a.top, b.top), std::min(a.right, b.right), std::min(a.bottom, b.bottom) }; }
 LONG clampl(float f) { return f > 1e9f ? 0x40000000 : f < -1e9f ? -0x40000000 : (LONG)f; }
 /* the bounds of a rectangle of the visual's space in the target's pixels */
-RECT bounds(const Aff &m, RectF r)
+RECT bounds(const Hom &m, RectF r)
 {
-    float xs[4], ys[4];
-    apply(m, r.l, r.t, &xs[0], &ys[0]); apply(m, r.r, r.t, &xs[1], &ys[1]); apply(m, r.l, r.b, &xs[2], &ys[2]); apply(m, r.r, r.b, &xs[3], &ys[3]);
-    float x0 = std::min(std::min(xs[0], xs[1]), std::min(xs[2], xs[3])), x1 = std::max(std::max(xs[0], xs[1]), std::max(xs[2], xs[3]));
-    float y0 = std::min(std::min(ys[0], ys[1]), std::min(ys[2], ys[3])), y1 = std::max(std::max(ys[0], ys[1]), std::max(ys[2], ys[3]));
+    float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY, p[3];
+    for (int i = 0; i < 4; i++) {
+        apply(m, i & 1 ? r.r : r.l, i & 2 ? r.b : r.t, p);
+        x0 = std::min(x0, p[0]); x1 = std::max(x1, p[0]); y0 = std::min(y0, p[1]); y1 = std::max(y1, p[1]);
+    }
     return { clampl(floorf(x0)), clampl(floorf(y0)), clampl(ceilf(x1)), clampl(ceilf(y1)) };
 }
-/* busy: a surface of the tree is between BeginDraw and EndDraw (its texture is half drawn: not composed now, review 107 L7) */
-void collect(Visual *v, const Aff &parent, RECT clip, float opacity, std::vector<Item> &out, void **dev, int depth, bool *busy)
+/* the tree under v as it is now (under the lock); commit: this Commit's number (Xform::matrix) */
+void snapshot(Scene &s, Visual *v, int parent, uint64_t commit, int depth)
 {
-    if (!v->visible || depth > 256) return;
-    Aff local = { v->m.m11, v->m.m12, v->m.m21, v->m.m22, v->m.dx + v->ox, v->m.dy + v->oy };   /* the transform, then the offset */
-    Aff g = then(local, parent);
-    opacity *= std::max(0.0f, std::min(1.0f, v->opacity));
-    /* a clip is in the visual's own space (where its content is drawn) */
-    if (v->has_clip) clip = isect(clip, bounds(g, v->clip));
-    if (v->clipobj) clip = isect(clip, bounds(g, v->clipobj->r));
-    if (!v->warned && (fabsf(v->m.m12) > 1e-6f || fabsf(v->m.m21) > 1e-6f)) {
-        v->warned = true;
-        TT_TRACE("dcomp: visual %p is rotated or skewed: its clips are composed as their bounding boxes\n", (void *)v);
+    if (depth > 256) return;
+    Node n = {};
+    n.parent = parent;
+    n.m = moved(v->xf ? flat(v->xf->matrix(commit)) : affine(v->m.m11, v->m.m12, v->m.m21, v->m.m22, v->m.dx, v->m.dy), v->ox, v->oy);   /* the transform, then the offset */
+    n.visible = v->visible;
+    n.has_clip = v->has_clip || v->clipobj; n.clip = v->clipobj ? v->clipobj->r : v->clip;
+    for (float *f : { &n.clip.l, &n.clip.t, &n.clip.r, &n.clip.b }) *f = std::max(-8388608.0f, std::min(8388608.0f, *f));   /* (FLT_MAX as "no limit" would overflow) */
+    n.opacity = v->opacity;
+    n.content = v->content; n.content_sc = v->content_sc; n.content_handle = v->content_handle;
+    if (n.content) n.content->AddRef();
+    if (n.has_clip && (n.m.m[0][1] != 0 || n.m.m[1][0] != 0)) TT_TRACE("dcomp: visual %p is rotated or skewed: its clips are composed as their bounding boxes\n", (void *)v);
+    int me = (int)s.nodes.size();
+    s.nodes.push_back(n);
+    for (Visual *k : v->kids) snapshot(s, k, me, commit, depth + 1);
+}
+/* each node's place in the target */
+void place(Scene &s)
+{
+    for (Node &n : s.nodes) {
+        const Node *p = n.parent >= 0 ? &s.nodes[(size_t)n.parent] : NULL;
+        n.g = p ? then(n.m, p->g) : n.m;
+        n.cut = p ? p->cut : everything;
+        n.alpha = n.visible ? (p ? p->alpha : 1.0f) * std::max(0.0f, std::min(1.0f, n.opacity)) : 0;
+        if (!all_finite(&n.g.m[0][0], 9)) { n.g = ident33; n.alpha = 0; }   /* (a product of huge factors) */
+        if (n.has_clip) n.cut = isect(n.cut, bounds(n.g, n.clip));   /* a clip is in the visual's own space (where its content is drawn) */
     }
-    if (v->content && clip.right > clip.left && clip.bottom > clip.top && opacity > 0) {
+}
+/* busy: a surface of the tree is between BeginDraw and EndDraw (its texture is half drawn: not composed now, review 107 L7) */
+void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
+{
+    for (const Node &n : s.nodes) {
+        if (!n.content || !(n.alpha > 0) || n.cut.right <= n.cut.left || n.cut.bottom <= n.cut.top) continue;
         void *tex = NULL, *d = NULL;
         bool opaque = false;
-        Aff m = g;
+        Hom m = n.g;
         UINT w = 0, h = 0;
-        if (v->content_sc) {
-            SwapChain *sc = as_swapchain(v->content);
+        if (n.content_sc) {
+            SwapChain *sc = as_swapchain(n.content);
             if (sc && sc->presents && !sc->d12) {   /* nothing presented yet: nothing shown (D3D12: presented by d12_present) */
                 tex = sc->front; ref(tex); d = sc->dev; ref(d);
                 opaque = sc->desc.alpha != 1 /* PREMULTIPLIED */;
                 w = sc->src_w; h = sc->src_h;
                 /* the swapchain's own scale and translation (SetMatrixTransform) come first */
-                m = then(Aff{ sc->matrix.m11, 0, 0, sc->matrix.m22, sc->matrix.dx, sc->matrix.dy }, g);
+                m = then(affine(sc->matrix.m11, 0, 0, sc->matrix.m22, sc->matrix.dx, sc->matrix.dy), n.g);
             }
-        } else if (!v->content_handle) {
-            Surface *s = static_cast<Surface *>(ours<IDCompVirtualSurface>(v->content));
-            if (s && s->drawing) *busy = true;
-            else if (s && s->tex) { tex = s->tex; ref(tex); d = s->core->d3d; ref(d); opaque = s->alpha == 3 /* IGNORE */; w = s->w; h = s->h; }
+        } else if (!n.content_handle) {
+            Surface *f = static_cast<Surface *>(ours<IDCompVirtualSurface>(n.content));
+            if (f && f->drawing) *busy = true;
+            else if (f && f->tex) { tex = f->tex; ref(tex); d = f->core->d3d; ref(d); opaque = f->alpha == 3 /* IGNORE */; w = f->w; h = f->h; }
         }
-        if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, m, clip, opacity, opaque, w, h }); tex = NULL; }
-        else if (tex && d) TT_TRACE("dcomp: visual %p: content of another D3D device not composed\n", (void *)v);
+        if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, m, n.cut, n.alpha, opaque, w, h }); tex = NULL; }
+        else if (tex && d) TT_TRACE("dcomp: content %p of another D3D device not composed\n", (void *)n.content);
         rel(tex); rel(d);
     }
-    for (Visual *k : v->kids) collect(k, g, clip, opacity, out, dev, depth + 1, busy);
 }
 /* what drawing an item needs, made once per target device */
 struct Pipe { void *dev, *ctx1, *state, *vs, *ps, *cb, *blend, *noblend, *rast, *linear, *point; void *scratch; TexDesc sd; bool ok; };
@@ -1302,19 +1380,47 @@ bool target_chain(Target *t, void *dev)
     }
     return true;
 }
+/* the test hook's copy of the last composed frame (TitaniaDcompTest 3 turns it on) */
+bool capturing;
+void *shot, *shot_dev; UINT shot_w, shot_h;
+enum { CTX_Map = 14, CTX_Unmap = 15 };
+void capture(void *dev, void *ctx, Target *t)
+{
+    if (shot && (shot_dev != dev || shot_w != t->cw || shot_h != t->ch)) { rel(shot); shot = NULL; }
+    if (!shot) {
+        TexDesc d = { t->cw, t->ch, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, 1, 0, 3 /* STAGING */, 0, 0x20000 /* CPU_ACCESS_READ */, 0 };
+        if (vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(dev, DEV_CreateTexture2D)(dev, &d, NULL, &shot) < 0) { shot = NULL; return; }
+        shot_dev = dev; shot_w = t->cw; shot_h = t->ch;
+    }
+    vf<void (WINAPI *)(void *, void *, void *)>(ctx, CTX_CopyResource)(ctx, shot, t->bb);
+}
+/* its pixel (BGRA as 0xAARRGGBB), -1: none */
+int64_t shot_pixel(UINT x, UINT y)
+{
+    if (!shot || x >= shot_w || y >= shot_h) return -1;
+    void *ctx = NULL;
+    struct { uint8_t *p; UINT row, depth; } m = {};
+    uint32_t v = 0;
+    vf<void (WINAPI *)(void *, void **)>(shot_dev, DEV_GetImmediateContext)(shot_dev, &ctx);
+    HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, UINT, UINT, UINT, void *)>(ctx, CTX_Map)(ctx, shot, 0, 1 /* READ */, 0, &m);
+    if (hr >= 0) { memcpy(&v, m.p + (size_t)y * m.row + x * 4, 4); vf<void (WINAPI *)(void *, void *, UINT)>(ctx, CTX_Unmap)(ctx, shot, 0); }
+    rel(ctx);
+    return hr >= 0 ? (int64_t)v : -1;
+}
 uint64_t composed, drawn, d12_made;   /* frames composed, items drawn as quads, D3D12 window swapchains made (test hook) */
-bool plain(const Item &it) { return it.m.a == 1 && it.m.d == 1 && it.m.b == 0 && it.m.c == 0 && it.m.e == floorf(it.m.e) && it.m.f == floorf(it.m.f); }
+bool unscaled(const Hom &h) { return h.m[0][0] == 1 && h.m[1][1] == 1 && h.m[0][1] == 0 && h.m[1][0] == 0 && is_affine(h); }
+bool plain(const Item &it) { return unscaled(it.m) && it.m.m[2][0] == floorf(it.m.m[2][0]) && it.m.m[2][1] == floorf(it.m.m[2][1]); }
 bool is_bgra(UINT f) { return f == DXGI_FORMAT_B8G8R8A8_UNORM || f == 91 /* B8G8R8A8_UNORM_SRGB */; }
 /* under the lock, t not presenting: t's tree into its swapchain; the swapchain to present (referenced, outside the
  * lock: its present may wait for a refresh, review 107 M3), NULL: nothing composed (t stays as it was). A tree
  * that became empty (or shows nothing) is cleared once (review 107 R-L6). */
 void *compose(Target *t)
 {
-    if (!t->root && !t->chain) return NULL;
+    if (t->scene.nodes.empty() && !t->chain) return NULL;
     std::vector<Item> items;
     void *dev = NULL, *out = NULL;
     bool busy = false;
-    if (t->root) collect(t->root, Aff{ 1, 0, 0, 1, 0, 0 }, everything, 1.0f, items, &dev, 0, &busy);
+    collect(t->scene, items, &dev, &busy);
     if (!busy && !dev && t->chain) { dev = t->chain_dev; ref(dev); }
     if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
     if (!busy && dev && target_chain(t, dev)) {
@@ -1335,7 +1441,7 @@ void *compose(Target *t)
                  * target; other formats are sampled (review 107 L6) */
                 if (plain(it) && it.opacity >= 1 && (it.opaque || n == 0) && is_bgra(d.format)) {   /* the bottom item lies on opaque black: a copy is the blend */
                     if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); prev = NULL; }
-                    LONG x = (LONG)it.m.e, y = (LONG)it.m.f;
+                    LONG x = (LONG)it.m.m[2][0], y = (LONG)it.m.m[2][1];
                     Box b = { (UINT)(r.left - x), (UINT)(r.top - y), 0, (UINT)(r.right - x), (UINT)(r.bottom - y), 1 };
                     vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, bb, 0, (UINT)r.left, (UINT)r.top, 0, it.tex, 0, &b);
                     continue;
@@ -1352,13 +1458,11 @@ void *compose(Target *t)
                 /* the content's corners in clip space; uv over the whole texture */
                 float c[16];
                 float W = (float)t->cw, H = (float)t->ch;
-                float px[4][2] = { { 0, 0 }, { (float)iw, 0 }, { 0, (float)ih }, { (float)iw, (float)ih } };
-                for (int i = 0; i < 4; i++) { float x, y; apply(it.m, px[i][0], px[i][1], &x, &y); c[i * 2] = x / W * 2 - 1; c[i * 2 + 1] = 1 - y / H * 2; }
+                for (int i = 0; i < 4; i++) { float q[3]; apply(it.m, i & 1 ? (float)iw : 0, i & 2 ? (float)ih : 0, q); c[i * 2] = q[0] / W * 2 - 1; c[i * 2 + 1] = 1 - q[1] / H * 2; }
                 c[8] = 0; c[9] = 0; c[10] = (float)iw / (float)d.w; c[11] = (float)ih / (float)d.h;
                 c[12] = it.opacity; c[13] = it.opaque ? 1.0f : 0.0f; c[14] = c[15] = 0;
                 vf<void (WINAPI *)(void *, void *, UINT, const void *, const void *, UINT, UINT)>(ctx, CTX_UpdateSubresource)(ctx, p->cb, 0, NULL, c, 0, 0);
                 Viewport vp = { 0, 0, W, H, 0, 1 };
-                bool scaled = !(it.m.a == 1 && it.m.d == 1 && it.m.b == 0 && it.m.c == 0);
                 vf<void (WINAPI *)(void *, UINT, void *const *, void *)>(ctx, CTX_OMSetRenderTargets)(ctx, 1, &rtv, NULL);
                 float bf[4] = { 0, 0, 0, 0 };
                 vf<void (WINAPI *)(void *, void *, const float *, UINT)>(ctx, CTX_OMSetBlendState)(ctx, it.opaque && it.opacity >= 1 ? p->noblend : p->blend, bf, 0xFFFFFFFF);
@@ -1371,7 +1475,7 @@ void *compose(Target *t)
                 vf<void (WINAPI *)(void *, void *, void *const *, UINT)>(ctx, CTX_PSSetShader)(ctx, p->ps, NULL, 0);
                 vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetConstantBuffers)(ctx, 0, 1, &p->cb);   /* opacity */
                 vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetShaderResources)(ctx, 0, 1, &srv);
-                vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetSamplers)(ctx, 0, 1, scaled ? &p->linear : &p->point);
+                vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetSamplers)(ctx, 0, 1, unscaled(it.m) ? &p->point : &p->linear);
                 vf<void (WINAPI *)(void *, UINT, UINT)>(ctx, CTX_Draw)(ctx, 4, 0);
                 void *none = NULL;
                 vf<void (WINAPI *)(void *, UINT, UINT, void *const *)>(ctx, CTX_PSSetShaderResources)(ctx, 0, 1, &none);
@@ -1380,7 +1484,8 @@ void *compose(Target *t)
             }
             if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); }
             out = t->chain; ref(out);
-            t->composed_gen = t->core->gen;
+            t->composed_gen = t->scene_gen;
+            if (capturing) capture(dev, ctx, t);
             composed++;
         }
         rel(ctx);
@@ -1388,13 +1493,6 @@ void *compose(Target *t)
     for (Item &it : items) rel(it.tex);
     rel(dev);
     return out;
-}
-bool shows(Visual *v, void *sc, int depth)
-{
-    if (depth > 256) return false;
-    if (v->content == sc) return true;
-    for (Visual *k : v->kids) if (shows(k, sc, depth + 1)) return true;
-    return false;
 }
 /* one compose + present per target at a time (review 107 R-M2): a second thread composing, presenting or resizing
  * the same target waits for the first one's present (so frames reach the window in order and nobody draws into or
@@ -1450,7 +1548,7 @@ bool shown_busy(SwapChain *sc)
 {
     Lock l;
     tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
-    for (Target *t : targets) if (t->presenting && t->root && shows(t->root, me, 0)) return true;
+    for (Target *t : targets) if (t->presenting && t->scene.shows(me)) return true;
     return false;
 }
 bool compose_showing(SwapChain *sc, UINT sync, bool nowait)
@@ -1459,7 +1557,7 @@ bool compose_showing(SwapChain *sc, UINT sync, bool nowait)
     {
         Lock l;
         tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
-        out = compose_targets([me](Target *t) { return t->root && shows(t->root, me, 0); }, nowait);
+        out = compose_targets([me](Target *t) { return t->scene.shows(me); }, nowait);
     }
     present_targets(out, sync);
     return true;
@@ -1471,15 +1569,6 @@ bool resized(Target *t)
     tt_window *w = tt_window_get(t->hwnd);
     if (!w || w->destroyed) return false;
     return (UINT)std::max(0L, (long)(w->client.right - w->client.left)) != t->cw || (UINT)std::max(0L, (long)(w->client.bottom - w->client.top)) != t->ch;
-}
-/* where visual tree v shows swapchain sc: its offset in the target (translations only, see D12) */
-bool offset_of(Visual *v, void *sc, float x, float y, float *ox, float *oy, int depth)
-{
-    if (depth > 256 || !v->visible) return false;
-    x += v->m.dx + v->ox; y += v->m.dy + v->oy;
-    if (v->content == sc) { *ox = x; *oy = y; return true; }
-    for (Visual *k : v->kids) if (offset_of(k, sc, x, y, ox, oy, depth + 1)) return true;
-    return false;
 }
 /* a present of a D3D12 composition swapchain (on the program's thread; see D12) */
 HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
@@ -1502,7 +1591,10 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
         sd = sc->desc;
         src_w = sc->src_w; src_h = sc->src_h;
         tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
-        for (Target *t : targets) if (t->root && offset_of(t->root, me, 0, 0, &fx, &fy, 0)) { h = t->hwnd; break; }
+        for (Target *t : targets) {   /* where a target shows it: its offset there (translations only, see D12) */
+            for (const Node &n : t->scene.nodes) if (n.content == me && n.alpha > 0) { h = t->hwnd; fx = n.g.m[2][0]; fy = n.g.m[2][1]; break; }
+            if (h) break;
+        }
         tt_window *w = h ? tt_window_get(h) : NULL;
         if (w && !w->destroyed) { cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)); ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top)); }
         fx += sc->matrix.dx; fy += sc->matrix.dy;
@@ -1604,14 +1696,26 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
     if (sc->waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(sc->waitable, 1, NULL);
     return hr == (HRESULT)0x887A0005 /* DEVICE_REMOVED */ || hr == (HRESULT)0x887A0007 /* DEVICE_RESET */ ? hr : S_OK;
 }
-/* the device's targets that changed since they were composed (a present of a swapchain shown there composed
- * them already: review 107 M3), or whose window was resized */
+/* the device's targets show their trees as they are now; those not composed since (review 107 M3), or whose window
+ * was resized, are composed */
 HRESULT core_commit(Core *c)
 {
+    static uint64_t commits;
+    std::vector<Scene> old;   /* released after the lock: it may hold the last reference to a swapchain */
     std::vector<Out> out;
     {
         Lock l;
-        out = compose_targets([c](Target *t) { return t->core == c && (t->composed_gen != c->gen || resized(t)); }, false);
+        commits++;
+        for (Target *t : targets) {
+            if (t->core != c || t->scene_gen == c->gen) continue;
+            Scene s;
+            if (t->root) snapshot(s, t->root, -1, commits, 0);
+            place(s);
+            old.push_back(std::move(t->scene));
+            t->scene = std::move(s);
+            t->scene_gen = c->gen;
+        }
+        out = compose_targets([c](Target *t) { return t->core == c && (t->composed_gen != t->scene_gen || resized(t)); }, false);
     }
     present_targets(out, 0);
     return S_OK;
@@ -1732,13 +1836,16 @@ void tt_dcomp_attach(void)
     if (!env || strcmp(env, "0")) pthread_once(&hook_once, install_factory_hook);
 }
 
-/* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1: see below; -3 without test hooks */
+/* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
+ * composed frame from now on, 4: no more; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
 static WINAPI int64_t tt_TitaniaDcompTest(int what)
 {
     const char *v = getenv("TITANIA_TEST_HOOKS");
     if (!v || v[0] != '1') return -3;
     Lock l;
     if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
+    if (what & 0x40000000) return shot_pixel((UINT)what & 0x3FFF, (UINT)what >> 14 & 0x3FFF);
+    if (what == 3 || what == 4) { capturing = what == 3; rel(shot); shot = NULL; return 0; }
     if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); return 0; }
     if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);
     return (int64_t)(composed | drawn << 32);

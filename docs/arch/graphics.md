@@ -448,9 +448,15 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   resized (an emptied tree is cleared once); the target's present
   runs outside dcomp's lock; a surface between `BeginDraw` and `EndDraw` holds its target's compose
   back to the next `Commit`. Frame statistics follow the focus window's output.
+- `Commit` takes a snapshot of the trees (`Scene`: flat, parents first, references to the contents): presents
+  compose from it, so changes the program has not committed stay invisible. Surface pixels are not in it.
+- Transform objects (`src/dcomp_xform.inc`): one `Xform` (kind, properties, 4x4 matrix) behind every interface;
+  groups take their members at creation (no loops; shared members are computed once per Commit; nesting ends at
+  256). NaN and infinite values are E_INVALIDARG everywhere.
+- Test hook: `TitaniaDcompTest` (with `TITANIA_TEST_HOOKS=1`) keeps a copy of each composed frame and reads its pixels.
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).
 - Not composed: 3D transforms, effects, animations, rounded clip corners, clips of rotated visuals
-  (their bounding boxes), HDR metadata, YUV swapchains; transform/effect/animation objects, surface
+  (their bounding boxes), HDR metadata, YUV swapchains; 3D transform/effect/animation objects, surface
   factories, `CreateSurfaceFromHandle/Hwnd` and `Scroll` are E_NOTIMPL; `IDCompositionDevice4`+ is not
   offered.
 - WebView2 (runtime 158): with its GPU compositor and with the software one (`--disable-gpu`, Edge's
