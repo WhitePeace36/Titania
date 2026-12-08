@@ -137,9 +137,10 @@ static void flatten_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, flo
     }
     out.back() = p3;
 }
-void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke)
+void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points)
 {
     if (!(tol > 0)) tol = 0.25f;
+    size_t total = 0;   /* in the figures before */
     for (const Figure &f : path.figs) {
         if (f.pts.empty()) continue;
         if (!for_stroke && !f.filled) continue;
@@ -173,11 +174,13 @@ void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, 
                 split = true;
             }
             last = end;
+            if (total + cur.p.size() > max_points) { out.push_back(std::move(cur)); return; }
         }
         if (split) {
             cur.closed = false;
             if (f.closed) cur.p.push_back(start);   /* the implicit closing line */
         }
+        total += cur.p.size();
         out.push_back(std::move(cur));
     }
 }
@@ -686,6 +689,16 @@ static void emit_path(const Path &path, const Mat *xf, bool lines_only, float to
         sink->EndFigure(f.closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
     }
 }
+/* the result of combine(); the caller closes the sink */
+static void emit_loops(const std::vector<Poly> &loops, ID2D1SimplifiedGeometrySink *sink)
+{
+    sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
+    for (const Poly &p : loops) {
+        sink->BeginFigure({ p.p[0].x, p.p[0].y }, D2D1_FIGURE_BEGIN_FILLED);
+        sink->AddLines((const D2D1_POINT_2F *)p.p.data() + 1, (UINT32)p.p.size() - 1);
+        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    }
+}
 static float area_of(const std::vector<Poly> &polys)
 {
     float a = 0;
@@ -761,6 +774,21 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         *contains = polys_contain(polys, core.path.fill_mode == D2D1_FILL_MODE_WINDING, { p.x, p.y }, tol > 0 ? tol : 0.25f);
         return S_OK;
     }
+    static void area(const GeometryImpl &g, const D2D1_MATRIX_3X2_F *xf, float tol, Filled &out)
+    {
+        flatten(g.path, xf ? *xf : IDENTITY, tol, out.polys, false, MAX_CLIP_POINTS);
+        out.nonzero = g.path.fill_mode == D2D1_FILL_MODE_WINDING;
+    }
+    /* the other geometry of a call: it must be one of this factory's, and closed */
+    HRESULT other_area(ID2D1Geometry *g, const D2D1_MATRIX_3X2_F *xf, float tol, Filled &out)
+    {
+        GeometryImpl *gi = geometry_impl(g);
+        if (!gi) return E_INVALIDARG;
+        HRESULT hr = gi->factory != core.factory ? D2DERR_WRONG_FACTORY : !gi->ready ? D2DERR_WRONG_STATE : S_OK;
+        if (hr == S_OK) area(*gi, xf, tol, out);
+        geometry_release(gi);
+        return hr;
+    }
     HRESULT WINAPI CompareWithGeometry(ID2D1Geometry *, const D2D1_MATRIX_3X2_F *, FLOAT, UINT32 *rel) override
     {
         TT_FIXME("d2d1: ID2D1Geometry::CompareWithGeometry is not implemented\n");
@@ -779,15 +807,32 @@ template <class D, class I> struct Geom : tt::Com<D, I> {
         TT_FIXME("d2d1: ID2D1Geometry::Tessellate is not implemented\n");
         return E_NOTIMPL;
     }
-    HRESULT WINAPI CombineWithGeometry(ID2D1Geometry *, UINT32, const D2D1_MATRIX_3X2_F *, FLOAT, ID2D1SimplifiedGeometrySink *) override
+    /* nothing is written to the sink when the operation fails */
+    HRESULT WINAPI CombineWithGeometry(ID2D1Geometry *g, UINT32 mode, const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
-        TT_FIXME("d2d1: ID2D1Geometry::CombineWithGeometry is not implemented\n");
-        return E_NOTIMPL;
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!sink || mode > D2D1_COMBINE_MODE_EXCLUDE) return E_INVALIDARG;
+        Filled a, b;
+        std::vector<Poly> loops;
+        HRESULT hr = other_area(g, xf, tol, b);
+        if (FAILED(hr)) return hr;
+        area(core, nullptr, tol, a);
+        hr = combine(a, &b, mode, loops);
+        if (FAILED(hr)) return hr;
+        emit_loops(loops, sink);
+        return S_OK;
     }
-    HRESULT WINAPI Outline(const D2D1_MATRIX_3X2_F *, FLOAT, ID2D1SimplifiedGeometrySink *) override
+    HRESULT WINAPI Outline(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, ID2D1SimplifiedGeometrySink *sink) override
     {
-        TT_FIXME("d2d1: ID2D1Geometry::Outline is not implemented\n");
-        return E_NOTIMPL;
+        if (!core.ready) return D2DERR_WRONG_STATE;
+        if (!sink) return E_INVALIDARG;
+        Filled a;
+        std::vector<Poly> loops;
+        area(core, xf, tol, a);
+        HRESULT hr = combine(a, nullptr, D2D1_COMBINE_MODE_UNION, loops);
+        if (FAILED(hr)) return hr;
+        emit_loops(loops, sink);
+        return S_OK;
     }
     HRESULT WINAPI ComputeArea(const D2D1_MATRIX_3X2_F *xf, FLOAT tol, FLOAT *area) override
     {

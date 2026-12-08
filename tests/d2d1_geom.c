@@ -1,0 +1,404 @@
+/* Direct2D's geometry operations (src/d2d1_clip.cpp, src/d2d1_geom.cpp): CombineWithGeometry and Outline into
+ * sinks the program implements itself. Results are checked by area, bounds and point containment. */
+#define COBJMACROS
+#define CINTERFACE
+#include <stdio.h>
+#include <math.h>
+#include <float.h>
+#include <windows.h>
+#include <initguid.h>
+#include <d2d1.h>
+
+static int failures, checks;
+#define ok(c, ...) do { checks++; if (!(c)) { failures++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define G(x) ((ID2D1Geometry *)(x))
+#define REL(x) IUnknown_Release((IUnknown *)(x))
+typedef D2D1_POINT_2F P;
+
+static ID2D1Factory *factory, *factory2;
+
+/* ---- the program's own sink: records the figures and checks the order of the calls ---- */
+enum { MAX_PTS = 1 << 18, MAX_FIGS = 1 << 14 };
+static P pts[MAX_PTS];
+static int fig[MAX_FIGS + 1], nfig;          /* figure i: pts[fig[i]] .. pts[fig[i + 1]] */
+static int calls, modes, closes, in_figure, order_ok;
+static D2D1_FILL_MODE got_mode;
+
+static HRESULT WINAPI sink_qi(void *t, REFIID iid, void **out) { (void)t; (void)iid; *out = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI sink_ref(void *t) { (void)t; return 1; }
+static void WINAPI sink_mode(void *t, D2D1_FILL_MODE m) { (void)t; calls++; modes++; got_mode = m; if (nfig || in_figure) order_ok = 0; }
+static void WINAPI sink_flags(void *t, D2D1_PATH_SEGMENT f) { (void)t; (void)f; calls++; }
+static void WINAPI sink_begin(void *t, P p, D2D1_FIGURE_BEGIN b)
+{
+    (void)t; calls++;
+    if (in_figure || modes != 1 || b != D2D1_FIGURE_BEGIN_FILLED || nfig == MAX_FIGS) { order_ok = 0; return; }
+    in_figure = 1;
+    fig[nfig + 1] = fig[nfig];
+    pts[fig[nfig + 1]++] = p;
+}
+static void WINAPI sink_lines(void *t, const P *p, UINT32 n)
+{
+    (void)t; calls++;
+    if (!in_figure || fig[nfig + 1] + n > MAX_PTS) { order_ok = 0; return; }
+    memcpy(pts + fig[nfig + 1], p, n * sizeof *p);
+    fig[nfig + 1] += n;
+}
+static void WINAPI sink_beziers(void *t, const D2D1_BEZIER_SEGMENT *b, UINT32 n) { (void)t; (void)b; (void)n; calls++; order_ok = 0; }
+static void WINAPI sink_end(void *t, D2D1_FIGURE_END e)
+{
+    (void)t; calls++;
+    if (!in_figure || e != D2D1_FIGURE_END_CLOSED) order_ok = 0;
+    in_figure = 0;
+    nfig++;
+}
+static HRESULT WINAPI sink_close(void *t) { (void)t; calls++; closes++; return S_OK; }
+static const void *sink_vt[] = { sink_qi, sink_ref, sink_ref, sink_mode, sink_flags, sink_begin, sink_lines, sink_beziers, sink_end, sink_close };
+static const void **sink_obj = sink_vt;
+static ID2D1SimplifiedGeometrySink *new_sink(void)
+{
+    nfig = calls = modes = closes = in_figure = 0;
+    fig[0] = 0;
+    order_ok = 1;
+    return (ID2D1SimplifiedGeometrySink *)&sink_obj;
+}
+
+/* winding number around p, and the distance to the nearest edge */
+static int winding(const P *q, int n, double px, double py, double *dist)
+{
+    int w = 0;
+    for (int i = 0; i < n; i++) {
+        double ax = q[i].x, ay = q[i].y, bx = q[(i + 1) % n].x, by = q[(i + 1) % n].y, dx = bx - ax, dy = by - ay;
+        double l = dx * dx + dy * dy, k = l > 0 ? ((px - ax) * dx + (py - ay) * dy) / l : 0;
+        k = k < 0 ? 0 : k > 1 ? 1 : k;
+        double d = hypot(ax + dx * k - px, ay + dy * k - py), c = dx * (py - ay) - dy * (px - ax);
+        if (d < *dist) *dist = d;
+        if (ay <= py) w += by > py && c > 0;
+        else w -= by <= py && c < 0;
+    }
+    return w;
+}
+static int got_winding(double x, double y)
+{
+    double d = 1e30;
+    int w = 0;
+    for (int i = 0; i < nfig; i++) w += winding(pts + fig[i], fig[i + 1] - fig[i], x, y, &d);
+    return w;
+}
+static double got_area(void)
+{
+    double a = 0;
+    for (int f = 0; f < nfig; f++)
+        for (int i = fig[f], e = fig[f + 1]; i < e; i++) {
+            P p = pts[i], q = pts[i + 1 < e ? i + 1 : fig[f]];
+            a += (double)p.x * q.y - (double)q.x * p.y;
+        }
+    return fabs(a) / 2;
+}
+static int got_bounds(float l, float t, float r, float b)
+{
+    float x0 = FLT_MAX, y0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
+    for (int i = 0; i < fig[nfig]; i++) { x0 = fminf(x0, pts[i].x); y0 = fminf(y0, pts[i].y); x1 = fmaxf(x1, pts[i].x); y1 = fmaxf(y1, pts[i].y); }
+    return fabsf(x0 - l) < .01f && fabsf(y0 - t) < .01f && fabsf(x1 - r) < .01f && fabsf(y1 - b) < .01f;
+}
+#define ok_result(hr, figures, area, tol) do { double a_ = got_area(); \
+    ok((hr) == S_OK && order_ok && modes == 1 && !closes && !in_figure && nfig == (figures) && fabs(a_ - (area)) <= (tol), \
+       "%#lx, %d figures, area %f, order %d, modes %d, closes %d", (long)(hr), nfig, a_, order_ok, modes, closes); } while (0)
+#define ok_fails(call, want) do { new_sink(); HRESULT h_ = (call); \
+    ok(h_ == (want) && !calls, "%#lx instead of %#lx, %d calls of the sink", (long)h_, (long)(want), calls); } while (0)
+
+/* ---- geometries ---- */
+static ID2D1Geometry *rect(float l, float t, float r, float b)
+{
+    D2D1_RECT_F rc = { l, t, r, b };
+    ID2D1RectangleGeometry *g = NULL;
+    HRESULT hr = ID2D1Factory_CreateRectangleGeometry(factory, &rc, &g);
+    ok(hr == S_OK && g, "rectangle: %#lx", hr);
+    return G(g);
+}
+static ID2D1Geometry *ellipse(float x, float y, float rx, float ry)
+{
+    D2D1_ELLIPSE e = { { x, y }, rx, ry };
+    ID2D1EllipseGeometry *g = NULL;
+    HRESULT hr = ID2D1Factory_CreateEllipseGeometry(factory, &e, &g);
+    ok(hr == S_OK && g, "ellipse: %#lx", hr);
+    return G(g);
+}
+/* figures of n[i] points each, n ends with 0 */
+static ID2D1Geometry *path(D2D1_FILL_MODE mode, D2D1_FIGURE_BEGIN begin, D2D1_FIGURE_END end, const P *p, const int *n)
+{
+    ID2D1PathGeometry *g = NULL;
+    ID2D1GeometrySink *s = NULL;
+    ID2D1Factory_CreatePathGeometry(factory, &g);
+    HRESULT hr = ID2D1PathGeometry_Open(g, &s);
+    ID2D1GeometrySink_SetFillMode(s, mode);
+    for (; *n; p += *n++) {
+        ID2D1GeometrySink_BeginFigure(s, p[0], begin);
+        if (*n > 1) ID2D1GeometrySink_AddLines(s, p + 1, *n - 1);
+        ID2D1GeometrySink_EndFigure(s, end);
+    }
+    hr = ID2D1GeometrySink_Close(s);
+    ok(hr == S_OK, "path: %#lx", hr);
+    REL(s);
+    return G(g);
+}
+static ID2D1Geometry *star(int n, int step, float r, D2D1_FILL_MODE mode)
+{
+    P *p = malloc(n * sizeof *p);
+    for (int i = 0; i < n; i++) { double a = 2 * M_PI * (i * step % n) / n; p[i] = (P){ (float)(r * cos(a)), (float)(r * sin(a)) }; }
+    ID2D1Geometry *g = path(mode, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, p, (int[]){ n, 0 });
+    free(p);
+    return g;
+}
+static HRESULT combine(ID2D1Geometry *a, ID2D1Geometry *b, D2D1_COMBINE_MODE m, const D2D1_MATRIX_3X2_F *xf)
+{
+    return a->lpVtbl->CombineWithGeometry(a, b, m, xf, 0.1f, new_sink());
+}
+static HRESULT outline(ID2D1Geometry *a, const D2D1_MATRIX_3X2_F *xf) { return a->lpVtbl->Outline(a, xf, 0.1f, new_sink()); }
+
+/* ---- an object of the program's that claims to be a geometry: only its IUnknown may be called ---- */
+static int foreign_refs = 1;
+static HRESULT WINAPI foreign_qi(void *t, REFIID iid, void **out)
+{
+    if (!IsEqualGUID(iid, &IID_IUnknown) && !IsEqualGUID(iid, &IID_ID2D1Geometry)) { *out = NULL; return E_NOINTERFACE; }
+    foreign_refs++;
+    *out = t;
+    return S_OK;
+}
+static ULONG WINAPI foreign_addref(void *t) { (void)t; return ++foreign_refs; }
+static ULONG WINAPI foreign_release(void *t) { (void)t; return --foreign_refs; }
+static void WINAPI foreign_call(void *t) { (void)t; ok(0, "a method of a foreign geometry was called"); ExitProcess(1); }
+#define F4 foreign_call, foreign_call, foreign_call, foreign_call
+static const void *foreign_vt[] = { foreign_qi, foreign_addref, foreign_release, F4, F4, F4, F4 };
+static const void **foreign_obj = foreign_vt;
+
+static ID2D1Geometry *open_path(void)
+{
+    ID2D1PathGeometry *g = NULL;
+    ID2D1Factory_CreatePathGeometry(factory, &g);
+    return G(g);
+}
+
+static void test_combine(void)
+{
+    static const D2D1_MATRIX_3X2_F shift = { 1, 0, 0, 1, 5, 5 }, half = { .5f, 0, 0, .5f, 0, 0 };
+    ID2D1Geometry *a = rect(0, 0, 10, 10), *b = rect(5, 5, 15, 15), *c = rect(10, 0, 20, 10), *d = rect(10, 10, 20, 20), *e = rect(2, 2, 8, 8);
+    HRESULT hr = combine(a, b, D2D1_COMBINE_MODE_UNION, NULL);
+    ok_result(hr, 1, 175, .001);
+    ok(got_bounds(0, 0, 15, 15) && fig[1] == 8, "union: %d points", fig[1]);
+    ok(got_winding(1, 1) && got_winding(14, 14) && !got_winding(1, 14) && !got_winding(14, 1), "union: points");
+    hr = combine(a, b, D2D1_COMBINE_MODE_INTERSECT, NULL);
+    ok_result(hr, 1, 25, .001);
+    ok(got_bounds(5, 5, 10, 10), "intersection: bounds");
+    hr = combine(a, b, D2D1_COMBINE_MODE_XOR, NULL);
+    ok_result(hr, 2, 150, .001);
+    ok(!got_winding(7, 7) && got_winding(1, 1) && got_winding(14, 14), "xor: points");
+    hr = combine(a, b, D2D1_COMBINE_MODE_EXCLUDE, NULL);
+    ok_result(hr, 1, 75, .001);
+    ok(got_bounds(0, 0, 10, 10) && !got_winding(7, 7), "exclude: points");
+    /* the transform is the other geometry's */
+    hr = combine(a, a, D2D1_COMBINE_MODE_INTERSECT, &shift);
+    ok_result(hr, 1, 25, .001);
+    hr = combine(b, a, D2D1_COMBINE_MODE_EXCLUDE, &half);
+    ok_result(hr, 1, 100, .001);
+    /* the same geometry twice */
+    hr = combine(a, a, D2D1_COMBINE_MODE_UNION, NULL);
+    ok_result(hr, 1, 100, .001);
+    hr = combine(a, a, D2D1_COMBINE_MODE_XOR, NULL);
+    ok_result(hr, 0, 0, 0);
+    /* a shared edge, a shared corner */
+    hr = combine(a, c, D2D1_COMBINE_MODE_UNION, NULL);
+    ok_result(hr, 1, 200, .001);
+    ok(fig[1] == 4, "shared edge: %d points", fig[1]);
+    hr = combine(a, c, D2D1_COMBINE_MODE_INTERSECT, NULL);
+    ok_result(hr, 0, 0, 0);
+    hr = combine(a, d, D2D1_COMBINE_MODE_UNION, NULL);
+    ok_result(hr, 2, 200, .001);
+    hr = combine(a, d, D2D1_COMBINE_MODE_INTERSECT, NULL);
+    ok_result(hr, 0, 0, 0);
+    /* a hole */
+    hr = combine(a, e, D2D1_COMBINE_MODE_EXCLUDE, NULL);
+    ok_result(hr, 2, 64, .001);
+    ok(!got_winding(5, 5) && got_winding(1, 5), "hole: points");
+
+    /* into Direct2D's own sink, and on from there */
+    ID2D1PathGeometry *ring = (ID2D1PathGeometry *)open_path();
+    ID2D1GeometrySink *s = NULL;
+    BOOL in = TRUE;
+    ID2D1PathGeometry_Open(ring, &s);
+    hr = a->lpVtbl->CombineWithGeometry(a, e, D2D1_COMBINE_MODE_EXCLUDE, NULL, .1f, (ID2D1SimplifiedGeometrySink *)s);
+    ok(hr == S_OK, "into a path: %#lx", hr);
+    hr = ID2D1GeometrySink_Close(s);
+    ok(hr == S_OK, "the caller closes the path: %#lx", hr);
+    REL(s);
+    hr = ID2D1Geometry_FillContainsPoint(G(ring), ((P){ 5, 5 }), NULL, .1f, &in);
+    ok(hr == S_OK && !in, "the hole in the path: %#lx %d", hr, in);
+    hr = combine(G(ring), e, D2D1_COMBINE_MODE_UNION, NULL);
+    ok_result(hr, 1, 100, .001);
+
+    /* curves: the lens of two circles of radius 100, 100 apart */
+    ID2D1Geometry *c1 = ellipse(0, 0, 100, 100), *c2 = ellipse(100, 0, 100, 100);
+    double lens = 2 * 1e4 * acos(.5) - 50 * sqrt(3e4);
+    hr = combine(c1, c2, D2D1_COMBINE_MODE_INTERSECT, NULL);
+    ok_result(hr, 1, lens, 30);
+    int coarse = fig[1];
+    hr = c1->lpVtbl->CombineWithGeometry(c1, c2, D2D1_COMBINE_MODE_INTERSECT, NULL, .001f, new_sink());
+    ok_result(hr, 1, lens, 8);   /* a circle of four Beziers is 0.03 % too big */
+    ok(fig[1] > coarse, "a smaller tolerance gives more points: %d, %d", fig[1], coarse);
+
+    /* extreme numbers */
+    ID2D1Geometry *all = rect(-FLT_MAX, -FLT_MAX, FLT_MAX, FLT_MAX), *far_ = rect(1e9f, 1e9f, 2e9f, 2e9f), *nan_ = rect(0, 0, NAN, 5), *inf = rect(0, 0, INFINITY, 5);
+    hr = combine(all, c1, D2D1_COMBINE_MODE_INTERSECT, NULL);
+    ok_result(hr, 1, M_PI * 1e4, 100);
+    hr = combine(all, c1, D2D1_COMBINE_MODE_EXCLUDE, NULL);
+    ok(hr == S_OK && nfig == 2 && got_winding(101, 0) && !got_winding(99, 0) && got_winding(1e30, 1e30), "everything but a circle: %#lx, %d figures", hr, nfig);
+    hr = combine(a, far_, D2D1_COMBINE_MODE_UNION, NULL);
+    ok(hr == S_OK && nfig == 2 && got_winding(5, 5) && got_winding(1.5e9, 1.5e9), "far apart: %#lx, %d figures", hr, nfig);
+    D2D1_MATRIX_3X2_F bad = { 1, 0, 0, 1, NAN, 0 }, big = { 1e30f, 0, 0, 1e30f, 0, 0 }, flat = { 0, 0, 0, 0, 3, 3 };
+    ok_fails(combine(a, nan_, D2D1_COMBINE_MODE_UNION, NULL), D2DERR_BAD_NUMBER);
+    ok_fails(combine(inf, a, D2D1_COMBINE_MODE_UNION, NULL), D2DERR_BAD_NUMBER);
+    ok_fails(combine(a, a, D2D1_COMBINE_MODE_UNION, &bad), D2DERR_BAD_NUMBER);
+    ok_fails(combine(a, far_, D2D1_COMBINE_MODE_UNION, &big), D2DERR_BAD_NUMBER);   /* overflows */
+    hr = combine(a, a, D2D1_COMBINE_MODE_EXCLUDE, &flat);   /* nothing left of the other one */
+    ok_result(hr, 1, 100, .001);
+    hr = a->lpVtbl->CombineWithGeometry(a, b, D2D1_COMBINE_MODE_UNION, NULL, NAN, new_sink());
+    ok_result(hr, 1, 175, .001);
+
+    /* misuse */
+    ID2D1Geometry *open = open_path(), *other = NULL;
+    D2D1_RECT_F rc = { 0, 0, 1, 1 };
+    ID2D1Factory_CreateRectangleGeometry(factory2, &rc, (ID2D1RectangleGeometry **)&other);
+    ok_fails(combine(a, NULL, D2D1_COMBINE_MODE_UNION, NULL), E_INVALIDARG);
+    ok_fails(combine(a, b, 4, NULL), E_INVALIDARG);
+    ok_fails(a->lpVtbl->CombineWithGeometry(a, b, D2D1_COMBINE_MODE_UNION, NULL, .1f, NULL), E_INVALIDARG);
+    ok_fails(combine(a, open, D2D1_COMBINE_MODE_UNION, NULL), D2DERR_WRONG_STATE);
+    ok_fails(combine(open, a, D2D1_COMBINE_MODE_UNION, NULL), D2DERR_WRONG_STATE);
+    ok_fails(combine(a, other, D2D1_COMBINE_MODE_UNION, NULL), D2DERR_WRONG_FACTORY);
+    ok_fails(combine(a, (ID2D1Geometry *)&foreign_obj, D2D1_COMBINE_MODE_UNION, NULL), E_INVALIDARG);
+    ok(foreign_refs == 1, "the foreign object has %d references", foreign_refs);
+
+    ID2D1Geometry *done[] = { a, b, c, d, e, G(ring), c1, c2, all, far_, nan_, inf, open, other };
+    for (int i = 0; i < (int)ARRAYSIZE(done); i++) ok(REL(done[i]) == 0, "geometry %d is still referenced", i);
+}
+
+static void test_outline(void)
+{
+    static const D2D1_MATRIX_3X2_F twice = { 2, 0, 0, 2, 7, 0 };
+    /* a pentagram: its middle is a hole with the alternate rule */
+    double rin = 10 * cos(2 * M_PI / 5) / cos(M_PI / 5), all = 10 * 10 * rin * sin(M_PI / 5) / 2, mid = 5 * rin * rin * sin(2 * M_PI / 5) / 2;
+    ID2D1Geometry *g = star(5, 2, 10, D2D1_FILL_MODE_WINDING);
+    HRESULT hr = outline(g, NULL);
+    ok_result(hr, 1, all, .01);
+    ok(fig[1] == 10 && got_winding(0, 0), "star: %d points", fig[1]);
+    hr = outline(g, &twice);
+    ok_result(hr, 1, all * 4, .04);
+    ok(got_winding(7, 0) && !got_winding(-12, 0), "star: transform");
+    ok_fails(g->lpVtbl->Outline(g, NULL, .1f, NULL), E_INVALIDARG);
+    REL(g);
+    g = star(5, 2, 10, D2D1_FILL_MODE_ALTERNATE);
+    hr = outline(g, NULL);
+    ok(hr == S_OK && fabs(got_area() - (all - mid)) < .01 && !got_winding(0, 0) && order_ok, "alternate star: %#lx, area %f", hr, got_area());
+    REL(g);
+
+    /* a square inside a square, the same way round: a hole only with the alternate rule */
+    static const P sq[8] = { { 0, 0 }, { 10, 0 }, { 10, 10 }, { 0, 10 }, { 2, 2 }, { 8, 2 }, { 8, 8 }, { 2, 8 } };
+    for (int mode = 0; mode < 2; mode++) {
+        g = path(mode, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_OPEN, sq, (int[]){ 4, 4, 0 });   /* open figures fill like closed ones */
+        hr = outline(g, NULL);
+        ok_result(hr, mode ? 1 : 2, mode ? 100 : 64, .001);
+        REL(g);
+    }
+    /* hollow figures, lines and points have no area; nor has an empty path */
+    g = path(D2D1_FILL_MODE_WINDING, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, sq, (int[]){ 4, 0 });
+    hr = outline(g, NULL);
+    ok_result(hr, 0, 0, 0);
+    REL(g);
+    static const P flat[6] = { { 0, 0 }, { 10, 10 }, { 5, 5 }, { 1, 1 }, { 1, 1 }, { 3, 3 } };
+    g = path(D2D1_FILL_MODE_WINDING, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, flat, (int[]){ 3, 1, 2, 0 });
+    hr = outline(g, NULL);
+    ok_result(hr, 0, 0, 0);
+    REL(g);
+    g = path(D2D1_FILL_MODE_WINDING, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, flat, (int[]){ 0 });
+    hr = outline(g, NULL);
+    ok_result(hr, 0, 0, 0);
+    REL(g);
+    g = open_path();
+    ok_fails(outline(g, NULL), D2DERR_WRONG_STATE);
+    REL(g);
+    /* a hole that touches the border in a corner */
+    static const P touch[7] = { { 0, 0 }, { 10, 0 }, { 10, 10 }, { 0, 10 }, { 0, 0 }, { 5, 2 }, { 2, 5 } };
+    g = path(D2D1_FILL_MODE_ALTERNATE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, touch, (int[]){ 4, 3, 0 });
+    hr = outline(g, NULL);
+    ok_result(hr, 2, 100 - 10.5, .001);
+    REL(g);
+    /* millions of crossings: an error after a short time */
+    g = star(5001, 2500, 100, D2D1_FILL_MODE_WINDING);
+    DWORD t = GetTickCount();
+    ok_fails(outline(g, NULL), E_OUTOFMEMORY);
+    ok(GetTickCount() - t < 20000, "too many crossings: %lu ms", GetTickCount() - t);
+    REL(g);
+}
+
+/* ---- random polygons, the results sampled at points ---- */
+static unsigned seed = 12345;
+static unsigned rnd(void) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; }
+typedef struct { P p[40]; int n[4], mode; ID2D1Geometry *g; } Random;
+static void random_geometry(Random *r, int coarse)
+{
+    int k = 0, figs = 1 + rnd() % 3;
+    r->mode = rnd() & 1;
+    memset(r->n, 0, sizeof r->n);
+    for (int f = 0; f < figs; f++) {
+        r->n[f] = 1 + rnd() % 12;
+        /* on a coarse grid most points, edges and corners coincide */
+        for (int i = 0; i < r->n[f]; i++, k++)
+            r->p[k] = coarse ? (P){ (float)(rnd() % 7) * 10, (float)(rnd() % 7) * 10 } : (P){ (float)(rnd() % 60000) / 1000, (float)(rnd() % 60000) / 1000 };
+    }
+    r->g = path(r->mode, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, r->p, r->n);
+}
+static int random_contains(const Random *r, double x, double y, double *d)
+{
+    int w = 0, k = 0;
+    for (int f = 0; r->n[f]; k += r->n[f++]) w += winding(r->p + k, r->n[f], x, y, d);
+    return r->mode ? w != 0 : w & 1;
+}
+static void test_random(void)
+{
+    int bad = 0, samples = 0;
+    for (int it = 0; it < 3000 && bad < 5; it++) {
+        Random a, b;
+        random_geometry(&a, it & 1);
+        random_geometry(&b, it & 1);
+        int mode = rnd() % 5;   /* 4: Outline */
+        HRESULT hr = mode < 4 ? combine(a.g, b.g, mode, NULL) : outline(a.g, NULL);
+        if (hr != S_OK || !order_ok || closes) { bad++; printf("case %d: %#lx, order %d\n", it, hr, order_ok); }
+        for (int i = 0; i < 50; i++) {
+            double x = (rnd() % 7000) / 100. - 5, y = (rnd() % 7000) / 100. - 5, d = 1e30;
+            int ia = random_contains(&a, x, y, &d), ib = random_contains(&b, x, y, &d), w = got_winding(x, y);
+            if (d < 1e-3) continue;
+            int want = mode == 0 ? ia || ib : mode == 1 ? ia && ib : mode == 2 ? ia != ib : mode == 3 ? ia && !ib : ia;
+            samples++;
+            /* 0 or the same sign everywhere: right with both fill modes */
+            if (w != want) { bad++; printf("case %d, mode %d: winding %d at %f,%f instead of %d\n", it, mode, w, x, y, want); break; }
+        }
+        REL(a.g);
+        REL(b.g);
+    }
+    ok(!bad && samples > 100000, "random: %d bad, %d samples", bad, samples);
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    HRESULT hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory);
+    ok(hr == S_OK && factory, "factory: %#lx", hr);
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &IID_ID2D1Factory, NULL, (void **)&factory2);
+    ok(hr == S_OK && factory2, "second factory: %#lx", hr);
+    if (!factory || !factory2) { printf("D2D1 GEOM FAIL (no factory)\n"); return 1; }
+    test_combine();
+    test_outline();
+    test_random();
+    REL(factory2);
+    REL(factory);
+    printf("%d checks, %d failures\n%s\n", checks, failures, failures ? "D2D1 GEOM FAIL" : "D2D1 GEOM OK");
+    return failures ? 1 : 0;
+}

@@ -1,7 +1,7 @@
 /*
  * Direct2D (d2d1.dll), shared between src/d2d1.cpp (factory, devices, brushes, bitmaps; with
- * src/d2d1_internal.h), src/d2d1_target.cpp (render targets, text) and src/d2d1_geom.cpp (geometries,
- * flattening, stroking, the coverage rasterizer).
+ * src/d2d1_internal.h), src/d2d1_target.cpp (render targets, text), src/d2d1_geom.cpp (geometries,
+ * flattening, stroking, the coverage rasterizer) and src/d2d1_clip.cpp (boolean operations).
  * Design: docs/arch/graphics.md, "Direct2D".
  *
  * Interfaces have external linkage on purpose: Titania calls methods of application objects
@@ -102,6 +102,7 @@ enum : UINT32 { D2D1_LINE_JOIN_MITER = 0, D2D1_LINE_JOIN_BEVEL = 1, D2D1_LINE_JO
 enum : UINT32 { D2D1_DASH_STYLE_SOLID = 0, D2D1_DASH_STYLE_DASH, D2D1_DASH_STYLE_DOT, D2D1_DASH_STYLE_DASH_DOT, D2D1_DASH_STYLE_DASH_DOT_DOT, D2D1_DASH_STYLE_CUSTOM };
 enum : UINT32 { D2D1_STROKE_TRANSFORM_TYPE_NORMAL = 0, D2D1_STROKE_TRANSFORM_TYPE_FIXED = 1, D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE = 2 };
 enum : UINT32 { D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES = 0, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES = 1 };
+enum : UINT32 { D2D1_COMBINE_MODE_UNION = 0, D2D1_COMBINE_MODE_INTERSECT = 1, D2D1_COMBINE_MODE_XOR = 2, D2D1_COMBINE_MODE_EXCLUDE = 3 };
 enum : UINT32 { D2D1_BITMAP_OPTIONS_TARGET = 1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW = 2, D2D1_BITMAP_OPTIONS_CPU_READ = 4, D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE = 8 };
 enum : UINT32 { D2D1_MAP_OPTIONS_READ = 1, D2D1_MAP_OPTIONS_WRITE = 2, D2D1_MAP_OPTIONS_DISCARD = 4 };
 enum : UINT32 { D2D1_PRIMITIVE_BLEND_SOURCE_OVER = 0, D2D1_PRIMITIVE_BLEND_COPY = 1, D2D1_PRIMITIVE_BLEND_MIN = 2, D2D1_PRIMITIVE_BLEND_ADD = 3, D2D1_PRIMITIVE_BLEND_MAX = 4 };
@@ -263,7 +264,15 @@ void path_arc(Figure &f, Pt from, const D2D1_ARC_SEGMENT &a);   /* appends Bezie
 
 /* flattened outlines */
 struct Poly { std::vector<Pt> p; bool closed = false, filled = true; };
-void flatten(const Path &p, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke);
+/* max_points: stops soon after that many (for callers that refuse more) */
+void flatten(const Path &p, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points = SIZE_MAX);
+
+/* boolean operations (src/d2d1_clip.cpp). The result: closed loops that do not cross themselves or each other,
+ * holes turning the other way, so both fill modes give the same area. D2DERR_BAD_NUMBER: a point is not
+ * finite; E_OUTOFMEMORY: too many points or crossings */
+constexpr size_t MAX_CLIP_POINTS = 1u << 21;
+struct Filled { std::vector<Poly> polys; bool nonzero = false; };
+HRESULT combine(const Filled &a, const Filled *b, UINT32 mode, std::vector<Poly> &out);   /* b NULL: a alone (union) */
 
 struct StrokeProps {
     UINT32 start_cap = D2D1_CAP_STYLE_FLAT, end_cap = D2D1_CAP_STYLE_FLAT, dash_cap = D2D1_CAP_STYLE_FLAT, join = D2D1_LINE_JOIN_MITER;
