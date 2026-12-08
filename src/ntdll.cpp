@@ -658,6 +658,99 @@ static NTSTATUS_ query_attributes_by_name(OBJECT_ATTRIBUTES_ *oa, void *info, UL
 }
 static WINAPI NTSTATUS_ tt_NtQueryAttributesFile(OBJECT_ATTRIBUTES_ *oa, void *info) { return query_attributes_by_name(oa, info, 40, 4); }
 static WINAPI NTSTATUS_ tt_NtQueryFullAttributesFile(OBJECT_ATTRIBUTES_ *oa, void *info) { return query_attributes_by_name(oa, info, 56, 34); }
+static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB *io, void *info, ULONG len, int cls)
+{
+    NTSTATUS pst = 0;
+    tt_oa oac;
+    if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_range(info, len, &pst)) return (NTSTATUS_)pst;
+
+    struct FSTAT_ {
+        alignas(8) int64_t FileId, CreationTime, LastAccessTime, LastWriteTime, ChangeTime, AllocationSize, EndOfFile;
+        ULONG FileAttributes, ReparseTag, NumberOfLinks, EffectiveAccess;
+    };
+    struct FSTAT_LX_ : FSTAT_ {
+        ULONG LxFlags, LxUid, LxGid, LxMode, LxDeviceIdMajor, LxDeviceIdMinor;
+    };
+    static_assert(sizeof(FSTAT_) == 72, "FILE_STAT_INFORMATION size");
+    static_assert(sizeof(FSTAT_LX_) == 96, "FILE_STAT_LX_INFORMATION size");
+
+    ULONG need = 0;
+    switch (cls) {
+    case 4:  need = 40; break; /* FileBasicInformation */
+    case 34: need = 56; break; /* FileNetworkOpenInformation */
+    case 68: need = 72; break; /* FileStatInformation */
+    case 70: need = 96; break; /* FileStatLxInformation */
+    case 71: need = 4;  break; /* FileCaseSensitiveInformation */
+    case 74: need = 72; break; /* FileStatBasicInformation */
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (!info || len < need) return (NTSTATUS_)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+
+    std::u16string path;
+    NTSTATUS_ st = nt_to_win32_oa(oac, path);
+    if (st) return st;
+    std::string w8 = utf8(path);
+    char dev[8];
+    if (!istarts(path, "\\\\") && !tt_path_device(w8.c_str(), dev)) {
+        char *up = tt_win_to_unix(w8.c_str());
+        if (!up) return ST_NO_MEMORY;
+        struct stat sb; struct timespec birth; DWORD rp;
+        if (tt_stat_win(up, &sb, &rp, &birth)) {
+            int e = errno;
+            st = win32_to_status(tt_path_error(up, e));
+            free(up);
+            return st;
+        }
+        bool trailing = !path.empty() && (path.back() == u'\\' || path.back() == u'/');
+        if (trailing && !S_ISDIR(sb.st_mode)) { free(up); return ST_OBJECT_NAME_INVALID; }
+        if (tt_share_path_delete_pending(sb.st_dev, sb.st_ino)) { free(up); return (NTSTATUS_)0xC0000056; }
+        FBASIC bi; fill_basic(sb, birth, up, &bi);
+        bi.Attributes |= rp;
+        free(up);
+
+        if (cls == 4) {
+            memcpy(info, &bi, 40);
+        } else if (cls == 34) {
+            uint8_t b[56]; fill_network_open(sb, bi, b);
+            memcpy(info, b, 56);
+        } else if (cls == 71) {
+            ULONG cs_flags = 0;
+            memcpy(info, &cs_flags, 4);
+        } else {
+            bool dir = S_ISDIR(sb.st_mode);
+            FSTAT_LX_ lx{};
+            lx.FileId = (int64_t)sb.st_ino;
+            lx.CreationTime = bi.Creation;
+            lx.LastAccessTime = bi.Access;
+            lx.LastWriteTime = bi.Write;
+            lx.ChangeTime = bi.Change;
+            lx.AllocationSize = dir ? 0 : (int64_t)sb.st_blocks * 512;
+            lx.EndOfFile = dir ? 0 : (int64_t)sb.st_size;
+            lx.FileAttributes = bi.Attributes;
+            lx.ReparseTag = rp ? TT_REPARSE_TAG_SYMLINK : 0;
+            lx.NumberOfLinks = (ULONG)sb.st_nlink;
+            lx.EffectiveAccess = 0x001F01FFu; /* FILE_ALL_ACCESS */
+            lx.LxFlags = 0x7u; /* HAS_UID | HAS_GID | HAS_MODE */
+            lx.LxUid = (ULONG)sb.st_uid;
+            lx.LxGid = (ULONG)sb.st_gid;
+            lx.LxMode = (ULONG)sb.st_mode;
+            lx.LxDeviceIdMajor = (ULONG)((sb.st_rdev >> 8) & 0xFFFu);
+            lx.LxDeviceIdMinor = (ULONG)((sb.st_rdev & 0xFFu) | ((sb.st_rdev >> 12) & 0xFFF00u));
+            memcpy(info, &lx, need);
+        }
+        io->Status = ST_SUCCESS;
+        io->Information = need;
+        return ST_SUCCESS;
+    }
+    HANDLE h; IOSB tmp_io = {};
+    st = tt_NtCreateFile(&h, 0x80 /* FILE_READ_ATTRIBUTES */, oa, &tmp_io, NULL, 0, 7, 1, 0x4000, NULL, 0);
+    if (st) return st;
+    st = tt_NtQueryInformationFile(h, io, info, len, cls);
+    tt_NtClose(h);
+    return st;
+}
 static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
 {
     NTSTATUS pst = 0;
@@ -1071,6 +1164,21 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     io->Information = used;
     if (ev_ref) tt_event_set(ev_ref.get());
     return io->Status = ST_SUCCESS;
+}
+static WINAPI NTSTATUS_ tt_NtQueryDirectoryFileEx(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io,
+                                                  void *buf, ULONG len, int cls, ULONG flags, UNICODE_STRING *mask)
+{
+    if (flags & ~0x1Fu /* SL_QUERY_DIRECTORY_MASK */) {
+        tt::Ref o;
+        if (NTSTATUS_ st = file_ref(h, o)) return st;
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+        if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        return ST_INVALID_PARAMETER;
+    }
+    BOOLEAN restart = (flags & 0x01u /* SL_RESTART_SCAN */) ? 1 : 0;
+    BOOLEAN single  = (flags & 0x02u /* SL_RETURN_SINGLE_ENTRY */) ? 1 : 0;
+    return tt_NtQueryDirectoryFile(h, ev, apc, ctx, io, buf, len, cls, single, mask, restart);
 }
 /* HID device handles (src/hid.cpp) take IOCTL_HID_*; they complete synchronously. XUSB handles (xusb.cpp) too, but a
  * wait on an overlapped one pends: STATUS_PENDING, and io, ev, the APC or the completion port get the result */
@@ -2168,6 +2276,11 @@ static const char *object_type_name(const tt_object *o)
         if (o->u.custom.kind == 0x4E54534C) return "SymbolicLink";
         if (o->u.custom.kind == 0x4E544442 || o->u.custom.kind == 'D') return "DebugObject";
         if (o->u.custom.kind == TT_WCP_KIND) return "WaitCompletionPacket";
+        if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C50434D || o->u.custom.kind == 0x4C504357) return "ALPC Port";
+        if (o->u.custom.kind == 0x45565052) return "EventPair";
+        if (o->u.custom.kind == 0x50524F46) return "Profile";
+        if (o->u.custom.kind == 0x53455353) return "Session";
+        if (o->u.custom.kind == 0x50414354) return "ActivityReference";
         return "Unknown";
     default: return "Unknown";
     }
@@ -5268,8 +5381,11 @@ TT_EXPORTS("ntdll", ntdll_nt,
     TT_X(LdrShutdownThread), TT_X(LdrShutdownProcess),
     TT_X(NtCreateFile), TT_X(NtOpenFile), TT_X(NtClose), TT_X(NtDeleteFile), { "ZwDeleteFile", (void *)tt_NtDeleteFile },
     TT_X(NtQueryInformationFile), TT_X(NtQueryAttributesFile), TT_X(NtQueryFullAttributesFile),
+    TT_X(NtQueryInformationByName), { "ZwQueryInformationByName", (void *)tt_NtQueryInformationByName },
     { "ZwQueryAttributesFile", (void *)tt_NtQueryAttributesFile }, { "ZwQueryFullAttributesFile", (void *)tt_NtQueryFullAttributesFile }, TT_X(NtSetInformationFile),
-    TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile), TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),
+    TT_X(NtQueryVolumeInformationFile), TT_X(NtQueryDirectoryFile),
+    TT_X(NtQueryDirectoryFileEx), { "ZwQueryDirectoryFileEx", (void *)tt_NtQueryDirectoryFileEx },
+    TT_X(NtDeviceIoControlFile), TT_X(NtFsControlFile), TT_X(NtCreateNamedPipeFile),
     TT_X(NtFlushBuffersFile), { "ZwFlushBuffersFile", (void *)tt_NtFlushBuffersFile },
     TT_X(NtFlushBuffersFileEx), { "ZwFlushBuffersFileEx", (void *)tt_NtFlushBuffersFileEx },
     TT_X(NtQuerySystemInformation), TT_X(NtQueryInformationProcess), TT_X(NtSetInformationProcess),

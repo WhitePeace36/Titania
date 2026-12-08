@@ -27,6 +27,7 @@
  *     RtlWow64RequestCrossProcessHeavyFlush)
  */
 #include "titania.h"
+#include "ntdll_alpc_internal.h"
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -89,15 +90,33 @@ constexpr NTSTATUS ST_DEBUGGER_INACTIVE        = (NTSTATUS)0xC0000354;
 constexpr NTSTATUS ST_TX_ALREADY_COMMITTED     = (NTSTATUS)0xC0190005;
 constexpr NTSTATUS ST_TX_ALREADY_ABORTED       = (NTSTATUS)0xC0190006;
 
-constexpr int KIND_PORT_CONN   = 0x4C504343; /* 'LPCC' - LPC/ALPC listening connection port */
-constexpr int KIND_PORT_COMM   = 0x4C50434D; /* 'LPCM' - LPC/ALPC communication port (client or server end) */
 constexpr int KIND_MAILSLOT    = 0x4D534C54; /* 'MSLT' - mailslot server handle */
 constexpr int KIND_TX          = 'T';        /* matches src/ktm.cpp tx_state */
 
+using tt_alpc::KIND_PORT_CONN;
+using tt_alpc::KIND_PORT_COMM;
+using tt_alpc::KIND_PORT_WAITABLE;
+using tt_alpc::LPC_REQUEST;
+using tt_alpc::LPC_REPLY;
+using tt_alpc::LPC_DATAGRAM;
+using tt_alpc::LPC_LOST_REPLY;
+using tt_alpc::LPC_PORT_CLOSED;
+using tt_alpc::LPC_CLIENT_DIED;
+using tt_alpc::LPC_EXCEPTION;
+using tt_alpc::LPC_DEBUG_EVENT;
+using tt_alpc::LPC_ERROR_EVENT;
+using tt_alpc::LPC_CONNECTION_REQUEST;
+using tt_alpc::OA_;
+using tt_alpc::CLIENT_ID_;
+using tt_alpc::PORT_MESSAGE_;
+using tt_alpc::ALPC_PORT_ATTRIBUTES_;
+using tt_alpc::PortMsg;
+using tt_alpc::PortChannel;
+using tt_alpc::PortHandleData;
+
 inline bool is_pseudo_handle(HANDLE h)
 {
-    LONG_PTR v = (LONG_PTR)h;
-    return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
+    return tt_alpc::is_pseudo_handle(h);
 }
 
 struct KeepLastError {
@@ -117,34 +136,50 @@ inline bool probe_wr(void *p, size_t n, NTSTATUS *st)
     return tt_probe_write_range(p, n, st);
 }
 
-struct OA_ {
-    ULONG Length;
-    HANDLE RootDirectory;
-    UNICODE_STRING *ObjectName;
-    ULONG Attributes;
-    void *SecurityDescriptor;
-    void *SecurityQualityOfService;
-};
-
-struct CLIENT_ID_ {
-    HANDLE UniqueProcess;
-    HANDLE UniqueThread;
-};
-
 struct IOSB_ {
     union { NTSTATUS Status; void *Pointer; };
     ULONG_PTR Information;
 };
 
+using tt_alpc::read_us;
+using tt_alpc::read_oa_name;
+using tt_alpc::fold_ci;
+using tt_alpc::nt_timeout_to_mono;
+
+} // namespace
+
+/* ================================================================== Shared LPC / ALPC port core */
+
+DWORD tt_port_rights(DWORD access)
+{
+    if (access & 0x10000000u /* GENERIC_ALL */) access |= tt_alpc::PORT_ALL_ACCESS;
+    if (access & 0x80000000u /* GENERIC_READ */) access |= 0x00020001u;
+    if (access & 0x40000000u /* GENERIC_WRITE */) access |= 0x00020001u;
+    if (access & 0x20000000u /* GENERIC_EXECUTE */) access |= 0x00020001u;
+    return access & tt_alpc::PORT_ALL_ACCESS;
+}
+
+namespace tt_alpc {
+
+pthread_mutex_t g_port_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<std::u16string, std::weak_ptr<PortChannel>> g_port_registry;
+ULONG g_next_msg_id = 1;
+
+bool is_pseudo_handle(HANDLE h)
+{
+    LONG_PTR v = (LONG_PTR)h;
+    return v == -1 || v == -2 || v == -4 || v == -5 || v == -6;
+}
+
 bool read_us(const UNICODE_STRING *us_ptr, std::u16string &out, NTSTATUS *st)
 {
     out.clear();
-    if (!probe_rd(us_ptr, sizeof *us_ptr, st)) return false;
+    if (!tt_probe_read_range(us_ptr, sizeof *us_ptr, st)) return false;
     UNICODE_STRING us;
     memcpy(&us, us_ptr, sizeof us);
     if ((us.Length & 1) || us.Length > us.MaximumLength) { *st = ST_OBJECT_NAME_INVALID; return false; }
     if (us.Length) {
-        if (!probe_rd(us.Buffer, us.Length, st)) return false;
+        if (!tt_probe_read_range(us.Buffer, us.Length, st)) return false;
         out.resize(us.Length / 2);
         memcpy(out.data(), us.Buffer, us.Length);
     }
@@ -156,7 +191,7 @@ bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_n
     has_name = false;
     name.clear();
     if (!oa) return true;
-    if (!probe_rd(oa, sizeof oa_copy, st)) return false;
+    if (!tt_probe_read_range(oa, sizeof oa_copy, st)) return false;
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (oa_copy.Length != sizeof oa_copy) { *st = ST_INVALID_PARAMETER; return false; }
     if (oa_copy.ObjectName) {
@@ -173,7 +208,6 @@ std::u16string fold_ci(const std::u16string &s)
     return r;
 }
 
-/* Compute CLOCK_MONOTONIC deadline from NT relative/absolute 100ns LARGE_INTEGER timeout */
 bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
 {
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -183,7 +217,6 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
         if (ticks > (uint64_t)INT64_MAX / 100ull) return false; /* effectively infinite */
         rel_ns = (int64_t)(ticks * 100ull);
     } else {
-        /* Absolute Windows FILETIME (100ns since 1601-01-01) -> relative to current wall clock */
         struct timespec rt{};
         clock_gettime(CLOCK_REALTIME, &rt);
         int64_t now_ft = ((int64_t)rt.tv_sec + 11644473600ll) * 10000000ll + rt.tv_nsec / 100;
@@ -202,95 +235,26 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
     return true;
 }
 
-/* ================================================================== LPC / ALPC ports */
+PortChannel::~PortChannel()
+{
+    for (auto &kv : views) {
+        if (kv.second.view_base && kv.second.view_size)
+            munmap(kv.second.view_base, kv.second.view_size);
+    }
+    views.clear();
+    for (auto &kv : sections) {
+        if (kv.second.fd >= 0) close(kv.second.fd);
+    }
+    sections.clear();
+    if (iocp_obj) {
+        tt_object_release(iocp_obj);
+        iocp_obj = nullptr;
+    }
+    pthread_cond_destroy(&cv);
+    pthread_mutex_destroy(&mu);
+}
 
-struct PORT_MESSAGE_ {
-    union {
-        struct { USHORT DataLength; USHORT TotalLength; } s1;
-        ULONG Length;
-    } u1;
-    union {
-        struct { USHORT Type; USHORT DataInfoOffset; } s2;
-        ULONG ZeroInit;
-    } u2;
-    CLIENT_ID_ ClientId;
-    ULONG MessageId;
-    union {
-        SIZE_T ClientViewSize;
-        ULONG CallbackId;
-    };
-};
-static_assert(sizeof(PORT_MESSAGE_) == (sizeof(void *) == 8 ? 40 : 24), "PORT_MESSAGE size");
-
-constexpr USHORT LPC_REQUEST            = 1;
-constexpr USHORT LPC_REPLY              = 2;
-constexpr USHORT LPC_DATAGRAM           = 3;
-constexpr USHORT LPC_LOST_REPLY         = 4;
-constexpr USHORT LPC_PORT_CLOSED        = 5;
-constexpr USHORT LPC_CLIENT_DIED        = 6;
-constexpr USHORT LPC_EXCEPTION          = 7;
-constexpr USHORT LPC_DEBUG_EVENT        = 8;
-constexpr USHORT LPC_ERROR_EVENT        = 9;
-constexpr USHORT LPC_CONNECTION_REQUEST = 10;
-
-struct ALPC_PORT_ATTRIBUTES_ {
-    ULONG Flags;
-    ULONG QosLength;
-    ULONG QosImpersonationLevel;
-    BYTE QosContextTrackingMode;
-    BYTE QosEffectiveOnly;
-    WORD QosPad;
-    SIZE_T MaxMessageLength;
-    SIZE_T MemoryBandwidth;
-    SIZE_T MaxPoolUsage;
-    SIZE_T MaxSectionSize;
-    SIZE_T MaxViewSize;
-    SIZE_T MaxTotalSectionSize;
-    ULONG DupObjectTypes;
-#ifdef __x86_64__
-    ULONG Reserved;
-#endif
-};
-
-struct PortMsg {
-    PORT_MESSAGE_ hdr{};
-    std::vector<BYTE> payload;
-    ULONG_PTR port_context = 0;
-    std::weak_ptr<struct PortChannel> reply_chan; /* channel expecting reply for this message */
-};
-
-struct PortChannel {
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    bool is_alpc = false;
-    bool is_conn_port = false;
-    bool disconnected = false;
-    bool accepted = false;
-    bool rejected = false;
-    bool completed = false;
-    SIZE_T max_msg_len = 65535;
-    SIZE_T max_conn_info = 256;
-    ULONG_PTR port_context = 0;
-    std::u16string name;
-    std::weak_ptr<PortChannel> peer;   /* for comm ports: paired end (weak to avoid ref cycles) */
-    std::weak_ptr<PortChannel> server; /* for comm / pending connect: listening port (weak) */
-    std::deque<PortMsg> inbox;
-    std::unordered_map<ULONG, PortMsg> replies;
-    std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_connects;
-    std::unordered_map<ULONG, std::weak_ptr<PortChannel>> pending_replies;
-    std::vector<BYTE> connect_reply_data;
-    ~PortChannel() { pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
-};
-
-struct PortHandleData {
-    std::shared_ptr<PortChannel> ch;
-};
-
-static pthread_mutex_t g_port_reg_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<std::u16string, std::weak_ptr<PortChannel>> g_port_registry;
-static ULONG g_next_msg_id = 1;
-
-static void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
+void port_disconnect_channel(const std::shared_ptr<PortChannel> &ch)
 {
     std::shared_ptr<PortChannel> peer;
     std::vector<std::shared_ptr<PortChannel>> pending_cli;
@@ -339,14 +303,14 @@ static void port_handle_destroy(void *p)
     delete d;
 }
 
-static NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_ptr<PortChannel> &out)
+NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_ptr<PortChannel> &out)
 {
     if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_CUSTOM) return ST_OBJECT_TYPE_MISMATCH;
     int k = r->u.custom.kind;
-    if ((k == KIND_PORT_CONN && allow_conn) || (k == KIND_PORT_COMM && allow_comm)) {
+    if ((((k == KIND_PORT_CONN) || (k == KIND_PORT_WAITABLE)) && allow_conn) || (k == KIND_PORT_COMM && allow_comm)) {
         auto *d = (PortHandleData *)r->u.custom.data;
         if (!d || !d->ch) return ST_INVALID_HANDLE;
         out = d->ch;
@@ -355,20 +319,20 @@ static NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::s
     return ST_OBJECT_TYPE_MISMATCH;
 }
 
-static HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_attrs)
+HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_attrs)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return nullptr;
     o->u.custom.kind = kind;
     o->u.custom.data = new PortHandleData{ std::move(ch) };
     o->u.custom.destroy = port_handle_destroy;
-    HANDLE h = tt_handle_alloc_access(o, 0x001F0001u);
+    HANDLE h = tt_handle_alloc_access(o, PORT_ALL_ACCESS);
     if (!h) { tt_object_release(o); return nullptr; }
     if (oa_attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 
-static CLIENT_ID_ current_cid()
+CLIENT_ID_ current_cid()
 {
     typedef DWORD (WINAPI *id_fn)(void);
     DWORD pid = ((id_fn)tt_builtin_lookup("kernel32", "GetCurrentProcessId"))();
@@ -376,13 +340,13 @@ static CLIENT_ID_ current_cid()
     return { (HANDLE)(uintptr_t)pid, (HANDLE)(uintptr_t)tid };
 }
 
-static int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline)
+int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline)
 {
     if (!deadline) return pthread_cond_wait(cv, mu);
     return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, deadline);
 }
 
-static NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out)
+NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out)
 {
     NTSTATUS st = 0;
     if (!probe_rd(src, sizeof *src, &st)) return st;
@@ -399,7 +363,7 @@ static NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortM
     return ST_OK;
 }
 
-static NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_sz_inout)
+NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_sz_inout)
 {
     NTSTATUS st = 0;
     SIZE_T need = sizeof(PORT_MESSAGE_) + msg.payload.size();
@@ -419,7 +383,8 @@ static NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T
     return ST_OK;
 }
 
-static NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T max_msg, bool is_alpc)
+NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, SIZE_T max_msg,
+                            bool is_alpc, bool is_waitable, ULONG port_flags)
 {
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
@@ -427,10 +392,13 @@ static NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, 
     std::u16string name;
     bool has_name = false;
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
+    if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
 
     auto ch = std::make_shared<PortChannel>();
     ch->is_alpc = is_alpc;
     ch->is_conn_port = true;
+    ch->is_waitable = is_waitable;
+    ch->port_flags = port_flags;
     ch->max_conn_info = max_conn ? max_conn : 256;
     ch->max_msg_len = max_msg ? max_msg : 65535;
     ch->name = name;
@@ -443,13 +411,13 @@ static NTSTATUS create_port_common(HANDLE *out, const OA_ *oa, SIZE_T max_conn, 
         g_port_registry[key] = ch;
     }
 
-    HANDLE h = alloc_port_handle(ch, KIND_PORT_CONN, oa_copy.Attributes);
+    HANDLE h = alloc_port_handle(ch, is_waitable ? KIND_PORT_WAITABLE : KIND_PORT_CONN, oa_copy.Attributes);
     if (!h) return ST_NO_MEMORY;
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
 
-static std::shared_ptr<PortChannel> lookup_named_port(const std::u16string &name)
+std::shared_ptr<PortChannel> lookup_named_port(const std::u16string &name)
 {
     tt::ScopedLock l(g_port_reg_lock);
     auto it = g_port_registry.find(fold_ci(name));
@@ -457,13 +425,111 @@ static std::shared_ptr<PortChannel> lookup_named_port(const std::u16string &name
     return it->second.lock();
 }
 
-} // namespace
+NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ *client_oa,
+                             const ALPC_PORT_ATTRIBUTES_ *port_attr, DWORD flags,
+                             PORT_MESSAGE_ *conn_msg, SIZE_T *conn_msg_sz,
+                             const int64_t *timeout)
+{
+    (void)flags;
+    NTSTATUS st = 0;
+    OA_ oa_copy{}; std::u16string unused; bool has_unused = false;
+    if (!read_oa_name(client_oa, oa_copy, unused, has_unused, &st)) return st;
+    if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
+    ALPC_PORT_ATTRIBUTES_ pa{};
+    if (port_attr) {
+        if (!probe_rd(port_attr, sizeof *port_attr, &st)) return st;
+        memcpy(&pa, port_attr, sizeof pa);
+    }
+    struct timespec deadline{};
+    bool has_deadline = false;
+    if (timeout) {
+        int64_t tv = 0;
+        if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
+        has_deadline = nt_timeout_to_mono(tv, deadline);
+    }
+    if (conn_msg_sz && (!probe_rd(conn_msg_sz, sizeof(SIZE_T), &st) || !probe_wr(conn_msg_sz, sizeof(SIZE_T), &st))) return st;
+    if (name.empty()) return ST_OBJECT_NAME_INVALID;
+
+    auto srv = lookup_named_port(name);
+    if (!srv) return ST_OBJECT_NAME_NOT_FOUND;
+
+    auto client_ch = std::make_shared<PortChannel>();
+    client_ch->is_alpc = true;
+    client_ch->port_flags = pa.Flags;
+    client_ch->server = srv;
+    client_ch->max_msg_len = srv->max_msg_len;
+    client_ch->max_section_size = pa.MaxSectionSize;
+    client_ch->max_view_size = pa.MaxViewSize;
+    ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
+
+    PortMsg req{};
+    if (conn_msg) {
+        if ((st = copy_port_msg_in(conn_msg, srv->max_msg_len, req))) return st;
+    } else {
+        req.hdr.u1.s1.TotalLength = sizeof(PORT_MESSAGE_);
+    }
+    req.hdr.u2.s2.Type = LPC_CONNECTION_REQUEST;
+    req.hdr.ClientId = current_cid();
+    req.hdr.MessageId = mid;
+    req.reply_chan = client_ch;
+
+    pthread_mutex_lock(&srv->mu);
+    if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); return ST_PORT_DISCONNECTED; }
+    srv->pending_connects[mid] = client_ch;
+    srv->inbox.push_back(std::move(req));
+    pthread_cond_signal(&srv->cv);
+    pthread_mutex_unlock(&srv->mu);
+
+    pthread_mutex_lock(&client_ch->mu);
+    while (!client_ch->completed && !client_ch->rejected && !client_ch->disconnected) {
+        int rc = cond_wait_deadline(&client_ch->cv, &client_ch->mu, has_deadline ? &deadline : nullptr);
+        if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&client_ch->mu);
+            pthread_mutex_lock(&srv->mu);
+            srv->pending_connects.erase(mid);
+            pthread_mutex_unlock(&srv->mu);
+            return ST_TIMEOUT;
+        }
+    }
+    bool ok = client_ch->accepted && !client_ch->rejected && !client_ch->disconnected;
+    std::vector<BYTE> reply_data = client_ch->connect_reply_data;
+    pthread_mutex_unlock(&client_ch->mu);
+
+    if (!ok) return ST_PORT_CONNECTION_REFUSED;
+    if (conn_msg && !reply_data.empty()) {
+        PortMsg rep{};
+        rep.hdr.u2.s2.Type = LPC_REPLY;
+        rep.hdr.MessageId = mid;
+        rep.payload = std::move(reply_data);
+        if ((st = copy_port_msg_out(rep, conn_msg, conn_msg_sz))) return st;
+    }
+    if (!probe_wr(out, sizeof(HANDLE), &st)) return st;
+    HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, oa_copy.Attributes);
+    if (!h) return ST_NO_MEMORY;
+    memcpy(out, &h, sizeof h);
+    return ST_OK;
+}
+
+} // namespace tt_alpc
+
+using tt_alpc::g_port_reg_lock;
+using tt_alpc::g_port_registry;
+using tt_alpc::g_next_msg_id;
+using tt_alpc::port_disconnect_channel;
+using tt_alpc::get_port_chan;
+using tt_alpc::alloc_port_handle;
+using tt_alpc::current_cid;
+using tt_alpc::cond_wait_deadline;
+using tt_alpc::copy_port_msg_in;
+using tt_alpc::copy_port_msg_out;
+using tt_alpc::create_port_common;
+using tt_alpc::lookup_named_port;
 
 /* ---- LPC syscalls ---- */
 static WINAPI NTSTATUS tt_NtCreatePort(HANDLE *out, const OA_ *oa, ULONG max_conn_info, ULONG max_msg_len, ULONG *reserved)
 {
     (void)reserved;
-    return create_port_common(out, oa, max_conn_info, max_msg_len, false);
+    return create_port_common(out, oa, max_conn_info, max_msg_len, false, false, 0);
 }
 
 static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING *port_name, void *qos,
@@ -831,14 +897,16 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePort(HANDLE *out, const OA_ *oa, const ALP
 {
     NTSTATUS st = 0;
     SIZE_T max_msg = 65535;
+    ULONG pflags = 0;
     if (port_attr) {
         if (!probe_rd(port_attr, sizeof *port_attr, &st)) return st;
         ALPC_PORT_ATTRIBUTES_ pa{};
         memcpy(&pa, port_attr, sizeof pa);
         if (pa.Flags & 0x100000u) return ST_INVALID_PARAMETER;
         if (pa.MaxMessageLength) max_msg = pa.MaxMessageLength;
+        pflags = pa.Flags;
     }
-    return create_port_common(out, oa, 256, max_msg, true);
+    return create_port_common(out, oa, 256, max_msg, true, false, pflags);
 }
 
 static WINAPI NTSTATUS tt_NtAlpcConnectPort(HANDLE *out, const UNICODE_STRING *port_name, const OA_ *oa,
@@ -846,81 +914,12 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPort(HANDLE *out, const UNICODE_STRING *p
                                             PORT_MESSAGE_ *conn_msg, SIZE_T *conn_msg_sz,
                                             void *send_attr, void *recv_attr, const int64_t *timeout)
 {
-    (void)flags; (void)req_sid; (void)send_attr; (void)recv_attr;
+    (void)req_sid; (void)send_attr; (void)recv_attr;
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
-    OA_ oa_copy{}; std::u16string unused; bool has_unused = false;
-    if (!read_oa_name(oa, oa_copy, unused, has_unused, &st)) return st;
-    if (port_attr && !probe_rd(port_attr, sizeof *port_attr, &st)) return st;
-    struct timespec deadline{};
-    bool has_deadline = false;
-    if (timeout) {
-        int64_t tv = 0;
-        if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
-        has_deadline = nt_timeout_to_mono(tv, deadline);
-    }
-    /* the in/out size of the reply buffer: a bad pointer fails now, not after the server has accepted (which would
-     * leave the connection made and the handle lost) */
-    if (conn_msg_sz && (!probe_rd(conn_msg_sz, sizeof(SIZE_T), &st) || !probe_wr(conn_msg_sz, sizeof(SIZE_T), &st))) return st;
     std::u16string name;
     if (!read_us(port_name, name, &st)) return st;
-    if (name.empty()) return ST_OBJECT_NAME_INVALID;
-
-    auto srv = lookup_named_port(name);
-    if (!srv) return ST_OBJECT_NAME_NOT_FOUND;
-
-    auto client_ch = std::make_shared<PortChannel>();
-    client_ch->is_alpc = true;
-    client_ch->server = srv;
-    client_ch->max_msg_len = srv->max_msg_len;
-    ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
-
-    PortMsg req{};
-    if (conn_msg) {
-        if ((st = copy_port_msg_in(conn_msg, srv->max_msg_len, req))) return st;
-    } else {
-        req.hdr.u1.s1.TotalLength = sizeof(PORT_MESSAGE_);
-    }
-    req.hdr.u2.s2.Type = LPC_CONNECTION_REQUEST;
-    req.hdr.ClientId = current_cid();
-    req.hdr.MessageId = mid;
-    req.reply_chan = client_ch;
-
-    pthread_mutex_lock(&srv->mu);
-    if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); return ST_PORT_DISCONNECTED; }
-    srv->pending_connects[mid] = client_ch;
-    srv->inbox.push_back(std::move(req));
-    pthread_cond_signal(&srv->cv);
-    pthread_mutex_unlock(&srv->mu);
-
-    pthread_mutex_lock(&client_ch->mu);
-    while (!client_ch->completed && !client_ch->rejected && !client_ch->disconnected) {
-        int rc = cond_wait_deadline(&client_ch->cv, &client_ch->mu, has_deadline ? &deadline : nullptr);
-        if (rc == ETIMEDOUT) {
-            pthread_mutex_unlock(&client_ch->mu);
-            pthread_mutex_lock(&srv->mu);
-            srv->pending_connects.erase(mid);
-            pthread_mutex_unlock(&srv->mu);
-            return ST_TIMEOUT;
-        }
-    }
-    bool ok = client_ch->accepted && !client_ch->rejected && !client_ch->disconnected;
-    std::vector<BYTE> reply_data = client_ch->connect_reply_data;
-    pthread_mutex_unlock(&client_ch->mu);
-
-    if (!ok) return ST_PORT_CONNECTION_REFUSED;
-    if (conn_msg && !reply_data.empty()) {
-        PortMsg rep{};
-        rep.hdr.u2.s2.Type = LPC_REPLY;
-        rep.hdr.MessageId = mid;
-        rep.payload = std::move(reply_data);
-        if ((st = copy_port_msg_out(rep, conn_msg, conn_msg_sz))) return st;
-    }
-    if (!probe_wr(out, sizeof(HANDLE), &st)) return st;   /* probed again after the wait */
-    HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, oa_copy.Attributes);
-    if (!h) return ST_NO_MEMORY;
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    return tt_alpc::alpc_connect_common(out, name, oa, port_attr, flags, conn_msg, conn_msg_sz, timeout);
 }
 
 static WINAPI NTSTATUS tt_NtAlpcAcceptConnectPort(HANDLE *out, HANDLE conn_port, DWORD flags, const OA_ *oa,
@@ -1363,6 +1362,25 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
 static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFile(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
                                                       IOSB_ *iosb, void *buf, ULONG len, ULONG filter, BOOLEAN subtree)
 {
+    return tt_dirwatch_notify_nt(h, event, apc, apc_ctx, iosb, buf, len, filter, subtree);
+}
+
+static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFileEx(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
+                                                        IOSB_ *iosb, void *buf, ULONG len, ULONG filter,
+                                                        BOOLEAN subtree, ULONG notify_class)
+{
+    /* DirectoryNotifyInformation (1), DirectoryNotifyExtendedInformation (2), DirectoryNotifyFullInformation (3) */
+    if (notify_class < 1 || notify_class > 3) {
+        /* Validate handle and pointers first when invalid handle/pointer takes precedence, or reject invalid class */
+        if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref r = tt::handle(h, 0);
+        if (!r) return ST_INVALID_HANDLE;
+        if (r->type != TT_OBJ_FILE || r->u.file.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+        NTSTATUS st = 0;
+        if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+        if (len && !probe_wr(buf, len, &st)) return st;
+        return ST_INVALID_INFO_CLASS;
+    }
     return tt_dirwatch_notify_nt(h, event, apc, apc_ctx, iosb, buf, len, filter, subtree);
 }
 
@@ -2621,6 +2639,7 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     /* File / EA / Mailslot / Dirwatch / Scatter-Gather / Volume (7) */
     TT_NTZW(CreateMailslotFile),
     TT_NTZW(NotifyChangeDirectoryFile),
+    TT_NTZW(NotifyChangeDirectoryFileEx),
     TT_NTZW(QueryEaFile),
     TT_NTZW(SetEaFile),
     TT_NTZW(ReadFileScatter),

@@ -30,6 +30,7 @@
 #include <vector>
 
 extern void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out);
+extern bool tt_privilege_enabled(DWORD luid);
 
 /* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
 static inline __attribute__((always_inline)) bool obj_touch_read_byte(const void *a)
@@ -480,7 +481,7 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
 /* ================================================================== directories & symbolic links */
 
 static void dir_destroy(void *p);
-struct symlink_obj { std::u16string target; int dyn_id = -1; };
+struct symlink_obj { std::u16string target; int dyn_id = -1; ULONG global_info = 0; ACCESS_MASK access_mask = 0; };
 static void symlink_destroy(void *p);
 
 static ACCESS_MASK map_dir_access(ACCESS_MASK a)
@@ -497,10 +498,10 @@ static ACCESS_MASK map_symlink_access(ACCESS_MASK a)
 {
     ACCESS_MASK g = a & 0x001F0003u;
     if (a & 0x80000000u) g |= 0x20001u;   /* GENERIC_READ -> STANDARD_RIGHTS_READ | SYMBOLIC_LINK_QUERY */
-    if (a & 0x40000000u) g |= 0x20000u;   /* GENERIC_WRITE */
+    if (a & 0x40000000u) g |= 0x20002u;   /* GENERIC_WRITE -> STANDARD_RIGHTS_WRITE | SYMBOLIC_LINK_SET */
     if (a & 0x20000000u) g |= 0x20001u;   /* GENERIC_EXECUTE */
-    if (a & 0x10000000u) g |= 0xF0001u;   /* GENERIC_ALL */
-    if (a & 0x02000000u) g |= 0xF0001u;   /* MAXIMUM_ALLOWED */
+    if (a & 0x10000000u) g |= 0xF0003u;   /* GENERIC_ALL */
+    if (a & 0x02000000u) g |= 0xF0003u;   /* MAXIMUM_ALLOWED */
     return g ? g : 0x00800000u /* TT_ACCESS_NONE */;
 }
 DWORD tt_dir_rights(DWORD access) { return map_dir_access(access); }         /* DuplicateHandle (sync.cpp) */
@@ -573,6 +574,11 @@ static const char16_t *obj_type_u16(int type, int custom_kind)
         if (custom_kind == SYMLINK_KIND) return u"SymbolicLink";
         if (custom_kind == 0x4E544442) return u"DebugObject";
         if (custom_kind == TT_WCP_KIND) return u"WaitCompletionPacket";
+        if (custom_kind == 0x4C504343 || custom_kind == 0x4C50434D || custom_kind == 0x4C504357) return u"ALPC Port";
+        if (custom_kind == 0x45565052) return u"EventPair";
+        if (custom_kind == 0x50524F46) return u"Profile";
+        if (custom_kind == 0x53455353) return u"Session";
+        if (custom_kind == 0x50414354) return u"ActivityReference";
         return u"Object";
     default: return u"Object";
     }
@@ -944,6 +950,22 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     return ret_st;
 }
 
+static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK access, const OA *oa,
+                                                    HANDLE shadow_dir, ULONG flags)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (flags & ~0x1u /* OBJECT_DIRECTORY_IS_ISOLATED */) return ST_INVALID_PARAMETER;
+    if (shadow_dir) {
+        tt::Ref sr;
+        if (NTSTATUS hst = typed(shadow_dir, TT_OBJ_CUSTOM, sr)) return hst;
+        if (sr->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        DWORD granted = tt_handle_access(shadow_dir);
+        if (granted && !(granted & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
+    }
+    return tt_NtCreateDirectoryObject(out, access, oa);
+}
+
 static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK access, const OA *oa, const UNICODE_STRING *target_us)
 {
     NTSTATUS pst = 0;
@@ -1234,6 +1256,34 @@ static WINAPI NTSTATUS tt_NtQuerySymbolicLinkObject(HANDLE link_handle, UNICODE_
     memcpy(link_target, &us, sizeof us);
     if (ret_length) memcpy(ret_length, &full_len, sizeof full_len);
     return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtSetInformationSymbolicLink(HANDLE link_handle, ULONG info_class,
+                                                       const void *info, ULONG len)
+{
+    tt::Ref r;
+    if (NTSTATUS hst = typed(link_handle, TT_OBJ_CUSTOM, r)) return hst;
+    if (r->u.custom.kind != SYMLINK_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD granted = tt_handle_access(link_handle);
+    if (granted && !(granted & 0x0002u /* SYMBOLIC_LINK_SET */)) return ST_ACCESS_DENIED;
+    NTSTATUS pst = 0;
+    if (len && !obj_probe_read_range(info, len, &pst)) return pst;
+
+    auto *so = (symlink_obj *)r->u.custom.data;
+    switch (info_class) {
+    case 1: /* SymbolicLinkGlobalInformation */
+        if (len != sizeof(ULONG)) return (NTSTATUS)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+        if (!info) return STATUS_ACCESS_VIOLATION;
+        memcpy(&so->global_info, info, sizeof(ULONG));
+        return ST_SUCCESS;
+    case 2: /* SymbolicLinkAccessMask */
+        if (len != sizeof(ACCESS_MASK)) return (NTSTATUS)0xC0000004;
+        if (!info) return STATUS_ACCESS_VIOLATION;
+        memcpy(&so->access_mask, info, sizeof(ACCESS_MASK));
+        return ST_SUCCESS;
+    default:
+        return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
+    }
 }
 /* kernel32: the session's \Sessions\<n>\BaseNamedObjects directory (a service's: \BaseNamedObjects) */
 static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
@@ -2068,10 +2118,286 @@ static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LO
     }
 }
 
+/* ================================================================== Session / JobSet / Proc / CrossVm / UMS (Wave 4) */
+
+namespace {
+
+constexpr int SESSION_KIND = 0x53455353; /* 'SESS' */
+constexpr int PACT_KIND    = 0x50414354; /* 'PACT' */
+
+constexpr DWORD SESSION_QUERY_ACCESS_  = 0x0001u;
+constexpr DWORD SESSION_MODIFY_ACCESS_ = 0x0002u;
+constexpr DWORD SESSION_ALL_ACCESS_    = 0x000F0003u;
+
+struct SessionObj {
+    std::u16string name;
+    ULONG seq = 0;
+    ULONG state = 0;
+};
+void session_destroy(void *p) { delete (SessionObj *)p; }
+
+DWORD map_session_access(DWORD a)
+{
+    DWORD g = a & SESSION_ALL_ACCESS_;
+    if (a & 0x80000000u) g |= 0x00020001u;
+    if (a & 0x40000000u) g |= 0x00020002u;
+    if (a & 0x20000000u) g |= 0x00020000u;
+    if (a & 0x10000000u) g |= SESSION_ALL_ACCESS_;
+    if (a & 0x02000000u) g |= SESSION_ALL_ACCESS_;
+    return g ? g : 0x80000000u;
+}
+
+struct PactObj {
+    tt_object *proc = nullptr;
+    ULONG activity_type = 0;
+    ~PactObj() { if (proc) tt_object_release(proc); }
+};
+void pact_destroy(void *p) { delete (PactObj *)p; }
+
+struct JOB_SET_ARRAY_ {
+    HANDLE JobHandle;
+    ULONG MemberLevel;
+    ULONG Flags;
+};
+static_assert(sizeof(JOB_SET_ARRAY_) == (sizeof(void *) == 8 ? 16 : 12), "JOB_SET_ARRAY size");
+
+} // namespace
+
+DWORD tt_session_rights(DWORD access) { return map_session_access(access); }
+DWORD tt_pact_rights(DWORD access)
+{
+    DWORD g = access & 0x001F0001u;
+    if (access & 0x12000000u) g |= 0x001F0001u;
+    return g ? g : 0x80000000u;
+}
+
+/* Shared helper for ntdll_eventpair.cpp: resolve \BaseNamedObjects / \Sessions\N\BaseNamedObjects / RootDirectory */
+NTSTATUS tt_obj_resolve_name(const void *oa_ptr, std::u16string &out, bool need_name, ULONG *attrs_out)
+{
+    OA oa_copy = {};
+    NTSTATUS st = object_name((const OA *)oa_ptr, out, need_name, &oa_copy);
+    if (st) return st;
+    NTSTATUS pst = 0;
+    if (oa_ptr && oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    if (attrs_out) *attrs_out = oa_copy.Attributes;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const OA *oa)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (!oa) return ST_INVALID_PARAMETER;
+    if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
+    OA oa_copy = {};
+    memcpy(&oa_copy, oa, sizeof oa_copy);
+    if (oa_copy.Length != sizeof oa_copy) return ST_INVALID_PARAMETER;
+    if (oa_copy.RootDirectory) {
+        tt::Ref rr;
+        if (NTSTATUS hst = typed(oa_copy.RootDirectory, TT_OBJ_CUSTOM, rr)) return hst;
+        if (rr->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+    }
+    if (!oa_copy.ObjectName) return ST_OBJECT_PATH_SYNTAX_BAD;
+    if (!obj_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
+    UNICODE_STRING us = {};
+    memcpy(&us, oa_copy.ObjectName, sizeof us);
+    if ((us.Length & 1) || us.Length > us.MaximumLength || !us.Length) return ST_OBJECT_NAME_INVALID;
+    if (!obj_probe_read_range(us.Buffer, us.Length, &pst)) return pst;
+    std::u16string n(us.Length / 2, 0);
+    memcpy(n.data(), us.Buffer, us.Length);
+    if (!oa_copy.RootDirectory && n[0] != u'\\') return ST_OBJECT_PATH_SYNTAX_BAD;
+    if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return ST_NO_MEMORY;
+    o->u.custom.kind = SESSION_KIND;
+    o->u.custom.data = new SessionObj{ std::move(n), 0, 0 };
+    o->u.custom.destroy = session_destroy;
+    HANDLE h = tt_handle_alloc_access(o, map_session_access(access));
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+    memcpy(out, &h, sizeof h);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtNotifyChangeSession(HANDLE session_h, ULONG change_seq, const int64_t *timestamp,
+                                                ULONG event, ULONG new_state, ULONG prev_state,
+                                                const void *payload, ULONG payload_size)
+{
+    tt::Ref r;
+    if (NTSTATUS hst = typed(session_h, TT_OBJ_CUSTOM, r)) return hst;
+    if (r->u.custom.kind != SESSION_KIND || !r->u.custom.data) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD granted = tt_handle_access(session_h);
+    if (granted && !(granted & SESSION_MODIFY_ACCESS_)) return ST_ACCESS_DENIED;
+
+    NTSTATUS pst = 0;
+    if (!obj_probe_read_range(timestamp, sizeof(int64_t), &pst)) return pst;
+    if (payload_size && !obj_probe_read_range(payload, payload_size, &pst)) return pst;
+    if (event == 0 || event > 8 || new_state > 8 || prev_state > 8) return ST_INVALID_PARAMETER;
+    if (!tt_privilege_enabled(7 /* SeTcbPrivilege */)) return (NTSTATUS)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+
+    auto *so = (SessionObj *)r->u.custom.data;
+    so->seq = change_seq;
+    so->state = new_state;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtCreateJobSet(ULONG num_job, const void *user_job_set, ULONG flags)
+{
+    if (flags != 0 || num_job == 0 || num_job > 4096) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    size_t total_bytes = (size_t)num_job * sizeof(JOB_SET_ARRAY_);
+    if (!obj_probe_read_range(user_job_set, total_bytes, &pst)) return pst;
+
+    const BYTE *base = (const BYTE *)user_job_set;
+    for (ULONG i = 0; i < num_job; i++) {
+        JOB_SET_ARRAY_ e{};
+        memcpy(&e, base + (size_t)i * sizeof(JOB_SET_ARRAY_), sizeof e);
+        if (e.Flags != 0 || e.MemberLevel == 0) return ST_INVALID_PARAMETER;
+        tt::Ref jr;
+        if (NTSTATUS hst = typed(e.JobHandle, TT_OBJ_CUSTOM, jr)) return hst;
+        if (jr->u.custom.kind != 'J') return ST_OBJECT_TYPE_MISMATCH;
+        DWORD granted = tt_handle_access(e.JobHandle);
+        if (granted && !(granted & 0x0001u /* JOB_OBJECT_ASSIGN_PROCESS */)) return ST_ACCESS_DENIED;
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtAcquireProcessActivityReference(HANDLE *out, HANDLE proc_h, ULONG activity_type)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    tt_object *target_proc = nullptr;
+    if ((LONG_PTR)proc_h != -1) {
+        tt::Ref pr;
+        if (NTSTATUS hst = typed(proc_h, TT_OBJ_PROCESS, pr)) return hst;
+        DWORD granted = tt_handle_access(proc_h);
+        if (granted && !(granted & 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */))
+            return ST_ACCESS_DENIED;
+        target_proc = pr.get();
+        __atomic_add_fetch(&target_proc->refs, 1, __ATOMIC_ACQ_REL);
+    }
+    if (activity_type > 1) {
+        if (target_proc) tt_object_release(target_proc);
+        return ST_INVALID_PARAMETER;
+    }
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) {
+        if (target_proc) tt_object_release(target_proc);
+        return ST_NO_MEMORY;
+    }
+    o->u.custom.kind = PACT_KIND;
+    o->u.custom.data = new PactObj{ target_proc, activity_type };
+    o->u.custom.destroy = pact_destroy;
+    HANDLE h = tt_handle_alloc_access(o, 0x001F0001u);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    memcpy(out, &h, sizeof h);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtCreateProcess(HANDLE *out, ACCESS_MASK access, const OA *oa,
+                                          HANDLE parent_proc, BOOLEAN inherit_table,
+                                          HANDLE section_h, HANDLE debug_port, HANDLE exception_port)
+{
+    (void)access; (void)inherit_table;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (oa) {
+        std::u16string n;
+        OA oa_copy = {};
+        if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
+        if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    }
+    if (!parent_proc) return ST_INVALID_HANDLE;
+    if ((LONG_PTR)parent_proc != -1) {
+        tt::Ref pr;
+        if (NTSTATUS hst = typed(parent_proc, TT_OBJ_PROCESS, pr)) return hst;
+        DWORD granted = tt_handle_access(parent_proc);
+        if (granted && !(granted & 0x0080u /* PROCESS_CREATE_PROCESS */)) return ST_ACCESS_DENIED;
+    }
+    if (section_h) {
+        tt::Ref sr;
+        if (NTSTATUS hst = typed(section_h, TT_OBJ_MAPPING, sr)) return hst;
+    }
+    if (debug_port) {
+        tt::Ref dr;
+        if (NTSTATUS hst = typed(debug_port, TT_OBJ_CUSTOM, dr)) return hst;
+        if (dr->u.custom.kind != 0x4E544442 && dr->u.custom.kind != 'D') return ST_OBJECT_TYPE_MISMATCH;
+    }
+    if (exception_port) {
+        tt::Ref er;
+        if (NTSTATUS hst = typed(exception_port, TT_OBJ_CUSTOM, er)) return hst;
+        int k = er->u.custom.kind;
+        if (k != 0x4C504343 && k != 0x4C50434D && k != 0x4C504357) return ST_OBJECT_TYPE_MISMATCH;
+    }
+    return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
+}
+
+static WINAPI NTSTATUS tt_NtCreateCrossVmEvent(HANDLE *out, ACCESS_MASK access, const OA *oa,
+                                               ULONG flags, void *reserved, const void *event_guid)
+{
+    (void)access; (void)flags; (void)reserved;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (oa) {
+        std::u16string n;
+        OA oa_copy = {};
+        if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
+        if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    }
+    if (!event_guid) return ST_INVALID_PARAMETER;
+    if (!obj_probe_read_range(event_guid, 16, &pst)) return pst;
+    return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
+}
+
+static WINAPI NTSTATUS tt_NtCreateCrossVmMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
+                                                ULONG flags, const void *guid1, const void *guid2)
+{
+    (void)access; (void)flags;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (oa) {
+        std::u16string n;
+        OA oa_copy = {};
+        if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
+        if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    }
+    if (!guid1) return ST_INVALID_PARAMETER;
+    if (!obj_probe_read_range(guid1, 16, &pst)) return pst;
+    if (guid2 && !obj_probe_read_range(guid2, 16, &pst)) return pst;
+    return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
+}
+
+static WINAPI NTSTATUS tt_NtAcquireCrossVmMutant(HANDLE mutant_h, const int64_t *timeout)
+{
+    /* Validate handle BEFORE probing optional timeout */
+    tt::Ref mr;
+    if (NTSTATUS hst = typed(mutant_h, TT_OBJ_MUTEX, mr)) return hst;
+    DWORD granted = tt_handle_access(mutant_h);
+    if (granted && !(granted & 0x00100000u /* SYNCHRONIZE */)) return ST_ACCESS_DENIED;
+    if (timeout) {
+        NTSTATUS pst = 0;
+        if (!obj_probe_read_range(timeout, sizeof(int64_t), &pst)) return pst;
+    }
+    return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
+}
+
+static WINAPI NTSTATUS tt_NtUmsThreadYield(void *scheduler_param)
+{
+    (void)scheduler_param;
+    return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED (non-UMS thread / UMS unavailable) */
+}
+
 TT_EXPORTS("ntdll", ntdll_obj,
-    TT_X(NtCreateDirectoryObject), TT_X(NtOpenDirectoryObject), TT_X(NtQueryDirectoryObject),
-    TT_X(NtCreateSymbolicLinkObject), TT_X(NtOpenSymbolicLinkObject), TT_X(NtQuerySymbolicLinkObject),
+    TT_X(NtCreateDirectoryObject), TT_X(NtCreateDirectoryObjectEx),
+    TT_X(NtOpenDirectoryObject), TT_X(NtQueryDirectoryObject),
+    TT_X(NtCreateSymbolicLinkObject), TT_X(NtOpenSymbolicLinkObject),
+    TT_X(NtQuerySymbolicLinkObject), TT_X(NtSetInformationSymbolicLink),
     TT_X(NtMakePermanentObject), TT_X(NtMakeTemporaryObject),
+    TT_X(NtOpenSession), TT_X(NtNotifyChangeSession),
+    TT_X(NtCreateJobSet), TT_X(NtAcquireProcessActivityReference), TT_X(NtCreateProcess),
+    TT_X(NtCreateCrossVmEvent), TT_X(NtCreateCrossVmMutant), TT_X(NtAcquireCrossVmMutant),
+    TT_X(NtUmsThreadYield),
     TT_X(NtCreateEvent), TT_X(NtOpenEvent), TT_X(NtSetEvent), TT_X(NtResetEvent), TT_X(NtClearEvent),
     TT_X(NtPulseEvent), TT_X(NtSetEventBoostPriority), TT_X(NtQueryEvent), TT_X(NtCreateMutant), TT_X(NtOpenMutant), TT_X(NtReleaseMutant),
     TT_X(NtQueryMutant), TT_X(NtCreateSemaphore), TT_X(NtOpenSemaphore), TT_X(NtReleaseSemaphore), TT_X(NtQuerySemaphore),
@@ -2080,10 +2406,17 @@ TT_EXPORTS("ntdll", ntdll_obj,
     TT_X(NtCreateKeyedEvent), TT_X(NtOpenKeyedEvent), TT_X(NtWaitForKeyedEvent), TT_X(NtReleaseKeyedEvent),
     TT_X(NtAlertThreadByThreadId), TT_X(NtWaitForAlertByThreadId),
     { "ZwCreateDirectoryObject", (void *)tt_NtCreateDirectoryObject },
+    { "ZwCreateDirectoryObjectEx", (void *)tt_NtCreateDirectoryObjectEx },
     { "ZwOpenDirectoryObject", (void *)tt_NtOpenDirectoryObject }, { "ZwQueryDirectoryObject", (void *)tt_NtQueryDirectoryObject },
     { "ZwCreateSymbolicLinkObject", (void *)tt_NtCreateSymbolicLinkObject },
     { "ZwOpenSymbolicLinkObject", (void *)tt_NtOpenSymbolicLinkObject }, { "ZwQuerySymbolicLinkObject", (void *)tt_NtQuerySymbolicLinkObject },
+    { "ZwSetInformationSymbolicLink", (void *)tt_NtSetInformationSymbolicLink },
     { "ZwMakePermanentObject", (void *)tt_NtMakePermanentObject }, { "ZwMakeTemporaryObject", (void *)tt_NtMakeTemporaryObject },
+    { "ZwOpenSession", (void *)tt_NtOpenSession }, { "ZwNotifyChangeSession", (void *)tt_NtNotifyChangeSession },
+    { "ZwCreateJobSet", (void *)tt_NtCreateJobSet }, { "ZwAcquireProcessActivityReference", (void *)tt_NtAcquireProcessActivityReference },
+    { "ZwCreateProcess", (void *)tt_NtCreateProcess },
+    { "ZwCreateCrossVmEvent", (void *)tt_NtCreateCrossVmEvent }, { "ZwCreateCrossVmMutant", (void *)tt_NtCreateCrossVmMutant },
+    { "ZwAcquireCrossVmMutant", (void *)tt_NtAcquireCrossVmMutant }, { "ZwUmsThreadYield", (void *)tt_NtUmsThreadYield },
     { "ZwCreateEvent", (void *)tt_NtCreateEvent },
     { "ZwOpenEvent", (void *)tt_NtOpenEvent }, { "ZwSetEvent", (void *)tt_NtSetEvent }, { "ZwResetEvent", (void *)tt_NtResetEvent },
     { "ZwClearEvent", (void *)tt_NtClearEvent }, { "ZwPulseEvent", (void *)tt_NtPulseEvent }, { "ZwQueryEvent", (void *)tt_NtQueryEvent },

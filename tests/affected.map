@@ -260,7 +260,12 @@ tests/p2_2_web_xml_script_486.c ^p2_2_web_xml_script_486\b
 tests/p2_web_436.c      ^p2_web_436\b
 src/msisip.cpp          ^(Authenticode|ntdll_ext_433|msi|export_parity|builtin)\b
 src/dbgeng.cpp          ^(dbghelp|ntdll_ext_433|export_parity|builtin)\b
-src/ntdll_syscalls_ext.cpp ^(ntdll|ntdll_ext_433|security|iocp|syscall|export_parity|builtin)\b
+src/ntdll_syscalls_ext.cpp ^(ntdll|ntdll_ext_433|ntdll_wave4_533|security|iocp|syscall|export_parity|builtin)\b
+src/ntdll_alpc_internal.h ^(ntdll_wave4_533|ntdll_ext_433|ntdll|syscall|export_parity|builtin)\b
+src/ntdll_alpc_ext.cpp ^(ntdll_wave4_533|ntdll_ext_433|ntdll|syscall|export_parity|builtin)\b
+src/ntdll_eventpair.cpp ^(ntdll_wave4_533|ntdll|sync|syscall|export_parity|builtin)\b
+src/ntdll_prof_enclave.cpp ^(ntdll_wave4_533|ntdll|files|syscall|export_parity|builtin)\b
+tests/ntdll_wave4_533.c ^ntdll_wave4_533\b
 src/ntdll_workerfactory.cpp ^(ntdll_wave3_531|ntdll|iocp|syscall|export_parity|builtin)\b
 src/ntdll_sec_syscalls.cpp ^(ntdll_wave3_531|ac_syscalls_528|ntdll|security|syscall|export_parity|builtin)\b
 tests/ntdll_wave3_531.c ^ntdll_wave3_531\b

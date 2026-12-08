@@ -360,6 +360,31 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
                 *want = (opts & 2) ? granted : tt_part_rights(access);
                 return true;
             }
+            if (o->u.custom.kind == 0x4C504343 || o->u.custom.kind == 0x4C50434D || o->u.custom.kind == 0x4C504357) {
+                extern DWORD tt_port_rights(DWORD access); /* ntdll_syscalls_ext.cpp */
+                *want = (opts & 2) ? granted : tt_port_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x45565052 /* EVENTPAIR_KIND */) {
+                extern DWORD tt_eventpair_rights(DWORD access); /* ntdll_eventpair.cpp */
+                *want = (opts & 2) ? granted : tt_eventpair_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x50524F46 /* PROFILE_KIND */) {
+                extern DWORD tt_profile_rights(DWORD access); /* ntdll_prof_enclave.cpp */
+                *want = (opts & 2) ? granted : tt_profile_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x53455353 /* SESSION_KIND */) {
+                extern DWORD tt_session_rights(DWORD access); /* ntdll_obj.cpp */
+                *want = (opts & 2) ? granted : tt_session_rights(access);
+                return true;
+            }
+            if (o->u.custom.kind == 0x50414354 /* PACT_KIND */) {
+                extern DWORD tt_pact_rights(DWORD access); /* ntdll_obj.cpp */
+                *want = (opts & 2) ? granted : tt_pact_rights(access);
+                return true;
+            }
             /* other custom kinds (SCM, etc.): do not apply keyed-event mapping */
             if (opts & 2) *want = granted;
         }
@@ -1581,6 +1606,7 @@ static TT_AI bool obj_waitable(const tt_object *o)
         case 0x43534231:    /* CSB_KIND (Console screen buffer) */
         case 0x4D534C54:    /* KIND_MAILSLOT (Mailslot) */
         case 0x48545450:    /* TT_HTTP_QUEUE_KIND (HTTP request queue) */
+        case 0x4C504357:    /* KIND_PORT_WAITABLE (Waitable LPC port) */
             return true;
         default:
             return false;

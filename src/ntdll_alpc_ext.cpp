@@ -1,0 +1,718 @@
+/*
+ * Extended ALPC & LPC syscalls (ntdll.dll Wave 4, Topic 533):
+ *   ALPC (17): NtAlpcCancelMessage, NtAlpcConnectPortEx, NtAlpcCreatePortSection,
+ *              NtAlpcCreateResourceReserve, NtAlpcCreateSectionView, NtAlpcCreateSecurityContext,
+ *              NtAlpcDeletePortSection, NtAlpcDeleteResourceReserve, NtAlpcDeleteSectionView,
+ *              NtAlpcDeleteSecurityContext, NtAlpcImpersonateClientContainerOfPort,
+ *              NtAlpcOpenSenderProcess, NtAlpcOpenSenderThread, NtAlpcQueryInformation,
+ *              NtAlpcQueryInformationMessage, NtAlpcRevokeSecurityContext, NtAlpcSetInformation
+ *   LPC  (4):  NtCreateWaitablePort, NtQueryInformationPort, NtReplyWaitReplyPort, NtRequestPort
+ *
+ * Operates on the shared tt_alpc::PortChannel objects from src/ntdll_syscalls_ext.cpp.
+ */
+#include "titania.h"
+#include "ntdll_alpc_internal.h"
+#include <algorithm>
+#include <cstring>
+#include <sys/mman.h>
+#include <unistd.h>
+
+struct SD_;
+namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
+
+namespace {
+
+constexpr NTSTATUS ST_OK                       = 0;
+constexpr NTSTATUS ST_UNSUCCESSFUL             = (NTSTATUS)0xC0000001;
+constexpr NTSTATUS ST_INVALID_INFO_CLASS       = (NTSTATUS)0xC0000003;
+constexpr NTSTATUS ST_INFO_LENGTH_MISMATCH     = (NTSTATUS)0xC0000004;
+constexpr NTSTATUS ST_ACCESS_VIOLATION         = (NTSTATUS)0xC0000005;
+constexpr NTSTATUS ST_INVALID_HANDLE           = (NTSTATUS)0xC0000008;
+constexpr NTSTATUS ST_INVALID_CID              = (NTSTATUS)0xC000000B;
+constexpr NTSTATUS ST_INVALID_PARAMETER        = (NTSTATUS)0xC000000D;
+constexpr NTSTATUS ST_NO_MEMORY                = (NTSTATUS)0xC0000017;
+constexpr NTSTATUS ST_ACCESS_DENIED            = (NTSTATUS)0xC0000022;
+constexpr NTSTATUS ST_BUFFER_TOO_SMALL         = (NTSTATUS)0xC0000023;
+constexpr NTSTATUS ST_OBJECT_TYPE_MISMATCH     = (NTSTATUS)0xC0000024;
+constexpr NTSTATUS ST_OBJECT_NAME_INVALID      = (NTSTATUS)0xC0000033;
+constexpr NTSTATUS ST_PORT_DISCONNECTED        = (NTSTATUS)0xC0000037;
+constexpr NTSTATUS ST_NOT_SUPPORTED            = (NTSTATUS)0xC00000BB;
+constexpr NTSTATUS ST_NOT_FOUND                = (NTSTATUS)0xC0000225;
+
+constexpr ULONG ALPC_PORT_BASIC_INFO                 = 0;
+constexpr ULONG ALPC_PORT_ASSOCIATE_COMPLETION_PORT  = 1;
+constexpr ULONG ALPC_PORT_MESSAGE_ZONE_INFO          = 5;
+constexpr ULONG ALPC_PORT_REGISTER_COMPLETION_LIST   = 6;
+constexpr ULONG ALPC_PORT_UNREGISTER_COMPLETION_LIST = 7;
+constexpr ULONG ALPC_PORT_ADJUST_CONCURRENCY         = 8;
+constexpr ULONG ALPC_PORT_SERVER_INFO                = 4;
+constexpr ULONG ALPC_PORT_SERVER_SESSION_INFO        = 11;
+
+constexpr ULONG ALPC_MSG_SID_INFO             = 1;
+constexpr ULONG ALPC_MSG_TOKEN_MODIFIED_INFO  = 2;
+constexpr ULONG ALPC_MSG_DIRECT_STATUS_INFO   = 3;
+constexpr ULONG ALPC_MSG_HANDLE_INFO          = 4;
+
+constexpr SIZE_T MAX_ALPC_SECTION_BYTES = 256u * 1024u * 1024u;
+
+using namespace tt_alpc;
+
+inline bool probe_rd(const void *p, size_t n, NTSTATUS *st) { return tt_probe_read_range(p, n, st); }
+inline bool probe_wr(void *p, size_t n, NTSTATUS *st) { return tt_probe_write_range(p, n, st); }
+
+NTSTATUS get_port_checked(HANDLE h, bool allow_conn, bool allow_comm, DWORD req_right,
+                          std::shared_ptr<PortChannel> &out)
+{
+    NTSTATUS st = get_port_chan(h, allow_conn, allow_comm, out);
+    if (st) return st;
+    if (req_right) {
+        DWORD granted = tt_handle_access(h);
+        if (granted && (granted & req_right) != req_right) return ST_ACCESS_DENIED;
+    }
+    return ST_OK;
+}
+
+} // namespace
+
+/* ================================================================== Legacy LPC (4 syscalls) */
+
+static WINAPI NTSTATUS tt_NtCreateWaitablePort(HANDLE *out, const OA_ *oa, ULONG max_conn_info,
+                                               ULONG max_msg_len, ULONG max_pool_usage)
+{
+    (void)max_pool_usage;
+    return create_port_common(out, oa, max_conn_info, max_msg_len, false, true, 0);
+}
+
+static WINAPI NTSTATUS tt_NtQueryInformationPort(HANDLE port_h, ULONG info_class, void *info,
+                                                 ULONG len, ULONG *ret_len)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, 0, ch)) return st;
+    NTSTATUS st = 0;
+    if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
+    if (len && !probe_wr(info, len, &st)) return st;
+    if (info_class == 0 /* PortBasicInformation */) {
+        if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+        return ST_OK;
+    }
+    return ST_INVALID_INFO_CLASS;
+}
+
+static WINAPI NTSTATUS tt_NtRequestPort(HANDLE port_h, PORT_MESSAGE_ *req_msg)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, false, true, PORT_CONNECT, ch)) return st;
+    PortMsg m;
+    if (NTSTATUS st = copy_port_msg_in(req_msg, ch->max_msg_len, m)) return st;
+
+    ULONG mid = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
+    m.hdr.u2.s2.Type = LPC_DATAGRAM;
+    m.hdr.ClientId = current_cid();
+    m.hdr.MessageId = mid;
+
+    std::shared_ptr<PortChannel> peer, target;
+    pthread_mutex_lock(&ch->mu);
+    peer = ch->peer.lock();
+    pthread_mutex_unlock(&ch->mu);
+    if (!peer) return ST_PORT_DISCONNECTED;
+    pthread_mutex_lock(&peer->mu);
+    m.port_context = peer->port_context;
+    auto psrv = peer->server.lock();
+    pthread_mutex_unlock(&peer->mu);
+    target = psrv ? psrv : peer;
+
+    pthread_mutex_lock(&target->mu);
+    if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
+    target->inbox.push_back(std::move(m));
+    pthread_cond_signal(&target->cv);
+    pthread_mutex_unlock(&target->mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtReplyWaitReplyPort(HANDLE port_h, PORT_MESSAGE_ *reply_msg)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    NTSTATUS pst = 0;
+    if (!probe_wr(reply_msg, sizeof *reply_msg, &pst)) return pst;
+    PortMsg m;
+    if (NTSTATUS st = copy_port_msg_in(reply_msg, ch->max_msg_len, m)) return st;
+
+    ULONG mid = m.hdr.MessageId;
+    m.hdr.u2.s2.Type = LPC_REPLY;
+    m.reply_chan = ch;
+
+    std::shared_ptr<PortChannel> target, srv;
+    pthread_mutex_lock(&ch->mu);
+    auto rit = ch->pending_replies.find(mid);
+    if (rit != ch->pending_replies.end()) {
+        target = rit->second.lock();
+        ch->pending_replies.erase(rit);
+    } else {
+        target = ch->peer.lock();
+        srv = ch->server.lock();
+    }
+    pthread_mutex_unlock(&ch->mu);
+    if (srv) {
+        pthread_mutex_lock(&srv->mu);
+        srv->pending_replies.erase(mid);
+        pthread_mutex_unlock(&srv->mu);
+    }
+    if (!target) return ST_PORT_DISCONNECTED;
+
+    pthread_mutex_lock(&target->mu);
+    if (target->disconnected) { pthread_mutex_unlock(&target->mu); return ST_PORT_DISCONNECTED; }
+    target->pending_replies[mid] = ch;
+    target->replies[mid] = std::move(m);
+    pthread_cond_broadcast(&target->cv);
+    pthread_mutex_unlock(&target->mu);
+
+    pthread_mutex_lock(&ch->mu);
+    for (;;) {
+        auto it = ch->replies.find(mid);
+        if (it != ch->replies.end()) {
+            PortMsg rep = std::move(it->second);
+            ch->replies.erase(it);
+            pthread_mutex_unlock(&ch->mu);
+            return copy_port_msg_out(rep, reply_msg, nullptr);
+        }
+        if (ch->disconnected) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
+        pthread_cond_wait(&ch->cv, &ch->mu);
+    }
+}
+
+/* ================================================================== ALPC (17 syscalls) */
+
+static WINAPI NTSTATUS tt_NtAlpcConnectPortEx(HANDLE *out, const OA_ *conn_port_oa,
+                                              const OA_ *client_port_oa,
+                                              const ALPC_PORT_ATTRIBUTES_ *port_attr,
+                                              ULONG flags, const void *server_sec_req,
+                                              PORT_MESSAGE_ *conn_msg, SIZE_T *conn_msg_sz,
+                                              void *out_attr, void *in_attr,
+                                              const int64_t *timeout)
+{
+    (void)out_attr; (void)in_attr;
+    NTSTATUS st = 0;
+    if (!probe_wr(out, sizeof *out, &st)) return st;
+    if (!conn_port_oa) return ST_INVALID_PARAMETER;
+    OA_ conn_oa_copy{};
+    std::u16string name;
+    bool has_name = false;
+    if (!read_oa_name(conn_port_oa, conn_oa_copy, name, has_name, &st)) return st;
+    if (conn_oa_copy.SecurityDescriptor &&
+        !tt_sec::probe_sd_read((const SD_ *)conn_oa_copy.SecurityDescriptor, &st)) return st;
+    if (server_sec_req && !tt_sec::probe_sd_read((const SD_ *)server_sec_req, &st)) return st;
+    if (!has_name) return ST_OBJECT_NAME_INVALID;
+    return alpc_connect_common(out, name, client_port_oa, port_attr, flags, conn_msg, conn_msg_sz, timeout);
+}
+
+static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_CONTEXT_ATTR_ *msg_ctx)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags & ~0x00010000u /* ALPC_CANCELFLG_TRY_CANCEL */) return ST_INVALID_PARAMETER;
+    NTSTATUS st = 0;
+    if (!probe_rd(msg_ctx, sizeof *msg_ctx, &st) || !probe_wr(msg_ctx, sizeof *msg_ctx, &st)) return st;
+    ALPC_CONTEXT_ATTR_ ctx{};
+    memcpy(&ctx, msg_ctx, sizeof ctx);
+
+    bool cancelled = false;
+    pthread_mutex_lock(&ch->mu);
+    if (ctx.MessageId) {
+        for (auto it = ch->inbox.begin(); it != ch->inbox.end(); ++it) {
+            if (it->hdr.MessageId == ctx.MessageId) {
+                ch->inbox.erase(it);
+                cancelled = true;
+                break;
+            }
+        }
+        if (ch->pending_replies.erase(ctx.MessageId) > 0) cancelled = true;
+    }
+    pthread_mutex_unlock(&ch->mu);
+    return cancelled ? ST_OK : ST_NOT_FOUND;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HANDLE section_h,
+                                                  SIZE_T section_size, HANDLE *alpc_sec_out,
+                                                  SIZE_T *actual_size_out)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    NTSTATUS st = 0;
+    if (!probe_wr(alpc_sec_out, sizeof *alpc_sec_out, &st)) return st;
+    if (!probe_wr(actual_size_out, sizeof *actual_size_out, &st)) return st;
+    if (flags & ~0x00040000u /* ALPC_SECTION_SECURE */) return ST_INVALID_PARAMETER;
+
+    int sec_fd = -1;
+    SIZE_T actual_sz = 0;
+    if (section_h) {
+        if (is_pseudo_handle(section_h)) return ST_OBJECT_TYPE_MISMATCH;
+        tt::Ref sr = tt::handle(section_h, 0);
+        if (!sr) return ST_INVALID_HANDLE;
+        if (sr->type != TT_OBJ_MAPPING || sr->u.mapping.fd < 0) return ST_OBJECT_TYPE_MISMATCH;
+        actual_sz = section_size ? section_size : (SIZE_T)sr->u.mapping.size;
+        if (actual_sz == 0 || actual_sz > sr->u.mapping.size) return ST_INVALID_PARAMETER;
+        sec_fd = dup(sr->u.mapping.fd);
+        if (sec_fd < 0) return ST_NO_MEMORY;
+    } else {
+        if (section_size == 0 || section_size > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
+        SIZE_T rounded = (section_size + 4095u) & ~(SIZE_T)4095u;
+        if (rounded < section_size || rounded > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
+        sec_fd = memfd_create("titania-alpc-sec", MFD_CLOEXEC);
+        if (sec_fd < 0) return ST_NO_MEMORY;
+        if (ftruncate(sec_fd, (off_t)rounded) != 0) {
+            close(sec_fd);
+            return ST_NO_MEMORY;
+        }
+        actual_sz = rounded;
+    }
+
+    HANDLE ah = nullptr;
+    {
+        tt::ScopedLock l(ch->mu);
+        if (ch->disconnected) {
+            close(sec_fd);
+            return ST_PORT_DISCONNECTED;
+        }
+        ah = (HANDLE)(uintptr_t)(0x10000u + (ch->next_res_id++));
+        ch->sections[ah] = PortSection{ ah, sec_fd, actual_sz, flags };
+    }
+    memcpy(alpc_sec_out, &ah, sizeof ah);
+    memcpy(actual_size_out, &actual_sz, sizeof actual_sz);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcDeletePortSection(HANDLE port_h, ULONG flags, HANDLE alpc_sec_h)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if (!alpc_sec_h) return ST_INVALID_HANDLE;
+
+    int fd_to_close = -1;
+    {
+        tt::ScopedLock l(ch->mu);
+        auto it = ch->sections.find(alpc_sec_h);
+        if (it == ch->sections.end()) return ST_NOT_FOUND;
+        fd_to_close = it->second.fd;
+        ch->sections.erase(it);
+    }
+    if (fd_to_close >= 0) close(fd_to_close);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, ALPC_DATA_VIEW_ATTR_ *view_attr)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    NTSTATUS st = 0;
+    if (!probe_rd(view_attr, sizeof *view_attr, &st) || !probe_wr(view_attr, sizeof *view_attr, &st)) return st;
+    ALPC_DATA_VIEW_ATTR_ attr{};
+    memcpy(&attr, view_attr, sizeof attr);
+    if (attr.ViewBase != nullptr) return ST_INVALID_PARAMETER;
+
+    int dup_fd = -1;
+    SIZE_T map_sz = 0;
+    {
+        tt::ScopedLock l(ch->mu);
+        if (ch->disconnected) return ST_PORT_DISCONNECTED;
+        auto it = ch->sections.find(attr.SectionHandle);
+        if (it == ch->sections.end()) return ST_INVALID_HANDLE;
+        map_sz = attr.ViewSize ? attr.ViewSize : it->second.size;
+        if (map_sz == 0 || map_sz > it->second.size) return ST_INVALID_PARAMETER;
+        dup_fd = dup(it->second.fd);
+        if (dup_fd < 0) return ST_NO_MEMORY;
+    }
+
+    void *base = mmap(nullptr, map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, dup_fd, 0);
+    close(dup_fd);
+    if (base == MAP_FAILED) return ST_NO_MEMORY;
+
+    {
+        tt::ScopedLock l(ch->mu);
+        if (ch->disconnected) {
+            munmap(base, map_sz);
+            return ST_PORT_DISCONNECTED;
+        }
+        ch->views[base] = PortView{ attr.SectionHandle, base, map_sz, attr.Flags };
+    }
+    attr.ViewBase = base;
+    attr.ViewSize = map_sz;
+    memcpy(view_attr, &attr, sizeof attr);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcDeleteSectionView(HANDLE port_h, ULONG flags, void *view_base)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags != 0 || !view_base) return ST_INVALID_PARAMETER;
+
+    SIZE_T unmap_sz = 0;
+    {
+        tt::ScopedLock l(ch->mu);
+        auto it = ch->views.find(view_base);
+        if (it == ch->views.end()) return ST_NOT_FOUND;
+        unmap_sz = it->second.view_size;
+        ch->views.erase(it);
+    }
+    if (unmap_sz) munmap(view_base, unmap_sz);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcCreateResourceReserve(HANDLE port_h, ULONG flags,
+                                                      SIZE_T msg_size, HANDLE *res_id_out)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    NTSTATUS st = 0;
+    if (!probe_wr(res_id_out, sizeof *res_id_out, &st)) return st;
+    if (flags != 0 || msg_size == 0 || msg_size > 0x1000000u) return ST_INVALID_PARAMETER;
+
+    HANDLE rh = nullptr;
+    {
+        tt::ScopedLock l(ch->mu);
+        if (ch->disconnected) return ST_PORT_DISCONNECTED;
+        rh = (HANDLE)(uintptr_t)(0x20000u + (ch->next_res_id++));
+        ch->reserves[rh] = PortReserve{ rh, msg_size };
+    }
+    memcpy(res_id_out, &rh, sizeof rh);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcDeleteResourceReserve(HANDLE port_h, ULONG flags, HANDLE res_id)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if (!res_id) return ST_INVALID_HANDLE;
+
+    tt::ScopedLock l(ch->mu);
+    auto it = ch->reserves.find(res_id);
+    if (it == ch->reserves.end()) return ST_NOT_FOUND;
+    ch->reserves.erase(it);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcCreateSecurityContext(HANDLE port_h, ULONG flags,
+                                                      ALPC_SECURITY_ATTR_ *sec_attr)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    NTSTATUS st = 0;
+    if (!probe_rd(sec_attr, sizeof *sec_attr, &st) || !probe_wr(sec_attr, sizeof *sec_attr, &st)) return st;
+    ALPC_SECURITY_ATTR_ attr{};
+    memcpy(&attr, sec_attr, sizeof attr);
+    if (attr.Flags & ~0x30000u /* ALPC_CREATE_SEC_CONTEXT flags */) return ST_INVALID_PARAMETER;
+
+    ALPC_SECURITY_QOS_ qos{};
+    if (attr.SecurityQos) {
+        if (!probe_rd(attr.SecurityQos, sizeof qos, &st)) return st;
+        memcpy(&qos, attr.SecurityQos, sizeof qos);
+        if (qos.Length != sizeof qos || qos.ImpersonationLevel > 3) return ST_INVALID_PARAMETER;
+    }
+
+    HANDLE ctx_h = nullptr;
+    {
+        tt::ScopedLock l(ch->mu);
+        if (ch->disconnected) return ST_PORT_DISCONNECTED;
+        ctx_h = (HANDLE)(uintptr_t)(0x30000u + (ch->next_res_id++));
+        ch->sec_contexts[ctx_h] = PortSecCtx{ ctx_h, attr.Flags, false, qos };
+    }
+    attr.ContextHandle = ctx_h;
+    memcpy(sec_attr, &attr, sizeof attr);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcRevokeSecurityContext(HANDLE port_h, ULONG flags, HANDLE ctx_h)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if (!ctx_h) return ST_INVALID_HANDLE;
+
+    tt::ScopedLock l(ch->mu);
+    auto it = ch->sec_contexts.find(ctx_h);
+    if (it == ch->sec_contexts.end()) return ST_NOT_FOUND;
+    it->second.revoked = true;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcDeleteSecurityContext(HANDLE port_h, ULONG flags, HANDLE ctx_h)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if (!ctx_h) return ST_INVALID_HANDLE;
+
+    tt::ScopedLock l(ch->mu);
+    auto it = ch->sec_contexts.find(ctx_h);
+    if (it == ch->sec_contexts.end()) return ST_NOT_FOUND;
+    ch->sec_contexts.erase(it);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcImpersonateClientContainerOfPort(HANDLE port_h, PORT_MESSAGE_ *msg, ULONG flags)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    NTSTATUS st = 0;
+    if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    /* Not running inside a Windows Server Silo / container */
+    return ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS tt_NtAlpcOpenSenderProcess(HANDLE *out, HANDLE port_h, PORT_MESSAGE_ *msg,
+                                                  ULONG flags, DWORD access, const OA_ *oa)
+{
+    NTSTATUS st = 0;
+    if (!probe_wr(out, sizeof *out, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    PORT_MESSAGE_ mhdr{};
+    memcpy(&mhdr, msg, sizeof mhdr);
+    OA_ oa_copy{};
+    std::u16string nm;
+    bool has_nm = false;
+    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st)) return st;
+    if (has_nm) return ST_INVALID_PARAMETER;
+    if (!mhdr.ClientId.UniqueProcess) return ST_INVALID_CID;
+
+    typedef NTSTATUS (WINAPI *open_proc_fn)(HANDLE *, DWORD, const void *, const CLIENT_ID_ *);
+    auto fn = (open_proc_fn)tt_builtin_lookup("ntdll", "NtOpenProcess");
+    if (!fn) return ST_UNSUCCESSFUL;
+    CLIENT_ID_ cid = { mhdr.ClientId.UniqueProcess, nullptr };
+    OA_ clean_oa{};
+    clean_oa.Length = sizeof clean_oa;
+    clean_oa.Attributes = oa ? oa_copy.Attributes : 0;
+    return fn(out, access, &clean_oa, &cid);
+}
+
+static WINAPI NTSTATUS tt_NtAlpcOpenSenderThread(HANDLE *out, HANDLE port_h, PORT_MESSAGE_ *msg,
+                                                 ULONG flags, DWORD access, const OA_ *oa)
+{
+    NTSTATUS st = 0;
+    if (!probe_wr(out, sizeof *out, &st)) return st;
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, PORT_CONNECT, ch))) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    PORT_MESSAGE_ mhdr{};
+    memcpy(&mhdr, msg, sizeof mhdr);
+    OA_ oa_copy{};
+    std::u16string nm;
+    bool has_nm = false;
+    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st)) return st;
+    if (has_nm) return ST_INVALID_PARAMETER;
+    if (!mhdr.ClientId.UniqueThread) return ST_INVALID_CID;
+
+    typedef NTSTATUS (WINAPI *open_thr_fn)(HANDLE *, DWORD, const void *, const CLIENT_ID_ *);
+    auto fn = (open_thr_fn)tt_builtin_lookup("ntdll", "NtOpenThread");
+    if (!fn) return ST_UNSUCCESSFUL;
+    CLIENT_ID_ cid = { mhdr.ClientId.UniqueProcess, mhdr.ClientId.UniqueThread };
+    OA_ clean_oa{};
+    clean_oa.Length = sizeof clean_oa;
+    clean_oa.Attributes = oa ? oa_copy.Attributes : 0;
+    return fn(out, access, &clean_oa, &cid);
+}
+
+static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class, void *info,
+                                                 ULONG len, ULONG *ret_len)
+{
+    NTSTATUS st = 0;
+    if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
+    if (len && !probe_wr(info, len, &st)) return st;
+
+    if (info_class == ALPC_PORT_SERVER_INFO) {
+        /* AlpcServerInformation allows NULL PortHandle when querying a thread */
+        if (len < sizeof(ALPC_SERVER_INFORMATION_)) {
+            if (ret_len) { ULONG need = sizeof(ALPC_SERVER_INFORMATION_); memcpy(ret_len, &need, sizeof need); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        ALPC_SERVER_INFORMATION_ si{};
+        if (!probe_rd(info, sizeof si, &st)) return st;
+        memcpy(&si, info, sizeof si);
+        if (port_h) {
+            std::shared_ptr<PortChannel> ch;
+            if ((st = get_port_checked(port_h, true, true, 0, ch))) return st;
+        }
+        ALPC_SERVER_INFORMATION_ out{};
+        out.Out.ThreadBlocked = 0;
+        out.Out.ConnectedProcessId = current_cid().UniqueProcess;
+        memcpy(info, &out, sizeof out);
+        if (ret_len) { ULONG need = sizeof out; memcpy(ret_len, &need, sizeof need); }
+        return ST_OK;
+    }
+
+    std::shared_ptr<PortChannel> ch;
+    if ((st = get_port_checked(port_h, true, true, 0, ch))) return st;
+
+    switch (info_class) {
+    case ALPC_PORT_BASIC_INFO: {
+        ULONG need = sizeof(ALPC_BASIC_INFORMATION_);
+        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (len < need) return ST_INFO_LENGTH_MISMATCH;
+        ALPC_BASIC_INFORMATION_ bi{};
+        {
+            tt::ScopedLock l(ch->mu);
+            bi.Flags = ch->port_flags;
+            bi.SequenceNo = ch->seq_no;
+            bi.PortContext = (void *)ch->port_context;
+        }
+        memcpy(info, &bi, sizeof bi);
+        return ST_OK;
+    }
+    case ALPC_PORT_SERVER_SESSION_INFO: {
+        ULONG need = sizeof(ALPC_SERVER_SESSION_INFORMATION_);
+        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (len < need) return ST_INFO_LENGTH_MISMATCH;
+        ALPC_SERVER_SESSION_INFORMATION_ ssi{};
+        ssi.SessionId = 1;
+        ssi.ProcessId = (ULONG)(uintptr_t)current_cid().UniqueProcess;
+        memcpy(info, &ssi, sizeof ssi);
+        return ST_OK;
+    }
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
+}
+
+static WINAPI NTSTATUS tt_NtAlpcSetInformation(HANDLE port_h, ULONG info_class, void *info, ULONG len)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, PORT_CONNECT, ch)) return st;
+    NTSTATUS st = 0;
+    if (len && !probe_rd(info, len, &st)) return st;
+
+    switch (info_class) {
+    case ALPC_PORT_ASSOCIATE_COMPLETION_PORT: {
+        if (len != sizeof(ALPC_PORT_ASSOCIATE_COMPLETION_PORT_)) return ST_INFO_LENGTH_MISMATCH;
+        ALPC_PORT_ASSOCIATE_COMPLETION_PORT_ acp{};
+        memcpy(&acp, info, sizeof acp);
+        tt_object *new_iocp = nullptr;
+        if (acp.CompletionPort) {
+            if (is_pseudo_handle(acp.CompletionPort)) return ST_OBJECT_TYPE_MISMATCH;
+            tt::Ref r = tt::handle(acp.CompletionPort, 0);
+            if (!r) return ST_INVALID_HANDLE;
+            if (r->type != TT_OBJ_IOCP) return ST_OBJECT_TYPE_MISMATCH;
+            new_iocp = r.get();
+            __atomic_add_fetch(&new_iocp->refs, 1, __ATOMIC_ACQ_REL);
+        }
+        tt_object *old_iocp = nullptr;
+        {
+            tt::ScopedLock l(ch->mu);
+            old_iocp = ch->iocp_obj;
+            ch->iocp_obj = new_iocp;
+            ch->iocp_key = acp.CompletionKey;
+        }
+        if (old_iocp) tt_object_release(old_iocp);
+        return ST_OK;
+    }
+    case ALPC_PORT_MESSAGE_ZONE_INFO:
+        return ST_NOT_SUPPORTED;
+    case ALPC_PORT_REGISTER_COMPLETION_LIST: {
+        if (len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
+        tt::ScopedLock l(ch->mu);
+        if (ch->has_completion_list) return ST_INVALID_PARAMETER;
+        ch->has_completion_list = true;
+        return ST_OK;
+    }
+    case ALPC_PORT_UNREGISTER_COMPLETION_LIST: {
+        if (len != 0) return ST_INFO_LENGTH_MISMATCH;
+        tt::ScopedLock l(ch->mu);
+        if (!ch->has_completion_list) return ST_INVALID_PARAMETER;
+        ch->has_completion_list = false;
+        return ST_OK;
+    }
+    case ALPC_PORT_ADJUST_CONCURRENCY: {
+        if (len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG count = 0;
+        memcpy(&count, info, sizeof count);
+        tt::ScopedLock l(ch->mu);
+        ch->concurrency_count = count;
+        return ST_OK;
+    }
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
+}
+
+static WINAPI NTSTATUS tt_NtAlpcQueryInformationMessage(HANDLE port_h, PORT_MESSAGE_ *msg,
+                                                        ULONG msg_info_class, void *msg_info,
+                                                        ULONG len, ULONG *ret_len)
+{
+    std::shared_ptr<PortChannel> ch;
+    if (NTSTATUS st = get_port_checked(port_h, true, true, 0, ch)) return st;
+    NTSTATUS st = 0;
+    if (!probe_rd(msg, sizeof *msg, &st)) return st;
+    if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
+    if (len && !probe_wr(msg_info, len, &st)) return st;
+
+    switch (msg_info_class) {
+    case ALPC_MSG_SID_INFO: {
+        /* Return standard local user SID S-1-5-21-0-0-0-1000 (28 bytes) */
+        static const BYTE user_sid[28] = {
+            1, 5, 0, 0, 0, 0, 0, 5,
+            21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xE8, 0x03, 0, 0
+        };
+        ULONG need = sizeof user_sid;
+        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (len < need) return ST_BUFFER_TOO_SMALL;
+        memcpy(msg_info, user_sid, need);
+        return ST_OK;
+    }
+    case ALPC_MSG_TOKEN_MODIFIED_INFO: {
+        ULONG need = 8; /* LUID */
+        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (len < need) return ST_INFO_LENGTH_MISMATCH;
+        uint64_t luid = 0x3E7u;
+        memcpy(msg_info, &luid, sizeof luid);
+        return ST_OK;
+    }
+    case ALPC_MSG_DIRECT_STATUS_INFO: {
+        if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
+        return ST_OK;
+    }
+    case ALPC_MSG_HANDLE_INFO: {
+        ULONG need = sizeof(ALPC_MESSAGE_HANDLE_INFORMATION_);
+        if (ret_len) memcpy(ret_len, &need, sizeof need);
+        if (len < need) return ST_INFO_LENGTH_MISMATCH;
+        if (!probe_rd(msg_info, need, &st)) return st;
+        return ST_NOT_FOUND;
+    }
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
+}
+
+#define TT_NTZW(name) TT_X(Nt##name), { "Zw" #name, (void *)tt_Nt##name }
+
+TT_EXPORTS("ntdll", ntdll_alpc_ext,
+    /* ALPC (17) */
+    TT_NTZW(AlpcCancelMessage),
+    TT_NTZW(AlpcConnectPortEx),
+    TT_NTZW(AlpcCreatePortSection),
+    TT_NTZW(AlpcCreateResourceReserve),
+    TT_NTZW(AlpcCreateSectionView),
+    TT_NTZW(AlpcCreateSecurityContext),
+    TT_NTZW(AlpcDeletePortSection),
+    TT_NTZW(AlpcDeleteResourceReserve),
+    TT_NTZW(AlpcDeleteSectionView),
+    TT_NTZW(AlpcDeleteSecurityContext),
+    TT_NTZW(AlpcImpersonateClientContainerOfPort),
+    TT_NTZW(AlpcOpenSenderProcess),
+    TT_NTZW(AlpcOpenSenderThread),
+    TT_NTZW(AlpcQueryInformation),
+    TT_NTZW(AlpcQueryInformationMessage),
+    TT_NTZW(AlpcRevokeSecurityContext),
+    TT_NTZW(AlpcSetInformation),
+    /* Legacy LPC (4) */
+    TT_NTZW(CreateWaitablePort),
+    TT_NTZW(QueryInformationPort),
+    TT_NTZW(ReplyWaitReplyPort),
+    TT_NTZW(RequestPort))
