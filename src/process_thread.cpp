@@ -26,7 +26,14 @@ static DWORD_PTR system_mask(void)
 static DWORD_PTR process_mask(void) { return proc_affinity ? proc_affinity : system_mask(); }
 __attribute__((constructor)) static void process_thread_startup_init(void)
 {
-    /* 1 us timer slack inherited across clone()/pthread_create() by every Win32 and helper thread */
+    /* 1 us timer slack inherited across clone()/pthread_create() by every Win32 and helper thread. In a game an EOS
+     * bootstrapper started without a prctl: it counts this thread's (anticheat.cpp, tt_anticheat_name_prepare). When it
+     * fails the kernel's default stays (50 us); too early for a trace */
+    if (getenv("EAC_LAUNCHERDIR")) {
+        int fd = open("/proc/self/timerslack_ns", O_WRONLY | O_CLOEXEC);
+        if (fd >= 0) { (void)!write(fd, "1000", 4); close(fd); }
+        return;
+    }
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
 }
 /* the base priority of a priority class (a thread at THREAD_PRIORITY_NORMAL) */

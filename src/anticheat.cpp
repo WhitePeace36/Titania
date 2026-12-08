@@ -472,7 +472,8 @@ bool tt_anticheat_eos_game(void) { return eos_on; }   /* syscall.cpp: where to p
  * not matter, the call does: it keeps the current one, read from /proc rather than with a prctl), so the call
  * after the image is mapped is the third prctl of the traced thread, the one the module acts on (it counts them; one
  * fewer and it never sets up, one more and it reads /proc/<pid>/maps before the image is there: the game loops on
- * /tmp/eac_wine_pid_*). No other prctl on this thread before that one (syscall.cpp probes on a thread of its own). */
+ * /tmp/eac_wine_pid_*). No other prctl on this thread before that one (syscall.cpp probes on a thread of its own;
+ * process_thread.cpp's timer slack and kernel32_vm.cpp's region pool do without). */
 void tt_anticheat_name_prepare(void)
 {
     eos_on = tt_eac_enabled() && getenv("EAC_LAUNCHERDIR");
