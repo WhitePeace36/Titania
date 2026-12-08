@@ -480,8 +480,45 @@ static void winsock_extras(void)
     CHECK(p_GetAddressByNameA(NS_DEFAULT, &bogus, "127.0.0.1", NULL, 0, NULL, abuf, &alen, NULL, NULL) == SOCKET_ERROR);
     DWORD bl = sizeof abuf;
     CHECK(p_GetServiceA(NS_DEFAULT, &tcp80, "http", PROP_ALL, abuf, &bl, NULL) == SOCKET_ERROR && GetLastError() == ERROR_SERVICE_NOT_FOUND);
-    DWORD st;
-    CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, abuf, NULL, &st) == SOCKET_ERROR && GetLastError() == ERROR_NOT_SUPPORTED);
+    /* SetService: registers in this process's service store, where GetService finds it */
+    {
+        GUID svc_type = { 0x51851851, 0x4750, 0x4000, { 0x80, 0, 1, 2, 3, 4, 5, 6 } };
+        struct sockaddr_in sa = { 0 }; sa.sin_family = AF_INET; sa.sin_port = htons(5180); sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        SERVICE_ADDRESSES addrs = { 1, { { AF_INET, 0, sizeof sa, 0, (BYTE *)&sa, NULL } } };
+        SERVICE_INFOA si = { 0 };
+        si.lpServiceType = &svc_type; si.lpServiceName = "TitaniaSockmsgSvc"; si.lpComment = "first"; si.dwVersion = 1; si.lpServiceAddress = &addrs;
+        DWORD st = 0xdead;
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, &si, NULL, &st) == 0 && st == 0);
+        si.lpComment = "second"; si.dwVersion = 2;
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, &si, NULL, NULL) == 0);   /* again: replaced, not added */
+        bl = 0;
+        CHECK(p_GetServiceA(NS_DEFAULT, &svc_type, "TitaniaSockmsgSvc", PROP_ALL, NULL, &bl, NULL) == SOCKET_ERROR && GetLastError() == ERROR_INSUFFICIENT_BUFFER && bl > sizeof(NS_SERVICE_INFOA));
+        NS_SERVICE_INFOA *nsi = calloc(1, bl);
+        CHECK(p_GetServiceA(NS_DEFAULT, &svc_type, "TitaniaSockmsgSvc", PROP_ALL, nsi, &bl, NULL) == 1);
+        CHECK(nsi->ServiceInfo.lpServiceName && !strcmp(nsi->ServiceInfo.lpServiceName, "TitaniaSockmsgSvc") && nsi->ServiceInfo.dwVersion == 2);
+        CHECK(nsi->ServiceInfo.lpComment && !strcmp(nsi->ServiceInfo.lpComment, "second") && nsi->ServiceInfo.lpServiceType && !memcmp(nsi->ServiceInfo.lpServiceType, &svc_type, sizeof svc_type));
+        SERVICE_ADDRESSES *ga = nsi->ServiceInfo.lpServiceAddress;
+        CHECK(ga && ga->dwAddressCount == 1 && ga->Addresses[0].dwAddressType == AF_INET && ga->Addresses[0].dwAddressLength == sizeof sa && !memcmp(ga->Addresses[0].lpAddress, &sa, sizeof sa));
+        free(nsi);
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_DEREGISTER, 0, &si, NULL, NULL) == 0);
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_DEREGISTER, 0, &si, NULL, NULL) == SOCKET_ERROR && GetLastError() == ERROR_SERVICE_NOT_FOUND);
+        bl = sizeof abuf;
+        CHECK(p_GetServiceA(NS_DEFAULT, &svc_type, "TitaniaSockmsgSvc", PROP_ALL, abuf, &bl, NULL) == SOCKET_ERROR && GetLastError() == ERROR_SERVICE_NOT_FOUND);
+        /* misuse: nothing is registered */
+        SERVICE_INFOA bad = si; SERVICE_ASYNC_INFO async = { 0 };
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, NULL, NULL, &st) == SOCKET_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(p_SetServiceA(NS_DEFAULT, 99, 0, &si, NULL, &st) == SOCKET_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, &si, &async, &st) == SOCKET_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+        bad.lpServiceType = NULL;
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, &bad, NULL, &st) == SOCKET_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+        bad = si; bad.lpServiceName = NULL;
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, &bad, NULL, &st) == SOCKET_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+        bad = si; bad.lpServiceName = (char *)8;   /* an unreadable name: WSAEFAULT */
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, &bad, NULL, &st) == SOCKET_ERROR && GetLastError() == WSAEFAULT);
+        CHECK(p_SetServiceA(NS_DEFAULT, SERVICE_REGISTER, 0, &si, NULL, (DWORD *)8) == SOCKET_ERROR && GetLastError() == WSAEFAULT);
+        bl = sizeof abuf;
+        CHECK(p_GetServiceA(NS_DEFAULT, &svc_type, "TitaniaSockmsgSvc", PROP_ALL, abuf, &bl, NULL) == SOCKET_ERROR && GetLastError() == ERROR_SERVICE_NOT_FOUND);
+    }
     DWORD rl = 0;
     CHECK(p_WsControl(17, 0, abuf, &rl, abuf, &rl) == ERROR_INVALID_PARAMETER);   /* only IPPROTO_TCP */
 
