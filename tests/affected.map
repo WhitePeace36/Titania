@@ -436,3 +436,7 @@ tests/user32_docgaps.c ^user32_docgaps\b
 tests/user32_hooks.c ^user32_hooks\b
 tests/ac_probes_527.c ^ac_probes_527\b
 tests/manual_map_builtin_525.c ^manual_map_builtin_525\b
+src/ntdll_ldr.cpp       ^(ntdll_wave2_529|ntdll|rtl|dllpath|sxs|export_parity|builtin)\b
+src/ntdll_trace_ext.cpp ^(ntdll_wave2_529|ntdll|rtl|debugapi|ntdll_ext_433|p3_ntdll_452|export_parity|builtin)\b
+src/ntdll_proc_rtl.cpp  ^(ntdll_wave2_529|ntdll|rtl|process|threads|heapexec|p3_ntdll_452|export_parity|builtin)\b
+tests/ntdll_wave2_529.c ^ntdll_wave2_529\b

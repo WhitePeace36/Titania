@@ -12,16 +12,28 @@
  */
 #include "titania.h"
 #include "module_lookup.h"
+#include <algorithm>
 #include <stdio.h>
 #include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
 #include <vector>
+#include <wctype.h>
 
 namespace {
 
 constexpr NTSTATUS ST_SUCCESS = 0, ST_NO_MORE_ENTRIES = (NTSTATUS)0x8000001A, ST_BUFFER_OVERFLOW = (NTSTATUS)0x80000005,
     ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004, ST_ACCESS_VIOLATION = (NTSTATUS)0xC0000005,
-    ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D, ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023,
-    ST_DLL_NOT_FOUND = (NTSTATUS)0xC0000135;
+    ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
+    ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_ACCESS_DENIED = (NTSTATUS)0xC0000022,
+    ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024,
+    ST_INVALID_IMAGE_FORMAT = (NTSTATUS)0xC000007B, ST_RESOURCE_DATA_NOT_FOUND = (NTSTATUS)0xC0000089,
+    ST_RESOURCE_TYPE_NOT_FOUND = (NTSTATUS)0xC000008A, ST_RESOURCE_NAME_NOT_FOUND = (NTSTATUS)0xC000008B,
+    ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB, ST_DLL_NOT_FOUND = (NTSTATUS)0xC0000135,
+    ST_RESOURCE_LANG_NOT_FOUND = (NTSTATUS)0xC0000204, ST_IMAGE_CHECKSUM_MISMATCH = (NTSTATUS)0xC0000221,
+    ST_MUI_FILE_NOT_FOUND = (NTSTATUS)0xC00B0001, ST_SXS_KEY_NOT_FOUND = (NTSTATUS)0xC0150008;
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
@@ -502,8 +514,1161 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     return st;
 }
 
+/* ================================================================== PE checksum & import hash */
+
+extern bool tt_loader_lock_held(void); /* src/loader.cpp */
+
+namespace {
+
+struct MappedRegularFile {
+    const uint8_t *data = nullptr;
+    size_t size = 0;
+    bool mapped = false;
+    ~MappedRegularFile() {
+        if (mapped && data && size) munmap((void *)data, size);
+    }
+};
+
+NTSTATUS map_regular_file_handle(HANDLE file, MappedRegularFile *out)
+{
+    LONG_PTR v = (LONG_PTR)file;
+    if (v == -1 || v == -2 || v == -4 || v == -5 || v == -6) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref obj = tt::handle(file, 0);
+    if (!obj) return ST_INVALID_HANDLE;
+    if (obj->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
+    if (obj->u.file.fd < 0 || obj->u.file.pipe || obj->u.file.sock || obj->u.file.hid || obj->u.file.comm)
+        return ST_INVALID_HANDLE;
+    struct stat st = {};
+    if (fstat(obj->u.file.fd, &st) != 0 || !S_ISREG(st.st_mode)) return ST_INVALID_IMAGE_FORMAT;
+    if (st.st_size < 0x40 || (uint64_t)st.st_size > 0xFFFFFFFFull) return ST_INVALID_IMAGE_FORMAT;
+    size_t sz = (size_t)st.st_size;
+    void *m = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, obj->u.file.fd, 0);
+    if (m == MAP_FAILED) return ST_NO_MEMORY;
+    out->data = (const uint8_t *)m;
+    out->size = sz;
+    out->mapped = true;
+    return ST_SUCCESS;
+}
+
+struct ParsedPeFile {
+    const uint8_t *base;
+    size_t size;
+    uint32_t e_lfanew;
+    bool is_pe64;
+    uint16_t num_sections;
+    uint16_t opt_size;
+    uint16_t characteristics;
+    uint32_t stored_checksum;
+    uint32_t num_data_dirs;
+    size_t data_dirs_off;
+    size_t sections_off;
+    uint32_t size_of_image;
+    uint32_t size_of_headers;
+};
+
+bool parse_pe_buffer(const uint8_t *b, size_t len, ParsedPeFile *pe)
+{
+    if (!b || len < 0x40 || b[0] != 'M' || b[1] != 'Z') return false;
+    uint32_t e = 0;
+    memcpy(&e, b + 0x3C, 4);
+    size_t opt_off = 0;
+    if (__builtin_add_overflow((size_t)e, (size_t)24, &opt_off) || opt_off > len || len - opt_off < 68)
+        return false;
+    if (memcmp(b + e, "PE\0\0", 4) != 0) return false;
+    uint16_t num_sec = 0, opt_sz = 0, chars = 0, magic = 0;
+    memcpy(&num_sec, b + e + 6, 2);
+    memcpy(&opt_sz, b + e + 20, 2);
+    memcpy(&chars, b + e + 22, 2);
+    memcpy(&magic, b + opt_off, 2);
+    bool pe64 = (magic == 0x020Bu);
+    if (!pe64 && magic != 0x010Bu) return false;
+    size_t min_opt = pe64 ? 112u : 96u;
+    if (opt_sz < min_opt || opt_sz > len - opt_off) return false;
+    size_t sec_off = 0;
+    if (__builtin_add_overflow(opt_off, (size_t)opt_sz, &sec_off)) return false;
+    size_t sec_bytes = 0;
+    if (__builtin_mul_overflow((size_t)num_sec, (size_t)40, &sec_bytes) || sec_bytes > len - sec_off)
+        return false;
+    uint32_t soi = 0, soh = 0, csum = 0, ndirs = 0;
+    memcpy(&soi, b + opt_off + 56, 4);
+    memcpy(&soh, b + opt_off + 60, 4);
+    memcpy(&csum, b + opt_off + 64, 4);
+    memcpy(&ndirs, b + opt_off + (pe64 ? 108 : 92), 4);
+    size_t dd_off = opt_off + (pe64 ? 112 : 96);
+    if (ndirs > 16) ndirs = 16;
+    size_t dd_bytes = 0;
+    if (__builtin_mul_overflow((size_t)ndirs, (size_t)8, &dd_bytes) || dd_off > len || dd_bytes > len - dd_off)
+        ndirs = 0;
+    pe->base = b;
+    pe->size = len;
+    pe->e_lfanew = e;
+    pe->is_pe64 = pe64;
+    pe->num_sections = num_sec;
+    pe->opt_size = opt_sz;
+    pe->characteristics = chars;
+    pe->stored_checksum = csum;
+    pe->num_data_dirs = ndirs;
+    pe->data_dirs_off = dd_off;
+    pe->sections_off = sec_off;
+    pe->size_of_image = soi;
+    pe->size_of_headers = soh;
+    return true;
+}
+
+uint32_t compute_pe_checksum(const ParsedPeFile &pe)
+{
+    uint32_t sum = 0;
+    const uint8_t *p = pe.base;
+    size_t n = pe.size;
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        sum += (uint32_t)p[i] | ((uint32_t)p[i + 1] << 8);
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    if (n & 1u) {
+        sum += p[n - 1];
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    uint32_t stored = pe.stored_checksum;
+    for (int w = 0; w < 2; w++) {
+        uint32_t v = w ? (stored >> 16) : (stored & 0xFFFFu);
+        if (sum < v) sum -= 1;
+        sum -= v;
+        sum &= 0xFFFFu;
+    }
+    return (sum & 0xFFFFu) + (uint32_t)n;
+}
+
+bool pe_file_rva_to_off(const ParsedPeFile &pe, uint32_t rva, size_t *out_off)
+{
+    if (rva < pe.size_of_headers && rva < pe.size) {
+        *out_off = rva;
+        return true;
+    }
+    for (uint16_t i = 0; i < pe.num_sections; i++) {
+        const uint8_t *sh = pe.base + pe.sections_off + (size_t)i * 40;
+        uint32_t vsize = 0, vaddr = 0, raw_sz = 0, raw_ptr = 0;
+        memcpy(&vsize, sh + 8, 4);
+        memcpy(&vaddr, sh + 12, 4);
+        memcpy(&raw_sz, sh + 16, 4);
+        memcpy(&raw_ptr, sh + 20, 4);
+        uint32_t span = vsize > raw_sz ? vsize : raw_sz;
+        if (rva >= vaddr && rva - vaddr < span) {
+            uint32_t delta = rva - vaddr;
+            if (delta >= raw_sz) return false;
+            size_t foff = 0;
+            if (__builtin_add_overflow((size_t)raw_ptr, (size_t)delta, &foff) || foff >= pe.size)
+                return false;
+            *out_off = foff;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool read_file_cstr(const ParsedPeFile &pe, uint32_t rva, std::string *out, size_t max_len = 512)
+{
+    size_t off = 0;
+    if (!pe_file_rva_to_off(pe, rva, &off)) return false;
+    size_t avail = pe.size - off;
+    if (avail > max_len) avail = max_len;
+    const char *s = (const char *)(pe.base + off);
+    size_t n = 0;
+    while (n < avail && s[n] != '\0') n++;
+    if (n == avail && (off + n >= pe.size || s[n] != '\0')) return false;
+    out->assign(s, n);
+    return true;
+}
+
+void walk_pe_imports(const ParsedPeFile &pe, void (WINAPI *cb)(void *, const char *), void *cb_param,
+                     std::vector<std::string> *dlls_out, std::vector<std::pair<std::string, std::string>> *pairs_out)
+{
+    if (pe.num_data_dirs <= 1) return;
+    uint32_t imp_rva = 0, imp_sz = 0;
+    memcpy(&imp_rva, pe.base + pe.data_dirs_off + 8, 4);
+    memcpy(&imp_sz, pe.base + pe.data_dirs_off + 12, 4);
+    if (!imp_rva || !imp_sz) return;
+    size_t imp_off = 0;
+    if (!pe_file_rva_to_off(pe, imp_rva, &imp_off)) return;
+    constexpr size_t kMaxDescs = 4096;
+    for (size_t idx = 0; idx < kMaxDescs; idx++) {
+        size_t d_off = 0;
+        if (__builtin_add_overflow(imp_off, idx * 20, &d_off) || d_off > pe.size || pe.size - d_off < 20)
+            break;
+        uint32_t oft = 0, name_rva = 0, ft = 0;
+        memcpy(&oft, pe.base + d_off, 4);
+        memcpy(&name_rva, pe.base + d_off + 12, 4);
+        memcpy(&ft, pe.base + d_off + 16, 4);
+        if (!oft && !name_rva && !ft) break;
+        std::string dll_name;
+        if (!name_rva || !read_file_cstr(pe, name_rva, &dll_name)) continue;
+        if (dlls_out) dlls_out->push_back(dll_name);
+        if (cb) {
+            tt::AppCall app;
+            cb(cb_param, dll_name.c_str());
+        }
+        if (pairs_out) {
+            uint32_t thunk_rva = oft ? oft : ft;
+            size_t t_off = 0;
+            if (thunk_rva && pe_file_rva_to_off(pe, thunk_rva, &t_off)) {
+                size_t stride = pe.is_pe64 ? 8 : 4;
+                std::string dll_low = dll_name;
+                for (char &c : dll_low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                constexpr size_t kMaxThunks = 65536;
+                for (size_t ti = 0; ti < kMaxThunks; ti++) {
+                    size_t cur = 0;
+                    if (__builtin_add_overflow(t_off, ti * stride, &cur) || cur > pe.size || pe.size - cur < stride)
+                        break;
+                    uint64_t val = 0;
+                    if (pe.is_pe64) {
+                        memcpy(&val, pe.base + cur, 8);
+                        if (!val) break;
+                        if (val & (1ull << 63)) {
+                            char obuf[32];
+                            snprintf(obuf, sizeof obuf, "#%llu", (unsigned long long)(val & 0xFFFFu));
+                            pairs_out->emplace_back(dll_low, obuf);
+                            continue;
+                        }
+                    } else {
+                        uint32_t v32 = 0;
+                        memcpy(&v32, pe.base + cur, 4);
+                        if (!v32) break;
+                        if (v32 & 0x80000000u) {
+                            char obuf[32];
+                            snprintf(obuf, sizeof obuf, "#%u", (unsigned)(v32 & 0xFFFFu));
+                            pairs_out->emplace_back(dll_low, obuf);
+                            continue;
+                        }
+                        val = v32;
+                    }
+                    if (val > 0xFFFFFFFFull - 2) continue;
+                    std::string fn;
+                    if (read_file_cstr(pe, (uint32_t)(val + 2), &fn)) {
+                        for (char &c : fn) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                        pairs_out->emplace_back(dll_low, std::move(fn));
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct LDR_IMPORT_CALLBACK_INFO_ {
+    void (WINAPI *ImportCallbackRoutine)(void *, const char *);
+    void *ImportCallbackParameter;
+};
+struct LDR_SECTION_INFO_ {
+    HANDLE SectionHandle;
+    DWORD DesiredAccess;
+    void *ObjA;
+    ULONG SectionPageProtection;
+    ULONG AllocationAttributes;
+};
+struct LDR_VERIFY_IMAGE_INFO_ {
+    ULONG Size;
+    ULONG Flags;
+    LDR_IMPORT_CALLBACK_INFO_ CallbackInfo;
+    LDR_SECTION_INFO_ SectionInfo;
+    USHORT ImageCharacteristics;
+};
+static_assert(sizeof(LDR_VERIFY_IMAGE_INFO_) == (TT_64 ? 0x40 : 0x28), "LDR_VERIFY_IMAGE_INFO size");
+static_assert(offsetof(LDR_VERIFY_IMAGE_INFO_, ImageCharacteristics) == (TT_64 ? 0x38 : 0x24), "LDR_VERIFY_IMAGE_INFO.ImageCharacteristics");
+
+NTSTATUS verify_image_checksum_impl(HANDLE file, void (WINAPI *cb)(void *, const char *), void *cb_param, USHORT *chars_out)
+{
+    NTSTATUS pst = 0;
+    if (chars_out && !tt_probe_write_range(chars_out, sizeof(USHORT), &pst)) return pst;
+    MappedRegularFile mf;
+    if (NTSTATUS st = map_regular_file_handle(file, &mf)) return st;
+    ParsedPeFile pe = {};
+    if (!parse_pe_buffer(mf.data, mf.size, &pe)) return ST_INVALID_IMAGE_FORMAT;
+    if (chars_out) *chars_out = pe.characteristics;
+    uint32_t computed = compute_pe_checksum(pe);
+    if (pe.stored_checksum != computed) return ST_IMAGE_CHECKSUM_MISMATCH;
+    if (cb) walk_pe_imports(pe, cb, cb_param, nullptr, nullptr);
+    return ST_SUCCESS;
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_LdrVerifyImageMatchesChecksum(HANDLE file, void (WINAPI *cb)(void *, const char *), void *cb_param, USHORT *characteristics)
+{
+    return verify_image_checksum_impl(file, cb, cb_param, characteristics);
+}
+
+static WINAPI NTSTATUS tt_LdrVerifyImageMatchesChecksumEx(HANDLE file, LDR_VERIFY_IMAGE_INFO_ *info)
+{
+    NTSTATUS pst = 0;
+    if (!info) return ST_INVALID_PARAMETER;
+    ULONG sz = 0;
+    if (!tt_probe_read_val(&info->Size, &sz, &pst)) return pst;
+    if (sz < sizeof(LDR_VERIFY_IMAGE_INFO_)) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(info, sizeof(LDR_VERIFY_IMAGE_INFO_), &pst)) return pst;
+    return verify_image_checksum_impl(file, info->CallbackInfo.ImportCallbackRoutine,
+                                      info->CallbackInfo.ImportCallbackParameter, &info->ImageCharacteristics);
+}
+
+static WINAPI NTSTATUS tt_RtlComputeImportTableHash(HANDLE file, char *hash16, ULONG revision)
+{
+    NTSTATUS pst = 0;
+    if (revision != 1) return ST_INVALID_PARAMETER;
+    if (!hash16) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(hash16, 16, &pst)) return pst;
+    MappedRegularFile mf;
+    if (NTSTATUS st = map_regular_file_handle(file, &mf)) return st;
+    ParsedPeFile pe = {};
+    if (!parse_pe_buffer(mf.data, mf.size, &pe)) return ST_INVALID_IMAGE_FORMAT;
+
+    std::vector<std::pair<std::string, std::string>> pairs;
+    walk_pe_imports(pe, nullptr, nullptr, nullptr, &pairs);
+    std::sort(pairs.begin(), pairs.end());
+
+    API(md5_init, "ntdll", MD5Init, void (WINAPI *MD5Init_t)(void *));
+    API(md5_upd,  "ntdll", MD5Update, void (WINAPI *MD5Update_t)(void *, const unsigned char *, unsigned int));
+    API(md5_fin,  "ntdll", MD5Final, void (WINAPI *MD5Final_t)(void *));
+    if (!md5_init || !md5_upd || !md5_fin) return ST_NOT_SUPPORTED;
+    alignas(8) uint8_t ctx[104] = {};
+    md5_init(ctx);
+    for (const auto &p : pairs) {
+        if (!p.first.empty()) md5_upd(ctx, (const unsigned char *)p.first.data(), (unsigned int)p.first.size());
+        static const unsigned char sep = '.';
+        md5_upd(ctx, &sep, 1);
+        if (!p.second.empty()) md5_upd(ctx, (const unsigned char *)p.second.data(), (unsigned int)p.second.size());
+        static const unsigned char nul = 0;
+        md5_upd(ctx, &nul, 1);
+    }
+    md5_fin(ctx);
+    memcpy(hash16, ctx + 88, 16);
+    return ST_SUCCESS;
+}
+
+/* ================================================================== resources & out-of-process images */
+
+namespace {
+
+struct RES_DIR_ {
+    DWORD Characteristics, TimeDateStamp;
+    WORD MajorVersion, MinorVersion, NumberOfNamedEntries, NumberOfIdEntries;
+};
+struct RES_ENTRY_ { DWORD Name, OffsetToData; };
+struct RES_DATA_ { DWORD OffsetToData, Size, CodePage, Reserved; };
+static_assert(sizeof(RES_DIR_) == 16, "IMAGE_RESOURCE_DIRECTORY");
+static_assert(sizeof(RES_ENTRY_) == 8, "IMAGE_RESOURCE_DIRECTORY_ENTRY");
+static_assert(sizeof(RES_DATA_) == 16, "IMAGE_RESOURCE_DATA_ENTRY");
+
+struct LDR_ENUM_RESOURCE_ENTRY_ {
+    union {
+        ULONG_PTR NameOrId;
+        void *Name;
+        struct {
+            USHORT Id;
+            USHORT NameIsPresent;
+        };
+    } Path[3];
+    void *Data;
+    ULONG Size;
+    ULONG Reserved;
+};
+static_assert(sizeof(LDR_ENUM_RESOURCE_ENTRY_) == (TT_64 ? 0x28 : 0x18), "LDR_ENUM_RESOURCE_ENTRY size");
+
+struct RTL_BUFFER_ {
+    uint8_t *Buffer;
+    uint8_t *StaticBuffer;
+    SIZE_T Size;
+    SIZE_T StaticSize;
+    SIZE_T ReservedForAllocatedSize;
+    void *ReservedForIMalloc;
+};
+static_assert(sizeof(RTL_BUFFER_) == (TT_64 ? 0x30 : 0x18), "RTL_BUFFER size");
+
+struct LDR_OUT_OF_PROCESS_IMAGE_ {
+    RTL_BUFFER_ HeadersBuffer;
+    HANDLE ProcessHandle;
+    alignas(8) uint64_t DllHandle;
+    ULONG Flags;
+};
+static_assert(offsetof(LDR_OUT_OF_PROCESS_IMAGE_, DllHandle) == (TT_64 ? 0x38 : 0x20), "LDR_OUT_OF_PROCESS_IMAGE.DllHandle");
+static_assert(sizeof(LDR_OUT_OF_PROCESS_IMAGE_) == (TT_64 ? 0x48 : 0x30), "LDR_OUT_OF_PROCESS_IMAGE size");
+
+struct ResView {
+    const uint8_t *base = nullptr;
+    size_t img_size = 0;
+    const uint8_t *root = nullptr;
+    size_t lim = 0;
+};
+
+bool resolve_module_image(HMODULE h, const uint8_t **base_out, size_t *size_out)
+{
+    if (!h) return false;
+    if ((uintptr_t)h & 3u) {
+        const uint8_t *b = (const uint8_t *)((uintptr_t)h & ~(uintptr_t)3u);
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_range(b, 0x40, &pst) || b[0] != 'M' || b[1] != 'Z') return false;
+        uint32_t e = 0;
+        memcpy(&e, b + 0x3C, 4);
+        if (e > 0x100000u || !tt_probe_read_range(b + e, 24 + 68, &pst)) return false;
+        if (memcmp(b + e, "PE\0\0", 4) != 0) return false;
+        uint32_t soi = 0;
+        memcpy(&soi, b + e + 24 + 56, 4);
+        if (soi < 0x100 || !tt_probe_read_range(b, soi, &pst)) return false;
+        *base_out = b;
+        *size_out = soi;
+        return true;
+    }
+    size_t sz = 0;
+    const uint8_t *b = tt::with_module_by_addr(h, [&sz](tt_module *m) -> const uint8_t * {
+        if (!m) return nullptr;
+        sz = m->size;
+        return m->base;
+    });
+    if (b && sz) {
+        *base_out = b;
+        *size_out = sz;
+        return true;
+    }
+    /* Fallback: in-memory PE buffer not registered in module list (e.g. mapped image/test PE) */
+    const uint8_t *raw = (const uint8_t *)h;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(raw, 0x40, &pst) || raw[0] != 'M' || raw[1] != 'Z') return false;
+    uint32_t e = 0;
+    memcpy(&e, raw + 0x3C, 4);
+    if (e > 0x100000u || !tt_probe_read_range(raw + e, 24 + 68, &pst)) return false;
+    if (memcmp(raw + e, "PE\0\0", 4) != 0) return false;
+    uint32_t soi = 0;
+    memcpy(&soi, raw + e + 24 + 56, 4);
+    if (soi < 0x100 || !tt_probe_read_range(raw, soi, &pst)) return false;
+    *base_out = raw;
+    *size_out = soi;
+    return true;
+}
+
+bool res_view_from_base(const uint8_t *base, size_t size, ResView *rv)
+{
+    ParsedPeFile pe = {};
+    if (!parse_pe_buffer(base, size, &pe) || pe.num_data_dirs <= 2) return false;
+    uint32_t rva = 0, rsz = 0;
+    memcpy(&rva, base + pe.data_dirs_off + 16, 4);
+    memcpy(&rsz, base + pe.data_dirs_off + 20, 4);
+    if (!rva || !rsz || rva >= size || size - rva < sizeof(RES_DIR_)) return false;
+    rv->base = base;
+    rv->img_size = size;
+    rv->root = base + rva;
+    rv->lim = size - rva;
+    return true;
+}
+
+const RES_DIR_ *res_dir_at(const ResView &rv, uint32_t off, uint32_t *count_out)
+{
+    if (off > rv.lim || rv.lim - off < sizeof(RES_DIR_)) return nullptr;
+    const RES_DIR_ *d = (const RES_DIR_ *)(rv.root + off);
+    uint32_t n = (uint32_t)d->NumberOfNamedEntries + (uint32_t)d->NumberOfIdEntries;
+    size_t need = 0;
+    if (__builtin_mul_overflow((size_t)n, sizeof(RES_ENTRY_), &need) || need > rv.lim - off - sizeof(RES_DIR_))
+        return nullptr;
+    *count_out = n;
+    return d;
+}
+
+const WORD *res_name_at(const ResView &rv, uint32_t name_field)
+{
+    uint32_t off = name_field & 0x7FFFFFFFu;
+    if (off > rv.lim || rv.lim - off < 2) return nullptr;
+    const WORD *s = (const WORD *)(rv.root + off);
+    size_t bytes = 0;
+    if (__builtin_mul_overflow((size_t)s[0], (size_t)2, &bytes) || bytes > rv.lim - off - 2)
+        return nullptr;
+    return s;
+}
+
+bool res_id_matches(const ResView &rv, const RES_ENTRY_ &e, ULONG_PTR target, bool *faulted)
+{
+    if ((target >> 16) != 0) {
+        if (!(e.Name & 0x80000000u)) return false;
+        const WCHAR *w = (const WCHAR *)target;
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(w, 32768, &len)) { *faulted = true; return false; }
+        const WORD *s = res_name_at(rv, e.Name);
+        if (!s || s[0] != len) return false;
+        for (size_t i = 0; i < len; i++) {
+            uint16_t ch = 0;
+            if (!tt_peek_u16(w + i, &ch)) { *faulted = true; return false; }
+            if (towupper(s[1 + i]) != towupper(ch)) return false;
+        }
+        return true;
+    }
+    return !(e.Name & 0x80000000u) && (e.Name & 0xFFFFu) == (target & 0xFFFFu);
+}
+
+NTSTATUS res_find_ex(const ResView &rv, const ULONG_PTR *path, ULONG level, bool want_dir, bool exact_lang, void **out)
+{
+    if (level > 3 || (want_dir && level == 3)) return ST_INVALID_PARAMETER;
+    if (level == 0) { *out = (void *)rv.root; return ST_SUCCESS; }
+    uint32_t cur_off = 0;
+    for (ULONG depth = 0; depth < level; depth++) {
+        uint32_t n = 0;
+        const RES_DIR_ *d = res_dir_at(rv, cur_off, &n);
+        if (!d) return depth == 0 ? ST_RESOURCE_TYPE_NOT_FOUND : depth == 1 ? ST_RESOURCE_NAME_NOT_FOUND : ST_RESOURCE_LANG_NOT_FOUND;
+        const RES_ENTRY_ *ents = (const RES_ENTRY_ *)(d + 1);
+        const RES_ENTRY_ *hit = nullptr;
+        if (depth < 2) {
+            bool faulted = false;
+            for (uint32_t i = 0; i < n; i++) {
+                if (res_id_matches(rv, ents[i], path[depth], &faulted)) { hit = &ents[i]; break; }
+                if (faulted) return ST_ACCESS_VIOLATION;
+            }
+            if (!hit || !(hit->OffsetToData & 0x80000000u))
+                return depth == 0 ? ST_RESOURCE_TYPE_NOT_FOUND : ST_RESOURCE_NAME_NOT_FOUND;
+            cur_off = hit->OffsetToData & 0x7FFFFFFFu;
+            uint32_t dummy = 0;
+            if (!res_dir_at(rv, cur_off, &dummy))
+                return depth == 0 ? ST_RESOURCE_TYPE_NOT_FOUND : ST_RESOURCE_NAME_NOT_FOUND;
+        } else {
+            if (!n) return ST_RESOURCE_LANG_NOT_FOUND;
+            WORD lang = (WORD)(path[2] & 0xFFFFu);
+            auto find_lang = [&](auto pred) -> const RES_ENTRY_ * {
+                for (uint32_t i = 0; i < n; i++)
+                    if (!(ents[i].Name & 0x80000000u) && pred((WORD)ents[i].Name)) return &ents[i];
+                return nullptr;
+            };
+            if (exact_lang) {
+                hit = find_lang([&](WORD l) { return l == lang; });
+            } else if (lang && (lang & 0x3FFu) != 0) {
+                hit = find_lang([&](WORD l) { return l == lang; });
+                if (!hit) hit = find_lang([&](WORD l) { return (l & 0x3FFu) == (lang & 0x3FFu); });
+                if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FFu) == 0; });
+            } else {
+                hit = find_lang([&](WORD l) { return l == lang; });
+                if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FFu) == 0; });
+                if (!hit) hit = find_lang([](WORD l) { return l == 0x0409u; });
+                if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FFu) == 9; });
+                if (!hit) hit = &ents[0];
+            }
+            if (!hit) return ST_RESOURCE_LANG_NOT_FOUND;
+            if (hit->OffsetToData & 0x80000000u) return ST_RESOURCE_DATA_NOT_FOUND;
+            if (hit->OffsetToData > rv.lim || rv.lim - hit->OffsetToData < sizeof(RES_DATA_)) return ST_RESOURCE_DATA_NOT_FOUND;
+            const RES_DATA_ *de = (const RES_DATA_ *)(rv.root + hit->OffsetToData);
+            if (de->OffsetToData > rv.img_size || de->Size > rv.img_size - de->OffsetToData) return ST_RESOURCE_DATA_NOT_FOUND;
+            *out = (void *)de;
+            return ST_SUCCESS;
+        }
+    }
+    *out = (void *)(rv.root + cur_off);
+    return ST_SUCCESS;
+}
+
+void res_enum_walk(const ResView &rv, uint32_t dir_off, ULONG depth, const ULONG_PTR *filter, ULONG filter_len,
+                   ULONG_PTR cur_path[3], std::vector<LDR_ENUM_RESOURCE_ENTRY_> &out, bool *faulted)
+{
+    if (out.size() >= 65536) return;
+    uint32_t n = 0;
+    const RES_DIR_ *d = res_dir_at(rv, dir_off, &n);
+    if (!d) return;
+    const RES_ENTRY_ *ents = (const RES_ENTRY_ *)(d + 1);
+    for (uint32_t i = 0; i < n && out.size() < 65536; i++) {
+        const RES_ENTRY_ &e = ents[i];
+        if (depth < filter_len) {
+            if (!res_id_matches(rv, e, filter[depth], faulted)) {
+                if (*faulted) return;
+                continue;
+            }
+        }
+        ULONG_PTR id_val = 0;
+        if (e.Name & 0x80000000u) {
+            const WORD *s = res_name_at(rv, e.Name);
+            if (!s) continue;
+            id_val = (ULONG_PTR)s;
+        } else {
+            id_val = (ULONG_PTR)(e.Name & 0xFFFFu);
+        }
+        cur_path[depth] = id_val;
+        if (depth < 2) {
+            if (!(e.OffsetToData & 0x80000000u)) continue;
+            res_enum_walk(rv, e.OffsetToData & 0x7FFFFFFFu, depth + 1, filter, filter_len, cur_path, out, faulted);
+            if (*faulted) return;
+        } else {
+            if (e.OffsetToData & 0x80000000u) continue;
+            if (e.OffsetToData > rv.lim || rv.lim - e.OffsetToData < sizeof(RES_DATA_)) continue;
+            const RES_DATA_ *de = (const RES_DATA_ *)(rv.root + e.OffsetToData);
+            if (de->OffsetToData > rv.img_size || de->Size > rv.img_size - de->OffsetToData) continue;
+            LDR_ENUM_RESOURCE_ENTRY_ rec = {};
+            rec.Path[0].NameOrId = cur_path[0];
+            rec.Path[1].NameOrId = cur_path[1];
+            rec.Path[2].NameOrId = cur_path[2];
+            rec.Data = (void *)(rv.base + de->OffsetToData);
+            rec.Size = de->Size;
+            rec.Reserved = 0;
+            out.push_back(rec);
+        }
+    }
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_LdrFindResourceEx_U(ULONG flags, HMODULE h, const ULONG_PTR *path, ULONG level, void **entry)
+{
+    NTSTATUS pst = 0;
+    if (!entry) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_write_range(entry, sizeof(void *), &pst)) return pst;
+    if (!h) return ST_RESOURCE_DATA_NOT_FOUND;
+    bool want_dir = (flags & 0x00000002u) != 0;
+    bool exact_lang = (flags & 0x00000004u) != 0;
+    if (level > 3 || (want_dir && level == 3)) return ST_INVALID_PARAMETER;
+    ULONG_PTR local_path[3] = {};
+    if (level > 0) {
+        if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
+            return path ? pst : ST_ACCESS_VIOLATION;
+        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+    }
+    const uint8_t *base = nullptr;
+    size_t img_size = 0;
+    if (!resolve_module_image(h, &base, &img_size)) return ST_RESOURCE_DATA_NOT_FOUND;
+    ResView rv;
+    if (!res_view_from_base(base, img_size, &rv)) return ST_RESOURCE_DATA_NOT_FOUND;
+    void *found = nullptr;
+    NTSTATUS st = res_find_ex(rv, local_path, level, want_dir, exact_lang, &found);
+    if (!st) *entry = found;
+    return st;
+}
+
+static WINAPI NTSTATUS tt_LdrEnumResources(HMODULE h, const ULONG_PTR *path, ULONG level, ULONG *count, LDR_ENUM_RESOURCE_ENTRY_ *entries)
+{
+    NTSTATUS pst = 0;
+    if (!count) return ST_ACCESS_VIOLATION;
+    ULONG in_cap = 0;
+    if (!tt_probe_read_val(count, &in_cap, &pst) || !tt_probe_write_range(count, sizeof(ULONG), &pst)) return pst;
+    if (level > 3) return ST_INVALID_PARAMETER;
+    ULONG_PTR local_path[3] = {};
+    if (level > 0) {
+        if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
+            return path ? pst : ST_ACCESS_VIOLATION;
+        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+    }
+    if (!h) return ST_RESOURCE_DATA_NOT_FOUND;
+    const uint8_t *base = nullptr;
+    size_t img_size = 0;
+    if (!resolve_module_image(h, &base, &img_size)) return ST_RESOURCE_DATA_NOT_FOUND;
+    ResView rv;
+    if (!res_view_from_base(base, img_size, &rv)) return ST_RESOURCE_DATA_NOT_FOUND;
+
+    std::vector<LDR_ENUM_RESOURCE_ENTRY_> collected;
+    ULONG_PTR cur_path[3] = {};
+    bool faulted = false;
+    res_enum_walk(rv, 0, 0, local_path, level, cur_path, collected, &faulted);
+    if (faulted) return ST_ACCESS_VIOLATION;
+
+    ULONG total = (ULONG)collected.size();
+    *count = total;
+    if (!entries) {
+        if (in_cap > 0) return ST_ACCESS_VIOLATION;
+        return total ? ST_INFO_LENGTH_MISMATCH : ST_SUCCESS;
+    }
+    ULONG to_copy = in_cap < total ? in_cap : total;
+    if (to_copy) {
+        size_t bytes = 0;
+        if (__builtin_mul_overflow((size_t)to_copy, sizeof(LDR_ENUM_RESOURCE_ENTRY_), &bytes))
+            return ST_INVALID_PARAMETER;
+        if (!tt_probe_write_range(entries, bytes, &pst)) return pst;
+        memcpy(entries, collected.data(), bytes);
+    }
+    return in_cap < total ? ST_INFO_LENGTH_MISMATCH : ST_SUCCESS;
+}
+
+static bool is_self_process_handle(HANDLE h, NTSTATUS *err_out)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return true;
+    LONG_PTR v = (LONG_PTR)h;
+    if (v == -2 || v == -4 || v == -5 || v == -6) { *err_out = ST_OBJECT_TYPE_MISMATCH; return false; }
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) { *err_out = ST_INVALID_HANDLE; return false; }
+    if (r->type != TT_OBJ_PROCESS) { *err_out = ST_OBJECT_TYPE_MISMATCH; return false; }
+    if (r->u.process.pid != getpid()) { *err_out = ST_ACCESS_DENIED; return false; }
+    return true;
+}
+
+static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process, uint64_t dll_handle, LDR_OUT_OF_PROCESS_IMAGE_ *image)
+{
+    NTSTATUS pst = 0;
+    if (!image) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(image, sizeof(LDR_OUT_OF_PROCESS_IMAGE_), &pst)) return pst;
+    if (flags & ~0x3u) return ST_INVALID_PARAMETER;
+    if (!dll_handle) return ST_INVALID_PARAMETER;
+    NTSTATUS proc_err = ST_SUCCESS;
+    if (!is_self_process_handle(process, &proc_err)) return proc_err;
+
+    HMODULE hmod = (HMODULE)(uintptr_t)dll_handle;
+    const uint8_t *base = nullptr;
+    size_t img_size = 0;
+    if (!resolve_module_image(hmod, &base, &img_size)) return ST_INVALID_IMAGE_FORMAT;
+    ParsedPeFile pe = {};
+    if (!parse_pe_buffer(base, img_size, &pe)) return ST_INVALID_IMAGE_FORMAT;
+    size_t hdr_sz = pe.size_of_headers ? (size_t)pe.size_of_headers : (pe.sections_off + (size_t)pe.num_sections * 40);
+    if (hdr_sz > img_size) hdr_sz = img_size;
+    if (hdr_sz > 1024u * 1024u) hdr_sz = 1024u * 1024u;
+    uint8_t *copy = (uint8_t *)malloc(hdr_sz);
+    if (!copy) return ST_NO_MEMORY;
+    memcpy(copy, base, hdr_sz);
+
+    memset(image, 0, sizeof(*image));
+    image->HeadersBuffer.Buffer = copy;
+    image->HeadersBuffer.Size = hdr_sz;
+    image->HeadersBuffer.ReservedForAllocatedSize = hdr_sz;
+    image->ProcessHandle = process;
+    image->DllHandle = dll_handle;
+    image->Flags = flags;
+    return ST_SUCCESS;
+}
+
+static WINAPI void tt_LdrDestroyOutOfProcessImage(LDR_OUT_OF_PROCESS_IMAGE_ *image)
+{
+    NTSTATUS pst = 0;
+    if (!image || !tt_probe_write_range(image, sizeof(LDR_OUT_OF_PROCESS_IMAGE_), &pst)) return;
+    if (image->HeadersBuffer.Buffer && image->HeadersBuffer.Buffer != image->HeadersBuffer.StaticBuffer) {
+        free(image->HeadersBuffer.Buffer);
+    }
+    memset(image, 0, sizeof(*image));
+}
+
+static WINAPI NTSTATUS tt_LdrFindCreateProcessManifest(ULONG flags, LDR_OUT_OF_PROCESS_IMAGE_ *image,
+                                                       const ULONG_PTR *path, ULONG level, RES_DATA_ *out_entry)
+{
+    NTSTATUS pst = 0;
+    if (flags & ~0x3u) return ST_INVALID_PARAMETER;
+    if (!image || !out_entry) return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_range(image, sizeof(*image), &pst)) return pst;
+    if (!tt_probe_write_range(out_entry, sizeof(*out_entry), &pst)) return pst;
+    if (!image->DllHandle) return ST_INVALID_PARAMETER;
+
+    ULONG_PTR local_path[3] = { 24 /* RT_MANIFEST */, 1 /* CREATEPROCESS_MANIFEST_RESOURCE_ID */, 0 };
+    ULONG eff_level = level;
+    if (level > 3) return ST_INVALID_PARAMETER;
+    if (level > 0) {
+        if (!path || !tt_probe_read_range(path, (size_t)level * sizeof(ULONG_PTR), &pst))
+            return path ? pst : ST_INVALID_PARAMETER;
+        memcpy(local_path, path, (size_t)level * sizeof(ULONG_PTR));
+    }
+    if (eff_level < 3) eff_level = 3;
+
+    const uint8_t *base = nullptr;
+    size_t img_size = 0;
+    if (!resolve_module_image((HMODULE)(uintptr_t)image->DllHandle, &base, &img_size))
+        return ST_RESOURCE_DATA_NOT_FOUND;
+    ResView rv;
+    if (!res_view_from_base(base, img_size, &rv)) return ST_RESOURCE_DATA_NOT_FOUND;
+    void *found = nullptr;
+    NTSTATUS st = res_find_ex(rv, local_path, eff_level, false, false, &found);
+    if (st) return st;
+    memcpy(out_entry, found, sizeof(*out_entry));
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrAccessOutOfProcessResource(ULONG flags, LDR_OUT_OF_PROCESS_IMAGE_ *image,
+                                                        const RES_DATA_ *entry, uint64_t *out_addr, ULONG *out_size)
+{
+    NTSTATUS pst = 0;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if (!image || !entry) return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_range(image, sizeof(*image), &pst)) return pst;
+    if (!tt_probe_read_range(entry, sizeof(*entry), &pst)) return pst;
+    if (out_addr && !tt_probe_write_range(out_addr, sizeof(uint64_t), &pst)) return pst;
+    if (out_size && !tt_probe_write_range(out_size, sizeof(ULONG), &pst)) return pst;
+    if (!image->DllHandle) return ST_INVALID_PARAMETER;
+
+    const uint8_t *base = nullptr;
+    size_t img_size = 0;
+    if (!resolve_module_image((HMODULE)(uintptr_t)image->DllHandle, &base, &img_size))
+        return ST_RESOURCE_DATA_NOT_FOUND;
+    if (entry->OffsetToData > img_size || entry->Size > img_size - entry->OffsetToData)
+        return ST_RESOURCE_DATA_NOT_FOUND;
+    if (out_addr) *out_addr = (uint64_t)(uintptr_t)(base + entry->OffsetToData);
+    if (out_size) *out_size = entry->Size;
+    return ST_SUCCESS;
+}
+
+/* ================================================================== alternate resource modules (MUI) */
+
+namespace {
+
+struct AltResEntry {
+    HMODULE alt_mod;
+    SIZE_T size;
+    USHORT lang_id;
+    ULONG flags;
+};
+
+pthread_mutex_t g_alt_res_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<HMODULE, AltResEntry> g_alt_res_map;
+
+void free_alt_mod(HMODULE alt)
+{
+    if (!alt) return;
+    KeepLastError keep;
+    API(fl, "kernel32", FreeLibrary, BOOL (WINAPI *FreeLibrary_t)(HMODULE));
+    if (fl) fl(alt);
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModuleEx(HMODULE h, USHORT lang_id, void **out_base, SIZE_T *out_size, ULONG flags)
+{
+    NTSTATUS pst = 0;
+    if (!h) return ST_INVALID_PARAMETER;
+    if (!out_base) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out_base, sizeof(void *), &pst)) return pst;
+    if (out_size && !tt_probe_write_range(out_size, sizeof(SIZE_T), &pst)) return pst;
+    *out_base = nullptr;
+    if (out_size) *out_size = 0;
+
+    /* Check cache first */
+    {
+        tt::ScopedLock l(g_alt_res_lock);
+        auto it = g_alt_res_map.find(h);
+        if (it != g_alt_res_map.end() && (lang_id == 0 || it->second.lang_id == lang_id)) {
+            *out_base = (void *)it->second.alt_mod;
+            if (out_size) *out_size = it->second.size;
+            return ST_SUCCESS;
+        }
+    }
+
+    /* Locate module's on-disk path and probe companion .mui/.mun file */
+    std::u16string mod_path;
+    tt::with_module_by_addr(h, [&mod_path](tt_module *m) {
+        if (m && m->win_path) mod_path.assign((const char16_t *)m->win_path);
+    });
+    if (mod_path.empty()) return ST_MUI_FILE_NOT_FOUND;
+
+    size_t slash = mod_path.find_last_of(u"\\/");
+    std::u16string dir = (slash == std::u16string::npos) ? std::u16string() : mod_path.substr(0, slash + 1);
+    std::u16string fname = (slash == std::u16string::npos) ? mod_path : mod_path.substr(slash + 1);
+    bool mun_mode = (flags & 0x01000000u) != 0; /* LDR_LOAD_ALT_RESOURCE_MUN_MODE */
+    std::vector<std::u16string> candidates;
+    if (mun_mode) {
+        candidates.push_back(dir + fname + u".mun");
+    } else {
+        candidates.push_back(dir + u"en-US\\" + fname + u".mui");
+        candidates.push_back(dir + fname + u".mui");
+    }
+
+    KeepLastError keep;
+    API(lle, "kernel32", LoadLibraryExW, HMODULE (WINAPI *LoadLibraryExW_t)(const WCHAR *, HANDLE, DWORD));
+    if (!lle) return ST_MUI_FILE_NOT_FOUND;
+
+    for (const auto &cand : candidates) {
+        HMODULE alt = lle((const WCHAR *)cand.c_str(), nullptr, 0x00000022u /* LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE */);
+        if (alt) {
+            const uint8_t *b = nullptr;
+            size_t sz = 0;
+            resolve_module_image(alt, &b, &sz);
+            {
+                tt::ScopedLock l(g_alt_res_lock);
+                auto it = g_alt_res_map.find(h);
+                if (it != g_alt_res_map.end()) {
+                    HMODULE existing = it->second.alt_mod;
+                    SIZE_T esz = it->second.size;
+                    free_alt_mod(alt);
+                    *out_base = (void *)existing;
+                    if (out_size) *out_size = esz;
+                    return ST_SUCCESS;
+                }
+                g_alt_res_map[h] = { alt, sz, lang_id, flags };
+            }
+            *out_base = (void *)alt;
+            if (out_size) *out_size = sz;
+            return ST_SUCCESS;
+        }
+    }
+    return ST_MUI_FILE_NOT_FOUND;
+}
+
+static WINAPI NTSTATUS tt_LdrLoadAlternateResourceModule(HMODULE h, void **out_base, SIZE_T *out_size, ULONG flags)
+{
+    return tt_LdrLoadAlternateResourceModuleEx(h, 0, out_base, out_size, flags);
+}
+
+static WINAPI BOOLEAN tt_LdrUnloadAlternateResourceModuleEx(HMODULE h, ULONG flags)
+{
+    (void)flags;
+    if (!h) return FALSE;
+    HMODULE to_free = nullptr;
+    {
+        tt::ScopedLock l(g_alt_res_lock);
+        auto it = g_alt_res_map.find(h);
+        if (it == g_alt_res_map.end()) return FALSE;
+        to_free = it->second.alt_mod;
+        g_alt_res_map.erase(it);
+    }
+    free_alt_mod(to_free);
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_LdrUnloadAlternateResourceModule(HMODULE h)
+{
+    return tt_LdrUnloadAlternateResourceModuleEx(h, 0);
+}
+
+static WINAPI BOOLEAN tt_LdrFlushAlternateResourceModules(void)
+{
+    std::vector<HMODULE> mods;
+    {
+        tt::ScopedLock l(g_alt_res_lock);
+        mods.reserve(g_alt_res_map.size());
+        for (const auto &kv : g_alt_res_map) mods.push_back(kv.second.alt_mod);
+        g_alt_res_map.clear();
+    }
+    for (HMODULE m : mods) free_alt_mod(m);
+    return TRUE;
+}
+
+/* ================================================================== shim, hotpatch, callbacks & SxS redirection */
+
+namespace {
+
+pthread_mutex_t g_ldr_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+void *g_shim_engine_base = nullptr;
+void *g_appcompat_redir_cb = nullptr;
+void *g_appcompat_redir_ctx = nullptr;
+void *g_manifest_prober = nullptr;
+void *g_manifest_create_lang = nullptr;
+void *g_manifest_release_actctx = nullptr;
+
+NTSTATUS write_or_alloc_ustr(const std::u16string &src, UNICODE_STRING *dst)
+{
+    if (src.size() > 0x7FFEu) return ST_BUFFER_OVERFLOW;
+    USHORT need_bytes = (USHORT)(src.size() * 2);
+    USHORT need_total = (USHORT)((src.size() + 1) * 2);
+    if (dst->Buffer) {
+        NTSTATUS pst = 0;
+        if (dst->MaximumLength < need_total) {
+            dst->Length = need_bytes;
+            return ST_BUFFER_TOO_SMALL;
+        }
+        if (!tt_probe_write_range(dst->Buffer, need_total, &pst)) return pst;
+        if (need_bytes) memcpy(dst->Buffer, src.data(), need_bytes);
+        dst->Buffer[src.size()] = 0;
+        dst->Length = need_bytes;
+        return ST_SUCCESS;
+    }
+    KeepLastError keep;
+    API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
+    API(halloc, "ntdll", RtlAllocateHeap, void *(WINAPI *RtlAllocateHeap_t)(HANDLE, ULONG, SIZE_T));
+    if (!gph || !halloc) return ST_NO_MEMORY;
+    WCHAR *buf = (WCHAR *)halloc(gph(), 0, need_total);
+    if (!buf) return ST_NO_MEMORY;
+    if (need_bytes) memcpy(buf, src.data(), need_bytes);
+    buf[src.size()] = 0;
+    dst->Buffer = buf;
+    dst->Length = need_bytes;
+    dst->MaximumLength = need_total;
+    return ST_SUCCESS;
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_LdrHotPatchRoutine(void *hotpatch_info)
+{
+    NTSTATUS pst = 0;
+    if (!hotpatch_info) return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_range(hotpatch_info, sizeof(ULONG), &pst)) return pst;
+    TT_TRACE("LdrHotPatchRoutine(%p) -> STATUS_NOT_SUPPORTED\n", hotpatch_info);
+    return ST_NOT_SUPPORTED;
+}
+
+static WINAPI BOOLEAN tt_LdrInitShimEngineDynamic(void *base_address)
+{
+    if (!base_address) return FALSE;
+    bool valid = tt::with_module_by_addr(base_address, [base_address](tt_module *m) {
+        return m && m->base == (uint8_t *)base_address;
+    });
+    if (!valid) return FALSE;
+    __atomic_store_n(&g_shim_engine_base, base_address, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI NTSTATUS tt_LdrSetAppCompatDllRedirectionCallback(ULONG flags, void *callback, void *callback_data)
+{
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    tt::ScopedLock l(g_ldr_cb_lock);
+    g_appcompat_redir_cb = callback;
+    g_appcompat_redir_ctx = callback_data;
+    return ST_SUCCESS;
+}
+
+static WINAPI void tt_LdrSetDllManifestProber(void *prober, void *create_actctx_lang, void *release_actctx)
+{
+    tt::ScopedLock l(g_ldr_cb_lock);
+    g_manifest_prober = prober;
+    g_manifest_create_lang = create_actctx_lang;
+    g_manifest_release_actctx = release_actctx;
+}
+
+static WINAPI BOOLEAN tt_RtlIsThreadWithinLoaderCallout(void)
+{
+    return tt_loader_lock_held() ? TRUE : FALSE;
+}
+
+static WINAPI NTSTATUS tt_RtlComputePrivatizedDllName_U(const UNICODE_STRING *dll_name, UNICODE_STRING *real_name, UNICODE_STRING *local_name)
+{
+    NTSTATUS pst = 0;
+    if (!dll_name || !real_name || !local_name) return ST_INVALID_PARAMETER;
+    std::u16string in_name;
+    if (!tt_probe_unicode_string(dll_name, in_name, &pst)) return pst;
+    if (!tt_probe_write_range(real_name, sizeof(*real_name), &pst)) return pst;
+    if (!tt_probe_write_range(local_name, sizeof(*local_name), &pst)) return pst;
+
+    /* Extract base DLL name */
+    size_t slash = in_name.find_last_of(u"\\/");
+    std::u16string base_dll = (slash == std::u16string::npos) ? in_name : in_name.substr(slash + 1);
+    if (base_dll.empty()) return ST_INVALID_PARAMETER;
+
+    std::u16string exe_path, exe_dir;
+    {
+        tt::ScopedLock l(tt_loader_lock);
+        if (tt_main_module && tt_main_module->win_path) {
+            exe_path.assign((const char16_t *)tt_main_module->win_path);
+            exe_dir = dir_of_wpath(tt_main_module->win_path);
+        }
+    }
+    std::u16string real_str = exe_dir.empty() ? base_dll : (exe_dir.back() == u'\\' ? exe_dir + base_dll : exe_dir + u"\\" + base_dll);
+    std::u16string local_str = exe_path.empty() ? (u".Local\\" + base_dll) : (exe_path + u".Local\\" + base_dll);
+
+    bool allocated_real = (real_name->Buffer == nullptr);
+    NTSTATUS st = write_or_alloc_ustr(real_str, real_name);
+    if (st) return st;
+    st = write_or_alloc_ustr(local_str, local_name);
+    if (st) {
+        if (allocated_real && real_name->Buffer) {
+            KeepLastError keep;
+            API(gph, "kernel32", GetProcessHeap, HANDLE (WINAPI *GetProcessHeap_t)(void));
+            API(hfree, "ntdll", RtlFreeHeap, BOOLEAN (WINAPI *RtlFreeHeap_t)(HANDLE, ULONG, void *));
+            if (gph && hfree) hfree(gph(), 0, real_name->Buffer);
+            real_name->Buffer = nullptr;
+            real_name->Length = 0;
+            real_name->MaximumLength = 0;
+        }
+        return st;
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
+    ULONG flags, const UNICODE_STRING *original_name, const UNICODE_STRING *extension,
+    UNICODE_STRING *static_str, UNICODE_STRING *dynamic_str, UNICODE_STRING **new_name,
+    ULONG *new_flags, SIZE_T *file_name_size, SIZE_T *required_length)
+{
+    NTSTATUS pst = 0;
+    if (flags & ~0x7u) return ST_INVALID_PARAMETER;
+    if (!original_name) return ST_INVALID_PARAMETER;
+    std::u16string orig;
+    if (!tt_probe_unicode_string(original_name, orig, &pst)) return pst;
+    std::u16string ext;
+    if (extension) {
+        if (!tt_probe_unicode_string(extension, ext, &pst)) return pst;
+    }
+    if (static_str && !tt_probe_write_range(static_str, sizeof(*static_str), &pst)) return pst;
+    if (dynamic_str && !tt_probe_write_range(dynamic_str, sizeof(*dynamic_str), &pst)) return pst;
+    if (new_name && !tt_probe_write_range(new_name, sizeof(*new_name), &pst)) return pst;
+    if (new_flags && !tt_probe_write_range(new_flags, sizeof(ULONG), &pst)) return pst;
+    if (file_name_size && !tt_probe_write_range(file_name_size, sizeof(SIZE_T), &pst)) return pst;
+    if (required_length && !tt_probe_write_range(required_length, sizeof(SIZE_T), &pst)) return pst;
+    if (orig.empty()) return ST_INVALID_PARAMETER;
+
+    /* Append extension if original_name has no dot after the last path separator */
+    std::u16string query = orig;
+    if (!ext.empty()) {
+        size_t slash = query.find_last_of(u"\\/");
+        size_t dot = query.find_last_of(u'.');
+        if (dot == std::u16string::npos || (slash != std::u16string::npos && dot < slash))
+            query += ext;
+    }
+
+    /* Check .Local directory redirection first (if <exe>.Local\<basename> exists on disk) */
+    std::u16string redirected;
+    {
+        size_t slash = query.find_last_of(u"\\/");
+        std::u16string base_dll = (slash == std::u16string::npos) ? query : query.substr(slash + 1);
+        std::u16string exe_path;
+        {
+            tt::ScopedLock l(tt_loader_lock);
+            if (tt_main_module && tt_main_module->win_path) exe_path.assign((const char16_t *)tt_main_module->win_path);
+        }
+        if (!exe_path.empty() && !base_dll.empty()) {
+            std::u16string cand = exe_path + u".Local\\" + base_dll;
+            char *u = tt_w2u((const WCHAR *)cand.c_str(), -1);
+            if (u) {
+                char *unix_p = tt_win_to_unix(u);
+                if (unix_p) {
+                    struct stat st = {};
+                    if (stat(unix_p, &st) == 0 && S_ISREG(st.st_mode)) redirected = cand;
+                    free(unix_p);
+                }
+                free(u);
+            }
+        }
+    }
+
+    if (redirected.empty()) {
+        /* Probe active SxS activation context DLL redirection section */
+        struct ACTCTX_SECTION_KEYED_DATA_ {
+            ULONG cbSize, ulDataFormatVersion;
+            void *lpData; ULONG ulLength;
+            void *lpSectionGlobalData; ULONG ulSectionGlobalDataLength;
+            void *lpSectionBase; ULONG ulSectionTotalLength;
+            HANDLE hActCtx; ULONG ulAssemblyRosterIndex;
+            ULONG ulFlags;
+            struct { HANDLE hActCtx; ULONG ulAssemblyRosterIndex; } AssemblyMetadataInformation;
+        };
+        API(find_sxs, "ntdll", RtlFindActivationContextSectionString,
+            NTSTATUS (WINAPI *RtlFindActivationContextSectionString_t)(ULONG, const void *, ULONG, const UNICODE_STRING *, void *));
+        if (find_sxs) {
+            UNICODE_STRING qs = {};
+            qs.Length = qs.MaximumLength = (USHORT)(query.size() * 2);
+            qs.Buffer = (WCHAR *)query.c_str();
+            ACTCTX_SECTION_KEYED_DATA_ kd = {};
+            kd.cbSize = sizeof(kd);
+            if (find_sxs(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, &qs, &kd) == ST_SUCCESS) {
+                /* Active ActCtx matched the DLL name */
+                redirected = query;
+            }
+        }
+    }
+
+    if (redirected.empty()) return ST_SXS_KEY_NOT_FOUND;
+
+    SIZE_T need_bytes = (redirected.size() + 1) * sizeof(WCHAR);
+    if (required_length) *required_length = need_bytes;
+    if (file_name_size) *file_name_size = redirected.size() * sizeof(WCHAR);
+
+    UNICODE_STRING *chosen = nullptr;
+    if (static_str && static_str->Buffer && static_str->MaximumLength >= need_bytes) {
+        if (!tt_probe_write_range(static_str->Buffer, need_bytes, &pst)) return pst;
+        memcpy(static_str->Buffer, redirected.data(), redirected.size() * 2);
+        static_str->Buffer[redirected.size()] = 0;
+        static_str->Length = (USHORT)(redirected.size() * 2);
+        chosen = static_str;
+    } else if (dynamic_str) {
+        dynamic_str->Buffer = nullptr;
+        dynamic_str->Length = 0;
+        dynamic_str->MaximumLength = 0;
+        NTSTATUS st = write_or_alloc_ustr(redirected, dynamic_str);
+        if (st) return st;
+        chosen = dynamic_str;
+    } else {
+        return ST_BUFFER_TOO_SMALL;
+    }
+
+    if (new_name) *new_name = chosen;
+    if (new_flags) *new_flags = (chosen == dynamic_str) ? 1u /* RTL_DOS_APPLY_FILE_REDIRECTION_USTR_OUTFLAG_DYNAMIC_STRING_USED */ : 0u;
+    return ST_SUCCESS;
+}
+
 TT_EXPORTS("ntdll", ntdll_ldr,
     TT_X(LdrAddRefDll), TT_X(LdrFindEntryForAddress), TT_X(LdrEnumerateLoadedModules), TT_X(LdrQueryProcessModuleInformation),
     TT_X(LdrAddDllDirectory), TT_X(LdrRemoveDllDirectory), TT_X(LdrSetDefaultDllDirectories), TT_X(LdrSetDllDirectory), TT_X(LdrGetDllDirectory),
     TT_X(LdrGetDllPath), TT_X(RtlReleasePath), TT_X(RtlSetSearchPathMode), TT_X(RtlGetExePath), TT_X(RtlGetSearchPath),
-    TT_X(LdrProcessRelocationBlock), TT_X(LdrQueryImageFileExecutionOptions))
+    TT_X(LdrProcessRelocationBlock), TT_X(LdrQueryImageFileExecutionOptions),
+    TT_X(LdrVerifyImageMatchesChecksum), TT_X(LdrVerifyImageMatchesChecksumEx),
+    TT_X(LdrFindResourceEx_U), TT_X(LdrEnumResources),
+    TT_X(LdrAccessOutOfProcessResource), TT_X(LdrCreateOutOfProcessImage), TT_X(LdrDestroyOutOfProcessImage), TT_X(LdrFindCreateProcessManifest),
+    TT_X(LdrFlushAlternateResourceModules), TT_X(LdrLoadAlternateResourceModule), TT_X(LdrLoadAlternateResourceModuleEx),
+    TT_X(LdrUnloadAlternateResourceModule), TT_X(LdrUnloadAlternateResourceModuleEx),
+    TT_X(LdrHotPatchRoutine), TT_X(LdrInitShimEngineDynamic), TT_X(LdrSetAppCompatDllRedirectionCallback), TT_X(LdrSetDllManifestProber),
+    TT_X(RtlIsThreadWithinLoaderCallout), TT_X(RtlComputeImportTableHash),
+    TT_X(RtlComputePrivatizedDllName_U), TT_X(RtlDosApplyFileIsolationRedirection_Ustr))

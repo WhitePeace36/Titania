@@ -1852,6 +1852,7 @@ run "ac_probes_527 (zero-syscall tt_probe_*, PAGE_GUARD, pseudo-token parity in 
 run "ac_nt_parity_526 (NtClose protected-handle status, NtRead/WriteVirtualMemory probing, FileRename overflow, file/dir access rights, NtSetInformationThread unknown classes, non-waitable wait parity)" "AC_NT_PARITY_526 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ac_nt_parity_526.exe
 run "manual_map_builtin_525 (signal-safe manual-mapped x64 builtins: gdi32/kernel32/ntdll/gdiplus, RWX & RO .data, XMM0-15, concurrency, pre-hooked thunk, forged sentinel SEH)" "MANUAL_MAP_BUILTIN_525 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania manual_map_builtin_525.exe
 run "ac_syscalls_528 (anti-cheat syscalls: access/guard-page hardening, signing levels, WNF names, private namespaces, IRTimer/TimerEx, syscall arities)" "AC_SYSCALLS_528 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ac_syscalls_528.exe
+run "ntdll_wave2_529 (65 non-syscall ntdll Wave 2 exports: Ldr checksum/res/OOP/MUI/SxS, Dbg/EH/Verifier/TraceDB, Rtl proc/heap/lock/timer/secMem)" "NTDLL_WAVE2_529 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave2_529.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
