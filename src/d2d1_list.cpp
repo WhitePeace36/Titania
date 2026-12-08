@@ -59,6 +59,7 @@ HRESULT CommandList::brush(ID2D1Brush *b, void **out)
     if (c->bmp && c->bmp->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (c->img) TRY(check_image(c->img));
     ID2D1Brush *n = brush_clone(*c);
+    brush_core(n)->frozen = true;
     refs.push_back(n);
     *out = n;
     return S_OK;
@@ -83,7 +84,7 @@ HRESULT CommandList::check_image(ID2D1Image *img)
     if (!l) return E_INVALIDARG;
     if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (!l->closed) return D2DERR_WRONG_STATE;
-    if (l->depth >= 64) return D2DERR_CYCLIC_GRAPH;
+    if (l->depth >= MAX_LIST_DEPTH) return D2DERR_CYCLIC_GRAPH;
     if (depth <= l->depth) depth = l->depth + 1;
     return S_OK;
 }

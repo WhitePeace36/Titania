@@ -1636,7 +1636,8 @@ static HRESULT WINAPI k_meta(struct sink *s, void *m, const D2D1_POINT_2F *o) { 
 static HRESULT WINAPI k_mesh(struct sink *s, void *m, ID2D1Brush *b) { return note(s, '?'); }
 static HRESULT WINAPI k_mask(struct sink *s, ID2D1Bitmap *m, ID2D1Brush *b, const D2D1_RECT_F *d, const D2D1_RECT_F *src) { return note(s, 'M'); }
 static HRESULT WINAPI k_fgeom(struct sink *s, ID2D1Geometry *g, ID2D1Brush *b, ID2D1Brush *o) { return note(s, o ? 'O' : 'F'); }
-static HRESULT WINAPI k_frect(struct sink *s, const D2D1_RECT_F *r, ID2D1Brush *b) { ((color_fn)((ID2D1SolidColorBrush *)b)->lpVtbl->GetColor)(b, &s->color); return note(s, 'R'); }
+static void (*on_fill)(ID2D1Brush *b);   /* does something to the brushes a sink gets */
+static HRESULT WINAPI k_frect(struct sink *s, const D2D1_RECT_F *r, ID2D1Brush *b) { if (on_fill) { on_fill(b); return note(s, 'R'); } ((color_fn)((ID2D1SolidColorBrush *)b)->lpVtbl->GetColor)(b, &s->color); return note(s, 'R'); }
 static HRESULT WINAPI k_pclip(struct sink *s, const D2D1_RECT_F *r, UINT32 a) { return note(s, '['); }
 static HRESULT WINAPI k_player(struct sink *s, const D2D1_LAYER_PARAMETERS1 *p, ID2D1Layer *l) { s->layer = p->contentBounds; s->layer_op = p->opacity; s->layer_brush = p->opacityBrush != NULL; return note(s, '{'); }
 static HRESULT WINAPI k_oclip(struct sink *s) { return note(s, ']'); }
@@ -2409,6 +2410,92 @@ static void test_image_brush(void)
     ID3D11Texture2D_Release(tex);
 }
 
+/* a sink that changes the brushes it gets: the list stays as it was recorded */
+static ID2D1Image *evil_list;
+static int evil_fills;
+static void evil(ID2D1Brush *b)
+{
+    ID2D1SolidColorBrush *sb = NULL;
+    IUnknown *ib = NULL;
+    D2D1_COLOR_F blue = { 0, 0, 1, 1 }, c = { 0 };
+    D2D1_MATRIX_3X2_F away = { 1, 0, 0, 1, 1000, 1000 }, m;
+    evil_fills++;
+    ID2D1Brush_SetOpacity(b, 0.25f);
+    ID2D1Brush_SetTransform(b, &away);
+    ID2D1Brush_GetTransform(b, &m);
+    ok(ID2D1Brush_GetOpacity(b) == 1 && !memcmp(&m, &identity, sizeof m), "opacity and transform of a list's brush do not change");
+    if (ID2D1Brush_QueryInterface(b, &IID_ID2D1SolidColorBrush, (void **)&sb) == S_OK) {
+        ID2D1SolidColorBrush_SetColor(sb, &blue);
+        ((color_fn)sb->lpVtbl->GetColor)((ID2D1Brush *)sb, &c);
+        ok(c.g == 1 && c.b == 0, "nor does its colour: %f %f", c.g, c.b);
+        REL(sb);
+    }
+    if (ID2D1Brush_QueryInterface(b, &IID_ImageBrush, (void **)&ib) == S_OK) {
+        ID2D1Image *img = NULL;
+        IB_IMAGE(ib, evil_list);   /* the list would contain itself */
+        IB_EXX(ib, D2D1_EXTEND_MODE_MIRROR);
+        IB_GET_IMAGE(ib, &img);
+        ok(img && img != evil_list && IB_GET(ib, 14) == D2D1_EXTEND_MODE_WRAP, "nor its image");
+        if (img) ID2D1Image_Release(img);
+        IUnknown_Release(ib);
+    }
+}
+static void test_frozen_brushes(void)
+{
+    ID3D11Texture2D *tex;
+    ID2D1Bitmap1 *target = NULL;
+    ID2D1DeviceContext *dc = make_dc(&tex, &target);
+    ID2D1RenderTarget *rt = AS_RT(dc);
+    ID2D1SolidColorBrush *green = solid(rt, 0, 1, 0, 1);
+    D2D1_RECT_F left = { 0, 0, 32, 64 }, right = { 32, 0, 64, 64 }, all = { 0, 0, 64, 64 };
+    D2D1_IMAGE_BRUSH_PROPERTIES ip = { { 0, 0, 8, 8 }, D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_INTERPOLATION_MODE_LINEAR };
+    struct sink sk;
+    HRESULT hr;
+    ID2D1Image *inner = list_begin(dc);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)green);
+    list_end(dc, inner, target);
+    ID2D1Brush *b = NULL;
+    ID2D1DeviceContext_CreateImageBrush(dc, inner, &ip, NULL, (ID2D1ImageBrush **)&b);
+    evil_list = list_begin(dc);
+    ID2D1RenderTarget_FillRectangle(rt, &left, (ID2D1Brush *)green);
+    ID2D1RenderTarget_FillRectangle(rt, &right, b);
+    list_end(dc, evil_list, target);
+    REL(b);
+    ID2D1Image_Release(inner);
+    on_fill = evil;
+    hr = stream(evil_list, &sk, 4, 0);
+    on_fill = NULL;
+    ok(hr == S_OK && evil_fills == 2, "Stream into such a sink: %#lx, %d fills", hr, evil_fills);
+    hr = draw_image(dc, evil_list, NULL, NULL, 0, NULL, 1, 1);
+    ok(hr == S_OK, "the list afterwards: %#lx", hr);
+    readback(tex);
+    ok_px(10, 10, 0xff00ff00, 2); ok_px(50, 50, 0xff00ff00, 2);
+    ok(ID2D1Image_Release(evil_list) == 0, "no reference cycle");
+    /* lists inside each other through image brushes, as deep as it goes */
+    ID2D1Image *l = list_begin(dc);
+    ID2D1RenderTarget_FillRectangle(rt, &all, (ID2D1Brush *)green);
+    list_end(dc, l, target);
+    int levels = 0;
+    for (hr = S_OK; hr == S_OK && levels < 1000; levels++) {
+        ID2D1DeviceContext_CreateImageBrush(dc, l, &ip, NULL, (ID2D1ImageBrush **)&b);
+        ID2D1Image *next = list_begin(dc);
+        ID2D1RenderTarget_FillRectangle(rt, &all, b);
+        hr = end(rt);
+        ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+        LIST_CLOSE(next);
+        REL(b);
+        if (hr == S_OK) { ID2D1Image_Release(l); l = next; }
+        else ID2D1Image_Release(next);
+    }
+    ok(levels > 32 && hr == D2DERR_CYCLIC_GRAPH, "nesting through brushes: %#lx after %d levels", hr, levels);
+    hr = draw_image(dc, l, NULL, NULL, 0, NULL, 1, 1);
+    ok(hr == S_OK, "the deepest list: %#lx", hr);
+    readback(tex);
+    ok_px(10, 10, 0xff00ff00, 2);
+    ID2D1Image_Release(l);
+    REL(green); REL(target); REL(dc);
+    ID3D11Texture2D_Release(tex);
+}
 /* every live texture and view holds a reference to the device */
 static ULONG device_refs(void) { ID3D11Device_AddRef(dev); return ID3D11Device_Release(dev); }
 static void test_layer_textures(void)
@@ -2896,6 +2983,7 @@ int main(int argc, char **argv)
             test_list_scene();
             test_image_brush();
             test_layer_textures();
+            test_frozen_brushes();
             test_color_context();
             test_versions();
             test_linear_targets();

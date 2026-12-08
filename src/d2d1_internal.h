@@ -629,6 +629,7 @@ struct Device final : tt::Com<Device, ID2D1Device1> {
     void setup_pipeline();
     bool opacity_pipeline();
     UINT composite_blend(UINT32 mode);   /* the index in blend[] */
+    int replay_depth = 0;                /* command lists being drawn from inside each other */
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
     /* glyph atlas (shelf packed; emptied when full) and the instance buffer of glyph quads */
@@ -714,6 +715,7 @@ struct Device final : tt::Com<Device, ID2D1Device1> {
     UINT32 WINAPI GetRenderingPriority() override { return priority; }
     void WINAPI SetRenderingPriority(UINT32 p) override { if (p <= 1) priority = p; }
 };
+const int MAX_LIST_DEPTH = 64;           /* of command lists in each other: drawing and freeing recurse */
 enum : UINT32 { FMT_RGBA16F = 10, FMT_RGBA8_SRGB = 29, FMT_BGRA8_SRGB = 91 };
 /* the format stores linear light: D2D's sRGB colours are converted when drawn */
 static inline bool fmt_linear(UINT32 f) { return f == FMT_RGBA16F || f == FMT_RGBA8_SRGB || f == FMT_BGRA8_SRGB; }
@@ -872,6 +874,7 @@ struct BrushCore {
     UINT32 exx = 0, exy = 0, interp = 1;   /* D2D1_INTERPOLATION_MODE */
     ID2D1Image *img = nullptr;
     D2D1_RECT_F src = {};                  /* of the image */
+    bool frozen = false;                   /* a command list's copy: sinks get it, but may not change the list */
 };
 template <class D, class I> struct BrushT : tt::Com<D, I> {
     BrushCore core;
@@ -890,23 +893,23 @@ template <class D, class I> struct BrushT : tt::Com<D, I> {
         return this->qi(iid, out, extra);
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = core.factory; core.factory->AddRef(); }
-    void WINAPI SetOpacity(FLOAT o) override { core.opacity = o; }
-    void WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) override { if (m) core.xf = *m; }
+    void WINAPI SetOpacity(FLOAT o) override { if (core.frozen) return; core.opacity = o; }
+    void WINAPI SetTransform(const D2D1_MATRIX_3X2_F *m) override { if (core.frozen) return; if (m) core.xf = *m; }
     FLOAT WINAPI GetOpacity() override { return core.opacity; }
     void WINAPI GetTransform(D2D1_MATRIX_3X2_F *m) override { if (m) *m = core.xf; }
 };
 struct SolidBrush final : BrushT<SolidBrush, ID2D1SolidColorBrush> {
     SolidBrush(Factory *f, const D2D1_COLOR_F &c, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_SOLID, p) { core.color = c; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1SolidColorBrush }); }
-    void WINAPI SetColor(const D2D1_COLOR_F *c) override { if (c) core.color = *c; }
+    void WINAPI SetColor(const D2D1_COLOR_F *c) override { if (core.frozen) return; if (c) core.color = *c; }
     D2D1_COLOR_F *WINAPI GetColor(D2D1_COLOR_F *r) override { *r = core.color; return r; }
 };
 struct LinearBrush final : BrushT<LinearBrush, ID2D1LinearGradientBrush> {
     LinearBrush(Factory *f, const D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES &lp, const D2D1_BRUSH_PROPERTIES *p, GradientStops *g) : BrushT(f, BR_LINEAR, p)
     { core.p0 = lp.startPoint; core.p1 = lp.endPoint; core.stops = g; g->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1LinearGradientBrush }); }
-    void WINAPI SetStartPoint(D2D1_POINT_2F p) override { core.p0 = p; }
-    void WINAPI SetEndPoint(D2D1_POINT_2F p) override { core.p1 = p; }
+    void WINAPI SetStartPoint(D2D1_POINT_2F p) override { if (core.frozen) return; core.p0 = p; }
+    void WINAPI SetEndPoint(D2D1_POINT_2F p) override { if (core.frozen) return; core.p1 = p; }
     D2D1_POINT_2F *WINAPI GetStartPoint(D2D1_POINT_2F *r) override { *r = core.p0; return r; }
     D2D1_POINT_2F *WINAPI GetEndPoint(D2D1_POINT_2F *r) override { *r = core.p1; return r; }
     void WINAPI GetGradientStopCollection(ID2D1GradientStopCollection **g) override { *g = core.stops; core.stops->AddRef(); }
@@ -915,10 +918,10 @@ struct RadialBrush final : BrushT<RadialBrush, ID2D1RadialGradientBrush> {
     RadialBrush(Factory *f, const D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES &rp, const D2D1_BRUSH_PROPERTIES *p, GradientStops *g) : BrushT(f, BR_RADIAL, p)
     { core.p0 = rp.center; core.p1 = rp.gradientOriginOffset; core.rx = rp.radiusX; core.ry = rp.radiusY; core.stops = g; g->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1RadialGradientBrush }); }
-    void WINAPI SetCenter(D2D1_POINT_2F p) override { core.p0 = p; }
-    void WINAPI SetGradientOriginOffset(D2D1_POINT_2F p) override { core.p1 = p; }
-    void WINAPI SetRadiusX(FLOAT r) override { core.rx = r; }
-    void WINAPI SetRadiusY(FLOAT r) override { core.ry = r; }
+    void WINAPI SetCenter(D2D1_POINT_2F p) override { if (core.frozen) return; core.p0 = p; }
+    void WINAPI SetGradientOriginOffset(D2D1_POINT_2F p) override { if (core.frozen) return; core.p1 = p; }
+    void WINAPI SetRadiusX(FLOAT r) override { if (core.frozen) return; core.rx = r; }
+    void WINAPI SetRadiusY(FLOAT r) override { if (core.frozen) return; core.ry = r; }
     D2D1_POINT_2F *WINAPI GetCenter(D2D1_POINT_2F *r) override { *r = core.p0; return r; }
     D2D1_POINT_2F *WINAPI GetGradientOriginOffset(D2D1_POINT_2F *r) override { *r = core.p1; return r; }
     FLOAT WINAPI GetRadiusX() override { return core.rx; }
@@ -929,11 +932,11 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
     BitmapBrush(Factory *f, Bitmap *b, UINT32 ex, UINT32 ey, UINT32 interp, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_BITMAP, p)
     { core.bmp = b; if (b) b->AddRef(); core.exx = ex; core.exy = ey; core.interp = interp; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1BitmapBrush, &IID_ID2D1BitmapBrush1 }); }
-    void WINAPI SetExtendModeX(UINT32 m) override { if (m <= 2) core.exx = m; }
-    void WINAPI SetExtendModeY(UINT32 m) override { if (m <= 2) core.exy = m; }
-    void WINAPI SetInterpolationMode(UINT32 m) override { if (m <= 1) core.interp = m; }
+    void WINAPI SetExtendModeX(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exx = m; }
+    void WINAPI SetExtendModeY(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exy = m; }
+    void WINAPI SetInterpolationMode(UINT32 m) override { if (core.frozen) return; if (m <= 1) core.interp = m; }
     void WINAPI SetBitmap(ID2D1Bitmap *b) override
-    {
+    { if (core.frozen) return;
         Bitmap *bm = bitmap_of(b);
         if (bm) bm->AddRef();
         if (core.bmp) core.bmp->Release();
@@ -943,7 +946,7 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
     UINT32 WINAPI GetExtendModeY() override { return core.exy; }
     UINT32 WINAPI GetInterpolationMode() override { return core.interp > 1 ? 1 : core.interp; }
     void WINAPI GetBitmap(ID2D1Bitmap **b) override { *b = core.bmp; if (core.bmp) core.bmp->AddRef(); }
-    void WINAPI SetInterpolationMode1(UINT32 m) override { if (m <= 5) core.interp = m; }
+    void WINAPI SetInterpolationMode1(UINT32 m) override { if (core.frozen) return; if (m <= 5) core.interp = m; }
     UINT32 WINAPI GetInterpolationMode1() override { return core.interp; }
 };
 /* an image Titania can draw: a bitmap or a command list */
@@ -953,16 +956,16 @@ struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
     { core.img = img; if (img) img->AddRef(); core.src = ip.sourceRectangle; core.exx = ip.extendModeX; core.exy = ip.extendModeY; core.interp = ip.interpolationMode; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return brush_qi(iid, out, { &IID_ID2D1ImageBrush }); }
     void WINAPI SetImage(ID2D1Image *img) override
-    {
+    { if (core.frozen) return;
         if (img && !is_image(img)) return;
         if (img) img->AddRef();
         if (core.img) core.img->Release();
         core.img = img;
     }
-    void WINAPI SetExtendModeX(UINT32 m) override { if (m <= 2) core.exx = m; }
-    void WINAPI SetExtendModeY(UINT32 m) override { if (m <= 2) core.exy = m; }
-    void WINAPI SetInterpolationMode(UINT32 m) override { if (m <= 5) core.interp = m; }
-    void WINAPI SetSourceRectangle(const D2D1_RECT_F *r) override { if (r) core.src = *r; }
+    void WINAPI SetExtendModeX(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exx = m; }
+    void WINAPI SetExtendModeY(UINT32 m) override { if (core.frozen) return; if (m <= 2) core.exy = m; }
+    void WINAPI SetInterpolationMode(UINT32 m) override { if (core.frozen) return; if (m <= 5) core.interp = m; }
+    void WINAPI SetSourceRectangle(const D2D1_RECT_F *r) override { if (core.frozen) return; if (r) core.src = *r; }
     void WINAPI GetImage(ID2D1Image **img) override { *img = core.img; if (core.img) core.img->AddRef(); }
     UINT32 WINAPI GetExtendModeX() override { return core.exx; }
     UINT32 WINAPI GetExtendModeY() override { return core.exy; }

@@ -1648,6 +1648,8 @@ template <class I> struct DCFront : RTFront<I> {
         if (!r->can_draw()) return;
         if (l->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
         if (!l->closed) { r->set_error(D2DERR_WRONG_STATE); return; }
+        /* recording keeps to this depth already: a second barrier in front of the stack's end */
+        if (r->dev->replay_depth > MAX_LIST_DEPTH) { r->set_error(D2DERR_CYCLIC_GRAPH); return; }
         Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), base[2];
         D2D1_RECT_F bounds = { 0, 0, 0, 0 };
         if (composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
@@ -1661,11 +1663,13 @@ template <class I> struct DCFront : RTFront<I> {
         Mat xf = r->xf;
         IDWriteRenderingParams *params = r->params;
         if (params) params->AddRef();
+        r->dev->replay_depth++;
         as_image(world, rect, &bounds, l->group || composite, composite, [&] {
             HRESULT hr = list_play(l, this, base);
             if (FAILED(hr)) r->set_error(hr);
             r->aa = aa; r->text_aa = text_aa; r->blend = blend; r->unit = unit; r->tag1 = t1; r->tag2 = t2; r->xf = xf;
         });
+        r->dev->replay_depth--;
         this->SetTextRenderingParams(params);
         if (params) params->Release();
     }
