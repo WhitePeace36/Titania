@@ -1200,9 +1200,10 @@ static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, voi
 /* private namespaces (shobj.cpp keeps them, kernel32's CreatePrivateNamespace too): the boundary descriptor is
  * Titania's own (CreateBoundaryDescriptor's), probed and checked there; the attributes' name, if any, is the alias
  * kernel32-style "alias\object" names use, otherwise the namespace is reached through RootDirectory */
-extern NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool create, HANDLE *out);   /* shobj.cpp */
+extern DWORD tt_dir_rights(DWORD access);   /* ntdll_obj.cpp */
+extern NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool create, DWORD access, bool inherit, HANDLE *out);   /* shobj.cpp */
 extern NTSTATUS tt_pns_delete_nt(HANDLE h);
-static NTSTATUS private_namespace(HANDLE *out, const OA_ *oa, const void *bd, bool create)
+static NTSTATUS private_namespace(HANDLE *out, DWORD access, const OA_ *oa, const void *bd, bool create)
 {
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
@@ -1210,25 +1211,24 @@ static NTSTATUS private_namespace(HANDLE *out, const OA_ *oa, const void *bd, bo
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
     if (create && oa && oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
     if (!bd) return ST_INVALID_PARAMETER;
+    bool inherit = (oa_copy.Attributes & 2 /* OBJ_INHERIT */) != 0;
     struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } sa = {
-        (DWORD)sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? TRUE : FALSE };
+        (DWORD)sizeof sa, oa_copy.SecurityDescriptor, inherit ? TRUE : FALSE };
     std::vector<WCHAR> wname(name.size() + 1, 0);
     if (!name.empty()) memcpy(wname.data(), name.data(), name.size() * 2);
     HANDLE h = NULL;
-    if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, &h))) return st;
-    if (!create && (oa_copy.Attributes & 2)) tt_handle_set_flags(h, 1, 1);
+    DWORD granted = tt_dir_rights(access);
+    if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, granted, inherit, &h))) return st;
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
 static WINAPI NTSTATUS tt_NtOpenPrivateNamespace(HANDLE *out, DWORD access, const OA_ *oa, const void *bd)
 {
-    (void)access;
-    return private_namespace(out, oa, bd, false);
+    return private_namespace(out, access, oa, bd, false);
 }
 static WINAPI NTSTATUS tt_NtCreatePrivateNamespace(HANDLE *out, DWORD access, const OA_ *oa, const void *bd)
 {
-    (void)access;
-    return private_namespace(out, oa, bd, true);
+    return private_namespace(out, access, oa, bd, true);
 }
 /* the namespace can no longer be opened (a new create makes another one); the handle stays open */
 static WINAPI NTSTATUS tt_NtDeletePrivateNamespace(HANDLE h) { return tt_pns_delete_nt(h); }

@@ -892,7 +892,7 @@ void pns_destroy(void *d)
     close(n->fd);
     delete n;
 }
-HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false)
+HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool alias_optional = false, DWORD access = 0, bool inherit = false)
 {
     if (create) if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
     if (!bd_valid(bd) || (!alias_optional && (!alias || !*alias))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
@@ -925,7 +925,13 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
     __atomic_add_fetch(&pns_count, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&pns_lock);
     if (create) tt_object_created(o, sa);
-    HANDLE h = create ? tt_handle_alloc_sa(o, sa) : tt_handle_alloc(o);
+    HANDLE h;
+    if (access) {
+        h = tt_handle_alloc_access(o, access);
+        if (h && (inherit || (create && tt_sa_inherit(sa)))) tt_handle_set_flags(h, 1, 1);
+    } else {
+        h = create ? tt_handle_alloc_sa(o, sa) : tt_handle_alloc(o);
+    }
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     tt_set_last_error(0);
     return h;
@@ -1059,16 +1065,22 @@ static WINAPI BOOLEAN tt_ClosePrivateNamespace(HANDLE h, ULONG flags)
 
 /* ---- ntdll: NtCreatePrivateNamespace / NtOpenPrivateNamespace / NtDeletePrivateNamespace ----
  * The boundary descriptor comes from the program: probed (zero-syscall, a consumed guard page keeps
- * STATUS_GUARD_PAGE_VIOLATION) and walked entry by entry before bd_key reads it. The alias (the attributes' name) is
+ * STATUS_GUARD_PAGE_VIOLATION), snapshotted into host memory, and walked entry by entry inside the snapshot so a
+ * concurrent writer cannot mutate h.total/e.size before bd_key reads it. The alias (the attributes' name) is
  * optional: Windows programs reach an ntdll namespace through RootDirectory. */
-static NTSTATUS pns_bd_probe(const void *bd)
+static NTSTATUS pns_bd_probe(const void *bd, std::vector<uint8_t> &snap)
 {
     NTSTATUS st = 0;
     bd_head h;
     if (!tt_probe_read_val((const bd_head *)bd, &h, &st)) return st;
     if (h.magic != BD_MAGIC || h.total < sizeof h || h.total > (1u << 20)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     if (!tt_probe_read_range(bd, h.total, &st)) return st;
-    const uint8_t *p = (const uint8_t *)bd + sizeof h, *end = (const uint8_t *)bd + h.total;
+    snap.resize(h.total);
+    memcpy(snap.data(), bd, h.total);
+    bd_head h2;
+    memcpy(&h2, snap.data(), sizeof h2);
+    if (h2.magic != BD_MAGIC || h2.total != h.total) return (NTSTATUS)0xC000000D;
+    const uint8_t *p = snap.data() + sizeof h2, *end = snap.data() + h2.total;
     while (p < end) {
         bd_entry e;
         if ((size_t)(end - p) < sizeof e) return (NTSTATUS)0xC000000D;
@@ -1095,13 +1107,14 @@ static NTSTATUS pns_err_nt(DWORD e)
     }
 }
 /* sa: a SECURITY_ATTRIBUTES made of the object attributes (create only); alias: NULL for none. *out on success. */
-NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool create, HANDLE *out)
+NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool create, DWORD access, bool inherit, HANDLE *out)
 {
     if (!bd) return (NTSTATUS)0xC000000D;
-    if (NTSTATUS st = pns_bd_probe(bd)) return st;
+    std::vector<uint8_t> snap;
+    if (NTSTATUS st = pns_bd_probe(bd, snap)) return st;
     if (alias) for (const WCHAR *c = alias; *c; c++) if (*c == '\\') return (NTSTATUS)0xC0000033;   /* STATUS_OBJECT_NAME_INVALID */
     DWORD saved = tt_get_last_error();
-    HANDLE h = pns_open(sa, bd, alias, create, true);
+    HANDLE h = pns_open(sa, snap.data(), alias, create, true, access, inherit);
     DWORD e = h ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     if (!h) return pns_err_nt(e);
@@ -1109,7 +1122,7 @@ NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool creat
     return 0;
 }
 /* the namespace can no longer be opened; its handle (and the objects in it) stay, as ClosePrivateNamespace's
- * PRIVATE_NAMESPACE_FLAG_DESTROY before the close */
+ * PRIVATE_NAMESPACE_FLAG_DESTROY before the close; requires DELETE (0x00010000) when handle access is tracked */
 NTSTATUS tt_pns_delete_nt(HANDLE h)
 {
     LONG_PTR v = (LONG_PTR)h;
@@ -1117,6 +1130,8 @@ NTSTATUS tt_pns_delete_nt(HANDLE h)
     tt::Ref o = tt::handle(h, 0);
     if (!o) return (NTSTATUS)0xC0000008;
     if (o->type != TT_OBJ_CUSTOM || o->u.custom.kind != PNS_KIND) return (NTSTATUS)0xC0000024;
+    DWORD rights = tt_handle_access(h);
+    if (rights && !(rights & 0x00010000u /* DELETE */)) return (NTSTATUS)0xC0000022;
     pns_forget((pns *)o->u.custom.data);
     return 0;
 }

@@ -629,29 +629,46 @@ static void test_private_namespaces(void)
     cm_t cm = (cm_t)ntp("NtCreateMutant");
     HANDLE bd = CreateBoundaryDescriptorW(L"ac528_boundary", 0);
     CHECK(bd != NULL);
-    HANDLE ns = NULL, ns2 = NULL, m = NULL;
-    CHECKX(cp(&ns, 0, NULL, bd), ST_SUCCESS);
-    CHECKX(zcp(&ns2, 0, NULL, bd), ST_OBJECT_NAME_COLLISION);          /* one creator */
-    CHECKX(op(&ns2, 0, NULL, bd), ST_SUCCESS);                         /* no alias needed */
+    HANDLE ns = NULL, ns2 = NULL, ns_q = NULL, ns_del = NULL, m = NULL;
+    CHECKX(cp(&ns, MAXIMUM_ALLOWED, NULL, bd), ST_SUCCESS);
+    CHECKX(zcp(&ns2, MAXIMUM_ALLOWED, NULL, bd), ST_OBJECT_NAME_COLLISION);          /* one creator */
+    CHECKX(op(&ns2, MAXIMUM_ALLOWED, NULL, bd), ST_SUCCESS);                         /* no alias needed */
+    /* access tracking: DIRECTORY_QUERY cannot delete or query security descriptor; DELETE can delete */
+    CHECKX(op(&ns_q, 0x1 /* DIRECTORY_QUERY */, NULL, bd), ST_SUCCESS);
+    CHECKX(dp(ns_q), ST_ACCESS_DENIED);
+    {
+        typedef NTSTATUS (WINAPI *qso_t)(HANDLE, DWORD, void *, ULONG, ULONG *);
+        qso_t qso = (qso_t)ntp("NtQuerySecurityObject");
+        BYTE sdb[512]; ULONG need = 0;
+        CHECKX(qso(ns_q, DACL_SECURITY_INFORMATION, sdb, sizeof sdb, &need), ST_ACCESS_DENIED);
+        CHECKX(qso(ns, DACL_SECURITY_INFORMATION, sdb, sizeof sdb, &need), ST_SUCCESS);
+    }
+    CHECKX(op(&ns_del, DELETE, NULL, bd), ST_SUCCESS);
     OA_ oa; INIT_OA(oa); US_ mn; INIT_US(mn, L"ac528_mutex");
     oa.RootDirectory = ns; oa.ObjectName = &mn;
     CHECKX(cm(&m, MUTANT_ALL_ACCESS, &oa, FALSE), ST_SUCCESS);
     if (m) CloseHandle(m);
-    CHECKX(dp(ns), ST_SUCCESS);
-    CHECKX(op(&m, 0, NULL, bd), ST_OBJECT_NAME_NOT_FOUND);             /* deleted: nobody opens it */
+    CHECKX(dp(ns_del), ST_SUCCESS);
+    CHECKX(op(&m, MAXIMUM_ALLOWED, NULL, bd), ST_OBJECT_NAME_NOT_FOUND);             /* deleted: nobody opens it */
+    CHECK(CloseHandle(ns_q));
+    CHECK(CloseHandle(ns_del));
     CHECK(CloseHandle(ns));                                            /* the handle stayed open */
     CHECK(CloseHandle(ns2));
-    CHECKX(((pns_t)emit_raw(12, N_CREATE_PNS, 4))(&ns, 0, NULL, bd), ST_SUCCESS);   /* a new namespace, same boundary */
+    CHECKX(((pns_t)emit_raw(12, N_CREATE_PNS, 4))(&ns, MAXIMUM_ALLOWED, NULL, bd), ST_SUCCESS);   /* a new namespace, same boundary */
     CHECKX(((dpns_t)emit_raw(13, N_DELETE_PNS, 1))(ns), ST_SUCCESS);
-    CHECKX(zop(&m, 0, NULL, bd), ST_OBJECT_NAME_NOT_FOUND);
+    CHECKX(zop(&m, MAXIMUM_ALLOWED, NULL, bd), ST_OBJECT_NAME_NOT_FOUND);
     CloseHandle(ns);
     /* an alias from the attributes' name: kernel32-style "alias\object" names reach it */
     INIT_OA(oa); US_ alias; INIT_US(alias, L"ac528a"); oa.ObjectName = &alias;
-    CHECKX(cp(&ns, 0, &oa, bd), ST_SUCCESS);
+    CHECKX(cp(&ns, MAXIMUM_ALLOWED, &oa, bd), ST_SUCCESS);
     HANDLE mu = CreateMutexW(NULL, FALSE, L"ac528a\\m2");
     CHECK(mu != NULL);
     if (mu) CloseHandle(mu);
     CHECKX(dp(ns), ST_SUCCESS);
+    CloseHandle(ns);
+    /* DesiredAccess == 0 grants no DELETE right */
+    CHECKX(cp(&ns, 0, NULL, bd), ST_SUCCESS);
+    CHECKX(dp(ns), ST_ACCESS_DENIED);
     CloseHandle(ns);
     US_ balias; INIT_US(balias, L"a\\b"); oa.ObjectName = &balias;
     CHECKX(cp(&ns, 0, &oa, bd), ST_OBJECT_NAME_INVALID);
