@@ -87,6 +87,31 @@ bool is_self_process(HANDLE h)
     return r && r->u.process.pid == getpid();
 }
 
+constexpr NTSTATUS ST_INVALID_PARAMETER_MIX = (NTSTATUS)0xC0000030, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
+    ST_UNKNOWN_REVISION = (NTSTATUS)0xC0000058;
+} // namespace
+struct SD_;
+namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }   /* security.cpp */
+namespace {
+/* OBJECT_ATTRIBUTES as Windows' object manager captures them, with the zero-syscall probes (STATUS_ACCESS_VIOLATION;
+ * a consumed PAGE_GUARD: STATUS_GUARD_PAGE_VIOLATION): the structure, the name's UNICODE_STRING and its buffer, and
+ * with `create` (ObCreateObject: NtCreateThreadEx) Length == sizeof(OBJECT_ATTRIBUTES) (STATUS_INVALID_PARAMETER),
+ * the security descriptor (its SIDs and ACLs; revision 1, else STATUS_UNKNOWN_REVISION) and the quality of service. */
+NTSTATUS capture_oa(const OA *oa, tt_oa &out, bool create)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_oa(oa, out, &pst)) return pst;
+    if (create && out.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+    if (!create) return ST_SUCCESS;
+    if (const BYTE *sd = (const BYTE *)out.SecurityDescriptor) {
+        if (!tt_sec::probe_sd_read((const SD_ *)sd, &pst)) return pst;   /* the header, its SIDs and ACLs */
+        if (sd[0] != 1 /* SECURITY_DESCRIPTOR_REVISION */) return ST_UNKNOWN_REVISION;
+    }
+    if (out.SecurityQualityOfService && !tt_probe_read_range(out.SecurityQualityOfService, 12 /* SECURITY_QUALITY_OF_SERVICE */, &pst))
+        return pst;
+    return ST_SUCCESS;
+}
+
 /* the three-argument APC of NtQueueApcThread on kernel32's one-argument queue */
 struct apc3 { void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR); ULONG_PTR a1, a2, a3; };
 void WINAPI apc3_thunk(ULONG_PTR p)
@@ -148,8 +173,9 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
     if (flags & ~0x7Fu) return ST_INVALID_PARAMETER;
     ULONG oa_attrs = 0;
     if (oa) {
-        if (!tt_probe_read_range(oa, sizeof *oa, &pst)) return pst;
-        memcpy(&oa_attrs, &oa->Attributes, sizeof oa_attrs);
+        tt_oa toa;
+        if (NTSTATUS st = capture_oa(oa, toa, true)) return st;
+        oa_attrs = toa.Attributes;
     }
     struct out_attr { void *val; SIZE_T *ret; bool is_cid; };
     out_attr outs[8];
@@ -218,12 +244,21 @@ static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, 
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (!tt_probe_read_range(cid, sizeof *cid, &pst)) return pst;
-    if (oa && !tt_probe_read_range(oa, sizeof *oa, &pst)) return pst;
-    CLIENT_ID_ c;
-    memcpy(&c, cid, sizeof c);
+    CLIENT_ID_ c = {};
+    if (cid && !tt_probe_read_val(cid, &c, &pst)) return pst;   /* Windows probes the client id before the attributes */
     ULONG attrs = 0;
-    if (oa) memcpy(&attrs, &oa->Attributes, sizeof attrs);
+    bool named = false, len_ok = true;
+    if (oa) {
+        tt_oa toa;
+        if (NTSTATUS st = capture_oa(oa, toa, false)) return st;
+        attrs = toa.Attributes;
+        named = toa.has_name;
+        len_ok = toa.Length == sizeof(OA);
+    }
+    /* Windows opens a thread by name or by client id, never both and never neither */
+    if (cid && named) return ST_INVALID_PARAMETER_MIX;
+    if (named) return len_ok ? ST_OBJECT_NAME_NOT_FOUND : ST_INVALID_PARAMETER;   /* ObOpenObjectByName; threads have no names */
+    if (!cid) return ST_INVALID_PARAMETER_MIX;
     if (c.UniqueProcess && (ULONG_PTR)c.UniqueProcess != (ULONG_PTR)getpid()) return ST_INVALID_CID;
     API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
     KeepLastError keep;

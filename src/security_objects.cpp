@@ -539,6 +539,21 @@ static DWORD return_sd(const std::vector<BYTE> &k, DWORD what, void **owner, voi
 }
 static bool is_registry_type(int type) { return type == 4 /* SE_REGISTRY_KEY */ || type == 12 /* SE_REGISTRY_WOW64_32KEY */ || type == 13 /* SE_REGISTRY_WOW64_64KEY */; }
 static bool is_file_object(const tt::Ref &r) { return r && r->type == TT_OBJ_FILE && r->u.file.fd >= 0 && !r->u.file.pipe && !r->u.file.sock; }
+/* Windows references the object with the rights tt_sec_info_rights names (READ_CONTROL to read a descriptor,
+ * WRITE_DAC / WRITE_OWNER to change it): a handle whose rights are tracked must grant them (ERROR_ACCESS_DENIED).
+ * Untracked handles (0: CreateEvent's, CreateProcess's) and pseudo handles have every right; registry keys check
+ * their own (tt_key_need). ACCESS_SYSTEM_SECURITY is left to the SeSecurityPrivilege check: the handle rights
+ * mappings keep only the standard and specific rights (0x1FFFFF), so a tracked handle never records it. */
+static DWORD handle_sec_access(HANDLE h, const tt_object *o, DWORD what, bool set)
+{
+    DWORD need = tt_sec_info_rights(what, set) & 0x001FFFFFu;
+    if (!o || !need) return 0;
+    DWORD raw = tt_handle_access(h);
+    if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) {
+        if (!(raw & TT_PROCESS_ACCESS_TRACKED)) return 0;
+    } else if (!raw) return 0;
+    return (raw & need) == need ? 0 : ERROR_ACCESS_DENIED;
+}
 /* the descriptor of a handle's object */
 static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *err)
 {
@@ -546,6 +561,7 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     if (is_registry_type(type)) return tt_key_sd(h, what, err);
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
+    if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, false)) { *err = e; return {}; }
     if (is_file_object(r)) return file_sd(r->u.file.fd, r->u.file.path, what, err, r->u.file.is_dir);
     if (r && r->type == TT_OBJ_KEY) return tt_key_sd(h, what, err);
     if (is_token(h)) { sid_buf il = token_integrity(process_token()); return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, &il); }   /* a token object's label: the integrity of the process that made it (a linked token too) */
@@ -611,6 +627,7 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     if (is_registry_type(type)) return tt_key_store(h, what, sd, autoinh);
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) return ERROR_INVALID_HANDLE;
+    if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, true)) return e;
     if (is_file_object(r)) return store_sd(r->u.file.fd, NULL, what, sd, autoinh);
     if (r && r->type == TT_OBJ_KEY) return tt_key_store(h, what, sd, autoinh);
     if (is_token(h)) { sd_view v; return check_set_sd(sd, what & 0xF, v); }   /* a token's descriptor does not change (Windows: success) */

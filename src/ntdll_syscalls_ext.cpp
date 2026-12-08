@@ -7,7 +7,8 @@
  *     NtAlpcAcceptConnectPort, NtAlpcDisconnectPort, NtAlpcSendWaitReceivePort,
  *     NtAlpcImpersonateClientOfPort)
  *   - Transactions, Object flags, Private namespace (NtCreateTransaction, NtCommitTransaction,
- *     NtRollbackTransaction, NtSetInformationObject, NtOpenPrivateNamespace)
+ *     NtRollbackTransaction, NtSetInformationObject, NtCreatePrivateNamespace, NtOpenPrivateNamespace,
+ *     NtDeletePrivateNamespace)
  *   - File I/O, EA, Mailslots, Dirwatch, Volume (NtCreateMailslotFile, NtNotifyChangeDirectoryFile,
  *     NtQueryEaFile, NtSetEaFile, NtReadFileScatter, NtWriteFileGather, NtSetVolumeInformationFile)
  *   - NLS & Locale (NtGetNlsSectionPtr, NtInitializeNlsFiles, NtQueryDefaultLocale,
@@ -16,9 +17,10 @@
  *     NtCreatePagingFile, NtSetLdtEntries)
  *   - System, Power, Debug, Profile, Time, Trace, Driver (NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
  *     NtDisplayString, NtInitiatePowerAction, NtLoadDriver, NtUnloadDriver,
- *     NtQuerySystemEnvironmentValue, NtQuerySystemEnvironmentValueEx, NtSetIntervalProfile,
+ *     NtQuerySystemEnvironmentValue, NtQuerySystemEnvironmentValueEx, NtSetIntervalProfile, NtQueryIntervalProfile,
  *     NtSetSystemInformation, NtSetSystemTime, NtSetThreadExecutionState, NtShutdownSystem,
- *     NtSystemDebugControl, NtTraceControl)
+ *     NtSystemDebugControl, NtTraceControl, NtTraceEvent, NtWaitForMultipleObjects32)
+ *   - Code Integrity (NtGetCachedSigningLevel, NtSetCachedSigningLevel, NtCompareSigningLevels, NtQuerySecurityPolicy)
  *   - Process & WOW64 Rtl* helpers (RtlCreateUserProcess, RtlOpenCrossProcessEmulatorWorkConnection,
  *     RtlWow64GetSharedInfoProcess, RtlWow64GetThreadContext, RtlWow64SetThreadContext,
  *     RtlWow64GetThreadSelectorEntry, RtlWow64SuspendThread, RtlWow64*CrossProcessWork*,
@@ -47,6 +49,10 @@
 
 extern void tt_wl_idle_inhibit(bool on);
 extern bool tt_privilege_enabled(DWORD luid);
+struct SD_;
+namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }   /* security.cpp: a descriptor, its SIDs and ACLs */
+/* sync.cpp: NtWaitForMultipleObjects' core (the handles already copied out of the caller's array) */
+extern WINAPI NTSTATUS tt_wait_multi_nt(DWORD count, const HANDLE *hs, bool all, bool alertable, const LONGLONG *timeout);
 extern NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx, void *iosb,
                                       void *buf, ULONG len, ULONG filter, BOOLEAN subtree);
 
@@ -99,11 +105,11 @@ struct KeepLastError {
     ~KeepLastError() { tt_set_last_error(saved); }
 };
 
+/* zero-syscall probes (tt_probe_*): NULL, wrap-around and kernel-space pointers fail with STATUS_ACCESS_VIOLATION, a
+ * consumed PAGE_GUARD with STATUS_GUARD_PAGE_VIOLATION (as Windows' copy from user memory) */
 inline bool probe_rd(const void *p, size_t n, NTSTATUS *st)
 {
-    if (!n) return true;
-    if (!p || !tt_mem_readable(p, n)) { *st = ST_ACCESS_VIOLATION; return false; }
-    return true;
+    return tt_probe_read_range(p, n, st);
 }
 
 inline bool probe_wr(void *p, size_t n, NTSTATUS *st)
@@ -472,7 +478,8 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     if (conn_info_len) {
         if (!probe_rd(conn_info_len, sizeof clen, &st) || !probe_wr(conn_info_len, sizeof clen, &st)) return st;
         memcpy(&clen, conn_info_len, sizeof clen);
-        if (clen && (!conn_info || !probe_wr(conn_info, clen, &st))) return ST_ACCESS_VIOLATION;
+        if (clen && !conn_info) return ST_ACCESS_VIOLATION;
+        if (clen && !probe_wr(conn_info, clen, &st)) return st;   /* STATUS_GUARD_PAGE_VIOLATION stays */
     }
     std::u16string name;
     if (!read_us(port_name, name, &st)) return st;
@@ -513,15 +520,20 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     pthread_mutex_unlock(&client_ch->mu);
 
     if (!ok) return ST_PORT_CONNECTION_REFUSED;
+    /* the wait may have been long: the caller's buffers are probed again before the results go there */
     if (conn_info_len) {
         ULONG copy_n = (ULONG)std::min<size_t>(clen, reply_data.size());
+        if (copy_n && conn_info && !probe_wr(conn_info, copy_n, &st)) return st;
+        if (!probe_wr(conn_info_len, sizeof copy_n, &st)) return st;
         if (copy_n && conn_info) memcpy(conn_info, reply_data.data(), copy_n);
         memcpy(conn_info_len, &copy_n, sizeof copy_n);
     }
     if (max_msg_len) {
         ULONG ml = (ULONG)client_ch->max_msg_len;
+        if (!probe_wr(max_msg_len, sizeof ml, &st)) return st;
         memcpy(max_msg_len, &ml, sizeof ml);
     }
+    if (!probe_wr(out, sizeof(HANDLE), &st)) return st;
     HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, 0);
     if (!h) return ST_NO_MEMORY;
     memcpy(out, &h, sizeof h);
@@ -849,6 +861,9 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPort(HANDLE *out, const UNICODE_STRING *p
         memcpy(&tv, timeout, sizeof tv);
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
+    /* the in/out size of the reply buffer: a bad pointer fails now, not after the server has accepted (which would
+     * leave the connection made and the handle lost) */
+    if (conn_msg_sz && (!probe_rd(conn_msg_sz, sizeof(SIZE_T), &st) || !probe_wr(conn_msg_sz, sizeof(SIZE_T), &st))) return st;
     std::u16string name;
     if (!read_us(port_name, name, &st)) return st;
     if (name.empty()) return ST_OBJECT_NAME_INVALID;
@@ -903,6 +918,7 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPort(HANDLE *out, const UNICODE_STRING *p
         rep.payload = std::move(reply_data);
         if ((st = copy_port_msg_out(rep, conn_msg, conn_msg_sz))) return st;
     }
+    if (!probe_wr(out, sizeof(HANDLE), &st)) return st;   /* probed again after the wait */
     HANDLE h = alloc_port_handle(client_ch, KIND_PORT_COMM, oa_copy.Attributes);
     if (!h) return ST_NO_MEMORY;
     memcpy(out, &h, sizeof h);
@@ -1181,31 +1197,41 @@ static WINAPI NTSTATUS tt_NtSetInformationObject(HANDLE h, ULONG info_class, voi
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtOpenPrivateNamespace(HANDLE *out, DWORD access, const OA_ *oa, const void *bd)
+/* private namespaces (shobj.cpp keeps them, kernel32's CreatePrivateNamespace too): the boundary descriptor is
+ * Titania's own (CreateBoundaryDescriptor's), probed and checked there; the attributes' name, if any, is the alias
+ * kernel32-style "alias\object" names use, otherwise the namespace is reached through RootDirectory */
+extern NTSTATUS tt_pns_open_nt(void *sa, const void *bd, const WCHAR *alias, bool create, HANDLE *out);   /* shobj.cpp */
+extern NTSTATUS tt_pns_delete_nt(HANDLE h);
+static NTSTATUS private_namespace(HANDLE *out, const OA_ *oa, const void *bd, bool create)
 {
-    (void)access;
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
-    if (!bd || !probe_rd(bd, 16, &st)) return bd ? st : ST_INVALID_PARAMETER;
     OA_ oa_copy{}; std::u16string name; bool has_name = false;
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
-    if (!has_name) return ST_OBJECT_NAME_INVALID;
-    typedef HANDLE (WINAPI *open_pns_t)(void *, const WCHAR *);
-    auto fn = (open_pns_t)tt_builtin_lookup("kernel32", "OpenPrivateNamespaceW");
-    if (!fn) return ST_NOT_IMPLEMENTED;
-    KeepLastError keep;
+    if (create && oa && oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st)) return st;
+    if (!bd) return ST_INVALID_PARAMETER;
+    struct { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; } sa = {
+        (DWORD)sizeof sa, oa_copy.SecurityDescriptor, (oa_copy.Attributes & 2 /* OBJ_INHERIT */) ? TRUE : FALSE };
     std::vector<WCHAR> wname(name.size() + 1, 0);
-    memcpy(wname.data(), name.data(), name.size() * 2);
-    HANDLE h = fn((void *)bd, wname.data());
-    if (!h) {
-        DWORD e = tt_get_last_error();
-        if (e == ERROR_PATH_NOT_FOUND || e == ERROR_FILE_NOT_FOUND) return ST_OBJECT_NAME_NOT_FOUND;
-        return ST_INVALID_PARAMETER;
-    }
-    if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
+    if (!name.empty()) memcpy(wname.data(), name.data(), name.size() * 2);
+    HANDLE h = NULL;
+    if ((st = tt_pns_open_nt(create ? &sa : nullptr, bd, has_name ? wname.data() : nullptr, create, &h))) return st;
+    if (!create && (oa_copy.Attributes & 2)) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return ST_OK;
 }
+static WINAPI NTSTATUS tt_NtOpenPrivateNamespace(HANDLE *out, DWORD access, const OA_ *oa, const void *bd)
+{
+    (void)access;
+    return private_namespace(out, oa, bd, false);
+}
+static WINAPI NTSTATUS tt_NtCreatePrivateNamespace(HANDLE *out, DWORD access, const OA_ *oa, const void *bd)
+{
+    (void)access;
+    return private_namespace(out, oa, bd, true);
+}
+/* the namespace can no longer be opened (a new create makes another one); the handle stays open */
+static WINAPI NTSTATUS tt_NtDeletePrivateNamespace(HANDLE h) { return tt_pns_delete_nt(h); }
 
 /* ================================================================== File / EA / Mailslot / Dirwatch / Scatter-Gather / Volume */
 
@@ -1525,13 +1551,16 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
         tt::Ref ev = tt::handle(event, 0);
         if (!ev) return ST_INVALID_HANDLE;
         if (ev->type != TT_OBJ_EVENT) return ST_OBJECT_TYPE_MISMATCH;
+        DWORD er = tt_handle_access(event);
+        if (er && !(er & 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     }
 
     constexpr ULONG PAGE = 4096;
     ULONG pages = len ? ((len - 1u) / PAGE + 1u) : 0;
     size_t seg_bytes = 0;
-    if (pages && (!segs || !tt::checked_mul((size_t)pages, sizeof(FILE_SEG_ELEM_), &seg_bytes) || !probe_rd(segs, seg_bytes, &st)))
-        return ST_ACCESS_VIOLATION;
+    if (pages && !segs) return ST_ACCESS_VIOLATION;
+    if (pages && !tt::checked_mul((size_t)pages, sizeof(FILE_SEG_ELEM_), &seg_bytes)) return ST_ACCESS_VIOLATION;
+    if (pages && !probe_rd(segs, seg_bytes, &st)) return st;   /* STATUS_GUARD_PAGE_VIOLATION stays */
 
     std::vector<struct iovec> iov(pages ? pages : 1);
     for (ULONG i = 0; i < pages; i++) {
@@ -1580,7 +1609,7 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
 
     NTSTATUS done_st = (!is_write && total == 0 && len > 0) ? ST_END_OF_FILE : ST_OK;
     IOSB_ io = { { done_st }, (ULONG_PTR)total };
-    memcpy(iosb, &io, sizeof io);
+    if (!tt_probe_write_val(iosb, io, &st)) return st;
     if (event) {
         tt::Ref ev = tt::handle(event, TT_OBJ_EVENT);
         if (ev) tt_event_set(ev.get());
@@ -1826,8 +1855,8 @@ static WINAPI NTSTATUS tt_NtConvertBetweenAuxiliaryCounterAndPerformanceCounter(
                                                                                  uint64_t *to, uint64_t *error)
 {
     NTSTATUS st = 0;
-    if (!from || !probe_rd(from, sizeof *from, &st)) return ST_ACCESS_VIOLATION;
-    if (!to || !probe_wr(to, sizeof *to, &st)) return ST_ACCESS_VIOLATION;
+    if (!probe_rd(from, sizeof *from, &st)) return st;   /* NULL: STATUS_ACCESS_VIOLATION; a guard page keeps its status */
+    if (!probe_wr(to, sizeof *to, &st)) return st;
     if (error && !probe_wr(error, sizeof *error, &st)) return st;
     (void)flag;
     return ST_NOT_SUPPORTED;
@@ -2060,6 +2089,21 @@ static WINAPI NTSTATUS tt_NtSetIntervalProfile(ULONG interval, ULONG source)
     g_prof_intervals[source] = interval ? interval : 10000;
     return ST_OK;
 }
+/* the interval NtSetIntervalProfile set for a profile source (100 ns units); ProfileTime (0) starts at Windows'
+ * default (KiProfileInterval 39063, 3.9 ms), a source never set (or one Windows does not profile) reads 0 */
+static WINAPI NTSTATUS tt_NtQueryIntervalProfile(ULONG source, ULONG *interval)
+{
+    NTSTATUS st = 0;
+    if (!probe_wr(interval, sizeof *interval, &st)) return st;
+    ULONG v = source == 0 ? 39063u : 0u;
+    {
+        tt::ScopedLock l(g_prof_lock);
+        auto it = g_prof_intervals.find(source);
+        if (it != g_prof_intervals.end()) v = it->second;
+    }
+    memcpy(interval, &v, sizeof v);
+    return ST_OK;
+}
 
 static WINAPI NTSTATUS tt_NtSetSystemInformation(ULONG cls, const void *info, ULONG len)
 {
@@ -2113,6 +2157,9 @@ static WINAPI NTSTATUS tt_NtSystemDebugControl(ULONG cmd, const void *in_buf, UL
                                                void *out_buf, ULONG out_len, ULONG *ret_len)
 {
     (void)cmd;
+    /* Windows gates every user-mode command on an enabled SeDebugPrivilege before it looks at the buffers or the
+     * kernel debugger: anti-cheats probe this call to tell an elevated debugging session from a plain one */
+    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     NTSTATUS st = 0;
     if (in_len && !probe_rd(in_buf, in_len, &st)) return st;
     if (out_len && !probe_wr(out_buf, out_len, &st)) return st;
@@ -2130,6 +2177,114 @@ static WINAPI NTSTATUS tt_NtTraceControl(ULONG code, const void *in_buf, ULONG i
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
     if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
     return ST_OK;
+}
+
+/* NtTraceEvent: with ETW_NT_FLAGS_TRACE_HEADER (1) Fields is an EVENT_TRACE_HEADER (its Size the whole event) for the
+ * classic TraceEvent path into etw.cpp's sessions (EtwLogTraceEvent: an unknown logger is STATUS_INVALID_HANDLE);
+ * otherwise FieldSize bytes of event fields, which no kernel session here consumes (dropped, as Windows drops an event
+ * no session has enabled) */
+static WINAPI NTSTATUS tt_NtTraceEvent(HANDLE logger, ULONG flags, ULONG field_size, const void *fields)
+{
+    NTSTATUS st = 0;
+    if (!(flags & 1)) return field_size && !probe_rd(fields, field_size, &st) ? st : ST_OK;
+    USHORT size = 0;
+    if (!tt_probe_read_val((const USHORT *)fields, &size, &st)) return st;
+    if (size < 48 /* sizeof(EVENT_TRACE_HEADER) */) return ST_INVALID_PARAMETER;
+    if (!probe_rd(fields, size, &st)) return st;
+    typedef ULONG (WINAPI *log_t)(ULONG64, void *);
+    auto log = (log_t)tt_builtin_lookup("ntdll", "EtwLogTraceEvent");
+    if (!log) return ST_NOT_IMPLEMENTED;
+    KeepLastError keep;
+    ULONG e = log((ULONG64)(uintptr_t)logger, (void *)fields);
+    return !e ? ST_OK : e == ERROR_INVALID_HANDLE ? ST_INVALID_HANDLE : ST_INVALID_PARAMETER;
+}
+
+/* NtWaitForMultipleObjects32: NtWaitForMultipleObjects over a WOW64 caller's array of 32-bit handles, each
+ * sign-extended (so -1/-2 stay the pseudo handles) */
+static WINAPI NTSTATUS tt_NtWaitForMultipleObjects32(ULONG n, const LONG *hs, int type, BOOLEAN alertable, const LONGLONG *timeout)
+{
+    if (n == 0 || n > 64) return (NTSTATUS)0xC00000EF;            /* STATUS_INVALID_PARAMETER_1 */
+    if (type != 0 && type != 1) return (NTSTATUS)0xC00000F1;     /* STATUS_INVALID_PARAMETER_3 */
+    NTSTATUS st = 0;
+    if (!probe_rd(hs, (size_t)n * sizeof(LONG), &st)) return st;
+    LONG raw[64];
+    memcpy(raw, hs, (size_t)n * sizeof(LONG));
+    HANDLE local[64];
+    for (ULONG i = 0; i < n; i++) local[i] = (HANDLE)(LONG_PTR)raw[i];
+    return tt_wait_multi_nt(n, local, type == 0 /* WaitAll */, alertable != 0, timeout);
+}
+
+/* ---- Code Integrity signing levels and secure policy settings ----
+ * Windows caches a verified image's signing level in an NTFS extended attribute ($KERNEL.PURGE.ESBCACHE) that only
+ * the kernel writes; Titania verifies no image signatures, so no file has a cached level (STATUS_NOT_FOUND, as an
+ * unverified file on Windows) and none can be cached (STATUS_NOT_SUPPORTED), and there are no secure policy settings
+ * (STATUS_NOT_FOUND). The arguments are checked as Windows checks them: pointers probed first, then the handles. */
+constexpr NTSTATUS ST_NOT_FOUND = (NTSTATUS)0xC0000225, ST_INVALID_IMAGE_HASH = (NTSTATUS)0xC0000428;
+constexpr unsigned SIGNING_LEVEL_MAX = 0x0F;   /* SE_SIGNING_LEVEL_CUSTOM_6 */
+/* a file handle with any of `rights` when its rights are tracked */
+static NTSTATUS signing_file(HANDLE h, DWORD rights)
+{
+    if (is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref f = tt::handle(h, 0);
+    if (!f) return ST_INVALID_HANDLE;
+    if (f->type != TT_OBJ_FILE || f->u.file.fd < 0 || f->u.file.pipe || f->u.file.sock) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD a = tt_handle_access(h);
+    if (a && !(a & rights)) return ST_ACCESS_DENIED;
+    return ST_OK;
+}
+constexpr DWORD SIGNING_FILE_RIGHTS = 0x1 /* FILE_READ_DATA */ | 0x20 /* FILE_EXECUTE */;
+static WINAPI NTSTATUS tt_NtGetCachedSigningLevel(HANDLE file, ULONG *flags, BYTE *level, BYTE *thumbprint,
+                                                  ULONG *thumbprint_size, ULONG *thumbprint_alg)
+{
+    NTSTATUS st = 0;
+    if (!probe_wr(flags, sizeof *flags, &st)) return st;
+    if (!probe_wr(level, sizeof *level, &st)) return st;
+    if (thumbprint_size) {
+        ULONG tsz = 0;
+        if (!tt_probe_read_val(thumbprint_size, &tsz, &st) || !probe_wr(thumbprint_size, sizeof tsz, &st)) return st;
+        if (tsz && !probe_wr(thumbprint, tsz, &st)) return st;
+    } else if (thumbprint) return ST_INVALID_PARAMETER;
+    if (thumbprint_alg && !probe_wr(thumbprint_alg, sizeof *thumbprint_alg, &st)) return st;
+    if ((st = signing_file(file, SIGNING_FILE_RIGHTS))) return st;
+    return ST_NOT_FOUND;
+}
+static WINAPI NTSTATUS tt_NtSetCachedSigningLevel(ULONG flags, BYTE level, const HANDLE *sources, ULONG count, HANDLE target)
+{
+    (void)flags;
+    NTSTATUS st = 0;
+    if (level > SIGNING_LEVEL_MAX) return ST_INVALID_PARAMETER;
+    if (count > 64 || (count && !sources)) return ST_INVALID_PARAMETER;   /* (64: bounds the copy; Windows takes a few) */
+    HANDLE src[64];
+    if (count) {
+        if (!probe_rd(sources, (size_t)count * sizeof(HANDLE), &st)) return st;
+        memcpy(src, sources, (size_t)count * sizeof(HANDLE));
+    }
+    for (ULONG i = 0; i < count; i++) if ((st = signing_file(src[i], SIGNING_FILE_RIGHTS))) return st;
+    if ((st = signing_file(target, SIGNING_FILE_RIGHTS))) return st;
+    return ST_NOT_SUPPORTED;
+}
+/* STATUS_SUCCESS when the first level is at least the second (the levels rank by value: unchecked 0, unsigned 1, ...
+ * Windows 0xC, Windows TCB 0xE), else STATUS_INVALID_IMAGE_HASH */
+static WINAPI NTSTATUS tt_NtCompareSigningLevels(BYTE first, BYTE second)
+{
+    if (first > SIGNING_LEVEL_MAX || second > SIGNING_LEVEL_MAX) return ST_INVALID_PARAMETER;
+    return first >= second ? ST_OK : ST_INVALID_IMAGE_HASH;
+}
+/* SECURE_SETTING_VALUE_TYPE: Boolean 0, Ulong 1, Binary 2, String 3 */
+static WINAPI NTSTATUS tt_NtQuerySecurityPolicy(const UNICODE_STRING *policy, const UNICODE_STRING *key, const UNICODE_STRING *value_name,
+                                                ULONG type, void *value, ULONG *value_size)
+{
+    NTSTATUS st = 0;
+    std::u16string p, k, v;
+    if (!read_us(policy, p, &st) || !read_us(key, k, &st) || !read_us(value_name, v, &st)) return st;
+    if (type > 3) return ST_INVALID_PARAMETER;
+    ULONG vsz = 0;
+    if (!tt_probe_read_val(value_size, &vsz, &st) || !probe_wr(value_size, sizeof vsz, &st)) return st;
+    if (vsz && !probe_wr(value, vsz, &st)) return st;
+    if (p.empty()) return ST_INVALID_PARAMETER;
+    ULONG zero = 0;
+    memcpy(value_size, &zero, sizeof zero);
+    return ST_NOT_FOUND;
 }
 
 /* ================================================================== RtlCreateUserProcess & RtlWow64* */
@@ -2471,6 +2626,8 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     TT_NTZW(RollbackTransaction),
     TT_NTZW(SetInformationObject),
     TT_NTZW(OpenPrivateNamespace),
+    TT_NTZW(CreatePrivateNamespace),
+    TT_NTZW(DeletePrivateNamespace),
     /* File / EA / Mailslot / Dirwatch / Scatter-Gather / Volume (7) */
     TT_NTZW(CreateMailslotFile),
     TT_NTZW(NotifyChangeDirectoryFile),
@@ -2502,12 +2659,20 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     TT_NTZW(QuerySystemEnvironmentValue),
     TT_NTZW(QuerySystemEnvironmentValueEx),
     TT_NTZW(SetIntervalProfile),
+    TT_NTZW(QueryIntervalProfile),
     TT_NTZW(SetSystemInformation),
     TT_NTZW(SetSystemTime),
     TT_NTZW(SetThreadExecutionState),
     TT_NTZW(ShutdownSystem),
     TT_NTZW(SystemDebugControl),
     TT_NTZW(TraceControl),
+    TT_NTZW(TraceEvent),
+    TT_NTZW(WaitForMultipleObjects32),
+    /* Code Integrity signing levels / secure policy settings (4) */
+    TT_NTZW(GetCachedSigningLevel),
+    TT_NTZW(SetCachedSigningLevel),
+    TT_NTZW(CompareSigningLevels),
+    TT_NTZW(QuerySecurityPolicy),
     /* Rtl* (12) */
     TT_X(RtlCreateUserProcess),
     TT_X(RtlOpenCrossProcessEmulatorWorkConnection),

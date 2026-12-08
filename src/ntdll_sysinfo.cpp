@@ -47,7 +47,8 @@ namespace {
 constexpr DWORD ERROR_PRIVILEGE_NOT_HELD_ = 1314;
 constexpr NTSTATUS ST_SUCCESS = 0, ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
     ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B, ST_INVALID_PARAMETER = (NTSTATUS)0xC000000D,
-    ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002;
+    ST_BUFFER_TOO_SMALL = (NTSTATUS)0xC0000023, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_NOT_IMPLEMENTED = (NTSTATUS)0xC0000002,
+    ST_ACCESS_DENIED = (NTSTATUS)0xC0000022;
 
 template <class F> F api(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
 #define API(var, dll, name, ...) typedef __VA_ARGS__; static void *var##_slot_; name##_t var = (name##_t)tt_cached_builtin(&var##_slot_, dll, #name)
@@ -363,14 +364,21 @@ NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
     return n > room ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
 }
 
+/* a process handle the caller may query (NtQuerySystemInformationEx's process-scoped classes): the current-process
+ * pseudo handle, or a handle granted PROCESS_QUERY_INFORMATION or PROCESS_QUERY_LIMITED_INFORMATION (0x1400), as
+ * Windows' ObReferenceObjectByHandle(PROCESS_QUERY_LIMITED_INFORMATION); token pseudo handles are a type mismatch */
 NTSTATUS process_handle_nt(HANDLE h)
 {
     tt::Ref r;
-    return tt_nt_ref(h, TT_OBJ_PROCESS, r);
+    if (NTSTATUS st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+    if (!tt_process_access_ok(h, 0x1400)) return ST_ACCESS_DENIED;
+    return ST_SUCCESS;
 }
+/* a process handle of any granted rights (the CPU-set calls check their own rights) */
 bool process_handle_ok(HANDLE h)
 {
-    return process_handle_nt(h) == ST_SUCCESS;
+    tt::Ref r;
+    return tt_nt_ref(h, TT_OBJ_PROCESS, r) == ST_SUCCESS;
 }
 
 /* the logical-processor view of the CPU sets: one record per logical processor */
@@ -696,6 +704,7 @@ static WINAPI BOOL tt_GetSystemCpuSetInformation(void *info, ULONG len, ULONG *r
     ULONG need = 0;
     NTSTATUS st = cpu_set_info(process ? process : (HANDLE)(LONG_PTR)-1, info, len, &need);
     if (st == ST_INVALID_HANDLE || st == ST_OBJECT_TYPE_MISMATCH) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (st == ST_ACCESS_DENIED) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (retlen) *retlen = need;
     if (st) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;

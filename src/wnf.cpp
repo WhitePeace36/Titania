@@ -13,6 +13,7 @@
  * Every other state is one that was never written: no data, change stamp 0, and a subscription that never
  * fires. Callbacks run on one Titania thread per process (a Windows thread, as ntdll's WNF worker), in
  * order, after the subscription's stamp: a state changed before the subscription is delivered at once.
+ * NtQueryWnfStateNameInformation answers for these names; NtUpdateWnfStateData writes none (no program may).
  */
 #include "titania.h"
 #include "xwindow.h"
@@ -225,6 +226,63 @@ static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfNotificationWaitForCompletion(void *
 }
 static WINAPI NTSTATUS_ tt_RtlUnsubscribeWnfStateChangeNotification(void *s) { return tt_RtlUnsubscribeWnfNotificationWaitForCompletion(s); }
 
+namespace {
+const NTSTATUS_ ST_INVALID_INFO_CLASS = (NTSTATUS_)0xC0000003, ST_INFO_LENGTH_MISMATCH = (NTSTATUS_)0xC0000004,
+                ST_ACCESS_DENIED = (NTSTATUS_)0xC0000022, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS_)0xC0000034;
+const uint64_t WNF_NAME_XOR = 0x41C64E6DA3BC0074ull;   /* a state name is its fields XORed with this */
+/* the name's lifetime (bits 4-5 of the decoded name): 0 well known (registered by Windows), 1 permanent,
+ * 2 persistent, 3 temporary (made by NtCreateWnfStateName) */
+unsigned name_lifetime(uint64_t state) { return (unsigned)((state ^ WNF_NAME_XOR) >> 4 & 3); }
+bool has_subscriber(uint64_t state)
+{
+    pthread_mutex_lock(&sub_lock);
+    bool any = false;
+    if (subs) for (sub *s : *subs) if (!s->dead && s->state == state) { any = true; break; }
+    pthread_mutex_unlock(&sub_lock);
+    return any;
+}
+} // namespace
+
+/* NtQueryWnfStateNameInformation: WnfInfoStateNameExist (0), WnfInfoSubscribersPresent (1), WnfInfoIsQuiescent (2),
+ * each a ULONG. The one state Titania keeps (the foreground process) exists; every other name was never registered.
+ * Subscribers are this process's (the session's other processes keep their own). */
+static WINAPI NTSTATUS_ tt_NtQueryWnfStateNameInformation(const uint64_t *state, ULONG cls, const void *scope, void *buf, ULONG len)
+{
+    (void)scope;
+    NTSTATUS pst = 0;
+    int64_t state_val = 0;
+    if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
+    if (cls > 2) return ST_INVALID_INFO_CLASS;
+    if (len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
+    if (!tt_probe_write_range(buf, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    bool known = (uint64_t)state_val == WNF_SHEL_FOREGROUND;
+    ULONG v = 0;
+    if (cls == 0) v = known;
+    else if (!known) return ST_OBJECT_NAME_NOT_FOUND;
+    else if (cls == 1) v = has_subscriber((uint64_t)state_val);
+    else v = 1;   /* quiescent: the watcher delivers each change before it waits again */
+    memcpy(buf, &v, sizeof v);
+    return ST_SUCCESS;
+}
+/* NtUpdateWnfStateData: Titania lets programs write no state. The foreground process is the shell's (its descriptor
+ * grants programs no write); a well-known name Titania does not publish is still Windows' own (no write either);
+ * a permanent, persistent or temporary name was never created here (NtCreateWnfStateName). */
+static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const void *buf, ULONG len, const void *type,
+                                                 const void *scope, ULONG match_stamp, ULONG check_stamp)
+{
+    (void)scope; (void)match_stamp; (void)check_stamp;
+    NTSTATUS pst = 0;
+    int64_t state_val = 0;
+    if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
+    if (len > 4096 /* WNF_MAXIMUM_DATA_SIZE */) return ST_INVALID_PARAMETER;
+    if (len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (type && !tt_probe_read_range(type, 16 /* WNF_TYPE_ID: a GUID */, &pst)) return (NTSTATUS_)pst;
+    if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
+    return ST_OBJECT_NAME_NOT_FOUND;
+}
+
 TT_EXPORTS("ntdll", wnf, TT_X(NtQueryWnfStateData), { "ZwQueryWnfStateData", (void *)tt_NtQueryWnfStateData },
+           TT_X(NtQueryWnfStateNameInformation), { "ZwQueryWnfStateNameInformation", (void *)tt_NtQueryWnfStateNameInformation },
+           TT_X(NtUpdateWnfStateData), { "ZwUpdateWnfStateData", (void *)tt_NtUpdateWnfStateData },
            TT_X(RtlSubscribeWnfStateChangeNotification), TT_X(RtlUnsubscribeWnfNotificationWaitForCompletion),
            TT_X(RtlUnsubscribeWnfStateChangeNotification))

@@ -9,7 +9,8 @@
  *   events       NtCreate/Open/Set/Reset/Clear/Pulse/QueryEvent, NtSetEventBoostPriority (with
  *                the previous state)
  *   mutants      NtCreate/Open/Release/QueryMutant; semaphores NtCreate/Open/Release/QuerySemaphore
- *   timers       NtCreate/Open/Set/Cancel/QueryTimer
+ *   timers       NtCreate/Open/Set/Cancel/QueryTimer, NtSetTimerEx; Timer2/IRTimer: NtCreateTimer2,
+ *                NtCreateIRTimer, NtSetTimer2, NtSetIRTimer, NtCancelTimer2
  *   waits        NtSignalAndWaitForSingleObject
  *   keyed events NtCreate/OpenKeyedEvent, NtWaitForKeyedEvent/NtReleaseKeyedEvent (a release
  *                waits for its waiter and the other way round; process-local)
@@ -1536,10 +1537,9 @@ static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA 
 }
 static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
-static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
+static NTSTATUS nt_set_timer_impl(HANDLE h, int64_t due_val, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
 {
-    int64_t due_val = 0; NTSTATUS st = 0;
-    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
+    NTSTATUS st = 0;
     if (prev && !tt_probe_write_range(prev, sizeof(BOOLEAN), &st)) return st;
     KeepLastError keep;
     tt::Ref r; st = typed(h, TT_OBJ_TIMER, r);
@@ -1554,6 +1554,12 @@ static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, v
     if (!swt(h, &local_due, period, apc, ctx, FALSE)) return tt_get_last_error() == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_PARAMETER;
     if (prev) { BOOLEAN b = was ? 1 : 0; memcpy(prev, &b, sizeof b); }
     return resume ? (NTSTATUS)0x40000025 /* STATUS_TIMER_RESUME_IGNORED: no wake from suspend */ : ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtSetTimer(HANDLE h, const LONGLONG *due, void *apc, void *ctx, BOOLEAN resume, LONG period, BOOLEAN *prev)
+{
+    int64_t due_val = 0; NTSTATUS st = 0;
+    if (!tt_probe_read_i64(due, &due_val, &st)) return st;
+    return nt_set_timer_impl(h, due_val, apc, ctx, resume, period, prev);
 }
 static WINAPI NTSTATUS tt_NtCancelTimer(HANDLE h, BOOLEAN *state)
 {
@@ -1674,6 +1680,48 @@ static WINAPI NTSTATUS tt_NtCancelTimer2(HANDLE h, const T2_CANCEL_PARAMETERS_ *
     if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     tt_timer2_cancel(r.get());
     return ST_SUCCESS;
+}
+/* NtSetIRTimer: arms an IRTimer once at DueTime (no period); no DueTime cancels it. DueTime is probed before the
+ * handle, as NtSetTimer2's */
+static WINAPI NTSTATUS tt_NtSetIRTimer(HANDLE h, const LONGLONG *due)
+{
+    int64_t due_val = 0;
+    NTSTATUS st = 0;
+    if (due && !tt_probe_read_i64(due, &due_val, &st)) return st;
+    tt::Ref r;
+    st = typed(h, TT_OBJ_TIMER, r);
+    if (st) return st;
+    if (!r->u.timer.is_ir_timer) return ST_OBJECT_TYPE_MISMATCH;
+    DWORD rights = tt_handle_access(h);
+    if (rights && !(rights & 0x2u /* TIMER_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    if (due) tt_timer2_set(r.get(), due_val, 0);
+    else tt_timer2_cancel(r.get());
+    return ST_SUCCESS;
+}
+/* NtSetTimerEx(TimerSetCoalescableTimer = 0): NtSetTimer with a TIMER_SET_COALESCABLE_TIMER_INFO. The tolerable
+ * delay only lets Windows batch expiries (the timer fires on time here); a WakeContext asks to resume the system,
+ * which NtSetTimer answers with STATUS_TIMER_RESUME_IGNORED. */
+struct TIMER_SET_COALESCABLE_TIMER_INFO_ {
+    alignas(8) LONGLONG DueTime;
+    void *TimerApcRoutine;
+    void *TimerContext;
+    void *WakeContext;           /* COUNTED_REASON_CONTEXT */
+    ULONG Period;                /* ms */
+    ULONG TolerableDelay;        /* ms */
+    BOOLEAN *PreviousState;
+};
+static_assert(sizeof(TIMER_SET_COALESCABLE_TIMER_INFO_) == (TT_64 ? 48 : 32), "TIMER_SET_COALESCABLE_TIMER_INFO size");
+static_assert(offsetof(TIMER_SET_COALESCABLE_TIMER_INFO_, PreviousState) == (TT_64 ? 40 : 28), "TIMER_SET_COALESCABLE_TIMER_INFO layout");
+static WINAPI NTSTATUS tt_NtSetTimerEx(HANDLE h, ULONG cls, void *info, ULONG len)
+{
+    if (cls != 0 /* TimerSetCoalescableTimer */) return ST_INVALID_INFO_CLASS;
+    if (len != sizeof(TIMER_SET_COALESCABLE_TIMER_INFO_)) return ST_INFO_LENGTH_MISMATCH;
+    TIMER_SET_COALESCABLE_TIMER_INFO_ ti;
+    NTSTATUS st = 0;
+    if (!tt_probe_read_val((const TIMER_SET_COALESCABLE_TIMER_INFO_ *)info, &ti, &st)) return st;
+    if (ti.WakeContext && !tt_probe_read_range(ti.WakeContext, 8 /* Version, Flags */, &st)) return st;
+    if (ti.Period > 0x7FFFFFFFu) return ST_INVALID_PARAMETER;
+    return nt_set_timer_impl(h, ti.DueTime, ti.TimerApcRoutine, ti.TimerContext, ti.WakeContext != NULL, (LONG)ti.Period, ti.PreviousState);
 }
 
 /* ================================================================== waits */
@@ -2028,7 +2076,7 @@ TT_EXPORTS("ntdll", ntdll_obj,
     TT_X(NtPulseEvent), TT_X(NtSetEventBoostPriority), TT_X(NtQueryEvent), TT_X(NtCreateMutant), TT_X(NtOpenMutant), TT_X(NtReleaseMutant),
     TT_X(NtQueryMutant), TT_X(NtCreateSemaphore), TT_X(NtOpenSemaphore), TT_X(NtReleaseSemaphore), TT_X(NtQuerySemaphore),
     TT_X(NtCreateTimer), TT_X(NtOpenTimer), TT_X(NtSetTimer), TT_X(NtCancelTimer), TT_X(NtQueryTimer),
-    TT_X(NtCreateTimer2), TT_X(NtCreateIRTimer), TT_X(NtSetTimer2), TT_X(NtCancelTimer2), TT_X(NtSignalAndWaitForSingleObject),
+    TT_X(NtCreateTimer2), TT_X(NtCreateIRTimer), TT_X(NtSetTimer2), TT_X(NtCancelTimer2), TT_X(NtSetIRTimer), TT_X(NtSetTimerEx), TT_X(NtSignalAndWaitForSingleObject),
     TT_X(NtCreateKeyedEvent), TT_X(NtOpenKeyedEvent), TT_X(NtWaitForKeyedEvent), TT_X(NtReleaseKeyedEvent),
     TT_X(NtAlertThreadByThreadId), TT_X(NtWaitForAlertByThreadId),
     { "ZwCreateDirectoryObject", (void *)tt_NtCreateDirectoryObject },
@@ -2046,6 +2094,7 @@ TT_EXPORTS("ntdll", ntdll_obj,
     { "ZwSetTimer", (void *)tt_NtSetTimer }, { "ZwCancelTimer", (void *)tt_NtCancelTimer }, { "ZwQueryTimer", (void *)tt_NtQueryTimer },
     { "ZwCreateTimer2", (void *)tt_NtCreateTimer2 }, { "ZwCreateIRTimer", (void *)tt_NtCreateIRTimer },
     { "ZwSetTimer2", (void *)tt_NtSetTimer2 }, { "ZwCancelTimer2", (void *)tt_NtCancelTimer2 },
+    { "ZwSetIRTimer", (void *)tt_NtSetIRTimer }, { "ZwSetTimerEx", (void *)tt_NtSetTimerEx },
     { "ZwSignalAndWaitForSingleObject", (void *)tt_NtSignalAndWaitForSingleObject }, { "ZwCreateKeyedEvent", (void *)tt_NtCreateKeyedEvent },
     { "ZwOpenKeyedEvent", (void *)tt_NtOpenKeyedEvent }, { "ZwWaitForKeyedEvent", (void *)tt_NtWaitForKeyedEvent },
     { "ZwReleaseKeyedEvent", (void *)tt_NtReleaseKeyedEvent })

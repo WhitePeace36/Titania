@@ -1599,15 +1599,13 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     struct SID_ATTR_LB_ { void *Sid; DWORD Attributes; };
     if (cap_count) {
         size_t cap_bytes = 0;
-        if (!tt::checked_mul((size_t)cap_count, sizeof(SID_ATTR_LB_), &cap_bytes) ||
-            !caps || !tt_probe_read_range(caps, cap_bytes, &pst))
-            return (NTSTATUS_S)0xC0000005;
+        if (!caps || !tt::checked_mul((size_t)cap_count, sizeof(SID_ATTR_LB_), &cap_bytes)) return (NTSTATUS_S)0xC0000005;
+        if (!tt_probe_read_range(caps, cap_bytes, &pst)) return (NTSTATUS_S)pst;   /* a guard page keeps its status */
     }
     if (handle_count) {
         size_t h_bytes = 0;
-        if (!tt::checked_mul((size_t)handle_count, sizeof(HANDLE), &h_bytes) ||
-            !handles || !tt_probe_read_range(handles, h_bytes, &pst))
-            return (NTSTATUS_S)0xC0000005;
+        if (!handles || !tt::checked_mul((size_t)handle_count, sizeof(HANDLE), &h_bytes)) return (NTSTATUS_S)0xC0000005;
+        if (!tt_probe_read_range(handles, h_bytes, &pst)) return (NTSTATUS_S)pst;
     }
     DWORD err;
     token *src = token_of(base_token, 0x2 /* TOKEN_DUPLICATE */, &err);
@@ -1656,9 +1654,9 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
         constexpr size_t goff = offsetof(TOK_GRPS_T_, g);
         size_t gbytes = 0;
         if (gcnt && (!tt::checked_mul((size_t)gcnt, sizeof(SID_ATTR_T_), &gbytes) ||
-                     !tt::checked_add(goff, gbytes, &gbytes) ||
-                     !tt_probe_read_range(groups, gbytes, &pst)))
+                     !tt::checked_add(goff, gbytes, &gbytes)))
             return (NTSTATUS_S)0xC0000005;
+        if (gcnt && !tt_probe_read_range(groups, gbytes, &pst)) return (NTSTATUS_S)pst;   /* a guard page keeps its status */
     }
     if (privs) {
         if (!tt_probe_read_range(privs, sizeof(DWORD), &pst)) return (NTSTATUS_S)pst;
@@ -1666,9 +1664,9 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
         memcpy(&pcnt, privs, sizeof pcnt);
         size_t pbytes = 0;
         if (pcnt && (!tt::checked_mul((size_t)pcnt, 12u, &pbytes) ||
-                     !tt::checked_add((size_t)4u, pbytes, &pbytes) ||
-                     !tt_probe_read_range(privs, pbytes, &pst)))
+                     !tt::checked_add((size_t)4u, pbytes, &pbytes)))
             return (NTSTATUS_S)0xC0000005;
+        if (pcnt && !tt_probe_read_range(privs, pbytes, &pst)) return (NTSTATUS_S)pst;
     }
 
     obj_attrs_ oa_copy = {};
@@ -1718,6 +1716,39 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     return 0;
 }
 
+/* NtQuerySecurityAttributesToken: the token's claim attributes (all of them, or those named) as a
+ * TOKEN_SECURITY_ATTRIBUTES_INFORMATION (version 1). Titania's tokens carry no security attributes: the answer is
+ * an empty set, whatever the names. TOKEN_QUERY; -1/-2 and non-token handles are STATUS_OBJECT_TYPE_MISMATCH. */
+struct TOKEN_SECURITY_ATTRIBUTES_INFORMATION_ { USHORT Version, Reserved; ULONG AttributeCount; void *pAttributeV1; };
+static_assert(sizeof(TOKEN_SECURITY_ATTRIBUTES_INFORMATION_) == (TT_64 ? 16 : 12), "TOKEN_SECURITY_ATTRIBUTES_INFORMATION size");
+static WINAPI NTSTATUS_S tt_NtQuerySecurityAttributesToken(HANDLE token_h, const UNICODE_STRING *names, ULONG count,
+                                                           void *buf, ULONG len, ULONG *ret_len)
+{
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(ret_len, sizeof(ULONG), &pst)) return (NTSTATUS_S)pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_S)pst;
+    if (count) {
+        size_t bytes = 0;
+        if (!names || !tt::checked_mul((size_t)count, sizeof(UNICODE_STRING), &bytes)) return (NTSTATUS_S)0xC0000005;
+        if (!tt_probe_read_range(names, bytes, &pst)) return (NTSTATUS_S)pst;
+        for (ULONG i = 0; i < count; i++) {
+            UNICODE_STRING u;
+            memcpy(&u, names + i, sizeof u);
+            if (u.Length && !tt_probe_read_range(u.Buffer, u.Length, &pst)) return (NTSTATUS_S)pst;
+        }
+    }
+    DWORD err;
+    token *k = token_of(token_h, 0x8 /* TOKEN_QUERY */, &err);
+    if (!k) return token_err_to_nt(token_h, err);
+    token_unref(k);
+    ULONG need = sizeof(TOKEN_SECURITY_ATTRIBUTES_INFORMATION_);
+    memcpy(ret_len, &need, sizeof need);
+    if (len < need) return (NTSTATUS_S)0xC0000023;   /* STATUS_BUFFER_TOO_SMALL */
+    TOKEN_SECURITY_ATTRIBUTES_INFORMATION_ info = { 1 /* TOKEN_SECURITY_ATTRIBUTES_INFORMATION_VERSION_V1 */, 0, 0, nullptr };
+    memcpy(buf, &info, sizeof info);
+    return 0;
+}
+
 TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivilegesToken), TT_X(RtlAdjustPrivilege), TT_X(RtlAcquirePrivilege), TT_X(RtlReleasePrivilege),
     TT_X(NtAccessCheck), TT_X(NtAccessCheckByType), TT_X(NtPrivilegeCheck), TT_X(NtSetSecurityObject), TT_X(NtQuerySecurityObject),
     TT_X(NtAccessCheckAndAuditAlarm), TT_X(NtAccessCheckByTypeAndAuditAlarm), TT_X(NtCloseObjectAuditAlarm),
@@ -1729,7 +1760,8 @@ TT_EXPORTS("ntdll", security_nt, TT_X(NtDuplicateToken), TT_X(NtAdjustPrivileges
     { "ZwAccessCheckAndAuditAlarm", (void *)tt_NtAccessCheckAndAuditAlarm }, { "ZwAccessCheckByTypeAndAuditAlarm", (void *)tt_NtAccessCheckByTypeAndAuditAlarm },
     { "ZwCloseObjectAuditAlarm", (void *)tt_NtCloseObjectAuditAlarm }, { "ZwAdjustGroupsToken", (void *)tt_NtAdjustGroupsToken },
     { "ZwSetInformationToken", (void *)tt_NtSetInformationToken }, { "ZwCreateLowBoxToken", (void *)tt_NtCreateLowBoxToken },
-    { "ZwCreateToken", (void *)tt_NtCreateToken }, { "ZwImpersonateAnonymousToken", (void *)tt_NtImpersonateAnonymousToken })
+    { "ZwCreateToken", (void *)tt_NtCreateToken }, { "ZwImpersonateAnonymousToken", (void *)tt_NtImpersonateAnonymousToken },
+    TT_X(NtQuerySecurityAttributesToken), { "ZwQuerySecurityAttributesToken", (void *)tt_NtQuerySecurityAttributesToken })
 TT_EXPORTS("netapi32", netapi32_sec, { "NetpDeleteSecurityObject", (void *)tt_RtlDeleteSecurityObject })
 
 /* ------------------------------------------------------------------ hardware profile, shutdown */

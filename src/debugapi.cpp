@@ -680,6 +680,9 @@ bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this)
 }
 /* CreateProcess: whether the child is debugged along with us (we are, by DEBUG_PROCESS, and it is not a debugger's own) */
 bool tt_dbg_inherited(DWORD flags) { return !(flags & 3) && __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 && !no_inherit; }
+/* NtQueryPortInformationProcess: nonzero while this process has a debug port (a Windows debugger attached through
+ * the debugger API, as ProcessDebugPort reports it); a Linux tracer is no port. No argument, no handle. */
+static WINAPI ULONG tt_NtQueryPortInformationProcess(void) { return __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 ? 1u : 0u; }
 
 /* ================================================================== the debugger & NT debug objects */
 
@@ -1938,7 +1941,8 @@ TT_EXPORTS("ntdll", debugapi_ntdll,
     TT_X(DbgUiConvertStateChangeStructure), TT_X(DbgUiConvertStateChangeStructureEx),
     TT_X(DbgUiIssueRemoteBreakin), TT_X(DbgUiRemoteBreakin), TT_X(DbgUserBreakPoint), TT_X(DbgBreakPoint),
     TT_X(NtCreateDebugObject), TT_X(NtDebugActiveProcess), TT_X(NtRemoveProcessDebug),
-    TT_X(NtSetInformationDebugObject), TT_X(NtWaitForDebugEvent), TT_X(NtDebugContinue),
+    TT_X(NtSetInformationDebugObject), TT_X(NtWaitForDebugEvent), TT_X(NtDebugContinue), TT_X(NtQueryPortInformationProcess),
+    { "ZwQueryPortInformationProcess", (void *)tt_NtQueryPortInformationProcess },
     { "ZwCreateDebugObject", (void *)tt_NtCreateDebugObject },
     { "ZwDebugActiveProcess", (void *)tt_NtDebugActiveProcess },
     { "ZwRemoveProcessDebug", (void *)tt_NtRemoveProcessDebug },
