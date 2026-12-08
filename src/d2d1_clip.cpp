@@ -23,7 +23,7 @@ namespace d2d {
 namespace {
 constexpr int GRID_BITS = 50;
 constexpr int64_t GRID_MAX = 1LL << GRID_BITS;
-constexpr size_t MAX_PIECES = MAX_CLIP_POINTS;   /* edges after cutting: about 100 MB */
+constexpr size_t MAX_PIECES = MAX_CLIP_POINTS;   /* edges after cutting */
 constexpr uint64_t MAX_WORK = 1ull << 30;        /* about a second */
 constexpr int MAX_ROUNDS = 64;
 constexpr uint32_t NONE = ~0u;

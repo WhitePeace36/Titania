@@ -272,7 +272,7 @@ void flatten(const Path &p, const Mat &m, float tol, std::vector<Poly> &out, boo
 /* boolean operations (src/d2d1_clip.cpp). The result: closed loops that do not cross themselves or each other,
  * holes turning the other way, so both fill modes give the same area. D2DERR_BAD_NUMBER: a point is not
  * finite; E_OUTOFMEMORY: too many points or crossings */
-constexpr size_t MAX_CLIP_POINTS = 1u << 21;
+constexpr size_t MAX_CLIP_POINTS = 1u << 20;
 struct Filled { std::vector<Poly> polys; bool nonzero = false; };
 HRESULT combine(const Filled &a, const Filled *b, UINT32 mode, std::vector<Poly> &out);   /* b NULL: a alone (union) */
 HRESULT compare(const Filled &a, const Filled &b, UINT32 *relation);   /* D2D1_GEOMETRY_RELATION of a to b */

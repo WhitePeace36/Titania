@@ -205,7 +205,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
 - **Boolean operations** (`d2d1_clip.cpp`: `CombineWithGeometry`, `Outline`, `CompareWithGeometry`, `Tessellate`): the flattened figures
   go onto an integer grid (51 bits) with exact orientation tests, edges are cut until they only meet in end
   points, a sweep labels them with both winding numbers, and the edges around the result are followed into
-  simple loops. `Tessellate` cuts the result into x-monotone pieces and those into triangles, without new points. The result has lines only (no Beziers). Limits: 2^21 edges after cutting and about a second of
+  simple loops. `Tessellate` cuts the result into x-monotone pieces and those into triangles, without new points. The result has lines only (no Beziers). Limits: 2^20 edges after cutting and about a second of
   comparisons, then `E_OUTOFMEMORY`; a point that is not finite is `D2DERR_BAD_NUMBER`. Tested in `tests/d2d1_geom.c`.
 - **Fast paths**: axis-aligned rectangles, rounded rectangles and ellipses (under scale and
   translation) skip the mask: the pixel shader computes their coverage from a distance to the
