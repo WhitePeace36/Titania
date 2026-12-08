@@ -143,6 +143,7 @@ static void parse_libraryfolders_vdf(const std::string &path, std::vector<std::s
     if (!ok) return;
 
     auto add_unique = [&](std::string v) {
+        if (out.size() >= 64) return;
         while (v.size() > 1 && v.back() == '/') v.pop_back();
         if (v.empty() || v[0] != '/') return;
         for (const auto &e : out) if (e == v) return;

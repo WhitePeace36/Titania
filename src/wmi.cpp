@@ -529,7 +529,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         std::sort(nics.begin(), nics.end(), [](const nic &a, const nic &b) { return a.physical != b.physical ? a.physical : a.key != b.key ? a.key < b.key : a.name < b.name; });
         struct ifaddrs *ifas = nullptr;
         bool is_cfg = ieq(cls, "Win32_NetworkAdapterConfiguration");
-        if (is_cfg) getifaddrs(&ifas);
+        if (is_cfg && getifaddrs(&ifas) != 0) ifas = nullptr;
         int pos = 0, eth_idx = 0, wifi_idx = 0;
         for (auto &ni : nics) {
             const std::string &n = ni.name;
@@ -1329,20 +1329,30 @@ static void fill_variant(const prop &p, VARIANT *v)
     if (p.cim == (CIM_STRING | CIM_FLAG_ARRAY)) {
         typedef SAFEARRAY *(WINAPI *sacv_t)(USHORT, LONG, ULONG);
         typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
-        static void *c_slot = nullptr, *p_slot = nullptr;
+        typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
+        static void *c_slot = nullptr, *p_slot = nullptr, *d_slot = nullptr;
         auto create = (sacv_t)tt_cached_builtin(&c_slot, "oleaut32", "SafeArrayCreateVector");
         auto put = (sape_t)tt_cached_builtin(&p_slot, "oleaut32", "SafeArrayPutElement");
-        if (create && put) {
+        auto destroy = (sad_t)tt_cached_builtin(&d_slot, "oleaut32", "SafeArrayDestroy");
+        if (create && put && destroy) {
             SAFEARRAY *sa = create(VT_BSTR, 0, (ULONG)p.strs.size());
             if (sa) {
+                bool ok = true;
                 for (LONG idx = 0; idx < (LONG)p.strs.size(); idx++) {
                     BSTR bs = bstr_u8(p.strs[(size_t)idx]);
-                    put(sa, &idx, bs);
-                    if (bs) tt_SysFreeString(bs);
+                    if (!bs || put(sa, &idx, bs) < 0) {
+                        if (bs) tt_SysFreeString(bs);
+                        destroy(sa);
+                        ok = false;
+                        break;
+                    }
+                    tt_SysFreeString(bs);
                 }
-                v->vt = VT_ARRAY | VT_BSTR;
-                v->parray = sa;
-                return;
+                if (ok) {
+                    v->vt = VT_ARRAY | VT_BSTR;
+                    v->parray = sa;
+                    return;
+                }
             }
         }
         v->vt = VT_NULL;

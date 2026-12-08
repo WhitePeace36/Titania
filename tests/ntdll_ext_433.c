@@ -820,9 +820,9 @@ static void test_ntdll_subsystems(void)
             /* NULL / unreadable len pointer -> STATUS_ACCESS_VIOLATION */
             CHECK(pESEVX(1, NULL, NULL) == (NTSTATUS)0xC0000005, "523 NtESEVX NULL len -> ACCESS_VIOLATION");
             CHECK(pESEVX(1, NULL, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 NtESEVX bad len -> ACCESS_VIOLATION");
-            /* NULL or bad buf with non-zero len -> STATUS_ACCESS_VIOLATION */
+            /* NULL buf with nonzero len is a size-query pattern (reaches privilege check); bad non-NULL buf -> ACCESS_VIOLATION */
             elen = 64;
-            CHECK(pESEVX(1, NULL, &elen) == (NTSTATUS)0xC0000005, "523 NtESEVX NULL buf nonzero len -> ACCESS_VIOLATION");
+            CHECK(pESEVX(1, NULL, &elen) == (NTSTATUS)0xC0000061, "523 NtESEVX NULL buf nonzero len -> PRIVILEGE_NOT_HELD");
             CHECK(pESEVX(1, (void *)(uintptr_t)0x1000, &elen) == (NTSTATUS)0xC0000005, "523 NtESEVX bad buf -> ACCESS_VIOLATION");
             /* Invalid info_class -> STATUS_INVALID_PARAMETER */
             elen = 0;

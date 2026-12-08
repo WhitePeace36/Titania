@@ -125,7 +125,12 @@ bool read_text(const std::string &path, std::string &out)
     if (ok) {
         out.resize((size_t)st.st_size);
         size_t got = 0;
-        while (got < out.size()) { ssize_t r = read(fd, &out[got], out.size() - got); if (r <= 0) break; got += (size_t)r; }
+        while (got < out.size()) {
+            ssize_t r = read(fd, &out[got], out.size() - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
         ok = got == out.size();
     }
     close(fd);
@@ -173,14 +178,15 @@ std::string steam_app_dir(const char *appid, int kind)
         add_to(steam_roots, h + "/.var/app/com.valvesoftware.Steam/data/Steam");
     }
     for (const std::string &steam : steam_roots) {
-        std::string text;
-        if (!is_dir(steam + "/steamapps")) continue;
-        add_to(libs, steam);
-        if (read_text(steam + "/steamapps/libraryfolders.vdf", text))
-            for (const kv_pair &p : parse_kv(text))
-                /* current layout: "<n>" { "path" "/lib" ... }; before 2021: "<n>" "/lib" at depth 1 (review 88 L5) */
-                if ((p.depth == 2 && !strcasecmp(p.key.c_str(), "path")) || (p.depth == 1 && !p.key.empty() && p.key.find_first_not_of("0123456789") == std::string::npos))
-                    if (!p.value.empty() && p.value[0] == '/') add_to(libs, p.value);
+        if (is_dir(steam + "/steamapps")) add_to(libs, steam);
+        for (const char *vdf : { "/steamapps/libraryfolders.vdf", "/config/libraryfolders.vdf" }) {
+            std::string text;
+            if (read_text(steam + vdf, text))
+                for (const kv_pair &p : parse_kv(text))
+                    /* current layout: "<n>" { "path" "/lib" ... }; before 2021: "<n>" "/lib" at depth 1 (review 88 L5) */
+                    if ((p.depth == 2 && !strcasecmp(p.key.c_str(), "path")) || (p.depth == 1 && !p.key.empty() && p.key.find_first_not_of("0123456789") == std::string::npos))
+                        if (!p.value.empty() && p.value[0] == '/') add_to(libs, p.value);
+        }
     }
     for (const std::string &lib : libs) {
         std::string text, dir; bool installed = false;

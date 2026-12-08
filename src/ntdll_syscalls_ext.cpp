@@ -1876,7 +1876,7 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
     ULONG blen = 0;
     if (!tt_probe_read_val(len, &blen, &st)) return st;
     if (!tt_probe_write_range(len, sizeof *len, &st)) return st;
-    if (blen && !tt_probe_write_range(buf, blen, &st)) return st;
+    if (buf && blen && !tt_probe_write_range(buf, blen, &st)) return st;
     if (info_class != 1 && info_class != 2) return ST_INVALID_PARAMETER;
     if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
 
@@ -1909,17 +1909,22 @@ static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class,
         ULONG attr_v = 0;
         std::vector<BYTE> val_bytes;
         if (info_class == 2) {
-            std::string full = std::string("/sys/firmware/efi/efivars/") + fn;
-            int fd = open(full.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            int fd = openat(dirfd(d), fn, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             if (fd < 0) { free(wn); continue; }
             struct stat fst{};
             bool ok = fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 4 && fst.st_size <= 65536;
             if (ok) {
                 std::vector<BYTE> raw((size_t)fst.st_size);
-                ssize_t nr = read(fd, raw.data(), raw.size());
-                if (nr >= 4) {
+                size_t got = 0;
+                while (got < raw.size()) {
+                    ssize_t nr = read(fd, raw.data() + got, raw.size() - got);
+                    if (nr < 0 && errno == EINTR) continue;
+                    if (nr <= 0) break;
+                    got += (size_t)nr;
+                }
+                if (got >= 4) {
                     memcpy(&attr_v, raw.data(), 4);
-                    if (nr > 4) val_bytes.assign(raw.begin() + 4, raw.begin() + nr);
+                    if (got > 4) val_bytes.assign(raw.begin() + 4, raw.begin() + got);
                 } else {
                     ok = false;
                 }
