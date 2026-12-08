@@ -38,7 +38,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
  *             explicit sync that swapchain reports VK_SUBOPTIMAL_KHR, and the new one works
  *   leave     the owner stops presenting itself while the other process's swapchain runs: where it
  *             was not offered explicit sync because of that, it reports VK_SUBOPTIMAL_KHR and the
- *             new swapchain is explicitly synchronised
+ *             new swapchain is explicitly synchronised; without explicit sync it stays VK_SUCCESS
  *   lastframe the presenter shows three frames and then nothing more (a static page) while the
  *             owner presents itself: the last one is kept and shown when the owner stops
  *   ahead     the presenter acquires a second image before it presents the first, on a swapchain of
@@ -375,15 +375,21 @@ static int remote_parent(int frames, HWND hwnd, const char *mode)
     if (!strcmp(mode, "leave")) {
         struct owner_vk o;
         if (!hook || owner_present(hwnd, &o, 1)) { printf("VKCLEAR REMOTE FAIL (the owner cannot present into its window)\n"); return 1; }
-        int blocked = hook(5, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, NULL, 0);
+        /* the owner's presenter keeps the other process's frames back on every compositor; only where explicit sync
+         * exists does a new swapchain gain it when the presenter leaves. Without it (Weston) the old one is as good
+         * as a new one and must stay VK_SUCCESS */
+        if (hook(5, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, NULL, 0) != 1) { printf("VKCLEAR REMOTE FAIL (the owner's presenter does not block the window)\n"); return 1; }
+        int syncs = hook(7, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        if (syncs < 0) { printf("VKCLEAR REMOTE FAIL (no TitaniaDmabufTest 7)\n"); return 1; }
+        printf("leave: explicit sync %s\n", syncs ? "is there: VK_SUBOPTIMAL_KHR expected" : "is not there: no VK_SUBOPTIMAL_KHR expected");
         HANDLE child = NULL;
-        code = remote_child(1000000, hwnd, blocked == 1 ? "leave" : "leavequiet", 1500, &child);
+        code = remote_child(1000000, hwnd, syncs ? "leave" : "leavequiet", 1500, &child);
         if (code || WaitForSingleObject(child, 0) == WAIT_OBJECT_0) { printf("VKCLEAR REMOTE FAIL (the presenting process ended early)\n"); return 1; }
         owner_done(&o);
         printf("the owner does not present into its window any more\n"); fflush(stdout);
         code = wait_child(child);
         /* the swapchain made after VK_SUBOPTIMAL_KHR is the newest channel: it has explicit sync now */
-        if (!code && blocked == 1 && (hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9) != 0 || !info[2])) { printf("the new swapchain is not explicitly synchronised\n"); code = 1; }
+        if (!code && syncs && (hook(4, NULL, (UINT)(ULONG_PTR)hwnd, NULL, 0, NULL, 0, info, 9) != 0 || !info[2])) { printf("the new swapchain is not explicitly synchronised\n"); code = 1; }
         printf("%s (presenting process exit code %lu)\n", code ? "VKCLEAR REMOTE FAIL" : "VKCLEAR REMOTE OK", code);
         DestroyWindow(hwnd);
         return code ? 1 : 0;

@@ -686,7 +686,9 @@ static WINAPI int64_t tt_TitaniaXembedTest(HWND top, int x, int y, uint64_t *out
  *   what 5: 1 if a presenter of this process on window (HWND)size keeps other processes' frames from
  *           being committed, else 0
  *   what 6: SO_SNDBUF = na for the live channels to window (HWND)size (a presenter's socket that is
- *           full soon) */
+ *           full soon)
+ *   what 7: 1 if this process can offer explicit sync at all (the compositor has linux-drm-syncobj-v1 and
+ *           TITANIA_EXPLICIT_SYNC is not 0), whatever presents on a window now, else 0 */
 static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, const void *a, UINT na, const void *b, UINT nb, void *out, int max)
 {
     if (!test_hooks_on()) return -1;
@@ -695,6 +697,7 @@ static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, c
     if (what == 4) return out && max >= 9 && tt_xp_owner_info((HWND)(uintptr_t)size, (uint64_t *)out) ? 0 : -1;
     if (what == 5) { tt_window *w = tt_window_get((HWND)(uintptr_t)size); return w ? tt_wl_remote_blocked(w) : -1; }
     if (what == 6) return tt_xp_owner_sndbuf((HWND)(uintptr_t)size, (int)na) ? 0 : -1;
+    if (what == 7) return tt_xp_explicit_sync() && tt_wl_syncobj_available();
     if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (what == 1 && (max < 0 || (UINT)max < na)) || (what == 3 && !b)) return -1;
     static tt_xp_formats f;
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
