@@ -82,7 +82,7 @@ static void test_export_resolution(void)
         "ConvertBetweenAuxiliaryCounterAndPerformanceCounter", "CreateDirectoryObject",
         "CreateLowBoxToken", "CreateMailslotFile", "CreatePagingFile", "CreatePort",
         "CreateSymbolicLinkObject", "CreateThread", "CreateToken", "CreateTransaction",
-        "DisplayString", "GetNlsSectionPtr", "ImpersonateAnonymousToken",
+        "DisplayString", "EnumerateSystemEnvironmentValuesEx", "GetNlsSectionPtr", "ImpersonateAnonymousToken",
         "ImpersonateClientOfPort", "InitializeNlsFiles", "InitiatePowerAction",
         "ListenPort", "LoadDriver", "MakePermanentObject", "MakeTemporaryObject",
         "NotifyChangeDirectoryFile", "OpenIoCompletion", "OpenPrivateNamespace",
@@ -807,6 +807,63 @@ static void test_ntdll_subsystems(void)
     UNICODE_STRING trav_us = { (USHORT)(wcslen(trav_nm) * 2), (USHORT)(wcslen(trav_nm) * 2 + 2), trav_nm };
     GUID zero_g = { 0 }; ULONG ev_len = 16; BYTE ev_buf[16];
     CHECK(pQSEVX(&trav_us, &zero_g, ev_buf, &ev_len, NULL) == (NTSTATUS)0xC000000D, "H2 NtQuerySystemEnvironmentValueEx traversal rejected");
+
+    /* Topic 523: NtEnumerateSystemEnvironmentValuesEx / ZwEnumerateSystemEnvironmentValuesEx */
+    {
+        typedef NTSTATUS (WINAPI *esevx_t)(ULONG, void *, ULONG *);
+        esevx_t pESEVX = (esevx_t)GetProcAddress(nt, "NtEnumerateSystemEnvironmentValuesEx");
+        esevx_t pZwESEVX = (esevx_t)GetProcAddress(nt, "ZwEnumerateSystemEnvironmentValuesEx");
+        CHECK(pESEVX != NULL && pZwESEVX != NULL, "523 Nt/ZwEnumerateSystemEnvironmentValuesEx exported");
+        if (pESEVX && pZwESEVX) {
+            ULONG elen = 0;
+            BYTE ebuf[64] = { 0 };
+            /* NULL / unreadable len pointer -> STATUS_ACCESS_VIOLATION */
+            CHECK(pESEVX(1, NULL, NULL) == (NTSTATUS)0xC0000005, "523 NtESEVX NULL len -> ACCESS_VIOLATION");
+            CHECK(pESEVX(1, NULL, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 NtESEVX bad len -> ACCESS_VIOLATION");
+            /* NULL or bad buf with non-zero len -> STATUS_ACCESS_VIOLATION */
+            elen = 64;
+            CHECK(pESEVX(1, NULL, &elen) == (NTSTATUS)0xC0000005, "523 NtESEVX NULL buf nonzero len -> ACCESS_VIOLATION");
+            CHECK(pESEVX(1, (void *)(uintptr_t)0x1000, &elen) == (NTSTATUS)0xC0000005, "523 NtESEVX bad buf -> ACCESS_VIOLATION");
+            /* Invalid info_class -> STATUS_INVALID_PARAMETER */
+            elen = 0;
+            CHECK(pESEVX(0, NULL, &elen) == (NTSTATUS)0xC000000D, "523 NtESEVX class 0 -> INVALID_PARAMETER");
+            CHECK(pESEVX(3, ebuf, &elen) == (NTSTATUS)0xC000000D, "523 NtESEVX class 3 -> INVALID_PARAMETER");
+            /* Valid info_class (1 & 2) without SeSystemEnvironmentPrivilege -> STATUS_PRIVILEGE_NOT_HELD */
+            elen = 0;
+            CHECK(pESEVX(1, NULL, &elen) == (NTSTATUS)0xC0000061, "523 NtESEVX class 1 -> PRIVILEGE_NOT_HELD");
+            elen = sizeof ebuf;
+            CHECK(pZwESEVX(2, ebuf, &elen) == (NTSTATUS)0xC0000061, "523 ZwESEVX class 2 -> PRIVILEGE_NOT_HELD");
+        }
+    }
+
+    /* Topic 523: NtQuerySystemInformation classes 140 (SystemBootLogoInformation) & 159 (SystemHypervisorDetailInformation) */
+    {
+        typedef NTSTATUS (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
+        qsi_t pQSI = (qsi_t)GetProcAddress(nt, "NtQuerySystemInformation");
+        CHECK(pQSI != NULL, "523 NtQuerySystemInformation exported");
+        if (pQSI) {
+            /* Class 140: SystemBootLogoInformation (8 bytes) */
+            ULONG rlen = 0;
+            ULONG logo[2] = { 0xdeadbeefu, 0xcafebabeu };
+            CHECK(pQSI(140, NULL, 0, &rlen) == (NTSTATUS)0xC0000004 && rlen == 8, "523 QSI(140) size query");
+            CHECK(pQSI(140, logo, 4, &rlen) == (NTSTATUS)0xC0000004 && rlen == 8, "523 QSI(140) short buf");
+            CHECK(pQSI(140, (void *)(uintptr_t)0x1000, 8, &rlen) == (NTSTATUS)0xC0000005, "523 QSI(140) bad buf");
+            CHECK(pQSI(140, logo, 8, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 QSI(140) bad ret");
+            rlen = 0;
+            CHECK(pQSI(140, logo, 8, &rlen) == 0 && rlen == 8 && logo[0] == 0 && logo[1] == 0, "523 QSI(140) success");
+
+            /* Class 159: SystemHypervisorDetailInformation (112 bytes) */
+            BYTE hv[112];
+            memset(hv, 0xA5, sizeof hv);
+            rlen = 0;
+            CHECK(pQSI(159, NULL, 0, &rlen) == (NTSTATUS)0xC0000004 && rlen == 112, "523 QSI(159) size query");
+            CHECK(pQSI(159, hv, 64, &rlen) == (NTSTATUS)0xC0000004 && rlen == 112, "523 QSI(159) short buf");
+            CHECK(pQSI(159, (void *)(uintptr_t)0x1000, 112, &rlen) == (NTSTATUS)0xC0000005, "523 QSI(159) bad buf");
+            CHECK(pQSI(159, hv, 112, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 QSI(159) bad ret");
+            rlen = 999;
+            CHECK(pQSI(159, hv, 112, &rlen) == (NTSTATUS)0xC0000002 && rlen == 0, "523 QSI(159) bare-metal NOT_IMPLEMENTED");
+        }
+    }
 
     /* M2: NtSetSystemTime INT64_MIN rejected cleanly */
     typedef NTSTATUS (WINAPI *sst_t)(const LARGE_INTEGER *, LARGE_INTEGER *);

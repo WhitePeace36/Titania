@@ -157,19 +157,30 @@ std::vector<kv_pair> parse_kv(const std::string &s)
 std::string steam_app_dir(const char *appid, int kind)
 {
     const char *home = getenv("HOME");
-    if (!home || home[0] != '/') return "";
-    std::string h = home;
-    std::vector<std::string> libs;
-    auto add = [&libs](const std::string &l) { for (auto &x : libs) if (x == l) return; libs.push_back(l); };
-    for (const std::string &steam : { h + "/.local/share/Steam", h + "/.steam/root", h + "/.steam/steam", h + "/.var/app/com.valvesoftware.Steam/data/Steam" }) {
+    std::string h = (home && home[0] == '/') ? home : "";
+    std::vector<std::string> steam_roots, libs;
+    auto add_to = [](std::vector<std::string> &v, std::string l) {
+        while (l.size() > 1 && l.back() == '/') l.pop_back();
+        if (l.empty() || l[0] != '/') return;
+        for (auto &x : v) if (x == l) return;
+        v.push_back(std::move(l));
+    };
+    if (const char *sc = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH"); sc && *sc) add_to(steam_roots, sc);
+    if (!h.empty()) {
+        add_to(steam_roots, h + "/.local/share/Steam");
+        add_to(steam_roots, h + "/.steam/root");
+        add_to(steam_roots, h + "/.steam/steam");
+        add_to(steam_roots, h + "/.var/app/com.valvesoftware.Steam/data/Steam");
+    }
+    for (const std::string &steam : steam_roots) {
         std::string text;
         if (!is_dir(steam + "/steamapps")) continue;
-        add(steam);
+        add_to(libs, steam);
         if (read_text(steam + "/steamapps/libraryfolders.vdf", text))
             for (const kv_pair &p : parse_kv(text))
                 /* current layout: "<n>" { "path" "/lib" ... }; before 2021: "<n>" "/lib" at depth 1 (review 88 L5) */
                 if ((p.depth == 2 && !strcasecmp(p.key.c_str(), "path")) || (p.depth == 1 && !p.key.empty() && p.key.find_first_not_of("0123456789") == std::string::npos))
-                    if (!p.value.empty() && p.value[0] == '/') add(p.value);
+                    if (!p.value.empty() && p.value[0] == '/') add_to(libs, p.value);
     }
     for (const std::string &lib : libs) {
         std::string text, dir; bool installed = false;

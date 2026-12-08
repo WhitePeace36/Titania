@@ -199,11 +199,32 @@ int main(int argc, char **argv)
         if (fails) return 1;
         return argc > 2 ? atoi(argv[2]) : 0;
     } else if (!strcmp(argv[1], "load-fails") && argc > 2) {
-        /* re-check N3: a Windows Steam client that could not be redirected (no lsteamclient) keeps failing on an import
-         * DLL Titania lacks instead of running its real code on stubs */
+        /* re-check N3 + Topic 523: a Windows Steam client that could not be redirected (no lsteamclient) keeps
+         * failing cleanly on its missing import (tier0_s64.dll) with ERROR_MOD_NOT_FOUND instead of rewriting
+         * tier0_s64.dll to ntdll.dll stubs or running DllMain. */
+        SetEnvironmentVariableA("TT_STEAMCLIENT_DLLMAIN", NULL);
         SetLastError(0xdeadbeef);
         HMODULE m = LoadLibraryA(argv[2]);
-        CHECK(!m && GetLastError() != 0xdeadbeef);
+        DWORD err = GetLastError();
+        char dm[16] = "";
+        CHECK(!m && err == ERROR_MOD_NOT_FOUND, "m=%p err=%lu", (void *)m, err);
+        CHECK(GetEnvironmentVariableA("TT_STEAMCLIENT_DLLMAIN", dm, sizeof dm) == 0, "DllMain ran: %s", dm);
+    } else if (!strcmp(argv[1], "load-dll-dir") && argc > 2) {
+        /* Topic 523: LoadLibraryExA with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x100) on a full path must still
+         * find Proton's lsteamclient.dll when redirecting steamclient(64).dll. */
+        char full[MAX_PATH] = "";
+        DWORD n = GetFullPathNameA(argv[2], sizeof full, full, NULL);
+        CHECK(n > 0 && n < sizeof full, "GetFullPathNameA(%s) failed", argv[2]);
+        SetEnvironmentVariableA("TT_STEAMCLIENT_DLLMAIN", NULL);
+        HMODULE m = LoadLibraryExA(full, NULL, 0x00000100 /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR */);
+        CHECK(m != NULL, "LoadLibraryExA(%s, 0x100) failed (%lu)", full, GetLastError());
+        if (m) {
+            int (*ci)(void) = (int (*)(void))GetProcAddress(m, "CreateInterface");
+            char dm[16] = "";
+            CHECK(ci && ci() == 2, "CreateInterface not redirected (ci=%p)", (void *)ci);
+            CHECK(GetEnvironmentVariableA("TT_STEAMCLIENT_DLLMAIN", dm, sizeof dm) == 0, "DllMain ran: %s", dm);
+            FreeLibrary(m);
+        }
     } else return 2;
     if (!fails) printf("STEAMBRIDGE OK\n");
     return fails != 0;

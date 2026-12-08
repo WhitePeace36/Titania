@@ -54,6 +54,7 @@
 #include "titania.h"
 #include "amd_gpu.h"
 #include <dirent.h>
+#include <fcntl.h>
 #include <sched.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -77,17 +78,29 @@ static bool env_on_win(const char *n)
     return env_on(n);
 }
 static bool is_dir(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISDIR(st.st_mode); }
+static bool is_file(const std::string &p) { struct stat st; return !stat(p.c_str(), &st) && S_ISREG(st.st_mode); }
 static time_t mtime(const std::string &p) { struct stat st; return stat(p.c_str(), &st) ? 0 : st.st_mtime; }
 /* the directory holding lib/wine (Proton 5+: files/, older: dist/) */
 static std::string files_dir(const std::string &root)
 {
     for (const char *sub : { "/files", "/dist", "" }) {
         std::string f = root + sub;
-        if (is_dir(f + "/lib/wine/dxvk") || is_dir(f + "/lib64/wine/dxvk") || is_dir(f + "/lib/wine/vkd3d-proton")) return f;
+        if (is_dir(f + "/lib/wine/dxvk") || is_dir(f + "/lib64/wine/dxvk") ||
+            is_dir(f + "/lib/wine/vkd3d-proton") || is_dir(f + "/lib64/wine/vkd3d-proton") ||
+            is_file(f + "/lib/wine/x86_64-windows/lsteamclient.dll") ||
+            is_file(f + "/lib64/wine/x86_64-windows/lsteamclient.dll") ||
+            is_file(f + "/lib/wine/i386-windows/lsteamclient.dll"))
+            return f;
     }
     return "";
 }
-static void scan(const std::string &dir, const char *prefix, std::string &best, time_t &best_t)
+static bool has_lsteamclient(const std::string &f)
+{
+    const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
+    return is_file(f + "/lib/wine/" + arch + "/lsteamclient.dll") ||
+           is_file(f + "/lib64/wine/" + arch + "/lsteamclient.dll");
+}
+static void scan(const std::string &dir, const char *prefix, std::string &best, bool &best_has_ls, time_t &best_t)
 {
     DIR *d = opendir(dir.c_str());
     if (!d) return;
@@ -95,10 +108,79 @@ static void scan(const std::string &dir, const char *prefix, std::string &best, 
         if (e->d_name[0] == '.' || (prefix && strncmp(e->d_name, prefix, strlen(prefix)))) continue;
         std::string f = files_dir(dir + "/" + e->d_name);
         if (f.empty()) continue;
+        bool has_ls = has_lsteamclient(f);
         time_t t = mtime(f + "/lib/wine");
-        if (t >= best_t) { best_t = t; best = f; }
+        if (!t) t = mtime(f + "/lib64/wine");
+        if ((has_ls && !best_has_ls) || (has_ls == best_has_ls && t >= best_t)) {
+            best_has_ls = has_ls;
+            best_t = t;
+            best = f;
+        }
     }
     closedir(d);
+}
+/* Parse Steam's libraryfolders.vdf (KeyValues) and append unique absolute library paths to out.
+ * Handles both current format ("<n>" { "path" "/lib" ... }) and legacy pre-2021 ("<n>" "/lib"). */
+static void parse_libraryfolders_vdf(const std::string &path, std::vector<std::string> &out)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    std::string text;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= (1 << 20);
+    if (ok) {
+        text.resize((size_t)st.st_size);
+        size_t got = 0;
+        while (got < text.size()) {
+            ssize_t r = read(fd, &text[got], text.size() - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        ok = got == text.size();
+    }
+    close(fd);
+    if (!ok) return;
+
+    auto add_unique = [&](std::string v) {
+        while (v.size() > 1 && v.back() == '/') v.pop_back();
+        if (v.empty() || v[0] != '/') return;
+        for (const auto &e : out) if (e == v) return;
+        out.push_back(std::move(v));
+    };
+
+    int depth = 0;
+    std::string pending;
+    bool have_key = false;
+    for (size_t i = 0; i < text.size();) {
+        char c = text[i];
+        if (c == '/' && i + 1 < text.size() && text[i + 1] == '/') {
+            while (i < text.size() && text[i] != '\n') i++;
+            continue;
+        }
+        if (c == '{') { depth++; have_key = false; i++; continue; }
+        if (c == '}') { if (depth) depth--; have_key = false; i++; continue; }
+        if (c != '"') { i++; continue; }
+        std::string tok;
+        for (i++; i < text.size() && text[i] != '"'; i++) {
+            if (text[i] == '\\' && i + 1 < text.size()) {
+                char n = text[++i];
+                tok += n == 'n' ? '\n' : n == 't' ? '\t' : n;
+            } else {
+                tok += text[i];
+            }
+        }
+        if (i < text.size()) i++;   /* closing quote */
+        if (!have_key) {
+            pending = std::move(tok);
+            have_key = true;
+        } else {
+            bool is_path = (depth == 2 && !strcasecmp(pending.c_str(), "path")) ||
+                           (depth == 1 && !pending.empty() && pending.find_first_not_of("0123456789") == std::string::npos);
+            if (is_path && !tok.empty() && tok[0] == '/') add_unique(std::move(tok));
+            have_key = false;
+        }
+    }
 }
 /* <libdir>/titania/<arch>/titania -> <libdir>/titania/dxvk/x64 (installed); build/titania ->
  * deps/dxvk/x64 (build tree, `make deps`) */
@@ -140,13 +222,31 @@ static void proton_init(void)
     if (env && *env) { proton_root = files_dir(env); if (proton_root.empty()) tt_log("TITANIA_PROTON=%s: no Proton files there\n", env); }
     if (proton_root.empty()) {
         const char *home = getenv("HOME");
-        std::string h = home ? home : "";
-        std::string best; time_t best_t = 0;
-        for (const std::string &steam : { h + "/.local/share/Steam", h + "/.steam/root", h + "/.steam/steam", h + "/.var/app/com.valvesoftware.Steam/data/Steam" }) {
-            scan(steam + "/compatibilitytools.d", NULL, best, best_t);
-            scan(steam + "/steamapps/common", "Proton", best, best_t);
+        std::string h = (home && home[0] == '/') ? home : "";
+        std::string best; bool best_has_ls = false; time_t best_t = 0;
+        std::vector<std::string> steam_roots, lib_roots;
+        auto add_unique = [](std::vector<std::string> &v, std::string p) {
+            while (p.size() > 1 && p.back() == '/') p.pop_back();
+            if (p.empty() || p[0] != '/') return;
+            for (const auto &e : v) if (e == p) return;
+            v.push_back(std::move(p));
+        };
+        if (const char *sc = getenv("STEAM_COMPAT_CLIENT_INSTALL_PATH"); sc && *sc) add_unique(steam_roots, sc);
+        if (!h.empty()) {
+            add_unique(steam_roots, h + "/.local/share/Steam");
+            add_unique(steam_roots, h + "/.steam/root");
+            add_unique(steam_roots, h + "/.steam/steam");
+            add_unique(steam_roots, h + "/.var/app/com.valvesoftware.Steam/data/Steam");
         }
-        scan("/usr/share/steam/compatibilitytools.d", NULL, best, best_t);
+        for (const std::string &steam : steam_roots) {
+            scan(steam + "/compatibilitytools.d", NULL, best, best_has_ls, best_t);
+            add_unique(lib_roots, steam);
+            parse_libraryfolders_vdf(steam + "/steamapps/libraryfolders.vdf", lib_roots);
+            parse_libraryfolders_vdf(steam + "/config/libraryfolders.vdf", lib_roots);
+        }
+        for (const std::string &lib : lib_roots)
+            scan(lib + "/steamapps/common", "Proton", best, best_has_ls, best_t);
+        scan("/usr/share/steam/compatibilitytools.d", NULL, best, best_has_ls, best_t);
         proton_root = best;
     }
     if (!proton_root.empty()) TT_TRACE("proton: using %s\n", proton_root.c_str());

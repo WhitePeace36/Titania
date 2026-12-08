@@ -948,7 +948,8 @@ static void test_wmi(void)
             VariantClear(&v);
             CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"NumberOfLogicalProcessors", 0, &v, &t, NULL)) && V_VT(&v) == VT_I4 &&
                   (DWORD)V_I4(&v) == GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
-            CHECK(IWbemClassObject_Get(o, L"Manufacturer", 0, &v, NULL, NULL) == WBEM_E_NOT_FOUND);   /* not selected */
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"Manufacturer", 0, &v, &t, NULL)) && V_VT(&v) == VT_NULL && t == CIM_STRING);   /* not selected: VT_NULL + schema CIMTYPE */
+            CHECK(IWbemClassObject_Get(o, L"NoSuchProperty", 0, &v, NULL, NULL) == WBEM_E_NOT_FOUND);                                /* unknown property */
             CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"__CLASS", 0, &v, NULL, NULL)) && !wcscmp(V_BSTR(&v), L"Win32_Processor"));
             VariantClear(&v);
             IWbemClassObject_Release(o);

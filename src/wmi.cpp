@@ -23,7 +23,10 @@
 #include <cpuid.h>
 #include <dirent.h>
 #include <errno.h>
+#include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
 #include <time.h>
@@ -61,6 +64,7 @@ struct prop {
     bool quals_init = false;
     std::vector<uint8_t> bytes;    /* CIM_UINT8 | CIM_FLAG_ARRAY */
     std::vector<int32_t> i32s;     /* CIM_UINT16 | CIM_FLAG_ARRAY, CIM_UINT32 | CIM_FLAG_ARRAY */
+    std::vector<std::string> strs; /* CIM_STRING | CIM_FLAG_ARRAY */
 };
 struct object {
     std::string cls;
@@ -75,13 +79,14 @@ struct object {
 std::vector<unsigned char> smbios_table();
 }
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-static void add_s(object &o, const char *n, const std::string &v, int cim = CIM_STRING) { o.props.push_back({ n, cim, v, 0, false, 0.0, {}, 0, false, {}, {} }); }
-static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {}, 0, false, {}, {} }); }
-static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {}, 0, false, {}, {} }); }
-static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false, 0.0, {}, 0, false, {}, {} }); }
-static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true, 0.0, {}, 0, false, {}, {} }); }
-static void add_u8_arr(object &o, const char *n, std::vector<uint8_t> v) { o.props.push_back({ n, CIM_UINT8 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, std::move(v), {} }); }
-static void add_u16_arr(object &o, const char *n, std::vector<int32_t> v) { o.props.push_back({ n, CIM_UINT16 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, {}, std::move(v) }); }
+static void add_s(object &o, const char *n, const std::string &v, int cim = CIM_STRING) { o.props.push_back({ n, cim, v, 0, false, 0.0, {}, 0, false, {}, {}, {} }); }
+static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {}, 0, false, {}, {}, {} }); }
+static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {}, 0, false, {}, {}, {} }); }
+static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM_BOOLEAN, "", v ? 1 : 0, false, 0.0, {}, 0, false, {}, {}, {} }); }
+static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true, 0.0, {}, 0, false, {}, {}, {} }); }
+static void add_u8_arr(object &o, const char *n, std::vector<uint8_t> v) { o.props.push_back({ n, CIM_UINT8 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, std::move(v), {}, {} }); }
+static void add_u16_arr(object &o, const char *n, std::vector<int32_t> v) { o.props.push_back({ n, CIM_UINT16 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, {}, std::move(v), {} }); }
+static void add_s_arr(object &o, const char *n, std::vector<std::string> v) { o.props.push_back({ n, CIM_STRING | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, {}, {}, std::move(v) }); }
 static void add_u16_str(object &o, const char *n, const char *ascii)
 {
     std::vector<int32_t> v;
@@ -522,6 +527,9 @@ static void collect(const std::string &cls, std::vector<object> &out)
             closedir(d);
         }
         std::sort(nics.begin(), nics.end(), [](const nic &a, const nic &b) { return a.physical != b.physical ? a.physical : a.key != b.key ? a.key < b.key : a.name < b.name; });
+        struct ifaddrs *ifas = nullptr;
+        bool is_cfg = ieq(cls, "Win32_NetworkAdapterConfiguration");
+        if (is_cfg) getifaddrs(&ifas);
         int pos = 0, eth_idx = 0, wifi_idx = 0;
         for (auto &ni : nics) {
             const std::string &n = ni.name;
@@ -570,9 +578,30 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_b(o, "IPEnabled", up);
                 add_b(o, "DHCPEnabled", true);
                 add_s(o, "ServiceName", physical ? "e1dexpress" : "netvsc");
+                std::vector<std::string> ips;
+                if (ifas) {
+                    auto add_ip = [&](const char *s) {
+                        for (const auto &e : ips) if (e == s) return;
+                        ips.push_back(s);
+                    };
+                    for (int fam : { AF_INET, AF_INET6 }) {
+                        for (struct ifaddrs *ifa = ifas; ifa; ifa = ifa->ifa_next) {
+                            if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != fam) continue;
+                            if (n != ifa->ifa_name) continue;
+                            char ipbuf[INET6_ADDRSTRLEN] = {};
+                            const void *addr = fam == AF_INET
+                                ? (const void *)&((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr
+                                : (const void *)&((const struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
+                            if (inet_ntop(fam, addr, ipbuf, sizeof ipbuf)) add_ip(ipbuf);
+                        }
+                    }
+                }
+                if (!ips.empty()) add_s_arr(o, "IPAddress", std::move(ips));
+                else add_null(o, "IPAddress", CIM_STRING | CIM_FLAG_ARRAY);
             }
             out.push_back(o);
         }
+        if (ifas) freeifaddrs(ifas);
     } else if (ieq(cls, "Win32_VideoController")) {
         for (int i = 0; i < 8; i++) {
             char p[128]; snprintf(p, sizeof p, "/sys/class/drm/card%d/device/vendor", i);
@@ -597,10 +626,15 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_s(o, "DriverDate", "20240101000000.000000-000");
             add_i(o, "AdapterRAM", vram >= 0xFFFFFFFFull ? 0xFFF00000ll : (long long)vram);
             tt_monitor *m = tt_wl_monitor(0);
+            int hz = (m && m->refresh_mhz > 0) ? (m->refresh_mhz + 500) / 1000 : 60;
+            if (hz <= 0) hz = 60;
             add_i(o, "CurrentHorizontalResolution", m ? m->logical_w : 1920);
             add_i(o, "CurrentVerticalResolution", m ? m->logical_h : 1080);
-            add_i(o, "CurrentRefreshRate", m ? m->refresh_mhz / 1000 : 60);
+            add_i(o, "CurrentRefreshRate", hz);
+            add_i(o, "MaxRefreshRate", hz);
+            add_i(o, "MinRefreshRate", hz);
             add_i(o, "CurrentBitsPerPixel", 32);
+            add_u64(o, "CurrentNumberOfColors", 4294967296ULL);
             add_i(o, "VideoArchitecture", 5, CIM_UINT16);
             add_i(o, "AdapterDACType", 0, CIM_UINT16);
             add_s(o, "VideoModeDescription", std::to_string(m ? m->logical_w : 1920) + " x " + std::to_string(m ? m->logical_h : 1080) + " x 4294967296 colors");
@@ -1292,6 +1326,28 @@ static void fill_variant(const prop &p, VARIANT *v)
         v->vt = VT_NULL;
         return;
     }
+    if (p.cim == (CIM_STRING | CIM_FLAG_ARRAY)) {
+        typedef SAFEARRAY *(WINAPI *sacv_t)(USHORT, LONG, ULONG);
+        typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
+        static void *c_slot = nullptr, *p_slot = nullptr;
+        auto create = (sacv_t)tt_cached_builtin(&c_slot, "oleaut32", "SafeArrayCreateVector");
+        auto put = (sape_t)tt_cached_builtin(&p_slot, "oleaut32", "SafeArrayPutElement");
+        if (create && put) {
+            SAFEARRAY *sa = create(VT_BSTR, 0, (ULONG)p.strs.size());
+            if (sa) {
+                for (LONG idx = 0; idx < (LONG)p.strs.size(); idx++) {
+                    BSTR bs = bstr_u8(p.strs[(size_t)idx]);
+                    put(sa, &idx, bs);
+                    if (bs) tt_SysFreeString(bs);
+                }
+                v->vt = VT_ARRAY | VT_BSTR;
+                v->parray = sa;
+                return;
+            }
+        }
+        v->vt = VT_NULL;
+        return;
+    }
     switch (p.cim) {
     case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE: case CIM_UINT64: case CIM_SINT64:
         v->vt = VT_BSTR; v->bstrVal = bstr_u8(p.s); break;
@@ -1328,7 +1384,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
 
     if (!v || v->vt == VT_NULL || v->vt == VT_EMPTY) {
         p.null = true;
-        p.s.clear(); p.n = 0; p.d = 0.0; p.bytes.clear(); p.i32s.clear();
+        p.s.clear(); p.n = 0; p.d = 0.0; p.bytes.clear(); p.i32s.clear(); p.strs.clear();
         if (requested_cim) p.cim = (int)requested_cim;
         return done(true);
     }
@@ -1370,7 +1426,7 @@ static bool prop_from_variant(prop &p, const VARIANT *v_in, LONG requested_cim)
     prop np = p;
     np.cim = target_cim;
     np.null = false;
-    np.s.clear(); np.n = 0; np.d = 0.0; np.bytes.clear(); np.i32s.clear();
+    np.s.clear(); np.n = 0; np.d = 0.0; np.bytes.clear(); np.i32s.clear(); np.strs.clear();
 
     switch (target_cim) {
     case CIM_STRING: case CIM_DATETIME: case CIM_REFERENCE:
@@ -1948,6 +2004,10 @@ public:
             } else if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY)) {
                 s += "{";
                 for (size_t i = 0; i < p.i32s.size(); i++) { if (i) s += ", "; s += std::to_string(p.i32s[i]); }
+                s += "}";
+            } else if (p.cim == (CIM_STRING | CIM_FLAG_ARRAY)) {
+                s += "{";
+                for (size_t i = 0; i < p.strs.size(); i++) { if (i) s += ", "; s += "\"" + escape_wmi_str(p.strs[i]) + "\""; }
                 s += "}";
             } else if (p.cim == CIM_STRING || p.cim == CIM_DATETIME || p.cim == CIM_REFERENCE || p.cim == CIM_UINT64 || p.cim == CIM_SINT64)
                 s += "\"" + escape_wmi_str(p.s) + "\"";
@@ -2549,17 +2609,25 @@ class Services final : public tt::Com<Services, IWbemServices> {
         for (auto &o : all) {
             o.ns = ns_;
             if (!matches(o, q.where)) continue;
-            if (!q.props.empty()) {   /* only the selected properties */
-                object s; s.cls = o.cls; s.ns = o.ns; s.genus = o.genus;
-                s.relpath_override = make_relpath(o);
-                for (auto &n : q.props) {
-                    if (n.size() >= 2 && n[0] == '_' && n[1] == '_') continue;   /* system properties are synthesized on Get() */
-                    const prop *p = find_prop(o, n);
-                    if (p) s.props.push_back(*p);
-                    else add_null(s, n.c_str());
+            if (!q.props.empty()) {   /* projected SELECT: keep class schema properties with unselected ones set to VT_NULL (Windows WMI parity) */
+                o.relpath_override = make_relpath(o);
+                auto is_selected = [&](const std::string &name) {
+                    for (const auto &sel : q.props) if (ieq(sel, name)) return true;
+                    return false;
+                };
+                for (prop &p : o.props) {
+                    if (!is_selected(p.name)) {
+                        p.null = true;
+                        p.s.clear(); p.n = 0; p.d = 0.0;
+                        p.bytes.clear(); p.i32s.clear(); p.strs.clear();
+                    }
                 }
-                out.push_back(std::move(s));
-            } else out.push_back(std::move(o));
+                for (const auto &n : q.props) {
+                    if (n.size() >= 2 && n[0] == '_' && n[1] == '_') continue;   /* system properties are synthesized on Get() */
+                    if (!find_prop(o, n)) add_null(o, n.c_str());
+                }
+            }
+            out.push_back(std::move(o));
         }
         return S_OK;
     }

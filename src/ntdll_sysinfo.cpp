@@ -14,7 +14,9 @@
  *   76      SystemFirmwareTableInformation (the providers of GetSystemFirmwareTable)
  *   88      SystemProcessIdInformation: the image of a prefix process (proclist.cpp)
  *   90      SystemBootEnvironmentInformation: boot id, BIOS or UEFI
+ *   140     SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION header
  *   145     SystemSecureBootInformation (the EFI SecureBoot variable)
+ *   159     SystemHypervisorDetailInformation: 112-byte HV_DETAILS (bare-metal: STATUS_NOT_IMPLEMENTED)
  *   Ex 107  SystemLogicalProcessorAndGroupInformation (= GetLogicalProcessorInformationEx)
  *   Ex 175  SystemCpuSetInformation; Ex 181 SystemSupportedProcessorArchitectures
  *   CPU sets: GetSystemCpuSetInformation, Get/SetProcessDefaultCpuSets,
@@ -579,7 +581,24 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 77: return system_module_info_ex(buf, len, ret);
     case 88: return process_id_info(buf, len, ret);
     case 90: return boot_environment(buf, len, ret);
+    case 140: {   /* SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION { ULONG Flags; ULONG BitmapOffset; } */
+        ULONG sz = 8;
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len < 8 || !buf) return ST_INFO_LENGTH_MISMATCH;
+        ULONG o[2] = { 0, 0 };
+        memcpy(buf, o, sizeof o);
+        return ST_SUCCESS;
+    }
     case 145: return secure_boot(buf, len, ret);
+    case 159: {   /* SystemHypervisorDetailInformation: 7 x HV_DETAILS (112 bytes); bare-metal Windows without Hyper-V returns STATUS_NOT_IMPLEMENTED */
+        ULONG sz = 112;
+        if (len != 112) {
+            if (ret) memcpy(ret, &sz, sizeof sz);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+        return ST_NOT_IMPLEMENTED;
+    }
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformation: unsupported class %d (len %u)\n", cls, (unsigned)len);
         if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }

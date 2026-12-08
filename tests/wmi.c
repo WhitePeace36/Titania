@@ -1657,6 +1657,133 @@ static void test_sibling_454(IWbemLocator *loc, IWbemServices *svc)
     SysFreeString(wql);
 }
 
+/* Topic 523: Win32_VideoController.{CurrentNumberOfColors,MaxRefreshRate,MinRefreshRate},
+ * Win32_NetworkAdapterConfiguration.IPAddress, and projected SELECT schema parity */
+static void test_topic_523(IWbemServices *svc)
+{
+    BSTR wql = SysAllocString(L"WQL");
+
+    /* 1. Win32_VideoController: CurrentNumberOfColors (CIM_UINT64) & MaxRefreshRate/MinRefreshRate (CIM_UINT32) */
+    {
+        BSTR q = SysAllocString(L"SELECT * FROM Win32_VideoController");
+        IEnumWbemClassObject *en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q, 0, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            while (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1 && o) {
+                VARIANT v; CIMTYPE ct = 0;
+                VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"CurrentNumberOfColors", 0, &v, &ct, NULL) == S_OK &&
+                      V_VT(&v) == VT_BSTR && ct == CIM_UINT64 && !wcscmp(V_BSTR(&v), L"4294967296"));
+                VariantClear(&v);
+
+                LONG cur_hz = 0, max_hz = 0, min_hz = 0;
+                CHECK(IWbemClassObject_Get(o, L"CurrentRefreshRate", 0, &v, &ct, NULL) == S_OK &&
+                      V_VT(&v) == VT_I4 && ct == CIM_UINT32 && V_I4(&v) > 0);
+                cur_hz = V_I4(&v);
+                VariantClear(&v);
+
+                CHECK(IWbemClassObject_Get(o, L"MaxRefreshRate", 0, &v, &ct, NULL) == S_OK &&
+                      V_VT(&v) == VT_I4 && ct == CIM_UINT32 && V_I4(&v) == cur_hz);
+                max_hz = V_I4(&v);
+                VariantClear(&v);
+
+                CHECK(IWbemClassObject_Get(o, L"MinRefreshRate", 0, &v, &ct, NULL) == S_OK &&
+                      V_VT(&v) == VT_I4 && ct == CIM_UINT32 && V_I4(&v) > 0 && V_I4(&v) <= max_hz);
+                min_hz = V_I4(&v);
+                (void)min_hz;
+                VariantClear(&v);
+
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(q);
+    }
+
+    /* 2. Win32_NetworkAdapterConfiguration: IPAddress (CIM_STRING | CIM_FLAG_ARRAY -> VT_ARRAY|VT_BSTR or VT_NULL) */
+    {
+        BSTR q = SysAllocString(L"SELECT * FROM Win32_NetworkAdapterConfiguration");
+        IEnumWbemClassObject *en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q, 0, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            while (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1 && o) {
+                VARIANT v; CIMTYPE ct = 0;
+                VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"IPAddress", 0, &v, &ct, NULL) == S_OK &&
+                      ct == (CIM_STRING | CIM_FLAG_ARRAY) &&
+                      (V_VT(&v) == VT_NULL || (V_VT(&v) == (VT_ARRAY | VT_BSTR) && V_ARRAY(&v) != NULL)));
+                if (V_VT(&v) == (VT_ARRAY | VT_BSTR) && V_ARRAY(&v)) {
+                    LONG lb = 0, ub = -1;
+                    CHECK(SafeArrayGetLBound(V_ARRAY(&v), 1, &lb) == S_OK &&
+                          SafeArrayGetUBound(V_ARRAY(&v), 1, &ub) == S_OK && ub >= lb);
+                    for (LONG i = lb; i <= ub; i++) {
+                        BSTR ip = NULL;
+                        CHECK(SafeArrayGetElement(V_ARRAY(&v), &i, &ip) == S_OK && ip && SysStringLen(ip) > 0);
+                        if (ip) SysFreeString(ip);
+                    }
+                }
+                VariantClear(&v);
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(q);
+    }
+
+    /* 3. Projected SELECT: omitted schema properties return S_OK + VT_NULL + CIMTYPE; unknown return WBEM_E_NOT_FOUND */
+    {
+        BSTR q = SysAllocString(L"SELECT Name FROM Win32_Process");
+        IEnumWbemClassObject *en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q, 0, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1 && o);
+            if (o) {
+                VARIANT v; CIMTYPE ct = 0;
+                VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"Name", 0, &v, &ct, NULL) == S_OK && V_VT(&v) == VT_BSTR && ct == CIM_STRING);
+                VariantClear(&v);
+
+                CHECK(IWbemClassObject_Get(o, L"CreationDate", 0, &v, &ct, NULL) == S_OK &&
+                      V_VT(&v) == VT_NULL && ct == CIM_DATETIME);
+                VariantClear(&v);
+
+                CHECK(IWbemClassObject_Get(o, L"ProcessId", 0, &v, &ct, NULL) == S_OK &&
+                      V_VT(&v) == VT_NULL && ct == CIM_UINT32);
+                VariantClear(&v);
+
+                CHECK(IWbemClassObject_Get(o, L"NoSuchProp523", 0, &v, NULL, NULL) == WBEM_E_NOT_FOUND);
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(q);
+
+        BSTR q2 = SysAllocString(L"SELECT DeviceID FROM Win32_LogicalDisk");
+        en = NULL;
+        CHECK(IWbemServices_ExecQuery(svc, wql, q2, 0, NULL, &en) == S_OK && en);
+        if (en) {
+            IWbemClassObject *o = NULL; ULONG ret = 0;
+            CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1 && o);
+            if (o) {
+                VARIANT v; CIMTYPE ct = 0;
+                VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"FileSystem", 0, &v, &ct, NULL) == S_OK &&
+                      V_VT(&v) == VT_NULL && ct == CIM_STRING);
+                VariantClear(&v);
+                CHECK(IWbemClassObject_Get(o, L"NoSuchProp523", 0, &v, NULL, NULL) == WBEM_E_NOT_FOUND);
+                IWbemClassObject_Release(o);
+            }
+            IEnumWbemClassObject_Release(en);
+        }
+        SysFreeString(q2);
+    }
+
+    SysFreeString(wql);
+}
+
 int main(void)
 {
     CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
@@ -1674,6 +1801,7 @@ int main(void)
             test_async_and_call_result(svc);
             test_refresher(svc);
             test_sibling_454(loc, svc);
+            test_topic_523(svc);
             IWbemServices_Release(svc);
         }
         test_namespace_class_scoping(loc);

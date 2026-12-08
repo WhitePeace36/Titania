@@ -46,6 +46,7 @@
 #include <vector>
 
 extern void tt_wl_idle_inhibit(bool on);
+extern bool tt_privilege_enabled(DWORD luid);
 extern NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx, void *iosb,
                                       void *buf, ULONG len, ULONG filter, BOOLEAN subtree);
 
@@ -1869,6 +1870,115 @@ static WINAPI NTSTATUS tt_NtUnloadDriver(const UNICODE_STRING *name)
     return ST_PRIVILEGE_NOT_HELD;
 }
 
+static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class, void *buf, ULONG *len)
+{
+    NTSTATUS st = 0;
+    ULONG blen = 0;
+    if (!tt_probe_read_val(len, &blen, &st)) return st;
+    if (!tt_probe_write_range(len, sizeof *len, &st)) return st;
+    if (blen && !tt_probe_write_range(buf, blen, &st)) return st;
+    if (info_class != 1 && info_class != 2) return ST_INVALID_PARAMETER;
+    if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+
+    if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
+    DIR *d = opendir("/sys/firmware/efi/efivars");
+    if (!d) return errno == EACCES ? ST_PRIVILEGE_NOT_HELD : ST_NOT_IMPLEMENTED;
+
+    constexpr size_t MAX_ENUM_BYTES = 4u * 1024u * 1024u;
+    std::vector<BYTE> out;
+    size_t prev_off = (size_t)-1;
+    while (dirent *e = readdir(d)) {
+        const char *fn = e->d_name;
+        size_t flen = strlen(fn);
+        if (flen < 38 || fn[flen - 37] != '-') continue;   /* <Name>-<8-4-4-4-12> */
+        unsigned d1 = 0, d2 = 0, d3 = 0, b[8] = {};
+        char trail = 0;
+        if (sscanf(fn + flen - 36, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x%c",
+                   &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &trail) != 11)
+            continue;
+        struct G_ { DWORD d1; WORD d2, d3; BYTE d4[8]; } g{};
+        g.d1 = (DWORD)d1; g.d2 = (WORD)d2; g.d3 = (WORD)d3;
+        for (int i = 0; i < 8; i++) g.d4[i] = (BYTE)b[i];
+
+        size_t nlen = flen - 37;
+        WCHAR *wn = tt_u2w(fn, (int)nlen);
+        if (!wn) continue;
+        size_t wchars = tt_wcslen(wn);
+        size_t name_bytes = (wchars + 1) * sizeof(WCHAR);
+
+        ULONG attr_v = 0;
+        std::vector<BYTE> val_bytes;
+        if (info_class == 2) {
+            std::string full = std::string("/sys/firmware/efi/efivars/") + fn;
+            int fd = open(full.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) { free(wn); continue; }
+            struct stat fst{};
+            bool ok = fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size >= 4 && fst.st_size <= 65536;
+            if (ok) {
+                std::vector<BYTE> raw((size_t)fst.st_size);
+                ssize_t nr = read(fd, raw.data(), raw.size());
+                if (nr >= 4) {
+                    memcpy(&attr_v, raw.data(), 4);
+                    if (nr > 4) val_bytes.assign(raw.begin() + 4, raw.begin() + nr);
+                } else {
+                    ok = false;
+                }
+            }
+            close(fd);
+            if (!ok) { free(wn); continue; }
+        }
+
+        size_t hdr_sz = (info_class == 1) ? (4u + 16u) : (16u + 16u);
+        size_t val_off = 0, raw_sz = 0, entry_sz = 0;
+        if (__builtin_add_overflow(hdr_sz, name_bytes, &val_off)) { free(wn); continue; }
+        if (info_class == 2) {
+            if (__builtin_add_overflow(val_off, (size_t)3u, &val_off)) { free(wn); continue; }
+            val_off &= ~(size_t)3u;
+            if (__builtin_add_overflow(val_off, val_bytes.size(), &raw_sz)) { free(wn); continue; }
+        } else {
+            raw_sz = val_off;
+        }
+        if (__builtin_add_overflow(raw_sz, (size_t)3u, &entry_sz)) { free(wn); continue; }
+        entry_sz &= ~(size_t)3u;
+        size_t new_total = 0;
+        if (__builtin_add_overflow(out.size(), entry_sz, &new_total) || new_total > MAX_ENUM_BYTES) {
+            free(wn);
+            break;
+        }
+
+        size_t cur_off = out.size();
+        if (prev_off != (size_t)-1) {
+            ULONG delta = (ULONG)(cur_off - prev_off);
+            memcpy(out.data() + prev_off, &delta, sizeof delta);
+        }
+        out.resize(new_total, 0);
+        if (info_class == 1) {
+            /* VARIABLE_NAME: NextEntryOffset (0), VendorGuid, Name[] */
+            memcpy(out.data() + cur_off + 4, &g, 16);
+            memcpy(out.data() + cur_off + 20, wn, name_bytes);
+        } else {
+            /* VARIABLE_NAME_AND_VALUE: NextEntryOffset (0), ValueOffset, ValueLength, Attributes, VendorGuid, Name[], Value[] */
+            ULONG vo = (ULONG)val_off, vl = (ULONG)val_bytes.size();
+            memcpy(out.data() + cur_off + 4, &vo, 4);
+            memcpy(out.data() + cur_off + 8, &vl, 4);
+            memcpy(out.data() + cur_off + 12, &attr_v, 4);
+            memcpy(out.data() + cur_off + 16, &g, 16);
+            memcpy(out.data() + cur_off + 32, wn, name_bytes);
+            if (!val_bytes.empty()) memcpy(out.data() + cur_off + val_off, val_bytes.data(), val_bytes.size());
+        }
+        prev_off = cur_off;
+        free(wn);
+    }
+    closedir(d);
+
+    ULONG total = (ULONG)out.size();
+    memcpy(len, &total, sizeof total);
+    if (total == 0) return ST_OK;
+    if (!buf || blen < total) return ST_BUFFER_TOO_SMALL;
+    memcpy(buf, out.data(), total);
+    return ST_OK;
+}
+
 static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValue(const UNICODE_STRING *name, WCHAR *buf, ULONG len, ULONG *ret_len)
 {
     NTSTATUS st = 0;
@@ -2383,6 +2493,7 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     TT_NTZW(InitiatePowerAction),
     TT_NTZW(LoadDriver),
     TT_NTZW(UnloadDriver),
+    TT_NTZW(EnumerateSystemEnvironmentValuesEx),
     TT_NTZW(QuerySystemEnvironmentValue),
     TT_NTZW(QuerySystemEnvironmentValueEx),
     TT_NTZW(SetIntervalProfile),

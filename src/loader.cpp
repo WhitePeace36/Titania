@@ -3576,7 +3576,13 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
     if (!lsteamclient_enabled() || !(is32 || !strcmp(base, "steamclient64") || !strcmp(base, "gameoverlayrenderer") || !strcmp(base, "gameoverlayrenderer64")))
         return false;
     DWORD err = 0;
+    const char *prev_dir = load_dir;
+    DWORD prev_flags = load_flags;
+    load_dir = nullptr;
+    load_flags = 0;
     tt_module *ls = tt_load_library("lsteamclient.dll", &err);
+    load_dir = prev_dir;
+    load_flags = prev_flags;
     if (!ls || ls == m) {
         if (ls == m) release_module(ls);
         tt_log("%s: lsteamclient.dll not found; the Windows Steam client runs unredirected\n", m->name);
@@ -3891,7 +3897,7 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
 /* ------------------------------------------------------------------ imports */
 
 /* the DLL an import descriptor names, as resolve_imports loads it */
-static bool steam_redirected(tt_module *m) { return lsteamclient_enabled() && (!strcmp(m->name, "steamclient64.dll") || !strcmp(m->name, "gameoverlayrenderer64.dll")); }
+static bool steam_redirected(tt_module *m) { return m->steam_redirected && (!strcmp(m->name, "steamclient64.dll") || !strcmp(m->name, "gameoverlayrenderer64.dll")); }
 const char *tt_loader::import_dll_name(tt_module *m, const char *dll)
 {
     bool steam64 = steam_redirected(m);

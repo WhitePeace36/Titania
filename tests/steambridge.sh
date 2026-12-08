@@ -108,14 +108,43 @@ out=$(run "$H" -- steambridge.exe preset 'C:\Program Files (x86)\Steam\steam.exe
 ck "a regular C:\\Program Files (x86)\\Steam\\steam.exe is never overwritten" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ ! -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ] && [ "$(cat "$P/drive_c/Program Files (x86)/Steam/steam.exe")" = user-steam ]'
 np; out=$(run "$H" -- steambridge.exe preset 'C:\Nowhere\steam.exe'); out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
 ck "a SteamExe naming no file is replaced" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
-# 9. re-check N3 (x86-64: the stand-in imports ttnosuch.dll, a DLL no system has): without lsteamclient the client is not redirected and its
-#    load fails on the missing DLL instead of running on stubs
+# 9. re-check N3 + Topic 523 (x86-64: the stand-in imports tier0_s64.dll and ttnosuch.dll): without lsteamclient the
+#    client is not redirected, tier0_s64.dll is NOT rewritten to ntdll.dll stubs, and its load fails cleanly on tier0_s64.dll
 if [ "$SC" = steamclient64.dll ]; then
     mkdir -p "$T/nols"; command cp -f "$BT/steambridge.exe" "$BT/$SC" "$T/nols/"
     np; out=$(cd "$T/nols" && HOME="$T/nosteam" TITANIA_PREFIX="$P" "$R" "$T/nols/steambridge.exe" load-fails "$SC" 2>"$T/err")
-    ck "an unredirected Windows Steam client does not get stubs" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "lsteamclient.dll not found" "$T/err"'
+    ck "an unredirected Windows Steam client does not rewrite tier0_s64.dll to ntdll stubs" \
+        'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "lsteamclient.dll not found" "$T/err" && grep -q "cannot load dependency tier0_s64.dll" "$T/err" && ! grep -q "tier0_s64.dll!Plat_DebugString unresolved" "$T/err"'
 fi
-# 10. Topic 438 (P0-2): Proton-model Windows steam.exe parent launcher (--builtin steam)
+# 10. Topic 523: Proton discovery via STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfolders.vdf (preferring a Proton that
+#     ships lsteamclient.dll over a newer one without it), plus LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR on steamclient(64).dll
+ARCH_WINE=x86_64-windows; [ "$SC" = steamclient.dll ] && ARCH_WINE=i386-windows
+mkdir -p "$T/sc523/steamapps/common/Proton - NoLsteam/files/lib/wine/dxvk" \
+         "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine/$ARCH_WINE" \
+         "$T/alone523"
+command cp -f "$BT/lsteamclient.dll" "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine/$ARCH_WINE/lsteamclient.dll"
+command cp -f "$BT/steambridge.exe" "$BT/$SC" "$T/alone523/"
+# Give the no-lsteamclient Proton a strictly newer mtime to verify lsteamclient preference wins over mtime
+touch -t 203001010000 "$T/lib523/steamapps/common/Proton - Secondary/files/lib/wine"
+touch -t 203501010000 "$T/sc523/steamapps/common/Proton - NoLsteam/files/lib/wine"
+cat >"$T/sc523/steamapps/libraryfolders.vdf" <<EOF
+"libraryfolders"
+{
+	// comment line
+	"0"
+	{
+		"path"		"$T/sc523"
+	}
+	"1"
+	{
+		"path"		"$T/lib523"
+	}
+}
+EOF
+np; out=$(cd "$T/alone523" && env -u TITANIA_PROTON HOME="$T/nosteam" STEAM_COMPAT_CLIENT_INSTALL_PATH="$T/sc523" TITANIA_PREFIX="$P" "$R" "$T/alone523/steambridge.exe" load-dll-dir "$SC" 2>"$T/err")
+ck "Proton multi-library discovery (STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfolders.vdf + lsteamclient preference + LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR)" \
+    'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+# 11. Topic 438 (P0-2): Proton-model Windows steam.exe parent launcher (--builtin steam)
 np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 "$R" --builtin steam -- "$BT/steambridge.exe" parent 42 "arg with spaces" 2>"$T/err"); rc=$?
 ck "--builtin steam: parent is C:\\Program Files (x86)\\Steam\\steam.exe, ActiveProcess pid==ppid, exit code 42" '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
 # After steam.exe parent exits, ActiveProcess\pid is cleared to 0 (no stale pid)
