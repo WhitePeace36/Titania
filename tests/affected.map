@@ -445,3 +445,4 @@ src/ntdll_proc_rtl.cpp  ^(ntdll_wave2_529|ntdll|rtl|process|threads|heapexec|p3_
 tests/ntdll_wave2_529.c ^ntdll_wave2_529\b
 tests/ntdll_wave1_530.c ^ntdll_wave1_530\b
 tests/arc_ntremoveio_536.c ^arc_ntremoveio_536\b
+tests/comctl32_v6_520.c ^comctl32_v6_520\b

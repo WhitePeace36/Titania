@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <memory>
 #include <algorithm>
+#include <climits>
 
 typedef DWORD COLORREF;
 typedef LRESULT (WINAPI *WNDPROC_)(HWND, UINT, WPARAM, LPARAM);
@@ -314,12 +315,23 @@ struct strip {
     }
 };
 /* an icon, or image `index` of a bitmap strip, drawn through its mask or with a key colour */
-struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; };
+struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; };
 struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; int overlay[16]; void *filter_fn = nullptr; LPARAM filter_lp = 0; };
 constexpr uint32_t IL_MAGIC = 0x534C4D49;   /* "IMLS" */
 constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
 constexpr UINT ILC_MASK = 1;
-imagelist *il(void *h) { imagelist *p = (imagelist *)h; return p && p->magic == IL_MAGIC ? p : NULL; }
+struct com_IImageList;
+struct com_IImageListVtbl;
+extern const com_IImageListVtbl iml_vtbl;
+ULONG WINAPI iml_Release(com_IImageList *self);
+void *iml_get_himl(void *h);
+imagelist *il(void *h)
+{
+    if (!h) return NULL;
+    if (*(const void *const *)h == (const void *)&iml_vtbl) h = iml_get_himl(h);
+    imagelist *p = (imagelist *)h;
+    return p && p->magic == IL_MAGIC ? p : NULL;
+}
 struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; };
 bool bitmap_info(HANDLE bmp, BITMAP_ *b)
 {
@@ -366,10 +378,11 @@ void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
 }
 static WINAPI void *tt_ImageList_Create(int cx, int cy, UINT flags, int initial, int grow)
 {
-    if (cx <= 0 || cy <= 0) return NULL;
-    imagelist *p = new imagelist{ IL_MAGIC, cx, cy, flags, grow, {}, CLR_NONE_, {} };
+    if (cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768) return NULL;
+    imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, grow > 0 ? grow : 1, {}, CLR_NONE_, {} };
+    if (!p) return NULL;
     for (int &o : p->overlay) o = -1;
-    p->images.reserve((size_t)(initial > 0 ? initial : 4));
+    p->images.reserve((size_t)(initial > 0 ? std::min(initial, 65535) : 4));
     return p;
 }
 static void destroy_icon(HANDLE icon)
@@ -381,6 +394,11 @@ static void destroy_icon(HANDLE icon)
 }
 static WINAPI BOOL tt_ImageList_Destroy(void *h)
 {
+    if (!h) return FALSE;
+    if (*(const void *const *)h == (const void *)&iml_vtbl) {
+        iml_Release((com_IImageList *)h);
+        return TRUE;
+    }
     imagelist *p = il(h);
     if (!p) return FALSE;
     for (image &i : p->images) destroy_icon(i.icon);
@@ -391,7 +409,7 @@ static WINAPI int tt_ImageList_GetImageCount(void *h) { imagelist *p = il(h); re
 static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n)
 {
     imagelist *p = il(h);
-    if (!p) return FALSE;
+    if (!p || n > 65535u) return FALSE;
     for (size_t k = n; k < p->images.size(); k++) destroy_icon(p->images[k].icon);
     p->images.resize(n);
     return TRUE;
@@ -399,6 +417,7 @@ static WINAPI BOOL tt_ImageList_SetImageCount(void *h, UINT n)
 /* a bitmap strip adds width / cx images; the mask is a 1-bpp bitmap or a key colour */
 static int add_bitmap(imagelist *p, HANDLE bmp, HANDLE mask, COLORREF key)
 {
+    if (!p || p->cx <= 0 || p->cy <= 0) return -1;
     BITMAP_ b;
     if (!bitmap_info(bmp, &b)) return -1;
     auto st = std::make_shared<strip>();
@@ -861,32 +880,42 @@ struct com_IStreamVtbl {
 };
 struct com_IStream { const com_IStreamVtbl *lpVtbl; };
 
-bool stm_write_all(com_IStream *s, const void *buf, ULONG cb)
+HRESULT stm_write_all_hr(com_IStream *s, const void *buf, ULONG cb)
 {
     const uint8_t *p = (const uint8_t *)buf;
     while (cb > 0) {
         ULONG wr = 0;
-        if (s->lpVtbl->Write(s, p, cb, &wr) < 0 || wr == 0) return false;
+        HRESULT hr = s->lpVtbl->Write(s, p, cb, &wr);
+        if (hr < 0) return hr;
+        if (wr == 0 || wr > cb) return E_FAIL;
         p += wr; cb -= wr;
     }
-    return true;
+    return S_OK;
 }
 
-bool stm_read_all(com_IStream *s, void *buf, ULONG cb)
+HRESULT stm_read_all_hr(com_IStream *s, void *buf, ULONG cb)
 {
     uint8_t *p = (uint8_t *)buf;
     while (cb > 0) {
         ULONG rd = 0;
-        if (s->lpVtbl->Read(s, p, cb, &rd) < 0 || rd == 0) return false;
+        HRESULT hr = s->lpVtbl->Read(s, p, cb, &rd);
+        if (hr < 0) return hr;
+        if (rd == 0 || rd > cb) return E_FAIL;
         p += rd; cb -= rd;
     }
-    return true;
+    return S_OK;
 }
+
+constexpr DWORD ILP_NORMAL_ = 0;
+constexpr DWORD ILP_DOWNLEVEL_ = 1;
+constexpr uint16_t IL_STREAM_MAGIC = 0x4C49u; /* "IL" */
+constexpr uint16_t IL_STREAM_VER_V5 = 0x0101u;
+constexpr uint16_t IL_STREAM_VER_V6 = 0x0600u;
 
 #pragma pack(push, 1)
 struct il_stream_hdr {
     uint16_t magic;   /* 0x4C49 = "IL" */
-    uint16_t version; /* 0x0101 */
+    uint16_t version; /* 0x0101 (downlevel/v5) or 0x0600 (v6 extended) */
     uint16_t count;
     uint16_t max_count;
     uint16_t grow;
@@ -896,12 +925,44 @@ struct il_stream_hdr {
     uint16_t flags;
     int16_t overlay[4];
 };
+static_assert(sizeof(il_stream_hdr) == 28, "ILHEAD size");
+
+struct il_stream_v6_ext {
+    uint32_t flags;       /* full 32-bit ILC_* flags */
+    int16_t overlay[11];  /* overlays 5..15 */
+};
+static_assert(sizeof(il_stream_v6_ext) == 26, "IL v6 ext size");
+
+struct il_bmfh {
+    uint16_t bfType;      /* 0x4D42 = "BM" */
+    uint32_t bfSize;
+    uint16_t bfReserved1;
+    uint16_t bfReserved2;
+    uint32_t bfOffBits;
+};
+static_assert(sizeof(il_bmfh) == 14, "BITMAPFILEHEADER size");
+
+struct il_bmih {
+    uint32_t biSize;      /* 40 */
+    int32_t  biWidth;
+    int32_t  biHeight;
+    uint16_t biPlanes;    /* 1 */
+    uint16_t biBitCount;
+    uint32_t biCompression;
+    uint32_t biSizeImage;
+    int32_t  biXPelsPerMeter;
+    int32_t  biYPelsPerMeter;
+    uint32_t biClrUsed;
+    uint32_t biClrImportant;
+};
+static_assert(sizeof(il_bmih) == 40, "BITMAPINFOHEADER size");
 #pragma pack(pop)
 
-/* IImageList / IImageList2 COM wrapper for HIMAGELIST_QueryInterface */
+/* IImageList / IImageList2 COM wrapper for HIMAGELIST_QueryInterface & ImageList_CoCreateInstance */
 const GUID IID_IUnknown_il = { 0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 const GUID IID_IImageList_il = { 0x46eb5926, 0x582e, 0x4017, { 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50 } };
 const GUID IID_IImageList2_il = { 0x192b9d83, 0x50fc, 0x457b, { 0x90, 0xa0, 0x2b, 0x82, 0xa8, 0xb5, 0xda, 0xe1 } };
+const GUID CLSID_ImageList_il = { 0x7c476ba2, 0x02b1, 0x48f4, { 0x80, 0x48, 0xb2, 0x46, 0x19, 0xdd, 0xc0, 0x58 } };
 
 struct IMAGELISTSTATS_ {
     DWORD cbSize;
@@ -979,6 +1040,11 @@ struct com_IImageList {
 
 extern const com_IImageListVtbl iml_vtbl;
 
+void *iml_get_himl(void *h)
+{
+    return ((com_IImageList *)h)->himl;
+}
+
 void *iml_unwrap(void *u)
 {
     if (!u || !tt_mem_readable(u, sizeof(com_IImageList))) return nullptr;
@@ -987,34 +1053,48 @@ void *iml_unwrap(void *u)
     return c->himl;
 }
 
+bool iml_iid_supported(const GUID *riid)
+{
+    return !memcmp(riid, &IID_IUnknown_il, sizeof(GUID)) ||
+           !memcmp(riid, &IID_IImageList_il, sizeof(GUID)) ||
+           !memcmp(riid, &IID_IImageList2_il, sizeof(GUID));
+}
+
+HRESULT iml_create_empty(const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, 1, nullptr, true, nullptr };
+    if (!obj) return E_OUTOFMEMORY;
+    *ppv = obj;
+    return S_OK;
+}
+
 HRESULT iml_wrap_new(void *himl, bool owns_himl, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return (HRESULT)0x80004003;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (!il(himl) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057;
-    if (memcmp(riid, &IID_IUnknown_il, sizeof(GUID)) &&
-        memcmp(riid, &IID_IImageList_il, sizeof(GUID)) &&
-        memcmp(riid, &IID_IImageList2_il, sizeof(GUID)))
-        return (HRESULT)0x80004002;
+    if (!il(himl) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
     com_IImageList *obj = new (std::nothrow) com_IImageList{ &iml_vtbl, 1, himl, owns_himl, nullptr };
-    if (!obj) return (HRESULT)0x8007000E;
+    if (!obj) return E_OUTOFMEMORY;
     *ppv = obj;
-    return 0;
+    return S_OK;
 }
 
 HRESULT WINAPI iml_QI(com_IImageList *self, const GUID *riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return (HRESULT)0x80004003;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return (HRESULT)0x80070057;
-    if (!memcmp(riid, &IID_IUnknown_il, sizeof(GUID)) ||
-        !memcmp(riid, &IID_IImageList_il, sizeof(GUID)) ||
-        !memcmp(riid, &IID_IImageList2_il, sizeof(GUID))) {
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (iml_iid_supported(riid)) {
         __atomic_add_fetch(&self->ref, 1, __ATOMIC_RELAXED);
         *ppv = self;
-        return 0;
+        return S_OK;
     }
-    return (HRESULT)0x80004002;
+    return E_NOINTERFACE;
 }
 ULONG WINAPI iml_AddRef(com_IImageList *self) { return (ULONG)__atomic_add_fetch(&self->ref, 1, __ATOMIC_RELAXED); }
 ULONG WINAPI iml_Release(com_IImageList *self)
@@ -1024,6 +1104,8 @@ ULONG WINAPI iml_Release(com_IImageList *self)
         if (self->callback && self->callback->lpVtbl && self->callback->lpVtbl->Release)
             self->callback->lpVtbl->Release(self->callback);
         if (self->owns_himl && self->himl) tt_ImageList_Destroy(self->himl);
+        self->lpVtbl = nullptr;
+        self->himl = nullptr;
         delete self;
     }
     return (ULONG)r;
@@ -1062,9 +1144,14 @@ HRESULT WINAPI iml_Clone(com_IImageList *s, const GUID *riid, void **ppv)
     return hr;
 }
 HRESULT WINAPI iml_GetImageRect(com_IImageList *s, int i, RECT *r) { return tt_ImageList_GetImageRect(s->himl, i, r) ? 0 : (HRESULT)0x80070057; }
-HRESULT WINAPI iml_GetIconSize(com_IImageList *s, int *cx, int *cy) { return tt_ImageList_GetIconSize(s->himl, cx, cy) ? 0 : (HRESULT)0x80070057; }
+HRESULT WINAPI iml_GetIconSize(com_IImageList *s, int *cx, int *cy)
+{
+    if (!cx || !cy || !tt_mem_writable(cx, sizeof(int)) || !tt_mem_writable(cy, sizeof(int))) return E_INVALIDARG;
+    if (!s->himl) { *cx = 0; *cy = 0; return S_OK; }
+    return tt_ImageList_GetIconSize(s->himl, cx, cy) ? S_OK : E_INVALIDARG;
+}
 HRESULT WINAPI iml_SetIconSize(com_IImageList *s, int cx, int cy) { return tt_ImageList_SetIconSize(s->himl, cx, cy) ? 0 : (HRESULT)0x80070057; }
-HRESULT WINAPI iml_GetImageCount(com_IImageList *s, int *pi) { if (!pi) return (HRESULT)0x80004003; *pi = tt_ImageList_GetImageCount(s->himl); return 0; }
+HRESULT WINAPI iml_GetImageCount(com_IImageList *s, int *pi) { if (!pi || !tt_mem_writable(pi, sizeof(int))) return E_POINTER; *pi = tt_ImageList_GetImageCount(s->himl); return S_OK; }
 HRESULT WINAPI iml_SetImageCount(com_IImageList *s, UINT n) { return tt_ImageList_SetImageCount(s->himl, n) ? 0 : (HRESULT)0x80004005; }
 HRESULT WINAPI iml_SetBkColor(com_IImageList *s, COLORREF c, COLORREF *old) { COLORREF o = tt_ImageList_SetBkColor(s->himl, c); if (old) *old = o; return 0; }
 HRESULT WINAPI iml_GetBkColor(com_IImageList *s, COLORREF *out) { if (!out) return (HRESULT)0x80004003; *out = tt_ImageList_GetBkColor(s->himl); return 0; }
@@ -1103,15 +1190,19 @@ HRESULT WINAPI iml_GetOriginalSize(com_IImageList *s, int image, DWORD flags, in
 {
     (void)flags;
     imagelist *p = il(s->himl);
-    if (!p || !cx || !cy || image < 0 || (size_t)image >= p->images.size()) return (HRESULT)0x80070057;
-    *cx = p->cx; *cy = p->cy;
-    return 0;
+    if (!p || !cx || !cy || image < 0 || (size_t)image >= p->images.size()) return E_INVALIDARG;
+    const struct image &im = p->images[(size_t)image];
+    *cx = im.orig_cx > 0 ? im.orig_cx : p->cx;
+    *cy = im.orig_cy > 0 ? im.orig_cy : p->cy;
+    return S_OK;
 }
 HRESULT WINAPI iml_SetOriginalSize(com_IImageList *s, int image, int cx, int cy)
 {
     imagelist *p = il(s->himl);
-    if (!p || image < 0 || (size_t)image >= p->images.size() || cx <= 0 || cy <= 0) return (HRESULT)0x80070057;
-    return 0;
+    if (!p || image < 0 || (size_t)image >= p->images.size() || cx <= 0 || cy <= 0) return E_INVALIDARG;
+    p->images[(size_t)image].orig_cx = cx;
+    p->images[(size_t)image].orig_cy = cy;
+    return S_OK;
 }
 HRESULT WINAPI iml_SetCallback(com_IImageList *s, void *cb_ptr)
 {
@@ -1156,23 +1247,37 @@ HRESULT WINAPI iml_PreloadImages(com_IImageList *s, IMAGELISTDRAWPARAMS_ *params
 }
 HRESULT WINAPI iml_GetStatistics(com_IImageList *s, IMAGELISTSTATS_ *stats)
 {
+    if (!stats || !tt_mem_writable(stats, sizeof(IMAGELISTSTATS_)) || stats->cbSize != sizeof(IMAGELISTSTATS_))
+        return E_INVALIDARG;
     imagelist *p = il(s->himl);
-    if (!p || !stats || !tt_mem_writable(stats, sizeof(IMAGELISTSTATS_)) || stats->cbSize != sizeof(IMAGELISTSTATS_))
-        return (HRESULT)0x80070057;
+    if (!p) {
+        stats->cAlloc = 0; stats->cUsed = 0; stats->cStandby = 0;
+        return S_OK;
+    }
     stats->cAlloc = (int)p->images.size();
     stats->cUsed = (int)p->images.size();
     stats->cStandby = 0;
-    return 0;
+    return S_OK;
 }
 HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int initial, int grow)
 {
-    (void)initial;
+    if (!s || cx <= 0 || cy <= 0 || cx > 32768 || cy > 32768 || initial < 0 || grow < 0)
+        return E_INVALIDARG;
     imagelist *p = il(s->himl);
-    if (!p || cx <= 0 || cy <= 0) return (HRESULT)0x80070057;
+    if (!p) {
+        void *h = tt_ImageList_Create(cx, cy, flags, initial, grow > 0 ? grow : 1);
+        if (!h) return E_OUTOFMEMORY;
+        s->himl = h;
+        s->owns_himl = true;
+        return S_OK;
+    }
     for (image &im : p->images) destroy_icon(im.icon);
     p->images.clear();
     p->cx = cx; p->cy = cy; p->flags = flags; p->grow = grow > 0 ? grow : 1;
-    return 0;
+    p->bk = CLR_NONE_;
+    for (int &o : p->overlay) o = -1;
+    if (initial > 0) p->images.reserve((size_t)std::min(initial, 65535));
+    return S_OK;
 }
 HRESULT WINAPI iml_Replace2(com_IImageList *s, int i, HANDLE img, HANDLE mask, void *unk, DWORD flags)
 {
@@ -1198,117 +1303,684 @@ const com_IImageListVtbl iml_vtbl = {
 };
 } // namespace
 
+static HRESULT iml_com_factory(const GUID &iid, void **out)
+{
+    return iml_create_empty(&iid, out);
+}
+TT_COM_CLASS(ImageList, CLSID_ImageList_il, iml_com_factory)
+
+static WINAPI HRESULT tt_ImageList_CoCreateInstance(const GUID *rclsid, const void *punkOuter, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !tt_mem_readable(rclsid, sizeof(GUID)) || !riid || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (punkOuter) return CLASS_E_NOAGGREGATION;
+    if (memcmp(rclsid, &CLSID_ImageList_il, sizeof(GUID)) != 0)
+        return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+    return iml_create_empty(riid, ppv);
+}
+
 static WINAPI HRESULT tt_HIMAGELIST_QueryInterface(void *himl, const GUID *riid, void **ppv)
 {
+    if (himl && tt_mem_readable(himl, sizeof(void *)) && *(const void *const *)himl == (const void *)&iml_vtbl)
+        return iml_QI((com_IImageList *)himl, riid, ppv);
     return iml_wrap_new(himl, false, riid, ppv);
 }
 
-static WINAPI BOOL tt_ImageList_Write(void *h, void *pstm_ptr)
+namespace {
+HRESULT il_write_color_dib(com_IStream *stm, int w, int h, const uint8_t *bgra_topdown, bool write_24bpp)
 {
-    imagelist *p = il(h);
+    uint16_t bpp = write_24bpp ? 24u : 32u;
+    uint64_t row_bits = 0, img_bytes64 = 0, total_size = 0;
+    if (!tt::checked_mul((uint64_t)w, (uint64_t)bpp, &row_bits)) return E_FAIL;
+    uint64_t stride64 = ((row_bits + 31ull) / 32ull) * 4ull;
+    if (!tt::checked_mul(stride64, (uint64_t)h, &img_bytes64) || img_bytes64 > 64ull * 1024ull * 1024ull)
+        return E_FAIL;
+    const uint64_t hdr_bytes = sizeof(il_bmfh) + sizeof(il_bmih);
+    if (!tt::checked_add(hdr_bytes, img_bytes64, &total_size) || total_size > 0xFFFFFFFFull)
+        return E_FAIL;
+
+    il_bmfh bmfh = { 0x4D42u /* "BM" */, (uint32_t)total_size, 0, 0, (uint32_t)hdr_bytes };
+    il_bmih bmih = { sizeof(il_bmih), w, h, 1u, bpp, 0u /* BI_RGB */, (uint32_t)img_bytes64, 0, 0, 0, 0 };
+    HRESULT hr = stm_write_all_hr(stm, &bmfh, sizeof(bmfh));
+    if (hr < 0) return hr;
+    hr = stm_write_all_hr(stm, &bmih, sizeof(bmih));
+    if (hr < 0) return hr;
+
+    if (!write_24bpp) {
+        size_t src_stride = (size_t)w * 4u;
+        for (int y = h - 1; y >= 0; y--) {
+            hr = stm_write_all_hr(stm, bgra_topdown + (size_t)y * src_stride, (ULONG)src_stride);
+            if (hr < 0) return hr;
+        }
+    } else {
+        std::vector<uint8_t> row((size_t)stride64, 0);
+        size_t src_stride = (size_t)w * 4u;
+        for (int y = h - 1; y >= 0; y--) {
+            const uint8_t *s = bgra_topdown + (size_t)y * src_stride;
+            for (int x = 0; x < w; x++) {
+                row[(size_t)x * 3u + 0u] = s[(size_t)x * 4u + 0u];
+                row[(size_t)x * 3u + 1u] = s[(size_t)x * 4u + 1u];
+                row[(size_t)x * 3u + 2u] = s[(size_t)x * 4u + 2u];
+            }
+            hr = stm_write_all_hr(stm, row.data(), (ULONG)stride64);
+            if (hr < 0) return hr;
+        }
+    }
+    return S_OK;
+}
+
+HRESULT il_write_mask_dib(com_IStream *stm, int w, int h, const uint8_t *mask_bgra_topdown)
+{
+    uint64_t stride64 = (((uint64_t)w + 31ull) / 32ull) * 4ull;
+    uint64_t img_bytes64 = 0, total_size = 0;
+    if (!tt::checked_mul(stride64, (uint64_t)h, &img_bytes64) || img_bytes64 > 16ull * 1024ull * 1024ull)
+        return E_FAIL;
+    const uint64_t hdr_bytes = sizeof(il_bmfh) + sizeof(il_bmih) + 2u * sizeof(uint32_t);
+    if (!tt::checked_add(hdr_bytes, img_bytes64, &total_size) || total_size > 0xFFFFFFFFull)
+        return E_FAIL;
+
+    il_bmfh bmfh = { 0x4D42u /* "BM" */, (uint32_t)total_size, 0, 0, (uint32_t)hdr_bytes };
+    il_bmih bmih = { sizeof(il_bmih), w, h, 1u, 1u, 0u /* BI_RGB */, (uint32_t)img_bytes64, 0, 0, 2u, 0 };
+    uint32_t pal[2] = { 0x00000000u, 0x00FFFFFFu };
+    HRESULT hr = stm_write_all_hr(stm, &bmfh, sizeof(bmfh));
+    if (hr < 0) return hr;
+    hr = stm_write_all_hr(stm, &bmih, sizeof(bmih));
+    if (hr < 0) return hr;
+    hr = stm_write_all_hr(stm, pal, sizeof(pal));
+    if (hr < 0) return hr;
+
+    std::vector<uint8_t> row((size_t)stride64, 0);
+    size_t src_stride = (size_t)w * 4u;
+    for (int y = h - 1; y >= 0; y--) {
+        memset(row.data(), 0, (size_t)stride64);
+        const uint8_t *s = mask_bgra_topdown + (size_t)y * src_stride;
+        for (int x = 0; x < w; x++) {
+            uint32_t px = 0;
+            memcpy(&px, s + (size_t)x * 4u, 4);
+            if ((px & 0x00FFFFFFu) != 0)
+                row[(size_t)(x >> 3)] |= (uint8_t)(0x80u >> (x & 7));
+        }
+        hr = stm_write_all_hr(stm, row.data(), (ULONG)stride64);
+        if (hr < 0) return hr;
+    }
+    return S_OK;
+}
+
+HRESULT il_read_dib(com_IStream *stm, HANDLE *out_dib, int *out_w, int *out_h)
+{
+    *out_dib = nullptr; *out_w = 0; *out_h = 0;
+    il_bmfh bmfh = {};
+    il_bmih bmih = {};
+    HRESULT hr = stm_read_all_hr(stm, &bmfh, sizeof(bmfh));
+    if (hr < 0) return hr;
+    if (bmfh.bfType != 0x4D42u) return E_FAIL;
+    hr = stm_read_all_hr(stm, &bmih, sizeof(bmih));
+    if (hr < 0) return hr;
+    if (bmih.biSize != sizeof(il_bmih) || bmih.biPlanes != 1u || bmih.biCompression != 0u)
+        return E_FAIL;
+    if (bmih.biBitCount != 1 && bmih.biBitCount != 4 && bmih.biBitCount != 8 &&
+        bmih.biBitCount != 16 && bmih.biBitCount != 24 && bmih.biBitCount != 32)
+        return E_FAIL;
+    int64_t h64 = bmih.biHeight < 0 ? -(int64_t)bmih.biHeight : (int64_t)bmih.biHeight;
+    if (bmih.biWidth <= 0 || bmih.biWidth > 32768 || h64 <= 0 || h64 > 4096)
+        return E_FAIL;
+
+    uint32_t pal_count = 0;
+    if (bmih.biBitCount <= 8) {
+        uint32_t max_pal = 1u << bmih.biBitCount;
+        if (bmih.biClrUsed > max_pal) return E_FAIL;
+        pal_count = bmih.biClrUsed ? bmih.biClrUsed : max_pal;
+    } else {
+        if (bmih.biClrUsed > 256u) return E_FAIL;
+        pal_count = bmih.biClrUsed;
+    }
+    uint64_t pal_bytes = (uint64_t)pal_count * 4ull;
+    uint64_t min_off = sizeof(il_bmfh) + sizeof(il_bmih) + pal_bytes;
+    if (bmfh.bfOffBits < min_off || bmfh.bfOffBits > min_off + 4096ull)
+        return E_FAIL;
+
+    struct { il_bmih hdr; uint32_t colors[256]; } bmi = {};
+    bmi.hdr = bmih;
+    if (pal_count > 0) {
+        hr = stm_read_all_hr(stm, bmi.colors, (ULONG)pal_bytes);
+        if (hr < 0) return hr;
+    }
+    uint64_t pad = bmfh.bfOffBits - min_off;
+    if (pad > 0) {
+        std::vector<uint8_t> skip((size_t)pad);
+        hr = stm_read_all_hr(stm, skip.data(), (ULONG)pad);
+        if (hr < 0) return hr;
+    }
+
+    uint64_t row_bits = 0, img_bytes64 = 0;
+    if (!tt::checked_mul((uint64_t)bmih.biWidth, (uint64_t)bmih.biBitCount, &row_bits)) return E_FAIL;
+    uint64_t stride64 = ((row_bits + 31ull) / 32ull) * 4ull;
+    if (!tt::checked_mul(stride64, (uint64_t)h64, &img_bytes64) || img_bytes64 == 0 || img_bytes64 > 64ull * 1024ull * 1024ull)
+        return E_FAIL;
+
+    std::vector<uint8_t> raw((size_t)img_bytes64);
+    hr = stm_read_all_hr(stm, raw.data(), (ULONG)img_bytes64);
+    if (hr < 0) return hr;
+
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    typedef BOOL (WINAPI *dd_t)(HDC);
+    typedef BOOL (WINAPI *do_t)(HANDLE);
+    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
+    auto pCdib = g32<cdib_t>("CreateDIBSection");
+    auto pDd = g32<dd_t>("DeleteDC");
+    auto pDo = g32<do_t>("DeleteObject");
+    if (!pCcdc || !pCdib || !pDd || !pDo) return E_FAIL;
+
+    HDC dc = pCcdc(NULL);
+    void *bits = nullptr;
+    HANDLE dib = dc ? pCdib(dc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0) : NULL;
+    if (dc) pDd(dc);
+    if (!dib || !bits) { if (dib) pDo(dib); return E_OUTOFMEMORY; }
+    memcpy(bits, raw.data(), (size_t)img_bytes64);
+    *out_dib = dib;
+    *out_w = bmih.biWidth;
+    *out_h = (int)h64;
+    return S_OK;
+}
+
+HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
+{
+    if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
     com_IStream *stm = (com_IStream *)pstm_ptr;
-    if (!p || !stm || !stm->lpVtbl || !stm->lpVtbl->Write) return FALSE;
+    if (!stm || !tt_mem_readable(stm, sizeof(com_IStream)) ||
+        !stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(com_IStreamVtbl)) || !stm->lpVtbl->Write)
+        return E_INVALIDARG;
+    imagelist *p = il(h);
+    if (!p) return E_INVALIDARG;
+
     size_t count = p->images.size();
-    if (count > 0xFFFF || p->cx <= 0 || p->cy <= 0 || p->cx > 4096 || p->cy > 4096) return FALSE;
-    uint64_t total_w64 = (uint64_t)count * (uint64_t)p->cx;
-    uint64_t pix_bytes64 = total_w64 * (uint64_t)p->cy * 4ull;
-    if (count > 0 && (total_w64 > 32768ull || pix_bytes64 > 64ull * 1024ull * 1024ull)) return FALSE;
+    if (count > 0xFFFF || p->cx <= 0 || p->cy <= 0 || p->cx > 4096 || p->cy > 4096) return E_FAIL;
+    size_t strip_count = count > 0 ? count : 1;
+    uint64_t total_w64 = 0, pix_count64 = 0, pix_bytes64 = 0;
+    if (!tt::checked_mul((uint64_t)strip_count, (uint64_t)p->cx, &total_w64) || total_w64 > 32768ull) return E_FAIL;
+    if (!tt::checked_mul(total_w64, (uint64_t)p->cy, &pix_count64) ||
+        !tt::checked_mul(pix_count64, 4ull, &pix_bytes64) || pix_bytes64 > 64ull * 1024ull * 1024ull)
+        return E_FAIL;
+
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
+    typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
+    typedef BOOL (WINAPI *dd_t)(HDC);
+    typedef BOOL (WINAPI *do_t)(HANDLE);
+    typedef BOOL (WINAPI *die_t)(HDC, int, int, HANDLE, int, int, UINT, HANDLE, UINT);
+    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
+    auto pCdib = g32<cdib_t>("CreateDIBSection");
+    auto pSo = g32<so_t>("SelectObject");
+    auto pBb = g32<bb_t>("BitBlt");
+    auto pDd = g32<dd_t>("DeleteDC");
+    auto pDo = g32<do_t>("DeleteObject");
+    auto pDie = u32<die_t>("DrawIconEx");
+    if (!pCcdc || !pCdib || !pSo || !pBb || !pDd || !pDo) return E_FAIL;
+
+    int total_w = (int)total_w64;
+    struct { DWORD biSize; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xp, yp; DWORD cu, ci; } bi = {
+        40, total_w, -p->cy, 1, 32, 0, 0, 0, 0, 0, 0
+    };
+    HDC dc = pCcdc(NULL);
+    void *color_bits = nullptr;
+    HANDLE color_dib = dc ? pCdib(dc, &bi, 0, &color_bits, NULL, 0) : NULL;
+    if (!color_dib || !color_bits) { if (color_dib) pDo(color_dib); if (dc) pDd(dc); return E_OUTOFMEMORY; }
+
+    HANDLE old_color = pSo(dc, color_dib);
+    memset(color_bits, 0, (size_t)pix_bytes64);
+    bool has_mask = (p->flags & ILC_MASK) != 0;
+    for (size_t i = 0; i < count; i++) {
+        COLORREF draw_bk = has_mask ? 0 : (p->bk == CLR_NONE_ ? 0 : p->bk);
+        UINT style = has_mask ? 0x20u /* ILD_IMAGE */ : 0u;
+        tt_ImageList_DrawEx(p, (int)i, dc, (int)i * p->cx, 0, p->cx, p->cy, draw_bk, CLR_NONE_, style);
+    }
+    pSo(dc, old_color);
+
+    HANDLE mask_dib = nullptr;
+    void *mask_bits = nullptr;
+    if (has_mask) {
+        mask_dib = pCdib(dc, &bi, 0, &mask_bits, NULL, 0);
+        if (!mask_dib || !mask_bits) {
+            if (mask_dib) pDo(mask_dib);
+            pDd(dc); pDo(color_dib);
+            return E_OUTOFMEMORY;
+        }
+        HANDLE old_mask = pSo(dc, mask_dib);
+        /* Titania's draw_one/MaskBlt convention: 1 (white) = opaque, 0 (black) = transparent */
+        uint32_t *mpx_all = (uint32_t *)mask_bits;
+        for (size_t k = 0; k < (size_t)pix_count64; k++) mpx_all[k] = 0x00FFFFFFu;
+        HDC src_dc = pCcdc(NULL);
+        for (size_t i = 0; i < count; i++) {
+            const image &im = p->images[i];
+            int dx = (int)i * p->cx;
+            if (im.icon) {
+                /* DI_MASK writes white for transparent and black for opaque; invert to 1 = opaque */
+                for (int y = 0; y < p->cy; y++)
+                    for (int x = 0; x < p->cx; x++)
+                        mpx_all[(size_t)y * (size_t)total_w + (size_t)(dx + x)] = 0;
+                if (pDie) pDie(dc, dx, 0, im.icon, p->cx, p->cy, 0, NULL, 1 /* DI_MASK */);
+                for (int y = 0; y < p->cy; y++)
+                    for (int x = 0; x < p->cx; x++)
+                        mpx_all[(size_t)y * (size_t)total_w + (size_t)(dx + x)] ^= 0x00FFFFFFu;
+            } else if (im.s && im.s->mask && src_dc) {
+                HANDLE om = pSo(src_dc, im.s->mask);
+                pBb(dc, dx, 0, p->cx, p->cy, src_dc, im.index * p->cx, 0, 0x00CC0020 /* SRCCOPY */);
+                pSo(src_dc, om);
+            } else if (im.s && im.s->bmp && im.key != CLR_NONE_) {
+                uint32_t key_rgb = ((im.key & 0xFFu) << 16) | (im.key & 0xFF00u) | ((im.key >> 16) & 0xFFu);
+                const uint32_t *cpx = (const uint32_t *)color_bits;
+                for (int y = 0; y < p->cy; y++) {
+                    for (int x = 0; x < p->cx; x++) {
+                        size_t idx = (size_t)y * (size_t)total_w + (size_t)(dx + x);
+                        mpx_all[idx] = ((cpx[idx] & 0x00FFFFFFu) == key_rgb) ? 0u : 0x00FFFFFFu;
+                    }
+                }
+            }
+        }
+        if (src_dc) pDd(src_dc);
+        pSo(dc, old_mask);
+    }
+    pDd(dc);
 
     il_stream_hdr hdr = {};
-    hdr.magic = 0x4C49u; /* "IL" */
-    hdr.version = 0x0101u;
+    hdr.magic = IL_STREAM_MAGIC;
+    hdr.version = (dwFlags == ILP_DOWNLEVEL_) ? IL_STREAM_VER_V5 : IL_STREAM_VER_V6;
     hdr.count = (uint16_t)count;
-    hdr.max_count = (uint16_t)count;
-    hdr.grow = (uint16_t)(p->grow > 0 ? p->grow : 1);
+    hdr.max_count = (uint16_t)strip_count;
+    hdr.grow = (uint16_t)(p->grow > 0 ? std::min(p->grow, 0xFFFF) : 1);
     hdr.cx = (uint16_t)p->cx;
     hdr.cy = (uint16_t)p->cy;
     hdr.bk = p->bk;
     hdr.flags = (uint16_t)(p->flags & 0xFFFFu);
     for (int i = 0; i < 4; i++) hdr.overlay[i] = (int16_t)p->overlay[i + 1];
-    if (!stm_write_all(stm, &hdr, sizeof hdr)) return FALSE;
-    if (count == 0) return TRUE;
 
+    HRESULT hr = stm_write_all_hr(stm, &hdr, sizeof(hdr));
+    if (hr >= 0) {
+        bool write_24 = (dwFlags == ILP_DOWNLEVEL_) && ((p->flags & 0xFEu) == 0x20u);
+        hr = il_write_color_dib(stm, total_w, p->cy, (const uint8_t *)color_bits, write_24);
+    }
+    if (hr >= 0 && has_mask)
+        hr = il_write_mask_dib(stm, total_w, p->cy, (const uint8_t *)mask_bits);
+    if (hr >= 0 && dwFlags == ILP_NORMAL_) {
+        il_stream_v6_ext ext = {};
+        ext.flags = p->flags;
+        for (int i = 0; i < 11; i++) ext.overlay[i] = (int16_t)p->overlay[i + 5];
+        hr = stm_write_all_hr(stm, &ext, sizeof(ext));
+    }
+
+    if (mask_dib) pDo(mask_dib);
+    pDo(color_dib);
+    return hr;
+}
+
+HRESULT il_read_stream(DWORD dwFlags, void *pstm_ptr, void **out_himl)
+{
+    *out_himl = nullptr;
+    if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
+    com_IStream *stm = (com_IStream *)pstm_ptr;
+    if (!stm || !tt_mem_readable(stm, sizeof(com_IStream)) ||
+        !stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(com_IStreamVtbl)) || !stm->lpVtbl->Read)
+        return E_INVALIDARG;
+
+    il_stream_hdr hdr = {};
+    HRESULT hr = stm_read_all_hr(stm, &hdr, sizeof(hdr));
+    if (hr < 0) return hr;
+    if (hdr.magic != IL_STREAM_MAGIC) return E_FAIL;
+    if (hdr.version != IL_STREAM_VER_V5 && hdr.version != IL_STREAM_VER_V6) return E_FAIL;
+    if (hdr.cx == 0 || hdr.cy == 0 || hdr.cx > 4096 || hdr.cy > 4096) return E_FAIL;
+
+    typedef BOOL (WINAPI *do_t)(HANDLE);
+    auto pDo = g32<do_t>("DeleteObject");
+    if (!pDo) return E_FAIL;
+
+    HANDLE color_dib = nullptr, mask_dib = nullptr;
+    int cw = 0, ch = 0, mw = 0, mh = 0;
+    hr = il_read_dib(stm, &color_dib, &cw, &ch);
+    if (hr < 0) return hr;
+
+    bool has_mask = (hdr.flags & ILC_MASK) != 0;
+    if (has_mask) {
+        hr = il_read_dib(stm, &mask_dib, &mw, &mh);
+        if (hr < 0) { pDo(color_dib); return hr; }
+        if (mw < cw || mh < ch) { pDo(mask_dib); pDo(color_dib); return E_FAIL; }
+    }
+
+    il_stream_v6_ext ext = {};
+    bool has_v6_ext = (hdr.version == IL_STREAM_VER_V6);
+    if (has_v6_ext) {
+        hr = stm_read_all_hr(stm, &ext, sizeof(ext));
+        if (hr < 0) {
+            if (mask_dib) pDo(mask_dib);
+            pDo(color_dib);
+            return hr;
+        }
+    }
+
+    UINT final_flags = (has_v6_ext && dwFlags == ILP_NORMAL_) ? ext.flags : (UINT)hdr.flags;
+    void *h = tt_ImageList_Create(hdr.cx, hdr.cy, final_flags, hdr.count ? hdr.count : 1, hdr.grow ? hdr.grow : 1);
+    if (!h) {
+        if (mask_dib) pDo(mask_dib);
+        pDo(color_dib);
+        return E_OUTOFMEMORY;
+    }
+    tt_ImageList_SetBkColor(h, hdr.bk);
+
+    if (hdr.count > 0) {
+        int cols = cw / hdr.cx;
+        int rows = ch / hdr.cy;
+        uint64_t cap = 0, flat_w64 = 0;
+        if (cols <= 0 || rows <= 0 || !tt::checked_mul((uint64_t)cols, (uint64_t)rows, &cap) || cap < (uint64_t)hdr.count ||
+            !tt::checked_mul((uint64_t)hdr.count, (uint64_t)hdr.cx, &flat_w64) || flat_w64 > 32768ull) {
+            tt_ImageList_Destroy(h);
+            if (mask_dib) pDo(mask_dib);
+            pDo(color_dib);
+            return E_FAIL;
+        }
+        if (rows == 1 && cols == (int)hdr.count) {
+            if (tt_ImageList_Add(h, color_dib, mask_dib) < 0) {
+                tt_ImageList_Destroy(h);
+                if (mask_dib) pDo(mask_dib);
+                pDo(color_dib);
+                return E_FAIL;
+            }
+        } else {
+            /* Repack multi-row or padded strip into exact hdr.count x 1 horizontal strip */
+            typedef HDC (WINAPI *ccdc_t)(HDC);
+            typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
+            typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
+            typedef BOOL (WINAPI *bb_t)(HDC, int, int, int, int, HDC, int, int, DWORD);
+            typedef BOOL (WINAPI *dd_t)(HDC);
+            auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
+            auto pCb = g32<cb_t>("CreateBitmap");
+            auto pSo = g32<so_t>("SelectObject");
+            auto pBb = g32<bb_t>("BitBlt");
+            auto pDd = g32<dd_t>("DeleteDC");
+            HDC sdc = pCcdc ? pCcdc(NULL) : NULL;
+            HDC ddc = pCcdc ? pCcdc(NULL) : NULL;
+            HANDLE flat_c = (sdc && ddc && pCb) ? pCb((int)flat_w64, hdr.cy, 1, 32, NULL) : NULL;
+            HANDLE flat_m = (flat_c && mask_dib) ? pCb((int)flat_w64, hdr.cy, 1, 1, NULL) : NULL;
+            if (!flat_c || (mask_dib && !flat_m)) {
+                if (flat_m) pDo(flat_m);
+                if (flat_c) pDo(flat_c);
+                if (sdc && pDd) pDd(sdc);
+                if (ddc && pDd) pDd(ddc);
+                tt_ImageList_Destroy(h);
+                if (mask_dib) pDo(mask_dib);
+                pDo(color_dib);
+                return E_OUTOFMEMORY;
+            }
+            HANDLE os = pSo(sdc, color_dib), od = pSo(ddc, flat_c);
+            for (int i = 0; i < (int)hdr.count; i++) {
+                int sx = (i % cols) * hdr.cx, sy = (i / cols) * hdr.cy;
+                pBb(ddc, i * hdr.cx, 0, hdr.cx, hdr.cy, sdc, sx, sy, 0x00CC0020 /* SRCCOPY */);
+            }
+            pSo(sdc, os); pSo(ddc, od);
+            if (mask_dib && flat_m) {
+                os = pSo(sdc, mask_dib); od = pSo(ddc, flat_m);
+                for (int i = 0; i < (int)hdr.count; i++) {
+                    int sx = (i % cols) * hdr.cx, sy = (i / cols) * hdr.cy;
+                    pBb(ddc, i * hdr.cx, 0, hdr.cx, hdr.cy, sdc, sx, sy, 0x00CC0020 /* SRCCOPY */);
+                }
+                pSo(sdc, os); pSo(ddc, od);
+            }
+            pDd(sdc); pDd(ddc);
+            int added = tt_ImageList_Add(h, flat_c, flat_m);
+            if (flat_m) pDo(flat_m);
+            pDo(flat_c);
+            if (added < 0) {
+                tt_ImageList_Destroy(h);
+                if (mask_dib) pDo(mask_dib);
+                pDo(color_dib);
+                return E_FAIL;
+            }
+        }
+    }
+
+    if (mask_dib) pDo(mask_dib);
+    pDo(color_dib);
+
+    for (int i = 0; i < 4; i++) {
+        if (hdr.overlay[i] >= 0 && hdr.overlay[i] < (int)hdr.count)
+            tt_ImageList_SetOverlayImage(h, hdr.overlay[i], i + 1);
+    }
+    if (has_v6_ext && dwFlags == ILP_NORMAL_) {
+        for (int i = 0; i < 11; i++) {
+            if (ext.overlay[i] >= 0 && ext.overlay[i] < (int)hdr.count)
+                tt_ImageList_SetOverlayImage(h, ext.overlay[i], i + 5);
+        }
+    }
+    *out_himl = h;
+    return S_OK;
+}
+} // namespace
+
+static WINAPI BOOL tt_ImageList_Write(void *h, void *pstm_ptr)
+{
+    return il_write_stream(h, ILP_DOWNLEVEL_, pstm_ptr) == S_OK ? TRUE : FALSE;
+}
+
+static WINAPI HRESULT tt_ImageList_WriteEx(void *h, DWORD dwFlags, void *pstm_ptr)
+{
+    return il_write_stream(h, dwFlags, pstm_ptr);
+}
+
+static WINAPI void *tt_ImageList_Read(void *pstm_ptr)
+{
+    void *h = nullptr;
+    return il_read_stream(ILP_NORMAL_, pstm_ptr, &h) == S_OK ? h : NULL;
+}
+
+static WINAPI HRESULT tt_ImageList_ReadEx(DWORD dwFlags, void *pstm_ptr, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (dwFlags != ILP_NORMAL_ && dwFlags != ILP_DOWNLEVEL_) return E_INVALIDARG;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!iml_iid_supported(riid)) return E_NOINTERFACE;
+    void *h = nullptr;
+    HRESULT hr = il_read_stream(dwFlags, pstm_ptr, &h);
+    if (hr < 0) return hr;
+    hr = iml_wrap_new(h, true, riid, ppv);
+    if (hr < 0) tt_ImageList_Destroy(h);
+    return hr;
+}
+
+/* comctl32 v6 DrawShadowText: soft alpha-blended shadow at (ixOffset, iyOffset) + foreground text */
+static WINAPI int tt_DrawShadowText(HDC hdc, LPCWSTR pszText, UINT cch, RECT *prc, DWORD dwFlags,
+                                    COLORREF crText, COLORREF crShadow, int ixOffset, int iyOffset)
+{
+    constexpr DWORD DT_CENTER_ = 0x00000001u, DT_RIGHT_ = 0x00000002u;
+    constexpr DWORD DT_VCENTER_ = 0x00000004u, DT_BOTTOM_ = 0x00000008u;
+    constexpr DWORD DT_SINGLELINE_ = 0x00000020u, DT_NOCLIP_ = 0x00000100u;
+    constexpr DWORD DT_CALCRECT_ = 0x00000400u, DT_MODIFYSTRING_ = 0x00010000u;
+
+    if (!hdc || !pszText || !prc) return 0;
+    bool calc_only = (dwFlags & DT_CALCRECT_) != 0;
+    if (calc_only ? !tt_mem_writable(prc, sizeof(RECT)) : !tt_mem_readable(prc, sizeof(RECT)))
+        return 0;
+
+    size_t max_chars = (cch == (UINT)-1) ? 65536u : (size_t)cch;
+    if (cch != (UINT)-1 && (cch == 0 || cch > (UINT)INT_MAX)) return 0;
+    size_t actual_len = 0;
+    if (!tt_safe_wcsnlen(pszText, max_chars, &actual_len) || actual_len == 0) return 0;
+    int n = (int)std::min(actual_len, (size_t)INT_MAX);
+
+    typedef int (WINAPI *dtw_t)(HDC, LPCWSTR, int, RECT *, UINT);
+    typedef int (WINAPI *sbm_t)(HDC, int);
+    typedef COLORREF (WINAPI *stc_t)(HDC, COLORREF);
+    typedef HANDLE (WINAPI *gco_t)(HDC, UINT);
     typedef HDC (WINAPI *ccdc_t)(HDC);
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
     typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
     typedef BOOL (WINAPI *dd_t)(HDC);
     typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pCdib = g32<cdib_t>("CreateDIBSection");
-    auto pSo = g32<so_t>("SelectObject");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDo = g32<do_t>("DeleteObject");
-    if (!pCcdc || !pCdib || !pSo || !pDd || !pDo) return FALSE;
+    struct BLENDFUNCTION_ { BYTE BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; };
+    static_assert(sizeof(BLENDFUNCTION_) == 4, "BLENDFUNCTION size");
+    typedef BOOL (WINAPI *ab_t)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION_);
 
-    int total_w = (int)total_w64;
-    uint32_t pix_bytes = (uint32_t)pix_bytes64;
-    HDC dc = pCcdc(NULL);
-    struct { DWORD biSize; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xp, yp; DWORD cu, ci; } bi = {
-        40, total_w, -p->cy, 1, 32, 0, 0, 0, 0, 0, 0
-    };
-    void *bits = nullptr;
-    HANDLE dib = dc ? pCdib(dc, &bi, 0, &bits, NULL, 0) : NULL;
-    if (!dib || !bits) { if (dib) pDo(dib); if (dc) pDd(dc); return FALSE; }
-    HANDLE old = pSo(dc, dib);
-    memset(bits, 0, (size_t)pix_bytes);
-    for (size_t i = 0; i < count; i++)
-        tt_ImageList_DrawEx(h, (int)i, dc, (int)i * p->cx, 0, p->cx, p->cy, p->bk == CLR_NONE_ ? 0 : p->bk, CLR_NONE_, 0);
-    pSo(dc, old);
-    pDd(dc);
+    auto pDtw = u32<dtw_t>("DrawTextW");
+    auto pSbm = g32<sbm_t>("SetBkMode");
+    auto pStc = g32<stc_t>("SetTextColor");
+    if (!pDtw || !pSbm || !pStc) return 0;
 
-    bool ok = stm_write_all(stm, &pix_bytes, sizeof pix_bytes) && stm_write_all(stm, bits, pix_bytes);
-    pDo(dib);
-    return ok ? TRUE : FALSE;
-}
+    dwFlags &= ~DT_MODIFYSTRING_;
+    if (calc_only)
+        return pDtw(hdc, pszText, n, prc, dwFlags);
 
-static WINAPI void *tt_ImageList_Read(void *pstm_ptr)
-{
-    com_IStream *stm = (com_IStream *)pstm_ptr;
-    if (!stm || !stm->lpVtbl || !stm->lpVtbl->Read) return NULL;
-    il_stream_hdr hdr = {};
-    if (!stm_read_all(stm, &hdr, sizeof hdr)) return NULL;
-    if (hdr.magic != 0x4C49u || hdr.cx == 0 || hdr.cy == 0 || hdr.cx > 4096 || hdr.cy > 4096) return NULL;
-    uint64_t total_w64 = (uint64_t)hdr.count * (uint64_t)hdr.cx;
-    uint64_t expected64 = total_w64 * (uint64_t)hdr.cy * 4ull;
-    if (hdr.count > 0 && (total_w64 > 32768ull || expected64 > 64ull * 1024ull * 1024ull)) return NULL;
+    int old_bk = pSbm(hdc, 1 /* TRANSPARENT */);
+    if (old_bk == 0) return 0;
+    COLORREF old_clr = pStc(hdc, crText);
 
-    void *h = tt_ImageList_Create(hdr.cx, hdr.cy, hdr.flags | 0x20 /* ILC_COLOR32 */, hdr.count ? hdr.count : 1, hdr.grow ? hdr.grow : 1);
-    if (!h) return NULL;
-    tt_ImageList_SetBkColor(h, hdr.bk);
-    if (hdr.count == 0) return h;
-
-    uint32_t pix_bytes = 0;
-    if (!stm_read_all(stm, &pix_bytes, sizeof pix_bytes) || (uint64_t)pix_bytes != expected64) {
-        tt_ImageList_Destroy(h);
-        return NULL;
+    RECT rc = *prc;
+    RECT calc = rc;
+    int measured_h = pDtw(hdc, pszText, n, &calc, dwFlags | DT_CALCRECT_);
+    if (measured_h <= 0) {
+        pStc(hdc, old_clr);
+        pSbm(hdc, old_bk);
+        return 0;
     }
-    std::vector<uint8_t> buf((size_t)pix_bytes);
-    if (!stm_read_all(stm, buf.data(), pix_bytes)) {
-        tt_ImageList_Destroy(h);
-        return NULL;
+
+    int64_t calc_w = (int64_t)calc.right - (int64_t)calc.left;
+    int64_t calc_h = (int64_t)calc.bottom - (int64_t)calc.top;
+    int64_t rc_w = (int64_t)rc.right - (int64_t)rc.left;
+    int64_t rc_h = (int64_t)rc.bottom - (int64_t)rc.top;
+    int64_t bx0 = rc.left;
+    if (dwFlags & DT_CENTER_) bx0 = (int64_t)rc.left + (rc_w - calc_w) / 2;
+    else if (dwFlags & DT_RIGHT_) bx0 = (int64_t)rc.right - calc_w;
+    int64_t by0 = rc.top;
+    if ((dwFlags & DT_SINGLELINE_) && (dwFlags & DT_VCENTER_)) by0 = (int64_t)rc.top + (rc_h - calc_h) / 2;
+    else if ((dwFlags & DT_SINGLELINE_) && (dwFlags & DT_BOTTOM_)) by0 = (int64_t)rc.bottom - calc_h;
+    int64_t bx1 = bx0 + calc_w;
+    int64_t by1 = by0 + calc_h;
+    if (!(dwFlags & DT_NOCLIP_)) {
+        if (bx0 < rc.left) bx0 = rc.left;
+        if (by0 < rc.top) by0 = rc.top;
+        if (bx1 > rc.right) bx1 = rc.right;
+        if (by1 > rc.bottom) by1 = rc.bottom;
     }
-    typedef HDC (WINAPI *ccdc_t)(HDC);
-    typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
-    typedef BOOL (WINAPI *dd_t)(HDC);
-    typedef BOOL (WINAPI *do_t)(HANDLE);
-    auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
-    auto pCdib = g32<cdib_t>("CreateDIBSection");
-    auto pDd = g32<dd_t>("DeleteDC");
-    auto pDo = g32<do_t>("DeleteObject");
-    HDC dc = pCcdc ? pCcdc(NULL) : NULL;
-    struct { DWORD biSize; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xp, yp; DWORD cu, ci; } bi = {
-        40, (LONG)total_w64, -(LONG)hdr.cy, 1, 32, 0, 0, 0, 0, 0, 0
-    };
-    void *bits = nullptr;
-    HANDLE dib = (dc && pCdib) ? pCdib(dc, &bi, 0, &bits, NULL, 0) : NULL;
-    if (dc && pDd) pDd(dc);
-    if (!dib || !bits) { if (dib && pDo) pDo(dib); tt_ImageList_Destroy(h); return NULL; }
-    memcpy(bits, buf.data(), (size_t)pix_bytes);
-    tt_ImageList_Add(h, dib, NULL);
-    pDo(dib);
-    for (int i = 0; i < 4; i++)
-        if (hdr.overlay[i] >= 0) tt_ImageList_SetOverlayImage(h, hdr.overlay[i], i + 1);
-    return h;
+
+    if (bx1 > bx0 && by1 > by0) {
+        constexpr int pad = 2;
+        int64_t ox64 = bx0 - pad, oy64 = by0 - pad;
+        int64_t dw64 = (bx1 - bx0) + 2 * pad, dh64 = (by1 - by0) + 2 * pad;
+        int64_t dx64 = ox64 + (int64_t)ixOffset, dy64 = oy64 + (int64_t)iyOffset;
+        uint64_t pixels64 = 0;
+
+        auto pGco = g32<gco_t>("GetCurrentObject");
+        auto pCcdc = g32<ccdc_t>("CreateCompatibleDC");
+        auto pCdib = g32<cdib_t>("CreateDIBSection");
+        auto pSo = g32<so_t>("SelectObject");
+        auto pDd = g32<dd_t>("DeleteDC");
+        auto pDo = g32<do_t>("DeleteObject");
+        auto pAb = g32<ab_t>("GdiAlphaBlend");
+
+        bool drew_shadow = false;
+        if (pGco && pCcdc && pCdib && pSo && pDd && pDo && pAb &&
+            dw64 > 0 && dh64 > 0 && dw64 <= 8192 && dh64 <= 8192 &&
+            tt::checked_mul((uint64_t)dw64, (uint64_t)dh64, &pixels64) && pixels64 <= 16ull * 1024ull * 1024ull &&
+            ox64 >= (int64_t)INT_MIN / 2 && ox64 <= (int64_t)INT_MAX / 2 &&
+            oy64 >= (int64_t)INT_MIN / 2 && oy64 <= (int64_t)INT_MAX / 2 &&
+            dx64 >= (int64_t)INT_MIN / 2 && dx64 <= (int64_t)INT_MAX / 2 &&
+            dy64 >= (int64_t)INT_MIN / 2 && dy64 <= (int64_t)INT_MAX / 2) {
+            int dw = (int)dw64, dh = (int)dh64;
+            HDC memdc = pCcdc(hdc);
+            struct { DWORD biSize; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xp, yp; DWORD cu, ci; } bi = {
+                40, dw, -dh, 1, 32, 0, 0, 0, 0, 0, 0
+            };
+            void *bits_ptr = nullptr;
+            HANDLE dib = memdc ? pCdib(memdc, &bi, 0, &bits_ptr, NULL, 0) : NULL;
+            if (dib && bits_ptr) {
+                HANDLE old_bmp = pSo(memdc, dib);
+                HANDLE hfont = pGco(hdc, 6 /* OBJ_FONT */);
+                HANDLE old_font = hfont ? pSo(memdc, hfont) : NULL;
+                uint32_t *bits = (uint32_t *)bits_ptr;
+                memset(bits, 0, (size_t)pixels64 * sizeof(uint32_t));
+                pSbm(memdc, 1 /* TRANSPARENT */);
+                pStc(memdc, 0x00FFFFFFu);
+                auto clamp32 = [](int64_t v) -> LONG {
+                    if (v < (int64_t)INT_MIN / 2) return INT_MIN / 2;
+                    if (v > (int64_t)INT_MAX / 2) return INT_MAX / 2;
+                    return (LONG)v;
+                };
+                RECT drc = {
+                    clamp32((int64_t)rc.left - ox64), clamp32((int64_t)rc.top - oy64),
+                    clamp32((int64_t)rc.right - ox64), clamp32((int64_t)rc.bottom - oy64)
+                };
+                pDtw(memdc, pszText, n, &drc, dwFlags);
+
+                std::vector<uint8_t> cov((size_t)pixels64);
+                for (size_t i = 0; i < (size_t)pixels64; i++) {
+                    uint32_t px = bits[i];
+                    uint8_t r = (uint8_t)((px >> 16) & 0xFFu);
+                    uint8_t g = (uint8_t)((px >> 8) & 0xFFu);
+                    uint8_t b = (uint8_t)(px & 0xFFu);
+                    cov[i] = std::max(r, std::max(g, b));
+                }
+
+                uint32_t sr = crShadow & 0xFFu;
+                uint32_t sg = (crShadow >> 8) & 0xFFu;
+                uint32_t sb = (crShadow >> 16) & 0xFFu;
+                static const uint32_t k3[3][3] = { { 1, 2, 1 }, { 2, 8, 2 }, { 1, 2, 1 } };
+                for (int y = 0; y < dh; y++) {
+                    for (int x = 0; x < dw; x++) {
+                        uint32_t acc = 0;
+                        for (int ky = -1; ky <= 1; ky++) {
+                            int yy = y + ky;
+                            if (yy < 0 || yy >= dh) continue;
+                            const uint8_t *row = cov.data() + (size_t)yy * (size_t)dw;
+                            for (int kx = -1; kx <= 1; kx++) {
+                                int xx = x + kx;
+                                if (xx < 0 || xx >= dw) continue;
+                                acc += (uint32_t)row[xx] * k3[ky + 1][kx + 1];
+                            }
+                        }
+                        if (acc == 0) {
+                            bits[(size_t)y * (size_t)dw + (size_t)x] = 0;
+                        } else {
+                            uint32_t a = (acc * 200u + 2550u) / 5100u;
+                            if (a > 255u) a = 255u;
+                            uint32_t pr = (sr * a + 127u) / 255u;
+                            uint32_t pg = (sg * a + 127u) / 255u;
+                            uint32_t pb = (sb * a + 127u) / 255u;
+                            bits[(size_t)y * (size_t)dw + (size_t)x] = (a << 24) | (pr << 16) | (pg << 8) | pb;
+                        }
+                    }
+                }
+
+                BLENDFUNCTION_ bf = { 0 /* AC_SRC_OVER */, 0, 255, 1 /* AC_SRC_ALPHA */ };
+                drew_shadow = pAb(hdc, (int)dx64, (int)dy64, dw, dh, memdc, 0, 0, dw, dh, bf) != FALSE;
+
+                if (old_font) pSo(memdc, old_font);
+                pSo(memdc, old_bmp);
+                pDo(dib);
+            }
+            if (memdc) pDd(memdc);
+        }
+
+        if (!drew_shadow) {
+            auto clamp32 = [](int64_t v) -> LONG {
+                if (v < (int64_t)INT_MIN / 2) return INT_MIN / 2;
+                if (v > (int64_t)INT_MAX / 2) return INT_MAX / 2;
+                return (LONG)v;
+            };
+            RECT srect = {
+                clamp32((int64_t)rc.left + ixOffset), clamp32((int64_t)rc.top + iyOffset),
+                clamp32((int64_t)rc.right + ixOffset), clamp32((int64_t)rc.bottom + iyOffset)
+            };
+            pStc(hdc, crShadow);
+            pDtw(hdc, pszText, n, &srect, dwFlags);
+        }
+    }
+
+    pStc(hdc, crText);
+    int ret = pDtw(hdc, pszText, n, &rc, dwFlags);
+    pStc(hdc, old_clr);
+    pSbm(hdc, old_bk);
+    return ret;
 }
 
 static WINAPI void tt_GetEffectiveClientRect(HWND hWnd, RECT *lprc, const int *lpInfo)
@@ -1566,8 +2238,9 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(ImageList_DragMove), TT_X(ImageList_DragLeave), TT_X(ImageList_DragShowNolock), TT_X(ImageList_EndDrag), TT_X(ImageList_GetDragImage),
     TT_X(ImageList_AddIcon), TT_X(ImageList_GetImageRect), TT_X(ImageList_GetFlags), TT_X(ImageList_SetFlags), TT_X(ImageList_SetOverlayImage),
     TT_X(ImageList_DrawIndirect), TT_X(ImageList_Copy), TT_X(ImageList_LoadImageW), TT_X(ImageList_LoadImageA), { "ImageList_LoadImage", (void *)tt_ImageList_LoadImageA },
-    TT_X(ImageList_Merge), TT_X(ImageList_Read), TT_X(ImageList_Write), TT_X(ImageList_SetDragCursorImage), TT_X(ImageList_SetFilter),
-    TT_X(HIMAGELIST_QueryInterface),
+    TT_X(ImageList_Merge), TT_X(ImageList_Read), TT_X(ImageList_ReadEx), TT_X(ImageList_Write), TT_X(ImageList_WriteEx),
+    TT_X(ImageList_SetDragCursorImage), TT_X(ImageList_SetFilter),
+    TT_X(ImageList_CoCreateInstance), TT_X(HIMAGELIST_QueryInterface), TT_X(DrawShadowText),
     TT_X(MenuHelp), { "#2", (void *)tt_MenuHelp },
     TT_X(ShowHideMenuCtl), { "#3", (void *)tt_ShowHideMenuCtl },
     TT_X(GetEffectiveClientRect), { "#4", (void *)tt_GetEffectiveClientRect },

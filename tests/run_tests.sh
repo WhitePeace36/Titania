@@ -1856,6 +1856,7 @@ run "ac_syscalls_528 (anti-cheat syscalls: access/guard-page hardening, signing 
 run "ntdll_wave2_529 (65 non-syscall ntdll Wave 2 exports: Ldr checksum/res/OOP/MUI/SxS, Dbg/EH/Verifier/TraceDB, Rtl proc/heap/lock/timer/secMem)" "NTDLL_WAVE2_529 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave2_529.exe
 run "ntdll_wave3_531 (ntdll Wave 3: 37 syscalls - WNF completion, WorkerFactory, VM/AWE/Partition/PSS, Security/Token/Audit/Signing)" "NTDLL_WAVE3_531 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave3_531.exe
 run "arc_ntremoveio_536 (ARC Raiders / The Finals E111000D: NtRemoveIoCompletion/Ex/Query handle-before-probe + alignment-aware syscall probing)" "ARC_NTREMOVEIO_536 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania arc_ntremoveio_536.exe
+run "comctl32_v6_520 (DrawShadowText, ImageList_CoCreateInstance + CLSID_ImageList, ImageList_WriteEx/ReadEx ILP_NORMAL/ILP_DOWNLEVEL)" "COMCTL32_V6_520 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania comctl32_v6_520.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
