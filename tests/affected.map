@@ -456,3 +456,7 @@ src/ntdll_rtl_str_ext.cpp ^(ntdll_wave5_532|ntdll|rtl|p3_ntdll_452|export_parity
 src/ntdll_rtl_range.cpp   ^(ntdll_wave5_532|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
 src/rtl_tree.cpp          ^(ntdll_wave5_532|ntdll|rtl|export_parity|builtin)\b
 tests/ntdll_wave5_532.c   ^ntdll_wave5_532\b
+src/ntdll_csr.cpp       ^(ntdll_wave6_534|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
+src/ntdll_memstream.cpp ^(ntdll_wave6_534|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
+src/ntdll_propset.cpp   ^(ntdll_wave6_534|ntdll|rtl|registry|p3_ntdll_452|export_parity|builtin)\b
+tests/ntdll_wave6_534.c ^ntdll_wave6_534\b

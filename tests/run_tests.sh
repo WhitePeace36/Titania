@@ -1860,6 +1860,7 @@ run "comctl32_v6_520 (DrawShadowText, ImageList_CoCreateInstance + CLSID_ImageLi
 run "game_blockers_535 (builtin .data RW + nt_body_ptrs off .data+0, no host ELF leaks on kernelbase/combase/user32, api-ms-win-core-fibers-l1-1-2 + FlsGetValue2 LastError, D3DKMT type 0, FlushFileBuffers RO check, Winsock EISCONN)" "GAME_BLOCKERS_535 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania game_blockers_535.exe
 run "ntdll_wave4_533 (ntdll Wave 4: 56 syscalls - ALPC/LPC, EventPair, Enclave, Profiling/AuxCounter, File/Quota/Copy, Proc/Obj/Session)" "NTDLL_WAVE4_533 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave4_533.exe
 run "ntdll_wave5_532 (56 non-syscall ntdll Wave 5 exports: Security/SD/ACL 15, Path/String/NLS/BootStatus 25, RangeList 12, PfxPrefixTable 4)" "NTDLL_WAVE5_532 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave5_532.exe
+run "ntdll_wave6_534 (64 non-syscall ntdll Wave 6 exports: CSRSS client, RtlMemoryStream, RtlPropertySet, RtlRXact, Nt/ZwGetPlugPlayEvent)" "NTDLL_WAVE6_534 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave6_534.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
