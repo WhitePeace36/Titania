@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unordered_map>
+#include <vector>
 
 extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 
@@ -27,6 +28,7 @@ constexpr NTSTATUS ST_ACCESS_VIOLATION       = (NTSTATUS)0xC0000005;
 constexpr NTSTATUS ST_INVALID_HANDLE         = (NTSTATUS)0xC0000008;
 constexpr NTSTATUS ST_INVALID_PARAMETER      = (NTSTATUS)0xC000000D;
 constexpr NTSTATUS ST_NO_MEMORY              = (NTSTATUS)0xC0000017;
+constexpr NTSTATUS ST_ACCESS_DENIED          = (NTSTATUS)0xC0000022;
 constexpr NTSTATUS ST_PORT_CONNECTION_REFUSED = (NTSTATUS)0xC0000041;
 constexpr NTSTATUS ST_NOT_SUPPORTED          = (NTSTATUS)0xC00000BB;
 constexpr DWORD    EX_DATATYPE_MISALIGNMENT  = 0x80000002u;
@@ -229,9 +231,12 @@ static WINAPI ULONG tt_CsrAllocateMessagePointer(CSR_CAPTURE_BUFFER_ *CaptureBuf
         }
     } else {
         /* Caller-constructed CSR_CAPTURE_BUFFER: check pointer-array and data bounds safely. */
-        size_t slot_off = 0, slot_end = 0;
-        if (__builtin_mul_overflow((size_t)ptr_idx + 1u, sizeof(ULONG_PTR), &slot_off) ||
-            __builtin_add_overflow(offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), slot_off, &slot_end)) {
+        size_t next_cnt = 0, slot_off = 0, slot_end = 0;
+        if (ptr_idx == 0xFFFFFFFFu ||
+            __builtin_add_overflow((size_t)ptr_idx, (size_t)1u, &next_cnt) ||
+            __builtin_mul_overflow(next_cnt, sizeof(ULONG_PTR), &slot_off) ||
+            __builtin_add_overflow(offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), slot_off, &slot_end) ||
+            slot_end > (size_t)total_size) {
             void *nil = nullptr;
             memcpy(CapturedData, &nil, sizeof(nil));
             return 0;
@@ -287,9 +292,9 @@ static WINAPI void tt_CsrCaptureMessageString(CSR_CAPTURE_BUFFER_ *CaptureBuffer
         CapturedString->Length = 0;
         CapturedString->MaximumLength = (USHORT)(MaximumLength > 0xFFFFu ? 0xFFFFu : MaximumLength);
         if (MaximumLength > 0) {
-            void *buf = nullptr;
-            ULONG cap = tt_CsrAllocateMessagePointer(CaptureBuffer, MaximumLength, &buf);
-            CapturedString->Buffer = static_cast<char *>(buf);
+            ULONG cap = tt_CsrAllocateMessagePointer(CaptureBuffer, MaximumLength,
+                                                     reinterpret_cast<void **>(&CapturedString->Buffer));
+            char *buf = CapturedString->Buffer;
             if (buf && cap > 0) memset(buf, 0, cap);
             if (!buf) CapturedString->MaximumLength = 0;
         } else {
@@ -306,9 +311,9 @@ static WINAPI void tt_CsrCaptureMessageString(CSR_CAPTURE_BUFFER_ *CaptureBuffer
         return;
     }
 
-    void *buf = nullptr;
-    ULONG cap = tt_CsrAllocateMessagePointer(CaptureBuffer, alloc_len, &buf);
-    CapturedString->Buffer = static_cast<char *>(buf);
+    ULONG cap = tt_CsrAllocateMessagePointer(CaptureBuffer, alloc_len,
+                                             reinterpret_cast<void **>(&CapturedString->Buffer));
+    char *buf = CapturedString->Buffer;
     CapturedString->MaximumLength = (USHORT)(cap > 0xFFFFu ? 0xFFFFu : cap);
     if (!buf) {
         CapturedString->Length = 0;
@@ -324,7 +329,7 @@ static WINAPI void tt_CsrCaptureMessageString(CSR_CAPTURE_BUFFER_ *CaptureBuffer
         }
     }
     if (StringLength < cap)
-        static_cast<char *>(buf)[StringLength] = '\0';
+        buf[StringLength] = '\0';
 }
 
 static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
@@ -342,57 +347,77 @@ static WINAPI NTSTATUS tt_CsrCaptureMessageMultiUnicodeStringsInPlace(
         return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(StringsToCapture, arr_bytes, &pst)) return pst;
 
+    /* Pre-validate every non-NULL UNICODE_STRING and its source buffer before mutating anything. */
+    struct SavedStr {
+        UNICODE_STRING *us;
+        UNICODE_STRING orig;
+    };
+    std::vector<SavedStr> saved;
+    saved.reserve(NumberOfStringsToCapture);
+    size_t total_data = 0;
+    for (ULONG i = 0; i < NumberOfStringsToCapture; i++) {
+        UNICODE_STRING *us = StringsToCapture[i];
+        if (!us) continue;
+        UNICODE_STRING copy = {};
+        if (!tt_probe_read_val(us, &copy, &pst) || !tt_probe_write_range(us, sizeof(*us), &pst))
+            return pst;
+        if (copy.Length > 0) {
+            if (!copy.Buffer) return ST_INVALID_PARAMETER;
+            if (!tt_probe_read_range(copy.Buffer, copy.Length, &pst)) return pst;
+            ULONG need = (ULONG)copy.Length + (ULONG)sizeof(WCHAR);
+            ULONG aligned = (need + 3u) & ~3u;
+            if (__builtin_add_overflow(total_data, (size_t)aligned, &total_data) ||
+                total_data > CSR_MAX_CAPTURE_BYTES)
+                return ST_NO_MEMORY;
+        }
+        saved.push_back(SavedStr{ us, copy });
+    }
+
     CSR_CAPTURE_BUFFER_ *buf = nullptr;
     memcpy(&buf, InOutCaptureBuffer, sizeof(buf));
 
     bool allocated_here = false;
     if (!buf) {
-        size_t total_data = 0;
-        for (ULONG i = 0; i < NumberOfStringsToCapture; i++) {
-            UNICODE_STRING *us = StringsToCapture[i];
-            if (!us) continue;
-            UNICODE_STRING copy = {};
-            if (!tt_probe_read_val(us, &copy, &pst)) return pst;
-            if (copy.Length > 0) {
-                ULONG need = (ULONG)copy.Length + (ULONG)sizeof(WCHAR);
-                ULONG aligned = (need + 3u) & ~3u;
-                if (__builtin_add_overflow(total_data, (size_t)aligned, &total_data) ||
-                    total_data > CSR_MAX_CAPTURE_BYTES)
-                    return ST_NO_MEMORY;
-            }
-        }
         buf = tt_CsrAllocateCaptureBuffer(NumberOfStringsToCapture, (ULONG)total_data);
         if (!buf) return ST_NO_MEMORY;
         allocated_here = true;
     }
 
-    for (ULONG i = 0; i < NumberOfStringsToCapture; i++) {
-        UNICODE_STRING *us = StringsToCapture[i];
-        if (!us) continue;
-        UNICODE_STRING copy = {};
-        if (!tt_probe_read_val(us, &copy, &pst) || !tt_probe_write_range(us, sizeof(*us), &pst)) {
-            if (allocated_here) tt_CsrFreeCaptureBuffer(buf);
-            return pst;
-        }
-        if (copy.Length == 0) continue;
-        if (!copy.Buffer || !tt_probe_read_range(copy.Buffer, copy.Length, &pst)) {
-            if (allocated_here) tt_CsrFreeCaptureBuffer(buf);
-            return copy.Buffer ? pst : ST_INVALID_PARAMETER;
-        }
-        ULONG need = (ULONG)copy.Length + (ULONG)sizeof(WCHAR);
-        void *dst = nullptr;
-        ULONG cap = tt_CsrAllocateMessagePointer(buf, need, &dst);
-        if (!dst || cap < copy.Length) {
-            if (allocated_here) tt_CsrFreeCaptureBuffer(buf);
+    ULONG saved_ptr_count = 0;
+    void *saved_buf_end = nullptr;
+    if (!allocated_here && tt_probe_read_range(buf, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
+        saved_ptr_count = buf->PointerCount;
+        saved_buf_end = buf->BufferEnd;
+    }
+
+    size_t mutated = 0;
+    for (size_t i = 0; i < saved.size(); i++) {
+        UNICODE_STRING *us = saved[i].us;
+        const UNICODE_STRING &orig = saved[i].orig;
+        if (orig.Length == 0) continue;
+
+        ULONG need = (ULONG)orig.Length + (ULONG)sizeof(WCHAR);
+        ULONG cap = tt_CsrAllocateMessagePointer(buf, need, reinterpret_cast<void **>(&us->Buffer));
+        WCHAR *dst = us->Buffer;
+        if (!dst || cap < orig.Length) {
+            /* Restore all previously mutated entries so no caller pointer dangles on failure. */
+            *us = orig;
+            for (size_t j = 0; j < mutated; j++) *saved[j].us = saved[j].orig;
+            if (allocated_here) {
+                tt_CsrFreeCaptureBuffer(buf);
+            } else if (tt_probe_write_range(buf, offsetof(CSR_CAPTURE_BUFFER_, PointerOffsetsArray), &pst)) {
+                buf->PointerCount = saved_ptr_count;
+                buf->BufferEnd = saved_buf_end;
+            }
             return ST_NO_MEMORY;
         }
-        memcpy(dst, copy.Buffer, copy.Length);
-        if (cap >= (ULONG)copy.Length + (ULONG)sizeof(WCHAR)) {
+        memcpy(dst, orig.Buffer, orig.Length);
+        if (cap >= (ULONG)orig.Length + (ULONG)sizeof(WCHAR)) {
             WCHAR nul = 0;
-            memcpy(static_cast<BYTE *>(dst) + copy.Length, &nul, sizeof(nul));
+            memcpy(reinterpret_cast<BYTE *>(dst) + orig.Length, &nul, sizeof(nul));
         }
-        us->Buffer = static_cast<WCHAR *>(dst);
         us->MaximumLength = (USHORT)(cap > 0xFFFFu ? 0xFFFFu : cap);
+        mutated = i + 1;
     }
 
     memcpy(InOutCaptureBuffer, &buf, sizeof(buf));
@@ -420,7 +445,8 @@ static WINAPI void tt_CsrProbeForRead(const void *Address, ULONG Length, ULONG A
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(Address, Length, &pst)) {
         ULONG_PTR info[2] = { 0 /* read */, (ULONG_PTR)Address };
-        tt_RaiseException(EX_ACCESS_VIOLATION, 0, 2, info);
+        DWORD code = pst ? (DWORD)pst : EX_ACCESS_VIOLATION;
+        tt_RaiseException(code, 0, 2, info);
     }
 }
 
@@ -435,7 +461,8 @@ static WINAPI void tt_CsrProbeForWrite(void *Address, ULONG Length, ULONG Alignm
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(Address, Length, &pst)) {
         ULONG_PTR info[2] = { 1 /* write */, (ULONG_PTR)Address };
-        tt_RaiseException(EX_ACCESS_VIOLATION, 0, 2, info);
+        DWORD code = pst ? (DWORD)pst : EX_ACCESS_VIOLATION;
+        tt_RaiseException(code, 0, 2, info);
     }
 }
 
@@ -531,16 +558,22 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
     if (!qproc || !sproc) return ST_NOT_SUPPORTED;
 
     PROCESS_PRIORITY_CLASS_ ppc = {};
-    NTSTATUS st = qproc(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
-    if (st < 0) return st;
-
     if (req == 0) {
+        NTSTATUS st = qproc(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+        if (st < 0) return st;
         ULONG cur = ppc.PriorityClass;
         memcpy(PriorityClass, &cur, sizeof(cur));
         return ST_SUCCESS;
     }
 
     if (req > 0xFFu) return ST_INVALID_PARAMETER;
+    NTSTATUS qst = qproc(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+    if (qst < 0) {
+        /* A handle granted only PROCESS_SET_INFORMATION fails query with STATUS_ACCESS_DENIED;
+         * default Foreground = 0 and still apply the requested priority class. */
+        if (qst != ST_ACCESS_DENIED) return qst;
+        ppc.Foreground = 0;
+    }
     ppc.PriorityClass = (BYTE)req;
     return sproc(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc));
 }

@@ -209,13 +209,31 @@ void *pma_alloc(PMemoryAllocator_ *pma, ULONG cb)
     if (pma) {
         NTSTATUS pst = 0;
         void *vtbl = nullptr;
+        void *alloc_fn = nullptr;
         if (!tt_probe_read_val((void *const *)pma, &vtbl, &pst) || !vtbl ||
-            !tt_probe_read_range(vtbl, sizeof(void *), &pst))
+            !tt_probe_read_val((void *const *)vtbl, &alloc_fn, &pst) || !alloc_fn)
             return nullptr;
         tt::AppCall app;
         return pma->Allocate(cb);
     }
     return tt_heap_alloc(cb, true);
+}
+
+/* Safely probe a guest VT_BSTR (4-byte byte-length prefix at bstr - 4 plus UTF-16 payload). */
+bool probe_bstr_wlen(const WCHAR *bstr, UINT *out_wlen)
+{
+    if (!bstr || (uintptr_t)bstr < 4u) return false;
+    NTSTATUS pst = 0;
+    UINT byte_len = 0;
+    if (!tt_probe_read_val(reinterpret_cast<const UINT *>(reinterpret_cast<const BYTE *>(bstr) - 4u),
+                           &byte_len, &pst))
+        return false;
+    UINT wlen = byte_len / 2u;
+    if (wlen > MAX_PROP_WCHARS) return false;
+    if (wlen > 0 && !tt_probe_read_range(bstr, (size_t)wlen * sizeof(WCHAR), &pst))
+        return false;
+    *out_wlen = wlen;
+    return true;
 }
 
 void pv_free_owned(PROPVARIANT_ &v)
@@ -294,11 +312,10 @@ bool pv_clone(const PROPVARIANT_ &src, PROPVARIANT_ &dst)
     }
     case VT_BSTR_: {
         if (!src.pwszVal) return true;
-        API(slen, "oleaut32", SysStringLen, UINT (WINAPI *SysStringLen_t)(const WCHAR *));
+        UINT n = 0;
+        if (!probe_bstr_wlen(src.pwszVal, &n)) return false;
         API(salloc, "oleaut32", SysAllocStringLen, WCHAR *(WINAPI *SysAllocStringLen_t)(const WCHAR *, UINT));
-        if (!slen || !salloc) return false;
-        UINT n = slen(src.pwszVal);
-        if (n > MAX_PROP_WCHARS) return false;
+        if (!salloc) return false;
         dst.pwszVal = salloc(src.pwszVal, n);
         return dst.pwszVal != nullptr;
     }
@@ -371,6 +388,7 @@ struct RxactAction {
 struct RxactState {
     RTL_RXACT_CONTEXT_ *ctx = nullptr;
     bool in_tx = false;
+    RTL_RXACT_LOG_ *owned_log = nullptr;
     std::vector<RxactAction> actions;
 };
 
@@ -705,10 +723,7 @@ static WINAPI SERIALIZEDPROPERTYVALUE_ *tt_RtlConvertVariantToProperty(
     }
     case VT_BSTR_: {
         if (v.pwszVal) {
-            API(slen, "oleaut32", SysStringLen, UINT (WINAPI *SysStringLen_t)(const WCHAR *));
-            if (!slen) return nullptr;
-            bstr_wlen = slen(v.pwszVal);
-            if (bstr_wlen > MAX_PROP_WCHARS) return nullptr;
+            if (!probe_bstr_wlen(v.pwszVal, &bstr_wlen)) return nullptr;
             if (CodePage == 1200) {
                 uint64_t bytes = ((uint64_t)bstr_wlen + 1ull) * 2ull;
                 need += 4ull + ((bytes + 3ull) & ~3ull);
@@ -929,6 +944,9 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
         memcpy(&val, &rgpropvar[i], sizeof(val));
 
         ULONG pid = 0;
+        bool named_miss = false;
+        bool new_name = false;
+        std::u16string pending_name;
         if (spec.ulKind == PRSPEC_PROPID_) {
             pid = spec.propid;
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
@@ -937,30 +955,38 @@ static WINAPI NTSTATUS tt_RtlSetProperties(void *np, ULONG cprop, const PROPSPEC
             if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) return ST_ACCESS_VIOLATION;
             std::u16string nm(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
             pid = obj->find_name_id(nm);
-            if (pid == 0 && val.vt != VT_EMPTY_) {
-                pid = obj->alloc_propid(propidNameFirst);
-                if (pid == 0) return ST_NO_MEMORY;
-                obj->names[pid] = std::move(nm);
+            if (pid == 0) {
+                if (val.vt == VT_EMPTY_) {
+                    named_miss = true;
+                } else {
+                    pid = obj->alloc_propid(propidNameFirst);
+                    if (pid == 0) return ST_NO_MEMORY;
+                    pending_name = std::move(nm);
+                    new_name = true;
+                }
             }
         } else {
             return ST_INVALID_PARAMETER;
         }
 
-        if (rgpropid) memcpy(&rgpropid[i], &pid, sizeof(pid));
-
         if (val.vt == VT_EMPTY_) {
-            auto it = obj->props.find(pid);
-            if (it != obj->props.end()) {
-                pv_free_owned(it->second);
-                obj->props.erase(it);
+            if (!named_miss) {
+                auto it = obj->props.find(pid);
+                if (it != obj->props.end()) {
+                    pv_free_owned(it->second);
+                    obj->props.erase(it);
+                }
             }
         } else {
             PROPVARIANT_ cloned = {};
             if (!pv_clone(val, cloned)) return ST_NO_MEMORY;
+            if (new_name) obj->names[pid] = std::move(pending_name);
             auto it = obj->props.find(pid);
             if (it != obj->props.end()) pv_free_owned(it->second);
             obj->props[pid] = cloned;
         }
+
+        if (rgpropid) memcpy(&rgpropid[i], &pid, sizeof(pid));
     }
     return ST_SUCCESS;
 }
@@ -986,6 +1012,15 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
     NtPropSetObj *obj = lookup_propset_locked(np);
     if (!obj) return ST_INVALID_HANDLE;
 
+    auto cleanup_partial = [&](ULONG done) {
+        for (ULONG j = 0; j < done; j++) {
+            PROPVARIANT_ prev = {};
+            memcpy(&prev, &rgpropvar[j], sizeof(prev));
+            pv_free_owned(prev);
+            memcpy(&rgpropvar[j], &prev, sizeof(prev));
+        }
+    };
+
     ULONG found = 0;
     for (ULONG i = 0; i < cprop; i++) {
         PROPSPEC_ spec = {};
@@ -996,12 +1031,13 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
         if (spec.ulKind == PRSPEC_PROPID_) {
             pid = spec.propid;
         } else if (spec.ulKind == PRSPEC_LPWSTR_) {
-            if (!spec.lpwstr) return ST_INVALID_PARAMETER;
+            if (!spec.lpwstr) { cleanup_partial(i); return ST_INVALID_PARAMETER; }
             size_t wlen = 0;
-            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) return ST_ACCESS_VIOLATION;
+            if (!tt_safe_wcsnlen(spec.lpwstr, 4096, &wlen)) { cleanup_partial(i); return ST_ACCESS_VIOLATION; }
             std::u16string nm(reinterpret_cast<const char16_t *>(spec.lpwstr), wlen);
             pid = obj->find_name_id(nm);
         } else {
+            cleanup_partial(i);
             return ST_INVALID_PARAMETER;
         }
 
@@ -1009,7 +1045,7 @@ static WINAPI NTSTATUS tt_RtlQueryProperties(void *np, ULONG cprop, const PROPSP
 
         auto it = obj->props.find(pid);
         if (it != obj->props.end()) {
-            if (!pv_clone(it->second, out)) return ST_NO_MEMORY;
+            if (!pv_clone(it->second, out)) { cleanup_partial(i); return ST_NO_MEMORY; }
             found++;
         }
         memcpy(&rgpropvar[i], &out, sizeof(out));
@@ -1046,7 +1082,16 @@ static WINAPI NTSTATUS tt_RtlEnumerateProperties(void *np, ULONG Flags, ULONG *p
             if (nit != obj->names.end()) {
                 size_t n = nit->second.size();
                 auto *ws = static_cast<WCHAR *>(tt_heap_alloc((n + 1) * sizeof(WCHAR), false));
-                if (!ws) return ST_NO_MEMORY;
+                if (!ws) {
+                    for (ULONG j = 0; j < got; j++) {
+                        STATPROPSTG_ prev = {};
+                        memcpy(&prev, &rgstat[j], sizeof(prev));
+                        if (prev.lpwstrName) tt_heap_free(prev.lpwstrName);
+                        memset(&prev, 0, sizeof(prev));
+                        memcpy(&rgstat[j], &prev, sizeof(prev));
+                    }
+                    return ST_NO_MEMORY;
+                }
                 memcpy(ws, nit->second.data(), n * sizeof(WCHAR));
                 ws[n] = 0;
                 st.lpwstrName = ws;
@@ -1115,7 +1160,16 @@ static WINAPI NTSTATUS tt_RtlQueryPropertyNames(void *np, ULONG cprop, const ULO
         if (it != obj->names.end()) {
             size_t n = it->second.size();
             out = static_cast<WCHAR *>(tt_heap_alloc((n + 1) * sizeof(WCHAR), false));
-            if (!out) return ST_NO_MEMORY;
+            if (!out) {
+                for (ULONG j = 0; j < i; j++) {
+                    WCHAR *prev = nullptr;
+                    memcpy(&prev, &rglpwstrName[j], sizeof(prev));
+                    if (prev) tt_heap_free(prev);
+                    WCHAR *nil = nullptr;
+                    memcpy(&rglpwstrName[j], &nil, sizeof(nil));
+                }
+                return ST_NO_MEMORY;
+            }
             memcpy(out, it->second.data(), n * sizeof(WCHAR));
             out[n] = 0;
         }
@@ -1171,7 +1225,7 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
 
     {
         tt::ScopedLock l(g_rxact_lock);
-        g_rxacts[ctx] = RxactState{ ctx, false, {} };
+        g_rxacts[ctx] = RxactState{ ctx, false, nullptr, {} };
     }
     memcpy(OutContext, &ctx, sizeof(ctx));
     return (disp == 1 /* REG_CREATED_NEW_KEY */) ? ST_RXACT_STATE_CREATED : ST_SUCCESS;
@@ -1191,6 +1245,7 @@ static WINAPI NTSTATUS tt_RtlStartRXact(RTL_RXACT_CONTEXT_ *Context)
     log->LogSize = sizeof(RTL_RXACT_LOG_);
     log->LogSizeInUse = sizeof(RTL_RXACT_LOG_);
 
+    it->second.owned_log = log;
     Context->RXactLog = log;
     it->second.in_tx = true;
     it->second.actions.clear();
@@ -1207,13 +1262,18 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     if (Operation < RXACT_OP_DELETE || Operation > RXACT_OP_SET_ATTR) return ST_INVALID_PARAMETER;
     if (NewKeyValueLength > MAX_PROP_BYTES) return ST_INVALID_PARAMETER;
 
+    /* Windows/ReactOS callers pass INVALID_HANDLE_VALUE (-1) to indicate no pre-opened handle. */
+    if (KeyHandle == (HANDLE)(LONG_PTR)-1) KeyHandle = nullptr;
+
     std::u16string subkey;
     if (SubKeyName) {
         if (!tt_probe_unicode_string(SubKeyName, subkey, &pst)) return pst;
+        if (subkey.size() > 32766u) return ST_INVALID_PARAMETER;
     }
     std::u16string attr;
     if (AttributeName) {
         if (!tt_probe_unicode_string(AttributeName, attr, &pst)) return pst;
+        if (attr.size() > 32766u) return ST_INVALID_PARAMETER;
     }
     if (subkey.empty() && !KeyHandle) return ST_INVALID_PARAMETER;
 
@@ -1241,13 +1301,13 @@ static NTSTATUS rxact_add_common(RTL_RXACT_CONTEXT_ *Context, ULONG Operation,
     act.value_data = std::move(data);
     it->second.actions.push_back(std::move(act));
 
-    if (Context->RXactLog) {
-        Context->RXactLog->OperationCount++;
+    if (RTL_RXACT_LOG_ *log = it->second.owned_log) {
+        log->OperationCount++;
         ULONG add = NewKeyValueLength + 32u;
-        if (Context->RXactLog->LogSizeInUse <= 0x7FFFFFFFu - add) {
-            Context->RXactLog->LogSizeInUse += add;
-            if (Context->RXactLog->LogSize < Context->RXactLog->LogSizeInUse)
-                Context->RXactLog->LogSize = Context->RXactLog->LogSizeInUse;
+        if (log->LogSizeInUse <= 0x7FFFFFFFu - add) {
+            log->LogSizeInUse += add;
+            if (log->LogSize < log->LogSizeInUse)
+                log->LogSize = log->LogSizeInUse;
         }
     }
     return ST_SUCCESS;
@@ -1284,10 +1344,11 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
         root_key = Context->RootRegistryKey;
         ops.swap(it->second.actions);
         it->second.in_tx = false;
-        if (Context->RXactLog) {
-            tt_heap_free(Context->RXactLog);
-            Context->RXactLog = nullptr;
+        if (it->second.owned_log) {
+            tt_heap_free(it->second.owned_log);
+            it->second.owned_log = nullptr;
         }
+        Context->RXactLog = nullptr;
     }
 
     API(nt_create_key, "ntdll", NtCreateKey,
@@ -1414,10 +1475,11 @@ static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
     if (!it->second.in_tx) return ST_RXACT_INVALID_STATE;
     it->second.actions.clear();
     it->second.in_tx = false;
-    if (Context->RXactLog) {
-        tt_heap_free(Context->RXactLog);
-        Context->RXactLog = nullptr;
+    if (it->second.owned_log) {
+        tt_heap_free(it->second.owned_log);
+        it->second.owned_log = nullptr;
     }
+    Context->RXactLog = nullptr;
     return ST_SUCCESS;
 }
 
@@ -1426,9 +1488,9 @@ static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
 static WINAPI NTSTATUS tt_NtGetPlugPlayEvent(ULONG Reserved1, ULONG Reserved2, void *Buffer, ULONG BufferSize)
 {
     if (Reserved1 != 0 || Reserved2 != 0) return ST_INVALID_PARAMETER;
-    if (!Buffer) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (BufferSize > 0 && !tt_probe_write_range(Buffer, BufferSize, &pst)) return pst;
+    if (!Buffer) return ST_INVALID_PARAMETER;
     if (BufferSize < 0x38u) return ST_BUFFER_TOO_SMALL;
     /* Legacy pre-Win10 kernel PnP event pump is not present on modern Windows. */
     return ST_NOT_IMPLEMENTED;

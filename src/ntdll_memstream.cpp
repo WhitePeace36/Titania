@@ -245,12 +245,12 @@ static void ensure_memstream_vtables(void)
         vtbls[0] = inproc;
         vtbls[1] = oop;
         mprotect(page, 4096, PROT_READ);
-        g_oop_final_release_guest = final_oop;
-        g_oop_vtbl_guest = &vtbls[1];
+        __atomic_store_n(&g_oop_final_release_guest, final_oop, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_oop_vtbl_guest, &vtbls[1], __ATOMIC_RELEASE);
         __atomic_store_n(&g_inproc_vtbl_guest, &vtbls[0], __ATOMIC_RELEASE);
     } else {
-        g_oop_final_release_guest = final_oop;
-        g_oop_vtbl_guest = &g_oop_vtbl;
+        __atomic_store_n(&g_oop_final_release_guest, final_oop, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_oop_vtbl_guest, &g_oop_vtbl, __ATOMIC_RELEASE);
         __atomic_store_n(&g_inproc_vtbl_guest, &g_inproc_vtbl, __ATOMIC_RELEASE);
     }
 }
@@ -261,7 +261,7 @@ static WINAPI void tt_RtlInitMemoryStream(RTL_MEMORY_STREAM_ *Stream)
     if (!Stream || !tt_probe_write_range(Stream, sizeof(*Stream), &pst)) return;
     ensure_memstream_vtables();
     memset(Stream, 0, sizeof(*Stream));
-    Stream->Vtbl = g_inproc_vtbl_guest;
+    Stream->Vtbl = __atomic_load_n(&g_inproc_vtbl_guest, __ATOMIC_ACQUIRE);
 }
 
 static WINAPI void tt_RtlInitOutOfProcessMemoryStream(RTL_MEMORY_STREAM_ *Stream)
@@ -270,8 +270,8 @@ static WINAPI void tt_RtlInitOutOfProcessMemoryStream(RTL_MEMORY_STREAM_ *Stream
     if (!Stream || !tt_probe_write_range(Stream, sizeof(*Stream), &pst)) return;
     ensure_memstream_vtables();
     memset(Stream, 0, sizeof(*Stream));
-    Stream->Vtbl = g_oop_vtbl_guest;
-    Stream->FinalRelease = g_oop_final_release_guest;
+    Stream->Vtbl = __atomic_load_n(&g_oop_vtbl_guest, __ATOMIC_ACQUIRE);
+    Stream->FinalRelease = __atomic_load_n(&g_oop_final_release_guest, __ATOMIC_ACQUIRE);
 }
 
 static WINAPI void tt_RtlFinalReleaseOutOfProcessMemoryStream(RTL_MEMORY_STREAM_ *Stream)
@@ -327,8 +327,10 @@ static WINAPI ULONG tt_RtlReleaseMemoryStream(RtlIStream_ *This)
     LONG r = __atomic_sub_fetch(&s->RefCount, 1, __ATOMIC_ACQ_REL);
     if (r == 0) {
         PRTL_MEMORY_STREAM_FINAL_RELEASE_ROUTINE_ cb = s->FinalRelease;
+        PRTL_MEMORY_STREAM_FINAL_RELEASE_ROUTINE_ oop_final =
+            __atomic_load_n(&g_oop_final_release_guest, __ATOMIC_ACQUIRE);
         if (cb == tt_RtlFinalReleaseOutOfProcessMemoryStream ||
-            (g_oop_final_release_guest && cb == g_oop_final_release_guest)) {
+            (oop_final && cb == oop_final)) {
             tt_RtlFinalReleaseOutOfProcessMemoryStream(s);
         } else if (cb) {
             tt::AppCall app;
@@ -352,7 +354,7 @@ static WINAPI HRESULT tt_RtlReadMemoryStream(RtlIStream_ *This, void *Buffer, UL
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
     if (!stream_bounds_ok(s)) return HR_INVALIDARG;
 
-    size_t avail = (size_t)(s->End - s->Current);
+    size_t avail = (size_t)((uintptr_t)s->End - (uintptr_t)s->Current);
     ULONG to_read = (avail < (size_t)Length) ? (ULONG)avail : Length;
     if (to_read > 0) {
         if (!tt_probe_read_range(s->Current, to_read, &pst)) return hresult_from_nt(pst);
@@ -377,7 +379,7 @@ static WINAPI HRESULT tt_RtlReadOutOfProcessMemoryStream(RtlIStream_ *This, void
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
     if (!stream_bounds_ok(s)) return HR_INVALIDARG;
 
-    size_t avail = (size_t)(s->End - s->Current);
+    size_t avail = (size_t)((uintptr_t)s->End - (uintptr_t)s->Current);
     ULONG to_read = (avail < (size_t)Length) ? (ULONG)avail : Length;
     if (to_read == 0) return HR_OK;
 
@@ -419,8 +421,8 @@ static WINAPI HRESULT tt_RtlSeekMemoryStream(RtlIStream_ *This, int64_t Relative
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
     if (!stream_bounds_ok(s)) return HR_INVALIDARG;
 
-    uint64_t size = (uint64_t)(s->End - s->Begin);
-    uint64_t cur = (uint64_t)(s->Current - s->Begin);
+    uint64_t size = (uint64_t)((uintptr_t)s->End - (uintptr_t)s->Begin);
+    uint64_t cur = (uint64_t)((uintptr_t)s->Current - (uintptr_t)s->Begin);
     if (size > (uint64_t)INT64_MAX || cur > (uint64_t)INT64_MAX) return HR_INVALIDARG;
 
     int64_t base = 0;
@@ -475,7 +477,7 @@ static WINAPI HRESULT tt_RtlCopyMemoryStreamTo(RtlIStream_ *This, RtlIStream_ *T
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
     if (!stream_bounds_ok(s)) return HR_INVALIDARG;
 
-    uint64_t avail = (uint64_t)(s->End - s->Current);
+    uint64_t avail = (uint64_t)((uintptr_t)s->End - (uintptr_t)s->Current);
     uint64_t remaining = (Length < avail) ? Length : avail;
     uint64_t total_read = 0, total_written = 0;
     HRESULT hr = HR_OK;
@@ -528,7 +530,7 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
     if (!stream_bounds_ok(s)) return HR_INVALIDARG;
 
-    uint64_t avail = (uint64_t)(s->End - s->Current);
+    uint64_t avail = (uint64_t)((uintptr_t)s->End - (uintptr_t)s->Current);
     uint64_t remaining = (Length < avail) ? Length : avail;
     uint64_t total_read = 0, total_written = 0;
     HRESULT hr = HR_OK;
@@ -537,18 +539,27 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
     while (remaining > 0) {
         ULONG want = (remaining > sizeof(bounce)) ? (ULONG)sizeof(bounce) : (ULONG)remaining;
         ULONG got = 0;
-        hr = tt_RtlReadOutOfProcessMemoryStream(This, bounce, want, &got);
-        if (hr < 0) break;
-        if (got == 0) break;
-        total_read += got;
-        ULONG written = 0;
-        {
-            tt::AppCall app;
-            hr = tvtbl->Write(Target, bounce, got, &written);
+        HRESULT read_hr = tt_RtlReadOutOfProcessMemoryStream(This, bounce, want, &got);
+        if (got > 0) {
+            total_read += got;
+            ULONG written = 0;
+            HRESULT write_hr = HR_OK;
+            {
+                tt::AppCall app;
+                write_hr = tvtbl->Write(Target, bounce, got, &written);
+            }
+            total_written += written;
+            remaining -= got;
+            if (write_hr < 0) {
+                hr = write_hr;
+                break;
+            }
         }
-        total_written += written;
-        remaining -= got;
-        if (hr < 0) break;
+        if (read_hr < 0) {
+            hr = read_hr;
+            break;
+        }
+        if (got == 0) break;
     }
 
     if (BytesRead) memcpy(BytesRead, &total_read, sizeof(total_read));
@@ -601,7 +612,7 @@ static WINAPI HRESULT tt_RtlStatMemoryStream(RtlIStream_ *This, STATSTG_ *Stats,
 
     memset(Stats, 0, sizeof(*Stats));
     Stats->type = STGTY_STREAM_;
-    Stats->cbSize = (uint64_t)(s->End - s->Begin);
+    Stats->cbSize = (uint64_t)((uintptr_t)s->End - (uintptr_t)s->Begin);
     return HR_OK;
 }
 

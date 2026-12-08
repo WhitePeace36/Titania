@@ -33,6 +33,9 @@ typedef LONG NTSTATUS;
 #ifndef STATUS_DATATYPE_MISALIGNMENT
 #define STATUS_DATATYPE_MISALIGNMENT     ((NTSTATUS)0x80000002)
 #endif
+#ifndef STATUS_GUARD_PAGE_VIOLATION
+#define STATUS_GUARD_PAGE_VIOLATION      ((NTSTATUS)0x80000001)
+#endif
 
 static int g_fail = 0;
 #define CHECK(cond, ...) do { \
@@ -195,7 +198,8 @@ static volatile ULONG_PTR g_probe_rw = 99;
 static LONG CALLBACK probe_veh(EXCEPTION_POINTERS *ep)
 {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
-    if (code == (DWORD)STATUS_ACCESS_VIOLATION || code == (DWORD)STATUS_DATATYPE_MISALIGNMENT) {
+    if (code == (DWORD)STATUS_ACCESS_VIOLATION || code == (DWORD)STATUS_DATATYPE_MISALIGNMENT ||
+        code == (DWORD)STATUS_GUARD_PAGE_VIOLATION) {
         g_probe_caught = 1;
         g_probe_code = code;
         g_probe_rw = ep->ExceptionRecord->NumberParameters >= 1 ? ep->ExceptionRecord->ExceptionInformation[0] : 99;
@@ -383,13 +387,27 @@ static void test_csr(HMODULE ntdll)
     pCapStr(cb, "Wave6", 5, 16, &as);
     CHECK(as.Length == 5 && as.MaximumLength >= 16 && as.Buffer != NULL && strcmp(as.Buffer, "Wave6") == 0,
           "CsrCaptureMessageString len=%u max=%u", as.Length, as.MaximumLength);
-    CHECK(cb->PointerCount == 4, "PointerCount == 4");
+    CHECK(cb->PointerCount == 4 && cb->PointerOffsetsArray[3] == (ULONG_PTR)&as.Buffer,
+          "PointerCount == 4 and PointerOffsetsArray[3] == &as.Buffer");
 
     /* Exhausted pointer count must fail cleanly without OOB */
     void *p5 = (void *)0xDEAD;
     CHECK(pAllocPtr(cb, 4, &p5) == 0 && p5 == NULL, "CsrAllocateMessagePointer exhausted");
     pFreeBuf(cb);
     pFreeBuf(NULL);
+
+    /* R1 Major #1: Caller-constructed CSR_CAPTURE_BUFFER with PointerCount == 0xFFFFFFFFu must not wrap/OOB */
+    {
+        BYTE raw_cb[128];
+        memset(raw_cb, 0, sizeof(raw_cb));
+        CSR_CAPTURE_BUFFER_T *fake = (CSR_CAPTURE_BUFFER_T *)raw_cb;
+        fake->Size = sizeof(raw_cb);
+        fake->PointerCount = 0xFFFFFFFFu;
+        fake->BufferEnd = raw_cb + 64;
+        void *ovf_out = (void *)0xBEEF;
+        CHECK(pAllocPtr(fake, 8, &ovf_out) == 0 && ovf_out == NULL && fake->BufferEnd == raw_cb + 64,
+              "CsrAllocateMessagePointer PointerCount=0xFFFFFFFF rejected without OOB");
+    }
 
     /* CsrCaptureMessageMultiUnicodeStringsInPlace */
     WCHAR w1[] = L"Alpha", w2[] = L"BetaWave6";
@@ -401,8 +419,22 @@ static void test_csr(HMODULE ntdll)
     CHECK(st == STATUS_SUCCESS && mcb != NULL, "CsrCaptureMessageMultiUnicodeStringsInPlace st=0x%lx", (unsigned long)st);
     CHECK(u1.Buffer != w1 && wcscmp(u1.Buffer, L"Alpha") == 0, "multi u1 captured");
     CHECK(u2.Buffer != w2 && wcscmp(u2.Buffer, L"BetaWave6") == 0, "multi u2 captured");
+    CHECK(mcb->PointerCount == 2 && mcb->PointerOffsetsArray[0] == (ULONG_PTR)&u1.Buffer &&
+          mcb->PointerOffsetsArray[1] == (ULONG_PTR)&u2.Buffer, "multi PointerOffsetsArray points at &us->Buffer");
     pFreeBuf(mcb);
     CHECK(pCapMulti(NULL, 1, arr) == STATUS_INVALID_PARAMETER, "multi NULL out");
+
+    /* R1 Major #2: Partial failure in MultiUnicodeStringsInPlace leaves earlier entries unmutated */
+    {
+        WCHAR okw[] = L"KeepMe";
+        USTR ok_u = { (USHORT)(6 * 2), (USHORT)(7 * 2), okw };
+        USTR bad_u = { 8, 8, (WCHAR *)(uintptr_t)0x100 };
+        USTR *bad_arr[2] = { &ok_u, &bad_u };
+        CSR_CAPTURE_BUFFER_T *fail_cb = NULL;
+        NTSTATUS fst = pCapMulti(&fail_cb, 2, bad_arr);
+        CHECK(fst == STATUS_ACCESS_VIOLATION && fail_cb == NULL && ok_u.Buffer == okw,
+              "multi partial failure preserves ok_u.Buffer fst=0x%lx", (unsigned long)fst);
+    }
 
     /* CsrCaptureTimeout */
     LARGE_INTEGER to;
@@ -445,6 +477,13 @@ static void test_csr(HMODULE ntdll)
     CHECK(g_probe_caught == 1 && g_probe_code == (DWORD)STATUS_DATATYPE_MISALIGNMENT,
           "CsrProbeForRead misalign code=0x%lx", (unsigned long)g_probe_code);
 
+    /* R1 Minor #9: PAGE_GUARD in CsrProbeForRead raises STATUS_GUARD_PAGE_VIOLATION */
+    CHECK(VirtualProtect(page, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect GUARD");
+    g_probe_caught = 0; g_probe_code = 0; g_probe_rw = 99;
+    if (setjmp(g_probe_jmp) == 0) pProbeR(page, 16, 4);
+    CHECK(g_probe_caught == 1 && g_probe_code == (DWORD)STATUS_GUARD_PAGE_VIOLATION && g_probe_rw == 0,
+          "CsrProbeForRead GUARD code=0x%lx rw=%lu", (unsigned long)g_probe_code, (unsigned long)g_probe_rw);
+
     RemoveVectoredExceptionHandler(vh);
     VirtualFree(page, 0, MEM_RELEASE);
 
@@ -473,6 +512,16 @@ static void test_csr(HMODULE ntdll)
     ULONG orig_prio = prio;
     ULONG new_prio = 2; /* NORMAL */
     CHECK(pSetPrio(GetCurrentProcess(), &new_prio) == STATUS_SUCCESS, "CsrSetPriorityClass set");
+    /* R1 Minor #10: handle with PROCESS_SET_INFORMATION only still sets priority class */
+    {
+        HANDLE set_only = NULL;
+        if (DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &set_only,
+                            PROCESS_SET_INFORMATION, FALSE, 0) && set_only) {
+            ULONG sp = 2;
+            CHECK(pSetPrio(set_only, &sp) == STATUS_SUCCESS, "CsrSetPriorityClass set-only handle");
+            CloseHandle(set_only);
+        }
+    }
     CHECK(pSetPrio(GetCurrentProcess(), &orig_prio) == STATUS_SUCCESS, "CsrSetPriorityClass restore");
     CHECK(pSetPrio(NULL, &prio) == STATUS_INVALID_HANDLE, "CsrSetPriorityClass NULL handle");
     CHECK(pSetPrio(GetCurrentProcess(), NULL) == STATUS_INVALID_PARAMETER, "CsrSetPriorityClass NULL prio");
@@ -604,6 +653,43 @@ static void test_memstream(HMODULE ntdll)
           memcmp(sink.buf, payload + 12, payload_len - 12) == 0, "OOP CopyTo content");
 
     CHECK(ostm->lpVtbl->Release(ostm) == 0 && oop.ProcessHandle == NULL, "OOP FinalRelease closed ProcessHandle");
+
+    /* R1 Major #6: Partial OOP CopyTo across readable page + NOACCESS page accounts & writes partial bytes */
+    {
+        BYTE *two = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(two != NULL, "VirtualAlloc 2 pages for partial OOP CopyTo");
+        if (two) {
+            DWORD oldp = 0;
+            memcpy(two + 4096 - 32, "PARTIAL_OOP_COPY_TEST_BYTES_1234", 32);
+            CHECK(VirtualProtect(two + 4096, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect 2nd page NOACCESS");
+            HANDLE hproc = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &hproc,
+                                  PROCESS_VM_READ, FALSE, 0) && hproc != NULL, "Dup VM_READ for partial OOP");
+            RTL_MEMORY_STREAM_T poop;
+            pInitOop(&poop);
+            poop.Begin = two + 4096 - 32;
+            poop.Current = poop.Begin;
+            poop.End = two + 4096 + 32;
+            poop.ProcessHandle = hproc;
+            IStreamT *pstm = (IStreamT *)&poop;
+            pstm->lpVtbl->AddRef(pstm);
+
+            memset(&sink, 0, sizeof(sink));
+            sink.lpVtbl = &g_sink_vtbl;
+            req.QuadPart = 64;
+            cb_r.QuadPart = 0;
+            cb_w.QuadPart = 0;
+            HRESULT phr = pstm->lpVtbl->CopyTo(pstm, (IStreamT *)&sink, req, &cb_r, &cb_w);
+            CHECK(phr < 0, "Partial OOP CopyTo returns failure hr=0x%lx", (unsigned long)phr);
+            CHECK(cb_r.QuadPart == 32 && cb_w.QuadPart == 32 && sink.pos == 32 &&
+                  memcmp(sink.buf, "PARTIAL_OOP_COPY_TEST_BYTES_1234", 32) == 0,
+                  "Partial OOP CopyTo wrote 32 readable bytes (r=%llu w=%llu pos=%lu)",
+                  (unsigned long long)cb_r.QuadPart, (unsigned long long)cb_w.QuadPart, (unsigned long)sink.pos);
+            CHECK(poop.Current == poop.Begin + 32, "Partial OOP Current matches BytesRead");
+            pstm->lpVtbl->Release(pstm);
+            VirtualFree(two, 0, MEM_RELEASE);
+        }
+    }
 }
 
 static void test_propset(HMODULE ntdll)
@@ -688,6 +774,20 @@ static void test_propset(HMODULE ntdll)
     free(vout.pwszVal);
     CHECK(pP2V((const SPV_T *)(uintptr_t)0x1234, 1200, &vout, NULL) == FALSE, "P2V bad ptr");
 
+    /* R1 Major #3: Unprobed VT_BSTR and NULL PMemoryAllocator::Allocate slot must fail safely */
+    {
+        PV_T bad_bstr;
+        memset(&bad_bstr, 0, sizeof(bad_bstr));
+        bad_bstr.vt = 8 /* VT_BSTR */;
+        bad_bstr.pwszVal = (WCHAR *)(uintptr_t)0x100;
+        ULONG bcb = sizeof(ser);
+        CHECK(pV2P(&bad_bstr, 1200, (SPV_T *)ser, &bcb, 2, FALSE, NULL) == NULL, "V2P unmapped VT_BSTR rejected safely");
+
+        GuestAllocVtbl null_alloc_vtbl = { NULL, guest_free };
+        GuestAlloc bad_ga = { &null_alloc_vtbl, 0 };
+        CHECK(pP2V((const SPV_T *)ser, 1200, &vout, &bad_ga) == FALSE, "P2V NULL Allocate vtable slot rejected safely");
+    }
+
     /* NTPROP handle API: create, set/query properties & names, enumerate, clsid, flush, close */
     static const GUID clsid1 = { 0xAAAAAAAA, 0xBBBB, 0xCCCC, { 1,2,3,4,5,6,7,8 } };
     static const GUID clsid2 = { 0xDDDDDDDD, 0xEEEE, 0xFFFF, { 8,7,6,5,4,3,2,1 } };
@@ -749,6 +849,35 @@ static void test_propset(HMODULE ntdll)
     found = 99;
     CHECK(pQueryProps(np, 1, &specs[0], NULL, &qvals[0], &found) == STATUS_SUCCESS && found == 0 && qvals[0].vt == 0,
           "Deleted prop returns VT_EMPTY");
+
+    /* R1 Major #4: Named VT_EMPTY miss must not delete pid 0; failed clone must not leave orphaned name */
+    {
+        PROPSPEC_T p0s = { 1 /* PRSPEC_PROPID */, { 0 } };
+        PV_T p0v;
+        memset(&p0v, 0, sizeof(p0v));
+        p0v.vt = 19; p0v.ulVal = 0xCAFE;
+        CHECK(pSetProps(np, 1, &p0s, 2, NULL, &p0v) == STATUS_SUCCESS, "Set pid 0");
+
+        PROPSPEC_T miss_s = { 0 /* PRSPEC_LPWSTR */, { 0 } };
+        miss_s.lpwstr = (WCHAR *)L"DoesNotExist";
+        CHECK(pSetProps(np, 1, &miss_s, 2, NULL, &vempty) == STATUS_SUCCESS, "Named VT_EMPTY miss");
+        found = 0;
+        CHECK(pQueryProps(np, 1, &p0s, NULL, &qvals[0], &found) == STATUS_SUCCESS && found == 1 && qvals[0].ulVal == 0xCAFE,
+              "Named VT_EMPTY miss preserved pid 0");
+
+        PROPSPEC_T orphan_s = { 0, { 0 } };
+        orphan_s.lpwstr = (WCHAR *)L"ShouldNotOrphan";
+        PV_T bad_bstr;
+        memset(&bad_bstr, 0, sizeof(bad_bstr));
+        bad_bstr.vt = 8 /* VT_BSTR */;
+        bad_bstr.pwszVal = (WCHAR *)(uintptr_t)0x100;
+        ULONG bad_pid = 0x9999;
+        CHECK(pSetProps(np, 1, &orphan_s, 50, &bad_pid, &bad_bstr) != STATUS_SUCCESS, "SetProperties bad VT_BSTR fails");
+        ULONG check_pid = 50;
+        WCHAR *orphan_nm = (WCHAR *)0x1234;
+        CHECK(pQueryNames(np, 1, &check_pid, &orphan_nm) == STATUS_SUCCESS && orphan_nm == NULL,
+              "Failed SetProperties did not leave orphaned name");
+    }
 
     CHECK(pClosePS(np) == STATUS_SUCCESS, "RtlClosePropertySet");
     CHECK(pClosePS(np) == STATUS_INVALID_HANDLE, "Double close rejected");
@@ -818,9 +947,13 @@ static void test_rxact(HMODULE ntdll)
     DWORD commit_dw = 0x534CAFE0u;
 
     CHECK(pAddAct(ctx, 2 /* SetValue */, &sub_a, REG_SZ, def_str, sizeof(def_str)) == STATUS_SUCCESS, "AddAction SubA default");
-    CHECK(pAddAttr(ctx, 4 /* SetAttr */, &sub_a, NULL, &val_num, REG_DWORD, &commit_dw, sizeof(commit_dw)) == STATUS_SUCCESS, "AddAttr SubA NumVal");
+    /* R1 Major #5: INVALID_HANDLE_VALUE (-1) normalized to NULL so subkey path is opened/created */
+    CHECK(pAddAttr(ctx, 4 /* SetAttr */, &sub_a, INVALID_HANDLE_VALUE, &val_num, REG_DWORD, &commit_dw, sizeof(commit_dw)) == STATUS_SUCCESS,
+          "AddAttr SubA NumVal with INVALID_HANDLE_VALUE");
     CHECK(ctx->RXactLog->OperationCount == 2, "OperationCount == 2");
-    CHECK(pApplyRX(ctx) == STATUS_SUCCESS && ctx->RXactLog == NULL, "RtlApplyRXact");
+    /* R1 Minor #8: Tampering with guest-writable ctx->RXactLog must not crash Apply/Abort */
+    ctx->RXactLog = (RTL_RXACT_LOG_T *)(uintptr_t)0x1234;
+    CHECK(pApplyRX(ctx) == STATUS_SUCCESS && ctx->RXactLog == NULL, "RtlApplyRXact safe with tampered RXactLog");
 
     CHECK(RegOpenKeyExW(hroot, L"SubA", 0, KEY_READ, &hchk) == ERROR_SUCCESS && hchk != NULL, "Committed SubA exists");
     DWORD got_dw = 0, got_sz = sizeof(got_dw), got_ty = 0;
@@ -857,7 +990,8 @@ static void test_plugplay(HMODULE ntdll)
     BYTE buf[0x60];
     CHECK(pNt(1, 0, buf, sizeof(buf)) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent res1!=0");
     CHECK(pNt(0, 2, buf, sizeof(buf)) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent res2!=0");
-    CHECK(pNt(0, 0, NULL, sizeof(buf)) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent NULL buf");
+    CHECK(pNt(0, 0, NULL, sizeof(buf)) == STATUS_ACCESS_VIOLATION, "NtGetPlugPlayEvent NULL buf nonzero size");
+    CHECK(pNt(0, 0, NULL, 0) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent NULL buf zero size");
     CHECK(pNt(0, 0, buf, 0x10) == STATUS_BUFFER_TOO_SMALL, "NtGetPlugPlayEvent small buf");
     CHECK(pNt(0, 0, (void *)(uintptr_t)0x100, sizeof(buf)) == STATUS_ACCESS_VIOLATION, "NtGetPlugPlayEvent bad ptr");
     CHECK(pNt(0, 0, buf, sizeof(buf)) == STATUS_NOT_IMPLEMENTED, "NtGetPlugPlayEvent valid");
