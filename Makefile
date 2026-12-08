@@ -474,17 +474,13 @@ $(BUILD)/tests/stubpage_dll.dll: tests/stubpage_dll.c | $(BUILD)/tests
 	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_k32.def -l $(BUILD)/tests/libstubpage_k32.a
 	printf 'LIBRARY SHELL32.dll\nEXPORTS\nSHCreateSessionKey$(if $(filter i386,$(ARCH)),@8,)\n' > $(BUILD)/tests/stubpage_shell.def
 	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_shell.def -l $(BUILD)/tests/libstubpage_shell.a
-	printf 'LIBRARY ntdll.dll\nEXPORTS\nNtAlertMultipleThreadByThreadId$(if $(filter i386,$(ARCH)),@16,)\n' > $(BUILD)/tests/stubpage_nt.def
+	printf 'LIBRARY ntdll.dll\nEXPORTS\nNtWow64GetNativeSystemInformation$(if $(filter i386,$(ARCH)),@16,)\n' > $(BUILD)/tests/stubpage_nt.def
 	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_nt.def -l $(BUILD)/tests/libstubpage_nt.a
-	printf 'LIBRARY mpr.dll\nEXPORTS\nWNetRemoveCachedPassword$(if $(filter i386,$(ARCH)),@12,)\n' > $(BUILD)/tests/stubpage_mpr.def
-	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_mpr.def -l $(BUILD)/tests/libstubpage_mpr.a
-	printf 'LIBRARY cfgmgr32.dll\nEXPORTS\nCM_Apply_PowerScheme$(if $(filter i386,$(ARCH)),@0,)\n' > $(BUILD)/tests/stubpage_cfg.def
-	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_cfg.def -l $(BUILD)/tests/libstubpage_cfg.a
-	printf 'LIBRARY secur32.dll\nEXPORTS\nSaslEnumerateProfilesW$(if $(filter i386,$(ARCH)),@0,)\n' > $(BUILD)/tests/stubpage_sec.def
-	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_sec.def -l $(BUILD)/tests/libstubpage_sec.a
+	printf 'LIBRARY msi.dll\nEXPORTS\nMsiVerifyDiskSpace$(if $(filter i386,$(ARCH)),@0,)\n' > $(BUILD)/tests/stubpage_msi.def
+	$(DLLTOOL) -k -d $(BUILD)/tests/stubpage_msi.def -l $(BUILD)/tests/libstubpage_msi.a
 	printf 'LIBRARY api-ms-win-core-kernel32-legacy-l1-1-0.dll\nEXPORTS\nTtApisetDosHandle$(if $(filter i386,$(ARCH)),@4,) == DosFileHandleToWin32Handle\n' > $(BUILD)/tests/stubpage_apiset.def
 	$(DLLTOOL) -d $(BUILD)/tests/stubpage_apiset.def -l $(BUILD)/tests/libstubpage_apiset.a
-	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lstubpage -lstubpage_k32 -lstubpage_shell -lstubpage_nt -lstubpage_mpr -lstubpage_cfg -lstubpage_sec -lstubpage_apiset
+	$(MINGW) -O2 -shared -static -o $@ $< -L$(BUILD)/tests -lstubpage -lstubpage_k32 -lstubpage_shell -lstubpage_nt -lstubpage_msi -lstubpage_apiset
 $(BUILD)/tests/stackalign.exe: tests/stackalign.h
 # a Wine-style split DLL for the unix-library host (<arch>-windows/unixtest.dll + <arch>-unix/unixtest.so)
 UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)

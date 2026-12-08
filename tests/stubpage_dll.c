@@ -19,16 +19,15 @@ __declspec(dllexport) DWORD call_stdcall_stub(void)
 #endif
 
 /* Audit 2026-12-04 5.1: every stub returned 0, success for HRESULT, NTSTATUS, error-code, CONFIGRET and
- * SECURITY_STATUS functions (rasapi32: callers read output parameters nobody wrote; no unimplemented MMRESULT
- * stub remains). Each stub now fails like its function (src/stub_returns.inc): these builtin exports are not
- * implemented (pick another if one gets implemented). Outputs stay untouched; the last error is
- * ERROR_CALL_NOT_IMPLEMENTED (void functions leave it alone). */
+ * SECURITY_STATUS functions (rasapi32: callers read output parameters nobody wrote; no unimplemented MMRESULT,
+ * CONFIGRET or SECURITY_STATUS stub remains). Each stub now fails like its function (src/stub_returns.inc): these
+ * builtin exports are not implemented (pick another if one gets implemented: titania --resolve reads "dll!name" lines
+ * and prints the unimplemented ones; one with arguments needs its size in src/stub_args.inc for i386). Outputs stay untouched; the last error is ERROR_CALL_NOT_IMPLEMENTED (void
+ * functions leave it alone). */
 __declspec(dllimport) HRESULT WINAPI SHCreateSessionKey(REGSAM, HKEY *);
-__declspec(dllimport) NTSTATUS WINAPI NtAlertMultipleThreadByThreadId(void *, ULONG, void *, ULONG);
-__declspec(dllimport) ULONG WINAPI WNetRemoveCachedPassword(LPCSTR, WORD, BYTE);
+__declspec(dllimport) NTSTATUS WINAPI NtWow64GetNativeSystemInformation(ULONG, void *, ULONG, ULONG *);
+__declspec(dllimport) UINT WINAPI MsiVerifyDiskSpace(void);
 __declspec(dllimport) void WINAPI DisposeLZ32Handle(DWORD);
-__declspec(dllimport) DWORD WINAPI CM_Apply_PowerScheme(void);
-__declspec(dllimport) LONG WINAPI SaslEnumerateProfilesW(void);
 __declspec(dllimport) HANDLE WINAPI DosFileHandleToWin32Handle(DWORD);
 __declspec(dllimport) DWORD WINAPI GetProcessDword(DWORD, LONG);
 /* an API set (no host named): the kind every DLL exporting the name agrees on (stubpage_apiset.def) */
@@ -50,10 +49,8 @@ __declspec(dllexport) int stub_kinds(void)
     for (int i = 0; i < 2; i++) {   /* twice: the second call (no log line) fails the same way */
         EXPECT((ULONG)SHCreateSessionKey(KEY_READ, &hk), 0x80004001 /* E_NOTIMPL */, ERROR_CALL_NOT_IMPLEMENTED);
         SCHECK(hk == (HKEY)(ULONG_PTR)0x5a5a);
-        EXPECT((ULONG)NtAlertMultipleThreadByThreadId(NULL, 0, NULL, 0), 0xC0000002 /* STATUS_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
-        EXPECT(WNetRemoveCachedPassword("k", 1, 0), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
-        EXPECT(CM_Apply_PowerScheme(), 0x34 /* CR_CALL_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
-        EXPECT((ULONG)SaslEnumerateProfilesW(), 0x80090302 /* SEC_E_UNSUPPORTED_FUNCTION */, ERROR_CALL_NOT_IMPLEMENTED);
+        EXPECT((ULONG)NtWow64GetNativeSystemInformation(0, NULL, 0, NULL), 0xC0000002 /* STATUS_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
+        EXPECT(MsiVerifyDiskSpace(), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)DosFileHandleToWin32Handle(3), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)TtApisetDosHandle(3), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT(GetProcessDword(0, 0), 0, ERROR_CALL_NOT_IMPLEMENTED);
@@ -67,7 +64,7 @@ __declspec(dllexport) int stub_kinds(void)
     /* i386: the 32-bit return in eax is the whole value (INVALID_HANDLE_VALUE's 0xFFFFFFFF), the stubs pop their arguments
      * (a wrong ESP after any call above would have crashed or failed the guard) */
     volatile DWORD guard = 0x5a5a5a5a;
-    EXPECT((ULONG)NtAlertMultipleThreadByThreadId(NULL, 0, NULL, 0), 0xC0000002, ERROR_CALL_NOT_IMPLEMENTED);
+    EXPECT((ULONG)NtWow64GetNativeSystemInformation(0, NULL, 0, NULL), 0xC0000002, ERROR_CALL_NOT_IMPLEMENTED);
     SCHECK(guard == 0x5a5a5a5a);
 #endif
     return stub_fails;
