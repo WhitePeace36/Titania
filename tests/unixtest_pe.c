@@ -169,19 +169,25 @@ __declspec(dllexport) int run_unix_tests(void)
         if (sp7.global[0]) printf("libstdc++ in the global scope: %s\n", sp7.global);
         CHECK(!sp7.global[0]);
     }
-    /* topic 253: the host function gets its ABI's stack alignment whatever the caller's (x86: any esp mod 16) */
-    for (unsigned mod = 0; mod < 16; mod += 4) {
-        struct { unsigned entry_sp; int fork_status; char text[16]; } ap8 = { 99, -2, "" };
+    /* topic 253 / 524: the host function gets its ABI's stack alignment (and passes aligned SSE movaps) whatever
+     * the caller's stack alignment (x86: any esp mod 16), via both *__wine_unix_call_dispatcher and __wine_unix_call */
+    for (int which = 0; which < 2; which++) {
+        dispatcher_t entry = which == 0 ? dispatch : wine_unix_call;
+        if (!entry) continue;
+        for (unsigned mod = 0; mod < 16; mod += 4) {
+            struct { unsigned entry_sp; int fork_status; int sse_ok; char text[16]; } ap8 = { 99, -2, 0, "" };
 #ifdef _WIN64
-        if (mod != 8) continue;
-        NTSTATUS r8 = dispatch(handle, 8, &ap8);
+            if (mod != 8) continue;
+            NTSTATUS r8 = entry(handle, 8, &ap8);
 #else
-        const uintptr_t a8[] = { (uint32_t)handle, (uint32_t)(handle >> 32), 8, (uintptr_t)&ap8 };
-        NTSTATUS r8 = (NTSTATUS)call_at_sp((const void *)dispatch, mod, 4, a8);
+            const uintptr_t a8[] = { (uint32_t)handle, (uint32_t)(handle >> 32), 8, (uintptr_t)&ap8 };
+            NTSTATUS r8 = (NTSTATUS)call_at_sp((const void *)entry, mod, 4, a8);
 #endif
-        if (r8 || ap8.entry_sp != (sizeof(void *) == 8 ? 8u : 12u) || ap8.fork_status != 7 || strcmp(ap8.text, "2.50"))
-            printf("unix call entered at %u mod 16: status %#lx, host entry %u mod 16, fork %d, \"%s\"\n", mod, (unsigned long)r8, ap8.entry_sp, ap8.fork_status, ap8.text);
-        CHECK(r8 == 0 && ap8.entry_sp == (sizeof(void *) == 8 ? 8u : 12u) && ap8.fork_status == 7 && !strcmp(ap8.text, "2.50"));
+            if (r8 || ap8.entry_sp != (sizeof(void *) == 8 ? 8u : 12u) || ap8.fork_status != 7 || ap8.sse_ok != 1 || strcmp(ap8.text, "2.50"))
+                printf("unix call (%s) entered at %u mod 16: status %#lx, host entry %u mod 16, sse %d, fork %d, \"%s\"\n",
+                       which ? "__wine_unix_call" : "dispatcher", mod, (unsigned long)r8, ap8.entry_sp, ap8.sse_ok, ap8.fork_status, ap8.text);
+            CHECK(r8 == 0 && ap8.entry_sp == (sizeof(void *) == 8 ? 8u : 12u) && ap8.fork_status == 7 && ap8.sse_ok == 1 && !strcmp(ap8.text, "2.50"));
+        }
     }
     /* topics 270, 275: host code the program calls straight reaches fork, getaddrinfo, gmtime and localtime_r with libc's
      * alignment whatever the program's stack (i386: the executable's realign; without, CachyOS's x86-64-v3 libc crashed) */

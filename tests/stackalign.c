@@ -265,6 +265,75 @@ static void run_locks(unsigned mod)
     }
 }
 
+#ifndef _WIN64
+/* Direct WOW64 transition (call fs:[0xC0]) with esp = mod mod 16 at tt_wow64_transition entry, and ntdll!_alldvrm /
+ * _aulldvrm with esp = mod mod 16 at entry (capturing EDX:EAX quotient and EBX:ECX remainder). */
+extern LONG call_wow64_at_sp(uint32_t ssn, unsigned mod, unsigned n, const uintptr_t *args);
+extern void call_dvrm_at_sp(const void *fn, unsigned mod, uint64_t a, uint64_t b, uint64_t *q, uint64_t *r);
+__asm__(".text\n"
+        ".globl _call_wow64_at_sp\n"
+        "_call_wow64_at_sp:\n"
+        "    pushl %ebp\n"
+        "    movl %esp, %ebp\n"
+        "    pushl %esi\n"
+        "    pushl %edi\n"
+        "    pushl %ebx\n"
+        "    movl 16(%ebp), %ecx\n"          /* n */
+        "    movl 20(%ebp), %esi\n"          /* args */
+        "    andl $-16, %esp\n"
+        "    subl $64, %esp\n"
+        "    leal 8(,%ecx,4), %edx\n"        /* 4*n args + 4 dummy stub ret + 4 call ret */
+        "    addl 12(%ebp), %edx\n"
+        "    negl %edx\n"
+        "    andl $15, %edx\n"
+        "    subl %edx, %esp\n"
+        "    testl %ecx, %ecx\n"
+        "    jz 2f\n"
+        "1:  pushl -4(%esi,%ecx,4)\n"
+        "    decl %ecx\n"
+        "    jnz 1b\n"
+        "2:  pushl $0\n"                     /* dummy stub caller return address */
+        "    movl 8(%ebp), %eax\n"           /* SSN */
+        "    call *%fs:0xc0\n"
+        "    leal -12(%ebp), %esp\n"
+        "    popl %ebx\n"
+        "    popl %edi\n"
+        "    popl %esi\n"
+        "    popl %ebp\n"
+        "    ret\n"
+        ".globl _call_dvrm_at_sp\n"
+        "_call_dvrm_at_sp:\n"
+        "    pushl %ebp\n"
+        "    movl %esp, %ebp\n"
+        "    pushl %esi\n"
+        "    pushl %edi\n"
+        "    pushl %ebx\n"
+        "    movl 32(%ebp), %esi\n"          /* q */
+        "    movl 36(%ebp), %edi\n"          /* r */
+        "    andl $-16, %esp\n"
+        "    subl $64, %esp\n"
+        "    movl 12(%ebp), %edx\n"
+        "    addl $20, %edx\n"               /* 16 bytes args + 4 bytes return addr */
+        "    negl %edx\n"
+        "    andl $15, %edx\n"
+        "    subl %edx, %esp\n"
+        "    pushl 28(%ebp)\n"               /* b_hi */
+        "    pushl 24(%ebp)\n"               /* b_lo */
+        "    pushl 20(%ebp)\n"               /* a_hi */
+        "    pushl 16(%ebp)\n"               /* a_lo */
+        "    call *8(%ebp)\n"
+        "    movl %eax, (%esi)\n"
+        "    movl %edx, 4(%esi)\n"
+        "    movl %ecx, (%edi)\n"
+        "    movl %ebx, 4(%edi)\n"
+        "    leal -12(%ebp), %esp\n"
+        "    popl %ebx\n"
+        "    popl %edi\n"
+        "    popl %esi\n"
+        "    popl %ebp\n"
+        "    ret\n");
+#endif
+
 static void run_mod(unsigned mod, const char *self, const char *tmpfile)
 {
     char buf[64];
@@ -404,6 +473,57 @@ static void run_mod(unsigned mod, const char *self, const char *tmpfile)
     CHECK(m != NULL && CALL(mod, GetProcAddress, P(m), P("GetFileVersionInfoSizeW")) != 0);
     if (m) CALL(mod, FreeLibrary, P(m));
     CHECK(CALL(mod, LoadLibraryA, P("no_such_253.dll")) == 0 && GetLastError() == ERROR_MOD_NOT_FOUND);
+    /* Vulkan i386/x64 thunks called at every esp mod 16 (topic 524) */
+    {
+        HMODULE vk = LoadLibraryA("vulkan-1.dll");
+        if (vk) {
+            void *p_ver = (void *)GetProcAddress(vk, "vkEnumerateInstanceVersion");
+            void *p_gpa = (void *)GetProcAddress(vk, "vkGetInstanceProcAddr");
+            void *p_ext = (void *)GetProcAddress(vk, "vkEnumerateInstanceExtensionProperties");
+            if (p_ver) {
+                uint32_t ver = 0;
+                CHECK((int)CALL(mod, p_ver, P(&ver)) == 0 && ver >= (1u << 22));
+            }
+            if (p_gpa) {
+                void *resolved = (void *)CALL(mod, p_gpa, 0, P("vkEnumerateInstanceVersion"));
+                CHECK(resolved != NULL);
+            }
+            if (p_ext) {
+                uint32_t cnt = 0;
+                int vr = (int)CALL(mod, p_ext, 0, P(&cnt), 0);
+                CHECK(vr == 0 || vr == -13 /* VK_ERROR_INITIALIZATION_FAILED without ICD */);
+            }
+            FreeLibrary(vk);
+        }
+    }
+#ifndef _WIN64
+    /* Direct WOW64 syscall crossing (implemented + unimplemented + out-of-range) and ntdll _alldvrm/_aulldvrm (topic 524) */
+    {
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        /* Windows 10 SSNs: NtClose = 0x0F, NtYieldExecution = 0x46, NtMapUserPhysicalPagesScatter (unimplemented) = 0x03 */
+        const uintptr_t bad_h[] = { (uintptr_t)0xdead0 };
+        CHECK(call_wow64_at_sp(0x0Fu, mod, 1, bad_h) == (LONG)0xC0000008L /* STATUS_INVALID_HANDLE */);
+        LONG yst = call_wow64_at_sp(0x46u, mod, 0, NULL);
+        CHECK(yst == 0 || yst == 0x40000024L /* STATUS_NO_YIELD_PERFORMED */);
+        const uintptr_t ua[] = { 0, 0, 0 };
+        CHECK(call_wow64_at_sp(0x03u, mod, 3, ua) == (LONG)0xC0000002L /* STATUS_NOT_IMPLEMENTED via label 4: */);
+        CHECK(call_wow64_at_sp(0x1FFEu, mod, 0, NULL) == (LONG)0xC000001CL /* STATUS_INVALID_SYSTEM_SERVICE */);
+        void *p_sdvrm = (void *)GetProcAddress(nt, "_alldvrm");
+        void *p_udvrm = (void *)GetProcAddress(nt, "_aulldvrm");
+        CHECK(p_sdvrm && p_udvrm);
+        if (p_sdvrm) {
+            int64_t a = -1000000000007LL, b = 97LL;
+            uint64_t q = 0, r = 0;
+            call_dvrm_at_sp(p_sdvrm, mod, (uint64_t)a, (uint64_t)b, &q, &r);
+            CHECK((int64_t)q == (a / b) && (int64_t)r == (a % b));
+        }
+        if (p_udvrm) {
+            uint64_t a = 0xFEDCBA9876543210ULL, b = 1000000007ULL, q = 0, r = 0;
+            call_dvrm_at_sp(p_udvrm, mod, a, b, &q, &r);
+            CHECK(q == (a / b) && r == (a % b));
+        }
+    }
+#endif
 }
 
 #ifndef _WIN64

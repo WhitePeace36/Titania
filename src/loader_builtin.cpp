@@ -1146,15 +1146,22 @@ void *tt_loader::make_stub(const char *dll, const char *func)
     w[10] = 0x48; w[11] = 0xB8; memcpy(w + 12, &target, 8);
     w[20] = 0xFF; w[21] = 0xE0;
 #else
-    /* push si ; mov eax, tt_unimplemented (stdcall: pops si) ; call eax ; ret N
+    /* push ebp ; mov ebp, esp ; and esp, -16 ; sub esp, 12 ;
+     * push si ; mov eax, tt_unimplemented (stdcall: pops si) ; call eax ; mov esp, ebp ; pop ebp ; ret [N]
      * N: the stdcall argument bytes of the real function (src/stub_args.inc, from Wine's specs);
-     * unknown functions (cdecl, ordinals) return without popping */
+     * unknown functions (cdecl, ordinals) return without popping. Fits in the 32-byte pool slot (<= 27 bytes). */
     uint16_t pop = stub_arg_bytes(dll, func);
-    w[0] = 0x68; memcpy(w + 1, &si, 4);
-    w[5] = 0xB8; memcpy(w + 6, &target, 4);
-    w[10] = 0xFF; w[11] = 0xD0;
-    if (pop) { w[12] = 0xC2; memcpy(w + 13, &pop, 2); }
-    else w[12] = 0xC3;
+    w[0] = 0x55;                                   /* push ebp */
+    w[1] = 0x89; w[2] = 0xE5;                      /* mov ebp, esp */
+    w[3] = 0x83; w[4] = 0xE4; w[5] = 0xF0;         /* and esp, -16 */
+    w[6] = 0x83; w[7] = 0xEC; w[8] = 0x0C;         /* sub esp, 12 */
+    w[9] = 0x68; memcpy(w + 10, &si, 4);           /* push si */
+    w[14] = 0xB8; memcpy(w + 15, &target, 4);      /* mov eax, tt_unimplemented */
+    w[19] = 0xFF; w[20] = 0xD0;                    /* call eax (esp = 0 mod 16 before call) */
+    w[21] = 0x89; w[22] = 0xEC;                    /* mov esp, ebp */
+    w[23] = 0x5D;                                  /* pop ebp */
+    if (pop) { w[24] = 0xC2; memcpy(w + 25, &pop, 2); }
+    else w[24] = 0xC3;
 #endif
     if (!no_memfd) munmap(wpage, page);
     else if (mprotect(p, page, PROT_READ | PROT_EXEC)) { munmap(p, page); free(si); return NULL; }

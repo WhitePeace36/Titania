@@ -603,6 +603,230 @@ static void test_sc_start_pipe(SC_HANDLE svc)
     CloseHandle(t); CloseHandle(rd);
     DeleteFileA(marker);
 }
+/* ---- SERVICE_KERNEL_DRIVER & SERVICE_FILE_SYSTEM_DRIVER parity (topic 524) ---- */
+static BOOL write_raw_file(const WCHAR *path, const void *data, DWORD len)
+{
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    DWORD wr = 0;
+    BOOL ok = (!len || (WriteFile(f, data, len, &wr, NULL) && wr == len));
+    CloseHandle(f);
+    return ok;
+}
+static BOOL write_minimal_pe(const WCHAR *path, WORD machine, WORD opt_magic, WORD opt_size, DWORD total_size)
+{
+    BYTE buf[512];
+    if (total_size > sizeof buf || total_size < 0x40) return FALSE;
+    memset(buf, 0, sizeof buf);
+    buf[0] = 'M'; buf[1] = 'Z';
+    DWORD pe_off = 0x40;
+    memcpy(buf + 0x3C, &pe_off, 4);
+    if (total_size >= pe_off + 4) memcpy(buf + pe_off, "PE\0\0", 4);
+    if (total_size >= pe_off + 6) memcpy(buf + pe_off + 4, &machine, 2);
+    if (total_size >= pe_off + 22) memcpy(buf + pe_off + 20, &opt_size, 2);
+    if (total_size >= pe_off + 26) memcpy(buf + pe_off + 24, &opt_magic, 2);
+    return write_raw_file(path, buf, total_size);
+}
+static void cleanup_drv(SC_HANDLE scm, const WCHAR *name)
+{
+    SC_HANDLE h = OpenServiceW(scm, name, DELETE);
+    if (h) { DeleteService(h); CloseServiceHandle(h); }
+}
+static void test_kernel_driver(SC_HANDLE scm)
+{
+    const WCHAR *DRV = L"TitaniaTestDrv524";
+    const WCHAR *FSDRV = L"TitaniaTestFsDrv524";
+    const WCHAR *W2D = L"TitaniaTestW2D524";
+    cleanup_drv(scm, DRV); cleanup_drv(scm, FSDRV); cleanup_drv(scm, W2D);
+
+    /* 1. CreateService validation: BOOT/SYSTEM start only for drivers; INTERACTIVE invalid for drivers; invalid type/start/err; blank quoted binary */
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateServiceW(scm, DRV, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_BOOT_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateServiceW(scm, DRV, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateServiceW(scm, DRV, NULL, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER | SERVICE_INTERACTIVE_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.sys", NULL, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateServiceW(scm, DRV, NULL, SERVICE_ALL_ACCESS, 0, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.sys", NULL, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateServiceW(scm, DRV, NULL, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, 5, SERVICE_ERROR_NORMAL, L"C:\\x.sys", NULL, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateServiceW(scm, DRV, NULL, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, 4, L"C:\\x.sys", NULL, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!CreateServiceW(scm, DRV, NULL, SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"\"   \"", NULL, NULL, NULL, NULL, NULL) &&
+          GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* Prepare temp files for StartService validation */
+    WCHAR tmp[MAX_PATH], missing_file[MAX_PATH], bad_pe[MAX_PATH], trunc_pe[MAX_PATH], x86_pe[MAX_PATH], x64_pe[MAX_PATH], quoted_x64[MAX_PATH + 8];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf(missing_file, MAX_PATH, L"%lst524_missing.sys", tmp);
+    swprintf(bad_pe, MAX_PATH, L"%lst524_bad.sys", tmp);
+    swprintf(trunc_pe, MAX_PATH, L"%lst524_trunc.sys", tmp);
+    swprintf(x86_pe, MAX_PATH, L"%lst524_x86.sys", tmp);
+    swprintf(x64_pe, MAX_PATH, L"%lst524_x64.sys", tmp);
+    swprintf(quoted_x64, MAX_PATH + 8, L"\" %ls \"", x64_pe);
+    DeleteFileW(missing_file);
+    CHECK(write_raw_file(bad_pe, "not a pe driver", 15));
+    CHECK(write_minimal_pe(trunc_pe, 0x8664, 0x020B, 0xF0, 0x40 + 26));
+    CHECK(write_minimal_pe(x86_pe, 0x014C, 0x010B, 0xE0, 0x40 + 24 + 0xE0));
+    CHECK(write_minimal_pe(x64_pe, 0x8664, 0x020B, 0xF0, 0x40 + 24 + 0xF0));
+
+    /* 2. Create SERVICE_KERNEL_DRIVER with C:\Windows\... path -> canonicalized to \SystemRoot\..., ObjectName absent / "" */
+    SC_HANDLE drv = CreateServiceW(scm, DRV, L"Test Kernel Driver", SERVICE_ALL_ACCESS, SERVICE_KERNEL_DRIVER,
+                                   SERVICE_SYSTEM_START, SERVICE_ERROR_NORMAL, L"C:\\Windows\\System32\\drivers\\t524_none.sys",
+                                   NULL, NULL, NULL, NULL, NULL);
+    CHECK(drv != NULL);
+    BYTE qbuf[2048]; DWORD qneed = 0;
+    CHECK(drv && QueryServiceConfigW(drv, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof qbuf, &qneed));
+    QUERY_SERVICE_CONFIGW *qc = (QUERY_SERVICE_CONFIGW *)qbuf;
+    CHECK(qc->dwServiceType == SERVICE_KERNEL_DRIVER && qc->dwStartType == SERVICE_SYSTEM_START);
+    CHECK(!_wcsicmp(qc->lpBinaryPathName, L"\\SystemRoot\\System32\\drivers\\t524_none.sys"));
+    CHECK(qc->lpServiceStartName && qc->lpServiceStartName[0] == 0);   /* drivers do NOT default to LocalSystem */
+    HKEY rk = NULL;
+    CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\TitaniaTestDrv524", 0, KEY_READ, &rk) == 0);
+    if (rk) {
+        WCHAR rval[260]; DWORD rsz = sizeof rval, rty = 0;
+        CHECK(RegQueryValueExW(rk, L"ImagePath", NULL, &rty, (BYTE *)rval, &rsz) == 0 && !_wcsicmp(rval, L"\\SystemRoot\\System32\\drivers\\t524_none.sys"));
+        rsz = sizeof rval;
+        CHECK(RegQueryValueExW(rk, L"ObjectName", NULL, &rty, (BYTE *)rval, &rsz) == ERROR_FILE_NOT_FOUND);
+        RegCloseKey(rk);
+    }
+
+    /* 3. EnumServicesStatusExW: SERVICE_DRIVER lists it, SERVICE_WIN32 does not */
+    SC_HANDLE fsdrv = CreateServiceW(scm, FSDRV, L"Test FS Driver", SERVICE_ALL_ACCESS, SERVICE_FILE_SYSTEM_DRIVER,
+                                     SERVICE_BOOT_START, SERVICE_ERROR_NORMAL, x64_pe, NULL, NULL, NULL, NULL, NULL);
+    CHECK(fsdrv != NULL);
+    {
+        DWORD need = 0, cnt = 0;
+        EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_STATE_ALL, NULL, 0, &need, &cnt, NULL, NULL);
+        BYTE *eb = need ? (BYTE *)malloc(need) : NULL;
+        int seen_drv = 0, seen_fs = 0;
+        if (eb && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_DRIVER, SERVICE_STATE_ALL, eb, need, &need, &cnt, NULL, NULL)) {
+            ENUM_SERVICE_STATUS_PROCESSW *es = (ENUM_SERVICE_STATUS_PROCESSW *)eb;
+            for (DWORD i = 0; i < cnt; i++) {
+                if (!wcscmp(es[i].lpServiceName, DRV)) seen_drv++;
+                if (!wcscmp(es[i].lpServiceName, FSDRV)) seen_fs++;
+            }
+        }
+        CHECK(seen_drv == 1 && seen_fs == 1);
+        free(eb);
+        need = 0; cnt = 0;
+        EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, NULL, 0, &need, &cnt, NULL, NULL);
+        eb = need ? (BYTE *)malloc(need) : NULL;
+        seen_drv = 0;
+        if (eb && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, eb, need, &need, &cnt, NULL, NULL)) {
+            ENUM_SERVICE_STATUS_PROCESSW *es = (ENUM_SERVICE_STATUS_PROCESSW *)eb;
+            for (DWORD i = 0; i < cnt; i++) if (!wcscmp(es[i].lpServiceName, DRV)) seen_drv++;
+        }
+        CHECK(seen_drv == 0);
+        free(eb);
+    }
+
+    /* 4. StartServiceW error parity */
+    /* 4a. SERVICE_DISABLED checked before file existence */
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_SERVICE_DISABLED);
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
+
+    /* 4b. Missing parent directory -> ERROR_PATH_NOT_FOUND */
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"C:\\no_such_dir_524\\drv.sys", NULL, NULL, NULL, NULL, NULL, NULL));
+    CHECK(QueryServiceConfigW(drv, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof qbuf, &qneed) && !_wcsicmp(qc->lpBinaryPathName, L"\\??\\C:\\no_such_dir_524\\drv.sys"));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_PATH_NOT_FOUND);
+
+    /* 4c. Unmapped NT paths must return ERROR_PATH_NOT_FOUND (never fall back to host CWD) */
+    const WCHAR *unmapped[] = { L"\\??\\PhysicalDrive0", L"\\??\\", L"\\??\\GLOBALROOT\\Device\\Null", L"\\Device\\Null" };
+    for (unsigned i = 0; i < sizeof unmapped / sizeof *unmapped; i++) {
+        CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, unmapped[i], NULL, NULL, NULL, NULL, NULL, NULL));
+        SetLastError(0xdeadbeef);
+        CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_PATH_NOT_FOUND);
+    }
+
+    /* 4d. Missing file in existing directory -> ERROR_FILE_NOT_FOUND (also check empty L"" in ChangeServiceConfig keeps binary) */
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, missing_file, NULL, NULL, NULL, NULL, NULL, NULL));
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"", NULL, NULL, NULL, NULL, NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* 4e. Corrupt / truncated / wrong-arch (32-bit x86) PE -> ERROR_BAD_EXE_FORMAT */
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, bad_pe, NULL, NULL, NULL, NULL, NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_BAD_EXE_FORMAT);
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, trunc_pe, NULL, NULL, NULL, NULL, NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_BAD_EXE_FORMAT);
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, x86_pe, NULL, NULL, NULL, NULL, NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_BAD_EXE_FORMAT);
+
+    /* 4f. Valid native x64 PE32+ driver -> honest ERROR_NOT_SUPPORTED (quoted DOS path, \??\ path, .. + trailing dot normalization) */
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, quoted_x64, NULL, NULL, NULL, NULL, NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+    /* SERVICE_FILE_SYSTEM_DRIVER with valid x64 PE -> ERROR_NOT_SUPPORTED too */
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(fsdrv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+
+    /* DOS ".." and trailing-dot canonicalization */
+    WCHAR dot_x64[MAX_PATH + 32];
+    swprintf(dot_x64, MAX_PATH + 32, L"%lssub_524\\..\\t524_x64.sys.", tmp);
+    CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, dot_x64, NULL, NULL, NULL, NULL, NULL, NULL));
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+
+    /* \SystemRoot\ and relative System32\drivers\ resolution (using Sysnative on i386 so the file lands in real System32\drivers) */
+    WCHAR sys_drv_dir[MAX_PATH], sys_drv_file[MAX_PATH];
+#ifdef _WIN64
+    wcscpy(sys_drv_dir, L"C:\\windows\\system32\\drivers");
+#else
+    wcscpy(sys_drv_dir, L"C:\\windows\\sysnative\\drivers");
+#endif
+    CreateDirectoryW(sys_drv_dir, NULL);
+    swprintf(sys_drv_file, MAX_PATH, L"%ls\\t524_sys.sys", sys_drv_dir);
+    if (write_minimal_pe(sys_drv_file, 0x8664, 0x020B, 0xF0, 0x40 + 24 + 0xF0)) {
+        CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"%SystemRoot%\\System32\\drivers\\t524_sys.sys", NULL, NULL, NULL, NULL, NULL, NULL));
+        CHECK(QueryServiceConfigW(drv, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof qbuf, &qneed) && !_wcsicmp(qc->lpBinaryPathName, L"\\SystemRoot\\System32\\drivers\\t524_sys.sys"));
+        SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+
+        CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"System32\\drivers\\t524_sys.sys", NULL, NULL, NULL, NULL, NULL, NULL));
+        SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+        DeleteFileW(sys_drv_file);
+    }
+
+    /* 5. Status & ControlService parity after failed StartService */
+    SERVICE_STATUS dst = { 0 };
+    SERVICE_STATUS_PROCESS dsp = { 0 }; DWORD dspn = 0;
+    CHECK(QueryServiceStatus(drv, &dst) && dst.dwServiceType == SERVICE_KERNEL_DRIVER &&
+          dst.dwCurrentState == SERVICE_STOPPED && dst.dwWin32ExitCode == ERROR_NOT_SUPPORTED);
+    CHECK(QueryServiceStatusEx(drv, SC_STATUS_PROCESS_INFO, (BYTE *)&dsp, sizeof dsp, &dspn) &&
+          dsp.dwServiceType == SERVICE_KERNEL_DRIVER && dsp.dwCurrentState == SERVICE_STOPPED && dsp.dwProcessId == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(!ControlService(drv, SERVICE_CONTROL_STOP, &dst) && GetLastError() == ERROR_SERVICE_NOT_ACTIVE);
+
+    /* 6. ChangeServiceConfig switching Win32 -> driver re-canonicalizes binary and clears stale ObjectName */
+    SC_HANDLE w2d = CreateServiceW(scm, W2D, L"W2D", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS,
+                                   SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, x64_pe, NULL, NULL, NULL, NULL, NULL);
+    CHECK(w2d != NULL);
+    if (w2d) {
+        CHECK(ChangeServiceConfigW(w2d, SERVICE_KERNEL_DRIVER, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, NULL));
+        CHECK(QueryServiceConfigW(w2d, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof qbuf, &qneed));
+        CHECK(qc->dwServiceType == SERVICE_KERNEL_DRIVER && !wcsncmp(qc->lpBinaryPathName, L"\\??\\", 4) && qc->lpServiceStartName[0] == 0);
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\TitaniaTestW2D524", 0, KEY_READ, &rk) == 0) {
+            WCHAR rval[64]; DWORD rsz = sizeof rval, rty = 0;
+            CHECK(RegQueryValueExW(rk, L"ObjectName", NULL, &rty, (BYTE *)rval, &rsz) == ERROR_FILE_NOT_FOUND);
+            RegCloseKey(rk);
+        }
+        CHECK(DeleteService(w2d));
+        CloseServiceHandle(w2d);
+    }
+
+    /* 7. DeleteService parity */
+    CHECK(DeleteService(drv));
+    SetLastError(0xdeadbeef); CHECK(!DeleteService(drv) && GetLastError() == ERROR_SERVICE_MARKED_FOR_DELETE);
+    CloseServiceHandle(drv);
+    CHECK(DeleteService(fsdrv));
+    CloseServiceHandle(fsdrv);
+    DeleteFileW(bad_pe); DeleteFileW(trunc_pe); DeleteFileW(x86_pe); DeleteFileW(x64_pe);
+}
+
 int main(int argc, char **argv)
 {
     GetTempPathA(MAX_PATH, marker); strcat(marker, "titania-svc-test.txt");
@@ -680,6 +904,7 @@ int main(int argc, char **argv)
     test_enum_config(svc);
     test_rights(scm);
     test_hkcu_local_service(svc);
+    test_kernel_driver(scm);
     SERVICE_STATUS st;
     /* a state file left by a service whose PID now belongs to another process (a PID namespace, a reboot) is stale:
      * the service is stopped and starts (bug: kill(pid, 0) took the reused PID for the service, so StartService said

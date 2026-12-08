@@ -457,13 +457,19 @@ static NTSTATUS scope_call(void *args)
     return 0;
 }
 /* 8: the stack at a unix call's entry (i386 12 mod 16, x86-64 8 mod 16: the host ABI), whatever the PE caller had
- * (topic 253), then what needs it: a fork (CachyOS lib32-glibc 2.44 keeps SSE values on the stack there) and printf
- * of a double. align_call records the entry stack and jumps on with it unchanged. */
-struct align_params { unsigned entry_sp; int fork_status; char text[16]; };
+ * (topic 253), then what needs it: an explicit aligned SSE movaps on the host stack, a fork (CachyOS lib32-glibc 2.44
+ * keeps SSE values on the stack there) and printf of a double. align_call records the entry stack and jumps on with it
+ * unchanged. */
+struct align_params { unsigned entry_sp; int fork_status; int sse_ok; char text[16]; };
 NTSTATUS align_call(void *args);
 __attribute__((used)) static NTSTATUS align_call_c(void *args)
 {
     struct align_params *p = args;
+    /* Execute a real aligned 16-byte SSE movaps against a local stack buffer: faults with #GP/SIGSEGV if unaligned. */
+    uint32_t __attribute__((aligned(16))) sse_in[4] = { 0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u };
+    uint32_t __attribute__((aligned(16))) sse_out[4] = { 0, 0, 0, 0 };
+    __asm__ volatile("movaps %1, %%xmm0\n\tmovaps %%xmm0, %0" : "=m"(sse_out) : "m"(sse_in) : "xmm0", "memory");
+    p->sse_ok = (((uintptr_t)sse_in & 15) == 0 && ((uintptr_t)sse_out & 15) == 0 && memcmp(sse_in, sse_out, sizeof sse_in) == 0) ? 1 : 0;
     pid_t pid = fork();
     if (pid == 0) _exit(7);
     int st = 0;

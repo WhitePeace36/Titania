@@ -143,12 +143,19 @@ WINAPI unsigned long long tt__aullrem(unsigned long long a, unsigned long long b
 __attribute__((cdecl, used)) long long tt_dvrm_s(long long a, long long b, long long *rem) { long long q = tt__alldiv(a, b); *rem = tt__allrem(a, b); return q; }
 __attribute__((cdecl, used)) unsigned long long tt_dvrm_u(unsigned long long a, unsigned long long b, unsigned long long *rem) { unsigned long long q = udiv(a, b); *rem = a - q * b; return q; }
 void tt__alldvrm(void); void tt__aulldvrm(void); void tt__allshl(void); void tt__allshr(void); void tt__aullshr(void);
-/* the four operand dwords are copied below a remainder slot: cdecl (a, b, &rem) */
+/* the four operand dwords are copied into a 16-byte-aligned cdecl frame (a, b, &rem) with rem 8-byte aligned */
 #define DVRM(name, helper) \
-    __asm__(".text\n.globl " #name "\n" #name ":\n\t" \
-            "subl $8, %esp\n\tmovl %esp, %eax\n\tpushl %eax\n\t" \
-            "pushl 28(%esp)\n\tpushl 28(%esp)\n\tpushl 28(%esp)\n\tpushl 28(%esp)\n\t" \
-            "call " #helper "\n\taddl $20, %esp\n\tmovl (%esp), %ecx\n\tmovl 4(%esp), %ebx\n\taddl $8, %esp\n\tret $16\n");
+    __asm__(".text\n.globl " #name "\n.type " #name ",@function\n" #name ":\n\t.cfi_startproc\n\t" \
+            "pushl %ebp\n\t.cfi_def_cfa_offset 8\n\t.cfi_offset %ebp, -8\n\tmovl %esp, %ebp\n\t.cfi_def_cfa_register %ebp\n\t" \
+            "andl $-16, %esp\n\tsubl $32, %esp\n\t" \
+            "leal 24(%esp), %eax\n\tmovl %eax, 16(%esp)\n\t" \
+            "movl 20(%ebp), %eax\n\tmovl %eax, 12(%esp)\n\t" \
+            "movl 16(%ebp), %eax\n\tmovl %eax, 8(%esp)\n\t" \
+            "movl 12(%ebp), %eax\n\tmovl %eax, 4(%esp)\n\t" \
+            "movl 8(%ebp), %eax\n\tmovl %eax, (%esp)\n\t" \
+            "call " #helper "\n\t" \
+            "movl 24(%esp), %ecx\n\tmovl 28(%esp), %ebx\n\t" \
+            "movl %ebp, %esp\n\tpopl %ebp\n\t.cfi_def_cfa %esp, 4\n\tret $16\n\t.cfi_endproc\n.size " #name ",.-" #name "\n");
 DVRM(tt__alldvrm, tt_dvrm_s)
 DVRM(tt__aulldvrm, tt_dvrm_u)
 __asm__(".text\n.globl tt__allshl\ntt__allshl:\n\t"

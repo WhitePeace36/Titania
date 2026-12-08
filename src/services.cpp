@@ -34,6 +34,7 @@
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
 #define ERROR_INVALID_LEVEL_ 124
+#define ERROR_BAD_EXE_FORMAT_ 193
 #define ERROR_MORE_DATA_ 234
 #define ERROR_INVALID_SERVICE_CONTROL 1052
 #define ERROR_SERVICE_REQUEST_TIMEOUT 1053
@@ -63,6 +64,261 @@ std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u
 std::string a8(const char *a) { if (!a) return ""; tt::AU u(a); return u.c_str(); }
 std::string ua(const std::string &u) { tt::UA a(u.c_str()); return a.c_str(); }
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
+
+/* ---- driver service helpers (SERVICE_KERNEL_DRIVER / SERVICE_FILE_SYSTEM_DRIVER / SERVICE_RECOGNIZER_DRIVER) ---- */
+bool is_driver_type(DWORD type) { return (type & 0x0Bu) != 0 && !(type & 0x30u); }
+bool valid_service_type(DWORD t)
+{
+    DWORD base = t & ~0x100u; /* SERVICE_INTERACTIVE_PROCESS */
+    if (base == 0x10u || base == 0x20u) return true;
+    if (t & 0x100u) return false; /* INTERACTIVE_PROCESS is invalid for drivers */
+    return t == 0x1u || t == 0x2u || t == 0x8u;
+}
+bool valid_start_type(DWORD type, DWORD start)
+{
+    if (start > 4u) return false;
+    if ((start == 0u || start == 1u) && !is_driver_type(type)) return false; /* BOOT/SYSTEM start only for drivers */
+    return true;
+}
+bool valid_error_control(DWORD err) { return err <= 3u; }
+
+std::string strip_driver_quotes(const std::string &raw)
+{
+    auto trim = [](std::string s) {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+        return s.substr(a, b - a);
+    };
+    std::string p = trim(raw);
+    if (p.size() >= 2 && p.front() == '"' && p.back() == '"') p = trim(p.substr(1, p.size() - 2));
+    for (char &c : p) if (c == '/') c = '\\';
+    return p;
+}
+
+/* Normalize relative backslash-separated components, clamping ".." at the root (never escapes drive_c).
+ * When strip_trailing is true (Win32 DOS normalization), trailing spaces/dots are stripped per component. */
+std::string normalize_win_components(const std::string &in, bool strip_trailing)
+{
+    std::vector<std::string> parts;
+    size_t i = 0, n = in.size();
+    while (i < n) {
+        while (i < n && in[i] == '\\') i++;
+        if (i >= n) break;
+        size_t j = in.find('\\', i);
+        if (j == std::string::npos) j = n;
+        std::string comp = in.substr(i, j - i);
+        i = j;
+        if (comp == ".") continue;
+        if (comp == "..") { if (!parts.empty()) parts.pop_back(); continue; }
+        if (strip_trailing) {
+            while (!comp.empty() && (comp.back() == '.' || comp.back() == ' ')) comp.pop_back();
+            if (comp.empty()) continue;
+        }
+        parts.push_back(std::move(comp));
+    }
+    std::string out;
+    for (size_t k = 0; k < parts.size(); k++) {
+        if (k) out += '\\';
+        out += parts[k];
+    }
+    return out;
+}
+
+/* Windows SCM (ScmCanonDriverImagePath) canonicalization for driver ImagePath:
+ *  - %SystemRoot%\... / %windir%\... / C:\Windows\... -> \SystemRoot\... (DOS-normalized)
+ *  - \\?\... -> \??\...; \\server\share\... -> \??\UNC\server\share\...
+ *  - <drive>:\... -> \??\<drive>:\... (DOS-normalized so ".." and trailing dots resolve as on Windows)
+ *  - existing NT paths (\??\, \SystemRoot\, \DosDevices\, \GLOBAL??\, \Device\) and relative paths
+ *    (System32\drivers\foo.sys) are preserved. */
+std::string canon_driver_path(const std::string &raw)
+{
+    std::string p = strip_driver_quotes(raw);
+    if (p.empty()) return "";
+    if (!strncasecmp(p.c_str(), "%SystemRoot%\\", 13)) {
+        std::string rest = normalize_win_components(p.substr(13), true);
+        return rest.empty() ? "" : std::string("\\SystemRoot\\") + rest;
+    }
+    if (!strncasecmp(p.c_str(), "%windir%\\", 9)) {
+        std::string rest = normalize_win_components(p.substr(9), true);
+        return rest.empty() ? "" : std::string("\\SystemRoot\\") + rest;
+    }
+    if (!strncasecmp(p.c_str(), "\\\\?\\UNC\\", 8)) return std::string("\\??\\UNC\\") + p.substr(8);
+    if (!strncmp(p.c_str(), "\\\\?\\", 4)) return std::string("\\??\\") + p.substr(4);
+    if (p.size() > 2 && p[0] == '\\' && p[1] == '\\' && p[2] != '?' && p[2] != '.')
+        return std::string("\\??\\UNC\\") + p.substr(2);
+    if (!strncasecmp(p.c_str(), "\\SystemRoot\\", 12)) return std::string("\\SystemRoot\\") + p.substr(12);
+    if (!strncmp(p.c_str(), "\\??\\", 4) || !strncasecmp(p.c_str(), "\\DosDevices\\", 12) ||
+        !strncasecmp(p.c_str(), "\\GLOBAL??\\", 10) || !strncasecmp(p.c_str(), "\\Device\\", 8))
+        return p;
+    if (p.size() >= 3 && isalpha((unsigned char)p[0]) && p[1] == ':' && p[2] == '\\') {
+        std::string rest = normalize_win_components(p.substr(3), true);
+        if (rest.empty()) return "";
+        if ((p[0] == 'C' || p[0] == 'c') && !strncasecmp(rest.c_str(), "windows\\", 8))
+            return std::string("\\SystemRoot\\") + rest.substr(8);
+        return std::string("\\??\\") + p.substr(0, 3) + rest;
+    }
+    if (p[0] == '\\') return p;
+    return normalize_win_components(p, true);
+}
+
+/* Resolve a driver's ImagePath to a regular host file path (with native SCM / non-WOW64 semantics) and distinguish
+ * ERROR_FILE_NOT_FOUND (missing file in existing directory) vs ERROR_PATH_NOT_FOUND (missing directory / unresolvable
+ * device path) vs ERROR_ACCESS_DENIED (not a regular file or permission error). */
+bool resolve_driver_unix_path(const std::string &raw, std::string &out_unix, DWORD &out_err)
+{
+    std::string p = strip_driver_quotes(raw);
+    if (p.empty()) { out_err = ERROR_FILE_NOT_FOUND; return false; }
+
+    /* Unwrap NT/Win32 object namespace prefixes (\??\, \\?\, \DosDevices\, \GLOBAL??\, plus GLOBALROOT\). */
+    bool explicit_nt = false;
+    bool verbatim = false;
+    if (!strncmp(p.c_str(), "\\\\?\\", 4)) { p = p.substr(4); explicit_nt = true; verbatim = true; }
+    else if (!strncmp(p.c_str(), "\\??\\", 4)) { p = p.substr(4); explicit_nt = true; }
+    else if (!strncasecmp(p.c_str(), "\\DosDevices\\", 12)) { p = p.substr(12); explicit_nt = true; }
+    else if (!strncasecmp(p.c_str(), "\\GLOBAL??\\", 10)) { p = p.substr(10); explicit_nt = true; }
+    for (int depth = 0; depth < 8 && explicit_nt && !strncasecmp(p.c_str(), "GLOBALROOT\\", 11); depth++) {
+        p = p.substr(11);
+        if (!strncmp(p.c_str(), "??\\", 3)) p = p.substr(3);
+        else if (!strncasecmp(p.c_str(), "GLOBAL??\\", 9)) p = p.substr(9);
+        else if (!strncasecmp(p.c_str(), "DosDevices\\", 11)) p = p.substr(11);
+        else break;
+    }
+
+    /* Wildcards are never valid in a driver image path. */
+    if (p.empty() || p.find_first_of("*?") != std::string::npos) {
+        out_err = ERROR_PATH_NOT_FOUND;
+        return false;
+    }
+
+    auto rewrite_sysnative = [](std::string &rel) {
+        if (!TT_64 && !strncasecmp(rel.c_str(), "windows\\sysnative\\", 18))
+            rel = std::string("windows\\system32\\") + rel.substr(18);
+    };
+
+    /* Map to a normalized, root-clamped Win32/device path that cannot traverse above drive_c or fall back to CWD. */
+    std::string win;
+    if (!strncasecmp(p.c_str(), "UNC\\", 4)) {
+        out_err = ERROR_PATH_NOT_FOUND;
+        return false;
+    } else if ((!explicit_nt && !strncasecmp(p.c_str(), "\\SystemRoot\\", 12)) ||
+               (explicit_nt && !strncasecmp(p.c_str(), "SystemRoot\\", 11)) ||
+               (!explicit_nt && !strncasecmp(p.c_str(), "%SystemRoot%\\", 13)) ||
+               (!explicit_nt && !strncasecmp(p.c_str(), "%windir%\\", 9))) {
+        size_t off = !strncasecmp(p.c_str(), "\\SystemRoot\\", 12) ? 12
+                   : !strncasecmp(p.c_str(), "SystemRoot\\", 11) ? 11
+                   : !strncasecmp(p.c_str(), "%SystemRoot%\\", 13) ? 13 : 9;
+        std::string rest = normalize_win_components(p.substr(off), !verbatim);
+        if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        std::string full_rel = std::string("windows\\") + rest;
+        rewrite_sysnative(full_rel);
+        win = std::string("C:\\") + full_rel;
+    } else if (p.size() >= 3 && isalpha((unsigned char)p[0]) && p[1] == ':' && p[2] == '\\') {
+        std::string rest = normalize_win_components(p.substr(3), !verbatim);
+        if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        if (p[0] == 'C' || p[0] == 'c') rewrite_sysnative(rest);
+        win = p.substr(0, 3) + rest;
+    } else if ((!explicit_nt && !strncasecmp(p.c_str(), "\\Device\\HarddiskVolume", 22)) ||
+               (explicit_nt && !strncasecmp(p.c_str(), "Device\\HarddiskVolume", 21))) {
+        size_t base_off = explicit_nt ? 21 : 22;
+        size_t sl = p.find('\\', base_off);
+        if (sl == std::string::npos || sl == base_off) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        std::string rest = normalize_win_components(p.substr(sl + 1), !verbatim);
+        if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        win = std::string(explicit_nt ? "\\" : "") + p.substr(0, sl + 1) + rest;
+    } else if (explicit_nt && !strncasecmp(p.c_str(), "Volume{", 7) && p.size() >= 45 && p[43] == '}' && p[44] == '\\') {
+        std::string rest = normalize_win_components(p.substr(45), !verbatim);
+        if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        win = std::string("\\\\?\\") + p.substr(0, 45) + rest;
+    } else if (!explicit_nt && p[0] == '\\' && (p.size() < 2 || p[1] != '\\') && strncasecmp(p.c_str(), "\\Device\\", 8)) {
+        /* Root-relative path on C: (e.g. \windows\system32\drivers\foo.sys) */
+        std::string rest = normalize_win_components(p.substr(1), true);
+        if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        rewrite_sysnative(rest);
+        win = std::string("C:\\") + rest;
+    } else if (!explicit_nt && p[0] != '\\' && !(p.size() >= 2 && p[1] == ':')) {
+        /* Relative driver path (e.g. System32\drivers\foo.sys -> C:\windows\System32\drivers\foo.sys) */
+        std::string rest = normalize_win_components(p, true);
+        if (rest.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+        std::string full_rel = std::string("windows\\") + rest;
+        rewrite_sysnative(full_rel);
+        win = std::string("C:\\") + full_rel;
+    } else {
+        /* Unmapped NT namespace object (\??\PhysicalDrive0, \??\, \Device\Null, bare drive "C:", etc.) */
+        out_err = ERROR_PATH_NOT_FOUND;
+        return false;
+    }
+
+    struct ScmRedirGuard {
+        bool saved;
+        ScmRedirGuard() : saved(tt_wow64_fsredir_off) { tt_wow64_fsredir_off = true; }
+        ~ScmRedirGuard() { tt_wow64_fsredir_off = saved; }
+    } redir_;
+    char *u = tt_win_to_unix(win.c_str());
+    if (!u || !*u) { free(u); out_err = ERROR_PATH_NOT_FOUND; return false; }
+    std::string up = u;
+    free(u);
+    while (up.size() > 1 && up.back() == '/') up.pop_back();
+    if (up.empty()) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+    struct stat st;
+    if (!stat(up.c_str(), &st)) {
+        if (!S_ISREG(st.st_mode)) { out_err = ERROR_ACCESS_DENIED; return false; }
+        out_unix = std::move(up);
+        return true;
+    }
+    int e = errno;
+    if (e == EACCES) { out_err = ERROR_ACCESS_DENIED; return false; }
+    if (e == ENOTDIR) { out_err = ERROR_PATH_NOT_FOUND; return false; }
+    if (e == ENOENT) {
+        size_t sl = up.find_last_of('/');
+        std::string parent = (sl == std::string::npos || sl == 0) ? "/" : up.substr(0, sl);
+        out_err = (!stat(parent.c_str(), &st) && S_ISDIR(st.st_mode)) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND;
+        return false;
+    }
+    out_err = ERROR_FILE_NOT_FOUND;
+    return false;
+}
+
+/* Validate DOS/PE headers and native 64-bit OS kernel architecture of an on-disk driver binary (MmLoadSystemImage
+ * parity: even when called by a 32-bit WOW64 process, 64-bit Windows only loads x64 PE32+ drivers).
+ * Returns 0 if valid PE32+ x64 image, else Win32 error (ERROR_BAD_EXE_FORMAT / ERROR_ACCESS_DENIED). */
+DWORD validate_driver_pe(const std::string &unix_path)
+{
+    int fd = open(unix_path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == EACCES ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_ACCESS_DENIED; }
+    if (st.st_size < 0) { close(fd); return ERROR_BAD_EXE_FORMAT_; }
+    uint64_t fsz = (uint64_t)st.st_size;
+    uint8_t dos[0x40];
+    if (pread(fd, dos, sizeof dos, 0) != (ssize_t)sizeof dos || dos[0] != 'M' || dos[1] != 'Z') {
+        close(fd);
+        return ERROR_BAD_EXE_FORMAT_;
+    }
+    uint32_t pe_off = 0;
+    memcpy(&pe_off, dos + 0x3C, 4);
+    if (pe_off < 0x40 || pe_off > (1u << 28) || fsz < 26u || pe_off > fsz - 26u) {
+        close(fd);
+        return ERROR_BAD_EXE_FORMAT_;
+    }
+    uint8_t pe[26];
+    if (pread(fd, pe, sizeof pe, (off_t)pe_off) != (ssize_t)sizeof pe || memcmp(pe, "PE\0\0", 4) != 0) {
+        close(fd);
+        return ERROR_BAD_EXE_FORMAT_;
+    }
+    uint16_t machine = 0, opt_size = 0, magic = 0;
+    memcpy(&machine, pe + 4, 2);
+    memcpy(&opt_size, pe + 20, 2);
+    memcpy(&magic, pe + 24, 2);
+    close(fd);
+    constexpr uint16_t WANT_MACHINE = 0x8664u; /* IMAGE_FILE_MACHINE_AMD64 */
+    constexpr uint16_t WANT_MAGIC = 0x020Bu;   /* IMAGE_NT_OPTIONAL_HDR64_MAGIC */
+    constexpr uint16_t MIN_OPT64 = 0x70u;      /* fixed PE32+ OptionalHeader up through NumberOfRvaAndSizes */
+    if (machine != WANT_MACHINE || magic != WANT_MAGIC || opt_size < MIN_OPT64) return ERROR_BAD_EXE_FORMAT_;
+    uint64_t hdr_need = 24u + (uint64_t)opt_size;
+    if (fsz < hdr_need || (uint64_t)pe_off > fsz - hdr_need) return ERROR_BAD_EXE_FORMAT_;
+    return 0;
+}
 
 /* ---- the standard services ---- */
 /* host: the command line of a builtin that is a real process, started on demand (tt_service_demand_start): Windows
@@ -274,7 +530,12 @@ void registry_write(const config &c)
     auto num = [&](const char *n, DWORD v) { tt::U16 wn(n); set(k, wn.c_str(), 0, 4 /* REG_DWORD */, (const BYTE *)&v, 4); };
     str("ImagePath", c.binary, 2 /* REG_EXPAND_SZ */);
     str("DisplayName", c.display, 1);
-    str("ObjectName", c.account.empty() ? "LocalSystem" : c.account, 1);
+    if (!is_driver_type(c.type) || !c.account.empty())
+        str("ObjectName", c.account.empty() ? "LocalSystem" : c.account, 1);
+    else if (auto delval = adv<LONG (WINAPI *)(HANDLE, const WCHAR *)>("RegDeleteValueW")) {
+        tt::U16 wn("ObjectName");
+        delval(k, wn.c_str());
+    }
     if (!c.description.empty()) str("Description", c.description, 1);
     num("Type", c.type); num("Start", c.start); num("ErrorControl", c.error);
     close(k);
@@ -326,7 +587,8 @@ bool view_of(const svc_handle &h, view &v)
     }
     config c;
     if (!load_config(h.name, c)) return false;
-    v.name = c.name; v.display = c.display; v.binary = c.binary; v.account = c.account.empty() ? "LocalSystem" : c.account;
+    v.name = c.name; v.display = c.display; v.binary = c.binary;
+    v.account = (!c.account.empty() || is_driver_type(c.type)) ? c.account : "LocalSystem";
     v.description = c.description; v.group = c.group; v.deps = c.deps; v.type = c.type; v.start = c.start; v.error = c.error;
     v.delayed = c.delayed; v.preshutdown = c.preshutdown; v.failflag = c.failflag; v.sidtype = c.sidtype; v.prot = c.prot; v.privileges = c.privileges;
     v.st = read_status(c.name);
@@ -505,12 +767,21 @@ static HANDLE create_service(HANDLE scm, config c, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     if (!(tt_handle_access(scm) & 2 /* SC_MANAGER_CREATE_SERVICE */) || (!tt_scm_system && tt_caller_rights() != 2)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }   /* installing services needs a full administrator's token (M1: the caller's, also an impersonated one) */
-    if (c.name.empty() || c.binary.empty() || c.name.find_first_of("/\\") != std::string::npos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (c.name.empty() || c.binary.empty() || c.name.find_first_of("/\\") != std::string::npos ||
+        !valid_service_type(c.type) || !valid_start_type(c.type, c.start) || !valid_error_control(c.error)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    if (is_driver_type(c.type)) {
+        c.binary = canon_driver_path(c.binary);
+        if (c.binary.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    }
     config old;
     if (find_builtin(c.name) >= 0 || load_config(c.name, old)) { tt_set_last_error(ERROR_SERVICE_EXISTS); return NULL; }
     if (c.display.empty()) c.display = c.name;
     save_config(c);
-    write_status(c.name, status{});
+    status init_st; init_st.type = c.type;
+    write_status(c.name, init_st);
     registry_write(c);
     TT_TRACE("CreateService(%s): %s (type %#x, start %u)\n", c.name.c_str(), c.binary.c_str(), c.type, c.start);
     DWORD a = map_svc(access);   /* the creator gets what it asked for (an administrator: the default descriptor grants all) */
@@ -679,10 +950,25 @@ static BOOL change_config(HANDLE h, DWORD type, DWORD start, DWORD error, const 
     if (s.builtin >= 0) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     config c;
     if (!load_config(s.name, c)) { tt_set_last_error(ERROR_SERVICE_MARKED_FOR_DELETE); return FALSE; }
-    if (type != 0xFFFFFFFF) c.type = type;   /* SERVICE_NO_CHANGE */
-    if (start != 0xFFFFFFFF) c.start = start;
-    if (error != 0xFFFFFFFF) c.error = error;
-    if (binary) c.binary = *binary;
+    DWORD new_type = type != 0xFFFFFFFF ? type : c.type;   /* SERVICE_NO_CHANGE */
+    DWORD new_start = start != 0xFFFFFFFF ? start : c.start;
+    DWORD new_error = error != 0xFFFFFFFF ? error : c.error;
+    if (!valid_service_type(new_type) || !valid_start_type(new_type, new_start) || !valid_error_control(new_error)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::string new_binary = c.binary;
+    if (binary && !binary->empty()) {
+        new_binary = is_driver_type(new_type) ? canon_driver_path(*binary) : *binary;
+        if (new_binary.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    } else if (is_driver_type(new_type) && !is_driver_type(c.type) && !c.binary.empty()) {
+        std::string cb = canon_driver_path(c.binary);
+        if (!cb.empty()) new_binary = cb;
+    }
+    c.type = new_type;
+    c.start = new_start;
+    c.error = new_error;
+    c.binary = new_binary;
     if (group) c.group = *group;
     if (deps) c.deps = *deps;
     if (account) c.account = *account;
@@ -853,7 +1139,23 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
     if (v.st.state != SVC_STOPPED) { tt_set_last_error(ERROR_SERVICE_ALREADY_RUNNING); return FALSE; }
     if (s.builtin >= 0) { builtin_started[s.builtin] = true; return TRUE; }
     if (v.start == 4 /* SERVICE_DISABLED */) { tt_set_last_error(ERROR_SERVICE_DISABLED); return FALSE; }
-    if (!(v.type & 0x30)) { tt_set_last_error(ERROR_SERVICE_NEVER_STARTED); TT_FIXME("StartService(%s): drivers are not supported\n", v.name.c_str()); return FALSE; }
+    if (is_driver_type(v.type)) {
+        std::string unix_path;
+        DWORD err = 0;
+        if (!resolve_driver_unix_path(v.binary, unix_path, err)) {
+            TT_TRACE("StartService(%s): driver image %s missing (error %u)\n", v.name.c_str(), v.binary.c_str(), err);
+        } else if ((err = validate_driver_pe(unix_path)) != 0) {
+            TT_TRACE("StartService(%s): driver image %s invalid PE (error %u)\n", v.name.c_str(), v.binary.c_str(), err);
+        } else {
+            err = ERROR_NOT_SUPPORTED;
+            TT_FIXME("StartService(%s): kernel/filesystem driver %s cannot be loaded in user space\n", v.name.c_str(), v.binary.c_str());
+        }
+        status st; st.type = v.type; st.state = SVC_STOPPED; st.exit = err;
+        write_status(v.name, st);
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (!(v.type & 0x30)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string a;
     for (const std::string &x : args) a += x + '\n';
     write_atomic(args_path(v.name), a);
