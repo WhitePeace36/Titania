@@ -409,17 +409,21 @@ template <class F> static void cut_monotone(const std::vector<GP> &pt, const uin
     }
 }
 
-/* thinner than floats of this size can tell: edges that should coincide, but were rounded */
+/* thinner than floats can tell: edges that should coincide, but were rounded. The rounding error of a coordinate
+ * comes from its own axis, so a long band of a few units is no sliver however far it reaches. A transform mixes
+ * the axes (a turned edge on y = 0 gets an error from its x): up to AXIS_MIX the other axis counts too. */
 static bool is_sliver(const std::vector<Pt> &p)
 {
-    double area = 0, length = 0, reach = 0, ox = p[0].x, oy = p[0].y;
+    constexpr double AXIS_MIX = 4096;   /* an error of 0.0005 at most */
+    double area = 0, dx = 0, dy = 0, rx = 0, ry = 0, ox = p[0].x, oy = p[0].y;
     for (size_t i = 0, n = p.size(); i < n; i++) {
         double x0 = p[i].x, y0 = p[i].y, x1 = p[(i + 1) % n].x, y1 = p[(i + 1) % n].y;
         area += (x0 - ox) * (y1 - oy) - (x1 - ox) * (y0 - oy);
-        length += hypot(x1 - x0, y1 - y0);
-        reach = fmax(reach, fmax(fabs(x0), fabs(y0)));
+        dx += fabs(x1 - x0); dy += fabs(y1 - y0);
+        rx = fmax(rx, fabs(x0)); ry = fmax(ry, fabs(y0));
     }
-    return fabs(area) / 2 <= length * reach * 0x1p-23;
+    double ex = fmax(rx, fmin(ry, AXIS_MIX)), ey = fmax(ry, fmin(rx, AXIS_MIX));
+    return fabs(area) / 2 <= (dx * ey + dy * ex) * 0x1p-23;
 }
 
 static void result_loops(const Arrangement &arr, UINT32 mode, std::vector<Poly> &out)

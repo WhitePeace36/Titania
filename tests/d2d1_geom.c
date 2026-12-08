@@ -349,6 +349,33 @@ static void relation(int line, ID2D1Geometry *a, ID2D1Geometry *b, const D2D1_MA
 }
 #define ok_rel(a, b, xf, want) relation(__LINE__, a, b, xf, S_OK, D2D1_GEOMETRY_RELATION_##want)
 #define ok_rel_fails(a, b, hr) relation(__LINE__, a, b, NULL, hr, D2D1_GEOMETRY_RELATION_UNKNOWN)
+/* long, thin areas are no rounding errors (they were dropped with S_OK) */
+static void test_bands(void)
+{
+    static const D2D1_RECT_F band[] = { { -FLT_MAX, 0, FLT_MAX, 10 }, { -1e9f, 0, 1e9f, 100 }, { -1e8f, 0, 1e8f, 20 }, { 0, -1e9f, 100, 1e9f } };
+    ID2D1Geometry *far_ = rect(0, 5000, 10, 5010);
+    for (int i = 0; i < (int)ARRAYSIZE(band); i++) {
+        D2D1_RECT_F r = band[i];
+        ID2D1Geometry *g = rect(r.left, r.top, r.right, r.bottom);
+        double area = ((double)r.right - r.left) * ((double)r.bottom - r.top);
+        HRESULT hr = outline(g, NULL);
+        ok_result(hr, 1, area, area * 1e-6);
+        hr = combine(g, far_, D2D1_COMBINE_MODE_UNION, NULL);
+        ok(hr == S_OK && got_winding(5, 5) && got_winding(5, 5005), "band %d, union: %#lx, %d figures", i, hr, nfig);
+        REL(g);
+    }
+    REL(far_);
+    ID2D1Geometry *part = rect(0, -5, 100, 5), *wide = rect(-1e9f, 0, 1e9f, 100);
+    ok_rel(part, wide, NULL, OVERLAP);
+    ok_rel(wide, part, NULL, OVERLAP);
+    ok_rel(wide, wide, NULL, IS_CONTAINED);
+    REL(part); REL(wide);
+    /* but the rounding of a turned edge is: 90 degrees as D2D1MakeRotateMatrix gives them, back onto the same square */
+    static const D2D1_MATRIX_3X2_F turn = { -4.37113883e-8f, 1, -1, -4.37113883e-8f, 100, 0 };
+    ID2D1Geometry *square = rect(0, 0, 100, 100);
+    ok_rel(square, square, &turn, IS_CONTAINED);
+    REL(square);
+}
 static void test_compare(void)
 {
     static const D2D1_MATRIX_3X2_F half = { .5f, 0, 0, .5f, 0, 0 }, twice = { 2, 0, 0, 2, 0, 0 }, turn = { 0, 1, -1, 0, 0, 0 }, away = { 1, 0, 0, 1, 500, 0 };
@@ -761,6 +788,7 @@ int main(int argc, char **argv)
     test_combine();
     test_outline();
     test_compare();
+    test_bands();
     test_tessellate();
     test_random();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
