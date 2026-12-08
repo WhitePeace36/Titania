@@ -316,8 +316,8 @@ src/oleaut32_var.cpp    ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
 src/oleaut32_ext.cpp    ^(p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
 src/p3_com_sat.cpp      ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
 tests/p3_com_oleaut_451.c ^p3_com_oleaut_451\b
-src/ntdll_sec_ext.cpp   ^(p3_ntdll_452|ntdll|security|export_parity|builtin)\b
-src/ntdll_nls_ext.cpp   ^(p3_ntdll_452|ntdll|codepage|rtl|export_parity|builtin)\b
+src/ntdll_sec_ext.cpp   ^(ntdll_wave5_532|p3_ntdll_452|ntdll|security|export_parity|builtin)\b
+src/ntdll_nls_ext.cpp   ^(ntdll_wave5_532|p3_ntdll_452|ntdll|codepage|rtl|export_parity|builtin)\b
 src/ntdll_rtl_ext.cpp   ^(p3_ntdll_452|ntdll|rtl|ntdll_ext_433|registry|export_parity|builtin)\b
 tests/p3_ntdll_452.c    ^p3_ntdll_452\b
 src/kernelbase_p3_ext.cpp ^(p3_kernel_453|kernelext|process|files|export_parity|builtin)\b
@@ -452,3 +452,7 @@ tests/ntdll_wave1_530.c ^ntdll_wave1_530\b
 tests/arc_ntremoveio_536.c ^arc_ntremoveio_536\b
 tests/comctl32_v6_520.c ^comctl32_v6_520\b
 tests/game_blockers_535.c ^game_blockers_535\b
+src/ntdll_rtl_str_ext.cpp ^(ntdll_wave5_532|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
+src/ntdll_rtl_range.cpp   ^(ntdll_wave5_532|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
+src/rtl_tree.cpp          ^(ntdll_wave5_532|ntdll|rtl|export_parity|builtin)\b
+tests/ntdll_wave5_532.c   ^ntdll_wave5_532\b

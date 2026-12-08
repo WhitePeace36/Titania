@@ -505,6 +505,62 @@ static WINAPI void *tt_RtlEnumerateGenericTableAvl(AVL_TABLE *t, BOOLEAN restart
     if (restart) t->RestartKey = NULL;
     return tt_RtlEnumerateGenericTableWithoutSplayingAvl(t, (void **)&t->RestartKey);
 }
+typedef NTSTATUS (WINAPI *avl_match_t)(AVL_TABLE *, void *, void *);
+static WINAPI void *tt_RtlEnumerateGenericTableLikeADirectory(AVL_TABLE *t, avl_match_t match_fn,
+    void *match_data, ULONG next_flag, void **restart_key, ULONG *delete_count, void *buffer)
+{
+    NTSTATUS st = 0;
+    if (!t || !restart_key || !delete_count) return NULL;
+    if (!tt_probe_read_range(t, sizeof(*t), &st) ||
+        !tt_probe_write_range(restart_key, sizeof(*restart_key), &st) ||
+        !tt_probe_write_range(delete_count, sizeof(*delete_count), &st)) return NULL;
+    if (t->NumberGenericTableElements == 0) {
+        *restart_key = NULL;
+        *delete_count = t->DeleteCount;
+        return NULL;
+    }
+
+    auto locate_from_buffer = [&]() -> BLINKS * {
+        if (!buffer) return avl_first(t);
+        BLINKS *last = NULL;
+        int res = TableEmptyTree;
+        BLINKS *n = avl_find(t, buffer, &last, &res);
+        if (n) return next_flag ? avl_next(t, n) : n;
+        if (!last) return NULL;
+        return (res == TableInsertAsLeft) ? last : avl_next(t, last);
+    };
+
+    BLINKS *node = NULL;
+    if (*restart_key == NULL) {
+        node = locate_from_buffer();
+    } else if (*delete_count == t->DeleteCount) {
+        BLINKS *rk = (BLINKS *)*restart_key;
+        node = next_flag ? avl_next(t, rk) : rk;
+    } else {
+        /* Table had deletions since last call: re-sync from Buffer (last key) */
+        node = locate_from_buffer();
+    }
+    *delete_count = t->DeleteCount;
+
+    while (node) {
+        if (!match_fn) {
+            *restart_key = node;
+            return adata(node);
+        }
+        NTSTATUS ms = match_fn(t, adata(node), match_data);
+        if (ms == 0 /* STATUS_SUCCESS */) {
+            *restart_key = node;
+            return adata(node);
+        }
+        if (ms == (NTSTATUS)0xC0000273 /* STATUS_NO_MORE_MATCHES */) {
+            *restart_key = NULL;
+            return NULL;
+        }
+        node = avl_next(t, node);
+    }
+    *restart_key = NULL;
+    return NULL;
+}
 /* the index-th element in sort order; the last position found is kept to walk from */
 static WINAPI void *tt_RtlGetElementGenericTableAvl(AVL_TABLE *t, ULONG index)
 {
@@ -613,6 +669,277 @@ static WINAPI void tt_RtlRbRemoveNode(RB_TREE *t, BNODE *z)
     if (x) rb_set_red(x, false);
 }
 
+/* ================================================================== ANSI prefix tables (Pfx*) */
+
+namespace {
+
+constexpr SHORT PFX_NTC_TABLE_ = 0x0200;
+constexpr SHORT PFX_NTC_ROOT_  = 0x0201;
+constexpr SHORT PFX_NTC_CHILD_ = 0x0202;
+
+struct PFX_STRING_ {
+    USHORT Length;
+    USHORT MaximumLength;
+    char *Buffer;
+};
+static_assert(sizeof(PFX_STRING_) == (TT_64 ? 16 : 8), "ANSI STRING layout");
+
+struct PREFIX_TABLE_ENTRY_ {
+    SHORT NodeTypeCode;
+    SHORT NameLength;
+    PREFIX_TABLE_ENTRY_ *NextPrefixTree;
+    SPLAY Links;
+    PFX_STRING_ *Prefix;
+};
+static_assert(sizeof(PREFIX_TABLE_ENTRY_) == (TT_64 ? 48 : 24), "PREFIX_TABLE_ENTRY layout");
+static_assert(offsetof(PREFIX_TABLE_ENTRY_, NextPrefixTree) == (TT_64 ? 8 : 4) &&
+              offsetof(PREFIX_TABLE_ENTRY_, Links) == (TT_64 ? 16 : 8) &&
+              offsetof(PREFIX_TABLE_ENTRY_, Prefix) == (TT_64 ? 40 : 20), "PREFIX_TABLE_ENTRY offsets");
+
+struct PREFIX_TABLE_ {
+    SHORT NodeTypeCode;
+    SHORT NameLength;
+    PREFIX_TABLE_ENTRY_ *NextPrefixTree;
+};
+static_assert(sizeof(PREFIX_TABLE_) == (TT_64 ? 16 : 8), "PREFIX_TABLE layout");
+static_assert(offsetof(PREFIX_TABLE_, NextPrefixTree) == (TT_64 ? 8 : 4), "PREFIX_TABLE NextPrefixTree offset");
+
+inline PREFIX_TABLE_ENTRY_ *pfx_from_links(SPLAY *l)
+{
+    return (PREFIX_TABLE_ENTRY_ *)((char *)l - offsetof(PREFIX_TABLE_ENTRY_, Links));
+}
+
+/* Number of backslash-separated name elements (matching NT ComputeNameLength) */
+static SHORT pfx_name_length(const char *buf, USHORT len)
+{
+    if (len == 0) return 0;
+    SHORT count = 1;
+    for (USHORT i = 0; i + 1 < len; i++) {
+        if (buf[i] == '\\') count++;
+    }
+    return count;
+}
+
+/* Length in bytes of the k-th component prefix of buf[0..len), or (USHORT)-1 if fewer than k components */
+static int pfx_component_slice(const char *buf, USHORT len, SHORT k)
+{
+    if (k <= 0) return 0;
+    if (len == 0) return -1;
+    SHORT cur = 1;
+    if (buf[0] == '\\') {
+        if (k == 1) return 1; /* "\" */
+        for (USHORT i = 1; i < len; i++) {
+            if (buf[i] == '\\') {
+                cur++;
+                if (cur == k) return (int)i;
+            }
+        }
+        return (cur + 1 == k) ? (int)len : -1;
+    }
+    for (USHORT i = 0; i < len; i++) {
+        if (buf[i] == '\\') {
+            if (cur == k) return (int)i;
+            cur++;
+        }
+    }
+    return (cur == k) ? (int)len : -1;
+}
+
+static int pfx_cmp_bytes(const char *a, USHORT alen, const char *b, USHORT blen)
+{
+    USHORT m = alen < blen ? alen : blen;
+    for (USHORT i = 0; i < m; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca < cb) return -1;
+        if (ca > cb) return 1;
+    }
+    if (alen < blen) return -1;
+    if (alen > blen) return 1;
+    return 0;
+}
+
+/* Promote splayed node `new_root` to replace `old_root` in table's NextPrefixTree chain */
+static void pfx_replace_root(PREFIX_TABLE_ *table, PREFIX_TABLE_ENTRY_ *old_root, PREFIX_TABLE_ENTRY_ *new_root)
+{
+    if (old_root == new_root) return;
+    PREFIX_TABLE_ENTRY_ **link = &table->NextPrefixTree;
+    while (*link && *link != old_root) link = &(*link)->NextPrefixTree;
+    if (*link == old_root) {
+        new_root->NextPrefixTree = old_root->NextPrefixTree;
+        old_root->NextPrefixTree = NULL;
+        old_root->NodeTypeCode = PFX_NTC_CHILD_;
+        new_root->NodeTypeCode = PFX_NTC_ROOT_;
+        *link = new_root;
+    }
+}
+
+static PREFIX_TABLE_ENTRY_ *pfx_find_exact_in_bucket(PREFIX_TABLE_ *table, PREFIX_TABLE_ENTRY_ *root,
+    const char *key, USHORT klen)
+{
+    SPLAY *cur = &root->Links;
+    while (cur) {
+        PREFIX_TABLE_ENTRY_ *e = pfx_from_links(cur);
+        const char *eb = e->Prefix ? e->Prefix->Buffer : NULL;
+        USHORT el = e->Prefix ? e->Prefix->Length : 0;
+        int c = pfx_cmp_bytes(key, klen, eb, el);
+        if (c == 0) {
+            SPLAY *nr = splay(cur);
+            PREFIX_TABLE_ENTRY_ *nre = pfx_from_links(nr);
+            pfx_replace_root(table, root, nre);
+            return nre;
+        }
+        cur = (c < 0) ? cur->LeftChild : cur->RightChild;
+    }
+    return NULL;
+}
+
+} // namespace
+
+static WINAPI void tt_PfxInitialize(PREFIX_TABLE_ *table)
+{
+    NTSTATUS st = 0;
+    if (!table || !tt_probe_write_range(table, sizeof(*table), &st)) return;
+    table->NodeTypeCode = PFX_NTC_TABLE_;
+    table->NameLength = 0;
+    table->NextPrefixTree = NULL;
+}
+
+static WINAPI BOOLEAN tt_PfxInsertPrefix(PREFIX_TABLE_ *table, PFX_STRING_ *prefix, PREFIX_TABLE_ENTRY_ *entry)
+{
+    NTSTATUS st = 0;
+    if (!table || !prefix || !entry) return FALSE;
+    if (!tt_probe_write_range(table, sizeof(*table), &st) ||
+        !tt_probe_read_range(prefix, sizeof(*prefix), &st) ||
+        !tt_probe_write_range(entry, sizeof(*entry), &st)) return FALSE;
+    if (prefix->Length > 0 && (!prefix->Buffer || !tt_probe_read_range(prefix->Buffer, prefix->Length, &st)))
+        return FALSE;
+
+    SHORT nlen = pfx_name_length(prefix->Buffer, prefix->Length);
+    entry->NameLength = nlen;
+    entry->Prefix = prefix;
+    entry->NextPrefixTree = NULL;
+    init_links(&entry->Links);
+
+    PREFIX_TABLE_ENTRY_ **prev = &table->NextPrefixTree;
+    PREFIX_TABLE_ENTRY_ *bucket = table->NextPrefixTree;
+    while (bucket && bucket->NameLength > nlen) {
+        prev = &bucket->NextPrefixTree;
+        bucket = bucket->NextPrefixTree;
+    }
+
+    if (!bucket || bucket->NameLength < nlen) {
+        entry->NodeTypeCode = PFX_NTC_ROOT_;
+        entry->NextPrefixTree = bucket;
+        *prev = entry;
+        return TRUE;
+    }
+
+    /* Bucket for nlen exists: insert into its splay tree */
+    SPLAY *cur = &bucket->Links;
+    for (;;) {
+        PREFIX_TABLE_ENTRY_ *ce = pfx_from_links(cur);
+        const char *cb = ce->Prefix ? ce->Prefix->Buffer : NULL;
+        USHORT cl = ce->Prefix ? ce->Prefix->Length : 0;
+        int cmp = pfx_cmp_bytes(prefix->Buffer, prefix->Length, cb, cl);
+        if (cmp == 0) return FALSE; /* Duplicate prefix */
+        if (cmp < 0) {
+            if (!cur->LeftChild) {
+                cur->LeftChild = &entry->Links;
+                entry->Links.Parent = cur;
+                break;
+            }
+            cur = cur->LeftChild;
+        } else {
+            if (!cur->RightChild) {
+                cur->RightChild = &entry->Links;
+                entry->Links.Parent = cur;
+                break;
+            }
+            cur = cur->RightChild;
+        }
+    }
+    entry->NodeTypeCode = PFX_NTC_CHILD_;
+    SPLAY *nr = splay(&entry->Links);
+    pfx_replace_root(table, bucket, pfx_from_links(nr));
+    return TRUE;
+}
+
+static WINAPI void tt_PfxRemovePrefix(PREFIX_TABLE_ *table, PREFIX_TABLE_ENTRY_ *entry)
+{
+    NTSTATUS st = 0;
+    if (!table || !entry) return;
+    if (!tt_probe_write_range(table, sizeof(*table), &st) ||
+        !tt_probe_write_range(entry, sizeof(*entry), &st)) return;
+    if (entry->NodeTypeCode != PFX_NTC_ROOT_ && entry->NodeTypeCode != PFX_NTC_CHILD_) return;
+
+    SPLAY *root_links = &entry->Links;
+    while (!is_root(root_links)) root_links = root_links->Parent;
+    PREFIX_TABLE_ENTRY_ *old_root = pfx_from_links(root_links);
+
+    PREFIX_TABLE_ENTRY_ **link = &table->NextPrefixTree;
+    while (*link && *link != old_root) link = &(*link)->NextPrefixTree;
+    if (*link != old_root) return;
+
+    PREFIX_TABLE_ENTRY_ *next_bucket = old_root->NextPrefixTree;
+    SPLAY *new_root_links = root_links;
+    SPLAY *to_splay = splay_unlink(&entry->Links, &new_root_links);
+    if (to_splay) new_root_links = splay(to_splay);
+
+    entry->NodeTypeCode = 0;
+    entry->NextPrefixTree = NULL;
+    init_links(&entry->Links);
+
+    if (!new_root_links) {
+        *link = next_bucket;
+    } else {
+        PREFIX_TABLE_ENTRY_ *nr = pfx_from_links(new_root_links);
+        if (old_root != entry) {
+            old_root->NodeTypeCode = PFX_NTC_CHILD_;
+            old_root->NextPrefixTree = NULL;
+        }
+        nr->NodeTypeCode = PFX_NTC_ROOT_;
+        nr->NextPrefixTree = next_bucket;
+        *link = nr;
+    }
+}
+
+static WINAPI PREFIX_TABLE_ENTRY_ *tt_PfxFindPrefix(PREFIX_TABLE_ *table, PFX_STRING_ *full_name)
+{
+    NTSTATUS st = 0;
+    if (!table || !full_name) return NULL;
+    if (!tt_probe_write_range(table, sizeof(*table), &st) ||
+        !tt_probe_read_range(full_name, sizeof(*full_name), &st)) return NULL;
+    if (full_name->Length > 0 && (!full_name->Buffer || !tt_probe_read_range(full_name->Buffer, full_name->Length, &st)))
+        return NULL;
+
+    SHORT full_nlen = pfx_name_length(full_name->Buffer, full_name->Length);
+    PREFIX_TABLE_ENTRY_ *bucket = table->NextPrefixTree;
+    while (bucket) {
+        PREFIX_TABLE_ENTRY_ *next_bucket = bucket->NextPrefixTree;
+        if (bucket->NameLength <= full_nlen) {
+            if (bucket->NameLength == 0) {
+                /* Empty prefix "" matches everything */
+                if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, "", 0))
+                    return hit;
+            } else {
+                int slen = pfx_component_slice(full_name->Buffer, full_name->Length, bucket->NameLength);
+                if (slen >= 0) {
+                    /* Try trailing-backslash form first (e.g. "\a\" is more specific than "\a") */
+                    if ((USHORT)slen < full_name->Length && full_name->Buffer[slen] == '\\' && slen > 0) {
+                        if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, full_name->Buffer, (USHORT)(slen + 1)))
+                            return hit;
+                    }
+                    if (PREFIX_TABLE_ENTRY_ *hit = pfx_find_exact_in_bucket(table, bucket, full_name->Buffer, (USHORT)slen))
+                        return hit;
+                }
+            }
+        }
+        bucket = next_bucket;
+    }
+    return NULL;
+}
+
 TT_EXPORTS("ntdll", rtl_tree,
     TT_X(RtlSplay), TT_X(RtlSubtreePredecessor), TT_X(RtlSubtreeSuccessor), TT_X(RtlRealPredecessor), TT_X(RtlRealSuccessor),
     TT_X(RtlDelete), TT_X(RtlDeleteNoSplay),
@@ -624,5 +951,6 @@ TT_EXPORTS("ntdll", rtl_tree,
     TT_X(RtlInsertElementGenericTableAvl), TT_X(RtlInsertElementGenericTableFullAvl), TT_X(RtlLookupElementGenericTableAvl),
     TT_X(RtlLookupElementGenericTableFullAvl), TT_X(RtlLookupFirstMatchingElementGenericTableAvl), TT_X(RtlDeleteElementGenericTableAvl),
     TT_X(RtlDeleteElementGenericTableAvlEx), TT_X(RtlEnumerateGenericTableAvl), TT_X(RtlEnumerateGenericTableWithoutSplayingAvl),
-    TT_X(RtlGetElementGenericTableAvl),
-    TT_X(RtlRbInsertNodeEx), TT_X(RtlRbRemoveNode))
+    TT_X(RtlEnumerateGenericTableLikeADirectory), TT_X(RtlGetElementGenericTableAvl),
+    TT_X(RtlRbInsertNodeEx), TT_X(RtlRbRemoveNode),
+    TT_X(PfxInitialize), TT_X(PfxInsertPrefix), TT_X(PfxRemovePrefix), TT_X(PfxFindPrefix))

@@ -613,6 +613,11 @@ static WINAPI NTSTATUS tt_RtlUnicodeStringToOemString(STRING_ *dst, const UNICOD
     return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, false, true);
 }
 
+static WINAPI NTSTATUS tt_RtlUnicodeStringToCountedOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
+{
+    return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, false, false);
+}
+
 static WINAPI NTSTATUS tt_RtlOemStringToUnicodeString(UNICODE_STRING *dst, const STRING_ *src, BOOLEAN alloc)
 {
     NTSTATUS st = ST_SUCCESS;
@@ -750,7 +755,7 @@ TT_EXPORTS("ntdll", ntdll_nls_ext,
     TT_X(RtlOemToUnicodeN), TT_X(RtlUnicodeToOemN),
     TT_X(RtlUpcaseUnicodeToOemN), TT_X(RtlUpcaseUnicodeToMultiByteN),
     TT_X(RtlCustomCPToUnicodeN), TT_X(RtlUnicodeToCustomCPN), TT_X(RtlUpcaseUnicodeToCustomCPN),
-    TT_X(RtlUnicodeStringToOemString), TT_X(RtlOemStringToUnicodeString),
+    TT_X(RtlUnicodeStringToOemString), TT_X(RtlUnicodeStringToCountedOemString), TT_X(RtlOemStringToUnicodeString),
     TT_X(RtlUpcaseUnicodeStringToAnsiString), TT_X(RtlUpcaseUnicodeStringToOemString),
     TT_X(RtlUpcaseUnicodeStringToCountedOemString),
     TT_X(RtlIsValidLocaleName), TT_X(RtlLcidToLocaleName), TT_X(RtlLocaleNameToLcid),
