@@ -16,16 +16,20 @@ typedef LONG NTSTATUS;
 typedef struct { ULONG_PTR Type, Name, Language; } LDR_RES_INFO;
 
 #ifdef _WIN64
-static const BYTE want_head16[16] = {
+enum { THUNK_HEAD_LEN = 24, THUNK_TOTAL_LEN = 30 };
+static const BYTE want_head[THUNK_HEAD_LEN + 2] = {
     0x48, 0x8B, 0xC9,                   /* mov rcx, rcx */
     0x48, 0x8B, 0xD2,                   /* mov rdx, rdx */
     0x48, 0x8B, 0xC0,                   /* mov rax, rax */
     0x48, 0x8B, 0xDB,                   /* mov rbx, rbx */
-    0x90, 0x90,                         /* nop; nop */
+    0x48, 0x8B, 0xF6,                   /* mov rsi, rsi */
+    0x48, 0x8B, 0xFF,                   /* mov rdi, rdi */
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90, /* 6x nop (24 bytes) */
     0xFF, 0x25,                         /* jmp [rip + disp32] */
 };
 #else
-static const BYTE want_head16[16] = {
+enum { THUNK_HEAD_LEN = 14, THUNK_TOTAL_LEN = 20 };
+static const BYTE want_head[THUNK_HEAD_LEN + 2] = {
     0x8B, 0xFF,                         /* mov edi, edi */
     0x8B, 0xC0,                         /* mov eax, eax */
     0x8B, 0xC9,                         /* mov ecx, ecx */
@@ -156,12 +160,12 @@ static void check_all_eat_thunks_no_0f1f(HMODULE mod, const char *label)
         DWORD rva = funcs[ords[i]];
         if (rva >= dd->VirtualAddress && rva < dd->VirtualAddress + dd->Size) continue;
         BYTE *p = b + rva;
-        if (!memcmp(p, want_head16, 16)) {
+        if (!memcmp(p, want_head, sizeof want_head)) {
             checked_thunks++;
-            if (has_0f_1f(p, 16)) bad_0f1f++;
-        } else if (has_0f_1f(p, 16)) {
+            if (has_0f_1f(p, sizeof want_head)) bad_0f1f++;
+        } else if (has_0f_1f(p, sizeof want_head)) {
             /* Catch any thunk still carrying an 0F 1F multi-byte NOP prologue */
-            if (p[14] == 0xFF && p[15] == 0x25) {
+            if (p[THUNK_HEAD_LEN] == 0xFF && p[THUNK_HEAD_LEN + 1] == 0x25) {
                 printf("  %s!%s still has 0F 1F in thunk prologue!\n", label, (const char *)(b + names[i]));
                 bad_0f1f++;
             }
@@ -204,19 +208,19 @@ int main(void)
     CHECK(pDefW && pDefW == eat_find_mem(nt, "NtdllDefWindowProc_W"));
 
     if (pLdr) {
-        CHECK(!memcmp(pLdr, want_head16, 16));
+        CHECK(!memcmp(pLdr, want_head, sizeof want_head));
         CHECK(!has_0f_1f(pLdr, 32));
     }
     if (pUts) {
-        CHECK(!memcmp(pUts, want_head16, 16));
+        CHECK(!memcmp(pUts, want_head, sizeof want_head));
         CHECK(!has_0f_1f(pUts, 32));
     }
     if (pGdi) {
-        CHECK(!memcmp(pGdi, want_head16, 16));
+        CHECK(!memcmp(pGdi, want_head, sizeof want_head));
         CHECK(!has_0f_1f(pGdi, 32));
     }
-    if (pDefA) CHECK(!memcmp(pDefA, want_head16, 16) && !has_0f_1f(pDefA, 32));
-    if (pDefW) CHECK(!memcmp(pDefW, want_head16, 16) && !has_0f_1f(pDefW, 32));
+    if (pDefA) CHECK(!memcmp(pDefA, want_head, sizeof want_head) && !has_0f_1f(pDefA, 32));
+    if (pDefW) CHECK(!memcmp(pDefW, want_head, sizeof want_head) && !has_0f_1f(pDefW, 32));
 
     /* Full EAT scan on ntdll and gdi32: zero 0F 1F bytes in any export thunk */
     check_all_eat_thunks_no_0f1f(nt, "ntdll");
@@ -237,19 +241,19 @@ int main(void)
         const BYTE *dLdr = eat_find_disk(nt_disk, fsz, "LdrFindResource_U", &avail);
         CHECK(dLdr && avail >= 32);
         if (dLdr && avail >= 32) {
-            CHECK(!memcmp(dLdr, want_head16, 16));
+            CHECK(!memcmp(dLdr, want_head, sizeof want_head));
             CHECK(!has_0f_1f(dLdr, 32));
 #ifdef _WIN64
-            if (pLdr) CHECK(!memcmp(dLdr, pLdr, 20));
+            if (pLdr) CHECK(!memcmp(dLdr, pLdr, THUNK_TOTAL_LEN));
 #endif
         }
         const BYTE *dUts = eat_find_disk(nt_disk, fsz, "RtlUserThreadStart", &avail);
         CHECK(dUts && avail >= 32);
         if (dUts && avail >= 32) {
-            CHECK(!memcmp(dUts, want_head16, 16));
+            CHECK(!memcmp(dUts, want_head, sizeof want_head));
             CHECK(!has_0f_1f(dUts, 32));
 #ifdef _WIN64
-            if (pUts) CHECK(!memcmp(dUts, pUts, 20));
+            if (pUts) CHECK(!memcmp(dUts, pUts, THUNK_TOTAL_LEN));
 #endif
         }
         free(nt_disk);
@@ -262,10 +266,10 @@ int main(void)
         const BYTE *dGdi = eat_find_disk(gdi_disk, fsz, "GdiDllInitialize", &avail);
         CHECK(dGdi && avail >= 32);
         if (dGdi && avail >= 32) {
-            CHECK(!memcmp(dGdi, want_head16, 16));
+            CHECK(!memcmp(dGdi, want_head, sizeof want_head));
             CHECK(!has_0f_1f(dGdi, 32));
 #ifdef _WIN64
-            if (pGdi) CHECK(!memcmp(dGdi, pGdi, 20));
+            if (pGdi) CHECK(!memcmp(dGdi, pGdi, THUNK_TOTAL_LEN));
 #endif
         }
         free(gdi_disk);
@@ -310,30 +314,31 @@ int main(void)
         BYTE *tr = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         CHECK(tr != NULL);
         if (tr) {
-            memcpy(tr, pLdr, 14);
-            BYTE *resume = pLdr + 14;
-            tr[14] = 0xFF; tr[15] = 0x25; memset(tr + 16, 0, 4);
-            memcpy(tr + 20, &resume, 8);
+            /* Copy 15 whole instruction bytes (5x 3-byte mov r64, r64) so resume lands on an instruction boundary. */
+            memcpy(tr, pLdr, 15);
+            BYTE *resume = pLdr + 15;
+            tr[15] = 0xFF; tr[16] = 0x25; memset(tr + 17, 0, 4);
+            memcpy(tr + 21, &resume, 8);
             g_ldr_tramp = (ldr_find_res_t)tr;
 
-            BYTE saved[14];
-            memcpy(saved, pLdr, 14);
+            BYTE saved[15];
+            memcpy(saved, pLdr, 15);
             DWORD old_prot = 0, tmp_prot = 0;
-            CHECK(VirtualProtect(pLdr, 14, PAGE_EXECUTE_READWRITE, &old_prot) && old_prot == PAGE_EXECUTE_READ);
-            BYTE detour[14] = { 0xFF, 0x25, 0, 0, 0, 0 };
+            CHECK(VirtualProtect(pLdr, 15, PAGE_EXECUTE_READWRITE, &old_prot) && old_prot == PAGE_EXECUTE_READ);
+            BYTE detour[15] = { 0xFF, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x90 };
             void *dst = (void *)ldr_find_res_hook;
             memcpy(detour + 6, &dst, 8);
-            memcpy(pLdr, detour, 14);
-            FlushInstructionCache(GetCurrentProcess(), pLdr, 14);
+            memcpy(pLdr, detour, 15);
+            FlushInstructionCache(GetCurrentProcess(), pLdr, 15);
 
             g_ldr_hook_calls = 0;
             NTSTATUS st = orig_fn(NULL, &ri, 3, &res_ent);
             CHECK(st == (NTSTATUS)0xC0000089 && g_ldr_hook_calls == 1);
 
-            memcpy(pLdr, saved, 14);
-            FlushInstructionCache(GetCurrentProcess(), pLdr, 14);
-            CHECK(VirtualProtect(pLdr, 14, old_prot, &tmp_prot) && tmp_prot == PAGE_EXECUTE_READWRITE);
-            CHECK(!memcmp(pLdr, want_head16, 16));
+            memcpy(pLdr, saved, 15);
+            FlushInstructionCache(GetCurrentProcess(), pLdr, 15);
+            CHECK(VirtualProtect(pLdr, 15, old_prot, &tmp_prot) && tmp_prot == PAGE_EXECUTE_READWRITE);
+            CHECK(!memcmp(pLdr, want_head, sizeof want_head));
             VirtualFree(tr, 0, MEM_RELEASE);
         }
     }

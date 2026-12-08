@@ -3967,15 +3967,17 @@ static __attribute__((noinline)) int exit_trace(int damage)
     MEMORY_BASIC_INFORMATION mbi;
     BYTE *gso = (BYTE *)GetProcAddress(GetModuleHandleA("gdi32.dll") ? GetModuleHandleA("gdi32.dll") : LoadLibraryA("gdi32.dll"), "GetStockObject");
     void *probe = gso;
-    if (gso && gso[14] == 0xFF && gso[15] == 0x25) {
 #ifdef _WIN64
-        INT32 disp = 0; memcpy(&disp, gso + 16, 4);
-        memcpy(&probe, gso + 20 + disp, sizeof probe);
+    if (gso && gso[24] == 0xFF && gso[25] == 0x25) {
+        INT32 disp = 0; memcpy(&disp, gso + 26, 4);
+        memcpy(&probe, gso + 30 + disp, sizeof probe);
+    }
 #else
+    if (gso && gso[14] == 0xFF && gso[15] == 0x25) {
         BYTE *slot = NULL; memcpy(&slot, gso + 16, 4);
         if (slot) memcpy(&probe, slot, sizeof probe);
-#endif
     }
+#endif
     if (gso && gso != probe) VirtualQuery(gso, &mbi, sizeof mbi);
     VirtualQuery(probe, &mbi, sizeof mbi);
     /* Topic 383 H1: VirtualQuery on a reprotected builtin PE thunk under TITANIA_DEBUG=1 must not

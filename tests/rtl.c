@@ -1483,13 +1483,14 @@ static void *export_target(void *p)
     if (!p) return NULL;
 #ifdef _WIN64
     /* On x86-64 every base-DLL export resolves to in-image code (syscall stub, k32/nt body,
-     * 14-byte hook-safe prologue + FF 25 disp32 thunk, or CC C3 Dbg*BreakPoint): GetProcAddress
+     * 24-byte hook-safe prologue + FF 25 disp32 thunk, or CC C3 Dbg*BreakPoint): GetProcAddress
      * and the PE EAT return the exact same in-image address. */
     static const BYTE stub[4] = { 0x4C, 0x8B, 0xD1, 0xB8 };   /* mov r10, rcx; mov eax, n */
     if (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8) return p;   /* syscall stub */
     if (!memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;               /* kernel32!GetProcAddress body */
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
-    if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x90\x90", 14) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
+    if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) &&
+        ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;
     return NULL;
 #else
     /* On i386 every base-DLL code export resolves to in-image code (14-byte Win32 hotpatch/hook-safe

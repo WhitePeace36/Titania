@@ -81,7 +81,7 @@ static __attribute__((unused)) tt_module *map_il_only(const char *path, const ui
     size_t new_hdr_end = (size_t)dos->e_lfanew + 24 + 240 + (size_t)fh->NumberOfSections * 40;
     if (new_hdr_end > oh->SizeOfHeaders) return NULL;           /* no room for the wider header */
     size_t size = ((size_t)oh->SizeOfImage + 0xFFF) & ~(size_t)0xFFF;
-    uint8_t *base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
+    uint8_t *base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN | TT_VM_HEADROOM);
     if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     memcpy(base, file, dos->e_lfanew + 24);                     /* DOS header, stub, signature, file header */
     for (int i = 0; i < fh->NumberOfSections; i++) {
@@ -453,7 +453,7 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
             return bad();
         }
         /* on the 64 KiB allocation granularity, from the top of the address space: where Windows relocates images */
-        base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
+        base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN | TT_VM_HEADROOM);
         if (!base) return bad();
     }
     IMAGE_SECTION_HEADER *sec = ((IMAGE_SECTION_HEADER*)(void *)((uint8_t *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader));

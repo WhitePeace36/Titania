@@ -913,7 +913,8 @@ void *tt_builtin_lookup(const char *dll, const char *func);
 #ifdef __cplusplus
 extern "C" {
 #endif
-extern const uint8_t tt_builtin_thunk_head[14];
+#define TT_BUILTIN_THUNK_HEAD_LEN (TT_64 ? 24 : 14)
+extern const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN];
 const void *tt_builtin_thunk_target(const void *p);
 #ifdef __cplusplus
 }
@@ -1817,7 +1818,9 @@ void tt_memory_unregister(void *base);
  * (bottom-up from low addresses; TT_VM_TOP_DOWN: from the top). The caller may map files over it; it gives
  * all of it back with tt_vm_unmap (same address and size). Use these, not mmap, for anything a program sees
  * at an address it chose or that should lie where Windows puts it. */
-#define TT_VM_TOP_DOWN 1u
+#define TT_VM_TOP_DOWN    1u
+#define TT_VM_HEADROOM    2u   /* x64: cap below >= 64 MiB contiguous free headroom above ntdll.dll */
+#define TT_VM_BUILTIN_GAP 4u   /* x64: reserve 64 MiB headroom above first builtin (ntdll) + 1 MiB gap between builtins */
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
 void tt_vm_unmap(void *addr, size_t size);
 int  tt_futex_wait(uint32_t *addr, uint32_t val, const struct timespec *rel);

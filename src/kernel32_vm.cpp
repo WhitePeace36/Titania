@@ -1268,15 +1268,62 @@ static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
         vm_give(a, e);
     } else munmap(addr, size);
 }
+#ifdef __x86_64__
+static uintptr_t vm_image_hi;     /* x64: top-down image ceiling leaving >= 64 MiB contiguous free above ntdll.dll (mem_lock) */
+static uintptr_t vm_builtin_hi;   /* x64: monotonically descending ceiling leaving a 1 MiB free gap between builtin DLLs (mem_lock) */
+#endif
 /* for the loader and file views: address space for an image or a view (TT_VM_TOP_DOWN: from the top, where
- * Windows puts relocated images). The caller maps what it likes over it and gives all of it back. */
+ * Windows puts relocated images; TT_VM_HEADROOM/TT_VM_BUILTIN_GAP on x64: keep >= 64 MiB contiguous free
+ * immediately above ntdll.dll and 1 MiB free gaps between builtin DLLs so hook engines probing for ±2 GB
+ * trampoline pages via VirtualAlloc(hint, ...) succeed immediately). The caller maps what it likes over it
+ * and gives all of it back. */
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
 {
     vm_change changed_;   /* (when it returns) */
     size = (size + 0xFFF) & ~(size_t)0xFFF;
     if (!size || ((uintptr_t)addr & 0xFFFF)) { errno = EINVAL; return NULL; }
     mem_lock_enter();
-    void *p = vm_map_locked(addr, size, prot, flags & 1 /* TT_VM_TOP_DOWN */);
+    void *p = NULL;
+#ifdef __x86_64__
+    if (!addr && (flags & TT_VM_TOP_DOWN) && (flags & (TT_VM_HEADROOM | TT_VM_BUILTIN_GAP)) && vm_npool) {
+        constexpr size_t HEADROOM = (size_t)64 << 20;
+        constexpr size_t BUILTIN_GAP = (size_t)1 << 20;
+        uintptr_t span = up64k(size);
+        uintptr_t max = tt_max_app_address();
+        uintptr_t max_top = max + 1;
+        if (span >= size) {
+            if (!vm_image_hi && (flags & TT_VM_BUILTIN_GAP)) {
+                /* Pick the highest free pool range holding [c, c + span) with >= 64 MiB contiguous free space
+                 * immediately above it, so guest VirtualAlloc(hint, ...) right above ntdll.dll succeeds on
+                 * the first probe regardless of where Linux ASLR placed [stack]/[vdso]. */
+                for (int i = vm_nfree - 1; i >= 0; i--) {
+                    uintptr_t rhi = vm_free[i].hi > max_top ? max_top : vm_free[i].hi;
+                    if (rhi <= vm_free[i].lo || rhi - vm_free[i].lo < HEADROOM) continue;
+                    uintptr_t cap = (rhi - HEADROOM) & ~(uintptr_t)0xFFFF;
+                    if (cap >= span && cap - span >= vm_free[i].lo && cap > 0x10000) {
+                        vm_image_hi = cap - 1;
+                        vm_builtin_hi = vm_image_hi;
+                        break;
+                    }
+                }
+                if (!vm_image_hi && max > HEADROOM + 0x10000) {
+                    vm_image_hi = ((max_top - HEADROOM) & ~(uintptr_t)0xFFFF) - 1;
+                    vm_builtin_hi = vm_image_hi;
+                }
+            }
+            uintptr_t hi = (flags & TT_VM_BUILTIN_GAP) ? vm_builtin_hi : vm_image_hi;
+            if (hi) {
+                p = vm_map_locked(NULL, size, prot, true, 0, hi);
+                if (p && (flags & TT_VM_BUILTIN_GAP)) {
+                    uintptr_t a = (uintptr_t)p;
+                    if (a > BUILTIN_GAP + 0x10000 && a - BUILTIN_GAP - 1 < vm_builtin_hi)
+                        vm_builtin_hi = a - BUILTIN_GAP - 1;
+                }
+            }
+        }
+    }
+#endif
+    if (!p) p = vm_map_locked(addr, size, prot, flags & TT_VM_TOP_DOWN);
     int e = errno;
     mem_lock_leave();
     errno = e;
@@ -2412,19 +2459,19 @@ static bool vm_self_read(const void *src, void *dst, size_t n)
  * and never triggers tt_vm_fault / consumes PAGE_GUARD). */
 static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_t mod_size)
 {
-    static_assert(sizeof tt_builtin_thunk_head == 14, "builtin PE thunk head size");
-    uint8_t b[sizeof tt_builtin_thunk_head + 6];
+    static_assert(sizeof tt_builtin_thunk_head == TT_BUILTIN_THUNK_HEAD_LEN, "builtin PE thunk head size");
+    uint8_t b[TT_BUILTIN_THUNK_HEAD_LEN + 6];
     if (!vm_self_read(addr, b, sizeof b) ||
-        memcmp(b, tt_builtin_thunk_head, sizeof tt_builtin_thunk_head) != 0 ||
-        b[14] != 0xFF || b[15] != 0x25)
+        memcmp(b, tt_builtin_thunk_head, TT_BUILTIN_THUNK_HEAD_LEN) != 0 ||
+        b[TT_BUILTIN_THUNK_HEAD_LEN] != 0xFF || b[TT_BUILTIN_THUNK_HEAD_LEN + 1] != 0x25)
         return false;
 #ifdef __x86_64__
     int32_t disp = 0;
-    memcpy(&disp, b + 16, 4);
-    uintptr_t slot = (uintptr_t)addr + 20 + (intptr_t)disp;
+    memcpy(&disp, b + TT_BUILTIN_THUNK_HEAD_LEN + 2, 4);
+    uintptr_t slot = (uintptr_t)addr + TT_BUILTIN_THUNK_HEAD_LEN + 6 + (intptr_t)disp;
 #else
     uint32_t abs_slot = 0;
-    memcpy(&abs_slot, b + 16, 4);
+    memcpy(&abs_slot, b + TT_BUILTIN_THUNK_HEAD_LEN + 2, 4);
     uintptr_t slot = (uintptr_t)abs_slot;
 #endif
     if (slot < mod_base || mod_size < sizeof(void *) || slot > mod_base + mod_size - sizeof(void *))

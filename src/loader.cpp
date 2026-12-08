@@ -730,22 +730,26 @@ extern "C" void *tt_instr_kuad;       /* src/instrcb.cpp */
 extern "C" void *tt_instr_ldr;        /* src/instrcb.cpp */
 extern "C" uint8_t *tt_instr_w32_stub_base;   /* src/instrcb.cpp */
 extern "C" char tt_KiUserApcDispatcher[], tt_LdrInitializeThunk[];
-/* 14-byte plain, universal, register/flag/XMM/memory-preserving prologue shared by all x64 base-DLL export thunks and
- * ntdll's nt_body entry thunks: hookable by 3/6/9/12/13/14-byte detours without relocating RIP-relative operands or
- * emitting 0F 1F multi-byte NOPs rejected by older hook length-disassemblers (Themida/WinLicense/NEAC), followed by
- * FF 25 disp32 (jmp [rip + disp]) into .data. Disk bytes match memory. */
-extern "C" const uint8_t tt_builtin_thunk_head[14] = {
+/* 24-byte plain, universal, register/flag/XMM/memory-preserving prologue shared by all x64 builtin export thunks and
+ * ntdll's nt_body entry thunks: keeps FF 25 out of the first 24 bytes (so hook engines scanning bytes 0..19 for an
+ * indirect jump or requiring >= 15-16 prologue bytes before FF 25 accept it), hookable by 5/6/9/12/14/15/18/20/24-byte
+ * detours without relocating RIP-relative operands or emitting 0F 1F multi-byte NOPs rejected by older hook
+ * length-disassemblers (Themida/WinLicense/NEAC), followed by FF 25 disp32 (jmp [rip + disp]) into .data (30 <= 32).
+ * Disk bytes match memory. */
+extern "C" const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN] = {
     0x48, 0x8B, 0xC9,                               /* mov rcx, rcx */
     0x48, 0x8B, 0xD2,                               /* mov rdx, rdx */
     0x48, 0x8B, 0xC0,                               /* mov rax, rax */
     0x48, 0x8B, 0xDB,                               /* mov rbx, rbx */
-    0x90, 0x90,                                     /* nop; nop (14 bytes through here) */
+    0x48, 0x8B, 0xF6,                               /* mov rsi, rsi */
+    0x48, 0x8B, 0xFF,                               /* mov rdi, rdi */
+    0x90, 0x90, 0x90, 0x90, 0x90, 0x90,             /* 6x nop (24 bytes through here) */
 };
 #else
 /* 14-byte plain, 80386-universal, register/flag/stack-preserving prologue shared by all i386 base-DLL export
  * thunks and ntdll's nt_body entry thunks (starting with Win32 hotpatch mov edi, edi): hookable by 2/5/6/7/10/12/14-byte
  * detours without touching FF 25 abs32 (jmp dword ptr [abs32]) into .data, relocated cleanly via .reloc. */
-extern "C" const uint8_t tt_builtin_thunk_head[14] = {
+extern "C" const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN] = {
     0x8B, 0xFF,                                     /* mov edi, edi (Win32 hotpatch prologue) */
     0x8B, 0xC0,                                     /* mov eax, eax */
     0x8B, 0xC9,                                     /* mov ecx, ecx */
@@ -755,8 +759,8 @@ extern "C" const uint8_t tt_builtin_thunk_head[14] = {
     0x90, 0x90,                                     /* nop; nop (14 bytes through here) */
 };
 #endif
-enum : uint32_t { NT_BODY_JMP = sizeof tt_builtin_thunk_head };
-static_assert(NT_BODY_JMP == 14 && NT_BODY_JMP + 6 <= LAZY_THUNK, "lazy export thunk fits its slot");
+enum : uint32_t { NT_BODY_JMP = TT_BUILTIN_THUNK_HEAD_LEN };
+static_assert(NT_BODY_JMP == sizeof tt_builtin_thunk_head && NT_BODY_JMP + 6 <= LAZY_THUNK, "lazy export thunk fits its slot");
 static int lazy_dir_count;
 static void *relay_wrap(void *target, const char *dll, const char *name, WORD ord);
 static bool relay_enabled(void);
@@ -1620,7 +1624,7 @@ static void k32_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
 static WINAPI FARPROC k32_body_missing(HMODULE, LPCSTR) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return nullptr; }
 static uint8_t *k32_body, *k32_body_base, *k32_body_ptrs;   /* the body, kernel32's module base and pointer page (find_export) */
 static uint32_t k32_body_rva(void) { return layout_of("kernel32", true).body_rva; }
-/* ntdll's in-image entry thunks on x86-64: 14 bytes of plain, register/flag/memory-preserving instructions
+/* ntdll's in-image entry thunks on x86-64: 24 bytes of plain, register/flag/memory-preserving instructions
  * (hookable without relocating a RIP-relative jmp, matching k32_body_code), then jmp [rip + disp] through the
  * pointer page at ptr_rva (start of .data: slot 0 RtlUserThreadStart, 1 TppWorkerThread, 2 TppWaiterpThread,
  * 3 KiUserExceptionDispatcher, 4 KiUserApcDispatcher, 5 LdrInitializeThunk), plus in-image int3;ret stubs for
@@ -1996,7 +2000,7 @@ int tt_builtin_image_view_fill(uint8_t *base, size_t size)
             continue;
         }
 #endif
-        /* only a thunk (14-byte head + FF 25 into the table) or kernel32's GetProcAddress body / ntdll's nt_body
+        /* only a thunk (24-byte x64 / 14-byte i386 head + FF 25 into the table) or kernel32's GetProcAddress body / ntdll's nt_body
          * thunks need their entry; forwarders, syscall stubs and DbgBreakPoint/DbgUserBreakPoint are self-contained */
         if (f >= dir_rva && f - dir_rva < dir_size) continue;
         if (f < text_rva || f - text_rva >= text_size) continue;
@@ -2089,8 +2093,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     bool dir = L.dir;
     m->size = L.size;
     /* the header page (and the reservation for the directory): a module handle like any other (64 KiB boundary,
-     * high, where Windows loads its system DLLs) and an image to VirtualQuery (bug: MEM_PRIVATE at any page address) */
-    m->base = (uint8_t *)tt_vm_map(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE, TT_VM_TOP_DOWN);
+     * high, where Windows loads its system DLLs, with >= 64 MiB free above ntdll.dll and 1 MiB gaps between builtins
+     * on x64 so hook engines searching for ±2 GB trampoline pages succeed immediately) and an image to VirtualQuery */
+    m->base = (uint8_t *)tt_vm_map(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE,
+                                   TT_VM_TOP_DOWN | TT_VM_HEADROOM | TT_VM_BUILTIN_GAP);
     if (!m->base) { tt_log("out of address space for %s\n", m->name); abort(); }
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     builtin_headers(m->base, L, (uintptr_t)m->base);
