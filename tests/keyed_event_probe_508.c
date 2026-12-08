@@ -41,6 +41,7 @@ typedef struct { LONG Status; ULONG_PTR Information; } IOSB_;
 #define ST_ALERTED              ((NTSTATUS_)0x00000101)
 #define ST_TIMEOUT              ((NTSTATUS_)0x00000102)
 #define ST_GUARD_PAGE           ((NTSTATUS_)0x80000001)
+#define ST_DATATYPE_MISALIGN    ((NTSTATUS_)0x80000002)
 #define ST_ACCESS_VIOLATION     ((NTSTATUS_)0xC0000005)
 #define ST_INVALID_HANDLE       ((NTSTATUS_)0xC0000008)
 #define ST_INVALID_PARAM        ((NTSTATUS_)0xC000000D)
@@ -246,25 +247,43 @@ static void test_sibling_wait_timeout_syscalls(HMODULE nt)
     CHECK_EQ(pWFMO(1,  &bad_h, 0, FALSE, bad_to), ST_ACCESS_VIOLATION);
     CHECK_EQ(pWFMO(1,  &bad_h, 0, FALSE, &zero),  ST_INVALID_HANDLE);
 
-    /* NtRemoveIoCompletion: required _Out_ key, ctx, io MUST reject NULL with STATUS_ACCESS_VIOLATION before handle lookup */
+    /* NtRemoveIoCompletion / NtRemoveIoCompletionEx: I/O Manager handle-before-probe (Topic 536),
+     * then required _Out_ pointer alignment & writability checks on a valid IOCP handle. */
     ULONG_PTR key = 0; void *ctx = NULL; IOSB_ iosb = { 0, 0 };
-    CHECK_EQ(pRmIocp(bad_h, NULL, &ctx, &iosb, NULL),   ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocp(bad_h, &key, NULL, &iosb, NULL),   ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocp(bad_h, &key, &ctx, NULL,  NULL),   ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocp(selfp, NULL, &ctx, &iosb, NULL),   ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocp(bad_h, &key, &ctx, &iosb, bad_to), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocp(bad_h, NULL, &ctx, &iosb, NULL),   ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocp(bad_h, &key, NULL, &iosb, NULL),   ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocp(bad_h, &key, &ctx, NULL,  NULL),   ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocp(selfp, NULL, &ctx, (IOSB_ *)(uintptr_t)0x9, NULL), ST_OBJECT_TYPE_MISMATCH);
+    CHECK_EQ(pRmIocp(bad_h, &key, &ctx, &iosb, bad_to), ST_INVALID_HANDLE);
     CHECK_EQ(pRmIocp(bad_h, &key, &ctx, &iosb, NULL),   ST_INVALID_HANDLE);
     CHECK_EQ(pRmIocp(selfp, &key, &ctx, &iosb, NULL),   ST_OBJECT_TYPE_MISMATCH);
 
-    /* NtRemoveIoCompletionEx */
     BYTE fi_buf[128] = { 0 };
     ULONG wr = 0;
     CHECK_EQ(pRmIocpEx(bad_h, NULL, 0, NULL, bad_to, FALSE),   ST_INVALID_PARAM);
-    CHECK_EQ(pRmIocpEx(bad_h, NULL, 1, &wr,  NULL, FALSE),     ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocpEx(bad_h, fi_buf, 1, NULL, NULL, FALSE),   ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocpEx(bad_h, fi_buf, 1, &wr, bad_to, FALSE),  ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocpEx(bad_h, NULL, 1, &wr,  NULL, FALSE),     ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocpEx(bad_h, fi_buf, 1, NULL, NULL, FALSE),   ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocpEx(bad_h, fi_buf, 1, &wr, bad_to, FALSE),  ST_INVALID_HANDLE);
     CHECK_EQ(pRmIocpEx(bad_h, fi_buf, 1, &wr, NULL, FALSE),    ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocpEx(selfp, NULL, 1, &wr, bad_to, FALSE),    ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRmIocpEx(selfp, fi_buf, 1, &wr, NULL, FALSE),    ST_OBJECT_TYPE_MISMATCH);
+
+    {
+        HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        CHECK(iocp != NULL, "CreateIoCompletionPort failed");
+        if (iocp) {
+            CHECK_EQ(pRmIocp(iocp, NULL, &ctx, &iosb, NULL),   ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocp(iocp, &key, NULL, &iosb, NULL),   ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocp(iocp, &key, &ctx, NULL,  NULL),   ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocp(iocp, &key, &ctx, (IOSB_ *)(uintptr_t)0x9, NULL), ST_DATATYPE_MISALIGN);
+            CHECK_EQ(pRmIocp(iocp, &key, &ctx, &iosb, bad_to), ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocpEx(iocp, NULL, 1, &wr,  NULL, FALSE),   ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocpEx(iocp, fi_buf, 1, NULL, NULL, FALSE), ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocpEx(iocp, (void *)(uintptr_t)0x9, 1, &wr, NULL, FALSE), ST_DATATYPE_MISALIGN);
+            CHECK_EQ(pRmIocpEx(iocp, fi_buf, 1, &wr, bad_to, FALSE), ST_ACCESS_VIOLATION);
+            CloseHandle(iocp);
+        }
+    }
 
     /* NtWaitForAlertByThreadId: bad timeout fails BEFORE consuming a pending alert */
     HANDLE my_tid = (HANDLE)(ULONG_PTR)GetCurrentThreadId();

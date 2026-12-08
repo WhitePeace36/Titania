@@ -708,12 +708,18 @@ static inline __attribute__((always_inline)) uintptr_t tt_probe_user_max(void)
     return tt_max_app_address();
 #endif
 }
-/* User-mode NT syscall probe for a 64-bit value (PLARGE_INTEGER Timeout / DueTime): rejects NULL,
- * wrap-around, kernel-space and [vsyscall] pointers without faulting, then reads via tt_peek_i64
- * and maps a consumed PAGE_GUARD to STATUS_GUARD_PAGE_VIOLATION (0x80000001). */
+/* User-mode NT syscall probe for a 64-bit value (PLARGE_INTEGER Timeout / DueTime / ByteOffset):
+ * checks 4-byte alignment first (STATUS_DATATYPE_MISALIGNMENT 0x80000002, matching Windows
+ * ProbeForReadSmallStructure(..., sizeof(ULONG))), rejects NULL, wrap-around, kernel-space and
+ * [vsyscall] pointers without faulting, then reads via tt_peek_i64 and maps a consumed PAGE_GUARD
+ * to STATUS_GUARD_PAGE_VIOLATION (0x80000001). */
 static inline __attribute__((always_inline)) bool tt_probe_read_i64(const LONGLONG *p, int64_t *out, NTSTATUS *status)
 {
     uintptr_t a = (uintptr_t)p;
+    if ((a & 3u) != 0) {
+        if (status) *status = (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
+        return false;
+    }
     uintptr_t max = tt_probe_user_max();
     if (!a || a > max || a + sizeof(int64_t) - 1 < a || a + sizeof(int64_t) - 1 > max) {
         *status = STATUS_ACCESS_VIOLATION;
@@ -794,6 +800,33 @@ static inline __attribute__((always_inline)) bool tt_probe_read_range(const void
         if ((cur | 4095u) >= last) return true;
         cur = (cur | 4095u) + 1;
     }
+}
+/* Alignment-aware user-mode NT syscall probes (matching Windows ProbeForRead / ProbeForWrite):
+ * len == 0 is a no-op; misalignment returns STATUS_DATATYPE_MISALIGNMENT (0x80000002) BEFORE
+ * user-range/VMA checks (without consuming PAGE_GUARD), while aligned NULL/unmapped/RO return
+ * STATUS_ACCESS_VIOLATION (0xC0000005) and aligned PAGE_GUARD returns STATUS_GUARD_PAGE_VIOLATION. */
+static inline __attribute__((always_inline)) bool tt_probe_read_aligned(const void *p, size_t len, size_t align, NTSTATUS *status)
+{
+    if (!len) return true;
+    if (align > 1 && (((uintptr_t)p) & (align - 1)) != 0) {
+        if (status) *status = (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
+        return false;
+    }
+    return tt_probe_read_range(p, len, status);
+}
+static inline __attribute__((always_inline)) bool tt_probe_write_aligned(void *p, size_t len, size_t align, NTSTATUS *status)
+{
+    if (!len) return true;
+    if (align > 1 && (((uintptr_t)p) & (align - 1)) != 0) {
+        if (status) *status = (NTSTATUS)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
+        return false;
+    }
+    return tt_probe_write_range(p, len, status);
+}
+/* Windows ProbeForWriteIoStatus: 4-byte alignment on both x64 and i386 (IO_STATUS_BLOCK = 2 * ULONG_PTR). */
+static inline __attribute__((always_inline)) bool tt_probe_write_iosb(void *p, NTSTATUS *status)
+{
+    return tt_probe_write_aligned(p, 2 * sizeof(ULONG_PTR), 4, status);
 }
 #ifdef __cplusplus
 template <typename T>

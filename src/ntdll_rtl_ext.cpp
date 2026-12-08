@@ -1370,8 +1370,8 @@ static WINAPI NTSTATUS tt_RtlLocalTimeToSystemTime(const LONGLONG *local_time, L
 {
     NTSTATUS st = ST_SUCCESS;
     if (!local_time || !sys_time) return ST_INVALID_PARAMETER;
-    int64_t lt = 0;
-    if (!tt_probe_read_i64(local_time, &lt, &st)) return st;
+    LONGLONG lt = 0;
+    if (!tt_probe_read_val(local_time, &lt, &st)) return st;
     LONGLONG bias = 0;
     get_tz_bias_100ns(&bias);
     if (!tt_probe_write_val(sys_time, (LONGLONG)(lt + bias), &st)) return st;
@@ -1382,8 +1382,8 @@ static WINAPI NTSTATUS tt_RtlSystemTimeToLocalTime(const LONGLONG *sys_time, LON
 {
     NTSTATUS st = ST_SUCCESS;
     if (!sys_time || !local_time) return ST_INVALID_PARAMETER;
-    int64_t stv = 0;
-    if (!tt_probe_read_i64(sys_time, &stv, &st)) return st;
+    LONGLONG stv = 0;
+    if (!tt_probe_read_val(sys_time, &stv, &st)) return st;
     LONGLONG bias = 0;
     get_tz_bias_100ns(&bias);
     if (!tt_probe_write_val(local_time, (LONGLONG)(stv - bias), &st)) return st;
@@ -1394,8 +1394,8 @@ static WINAPI void tt_RtlTimeToElapsedTimeFields(const LONGLONG *time_in, TIME_F
 {
     NTSTATUS st = ST_SUCCESS;
     if (!time_in || !tf) return;
-    int64_t v = 0;
-    if (!tt_probe_read_i64(time_in, &v, &st)) return;
+    LONGLONG v = 0;
+    if (!tt_probe_read_val(time_in, &v, &st)) return;
     if (!tt_probe_write_range(tf, sizeof(TIME_FIELDS_), &st)) return;
     int64_t secs = v / 10000000LL;
     tf->Milliseconds = (SHORT)((v % 10000000LL) / 10000LL);

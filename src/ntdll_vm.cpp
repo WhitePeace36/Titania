@@ -1264,7 +1264,7 @@ static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE
     NTSTATUS pst = ST_ACCESS_VIOLATION;
     if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
     if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
-    if (iosb && !tt_probe_write_range(iosb, 2 * sizeof(ULONG_PTR), &pst)) return pst;
+    if (iosb && !tt_probe_write_iosb(iosb, &pst)) return pst;
     if (NTSTATUS st = process_status(process)) return st;
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);

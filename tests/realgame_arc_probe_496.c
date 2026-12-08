@@ -30,6 +30,7 @@ typedef struct {
 
 #define ST_SUCCESS              ((NTSTATUS)0x00000000)
 #define ST_TIMEOUT              ((NTSTATUS)0x00000102)
+#define ST_DATATYPE_MISALIGN    ((NTSTATUS)0x80000002)
 #define ST_ACCESS_VIOLATION     ((NTSTATUS)0xC0000005)
 #define ST_INVALID_HANDLE       ((NTSTATUS)0xC0000008)
 #define ST_OBJECT_TYPE_MISMATCH ((NTSTATUS)0xC0000024)
@@ -112,12 +113,28 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK_EQ(pSetTimer(badh, bad_to, NULL, NULL, FALSE, 0, NULL), ST_ACCESS_VIOLATION);
     CHECK_EQ(pSetTimer(badh, &zero, NULL, NULL, FALSE, 0, (BOOLEAN *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pSetTimer(badh, &zero, NULL, NULL, FALSE, 0, NULL), ST_INVALID_HANDLE);
-    CHECK_EQ(pRmIocp(badh, &key, &ctx, &iosb, bad_to), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocp(badh, (ULONG_PTR *)badp, &ctx, &iosb, NULL), ST_ACCESS_VIOLATION);
+    /* I/O Manager IOCP syscalls validate handle BEFORE probing output/timeout pointers (Topic 536) */
+    CHECK_EQ(pRmIocp(badh, &key, &ctx, &iosb, bad_to), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocp(badh, (ULONG_PTR *)badp, &ctx, &iosb, NULL), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocp(selfp, NULL, &ctx, (IOSB_ *)(uintptr_t)0x9, NULL), ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRmIocp(badh, &key, &ctx, &iosb, NULL), ST_INVALID_HANDLE);
-    CHECK_EQ(pRmIocpEx(badh, okbuf, 1, &wr, bad_to, FALSE), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocpEx(badh, badp, 1, &wr, NULL, FALSE), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocpEx(badh, okbuf, 1, &wr, bad_to, FALSE), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocpEx(badh, badp, 1, &wr, NULL, FALSE), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocpEx(selfp, NULL, 1, &wr, bad_to, FALSE), ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRmIocpEx(badh, okbuf, 1, &wr, NULL, FALSE), ST_INVALID_HANDLE);
+    {
+        HANDLE iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+        CHECK(iocp != NULL);
+        if (iocp) {
+            CHECK_EQ(pRmIocp(iocp, &key, &ctx, &iosb, bad_to), ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocp(iocp, (ULONG_PTR *)badp, &ctx, &iosb, NULL), ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocp(iocp, &key, &ctx, (IOSB_ *)(uintptr_t)0x9, NULL), ST_DATATYPE_MISALIGN);
+            CHECK_EQ(pRmIocpEx(iocp, okbuf, 1, &wr, bad_to, FALSE), ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocpEx(iocp, badp, 1, &wr, NULL, FALSE), ST_ACCESS_VIOLATION);
+            CHECK_EQ(pRmIocpEx(iocp, (void *)(uintptr_t)0x9, 1, &wr, NULL, FALSE), ST_DATATYPE_MISALIGN);
+            CloseHandle(iocp);
+        }
+    }
     CHECK_EQ(pRWRP(badh, NULL, NULL, okbuf, bad_to), ST_ACCESS_VIOLATION);
     CHECK_EQ(pRWRP(badh, (ULONG_PTR *)badp, NULL, okbuf, NULL), ST_ACCESS_VIOLATION);
     CHECK_EQ(pRWRP(badh, NULL, NULL, okbuf, &zero), ST_INVALID_HANDLE);

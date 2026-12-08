@@ -1322,12 +1322,12 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
 static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
 {
     if (info_class != 0 /* IoCompletionBasicInformation */) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
-    ULONG need = sizeof(ULONG);
-    NTSTATUS pst = 0;
-    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return (LONG)pst;
-    if (len && !tt_probe_write_range(buf, len, &pst)) return (LONG)pst;
     tt::Ref o;
     if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
+    ULONG need = sizeof(ULONG);
+    NTSTATUS pst = 0;
+    if (ret_len && !tt_probe_write_aligned(ret_len, sizeof *ret_len, 4, &pst)) return (LONG)pst;
+    if (len && !tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
     if (ret_len) memcpy(ret_len, &need, sizeof need);
     if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
     ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE);
@@ -1392,12 +1392,18 @@ static WINAPI LONG tt_NtSetIoCompletion(HANDLE h, ULONG_PTR key, void *ctx, LONG
 }
 static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx, IOSB_ *io, LONGLONG *timeout)
 {
-    /* Windows 10/11 ntoskrnl!NtRemoveIoCompletion: KeyContext, ApcContext, and IoStatusBlock
-     * are required _Out_ pointers probed unconditionally before optional Timeout and handle lookup. */
+    /* I/O Manager handle-before-probe (matches Windows / Wine / all Group B file syscalls):
+     * validate IoCompletionHandle BEFORE probing output/timeout pointers so invalid/wrong-type
+     * handles (e.g. (HANDLE)-1 with NULL/misaligned out pointers) return STATUS_OBJECT_TYPE_MISMATCH
+     * (0xC0000024) / STATUS_INVALID_HANDLE (0xC0000008). Once the handle is valid, probe required
+     * _Out_ pointers (4-byte aligned, matching ProbeForWriteUlong_ptr/ProbeForWriteIoStatus) and
+     * optional Timeout (4-byte aligned via tt_probe_read_i64) before dequeuing. */
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     NTSTATUS st = 0;
-    if (!tt_probe_write_range(key, sizeof *key, &st) ||
-        !tt_probe_write_range(ctx, sizeof *ctx, &st) ||
-        !tt_probe_write_range(io, sizeof *io, &st))
+    if (!tt_probe_write_aligned(key, sizeof *key, 4, &st) ||
+        !tt_probe_write_aligned(ctx, sizeof *ctx, 4, &st) ||
+        !tt_probe_write_iosb(io, &st))
         return (LONG)st;
     DWORD ms = INFINITE;
     if (timeout) {
@@ -1405,8 +1411,6 @@ static WINAPI LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, void **ctx,
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     packet pk; size_t n;
     int r = port_remove(port_of(o.get()), &pk, 1, &n, ms, false);
     if (r != PR_OK) return r == PR_ABANDONED ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
@@ -1421,10 +1425,12 @@ struct FIOCI_ { ULONG_PTR CompletionKey; ULONG_PTR CompletionValue; IOSB_ IoStat
 static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count, ULONG *written, LONGLONG *timeout, BOOLEAN alertable)
 {
     if (!count) return (LONG)0xC000000D;
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     NTSTATUS st = 0;
-    if (!info || !written || (size_t)count > (~(size_t)0) / sizeof(FIOCI_)) return (LONG)0xC0000005;
-    if (!tt_probe_write_range(info, (size_t)count * sizeof(FIOCI_), &st) ||
-        !tt_probe_write_range(written, sizeof *written, &st))
+    if ((size_t)count > (~(size_t)0) / sizeof(FIOCI_)) return (LONG)0xC0000005;
+    if (!tt_probe_write_aligned(info, (size_t)count * sizeof(FIOCI_), 4, &st) ||
+        !tt_probe_write_aligned(written, sizeof *written, 4, &st))
         return (LONG)st;
     DWORD ms = INFINITE;
     if (timeout) {
@@ -1432,8 +1438,6 @@ static WINAPI LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULONG count
         if (!tt_probe_read_i64(timeout, &tv, &st)) return (LONG)st;
         ms = tt_nt_timeout_val_ms(tv);
     }
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x2 /* IO_COMPLETION_MODIFY_STATE */, o)) return err;
     packet pk[64]; size_t n;
     int r = port_remove(port_of(o.get()), pk, count > 64 ? 64 : count, &n, ms, alertable);
     ULONG w = (ULONG)n;

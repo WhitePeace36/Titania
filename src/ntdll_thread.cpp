@@ -455,7 +455,7 @@ static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
 static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(ctx, sizeof(CONTEXT), &pst)) return pst;
+    if (!tt_probe_write_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x8 /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
@@ -470,7 +470,7 @@ static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
 static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(ctx, sizeof(CONTEXT), &pst)) return pst;
+    if (!tt_probe_read_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;

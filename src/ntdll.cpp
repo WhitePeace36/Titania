@@ -370,7 +370,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     (void)share;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (!oa) return ST_INVALID_PARAMETER;
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
@@ -445,7 +445,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (!oa) return ST_INVALID_PARAMETER;
     tt_oa oac;
     if (!tt_probe_oa(oa, oac, &pst)) return (NTSTATUS_)pst;
@@ -743,7 +743,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return st;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     DWORD need_acc = 0;
     switch (cls) {
@@ -815,7 +815,7 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return st;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     DWORD need_acc = 0;
     switch (cls) {
@@ -928,7 +928,7 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     io->Information = 0;
     uint8_t *b = (uint8_t *)buf;
@@ -992,7 +992,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return st;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     if (!buf) return ST_INVALID_PARAMETER;
     if (!file_access_ok(h, 0x1u /* FILE_LIST_DIRECTORY */)) return ST_ACCESS_DENIED;
@@ -1081,7 +1081,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
     if (!o) return (NTSTATUS_)0xC0000008;   /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (inl && !tt_probe_read_range(in, inl, &pst)) return (NTSTATUS_)pst;
     if (outl && !tt_probe_write_range(out, outl, &pst)) return (NTSTATUS_)pst;
     tt::Ref ev_ref;
@@ -1158,7 +1158,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (inl && !tt_probe_read_range(in, inl, &pst)) return (NTSTATUS_)pst;
     if (outl && !tt_probe_write_range(out, outl, &pst)) return (NTSTATUS_)pst;
     if (ev) {
@@ -1185,7 +1185,7 @@ static WINAPI NTSTATUS_ tt_NtFlushBuffersFileEx(HANDLE h, ULONG flags, void *par
     tt::Ref o;
     if (NTSTATUS_ st = file_ref(h, o)) return st;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (params_size && !tt_probe_read_range(params, params_size, &pst)) return (NTSTATUS_)pst;
     DWORD acc = tt_handle_access(h);
     if (acc && !(acc & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) return ST_ACCESS_DENIED;
@@ -1611,8 +1611,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
-    if (cls == 30 && len == sizeof(HANDLE) && ((uintptr_t)buf & 3u)) return (NTSTATUS_)0x80000002; /* STATUS_DATATYPE_MISALIGNMENT */
-    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (len && !tt_probe_write_aligned(buf, len, (cls == 30 && len == sizeof(HANDLE)) ? 4u : 1u, &pst)) return (NTSTATUS_)pst;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
@@ -3327,7 +3326,7 @@ static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJ
 {
     (void)apc; (void)ctx; (void)buf; (void)len;
     NTSTATUS pst = 0;
-    if (io && !tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (io && !tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (count && subs) {
         size_t sbytes = 0;
         if (tt::mul_overflow((size_t)count, sizeof(OBJECT_ATTRIBUTES_), &sbytes))
@@ -3426,7 +3425,7 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
 {
     NTSTATUS pst = 0;
     if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
-    if (io && !tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
+    if (io && !tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (trust) {
         if (NTSTATUS_ st = key_ref(trust)) return st;
     }

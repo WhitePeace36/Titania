@@ -631,7 +631,7 @@ static WINAPI NTSTATUS tt_NtLockFile(HANDLE h, HANDLE ev, void *apc, void *ctx, 
     if (NTSTATUS st = nt_lock_handle(h)) return st;
     NTSTATUS pst = 0;
     int64_t off_val = 0, len_val = 0;
-    if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
+    if (!tt_probe_write_iosb(io, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
     if (apc) { tt::Ref f = tt::handle(h, TT_OBJ_FILE); if (f && f->port) return (NTSTATUS)0xC000000D; }   /* an APC and a port: STATUS_INVALID_PARAMETER */
@@ -656,7 +656,7 @@ static WINAPI NTSTATUS tt_NtUnlockFile(HANDLE h, IO_STATUS_BLOCK_ *io, const LAR
     if (NTSTATUS st = nt_lock_handle(h)) return st;
     NTSTATUS pst = 0;
     int64_t off_val = 0, len_val = 0;
-    if (!tt_probe_write_range(io, sizeof *io, &pst)) return pst;
+    if (!tt_probe_write_iosb(io, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)off, &off_val, &pst)) return pst;
     if (!tt_probe_read_i64((const LONGLONG *)len, &len_val, &pst)) return pst;
     DWORD saved = tt_get_last_error();

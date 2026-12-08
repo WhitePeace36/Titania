@@ -580,7 +580,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
     if (o->type != TT_OBJ_FILE || o->u.file.fd < 0) return (NTSTATUS)0xC0000024;
     if (!o->u.file.is_dir) return (NTSTATUS)0xC000000D;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(iosb, sizeof(NT_IOSB_), &pst)) return pst;
+    if (!tt_probe_write_iosb(iosb, &pst)) return pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     {
         DWORD acc = tt_handle_access(h);

@@ -754,8 +754,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
     bool has_deadline = false;
     if (timeout) {
         int64_t tv = 0;
-        if (!probe_rd(timeout, sizeof tv, &st)) return st;
-        memcpy(&tv, timeout, sizeof tv);
+        if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     std::shared_ptr<PortChannel> ch;
@@ -857,8 +856,7 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPort(HANDLE *out, const UNICODE_STRING *p
     bool has_deadline = false;
     if (timeout) {
         int64_t tv = 0;
-        if (!probe_rd(timeout, sizeof tv, &st)) return st;
-        memcpy(&tv, timeout, sizeof tv);
+        if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     /* the in/out size of the reply buffer: a bad pointer fails now, not after the server has accepted (which would
@@ -1009,8 +1007,7 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     bool has_deadline = false;
     if (timeout) {
         int64_t tv = 0;
-        if (!probe_rd(timeout, sizeof tv, &st)) return st;
-        memcpy(&tv, timeout, sizeof tv);
+        if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
     if (send_msg && !probe_rd(send_msg, sizeof *send_msg, &st)) return st;
@@ -1138,7 +1135,10 @@ static WINAPI NTSTATUS tt_NtCreateTransaction(HANDLE *out, DWORD access, const O
     if (!probe_wr(out, sizeof *out, &st)) return st;
     OA_ oa_copy{}; std::u16string nm; bool has_nm = false;
     if (!read_oa_name(oa, oa_copy, nm, has_nm, &st)) return st;
-    if (timeout && !probe_rd(timeout, sizeof *timeout, &st)) return st;
+    if (timeout) {
+        int64_t tv = 0;
+        if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
+    }
     if (desc) {
         std::u16string d;
         if (!read_us(desc, d, &st)) return st;
@@ -1336,11 +1336,10 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
     (void)options; (void)quota;
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
     int64_t to = -1;
     if (timeout) {
-        if (!probe_rd(timeout, sizeof to, &st)) return st;
-        memcpy(&to, timeout, sizeof to);
+        if (!tt_probe_read_i64((const LONGLONG *)timeout, &to, &st)) return st;
     }
     OA_ oa_copy{}; std::u16string name; bool has_name = false;
     if (!oa) return ST_INVALID_PARAMETER;
@@ -1376,7 +1375,7 @@ static WINAPI NTSTATUS tt_NtSetEaFile(HANDLE h, IOSB_ *iosb, const void *buf, UL
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x10 /* FILE_WRITE_EA */)) return ST_ACCESS_DENIED;
     NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (!len || !probe_rd(buf, len, &st)) return len ? st : ST_INVALID_PARAMETER;
 
     /* Parse FILE_FULL_EA_INFORMATION entries: NextEntryOffset(4), Flags(1), EaNameLength(1), EaValueLength(2), Name+NUL+Val */
@@ -1424,7 +1423,7 @@ static WINAPI NTSTATUS tt_NtQueryEaFile(HANDLE h, IOSB_ *iosb, void *buf, ULONG 
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x08 /* FILE_READ_EA */)) return ST_ACCESS_DENIED;
     NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (len && !probe_wr(buf, len, &st)) return st;
     if (ea_list_len && !probe_rd(ea_list, ea_list_len, &st)) return st;
     ULONG start_idx = 0;
@@ -1536,14 +1535,13 @@ NTSTATUS nt_scatter_gather(HANDLE file_h, HANDLE event, void *apc, void *apc_ctx
     DWORD need_r = is_write ? 2u /* FILE_WRITE_DATA */ : 1u /* FILE_READ_DATA */;
     if (rights && !(rights & need_r)) return ST_ACCESS_DENIED;
     NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (!f->u.file.unbuffered || !f->u.file.overlapped) return ST_INVALID_PARAMETER;
     if (is_write && (len & 4095u)) return ST_INVALID_PARAMETER;
 
     int64_t off_val = -2;
     if (offset) {
-        if (!probe_rd(offset, sizeof off_val, &st)) return st;
-        memcpy(&off_val, offset, sizeof off_val);
+        if (!tt_probe_read_i64((const LONGLONG *)offset, &off_val, &st)) return st;
         if (off_val < -2) return ST_INVALID_PARAMETER;
     }
     if (event) {
@@ -1637,7 +1635,7 @@ static WINAPI NTSTATUS tt_NtSetVolumeInformationFile(HANDLE h, IOSB_ *iosb, cons
     if (!f) return ST_INVALID_HANDLE;
     if (f->type != TT_OBJ_FILE) return ST_OBJECT_TYPE_MISMATCH;
     NTSTATUS st = 0;
-    if (!probe_wr(iosb, sizeof *iosb, &st)) return st;
+    if (!tt_probe_write_iosb(iosb, &st)) return st;
     if (len && !probe_rd(info, len, &st)) return st;
     if (cls == 2 /* FileFsLabelInformation */) {
         if (len < sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
