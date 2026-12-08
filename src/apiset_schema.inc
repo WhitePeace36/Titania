@@ -99,7 +99,7 @@
     AS_ENT("api-ms-win-core-processenvironment-l1-2-0", "kernelbase"),
     AS_ENT("api-ms-win-core-processsecurity-l1-1-0", "kernel32"),
     AS_ENT("api-ms-win-core-processsnapshot-l1-1-0", "kernelbase"),
-    AS_ENT("api-ms-win-core-processthreads-l1-1-4", "kernel32"),
+    AS_ENT("api-ms-win-core-processthreads-l1-1-3", "kernel32"),
     AS_ENT("api-ms-win-core-processtopology-l1-1-0", "kernelbase"),
     AS_ENT("api-ms-win-core-processtopology-l1-2-0", "kernelbase"),
     AS_ENT("api-ms-win-core-processtopology-obsolete-l1-1-0", "kernel32"),

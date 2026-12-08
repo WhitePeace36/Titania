@@ -63,6 +63,8 @@ static WINAPI BOOL tt_SetSecurityDescriptorControl(SD_ *sd, WORD mask, WORD bits
 static BYTE *make_self_relative(SD_ *sd, DWORD *size)
 {
     void *p[4]; sd_parts(sd, &p[0], &p[1], &p[2], &p[3]);
+    if (!(sd->Control & 0x10)) p[2] = NULL;   /* SE_SACL_PRESENT */
+    if (!(sd->Control & 0x4))  p[3] = NULL;   /* SE_DACL_PRESENT */
     DWORD len[4], total = 20;
     for (int i = 0; i < 4; i++) { len[i] = !p[i] ? 0 : i < 2 ? sid_len(p[i]) : ((ACL_ *)p[i])->AclSize; total += len[i]; }
     *size = total;

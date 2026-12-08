@@ -202,10 +202,43 @@ static void test_sechost_apis(void)
     CHECK(pSetIfSec(NULL, NULL, 0) == ERROR_INVALID_PARAMETER, "if_spec=NULL");
     CHECK(pSetIfSec((void *)(uintptr_t)0x1234, NULL, 0) == ERROR_INVALID_PARAMETER, "if_spec=bad");
     CHECK(pSetIfSec(fake_if, NULL, 0) == ERROR_SUCCESS, "if_spec valid, sd=NULL");
+    /* Minor #4: absolute SD must not clobber thread LastError with ERROR_INSUFFICIENT_BUFFER */
+    SetLastError(0x13572468u);
     CHECK(pSetIfSec(fake_if, &abs_sd, 0) == ERROR_SUCCESS, "if_spec valid, abs SD");
+    CHECK(GetLastError() == 0x13572468u, "LastError clobbered=%#lx", (unsigned long)GetLastError());
     CHECK(pSetIfSec(fake_if, rel_sd, 1) == ERROR_SUCCESS, "if_spec valid, rel SD");
     CHECK(pSetIfSec(fake_if, (void *)(uintptr_t)0x1234, 0) == ERROR_INVALID_SECURITY_DESCR, "sd=bad ptr");
     CHECK(pSetIfSec(fake_if, bad_sd, 0) == ERROR_INVALID_SECURITY_DESCR, "sd=bad rev");
+
+    /* C1 regression: self-relative SD with unmapped interior page between header and SID must reject cleanly */
+    BYTE *gap_pages = (BYTE *)VirtualAlloc(NULL, 3 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(gap_pages != NULL, "VirtualAlloc 3 pages for C1");
+    if (gap_pages) {
+        static const BYTE kSysSid[12] = { 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0 }; /* S-1-5-18 */
+        memset(gap_pages, 0, 4096);
+        gap_pages[0] = 1; /* Revision */
+        *(WORD *)(gap_pages + 2) = 0x8000; /* SE_SELF_RELATIVE */
+        *(DWORD *)(gap_pages + 4) = 0x2000; /* Owner offset on page 2 */
+        memcpy(gap_pages + 0x2000, kSysSid, sizeof(kSysSid));
+        DWORD old_prot = 0;
+        CHECK(VirtualProtect(gap_pages + 0x1000, 4096, PAGE_NOACCESS, &old_prot), "PAGE_NOACCESS interior page");
+        CHECK(pSetIfSec(fake_if, gap_pages, 0) == ERROR_INVALID_SECURITY_DESCR, "C1 gap self-relative SD");
+        VirtualFree(gap_pages, 0, MEM_RELEASE);
+    }
+
+    /* C2 + Minor #6 regression: absolute SD with Control=0 and bogus Sacl/Dacl must not crash */
+    SECURITY_DESCRIPTOR bogus_abs_sd;
+    memset(&bogus_abs_sd, 0, sizeof(bogus_abs_sd));
+    bogus_abs_sd.Revision = SECURITY_DESCRIPTOR_REVISION;
+    bogus_abs_sd.Control = 0; /* neither SE_SACL_PRESENT nor SE_DACL_PRESENT */
+    bogus_abs_sd.Sacl = (PACL)(uintptr_t)0xDEADBEEFu;
+    bogus_abs_sd.Dacl = (PACL)(uintptr_t)0xCAFEBABEu;
+    SetLastError(0x24681357u);
+    CHECK(pSetIfSec(fake_if, &bogus_abs_sd, 0) == ERROR_SUCCESS, "C2 bogus Sacl/Dacl with Control=0");
+    CHECK(GetLastError() == 0x24681357u, "C2 LastError preserved=%#lx", (unsigned long)GetLastError());
+    BYTE rel_from_bogus[64] = {0};
+    DWORD rel_bogus_len = sizeof(rel_from_bogus);
+    CHECK(MakeSelfRelativeSD(&bogus_abs_sd, rel_from_bogus, &rel_bogus_len), "Minor #6 MakeSelfRelativeSD Control=0");
 
     /* SetLocalRpcServerProtseqSecurity */
     CHECK(pSetPsSec(NULL, NULL, NULL, 0) == ERROR_INVALID_PARAMETER, "protseq=NULL");
@@ -300,14 +333,14 @@ static void test_nt_file_iosb_alignment(void)
 
 static void test_win11_apisets(void)
 {
-    printf("4. Win11 24H2 API-sets (file-l1-2-4, processthreads-l1-1-4, wow64-l1-1-2, xstate-l2-1-1)\n");
+    printf("4. Win11 24H2 API-sets (file-l1-2-4, wow64-l1-1-2, xstate-l2-1-1; processthreads-l1-1-3)\n");
     struct {
         const WCHAR *dll;
         const char *sym1;
         const char *sym2;
     } cases[] = {
         { L"api-ms-win-core-file-l1-2-4.dll",           "GetTempPath2W",          "ReadDirectoryChangesExW" },
-        { L"api-ms-win-core-processthreads-l1-1-4.dll", "GetThreadDescription",   "GetMachineTypeAttributes" },
+        { L"api-ms-win-core-processthreads-l1-1-3.dll", "GetThreadDescription",   "GetProcessDefaultCpuSets" },
         { L"api-ms-win-core-wow64-l1-1-2.dll",          "IsWow64Process2",        "IsWow64GuestMachineSupported" },
         { L"api-ms-win-core-xstate-l2-1-1.dll",         "InitializeContext2",     "LocateXStateFeature" },
     };
@@ -320,10 +353,13 @@ static void test_win11_apisets(void)
             FreeLibrary(h);
         }
     }
-    /* Future/unimplemented revision must still be rejected */
-    HMODULE bad = LoadLibraryExW(L"api-ms-win-core-file-l1-2-9.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    CHECK(bad == NULL, "api-ms-win-core-file-l1-2-9 unexpectedly loaded");
-    if (bad) FreeLibrary(bad);
+    /* Unimplemented revisions must still be rejected */
+    HMODULE bad1 = LoadLibraryExW(L"api-ms-win-core-file-l1-2-9.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    CHECK(bad1 == NULL, "api-ms-win-core-file-l1-2-9 unexpectedly loaded");
+    if (bad1) FreeLibrary(bad1);
+    HMODULE bad2 = LoadLibraryExW(L"api-ms-win-core-processthreads-l1-1-4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    CHECK(bad2 == NULL, "api-ms-win-core-processthreads-l1-1-4 unexpectedly loaded");
+    if (bad2) FreeLibrary(bad2);
 }
 
 int main(void)

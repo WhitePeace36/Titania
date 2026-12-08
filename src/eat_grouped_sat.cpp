@@ -3011,6 +3011,11 @@ bool sechost_probe_sid_or_acl(const uint8_t *p, bool is_sid, size_t *out_len)
 
 bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
 {
+    struct SaveLastError {
+        DWORD saved;
+        SaveLastError() : saved(tt_get_last_error()) {}
+        ~SaveLastError() { tt_set_last_error(saved); }
+    } save_err;
     out.clear();
     if (!sd || !tt_mem_readable(sd, 4)) return false;
     uint8_t rev = 0;
@@ -3034,39 +3039,40 @@ bool sechost_validate_and_copy_sd(const void *sd, std::vector<uint8_t> &out)
             if (plen > 0x100000u - (size_t)off) return false;
             if ((size_t)off + plen > max_end) max_end = (size_t)off + plen;
         }
+        /* Probe the full contiguous span so an interior unmapped page between header and a part cannot SIGSEGV. */
+        if (!tt_mem_readable(base, max_end)) return false;
         if (!fn_valid(sd)) return false;
         out.assign(base, base + max_end);
         return true;
     }
-    /* Absolute SECURITY_DESCRIPTOR: 4-byte header (+ 4-byte pad on x64) + 4 pointers. */
+    /* Absolute SECURITY_DESCRIPTOR: 4-byte header (+ 4-byte pad on x64) + 4 pointers.
+     * Copy locally and zero Sacl/Dacl when their PRESENT bits are clear so downstream helpers never deref them. */
     constexpr size_t ptr_off = sizeof(void *);
     constexpr size_t abs_sz = 5 * sizeof(void *);
     if (!tt_mem_readable(sd, abs_sz)) return false;
-    const uint8_t *base = (const uint8_t *)sd;
+    uint8_t abs_copy[abs_sz];
+    memcpy(abs_copy, sd, abs_sz);
+    if (!(ctrl & 0x10u)) memset(abs_copy + ptr_off + 2 * sizeof(void *), 0, sizeof(void *)); /* SE_SACL_PRESENT */
+    if (!(ctrl & 0x04u)) memset(abs_copy + ptr_off + 3 * sizeof(void *), 0, sizeof(void *)); /* SE_DACL_PRESENT */
     for (int i = 0; i < 4; i++) {
-        if (i == 2 && !(ctrl & 0x10u)) continue; /* SE_SACL_PRESENT */
-        if (i == 3 && !(ctrl & 0x04u)) continue; /* SE_DACL_PRESENT */
         const uint8_t *part = nullptr;
-        memcpy(&part, base + ptr_off + (size_t)i * sizeof(void *), sizeof(part));
+        memcpy(&part, abs_copy + ptr_off + (size_t)i * sizeof(void *), sizeof(part));
         if (!part) continue;
         size_t plen = 0;
         if (!sechost_probe_sid_or_acl(part, i < 2, &plen)) return false;
     }
-    if (!fn_valid(sd)) return false;
+    if (!fn_valid(abs_copy)) return false;
     auto fn_make_rel = SAT_API("advapi32", MakeSelfRelativeSD, BOOL, void *, void *, DWORD *);
-    if (fn_make_rel) {
-        DWORD need = 0;
-        fn_make_rel((void *)sd, nullptr, &need);
-        if (need >= 20 && need <= 0x100000u) {
-            out.resize(need);
-            if (fn_make_rel((void *)sd, out.data(), &need)) {
-                out.resize(need);
-                return true;
-            }
-            out.clear();
-        }
+    if (!fn_make_rel) return false;
+    DWORD need = 0;
+    fn_make_rel(abs_copy, nullptr, &need);
+    if (need < 20 || need > 0x100000u) return false;
+    out.resize(need);
+    if (!fn_make_rel(abs_copy, out.data(), &need)) {
+        out.clear();
+        return false;
     }
-    out.assign(base, base + abs_sz);
+    out.resize(need);
     return true;
 }
 

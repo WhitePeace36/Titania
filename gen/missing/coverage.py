@@ -272,7 +272,7 @@ def lookup(d, name):
                 return t[name]
     if d == 'kernelbase':
         for dll in ('shlwapi', 'psapi', 'version', 'wmi'):
-            r = lookup(dll, name)
+            r = tables.get(dll, {}).get(name)
             if r: return r
         if name.startswith(('Char', 'IsChar')) or name in ('LoadStringA', 'LoadStringW'):
             r = tables.get('user32', {}).get(name)
