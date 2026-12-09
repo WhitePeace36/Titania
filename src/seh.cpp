@@ -1111,6 +1111,16 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (loc.found) snprintf(out, n, ", raised by %s+%#llx", loc.name, (unsigned long long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#llx", (unsigned long long)ret);
 }
+/* A handler said "continue execution": the thread goes on through ntdll's NtContinue export, as Windows'
+ * KiUserExceptionDispatcher does, so a program that rewrote or hooked that stub sees the call (the stub's builtin
+ * restores the context; without stubs this is the builtin itself). Should a rewritten stub return, the context is
+ * restored here. */
+extern "C" void *tt_instr_continue;   /* instrcb.cpp */
+static void __attribute__((noreturn)) continue_execution(CONTEXT *ctx, EXCEPTION_RECORD *rec)
+{
+    ((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))__atomic_load_n(&tt_instr_continue, __ATOMIC_ACQUIRE))(ctx, FALSE);
+    tt_RtlRestoreContext(ctx, rec);
+}
 static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_rip, DWORD64 orig_rsp)
 {
     if (!retriable || c->Rip != orig_rip || c->Rsp != orig_rsp) return false;
@@ -1140,7 +1150,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     } else if (call_top_filter(&ep) == -1) {
         tt_nosuspend = region; tt_ns_blocked = blocked;
         if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
-        tt_RtlRestoreContext(ctx, rec);
+        continue_execution(ctx, rec);
     }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
@@ -1407,7 +1417,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     if (call_veh(&veh_list, rec, orig) == -1) {
         call_veh(&vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
-        tt_RtlRestoreContext(orig, rec);
+        continue_execution(orig, rec);
     }
     int level = ddepth;
     if (resume && ddepth < MAX_NEST) dstack[ddepth++] = resume;   /* dropped with the frames below it (RtlRestoreContext) */
@@ -1450,7 +1460,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 ddepth = level;
                 call_veh(&vch_list, rec, orig);
                 if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
-                tt_RtlRestoreContext(orig, rec);
+                continue_execution(orig, rec);
             }
             if (r == ExceptionCollidedUnwind) {
                 /* The handler named the frame to go on with in the dispatcher context (ControlPc, FunctionEntry,
