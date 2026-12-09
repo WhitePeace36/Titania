@@ -127,6 +127,12 @@ struct MSGBOXDATA_U32_ {
     UINT CancelId;
     DWORD dwTimeout;
 };
+static_assert(offsetof(MSGBOXDATA_U32_, pwndOwner) == (TT_64 ? 0x50 : 0x28), "MSGBOXDATA pwndOwner offset");
+static_assert(offsetof(MSGBOXDATA_U32_, wLanguageId) == (TT_64 ? 0x5C : 0x30), "MSGBOXDATA wLanguageId offset");
+static_assert(offsetof(MSGBOXDATA_U32_, pidButton) == (TT_64 ? 0x60 : 0x34), "MSGBOXDATA pidButton offset");
+static_assert(offsetof(MSGBOXDATA_U32_, cButtons) == (TT_64 ? 0x70 : 0x3C), "MSGBOXDATA cButtons offset");
+static_assert(offsetof(MSGBOXDATA_U32_, dwTimeout) == (TT_64 ? 0x7C : 0x48), "MSGBOXDATA dwTimeout offset");
+static_assert(sizeof(MSGBOXDATA_U32_) == (TT_64 ? 0x80 : 0x4C), "MSGBOXDATA size");
 
 struct CONSOLE_FOREGROUND_U32_ {
     HANDLE hProcess;
@@ -391,9 +397,25 @@ static void prune_dead_windows_locked(void)
     }
 }
 
-static void init_mb_strings_once(void)
+static void evict_bijection_window_locked(std::unordered_map<tt_window *, tt_window *> &fwd,
+                                          std::unordered_map<tt_window *, tt_window *> &rev,
+                                          tt_window *w)
 {
-    if (__atomic_load_n(&g_mb_strings_ready, __ATOMIC_ACQUIRE)) return;
+    auto fit = fwd.find(w);
+    if (fit != fwd.end()) {
+        rev.erase(fit->second);
+        fwd.erase(fit);
+    }
+    auto rit = rev.find(w);
+    if (rit != rev.end()) {
+        fwd.erase(rit->second);
+        rev.erase(rit);
+    }
+}
+
+static bool init_mb_strings_once(void)
+{
+    if (__atomic_load_n(&g_mb_strings_ready, __ATOMIC_ACQUIRE)) return true;
 
     DWORD saved_err = tt_get_last_error();
 
@@ -424,15 +446,18 @@ static void init_mb_strings_once(void)
         }
     }
 
+    bool ready = false;
     bool free_spare = false;
     pthread_mutex_lock(&g_mb_strings_lock);
     if (__atomic_load_n(&g_mb_strings_ready, __ATOMIC_RELAXED)) {
+        ready = true;
         free_spare = (page != nullptr);
-    } else {
+    } else if (page) {
         for (UINT i = 0; i < MB_STRING_COUNT_; i++) {
-            g_mb_string_ptrs[i] = page ? local_ptrs[i] : (const WCHAR *)k_mb_default_strings[i];
+            g_mb_string_ptrs[i] = local_ptrs[i];
         }
         __atomic_store_n(&g_mb_strings_ready, 1u, __ATOMIC_RELEASE);
+        ready = true;
     }
     pthread_mutex_unlock(&g_mb_strings_lock);
 
@@ -440,6 +465,7 @@ static void init_mb_strings_once(void)
         pVf(page, 0, 0x8000u /* MEM_RELEASE */);
     }
     tt_set_last_error(saved_err);
+    return ready;
 }
 
 static bool query_user_obj_name_lower(HANDLE h, std::u16string &out)
@@ -976,19 +1002,10 @@ static WINAPI BOOL tt_RegisterGhostWindow(HWND hwndHung, HWND hwndGhost)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    /* Remove any existing bijection for wHung */
-    auto old_h = g_hung_to_ghost.find(wHung);
-    if (old_h != g_hung_to_ghost.end()) {
-        g_ghost_to_hung.erase(old_h->second);
-        g_hung_to_ghost.erase(old_h);
-    }
+    /* Evict any existing hung or ghost role for wHung (and wGhost if non-NULL) */
+    evict_bijection_window_locked(g_hung_to_ghost, g_ghost_to_hung, wHung);
     if (wGhost) {
-        /* Remove any existing bijection for wGhost */
-        auto old_g = g_ghost_to_hung.find(wGhost);
-        if (old_g != g_ghost_to_hung.end()) {
-            g_hung_to_ghost.erase(old_g->second);
-            g_ghost_to_hung.erase(old_g);
-        }
+        evict_bijection_window_locked(g_hung_to_ghost, g_ghost_to_hung, wGhost);
         g_hung_to_ghost[wHung] = wGhost;
         g_ghost_to_hung[wGhost] = wHung;
     }
@@ -1068,17 +1085,9 @@ static WINAPI BOOL tt_RegisterFrostWindow(HWND hwndCrashed, HWND hwndFrost)
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    auto old_c = g_crashed_to_frost.find(wCrashed);
-    if (old_c != g_crashed_to_frost.end()) {
-        g_frost_to_crashed.erase(old_c->second);
-        g_crashed_to_frost.erase(old_c);
-    }
+    evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, wCrashed);
     if (wFrost) {
-        auto old_f = g_frost_to_crashed.find(wFrost);
-        if (old_f != g_frost_to_crashed.end()) {
-            g_crashed_to_frost.erase(old_f->second);
-            g_frost_to_crashed.erase(old_f);
-        }
+        evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, wFrost);
         g_crashed_to_frost[wCrashed] = wFrost;
         g_frost_to_crashed[wFrost] = wCrashed;
     }
@@ -1107,16 +1116,8 @@ static WINAPI BOOL tt_FrostCrashedWindow(HWND hwndToFrost, HWND hwndOwner)
     }
     g_frosted_windows[w] = hwndOwner;
     if (wOwner && wOwner != w) {
-        auto old_c = g_crashed_to_frost.find(w);
-        if (old_c != g_crashed_to_frost.end()) {
-            g_frost_to_crashed.erase(old_c->second);
-            g_crashed_to_frost.erase(old_c);
-        }
-        auto old_f = g_frost_to_crashed.find(wOwner);
-        if (old_f != g_frost_to_crashed.end()) {
-            g_crashed_to_frost.erase(old_f->second);
-            g_frost_to_crashed.erase(old_f);
-        }
+        evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, w);
+        evict_bijection_window_locked(g_crashed_to_frost, g_frost_to_crashed, wOwner);
         g_crashed_to_frost[w] = wOwner;
         g_frost_to_crashed[wOwner] = w;
     }
@@ -1390,11 +1391,15 @@ static WINAPI HWND tt_GetSendMessageReceiver(DWORD dwThreadId)
 
     for (tt_thread *t : live_threads) {
         if (found) break;
+        /* Never construct queue_ref(t) on a non-GUI thread (queue_of lazily allocates/attaches a tt_msgq). */
+        struct tt_msgq *raw = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
+        if (!raw || raw == &dead_queue) continue;
         queue_ref qr(t);
         if (!qr.q || qr.q == &dead_queue) continue;
         pthread_mutex_lock(&qr.q->lock);
         for (tt_sent *s = qr.q->sent; s; s = s->next) {
-            if (s->sender == target && s->kind == SENT_WAIT && s->done == 0) {
+            if (s->sender == target && s->kind == SENT_WAIT &&
+                __atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 0) {
                 found = s->hwnd;
                 break;
             }
@@ -1539,13 +1544,14 @@ static WINAPI LRESULT tt_WNDPROC_CALLBACK(HWND hwnd, UINT msg, WPARAM wParam, LP
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return 0;
     }
-    WNDPROC p = w->proc;
+    WNDPROC p = __atomic_load_n(&w->proc, __ATOMIC_ACQUIRE);
     if (!p) return tt_DefWindowProcW(hwnd, msg, wParam, lParam);
     if (!runtime_proc((const void *)p) && !probe_r((const void *)p, 1)) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
-    return call_wndproc(w, msg, wParam, lParam);
+    /* Invoke the exact probed WNDPROC pointer (avoiding TOCTOU re-read of w->proc). */
+    return call_proc_in_ctx(w, p, w->hwnd, msg, wParam, lParam);
 }
 
 /* ============================================================================
@@ -1795,7 +1801,10 @@ static WINAPI LPCWSTR tt_MB_GetString(UINT wBtn)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return nullptr;
     }
-    init_mb_strings_once();
+    if (!init_mb_strings_once()) {
+        tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     return g_mb_string_ptrs[wBtn];
 }
 
@@ -1944,13 +1953,15 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
     }
-    if (!probe_r(pMsgBoxData, sizeof(MSGBOXPARAMSW_U32_))) {
+    /* SoftModalMessageBox always requires a full MSGBOXDATA structure. */
+    if (!probe_r(pMsgBoxData, sizeof(MSGBOXDATA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return 0;
     }
 
-    MSGBOXPARAMSW_U32_ mbp{};
-    memcpy(&mbp, pMsgBoxData, sizeof(mbp));
+    MSGBOXDATA_U32_ ext{};
+    memcpy(&ext, pMsgBoxData, sizeof(ext));
+    const MSGBOXPARAMSW_U32_ &mbp = ext.mbp;
     if (mbp.cbSize < sizeof(MSGBOXPARAMSW_U32_)) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
@@ -1958,6 +1969,17 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
     if (mbp.hwndOwner && !valid_wnd_or_foreign(mbp.hwndOwner, nullptr, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return 0;
+    }
+    if (mbp.lpfnMsgBoxCallback && !probe_r(mbp.lpfnMsgBoxCallback, 1)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return 0;
+    }
+    if ((mbp.dwStyle & 0x80u /* MB_USERICON */) && mbp.lpszIcon && ((uintptr_t)mbp.lpszIcon > 0xFFFFu)) {
+        size_t ilen = 0;
+        if (!tt_safe_cwcsnlen(mbp.lpszIcon, 1024u, &ilen)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
     }
 
     std::u16string text_str, caption_str;
@@ -1980,44 +2002,39 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
         caption_str = u"Error";
     }
 
-    bool has_ext = probe_r(pMsgBoxData, sizeof(MSGBOXDATA_U32_));
-    MSGBOXDATA_U32_ ext{};
     std::vector<int> btn_ids;
-    if (has_ext) {
-        memcpy(&ext, pMsgBoxData, sizeof(ext));
-        if (ext.cButtons > MAX_SOFT_MB_BUTTONS_) {
+    if (ext.cButtons > MAX_SOFT_MB_BUTTONS_) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (ext.cButtons > 0) {
+        size_t ids_bytes = 0;
+        if (!ext.pidButton || !tt::checked_mul((size_t)ext.cButtons, sizeof(int), &ids_bytes)) {
             tt_set_last_error(U32_ERR_INVALID_PARAMETER);
             return 0;
         }
-        if (ext.cButtons > 0) {
-            size_t ids_bytes = 0;
-            if (!ext.pidButton || !tt::checked_mul((size_t)ext.cButtons, sizeof(int), &ids_bytes)) {
-                tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-                return 0;
-            }
-            if (!probe_r(ext.pidButton, ids_bytes)) {
+        if (!probe_r(ext.pidButton, ids_bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
+        btn_ids.resize(ext.cButtons);
+        memcpy(btn_ids.data(), ext.pidButton, ids_bytes);
+
+        if (ext.ppszButtonText) {
+            size_t ptrs_bytes = 0;
+            if (!tt::checked_mul((size_t)ext.cButtons, sizeof(LPCWSTR), &ptrs_bytes) ||
+                !probe_r(ext.ppszButtonText, ptrs_bytes)) {
                 tt_set_last_error(U32_ERR_NOACCESS);
                 return 0;
             }
-            btn_ids.resize(ext.cButtons);
-            memcpy(btn_ids.data(), ext.pidButton, ids_bytes);
-
-            if (ext.ppszButtonText) {
-                size_t ptrs_bytes = 0;
-                if (!tt::checked_mul((size_t)ext.cButtons, sizeof(LPCWSTR), &ptrs_bytes) ||
-                    !probe_r(ext.ppszButtonText, ptrs_bytes)) {
-                    tt_set_last_error(U32_ERR_NOACCESS);
-                    return 0;
-                }
-                for (DWORD i = 0; i < ext.cButtons; i++) {
-                    LPCWSTR btxt = nullptr;
-                    memcpy(&btxt, ext.ppszButtonText + i, sizeof(btxt));
-                    if (btxt && ((uintptr_t)btxt > 0xFFFFu)) {
-                        size_t blen = 0;
-                        if (!tt_safe_cwcsnlen(btxt, 1024u, &blen)) {
-                            tt_set_last_error(U32_ERR_NOACCESS);
-                            return 0;
-                        }
+            for (DWORD i = 0; i < ext.cButtons; i++) {
+                LPCWSTR btxt = nullptr;
+                memcpy(&btxt, ext.ppszButtonText + i, sizeof(btxt));
+                if (btxt && ((uintptr_t)btxt > 0xFFFFu)) {
+                    size_t blen = 0;
+                    if (!tt_safe_cwcsnlen(btxt, 1024u, &blen)) {
+                        tt_set_last_error(U32_ERR_NOACCESS);
+                        return 0;
                     }
                 }
             }
@@ -2046,12 +2063,10 @@ static WINAPI int tt_SoftModalMessageBox(void *pMsgBoxData)
     static void *slot = nullptr;
     auto pMbto = u32_fn<mbto_t>(&slot, "user32", "MessageBoxTimeoutW");
     if (!pMbto) return auto_answer_msgbox(mbp.dwStyle);
-    WORD lang = has_ext ? ext.wLanguageId : (WORD)mbp.dwLanguageId;
-    DWORD timeout = has_ext ? ext.dwTimeout : 0u;
-    return pMbto(mbp.hwndOwner,
-                 mbp.lpszText ? (LPCWSTR)text_str.c_str() : nullptr,
-                 mbp.lpszCaption ? (LPCWSTR)caption_str.c_str() : nullptr,
-                 mbp.dwStyle, lang, timeout);
+    WORD lang = ext.wLanguageId ? ext.wLanguageId : (WORD)mbp.dwLanguageId;
+    LPCWSTR text_arg = ((uintptr_t)mbp.lpszText > 0xFFFFu) ? (LPCWSTR)text_str.c_str() : mbp.lpszText;
+    LPCWSTR cap_arg = ((uintptr_t)mbp.lpszCaption > 0xFFFFu) ? (LPCWSTR)caption_str.c_str() : mbp.lpszCaption;
+    return pMbto(mbp.hwndOwner, text_arg, cap_arg, mbp.dwStyle, lang, ext.dwTimeout);
 }
 
 static WINAPI void tt_VRipOutput(void)

@@ -196,6 +196,21 @@ struct xsend_args {
     LRESULT res;
 };
 
+struct nongui_args {
+    HANDLE ready_ev;
+    HANDLE stop_ev;
+    DWORD tid;
+};
+
+static DWORD WINAPI nongui_worker(void *p)
+{
+    struct nongui_args *a = (struct nongui_args *)p;
+    a->tid = GetCurrentThreadId();
+    SetEvent(a->ready_ev);
+    WaitForSingleObject(a->stop_ev, 10000);
+    return 0;
+}
+
 static DWORD WINAPI xsend_thread(void *p)
 {
     struct xsend_args *a = (struct xsend_args *)p;
@@ -416,6 +431,12 @@ int main(void)
     CHECK(pRegisterGhostWindow(w1, w3) == TRUE, "reassign ghost w1 -> w3");
     CHECK(pHungWindowFromGhostWindow(w2) == NULL, "old ghost w2 cleared");
     CHECK(pGhostWindowFromHungWindow(w1) == w3, "new ghost w3");
+    /* m4 regression: cross-role transition (w3 was ghost of w1, now becomes hung with ghost w2) */
+    CHECK(pRegisterGhostWindow(w3, w2) == TRUE, "cross-role RegisterGhostWindow(w3, w2)");
+    CHECK(pGhostWindowFromHungWindow(w1) == NULL, "m4: w1 ghost evicted when w3 became hung");
+    CHECK(pHungWindowFromGhostWindow(w3) == NULL, "m4: w3 no longer a ghost");
+    CHECK(pGhostWindowFromHungWindow(w3) == w2 && pHungWindowFromGhostWindow(w2) == w3, "m4: new pair (w3, w2)");
+    CHECK(pRegisterGhostWindow(w1, w3) == TRUE, "restore ghost w1 -> w3");
     DestroyWindow(w3);
     CHECK(pGhostWindowFromHungWindow(w1) == NULL, "destroyed ghost auto-pruned");
     w3 = CreateWindowExW(0, L"U32W4TestClass", L"W3c", WS_OVERLAPPEDWINDOW,
@@ -468,6 +489,25 @@ int main(void)
     CHECK(pQuerySendMessage((MSG *)noacc) == FALSE && GetLastError() == ERROR_NOACCESS, "QuerySendMessage probe");
     CHECK(pGetSendMessageReceiver(GetCurrentThreadId()) == NULL, "GetSendMessageReceiver idle == NULL");
     CHECK(pGetSendMessageReceiver(0x7FFFFF00u) == NULL && GetLastError() == ERROR_INVALID_THREAD_ID, "GetSendMessageReceiver(bad tid)");
+
+    /* M1 regression: GetSendMessageReceiver must NOT attach a tt_msgq to a non-GUI worker thread */
+    struct nongui_args nga;
+    nga.ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    nga.stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    nga.tid = 0;
+    HANDLE ng_th = CreateThread(NULL, 0, nongui_worker, &nga, 0, NULL);
+    CHECK(ng_th != NULL, "CreateThread nongui_worker");
+    if (ng_th) {
+        WaitForSingleObject(nga.ready_ev, 5000);
+        CHECK(pIsThreadMessageQueueAttached(nga.tid) == FALSE, "M1: non-GUI thread starts unattached");
+        CHECK(pGetSendMessageReceiver(nga.tid) == NULL, "M1: GetSendMessageReceiver(non-GUI) == NULL");
+        CHECK(pIsThreadMessageQueueAttached(nga.tid) == FALSE, "M1: non-GUI thread stays unattached after GetSendMessageReceiver");
+        SetEvent(nga.stop_ev);
+        WaitForSingleObject(ng_th, 5000);
+        CloseHandle(ng_th);
+    }
+    CloseHandle(nga.ready_ev);
+    CloseHandle(nga.stop_ev);
 
     /* Real cross-thread SendMessage test for QuerySendMessage + GetSendMessageReceiver */
     g_sender_ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -654,6 +694,33 @@ int main(void)
     mbd.DefButton = 1;
     CHECK(pSoftModalMessageBox(&mbd) == 202, "SoftModalMessageBox custom DefButton=1 -> 202");
     CHECK(pSoftModalMessageBox(noacc) == 0 && GetLastError() == ERROR_NOACCESS, "SoftModalMessageBox probe");
+
+    /* C1 regression: bare MSGBOXPARAMSW abutting PAGE_NOACCESS must be rejected with ERROR_NOACCESS */
+    BYTE *twopage = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(twopage != NULL, "VirtualAlloc 2 pages for C1");
+    if (twopage) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(twopage + 4096, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect guard page");
+        MSGBOXPARAMSW *bare = (MSGBOXPARAMSW *)(twopage + 4096 - sizeof(MSGBOXPARAMSW));
+        memset(bare, 0, sizeof(*bare));
+        bare->cbSize = sizeof(MSGBOXPARAMSW);
+        bare->lpszText = L"Short";
+        bare->lpszCaption = L"Cap";
+        bare->dwStyle = MB_OK;
+        CHECK(pSoftModalMessageBox(bare) == 0 && GetLastError() == ERROR_NOACCESS, "C1: short MSGBOXPARAMSW rejected");
+        VirtualFree(twopage, 0, MEM_RELEASE);
+    }
+
+    /* M2 regression: unprobed callback and MB_USERICON string pointers rejected */
+    MSGBOXDATA_T mbd_bad = mbd;
+    mbd_bad.cButtons = 0;
+    mbd_bad.mbp.lpfnMsgBoxCallback = (MSGBOXCALLBACK)noacc;
+    CHECK(pSoftModalMessageBox(&mbd_bad) == 0 && GetLastError() == ERROR_NOACCESS, "M2: bad callback rejected");
+    mbd_bad = mbd;
+    mbd_bad.cButtons = 0;
+    mbd_bad.mbp.dwStyle = MB_OK | MB_USERICON;
+    mbd_bad.mbp.lpszIcon = (LPCWSTR)noacc;
+    CHECK(pSoftModalMessageBox(&mbd_bad) == 0 && GetLastError() == ERROR_NOACCESS, "M2: bad MB_USERICON string rejected");
 
     pVRipOutput();
     pVTagOutput();

@@ -2152,7 +2152,11 @@ static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosN
 bool tt_dde_query_qos(HWND hwndClient, void *out_qos)
 {
     if (!out_qos) return false;
-    SQOS_ qos = { sizeof(SQOS_), 2 /* SecurityImpersonation */, 1 /* SECURITY_DYNAMIC_TRACKING */, 1 };
+    SQOS_ qos{};
+    qos.Length = sizeof(SQOS_);
+    qos.ImpersonationLevel = 2; /* SecurityImpersonation */
+    qos.ContextTrackingMode = 1; /* SECURITY_DYNAMIC_TRACKING */
+    qos.EffectiveOnly = 1;
     pthread_mutex_lock(&dde_lock);
     auto it = hwnd_qos.find(hwndClient);
     if (it != hwnd_qos.end()) qos = it->second;
