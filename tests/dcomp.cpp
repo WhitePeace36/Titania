@@ -1057,6 +1057,30 @@ static void test_animation_threads(UINT flags)
     o.close();
     d->Release(); ctx->Release(); dev->Release();
 }
+/* the program presents every refresh beside something animated: its presents show the animation, nobody composes twice */
+static void test_animation_presents(ID3D11Device *dev, ID3D11DeviceContext *ctx, IDXGIFactory2 *fac, const DXGI_SWAP_CHAIN_DESC1 &sd)
+{
+    IDCompositionDesktopDevice *d = NULL; Shown o; IDCompositionAnimation *a = NULL; IDXGISwapChain1 *sc = NULL;
+    CHECK_HR(DCompositionCreateDevice2(dev, __uuidof(IDCompositionDesktopDevice), (void **)&d), S_OK);
+    CHECK_HR(fac->CreateSwapChainForComposition(dev, &sd, NULL, &sc), S_OK);
+    if (!d || !sc || !o.open(dev, ctx, d)) return;
+    CHECK_HR(d->CreateAnimation(&a), S_OK);
+    CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->AddRepeat(2.0, 2.0), S_OK);
+    CHECK_HR(o.root->SetContent(sc), S_OK); CHECK_HR(o.v->SetOffsetX(a), S_OK);
+    CHECK_HR(sc->Present(0, 0), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    long long n0 = frames();
+    for (int i = 0; i < 60; i++) { CHECK_HR(sc->Present(1, 0), S_OK); pump(1); }
+    long long n = frames() - n0;
+    printf("60 presents beside an animation: %lld frames composed\n", n);
+    CHECK(n >= 60 && n <= 90);   /* (more than 60: the presents missed refreshes) */
+    n0 = frames();
+    pump(300);
+    CHECK(frames() - n0 >= 5);   /* the presents stop, the animation does not */
+    a->Release(); sc->Release();
+    o.close();
+    d->Release();
+}
 /* objects set on visuals (needs the test hook: the composed pixels) */
 static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
@@ -1321,7 +1345,7 @@ int main(int argc, char **argv)
     bb = NULL;
     test_present_flags(sc);
     if (hook() >= 0) test_threads(d, sc, kid, w);
-    if (hook() >= 0) test_objects(dev, ctx);
+    if (hook() >= 0) { test_objects(dev, ctx); test_animation_presents(dev, ctx, fac, sd); }
     test_d3d12(fac, sd, d);
     /* the swapchain is no visual's content any more: it presents as before (nothing shown) */
     CHECK_HR(root->SetContent(NULL), S_OK);

@@ -59,7 +59,8 @@ void animator_show(Target *t, void *mt, int64_t frame, int64_t period)
     }
     if (!in) return;   /* (the program composes all the time: those frames are animated too) */
     void *chain = NULL;
-    if (t->mt == mt && !t->presenting && (t->pending || (t->scene.next <= frame && t->frame < frame - period / 2))) {
+    bool driven = t->steady && t->presented > frame - period * 3 / 2;   /* the program's own presents show every frame: this one too, or it is ours next time */
+    if (t->mt == mt && !t->presenting && (t->pending || (t->scene.next <= frame && t->frame < frame - period / 2 && !driven))) {
         t->pending = false;
         tt_window *w = tt_window_get(t->hwnd);
         if (!w || w->destroyed) { rel(t->mt); t->mt = NULL; }   /* nothing to show it in any more */

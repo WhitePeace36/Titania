@@ -90,6 +90,7 @@ src/user32_pointer.cpp  ^user32|export_parity|syscall
 src/dde.cpp             ^(user32|export_parity|builtin)\b
 src/vulkan.cpp          ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
 src/vulkan32.h          ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11
+gen/gen_dcomp_shaders.py ^dcomp|^DirectComposition
 gen/gen_vulkan*.py      ^vk|remote swapchain|^d3d|DXVK|PROTON_NO_D3D11|^addrspace: host libraries
 src/builtin_programs.cpp ^(lutris tool|builtin|msi|services|comlocal|steambridge|anticheat|setupapi)
 src/netsh.cpp           ^builtinprog

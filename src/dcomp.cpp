@@ -1193,6 +1193,7 @@ struct Target final : Obj<IDCompTarget> {
     /* the animator (below): composes while something moves. mt: chain_dev's ID3D11Multithread once it may, mt_no: it may not */
     void *mt = NULL; bool mt_no = false, by_animator = false;   /* by_animator: presenting, and it is the one */
     int64_t frame = 0;     /* the frame (its time, QPC) last composed with animated values */
+    int64_t presented = 0; bool steady = false;   /* the same of the program's last Present, and whether it presents every frame (the animator then has nothing to do) */
     LONG in_present = 0;   /* presents of chain under way (test hook: never more than one) */
     using Obj::Obj;
     /* (under the lock) a reference for a thread that found it in `targets`; false: its last one is gone and destroy() waits for the lock */
@@ -1839,6 +1840,16 @@ void *compose(Target *t, bool animator = false)
 pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;
 uint64_t waited, overlaps;   /* test hook: waits for another thread's present; presents of one target at once (must stay 0) */
 struct Out { Target *t; void *chain; };
+/* every content of t is of the device the animator was let into */
+bool animator_can(Target *t)
+{
+    for (const Node &n : t->scene.nodes) {
+        if (!n.content || n.content_handle) continue;
+        void *d = n.content_sc ? as_swapchain(n.content)->dev : static_cast<Surface *>(ours<IDCompVirtualSurface>(n.content))->d3d;
+        if (d != t->chain_dev) return false;
+    }
+    return true;
+}
 /* under the lock, held once (the wait releases it): the targets pick() chooses, composed */
 template <class P> std::vector<Out> compose_targets(P pick, bool nowait, bool commit = false)
 {
@@ -1848,7 +1859,7 @@ template <class P> std::vector<Out> compose_targets(P pick, bool nowait, bool co
     for (bool counted = false;;) {
         v.clear();   /* again after every wait: targets may have gone (destroyed) or changed meanwhile */
         bool busy = false;
-        for (Target *t : targets) if (pick(t)) { v.push_back(t); busy |= t->presenting && !(commit && t->by_animator); }   /* (a Commit leaves it to the animator) */
+        for (Target *t : targets) if (pick(t)) { v.push_back(t); busy |= t->presenting && !(commit && t->by_animator && animator_can(t)); }   /* (a Commit leaves it to the animator) */
         if (!busy || nowait) break;
         if (!counted) { waited++; counted = true; }
         if (pthread_cond_timedwait(&idle_cv, &lock, &dl)) break;
@@ -1906,6 +1917,13 @@ bool compose_showing(SwapChain *sc, UINT sync, bool nowait)
         Lock l;
         tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
         out = compose_targets([me](Target *t) { return t->scene.shows(me); }, nowait);
+        for (Out &o : out) {
+            if (!o.t->frame) continue;   /* nothing animated */
+            FrameStats st;
+            core_stats(&st);
+            o.t->steady = o.t->frame - o.t->presented < (st.next - st.last) * 3 / 2;
+            o.t->presented = o.t->frame;
+        }
     }
     present_targets(out, sync);
     return true;
