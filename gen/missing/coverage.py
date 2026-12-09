@@ -178,9 +178,13 @@ def iter_tt_exports(s):
 
 def expand_fn_macros(s, body):
     """expand this file's one-parameter export macros (TT_NTZW(name) -> TT_X(Nt##name), { "Zw" #name, ... })"""
-    for name, par, val in re.findall(r'^#\s*define\s+(\w+)\((\w+)\)[ \t]+((?:[^\n]*\\\n)*[^\n]*)', s, re.M):
-        val = val.replace('\\\n', ' ')
-        if not is_export_macro(val) and not re.search(r'\{\s*"[^"]*"\s*#', val):   # { "Etw" #n, ... }
+    defs = [(n, p, v.replace('\\\n', ' ')) for n, p, v in
+            re.findall(r'^#\s*define\s+(\w+)\((\w+)\)[ \t]+((?:[^\n]*\\\n)*[^\n]*)', s, re.M)]
+    for name, par, val in defs:   # X-macro lists first: LIST(EXP) with #define LIST(X) X(a) X(b) -> EXP(a) EXP(b)
+        if re.search(r'\b%s\(' % par, val):
+            body = re.sub(r'\b%s\(\s*(\w+)\s*\)' % name, lambda m, par=par, val=val: re.sub(r'\b%s\(' % par, m.group(1) + '(', val), body)
+    for name, par, val in defs:
+        if not is_export_macro(val) and not re.search(r'\{\s*(?:"[^"]*"\s*)?#', val):   # { "Etw" #n, ... }, { #n, ... }
             continue
         def one(m, par=par, val=val):
             a = m.group(1)
@@ -194,7 +198,7 @@ def expand_fn_macros(s, body):
 for f, s in text.items():
     for dll, body in iter_tt_exports(s):
         body = expand_fn_macros(s, body)
-        for x in re.finditer(r'(?:TT|WS)_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*(\w+)', expand(body)):
+        for x in re.finditer(r'(?:TT|WS)_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\([^)]*\)\s*)?&?\s*\(?\s*(\w+)', expand(body)):
             if x.group(1):
                 tables[dll].setdefault(x.group(1), x.group(1) if x.group(0).startswith('WS_') else 'tt_' + x.group(1))   # WS_X: webservices, plain names
             else:
