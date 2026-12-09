@@ -449,7 +449,9 @@ static void iface_unmarshal_w(ULONG *flags, Wire &w, const GUID &iid, tt::IUnkno
     wdtp_unmarshal_w(flags, w, unk, iid);
 }
 
-static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int depth, DWORD *err)
+/* elem_iid (LPSAFEARRAY_Size/Marshal/Unmarshal): the interface the elements of an interface array travel as,
+ * instead of the array's own (IUnknown, IDispatch or its FADF_HAVEIID one) */
+static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int depth, DWORD *err, const GUID *elem_iid = nullptr)
 {
     if (*err) return start;
     if (depth >= MAX_WIRE_DEPTH) { *err = RPC_X_BAD_STUB_DATA; return start; }
@@ -470,6 +472,7 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID: {
         GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
         if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
+        if (elem_iid) iid = *elem_iid;
         for (ULONG i = 0; i < cells && !*err; i++) size = iface_size_e(flags, size, iid, ((tt::IUnknown **)sa->pvData)[i], err);
         break;
     }
@@ -490,7 +493,7 @@ extern "C" WINAPI ULONG tt_LPSAFEARRAY_UserSize(ULONG *flags, ULONG start, SAFEA
     if (err) raise(err);
     return sz;
 }
-static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa)
+static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, const GUID *elem_iid = nullptr)
 {
     if (ww.failed) return;
     if (ww.depth >= MAX_WIRE_DEPTH) { ww.fail(RPC_X_BAD_STUB_DATA); return; }
@@ -518,7 +521,7 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa)
     switch (t) {
     case SF_BSTR: for (ULONG i = 0; i < cells && !ww.failed; i++) bstr_marshal_w(ww, (BSTR *)sa->pvData + i); break;
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
-        for (ULONG i = 0; i < cells && !ww.failed; i++) iface_marshal_w(flags, ww, iid, ((tt::IUnknown **)sa->pvData)[i]);
+        for (ULONG i = 0; i < cells && !ww.failed; i++) iface_marshal_w(flags, ww, elem_iid ? *elem_iid : iid, ((tt::IUnknown **)sa->pvData)[i]);
         break;
     case SF_VARIANT: for (ULONG i = 0; i < cells && !ww.failed; i++) variant_marshal_w(flags, ww, (VARIANT *)sa->pvData + i); break;
     case SF_I8: if (!ww.align(7)) break; [[fallthrough]];
@@ -541,7 +544,7 @@ extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserMarshal(ULONG *flags, unsign
     if (ww.err) raise(ww.err);
     return ww.p;
 }
-static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa)
+static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const GUID *elem_iid = nullptr)
 {
     constexpr USHORT AUTOSET = FADF_HAVEIID | FADF_RECORD | FADF_HAVEVARTYPE | FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT | 0x2000 /* FADF_CREATEVECTOR */;
     constexpr USHORT NO_COPY = AUTOSET | FADF_STATIC | FADF_EMBEDDED | FADF_AUTO;
@@ -660,7 +663,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa)
     switch (t) {
     case SF_BSTR: for (DWORD i = 0; i < cells && !w.failed; i++) bstr_unmarshal_w(w, (BSTR *)sa->pvData + i); break;
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
-        for (DWORD i = 0; i < cells && !w.failed; i++) iface_unmarshal_w(flags, w, iid, (tt::IUnknown **)sa->pvData + i);
+        for (DWORD i = 0; i < cells && !w.failed; i++) iface_unmarshal_w(flags, w, elem_iid ? *elem_iid : iid, (tt::IUnknown **)sa->pvData + i);
         break;
     case SF_VARIANT: for (DWORD i = 0; i < cells && !w.failed; i++) variant_unmarshal_w(flags, w, (VARIANT *)sa->pvData + i); break;
     case SF_I8: if (!w.align(7)) break; [[fallthrough]];
@@ -679,6 +682,29 @@ extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserUnmarshal(ULONG *flags, unsi
 {
     Wire w = make_wire(flags, buf);
     safearray_unmarshal_w(flags, w, psa);
+    if (w.err) raise(w.err);
+    return w.p;
+}
+/* The User* routines with the element interface named by the caller (the typelib marshaller's SAFEARRAY(IFoo *)
+ * parameters); a NULL iid is the User* behaviour. */
+static WINAPI ULONG tt_LPSAFEARRAY_Size(ULONG *flags, ULONG start, SAFEARRAY **psa, const GUID *iid)
+{
+    DWORD err = 0;
+    ULONG sz = safearray_size_d(flags, start, psa, 0, &err, iid);
+    if (err) raise(err);
+    return sz;
+}
+static WINAPI unsigned char *tt_LPSAFEARRAY_Marshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa, const GUID *iid)
+{
+    WireWrite ww = make_wire_write(flags, buf);
+    safearray_marshal_w(flags, ww, psa, iid);
+    if (ww.err) raise(ww.err);
+    return ww.p;
+}
+static WINAPI unsigned char *tt_LPSAFEARRAY_Unmarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa, const GUID *iid)
+{
+    Wire w = make_wire(flags, buf);
+    safearray_unmarshal_w(flags, w, psa, iid);
     if (w.err) raise(w.err);
     return w.p;
 }
@@ -1411,6 +1437,7 @@ TT_EXPORTS("oleaut32", oleaut32_usrmarshal,
     { "VARIANT_UserSize64", (void *)tt_VARIANT_UserSize }, { "VARIANT_UserMarshal64", (void *)tt_VARIANT_UserMarshal },
     { "VARIANT_UserUnmarshal64", (void *)tt_VARIANT_UserUnmarshal }, { "VARIANT_UserFree64", (void *)tt_VARIANT_UserFree },
     TT_X(LPSAFEARRAY_UserSize), TT_X(LPSAFEARRAY_UserMarshal), TT_X(LPSAFEARRAY_UserUnmarshal), TT_X(LPSAFEARRAY_UserFree),
+    TT_X(LPSAFEARRAY_Size), TT_X(LPSAFEARRAY_Marshal), TT_X(LPSAFEARRAY_Unmarshal),
     { "LPSAFEARRAY_UserSize64", (void *)tt_LPSAFEARRAY_UserSize }, { "LPSAFEARRAY_UserMarshal64", (void *)tt_LPSAFEARRAY_UserMarshal },
     { "LPSAFEARRAY_UserUnmarshal64", (void *)tt_LPSAFEARRAY_UserUnmarshal }, { "LPSAFEARRAY_UserFree64", (void *)tt_LPSAFEARRAY_UserFree })
 

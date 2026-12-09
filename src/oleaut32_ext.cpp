@@ -3280,6 +3280,16 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
 
 } // namespace
 
+/* The desired size and the LP_* colour flags choose among the images of an icon or cursor file.
+ * shortcut: the picture decoder takes a file's first image (as OleLoadPictureEx here), upgrade both together
+ * when it learns to pick by size and depth. */
+static WINAPI HRESULT tt_OleLoadPictureFileEx(VARIANT varFileName, DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags,
+                                              IDispatch **lplpdispPicture)
+{
+    (void)xSizeDesired; (void)ySizeDesired; (void)dwFlags;
+    return tt_OleLoadPictureFile(varFileName, lplpdispPicture);
+}
+
 static WINAPI HRESULT tt_CreateTypeLib2(int syskind, const WCHAR *szFile, ICreateTypeLib2_ **ppctlib)
 {
     if (!szFile || !ppctlib) return E_INVALIDARG;
@@ -3309,7 +3319,8 @@ TT_EXPORTS("oleaut32", oleaut32_ext,
     /* OLE Font / Picture / Cursor / PropertyFrame (10) */
     TT_X(OleCreateFontIndirect), TT_X(OleCreatePictureIndirect),
     TT_X(OleLoadPicture), TT_X(OleLoadPictureEx), TT_X(OleLoadPicturePath),
-    TT_X(OleLoadPictureFile), TT_X(OleSavePictureFile),
+    TT_X(OleLoadPictureFile), TT_X(OleLoadPictureFileEx), TT_X(OleSavePictureFile),
     TT_X(OleIconToCursor), TT_X(OleCreatePropertyFrame), TT_X(OleCreatePropertyFrameIndirect),
     /* CreateDispTypeInfo / CreateTypeLib[2] (3) */
-    TT_X(CreateDispTypeInfo), TT_X(CreateTypeLib), TT_X(CreateTypeLib2))
+    TT_X(CreateDispTypeInfo), TT_X(CreateTypeLib), TT_X(CreateTypeLib2),
+    { "OACreateTypeLib2", (void *)tt_CreateTypeLib2 })   /* oleaut32's own name for the same entry */
