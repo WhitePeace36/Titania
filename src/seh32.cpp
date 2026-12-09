@@ -988,6 +988,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_EIP];
+    /* #AC: Windows does not enable alignment checks for user mode; the flag goes off, the access runs again (seh.cpp) */
+    if (sig == SIGBUS && si->si_code == BUS_ADRALN && (g[REG_EFL] & 0x40000)) { g[REG_EFL] &= ~(greg_t)0x40000; return; }
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
      * memory faults only so SIGABRT is never swallowed by siglongjmp */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1); }
@@ -1187,6 +1189,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                 rec->NumberParameters = 0;
                 rec->ExceptionInformation[1] = 0;
             }
+        } else if (si->si_code == SI_KERNEL && (g[REG_TRAPNO] == 4 || g[REG_TRAPNO] == 5) && !vm && !overflow_return) {
+            /* into (#OF, a trap: reported one byte back) and bound (#BR) are SIGSEGV on Linux (bug: access violations) */
+            rec->ExceptionCode = g[REG_TRAPNO] == 4 ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW */ : 0xC000008Cu /* STATUS_ARRAY_BOUNDS_EXCEEDED */;
+            rec->NumberParameters = 0;
+            rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
+            if (g[REG_TRAPNO] == 4) rec->ExceptionAddress = (void *)(pc - 1);
         }
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;

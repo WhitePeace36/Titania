@@ -2012,6 +2012,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
+    /* #AC: an unaligned access with EFLAGS.AC set. Windows does not enable alignment checks for user mode: the
+     * access goes through. So the flag goes off and the instruction runs again (the runtime's own code under a
+     * program's AC, this handler included, comes here too). */
+    if (sig == SIGBUS && si->si_code == BUS_ADRALN && (uc->uc_mcontext.gregs[REG_EFL] & 0x40000)) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
      * memory faults only so SIGABRT is never swallowed by siglongjmp */
     { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1); }
@@ -2322,6 +2326,13 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                     rec->NumberParameters = 0;
                     rec->ExceptionInformation[1] = 0;
                 }
+            } else if (si->si_code == SI_KERNEL && (trapno == 4 || trapno == 5) && !vm && !overflow_return) {
+                /* #OF ("int 4"; into in 32-bit code) and #BR (bound) are SIGSEGV on Linux: Windows' codes, no
+                 * parameters. The overflow is a trap: reported one byte back, as the kernel there backs it up. */
+                rec->ExceptionCode = trapno == 4 ? 0xC0000095 /* STATUS_INTEGER_OVERFLOW */ : 0xC000008C /* STATUS_ARRAY_BOUNDS_EXCEEDED */;
+                rec->NumberParameters = 0;
+                rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
+                if (trapno == 4) rec->ExceptionAddress = (void *)(pc - 1);
             }
         }
         break;
