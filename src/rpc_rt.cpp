@@ -333,16 +333,24 @@ void serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         if (call.impersonating) revert_thread();   /* a routine that did not revert: the thread is the server again */
         t_call = outer;
     }
+    uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
+    RepHdr r = { (uint32_t)sizeof(RepHdr), st ? T_FAULT : T_REPLY, st, 0 };
+    if (!st) r.len += msg.BufferLength;
+    /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
+    static const int reply_delay = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RPC_REPLY_DELAY") ? atoi(getenv("TITANIA_TEST_RPC_REPLY_DELAY")) : 0;
+    if (__builtin_expect(reply_delay, 0)) usleep((useconds_t)reply_delay * 1000);
+    bool ok = write_all(fd, &r, sizeof r);
+    if (ok && !st && msg.BufferLength) write_all(fd, reply, msg.BufferLength);
+    if (reply) tt_heap_free(reply);
+    /* The call is complete once its reply is with the client, as on Windows, where RpcMgmtWaitServerListen and
+     * RpcServerUnregisterIf(wait) return after the calls in progress have completed. Bug: it counted as over
+     * before the reply was written, so the server of a "stop listening" call (its main thread returning from
+     * RpcMgmtWaitServerListen and exiting) could die with the reply unsent: the client's call failed with
+     * RPC_S_CALL_FAILED (the i386 client of an x64 server about one run in ten). */
     if (live) {
         tt::ScopedLock l(srv_lock);
         if (!--active_calls) pthread_cond_broadcast(&srv_cond);
     }
-    uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
-    RepHdr r = { (uint32_t)sizeof(RepHdr), st ? T_FAULT : T_REPLY, st, 0 };
-    if (!st) r.len += msg.BufferLength;
-    bool ok = write_all(fd, &r, sizeof r);
-    if (ok && !st && msg.BufferLength) write_all(fd, reply, msg.BufferLength);
-    if (reply) tt_heap_free(reply);
 }
 void assoc_end(Assoc *a)
 {

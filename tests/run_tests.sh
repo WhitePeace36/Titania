@@ -642,6 +642,9 @@ run "perflib (performance counter providers & consumers v2 via advapi32+kernelba
 run "rpcrt4 (UUIDs, kernel32/kernelbase GetProcAddress split)" "RPCRT4 OK" env TITANIA_STRICT=1 ../titania rpcrt4.exe
 par_group rpcndr
 run "rpcndr (NDR engine: stubless proxies, interpreted stubs, every type class, hostile messages; plain RPC over ncalrpc/ncacn_np, endpoint mapper, context handle rundown; COM through a proxy/stub DLL)" "RPCNDR OK" env TITANIA_STRICT=1 ../titania rpcndr.exe
+# bug: a call was over for RpcMgmtWaitServerListen before its reply was written, so the server of Stop() could exit
+# first and the client's call failed with RPC_S_CALL_FAILED (unhandled 0x6be, about one cross-architecture run in ten)
+run "rpcndr: a call is complete when its reply is sent (late replies: the server's exit waits for Stop's)" "RPCNDR OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_RPC_REPLY_DELAY=3 ../titania rpcndr.exe
 if [ -e "$_other/tests/rpcndr.exe" ] && [ -e "$_other/tests/rpcndr_ps.dll" ]; then
     run "rpcndr across architectures (32 <-> 64-bit client and server)" "RPCNDR OK" env TITANIA_STRICT=1 ../titania rpcndr.exe cross
 else skip "rpcndr across architectures" "build the other architecture's test-bins"; fi
