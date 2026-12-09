@@ -65,8 +65,8 @@ enum {
     N_UPDATE_WNF = 0x01d0,
 };
 static const struct { const char *name; DWORD num; int nargs; int impl; } table[] = {
-    { "WaitForMultipleObjects32", N_WFMO32, 5, 1 },         { "ApphelpCacheControl", N_APPHELP, 2, 0 },
-    { "CreateProcessEx", N_CREATE_PROCESS_EX, 9, 0 },       { "TraceEvent", N_TRACE_EVENT, 4, 1 },
+    { "WaitForMultipleObjects32", N_WFMO32, 5, 1 },         { "ApphelpCacheControl", N_APPHELP, 2, 1 },
+    { "CreateProcessEx", N_CREATE_PROCESS_EX, 9, 1 },       { "TraceEvent", N_TRACE_EVENT, 4, 1 },
     { "CompareSigningLevels", N_COMPARE_SL, 2, 1 },         { "CreatePrivateNamespace", N_CREATE_PNS, 4, 1 },
     { "DeletePrivateNamespace", N_DELETE_PNS, 1, 1 },       { "GetCachedSigningLevel", N_GET_CACHED_SL, 6, 1 },
     { "QueryIntervalProfile", N_QUERY_INTERVAL, 2, 1 },     { "QueryPortInformationProcess", N_QUERY_PORT_INFO, 0, 1 },
@@ -141,15 +141,55 @@ static void test_table(void)
         if (a != 4u * table[i].nargs || b != 4u * table[i].nargs) { printf("FAIL: %s pops %u/%u, want %d\n", table[i].name, a, b, 4 * table[i].nargs); fails++; }
 #endif
     }
-    /* the two left unimplemented answer STATUS_NOT_IMPLEMENTED through raw syscall (and x64 ntdll stubs) */
+    /* NtApphelpCacheControl / NtCreateProcessEx: export, Zw pair and raw syscall behave the same */
     typedef NTSTATUS (WINAPI *ahc_t)(ULONG, void *);
     typedef NTSTATUS (WINAPI *cpe_t)(HANDLE *, ACCESS_MASK, void *, HANDLE, ULONG, HANDLE, HANDLE, HANDLE, ULONG);
-#ifdef _WIN64
-    CHECKX(((ahc_t)ntn("ApphelpCacheControl"))(0, NULL), ST_NOT_IMPLEMENTED);
-    CHECKX(((cpe_t)ntn("CreateProcessEx"))(NULL, 0, NULL, NULL, 0, NULL, NULL, NULL, 0), ST_NOT_IMPLEMENTED);
-#endif
-    CHECKX(((ahc_t)emit_raw(0, N_APPHELP, 2))(0, NULL), ST_NOT_IMPLEMENTED);
-    CHECKX(((cpe_t)emit_raw(16, N_CREATE_PROCESS_EX, 9))(NULL, 0, NULL, NULL, 0, NULL, NULL, NULL, 0), ST_NOT_IMPLEMENTED);
+    ahc_t ahc[3] = { (ahc_t)ntn("ApphelpCacheControl"), (ahc_t)ntp("ZwApphelpCacheControl"), (ahc_t)emit_raw(0, N_APPHELP, 2) };
+    cpe_t cpe[3] = { (cpe_t)ntn("CreateProcessEx"), (cpe_t)ntp("ZwCreateProcessEx"), (cpe_t)emit_raw(16, N_CREATE_PROCESS_EX, 9) };
+    HANDLE me = GetCurrentProcess(), limited = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(limited != NULL && ev != NULL);
+    for (int i = 0; i < 3; i++) {
+        if (!ahc[i] || !cpe[i]) { CHECK(!"Nt/Zw export missing"); continue; }
+        US_ image = { 0, 0, NULL };
+        CHECKX(ahc[i](0, &image), ST_NOT_FOUND);              /* lookup: nothing cached */
+        CHECKX(ahc[i](0, NULL), ST_INVALID_PARAMETER);
+        CHECKX(ahc[i](0, (void *)(ULONG_PTR)0x10), ST_AV);
+        arm_guard(guard_page);
+        CHECKX(ahc[i](0, guard_page), ST_GUARD);
+        arm_guard(rw_guard + 4096);
+        CHECKX(ahc[i](0, rw_guard + 4096 - sizeof(US_) + 1), ST_GUARD);   /* the last byte lies in the guard page */
+        memset(rw_guard + 4096 - sizeof(US_), 0, sizeof(US_));
+        CHECKX(ahc[i](0, rw_guard + 4096 - sizeof(US_)), ST_NOT_FOUND);   /* ends exactly at the page end */
+        CHECKX(ahc[i](2, &image), ST_ACCESS_DENIED);          /* update: SeTcbPrivilege only */
+        CHECKX(ahc[i](3, NULL), ST_ACCESS_DENIED);            /* flush */
+        CHECKX(ahc[i](12, &image), ST_INVALID_PARAMETER);     /* past the last service class */
+        CHECKX(ahc[i](0xFFFFFFFFu, &image), ST_INVALID_PARAMETER);
+
+        HANDLE np = (HANDLE)(ULONG_PTR)0x1234;
+        CHECKX(cpe[i](&np, PROCESS_ALL_ACCESS, NULL, me, 0, NULL, NULL, NULL, 0), ST_NOT_SUPPORTED);
+        CHECKX(np, 0x1234);                                   /* no handle written on failure */
+        CHECKX(cpe[i](NULL, 0, NULL, me, 0, NULL, NULL, NULL, 0), ST_AV);
+        arm_guard(guard_page);
+        CHECKX(cpe[i]((HANDLE *)guard_page, 0, NULL, me, 0, NULL, NULL, NULL, 0), ST_GUARD);
+        CHECKX(cpe[i](&np, 0, NULL, NULL, 0, NULL, NULL, NULL, 0), ST_INVALID_PARAMETER);         /* no parent */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0x80000000u, NULL, NULL, NULL, 0), ST_INVALID_PARAMETER); /* unknown flag */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0x4, NULL, NULL, NULL, 0), ST_NOT_SUPPORTED);             /* INHERIT_HANDLES */
+        CHECKX(cpe[i](&np, 0, NULL, (HANDLE)(ULONG_PTR)0xBAD0, 0, NULL, NULL, NULL, 0), ST_INVALID_HANDLE);
+        CHECKX(cpe[i](&np, 0, NULL, (HANDLE)(LONG_PTR)-2, 0, NULL, NULL, NULL, 0), ST_OBJECT_TYPE_MISMATCH);
+        CHECKX(cpe[i](&np, 0, NULL, ev, 0, NULL, NULL, NULL, 0), ST_OBJECT_TYPE_MISMATCH);
+        CHECKX(cpe[i](&np, 0, NULL, limited, 0, NULL, NULL, NULL, 0), ST_ACCESS_DENIED);          /* needs PROCESS_CREATE_PROCESS */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0, ev, NULL, NULL, 0), ST_OBJECT_TYPE_MISMATCH);          /* not a section */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0, NULL, ev, NULL, 0), ST_OBJECT_TYPE_MISMATCH);          /* not a debug object */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0, NULL, NULL, ev, 0), ST_OBJECT_TYPE_MISMATCH);          /* not a port */
+    }
+    /* NtCreateProcess is the same call: no parent is STATUS_INVALID_PARAMETER there too */
+    typedef NTSTATUS (WINAPI *cp_t)(HANDLE *, ACCESS_MASK, void *, HANDLE, BOOLEAN, HANDLE, HANDLE, HANDLE);
+    HANDLE np2 = NULL;
+    CHECKX(((cp_t)ntn("CreateProcess"))(&np2, 0, NULL, NULL, FALSE, NULL, NULL, NULL), ST_INVALID_PARAMETER);
+    CHECKX(((cp_t)ntn("CreateProcess"))(&np2, 0, NULL, me, TRUE, NULL, NULL, NULL), ST_NOT_SUPPORTED);
+    CloseHandle(ev);
+    CloseHandle(limited);
 }
 
 static void test_wfmo32(void)

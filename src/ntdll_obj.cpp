@@ -2312,20 +2312,25 @@ static WINAPI NTSTATUS tt_NtAcquireProcessActivityReference(HANDLE *out, HANDLE 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_NtCreateProcess(HANDLE *out, ACCESS_MASK access, const OA *oa,
-                                          HANDLE parent_proc, BOOLEAN inherit_table,
-                                          HANDLE section_h, HANDLE debug_port, HANDLE exception_port)
+/* The legacy thread-less process creation (a process object from an image section, its first thread made later by
+ * NtCreateThread). Arguments are checked in the kernel's order; a process without a thread cannot exist here, so a
+ * valid request ends in STATUS_NOT_SUPPORTED. */
+static WINAPI NTSTATUS tt_NtCreateProcessEx(HANDLE *out, ACCESS_MASK access, const OA *oa, HANDLE parent_proc,
+                                            ULONG flags, HANDLE section_h, HANDLE debug_port, HANDLE exception_port,
+                                            ULONG job_member_level)
 {
-    (void)access; (void)inherit_table;
+    (void)access; (void)job_member_level;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (!parent_proc) return ST_INVALID_PARAMETER;   /* the kernel wants a parent before it looks at anything else */
+    /* BREAKAWAY, NO_DEBUG_INHERIT, INHERIT_HANDLES, OVERRIDE_ADDRESS_SPACE, LARGE_PAGES, LARGE_PAGE_SYSTEM_DLL */
+    if (flags & ~0x3Fu) return ST_INVALID_PARAMETER;
     if (oa) {
         std::u16string n;
         OA oa_copy = {};
         if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
     }
-    if (!parent_proc) return ST_INVALID_HANDLE;
     if ((LONG_PTR)parent_proc != -1) {
         tt::Ref pr;
         if (NTSTATUS hst = typed(parent_proc, TT_OBJ_PROCESS, pr)) return hst;
@@ -2348,6 +2353,30 @@ static WINAPI NTSTATUS tt_NtCreateProcess(HANDLE *out, ACCESS_MASK access, const
         if (k != 0x4C504343 && k != 0x4C50434D && k != 0x4C504357) return ST_OBJECT_TYPE_MISMATCH;
     }
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
+}
+
+/* Windows' NtCreateProcess is NtCreateProcessEx with the inherit flag folded into Flags. */
+static WINAPI NTSTATUS tt_NtCreateProcess(HANDLE *out, ACCESS_MASK access, const OA *oa,
+                                          HANDLE parent_proc, BOOLEAN inherit_table,
+                                          HANDLE section_h, HANDLE debug_port, HANDLE exception_port)
+{
+    return tt_NtCreateProcessEx(out, access, oa, parent_proc, inherit_table ? 0x4u /* INHERIT_HANDLES */ : 0,
+                                section_h, debug_port, exception_port, 0);
+}
+
+/* The application-compatibility (shim) cache. It is filled by the session manager's TCB-privileged callers only and
+ * nothing fills it here, so a lookup finds no entry (the caller then evaluates the image itself) and the maintenance
+ * classes are refused as for any caller without SeTcbPrivilege. */
+static WINAPI NTSTATUS tt_NtApphelpCacheControl(ULONG service_class, const void *service_data)
+{
+    enum { Lookup = 0, LookupCdb = 6, LookupWndb = 11, Max = 12 };
+    if (service_class >= Max) return ST_INVALID_PARAMETER;
+    if (service_class != Lookup && service_class != LookupCdb && service_class != LookupWndb)
+        return ST_ACCESS_DENIED;
+    if (!service_data) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!obj_probe_read_range(service_data, sizeof(UNICODE_STRING), &pst)) return pst;
+    return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
 }
 
 static WINAPI NTSTATUS tt_NtCreateCrossVmEvent(HANDLE *out, ACCESS_MASK access, const OA *oa,
@@ -2414,6 +2443,7 @@ TT_EXPORTS("ntdll", ntdll_obj,
     TT_X(NtMakePermanentObject), TT_X(NtMakeTemporaryObject),
     TT_X(NtOpenSession), TT_X(NtNotifyChangeSession),
     TT_X(NtCreateJobSet), TT_X(NtAcquireProcessActivityReference), TT_X(NtCreateProcess),
+    TT_X(NtCreateProcessEx), TT_X(NtApphelpCacheControl),
     TT_X(NtCreateCrossVmEvent), TT_X(NtCreateCrossVmMutant), TT_X(NtAcquireCrossVmMutant),
     TT_X(NtUmsThreadYield),
     TT_X(NtCreateEvent), TT_X(NtOpenEvent), TT_X(NtSetEvent), TT_X(NtResetEvent), TT_X(NtClearEvent),
@@ -2433,6 +2463,7 @@ TT_EXPORTS("ntdll", ntdll_obj,
     { "ZwOpenSession", (void *)tt_NtOpenSession }, { "ZwNotifyChangeSession", (void *)tt_NtNotifyChangeSession },
     { "ZwCreateJobSet", (void *)tt_NtCreateJobSet }, { "ZwAcquireProcessActivityReference", (void *)tt_NtAcquireProcessActivityReference },
     { "ZwCreateProcess", (void *)tt_NtCreateProcess },
+    { "ZwCreateProcessEx", (void *)tt_NtCreateProcessEx }, { "ZwApphelpCacheControl", (void *)tt_NtApphelpCacheControl },
     { "ZwCreateCrossVmEvent", (void *)tt_NtCreateCrossVmEvent }, { "ZwCreateCrossVmMutant", (void *)tt_NtCreateCrossVmMutant },
     { "ZwAcquireCrossVmMutant", (void *)tt_NtAcquireCrossVmMutant }, { "ZwUmsThreadYield", (void *)tt_NtUmsThreadYield },
     { "ZwCreateEvent", (void *)tt_NtCreateEvent },
