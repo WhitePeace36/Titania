@@ -876,6 +876,7 @@ extern "C" void tt_seh_frames_left(uintptr_t sp);
 extern __thread CONTEXT *tt_ldr_init_host;   /* instrcb.cpp: active LdrInitializeThunk host resume CONTEXT */
 extern WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi);
 extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
+extern bool tt_syscall_step_exit(void *ucv), tt_syscall_step_stub(void *ucv);   /* syscall.cpp: the trap flag across a system call */
 extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
     alignas(16) CONTEXT safe_ctx;
@@ -2091,6 +2092,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         }
     }
     bool single_step = sig == SIGTRAP && tt_trap_single_step(si->si_code, (long)uc->uc_mcontext.gregs[REG_TRAPNO]);
+    /* a system call made with the trap flag set has returned (syscall.cpp put the flag back on its way out): the
+     * step is the program's, at the address the call returns to, as Windows reports it after "syscall" */
+    if (single_step && pe_thread && tt_syscall_step_exit(ucv)) pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
     DWORD64 b; bool known = chkstk_fault, host_fault = false;
     if (pe_thread && !known) lookup_entry(pc, &b, &known, false);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
@@ -2127,6 +2131,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         /* the trap flag carried into the runtime's own code (a debugger stepped into an API) or a data breakpoint the
          * runtime touched: the step ends here, the code runs on (the program's next breakpoint stops it) */
         if (single_step && pe_thread) {
+            /* ... into a system call stub's builtin (the stub's jump just ran): the call is made as the program's own
+             * "syscall" there, which reports the step when it returns (syscall.cpp) */
+            if (tt_syscall_step_stub(ucv)) return;
             uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
             return;
         }

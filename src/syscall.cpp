@@ -553,9 +553,12 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attri
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_scratch __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_cur __attribute__((tls_model("local-exec")));
+/* where an int 0x2e made with the trap flag set goes on (tt_sud_step_jmp3) */
+__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_step_resume __attribute__((tls_model("local-exec")));
 static __thread int tt_sys_fiber_parked;
 extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
-    tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[];
+    tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[],
+    tt_sud_step_jmp1[], tt_sud_step_jmp2[], tt_sud_step_jmp3[];
 }
 void tt_syscall_stack_init(void *lo, void *top)
 {
@@ -615,9 +618,15 @@ const void *tt_sud_unwrap_caller(const void *ra)
  * XMM0-XMM15 untouched. Saves XMM0-XMM5 (Windows KiSystemCall64 preserves them), copies stack args 5..N from
  * [guest_rsp + 0x28 + 8*(n-1)], calls the ms_abi builtin, restores XMM0-XMM5, scrubs volatile scratch regs
  * (rdx/r8/r9, and r10 when no instrumentation callback), restores RFLAGS on the host syscall stack, switches
- * back to guest_rsp without touching flags, and jumps to resume_rip (or tt_instr_callback with r10=resume_rip). */
+ * back to guest_rsp without touching flags, and jumps to resume_rip (or tt_instr_callback with r10=resume_rip).
+ * The trap flag: a call made with TF set single-steps on Windows at the instruction it returns to. The entry runs
+ * without it (tt_syscall_redirect); "popfq" puts it back, so the CPU traps after the one instruction that follows,
+ * at the final jump (tt_sud_step_jmp1-3, the registers already the program's): the fault handler makes that jump
+ * and reports the step there (tt_syscall_step_exit). Without TF the paths are as they were, no test added. */
 __asm__(".pushsection .text\n"
         ".globl tt_sud_nt_entry\n.hidden tt_sud_nt_entry\n.type tt_sud_nt_entry,@function\n"
+        ".globl tt_sud_step_jmp1\n.hidden tt_sud_step_jmp1\n.globl tt_sud_step_jmp2\n.hidden tt_sud_step_jmp2\n"
+        ".globl tt_sud_step_jmp3\n.hidden tt_sud_step_jmp3\n"
         "tt_sud_nt_entry:\n"
         "    .cfi_startproc\n"
         "    .cfi_def_cfa %rsp, 16\n"            /* 8(%rsp) is resume_rip */
@@ -728,6 +737,7 @@ __asm__(".pushsection .text\n"
         "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
         "    .cfi_def_cfa %rsp, 0\n"
         "    .cfi_register %rip, %rcx\n"
+        "tt_sud_step_jmp1:\n"
         "    jmp *%rcx\n"
         "10: .cfi_restore_state\n"
         "    .cfi_remember_state\n"
@@ -736,6 +746,8 @@ __asm__(".pushsection .text\n"
         "    movq 0(%rsp), %rdx\n"               /* guest_rsp */
         "    movq 8(%rsp), %r8\n"                /* resume_rip */
         "    movq 16(%rsp), %r9\n"               /* guest_rflags */
+        "    testl $0x100, %r9d\n"               /* TF: iretq would trap one instruction late */
+        "    jnz 13f\n"
         "    subq $40, %rsp\n"                   /* 40-byte iretq frame on host syscall stack */
         "    movq %r8, 0(%rsp)\n"                /* rip */
         "    xorl %r10d, %r10d\n"
@@ -751,6 +763,22 @@ __asm__(".pushsection .text\n"
         "    xorl %r9d, %r9d\n"
         "    xorl %r10d, %r10d\n"
         "    iretq\n"
+        "13: .cfi_restore_state\n"
+        "    .cfi_remember_state\n"
+        "    movq %r8, %fs:tt_sud_step_resume@tpoff\n"
+        "    pushq %r9\n"                        /* on host syscall stack */
+        "    .cfi_adjust_cfa_offset 8\n"
+        "    xorl %edx, %edx\n"
+        "    xorl %r8d, %r8d\n"
+        "    xorl %r9d, %r9d\n"
+        "    xorl %r10d, %r10d\n"
+        "    popfq\n"
+        "    .cfi_adjust_cfa_offset -8\n"
+        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
+        "    .cfi_def_cfa %rsp, 0\n"
+        "    .cfi_undefined %rip\n"
+        "tt_sud_step_jmp3:\n"
+        "    jmp *%fs:tt_sud_step_resume@tpoff\n"
         "7:  .cfi_restore_state\n"
         "    movq 8(%rsp), %r10\n"               /* resume_rip */
         "    xorl %edx, %edx\n"
@@ -763,6 +791,7 @@ __asm__(".pushsection .text\n"
         "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
         "    .cfi_def_cfa %rsp, 0\n"
         "    .cfi_register %rip, %r10\n"
+        "tt_sud_step_jmp2:\n"
         "    jmp *%rcx\n"
         "    .cfi_endproc\n"
         ".globl tt_sud_nt_entry_end\n.hidden tt_sud_nt_entry_end\n"
@@ -1290,6 +1319,7 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
     frame[0] = guest_rsp;
     frame[1] = resume;
     frame[2] = (uintptr_t)g[REG_EFL];
+    g[REG_EFL] &= ~(greg_t)0x100;   /* the trap flag steps the program, not the runtime: back on at the exit (tt_sud_nt_entry) */
     frame[3] = tt_sud_last_caller;
     frame[4] = (uintptr_t)g[REG_RCX];
     frame[5] = (uintptr_t)g[REG_R11];
@@ -1300,6 +1330,36 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
     g[REG_R11] = (greg_t)resume;
     g[REG_RIP] = (greg_t)(uintptr_t)tt_sud_nt_entry;
     tt_ucontext_force_cs64(ucv);
+}
+/* The fault handler's (seh.cpp) for a single-step trap outside the program's code.
+ * tt_syscall_step_exit: at the last jump of a system call made with the trap flag set: the jump is made here, true,
+ * and the step is the program's at that address (rcx and r11 as the kernel's return leaves them).
+ * tt_syscall_step_stub: at a system call stub's table entry, which the stub's jump reached with the trap flag set
+ * (the program steps through ntdll's stub): the call goes on as the stub's "syscall" would, back at the stub's "ret"
+ * (stub + 0x14), where Windows reports the next step. Exports that are no system calls there stay plain calls. */
+bool tt_syscall_step_exit(void *ucv)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    uintptr_t pc = (uintptr_t)g[REG_RIP];
+    if (pc == (uintptr_t)tt_sud_step_jmp1 || pc == (uintptr_t)tt_sud_step_jmp2) g[REG_RIP] = g[REG_RCX];
+    else if (pc == (uintptr_t)tt_sud_step_jmp3) g[REG_RIP] = (greg_t)tt_sud_step_resume;
+    else return false;
+    return true;
+}
+extern uint8_t *tt_ntdll_stubs(void);             /* loader.cpp */
+extern "C" uint8_t *tt_instr_w32_stub_base;       /* instrcb.cpp: win32u's stubs */
+bool tt_syscall_step_stub(void *ucv)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    uint32_t n = (uint32_t)g[REG_RAX], idx = n;
+    uint8_t *base;
+    if (!stubs_on) return false;
+    if (n < NSYS) { if (!sc_list[n].stub) return false; base = tt_ntdll_stubs(); }
+    else if (n >= W32_BASE && n - W32_BASE < NW32) { idx = n - W32_BASE; base = __atomic_load_n(&tt_instr_w32_stub_base, __ATOMIC_ACQUIRE); }
+    else return false;
+    if (!base || __atomic_load_n(&((void **)TABLE_PAGE)[n], __ATOMIC_ACQUIRE) != (void *)g[REG_RIP]) return false;
+    tt_syscall_redirect(ucv, (uintptr_t)base + 32u * idx + 0x14, false);
+    return true;
 }
 /* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
  * as the instruction leaves them). rt_sigprocmask acts on the mask the handler's return puts back; a new thread or
