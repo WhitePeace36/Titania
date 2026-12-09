@@ -327,6 +327,13 @@ int main(void)
     st = fn_RIMQueryDevicePath((HANDLE)(uintptr_t)1, &path_us);
     CHECK(st == (TEST_NTSTATUS)0xC0000023u && path_us.Length > 0, "RIMQueryDevicePath small st=%#lx len=%u",
           (long)st, (unsigned)path_us.Length);
+    /* M3 regression: 2-call UNICODE_STRING query allocating exact us.Length bytes must succeed */
+    USHORT exact_len = path_us.Length;
+    WCHAR exact_buf[256] = { 0 };
+    TEST_UNICODE_STRING exact_us = { 0, exact_len, exact_buf };
+    st = fn_RIMQueryDevicePath((HANDLE)(uintptr_t)1, &exact_us);
+    CHECK(st == 0 && exact_us.Length == exact_len && memcmp(exact_buf, L"\\\\?\\HID#", 8 * sizeof(WCHAR)) == 0,
+          "RIMQueryDevicePath exact-length 2-call st=%#lx len=%u", (long)st, (unsigned)exact_us.Length);
     path_us.MaximumLength = (USHORT)sizeof(path_buf);
     st = fn_RIMQueryDevicePath((HANDLE)(uintptr_t)1, &path_us);
     CHECK(st == 0 && path_us.Length > 0 && wcsstr(path_buf, L"HID#") != NULL, "RIMQueryDevicePath full");
@@ -418,18 +425,41 @@ int main(void)
     pti.touchInfo.pointerInfo.pointerFlags = 0x00040000u; /* UP */
     CHECK(fn_InjectPointerInput(hPtrDev, &pti, 1u), "InjectPointerInput UP");
 
-    /* InjectKeyboardInput & InjectMouseInput */
+    /* InjectKeyboardInput & InjectMouseInput (m6 regression: multi-item fanout to RIMReadInput) */
     KEYBDINPUT kis[2] = { 0 };
     kis[0].wVk = 'A';
-    kis[1].wVk = 'A';
+    kis[1].wVk = 'B';
     kis[1].dwFlags = KEYEVENTF_KEYUP;
     CHECK(fn_InjectKeyboardInput(kis, 2u), "InjectKeyboardInput");
+    {
+        KEYBDINPUT kb_out[2] = { 0 };
+        DWORD kb_n0 = 0, kb_n1 = 0;
+        TEST_NTSTATUS s0 = fn_RIMReadInput(hRim, (HANDLE)(uintptr_t)2, &kb_out[0], sizeof(kb_out[0]), 0, &kb_n0, NULL);
+        TEST_NTSTATUS s1 = fn_RIMReadInput(hRim, (HANDLE)(uintptr_t)2, &kb_out[1], sizeof(kb_out[1]), 0, &kb_n1, NULL);
+        CHECK(s0 == 0 && kb_n0 == sizeof(KEYBDINPUT) && kb_out[0].wVk == 'A',
+              "InjectKeyboardInput fanout[0] vk=%u", (unsigned)kb_out[0].wVk);
+        CHECK(s1 == 0 && kb_n1 == sizeof(KEYBDINPUT) && kb_out[1].wVk == 'B',
+              "InjectKeyboardInput fanout[1] vk=%u", (unsigned)kb_out[1].wVk);
+    }
 
-    MOUSEINPUT mi = { 0 };
-    mi.dx = 5;
-    mi.dy = 3;
-    mi.dwFlags = MOUSEEVENTF_MOVE;
-    CHECK(fn_InjectMouseInput(&mi, 1u), "InjectMouseInput");
+    MOUSEINPUT mis[2] = { 0 };
+    mis[0].dx = 5;
+    mis[0].dy = 3;
+    mis[0].dwFlags = MOUSEEVENTF_MOVE;
+    mis[1].dx = -2;
+    mis[1].dy = 4;
+    mis[1].dwFlags = MOUSEEVENTF_MOVE;
+    CHECK(fn_InjectMouseInput(mis, 2u), "InjectMouseInput");
+    {
+        MOUSEINPUT ms_out[2] = { 0 };
+        DWORD ms_n0 = 0, ms_n1 = 0;
+        TEST_NTSTATUS s0 = fn_RIMReadInput(hRim, (HANDLE)(uintptr_t)1, &ms_out[0], sizeof(ms_out[0]), 0, &ms_n0, NULL);
+        TEST_NTSTATUS s1 = fn_RIMReadInput(hRim, (HANDLE)(uintptr_t)1, &ms_out[1], sizeof(ms_out[1]), 0, &ms_n1, NULL);
+        CHECK(s0 == 0 && ms_n0 == sizeof(MOUSEINPUT) && ms_out[0].dx == 5 && ms_out[0].dy == 3,
+              "InjectMouseInput fanout[0] dx=%ld dy=%ld", (long)ms_out[0].dx, (long)ms_out[0].dy);
+        CHECK(s1 == 0 && ms_n1 == sizeof(MOUSEINPUT) && ms_out[1].dx == -2 && ms_out[1].dy == 4,
+              "InjectMouseInput fanout[1] dx=%ld dy=%ld", (long)ms_out[1].dx, (long)ms_out[1].dy);
+    }
 
     /* RIMFreeInputBuffer */
     CHECK(fn_RIMFreeInputBuffer(hRim, rim_read_buf) == 0, "RIMFreeInputBuffer");
@@ -455,6 +485,13 @@ int main(void)
     HANDLE hMitCur = fn_MITGetCursorUpdateHandle();
     CHECK(hMitCur != NULL && WaitForSingleObject(hMitCur, 0) == WAIT_TIMEOUT,
           "MITGetCursorUpdateHandle=%p", hMitCur);
+    /* M2 regression: closing MIT handle + creating an unrelated event must not alias it */
+    CloseHandle(hMitCur);
+    HANDLE hUnrelated = CreateEventW(NULL, TRUE, TRUE, NULL);
+    HANDLE hMitCur2 = fn_MITGetCursorUpdateHandle();
+    CHECK(hMitCur2 != NULL && hMitCur2 != hUnrelated && WaitForSingleObject(hMitCur2, 0) == WAIT_TIMEOUT,
+          "MITGetCursorUpdateHandle no slot-reuse aliasing h2=%p unrel=%p", hMitCur2, hUnrelated);
+    CloseHandle(hUnrelated);
     CHECK(fn_MITSetLastInputRecipient(hwnd), "MITSetLastInputRecipient(hwnd)");
     CHECK(fn_MITSetLastInputRecipient(NULL), "MITSetLastInputRecipient(NULL)");
     SetLastError(0);
@@ -468,13 +505,20 @@ int main(void)
 
     HCURSOR hArrow = LoadCursorA(NULL, IDC_ARROW);
     HCURSOR hWait = LoadCursorA(NULL, IDC_WAIT);
+    SetCursor(hArrow);
     CHECK(fn_SetCursorContents(hArrow, hWait), "SetCursorContents(stock)");
+    /* m1 regression: SetCursorContents must not overwrite current_cursor with hCurSrc */
+    CHECK(GetCursor() == hArrow, "SetCursorContents preserves current_cursor");
     CHECK(fn_SetCursorContents(hArrow, hArrow), "SetCursorContents(restore)");
     SetLastError(0);
     CHECK(!fn_SetCursorContents((HCURSOR)(uintptr_t)0x1234, hArrow) && GetLastError() == ERROR_INVALID_CURSOR_HANDLE,
           "SetCursorContents invalid cursor");
 
+    /* m5 regression: ShowSystemCursor must preserve application ShowCursor() refcount */
+    int sc_hidden = ShowCursor(FALSE);
     CHECK(fn_ShowSystemCursor(FALSE) && fn_ShowSystemCursor(TRUE), "ShowSystemCursor");
+    int sc_after = ShowCursor(TRUE);
+    CHECK(sc_after == sc_hidden + 1, "ShowSystemCursor preserves ShowCursor count (%d -> %d)", sc_hidden, sc_after);
 
     CHECK(fn_SetThreadInputBlocked(GetCurrentThreadId(), TRUE), "SetThreadInputBlocked(TRUE)");
     CHECK(fn_SetThreadInputBlocked(0, FALSE), "SetThreadInputBlocked(FALSE)");
@@ -523,6 +567,11 @@ int main(void)
               "RIMQueryDevicePath PAGE_NOACCESS");
         CHECK(fn_RIMGetDevicePropertiesLockfree((HANDLE)(uintptr_t)1, noacc) == (TEST_NTSTATUS)0xC0000005u,
               "RIMGetDevicePropertiesLockfree PAGE_NOACCESS");
+        /* m4 regression: probe-before-handle precedence on RIMGetDevicePreparsedData & Properties */
+        CHECK(fn_RIMGetDevicePreparsedData((HANDLE)(uintptr_t)0xDEADBEEF, (HANDLE)(uintptr_t)1, NULL, (DWORD *)noacc) == (TEST_NTSTATUS)0xC0000005u,
+              "RIMGetDevicePreparsedData probe-before-handle PAGE_NOACCESS");
+        CHECK(fn_RIMGetDeviceProperties((HANDLE)(uintptr_t)0xDEADBEEF, (HANDLE)(uintptr_t)1, noacc) == (TEST_NTSTATUS)0xC0000005u,
+              "RIMGetDeviceProperties probe-before-handle PAGE_NOACCESS");
         CHECK(fn_RIMSetExtendedDeviceProperty((HANDLE)(uintptr_t)1, noacc, 8u) == (TEST_NTSTATUS)0xC0000005u,
               "RIMSetExtendedDeviceProperty PAGE_NOACCESS");
 

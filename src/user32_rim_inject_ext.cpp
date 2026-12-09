@@ -180,6 +180,11 @@ struct RimPacket {
     std::vector<BYTE> data;
 };
 
+struct PinnedEvent {
+    HANDLE h = nullptr;
+    tt_object *obj = nullptr;
+};
+
 struct RimRegObj {
     DWORD input_type = 0;
     DWORD usage_page = 0;
@@ -187,7 +192,7 @@ struct RimRegObj {
     DWORD flags = 0;
     DWORD ex_flags = 0;
     DWORD source_pid = 0;
-    HANDLE pnp_event = nullptr;
+    PinnedEvent pnp_ev;
     void *pnp_callback = nullptr;
     void *context = nullptr;
     std::u16string device_filter;
@@ -202,7 +207,7 @@ struct RimRegObj {
 struct RimObserverObj {
     void *guest_buf = nullptr;
     DWORD guest_buf_size = 0;
-    HANDLE ready_event = nullptr;
+    PinnedEvent ready_ev;
     DWORD input_type = 0;
     DWORD usage_page = 0;
     DWORD usage = 0;
@@ -289,10 +294,11 @@ std::unordered_map<tt_window *, WINDOW_INPUT_SINK_HINTS_> g_window_input_sink_hi
 tt_window *g_mit_last_recipient = nullptr;
 
 HANDLE g_mit_cursor_event = nullptr;
+tt_object *g_mit_cursor_obj = nullptr;
 uint32_t g_rim_test_mode = 0;
 uint32_t g_dmanip_initialized = 0;
 uint32_t g_dmanip_registered = 0;
-uint32_t g_system_cursor_shown = 1;
+uint32_t g_system_cursor_hidden = 0;
 uint32_t g_next_inj_pid_seq = 1;
 
 /* ---- Helpers ---- */
@@ -330,22 +336,56 @@ static inline DWORD current_tid(void)
     return fn ? fn() : 0u;
 }
 
-static inline void signal_event_if_valid(HANDLE ev)
+static inline PinnedEvent pin_event_handle(HANDLE h)
 {
-    if (!ev) return;
-    typedef BOOL (WINAPI *se_t)(HANDLE);
-    static void *slot = nullptr;
-    auto fn = cached_fn<se_t>(&slot, "kernel32", "SetEvent");
-    if (fn) fn(ev);
+    if (!h) return {};
+    tt_object *obj = tt_handle_get(h, TT_OBJ_EVENT);
+    if (!obj) return {};
+    return { h, obj };
 }
 
-static inline void reset_event_if_valid(HANDLE ev)
+static inline PinnedEvent clone_pinned_event_locked(const PinnedEvent &pe)
 {
-    if (!ev) return;
-    typedef BOOL (WINAPI *re_t)(HANDLE);
-    static void *slot = nullptr;
-    auto fn = cached_fn<re_t>(&slot, "kernel32", "ResetEvent");
-    if (fn) fn(ev);
+    if (!pe.h || !pe.obj) return {};
+    __atomic_add_fetch(&pe.obj->refs, 1, __ATOMIC_RELAXED);
+    return pe;
+}
+
+static inline void release_pinned_event(PinnedEvent &pe)
+{
+    if (pe.obj) tt_object_release(pe.obj);
+    pe.h = nullptr;
+    pe.obj = nullptr;
+}
+
+static inline void signal_pinned_event(const PinnedEvent &pe)
+{
+    if (!pe.h || !pe.obj) return;
+    tt_object *live = tt_handle_get(pe.h, TT_OBJ_EVENT);
+    if (live == pe.obj) {
+        DWORD saved_err = tt_get_last_error();
+        typedef BOOL (WINAPI *se_t)(HANDLE);
+        static void *slot = nullptr;
+        auto fn = cached_fn<se_t>(&slot, "kernel32", "SetEvent");
+        if (fn) fn(pe.h);
+        tt_set_last_error(saved_err);
+    }
+    if (live) tt_object_release(live);
+}
+
+static inline void reset_pinned_event(const PinnedEvent &pe)
+{
+    if (!pe.h || !pe.obj) return;
+    tt_object *live = tt_handle_get(pe.h, TT_OBJ_EVENT);
+    if (live == pe.obj) {
+        DWORD saved_err = tt_get_last_error();
+        typedef BOOL (WINAPI *re_t)(HANDLE);
+        static void *slot = nullptr;
+        auto fn = cached_fn<re_t>(&slot, "kernel32", "ResetEvent");
+        if (fn) fn(pe.h);
+        tt_set_last_error(saved_err);
+    }
+    if (live) tt_object_release(live);
 }
 
 static inline bool window_dead(const tt_window *w)
@@ -398,9 +438,13 @@ static void destroy_rim_reg(void *p)
 {
     auto *obj = static_cast<RimRegObj *>(p);
     if (!obj) return;
+    PinnedEvent ev;
     pthread_mutex_lock(&g_rim_lock);
     g_rim_regs.erase(obj);
+    ev = obj->pnp_ev;
+    obj->pnp_ev = {};
     pthread_mutex_unlock(&g_rim_lock);
+    release_pinned_event(ev);
     delete obj;
 }
 
@@ -408,9 +452,13 @@ static void destroy_rim_observer(void *p)
 {
     auto *obj = static_cast<RimObserverObj *>(p);
     if (!obj) return;
+    PinnedEvent ev;
     pthread_mutex_lock(&g_rim_lock);
     g_rim_observers.erase(obj);
+    ev = obj->ready_ev;
+    obj->ready_ev = {};
     pthread_mutex_unlock(&g_rim_lock);
+    release_pinned_event(ev);
     delete obj;
 }
 
@@ -598,12 +646,12 @@ static ResolvedDevInfo resolve_device_info(HANDLE hDevice)
 static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT usage_page, USHORT usage,
                                    const BYTE *data, size_t len)
 {
-    std::vector<HANDLE> events_to_signal;
+    std::vector<PinnedEvent> events_to_signal;
     struct PendingCopy {
         void *guest_buf;
         DWORD guest_cap;
         std::vector<BYTE> payload;
-        HANDLE ev;
+        PinnedEvent ev;
     };
     std::vector<PendingCopy> obs_copies;
 
@@ -618,7 +666,7 @@ static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT u
         pkt.input_type = input_type;
         pkt.data.assign(data, data + len);
         reg->queue.push_back(std::move(pkt));
-        if (reg->pnp_event) events_to_signal.push_back(reg->pnp_event);
+        if (reg->pnp_ev.obj) events_to_signal.push_back(clone_pinned_event_locked(reg->pnp_ev));
     }
     for (RimObserverObj *obs : g_rim_observers) {
         if (!(obs->input_type & input_type)) continue;
@@ -630,7 +678,7 @@ static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT u
             pc.guest_buf = obs->guest_buf;
             pc.guest_cap = obs->guest_buf_size;
             pc.payload.assign(data, data + len);
-            pc.ev = obs->ready_event;
+            pc.ev = clone_pinned_event_locked(obs->ready_ev);
             obs_copies.push_back(std::move(pc));
         } else {
             if (obs->pending.size() >= MAX_RIM_QUEUE_PACKETS_) obs->pending.pop_front();
@@ -639,19 +687,23 @@ static void fanout_injected_packet(HANDLE source_dev, DWORD input_type, USHORT u
             pkt.input_type = input_type;
             pkt.data.assign(data, data + len);
             obs->pending.push_back(std::move(pkt));
-            if (obs->ready_event) events_to_signal.push_back(obs->ready_event);
+            if (obs->ready_ev.obj) events_to_signal.push_back(clone_pinned_event_locked(obs->ready_ev));
         }
     }
     pthread_mutex_unlock(&g_rim_lock);
 
-    for (const auto &pc : obs_copies) {
+    for (auto &pc : obs_copies) {
         size_t n = pc.payload.size() < (size_t)pc.guest_cap ? pc.payload.size() : (size_t)pc.guest_cap;
         if (n > 0 && probe_w(pc.guest_buf, n)) {
             memcpy(pc.guest_buf, pc.payload.data(), n);
         }
-        if (pc.ev) signal_event_if_valid(pc.ev);
+        signal_pinned_event(pc.ev);
+        release_pinned_event(pc.ev);
     }
-    for (HANDLE ev : events_to_signal) signal_event_if_valid(ev);
+    for (auto &ev : events_to_signal) {
+        signal_pinned_event(ev);
+        release_pinned_event(ev);
+    }
 }
 
 /* ============================================================================
@@ -691,21 +743,27 @@ static NTSTATUS rim_register_common(
         }
     }
 
+    PinnedEvent pinned_ev = pin_event_handle(hPnpNotificationEvent);
+
     auto *reg = new (std::nothrow) RimRegObj();
-    if (!reg) return RIM_STATUS_INSUFFICIENT_RESOURCES;
+    if (!reg) {
+        release_pinned_event(pinned_ev);
+        return RIM_STATUS_INSUFFICIENT_RESOURCES;
+    }
     reg->input_type = dwInputType;
     reg->usage_page = dwUsagePage;
     reg->usage = dwUsage;
     reg->flags = dwFlags;
     reg->ex_flags = dwExFlags;
     reg->source_pid = current_pid();
-    reg->pnp_event = hPnpNotificationEvent;
+    reg->pnp_ev = pinned_ev;
     reg->pnp_callback = pfnPnpCallback;
     reg->context = pContext;
     reg->device_filter = std::move(filter);
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) {
+        release_pinned_event(reg->pnp_ev);
         delete reg;
         return RIM_STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -790,11 +848,16 @@ static WINAPI NTSTATUS tt_RIMAddInputObserver(
         if (!probe_w(pMessageBuffer, cbMessageBuffer)) return RIM_STATUS_ACCESS_VIOLATION;
     }
 
+    PinnedEvent pinned_ev = pin_event_handle(hInputReadyEvent);
+
     auto *obs = new (std::nothrow) RimObserverObj();
-    if (!obs) return RIM_STATUS_INSUFFICIENT_RESOURCES;
+    if (!obs) {
+        release_pinned_event(pinned_ev);
+        return RIM_STATUS_INSUFFICIENT_RESOURCES;
+    }
     obs->guest_buf = pMessageBuffer;
     obs->guest_buf_size = cbMessageBuffer;
-    obs->ready_event = hInputReadyEvent;
+    obs->ready_ev = pinned_ev;
     obs->input_type = dwInputType;
     obs->usage_page = dwUsagePage;
     obs->usage = dwUsage;
@@ -802,6 +865,7 @@ static WINAPI NTSTATUS tt_RIMAddInputObserver(
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) {
+        release_pinned_event(obs->ready_ev);
         delete obs;
         return RIM_STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -867,14 +931,14 @@ static WINAPI NTSTATUS tt_RIMObserveNextInput(HANDLE hObserver)
 
     void *dst = nullptr;
     DWORD cap = 0;
-    HANDLE ev = nullptr;
+    PinnedEvent ev;
     bool has_pkt = false;
     std::vector<BYTE> payload;
 
     pthread_mutex_lock(&g_rim_lock);
-    obs->armed_gen++;
-    ev = obs->ready_event;
+    ev = clone_pinned_event_locked(obs->ready_ev);
     if (!obs->pending.empty()) {
+        obs->armed_gen++;
         has_pkt = true;
         payload = std::move(obs->pending.front().data);
         obs->pending.pop_front();
@@ -882,22 +946,43 @@ static WINAPI NTSTATUS tt_RIMObserveNextInput(HANDLE hObserver)
         cap = obs->guest_buf_size;
         obs->armed = false;
     } else {
-        obs->armed = true;
+        /* Disarm while resetting the ready event so a concurrent fanout_injected_packet()
+         * buffers into obs->pending instead of delivering+signaling before ResetEvent runs. */
+        obs->armed = false;
     }
     pthread_mutex_unlock(&g_rim_lock);
+
+    if (!has_pkt) {
+        reset_pinned_event(ev);
+        pthread_mutex_lock(&g_rim_lock);
+        obs->armed_gen++;
+        if (!obs->pending.empty()) {
+            has_pkt = true;
+            payload = std::move(obs->pending.front().data);
+            obs->pending.pop_front();
+            dst = obs->guest_buf;
+            cap = obs->guest_buf_size;
+            obs->armed = false;
+        } else {
+            obs->armed = true;
+        }
+        pthread_mutex_unlock(&g_rim_lock);
+    }
 
     tt_object_release(o);
 
     if (has_pkt) {
         if (dst && cap > 0 && !payload.empty()) {
             size_t n = payload.size() < (size_t)cap ? payload.size() : (size_t)cap;
-            if (!probe_w(dst, n)) return RIM_STATUS_ACCESS_VIOLATION;
+            if (!probe_w(dst, n)) {
+                release_pinned_event(ev);
+                return RIM_STATUS_ACCESS_VIOLATION;
+            }
             memcpy(dst, payload.data(), n);
         }
-        if (ev) signal_event_if_valid(ev);
-    } else if (ev) {
-        reset_event_if_valid(ev);
+        signal_pinned_event(ev);
     }
+    release_pinned_event(ev);
     return RIM_STATUS_SUCCESS;
 }
 
@@ -1211,6 +1296,8 @@ static WINAPI NTSTATUS tt_RIMGetDevicePreparsedData(
     void *pPreparsedData,
     DWORD *pcbPreparsedData)
 {
+    if (!pcbPreparsedData) return RIM_STATUS_INVALID_PARAMETER;
+    if (!probe_w(pcbPreparsedData, sizeof(DWORD))) return RIM_STATUS_ACCESS_VIOLATION;
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
     tt_object_release(o);
@@ -1248,6 +1335,8 @@ static NTSTATUS rim_get_properties_common(HANDLE hDevice, void *pProperties)
 
 static WINAPI NTSTATUS tt_RIMGetDeviceProperties(HANDLE hRim, HANDLE hDevice, void *pProperties)
 {
+    if (!pProperties) return RIM_STATUS_INVALID_PARAMETER;
+    if (!probe_w(pProperties, sizeof(RIM_DEVICE_PROPERTIES_))) return RIM_STATUS_ACCESS_VIOLATION;
     tt_object *o = get_custom_obj(hRim, TT_RIM_REG_KIND_);
     if (!o) return RIM_STATUS_INVALID_HANDLE;
     tt_object_release(o);
@@ -1298,14 +1387,15 @@ static WINAPI NTSTATUS tt_RIMOnPnpNotification(HANDLE hRim)
     if (!o) return RIM_STATUS_INVALID_HANDLE;
     auto *reg = static_cast<RimRegObj *>(o->u.custom.data);
 
-    HANDLE ev = nullptr;
+    PinnedEvent ev;
     pthread_mutex_lock(&g_rim_lock);
     reg->pnp_seq++;
-    ev = reg->pnp_event;
+    ev = clone_pinned_event_locked(reg->pnp_ev);
     pthread_mutex_unlock(&g_rim_lock);
 
     tt_object_release(o);
-    if (ev) signal_event_if_valid(ev);
+    signal_pinned_event(ev);
+    release_pinned_event(ev);
     return RIM_STATUS_SUCCESS;
 }
 
@@ -1315,14 +1405,15 @@ static WINAPI NTSTATUS tt_RIMOnAsyncPnpWorkNotification(HANDLE hRim)
     if (!o) return RIM_STATUS_INVALID_HANDLE;
     auto *reg = static_cast<RimRegObj *>(o->u.custom.data);
 
-    HANDLE ev = nullptr;
+    PinnedEvent ev;
     pthread_mutex_lock(&g_rim_lock);
     reg->async_pnp_seq++;
-    ev = reg->pnp_event;
+    ev = clone_pinned_event_locked(reg->pnp_ev);
     pthread_mutex_unlock(&g_rim_lock);
 
     tt_object_release(o);
-    if (ev) signal_event_if_valid(ev);
+    signal_pinned_event(ev);
+    release_pinned_event(ev);
     return RIM_STATUS_SUCCESS;
 }
 
@@ -1357,16 +1448,18 @@ static WINAPI NTSTATUS tt_RIMQueryDevicePath(HANDLE hDevice, UNICODE_STRING_ *pD
         wpath[i] = (WCHAR)(unsigned char)dev.path_ascii[i];
 
     size_t str_bytes = dev.path_ascii.size() * sizeof(WCHAR);
-    size_t need_bytes = (dev.path_ascii.size() + 1u) * sizeof(WCHAR);
-    if (need_bytes > 0xFFFEu) return RIM_STATUS_BUFFER_TOO_SMALL;
+    if (str_bytes > 0xFFFEu) return RIM_STATUS_BUFFER_TOO_SMALL;
 
-    if (!us.Buffer || us.MaximumLength < need_bytes) {
+    if (!us.Buffer || us.MaximumLength < str_bytes) {
         us.Length = (USHORT)str_bytes;
         memcpy(pDevicePath, &us, sizeof us);
         return RIM_STATUS_BUFFER_TOO_SMALL;
     }
-    if (!probe_w(us.Buffer, need_bytes)) return RIM_STATUS_ACCESS_VIOLATION;
-    memcpy(us.Buffer, wpath.data(), need_bytes);
+    size_t copy_bytes = (us.MaximumLength >= str_bytes + sizeof(WCHAR)) ? (str_bytes + sizeof(WCHAR)) : str_bytes;
+    if (copy_bytes > 0) {
+        if (!probe_w(us.Buffer, copy_bytes)) return RIM_STATUS_ACCESS_VIOLATION;
+        memcpy(us.Buffer, wpath.data(), copy_bytes);
+    }
     us.Length = (USHORT)str_bytes;
     memcpy(pDevicePath, &us, sizeof us);
     return RIM_STATUS_SUCCESS;
@@ -1410,7 +1503,7 @@ static HANDLE alloc_inj_device_handle(InjDeviceObj *d)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) {
-        delete d;
+        destroy_inj_device(d);
         tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return nullptr;
     }
@@ -1792,8 +1885,10 @@ static WINAPI BOOL tt_InjectKeyboardInput(const void *pInputs, UINT32 count)
     }
     BOOL ok = dispatch_via_guest_sendinput(wrapped);
     if (ok) {
-        fanout_injected_packet((HANDLE)RIM_DEV_KEYBOARD_, RIM_INPUT_KEYBOARD_, 1u, 6u,
-                               (const BYTE *)&wrapped[0].ki, sizeof(KEYBDINPUT_U32_));
+        for (UINT32 i = 0; i < count; i++) {
+            fanout_injected_packet((HANDLE)RIM_DEV_KEYBOARD_, RIM_INPUT_KEYBOARD_, 1u, 6u,
+                                   (const BYTE *)&wrapped[i].ki, sizeof(KEYBDINPUT_U32_));
+        }
     }
     return ok;
 }
@@ -1821,8 +1916,10 @@ static WINAPI BOOL tt_InjectMouseInput(const void *pInputs, UINT32 count)
     }
     BOOL ok = dispatch_via_guest_sendinput(wrapped);
     if (ok) {
-        fanout_injected_packet((HANDLE)RIM_DEV_MOUSE_, RIM_INPUT_MOUSE_, 1u, 2u,
-                               (const BYTE *)&wrapped[0].mi, sizeof(MOUSEINPUT_U32_));
+        for (UINT32 i = 0; i < count; i++) {
+            fanout_injected_packet((HANDLE)RIM_DEV_MOUSE_, RIM_INPUT_MOUSE_, 1u, 2u,
+                                   (const BYTE *)&wrapped[i].mi, sizeof(MOUSEINPUT_U32_));
+        }
     }
     return ok;
 }
@@ -1861,16 +1958,16 @@ static WINAPI BOOL tt_InjectPointerInput(HANDLE hDevice, const void *pPointerInf
     ptype = d->pointer_type;
     up = d->usage_page;
     u = d->usage;
-    if (is_ptr && count <= max_c) d->injected_count++;
     pthread_mutex_unlock(&g_rim_lock);
 
-    tt_object_release(o);
-
     if (!is_ptr || count > max_c) {
+        tt_object_release(o);
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return FALSE;
     }
 
+    /* Keep o ref-held across InjectSyntheticPointerInput so concurrent RemoveInjectionDevice
+     * cannot run destroy_inj_device() -> DestroySyntheticPointerDevice(synth) mid-call. */
     BOOL ok = TRUE;
     if (synth) {
         typedef BOOL (WINAPI *ispi_t)(HANDLE, const void *, UINT32);
@@ -1880,6 +1977,13 @@ static WINAPI BOOL tt_InjectPointerInput(HANDLE hDevice, const void *pPointerInf
     } else {
         tt_user32::note_input();
     }
+
+    if (ok) {
+        pthread_mutex_lock(&g_rim_lock);
+        d->injected_count++;
+        pthread_mutex_unlock(&g_rim_lock);
+    }
+    tt_object_release(o);
 
     if (ok) {
         BYTE hdr[16] = {};
@@ -2078,43 +2182,95 @@ static WINAPI BOOL tt_InputSpaceRegionFromPoint(
     return TRUE;
 }
 
+static bool verify_mit_event_identity(HANDLE h, tt_object *expected_ref)
+{
+    bool ok = false;
+    if (h && expected_ref) {
+        tt_object *live = tt_handle_get(h, TT_OBJ_EVENT);
+        ok = (live != nullptr && live == expected_ref);
+        if (live) tt_object_release(live);
+    }
+    if (expected_ref) tt_object_release(expected_ref);
+    return ok;
+}
+
 static WINAPI HANDLE tt_MITGetCursorUpdateHandle(void)
 {
+    /* Fast path: check cached handle against pinned tt_object* identity (immune to slot reuse) */
+    HANDLE seen_h = nullptr;
+    tt_object *seen_raw = nullptr;
+    tt_object *seen_ref = nullptr;
     pthread_mutex_lock(&g_rim_lock);
-    HANDLE h = g_mit_cursor_event;
+    seen_h = g_mit_cursor_event;
+    seen_raw = g_mit_cursor_obj;
+    if (seen_raw) {
+        __atomic_add_fetch(&seen_raw->refs, 1, __ATOMIC_RELAXED);
+        seen_ref = seen_raw;
+    }
     pthread_mutex_unlock(&g_rim_lock);
 
-    if (h) {
-        tt_object *ev = tt_handle_get(h, TT_OBJ_EVENT);
-        if (ev) {
-            tt_object_release(ev);
-            return h;
-        }
-    }
+    if (verify_mit_event_identity(seen_h, seen_ref)) return seen_h;
 
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
-    static void *slot = nullptr;
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static void *slot = nullptr, *cslot = nullptr;
     auto pCe = cached_fn<ce_t>(&slot, "kernel32", "CreateEventW");
+    auto pCh = cached_fn<ch_t>(&cslot, "kernel32", "CloseHandle");
     if (!pCe) return nullptr;
+
     HANDLE fresh = pCe(nullptr, TRUE, FALSE, nullptr);
     if (!fresh) return nullptr;
+    tt_object *fresh_obj = tt_handle_get(fresh, TT_OBJ_EVENT);
+    if (!fresh_obj) {
+        if (pCh) pCh(fresh);
+        return nullptr;
+    }
 
-    HANDLE dup_to_close = nullptr;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        HANDLE cand_h = nullptr;
+        tt_object *cand_raw = nullptr;
+        tt_object *cand_ref = nullptr;
+        tt_object *old_to_release = nullptr;
+        bool installed = false;
+
+        pthread_mutex_lock(&g_rim_lock);
+        if (g_mit_cursor_event == seen_h && g_mit_cursor_obj == seen_raw) {
+            old_to_release = g_mit_cursor_obj;
+            g_mit_cursor_event = fresh;
+            g_mit_cursor_obj = fresh_obj;
+            installed = true;
+        } else {
+            cand_h = g_mit_cursor_event;
+            cand_raw = g_mit_cursor_obj;
+            if (cand_raw) {
+                __atomic_add_fetch(&cand_raw->refs, 1, __ATOMIC_RELAXED);
+                cand_ref = cand_raw;
+            }
+        }
+        pthread_mutex_unlock(&g_rim_lock);
+
+        if (installed) {
+            if (old_to_release) tt_object_release(old_to_release);
+            return fresh;
+        }
+        if (verify_mit_event_identity(cand_h, cand_ref)) {
+            tt_object_release(fresh_obj);
+            if (pCh) pCh(fresh);
+            return cand_h;
+        }
+        /* The concurrent replacement was already closed; retry installing fresh. */
+        seen_h = cand_h;
+        seen_raw = cand_raw;
+    }
+
+    /* Final fallback install */
+    tt_object *old_to_release = nullptr;
     pthread_mutex_lock(&g_rim_lock);
-    if (g_mit_cursor_event && g_mit_cursor_event != h) {
-        dup_to_close = fresh;
-        fresh = g_mit_cursor_event;
-    } else {
-        g_mit_cursor_event = fresh;
-    }
+    old_to_release = g_mit_cursor_obj;
+    g_mit_cursor_event = fresh;
+    g_mit_cursor_obj = fresh_obj;
     pthread_mutex_unlock(&g_rim_lock);
-
-    if (dup_to_close) {
-        typedef BOOL (WINAPI *ch_t)(HANDLE);
-        static void *cslot = nullptr;
-        auto pCh = cached_fn<ch_t>(&cslot, "kernel32", "CloseHandle");
-        if (pCh) pCh(dup_to_close);
-    }
+    if (old_to_release) tt_object_release(old_to_release);
     return fresh;
 }
 
@@ -2239,10 +2395,6 @@ static WINAPI BOOL tt_SetCursorContents(HCURSOR hCurDst, HCURSOR hCurSrc)
     }
     g_cursor_contents[(uintptr_t)hCurDst] = hCurSrc;
     pthread_mutex_unlock(&g_rim_lock);
-
-    if (tt_user32::current_cursor == hCurDst) {
-        tt_set_cursor_internal(hCurSrc);
-    }
     return TRUE;
 }
 
@@ -2361,13 +2513,13 @@ static WINAPI BOOL tt_ShellHandwritingHandleDelegatedInput(HWND hwnd, const void
 
 static WINAPI BOOL tt_ShowSystemCursor(BOOL bShow)
 {
-    __atomic_store_n(&g_system_cursor_shown, bShow ? 1u : 0u, __ATOMIC_RELEASE);
-    if (bShow) {
-        if (tt_user32::show_cursor_count < 0) tt_user32::show_cursor_count = 0;
-    } else {
-        if (tt_user32::show_cursor_count >= 0) tt_user32::show_cursor_count = -1;
+    uint32_t want_hidden = bShow ? 0u : 1u;
+    uint32_t prev_hidden = __atomic_exchange_n(&g_system_cursor_hidden, want_hidden, __ATOMIC_ACQ_REL);
+    if (prev_hidden != want_hidden) {
+        /* Apply only our own +/-1 delta so application ShowCursor() refcounts are preserved. */
+        tt_user32::show_cursor_count += want_hidden ? -1 : 1;
+        tt_set_cursor_internal(tt_user32::current_cursor);
     }
-    tt_set_cursor_internal(tt_user32::current_cursor);
     return TRUE;
 }
 
