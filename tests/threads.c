@@ -36,6 +36,38 @@ static int suspend_tests(void)
 {
     int ok = 1;
 #define T(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
+    /* the current thread's own context: only the parts asked for are written, through the pseudo handle, a real
+     * handle and NtGetContextThread (bug: the whole CONTEXT was replaced, with the runtime's own registers) */
+    {
+#ifdef _WIN64
+#define AX Rax
+#define BX Rbx
+#define SI_ Rsi
+#else
+#define AX Eax
+#define BX Ebx
+#define SI_ Esi
+#endif
+        const ULONG_PTR mark = (ULONG_PTR)0x5A5A5A5A5A5A5A5Aull;
+        typedef LONG (WINAPI *gct_t)(HANDLE, CONTEXT *);
+        gct_t ngct = (gct_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtGetContextThread");
+        HANDLE real = NULL;
+        T(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &real, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        for (int how = 0; how < 3; how++) {
+            HANDLE h = how == 1 ? real : GetCurrentThread();
+            CONTEXT sc;
+            memset(&sc, 0x5A, sizeof sc); sc.ContextFlags = CONTEXT_INTEGER;
+            T(how == 2 ? ngct && ngct(h, &sc) == 0 : GetThreadContext(h, &sc));
+            T(sc.ContextFlags == CONTEXT_INTEGER && sc.PC == mark && sc.SP == mark && sc.Dr0 == mark && sc.Dr7 == mark);
+            T(((unsigned char *)&sc)[sizeof sc - 1] == 0x5A);
+            T(sc.AX != mark || sc.BX != mark || sc.SI_ != mark);   /* the integer part is the thread's */
+            memset(&sc, 0x5A, sizeof sc); sc.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            T(how == 2 ? ngct && ngct(h, &sc) == 0 : GetThreadContext(h, &sc));
+            T(sc.ContextFlags == CONTEXT_DEBUG_REGISTERS && sc.PC == mark && sc.SP == mark && sc.AX == mark && sc.BX == mark);
+            T(sc.Dr0 == 0 && sc.Dr7 == 0);   /* no hardware breakpoint set */
+        }
+        if (real) CloseHandle(real);
+    }
     HANDLE t = CreateThread(NULL, 0, spinner, NULL, 0, NULL);
     while (spins < 1000) Sleep(1);
     T(SuspendThread(t) == 0);

@@ -1970,8 +1970,13 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
         /* only its debug registers (hardware breakpoints on itself, as anti-tamper and hooking code sets them) */
         if (set && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(t, c); return TRUE; }
         if (!set) {   /* through a real handle to itself as through the pseudo handle (bug: ERROR_NOT_SUPPORTED) */
+            /* only the parts asked for, as Windows (bug: the capture went into the caller's CONTEXT and replaced
+             * all of it, also what the program kept in the parts it did not ask for) */
+            extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
             DWORD f = c->ContextFlags;
-            ((void (WINAPI *)(CONTEXT *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(c);
+            CONTEXT now;
+            ((void (WINAPI *)(CONTEXT *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(&now);
+            if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &now, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
             c->ContextFlags = f;
             if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
             return TRUE;

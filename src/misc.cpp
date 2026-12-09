@@ -1317,12 +1317,6 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
 static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
 {
     if (!c) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (h == (HANDLE)(LONG_PTR)-2) {
-        void (WINAPI *cap)(CONTEXT *) = ((void (WINAPI *)(CONTEXT*))tt_builtin_lookup("kernel32", "RtlCaptureContext"));
-        DWORD f = c->ContextFlags; cap(c); c->ContextFlags = f;
-        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(tt_current(), c);   /* its hardware breakpoints */
-        return TRUE;
-    }
     extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
     BOOL ok = tt_thread_context(h, c, false);
     if (__builtin_expect(tt_debug >= 2, 0)) tt_log("GetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
