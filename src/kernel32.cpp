@@ -859,14 +859,51 @@ static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WC
 static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
 static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }
 
-static WINAPI int tt_lstrlenA(LPCSTR s) { return s ? (int)strlen(s) : 0; }
-static WINAPI int tt_lstrlenW(LPCWSTR s) { return (int)tt_wcslen(s); }
-static WINAPI LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return strcpy(d, s); }
-static WINAPI LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { memcpy(d, s, (tt_wcslen(s) + 1) * 2); return d; }
-static WINAPI LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { if (n <= 0) return d; strncpy(d, s, n - 1); d[n - 1] = 0; return d; }
-static WINAPI LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { int i = 0; for (; i < n - 1 && s[i]; i++) d[i] = s[i]; if (n > 0) d[i] = 0; return d; }
-static WINAPI LPSTR tt_lstrcatA(LPSTR d, LPCSTR s) { return strcat(d, s); }
-static WINAPI LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { tt_lstrcpyW(d + tt_wcslen(d), s); return d; }
+/* The lstr functions run under an exception handler on Windows: a string that cannot be read has length 0, a copy
+ * from or to memory that cannot be used returns NULL (ERROR_INVALID_PARAMETER) instead of raising the access
+ * violation. Here without a handler and without system calls: a fault-safe read of the first character in each page
+ * (the rest of the page is then readable), a fault-safe touch of each page written. Bug: they faulted in host code,
+ * and lstrcpynA filled the whole buffer with zeros (strncpy), past the end of one smaller than n. */
+static inline bool lstr_peek(const char *p, char *c) { return tt_peek_u8(p, (uint8_t *)c); }
+static inline bool lstr_peek(const WCHAR *p, WCHAR *c) { return tt_peek_u16(p, (uint16_t *)c); }
+/* the length, at most max characters; -1: not readable */
+template <typename C> static intptr_t lstr_len(const C *s, size_t max = 0x7fffffff)
+{
+    const C *p = s;
+    while ((size_t)(p - s) < max) {
+        C c;
+        if (!lstr_peek(p, &c)) return -1;
+        if (!c) break;
+        size_t room = (4096 - ((uintptr_t)p & 4095)) / sizeof(C), left = max - (size_t)(p - s), n = 1;   /* room 0: a WCHAR across two pages, read above */
+        if (room > left) room = left;
+        while (n < room && p[n]) n++;
+        p += n;
+    }
+    return p - s;
+}
+/* n characters of s and a NUL to d; NULL when s (n < 0) or d cannot be used */
+template <typename C> static C *lstr_put(C *d, C *at, const C *s, intptr_t n)
+{
+    NTSTATUS st;
+    if (n < 0 || !tt_probe_write_range(at, ((size_t)n + 1) * sizeof(C), &st)) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return NULL; }
+    memmove(at, s, (size_t)n * sizeof(C));
+    at[n] = 0;
+    return d;
+}
+template <typename C> static C *lstr_cat(C *d, const C *s)
+{
+    intptr_t dl = lstr_len(d);
+    if (dl < 0) { tt_set_last_error(87); return NULL; }
+    return lstr_put(d, d + dl, s, lstr_len(s));
+}
+static WINAPI int tt_lstrlenA(LPCSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
+static WINAPI int tt_lstrlenW(LPCWSTR s) { intptr_t n = s ? lstr_len(s) : 0; return n < 0 ? 0 : (int)n; }
+static WINAPI LPSTR tt_lstrcpyA(LPSTR d, LPCSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
+static WINAPI LPWSTR tt_lstrcpyW(LPWSTR d, LPCWSTR s) { return lstr_put(d, d, s, lstr_len(s)); }
+static WINAPI LPSTR tt_lstrcpynA(LPSTR d, LPCSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI LPWSTR tt_lstrcpynW(LPWSTR d, LPCWSTR s, int n) { return n <= 0 ? d : lstr_put(d, d, s, lstr_len(s, (size_t)n - 1)); }
+static WINAPI LPSTR tt_lstrcatA(LPSTR d, LPCSTR s) { return lstr_cat(d, s); }
+static WINAPI LPWSTR tt_lstrcatW(LPWSTR d, LPCWSTR s) { return lstr_cat(d, s); }
 
 /* ------------------------------------------------------------------ debugging / console */
 
