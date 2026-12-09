@@ -100,6 +100,48 @@ int main(void) {
     CHECK(n4 >= 1, "getaddrinfo IPv4 result with port");
     freeaddrinfo(res);
     CHECK(getaddrinfo("no-such-host.invalid", NULL, &hints, &res) == WSAHOST_NOT_FOUND, "unknown host error");
+    /* topic 580 (Wine's ws2_32 conformance tests): Windows hands back the hints' socket type and protocol as given
+     * (0 without hints), one entry per address, and does not check them against each other */
+    {
+        struct addrinfo h2 = { 0 }, *r2 = NULL;
+        WSASetLastError(0xdead);
+        CHECK(getaddrinfo("127.0.0.1", NULL, NULL, &r2) == 0 && r2 && !r2->ai_next && r2->ai_socktype == 0 && r2->ai_protocol == 0, "getaddrinfo without hints: one entry, type and protocol 0");
+        CHECK(WSAGetLastError() == 0, "getaddrinfo success clears the last error");
+        if (r2) freeaddrinfo(r2);
+        h2.ai_family = AF_INET; h2.ai_socktype = SOCK_STREAM; h2.ai_protocol = IPPROTO_UDP; r2 = NULL;
+        CHECK(getaddrinfo("localhost", NULL, &h2, &r2) == 0 && r2 && r2->ai_socktype == SOCK_STREAM && r2->ai_protocol == IPPROTO_UDP, "getaddrinfo keeps a mismatched type/protocol pair");
+        if (r2) freeaddrinfo(r2);
+        h2.ai_socktype = 0; h2.ai_protocol = IPPROTO_UDP; r2 = NULL;
+        CHECK(getaddrinfo("127.0.0.1", "53", &h2, &r2) == 0 && r2 && !r2->ai_next && r2->ai_socktype == 0 && r2->ai_protocol == IPPROTO_UDP
+              && ((struct sockaddr_in *)r2->ai_addr)->sin_port == htons(53), "getaddrinfo(protocol only)");
+        if (r2) freeaddrinfo(r2);
+        h2.ai_socktype = 999; h2.ai_protocol = 0; r2 = (void *)1;
+        CHECK(getaddrinfo("localhost", NULL, &h2, &r2) == WSAESOCKTNOSUPPORT && WSAGetLastError() == WSAESOCKTNOSUPPORT && r2 == NULL, "getaddrinfo(unknown socket type)");
+        /* an IPv6 literal in brackets, also with a port (failed with WSAHOST_NOT_FOUND) */
+        struct addrinfo *b1 = NULL, *b2 = NULL; struct in6_addr want; inet_pton(AF_INET6, "beef::cafe", &want);
+        CHECK(getaddrinfo("[beef::cafe]", NULL, NULL, &b1) == 0 && b1 && b1->ai_family == AF_INET6 && !memcmp(&((struct sockaddr_in6 *)b1->ai_addr)->sin6_addr, &want, 16), "getaddrinfo([v6])");
+        CHECK(getaddrinfo("[beef::cafe]:10239", NULL, NULL, &b2) == 0 && b2 && !memcmp(&((struct sockaddr_in6 *)b2->ai_addr)->sin6_addr, &want, 16), "getaddrinfo([v6]:port)");
+        if (b1) freeaddrinfo(b1);
+        if (b2) freeaddrinfo(b2);
+        h2.ai_socktype = 0; h2.ai_family = 0; h2.ai_flags = AI_NUMERICHOST; b1 = NULL;
+        CHECK(getaddrinfo("[beef::cafe", NULL, &h2, &b1) == WSAHOST_NOT_FOUND && getaddrinfo("beef::cafe]", NULL, &h2, &b1) == WSAHOST_NOT_FOUND, "getaddrinfo(unmatched bracket)");
+        h2.ai_family = AF_INET;
+        CHECK(getaddrinfo("[beef::cafe]", NULL, &h2, &b1) == WSAHOST_NOT_FOUND, "getaddrinfo([v6], AF_INET)");
+        /* "" is the own machine, "" as service is no service (both failed with WSAHOST_NOT_FOUND) */
+        ADDRINFOW *w1 = NULL, *w2 = NULL; char own[256] = "";
+        CHECK(GetAddrInfoW(L"", L"", NULL, &w1) == 0 && w1 && WSAGetLastError() == 0, "GetAddrInfoW(\"\", \"\")");
+        CHECK(GetAddrInfoW(NULL, L"", NULL, &w2) == 0 && w2 && w2->ai_addr && ((struct sockaddr_in *)w2->ai_addr)->sin_port == 0, "GetAddrInfoW(NULL, \"\") is the loopback address, port 0");
+        if (w2) FreeAddrInfoW(w2);
+        w2 = NULL;
+        gethostname(own, sizeof own);
+        struct addrinfo *o1 = NULL, *o2 = NULL;
+        CHECK(getaddrinfo(own, "", NULL, &o1) == 0 && getaddrinfo("", NULL, NULL, &o2) == 0 && o1 && o2 && o1->ai_family == o2->ai_family
+              && o1->ai_addrlen == o2->ai_addrlen && !memcmp(o1->ai_addr, o2->ai_addr, o1->ai_addrlen), "getaddrinfo(\"\") answers like the own name");
+        if (o1) freeaddrinfo(o1);
+        if (o2) freeaddrinfo(o2);
+        if (w1) FreeAddrInfoW(w1);
+        CHECK(GetAddrInfoW(NULL, NULL, NULL, &w2) == WSAHOST_NOT_FOUND && !w2, "GetAddrInfoW(NULL, NULL)");
+    }
     /* WSAAccept's condition function (it was ignored: CF_DEFER took the connection away and the next accept hung) */
     {
         SOCKET ls = socket(AF_INET, SOCK_STREAM, 0), c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0), a;

@@ -9,6 +9,11 @@ reports doubled buffer sizes), `addrinfo` (field order differs), `hostent` (shor
 no `FD_SETSIZE` limit), 32-bit `timeval`, `WSAPOLLFD` event bits, `getaddrinfo` flags and
 `EAI_*` codes, and `errno` → `WSAE*` (non-blocking `connect` reports `WSAEWOULDBLOCK`, as
 on Windows). New IPv6 sockets default to `IPV6_V6ONLY`, matching Windows.
+`getaddrinfo` hands the hints' socket type and protocol back as given (one entry per address, the host resolver is
+asked with one plain type), `""` is the own machine, `"[v6]"`/`"[v6]:port"` are literals. `WSAAccept` calls its condition
+function on a connection the host already accepted: CF_REJECT resets it, CF_DEFER keeps it on the listener for the next
+`accept`/`WSAAccept`. `SO_SNDBUF`/`SO_RCVBUF` read back as set; `SO_SNDBUF` 0 leaves the host buffer alone (Windows still
+takes a send whole). A failed `connect` can be repeated (the host's one-off `ECONNABORTED` is retried).
 One native reactor thread watches sockets with epoll for overlapped operations (events, IOCP,
 completion routines), `AcceptEx`/`ConnectEx`, `WSAEventSelect` and `WSAAsyncSelect`. Both select
 kinds share the network-event state (mask, events reported but not yet re-enabled by

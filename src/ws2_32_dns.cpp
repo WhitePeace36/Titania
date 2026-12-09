@@ -41,6 +41,9 @@ int tt_ws2::eai_to_wsa(int e)
 #ifdef EAI_NODATA
     case EAI_NODATA: return WSANO_DATA;
 #endif
+#ifdef EAI_ADDRFAMILY
+    case EAI_ADDRFAMILY: return WSAHOST_NOT_FOUND;   /* a literal of another family than the hints': no such host on Windows */
+#endif
     default: return WSANO_RECOVERY;
     }
 }
@@ -144,7 +147,7 @@ int tt_ws2::host_getaddrinfo(const char *node, const char *service, const addrin
     /* the own names: the adapters' addresses, as Windows answers them (bug: the Linux host's name was resolved first,
      * and /etc/hosts' "127.0.1.1 <hostname>" of Debian/Arch-style hosts made gethostbyname(own name) 127.0.1.1:
      * Guild Wars 2 logged "IpAddr: 127.0.1.1", a LAN host advertised loopback to its peers) */
-    if (node && *node && (!strcasecmp(node, tt_fp::dns_host_name().c_str()) || !strcasecmp(node, tt_fp::computer_name().c_str())))
+    if (node && (!*node || !strcasecmp(node, tt_fp::dns_host_name().c_str()) || !strcasecmp(node, tt_fp::computer_name().c_str())))   /* "" is the own machine too */
         return own_addresses(service, hints, res);
     return getaddrinfo(node, service, hints, res);
 }
@@ -161,18 +164,38 @@ static __attribute__((noinline, cold)) void trace_gai(const char *node, const ch
     if (r) tt_log("getaddrinfo(%s, %s) failed: %s (WSA %d)\n", node ? node : "(null)", service ? service : "(null)", gai_strerror(r), eai_to_wsa(r));
     else tt_log("getaddrinfo(%s, %s) -> %s\n", node ? node : "(null)", service ? service : "(null)", list);
 }
+/* Windows takes an IPv6 literal in brackets, also with a port after it (which it ignores): "[::1]", "[::1]:80" */
+static const char *unbracket(const char *node, char *buf, size_t cap)
+{
+    const char *end = node && node[0] == '[' ? strchr(node, ']') : nullptr;
+    size_t n = end ? (size_t)(end - node - 1) : 0;
+    in6_addr a;
+    if (!end || !n || n >= cap || (end[1] && end[1] != ':')) return node;
+    memcpy(buf, node + 1, n); buf[n] = 0;
+    return inet_pton(AF_INET6, buf, &a) == 1 ? buf : node;
+}
 /* TEB-free core: safe on gai_lookup's native pthread (never calls set_wsa / tt_teb). */
 static int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
     if (!out) return WSAEFAULT;
     *out = nullptr;
     if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
+    /* Windows does not check the hints' socket type against the protocol and expands nothing: one entry per
+     * address carrying the type and protocol asked for (0 when not given). The host resolver would reject odd
+     * pairs and answer once per socket type, so it gets one plain type and the result gets the caller's values. */
+    int type = hints ? hints->ai_socktype : 0, proto = hints ? hints->ai_protocol : 0;
+    if (type < 0 || type > 5 /* SOCK_SEQPACKET */) return WSAESOCKTNOSUPPORT;
     addrinfo h = {}, *res = nullptr;
-    if (hints) { h.ai_flags = ai_flags_from_win(hints->ai_flags); h.ai_family = family_from_win(hints->ai_family); h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
-    int r = host_getaddrinfo(node, service, hints ? &h : nullptr, &res);
+    if (hints) { h.ai_flags = ai_flags_from_win(hints->ai_flags); h.ai_family = family_from_win(hints->ai_family); }
+    h.ai_socktype = type == SOCK_DGRAM || (!type && proto == IPPROTO_UDP) ? SOCK_DGRAM : SOCK_STREAM;
+    char literal[INET6_ADDRSTRLEN];
+    node = unbracket(node, literal, sizeof literal);
+    if (service && !*service) service = "0";   /* "" is port 0 on Windows, also without a node (the loopback addresses) */
+    int r = host_getaddrinfo(node, service, &h, &res);
     if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) return eai_to_wsa(r);
     *out = convert_ai(res);
+    for (ws_addrinfo *a = *out; a; a = a->ai_next) { a->ai_socktype = type; a->ai_protocol = proto; }
     freeaddrinfo(res);
     return 0;
 }
@@ -180,7 +203,7 @@ static WINAPI int tt_getaddrinfo(const char *node, const char *service, const ws
 {
     if (not_started()) return WSANOTINITIALISED;
     int r = getaddrinfo_core(node, service, hints, out);
-    if (r) set_wsa(r);
+    set_wsa(r);   /* 0 on success, as Windows */
     return r;
 }
 static WINAPI void tt_freeaddrinfo(ws_addrinfo *a) { while (a) { ws_addrinfo *n = a->ai_next; free(a); a = n; } }
@@ -215,7 +238,7 @@ static WINAPI int tt_GetAddrInfoW(LPCWSTR node, LPCWSTR service, const ws_addrin
 {
     if (not_started()) return WSANOTINITIALISED;
     int r = getaddrinfow_core(node, service, hints, out);
-    if (r) set_wsa(r);
+    set_wsa(r);   /* 0 on success, as Windows */
     return r;
 }
 static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { while (a) { ws_addrinfow *n = a->ai_next; free(a); a = n; } }
@@ -754,10 +777,13 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (!result) { set_wsa(WSAEINVAL); return WSAEINVAL; }
     if (!ov) {
         int r = gai_ex(name, service, hints, result);
-        if (r) set_wsa(r);
+        set_wsa(r);   /* 0 on success, as Windows */
         return r;
     }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return WSAEFAULT; }
+    if (cb && ov->hEvent) { set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
+    if (!name && !service) { *result = nullptr; set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
+    ov->Pointer = result;   /* as Windows leaves it */
     gai_req *q = new gai_req();
     q->has_name = name; q->has_service = service; q->has_hints = hints;
     if (name) q->name = (const char16_t *)name;

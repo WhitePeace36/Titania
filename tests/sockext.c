@@ -1297,22 +1297,23 @@ static void addrinfo_ex(void)
     int rr = GetAddrInfoExOverlappedResult(&wov);
     CHECK((cr == 0 && rr == WSA_E_CANCELLED && !wr) || (rr == 0 && wr));
     if (wr) FreeAddrInfoExW(wr);
-    /* GetAddrInfoExW with a completion routine MUST NOT touch ov->hEvent (neither reset nor signal it) */
+    /* GetAddrInfoExW takes a completion routine or an event, not both (documented; Windows answers WSAEINVAL and
+     * starts nothing. Titania ran the lookup and this test expected that) */
     gai_cb_done = CreateEventW(NULL, TRUE, FALSE, NULL);
-    HANDLE ctx_ev = CreateEventW(NULL, TRUE, FALSE, NULL);   /* unsignaled: must stay unsignaled */
+    HANDLE ctx_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     OVERLAPPED cbov = { 0 }; cbov.hEvent = ctx_ev;
-    wr = NULL; gai_cb_err = 999; gai_cb_ov = NULL;
+    wr = (void *)1; gai_cb_err = 999; gai_cb_ov = NULL;
+    CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, &to, &cbov, on_gai_done, NULL) == WSAEINVAL && WSAGetLastError() == WSAEINVAL);
+    CHECK(WaitForSingleObject(gai_cb_done, 100) == WAIT_TIMEOUT && WaitForSingleObject(ctx_ev, 0) == WAIT_TIMEOUT && gai_cb_err == 999);
+    memset(&cbov, 0, sizeof cbov); wr = NULL;
     CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, &to, &cbov, on_gai_done, NULL) == WSA_IO_PENDING);
     CHECK(WaitForSingleObject(gai_cb_done, 5000) == WAIT_OBJECT_0 && gai_cb_err == 0 && gai_cb_ov == &cbov && wr);
-    CHECK(WaitForSingleObject(ctx_ev, 50) == WAIT_TIMEOUT);   /* completion routine did NOT signal hEvent */
+    CHECK(cbov.Pointer == &wr && cbov.hEvent == NULL);   /* the OVERLAPPED names the result pointer */
     if (wr) FreeAddrInfoExW(wr);
-    /* Also with signaled ctx_ev: completion routine MUST NOT reset it */
-    SetEvent(ctx_ev); ResetEvent(gai_cb_done);
-    memset(&cbov, 0, sizeof cbov); cbov.hEvent = ctx_ev; wr = NULL;
-    CHECK(GetAddrInfoExW(L"127.0.0.1", NULL, NS_ALL, NULL, &wh, &wr, &to, &cbov, on_gai_done, NULL) == WSA_IO_PENDING);
-    CHECK(WaitForSingleObject(ctx_ev, 0) == WAIT_OBJECT_0);   /* not reset when completion routine given */
-    CHECK(WaitForSingleObject(gai_cb_done, 5000) == WAIT_OBJECT_0 && gai_cb_err == 0 && wr);
-    if (wr) FreeAddrInfoExW(wr);
+    /* nothing to look up fails at once, also with an OVERLAPPED: no event, no completion */
+    memset(&cbov, 0, sizeof cbov); cbov.hEvent = ctx_ev; wr = (void *)1;
+    CHECK(GetAddrInfoExW(NULL, NULL, NS_ALL, NULL, NULL, &wr, NULL, &cbov, NULL, NULL) == WSAHOST_NOT_FOUND && wr == NULL);
+    CHECK(WaitForSingleObject(ctx_ev, 100) == WAIT_TIMEOUT);
     CloseHandle(ctx_ev); CloseHandle(gai_cb_done);
     /* Audit Critical #3: failed async GetAddrInfoExW on native gai_lookup pthread must NOT touch TEB / SIGSEGV */
     {
