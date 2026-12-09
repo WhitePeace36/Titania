@@ -4,7 +4,7 @@
 # The Wine checkout ($WTEST_WINE) is only read: an out-of-tree mingw configure in $WTEST_OUT/wine-build, then
 # only the <dll>_test.exe targets (make pulls in the tools, import libraries, IDL headers and helper DLLs they need).
 # Wine's tests are LGPL: sources and binaries stay outside this repository.
-set -e
+set -eu
 G=$(cd "$(dirname "$0")" && pwd)
 WINE=${WTEST_WINE:-$HOME/Projects/titania-deps/wine-upstream/src}
 OUT=${WTEST_OUT:-$HOME/.cache/titania-wtest}
@@ -21,6 +21,8 @@ for d in "$@"; do
     [ -d "$WINE/dlls/$d/tests" ] || { echo "skipped $d: no dlls/$d/tests in Wine" >&2; continue; }
     for a in x86_64 i386; do targets="$targets dlls/$d/tests/$a-windows/${d}_test.exe"; done
 done
+# an empty list would make the default target: all of Wine
+[ -n "$targets" ] || { echo "nothing to build" >&2; exit 1; }
 # -k: one DLL that does not build must not cost the others
 nice -n 10 make -k -j"${WTEST_JOBS:-4}" $targets > "$OUT/make.log" 2>&1 || echo "make reported errors: $OUT/make.log" >&2
 for t in $targets; do [ -f "$t" ] && echo "built   $OUT/wine-build/$t" || echo "MISSING $t"; done

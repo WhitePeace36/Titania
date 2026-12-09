@@ -34,6 +34,7 @@ gen/wtest/run.py compare OLD/results-x86_64.tsv DIR/results-x86_64.tsv       # r
 
 - Wine's tests are LGPL and stay outside the repository: `build.sh` configures the Wine checkout (`WTEST_WINE`)
   out of tree with mingw in `WTEST_OUT` (default `~/.cache/titania-wtest`) and builds only the test executables.
+  `build.sh` and `run.py` must see the same `WTEST_OUT`.
 - One process per unit with `WINETEST_PLATFORM=windows`: `todo_wine` is off, so a failure is a difference from
   Windows, not from Wine. Each unit runs in a bwrap sandbox (read-only host, tmpfs prefix, no network, private
   headless Weston, lavapipe) with a timeout; results are `results-<arch>.tsv`, `summary-<arch>.md` and one
