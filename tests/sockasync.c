@@ -171,7 +171,7 @@ static void extensions(void)
     {   /* topic 580: WSAEnumNetworkEvents writes the error codes of the events it reports only (all ten were zeroed) */
         SOCKET u = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in ub = { 0 }; ub.sin_family = AF_INET; ub.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         WSAEVENT ue = WSACreateEvent(); WSANETWORKEVENTS ne; memset(&ne, 0xAB, sizeof ne);
-        CHECK(!bind(u, (struct sockaddr *)&ub, sizeof ub) && !WSAEventSelect(u, ue, FD_READ | FD_WRITE) && !WSAEnumNetworkEvents(u, ue, &ne));
+        CHECK(!bind(u, (struct sockaddr *)&ub, sizeof ub) && !WSAEventSelect(u, ue, FD_READ | FD_WRITE) && WaitForSingleObject(ue, 3000) == WAIT_OBJECT_0 && !WSAEnumNetworkEvents(u, ue, &ne));
         CHECK(ne.lNetworkEvents == FD_WRITE && ne.iErrorCode[FD_WRITE_BIT] == 0 && ne.iErrorCode[FD_READ_BIT] == (int)0xABABABAB && ne.iErrorCode[FD_CLOSE_BIT] == (int)0xABABABAB);
         CHECK(WSAEnumNetworkEvents(u, ue, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
         closesocket(u); WSACloseEvent(ue);
