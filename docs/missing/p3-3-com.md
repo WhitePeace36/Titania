@@ -125,7 +125,7 @@ Titania: [src/oleaut32_var.cpp](https://github.com/WhitePeace36/Titania/blob/be3
 
 **Documented by Microsoft, only a stub or absent in Wine (rarely used) (1)**
 
-- [x] `OleLoadPictureFileEx` · oleaut32 · **missing** → [src/oleaut32_var.cpp](https://github.com/WhitePeace36/Titania/blob/be3ccd73/src/oleaut32_var.cpp) · Wine: stub · [Microsoft docs](https://learn.microsoft.com/en-us/windows/win32/api/olectl/nf-olectl-oleloadpicturefileex) · `WINOLECTLAPI OleLoadPictureFileEx( VARIANT varFilename, DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags, IDispatch **ppdispPicture );`
+- [x] `OleLoadPictureFileEx` · oleaut32 · **missing** → [src/oleaut32_var.cpp](https://github.com/WhitePeace36/Titania/blob/be3ccd73/src/oleaut32_var.cpp) · Wine: stub · [Microsoft docs](https://learn.microsoft.com/en-us/windows/win32/api/olectl/nf-olectl-oleloadpicturefileex) · `WINOLECTLAPI OleLoadPictureFileEx( VARIANT varFilename, DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags, IDispatch **ppdispPicture );` · partial: xSizeDesired/ySizeDesired and the LP_* flags are ignored (loads as OleLoadPictureFile)
 
 **Neither documented nor implemented in Wine (internal, legacy) (26)**
 
