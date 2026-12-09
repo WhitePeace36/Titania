@@ -193,9 +193,17 @@ static std::u16string ansi_to_u16(const std::string &a)
 static std::string u16_to_ansi(const std::u16string &w)
 {
     if (w.empty()) return {};
-    tt::U8 u8(reinterpret_cast<const WCHAR *>(w.c_str()));
-    return std::string(u8.c_str());
+    tt::A8 a8(reinterpret_cast<const WCHAR *>(w.c_str()));
+    return a8.c_str() ? std::string(a8.c_str()) : std::string();
 }
+
+struct GuestScratch {
+    void *p;
+    explicit GuestScratch(size_t n) : p(tt_heap_alloc(n, true)) {}
+    ~GuestScratch() { if (p) tt_heap_free(p); }
+    GuestScratch(const GuestScratch &) = delete;
+    GuestScratch &operator=(const GuestScratch &) = delete;
+};
 
 static WCHAR *local_dup_wstr(const std::u16string &s)
 {
@@ -409,13 +417,6 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
         }
     }
 
-    token *imp = thread_token(tt_current());
-    if (!imp) {
-        tt_set_last_error(ERR_NO_IMPERSONATION_TOKEN_);
-        return FALSE;
-    }
-    token_unref(imp);
-
     typedef BOOL (WINAPI *acbt_t)(SD_ *, void *, HANDLE, DWORD, OBJECT_TYPE_LIST_ *, DWORD,
                                   const GENERIC_MAPPING_ *, void *, DWORD *, DWORD *, BOOL *);
     auto acbt = lookup_api<acbt_t>("advapi32", "AccessCheckByType");
@@ -423,15 +424,22 @@ static BOOL access_check_by_type_audit_alarm_impl(const SD_ *sd, void *self_sid,
         tt_set_last_error(ERR_CALL_NOT_IMPL_);
         return FALSE;
     }
-    BYTE priv_buf[512] = {};
-    DWORD priv_len = sizeof(priv_buf);
+    /* Allocate priv_buf + priv_len on guest heap so tt_probe_write_range (<= tt_probe_user_max()) succeeds on non-LAA i386. */
+    GuestScratch scratch(512 + sizeof(DWORD));
+    if (!scratch.p) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return FALSE;
+    }
+    BYTE *priv_buf = reinterpret_cast<BYTE *>(scratch.p);
+    DWORD *priv_len = reinterpret_cast<DWORD *>(priv_buf + 512);
+    *priv_len = 512;
     BOOL ok = acbt(const_cast<SD_ *>(sd), self_sid, (HANDLE)(LONG_PTR)-5 /* NtCurrentThreadToken */,
-                   desired, list, nlist, mapping, priv_buf, &priv_len, granted, access_status);
+                   desired, list, nlist, mapping, priv_buf, priv_len, granted, access_status);
     if (ok) *gen_on_close = FALSE;
     return ok;
 }
 
-static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h, bool require_thread_imp,
+static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h,
                                                const SD_ *sd, void *self_sid, DWORD desired,
                                                DWORD audit_type, DWORD flags,
                                                const OBJECT_TYPE_LIST_ *list, DWORD nlist,
@@ -467,19 +475,19 @@ static BOOL access_check_by_type_rl_audit_impl(HANDLE tok_h, bool require_thread
             return FALSE;
         }
     }
-    if (require_thread_imp) {
-        token *imp = thread_token(tt_current());
-        if (!imp) {
-            tt_set_last_error(ERR_NO_IMPERSONATION_TOKEN_);
-            return FALSE;
-        }
-        token_unref(imp);
+    /* Allocate priv_buf, priv_len, and nt_st on guest heap so tt_probe_write_range succeeds on non-LAA i386. */
+    size_t scratch_sz = 512 + sizeof(ULONG) + (size_t)nlist * sizeof(NTSTATUS_S);
+    GuestScratch scratch(scratch_sz);
+    if (!scratch.p) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_);
+        return FALSE;
     }
-    BYTE priv_buf[512] = {};
-    ULONG priv_len = sizeof(priv_buf);
-    std::vector<NTSTATUS_S> nt_st(nlist, 0);
+    BYTE *priv_buf = reinterpret_cast<BYTE *>(scratch.p);
+    ULONG *priv_len = reinterpret_cast<ULONG *>(priv_buf + 512);
+    *priv_len = 512;
+    NTSTATUS_S *nt_st = reinterpret_cast<NTSTATUS_S *>(priv_buf + 512 + sizeof(ULONG));
     NTSTATUS_S st = nt_access_check_result_list(sd, self_sid, tok_h, desired, list, nlist, mapping,
-                                                priv_buf, &priv_len, granted_list, nt_st.data());
+                                                priv_buf, priv_len, granted_list, nt_st);
     if (st != 0) {
         tt_set_last_error(ntstatus_to_win32_sec((NTSTATUS)st));
         return FALSE;
@@ -548,7 +556,7 @@ static WINAPI BOOL tt_AccessCheckByTypeResultListAndAuditAlarmW(const WCHAR *sub
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    return access_check_by_type_rl_audit_impl((HANDLE)(LONG_PTR)-5, true, sd, self_sid, desired,
+    return access_check_by_type_rl_audit_impl((HANDLE)(LONG_PTR)-5, sd, self_sid, desired,
                                               audit_type, flags, list, nlist, mapping,
                                               granted_list, status_list, gen_on_close);
 }
@@ -569,7 +577,7 @@ static WINAPI BOOL tt_AccessCheckByTypeResultListAndAuditAlarmA(const char *subs
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    return access_check_by_type_rl_audit_impl((HANDLE)(LONG_PTR)-5, true, sd, self_sid, desired,
+    return access_check_by_type_rl_audit_impl((HANDLE)(LONG_PTR)-5, sd, self_sid, desired,
                                               audit_type, flags, list, nlist, mapping,
                                               granted_list, status_list, gen_on_close);
 }
@@ -591,7 +599,7 @@ static WINAPI BOOL tt_AccessCheckByTypeResultListAndAuditAlarmByHandleW(const WC
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    return access_check_by_type_rl_audit_impl(client_token, false, sd, self_sid, desired,
+    return access_check_by_type_rl_audit_impl(client_token, sd, self_sid, desired,
                                               audit_type, flags, list, nlist, mapping,
                                               granted_list, status_list, gen_on_close);
 }
@@ -613,7 +621,7 @@ static WINAPI BOOL tt_AccessCheckByTypeResultListAndAuditAlarmByHandleA(const ch
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    return access_check_by_type_rl_audit_impl(client_token, false, sd, self_sid, desired,
+    return access_check_by_type_rl_audit_impl(client_token, sd, self_sid, desired,
                                               audit_type, flags, list, nlist, mapping,
                                               granted_list, status_list, gen_on_close);
 }
@@ -1128,7 +1136,8 @@ static bool parent_object_path(const std::u16string &path, int obj_type, std::u1
     return false;
 }
 
-static bool acl_has_inheritable_match(const ACL_ *parent_acl, const BYTE *child_ace, bool is_container)
+static bool acl_has_inheritable_match(const ACL_ *parent_acl, const BYTE *child_ace,
+                                      bool is_container, size_t depth)
 {
     if (!parent_acl || !acl_ok(parent_acl)) return false;
     BYTE ctype = child_ace[0];
@@ -1140,7 +1149,10 @@ static bool acl_has_inheritable_match(const ACL_ *parent_acl, const BYTE *child_
     for (WORD i = 0; i < parent_acl->AceCount; i++) {
         WORD sz = 0;
         memcpy(&sz, p + 2, 2);
-        if (sz < 16) break;
+        if (sz < 4) break;
+        if (sz < 16) { p += sz; continue; }
+        /* NO_PROPAGATE_INHERIT_ACE (0x04) stops propagation after the immediate child (depth 0). */
+        if (depth > 0 && (p[1] & 0x04u)) { p += sz; continue; }
         if (p[0] == ctype && (p[1] & need_flag) && sid_valid(p + 8) && sid_eq(p + 8, csid))
             return true;
         p += sz;
@@ -1246,7 +1258,7 @@ static DWORD get_inheritance_source_impl(const C *obj_name, int obj_type, DWORD 
             for (size_t d = 0; d < ancestors.size(); d++) {
                 if (!ancestors[d].acl_bytes.empty()) {
                     const ACL_ *pa = reinterpret_cast<const ACL_ *>(ancestors[d].acl_bytes.data());
-                    if (acl_has_inheritable_match(pa, p, container != FALSE)) {
+                    if (acl_has_inheritable_match(pa, p, container != FALSE, d)) {
                         found_gap = (LONG)(d + 1);
                         found_name = &ancestors[d].name;
                         break;
@@ -1468,6 +1480,7 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
     std::vector<BYTE> deny_aces, allow_aces;
     WORD deny_cnt = 0, allow_cnt = 0;
     ULONG total_seen = 0;
+    size_t ace_bytes = 0;
 
     for (ULONG p = 0; p < hdr.cEntries; p++) {
         ACTRL_PROPERTY_ENTRY_S_<C, T> pe = {};
@@ -1492,6 +1505,9 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
             if (!resolve_trustee_sid<C, T>(&en.Trustee, s)) return ERR_INVALID_PARAMETER_;
             DWORD slen = sid_len(s.b);
             WORD ace_sz = (WORD)(8u + slen);
+            /* Bound total ACL bytes to 16-bit ACL::AclSize limit before make_acl(). */
+            if (sizeof(ACL_) + ace_bytes + ace_sz > 0xFFF8u) return ERR_INVALID_ACL_;
+            ace_bytes += ace_sz;
             BYTE flags = (BYTE)(en.Inheritance & 0x1Fu);
             BYTE ace_type = 0;
             if (!is_sacl) {
@@ -1516,7 +1532,16 @@ static DWORD alist_to_acl(const ACTRL_ALIST_S_<C, T> *alist, bool is_sacl,
 
     std::vector<BYTE> all = std::move(deny_aces);
     all.insert(all.end(), allow_aces.begin(), allow_aces.end());
+    if (all.size() > 0xFFFFu - sizeof(ACL_)) return ERR_INVALID_ACL_;
+    bool saved_ovf = tt_sec::acl_overflow;
+    tt_sec::acl_overflow = false;
     acl_out = make_acl(all, (WORD)(deny_cnt + allow_cnt), 2);
+    bool ovf = tt_sec::acl_overflow;
+    tt_sec::acl_overflow = saved_ovf;
+    if (ovf) {
+        acl_out.clear();
+        return ERR_INVALID_ACL_;
+    }
     return ERR_SUCCESS_;
 }
 
@@ -1998,7 +2023,10 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
         target_idx = props.size() - 1;
     }
 
-    MergedProp &tp = props[target_idx];
+    /* Resolve all incoming entries first so SET_ACCESS only replaces old_list entries
+     * and never wipes earlier entries from the same in_entries batch. */
+    std::vector<MergedEntry> batch;
+    batch.reserve(c_entries);
     for (ULONG i = 0; i < c_entries; i++) {
         ACTRL_ACCESS_ENTRY_S_<C, T> en = {};
         memcpy(&en, &in_entries[i], sizeof en);
@@ -2017,14 +2045,22 @@ static DWORD set_entries_in_alist_impl(ULONG c_entries, const ACTRL_ACCESS_ENTRY
             else if (access_mode == 6 /* SET_AUDIT_FAILURE */) me.fAccessFlags = ACTRL_AUDIT_FAILURE_;
             else me.fAccessFlags = en.fAccessFlags ? en.fAccessFlags : ACTRL_AUDIT_SUCCESS_;
         }
-        if (access_mode == 4 /* REVOKE_ACCESS */ || access_mode == 2 /* SET_ACCESS */) {
-            tp.entries.erase(
-                std::remove_if(tp.entries.begin(), tp.entries.end(),
-                               [&](const MergedEntry &x) { return sid_eq(x.sid.b, me.sid.b); }),
-                tp.entries.end());
-            if (access_mode == 4) continue;
-        }
-        tp.entries.push_back(me);
+        batch.push_back(me);
+    }
+
+    MergedProp &tp = props[target_idx];
+    if (access_mode == 4 /* REVOKE_ACCESS */ || access_mode == 2 /* SET_ACCESS */) {
+        tp.entries.erase(
+            std::remove_if(tp.entries.begin(), tp.entries.end(),
+                           [&](const MergedEntry &x) {
+                               for (const auto &b : batch)
+                                   if (sid_eq(x.sid.b, b.sid.b)) return true;
+                               return false;
+                           }),
+            tp.entries.end());
+    }
+    if (access_mode != 4 /* REVOKE_ACCESS */) {
+        for (const auto &me : batch) tp.entries.push_back(me);
     }
 
     using ALIST  = ACTRL_ALIST_S_<C, T>;

@@ -210,15 +210,15 @@ int main(void)
         DWORD granted = 0, granted_arr[2] = {0, 0}, status_arr[2] = {99, 99};
         BOOL access_st = FALSE, gen_close = TRUE;
 
-        /* Without thread impersonation: ERROR_NO_IMPERSONATION_TOKEN (1309) */
+        /* Without thread impersonation: ERROR_NO_TOKEN (1008) */
         SetLastError(0);
         CHECK(!pAcW(L"Sub", NULL, L"ObjType", L"ObjName", sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, &granted, &access_st, &gen_close),
               "AcW without impersonation fails");
-        CHECK(GetLastError() == ERROR_NO_IMPERSONATION_TOKEN, "AcW no-imp error=%lu", GetLastError());
+        CHECK(GetLastError() == ERROR_NO_TOKEN, "AcW no-token error=%lu", GetLastError());
         SetLastError(0);
         CHECK(!pRlA("Sub", NULL, "ObjType", "ObjName", sd, NULL, 0x00020000, AuditEventObjectAccess, 0, otl, 2, &gm, FALSE, granted_arr, status_arr, &gen_close),
               "RlA without impersonation fails");
-        CHECK(GetLastError() == ERROR_NO_IMPERSONATION_TOKEN, "RlA no-imp error=%lu", GetLastError());
+        CHECK(GetLastError() == ERROR_NO_TOKEN, "RlA no-token error=%lu", GetLastError());
 
         /* Bad pointer probes */
         CHECK(!pAcW((LPCWSTR)bad_page, NULL, NULL, NULL, sd, NULL, 0x00020000, AuditEventObjectAccess, 0, NULL, 0, &gm, FALSE, &granted, &access_st, &gen_close), "AcW bad subsys");
@@ -553,6 +553,18 @@ int main(void)
         CHECK(pSealW(1, &entW, REVOKE_ACCESS, NULL, accW2, &accW3) == ERROR_SUCCESS && accW3 != NULL &&
               accW3->pPropertyAccessList[0].pAccessEntryList->cEntries == 0, "SetEntriesInAccessListW revoke");
 
+        /* R1 Minor 3 regression: SET_ACCESS with 2 same-SID entries in one batch keeps both & replaces old */
+        ACTRL_ACCESS_ENTRYW batchW[2] = { entW, entW };
+        batchW[0].Access = FILE_GENERIC_READ;
+        batchW[1].Access = FILE_GENERIC_EXECUTE;
+        PACTRL_ACCESSW accBatch = NULL;
+        CHECK(pSealW(2, batchW, SET_ACCESS, NULL, accW1, &accBatch) == ERROR_SUCCESS && accBatch != NULL &&
+              accBatch->pPropertyAccessList[0].pAccessEntryList->cEntries == 2 &&
+              accBatch->pPropertyAccessList[0].pAccessEntryList->pAccessList[0].Access == FILE_GENERIC_READ &&
+              accBatch->pPropertyAccessList[0].pAccessEntryList->pAccessList[1].Access == FILE_GENERIC_EXECUTE,
+              "SetEntriesInAccessListW SET_ACCESS same-SID batch preserves both entries");
+        if (accBatch) LocalFree(accBatch);
+
         ACTRL_ACCESS_ENTRYA entA = {0};
         entA.Trustee.TrusteeForm = TRUSTEE_IS_NAME;
         entA.Trustee.ptstrName = (LPSTR)"Everyone";
@@ -611,6 +623,29 @@ int main(void)
               "ConvertSecurityDescriptorToAccessNamedA");
         if (rtAccA) LocalFree(rtAccA);
         if (rtOwA) LocalFree(rtOwA);
+
+        /* R1 M1 regression: >64 KiB ACL in ConvertAccessToSecurityDescriptorW fails cleanly without poisoning later ops */
+        {
+            const ULONG big_n = 3500;
+            ACTRL_ACCESS_ENTRYW *big_ent = (ACTRL_ACCESS_ENTRYW *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, big_n * sizeof(ACTRL_ACCESS_ENTRYW));
+            CHECK(big_ent != NULL, "alloc big_ent");
+            if (big_ent) {
+                for (ULONG bi = 0; bi < big_n; bi++) big_ent[bi] = entW;
+                ACTRL_ACCESS_ENTRY_LISTW big_el = { big_n, big_ent };
+                ACTRL_PROPERTY_ENTRYW big_pe = { NULL, &big_el, 0 };
+                ACTRL_ACCESSW big_al = { 1, &big_pe };
+                PSECURITY_DESCRIPTOR big_sd = (PSECURITY_DESCRIPTOR)(ULONG_PTR)1;
+                SetLastError(SENTINEL_ERR);
+                CHECK(pCa2SdW(&big_al, NULL, NULL, NULL, &big_sd) == ERROR_INVALID_ACL && big_sd == NULL &&
+                      GetLastError() == SENTINEL_ERR, "M1 >64KiB alist_to_acl fails cleanly with ERROR_INVALID_ACL");
+                HeapFree(GetProcessHeap(), 0, big_ent);
+            }
+            /* Verify subsequent SD operation on same thread is NOT poisoned by acl_overflow */
+            PSECURITY_DESCRIPTOR ok_sd = NULL;
+            CHECK(pCa2SdW(accW1, NULL, L"Everyone", NULL, &ok_sd) == ERROR_SUCCESS && ok_sd != NULL && IsValidSecurityDescriptor(ok_sd),
+                  "M1 post-overflow ConvertAccessToSecurityDescriptorW still succeeds");
+            if (ok_sd) LocalFree(ok_sd);
+        }
 
         LocalFree(msdW);
         LocalFree(msdA);
