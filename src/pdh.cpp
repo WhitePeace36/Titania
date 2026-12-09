@@ -39,6 +39,7 @@
 
 extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit); /* ntdll_sysinfo.cpp */
 
+extern std::vector<DWORD> tt_visible_pids(void);   /* proclist.cpp: the processes every enumeration reports */
 namespace {
 
 typedef LONG PDH_STATUS;
@@ -873,14 +874,10 @@ std::vector<proc_info> enumerate_procs(bool include_details, size_t max_procs = 
             out.push_back(std::move(self_pi));
         }
     }
-    DIR *d = opendir("/proc");
-    if (!d) return out;
-    struct dirent *de;
-    while ((de = readdir(d)) != nullptr && out.size() < max_procs) {
-        if (!isdigit((unsigned char)de->d_name[0])) continue;
-        char *end = nullptr;
-        long pid = strtol(de->d_name, &end, 10);
-        if (!end || *end != 0 || pid <= 0 || pid == (long)self_pid) continue;
+    /* the other processes a program can see (proclist.cpp). Bug (topic 581): every process of the host was an instance */
+    for (DWORD pid : tt_visible_pids()) {
+        if (out.size() >= max_procs) break;
+        if (pid == (DWORD)self_pid) continue;
         proc_info pi;
         if (!read_single_proc((pid_t)pid, pi, false)) continue;
         std::string lower = pi.name;
@@ -889,7 +886,6 @@ std::vector<proc_info> enumerate_procs(bool include_details, size_t max_procs = 
         if (idx > 0) pi.name += "#" + std::to_string(idx);
         out.push_back(std::move(pi));
     }
-    closedir(d);
     return out;
 }
 

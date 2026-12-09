@@ -1714,7 +1714,10 @@ static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
 static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
 {
     if (pid == (DWORD)getpid()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    HANDLE hp = pid ? tt_spawn_open(pid) : NULL;
+    extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 1 = a Windows process, 2 = listed but protected */
+    int scope = tt_process_scope(pid);
+    if (scope == 2) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    HANDLE hp = scope ? tt_spawn_open(pid) : NULL;
     if (!hp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!TT_64 && tt_process_is_32bit(hp) == 0) { tt_handle_close(hp); tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
     if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_handle_close(hp); tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }

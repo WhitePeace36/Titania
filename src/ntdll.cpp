@@ -41,6 +41,7 @@
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 std::vector<tt_procinfo> tt_proclist(void);          /* proclist.cpp */
+std::vector<tt_procinfo> tt_visible_processes(void);
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 namespace {
@@ -1528,11 +1529,10 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, main_start });
             procs.push_back(std::move(self_p));
         }
-        bool have_parent = (!self_ppid || self_ppid == self_pid);
-        std::vector<tt_procinfo> plist = tt_proclist();
+        /* the others a program can see (proclist.cpp: the prefix's, and the host parent of a top-level process) */
+        std::vector<tt_procinfo> plist = tt_visible_processes();
         for (const tt_procinfo &pi : plist) {
             if (pi.pid == self_pid) continue;
-            if (pi.pid == self_ppid) have_parent = true;
             proc_rec pr = { pi.pid, pi.ppid, 0, base_u16(wide(pi.image.c_str())), {} };
             if (pr.name.empty()) pr.name = u"titania.exe";
             char pbuf[64];
@@ -1553,45 +1553,6 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             }
             if (!pr.handles) pr.handles = 1;
             procs.push_back(std::move(pr));
-        }
-        /* Live non-Titania immediate parent (e.g., Steam/reaper): synthesize one minimal entry so
-         * process-tree walkers correlating InheritedFromUniqueProcessId find the parent PID. */
-        if (!have_parent && kill((pid_t)self_ppid, 0) == 0) {
-            extern WCHAR *tt_process_image_path(DWORD pid);
-            if (WCHAR *img = tt_process_image_path(self_ppid)) {
-                char pbuf[64], stbuf[512];
-                char state = 0; int gppid = 0;
-                snprintf(pbuf, sizeof pbuf, "/proc/%u/stat", (unsigned)self_ppid);
-                if (FILE *sf = fopen(pbuf, "r")) {
-                    size_t nr = fread(stbuf, 1, sizeof stbuf - 1, sf);
-                    fclose(sf);
-                    stbuf[nr] = '\0';
-                    if (const char *rp = strrchr(stbuf, ')'); rp && rp[1] == ' ')
-                        sscanf(rp + 2, "%c %d", &state, &gppid);
-                }
-                if (state != 'Z') {
-                    proc_rec pr = { self_ppid, gppid > 0 ? (DWORD)gppid : 0, 0, base_u16((const char16_t *)img), {} };
-                    if (pr.name.empty()) pr.name = u"parent";
-                    snprintf(pbuf, sizeof pbuf, "/proc/%u/task", (unsigned)self_ppid);
-                    if (DIR *td = opendir(pbuf)) {
-                        while (struct dirent *e = readdir(td)) {
-                            if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
-                            unsigned long tid = strtoul(e->d_name, nullptr, 10);
-                            if (tid) pr.threads.push_back({ (DWORD)tid, fallback_start });
-                        }
-                        closedir(td);
-                    }
-                    if (pr.threads.empty()) pr.threads.push_back({ self_ppid, fallback_start });
-                    snprintf(pbuf, sizeof pbuf, "/proc/%u/fd", (unsigned)self_ppid);
-                    if (DIR *fd = opendir(pbuf)) {
-                        while (struct dirent *e = readdir(fd)) if (e->d_name[0] >= '0' && e->d_name[0] <= '9') pr.handles++;
-                        closedir(fd);
-                    }
-                    if (!pr.handles) pr.handles = 1;
-                    procs.push_back(std::move(pr));
-                }
-                free(img);
-            }
         }
 
         ULONG total = 0;
@@ -2602,7 +2563,7 @@ static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[N
         obj_cnt[0] = std::max(obj_cnt[0], (ULONG)NT_OBJECT_TYPE_COUNT);
     int pidx = find_obj_type_index("Process");
     if (pidx >= 0 && (only_idx < 0 || only_idx == pidx)) {
-        ULONG lp = (ULONG)tt_proclist().size();
+        ULONG lp = (ULONG)tt_visible_processes().size();
         if (lp < 1) lp = 1;
         obj_cnt[pidx] = std::max(obj_cnt[pidx], lp);
     }
@@ -5336,7 +5297,8 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
     if (buf->ViewBaseClient != buf || buf->ViewSize < sizeof(RTL_DEBUG_INFO_)) return ST_INVALID_PARAMETER;
     ULONG self_pid = (ULONG)getpid();
     if (pid != 0 && pid != self_pid) {
-        if (pid > 0x7FFFFFFFu || (kill((pid_t)pid, 0) != 0 && errno == ESRCH))
+        extern int tt_process_scope(DWORD pid);   /* proclist.cpp */
+        if (!tt_process_scope(pid))
             return (NTSTATUS_)0xC000000B; /* STATUS_INVALID_CID */
         return ST_ACCESS_DENIED;
     }

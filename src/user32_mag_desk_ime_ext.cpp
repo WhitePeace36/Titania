@@ -1200,7 +1200,8 @@ static WINAPI NTSTATUS tt_CheckProcessSession(DWORD dwProcessId)
     DWORD saved_err = tt_get_last_error();
     DWORD self = current_pid();
     if (dwProcessId != self) {
-        if (kill((pid_t)dwProcessId, 0) != 0 && errno != EPERM) {
+        extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
+        if (!tt_process_scope(dwProcessId)) {
             tt_set_last_error(saved_err);
             return U32_STATUS_INVALID_CID;
         }

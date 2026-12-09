@@ -1574,10 +1574,14 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
     extern HANDLE tt_spawn_open_access(DWORD pid, DWORD access);
     if (!pid || (int32_t)pid < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if ((pid_t)pid != getpid() && kill((pid_t)pid, 0) < 0 && errno == ESRCH) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return NULL;
-    }
+    /* Only a process a program can see has an id (proclist.cpp: tt_process_scope); a child of ours also before it
+     * registered there. Bug (topic 581): every live pid of the host opened, an anti-cheat's pid sweep found hundreds
+     * of "hidden" processes. The host parent lists but is protected, as Windows' system processes are. */
+    extern int tt_process_scope(DWORD pid);
+    DWORD child_il;
+    int scope = tt_process_scope(pid);
+    if (!scope && !tt_spawn_child_il((pid_t)pid, &child_il)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (scope == 2) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     DWORD rights = tt_process_rights(a);
     if (rights == TT_PROCESS_ACCESS_TRACKED || !tt_open_process_mic((pid_t)pid, &rights, (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0)) {
         tt_set_last_error(ERROR_ACCESS_DENIED);
@@ -1588,13 +1592,13 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     if (i) tt_handle_set_flags(h, 1, 1);
     return h;
 }
-/* A PID nobody has fails (review 583 B5); another process is in the console session. */
+/* (bug, topic 581: any number was a process of session 1; Windows: ERROR_INVALID_PARAMETER for no process's id) */
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s)
 {
-    extern bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
-    bool self = pid == (DWORD)getpid();
-    if (!s || (!self && !tt_pid_alive((pid_t)pid))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *s = self ? tt_session_id() : 1;
+    extern int tt_process_scope(DWORD pid);
+    DWORD child_il;
+    if (!s || (!tt_process_scope(pid) && !tt_spawn_child_il((pid_t)pid, &child_il))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *s = pid == (DWORD)getpid() ? tt_session_id() : 1;
     return TRUE;
 }
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { if (!luid) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }

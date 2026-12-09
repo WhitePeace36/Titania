@@ -1063,11 +1063,8 @@ static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
         return FALSE;
     }
     pthread_mutex_unlock(&console_attach_lock);
-    if (dwProcessId > 0x7FFFFFFFu) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (kill((pid_t)dwProcessId, 0) != 0 && errno == ESRCH) {
+    extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
+    if (!tt_process_scope(dwProcessId)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }

@@ -27,6 +27,8 @@
 #include <unordered_set>
 #include <vector>
 
+extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
+extern std::vector<DWORD> tt_visible_pids(void);   /* proclist.cpp: the processes every enumeration reports */
 namespace {
 
 constexpr DWORD RM_ERR_SUCCESS              = 0;
@@ -627,6 +629,7 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
     /* 1. Explicitly registered RM_UNIQUE_PROCESS entries (alive or previously stopped by RmShutdown) */
     for (const auto &rp : snap.processes) {
         if (rp.dwProcessId == 0 || rp.dwProcessId == (DWORD)-1 || rp.dwProcessId > (DWORD)INT_MAX) continue;
+        if (!tt_process_scope(rp.dwProcessId)) continue;
         ProcStatInfo psi;
         if (read_proc_stat((pid_t)rp.dwProcessId, psi)) {
             RM_FILETIME_ actual_start = ticks_to_filetime(psi.start_ticks);
@@ -643,24 +646,13 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
         }
     }
 
-    /* 2. Scan /proc for processes holding open fds / mappings / exe to registered files */
+    /* 2. The processes a program can see (proclist.cpp) that hold open fds / mappings / exe to registered files.
+     * Bug (topic 581): every process of the host was examined and reported */
     if (!target_inodes.empty()) {
-        DIR *proc = opendir("/proc");
-        if (proc) {
-            struct dirent *de;
-            while ((de = readdir(proc)) != nullptr) {
-                if (!isdigit((unsigned char)de->d_name[0])) continue;
-                char *end = nullptr;
-                unsigned long ul = strtoul(de->d_name, &end, 10);
-                if (!end || *end != '\0' || ul == 0 || ul > (unsigned long)INT_MAX) continue;
-                pid_t pid = (pid_t)ul;
-                if (seen_pids.count((DWORD)pid)) continue;
-                if (pid_holds_any_target(pid, target_inodes)) {
-                    if (seen_pids.insert((DWORD)pid).second)
-                        matched_pids.push_back(pid);
-                }
-            }
-            closedir(proc);
+        for (DWORD vp : tt_visible_pids()) {
+            pid_t pid = (pid_t)vp;
+            if (seen_pids.count(vp)) continue;
+            if (pid_holds_any_target(pid, target_inodes) && seen_pids.insert(vp).second) matched_pids.push_back(pid);
         }
     }
 

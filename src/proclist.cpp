@@ -193,20 +193,10 @@ void proclist_rt_init(void)
 }
 } // namespace
 
-/* the Windows image path of a process (UTF-16, malloc'd), or NULL */
-WCHAR *tt_process_image_path(DWORD pid)
+/* the Windows-style path (Z:\...) of the executable of the host process that started this top-level process, or
+ * NULL: never a Titania runtime binary (same-arch, cross-arch titania32/preloader, or unlinked/upgraded) */
+static WCHAR *host_parent_image(DWORD pid)
 {
-    if (pid == (DWORD)getpid()) {
-        if (!tt_main_module || !tt_main_module->win_path) return nullptr;
-        size_t n = (tt_wcslen(tt_main_module->win_path) + 1) * 2;
-        WCHAR *w = (WCHAR *)malloc(n); memcpy(w, tt_main_module->win_path, n);
-        return w;
-    }
-    if (!pid) return nullptr;
-    tt_procinfo pi;
-    if (tt_procinfo_of(pid, pi)) return tt_u2w(pi.image.c_str(), -1);
-    /* non-Titania live Linux process (e.g., Steam/reaper parent): fall back to /proc/<pid>/exe -> Z:\...;
-     * never leak any Titania runtime binary (same-arch, cross-arch titania32/preloader, or unlinked/upgraded) */
     pthread_once(&proclist_rt_once, proclist_rt_init);
     if (!proclist_n_rt) return nullptr;
     char proc_exe[64], target[PATH_MAX];
@@ -223,4 +213,99 @@ WCHAR *tt_process_image_path(DWORD pid)
     WCHAR *w = tt_u2w(win, -1);
     free(win);
     return w;
+}
+
+DWORD tt_steam_presented_pid(DWORD only_if);   /* steam.cpp: the Linux Steam client a Steam game is shown as steam.exe */
+static const char STEAM_EXE[] = "C:\\Program Files (x86)\\Steam\\steam.exe";
+
+/* the Windows image path of a process (UTF-16, malloc'd), or NULL. Only processes a program can see have one
+ * (tt_process_scope): no /proc/<pid>/exe of any other host process (topic 581, bug: every live host pid resolved) */
+WCHAR *tt_process_image_path(DWORD pid)
+{
+    if (pid == (DWORD)getpid()) {
+        if (!tt_main_module || !tt_main_module->win_path) return nullptr;
+        size_t n = (tt_wcslen(tt_main_module->win_path) + 1) * 2;
+        WCHAR *w = (WCHAR *)malloc(n); memcpy(w, tt_main_module->win_path, n);
+        return w;
+    }
+    if (!pid) return nullptr;
+    tt_procinfo pi;
+    if (tt_procinfo_of(pid, pi)) return tt_u2w(pi.image.c_str(), -1);
+    if (tt_steam_presented_pid(pid)) return tt_u2w(STEAM_EXE, -1);
+    return pid == (DWORD)tt_parent_pid() ? host_parent_image(pid) : nullptr;
+}
+
+/* ------------------------------------------------------------------ the processes a program can see (topic 581)
+ * One set for every API: this process, the prefix's other Titania processes (the entries above), and two host
+ * processes Titania presents on purpose: the one that started a top-level process (tt_host_parent) and, to a Steam
+ * game, the running Steam client as steam.exe (steam.cpp). Every enumeration lists exactly tt_visible_processes;
+ * OpenProcess and every API taking a process id accept exactly tt_process_scope != TT_SCOPE_NONE. A pid of any
+ * other host process does not exist for a program (Windows: ERROR_INVALID_PARAMETER / STATUS_INVALID_CID). */
+
+/* the process that has pid now has a list entry (no symlink followed, nothing parsed) */
+static bool has_entry(DWORD pid)
+{
+    std::string f = entry_file(pid);
+    struct stat st;
+    return !f.empty() && !lstat(f.c_str(), &st) && S_ISREG(st.st_mode);
+}
+/* The live non-Titania parent of this process (a shell, Steam's reaper): listed since 70ee5fe8 so that a walk up
+ * th32ParentProcessID finds a process. It is the only host process shown, and it is protected: it lists, it
+ * never opens (ERROR_ACCESS_DENIED). To stop presenting it, return false here: every user follows. */
+bool tt_host_parent(tt_procinfo &out)
+{
+    DWORD ppid = (DWORD)tt_parent_pid();
+    if (!ppid || ppid == (DWORD)getpid() || (int32_t)ppid < 0 || has_entry(ppid)) return false;   /* (a Titania parent has an entry) */
+    char path[64], st[512], state = 0; int gppid = 0;
+    snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)ppid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, st, sizeof st - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n <= 0) return false;
+    st[n] = 0;
+    const char *rp = strrchr(st, ')');
+    if (!rp || sscanf(rp + 1, " %c %d", &state, &gppid) < 1 || state == 'Z') return false;
+    WCHAR *img = host_parent_image(ppid);
+    if (!img) return false;
+    char *u = tt_w2u(img, -1);
+    out = tt_procinfo{ ppid, gppid > 0 ? (DWORD)gppid : 0, u ? u : "", "" };
+    free(u); free(img);
+    return !out.image.empty();
+}
+/* 0: no process of this world, 1: a Windows process (it opens), 2: listed but protected (the host parent). Cheap:
+ * one /proc/<pid>/stat read and one lstat for another pid, nothing for our own */
+int tt_process_scope(DWORD pid)
+{
+    if (!pid || (int32_t)pid < 0) return 0;
+    if (pid == (DWORD)getpid()) return 1;
+    if (has_entry(pid) || tt_steam_presented_pid(pid)) return 1;
+    tt_procinfo hp;
+    return pid == (DWORD)tt_parent_pid() && tt_host_parent(hp) ? 2 : 0;   /* (Steam as the parent: it opens, above) */
+}
+/* every process an enumeration reports: the prefix's (this one among them, also before it registered), then the
+ * host parent */
+std::vector<tt_procinfo> tt_visible_processes(void)
+{
+    std::vector<tt_procinfo> r = tt_proclist();
+    DWORD self = (DWORD)getpid();
+    bool have_self = false;
+    for (const tt_procinfo &p : r) if (p.pid == self) have_self = true;
+    if (!have_self) {
+        char *img = tt_main_module && tt_main_module->win_path ? tt_w2u(tt_main_module->win_path, -1) : nullptr;
+        r.push_back({ self, (DWORD)tt_parent_pid(), img ? img : "", "" });
+        free(img);
+    }
+    bool listed = false;
+    DWORD steam = tt_steam_presented_pid(0);
+    for (const tt_procinfo &p : r) if (p.pid == steam) listed = true;
+    if (steam && !listed) r.push_back({ steam, 0, STEAM_EXE, "" });
+    tt_procinfo hp;
+    if (tt_host_parent(hp) && hp.pid != steam) r.push_back(hp);
+    return r;
+}
+std::vector<DWORD> tt_visible_pids(void)
+{
+    std::vector<DWORD> r;
+    for (const tt_procinfo &p : tt_visible_processes()) r.push_back(p.pid);
+    return r;
 }

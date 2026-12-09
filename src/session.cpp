@@ -292,6 +292,8 @@ static WINAPI BOOLEAN tt_TranslateNameA(const char *acct, int in_fmt, int out_fm
 }
 
 /* ------------------------------------------------------------------ LSA logon & auth packages */
+struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
+extern std::vector<tt_procinfo> tt_visible_processes(void);   /* proclist.cpp: the processes every enumeration reports */
 namespace {
 constexpr LONG ST_SUCCESS_                = 0;
 constexpr LONG ST_ACCESS_VIOLATION_       = (LONG)0xC0000005;
@@ -1117,9 +1119,16 @@ DWORD clamp_kb_to_bytes_dw(unsigned long long kb)
     unsigned long long b = kb > (0xFFFFFFFFull / 1024ull) ? 0xFFFFFFFFull : kb * 1024ull;
     return (DWORD)b;
 }
+/* The processes a program can see (proclist.cpp: tt_visible_processes), with their numbers from /proc. Bug (topic
+ * 581): every process of the host was listed, under its Linux name. */
 std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
 {
     std::vector<ProcEntry> out;
+    std::unordered_map<DWORD, std::string> visible;   /* pid -> image base name */
+    for (const tt_procinfo &p : tt_visible_processes()) {
+        size_t sl = p.image.find_last_of("\\/");
+        visible[p.pid] = sl == std::string::npos ? p.image : p.image.substr(sl + 1);
+    }
     DIR *d = opendir("/proc");
     if (!d) return out;
     long clk = sysconf(_SC_CLK_TCK);
@@ -1147,6 +1156,8 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         unsigned long pv = strtoul(p, &end, 10);
         if (!end || *end != '\0' || pv == 0 || pv > 0x7FFFFFFFul) continue;
         DWORD pid = (DWORD)pv;
+        auto vis = visible.find(pid);
+        if (vis == visible.end()) continue;
 
         char path[64];
         snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
@@ -1184,6 +1195,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
             }
         }
         fclose(f);
+        if (!vis->second.empty()) pe.name = vis->second;   /* the Windows image, not the Linux task name */
         if (pid == self_pid && !self_win_name.empty()) pe.name = self_win_name;
         if (pe.name.empty()) continue;
 
@@ -1693,35 +1705,6 @@ template <class C> static BOOL enum_servers_impl(const C *domain, DWORD reserved
 static WINAPI BOOL tt_WTSEnumerateServersW(const WCHAR *domain, DWORD reserved, DWORD version, void **out, DWORD *count) { return enum_servers_impl<WCHAR>(domain, reserved, version, out, count); }
 static WINAPI BOOL tt_WTSEnumerateServersA(const char *domain, DWORD reserved, DWORD version, void **out, DWORD *count) { return enum_servers_impl<char>(domain, reserved, version, out, count); }
 
-static bool wts_pid_is_titania_managed(DWORD pid)
-{
-    char path[64];
-    snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
-    FILE *f = fopen_eintr(path, "r");
-    if (!f) return false;
-    uid_t uid = (uid_t)-1;
-    pid_t ppid = -1;
-    char line[256];
-    while (fgets_eintr(line, sizeof line, f)) {
-        if (!strncmp(line, "Uid:\t", 5)) {
-            unsigned u = 0;
-            if (sscanf(line + 5, "%u", &u) == 1) uid = (uid_t)u;
-        } else if (!strncmp(line, "PPid:\t", 6)) {
-            int p = -1;
-            if (sscanf(line + 6, "%d", &p) == 1) ppid = (pid_t)p;
-        }
-    }
-    fclose(f);
-    if (uid != getuid()) return false;
-    if (ppid == getpid()) return true;
-    struct stat self_st = {}, target_st = {};
-    snprintf(path, sizeof path, "/proc/%u/exe", (unsigned)pid);
-    if (stat("/proc/self/exe", &self_st) == 0 && stat(path, &target_st) == 0 &&
-        self_st.st_dev == target_st.st_dev && self_st.st_ino == target_st.st_ino)
-        return true;
-    return false;
-}
-
 static WINAPI BOOL tt_WTSTerminateProcess(HANDLE srv, DWORD pid, DWORD exit_code)
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -1732,14 +1715,8 @@ static WINAPI BOOL tt_WTSTerminateProcess(HANDLE srv, DWORD pid, DWORD exit_code
     typedef BOOL (WINAPI *close_t)(HANDLE);
     termp_t termp = (termp_t)tt_builtin_lookup("kernel32", "TerminateProcess");
     if (pid == (DWORD)getpid()) return termp ? termp((HANDLE)(intptr_t)-1, exit_code) : FALSE;
-    if (kill((pid_t)pid, 0) != 0) {
-        tt_set_last_error(errno == EPERM ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (!wts_pid_is_titania_managed(pid)) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return FALSE;
-    }
+    /* only a Windows process of this world ends (proclist.cpp; OpenProcess below refuses the same way): no host
+     * process is told apart from a pid nobody has (bug, topic 581: EPERM / "not ours" said ERROR_ACCESS_DENIED) */
     openp_t openp = (openp_t)tt_builtin_lookup("kernel32", "OpenProcess");
     close_t closeh = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
     if (!openp || !termp || !closeh) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }

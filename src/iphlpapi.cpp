@@ -2032,10 +2032,9 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
         WCHAR w[1024];
         DWORD n = ((DWORD (WINAPI *)(void *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(nullptr, w, 1024);
         if (n) { tt::U8 u(w); path = u.c_str(); }
-    } else {
-        char p[64], t[1024]; snprintf(p, sizeof p, "/proc/%u/exe", (unsigned)pid);
-        ssize_t n = readlink(p, t, sizeof t - 1);
-        if (n > 0) { t[n] = 0; path = t; }
+    } else {   /* (bug, topic 581: /proc/<pid>/exe of any host pid, as a Linux path) */
+        extern WCHAR *tt_process_image_path(DWORD pid);   /* proclist.cpp: only of a process a program can see */
+        if (WCHAR *w = tt_process_image_path(pid)) { tt::U8 u(w); path = u.c_str(); free(w); }
     }
     if (path.empty()) return ERR_NOT_FOUND;
     size_t slash = path.find_last_of("\\/");

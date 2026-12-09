@@ -18,6 +18,7 @@ extern bool tt_user32_restriction_exemption_enabled(void);             /* src/us
 extern WNDPROC tt_menu_class_proc(const WCHAR *name, int *extra, UINT *style); /* src/menu.cpp */
 extern void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r);          /* src/menu.cpp */
 
+extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
 namespace {
 
 /* ---- Win32 / NTSTATUS constants ---- */
@@ -323,7 +324,7 @@ static inline bool pid_is_live(DWORD pid)
 {
     if (pid == 0 || pid > (DWORD)INT_MAX) return false;
     if (pid == current_pid()) return true;
-    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+    return tt_process_scope(pid) != 0;
 }
 
 static inline LONG clamp_i32(int64_t v)

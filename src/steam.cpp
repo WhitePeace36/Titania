@@ -161,6 +161,8 @@ bool active_steam_launcher_alive(HANDLE k)
     return !strcasecmp(base, "steam.exe") && kill((pid_t)pid, 0) == 0;
 }
 
+DWORD presented_steam;   /* the Linux Steam client's pid this process published as ActiveProcess "pid" (atomic; 0: none) */
+
 void steam_bridge_setup_impl(const char *unix_exe, bool force)
 {
     const char *off = getenv("PROTON_DISABLE_LSTEAMCLIENT");
@@ -210,6 +212,7 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         if (!active_steam_launcher_alive(k)) {
             DWORD pid = steam_pid();
             set_if(k, "pid", 4 /* REG_DWORD */, &pid, sizeof pid);
+            __atomic_store_n(&presented_steam, pid, __ATOMIC_RELEASE);
         }
         set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
         set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
@@ -377,4 +380,15 @@ int tt_steam_launcher_main(int argc, char **argv)
     ch(pi.process);
     clear_pid();
     return (int)code;
+}
+
+/* The Linux Steam client as the process list shows it (proclist.cpp): the pid this process published as Steam's
+ * (ActiveProcess "pid") is a process, steam.exe, as long as it is that client (steam_api opens it and asks for its
+ * exit code to see that Steam runs; under Proton steam.exe is a process of the prefix). 0: none.
+ * only_if: 0 = whichever it is, else only that pid (nothing is read for any other) */
+DWORD tt_steam_presented_pid(DWORD only_if)
+{
+    DWORD p = __atomic_load_n(&presented_steam, __ATOMIC_ACQUIRE);
+    if (!p || (only_if && only_if != p)) return 0;
+    return steam_pid() == p ? p : 0;
 }

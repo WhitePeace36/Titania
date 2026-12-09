@@ -330,19 +330,11 @@ static std::string proc_creation_date(DWORD pid, unsigned *threads_out = nullptr
     return cim_time_local((long long)time(nullptr), 0);
 }
 
-/* the prefix's Titania processes (proclist.cpp), this one among them: Win32_Process's rows */
+/* Win32_Process's rows: the processes every enumeration reports (proclist.cpp), this one among them */
 static std::vector<tt_procinfo> wmi_processes()
 {
-    extern std::vector<tt_procinfo> tt_proclist(void);
-    std::vector<tt_procinfo> ps = tt_proclist();
-    bool self = false;
-    for (const tt_procinfo &p : ps) if (p.pid == (DWORD)getpid()) self = true;
-    if (!self && tt_main_module && tt_main_module->win_path) {
-        char *img = tt_w2u(tt_main_module->win_path, -1);
-        ps.push_back({ (DWORD)getpid(), (DWORD)tt_parent_pid(), img ? img : "", "" });
-        free(img);
-    }
-    return ps;
+    extern std::vector<tt_procinfo> tt_visible_processes(void);
+    return tt_visible_processes();
 }
 /* Win32_Processor.LoadPercentage: the share of non-idle time of all CPUs (/proc/stat's first line) since the query
  * before (Windows: "averaged to the last second"); a process's first query: since boot (no wait for a second sample:
