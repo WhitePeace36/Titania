@@ -7,9 +7,12 @@
 
 One process per test unit, as winetest does, each in its own bwrap sandbox: the host / is read-only, the real
 home is hidden, PID/IPC/network namespaces are private and the only writable place is a tmpfs (/tmp/wtest: working
-directory, prefix, HOME, XDG dirs) that vanishes with the sandbox. Z: maps the host /, so a test that deletes
+directory, prefix, HOME, XDG dirs) that vanishes with the sandbox; /run, /dev/shm and the hidden home are small
+private tmpfs too. Z: maps the host /, so a test that deletes
 files reaches nothing real. Windows are shown on a private headless Weston (pixman), Vulkan is lavapipe.
-Writes DIR/<arch>/<dll>/<unit>.txt (output), DIR/results-<arch>.tsv and DIR/summary-<arch>.md.
+Writes DIR/<arch>/<dll>/<unit>.txt (output), DIR/results-<arch>.tsv and DIR/summary-<arch>.md after every unit;
+a TSV that exists is updated per unit (a partial selection keeps the other rows). Exit 1 when something selected
+does not exist. Build and run must use the same WTEST_OUT (default ~/.cache/titania-wtest).
 """
 import argparse, os, re, signal, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +27,8 @@ SUMMARY = re.compile(r'^[0-9a-f]+:(\w+):\S* ?(\d+) tests executed \((\d+) marked
                      r'(\d+) failures?\), (\d+) skipped\.', re.M)
 # first line that says why a unit died; shown in the note column
 CAUSE = re.compile(r'^.*(unhandled exception|unimplemented[: ]|Segmentation fault|'
-                   r'SIGSEGV|SIGABRT|SIGILL|SIGBUS|stack overflow|Assertion).*$', re.M)
+                   r'SIGSEGV|SIGABRT|SIGILL|SIGBUS|Aborted|stack overflow|Assertion).*$', re.M)
+NO_COMPOSITOR = 'wtest: no compositor after 5 s'
 
 # What winetest sets for its children (programs/winetest/main.c), with the platform pinned: wine/test.h takes
 # WINETEST_PLATFORM first and only then probes ntdll for wine_server_call. "windows" turns todo_wine/flaky_wine off
@@ -35,30 +39,49 @@ WINETEST_ENV = {'WINETEST_PLATFORM': 'windows', 'WINETEST_DEBUG': '1', 'WINETEST
 TITANIA_ENV = {'TITANIA_PROTON': '0', 'TITANIA_BUNDLED': '0', 'TITANIA_SHORTCUTS': '0', 'TITANIA_VCREDIST': '0',
                'TITANIA_MSGBOX': 'auto', 'TITANIA_LOCALE': 'en-US', 'TITANIA_UI_LANGUAGE': 'en-US'}
 
-# Waits (bounded, 5 s) for the private compositor, then runs the test (no exec: Weston must not become the test's
-# child); when the shell exits the PID namespace and Weston go too.
+# Waits (bounded, 5 s) for the private compositor and runs the test as a child (the shell reports a fatal signal,
+# "Segmentation fault", which is otherwise silent); when the shell exits the PID namespace and Weston go too.
 # No core dumps: the kernel hands them to the host's coredump service (WTEST_CORES=1 keeps them for crash debugging).
-INNER = ('[ -n "$WTEST_CORES" ] || ulimit -c 0; mkdir -p /tmp/wtest/xdg /tmp/wtest/home /tmp/wtest/tmp; chmod 700 /tmp/wtest/xdg; '
+INNER = ('[ -n "$WTEST_CORES" ] || ulimit -c 0; '
+         'mkdir -p /tmp/wtest/xdg /tmp/wtest/home /tmp/wtest/tmp; chmod 700 /tmp/wtest/xdg; '
          'if [ -n "$WTEST_WESTON" ]; then weston --backend=headless --renderer=pixman --width=1280 --height=720 '
          '--socket=wtest --idle-time=0 >/dev/null 2>&1 & i=0; '
          'while [ ! -S /tmp/wtest/xdg/wtest ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; '
-         'export WAYLAND_DISPLAY=wtest; fi; "$@"')
+         '[ -S /tmp/wtest/xdg/wtest ] || { echo "' + NO_COMPOSITOR + '"; exit 97; }; '
+         'export WAYLAND_DISPLAY=wtest; fi; "$@"; exit $?')
+# Bounds what one unit can take from the host: the scope execs bwrap in place, so the recorded PID stays valid.
+SCOPE = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'MemoryMax=4G', '-p', 'MemorySwapMax=0',
+         '-p', 'TasksMax=2048', '--']
+RUNNING = set()    # the sandboxes alive now, for Ctrl-C
+
+
+def scope_prefix():
+    """SCOPE when the user's systemd accepts such a scope, else nothing (the tmpfs caps remain)"""
+    try:
+        ok = subprocess.run(SCOPE + ['true'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if not ok:
+        print('NOTE: no systemd user scope: units run without a memory and task limit', flush=True)
+    return SCOPE if ok else []
 
 
 def sandbox(titania, exe, unit, weston):
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/tmp/wtest/home', 'TMPDIR': '/tmp/wtest/tmp',
-           'XDG_RUNTIME_DIR': '/tmp/wtest/xdg',
-           'TITANIA_PREFIX': '/tmp/wtest/prefix', 'LANG': 'C.UTF-8',
+           'XDG_RUNTIME_DIR': '/tmp/wtest/xdg', 'TITANIA_PREFIX': '/tmp/wtest/prefix', 'LANG': 'C.UTF-8',
            'PIPEWIRE_REMOTE': 'titania-no-such-server', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/wtest/no-bus',
            'VK_DRIVER_FILES': '/usr/share/vulkan/icd.d/lvp_icd.json', 'LIBGL_ALWAYS_SOFTWARE': '1',
            'WTEST_WESTON': '1' if weston else '', 'WTEST_CORES': os.environ.get('WTEST_CORES', ''),
            **TITANIA_ENV, **WINETEST_ENV}
     tdir = os.path.dirname(titania)
-    cmd = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/run',
-           '--size', str(1 << 30), '--tmpfs', '/tmp',     # 1 GiB of RAM at most for what a unit writes
-           '--size', str(1 << 20), '--tmpfs', os.path.expanduser('~'), '--ro-bind', tdir, tdir,   # hides the real home
-           '--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe),
-           '--unshare-pid', '--unshare-ipc', '--unshare-net', '--die-with-parent', '--chdir', '/tmp/wtest', '--clearenv']
+    small = str(64 << 20)
+    # --size caps the next tmpfs only (they are RAM): 1 GiB for what a unit writes, the home is only hidden
+    cmd = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--size', small, '--tmpfs', '/dev/shm', '--proc', '/proc',
+           '--size', small, '--tmpfs', '/run', '--size', str(1 << 30), '--tmpfs', '/tmp',
+           '--size', str(1 << 20), '--tmpfs', os.path.expanduser('~'), '--ro-bind', tdir, tdir,
+           '--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe), '--unshare-pid', '--unshare-ipc', '--unshare-net',
+           '--die-with-parent', '--new-session', '--chdir', '/tmp/wtest', '--clearenv']
     for k, v in env.items():
         cmd += ['--setenv', k, v]
     return cmd + ['--', 'sh', '-c', INNER, 'sh', titania, '/tmp/wtest/' + os.path.basename(exe), unit]
@@ -66,21 +89,24 @@ def sandbox(titania, exe, unit, weston):
 
 def parse(text, unit, timed_out, code):
     """-> (status, executed, failures, todo, skipped, note) from one unit's output"""
-    last = None
-    for m in SUMMARY.finditer(text):
-        if m.group(1) == unit:
-            last = m           # children print one too; the parent's comes last and includes their failures
     cause = CAUSE.search(text)
     note = cause.group(0).strip()[:160].replace('\t', ' ') if cause else ''
+    # a unit that dies or hangs has no counts: at least say how far it got (lines, so muted repeats are not in it)
+    seen = '%d failure lines before' % len(re.findall(r'^\S+:\d+: Test failed', text, re.M))
+    if NO_COMPOSITOR in text:
+        return ('crash', 0, 0, 0, 0, NO_COMPOSITOR)
     if timed_out:
-        return ('timeout', 0, 0, 0, 0, note)
-    ex, todo, fail, skip = (int(last.group(i)) for i in (2, 3, 5, 6)) if last else (0, 0, 0, 0)
-    # wine/test.h exits with min(failures, 255): any other code means the unit's own process died before its
-    # summary (the last one seen is then a child's) or after it
-    if not last or code != min(fail, 255):
-        where = 'after a summary line' if last else 'no summary line'
-        return ('crash', 0, 0, 0, 0, note or 'exit %d, %s' % (code, where))
-    return ('fail' if fail else 'ok', ex, fail, todo, skip, '')
+        return ('timeout', 0, 0, 0, 0, '; '.join(x for x in (seen, note) if x))
+    # Children print a summary under the same unit name. wine/test.h exits with min(failures, 255), so the unit's own
+    # summary is the last one that fits the exit code (normally the last line); none: it died before or after it.
+    sums = [m for m in SUMMARY.finditer(text) if m.group(1) == unit]
+    own = [m for m in sums if min(int(m.group(5)), 255) == code]
+    if not own:
+        where = 'after a summary line' if sums else 'no summary line'
+        return ('crash', 0, 0, 0, 0, '%s; %s' % (seen, note or 'exit %d, %s' % (code, where)))
+    ex, todo, fail, skip = (int(own[-1].group(i)) for i in (2, 3, 5, 6))
+    note = 'no checks' if ex == 0 else '' if own[-1] is sums[-1] else 'a child printed after the summary'
+    return ('fail' if fail else 'ok', ex, fail, todo, skip, note)
 
 
 def run_unit(args, dll, unit, exe):
@@ -90,21 +116,27 @@ def run_unit(args, dll, unit, exe):
     timed_out = False
     with open(log, 'wb') as f:
         # own session: the recorded PID is also the process group, and killing bwrap ends its PID namespace
-        p = subprocess.Popen(sandbox(args.titania, exe, unit, not args.headless), stdin=subprocess.DEVNULL,
-                             stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        p = subprocess.Popen(args.scope + sandbox(args.titania, exe, unit, not args.headless),
+                             stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        RUNNING.add(p)
         try:
             code = p.wait(args.timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            kill(p)
             code = p.wait()
+        RUNNING.discard(p)
     with open(log, errors='replace') as f:
         text = f.read()
     row = (dll, unit) + parse(text, unit, timed_out, code)
     return row[:7] + ('%.1f' % (time.time() - start), row[7])
+
+
+def kill(p):
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def units_of(dll):
@@ -118,10 +150,11 @@ def units_of(dll):
 
 def write_results(args, rows):
     base = os.path.join(args.out, 'results-%s.tsv' % args.arch)
-    with open(base, 'w') as f:
+    with open(base + '.tmp', 'w') as f:
         f.write('\t'.join(COLS) + '\n')
         for r in rows:
             f.write('\t'.join(str(x) for x in r) + '\n')
+    os.replace(base + '.tmp', base)     # never a half-written TSV
     with open(os.path.join(args.out, 'summary-%s.md' % args.arch), 'w') as f:
         f.write('| DLL | units | ok | fail | crash | timeout | checks | failures |\n|---|---|---|---|---|---|---|---|\n')
         dlls = list(dict.fromkeys(r[0] for r in rows))
@@ -136,22 +169,49 @@ def write_results(args, rows):
 def cmd_run(args):
     args.titania = os.path.realpath(args.titania)
     args.out = os.path.abspath(args.out)
-    jobs, rows = [], []
+    if not os.path.isfile(args.titania):
+        sys.exit('no titania binary at ' + args.titania)
+    os.makedirs(args.out, exist_ok=True)
+    # the TSV holds the latest result of every unit: rows of an earlier run stay until their unit runs again
+    tsv = os.path.join(args.out, 'results-%s.tsv' % args.arch)
+    rows = {}
+    if os.path.isfile(tsv):
+        for k, r in load(tsv).items():
+            rows[k] = tuple(int(r[c]) if c in COLS[3:7] else r[c] for c in COLS)
+    jobs = {}
+    missing = lambda dll, unit, why: rows.update({(dll, unit): (dll, unit, 'missing', 0, 0, 0, 0, '0.0', why)})
     core = [l.strip() for l in open(os.path.join(HERE, 'core.txt')) if l.strip() and not l.startswith('#')]
     for sel in args.tests or core:
         dll, _, only = sel.partition(':')
         exe = os.path.join(WTEST_OUT, 'wine-build/dlls', dll, 'tests', args.arch + '-windows', dll + '_test.exe')
         units = units_of(dll)
         if not os.path.isfile(exe) or not units:
-            rows.append((dll, '-', 'missing', 0, 0, 0, 0, '0.0', 'no test executable: gen/wtest/build.sh ' + dll))
-            continue
-        jobs += [(dll, u, exe) for u in units if not only or u == only]
-    with ThreadPoolExecutor(args.jobs) as pool:
-        for row in pool.map(lambda j: run_unit(args, *j), jobs):
-            rows.append(row)
+            for k in [k for k in rows if k[0] == dll]:
+                del rows[k]         # its old results are gone with it: compare reports them
+            missing(dll, '-', 'no test executable: gen/wtest/build.sh ' + dll)
+        elif only and only not in units:
+            missing(dll, only, 'no unit %s in %s' % (only, dll))
+        else:
+            rows.pop((dll, '-'), None)
+            jobs.update({(dll, u): exe for u in units if not only or u == only})    # a dict: each unit once
+    args.scope = scope_prefix()
+    pool = ThreadPoolExecutor(args.jobs)
+    try:
+        for row in pool.map(lambda j: run_unit(args, *j, jobs[j]), jobs):
+            rows[row[:2]] = row
+            write_results(args, rows.values())
             if row[2] != 'ok' or args.verbose:
                 print('%-8s %s:%s  %s/%s failed  %s' % (row[2], row[0], row[1], row[4], row[3], row[8]), flush=True)
-    print('results:', write_results(args, rows))
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        for p in list(RUNNING):
+            kill(p)
+        print('interrupted: the results so far are kept', flush=True)
+        sys.exit(130)
+    finally:
+        pool.shutdown()
+        print('results:', write_results(args, rows.values()))
+    sys.exit(1 if any(r[2] == 'missing' for r in rows.values()) else 0)
 
 
 def load(path):
@@ -161,22 +221,33 @@ def load(path):
 
 
 def compare(old, new):
-    """-> (regressions, fixes) as printable lines; a unit only one side has is neither"""
-    reg, fix = [], []
-    for key in sorted(old.keys() & new.keys()):
-        o, n = old[key], new[key]
-        a = (RANK[o['status']], int(o['failures']))
-        b = (RANK[n['status']], int(n['failures']))
-        if a != b:
-            line = '%s:%s  %s %s/%s -> %s %s/%s' % (key + (o['status'], o['failures'], o['executed'],
-                                                             n['status'], n['failures'], n['executed']))
-            (reg if b > a else fix).append(line)
-    return reg, fix
+    """-> (regressions, fixes, other) as printable lines. A unit only NEW has is none of them. At equal status: fewer
+    failures is a fix; under 90 % of the checks executed is a regression (the unit bails out early); more failures
+    is one too, unless more checks ran (the unit gets further: other)."""
+    reg, fix, other = [], [], []
+    for key in sorted(old):
+        o, n = old[key], new.get(key)
+        if not n:
+            if o['status'] != 'missing':
+                reg.append('%s:%s  %s %s/%s -> not in NEW' % (key + (o['status'], o['failures'], o['executed'])))
+            continue
+        ro, rn = RANK[o['status']], RANK[n['status']]
+        fo, fn, eo, en = (int(x) for x in (o['failures'], n['failures'], o['executed'], n['executed']))
+        line = '%s:%s  %s %d/%d -> %s %d/%d' % (key + (o['status'], fo, eo, n['status'], fn, en))
+        if rn != ro:
+            (reg if rn > ro else fix).append(line)
+        elif en < 0.9 * eo:
+            reg.append(line + '  (fewer checks executed)')
+        elif fn > fo:
+            (other if en > eo else reg).append(line + ('  (more checks executed)' if en > eo else ''))
+        elif fn < fo:
+            fix.append(line)
+    return reg, fix, other
 
 
 def cmd_compare(args):
-    reg, fix = compare(load(args.old), load(args.new))
-    for title, lines in (('REGRESSIONS', reg), ('FIXES', fix)):
+    reg, fix, other = compare(load(args.old), load(args.new))
+    for title, lines in (('REGRESSIONS', reg), ('FIXES', fix), ('MORE FAILURES IN MORE CHECKS', other)):
         print('%s (%d)' % (title, len(lines)))
         for l in lines:
             print('  ' + l)
@@ -187,17 +258,28 @@ def cmd_selftest(args):
     ok = '0124:rtl: 5 tests executed (0 marked as todo, 0 as flaky, 0 failures), 2 skipped.\n'
     assert parse(ok, 'rtl', False, 0) == ('ok', 5, 0, 0, 2, '')
     child = '0200:rtl: 1 tests executed (0 marked as todo, 0 failures), 0 skipped.\n'       # the format before Wine 9
-    bad = child + '0124:rtl:1.2 9 tests executed (1 marked as todo, 0 as flaky, 1 failure), 0 skipped.\n'
+    bad = (child + 'rtl.c:5: Test failed: x\n'
+           '0124:rtl:1.2 9 tests executed (1 marked as todo, 0 as flaky, 1 failure), 0 skipped.\n')
     assert parse(bad, 'rtl', False, 1) == ('fail', 9, 1, 1, 0, '')
-    assert parse(ok, 'rtl', True, -9)[0] == 'timeout'
-    assert parse('wine: Call to unimplemented function ntdll.Foo\n', 'rtl', False, 3)[0] == 'crash'
+    assert parse(bad + child, 'rtl', False, 1) == ('fail', 9, 1, 1, 0, 'a child printed after the summary')
+    assert parse(bad, 'rtl', True, -9) == ('timeout', 0, 0, 0, 0, '1 failure lines before')
+    assert parse('[titania:5] unimplemented: ntdll!Foo called\n', 'rtl', False, 3)[0] == 'crash'
     assert parse(ok, 'other', False, 0)[0] == 'crash'
-    assert parse(ok, 'rtl', False, 139) == ('crash', 0, 0, 0, 0, 'exit 139, after a summary line')
+    assert parse(ok, 'rtl', False, 139)[5] == '0 failure lines before; exit 139, after a summary line'
     assert parse(ok.replace('0 failures', '300 failures'), 'rtl', False, 255)[:3] == ('fail', 5, 300)
-    row = lambda s, f: {'status': s, 'failures': str(f), 'executed': '9'}
-    reg, fix = compare({('a', 'x'): row('ok', 0), ('a', 'y'): row('fail', 5), ('a', 'z'): row('crash', 0)},
-                       {('a', 'x'): row('timeout', 0), ('a', 'y'): row('fail', 2), ('a', 'z'): row('crash', 0)})
-    assert len(reg) == 1 and reg[0].startswith('a:x') and len(fix) == 1 and fix[0].startswith('a:y')
+    assert parse(ok.replace(' 5 tests', ' 0 tests'), 'rtl', False, 0)[5] == 'no checks'
+    assert parse(NO_COMPOSITOR + '\n', 'rtl', False, 97) == ('crash', 0, 0, 0, 0, NO_COMPOSITOR)
+    row = lambda s, f, e=9: {'status': s, 'failures': str(f), 'executed': str(e)}
+    old = {('a', 'x'): row('ok', 0), ('a', 'y'): row('fail', 5), ('a', 'z'): row('crash', 0),
+           ('a', 'gone'): row('ok', 0),
+           ('a', 'early'): row('ok', 0, 500), ('a', 'further'): row('fail', 3, 10), ('a', 'worse'): row('fail', 3),
+           ('b', '-'): row('missing', 0, 0)}
+    new = {('a', 'x'): row('timeout', 0), ('a', 'y'): row('fail', 2), ('a', 'z'): row('crash', 0),
+           ('a', 'early'): row('ok', 0, 0), ('a', 'further'): row('fail', 5, 500), ('a', 'worse'): row('fail', 4),
+           ('a', 'new'): row('fail', 1)}
+    reg, fix, other = compare(old, new)
+    assert [l.split()[0] for l in reg] == ['a:early', 'a:gone', 'a:worse', 'a:x'], reg
+    assert [l.split()[0] for l in fix] == ['a:y'] and [l.split()[0] for l in other] == ['a:further']
     print('selftest ok')
 
 
