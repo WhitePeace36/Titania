@@ -28,7 +28,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     SOCKET s = sock_handle(fd, family, type, proto, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
-    if (tt_debug) TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
+    TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
     if (s == INVALID_SOCKET) close(fd);
     else if (!(flags & WSA_FLAG_OVERLAPPED)) { sref r; if (r.get(s)) r.s->sync_io = true; }
     return s;
@@ -227,7 +227,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         iovec v = { b + got, want - got };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
-        if (tt_debug > 1) TT_TRACE("recv(%p fd %d, %d) -> %zd%s\n", (void *)h, r.fd, len, k, k < 0 ? strerror(errno) : "");
+        if (tt_debug > 1 && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) TT_TRACE("recv(%p fd %d, %d) -> %zd%s\n", (void *)h, r.fd, len, k, k < 0 ? strerror(errno) : "");
         if (k < 0) { if (got) break; return fail(); }
         if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* bug: a truncated datagram was a success */
         trace_data("recv", h, b + got, (long)k);
@@ -1074,7 +1074,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     msghdr m = {}; m.msg_iov = v.p; m.msg_iovlen = n;
     if (from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
     ssize_t k = do_recvmsg(r, &m, hf);
-    if (tt_debug > 1) { int e = errno; TT_TRACE("WSARecv(%p fd %d, %u bufs) -> %zd%s%s\n", (void *)h, r.fd, (unsigned)n, k, k < 0 ? " " : "", k < 0 ? strerror(e) : ""); errno = e; }
+    if (tt_debug > 1 && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) { int e = errno; TT_TRACE("WSARecv/WSARecvFrom(%p fd %d, %u bufs) -> %zd%s%s\n", (void *)h, r.fd, (unsigned)n, k, k < 0 ? " " : "", k < 0 ? strerror(e) : ""); errno = e; }
     if (k < 0) return fail();
     if (from && fromlen && m.msg_namelen) addr_out(&ss, m.msg_namelen, from, fromlen);
     if (recvd) *recvd = (DWORD)k;
