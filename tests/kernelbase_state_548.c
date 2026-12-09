@@ -98,6 +98,8 @@ static void WINAPI on_bem_free(void *iface)
 typedef struct {
     HANDLE lock;
     BOOL (WINAPI *pAcquire)(HANDLE, DWORD);
+    DWORD timeout_ms;
+    HANDLE started_ev;
     BOOL acquired;
     DWORD err;
 } LOCK_TEST_ARG;
@@ -105,8 +107,9 @@ typedef struct {
 static DWORD WINAPI lock_contender_thread(LPVOID param)
 {
     LOCK_TEST_ARG *a = (LOCK_TEST_ARG *)param;
+    if (a->started_ev) SetEvent(a->started_ev);
     SetLastError(0);
-    a->acquired = a->pAcquire(a->lock, 25);
+    a->acquired = a->pAcquire(a->lock, a->timeout_ms);
     a->err = GetLastError();
     return 0;
 }
@@ -397,12 +400,28 @@ static void test_state_repository(void)
     CHECK(pAcquireLock(lck, 0), "AcquireStateLock re-entrant");
 
     HANDLE lck2 = pCreateLock(st, L"ConfigLock");
-    LOCK_TEST_ARG lta = { lck2, pAcquireLock, TRUE, 0 };
+    LOCK_TEST_ARG lta = { lck2, pAcquireLock, 25, NULL, TRUE, 0 };
     HANDLE th = CreateThread(NULL, 0, lock_contender_thread, &lta, 0, NULL);
     CHECK(th != NULL, "CreateThread lock contender");
     WaitForSingleObject(th, 5000);
     CloseHandle(th);
     CHECK(lta.acquired == FALSE && lta.err == ERROR_TIMEOUT, "contender timed out (acq=%d err=%lu)", lta.acquired, (unsigned long)lta.err);
+
+    /* R1 M1 regression: closing an unheld lock handle while another thread blocks in AcquireStateLock(INFINITE) wakes it */
+    HANDLE lck_wait = pCreateLock(st, L"ConfigLock");
+    HANDLE started_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    LOCK_TEST_ARG lta_inf = { lck_wait, pAcquireLock, INFINITE, started_ev, TRUE, 0 };
+    HANDLE th_inf = CreateThread(NULL, 0, lock_contender_thread, &lta_inf, 0, NULL);
+    CHECK(th_inf != NULL, "CreateThread infinite lock waiter");
+    WaitForSingleObject(started_ev, 2000);
+    Sleep(20);
+    CHECK(pCloseLock(lck_wait), "CloseStateLock wakes INFINITE waiter");
+    DWORD wr = WaitForSingleObject(th_inf, 3000);
+    CHECK(wr == WAIT_OBJECT_0, "INFINITE lock waiter woke cleanly on CloseStateLock (wr=%lu)", (unsigned long)wr);
+    CHECK(lta_inf.acquired == FALSE && lta_inf.err == ERROR_INVALID_HANDLE,
+          "INFINITE lock waiter got INVALID_HANDLE (acq=%d err=%lu)", lta_inf.acquired, (unsigned long)lta_inf.err);
+    CloseHandle(th_inf);
+    CloseHandle(started_ev);
 
     CHECK(pReleaseLock(lck), "ReleaseStateLock 1");
     CHECK(pReleaseLock(lck), "ReleaseStateLock 2");
@@ -428,8 +447,13 @@ static void test_state_repository(void)
     CHECK(g_state_cb_hits == 1 && g_state_cb_ctx == sentinel_ctx, "callback invoked with ctx");
     CHECK(pUnsubNotif(subh), "UnsubscribeStateChangeNotification");
     CHECK(pPubNotif(nh) && g_state_cb_hits == 1, "no callback after unsubscribe");
-    CHECK(pCloseNotif(nh), "CloseStateChangeNotification");
+    /* R1 Minor 2 regression: Publish after Unregister must NOT re-insert the notification name */
     CHECK(pUnregNotif(st, L"DataChanged"), "UnregisterStateChangeNotification");
+    CHECK(pPubNotif(nh), "PublishStateChangeNotification on unregistered name");
+    exists = TRUE;
+    CHECK(pCheckNotif(st, L"DataChanged", &exists) && exists == FALSE,
+          "Publish must not re-insert unregistered notification");
+    CHECK(pCloseNotif(nh), "CloseStateChangeNotification");
 
     /* ResetState */
     CHECK(pResetState(st), "ResetState");
@@ -533,6 +557,28 @@ static void test_stm(void)
     CHECK(pCoalesce(&s, out, 4) == (LONG)0xC0000023, "StmCoalesceChunks too small");
     CHECK(pCoalesce(&s, out, sizeof(out)) == 0, "StmCoalesceChunks external");
     CHECK(memcmp(out, "Hello, chunked guest-heap stream!", pre_align) == 0, "coalesced data matches");
+
+    /* R1 M2 & Minor 1 regressions: corrupt Head/Tail mismatch & oversized TotalSize rejected cleanly */
+    void *saved_tail = s.Tail;
+    s.Tail = NULL;
+    CHECK(pWrite(&s, "boom", 4) == (LONG)0xC000000D, "StmWrite rejects Head!=NULL && Tail==NULL");
+    CHECK(pReserve(&s, 4, 1) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "StmReserve rejects Head!=NULL && Tail==NULL");
+    CHECK(pCoalesce(&s, NULL, 0) == (LONG)0xC000000D, "StmCoalesceChunks rejects Head!=NULL && Tail==NULL");
+    s.Tail = saved_tail;
+    void *saved_head = s.Head;
+    s.Head = NULL;
+    CHECK(pWrite(&s, "boom", 4) == (LONG)0xC000000D, "StmWrite rejects Head==NULL && Tail!=NULL");
+    s.Head = saved_head;
+
+    ULONG saved_total = s.TotalSize;
+    s.TotalSize = 128u * 1024u * 1024u;
+    CHECK(pCoalesce(&s, NULL, 0) == (LONG)0x80000005, "StmCoalesceChunks caps TotalSize > 64 MiB");
+    s.TotalSize = saved_total;
+
+    /* StmAllocateFlat rejects size smaller than existing stream data */
+    CHECK(pAllocFlat(&s, 4) == NULL && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+          "StmAllocateFlat rejects size < TotalSize");
+    SetLastError(0x2468Au);
 
     /* Coalesce internally into a single guest-heap FlatBuffer */
     CHECK(pCoalesce(&s, NULL, 0) == 0 && s.Head == NULL && s.FlatBuffer != NULL, "StmCoalesceChunks internal");
@@ -648,6 +694,24 @@ static void test_gp_internal(void)
     CHECK(pUnregGP(ev), "UnregisterGPNotificationInternal");
     CHECK(!pUnregGP(ev) && GetLastError() == ERROR_INVALID_HANDLE, "double UnregisterGPNotificationInternal");
     CloseHandle(ev);
+
+    /* R1 M3 regression: closing a registered GP event and recycling its handle value must NOT signal or unregister the new event */
+    HANDLE ev_old = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(ev_old != NULL, "CreateEventW ev_old");
+    CHECK(pRegGP(ev_old, TRUE), "RegisterGPNotificationInternal ev_old");
+    CloseHandle(ev_old);
+    HANDLE ev_new = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(ev_new != NULL, "CreateEventW ev_new");
+    CHECK(pRefresh(TRUE), "RefreshPolicyInternal after ev_old closed");
+    CHECK(WaitForSingleObject(ev_new, 0) == WAIT_TIMEOUT,
+          "recycled handle ev_new must NOT be spuriously signaled (old=%p new=%p)", ev_old, ev_new);
+    CHECK(!pUnregGP(ev_new) && GetLastError() == ERROR_INVALID_HANDLE,
+          "UnregisterGPNotificationInternal must reject unregistered recycled handle ev_new");
+    CHECK(pRegGP(ev_new, TRUE), "RegisterGPNotificationInternal ev_new succeeds");
+    CHECK(pRefresh(TRUE), "RefreshPolicyInternal signals registered ev_new");
+    CHECK(WaitForSingleObject(ev_new, 0) == WAIT_OBJECT_0, "ev_new signaled after explicit registration");
+    CHECK(pUnregGP(ev_new), "UnregisterGPNotificationInternal ev_new");
+    CloseHandle(ev_new);
 
     /* Foreground policy status & refresh info + LastError preservation */
     SetLastError(0x5A5A5u);
