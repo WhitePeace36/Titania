@@ -1381,6 +1381,18 @@ static void test_files(void)
     n = sizeof buf;
     CHECKR(MsiGetFileVersionA(big, buf, &n, NULL, NULL), ERROR_FILE_INVALID);
     CHECKR(MsiGetFileVersionA("C:\\no\\such.dll", buf, &n, NULL, NULL), ERROR_FILE_NOT_FOUND);
+    /* a version resource whose root value is shorter than the fixed info read from it (4 bytes): no version */
+    static const WORD shortver[] = { 44, 4, 0, 'V','S','_','V','E','R','S','I','O','N','_','I','N','F','O',0, 0, 0x04BD, 0xFEEF };
+    char sv[MAX_PATH];
+    path(sv, "shortver.dll");
+    CHECK(CopyFileA(selfexe, sv, FALSE));
+    HANDLE up = BeginUpdateResourceA(sv, TRUE);
+    CHECK(up && UpdateResourceA(up, (LPCSTR)RT_VERSION, MAKEINTRESOURCEA(1), 0x0409, (void *)shortver, sizeof shortver));
+    CHECK(up && EndUpdateResourceA(up, FALSE));
+    n = sizeof buf;
+    CHECK(GetFileVersionInfoSizeA(sv, NULL) > 0);   /* the resource is found; only its root value is too short */
+    CHECKR(MsiGetFileVersionA(sv, buf, &n, NULL, NULL), ERROR_FILE_INVALID);
+    DeleteFileA(sv);
     MSIFILEHASHINFO h = { sizeof h };
     char t[MAX_PATH];
     path(t, "hash.txt");

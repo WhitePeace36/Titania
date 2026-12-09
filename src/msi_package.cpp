@@ -160,7 +160,7 @@ static uint64_t file_version(const ustr &path)
     if (!api<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, void *)>("version", "GetFileVersionInfoW")(wc(path), 0, n, b.data())) return 0;
     struct VS_FIXED { DWORD sig, struc, ms, ls, pms, pls, mask, flags, os, type, sub, dms, dls; } *f = nullptr;
     UINT len = 0;
-    if (!api<BOOL (WINAPI *)(void *, const WCHAR *, void **, UINT *)>("version", "VerQueryValueW")(b.data(), (const WCHAR *)u"\\", (void **)&f, &len) || !f) return 0;
+    if (!api<BOOL (WINAPI *)(void *, const WCHAR *, void **, UINT *)>("version", "VerQueryValueW")(b.data(), (const WCHAR *)u"\\", (void **)&f, &len) || !f || len < 16) return 0;   /* 16: up to ls */
     return (uint64_t)f->ms << 32 | f->ls;
 }
 ustr version_string(uint64_t v)

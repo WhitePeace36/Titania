@@ -1709,7 +1709,7 @@ static UINT file_version(const ustr &path, ustr *ver, ustr *lang)
     UINT len = 0;
     typedef BOOL (WINAPI *vq_t)(void *, const WCHAR *, void **, UINT *);
     if (ver) {
-        if (!api<vq_t>("version", "VerQueryValueW")(b.data(), (const WCHAR *)u"\\", (void **)&f, &len) || !f) return 1006;
+        if (!api<vq_t>("version", "VerQueryValueW")(b.data(), (const WCHAR *)u"\\", (void **)&f, &len) || !f || len < 16) return 1006;   /* 16: up to ls; a shorter root value is no VS_FIXEDFILEINFO */
         char s[64];
         snprintf(s, sizeof s, "%u.%u.%u.%u", (unsigned)(f->ms >> 16), (unsigned)(f->ms & 0xFFFF), (unsigned)(f->ls >> 16), (unsigned)(f->ls & 0xFFFF));
         *ver = S(s);
