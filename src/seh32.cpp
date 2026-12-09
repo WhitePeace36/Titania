@@ -323,6 +323,12 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
     else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }   /* EXCEPTION_CONTINUE_EXECUTION */
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
+    struct dl_find_object ho;   /* a fault of the runtime's own code (fault_handler) names the host object */
+    if (!loc.found && (uintptr_t)rec->ExceptionAddress >= 0x10000 && _dl_find_object(rec->ExceptionAddress, &ho) == 0 && ho.dlfo_link_map) {
+        const char *name = ho.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
+        loc.found = true; loc.base = (uint8_t *)ho.dlfo_link_map->l_addr;
+        snprintf(loc.name, sizeof loc.name, "%s", slash ? slash + 1 : name && *name ? name : "titania");
+    }
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);
     if (rec->ExceptionCode == 0xC0000005u && rec->NumberParameters >= 2) {
@@ -890,6 +896,19 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
         p = crash32_dec(buf, sizeof buf, p, sig);
         p = crash32_str(buf, sizeof buf, p, pe_thread ? " in host code at 0x" : " in host code [host thread] at 0x");
         p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
+        struct dl_find_object o;   /* which host object, without dladdr's lock */
+        if (pc >= 0x10000 && _dl_find_object((void *)pc, &o) == 0 && o.dlfo_link_map) {
+            const char *name = o.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
+            p = crash32_str(buf, sizeof buf, p, " (");
+            p = crash32_str(buf, sizeof buf, p, slash ? slash + 1 : name && *name ? name : "titania");
+            p = crash32_str(buf, sizeof buf, p, "+0x");
+            p = crash32_hex(buf, sizeof buf, p, (uint32_t)(pc - (uintptr_t)o.dlfo_link_map->l_addr));
+            p = crash32_str(buf, sizeof buf, p, ")");
+        }
+        if (pe_thread) {
+            p = crash32_str(buf, sizeof buf, p, " thread 0x");
+            p = crash32_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x24));   /* TEB.ClientId.UniqueThread */
+        }
         p = crash32_str(buf, sizeof buf, p, " (addr 0x");
         p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
         p = crash32_str(buf, sizeof buf, p, ")\n");
@@ -1012,9 +1031,15 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             g[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
-        if (tt_debug) log_host_crash32(sig, si, uc, pe_thread, /*phase2=*/true);
-        sigaction(sig, &prev_actions[sig], NULL);
-        return;
+        /* A memory fault of the runtime's code on a program thread (a bad pointer handed to an API): the program's
+         * access violation, as Windows raises it inside the system DLL, with the real context; the handlers are on
+         * the thread's frame chain, no host frame to step (seh.cpp has the x64 side). Bug: the process died of the
+         * signal, silently. Anything else in host code is the end: never silent, then the default action. */
+        if (!pe_thread || (sig != SIGSEGV && sig != SIGBUS)) {
+            log_host_crash32(sig, si, uc, pe_thread, /*phase2=*/true);
+            sigaction(sig, &prev_actions[sig], NULL);
+            return;
+        }
     }
     /* __fastfail: "int 0x29" is a #GP (SI_KERNEL) whose error code names the gate (0x29 << 3 | IDT). The code is read
      * only to confirm, fault-safe (bug: a plain read of an execute fault's pc faulted inside this handler and the
@@ -1055,7 +1080,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         tt_peek_fault_vm = 0;
         bool sp_ok = (esp != 0) && (tt_peek_u8((const void *)esp, &sp_b) || tt_peek_fault_vm == 1);
         DWORD code = (vm == 2 || sp_ok) ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-        if (tt_debug) {
+        {   /* the end of the process: never silent */
             int fd = tt_process::tt_log_fd_cached();
             tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
             char buf[512];

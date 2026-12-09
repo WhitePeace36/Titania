@@ -253,8 +253,21 @@ A complete x64 SEH implementation:
   private copy.
 - **Hardware faults** (`SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP`) in PE code become SEH
   exceptions. The handler runs on the alternate stack, builds `EXCEPTION_RECORD`+`CONTEXT`
-  on the faulting thread's stack, and redirects the thread into the dispatcher. Faults in
-  host code keep their default behaviour so crashes in Titania or drivers still core-dump.
+  on the faulting thread's stack, and redirects the thread into the dispatcher.
+- **Memory faults in host code on a program thread** (`SIGSEGV`/`SIGBUS`: a bad pointer handed to an
+  API, a bad callback Titania called) are the program's access violation too, as Windows raises it
+  inside the system DLL: dispatched with the real context (a handler that repairs the memory continues
+  the host code; the frame lies below the host code's red zone). On x64 the walk goes on at the
+  innermost program frame above the fault: `src/seh_host_unwind.cpp` steps the host frames with their
+  DWARF CFI in the signal handler (libgcc for the integer registers, the FDEs' rules for xmm6-xmm15)
+  and the dispatcher takes that context when it meets the host frames (`host_fault_resume`). No
+  program frame (a thread's start) or no usable CFI: vectored handlers and the top-level filter only.
+  On i386 the handlers are on the frame chain, nothing to step. Host frames are left without cleanup:
+  code that holds a lock while it touches program memory must probe first (`tt_probe_*`). Unhandled,
+  the log names the host object and offset. Other faults in host code (`SIGILL`, `SIGFPE`, `SIGABRT`,
+  any fault on a thread without TEB) stay fatal with their default action (core dump), after a
+  signal-safe line that is always printed: signal, address, object+offset, thread id.
+- More on program faults:
   Code without a module or JIT table is the program's when it runs in memory the program
   allocated (the region table, `tt_vm_program_prot`; no `dladdr` in the handler): its fault is
   dispatched and the unwinder treats it as a leaf, as Windows does. Titania's thunk pools and

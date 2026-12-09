@@ -842,6 +842,10 @@ static bool take_collided(DISPATCHER_CONTEXT *dc, DISPATCHER_CONTEXT *collided)
     return true;
 }
 static __thread int ddepth;
+/* A fault in host code the program called (fault_handler): the context of the program frame above it, where the walk
+ * goes on when it meets the host frames, as Windows' goes on through the system DLL's. It lies in the fault's frame
+ * on the stack, for the dispatch of the context named here only. */
+static __thread CONTEXT *host_fault_ctx, *host_fault_resume;
 
 /* RtlRestoreContext. A consolidated unwind (STATUS_UNWIND_CONSOLIDATE, how MSVC's x64 C++ runtime
  * runs catch blocks) first calls ExceptionInformation[0](rec), which runs the catch block in the
@@ -1111,6 +1115,15 @@ static inline bool retriable_continue(CONTEXT *c, bool retriable, DWORD64 orig_r
     if ((c->ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(c);
     return true;
 }
+/* a host address for the logs: its object's name and the offset in it, NULL: not host code (no dladdr: lock-free) */
+static const char *host_object(DWORD64 pc, DWORD64 *off)
+{
+    struct dl_find_object o;
+    if (pc < 0x10000 || _dl_find_object((void *)(uintptr_t)pc, &o) != 0 || !o.dlfo_link_map) return NULL;
+    const char *name = o.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
+    *off = pc - (DWORD64)o.dlfo_link_map->l_addr;
+    return slash ? slash + 1 : name && *name ? name : "titania";
+}
 static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0)
 {
     EXCEPTION_POINTERS ep = { rec, ctx };
@@ -1130,6 +1143,8 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);
+    DWORD64 hoff = 0;   /* a fault of the runtime's own code (fault_handler) names the host object */
+    if (!loc.found) if (const char *h = host_object((DWORD64)rec->ExceptionAddress, &hoff)) { loc.found = true; snprintf(loc.name, sizeof loc.name, "%s", h); loc.base = (uint8_t *)rec->ExceptionAddress - hoff; }
     if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2) {
         const void *fa = (const void *)(uintptr_t)rec->ExceptionInformation[1];
         tt_log("unhandled exception %#x (%s) at %p (%s+%#lx%s): %s of address %#llx\n",
@@ -1337,6 +1352,11 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
      * when a handler continues the faulting code. */
     struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
     tt_nosuspend = tt_ns_blocked = 0;
+    CONTEXT *resume = NULL;   /* (the record lies behind the context in the fault's frame only) */
+    if (__builtin_expect(host_fault_ctx != NULL, 0)) {
+        if (host_fault_ctx == orig && (uint8_t *)rec == (uint8_t *)orig + 0x4f0 /* fault_frame.rec */) resume = host_fault_resume;
+        host_fault_ctx = NULL;
+    }
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
     if (tt_debug) {
         tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
@@ -1385,6 +1405,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(orig, rec);
     }
+    if (resume && ddepth < MAX_NEST) dstack[ddepth++] = resume;   /* dropped with the frames below it (RtlRestoreContext) */
     int level = ddepth, start = ddepth;
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
     CONTEXT raise_ctx = *orig;
@@ -1751,6 +1772,7 @@ static bool program_code_addr(DWORD64 ip)
     lookup_entry(ip, &base, &known, false);
     return known || tt_vm_program_prot((const void *)ip) >= 0;
 }
+extern "C" bool tt_seh_program_code(DWORD64 ip) { return program_code_addr(ip); }
 struct ret_walk { void **slot; int frames; };
 static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
@@ -1917,6 +1939,32 @@ static void reraise_sigabrt(bool force_dfl)
     if (!has_prev) _exit(128 + SIGABRT);
 }
 extern "C" bool tt_manual_builtin_fault(void *uc, uintptr_t pc);   /* loader.cpp (Topic 525) */
+bool tt_host_fault_caller(CONTEXT *out);   /* seh_host_unwind.cpp */
+/* The program frame above host code that faulted, for the exception's walk: out, or NULL (the exception then reaches
+ * no handler of a frame, only the vectored ones and the top-level filter). */
+static CONTEXT *host_fault_caller(ucontext_t *uc, const CONTEXT *fault, CONTEXT *out)
+{
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    greg_t *g = uc->uc_mcontext.gregs;
+    const greg_t rip = g[REG_RIP], rsp = g[REG_RSP];
+    volatile bool found = false;
+    *out = *fault;
+    if (sigsetjmp(jb, 1) == 0) {   /* as program_return_slot: a wrong unwind table costs the walk, not the process */
+        tt_unwind_guard = &jb;
+        /* a call through a bad pointer: no code to step there, the walk starts in the caller (libgcc reads the
+         * signal frame itself, so the frame says so for the time of the walk) */
+        size_t ret = 0;
+        bool fetch = (g[REG_ERR] & 0x10) != 0;
+        if (!fetch || (tt_peek_word((const size_t *)rsp, &ret) && ret > 0x10000)) {
+            if (fetch) { g[REG_RIP] = (greg_t)(ret - 1); g[REG_RSP] = rsp + 8; }
+            found = tt_host_fault_caller(out);
+        }
+    }
+    tt_unwind_guard = outer;
+    g[REG_RIP] = rip; g[REG_RSP] = rsp;
+    return found ? out : NULL;
+}
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -2000,7 +2048,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             return;
         }
     }
-    DWORD64 b; bool known = chkstk_fault;
+    DWORD64 b; bool known = chkstk_fault, host_fault = false;
     if (pe_thread && !known) lookup_entry(pc, &b, &known, false);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
      * tables), or when its own jmp/call landed in its memory that cannot run (NX, decommitted, PAGE_GUARD: the
@@ -2043,11 +2091,24 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         /* a host library's handler of its own faults (recorded by syscall.cpp's sigaction: Titania's stays first) */
         extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
         if (tt_signal_host_chain(sig, si, ucv)) return;
-        /* fault in host code: log even on !pe_thread host threads, then fall back to previous/default action */
-        if (tt_debug) log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
-        sigaction(sig, &prev_actions[sig], NULL);
-        return;
+        /* A memory fault of the runtime's code on a program thread: mostly a bad pointer the program handed to an
+         * API, or a bad callback Titania called. Windows raises the access violation inside the system DLL and the
+         * program's handlers see it, so it is dispatched as any fault of the program, with the real context (a handler
+         * that repairs the memory continues the host code). Bug: the process died of the signal, silently. */
+        host_fault = pe_thread && (sig == SIGSEGV || sig == SIGBUS);
+        if (!host_fault) {
+            /* any other fault in host code is the end: never silent, then the previous/default action (a core dump) */
+            log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
+            sigaction(sig, &prev_actions[sig], NULL);
+            return;
+        }
     }
+    /* the same for a call of the runtime's that landed in the program's memory that cannot run (a bad callback): the
+     * program's fault at that address, but the frames below it are host frames */
+    size_t host_ret;
+    if (!host_fault && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10) && !overflow_return && !chkstk_fault
+        && pc == (DWORD64)(uintptr_t)si->si_addr && tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &host_ret) && host_exec_code(host_ret))
+        host_fault = true;
     /* __fastfail(code) is "int 0x29" (#GP -> SIGSEGV). Windows does not dispatch it to any
      * handler: the process ends at once with STATUS_STACK_BUFFER_OVERRUN. Rust's abort() and
      * the MSVC CRT's security checks use it, so report it instead of an access violation. The #GP's error code
@@ -2100,16 +2161,20 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */
     DWORD64 rsp = uc->uc_mcontext.gregs[REG_RSP];
     /* Windows x64 ABI has zero red zone; KiUserExceptionDispatcher requires 16-byte alignment */
-    uintptr_t ff_addr = (rsp >= sizeof(fault_frame)) ? (((uintptr_t)rsp - sizeof(fault_frame)) & ~(uintptr_t)15u) : 0;
+    /* host code has a red zone (SysV), and its fault's frame has the caller's context above it */
+    uintptr_t ff_top = (uintptr_t)rsp;
+    if (host_fault) ff_top = rsp >= 128 + sizeof(CONTEXT) ? ((ff_top - 128) & ~(uintptr_t)15u) - sizeof(CONTEXT) : 0;
+    uintptr_t ff_addr = (ff_top >= sizeof(fault_frame)) ? ((ff_top - sizeof(fault_frame)) & ~(uintptr_t)15u) : 0;
     fault_frame *ff = (fault_frame *)ff_addr;
+    size_t ff_len = host_fault ? ff_top + sizeof(CONTEXT) - ff_addr : sizeof(fault_frame);
     void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
     void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE);
-    if (!fault_frame_writable(ff_addr, sizeof(fault_frame), tt_current())) {
+    if (!fault_frame_writable(ff_addr, ff_len, tt_current())) {
         uint8_t sp_b;
         tt_peek_fault_vm = 0;
         bool sp_ok = (rsp != 0) && (tt_peek_u8((const void *)(uintptr_t)rsp, &sp_b) || tt_peek_fault_vm == 1);
         DWORD code = (vm == 2 || sp_ok) ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
-        if (tt_debug) {
+        {   /* the end of the process: never silent */
             int fd = tt_process::tt_log_fd_cached();
             tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
             char buf[512];
@@ -2156,6 +2221,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     memset(&ff->rec, 0, sizeof ff->rec);
     ucontext_to_context(uc, &ff->ctx);
+    host_fault_ctx = NULL;
+    if (host_fault) {
+        host_fault_resume = host_fault_caller(uc, &ff->ctx, (CONTEXT *)ff_top);
+        host_fault_ctx = &ff->ctx;
+    }
     EXCEPTION_RECORD *rec = &ff->rec;
     rec->ExceptionAddress = (void *)pc;
     switch (sig) {
@@ -2389,6 +2459,18 @@ static void log_host_crash(int sig, siginfo_t *si, ucontext_t *uc, bool pe_threa
         p = crash_append_dec(buf, sizeof buf, p, sig);
         p = crash_append_str(buf, sizeof buf, p, pe_thread ? " in host code at 0x" : " in host code [host thread] at 0x");
         p = crash_append_hex(buf, sizeof buf, p, pc);
+        DWORD64 off = 0;
+        if (const char *obj = host_object(pc, &off)) {
+            p = crash_append_str(buf, sizeof buf, p, " (");
+            p = crash_append_str(buf, sizeof buf, p, obj);
+            p = crash_append_str(buf, sizeof buf, p, "+0x");
+            p = crash_append_hex(buf, sizeof buf, p, off);
+            p = crash_append_str(buf, sizeof buf, p, ")");
+        }
+        if (pe_thread) {
+            p = crash_append_str(buf, sizeof buf, p, " thread 0x");
+            p = crash_append_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x48));   /* TEB.ClientId.UniqueThread */
+        }
         p = crash_append_str(buf, sizeof buf, p, " addr=0x");
         p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)si->si_addr);
         p = crash_append_str(buf, sizeof buf, p, " si_code=");
