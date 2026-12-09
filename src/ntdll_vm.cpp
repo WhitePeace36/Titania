@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
+#include "builtin_image.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -841,12 +842,13 @@ static void minimal_pe32_image(std::vector<uint8_t> &out)
     uint8_t *b = out.data();
     auto w16 = [&](size_t o, uint16_t v) { memcpy(b + o, &v, 2); };
     auto w32 = [&](size_t o, uint32_t v) { memcpy(b + o, &v, 4); };
-    b[0] = 'M'; b[1] = 'Z'; w32(0x3C, 0x40);
-    memcpy(b + 0x40, "PE\0\0", 4);
-    w16(0x44, 0x014C); w16(0x54, 224); w16(0x56, 0x2102);
-    w16(0x58 + 0, 0x010B); w32(0x58 + 28, 0x10000000); w32(0x58 + 32, 0x1000);
-    w32(0x58 + 36, 0x200); w16(0x58 + 40, 10); w32(0x58 + 56, 0x1000);
-    w32(0x58 + 60, 0x1000); w32(0x58 + 92, 16);
+    const size_t nt = TT_BUILTIN_NT_OFF, oh = nt + 24;   /* the DOS part of every image Titania makes (Topic 578) */
+    tt_builtin_dos_header(b);
+    memcpy(b + nt, "PE\0\0", 4);
+    w16(nt + 4, 0x014C); w16(nt + 20, 224); w16(nt + 22, 0x2102);
+    w16(oh + 0, 0x010B); w32(oh + 28, 0x10000000); w32(oh + 32, 0x1000);
+    w32(oh + 36, TT_BUILTIN_FILE_ALIGN); w16(oh + 40, 10); w32(oh + 56, 0x1000);
+    w32(oh + 60, TT_BUILTIN_HEADERS_SIZE); w32(oh + 92, 16);
 }
 static NTSTATUS open_known_dll_section(HANDLE *out, DWORD access, bool inherit, const std::string &dll, bool wow64)
 {
