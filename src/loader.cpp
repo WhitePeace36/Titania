@@ -809,7 +809,6 @@ struct lazy_dir {
     uint8_t *table;
     builtin_layout layout;
     int state;   /* state: 0 reserved, 1 building, 2 built */
-    uint32_t dir_bytes;   /* the .pdata (x86-64) / .reloc (i386) size the header page was given */
     char lname[96];
 };
 static lazy_dir lazy_dirs[LAZY_DIR_MAX];
@@ -1700,49 +1699,14 @@ static inline IMAGE_NT_HEADERS_N *builtin_nt(uint8_t *page0) { return (IMAGE_NT_
 enum { BUILTIN_MAX_SECTIONS = 8 };   /* builtin_headers writes at most six */
 static_assert(TT_BUILTIN_NT_OFF + sizeof(IMAGE_NT_HEADERS_N) + BUILTIN_MAX_SECTIONS * sizeof(IMAGE_SECTION_HEADER) <= 0x400,
               "a builtin's headers fit the first 0x400 bytes of its header page");
-/* whether hdr, a copy of the header page of a loaded builtin, still has the NT headers builtin_headers wrote: a
- * program that overwrote them (Windows lets it: VirtualProtect on the header page) gets no late fix-up written into
- * its bytes */
-static bool builtin_header_intact(uint8_t *hdr)
-{
-    const IMAGE_NT_HEADERS_N *nt = builtin_nt(hdr);
-    return nt->Signature == 0x4550 && nt->FileHeader.Machine == PE_MACHINE && nt->OptionalHeader.Magic == PE_MAGIC &&
-           nt->FileHeader.NumberOfSections <= BUILTIN_MAX_SECTIONS;
-}
-/* The late fix-up of a loaded builtin's header page: the size of data directory dir and the VirtualSize of section
- * name. The page is the program's by then (review 578 F4): it may be PAGE_NOACCESS or a guard page (no read of it
- * may fault, least of all in the fault handler that builds the directory), and its protection is the VM layer's
- * record and the program's choice (the mprotect(PROT_READ) here took the write access of a program that keeps the
- * page writable, Black Desert Online's way). So through /proc/self/mem: the kernel reads and writes a private page
- * whatever its protection, and nothing changes for the other threads. Without /proc: no fix-up, the directory
- * keeps the size of the first measurement (same or larger, zeros after the last entry). */
-static void patch_live_header(uint8_t *page0, unsigned dir, const char *name, uint32_t bytes)
-{
-    int fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
-    if (fd < 0) return;
-    uint8_t hdr[0x400];   /* all of the headers: the static_assert above */
-    if (pread64(fd, hdr, sizeof hdr, (off64_t)(uintptr_t)page0) == (ssize_t)sizeof hdr && builtin_header_intact(hdr)) {
-        IMAGE_NT_HEADERS_N *nt = builtin_nt(hdr);
-        const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
-        auto put = [&](const void *field) {
-            off64_t at = (off64_t)((uintptr_t)page0 + (size_t)((const uint8_t *)field - hdr));
-            if (pwrite64(fd, &bytes, 4, at) != 4) return;   /* no trace: this may run in the fault handler */
-        };
-        put(&nt->OptionalHeader.DataDirectory[dir].Size);
-        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
-            if (!memcmp(sec[i].Name, name, strlen(name) + 1)) put(&sec[i].VirtualSize);
-    }
-    close(fd);
-}
 #ifdef __x86_64__
 /* Update DataDirectory[DIR_EXCEPTION].Size and the .pdata section VirtualSize to the exact generated
  * RUNTIME_FUNCTION byte count (keeping SizeOfRawData = pdata_span) so binary-search unwinders never
  * see trailing zero entries inside the exception directory bounds. */
-static void patch_pdata_header(uint8_t *page0, uint32_t pdata_bytes, bool live_page)
+static void patch_pdata_header(uint8_t *page0, uint32_t pdata_bytes)
 {
     IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
-    if (live_page) { patch_live_header(page0, DIR_EXCEPTION, ".pdata", pdata_bytes); return; }
     __atomic_store_n(&nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size, pdata_bytes, __ATOMIC_RELEASE);
     for (int i = 0; i < nt->FileHeader.NumberOfSections && i < BUILTIN_MAX_SECTIONS; i++)
         if (!memcmp(sec[i].Name, ".pdata", 7))
@@ -1752,11 +1716,10 @@ static void patch_pdata_header(uint8_t *page0, uint32_t pdata_bytes, bool live_p
 /* Update DataDirectory[DIR_BASERELOC].Size and the .reloc section VirtualSize to the exact generated
  * relocation block byte count (keeping SizeOfRawData = LAZY_RELOC) so strict PE relocation walkers never
  * encounter trailing SizeOfBlock == 0 padding inside the relocation directory bounds. */
-static void patch_reloc_header(uint8_t *page0, uint32_t reloc_bytes, bool live_page)
+static void patch_reloc_header(uint8_t *page0, uint32_t reloc_bytes)
 {
     IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
-    if (live_page) { patch_live_header(page0, DIR_BASERELOC, ".reloc", reloc_bytes); return; }
     __atomic_store_n(&nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size, reloc_bytes, __ATOMIC_RELEASE);
     for (int i = 0; i < nt->FileHeader.NumberOfSections && i < BUILTIN_MAX_SECTIONS; i++)
         if (!memcmp(sec[i].Name, ".reloc", 7))
@@ -1798,19 +1761,9 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
     if (ok && L.pdata_span != 0) { ok = lazy_place(d.base + L.pdata_rva, pdata, L.pdata_span, PROT_READ); pdata = NULL; }
     if (ok && L.reloc_span != 0) { ok = lazy_place(d.base + L.reloc_rva, reloc, L.reloc_span, PROT_READ); reloc = NULL; }
     if (ok) { ok = lazy_place(d.base + L.thunk_rva, thunks, tspan, PROT_READ | PROT_EXEC); thunks = NULL; }
-#ifdef __x86_64__
-    if (L.pdata_rva) {
-        uint32_t final_pdata = ok ? pdata_bytes : 0;
-        /* against the size the loader wrote, not the header's: that page is the program's to change or hide */
-        if (d.dir_bytes != final_pdata) { patch_pdata_header(d.base, final_pdata, true); d.dir_bytes = final_pdata; }
-    }
-#else
-    if (L.reloc_rva) {
-        uint32_t final_reloc = ok ? reloc_bytes : 0;
-        /* against the size the loader wrote, not the header's: that page is the program's to change or hide */
-        if (d.dir_bytes != final_reloc) { patch_reloc_header(d.base, final_reloc, true); d.dir_bytes = final_reloc; }
-    }
-#endif
+    /* No late fix-up of the header page (it is the program's by now: Topic 578, review 578 F4): the .pdata / .reloc
+     * size it got at load is lazy_dir_fill's measurement of this very build (layout and export plan only; neither relay
+     * nor the stubs change it). A failed build (no memory) leaves that size over tables of zeros. */
     if (!ok && dir) memset(dir, 0, span);   /* an empty directory */
     if (!dir || !lazy_place(d.base + L.dir_rva, dir, span, PROT_READ)) mprotect(d.base + L.dir_rva, span, PROT_READ);
     if (thunks) munmap(thunks, tspan);
@@ -2304,7 +2257,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         }
 #ifdef __x86_64__
         (void)reloc_bytes;
-        if (L.pdata_rva) patch_pdata_header(b, pdata_bytes, false);
+        if (L.pdata_rva) patch_pdata_header(b, pdata_bytes);
         if (L.stubs) tt_syscall_write_stubs(stub_set(lname), b + L.stubs_rva);
         /* the body pages' pointers (.data + 0x200): RtlUserThreadStart, TppWorkerThread, TppWaiterpThread,
          * KiUserExceptionDispatcher, KiUserApcDispatcher, LdrInitializeThunk / kernel32's GetProcAddress,
@@ -2327,7 +2280,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         }
 #else
         (void)pdata_bytes;
-        if (L.reloc_rva) patch_reloc_header(b, reloc_bytes, false);
+        if (L.reloc_rva) patch_reloc_header(b, reloc_bytes);
         if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva + NT_DATA_PTRS_OFF);
 #endif
         if (L.raise) raise_page_code(b + L.raise_rva);
@@ -3037,11 +2990,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                            (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum)) {
             pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
         }
-        d.dir_bytes = TT_64 ? pdata_bytes : reloc_bytes;
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {
-            patch_pdata_header(m->base, pdata_bytes, false);
+            patch_pdata_header(m->base, pdata_bytes);
             /* the module's record of its function table: seh.cpp's module_pdata falls back to it when a program
              * overwrote the header page (Topic 578), as Windows keeps unwinding through ntdll then */
             m->pdata = (RUNTIME_FUNCTION *)(m->base + L.pdata_rva);
@@ -3049,7 +3001,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         }
 #else
         (void)pdata_bytes;
-        if (L.reloc_rva) patch_reloc_header(m->base, reloc_bytes, false);
+        if (L.reloc_rva) patch_reloc_header(m->base, reloc_bytes);
 #endif
         uint8_t hdr_disk[0x1000];
         memcpy(hdr_disk, m->base, sizeof hdr_disk);

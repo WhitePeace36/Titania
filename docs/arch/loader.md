@@ -142,9 +142,9 @@ resolves imports, applies section protections, and handles:
   0x200 (no linker writes it; the constants are shared with the writer in `src/builtin_image.h`). The recognised
   forms are append-only: one a released runtime wrote stays recognised. Downgrade: a runtime older than Topic 578
   cannot use a prefix a newer runtime has touched - it does not know the 0xF8 form, leaves those files as foreign
-  and maps the generated DLLs as native ones (crash in the first call into ucrtbase & co.). A late fix-up of a
-  loaded builtin's header page (`patch_live_header`) goes through /proc/self/mem: no faulting read, the page's
-  protection stays what the program set. Open: no base
+  and maps the generated DLLs as native ones (crash in the first call into ucrtbase & co.). No late fix-up of a
+  loaded builtin's header page: the .pdata/.reloc size written at load is the lazy build's own (measured by the
+  same `lazy_dir_fill`); a build that fails for lack of memory leaves it over tables of zeros. Open: no base
   relocation (x86-64), debug or load config directory; ntdll's `NlsAnsiCodePage`, `NlsMbCodePageTag` and
   `NlsMbOemCodePageTag` data exports are not in the image's export directory.
   Open (review 216): L4 the file has the writing process's ntdll layout (system call stubs on; a process
