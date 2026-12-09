@@ -1242,7 +1242,7 @@ static bool after_call(DWORD64 v)
  * in an API the guarded program code called, and the program frames above it would be skipped) and they hold no
  * no-suspend region (a lock: the jump would leave it held). Bug: any guard took it at the first host stop, an outer one
  * what the inner declined, past program frames whose filters were not asked and whose __finally did not run. */
-static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 rsp, int level, int held)
+static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 rsp, int level, int held, const CONTEXT *host_caller = nullptr)
 {
     for (seh_guard *g = guard_top; g; g = g->prev) {
         if (!on_this_stack(g->sp) || g->sp < orig->Rsp) continue;   /* another fiber's, or left without a jump we saw */
@@ -1253,7 +1253,9 @@ static seh_guard *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, DWORD64 
         /* Skip the 32-byte Win64 shadow space [rsp, rsp+0x20) allocated by the host caller of the
          * guest callback: it holds uninitialized stack bytes or spilled arguments, never an enclosing
          * program frame's return address (which lies above that host function's frame). */
-        for (DWORD64 a = (rsp & ~7ull) + 0x20; a < scan_end; a += 8) {
+        /* a fault of host code: its innermost program frame is known (the host unwinder's), no scan */
+        if (host_caller && host_caller->Rsp <= g->sp) return nullptr;
+        for (DWORD64 a = (rsp & ~7ull) + 0x20; !host_caller && a < scan_end; a += 8) {
             DWORD64 v = 0;
             if (!peek_u64((const void *)a, &v)) return nullptr;
             if (program_return(v) && after_call(v)) {
@@ -1406,12 +1408,21 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
         tt_RtlRestoreContext(orig, rec);
     }
+    int level = ddepth;
     if (resume && ddepth < MAX_NEST) dstack[ddepth++] = resume;   /* dropped with the frames below it (RtlRestoreContext) */
-    int level = ddepth, start = ddepth;
+    int start = ddepth;   /* (a guard's phase 2 goes from the fault through 'resume', as nested walks do) */
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord */
     CONTEXT raise_ctx = *orig;
     if (ddepth < MAX_NEST) dstack[ddepth++] = &raise_ctx;
     CONTEXT ctx = *orig, next;
+    /* A fault of host code: the host frames come first. A tt_seh_guard among them (host code only between the fault and
+     * the guard: marshalling that reads the program's pointers) takes it at the guard's own nesting, then the program's
+     * frames from 'resume'. Bug: 'resume' counted as a nesting level, so such a guard never matched and the handlers
+     * of the program above the API call got what the builtin turns into an error code. */
+    if (resume) {
+        if (seh_guard *g = guard_for(rec, orig, orig->Rsp, level, region.count, resume)) guard_catch(g, rec, orig, level);
+        ctx = *resume;
+    }
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
     for (int steps = 0; steps < 4096; steps++) {
         DISPATCHER_CONTEXT dc = { 0 };

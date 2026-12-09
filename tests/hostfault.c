@@ -213,7 +213,29 @@ static void test_callback(void)
 /* ---- the runtime's own guard (tt_seh_guard: RPC marshalling and the like turn a fault into an error code) ---- */
 typedef DWORD (WINAPI *guard_test_t)(void (WINAPI *)(void *), void *, DWORD);
 static guard_test_t guard_test;
+static DWORD guard_code;
 static void WINAPI copy_bad(void *p) { char buf[16]; p_memcpy(buf, p, 16); }
+static void *__cdecl call_guard(void *fn, void *arg, void *unused)
+{
+    (void)unused;
+    guard_code = guard_test((void (WINAPI *)(void *))fn, arg, 0);
+    return NULL;
+}
+static void test_guard(void)
+{
+    void *p_strlen = (void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "strlen");
+    CHECK(guard_test && p_strlen, "TitaniaSehGuardTest %p strlen %p", guard_test, p_strlen);
+    if (!guard_test || !p_strlen) return;
+    /* host code only between the fault and the guard: the guard takes it, the frame handler of the program above the
+     * API call is not asked (bug: it was, and the builtin's error code became the program's exception) */
+    guard_code = 1;
+    CHECK(guarded(call_guard, p_strlen, noaccess + 0x5000, NULL, "guard") == 0, "guard, host code only: the program's handler got it");
+    CHECK(guard_code == EXCEPTION_ACCESS_VIOLATION, "guard, host code only: %#lx", guard_code);
+    /* a frame of the program between them (it has no handler): the guard as well */
+    guard_code = 1;
+    CHECK(guarded(call_guard, copy_bad, noaccess + 0x5000, NULL, "guard") == 0, "guard, program frame: the program's handler got it");
+    CHECK(guard_code == EXCEPTION_ACCESS_VIOLATION, "guard, program frame: %#lx", guard_code);
+}
 
 /* ---- calls that answer a bad pointer with an error instead (documented, or what Windows does) ---- */
 static void test_errors(void)
@@ -405,6 +427,7 @@ int main(int argc, char **argv)
     test_vectored();
     test_frame();
     test_callback();
+    test_guard();
     test_errors();
     GetModuleFileNameA(NULL, exe, sizeof exe);
     run_child(exe, "die", EXCEPTION_ACCESS_VIOLATION);

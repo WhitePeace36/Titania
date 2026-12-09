@@ -262,7 +262,8 @@ A complete x64 SEH implementation:
   DWARF CFI in the signal handler (libgcc for the integer registers, the FDEs' rules for xmm6-xmm15)
   and the dispatcher takes that context when it meets the host frames (`host_fault_resume`). No
   program frame (a thread's start) or no usable CFI: vectored handlers and the top-level filter only.
-  On i386 the handlers are on the frame chain, nothing to step. `ExceptionAddress` and the
+  On i386 the handlers are on the frame chain, nothing to step. A `tt_seh_guard` with host code only
+  between it and the fault takes it before any frame of the program. `ExceptionAddress` and the
   context's `Rip`/`Eip` are the host pc (needed to continue the host instruction): outside every
   module, `RtlPcToFileHeader` and `RtlLookupFunctionEntry` answer NULL, so a program's own stack walk
   from that context sees a leaf frame there; Titania's dispatch starts at the program frame instead.
