@@ -1888,6 +1888,7 @@ run "codepage_siblings_553 (Topic 553: pseudo-CP resolution, CP_THREAD_ACP, CP_S
     echo CODEPAGE_SIBLINGS_553 OK'
 run "gdi_opm_icm_555 (gdi32 Wave GDI-1: 50 exports — ICM/ColorMatch/Gamut, OPM/COPP/Certs, PhysicalMonitors, DX/DWM surfaces & SessionDIB, DPI scaling, Bitmap/Brush attrs, PolyPatBlt, SetLayoutWidth, ScreenDC)" "GDI_OPM_ICM_555 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania gdi_opm_icm_555.exe
 run "user32_dwm_band_556 (Wave U32-1: 59 user32 exports + SetProcessRestrictionExemption stub fix — gSharedInfo/gapfnScSendMessage, bands, DComp/DWM, win32u wrappers, shell actions)" "USER32_DWM_BAND_556 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_dwm_band_556.exe
+run "combase_winrt_co_557 (Wave CB-2: 45 combase exports — 20 remaining DOC Ro*/WinRT/Strings/CoCancel*/Security/Marshal + 25 undoc ServiceDomain/Verifier/Lifecycle/TLS/Catalog/FuncDescs)" "COMBASE_WINRT_CO_557 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combase_winrt_co_557.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
