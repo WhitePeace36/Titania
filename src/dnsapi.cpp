@@ -5279,9 +5279,9 @@ static WINAPI LONG tt_DnsUpdateTest_UTF8(HANDLE h, const char *n, DWORD o, void 
 
 /* DnsValidateUtf8Byte (undocumented): one step of a UTF-8 validator. *trail is the number of continuation
  * bytes still owed by the sequence in progress; the byte must fit that state, and the count is updated. */
+constexpr LONG ERROR_INVALID_DATA_ = 13;
 static WINAPI LONG tt_DnsValidateUtf8Byte(BYTE ch, DWORD *trail)
 {
-    enum : LONG { ERROR_INVALID_DATA_ = 13 };
     if (!trail || !tt_mem_writable(trail, sizeof *trail)) return ERROR_INVALID_PARAMETER;
     DWORD n;
     memcpy(&n, trail, sizeof n);
@@ -5333,7 +5333,7 @@ static bool rb_text(const void *src, int cs, std::string &out)
 /* the record for (type, args), or nullptr with *err set */
 static DNS_RECORD_ *rb_make(int cs, const std::string &name, WORD type, BYTE section, const std::vector<std::string> &a, DWORD *err)
 {
-    enum : DWORD { ERROR_INVALID_DATA_ = 13, DNS_ERROR_INVALID_TYPE_ = 9551 };
+    enum : DWORD { DNS_ERROR_INVALID_TYPE_ = 9551 };
     DNS_RECORD_ *r = nullptr;
     DWORD n[5] = {};
     *err = ERROR_INVALID_DATA_;
@@ -5396,6 +5396,7 @@ static DNS_RECORD_ *rb_make(int cs, const std::string &name, WORD type, BYTE sec
             fill(r, cs, a, { &r->Data.MINFO.pNameMailbox, &r->Data.MINFO.pNameErrorsMailbox });
         break;
     case T_TXT_: case 13 /* HINFO */: case 19 /* X25 */: case 20 /* ISDN */: {
+        if (!tt_DnsIsStringCountValidForTextType(type, (WORD)a.size())) return nullptr;   /* HINFO 2, X25 1, ISDN 1-2 */
         size_t dl = offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray) + sizeof(void *) * a.size();
         if (!(r = new_record(cs, name, type, 0, dl, a, section))) break;   /* argc is capped, dl cannot overflow */
         r->Data.TXT.dwStringCount = (DWORD)a.size();
@@ -5417,6 +5418,7 @@ static DNS_RECORD_ *record_build_impl(void *rrset, const void *owner, WORD type,
     struct rrset_t { DNS_RECORD_ *first, *last; } set = {};
     std::string name;
     std::vector<std::string> a;
+    /* Windows parity unverified (no SDK prototype/docs): NULL owner, section > 3 and argc > 256 are rejected here */
     bool ok = argc >= 0 && argc <= 256 && section <= 3 && rb_text(owner, cs, name)
               && (!argc || (argv && tt_mem_readable(argv, (size_t)argc * sizeof(void *))));
     for (int i = 0; ok && i < argc; i++) {

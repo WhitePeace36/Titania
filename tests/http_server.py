@@ -113,7 +113,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_PUT = do_POST
 
     def do_OPTIONS(self):   # /dav is a WebDAV class 1 and 2 server, everything else plain HTTP
+        if self.path in ("/dav401", "/dav407"):   # a server that wants credentials first
+            return self.reply(int(self.path[4:]), b"denied")
         dav = [("DAV", "1, 2")] if self.path == "/dav" else []
+        if self.path == "/davlong":   # a header longer than the caller's first 1024-byte buffer
+            dav = [("DAV", "1, " + "x" * 1500 + ", 3")]
         self.reply(200, b"", [("Allow", "OPTIONS, GET, HEAD, POST, PUT")] + dav)
 
 

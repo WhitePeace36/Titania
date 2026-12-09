@@ -2189,6 +2189,17 @@ static void legacy_566_tests(HINTERNET s)
     found = -1;
     CHECK(pDav(url, "3", &found, NULL, NULL) && found == FALSE, "DAV class 3 absent %d", found);
     found = -1;
+    snprintf(url, sizeof url, "%sdavlong", base);
+    CHECK(pDav(url, "3", &found, NULL, NULL) && found == TRUE, "DAV class at the end of a 1500-byte header %d", found);
+    found = -1;
+    CHECK(pDav(url, "2", &found, NULL, NULL) && found == FALSE, "DAV long header, class absent %d", found);
+    found = -1; SetLastError(0);
+    snprintf(url, sizeof url, "%sdav401", base);
+    CHECK(!pDav(url, "1", &found, NULL, NULL) && found == FALSE && GetLastError() == ERROR_INTERNET_INCORRECT_PASSWORD, "DAV 401 %lu", GetLastError());
+    found = -1; SetLastError(0);
+    snprintf(url, sizeof url, "%sdav407", base);
+    CHECK(!pDav(url, "1", &found, NULL, NULL) && found == FALSE && GetLastError() == ERROR_INTERNET_INCORRECT_PASSWORD, "DAV 407 %lu", GetLastError());
+    found = -1;
     snprintf(url, sizeof url, "%secho", base);
     CHECK(pDav(url, "1", &found, NULL, NULL) && found == FALSE, "no DAV header %d", found);
     found = -1; SetLastError(0);

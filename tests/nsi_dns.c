@@ -2865,6 +2865,8 @@ static void test_dnsapi_566(void)
     char *bad_ip[] = { (char *)"192.0.2.256" };
     SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, bad_ip) && GetLastError() == ERROR_INVALID_DATA);
     SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 2, mx) && GetLastError() == ERROR_INVALID_DATA);
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_HINFO, TRUE, DnsSectionAnswer, 1, bad_ip) && GetLastError() == ERROR_INVALID_DATA);   /* HINFO takes 2 strings */
+    CHECK((r = pBuild8(NULL, "h", DNS_TYPE_HINFO, TRUE, DnsSectionAnswer, 2, mx)) && r->Data.HINFO.dwStringCount == 2); pFree(r, DnsFreeRecordList);
     char *srv_over[] = { (char *)"10", (char *)"20", (char *)"65536", (char *)"t" };
     SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_SRV, TRUE, DnsSectionAnswer, 4, srv_over) && GetLastError() == ERROR_INVALID_DATA);
     char *soa_over[] = { (char *)"ns", (char *)"adm", (char *)"4294967296", (char *)"1", (char *)"1", (char *)"1", (char *)"1" };

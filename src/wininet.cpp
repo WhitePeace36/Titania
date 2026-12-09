@@ -5316,6 +5316,7 @@ template <class C> static BOOL write_ex(HANDLE r, inet_buffers<C> *b)
     if (done != in.dwBufferLength) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
     return TRUE;
 }
+/* Windows parity unverified (no SDK prototype/docs): whether Windows really writes the data here is not confirmed */
 static WINAPI BOOL tt_InternetWriteFileExA(HANDLE r, inet_buffers<char> *b, DWORD f, DWORD_PTR c) { (void)f; (void)c; return write_ex(r, b); }
 static WINAPI BOOL tt_InternetWriteFileExW(HANDLE r, inet_buffers<WCHAR> *b, DWORD f, DWORD_PTR c) { (void)f; (void)c; return write_ex(r, b); }
 
@@ -5367,7 +5368,8 @@ static WINAPI BOOL tt_InternetSecurityProtocolToStringA(DWORD prot, char *buf, D
 static WINAPI BOOL tt_InternetSecurityProtocolToStringW(DWORD prot, WCHAR *buf, DWORD *len, DWORD reserved) { return name_out(sec_protocol_name(prot), buf, len, reserved); }
 
 /* HttpCheckDavCompliance: asks the server with OPTIONS and looks for the compliance class (RFC 4918 "1",
- * "2", ...) in its DAV header. TRUE once the server answered; *found tells whether the class is listed. */
+ * "2", ...) in its DAV header. TRUE once the server answered; *found tells whether the class is listed.
+ * 401/407 fail: Windows asks for credentials through hWnd, Titania shows no dialog (parity unverified). */
 static bool dav_lists(const std::string &dav, const std::string &want)
 {
     size_t i = 0;
@@ -5394,18 +5396,32 @@ static WINAPI BOOL tt_HttpCheckDavCompliance(const char *url, const char *token,
     if (!ses) return FALSE;
     HANDLE req = open_url(ses, a8(url, (int)n1), "", 0x84000000 /* RELOAD | NO_CACHE_WRITE */, 0, "OPTIONS");
     DWORD err = tt_get_last_error();
+    BOOL ok = req != nullptr;
     if (req) {
-        char dav[1024] = "DAV";
-        DWORD len = sizeof dav;
-        if (tt_HttpQueryInfoA(req, 0xFFFF /* HTTP_QUERY_CUSTOM */, dav, &len, nullptr) && dav_lists(std::string(dav, len), std::string(token, n2))) {
+        DWORD status = 0, slen = sizeof status;
+        tt_HttpQueryInfoA(req, 19 | 0x20000000 /* STATUS_CODE | FLAG_NUMBER */, &status, &slen, nullptr);
+        std::string dav(1024, '\0');
+        DWORD len = (DWORD)dav.size();
+        dav.replace(0, 3, "DAV");
+        BOOL got = tt_HttpQueryInfoA(req, 0xFFFF /* HTTP_QUERY_CUSTOM */, dav.data(), &len, nullptr);
+        if (!got && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER && len > dav.size()) {   /* long header: the size it asked for */
+            dav.assign(len, '\0');
+            dav.replace(0, 3, "DAV");
+            got = tt_HttpQueryInfoA(req, 0xFFFF, dav.data(), &len, nullptr);
+        }
+        if (status == 401 || status == 407) {
+            TT_TRACE("HttpCheckDavCompliance: HTTP %u, no credentials dialog\n", (unsigned)status);
+            err = ERR(14);   /* ERROR_INTERNET_INCORRECT_PASSWORD */
+            ok = FALSE;
+        } else if (got && len <= dav.size() && dav_lists(dav.substr(0, len), std::string(token, n2))) {
             BOOL yes = TRUE;
             memcpy(found, &yes, sizeof yes);
         }
         tt_InternetCloseHandle(req);
     }
     tt_InternetCloseHandle(ses);
-    if (!req) tt_set_last_error(err);
-    return req != nullptr;
+    if (!ok) tt_set_last_error(err);
+    return ok;
 }
 
 /* The certificate dialogs. Like ShowX509EncodedCertificate above, the arguments are checked and the call
@@ -5417,12 +5433,14 @@ static WINAPI DWORD tt_ShowSecurityInfo(HANDLE parent, void *info)
     if (!info || !tt_mem_readable(info, sizeof head)) return ERROR_INVALID_PARAMETER;
     memcpy(&head, info, sizeof head);
     if (head.size < sizeof head || !head.cert) return ERROR_INVALID_PARAMETER;
+    TT_FIXME("ShowSecurityInfo: dialog not shown\n");
     return 0;
 }
 static WINAPI BOOL tt_ShowCertificate(HANDLE parent, void *cert)
 {
     (void)parent;
     if (!cert || !tt_mem_readable(cert, sizeof(void *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    TT_FIXME("ShowCertificate: dialog not shown\n");
     return TRUE;
 }
 /* UrlZonesDetach: drops what the zone manager keeps per thread; Titania's keeps nothing there */
