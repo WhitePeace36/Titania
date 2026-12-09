@@ -3404,6 +3404,30 @@ bool tt_reg_skeleton_check(void (*report)(const tt_skel_entry &e, int state, con
     std::string stamp;
     return tk && get_sz(tk, u"Skeleton", &stamp) && stamp == tt_skeleton_stamp();
 }
+/* Titania's own binary values below HKLM\SECURITY\Runtime\<sub>, out of programs' reach as Windows' LSA secrets are
+ * (src/rasapi32_pbk.cpp: DPAPI-protected RAS credentials); set with data NULL deletes the value */
+bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::string *out)
+{
+    tt::ScopedLock l(reg.lock);
+    refresh_all();
+    Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
+    if (!k) return false;
+    auto it = k->values.find(lower(name));
+    if (it == k->values.end() || it->second.type != 3 /* REG_BINARY */) return false;
+    out->assign((const char *)it->second.data.data(), it->second.data.size());
+    return true;
+}
+void tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n)
+{
+    tt::ScopedLock l(reg.lock);
+    refresh_all();
+    Txn t(0);
+    Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), data != nullptr);
+    if (!k) return;
+    if (data) { set_binary(k, name, data, n); return; }
+    Value gone; gone.name = name;
+    if (k->values.erase(lower(name))) record(OP_DELVAL, k, &gone);
+}
 /* stores v unless the value exists (another process stored it first); returns what is stored */
 uint32_t tt_reg_private_dword_once(const char16_t *sub, const char16_t *name, uint32_t v)
 {
