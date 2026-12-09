@@ -36,6 +36,10 @@ typedef DWORD (WINAPI *notify)(HRASCONN, HANDLE, DWORD);
 static WCHAR test_dir[MAX_PATH], empty_book[MAX_PATH], all_book[MAX_PATH], user_book[MAX_PATH];
 static const WCHAR *const test_names[] = { L"TT VPN", L"TT VPN 2", L"TT User", L"New entry", L"TT Clone" };
 #define PW_HANDLE L"****************"
+#ifndef RASNP_Ipv6
+#define RASNP_Ipv6 0x8
+#endif
+#define CM_ALL (RASCM_UserName | RASCM_Password | RASCM_Domain)
 #define RAS_FN(type, name) __typeof__(type) name = (__typeof__(type))(void *)GetProcAddress(GetModuleHandleW(L"rasapi32.dll"), #name)
 
 static void path_in(WCHAR *out, const WCHAR *dir, const WCHAR *file) { lstrcpyW(out, dir); lstrcatW(out, L"\\"); lstrcatW(out, file); }
@@ -84,12 +88,14 @@ static void setup(void)
 }
 static void cleanup(void)
 {
-    static const WCHAR *const files[] = { L"empty.pbk", L"custom.pbk", L"rel.pbk", L"keep.pbk", L"bad.pbk", L"huge.pbk", L"xproc.pbk", L"acp.pbk" };
+    static const WCHAR *const files[] = { L"empty.pbk", L"custom.pbk", L"rel.pbk", L"keep.pbk", L"bad.pbk", L"huge.pbk", L"xproc.pbk", L"acp.pbk",
+                                          L"auth.pbk", L"ro.pbk", L"long.pbk", L"big.pbk" };
     for (unsigned i = 0; i < sizeof test_names / sizeof *test_names; i++)
         while (RasDeleteEntryW(NULL, test_names[i]) == 0) {}
     for (unsigned i = 0; i < sizeof files / sizeof *files; i++) {
         WCHAR p[MAX_PATH];
         path_in(p, test_dir, files[i]);
+        SetFileAttributesW(p, FILE_ATTRIBUTE_NORMAL);   /* ro.pbk after a failed run */
         DeleteFileW(p);
     }
     CreateDirectoryW(test_dir, NULL);
@@ -151,7 +157,7 @@ static void test_entries(void)
     CHECK(e->dwType == RASET_Vpn && !lstrcmpW(e->szDeviceType, L"vpn") && !lstrcmpW(e->szDeviceName, L"WAN Miniport (PPTP)") &&
           !lstrcmpW(e->szLocalPhoneNumber, L"vpn.example.com"), "device and number: %lu %ls %ls %ls", e->dwType, e->szDeviceType, e->szDeviceName, e->szLocalPhoneNumber);
     DWORD want = RASEO_RequireMsCHAP2 | RASEO_RequireDataEncryption | RASEO_RemoteDefaultGateway | RASEO_SpecificIpAddr |
-                 RASEO_ShowDialingProgress | RASEO_RequireEncryptedPw;
+                 RASEO_ShowDialingProgress | RASEO_RequireEncryptedPw | RASEO_RequireMsEncryptedPw;   /* MS-CHAPv2 only: Microsoft's scheme */
     CHECK(e->dwfOptions == want, "options %lx want %lx", e->dwfOptions, want);
     CHECK((e->dwfOptions2 & (RASEO2_ReconnectIfDropped | RASEO2_DontNegotiateMultilink)) == (RASEO2_ReconnectIfDropped | RASEO2_DontNegotiateMultilink),
           "options2 %lx", e->dwfOptions2);
@@ -232,6 +238,63 @@ static void test_entries(void)
     free(buf);
 }
 
+/* every documented option flag round-trips; AuthRestrictions as Windows writes it; an older RASENTRY changes only its
+ * part (review: M2, M4, L1); a bad lpRasEntry is ERROR_BUFFER_INVALID (L6) */
+static void test_options(void)
+{
+    DWORD r, cb, big = newest_size();
+    BYTE *buf = calloc(1, big + 64);
+    RASENTRYW *e = (RASENTRYW *)buf;
+    const DWORD pw_bits = RASEO_RequireEncryptedPw | RASEO_RequireMsEncryptedPw;
+    for (int pass = 0; pass < 2; pass++) {
+        e->dwSize = big; cb = big;
+        RasGetEntryPropertiesW(NULL, NULL, e, &cb, NULL, NULL);
+        e->dwType = RASET_Vpn;
+        lstrcpyW(e->szDeviceType, L"vpn");
+        e->dwfOptions = pass ? 0 : ~pw_bits;   /* the password-scheme flags follow from the protocols (below) */
+        e->dwfOptions2 = pass ? 0 : 0xFFFFFFFF;
+        e->dwEncryptionType = pass ? ET_None : ET_Require;
+        CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", e, big, NULL, 0)) == 0, "flags pass %d: %lu", pass, r);
+        DWORD o1 = e->dwfOptions, o2 = e->dwfOptions2;
+        memset(buf, 0, big); e->dwSize = big; cb = big;
+        CHECK(RasGetEntryPropertiesW(NULL, L"TT User", e, &cb, NULL, NULL) == 0 && e->dwfOptions == o1 && e->dwfOptions2 == o2,
+              "flags pass %d: %lx/%lx want %lx/%lx", pass, e->dwfOptions, e->dwfOptions2, o1, o2);
+    }
+    CHECK(file_has(all_book, "AuthRestrictions=0\r\n") && file_has(all_book, "IpDnsFlags=0\r\n") && file_has(all_book, "Ipv6Assign=1\r\n"),
+          "Windows' keys for the flags");
+    /* the password schemes: Windows' bit patterns */
+    static const struct { DWORD eo; const char *ar; } schemes[] = {
+        { RASEO_RequireEncryptedPw, "AuthRestrictions=608\r\n" }, { RASEO_RequireMsEncryptedPw, "AuthRestrictions=576\r\n" },
+        { RASEO_RequireMsCHAP2, "AuthRestrictions=512\r\n" }, { RASEO_RequireEAP, "AuthRestrictions=128\r\n" },
+        { RASEO_RequirePAP | RASEO_RequireSPAP | RASEO_RequireCHAP | RASEO_RequireMsCHAP | RASEO_RequireMsCHAP2, "AuthRestrictions=632\r\n" },
+    };
+    for (unsigned i = 0; i < sizeof schemes / sizeof *schemes; i++) {
+        e->dwfOptions = schemes[i].eo;
+        CHECK(RasSetEntryPropertiesW(NULL, L"TT User", e, big, NULL, 0) == 0 && file_has(all_book, schemes[i].ar), "%s", schemes[i].ar);
+    }
+    /* an older RASENTRY (0x400) keeps what it has no field or flag for: type, IPv6, maximum encryption, MS-CHAPv2 */
+    e->dwType = RASET_Direct; e->dwEncryptionType = ET_RequireMax; e->dwfNetProtocols = RASNP_Ip | RASNP_Ipv6;
+    e->dwfOptions = RASEO_RequireMsCHAP2 | RASEO_RequireDataEncryption; e->dwfOptions2 = RASEO2_ReconnectIfDropped;
+    CHECK(RasSetEntryPropertiesW(NULL, L"TT User", e, big, NULL, 0) == 0, "the newest entry");
+    DWORD s400 = UP4(offsetof(RASENTRYW, dwSubEntries));
+    memset(buf, 0, big); e->dwSize = s400; cb = big;
+    RasGetEntryPropertiesW(NULL, L"TT User", e, &cb, NULL, NULL);
+    lstrcpyW(e->szLocalPhoneNumber, L"5554000");
+    e->dwfOptions &= ~(DWORD)RASEO_SwCompression;
+    CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", e, s400, NULL, 0)) == 0, "change through 0x400: %lu", r);
+    memset(buf, 0, big); e->dwSize = big; cb = big;
+    CHECK(RasGetEntryPropertiesW(NULL, L"TT User", e, &cb, NULL, NULL) == 0 && e->dwType == RASET_Direct && e->dwEncryptionType == ET_RequireMax &&
+          e->dwfNetProtocols == (RASNP_Ip | RASNP_Ipv6) && (e->dwfOptions & RASEO_RequireMsCHAP2) && !(e->dwfOptions & RASEO_SwCompression) &&
+          e->dwfOptions2 == RASEO2_ReconnectIfDropped && !lstrcmpW(e->szLocalPhoneNumber, L"5554000"),
+          "kept: type %lu enc %lu net %lx opt %lx opt2 %lx", e->dwType, e->dwEncryptionType, e->dwfNetProtocols, e->dwfOptions, e->dwfOptions2);
+    /* a bad RASENTRY address */
+    CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", (RASENTRYW *)(ULONG_PTR)8, big, NULL, 0)) == ERROR_BUFFER_INVALID, "set, bad lpRasEntry: %lu", r);
+    cb = big;
+    CHECK((r = RasGetEntryPropertiesW(NULL, L"TT User", (RASENTRYW *)(ULONG_PTR)8, &cb, NULL, NULL)) == ERROR_BUFFER_INVALID, "get, bad lpRasEntry: %lu", r);
+    CHECK(RasDeleteEntryW(NULL, L"TT User") == 0, "delete TT User");
+    free(buf);
+}
+
 static void test_credentials(void)
 {
     DWORD r;
@@ -239,34 +302,73 @@ static void test_credentials(void)
     c.dwMask = RASCM_UserName | RASCM_Password | RASCM_Domain;
     lstrcpyW(c.szUserName, L"bob"); lstrcpyW(c.szPassword, L"Secr3tPW"); lstrcpyW(c.szDomain, L"CORP");
     CHECK((r = RasSetCredentialsW(NULL, L"TT VPN", &c, FALSE)) == 0, "set credentials: %lu", r);
-    memset(&c, 0x55, sizeof c); c.dwSize = sizeof c; c.dwMask = 0;
+    memset(&c, 0x55, sizeof c); c.dwSize = sizeof c; c.dwMask = CM_ALL;
     CHECK((r = RasGetCredentialsW(NULL, L"TT VPN", &c)) == 0 && c.dwMask == (RASCM_UserName | RASCM_Password | RASCM_Domain) &&
           !lstrcmpW(c.szUserName, L"bob") && !lstrcmpW(c.szDomain, L"CORP") && !lstrcmpW(c.szPassword, PW_HANDLE),
           "get credentials: %lu mask %lx %ls %ls %ls", r, c.dwMask, c.szUserName, c.szDomain, c.szPassword);
     CHECK(!file_has(all_book, "Secr3tPW") && !file_has(user_book, "Secr3tPW"), "no password in a phonebook");
+    memset(&c, 0x55, sizeof c); c.dwSize = sizeof c; c.dwMask = RASCM_UserName;   /* review L6: only what dwMask asks */
+    CHECK((r = RasGetCredentialsW(NULL, L"TT VPN", &c)) == 0 && c.dwMask == RASCM_UserName && !lstrcmpW(c.szUserName, L"bob") &&
+          !c.szDomain[0] && !c.szPassword[0], "the user name only: %lu mask %lx", r, c.dwMask);
+    c.dwMask = 0;
+    CHECK(RasGetCredentialsW(NULL, L"TT VPN", &c) == 0 && c.dwMask == 0 && !c.szUserName[0], "nothing asked: mask %lx", c.dwMask);
     HKEY k;
     CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SECURITY\\Runtime\\Ras", 0, KEY_READ, &k) != 0, "the secrets are out of programs' reach");
+    /* review M1: a line break in a phonebook string must not add an entry sharing TT VPN's DialParamsUID (whose
+     * deletion would take TT VPN's credentials along) */
+    char *pb = read_file(all_book, NULL), *uid = pb ? strstr(pb, "DialParamsUID=") : NULL;
+    WCHAR evil[RAS_MaxPhoneNumber + 1] = L"1\r\n[Evil]\r\nDialParamsUID=";
+    for (int i = 0, at = lstrlenW(evil); uid && uid[14 + i] >= '0' && uid[14 + i] <= '9' && i < 10; i++, at++) { evil[at] = (WCHAR)uid[14 + i]; evil[at + 1] = 0; }
+    free(pb);
+    CHECK(uid != NULL, "TT VPN's DialParamsUID");
+    BYTE eb[sizeof(RASENTRYW) + 16];
+    RASENTRYW *ev = (RASENTRYW *)eb;
+    memset(eb, 0, sizeof eb); ev->dwSize = sizeof *ev; DWORD ecb = sizeof *ev;
+    RasGetEntryPropertiesW(NULL, L"", ev, &ecb, NULL, NULL);
+    lstrcpyW(ev->szLocalPhoneNumber, evil);
+    CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", ev, sizeof *ev, NULL, 0)) == ERROR_INVALID_PARAMETER, "a line break in the number: %lu", r);
+    CHECK(RasValidateEntryNameW(NULL, L"Evil") == 0 && RasValidateEntryNameW(NULL, L"TT User") == 0 && !file_has(all_book, "[Evil]"), "no entry added");
+    CHECK((r = RasDeleteEntryW(NULL, L"Evil")) == ERROR_CANNOT_FIND_PHONEBOOK_ENTRY, "nothing to delete: %lu", r);
+    c.dwMask = CM_ALL;
+    CHECK(RasGetCredentialsW(NULL, L"TT VPN", &c) == 0 && !lstrcmpW(c.szUserName, L"bob"), "TT VPN's credentials stay: %ls", c.szUserName);
+    lstrcpyW(ev->szLocalPhoneNumber, L"5550000"); lstrcpyW(ev->szDeviceName, L"x\ty");
+    CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", ev, sizeof *ev, NULL, 0)) == ERROR_INVALID_PARAMETER, "a tab in the device name: %lu", r);
+    ev->szDeviceName[0] = 0; lstrcpyW(ev->szAutodialDll, L"a\nb");
+    CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", ev, sizeof *ev, NULL, 0)) == ERROR_INVALID_PARAMETER, "a line break in a DLL name: %lu", r);
+    ev->szAutodialDll[0] = 0;
+    memcpy(eb + sizeof *ev, L"9\n[X]\0", 7 * sizeof(WCHAR));
+    ev->dwAlternateOffset = sizeof *ev;
+    CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", ev, sizeof eb, NULL, 0)) == ERROR_INVALID_PARAMETER, "a line break in an alternate: %lu", r);
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, DWORD, RASSUBENTRYW *, DWORD, BYTE *, DWORD), RasSetSubEntryPropertiesW);
+    RASSUBENTRYW sub = { sizeof sub };
+    lstrcpyW(sub.szDeviceType, L"modem"); lstrcpyW(sub.szLocalPhoneNumber, L"1\r\n[Evil]");
+    CHECK((r = RasSetSubEntryPropertiesW(NULL, L"TT VPN", 2, &sub, sizeof sub, NULL, 0)) == ERROR_INVALID_PARAMETER, "a line break in a subentry: %lu", r);
+    RASENTRYA ea = { sizeof ea };
+    ecb = sizeof ea;
+    RasGetEntryPropertiesA(NULL, "", &ea, &ecb, NULL, NULL);
+    strcpy(ea.szLocalPhoneNumber, "1\r\n[Evil]");
+    CHECK((r = RasSetEntryPropertiesA(NULL, "TT User", &ea, sizeof ea, NULL, 0)) == ERROR_INVALID_PARAMETER, "A: a line break in the number: %lu", r);
     /* the handle keeps the saved password; clearing removes it */
     c.dwMask = RASCM_Password; lstrcpyW(c.szPassword, PW_HANDLE);
     CHECK((r = RasSetCredentialsW(NULL, L"TT VPN", &c, FALSE)) == 0, "set the password handle: %lu", r);
-    c.dwMask = 0;
+    c.dwMask = CM_ALL;
     CHECK(RasGetCredentialsW(NULL, L"TT VPN", &c) == 0 && (c.dwMask & RASCM_Password), "still saved: mask %lx", c.dwMask);
     c.dwMask = RASCM_Password;
     CHECK((r = RasSetCredentialsW(NULL, L"TT VPN", &c, TRUE)) == 0, "clear the password: %lu", r);
-    c.dwMask = 0;
+    c.dwMask = CM_ALL;
     CHECK(RasGetCredentialsW(NULL, L"TT VPN", &c) == 0 && c.dwMask == (RASCM_UserName | RASCM_Domain) && !c.szPassword[0], "cleared: mask %lx", c.dwMask);
     RASCREDENTIALSA ca = { sizeof ca };
     ca.dwMask = RASCM_Password; strcpy(ca.szPassword, "An0ther");
     CHECK((r = RasSetCredentialsA(NULL, "TT VPN", &ca, FALSE)) == 0, "set credentials A: %lu", r);
-    ca.dwMask = 0;
+    ca.dwMask = CM_ALL;
     CHECK((r = RasGetCredentialsA(NULL, "TT VPN", &ca)) == 0 && !strcmp(ca.szUserName, "bob") && !strcmp(ca.szPassword, "****************") &&
           (ca.dwMask & RASCM_Password), "get credentials A: %lu %s", r, ca.szUserName);
     /* every user's (default) credentials and the pre-shared key are separate */
     c.dwMask = RASCM_DefaultCreds | RASCM_UserName; lstrcpyW(c.szUserName, L"alice");
     CHECK((r = RasSetCredentialsW(NULL, L"TT VPN", &c, FALSE)) == 0, "set default credentials: %lu", r);
-    c.dwMask = RASCM_DefaultCreds;
+    c.dwMask = RASCM_DefaultCreds | RASCM_UserName;
     CHECK(RasGetCredentialsW(NULL, L"TT VPN", &c) == 0 && !lstrcmpW(c.szUserName, L"alice") && (c.dwMask & RASCM_DefaultCreds), "default: %ls", c.szUserName);
-    c.dwMask = 0;
+    c.dwMask = CM_ALL;
     CHECK(RasGetCredentialsW(NULL, L"TT VPN", &c) == 0 && !lstrcmpW(c.szUserName, L"bob"), "the user's: %ls", c.szUserName);
     c.dwMask = RASCM_PreSharedKey; lstrcpyW(c.szPassword, L"psk123");
     CHECK((r = RasSetCredentialsW(NULL, L"TT VPN", &c, FALSE)) == 0, "set PSK: %lu", r);
@@ -294,7 +396,7 @@ static void test_credentials(void)
           !lstrcmpW(dp.szCallbackNumber, L"555") && !dp.szPhoneNumber[0] && !lstrcmpW(dp.szPassword, PW_HANDLE),
           "get dial params: %lu pw %d %ls %ls", r, pw, dp.szUserName, dp.szPassword);
     CHECK(!file_has(all_book, "Pw2dial"), "no dial password in the phonebook");
-    c.dwMask = 0;
+    c.dwMask = CM_ALL;
     CHECK(RasGetCredentialsW(NULL, L"TT VPN", &c) == 0 && !lstrcmpW(c.szUserName, L"dial"), "credentials see the dial parameters: %ls", c.szUserName);
     CHECK((r = RasSetEntryDialParamsW(NULL, &dp, TRUE)) == 0, "remove the password: %lu", r);
     CHECK(RasGetEntryDialParamsW(NULL, &dp, &pw) == 0 && pw == FALSE && !dp.szPassword[0], "removed: pw %d", pw);
@@ -342,7 +444,7 @@ static void test_rename_subentries(void)
 {
     DWORD r, cb;
     CHECK((r = RasRenameEntryW(NULL, L"TT VPN", L"TT VPN 2")) == 0, "rename: %lu", r);
-    RASCREDENTIALSW c = { sizeof c };
+    RASCREDENTIALSW c = { sizeof c, CM_ALL };
     CHECK((r = RasGetCredentialsW(NULL, L"TT VPN", &c)) == ERROR_CANNOT_FIND_PHONEBOOK_ENTRY, "old name gone: %lu", r);
     CHECK((r = RasGetCredentialsW(NULL, L"TT VPN 2", &c)) == 0 && !lstrcmpW(c.szUserName, L"dial"), "credentials follow the entry: %lu", r);
     RASENTRYW e = { sizeof e };
@@ -394,6 +496,7 @@ static void test_rename_subentries(void)
     CHECK(DwCloneEntry && (r = DwCloneEntry(NULL, L"TT VPN 2", L"TT Clone")) == 0, "clone: %lu", r);
     cb = sizeof e;
     CHECK(RasGetEntryPropertiesW(NULL, L"TT Clone", &e, &cb, NULL, NULL) == 0 && !lstrcmpW(e.szLocalPhoneNumber, L"vpn2.example.com"), "the clone");
+    c.dwMask = CM_ALL;
     CHECK((r = RasGetCredentialsW(NULL, L"TT Clone", &c)) == 0 && c.dwMask == 0, "nothing saved for the clone: %lu mask %lx", r, c.dwMask);
     CHECK(RasDeleteEntryW(NULL, L"TT Clone") == 0, "delete the clone");
 }
@@ -422,6 +525,14 @@ static void test_books(void)
     CHECK(RasEnumEntriesW(NULL, all_book, names, &cb, &n) == 0 && n == 1, "not copied to the all-users phonebook: n %lu", n);
     RAS_FN(BOOL (WINAPI *)(LPCWSTR), RasIsPublicPhonebook);
     CHECK(RasIsPublicPhonebook && RasIsPublicPhonebook(all_book) && !RasIsPublicPhonebook(user_book), "public phonebook");
+    /* change notification registers (review L9: as before; it is never signalled) */
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, HANDLE, DWORD), RasRegisterEntryChangeNotification);
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, HANDLE), RasUnregisterEntryChangeNotification);
+    HANDLE chg = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(RasRegisterEntryChangeNotification && RasRegisterEntryChangeNotification(NULL, chg, 0) == 0 &&
+          RasUnregisterEntryChangeNotification(NULL, chg) == 0, "change notification");
+    CHECK((r = RasRegisterEntryChangeNotification(NULL, NULL, 0)) == ERROR_INVALID_PARAMETER, "change notification, no event: %lu", r);
+    CloseHandle(chg);
     CHECK((r = RasDeleteEntryW(NULL, L"TT User")) == 0, "delete from the user's: %lu", r);
 
     WCHAR custom[MAX_PATH], old[MAX_PATH];
@@ -518,6 +629,93 @@ static void test_files(void)
     CloseHandle(f);
     CHECK((r = RasEnumEntriesW(NULL, huge, names, &cb, &n)) == ERROR_CANNOT_LOAD_PHONEBOOK, "a huge file: %lu", r);
     CHECK((r = RasSetEntryPropertiesW(huge, L"TT X", &e, sizeof e, NULL, 0)) == ERROR_CANNOT_LOAD_PHONEBOOK, "write a huge file: %lu", r);
+
+    /* review M2: AuthRestrictions as Windows writes them; bits rasapi32 does not know stay */
+    WCHAR auth[MAX_PATH];
+    path_in(auth, test_dir, L"auth.pbk");
+    static const char authf[] = "[A632]\r\nType=2\r\nAuthRestrictions=632\r\n[A608]\r\nType=2\r\nAuthRestrictions=608\r\n"
+                                "[A512]\r\nType=2\r\nAuthRestrictions=512\r\n[A128]\r\nType=2\r\nAuthRestrictions=128\r\n"
+                                "[AX]\r\nType=2\r\nAuthRestrictions=66048\r\n";
+    write_file(auth, authf, sizeof authf - 1);
+    static const struct { const WCHAR *name; DWORD want; } ars[] = {
+        { L"A632", RASEO_RequirePAP | RASEO_RequireSPAP | RASEO_RequireCHAP | RASEO_RequireMsCHAP | RASEO_RequireMsCHAP2 },
+        { L"A608", RASEO_RequireCHAP | RASEO_RequireMsCHAP | RASEO_RequireMsCHAP2 | RASEO_RequireEncryptedPw },
+        { L"A512", RASEO_RequireMsCHAP2 | RASEO_RequireEncryptedPw | RASEO_RequireMsEncryptedPw },
+        { L"A128", RASEO_RequireEAP },
+    };
+    const DWORD auth_mask = RASEO_RequirePAP | RASEO_RequireSPAP | RASEO_RequireCHAP | RASEO_RequireMsCHAP | RASEO_RequireMsCHAP2 |
+                            RASEO_RequireW95MSCHAP | RASEO_RequireEAP | RASEO_RequireEncryptedPw | RASEO_RequireMsEncryptedPw;
+    for (unsigned i = 0; i < sizeof ars / sizeof *ars; i++) {
+        cb = sizeof e; e.dwSize = sizeof e;
+        CHECK(RasGetEntryPropertiesW(auth, ars[i].name, &e, &cb, NULL, NULL) == 0 && (e.dwfOptions & auth_mask) == ars[i].want,
+              "%ls: %lx want %lx", ars[i].name, e.dwfOptions & auth_mask, ars[i].want);
+    }
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, DWORD, HWND, void **), RasGetEapUserIdentityW);
+    void *id = NULL;
+    CHECK((r = RasGetEapUserIdentityW(auth, L"A632", 0, NULL, &id)) == ERROR_INVALID_FUNCTION_FOR_ENTRY, "632 is not EAP: %lu", r);
+    CHECK((r = RasGetEapUserIdentityW(auth, L"A128", 0, NULL, &id)) == ERROR_NOT_SUPPORTED, "128 is EAP: %lu", r);
+    cb = sizeof e; e.dwSize = sizeof e;
+    RasGetEntryPropertiesW(auth, L"AX", &e, &cb, NULL, NULL);
+    CHECK((r = RasSetEntryPropertiesW(auth, L"AX", &e, sizeof e, NULL, 0)) == 0 && file_has(auth, "AuthRestrictions=66048\r\n"), "an unknown bit stays: %lu", r);
+    DeleteFileW(auth);
+
+    /* review M3: a read-only phonebook is not rewritten; a write keeps the file's attributes */
+    WCHAR ro[MAX_PATH];
+    path_in(ro, test_dir, L"ro.pbk");
+    static const char rof[] = "[RO]\r\nType=1\r\nDialParamsUID=77\r\n";
+    write_file(ro, rof, sizeof rof - 1);
+    CHECK(SetFileAttributesW(ro, FILE_ATTRIBUTE_READONLY), "make it read only");
+    cb = sizeof e; e.dwSize = sizeof e;
+    CHECK(RasGetEntryPropertiesW(ro, L"RO", &e, &cb, NULL, NULL) == 0, "read a read-only phonebook");
+    CHECK((r = RasSetEntryPropertiesW(ro, L"RO", &e, sizeof e, NULL, 0)) == ERROR_CANNOT_WRITE_PHONEBOOK, "change it: %lu", r);
+    CHECK((r = RasSetEntryPropertiesW(ro, L"New", &e, sizeof e, NULL, 0)) == ERROR_CANNOT_WRITE_PHONEBOOK, "add to it: %lu", r);
+    CHECK((r = RasDeleteEntryW(ro, L"RO")) == ERROR_CANNOT_WRITE_PHONEBOOK, "delete from it: %lu", r);
+    CHECK((r = RasRenameEntryW(ro, L"RO", L"RO2")) == ERROR_CANNOT_WRITE_PHONEBOOK, "rename in it: %lu", r);
+    DWORD fn = 0;
+    char *now = read_file(ro, &fn);
+    CHECK(now && fn == sizeof rof - 1 && !memcmp(now, rof, fn) && GetFileAttributesW(ro) == FILE_ATTRIBUTE_READONLY, "unchanged");
+    free(now);
+    RASCREDENTIALSW c = { sizeof c, RASCM_UserName };
+    lstrcpyW(c.szUserName, L"rouser");
+    CHECK((r = RasSetCredentialsW(ro, L"RO", &c, FALSE)) == 0, "credentials of a read-only phonebook's entry: %lu", r);
+    CHECK(SetFileAttributesW(ro, FILE_ATTRIBUTE_HIDDEN), "hidden, writable");
+    CHECK((r = RasSetEntryPropertiesW(ro, L"RO", &e, sizeof e, NULL, 0)) == 0 && GetFileAttributesW(ro) == FILE_ATTRIBUTE_HIDDEN,
+          "a write keeps the attributes: %lu %lx", r, GetFileAttributesW(ro));
+    RasDeleteEntryW(ro, L"RO");
+    SetFileAttributesW(ro, FILE_ATTRIBUTE_NORMAL);
+    DeleteFileW(ro);
+
+    /* review L3: an entry longer than rasapi32 reads is not rewritten (it would be cut); deleting it works */
+    WCHAR lng[MAX_PATH];
+    path_in(lng, test_dir, L"long.pbk");
+    char *lb = malloc(200000), *lp = lb;
+    lp += sprintf(lp, "[Long]\r\nType=1\r\n");
+    for (int i = 0; i < 9000; i++) lp += sprintf(lp, "K%d=1\r\n", i);
+    write_file(lng, lb, (DWORD)(lp - lb));
+    free(lb);
+    cb = sizeof e; e.dwSize = sizeof e;
+    CHECK(RasGetEntryPropertiesW(lng, L"Long", &e, &cb, NULL, NULL) == 0, "read a long entry");
+    CHECK((r = RasSetEntryPropertiesW(lng, L"Long", &e, sizeof e, NULL, 0)) == ERROR_CANNOT_WRITE_PHONEBOOK && file_has(lng, "K8999=1\r\n"), "not cut: %lu", r);
+    CHECK((r = RasDeleteEntryW(lng, L"Long")) == 0, "delete it: %lu", r);
+    DeleteFileW(lng);
+
+    /* review L2: no write makes a phonebook too big to be read */
+    WCHAR bigp[MAX_PATH];
+    path_in(bigp, test_dir, L"big.pbk");
+    size_t bs = (8u << 20) - 16384;
+    char *bb = malloc(bs);
+    memcpy(bb, "[Pad]\r\n;", 8);
+    memset(bb + 8, 'x', bs - 8);
+    write_file(bigp, bb, (DWORD)bs);
+    free(bb);
+    CHECK((r = RasSetEntryPropertiesW(bigp, L"Small", &e, sizeof e, NULL, 0)) == 0, "a small entry still fits: %lu", r);
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, BYTE *, DWORD), RasSetCustomAuthDataW);
+    BYTE *blob = calloc(1, 65536);
+    CHECK((r = RasSetCustomAuthDataW(bigp, L"Small", blob, 65536)) == ERROR_CANNOT_WRITE_PHONEBOOK, "past the limit: %lu", r);
+    free(blob);
+    cb = sizeof names;
+    CHECK(RasEnumEntriesW(NULL, bigp, names, &cb, &n) == 0 && n == 2, "still readable: n %lu", n);
+    DeleteFileW(bigp);
 }
 
 /* two processes write one phonebook at once: nothing is lost; what one saves the other reads */
@@ -535,6 +733,9 @@ static int child_main(const char *book_a)
         wsprintfW(name, L"C%d", i);
         lstrcpyW(e.szLocalPhoneNumber, name);
         CHECK(RasSetEntryPropertiesW(book, name, &e, sizeof e, NULL, 0) == 0, "child entry %d", i);
+        RASCREDENTIALSW u = { sizeof u, RASCM_UserName };   /* the parent saves X0's domain meanwhile */
+        wsprintfW(u.szUserName, L"cu%d", i);
+        CHECK(RasSetCredentialsW(book, L"X0", &u, FALSE) == 0, "child user name %d", i);
     }
     RASCREDENTIALSW c = { sizeof c, RASCM_UserName | RASCM_Password };
     lstrcpyW(c.szUserName, L"childuser"); lstrcpyW(c.szPassword, L"childpw");
@@ -545,7 +746,7 @@ static void test_cross_process(void)
 {
     WCHAR book[MAX_PATH], exe[MAX_PATH], cmd[3 * MAX_PATH];
     path_in(book, test_dir, L"xproc.pbk");
-    write_file(book, "", 0);
+    write_file(book, "[X0]\r\nType=1\r\nDialParamsUID=4242\r\n", 34);
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wsprintfW(cmd, L"\"%ls\" child \"%ls\"", exe, book);
     HANDLE go = CreateEventW(NULL, TRUE, FALSE, L"TitaniaRasTestGo");
@@ -561,6 +762,9 @@ static void test_cross_process(void)
         WCHAR name[32];
         wsprintfW(name, L"P%d", i);
         CHECK(RasSetEntryPropertiesW(book, name, &e, sizeof e, NULL, 0) == 0, "parent entry %d", i);
+        RASCREDENTIALSW d = { sizeof d, RASCM_Domain };
+        wsprintfW(d.szDomain, L"pd%d", i);
+        CHECK(RasSetCredentialsW(book, L"X0", &d, FALSE) == 0, "parent domain %d", i);
     }
     WaitForSingleObject(pi.hProcess, 60000);
     GetExitCodeProcess(pi.hProcess, &code);
@@ -568,10 +772,14 @@ static void test_cross_process(void)
     CHECK(code == 0, "child: exit %lu", code);
     static RASENTRYNAMEW names[40];
     names[0].dwSize = sizeof names[0]; cb = sizeof names;
-    CHECK(RasEnumEntriesW(NULL, book, names, &cb, &n) == 0 && n == 30, "every entry of both processes: n %lu", n);
+    CHECK(RasEnumEntriesW(NULL, book, names, &cb, &n) == 0 && n == 31, "every entry of both processes: n %lu", n);
+    RASCREDENTIALSW x = { sizeof x, RASCM_UserName | RASCM_Domain };   /* review L4: no lost update of a record */
+    CHECK(RasGetCredentialsW(book, L"X0", &x) == 0 && !lstrcmpW(x.szUserName, L"cu14") && !lstrcmpW(x.szDomain, L"pd14"),
+          "both processes' changes: %ls %ls", x.szUserName, x.szDomain);
+    RasDeleteEntryW(book, L"X0");
     cb = sizeof e;
     CHECK(RasGetEntryPropertiesW(book, L"C7", &e, &cb, NULL, NULL) == 0 && !lstrcmpW(e.szLocalPhoneNumber, L"C7"), "the child's entry");
-    RASCREDENTIALSW c = { sizeof c };
+    RASCREDENTIALSW c = { sizeof c, CM_ALL };
     CHECK(RasGetCredentialsW(book, L"C0", &c) == 0 && !lstrcmpW(c.szUserName, L"childuser") && (c.dwMask & RASCM_Password) &&
           !lstrcmpW(c.szPassword, PW_HANDLE), "the child's credentials: %ls mask %lx", c.szUserName, c.dwMask);
     CHECK(!file_has(book, "childpw"), "no password in the file");
@@ -740,7 +948,7 @@ static void test_static(void)
     CHECK((r = RasDeleteEntryW(NULL, L"New entry")) == 0, "delete it: %lu", r);
     CHECK((r = RasSetEntryPropertiesW(NULL, L".hidden", re, sizeof(RASENTRYW), NULL, 0)) == ERROR_INVALID_NAME, "set properties, bad name: %lu", r);
     CHECK((r = RasSetEntryPropertiesW(NULL, L"New entry", re, 8, NULL, 0)) == ERROR_BUFFER_TOO_SMALL, "set properties, short cb: %lu", r);
-    CHECK((r = RasSetEntryPropertiesW(NULL, L"New entry", NULL, 0, NULL, 0)) == ERROR_INVALID_PARAMETER, "set properties, NULL: %lu", r);
+    CHECK((r = RasSetEntryPropertiesW(NULL, L"New entry", NULL, 0, NULL, 0)) == ERROR_BUFFER_INVALID, "set properties, NULL: %lu", r);
     CHECK((r = RasSetEntryPropertiesW(nobook, L"New entry", re, sizeof(RASENTRYW), NULL, 0)) == ERROR_CANNOT_OPEN_PHONEBOOK, "set properties, missing book: %lu", r);
     re[0].dwSize = 8;
     CHECK((r = RasSetEntryPropertiesW(NULL, L"New entry", re, sizeof(RASENTRYW), NULL, 0)) == ERROR_INVALID_SIZE, "set properties, bad size: %lu", r);
@@ -959,6 +1167,7 @@ int main(int argc, char **argv)
 
     test_static();
     test_entries();
+    test_options();
     test_credentials();
     test_rename_subentries();
     test_books();

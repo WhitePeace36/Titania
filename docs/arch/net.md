@@ -45,5 +45,10 @@ RASENTRY field under the key Windows writes. Readers take no lock: writers lock 
 across processes; re-opened when another writer replaced it meanwhile) and replace it whole (temporary file,
 rename); an entry nothing changed is written back byte for byte, a changed one keeps the keys rasapi32 does not
 know. Only regular files up to 8 MiB are read. Credentials, dial parameters, pre-shared keys and EAP user data
-never go into the file: a CryptProtectData record per entry (its DialParamsUID) below `HKLM\SECURITY\Runtime\Ras`,
-where programs cannot look (Windows: LSA secrets); passwords come back only as the handle `****************`.
+never go into the file: a CryptProtectData record per entry (its DialParamsUID; the user's also by SID, all users'
+machine-protected) below `HKLM\SECURITY\Runtime\Ras`, which the registry API does not open to programs (Windows: LSA
+secrets); passwords come back only as the handle `****************`. That is no barrier against a process of the
+same Linux user: the hive and the DPAPI key file can be read through Z: like any file of the prefix. A writer
+holds the phonebook's lock while it changes a record (no lost update across processes). A phonebook without write
+access or with READONLY in `user.DOSATTRIB` is not changed (ERROR_CANNOT_WRITE_PHONEBOOK); a write keeps the file's
+mode and `user.*` attributes. RasRegisterEntryChangeNotification registers and never signals.
