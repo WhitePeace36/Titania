@@ -55,6 +55,8 @@ const cp_table *tt_acp_table;
 bool tt_acp_ascii = true;
 bool tt_cp_ascii(unsigned cp)
 {
+    if (cp <= 3) cp = tt_cp_resolve(cp);
+    if (cp == tt_acp) return tt_acp_ascii;
     if (cp == 65001) return true;
     const cp_table *t = tt_cp_find(cp);
     return t && t->ascii;
@@ -440,11 +442,28 @@ int tt_utf7_wcstombs(const WCHAR *src, int srclen, char *dst, int dstlen)
 
 static inline const cp_table *conv_table(unsigned cp)
 {
+    if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp == tt_acp) return tt_acp_table;
     return cp == 65001 ? nullptr : tt_cp_find(cp);
 }
 int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
 {
+    if (cp <= 3) cp = tt_cp_resolve(cp);
+    if (cp == 65000) {
+        int n = slen < 0 ? (int)strlen(s) + 1 : slen;
+        if (!n) return 0;
+        if (out && outlen <= 0) return -1;
+        return tt_utf7_mbstowcs(s, n, out, out ? outlen : 0);
+    }
+    if (cp == 42) {
+        int n = slen < 0 ? (int)strlen(s) + 1 : slen;
+        if (!out) return n;
+        if (!n) return 0;
+        if (outlen <= 0) return -1;
+        int k = n < outlen ? n : outlen;
+        for (int i = 0; i < k; i++) { unsigned char c = (unsigned char)s[i]; out[i] = c < 0x20 ? c : (WCHAR)(c + 0xF000); }
+        return k < n ? -1 : k;
+    }
     const cp_table *t = conv_table(cp);
     if (!t) return tt_utf8_to_utf16(s, slen, out, outlen);
     int n = slen < 0 ? (int)strlen(s) + 1 : slen;
@@ -455,6 +474,25 @@ int tt_mb_to_utf16(unsigned cp, const char *s, int slen, WCHAR *out, int outlen)
 }
 int tt_utf16_to_mb(unsigned cp, const WCHAR *w, int wlen, char *out, int outlen)
 {
+    if (cp <= 3) cp = tt_cp_resolve(cp);
+    if (cp == 65000) {
+        int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
+        if (!n) return 0;
+        if (out && outlen <= 0) return -1;
+        return tt_utf7_wcstombs(w, n, out, out ? outlen : 0);
+    }
+    if (cp == 42) {
+        int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
+        if (!n) return 0;
+        if (out && outlen <= 0) return -1;
+        for (int i = 0; i < n; i++) {
+            if (w[i] >= 0x20 && (w[i] < 0xF020 || w[i] >= 0xF100)) return -1;
+        }
+        if (!out) return n;
+        int k = n < outlen ? n : outlen;
+        for (int i = 0; i < k; i++) out[i] = w[i] < 0x20 ? (char)w[i] : (char)(w[i] - 0xF000);
+        return k < n ? -1 : k;
+    }
     const cp_table *t = conv_table(cp);
     if (!t) return tt_utf16_to_utf8(w, wlen, out, outlen);
     int n = wlen < 0 ? (int)tt_wcslen(w) + 1 : wlen;
@@ -490,7 +528,8 @@ char *tt_w2a(const WCHAR *w, int len, unsigned cp)
 char *tt_a2u(const char *s, int len, unsigned cp)
 {
     if (!s) return nullptr;
-    if (!conv_table(cp)) { size_t n = len < 0 ? strlen(s) : (size_t)len; char *r = (char *)malloc(n + 1); if (r) { memcpy(r, s, n); r[n] = 0; } return r; }
+    if (cp <= 3) cp = tt_cp_resolve(cp);
+    if (!conv_table(cp) && cp != 65000 && cp != 42) { size_t n = len < 0 ? strlen(s) : (size_t)len; char *r = (char *)malloc(n + 1); if (r) { memcpy(r, s, n); r[n] = 0; } return r; }
     size_t n = len < 0 ? strlen(s) : (size_t)len;
     if (n < 256) {   /* one allocation: the UTF-16 step on the stack */
         WCHAR w[256];
@@ -505,7 +544,8 @@ char *tt_a2u(const char *s, int len, unsigned cp)
 char *tt_u2a(const char *s, int len, unsigned cp)
 {
     if (!s) return nullptr;
-    if (!conv_table(cp)) { size_t n = len < 0 ? strlen(s) : (size_t)len; char *r = (char *)malloc(n + 1); if (r) { memcpy(r, s, n); r[n] = 0; } return r; }
+    if (cp <= 3) cp = tt_cp_resolve(cp);
+    if (!conv_table(cp) && cp != 65000 && cp != 42) { size_t n = len < 0 ? strlen(s) : (size_t)len; char *r = (char *)malloc(n + 1); if (r) { memcpy(r, s, n); r[n] = 0; } return r; }
     WCHAR *w = tt_u2w(s, len);
     char *r = w ? tt_w2a(w, -1, cp) : nullptr;
     free(w);

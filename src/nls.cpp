@@ -234,6 +234,7 @@ const tt_nls_locale *env_locale(std::initializer_list<const char *> vars)
 }
 
 __thread DWORD thread_lcid;
+__thread unsigned thread_acp_cache;
 __thread struct { DWORD lcid; const tt_nls_locale *l; } lcid_cache;
 }
 
@@ -1278,7 +1279,29 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
     const tt_nls_locale *l = tt_nls_from_lcid(lcid);
     if (!l || lcid == 0x7F) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     thread_lcid = (lcid == 0x400 || lcid == 0x800 || lcid == 0) ? 0 : lcid;
+    thread_acp_cache = 0;
     return TRUE;
+}
+static __attribute__((noinline)) unsigned compute_thread_acp(DWORD lcid)
+{
+    const tt_nls_locale *L = tt_nls_from_lcid(lcid);
+    unsigned cp = tt_acp;
+    if (L && L->lcid != tt_nls_user()->lcid) {
+        char n[90];
+        tt_utf16_to_utf8(L->name, -1, n, sizeof n);
+        if (tt_locale_oem_cp(n) != 65001) {
+            unsigned c = tt_locale_ansi_cp(n);
+            if (c) cp = c;
+        }
+    }
+    thread_acp_cache = cp;
+    return cp;
+}
+WINAPI __attribute__((noinline)) unsigned tt_thread_acp(void)
+{
+    if (!thread_lcid) return tt_acp;
+    if (thread_acp_cache) return thread_acp_cache;
+    return compute_thread_acp(thread_lcid);
 }
 static int give_name(const tt_nls_locale *l, WCHAR *b, int n)
 {

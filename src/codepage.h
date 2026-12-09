@@ -33,16 +33,7 @@ static inline bool tt_cp_lead(const cp_table *t, unsigned char b) { return (t->l
  * that calls a SysV one spills xmm6-15 in its prologue (docs/arch/process.md). */
 /* the table of a code page (no CP_ACP etc., no UTF-8): NULL if Titania has none */
 WINAPI const cp_table *tt_cp_find(unsigned cp);
-/* CP_ACP, CP_OEMCP, CP_MACCP, CP_THREAD_ACP -> the code page they stand for */
-static inline unsigned tt_cp_resolve(unsigned cp)
-{
-    switch (cp) {
-    case 0: case 3: return tt_acp;   /* CP_ACP, CP_THREAD_ACP */
-    case 1: return tt_oemcp;          /* CP_OEMCP */
-    case 2: return 10000;             /* CP_MACCP */
-    }
-    return cp;
-}
+/* tt_cp_resolve() lives in include/titania.h so all internal codepage helpers share it */
 
 /* MultiByteToWideChar on a table code page: the length, -1 for a too-small buffer (what fits is
  * written), -2 for an invalid sequence under MB_ERR_INVALID_CHARS */

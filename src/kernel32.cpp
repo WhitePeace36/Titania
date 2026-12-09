@@ -753,7 +753,15 @@ static WINAPI __attribute__((noinline)) int wc2mb_other(UINT cp, DWORD flags, LP
     if (cp == 42) {
         if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
         if (def || used) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (!outlen) return n;
+        if (!outlen) {
+            for (int i = 0; i < n; i++) {
+                if (w[i] >= 0x20 && (w[i] < 0xF020 || w[i] >= 0xF100)) {
+                    tt_set_last_error(ERROR_NO_UNICODE_TRANSLATION);
+                    return 0;
+                }
+            }
+            return n;
+        }
         int k = n < outlen ? n : outlen;
         for (int i = 0; i < k; i++) {
             if (w[i] < 0x20) out[i] = (char)w[i];

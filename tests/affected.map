@@ -493,3 +493,4 @@ src/kernel32_nls_cal_ext.cpp ^(kernel32_nls_cal_551|codepage|console|eventlog|ex
 tests/kernel32_nls_cal_551.c ^kernel32_nls_cal_551\b
 src/combase_proxy_ext.cpp ^(combase_proxy_554|comrt|marshal|comlocal|rpcndr|p1_stub_zero_ndrmarshal_493|p3_com_oleaut_451|p3_com_450|export_parity|builtin)\b
 tests/combase_proxy_554.c ^combase_proxy_554\b
+tests/codepage_siblings_553.c ^codepage_siblings_553\b

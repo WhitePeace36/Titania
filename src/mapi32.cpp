@@ -2047,7 +2047,7 @@ static WINAPI HRESULT tt_OpenStreamOnFile(PFN_ALLOCATEBUFFER lpAlloc, PFN_FREEBU
             WCHAR *wp = (WCHAR *)lpszFileName;
             size_t len = 0;
             if (!tt_safe_wcsnlen(wp, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
-            char *utf8 = tt_w2acp(wp, (int)len);
+            char *utf8 = tt_w2u(wp, (int)len);
             if (utf8) {
                 char *u = tt_win_to_unix(utf8);
                 if (u) { upath = u; free(u); }
@@ -2056,7 +2056,8 @@ static WINAPI HRESULT tt_OpenStreamOnFile(PFN_ALLOCATEBUFFER lpAlloc, PFN_FREEBU
         } else {
             size_t len = 0;
             if (!tt_safe_cstrnlen(lpszFileName, 32768, &len)) return MAPI_E_INVALID_PARAMETER;
-            char *u = tt_win_to_unix(lpszFileName);
+            tt::AU utf8(lpszFileName);
+            char *u = utf8.c_str() ? tt_win_to_unix(utf8.c_str()) : nullptr;
             if (u) { upath = u; free(u); }
         }
     }

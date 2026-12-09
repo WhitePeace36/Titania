@@ -84,7 +84,6 @@ NTSTATUS_ win32_to_status(DWORD e)
     default: return ST_UNSUCCESSFUL;
     }
 }
-std::u16string ustr(const UNICODE_STRING *u) { return u && u->Buffer ? std::u16string((const char16_t *)u->Buffer, u->Length / 2) : std::u16string(); }
 std::string utf8(const std::u16string &s) { char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size()); std::string r(u); free(u); return r; }
 std::u16string wide(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); std::u16string r((const char16_t *)w); free(w); return r; }
 bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]; i++) if (i >= s.size() || towlower(s[i]) != (WCHAR)tolower((unsigned char)p[i])) return false; return true; }
@@ -3834,24 +3833,48 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *
 }
 static WINAPI NTSTATUS_ tt_RtlAnsiStringToUnicodeString(UNICODE_STRING *dst, const ANSI_STRING_ *src, BOOLEAN alloc)
 {
-    std::string a(src->Buffer, src->Length);
-    std::u16string w = wide(a);
-    ULONG need = (ULONG)w.size() * 2;
-    if (alloc) { dst->Buffer = (WCHAR *)tt_heap_alloc(need + 2, false); dst->MaximumLength = (USHORT)(need + 2); }
-    else if (dst->MaximumLength < need) return ST_BUFFER_OVERFLOW;
-    memcpy(dst->Buffer, w.data(), need);
-    if (dst->MaximumLength > need) dst->Buffer[need / 2] = 0;
+    if (!dst || !src) return ST_ACCESS_VIOLATION;
+    if (src->Length && !src->Buffer) return ST_ACCESS_VIOLATION;
+    int wchars = src->Length ? tt_mb_to_utf16(tt_acp, src->Buffer, (int)src->Length, nullptr, 0) : 0;
+    if (wchars < 0) wchars = 0;
+    ULONG need = (ULONG)wchars * 2u;
+    if (need > 0xFFFCu) return ST_BUFFER_OVERFLOW;
+    if (alloc) {
+        WCHAR *b = (WCHAR *)tt_heap_alloc(need + 2u, false);
+        if (!b) return ST_NO_MEMORY;
+        dst->Buffer = b;
+        dst->MaximumLength = (USHORT)(need + 2u);
+    } else if (dst->MaximumLength < need + 2u) {
+        return ST_BUFFER_OVERFLOW;
+    } else if (!dst->Buffer) {
+        return ST_ACCESS_VIOLATION;
+    }
+    if (wchars) tt_mb_to_utf16(tt_acp, src->Buffer, (int)src->Length, dst->Buffer, wchars);
+    dst->Buffer[wchars] = 0;
     dst->Length = (USHORT)need;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_RtlUnicodeStringToAnsiString(ANSI_STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
-    std::string a = utf8(ustr(src));
-    ULONG need = (ULONG)a.size();
-    if (alloc) { dst->Buffer = (char *)tt_heap_alloc(need + 1, false); dst->MaximumLength = (USHORT)(need + 1); }
-    else if (dst->MaximumLength < need) return ST_BUFFER_OVERFLOW;
-    memcpy(dst->Buffer, a.data(), need);
-    if (dst->MaximumLength > need) dst->Buffer[need] = 0;
+    if (!dst || !src) return ST_ACCESS_VIOLATION;
+    if (src->Length && !src->Buffer) return ST_ACCESS_VIOLATION;
+    int wlen = (int)(src->Length / 2);
+    int n = wlen ? tt_utf16_to_mb(tt_acp, src->Buffer, wlen, nullptr, 0) : 0;
+    if (n < 0) n = 0;
+    ULONG need = (ULONG)n;
+    if (need > 0xFFFEu) return ST_BUFFER_OVERFLOW;
+    if (alloc) {
+        char *b = (char *)tt_heap_alloc(need + 1u, false);
+        if (!b) return ST_NO_MEMORY;
+        dst->Buffer = b;
+        dst->MaximumLength = (USHORT)(need + 1u);
+    } else if (dst->MaximumLength < need + 1u) {
+        return ST_BUFFER_OVERFLOW;
+    } else if (!dst->Buffer) {
+        return ST_ACCESS_VIOLATION;
+    }
+    if (n) tt_utf16_to_mb(tt_acp, src->Buffer, wlen, dst->Buffer, n);
+    dst->Buffer[n] = 0;
     dst->Length = (USHORT)need;
     return ST_SUCCESS;
 }

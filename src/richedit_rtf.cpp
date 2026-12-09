@@ -121,14 +121,17 @@ static const char *iconv_name(unsigned cp, char *buf, size_t n)
     return buf;
 }
 
+/* dedicated internal sentinel for RTF Wingdings so Win32 CP_MACCP (2) does not collide */
+static constexpr unsigned CP_WINGDINGS_INTERNAL = 0xFFFF0002u;
+
 std::u16string cp_decode(unsigned cp, const char *s, size_t n)
 {
     std::u16string out;
     if (!n) return out;
     if (cp == 1200) { out.assign((const char16_t *)s, n / 2); return out; }
     if (cp == 42) { for (size_t i = 0; i < n; i++) out.push_back(symbol_char((unsigned char)s[i])); return out; }
-    if (cp == 2) { for (size_t i = 0; i < n; i++) out.push_back(wingdings_char((unsigned char)s[i])); return out; }
-    if (cp == 0) cp = tt_acp;   /* CP_ACP: the process's ANSI code page (bug: always UTF-8) */
+    if (cp == CP_WINGDINGS_INTERNAL) { for (size_t i = 0; i < n; i++) out.push_back(wingdings_char((unsigned char)s[i])); return out; }
+    if (cp <= 3) cp = tt_cp_resolve(cp);   /* CP_ACP / CP_OEMCP / CP_MACCP / CP_THREAD_ACP */
     if (cp == 65001) {   /* text that is not UTF-8 is read as 1252 */
         if (utf8_valid(s, n)) {
             int k = tt_utf8_to_utf16(s, (int)n, nullptr, 0);
@@ -163,7 +166,7 @@ std::string cp_encode(unsigned cp, const std::u16string &s)
     std::string out;
     if (s.empty()) return out;
     if (cp == 1200) { out.assign((const char *)s.data(), s.size() * 2); return out; }
-    if (cp == 0) cp = tt_acp;
+    if (cp <= 3) cp = tt_cp_resolve(cp);
     if (cp == 65001) {
         int k = tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
         if (k > 0) { out.resize((size_t)k); tt_utf16_to_utf8((const WCHAR *)s.data(), (int)s.size(), &out[0], k); }
@@ -270,7 +273,7 @@ struct reader {
     {
         font_entry *f = find_font(st.font >= 0 ? st.font : deff);
         if (!f) return ansicpg;
-        if (f->wingdings) return 2;
+        if (f->wingdings) return CP_WINGDINGS_INTERNAL;
         if (f->cpg) return f->cpg;
         return charset_cp(f->charset, ansicpg);
     }

@@ -639,11 +639,13 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeStringFromAsciiz(UNICODE_STRING *s, con
     if (!s || !src) return FALSE;
     size_t n = strlen(src);
     if (n > 0x7FFE) return FALSE;
-    WCHAR *b = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);
+    int l = tt_mb_to_utf16(tt_acp, src, (int)n + 1, nullptr, 0);
+    if (l <= 0 || (size_t)l > 0x7FFF) return FALSE;
+    WCHAR *b = (WCHAR *)tt_heap_alloc((size_t)l * 2, false);
     if (!b) return FALSE;
-    int l = tt_utf8_to_utf16(src, (int)n + 1, b, (int)n + 1);
-    if (l <= 0) { tt_heap_free(b); return FALSE; }
-    s->Buffer = b; s->Length = (USHORT)((l - 1) * 2); s->MaximumLength = (USHORT)((n + 1) * 2);
+    int got = tt_mb_to_utf16(tt_acp, src, (int)n + 1, b, l);
+    if (got <= 0) { tt_heap_free(b); return FALSE; }
+    s->Buffer = b; s->Length = (USHORT)((got - 1) * 2); s->MaximumLength = (USHORT)(l * 2);
     return TRUE;
 }
 /* Unicode upper case of one character: CharUpperW with the character in the low word */
@@ -681,23 +683,23 @@ static WINAPI NTSTATUS tt_RtlUnicodeToMultiByteN(char *dst, ULONG dlen, ULONG *w
     if ((!dst && dlen) || (!src && slen)) return ST_INVALID_PARAMETER;
     std::string u;
     {
-        int n = tt_utf16_to_utf8(src, (int)(slen / 2), nullptr, 0);
+        int n = slen >= 2 ? tt_utf16_to_mb(tt_acp, src, (int)(slen / 2), nullptr, 0) : 0;
         u.resize(n > 0 ? (size_t)n : 0);
-        if (n > 0) tt_utf16_to_utf8(src, (int)(slen / 2), u.data(), n);
+        if (n > 0) tt_utf16_to_mb(tt_acp, src, (int)(slen / 2), u.data(), n);
     }
     ULONG n = (ULONG)u.size() < dlen ? (ULONG)u.size() : dlen;
-    memcpy(dst, u.data(), n);
+    if (n) memcpy(dst, u.data(), n);
     if (written) *written = n;
     return n < u.size() ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dlen, ULONG *written, const char *src, ULONG slen)
 {
     if ((!dst && dlen) || (!src && slen)) return ST_INVALID_PARAMETER;
-    int n = slen ? tt_utf8_to_utf16(src, (int)slen, nullptr, 0) : 0;
+    int n = slen ? tt_mb_to_utf16(tt_acp, src, (int)slen, nullptr, 0) : 0;
     std::u16string w((size_t)(n > 0 ? n : 0), u'\0');
-    if (n > 0) tt_utf8_to_utf16(src, (int)slen, (WCHAR *)w.data(), n);
+    if (n > 0) tt_mb_to_utf16(tt_acp, src, (int)slen, (WCHAR *)w.data(), n);
     ULONG bytes = (ULONG)w.size() * 2, c = bytes < (dlen & ~1u) ? bytes : (dlen & ~1u);
-    memcpy(dst, w.data(), c);
+    if (c) memcpy(dst, w.data(), c);
     if (written) *written = c;
     return c < bytes ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }

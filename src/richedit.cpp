@@ -1382,7 +1382,7 @@ LRESULT get_text_ex(re *e, const GETTEXTEX_ *gt, void *buf)
         memcpy(buf, s.data(), (size_t)k * 2); ((WCHAR *)buf)[k] = 0;
         return k;
     }
-    std::string a = cp_encode(gt->codepage, s);
+    std::string a = cp_encode(tt_cp_resolve(gt->codepage), s);
     long k = std::min((long)a.size(), (long)gt->cb - 1);
     if (k > 0 && k < (long)a.size() && a[(size_t)k - 1] == '\r' && a[(size_t)k] == '\n') k--;
     memcpy(buf, a.data(), (size_t)k); ((char *)buf)[k] = 0;
@@ -1396,7 +1396,7 @@ LRESULT get_text_length_ex(re *e, const GETTEXTLENGTHEX_ *gl)
     std::u16string s = range_text(e, 0, len(e), (gl->flags & GTL_USECRLF) != 0, false);
     if (gl->flags & GTL_NUMBYTES) {
         if (gl->codepage == 1200) return (LRESULT)s.size() * 2;
-        return (LRESULT)cp_encode(gl->codepage, s).size();
+        return (LRESULT)cp_encode(tt_cp_resolve(gl->codepage), s).size();
     }
     return (LRESULT)s.size();
 }
@@ -1417,7 +1417,7 @@ LRESULT set_text_ex(re *e, const SETTEXTEX_ *st, const void *text)
             const char *a = (const char *)text;
             size_t n = strlen(a);
             if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; s = cp_decode(65001, a, n); }
-            else s = cp_decode(st->codepage, a, n);
+            else s = cp_decode(tt_cp_resolve(st->codepage), a, n);
         }
     }
     if (sel) {
@@ -1468,7 +1468,7 @@ LRESULT stream_in(re *e, WPARAM fmt, EDITSTREAM_ *es)
     else {
         const char *a = data.data();
         size_t n = data.size();
-        unsigned cp = (fmt & SF_USECODEPAGE) ? (unsigned)(fmt >> 16) : 0;
+        unsigned cp = tt_cp_resolve((fmt & SF_USECODEPAGE) ? (unsigned)((fmt >> 16) & 0xFFFFu) : 0);
         if (n >= 3 && (unsigned char)a[0] == 0xEF && (unsigned char)a[1] == 0xBB && (unsigned char)a[2] == 0xBF) { a += 3; n -= 3; cp = 65001; }
         s = cp_decode(cp, a, n);
     }
@@ -1489,7 +1489,7 @@ LRESULT stream_out(re *e, WPARAM fmt, EDITSTREAM_ *es)
     else {
         std::u16string s = range_text(e, lo, sel ? hi : len(e), true, sel);
         if (fmt & SF_UNICODE) out.assign((const char *)s.data(), s.size() * 2);
-        else out = cp_encode((fmt & SF_USECODEPAGE) ? (unsigned)(fmt >> 16) : 0, s);
+        else out = cp_encode(tt_cp_resolve((fmt & SF_USECODEPAGE) ? (unsigned)((fmt >> 16) & 0xFFFFu) : 0), s);
     }
     LRESULT written = 0;
     size_t pos = 0;
@@ -2740,7 +2740,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         bool crlf = gt && (gt->flags & GTL_USECRLF);
         std::u16string t = range_text(e, 0, len(e), crlf, false);
         if (gt && gt->codepage == 1200) res = (gt->flags & GTL_NUMBYTES) ? (LRESULT)(t.size() * 2) : (LRESULT)t.size();
-        else res = (LRESULT)cp_encode(gt ? gt->codepage : 0, t).size();
+        else res = (LRESULT)cp_encode(tt_cp_resolve(gt ? gt->codepage : 0), t).size();
         break;
     }
     case EM_GETTEXTEX_: {
@@ -2751,7 +2751,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
                                     : range_text(e, 0, len(e), (gt->flags & GT_USECRLF) != 0, false, (gt->flags & GT_NOHIDDENTEXT) != 0);
         if (gt->codepage == 1200) res = copy_out(e, t, (void *)lp, (long)(gt->cb / 2), false);
         else {
-            std::string enc = cp_encode(gt->codepage, t);
+            std::string enc = cp_encode(tt_cp_resolve(gt->codepage), t);
             size_t k = std::min(enc.size(), (size_t)gt->cb - 1);
             memcpy((void *)lp, enc.data(), k);
             ((char *)lp)[k] = 0;
@@ -2766,7 +2766,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         std::u16string t;
         if (lp) {
             if (cp == 1200) t = std::u16string((const char16_t *)lp);
-            else t = cp_decode(cp, (const char *)lp, strlen((const char *)lp));
+            else t = cp_decode(tt_cp_resolve(cp), (const char *)lp, strlen((const char *)lp));
         }
         if (sel_only) {
             int n = len(e);
