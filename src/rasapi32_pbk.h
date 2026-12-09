@@ -27,6 +27,8 @@ struct file {
     bool all_users = false;       /* the all-users phonebook (RASENTRYNAME REN_AllUsers) */
     bool is_default = false;      /* one of the two system phonebooks: missing means empty */
     bool exists = false;
+    bool read_only = false;       /* locked, not writable (no write access, READONLY): commit fails */
+    bool too_long = false;        /* an entry being changed has more lines than are read: commit fails */
     std::string bytes;
     uint32_t head = 0;            /* bytes before the first section */
     std::vector<section> secs;
@@ -51,7 +53,9 @@ DWORD books(const WCHAR *path, std::vector<file> *out);
 DWORD load(file &f);
 
 /* read-modify-write under an exclusive lock that other processes honour: fn(f) changes the freshly read f and
- * returns 0 to have it written (to a temporary file renamed over the phonebook) or an error to leave it */
+ * returns 0 to have it written (to a temporary file renamed over the phonebook) or an error to leave it.
+ * A phonebook that cannot be written is still locked (fn may change only what is outside it); its commit fails
+ * with ERROR_CANNOT_WRITE_PHONEBOOK */
 DWORD lock_load(file &f, bool create, int *fd);
 DWORD commit(file &f);
 void unlock(int fd);
@@ -86,8 +90,12 @@ struct secret {
     std::string eap;
     ~secret();
 };
+/* the user's records are the calling user's (its SID in the value name); all-users ones are machine-protected.
+ * Callers serialise read-modify-write under the entry's phonebook lock (modify) */
 bool secret_get(bool all_users, DWORD uid, secret *s);
 DWORD secret_put(bool all_users, DWORD uid, const secret &s);   /* nothing in s (have 0): removed */
 void secret_drop(DWORD uid);                                     /* both scopes (the entry is deleted) */
+void wipe(std::string &s);
+void wipe(std::u16string &s);
 
 } // namespace pbk

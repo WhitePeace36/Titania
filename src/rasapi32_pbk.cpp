@@ -17,16 +17,18 @@
  *
  * Credentials and dial parameters never go into the phonebook: they are a record per entry (its DialParamsUID),
  * protected with CryptProtectData (the prefix's DPAPI key, as credman's file store) and kept below
- * HKLM\SECURITY\Runtime\Ras, which programs cannot open (Windows keeps them as LSA secrets).
+ * HKLM\SECURITY\Runtime\Ras, which the registry API does not open to programs (Windows keeps them as LSA secrets).
  */
 #include "rasapi32_pbk.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 #define ERROR_CANNOT_OPEN_PHONEBOOK 621
@@ -34,7 +36,8 @@
 #define ERROR_CANNOT_WRITE_PHONEBOOK 624
 
 bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::string *out);   /* registry.cpp */
-void tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n);
+bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n);
+char *tt_user_sid_string(void);                                                         /* security.cpp, malloc'd */
 
 namespace pbk {
 namespace {
@@ -78,7 +81,7 @@ bool is_marker(const std::string &k) { return key_is(k, "NETCOMPONENTS") || key_
 
 /* the lines of a section's bytes (after its header line): "key=value", trimmed; blank, comment and other lines are
  * not kept (Windows does not keep them either when it rewrites an entry) */
-std::vector<line> parse_lines(const std::string &bytes, const section &s)
+std::vector<line> parse_lines(const std::string &bytes, const section &s, bool *cut = nullptr)
 {
     std::vector<line> out;
     const char *p = bytes.data() + s.off, *end = p + s.len;
@@ -96,6 +99,7 @@ std::vector<line> parse_lines(const std::string &bytes, const section &s)
         }
         p = nl ? nl + 1 : end;
     }
+    if (cut && p < end) *cut = true;
     return out;
 }
 
@@ -204,7 +208,7 @@ std::vector<line> &file::lines(int i)
     section &s = secs[(size_t)i];
     if (s.edit < 0) {
         std::u16string n = name(i);
-        edited e{ utf8_of((const WCHAR *)n.c_str()), parse_lines(bytes, s) };
+        edited e{ utf8_of((const WCHAR *)n.c_str()), parse_lines(bytes, s, &too_long) };   /* cut: commit refuses */
         span b = entry_block(e.lines);
         if (!get(e.lines, b, "Encoding")) e.lines.insert(e.lines.begin(), line{ "Encoding", "1" });
         else set(e.lines, b, "Encoding", "1");   /* written in UTF-8 from now on */
@@ -235,6 +239,7 @@ void file::parse()
 {
     secs.clear();
     edits.clear();
+    too_long = false;
     head = (uint32_t)bytes.size();
     const char *base = bytes.data(), *p = base, *end = base + bytes.size();
     section *cur = nullptr;
@@ -307,13 +312,20 @@ DWORD load(file &f)
     return r;
 }
 
-/* create: a missing phonebook is made (empty; the system ones with their folder) */
+/* create: a missing phonebook is made (empty; the system ones with their folder). Opened for writing so that
+ * the file's own protection counts (its mode; READONLY in user.DOSATTRIB, where Wine and Samba keep it); a file
+ * that cannot be written is locked read only */
 DWORD lock_load(file &f, bool create, int *out)
 {
     const char *path = f.unix_path.c_str();
     for (int tries = 0; tries < 64; tries++) {
         if (not_a_file(path)) return ERROR_CANNOT_OPEN_PHONEBOOK;
-        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        int fd = open(path, O_RDWR | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        f.read_only = fd < 0 && (errno == EACCES || errno == EROFS || errno == EPERM);
+        if (f.read_only) fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        char attr[32];
+        ssize_t an = fd < 0 ? -1 : fgetxattr(fd, "user.DOSATTRIB", attr, sizeof attr - 1);
+        if (an > 0) { attr[an] = 0; f.read_only |= (strtoul(attr, nullptr, 0) & 1 /* FILE_ATTRIBUTE_READONLY */) != 0; }
         if (fd < 0 && errno == ENOENT && create) {
             if (f.is_default) make_dirs(f);
             fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0666);
@@ -333,9 +345,28 @@ DWORD lock_load(file &f, bool create, int *out)
     return ERROR_CANNOT_OPEN_PHONEBOOK;
 }
 
+/* the file's user.* attributes (DOS attributes, stored security descriptor) onto its replacement */
+void copy_xattrs(const char *from, int to)
+{
+    char names[4096];
+    ssize_t n = listxattr(from, names, sizeof names);
+    std::vector<char> v;
+    for (ssize_t i = 0; i < n; i += (ssize_t)strlen(names + i) + 1) {
+        const char *k = names + i;
+        if (strncmp(k, "user.", 5)) continue;
+        ssize_t len = getxattr(from, k, nullptr, 0);
+        if (len < 0 || len > 65536) continue;
+        v.resize((size_t)len + 1);
+        len = getxattr(from, k, v.data(), v.size());
+        if (len >= 0) fsetxattr(to, k, v.data(), (size_t)len, 0);
+    }
+}
+
 DWORD commit(file &f)
 {
+    if (f.read_only || f.too_long) return ERROR_CANNOT_WRITE_PHONEBOOK;
     std::string data = serialize(f);
+    if (data.size() > PBK_MAX) return ERROR_CANNOT_WRITE_PHONEBOOK;   /* nobody could read it any more */
     char *real = realpath(f.unix_path.c_str(), nullptr);   /* a link is followed: the file it names is replaced */
     std::string target = real ? real : f.unix_path;
     free(real);
@@ -346,6 +377,7 @@ DWORD commit(file &f)
     mode_t mode = !stat(target.c_str(), &st) ? (st.st_mode & 07777) : 0644;
     int fd = mkostemp(&tmp[0], O_CLOEXEC);
     if (fd < 0) return ERROR_CANNOT_WRITE_PHONEBOOK;
+    copy_xattrs(target.c_str(), fd);
     bool ok = !fchmod(fd, mode);
     for (size_t off = 0; ok && off < data.size();) {
         ssize_t n = write(fd, data.data() + off, data.size() - off);
@@ -433,19 +465,30 @@ void set(std::vector<line> &l, span s, const char *key, const std::string &value
 namespace {
 struct blob { DWORD cb; BYTE *pb; };
 const char16_t *scope(bool all_users) { return all_users ? u"Ras\\AllUsers" : u"Ras\\User"; }
-void uid_name(DWORD uid, char16_t out[11])
+/* the record's value name: "<uid>" for all users, "<user SID>_<uid>" for the user's */
+std::u16string record_name(bool all_users, DWORD uid)
 {
-    char d[11]; int n = 0;
-    do d[n++] = (char)('0' + uid % 10); while (uid /= 10);
-    for (int i = 0; i < n; i++) out[i] = (char16_t)d[n - 1 - i];
-    out[n] = 0;
+    char b[16];
+    snprintf(b, sizeof b, "%u", (unsigned)uid);
+    std::string n = b;
+    if (!all_users) {
+        static const std::string sid = [] {
+            char *s = tt_user_sid_string();
+            std::string r = s ? s : "";
+            free(s);
+            return r;
+        }();
+        n = sid + "_" + n;
+    }
+    return std::u16string(n.begin(), n.end());
 }
 BYTE entropy_bytes[] = "Titania RAS credentials";
-void wipe(std::string &s) { if (!s.empty()) explicit_bzero(&s[0], s.size()); }
-void wipe(std::u16string &s) { if (!s.empty()) explicit_bzero(&s[0], s.size() * 2); }
+constexpr DWORD PROTECT_FLAGS = 1 /* CRYPTPROTECT_UI_FORBIDDEN */, LOCAL_MACHINE = 4 /* CRYPTPROTECT_LOCAL_MACHINE */;
 void put_u32(std::string &o, uint32_t v) { o.append((const char *)&v, 4); }
 } // namespace
 
+void wipe(std::string &s) { if (!s.empty()) explicit_bzero(&s[0], s.size()); }
+void wipe(std::u16string &s) { if (!s.empty()) explicit_bzero(&s[0], s.size() * 2); }
 secret::~secret() { wipe(user); wipe(password); wipe(domain); wipe(psk); wipe(callback); wipe(eap); }
 
 bool secret_get(bool all_users, DWORD uid, secret *s)
@@ -454,12 +497,12 @@ bool secret_get(bool all_users, DWORD uid, secret *s)
     typedef HANDLE (WINAPI *lfree_t)(HANDLE);
     static const unprot_t unprot = (unprot_t)tt_builtin_lookup("crypt32", "CryptUnprotectData");
     static const lfree_t lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
-    char16_t name[11];
-    uid_name(uid, name);
     std::string stored;
-    if (!tt_reg_private_blob_get(scope(all_users), name, &stored) || stored.size() > 0x400000) return false;   /* above 1 MiB EAP data + DPAPI framing */
+    if (!tt_reg_private_blob_get(scope(all_users), record_name(all_users, uid).c_str(), &stored) ||
+        stored.size() > 0x400000)   /* above 1 MiB EAP data + DPAPI framing */
+        return false;
     blob in{ (DWORD)stored.size(), (BYTE *)stored.data() }, ent{ sizeof entropy_bytes, entropy_bytes }, out{ 0, nullptr };
-    if (!unprot || !unprot(&in, nullptr, &ent, nullptr, nullptr, 1 /* CRYPTPROTECT_UI_FORBIDDEN */, &out)) return false;
+    if (!unprot || !unprot(&in, nullptr, &ent, nullptr, nullptr, PROTECT_FLAGS, &out)) return false;
     /* "RAS1", have, then user, password, domain, psk, callback (UTF-16) and eap (bytes), each with a u32 length */
     std::string plain((const char *)out.pb, out.cb);
     explicit_bzero(out.pb, out.cb);
@@ -480,7 +523,8 @@ bool secret_get(bool all_users, DWORD uid, secret *s)
     if (ok) {
         memcpy(&s->have, plain.data() + 4, 4);
         std::u16string *w[5] = { &s->user, &s->password, &s->domain, &s->psk, &s->callback };
-        for (int i = 0; i < 5; i++) w[i]->assign((const char16_t *)f[i].data(), f[i].size() / 2);
+        for (int i = 0; i < 5; i++) { wipe(*w[i]); w[i]->assign((const char16_t *)f[i].data(), f[i].size() / 2); }
+        wipe(s->eap);
         s->eap = f[5];
     }
     for (std::string &x : f) wipe(x);
@@ -494,31 +538,32 @@ DWORD secret_put(bool all_users, DWORD uid, const secret &s)
     typedef HANDLE (WINAPI *lfree_t)(HANDLE);
     static const prot_t prot = (prot_t)tt_builtin_lookup("crypt32", "CryptProtectData");
     static const lfree_t lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
-    char16_t name[11];
-    uid_name(uid, name);
-    if (!s.have) { tt_reg_private_blob_set(scope(all_users), name, nullptr, 0); return 0; }
-    std::string plain("RAS1");
-    put_u32(plain, s.have);
+    std::u16string name = record_name(all_users, uid);
+    if (!s.have) return tt_reg_private_blob_set(scope(all_users), name.c_str(), nullptr, 0) ? 0 : ERROR_CANNOT_WRITE_PHONEBOOK;
     const std::u16string *w[5] = { &s.user, &s.password, &s.domain, &s.psk, &s.callback };
+    size_t total = 8 + 4 + s.eap.size();
+    for (const std::u16string *x : w) total += 4 + x->size() * 2;
+    std::string plain;
+    plain.reserve(total);   /* one buffer: no copy of the secrets is freed unwiped */
+    plain += "RAS1";
+    put_u32(plain, s.have);
     for (const std::u16string *x : w) { put_u32(plain, (uint32_t)(x->size() * 2)); plain.append((const char *)x->data(), x->size() * 2); }
     put_u32(plain, (uint32_t)s.eap.size());
     plain += s.eap;
     blob in{ (DWORD)plain.size(), (BYTE *)plain.data() }, ent{ sizeof entropy_bytes, entropy_bytes }, out{ 0, nullptr };
     BOOL ok = prot && prot(&in, (const WCHAR *)u"RAS credentials", &ent, nullptr, nullptr,
-                           1 /* CRYPTPROTECT_UI_FORBIDDEN */, &out);
+                           PROTECT_FLAGS | (all_users ? LOCAL_MACHINE : 0), &out);
     wipe(plain);
     if (!ok) return ERROR_ACCESS_DENIED;
-    tt_reg_private_blob_set(scope(all_users), name, out.pb, out.cb);
+    bool stored = tt_reg_private_blob_set(scope(all_users), name.c_str(), out.pb, out.cb);
     lfree(out.pb);
-    return 0;
+    return stored ? 0 : ERROR_CANNOT_WRITE_PHONEBOOK;
 }
 
 void secret_drop(DWORD uid)
 {
-    char16_t name[11];
-    uid_name(uid, name);
-    tt_reg_private_blob_set(scope(false), name, nullptr, 0);
-    tt_reg_private_blob_set(scope(true), name, nullptr, 0);
+    tt_reg_private_blob_set(scope(false), record_name(false, uid).c_str(), nullptr, 0);
+    tt_reg_private_blob_set(scope(true), record_name(true, uid).c_str(), nullptr, 0);
 }
 
 } // namespace pbk
