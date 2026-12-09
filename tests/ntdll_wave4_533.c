@@ -165,6 +165,27 @@ typedef struct {
 #define INIT_US(us, s) do { (us).Buffer = (WCHAR *)(s); (us).Length = (USHORT)(wcslen(s) * 2); (us).MaximumLength = (us).Length + 2; } while (0)
 #define INIT_OA(oa) do { memset(&(oa), 0, sizeof (oa)); (oa).Length = sizeof (oa); } while (0)
 
+#ifndef _WIN64
+/* the bytes an stdcall function pops when called with nargs zero arguments */
+static unsigned stdcall_popped(void *fn, unsigned nargs)
+{
+    unsigned left;
+    __asm__ volatile(
+        "movl %%esp, %%esi\n\t"
+        "movl %2, %%ecx\n\t"
+        "1: jecxz 2f\n\t"
+        "pushl $0\n\t"
+        "decl %%ecx\n\t"
+        "jmp 1b\n\t"
+        "2: call *%1\n\t"
+        "movl %%esi, %%eax\n\t"
+        "subl %%esp, %%eax\n\t"
+        "movl %%esi, %%esp\n\t"
+        : "=&a"(left) : "b"(fn), "D"(nargs) : "ecx", "edx", "esi", "memory", "cc");
+    return nargs * 4 - left;
+}
+#endif
+
 static const struct { const char *name; DWORD num; int nargs; } table[] = {
     /* ALPC / LPC (21) */
     { "AlpcCancelMessage", 0x0078, 3 },
@@ -309,15 +330,10 @@ static void test_exports_and_stubs(void)
         memcpy(&sz, pz + 4, 4);
         CHECKX(sz, table[i].num);
 #else
-        /* mov eax, imm32 */
-        CHECK(pn[0] == 0xB8);
-        DWORD sn = 0;
-        memcpy(&sn, pn + 1, 4);
-        CHECKX(sn, table[i].num);
-        CHECK(pz[0] == 0xB8);
-        DWORD sz = 0;
-        memcpy(&sz, pz + 1, 4);
-        CHECKX(sz, table[i].num);
+        /* i386 exports are the functions themselves (no number to read): each pops its stdcall arguments.
+         * Every one of these takes all-zero arguments without harm (NULL pointers, NULL handles, zero counts). */
+        CHECKX(stdcall_popped(pn, (unsigned)table[i].nargs), 4u * table[i].nargs);
+        CHECKX(stdcall_popped(pz, (unsigned)table[i].nargs), 4u * table[i].nargs);
 #endif
     }
 }
