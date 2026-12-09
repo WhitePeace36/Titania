@@ -54,7 +54,7 @@ def sandbox(titania, exe, unit, weston):
     tdir = os.path.dirname(titania)
     cmd = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/run',
            '--size', str(1 << 30), '--tmpfs', '/tmp',     # 1 GiB of RAM at most for what a unit writes
-           '--tmpfs', os.path.expanduser('~'), '--ro-bind', tdir, tdir,
+           '--size', str(1 << 20), '--tmpfs', os.path.expanduser('~'), '--ro-bind', tdir, tdir,   # hides the real home
            '--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe),
            '--unshare-pid', '--unshare-ipc', '--unshare-net', '--die-with-parent', '--chdir', '/tmp/wtest', '--clearenv']
     for k, v in env.items():
