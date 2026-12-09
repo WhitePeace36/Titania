@@ -775,7 +775,7 @@ run "sockets (TCP v4/v6, select, UDP, WSAPoll, DNS)" "SOCKETS OK" ../titania soc
 run "async sockets (event select, overlapped/IOCP, AcceptEx/ConnectEx, APCs)" "SOCKASYNC OK" ../titania sockasync.exe
 run "message sockets (WSAAsyncSelect, WSAAsyncGetXByY, wsock32 ordinals)" "SOCKMSG OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania sockmsg.exe
 run "qwave (qWAVE flows: handles, flow ids, DSCP marking through IP_TOS/IPV6_TCLASS, error codes)" "QWAVE OK" env TITANIA_STRICT=1 ../titania qwave.exe
-run "rasapi32 (RAS client without devices, connections or entries: enumeration of every ras.h size and .NET's, dial, phonebook entries, credentials, error strings, statistics, Autodial, notification)" "RASAPI32 OK" env TITANIA_STRICT=1 ../titania rasapi32.exe
+run "rasapi32 (RAS client without devices or connections: enumeration of every ras.h size and .NET's, dial; the phonebook: entries, subentries, both system phonebooks and named ones, unknown keys kept, malformed files, two writer processes; credentials and dial parameters outside the file; error strings, statistics, Autodial, notification)" "RASAPI32 OK" env TITANIA_STRICT=1 ../titania rasapi32.exe
 run "activeds (ADSI helpers: ordinals, memory and strings, per-thread last error, binary encoding, variant arrays, enumerators, no provider for a path)" "ACTIVEDS OK" env TITANIA_STRICT=1 ../titania activeds.exe
 run "icu (icu.dll: __cdecl on x86, casing, collation, default time zone)" "ICU OK" env TITANIA_STRICT=1 ../titania icu.exe
 run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe

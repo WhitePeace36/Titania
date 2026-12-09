@@ -35,7 +35,15 @@ NotifyIpInterfaceChange (the changed interface) and the NLM events (also on rout
 message counts only when an interface appears, goes or changes up/carrier state, an address message
 only when an address appears or goes (not IPv6 lifetime refreshes). NLM sinks of an STA are called on
 their thread through its message loop (orpc's apartment queue), other sinks on the monitor thread.
-rasapi32 is the RAS client of a machine without dial-up/VPN connections or phonebook entries: enumerations
-succeed with 0 entries (structure sizes of every ras.h version checked, ERROR_INVALID_SIZE), connection handles
-are invalid, RasConnectionNotification on all connections registers. The .NET Framework's proxy detection
-(`WebRequest.DefaultWebProxy`) calls it; without the DLL every .NET HTTP request failed.
+rasapi32 is the RAS client of a machine without dial-up/VPN devices or connections: connection and device
+enumerations succeed with 0 (structure sizes of every ras.h version checked, ERROR_INVALID_SIZE), connection handles
+are invalid, RasConnectionNotification on all connections registers, RasDial finds no device. The .NET Framework's
+proxy detection (`WebRequest.DefaultWebProxy`) calls it; without the DLL every .NET HTTP request failed.
+Its phonebook is real (`src/rasapi32_pbk.cpp`): Windows' rasphone.pbk files (`%ProgramData%` for all users and
+`%APPDATA%`, `Microsoft\Network\Connections\Pbk`, or a file a program names), one `[entry]` section each, every
+RASENTRY field under the key Windows writes. Readers take no lock: writers lock the phonebook itself (flock, also
+across processes; re-opened when another writer replaced it meanwhile) and replace it whole (temporary file,
+rename); an entry nothing changed is written back byte for byte, a changed one keeps the keys rasapi32 does not
+know. Only regular files up to 8 MiB are read. Credentials, dial parameters, pre-shared keys and EAP user data
+never go into the file: a CryptProtectData record per entry (its DialParamsUID) below `HKLM\SECURITY\Runtime\Ras`,
+where programs cannot look (Windows: LSA secrets); passwords come back only as the handle `****************`.

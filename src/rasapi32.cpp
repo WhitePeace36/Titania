@@ -1,15 +1,19 @@
 /*
- * rasapi32: the Remote Access Service client of a machine without dial-up/VPN devices, connections or phonebook entries.
+ * rasapi32: the Remote Access Service client of a machine without dial-up/VPN devices or connections, with a real
+ * phonebook.
  *
- * Windows ships rasapi32.dll on every edition; on a machine without RAS devices and phonebook entries:
- * - RasEnumConnections, RasEnumEntries, RasEnumDevices and RasEnumAutodialAddresses succeed with a count of 0;
+ * Windows ships rasapi32.dll on every edition; on a machine without RAS devices:
+ * - RasEnumConnections, RasEnumDevices and RasEnumAutodialAddresses succeed with a count of 0;
  * - every connection handle names no connection (ERROR_INVALID_HANDLE: RasGetConnectStatus, RasHangUp, statistics,
  *   projection and subentry queries); RasConnectionNotification on INVALID_HANDLE_VALUE (every connection) registers
- *   and never signals;
- * - every named phonebook entry is missing (ERROR_CANNOT_FIND_PHONEBOOK_ENTRY: RasDial, RasGet/SetEntryDialParams,
- *   RasGet/SetCredentials, RasDeleteEntry, RasRenameEntry, ...); RasGetEntryProperties of the default entry (NULL or
- *   "") returns the defaults a new entry starts with; no entry can be created (RasSetEntryProperties:
- *   ERROR_CANNOT_WRITE_PHONEBOOK); a phonebook path that is not a file cannot be opened (ERROR_CANNOT_OPEN_PHONEBOOK);
+ *   and never signals; RasDial finds the entry and then no device (ERROR_PORT_NOT_AVAILABLE);
+ * - the phonebook is Windows' (src/rasapi32_pbk.cpp: rasphone.pbk of all users and of the user, or a file a program
+ *   names): entries are created, changed, listed, renamed and deleted (RasSet/GetEntryProperties, RasEnumEntries,
+ *   RasValidateEntryName, RasRenameEntry, RasDeleteEntry, subentries, custom authentication data), every RASENTRY
+ *   field mapped to the key Windows writes; RasGetEntryProperties of the default entry (NULL or "") returns the
+ *   defaults a new entry starts with; a phonebook path that is not a file cannot be opened (ERROR_CANNOT_OPEN_PHONEBOOK);
+ * - credentials, dial parameters, pre-shared keys and EAP user data are saved per entry outside the phonebook,
+ *   DPAPI-protected; a saved password is never returned, only the handle Windows gives ("****************");
  * - RasGetErrorString returns the text of the RAS errors (600..) and of the system errors RAS functions return;
  * - the Autodial settings (enable per dialing location, RASADP_* parameters) persist in HKCU; no address is mapped.
  * Structure sizes are checked as Windows does (ERROR_INVALID_SIZE): ras.h packs to 4 and Windows accepts the size of
@@ -20,10 +24,17 @@
  * ("Error creating the Web Proxy specified in the 'system.net/defaultProxy' configuration section"). Old dialers,
  * ISP/VPN clients and MFC/Delphi "connect to the internet" code import the dial and phonebook functions statically.
  */
-#include "titania.h"
+#include "rasapi32_pbk.h"
+#include <arpa/inet.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include <vector>
 
 #define ERROR_BUFFER_TOO_SMALL 603
@@ -126,15 +137,6 @@ template <typename C> bool rasentry_size(DWORD s)
         s == ver(offsetof(T, fDisableIKEv2Fragmentation)) || s == sizeof(T);
 }
 
-/* no connection or entry exists: the size is checked, then nothing is listed */
-template <typename T> DWORD enum_none(T *buf, DWORD *cb, DWORD *count, bool (*size_ok)(DWORD))
-{
-    if (!cb || !count) return ERROR_INVALID_PARAMETER;
-    if (buf && !size_ok(buf->dwSize)) return ERROR_INVALID_SIZE;
-    *cb = 0; *count = 0;
-    return 0;
-}
-
 /* strings: W as is, A converted from the ANSI code page (NULL stays NULL; unreadable -> invalid=true) */
 static const char *probe_ras_astr(const char *s, bool *invalid)
 {
@@ -155,16 +157,15 @@ struct wstr {
     operator const WCHAR *() const { return w; }
 };
 
-/* a phonebook path (NULL or "": the system's) must name a file; it is not read: it holds no entry this machine dials */
+/* a phonebook path (NULL or "": the system's) must name a file */
 DWORD book_check(const WCHAR *book)
 {
-    if (!book) return 0;
     size_t len = 0;
-    if (!tt_safe_cwcsnlen(book, 32768, &len)) return ERROR_INVALID_PARAMETER;
-    if (!len) return 0;
-    typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    DWORD a = ((gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(book);
-    return a == 0xFFFFFFFF || (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */) ? ERROR_CANNOT_OPEN_PHONEBOOK : 0;
+    if (!book || (tt_safe_cwcsnlen(book, 32768, &len) && !len)) return 0;
+    std::vector<pbk::file> f;
+    if (DWORD r = pbk::books(book, &f)) return r;
+    struct stat st;
+    return stat(f[0].unix_path.c_str(), &st) || !S_ISREG(st.st_mode) ? ERROR_CANNOT_OPEN_PHONEBOOK : 0;
 }
 DWORD book_check(const wstr &book)
 {
@@ -249,6 +250,517 @@ DWORD ras_hangup(HANDLE h)
 
 } // namespace
 
+/* ---- phonebook entries (src/rasapi32_pbk.cpp has the files) ---- */
+namespace {
+/* what Windows returns instead of a saved password; given back to RasSetCredentials / RasSetEntryDialParams it keeps
+ * the saved one */
+const char16_t PW_HANDLE[] = u"****************";
+enum : DWORD {
+    EO_CountryCodes = 0x1, EO_SpecificIp = 0x2, EO_SpecificNameServers = 0x4, EO_IpHeaderCompression = 0x8,
+    EO_RemoteDefaultGateway = 0x10, EO_DisableLcp = 0x20, EO_TerminalAfter = 0x80, EO_ModemLights = 0x100,
+    EO_SwCompression = 0x200, EO_EncryptedPw = 0x400, EO_MsEncryptedPw = 0x800, EO_DataEncryption = 0x1000,
+    EO_LogonCredentials = 0x4000, EO_PromoteAlternates = 0x8000, EO_SecureLocalFiles = 0x10000, EO_EAP = 0x20000,
+    EO_PAP = 0x40000, EO_SPAP = 0x80000, EO_PreviewPhone = 0x200000, EO_SharedPhone = 0x800000, EO_PreviewUserPw = 0x1000000,
+    EO_PreviewDomain = 0x2000000, EO_ShowProgress = 0x4000000, EO_CHAP = 0x8000000, EO_MsCHAP = 0x10000000,
+    EO_MsCHAP2 = 0x20000000, EO_W95MsCHAP = 0x40000000, EO_CustomScript = 0x80000000u,
+    EO2_SecureFilePrint = 0x1, EO2_SecureMsClient = 0x2, EO2_NoMultilink = 0x4, EO2_NoRasCredentials = 0x8, EO2_PSK = 0x10,
+    EO2_NoNbt = 0x40, EO2_GlobalDevice = 0x80, EO2_Reconnect = 0x100, EO2_SharePhone = 0x200,
+};
+/* AuthRestrictions bits per RASEO_Require* flag (shortcut: the AR_F_* values are not documented; these round-trip) */
+const struct { DWORD eo, ar; } auth_bits[] = {
+    { EO_EncryptedPw, 0x2 }, { EO_MsEncryptedPw, 0x4 }, { EO_PAP, 0x8 }, { EO_SPAP, 0x10 }, { EO_CHAP, 0x20 },
+    { EO_MsCHAP, 0x40 }, { EO_MsCHAP2, 0x80 }, { EO_W95MsCHAP, 0x100 }, { EO_EAP, 0x200 },
+};
+
+bool readable(const void *p, size_t n) { NTSTATUS st; return tt_probe_read_range(p, n, &st); }
+bool writable(void *p, size_t n) { NTSTATUS st; return tt_probe_write_range(p, n, &st); }
+
+/* strings: a fixed-size field of a structure <-> UTF-8 (A: the ANSI code page) */
+template <typename C> std::string u8_of(const C *s, size_t cap)
+{
+    size_t n = 0;
+    while (n < cap && s[n]) n++;
+    if (!n) return {};
+    char *u = sizeof(C) == 2 ? tt_w2u((const WCHAR *)s, (int)n) : tt_a2u((const char *)s, (int)n, tt_acp);
+    std::string r = u ? u : "";
+    free(u);
+    return r;
+}
+template <typename C> std::vector<C> c_of(const std::string &u8)
+{
+    std::vector<C> r;
+    if (u8.empty()) return r;
+    if constexpr (sizeof(C) == 2) {
+        WCHAR *w = tt_u2w(u8.data(), (int)u8.size());
+        if (w) r.assign(w, w + tt_wcslen(w));
+        free(w);
+    } else {
+        char *a = tt_u2a(u8.data(), (int)u8.size(), tt_acp);
+        if (a) r.assign(a, a + strlen(a));
+        free(a);
+    }
+    return r;
+}
+template <typename C> void put_field(C *dst, size_t cap, const std::string &u8)
+{
+    std::vector<C> s = c_of<C>(u8);
+    size_t n = s.size() < cap - 1 ? s.size() : cap - 1;
+    if (n) memcpy(dst, s.data(), n * sizeof(C));
+    dst[n] = 0;
+}
+std::u16string w16(const std::string &u8)
+{
+    std::vector<WCHAR> w = c_of<WCHAR>(u8);
+    return std::u16string((const char16_t *)w.data(), w.size());
+}
+std::string u8s(const std::u16string &w) { return u8_of((const WCHAR *)w.c_str(), w.size()); }
+std::string dec(DWORD v) { char b[12]; snprintf(b, sizeof b, "%u", (unsigned)v); return b; }
+/* a decimal number of the file; anything else leaves *v */
+bool num(const std::string *s, DWORD *v)
+{
+    if (!s || s->empty() || s->size() > 10) return false;
+    uint64_t r = 0;
+    for (char c : *s) { if (c < '0' || c > '9') return false; r = r * 10 + (uint64_t)(c - '0'); }
+    if (r > 0xFFFFFFFFu) return false;
+    *v = (DWORD)r;
+    return true;
+}
+std::string hex(const BYTE *p, size_t n)
+{
+    static const char d[] = "0123456789ABCDEF";
+    std::string r;
+    for (size_t i = 0; i < n; i++) { r += d[p[i] >> 4]; r += d[p[i] & 15]; }
+    return r;
+}
+int hexval(char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+bool unhex(const std::string &s, std::string *out)
+{
+    if (s.size() % 2) return false;
+    out->clear();
+    for (size_t i = 0; i < s.size(); i += 2) {
+        int a = hexval(s[i]), b = hexval(s[i + 1]);
+        if (a < 0 || b < 0) return false;
+        *out += (char)(a << 4 | b);
+    }
+    return true;
+}
+DWORD random_dword()
+{
+    DWORD v = 0;
+    while (!v) if (getrandom(&v, sizeof v, 0) != (ssize_t)sizeof v) v = (DWORD)time(nullptr) ^ (DWORD)getpid();
+    return v;
+}
+
+/* RASENTRY fields <-> keys of the entry block, in the order Windows writes them */
+enum fkind : uint8_t { F_DW, F_STR, F_IP4, F_IP6, F_GUID, F_FLAG, F_FLAG2, F_SPECIAL };
+enum special : uint8_t { SP_TYPE, SP_UID, SP_BASEPROTO, SP_EXCLUDED, SP_ENCRYPTION, SP_SHARED, SP_PREFDEVICE, SP_AUTH };
+struct field { const char *key; fkind kind; uint32_t off, arg; uint8_t on, off_v; };
+template <typename C> const std::vector<field> &fields()
+{
+    using T = rasentry<C>;
+#define DW_(k, m) { k, F_DW, (uint32_t)offsetof(T, m), 0, 0, 0 }
+#define STR_(k, m) { k, F_STR, (uint32_t)offsetof(T, m), (uint32_t)(sizeof(((T *)nullptr)->m) / sizeof(C)), 0, 0 }
+#define IP4_(k, m) { k, F_IP4, (uint32_t)offsetof(T, m), 0, 0, 0 }
+#define IP6_(k, m) { k, F_IP6, (uint32_t)offsetof(T, m), 0, 0, 0 }
+#define FL_(k, bit, on, off) { k, F_FLAG, (uint32_t)offsetof(T, dwfOptions), bit, on, off }
+#define FL2_(k, bit, on, off) { k, F_FLAG2, (uint32_t)offsetof(T, dwfOptions2), bit, on, off }
+#define SP_(k, id) { k, F_SPECIAL, 0, id, 0, 0 }
+    static const std::vector<field> t = {
+        SP_("Type", SP_TYPE), FL_("AutoLogon", EO_LogonCredentials, 1, 0), FL2_("UseRasCredentials", EO2_NoRasCredentials, 0, 1),
+        SP_("DialParamsUID", SP_UID), { "Guid", F_GUID, (uint32_t)offsetof(T, guidId), 0, 0, 0 }, SP_("BaseProtocol", SP_BASEPROTO),
+        DW_("VpnStrategy", dwVpnStrategy), SP_("ExcludedProtocols", SP_EXCLUDED), FL_("LcpExtensions", EO_DisableLcp, 0, 1),
+        SP_("DataEncryption", SP_ENCRYPTION), FL_("SwCompression", EO_SwCompression, 1, 0),
+        FL2_("NegotiateMultilinkAlways", EO2_NoMultilink, 0, 1), DW_("DialMode", dwDialMode), DW_("DialPercent", dwDialExtraPercent),
+        DW_("DialSeconds", dwDialExtraSampleSeconds), DW_("HangUpPercent", dwHangUpExtraPercent),
+        DW_("HangUpSeconds", dwHangUpExtraSampleSeconds), DW_("RedialAttempts", dwRedialCount), DW_("RedialSeconds", dwRedialPause),
+        DW_("IdleDisconnectSeconds", dwIdleDisconnectSeconds), FL2_("RedialOnLinkFailure", EO2_Reconnect, 1, 0),
+        STR_("CustomDialDll", szAutodialDll), STR_("CustomDialFunc", szAutodialFunc), STR_("CustomRasDialDll", szCustomDialDll),
+        FL_("SecureLocalFiles", EO_SecureLocalFiles, 1, 0), FL2_("ShareMsFilePrint", EO2_SecureFilePrint, 0, 1),
+        FL2_("BindMsNetClient", EO2_SecureMsClient, 0, 1), SP_("SharedPhoneNumbers", SP_SHARED),
+        FL2_("GlobalDeviceSettings", EO2_GlobalDevice, 1, 0), STR_("PrerequisiteEntry", szPrerequisiteEntry),
+        STR_("PrerequisitePbk", szPrerequisitePbk), SP_("PreferredDevice", SP_PREFDEVICE),
+        FL_("PreviewUserPw", EO_PreviewUserPw, 1, 0), FL_("PreviewDomain", EO_PreviewDomain, 1, 0),
+        FL_("PreviewPhoneNumber", EO_PreviewPhone, 1, 0), FL_("ShowDialingProgress", EO_ShowProgress, 1, 0),
+        FL_("ShowMonitorIconInTaskBar", EO_ModemLights, 1, 0), DW_("CustomAuthKey", dwCustomAuthKey), SP_("AuthRestrictions", SP_AUTH),
+        FL_("IpPrioritizeRemote", EO_RemoteDefaultGateway, 1, 0), DW_("IpInterfaceMetric", dwIPv4InterfaceMetric),
+        FL_("IpHeaderCompression", EO_IpHeaderCompression, 1, 0), IP4_("IpAddress", ipaddr), IP4_("IpDnsAddress", ipaddrDns),
+        IP4_("IpDns2Address", ipaddrDnsAlt), IP4_("IpWinsAddress", ipaddrWins), IP4_("IpWins2Address", ipaddrWinsAlt),
+        FL_("IpAssign", EO_SpecificIp, 2, 1), FL_("IpNameAssign", EO_SpecificNameServers, 2, 1), DW_("IpFrameSize", dwFrameSize),
+        FL2_("IpNBTFlags", EO2_NoNbt, 0, 1), DW_("TcpWindowSize", dwTcpWindowSize), FL2_("IpSecFlags", EO2_PSK, 1, 0),
+        STR_("IpDnsSuffix", szDnsSuffix), IP6_("Ipv6Address", ipv6addr), DW_("Ipv6PrefixLength", dwIPv6PrefixLength),
+        DW_("Ipv6InterfaceMetric", dwIPv6InterfaceMetric), IP6_("Ipv6DnsAddress", ipv6addrDns), IP6_("Ipv6Dns2Address", ipv6addrDnsAlt),
+        DW_("NetworkOutageTime", dwNetworkOutageTime), STR_("IDI", szIDi), STR_("IDR", szIDr), DW_("ImsConfig", fIsImsConfig),
+        DW_("IdiType", IdiType), DW_("IdrType", IdrType), DW_("Disable_IKEv2_Fragmentation", fDisableIKEv2Fragmentation),
+    };
+#undef DW_
+#undef STR_
+#undef IP4_
+#undef IP6_
+#undef FL_
+#undef FL2_
+#undef SP_
+    return t;
+}
+size_t field_size(const field &f, size_t c)
+{
+    switch (f.kind) {
+    case F_STR: return f.arg * c;
+    case F_IP6: case F_GUID: return 16;
+    default: return 4;
+    }
+}
+
+std::string new_guid()
+{
+    BYTE g[16];
+    for (int i = 0; i < 4; i++) { DWORD r = random_dword(); memcpy(g + i * 4, &r, 4); }
+    return hex(g, 16);
+}
+/* the protocols ExcludedProtocols covers: IP, and IPv6 for structures that know it (0x600); NetBEUI and IPX are gone */
+template <typename C> DWORD net_mask(DWORD s) { return s > offsetof(rasentry<C>, ipv6addrDns) ? 0xC : 0x4; }
+
+/* the settings a new entry starts with (also for keys a phonebook lacks) */
+template <typename C> void entry_defaults(rasentry<C> *e, DWORD s)
+{
+    memset(e, 0, s);
+    e->dwSize = s;
+    e->dwfOptions = EO_IpHeaderCompression | EO_RemoteDefaultGateway | EO_ModemLights | EO_SwCompression;
+    e->dwfNetProtocols = 4;     /* RASNP_Ip */
+    e->dwFramingProtocol = 1;   /* RASFP_Ppp */
+    if (s > offsetof(rasentry<C>, dwDialMode)) e->dwDialMode = 1;   /* RASEDM_DialAll */
+    if (s > offsetof(rasentry<C>, dwType)) { e->dwType = 1; e->dwEncryptionType = 3; }   /* RASET_Phone, ET_Optional */
+    if (s > offsetof(rasentry<C>, dwRedialCount)) { e->dwRedialCount = 3; e->dwRedialPause = 60; }
+    if (s > offsetof(rasentry<C>, ipv6addrDns)) e->dwfNetProtocols |= 8;   /* RASNP_Ipv6 */
+}
+
+/* a link (subentry): its device and phone numbers */
+struct phone { std::string number, area; DWORD country_code = 0, country_id = 0; bool rules = false; };
+struct link_info { std::string dev_type, dev_name; std::vector<phone> phones; };
+
+link_info read_link(const std::vector<pbk::line> &l, int i)
+{
+    link_info r;
+    pbk::span lk = pbk::link_block(l, i), dev = pbk::device_block(l, lk);
+    if (auto *v = pbk::get(l, lk, "Device")) r.dev_name = *v;
+    if (dev.b < dev.e) r.dev_type = l[dev.b].value;
+    for (pbk::span g : pbk::phone_groups(l, dev)) {
+        phone p;
+        p.number = l[g.b].value;
+        if (auto *v = pbk::get(l, g, "AreaCode")) p.area = *v;
+        num(pbk::get(l, g, "CountryCode"), &p.country_code);
+        num(pbk::get(l, g, "CountryID"), &p.country_id);
+        DWORD rules = 0;
+        p.rules = num(pbk::get(l, g, "UseDialingRules"), &rules) && rules;
+        r.phones.push_back(std::move(p));
+    }
+    return r;
+}
+/* writes link i (from 0; one past the last adds it) as Windows lays it out; keys rasapi32 does not know stay */
+void write_link(std::vector<pbk::line> &l, int i, const link_info &d)
+{
+    pbk::span lk = pbk::link_block(l, i);
+    if (lk.b == lk.e) {
+        l.push_back({ "MEDIA", "rastapi" });
+        l.push_back({ "Port", "" });
+        lk = pbk::link_block(l, i);
+    }
+    pbk::span dev = pbk::device_block(l, lk);
+    pbk::set(l, { lk.b, dev.b }, "Device", d.dev_name);
+    lk = pbk::link_block(l, i);
+    dev = pbk::device_block(l, lk);
+    if (dev.b == dev.e) l.insert(l.begin() + (ptrdiff_t)lk.e, pbk::line{ "DEVICE", d.dev_type });
+    else l[dev.b].value = d.dev_type;
+    for (size_t j = 0;; j++) {
+        dev = pbk::device_block(l, pbk::link_block(l, i));
+        std::vector<pbk::span> g = pbk::phone_groups(l, dev);
+        if (j >= d.phones.size()) {   /* numbers that are gone, from the last */
+            for (size_t k = g.size(); k-- > j;) l.erase(l.begin() + (ptrdiff_t)g[k].b, l.begin() + (ptrdiff_t)g[k].e);
+            break;
+        }
+        if (j >= g.size()) {   /* a new group after the last one (before LastSelectedPhone and the like) */
+            size_t at = g.empty() ? dev.b + 1 : g.back().e;
+            if (g.empty())
+                while (at < dev.e && !pbk::key_is(l[at].key, "LastSelectedPhone") && !pbk::key_is(l[at].key, "PromoteAlternates") &&
+                       !pbk::key_is(l[at].key, "TryNextAlternateOnFail")) at++;
+            l.insert(l.begin() + (ptrdiff_t)at, pbk::line{ "PhoneNumber", "" });
+            g = pbk::phone_groups(l, pbk::device_block(l, pbk::link_block(l, i)));
+        }
+        const phone &p = d.phones[j];
+        l[g[j].b].value = p.number;
+        const std::pair<const char *, std::string> keys[] = {
+            { "AreaCode", p.area }, { "CountryCode", dec(p.country_code) }, { "CountryID", dec(p.country_id) },
+            { "UseDialingRules", p.rules ? "1" : "0" }, { "Comment", "" }, { "FriendlyName", "" },
+        };
+        for (const auto &k : keys) {
+            g = pbk::phone_groups(l, pbk::device_block(l, pbk::link_block(l, i)));
+            if (k.second.empty() && pbk::get(l, g[j], k.first)) continue;   /* keeps a comment the file has */
+            if (!strcmp(k.first, "Comment") || !strcmp(k.first, "FriendlyName")) { if (!pbk::get(l, g[j], k.first)) pbk::set(l, g[j], k.first, ""); continue; }
+            pbk::set(l, g[j], k.first, k.second);
+        }
+    }
+    dev = pbk::device_block(l, pbk::link_block(l, i));
+    if (!pbk::get(l, dev, "LastSelectedPhone")) pbk::set(l, dev, "LastSelectedPhone", "0");
+}
+
+/* the alternate numbers of a RASENTRY / RASSUBENTRY: consecutive strings after the structure, ending with an empty one */
+template <typename C> bool read_alternates(const BYTE *base, DWORD off, DWORD cb, std::vector<std::string> *out)
+{
+    if (!off) return true;
+    if (off >= cb || (cb - off) / sizeof(C) < 1) return false;
+    const C *p = (const C *)(base + off);
+    size_t n = (cb - off) / sizeof(C), i = 0;
+    for (;;) {
+        size_t s = i;
+        while (i < n && p[i]) i++;
+        if (i >= n) return false;
+        if (i == s) return true;
+        out->push_back(u8_of(p + s, i - s));
+        i++;
+    }
+}
+template <typename C> size_t alternates_size(const std::vector<std::string> &alts)
+{
+    if (alts.empty()) return 0;
+    size_t n = 1;
+    for (const std::string &a : alts) n += c_of<C>(a).size() + 1;
+    return n * sizeof(C);
+}
+template <typename C> void write_alternates(BYTE *at, const std::vector<std::string> &alts)
+{
+    C *p = (C *)at;
+    for (const std::string &a : alts) {
+        std::vector<C> s = c_of<C>(a);
+        if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(C));
+        p += s.size();
+        *p++ = 0;
+    }
+    *p = 0;
+}
+
+/* RASENTRY from an entry's lines (s: the caller's dwSize) */
+template <typename C> void entry_from_lines(const std::vector<pbk::line> &l, rasentry<C> *e, DWORD s)
+{
+    entry_defaults(e, s);
+    pbk::span eb = pbk::entry_block(l);
+    BYTE *base = (BYTE *)e;
+    for (const field &f : fields<C>()) {
+        const std::string *v = pbk::get(l, eb, f.key);
+        if (f.kind != F_SPECIAL && (f.off + field_size(f, sizeof(C)) > s || !v)) continue;
+        DWORD d = 0;
+        switch (f.kind) {
+        case F_DW: if (num(v, &d)) memcpy(base + f.off, &d, 4); break;
+        case F_STR: put_field((C *)(base + f.off), f.arg, *v); break;
+        case F_IP4: { BYTE a[4]; if (inet_pton(AF_INET, v->c_str(), a) == 1) memcpy(base + f.off, a, 4); break; }
+        case F_IP6: { BYTE a[16]; if (inet_pton(AF_INET6, v->c_str(), a) == 1) memcpy(base + f.off, a, 16); break; }
+        case F_GUID: { std::string g; if (unhex(*v, &g) && g.size() == 16) memcpy(base + f.off, g.data(), 16); break; }
+        case F_FLAG: case F_FLAG2: {
+            if (!num(v, &d)) break;
+            DWORD w;
+            memcpy(&w, base + f.off, 4);
+            w = d == f.on ? (w | f.arg) : d == f.off_v ? (w & ~f.arg) : w;
+            memcpy(base + f.off, &w, 4);
+            break;
+        }
+        case F_SPECIAL:
+            if (!v || !num(v, &d)) break;
+            switch (f.arg) {
+            case SP_TYPE: if (s > offsetof(rasentry<C>, dwType)) e->dwType = d; break;
+            case SP_BASEPROTO: e->dwFramingProtocol = d == 2 ? 2 : d == 3 ? 4 : 1; break;   /* RASFP_Slip, RASFP_Ras, RASFP_Ppp */
+            case SP_EXCLUDED: e->dwfNetProtocols = ~d & net_mask<C>(s); break;
+            case SP_ENCRYPTION:   /* DE_None 0, DE_IfPossible 8, DE_Require 256, DE_RequireMax 512 */
+                if (d >= 256) e->dwfOptions |= EO_DataEncryption; else e->dwfOptions &= ~EO_DataEncryption;
+                if (s > offsetof(rasentry<C>, dwType)) e->dwEncryptionType = d == 512 ? 2 : d == 256 ? 1 : d ? 3 : 0;
+                break;
+            case SP_SHARED:
+                if (d) e->dwfOptions |= EO_SharedPhone; else e->dwfOptions &= ~EO_SharedPhone;
+                if (s > offsetof(rasentry<C>, dwfOptions2)) e->dwfOptions2 = d ? e->dwfOptions2 | EO2_SharePhone : e->dwfOptions2 & ~EO2_SharePhone;
+                break;
+            case SP_AUTH:
+                for (const auto &a : auth_bits) e->dwfOptions = (d & a.ar) ? e->dwfOptions | a.eo : e->dwfOptions & ~a.eo;
+                break;
+            }
+            break;
+        }
+    }
+    link_info lk = read_link(l, 0);
+    put_field(e->szDeviceType, MAX_DEVTYPE + 1, lk.dev_type);
+    put_field(e->szDeviceName, MAX_DEVNAME + 1, lk.dev_name);
+    if (!lk.phones.empty()) {
+        const phone &p = lk.phones[0];
+        put_field(e->szLocalPhoneNumber, MAX_PHONE + 1, p.number);
+        put_field(e->szAreaCode, MAX_AREA + 1, p.area);
+        e->dwCountryCode = p.country_code;
+        e->dwCountryID = p.country_id;
+        if (p.rules) e->dwfOptions |= EO_CountryCodes;
+    }
+    pbk::span lb = pbk::link_block(l, 0), dev = pbk::device_block(l, lb);
+    DWORD d = 0;
+    if (num(pbk::get(l, dev, "PromoteAlternates"), &d) && d) e->dwfOptions |= EO_PromoteAlternates;
+    if (num(pbk::get(l, { lb.b, dev.b }, "Terminal"), &d) && d) e->dwfOptions |= EO_TerminalAfter;
+    if (num(pbk::get(l, { lb.b, dev.b }, "CustomScript"), &d) && d) e->dwfOptions |= EO_CustomScript;
+    if (auto *v = pbk::get(l, { lb.b, dev.b }, "Name")) put_field(e->szScript, MAX_PATH_, *v);
+    const std::pair<const char *, size_t> x25[] = {
+        { "X25Pad", offsetof(rasentry<C>, szX25PadType) }, { "X25Address", offsetof(rasentry<C>, szX25Address) },
+        { "Facilities", offsetof(rasentry<C>, szX25Facilities) }, { "UserData", offsetof(rasentry<C>, szX25UserData) },
+    };
+    for (const auto &x : x25)
+        if (auto *v = pbk::get(l, dev, x.first)) put_field((C *)(base + x.second), x.second == offsetof(rasentry<C>, szX25PadType) ? MAX_PAD + 1 : MAX_X25 + 1, *v);
+    if (s > offsetof(rasentry<C>, dwSubEntries)) e->dwSubEntries = (DWORD)pbk::link_count(l);
+}
+
+/* an entry's lines from a RASENTRY (fresh: a new entry, which gets its DialParamsUID and Guid) */
+template <typename C> void entry_to_lines(std::vector<pbk::line> &l, const rasentry<C> *e, DWORD s, const std::vector<std::string> &alts, bool fresh)
+{
+    const BYTE *base = (const BYTE *)e;
+    auto put = [&](const char *k, const std::string &v) { pbk::set(l, pbk::entry_block(l), k, v); };
+    DWORD opt2 = s > offsetof(rasentry<C>, dwfOptions2) ? e->dwfOptions2 : 0;
+    for (const field &f : fields<C>()) {
+        if (f.kind != F_SPECIAL && f.kind != F_GUID && f.off + field_size(f, sizeof(C)) > s) continue;
+        DWORD d = 0;
+        char ip[64];
+        switch (f.kind) {
+        case F_DW: memcpy(&d, base + f.off, 4); put(f.key, dec(d)); break;
+        case F_STR: put(f.key, u8_of((const C *)(base + f.off), f.arg)); break;
+        case F_IP4: if (inet_ntop(AF_INET, base + f.off, ip, sizeof ip)) put(f.key, ip); break;
+        case F_IP6: if (inet_ntop(AF_INET6, base + f.off, ip, sizeof ip)) put(f.key, ip); break;
+        case F_GUID:   /* Windows assigns the GUID (a program's is not used); also to an entry a program wrote without */
+            if (fresh || !pbk::get(l, pbk::entry_block(l), f.key)) put(f.key, new_guid());
+            break;
+        case F_FLAG: case F_FLAG2: memcpy(&d, base + f.off, 4); put(f.key, dec((d & f.arg) ? f.on : f.off_v)); break;
+        case F_SPECIAL:
+            switch (f.arg) {
+            case SP_TYPE: {
+                DWORD t = s > offsetof(rasentry<C>, dwType) ? e->dwType : u8_of(e->szDeviceType, MAX_DEVTYPE + 1) == "vpn" ? 2 : 1;
+                put(f.key, dec(t));
+                break;
+            }
+            case SP_UID: if (fresh || !pbk::get(l, pbk::entry_block(l), f.key)) put(f.key, dec(random_dword())); break;
+            case SP_BASEPROTO: put(f.key, e->dwFramingProtocol == 2 ? "2" : e->dwFramingProtocol == 4 ? "3" : "1"); break;
+            case SP_EXCLUDED: put(f.key, dec(~e->dwfNetProtocols & net_mask<C>(s))); break;
+            case SP_ENCRYPTION: {
+                DWORD et = s > offsetof(rasentry<C>, dwType) ? e->dwEncryptionType : (e->dwfOptions & EO_DataEncryption) ? 1 : 3;
+                put(f.key, et == 0 ? "0" : et == 1 ? "256" : et == 2 ? "512" : "8");
+                break;
+            }
+            case SP_SHARED: put(f.key, (e->dwfOptions & EO_SharedPhone) || (opt2 & EO2_SharePhone) ? "1" : "0"); break;
+            case SP_PREFDEVICE: put(f.key, u8_of(e->szDeviceName, MAX_DEVNAME + 1)); break;
+            case SP_AUTH: {
+                DWORD ar = 0;
+                for (const auto &a : auth_bits) if (e->dwfOptions & a.eo) ar |= a.ar;
+                put(f.key, dec(ar));
+                break;
+            }
+            }
+            break;
+        }
+    }
+    if (fresh) {
+        l.push_back({ "NETCOMPONENTS", "" });
+        l.push_back({ "ms_msclient", (opt2 & EO2_SecureMsClient) ? "0" : "1" });
+        l.push_back({ "ms_server", (opt2 & EO2_SecureFilePrint) ? "0" : "1" });
+    }
+    link_info lk;
+    lk.dev_type = u8_of(e->szDeviceType, MAX_DEVTYPE + 1);
+    lk.dev_name = u8_of(e->szDeviceName, MAX_DEVNAME + 1);
+    phone p;
+    p.number = u8_of(e->szLocalPhoneNumber, MAX_PHONE + 1);
+    p.area = u8_of(e->szAreaCode, MAX_AREA + 1);
+    p.country_code = e->dwCountryCode;
+    p.country_id = e->dwCountryID;
+    p.rules = e->dwfOptions & EO_CountryCodes;
+    lk.phones.push_back(p);
+    for (const std::string &a : alts) { p.number = a; lk.phones.push_back(p); }
+    write_link(l, 0, lk);
+    /* the after-dial script and terminal: keys of the link before its DEVICE= block */
+    auto link_head = [&](const char *k, const std::string &v) {
+        pbk::span lb = pbk::link_block(l, 0);
+        pbk::set(l, { lb.b, pbk::device_block(l, lb).b }, k, v);
+    };
+    std::string script = u8_of(e->szScript, MAX_PATH_);
+    link_head("Terminal", (e->dwfOptions & EO_TerminalAfter) ? "1" : "0");
+    link_head("Script", script.empty() ? "0" : "1");
+    link_head("Name", script);
+    link_head("CustomScript", (e->dwfOptions & EO_CustomScript) ? "1" : "0");
+    std::string ty = u8_of(e->szDeviceType, MAX_DEVTYPE + 1);
+    bool x25_dev = !strcasecmp(ty.c_str(), "x25") || !strcasecmp(ty.c_str(), "pad");
+    const std::pair<const char *, std::string> x25[] = {
+        { "X25Pad", u8_of(e->szX25PadType, MAX_PAD + 1) }, { "X25Address", u8_of(e->szX25Address, MAX_X25 + 1) },
+        { "Facilities", u8_of(e->szX25Facilities, MAX_X25 + 1) }, { "UserData", u8_of(e->szX25UserData, MAX_X25 + 1) },
+    };
+    for (size_t i = 0; i < 4; i++) {   /* X.25 devices' keys follow DEVICE=; kept up to date where a file has them */
+        pbk::span dev = pbk::device_block(l, pbk::link_block(l, 0));
+        if (pbk::get(l, dev, x25[i].first)) pbk::set(l, dev, x25[i].first, x25[i].second);
+        else if (x25_dev) l.insert(l.begin() + (ptrdiff_t)(dev.b + 1 + i < dev.e ? dev.b + 1 + i : dev.e), pbk::line{ x25[i].first, x25[i].second });
+    }
+    pbk::span dev = pbk::device_block(l, pbk::link_block(l, 0));
+    pbk::set(l, dev, "PromoteAlternates", (e->dwfOptions & EO_PromoteAlternates) ? "1" : "0");
+    dev = pbk::device_block(l, pbk::link_block(l, 0));
+    if (!pbk::get(l, dev, "TryNextAlternateOnFail")) pbk::set(l, dev, "TryNextAlternateOnFail", "1");
+}
+
+/* ---- finding entries ---- */
+/* the phonebooks a path names, read; a named one must be a file (the system's may be missing: empty) */
+DWORD open_books(const WCHAR *book, std::vector<pbk::file> *out)
+{
+    if (DWORD r = pbk::books(book, out)) return r;
+    for (pbk::file &f : *out) {
+        if (DWORD r = pbk::load(f)) return r;
+        if (!f.exists && !f.is_default) return ERROR_CANNOT_OPEN_PHONEBOOK;
+    }
+    return 0;
+}
+struct found {
+    std::vector<pbk::file> books;
+    int book = -1, sec = -1;
+    pbk::file &f() { return books[(size_t)book]; }
+    std::vector<pbk::line> lines() const { return books[(size_t)book].read_lines(sec); }
+};
+/* the entry (NULL phonebook: the all-users one first, then the user's) */
+DWORD find_entry(const WCHAR *book, const WCHAR *name, found *o)
+{
+    if (DWORD r = open_books(book, &o->books)) return r;
+    if (!name || !*name) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    for (size_t i = 0; i < o->books.size(); i++) {
+        int s = o->books[i].find(name);
+        if (s >= 0) { o->book = (int)i; o->sec = s; return 0; }
+    }
+    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+}
+/* changes the entry under its phonebook's lock, looked up again there (another process may have changed it) */
+template <typename F> DWORD change_entry(const WCHAR *book, const WCHAR *name, F &&fn)
+{
+    found e;
+    if (DWORD r = find_entry(book, name, &e)) return r;
+    return pbk::modify(e.f(), false, [&](pbk::file &f) -> DWORD {
+        int s = f.find(name);
+        return s < 0 ? ERROR_CANNOT_FIND_PHONEBOOK_ENTRY : fn(f, s);
+    });
+}
+DWORD uid_of(const std::vector<pbk::line> &l)
+{
+    DWORD u = 0;
+    num(pbk::get(l, pbk::entry_block(l), "DialParamsUID"), &u);
+    return u;
+}
+/* the entry's DialParamsUID, given one when it has none (a phonebook a program wrote) */
+DWORD entry_uid(const WCHAR *book, const WCHAR *name, DWORD *uid, bool *all_users)
+{
+    found e;
+    if (DWORD r = find_entry(book, name, &e)) return r;
+    *all_users = e.f().all_users;
+    if ((*uid = uid_of(e.lines()))) return 0;
+    return pbk::modify(e.f(), false, [&](pbk::file &f) -> DWORD {
+        int s = f.find(name);
+        if (s < 0) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+        if ((*uid = uid_of(f.read_lines(s)))) return 0;
+        *uid = random_dword();
+        std::vector<pbk::line> &l = f.lines(s);
+        pbk::set(l, pbk::entry_block(l), "DialParamsUID", dec(*uid));
+        return 0;
+    });
+}
+} // namespace
+
 /* ---- enumeration, connection state ---- */
 template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD *count)
 {
@@ -286,12 +798,43 @@ template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD 
 }
 static WINAPI DWORD tt_RasEnumConnectionsW(rasconn<WCHAR> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
 static WINAPI DWORD tt_RasEnumConnectionsA(rasconn<char> *c, DWORD *cb, DWORD *n) { return enum_conns(c, cb, n); }
+/* the entries of the phonebook named (NULL: the all-users one, then the user's), in file order */
 template <typename C> static DWORD enum_entries(const C *reserved, const C *book, rasentryname<C> *e, DWORD *cb, DWORD *n)
 {
     if (reserved) return ERROR_NOT_SUPPORTED;
-    if (!cb || !n) return ERROR_INVALID_PARAMETER;
-    if (DWORD r = book_check(wstr(book))) return r;
-    return enum_none(e, cb, n, entry_size<C>);
+    if (!cb || !n || !writable(cb, sizeof *cb) || !writable(n, sizeof *n)) return ERROR_INVALID_PARAMETER;
+    if (e && !readable(e, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (e && !entry_size<C>(e->dwSize)) return ERROR_INVALID_SIZE;
+    wstr wb(book);
+    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    std::vector<pbk::file> books;
+    if (DWORD r = open_books(wb, &books)) return r;
+    struct item { const pbk::file *f; std::u16string name; };
+    std::vector<item> all;
+    for (const pbk::file &f : books)
+        for (size_t i = 0; i < f.secs.size(); i++) {
+            std::u16string nm = f.name((int)i);
+            if (!nm.empty()) all.push_back({ &f, std::move(nm) });
+        }
+    DWORD esz = e ? e->dwSize : (DWORD)sizeof *e;
+    uint64_t need = (uint64_t)esz * all.size();
+    if (need > 0xFFFFFFFFu) return ERROR_NOT_ENOUGH_MEMORY;
+    if (all.empty()) { *cb = 0; *n = 0; return 0; }
+    if (!e || *cb < need) { *cb = (DWORD)need; *n = (DWORD)all.size(); return ERROR_BUFFER_TOO_SMALL; }
+    if (!writable(e, (size_t)need)) return ERROR_INVALID_PARAMETER;
+    for (size_t i = 0; i < all.size(); i++) {
+        auto *d = (rasentryname<C> *)((BYTE *)e + i * esz);
+        memset(d, 0, esz);
+        d->dwSize = esz;
+        put_field(d->szEntryName, MAX_ENTRY + 1, u8s(all[i].name));
+        if (esz > offsetof(rasentryname<C>, dwFlags)) {
+            d->dwFlags = all[i].f->all_users ? 1 /* REN_AllUsers */ : 0 /* REN_User */;
+            put_field(d->szPhonebookPath, MAX_PATH_ + 1, u8s(all[i].f->path));
+        }
+    }
+    *cb = (DWORD)need;
+    *n = (DWORD)all.size();
+    return 0;
 }
 static WINAPI DWORD tt_RasEnumEntriesW(const WCHAR *reserved, const WCHAR *book, rasentryname<WCHAR> *e, DWORD *cb, DWORD *n) { return enum_entries(reserved, book, e, cb, n); }
 static WINAPI DWORD tt_RasEnumEntriesA(const char *reserved, const char *book, rasentryname<char> *e, DWORD *cb, DWORD *n) { return enum_entries(reserved, book, e, cb, n); }
@@ -382,9 +925,18 @@ template <typename C> static DWORD dial(void *ext, const C *book, rasdialparams<
     if (!out || !p) return ERROR_INVALID_PARAMETER;
     if (!dialparams_size<C>(p->dwSize)) return ERROR_INVALID_SIZE;
     *out = nullptr;   /* nothing to hang up: the connection never started */
-    if (DWORD r = book_check(wstr(book))) return r;
-    /* a named entry is looked up in the phonebook; "" dials szPhoneNumber on the first device, and there is none */
-    return p->szEntryName[0] ? ERROR_CANNOT_FIND_PHONEBOOK_ENTRY : ERROR_PORT_NOT_AVAILABLE;
+    wstr wb(book);
+    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    if (DWORD r = book_check(wb)) return r;
+    /* a named entry is looked up in the phonebook; then (and for "", which dials szPhoneNumber) a device of its type is
+     * opened, and there is none */
+    if (p->szEntryName[0]) {
+        std::vector<WCHAR> name = c_of<WCHAR>(u8_of(p->szEntryName, MAX_ENTRY + 1));
+        name.push_back(0);
+        found f;
+        if (DWORD r = find_entry(wb, name.data(), &f)) return r;
+    }
+    return ERROR_PORT_NOT_AVAILABLE;
 }
 static WINAPI DWORD tt_RasDialW(void *ext, const WCHAR *book, rasdialparams<WCHAR> *p, DWORD type, void *notifier, HANDLE *out)
 {
@@ -397,97 +949,311 @@ static WINAPI DWORD tt_RasDialA(void *ext, const char *book, rasdialparams<char>
     return dial(ext, book, p, out);
 }
 
-/* ---- phonebook entries: none exists, none can be written ---- */
-/* the default entry (NULL or ""): the settings a new phone entry starts with; any named entry is missing */
+/* ---- phonebook entries ---- */
+/* the default entry (NULL or ""): the settings a new phone entry starts with */
 template <typename C> static DWORD get_entry_props(const C *book, const C *entry, rasentry<C> *e, DWORD *cb, BYTE *dev, DWORD *devcb)
 {
     (void)dev;
-    if (!cb) return ERROR_INVALID_PARAMETER;
-    if (DWORD r = book_check(wstr(book))) return r;
-    if (entry && *entry) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    if (!cb || !writable(cb, sizeof *cb) || (devcb && !writable(devcb, sizeof *devcb))) return ERROR_INVALID_PARAMETER;
+    wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    std::vector<pbk::line> lines;
+    std::vector<std::string> alts;
+    bool named = we.w && *we.w;
+    if (named) {
+        found f;
+        if (DWORD r = find_entry(wb, we, &f)) return r;
+        lines = f.lines();
+        std::vector<phone> ph = read_link(lines, 0).phones;
+        for (size_t i = 1; i < ph.size(); i++) alts.push_back(ph[i].number);
+    } else if (DWORD r = book_check(wb)) return r;
     if (devcb) *devcb = 0;   /* no TAPI device configuration */
-    if (!e) { *cb = sizeof *e; return ERROR_BUFFER_TOO_SMALL; }
+    size_t extra = alternates_size<C>(alts);
+    if (!e) { *cb = (DWORD)(sizeof *e + extra); return ERROR_BUFFER_TOO_SMALL; }
+    if (!readable(e, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     DWORD s = e->dwSize;
     if (!rasentry_size<C>(s)) return ERROR_INVALID_SIZE;
-    if (*cb < s) { *cb = s; return ERROR_BUFFER_TOO_SMALL; }
-    memset(e, 0, s);
-    e->dwSize = s;
-    e->dwfOptions = 0x318;   /* RASEO_IpHeaderCompression | RemoteDefaultGateway | ModemLights | SwCompression */
-    e->dwfNetProtocols = 4;  /* RASNP_Ip */
-    e->dwFramingProtocol = 1;   /* RASFP_Ppp */
-    if (s > offsetof(rasentry<C>, dwDialMode)) e->dwDialMode = 1;   /* RASEDM_DialAll */
-    if (s > offsetof(rasentry<C>, dwType)) { e->dwType = 1; e->dwEncryptionType = 3; }   /* RASET_Phone, ET_Optional */
-    if (s > offsetof(rasentry<C>, dwRedialCount)) { e->dwRedialCount = 3; e->dwRedialPause = 60; }
-    if (s > offsetof(rasentry<C>, ipv6addrDns)) e->dwfNetProtocols |= 8;   /* RASNP_Ipv6 */
-    *cb = s;
+    if (*cb < s + extra) { *cb = (DWORD)(s + extra); return ERROR_BUFFER_TOO_SMALL; }
+    if (!writable(e, s + extra)) return ERROR_INVALID_PARAMETER;
+    if (named) entry_from_lines(lines, e, s);
+    else entry_defaults(e, s);
+    if (extra) { e->dwAlternateOffset = s; write_alternates<C>((BYTE *)e + s, alts); }
+    *cb = (DWORD)(s + extra);
     return 0;
 }
 static WINAPI DWORD tt_RasGetEntryPropertiesW(const WCHAR *book, const WCHAR *entry, rasentry<WCHAR> *e, DWORD *cb, BYTE *dev, DWORD *devcb) { return get_entry_props(book, entry, e, cb, dev, devcb); }
 static WINAPI DWORD tt_RasGetEntryPropertiesA(const char *book, const char *entry, rasentry<char> *e, DWORD *cb, BYTE *dev, DWORD *devcb) { return get_entry_props(book, entry, e, cb, dev, devcb); }
-/* creating or changing an entry: checked as Windows checks it, then the phonebook is not written */
+/* creates the entry (NULL phonebook: in the all-users one, unless the user's has it) or changes it */
 template <typename C> static DWORD set_entry_props(const C *book, const C *entry, rasentry<C> *e, DWORD cb)
 {
-    if (!entry || !e) return ERROR_INVALID_PARAMETER;
-    if (!rasentry_size<C>(e->dwSize)) return ERROR_INVALID_SIZE;
-    if (cb < e->dwSize) return ERROR_BUFFER_TOO_SMALL;
-    if (DWORD r = book_check(wstr(book))) return r;
-    if (!name_valid(wstr(entry))) return ERROR_INVALID_NAME;
-    return ERROR_CANNOT_WRITE_PHONEBOOK;
+    if (!entry || !e || !readable(e, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD s = e->dwSize;
+    if (!rasentry_size<C>(s)) return ERROR_INVALID_SIZE;
+    if (cb < s) return ERROR_BUFFER_TOO_SMALL;
+    if (!readable(e, cb)) return ERROR_INVALID_PARAMETER;
+    wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    std::vector<pbk::file> books;
+    if (DWORD r = pbk::books(wb, &books)) return r;
+    if (!name_valid(we)) return ERROR_INVALID_NAME;
+    if (s > offsetof(rasentry<C>, dwType) && (e->dwType < 1 || e->dwType > 5)) return ERROR_INVALID_PARAMETER;   /* RASET_* */
+    std::vector<std::string> alts;
+    if (!read_alternates<C>((const BYTE *)e, e->dwAlternateOffset, cb, &alts)) return ERROR_INVALID_PARAMETER;
+    size_t target = 0;
+    for (size_t i = 0; i < books.size(); i++)
+        if (!pbk::load(books[i]) && books[i].find(we) >= 0) { target = i; break; }
+    return pbk::modify(books[target], true, [&](pbk::file &f) -> DWORD {
+        int sec = f.find(we);
+        bool fresh = sec < 0;
+        if (fresh) sec = f.add(we);
+        entry_to_lines(f.lines(sec), e, s, alts, fresh);
+        return 0;
+    });
 }
 static WINAPI DWORD tt_RasSetEntryPropertiesW(const WCHAR *book, const WCHAR *entry, rasentry<WCHAR> *e, DWORD cb, BYTE *dev, DWORD devcb) { (void)dev; (void)devcb; return set_entry_props(book, entry, e, cb); }
 static WINAPI DWORD tt_RasSetEntryPropertiesA(const char *book, const char *entry, rasentry<char> *e, DWORD cb, BYTE *dev, DWORD devcb) { (void)dev; (void)devcb; return set_entry_props(book, entry, e, cb); }
-/* the entry named in the parameters (szEntryName) is missing */
-template <typename C> static DWORD entry_dial_params(const C *book, rasdialparams<C> *p, BOOL *pw, bool set)
+
+/* dial parameters: the user's saved user name, domain, callback number and password (given back as PW_HANDLE) */
+template <typename C> static DWORD entry_dial_params(const C *book, rasdialparams<C> *p, BOOL *pw, BOOL remove, bool set)
 {
-    if (!p || (!set && !pw)) return ERROR_INVALID_PARAMETER;
-    if (!dialparams_size<C>(p->dwSize)) return ERROR_INVALID_SIZE;
-    if (DWORD r = book_check(wstr(book))) return r;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    if (!p || (!set && !pw) || !readable(p, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD s = p->dwSize;
+    if (!dialparams_size<C>(s)) return ERROR_INVALID_SIZE;
+    if (!(set ? readable(p, s) : writable(p, s)) || (pw && !writable(pw, sizeof *pw))) return ERROR_INVALID_PARAMETER;
+    wstr wb(book);
+    if (wb.invalid) return ERROR_INVALID_PARAMETER;
+    std::string name8 = u8_of(p->szEntryName, MAX_ENTRY + 1);
+    std::vector<WCHAR> name = c_of<WCHAR>(name8);
+    name.push_back(0);
+    DWORD uid = 0;
+    bool all = false;
+    if (set) {
+        if (DWORD r = entry_uid(wb, name.data(), &uid, &all)) return r;
+        pbk::secret sec;
+        pbk::secret_get(false, uid, &sec);
+        std::string pass = u8_of(p->szPassword, PWLEN_ + 1);
+        sec.user = w16(u8_of(p->szUserName, UNLEN_ + 1));
+        sec.domain = w16(u8_of(p->szDomain, DNLEN_ + 1));
+        sec.callback = w16(u8_of(p->szCallbackNumber, MAX_PHONE + 1));
+        sec.have |= pbk::S_USER | pbk::S_DOMAIN | pbk::S_CALLBACK;
+        if (remove) { sec.password.clear(); sec.have &= ~(DWORD)pbk::S_PASSWORD; }
+        else if (pass != "****************") { sec.password = w16(pass); sec.have |= pbk::S_PASSWORD; }
+        if (!pass.empty()) explicit_bzero(&pass[0], pass.size());
+        return pbk::secret_put(false, uid, sec);
+    }
+    found f;
+    if (DWORD r = find_entry(wb, name.data(), &f)) return r;
+    uid = uid_of(f.lines());
+    pbk::secret sec;
+    bool got = uid && (pbk::secret_get(false, uid, &sec) || (f.f().all_users && pbk::secret_get(true, uid, &sec)));
+    BYTE *b = (BYTE *)p;
+    size_t keep = offsetof(rasdialparams<C>, szPhoneNumber);
+    memset(b + keep, 0, s - keep);   /* the entry name stays; szEncPassword is NULL */
+    auto out = [](C *dst, size_t cap, const std::u16string &v) { put_field(dst, cap, u8s(v)); };
+    if (got) {
+        out(p->szUserName, UNLEN_ + 1, sec.user);
+        out(p->szDomain, DNLEN_ + 1, sec.domain);
+        out(p->szCallbackNumber, MAX_PHONE + 1, sec.callback);
+        if (sec.have & pbk::S_PASSWORD) out(p->szPassword, PWLEN_ + 1, PW_HANDLE);
+    }
+    *pw = got && (sec.have & pbk::S_PASSWORD);
+    return 0;
 }
-static WINAPI DWORD tt_RasGetEntryDialParamsW(const WCHAR *book, rasdialparams<WCHAR> *p, BOOL *pw) { return entry_dial_params(book, p, pw, false); }
-static WINAPI DWORD tt_RasGetEntryDialParamsA(const char *book, rasdialparams<char> *p, BOOL *pw) { return entry_dial_params(book, p, pw, false); }
-static WINAPI DWORD tt_RasSetEntryDialParamsW(const WCHAR *book, rasdialparams<WCHAR> *p, BOOL rm) { (void)rm; return entry_dial_params(book, p, nullptr, true); }
-static WINAPI DWORD tt_RasSetEntryDialParamsA(const char *book, rasdialparams<char> *p, BOOL rm) { (void)rm; return entry_dial_params(book, p, nullptr, true); }
-template <typename C> static DWORD credentials(const C *book, const C *entry, rascredentials<C> *c)
+static WINAPI DWORD tt_RasGetEntryDialParamsW(const WCHAR *book, rasdialparams<WCHAR> *p, BOOL *pw) { return entry_dial_params(book, p, pw, FALSE, false); }
+static WINAPI DWORD tt_RasGetEntryDialParamsA(const char *book, rasdialparams<char> *p, BOOL *pw) { return entry_dial_params(book, p, pw, FALSE, false); }
+static WINAPI DWORD tt_RasSetEntryDialParamsW(const WCHAR *book, rasdialparams<WCHAR> *p, BOOL rm) { return entry_dial_params(book, p, nullptr, rm, true); }
+static WINAPI DWORD tt_RasSetEntryDialParamsA(const char *book, rasdialparams<char> *p, BOOL rm) { return entry_dial_params(book, p, nullptr, rm, true); }
+
+/* credentials: the user's (RASCM_DefaultCreds: every user's) user name, password and domain, and the entry's
+ * pre-shared key (RASCM_PreSharedKey); passwords and keys are never returned, only PW_HANDLE */
+enum : DWORD { CM_User = 1, CM_Password = 2, CM_Domain = 4, CM_Default = 8, CM_PSK = 0x10, CM_ServerPSK = 0x20, CM_DDMPSK = 0x40 };
+template <typename C> static DWORD credentials(const C *book, const C *entry, rascredentials<C> *c, BOOL clear, bool set)
 {
-    if (!entry || !c) return ERROR_INVALID_PARAMETER;
+    if (!entry || !c || !(set ? readable(c, sizeof *c) : writable(c, sizeof *c))) return ERROR_INVALID_PARAMETER;
     if (c->dwSize != sizeof *c) return ERROR_INVALID_SIZE;
-    if (DWORD r = book_check(wstr(book))) return r;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
-}
-static WINAPI DWORD tt_RasGetCredentialsW(const WCHAR *book, const WCHAR *entry, rascredentials<WCHAR> *c) { return credentials(book, entry, c); }
-static WINAPI DWORD tt_RasGetCredentialsA(const char *book, const char *entry, rascredentials<char> *c) { return credentials(book, entry, c); }
-static WINAPI DWORD tt_RasSetCredentialsW(const WCHAR *book, const WCHAR *entry, rascredentials<WCHAR> *c, BOOL clear) { (void)clear; return credentials(book, entry, c); }
-static WINAPI DWORD tt_RasSetCredentialsA(const char *book, const char *entry, rascredentials<char> *c, BOOL clear) { (void)clear; return credentials(book, entry, c); }
-/* an operation on a named entry (and its subentries): it is missing */
-static DWORD missing_entry(const wstr &book, const wstr &entry)
-{
-    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
-    if (DWORD r = book_check(book)) return r;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
-}
-static WINAPI DWORD tt_RasDeleteEntryW(const WCHAR *book, const WCHAR *entry) { return missing_entry(wstr(book), wstr(entry)); }
-static WINAPI DWORD tt_RasDeleteEntryA(const char *book, const char *entry) { return missing_entry(wstr(book), wstr(entry)); }
-static WINAPI DWORD tt_RasDeleteSubEntryW(const WCHAR *book, const WCHAR *entry, DWORD sub) { (void)sub; return missing_entry(wstr(book), wstr(entry)); }
-static WINAPI DWORD tt_RasDeleteSubEntryA(const char *book, const char *entry, DWORD sub) { (void)sub; return missing_entry(wstr(book), wstr(entry)); }
-static WINAPI DWORD tt_RasSetSubEntryPropertiesW(const WCHAR *book, const WCHAR *entry, DWORD sub, void *p, DWORD cb, BYTE *dev, DWORD devcb)
-{
-    (void)sub; (void)cb; (void)dev; (void)devcb;
-    return p ? missing_entry(wstr(book), wstr(entry)) : ERROR_INVALID_PARAMETER;
-}
-static WINAPI DWORD tt_RasSetSubEntryPropertiesA(const char *book, const char *entry, DWORD sub, void *p, DWORD cb, BYTE *dev, DWORD devcb)
-{
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
-    return tt_RasSetSubEntryPropertiesW(wb, we, sub, p, cb, dev, devcb);
+    DWORD mask = c->dwMask;
+    if (mask & (CM_ServerPSK | CM_DDMPSK)) {   /* the keys of a RAS server and demand-dial router: none runs here */
+        if (DWORD r = book_check(wb)) return r;
+        return ERROR_INVALID_PARAMETER;
+    }
+    bool psk = mask & CM_PSK, all = (mask & CM_Default) || psk;   /* a pre-shared key belongs to the entry, not a user */
+    DWORD uid = 0;
+    bool all_book = false;
+    if (!set) {
+        found f;
+        if (DWORD r = find_entry(wb, we, &f)) return r;
+        uid = uid_of(f.lines());
+        pbk::secret sec;
+        bool got = uid && pbk::secret_get(all, uid, &sec);
+        memset(c->szUserName, 0, sizeof c->szUserName);
+        memset(c->szPassword, 0, sizeof c->szPassword);
+        memset(c->szDomain, 0, sizeof c->szDomain);
+        DWORD out = 0;
+        auto str = [](C *dst, size_t cap, const std::u16string &v) { put_field(dst, cap, u8s(v)); };
+        if (psk) {
+            if (got && (sec.have & pbk::S_PSK)) { str(c->szPassword, PWLEN_ + 1, PW_HANDLE); out = CM_PSK; }
+        } else if (got) {
+            if (sec.have & pbk::S_USER) { str(c->szUserName, UNLEN_ + 1, sec.user); out |= CM_User; }
+            if (sec.have & pbk::S_DOMAIN) { str(c->szDomain, DNLEN_ + 1, sec.domain); out |= CM_Domain; }
+            if (sec.have & pbk::S_PASSWORD) { str(c->szPassword, PWLEN_ + 1, PW_HANDLE); out |= CM_Password; }
+            if (mask & CM_Default) out |= CM_Default;
+        }
+        c->dwMask = out;
+        return 0;
+    }
+    if (DWORD r = entry_uid(wb, we, &uid, &all_book)) return r;
+    pbk::secret sec;
+    pbk::secret_get(all, uid, &sec);
+    auto take = [&](DWORD cm, int bit, std::u16string &dst, const C *src, size_t cap, bool is_pw) {
+        if (!(mask & cm)) return;
+        std::string v = u8_of(src, cap);
+        if (clear) { dst.clear(); sec.have &= ~(DWORD)bit; }
+        else if (!is_pw || v != "****************") { dst = w16(v); sec.have |= (DWORD)bit; }
+        if (!v.empty()) explicit_bzero(&v[0], v.size());
+    };
+    if (psk) take(CM_PSK, pbk::S_PSK, sec.psk, c->szPassword, PWLEN_ + 1, true);
+    else {
+        take(CM_User, pbk::S_USER, sec.user, c->szUserName, UNLEN_ + 1, false);
+        take(CM_Password, pbk::S_PASSWORD, sec.password, c->szPassword, PWLEN_ + 1, true);
+        take(CM_Domain, pbk::S_DOMAIN, sec.domain, c->szDomain, DNLEN_ + 1, false);
+    }
+    return pbk::secret_put(all, uid, sec);
 }
-static WINAPI DWORD tt_RasSetCustomAuthDataW(const WCHAR *book, const WCHAR *entry, BYTE *data, DWORD cb) { (void)data; (void)cb; return missing_entry(wstr(book), wstr(entry)); }
-static WINAPI DWORD tt_RasSetCustomAuthDataA(const char *book, const char *entry, BYTE *data, DWORD cb) { (void)data; (void)cb; return missing_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasGetCredentialsW(const WCHAR *book, const WCHAR *entry, rascredentials<WCHAR> *c) { return credentials(book, entry, c, FALSE, false); }
+static WINAPI DWORD tt_RasGetCredentialsA(const char *book, const char *entry, rascredentials<char> *c) { return credentials(book, entry, c, FALSE, false); }
+static WINAPI DWORD tt_RasSetCredentialsW(const WCHAR *book, const WCHAR *entry, rascredentials<WCHAR> *c, BOOL clear) { return credentials(book, entry, c, clear, true); }
+static WINAPI DWORD tt_RasSetCredentialsA(const char *book, const char *entry, rascredentials<char> *c, BOOL clear) { return credentials(book, entry, c, clear, true); }
+
+/* deleting an entry deletes what was saved for it */
+static DWORD delete_entry(const wstr &book, const wstr &entry)
+{
+    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
+    DWORD uid = 0;
+    DWORD r = change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
+        uid = uid_of(f.read_lines(s));
+        f.remove(s);
+        return 0;
+    });
+    if (!r && uid) pbk::secret_drop(uid);
+    return r;
+}
+static WINAPI DWORD tt_RasDeleteEntryW(const WCHAR *book, const WCHAR *entry) { return delete_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasDeleteEntryA(const char *book, const char *entry) { return delete_entry(wstr(book), wstr(entry)); }
+
+/* subentries: the entry's links (MEDIA blocks), numbered from 1 */
+template <typename C> struct rassubentry {
+    DWORD dwSize, dwfFlags;
+    C szDeviceType[MAX_DEVTYPE + 1], szDeviceName[MAX_DEVNAME + 1], szLocalPhoneNumber[MAX_PHONE + 1];
+    DWORD dwAlternateOffset;
+};
+static DWORD delete_subentry(const wstr &book, const wstr &entry, DWORD sub)
+{
+    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
+    return change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
+        std::vector<pbk::line> &l = f.lines(s);
+        int n = pbk::link_count(l);
+        if (!sub || (int)sub > n) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+        if (n == 1) return ERROR_INVALID_PARAMETER;   /* the entry's only device */
+        pbk::span lk = pbk::link_block(l, (int)sub - 1);
+        l.erase(l.begin() + (ptrdiff_t)lk.b, l.begin() + (ptrdiff_t)lk.e);
+        return 0;
+    });
+}
+static WINAPI DWORD tt_RasDeleteSubEntryW(const WCHAR *book, const WCHAR *entry, DWORD sub) { return delete_subentry(wstr(book), wstr(entry), sub); }
+static WINAPI DWORD tt_RasDeleteSubEntryA(const char *book, const char *entry, DWORD sub) { return delete_subentry(wstr(book), wstr(entry), sub); }
+/* a new subentry is the one after the last */
+template <typename C> static DWORD set_subentry_props(const C *book, const C *entry, DWORD sub, rassubentry<C> *p, DWORD cb)
+{
+    if (!entry || !p || !sub || !readable(p, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (p->dwSize != sizeof *p) return ERROR_INVALID_SIZE;
+    if (cb < sizeof *p) return ERROR_BUFFER_TOO_SMALL;
+    if (!readable(p, cb)) return ERROR_INVALID_PARAMETER;
+    wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
+    link_info lk;
+    lk.dev_type = u8_of(p->szDeviceType, MAX_DEVTYPE + 1);
+    lk.dev_name = u8_of(p->szDeviceName, MAX_DEVNAME + 1);
+    std::vector<std::string> alts;
+    if (!read_alternates<C>((const BYTE *)p, p->dwAlternateOffset, cb, &alts)) return ERROR_INVALID_PARAMETER;
+    return change_entry(wb, we, [&](pbk::file &f, int s) -> DWORD {
+        std::vector<pbk::line> &l = f.lines(s);
+        int n = pbk::link_count(l);
+        if ((int)sub > n + 1) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+        phone ph = (int)sub <= n ? (read_link(l, (int)sub - 1).phones.empty() ? phone() : read_link(l, (int)sub - 1).phones[0]) : phone();
+        ph.number = u8_of(p->szLocalPhoneNumber, MAX_PHONE + 1);
+        lk.phones.push_back(ph);
+        for (const std::string &a : alts) { ph.number = a; lk.phones.push_back(ph); }
+        write_link(l, (int)sub - 1, lk);
+        return 0;
+    });
+}
+static WINAPI DWORD tt_RasSetSubEntryPropertiesW(const WCHAR *book, const WCHAR *entry, DWORD sub, rassubentry<WCHAR> *p, DWORD cb, BYTE *dev, DWORD devcb) { (void)dev; (void)devcb; return set_subentry_props(book, entry, sub, p, cb); }
+static WINAPI DWORD tt_RasSetSubEntryPropertiesA(const char *book, const char *entry, DWORD sub, rassubentry<char> *p, DWORD cb, BYTE *dev, DWORD devcb) { (void)dev; (void)devcb; return set_subentry_props(book, entry, sub, p, cb); }
+template <typename C> static DWORD get_subentry_props(const C *book, const C *entry, DWORD sub, rassubentry<C> *p, DWORD *cb, BYTE *dev, DWORD *devcb)
+{
+    (void)dev;
+    if (!entry || !cb || !writable(cb, sizeof *cb) || (devcb && !writable(devcb, sizeof *devcb))) return ERROR_INVALID_PARAMETER;
+    wstr wb(book), we(entry);
+    if (wb.invalid || we.invalid || !*we.w) return ERROR_INVALID_PARAMETER;
+    found f;
+    if (DWORD r = find_entry(wb, we, &f)) return r;
+    std::vector<pbk::line> l = f.lines();
+    if (!sub || (int)sub > pbk::link_count(l)) return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    link_info lk = read_link(l, (int)sub - 1);
+    std::vector<std::string> alts;
+    for (size_t i = 1; i < lk.phones.size(); i++) alts.push_back(lk.phones[i].number);
+    size_t extra = alternates_size<C>(alts);
+    if (devcb) *devcb = 0;
+    if (!p) { *cb = (DWORD)(sizeof *p + extra); return ERROR_BUFFER_TOO_SMALL; }
+    if (!readable(p, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (p->dwSize != sizeof *p) return ERROR_INVALID_SIZE;
+    if (*cb < sizeof *p + extra) { *cb = (DWORD)(sizeof *p + extra); return ERROR_BUFFER_TOO_SMALL; }
+    if (!writable(p, sizeof *p + extra)) return ERROR_INVALID_PARAMETER;
+    memset(p, 0, sizeof *p);
+    p->dwSize = sizeof *p;
+    put_field(p->szDeviceType, MAX_DEVTYPE + 1, lk.dev_type);
+    put_field(p->szDeviceName, MAX_DEVNAME + 1, lk.dev_name);
+    if (!lk.phones.empty()) put_field(p->szLocalPhoneNumber, MAX_PHONE + 1, lk.phones[0].number);
+    if (extra) { p->dwAlternateOffset = sizeof *p; write_alternates<C>((BYTE *)p + sizeof *p, alts); }
+    *cb = (DWORD)(sizeof *p + extra);
+    return 0;
+}
+static WINAPI DWORD tt_RasGetSubEntryPropertiesW(const WCHAR *b, const WCHAR *e, DWORD s, rassubentry<WCHAR> *p, DWORD *cbp, BYTE *d, DWORD *cbd) { return get_subentry_props(b, e, s, p, cbp, d, cbd); }
+static WINAPI DWORD tt_RasGetSubEntryPropertiesA(const char *b, const char *e, DWORD s, rassubentry<char> *p, DWORD *cbp, BYTE *d, DWORD *cbd) { return get_subentry_props(b, e, s, p, cbp, d, cbd); }
+
+/* custom authentication data: the entry's, in its phonebook (CustomAuthData, hexadecimal) */
+constexpr DWORD AUTH_DATA_MAX = 1u << 20;   /* EAP configurations are a few KiB */
+static DWORD set_custom_auth(const wstr &book, const wstr &entry, const BYTE *data, DWORD cb)
+{
+    if (book.invalid || entry.invalid || !entry.w || !*entry.w || (cb && (!data || !readable(data, cb)))) return ERROR_INVALID_PARAMETER;
+    if (cb > AUTH_DATA_MAX) return ERROR_INVALID_PARAMETER;
+    std::string h = hex(data, cb);
+    return change_entry(book, entry, [&](pbk::file &f, int s) -> DWORD {
+        std::vector<pbk::line> &l = f.lines(s);
+        pbk::span eb = pbk::entry_block(l);
+        for (size_t i = eb.e; i-- > eb.b;) if (pbk::key_is(l[i].key, "CustomAuthData")) l.erase(l.begin() + (ptrdiff_t)i);
+        if (cb) pbk::set(l, pbk::entry_block(l), "CustomAuthData", h);
+        return 0;
+    });
+}
+static WINAPI DWORD tt_RasSetCustomAuthDataW(const WCHAR *book, const WCHAR *entry, BYTE *data, DWORD cb) { return set_custom_auth(wstr(book), wstr(entry), data, cb); }
+static WINAPI DWORD tt_RasSetCustomAuthDataA(const char *book, const char *entry, BYTE *data, DWORD cb) { return set_custom_auth(wstr(book), wstr(entry), data, cb); }
+
 static WINAPI DWORD tt_RasRenameEntryW(const WCHAR *book, const WCHAR *from, const WCHAR *to)
 {
     if (!from || !to) return ERROR_INVALID_PARAMETER;
-    if (DWORD r = book_check(book)) return r;
-    return name_valid(to) ? ERROR_CANNOT_FIND_PHONEBOOK_ENTRY : ERROR_INVALID_NAME;
+    wstr wb(book), wf(from);
+    if (wb.invalid || wf.invalid) return ERROR_INVALID_PARAMETER;
+    if (DWORD r = book_check(wb)) return r;
+    if (!name_valid(to)) return ERROR_INVALID_NAME;
+    return change_entry(wb, wf, [&](pbk::file &f, int s) -> DWORD {
+        int other = f.find(to);
+        if (other >= 0 && other != s) return ERROR_ALREADY_EXISTS;
+        f.rename(s, to);
+        return 0;
+    });
 }
 static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const char *to)
 {
@@ -498,11 +1264,15 @@ static WINAPI DWORD tt_RasRenameEntryA(const char *book, const char *from, const
     if (wt.invalid) return ERROR_INVALID_NAME;
     return tt_RasRenameEntryW(wb, wf, wt);
 }
-/* a free, well-formed name: 0; no name exists, so ERROR_ALREADY_EXISTS never applies */
+/* a well-formed name no entry of the phonebook (NULL: of either system phonebook) has */
 static WINAPI DWORD tt_RasValidateEntryNameW(const WCHAR *book, const WCHAR *entry)
 {
-    if (DWORD r = book_check(book)) return r;
-    return name_valid(entry) ? 0 : ERROR_INVALID_NAME;
+    std::vector<pbk::file> books;
+    if (DWORD r = open_books(book, &books)) return r;
+    if (!name_valid(entry)) return ERROR_INVALID_NAME;
+    for (const pbk::file &f : books)
+        if (f.find(entry) >= 0) return ERROR_ALREADY_EXISTS;
+    return 0;
 }
 static WINAPI DWORD tt_RasValidateEntryNameA(const char *book, const char *entry)
 {
@@ -511,16 +1281,24 @@ static WINAPI DWORD tt_RasValidateEntryNameA(const char *book, const char *entry
     if (we.invalid) return ERROR_INVALID_NAME;
     return tt_RasValidateEntryNameW(wb, we);
 }
-/* the phonebook dialogs: no entry to edit; a new one could not be saved */
-static WINAPI DWORD tt_RasCreatePhonebookEntryW(HANDLE hwnd, const WCHAR *book) { (void)hwnd; return book_check(book) ? ERROR_CANNOT_OPEN_PHONEBOOK : ERROR_CANNOT_WRITE_PHONEBOOK; }
+/* the phonebook dialogs: rasdlg has no entry editor to show */
+static WINAPI DWORD tt_RasCreatePhonebookEntryW(HANDLE hwnd, const WCHAR *book) { (void)hwnd; return book_check(book) ? ERROR_CANNOT_OPEN_PHONEBOOK : ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RasCreatePhonebookEntryA(HANDLE hwnd, const char *book)
 {
     wstr wb(book);
     if (wb.invalid) return ERROR_CANNOT_OPEN_PHONEBOOK;
     return tt_RasCreatePhonebookEntryW(hwnd, wb);
 }
-static WINAPI DWORD tt_RasEditPhonebookEntryW(HANDLE hwnd, const WCHAR *book, const WCHAR *entry) { (void)hwnd; return missing_entry(wstr(book), wstr(entry)); }
-static WINAPI DWORD tt_RasEditPhonebookEntryA(HANDLE hwnd, const char *book, const char *entry) { (void)hwnd; return missing_entry(wstr(book), wstr(entry)); }
+/* an operation Titania does not offer on an existing entry (the entry is looked up first, as Windows does) */
+static DWORD unsupported_for_entry(const wstr &book, const wstr &entry)
+{
+    if (book.invalid || entry.invalid || !entry.w) return ERROR_INVALID_PARAMETER;
+    found f;
+    if (DWORD r = find_entry(book, entry, &f)) return r;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_RasEditPhonebookEntryW(HANDLE hwnd, const WCHAR *book, const WCHAR *entry) { (void)hwnd; return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasEditPhonebookEntryA(HANDLE hwnd, const char *book, const char *entry) { (void)hwnd; return unsupported_for_entry(wstr(book), wstr(entry)); }
 
 /* ---- error strings (Windows' English text) ---- */
 static const struct { WORD code; const char16_t *text; } ras_errors[] = {
@@ -815,48 +1593,78 @@ template <typename C> static DWORD get_country_info(rasctryinfo_hdr *info, DWORD
 static WINAPI DWORD tt_RasGetCountryInfoW(rasctryinfo_hdr *info, DWORD *cb) { return get_country_info<WCHAR>(info, cb); }
 static WINAPI DWORD tt_RasGetCountryInfoA(rasctryinfo_hdr *info, DWORD *cb) { return get_country_info<char>(info, cb); }
 
+/* the entry's custom authentication data (RasSetCustomAuthData): none stored is 0 bytes */
 template <typename C> static DWORD get_custom_auth_data(const C *book, const C *entry, BYTE *buf, DWORD *cb)
 {
-    (void)buf;
-    if (!entry || !cb || !tt_mem_writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (!entry || !cb || !writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
-    DWORD e = book_check(wb);
-    if (e) return e;
+    if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
-    *cb = 0;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    found f;
+    if (DWORD r = find_entry(wb, we, &f)) { *cb = 0; return r; }
+    std::vector<pbk::line> l = f.lines();
+    std::string data;
+    const std::string *h = pbk::get(l, pbk::entry_block(l), "CustomAuthData");
+    if (h && !unhex(*h, &data)) data.clear();   /* malformed: none */
+    if (!buf || *cb < data.size()) {
+        *cb = (DWORD)data.size();
+        return data.empty() ? 0 : ERROR_BUFFER_TOO_SMALL;
+    }
+    if (!writable(buf, data.size())) return ERROR_INVALID_PARAMETER;
+    memcpy(buf, data.data(), data.size());
+    *cb = (DWORD)data.size();
+    return 0;
 }
 
 static WINAPI DWORD tt_RasGetCustomAuthDataW(const WCHAR *book, const WCHAR *entry, BYTE *buf, DWORD *cb) { return get_custom_auth_data(book, entry, buf, cb); }
 static WINAPI DWORD tt_RasGetCustomAuthDataA(const char *book, const char *entry, BYTE *buf, DWORD *cb) { return get_custom_auth_data(book, entry, buf, cb); }
 
+/* the user's EAP data for an entry: a secret as the credentials are (hToken: the calling user's, any other the same) */
 template <typename C> static DWORD get_eap_user_data(HANDLE token, const C *book, const C *entry, BYTE *buf, DWORD *cb)
 {
-    (void)token; (void)buf;
-    if (!cb || !tt_mem_writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    (void)token;
+    if (!cb || !writable(cb, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
-    DWORD e = book_check(wb);
-    if (e) return e;
+    if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
-    *cb = 0;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    found f;
+    if (DWORD r = find_entry(wb, we, &f)) { *cb = 0; return r; }
+    DWORD uid = uid_of(f.lines());
+    pbk::secret sec;
+    if (!uid || !pbk::secret_get(false, uid, &sec) || !(sec.have & pbk::S_EAP)) sec.eap.clear();
+    if (!buf || *cb < sec.eap.size()) {
+        *cb = (DWORD)sec.eap.size();
+        return sec.eap.empty() ? 0 : ERROR_BUFFER_TOO_SMALL;
+    }
+    if (!writable(buf, sec.eap.size())) return ERROR_INVALID_PARAMETER;
+    memcpy(buf, sec.eap.data(), sec.eap.size());
+    *cb = (DWORD)sec.eap.size();
+    return 0;
 }
 
 static WINAPI DWORD tt_RasGetEapUserDataW(HANDLE tok, const WCHAR *book, const WCHAR *entry, BYTE *buf, DWORD *cb) { return get_eap_user_data(tok, book, entry, buf, cb); }
 static WINAPI DWORD tt_RasGetEapUserDataA(HANDLE tok, const char *book, const char *entry, BYTE *buf, DWORD *cb) { return get_eap_user_data(tok, book, entry, buf, cb); }
 
+/* no data (cb 0) removes it */
 template <typename C> static DWORD set_eap_user_data(HANDLE token, const C *book, const C *entry, BYTE *buf, DWORD cb)
 {
     (void)token;
-    if (cb && (!buf || !tt_mem_readable(buf, cb))) return ERROR_INVALID_PARAMETER;
+    if (cb && (!buf || !readable(buf, cb))) return ERROR_INVALID_PARAMETER;
+    if (cb > AUTH_DATA_MAX) return ERROR_INVALID_PARAMETER;
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
-    DWORD e = book_check(wb);
-    if (e) return e;
+    if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    DWORD uid = 0;
+    bool all = false;
+    if (DWORD r = entry_uid(wb, we, &uid, &all)) return r;
+    pbk::secret sec;
+    pbk::secret_get(false, uid, &sec);
+    sec.eap.assign((const char *)buf, cb);
+    sec.have = cb ? sec.have | pbk::S_EAP : sec.have & ~(DWORD)pbk::S_EAP;
+    return pbk::secret_put(false, uid, sec);
 }
 
 static WINAPI DWORD tt_RasSetEapUserDataW(HANDLE tok, const WCHAR *book, const WCHAR *entry, BYTE *buf, DWORD cb) { return set_eap_user_data(tok, book, entry, buf, cb); }
@@ -872,38 +1680,29 @@ static WINAPI DWORD tt_RasSetEapUserDataAEx(HANDLE tok, const char *book, const 
     return tt_RasSetEapUserDataA(tok, book, entry, buf, cb);
 }
 
+/* the identity comes from the entry's EAP method, and no EAP method is installed; an entry that does not use EAP
+ * cannot give one (ERROR_INVALID_FUNCTION_FOR_ENTRY) */
 template <typename C> static DWORD get_eap_user_identity(const C *book, const C *entry, DWORD flags, HWND hwnd, void **id)
 {
     (void)flags; (void)hwnd;
-    if (!id || !tt_mem_writable(id, sizeof(*id))) return ERROR_INVALID_PARAMETER;
+    if (!id || !writable(id, sizeof(*id))) return ERROR_INVALID_PARAMETER;
     *id = nullptr;
     wstr wb(book), we(entry);
     if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
-    DWORD e = book_check(wb);
-    if (e) return e;
+    if (DWORD e = book_check(wb)) return e;
     if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    found f;
+    if (DWORD r = find_entry(wb, we, &f)) return r;
+    std::vector<pbk::line> l = f.lines();
+    DWORD ar = 0;
+    num(pbk::get(l, pbk::entry_block(l), "AuthRestrictions"), &ar);
+    return (ar & 0x200 /* EAP, auth_bits */) ? ERROR_NOT_SUPPORTED : 780 /* ERROR_INVALID_FUNCTION_FOR_ENTRY */;
 }
 
 static WINAPI DWORD tt_RasGetEapUserIdentityW(const WCHAR *book, const WCHAR *entry, DWORD flags, HWND hwnd, void **id) { return get_eap_user_identity(book, entry, flags, hwnd, id); }
 static WINAPI DWORD tt_RasGetEapUserIdentityA(const char *book, const char *entry, DWORD flags, HWND hwnd, void **id) { return get_eap_user_identity(book, entry, flags, hwnd, id); }
 static WINAPI void tt_RasFreeEapUserIdentityW(void *id) { (void)id; }
 static WINAPI void tt_RasFreeEapUserIdentityA(void *id) { (void)id; }
-
-template <typename C> static DWORD get_subentry_props(const C *book, const C *entry, DWORD sub, void *props, DWORD *cb_props, BYTE *dev_cfg, DWORD *cb_dev)
-{
-    (void)sub; (void)props; (void)dev_cfg; (void)cb_dev;
-    if (!entry || !cb_props || !tt_mem_writable(cb_props, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-    wstr wb(book), we(entry);
-    if (wb.invalid || we.invalid) return ERROR_INVALID_PARAMETER;
-    DWORD e = book_check(wb);
-    if (e) return e;
-    if (!we.w || !*we.w) return ERROR_INVALID_PARAMETER;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
-}
-
-static WINAPI DWORD tt_RasGetSubEntryPropertiesW(const WCHAR *b, const WCHAR *e, DWORD s, void *p, DWORD *cbp, BYTE *d, DWORD *cbd) { return get_subentry_props(b, e, s, p, cbp, d, cbd); }
-static WINAPI DWORD tt_RasGetSubEntryPropertiesA(const char *b, const char *e, DWORD s, void *p, DWORD *cbp, BYTE *d, DWORD *cbd) { return get_subentry_props(b, e, s, p, cbp, d, cbd); }
 
 static WINAPI DWORD tt_RasInvokeEapUI(HANDLE h, DWORD sub, void *ext, HWND hwnd)
 {
@@ -1007,7 +1806,12 @@ static WINAPI DWORD tt_RasQueryRedialOnLinkFailure(const WCHAR *book, const WCHA
     if (e) return e;
     size_t elen = 0;
     if (!entry || !tt_safe_wcsnlen(entry, 32768, &elen) || !elen) return ERROR_INVALID_PARAMETER;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    found f;
+    if (DWORD r = find_entry(book, entry, &f)) return r;
+    std::vector<pbk::line> l = f.lines();
+    DWORD v = 0;
+    *redial = num(pbk::get(l, pbk::entry_block(l), "RedialOnLinkFailure"), &v) && v;
+    return 0;
 }
 
 static WINAPI DWORD tt_RasSetOldPassword(HANDLE h, const char *old_pw)
@@ -1054,16 +1858,31 @@ static WINAPI DWORD tt_DwCloneEntry(const WCHAR *book, const WCHAR *src, const W
     DWORD e = book_check(book);
     if (e) return e;
     if (!src || !tt_safe_wcsnlen(src, 32768, &slen) || !slen) return ERROR_INVALID_PARAMETER;
-    if (dst && !tt_safe_wcsnlen(dst, 32768, &dlen)) return ERROR_INVALID_PARAMETER;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    if (!dst || !tt_safe_wcsnlen(dst, 32768, &dlen)) return ERROR_INVALID_PARAMETER;
+    if (!name_valid(dst)) return ERROR_INVALID_NAME;
+    /* a copy in the same phonebook with its own DialParamsUID and Guid (nothing saved for the original is copied) */
+    return change_entry(book, src, [&](pbk::file &f, int s) -> DWORD {
+        if (f.find(dst) >= 0) return ERROR_ALREADY_EXISTS;
+        std::vector<pbk::line> copy = f.read_lines(s);
+        pbk::span eb = pbk::entry_block(copy);
+        pbk::set(copy, eb, "DialParamsUID", dec(random_dword()));
+        pbk::set(copy, pbk::entry_block(copy), "Guid", new_guid());
+        if (!pbk::get(copy, pbk::entry_block(copy), "Encoding")) copy.insert(copy.begin(), pbk::line{ "Encoding", "1" });
+        pbk::set(copy, pbk::entry_block(copy), "Encoding", "1");   /* the lines are UTF-8 */
+        f.lines(f.add(dst)) = std::move(copy);
+        return 0;
+    });
 }
+/* RASENUMENTRYDETAILS (the Network Connections folder's) is not offered: a phonebook with entries fails honestly */
 static WINAPI DWORD tt_DwEnumEntryDetails(const WCHAR *book, void *details, DWORD *cb, DWORD *count)
 {
     (void)details;
     if (!cb || !count || !tt_mem_writable(cb, sizeof(*cb)) || !tt_mem_writable(count, sizeof(*count)))
         return ERROR_INVALID_PARAMETER;
-    DWORD e = book_check(book);
-    if (e) return e;
+    std::vector<pbk::file> books;
+    if (DWORD r = open_books(book, &books)) return r;
+    for (const pbk::file &f : books)
+        if (!f.secs.empty()) return ERROR_NOT_SUPPORTED;
     *cb = 0; *count = 0;
     return 0;
 }
@@ -1093,8 +1912,8 @@ static WINAPI DWORD tt_IsActiveAutoTriggerConnectionEx(const WCHAR *book, const 
     return tt_IsActiveAutoTriggerConnection(entry, active);
 }
 
-static WINAPI DWORD tt_RasCompleteDialMachineCleanup(HANDLE h) { (void)h; return 0; }
-static WINAPI DWORD tt_RasConfigUserProxySettingsW(const WCHAR *book, const WCHAR *entry, void *cfg) { (void)book; (void)entry; (void)cfg; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
+static WINAPI DWORD tt_RasCompleteDialMachineCleanup(HANDLE h) { return ras_conn_exists(h) ? 0 : ERROR_INVALID_HANDLE; }
+static WINAPI DWORD tt_RasConfigUserProxySettingsW(const WCHAR *book, const WCHAR *entry, void *cfg) { (void)cfg; return unsupported_for_entry(wstr(book), wstr(entry)); }
 static WINAPI void  tt_RasFreeEntryAdvancedProperties(void *p) { (void)p; }
 static WINAPI DWORD tt_RasGetAutoTriggerConnectStatus(const WCHAR *entry, DWORD *status)
 {
@@ -1106,9 +1925,8 @@ static WINAPI DWORD tt_RasGetAutoTriggerConnectStatus(const WCHAR *entry, DWORD 
 static WINAPI DWORD tt_RasGetConnectionErrorStringW(DWORD err, WCHAR *buf, DWORD cch) { return tt_RasGetErrorStringW(err, buf, cch); }
 static WINAPI DWORD tt_RasGetEntryAdvancedProperties(const WCHAR *book, const WCHAR *entry, void **props)
 {
-    (void)book; (void)entry;
     if (props && tt_mem_writable(props, sizeof(*props))) *props = nullptr;
-    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+    return unsupported_for_entry(wstr(book), wstr(entry));
 }
 static WINAPI DWORD tt_RasGetPCscf(HANDLE h, void *buf, DWORD *cb)
 {
@@ -1126,15 +1944,20 @@ static WINAPI DWORD tt_RasGetPbkPath(const WCHAR *book, WCHAR *out, DWORD cch)
     return ERROR_CANNOT_OPEN_PHONEBOOK;
 }
 static WINAPI DWORD tt_RasHandleTriggerConnDisconnect(HANDLE h) { return tt_RasHangUpW(h); }
-static WINAPI BOOL  tt_RasIsPublicPhonebook(const WCHAR *book) { (void)book; return TRUE; }
+/* the all-users phonebook (NULL: the default one, which is it) */
+static WINAPI BOOL tt_RasIsPublicPhonebook(const WCHAR *book)
+{
+    std::vector<pbk::file> f;
+    return !pbk::books(book, &f) && f[0].all_users;
+}
 static WINAPI DWORD tt_RasNQMStateEnteredNotification(DWORD state) { (void)state; return 0; }
+/* phonebook change notification is not offered (it would never be signalled) */
 static WINAPI DWORD tt_RasRegisterEntryChangeNotification(const WCHAR *book, HANDLE ev, DWORD flags)
 {
     (void)book; (void)flags;
-    if (!ev) return ERROR_INVALID_PARAMETER;
-    return 0;
+    return ev ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
 }
-static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(const WCHAR *book, HANDLE ev) { (void)book; (void)ev; return 0; }
+static WINAPI DWORD tt_RasUnregisterEntryChangeNotification(const WCHAR *book, HANDLE ev) { (void)book; return ev ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER; }
 static WINAPI DWORD tt_RasRestoreDefaultLegacyProxySettings(void) { return 0; }
 static WINAPI DWORD tt_RasScriptExecute(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RasScriptGetIpAddress(void *h, char *ip)
@@ -1146,15 +1969,15 @@ static WINAPI DWORD tt_RasScriptGetIpAddress(void *h, char *ip)
 static WINAPI DWORD tt_RasScriptInit(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RasScriptReceive(void *h, BYTE *buf, DWORD *cb) { (void)h; (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_RasScriptSend(void *h, const BYTE *buf, DWORD cb) { (void)h; (void)buf; (void)cb; return ERROR_INVALID_HANDLE; }
-static WINAPI DWORD tt_RasScriptTerm(void *h) { (void)h; return 0; }
-static WINAPI DWORD tt_RasSetAutoTriggerProfile(const WCHAR *book, const WCHAR *entry, void *prof) { (void)book; (void)entry; (void)prof; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasSetAutoTriggerProfileEx(const WCHAR *book, const WCHAR *entry, void *prof, DWORD flags) { (void)book; (void)entry; (void)prof; (void)flags; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasSetEntryAdvancedProperties(const WCHAR *book, const WCHAR *entry, void *props) { (void)book; (void)entry; (void)props; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasSetPerConnectionProxy(const WCHAR *book, const WCHAR *entry, void *cfg) { (void)book; (void)entry; (void)cfg; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasTriggerConnection(const WCHAR *book, const WCHAR *entry, void *opts) { (void)book; (void)entry; (void)opts; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasTriggerConnectionEx(const WCHAR *book, const WCHAR *entry, void *opts, DWORD flags) { (void)book; (void)entry; (void)opts; (void)flags; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasTriggerDisconnection(const WCHAR *book, const WCHAR *entry) { (void)book; (void)entry; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
-static WINAPI DWORD tt_RasTriggerDisconnectionEx(const WCHAR *book, const WCHAR *entry, DWORD flags) { (void)book; (void)entry; (void)flags; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
+static WINAPI DWORD tt_RasScriptTerm(void *h) { (void)h; return ERROR_INVALID_HANDLE; }
+static WINAPI DWORD tt_RasSetAutoTriggerProfile(const WCHAR *book, const WCHAR *entry, void *prof) { (void)prof; return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasSetAutoTriggerProfileEx(const WCHAR *book, const WCHAR *entry, void *prof, DWORD flags) { (void)prof; (void)flags; return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasSetEntryAdvancedProperties(const WCHAR *book, const WCHAR *entry, void *props) { (void)props; return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasSetPerConnectionProxy(const WCHAR *book, const WCHAR *entry, void *cfg) { (void)cfg; return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasTriggerConnection(const WCHAR *book, const WCHAR *entry, void *opts) { (void)opts; return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasTriggerConnectionEx(const WCHAR *book, const WCHAR *entry, void *opts, DWORD flags) { (void)opts; (void)flags; return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasTriggerDisconnection(const WCHAR *book, const WCHAR *entry) { return unsupported_for_entry(wstr(book), wstr(entry)); }
+static WINAPI DWORD tt_RasTriggerDisconnectionEx(const WCHAR *book, const WCHAR *entry, DWORD flags) { (void)flags; return unsupported_for_entry(wstr(book), wstr(entry)); }
 
 /* Legacy Win9x RNA / Supervisor / Dial engine exports (ordinals 500..537, 560..569) */
 static WINAPI DWORD tt_RnaEngineRequest(void *req) { (void)req; return ERROR_NOT_SUPPORTED; }
@@ -1174,13 +1997,13 @@ static WINAPI DWORD tt_RnaGetDefaultDevConfig(const char *dev, void *cfg, DWORD 
 static WINAPI DWORD tt_RnaBuildDevConfig(const char *dev, void *cfg, DWORD *cb) { (void)dev; (void)cfg; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RnaDevConfigDlg(HWND hwnd, const char *dev, void *cfg) { (void)hwnd; (void)dev; (void)cfg; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RnaFreeDevConfig(void *cfg) { (void)cfg; return 0; }
-static WINAPI DWORD tt_RnaActivateEngine(void) { return 0; }
+static WINAPI DWORD tt_RnaActivateEngine(void) { return ERROR_NOT_SUPPORTED; }   /* no Win9x dial engine */
 static WINAPI DWORD tt_RnaDeactivateEngine(void) { return 0; }
 static WINAPI DWORD tt_SuprvEnumAccessInfo(void *buf, DWORD *cb, DWORD *n) { (void)buf; if (cb && tt_mem_writable(cb, sizeof(*cb))) *cb = 0; if (n && tt_mem_writable(n, sizeof(*n))) *n = 0; return 0; }
 static WINAPI DWORD tt_SuprvGetAccessInfo(const char *user, void *info) { (void)user; (void)info; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_SuprvSetAccessInfo(const char *user, void *info) { (void)user; (void)info; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_SuprvGetAdminConfig(void *cfg) { (void)cfg; return ERROR_NOT_SUPPORTED; }
-static WINAPI DWORD tt_SuprvInitialize(void) { return 0; }
+static WINAPI DWORD tt_SuprvInitialize(void) { return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_SuprvDeInitialize(void) { return 0; }
 static WINAPI DWORD tt_RnaUIDial(HWND hwnd, const char *entry) { (void)hwnd; (void)entry; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
 static WINAPI DWORD tt_RnaImplicitDial(HWND hwnd, const char *entry) { (void)hwnd; (void)entry; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
@@ -1200,7 +2023,7 @@ static WINAPI DWORD tt_RnaComplete(HANDLE h, DWORD err) { (void)h; (void)err; re
 static WINAPI DWORD tt_RnaGetDevicePort(HANDLE h, HANDLE *port) { (void)h; if (port && tt_mem_writable(port, sizeof(*port))) *port = nullptr; return ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_RnaGetUserProfile(void *prof) { (void)prof; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RnaOpenMac(const char *name, HANDLE *h) { (void)name; if (h && tt_mem_writable(h, sizeof(*h))) *h = nullptr; return ERROR_PORT_NOT_AVAILABLE; }
-static WINAPI DWORD tt_RnaSessInitialize(void *ctx) { (void)ctx; return 0; }
+static WINAPI DWORD tt_RnaSessInitialize(void *ctx) { (void)ctx; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RnaStartCallback(HANDLE h, const char *num) { (void)h; (void)num; return ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_RnaTerminate(HANDLE h) { (void)h; return ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_RnaUICallbackDialog(HWND hwnd, char *num, DWORD cb) { (void)hwnd; (void)num; (void)cb; return ERROR_NOT_SUPPORTED; }
