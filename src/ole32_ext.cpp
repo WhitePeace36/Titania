@@ -1183,7 +1183,56 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
     SIZE_ extent_ = { 5000, 5000 };
     UnkBox *advise_holder_ = nullptr;
     IDataAdviseHolder_e *data_holder_ = nullptr;   /* made by the first DAdvise, kept for the object's life */
+    /* the data advises the running server serves: the holder's connection and the server's own for it (lock_) */
+    struct Forwarded { DWORD held, remote; };
+    std::vector<Forwarded> forwarded_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+
+    static IDataObject_ *data_of(UnkBox *b)
+    {
+        IDataObject_ *d = nullptr;
+        if (b && b->ptr->QueryInterface(IID_IDataObject_e, (void **)&d) < 0) d = nullptr;
+        return d;
+    }
+    HRESULT forward_advise(IDataObject_ *srv, FORMATETC_ *f, DWORD advf, tt::IUnknown *sink, DWORD held)
+    {
+        DWORD remote = 0;
+        HRESULT hr = srv->DAdvise(f, advf, sink, &remote);
+        if (hr >= 0) {
+            tt::ScopedLock l(lock_);
+            forwarded_.push_back({ held, remote });
+        }
+        return hr;
+    }
+    /* Run: the server takes over the advises made while it was not running. One it refuses stays a held one. */
+    void connect_data(UnkBox *server)
+    {
+        IDataAdviseHolder_e *h = data_holder(false);
+        IDataObject_ *srv = h ? data_of(server) : nullptr;
+        IEnumSTATDATA_ *e = nullptr;
+        if (srv && h->EnumAdvise((void **)&e) >= 0 && e) {
+            for (STATDATA_ sd = {}; e->Next(1, &sd, nullptr) == S_OK; sd = {}) {
+                if (sd.pAdvSink) forward_advise(srv, &sd.formatetc, sd.advf, sd.pAdvSink, sd.dwConnection);
+                co_free(sd.formatetc.ptd);
+                if (sd.pAdvSink) sd.pAdvSink->Release();
+            }
+            e->Release();
+        }
+        if (srv) srv->Release();
+    }
+    /* Close and destruction: the server lets go of the sinks; the holder keeps them for the next Run */
+    void disconnect_data(UnkBox *server)
+    {
+        std::vector<Forwarded> gone;
+        {
+            tt::ScopedLock l(lock_);
+            gone.swap(forwarded_);
+        }
+        IDataObject_ *srv = gone.empty() ? nullptr : data_of(server);
+        if (!srv) return;
+        for (const Forwarded &g : gone) srv->DUnadvise(g.remote);
+        srv->Release();
+    }
 
     IDataAdviseHolder_e *data_holder(bool create)
     {
@@ -1205,7 +1254,7 @@ public:
     }
     ~DefaultHandler()
     {
-        if (delegate_) delegate_->release();
+        if (delegate_) { disconnect_data(delegate_); delegate_->release(); }
         if (client_site_) client_site_->release();
         if (cf_) cf_->Release();
         if (advise_holder_) advise_holder_->release();
@@ -1263,7 +1312,7 @@ public:
             old = delegate_;
             delegate_ = nullptr;
         }
-        if (old) old->release();
+        if (old) { disconnect_data(old); old->release(); }
         return S_OK;
     }
     HRESULT WINAPI SetMoniker(DWORD, IMoniker *) override { return S_OK; }
@@ -1357,10 +1406,11 @@ public:
         UnkBox *drop = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (!delegate_) delegate_ = nb;
+            if (!delegate_) { delegate_ = nb; nb->add_ref(); }
             else drop = nb;
         }
         if (drop) drop->release();
+        else { connect_data(nb); nb->release(); }
         return S_OK;
     }
     BOOL WINAPI IsRunning() override
@@ -1387,17 +1437,41 @@ public:
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *i, FORMATETC_ *o) override { return cache_->GetCanonicalFormatEtc(i, o); }
     HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL r) override { return cache_->SetData(f, m, r); }
     HRESULT WINAPI EnumFormatEtc(DWORD d, IEnumFORMATETC_ **o) override { return cache_->EnumFormatEtc(d, o); }
-    /* the handler keeps the data advises itself (a data advise holder), running server or not: the cache has none */
+    /* The handler keeps the data advises itself (a data advise holder; the cache has none), so they outlive a
+     * server. The notifications come from the server: a running one gets each advise at once, a later one in Run.
+     * Without a server (or with one that has no IDataObject) an advise is held and stays silent. */
     HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD a, tt::IUnknown *s, DWORD *c) override
     {
         if (!f || !s || !c) return E_INVALIDARG;
         IDataAdviseHolder_e *h = data_holder(true);
-        return h ? h->Advise(static_cast<IDataObject_ *>(this), f, a, s, c) : E_OUTOFMEMORY;
+        if (!h) return E_OUTOFMEMORY;
+        UnkBox *d = snap_box(delegate_);
+        IDataObject_ *srv = data_of(d);
+        if (d) d->release();
+        /* a running server sends the first notification itself, from its live data: the holder must not too */
+        HRESULT hr = h->Advise(static_cast<IDataObject_ *>(this), f, srv ? a & ~2u /* ADVF_PRIMEFIRST */ : a, s, c);
+        if (hr >= 0 && srv && (hr = forward_advise(srv, f, a, s, *c)) < 0) { h->Unadvise(*c); *c = 0; }
+        if (srv) srv->Release();
+        return hr;
     }
     HRESULT WINAPI DUnadvise(DWORD c) override
     {
         IDataAdviseHolder_e *h = data_holder(false);
-        return h ? h->Unadvise(c) : OLE_E_NOCONNECTION_;
+        if (!h) return OLE_E_NOCONNECTION_;
+        HRESULT hr = h->Unadvise(c);
+        DWORD remote = 0;
+        bool found = false;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < forwarded_.size() && !found; i++)
+                if (forwarded_[i].held == c) { remote = forwarded_[i].remote; forwarded_.erase(forwarded_.begin() + (long)i); found = true; }
+        }
+        if (found) {
+            UnkBox *d = snap_box(delegate_);
+            if (IDataObject_ *srv = data_of(d)) { srv->DUnadvise(remote); srv->Release(); }
+            if (d) d->release();
+        }
+        return hr;
     }
     HRESULT WINAPI EnumDAdvise(void **o) override
     {
