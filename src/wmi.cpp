@@ -345,7 +345,8 @@ static std::vector<tt_procinfo> wmi_processes()
     return ps;
 }
 /* Win32_Processor.LoadPercentage: the share of non-idle time of all CPUs (/proc/stat's first line) since the query
- * before (Windows: "averaged to the last second"); the first query of a process waits 50 ms for a second sample */
+ * before (Windows: "averaged to the last second"); a process's first query: since boot (no wait for a second sample:
+ * every query of the class collects the value, also one that does not select it) */
 static bool cpu_times(unsigned long long *total, unsigned long long *idle)
 {
     FILE *f = fopen("/proc/stat", "r");
@@ -359,25 +360,20 @@ static bool cpu_times(unsigned long long *total, unsigned long long *idle)
     *idle = v[3] + v[4];   /* idle + iowait */
     return true;
 }
+static pthread_mutex_t load_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long long load_last_total, load_last_idle;
+static unsigned load_last_pct;
 static unsigned cpu_load_percent()
 {
-    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static unsigned long long last_total, last_idle;
-    static unsigned last_pct;
     unsigned long long total = 0, idle = 0;
-    pthread_mutex_lock(&lock);
-    bool first = !last_total;
-    if (first && cpu_times(&last_total, &last_idle)) {
-        struct timespec nap = { 0, 50000000 };
-        nanosleep(&nap, NULL);
+    pthread_mutex_lock(&load_lock);
+    if (cpu_times(&total, &idle) && total > load_last_total && idle >= load_last_idle) {   /* (no tick since: the value before) */
+        unsigned long long dt = total - load_last_total, di = idle - load_last_idle;
+        load_last_pct = di >= dt ? 0 : (unsigned)(((dt - di) * 100 + dt / 2) / dt);
+        load_last_total = total; load_last_idle = idle;
     }
-    if (cpu_times(&total, &idle) && total > last_total && idle >= last_idle) {   /* (no tick since: the value before) */
-        unsigned long long dt = total - last_total, di = idle - last_idle;
-        last_pct = di >= dt ? 0 : (unsigned)(((dt - di) * 100 + dt / 2) / dt);
-        last_total = total; last_idle = idle;
-    }
-    unsigned pct = last_pct;
-    pthread_mutex_unlock(&lock);
+    unsigned pct = load_last_pct;
+    pthread_mutex_unlock(&load_lock);
     return pct;
 }
 
