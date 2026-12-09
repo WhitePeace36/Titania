@@ -571,12 +571,12 @@ static void test_disk(void)
     sec = fh != INVALID_HANDLE_VALUE ? CreateFileMappingA(fh, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL) : NULL;
     v = sec ? MapViewOfFile(sec, FILE_MAP_READ, 0, 0, 0) : NULL;
     CHECK(v != NULL);
-    DWORD (WINAPI *kpid)(void) = v ? (DWORD (WINAPI *)(void))file_export(v, ((IMAGE_NT_HEADERS *)(v + 0x40))->OptionalHeader.SizeOfImage, "GetCurrentProcessId") : NULL;
+    DWORD (WINAPI *kpid)(void) = v ? (DWORD (WINAPI *)(void))file_export(v, ((IMAGE_NT_HEADERS *)(v + ((IMAGE_DOS_HEADER *)v)->e_lfanew))->OptionalHeader.SizeOfImage, "GetCurrentProcessId") : NULL;
     CHECK(kpid && kpid() == GetCurrentProcessId());
     /* its GetProcAddress is code of the image (rtl.c test_gpa_in_image), the same bytes as in memory, and the view's copy
      * jumps through the view's own pointer (zeros in the file) */
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    unsigned char *vg = v ? file_export(v, ((IMAGE_NT_HEADERS *)(v + 0x40))->OptionalHeader.SizeOfImage, "GetProcAddress") : NULL;
+    unsigned char *vg = v ? file_export(v, ((IMAGE_NT_HEADERS *)(v + ((IMAGE_DOS_HEADER *)v)->e_lfanew))->OptionalHeader.SizeOfImage, "GetProcAddress") : NULL;
     unsigned char *mg = (unsigned char *)GetProcAddress(k32, "GetProcAddress");
     CHECK(vg && vg != mg && !memcmp(vg, mg, 30) && vg[0] == 0x4C && vg[30] == 0xCC);
     FARPROC (WINAPI *vgpa)(HMODULE, LPCSTR) = (FARPROC (WINAPI *)(HMODULE, LPCSTR))vg;
@@ -678,7 +678,7 @@ static void test_image_write(void)
     /* ours, broken by a crash: empty, the header page zeros, the first bytes only, the last byte missing */
     static const unsigned char zeros[0x1000];
     const struct { const void *b; DWORD n; const char *what; } broken[] = {
-        { "", 0, "empty" }, { zeros, sizeof zeros, "zeros" }, { want, 0x40, "cut after 64 bytes" }, { want, 0x200, "cut after 512 bytes" },
+        { "", 0, "empty" }, { zeros, sizeof zeros, "zeros" }, { want, 0x100, "cut after the NT signature" }, { want, 0x200, "cut after 512 bytes" },
         { want, wn - 1, "one byte short" } };
     for (unsigned i = 0; i < sizeof broken / sizeof broken[0]; i++) {
         put_bytes(p, broken[i].b, broken[i].n);
@@ -696,18 +696,40 @@ static void test_image_write(void)
     CHECK(hn == wn && have && !memcmp(have, want, wn));
     if (have) VirtualFree(have, 0, MEM_RELEASE);
     CHECK(GetFileAttributesA(tmp) == INVALID_FILE_ATTRIBUTES);
-    /* another program's DLL of that name (a linker's DOS header: stub bytes), also one being written (short): never replaced */
-    unsigned char native[0x400];
-    memcpy(native, want, sizeof native);
-    native[2] = 0x90; native[0x10] = 0xB8;   /* e_cblp, e_sp */
-    const DWORD sizes[] = { 3, 0x40, 0x48, sizeof native };
+    /* Topic 578: an image a runtime of before wrote (a DOS header of "MZ" and e_lfanew 0x40 only, the NT headers
+     * there) is ours and rewritten in today's form */
+    {
+        const DWORD lf = ((IMAGE_DOS_HEADER *)want)->e_lfanew;
+        unsigned char *old = VirtualAlloc(NULL, wn, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(old != NULL && lf >= 0x80 && lf < 0x200);
+        if (old && lf >= 0x80 && lf < 0x200) {
+            memcpy(old + 0x1000, want + 0x1000, wn - 0x1000);
+            old[0] = 'M'; old[1] = 'Z'; old[0x3C] = 0x40;
+            memcpy(old + 0x40, want + lf, 0x400);
+            put_bytes(p, old, wn);
+            CHECK(iw(p, "kernel32"));
+            hn = file_bytes(p, &have);
+            if (hn != wn || !have || memcmp(have, want, wn)) { printf("FAIL: an image of the old form was not rewritten (%lu bytes)\n", hn); fails++; }
+            if (have) VirtualFree(have, 0, MEM_RELEASE);
+        }
+        if (old) VirtualFree(old, 0, MEM_RELEASE);
+    }
+    /* another program's DLL of that name, never replaced: one link wrote has a Rich header after the DOS stub (ours:
+     * zeros), any linker a SizeOfHeaders of FileAlignment's multiple (0x400), MinGW's the NT headers at 0x80; one
+     * being written (short) has so far the bytes ours starts with */
+    unsigned char native[3][0x400];
+    for (unsigned k = 0; k < 3; k++) memcpy(native[k], want, sizeof native[k]);
+    memcpy(native[0] + 0x80, "\x71\xfd\x5c\x0d\x35\x9c\x32\x5e", 8); memcpy(native[0] + 0xE0, "Rich", 4);
+    ((IMAGE_NT_HEADERS *)(native[1] + ((IMAGE_DOS_HEADER *)want)->e_lfanew))->OptionalHeader.SizeOfHeaders = 0x400;
+    memmove(native[2] + 0x80, native[2] + ((IMAGE_DOS_HEADER *)want)->e_lfanew, 0x300); ((IMAGE_DOS_HEADER *)native[2])->e_lfanew = 0x80;
+    const struct { unsigned k; DWORD n; } sizes[] = { { 0, 3 }, { 0, 0x40 }, { 0, 0x48 }, { 0, 0x80 }, { 0, 0x400 }, { 1, 0x400 }, { 2, 0x400 } };
     for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
         unsigned char one[0x400];
-        memcpy(one, native, sizeof one);
-        put_bytes(p, one, sizes[i]);
+        memcpy(one, native[sizes[i].k], sizeof one);
+        put_bytes(p, one, sizes[i].n);
         CHECK(iw(p, "kernel32"));
         hn = file_bytes(p, &have);
-        if (hn != sizes[i] || !have || memcmp(have, one, sizes[i])) { printf("FAIL: a foreign file of %lu bytes was replaced\n", sizes[i]); fails++; }
+        if (hn != sizes[i].n || !have || memcmp(have, one, sizes[i].n)) { printf("FAIL: a foreign file of %lu bytes was replaced\n", sizes[i].n); fails++; }
         if (have) VirtualFree(have, 0, MEM_RELEASE);
     }
     /* a directory of that name: left, and no file in it */

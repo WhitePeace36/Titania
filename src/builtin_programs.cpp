@@ -15,8 +15,8 @@
  * system32 from the 64-bit runtime, SysWOW64 from the 32-bit one): the module's image as memory has it
  * (tt_builtin_image_file in loader.cpp: headers, and for ntdll, kernel32 and kernelbase the export directory, the
  * thunks, ntdll's system call stubs). Bug: C:\windows\system32\ntdll.dll did not exist; protectors that find no
- * Wine read the system call numbers from that file (AION 2 quit at start). Recognised by its DOS header (image_of),
- * which has nothing but "MZ" and e_lfanew (no linker writes that); the loader never maps it as code.
+ * Wine read the system call numbers from that file (AION 2 quit at start). Recognised by its headers (image_nt_off:
+ * no linker writes them so); the loader never maps it as code.
  *
  * OS data files: stdole2.tlb, the OLE Automation type library ({00020430-0000-0000-C000-000000000046} 2.0:
  * OLE_COLOR, IFontDisp, IPictureDisp, StdFont, ...) that type libraries import, as Windows has it in system32
@@ -24,6 +24,7 @@
  * src/typelib/stdole2.idl and built into the runtime. Written only where no file of that name is.
  */
 #include "titania.h"
+#include "builtin_image.h"
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
@@ -72,6 +73,7 @@ const uint8_t DOS_STUB[] = { 0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x2
                              'T', 'h', 'i', 's', ' ', 'p', 'r', 'o', 'g', 'r', 'a', 'm', ' ', 'c', 'a', 'n', 'n', 'o', 't', ' ',
                              'b', 'e', ' ', 'r', 'u', 'n', ' ', 'i', 'n', ' ', 'D', 'O', 'S', ' ', 'm', 'o', 'd', 'e', '.',
                              '\r', '\r', '\n', '$' };
+const uint32_t STUB_NT_OFF_OLD = 0x80;   /* e_lfanew of the stubs written before Topic 578 */
 const size_t HDR = 0x400;   /* the headers' size in the file; .rsrc follows */
 const char *const stub_dlls[] = { "mscoree", "taskschd" };
 /* Native kernel OS images present in system32 on x64 Windows (never in SysWOW64; never executed as user programs) */
@@ -197,7 +199,8 @@ std::vector<uint8_t> rsrc_section(std::vector<Res> res, uint32_t rva, std::vecto
  * the version resource of the system32 file (review 170 L3: programs had none) and the file's other resources:
  * taskschd.dll's TYPELIB 1 (the Task Scheduler type library, src/typelib/taskschd.idl), so that LoadTypeLib and
  * LoadRegTypeLib find it where Windows has it. entries/tree: as rsrc_section (for stub_of) */
-std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<uint32_t> *entries = nullptr, uint32_t *tree = nullptr)
+std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<uint32_t> *entries = nullptr, uint32_t *tree = nullptr,
+                             uint32_t nt_off = TT_BUILTIN_NT_OFF)
 {
     std::vector<uint8_t> ver = tt_version_synth(file);
     std::vector<Res> res;
@@ -214,11 +217,9 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
 
     std::vector<uint8_t> v(HDR + raw);
     uint8_t *b = v.data();
-    static const uint16_t dos_hdr[] = { 0x5A4D, 0x90, 3, 0, 4, 0, 0xFFFF, 0, 0xB8, 0, 0, 0, 0x40 };   /* as MSVC's link writes it */
-    memcpy(b, dos_hdr, sizeof dos_hdr);
-    *(uint32_t *)(b + 0x3C) = 0x80;
-    memcpy(b + 0x40, DOS_STUB, sizeof DOS_STUB);
-    uint8_t *pe = b + 0x80;
+    tt_builtin_dos_header(b);
+    *(uint32_t *)(b + 0x3C) = nt_off;   /* STUB_NT_OFF_OLD: what a stub of before had, for stub_of */
+    uint8_t *pe = b + nt_off;
     memcpy(pe, "PE\0\0", 4);
     uint8_t *fh = pe + 4;
     *(uint16_t *)fh = pe64 ? 0x8664 : 0x14C;                       /* Machine */
@@ -278,12 +279,13 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     const char *old = dll ? OLD_DLL_MARKER : OLD_MARKER;
     if (!memcmp(b + 0x40, old, strlen(old))) return true;
     if (!memcmp(b + 0x28, dll ? OLD_DLL_TAG : OLD_TAG, 4) && !memcmp(b + 0x40, DOS_STUB, sizeof DOS_STUB)) return true;
-    if (n < HDR + 0x50 || *(const uint32_t *)(b + 0x3C) != 0x80) return false;
-    bool pe64 = *(const uint16_t *)(b + 0x84) == 0x8664;
+    const uint32_t lf = *(const uint32_t *)(b + 0x3C);   /* a stub of before (rewritten by write_file) or one of now */
+    if (n < HDR + 0x50 || (lf != STUB_NT_OFF_OLD && lf != TT_BUILTIN_NT_OFF)) return false;
+    bool pe64 = *(const uint16_t *)(b + lf + 4) == 0x8664;
     std::vector<uint32_t> entries;
     uint32_t tree;
-    std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree);
-    const size_t oh = 0x98, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0);
+    std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree, lf);
+    const size_t oh = lf + 24, dd = oh + (pe64 ? 112 : 96), sh = oh + (pe64 ? 0xF0 : 0xE0);
     std::vector<size_t> vary = { oh + 56, dd + 2 * 8 + 4, sh + 8, sh + 16 };   /* sizes that follow the resources' */
     if (is_kernel_stub_file(file)) vary.push_back(oh + 64);                     /* CheckSum depends on resource version bytes */
     for (size_t i = 0; i < entries.size(); i++) {
@@ -379,24 +381,36 @@ bool has_file_ext(const char *d)
 /* the file name of an image DLL ("user32.dll", "windows.storage.dll", "winspool.drv") and its builtin's name */
 std::string image_file(const char *d) { return has_file_ext(d) ? std::string(d) : std::string(d) + ".dll"; }
 
-/* whether b (the first n bytes of a file) is a builtin's image: a DOS header of "MZ" and e_lfanew 0x40 only, then
- * "PE" for x86-64 or x86, as tt_builtin_image_file writes it (a linker writes the DOS header's other fields and a stub
- * program) */
-bool image_of(const uint8_t *b, size_t n)
+/* the offset of the NT headers when b (the first n bytes of a file) is a builtin's image, else 0. One of now: exactly
+ * the DOS part of tt_builtin_dos_header (no Rich header: link writes one), SizeOfHeaders 0x1000 with a FileAlignment of
+ * 0x200 (a linker rounds the headers' size up to FileAlignment only: 0x400), "PE" for x86-64 or x86. One of before
+ * Topic 578: a DOS header of "MZ" and e_lfanew 0x40 only. Neither is what a linker writes, so a DLL a program or the
+ * user put under a builtin's name never matches (write_image leaves it alone, the loader maps it). */
+uint32_t image_nt_off(const uint8_t *b, size_t n)
 {
-    if (n < 0x48 || b[0] != 'M' || b[1] != 'Z' || *(const uint32_t *)(b + 0x3C) != 0x40 || memcmp(b + 0x40, "PE\0\0", 4)) return false;
-    for (size_t i = 2; i < 0x3C; i++) if (b[i]) return false;
-    uint16_t mach = *(const uint16_t *)(b + 0x44);
-    return mach == 0x8664 || mach == 0x14C;
+    if (n < 0x48 || b[0] != 'M' || b[1] != 'Z') return 0;
+    const uint32_t lf = *(const uint32_t *)(b + 0x3C);
+    if (lf == TT_BUILTIN_NT_OFF) {
+        uint8_t want[TT_BUILTIN_NT_OFF] = {};
+        tt_builtin_dos_header(want);
+        const size_t oh = lf + 24;
+        if (n < oh + 64 || memcmp(b, want, sizeof want)) return 0;
+        if (*(const uint32_t *)(b + oh + 36) != 0x200 || *(const uint32_t *)(b + oh + 60) != 0x1000) return 0;
+    } else if (lf == TT_BUILTIN_NT_OFF_OLD) {
+        for (size_t i = 2; i < 0x3C; i++) if (b[i]) return 0;
+    } else return 0;
+    if (memcmp(b + lf, "PE\0\0", 4)) return 0;
+    uint16_t mach = *(const uint16_t *)(b + lf + 4);
+    return mach == 0x8664 || mach == 0x14C ? lf : 0;
 }
 bool file_is_image(const char *path)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    uint8_t b[0x48];
+    uint8_t b[0x200];
     ssize_t r = pread(fd, b, sizeof b, 0);
     close(fd);
-    return r > 0 && image_of(b, (size_t)r);
+    return r > 0 && image_nt_off(b, (size_t)r);
 }
 
 /* write the image want to path unless it is there already or another file (one installed by something else) has
@@ -419,8 +433,10 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         if (got == want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
         static const uint8_t zero[0x1000] = {};
         bool empty = !memcmp(have.data(), zero, std::min<size_t>(got, sizeof zero));   /* no header written: never a DLL */
-        bool cut = got < want.size() && !memcmp(have.data(), want.data(), got);           /* the start of this image */
-        if (!empty && !cut && !image_of(have.data(), got)) return true;
+        /* the start of this image, NT headers included: up to them a DLL link wrote (one another program is
+         * writing right now) has the same bytes */
+        bool cut = got >= TT_BUILTIN_NT_OFF + 8 && got < want.size() && !memcmp(have.data(), want.data(), got);
+        if (!empty && !cut && !image_nt_off(have.data(), got)) return true;
         ours = true;
     }
     char tmp[4200];
@@ -648,8 +664,15 @@ bool tt_builtin_own_file(const char *unix_path)
     bool exe = dot && !strcasecmp(dot, ".exe");
     return file_is_image(unix_path) || file_is_stub(unix_path, base, !exe);
 }
-/* a builtin's image file (its first n bytes at b), as tt_builtin_image_file writes it */
-bool tt_builtin_image_header(const uint8_t *b, size_t n) { return image_of(b, n); }
+uint32_t tt_builtin_image_nt_off(const uint8_t *b, size_t n) { return image_nt_off(b, n); }
+void tt_builtin_dos_header(uint8_t *b)
+{
+    static const uint16_t dos_hdr[] = { 0x5A4D, 0x90, 3, 0, 4, 0, 0xFFFF, 0, 0xB8, 0, 0, 0, 0x40 };   /* as MSVC's link writes it */
+    static_assert(0x40 + sizeof DOS_STUB <= 0x80 && TT_BUILTIN_NT_OFF >= 0x80 && TT_BUILTIN_NT_OFF % 8 == 0, "DOS part");
+    memcpy(b, dos_hdr, sizeof dos_hdr);
+    *(uint32_t *)(b + 0x3C) = TT_BUILTIN_NT_OFF;
+    memcpy(b + 0x40, DOS_STUB, sizeof DOS_STUB);
+}
 
 /* test hook (TITANIA_TEST_HOOKS=1, syscall.exe): the image of the builtin lname written to win_path as start-up writes
  * the system32 files; 1: written or an existing file left alone, 0: failed */
@@ -672,10 +695,10 @@ int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)
     const uint8_t *b = (const uint8_t *)base;
     if (b[0] != 'M' || b[1] != 'Z') return nullptr;
     uint32_t lf = *(const uint32_t *)(b + 0x3C);
-    if (lf != 0x80) return nullptr;
-    const uint8_t *oh = b + 0x98;
-    bool old = !*(const uint16_t *)(b + 0x86);   /* stubs from before: no section at all */
-    if (!old && (*(const uint16_t *)(b + 0x86) != 1 || *(const uint32_t *)(oh + 16) /* AddressOfEntryPoint */)) return nullptr;
+    if (lf != STUB_NT_OFF_OLD && lf != TT_BUILTIN_NT_OFF) return nullptr;
+    const uint8_t *oh = b + lf + 24;
+    bool old = !*(const uint16_t *)(b + lf + 6);   /* stubs from before: no section at all */
+    if (!old && (*(const uint16_t *)(b + lf + 6) != 1 || *(const uint32_t *)(oh + 16) /* AddressOfEntryPoint */)) return nullptr;
     const char *base_name = unix_exe ? strrchr(unix_exe, '/') : nullptr;
     base_name = base_name ? base_name + 1 : unix_exe;
     if (!base_name) return nullptr;

@@ -33,16 +33,16 @@ static int is_valid_pe_file(const char *path)
 {
     HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
-    unsigned char buf[0x48];
+    unsigned char buf[0x200];
     DWORD got = 0;
     BOOL ok = ReadFile(h, buf, sizeof buf, &got, NULL);
     CloseHandle(h);
-    if (!ok || got < 0x48) return 0;
+    if (!ok || got < sizeof buf) return 0;
     if (buf[0] != 'M' || buf[1] != 'Z') return 0;
     DWORD lfanew = *(const DWORD *)(buf + 0x3C);
-    if (lfanew != 0x40) return 0;
-    if (memcmp(buf + 0x40, "PE\0\0", 4) != 0) return 0;
-    WORD mach = *(const WORD *)(buf + 0x44);
+    if (lfanew < 0x80 || lfanew > sizeof buf - 6) return 0;   /* behind the DOS stub, as a system DLL's (Topic 578) */
+    if (memcmp(buf + lfanew, "PE\0\0", 4) != 0) return 0;
+    WORD mach = *(const WORD *)(buf + lfanew + 4);
 #ifdef _WIN64
     return mach == 0x8664;
 #else

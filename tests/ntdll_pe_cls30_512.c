@@ -6,6 +6,7 @@
  *   4. Synthetic PE header parity in builtin_headers() (ntdll.dll, kernel32.dll)
  *   5. NtQueryInformationProcess(cls=30, ProcessDebugObjectHandle) *ReturnLength == 0 on
  *      STATUS_PORT_NOT_SET + sibling audit (cls=7, 31, 36, 52)
+ * Topic 578: the DOS header and stub of builtin images, and a program writing into ntdll's header page
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -370,6 +371,142 @@ static void test_cls30_and_siblings(HMODULE nt)
           "cls=52 bad policy st=%#lx ret=%#lx", (unsigned long)st, (unsigned long)ret);
 }
 
+/* Topic 578: a builtin's image starts as a Windows system DLL does: the DOS header link writes, the MS-DOS stub
+ * program at 0x40 and the NT headers well behind it (Windows 10: 0xD8-0x128, 8-aligned). Bug: the NT headers lay at
+ * 0x40 behind a DOS header of zeros, so a program that uses ntdll's DOS stub as scratch space (Black Desert Online: a
+ * 20-byte jump stub at ntdll+0x40) overwrote the PE signature and the file header. */
+static const BYTE dos_stub_code[] = { 0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21 };
+static void check_dos_part(const BYTE *b, const char *what)
+{
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)b;
+    CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_cblp == 0x90 && dos->e_cp == 3 && dos->e_crlc == 0 &&
+          dos->e_cparhdr == 4 && dos->e_minalloc == 0 && dos->e_maxalloc == 0xFFFF && dos->e_ss == 0 && dos->e_sp == 0xB8 &&
+          dos->e_csum == 0 && dos->e_ip == 0 && dos->e_cs == 0 && dos->e_lfarlc == 0x40 && dos->e_ovno == 0,
+          "%s: DOS header fields (e_cblp=%#x e_sp=%#x e_lfarlc=%#x)", what, dos->e_cblp, dos->e_sp, dos->e_lfarlc);
+    for (int i = 0x1C; i < 0x3C; i++) if (b[i]) { CHECK(0, "%s: reserved DOS header byte %#x = %#x", what, i, b[i]); break; }
+    CHECK(dos->e_lfanew >= 0x80 && dos->e_lfanew <= 0x200 && dos->e_lfanew % 8 == 0, "%s: e_lfanew=%#lx", what, (long)dos->e_lfanew);
+    CHECK(!memcmp(b + 0x40, dos_stub_code, sizeof dos_stub_code) &&
+          !memcmp(b + 0x4E, "This program cannot be run in DOS mode.\r\r\n$", 43), "%s: DOS stub program at 0x40", what);
+    if (dos->e_lfanew >= 0x80 && dos->e_lfanew <= 0x200)
+        CHECK(*(const DWORD *)(b + dos->e_lfanew) == IMAGE_NT_SIGNATURE, "%s: PE signature at e_lfanew", what);
+}
+static volatile LONG g_veh_hits;
+static LONG CALLBACK scribble_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != 0xE0578001u) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&g_veh_hits);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+/* what the loader answers for ntdll while the program has its header page changed */
+static void check_ntdll_served(HMODULE nt, const char *when, BOOL header_readable)
+{
+    typedef NTSTATUS (WINAPI *LdrFindEntryForAddress_t)(const void *, void **);
+    typedef void *(WINAPI *RtlPcToFileHeader_t)(void *, void **);
+    CHECK(GetModuleHandleA("ntdll.dll") == nt && GetModuleHandleW(L"NTDLL") == nt, "%s: GetModuleHandle(ntdll)", when);
+    char path[MAX_PATH];
+    CHECK(GetModuleFileNameA(nt, path, sizeof path) > 9 && !lstrcmpiA(path + strlen(path) - 9, "ntdll.dll"), "%s: GetModuleFileName", when);
+    void *close_fn = (void *)GetProcAddress(nt, "NtClose");
+    void *fresh_fn = (void *)GetProcAddress(nt, header_readable ? "RtlFindClearBits" : "RtlFindSetBits");   /* not looked up before */
+    /* Windows resolves exports from the image's own headers: with them gone it finds nothing. Never a wrong address */
+    if (header_readable) CHECK(close_fn != NULL && fresh_fn != NULL, "%s: GetProcAddress(ntdll) NtClose=%p fresh=%p", when, close_fn, fresh_fn);
+    for (int i = 0; i < 2; i++) {
+        BYTE *fn = (BYTE *)(i ? fresh_fn : close_fn);
+        MEMORY_BASIC_INFORMATION mbi;
+        if (fn) CHECK(VirtualQuery(fn, &mbi, sizeof mbi) && mbi.AllocationBase == (void *)nt, "%s: export %d at %p outside ntdll", when, i, fn);
+    }
+    LdrFindEntryForAddress_t find = (LdrFindEntryForAddress_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "LdrFindEntryForAddress");
+    RtlPcToFileHeader_t pc2f = (RtlPcToFileHeader_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "RtlPcToFileHeader");
+    void *entry = NULL, *base = NULL;
+    if (find) CHECK(find((BYTE *)nt + 0x1800, &entry) == ST_SUCCESS && entry != NULL, "%s: LdrFindEntryForAddress(ntdll code)", when);
+    if (find) { entry = NULL; CHECK(find((BYTE *)nt + 0x48, &entry) == ST_SUCCESS && entry != NULL, "%s: LdrFindEntryForAddress(ntdll header)", when); }
+    if (pc2f) CHECK(pc2f((BYTE *)nt + 0x1800, &base) == (void *)nt && base == (void *)nt, "%s: RtlPcToFileHeader base=%p", when, base);
+    /* an exception: dispatched in ntdll (KiUserExceptionDispatcher), continued by a vectored handler */
+    LONG before = g_veh_hits;
+    void *veh = AddVectoredExceptionHandler(1, scribble_veh);
+    RaiseException(0xE0578001u, 0, 0, NULL);
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(g_veh_hits == before + 1, "%s: exception through ntdll handled %ld times", when, (long)(g_veh_hits - before));
+    void *frames[8];
+    CHECK(CaptureStackBackTrace(0, 8, frames, NULL) >= 1, "%s: stack walk", when);
+#ifdef _WIN64
+    /* ntdll's function table is the loader's record of it, not re-read from the header */
+    DWORD64 img = 0;
+    if (close_fn) CHECK(RtlLookupFunctionEntry((DWORD64)(ULONG_PTR)close_fn, &img, NULL) != NULL && img == (DWORD64)(ULONG_PTR)nt,
+                        "%s: RtlLookupFunctionEntry(NtClose) image=%#llx", when, (unsigned long long)img);
+#endif
+}
+static void test_dos_header_and_scribble(HMODULE nt, HMODULE k32)
+{
+    /* NtCurrentTeb: an export of x86's ntdll only (x86-64 has it inline) */
+#ifdef _WIN64
+    CHECK(GetProcAddress(nt, "NtCurrentTeb") == NULL && find_export_ordinal(nt, "NtCurrentTeb") == 0, "x86-64 ntdll exports NtCurrentTeb");
+#else
+    CHECK(GetProcAddress(nt, "NtCurrentTeb") != NULL && find_export_ordinal(nt, "NtCurrentTeb") != 0, "x86 ntdll lacks NtCurrentTeb");
+#endif
+    CHECK(GetProcAddress(k32, "NtCurrentTeb") == NULL, "kernel32 exports NtCurrentTeb");
+    check_dos_part((const BYTE *)nt, "ntdll");
+    check_dos_part((const BYTE *)k32, "kernel32");
+    const char *more[] = { "kernelbase.dll", "user32.dll", "advapi32.dll", "ws2_32.dll" };
+    for (unsigned i = 0; i < sizeof more / sizeof more[0]; i++) {
+        HMODULE m = LoadLibraryA(more[i]);
+        CHECK(m != NULL, "LoadLibrary(%s)", more[i]);
+        if (m) check_dos_part((const BYTE *)m, more[i]);
+    }
+    /* the files: the same DOS part as memory, and a builtin program's file too */
+    const char *files[] = { "ntdll.dll", "kernel32.dll", "user32.dll", "cmd.exe" };
+    for (unsigned i = 0; i < sizeof files / sizeof files[0]; i++) {
+        char path[MAX_PATH];
+        UINT l = GetSystemDirectoryA(path, sizeof path - 20);
+        snprintf(path + l, sizeof path - l, "\\%s", files[i]);
+        HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        BYTE hdr[0x400];
+        DWORD got = 0;
+        CHECK(h != INVALID_HANDLE_VALUE && ReadFile(h, hdr, sizeof hdr, &got, NULL) && got == sizeof hdr, "read %s", path);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (got != sizeof hdr) continue;
+        check_dos_part(hdr, files[i]);
+        CHECK(((IMAGE_DOS_HEADER *)hdr)->e_lfanew == ((IMAGE_DOS_HEADER *)nt)->e_lfanew, "%s: e_lfanew %#lx, ntdll in memory %#lx",
+              files[i], (long)((IMAGE_DOS_HEADER *)hdr)->e_lfanew, (long)((IMAGE_DOS_HEADER *)nt)->e_lfanew);
+        if (i == 0) CHECK(!memcmp(hdr, nt, ((IMAGE_DOS_HEADER *)nt)->e_lfanew + 4 + sizeof(IMAGE_FILE_HEADER)), "ntdll.dll: file and memory differ up to the file header");
+    }
+
+    /* a program's jump stub in ntdll's DOS stub: 20 bytes at +0x40, the header page made writable and read-only again */
+    BYTE *b = (BYTE *)nt, saved[0x200];
+    DWORD old = 0, old2 = 0;
+    memcpy(saved, b, sizeof saved);
+    CHECK(VirtualProtect(b, 0x1000, PAGE_EXECUTE_READWRITE, &old) && old == PAGE_READONLY, "ntdll header page writable, old=%#lx", (unsigned long)old);
+    for (int i = 0; i < 20; i++) b[0x40 + i] = (BYTE)(0xE9 - i);
+    CHECK(VirtualProtect(b, 0x1000, old ? old : PAGE_READONLY, &old2) && old2 == PAGE_EXECUTE_READWRITE, "ntdll header page restored, old=%#lx", (unsigned long)old2);
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)b;
+    const IMAGE_NT_HEADERS *nth = (const IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+    CHECK(dos->e_magic == IMAGE_DOS_SIGNATURE && nth->Signature == IMAGE_NT_SIGNATURE && nth->FileHeader.NumberOfSections >= 3 &&
+          nth->FileHeader.Machine == (sizeof(void *) == 8 ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_I386) &&
+          nth->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR_MAGIC, "ntdll's NT headers after 20 bytes written at +0x40");
+    /* a hand-written export walk from the module base, as a protector does it */
+    WORD ord = find_export_ordinal(nt, "NtQueryInformationProcess");
+    CHECK(ord != 0, "export walk from ntdll's base after the write");
+    RtlImageNtHeader_t pNtHdr = (RtlImageNtHeader_t)(void *)GetProcAddress(nt, "RtlImageNtHeader");
+    CHECK(pNtHdr && pNtHdr(nt) == nth, "RtlImageNtHeader(ntdll) after the write");
+    HRSRC ver = FindResourceA(nt, MAKEINTRESOURCEA(1), (LPCSTR)RT_VERSION);
+    CHECK(ver != NULL && SizeofResource(nt, ver) > 0x40, "ntdll's version resource after the write");
+    check_ntdll_served(nt, "stub at +0x40", TRUE);
+
+    /* the first 0x200 bytes overwritten (DOS and NT headers gone): the loader knows the module from its own record
+     * (name, extent, function table); nothing crashes or answers with an address outside ntdll */
+    CHECK(VirtualProtect(b, 0x1000, PAGE_READWRITE, &old), "ntdll header page writable again");
+    memset(b, 0xCC, sizeof saved);
+    VirtualProtect(b, 0x1000, PAGE_READONLY, &old2);
+    check_ntdll_served(nt, "headers overwritten", FALSE);
+    HMODULE again = LoadLibraryA("ntdll.dll");
+    CHECK(again == nt, "LoadLibrary(ntdll) with its headers overwritten: %p", (void *)again);
+    FindResourceA(nt, MAKEINTRESOURCEA(1), (LPCSTR)RT_VERSION);   /* reads the image's headers on Windows: no crash */
+    CHECK(VirtualProtect(b, 0x1000, PAGE_READWRITE, &old), "ntdll header page writable to restore");
+    memcpy(b, saved, sizeof saved);
+    CHECK(VirtualProtect(b, 0x1000, PAGE_READONLY, &old2), "ntdll header page read-only again");
+    check_dos_part(b, "ntdll restored");
+    check_ntdll_served(nt, "restored", TRUE);
+}
+
 int main(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -387,6 +524,7 @@ int main(void)
     test_rtl_image_nt_header_ex_and_pe_headers(nt, k32, ro_page, noacc_page);
     test_csr_get_process_id(nt, k32);
     test_cls30_and_siblings(nt);
+    test_dos_header_and_scribble(nt, k32);   /* last: it changes ntdll's header page */
 
     if (ro_page) VirtualFree(ro_page, 0, MEM_RELEASE);
     if (noacc_page) VirtualFree(noacc_page, 0, MEM_RELEASE);

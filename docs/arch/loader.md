@@ -131,6 +131,16 @@ resolves imports, applies section protections, and handles:
   data files), fsync before the rename; one of ours left empty, zeroed or cut short by a crash is written
   again (review 216 L1; a native installer that has just created the file empty and not written it yet would
   lose it: one start per runtime update, accepted).
+  Header (`src/builtin_image.h`, Topic 578): every generated image and stub starts as a Windows system DLL does:
+  the DOS header link writes, the MS-DOS stub program at 0x40, zeros where link has its Rich header (no tool ids
+  to tell), NT headers at 0xF8 (`TT_BUILTIN_NT_OFF`; Windows 10: 0xD8-0x128). Programs use a system DLL's DOS stub
+  as scratch space (Black Desert Online: a jump stub at ntdll+0x40). The loader's own code reaches a builtin's NT
+  headers by that constant and takes layout and function table from its records (`lazy_dir::layout`,
+  `tt_module::pdata`), never from the header page, which is the program's to change. A file of ours is told by
+  that DOS part with SizeOfHeaders 0x1000 at FileAlignment 0x200 (no linker writes it), or by the form of before
+  (e_lfanew 0x40 after a DOS header of zeros; stubs: 0x80), which the next start rewrites in place. Open: no base
+  relocation (x86-64), debug or load config directory; ntdll's `NlsAnsiCodePage`, `NlsMbCodePageTag` and
+  `NlsMbOemCodePageTag` data exports are not in the image's export directory.
   Open (review 216): L4 the file has the writing process's ntdll layout (system call stubs on; a process
   with 0x7FFE1000 taken writes nothing, but its own memory layout then differs from the file); two
   runtimes sharing a prefix rewrite the files at each alternating start. L5 a 32-bit file has an export

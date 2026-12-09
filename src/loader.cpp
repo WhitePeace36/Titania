@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "builtin_image.h"
 #include <sys/random.h>
 #include <sys/uio.h>
 tt_module *tt_modules, *tt_main_module;
@@ -1692,17 +1693,32 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     munmap(plan.mem, plan.scratch);
     return ok;
 }
+/* The NT headers of a builtin's header page (in memory or the file's buffer): always at the offset builtin_headers
+ * wrote them to. Never through e_lfanew: the page of a loaded builtin is the program's to change (Topic 578). */
+static inline IMAGE_NT_HEADERS_N *builtin_nt(uint8_t *page0) { return (IMAGE_NT_HEADERS_N *)(void *)(page0 + TT_BUILTIN_NT_OFF); }
+enum { BUILTIN_MAX_SECTIONS = 8 };   /* builtin_headers writes at most six */
+static_assert(TT_BUILTIN_NT_OFF + sizeof(IMAGE_NT_HEADERS_N) + BUILTIN_MAX_SECTIONS * sizeof(IMAGE_SECTION_HEADER) <= 0x400,
+              "a builtin's headers fit the first 0x400 bytes of its header page");
+/* whether the header page of a loaded builtin still has the NT headers builtin_headers wrote: a program that
+ * overwrote them (Windows lets it: VirtualProtect on the header page) gets no late fix-up written into its bytes */
+static bool builtin_header_intact(uint8_t *page0)
+{
+    const IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
+    return nt->Signature == 0x4550 && nt->FileHeader.Machine == PE_MACHINE && nt->OptionalHeader.Magic == PE_MAGIC &&
+           nt->FileHeader.NumberOfSections <= BUILTIN_MAX_SECTIONS;
+}
 #ifdef __x86_64__
 /* Update DataDirectory[DIR_EXCEPTION].Size and the .pdata section VirtualSize to the exact generated
  * RUNTIME_FUNCTION byte count (keeping SizeOfRawData = pdata_span) so binary-search unwinders never
  * see trailing zero entries inside the exception directory bounds. */
 static void patch_pdata_header(uint8_t *page0, uint32_t pdata_bytes, bool live_page)
 {
-    IMAGE_NT_HEADERS_N *nt = (IMAGE_NT_HEADERS_N *)(void *)(page0 + 0x40);
+    IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
+    if (live_page && !builtin_header_intact(page0)) return;
     if (live_page) mprotect(page0, 0x1000, PROT_READ | PROT_WRITE);
     __atomic_store_n(&nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size, pdata_bytes, __ATOMIC_RELEASE);
-    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    for (int i = 0; i < nt->FileHeader.NumberOfSections && i < BUILTIN_MAX_SECTIONS; i++)
         if (!memcmp(sec[i].Name, ".pdata", 7))
             __atomic_store_n(&sec[i].VirtualSize, pdata_bytes, __ATOMIC_RELEASE);
     if (live_page) mprotect(page0, 0x1000, PROT_READ);
@@ -1713,11 +1729,12 @@ static void patch_pdata_header(uint8_t *page0, uint32_t pdata_bytes, bool live_p
  * encounter trailing SizeOfBlock == 0 padding inside the relocation directory bounds. */
 static void patch_reloc_header(uint8_t *page0, uint32_t reloc_bytes, bool live_page)
 {
-    IMAGE_NT_HEADERS_N *nt = (IMAGE_NT_HEADERS_N *)(void *)(page0 + 0x40);
+    IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
+    if (live_page && !builtin_header_intact(page0)) return;
     if (live_page) mprotect(page0, 0x1000, PROT_READ | PROT_WRITE);
     __atomic_store_n(&nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size, reloc_bytes, __ATOMIC_RELEASE);
-    for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+    for (int i = 0; i < nt->FileHeader.NumberOfSections && i < BUILTIN_MAX_SECTIONS; i++)
         if (!memcmp(sec[i].Name, ".reloc", 7))
             __atomic_store_n(&sec[i].VirtualSize, reloc_bytes, __ATOMIC_RELEASE);
     if (live_page) mprotect(page0, 0x1000, PROT_READ);
@@ -1761,14 +1778,14 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #ifdef __x86_64__
     if (L.pdata_rva) {
         uint32_t final_pdata = ok ? pdata_bytes : 0;
-        const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(d.base + 0x40);
+        const IMAGE_NT_HEADERS_N *nt = builtin_nt(d.base);
         if (__atomic_load_n(&nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size, __ATOMIC_RELAXED) != final_pdata)
             patch_pdata_header(d.base, final_pdata, true);
     }
 #else
     if (L.reloc_rva) {
         uint32_t final_reloc = ok ? reloc_bytes : 0;
-        const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(d.base + 0x40);
+        const IMAGE_NT_HEADERS_N *nt = builtin_nt(d.base);
         if (__atomic_load_n(&nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size, __ATOMIC_RELAXED) != final_reloc)
             patch_reloc_header(d.base, final_reloc, true);
     }
@@ -2143,9 +2160,8 @@ extern "C" const void *tt_image_proc_host(const void *p)
  * or the sentinels of its used slots (x86-64: Topic 525). */
 static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_base)
 {
-    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)b;
-    dos->e_magic = 0x5A4D; dos->e_lfanew = 0x40;
-    IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(b + 0x40));
+    tt_builtin_dos_header(b);
+    IMAGE_NT_HEADERS_N *nt = builtin_nt(b);
     nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE;
     nt->FileHeader.TimeDateStamp = 0x5F6B2000u;
     nt->FileHeader.Characteristics = TT_64 ? 0x2022 : 0x2102;
@@ -2297,7 +2313,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
     /* Standard Windows PE CheckSum (16-bit fold-with-carry + file size; CheckSum field is 0 while summing). */
     uint32_t sum = 0;
     pe_sum_at(sum, 0, b, fsize);
-    ((IMAGE_NT_HEADERS_N *)(void *)(b + 0x40))->OptionalHeader.CheckSum = pe_checksum_finalize(sum, fsize);
+    builtin_nt(b)->OptionalHeader.CheckSum = pe_checksum_finalize(sum, fsize);
     return true;
 }
 
@@ -2315,9 +2331,12 @@ void tt_builtin_file_back_base_dlls(void)
             return (m && m->builtin) ? tt::locate_module_locked(m) : tt::module_loc{};
         });
         if (!loc.found) continue;
-        uint32_t rsrc_sz = pe_dir(loc.base, DIR_RESOURCE)->Size;
-        builtin_layout L = layout_of(n, true, rsrc_sz);
-        if (!L.dir) continue;
+        /* the layout the module was built with, never re-read from its header page (the program's to change) */
+        const lazy_dir *ld = nullptr;
+        for (int i = 0, ldc = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE); i < ldc && !ld; i++)
+            if (lazy_dirs[i].base == loc.base) ld = &lazy_dirs[i];
+        if (!ld || !ld->layout.dir) continue;
+        const builtin_layout L = ld->layout;
         tt_lazy_export_dir(loc.base + L.dir_rva, 1);
         if (!tt_prefix || !*tt_prefix) continue;
         size_t map_len = L.data_rva ? L.data_rva : L.size;
@@ -2429,16 +2448,17 @@ struct manual_table_unlock {
  * the function of the slot at address want_slot. */
 static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t want_slot, void **want_fn)
 {
-    extern bool tt_builtin_image_header(const uint8_t *b, size_t n);   /* builtin_programs.cpp */
-    if (size < 0x1000 || !tt_builtin_image_header(base, size)) return 0;
-    const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(base + 0x40);
+    /* the view of a file: one a runtime before Topic 578 wrote (a copy a program kept) has its NT headers at 0x40 */
+    const uint32_t nt_off = size < 0x1000 ? 0 : tt_builtin_image_nt_off(base, size);
+    if (!nt_off) return 0;
+    const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(base + nt_off);
     if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) return 0;   /* the loader refuses it */
     if (nt->OptionalHeader.NumberOfRvaAndSizes <= DIR_EXPORT || !nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress)
         return 0;   /* a header page: no thunks */
     /* a builtin's file: a "Name" of a builtin DLL with an export directory and a table (.data without file data, or on
      * x86-64 with the file data of its sentinels). Anything else with such a bare DOS header (programs and tests write
      * minimal PE files too) is no business of this */
-    size_t sec_at = 0x40 + 24 + nt->FileHeader.SizeOfOptionalHeader;
+    size_t sec_at = nt_off + 24 + nt->FileHeader.SizeOfOptionalHeader;
     if (sec_at + 40ull * nt->FileHeader.NumberOfSections > 0x1000) return 0;
     const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)(base + sec_at);
     uint32_t table_rva = 0, table_size = 0, text_rva = 0, text_size = 0;
@@ -2662,18 +2682,18 @@ static bool manual_target_ok(uint64_t v)
  * base DLL's image is about 3 MiB) whose .data covers the slot, every page of the image readable. Null: none */
 static uint8_t *manual_builtin_image(uintptr_t slot, size_t *size)
 {
-    extern bool tt_builtin_image_header(const uint8_t *b, size_t n);   /* builtin_programs.cpp */
     const uintptr_t top = slot & ~(uintptr_t)0xFFF;
     for (uintptr_t p = top; p >= 0x10000 && top - p <= ((uintptr_t)4 << 20); p -= 0x1000) {
         uint8_t b0;
         if (!tt_peek_u8((const void *)p, &b0)) return nullptr;   /* the copy is contiguous: no header below a hole */
         const uint8_t *b = (const uint8_t *)p;
-        if (b0 != 'M' || !tt_builtin_image_header(b, 0x1000)) continue;
-        const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(b + 0x40);
+        const uint32_t nt_off = b0 != 'M' ? 0 : tt_builtin_image_nt_off(b, 0x1000);
+        if (!nt_off) continue;
+        const IMAGE_NT_HEADERS_N *nt = (const IMAGE_NT_HEADERS_N *)(const void *)(b + nt_off);
         if (nt->FileHeader.Machine != PE_MACHINE || nt->OptionalHeader.Magic != PE_MAGIC) continue;
         size_t img = nt->OptionalHeader.SizeOfImage;
         if (img < 0x2000 || img > ((size_t)8 << 20) || slot - p > img - 8) continue;
-        size_t sec_at = 0x40 + 24 + nt->FileHeader.SizeOfOptionalHeader;
+        size_t sec_at = nt_off + 24 + nt->FileHeader.SizeOfOptionalHeader;
         if (sec_at + 40ull * nt->FileHeader.NumberOfSections > 0x1000) continue;
         const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)(b + sec_at);
         bool in_data = false;
@@ -2996,20 +3016,26 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         }
 #ifdef __x86_64__
         (void)reloc_bytes;
-        if (L.pdata_rva) patch_pdata_header(m->base, pdata_bytes, false);
+        if (L.pdata_rva) {
+            patch_pdata_header(m->base, pdata_bytes, false);
+            /* the module's record of its function table: seh.cpp's module_pdata falls back to it when a program
+             * overwrote the header page (Topic 578), as Windows keeps unwinding through ntdll then */
+            m->pdata = (RUNTIME_FUNCTION *)(m->base + L.pdata_rva);
+            m->npdata = pdata_bytes / (DWORD)sizeof(RUNTIME_FUNCTION);
+        }
 #else
         (void)pdata_bytes;
         if (L.reloc_rva) patch_reloc_header(m->base, reloc_bytes, false);
 #endif
         uint8_t hdr_disk[0x1000];
         memcpy(hdr_disk, m->base, sizeof hdr_disk);
-        ((IMAGE_NT_HEADERS_N *)(void *)(hdr_disk + 0x40))->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
-        ((IMAGE_NT_HEADERS_N *)(void *)(hdr_disk + 0x40))->OptionalHeader.CheckSum = 0;
+        builtin_nt(hdr_disk)->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
+        builtin_nt(hdr_disk)->OptionalHeader.CheckSum = 0;
         pe_sum_at(disk_sum, 0, hdr_disk, sizeof hdr_disk);
         disk_sum += lazy_sum;
         disk_sum = (disk_sum & 0xFFFFu) + (disk_sum >> 16);
         size_t fsize = TT_64 ? L.size : (L.data_rva ? L.data_rva : L.size);
-        ((IMAGE_NT_HEADERS_N *)(void *)(m->base + 0x40))->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, fsize);
+        builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, fsize);
         /* TITANIA_RELAY=1: built now, outside a fault handler and before the directory is published, so the thunks can
          * go through the relay (relay_wrap locks and allocates) and no fault handler builds it meanwhile (review 258 L4) */
         if (relay_enabled()) { lazy_dir_build(d, true); d.state = 2; }
@@ -3017,10 +3043,10 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     } else {
         uint8_t hdr_disk[0x1000];
         memcpy(hdr_disk, m->base, sizeof hdr_disk);
-        ((IMAGE_NT_HEADERS_N *)(void *)(hdr_disk + 0x40))->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
-        ((IMAGE_NT_HEADERS_N *)(void *)(hdr_disk + 0x40))->OptionalHeader.CheckSum = 0;
+        builtin_nt(hdr_disk)->OptionalHeader.ImageBase = (PE_ULONG_PTR)preferred_base;
+        builtin_nt(hdr_disk)->OptionalHeader.CheckSum = 0;
         pe_sum_at(disk_sum, 0, hdr_disk, sizeof hdr_disk);
-        ((IMAGE_NT_HEADERS_N *)(void *)(m->base + 0x40))->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, 0x1000);
+        builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, 0x1000);
     }
     mprotect(m->base, 0x1000, PROT_READ);
     char wp[MAX_PATH];
