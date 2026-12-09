@@ -93,6 +93,12 @@ int main(void) {
         t = now_ns(); for (int i = 0; i < N; i++) sink += IsWindow(kid); printf("IsWindow (valid)              %7.1f ns\n", (now_ns() - t) / N);
         t = now_ns(); for (int i = 0; i < N; i++) sink += IsWindow(stale); printf("IsWindow (stale)              %7.1f ns\n", (now_ns() - t) / N);
         t = now_ns(); for (int i = 0; i < N; i++) sink += GetWindowLongPtrA(kid, GWL_STYLE); printf("GetWindowLongPtr              %7.1f ns\n", (now_ns() - t) / N);
+        /* the message path: a system class's procedure (Titania's own code), then the same through the pointer a
+         * program reads back and calls (subclass chains) */
+        t = now_ns(); for (int i = 0; i < N / 10; i++) sink += SendMessageW(kid, WM_NULL, 0, 0); printf("SendMessage (STATIC)          %7.1f ns\n", (now_ns() - t) / (N / 10));
+        { WNDPROC sp = (WNDPROC)GetWindowLongPtrW(kid, GWLP_WNDPROC);
+          t = now_ns(); for (int i = 0; i < N / 10; i++) sink += CallWindowProcW(sp, kid, WM_NULL, 0, 0); printf("CallWindowProc (STATIC proc)  %7.1f ns\n", (now_ns() - t) / (N / 10));
+          t = now_ns(); for (int i = 0; i < N; i++) sink += GetWindowLongPtrW(kid, GWLP_WNDPROC); printf("GetWindowLongPtr (WNDPROC)    %7.1f ns\n", (now_ns() - t) / N); }
         t = now_ns(); for (int i = 0; i < N / 100; i++) sink += (LONG_PTR)GetWindow(kid, GW_HWNDPREV); printf("GetWindow(GW_HWNDPREV)        %7.1f ns\n", (now_ns() - t) / (N / 100));
         t = now_ns(); for (int i = 0; i < N / 100; i++) { SetCursorPos(100 + (i & 63), 100); } printf("SetCursorPos                  %7.1f ns\n", (now_ns() - t) / (N / 100));
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
