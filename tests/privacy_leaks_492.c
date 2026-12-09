@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <oleauto.h>
+#include <shlwapi.h>
 #include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -533,6 +534,11 @@ static void test_winspool_addjob(void)
     CHECK(info->Path != NULL && info->Path[0] != 0, "AddJobW Path non-empty");
     if (info->Path) {
         CHECK(!contains_titania_w(info->Path), "AddJobW Path has no Titania");
+        /* a file in the spooler's directory (as on Windows), which the program can write */
+        CHECK(StrStrIW(info->Path, L"\\system32\\spool\\PRINTERS\\") != NULL, "AddJobW Path in the spool directory");
+        HANDLE f = CreateFileW(info->Path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(f != INVALID_HANDLE_VALUE, "AddJobW Path opens");
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         DeleteFileW(info->Path);
     }
     pClose(hp);

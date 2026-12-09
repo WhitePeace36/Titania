@@ -1325,8 +1325,14 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
     if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     struct addjob_info_1 { void *Path; DWORD JobId; };
-    const char *tmp = getenv("TMPDIR");
-    std::string spl = std::string(tmp && *tmp ? tmp : "/tmp") + "/spool-XXXXXX.spl";
+    /* the spool file lies in the spooler's directory, as on Windows (%SystemRoot%\System32\spool\PRINTERS\NNNNN.SPL;
+     * exempt from WOW64 redirection), never in the host's $TMPDIR: that path named host directories to the program */
+    char dir[4096];
+    if (!*tt_prefix_path(dir, sizeof dir, nullptr, "drive_c/windows/system32/spool/PRINTERS")) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    std::string spl = dir;
+    mkdir(spl.substr(0, spl.rfind('/')).c_str(), 0755);   /* spool, then PRINTERS: either may exist */
+    mkdir(dir, 0755);
+    spl += "/XXXXXX.SPL";
     int fd = mkstemps(&spl[0], 4);
     if (fd < 0) { tt_set_last_error(errno_error(errno)); return FALSE; }
     close(fd);
