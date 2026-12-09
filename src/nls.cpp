@@ -1282,7 +1282,7 @@ static WINAPI BOOL tt_SetThreadLocale(DWORD lcid)
     thread_acp_cache = 0;
     return TRUE;
 }
-static __attribute__((noinline)) unsigned compute_thread_acp(DWORD lcid)
+static WINAPI __attribute__((noinline)) unsigned compute_thread_acp(DWORD lcid)
 {
     const tt_nls_locale *L = tt_nls_from_lcid(lcid);
     unsigned cp = tt_acp;

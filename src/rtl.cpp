@@ -12,6 +12,7 @@
 #include "nls.h"
 #include <string>
 #include <vector>
+#include <limits.h>
 #include <time.h>
 
 namespace {
@@ -636,9 +637,11 @@ static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
 
 static WINAPI BOOLEAN tt_RtlCreateUnicodeStringFromAsciiz(UNICODE_STRING *s, const char *src)
 {
+    NTSTATUS pst = 0;
     if (!s || !src) return FALSE;
-    size_t n = strlen(src);
-    if (n > 0x7FFE) return FALSE;
+    if (!tt_probe_write_range(s, sizeof(*s), &pst)) return FALSE;
+    size_t n = 0;
+    if (!tt_safe_cstrnlen(src, 0xFFFF, &n)) return FALSE;
     int l = tt_mb_to_utf16(tt_acp, src, (int)n + 1, nullptr, 0);
     if (l <= 0 || (size_t)l > 0x7FFF) return FALSE;
     WCHAR *b = (WCHAR *)tt_heap_alloc((size_t)l * 2, false);
@@ -681,25 +684,76 @@ static WINAPI NTSTATUS tt_RtlHashUnicodeString(const UNICODE_STRING *s, BOOLEAN 
 static WINAPI NTSTATUS tt_RtlUnicodeToMultiByteN(char *dst, ULONG dlen, ULONG *written, const WCHAR *src, ULONG slen)
 {
     if ((!dst && dlen) || (!src && slen)) return ST_INVALID_PARAMETER;
-    std::string u;
-    {
-        int n = slen >= 2 ? tt_utf16_to_mb(tt_acp, src, (int)(slen / 2), nullptr, 0) : 0;
-        u.resize(n > 0 ? (size_t)n : 0);
-        if (n > 0) tt_utf16_to_mb(tt_acp, src, (int)(slen / 2), u.data(), n);
+    ULONG wchars = slen / 2u;
+    if (wchars > (ULONG)(INT_MAX / 4)) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (slen && !tt_probe_read_range(src, slen, &pst)) return pst;
+    if (written && !tt_probe_write_range(written, sizeof(*written), &pst)) return pst;
+    int full = wchars ? tt_utf16_to_mb(tt_acp, src, (int)wchars, nullptr, 0) : 0;
+    if (full < 0) return ST_NO_MEMORY;
+    if ((ULONG)full <= dlen) {
+        if (full) {
+            if (!tt_probe_write_range(dst, (size_t)full, &pst)) return pst;
+            int got = tt_utf16_to_mb(tt_acp, src, (int)wchars, dst, full);
+            if (got < 0) return ST_NO_MEMORY;
+        }
+        if (written) *written = (ULONG)full;
+        return ST_SUCCESS;
     }
-    ULONG n = (ULONG)u.size() < dlen ? (ULONG)u.size() : dlen;
-    if (n) memcpy(dst, u.data(), n);
-    if (written) *written = n;
-    return n < u.size() ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
+    std::string u((size_t)full, '\0');
+    int got = tt_utf16_to_mb(tt_acp, src, (int)wchars, u.data(), full);
+    if (got < 0) return ST_NO_MEMORY;
+    size_t n = 0;
+    if (tt_acp_table) {
+        if (tt_acp_dbcs()) {
+            while (n < dlen && n < u.size()) {
+                size_t step = (tt_acp_lead((unsigned char)u[n]) && n + 1 < u.size()) ? 2 : 1;
+                if (n + step > dlen) break;
+                n += step;
+            }
+        } else {
+            n = dlen < u.size() ? dlen : u.size();
+        }
+    } else {
+        /* UTF-8: never split a multi-byte sequence across the output boundary */
+        while (n < dlen && n < u.size()) {
+            unsigned char b = (unsigned char)u[n];
+            size_t step = b < 0x80 ? 1 : (b & 0xE0) == 0xC0 ? 2 : (b & 0xF0) == 0xE0 ? 3 : (b & 0xF8) == 0xF0 ? 4 : 1;
+            if (n + step > dlen || n + step > u.size()) break;
+            n += step;
+        }
+    }
+    if (n) {
+        if (!tt_probe_write_range(dst, n, &pst)) return pst;
+        memcpy(dst, u.data(), n);
+    }
+    if (written) *written = (ULONG)n;
+    return ST_BUFFER_OVERFLOW;
 }
 static WINAPI NTSTATUS tt_RtlMultiByteToUnicodeN(WCHAR *dst, ULONG dlen, ULONG *written, const char *src, ULONG slen)
 {
     if ((!dst && dlen) || (!src && slen)) return ST_INVALID_PARAMETER;
+    if (slen > 0x3FFFFFFFu) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (slen && !tt_probe_read_range(src, slen, &pst)) return pst;
+    if (written && !tt_probe_write_range(written, sizeof(*written), &pst)) return pst;
     int n = slen ? tt_mb_to_utf16(tt_acp, src, (int)slen, nullptr, 0) : 0;
-    std::u16string w((size_t)(n > 0 ? n : 0), u'\0');
-    if (n > 0) tt_mb_to_utf16(tt_acp, src, (int)slen, (WCHAR *)w.data(), n);
-    ULONG bytes = (ULONG)w.size() * 2, c = bytes < (dlen & ~1u) ? bytes : (dlen & ~1u);
-    if (c) memcpy(dst, w.data(), c);
+    if (n < 0) return ST_NO_MEMORY;
+    ULONG bytes = (ULONG)n * 2u;
+    ULONG max_bytes = dlen & ~1u;
+    ULONG c = bytes < max_bytes ? bytes : max_bytes;
+    if (c && !tt_probe_write_range(dst, c, &pst)) return pst;
+    if (c) {
+        if (c == bytes) {
+            int got = tt_mb_to_utf16(tt_acp, src, (int)slen, dst, n);
+            if (got < 0) return ST_NO_MEMORY;
+        } else {
+            std::u16string w((size_t)n, u'\0');
+            int got = tt_mb_to_utf16(tt_acp, src, (int)slen, (WCHAR *)w.data(), n);
+            if (got < 0) return ST_NO_MEMORY;
+            memcpy(dst, w.data(), c);
+        }
+    }
     if (written) *written = c;
     return c < bytes ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }

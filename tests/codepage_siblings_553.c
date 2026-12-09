@@ -18,6 +18,8 @@ static int fails;
 typedef LONG NTSTATUS;
 #define STATUS_SUCCESS          ((NTSTATUS)0x00000000L)
 #define STATUS_BUFFER_OVERFLOW  ((NTSTATUS)0x80000005L)
+#define STATUS_ACCESS_VIOL      ((NTSTATUS)0xC0000005L)
+#define STATUS_INVALID_PARAM    ((NTSTATUS)0xC000000DL)
 
 typedef struct {
     USHORT Length;
@@ -171,8 +173,85 @@ static void test_rtl_ntdll_acp(void)
 
     written = 0;
     st = pU2MBN(abuf, 1, &written, wc_exp, wc_chars * 2);
-    CHECK(st == STATUS_BUFFER_OVERFLOW && written == 1 && (unsigned char)abuf[0] == (unsigned char)mb_in[0],
-          "RtlUnicodeToMultiByteN overflow st=0x%08lx wr=%lu", (unsigned long)st, (unsigned long)written);
+    if (acp == 932) {
+        /* DBCS lead byte must not be split in half when dlen == 1 */
+        CHECK(st == STATUS_BUFFER_OVERFLOW && written == 0,
+              "RtlUnicodeToMultiByteN DBCS dlen=1 no half-char: st=0x%08lx wr=%lu", (unsigned long)st, (unsigned long)written);
+        static const WCHAR jp2[] = { 0x3042, 0x3044, 0 }; /* あい -> 82 A0 82 A2 */
+        written = 0xDEAD;
+        memset(abuf, 0x55, sizeof abuf);
+        st = pU2MBN(abuf, 3, &written, jp2, 4);
+        CHECK(st == STATUS_BUFFER_OVERFLOW && written == 2 &&
+              (unsigned char)abuf[0] == 0x82 && (unsigned char)abuf[1] == 0xA0 &&
+              (unsigned char)abuf[2] == 0x55,
+              "RtlUnicodeToMultiByteN DBCS dlen=3 whole char: st=0x%08lx wr=%lu", (unsigned long)st, (unsigned long)written);
+    } else {
+        CHECK(st == STATUS_BUFFER_OVERFLOW && written == 1 && (unsigned char)abuf[0] == (unsigned char)mb_in[0],
+              "RtlUnicodeToMultiByteN overflow st=0x%08lx wr=%lu", (unsigned long)st, (unsigned long)written);
+    }
+
+    if (acp == 65001) {
+        /* UTF-8 multi-byte character must not be split across dlen boundary */
+        static const WCHAR u8_src[] = { 'A', 0x00E9, 0 }; /* 'A' + 0xC3 0xA9 (3 bytes) */
+        written = 0xDEAD;
+        memset(abuf, 0x55, sizeof abuf);
+        st = pU2MBN(abuf, 2, &written, u8_src, 4);
+        CHECK(st == STATUS_BUFFER_OVERFLOW && written == 1 && abuf[0] == 'A' && (unsigned char)abuf[1] == 0x55,
+              "RtlUnicodeToMultiByteN UTF-8 dlen=2 whole char: st=0x%08lx wr=%lu", (unsigned long)st, (unsigned long)written);
+    }
+
+    /* RtlCreateUnicodeStringFromAsciiz: > 0x7FFE-byte DBCS string whose UTF-16 output fits <= 0x7FFF */
+    if (acp == 932) {
+        const size_t nchars = 17000; /* 34000 bytes (> 0x7FFE) -> 17000 WCHARs (34000 bytes <= 0xFFFC) */
+        char *big = (char *)malloc(nchars * 2 + 1);
+        CHECK(big != NULL, "malloc big DBCS string");
+        if (big) {
+            for (size_t i = 0; i < nchars; i++) { big[i * 2] = (char)0x82; big[i * 2 + 1] = (char)0xA0; }
+            big[nchars * 2] = 0;
+            UNI_STR ubig = { 0, 0, NULL };
+            CHECK(pCreateFromAz(&ubig, big) && ubig.Length == nchars * 2 && ubig.Buffer != NULL &&
+                  ubig.Buffer[0] == 0x3042 && ubig.Buffer[nchars - 1] == 0x3042 && ubig.Buffer[nchars] == 0,
+                  "RtlCreateUnicodeStringFromAsciiz accepts 34000-byte CP932 string (len=%u)", ubig.Length);
+            pFreeU(&ubig);
+            free(big);
+        }
+    }
+
+    /* Guest pointer probing & ULONG->int sign overflow guards (M1 / M2) */
+    void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(noacc != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (noacc) {
+        UNI_STR u_tmp = { 0, 0, NULL };
+        ANSI_STR a_tmp = { 0, 0, NULL };
+        CHECK(pA2U((UNI_STR *)noacc, &as, TRUE) == STATUS_ACCESS_VIOL, "RtlAnsiStringToUnicodeString probes dst");
+        CHECK(pA2U(&u_tmp, (const ANSI_STR *)noacc, TRUE) == STATUS_ACCESS_VIOL, "RtlAnsiStringToUnicodeString probes src");
+        UNI_STR u_badbuf = { 0, 16, (WCHAR *)noacc };
+        CHECK(pA2U(&u_badbuf, &as, FALSE) == STATUS_ACCESS_VIOL, "RtlAnsiStringToUnicodeString probes dst.Buffer");
+
+        UNI_STR u_ok = { (USHORT)(wc_chars * 2), (USHORT)((wc_chars + 1) * 2), (WCHAR *)wc_exp };
+        CHECK(pU2A((ANSI_STR *)noacc, &u_ok, TRUE) == STATUS_ACCESS_VIOL, "RtlUnicodeStringToAnsiString probes dst");
+        CHECK(pU2A(&a_tmp, (const UNI_STR *)noacc, TRUE) == STATUS_ACCESS_VIOL, "RtlUnicodeStringToAnsiString probes src");
+        ANSI_STR a_badbuf = { 0, 16, (char *)noacc };
+        CHECK(pU2A(&a_badbuf, &u_ok, FALSE) == STATUS_ACCESS_VIOL, "RtlUnicodeStringToAnsiString probes dst.Buffer");
+
+        CHECK(!pCreateFromAz((UNI_STR *)noacc, "abc"), "RtlCreateUnicodeStringFromAsciiz probes dst");
+        CHECK(!pCreateFromAz(&u_tmp, (const char *)noacc), "RtlCreateUnicodeStringFromAsciiz probes src");
+
+        CHECK(pU2MBN((char *)noacc, 16, &written, L"hi", 4) == STATUS_ACCESS_VIOL, "RtlUnicodeToMultiByteN probes dst");
+        CHECK(pU2MBN(abuf, 16, (ULONG *)noacc, L"hi", 4) == STATUS_ACCESS_VIOL, "RtlUnicodeToMultiByteN probes written");
+        CHECK(pU2MBN(abuf, 16, &written, (const WCHAR *)noacc, 4) == STATUS_ACCESS_VIOL, "RtlUnicodeToMultiByteN probes src");
+        CHECK(pMB2UN((WCHAR *)noacc, 16, &written, "hi", 2) == STATUS_ACCESS_VIOL, "RtlMultiByteToUnicodeN probes dst");
+        CHECK(pMB2UN(ubuf, 16, (ULONG *)noacc, "hi", 2) == STATUS_ACCESS_VIOL, "RtlMultiByteToUnicodeN probes written");
+        CHECK(pMB2UN(ubuf, 16, &written, (const char *)noacc, 2) == STATUS_ACCESS_VIOL, "RtlMultiByteToUnicodeN probes src");
+
+        /* Negative-int slen (>= 0x80000000) must be rejected cleanly */
+        CHECK(pMB2UN(ubuf, sizeof ubuf, &written, "hi", 0x80000001u) == STATUS_INVALID_PARAM,
+              "RtlMultiByteToUnicodeN rejects slen >= 0x80000000");
+        CHECK(pU2MBN(abuf, sizeof abuf, &written, L"hi", 0x80000002u) == STATUS_INVALID_PARAM,
+              "RtlUnicodeToMultiByteN rejects slen/2 overflow");
+
+        VirtualFree(noacc, 0, MEM_RELEASE);
+    }
 }
 
 static void test_thread_acp(void)

@@ -1883,7 +1883,9 @@ run "kernel32_console_vdm_552 (Wave K32-3: final 71 kernel32-only exports — Co
 run "kernel32_nls_cal_551 (kernel32 Wave K32-2: 70 kernel32-only exports — GetDurationFormat, CALDATETIME/NLS/Sort/MUI/UAW, Heap/VirtualBuffer, AltComputerNames/LZ/Ini/ComPlus/EventLog)" "KERNEL32_NLS_CAL_551 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernel32_nls_cal_551.exe
 run "combase_proxy_554 (Wave CB-1: 73 combase exports — ObjectStublessClient3..32, NdrProxyForwardingFunction3..32, 4 MIDL/NDR ext, 4 HSTRING_User*64, + 5 shared ole32∩combase)" "COMBASE_PROXY_554 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combase_proxy_554.exe
 run "codepage_siblings_553 (Topic 553: pseudo-CP resolution, CP_THREAD_ACP, CP_SYMBOL size-query, NTDLL/RTL ACP parity, RichEdit pseudo-CP & Wingdings, MAPI32 OpenStreamOnFile)" "CODEPAGE_SIBLINGS_553 OK" sh -c 'for loc in de-DE ja-JP ru-RU; do
-    WAYLAND_DISPLAY=titania-none-$$ TITANIA_LOCALE=$loc TITANIA_STRICT=1 ../titania codepage_siblings_553.exe | grep -q "CODEPAGE_SIBLINGS_553 OK" || { echo "failed for $loc"; exit 1; }; done; echo CODEPAGE_SIBLINGS_553 OK'
+    WAYLAND_DISPLAY=titania-none-$$ TITANIA_LOCALE=$loc TITANIA_STRICT=1 ../titania codepage_siblings_553.exe | grep -q "CODEPAGE_SIBLINGS_553 OK" || { echo "failed for $loc"; exit 1; }; done
+    WAYLAND_DISPLAY=titania-none-$$ TITANIA_LOCALE=de-DE TITANIA_ACP=utf8 TITANIA_STRICT=1 ../titania codepage_siblings_553.exe | grep -q "CODEPAGE_SIBLINGS_553 OK" || { echo "failed for utf8"; exit 1; }
+    echo CODEPAGE_SIBLINGS_553 OK'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

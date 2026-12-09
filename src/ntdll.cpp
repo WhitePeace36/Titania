@@ -3833,48 +3833,82 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *
 }
 static WINAPI NTSTATUS_ tt_RtlAnsiStringToUnicodeString(UNICODE_STRING *dst, const ANSI_STRING_ *src, BOOLEAN alloc)
 {
+    NTSTATUS pst = 0;
     if (!dst || !src) return ST_ACCESS_VIOLATION;
-    if (src->Length && !src->Buffer) return ST_ACCESS_VIOLATION;
-    int wchars = src->Length ? tt_mb_to_utf16(tt_acp, src->Buffer, (int)src->Length, nullptr, 0) : 0;
-    if (wchars < 0) wchars = 0;
+    ANSI_STRING_ s = {};
+    if (!tt_probe_read_val(src, &s, &pst)) return (NTSTATUS_)pst;
+    UNICODE_STRING d = {};
+    if (!alloc && !tt_probe_read_val(dst, &d, &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_range(dst, sizeof(*dst), &pst)) return (NTSTATUS_)pst;
+    if (s.Length && (!s.Buffer || !tt_probe_read_range(s.Buffer, s.Length, &pst)))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
+    int wchars = s.Length ? tt_mb_to_utf16(tt_acp, s.Buffer, (int)s.Length, nullptr, 0) : 0;
+    if (wchars < 0) return ST_NO_MEMORY;
     ULONG need = (ULONG)wchars * 2u;
     if (need > 0xFFFCu) return ST_BUFFER_OVERFLOW;
     if (alloc) {
         WCHAR *b = (WCHAR *)tt_heap_alloc(need + 2u, false);
         if (!b) return ST_NO_MEMORY;
-        dst->Buffer = b;
-        dst->MaximumLength = (USHORT)(need + 2u);
-    } else if (dst->MaximumLength < need + 2u) {
-        return ST_BUFFER_OVERFLOW;
-    } else if (!dst->Buffer) {
-        return ST_ACCESS_VIOLATION;
+        if (wchars) {
+            int got = tt_mb_to_utf16(tt_acp, s.Buffer, (int)s.Length, b, wchars);
+            if (got < 0) { tt_heap_free(b); return ST_NO_MEMORY; }
+        }
+        b[wchars] = 0;
+        d.Length = (USHORT)need;
+        d.MaximumLength = (USHORT)(need + 2u);
+        d.Buffer = b;
+        memcpy(dst, &d, sizeof(d));
+        return ST_SUCCESS;
     }
-    if (wchars) tt_mb_to_utf16(tt_acp, src->Buffer, (int)src->Length, dst->Buffer, wchars);
-    dst->Buffer[wchars] = 0;
+    if (d.MaximumLength < need + 2u) return ST_BUFFER_OVERFLOW;
+    if (!d.Buffer || !tt_probe_write_range(d.Buffer, need + 2u, &pst))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
+    if (wchars) {
+        int got = tt_mb_to_utf16(tt_acp, s.Buffer, (int)s.Length, d.Buffer, wchars);
+        if (got < 0) return ST_NO_MEMORY;
+    }
+    d.Buffer[wchars] = 0;
     dst->Length = (USHORT)need;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_RtlUnicodeStringToAnsiString(ANSI_STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
+    NTSTATUS pst = 0;
     if (!dst || !src) return ST_ACCESS_VIOLATION;
-    if (src->Length && !src->Buffer) return ST_ACCESS_VIOLATION;
-    int wlen = (int)(src->Length / 2);
-    int n = wlen ? tt_utf16_to_mb(tt_acp, src->Buffer, wlen, nullptr, 0) : 0;
-    if (n < 0) n = 0;
+    UNICODE_STRING s = {};
+    if (!tt_probe_read_val(src, &s, &pst)) return (NTSTATUS_)pst;
+    ANSI_STRING_ d = {};
+    if (!alloc && !tt_probe_read_val(dst, &d, &pst)) return (NTSTATUS_)pst;
+    if (!tt_probe_write_range(dst, sizeof(*dst), &pst)) return (NTSTATUS_)pst;
+    if (s.Length && (!s.Buffer || !tt_probe_read_range(s.Buffer, s.Length, &pst)))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
+    int wlen = (int)(s.Length / 2);
+    int n = wlen ? tt_utf16_to_mb(tt_acp, s.Buffer, wlen, nullptr, 0) : 0;
+    if (n < 0) return ST_NO_MEMORY;
     ULONG need = (ULONG)n;
     if (need > 0xFFFEu) return ST_BUFFER_OVERFLOW;
     if (alloc) {
         char *b = (char *)tt_heap_alloc(need + 1u, false);
         if (!b) return ST_NO_MEMORY;
-        dst->Buffer = b;
-        dst->MaximumLength = (USHORT)(need + 1u);
-    } else if (dst->MaximumLength < need + 1u) {
-        return ST_BUFFER_OVERFLOW;
-    } else if (!dst->Buffer) {
-        return ST_ACCESS_VIOLATION;
+        if (n) {
+            int got = tt_utf16_to_mb(tt_acp, s.Buffer, wlen, b, n);
+            if (got < 0) { tt_heap_free(b); return ST_NO_MEMORY; }
+        }
+        b[n] = 0;
+        d.Length = (USHORT)need;
+        d.MaximumLength = (USHORT)(need + 1u);
+        d.Buffer = b;
+        memcpy(dst, &d, sizeof(d));
+        return ST_SUCCESS;
     }
-    if (n) tt_utf16_to_mb(tt_acp, src->Buffer, wlen, dst->Buffer, n);
-    dst->Buffer[n] = 0;
+    if (d.MaximumLength < need + 1u) return ST_BUFFER_OVERFLOW;
+    if (!d.Buffer || !tt_probe_write_range(d.Buffer, need + 1u, &pst))
+        return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
+    if (n) {
+        int got = tt_utf16_to_mb(tt_acp, s.Buffer, wlen, d.Buffer, n);
+        if (got < 0) return ST_NO_MEMORY;
+    }
+    d.Buffer[n] = 0;
     dst->Length = (USHORT)need;
     return ST_SUCCESS;
 }
