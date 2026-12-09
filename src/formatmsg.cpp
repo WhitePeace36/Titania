@@ -69,7 +69,8 @@ static_assert(offsetof(MESSAGE_RESOURCE_ENTRY_, Text) == 4, "MESSAGE_RESOURCE_EN
  * corrupt/truncated tables and zero-length entries that would otherwise spin). */
 const MESSAGE_RESOURCE_ENTRY_ *find_message_entry(const uint8_t *d, size_t res_size, DWORD id)
 {
-    if (!d || res_size < 4) return nullptr;
+    NTSTATUS pst = 0;
+    if (!d || res_size < 4 || !tt_probe_read_range(d, res_size, &pst)) return nullptr;
     DWORD nblocks = 0;
     memcpy(&nblocks, d, 4);
     if (nblocks > (res_size - 4) / 12) return nullptr;

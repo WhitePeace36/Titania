@@ -1628,7 +1628,15 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     case 64: return sysinfo_handles(true, buf, len, ret);    /* SystemExtendedHandleInformation */
     case 35: { if (!need(2)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; b[1] = 1; return ST_SUCCESS; }            /* SystemKernelDebuggerInformation: none */
     case 50: { if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = TT_64 ? (ULONG_PTR)0xFFFF800000000000ull : (ULONG_PTR)0x80000000u; return ST_SUCCESS; }   /* SystemRangeStartInformation */
-    case 103: { if (!exact(8)) return ST_INFO_LENGTH_MISMATCH; ((ULONG *)b)[0] = 8; ((ULONG *)b)[1] = 1; return ST_SUCCESS; }   /* SystemCodeIntegrityInformation: enabled */
+    case 103: {   /* SystemCodeIntegrityInformation: enabled; caller must initialize Length == 8 */
+        if (!exact(8)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG in_len = 0;
+        memcpy(&in_len, b, 4);
+        if (in_len != 8) return ST_INFO_LENGTH_MISMATCH;
+        ULONG out[2] = { 8, 1 };
+        memcpy(b, out, 8);
+        return ST_SUCCESS;
+    }
     default: { extern NTSTATUS tt_sysinfo_more(int, void *, ULONG, ULONG *); return tt_sysinfo_more(cls, buf, len, ret); }   /* ntdll_sysinfo.cpp */
     }
 }

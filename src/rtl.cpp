@@ -144,11 +144,13 @@ const uint8_t *nt_hdr(const void *base)
 struct section { char name[8]; DWORD vsize, va, rawsize, rawptr, relocs, lines; WORD nrelocs, nlines; DWORD flags; };
 const section *sections(const uint8_t *nt, WORD *n)
 {
-    uint16_t nsec = 0, opt = 0;
-    if (!nt || !tt_peek_u16(nt + 6u, &nsec) || !tt_peek_u16(nt + 20u, &opt)) return nullptr;
+    if (!nt) return nullptr;
     uintptr_t ntaddr = (uintptr_t)nt;
     uintptr_t umax = tt_probe_user_max();
-    if (ntaddr > umax || (uint64_t)24u + opt > (uint64_t)(umax - ntaddr)) return nullptr;
+    if (ntaddr > umax || umax - ntaddr < 23u) return nullptr;
+    uint16_t nsec = 0, opt = 0;
+    if (!tt_peek_u16(nt + 6u, &nsec) || !tt_peek_u16(nt + 20u, &opt)) return nullptr;
+    if ((uint64_t)24u + opt > (uint64_t)(umax - ntaddr)) return nullptr;
     const section *sec = (const section *)(nt + 24u + opt);
     size_t sbytes = (size_t)nsec * sizeof(section);
     NTSTATUS pst = 0;
@@ -888,14 +890,16 @@ static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image,
 static WINAPI void *tt_RtlImageRvaToSection(const void *nt, HMODULE base, ULONG rva)
 {
     (void)base;
+    uintptr_t ntaddr = (uintptr_t)nt, umax = tt_probe_user_max();
     uint32_t sig = 0;
-    if (!nt || !tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
+    if (!nt || ntaddr > umax || umax - ntaddr < 3u || !tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
     return (void *)rva_section((const uint8_t *)nt, rva);
 }
 static WINAPI void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, const section **cache)
 {
+    uintptr_t ntaddr = (uintptr_t)nt, umax = tt_probe_user_max();
     uint32_t sig = 0;
-    if (!nt || !base || !tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
+    if (!nt || !base || ntaddr > umax || umax - ntaddr < 3u || !tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
     NTSTATUS pst = 0;
     const section *s = nullptr;
     if (cache) {

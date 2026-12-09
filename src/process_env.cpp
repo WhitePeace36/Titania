@@ -980,8 +980,8 @@ static void ssl_ca_bundle_init(const char *prefix)
     /* Fast path: already populated (single stat avoids opening Program Files on every process start). */
     char fast[PATH_MAX];
     struct stat st;
-    if (snprintf(fast, sizeof fast, "%s/drive_c/Program Files/Common Files/SSL/cert.pem", prefix) < (int)sizeof fast &&
-        !stat(fast, &st))
+    int fn = snprintf(fast, sizeof fast, "%s/drive_c/Program Files/Common Files/SSL/cert.pem", prefix);
+    if (fn > 0 && fn < (int)sizeof fast && !stat(fast, &st))
         return;
     const char *ca_paths[] = {
         getenv("SSL_CERT_FILE"),

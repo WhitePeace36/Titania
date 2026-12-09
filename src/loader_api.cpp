@@ -634,9 +634,9 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
         char target[512];
         size_t tlen = 0;
         for (;;) {
+            if (tlen >= sizeof target) return NULL;
             uint8_t ch = 0;
             if (!tt_peek_u8((const uint8_t *)name + tlen, &ch)) return NULL;
-            if (tlen >= sizeof target) return NULL;
             target[tlen] = (char)ch;
             if (!ch) break;
             tlen++;
@@ -651,7 +651,7 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
             for (size_t k = 0;; k++) {
                 uint8_t a = (uint8_t)target[k];
                 uint8_t b = 0;
-                if (k >= lim) { cmp = a ? 1 : 0; break; }
+                if (k >= lim) { if (!a) return NULL; cmp = 1; break; }
                 if (!tt_peek_u8(base + nrva + k, &b)) return NULL;
                 if (a != b) { cmp = (int)a - (int)b; break; }
                 if (!a) break;
@@ -666,7 +666,7 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
         }
     } else {
         DWORD ord = (DWORD)(uintptr_t)name;
-        if (ord >= ed.Base && ord - ed.Base < ed.NumberOfFunctions) idx = ord - ed.Base;
+        if (ord && ord >= ed.Base && ord - ed.Base < ed.NumberOfFunctions) idx = ord - ed.Base;
     }
     if (idx == (DWORD)-1 || idx >= ed.NumberOfFunctions) return NULL;
     uint32_t f_rva = 0;
@@ -694,6 +694,7 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
         if (!tm) return NULL;
         const char *sym = dot + 1;
         if (sym[0] == '#') {
+            if (sym[1] < '0' || sym[1] > '9') return NULL;
             char *endp = NULL;
             unsigned long o = strtoul(sym + 1, &endp, 10);
             if (!endp || *endp || !o || o > 0xFFFFu) return NULL;
@@ -728,22 +729,24 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         FARPROC mp = manual_pe_get_proc_address(h, name, &valid_pe);
         if (!valid_pe) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         if (!mp) {
-            if (by_name) {
-                if (pe_readable_range(name, 1)) {
-                    char safe[128];
-                    size_t i = 0;
-                    for (; i + 1 < sizeof safe; i++) {
-                        uint8_t ch = 0;
-                        if (!tt_peek_u8((const uint8_t *)name + i, &ch) || !ch) break;
-                        safe[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+            if (__builtin_expect(tt_debug, 0)) {
+                if (by_name) {
+                    if (pe_readable_range(name, 1)) {
+                        char safe[128];
+                        size_t i = 0;
+                        for (; i + 1 < sizeof safe; i++) {
+                            uint8_t ch = 0;
+                            if (!tt_peek_u8((const uint8_t *)name + i, &ch) || !ch) break;
+                            safe[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+                        }
+                        safe[i] = '\0';
+                        TT_TRACE("GetProcAddress(%p, %s) -> NULL\n", (void *)h, safe);
+                    } else {
+                        TT_TRACE("GetProcAddress(%p, <unreadable:%p>) -> NULL\n", (void *)h, (const void *)name);
                     }
-                    safe[i] = '\0';
-                    TT_TRACE("GetProcAddress(%p, %s) -> NULL\n", (void *)h, safe);
                 } else {
-                    TT_TRACE("GetProcAddress(%p, <unreadable:%p>) -> NULL\n", (void *)h, (const void *)name);
+                    TT_TRACE("GetProcAddress(%p, #%u) -> NULL\n", (void *)h, (unsigned)(uintptr_t)name);
                 }
-            } else {
-                TT_TRACE("GetProcAddress(%p, #%u) -> NULL\n", (void *)h, (unsigned)(uintptr_t)name);
             }
             tt_set_last_error(ERROR_PROC_NOT_FOUND);
         }

@@ -172,6 +172,13 @@ static void test_exact_lengths(HMODULE nt)
     };
     for (size_t i = 0; i < sizeof(sys_cases) / sizeof(sys_cases[0]); i++) {
         ULONG sz = sys_cases[i].sz;
+        memset(buf, 0, sizeof buf);
+        if (sys_cases[i].cls == 103) {
+            /* Input Length != 8 must fail with STATUS_INFO_LENGTH_MISMATCH */
+            ret = 0;
+            CHECK(pNtQSI(103, buf, 8, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 8, "SystemCodeIntegrityInfo Length==0 -> MISMATCH");
+            *(ULONG *)buf = 8;
+        }
         ret = 0;
         CHECK(pNtQSI(sys_cases[i].cls, buf, sz - 1, &ret) == ST_INFO_LENGTH_MISMATCH && ret == sz, sys_cases[i].name);
         ret = 0;
@@ -517,7 +524,23 @@ static void test_manual_pe_with_gap(HMODULE nt)
         VirtualFree(junk, 0, MEM_RELEASE);
     }
 
-    /* 3c. OOB resource data RVA */
+    /* 3c. OOB resource data RVA + M1: RT_MESSAGETABLE payload inside PAGE_NOACCESS gap */
+    RES_DATA_ *d_msg = (RES_DATA_ *)(img + 0x41E0);
+    DWORD saved_msg_rva = d_msg->OffsetToData;
+    d_msg->OffsetToData = 0x1000u; /* inside PAGE_NOACCESS gap! */
+    SetLastError(0);
+    CHECK(FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS,
+                         hm, 0x1234, 0x0409, msgbuf, 128, NULL) == 0,
+          "M1: FormatMessageW with NOACCESS message table fails cleanly");
+    NTSTATUS_ (WINAPI *pRtlFindMsg)(HMODULE, ULONG, ULONG, ULONG, const void **) =
+        (NTSTATUS_ (WINAPI *)(HMODULE, ULONG, ULONG, ULONG, const void **))(void *)GetProcAddress(nt, "RtlFindMessage");
+    if (pRtlFindMsg) {
+        const void *ment = NULL;
+        CHECK(pRtlFindMsg(hm, 11, 0x0409, 0x1234, &ment) != ST_SUCCESS,
+              "M1: RtlFindMessage with NOACCESS message table fails cleanly");
+    }
+    d_msg->OffsetToData = saved_msg_rva;
+
     RES_DATA_ *d_10001 = (RES_DATA_ *)(img + 0x41D0);
     DWORD saved_rva = d_10001->OffsetToData;
     d_10001->OffsetToData = 0x7FFF0000u;
