@@ -21,6 +21,8 @@ Workflow
 
 Tokens
 - Find code with `python3 -I ~/Projects/titania-patches/tools/sym.py NAME` (`--toc FILE`, `--callers NAME`); read only that range.
+- Big files (over ~300 lines or ~20 KB: source, logs, docs/missing lists, reviews, handoff) are never read whole: grep,
+  or read a narrow range found with sym.py / `grep -n`. Final reports state whether this was kept.
 - Build/test output to a file, then grep it. Long runs: run in background; no sleep/poll or unbounded wait loops.
 
 Safety
