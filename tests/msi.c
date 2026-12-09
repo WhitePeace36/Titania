@@ -4481,6 +4481,10 @@ static void test_loadperf(void)
     CHECKR(pUpdA(ctr_p, NULL, lang_buf, 0), ERROR_SUCCESS);
     CHECKR(pUpdA("C:\\missing_ctr_420.dat", hlp_p, lang_buf, 0), ERROR_FILE_NOT_FOUND);
 
+    /* lodctr made the service's key; it must not outlive the test (bug: "presentation leak", which reads Services
+     * for runtime names, failed on it when it ran after this test on the same prefix) */
+    RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\TitaniaPerfSvc420");
+    CHECKR(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Services\\TitaniaPerfSvc420", 0, KEY_READ, &hk), ERROR_FILE_NOT_FOUND);
     FreeLibrary(h);
 }
 
