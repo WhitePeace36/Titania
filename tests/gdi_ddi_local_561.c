@@ -190,8 +190,19 @@ int main(void)
     ESP_BEGIN();
     CHECK(!pGe2(&ddGbl, (LPDDHALINFO)noacc, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
           "GdiEntry2 PAGE_NOACCESS should fail");
-    CHECK(pGe2(&ddGbl, &halInfo, &ddCb, &surfCb, &palCb, NULL, NULL, &exeCb, NULL, NULL, NULL),
-          "GdiEntry2 query failed (err=%lu)", GetLastError());
+    /* M1 regression: place exact sizeof(VIDMEM) (40B x64 / 24B i386) right before a PAGE_NOACCESS guard page */
+    {
+        BYTE *guardPair = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD oldProt = 0;
+        CHECK(guardPair != NULL && VirtualProtect(guardPair + 4096, 4096, PAGE_NOACCESS, &oldProt),
+              "guardPair VirtualAlloc/Protect");
+        if (guardPair) {
+            LPVIDMEM pvmExact = (LPVIDMEM)(guardPair + 4096 - sizeof(VIDMEM));
+            CHECK(pGe2(&ddGbl, &halInfo, &ddCb, &surfCb, &palCb, NULL, NULL, &exeCb, NULL, NULL, pvmExact),
+                  "GdiEntry2 with exact VIDMEM at guard boundary failed (err=%lu)", GetLastError());
+            VirtualFree(guardPair, 0, MEM_RELEASE);
+        }
+    }
     ESP_END("GdiEntry2");
     CHECK(halInfo.dwSize == sizeof(DDHALINFO), "GdiEntry2 halInfo.dwSize=%lu", halInfo.dwSize);
     CHECK(halInfo.vmiData.dwDisplayWidth > 0 && halInfo.vmiData.dwDisplayHeight > 0, "GdiEntry2 display dims");
@@ -273,6 +284,7 @@ int main(void)
         for (int i = 0; i < 256; i++)
             ramp[c * 256 + i] = (WORD)(i * 257);
     ESP_BEGIN();
+    CHECK(!pGe15(NULL, NULL, ramp), "GdiEntry15(NULL, NULL, ramp) should fail");
     CHECK(pGe15(&ddLcl, hdcScreen, ramp), "GdiEntry15 identity gamma ramp failed");
     ramp[10] = 0xFFFF;
     CHECK(!pGe15(&ddLcl, hdcScreen, ramp), "GdiEntry15 non-identity ramp should fail");
@@ -440,9 +452,15 @@ int main(void)
     ESP_END("GdiWinWatchDidStatusChange");
 
     BYTE rgnBuf[128];
+    memset(rgnBuf, 0xAA, sizeof rgnBuf);
     ESP_BEGIN();
     UINT needRgn = pWwClip(hWW, NULL, 0, NULL);
     CHECK(needRgn == sizeof(RGNDATAHEADER) + sizeof(RECT), "GdiWinWatchGetClipList size=%u", needRgn);
+    /* M3 regression: short buffer (0 < size < need) returns required size 'need' and sets ERROR_INSUFFICIENT_BUFFER */
+    SetLastError(0);
+    UINT shortRet = pWwClip(hWW, NULL, 16, (LPRGNDATA)rgnBuf);
+    CHECK(shortRet == needRgn && GetLastError() == ERROR_INSUFFICIENT_BUFFER && rgnBuf[0] == 0xAA,
+          "GdiWinWatchGetClipList short buf ret=%u need=%u err=%lu", shortRet, needRgn, GetLastError());
     CHECK(pWwClip(hWW, NULL, needRgn, (LPRGNDATA)noacc) == 0, "GdiWinWatchGetClipList noacc should fail");
     UINT gotRgn = pWwClip(hWW, NULL, sizeof rgnBuf, (LPRGNDATA)rgnBuf);
     ESP_END("GdiWinWatchGetClipList");
@@ -578,12 +596,67 @@ int main(void)
         GlobalUnlock(hDibOut);
         GlobalFree(hDibOut);
     }
+    v5.hdr.bV5ProfileData = 0x1234;
+    v5.hdr.bV5ProfileSize = 0x5678;
     HGLOBAL hV5Out = (HGLOBAL)pConvV5(&v5, sizeof v5, NULL, CF_DIBV5);
     CHECK(hV5Out != NULL, "GdiConvertBitmapV5(CF_DIBV5) failed");
-    if (hV5Out) GlobalFree(hV5Out);
+    if (hV5Out) {
+        BITMAPV5HEADER *ov5 = (BITMAPV5HEADER *)GlobalLock(hV5Out);
+        /* M4 regression: dangling embedded ICC profile offsets must be cleared */
+        CHECK(ov5 != NULL && ov5->bV5ProfileData == 0 && ov5->bV5ProfileSize == 0,
+              "CF_DIBV5 must clear dangling bV5ProfileData/Size");
+        GlobalUnlock(hV5Out);
+        GlobalFree(hV5Out);
+    }
+    v5.hdr.bV5ProfileData = 0;
+    v5.hdr.bV5ProfileSize = 0;
     HBITMAP hBmOut = (HBITMAP)pConvV5(&v5, sizeof v5, NULL, CF_BITMAP);
     CHECK(hBmOut != NULL && GetObjectType(hBmOut) == OBJ_BITMAP, "GdiConvertBitmapV5(CF_BITMAP) failed");
     if (hBmOut) DeleteObject(hBmOut);
+    /* M4 regression: preserve non-zero bV4CSType when promoting 108-byte BITMAPV4HEADER to CF_DIBV5 */
+    {
+        struct {
+            BITMAPV4HEADER hdr;
+            DWORD pixels[4 * 4];
+        } v4;
+        memset(&v4, 0, sizeof v4);
+        v4.hdr.bV4Size = sizeof(BITMAPV4HEADER);
+        v4.hdr.bV4Width = 4;
+        v4.hdr.bV4Height = -4;
+        v4.hdr.bV4Planes = 1;
+        v4.hdr.bV4BitCount = 32;
+        v4.hdr.bV4V4Compression = BI_RGB;
+        v4.hdr.bV4CSType = 0x57696E20u; /* LCS_WINDOWS_COLOR_SPACE */
+        HGLOBAL hV4Out = (HGLOBAL)pConvV5(&v4, sizeof v4, NULL, CF_DIBV5);
+        CHECK(hV4Out != NULL, "GdiConvertBitmapV5 V4->V5 failed");
+        if (hV4Out) {
+            BITMAPV5HEADER *ov5 = (BITMAPV5HEADER *)GlobalLock(hV4Out);
+            CHECK(ov5 != NULL && ov5->bV5Size == sizeof(BITMAPV5HEADER) && ov5->bV5CSType == 0x57696E20u,
+                  "CF_DIBV5 clobbered V4 bV4CSType (got 0x%lx)", ov5 ? (unsigned long)ov5->bV5CSType : 0ul);
+            GlobalUnlock(hV4Out);
+            GlobalFree(hV4Out);
+        }
+    }
+    /* M4 regression: reject 8bpp BI_BITFIELDS and >8bpp biClrUsed > 256 */
+    {
+        struct {
+            BITMAPV5HEADER hdr;
+            DWORD pal[256];
+            BYTE pixels[16];
+        } bad8;
+        memset(&bad8, 0, sizeof bad8);
+        bad8.hdr.bV5Size = sizeof(BITMAPV5HEADER);
+        bad8.hdr.bV5Width = 4;
+        bad8.hdr.bV5Height = -4;
+        bad8.hdr.bV5Planes = 1;
+        bad8.hdr.bV5BitCount = 8;
+        bad8.hdr.bV5Compression = BI_BITFIELDS;
+        bad8.hdr.bV5RedMask = 0xE0; bad8.hdr.bV5GreenMask = 0x1C; bad8.hdr.bV5BlueMask = 0x03;
+        CHECK(pConvV5(&bad8, sizeof bad8, NULL, CF_DIB) == NULL, "GdiConvertBitmapV5 8bpp BI_BITFIELDS must fail");
+    }
+    v5.hdr.bV5ClrUsed = 300;
+    CHECK(pConvV5(&v5, sizeof v5, NULL, CF_DIB) == NULL, "GdiConvertBitmapV5 32bpp biClrUsed=300 must fail");
+    v5.hdr.bV5ClrUsed = 0;
     /* Truncated / overflow header rejection */
     v5.hdr.bV5Width = 30000;
     v5.hdr.bV5Height = 30000;
@@ -651,6 +724,9 @@ int main(void)
     CHECK(pFixUp(locBr) == locBr, "GdiFixUpHandle exact");
     CHECK(pFixUp(truncated) == locBr, "GdiFixUpHandle slot reconstruction got %p want %p",
           pFixUp(truncated), locBr);
+    /* M2 regression: non-zero stale generation must NEVER resurrect a deleted handle into a live slot */
+    HGDIOBJ staleGen = (HGDIOBJ)(((uintptr_t)locBr ^ 0x01000000u) | 0x02000000u);
+    CHECK(pFixUp(staleGen) == NULL, "GdiFixUpHandle must reject stale non-zero gen %p", staleGen);
     CHECK(pFixUp(NULL) == NULL, "GdiFixUpHandle(NULL)");
     ESP_END("GdiValidate+FixUp");
 
@@ -661,6 +737,11 @@ int main(void)
     CHECK(pTrkDel(locBr), "GdiTrackHDelete failed");
     CHECK(!pTracked(locBr), "GdiHandleBeingTracked should be FALSE after delete");
     CHECK(!pTrkDel(locBr), "GdiTrackHDelete second call should fail");
+    /* m4 regression: GdiDeleteLocalObject on a stock object must not untrack it */
+    HGDIOBJ stockBr = GetStockObject(WHITE_BRUSH);
+    CHECK(pTrkAdd(stockBr) == stockBr && pTracked(stockBr), "track stock brush");
+    CHECK(pDelObj(stockBr) == TRUE && pTracked(stockBr), "GdiDeleteLocalObject must keep stock brush tracked");
+    CHECK(pTrkDel(stockBr) == TRUE && !pTracked(stockBr), "untrack stock brush");
     ESP_END("GdiTrack");
 
     ESP_BEGIN();
