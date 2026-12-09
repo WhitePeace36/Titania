@@ -1885,21 +1885,23 @@ static WINAPI void tt___misaligned_access(void)
 static std::atomic<int> g_dev_mode_state{-1};    /* -1: unset (check registry, default 0), 0/1: explicit */
 static std::atomic<int> g_sideload_state{-1};    /* -1: unset (check registry, default 1 on Win10 2004+) */
 
+static bool dev_mode_enabled_impl(void)
+{
+    int st = g_dev_mode_state.load(std::memory_order_acquire);
+    if (st >= 0) return st != 0;
+    DWORD v = 0;
+    if (read_hklm_dword((const WCHAR *)u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock",
+                        (const WCHAR *)u"AllowDevelopmentWithoutDevLicense", &v))
+        return v != 0;
+    return false;
+}
+
 static WINAPI HRESULT tt_IsDeveloperModeEnabled(BOOL *isEnabled)
 {
     SaveLastError guard;
     if (!isEnabled) return E_INVALIDARG;
     if (!probe_write(isEnabled, sizeof *isEnabled)) return E_POINTER;
-    int st = g_dev_mode_state.load(std::memory_order_acquire);
-    BOOL res = FALSE;
-    if (st >= 0) {
-        res = st ? TRUE : FALSE;
-    } else {
-        DWORD v = 0;
-        if (read_hklm_dword((const WCHAR *)u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock",
-                            (const WCHAR *)u"AllowDevelopmentWithoutDevLicense", &v))
-            res = v ? TRUE : FALSE;
-    }
+    BOOL res = dev_mode_enabled_impl() ? TRUE : FALSE;
     memcpy(isEnabled, &res, sizeof res);
     return S_OK;
 }
@@ -2028,6 +2030,11 @@ static WINAPI BOOL tt_CheckAllowDecryptedRemoteDestinationPolicy(void)
 }
 
 } // namespace
+
+bool tt_kernelbase_developer_mode_enabled(void)
+{
+    return dev_mode_enabled_impl();
+}
 
 TT_EXPORTS("kernelbase", kernelbase_win10_sec,
     /* Enclave (5) */

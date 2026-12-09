@@ -148,6 +148,7 @@ int main(void)
     LOAD(HWND, CreateWindowIndirect, (const void *));
     LOAD(HWND, GetTopLevelWindow, (HWND));
     LOAD(BOOL, GetWindowBand, (HWND, DWORD *));
+    LOAD(BOOL, SetWindowCompositionAttribute, (HWND, const void *));
     LOAD(BOOL, GetWindowCompositionAttribute, (HWND, void *));
     LOAD(BOOL, GetWindowCompositionInfo, (HWND, void *));
     LOAD(BOOL, GetWindowMinimizeRect, (HWND, RECT *));
@@ -160,7 +161,7 @@ int main(void)
     LOAD(BOOL, AddVisualIdentifier, (HWND, const GUID *));
     LOAD(BOOL, CreateDCompositionHwndTarget, (HWND, BOOL, HANDLE *));
     LOAD(BOOL, DestroyDCompositionHwndTarget, (HWND, BOOL));
-    LOAD(BOOL, DwmGetDxRgn, (HWND, HRGN, DWORD));
+    LOAD(int, DwmGetDxRgn, (HWND, HRGN, DWORD));
     LOAD(BOOL, DwmGetDxSharedSurface, (HWND, HANDLE *, LUID *, ULONG *, ULONG *, ULONGLONG *));
     LOAD(HANDLE, DwmGetRemoteSessionOcclusionEvent, (void));
     LOAD(DWORD, DwmGetRemoteSessionOcclusionState, (void));
@@ -278,8 +279,25 @@ int main(void)
     CHECK(fn_SetWindowBand(hw1, NULL, 2 /* ZBID_UIACCESS */), "SetWindowBand(hw1, 2)");
     CHECK(fn_GetWindowBand(hw1, &band) && band == 2u, "GetWindowBand(hw1) == 2");
     CHECK(fn_IsInDesktopWindowBand(hw1) == FALSE, "IsInDesktopWindowBand(hw1) == FALSE in band 2");
+    CHECK(!fn_SetWindowBand(hw1, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "SetWindowBand(ZBID_DEFAULT=0) rejected");
     CHECK(!fn_SetWindowBand(hw1, NULL, 99) && GetLastError() == ERROR_INVALID_PARAMETER, "SetWindowBand invalid band");
+    CHECK(!fn_SetWindowBand(hw1, (HWND)(uintptr_t)0xBAD0BEEFu, 3) && fn_GetWindowBand(hw1, &band) && band == 2u,
+          "SetWindowBand invalid hwndInsertAfter fails without mutating band");
     CHECK(!fn_GetWindowBand(hw1, (DWORD *)noacc) && GetLastError() == ERROR_NOACCESS, "GetWindowBand(noacc)");
+
+    /* M3: CreateWindowInBand / Ex probe lpClassName & lpWindowName */
+    SetLastError(0);
+    CHECK(fn_CreateWindowInBand(0, (LPCWSTR)noacc, L"Title", WS_OVERLAPPEDWINDOW,
+                                0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL, 1) == NULL &&
+          GetLastError() == ERROR_NOACCESS, "CreateWindowInBand(noacc class) -> ERROR_NOACCESS");
+    SetLastError(0);
+    CHECK(fn_CreateWindowInBand(0, L"U32BandTest556", (LPCWSTR)noacc, WS_OVERLAPPEDWINDOW,
+                                0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL, 1) == NULL &&
+          GetLastError() == ERROR_NOACCESS, "CreateWindowInBand(noacc title) -> ERROR_NOACCESS");
+    SetLastError(0);
+    CHECK(fn_CreateWindowInBandEx(0, (LPCWSTR)noacc, L"Title", WS_OVERLAPPEDWINDOW,
+                                  0, 0, 100, 100, NULL, NULL, wc.hInstance, NULL, 1, 0) == NULL &&
+          GetLastError() == ERROR_NOACCESS, "CreateWindowInBandEx(noacc class) -> ERROR_NOACCESS");
 
     HWND hw2 = fn_CreateWindowInBandEx(0, L"U32BandTest556", L"Band2", WS_OVERLAPPEDWINDOW,
                                        30, 40, 240, 180, NULL, NULL, wc.hInstance, NULL, 0, 0x10);
@@ -296,6 +314,11 @@ int main(void)
     HWND hwChild = fn_CreateWindowIndirect(&cs);
     CHECK(hwChild != NULL, "CreateWindowIndirect child");
     CHECK(fn_CreateWindowIndirect(noacc) == NULL && GetLastError() == ERROR_NOACCESS, "CreateWindowIndirect(noacc)");
+    CHECK(!fn_SetWindowBand(hwChild, NULL, 2) && GetLastError() == ERROR_INVALID_PARAMETER, "SetWindowBand(child) rejected");
+
+    HWND hwMsg = CreateWindowExW(0, L"U32BandTest556", L"MsgOnly", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    CHECK(hwMsg != NULL && fn_IsTopLevelWindow(hwMsg) == FALSE, "IsTopLevelWindow(HWND_MESSAGE) == FALSE");
+    if (hwMsg) DestroyWindow(hwMsg);
 
     CHECK(fn_IsTopLevelWindow(hw1) == TRUE, "IsTopLevelWindow(hw1) == TRUE");
     CHECK(fn_IsTopLevelWindow(hwChild) == FALSE, "IsTopLevelWindow(hwChild) == FALSE");
@@ -303,6 +326,9 @@ int main(void)
     CHECK(fn_GetTopLevelWindow(hwChild) == hw1, "GetTopLevelWindow(hwChild) == hw1");
     CHECK(fn_GetTopLevelWindow(hw1) == hw1, "GetTopLevelWindow(hw1) == hw1");
     CHECK(fn_GetTopLevelWindow(GetDesktopWindow()) == NULL, "GetTopLevelWindow(desktop) == NULL");
+    SetLastError(0);
+    CHECK(fn_GetTopLevelWindow(NULL) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
+          "GetTopLevelWindow(NULL) sets ERROR_INVALID_WINDOW_HANDLE");
 
     /* DeferWindowPosAndBand + EndDeferWindowPosEx */
     HDWP hdwp = BeginDeferWindowPos(1);
@@ -320,10 +346,21 @@ int main(void)
     CHECK(fn_GetWindowRgnEx(hw1, rgnOut, 1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "GetWindowRgnEx(flags=1) fails");
     DeleteObject(rgnOut);
 
-    /* GetWindowCompositionAttribute / Info / Transition / MinimizeRect / ProcessHandle */
+    /* GetWindowCompositionAttribute / SetWindowCompositionAttribute round-trip (M4) */
     BOOL nc_en = FALSE;
     TEST_WCA_DATA wca = { 1 /* WCA_NCRENDERING_ENABLED */, &nc_en, sizeof(nc_en) };
     CHECK(fn_GetWindowCompositionAttribute(hw1, &wca) && nc_en == TRUE, "GetWindowCompositionAttribute(NCRENDERING)");
+    BOOL dark_in = TRUE, dark_out = FALSE;
+    TEST_WCA_DATA wca_set = { 26 /* WCA_USEDARKMODECOLORS */, &dark_in, sizeof(dark_in) };
+    TEST_WCA_DATA wca_get = { 26 /* WCA_USEDARKMODECOLORS */, &dark_out, sizeof(dark_out) };
+    CHECK(fn_SetWindowCompositionAttribute(hw1, &wca_set), "SetWindowCompositionAttribute(DARKMODE=TRUE)");
+    CHECK(fn_GetWindowCompositionAttribute(hw1, &wca_get) && dark_out == TRUE,
+          "GetWindowCompositionAttribute round-trip DARKMODE==TRUE");
+    BYTE tiny_buf = 0;
+    TEST_WCA_DATA wca_small = { 26, &tiny_buf, sizeof(tiny_buf) };
+    SetLastError(0);
+    CHECK(!fn_GetWindowCompositionAttribute(hw1, &wca_small) && GetLastError() == ERROR_INSUFFICIENT_BUFFER,
+          "GetWindowCompositionAttribute small buffer -> ERROR_INSUFFICIENT_BUFFER");
     TEST_WCA_DATA wca_bad = { 1, noacc, sizeof(nc_en) };
     CHECK(!fn_GetWindowCompositionAttribute(hw1, &wca_bad) && GetLastError() == ERROR_NOACCESS, "GetWindowCompositionAttribute(noacc pvData)");
     CHECK(!fn_GetWindowCompositionAttribute(hw1, noacc) && GetLastError() == ERROR_NOACCESS, "GetWindowCompositionAttribute(noacc)");
@@ -388,7 +425,8 @@ int main(void)
           "GetDCompositionHwndBitmap(noacc)");
 
     HRGN dxrgn = CreateRectRgn(0, 0, 1, 1);
-    CHECK(fn_DwmGetDxRgn(hw1, dxrgn, 0), "DwmGetDxRgn");
+    int dxrk = fn_DwmGetDxRgn(hw1, dxrgn, 0);
+    CHECK(dxrk == SIMPLEREGION || dxrk == COMPLEXREGION || dxrk == NULLREGION, "DwmGetDxRgn complexity=%d", dxrk);
     DeleteObject(dxrgn);
 
     HANDLE surf = (HANDLE)(uintptr_t)0xdead;

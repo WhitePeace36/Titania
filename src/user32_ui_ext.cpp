@@ -47,7 +47,7 @@ std::unordered_map<HWND, HMENU> g_sys_menus;
 std::unordered_map<DWORD, HCURSOR> g_sys_cursors;
 std::unordered_map<HWND, bool> g_winnls_enabled;
 std::unordered_map<DWORD, DWORD> g_fg_boost_policy;
-std::unordered_map<HWND, std::unordered_map<DWORD, std::vector<uint8_t>>> g_comp_attrs;
+std::unordered_map<tt_window *, std::unordered_map<DWORD, std::vector<uint8_t>>> g_comp_attrs;
 struct legacy_hook_rec { int id; void *fn; HANDLE hhook; };
 std::vector<legacy_hook_rec> g_legacy_hooks;
 bool g_user_api_hook_set = false;
@@ -1595,21 +1595,50 @@ struct WINDOWCOMPOSITIONATTRIBDATA_ {
     SIZE_T cbData;
 };
 
+bool tt_user32_get_comp_attr(tt_window *w, DWORD attrib, std::vector<uint8_t> &out)
+{
+    if (!w) return false;
+    tt::ScopedLock l(uext_lock);
+    auto wit = g_comp_attrs.find(w);
+    if (wit == g_comp_attrs.end()) return false;
+    auto ait = wit->second.find(attrib);
+    if (ait == wit->second.end()) return false;
+    out = ait->second;
+    return true;
+}
+
 static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPOSITIONATTRIBDATA_ *pAttrData)
 {
-    if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!pAttrData || !tt_mem_readable(pAttrData, sizeof(WINDOWCOMPOSITIONATTRIBDATA_))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    WINDOWCOMPOSITIONATTRIBDATA_ d{};
+    NTSTATUS pst = 0;
+    if (!pAttrData || !tt_probe_read_range(pAttrData, sizeof(d), &pst)) {
+        tt_set_last_error(pAttrData ? 998u /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (pAttrData->cbData > 0 && (!pAttrData->pvData || pAttrData->cbData > 65536 || !tt_mem_readable(pAttrData->pvData, pAttrData->cbData))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    memcpy(&d, pAttrData, sizeof(d));
+    std::vector<uint8_t> payload;
+    if (d.cbData > 0) {
+        if (!d.pvData || d.cbData > 65536u) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!tt_probe_read_range(d.pvData, d.cbData, &pst)) {
+            tt_set_last_error(998u /* ERROR_NOACCESS */);
+            return FALSE;
+        }
+        payload.resize(d.cbData);
+        memcpy(payload.data(), d.pvData, d.cbData);
     }
     tt::ScopedLock l(uext_lock);
-    auto &vec = g_comp_attrs[hwnd][pAttrData->Attrib];
-    vec.resize(pAttrData->cbData);
-    if (pAttrData->cbData) memcpy(vec.data(), pAttrData->pvData, pAttrData->cbData);
+    if (g_comp_attrs.size() > 64) {
+        for (auto it = g_comp_attrs.begin(); it != g_comp_attrs.end(); ) {
+            if (__atomic_load_n(&it->first->destroyed, __ATOMIC_ACQUIRE)) it = g_comp_attrs.erase(it);
+            else ++it;
+        }
+    }
+    g_comp_attrs[w][d.Attrib] = std::move(payload);
     return TRUE;
 }
 
