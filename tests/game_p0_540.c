@@ -172,7 +172,10 @@ static void test_ntdll_stub_first_layout(HMODULE nt)
 
     /* Non-syscall Nt* exports MUST sort strictly after SSN 473 */
     const char *non_sys[] = {
-        "NtCurrentTeb", "NtGetTickCount", "NtdllDefWindowProc_A",
+#ifndef _WIN64
+        "NtCurrentTeb",   /* x86 only: inline on x86-64, where ntdll exports none (Topic 578) */
+#endif
+        "NtGetTickCount", "NtdllDefWindowProc_A",
         "NtdllDefWindowProc_W", "NtdllDialogWndProc_A", "NtdllDialogWndProc_W",
         "NtGetPlugPlayEvent"
     };

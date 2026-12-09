@@ -2052,7 +2052,12 @@ static WINAPI DWORD tt_GetCurrentThreadId(void) { return (DWORD)*(ULONG_PTR *)(t
 static WINAPI DWORD tt_GetCurrentProcessId(void) { return (DWORD)getpid(); }
 static WINAPI HANDLE tt_GetCurrentThread(void) { return (HANDLE)(LONG_PTR)-2; }
 static WINAPI HANDLE tt_GetCurrentProcess(void) { return (HANDLE)(LONG_PTR)-1; }
+#ifndef __x86_64__
+/* ntdll exports NtCurrentTeb on x86 only. x86-64 has it inline (gs:[0x30]): neither Windows' ntdll nor Wine's
+ * (ntdll.spec: -arch=i386) exports it there, and a program can tell by it that this is not Windows' ntdll */
 static WINAPI void *tt_NtCurrentTeb(void) { return tt_teb(); }
+TT_EXPORTS("kernel32", process_suspend_teb, TT_X(NtCurrentTeb))
+#endif
 static WINAPI DWORD tt_GetProcessId(HANDLE h)
 {
     extern DWORD tt_spawn_pid(HANDLE h);
@@ -2064,4 +2069,4 @@ static WINAPI DWORD tt_GetProcessId(HANDLE h)
 
 TT_EXPORTS("kernel32", process_suspend, TT_X(ResumeThread), TT_X(SuspendThread), TT_X(TitaniaRegionTest), TT_X(GetThreadPriorityBoost),
     TT_X(ExitThread), TT_X(FreeLibraryAndExitThread), TT_X(GetExitCodeThread), TT_X(GetThreadId), TT_X(GetCurrentThreadId), TT_X(GetCurrentProcessId),
-    TT_X(GetCurrentThread), TT_X(GetCurrentProcess), TT_X(NtCurrentTeb), TT_X(GetProcessId))
+    TT_X(GetCurrentThread), TT_X(GetCurrentProcess), TT_X(GetProcessId))
