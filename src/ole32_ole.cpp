@@ -668,6 +668,8 @@ LRESULT WINAPI frame_hook(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (forward && obj) return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(obj, msg, wp, lp);
     return CallWindowProcW_(old, h, msg, wp, lp);
 }
+/* as a program reads it from the window (GWLP_WNDPROC): a thunk in ole32's image (include/titania.h) */
+TT_IMAGE_PROCS("ole32", wndproc_olemenu, (void *)frame_hook)
 }
 static WINAPI HANDLE tt_OleCreateMenuDescriptor(HANDLE combined, const LONG *widths)
 {

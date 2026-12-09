@@ -135,6 +135,8 @@ LRESULT WINAPI button_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_KEYDOWN_ && (wp == 'C' || wp == 0x2D /* VK_INSERT */) && key_down(0x11 /* VK_CONTROL */)) { copy_text(GetParent_(h)); return 0; }
     return old ? CallWindowProcW_(old, h, msg, wp, lp) : 0;
 }
+/* as a program reads it from the window (GWLP_WNDPROC): a thunk in user32's image (include/titania.h) */
+TT_IMAGE_PROCS("user32", wndproc_msgbox_button, (void *)button_proc)
 
 void layout(HWND dlg, box *m)
 {

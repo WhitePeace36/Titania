@@ -1092,9 +1092,9 @@ static WINAPI UINT tt_GetCaretBlinkTime(void) { return blink_ms; }
 /* 0 is refused (Windows: ERROR_INVALID_PARAMETER); -1 (INFINITE) means no blinking */
 static WINAPI BOOL tt_SetCaretBlinkTime(UINT ms) { if (!ms) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } blink_ms = ms; return TRUE; }
 
-/* class lookup for controls.cpp's tt_system_class_proc */
 /* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */
 TT_IMAGE_PROCS("user32", wndproc_stdctrls, (void *)button_proc, (void *)static_proc, (void *)edit_proc)
+/* class lookup for controls.cpp's tt_system_class_proc */
 WNDPROC tt_stdctrl_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     auto is = [&](const char *s) {
