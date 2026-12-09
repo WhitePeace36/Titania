@@ -3429,6 +3429,24 @@ bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const vo
     if (k->values.erase(lower(name))) record(OP_DELVAL, k, &gone);
     return true;
 }
+/* deletes every value of the private key <sub> whose name ends with suffix (case-insensitive) */
+void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix)
+{
+    tt::ScopedLock l(reg.lock);
+    refresh_all();
+    Txn t(0);
+    Key *k = walk(&reg.machine, (u16(PRIVATE_KEY u"\\") + sub).c_str(), false);
+    if (!k) return;
+    u16 end = lower(suffix);
+    std::vector<u16> names;
+    for (auto &v : k->values)
+        if (v.first.size() >= end.size() && !v.first.compare(v.first.size() - end.size(), end.size(), end)) names.push_back(v.first);
+    for (const u16 &n : names) {
+        Value gone; gone.name = k->values.find(n)->second.name;
+        k->values.erase(n);
+        record(OP_DELVAL, k, &gone);
+    }
+}
 /* stores v unless the value exists (another process stored it first); returns what is stored */
 uint32_t tt_reg_private_dword_once(const char16_t *sub, const char16_t *name, uint32_t v)
 {

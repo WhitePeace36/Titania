@@ -37,6 +37,7 @@
 
 bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::string *out);   /* registry.cpp */
 bool tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n);
+void tt_reg_private_blob_drop_suffix(const char16_t *sub, const char16_t *suffix);
 char *tt_user_sid_string(void);                                                         /* security.cpp, malloc'd */
 
 namespace pbk {
@@ -198,10 +199,10 @@ int file::find(const WCHAR *n) const
         if (!secs[i].gone && same_name(name((int)i).c_str(), n)) return (int)i;
     return -1;
 }
-std::vector<line> file::read_lines(int i) const
+std::vector<line> file::read_lines(int i, bool *cut) const
 {
     const section &s = secs[(size_t)i];
-    return s.edit >= 0 ? edits[(size_t)s.edit].lines : parse_lines(bytes, s);
+    return s.edit >= 0 ? edits[(size_t)s.edit].lines : parse_lines(bytes, s, cut);
 }
 std::vector<line> &file::lines(int i)
 {
@@ -562,7 +563,8 @@ DWORD secret_put(bool all_users, DWORD uid, const secret &s)
 
 void secret_drop(DWORD uid)
 {
-    tt_reg_private_blob_set(scope(false), record_name(false, uid).c_str(), nullptr, 0);
+    std::u16string any = u"_" + record_name(true, uid);   /* every user's "<SID>_<uid>" */
+    tt_reg_private_blob_drop_suffix(scope(false), any.c_str());
     tt_reg_private_blob_set(scope(true), record_name(true, uid).c_str(), nullptr, 0);
 }
 

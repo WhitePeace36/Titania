@@ -287,6 +287,19 @@ static void test_options(void)
           e->dwfNetProtocols == (RASNP_Ip | RASNP_Ipv6) && (e->dwfOptions & RASEO_RequireMsCHAP2) && !(e->dwfOptions & RASEO_SwCompression) &&
           e->dwfOptions2 == RASEO2_ReconnectIfDropped && !lstrcmpW(e->szLocalPhoneNumber, L"5554000"),
           "kept: type %lu enc %lu net %lx opt %lx opt2 %lx", e->dwType, e->dwEncryptionType, e->dwfNetProtocols, e->dwfOptions, e->dwfOptions2);
+    /* re-review 3: an older RASENTRY that clears a password-scheme flag clears it for good (not back from the protocols) */
+    for (int which = 0; which < 2; which++) {
+        e->dwSize = big; e->dwfOptions = RASEO_RequireMsCHAP2;   /* 512: both flags */
+        CHECK(RasSetEntryPropertiesW(NULL, L"TT User", e, big, NULL, 0) == 0, "MS-CHAPv2 only");
+        memset(buf, 0, big); e->dwSize = s400; cb = big;
+        RasGetEntryPropertiesW(NULL, L"TT User", e, &cb, NULL, NULL);
+        CHECK((e->dwfOptions & pw_bits) == pw_bits, "0x400 sees both flags: %lx", e->dwfOptions);
+        e->dwfOptions &= ~(DWORD)(which ? RASEO_RequireMsEncryptedPw : pw_bits);
+        CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", e, s400, NULL, 0)) == 0, "clear through 0x400: %lu", r);
+        memset(buf, 0, big); e->dwSize = big; cb = big;
+        RasGetEntryPropertiesW(NULL, L"TT User", e, &cb, NULL, NULL);
+        CHECK((e->dwfOptions & pw_bits) == (which ? RASEO_RequireEncryptedPw : 0), "cleared %d: %lx", which, e->dwfOptions);
+    }
     /* a bad RASENTRY address */
     CHECK((r = RasSetEntryPropertiesW(NULL, L"TT User", (RASENTRYW *)(ULONG_PTR)8, big, NULL, 0)) == ERROR_BUFFER_INVALID, "set, bad lpRasEntry: %lu", r);
     cb = big;
@@ -662,7 +675,7 @@ static void test_files(void)
     /* review M3: a read-only phonebook is not rewritten; a write keeps the file's attributes */
     WCHAR ro[MAX_PATH];
     path_in(ro, test_dir, L"ro.pbk");
-    static const char rof[] = "[RO]\r\nType=1\r\nDialParamsUID=77\r\n";
+    static const char rof[] = "[RO]\r\nType=1\r\nDialParamsUID=77\r\n[NoUid]\r\nType=1\r\n";
     write_file(ro, rof, sizeof rof - 1);
     CHECK(SetFileAttributesW(ro, FILE_ATTRIBUTE_READONLY), "make it read only");
     cb = sizeof e; e.dwSize = sizeof e;
@@ -678,6 +691,11 @@ static void test_files(void)
     RASCREDENTIALSW c = { sizeof c, RASCM_UserName };
     lstrcpyW(c.szUserName, L"rouser");
     CHECK((r = RasSetCredentialsW(ro, L"RO", &c, FALSE)) == 0, "credentials of a read-only phonebook's entry: %lu", r);
+    /* re-review 1: an entry that first needs a DialParamsUID cannot get one there: nothing is saved */
+    CHECK((r = RasSetCredentialsW(ro, L"NoUid", &c, FALSE)) == ERROR_CANNOT_WRITE_PHONEBOOK, "credentials that need a new DialParamsUID: %lu", r);
+    c.dwMask = CM_ALL;
+    CHECK(RasGetCredentialsW(ro, L"NoUid", &c) == 0 && c.dwMask == 0 && !file_has(ro, "[NoUid]\r\nType=1\r\nDialParamsUID"), "none saved: %lx", c.dwMask);
+    c.dwMask = RASCM_UserName;
     CHECK(SetFileAttributesW(ro, FILE_ATTRIBUTE_HIDDEN), "hidden, writable");
     CHECK((r = RasSetEntryPropertiesW(ro, L"RO", &e, sizeof e, NULL, 0)) == 0 && GetFileAttributesW(ro) == FILE_ATTRIBUTE_HIDDEN,
           "a write keeps the attributes: %lu %lx", r, GetFileAttributesW(ro));
@@ -696,6 +714,8 @@ static void test_files(void)
     cb = sizeof e; e.dwSize = sizeof e;
     CHECK(RasGetEntryPropertiesW(lng, L"Long", &e, &cb, NULL, NULL) == 0, "read a long entry");
     CHECK((r = RasSetEntryPropertiesW(lng, L"Long", &e, sizeof e, NULL, 0)) == ERROR_CANNOT_WRITE_PHONEBOOK && file_has(lng, "K8999=1\r\n"), "not cut: %lu", r);
+    RAS_FN(DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR), DwCloneEntry);   /* re-review 2: no cut copy either */
+    CHECK((r = DwCloneEntry(lng, L"Long", L"Long2")) == ERROR_CANNOT_WRITE_PHONEBOOK && RasValidateEntryNameW(lng, L"Long2") == 0, "clone it: %lu", r);
     CHECK((r = RasDeleteEntryW(lng, L"Long")) == 0, "delete it: %lu", r);
     DeleteFileW(lng);
 

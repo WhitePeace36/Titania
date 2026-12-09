@@ -37,7 +37,7 @@ struct file {
     std::u16string name(int i) const;
     int find(const WCHAR *name) const;          /* the first live entry of that name (case-insensitive), -1 */
     std::vector<line> &lines(int i);            /* the entry's lines, for reading or changing (marks it changed) */
-    std::vector<line> read_lines(int i) const;  /* the entry's lines, read only */
+    std::vector<line> read_lines(int i, bool *cut = nullptr) const;  /* the entry's lines, read only (cut: set when longer than read) */
     int add(const WCHAR *name);
     void rename(int i, const WCHAR *name);
     void remove(int i) { secs[(size_t)i].gone = true; }
@@ -94,7 +94,7 @@ struct secret {
  * Callers serialise read-modify-write under the entry's phonebook lock (modify) */
 bool secret_get(bool all_users, DWORD uid, secret *s);
 DWORD secret_put(bool all_users, DWORD uid, const secret &s);   /* nothing in s (have 0): removed */
-void secret_drop(DWORD uid);                                     /* both scopes (the entry is deleted) */
+void secret_drop(DWORD uid);                                     /* every user's and the all-users record (the entry is deleted) */
 void wipe(std::string &s);
 void wipe(std::u16string &s);
 

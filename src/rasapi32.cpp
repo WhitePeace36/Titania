@@ -839,10 +839,11 @@ DWORD uid_of(const std::vector<pbk::line> &l)
  * gets one */
 template <typename F> DWORD update_secret(const WCHAR *book, const WCHAR *name, bool all, F &&fn)
 {
-    return change_entry(book, name, [&](pbk::file &f, int s) -> DWORD {
+    DWORD made = 0;
+    DWORD r = change_entry(book, name, [&](pbk::file &f, int s) -> DWORD {
         DWORD uid = uid_of(f.read_lines(s));
         if (!uid) {
-            uid = random_dword();
+            uid = made = random_dword();
             std::vector<pbk::line> &l = f.lines(s);
             pbk::set(l, pbk::entry_block(l), "DialParamsUID", dec(uid));
         }
@@ -851,6 +852,8 @@ template <typename F> DWORD update_secret(const WCHAR *book, const WCHAR *name, 
         fn(sec);
         return pbk::secret_put(all, uid, sec);
     });
+    if (r && made) pbk::secret_put(all, made, pbk::secret());   /* the new DialParamsUID was not written: no record */
+    return r;
 }
 /* a program's password or key as UTF-16 (dst's old text wiped); no copy on the way is freed unwiped */
 template <typename C> void take_secret(std::u16string &dst, const C *src, size_t cap)
@@ -1148,6 +1151,10 @@ template <typename C> static DWORD set_entry_props(const C *book, const C *entry
         full.dwfOptions = (e->dwfOptions & own) | (old.dwfOptions & ~own);
         DWORD nets = net_mask<C>(s);
         full.dwfNetProtocols = (e->dwfNetProtocols & nets) | (old.dwfNetProtocols & ~nets);
+        /* a password-scheme flag it clears takes the protocols that would bring it back with it */
+        DWORD cleared = old.dwfOptions & ~e->dwfOptions & own & (EO_EncryptedPw | EO_MsEncryptedPw);
+        if (own != ~0u && (cleared & EO_EncryptedPw)) full.dwfOptions &= ~(DWORD)(EO_CHAP | EO_MsCHAP | EO_MsCHAP2 | EO_W95MsCHAP);
+        else if (own != ~0u && (cleared & EO_MsEncryptedPw)) full.dwfOptions &= ~(DWORD)(EO_MsCHAP | EO_MsCHAP2 | EO_W95MsCHAP);
         if (s <= offsetof(rasentry<C>, dwType) && ((e->dwfOptions ^ old.dwfOptions) & EO_DataEncryption))
             full.dwEncryptionType = (e->dwfOptions & EO_DataEncryption) ? 1 /* ET_Require */ : 3 /* ET_Optional */;
         entry_to_lines(l, &full, sizeof full, alts, false);
@@ -1995,7 +2002,9 @@ static WINAPI DWORD tt_DwCloneEntry(const WCHAR *book, const WCHAR *src, const W
     /* a copy in the same phonebook with its own DialParamsUID and Guid (nothing saved for the original is copied) */
     return change_entry(book, src, [&](pbk::file &f, int s) -> DWORD {
         if (f.find(dst) >= 0) return ERROR_ALREADY_EXISTS;
-        std::vector<pbk::line> copy = f.read_lines(s);
+        bool cut = false;
+        std::vector<pbk::line> copy = f.read_lines(s, &cut);
+        if (cut) return ERROR_CANNOT_WRITE_PHONEBOOK;   /* longer than is read: a copy would be cut */
         pbk::span eb = pbk::entry_block(copy);
         pbk::set(copy, eb, "DialParamsUID", dec(random_dword()));
         pbk::set(copy, pbk::entry_block(copy), "Guid", new_guid());
