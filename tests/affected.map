@@ -500,3 +500,5 @@ src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|user32ext|user32sizes|user32_d
 tests/user32_dwm_band_556.c ^user32_dwm_band_556\b
 src/combase_winrt_co_ext.cpp ^(combase_winrt_co_557|combase_proxy_554|comrt|marshal|comlocal|rpcndr|winrt_classes_closure_488|p3_com_450|export_parity|builtin)\b
 tests/combase_winrt_co_557.c ^combase_winrt_co_557\b
+src/gdi_font_emf_ext.cpp ^(gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|printing|export_parity|builtin)\b
+tests/gdi_font_emf_558.c ^gdi_font_emf_558\b
