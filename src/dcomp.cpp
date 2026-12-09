@@ -1217,8 +1217,9 @@ struct Target final : Obj<IDCompTarget> {
     HWND hwnd = NULL; bool topmost = false;
     Visual *root = NULL;
     void *chain = NULL, *chain_dev = NULL;   /* our swapchain on hwnd, and the D3D11 device it was made with */
-    HANDLE latency = NULL;                   /* chain's frame-latency waitable object (dcomp_animator.inc), NULL: none */
-    UINT bufs = 2;                           /* chain's buffers: a third one once the animator presents it (target_chain) */
+    /* chain made for the animator (target_chain): its frame-latency waitable object (NULL: none), and the counts of it
+     * that presents of program threads could not take (the animator takes them before its own) */
+    bool waitable = false; HANDLE latency = NULL; int debt = 0;
     Pipe *pipe = NULL;                       /* drawing on chain_dev (scaled, translucent content) */
     void *bb = NULL, *rtv = NULL;            /* chain's buffer 0 and its render target view (kept: review 107 M3) */
     UINT cw = 0, ch = 0;
@@ -1243,11 +1244,17 @@ struct Target final : Obj<IDCompTarget> {
     int holds = 0; bool dead = false;
     using Obj::Obj;
     void drop() { if (!--holds && dead) { close(); delete this; } }   /* under the lock */
-    void close_latency() { if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency); latency = NULL; }
+    /* the swapchain and what goes with it (not presenting, under the lock) */
+    void drop_chain()
+    {
+        for (void **o : { &rtv, &bb, &chain, &chain_dev }) { rel(*o); *o = NULL; }
+        if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency);
+        latency = NULL; waitable = false; debt = 0;
+    }
     void close()
     {
-        for (void **o : { &adev, &rtv, &bb, &chain, &chain_dev }) { rel(*o); *o = NULL; }
-        close_latency();
+        rel(adev); adev = NULL;
+        drop_chain();
         pipe_free(pipe); pipe = NULL;
         scene = Scene();
     }
@@ -1702,15 +1709,17 @@ bool target_chain(Target *t, void *dev)
     if (!w || w->destroyed) return false;
     UINT cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)), ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top));
     if (!cw || !ch) return false;
-    if (t->chain && t->chain_dev != dev) {
-        rel(t->rtv); rel(t->bb); rel(t->chain); rel(t->chain_dev);
-        t->rtv = t->bb = t->chain = t->chain_dev = NULL;
-        t->close_latency();
-        pipe_free(t->pipe); t->pipe = NULL;
+    /* Once the animator may present it, a new chain: a frame-latency waitable object, which the animator waits on before it
+     * enters the program's context, and a third buffer, so its present in there waits neither for the GPU nor for a
+     * buffer. New, so that the count starts right (each present adds one, and before nobody took them); only then,
+     * because such a chain ignores the device's maximum frame latency and a third buffer costs every present some CPU
+     * time. (The animator drops the old one outside the context: animator_switch.) */
+    bool want = t->may == Target::YES;
+    if (t->chain_dev && (t->chain_dev != dev || (t->chain && want && !t->waitable))) {
+        bool same = t->chain_dev == dev;
+        t->drop_chain();
+        if (!same) { pipe_free(t->pipe); t->pipe = NULL; }
     }
-    /* a third buffer once the animator may present it: its present in the program's context then never waits for one.
-     * (Not before: a third buffer costs every present some CPU time.) */
-    UINT bufs = t->may == Target::YES ? 3 : t->chain ? t->bufs : 2;
     if (!t->chain) {
         void *dxgi = NULL, *adapter = NULL, *factory = NULL;
         qi(dev, IID_IDXGIDevice, &dxgi);
@@ -1718,24 +1727,24 @@ bool target_chain(Target *t, void *dev)
         if (adapter) vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent)(adapter, &IID_IDXGIFactory2, &factory);
         /* a frame-latency waitable object: the animator waits for a finished frame before it enters the program's context,
          * so its present there does not wait for the GPU */
-        SwapDesc1 d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, bufs, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, 0x40 /* FRAME_LATENCY_WAITABLE_OBJECT */ };
+        SwapDesc1 d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
         HRESULT hr = factory ? vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd)(factory, dev, t->hwnd, &d, NULL, NULL, &t->chain) : E_FAIL;
         rel(factory); rel(adapter); rel(dxgi);
         if (hr < 0 || !t->chain) { t->chain = NULL; TT_TRACE("dcomp: no swapchain on window %p: %#x\n", t->hwnd, (unsigned)hr); return false; }
-        t->chain_dev = dev; ref(dev);
-        t->cw = cw; t->ch = ch; t->bufs = bufs;
-        void *sc2 = NULL;
-        qi(t->chain, IID_IDXGISwapChain2, &sc2);
-        if (sc2 && vf<HRESULT (WINAPI *)(void *, UINT)>(sc2, SC2_SetMaximumFrameLatency)(sc2, 2) >= 0)   /* (as many frames queued as without it) */
-            t->latency = vf<HANDLE (WINAPI *)(void *)>(sc2, SC2_GetFrameLatencyWaitableObject)(sc2);
-        rel(sc2);
-        TT_TRACE("dcomp: composing into window %p (%ux%u)\n", t->hwnd, cw, ch);
-    } else if (cw != t->cw || ch != t->ch || bufs != t->bufs) {
+        ref(dev); rel(t->chain_dev); t->chain_dev = dev;   /* (it may be there still: animator_switch) */
+        t->cw = cw; t->ch = ch; t->waitable = want;
+        if (want) {
+            void *sc2 = NULL;
+            qi(t->chain, IID_IDXGISwapChain2, &sc2);
+            if (sc2 && vf<HRESULT (WINAPI *)(void *, UINT)>(sc2, SC2_SetMaximumFrameLatency)(sc2, 2) >= 0)   /* (two frames queued, the device's default) */
+                t->latency = vf<HANDLE (WINAPI *)(void *)>(sc2, SC2_GetFrameLatencyWaitableObject)(sc2);
+            rel(sc2);
+        }
+        TT_TRACE("dcomp: composing into window %p (%ux%u)%s\n", t->hwnd, cw, ch, want ? " for the animator" : "");
+    } else if (cw != t->cw || ch != t->ch) {
         rel(t->rtv); rel(t->bb); t->rtv = t->bb = NULL;   /* (DXGI resizes only buffers nobody holds) */
-        bool sized = cw == t->cw && ch == t->ch;
-        if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(t->chain, SC_ResizeBuffers)(t->chain, bufs, cw, ch, 0, 0x40) < 0 && !sized) return false;
-        if (bufs != t->bufs) TT_TRACE("dcomp: window %p: %u buffers for the animator\n", t->hwnd, bufs);
-        t->cw = cw; t->ch = ch; t->bufs = bufs;   /* (no third buffer: the animator's present may wait for one) */
+        if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(t->chain, SC_ResizeBuffers)(t->chain, 0, cw, ch, 0, t->waitable ? 0x40 : 0) < 0) return false;
+        t->cw = cw; t->ch = ch;
     }
     if (!t->rtv) {
         vf<HRESULT (WINAPI *)(void *, UINT, const GUID *, void **)>(t->chain, SC_GetBuffer)(t->chain, 0, &IID_ID3D11Texture2D, &t->bb);
@@ -1936,9 +1945,10 @@ struct Ask { UINT sync; bool nowait, present; };   /* present: for a swapchain's
 void present_chain(Target *t, void *chain, UINT sync)
 {
     if (__atomic_add_fetch(&t->in_present, 1, __ATOMIC_ACQ_REL) > 1) __atomic_add_fetch(&overlaps, 1, __ATOMIC_RELAXED);
-    /* a frame the animator did not wait for: it takes its count all the same, or the animator's next wait would not
-     * wait (t->latency stays while this thread presents) */
-    if (t->latency && !t->by_animator && t->may == Target::YES) k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(t->latency, 0);
+    /* a frame the animator did not wait for takes its count all the same (without waiting: else it is the animator's
+     * debt), or the animator's waits would not wait. (t->latency stays while this thread presents.) */
+    if (t->latency && !t->by_animator && k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(t->latency, 0) != 0)
+        __atomic_add_fetch(&t->debt, 1, __ATOMIC_RELAXED);
     vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(chain, SC_Present)(chain, sync, 0);
     __atomic_sub_fetch(&t->in_present, 1, __ATOMIC_ACQ_REL);
 }

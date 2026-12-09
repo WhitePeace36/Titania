@@ -67,17 +67,45 @@ bool has_size(Target *t, bool *gone)
     for (int i = 0; w && i < 64; i++, w = tt_window_get(w->parent)) if (w->minimized || !w->visible) return false;
     return true;
 }
+/* t (held) has a chain from before the animator: it goes here, outside the program's context (destroying a swapchain may
+ * wait for the GPU), and the compose makes the animator's (target_chain). Busy meanwhile, as if presenting: no other
+ * thread composes, so no second swapchain on the window. */
+void animator_switch(Target *t)
+{
+    void *o[3];
+    {
+        Lock l;
+        if (t->may != Target::YES || !t->chain || t->waitable || t->presenting || t->claims || t->dead) return;
+        o[0] = t->rtv; o[1] = t->bb; o[2] = t->chain;
+        t->rtv = t->bb = t->chain = NULL;   /* (chain_dev stays for the pipe; target_chain sees no chain) */
+        t->presenting = t->by_animator = true;
+    }
+    for (int i = 0; i < 3; i++) rel(o[i]);
+    Lock l;
+    t->presenting = t->by_animator = false;
+    pthread_cond_broadcast(&idle_cv);
+}
 /* the frame at time frame for t (held), unless somebody composed it already; dev: the device the animator may use for it */
 void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
 {
     void *chain = NULL, *other = NULL;
+    animator_switch(t);
     /* its last frames still on the GPU (a program that keeps it busy): wait for one before the context is entered, not
-     * in the Present inside it, where the program's threads would wait as well. Not this frame after two refreshes. */
+     * in the Present inside it, where the program's threads would wait as well; first for those of program threads that
+     * could not take theirs. Not this frame after two refreshes. */
     HANDLE self = (HANDLE)(intptr_t)-1, wait = NULL;
     { Lock l; if (t->latency && !t->dead) k32<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("DuplicateHandle")(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */); }
-    if (wait && k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(wait, (DWORD)std::max<int64_t>(10, period / 5000)) != 0) {
-        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(wait);
-        return;
+    if (wait) {
+        int64_t until = (int64_t)tt_qpc_100ns() + std::max<int64_t>(100000, period * 2);
+        for (bool own = false; !own;) {
+            own = __atomic_load_n(&t->debt, __ATOMIC_RELAXED) <= 0;
+            int64_t left = until - (int64_t)tt_qpc_100ns();
+            if (left < 0 || k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(wait, (DWORD)(left / 10000)) != 0) {
+                k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(wait);
+                return;
+            }
+            if (!own) __atomic_sub_fetch(&t->debt, 1, __ATOMIC_RELAXED);
+        }
     }
     for (int i = 0; i < 10; i++) {   /* (not then: the program composes all the time, and those frames are animated too) */
         if (i) usleep(200);

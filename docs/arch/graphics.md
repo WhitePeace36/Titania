@@ -477,7 +477,8 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   them wait (a time to come, a hidden or minimized window: `show_window` and `send_size_move` wake it). It needs
   `ID3D11Multithread` protection, which the first animated Commit or Present turns on and leaves on; it enters the
   context, then only tries dcomp's lock, and presents before it leaves the context (having waited for a finished frame
-  before it entered: the chain's frame-latency waitable object; a third buffer once it presents a chain). Devices made
+  before it entered: from its first animation on, a target's swapchain is a new one with a frame-latency waitable object
+  and a third buffer; others stay as they were, with the device's maximum frame latency). Devices made
   `D3D11_CREATE_DEVICE_SINGLETHREADED`, programs that turn the protection off (until they turn it on again) and D3D12
   swapchains have no animator: the value of the moment at each Commit and Present. An occlusion or
   statistics query the program has open counts its quads.
