@@ -174,6 +174,9 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
     }
     return r;
 }
+/* as a program reads it from a window with subclasses (GWLP_WNDPROC): a thunk in comctl32's image, as Windows'
+ * master subclass procedure is (include/titania.h) */
+TT_IMAGE_PROCS("comctl32", wndproc_subclass, (void *)subclass_wndproc)
 static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR ref)
 {
     if (!h || !proc) return FALSE;
@@ -206,7 +209,7 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     WNDPROC_ orig = (WNDPROC_)(ansi ? swla : swl)(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
     {
         tt::ScopedLock lk(sub_lock);
-        if (!orig || orig == subclass_wndproc) {
+        if (!orig || tt_builtin_thunk_target((const void *)orig) == (const void *)subclass_wndproc) {   /* the old value reads as its image thunk */
             auto it = chains->find(h);
             if (it != chains->end() && it->second == fresh) chains->erase(it);
             pthread_cond_broadcast(&sub_cond);
