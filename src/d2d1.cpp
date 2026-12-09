@@ -170,6 +170,8 @@ UINT Device::composite_blend(UINT32 mode)
 }
 void Device::submit()
 {
+    fx_work = 0;
+    fx_bytes = 0;
     if (cmds.empty()) { bound = nullptr; return; }
     void *c = ctx;
     if (state) d3d::swap_state(ctx1, state, &prev_state);

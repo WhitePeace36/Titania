@@ -1281,6 +1281,16 @@ static void test_graph(void)
     ok(REL(chain) == 0, "a chain of 100000");
     ADDREF(b);
     ok(REL(b) == 1, "and its bitmap is free");
+    /* more GPU work than one draw may take: an error, soon */
+    Fx *many = fx(&CLSID_D2D1Composite);
+    ok(many->v->SetInputCount(many, 9000) == S_OK, "9000 inputs");
+    for (int i = 0; i < 9000; i++) many->v->SetInput(many, i, (ID2D1Image *)b, FALSE);
+    DWORD t0 = GetTickCount();
+    hr = draw_hr(many);
+    ok(hr == E_OUTOFMEMORY && GetTickCount() - t0 < 20000, "9000 passes: %#lx in %lu ms", hr, GetTickCount() - t0);
+    ok(many->v->SetInputCount(many, 8000) == S_OK && draw_hr(many) == S_OK, "8000 are drawn");
+    ok_px(3, 3, 0xff4080c0, 0, "8000 layers of one colour");
+    REL(many);
     /* another device */
     ID2D1DeviceContext *old = dc;
     ID3D11Device *dev2 = NULL;
@@ -1437,6 +1447,47 @@ static void test_lists(void)
         ok(hr == S_OK && !bad, "an effect as a brush (recorded: %d): %#lx, %d wrong pixels", recorded, hr, bad);
     }
     REL(br); REL(e); REL(l); REL(b);
+
+    /* lists of effects of lists, each drawing the one below twice: the work doubles with every level */
+    D2D1_RECT_F one = { 0, 0, 2, 2 };
+    ID2D1Image *level = square_list(one, 0, 1);
+    for (int i = 0; i < 16; i++) {
+        Fx *f = fx_on(&FX_Opacity, level);
+        ID2D1Image *n = list_begin();
+        D2D1_POINT_2F at2 = { 1, 0 };
+        ID2D1DeviceContext_DrawImage(dc, out(f), NULL, NULL, 1, 0);
+        ID2D1DeviceContext_DrawImage(dc, out(f), &at2, NULL, 1, 0);
+        list_end(n);
+        REL(f); REL(level);
+        level = n;
+    }
+    Fx *top = fx_on(&FX_Opacity, level);
+    DWORD t0 = GetTickCount();
+    hr = draw_with(out(top), 0, 0, NULL, 1, 0, NULL, 0);
+    ok(hr == E_OUTOFMEMORY && GetTickCount() - t0 < 30000, "2^16 effects below one: %#lx in %lu ms", hr, GetTickCount() - t0);
+    REL(top); REL(level);
+}
+
+/* "d2d1_effect.exe worst": how long the most work one pass may have takes (bands of 2^27 texel reads) */
+static void test_worst(void)
+{
+    ID2D1Bitmap1 *b = plain(0xffffffff, 64, 64);
+    Fx *e = fx_on(&CLSID_D2D1Morphology, b);
+    setu(e, D2D1_MORPHOLOGY_PROP_WIDTH, 100); setu(e, D2D1_MORPHOLOGY_PROP_HEIGHT, 100);
+    ID2D1RenderTarget_SetDpi(AS_RT(dc), 9600, 9600);   /* kernels of 10000 pixels: 250 samples */
+    D2D1_MATRIX_3X2_F far_m = { { { 0.0005f, 0, 0, 0.0005f, 0, 0 } } };   /* an intermediate texture of 2^24 texels */
+    draw_with(out(e), 0, 0, NULL, 1, 0, &far_m, 0);   /* the shaders compiled */
+    for (int i = 0; i < 2; i++) {
+        LARGE_INTEGER f, a, z;
+        QueryPerformanceFrequency(&f);
+        QueryPerformanceCounter(&a);
+        HRESULT hr = draw_with(out(e), 0, 0, NULL, 1, 0, &far_m, 0);   /* the readback waits for the GPU */
+        QueryPerformanceCounter(&z);
+        double ms = (z.QuadPart - a.QuadPart) * 1000.0 / f.QuadPart;
+        printf("worst: morphology 2 passes x 2^24 texels x 252 reads (64 bands): %#lx, %.0f ms, %.1f ms per band\n", hr, ms, ms / 64);
+    }
+    set_dpi(96);
+    REL(e); REL(b);
 }
 
 /* ---- what changed, what is needed ---- */
@@ -1536,6 +1587,7 @@ int main(int argc, char **argv)
     test_registry();
     test_fields();
     if (argc < 2 || strcmp(argv[1], "nogpu")) {
+        int worst = argc > 1 && !strcmp(argv[1], "worst");
         D3D_FEATURE_LEVEL fl;
         /* not linked: "nogpu" has to run without a d3d11.dll */
         PFN_D3D11_CREATE_DEVICE create = (PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(LoadLibraryA("d3d11.dll"), "D3D11CreateDevice");
@@ -1543,6 +1595,7 @@ int main(int argc, char **argv)
         ok(hr == S_OK, "D3D11CreateDevice: %#lx", hr);
         if (SUCCEEDED(hr)) {
             setup();
+            if (worst) { test_worst(); ExitProcess(0); }
             test_object();
             test_colors();
             test_two_inputs();

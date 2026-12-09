@@ -392,7 +392,15 @@ struct Fx {   /* the constants of src/d2d1_effects.hlsl */
 };
 static_assert(sizeof(Fx) == sizeof(Params));   /* they share cb_op */
 enum { CLAMP = 0, BORDER = 3 };                /* of Device::sampler */
-const double MAX_SIDE = 8192, MAX_AREA = 1 << 25;
+const double MAX_SIDE = 8192, MAX_AREA = 1 << 24;
+/* GPU work, in texel fetches. Cape Verde (GCN1, the slowest GPU this is tested on) does about 2^33 a second: a pass
+ * of at most BAND is about 15 ms, a submission of at most WORK_PER_SUBMIT 30 ms, far below amdgpu's 2 s timeout
+ * even when fetches are ten times as slow (16-bit textures, scattered reads). One top-level draw may take
+ * MAX_WORK (about 2 s in submissions of 30 ms) and MAX_PASSES; more fails with E_OUTOFMEMORY instead of
+ * hanging, also when command lists and effects nest. Textures recorded commands keep alive: MAX_PENDING. */
+const double BAND = 1u << 27, WORK_PER_SUBMIT = 1u << 28, MAX_WORK = 0x1p34;
+const UINT32 MAX_PASSES = 8192;
+const size_t MAX_PENDING = 256u << 20;
 
 bool effect_pipeline(Device *d)
 {
@@ -458,14 +466,38 @@ struct Renderer {
     void *sampler(const EffectResult &o, const EffectResult &in, UINT address) { return dev->sampler(!same_grid(o, in), address, address); }
 
     /* fx over all of o (or scissor: texels) */
+    /* the texels the shader reads for one it writes, from the same constants it gets */
+    double fetches(void *ps, const Fx &fx, bool second) const
+    {
+        if (ps == dev->ps_kernel) return 2 + (fx.op == K_MIN || fx.op == K_MAX ? fx.c[0][3] : fx.c[0][2]);
+        UINT32 n = std::min(fx.samples, 8u);
+        return (n > 1 ? n * n : fx.flags & F_CUBIC ? 16 : 1) + second;
+    }
+    /* fx over all of o (or scissor: texels); in horizontal bands when it is a lot of work */
     void pass(const EffectResult &o, void *ps, const Fx &fx, const EffectResult *in0, void *samp0, const EffectResult *in1 = nullptr, void *samp1 = nullptr,
               UINT blend = D2D1_PRIMITIVE_BLEND_COPY, const IRect *scissor = nullptr)
     {
         if (FAILED(hr) || !o.b) return;
-        if (dev->full()) dev->submit();
         int w = (int)o.b->w, ht = (int)o.b->h;
         IRect q = scissor ? IRect{ std::max(scissor->l, 0), std::max(scissor->t, 0), std::min(scissor->r, w), std::min(scissor->b, ht) } : IRect{ 0, 0, w, ht };
         if (q.l >= q.r || q.t >= q.b) return;
+        double per_texel = fetches(ps, fx, in1 && in1->b), work = per_texel * (q.r - q.l) * (q.b - q.t);
+        dev->fx_spent += work;
+        if (++dev->fx_passes > MAX_PASSES || dev->fx_spent > MAX_WORK) {
+            TT_FIXME("d2d1: an effect graph needs more than %u passes or 2^34 texel reads of the GPU: not drawn\n", MAX_PASSES);
+            hr = E_OUTOFMEMORY;
+            return;
+        }
+        int rows = (int)fmax(1, floor(BAND / (per_texel * (q.r - q.l))));
+        for (int y = q.t; y < q.b; y += rows)
+            band(o, ps, fx, in0, samp0, in1, samp1, blend, { q.l, y, q.r, std::min(y + rows, q.b) }, per_texel);
+    }
+    void band(const EffectResult &o, void *ps, const Fx &fx, const EffectResult *in0, void *samp0, const EffectResult *in1, void *samp1,
+              UINT blend, IRect q, double per_texel)
+    {
+        int w = (int)o.b->w, ht = (int)o.b->h;
+        dev->fx_charge(per_texel * (q.r - q.l) * (q.b - q.t), 0);
+        if (dev->full()) dev->submit();
         auto &t = dev->record(Device::C_TARGET, o.b->rtv);
         t.x1 = w; t.y1 = ht;
         dev->bound = nullptr;   /* whoever draws next sets its own target again */
@@ -861,8 +893,12 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
     if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) return S_OK;
     g.request(h, { region.left, region.top, region.right, region.bottom });
     if (!effect_pipeline(h.dev)) return E_FAIL;
+    Device *d = h.dev;
+    if (d->fx_depth == 0) { d->fx_spent = 0; d->fx_passes = 0; }   /* the budget of the outermost draw */
     Renderer r(h, g);
+    d->fx_depth++;
     r.run();
+    d->fx_depth--;
     Node &root = g.nodes.back();
     if (FAILED(r.hr)) { r.drop(root); return r.hr; }
     for (Node &n : g.nodes) if (n.e) { n.e->dirty.clear(); n.e->dirty_all = false; }
@@ -929,6 +965,15 @@ HRESULT effect_dirty(const EffectHost &h, Effect *e, std::vector<D2D1_RECT_F> *o
 /* ---- the pool ---- */
 enum : size_t { POOL_BYTES = 128u << 20, POOL_COUNT = 24 };
 static size_t bytes_of(const EffectPool::Tex &t) { return (size_t)t.b->w * t.b->h * (t.deep ? 8 : 4); }
+void Device::fx_charge(double fetches, size_t bytes)
+{
+    if (fx_work + fetches > WORK_PER_SUBMIT || fx_bytes + bytes > MAX_PENDING) {
+        submit();
+        d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */
+    }
+    fx_work += fetches;
+    fx_bytes += bytes;
+}
 Bitmap *EffectPool::take(Device *dev, UINT32 w, UINT32 h, bool deep, HRESULT *hr)
 {
     for (size_t i = free.size(); i-- > 0;)
@@ -940,6 +985,7 @@ Bitmap *EffectPool::take(Device *dev, UINT32 w, UINT32 h, bool deep, HRESULT *hr
         }
     Bitmap *b = nullptr;
     D2D1_PIXEL_FORMAT pf = { deep ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
+    dev->fx_charge(0, (size_t)w * h * (deep ? 8 : 4));   /* textures the pool gives up stay alive until a submit */
     *hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, 96, 96, D2D1_BITMAP_OPTIONS_TARGET, &b);
     return SUCCEEDED(*hr) ? b : nullptr;
 }

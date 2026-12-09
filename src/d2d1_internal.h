@@ -633,6 +633,15 @@ struct Device final : tt::Com<Device, ID2D1Device1> {
     int replay_depth = 0;                /* command lists being drawn from inside each other */
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
+    /* Effects (src/d2d1_effect_render.cpp): texel fetches and bytes of new textures recorded since the last submit;
+     * past their limits the batch is submitted and flushed, so that no GPU submission comes near the kernel's
+     * timeout (amdgpu: 2 s, then the GPU is reset for the whole desktop). The budget of one top-level effect draw: */
+    double fx_work = 0;
+    size_t fx_bytes = 0;
+    void fx_charge(double fetches, size_t bytes);
+    int fx_depth = 0;                    /* effect graphs being drawn inside each other (lists, brushes) */
+    double fx_spent = 0;                 /* by the outermost one: fetches and passes */
+    UINT32 fx_passes = 0;
     /* glyph atlas (shelf packed; emptied when full) and the instance buffer of glyph quads */
     void *atlas = nullptr, *atlas_srv = nullptr, *gbuf = nullptr, *gbuf_srv = nullptr;
     int shelf_x = 0, shelf_y = 0, shelf_h = 0;
