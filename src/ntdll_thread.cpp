@@ -502,11 +502,19 @@ static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
     KeepLastError keep;
     return tt_(h, (DWORD)code) ? ST_SUCCESS : last_status();
 }
+/* TITANIA_DEBUG=2: which parts of the context a program asks for or sets (ctx: probed) */
+static TT_TRACE_NI void trace_context_flags(const char *fn, HANDLE h, const void *ctx)
+{
+    DWORD f;
+    memcpy(&f, (const uint8_t *)ctx + offsetof(CONTEXT, ContextFlags), sizeof f);
+    tt_log("%s(%p, %p): ContextFlags=%#x\n", fn, h, ctx, (unsigned)f);
+}
 static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx)
 {
     if (probe_ctx) {
         NTSTATUS pst = 0;
         if (!tt_probe_write_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
+        if (__builtin_expect(tt_debug >= 2, 0)) trace_context_flags("NtGetContextThread", h, ctx);
     } else if (!ctx) {
         return ST_ACCESS_VIOLATION;
     }
@@ -534,6 +542,7 @@ static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe
     if (probe_ctx) {
         NTSTATUS pst = 0;
         if (!tt_probe_read_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
+        if (__builtin_expect(tt_debug >= 2, 0)) trace_context_flags("NtSetContextThread", h, ctx);
     } else if (!ctx) {
         return ST_ACCESS_VIOLATION;
     }

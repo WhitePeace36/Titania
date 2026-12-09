@@ -785,8 +785,9 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     }
     if (!p) {
-        if (by_name) TT_TRACE("GetProcAddress(%s, %s) -> NULL\n", mod_name, name);
-        else TT_TRACE("GetProcAddress(%s, #%u) -> NULL\n", mod_name, (unsigned)(uintptr_t)name);
+        const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
+        if (by_name) TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, mod_name, name);
+        else TT_TRACE("GetProcAddress(%s%s, #%u) -> NULL\n", null_h, mod_name, (unsigned)(uintptr_t)name);
         tt_set_last_error(ERROR_PROC_NOT_FOUND);
     }
     return p;

@@ -1324,13 +1324,17 @@ static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
         return TRUE;
     }
     extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
-    return tt_thread_context(h, c, false);
+    BOOL ok = tt_thread_context(h, c, false);
+    if (__builtin_expect(tt_debug >= 2, 0)) tt_log("GetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
+    return ok;
 }
 static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
 {
     extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
     if (h == (HANDLE)(LONG_PTR)-2 && c && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
-    return tt_thread_context(h, (CONTEXT *)c, true);
+    BOOL ok = tt_thread_context(h, (CONTEXT *)c, true);
+    if (__builtin_expect(tt_debug >= 2, 0) && c) tt_log("SetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
+    return ok;
 }
 /* The rights asked for (bug: every handle could do everything). None at all: ERROR_ACCESS_DENIED (SeAccessCheck grants
  * nothing for an empty mask; bug: OpenProcess(0) gave a handle). Mandatory integrity as Windows labels processes
