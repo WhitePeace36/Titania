@@ -776,7 +776,6 @@ bool tt_user32::sync_backend(tt_window *w)
 
 /* ------------------------------------------------------------------ CreateWindow */
 
-void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a minimized window wait for this */
 void tt_user32::send_size_move(tt_window *w)
 {
     w->frame_dirty = false;

@@ -1,7 +1,7 @@
 /* dcomp.cpp's animator: a thread that composes the targets in which something moves, once per frame of the clock
  * GetFrameStatistics shows. It is there only while a value moves (or will): started by the Commit or Present that
  * composed an animation, gone with the last one. It sleeps while all of them wait: for a time to come, or for their
- * window to be restored.
+ * window to be restored or shown.
  *
  * Which thread may compose? A compose uses the content device's immediate context, which belongs to the program's
  * rendering thread. On Windows DWM composes in another process, so a program may animate and never call us again,
@@ -26,11 +26,15 @@ enum { DEV_GetCreationFlags = 38 };
 bool animator_runs;
 uint64_t animator_turns;      /* test hook */
 uint32_t animator_calls;      /* a futex, and not a condition variable: window code calls without our lock */
+bool animator_sleeps;         /* it is (about to be) in the futex wait: only then a wake-up needs the syscall */
+/* after a change the animator must see. No lost wake-up: it reads the count before it looks at the targets and windows,
+ * so a change it missed has its add after that read. That add is either before its store of animator_sleeps (seq_cst
+ * order), and the futex wait finds the count changed, or after it, and the load below sees the flag. */
 void wake_animator()
 {
     if (!__atomic_load_n(&animator_runs, __ATOMIC_SEQ_CST)) return;
     __atomic_add_fetch(&animator_calls, 1, __ATOMIC_SEQ_CST);
-    tt_futex_wake(&animator_calls, 1);
+    if (__atomic_load_n(&animator_sleeps, __ATOMIC_SEQ_CST)) tt_futex_wake(&animator_calls, 1);
 }
 /* under the lock, on a thread of the program that composed t (or could not yet) with dev's context c: the animator goes on from here */
 void animate(Target *t, void *dev, Ctx &c)
@@ -52,13 +56,14 @@ void animate(Target *t, void *dev, Ctx &c)
     if (animator_runs) wake_animator();
     else __atomic_store_n(&animator_wanted, true, __ATOMIC_RELAXED);
 }
-/* whether t's window can show anything; *gone: never again */
+/* whether t's window can show anything (shown, not minimized, a client area); *gone: never again. show_window and
+ * send_size_move wake the animator when that changes */
 bool has_size(Target *t, bool *gone)
 {
     tt_window *w = tt_window_get(t->hwnd);
     *gone = !w || w->destroyed;
     if (*gone || w->client.right <= w->client.left || w->client.bottom <= w->client.top) return false;
-    for (int i = 0; w && i < 64; i++, w = tt_window_get(w->parent)) if (w->minimized) return false;
+    for (int i = 0; w && i < 64; i++, w = tt_window_get(w->parent)) if (w->minimized || !w->visible) return false;
     return true;
 }
 /* the frame at time frame for t (held), unless somebody composed it already; dev: the device the animator may use for it */
@@ -118,7 +123,9 @@ WINAPI DWORD animator_main(void *)
             int64_t wait = 0;
             if (next != never) wait = std::min<int64_t>(std::max<int64_t>(st.last + (next - st.next + period - 1) / period * period - st.now, 10000), 36000000000);
             struct timespec ts = { (time_t)(wait / 10000000), (long)(wait % 10000000 * 100) };
+            __atomic_store_n(&animator_sleeps, true, __ATOMIC_SEQ_CST);
             tt_futex_wait(&animator_calls, calls, wait ? &ts : NULL);
+            __atomic_store_n(&animator_sleeps, false, __ATOMIC_RELAXED);
             pthread_mutex_lock(&lock);
             continue;
         }

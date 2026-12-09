@@ -1182,6 +1182,25 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         printf("Present inside Enter/Leave: %.1f ms at worst\n", worst * 1000);
         CHECK(slow <= 1);   /* (a busy machine) */
     }
+    {   /* Presents inside Enter while a Commit of another thread waits for that context: the fairness wait for it (2 ms) runs out
+         * once, not at every Present */
+        Watch w("Presents inside Enter beside a Commit that waits for the context");
+        struct Late { IDCompositionDesktopDevice *d; IDCompositionVisual2 *root; static DWORD WINAPI main(void *p) { Late *l = (Late *)p; l->root->SetOffsetY(1.0f); return (DWORD)l->d->Commit(); } } late = { d, o.root };
+        mt->Enter();
+        CHECK_HR(sc->Present(0, 0), S_OK);   /* this thread presented last */
+        long long n = hook_fn(8);
+        HANDLE th = CreateThread(NULL, 0, Late::main, &late, 0, NULL);
+        Sleep(50);   /* (it waits for the context now) */
+        for (int i = 0; i < 20; i++) CHECK_HR(sc->Present(0, 0), S_OK);
+        long long waits = hook_fn(8) - n;
+        mt->Leave();
+        DWORD rc = 1;
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &rc) && rc == S_OK);
+        CloseHandle(th);
+        printf("Presents inside Enter beside a waiting Commit: %lld fairness waits ran out\n", waits);
+        CHECK(waits <= 1);   /* (20 when it waited at every Present) */
+        CHECK_HR(o.root->SetOffsetY(0.0f), S_OK); CHECK_HR(d->Commit(), S_OK);
+    }
     {   /* the target goes while the animator is at it: the window and the root are free at once */
         Watch w("targets released during an animation");
         for (int i = 0; i < 100; i++) {
@@ -1225,24 +1244,34 @@ static void test_animation_locks(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID
         CHECK(cpu < wall / 2);
         CHECK(left_edge(10) == 77);
     }
-    {   /* minimized: no frames, no turns; what the animation came to is there after the restore */
-        CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->End(0.5, 120), S_OK);
-        ShowWindow(o.w, SW_MINIMIZE);
+    /* minimized or hidden: no frames, no turns; what the animation came to is there after the restore or show, on every way
+     * there (a compositor's focus restores with SC_RESTORE as well) */
+    static const struct Way { const char *what; void (*away)(HWND); void (*back)(HWND); } ways[] = {
+        { "minimized", [](HWND h) { ShowWindow(h, SW_MINIMIZE); }, [](HWND h) { ShowWindow(h, SW_RESTORE); } },
+        { "minimized, SC_RESTORE", [](HWND h) { ShowWindow(h, SW_MINIMIZE); }, [](HWND h) { SendMessageW(h, WM_SYSCOMMAND, SC_RESTORE, 0); } },
+        { "hidden", [](HWND h) { ShowWindow(h, SW_HIDE); }, [](HWND h) { ShowWindow(h, SW_SHOW); } },
+        { "hidden, SetWindowPos", [](HWND h) { SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_HIDEWINDOW); },
+          [](HWND h) { SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW); } },
+    };
+    for (int k = 0; k < 4; k++) {
+        const Way &way = ways[k];
+        CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(0, 0, 100, 0, 0), S_OK); CHECK_HR(a->End(0.5, 120 + k), S_OK);
+        way.away(o.w);
         pump(100);
         CHECK_HR(o.v->SetOffsetX(a), S_OK);
         CHECK_HR(d->Commit(), S_OK);
         pump(100);
         long long n = frames(), turns = hook_fn(7);
         LARGE_INTEGER t0 = qpc(); double c0 = cpu_seconds();
-        pump(1000);
+        pump(k ? 400 : 1000);
         double wall = seconds(t0, qpc()), cpu = cpu_seconds() - c0;
-        printf("minimized: %lld turns of the animator, %.0f ms of CPU time in %.0f ms\n", hook_fn(7) - turns, cpu * 1000, wall * 1000);
+        printf("%s: %lld turns of the animator, %.0f ms of CPU time in %.0f ms\n", way.what, hook_fn(7) - turns, cpu * 1000, wall * 1000);
         CHECK(frames() == n && hook_fn(7) - turns <= 5 && hook_fn(5) == 1);
         CHECK(cpu < wall / 2);
-        ShowWindow(o.w, SW_RESTORE);
+        way.back(o.w);
         CHECK(animator_gone());
         CHECK(frames() > n);
-        CHECK(left_edge(10) == 120);
+        if (left_edge(10) != 120 + k) { printf("FAIL: %s: left edge %d after the way back\n", way.what, left_edge(10)); fails++; }
     }
     CHECK((hook_fn(1) >> 32) == 0);
     a->Release(); sc->Release(); mt->Release();

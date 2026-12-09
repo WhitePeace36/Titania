@@ -700,6 +700,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (show != was) window_event(show ? EVENT_OBJECT_SHOW_ : EVENT_OBJECT_HIDE_, w);
     /* not a window created or shown minimized: a compositor may focus that one as it maps it */
     w->restore_on_focus = w->minimized && (was_min ? w->restore_on_focus : was);
+    if (show != was || w->minimized != was_min) tt_dcomp_window_changed();   /* (every path that hides, shows, minimizes or restores comes here) */
     bool size_needed = w->minimized != was_min;
     if (w->minimized != was_min)   /* bug 282: Unity waits for SIZE_RESTORED after a minimize */
         window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);

@@ -474,11 +474,12 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   are in here) is written there.
 - The animator (`src/dcomp_animator.inc`, reasoning there): a thread that composes the moving targets once per vblank,
   skipping frames the program's own presents composed. It exists only while something moves, and sleeps while all of
-  them wait (a time to come, a minimized window: `send_size_move` wakes it). It needs `ID3D11Multithread`
-  protection, which the first animated Commit or Present turns on and leaves on; it enters the context, then only tries
-  dcomp's lock, and presents before it leaves the context. Devices made `D3D11_CREATE_DEVICE_SINGLETHREADED`, programs
-  that turn the protection off (until they turn it on again) and D3D12 swapchains have no animator: the value of the
-  moment at each Commit and Present. An occlusion or statistics query the program has open counts its quads.
+  them wait (a time to come, a hidden or minimized window: `show_window` and `send_size_move` wake it). It needs
+  `ID3D11Multithread` protection, which the first animated Commit or Present turns on and leaves on; it enters the
+  context, then only tries dcomp's lock, and presents before it leaves the context. Devices made
+  `D3D11_CREATE_DEVICE_SINGLETHREADED`, programs that turn the protection off (until they turn it on again) and D3D12
+  swapchains have no animator: the value of the moment at each Commit and Present. An occlusion or
+  statistics query the program has open counts its quads.
 - A target the program releases leaves its window, root and contents at once; threads that hold it free the memory.
 - Test hook: `TitaniaDcompTest` (with `TITANIA_TEST_HOOKS=1`) keeps a copy of each composed frame and reads its pixels.
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).

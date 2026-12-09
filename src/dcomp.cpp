@@ -1226,6 +1226,7 @@ struct Target final : Obj<IDCompTarget> {
      * wait (DO_NOT_WAIT, or the wait timed out), done by the presenting thread after its present. */
     bool presenting = false, pending = false;
     int claims = 0; pthread_t last = {};   /* threads that wait to compose it or are on their way to the context; who presented it last */
+    bool unheard = false;   /* last waited for a claim in vain: no more waits until another thread composed */
     /* the animator (dcomp_animator.inc): whether it may use the device adev (referenced). ASK: not asked yet, OFF: the
      * program turned the protection off, so it is the one to turn it on again */
     void *adev = NULL; enum { NEVER, ASK, OFF, YES } may = NEVER;
@@ -1907,8 +1908,9 @@ void animate(Target *t, void *dev, Ctx &c);
  * has entered); one that cannot wait leaves its compose to the presenting thread (pending): deferred, not dropped. The
  * animator is waited for in any case: it presents with the context entered, so this thread has not, and it is quick.
  * The thread that presented last lets one that waits (claims) go first: else one that presents all the time is always
- * back before the other one woke up. But only for 2 ms: that one may be waiting for the context this thread entered. */
-uint64_t waited, overlaps;   /* test hook: waits for another thread's present; presents of one target at once (must stay 0) */
+ * back before the other one woke up. But only for 2 ms: that one may be waiting for the context this thread entered (a
+ * Present inside Enter), and then not again until another thread composed (unheard): not 2 ms on every Present. */
+uint64_t waited, overlaps, unheard_waits;   /* test hook: waits for another thread's present; presents of one target at once (must stay 0) */
 struct Ask { UINT sync; bool nowait, present; };   /* present: for a swapchain's Present, not a Commit */
 void present_chain(Target *t, void *chain, UINT sync)
 {
@@ -1927,7 +1929,7 @@ template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, boo
         {
             Ctx c(dev);
             Lock l;
-            if (claimed) { claimed = false; t->claims--; pthread_cond_broadcast(&idle_cv); }
+            if (claimed) { claimed = false; t->claims--; pthread_cond_broadcast(&idle_cv); if (!pthread_equal(t->last, pthread_self())) t->unheard = false; }
             if (t->dead || !pick(t)) {}
             else if (!t->presenting) {
                 out = compose_with(t, dev, c, &other);
@@ -1956,9 +1958,11 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
         void *dev;
         {
             Lock l;
-            if (t->claims && !a.nowait && pthread_equal(t->last, pthread_self())) {
+            if (t->claims && !a.nowait && !t->unheard && pthread_equal(t->last, pthread_self())) {
                 struct timespec first = in_ms(2);
                 while (t->claims && !t->presenting && !t->dead && !pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &first)) {}
+                t->unheard = t->claims && !t->presenting && !t->dead;
+                unheard_waits += t->unheard;
             }
             t->claims++;
             while (t->presenting && !t->dead && !late && (!a.nowait || t->by_animator)) {
@@ -2298,7 +2302,8 @@ void tt_dcomp_attach(void)
 void tt_dcomp_window_changed(void) { wake_animator(); }
 
 /* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
- * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often it looked what to do; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
+ * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often
+ * it looked what to do; 8: fairness waits that ran out (2 ms); 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
 static WINAPI int64_t tt_TitaniaDcompTest(int what)
 {
     const char *v = getenv("TITANIA_TEST_HOOKS");
@@ -2308,6 +2313,7 @@ static WINAPI int64_t tt_TitaniaDcompTest(int what)
     if (what == 7) return (int64_t)animator_turns;
     if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
     if (what == 5) return animator_runs;
+    if (what == 8) return (int64_t)unheard_waits;
     if (what == 3 || what == 4 || what == 6) { capturing = what == 3; if (what == 4) { rel(shot); shot = NULL; } return 0; }
     if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); return 0; }
     if (what == 2) return (int64_t)__atomic_load_n(&d12_made, __ATOMIC_RELAXED);

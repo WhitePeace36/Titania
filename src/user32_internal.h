@@ -25,6 +25,8 @@
 #include <algorithm>
 #include <vector>
 
+void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, minimized or empty window wait for this */
+
 /* messages */
 #define WM_NULL 0x0000
 #define WM_CREATE 0x0001
