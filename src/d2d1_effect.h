@@ -149,6 +149,7 @@ struct EffectHost {
     bool pixels;                           /* the unit mode: properties and bitmaps are in pixels, not in DIPs */
     bool linear = false;                   /* the target stores linear light: so do the colours in the graph */
     EffectPool *pool = nullptr;
+    const Bitmap *target = nullptr;        /* what is drawn into: not an input */
     EffectHost(Device *d, float dx, float dy, bool px) : dev(d), dpix(dx), dpiy(dy), pixels(px) {}
     double sx() const { return pixels ? 1 : dpix / 96.0; }
     double sy() const { return pixels ? 1 : dpiy / 96.0; }

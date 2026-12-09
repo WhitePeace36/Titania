@@ -262,7 +262,11 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   shader (`ps_fx`); blurs and morphology are passes of `ps_kernel`. A large deviation is blurred on a smaller copy. Textures are BGRA8, or RGBA16F for
   linear targets, deep inputs and `Precision`; they come from a pool per context (128 MB, unused ones go after two frames), and
   a part too big for one is drawn coarser. Walks over a graph are iterative; a circle is `D2DERR_CYCLIC_GRAPH`
-  when it is drawn. Command lists and the brushes in them keep a copy of the graph as it was. `Cached` and `Sharpness` are only stored. Unknown and missing effects (turbulence, lighting,
+  when it is drawn. Command lists and the brushes in them keep a copy of the graph as it was. `Cached` and `Sharpness` are only stored. An input that is infinite where a perspective
+  shows it up to the horizon, or the whole of an infinite input a border repeats, is drawn into a texture of at most 2^24 texels for
+  +-2^31 pixels: very coarse (shortcut). GPU work is counted per pass in texel reads (`Device::fx_charge`): 2^28 per submission, then
+  submit and flush (amdgpu resets the GPU for the whole desktop after 2 s), bands of 2^27, 2^34 and 8192 passes per top-level draw
+  (more: `E_OUTOFMEMORY`); shader loops have fixed bounds. Bitmaps below a colour management effect keep their encoding (lists do not). Unknown and missing effects (turbulence, lighting,
   convolve, histogram, the photo effects, custom ones) are `D2DERR_EFFECT_IS_NOT_REGISTERED`; ICC profiles count as sRGB (FIXME). Tested in `tests/d2d1_effect.c`.
 - **Interface versions**: `ID2D1Factory2`, `ID2D1Device1`, `ID2D1DeviceContext1`. Geometry realisations hold the geometry and stroke and are
   drawn through the mask cache. `QueryInterface` refuses the next versions because most of their methods are missing.

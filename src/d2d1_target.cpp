@@ -1465,7 +1465,7 @@ template <class I> struct RTFront : I {
 struct ContextHost final : EffectHost {
     RT *r;
     explicit ContextHost(RT *rt) : EffectHost(rt->dev, rt->dpix, rt->dpiy, rt->unit == D2D1_UNIT_MODE_PIXELS), r(rt)
-    { linear = r->target && fmt_linear(r->target->pf.format); pool = &r->effects; }
+    { linear = r->target && fmt_linear(r->target->pf.format); pool = &r->effects; target = r->target; }
     HRESULT leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky) override;
 };
 template <class I> struct DCFront : RTFront<I> {
@@ -1744,7 +1744,11 @@ template <class I> struct DCFront : RTFront<I> {
             else hr = effect_bounds(h, e, &box);
             box = bounds_of(world, box);
         }
-        if (FAILED(hr)) { r->set_error(hr); return; }
+        if (FAILED(hr)) {
+            if (res.b) r->effects.give(res.b, res.deep);
+            r->set_error(hr);
+            return;
+        }
         auto draw = [&] {
             if (!res.b || !(d.left < d.right && d.top < d.bottom)) return;
             r->xf = world;

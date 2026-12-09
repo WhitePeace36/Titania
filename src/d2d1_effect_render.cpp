@@ -296,8 +296,10 @@ struct Graph {
         struct Step { Effect *e; std::vector<int> in; };
         std::vector<Step> stack;
         std::unordered_map<const void *, int> seen;   /* -1: on the stack */
+        /* objects of another factory are under another lock, even on the same D3D device */
+        auto domain = [&](const Device *d) { return d->factory != dev->factory ? D2DERR_WRONG_FACTORY : d->dev != dev->dev ? D2DERR_WRONG_RESOURCE_DOMAIN : S_OK; };
         auto enter = [&](Effect *e) -> HRESULT {
-            if (e->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+            if (HRESULT bad = domain(e->dev)) return bad;
             seen[e] = -1;
             stack.push_back({ e, {} });
             return S_OK;
@@ -340,7 +342,7 @@ struct Graph {
                 s.in.push_back(it->second);
             } else if (child) hr = enter(child);
             else {
-                if ((n.bmp ? n.bmp->dev : n.list->dev)->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+                if (HRESULT bad = domain(n.bmp ? n.bmp->dev : n.list->dev)) return bad;
                 if (n.list) hr = n.list->usable();
                 seen[key] = (int)nodes.size();
                 s.in.push_back((int)nodes.size());
@@ -911,6 +913,7 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
     HRESULT hr = g.build(e, h.dev);
     if (SUCCEEDED(hr)) hr = g.measure(h);
     if (FAILED(hr)) return hr;
+    for (const Node &n : g.nodes) if (n.bmp && n.bmp == h.target) return D2DERR_BITMAP_BOUND_AS_TARGET;
     if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) return S_OK;
     if (!(h.sx() > 0 && h.sy() > 0 && isfinite(h.sx()) && isfinite(h.sy()))) return S_OK;   /* SetDpi takes infinity */
     g.request(h, { region.left, region.top, region.right, region.bottom });

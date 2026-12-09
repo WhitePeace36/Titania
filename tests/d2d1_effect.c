@@ -1330,6 +1330,33 @@ static void test_graph(void)
         ok(hr == WRONG_DOMAIN, "an effect of another device: %#lx", hr);
         REL(other); REL(dc2); REL(d2); IDXGIDevice_Release(xd); ID3D11DeviceContext_Release(ctx2); ID3D11Device_Release(dev2);
     }
+    /* another factory on the same D3D11 device: its objects are under another lock */
+    ID2D1Factory1 *f2 = NULL;
+    hr = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &IID_ID2D1Factory1, NULL, (void **)&f2);
+    if (SUCCEEDED(hr)) {
+        IDXGIDevice *xd = NULL;
+        ID2D1Device *d3 = NULL;
+        ID2D1DeviceContext *dc3 = NULL;
+        ID3D11Device_QueryInterface(dev, &IID_IDXGIDevice, (void **)&xd);
+        ID2D1Factory1_CreateDevice(f2, xd, &d3);
+        ID2D1Device_CreateDeviceContext(d3, 0, &dc3);
+        dc = dc3;
+        Fx *foreign = fx_on(&FX_Opacity, b);
+        dc = old;
+        Fx *mine = fx_on(&FX_Opacity, out(foreign));
+        hr = draw_hr(mine);
+        ok(hr == (HRESULT)0x88990012, "an effect of another factory as an input: %#lx", hr);
+        hr = draw_hr(foreign);
+        ok(hr == (HRESULT)0x88990012, "an effect of another factory: %#lx", hr);
+        hr = ID2D1DeviceContext_GetImageLocalBounds(dc, out(mine), &r);
+        ok(hr == (HRESULT)0x88990012, "its bounds: %#lx", hr);
+        REL(mine); REL(foreign); REL(dc3); REL(d3); IDXGIDevice_Release(xd); REL(f2);
+    }
+    /* the bitmap drawn into is no input */
+    Fx *self = fx_on(&FX_Opacity, target);
+    hr = draw_hr(self);
+    ok(hr == (HRESULT)0x88990025, "the target as an input: %#lx", hr);
+    REL(self);
     REL(b);
 }
 
