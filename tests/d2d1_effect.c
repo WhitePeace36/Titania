@@ -1568,6 +1568,15 @@ static float half_to_float(UINT16 h)
     float f = e ? ldexpf(1 + (h & 1023) / 1024.f, e - 15) : ldexpf((h & 1023) / 1024.f, -14);
     return h & 0x8000 ? -f : f;
 }
+static float half_to_float(UINT16 h);
+static UINT16 float_to_half(float f)   /* for normal numbers in range */
+{
+    UINT32 u;
+    memcpy(&u, &f, 4);
+    if (!(u & 0x7fffffff)) return 0;
+    int e = (int)(u >> 23 & 255) - 127 + 15;
+    return (UINT16)((u >> 16 & 0x8000) | e << 10 | ((u >> 13) & 1023)) + ((u >> 12) & 1);
+}
 static void test_linear_target(void)
 {
     D3D11_TEXTURE2D_DESC d = { 16, 16, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0 };
@@ -1582,12 +1591,17 @@ static void test_linear_target(void)
     HRESULT hr = ID2D1DeviceContext_CreateBitmapFromDxgiSurface(dc, surf, &bp, &tb);
     ok(hr == S_OK, "a float target: %#lx", hr);
     ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)tb);
-    Fx *e = fx_on(&FX_Opacity, b), *flood = fx(&CLSID_D2D1Flood);
+    Fx *e = fx_on(&FX_Opacity, b), *flood = fx(&CLSID_D2D1Flood), *cm = fx_on(&CLSID_D2D1ColorManagement, b);
     setv(flood, 0, 4, 2, 0.5f, 1, 4);   /* brighter than white */
-    for (int k = 0; k < 2; k++) {
+    ID2D1ColorContext *srgb_cc = NULL, *scrgb_cc = NULL;
+    ID2D1DeviceContext_CreateColorContext(dc, D2D1_COLOR_SPACE_SRGB, NULL, 0, &srgb_cc);
+    ID2D1DeviceContext_CreateColorContext(dc, D2D1_COLOR_SPACE_SCRGB, NULL, 0, &scrgb_cc);
+    set(cm, D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, &srgb_cc, sizeof srgb_cc);
+    set(cm, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, &scrgb_cc, sizeof scrgb_cc);
+    for (int k = 0; k < 3; k++) {
         ID2D1RenderTarget_BeginDraw(AS_RT(dc));
         ID2D1RenderTarget_Clear(AS_RT(dc), NULL);
-        ID2D1DeviceContext_DrawImage(dc, out(k ? flood : e), NULL, NULL, 1, 0);
+        ID2D1DeviceContext_DrawImage(dc, out(k == 2 ? cm : k ? flood : e), NULL, NULL, 1, 0);
         hr = ID2D1RenderTarget_EndDraw(AS_RT(dc), NULL, NULL);
         ok(hr == S_OK, "EndDraw: %#lx", hr);
         ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)s, (ID3D11Resource *)t);
@@ -1598,11 +1612,38 @@ static void test_linear_target(void)
             for (int i = 0; i < 4; i++) v[i] = half_to_float(p[i]);
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)s, 0);
         }
-        double w[2][4] = { { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 }, { 4, 2, 0.5, 1 } };
-        for (int i = 0; i < 4; i++) ok(fabs(v[i] - w[k][i]) < 0.005, "%s on a linear target, channel %d: %g, want %g", k ? "flood" : "a bitmap", i, v[i], w[k][i]);
+        /* colour management converts once: not the bitmap for the target first */
+        double w[3][4] = { { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 }, { 4, 2, 0.5, 1 }, { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 } };
+        static const char *what[3] = { "a bitmap", "flood", "sRGB to scRGB" };
+        for (int i = 0; i < 4; i++) ok(fabs(v[i] - w[k][i]) < 0.005, "%s on a linear target, channel %d: %g, want %g", what[k], i, v[i], w[k][i]);
     }
-    REL(e); REL(flood);
+    REL(e); REL(flood); REL(cm);
     ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
+    /* on an 8-bit target: a 16-bit bitmap through colour management, and brighter than white through opacity */
+    static UINT16 half[4 * 4 * 4];
+    for (int i = 0; i < 16; i++) { half[i * 4] = half[i * 4 + 1] = half[i * 4 + 2] = float_to_half((float)lin(0x80 / 255.)); half[i * 4 + 3] = float_to_half(1); }
+    D2D1_BITMAP_PROPERTIES1 hp = { { DXGI_FORMAT_R16G16B16A16_FLOAT, D2D1_ALPHA_MODE_PREMULTIPLIED }, 96, 96, D2D1_BITMAP_OPTIONS_NONE, NULL };
+    D2D1_SIZE_U four = { 4, 4 };
+    ID2D1Bitmap1 *hb = NULL;
+    hr = dc->lpVtbl->CreateBitmap(dc, four, half, 32, &hp, &hb);
+    ok(hr == S_OK, "a 16-bit bitmap: %#lx", hr);
+    cm = fx_on(&CLSID_D2D1ColorManagement, hb);
+    set(cm, D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, &scrgb_cc, sizeof scrgb_cc);
+    set(cm, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, &srgb_cc, sizeof srgb_cc);
+    draw_at(cm, 0, 0);
+    ok_px(1, 1, 0xff808080, 1, "scRGB to sRGB on an 8-bit target");
+    REL(cm); REL(hb);
+    /* 16 bits stay 16 below an effect: 3.3 of 255 times 16 is 53, not 3 times 16 */
+    UINT16 dark = float_to_half((float)(3.3 / 255 / 12.92));
+    for (int i = 0; i < 16; i++) { half[i * 4] = half[i * 4 + 1] = half[i * 4 + 2] = dark; half[i * 4 + 3] = float_to_half(1); }
+    hr = dc->lpVtbl->CreateBitmap(dc, four, half, 32, &hp, &hb);
+    e = fx_on(&CLSID_D2D1LinearTransfer, hb);
+    for (int i = 0; i < 3; i++) setf(e, i * 3 + 1, 16);
+    draw_at(e, 0, 0);
+    double v16 = srgb(half_to_float(dark)) * 16;
+    C bright = { v16, v16, v16, 1 };
+    ok_px(1, 1, dword(bright), 1, "a dark 16-bit bitmap made 16 times as bright");
+    REL(e); REL(hb); REL(srgb_cc); REL(scrgb_cc);
     REL(tb); REL(b); IDXGISurface_Release(surf); ID3D11Texture2D_Release(s); ID3D11Texture2D_Release(t);
 }
 

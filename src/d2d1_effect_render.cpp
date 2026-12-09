@@ -285,6 +285,7 @@ struct Node {
     int users = 0;                /* that have not been drawn yet */
     EffectResult res;
     bool deep = false;
+    bool raw = false;             /* below a colour management effect: bitmaps keep their own encoding, it converts */
     bool leaf() const { return !e; }
 };
 struct Graph {
@@ -351,6 +352,9 @@ struct Graph {
     HRESULT measure(const EffectHost &h)
     {
         std::vector<Box> in;
+        for (size_t k = nodes.size(); k-- > 0;)
+            if (const Effect *e = nodes[k].e)
+                for (int i : nodes[k].in) nodes[i].raw |= nodes[k].raw || e->desc.kind == FX_COLOR_MANAGEMENT;
         for (Node &n : nodes) {
             n.deep = h.linear;
             if (n.e) {
@@ -359,6 +363,8 @@ struct Graph {
                 if (UINT32 p = n.e->precision()) n.deep = p >= 3;   /* more than 8 bits per channel */
                 n.bounds = output_bounds(h, *n.e, in);
             } else if (n.bmp) {
+                /* 16 bits per channel stay so (also linear light that is not converted) */
+                n.deep |= n.bmp->pf.format == FMT_RGBA16F || (n.raw && fmt_linear(n.bmp->pf.format));
                 n.bounds = h.pixels ? Box{ 0, 0, (double)n.bmp->w, (double)n.bmp->h }
                                     : Box{ 0, 0, (double)n.bmp->w * h.dpix / n.bmp->dpix, (double)n.bmp->h * h.dpiy / n.bmp->dpiy };
             } else if (n.list) {
@@ -802,7 +808,8 @@ struct Renderer {
         if (Bitmap *b = n.bmp) {
             if (!b->srv) { hr = D2DERR_INVALID_CALL; return; }
             double kx = h.pixels ? 1 : b->dpix / h.dpix, ky = h.pixels ? 1 : b->dpiy / h.dpiy;
-            if (b->pf.alphaMode != D2D1_ALPHA_MODE_IGNORE && (b->pf.format == DXGI_FORMAT_A8_UNORM_ || fmt_linear(b->pf.format) == h.linear)) {
+            bool own = fmt_linear(b->pf.format);
+            if (b->pf.alphaMode != D2D1_ALPHA_MODE_IGNORE && (n.raw || b->pf.format == DXGI_FORMAT_A8_UNORM_ || own == h.linear)) {
                 o.b = b;   /* as it is */
                 o.kx = kx; o.ky = ky;
                 return;
@@ -810,6 +817,7 @@ struct Renderer {
             /* the needed part, with the bitmap's own pixels */
             Box t = cut(outward({ n.need.l * kx, n.need.t * ky, n.need.r * kx, n.need.b * ky }), { 0, 0, (double)b->w, (double)b->h });
             o = texture({ t.l / kx, t.t / ky, t.r / kx, t.b / ky }, kx, ky, n.deep);
+            if (o.b && n.raw) o.b->pf.format = own ? (UINT32)FMT_RGBA16F : (UINT32)DXGI_FORMAT_B8G8R8A8_UNORM_;   /* drawn without converting */
         } else o = texture_for(n.need, n.deep);
         if (o.b) hr = h.leaf(n.bmp ? (ID2D1Image *)n.bmp : n.list, o.b, o.x, o.y, o.kx, o.ky);
     }
