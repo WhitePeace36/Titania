@@ -2163,7 +2163,7 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     tt_builtin_dos_header(b);
     IMAGE_NT_HEADERS_N *nt = builtin_nt(b);
     nt->Signature = 0x4550; nt->FileHeader.Machine = PE_MACHINE;
-    nt->FileHeader.TimeDateStamp = 0x5F6B2000u;
+    nt->FileHeader.TimeDateStamp = TT_BUILTIN_TIMESTAMP;   /* part of the file recognition, see image_nt_off */
     nt->FileHeader.Characteristics = TT_64 ? 0x2022 : 0x2102;
     nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER_N);
     nt->OptionalHeader.Magic = PE_MAGIC;
@@ -2176,7 +2176,9 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     nt->OptionalHeader.Subsystem = 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
     nt->OptionalHeader.DllCharacteristics = TT_64 ? 0x0160 /* HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT */
                                                   : 0x0140 /* DYNAMIC_BASE | NX_COMPAT */;
-    nt->OptionalHeader.SectionAlignment = 0x1000; nt->OptionalHeader.FileAlignment = 0x200; nt->OptionalHeader.SizeOfHeaders = 0x1000;
+    nt->OptionalHeader.SectionAlignment = 0x1000;
+    /* both part of the file recognition, see image_nt_off */
+    nt->OptionalHeader.FileAlignment = TT_BUILTIN_FILE_ALIGN; nt->OptionalHeader.SizeOfHeaders = TT_BUILTIN_HEADERS_SIZE;
     if (!L.dir) return;
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
     auto add = [&](const char *name, uint32_t rva, uint32_t vsize, uint32_t raw_size, uint32_t chars, bool raw) {

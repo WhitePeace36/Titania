@@ -4,7 +4,7 @@
  *   0x00  IMAGE_DOS_HEADER (e_cblp 0x90, e_cp 3, e_cparhdr 4, e_maxalloc 0xFFFF, e_sp 0xB8, e_lfarlc 0x40)
  *   0x40  the MS-DOS stub program ("This program cannot be run in DOS mode."), zero padded to 0x80
  *   0x80  zeros, where link writes its Rich header (tool ids and counts of a real build: Titania has none to tell)
- *   0xF8  the NT headers; Windows 10 system DLLs have them at 0xD8-0x128, 8-aligned, 0xF8 is the most common
+ *   0xF8  the NT headers (link puts them 8-aligned behind its Rich header, whose length follows the build's tools)
  * Bug (Topic 578): the NT headers lay at 0x40 behind a DOS header of zeros. Programs use a system DLL's DOS stub as
  * scratch space (Black Desert Online: a 20-byte jump stub at ntdll+0x40), which there overwrote the PE signature and
  * file header.
@@ -14,6 +14,14 @@
 #include <stdint.h>
 
 enum : uint32_t { TT_BUILTIN_NT_OFF = 0xF8, TT_BUILTIN_NT_OFF_OLD = 0x40 /* images of before, still in prefixes */ };
+/* Header values of every builtin image (builtin_headers, loader.cpp) that are also how a file is recognised as one
+ * Titania wrote (image_nt_off, builtin_programs.cpp): a file that does not match is a foreign DLL, never rewritten
+ * and mapped as a native one. Changing one of them needs a new recognised form next to the ones there are. */
+enum : uint32_t {
+    TT_BUILTIN_FILE_ALIGN = 0x200,
+    TT_BUILTIN_HEADERS_SIZE = 0x1000,     /* SizeOfHeaders: a linker rounds up to FileAlignment only (0x400) */
+    TT_BUILTIN_TIMESTAMP = 0x5F6B2000,    /* TimeDateStamp, in images since Topic 512: required of the 0xF8 form only */
+};
 
 /* the DOS header, stub and padding into the zeroed b[0, TT_BUILTIN_NT_OFF) */
 void tt_builtin_dos_header(uint8_t *b);

@@ -279,9 +279,10 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
     const char *old = dll ? OLD_DLL_MARKER : OLD_MARKER;
     if (!memcmp(b + 0x40, old, strlen(old))) return true;
     if (!memcmp(b + 0x28, dll ? OLD_DLL_TAG : OLD_TAG, 4) && !memcmp(b + 0x40, DOS_STUB, sizeof DOS_STUB)) return true;
-    const uint32_t lf = *(const uint32_t *)(b + 0x3C);   /* a stub of before (rewritten by write_file) or one of now */
+    auto u32 = [b](size_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; };
+    const uint32_t lf = u32(0x3C);   /* a stub of before (rewritten by write_file) or one of now */
     if (n < HDR + 0x50 || (lf != STUB_NT_OFF_OLD && lf != TT_BUILTIN_NT_OFF)) return false;
-    bool pe64 = *(const uint16_t *)(b + lf + 4) == 0x8664;
+    bool pe64 = b[lf + 4] == 0x64 && b[lf + 5] == 0x86;
     std::vector<uint32_t> entries;
     uint32_t tree;
     std::vector<uint8_t> want = stub_pe(pe64, file, dll, &entries, &tree, lf);
@@ -293,14 +294,14 @@ bool stub_of(const uint8_t *b, size_t n, const char *file, bool dll)
         vary.push_back(HDR + entries[i] + 4);                 /* Size */
     }
     std::sort(vary.begin(), vary.end());
-    uint32_t raw = *(const uint32_t *)(b + sh + 16);
+    uint32_t raw = u32(sh + 16);
     if (n != HDR + raw || n < HDR + tree) return false;
     for (size_t i = 0, k = 0; i < HDR + tree; i++) {   /* the headers and the resource tree */
         if (k < vary.size() && i == vary[k]) { i += 3; k++; continue; }
         if (b[i] != want[i]) return false;
     }
     for (size_t i = 0; i < entries.size(); i++) {      /* every data within the section */
-        uint32_t rva = *(const uint32_t *)(b + HDR + entries[i]), size = *(const uint32_t *)(b + HDR + entries[i] + 4);
+        uint32_t rva = u32(HDR + entries[i]), size = u32(HDR + entries[i] + 4);
         if (rva < 0x1000 + tree || (uint64_t)rva - 0x1000 + size > raw) return false;
     }
     return true;
@@ -382,25 +383,32 @@ bool has_file_ext(const char *d)
 std::string image_file(const char *d) { return has_file_ext(d) ? std::string(d) : std::string(d) + ".dll"; }
 
 /* the offset of the NT headers when b (the first n bytes of a file) is a builtin's image, else 0. One of now: exactly
- * the DOS part of tt_builtin_dos_header (no Rich header: link writes one), SizeOfHeaders 0x1000 with a FileAlignment of
- * 0x200 (a linker rounds the headers' size up to FileAlignment only: 0x400), "PE" for x86-64 or x86. One of before
- * Topic 578: a DOS header of "MZ" and e_lfanew 0x40 only. Neither is what a linker writes, so a DLL a program or the
- * user put under a builtin's name never matches (write_image leaves it alone, the loader maps it). */
+ * the DOS part of tt_builtin_dos_header (no Rich header: link writes one) and builtin_headers' TimeDateStamp. One of
+ * before Topic 578: a DOS header of "MZ" and e_lfanew 0x40 only (no TimeDateStamp test: images older than Topic 512
+ * have none). Both: SizeOfHeaders 0x1000 with a FileAlignment of 0x200 (a linker rounds the headers' size up to
+ * FileAlignment only: 0x400; every runtime that wrote image files wrote these two), "PE" for x86-64 or x86. Neither is
+ * what a linker writes, so a DLL a program or the user put under a builtin's name never matches (write_image leaves
+ * it alone, the loader maps it).
+ * The recognised forms are append-only: a form a released runtime wrote stays recognised for good, or its files turn
+ * into foreign DLLs in every prefix. The reverse cannot be helped: a runtime older than a form does not know it. */
 uint32_t image_nt_off(const uint8_t *b, size_t n)
 {
-    if (n < 0x48 || b[0] != 'M' || b[1] != 'Z') return 0;
-    const uint32_t lf = *(const uint32_t *)(b + 0x3C);
+    if (n < 0x40 || b[0] != 'M' || b[1] != 'Z') return 0;
+    auto u32 = [b](size_t o) { uint32_t v; memcpy(&v, b + o, 4); return v; };
+    const uint32_t lf = u32(0x3C);
+    const size_t oh = (size_t)lf + 24;   /* the optional header; FileAlignment +36, SizeOfHeaders +60 in PE32 and PE32+ */
+    if ((lf != TT_BUILTIN_NT_OFF && lf != TT_BUILTIN_NT_OFF_OLD) || n < oh + 64) return 0;
     if (lf == TT_BUILTIN_NT_OFF) {
         uint8_t want[TT_BUILTIN_NT_OFF] = {};
         tt_builtin_dos_header(want);
-        const size_t oh = lf + 24;
-        if (n < oh + 64 || memcmp(b, want, sizeof want)) return 0;
-        if (*(const uint32_t *)(b + oh + 36) != 0x200 || *(const uint32_t *)(b + oh + 60) != 0x1000) return 0;
-    } else if (lf == TT_BUILTIN_NT_OFF_OLD) {
+        if (memcmp(b, want, sizeof want) || u32(lf + 8) != TT_BUILTIN_TIMESTAMP) return 0;
+    } else {
         for (size_t i = 2; i < 0x3C; i++) if (b[i]) return 0;
-    } else return 0;
+    }
+    if (u32(oh + 36) != TT_BUILTIN_FILE_ALIGN || u32(oh + 60) != TT_BUILTIN_HEADERS_SIZE) return 0;
     if (memcmp(b + lf, "PE\0\0", 4)) return 0;
-    uint16_t mach = *(const uint16_t *)(b + lf + 4);
+    uint16_t mach;
+    memcpy(&mach, b + lf + 4, 2);
     return mach == 0x8664 || mach == 0x14C ? lf : 0;
 }
 bool file_is_image(const char *path)
@@ -694,11 +702,14 @@ int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void)
     /* a stub has one section and no entry point: a real program is told apart without reading its file */
     const uint8_t *b = (const uint8_t *)base;
     if (b[0] != 'M' || b[1] != 'Z') return nullptr;
-    uint32_t lf = *(const uint32_t *)(b + 0x3C);
+    uint32_t lf, entry;
+    memcpy(&lf, b + 0x3C, 4);
     if (lf != STUB_NT_OFF_OLD && lf != TT_BUILTIN_NT_OFF) return nullptr;
-    const uint8_t *oh = b + lf + 24;
-    bool old = !*(const uint16_t *)(b + lf + 6);   /* stubs from before: no section at all */
-    if (!old && (*(const uint16_t *)(b + lf + 6) != 1 || *(const uint32_t *)(oh + 16) /* AddressOfEntryPoint */)) return nullptr;
+    uint16_t nsec;
+    memcpy(&nsec, b + lf + 6, 2);
+    memcpy(&entry, b + lf + 24 + 16, 4);   /* AddressOfEntryPoint */
+    bool old = !nsec;   /* stubs from before: no section at all */
+    if (!old && (nsec != 1 || entry)) return nullptr;
     const char *base_name = unix_exe ? strrchr(unix_exe, '/') : nullptr;
     base_name = base_name ? base_name + 1 : unix_exe;
     if (!base_name) return nullptr;

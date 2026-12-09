@@ -722,6 +722,36 @@ static void test_image_write(void)
     memcpy(native[0] + 0x80, "\x71\xfd\x5c\x0d\x35\x9c\x32\x5e", 8); memcpy(native[0] + 0xE0, "Rich", 4);
     ((IMAGE_NT_HEADERS *)(native[1] + ((IMAGE_DOS_HEADER *)want)->e_lfanew))->OptionalHeader.SizeOfHeaders = 0x400;
     memmove(native[2] + 0x80, native[2] + ((IMAGE_DOS_HEADER *)want)->e_lfanew, 0x300); ((IMAGE_DOS_HEADER *)native[2])->e_lfanew = 0x80;
+    /* review 578 F6/F2/F7. 3: ours up to one byte before the 0x100 a cut file of ours has at least. 4: lld's NT headers
+     * at 0x78. 5: a Wine builtin DLL (its marker at 0x40, NT headers at 0x80). 6: ours but for the TimeDateStamp. 7-9: the
+     * form of before (zeros, e_lfanew 0x40) with a DOS header field set, with a linker's SizeOfHeaders, and whole: only
+     * that last one is ours */
+    const DWORD wlf = ((IMAGE_DOS_HEADER *)want)->e_lfanew;
+    unsigned char more[7][0x400];
+    for (unsigned k = 0; k < 4; k++) memcpy(more[k], want, sizeof more[k]);
+    memmove(more[1] + 0x78, more[1] + wlf, 0x300); ((IMAGE_DOS_HEADER *)more[1])->e_lfanew = 0x78;
+    memcpy(more[2], native[2], sizeof more[2]); memcpy(more[2] + 0x40, "Wine builtin DLL", 17);
+    ((IMAGE_NT_HEADERS *)(more[3] + wlf))->FileHeader.TimeDateStamp ^= 1;
+    for (unsigned k = 4; k < 7; k++) {
+        memset(more[k], 0, sizeof more[k]);
+        more[k][0] = 'M'; more[k][1] = 'Z'; more[k][0x3C] = 0x40;
+        memcpy(more[k] + 0x40, want + wlf, 0x300);
+    }
+    ((IMAGE_DOS_HEADER *)more[4])->e_cblp = 0x90;
+    ((IMAGE_NT_HEADERS *)(more[5] + 0x40))->OptionalHeader.SizeOfHeaders = 0x400;
+    const struct { unsigned k; DWORD n; } more_sizes[] = { { 0, 0xFF }, { 1, 0x400 }, { 2, 0x400 }, { 3, 0x400 }, { 4, 0x400 }, { 5, 0x400 } };
+    for (unsigned i = 0; i < sizeof more_sizes / sizeof more_sizes[0]; i++) {
+        put_bytes(p, more[more_sizes[i].k], more_sizes[i].n);
+        CHECK(iw(p, "kernel32"));
+        hn = file_bytes(p, &have);
+        if (hn != more_sizes[i].n || !have || memcmp(have, more[more_sizes[i].k], hn)) { printf("FAIL: foreign file %u (review 578) was replaced\n", more_sizes[i].k); fails++; }
+        if (have) VirtualFree(have, 0, MEM_RELEASE);
+    }
+    put_bytes(p, more[6], sizeof more[6]);   /* the control of 4 and 5: this header alone makes a file ours */
+    CHECK(iw(p, "kernel32"));
+    hn = file_bytes(p, &have);
+    CHECK(hn == wn && have && !memcmp(have, want, wn));
+    if (have) VirtualFree(have, 0, MEM_RELEASE);
     const struct { unsigned k; DWORD n; } sizes[] = { { 0, 3 }, { 0, 0x40 }, { 0, 0x48 }, { 0, 0x80 }, { 0, 0x400 }, { 1, 0x400 }, { 2, 0x400 } };
     for (unsigned i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
         unsigned char one[0x400];
