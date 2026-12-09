@@ -342,6 +342,29 @@ struct INSTALLDATA_ {
 
 /* ------------------------------------------------------------------ safe readers */
 
+static bool read_lsa_us_val(const LSA_US_ &u, std::u16string &out, bool allow_empty, LONG *st_out)
+{
+    out.clear();
+    if (u.Length == 0) {
+        if (allow_empty) return true;
+        if (st_out) *st_out = ST_INVALID_PARAMETER_;
+        return false;
+    }
+    if ((u.Length & 1u) != 0 || u.Length > u.MaximumLength || u.Length > 65532u || !u.Buffer) {
+        if (st_out) *st_out = ST_INVALID_PARAMETER_;
+        return false;
+    }
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(u.Buffer, u.Length, &pst)) {
+        if (st_out) *st_out = (LONG)pst;
+        return false;
+    }
+    size_t chars = u.Length / 2;
+    out.resize(chars);
+    memcpy(out.data(), u.Buffer, u.Length);
+    return true;
+}
+
 static bool read_lsa_us(const LSA_US_ *us_in, std::u16string &out, bool allow_empty, LONG *st_out)
 {
     out.clear();
@@ -357,23 +380,7 @@ static bool read_lsa_us(const LSA_US_ *us_in, std::u16string &out, bool allow_em
     }
     LSA_US_ u{};
     memcpy(&u, us_in, sizeof(u));
-    if (u.Length == 0) {
-        if (allow_empty) return true;
-        if (st_out) *st_out = ST_INVALID_PARAMETER_;
-        return false;
-    }
-    if ((u.Length & 1u) != 0 || u.Length > u.MaximumLength || !u.Buffer) {
-        if (st_out) *st_out = ST_INVALID_PARAMETER_;
-        return false;
-    }
-    if (!tt_probe_read_range(u.Buffer, u.Length, &pst)) {
-        if (st_out) *st_out = (LONG)pst;
-        return false;
-    }
-    size_t chars = u.Length / 2;
-    out.resize(chars);
-    memcpy(out.data(), u.Buffer, u.Length);
-    return true;
+    return read_lsa_us_val(u, out, allow_empty, st_out);
 }
 
 static bool safe_read_wstr(const WCHAR *s, size_t max_chars, std::u16string &out)
@@ -507,7 +514,7 @@ static QUOTA_LIMITS_ default_quotas()
 
 static DWORD map_policy_access(DWORD desired)
 {
-    DWORD granted = desired & LSA_POL_ALL_ACCESS_;
+    DWORD granted = desired & (LSA_POL_ALL_ACCESS_ | ACCESS_SYSTEM_SECURITY_);
     if (desired & 0x80000000u) granted |= LSA_POL_READ_;
     if (desired & 0x40000000u) granted |= LSA_POL_WRITE_;
     if (desired & 0x20000000u) granted |= LSA_POL_EXECUTE_;
@@ -518,7 +525,7 @@ static DWORD map_policy_access(DWORD desired)
 
 static DWORD map_account_access(DWORD desired)
 {
-    DWORD granted = desired & ACCOUNT_ALL_ACCESS_;
+    DWORD granted = desired & (ACCOUNT_ALL_ACCESS_ | ACCESS_SYSTEM_SECURITY_);
     if (desired & 0x80000000u) granted |= (0x00020000u | ACCOUNT_VIEW_);
     if (desired & 0x40000000u) granted |= (0x00020000u | ACCOUNT_ADJUST_PRIVILEGES_ | ACCOUNT_ADJUST_QUOTAS_ | ACCOUNT_ADJUST_SYS_ACCESS_);
     if (desired & 0x20000000u) granted |= 0x00020000u;
@@ -944,7 +951,7 @@ static WINAPI LONG tt_LsaLookupPrivilegeValue(HANDLE pol, LSA_US_ *name, LUID_ *
     std::string ascii;
     ascii.reserve(nm.size());
     for (char16_t c : nm) {
-        if (c >= 0x80) return ST_NO_SUCH_PRIVILEGE_;
+        if (c == 0 || c >= 0x80) return ST_NO_SUCH_PRIVILEGE_;
         ascii.push_back((char)c);
     }
     for (const auto &pe : g_all_privs) {
@@ -1036,7 +1043,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomain(HANDLE pol, LSA_TRUST_INFO_ *info, 
     memcpy(&ti, info, sizeof(ti));
     std::u16string name;
     LONG st = 0;
-    if (!read_lsa_us(&ti.Name, name, false, &st)) return st;
+    if (!read_lsa_us_val(ti.Name, name, false, &st)) return st;
     return lsa_td_create_basic(pol, name, ti.Sid, desired_access, dom_out);
 }
 
@@ -1078,9 +1085,9 @@ static WINAPI LONG tt_LsaQuerySecurityObject(HANDLE obj_h, DWORD sec_info, void 
         stored = rec->sd_blob;
     }
 
-    if ((sec_info & 0x07u) && !(granted & READ_CONTROL_) && granted != 0)
+    if ((sec_info & 0x07u) && !(granted & READ_CONTROL_))
         return ST_ACCESS_DENIED_;
-    if ((sec_info & 0x08u) && !(granted & ACCESS_SYSTEM_SECURITY_) && granted != 0)
+    if ((sec_info & 0x08u) && !(granted & ACCESS_SYSTEM_SECURITY_))
         return ST_ACCESS_DENIED_;
 
     if (stored.empty()) stored = make_default_lsa_sd();
@@ -1126,7 +1133,7 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     if (sec_info & 0x03u) need |= WRITE_OWNER_;
     if (sec_info & 0x04u) need |= WRITE_DAC_;
     if (sec_info & 0x08u) need |= ACCESS_SYSTEM_SECURITY_;
-    if (granted != 0 && (granted & need) != need)
+    if ((granted & need) != need)
         return ST_ACCESS_DENIED_;
 
     if ((sec_info & 0x01u) && !incoming.part[0]) return (LONG)0xC000005Au; /* STATUS_INVALID_OWNER */
@@ -1148,7 +1155,7 @@ static WINAPI LONG tt_LsaSetSecurityObject(HANDLE obj_h, DWORD sec_info, void *s
     if (out_sd.empty()) return ST_INVALID_SECURITY_DESCR_;
 
     if (is_ext_lsa) {
-        lsa_handle_sd_set(obj_h, out_sd, nullptr);
+        if (!lsa_handle_sd_set(obj_h, out_sd, nullptr)) return ST_INVALID_HANDLE_;
     } else {
         tt::ScopedLock lk(g_lsa3_lock);
         acct_rec->sd_blob = std::move(out_sd);
@@ -1245,14 +1252,14 @@ static WINAPI LONG tt_LsaQueryForestTrustInformation(HANDLE pol, LSA_US_ *td_nam
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
     if (st) return st;
 
-    std::u16string nm;
+    std::u16string nm, canon_key;
     if (!read_lsa_us(td_name, nm, false, &st)) return st;
-    if (!lsa_td_exists_by_name(nm)) return ST_OBJECT_NAME_NOT_FOUND_;
+    if (!lsa_td_exists_by_name(nm, &canon_key)) return ST_OBJECT_NAME_NOT_FOUND_;
 
     std::vector<stored_ft_record> recs;
     {
         tt::ScopedLock lk(g_lsa3_lock);
-        auto it = g_forest_trusts.find(to_lower_u16(nm));
+        auto it = g_forest_trusts.find(canon_key);
         if (it == g_forest_trusts.end()) return ST_NOT_FOUND_;
         recs = it->second;
     }
@@ -1343,7 +1350,8 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
     if (hdr.RecordCount > 0 && !tt_probe_read_range(hdr.Entries, (size_t)hdr.RecordCount * sizeof(LSA_FT_RECORD_ *), &pst))
         return (LONG)pst;
 
-    if (!lsa_td_exists_by_name(nm)) return ST_OBJECT_NAME_NOT_FOUND_;
+    std::u16string canon_key;
+    if (!lsa_td_exists_by_name(nm, &canon_key)) return ST_OBJECT_NAME_NOT_FOUND_;
 
     std::vector<stored_ft_record> parsed;
     parsed.reserve(hdr.RecordCount);
@@ -1359,7 +1367,7 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
         s.type = r.ForestTrustType;
         s.time = r.Time;
         if (r.ForestTrustType == 0 || r.ForestTrustType == 1) {
-            if (!read_lsa_us(&r.ForestTrustData.TopLevelName, s.tln, false, &st)) return st;
+            if (!read_lsa_us_val(r.ForestTrustData.TopLevelName, s.tln, false, &st)) return st;
         } else if (r.ForestTrustType == 2) {
             if (r.ForestTrustData.DomainInfo.Sid) {
                 if (!probe_sid_read(r.ForestTrustData.DomainInfo.Sid, &pst)) return (LONG)pst;
@@ -1367,8 +1375,8 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
                 s.dom_sid_len = sid_len(r.ForestTrustData.DomainInfo.Sid);
                 memcpy(s.dom_sid.b, r.ForestTrustData.DomainInfo.Sid, s.dom_sid_len);
             }
-            if (!read_lsa_us(&r.ForestTrustData.DomainInfo.DnsName, s.dns_name, true, &st)) return st;
-            if (!read_lsa_us(&r.ForestTrustData.DomainInfo.NetbiosName, s.netbios_name, true, &st)) return st;
+            if (!read_lsa_us_val(r.ForestTrustData.DomainInfo.DnsName, s.dns_name, true, &st)) return st;
+            if (!read_lsa_us_val(r.ForestTrustData.DomainInfo.NetbiosName, s.netbios_name, true, &st)) return st;
         } else if (r.ForestTrustType == 3) {
             if (r.ForestTrustData.Data.Length > 128u * 1024u) return ST_INVALID_PARAMETER_;
             if (r.ForestTrustData.Data.Length > 0) {
@@ -1386,7 +1394,7 @@ static WINAPI LONG tt_LsaSetForestTrustInformation(HANDLE pol, LSA_US_ *td_name,
 
     if (!check_only) {
         tt::ScopedLock lk(g_lsa3_lock);
-        g_forest_trusts[to_lower_u16(nm)] = std::move(parsed);
+        g_forest_trusts[canon_key] = std::move(parsed);
     }
     return ST_SUCCESS_;
 }
@@ -1583,17 +1591,23 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
         memcpy(&in, op_input, sizeof(in));
         std::u16string dom, acct;
         LONG st = 0;
-        if (!read_lsa_us(&in.DomainName, dom, false, &st)) return st;
-        if (!read_lsa_us(&in.AccountName, acct, true, &st)) return st;
-        if (!in.Sid || !probe_sid_read(in.Sid, &pst) || !sid_valid(in.Sid)) return ST_INVALID_PARAMETER_;
+        if (!read_lsa_us_val(in.DomainName, dom, false, &st)) return st;
+        if (!read_lsa_us_val(in.AccountName, acct, true, &st)) return st;
+        if (!in.Sid) return ST_INVALID_PARAMETER_;
+        if (!probe_sid_read(in.Sid, &pst)) return (LONG)pst;
+        if (!sid_valid(in.Sid)) return ST_INVALID_PARAMETER_;
 
         std::u16string dl = to_lower_u16(dom), al = to_lower_u16(acct);
         DWORD err_code = 0; /* Success */
         {
             tt::ScopedLock lk(g_lsa3_lock);
             for (const auto &m : g_sid_name_maps) {
-                if (sid_eq(m.sid.b, in.Sid) || (m.domain_lower == dl && m.account_lower == al)) {
-                    err_code = 2; /* Collision */
+                if (m.domain_lower == dl && m.account_lower == al) {
+                    err_code = 2; /* LsaSidNameMappingOperation_NameCollision */
+                    break;
+                }
+                if (sid_eq(m.sid.b, in.Sid)) {
+                    err_code = 3; /* LsaSidNameMappingOperation_SidCollision */
                     break;
                 }
             }
@@ -1619,11 +1633,11 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
         memcpy(&in, op_input, sizeof(in));
         std::u16string dom, acct;
         LONG st = 0;
-        if (!read_lsa_us(&in.DomainName, dom, false, &st)) return st;
-        if (!read_lsa_us(&in.AccountName, acct, true, &st)) return st;
+        if (!read_lsa_us_val(in.DomainName, dom, false, &st)) return st;
+        if (!read_lsa_us_val(in.AccountName, acct, true, &st)) return st;
 
         std::u16string dl = to_lower_u16(dom), al = to_lower_u16(acct);
-        DWORD err_code = 1; /* NonCollision / not found */
+        DWORD err_code = 6; /* LsaSidNameMappingOperation_MappingNotFound */
         {
             tt::ScopedLock lk(g_lsa3_lock);
             for (size_t i = 0; i < g_sid_name_maps.size(); i++) {
@@ -1657,10 +1671,11 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
             memcpy(&item, in.Mappings + i, sizeof(item));
             std::u16string dom, acct;
             LONG st = 0;
-            if (!read_lsa_us(&item.DomainName, dom, false, &st)) return st;
-            if (!read_lsa_us(&item.AccountName, acct, true, &st)) return st;
-            if (!item.Sid || !probe_sid_read(item.Sid, &pst) || !sid_valid(item.Sid))
-                return ST_INVALID_PARAMETER_;
+            if (!read_lsa_us_val(item.DomainName, dom, false, &st)) return st;
+            if (!read_lsa_us_val(item.AccountName, acct, true, &st)) return st;
+            if (!item.Sid) return ST_INVALID_PARAMETER_;
+            if (!probe_sid_read(item.Sid, &pst)) return (LONG)pst;
+            if (!sid_valid(item.Sid)) return ST_INVALID_PARAMETER_;
             sid_name_mapping nm{};
             nm.domain_lower = to_lower_u16(dom);
             nm.account_lower = to_lower_u16(acct);
@@ -1673,9 +1688,12 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
         DWORD err_code = 0;
         for (size_t i = 0; i < batch.size() && err_code == 0; i++) {
             for (size_t j = i + 1; j < batch.size(); j++) {
-                if (sid_eq(batch[i].sid.b, batch[j].sid.b) ||
-                    (batch[i].domain_lower == batch[j].domain_lower && batch[i].account_lower == batch[j].account_lower)) {
-                    err_code = 2; /* Collision within batch */
+                if (batch[i].domain_lower == batch[j].domain_lower && batch[i].account_lower == batch[j].account_lower) {
+                    err_code = 2; /* NameCollision */
+                    break;
+                }
+                if (sid_eq(batch[i].sid.b, batch[j].sid.b)) {
+                    err_code = 3; /* SidCollision */
                     break;
                 }
             }
@@ -1685,9 +1703,12 @@ static WINAPI LONG tt_LsaManageSidNameMapping(ULONG op_type, void *op_input, voi
             for (const auto &b : batch) {
                 if (err_code != 0) break;
                 for (const auto &m : g_sid_name_maps) {
-                    if (sid_eq(m.sid.b, b.sid.b) ||
-                        (m.domain_lower == b.domain_lower && m.account_lower == b.account_lower)) {
-                        err_code = 2; /* Collision */
+                    if (m.domain_lower == b.domain_lower && m.account_lower == b.account_lower) {
+                        err_code = 2; /* NameCollision */
+                        break;
+                    }
+                    if (sid_eq(m.sid.b, b.sid.b)) {
+                        err_code = 3; /* SidCollision */
                         break;
                     }
                 }
@@ -2190,6 +2211,73 @@ static WINAPI DWORD tt_EncryptedFileKeyInfo(const WCHAR *filename, DWORD info_cl
     return ERR_FILE_NOT_ENCRYPTED_;
 }
 
+static std::string update_desktop_ini_encryption(const std::string &orig, BOOL disable)
+{
+    std::string disable_line = disable ? "Disable=1" : "Disable=0";
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < orig.size()) {
+        size_t nl = orig.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? orig.size() : nl;
+        std::string ln = orig.substr(pos, end - pos);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        lines.push_back(std::move(ln));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+
+    auto trim = [](const std::string &s) -> std::string {
+        size_t a = 0, b = s.size();
+        while (a < b && (s[a] == ' ' || s[a] == '\t')) a++;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t')) b--;
+        return s.substr(a, b - a);
+    };
+
+    bool in_enc = false, found_enc = false, wrote_disable = false;
+    std::vector<std::string> out_lines;
+    out_lines.reserve(lines.size() + 3);
+    for (const auto &ln : lines) {
+        std::string t = trim(ln);
+        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+            if (in_enc && !wrote_disable) {
+                out_lines.push_back(disable_line);
+                wrote_disable = true;
+            }
+            std::string sec = trim(t.substr(1, t.size() - 2));
+            in_enc = (strcasecmp(sec.c_str(), "Encryption") == 0);
+            if (in_enc) found_enc = true;
+            out_lines.push_back(ln);
+            continue;
+        }
+        if (in_enc) {
+            size_t eq = t.find('=');
+            if (eq != std::string::npos && strcasecmp(trim(t.substr(0, eq)).c_str(), "Disable") == 0) {
+                if (!wrote_disable) {
+                    out_lines.push_back(disable_line);
+                    wrote_disable = true;
+                }
+                continue;
+            }
+        }
+        out_lines.push_back(ln);
+    }
+    if (in_enc && !wrote_disable) {
+        out_lines.push_back(disable_line);
+        wrote_disable = true;
+    }
+    if (!found_enc) {
+        out_lines.push_back("[Encryption]");
+        out_lines.push_back(disable_line);
+    }
+
+    std::string res;
+    for (const auto &ln : out_lines) {
+        res += ln;
+        res += "\r\n";
+    }
+    return res;
+}
+
 static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
 {
     std::u16string path;
@@ -2220,15 +2308,36 @@ static WINAPI BOOL tt_EncryptionDisable(const WCHAR *dir_path, BOOL disable)
     if (!ini_path.empty() && ini_path.back() != '/') ini_path.push_back('/');
     ini_path += "desktop.ini";
 
-    int fd = open(ini_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    std::string existing;
+    int rfd = open(ini_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (rfd >= 0) {
+        char buf[4096];
+        for (;;) {
+            ssize_t n = read(rfd, buf, sizeof(buf));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            if (existing.size() + (size_t)n > 256u * 1024u) {
+                close(rfd);
+                tt_set_last_error(ERR_ACCESS_DENIED_);
+                return FALSE;
+            }
+            existing.append(buf, (size_t)n);
+        }
+        close(rfd);
+    } else if (errno != ENOENT) {
+        tt_set_last_error(ERR_ACCESS_DENIED_);
+        return FALSE;
+    }
+
+    std::string updated = update_desktop_ini_encryption(existing, disable);
+    int fd = open(ini_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0644);
     if (fd < 0) {
         tt_set_last_error(ERR_ACCESS_DENIED_);
         return FALSE;
     }
-    const char *content = disable ? "[Encryption]\r\nDisable=1\r\n" : "[Encryption]\r\nDisable=0\r\n";
-    size_t len = strlen(content), off = 0;
+    size_t len = updated.size(), off = 0;
     while (off < len) {
-        ssize_t w = write(fd, content + off, len - off);
+        ssize_t w = write(fd, updated.data() + off, len - off);
         if (w < 0 && errno == EINTR) continue;
         if (w <= 0) { close(fd); tt_set_last_error(ERR_ACCESS_DENIED_); return FALSE; }
         off += (size_t)w;
@@ -2309,11 +2418,8 @@ static WINAPI DWORD tt_QueryUsersOnEncryptedFile(const WCHAR *filename, void **u
     return ERR_FILE_NOT_ENCRYPTED_;
 }
 
-static WINAPI DWORD tt_RemoveUsersFromEncryptedFile(const WCHAR *filename, void *hashes)
+static DWORD probe_cert_hash_list(const void *hashes)
 {
-    SaveLastError save_le;
-    std::u16string path;
-    if (!safe_read_wstr(filename, MAX_PATH_CHARS_, path) || path.empty()) return ERR_INVALID_PARAMETER_;
     if (!hashes) return ERR_INVALID_PARAMETER_;
     if (!tt_mem_readable(hashes, sizeof(EFS_CERT_HASH_LIST_))) return ERR_NOACCESS_;
     EFS_CERT_HASH_LIST_ hl{};
@@ -2325,7 +2431,34 @@ static WINAPI DWORD tt_RemoveUsersFromEncryptedFile(const WCHAR *filename, void 
         memcpy(&hp, hl.pUsers + i, sizeof(hp));
         if (!hp) return ERR_INVALID_PARAMETER_;
         if (!tt_mem_readable(hp, sizeof(EFS_CERT_HASH_))) return ERR_NOACCESS_;
+        EFS_CERT_HASH_ h{};
+        memcpy(&h, hp, sizeof(h));
+        if (h.pUserSid) {
+            NTSTATUS pst = 0;
+            if (!probe_sid_read(h.pUserSid, &pst)) return ERR_NOACCESS_;
+            if (!sid_valid(h.pUserSid)) return ERR_INVALID_PARAMETER_;
+        }
+        if (!h.pHash) return ERR_INVALID_PARAMETER_;
+        if (!tt_mem_readable(h.pHash, sizeof(EFS_HASH_BLOB_))) return ERR_NOACCESS_;
+        EFS_HASH_BLOB_ hb{};
+        memcpy(&hb, h.pHash, sizeof(hb));
+        if (hb.cbData == 0 || hb.cbData > 256u * 1024u || !hb.pbData) return ERR_INVALID_PARAMETER_;
+        if (!tt_mem_readable(hb.pbData, hb.cbData)) return ERR_NOACCESS_;
+        if (h.lpDisplayInformation) {
+            std::u16string disp;
+            if (!safe_read_wstr(h.lpDisplayInformation, 4096, disp)) return ERR_NOACCESS_;
+        }
     }
+    return ERR_SUCCESS_;
+}
+
+static WINAPI DWORD tt_RemoveUsersFromEncryptedFile(const WCHAR *filename, void *hashes)
+{
+    SaveLastError save_le;
+    std::u16string path;
+    if (!safe_read_wstr(filename, MAX_PATH_CHARS_, path) || path.empty()) return ERR_INVALID_PARAMETER_;
+    DWORD herr = probe_cert_hash_list(hashes);
+    if (herr) return herr;
     DWORD ferr = 0;
     if (!probe_win_file_exists(path, &ferr)) return ferr;
     return ERR_FILE_NOT_ENCRYPTED_;
@@ -2342,8 +2475,8 @@ static WINAPI DWORD tt_SetEncryptedFileMetadata(const WCHAR *filename, BYTE *old
     if (old_meta && !tt_mem_readable(old_meta, 4)) return ERR_NOACCESS_;
     if (owner_hash && !tt_mem_readable(owner_hash, sizeof(EFS_CERT_HASH_))) return ERR_NOACCESS_;
     if (certs_added) {
-        DWORD cerr = probe_cert_list(certs_added);
-        if (cerr) return cerr;
+        DWORD herr = probe_cert_hash_list(certs_added);
+        if (herr) return herr;
     }
     DWORD ferr = 0;
     if (!probe_win_file_exists(path, &ferr)) return ferr;
@@ -2355,6 +2488,8 @@ static WINAPI DWORD tt_SetUserFileEncryptionKey(void *enc_cert)
     SaveLastError save_le;
     if (!enc_cert) {
         tt::ScopedLock lk(g_efs3_lock);
+        if (!g_efs_user_cert_blob.empty())
+            explicit_bzero(g_efs_user_cert_blob.data(), g_efs_user_cert_blob.size());
         g_efs_user_cert_blob.clear();
         g_efs_user_sid = user_sid();
         g_efs_has_user_key = true;

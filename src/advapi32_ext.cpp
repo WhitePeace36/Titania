@@ -78,19 +78,18 @@ static std::u16string to_lower_u16(const std::u16string &s)
     return r;
 }
 
-static bool read_lsa_us(const LSA_US_ *src, std::u16string &out, bool allow_empty, LONG *st_out)
+static bool read_lsa_us_val(const LSA_US_ &u, std::u16string &out, bool allow_empty, LONG *st_out)
 {
-    if (!src) { *st_out = ST_INVALID_PARAMETER_; return false; }
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_range(src, sizeof(LSA_US_), &pst)) { *st_out = (LONG)pst; return false; }
-    LSA_US_ u{};
-    memcpy(&u, src, sizeof u);
-    if ((u.Length & 1u) != 0 || u.Length > u.MaximumLength) { *st_out = ST_INVALID_PARAMETER_; return false; }
+    out.clear();
+    if ((u.Length & 1u) != 0 || u.Length > u.MaximumLength || u.Length > 65532u) {
+        *st_out = ST_INVALID_PARAMETER_;
+        return false;
+    }
     if (u.Length == 0) {
         if (!allow_empty) { *st_out = ST_INVALID_PARAMETER_; return false; }
-        out.clear();
         return true;
     }
+    NTSTATUS pst = 0;
     if (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &pst)) {
         *st_out = u.Buffer ? (LONG)pst : ST_INVALID_PARAMETER_;
         return false;
@@ -98,6 +97,16 @@ static bool read_lsa_us(const LSA_US_ *src, std::u16string &out, bool allow_empt
     out.resize(u.Length / 2);
     memcpy(out.data(), u.Buffer, u.Length);
     return true;
+}
+
+static bool read_lsa_us(const LSA_US_ *src, std::u16string &out, bool allow_empty, LONG *st_out)
+{
+    if (!src) { *st_out = ST_INVALID_PARAMETER_; return false; }
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(src, sizeof(LSA_US_), &pst)) { *st_out = (LONG)pst; return false; }
+    LSA_US_ u{};
+    memcpy(&u, src, sizeof u);
+    return read_lsa_us_val(u, out, allow_empty, st_out);
 }
 
 static std::u16string utf8_to_u16(const char *s)
@@ -2774,15 +2783,15 @@ static WINAPI LONG tt_LsaEnumerateAccountsWithUserRight(HANDLE pol, LSA_US_ *rig
 }
 
 /* ---- Trusted Domain Management (9 exports) ---- */
-static DWORD map_td_access_init(DWORD desired)
+static DWORD map_td_access(DWORD desired)
 {
-    DWORD g = desired & 0x000F007Fu;
-    if (desired & 0x80000000u) g |= 0x00020001u;
-    if (desired & 0x40000000u) g |= 0x0002001Cu;
-    if (desired & 0x20000000u) g |= 0x0002000Cu;
-    if (desired & 0x10000000u) g |= 0x000F007Fu;
-    if (desired & 0x02000000u) g |= 0x000F007Fu;
-    return g ? g : 0x000F007Fu;
+    DWORD g = desired & (0x000F007Fu | 0x01000000u /* ACCESS_SYSTEM_SECURITY */);
+    if (desired & 0x80000000u) g |= 0x00020001u; /* TRUSTED_READ */
+    if (desired & 0x40000000u) g |= 0x0002001Cu; /* TRUSTED_WRITE */
+    if (desired & 0x20000000u) g |= 0x0002000Cu; /* TRUSTED_EXECUTE */
+    if (desired & 0x10000000u) g |= 0x000F007Fu; /* TRUSTED_ALL_ACCESS */
+    if (desired & 0x02000000u) g |= 0x000F007Fu; /* MAXIMUM_ALLOWED */
+    return g;
 }
 
 static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_EX_ *info,
@@ -2797,8 +2806,8 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     TRUSTED_DOMAIN_INFO_EX_ ti{};
     memcpy(&ti, info, sizeof ti);
     std::u16string name, flat;
-    if (!read_lsa_us(&ti.Name, name, false, &st)) return st;
-    if (!read_lsa_us(&ti.FlatName, flat, true, &st)) return st;
+    if (!read_lsa_us_val(ti.Name, name, false, &st)) return st;
+    if (!read_lsa_us_val(ti.FlatName, flat, true, &st)) return st;
     if (name.size() > 32766 || flat.size() > 32766) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!ti.Sid || !probe_sid_read(ti.Sid, &pst) || !sid_valid(ti.Sid)) return ST_INVALID_PARAMETER_;
@@ -2817,7 +2826,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     td->trust_direction = ti.TrustDirection;
     td->trust_type = ti.TrustType;
     td->trust_attributes = ti.TrustAttributes;
-    auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access_init(access) };
+    auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access(access) };
     if (!hobj) return ST_NO_MEMORY_;
     HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
     if (!h) { delete hobj; return ST_NO_MEMORY_; }
@@ -2862,7 +2871,7 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
         if (to_lower_u16(tdp->name) == nl || to_lower_u16(tdp->flat_name) == nl) {
-            auto *hobj = new (std::nothrow) lsa_td_handle_obj{ tdp, map_td_access_init(access) };
+            auto *hobj = new (std::nothrow) lsa_td_handle_obj{ tdp, map_td_access(access) };
             if (!hobj) return ST_NO_MEMORY_;
             HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
@@ -3305,7 +3314,7 @@ static WINAPI BOOL tt_SaferSetLevelInformation(void *handle, DWORD info_class, v
         obj->description.assign((const char16_t *)buf, chars);
         return TRUE;
     }
-    if (info_class == 6 || info_class == 10 /* SaferObjectDefaultOwner */) {
+    if (info_class == 10 /* SaferObjectDefaultOwner */) {
         if (bufsz < 8 || !sid_valid(buf) || sid_len(buf) > bufsz) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
         memcpy(obj->default_owner.b, buf, sid_len(buf));
         obj->has_default_owner = true;
@@ -3782,17 +3791,6 @@ static WINAPI BOOL tt_SynchronizeWindows31FilesAndWindowsNTRegistry(DWORD sync_a
 
 /* ================================================================== Wave ADV-3 shared hooks */
 
-static DWORD map_td_access_ext(DWORD desired)
-{
-    DWORD g = desired & 0x000F007Fu;
-    if (desired & 0x80000000u) g |= 0x00020001u; /* TRUSTED_READ */
-    if (desired & 0x40000000u) g |= 0x0002001Cu; /* TRUSTED_WRITE */
-    if (desired & 0x20000000u) g |= 0x0002000Cu; /* TRUSTED_EXECUTE */
-    if (desired & 0x10000000u) g |= 0x000F007Fu; /* TRUSTED_ALL_ACCESS */
-    if (desired & 0x02000000u) g |= 0x000F007Fu; /* MAXIMUM_ALLOWED */
-    return g;
-}
-
 namespace tt_sec {
 
 LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid, DWORD access, HANDLE *dom_out)
@@ -3818,7 +3816,7 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
     memcpy(td->sid.b, sid, td->sid_size);
     td->trust_direction = 2; /* TRUST_DIRECTION_OUTBOUND */
     td->trust_type = 1;      /* TRUST_TYPE_DOWNLEVEL */
-    auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access_ext(access) };
+    auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access(access) };
     if (!hobj) return ST_NO_MEMORY_;
     HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
     if (!h) { delete hobj; return ST_NO_MEMORY_; }
@@ -3839,7 +3837,7 @@ LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_o
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
         if (sid_eq(tdp->sid.b, sid)) {
-            auto *hobj = new (std::nothrow) lsa_td_handle_obj{ tdp, map_td_access_ext(access) };
+            auto *hobj = new (std::nothrow) lsa_td_handle_obj{ tdp, map_td_access(access) };
             if (!hobj) return ST_NO_MEMORY_;
             HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
             if (!h) { delete hobj; return ST_NO_MEMORY_; }
@@ -3861,6 +3859,14 @@ LONG lsa_td_query_by_handle(HANDLE td_h, int info_class, void **buf_out)
     tt::ScopedLock lk(lsa_ext_lock);
     auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
     if (!hobj->rec) return ST_INVALID_HANDLE_;
+    DWORD need = 0;
+    switch (info_class) {
+    case 1: case 5: case 6: case 13: need = 0x0001u; /* TRUSTED_QUERY_DOMAIN_NAME */ break;
+    case 2: need = 0x0002u; /* TRUSTED_QUERY_CONTROLLERS */ break;
+    case 3: need = 0x0008u; /* TRUSTED_QUERY_POSIX */ break;
+    default: break;
+    }
+    if (need && (hobj->access & need) != need) return ST_ACCESS_DENIED_;
     return query_td_info(*hobj->rec, info_class, buf_out);
 }
 
@@ -3873,16 +3879,25 @@ LONG lsa_td_set_by_handle(HANDLE td_h, int info_class, void *buf)
     tt::ScopedLock lk(lsa_ext_lock);
     auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
     if (!hobj->rec) return ST_INVALID_HANDLE_;
+    if (info_class == 3 && !(hobj->access & 0x0010u /* TRUSTED_SET_POSIX */))
+        return ST_ACCESS_DENIED_;
+    if ((info_class == 6 || info_class == 13) &&
+        !(hobj->access & (0x0004u /* TRUSTED_SET_CONTROLLERS */ | 0x0010u /* TRUSTED_SET_POSIX */ | 0x0020u /* TRUSTED_SET_AUTH */)))
+        return ST_ACCESS_DENIED_;
     return set_td_info(*hobj->rec, info_class, buf);
 }
 
-bool lsa_td_exists_by_name(const std::u16string &name)
+bool lsa_td_exists_by_name(const std::u16string &name, std::u16string *canonical_lower_out)
 {
+    if (canonical_lower_out) canonical_lower_out->clear();
     std::u16string nl = to_lower_u16(name);
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
-        if (to_lower_u16(tdp->name) == nl || to_lower_u16(tdp->flat_name) == nl)
+        std::u16string cn = to_lower_u16(tdp->name);
+        if (cn == nl || to_lower_u16(tdp->flat_name) == nl) {
+            if (canonical_lower_out) *canonical_lower_out = std::move(cn);
             return true;
+        }
     }
     return false;
 }

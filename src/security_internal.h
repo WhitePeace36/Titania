@@ -293,7 +293,7 @@ LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid
 LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_out);
 LONG lsa_td_query_by_handle(HANDLE td_h, int info_class, void **buf_out);
 LONG lsa_td_set_by_handle(HANDLE td_h, int info_class, void *buf);
-bool lsa_td_exists_by_name(const std::u16string &name);
+bool lsa_td_exists_by_name(const std::u16string &name, std::u16string *canonical_lower_out = nullptr);
 bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out);
 bool lsa_handle_sd_set(HANDLE h, const std::vector<BYTE> &sd, DWORD *granted_out);
 void lsa_account_delete_hook(void *acct_handle_obj);

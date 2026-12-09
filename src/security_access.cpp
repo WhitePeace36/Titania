@@ -1018,7 +1018,7 @@ static pthread_mutex_t lsa_rights_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static DWORD lsa_map_policy_access(DWORD desired)
 {
-    DWORD granted = desired & LSA_POLICY_ALL_ACCESS_;
+    DWORD granted = desired & (LSA_POLICY_ALL_ACCESS_ | 0x01000000u /* ACCESS_SYSTEM_SECURITY */);
     if (desired & 0x80000000u /* GENERIC_READ */)    granted |= LSA_POLICY_READ_;
     if (desired & 0x40000000u /* GENERIC_WRITE */)   granted |= LSA_POLICY_WRITE_;
     if (desired & 0x20000000u /* GENERIC_EXECUTE */) granted |= LSA_POLICY_EXECUTE_;

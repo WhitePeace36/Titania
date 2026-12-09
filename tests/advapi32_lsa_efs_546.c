@@ -373,9 +373,32 @@ static void test_lsa(HMODULE adv)
     CHECK(fLookupPV(pol, &pnm, &luid) == 0 && luid.LowPart == 20 && luid.HighPart == 0, "LsaLookupPrivilegeValue SeDebugPrivilege");
     init_lsa_us(&pnm, L"SeNoSuchPriv546");
     CHECK(fLookupPV(pol, &pnm, &luid) == (LONG)0xC0000060, "LsaLookupPrivilegeValue unknown -> NO_SUCH_PRIVILEGE");
+    /* Minor 6: embedded NUL must not match */
+    WCHAR emb_nul[] = L"SeDebugPrivilege\0garbage";
+    pnm.Buffer = emb_nul;
+    pnm.Length = (WORD)((sizeof(emb_nul) - sizeof(WCHAR)));
+    pnm.MaximumLength = (WORD)sizeof(emb_nul);
+    CHECK(fLookupPV(pol, &pnm, &luid) == (LONG)0xC0000060, "LsaLookupPrivilegeValue embedded NUL rejected");
+
+    /* M3: Zero-access policy handle rejected on LsaQuerySecurityObject/LsaSetSecurityObject; ACCESS_SYSTEM_SECURITY preserved */
+    HANDLE pol_zero = NULL, pol_sacl = NULL;
+    CHECK(fOpenSce(NULL, &oa, 0, &pol_zero) == 0 && pol_zero != NULL, "LsaOpenPolicySce zero-access");
+    PSECURITY_DESCRIPTOR qsd = NULL;
+    CHECK(fQuerySec(pol_zero, DACL_SECURITY_INFORMATION, &qsd) == (LONG)0xC0000022 && qsd == NULL,
+          "LsaQuerySecurityObject zero-access -> ACCESS_DENIED");
+    CHECK(fOpenSce(NULL, &oa, ACCESS_SYSTEM_SECURITY, &pol_sacl) == 0 && pol_sacl != NULL, "LsaOpenPolicySce ACCESS_SYSTEM_SECURITY");
+    CHECK(fQuerySec(pol_sacl, SACL_SECURITY_INFORMATION, &qsd) == 0 && qsd != NULL && IsValidSecurityDescriptor(qsd),
+          "LsaQuerySecurityObject SACL with ACCESS_SYSTEM_SECURITY");
+    if (qsd) {
+        CHECK(fSetSec(pol_zero, DACL_SECURITY_INFORMATION, qsd) == (LONG)0xC0000022,
+              "LsaSetSecurityObject zero-access -> ACCESS_DENIED");
+        fFree(qsd);
+    }
+    CHECK(fClose(pol_zero) == 0, "LsaClose pol_zero");
+    CHECK(fClose(pol_sacl) == 0, "LsaClose pol_sacl");
 
     /* Security Object query & set on Policy and Account */
-    PSECURITY_DESCRIPTOR qsd = NULL;
+    qsd = NULL;
     CHECK(fQuerySec(pol, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &qsd) == 0 && qsd != NULL && IsValidSecurityDescriptor(qsd),
           "LsaQuerySecurityObject policy");
     if (qsd) fFree(qsd);
@@ -403,13 +426,18 @@ static void test_lsa(HMODULE adv)
     TEST_LSA_TRUST_INFO tdi;
     init_lsa_us(&tdi.Name, L"corp546.local");
     tdi.Sid = td_sid;
-    HANDLE tdh = NULL, tdh2 = NULL;
+    HANDLE tdh = NULL, tdh2 = NULL, tdh_zero = NULL;
     CHECK(fCreateTD(pol, &tdi, 0x000F007F, &tdh) == 0 && tdh != NULL, "LsaCreateTrustedDomain");
     CHECK(fOpenTD(pol, td_sid, 0x000F007F, &tdh2) == 0 && tdh2 != NULL, "LsaOpenTrustedDomain");
+    CHECK(fOpenTD(pol, td_sid, 0, &tdh_zero) == 0 && tdh_zero != NULL, "LsaOpenTrustedDomain zero-access");
 
     ULONG new_posix = 0x00010000u;
-    CHECK(fSetTD(tdh, 3 /* TrustedPosixOffsetInformation */, &new_posix) == 0, "LsaSetInformationTrustedDomain posix");
+    CHECK(fSetTD(tdh_zero, 3, &new_posix) == (LONG)0xC0000022, "LsaSetInformationTrustedDomain zero-access -> ACCESS_DENIED");
     ULONG *q_posix = NULL;
+    CHECK(fQueryTD(tdh_zero, 3, (PVOID *)&q_posix) == (LONG)0xC0000022 && q_posix == NULL,
+          "LsaQueryInfoTrustedDomain zero-access -> ACCESS_DENIED");
+    CHECK(fClose(tdh_zero) == 0, "LsaClose tdh_zero");
+    CHECK(fSetTD(tdh, 3 /* TrustedPosixOffsetInformation */, &new_posix) == 0, "LsaSetInformationTrustedDomain posix");
     CHECK(fQueryTD(tdh2, 3, (PVOID *)&q_posix) == 0 && q_posix != NULL && *q_posix == 0x00010000u, "LsaQueryInfoTrustedDomain posix");
     if (q_posix) fFree(q_posix);
 
@@ -501,9 +529,10 @@ static void test_lsa(HMODULE adv)
     if (ru) fFree(ru);
     if (rd) fFree(rd);
 
-    /* LsaManageSidNameMapping */
-    PSID map_sid = NULL;
+    /* LsaManageSidNameMapping (incl. NameCollision=2, SidCollision=3, MappingNotFound=6) */
+    PSID map_sid = NULL, map_sid2 = NULL;
     CHECK(AllocateAndInitializeSid(&nt_auth, 2, 21, 54603, 0, 0, 0, 0, 0, 0, &map_sid), "alloc map sid");
+    CHECK(AllocateAndInitializeSid(&nt_auth, 2, 21, 54604, 0, 0, 0, 0, 0, 0, &map_sid2), "alloc map sid2");
     SetLastError(SENTINEL);
     TEST_SID_MAP_ADD madd;
     init_lsa_us(&madd.DomainName, L"DOM546");
@@ -514,13 +543,21 @@ static void test_lsa(HMODULE adv)
     CHECK(fSidMap(0 /* Add */, &madd, (PVOID *)&mout) == 0 && mout != NULL && mout->ErrorCode == 0, "LsaManageSidNameMapping Add");
     if (mout) fFree(mout);
     mout = NULL;
-    CHECK(fSidMap(0 /* Add dup */, &madd, (PVOID *)&mout) == 0 && mout != NULL && mout->ErrorCode == 2, "LsaManageSidNameMapping Collision");
+    CHECK(fSidMap(0 /* Add dup name */, &madd, (PVOID *)&mout) == 0 && mout != NULL && mout->ErrorCode == 2, "LsaManageSidNameMapping NameCollision=2");
+    if (mout) fFree(mout);
+    TEST_SID_MAP_ADD madd_sidcol = madd;
+    init_lsa_us(&madd_sidcol.AccountName, L"ACCT546_OTHER");
+    mout = NULL;
+    CHECK(fSidMap(0 /* Add dup sid */, &madd_sidcol, (PVOID *)&mout) == 0 && mout != NULL && mout->ErrorCode == 3, "LsaManageSidNameMapping SidCollision=3");
     if (mout) fFree(mout);
     TEST_SID_MAP_RM mrm;
     mrm.DomainName = madd.DomainName;
     mrm.AccountName = madd.AccountName;
     mout = NULL;
     CHECK(fSidMap(1 /* Remove */, &mrm, (PVOID *)&mout) == 0 && mout != NULL && mout->ErrorCode == 0, "LsaManageSidNameMapping Remove");
+    if (mout) fFree(mout);
+    mout = NULL;
+    CHECK(fSidMap(1 /* Remove missing */, &mrm, (PVOID *)&mout) == 0 && mout != NULL && mout->ErrorCode == 6, "LsaManageSidNameMapping MappingNotFound=6");
     if (mout) fFree(mout);
     TEST_SID_MAP_ADDMULTI mmulti = { 1, &madd };
     mout = NULL;
@@ -531,6 +568,7 @@ static void test_lsa(HMODULE adv)
     if (mout) fFree(mout);
     CHECK(fSidMap(99, &madd, (PVOID *)&mout) == (LONG)0xC000000D, "LsaManageSidNameMapping invalid op");
     FreeSid(map_sid);
+    FreeSid(map_sid2);
     SetLastError(SENTINEL);
 
     CHECK(fClose(pol) == 0, "LsaClose pol");
@@ -803,10 +841,36 @@ static void test_efs_and_appmgmt(HMODULE adv)
     CHECK(hf != INVALID_HANDLE_VALUE, "create temp file");
     if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
 
-    /* EncryptionDisable (BOOL API) */
+    /* M4: EncryptionDisable (BOOL API) preserves unrelated desktop.ini sections */
+    {
+        HANDLE hini = CreateFileW(ini_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        const char *seed = "[.ShellClassInfo]\r\nIconResource=test546.ico\r\n";
+        DWORD nw = 0;
+        CHECK(hini != INVALID_HANDLE_VALUE && WriteFile(hini, seed, (DWORD)strlen(seed), &nw, NULL), "seed desktop.ini");
+        if (hini != INVALID_HANDLE_VALUE) CloseHandle(hini);
+    }
     CHECK(fDis(dir_path, TRUE), "EncryptionDisable TRUE");
-    CHECK(GetFileAttributesW(ini_path) != INVALID_FILE_ATTRIBUTES, "EncryptionDisable created desktop.ini");
+    {
+        char buf[512] = { 0 };
+        DWORD nr = 0;
+        HANDLE hini = CreateFileW(ini_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hini != INVALID_HANDLE_VALUE && ReadFile(hini, buf, sizeof(buf) - 1, &nr, NULL), "read desktop.ini after TRUE");
+        if (hini != INVALID_HANDLE_VALUE) CloseHandle(hini);
+        CHECK(strstr(buf, "[.ShellClassInfo]") != NULL && strstr(buf, "IconResource=test546.ico") != NULL &&
+              strstr(buf, "[Encryption]") != NULL && strstr(buf, "Disable=1") != NULL,
+              "EncryptionDisable TRUE preserves [.ShellClassInfo] and sets Disable=1");
+    }
     CHECK(fDis(dir_path, FALSE), "EncryptionDisable FALSE");
+    {
+        char buf[512] = { 0 };
+        DWORD nr = 0;
+        HANDLE hini = CreateFileW(ini_path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hini != INVALID_HANDLE_VALUE && ReadFile(hini, buf, sizeof(buf) - 1, &nr, NULL), "read desktop.ini after FALSE");
+        if (hini != INVALID_HANDLE_VALUE) CloseHandle(hini);
+        CHECK(strstr(buf, "IconResource=test546.ico") != NULL && strstr(buf, "Disable=0") != NULL &&
+              strstr(buf, "Disable=1") == NULL,
+              "EncryptionDisable FALSE preserves [.ShellClassInfo] and flips Disable=0");
+    }
     CHECK(!fDis(file_path, TRUE) && GetLastError() == ERROR_DIRECTORY, "EncryptionDisable on file -> ERROR_DIRECTORY");
     CHECK(!fDis(missing_path, TRUE) && GetLastError() == ERROR_PATH_NOT_FOUND, "EncryptionDisable missing -> PATH_NOT_FOUND");
 
@@ -846,6 +910,8 @@ static void test_efs_and_appmgmt(HMODULE adv)
     CHECK(fGetMt(file_path, &msz, &mptr) == 6007 && msz == 0 && mptr == NULL, "GetEncryptedFileMetadata plain");
     BYTE fake_meta[8] = { 0 };
     CHECK(fSetMt(file_path, NULL, fake_meta, NULL, 0, NULL) == 6007, "SetEncryptedFileMetadata plain");
+    /* M2: param 6 (pCertificatesAdded) is ENCRYPTION_CERTIFICATE_HASH_LIST */
+    CHECK(fSetMt(file_path, NULL, fake_meta, NULL, 0, &hlist) == 6007, "SetEncryptedFileMetadata with ENCRYPTION_CERTIFICATE_HASH_LIST");
 
     TEST_EFS_CERT_HASH_LIST *qlist = (TEST_EFS_CERT_HASH_LIST *)1;
     CHECK(fQUsr(file_path, &qlist) == 6007 && qlist == NULL, "QueryUsersOnEncryptedFile plain");
