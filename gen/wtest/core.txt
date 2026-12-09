@@ -1,0 +1,16 @@
+# core DLLs of the Wine conformance baseline, in run order (gen/wtest/build.sh, run.py)
+ntdll
+kernel32
+kernelbase
+advapi32
+user32
+gdi32
+combase
+ole32
+oleaut32
+rpcrt4
+shell32
+shlwapi
+ucrtbase
+msvcrt
+ws2_32

@@ -23,6 +23,22 @@ cut -f2 census.txt | build32/titania --resolve        # the same for the 32-bit 
   the census: how many real binaries import a missing function.
 - 32-bit-only names (stdcall/thiscall manglings, `Interlocked*`) only resolve in `build32/titania`.
 
+### Behaviour: Wine's conformance tests
+
+```sh
+gen/wtest/build.sh [dll ...]                          # cross-compiles dlls/<dll>/tests, default gen/wtest/core.txt
+gen/wtest/run.py run --titania build/titania --arch x86_64 --out DIR [dll[:unit] ...]
+gen/wtest/run.py run --titania build32/titania --arch i386 --out DIR
+gen/wtest/run.py compare OLD/results-x86_64.tsv DIR/results-x86_64.tsv       # regressions and fixes only
+```
+
+- Wine's tests are LGPL and stay outside the repository: `build.sh` configures the Wine checkout (`WTEST_WINE`)
+  out of tree with mingw in `WTEST_OUT` (default `~/.cache/titania-wtest`) and builds only the test executables.
+- One process per unit with `WINETEST_PLATFORM=windows`: `todo_wine` is off, so a failure is a difference from
+  Windows, not from Wine. Each unit runs in a bwrap sandbox (read-only host, tmpfs prefix, no network, private
+  headless Weston, lavapipe) with a timeout; results are `results-<arch>.tsv`, `summary-<arch>.md` and one
+  output file per unit. Results stay out of the repository.
+
 ## State (2026-11-29, Wine 11.23, Proton Wine a47c73f5)
 
 | | start (11-28) | round 1 | round 2 |
