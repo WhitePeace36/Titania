@@ -71,7 +71,11 @@ bool has_size(Target *t, bool *gone)
  * program's context, where destroying a swapchain may wait for the GPU and making one a Vulkan swapchain (D3D11 makes
  * them without the context). Busy meanwhile, as if presenting: no other thread composes, so no second swapchain on the
  * window, and nobody else touches its fields; but a thread that would compose leaves that to the animator (pending)
- * instead of waiting. false: the old chain is still there (another thread composes now: next time) */
+ * instead of waiting. false: the old chain is still there (another thread composes now: next time).
+ * Trade-offs: the program's presents during the switch (once per window, up to ~100 ms under GPU load) merge into one
+ * frame; a GPU-bound program that presents this target nearly all the time can put the switch off indefinitely, and
+ * the animation then moves at the program's present rate, as without an animator. Switching on the program's thread
+ * instead would cost that thread one Present of the old chain's teardown (30-114 ms measured under GPU load). */
 bool animator_switch(Target *t)
 {
     void *o[3], *dev;
