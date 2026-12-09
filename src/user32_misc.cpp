@@ -1132,16 +1132,18 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
 static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 0, false); }
 static WINAPI HWND tt_ChildWindowFromPointEx(HWND h, POINT p, UINT f) { return child_from_point(h, p, f, false); }
 static WINAPI HWND tt_RealChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 1, true); }
-static WINAPI BOOL tt_OffsetRect(RECT *r, int dx, int dy) { OffsetRect_(r, dx, dy); return TRUE; }
-static WINAPI BOOL tt_SetRect(RECT *r, int a, int b, int c, int d) { *r = (RECT){ a, b, c, d }; return TRUE; }
-static WINAPI BOOL tt_SetRectEmpty(RECT *r) { memset(r, 0, sizeof *r); return TRUE; }
-static WINAPI BOOL tt_IsRectEmpty(const RECT *r) { return r->left >= r->right || r->top >= r->bottom; }
-static WINAPI BOOL tt_CopyRect(RECT *d, const RECT *s) { *d = *s; return TRUE; }
-static WINAPI BOOL tt_EqualRect(const RECT *a, const RECT *b) { return !memcmp(a, b, sizeof *a); }
-static WINAPI BOOL tt_PtInRect(const RECT *r, POINT p) { return p.x >= r->left && p.x < r->right && p.y >= r->top && p.y < r->bottom; }
-static WINAPI BOOL tt_InflateRect(RECT *r, int dx, int dy) { r->left -= dx; r->right += dx; r->top -= dy; r->bottom += dy; return TRUE; }
+/* the rectangle functions answer a NULL rectangle with FALSE (an empty one for IsRectEmpty), as on Windows (bug: they faulted) */
+static WINAPI BOOL tt_OffsetRect(RECT *r, int dx, int dy) { if (!r) return FALSE; OffsetRect_(r, dx, dy); return TRUE; }
+static WINAPI BOOL tt_SetRect(RECT *r, int a, int b, int c, int d) { if (!r) return FALSE; *r = (RECT){ a, b, c, d }; return TRUE; }
+static WINAPI BOOL tt_SetRectEmpty(RECT *r) { if (!r) return FALSE; memset(r, 0, sizeof *r); return TRUE; }
+static WINAPI BOOL tt_IsRectEmpty(const RECT *r) { return !r || r->left >= r->right || r->top >= r->bottom; }
+static WINAPI BOOL tt_CopyRect(RECT *d, const RECT *s) { if (!d || !s) return FALSE; *d = *s; return TRUE; }
+static WINAPI BOOL tt_EqualRect(const RECT *a, const RECT *b) { return a && b && !memcmp(a, b, sizeof *a); }
+static WINAPI BOOL tt_PtInRect(const RECT *r, POINT p) { return r && p.x >= r->left && p.x < r->right && p.y >= r->top && p.y < r->bottom; }
+static WINAPI BOOL tt_InflateRect(RECT *r, int dx, int dy) { if (!r) return FALSE; r->left -= dx; r->right += dx; r->top -= dy; r->bottom += dy; return TRUE; }
 static WINAPI BOOL tt_IntersectRect(RECT *d, const RECT *a, const RECT *b)
 {
+    if (!d || !a || !b) return FALSE;
     d->left = a->left > b->left ? a->left : b->left; d->top = a->top > b->top ? a->top : b->top;
     d->right = a->right < b->right ? a->right : b->right; d->bottom = a->bottom < b->bottom ? a->bottom : b->bottom;
     if (d->left >= d->right || d->top >= d->bottom) { memset(d, 0, sizeof *d); return FALSE; }
@@ -1149,6 +1151,7 @@ static WINAPI BOOL tt_IntersectRect(RECT *d, const RECT *a, const RECT *b)
 }
 static WINAPI BOOL tt_UnionRect(RECT *d, const RECT *a, const RECT *b)
 {
+    if (!d || !a || !b) return FALSE;
     d->left = a->left < b->left ? a->left : b->left; d->top = a->top < b->top ? a->top : b->top;
     d->right = a->right > b->right ? a->right : b->right; d->bottom = a->bottom > b->bottom ? a->bottom : b->bottom;
     return TRUE;
