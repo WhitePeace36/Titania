@@ -866,6 +866,115 @@ static void test_ole32(HMODULE ole)
     CoUninitialize();
 }
 
+/* ---- topic 580: what Wine's combase conformance tests showed (values as Windows answers them) ---- */
+static LONG obj580_refs = 1; static int obj580_no_marshal;
+static const GUID IID_INoMarshal_580 = { 0xecc8691b, 0xc1db, 0x4dc0, { 0x85, 0x5e, 0x65, 0xf6, 0xc5, 0x51, 0xaf, 0x49 } };
+static const GUID IID_IAgileObject_580 = { 0x94ea2b94, 0xe9cc, 0x49e0, { 0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90 } };
+static const GUID IID_IAgileReference_580 = { 0xc03f6a43, 0x65a4, 0x9818, { 0x98, 0x7e, 0xe0, 0xb8, 0x10, 0xd2, 0xa6, 0xf2 } };
+static HRESULT WINAPI obj580_qi(IUnknown *u, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || (obj580_no_marshal && IsEqualGUID(iid, &IID_INoMarshal_580))) { InterlockedIncrement(&obj580_refs); *out = u; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI obj580_addref(IUnknown *u) { (void)u; return InterlockedIncrement(&obj580_refs); }
+static ULONG WINAPI obj580_release(IUnknown *u) { (void)u; return InterlockedDecrement(&obj580_refs); }
+static IUnknownVtbl obj580_vtbl = { obj580_qi, obj580_addref, obj580_release };
+static void test_combase_580(HMODULE cb)
+{
+    typedef HRESULT (WINAPI *wcs_t)(const WCHAR *, uint32_t, HSTRING_ *);
+    typedef HRESULT (WINAPI *wdel_t)(HSTRING_);
+    typedef HRESULT (WINAPI *w3_t)(HSTRING_, HSTRING_, HSTRING_ *);
+    typedef HRESULT (WINAPI *wpre_t)(uint32_t, WCHAR **, void **);
+    typedef HRESULT (WINAPI *wpro_t)(void *, HSTRING_ *);
+    typedef HRESULT (WINAPI *wdbuf_t)(void *);
+    typedef ULONG (WINAPI *hsz_t)(ULONG *, ULONG, HSTRING_ *);
+    typedef unsigned char *(WINAPI *hm_t)(ULONG *, unsigned char *, HSTRING_ *);
+    typedef void (WINAPI *hf_t)(ULONG *, HSTRING_ *);
+    typedef HRESULT (WINAPI *agile_t)(int, REFIID, IUnknown *, IUnknown **);
+    wcs_t pWCS = (wcs_t)GetProcAddress(cb, "WindowsCreateString");
+    wdel_t pDel = (wdel_t)GetProcAddress(cb, "WindowsDeleteString");
+    w3_t pTrimS = (w3_t)GetProcAddress(cb, "WindowsTrimStringStart"), pTrimE = (w3_t)GetProcAddress(cb, "WindowsTrimStringEnd");
+    w3_t pCat = (w3_t)GetProcAddress(cb, "WindowsConcatString");
+    wpre_t pPre = (wpre_t)GetProcAddress(cb, "WindowsPreallocateStringBuffer");
+    wpro_t pPro = (wpro_t)GetProcAddress(cb, "WindowsPromoteStringBuffer");
+    wdbuf_t pDBuf = (wdbuf_t)GetProcAddress(cb, "WindowsDeleteStringBuffer");
+    hsz_t pSz = (hsz_t)GetProcAddress(cb, "HSTRING_UserSize");
+    hm_t pMa = (hm_t)GetProcAddress(cb, "HSTRING_UserMarshal"), pUn = (hm_t)GetProcAddress(cb, "HSTRING_UserUnmarshal");
+    hf_t pFr = (hf_t)GetProcAddress(cb, "HSTRING_UserFree");
+    agile_t pAgile = (agile_t)GetProcAddress(cb, "RoGetAgileReference");
+    CHECK(pWCS && pDel && pTrimS && pTrimE && pCat && pPre && pPro && pDBuf && pSz && pMa && pUn && pFr && pAgile, "580: combase exports missing");
+    if (!(pWCS && pDel && pTrimS && pTrimE && pCat && pPre && pPro && pDBuf && pSz && pMa && pUn && pFr && pAgile)) return;
+
+    HSTRING_ s = NULL, set = NULL, r = NULL;
+    pWCS(L"abcdef", 6, &s); pWCS(L"xyz", 3, &set);
+    /* nothing to trim or to append: the same string with one more reference, not a copy */
+    CHECK(pTrimS(s, set, &r) == S_OK && r == s, "580: WindowsTrimStringStart(nothing trimmed) is the same string"); pDel(r);
+    CHECK(pTrimE(s, set, &r) == S_OK && r == s, "580: WindowsTrimStringEnd(nothing trimmed) is the same string"); pDel(r);
+    CHECK(pCat(s, NULL, &r) == S_OK && r == s, "580: WindowsConcatString(s, NULL) is s"); pDel(r);
+    CHECK(pCat(NULL, s, &r) == S_OK && r == s, "580: WindowsConcatString(NULL, s) is s"); pDel(r);
+    r = (HSTRING_)(uintptr_t)1;
+    CHECK(pCat(NULL, NULL, &r) == S_OK && r == NULL, "580: WindowsConcatString(NULL, NULL) is the empty string");
+    CHECK(pCat(s, set, NULL) == E_INVALIDARG, "580: WindowsConcatString(out NULL)");
+    /* a buffer whose terminator the program overwrote is not promoted and stays a buffer */
+    WCHAR *chars = NULL; void *buf = NULL;
+    CHECK(pPre(3, &chars, &buf) == S_OK && chars && chars[3] == 0, "580: WindowsPreallocateStringBuffer");
+    if (chars) {
+        chars[3] = 'a';
+        CHECK(pPro(buf, &r) == E_INVALIDARG, "580: WindowsPromoteStringBuffer(no terminator)");
+        CHECK(pDBuf(buf) == S_OK, "580: the buffer is still the caller's after a failed promotion");
+    }
+
+    /* HSTRING user marshalling, the wire form: 8-aligned, ULONG WDT_INPROC64_CALL / WDT_INPROC_CALL in every context */
+    const ULONG tag = sizeof(void *) == 8 ? 0x50746457u : 0x48746457u;
+    struct { ULONG context; HSTRING_ str; } inproc;
+    ULONG local = 0 /* MSHCTX_LOCAL */, in = 3 /* MSHCTX_INPROC */, v;
+    unsigned char *w = (unsigned char *)calloc(1, 96), *end;
+    HSTRING_ none = NULL, out = NULL;
+    CHECK(pSz(&local, 0, &s) == 8 + 12 && pSz(&local, 1, &s) == 8 + 8 + 12 && pSz(&local, 0, &none) == 8, "580: HSTRING_UserSize(local)");
+    CHECK(pSz(&in, 0, &s) == sizeof inproc && pSz(&in, 1, &s) == 8 + sizeof inproc && pSz(&in, 0, &none) == sizeof inproc, "580: HSTRING_UserSize(inproc)");
+    end = pMa(&local, w + 1, &s);   /* aligned up to w + 8 */
+    memcpy(&v, w + 8, 4); CHECK(end == w + 28 && v == tag, "580: HSTRING_UserMarshal(local) tag %#lx, %d bytes", (unsigned long)v, (int)(end - w));
+    memcpy(&v, w + 12, 4); CHECK(v == 12 && !memcmp(w + 16, L"abcdef", 12), "580: HSTRING_UserMarshal(local): byte count, then the characters");
+    v = 0xdeadbeef; memcpy(w + 8, &v, 4);   /* the tag is not validated (Titania raised RPC_S_INVALID_TAG) */
+    CHECK(pUn(&local, w + 1, &out) == w + 28 && out && out != s, "580: HSTRING_UserUnmarshal(local) makes a new string");
+    if (out) { r = NULL; CHECK(pTrimS(out, set, &r) == S_OK && r == out, "580: unmarshalled string is usable"); pDel(r); }
+    pFr(&local, &out);
+    memset(w, 0xee, 96);
+    end = pMa(&local, w, &none); memcpy(&v, w + 4, 4);
+    out = (HSTRING_)(uintptr_t)0; CHECK(end == w + 8 && v == 0 && pUn(&local, w, &out) == w + 8 && out == NULL, "580: the empty string is a zero byte count");
+    memset(w, 0, 96);
+    end = pMa(&in, w, &s); memcpy(&inproc, w, sizeof inproc);
+    CHECK(end == w + sizeof inproc && inproc.context == tag && inproc.str == s, "580: HSTRING_UserMarshal(inproc) is the string itself");
+    out = NULL; CHECK(pUn(&in, w, &out) == w + sizeof inproc && out == s, "580: HSTRING_UserUnmarshal(inproc)");
+    pFr(&in, &out);
+    end = pMa(&in, w, &none); memcpy(&inproc, w, sizeof inproc);
+    CHECK(end == w + sizeof inproc && inproc.str == NULL, "580: HSTRING_UserMarshal(inproc, NULL)");
+    free(w);
+    pDel(s); pDel(set);
+
+    /* RoGetAgileReference (called before this thread or any other initialised COM) */
+    IUnknown obj = { &obj580_vtbl }, *ref = (IUnknown *)(uintptr_t)1, *got = NULL, *agile = NULL;
+    CHECK(pAgile(0, &IID_IUnknown, &obj, &ref) == CO_E_NOTINITIALIZED, "580: RoGetAgileReference without an apartment");
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK(pAgile(2, &IID_IUnknown, &obj, &ref) == E_INVALIDARG, "580: RoGetAgileReference(unknown option)");
+    CHECK(pAgile(0, &IID_IAgileReference_580, &obj, &ref) == E_NOINTERFACE && obj580_refs == 1, "580: RoGetAgileReference(interface the object lacks)");
+    obj580_no_marshal = 1;
+    CHECK(pAgile(0, &IID_IUnknown, &obj, &ref) == CO_E_NOT_SUPPORTED && obj580_refs == 1, "580: RoGetAgileReference(INoMarshal object), refs %ld", obj580_refs);
+    obj580_no_marshal = 0;
+    ref = NULL;
+    CHECK(pAgile(1, &IID_IUnknown, &obj, &ref) == S_OK && ref && obj580_refs == 2, "580: RoGetAgileReference holds one reference, refs %ld", obj580_refs);
+    if (ref) {
+        CHECK(ref->lpVtbl->QueryInterface(ref, &IID_IAgileObject_580, (void **)&agile) == S_OK && agile, "580: an agile reference is an agile object");
+        if (agile) agile->lpVtbl->Release(agile);
+        typedef HRESULT (WINAPI *resolve_t)(IUnknown *, REFIID, void **);
+        resolve_t resolve = (resolve_t)((void **)ref->lpVtbl)[3];
+        CHECK(resolve(ref, &IID_IUnknown, (void **)&got) == S_OK && got == &obj && obj580_refs == 3, "580: IAgileReference::Resolve");
+        if (got) got->lpVtbl->Release(got);
+        CHECK(ref->lpVtbl->Release(ref) == 0 && obj580_refs == 1, "580: the agile reference lets go of the object, refs %ld", obj580_refs);
+    }
+    CoUninitialize();
+}
+
 /* ---- Test 3: combase REAL-Wine APIs ---- */
 static void test_combase(HMODULE cb)
 {
@@ -1070,6 +1179,7 @@ int main(void)
     CHECK(rpc && ole && cb, "Failed to load rpcrt4/ole32/combase");
     if (rpc) test_rpcrt4(rpc);
     if (ole) test_ole32(ole);
+    if (cb) test_combase_580(cb);
     if (cb) test_combase(cb);
     if (failures) {
         fprintf(stderr, "P3_COM_450 FAILED (%d failures)\n", failures);

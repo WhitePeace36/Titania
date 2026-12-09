@@ -2315,7 +2315,7 @@ static WINAPI HRESULT tt_WindowsConcatString(hstr *a, hstr *b, hstr **out)
     if (!out) return (HRESULT)0x80070057;
     uint32_t la = a ? a->len : 0, lb = b ? b->len : 0;
     *out = nullptr;
-    if (!la && !lb) return 0;
+    if (!la || !lb) return tt_WindowsDuplicateString(la ? a : lb ? b : nullptr, out);   /* one side empty: the other string itself, as Windows */
     std::vector<WCHAR> t(la + lb);
     if (la) memcpy(t.data(), a->buf, la * 2);
     if (lb) memcpy(t.data() + la, b->buf, lb * 2);

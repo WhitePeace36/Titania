@@ -1320,18 +1320,26 @@ static WINAPI HRESULT tt_CoAllowSetForegroundWindow(tt::IUnknown *unk, void *r)
     }
     return hr < 0 ? hr : E_INVALIDARG_;
 }
-/* RoGetAgileReference: Titania's objects are agile, the reference just holds the object */
+/* RoGetAgileReference: Titania's objects are agile, the reference just holds the interface it was asked for
+ * (one reference, as Windows; shortcut: Resolve from another apartment hands out the object, not a proxy) */
+long tt_com_apartment(void);   /* misc.cpp */
 namespace tt_shell_ext_com {
 struct IAgileReference_ : tt::IUnknown { virtual HRESULT WINAPI Resolve(const GUID &, void **) = 0; };
 } // namespace tt_shell_ext_com
 namespace {
 using tt_shell_ext_com::IAgileReference_;
 TT_GUID(IID_IAgileReference_, 0xC03F6A43, 0x65A4, 0x9818, 0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2);
+TT_GUID(IID_IAgileObject_s, 0x94EA2B94, 0xE9CC, 0x49E0, 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90);
+TT_GUID(IID_INoMarshal_s, 0xECC8691B, 0xC1DB, 0x4DC0, 0x85, 0x5E, 0x65, 0xF6, 0xC5, 0x51, 0xAF, 0x49);
 struct AgileRef final : IAgileReference_ {
-    LONG refs = 1; tt::IUnknown *obj;
-    explicit AgileRef(tt::IUnknown *o) : obj(o) { obj->AddRef(); }
+    LONG refs = 1; tt::IUnknown *obj;   /* owns the reference it is given */
+    explicit AgileRef(tt::IUnknown *o) : obj(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { if (!out) return (HRESULT)0x80004003; if (iid == IID_IUnknown_s || iid == IID_IAgileReference_) { AddRef(); *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
+    {
+        if (!out) return (HRESULT)0x80004003;
+        if (iid == IID_IUnknown_s || iid == IID_IAgileReference_ || iid == IID_IAgileObject_s) { AddRef(); *out = this; return 0; }
+        *out = nullptr; return (HRESULT)0x80004002;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { obj->Release(); delete this; } return (ULONG)r; }
     HRESULT WINAPI Resolve(const GUID &iid, void **out) override { return obj->QueryInterface(iid, out); }
@@ -1339,14 +1347,21 @@ struct AgileRef final : IAgileReference_ {
 }
 static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID &iid, tt::IUnknown *unk, void **out)
 {
-    (void)options;
     if (!unk || !out) return E_INVALIDARG_;
     *out = nullptr;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    if (options != 0 /* AGILEREFERENCE_DEFAULT */ && options != 1 /* AGILEREFERENCE_DELAYEDMARSHAL */) return E_INVALIDARG_;
     void *probe = nullptr;
-    HRESULT hr = unk->QueryInterface(iid, &probe);
-    if (hr) return hr;
-    ((tt::IUnknown *)probe)->Release();
-    *out = static_cast<IAgileReference_ *>(new AgileRef(unk));
+    if (unk->QueryInterface(iid, &probe) < 0 || !probe) return (HRESULT)0x80004002;   /* E_NOINTERFACE */
+    tt::IUnknown *obj = (tt::IUnknown *)probe;
+    void *no_marshal = nullptr;
+    if (unk->QueryInterface(IID_INoMarshal_s, &no_marshal) >= 0 && no_marshal) {
+        ((tt::IUnknown *)no_marshal)->Release(); obj->Release();
+        return (HRESULT)0x80004021;   /* CO_E_NOT_SUPPORTED */
+    }
+    AgileRef *ref = new (std::nothrow) AgileRef(obj);
+    if (!ref) { obj->Release(); return (HRESULT)0x8007000E; }
+    *out = static_cast<IAgileReference_ *>(ref);
     return 0;
 }
 
