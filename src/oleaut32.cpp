@@ -18,7 +18,7 @@
 
 extern "C" WINAPI BSTR tt_SysAllocStringByteLen(const char *s, UINT bytes)
 {
-    if ((size_t)bytes > SIZE_MAX - 6) return NULL;
+    if (bytes >= 0xffffffffu - 6) return NULL;   /* the 32-bit size with the length prefix and the NUL does not fit, on every architecture (bug: 4 GiB were read from s) */
     uint8_t *p = (uint8_t *)tt_heap_alloc((size_t)bytes + 4 + 2, false);
     if (!p) return NULL;
     *(DWORD *)p = bytes;
@@ -691,8 +691,7 @@ static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *ou
     if (psa->fFeatures & FADF_VARIANT) { tt_VariantInit((VARIANT *)out); return tt_VariantCopy((VARIANT *)out, (VARIANT *)cell); }
     if (psa->fFeatures & FADF_RECORD) {   /* out: the caller's record (initialised by the copy) */
         if (!sa_rec(psa)) return E_INVALIDARG;
-        memset(out, 0, psa->cbElements);
-        return sa_rec(psa)->RecordCopy(cell, out);
+        return sa_rec(psa)->RecordCopy(cell, out);   /* out is the record info's business alone, as on Windows (bug: it was zeroed first, a fault for a pointer only RecordCopy understands) */
     }
     if (psa->fFeatures & FADF_BSTR) {
         BSTR s = *(BSTR *)cell;

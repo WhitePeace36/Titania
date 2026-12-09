@@ -534,6 +534,9 @@ bool get_value(In &r, PV &v, UINT cp, int depth)
 
 const char B32[] = "abcdefghijklmnopqrstuvwxyz012345";
 static const char16_t SUMMARY_NAME[] = u"\5SummaryInformation", DOCSUM_NAME[] = u"\5DocumentSummaryInformation";
+/* A program's NULL for a REFFMTID: E_INVALIDARG on Windows (bug: a fault). The compiler takes a reference for
+ * non-null, so it is asked through a pointer it cannot see through. */
+bool null_ref(const void *p) { const void *volatile q = p; return !q; }
 ustr fmtid_name(const GUID &g)
 {
     if (g == FMTID_SummaryInformation_) return SUMMARY_NAME;
@@ -1036,6 +1039,7 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
+        if (null_ref(&fmtid)) return E_INVALIDARG;
         if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) == STGM_READ || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
@@ -1079,6 +1083,7 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
+        if (null_ref(&fmtid)) return E_INVALIDARG;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & ~(0x73u | STGM_TRANSACTED | STGM_DIRECT))) return cfb::STG_E_INVALIDFLAG;
         ustr name = fmtid_name(fmtid);
         DWORD sm = (mode & 3) | STGM_SHARE_EXCLUSIVE;
@@ -1105,6 +1110,7 @@ public:
     }
     HRESULT WINAPI Delete(const GUID &fmtid) override
     {
+        if (null_ref(&fmtid)) return E_INVALIDARG;
         ustr name = fmtid_name(fmtid);
         if (fmtid == FMTID_UserDefinedProperties_) {
             /* only its section goes */
