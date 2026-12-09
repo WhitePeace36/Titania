@@ -148,6 +148,19 @@ int tt_ws2::host_getaddrinfo(const char *node, const char *service, const addrin
         return own_addresses(service, hints, res);
     return getaddrinfo(node, service, hints, res);
 }
+/* TITANIA_DEBUG: what a name resolved to (a login sequence cannot be read from a log without it); TEB-free */
+static __attribute__((noinline, cold)) void trace_gai(const char *node, const char *service, int r, const addrinfo *res)
+{
+    char list[400] = ""; size_t o = 0; int n = 0;
+    for (const addrinfo *a = res; a && o + 64 < sizeof list; a = a->ai_next, n++) {
+        char ip[INET6_ADDRSTRLEN] = "?";
+        if (a->ai_family == AF_INET && a->ai_addr) inet_ntop(AF_INET, &((const sockaddr_in *)a->ai_addr)->sin_addr, ip, sizeof ip);
+        else if (a->ai_family == AF_INET6 && a->ai_addr) inet_ntop(AF_INET6, &((const sockaddr_in6 *)a->ai_addr)->sin6_addr, ip, sizeof ip);
+        o += (size_t)snprintf(list + o, sizeof list - o, "%s%s", n ? ", " : "", ip);
+    }
+    if (r) tt_log("getaddrinfo(%s, %s) failed: %s (WSA %d)\n", node ? node : "(null)", service ? service : "(null)", gai_strerror(r), eai_to_wsa(r));
+    else tt_log("getaddrinfo(%s, %s) -> %s\n", node ? node : "(null)", service ? service : "(null)", list);
+}
 /* TEB-free core: safe on gai_lookup's native pthread (never calls set_wsa / tt_teb). */
 static int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
 {
@@ -157,6 +170,7 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
     addrinfo h = {}, *res = nullptr;
     if (hints) { h.ai_flags = ai_flags_from_win(hints->ai_flags); h.ai_family = family_from_win(hints->ai_family); h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
     int r = host_getaddrinfo(node, service, hints ? &h : nullptr, &res);
+    if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) return eai_to_wsa(r);
     *out = convert_ai(res);
     freeaddrinfo(res);

@@ -17,7 +17,13 @@
 __thread int tt_ws2::wsa_error;
 int tt_ws2::wsa_started;
 
-void tt_ws2::set_wsa(int e) { wsa_error = e; tt_set_last_error((DWORD)e); }
+void tt_ws2::set_wsa(int e)
+{
+    wsa_error = e; tt_set_last_error((DWORD)e);
+    /* TITANIA_DEBUG=2: the errors a program sees (3: also "would block" and "pending", the normal answers) */
+    if (__builtin_expect(tt_debug >= 2, 0) && e && (tt_debug >= 3 || (e != WSAEWOULDBLOCK && e != WSA_IO_PENDING)))
+        tt_log("winsock: WSAGetLastError = %d\n", e);
+}
 
 int tt_ws2::errno_to_wsa(int e)
 {
@@ -940,6 +946,8 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
         op->tracked = false;
     }
     DWORD bytes = (DWORD)op->done;
+    if (__builtin_expect(tt_debug >= 2, 0) && op->kind == OP_RECV)
+        tt_log("WSARecv(ov %p) completed: status %#x, %u bytes\n", (void *)op->ov, (unsigned)status, (unsigned)bytes);
     if (op->cb && op->thread) {
         op->ov->InternalHigh = bytes;
         __atomic_store_n(&op->ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
@@ -974,6 +982,8 @@ void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
 }
 static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, DWORD bytes)
 {
+    if (__builtin_expect(tt_debug >= 2, 0))   /* (a WSASend or WSARecv that did not have to wait) */
+        tt_log("winsock: overlapped I/O (ov %p) completed at once: status %#x, %u bytes\n", (void *)ov, (unsigned)status, (unsigned)bytes);
     if (cb) {
         tt_object *th = tt_current()->handle_obj;
         if (th) {
