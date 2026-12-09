@@ -504,6 +504,7 @@ struct Renderer {
         /* smaller than the input: the better filters take the average of more samples */
         double shrink = t.affine() ? fmax(hypot(inv.m[0][0], inv.m[0][1]), hypot(inv.m[1][0], inv.m[1][1])) : 2;
         if (interp >= 3 && shrink > 1) fx.samples = interp == 3 ? 2 : (UINT32)fmin(ceil(shrink), 8);
+        if (fx.samples > 1) fx.flags &= ~F_CUBIC;   /* many bilinear samples instead of 16 each */
         coords(o, in, inv, fx.a, true);
         UINT address = hard ? CLAMP : BORDER;
         pass(o, dev->ps_fx, fx, &in, dev->sampler(interp != 0 && !(fx.flags & F_CUBIC), address, address));

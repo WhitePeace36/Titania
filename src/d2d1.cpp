@@ -175,7 +175,9 @@ void Device::submit()
     if (state) d3d::swap_state(ctx1, state, &prev_state);
     setup_pipeline();
     void *cur_blend = nullptr, *cur_samp = nullptr;
+    bool no_constants = false;   /* until C_OPACITY_END: the shader would run with stale ones (an effect's loop counts) */
     for (Cmd &k : cmds) {
+        if (no_constants && k.op == C_DRAW) continue;
         switch (k.op) {
         case C_TARGET: {
             d3d::ps_srv(c, nullptr, nullptr);
@@ -211,15 +213,16 @@ void Device::submit()
         }
         case C_OPACITY: {
             d3d::MAPPED m;
-            if (SUCCEEDED(d3d::map(c, cb_op, d3d::MAP_WRITE_DISCARD, &m))) {
-                memcpy(m.pData, &data[k.off], sizeof(Params));
-                d3d::unmap(c, cb_op);
-            }
+            no_constants = FAILED(d3d::map(c, cb_op, d3d::MAP_WRITE_DISCARD, &m));
+            if (no_constants) break;
+            memcpy(m.pData, &data[k.off], sizeof(Params));
+            d3d::unmap(c, cb_op);
             d3d::ps_shader(c, k.res ? k.res : ps_op);   /* an effect's shader has its constants and second input there too */
             d3d::ps_opacity(c, cb_op, k.srv, k.samp);
             break;
         }
         case C_OPACITY_END:
+            no_constants = false;
             d3d::ps_shader(c, ps);
             d3d::ps_opacity(c, cb_op, nullptr, nullptr);
             break;

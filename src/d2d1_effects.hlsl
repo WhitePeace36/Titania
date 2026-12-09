@@ -36,7 +36,7 @@ float4 texel_cubic(float2 uv)
     return s;
 }
 
-float4 in0(float2 p)
+float4 in0(float2 p, bool cubic = true)
 {
     float3 q = float3(p, 1);
     float2 uv = float2(dot(a0.xyz, q), dot(a1.xyz, q));
@@ -47,7 +47,7 @@ float4 in0(float2 p)
     }
     /* without soft edges: the input's own edge pixels up to its edge, nothing behind it */
     if ((op.z & F_HARD) && (any(uv < 0) || any(uv > 1))) return 0;
-    if (op.z & F_CUBIC) return texel_cubic(uv);
+    if (cubic && (op.z & F_CUBIC)) return texel_cubic(uv);
     return tex.SampleLevel(smp, uv, 0);
 }
 
@@ -57,15 +57,20 @@ float4 in1(float2 p)
     return tex1.SampleLevel(smp1, float2(dot(b0.xyz, q), dot(b1.xyz, q)), 0);
 }
 
-/* input 0 averaged over n x n samples of the output texel */
+/* input 0 averaged over n x n samples of the output texel. The loops in this file have a fixed bound whatever the
+ * constants say: an endless shader hangs the GPU for the whole desktop */
 float4 sampled(float2 p)
 {
-    uint n = op.w;
+    uint n = min(op.w, 8u);
     if (n <= 1) return in0(p);
     float4 s = 0;
-    for (uint j = 0; j < n; j++)
-        for (uint i = 0; i < n; i++)
-            s += in0(p + (float2(i, j) + 0.5) / n - 0.5);
+    [loop] for (uint j = 0; j < 8; j++) {
+        if (j >= n) break;
+        [loop] for (uint i = 0; i < 8; i++) {
+            if (i >= n) break;
+            s += in0(p + (float2(i, j) + 0.5) / n - 0.5, false);   /* bilinear: at most 64 fetches */
+        }
+    }
     return s / (n * n);
 }
 
@@ -199,11 +204,12 @@ float4 ps_kernel(VOut i) : SV_Target
     float3 q = float3(i.pos.xy, 1);
     float2 uv = float2(dot(a0.xyz, q), dot(a1.xyz, q)), d = c[0].xy;
     float4 s = tex.SampleLevel(smp, uv, 0);
-    int n = (int)c[0].z, k;
+    int n = clamp((int)c[0].z, 0, 256), k;
     if (op.x == 0 || op.x == 1) {
         /* Gaussian: two samples at once, between them where the linear filter gives both their weight */
         float sum = 1;
-        for (k = 1; k <= n; k += 2) {
+        [loop] for (k = 1; k <= 256; k += 2) {
+            if (k > n) break;
             float w0 = exp(c[0].w * k * k), w1 = k + 1 <= n ? exp(c[0].w * (k + 1) * (k + 1)) : 0, w = w0 + w1;
             float2 o = d * (k + w1 / w);
             s += (tex.SampleLevel(smp, uv + o, 0) + tex.SampleLevel(smp, uv - o, 0)) * w;
@@ -214,12 +220,17 @@ float4 ps_kernel(VOut i) : SV_Target
     }
     if (op.x == 2) {   /* the average of n samples, centred */
         s = 0;
-        for (k = 0; k < n; k++) s += tex.SampleLevel(smp, uv + d * (k - (n - 1) * 0.5), 0);
-        return s / n;
+        [loop] for (k = 0; k < 256; k++) {
+            if (k >= n) break;
+            s += tex.SampleLevel(smp, uv + d * (k - (n - 1) * 0.5), 0);
+        }
+        return s / max(n, 1);
     }
     /* morphology: 3 the smallest, 4 the largest of the c[0].w samples from -n */
     s = tex.SampleLevel(smp, uv - d * n, 0);
-    for (k = 1; k < (int)c[0].w; k++) {
+    int m = clamp((int)c[0].w, 1, 256);
+    [loop] for (k = 1; k < 256; k++) {
+        if (k >= m) break;
         float4 v = tex.SampleLevel(smp, uv + d * (k - n), 0);
         s = op.x == 3 ? min(s, v) : max(s, v);
     }

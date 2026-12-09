@@ -1095,7 +1095,36 @@ static void test_blur(void)
     ok(!bad, "erode: %d wrong pixels", bad);
     UINT32 u = 0; ok(set(e, D2D1_MORPHOLOGY_PROP_WIDTH, &u, 4) == E_INVALIDARG, "width 0");
     u = 101; ok(set(e, D2D1_MORPHOLOGY_PROP_WIDTH, &u, 4) == E_INVALIDARG, "width 101");
-    REL(e); REL(bar); REL(b);
+    REL(e); REL(bar);
+
+    /* constants the shaders must survive (their loops have a fixed bound): colours that are no numbers in a
+     * texture, an infinite one, the longest kernels the properties allow */
+    Fx *fl = fx(&CLSID_D2D1Flood);
+    float inf_c[4] = { 1, 0, INFINITY, 1 }, huge_c[4] = { 3e38f, -3e38f, 2147483648.f, 1 };
+    HRESULT hr = set(fl, 0, inf_c, 16);
+    ok(hr == S_OK || hr == E_INVALIDARG, "an infinite colour: %#lx", hr);
+    if (hr != S_OK) setv(fl, 0, huge_c[0], huge_c[1], huge_c[2], huge_c[3], 4);
+    Fx *after[4] = { fx_on(&CLSID_D2D1GaussianBlur, out(fl)), fx_on(&CLSID_D2D1Shadow, out(fl)), fx_on(&CLSID_D2D1DirectionalBlur, out(fl)), fx_on(&CLSID_D2D1Morphology, out(fl)) };
+    setv(after[1], D2D1_SHADOW_PROP_COLOR, 1, 1, 3e38f, 1, 4);
+    for (int i = 0; i < 4; i++) {
+        hr = draw_with(out(after[i]), 0, 0, NULL, 1, 0, NULL, 0);
+        ok(hr == S_OK, "after an infinite flood, effect %d: %#lx", i, hr);
+        REL(after[i]);
+    }
+    REL(fl);
+    ID2D1RenderTarget_SetDpi(AS_RT(dc), 9600, 9600);
+    e = fx_on(&CLSID_D2D1Morphology, b);
+    setu(e, D2D1_MORPHOLOGY_PROP_WIDTH, 100); setu(e, D2D1_MORPHOLOGY_PROP_HEIGHT, 100);
+    setu(e, D2D1_MORPHOLOGY_PROP_MODE, D2D1_MORPHOLOGY_MODE_DILATE);
+    hr = draw_with(out(e), -0.2f, -0.2f, NULL, 1, 0, NULL, 0);
+    ok(hr == S_OK && at(10, 10) == 0xffffffff, "a morphology of 10000 pixels: %#lx %08lx", hr, at(10, 10));
+    REL(e);
+    e = fx_on(&CLSID_D2D1DirectionalBlur, b);
+    setf(e, 0, 250); setf(e, 1, 45);
+    hr = draw_with(out(e), 0, 0, NULL, 1, 0, NULL, 0);
+    ok(hr == S_OK, "a directional blur of 25000 pixels: %#lx", hr);
+    set_dpi(96);
+    REL(e); REL(b);
 }
 
 /* ---- graphs, DrawImage, other DPI values ---- */
