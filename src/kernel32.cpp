@@ -493,7 +493,8 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
     memset(dtz, 0, sizeof *dtz);
     extern bool tt_get_dtz_override(void *dtzi_out);
     if (tt_get_dtz_override(dtz)) {
-        if (dtz->tz.StandardDate.wMonth == 0 || dtz->tz.DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
+        if (dtz->DynamicDaylightTimeDisabled || dtz->tz.StandardDate.wMonth == 0 || dtz->tz.DaylightDate.wMonth == 0)
+            return 0 /* TIME_ZONE_ID_UNKNOWN */;
         time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
         return tm.tm_isdst > 0 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
     }

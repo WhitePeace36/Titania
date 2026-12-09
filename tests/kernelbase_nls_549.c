@@ -191,14 +191,18 @@ static void test_duration_format(void)
     n = fn(L"en-US", 0, &st, 0, L"hh:mm:ss", buf, 4);
     CHECK(n == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "small buf failed properly");
 
-    /* Mutual exclusion (both lpDuration and ullDuration) */
+    /* Precedence: when both lpDuration and ullDuration are non-zero, lpDuration takes precedence (MSDN) */
+    n = fn(L"en-US", 0, &st, 99999999999ULL, L"d'd' hh:mm:ss.fff", buf, 128);
+    CHECK(n > 0 && wcscmp(buf, L"2d 03:04:05.678") == 0, "lpDuration takes precedence over ullDuration: '%ls' (%d)", buf, n);
+
+    /* Non-zero dwFlags with custom lpFormat rejected with ERROR_INVALID_FLAGS (MSDN) */
     SetLastError(0);
-    n = fn(L"en-US", 0, &st, 10000ULL, L"hh:mm:ss", buf, 128);
-    CHECK(n == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "both duration args rejected");
+    n = fn(L"en-US", LOCALE_NOUSEROVERRIDE, NULL, 0, L"hh:mm:ss", buf, 128);
+    CHECK(n == 0 && GetLastError() == ERROR_INVALID_FLAGS, "dwFlags != 0 with lpFormat rejected");
 
     /* Invalid flags */
     SetLastError(0);
-    n = fn(L"en-US", 0x1234, NULL, 0, L"hh:mm:ss", buf, 128);
+    n = fn(L"en-US", 0x1234, NULL, 0, NULL, buf, 128);
     CHECK(n == 0 && GetLastError() == ERROR_INVALID_FLAGS, "invalid flags rejected");
 
     /* Bad pointer */
@@ -305,6 +309,16 @@ static void test_ui_lang_and_indirect_strings(void)
     CHECK(pLSBR(0x8, L"en-US", L"Hello Plain Reference", sbuf, 128, NULL, &out_cch) == TRUE && wcscmp(sbuf, L"Hello Plain Reference") == 0, "LSBR plain copy");
     SetLastError(0);
     CHECK(pLSBR(0x8, L"en-US", L"@nonexistent_kb4_missing_999.dll,-42", sbuf, 128, NULL, NULL) == FALSE && GetLastError() != 0, "LSBR missing dll fails");
+    /* Positive ID rejected per Win32 indirect string syntax (@dll,-id) */
+    SetLastError(0);
+    CHECK(pLSBR(0x8, L"en-US", L"@nonexistent_kb4_missing_999.dll,42", sbuf, 128, NULL, NULL) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER,
+          "LSBR positive id rejected");
+    /* Output pointer not mutated when Buffer probe fails */
+    out_cch = 0xCAFE;
+    SetLastError(0);
+    CHECK(pLSBR(0x8, L"en-US", L"Plain", (WCHAR *)(uintptr_t)0x10, 16, NULL, &out_cch) == FALSE &&
+          GetLastError() == ERROR_NOACCESS && out_cch == 0xCAFE,
+          "LSBR bad Buffer leaves pcchBufferOut untouched");
 
     /* Real @<pe>,-101 indirect resource string test via BeginUpdateResourceW/UpdateResourceW */
     WCHAR self_path[MAX_PATH], tmp_dir[MAX_PATH], tmp_pe[MAX_PATH];
@@ -366,10 +380,13 @@ static void test_ui_lang_and_indirect_strings(void)
     hr = pSHLI(NULL, sbuf, 128, NULL, 0, NULL);
     CHECK(hr == E_INVALIDARG && GetLastError() == 0x55AA, "SHLoadIndirectStringInternal NULL");
 
-    /* LoadStringBaseExW missing resource & bad pointer */
+    /* LoadStringBaseExW missing resource, out-of-range uID (>= 0x10000) & bad pointer */
     SetLastError(0);
     int r = pLSBE(GetModuleHandleW(NULL), 65000, sbuf, 64, 0x0409);
     CHECK(r == 0 && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND, "LoadStringBaseExW missing id");
+    SetLastError(0);
+    r = pLSBE(GetModuleHandleW(NULL), 0x100000u, sbuf, 64, 0);
+    CHECK(r == 0 && GetLastError() == ERROR_RESOURCE_NAME_NOT_FOUND, "LoadStringBaseExW uID=0x100000 safely rejected");
     SetLastError(0);
     r = pLSBE(GetModuleHandleW(NULL), 1, (WCHAR *)(uintptr_t)0x10, 16, 0);
     CHECK(r == 0 && GetLastError() == ERROR_NOACCESS, "LoadStringBaseExW bad ptr");
@@ -589,12 +606,22 @@ static void test_strchr_and_codepage(void)
     CHECK(pNIW((const WCHAR *)(uintptr_t)0x10, L'a', 5) == NULL, "StrChrNIW bad ptr safe");
     CHECK(GetLastError() == 0x3131, "StrChrNIW preserved LE");
 
-    /* StrChrA_MB */
+    /* StrChrA_MB (single-byte, sign-extended high byte, and DBCS little-endian if CP 932) */
     const char *as = "Alpha Beta";
     SetLastError(0x3232);
     CHECK(pMB(as, 'B') == as + 6, "StrChrA_MB match");
+    CHECK(pMB(as, (WORD)(0xFF00u | (unsigned char)'B')) == as + 6, "StrChrA_MB ignores high byte on non-lead char");
     CHECK(pMB(as, 'Z') == NULL, "StrChrA_MB miss");
     CHECK(pMB((const char *)(uintptr_t)0x10, 'A') == NULL, "StrChrA_MB bad ptr safe");
+    if (GetACP() == 932) {
+        /* Shift-JIS "SO" = 0x83 0x5C followed by literal '\\' (0x5C) */
+        const char sjis[]      = { (char)0x83, (char)0x5C, '\\', 0 };
+        const char sjis_only[] = { (char)0x83, (char)0x5C, 'A', 0 };
+        CHECK(pMB(sjis, '\\') == sjis + 2, "StrChrA_MB CP932 skips 0x5C trail byte");
+        CHECK(pMB(sjis, (WORD)(0xFF00u | '\\')) == sjis + 2, "StrChrA_MB CP932 masks high byte on non-lead char");
+        CHECK(pMB(sjis_only, (WORD)(0x83u | (0x5Cu << 8))) == sjis_only, "StrChrA_MB CP932 matches little-endian DBCS WORD");
+        CHECK(pMB(sjis_only, (WORD)(0x5Cu | (0x83u << 8))) == NULL, "StrChrA_MB CP932 rejects reversed DBCS WORD");
+    }
     CHECK(GetLastError() == 0x3232, "StrChrA_MB preserved LE");
 
     /* GetCPFileNameFromRegistry */
@@ -752,6 +779,9 @@ static void test_nls_locale_cal_etw_mui_internals(void)
         CHECK(pGUOS(locNode, LOCALE_SDECIMAL, buf, 64) == TRUE && wcscmp(buf, L",") == 0, "GetUserOverrideString got '%ls'", buf);
         WORD ov_w = 0;
         CHECK(pGUOW(locNode, LOCALE_IDIGITS, &ov_w) == TRUE && ov_w == 3, "GetUserOverrideWord got %u", (unsigned)ov_w);
+        DWORD ov_num = 0;
+        CHECK(pGUI(locNode, LOCALE_IDIGITS | LOCALE_RETURN_NUMBER, (WCHAR *)&ov_num, 2, TRUE) == 2 && ov_num == 3,
+              "GetUserInfo LOCALE_RETURN_NUMBER override got %lu", (unsigned long)ov_num);
         if (had_dec) RegSetValueExW(hk, L"sDecimal", 0, REG_SZ, (const BYTE *)old_dec, cb_dec);
         else RegDeleteValueW(hk, L"sDecimal");
         if (had_dig) RegSetValueExW(hk, L"iDigits", 0, REG_SZ, (const BYTE *)old_dig, cb_dig);

@@ -485,17 +485,22 @@ static void clear_mui_string_cache()
 static const WCHAR *find_string_resource_in_module(HMODULE hMod, UINT uID, WORD wLangId, int *len_out)
 {
     if (len_out) *len_out = 0;
-    static void *s_find_ex, *s_find, *s_load, *s_lock;
+    /* Win32 RT_STRING IDs are 16-bit (0..0xFFFF); higher values would make (uID>>4)+1 >= 0x10000 (non-IS_INTRESOURCE). */
+    if (uID > 0xFFFFu) return nullptr;
+
+    static void *s_find_ex, *s_find, *s_load, *s_lock, *s_size;
     typedef HANDLE (WINAPI *FindResourceExW_t)(HMODULE, const WCHAR *, const WCHAR *, WORD);
     typedef HANDLE (WINAPI *FindResourceW_t)(HMODULE, const WCHAR *, const WCHAR *);
     typedef HANDLE (WINAPI *LoadResource_t)(HMODULE, HANDLE);
     typedef void *(WINAPI *LockResource_t)(HANDLE);
+    typedef DWORD (WINAPI *SizeofResource_t)(HMODULE, HANDLE);
 
     auto pFindEx = builtin_fn<FindResourceExW_t>(&s_find_ex, "kernel32", "FindResourceExW");
     auto pFind   = builtin_fn<FindResourceW_t>(&s_find, "kernel32", "FindResourceW");
     auto pLoad   = builtin_fn<LoadResource_t>(&s_load, "kernel32", "LoadResource");
     auto pLock   = builtin_fn<LockResource_t>(&s_lock, "kernel32", "LockResource");
-    if (!pLoad || !pLock) return nullptr;
+    auto pSize   = builtin_fn<SizeofResource_t>(&s_size, "kernel32", "SizeofResource");
+    if (!pLoad || !pLock || !pSize) return nullptr;
 
     const WCHAR *rt_string = (const WCHAR *)(ULONG_PTR)6u; /* RT_STRING */
     const WCHAR *bundle    = (const WCHAR *)(ULONG_PTR)((uID >> 4) + 1u);
@@ -509,20 +514,30 @@ static const WCHAR *find_string_resource_in_module(HMODULE hMod, UINT uID, WORD 
         hRes = pFind(hMod, bundle, rt_string);
     if (!hRes) return nullptr;
 
+    DWORD res_bytes = pSize(hMod, hRes);
+    if (res_bytes < sizeof(WORD)) return nullptr;
+    size_t res_words = res_bytes / sizeof(WORD);
+
     HANDLE hGlob = pLoad(hMod, hRes);
     if (!hGlob) return nullptr;
-    const WORD *p = (const WORD *)pLock(hGlob);
-    if (!p) return nullptr;
+    const WORD *base = (const WORD *)pLock(hGlob);
+    if (!base) return nullptr;
 
+    const WORD *p   = base;
+    const WORD *end = base + res_words;
     for (UINT i = 0; i < (uID & 15u); i++) {
+        if (p >= end) return nullptr;
         WORD slen = 0;
         NTSTATUS st = 0;
         if (!tt_probe_read_val(p, &slen, &st)) return nullptr;
+        if ((size_t)slen > (size_t)(end - (p + 1))) return nullptr;
         p += 1u + slen;
     }
+    if (p >= end) return nullptr;
     WORD slen = 0;
     NTSTATUS st = 0;
     if (!tt_probe_read_val(p, &slen, &st)) return nullptr;
+    if ((size_t)slen > (size_t)(end - (p + 1))) return nullptr;
     if (slen > 0 && !probe_read(p + 1, (size_t)slen * sizeof(WCHAR))) return nullptr;
     if (len_out) *len_out = (int)slen;
     return (const WCHAR *)(p + 1);
@@ -590,11 +605,9 @@ static bool resolve_indirect_string_impl(const std::u16string &src,
         }
     }
     if (!neg || val == 0) {
-        /* Standard Win32 indirect string IDs are negative (-resId) */
-        if (val == 0) {
-            if (err_out) *err_out = ERROR_INVALID_PARAMETER;
-            return false;
-        }
+        /* Standard Win32 indirect string IDs must be negative (-resId) and non-zero */
+        if (err_out) *err_out = ERROR_INVALID_PARAMETER;
+        return false;
     }
     UINT res_id = (UINT)val;
 
@@ -687,7 +700,7 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
                                          const WCHAR *lpFormat, WCHAR *lpDurationStr, int cchDuration)
 {
     constexpr DWORD LOCALE_NOUSEROVERRIDE_KB4 = 0x80000000u;
-    if (dwFlags & ~LOCALE_NOUSEROVERRIDE_KB4) {
+    if ((dwFlags & ~LOCALE_NOUSEROVERRIDE_KB4) || (lpFormat && dwFlags != 0)) {
         tt_set_last_error(ERROR_INVALID_FLAGS_KB4);
         return 0;
     }
@@ -695,10 +708,7 @@ static WINAPI int tt_GetDurationFormatEx(const WCHAR *lpLocaleName, DWORD dwFlag
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (lpDuration && ullDuration != 0) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
+    /* Per MSDN: if both lpDuration and ullDuration are set, lpDuration takes precedence. */
 
     const tt_nls_locale *loc = nullptr;
     if (!lpLocaleName) {
@@ -1167,15 +1177,16 @@ static WINAPI BOOL tt_GetUILanguageInfo(DWORD dwFlags, const WCHAR *pwmszLanguag
         fb.push_back(0);
     }
 
-    *pAttributes = attrs;
     if (pcchFallbackLanguages) {
         DWORD have = *pcchFallbackLanguages;
         DWORD need = (DWORD)fb.size();
         if (!pwszFallbackLanguages && have == 0) {
+            *pAttributes = attrs;
             *pcchFallbackLanguages = need;
             return TRUE;
         }
         if (have < need) {
+            *pAttributes = attrs;
             *pcchFallbackLanguages = need;
             tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
             return FALSE;
@@ -1185,8 +1196,11 @@ static WINAPI BOOL tt_GetUILanguageInfo(DWORD dwFlags, const WCHAR *pwmszLanguag
             return FALSE;
         }
         memcpy(pwszFallbackLanguages, fb.data(), (size_t)need * sizeof(WCHAR));
+        *pAttributes = attrs;
         *pcchFallbackLanguages = need;
+        return TRUE;
     }
+    *pAttributes = attrs;
     return TRUE;
 }
 
@@ -1227,6 +1241,10 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
     WORD lang_id = 0;
     if (!lang_str.empty()) {
         if (Flags & MUI_LANG_ID_KB4) {
+            if (lang_str.size() > 8) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
             DWORD id = 0;
             for (char16_t c : lang_str) {
                 int d = (c >= u'0' && c <= u'9') ? (c - u'0') :
@@ -1234,6 +1252,10 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
                         (c >= u'A' && c <= u'F') ? (c - u'A' + 10) : -1;
                 if (d < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
                 id = (id << 4) | (DWORD)d;
+            }
+            if (id == 0 || id > 0xFFFFu) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
             }
             lang_id = (WORD)id;
         } else {
@@ -1250,13 +1272,14 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
     }
 
     ULONG need = (ULONG)resolved.size() + 1u;
-    if (pcchBufferOut) *pcchBufferOut = need;
     if (!Buffer || cchBuffer == 0) {
+        if (pcchBufferOut) *pcchBufferOut = need;
         if (!Buffer && cchBuffer == 0 && pcchBufferOut) return TRUE;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     if (cchBuffer < need) {
+        if (pcchBufferOut) *pcchBufferOut = need;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
@@ -1266,6 +1289,7 @@ static WINAPI BOOL tt_LoadStringByReference(DWORD Flags, const WCHAR *Language, 
     }
     if (!resolved.empty()) memcpy(Buffer, resolved.c_str(), resolved.size() * sizeof(WCHAR));
     Buffer[resolved.size()] = 0;
+    if (pcchBufferOut) *pcchBufferOut = need;
     return TRUE;
 }
 
@@ -1447,6 +1471,10 @@ static WINAPI DWORD tt_GetConsoleAliasesA(char *lpAliasBuffer, DWORD AliasBuffer
         return 0;
     }
     tt::A16 exew(exea.c_str());
+    if (!exew.c_str()) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
     std::u16string exe(reinterpret_cast<const char16_t *>(exew.c_str()));
     std::vector<std::pair<std::u16string, std::u16string>> items;
     if (!tt_con_snapshot_aliases(to_lower_ascii(exe), items) || items.empty()) return 0;
@@ -1776,8 +1804,8 @@ static WINAPI char *tt_StrChrA_MB(const char *pszStart, WORD wMatch)
     if (!pszStart) return nullptr;
     const cp_table *tbl = tt_cp_find(tt_acp);
     bool dbcs = tbl && tbl->maxchar > 1;
-    unsigned target = wMatch;
-    if (!dbcs) target &= 0xFFu;
+    /* Match Windows / shlwapi_str.cpp: low byte is lead byte; if not a DBCS lead byte, mask to 0xFF (handles sign-extended chars). */
+    unsigned target = (dbcs && tt_cp_lead(tbl, (BYTE)wMatch)) ? (wMatch & 0xFFFFu) : (wMatch & 0xFFu);
     if (target == 0) return nullptr;
 
     for (size_t i = 0; i < 0x1000000u; ) {
@@ -1788,8 +1816,12 @@ static WINAPI char *tt_StrChrA_MB(const char *pszStart, WORD wMatch)
         if (dbcs && tt_cp_lead(tbl, b0)) {
             BYTE b1 = 0;
             if (!tt_probe_read_val((const BYTE *)pszStart + i + 1, &b1, &st)) return nullptr;
-            if (b1 == 0) return nullptr;
-            unsigned ch = ((unsigned)b0 << 8) | (unsigned)b1;
+            if (b1 == 0) {
+                if ((unsigned)b0 == target) return (char *)(pszStart + i);
+                return nullptr;
+            }
+            /* Little-endian WORD packing: lead in low byte, trail in high byte. */
+            unsigned ch = (unsigned)b0 | ((unsigned)b1 << 8);
             if (ch == target) return (char *)(pszStart + i);
             i += 2;
         } else {
@@ -2200,14 +2232,36 @@ static WINAPI int tt_GetUserInfo(void *pLocaleHashNode, DWORD LCType, WCHAR *lpD
             static const char16_t kIntlPath[] = u"Control Panel\\International";
             std::u16string val;
             if (reg_read_sz_guest(HKCU_KB4, kIntlPath, val_name, val)) {
-                int need = (int)val.size() + 1;
-                if (cchData == 0) return need;
-                if (cchData < need) {
-                    tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-                    return 0;
+                if (LCType & 0x20000000u /* LOCALE_RETURN_NUMBER */) {
+                    if (!val.empty()) {
+                        uint64_t num = 0;
+                        bool ok_num = true;
+                        for (char16_t c : val) {
+                            if (c < u'0' || c > u'9') { ok_num = false; break; }
+                            num = num * 10u + (uint64_t)(c - u'0');
+                            if (num > 0xFFFFFFFFULL) { ok_num = false; break; }
+                        }
+                        if (ok_num) {
+                            if (cchData == 0) return 2;
+                            if (cchData < 2) {
+                                tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                                return 0;
+                            }
+                            DWORD dw = (DWORD)num;
+                            memcpy(lpData, &dw, sizeof(DWORD));
+                            return 2;
+                        }
+                    }
+                } else {
+                    int need = (int)val.size() + 1;
+                    if (cchData == 0) return need;
+                    if (cchData < need) {
+                        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                        return 0;
+                    }
+                    memcpy(lpData, val.c_str(), (size_t)need * sizeof(WCHAR));
+                    return need;
                 }
-                memcpy(lpData, val.c_str(), (size_t)need * sizeof(WCHAR));
-                return need;
             }
         }
     }
