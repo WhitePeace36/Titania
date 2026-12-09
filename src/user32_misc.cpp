@@ -247,6 +247,13 @@ static WINAPI BOOL tt_SwitchDesktop(HANDLE h)
     input_desktop = h;
     return TRUE;
 }
+HANDLE tt_user32::get_input_desktop(void)
+{
+    tt::ScopedLock l(user_objects_lock);
+    user_object *o = user_obj_locked(input_desktop);
+    if (!o || !o->desktop) input_desktop = (HANDLE)(uintptr_t)0x4E01;
+    return input_desktop;
+}
 static WINAPI BOOL tt_CloseWindowStation(HANDLE h)
 {
     tt::ScopedLock l(user_objects_lock);

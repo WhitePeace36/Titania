@@ -387,10 +387,22 @@ static bool is_valid_desktop_handle(HANDLE h)
     return query_user_obj_str(h, 3 /* UOI_TYPE */, type) && type == u"Desktop";
 }
 
-static bool is_valid_winsta_handle(HANDLE h)
+static bool query_winsta_lower_name(HANDLE h, std::u16string &out)
 {
     std::u16string type;
-    return query_user_obj_str(h, 3 /* UOI_TYPE */, type) && type == u"WindowStation";
+    if (!query_user_obj_str(h, 3 /* UOI_TYPE */, type) || type != u"WindowStation") return false;
+    if (!query_user_obj_str(h, 2 /* UOI_NAME */, out) || out.empty()) return false;
+    for (auto &ch : out) {
+        if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
+    }
+    return true;
+}
+
+static inline int clamp_i64_to_int(int64_t v)
+{
+    if (v < (int64_t)INT_MIN) return INT_MIN;
+    if (v > (int64_t)INT_MAX) return INT_MAX;
+    return (int)v;
 }
 
 static bool is_valid_dc_handle(HDC hdc)
@@ -447,9 +459,10 @@ pthread_mutex_t g_u32_shutdown_lock = PTHREAD_MUTEX_INITIALIZER;
 bool g_shutdown_pending = false;
 DWORD g_last_exit_warning_flags = 0;
 std::vector<RecordedShutdownEntry> g_recorded_shutdowns;
+std::unordered_map<void *, std::vector<void *>> g_reason_allocs;
 
 pthread_mutex_t g_u32_desk_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<HANDLE, uint32_t> g_winsta_lock_counts;
+std::unordered_map<std::u16string, uint32_t> g_winsta_lock_counts;
 std::unordered_map<std::u16string, ULONG_PTR> g_desktop_ids;
 ULONG_PTR g_next_desktop_id = 2u; /* Default = 1 */
 HANDLE g_session_port_handle = nullptr;
@@ -535,7 +548,10 @@ static WINAPI BOOL tt_ControlMagnification(DWORD dwControl, void *pData)
             tt::ScopedLock l(g_u32_mag_lock);
             active = g_mag_active ? TRUE : FALSE;
         }
-        if (pData) *(DWORD *)pData = (DWORD)active;
+        if (pData) {
+            DWORD val = (DWORD)active;
+            memcpy(pData, &val, sizeof(val));
+        }
         return TRUE;
     }
     if (dwControl == MAG_CTRL_SET_INPUT_TRANSFORM_) {
@@ -666,9 +682,9 @@ static WINAPI BOOL tt_GetMagnificationDesktopMagnification(double *pScale, int *
         xoff = g_mag_xoff;
         yoff = g_mag_yoff;
     }
-    *pScale = scale;
-    *pxOffset = xoff;
-    *pyOffset = yoff;
+    memcpy(pScale, &scale, sizeof(scale));
+    memcpy(pxOffset, &xoff, sizeof(xoff));
+    memcpy(pyOffset, &yoff, sizeof(yoff));
     return TRUE;
 }
 
@@ -703,7 +719,7 @@ static WINAPI BOOL tt_GetMagnificationDesktopSamplingMode(DWORD *pMode)
         tt::ScopedLock l(g_u32_mag_lock);
         mode = g_mag_sampling_mode;
     }
-    *pMode = mode;
+    memcpy(pMode, &mode, sizeof(mode));
     return TRUE;
 }
 
@@ -817,6 +833,10 @@ static WINAPI BOOL tt_SetMagnificationLensCtxInformation(HWND hwnd, DWORD dwInfo
     }
     {
         tt::ScopedLock l(g_u32_mag_lock);
+        if (window_dead(w)) {
+            tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
         prune_mag_dead_windows_locked();
         auto &slot = g_mag_lens_ctx[w];
         if (slot.find(dwInfoType) == slot.end() && slot.size() >= MAX_MAG_LENS_INFOTYPES_) {
@@ -879,6 +899,10 @@ static WINAPI BOOL tt_SetMirrorRendering(HWND hwnd, BOOL fMirror)
     }
     {
         tt::ScopedLock l(g_u32_mag_lock);
+        if (window_dead(w)) {
+            tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
         prune_mag_dead_windows_locked();
         if (fMirror) g_mirror_rendering[w] = TRUE;
         else g_mirror_rendering.erase(w);
@@ -931,10 +955,12 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
         tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    std::vector<void *> tracked_items;
+    tracked_items.reserve(selected.size());
     for (size_t i = 0; i < selected.size(); i++) {
         auto *item = (REASON_U32_ *)pAlloc(0x0040u /* LPTR */, sizeof(REASON_U32_));
         if (!item) {
-            for (size_t j = 0; j < i; j++) pFree(arr[j]);
+            for (void *prev : tracked_items) pFree(prev);
             pFree(arr);
             tt_set_last_error(U32_ERR_NOT_ENOUGH_MEMORY);
             return FALSE;
@@ -943,39 +969,58 @@ static WINAPI BOOL tt_BuildReasonArray(REASONDATA_U32_ *pData, BOOL bForUI, BOOL
         copy_ascii_to_wbuf(selected[i]->name, item->szName, MAX_REASON_NAME_LEN_);
         copy_ascii_to_wbuf(selected[i]->desc, item->szDesc, MAX_REASON_DESC_LEN_);
         arr[i] = item;
+        tracked_items.push_back((void *)item);
     }
 
-    pData->rgReasons = arr;
-    pData->cReasons = (int)selected.size();
-    pData->cReasonCapacity = (int)selected.size();
-    pData->cMaxReasons = MAX_NUM_REASONS_;
+    {
+        tt::ScopedLock l(g_u32_shutdown_lock);
+        g_reason_allocs[(void *)arr] = std::move(tracked_items);
+    }
+
+    REASONDATA_U32_ out_data{};
+    out_data.rgReasons = arr;
+    out_data.cReasons = (int)selected.size();
+    out_data.cReasonCapacity = (int)selected.size();
+    out_data.cMaxReasons = MAX_NUM_REASONS_;
+    memcpy(pData, &out_data, sizeof(out_data));
     return TRUE;
 }
 
 static WINAPI void tt_DestroyReasons(REASONDATA_U32_ *pData)
 {
     if (!pData) return;
-    if (!probe_w(pData, sizeof(REASONDATA_U32_))) {
+    if (!probe_r(pData, sizeof(REASONDATA_U32_)) || !probe_w(pData, sizeof(REASONDATA_U32_))) {
         tt_set_last_error(U32_ERR_NOACCESS);
         return;
     }
-    REASON_U32_ **arr = pData->rgReasons;
-    int count = pData->cReasons;
-    pData->rgReasons = nullptr;
-    pData->cReasons = 0;
-    pData->cReasonCapacity = 0;
+    REASONDATA_U32_ data{};
+    memcpy(&data, pData, sizeof(data));
+    void *arr = (void *)data.rgReasons;
+    data.rgReasons = nullptr;
+    data.cReasons = 0;
+    data.cReasonCapacity = 0;
+    memcpy(pData, &data, sizeof(data));
     if (!arr) return;
+
+    std::vector<void *> tracked_items;
+    bool found = false;
+    {
+        tt::ScopedLock l(g_u32_shutdown_lock);
+        auto it = g_reason_allocs.find(arr);
+        if (it != g_reason_allocs.end()) {
+            tracked_items = std::move(it->second);
+            g_reason_allocs.erase(it);
+            found = true;
+        }
+    }
+    if (!found) return;
+
     typedef void *(WINAPI *lfree_t)(void *);
     static void *s_free = nullptr;
     auto pFree = cached_fn<lfree_t>(&s_free, "kernel32", "LocalFree");
     if (!pFree) return;
-    if (count > 0 && count <= 4096) {
-        size_t bytes = 0;
-        if (tt::checked_mul((size_t)count, sizeof(REASON_U32_ *), &bytes) && probe_r(arr, bytes)) {
-            for (int i = 0; i < count; i++) {
-                if (arr[i]) pFree(arr[i]);
-            }
-        }
+    for (void *item : tracked_items) {
+        if (item) pFree(item);
     }
     pFree(arr);
 }
@@ -1078,7 +1123,7 @@ static WINAPI BOOL tt_ReasonCodeNeedsBugID(DWORD dwCode)
 {
     if (dwCode & SHTDN_REASON_FLAG_DIRTY_PROBLEM_ID_REQUIRED_) return TRUE;
     for (const auto &def : k_builtin_reasons) {
-        if ((def.code & 0x00FFFFFFu) == (dwCode & 0x00FFFFFFu) &&
+        if ((def.code & 0x80FFFFFFu) == (dwCode & 0x80FFFFFFu) &&
             (def.code & SHTDN_REASON_FLAG_DIRTY_PROBLEM_ID_REQUIRED_)) {
             return TRUE;
         }
@@ -1090,7 +1135,7 @@ static WINAPI BOOL tt_ReasonCodeNeedsComment(DWORD dwCode)
 {
     if (dwCode & SHTDN_REASON_FLAG_COMMENT_REQUIRED_) return TRUE;
     for (const auto &def : k_builtin_reasons) {
-        if ((def.code & 0x00FFFFFFu) == (dwCode & 0x00FFFFFFu) &&
+        if ((def.code & 0x80FFFFFFu) == (dwCode & 0x80FFFFFFu) &&
             (def.code & SHTDN_REASON_FLAG_COMMENT_REQUIRED_)) {
             return TRUE;
         }
@@ -1152,9 +1197,11 @@ static WINAPI NTSTATUS tt_CheckProcessSession(DWORD dwProcessId)
     if (dwProcessId == 0 || dwProcessId > (DWORD)INT_MAX) {
         return U32_STATUS_INVALID_PARAMETER;
     }
+    DWORD saved_err = tt_get_last_error();
     DWORD self = current_pid();
     if (dwProcessId != self) {
         if (kill((pid_t)dwProcessId, 0) != 0 && errno != EPERM) {
+            tt_set_last_error(saved_err);
             return U32_STATUS_INVALID_CID;
         }
     }
@@ -1162,19 +1209,27 @@ static WINAPI NTSTATUS tt_CheckProcessSession(DWORD dwProcessId)
     static void *slot = nullptr;
     auto fn = cached_fn<pids_t>(&slot, "kernel32", "ProcessIdToSessionId");
     DWORD my_sid = 1u, target_sid = 1u;
+    NTSTATUS res = U32_STATUS_SUCCESS;
     if (fn) {
         if (!fn(self, &my_sid)) my_sid = 1u;
-        if (!fn(dwProcessId, &target_sid)) return U32_STATUS_INVALID_CID;
+        if (!fn(dwProcessId, &target_sid)) res = U32_STATUS_INVALID_CID;
+        else res = (my_sid == target_sid) ? U32_STATUS_SUCCESS : U32_STATUS_ACCESS_DENIED;
     }
-    return (my_sid == target_sid) ? U32_STATUS_SUCCESS : U32_STATUS_ACCESS_DENIED;
+    tt_set_last_error(saved_err);
+    return res;
 }
 
 static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
 {
-    tt_window *w = tt_window_get(hwnd);
+    typedef HWND (WINAPI *gdw_t)(void);
+    static void *s_gdw = nullptr;
+    auto pGdw = cached_fn<gdw_t>(&s_gdw, "user32", "GetDesktopWindow");
+    bool is_desktop_wnd = (hwnd != nullptr && pGdw && hwnd == pGdw());
+
+    tt_window *w = is_desktop_wnd ? nullptr : tt_window_get(hwnd);
     tt_xwin_info xi{};
     bool is_foreign = false;
-    if (!w) {
+    if (!w && !is_desktop_wnd) {
         if (!tt_user32::foreign(hwnd, &xi)) {
             tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
             return FALSE;
@@ -1199,14 +1254,15 @@ static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
         win_desk = pGtd((DWORD)w->thread->tid);
     }
     if (!win_desk) {
-        /* Desktop window or foreign window sits on the default desktop */
-        typedef HANDLE (WINAPI *oid_t)(DWORD, BOOL, DWORD);
+        /* Desktop window, foreign window, or exited-owner window sits on the builtin "Default" desktop */
+        typedef HANDLE (WINAPI *odw_t)(const WCHAR *, DWORD, BOOL, DWORD);
         typedef BOOL (WINAPI *cd_t)(HANDLE);
-        static void *s_oid = nullptr, *s_cd = nullptr;
-        auto pOid = cached_fn<oid_t>(&s_oid, "user32", "OpenInputDesktop");
+        static void *s_odw = nullptr, *s_cd = nullptr;
+        auto pOdw = cached_fn<odw_t>(&s_odw, "user32", "OpenDesktopW");
         auto pCd = cached_fn<cd_t>(&s_cd, "user32", "CloseDesktop");
-        if (pOid) {
-            win_desk = pOid(0, FALSE, 0);
+        static const WCHAR k_default[] = { 'D','e','f','a','u','l','t', 0 };
+        if (pOdw) {
+            win_desk = pOdw(k_default, 0, FALSE, 0);
             if (win_desk && pCd) pCd(win_desk);
         }
     }
@@ -1257,21 +1313,13 @@ static WINAPI BOOL tt_GetDesktopID(HANDLE hDesktop, ULONG_PTR *pDesktopId)
             if (g_desktop_ids.size() < 256u) g_desktop_ids[name] = id;
         }
     }
-    *pDesktopId = id;
+    memcpy(pDesktopId, &id, sizeof(id));
     return TRUE;
 }
 
 static WINAPI HANDLE tt_GetInputDesktop(void)
 {
-    typedef HANDLE (WINAPI *oid_t)(DWORD, BOOL, DWORD);
-    typedef BOOL (WINAPI *cd_t)(HANDLE);
-    static void *s_oid = nullptr, *s_cd = nullptr;
-    auto pOid = cached_fn<oid_t>(&s_oid, "user32", "OpenInputDesktop");
-    auto pCd = cached_fn<cd_t>(&s_cd, "user32", "CloseDesktop");
-    if (!pOid) return nullptr;
-    HANDLE h = pOid(0, FALSE, 0);
-    if (h && pCd) pCd(h);
-    return h;
+    return tt_user32::get_input_desktop();
 }
 
 static WINAPI BOOL tt_GetWinStationInfo(void *pInfo)
@@ -1298,39 +1346,47 @@ static WINAPI BOOL tt_GetWinStationInfo(void *pInfo)
             flags = uoi[2];
         }
     }
-    {
+    std::u16string ws_name;
+    if (ws && query_winsta_lower_name(ws, ws_name)) {
         tt::ScopedLock l(g_u32_desk_lock);
-        auto it = g_winsta_lock_counts.find(ws);
+        auto it = g_winsta_lock_counts.find(ws_name);
         if (it != g_winsta_lock_counts.end() && it->second > 0) {
             flags |= 0x0002u; /* WSF_LOCKED */
         }
     }
-    *(DWORD *)pInfo = flags;
+    memcpy(pInfo, &flags, sizeof(flags));
     return TRUE;
 }
 
 static WINAPI BOOL tt_LockWindowStation(HANDLE hWinSta)
 {
-    if (!is_valid_winsta_handle(hWinSta)) {
+    std::u16string ws_name;
+    if (!query_winsta_lower_name(hWinSta, ws_name)) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
         return FALSE;
     }
     {
         tt::ScopedLock l(g_u32_desk_lock);
-        g_winsta_lock_counts[hWinSta]++;
+        auto it = g_winsta_lock_counts.find(ws_name);
+        if (it != g_winsta_lock_counts.end()) {
+            it->second++;
+        } else if (g_winsta_lock_counts.size() < 256u) {
+            g_winsta_lock_counts[ws_name] = 1u;
+        }
     }
     return TRUE;
 }
 
 static WINAPI BOOL tt_UnlockWindowStation(HANDLE hWinSta)
 {
-    if (!is_valid_winsta_handle(hWinSta)) {
+    std::u16string ws_name;
+    if (!query_winsta_lower_name(hWinSta, ws_name)) {
         tt_set_last_error(U32_ERR_INVALID_HANDLE);
         return FALSE;
     }
     {
         tt::ScopedLock l(g_u32_desk_lock);
-        auto it = g_winsta_lock_counts.find(hWinSta);
+        auto it = g_winsta_lock_counts.find(ws_name);
         if (it != g_winsta_lock_counts.end()) {
             if (it->second > 1u) it->second--;
             else g_winsta_lock_counts.erase(it);
@@ -1373,7 +1429,7 @@ static WINAPI HANDLE tt_OpenThreadDesktop(DWORD dwThreadId, DWORD dwFlags, BOOL 
 
 static WINAPI NTSTATUS tt_RegisterSessionPort(HANDLE hPort)
 {
-    if (!hPort || hPort == INVALID_HANDLE_VALUE) {
+    if (!hPort || (intptr_t)hPort < 0) {
         return U32_STATUS_INVALID_HANDLE;
     }
     tt_object *obj = tt_handle_get(hPort, 0);
@@ -1425,6 +1481,7 @@ static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName
         while (!req.empty() && req.back() == 0) req.pop_back();
     }
 
+    DWORD saved_err = tt_get_last_error();
     typedef HANDLE (WINAPI *gpws_t)(void);
     typedef HANDLE (WINAPI *gtd_t)(DWORD);
     static void *s_gpws = nullptr, *s_gtd = nullptr;
@@ -1441,6 +1498,7 @@ static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName
         std::u16string tmp;
         if (query_user_obj_str(pGtd(current_tid()), 2 /* UOI_NAME */, tmp) && !tmp.empty()) cur_desk = tmp;
     }
+    tt_set_last_error(saved_err);
 
     std::u16string resolved;
     if (req.empty()) {
@@ -1472,8 +1530,12 @@ static WINAPI NTSTATUS tt_ResolveDesktopForWOW(UNICODE_STRING_U32_ *pDesktopName
         return U32_STATUS_ACCESS_VIOLATION;
     }
     if (need_bytes > 0) memcpy(u.Buffer, resolved.data(), need_bytes);
-    if (write_nul) u.Buffer[resolved.size()] = 0;
-    pDesktopName->Length = (USHORT)need_bytes;
+    if (write_nul) {
+        WCHAR nul = 0;
+        memcpy((BYTE *)u.Buffer + need_bytes, &nul, sizeof(nul));
+    }
+    u.Length = (USHORT)need_bytes;
+    memcpy(pDesktopName, &u, sizeof(u));
     return U32_STATUS_SUCCESS;
 }
 
@@ -1549,19 +1611,24 @@ static WINAPI NTSTATUS tt__UserTestTokenForInteractive(HANDLE hToken, LUID_U32_ 
     auto pGti = cached_fn<gti_t>(&s_gti, "advapi32", "GetTokenInformation");
     if (!pGti) return U32_STATUS_INVALID_HANDLE;
 
+    DWORD saved_err = tt_get_last_error();
     DWORD session_id = 0;
     DWORD ret_len = 0;
     if (!pGti(hToken, 12 /* TokenSessionId */, &session_id, sizeof(session_id), &ret_len)) {
         DWORD err = tt_get_last_error();
+        tt_set_last_error(saved_err);
         return (err == U32_ERR_ACCESS_DENIED) ? U32_STATUS_ACCESS_DENIED : U32_STATUS_INVALID_HANDLE;
     }
     if (session_id == 0) {
+        tt_set_last_error(saved_err);
         return U32_STATUS_ACCESS_DENIED;
     }
-    BYTE stats[56] = {};
+    alignas(8) BYTE stats[56] = {};
     if (!pGti(hToken, 10 /* TokenStatistics */, stats, sizeof(stats), &ret_len) || ret_len < 16u) {
+        tt_set_last_error(saved_err);
         return U32_STATUS_INVALID_HANDLE;
     }
+    tt_set_last_error(saved_err);
     if (pAuthId) {
         LUID_U32_ auth{};
         memcpy(&auth, stats + 8, sizeof(auth));
@@ -1605,9 +1672,11 @@ static void ime_w_to_a(const IMEPROW_U32_ &w, IMEPROA_U32_ &a)
     static void *s_w2m = nullptr;
     auto fn = cached_fn<w2m_t>(&s_w2m, "kernel32", "WideCharToMultiByte");
     if (fn) {
-        fn(0 /* CP_ACP */, 0, w.szDescription, -1, (LPSTR)a.szDescription, (int)sizeof(a.szDescription) - 1, nullptr, nullptr);
-        fn(0 /* CP_ACP */, 0, w.szName, -1, (LPSTR)a.szName, (int)sizeof(a.szName) - 1, nullptr, nullptr);
-        fn(0 /* CP_ACP */, 0, w.szOptions, -1, (LPSTR)a.szOptions, (int)sizeof(a.szOptions) - 1, nullptr, nullptr);
+        DWORD saved_err = tt_get_last_error();
+        fn(0 /* CP_ACP */, 0, w.szDescription, -1, (LPSTR)a.szDescription, (int)sizeof(a.szDescription), nullptr, nullptr);
+        fn(0 /* CP_ACP */, 0, w.szName, -1, (LPSTR)a.szName, (int)sizeof(a.szName), nullptr, nullptr);
+        fn(0 /* CP_ACP */, 0, w.szOptions, -1, (LPSTR)a.szOptions, (int)sizeof(a.szOptions), nullptr, nullptr);
+        tt_set_last_error(saved_err);
     }
     a.szDescription[sizeof(a.szDescription) - 1] = 0;
     a.szName[sizeof(a.szName) - 1] = 0;
@@ -1624,13 +1693,15 @@ static void ime_a_to_w(const IMEPROA_U32_ &a, IMEPROW_U32_ &w)
     static void *s_m2w = nullptr;
     auto fn = cached_fn<m2w_t>(&s_m2w, "kernel32", "MultiByteToWideChar");
     if (fn) {
+        DWORD saved_err = tt_get_last_error();
         char desc[50], name[80], opts[30];
         memcpy(desc, a.szDescription, sizeof(desc)); desc[49] = 0;
         memcpy(name, a.szName, sizeof(name)); name[79] = 0;
         memcpy(opts, a.szOptions, sizeof(opts)); opts[29] = 0;
-        fn(0 /* CP_ACP */, 0, desc, -1, w.szDescription, 49);
-        fn(0 /* CP_ACP */, 0, name, -1, w.szName, 79);
-        fn(0 /* CP_ACP */, 0, opts, -1, w.szOptions, 29);
+        fn(0 /* CP_ACP */, 0, desc, -1, w.szDescription, 50);
+        fn(0 /* CP_ACP */, 0, name, -1, w.szName, 80);
+        fn(0 /* CP_ACP */, 0, opts, -1, w.szOptions, 30);
+        tt_set_last_error(saved_err);
     }
     w.szDescription[49] = 0;
     w.szName[79] = 0;
@@ -1728,6 +1799,10 @@ static WINAPI BOOL tt_IMPSetIMEW(HWND hWnd, const IMEPROW_U32_ *lpIme)
     in.szOptions[29] = 0;
     {
         tt::ScopedLock l(g_u32_ime_lock);
+        if (w && window_dead(w)) {
+            tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
         prune_ime_dead_windows_locked();
         if (w) g_window_ime_profiles[w] = in;
         else g_default_ime = in;
@@ -1759,6 +1834,10 @@ static WINAPI BOOL tt_IMPSetIMEA(HWND hWnd, const IMEPROA_U32_ *lpIme)
     ime_a_to_w(ina, inw);
     {
         tt::ScopedLock l(g_u32_ime_lock);
+        if (w && window_dead(w)) {
+            tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
         prune_ime_dead_windows_locked();
         if (w) g_window_ime_profiles[w] = inw;
         else g_default_ime = inw;
@@ -1861,6 +1940,18 @@ static WINAPI void tt_InitializeLpkHooks(const LPK_HOOKS_U32_ *pHooks)
     }
     LPK_HOOKS_U32_ copy{};
     memcpy(&copy, pHooks, sizeof(copy));
+    void *const ptrs[4] = {
+        copy.lpfnLpkTabbedTextOut,
+        copy.lpfnLpkPSMTextOut,
+        copy.lpfnLpkDrawTextEx,
+        copy.lpfnLpkEditControl,
+    };
+    for (void *fn : ptrs) {
+        if (fn && !probe_r(fn, 1u)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return;
+        }
+    }
     {
         tt::ScopedLock l(g_u32_ime_lock);
         g_lpk_hooks = copy;
@@ -1919,16 +2010,24 @@ static WINAPI void tt_LoadRemoteFonts(void)
 
 static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, LPWSTR *ppUnicodeString, int nUnicodeCount, BOOL bAllocate)
 {
-    if (!pMBString || !ppUnicodeString || nMBCount < -1) {
+    if (!pMBString || nMBCount < -1 || (!bAllocate && nUnicodeCount < 0)) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
     }
     if (bAllocate) {
+        if (!ppUnicodeString) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return 0;
+        }
         if (!probe_w(ppUnicodeString, sizeof(LPWSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
-    } else {
+    } else if (nUnicodeCount > 0) {
+        if (!ppUnicodeString) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return 0;
+        }
         if (!probe_r(ppUnicodeString, sizeof(LPWSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
@@ -1981,20 +2080,19 @@ static WINAPI int tt_MBToWCSEx(WORD wCodePage, LPCSTR pMBString, int nMBCount, L
         }
         int written = pM2w(cp, 0, pMBString, nMBCount, out, needed);
         if (written <= 0) {
+            DWORD err = tt_get_last_error();
             if (pFree) pFree(out);
+            tt_set_last_error(err);
             return 0;
         }
         if (nMBCount != -1) out[written] = 0;
-        *ppUnicodeString = out;
+        memcpy(ppUnicodeString, &out, sizeof(out));
         return written;
     }
 
     if (nUnicodeCount == 0) return needed;
-    if (nUnicodeCount < 0) {
-        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-        return 0;
-    }
-    LPWSTR dst = *ppUnicodeString;
+    LPWSTR dst = nullptr;
+    memcpy(&dst, ppUnicodeString, sizeof(dst));
     if (!dst) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
@@ -2018,16 +2116,24 @@ static WINAPI int tt_MBToWCSExt(LPCSTR pMBString, int nMBCount, LPWSTR *ppUnicod
 
 static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnicodeCount, LPSTR *ppMBString, int nMBCount, BOOL bAllocate)
 {
-    if (!pUnicodeString || !ppMBString || nUnicodeCount < -1) {
+    if (!pUnicodeString || nUnicodeCount < -1 || (!bAllocate && nMBCount < 0)) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
     }
     if (bAllocate) {
+        if (!ppMBString) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return 0;
+        }
         if (!probe_w(ppMBString, sizeof(LPSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
         }
-    } else {
+    } else if (nMBCount > 0) {
+        if (!ppMBString) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return 0;
+        }
         if (!probe_r(ppMBString, sizeof(LPSTR))) {
             tt_set_last_error(U32_ERR_NOACCESS);
             return 0;
@@ -2080,20 +2186,19 @@ static WINAPI int tt_WCSToMBEx(WORD wCodePage, LPCWSTR pUnicodeString, int nUnic
         }
         int written = pW2m(cp, 0, pUnicodeString, nUnicodeCount, out, needed, nullptr, nullptr);
         if (written <= 0) {
+            DWORD err = tt_get_last_error();
             if (pFree) pFree(out);
+            tt_set_last_error(err);
             return 0;
         }
         if (nUnicodeCount != -1) out[written] = 0;
-        *ppMBString = out;
+        memcpy(ppMBString, &out, sizeof(out));
         return written;
     }
 
     if (nMBCount == 0) return needed;
-    if (nMBCount < 0) {
-        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
-        return 0;
-    }
-    LPSTR dst = *ppMBString;
+    LPSTR dst = nullptr;
+    memcpy(&dst, ppMBString, sizeof(dst));
     if (!dst) {
         tt_set_last_error(U32_ERR_INVALID_PARAMETER);
         return 0;
@@ -2140,6 +2245,10 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkPSMTextOut;
     }
     if (hook_fn) {
+        if (!probe_r(hook_fn, 1u)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
         typedef BOOL (WINAPI *lpk_psm_t)(HDC, int, int, LPCWSTR, int, DWORD);
         return ((lpk_psm_t)hook_fn)(hdc, xLeft, yTop, lpString, (int)slen, dwFlags);
     }
@@ -2191,9 +2300,13 @@ static WINAPI BOOL tt_UserLpkPSMTextOut(HDC hdc, int xLeft, int yTop, LPCWSTR lp
             auto pMte = cached_fn<mte_t>(&s_mte, "gdi32", "MoveToEx");
             auto pLt = cached_fn<lt_t>(&s_lt, "gdi32", "LineTo");
             if (pMte && pLt && ch.cx > 0 && ch.cy > 0) {
-                int uy = yTop + (int)ch.cy - 1;
-                pMte(hdc, xLeft + (int)pre.cx, uy, nullptr);
-                pLt(hdc, xLeft + (int)pre.cx + (int)ch.cx, uy);
+                int ux0 = clamp_i64_to_int((int64_t)xLeft + (int64_t)pre.cx);
+                int ux1 = clamp_i64_to_int((int64_t)xLeft + (int64_t)pre.cx + (int64_t)ch.cx);
+                int uy = clamp_i64_to_int((int64_t)yTop + (int64_t)ch.cy - 1);
+                POINT old_pos{};
+                BOOL saved_pos = pMte(hdc, ux0, uy, &old_pos);
+                pLt(hdc, ux1, uy);
+                if (saved_pos) pMte(hdc, (int)old_pos.x, (int)old_pos.y, nullptr);
             }
         }
     }
@@ -2252,6 +2365,10 @@ static WINAPI LONG tt_UserLpkTabbedTextOut(HDC hdc, int x, int y, LPCWSTR lpStri
         if (g_lpk_hooks_installed) hook_fn = g_lpk_hooks.lpfnLpkTabbedTextOut;
     }
     if (hook_fn) {
+        if (!probe_r(hook_fn, 1u)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
         typedef LONG (WINAPI *lpk_tto_t)(HDC, int, int, LPCWSTR, int, int, const INT *, int, BOOL, int, int, int);
         return ((lpk_tto_t)hook_fn)(hdc, x, y, lpString, (int)slen, nTabPositions, lpnTabStopPositions,
                                     iTabOrigin, fDrawTheText, iCharWidth, iCharHeight, iCharset);

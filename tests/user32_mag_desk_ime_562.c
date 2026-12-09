@@ -384,6 +384,24 @@ int main(void)
         fn_DestroyReasons(&rd);
         CHECK(rd.rgReasons == NULL && rd.cReasons == 0, "DestroyReasons cleared");
 
+        /* C2 regression: forged DestroyReasons struct must NOT free arbitrary guest LocalAlloc */
+        void *live_blk = LocalAlloc(LPTR, 64);
+        CHECK(live_blk != NULL, "LocalAlloc live block for C2");
+        if (live_blk) {
+            memset(live_blk, 0x5A, 64);
+            TEST_REASONDATA forged = { (TEST_REASON **)live_blk, 1, 1, 1 };
+            fn_DestroyReasons(&forged);
+            CHECK(forged.rgReasons == NULL && forged.cReasons == 0, "DestroyReasons zeros forged struct");
+            CHECK(((BYTE *)live_blk)[0] == 0x5A && ((BYTE *)live_blk)[63] == 0x5A, "forged block untouched");
+            CHECK(LocalFree(live_blk) == NULL, "forged block still valid to LocalFree");
+        }
+        /* C2 regression: shrunk cReasons still frees cleanly without crash */
+        if (fn_BuildReasonArray(&rd, TRUE, FALSE) && rd.cReasons > 1) {
+            rd.cReasons = 1;
+            fn_DestroyReasons(&rd);
+            CHECK(rd.rgReasons == NULL && rd.cReasons == 0, "DestroyReasons after shrunk cReasons");
+        }
+
         WCHAR title[128] = { 0 };
         CHECK(fn_GetReasonTitleFromReasonCode(SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_HARDWARE | SHTDN_REASON_MINOR_MAINTENANCE,
                                               title, 128) && title[0] != 0,
@@ -399,6 +417,10 @@ int main(void)
 
         CHECK(fn_ReasonCodeNeedsComment(SHTDN_REASON_FLAG_COMMENT_REQUIRED), "ReasonCodeNeedsComment flag");
         CHECK(fn_ReasonCodeNeedsComment(SHTDN_REASON_MAJOR_SYSTEM | SHTDN_REASON_MINOR_SECURITY), "ReasonCodeNeedsComment security");
+        CHECK(!fn_ReasonCodeNeedsComment(SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_OPERATINGSYSTEM | SHTDN_REASON_MINOR_SECURITYFIX),
+              "ReasonCodeNeedsComment planned securityfix FALSE (m2)");
+        CHECK(fn_ReasonCodeNeedsComment(SHTDN_REASON_MAJOR_OPERATINGSYSTEM | SHTDN_REASON_MINOR_SECURITYFIX),
+              "ReasonCodeNeedsComment unplanned securityfix TRUE (m2)");
         CHECK(!fn_ReasonCodeNeedsComment(SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_OTHER), "ReasonCodeNeedsComment false");
 
         SetLastError(0);
@@ -450,6 +472,9 @@ int main(void)
                   "GetDesktopID custom distinct (%lu)", (unsigned long)id_custom);
             CHECK(fn_SwitchDesktopWithFade(custom_desk, 150, 1), "SwitchDesktopWithFade custom");
             CHECK(fn_GetInputDesktop() == custom_desk, "GetInputDesktop reflects SwitchDesktopWithFade");
+            /* M3 regression: GetDesktopWindow() stays on Default desktop even after SwitchDesktop */
+            CHECK(fn_CheckWindowThreadDesktop(GetDesktopWindow(), GetCurrentThreadId()),
+                  "CheckWindowThreadDesktop(GetDesktopWindow) stays TRUE after SwitchDesktop (M3)");
             CHECK(fn_SwitchDesktopWithFade(def_desk, 100, 0), "SwitchDesktopWithFade back to Default");
             CHECK(fn_GetInputDesktop() == def_desk, "GetInputDesktop restored to Default");
             CloseDesktop(custom_desk);
@@ -489,6 +514,9 @@ int main(void)
         CHECK(fn_RegisterSessionPort(ev) == 0, "RegisterSessionPort valid");
         CHECK(fn_UnregisterSessionPort() == 0, "UnregisterSessionPort registered");
         CHECK(fn_RegisterSessionPort(NULL) == (TEST_NTSTATUS)0xC0000008u, "RegisterSessionPort NULL");
+        /* M1 regression: reject negative pseudo-handles (-1, -2) */
+        CHECK(fn_RegisterSessionPort((HANDLE)(LONG_PTR)-1) == (TEST_NTSTATUS)0xC0000008u, "RegisterSessionPort -1 rejected");
+        CHECK(fn_RegisterSessionPort((HANDLE)(LONG_PTR)-2) == (TEST_NTSTATUS)0xC0000008u, "RegisterSessionPort -2 rejected (M1)");
         CloseHandle(ev);
 
         WCHAR wow_buf[64] = { 0 };
@@ -612,6 +640,18 @@ int main(void)
         CHECK(n5 == 6 && p_mballoc != NULL && memcmp(p_mballoc, "OK \xC3\xA9", 5) == 0, "WCSToMBEx bAllocate");
         if (p_mballoc) LocalFree(p_mballoc);
 
+        /* M4 regression: pure length-query mode allows NULL ppUnicodeString/ppMBString */
+        int q_wlen = fn_MBToWCSEx(CP_UTF8, "Hello \xC3\xA9", -1, NULL, 0, FALSE);
+        CHECK(q_wlen == 8, "MBToWCSEx length-query with NULL out ptr (got %d)", q_wlen);
+        int q_mlen = fn_WCSToMBEx(CP_UTF8, wsrc, -1, NULL, 0, FALSE);
+        CHECK(q_mlen == 6, "WCSToMBEx length-query with NULL out ptr (got %d)", q_mlen);
+        SetLastError(0);
+        CHECK(fn_MBToWCSEx(CP_UTF8, "abc", 0, NULL, -1, FALSE) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+              "MBToWCSEx rejects negative outCount when inCount==0 (M4)");
+        SetLastError(0);
+        CHECK(fn_WCSToMBEx(CP_UTF8, wsrc, 0, NULL, -1, FALSE) == 0 && GetLastError() == ERROR_INVALID_PARAMETER,
+              "WCSToMBEx rejects negative outCount when inCount==0 (M4)");
+
         /* LPK hooks + UserLpkPSMTextOut + UserLpkTabbedTextOut */
         HDC memdc = CreateCompatibleDC(NULL);
         HBITMAP dib = CreateCompatibleBitmap(memdc, 128, 32);
@@ -698,6 +738,11 @@ int main(void)
         SetLastError(0);
         fn_InitializeLpkHooks((const TEST_LPK_HOOKS *)noacc);
         CHECK(GetLastError() == ERROR_NOACCESS, "InitializeLpkHooks PAGE_NOACCESS");
+        /* C1 regression: invalid hook function pointer inside valid LPK_HOOKS table rejected */
+        TEST_LPK_HOOKS bad_hooks = { noacc, noacc, NULL, NULL };
+        SetLastError(0);
+        fn_InitializeLpkHooks(&bad_hooks);
+        CHECK(GetLastError() == ERROR_NOACCESS, "InitializeLpkHooks invalid hook fn ptr rejected (C1)");
         LPWSTR p_bad = NULL;
         SetLastError(0);
         CHECK(fn_MBToWCSEx(CP_UTF8, (LPCSTR)noacc, -1, &p_bad, 0, TRUE) == 0 && GetLastError() == ERROR_NOACCESS,

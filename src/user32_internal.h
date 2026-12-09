@@ -470,6 +470,7 @@ int wcscmp_ci(const WCHAR *a, const WCHAR *b);
 void wehooks_thread_exit(tt_thread *t);
 void kbd_thread_exit(tt_thread *t);
 void desktop_thread_exit(tt_thread *t);
+HANDLE get_input_desktop(void);
 HANDLE thread_hkl_of(tt_thread *t);
 void wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time, bool remote, uint32_t pid, tt_thread *me);
 void wev_run(tt_sent *s);
