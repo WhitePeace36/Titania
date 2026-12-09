@@ -40,6 +40,7 @@ namespace {
 
 /* ---- Status / error constants ---- */
 constexpr NTSTATUS ST_SUCCESS_            = 0x00000000;
+constexpr NTSTATUS ST_GUARD_PAGE_         = (NTSTATUS)0x80000001u;
 constexpr NTSTATUS ST_ACCESS_VIOLATION_   = (NTSTATUS)0xC0000005u;
 constexpr DWORD ERR_NOACCESS_             = 998u;
 constexpr DWORD ERR_NO_MORE_ITEMS_        = 259u;
@@ -229,7 +230,7 @@ F cached_fn(void **slot, const char *dll, const char *name)
 /* ---- Probe status -> Win32 LastError ---- */
 DWORD probe_err(NTSTATUS st)
 {
-    return st == ST_ACCESS_VIOLATION_ ? ERR_NOACCESS_ : ERROR_INVALID_PARAMETER;
+    return (st == ST_ACCESS_VIOLATION_ || st == ST_GUARD_PAGE_) ? ERR_NOACCESS_ : ERROR_INVALID_PARAMETER;
 }
 
 /* ---- Safe guest string snapshot helpers ---- */
@@ -365,6 +366,7 @@ struct gls_dc_state {
 };
 
 struct emf_spool_doc {
+    uint64_t gen = 0;
     bool doc_started = false;
     bool in_page = false;
     DWORD last_optimization = 0;
@@ -384,6 +386,7 @@ std::unordered_map<HDC, form_page_state> g_form_pages;
 std::unordered_map<HDC, gls_dc_state> g_gls_state;
 std::unordered_map<std::u16string, int32_t> g_driver_refs;
 std::unordered_map<HANDLE, emf_spool_doc> g_emf_spools;
+uint64_t g_emf_spool_gen = 1;
 
 ULONG g_eudc_timestamp = 1u;
 ULONG g_font_enum_type = 0u;
@@ -476,27 +479,27 @@ void destroy_emf_handles(std::vector<HGDIOBJ> &pages, std::vector<HDC> &rec_dcs)
 
 void prune_stale_spool_docs()
 {
-    std::vector<HANDLE> keys;
+    std::vector<std::pair<HANDLE, uint64_t>> snap;
     {
         tt::ScopedLock l(g_font_emf_lock);
         if (g_emf_spools.empty()) return;
-        keys.reserve(g_emf_spools.size());
-        for (const auto &kv : g_emf_spools) keys.push_back(kv.first);
+        snap.reserve(g_emf_spools.size());
+        for (const auto &kv : g_emf_spools) snap.push_back({ kv.first, kv.second.gen });
     }
-    std::vector<HANDLE> dead;
-    for (HANDLE h : keys) {
-        if (!is_valid_spool_handle(h)) dead.push_back(h);
+    std::vector<std::pair<HANDLE, uint64_t>> dead;
+    for (const auto &p : snap) {
+        if (!is_valid_spool_handle(p.first)) dead.push_back(p);
     }
     if (dead.empty()) return;
     std::vector<HGDIOBJ> to_del_pages;
     std::vector<HDC> to_del_dcs;
     {
         tt::ScopedLock l(g_font_emf_lock);
-        for (HANDLE h : dead) {
-            auto it = g_emf_spools.find(h);
-            if (it == g_emf_spools.end()) continue;
+        for (const auto &p : dead) {
+            auto it = g_emf_spools.find(p.first);
+            if (it == g_emf_spools.end() || it->second.gen != p.second) continue;
             if (it->second.active_rec_dc) to_del_dcs.push_back(it->second.active_rec_dc);
-            for (HGDIOBJ p : it->second.pages) to_del_pages.push_back(p);
+            for (HGDIOBJ pg : it->second.pages) to_del_pages.push_back(pg);
             g_emf_spools.erase(it);
         }
     }
@@ -675,27 +678,29 @@ UINT get_string_bitmap_impl(HDC hdc, const std::u16string &text, UINT cjSize, BY
             bi.biCompression = 0; /* BI_RGB */
             void *bits = nullptr;
             HANDLE hbm = pCdib(mdc, &bi, 0, &bits, nullptr, 0);
-            if (hbm && bits) {
-                HGDIOBJ old_bm = pSo(mdc, hbm);
-                HGDIOBJ old_f = cur_font ? pSo(mdc, cur_font) : nullptr;
-                memset(bits, 0, (size_t)w * (size_t)h * 4u);
-                pSbm(mdc, 2 /* OPAQUE */);
-                pSbc(mdc, 0x00000000u);
-                pStc(mdc, 0x00FFFFFFu);
-                RECT rc = { 0, 0, w, h };
-                pEto(mdc, 0, 0, 2 /* ETO_OPAQUE */, &rc, (LPCWSTR)text.c_str(), (UINT)text.size(), nullptr);
-                const uint32_t *px = (const uint32_t *)bits;
-                uint8_t *dst = out.data() + sizeof(STRINGBITMAP_HDR_);
-                for (int y = 0; y < h; y++) {
-                    const uint32_t *row = px + (size_t)y * (size_t)w;
-                    uint8_t *drow = dst + (size_t)y * row_bytes;
-                    for (int x = 0; x < w; x++) {
-                        uint32_t c = row[x] & 0x00FFFFFFu;
-                        if (c != 0) drow[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+            if (hbm) {
+                if (bits) {
+                    HGDIOBJ old_bm = pSo(mdc, hbm);
+                    HGDIOBJ old_f = cur_font ? pSo(mdc, cur_font) : nullptr;
+                    memset(bits, 0, (size_t)w * (size_t)h * 4u);
+                    pSbm(mdc, 2 /* OPAQUE */);
+                    pSbc(mdc, 0x00000000u);
+                    pStc(mdc, 0x00FFFFFFu);
+                    RECT rc = { 0, 0, w, h };
+                    pEto(mdc, 0, 0, 2 /* ETO_OPAQUE */, &rc, (LPCWSTR)text.c_str(), (UINT)text.size(), nullptr);
+                    const uint32_t *px = (const uint32_t *)bits;
+                    uint8_t *dst = out.data() + sizeof(STRINGBITMAP_HDR_);
+                    for (int y = 0; y < h; y++) {
+                        const uint32_t *row = px + (size_t)y * (size_t)w;
+                        uint8_t *drow = dst + (size_t)y * row_bytes;
+                        for (int x = 0; x < w; x++) {
+                            uint32_t c = row[x] & 0x00FFFFFFu;
+                            if (c != 0) drow[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+                        }
                     }
+                    if (old_f) pSo(mdc, old_f);
+                    pSo(mdc, old_bm);
                 }
-                if (old_f) pSo(mdc, old_f);
-                pSo(mdc, old_bm);
                 pDo(hbm);
             }
             pDdc(mdc);
@@ -1012,31 +1017,46 @@ static WINAPI BOOL tt_EudcLoadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFontPa
         return FALSE;
     }
 
-    /* Try loading the EUDC font file into GDI if present on disk. */
-    typedef int (WINAPI *afrew_t)(LPCWSTR, DWORD, void *);
-    static void *s_afrew;
-    auto pAfrew = cached_fn<afrew_t>(&s_afrew, "gdi32", "AddFontResourceExW");
-    bool loaded = pAfrew && (pAfrew((LPCWSTR)eudc_path.c_str(), 0x10 /* FR_PRIVATE */, nullptr) > 0);
-    if (!loaded) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
-        return FALSE;
-    }
-
     std::u16string base_lo = lower_u16(base_face);
     std::u16string path_lo = lower_u16(eudc_path);
-    ULONG new_ts = __atomic_add_fetch(&g_eudc_timestamp, 1u, __ATOMIC_ACQ_REL);
+
+    /* Fast path: updating an existing (base, path) link avoids reloading the GDI font resource. */
     {
         tt::ScopedLock l(g_font_emf_lock);
-        bool updated = false;
         for (auto &e : g_eudc_links) {
             if (e.base_lower == base_lo && e.path_lower == path_lo) {
                 e.priority = iPriority;
                 e.link_type = iFontLinkType;
-                updated = true;
+                ULONG new_ts = __atomic_add_fetch(&g_eudc_timestamp, 1u, __ATOMIC_ACQ_REL);
+                if (!base_lo.empty()) g_eudc_face_ts[base_lo] = new_ts;
+                return TRUE;
+            }
+        }
+    }
+
+    /* New link: load the EUDC font file into GDI outside g_font_emf_lock. */
+    typedef int (WINAPI *afrew_t)(LPCWSTR, DWORD, void *);
+    static void *s_afrew;
+    auto pAfrew = cached_fn<afrew_t>(&s_afrew, "gdi32", "AddFontResourceExW");
+    tt_set_last_error(0);
+    bool loaded = pAfrew && (pAfrew((LPCWSTR)eudc_path.c_str(), 0x10 /* FR_PRIVATE */, nullptr) > 0);
+    if (!loaded) {
+        if (tt_get_last_error() == 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    bool raced_existing = false;
+    {
+        tt::ScopedLock l(g_font_emf_lock);
+        for (auto &e : g_eudc_links) {
+            if (e.base_lower == base_lo && e.path_lower == path_lo) {
+                e.priority = iPriority;
+                e.link_type = iFontLinkType;
+                raced_existing = true;
                 break;
             }
         }
-        if (!updated) {
+        if (!raced_existing) {
             eudc_link_entry e;
             e.base_lower = base_lo;
             e.path_lower = path_lo;
@@ -1046,7 +1066,15 @@ static WINAPI BOOL tt_EudcLoadLinkW(LPCWSTR lpBaseFaceName, LPCWSTR lpEudcFontPa
             e.loaded_in_gdi = true;
             g_eudc_links.push_back(std::move(e));
         }
+        ULONG new_ts = __atomic_add_fetch(&g_eudc_timestamp, 1u, __ATOMIC_ACQ_REL);
         if (!base_lo.empty()) g_eudc_face_ts[base_lo] = new_ts;
+    }
+    /* If another thread inserted the same link concurrently, release our duplicate load. */
+    if (raced_existing) {
+        typedef BOOL (WINAPI *rfrew_t)(LPCWSTR, DWORD, void *);
+        static void *s_rfrew;
+        auto pRfrew = cached_fn<rfrew_t>(&s_rfrew, "gdi32", "RemoveFontResourceExW");
+        if (pRfrew) pRfrew((LPCWSTR)eudc_path.c_str(), 0x10 /* FR_PRIVATE */, nullptr);
     }
     return TRUE;
 }
@@ -1185,6 +1213,8 @@ static WINAPI BOOL tt_GdiConsoleTextOut(HDC hdc, const void *lpto, UINT nStrings
     };
     std::vector<snap_item> snaps;
     snaps.reserve(nStrings);
+    constexpr size_t MAX_CONSOLE_SNAP_BYTES = 16u << 20; /* 16 MiB total across all items */
+    size_t total_snap_bytes = 0;
     for (UINT i = 0; i < nStrings; i++) {
         const auto &pt = items[i];
         if (pt.n > 0x100000u) {
@@ -1202,10 +1232,15 @@ static WINAPI BOOL tt_GdiConsoleTextOut(HDC hdc, const void *lpto, UINT nStrings
                 return FALSE;
             }
             size_t str_bytes = (size_t)pt.n * sizeof(WCHAR);
+            if (str_bytes > MAX_CONSOLE_SNAP_BYTES - total_snap_bytes) {
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
             if (!tt_probe_read_range(pt.lpstr, str_bytes, &st)) {
                 tt_set_last_error(probe_err(st));
                 return FALSE;
             }
+            total_snap_bytes += str_bytes;
             si.chars.resize(pt.n);
             memcpy(si.chars.data(), pt.lpstr, str_bytes);
             if (pt.pdx) {
@@ -1215,10 +1250,15 @@ static WINAPI BOOL tt_GdiConsoleTextOut(HDC hdc, const void *lpto, UINT nStrings
                     return FALSE;
                 }
                 size_t dx_bytes = dx_cnt * sizeof(int);
+                if (dx_bytes > MAX_CONSOLE_SNAP_BYTES - total_snap_bytes) {
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return FALSE;
+                }
                 if (!tt_probe_read_range(pt.pdx, dx_bytes, &st)) {
                     tt_set_last_error(probe_err(st));
                     return FALSE;
                 }
+                total_snap_bytes += dx_bytes;
                 si.dx.resize(dx_cnt);
                 memcpy(si.dx.data(), pt.pdx, dx_bytes);
             }
@@ -1282,18 +1322,19 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
         return 0;
     }
     size_t off_pos = 8u + (size_t)outerIndex * 4u;
-    if (off_pos + 4u > store.size()) {
+    if (off_pos > store.size() || store.size() - off_pos < 4u) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
-    uint32_t data_off = be32(&store[off_pos]);
-    if (data_off == 0 || (size_t)data_off + 6u > store.size() || (size_t)region_list_off + 4u > store.size()) {
+    uint32_t data_off = be32(store.data() + off_pos);
+    if (data_off == 0 || data_off > store.size() || store.size() - data_off < 6u ||
+        region_list_off > store.size() || store.size() - region_list_off < 4u) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
 
-    uint16_t axis_count = be16(&store[region_list_off]);
-    uint16_t region_count = be16(&store[region_list_off + 2u]);
+    uint16_t axis_count = be16(store.data() + region_list_off);
+    uint16_t region_count = be16(store.data() + region_list_off + 2u);
     size_t reg_stride = (size_t)axis_count * 6u; /* 3 F2DOT14s per axis */
     if (region_count > 0 && reg_stride > 0 &&
         ((size_t)region_count > (store.size() - (size_t)region_list_off - 4u) / reg_stride)) {
@@ -1301,9 +1342,9 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
         return 0;
     }
 
-    uint16_t item_count = be16(&store[data_off]);
-    uint16_t word_delta_count = be16(&store[data_off + 2u]);
-    uint16_t region_idx_count = be16(&store[data_off + 4u]);
+    uint16_t item_count = be16(store.data() + data_off);
+    uint16_t word_delta_count = be16(store.data() + data_off + 2u);
+    uint16_t region_idx_count = be16(store.data() + data_off + 4u);
     bool long_words = (word_delta_count & 0x8000u) != 0;
     uint16_t word_cnt = (uint16_t)(word_delta_count & 0x7FFFu);
     if (innerIndex >= item_count || word_cnt > region_idx_count) {
@@ -1313,7 +1354,7 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
 
     size_t ridx_off = (size_t)data_off + 6u;
     size_t ridx_bytes = (size_t)region_idx_count * 2u;
-    if (ridx_off + ridx_bytes > store.size()) {
+    if (ridx_bytes > store.size() - ridx_off) {
         tt_set_last_error(ERROR_INVALID_DATA);
         return 0;
     }
@@ -1326,7 +1367,7 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
         return 0;
     }
 
-    const uint8_t *row_ptr = &store[delta_base + (size_t)innerIndex * row_bytes];
+    const uint8_t *row_ptr = store.data() + delta_base + (size_t)innerIndex * row_bytes;
     double total_delta = 0.0;
     size_t cur = 0;
     for (uint16_t i = 0; i < region_idx_count; i++) {
@@ -1338,9 +1379,9 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
             if (i < word_cnt) { delta = (int32_t)sbe16(row_ptr + cur); cur += 2; }
             else { delta = (int32_t)(int8_t)row_ptr[cur]; cur += 1; }
         }
-        uint16_t ridx = be16(&store[ridx_off + (size_t)i * 2u]);
+        uint16_t ridx = be16(store.data() + ridx_off + (size_t)i * 2u);
         if (ridx >= region_count) continue;
-        const uint8_t *reg = &store[(size_t)region_list_off + 4u + (size_t)ridx * reg_stride];
+        const uint8_t *reg = store.data() + (size_t)region_list_off + 4u + (size_t)ridx * reg_stride;
         double scalar = 1.0;
         for (uint16_t a = 0; a < axis_count; a++) {
             int16_t start_c = sbe16(reg + (size_t)a * 6u);
@@ -1355,7 +1396,9 @@ static WINAPI int tt_GdiGetVariationStoreDelta(const void *pVarStore, DWORD cbVa
         }
         total_delta += scalar * (double)delta;
     }
-    return (int)lround(total_delta);
+    if (total_delta <= (double)INT_MIN) return INT_MIN;
+    if (total_delta >= (double)INT_MAX) return INT_MAX;
+    return (int)llround(total_delta);
 }
 
 /* _GdiLoadType1Fonts@0 */
@@ -1374,26 +1417,27 @@ static WINAPI int tt_GdiQueryFonts(void *pufiFontList, ULONG nBufferSize, int64_
         return -1;
     }
     NTSTATUS st = ST_SUCCESS_;
-    int64_t ts = __atomic_load_n(&g_font_query_ts, __ATOMIC_ACQUIRE);
-    if (!tt_probe_write_val(pTimeStamp, ts, &st)) {
+    if (!tt_probe_write_range(pTimeStamp, sizeof(int64_t), &st)) {
         tt_set_last_error(probe_err(st));
         return -1;
     }
-    std::vector<UNIVERSAL_FONT_ID_> ufis = collect_system_font_ufis();
-    if (!pufiFontList || nBufferSize == 0) {
-        return (int)ufis.size();
-    }
-    if ((size_t)nBufferSize > SIZE_MAX / sizeof(UNIVERSAL_FONT_ID_)) {
+    if (pufiFontList && nBufferSize > 0 && (size_t)nBufferSize > SIZE_MAX / sizeof(UNIVERSAL_FONT_ID_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return -1;
     }
-    size_t to_copy = std::min<size_t>(nBufferSize, ufis.size());
-    size_t bytes = to_copy * sizeof(UNIVERSAL_FONT_ID_);
-    if (bytes > 0) {
-        if (!tt_probe_write_range(pufiFontList, bytes, &st)) {
+    std::vector<UNIVERSAL_FONT_ID_> ufis = collect_system_font_ufis();
+    int64_t ts = __atomic_load_n(&g_font_query_ts, __ATOMIC_ACQUIRE);
+    size_t bytes = 0;
+    if (pufiFontList && nBufferSize > 0) {
+        size_t to_copy = std::min<size_t>(nBufferSize, ufis.size());
+        bytes = to_copy * sizeof(UNIVERSAL_FONT_ID_);
+        if (bytes > 0 && !tt_probe_write_range(pufiFontList, bytes, &st)) {
             tt_set_last_error(probe_err(st));
             return -1;
         }
+    }
+    *pTimeStamp = ts;
+    if (bytes > 0) {
         memcpy(pufiFontList, ufis.data(), bytes);
     }
     return (int)ufis.size();
@@ -1539,7 +1583,7 @@ static WINAPI BOOL tt_GetETM(HDC hdc, void *petm)
     etm.emLowerCaseDescent = clamp_s16(tm.tmDescent);
     etm.emSlant = clamp_s16(have_otm ? otm.otmItalicAngle : (tm.tmItalic ? -120 : 0));
     etm.emSuperScript = clamp_s16(have_otm ? otm.otmptSuperscriptOffset.y : (int64_t)tm.tmAscent / 3);
-    etm.emSubScript = clamp_s16(have_otm ? -otm.otmptSubscriptOffset.y : -(int64_t)tm.tmDescent / 2);
+    etm.emSubScript = clamp_s16(have_otm ? -(int64_t)otm.otmptSubscriptOffset.y : -(int64_t)tm.tmDescent / 2);
     etm.emSuperScriptSize = clamp_s16(have_otm && otm.otmptSuperscriptSize.y ? otm.otmptSuperscriptSize.y : (int64_t)em_h * 2 / 3);
     etm.emSubScriptSize = clamp_s16(have_otm && otm.otmptSubscriptSize.y ? otm.otmptSubscriptSize.y : (int64_t)em_h * 2 / 3);
     etm.emUnderlineOffset = clamp_s16(have_otm ? otm.otmsUnderscorePosition : -(int64_t)tm.tmDescent / 2);
@@ -1690,7 +1734,8 @@ static WINAPI DWORD tt_GetGlyphOutlineWow(HDC hdc, UINT uChar, UINT fuFormat,
         }
         mat_use = &mat_snap;
     }
-    if (pvBuffer && cjBuffer > 0) {
+    bool want_buf = ((fuFormat & 7u) != 0u) && pvBuffer && cjBuffer > 0;
+    if (want_buf) {
         if (cjBuffer > (64u << 20)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return GDI_ERR_;
@@ -1705,12 +1750,12 @@ static WINAPI DWORD tt_GetGlyphOutlineWow(HDC hdc, UINT uChar, UINT fuFormat,
     auto pGgoa = cached_fn<ggoa_t>(&s_ggoa, "gdi32", "GetGlyphOutlineA");
     if (!pGgoa) return GDI_ERR_;
     GLYPHMETRICS_GDI_ gm = {};
-    std::vector<uint8_t> tmp((pvBuffer && cjBuffer > 0) ? cjBuffer : 0);
-    DWORD r = pGgoa(hdc, uChar, fuFormat, &gm, (pvBuffer && cjBuffer > 0) ? cjBuffer : 0,
+    std::vector<uint8_t> tmp(want_buf ? cjBuffer : 0);
+    DWORD r = pGgoa(hdc, uChar, fuFormat, &gm, want_buf ? cjBuffer : 0,
                     tmp.empty() ? nullptr : tmp.data(), mat_use);
     if (r == GDI_ERR_) return GDI_ERR_;
     memcpy(lpgm, &gm, sizeof gm);
-    if ((fuFormat & 7u) != 0u && !tmp.empty() && r > 0 && r <= cjBuffer) {
+    if (want_buf && r > 0 && r <= cjBuffer) {
         memcpy(pvBuffer, tmp.data(), r);
     }
     return r;
@@ -1743,20 +1788,22 @@ static WINAPI DWORD tt_GetProcessSessionFonts(ULONG_PTR dwSessionOrProc, ULONG_P
         tt_set_last_error(probe_err(st));
         return 0;
     }
+    if (pBuffer && cbBuffer > 0) {
+        if (cbBuffer > (64u << 20)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        if (!tt_probe_write_range(pBuffer, cbBuffer, &st)) {
+            tt_set_last_error(probe_err(st));
+            return 0;
+        }
+    }
     std::vector<UNIVERSAL_FONT_ID_> ufis = collect_system_font_ufis();
     uint64_t need64 = (uint64_t)ufis.size() * (uint64_t)sizeof(UNIVERSAL_FONT_ID_);
     DWORD needed = (DWORD)std::min<uint64_t>(need64, UINT_MAX);
     if (pcbNeeded) *pcbNeeded = needed;
     if (!pBuffer || cbBuffer == 0) {
         return (DWORD)ufis.size();
-    }
-    if (cbBuffer > (64u << 20)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return 0;
-    }
-    if (!tt_probe_write_range(pBuffer, cbBuffer, &st)) {
-        tt_set_last_error(probe_err(st));
-        return 0;
     }
     size_t cap_cnt = cbBuffer / sizeof(UNIVERSAL_FONT_ID_);
     size_t copy_cnt = std::min<size_t>(cap_cnt, ufis.size());
@@ -1905,12 +1952,17 @@ static WINAPI ULONG tt_SetFontEnumeration(ULONG ulType)
 static WINAPI BOOL tt_UnloadNetworkFonts(ULONG ulFlags)
 {
     (void)ulFlags;
-    std::vector<std::pair<std::u16string, int>> to_remove;
+    struct net_font_item {
+        std::u16string path;
+        int flags;
+        uint32_t ref_count;
+    };
+    std::vector<net_font_item> to_remove;
     {
         tt::ScopedLock l(g_font_emf_lock);
         for (auto it = g_font_tracking.begin(); it != g_font_tracking.end(); ) {
             if (is_unc_path_u16(it->second.orig_path)) {
-                to_remove.push_back({ it->second.orig_path, it->second.flags });
+                to_remove.push_back({ it->second.orig_path, it->second.flags, it->second.ref_count });
                 it = g_font_tracking.erase(it);
             } else {
                 ++it;
@@ -1920,8 +1972,11 @@ static WINAPI BOOL tt_UnloadNetworkFonts(ULONG ulFlags)
     typedef BOOL (WINAPI *rfrew_t)(LPCWSTR, DWORD, void *);
     static void *s_rfrew;
     auto pRfrew = cached_fn<rfrew_t>(&s_rfrew, "gdi32", "RemoveFontResourceExW");
-    for (const auto &p : to_remove) {
-        if (pRfrew) pRfrew((LPCWSTR)p.first.c_str(), (DWORD)p.second, nullptr);
+    for (const auto &item : to_remove) {
+        uint32_t n = item.ref_count ? item.ref_count : 1u;
+        for (uint32_t i = 0; i < n; i++) {
+            if (pRfrew) pRfrew((LPCWSTR)item.path.c_str(), (DWORD)item.flags, nullptr);
+        }
     }
     if (!to_remove.empty()) {
         __atomic_add_fetch(&g_font_query_ts, 1, __ATOMIC_ACQ_REL);
@@ -2214,6 +2269,7 @@ static WINAPI BOOL tt_GdiStartDocEMF(HANDLE SpoolFileHandle, const void *pDocInf
             doc.active_rec_dc = nullptr;
         }
         old_pages.swap(doc.pages);
+        doc.gen = ++g_emf_spool_gen;
         doc.doc_started = true;
         doc.in_page = false;
         doc.doc_name = std::move(doc_name);
@@ -2231,7 +2287,16 @@ static WINAPI BOOL tt_GdiStartPageEMF(HANDLE SpoolFileHandle)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    /* Ensure the spool file's playback DC is initialized. */
+    {
+        tt::ScopedLock l(g_font_emf_lock);
+        auto it = g_emf_spools.find(SpoolFileHandle);
+        if (it == g_emf_spools.end() || !it->second.doc_started) {
+            tt_set_last_error(ERR_INVALID_STATE_);
+            return FALSE;
+        }
+        if (it->second.in_page) return TRUE;
+    }
+    /* Ensure the spool file's playback DC is initialized outside the lock. */
     typedef HDC (WINAPI *ggdc_t)(HANDLE);
     static void *s_ggdc;
     auto pGgdc = cached_fn<ggdc_t>(&s_ggdc, "gdi32", "GdiGetDC");
@@ -2244,7 +2309,6 @@ static WINAPI BOOL tt_GdiStartPageEMF(HANDLE SpoolFileHandle)
             tt_set_last_error(ERR_INVALID_STATE_);
             return FALSE;
         }
-        if (it->second.in_page) return TRUE;
         it->second.in_page = true;
     }
     return TRUE;
@@ -2492,6 +2556,7 @@ static WINAPI BOOL tt_GdiResetDCEMF(HANDLE SpoolFileHandle, const void *pCurrDM)
     {
         tt::ScopedLock l(g_font_emf_lock);
         auto &doc = g_emf_spools[SpoolFileHandle];
+        if (doc.gen == 0) doc.gen = ++g_emf_spool_gen;
         if (!dm.empty()) doc.devmode_bytes = std::move(dm);
     }
     return TRUE;
@@ -2566,9 +2631,10 @@ static WINAPI BOOL tt_GdiPlayJournal(HDC hdc, LPCWSTR pwszFile, DWORD dwFlags, D
     auto pPemf  = cached_fn<pemf_t>(&s_pemf, "gdi32", "PlayEnhMetaFile");
     auto pDemf  = cached_fn<demf_t>(&s_demf, "gdi32", "DeleteEnhMetaFile");
     if (!pGemfw || !pPemf || !pDemf) return FALSE;
+    tt_set_last_error(0);
     HGDIOBJ hemf = pGemfw((LPCWSTR)path.c_str());
     if (!hemf) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        if (tt_get_last_error() == 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
     RECT rc = { 0, 0, 100, 100 };
@@ -2650,7 +2716,6 @@ static WINAPI BOOL tt_GdiPlayScript(HDC hdc, const void *pScript, DWORD cjScript
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
-        memset(pOut, 0, cjOut);
     }
     if (cjAux > 0) {
         if (!pAux || cjAux > (64u << 20)) {
@@ -2661,6 +2726,9 @@ static WINAPI BOOL tt_GdiPlayScript(HDC hdc, const void *pScript, DWORD cjScript
             tt_set_last_error(probe_err(st));
             return FALSE;
         }
+    }
+    if (cjOut > 0) {
+        memset(pOut, 0, cjOut);
     }
     return play_emf_bytes_on_dc(hdc, script.data(), script.size());
 }
@@ -2749,9 +2817,10 @@ static WINAPI DWORD tt_gdiPlaySpoolStream(LPCSTR pPrinter, LPCSTR pOutput, LPCST
     auto pPemf  = cached_fn<pemf_t>(&s_pemf, "gdi32", "PlayEnhMetaFile");
     auto pDemf  = cached_fn<demf_t>(&s_demf, "gdi32", "DeleteEnhMetaFile");
     if (!pGemfw || !pCcd || !pDdc || !pPemf || !pDemf) return 0;
+    tt_set_last_error(0);
     HGDIOBJ hemf = pGemfw((LPCWSTR)wpath.c_str());
     if (!hemf) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        if (tt_get_last_error() == 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return 0;
     }
     HDC hdc = pCcd(nullptr);

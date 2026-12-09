@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 
 static int g_fail = 0;
@@ -380,6 +381,9 @@ int main(void)
               "GetGlyphOutlineWow noacc gm");
         CHECK(fn_GetGlyphOutlineWow(hdc, 'A', GGO_METRICS, &gm, 0, NULL, (const MAT2 *)noacc) == GDI_ERROR,
               "GetGlyphOutlineWow noacc mat");
+        /* m4 regression: GGO_METRICS ignores pvBuffer/cjBuffer even when PAGE_NOACCESS */
+        CHECK(fn_GetGlyphOutlineWow(hdc, 'A', GGO_METRICS, &gm, 64, noacc, &mat) != GDI_ERROR,
+              "GetGlyphOutlineWow GGO_METRICS ignores noacc pvBuffer");
 
         /* GetTextExtentExPointWPri */
         SIZE sz_pri = {0}, sz_std = {0};
@@ -489,6 +493,64 @@ int main(void)
         CHECK(fn_GdiGetVariationStoreDelta(ivs, sizeof ivs, 0, 1, &c_one, 1) == -40, "IVS peak item 1");
         CHECK(fn_GdiGetVariationStoreDelta(noacc, sizeof ivs, 0, 0, &c_one, 1) == 0, "IVS noacc store");
         CHECK(fn_GdiGetVariationStoreDelta(ivs, sizeof ivs, 0, 0, (const int16_t *)noacc, 1) == 0, "IVS noacc coords");
+
+        /* C1 regression: 32-bit wraparound offsets data_off=0xFFFFFFFC & region_list_off=0xFFFFFFFE */
+        {
+            BYTE bad_wrap[16];
+            memset(bad_wrap, 0, sizeof bad_wrap);
+            put_be16(bad_wrap + 0, 1);
+            put_be32(bad_wrap + 2, 12);
+            put_be16(bad_wrap + 6, 1);
+            put_be32(bad_wrap + 8, 0xFFFFFFFCu); /* data_off wrap */
+            SetLastError(0);
+            CHECK(fn_GdiGetVariationStoreDelta(bad_wrap, sizeof bad_wrap, 0, 0, &c_one, 1) == 0 &&
+                  GetLastError() == ERROR_INVALID_DATA, "C1 IVS data_off wrap");
+            put_be32(bad_wrap + 2, 0xFFFFFFFEu); /* region_list_off wrap */
+            put_be32(bad_wrap + 8, 12);
+            SetLastError(0);
+            CHECK(fn_GdiGetVariationStoreDelta(bad_wrap, sizeof bad_wrap, 0, 0, &c_one, 1) == 0 &&
+                  GetLastError() == ERROR_INVALID_DATA, "C1 IVS region_list_off wrap");
+        }
+
+        /* M4 regression: zero regionIndexCount (delta_base == store.size()) & zero axisCount (region_list_off+4 == store.size()) */
+        {
+            BYTE empty_ivs[22];
+            memset(empty_ivs, 0, sizeof empty_ivs);
+            put_be16(empty_ivs + 0, 1);
+            put_be32(empty_ivs + 2, 18); /* region_list_off + 4 == 22 == store.size() */
+            put_be16(empty_ivs + 6, 1);
+            put_be32(empty_ivs + 8, 12);
+            put_be16(empty_ivs + 12, 1); /* itemCount = 1 */
+            put_be16(empty_ivs + 14, 0); /* wordDeltaCount = 0 */
+            put_be16(empty_ivs + 16, 0); /* regionIndexCount = 0 -> row_bytes = 0 */
+            put_be16(empty_ivs + 18, 0); /* axisCount = 0 -> reg_stride = 0 */
+            put_be16(empty_ivs + 20, 1); /* regionCount = 1 */
+            CHECK(fn_GdiGetVariationStoreDelta(empty_ivs, sizeof empty_ivs, 0, 0, NULL, 0) == 0,
+                  "M4 IVS zero-row/zero-axis no UB");
+
+            /* M4 regression: long_words (0x8000 | 2) clamping INT_MAX + INT_MAX -> INT_MAX and INT_MIN + INT_MIN -> INT_MIN */
+            BYTE clamp_ivs[42];
+            memset(clamp_ivs, 0, sizeof clamp_ivs);
+            put_be16(clamp_ivs + 0, 1);
+            put_be32(clamp_ivs + 2, 12);
+            put_be16(clamp_ivs + 6, 1);
+            put_be32(clamp_ivs + 8, 16);
+            put_be16(clamp_ivs + 12, 0); /* axisCount = 0 -> scalar = 1.0 */
+            put_be16(clamp_ivs + 14, 1); /* regionCount = 1 */
+            put_be16(clamp_ivs + 16, 2); /* itemCount = 2 */
+            put_be16(clamp_ivs + 18, 0x8002u); /* long_words=1, word_cnt=2 */
+            put_be16(clamp_ivs + 20, 2); /* regionIndexCount = 2 */
+            put_be16(clamp_ivs + 22, 0);
+            put_be16(clamp_ivs + 24, 0);
+            put_be32(clamp_ivs + 26, (uint32_t)INT_MAX);
+            put_be32(clamp_ivs + 30, (uint32_t)INT_MAX);
+            put_be32(clamp_ivs + 34, (uint32_t)INT_MIN);
+            put_be32(clamp_ivs + 38, (uint32_t)INT_MIN);
+            CHECK(fn_GdiGetVariationStoreDelta(clamp_ivs, sizeof clamp_ivs, 0, 0, NULL, 0) == INT_MAX,
+                  "M4 IVS clamp INT_MAX");
+            CHECK(fn_GdiGetVariationStoreDelta(clamp_ivs, sizeof clamp_ivs, 0, 1, NULL, 0) == INT_MIN,
+                  "M4 IVS clamp INT_MIN");
+        }
         ESP_END("GdiGetVariationStoreDelta");
     }
 
@@ -506,7 +568,10 @@ int main(void)
               "GdiQueryFonts fill n2=%d cs=0x%lx idx=%lu", n2, (unsigned long)ufis[0].CheckSum, (unsigned long)ufis[0].Index);
         CHECK(fn_GdiQueryFonts(ufis, 16, NULL) == -1, "GdiQueryFonts NULL ts");
         CHECK(fn_GdiQueryFonts(ufis, 16, (LARGE_INTEGER *)noacc) == -1, "GdiQueryFonts noacc ts");
-        CHECK(fn_GdiQueryFonts((UNIVERSAL_FONT_ID_T *)noacc, 4, &ts) == -1, "GdiQueryFonts noacc buf");
+        /* m5 regression: pTimeStamp not mutated when pufiFontList probe fails */
+        ts.QuadPart = 0x12345678LL;
+        CHECK(fn_GdiQueryFonts((UNIVERSAL_FONT_ID_T *)noacc, 4, &ts) == -1 && ts.QuadPart == 0x12345678LL,
+              "GdiQueryFonts noacc buf leaves ts untouched");
 
         DWORD need_sf = 0;
         DWORD cnt_sf = fn_GetProcessSessionFonts(0, 0, NULL, 0, &need_sf);
@@ -514,7 +579,10 @@ int main(void)
               "GetProcessSessionFonts query cnt=%lu need=%lu", (unsigned long)cnt_sf, (unsigned long)need_sf);
         DWORD got_sf = fn_GetProcessSessionFonts(0, 0, ufis, sizeof ufis, &need_sf);
         CHECK(got_sf >= 1, "GetProcessSessionFonts fill got=%lu", (unsigned long)got_sf);
-        CHECK(fn_GetProcessSessionFonts(0, 0, noacc, 64, &need_sf) == 0, "GetProcessSessionFonts noacc buf");
+        /* m5 regression: pcbNeeded not mutated when pBuffer probe fails */
+        need_sf = 0xDEADBEEFu;
+        CHECK(fn_GetProcessSessionFonts(0, 0, noacc, 64, &need_sf) == 0 && need_sf == 0xDEADBEEFu,
+              "GetProcessSessionFonts noacc buf leaves pcbNeeded untouched");
         CHECK(fn_GetProcessSessionFonts(0, 0, NULL, 0, (DWORD *)noacc) == 0, "GetProcessSessionFonts noacc needed");
 
         DWORD cb = 0;
@@ -563,15 +631,19 @@ int main(void)
             CHECK(tr >= 1, "AddFontResourceTracking(%s) -> %lu", ttf_a, (unsigned long)tr);
             CHECK(fn_RemoveFontResourceTracking(ttf_a, 0) == TRUE, "RemoveFontResourceTracking");
 
-            /* EudcLoadLinkW / AnyLinkedFonts / GetEUDCTimeStamp / EudcUnloadLinkW */
+            /* EudcLoadLinkW / duplicate update (M1) / AnyLinkedFonts / GetEUDCTimeStamp / EudcUnloadLinkW */
             CHECK(fn_EudcLoadLinkW(L"Segoe UI", ttf_w, 0, 1) == TRUE, "EudcLoadLinkW");
             CHECK(fn_AnyLinkedFonts() == TRUE, "AnyLinkedFonts after load");
             ULONG ts1 = fn_GetEUDCTimeStamp();
             CHECK(ts1 > ts0, "EUDC timestamp incremented %lu -> %lu", (unsigned long)ts0, (unsigned long)ts1);
             CHECK(fn_GetEUDCTimeStampExW(L"Segoe UI") == ts1, "GetEUDCTimeStampExW matched face ts");
+            /* M1 regression: updating existing (base, path) advances timestamp without leaking a second resource */
+            CHECK(fn_EudcLoadLinkW(L"Segoe UI", ttf_w, 2, 1) == TRUE, "EudcLoadLinkW update existing");
+            ULONG ts1b = fn_GetEUDCTimeStamp();
+            CHECK(ts1b > ts1 && fn_GetEUDCTimeStampExW(L"Segoe UI") == ts1b, "EudcLoadLinkW update ts");
             CHECK(fn_EudcUnloadLinkW(L"Segoe UI", ttf_w) == TRUE, "EudcUnloadLinkW");
             CHECK(fn_AnyLinkedFonts() == FALSE, "AnyLinkedFonts after unload");
-            CHECK(fn_GetEUDCTimeStamp() > ts1, "EUDC timestamp incremented on unload");
+            CHECK(fn_GetEUDCTimeStamp() > ts1b, "EUDC timestamp incremented on unload");
         }
 
         /* Bad DESIGNVECTOR & PAGE_NOACCESS probes */
@@ -653,6 +725,10 @@ int main(void)
         ESP_BEGIN();
         HANDLE hSpool = fn_GdiGetSpoolFileHandle(L"Microsoft Print to PDF", NULL, L"TestDoc558");
         CHECK(hSpool != NULL, "GdiGetSpoolFileHandle");
+        /* m6 regression: StartPageEMF before StartDocEMF fails with ERROR_INVALID_STATE */
+        SetLastError(0);
+        CHECK(fn_GdiStartPageEMF(hSpool) == FALSE && GetLastError() == 5023u,
+              "GdiStartPageEMF before StartDocEMF");
         DOCINFOW di;
         memset(&di, 0, sizeof di);
         di.cbSize = sizeof di;
@@ -776,7 +852,10 @@ int main(void)
         int drawn2 = 0;
         for (int i = 0; i < 128 * 64; i++) if ((dib_px[i] & 0xFFFFFFu) != 0) drawn2++;
         CHECK(drawn2 > 0, "GdiPlayScript rendered drawn=%d", drawn2);
-        CHECK(fn_GdiPlayScript(hdc, emf_bits, emf_sz, NULL, 0, noacc, 8) == FALSE, "GdiPlayScript noacc aux");
+        /* m5 regression: pOut not zeroed when pAux probe fails */
+        out_scratch[0] = 0x5Au;
+        CHECK(fn_GdiPlayScript(hdc, emf_bits, emf_sz, out_scratch, sizeof out_scratch, noacc, 8) == FALSE &&
+              out_scratch[0] == 0x5Au, "GdiPlayScript noacc aux leaves pOut untouched");
 
         /* GdiPlayJournal & gdiPlaySpoolStream */
         memset(dib_px, 0, 128 * 64 * 4);
