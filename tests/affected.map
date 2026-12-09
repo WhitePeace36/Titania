@@ -473,3 +473,5 @@ src/advapi32_sec_audit_ext.cpp ^(advapi32_sec_audit_544|security|advapi32_etw_el
 tests/advapi32_sec_audit_544.c ^advapi32_sec_audit_544\b
 src/kernelbase_win10_sec.cpp ^(kernelbase_w1_542|base_fwd_538|apiset_parity_447|security|kernelext|export_parity|builtin|ntdll_wave4_533)\b
 tests/kernelbase_w1_542.c ^kernelbase_w1_542\b
+src/kernel32_win10_txf.cpp ^(kernel32_win10_txf_543|files|kernelext|ntdll_wave8_541|export_parity|builtin|base_fwd_538)\b
+tests/kernel32_win10_txf_543.c ^kernel32_win10_txf_543\b

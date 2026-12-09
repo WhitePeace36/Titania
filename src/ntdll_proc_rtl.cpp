@@ -732,6 +732,19 @@ static WINAPI NTSTATUS tt_RtlRegisterSecureMemoryCacheCallback(SECURE_MEM_CB cal
     return ST_SUCCESS;
 }
 
+bool tt_secure_mem_cache_deregister(void *callback)
+{
+    if (!callback) return false;
+    tt::ScopedLock l(g_sec_mem_lock);
+    for (auto it = g_sec_mem_cbs.begin(); it != g_sec_mem_cbs.end(); ++it) {
+        if ((void *)*it == callback) {
+            g_sec_mem_cbs.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
 static WINAPI BOOLEAN tt_RtlFlushSecureMemoryCache(void *addr, SIZE_T len)
 {
     std::vector<SECURE_MEM_CB> snap;

@@ -440,6 +440,23 @@ static WINAPI BOOL tt_FindVolumeMountPointClose(HANDLE h)
     return tt_handle_close(h) ? TRUE : FALSE;
 }
 
+} // namespace
+
+DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, void *ctx), void *ctx)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != KIND_VOL_MOUNT_FIND || !o->u.custom.data) return ERROR_INVALID_HANDLE;
+    auto *st = (VolMountFindCtx *)o->u.custom.data;
+    tt::ScopedLock lk(g_dosdev_lock);
+    if (st->idx >= st->items.size()) return ERROR_NO_MORE_FILES;
+    DWORD err = accept(st->items[st->idx], ctx);
+    if (err == 0) st->idx++;
+    return err;
+}
+
+namespace {
+
 static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volume_name)
 {
     std::string key = "c:\\";
