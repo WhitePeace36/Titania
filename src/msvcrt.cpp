@@ -21,7 +21,7 @@
  * own "errno = 0; strtod(...); if (errno)" sees exactly what the call set (copying the host value
  * into a separate variable on every _errno() call handed programs stale errors from unrelated calls). */
 static CDECL int *tt__errno(void) { return &errno; }
-static CDECL int tt__get_errno(int *e) { *e = errno; return 0; }
+static CDECL int tt__get_errno(int *e) { if (!e) return EINVAL; *e = errno; return 0; }   /* NULL: EINVAL, no handler, errno kept */
 static CDECL int tt__set_errno(int e) { errno = e; return 0; }
 static __thread ULONG crt_doserrno;
 extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
@@ -614,7 +614,7 @@ static CDECL void *tt_memmove(void *d, const void *s, size_t n) { return memmove
 static CDECL void *tt_memset(void *d, int c, size_t n) { return memset(d, c, n); }
 static CDECL int tt_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static CDECL void *tt_memchr(const void *s, int c, size_t n) { return ((void*)memchr(s, c, n)); }
-static CDECL int tt__memicmp(const void *a, const void *b, size_t n) { const unsigned char *x = ((const unsigned char*)a), *y = ((const unsigned char*)b); for (size_t i = 0; i < n; i++) { int c = tolower(x[i]) - tolower(y[i]); if (c) return c; } return 0; }
+static CDECL int tt__memicmp(const void *a, const void *b, size_t n) { if (__builtin_expect((!a || !b) && n, 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return 2147483647 /* _NLSCMPERROR */; } const unsigned char *x = ((const unsigned char*)a), *y = ((const unsigned char*)b); for (size_t i = 0; i < n; i++) { int c = tolower(x[i]) - tolower(y[i]); if (c) return c; } return 0; }
 
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
 
@@ -1413,7 +1413,7 @@ static CDECL int tt___fpe_flt_rounds(void)
 }
 static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
 {
-    if (!n || !v) { errno = EINVAL; return EINVAL; }
+    if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
     int r = u8_putenv_s(a, b); free(a); free(b);
     return r;

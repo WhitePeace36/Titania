@@ -253,7 +253,7 @@ CDECL WCHAR *tt_crt::tt__wgetenv(const WCHAR *n)
     free(a); return r;
 }
 CDECL int tt_crt::u8_putenv(const char *s) { const char *eq = strchr(s, '='); if (!eq) return -1; char *n = strndup(s, eq - s); tt_env_set(n, eq[1] ? eq + 1 : NULL); free(n); return 0; }
-CDECL int tt_crt::u8_putenv_s(const char *n, const char *v) { tt_env_set(n, *v ? v : NULL); return 0; }
+CDECL int tt_crt::u8_putenv_s(const char *n, const char *v) { if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } tt_env_set(n, *v ? v : NULL); return 0; }
 static CDECL int tt__putenv(const char *s) { return u8_putenv(tt::AU(s)); }
 static CDECL int tt__putenv_s(const char *n, const char *v) { tt::AU a(n), b(v); return u8_putenv_s(a, b); }
 
