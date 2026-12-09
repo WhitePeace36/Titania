@@ -2090,6 +2090,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             return;
         }
     }
+    bool single_step = sig == SIGTRAP && tt_trap_single_step(si->si_code, (long)uc->uc_mcontext.gregs[REG_TRAPNO]);
     DWORD64 b; bool known = chkstk_fault, host_fault = false;
     if (pe_thread && !known) lookup_entry(pc, &b, &known, false);
     /* No module or function table: the program's when it runs in memory the program allocated (a JIT without
@@ -2115,8 +2116,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (!known && (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) == 0x23u)
             known = true;
         /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime (pc points at ret) */
-        if (!known && sig == SIGTRAP && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT && si->si_code != 6
-            && tt_is_dbg_bp_addr((uintptr_t)pc - 1))
+        if (!known && sig == SIGTRAP && !single_step && tt_is_dbg_bp_addr((uintptr_t)pc - 1))
             known = true;
     }
     if (!pe_thread || !known) {
@@ -2126,7 +2126,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
         /* the trap flag carried into the runtime's own code (a debugger stepped into an API) or a data breakpoint the
          * runtime touched: the step ends here, the code runs on (the program's next breakpoint stops it) */
-        if (sig == SIGTRAP && pe_thread && (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF */)) {
+        if (single_step && pe_thread) {
             uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
@@ -2323,9 +2323,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         }
         break;
     case SIGTRAP:
-        if (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF: a hardware breakpoint */) {
-            /* the trap flag (EFLAGS.TF) or a debug register: EXCEPTION_SINGLE_STEP after the instruction, TF cleared as
-             * Windows clears it; Dr6 says which */
+        if (single_step) {
+            /* the trap flag (EFLAGS.TF), ICEBP or a debug register: EXCEPTION_SINGLE_STEP after the instruction, TF
+             * cleared as Windows clears it; Dr6 says which */
             rec->ExceptionCode = 0x80000004;   /* EXCEPTION_SINGLE_STEP */
             ff->ctx.EFlags &= ~0x100u;
             tt_dr_trap(&ff->ctx, si);

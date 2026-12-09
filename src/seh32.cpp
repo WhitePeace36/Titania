@@ -1054,15 +1054,15 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (uintptr_t r = tt_peek_resume(pc)) { tt_peek_fault_addr = (uintptr_t)si->si_addr; tt_peek_fault_vm = vm; g[REG_EIP] = (greg_t)r; return; }
     }
     /* ntdll!DbgUserBreakPoint / DbgBreakPoint: real int3; ret stubs in the runtime or ntdll's image (pc points at ret) */
-    bool dbg_bp_trap = sig == SIGTRAP && pe_thread && si->si_code != TRAP_TRACE && si->si_code != TRAP_HWBKPT
-                       && si->si_code != 6 && tt_is_dbg_bp_addr(pc - 1);
+    bool single_step = sig == SIGTRAP && tt_trap_single_step(si->si_code, (long)g[REG_TRAPNO]);   /* (seh_diag.h) */
+    bool dbg_bp_trap = sig == SIGTRAP && pe_thread && !single_step && tt_is_dbg_bp_addr(pc - 1);
     if (!pe_thread || (!chkstk_fault && !dbg_bp_trap && in_host_code(pc))) {
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
         } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
         /* the trap flag carried into the runtime's own code, or a data breakpoint it touched: the step ends (seh.cpp) */
-        if (sig == SIGTRAP && pe_thread && (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF */)) {
+        if (single_step && pe_thread) {
             g[REG_EFL] &= ~(greg_t)0x100;
             return;
         }
@@ -1202,7 +1202,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         } else rec->ExceptionCode = si->si_code == FPE_INTOVF ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW (into) */ : 0xC0000094u;
         break;
     case SIGTRAP:
-        if (si->si_code == TRAP_TRACE || si->si_code == TRAP_HWBKPT || si->si_code == 6 /* TRAP_PERF */) {
+        if (single_step) {
             rec->ExceptionCode = 0x80000004u;   /* EXCEPTION_SINGLE_STEP (seh.cpp) */
             ff->ctx.EFlags &= ~0x100u;
             tt_dr_trap(&ff->ctx, si);

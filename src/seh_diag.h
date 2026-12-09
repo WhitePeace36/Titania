@@ -307,6 +307,15 @@ static inline void tt_seh_log_details(const EXCEPTION_RECORD *rec)
         tt_seh_log_delphi(rec);
 }
 
+/* SIGTRAP: a single step (EXCEPTION_SINGLE_STEP, reported after the instruction) or a breakpoint? By the trap, as
+ * Windows: #DB is the trap flag, a debug register (perf's TRAP_PERF here) or ICEBP (F1), which Linux reports with
+ * si_code TRAP_BRKPT and trap number 1 (bug: read as int3, STATUS_BREAKPOINT one byte back); #BP (int3) comes with
+ * SI_KERNEL. The trap number alone does not do: a perf signal carries the thread's last one. */
+static inline bool tt_trap_single_step(int si_code, long trapno)
+{
+    return si_code == 2 /* TRAP_TRACE */ || si_code == 4 /* TRAP_HWBKPT */ || si_code == 6 /* TRAP_PERF */
+        || (si_code == 1 /* TRAP_BRKPT */ && trapno == 1);
+}
 /* A #GP with error code 0 at pc: is the instruction there one that only ring 0 may execute? Windows raises
  * STATUS_PRIVILEGED_INSTRUCTION (no parameters) for those, STATUS_ACCESS_VIOLATION { 0, ~0 } for the other causes (a
  * non-canonical address, a segment limit). Anti-tamper code executes "mov rax, dr0", "hlt", "in" on purpose and
