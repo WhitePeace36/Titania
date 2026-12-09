@@ -167,7 +167,8 @@ static void test_nt_precedence_and_handles(void)
     CHECK_EQ(pQSym(badh, (USTR_ *)badp, (ULONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pQSym(badh, &qsym, &qrl), ST_INVALID_HANDLE);
 
-    /* H3: IOCP & NtWaitForMultipleObjects (Group A: probe-before-handle) */
+    /* H3: NtWaitForMultipleObjects probes first (Group A); the IOCP calls check the handle first, as Windows
+     * (topic 536, tests/arc_ntremoveio_536.c: ARC Raiders probes NtRemoveIoCompletion(-1) with bad pointers) */
     typedef NTSTATUS (WINAPI *rm_iocp_t)(HANDLE, ULONG_PTR *, void **, IOSB_ *, LONGLONG *);
     typedef NTSTATUS (WINAPI *rm_iocpex_t)(HANDLE, void *, ULONG, ULONG *, LONGLONG *, BOOLEAN);
     typedef NTSTATUS (WINAPI *q_iocp_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
@@ -178,15 +179,15 @@ static void test_nt_precedence_and_handles(void)
     wait_m_t    pWaitM    = (wait_m_t)(void *)GetProcAddress(nt, "NtWaitForMultipleObjects");
     CHECK(pRmIocp && pRmIocpEx && pQIocp && pWaitM);
     ULONG_PTR ckey = 0; void *cctx = NULL; IOSB_ ciosb = { 0, 0 }; ULONG cwr = 0;
-    CHECK_EQ(pRmIocp(badh, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocp(selfp, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocp(badh, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocp(selfp, (ULONG_PTR *)badp, (void **)badp, (IOSB_ *)badp, (LONGLONG *)badp), ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRmIocp(badh, &ckey, &cctx, &ciosb, NULL), ST_INVALID_HANDLE);
     CHECK_EQ(pRmIocp(selfp, &ckey, &cctx, &ciosb, NULL), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pRmIocpEx(badh, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pRmIocpEx(selfp, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pRmIocpEx(badh, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_INVALID_HANDLE);
+    CHECK_EQ(pRmIocpEx(selfp, badp, 1, (ULONG *)badp, (LONGLONG *)badp, FALSE), ST_OBJECT_TYPE_MISMATCH);
     CHECK_EQ(pRmIocpEx(badh, qok, 1, &cwr, NULL, FALSE), ST_INVALID_HANDLE);
     CHECK_EQ(pRmIocpEx(selfp, qok, 1, &cwr, NULL, FALSE), ST_OBJECT_TYPE_MISMATCH);
-    CHECK_EQ(pQIocp(badh, 0, badp, 4, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQIocp(badh, 0, badp, 4, (ULONG *)badp), ST_INVALID_HANDLE);
     CHECK_EQ(pQIocp(badh, 0, qok, 4, &qrl), ST_INVALID_HANDLE);
     CHECK_EQ(pWaitM(1, &badh, 0, FALSE, (const LONGLONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pWaitM(1, &badh, 0, FALSE, NULL), ST_INVALID_HANDLE);
