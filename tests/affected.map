@@ -491,3 +491,5 @@ src/kernel32_console_vdm_ext.cpp ^(kernel32_console_vdm_552|console|export_parit
 tests/kernel32_console_vdm_552.c ^kernel32_console_vdm_552\b
 src/kernel32_nls_cal_ext.cpp ^(kernel32_nls_cal_551|codepage|console|eventlog|export_parity|builtin)\b
 tests/kernel32_nls_cal_551.c ^kernel32_nls_cal_551\b
+src/combase_proxy_ext.cpp ^(combase_proxy_554|comrt|marshal|comlocal|rpcndr|p1_stub_zero_ndrmarshal_493|p3_com_oleaut_451|p3_com_450|export_parity|builtin)\b
+tests/combase_proxy_554.c ^combase_proxy_554\b

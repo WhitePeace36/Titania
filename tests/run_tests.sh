@@ -1881,6 +1881,7 @@ run "kernelbase_nls_549 (kernelbase Wave KB-4: 56 NLS, Locale, MUI, TimeZone, St
 run "kernelbase_internal_550 (kernelbase Wave KB-5: final 78 exports — Ds NGC, Pcw*, RegKrn*, Base*/AppCompat/File/Pipe/WER/CRT-3 + 13 shared kernel32)" "KERNELBASE_INTERNAL_550 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_internal_550.exe
 run "kernel32_console_vdm_552 (Wave K32-3: final 71 kernel32-only exports — Console Internals, VDM/WOW16/SessionPath, Base*/AppCompat/Elevation/WER/LS-SL -> kernel32 100%)" "KERNEL32_CONSOLE_VDM_552 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernel32_console_vdm_552.exe
 run "kernel32_nls_cal_551 (kernel32 Wave K32-2: 70 kernel32-only exports — GetDurationFormat, CALDATETIME/NLS/Sort/MUI/UAW, Heap/VirtualBuffer, AltComputerNames/LZ/Ini/ComPlus/EventLog)" "KERNEL32_NLS_CAL_551 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernel32_nls_cal_551.exe
+run "combase_proxy_554 (Wave CB-1: 73 combase exports — ObjectStublessClient3..32, NdrProxyForwardingFunction3..32, 4 MIDL/NDR ext, 4 HSTRING_User*64, + 5 shared ole32∩combase)" "COMBASE_PROXY_554 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combase_proxy_554.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
