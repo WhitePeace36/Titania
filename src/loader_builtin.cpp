@@ -747,6 +747,44 @@ bool kernelbase_shell32_name(const char *n)
 {
     return !strcmp(n, "CommandLineToArgvW") || !strcmp(n, "SHCoCreateInstance");
 }
+/* ntdll's C-runtime exports on Windows (the lower-case and '_' names of Wine's ntdll.spec, wine-11.23, all
+ * architectures; sorted for the search): msvcrt implements them. Bug: every msvcrt name resolved in ntdll and stood
+ * in its export table (fopen, _beginthreadex, _mbs*: about 1500 names Windows' ntdll does not export). */
+bool ntdll_crt_name(const char *n)
+{
+    static const char *const names[] = {
+        "_CIcos", "_CIlog", "_CIpow", "_CIsin", "_CIsqrt", "__C_specific_handler", "__chkstk", "__isascii",
+        "__iscsym", "__iscsymf", "__jump_unwind", "__toascii", "_alldiv", "_alldvrm", "_allmul", "_alloca_probe",
+        "_allrem", "_allshl", "_allshr", "_atoi64", "_aulldiv", "_aulldvrm", "_aullrem", "_aullshr", "_chkstk",
+        "_errno", "_fltused", "_ftol", "_ftol2", "_ftol2_sse", "_i64toa", "_i64toa_s", "_i64tow", "_i64tow_s",
+        "_itoa", "_itoa_s", "_itow", "_itow_s", "_lfind", "_local_unwind", "_ltoa", "_ltoa_s", "_ltow", "_ltow_s",
+        "_makepath_s", "_memccpy", "_memicmp", "_setjmp", "_setjmpex", "_snprintf", "_snprintf_s", "_snwprintf",
+        "_snwprintf_s", "_splitpath", "_splitpath_s", "_strcmpi", "_stricmp", "_strlwr", "_strlwr_s", "_strnicmp",
+        "_strupr", "_strupr_s", "_swprintf", "_tolower", "_toupper", "_ui64toa", "_ui64toa_s", "_ui64tow",
+        "_ui64tow_s", "_ultoa", "_ultoa_s", "_ultow", "_ultow_s", "_vscprintf", "_vscwprintf", "_vsnprintf",
+        "_vsnprintf_s", "_vsnwprintf", "_vsnwprintf_s", "_vswprintf", "_wcsicmp", "_wcslwr", "_wcslwr_s", "_wcsnicmp",
+        "_wcstoi64", "_wcstoui64", "_wcsupr", "_wcsupr_s", "_wmakepath_s", "_wsplitpath_s", "_wtoi", "_wtoi64",
+        "_wtol", "abs", "atan", "atan2", "atoi", "atol", "bsearch", "bsearch_s", "ceil", "cos", "fabs", "floor",
+        "isalnum", "isalpha", "iscntrl", "isdigit", "isgraph", "islower", "isprint", "ispunct", "isspace", "isupper",
+        "iswalnum", "iswalpha", "iswascii", "iswctype", "iswdigit", "iswgraph", "iswlower", "iswprint", "iswspace",
+        "iswxdigit", "isxdigit", "labs", "log", "longjmp", "mbstowcs", "memchr", "memcmp", "memcpy", "memcpy_s",
+        "memmove", "memmove_s", "memset", "pow", "qsort", "qsort_s", "sin", "sprintf", "sprintf_s", "sqrt", "sscanf",
+        "strcat", "strcat_s", "strchr", "strcmp", "strcpy", "strcpy_s", "strcspn", "strlen", "strncat", "strncat_s",
+        "strncmp", "strncpy", "strncpy_s", "strnlen", "strpbrk", "strrchr", "strspn", "strstr", "strtok_s", "strtol",
+        "strtoul", "swprintf", "swprintf_s", "tan", "tolower", "toupper", "towlower", "towupper", "vDbgPrintEx",
+        "vDbgPrintExWithPrefix", "vsprintf", "vsprintf_s", "vswprintf_s", "wcscat", "wcscat_s", "wcschr", "wcscmp",
+        "wcscpy", "wcscpy_s", "wcscspn", "wcslen", "wcsncat", "wcsncat_s", "wcsncmp", "wcsncpy", "wcsncpy_s",
+        "wcsnlen", "wcspbrk", "wcsrchr", "wcsspn", "wcsstr", "wcstok", "wcstok_s", "wcstol", "wcstombs", "wcstoul",
+    };
+    size_t lo = 0, hi = sizeof names / sizeof *names;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        int c = strcmp(n, names[mid]);
+        if (!c) return true;
+        if (c < 0) hi = mid; else lo = mid + 1;
+    }
+    return false;
+}
 bool kernelbase_msvcrt_name(const char *n)
 {
     static const char *const exact[] = {
@@ -804,7 +842,7 @@ static void *builtin_lookup_uncached(const char *dll, const char *lname, const c
          !strcmp(func, "VariantCompare") || !strcmp(func, "VariantToGUID")))
         fn = builtin_lookup_own_only("propsys", func);
     /* ntdll also exports a C-runtime subset (_vsnprintf, memcpy, _wcsicmp, ...): the msvcrt implementations */
-    if (!fn && !strcmp(lname, "ntdll") && (func[0] == '_' || (func[0] >= 'a' && func[0] <= 'z'))) fn = builtin_lookup_own_only("msvcrt", func);
+    if (!fn && !strcmp(lname, "ntdll") && ntdll_crt_name(func)) fn = builtin_lookup_own_only("msvcrt", func);
     /* msvcrt40 and msvcrt20 forward classic C++ iostreams to msvcirt */
     if (!fn && (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) && func[0] != '#' && !is_per_dll_export(func))
         fn = builtin_lookup_own_only("msvcirt", func);

@@ -432,7 +432,15 @@ static void test_loader_parity(void)
     }
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     const IMAGE_EXPORT_DIRECTORY *nted = module_eat(nt);
-    CHECK(nted != NULL && nted->NumberOfNames < 3500);
+    /* Windows 11's ntdll exports about 2500 names. Bug (topic 579): every msvcrt name stood in ntdll's table, about
+     * 1500 more than its C-runtime subset (3503 names on i386); with the subset it has about 2000 */
+    CHECK(nted != NULL && nted->NumberOfNames < 2600);
+    CHECK(GetProcAddress(nt, "fopen") == NULL);            /* msvcrt's, not ntdll's */
+    CHECK(GetProcAddress(nt, "_beginthreadex") == NULL);
+    CHECK(eat_find(nt, "_mbslen") == NULL);
+    CHECK(GetProcAddress(nt, "memcpy") != NULL);           /* ntdll's C-runtime subset stays */
+    CHECK(GetProcAddress(nt, "_vsnprintf") != NULL);
+    CHECK(eat_find(nt, "_wcsicmp") != NULL);
     CHECK(GetProcAddress(nt, "CertOpenStore") == NULL);
     CHECK(GetProcAddress(nt, "CreateFileW") == NULL);
 

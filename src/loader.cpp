@@ -383,7 +383,6 @@ static bool is_ntdll_only(const char *name);
 static bool not_kernelbase_only(const char *n) { return !is_kernelbase_only(n) && !is_ntdll_only(n); }
 static bool not_ntdll_only(const char *n) { return !is_ntdll_only(n); }
 static bool not_advapi32_lacks(const char *n) { return !advapi32_lacks(n); }
-static bool ntdll_crt_name(const char *n) { return n[0] == '_' || (n[0] >= 'a' && n[0] <= 'z'); }
 static bool ntdll_k32_name(const char *n)
 {
     return (!strncmp(n, "Nt", 2) && n[2] >= 'A' && n[2] <= 'Z') ||
@@ -435,6 +434,7 @@ bool kernelbase_ntdsapi_name(const char *n);
 bool kernelbase_wininet_name(const char *n);
 bool kernelbase_shell32_name(const char *n);
 bool kernelbase_msvcrt_name(const char *n);
+bool ntdll_crt_name(const char *n);   /* loader_builtin.cpp */
 }
 static bool urlmon_propsys_name(const char *n)
 {
@@ -1126,7 +1126,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     };
     if (base) {
         visit_base_sources(lname, count_source);
-        if (is_ntdll) count_source("msvcrt", ntdll_crt_name);
+        if (is_ntdll) count_source("msvcrt", tt_loader::ntdll_crt_name);
     } else {
         visit_nonbase_sources(lname, count_source);
     }
@@ -1172,7 +1172,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
                 zw_ex[zi] = (tt_export){ nm, e->fn };
                 sc.ex[sc.n++] = &zw_ex[zi++];
             }
-            scan_table_only(lname, "msvcrt", sc, ntdll_crt_name);
+            scan_table_only(lname, "msvcrt", sc, tt_loader::ntdll_crt_name);
         }
     } else {
         visit_nonbase_sources(lname, [&](const char *table_dll, bool (*keep)(const char *)) {
