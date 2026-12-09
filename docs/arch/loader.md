@@ -94,6 +94,13 @@ resolves imports, applies section protections, and handles:
   form "IAT entry == export-table address" see every import as hooked, and a hook patched into the
   export-table address is bypassed by imports. Making GetProcAddress and imports return the thunks
   would put an extra indirect jump on every call into the base DLLs, so it is not done.
+  Window and dialog procedures of builtin classes (`TT_IMAGE_PROCS(dll, tag, fn...)` next to the procedure) get
+  unnamed thunks in the last slots of the owning DLL's thunk area, with no directory entry: what a program reads
+  (`GetClassLongPtr`, `GetClassInfo`, `GetWindowLongPtr`, `DWLP_DLGPROC`) is that address (`MEM_IMAGE` in user32,
+  comctl32, riched20, ...), never host code, which `VirtualQuery` reports as `MEM_FREE`. user32 keeps the host pointer
+  in the class and window (dispatch has no extra jump) and translates at its getters and setters (`proc_out`,
+  `proc_in`, `src/user32_internal.h`); `tt_builtin_thunk_target` unwraps them like any thunk. A new builtin class or
+  dialog needs its `TT_IMAGE_PROCS` line; `TITANIA_DEBUG=1` traces a program that queries a host address.
   Exception: kernel32's `GetProcAddress` (x86-64) is code in kernel32's image (a page after the thunks; Windows'
   frameless shape `mov r8,[rsp]; rex.W jmp [rip]` through a pointer at the start of `.data`, zeros on disk, so the leaf
   unwind rule is exact), and

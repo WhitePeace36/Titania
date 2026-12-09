@@ -117,6 +117,7 @@ void call_tls_callbacks(tt_module *m, DWORD reason);
 char dll_override(const char *lname);
 bool export_dir_ok(const uint8_t *base, size_t size, const IMAGE_DATA_DIRECTORY *dd);
 extern tt_export_table *export_tables;
+extern tt_image_proc_table *image_proc_tables;   /* fixed once the constructors ran */
 bool hidden_export(const char *n);
 bool is_per_dll_export(const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);

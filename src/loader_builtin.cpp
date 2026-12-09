@@ -4,6 +4,8 @@
 /* ------------------------------------------------------------------ builtin registry */
 
 void tt_register_exports(tt_export_table *t) { t->next = export_tables; export_tables = t; }
+tt_image_proc_table *tt_loader::image_proc_tables;
+void tt_register_image_procs(tt_image_proc_table *t) { t->next = image_proc_tables; image_proc_tables = t; }
 /* The test hooks (the Titania* exports of kernel32, user32, dwmapi, ole32, imm32, dcomp; msvcrt on i386) exist only with
  * TITANIA_TEST_HOOKS=1: otherwise GetProcAddress and imports do not resolve them and no export directory or
  * symbol lookup lists them; a normal process shows no runtime-specific exports to an anti-cheat scan (DECISIONS 35).

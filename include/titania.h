@@ -628,6 +628,16 @@ typedef struct tt_export_table {
     struct tt_export_table *next;
 } tt_export_table;
 void tt_register_exports(tt_export_table *t);
+/* Window procedures of a builtin DLL's own classes (STATIC in user32, SysListView32 in comctl32): Titania's code,
+ * which a program reads back (GetClassLongPtr, GetClassInfo, GetWindowLongPtr) as an unnamed thunk inside that DLL's
+ * image, as on Windows; never the host address (VirtualQuery says MEM_FREE there). Dispatch keeps the host pointer. */
+typedef struct tt_image_proc_table {
+    const char *dll;                 /* as tt_export_table's */
+    void *const *fn;
+    size_t count;
+    struct tt_image_proc_table *next;
+} tt_image_proc_table;
+void tt_register_image_procs(tt_image_proc_table *t);
 #ifdef __cplusplus
 extern "C"
 #endif
@@ -921,6 +931,11 @@ static inline bool tt_safe_cwcsnlen(const WCHAR *p, size_t max_chars, size_t *le
     static tt_export_table tt_tab_##tag = { dllname, tt_exp_##tag,                           \
         sizeof(tt_exp_##tag) / sizeof(tt_exp_##tag[0]), NULL };                               \
     __attribute__((constructor)) static void tt_reg_##tag(void) { tt_register_exports(&tt_tab_##tag); }
+#define TT_IMAGE_PROCS(dllname, tag, ...)                                                  \
+    static void *const tt_ipf_##tag[] = { __VA_ARGS__ };                                     \
+    static tt_image_proc_table tt_ipt_##tag = { dllname, tt_ipf_##tag,                       \
+        sizeof(tt_ipf_##tag) / sizeof(tt_ipf_##tag[0]), NULL };                               \
+    __attribute__((constructor)) static void tt_ipr_##tag(void) { tt_register_image_procs(&tt_ipt_##tag); }
 
 /* ---- modules ---- */
 typedef struct tt_module {
@@ -1070,6 +1085,10 @@ extern "C" {
 #define TT_BUILTIN_THUNK_HEAD_LEN (TT_64 ? 24 : 14)
 extern const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN];
 const void *tt_builtin_thunk_target(const void *p);
+/* a TT_IMAGE_PROCS procedure as the program sees it (its thunk in the owning DLL's image; fn itself when it is not
+ * one or the DLL is not loaded), and back (p itself unless it is such a thunk). Cold paths only. */
+const void *tt_image_proc(const void *fn);
+const void *tt_image_proc_host(const void *p);
 #ifdef __cplusplus
 }
 #endif

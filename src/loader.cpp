@@ -794,6 +794,7 @@ struct builtin_layout {
     size_t size;
     bool dir, stubs, raise, body, nt_body, w32_data, u32_data;
     uint32_t thunk_rva, thunk_end, stubs_rva, stubs_span;
+    uint32_t n_procs;   /* TT_IMAGE_PROCS thunks: the last slots before thunk_end */
     uint32_t raise_rva, nt_body_rva, body_rva, text_end;
     uint32_t dir_rva, dir_end, unwind_rva;
     uint32_t pdata_rva, pdata_span;
@@ -1276,6 +1277,20 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     plan.num_funcs = next_slot;
     return true;
 }
+/* TT_IMAGE_PROCS of builtin lname: f(k, fn) for each, k counting up (the order is fixed once the constructors ran).
+ * Their thunks are the last image_proc_count slots of the thunk span, behind every export's, with no directory
+ * entry. Async-signal-safe. */
+template <class F>
+static size_t image_procs_visit(const char *lname, F &&f)
+{
+    size_t k = 0;
+    for (tt_image_proc_table *t = image_proc_tables; t; t = t->next) {
+        if (strcmp(t->dll, lname)) continue;
+        for (size_t i = 0; i < t->count; i++) f(k++, t->fn[i]);
+    }
+    return k;
+}
+static size_t image_proc_count(const char *lname) { return image_procs_visit(lname, [](size_t, void *) {}); }
 /* Measure compact page-aligned section spans for a non-base builtin DLL. Returns false if it has no
  * exportable code symbols (stays header-only, 4 KiB). */
 static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *thunk_span,
@@ -1283,11 +1298,11 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
 {
     builtin_eat_plan plan;
     if (!collect_builtin_exports(lname, plan)) return false;
-    size_t n = plan.n_names;
-    size_t n_thunks = n + plan.n_ord_unique;
+    size_t n = plan.n_names, n_procs = image_proc_count(lname);
+    size_t n_thunks = n + plan.n_ord_unique + n_procs;
     uint32_t num_funcs = plan.num_funcs;
     size_t strings = strlen(lname) + (lname_has_ext(lname) ? 1u : 5u);
-    size_t non_fwd = plan.n_ord_unique;
+    size_t non_fwd = plan.n_ord_unique + n_procs;
     char fbuf[160];
     for (size_t i = 0; i < n; i++) {
         strings += strlen(plan.ex[i]->name) + 1;
@@ -1334,7 +1349,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     if (!collect_builtin_exports(lname, plan)) return false;
     const tt_export **ex = plan.ex;
     const size_t n = plan.n_names;
-    const size_t n_thunks = n + plan.n_ord_unique;
+    const size_t n_procs = image_proc_count(lname);
+    const size_t n_thunks = n + plan.n_ord_unique + n_procs;
     const uint32_t num_funcs = plan.num_funcs;
     const bool is_base = is_base_dll(lname);
     const bool is_ntdll = !strcmp(lname, "ntdll");
@@ -1363,7 +1379,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     uint32_t ords = names + 4u * (uint32_t)n;
     uint32_t str = ords + 2u * (uint32_t)n;
     bool ok = num_funcs && num_funcs <= 65536u && str - at + strings <= span &&
-              n_thunks * LAZY_THUNK <= L.thunk_end - L.thunk_rva && n_thunks * PTR <= L.table_span;
+              n_thunks * LAZY_THUNK <= L.thunk_end - L.thunk_rva && n_thunks * PTR <= L.table_span &&
+              (!n_procs || (L.thunk_end - L.thunk_rva) / LAZY_THUNK * PTR <= L.table_span);
     if (num_funcs && !ok) tt_log("%s: export directory of %u funcs / %zu names does not fit its reservation\n", label, num_funcs, n);
     size_t funcs_map_sz = ok ? (((size_t)num_funcs * 4u + 0xFFFu) & ~(size_t)0xFFFu) : 0;
     uint32_t *funcs_arr = funcs_map_sz ? (uint32_t *)scratch_map(funcs_map_sz) : nullptr;
@@ -1454,7 +1471,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 pdata_add(L.stubs_rva + 32u * sn, L.stubs_rva + 32u * sn + 32u);
         }
 #endif
-        auto emit_thunk = [&](size_t ti, void *fn, const char *en, WORD relay_ord) -> uint32_t {
+        auto emit_thunk = [&](size_t ti, void *fn, const char *en, WORD relay_ord, bool relayed = true) -> uint32_t {
             if (sentinel_table) {
 #ifdef __x86_64__
                 /* the system32 file (tt_builtin_image_file): a used slot holds the sentinel, never a host address */
@@ -1464,7 +1481,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             } else if (table) {
                 /* TITANIA_RELAY=1 (built at load by builtin_module): a program that walks the directory by hand (a
                  * protector resolving kernel32 and ntdll itself) calls through the relay as GetProcAddress's do */
-                void *to = relay ? relay_wrap(fn, label, en, relay_ord) : fn;
+                void *to = relay && relayed ? relay_wrap(fn, label, en, relay_ord) : fn;
                 memcpy(table + PTR * ti, &to, PTR);
             }
             uint32_t thunk_rva = L.thunk_rva + (uint32_t)(ti * LAZY_THUNK);
@@ -1627,6 +1644,10 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 ti++;
             }
         }
+        /* TT_IMAGE_PROCS: unnamed thunks in the span's last slots (ascending: .pdata and .reloc stay sorted). They
+         * have no export name, so the relay has nothing to log them under: straight to the procedure. */
+        const size_t proc_ti = (L.thunk_end - L.thunk_rva) / LAZY_THUNK - n_procs;
+        image_procs_visit(lname, [&](size_t k, void *fn) { emit_thunk(proc_ti + k, fn, nullptr, 0, false); });
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
@@ -1896,6 +1917,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
 #endif
     L.thunk_rva = (uint32_t)L.size;
     L.thunk_end = L.thunk_rva + thunk_span;
+    L.n_procs = (uint32_t)image_proc_count(lname);
     L.size = L.thunk_end;
     if (L.raise) { L.raise_rva = (uint32_t)L.size; L.size += 0x1000; }
     if (L.nt_body) { L.nt_body_rva = (uint32_t)L.size; L.size += 0x1000; }
@@ -2083,6 +2105,36 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
     }
 #endif
     return unwrap_relay(p);
+}
+extern "C" const void *tt_image_proc(const void *fn)
+{
+    if (!is_code(fn)) return fn;
+    for (tt_image_proc_table *t = image_proc_tables; t; t = t->next) {
+        size_t i = 0;
+        while (i < t->count && t->fn[i] != fn) i++;
+        if (i == t->count) continue;
+        size_t k = 0;   /* its number among the DLL's, as image_procs_visit counts */
+        image_procs_visit(t->dll, [&](size_t n, void *f) { if (f == fn && !k) k = n + 1; });
+        int nd = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+        for (int j = 0; j < nd; j++) {
+            const lazy_dir &d = lazy_dirs[j];
+            if (k && k <= d.layout.n_procs && !strcmp(d.lname, t->dll))
+                return d.base + d.layout.thunk_end - (d.layout.n_procs - (k - 1)) * LAZY_THUNK;
+        }
+        /* that DLL is not loaded: a later table may name a loaded one (the apartment window: ole32 and combase) */
+    }
+    return fn;
+}
+extern "C" const void *tt_image_proc_host(const void *p)
+{
+    uintptr_t a = (uintptr_t)p;
+    int nd = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
+    for (int j = 0; j < nd; j++) {
+        const lazy_dir &d = lazy_dirs[j];
+        uintptr_t hi = (uintptr_t)d.base + d.layout.thunk_end;
+        if (a < hi && a >= hi - (uintptr_t)d.layout.n_procs * LAZY_THUNK) return tt_builtin_thunk_target(p);
+    }
+    return p;
 }
 /* the headers of a builtin image into the zeroed page b. Every section's file data lies at its RVA (PointerToRawData ==
  * VirtualAddress), so the system32 file is the image as memory has it; the table is zeros on disk (i386: no raw data)
@@ -4189,13 +4241,14 @@ void tt_code_name(const void *pc, char *out, size_t n)
 /* TITANIA_DEBUG=1: a program asked about the address of a builtin function (Titania's own code: what GetProcAddress
  * and imports give for every builtin DLL but ntdll's and kernel32's walked exports), with VirtualQuery,
  * NtQueryVirtualMemory, or an unresolved GetModuleHandleEx(FROM_ADDRESS) / RtlPcToFileHeader. On Windows that address
- * lies in its DLL's image; a protector that checks its imports that way sees the difference here. First 50. */
+ * lies in its DLL's image; a protector that checks its imports that way sees the difference here. The detector for a
+ * host pointer that still leaks to a program (topic 575: window procedures are covered by TT_IMAGE_PROCS). First 1000. */
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller)
 {
     static int n;
     uintptr_t off;
     if (!tt_debug || (!tt_code_is_titania(addr) && !in_relay_pool(addr, &off)) || tt_code_is_titania(caller) ||
-        __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 50) return;
+        __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 1000) return;
     char c[96], a[96];
     tt_code_name(caller, c, sizeof c);
     tt_code_name(addr, a, sizeof a);
