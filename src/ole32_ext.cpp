@@ -196,6 +196,12 @@ struct IOleAdviseHolder_ : tt::IUnknown {
     virtual HRESULT WINAPI Unadvise(DWORD) = 0;
     virtual HRESULT WINAPI EnumAdvise(void **) = 0;
 };
+struct IDataAdviseHolder_e : tt::IUnknown {
+    virtual HRESULT WINAPI Advise(IDataObject_ *data, FORMATETC_ *fmt, DWORD advf, tt::IUnknown *sink, DWORD *conn) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD conn) = 0;
+    virtual HRESULT WINAPI EnumAdvise(void **out) = 0;
+    virtual HRESULT WINAPI SendOnDataChange(IDataObject_ *data, DWORD reserved, DWORD advf) = 0;
+};
 struct IServerSecurity_ : tt::IUnknown {
     virtual HRESULT WINAPI QueryBlanket(DWORD *authn, DWORD *authz, WCHAR **princ, DWORD *level, DWORD *imp, void **privs, DWORD *caps) = 0;
     virtual HRESULT WINAPI ImpersonateClient() = 0;
@@ -1042,9 +1048,10 @@ public:
         *out = new FormatEtcEnum(std::move(v));
         return S_OK;
     }
-    HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, tt::IUnknown *, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DUnadvise(DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    /* the cache takes no data advises (Windows: OLE_E_ADVISENOTSUPPORTED from all three) */
+    HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, tt::IUnknown *, DWORD *) override { return (HRESULT)0x80040003; }
+    HRESULT WINAPI DUnadvise(DWORD) override { return (HRESULT)0x80040003; }
+    HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return (HRESULT)0x80040003; }
 
     /* IViewObject / IViewObject2 */
     HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC hdc, const RECT_ *bounds, const RECT_ *, BOOL (WINAPI *)(ULONG_PTR), ULONG_PTR) override
@@ -1176,8 +1183,16 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
     BOOL contained_ = FALSE;
     SIZE_ extent_ = { 5000, 5000 };
     UnkBox *advise_holder_ = nullptr;
+    IDataAdviseHolder_e *data_holder_ = nullptr;   /* made by the first DAdvise, kept for the object's life */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 
+    IDataAdviseHolder_e *data_holder(bool create)
+    {
+        tt::ScopedLock l(lock_);
+        if (!data_holder_ && create)
+            api<HRESULT (WINAPI *)(IDataAdviseHolder_e **)>("ole32", "CreateDataAdviseHolder")(&data_holder_);
+        return data_holder_;
+    }
     UnkBox *snap_box(UnkBox *&slot)
     {
         tt::ScopedLock l(lock_);
@@ -1195,6 +1210,7 @@ public:
         if (client_site_) client_site_->release();
         if (cf_) cf_->Release();
         if (advise_holder_) advise_holder_->release();
+        if (data_holder_) data_holder_->Release();
         cache_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1372,9 +1388,25 @@ public:
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *i, FORMATETC_ *o) override { return cache_->GetCanonicalFormatEtc(i, o); }
     HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL r) override { return cache_->SetData(f, m, r); }
     HRESULT WINAPI EnumFormatEtc(DWORD d, IEnumFORMATETC_ **o) override { return cache_->EnumFormatEtc(d, o); }
-    HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD a, tt::IUnknown *s, DWORD *c) override { return cache_->DAdvise(f, a, s, c); }
-    HRESULT WINAPI DUnadvise(DWORD c) override { return cache_->DUnadvise(c); }
-    HRESULT WINAPI EnumDAdvise(void **o) override { return cache_->EnumDAdvise(o); }
+    /* the handler keeps the data advises itself (a data advise holder), running server or not: the cache has none */
+    HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD a, tt::IUnknown *s, DWORD *c) override
+    {
+        if (!f || !s || !c) return E_INVALIDARG;
+        IDataAdviseHolder_e *h = data_holder(true);
+        return h ? h->Advise(static_cast<IDataObject_ *>(this), f, a, s, c) : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI DUnadvise(DWORD c) override
+    {
+        IDataAdviseHolder_e *h = data_holder(false);
+        return h ? h->Unadvise(c) : OLE_E_NOCONNECTION_;
+    }
+    HRESULT WINAPI EnumDAdvise(void **o) override
+    {
+        if (!o) return E_POINTER;
+        *o = nullptr;
+        IDataAdviseHolder_e *h = data_holder(false);
+        return h ? h->EnumAdvise(o) : S_OK;
+    }
     HRESULT WINAPI Draw(DWORD a, LONG l, void *va, void *td, HDC ht, HDC hd, const RECT_ *rb, const RECT_ *rw, BOOL (WINAPI *c)(ULONG_PTR), ULONG_PTR d) override { return cache_->Draw(a, l, va, td, ht, hd, rb, rw, c, d); }
     HRESULT WINAPI GetColorSet(DWORD a, LONG l, void *va, void *td, HDC h, void **o) override { return cache_->GetColorSet(a, l, va, td, h, o); }
     HRESULT WINAPI Freeze(DWORD a, LONG l, void *va, DWORD *o) override { return cache_->Freeze(a, l, va, o); }
@@ -2213,14 +2245,14 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_
     GUID clsid = {};
     api<HRESULT (WINAPI *)(IStorage *, GUID *)>("ole32", "ReadClassStg")(stg, &clsid);
     /* Write OLE 1.0 header: version (0x00000501), format (OT_EMBEDDED=2), class string, topic, item, native data */
-    if (!olestm_put_u32(os, 0x00000501u) || !olestm_put_u32(os, 2u)) return (HRESULT)0x800401C0; /* CONVERT10_E_OLESTREAM_PUT */
+    if (!olestm_put_u32(os, 0x00000501u) || !olestm_put_u32(os, 2u)) return (HRESULT)0x800401C1; /* CONVERT10_E_OLESTREAM_PUT */
     char cls_str[40];
     snprintf(cls_str, sizeof cls_str, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
              clsid.d1, clsid.d2, clsid.d3, clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3],
              clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
     DWORD clen = (DWORD)strlen(cls_str) + 1;
-    if (!olestm_put_u32(os, clen) || os->lpstbl->Put(os, cls_str, clen) != clen) return (HRESULT)0x800401C0;
-    if (!olestm_put_u32(os, 0) || !olestm_put_u32(os, 0)) return (HRESULT)0x800401C0; /* empty topic & item */
+    if (!olestm_put_u32(os, clen) || os->lpstbl->Put(os, cls_str, clen) != clen) return (HRESULT)0x800401C1;
+    if (!olestm_put_u32(os, 0) || !olestm_put_u32(os, 0)) return (HRESULT)0x800401C1; /* empty topic & item */
     /* Try reading \1Ole10Native stream if present */
     IStream *nat = nullptr;
     WCHAR nat_name[] = { 1, 'O', 'l', 'e', '1', '0', 'N', 'a', 't', 'i', 'v', 'e', 0 };
@@ -2237,8 +2269,8 @@ static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAM(IStorage *stg, OLESTREAM_
         nat->Release();
     }
     DWORD plen = (DWORD)payload.size();
-    if (!olestm_put_u32(os, plen)) return (HRESULT)0x800401C0;
-    if (plen && os->lpstbl->Put(os, payload.data(), plen) != plen) return (HRESULT)0x800401C0;
+    if (!olestm_put_u32(os, plen)) return (HRESULT)0x800401C1;
+    if (plen && os->lpstbl->Put(os, payload.data(), plen) != plen) return (HRESULT)0x800401C1;
     return S_OK;
 }
 static WINAPI HRESULT tt_OleConvertIStorageToOLESTREAMEx(IStorage *stg, WORD cf, LONG w, LONG h, DWORD sz, STGMEDIUM_ *med, OLESTREAM_ *os)
@@ -2252,16 +2284,16 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorage(OLESTREAM_ *os, IStorage 
     if (!os || !os->lpstbl || !os->lpstbl->Get || !stg) return E_INVALIDARG;
     DWORD ver = 0, fmt = 0, clen = 0, tlen = 0, ilen = 0, plen = 0;
     if (!olestm_get_u32(os, &ver) || !olestm_get_u32(os, &fmt) || !olestm_get_u32(os, &clen) || clen > 1024)
-        return (HRESULT)0x800401C1; /* CONVERT10_E_OLESTREAM_GET */
+        return (HRESULT)0x800401C0; /* CONVERT10_E_OLESTREAM_GET */
     std::vector<char> cls(clen + 1, 0);
-    if (clen && os->lpstbl->Get(os, cls.data(), clen) != clen) return (HRESULT)0x800401C1;
-    if (!olestm_get_u32(os, &tlen) || tlen > 4096) return (HRESULT)0x800401C1;
-    if (tlen) { std::vector<char> skip(tlen); if (os->lpstbl->Get(os, skip.data(), tlen) != tlen) return (HRESULT)0x800401C1; }
-    if (!olestm_get_u32(os, &ilen) || ilen > 4096) return (HRESULT)0x800401C1;
-    if (ilen) { std::vector<char> skip(ilen); if (os->lpstbl->Get(os, skip.data(), ilen) != ilen) return (HRESULT)0x800401C1; }
-    if (!olestm_get_u32(os, &plen) || plen > (64u << 20)) return (HRESULT)0x800401C1;
+    if (clen && os->lpstbl->Get(os, cls.data(), clen) != clen) return (HRESULT)0x800401C0;
+    if (!olestm_get_u32(os, &tlen) || tlen > 4096) return (HRESULT)0x800401C0;
+    if (tlen) { std::vector<char> skip(tlen); if (os->lpstbl->Get(os, skip.data(), tlen) != tlen) return (HRESULT)0x800401C0; }
+    if (!olestm_get_u32(os, &ilen) || ilen > 4096) return (HRESULT)0x800401C0;
+    if (ilen) { std::vector<char> skip(ilen); if (os->lpstbl->Get(os, skip.data(), ilen) != ilen) return (HRESULT)0x800401C0; }
+    if (!olestm_get_u32(os, &plen) || plen > (64u << 20)) return (HRESULT)0x800401C0;
     std::vector<uint8_t> payload(plen);
-    if (plen && os->lpstbl->Get(os, payload.data(), plen) != plen) return (HRESULT)0x800401C1;
+    if (plen && os->lpstbl->Get(os, payload.data(), plen) != plen) return (HRESULT)0x800401C0;
     GUID c = {};
     if (clen > 0) {
         WCHAR wcls[128] = {};
