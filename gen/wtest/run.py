@@ -37,7 +37,8 @@ TITANIA_ENV = {'TITANIA_PROTON': '0', 'TITANIA_BUNDLED': '0', 'TITANIA_SHORTCUTS
 
 # Waits (bounded, 5 s) for the private compositor, then runs the test (no exec: Weston must not become the test's
 # child); when the shell exits the PID namespace and Weston go too.
-INNER = ('mkdir -p /tmp/wtest/xdg /tmp/wtest/home /tmp/wtest/tmp; chmod 700 /tmp/wtest/xdg; '
+# No core dumps: the kernel hands them to the host's coredump service (WTEST_CORES=1 keeps them for crash debugging).
+INNER = ('[ -n "$WTEST_CORES" ] || ulimit -c 0; mkdir -p /tmp/wtest/xdg /tmp/wtest/home /tmp/wtest/tmp; chmod 700 /tmp/wtest/xdg; '
          'if [ -n "$WTEST_WESTON" ]; then weston --backend=headless --renderer=pixman --width=1280 --height=720 '
          '--socket=wtest --idle-time=0 >/dev/null 2>&1 & i=0; '
          'while [ ! -S /tmp/wtest/xdg/wtest ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; '
@@ -50,7 +51,8 @@ def sandbox(titania, exe, unit, weston):
            'TITANIA_PREFIX': '/tmp/wtest/prefix', 'LANG': 'C.UTF-8',
            'PIPEWIRE_REMOTE': 'titania-no-such-server', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/wtest/no-bus',
            'VK_DRIVER_FILES': '/usr/share/vulkan/icd.d/lvp_icd.json', 'LIBGL_ALWAYS_SOFTWARE': '1',
-           'WTEST_WESTON': '1' if weston else '', **TITANIA_ENV, **WINETEST_ENV}
+           'WTEST_WESTON': '1' if weston else '', 'WTEST_CORES': os.environ.get('WTEST_CORES', ''),
+           **TITANIA_ENV, **WINETEST_ENV}
     tdir = os.path.dirname(titania)
     cmd = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/run',
            '--size', str(1 << 30), '--tmpfs', '/tmp',     # 1 GiB of RAM at most for what a unit writes
