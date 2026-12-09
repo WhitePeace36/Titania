@@ -42,25 +42,59 @@ WNDPROC tt_user32::pe_defproc(int id, WNDPROC fallback)
     }
     return fallback;
 }
-/* Titania's procedure p (host code) as a program reads it: a default procedure a runtime class was registered with
- * (comctl32's unimplemented classes, the IME window) is user32's export, a class procedure its TT_IMAGE_PROCS thunk */
+/* host_proc_out's answers, remembered: programs call GetWindowLongPtr(GWLP_WNDPROC) often, and builtin images are never
+ * unmapped. Open addressing, exact: a slot is claimed once for one host procedure (host written before thunk) and
+ * never changes, so readers need no lock; a procedure whose home slot is taken lives in the next free one. */
+enum { OUT_SLOTS = 256 };   /* a power of two, several times the TT_IMAGE_PROCS in the tree; full: looked up every time */
+static struct { const void *host, *thunk; } out_cache[OUT_SLOTS];
+static inline unsigned out_home(const void *p) { return (unsigned)((uintptr_t)p >> 4) & (OUT_SLOTS - 1); }
+static void out_remember(const void *p, const void *t)
+{
+    for (unsigned n = 0, i = out_home(p); n < OUT_SLOTS; n++, i = (i + 1) & (OUT_SLOTS - 1)) {
+        const void *none = nullptr;
+        if (__atomic_compare_exchange_n(&out_cache[i].host, &none, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || none == p) {
+            __atomic_store_n(&out_cache[i].thunk, t, __ATOMIC_RELEASE);   /* a racing thread stores the same thunk */
+            return;
+        }
+    }
+}
+/* TITANIA_DEBUG: a procedure of Titania's that a program is about to read as a host address (VirtualQuery: MEM_FREE),
+ * once each. It lacks a TT_IMAGE_PROCS line, or its DLL is not loaded (docs/arch/loader.md). */
+static __attribute__((noinline)) void trace_host_proc(const void *p)
+{
+    static const void *told[32];
+    for (auto &t : told) {
+        const void *none = nullptr;
+        if (__atomic_compare_exchange_n(&t, &none, p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            tt_log("user32: window procedure %p has no thunk in a loaded builtin image (TT_IMAGE_PROCS missing?): a program reads the host address\n", p);
+            return;
+        }
+        if (none == p) return;
+    }
+}
+/* not remembered yet: a default procedure a runtime class was registered with (comctl32's unimplemented classes, the
+ * IME window) is user32's export, a class procedure its TT_IMAGE_PROCS thunk */
+static __attribute__((noinline)) WNDPROC host_proc_lookup(WNDPROC p)
+{
+    const void *const def[4] = { (const void *)tt_DefWindowProcA, (const void *)tt_DefWindowProcW, tt_defdlgproc_a, tt_defdlgproc_w };
+    const void *t = nullptr;
+    for (int i = 0; i < 4 && !t; i++) if ((const void *)p == def[i]) t = (const void *)tt_user32::pe_defproc(i, p);
+    if (!t) t = tt_image_proc((const void *)p);
+    if (t != (const void *)p) out_remember((const void *)p, t);
+    else if (tt_debug) trace_host_proc((const void *)p);
+    return (WNDPROC)t;
+}
+/* Titania's procedure p (host code) as a program reads it: an address in the owning DLL's image */
 __attribute__((noinline)) WNDPROC tt_user32::host_proc_out(WNDPROC p)
 {
-    static const void *const def[4] = { (const void *)tt_DefWindowProcA, (const void *)tt_DefWindowProcW, tt_defdlgproc_a, tt_defdlgproc_w };
-    for (int i = 0; i < 4; i++) if ((const void *)p == def[i]) return pe_defproc(i, p);
-    /* GetWindowLongPtr(GWLP_WNDPROC) is called often by some programs: a found thunk is remembered (builtin images
-     * are never unmapped). A slot is written once, host before thunk; a second procedure on the same slot is
-     * looked up every time. */
-    static struct { const void *host, *thunk; } seen[256];
-    auto &e = seen[((uintptr_t)p >> 4) & 255];
-    if (__atomic_load_n(&e.host, __ATOMIC_ACQUIRE) == (const void *)p)
-        if (const void *t = __atomic_load_n(&e.thunk, __ATOMIC_ACQUIRE)) return (WNDPROC)t;
-    const void *t = tt_image_proc((const void *)p);
-    const void *none = nullptr;
-    if (t != (const void *)p &&
-        (__atomic_compare_exchange_n(&e.host, &none, (const void *)p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || none == (const void *)p))
-        __atomic_store_n(&e.thunk, t, __ATOMIC_RELEASE);
-    return (WNDPROC)t;
+    for (unsigned n = 0, i = out_home((const void *)p); n < OUT_SLOTS; n++, i = (i + 1) & (OUT_SLOTS - 1)) {
+        const void *h = __atomic_load_n(&out_cache[i].host, __ATOMIC_ACQUIRE);
+        if (!h) break;
+        if (h != (const void *)p) continue;
+        if (const void *t = __atomic_load_n(&out_cache[i].thunk, __ATOMIC_ACQUIRE)) return (WNDPROC)t;
+        break;   /* claimed, its thunk not stored yet */
+    }
+    return host_proc_lookup(p);
 }
 /* Cache the host ELF target pointers of the A/W default procedures once; tt_builtin_thunk_target()
  * unwraps any builtin DLL's in-image .text thunk (including user32 -> ntdll forwarders and
@@ -218,9 +252,10 @@ bool tt_user32::proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
 /* procedure p of kind `unicode` as a caller of kind want_unicode sees it */
 WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode)
 {
-    /* Titania's own procedure is its image address for both kinds, as a system class's A and W procedures are on
-     * Windows (never a handle: a program that asks VirtualQuery about it expects a module); CallWindowProcA/W
-     * translate for it by the window's kind (runtime_takes_unicode) */
+    /* Titania's own procedure is one image address for both kinds, never a handle: a program that asks VirtualQuery
+     * about it expects a module. Deliberately not Windows to the letter: there most system classes have two
+     * addresses (an A and a W procedure, each run as is), and a W-made EDIT read with the A API gives a 0xFFFFxxxx
+     * handle. CallWindowProcA/W translate for the one address by the window's kind (runtime_takes_unicode). */
     WNDPROC out = proc_out(p);
     if (!p || unicode == want_unicode || out != p) return out;
     pthread_mutex_lock(&proc_lock);

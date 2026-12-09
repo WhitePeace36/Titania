@@ -1378,6 +1378,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     uint32_t names = funcs + 4u * num_funcs;
     uint32_t ords = names + 4u * (uint32_t)n;
     uint32_t str = ords + 2u * (uint32_t)n;
+    /* the base DLLs' full thunk span has a table slot each, so the procedure thunks in its last slots always fit */
+    static_assert(LAZY_THUNK_SPAN / LAZY_THUNK * sizeof(void *) <= LAZY_TABLE);
     bool ok = num_funcs && num_funcs <= 65536u && str - at + strings <= span &&
               n_thunks * LAZY_THUNK <= L.thunk_end - L.thunk_rva && n_thunks * PTR <= L.table_span &&
               (!n_procs || (L.thunk_end - L.thunk_rva) / LAZY_THUNK * PTR <= L.table_span);

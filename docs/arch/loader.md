@@ -100,7 +100,13 @@ resolves imports, applies section protections, and handles:
   comctl32, riched20, ...), never host code, which `VirtualQuery` reports as `MEM_FREE`. user32 keeps the host pointer
   in the class and window (dispatch has no extra jump) and translates at its getters and setters (`proc_out`,
   `proc_in`, `src/user32_internal.h`); `tt_builtin_thunk_target` unwraps them like any thunk. A new builtin class or
-  dialog needs its `TT_IMAGE_PROCS` line; `TITANIA_DEBUG=1` traces a program that queries a host address.
+  dialog, and any procedure the runtime sets on a window a program can reach (comctl32's subclass master, ole32's
+  frame hook, the combo box's edit/list subclasses), needs its `TT_IMAGE_PROCS` line. The host address is still read
+  when the owning DLL has no thunks to give: it is not loaded (RichEdit classes that user32 registers lazily for a
+  window created before riched20/msftedit/riched32 was loaded) or stayed header-only (more than `LAZY_DIR_MAX`
+  builtins, or a name of 96 characters or more). `TITANIA_DEBUG=1` logs each such procedure once when a getter
+  returns it (`host_proc_out`, `src/user32_xlate.cpp`), and traces a program that queries a host address.
+  A thunk set back (`SetWindowLongPtr`, `SetClassLongPtr`) never changes the window's or class's A/W kind.
   Exception: kernel32's `GetProcAddress` (x86-64) is code in kernel32's image (a page after the thunks; Windows'
   frameless shape `mov r8,[rsp]; rex.W jmp [rip]` through a pointer at the start of `.data`, zeros on disk, so the leaf
   unwind rule is exact), and
