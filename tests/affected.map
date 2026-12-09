@@ -68,6 +68,7 @@ src/version.cpp         ^fuzz-regress
 *.md                    NONE
 docs/*                  NONE
 gen/missing/*           NONE
+gen/wtest/*             NONE
 tools/*                 NONE
 LICENSE                 NONE
 .gitignore              NONE

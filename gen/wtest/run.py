@@ -67,7 +67,7 @@ def scope_prefix():
     return SCOPE if ok else []
 
 
-def sandbox(titania, exe, unit, weston):
+def sandbox(titania, exe, unit, weston, hosts=None):
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/tmp/wtest/home', 'TMPDIR': '/tmp/wtest/tmp',
            'XDG_RUNTIME_DIR': '/tmp/wtest/xdg', 'TITANIA_PREFIX': '/tmp/wtest/prefix', 'LANG': 'C.UTF-8',
            'PIPEWIRE_REMOTE': 'titania-no-such-server', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/wtest/no-bus',
@@ -82,6 +82,8 @@ def sandbox(titania, exe, unit, weston):
            '--size', str(1 << 20), '--tmpfs', os.path.expanduser('~'), '--ro-bind', tdir, tdir,
            '--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe), '--unshare-pid', '--unshare-ipc', '--unshare-net',
            '--die-with-parent', '--new-session', '--chdir', '/tmp/wtest', '--clearenv']
+    if hosts:    # names for units that resolve public hosts: the sandbox has no DNS
+        cmd += ['--ro-bind', os.path.abspath(hosts), '/etc/hosts']
     for k, v in env.items():
         cmd += ['--setenv', k, v]
     return cmd + ['--', 'sh', '-c', INNER, 'sh', titania, '/tmp/wtest/' + os.path.basename(exe), unit]
@@ -116,7 +118,7 @@ def run_unit(args, dll, unit, exe):
     timed_out = False
     with open(log, 'wb') as f:
         # own session: the recorded PID is also the process group, and killing bwrap ends its PID namespace
-        p = subprocess.Popen(args.scope + sandbox(args.titania, exe, unit, not args.headless),
+        p = subprocess.Popen(args.scope + sandbox(args.titania, exe, unit, not args.headless, args.hosts),
                              stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
         RUNNING.add(p)
         try:
@@ -293,6 +295,7 @@ def main():
     r.add_argument('--timeout', type=int, default=120, help='seconds per unit')
     r.add_argument('-j', '--jobs', type=int, default=4)
     r.add_argument('--headless', action='store_true', help='no private Weston')
+    r.add_argument('--hosts', help='a hosts file to show as /etc/hosts (the sandbox has no network, so no DNS)')
     r.add_argument('-v', '--verbose', action='store_true', help='print passing units too')
     r.add_argument('tests', nargs='*', help='dll or dll:unit (default: gen/wtest/core.txt)')
     r.set_defaults(fn=cmd_run)

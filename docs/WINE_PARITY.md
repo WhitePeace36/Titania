@@ -29,6 +29,7 @@ cut -f2 census.txt | build32/titania --resolve        # the same for the 32-bit 
 gen/wtest/build.sh [dll ...]                          # cross-compiles dlls/<dll>/tests, default gen/wtest/core.txt
 gen/wtest/run.py run --titania build/titania --arch x86_64 --out DIR [dll[:unit] ...]
 gen/wtest/run.py run --titania build32/titania --arch i386 --out DIR
+gen/wtest/run.py run ... --hosts FILE ws2_32:protocol    # FILE as /etc/hosts: units that resolve public names (no DNS in the sandbox)
 gen/wtest/run.py compare OLD/results-x86_64.tsv DIR/results-x86_64.tsv       # regressions and fixes only
 ```
 
