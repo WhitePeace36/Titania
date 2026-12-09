@@ -485,3 +485,5 @@ src/kernelbase_state_ext.cpp ^(kernelbase_state_548|base_fwd_538|export_parity|b
 tests/kernelbase_state_548.c ^kernelbase_state_548\b
 src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|codepage|console|base_fwd_538|export_parity|builtin|shlwapi)\b
 tests/kernelbase_nls_549.c ^kernelbase_nls_549\b
+src/kernelbase_internal_ext.cpp ^(kernelbase_internal_550|pipe|registry|files|kernel32_win10_txf_543|base_fwd_538|export_parity|builtin)\b
+tests/kernelbase_internal_550.c ^kernelbase_internal_550\b
