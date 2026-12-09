@@ -969,6 +969,49 @@ static void test_wmi(void)
             VARIANT v; CIMTYPE t;
             CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"TotalVisibleMemorySize", 0, &v, &t, NULL)) && V_VT(&v) == VT_BSTR && t == CIM_UINT64);
             VariantClear(&v);
+            /* Topic 570 (bug: VT_NULL): the local time as a CIM datetime with the UTC offset in minutes, the same
+             * offset as CurrentTimeZone and as GetTimeZoneInformation; the process count; the service pack */
+            SYSTEMTIME lt; GetLocalTime(&lt);
+            int off = 0;
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"LocalDateTime", 0, &v, &t, NULL)) && V_VT(&v) == VT_BSTR && t == CIM_DATETIME);
+            if (V_VT(&v) == VT_BSTR) {
+                const WCHAR *d = V_BSTR(&v);
+                CHECK(SysStringLen(V_BSTR(&v)) == 25 && d[14] == L'.' && (d[21] == L'+' || d[21] == L'-'));
+                if (SysStringLen(V_BSTR(&v)) == 25) off = (int)wcstol(d + 21, NULL, 10);
+                WCHAR yr[5] = { d[0], d[1], d[2], d[3], 0 };
+                CHECK(abs((int)wcstol(yr, NULL, 10) - (int)lt.wYear) <= 1);
+            }
+            VariantClear(&v);
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"CurrentTimeZone", 0, &v, &t, NULL)) && V_VT(&v) == VT_I2 && t == CIM_SINT16);
+            if (V_VT(&v) == VT_I2) {
+                TIME_ZONE_INFORMATION tzi; DWORD id = GetTimeZoneInformation(&tzi);
+                LONG bias = tzi.Bias + (id == TIME_ZONE_ID_DAYLIGHT ? tzi.DaylightBias : id == TIME_ZONE_ID_STANDARD ? tzi.StandardBias : 0);
+                CHECK(V_I2(&v) == off && V_I2(&v) == -bias);
+            }
+            VariantClear(&v);
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"NumberOfProcesses", 0, &v, &t, NULL)) && V_VT(&v) == VT_I4 && t == CIM_UINT32 && V_I4(&v) >= 1);
+            VariantClear(&v);
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"ServicePackMinorVersion", 0, &v, &t, NULL)) && V_VT(&v) == VT_I4 && t == CIM_UINT16 && V_I4(&v) == 0);
+            VariantClear(&v);
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"SuiteMask", 0, &v, &t, NULL)) && V_VT(&v) == VT_I4 && V_I4(&v) == 0x100);
+            VariantClear(&v);
+            IWbemClassObject_Release(o);
+        }
+        IEnumWbemClassObject_Release(en);
+    }
+    SysFreeString(q);
+    q = SysAllocString(L"SELECT LoadPercentage, CpuStatus FROM Win32_Processor");
+    en = NULL;
+    CHECK(SUCCEEDED(IWbemServices_ExecQuery(svc, lang, q, 0, NULL, &en)) && en);
+    if (en) {
+        IWbemClassObject *o = NULL; ULONG got = 0;
+        CHECK(IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &got) == S_OK && got == 1);
+        if (o) {
+            VARIANT v; CIMTYPE t;
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"LoadPercentage", 0, &v, &t, NULL)) && V_VT(&v) == VT_I4 && t == CIM_UINT16 && V_I4(&v) >= 0 && V_I4(&v) <= 100);
+            VariantClear(&v);
+            CHECK(SUCCEEDED(IWbemClassObject_Get(o, L"CpuStatus", 0, &v, &t, NULL)) && V_VT(&v) == VT_I4 && V_I4(&v) == 1);
+            VariantClear(&v);
             IWbemClassObject_Release(o);
         }
         IEnumWbemClassObject_Release(en);

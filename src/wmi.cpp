@@ -11,7 +11,7 @@
  * WQL: SELECT * | prop[, prop...] FROM class [WHERE prop = 'x' | prop = n | prop <> ... [AND ...]].
  * Unknown classes give WBEM_E_INVALID_CLASS; other namespaces than root\cimv2 (and root\wmi,
  * root\SecurityCenter2, which are empty here) give WBEM_E_INVALID_NAMESPACE.
- * Value types follow WMI: strings and uint64 as VT_BSTR, (u)int16/32 as VT_I4, booleans VT_BOOL.
+ * Value types follow WMI: strings and uint64 as VT_BSTR, uint16 and (u)int32 as VT_I4, sint8/16 VT_I2, booleans VT_BOOL.
  */
 #include "wmi_internal.h"
 #include "user.h"
@@ -330,6 +330,57 @@ static std::string proc_creation_date(DWORD pid, unsigned *threads_out = nullptr
     return cim_time_local((long long)time(nullptr), 0);
 }
 
+/* the prefix's Titania processes (proclist.cpp), this one among them: Win32_Process's rows */
+static std::vector<tt_procinfo> wmi_processes()
+{
+    extern std::vector<tt_procinfo> tt_proclist(void);
+    std::vector<tt_procinfo> ps = tt_proclist();
+    bool self = false;
+    for (const tt_procinfo &p : ps) if (p.pid == (DWORD)getpid()) self = true;
+    if (!self && tt_main_module && tt_main_module->win_path) {
+        char *img = tt_w2u(tt_main_module->win_path, -1);
+        ps.push_back({ (DWORD)getpid(), (DWORD)tt_parent_pid(), img ? img : "", "" });
+        free(img);
+    }
+    return ps;
+}
+/* Win32_Processor.LoadPercentage: the share of non-idle time of all CPUs (/proc/stat's first line) since the query
+ * before (Windows: "averaged to the last second"); the first query of a process waits 50 ms for a second sample */
+static bool cpu_times(unsigned long long *total, unsigned long long *idle)
+{
+    FILE *f = fopen("/proc/stat", "r");
+    if (!f) return false;
+    unsigned long long v[8] = {};
+    int n = fscanf(f, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]);
+    fclose(f);
+    if (n < 4) return false;
+    *total = 0;
+    for (unsigned long long x : v) *total += x;
+    *idle = v[3] + v[4];   /* idle + iowait */
+    return true;
+}
+static unsigned cpu_load_percent()
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static unsigned long long last_total, last_idle;
+    static unsigned last_pct;
+    unsigned long long total = 0, idle = 0;
+    pthread_mutex_lock(&lock);
+    bool first = !last_total;
+    if (first && cpu_times(&last_total, &last_idle)) {
+        struct timespec nap = { 0, 50000000 };
+        nanosleep(&nap, NULL);
+    }
+    if (cpu_times(&total, &idle) && total > last_total && idle >= last_idle) {   /* (no tick since: the value before) */
+        unsigned long long dt = total - last_total, di = idle - last_idle;
+        last_pct = di >= dt ? 0 : (unsigned)(((dt - di) * 100 + dt / 2) / dt);
+        last_total = total; last_idle = idle;
+    }
+    unsigned pct = last_pct;
+    pthread_mutex_unlock(&lock);
+    return pct;
+}
+
 static void collect(const std::string &cls, std::vector<object> &out)
 {
     /* the memory GlobalMemoryStatusEx and GetPerformanceInfo report (ntdll_sysinfo.cpp): FreePhysicalMemory is the
@@ -363,6 +414,16 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Status", "OK");
         add_s(o, "UniqueId", "");
         add_b(o, "VirtualizationFirmwareEnabled", true);
+        /* (bug: VT_NULL, where Windows has values: a launcher's hardware survey reads them) */
+        add_i(o, "LoadPercentage", cpu_load_percent(), CIM_UINT16);
+        add_i(o, "Availability", 3, CIM_UINT16);   /* running, full power */
+        add_i(o, "CpuStatus", 1, CIM_UINT16);      /* enabled */
+        add_i(o, "StatusInfo", 3, CIM_UINT16);     /* enabled */
+        add_s(o, "Role", "CPU");
+        add_s(o, "CreationClassName", "Win32_Processor");
+        add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+        add_s(o, "SystemName", hostname_upper());
+        add_b(o, "PowerManagementSupported", false);
         out.push_back(o);
     } else if (ieq(cls, "Win32_BaseBoard")) {
         object o; o.cls = "Win32_BaseBoard";
@@ -446,6 +507,31 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "OSType", 18, CIM_UINT16);
         add_i(o, "ProductType", 1);
         add_i(o, "ServicePackMajorVersion", 0, CIM_UINT16);
+        add_i(o, "ServicePackMinorVersion", 0, CIM_UINT16);
+        /* the clock and its offset from UTC, the process count (bug: VT_NULL for these, which a login path's
+         * hardware and clock survey reads) and constants of Windows 10 Pro x64 that were missing too */
+        struct timespec now = {};
+        clock_gettime(CLOCK_REALTIME, &now);
+        add_s(o, "LocalDateTime", cim_time_local((long long)now.tv_sec, now.tv_nsec / 1000), CIM_DATETIME);
+        { time_t t = now.tv_sec; struct tm tm = {}; add_i(o, "CurrentTimeZone", localtime_r(&t, &tm) ? tm.tm_gmtoff / 60 : 0, CIM_SINT16); }
+        add_i(o, "NumberOfProcesses", (long long)wmi_processes().size());
+        add_i(o, "MaxNumberOfProcesses", 0xFFFFFFFFll);
+        add_i(o, "NumberOfUsers", 1);
+        add_s(o, "BuildType", "Multiprocessor Free");
+        add_s(o, "CreationClassName", "Win32_OperatingSystem");
+        add_s(o, "CSCreationClassName", "Win32_ComputerSystem");
+        add_i(o, "OperatingSystemSKU", 48);   /* PRODUCT_PROFESSIONAL, as GetProductInfo */
+        add_i(o, "SuiteMask", 0x100);         /* as GetVersionEx */
+        add_i(o, "OSProductSuite", 0x100);
+        add_i(o, "EncryptionLevel", 256);
+        add_i(o, "ForegroundApplicationBoost", 2, CIM_UINT8);
+        add_b(o, "Debug", false);
+        add_b(o, "Distributed", false);
+        add_b(o, "PortableOperatingSystem", false);
+        add_b(o, "DataExecutionPrevention_Available", true);
+        add_b(o, "DataExecutionPrevention_32BitApplications", true);
+        add_b(o, "DataExecutionPrevention_Drivers", true);
+        add_i(o, "DataExecutionPrevention_SupportPolicy", 2, CIM_UINT8);   /* OptIn */
         add_u64(o, "TotalVisibleMemorySize", total / 1024);
         add_u64(o, "FreePhysicalMemory", free_ / 1024);
         add_u64(o, "TotalVirtualMemorySize", limit_kb);
@@ -712,15 +798,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Status", "OK");
         out.push_back(o);
     } else if (ieq(cls, "Win32_Process")) {   /* the prefix's Titania processes (proclist.cpp) */
-        extern std::vector<tt_procinfo> tt_proclist(void);
-        std::vector<tt_procinfo> ps = tt_proclist();
-        bool self = false;
-        for (const tt_procinfo &p : ps) if (p.pid == (DWORD)getpid()) self = true;
-        if (!self && tt_main_module && tt_main_module->win_path) {
-            char *img = tt_w2u(tt_main_module->win_path, -1);
-            ps.push_back({ (DWORD)getpid(), (DWORD)tt_parent_pid(), img ? img : "", "" });
-            free(img);
-        }
+        std::vector<tt_procinfo> ps = wmi_processes();
         std::string comp = hostname_upper();
         for (const tt_procinfo &p : ps) {
             object o; o.cls = "Win32_Process";
@@ -1591,6 +1669,8 @@ static void fill_variant(const prop &p, VARIANT *v)
         v->vt = VT_R8; v->dblVal = p.d; break;
     case CIM_UINT8:
         v->vt = VT_UI1; v->bVal = (BYTE)p.n; break;
+    case CIM_SINT8: case CIM_SINT16: case CIM_CHAR16:   /* WMI's automation types for these (bug: VT_I4) */
+        v->vt = VT_I2; v->iVal = (SHORT)p.n; break;
     default:
         v->vt = VT_I4; v->lVal = (LONG)p.n; break;
     }
