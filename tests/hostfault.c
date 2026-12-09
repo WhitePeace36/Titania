@@ -210,6 +210,11 @@ static void test_callback(void)
     RemoveVectoredExceptionHandler(h);
 }
 
+/* ---- the runtime's own guard (tt_seh_guard: RPC marshalling and the like turn a fault into an error code) ---- */
+typedef DWORD (WINAPI *guard_test_t)(void (WINAPI *)(void *), void *, DWORD);
+static guard_test_t guard_test;
+static void WINAPI copy_bad(void *p) { char buf[16]; p_memcpy(buf, p, 16); }
+
 /* ---- calls that answer a bad pointer with an error instead (documented, or what Windows does) ---- */
 static void test_errors(void)
 {
@@ -340,7 +345,26 @@ static int child(const char *mode)
 {
     char buf[32];
     if (!strcmp(mode, "die")) { p_memcpy(buf, noaccess + 0x100, 16); return 60; }
+    if (!strcmp(mode, "many")) {   /* more handled faults than the log takes lines of (run_tests.sh counts them) */
+        int i;
+        AddVectoredExceptionHandler(1, veh);
+        veh_mode = 1;
+        for (i = 0; i < 40; i++) if (!setjmp(jb)) p_memcpy(buf, noaccess + 0x100, 16);
+        return veh_calls == 40 ? 0 : 59;
+    }
     SetUnhandledExceptionFilter(top_filter);
+    /* Faults that can only be a bug of the runtime never reach the program (its filter would exit with 7x): with a
+     * lock of the runtime held, on the signal stack, at an address inside the runtime itself. TITANIA_TEST_HOOKS=1. */
+    if (!strcmp(mode, "held")) { if (guard_test) guard_test(copy_bad, noaccess + 0x100, 0x7E570001); return 64; }
+    if (!strcmp(mode, "sigstack")) { if (guard_test) guard_test(NULL, noaccess + 0x100, 0x7E570002); return 65; }
+    if (!strcmp(mode, "hostmem")) {   /* the code of the host library a first, handled fault was in */
+        AddVectoredExceptionHandler(1, veh);
+        veh_mode = 1;
+        if (!setjmp(jb)) p_memcpy(buf, noaccess + 0x300, 16);
+        veh_mode = 0;
+        if (seen_pc) p_memset((void *)seen_pc, 0xcc, 1);
+        return 66;
+    }
     if (!strcmp(mode, "filter")) { p_memcpy(buf, noaccess + 0x100, 16); return 61; }
     if (!strcmp(mode, "thread")) {   /* a thread whose start address is no code: no frame of the program at all */
         HANDLE t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)(noaccess + 0x4000), NULL, 0, NULL);
@@ -372,6 +396,7 @@ int main(int argc, char **argv)
     p_memcpy = (void *)GetProcAddress(crt, "memcpy");
     p_memset = (void *)GetProcAddress(crt, "memset");
     p_qsort = (void *)GetProcAddress(crt, "qsort");
+    guard_test = (guard_test_t)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
     /* at a fixed place: the children check the address their fault reports */
     noaccess = VirtualAlloc((void *)0x61000000, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
     if (!p_memcpy || !p_memset || !p_qsort || !noaccess) { printf("FAIL setup %p %p %p %p\n", p_memcpy, p_memset, p_qsort, noaccess); return 1; }

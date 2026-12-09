@@ -262,8 +262,19 @@ A complete x64 SEH implementation:
   DWARF CFI in the signal handler (libgcc for the integer registers, the FDEs' rules for xmm6-xmm15)
   and the dispatcher takes that context when it meets the host frames (`host_fault_resume`). No
   program frame (a thread's start) or no usable CFI: vectored handlers and the top-level filter only.
-  On i386 the handlers are on the frame chain, nothing to step. Host frames are left without cleanup:
-  code that holds a lock while it touches program memory must probe first (`tt_probe_*`). Unhandled,
+  On i386 the handlers are on the frame chain, nothing to step. `ExceptionAddress` and the
+  context's `Rip`/`Eip` are the host pc (needed to continue the host instruction): outside every
+  module, `RtlPcToFileHeader` and `RtlLookupFunctionEntry` answer NULL, so a program's own stack walk
+  from that context sees a leaf frame there; Titania's dispatch starts at the program frame instead.
+  Never silent: each dispatched host fault logs one signal-safe line at the default level (signal, pc
+  as host object+offset, thread id, fault address), the first 16 per process, then one line that
+  further ones are not logged. Host frames are left without cleanup, so a fault that can only be a
+  bug of the runtime stays fatal, with that line and the reason (`tt_host_fault_fatal`, `seh_diag.h`):
+  inside a no-suspend region (`tt_nosuspend > 0`: a lock of the runtime is held, a handler would hang
+  on it; code that holds a lock while it touches program memory must probe first, `tt_probe_*`), with
+  the stack pointer on the alternate signal stack (inside one of the runtime's handlers), or at a
+  fault address inside a host ELF object (`_dl_find_object`: the runtime's or libc's own data, never
+  a program's pointer). Unhandled,
   the log names the host object and offset. Other faults in host code (`SIGILL`, `SIGFPE`, `SIGABRT`,
   any fault on a thread without TEB) stay fatal with their default action (core dump), after a
   signal-safe line that is always printed: signal, address, object+offset, thread id.

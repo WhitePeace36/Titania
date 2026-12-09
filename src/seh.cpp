@@ -846,6 +846,7 @@ static __thread int ddepth;
  * goes on when it meets the host frames, as Windows' goes on through the system DLL's. It lies in the fault's frame
  * on the stack, for the dispatch of the context named here only. */
 static __thread CONTEXT *host_fault_ctx, *host_fault_resume;
+enum { FAULT_FRAME_REC = 0x4f0 };   /* offsetof(fault_frame, rec): the record behind the context in a fault's frame */
 
 /* RtlRestoreContext. A consolidated unwind (STATUS_UNWIND_CONSOLIDATE, how MSVC's x64 C++ runtime
  * runs catch blocks) first calls ExceptionInformation[0](rec), which runs the catch block in the
@@ -1354,7 +1355,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     tt_nosuspend = tt_ns_blocked = 0;
     CONTEXT *resume = NULL;   /* (the record lies behind the context in the fault's frame only) */
     if (__builtin_expect(host_fault_ctx != NULL, 0)) {
-        if (host_fault_ctx == orig && (uint8_t *)rec == (uint8_t *)orig + 0x4f0 /* fault_frame.rec */) resume = host_fault_resume;
+        if (host_fault_ctx == orig && (uint8_t *)rec == (uint8_t *)orig + FAULT_FRAME_REC) resume = host_fault_resume;
         host_fault_ctx = NULL;
     }
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
@@ -1692,7 +1693,7 @@ extern "C" void *tt_instr_callback;   /* instrcb.cpp: the instrumentation callba
  * CONTEXT at rsp, a CONTEXT_EX after it, the EXCEPTION_RECORD at rsp + 0x4f0 */
 struct ctx_ex_part { LONG Offset; DWORD Length; };
 typedef struct { CONTEXT ctx; struct ctx_ex_part all, legacy, xstate; DWORD64 pad; EXCEPTION_RECORD rec; } fault_frame;
-static_assert(sizeof(CONTEXT) == 0x4d0 && offsetof(fault_frame, rec) == 0x4f0, "KiUserExceptionDispatcher's stack");
+static_assert(sizeof(CONTEXT) == 0x4d0 && offsetof(fault_frame, rec) == FAULT_FRAME_REC && FAULT_FRAME_REC == 0x4f0, "KiUserExceptionDispatcher's stack");
 
 /* (a breakpoint from the signal handler is an int3: the debugger sees the instruction pointer after it) */
 extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == (DWORD)STATUS_BREAKPOINT && rec->NumberParameters == 1); }
@@ -1965,6 +1966,36 @@ static CONTEXT *host_fault_caller(ucontext_t *uc, const CONTEXT *fault, CONTEXT 
     g[REG_RIP] = rip; g[REG_RSP] = rsp;
     return found ? out : NULL;
 }
+/* one line for a memory fault of host code on a program thread (async-signal-safe). fatal: why it does not go to the
+ * program (always logged); else it does, and the lines are limited per process. */
+static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, const char *fatal)
+{
+    int slot = fatal ? 0 : tt_host_fault_log_slot();
+    if (slot > 1) return;
+    char buf[512]; size_t p = 0;
+    if (slot) p = crash_append_str(buf, sizeof buf, p, "further host faults dispatched to the program are not logged");
+    else {
+        p = crash_append_str(buf, sizeof buf, p, "host fault: signal ");
+        p = crash_append_dec(buf, sizeof buf, p, sig);
+        p = crash_append_str(buf, sizeof buf, p, " at 0x");
+        p = crash_append_hex(buf, sizeof buf, p, pc);
+        DWORD64 off = 0;
+        if (const char *obj = host_object(pc, &off)) {
+            p = crash_append_str(buf, sizeof buf, p, " (");
+            p = crash_append_str(buf, sizeof buf, p, obj);
+            p = crash_append_str(buf, sizeof buf, p, "+0x");
+            p = crash_append_hex(buf, sizeof buf, p, off);
+            p = crash_append_str(buf, sizeof buf, p, ")");
+        }
+        p = crash_append_str(buf, sizeof buf, p, " thread 0x");
+        p = crash_append_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x48));   /* TEB.ClientId.UniqueThread */
+        p = crash_append_str(buf, sizeof buf, p, " addr=0x");
+        p = crash_append_hex(buf, sizeof buf, p, (uint64_t)(uintptr_t)si->si_addr);
+        p = crash_append_str(buf, sizeof buf, p, fatal ? ": fatal, " : ": dispatched to the program as its access violation");
+        if (fatal) p = crash_append_str(buf, sizeof buf, p, fatal);
+    }
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p, /*dup_stderr=*/true);
+}
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -2056,8 +2087,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * outside the program's memory (NULL, unmapped) is decided by who jumped there via [rsp] and rsp: a program
      * return address, or a non-host [rsp] (e.g. push 0; ret or jmp 0 on a custom guest stack) on a guest stack
      * goes to the program's VEH/SEH; a NULL function pointer that host code called (host_exec_code([rsp]) == true)
-     * or an unreadable stack stays a crash in host code. Titania's thunk pools and host JITs are not the program's
-     * memory: their crashes stay host's.
+     * or an unreadable stack is a fault of host code (below: dispatched too on a program thread, with its log line).
+     * Titania's thunk pools and host JITs are not the program's memory: their faults are host's.
      * Bug: a fetch fault was decided only by [rsp], so the program's jmp into its own PAGE_NOACCESS or
      * PAGE_GUARD memory was a host crash (and the guard was used up, the access silently retried). */
     if (pe_thread && !known) {
@@ -2109,6 +2140,17 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     if (!host_fault && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10) && !overflow_return && !chkstk_fault
         && pc == (DWORD64)(uintptr_t)si->si_addr && tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &host_ret) && host_exec_code(host_ret))
         host_fault = true;
+    /* never silent, also when a handler of the program takes it; a fault that can only be the runtime's bug stays fatal
+     * (seh_diag.h; bug: it was dispatched with the runtime's locks held, or on the signal stack) */
+    if (host_fault) {
+        const char *fatal = tt_host_fault_fatal(si, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
+        log_host_fault(sig, si, pc, fatal);
+        if (fatal) {
+            log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
+            sigaction(sig, &prev_actions[sig], NULL);
+            return;
+        }
+    }
     /* __fastfail(code) is "int 0x29" (#GP -> SIGSEGV). Windows does not dispatch it to any
      * handler: the process ends at once with STATUS_STACK_BUFFER_OVERRUN. Rust's abort() and
      * the MSVC CRT's security checks use it, so report it instead of an access violation. The #GP's error code
@@ -2709,9 +2751,10 @@ static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return r
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
-    if (t.held) {
+    if (t.held || only == 0x7E570002) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        if (!t.held) tt_test_fault_on_signal_stack(arg);   /* tests/hostfault.c: fatal, never the program's */
         only = 0;
     }
     DWORD code = 0;

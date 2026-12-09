@@ -10,6 +10,9 @@
 #include "titania.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <dlfcn.h>
+#include <link.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/uio.h>
@@ -335,4 +338,47 @@ static inline bool tt_gp_privileged_insn(const uint8_t *pc)
     /* lmsw reg, xsetbv, swapgs; AMD: vmrun, vmload, vmsave, stgi, clgi, skinit, invlpga (not vmmcall, D9), invlpgb/
      * rmpadjust/rmpupdate, tlbsync/psmash/pvalidate. (Not listed: rdpmc, which Windows lets user mode execute.) */
     return reg == 6 || m == 0xD1 || m == 0xF8 || (m >= 0xD8 && m <= 0xDF && m != 0xD9) || m >= 0xFE;
+}
+
+/* A memory fault of host code on a program thread is the program's access violation (a bad pointer handed to an API)
+ * unless it can only be a bug of the runtime; then it stays fatal, with this reason in the log. sp: the stack pointer
+ * at the fault. Async-signal-safe and lock-free (_dl_find_object is what the unwinder relies on).
+ * - a no-suspend region: the host frames hold one of the runtime's locks (object, address bucket, module list,
+ *   loader), which nothing releases when a handler unwinds or needs when it calls an API: a hang instead of a crash;
+ * - the alternate signal stack: the fault is inside one of the runtime's own signal handlers;
+ * - an address inside a host object (the runtime's or libc's data, bss, rodata): never a program's pointer. */
+static inline const char *tt_host_fault_fatal(const siginfo_t *si, uintptr_t sp)
+{
+    if (tt_nosuspend > 0) return "the runtime holds a lock there (no-suspend region)";
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) == 0 && !(ss.ss_flags & SS_DISABLE) && sp - (uintptr_t)ss.ss_sp < ss.ss_size)
+        return "it is on the signal stack (inside a handler of the runtime)";
+    struct dl_find_object o;
+    if ((uintptr_t)si->si_addr >= 0x10000 && _dl_find_object(si->si_addr, &o) == 0)
+        return "the address is the runtime's own memory (a host object)";
+    return NULL;
+}
+/* Host faults that go to the program are logged at the default level, or a bug of the runtime vanishes in a program's
+ * catch-all handler: the first TT_HOST_FAULT_LINES of a process (0: log it), then once that no more follow (1), then
+ * nothing (2). */
+enum { TT_HOST_FAULT_LINES = 16 };
+static inline int tt_host_fault_log_slot(void)
+{
+    static int count;
+    if (__atomic_load_n(&count, __ATOMIC_RELAXED) > TT_HOST_FAULT_LINES) return 2;
+    int n = __atomic_fetch_add(&count, 1, __ATOMIC_RELAXED);
+    return n < TT_HOST_FAULT_LINES ? 0 : n == TT_HOST_FAULT_LINES ? 1 : 2;
+}
+/* TitaniaSehGuardTest(NULL, bad, 0x7E570002) with TITANIA_TEST_HOOKS=1: a write to 'bad' with the stack pointer on the
+ * alternate signal stack, as a fault inside one of the runtime's signal handlers has it */
+static inline void tt_test_fault_on_signal_stack(void *bad)
+{
+    stack_t ss;
+    if (sigaltstack(NULL, &ss) != 0 || (ss.ss_flags & SS_DISABLE)) return;
+    void *sp = (char *)ss.ss_sp + ss.ss_size - 256;
+#ifdef __x86_64__
+    __asm__ volatile("mov %0, %%rsp\n\tmovb $0, (%1)\n\tud2" : : "r"(sp), "r"(bad) : "memory");
+#else
+    __asm__ volatile("mov %0, %%esp\n\tmovb $0, (%1)\n\tud2" : : "r"(sp), "r"(bad) : "memory");
+#endif
 }

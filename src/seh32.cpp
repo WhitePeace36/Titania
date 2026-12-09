@@ -947,6 +947,41 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
     sigaction(SIGALRM, &prev_alrm, NULL);
     __atomic_store_n(&crash32_phase2_busy, 0, __ATOMIC_RELEASE);
 }
+/* one line for a memory fault of host code on a program thread (seh.cpp's log_host_fault; async-signal-safe) */
+static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const char *fatal)
+{
+    int slot = fatal ? 0 : tt_host_fault_log_slot();
+    if (slot > 1) return;
+    char buf[512]; size_t p = 0;
+    p = crash32_str(buf, sizeof buf, p, "[titania:");
+    p = crash32_dec(buf, sizeof buf, p, (int)syscall(SYS_gettid));
+    if (slot) p = crash32_str(buf, sizeof buf, p, "] further host faults dispatched to the program are not logged");
+    else {
+        p = crash32_str(buf, sizeof buf, p, "] host fault: signal ");
+        p = crash32_dec(buf, sizeof buf, p, sig);
+        p = crash32_str(buf, sizeof buf, p, " at 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
+        struct dl_find_object o;
+        if (pc >= 0x10000 && _dl_find_object((void *)pc, &o) == 0 && o.dlfo_link_map) {
+            const char *name = o.dlfo_link_map->l_name, *slash = name ? strrchr(name, '/') : NULL;
+            p = crash32_str(buf, sizeof buf, p, " (");
+            p = crash32_str(buf, sizeof buf, p, slash ? slash + 1 : name && *name ? name : "titania");
+            p = crash32_str(buf, sizeof buf, p, "+0x");
+            p = crash32_hex(buf, sizeof buf, p, (uint32_t)(pc - (uintptr_t)o.dlfo_link_map->l_addr));
+            p = crash32_str(buf, sizeof buf, p, ")");
+        }
+        p = crash32_str(buf, sizeof buf, p, " thread 0x");
+        p = crash32_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x24));   /* TEB.ClientId.UniqueThread */
+        p = crash32_str(buf, sizeof buf, p, " addr=0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
+        p = crash32_str(buf, sizeof buf, p, fatal ? ": fatal, " : ": dispatched to the program as its access violation");
+        if (fatal) p = crash32_str(buf, sizeof buf, p, fatal);
+    }
+    p = crash32_str(buf, sizeof buf, p, "\n");
+    int fd = tt_process::tt_log_fd_cached();
+    if (write(fd >= 0 ? fd : 2, buf, p) < 0) {}
+    if (fd >= 0 && fd != 2 && write(2, buf, p) < 0) {}
+}
 
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
@@ -1035,7 +1070,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
          * access violation, as Windows raises it inside the system DLL, with the real context; the handlers are on
          * the thread's frame chain, no host frame to step (seh.cpp has the x64 side). Bug: the process died of the
          * signal, silently. Anything else in host code is the end: never silent, then the default action. */
-        if (!pe_thread || (sig != SIGSEGV && sig != SIGBUS)) {
+        const char *fatal = pe_thread && (sig == SIGSEGV || sig == SIGBUS) ? tt_host_fault_fatal(si, (uintptr_t)g[REG_ESP]) : NULL;
+        if (pe_thread && (sig == SIGSEGV || sig == SIGBUS)) log_host_fault32(sig, si, pc, fatal);   /* never silent (seh.cpp) */
+        if (!pe_thread || (sig != SIGSEGV && sig != SIGBUS) || fatal) {
             log_host_crash32(sig, si, uc, pe_thread, /*phase2=*/true);
             sigaction(sig, &prev_actions[sig], NULL);
             return;
@@ -1336,9 +1373,10 @@ static bool guard_test_filter(const EXCEPTION_RECORD *rec, void *ctx) { return r
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
-    if (t.held) {
+    if (t.held || only == 0x7E570002) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        if (!t.held) tt_test_fault_on_signal_stack(arg);   /* tests/hostfault.c: fatal, never the program's */
         only = 0;
     }
     DWORD code = 0;
