@@ -1298,8 +1298,13 @@ static WINAPI ULONG tt_WmiParseTraceEvent(const void *Buffer, ULONG BufferSize, 
 
 static WINAPI void tt_WdmWmiServiceMain(DWORD dwArgc, LPWSTR *lpszArgv)
 {
-    (void)dwArgc;
-    (void)lpszArgv;
+    SaveLastError save_le;
+    if (dwArgc > 0 && lpszArgv && tt_mem_readable(lpszArgv, sizeof(LPWSTR))) {
+        LPWSTR svc_name = nullptr;
+        memcpy(&svc_name, lpszArgv, sizeof(svc_name));
+        size_t len = 0;
+        if (svc_name) tt_safe_wcsnlen(svc_name, 260, &len);
+    }
 }
 
 static WINAPI ULONG tt_WmiConvertTimestamp(const LONGLONG *InTime, LONGLONG *OutTime)

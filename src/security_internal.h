@@ -276,12 +276,31 @@ struct TokRef {   /* scoped token_of */
 bool probe_sid_read(const void *sid, NTSTATUS *status);
 bool probe_acl_read(const void *acl, NTSTATUS *status);
 bool probe_sd_read(const SD_ *sd, NTSTATUS *status);
-/* Shared LSA policy/trusted-domain/secret handle helpers (defined in security_access.cpp). */
+/* Shared LSA policy/trusted-domain/secret/account handle helpers (defined in security_access.cpp / advapi32_ext.cpp). */
 constexpr int LSA_KIND_TRUSTED_DOMAIN = 0x4C534154; /* 'LSAT' */
 constexpr int LSA_KIND_SECRET         = 0x4C534153; /* 'LSAS' */
+constexpr int LSA_KIND_ACCOUNT        = 0x4C534141; /* 'LSAA' */
 LONG lsa_check_policy_ext(HANDLE h, DWORD required, DWORD *granted_out = nullptr);
 HANDLE lsa_alloc_custom_handle(int kind, intptr_t data, void (*destroy)(void *) = nullptr);
 bool lsa_read_rights_for_sid(const std::u16string &subkey, std::vector<std::u16string> &out);
+/* Wave ADV-3 (Topic 546) shared hooks across security_access.cpp, advapi32_ext.cpp, credman.cpp, advapi32_lsa_efs_safer.cpp */
+BOOL logon_user_u16(const std::u16string &user, bool has_dom, const std::u16string &dom,
+                    bool has_pw, const std::u16string &pw, DWORD type, DWORD prov,
+                    HANDLE *tok_out, bool allow_null_tok = false);
+BOOL cred_rename_u16(const WCHAR *old_target, size_t old_len, const WCHAR *new_target, size_t new_len,
+                     DWORD type, DWORD flags);
+LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid, DWORD access, HANDLE *dom_out);
+LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_out);
+LONG lsa_td_query_by_handle(HANDLE td_h, int info_class, void **buf_out);
+LONG lsa_td_set_by_handle(HANDLE td_h, int info_class, void *buf);
+bool lsa_td_exists_by_name(const std::u16string &name);
+bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out);
+bool lsa_handle_sd_set(HANDLE h, const std::vector<BYTE> &sd, DWORD *granted_out);
+void lsa_account_delete_hook(void *acct_handle_obj);
+void lsa_td_forest_trust_erase(const std::u16string &name_lower);
+BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD bufsz, DWORD *out_size);
+BOOL safer_set_policy_info_impl(DWORD scope, DWORD info_class, DWORD bufsz, void *buf, void *reserved);
+BOOL safer_level_handle_valid(void *handle, DWORD *level_out = nullptr, DWORD *scope_out = nullptr);
 /* Wave 3 security syscall helpers (defined in security_access.cpp / security.cpp). */
 NTSTATUS_S token_err_to_nt_ext(HANDLE h, DWORD err);
 NTSTATUS_S nt_access_check_result_list(const SD_ *sd, const void *self, HANDLE token_h, DWORD desired,

@@ -382,6 +382,7 @@ struct lsa_policy_state {
     DWORD audit_log_size = 512 * 1024;
     DWORD audit_log_percent = 0;
     int64_t audit_retention = 0;
+    std::vector<BYTE> sd_blob;
 };
 lsa_policy_state g_lsa_policy;
 
@@ -401,14 +402,21 @@ struct lsa_trusted_domain {
     ULONG trust_type = 0;
     ULONG trust_attributes = 0;
     ULONG posix_offset = 0;
+    ULONG supported_enc_types = 0;
     std::vector<BYTE> auth_in;
     std::vector<BYTE> auth_out;
+    std::vector<BYTE> sd_blob;
     ~lsa_trusted_domain() {
         if (!auth_in.empty()) explicit_bzero(auth_in.data(), auth_in.size());
         if (!auth_out.empty()) explicit_bzero(auth_out.data(), auth_out.size());
     }
 };
-std::vector<std::unique_ptr<lsa_trusted_domain>> g_trusted_domains;
+struct lsa_td_handle_obj {
+    std::shared_ptr<lsa_trusted_domain> rec;
+    DWORD access = 0;
+};
+std::vector<std::shared_ptr<lsa_trusted_domain>> g_trusted_domains;
+static void lsa_td_destroy(void *p) { delete (lsa_td_handle_obj *)p; }
 
 struct lsa_secret_record {
     std::u16string name_lower;
@@ -418,6 +426,7 @@ struct lsa_secret_record {
     std::vector<BYTE> old_val;
     int64_t cur_time = 0;
     int64_t old_time = 0;
+    std::vector<BYTE> sd_blob;
     ~lsa_secret_record() {
         if (!cur_val.empty()) explicit_bzero(cur_val.data(), cur_val.size());
         if (!old_val.empty()) explicit_bzero(old_val.data(), old_val.size());
@@ -499,6 +508,13 @@ struct safer_level_obj {
     bool has_default_owner = false;
 };
 std::vector<safer_level_obj *> g_safer_levels;
+struct safer_policy_state {
+    DWORD transparent_enforcement = 0;
+    DWORD default_level = 0x40000;
+    DWORD evaluate_user_scope = 0;
+    DWORD scope_flags = 0;
+};
+safer_policy_state g_safer_policy[2]; /* [0]=MACHINE(1), [1]=USER(2) */
 
 static bool safer_valid_scope(DWORD scope) { return scope == 1 /* MACHINE */ || scope == 2 /* USER */; }
 static bool safer_valid_level(DWORD level)
@@ -2617,24 +2633,44 @@ LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_ti
 LONG tt_lsa_delete_impl(HANDLE obj_h)
 {
     if (!obj_h) return ST_INVALID_HANDLE_;
-    {
-        tt::Ref o = tt::handle(obj_h, TT_OBJ_CUSTOM);
-        if (!o || (o->u.custom.kind != LSA_KIND_SECRET && o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN) || !o->u.custom.data)
-            return ST_INVALID_HANDLE_;
-        if (o->u.custom.kind == LSA_KIND_SECRET) {
+    tt::Ref o = tt::handle(obj_h, TT_OBJ_CUSTOM);
+    if (!o || (o->u.custom.kind != LSA_KIND_SECRET && o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN &&
+               o->u.custom.kind != LSA_KIND_ACCOUNT) || !o->u.custom.data)
+        return ST_INVALID_HANDLE_;
+    int kind = o->u.custom.kind;
+    void *data = o->u.custom.data;
+    if (!tt_handle_close_if(obj_h, o.get()))
+        return ST_INVALID_HANDLE_;
+    if (kind == LSA_KIND_SECRET) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        auto *so = (lsa_secret_obj *)data;
+        if (so->rec) {
+            for (size_t i = 0; i < g_lsa_secret_records.size(); i++) {
+                if (g_lsa_secret_records[i] == so->rec) {
+                    g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i);
+                    break;
+                }
+            }
+        }
+    } else if (kind == LSA_KIND_TRUSTED_DOMAIN) {
+        std::u16string erase_name;
+        {
             tt::ScopedLock lk(lsa_ext_lock);
-            auto *so = (lsa_secret_obj *)o->u.custom.data;
-            if (so->rec) {
-                for (size_t i = 0; i < g_lsa_secret_records.size(); i++) {
-                    if (g_lsa_secret_records[i] == so->rec) {
-                        g_lsa_secret_records.erase(g_lsa_secret_records.begin() + (long)i);
+            auto *tdo = (lsa_td_handle_obj *)data;
+            if (tdo->rec) {
+                erase_name = to_lower_u16(tdo->rec->name);
+                for (size_t i = 0; i < g_trusted_domains.size(); i++) {
+                    if (g_trusted_domains[i] == tdo->rec) {
+                        g_trusted_domains.erase(g_trusted_domains.begin() + (long)i);
                         break;
                     }
                 }
             }
         }
+        if (!erase_name.empty()) tt_sec::lsa_td_forest_trust_erase(erase_name);
+    } else if (kind == LSA_KIND_ACCOUNT) {
+        tt_sec::lsa_account_delete_hook(data);
     }
-    tt_handle_close(obj_h);
     return ST_SUCCESS_;
 }
 
@@ -2738,6 +2774,17 @@ static WINAPI LONG tt_LsaEnumerateAccountsWithUserRight(HANDLE pol, LSA_US_ *rig
 }
 
 /* ---- Trusted Domain Management (9 exports) ---- */
+static DWORD map_td_access_init(DWORD desired)
+{
+    DWORD g = desired & 0x000F007Fu;
+    if (desired & 0x80000000u) g |= 0x00020001u;
+    if (desired & 0x40000000u) g |= 0x0002001Cu;
+    if (desired & 0x20000000u) g |= 0x0002000Cu;
+    if (desired & 0x10000000u) g |= 0x000F007Fu;
+    if (desired & 0x02000000u) g |= 0x000F007Fu;
+    return g ? g : 0x000F007Fu;
+}
+
 static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_EX_ *info,
                                                TRUSTED_DOMAIN_AUTH_INFO_ *auth, DWORD access, HANDLE *dom_out)
 {
@@ -2762,9 +2809,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
         if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, ti.Sid))
             return ST_OBJECT_NAME_COLLISION_;
     }
-    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)(uintptr_t)access);
-    if (!h) return ST_NO_MEMORY_;
-    auto td = std::make_unique<lsa_trusted_domain>();
+    auto td = std::make_shared<lsa_trusted_domain>();
     td->name = std::move(name);
     td->flat_name = flat.empty() ? td->name : std::move(flat);
     td->sid_size = sid_len(ti.Sid);
@@ -2772,6 +2817,10 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
     td->trust_direction = ti.TrustDirection;
     td->trust_type = ti.TrustType;
     td->trust_attributes = ti.TrustAttributes;
+    auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access_init(access) };
+    if (!hobj) return ST_NO_MEMORY_;
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+    if (!h) { delete hobj; return ST_NO_MEMORY_; }
     g_trusted_domains.push_back(std::move(td));
     *dom_out = h;
     return ST_SUCCESS_;
@@ -2783,13 +2832,20 @@ static WINAPI LONG tt_LsaDeleteTrustedDomain(HANDLE pol, void *sid)
     if (st) return st;
     NTSTATUS pst = 0;
     if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
-    tt::ScopedLock lk(lsa_ext_lock);
-    for (size_t i = 0; i < g_trusted_domains.size(); i++) {
-        if (sid_eq(g_trusted_domains[i]->sid.b, sid)) {
-            /* unique_ptr destructor runs ~lsa_trusted_domain() and explicit_bzero's auth buffers. */
-            g_trusted_domains.erase(g_trusted_domains.begin() + (long)i);
-            return ST_SUCCESS_;
+    std::u16string erase_name;
+    {
+        tt::ScopedLock lk(lsa_ext_lock);
+        for (size_t i = 0; i < g_trusted_domains.size(); i++) {
+            if (sid_eq(g_trusted_domains[i]->sid.b, sid)) {
+                erase_name = to_lower_u16(g_trusted_domains[i]->name);
+                g_trusted_domains.erase(g_trusted_domains.begin() + (long)i);
+                break;
+            }
         }
+    }
+    if (!erase_name.empty()) {
+        tt_sec::lsa_td_forest_trust_erase(erase_name);
+        return ST_SUCCESS_;
     }
     return ST_OBJECT_NAME_NOT_FOUND_;
 }
@@ -2806,8 +2862,12 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
     tt::ScopedLock lk(lsa_ext_lock);
     for (const auto &tdp : g_trusted_domains) {
         if (to_lower_u16(tdp->name) == nl || to_lower_u16(tdp->flat_name) == nl) {
-            *dom_out = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)(uintptr_t)access);
-            return *dom_out ? ST_SUCCESS_ : ST_NO_MEMORY_;
+            auto *hobj = new (std::nothrow) lsa_td_handle_obj{ tdp, map_td_access_init(access) };
+            if (!hobj) return ST_NO_MEMORY_;
+            HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+            if (!h) { delete hobj; return ST_NO_MEMORY_; }
+            *dom_out = h;
+            return ST_SUCCESS_;
         }
     }
     return ST_OBJECT_NAME_NOT_FOUND_;
@@ -2930,11 +2990,38 @@ static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **b
         *buf_out = us;
         return ST_SUCCESS_;
     }
+    case 2: { /* TrustedControllersInformation */
+        struct TRUSTED_CTRL_INFO_ { ULONG Entries; LSA_US_ *Names; };
+        auto *ci = (TRUSTED_CTRL_INFO_ *)tt_heap_alloc(sizeof(TRUSTED_CTRL_INFO_), true);
+        if (!ci) return ST_NO_MEMORY_;
+        ci->Entries = 0;
+        ci->Names = nullptr;
+        *buf_out = ci;
+        return ST_SUCCESS_;
+    }
     case 3: { /* TrustedPosixOffsetInformation */
         auto *po = (ULONG *)tt_heap_alloc(sizeof(ULONG), true);
         if (!po) return ST_NO_MEMORY_;
         *po = td.posix_offset;
         *buf_out = po;
+        return ST_SUCCESS_;
+    }
+    case 5: { /* TrustedDomainInformationBasic */
+        size_t sz = sizeof(LSA_TRUST_INFO_) + ((td.sid_size + 7u) & ~7u) +
+                    (((td.name.size() + 1) * sizeof(WCHAR) + 7u) & ~7u);
+        BYTE *blk = (BYTE *)tt_heap_alloc(sz, true);
+        if (!blk) return ST_NO_MEMORY_;
+        auto *bi = (LSA_TRUST_INFO_ *)blk;
+        BYTE *sp = (BYTE *)(bi + 1);
+        memcpy(sp, td.sid.b, td.sid_size);
+        bi->Sid = sp;
+        WCHAR *wp = (WCHAR *)(sp + ((td.sid_size + 7u) & ~7u));
+        memcpy(wp, td.name.data(), td.name.size() * sizeof(WCHAR));
+        wp[td.name.size()] = 0;
+        bi->Name.Buffer = wp;
+        bi->Name.Length = (WORD)(td.name.size() * sizeof(WCHAR));
+        bi->Name.MaximumLength = (WORD)((td.name.size() + 1) * sizeof(WCHAR));
+        *buf_out = bi;
         return ST_SUCCESS_;
     }
     case 6: { /* TrustedDomainInformationEx */
@@ -2967,6 +3054,13 @@ static LONG query_td_info(const lsa_trusted_domain &td, int info_class, void **b
         *buf_out = ex;
         return ST_SUCCESS_;
     }
+    case 13: { /* TrustedDomainSupportedEncryptionTypes */
+        auto *et = (ULONG *)tt_heap_alloc(sizeof(ULONG), true);
+        if (!et) return ST_NO_MEMORY_;
+        *et = td.supported_enc_types;
+        *buf_out = et;
+        return ST_SUCCESS_;
+    }
     default:
         return ST_INVALID_INFO_CLASS_;
     }
@@ -2988,6 +3082,11 @@ static LONG set_td_info(lsa_trusted_domain &td, int info_class, void *buf)
         td.trust_direction = ex.TrustDirection;
         td.trust_type = ex.TrustType;
         td.trust_attributes = ex.TrustAttributes;
+        return ST_SUCCESS_;
+    }
+    case 13: { /* TrustedDomainSupportedEncryptionTypes */
+        if (!tt_mem_readable(buf, sizeof(ULONG))) return ST_INVALID_PARAMETER_;
+        memcpy(&td.supported_enc_types, buf, sizeof(ULONG));
         return ST_SUCCESS_;
     }
     default:
@@ -3155,9 +3254,15 @@ static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, D
         return TRUE;
     }
     DWORD val = 0;
-    if (info_class == 3 /* SaferPolicyDefaultLevel */) val = 0x40000;
-    else if (info_class == 2 || info_class == 4 || info_class == 5) val = 0;
-    else { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    {
+        tt::ScopedLock lk(safer_lock);
+        const safer_policy_state &ps = g_safer_policy[scope == 1 ? 0 : 1];
+        if (info_class == 2 /* SaferPolicyEnableTransparentEnforcement */) val = ps.transparent_enforcement;
+        else if (info_class == 3 /* SaferPolicyDefaultLevel */) val = ps.default_level;
+        else if (info_class == 4 /* SaferPolicyEvaluateUserScope */) val = ps.evaluate_user_scope;
+        else if (info_class == 5 /* SaferPolicyScopeFlags */) val = ps.scope_flags;
+        else { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    }
     *req = sizeof(DWORD);
     if (!buf || bufsz < sizeof(DWORD)) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
     if (!tt_mem_writable(buf, sizeof(DWORD))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
@@ -3200,7 +3305,7 @@ static WINAPI BOOL tt_SaferSetLevelInformation(void *handle, DWORD info_class, v
         obj->description.assign((const char16_t *)buf, chars);
         return TRUE;
     }
-    if (info_class == 6 /* SaferObjectDefaultOwner */) {
+    if (info_class == 6 || info_class == 10 /* SaferObjectDefaultOwner */) {
         if (bufsz < 8 || !sid_valid(buf) || sid_len(buf) > bufsz) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
         memcpy(obj->default_owner.b, buf, sid_len(buf));
         obj->has_default_owner = true;
@@ -3674,6 +3779,322 @@ static WINAPI BOOL tt_SynchronizeWindows31FilesAndWindowsNTRegistry(DWORD sync_a
     tt_set_last_error(0);
     return TRUE;
 }
+
+/* ================================================================== Wave ADV-3 shared hooks */
+
+static DWORD map_td_access_ext(DWORD desired)
+{
+    DWORD g = desired & 0x000F007Fu;
+    if (desired & 0x80000000u) g |= 0x00020001u; /* TRUSTED_READ */
+    if (desired & 0x40000000u) g |= 0x0002001Cu; /* TRUSTED_WRITE */
+    if (desired & 0x20000000u) g |= 0x0002000Cu; /* TRUSTED_EXECUTE */
+    if (desired & 0x10000000u) g |= 0x000F007Fu; /* TRUSTED_ALL_ACCESS */
+    if (desired & 0x02000000u) g |= 0x000F007Fu; /* MAXIMUM_ALLOWED */
+    return g;
+}
+
+namespace tt_sec {
+
+LONG lsa_td_create_basic(HANDLE pol, const std::u16string &name, const void *sid, DWORD access, HANDLE *dom_out)
+{
+    if (!dom_out || !tt_mem_writable(dom_out, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
+    *dom_out = nullptr;
+    LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
+    if (st) return st;
+    if (name.empty() || name.size() > 32766) return ST_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
+
+    tt::ScopedLock lk(lsa_ext_lock);
+    std::u16string nl = to_lower_u16(name);
+    for (const auto &tdp : g_trusted_domains) {
+        if (to_lower_u16(tdp->name) == nl || sid_eq(tdp->sid.b, sid))
+            return ST_OBJECT_NAME_COLLISION_;
+    }
+    auto td = std::make_shared<lsa_trusted_domain>();
+    td->name = name;
+    td->flat_name = name;
+    td->sid_size = sid_len(sid);
+    memcpy(td->sid.b, sid, td->sid_size);
+    td->trust_direction = 2; /* TRUST_DIRECTION_OUTBOUND */
+    td->trust_type = 1;      /* TRUST_TYPE_DOWNLEVEL */
+    auto *hobj = new (std::nothrow) lsa_td_handle_obj{ td, map_td_access_ext(access) };
+    if (!hobj) return ST_NO_MEMORY_;
+    HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+    if (!h) { delete hobj; return ST_NO_MEMORY_; }
+    g_trusted_domains.push_back(std::move(td));
+    *dom_out = h;
+    return ST_SUCCESS_;
+}
+
+LONG lsa_td_open_by_sid(HANDLE pol, const void *sid, DWORD access, HANDLE *dom_out)
+{
+    if (!dom_out || !tt_mem_writable(dom_out, sizeof(HANDLE))) return ST_INVALID_PARAMETER_;
+    *dom_out = nullptr;
+    LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
+    if (st) return st;
+    NTSTATUS pst = 0;
+    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) return ST_INVALID_PARAMETER_;
+
+    tt::ScopedLock lk(lsa_ext_lock);
+    for (const auto &tdp : g_trusted_domains) {
+        if (sid_eq(tdp->sid.b, sid)) {
+            auto *hobj = new (std::nothrow) lsa_td_handle_obj{ tdp, map_td_access_ext(access) };
+            if (!hobj) return ST_NO_MEMORY_;
+            HANDLE h = lsa_alloc_custom_handle(LSA_KIND_TRUSTED_DOMAIN, (intptr_t)hobj, lsa_td_destroy);
+            if (!h) { delete hobj; return ST_NO_MEMORY_; }
+            *dom_out = h;
+            return ST_SUCCESS_;
+        }
+    }
+    return ST_OBJECT_NAME_NOT_FOUND_;
+}
+
+LONG lsa_td_query_by_handle(HANDLE td_h, int info_class, void **buf_out)
+{
+    if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
+    *buf_out = nullptr;
+    if (!td_h) return ST_INVALID_HANDLE_;
+    tt::Ref o = tt::handle(td_h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN || !o->u.custom.data)
+        return ST_INVALID_HANDLE_;
+    tt::ScopedLock lk(lsa_ext_lock);
+    auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
+    if (!hobj->rec) return ST_INVALID_HANDLE_;
+    return query_td_info(*hobj->rec, info_class, buf_out);
+}
+
+LONG lsa_td_set_by_handle(HANDLE td_h, int info_class, void *buf)
+{
+    if (!td_h) return ST_INVALID_HANDLE_;
+    tt::Ref o = tt::handle(td_h, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN || !o->u.custom.data)
+        return ST_INVALID_HANDLE_;
+    tt::ScopedLock lk(lsa_ext_lock);
+    auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
+    if (!hobj->rec) return ST_INVALID_HANDLE_;
+    return set_td_info(*hobj->rec, info_class, buf);
+}
+
+bool lsa_td_exists_by_name(const std::u16string &name)
+{
+    std::u16string nl = to_lower_u16(name);
+    tt::ScopedLock lk(lsa_ext_lock);
+    for (const auto &tdp : g_trusted_domains) {
+        if (to_lower_u16(tdp->name) == nl || to_lower_u16(tdp->flat_name) == nl)
+            return true;
+    }
+    return false;
+}
+
+bool lsa_handle_sd_get(HANDLE h, std::vector<BYTE> &out, DWORD *granted_out)
+{
+    out.clear();
+    if (!h) return false;
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o) return false;
+    if (o->u.custom.kind == 'L') {
+        if (granted_out) *granted_out = (DWORD)(uintptr_t)o->u.custom.data;
+        tt::ScopedLock lk(lsa_ext_lock);
+        out = g_lsa_policy.sd_blob;
+        return true;
+    }
+    if (o->u.custom.kind == LSA_KIND_TRUSTED_DOMAIN && o->u.custom.data) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
+        if (!hobj->rec) return false;
+        if (granted_out) *granted_out = hobj->access;
+        out = hobj->rec->sd_blob;
+        return true;
+    }
+    if (o->u.custom.kind == LSA_KIND_SECRET && o->u.custom.data) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        auto *so = (lsa_secret_obj *)o->u.custom.data;
+        if (!so->rec) return false;
+        if (granted_out) *granted_out = 0x000F0003u; /* SECRET_ALL_ACCESS */
+        out = so->rec->sd_blob;
+        return true;
+    }
+    return false;
+}
+
+bool lsa_handle_sd_set(HANDLE h, const std::vector<BYTE> &sd, DWORD *granted_out)
+{
+    if (!h) return false;
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o) return false;
+    if (o->u.custom.kind == 'L') {
+        if (granted_out) *granted_out = (DWORD)(uintptr_t)o->u.custom.data;
+        tt::ScopedLock lk(lsa_ext_lock);
+        g_lsa_policy.sd_blob = sd;
+        return true;
+    }
+    if (o->u.custom.kind == LSA_KIND_TRUSTED_DOMAIN && o->u.custom.data) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        auto *hobj = (lsa_td_handle_obj *)o->u.custom.data;
+        if (!hobj->rec) return false;
+        if (granted_out) *granted_out = hobj->access;
+        hobj->rec->sd_blob = sd;
+        return true;
+    }
+    if (o->u.custom.kind == LSA_KIND_SECRET && o->u.custom.data) {
+        tt::ScopedLock lk(lsa_ext_lock);
+        auto *so = (lsa_secret_obj *)o->u.custom.data;
+        if (!so->rec) return false;
+        if (granted_out) *granted_out = 0x000F0003u;
+        so->rec->sd_blob = sd;
+        return true;
+    }
+    return false;
+}
+
+BOOL safer_level_handle_valid(void *handle, DWORD *level_out, DWORD *scope_out)
+{
+    if (!handle) return FALSE;
+    tt::ScopedLock lk(safer_lock);
+    for (auto *x : g_safer_levels) {
+        if (x == handle) {
+            if (level_out) *level_out = x->level;
+            if (scope_out) *scope_out = x->scope;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static const char16_t *safer_default_friendly(DWORD level)
+{
+    switch (level) {
+    case 0x40000: return u"Unrestricted";
+    case 0x20000: return u"Basic User";
+    case 0x10000: return u"Constrained";
+    case 0x01000: return u"Untrusted";
+    case 0x00000: return u"Disallowed";
+    default:      return u"Unknown";
+    }
+}
+
+BOOL safer_get_level_info_impl(void *handle, DWORD info_class, void *buf, DWORD bufsz, DWORD *out_size)
+{
+    if (!out_size || !tt_mem_writable(out_size, sizeof(DWORD))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    *out_size = 0;
+    if (buf && bufsz > 0 && !tt_mem_writable(buf, bufsz)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (!handle) {
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    tt::ScopedLock lk(safer_lock);
+    safer_level_obj *obj = nullptr;
+    for (auto *x : g_safer_levels) if (x == handle) { obj = x; break; }
+    if (!obj) {
+        tt_set_last_error(ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+
+    auto write_dword = [&](DWORD v) -> BOOL {
+        *out_size = sizeof(DWORD);
+        if (!buf || bufsz < sizeof(DWORD)) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
+        memcpy(buf, &v, sizeof(DWORD));
+        return TRUE;
+    };
+    auto write_u16 = [&](const std::u16string &s) -> BOOL {
+        size_t need = (s.size() + 1) * sizeof(WCHAR);
+        *out_size = (DWORD)need;
+        if (!buf || bufsz < need) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
+        if (!s.empty()) memcpy(buf, s.data(), s.size() * sizeof(WCHAR));
+        WCHAR nul = 0;
+        memcpy((BYTE *)buf + s.size() * sizeof(WCHAR), &nul, sizeof(WCHAR));
+        return TRUE;
+    };
+
+    switch (info_class) {
+    case 1: /* SaferObjectLevelId */
+        return write_dword(obj->level);
+    case 2: /* SaferObjectScopeId */
+        return write_dword(obj->scope);
+    case 3: { /* SaferObjectFriendlyName */
+        std::u16string name = obj->friendly_name.empty() ? std::u16string(safer_default_friendly(obj->level)) : obj->friendly_name;
+        while (!name.empty() && name.back() == 0) name.pop_back();
+        return write_u16(name);
+    }
+    case 4: { /* SaferObjectDescription */
+        std::u16string desc = obj->description;
+        while (!desc.empty() && desc.back() == 0) desc.pop_back();
+        return write_u16(desc);
+    }
+    case 5: /* SaferObjectBuiltin */
+        return write_dword(1);
+    case 6: /* SaferObjectDisallowed */
+        return write_dword(obj->level == 0 ? 1u : 0u);
+    case 7: /* SaferObjectDisableMaxPrivilege */
+        return write_dword(obj->level < 0x40000 ? 1u : 0u);
+    case 8:  /* SaferObjectInvertDeletedPrivileges */
+    case 12: /* SaferObjectRestrictedSidsInverted */
+    case 16: /* SaferObjectExtendedError */
+        return write_dword(0);
+    case 10: { /* SaferObjectDefaultOwner */
+        if (!obj->has_default_owner) {
+            *out_size = 0;
+            return TRUE;
+        }
+        DWORD sl = sid_len(obj->default_owner.b);
+        *out_size = sl;
+        if (!buf || bufsz < sl) { tt_set_last_error(ERR_INSUFFICIENT_BUFFER_); return FALSE; }
+        memcpy(buf, obj->default_owner.b, sl);
+        return TRUE;
+    }
+    case 9:  /* SaferObjectDeletedPrivileges */
+    case 11: /* SaferObjectSidsToDisable */
+    case 13: /* SaferObjectRestrictedSidsAdded */
+    case 14: /* SaferObjectAllIdentificationGuids */
+        *out_size = 0;
+        return TRUE;
+    default:
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+}
+
+BOOL safer_set_policy_info_impl(DWORD scope, DWORD info_class, DWORD bufsz, void *buf, void *reserved)
+{
+    if (reserved || !safer_valid_scope(scope) || !buf || bufsz < sizeof(DWORD) || !tt_mem_readable(buf, sizeof(DWORD))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    DWORD val = 0;
+    memcpy(&val, buf, sizeof(DWORD));
+    tt::ScopedLock lk(safer_lock);
+    safer_policy_state &ps = g_safer_policy[scope == 1 ? 0 : 1];
+    switch (info_class) {
+    case 2: /* SaferPolicyEnableTransparentEnforcement */
+        ps.transparent_enforcement = val ? 1u : 0u;
+        return TRUE;
+    case 3: /* SaferPolicyDefaultLevel */
+        if (!safer_valid_level(val)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+        ps.default_level = val;
+        return TRUE;
+    case 4: /* SaferPolicyEvaluateUserScope */
+        ps.evaluate_user_scope = val ? 1u : 0u;
+        return TRUE;
+    case 5: /* SaferPolicyScopeFlags */
+        ps.scope_flags = val;
+        return TRUE;
+    case 1: /* SaferPolicyLevelList (read-only) */
+        tt_set_last_error(ERR_ACCESS_DENIED_);
+        return FALSE;
+    default:
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+}
+
+} // namespace tt_sec
 
 /* ================================================================== Exports */
 

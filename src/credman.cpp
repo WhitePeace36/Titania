@@ -1188,6 +1188,70 @@ static WINAPI BOOL tt_CredReadDomainCredentialsW(CRED_TARGET_INFO_<WCHAR> *ti, D
 static WINAPI BOOL tt_CredReadDomainCredentialsA(CRED_TARGET_INFO_<char> *ti, DWORD flags, DWORD *n, CREDENTIALA_ ***out)
 { return cred_read_domain<char>(ti, flags, n, out); }
 
+namespace tt_sec {
+BOOL cred_rename_u16(const WCHAR *old_target, size_t old_len, const WCHAR *new_target, size_t new_len,
+                     DWORD type, DWORD flags)
+{
+    if (flags != 0) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t maxt = domain_type(type) ? CRED_MAX_DOMAIN_TARGET_NAME_LENGTH : CRED_MAX_GENERIC_TARGET_NAME_LENGTH;
+    if (!old_target || !new_target || old_len == 0 || new_len == 0 || old_len > maxt || new_len > maxt) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    wstr old_w(old_target, old_target + old_len);
+    wstr new_w(new_target, new_target + new_len);
+    std::string old_key = key_of(type, old_w);
+    std::string new_key = key_of(type, new_w);
+
+    tt::ScopedLock l(cred_lock);
+    std::vector<cred_rec> existing;
+    DWORD err = 0;
+    if (!store_list(&old_key, &existing, &err)) { tt_set_last_error(err); return FALSE; }
+    if (existing.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+
+    cred_rec rec = std::move(existing[0]);
+    for (size_t i = 1; i < existing.size(); i++) OPENSSL_cleanse(existing[i].blob.data(), existing[i].blob.size());
+    if (rec.flags & CRED_FLAGS_USERNAME_TARGET) {
+        OPENSSL_cleanse(rec.blob.data(), rec.blob.size());
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (old_key != new_key) {
+        std::vector<cred_rec> dst;
+        if (!store_list(&new_key, &dst, &err)) {
+            OPENSSL_cleanse(rec.blob.data(), rec.blob.size());
+            tt_set_last_error(err);
+            return FALSE;
+        }
+        bool exists = !dst.empty();
+        for (cred_rec &r : dst) OPENSSL_cleanse(r.blob.data(), r.blob.size());
+        if (exists) {
+            OPENSSL_cleanse(rec.blob.data(), rec.blob.size());
+            tt_set_last_error(183 /* ERROR_ALREADY_EXISTS */);
+            return FALSE;
+        }
+    }
+
+    rec.target = std::move(new_w);
+    rec.written = now_ft();
+    if (!store_put(rec, &err)) {
+        OPENSSL_cleanse(rec.blob.data(), rec.blob.size());
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    OPENSSL_cleanse(rec.blob.data(), rec.blob.size());
+    if (old_key != new_key) {
+        bool found = false;
+        if (!store_delete(old_key, &found, &err)) {
+            tt_set_last_error(err);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+} // namespace tt_sec
+
 TT_EXPORTS("advapi32", credman,
     TT_X(CredWriteW), TT_X(CredWriteA), TT_X(CredReadW), TT_X(CredReadA), TT_X(CredDeleteW), TT_X(CredDeleteA),
     TT_X(CredEnumerateW), TT_X(CredEnumerateA), TT_X(CredFree), TT_X(CredGetSessionTypes),

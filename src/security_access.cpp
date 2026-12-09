@@ -545,6 +545,103 @@ static bool ascii_ieq_u16(const std::u16string &w, const char *a)
     }
     return i == w.size() && a[i] == 0;
 }
+namespace tt_sec {
+BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16string &dom_in,
+                    bool has_pw, const std::u16string &pw_in, DWORD type, DWORD prov,
+                    HANDLE *tok_out, bool allow_null_tok)
+{
+    (void)has_pw; (void)pw_in;
+    if (user_in.empty() || user_in.size() > 512) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (has_dom && dom_in.size() > 512) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (has_pw && pw_in.size() > 1024) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Valid LOGON32_LOGON_* types: INTERACTIVE(2), NETWORK(3), BATCH(4), SERVICE(5),
+     * UNLOCK(7), NETWORK_CLEARTEXT(8), NEW_CREDENTIALS(9) */
+    if (type < 2 || type == 6 || type > 9) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Valid LOGON32_PROVIDER_* values: DEFAULT(0), WINNT35(1), WINNT40(2), WINNT50(3), VIRTUAL(4) */
+    if (prov > 4) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    std::u16string uname = user_in;
+    std::u16string dname = has_dom ? dom_in : std::u16string();
+
+    /* Support DOMAIN\user and user@domain when domain is omitted */
+    if (dname.empty()) {
+        size_t bs = uname.find(u'\\');
+        if (bs != std::u16string::npos) {
+            dname = uname.substr(0, bs);
+            uname = uname.substr(bs + 1);
+        } else {
+            size_t at = uname.find(u'@');
+            if (at != std::u16string::npos) {
+                dname = uname.substr(at + 1);
+                uname = uname.substr(0, at);
+            }
+        }
+    }
+
+    const char *cur_user = tt_user_name();
+    std::string comp = tt_fp::host_computer_name();
+    bool dom_ok = dname.empty() || dname == u"." || ascii_ieq_u16(dname, comp.c_str()) || ascii_ieq_u16(dname, "localhost");
+    if (!dom_ok) {
+        auto get_comp = (BOOL (WINAPI *)(WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameW");
+        WCHAR *cbuf = (WCHAR *)tt_heap_alloc(64 * sizeof(WCHAR) + sizeof(DWORD), true);
+        if (cbuf) {
+            DWORD *clen = (DWORD *)(cbuf + 64);
+            *clen = 64;
+            if (get_comp && get_comp(cbuf, clen) && *clen == dname.size()) {
+                bool eq = true;
+                for (DWORD i = 0; i < *clen; i++) {
+                    if (towlower((wint_t)cbuf[i]) != towlower((wint_t)dname[i])) { eq = false; break; }
+                }
+                if (eq) dom_ok = true;
+            }
+            tt_heap_free(cbuf);
+        }
+    }
+    bool user_ok = !uname.empty() && ascii_ieq_u16(uname, cur_user);
+
+    if (!dom_ok || !user_ok) {
+        tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
+        return FALSE;
+    }
+    if (!tok_out) {
+        if (allow_null_tok) return TRUE;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    /* LOGON32_LOGON_NETWORK(3) yields an impersonation token; other logon types yield a primary token */
+    DWORD kind = (type == 3) ? imp_kind(2 /* SecurityImpersonation */) : KIND_PRIMARY;
+    token *t = token_copy(process_token(), kind);
+    if (!t) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    HANDLE h = token_handle(t, 0xF01FF /* TOKEN_ALL_ACCESS */);
+    token_unref(t);
+    if (!h) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    memcpy(tok_out, &h, sizeof h);
+    return TRUE;
+}
+} // namespace tt_sec
+
 static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHAR *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
     if (tok) {
@@ -569,17 +666,6 @@ static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHA
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    /* Valid LOGON32_LOGON_* types: INTERACTIVE(2), NETWORK(3), BATCH(4), SERVICE(5),
-     * UNLOCK(7), NETWORK_CLEARTEXT(8), NEW_CREDENTIALS(9) */
-    if (type < 2 || type == 6 || type > 9) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    /* Valid LOGON32_PROVIDER_* values: DEFAULT(0), WINNT35(1), WINNT40(2), WINNT50(3), VIRTUAL(4) */
-    if (prov > 4) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
 
     std::u16string uname(ulen, u'\0');
     memcpy(uname.data(), user, ulen * sizeof(WCHAR));
@@ -588,63 +674,14 @@ static WINAPI BOOL tt_LogonUserW(const WCHAR *user, const WCHAR *dom, const WCHA
         dname.resize(dlen);
         memcpy(dname.data(), dom, dlen * sizeof(WCHAR));
     }
-
-    /* Support DOMAIN\user and user@domain when domain is omitted */
-    if (dname.empty()) {
-        size_t bs = uname.find(u'\\');
-        if (bs != std::u16string::npos) {
-            dname = uname.substr(0, bs);
-            uname = uname.substr(bs + 1);
-        } else {
-            size_t at = uname.find(u'@');
-            if (at != std::u16string::npos) {
-                dname = uname.substr(at + 1);
-                uname = uname.substr(0, at);
-            }
-        }
+    std::u16string pname;
+    if (pw && plen) {
+        pname.resize(plen);
+        memcpy(pname.data(), pw, plen * sizeof(WCHAR));
     }
-
-    const char *cur_user = tt_user_name();
-    std::string comp = tt_fp::host_computer_name();
-    bool dom_ok = dname.empty() || dname == u"." || ascii_ieq_u16(dname, comp.c_str()) || ascii_ieq_u16(dname, "localhost");
-    if (!dom_ok) {
-        auto get_comp = (BOOL (WINAPI *)(WCHAR *, DWORD *))tt_builtin_lookup("kernel32", "GetComputerNameW");
-        WCHAR cbuf[64] = {};
-        DWORD clen = 64;
-        if (get_comp && get_comp(cbuf, &clen) && clen == dname.size()) {
-            bool eq = true;
-            for (DWORD i = 0; i < clen; i++) {
-                if (towlower((wint_t)cbuf[i]) != towlower((wint_t)dname[i])) { eq = false; break; }
-            }
-            if (eq) dom_ok = true;
-        }
-    }
-    bool user_ok = !uname.empty() && ascii_ieq_u16(uname, cur_user);
-
-    if (!dom_ok || !user_ok) {
-        tt_set_last_error(1326 /* ERROR_LOGON_FAILURE */);
-        return FALSE;
-    }
-    if (!tok) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-
-    /* LOGON32_LOGON_NETWORK(3) yields an impersonation token; other logon types yield a primary token */
-    DWORD kind = (type == 3) ? imp_kind(2 /* SecurityImpersonation */) : KIND_PRIMARY;
-    token *t = token_copy(process_token(), kind);
-    if (!t) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    HANDLE h = token_handle(t, 0xF01FF /* TOKEN_ALL_ACCESS */);
-    token_unref(t);
-    if (!h) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
-    }
-    memcpy(tok, &h, sizeof h);
-    return TRUE;
+    BOOL ok = logon_user_u16(uname, dom != nullptr, dname, pw != nullptr, pname, type, prov, tok, false);
+    if (!pname.empty()) explicit_bzero(pname.data(), pname.size() * sizeof(char16_t));
+    return ok;
 }
 static WINAPI BOOL tt_LogonUserA(const char *user, const char *dom, const char *pw, DWORD type, DWORD prov, HANDLE *tok)
 {
@@ -671,24 +708,25 @@ static WINAPI BOOL tt_LogonUserA(const char *user, const char *dom, const char *
         return FALSE;
     }
 
-    auto to_w = [](const char *s, size_t n, std::vector<WCHAR> &out) -> bool {
-        if (!s) return true;
+    auto to_u16 = [](const char *s, size_t n, std::u16string &out) -> bool {
+        out.clear();
+        if (!s || n == 0) return true;
         int need = tt_acp_to_utf16(s, (int)n, nullptr, 0);
         if (need < 0) return false;
-        out.assign((size_t)need + 1, 0);
-        if (need > 0) tt_acp_to_utf16(s, (int)n, out.data(), need);
+        out.resize((size_t)need);
+        if (need > 0) tt_acp_to_utf16(s, (int)n, (WCHAR *)out.data(), need);
         return true;
     };
 
-    std::vector<WCHAR> wu, wd, wp;
-    if (!to_w(user, ulen, wu) || (dom && !to_w(dom, dlen, wd)) || (pw && !to_w(pw, plen, wp))) {
-        if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
+    std::u16string wu, wd, wp;
+    if (!to_u16(user, ulen, wu) || (dom && !to_u16(dom, dlen, wd)) || (pw && !to_u16(pw, plen, wp))) {
+        if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(char16_t));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    BOOL ok = tt_LogonUserW(wu.data(), dom ? wd.data() : nullptr, pw ? wp.data() : nullptr, type, prov, tok);
-    if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
+    BOOL ok = logon_user_u16(wu, dom != nullptr, wd, pw != nullptr, wp, type, prov, tok, false);
+    if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(char16_t));
     return ok;
 }
 /* ------------------------------------------------------------------ tokens across CreateProcess */
@@ -942,12 +980,6 @@ static HANDLE scm_handle(int kind, intptr_t data = 0)
     o->u.custom.kind = kind; o->u.custom.destroy = scm_destroy; o->u.custom.data = (void *)data;
     return tt_handle_alloc(o);
 }
-static BOOL close_custom(HANDLE h)
-{
-    typedef BOOL (WINAPI *ch_t)(HANDLE);
-    if (!tt::handle(h, TT_OBJ_CUSTOM)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return ((ch_t)tt_builtin_lookup("kernel32", "CloseHandle"))(h);
-}
 
 /* ------------------------------------------------------------------ LSA policy */
 
@@ -993,14 +1025,6 @@ static DWORD lsa_map_policy_access(DWORD desired)
     if (desired & 0x10000000u /* GENERIC_ALL */)     granted |= LSA_POLICY_ALL_ACCESS_;
     if (desired & 0x02000000u /* MAXIMUM_ALLOWED */) granted |= LSA_POLICY_ALL_ACCESS_;
     return granted;
-}
-
-static bool lsa_handle_valid(HANDLE h)
-{
-    if (!h) return false;
-    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    return o && (o->u.custom.kind == 'L' || o->u.custom.kind == LSA_KIND_TRUSTED_DOMAIN ||
-                 o->u.custom.kind == LSA_KIND_SECRET);
 }
 
 static LONG lsa_check_policy(HANDLE h, DWORD required, DWORD *granted_out = nullptr)
@@ -1183,8 +1207,12 @@ static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HAN
 }
 static WINAPI LONG tt_LsaClose(HANDLE h)
 {
-    if (!lsa_handle_valid(h)) return ST_LSA_INVALID_HANDLE_;
-    return close_custom(h) ? 0 : ST_LSA_INVALID_HANDLE_;
+    if (!h) return ST_LSA_INVALID_HANDLE_;
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || (o->u.custom.kind != 'L' && o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN &&
+               o->u.custom.kind != LSA_KIND_SECRET && o->u.custom.kind != LSA_KIND_ACCOUNT))
+        return ST_LSA_INVALID_HANDLE_;
+    return tt_handle_close_if(h, o.get()) ? 0 : ST_LSA_INVALID_HANDLE_;
 }
 static WINAPI LONG tt_LsaFreeMemory(void *p) { if (p) tt_heap_free(p); return 0; }
 static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, ULONG n)
