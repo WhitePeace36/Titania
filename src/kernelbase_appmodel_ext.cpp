@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <limits.h>
 #include <mutex>
 #include <stdint.h>
@@ -244,6 +245,14 @@ static bool eq_ascii_ci_lit(const std::u16string &a, const char16_t *lit)
         if (ascii_tolower16(a[i]) != ascii_tolower16(lit[i])) return false;
     }
     return true;
+}
+
+static LONG precheck_out_buf(UINT32 *len, void *buf)
+{
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!buf && *len > 0) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
 }
 
 static LONG give_wstr(const std::u16string &s, UINT32 *len, WCHAR *buf)
@@ -783,7 +792,9 @@ static void reg_enum_installed_packages_by_family(const std::u16string &fam_name
 
     for (DWORD idx = 0;; idx++) {
         *g_len = 256u;
-        if (pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        LONG er = pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr);
+        if (er == 234 /* ERROR_MORE_DATA */) continue;
+        if (er != ERROR_SUCCESS) break;
         std::u16string full((const char16_t *)g_name, *g_len);
         ParsedFullName pf;
         if (!parse_full_name(full, pf)) continue;
@@ -827,7 +838,9 @@ static void reg_enum_package_apps(const std::u16string &full, const std::u16stri
     HANDLE hkey = *g_h;
     for (DWORD idx = 0;; idx++) {
         *g_len = 256u;
-        if (pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        LONG er = pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr);
+        if (er == 234 /* ERROR_MORE_DATA */) continue;
+        if (er != ERROR_SUCCESS) break;
         std::u16string entry((const char16_t *)g_name, *g_len);
         if (entry.find(u'!') != std::u16string::npos) {
             aumids.push_back(std::move(entry));
@@ -916,7 +929,7 @@ static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved
     for (uint32_t i = 0; i < MAX_PKG_HANDLES; i++) {
         if (!g_pkg_slots[i].in_use) {
             g_pkg_slots[i].in_use = true;
-            if (g_pkg_slots[i].gen == 0 || g_pkg_slots[i].gen >= 0xFFFu) g_pkg_slots[i].gen = 1;
+            if (g_pkg_slots[i].gen == 0 || g_pkg_slots[i].gen > 0xFFFu) g_pkg_slots[i].gen = 1;
             g_pkg_slots[i].full_name = std::move(full);
             g_pkg_slots[i].path      = std::move(path);
             g_pkg_slots[i].parsed    = std::move(parsed);
@@ -936,9 +949,15 @@ struct AcRegEntry {
     std::u16string display_name;
 };
 
+static constexpr size_t MAX_AC_REGISTRY_KB2       = 1024;
+static constexpr size_t MAX_AC_TOKENS_KB2         = 4096;
+static constexpr size_t MAX_PKG_STATUS_MACH_KB2   = 2048;
+static constexpr size_t MAX_PKG_STATUS_USER_KB2   = 4096;
+
 static std::mutex g_ac_mu;
 static std::unordered_map<std::string, AcRegEntry> g_ac_registry;
 static std::unordered_map<uint64_t, std::vector<BYTE>> g_ac_tokens;
+static std::deque<uint64_t> g_ac_token_order;
 
 /* ============================================================================
  * Package Status, Version & Alternate Roots State
@@ -1486,7 +1505,8 @@ static WINAPI LONG tt_GetStagedPackagePathByFullName(const WCHAR *packageFullNam
                                                      UINT32 *pathLength, WCHAR *path)
 {
     SaveLastError save_le;
-    if (!pathLength) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(pathLength, path);
+    if (pe != ERROR_SUCCESS) return pe;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -1525,7 +1545,9 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
     }
     ACL_HDR_KB2 hdr;
     memcpy(&hdr, Acl, sizeof(hdr));
-    if ((hdr.AclRevision != 2 && hdr.AclRevision != 4) || hdr.AclSize < sizeof(ACL_HDR_KB2)) {
+    if ((hdr.AclRevision != 2 && hdr.AclRevision != 4) ||
+        hdr.AclSize < sizeof(ACL_HDR_KB2) ||
+        (hdr.AclSize & 3u) != 0) {
         tt_set_last_error(ERROR_INVALID_ACL_KB2);
         return FALSE;
     }
@@ -1533,12 +1555,24 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
+    /* Snapshot guest ACL bytes once to eliminate live-memory TOCTOU across ACE/SID reads */
+    std::vector<BYTE> snap(hdr.AclSize);
+    memcpy(snap.data(), Acl, hdr.AclSize);
+    memcpy(&hdr, snap.data(), sizeof(hdr));
+    if ((hdr.AclRevision != 2 && hdr.AclRevision != 4) ||
+        hdr.AclSize < sizeof(ACL_HDR_KB2) ||
+        (hdr.AclSize & 3u) != 0 ||
+        hdr.AclSize > snap.size()) {
+        tt_set_last_error(ERROR_INVALID_ACL_KB2);
+        return FALSE;
+    }
     if (StartingAceIndex > hdr.AceCount) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    const BYTE *base = (const BYTE *)Acl;
+    const BYTE *sbase = snap.data();
+    const BYTE *gbase = (const BYTE *)Acl;
     size_t off = sizeof(ACL_HDR_KB2);
     for (DWORD i = 0; i < hdr.AceCount; i++) {
         if (off + sizeof(ACE_HDR_KB2) > hdr.AclSize) {
@@ -1546,8 +1580,10 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
             return FALSE;
         }
         ACE_HDR_KB2 ah;
-        memcpy(&ah, base + off, sizeof(ah));
-        if (ah.AceSize < sizeof(ACE_HDR_KB2) || off + ah.AceSize > hdr.AclSize) {
+        memcpy(&ah, sbase + off, sizeof(ah));
+        if (ah.AceSize < sizeof(ACE_HDR_KB2) ||
+            (ah.AceSize & 3u) != 0 ||
+            off + ah.AceSize > hdr.AclSize) {
             tt_set_last_error(ERROR_INVALID_ACL_KB2);
             return FALSE;
         }
@@ -1561,19 +1597,19 @@ static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
                 /* Object ACEs: ACE_HEADER (4) + Mask (4) + Flags (4) + optional GUIDs */
                 if (ah.AceSize >= 12) {
                     DWORD obj_flags = 0;
-                    memcpy(&obj_flags, base + off + 8, 4);
+                    memcpy(&obj_flags, sbase + off + 8, 4);
                     sid_off = 12;
                     if (obj_flags & 0x1u) sid_off += 16;
                     if (obj_flags & 0x2u) sid_off += 16;
                 }
             }
             if (sid_off != 0 && sid_off + 8 <= ah.AceSize) {
-                const BYTE *sid_p = base + off + sid_off;
+                const BYTE *sid_p = sbase + off + sid_off;
                 size_t sid_max = (size_t)ah.AceSize - sid_off;
                 size_t sid_sz = 0;
                 if (is_sid_bytes_valid(sid_p, sid_max, &sid_sz) &&
                     is_app_package_or_cap_sid_bytes(sid_p, sid_sz)) {
-                    if (AppContainerAce) *AppContainerAce = (void *)(base + off);
+                    if (AppContainerAce) *AppContainerAce = (void *)(gbase + off);
                     if (AppContainerAceIndex) *AppContainerAceIndex = i;
                     return TRUE;
                 }
@@ -1711,6 +1747,7 @@ static WINAPI HRESULT tt_AppContainerRegisterSid(void *sid, const WCHAR *moniker
     if (it != g_ac_registry.end()) {
         return hr_from_win32(ERROR_ALREADY_EXISTS_KB2);
     }
+    if (g_ac_registry.size() >= MAX_AC_REGISTRY_KB2) return E_OUTOFMEMORY;
     g_ac_registry.emplace(std::move(key), AcRegEntry{ std::move(mon), std::move(disp) });
     return S_OK;
 }
@@ -1860,8 +1897,24 @@ static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
 
     HANDLE new_tok = *g_out;
     uint64_t tid = 0;
-    if (query_token_id_kb2(new_tok, &tid, nullptr)) {
+    DWORD tid_err = 0;
+    if (!query_token_id_kb2(new_tok, &tid, &tid_err)) {
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        static void *s_ch = nullptr;
+        auto pCH = (ch_t)tt_cached_builtin(&s_ch, "kernel32", "CloseHandle");
+        if (pCH) pCH(new_tok);
+        tt_set_last_error(tid_err ? tid_err : ERROR_OUTOFMEMORY_KB2);
+        return FALSE;
+    }
+    {
         std::lock_guard<std::mutex> lk(g_ac_mu);
+        if (g_ac_tokens.find(tid) == g_ac_tokens.end()) {
+            while (g_ac_tokens.size() >= MAX_AC_TOKENS_KB2 && !g_ac_token_order.empty()) {
+                g_ac_tokens.erase(g_ac_token_order.front());
+                g_ac_token_order.pop_front();
+            }
+            g_ac_token_order.push_back(tid);
+        }
         g_ac_tokens[tid] = std::move(ac_sid);
     }
     *TokenHandle = new_tok;
@@ -2030,8 +2083,14 @@ static WINAPI HRESULT tt_AppXUpdatePackageCapabilities(const WCHAR *packageMonik
     std::u16string mon;
     if (!probe_copy_wstr(packageMoniker, mon, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
     if (mon.empty()) return E_INVALIDARG;
-    if (capCount > 0 && !capSids) return E_INVALIDARG;
-    if (devCapCount > 0 && !devCapSids) return E_INVALIDARG;
+    if (capCount > 0) {
+        if (!capSids || capCount > 4096u) return E_INVALIDARG;
+        if (!probe_read(capSids, (size_t)capCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+    }
+    if (devCapCount > 0) {
+        if (!devCapSids || devCapCount > 4096u) return E_INVALIDARG;
+        if (!probe_read(devCapSids, (size_t)devCapCount * sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+    }
     std::u16string path;
     if (reg_get_installed_path(mon, path)) return S_OK;
     return hr_from_win32(ERROR_NOT_FOUND_KB2);
@@ -2337,11 +2396,20 @@ static bool pkg_string_property(const PkgInfoRecord &rec, UINT32 propId, std::u1
     }
 }
 
+static std::u16string first_package_aumid(const PkgInfoRecord &snap)
+{
+    std::vector<std::u16string> aumids;
+    reg_enum_package_apps(snap.full_name, snap.parsed.family_name(), aumids);
+    if (!aumids.empty()) return aumids[0];
+    return snap.parsed.family_name() + u"!App";
+}
+
 static WINAPI LONG tt_GetPackageProperty(void *packageContext, UINT32 propertyId,
                                          UINT32 *bufferSize, void *buffer)
 {
     SaveLastError save_le;
-    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(bufferSize, buffer);
+    if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(packageContext, PKGH_CTX_PKG, snap))
         return ERROR_INVALID_PARAMETER;
@@ -2368,7 +2436,8 @@ static WINAPI LONG tt_GetPackagePropertyString(void *packageContext, UINT32 prop
                                                UINT32 *bufferLength, WCHAR *buffer)
 {
     SaveLastError save_le;
-    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(bufferLength, buffer);
+    if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(packageContext, PKGH_CTX_PKG, snap))
         return ERROR_INVALID_PARAMETER;
@@ -2381,12 +2450,13 @@ static WINAPI LONG tt_GetPackageApplicationProperty(void *appContext, UINT32 pro
                                                     UINT32 *bufferSize, void *buffer)
 {
     SaveLastError save_le;
-    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(bufferSize, buffer);
+    if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(appContext, PKGH_CTX_APP, snap))
         return ERROR_INVALID_PARAMETER;
     if (propertyId == 1) {
-        std::u16string aumid = snap.parsed.family_name() + u"!App";
+        std::u16string aumid = first_package_aumid(snap);
         return give_bytes(aumid.c_str(), (aumid.size() + 1) * sizeof(WCHAR), bufferSize, buffer);
     }
     return ERROR_NOT_FOUND_KB2;
@@ -2396,12 +2466,13 @@ static WINAPI LONG tt_GetPackageApplicationPropertyString(void *appContext, UINT
                                                           UINT32 *bufferLength, WCHAR *buffer)
 {
     SaveLastError save_le;
-    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(bufferLength, buffer);
+    if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(appContext, PKGH_CTX_APP, snap))
         return ERROR_INVALID_PARAMETER;
     if (propertyId == 1) {
-        std::u16string aumid = snap.parsed.family_name() + u"!App";
+        std::u16string aumid = first_package_aumid(snap);
         return give_wstr(aumid, bufferLength, buffer);
     }
     return ERROR_NOT_FOUND_KB2;
@@ -2412,9 +2483,8 @@ static WINAPI LONG tt_GetPackageResourcesProperty(void *resContext, UINT32 prope
 {
     SaveLastError save_le;
     (void)propertyId;
-    if (!bufferSize) return ERROR_INVALID_PARAMETER;
-    if (!probe_write(bufferSize, sizeof(UINT32))) return ERROR_NOACCESS;
-    if (!buffer && *bufferSize > 0) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(bufferSize, buffer);
+    if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(resContext, PKGH_CTX_RES, snap) &&
         !snapshot_pkg_handle(resContext, PKGH_CTX_APP_RES, snap))
@@ -2426,7 +2496,8 @@ static WINAPI LONG tt_GetPackageSecurityProperty(void *secContext, UINT32 proper
                                                  UINT32 *bufferSize, void *buffer)
 {
     SaveLastError save_le;
-    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(bufferSize, buffer);
+    if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(secContext, PKGH_CTX_SEC, snap))
         return ERROR_INVALID_PARAMETER;
@@ -2442,7 +2513,8 @@ static WINAPI LONG tt_GetPackageTargetPlatformProperty(void *tpContext, UINT32 p
                                                        UINT32 *bufferSize, void *buffer)
 {
     SaveLastError save_le;
-    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(bufferSize, buffer);
+    if (pe != ERROR_SUCCESS) return pe;
     PkgInfoRecord snap;
     if (!snapshot_pkg_handle(tpContext, PKGH_CTX_PLATFORM, snap))
         return ERROR_INVALID_PARAMETER;
@@ -2534,6 +2606,9 @@ static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 p
     std::u16string key = to_lower_ascii(full);
     {
         std::lock_guard<std::mutex> lk(g_status_mu);
+        if (g_pkg_status_machine.find(key) == g_pkg_status_machine.end() &&
+            g_pkg_status_machine.size() >= MAX_PKG_STATUS_MACH_KB2)
+            return (LONG)ERROR_OUTOFMEMORY_KB2;
         g_pkg_status_machine[key] = packageStatus;
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
@@ -2556,6 +2631,9 @@ static WINAPI LONG tt_UpdatePackageStatusForUser(void *userSid, const WCHAR *pac
     std::string k = user_status_key(usid, to_lower_ascii(full));
     {
         std::lock_guard<std::mutex> lk(g_status_mu);
+        if (g_pkg_status_user.find(k) == g_pkg_status_user.end() &&
+            g_pkg_status_user.size() >= MAX_PKG_STATUS_USER_KB2)
+            return (LONG)ERROR_OUTOFMEMORY_KB2;
         g_pkg_status_user[k] = packageStatus;
     }
     g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
@@ -2695,7 +2773,8 @@ static WINAPI LONG tt_GetPackagePathOnVolume(const WCHAR *packageFullName, UINT3
 {
     SaveLastError save_le;
     (void)volumeKey;
-    if (!pathLength) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(pathLength, path);
+    if (pe != ERROR_SUCCESS) return pe;
     DWORD err = 0;
     std::u16string full;
     if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
@@ -2710,7 +2789,8 @@ static WINAPI LONG tt_GetPackagePathOnVolume(const WCHAR *packageFullName, UINT3
 static WINAPI LONG tt_GetPackageVolumeSisPath(UINT32 volumeKey, UINT32 *pathLength, WCHAR *path)
 {
     SaveLastError save_le;
-    if (!pathLength) return ERROR_INVALID_PARAMETER;
+    LONG pe = precheck_out_buf(pathLength, path);
+    if (pe != ERROR_SUCCESS) return pe;
     if (volumeKey > 1u) return ERROR_NOT_FOUND_KB2;
     return give_wstr(u"C:\\Program Files\\WindowsApps", pathLength, path);
 }

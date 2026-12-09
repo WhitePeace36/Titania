@@ -385,7 +385,12 @@ static void test_package_info_and_contexts(void)
     UINT32 arch = 0, alen = sizeof(arch);
     CHECK(pPkgProp(pctx, 3, &alen, &arch) == ERROR_SUCCESS && arch == 9, "GetPackageProperty arch");
     plen = 256;
-    CHECK(pAppPropS(actx, 1, &plen, pstr) == ERROR_SUCCESS && wcsstr(pstr, L"!App") != NULL, "GetPackageApplicationPropertyString");
+    CHECK(pAppPropS(actx, 1, &plen, pstr) == ERROR_SUCCESS &&
+          wcscmp(pstr, L"Titania.Kb2Test_8wekyb3d8bbwe!MainApp") == 0,
+          "GetPackageApplicationPropertyString uses registered app AUMID");
+    /* Minor #1: bad output length pointer rejected even for unknown propertyId */
+    CHECK(pPkgProp(pctx, 999, (UINT32 *)(uintptr_t)0x1234, NULL) == ERROR_NOACCESS,
+          "GetPackageProperty bad len ptr before ERROR_NOT_FOUND");
     blen = sizeof(ibuf);
     CHECK(pAppProp(actx, 1, &blen, ibuf) == ERROR_SUCCESS, "GetPackageApplicationProperty");
     blen = sizeof(ibuf);
@@ -422,6 +427,12 @@ static void test_package_info_and_contexts(void)
     plen = 0;
     CHECK(pStaged(full, &plen, NULL) == ERROR_INSUFFICIENT_BUFFER && plen == (UINT32)wcslen(dir) + 1, "GetStagedPackagePath size");
     CHECK(pStaged(full, &plen, pstr) == ERROR_SUCCESS && wcscmp(pstr, dir) == 0, "GetStagedPackagePath read");
+    /* Minor #1: bad output pointer / NULL+nonzero-len rejected before ERROR_NOT_FOUND */
+    CHECK(pStaged(L"Titania.Missing_1.0.0.0_x64__8wekyb3d8bbwe", (UINT32 *)(uintptr_t)0x1234, NULL) == ERROR_NOACCESS,
+          "GetStagedPackagePath bad len ptr before ERROR_NOT_FOUND");
+    plen = 16;
+    CHECK(pStaged(L"Titania.Missing_1.0.0.0_x64__8wekyb3d8bbwe", &plen, NULL) == ERROR_INVALID_PARAMETER,
+          "GetStagedPackagePath NULL buf + nonzero len before ERROR_NOT_FOUND");
     CHECK(GetLastError() == 0x3579Bu, "PackageInfo APIs preserved LastError");
 
     /* Cleanup temp keys */
@@ -524,6 +535,22 @@ static void test_appcontainer_and_acl_and_appx(void)
     CHECK(pGetAcAce(acl, 0, &ace, &ace_idx) == TRUE && ace != NULL && ace_idx == 1, "GetAppContainerAce found idx=1");
     CHECK(pGetAcAce(acl, 2, &ace, &ace_idx) == FALSE && GetLastError() == ERROR_NOT_FOUND, "GetAppContainerAce past end");
     CHECK(pGetAcAce(NULL, 0, &ace, &ace_idx) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER, "GetAppContainerAce NULL");
+    /* M2 regression: unaligned AclSize / AceSize rejected with ERROR_INVALID_ACL */
+    {
+        BYTE bad_acl[32];
+        memset(bad_acl, 0, sizeof(bad_acl));
+        bad_acl[0] = 2; /* ACL_REVISION */
+        *(WORD *)(bad_acl + 2) = 18; /* non-DWORD-aligned AclSize */
+        *(WORD *)(bad_acl + 4) = 0;
+        CHECK(pGetAcAce(bad_acl, 0, &ace, &ace_idx) == FALSE && GetLastError() == ERROR_INVALID_ACL,
+              "GetAppContainerAce unaligned AclSize rejected");
+        *(WORD *)(bad_acl + 2) = 24;
+        *(WORD *)(bad_acl + 4) = 1;
+        bad_acl[8] = 0; /* ACCESS_ALLOWED_ACE_TYPE */
+        *(WORD *)(bad_acl + 10) = 10; /* non-DWORD-aligned AceSize */
+        CHECK(pGetAcAce(bad_acl, 0, &ace, &ace_idx) == FALSE && GetLastError() == ERROR_INVALID_ACL,
+              "GetAppContainerAce unaligned AceSize rejected");
+    }
     FreeSid(world_sid);
 
     /* GetAppContainerNamedObjectPath + CreateAppContainerToken */
@@ -559,6 +586,8 @@ static void test_appcontainer_and_acl_and_appx(void)
     CHECK(pAppxData(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", L"App", L"Prop", &val) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXGetApplicationData");
     CHECK(pAppxCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", &cc, &cs, &dcc, &dcs) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXGetPackageCapabilities");
     CHECK(pAppxUpdCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", 0, NULL, 0, NULL) == HR_FROM_W32(ERROR_NOT_FOUND), "AppXUpdatePackageCapabilities");
+    CHECK(pAppxUpdCaps(L"Titania.NoPkg_1.0.0.0_x64__8wekyb3d8bbwe", 1, (void *)(uintptr_t)0x1234, 0, NULL) == HR_FROM_W32(ERROR_NOACCESS),
+          "AppXUpdatePackageCapabilities bad capSids ptr probed");
     CHECK(pAppxPre(NULL, L"C:\\app.exe", NULL, NULL, &appx_ctx) == S_OK && appx_ctx == NULL, "AppXPreCreationExtension");
     CHECK(pAppxPost(GetCurrentProcess(), NULL) == S_OK, "AppXPostSuccessExtension");
     pAppxRel(NULL);
@@ -720,6 +749,8 @@ static void test_status_folders_metadata_productid(void)
     CHECK(pSisPath(1, &len, NULL) == ERROR_INSUFFICIENT_BUFFER && len > 10, "GetPackageVolumeSisPath size");
     CHECK(pSisPath(1, &len, buf) == ERROR_SUCCESS && wcsstr(buf, L"WindowsApps") != NULL, "GetPackageVolumeSisPath");
     CHECK(pSisPath(99, &len, buf) == ERROR_NOT_FOUND, "GetPackageVolumeSisPath unknown vol");
+    CHECK(pSisPath(99, (UINT32 *)(uintptr_t)0x1234, NULL) == ERROR_NOACCESS, "GetPackageVolumeSisPath bad len ptr before ERROR_NOT_FOUND");
+    CHECK(pVolPath(full, 1, (UINT32 *)(uintptr_t)0x1234, NULL) == ERROR_NOACCESS, "GetPackagePathOnVolume bad len ptr before ERROR_NOT_FOUND");
 
     CHECK(pSaveRt(L"D:\\AltApps", 0) == ERROR_SUCCESS, "SaveAlternatePackageRootPath");
     len = 256;
