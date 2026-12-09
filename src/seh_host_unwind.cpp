@@ -14,6 +14,7 @@
 #include <unwind.h>
 
 extern "C" bool tt_seh_program_code(DWORD64 ip);   /* seh.cpp */
+/* libgcc's unwind-dw2-fde.h has no installed header: its declarations (stable ABI, GCC_3.0) */
 struct dwarf_eh_bases { void *tbase, *dbase, *func; };
 extern "C" const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
 

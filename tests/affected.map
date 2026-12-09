@@ -13,7 +13,11 @@ src/loader*.cpp         FULL
 src/loader_internal.h   FULL
 src/sync.cpp            FULL
 src/shobj.cpp           FULL
-src/seh*                FULL
+src/seh_host_unwind.cpp ^hostfault\b|^seh
+src/seh.cpp             FULL
+src/seh32.cpp           FULL
+src/seh_asm.S           FULL
+src/seh_diag.h          FULL
 src/kernel32.cpp        FULL
 src/kernel32_vm.cpp     FULL
 src/kernel32_heap.cpp   FULL
