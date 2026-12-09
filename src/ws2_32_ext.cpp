@@ -68,6 +68,13 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
+    if (__builtin_expect(tt_debug, 0)) {   /* the peer: the only place an overlapped connect names it */
+        extern void tt_ws_fmt_peer(const sockaddr_storage &ss, char *out, size_t cap);   /* ws2_32_sock.cpp */
+        char b[80] = ""; int e = errno;
+        tt_ws_fmt_peer(ss, b, sizeof b);
+        TT_TRACE("ConnectEx(%p fd %d family %d %s, ov %p) -> %s\n", (void *)h, r.fd, (int)ss.ss_family, b, (void *)ov, rc ? strerror(e) : "connected");
+        errno = e;
+    }
     if (rc && errno != EINPROGRESS) {
         int e = errno;
         if (e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH || e == ETIMEDOUT || e == ECONNRESET) {

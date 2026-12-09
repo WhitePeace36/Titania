@@ -894,7 +894,8 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
     uintptr_t pc = (uintptr_t)g[REG_EIP];
     /* Phase 1 (strictly async-signal-safe): primary line + relay ring (only when pe_thread) before dladdr/unwind */
     {
-        char buf[320]; size_t p = 0;
+        extern size_t tt_log_stamp(char *out);   /* process.cpp: "SSSSSSSS.mmm " with TITANIA_DEBUG, async-signal-safe */
+        char buf[320]; size_t p = tt_log_stamp(buf);
         p = crash32_str(buf, sizeof buf, p, "[titania:");
         p = crash32_dec(buf, sizeof buf, p, (int)syscall(SYS_gettid));
         p = crash32_str(buf, sizeof buf, p, "] fatal signal ");
@@ -1132,7 +1133,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             int fd = tt_process::tt_log_fd_cached();
             tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
             char buf[512];
-            size_t lp = 0;
+            extern size_t tt_log_stamp(char *out);
+            size_t lp = tt_log_stamp(buf);
             lp = crash32_str(buf, sizeof buf, lp, "[titania:");
             lp = crash32_dec(buf, sizeof buf, lp, (int)syscall(SYS_gettid));
             lp = crash32_str(buf, sizeof buf, lp, "] seh32: unwritable fault_frame (code=0x");

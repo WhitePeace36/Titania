@@ -679,7 +679,7 @@ run "process: an unresolved import is logged once per process, reloads count it 
 # walked exports through the relay too)
 run "process: TITANIA_DEBUG names who ended the process, with stack, env lookups, builtin-address probes, all threads' relay (topic 258)" "EXITTRACE DIAG OK" sh -c "env TITANIA_DEBUG=1 TITANIA_RELAY=1 ../titania process.exe exittrace 2>&1 | tr -d '\r' > exittrace.out; ok=1
   grep -q 'EXITTRACE x64\|EXITTRACE i386' exittrace.out || ok=0
-  grep -q '^\[titania:[0-9]*\] TerminateProcess(0xffffffffffffffff, 0) from process.exe+0x[0-9a-f]*, thread' exittrace.out || grep -q '^\[titania:[0-9]*\] TerminateProcess(0xffffffff, 0) from process.exe+0x[0-9a-f]*, thread' exittrace.out || ok=0
+  grep -q '^[0-9]\{8\}\.[0-9]\{3\} \[titania:[0-9]*\] TerminateProcess(0xffffffffffffffff, 0) from process.exe+0x[0-9a-f]*, thread' exittrace.out || grep -q '^[0-9]\{8\}\.[0-9]\{3\} \[titania:[0-9]*\] TerminateProcess(0xffffffff, 0) from process.exe+0x[0-9a-f]*, thread' exittrace.out || ok=0
   grep -q 'stack (return addresses into program modules, innermost first):.* process.exe+0x' exittrace.out || ok=0
   grep -q 'GetEnvironmentVariableA(TT_EXITTRACE_PROBE) from process.exe+0x[0-9a-f]*: not set' exittrace.out || ok=0
   grep -q 'VirtualQuery(\\(titania\\|relay\\)+0x[0-9a-f]*) from process.exe+0x[0-9a-f]*: an address of a builtin function' exittrace.out || ok=0
@@ -690,7 +690,7 @@ run "process: TITANIA_DEBUG names who ended the process, with stack, env lookups
 # review 258 M3: the program's own PE header zeroed and PAGE_NOACCESS (a protector's): the trace still names the caller and the stack
 run "process: TITANIA_DEBUG exit trace survives a zeroed, inaccessible PE header (review 258 M3)" "EXITTRACE NOHEADER OK" sh -c "env TITANIA_DEBUG=1 TITANIA_RELAY=1 ../titania process.exe exittrace noheader 2>&1 | tr -d '\r' > exittrace2.out; ok=1
   grep -q 'EXITTRACE \\(x64\\|i386\\) noheader' exittrace2.out || ok=0
-  grep -q '^\\[titania:[0-9]*\\] TerminateProcess(0xf*, 0) from process.exe+0x[0-9a-f]*, thread' exittrace2.out || ok=0
+  grep -q '^[0-9.]* \\[titania:[0-9]*\\] TerminateProcess(0xf*, 0) from process.exe+0x[0-9a-f]*, thread' exittrace2.out || ok=0
   grep -q 'stack (return addresses into program modules, innermost first):.* process.exe+0x' exittrace2.out || ok=0
   grep -q 'relay, thread [0-9]* (oldest first):' exittrace2.out || ok=0
   [ \$ok = 1 ] && echo 'EXITTRACE NOHEADER OK' || cat exittrace2.out; rm -f exittrace2.out"

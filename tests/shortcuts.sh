@@ -40,7 +40,7 @@ ck "sweep script and autostart entry installed" '[ -x "$XDG_DATA_HOME/titania/sh
 out=$("$TT" --open "$LNK" 2>&1)
 ck "--open runs the target with its arguments" 'printf "%s" "$out" | grep -q "ARGS \[.*shelllink.exe\"* args --flag \"two words\"\]"'
 ck "--open uses the working directory" 'printf "%s" "$out" | grep -q "CWD \[Z:.*work dir\]"'
-out=$("$TT" --open "$S" 2>&1 | grep -v "^\[titania" | head -n 1)   # (runtime notes such as "no Wayland compositor" come first)
+out=$("$TT" --open "$S" 2>&1 | grep -v "^\([0-9.]* \)\?\[titania" | head -n 1)   # (runtime notes such as "no Wayland compositor" come first)
 ck "--open runs a program directly" 'printf "%s" "$out" | grep -q "SHELLLINK OK\|ARGS"'
 # --open (and plain titania) on a Windows Installer package: msiexec /i in the prefix
 if [ -f "$B/tests/msi.exe" ] && "$TT" "$B/tests/msi.exe" write "$T/pkg.msi" >/dev/null 2>&1; then

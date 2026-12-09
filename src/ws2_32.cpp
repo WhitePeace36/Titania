@@ -964,7 +964,7 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
     }
     DWORD bytes = (DWORD)op->done;
     if (__builtin_expect(tt_debug >= 2, 0) && op->kind == OP_RECV)
-        tt_log("WSARecv(ov %p) completed: status %#x, %u bytes\n", (void *)op->ov, (unsigned)status, (unsigned)bytes);
+        tt_log("WSARecv(fd %d, ov %p) completed: status %#x, %u bytes\n", op->owner ? op->owner->u.file.fd : -1, (void *)op->ov, (unsigned)status, (unsigned)bytes);
     if (op->cb && op->thread) {
         op->ov->InternalHigh = bytes;
         __atomic_store_n(&op->ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);

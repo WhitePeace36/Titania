@@ -18,6 +18,21 @@ char **tt_argv;                 /* Windows-style argv (argv[0] = C:\... or Z:\..
 tt_thread *tt_threads;
 pthread_mutex_t tt_threads_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* With TITANIA_DEBUG every log line starts with the monotonic clock, "SSSSSSSS.mmm " (13 bytes, fixed width), so a
+ * hang shows as a gap and a quick exit does not. CLOCK_MONOTONIC itself, not a per-process zero: the processes of a
+ * run (launcher, game, anti-cheat) write one log and share one time base. Read only when a line is written, never
+ * when logging is off. Async-signal-safe (the crash and relay writers use it). Returns the bytes written: 13 or 0 */
+size_t tt_log_stamp(char *out)
+{
+    if (!tt_debug) return 0;
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned long s = (unsigned long)ts.tv_sec % 100000000ul;
+    unsigned ms = (unsigned)(ts.tv_nsec / 1000000);
+    for (int i = 7; i >= 0; i--) { out[i] = (char)('0' + s % 10); s /= 10; }
+    out[8] = '.'; out[9] = (char)('0' + ms / 100); out[10] = (char)('0' + ms / 10 % 10); out[11] = (char)('0' + ms % 10); out[12] = ' ';
+    return 13;
+}
 void tt_log(const char *fmt, ...)
 {
     char buf[2048];
@@ -27,7 +42,8 @@ void tt_log(const char *fmt, ...)
     if (n < 0) return;
     if (n >= (int)sizeof buf) n = sizeof buf - 1;
     char out[2100];
-    int m = snprintf(out, sizeof out, "[titania:%d] %s", (int)syscall(SYS_gettid), buf);
+    int m = (int)tt_log_stamp(out);
+    m += snprintf(out + m, sizeof out - m, "[titania:%d] %s", (int)syscall(SYS_gettid), buf);
     /* TITANIA_LOG=<file>: every Titania process appends there, including children whose stderr
      * was redirected (the fd is opened once; O_APPEND keeps lines whole across processes) */
     int log_fd = tt_log_fd();

@@ -45,7 +45,7 @@ classify() {  # name log
     ex=$(tail -1 "$log" | sed -n 's/^exit=//p')
     stubs=$(grep -c 'unimplemented: .* called' "$log")
     first=$(grep -m1 -o 'unimplemented: [^ ]* called' "$log" | sed 's/unimplemented: //; s/ called//')
-    err=$(grep -vE '^exit=|^\s*$' "$log" | grep -m1 -iE 'unhandled exception|fastfail|cannot load|failed to load|not found|panicked|abort|fatal|error' | sed 's/^\[titania:[0-9]*\] //' | cut -c1-140)
+    err=$(grep -vE '^exit=|^\s*$' "$log" | grep -m1 -iE 'unhandled exception|fastfail|cannot load|failed to load|not found|panicked|abort|fatal|error' | sed 's/^\([0-9.]* \)\?\[titania:[0-9]*\] //' | cut -c1-140)
     if grep -qE 'milestone: frame|Presenter: Actual swapchain|vkd3d.*swapchain|^BENCH frames=' "$log" "$log".dxvk/* 2>/dev/null; then got=renders
     elif grep -q 'milestone: window' "$log"; then got="window shown"
     else got=; fi

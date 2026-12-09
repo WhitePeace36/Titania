@@ -75,6 +75,7 @@ src/version.cpp         ^fuzz-regress
 docs/*                  NONE
 gen/missing/*           NONE
 gen/wtest/*             NONE
+gen/corpus.sh           NONE
 tools/*                 NONE
 LICENSE                 NONE
 .gitignore              NONE

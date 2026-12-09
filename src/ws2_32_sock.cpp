@@ -214,7 +214,8 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
 }
 static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len) { return accept_common(h, a, len, nullptr, 0); }
 static WINAPI SOCKET tt_WSAAccept(SOCKET h, void *a, int *len, void *cond, DWORD_PTR data) { return accept_common(h, a, len, (accept_cond_t)cond, data); }
-static __attribute__((noinline)) void fmt_peer(const sockaddr_storage &ss, char *out, size_t cap)
+/* (also ConnectEx's trace, ws2_32_ext.cpp) */
+__attribute__((noinline)) void tt_ws_fmt_peer(const sockaddr_storage &ss, char *out, size_t cap)
 {
     char ip[64] = "";
     if (ss.ss_family == AF_INET) {
@@ -242,7 +243,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         if (e == EISCONN) complete_connecting(r.s);
         if (tt_debug && (e != EALREADY || tt_debug >= 3)) {
             char b[80] = "";
-            fmt_peer(ss, b, sizeof b);
+            tt_ws_fmt_peer(ss, b, sizeof b);
             TT_TRACE("connect(family %d %s len %d) failed: %s\n", ss.ss_family, b, len, strerror(e));
         }
         errno = e;
@@ -250,7 +251,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     }
     reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true);
     set_state(r.s, ST_CONNECTING);
-    if (tt_debug) { char b[80] = ""; int e = errno; fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
+    if (tt_debug) { char b[80] = ""; int e = errno; tt_ws_fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     int err = 0; socklen_t l = sizeof err; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &l);
