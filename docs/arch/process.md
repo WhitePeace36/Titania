@@ -168,6 +168,18 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   `rt_sigreturn` goes to libc's `__restore_rt`. SIGSYS is unblocked on every bound thread (host threads given a
   TEB may start with all signals blocked; a blocked SUD SIGSYS kills the process). `int 0x2e` in the program's
   code takes the same way (seh.cpp). The handler only rewrites registers.
+  **The trap flag** crosses a system call as on Windows: the entry runs without it, the exit's `popfq` puts it
+  back, the CPU traps at the final jump (`tt_sud_step_jmp1-3`) and the fault handler reports the single step at
+  the address the call returns to (rax the result, rcx = that address, r11 = the flags with TF). A step into a
+  stub's builtin (the program single-steps ntdll's stub) is turned into that same path with the stub's `ret`
+  (stub + 0x14) as the return. No cost without TF. 32-bit: a step ends at `call fs:[0xC0]` (not done).
+- **The calling thread's own context** (`Nt{Get,Set}ContextThread`, kernel32's wrappers; x86-64): the exports are
+  entries in `seh_asm.S` that capture the caller's frame (`tt_self_context`). Get reports it as the return from
+  the system call (Rip = the stub's `ret` or the address after the program's `syscall`, Rsp = the return slot, the
+  non-volatile registers). Set decides by the parts asked for: none succeeds and changes nothing; debug registers
+  are perf breakpoints; control, integer (non-volatile only, a system call frame) and floating point go into the
+  frame and the call leaves through it (`tt_self_context_leave`, rax = STATUS_SUCCESS). Segments and XSTATE are
+  accepted and ignored. 32-bit: no frame, those parts stay ERROR_NOT_SUPPORTED.
 - **Stubs**: ntdll's `Nt`/`Zw` exports (x86-64; imports, GetProcAddress and the export directory agree) are
   32-byte stubs after the thunks, one per number (unimplemented ones too, exported, so sorting the Zw exports by
   address gives the numbers), with Windows' bytes up to `syscall; ret`;
@@ -288,6 +300,16 @@ A complete x64 SEH implementation:
   unreadable stack, stays a host crash). A leaf walk ends at a return address that is not the
   program's, so a walk never scans the stack. The handlers read the faulting code and stack only fault-safe (`tt_peek_u16`,
   `tt_peek_word`): an execute fault's pc is unreadable.
+- **Traps by their vector, as Windows names them** (`seh_diag.h`): #DB (TF, ICEBP, a debug register) is a single
+  step after the instruction, #BP a breakpoint one byte back; `int 2d` the debug service (STATUS_BREAKPOINT 3
+  bytes on, context 2 bytes on, one parameter rax; in 64-bit code rax 1/3/4/5 raise nothing), `int 2c`
+  STATUS_ASSERTION_FAILURE, `int 29` fast fail, `int 2e` a system call, any other `int n` and #GP/#SS/#NP an
+  access violation { 0, -1 }; #OF STATUS_INTEGER_OVERFLOW, #BR STATUS_ARRAY_BOUNDS_EXCEEDED; #AC
+  raises nothing (EFLAGS.AC goes off and the access runs, Windows has no user-mode alignment checks; the 32-bit
+  runtime does not intercept `int 0x80`). Not decoded: #DE is always a divide by zero (32-bit Windows tells an overflowing
+  idiv apart), an x87/SSE denormal operand comes as underflow, a bad LOCK prefix as illegal instruction.
+- A handler's "continue execution" goes through ntdll's `NtContinue` stub (as `KiUserExceptionDispatcher`), so
+  a program that rewrote the stub sees it.
 
 Limitation: an exception thrown from a WndProc called by `DispatchMessage` cannot unwind
 *through* `DispatchMessage` to a handler further up. Fixing it means teaching the unwinder
@@ -324,7 +346,7 @@ Titania process without ptrace: the debuggee reports its own events.
   and EXCEPTION_BREAKPOINT; a context with TF or RF resumes through `iret`. DR0-DR3/DR7 are
   `perf_event_open` breakpoints (no root; `perf_event_paranoid` <= 2) that deliver SIGTRAP to the
   thread, with DR6 rebuilt from the event. A step that enters Titania's own code ends there
-  (the next exception is reported at the program's next trap).
+  (the next exception is reported at the program's next trap), except across a system call (see Direct system calls).
 - **Minidumps.** `MiniDumpWriteDump` of another process (same architecture) reads its threads
   through the broker (`HB_TTHREAD`), its modules from `PEB->Ldr` and its stacks with
   `ReadProcessMemory`; `ClientPointers` exception pointers are read from the dumped process.
