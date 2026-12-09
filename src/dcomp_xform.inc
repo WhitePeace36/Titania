@@ -11,8 +11,9 @@ struct Animation final : Obj<IDCompAnimation> {
     {
         if (!isfinite(at) || !isfinite(a) || !isfinite(b) || !isfinite(d) || !isfinite(e) || at < 0) return E_INVALIDARG;
         Lock l;
-        /* in ascending order, nothing after the end; a repeat needs something before it to repeat */
-        if (!c->segs.empty() && (at <= c->segs.back().at || c->segs.back().kind == Curve::END)) return E_INVALIDARG;
+        /* in ascending order, nothing after the end, which may cut the last one to nothing (an animation of length 0); a
+         * repeat needs something before it to repeat */
+        if (!c->segs.empty() && (at < c->segs.back().at || (at == c->segs.back().at && kind != Curve::END) || c->segs.back().kind == Curve::END)) return E_INVALIDARG;
         if (kind == Curve::REPEAT && (c->segs.empty() || a <= 0 || a > at)) return E_INVALIDARG;
         edit().segs.push_back({ at, kind, { a, b, d, e } });
         return S_OK;

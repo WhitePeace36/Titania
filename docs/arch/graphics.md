@@ -467,11 +467,19 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   (as documented). It begins with the frame of the Commit that first shows it (or at `SetAbsoluteBeginTime`); before
   its first segment the property stays what it was. A compose evaluates the scene for the next frame of
   `GetFrameStatistics`' clock and notes when a value changes next (constant segments need no compose).
+- Locks (`Ctx` in `src/dcomp.cpp`): a device's immediate context (entered while its multithread protection is on)
+  before dcomp's lock, on every path that needs both: Commit, Present, the animator, surfaces, Scroll. A thread never
+  waits for another one's present with a context entered, except for 2 ms when it lets a waiting thread go first. What
+  the program can still knot up (two devices' contexts in opposite orders, the protection switched while its threads
+  are in here) is written there.
 - The animator (`src/dcomp_animator.inc`, reasoning there): a thread that composes the moving targets once per vblank,
-  skipping frames the program's own presents composed. It exists only while something moves. It needs
-  `ID3D11Multithread` protection, which the first animated Commit or Present turns on and leaves on; it enters the
-  context, then only tries dcomp's lock. Devices made `D3D11_CREATE_DEVICE_SINGLETHREADED`, programs that turn the
-  protection off and D3D12 swapchains have no animator: the value of the moment at each Commit and Present.
+  skipping frames the program's own presents composed. It exists only while something moves, and sleeps while all of
+  them wait (a time to come, a minimized window: `send_size_move` wakes it). It needs `ID3D11Multithread`
+  protection, which the first animated Commit or Present turns on and leaves on; it enters the context, then only tries
+  dcomp's lock, and presents before it leaves the context. Devices made `D3D11_CREATE_DEVICE_SINGLETHREADED`, programs
+  that turn the protection off (until they turn it on again) and D3D12 swapchains have no animator: the value of the
+  moment at each Commit and Present. An occlusion or statistics query the program has open counts its quads.
+- A target the program releases leaves its window, root and contents at once; threads that hold it free the memory.
 - Test hook: `TitaniaDcompTest` (with `TITANIA_TEST_HOOKS=1`) keeps a copy of each composed frame and reads its pixels.
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).
 - Surface factories make surfaces of another D3D11 device for the same composition device. A target composes the

@@ -2,7 +2,7 @@
 """src/dcomp_general.inc: dcomp.cpp's second shader pair, for items the plain quad (src/dcomp_quad.inc) cannot draw:
 rounded clips, clips of rotated visuals and perspective. Needs vkd3d-compiler (vkd3d); run it after changing the
 HLSL below:  python3 gen/gen_dcomp_shaders.py
-The constants are written by dcomp.cpp's draw_general()."""
+The constants are written by dcomp.cpp's set_shaders()."""
 import os, subprocess, tempfile
 
 HLSL = """

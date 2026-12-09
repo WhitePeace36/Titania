@@ -18,7 +18,8 @@
  * The hook goes in when a running program loads dcomp.dll (Godot makes its swapchain before its DComp device), else
  * at the first DComp device (a load-time import: Chromium and ANGLE make the device first). D3D12 command
  * queues get a swapchain of their own (D12: copied into a window swapchain of the queue's). Composing uses the content device's immediate context: Commit
- * on the rendering thread, or with multithread protection on (ID3D11Multithread), as for any D3D11 use.
+ * on the rendering thread, or with multithread protection on (ID3D11Multithread), as for any D3D11 use. Lock order: the
+ * context before our own lock, always (Ctx, which also says what that cannot cover).
  * Composition (below, "composition"): a Commit takes a snapshot of its targets' trees (Scene), which is what every
  * compose until the next Commit shows; the pixels of surfaces are not part of it (EndDraw's are shown by any
  * compose). Transforms (matrices and objects, 2D and 3D, dcomp_xform.inc) and offsets, rectangle clips (an
@@ -345,6 +346,46 @@ pthread_mutex_t lock;
 pthread_once_t lock_once = PTHREAD_ONCE_INIT;
 void lock_init(void) { pthread_mutexattr_t a; pthread_mutexattr_init(&a); pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE); pthread_mutex_init(&lock, &a); }
 struct Lock { Lock() { pthread_once(&lock_once, lock_init); pthread_mutex_lock(&lock); } ~Lock() { pthread_mutex_unlock(&lock); } };
+pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;   /* a target's present is over (Target::presenting) */
+struct timespec in_ms(int ms) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); t.tv_nsec += ms * 1000000L; t.tv_sec += t.tv_nsec / 1000000000; t.tv_nsec %= 1000000000; return t; }
+
+/* A D3D11 device's immediate context, entered (ID3D11Multithread) while its protection is on: what we do there is one
+ * piece for the program's other threads, and leaves their pipeline state alone. Without protection the program has only
+ * this thread in it.
+ * Lock order: the context, then the lock above. A thread of the program may hold the context (Enter) whenever it calls
+ * us, so whoever holds the lock must not wait for a context: every path that needs both makes a Ctx first. No path has
+ * two contexts, and none waits for another thread's present (idle_cv) with a Ctx. What is left to the program:
+ * - It holds one device's context and calls us for content of another one, and another thread the other way round.
+ * - It turns the protection on while another of its threads is in here without it (D3D11 asks for that switch before
+ *   the threads start). The animator never waits for the lock with a context held, so it is in no such knot.
+ * - It switches between our look at the protection and the Enter or Leave next to it (a few instructions). */
+TT_GUID(IID_ID3D11Multithread, 0x9b7e4e00, 0x342c, 0x4106, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0);
+enum { MT_Enter = 3, MT_Leave = 4, MT_SetMultithreadProtected = 5, MT_GetMultithreadProtected = 6 };
+struct Ctx {
+    void *ctx = NULL, *mt = NULL;   /* referenced; NULL without a device */
+    bool in = false;
+    explicit Ctx(void *dev)
+    {
+        if (dev) vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
+        if (ctx) qi(ctx, IID_ID3D11Multithread, &mt);
+        in = is_protected();
+        if (in) vf<void (WINAPI *)(void *)>(mt, MT_Enter)(mt);
+    }
+    Ctx(const Ctx &) = delete;
+    ~Ctx()
+    {
+        if (in) {
+            /* switched off meanwhile: Leave would do nothing then (DXVK) and the context stay ours for good */
+            bool off = !is_protected();
+            if (off) protect(TRUE);
+            vf<void (WINAPI *)(void *)>(mt, MT_Leave)(mt);
+            if (off) protect(FALSE);
+        }
+        rel(mt); rel(ctx);
+    }
+    bool is_protected() const { return mt && vf<BOOL (WINAPI *)(void *)>(mt, MT_GetMultithreadProtected)(mt); }
+    void protect(BOOL on) { vf<BOOL (WINAPI *)(void *, BOOL)>(mt, MT_SetMultithreadProtected)(mt, on); }
+};
 
 struct Core;
 struct Visual;
@@ -354,6 +395,7 @@ void pipe_free(Pipe *p);
 struct Surface;
 struct RectClip;
 std::vector<Target *> targets;   /* live ones, every device's */
+void wake_animator();
 
 /* ------------------------------------------------------------------ composition swapchains
  * IDXGIFactory2::CreateSwapChainForComposition with a D3D11 device makes one of these (dxgi.dll is DXVK's,
@@ -375,7 +417,7 @@ constexpr HRESULT DXGI_ERROR_NOT_FOUND_ = (HRESULT)0x887A0002;
 constexpr HRESULT DXGI_ERROR_FRAME_STATISTICS_DISJOINT_ = (HRESULT)0x887A000B;
 constexpr HRESULT DXGI_ERROR_WAS_STILL_DRAWING_ = (HRESULT)0x887A000A;
 struct SwapChain;
-bool compose_showing(SwapChain *sc, UINT sync, bool nowait);
+void compose_showing(SwapChain *sc, UINT sync, bool nowait);
 /* a composition swapchain of a D3D12 command queue (VKD3D-Proton): its buffers are resources of ours on the
  * queue's device; a present copies the current one, on the program's queue, into a window swapchain (made through
  * dxgi.dll for that queue: VKD3D-Proton's) on the window of the target that shows it, at the visual's offset
@@ -484,10 +526,10 @@ struct SwapChain final : IDXGISwapChain4_ {
         if (d12) return d12_present(this, sync, flags);
         bool nowait = flags & 8 /* DXGI_PRESENT_DO_NOT_WAIT */;
         if (nowait && shown_busy(this)) return DXGI_ERROR_WAS_STILL_DRAWING_;   /* a window it is shown in is being presented by another thread: it would wait */
-        void *ctx = NULL;
-        vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
-        if (!ctx) return DXGI_ERROR_INVALID_CALL_;
         {
+            Ctx c(dev);
+            void *ctx = c.ctx;
+            if (!ctx) return DXGI_ERROR_INVALID_CALL_;
             Lock l;
             /* only what the program says it changed, where it says so; everything at the first present */
             if (p && p->ndirty && p->dirty && presents) {
@@ -502,7 +544,6 @@ struct SwapChain final : IDXGISwapChain4_ {
             } else vf<void (WINAPI *)(void *, void *, void *)>(ctx, CTX_CopyResource)(ctx, front, back);
             presents++;
         }
-        rel(ctx);
         compose_showing(this, sync, nowait);   /* (a target that turned busy since the check above: composed by its presenter) */
         if (waitable) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(waitable, 1, NULL);
         return S_OK;
@@ -956,32 +997,26 @@ struct Surface final : Obj<IDCompVirtualSurface> {
     HRESULT WINAPI Trim(const RECT *rects, UINT n) override { return !rects && n ? E_INVALIDARG : S_OK; }   /* the memory stays (it is one texture) */
 };
 /* a D3D11 texture for a surface (copied from `from` where both have pixels) */
-void *make_texture(void *d3d, UINT w, UINT h, UINT fmt, void *from)
+void *make_texture(void *d3d, void *ctx, UINT w, UINT h, UINT fmt, void *from)
 {
-    TexDesc d = { w, h, 1, 1, fmt, 1, 0, 0 /* DEFAULT */, 0x20 | 0x8 /* RENDER_TARGET | SHADER_RESOURCE */, 0, 0 };
-    void *t = NULL;
-    if (vf<HRESULT (WINAPI *)(void *, const TexDesc *, const void *, void **)>(d3d, DEV_CreateTexture2D)(d3d, &d, NULL, &t) < 0) return NULL;
-    void *ctx = NULL;
-    vf<void (WINAPI *)(void *, void **)>(d3d, DEV_GetImmediateContext)(d3d, &ctx);
-    if (ctx) {
-        float zero[4] = { 0, 0, 0, 0 };
-        void *rtv = NULL;
-        if (vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(d3d, DEV_CreateRenderTargetView)(d3d, t, NULL, &rtv) >= 0) {
-            vf<void (WINAPI *)(void *, void *, const float *)>(ctx, CTX_ClearRenderTargetView)(ctx, rtv, zero);   /* transparent at first */
-            rel(rtv);
-        }
-        if (from) {
-            TexDesc o; vf<void (WINAPI *)(void *, TexDesc *)>(from, TEX_GetDesc)(from, &o);
-            Box b = { 0, 0, 0, std::min(o.w, w), std::min(o.h, h), 1 };
-            vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, t, 0, 0, 0, 0, from, 0, &b);
-        }
-        rel(ctx);
+    void *t = sc_texture(d3d, w, h, fmt, 0), *rtv = NULL;
+    if (!t || !ctx) return t;
+    float zero[4] = { 0, 0, 0, 0 };
+    if (vf<HRESULT (WINAPI *)(void *, void *, const void *, void **)>(d3d, DEV_CreateRenderTargetView)(d3d, t, NULL, &rtv) >= 0) {
+        vf<void (WINAPI *)(void *, void *, const float *)>(ctx, CTX_ClearRenderTargetView)(ctx, rtv, zero);   /* transparent at first */
+        rel(rtv);
+    }
+    if (from) {
+        TexDesc o; vf<void (WINAPI *)(void *, TexDesc *)>(from, TEX_GetDesc)(from, &o);
+        Box b = { 0, 0, 0, std::min(o.w, w), std::min(o.h, h), 1 };
+        vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion)(ctx, t, 0, 0, 0, 0, from, 0, &b);
     }
     return t;
 }
 /* the pixels of scroll (NULL: all) moved by dx, dy, as far as they land in clip (NULL: the surface); the others stay */
 HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int dy)
 {
+    Ctx c(d3d);
     Lock l;
     if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     const int64_t W = w, H = h;
@@ -992,14 +1027,13 @@ HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int
     if (l0 >= r0 || t0 >= b0 || (!dx && !dy) || !tex) return S_OK;
     /* D3D11 has no copy within one texture whose parts overlap: over another one */
     UINT cw = (UINT)(r0 - l0), ch = (UINT)(b0 - t0);
-    void *tmp = sc_texture(d3d, cw, ch, fmt, 0), *ctx = NULL;
+    void *tmp = sc_texture(d3d, cw, ch, fmt, 0), *ctx = c.ctx;
     if (!tmp) return E_OUTOFMEMORY;
-    vf<void (WINAPI *)(void *, void **)>(d3d, DEV_GetImmediateContext)(d3d, &ctx);
     auto copy = vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion);
     Box from = { (UINT)(l0 - dx), (UINT)(t0 - dy), 0, (UINT)(r0 - dx), (UINT)(b0 - dy), 1 }, all = { 0, 0, 0, cw, ch, 1 };
     copy(ctx, tmp, 0, 0, 0, 0, tex, 0, &from);
     copy(ctx, tex, 0, (UINT)l0, (UINT)t0, 0, tmp, 0, &all);
-    rel(ctx); rel(tmp);
+    rel(tmp);
     touch();
     return S_OK;
 }
@@ -1023,12 +1057,13 @@ HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
 }
 HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
 {
+    Ctx c(d3d);
     Lock l; touch();
     if (!virt) return E_NOTIMPL;
     if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     if (nw > 16384 || nh > 16384) return E_INVALIDARG;
     if (nw == w && nh == h) return S_OK;
-    void *t = nw && nh ? make_texture(d3d, nw, nh, fmt, tex) : NULL;
+    void *t = nw && nh ? make_texture(d3d, c.ctx, nw, nh, fmt, tex) : NULL;
     if (nw && nh && !t) return E_OUTOFMEMORY;
     rel(tex); tex = t; w = nw; h = nh;
     return S_OK;
@@ -1190,28 +1225,44 @@ struct Target final : Obj<IDCompTarget> {
      * chain out, cleared under the lock after its Present; others wait (idle_cv). pending: a compose that could not
      * wait (DO_NOT_WAIT, or the wait timed out), done by the presenting thread after its present. */
     bool presenting = false, pending = false;
-    /* the animator (below): composes while something moves. mt: chain_dev's ID3D11Multithread once it may, mt_no: it may not */
-    void *mt = NULL; bool mt_no = false, by_animator = false;   /* by_animator: presenting, and it is the one */
+    int claims = 0; pthread_t last = {};   /* threads that wait to compose it or are on their way to the context; who presented it last */
+    /* the animator (dcomp_animator.inc): whether it may use the device adev (referenced). ASK: not asked yet, OFF: the
+     * program turned the protection off, so it is the one to turn it on again */
+    void *adev = NULL; enum { NEVER, ASK, OFF, YES } may = NEVER;
+    bool by_animator = false;   /* presenting, and the animator is */
     int64_t frame = 0;     /* the frame (its time, QPC) last composed with animated values */
     int64_t presented = 0; bool steady = false;   /* the same of the program's last Present, and whether it presents every frame (the animator then has nothing to do) */
     LONG in_present = 0;   /* presents of chain under way (test hook: never more than one) */
+    /* Threads that found it in `targets` (under the lock) and go on without the lock hold it (holds). They are no COM
+     * references: the program's last Release takes it off its window, its root and its contents at once (dead), and the last
+     * hold frees the memory. */
+    int holds = 0; bool dead = false;
     using Obj::Obj;
-    /* (under the lock) a reference for a thread that found it in `targets`; false: its last one is gone and destroy() waits for the lock */
-    bool hold()
+    void drop() { if (!--holds && dead) { close(); delete this; } }   /* under the lock */
+    void close()
     {
-        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
-        while (r > 0) if (__atomic_compare_exchange_n(&refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
-        return false;
+        for (void **o : { &adev, &rtv, &bb, &chain, &chain_dev }) { rel(*o); *o = NULL; }
+        pipe_free(pipe); pipe = NULL;
+        scene = Scene();
     }
     void destroy() override
     {
         Lock l;
+        dead = true;
         targets.erase(std::remove(targets.begin(), targets.end(), this), targets.end());
         if (root) { root->target = NULL; root->Release(); }
-        rel(mt); rel(rtv); rel(bb); rel(chain); rel(chain_dev);
-        pipe_free(pipe);
-        delete this;
+        wake_animator();   /* (nothing left to do for it, maybe) */
+        /* the window's next target makes its own swapchain there: this one goes first. (A hold of its own: the wait lets
+         * go of the lock, and so the last other hold could free it meanwhile.) */
+        holds++;
+        struct timespec until = presenting ? in_ms(500) : timespec{};
+        while (presenting && !pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &until)) {}
+        if (!presenting) close();
+        drop();
     }
+    /* the D3D11 device of what it shows, referenced; NULL: nothing yet. (The first content's; compose finds out if another's
+     * is the first one visible.) */
+    void *device() const;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionTarget }); }
     HRESULT WINAPI SetRoot(IDCompVisual *v) override
     {
@@ -1421,6 +1472,7 @@ void place_clip(Scene &s, Node &n)
 {
     float c[12];
     memcpy(c, n.clip, sizeof c);
+    if (!(c[0] < c[2] && c[1] < c[3])) { n.cut = { 0, 0, 0, 0 }; return; }   /* (the bounds below would turn a reversed one round) */
     n.cut = isect(n.cut, bounds(n.g, { c[0], c[1], c[2], c[3] }));
     if (n.cut.right <= n.cut.left || n.cut.bottom <= n.cut.top) return;
     bool round = false;
@@ -1506,6 +1558,18 @@ void advance(Scene &s, int64_t t)
         for (const Val &v : o.clip) s.next = std::min(s.next, v.moves(t));
     }
     place(s);
+}
+void *Target::device() const
+{
+    void *d = chain_dev;
+    for (size_t i = 0; !d && i < scene.nodes.size(); i++) {
+        const Node &n = scene.nodes[i];
+        if (!n.content || n.content_handle) continue;
+        if (!n.content_sc) d = static_cast<Surface *>(ours<IDCompVirtualSurface>(n.content))->d3d;
+        else if (SwapChain *sc = as_swapchain(n.content)) d = sc->dev;   /* (D3D12: none) */
+    }
+    ref(d);
+    return d;
 }
 /* what drawing an item needs, made once per target device */
 struct Pipe { void *dev, *ctx1, *state, *vs, *ps, *cb, *gvs, *gps, *gcb, *blend, *noblend, *rast, *linear, *point; void *scratch; TexDesc sd; bool ok;
@@ -1630,8 +1694,8 @@ bool target_chain(Target *t, void *dev)
     UINT cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)), ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top));
     if (!cw || !ch) return false;
     if (t->chain && t->chain_dev != dev) {
-        rel(t->mt); rel(t->rtv); rel(t->bb); rel(t->chain); rel(t->chain_dev);
-        t->mt = t->rtv = t->bb = t->chain = t->chain_dev = NULL; t->mt_no = false;
+        rel(t->rtv); rel(t->bb); rel(t->chain); rel(t->chain_dev);
+        t->rtv = t->bb = t->chain = t->chain_dev = NULL;
         pipe_free(t->pipe); t->pipe = NULL;
     }
     if (!t->chain) {
@@ -1674,15 +1738,22 @@ void capture(void *dev, void *ctx, Target *t)
 /* its pixel (BGRA as 0xAARRGGBB), -1: none */
 int64_t shot_pixel(UINT x, UINT y)
 {
-    if (!shot || x >= shot_w || y >= shot_h) return -1;
-    void *ctx = NULL;
-    struct { uint8_t *p; UINT row, depth; } m = {};
-    uint32_t v = 0;
-    vf<void (WINAPI *)(void *, void **)>(shot_dev, DEV_GetImmediateContext)(shot_dev, &ctx);
-    HRESULT hr = vf<HRESULT (WINAPI *)(void *, void *, UINT, UINT, UINT, void *)>(ctx, CTX_Map)(ctx, shot, 0, 1 /* READ */, 0, &m);
-    if (hr >= 0) { memcpy(&v, m.p + (size_t)y * m.row + x * 4, 4); vf<void (WINAPI *)(void *, void *, UINT)>(ctx, CTX_Unmap)(ctx, shot, 0); }
-    rel(ctx);
-    return hr >= 0 ? (int64_t)v : -1;
+    void *dev;
+    { Lock l; dev = shot ? shot_dev : NULL; ref(dev); }
+    int64_t r = -1;
+    {
+        Ctx c(dev);
+        Lock l;
+        struct { uint8_t *p; UINT row, depth; } m = {};
+        uint32_t v = 0;
+        if (c.ctx && shot && shot_dev == dev && x < shot_w && y < shot_h && vf<HRESULT (WINAPI *)(void *, void *, UINT, UINT, UINT, void *)>(c.ctx, CTX_Map)(c.ctx, shot, 0, 1 /* READ */, 0, &m) >= 0) {
+            memcpy(&v, m.p + (size_t)y * m.row + x * 4, 4);
+            vf<void (WINAPI *)(void *, void *, UINT)>(c.ctx, CTX_Unmap)(c.ctx, shot, 0);
+            r = v;
+        }
+    }
+    rel(dev);
+    return r;
 }
 uint64_t composed, drawn, d12_made;   /* frames composed, items drawn as quads, D3D12 window swapchains made (test hook) */
 bool unscaled(const Hom &h) { return h.m[0][0] == 1 && h.m[1][1] == 1 && h.m[0][1] == 0 && h.m[1][0] == 0 && is_affine(h); }
@@ -1794,109 +1865,141 @@ void draw_items(Target *t, void *dev, void *ctx, std::vector<Item> &items)
     if (layer >= 0) layer_switch(t, ctx, layers, layer, -1);   /* (our state is in place: an item was drawn) */
     if (prev) { vf<void (WINAPI *)(void *, void *, void **)>(t->pipe->ctx1, CTX1_SwapDeviceContextState)(t->pipe->ctx1, prev, NULL); rel(prev); }
 }
-void animate(Target *t);
-/* under the lock, t not presenting: t's tree into its swapchain; the swapchain to present (referenced, outside the
- * lock: its present may wait for a refresh, review 107 M3), NULL: nothing composed (t stays as it was). A tree
- * that became empty (or shows nothing) is cleared once (review 107 R-L6). */
-void *compose(Target *t, bool animator = false)
+/* t's tree, at the next frame's time, into its swapchain (made when there is none), under the lock and with dev's context c:
+ * the swapchain, referenced, for the caller to present outside the lock (it may wait for a refresh, review 107 M3); t is
+ * `presenting` from now on. NULL: nothing composed, t stays as it was; *other: because its content is of that device
+ * (referenced). A tree that became empty (or shows nothing) is cleared once (review 107 R-L6). */
+void *compose_with(Target *t, void *dev, const Ctx &c, void **other)
 {
     if (t->scene.nodes.empty() && !t->chain) return NULL;
     int64_t frame = t->scene.next != never ? next_frame() : 0;
     if (frame) advance(t->scene, frame);
     std::vector<Item> items;
-    void *dev = NULL, *out = NULL;
+    void *d = NULL, *out = NULL;
     bool busy = false;
-    collect(t->scene, items, &dev, &busy);
-    if (!busy && !dev && t->chain) { dev = t->chain_dev; ref(dev); }
-    if (animator && dev && dev != t->chain_dev) {   /* content of a device it was not let into: the program's next Commit or Present composes */
-        rel(t->mt); t->mt = NULL;
-        busy = true;
-    }
+    collect(t->scene, items, &d, &busy);
+    if (!d && t->chain) { d = t->chain_dev; ref(d); }
+    bool mine = !busy && d == dev && c.ctx;
     if (busy) TT_TRACE("dcomp: target %p: a surface is being drawn, composed at the next commit\n", (void *)t);
-    if (!busy && dev && target_chain(t, dev)) {
-        void *ctx = NULL;
-        vf<void (WINAPI *)(void *, void **)>(dev, DEV_GetImmediateContext)(dev, &ctx);
-        if (ctx) {
-            float black[4] = { 0, 0, 0, 1 };
-            vf<void (WINAPI *)(void *, void *, const float *)>(ctx, CTX_ClearRenderTargetView)(ctx, t->rtv, black);
-            draw_items(t, dev, ctx, items);
-            out = t->chain; ref(out);
-            t->composed_gen = t->scene_gen;
-            t->frame = frame;
-            if (capturing) capture(dev, ctx, t);
-            composed++;
-        }
-        rel(ctx);
+    else if (d && d != dev) { *other = d; d = NULL; }
+    else if (mine && target_chain(t, dev)) {
+        float black[4] = { 0, 0, 0, 1 };
+        vf<void (WINAPI *)(void *, void *, const float *)>(c.ctx, CTX_ClearRenderTargetView)(c.ctx, t->rtv, black);
+        draw_items(t, dev, c.ctx, items);
+        out = t->chain; ref(out);
+        t->presenting = true;
+        t->composed_gen = t->scene_gen;
+        t->frame = frame;
+        if (capturing) capture(dev, c.ctx, t);
+        composed++;
     }
+    /* what an animation came to is still to be shown: at the next frame, or (no size, no swapchain) some later one */
+    if (frame && !out && busy) t->scene.next = std::min(t->scene.next, frame);
+    else if (frame && !out && mine) t->scene.next = frame + 2500000;
     for (Item &it : items) rel(it.tex);
-    rel(dev);
-    if (out && !animator && t->scene.next != never) animate(t);
+    rel(d);
     return out;
 }
-/* one compose + present per target at a time (review 107 R-M2): a second thread composing, presenting or resizing
+void animate(Target *t, void *dev, Ctx &c);
+/* One compose + present per target at a time (review 107 R-M2): a second thread composing, presenting or resizing
  * the same target waits for the first one's present (so frames reach the window in order and nobody draws into or
- * resizes a chain being presented), up to 0.5 s (a present that hangs); one that cannot wait leaves its compose to
- * the presenting thread (pending): deferred, not dropped. */
-pthread_cond_t idle_cv = PTHREAD_COND_INITIALIZER;
+ * resizes a chain being presented), up to 0.5 s (a present that hangs, or one that waits for the context this thread
+ * has entered); one that cannot wait leaves its compose to the presenting thread (pending): deferred, not dropped. The
+ * animator is waited for in any case: it presents with the context entered, so this thread has not, and it is quick.
+ * The thread that presented last lets one that waits (claims) go first: else one that presents all the time is always
+ * back before the other one woke up. But only for 2 ms: that one may be waiting for the context this thread entered. */
 uint64_t waited, overlaps;   /* test hook: waits for another thread's present; presents of one target at once (must stay 0) */
-struct Out { Target *t; void *chain; };
-/* every content of t is of the device the animator was let into */
-bool animator_can(Target *t)
-{
-    for (const Node &n : t->scene.nodes) {
-        if (!n.content || n.content_handle) continue;
-        void *d = n.content_sc ? as_swapchain(n.content)->dev : static_cast<Surface *>(ours<IDCompVirtualSurface>(n.content))->d3d;
-        if (d != t->chain_dev) return false;
-    }
-    return true;
-}
-/* under the lock, held once (the wait releases it): the targets pick() chooses, composed */
-template <class P> std::vector<Out> compose_targets(P pick, bool nowait, bool commit = false)
-{
-    std::vector<Target *> v;
-    struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_nsec += 500000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
-    for (bool counted = false;;) {
-        v.clear();   /* again after every wait: targets may have gone (destroyed) or changed meanwhile */
-        bool busy = false;
-        for (Target *t : targets) if (pick(t)) { v.push_back(t); busy |= t->presenting && !(commit && t->by_animator && animator_can(t)); }   /* (a Commit leaves it to the animator) */
-        if (!busy || nowait) break;
-        if (!counted) { waited++; counted = true; }
-        if (pthread_cond_timedwait(&idle_cv, &lock, &dl)) break;
-    }
-    std::vector<Out> out;
-    for (Target *t : v) {
-        if (t->presenting) { t->pending = true; continue; }
-        if (!t->hold()) continue;
-        if (void *c = compose(t)) { t->presenting = true; out.push_back({ t, c }); }
-        else t->Release();
-    }
-    return out;
-}
+struct Ask { UINT sync; bool nowait, present; };   /* present: for a swapchain's Present, not a Commit */
 void present_chain(Target *t, void *chain, UINT sync)
 {
     if (__atomic_add_fetch(&t->in_present, 1, __ATOMIC_ACQ_REL) > 1) __atomic_add_fetch(&overlaps, 1, __ATOMIC_RELAXED);
     vf<HRESULT (WINAPI *)(void *, UINT, UINT)>(chain, SC_Present)(chain, sync, 0);
     __atomic_sub_fetch(&t->in_present, 1, __ATOMIC_ACQ_REL);
 }
-void start_animator();
-bool animator_wanted;   /* compose found something animated and no animator runs */
-/* outside the lock: the composed chains presented, the program's sync interval for the first only (one wait for a
- * refresh, review 107 R-L8); then each target is free again, or composed again if a compose was left to it */
-void present_targets(std::vector<Out> &out, UINT sync)
+/* t, claimed, composed on this thread of the program if pick() still wants it; dev: t->device(), released here. *busy: another
+ * thread presents it, try again after its present */
+template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, bool late, bool *busy)
 {
-    for (Out &o : out) {
-        void *c = o.chain;
-        for (int n = 0; c; n++) {
-            present_chain(o.t, c, sync);
-            sync = 0;
-            rel(c); c = NULL;
+    *busy = false;
+    bool claimed = true;
+    for (;;) {
+        void *out = NULL, *other = NULL;
+        {
+            Ctx c(dev);
             Lock l;
-            o.t->presenting = false;
-            if (o.t->pending && n < 8) { o.t->pending = false; if ((c = compose(o.t))) o.t->presenting = true; }
-            if (!c) pthread_cond_broadcast(&idle_cv);
+            if (claimed) { claimed = false; t->claims--; pthread_cond_broadcast(&idle_cv); }
+            if (t->dead || !pick(t)) {}
+            else if (!t->presenting) {
+                out = compose_with(t, dev, c, &other);
+                if (out) t->last = pthread_self();
+                if (out && a.present && t->frame) {
+                    FrameStats st;
+                    core_stats(&st);
+                    t->steady = t->frame - t->presented < (st.next - st.last) * 3 / 2;
+                    t->presented = t->frame;
+                }
+                if (!other && dev && t->scene.next != never) animate(t, dev, c);
+            } else if (late || (a.nowait && !t->by_animator)) t->pending = true;
+            else *busy = true;
         }
-        o.t->Release();
+        rel(dev);
+        if (!other) return out;
+        dev = other;
+    }
+}
+/* t, held, composed and presented; a compose that was left to this thread meanwhile too. false: nothing presented */
+template <class P> bool show(Target *t, P pick, const Ask &a)
+{
+    void *chain = NULL;
+    struct timespec until = {};
+    for (bool late = false, busy = true; busy;) {
+        void *dev;
+        {
+            Lock l;
+            if (t->claims && !a.nowait && pthread_equal(t->last, pthread_self())) {
+                struct timespec first = in_ms(2);
+                while (t->claims && !t->presenting && !t->dead && !pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &first)) {}
+            }
+            t->claims++;
+            while (t->presenting && !t->dead && !late && (!a.nowait || t->by_animator)) {
+                if (!until.tv_sec) { until = in_ms(500); waited++; }
+                late = pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &until) != 0;
+            }
+            dev = t->device();
+        }
+        chain = compose(t, dev, pick, a, late, &busy);
+    }
+    if (!chain) return false;
+    for (int n = 0; chain; n++) {
+        present_chain(t, chain, n ? 0 : a.sync);
+        rel(chain); chain = NULL;
+        void *dev = NULL;
+        bool again;
+        {
+            Lock l;
+            t->presenting = false;
+            pthread_cond_broadcast(&idle_cv);
+            again = t->pending && !t->dead && n < 8;
+            if (again) { t->pending = false; t->claims++; dev = t->device(); }
+        }
+        bool busy;
+        if (again) chain = compose(t, dev, [](Target *) { return true; }, { 0, true, false }, true, &busy);
+    }
+    return true;
+}
+/* outside the lock (a new thread runs the program's DllMain functions): what animate() wants done */
+void *pin_wanted; bool animator_wanted;
+void start_animator();
+/* the targets pick() chooses (asked under the lock), the program's sync interval for the first only (one wait for a
+ * refresh, review 107 R-L8) */
+template <class P> void show_targets(P pick, Ask a)
+{
+    std::vector<Target *> v;
+    { Lock l; for (Target *t : targets) if (pick(t)) { t->holds++; v.push_back(t); } }
+    for (Target *t : v) {
+        if (show(t, pick, a)) a.sync = 0;
+        Lock l;
+        t->drop();
     }
     if (__atomic_load_n(&animator_wanted, __ATOMIC_RELAXED)) start_animator();
 }
@@ -1907,26 +2010,13 @@ bool shown_busy(SwapChain *sc)
 {
     Lock l;
     tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
-    for (Target *t : targets) if (t->presenting && t->scene.shows(me)) return true;
+    for (Target *t : targets) if ((t->presenting || t->claims) && t->scene.shows(me)) return true;   /* (claims: another thread comes first) */
     return false;
 }
-bool compose_showing(SwapChain *sc, UINT sync, bool nowait)
+void compose_showing(SwapChain *sc, UINT sync, bool nowait)
 {
-    std::vector<Out> out;
-    {
-        Lock l;
-        tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
-        out = compose_targets([me](Target *t) { return t->scene.shows(me); }, nowait);
-        for (Out &o : out) {
-            if (!o.t->frame) continue;   /* nothing animated */
-            FrameStats st;
-            core_stats(&st);
-            o.t->steady = o.t->frame - o.t->presented < (st.next - st.last) * 3 / 2;
-            o.t->presented = o.t->frame;
-        }
-    }
-    present_targets(out, sync);
-    return true;
+    tt::IUnknown *me = static_cast<IDXGISwapChain4_ *>(sc);
+    show_targets([me](Target *t) { return t->scene.shows(me); }, { sync, nowait, true });
 }
 /* the client size of t's window differs from its chain's (resized with an unchanged tree: review 107 R-L6) */
 bool resized(Target *t)
@@ -2069,7 +2159,6 @@ HRESULT core_commit(Core *c)
 {
     static uint64_t snapshots;
     std::vector<Scene> old;   /* released after the lock: it may hold the last reference to a swapchain */
-    std::vector<Out> out;
     {
         Lock l;
         Begin begin;
@@ -2083,9 +2172,8 @@ HRESULT core_commit(Core *c)
             t->scene = std::move(s);
             t->scene_gen = c->gen;
         }
-        out = compose_targets([c](Target *t) { return t->core == c && (t->composed_gen != t->scene_gen || resized(t) || (t->scene.next != never && !t->mt)); }, false, true);
     }
-    present_targets(out, 0);
+    show_targets([c](Target *t) { return t->core == c && (t->composed_gen != t->scene_gen || resized(t) || (t->scene.next != never && t->may != Target::YES)); }, { 0, false, false });
     return S_OK;
 }
 int clock_monitor()
@@ -2137,8 +2225,8 @@ HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, b
     if (alpha > 3 || alpha == 2 /* STRAIGHT */) return E_INVALIDARG;
     if ((!virt && (!w || !h)) || w > 16384 || h > 16384) return E_INVALIDARG;
     if (!d3d) return E_INVALIDARG;   /* no rendering device was given to the device */
-    Lock l;
-    void *t = w && h ? make_texture(d3d, w, h, fmt, NULL) : NULL;
+    Ctx x(d3d);
+    void *t = w && h ? make_texture(d3d, x.ctx, w, h, fmt, NULL) : NULL;
     if (w && h && !t) return E_OUTOFMEMORY;
     Surface *s = new Surface(c);
     s->d3d = d3d; ref(d3d);
@@ -2207,16 +2295,18 @@ void tt_dcomp_attach(void)
     const char *env = getenv("TITANIA_DCOMP");
     if (!env || strcmp(env, "0")) pthread_once(&hook_once, install_factory_hook);
 }
+void tt_dcomp_window_changed(void) { wake_animator(); }
 
 /* test hook (TITANIA_TEST_HOOKS=1): 0: frames composed | items drawn << 32; 1, 2: see below; 3: keep a copy of each
- * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
+ * composed frame from now on, 4: no more, 6: no more but keep the last; 5: the animator's thread is there, 7: how often it looked what to do; 0x40000000 | y << 14 | x: a pixel of it; -3 without test hooks */
 static WINAPI int64_t tt_TitaniaDcompTest(int what)
 {
     const char *v = getenv("TITANIA_TEST_HOOKS");
     if (!v || v[0] != '1') return -3;
-    Lock l;
-    if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
     if (what & 0x40000000) return shot_pixel((UINT)what & 0x3FFF, (UINT)what >> 14 & 0x3FFF);
+    Lock l;
+    if (what == 7) return (int64_t)animator_turns;
+    if (what == 1) return (int64_t)(waited | __atomic_load_n(&overlaps, __ATOMIC_RELAXED) << 32);   /* waits for another present, overlapping presents */
     if (what == 5) return animator_runs;
     if (what == 3 || what == 4 || what == 6) { capturing = what == 3; if (what == 4) { rel(shot); shot = NULL; } return 0; }
     if (what >= 100) { __atomic_store_n(&d12_fail_at, what - 100, __ATOMIC_RELAXED); return 0; }

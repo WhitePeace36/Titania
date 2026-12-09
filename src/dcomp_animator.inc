@@ -1,129 +1,158 @@
 /* dcomp.cpp's animator: a thread that composes the targets in which something moves, once per frame of the clock
  * GetFrameStatistics shows. It is there only while a value moves (or will): started by the Commit or Present that
- * composed an animation, gone with the last one.
+ * composed an animation, gone with the last one. It sleeps while all of them wait: for a time to come, or for their
+ * window to be restored.
  *
  * Which thread may compose? A compose uses the content device's immediate context, which belongs to the program's
  * rendering thread. On Windows DWM composes in another process, so a program may animate and never call us again,
  * or draw at any moment: there is no thread of the program to borrow. Hence a thread of our own, made safe by
  * D3D11's own means: with ID3D11Multithread protection on, every context call takes the device's lock, and
- * Enter/Leave hold it over a whole compose, which leaves the program's pipeline state as it was.
+ * Enter/Leave hold it over a whole compose, which leaves the program's pipeline state as it was (an occlusion or
+ * pipeline statistics query the program has open counts our quads, though: D3D11 has no way to pause one).
  * - Who turns it on: the Commit or Present that composes the first animated frame. It uses the context itself just
  *   then, so the program has no other thread in it (or has the protection on already): nobody misses the change.
  *   It stays on (another Enter may be open when the animation ends) and costs a lock without contention per call.
+ *   Not covered: a program that calls Enter without protection, which does nothing, and has one open around that Commit.
+ *   Its Leave then counts, and may let go of the context while the animator has it.
  * - A device made D3D11_CREATE_DEVICE_SINGLETHREADED promised one thread for everything, reference counts
- *   included, and has no such lock: no animator. Nor when the program turns the protection off again. Its
- *   animations show the value of the moment at every Commit and Present of the program.
- * - Lock order: program threads take dcomp's lock and then the context's (a compose), or hold the context's (Enter) when
- *   they call Commit. So the animator enters the context first and only tries dcomp's lock; it never waits for one
- *   while it holds the other. */
-TT_GUID(IID_ID3D11Multithread, 0x9b7e4e00, 0x342c, 0x4106, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0);
-enum { DEV_GetCreationFlags = 38, MT_Enter = 3, MT_Leave = 4, MT_SetMultithreadProtected = 5, MT_GetMultithreadProtected = 6 };
-pthread_cond_t animator_cv = PTHREAD_COND_INITIALIZER;   /* an animation was added (it may be sleeping through a constant stretch) */
+ *   included, and has no such lock: no animator. Nor while the program has turned the protection off again (not covered:
+ *   the rest of the frame the animator is in just then). Such animations show the value of the moment at every Commit
+ *   and Present of the program.
+ * - Locks (Ctx): the context first, then dcomp's lock, which the animator only tries: it never waits for one while it
+ *   holds the other. It presents with the context still entered: a program thread that presents inside Enter/Leave can
+ *   then never meet a present of the animator's that waits for the context. (DXVK's Present takes the context anyway, and
+ *   without a sync interval it waits only for a GPU that is frames behind.) Nobody leaves work to the animator. */
+enum { DEV_GetCreationFlags = 38 };
 bool animator_runs;
-
-/* under the lock, on a thread of the program that just composed t: the animator goes on from here */
-void animate(Target *t)
+uint64_t animator_turns;      /* test hook */
+uint32_t animator_calls;      /* a futex, and not a condition variable: window code calls without our lock */
+void wake_animator()
 {
-    if (t->mt_no) return;
-    if (!t->mt) {
-        void *ctx = NULL;
-        bool single = vf<UINT (WINAPI *)(void *)>(t->chain_dev, DEV_GetCreationFlags)(t->chain_dev) & 1 /* D3D11_CREATE_DEVICE_SINGLETHREADED */;
-        if (!single) vf<void (WINAPI *)(void *, void **)>(t->chain_dev, DEV_GetImmediateContext)(t->chain_dev, &ctx);
-        if (ctx) qi(ctx, IID_ID3D11Multithread, &t->mt);
-        rel(ctx);
-        if (!t->mt) {
-            t->mt_no = true;
-            TT_TRACE("dcomp: target %p: a single-threaded D3D11 device: animations move at the program's commits and presents only\n", (void *)t);
-            return;
-        }
-        if (!vf<BOOL (WINAPI *)(void *)>(t->mt, MT_GetMultithreadProtected)(t->mt)) vf<BOOL (WINAPI *)(void *, BOOL)>(t->mt, MT_SetMultithreadProtected)(t->mt, TRUE);
+    if (!__atomic_load_n(&animator_runs, __ATOMIC_SEQ_CST)) return;
+    __atomic_add_fetch(&animator_calls, 1, __ATOMIC_SEQ_CST);
+    tt_futex_wake(&animator_calls, 1);
+}
+/* under the lock, on a thread of the program that composed t (or could not yet) with dev's context c: the animator goes on from here */
+void animate(Target *t, void *dev, Ctx &c)
+{
+    if (t->adev != dev) {
+        ref(dev); rel(t->adev); t->adev = dev;
+        bool single = vf<UINT (WINAPI *)(void *)>(dev, DEV_GetCreationFlags)(dev) & 1 /* D3D11_CREATE_DEVICE_SINGLETHREADED */;
+        t->may = single || !c.mt ? Target::NEVER : Target::ASK;
+        if (t->may == Target::NEVER) TT_TRACE("dcomp: target %p: a single-threaded D3D11 device: animations move at the program's commits and presents only\n", (void *)t);
     }
-    if (animator_runs) pthread_cond_signal(&animator_cv);
+    if (t->may == Target::ASK || (t->may == Target::OFF && c.is_protected())) {
+        if (!c.is_protected()) c.protect(TRUE);   /* (c itself did not enter and will not leave) */
+        t->may = Target::YES;
+        /* its thread may release the last reference after the program let go of d3d11.dll */
+        __atomic_store_n(&pin_wanted, *(void **)c.ctx, __ATOMIC_RELAXED);
+        __atomic_store_n(&animator_wanted, true, __ATOMIC_RELAXED);
+    }
+    if (t->may != Target::YES) return;
+    if (animator_runs) wake_animator();
     else __atomic_store_n(&animator_wanted, true, __ATOMIC_RELAXED);
 }
-/* the frame at time frame for t, unless somebody composed it already */
-void animator_show(Target *t, void *mt, int64_t frame, int64_t period)
+/* whether t's window can show anything; *gone: never again */
+bool has_size(Target *t, bool *gone)
 {
-    bool in = false;
-    for (int i = 0; i < 10 && !in; i++) {
+    tt_window *w = tt_window_get(t->hwnd);
+    *gone = !w || w->destroyed;
+    if (*gone || w->client.right <= w->client.left || w->client.bottom <= w->client.top) return false;
+    for (int i = 0; w && i < 64; i++, w = tt_window_get(w->parent)) if (w->minimized) return false;
+    return true;
+}
+/* the frame at time frame for t (held), unless somebody composed it already; dev: the device the animator may use for it */
+void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
+{
+    void *chain = NULL, *other = NULL;
+    for (int i = 0; i < 10; i++) {   /* (not then: the program composes all the time, and those frames are animated too) */
         if (i) usleep(200);
-        if (!vf<BOOL (WINAPI *)(void *)>(mt, MT_GetMultithreadProtected)(mt)) {
-            Lock l;
-            if (t->mt == mt) { rel(t->mt); t->mt = NULL; t->mt_no = true; }
-            TT_TRACE("dcomp: target %p: the program turned multithread protection off: animations move at its commits and presents only\n", (void *)t);
-            return;
+        Ctx c(dev);
+        if (c.in && pthread_mutex_trylock(&lock)) continue;
+        if (c.in) {
+            bool driven = t->steady && t->presented > frame - period * 3 / 2;   /* the program's own presents show every frame: this one too, or it is ours next time */
+            if (!t->dead && t->may == Target::YES && t->adev == dev && !t->presenting && !t->claims && (t->pending || (t->scene.next <= frame && t->frame < frame - period / 2 && !driven))) {
+                t->pending = false;
+                chain = compose_with(t, dev, c, &other);
+                t->by_animator = chain != NULL;
+                if (other) t->may = Target::ASK;   /* content of a device it was not let into: the program's next Commit or Present composes */
+            }
+            pthread_mutex_unlock(&lock);
+            if (chain) present_chain(t, chain, 0);   /* (the vblank wait below paces) */
         }
-        vf<void (WINAPI *)(void *)>(mt, MT_Enter)(mt);
-        in = !pthread_mutex_trylock(&lock);
-        if (!in) vf<void (WINAPI *)(void *)>(mt, MT_Leave)(mt);
+        if (c.in) break;
+        Lock l;
+        if (t->may == Target::YES) t->may = Target::OFF;
+        TT_TRACE("dcomp: target %p: the program turned multithread protection off: animations move at its commits and presents only\n", (void *)t);
+        break;
     }
-    if (!in) return;   /* (the program composes all the time: those frames are animated too) */
-    void *chain = NULL;
-    bool driven = t->steady && t->presented > frame - period * 3 / 2;   /* the program's own presents show every frame: this one too, or it is ours next time */
-    if (t->mt == mt && !t->presenting && (t->pending || (t->scene.next <= frame && t->frame < frame - period / 2 && !driven))) {
-        t->pending = false;
-        tt_window *w = tt_window_get(t->hwnd);
-        if (!w || w->destroyed) { rel(t->mt); t->mt = NULL; }   /* nothing to show it in any more */
-        else if ((chain = compose(t, true))) t->presenting = t->by_animator = true;
-        else t->scene.next = std::min(t->scene.next, frame + 2500000);   /* no size (minimized), or a surface being drawn: the last value is still to be shown */
-    }
-    pthread_mutex_unlock(&lock);
-    vf<void (WINAPI *)(void *)>(mt, MT_Leave)(mt);
+    rel(other); rel(chain);
     if (!chain) return;
-    present_chain(t, chain, 0);   /* (the vblank wait below paces) */
-    rel(chain);
     Lock l;
     t->presenting = t->by_animator = false;
     pthread_cond_broadcast(&idle_cv);
 }
 WINAPI DWORD animator_main(void *)
 {
-    struct Due { Target *t; void *mt; };
+    struct Due { Target *t; void *dev; };
     std::vector<Due> due;
     pthread_mutex_lock(&lock);
     for (;;) {
+        uint32_t calls = __atomic_load_n(&animator_calls, __ATOMIC_SEQ_CST);   /* before the look at the windows */
+        animator_turns++;
         FrameStats st;
         core_stats(&st);
-        int64_t next = never, period = st.next - st.last;
-        for (Target *t : targets) if (t->mt) next = std::min(next, t->pending ? 0 : t->scene.next);
-        if (next == never) break;
-        if (next > st.next) {   /* nothing moves until then (a constant segment, a begin time to come): sleep up to the frame before */
-            int64_t at = tt_vblank_now() + std::min<int64_t>(next - st.now - period, 36000000000) * 100;
-            struct timespec ts = { (time_t)(at / 1000000000), (long)(at % 1000000000) };
-            pthread_cond_clockwait(&animator_cv, &lock, CLOCK_MONOTONIC, &ts);
+        int64_t next = never, period = std::max<int64_t>(st.next - st.last, 10000);
+        bool hidden = false;
+        for (Target *t : targets) {
+            int64_t n = t->may != Target::YES ? never : t->pending ? 0 : t->scene.next;
+            bool gone = false;
+            if (n == never) continue;
+            if (!has_size(t, &gone)) { hidden |= !gone; continue; }
+            next = std::min(next, n);
+            if (n <= st.next) { t->holds++; ref(t->adev); due.push_back({ t, t->adev }); }
+        }
+        if (next == never && !hidden) break;
+        pthread_mutex_unlock(&lock);
+        if (due.empty()) {   /* nothing moves until then (a constant segment, a begin time to come): sleep until it belongs to the next frame */
+            int64_t wait = 0;
+            if (next != never) wait = std::min<int64_t>(std::max<int64_t>(st.last + (next - st.next + period - 1) / period * period - st.now, 10000), 36000000000);
+            struct timespec ts = { (time_t)(wait / 10000000), (long)(wait % 10000000 * 100) };
+            tt_futex_wait(&animator_calls, calls, wait ? &ts : NULL);
+            pthread_mutex_lock(&lock);
             continue;
         }
-        for (Target *t : targets) if (t->mt && (t->pending || t->scene.next <= st.next) && t->hold()) { ref(t->mt); due.push_back({ t, t->mt }); }
-        pthread_mutex_unlock(&lock);
-        bool again = false;
         for (Due &d : due) {
-            animator_show(d.t, d.mt, st.next, period);
-            { Lock l; again |= d.t->pending && d.t->mt && !d.t->presenting; }   /* a Commit came while it presented */
-            rel(d.mt); d.t->Release();
+            animator_show(d.t, d.dev, st.next, period);
+            rel(d.dev);
+            Lock l;
+            d.t->drop();
         }
         due.clear();
         int mon = clock_monitor();
-        if (again) usleep(200);
-        else if (mon >= 0) tt_vblank_wait(mon, tt_vblank_now());
+        if (mon >= 0) tt_vblank_wait(mon, tt_vblank_now());
         else usleep((useconds_t)std::max<int64_t>(1000, (st.next - (int64_t)tt_qpc_100ns()) / 10));
         pthread_mutex_lock(&lock);
     }
-    animator_runs = false;
+    __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&lock);
     return 0;
 }
-/* outside the lock (a new thread runs the program's DllMain functions) */
 void start_animator()
 {
+    if (void *vt = __atomic_exchange_n(&pin_wanted, (void *)NULL, __ATOMIC_RELAXED)) {
+        HMODULE m = NULL;
+        k32<BOOL (WINAPI *)(DWORD, const void *, HMODULE *)>("GetModuleHandleExW")(1 /* PIN */ | 4 /* FROM_ADDRESS */, vt, &m);
+    }
     {
         Lock l;
         __atomic_store_n(&animator_wanted, false, __ATOMIC_RELAXED);
         if (animator_runs) return;
-        animator_runs = true;
+        __atomic_store_n(&animator_runs, true, __ATOMIC_SEQ_CST);
     }
     HANDLE h = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(NULL, 0, animator_main, NULL, 0, NULL);
     if (h) { k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h); return; }
     Lock l;
-    animator_runs = false;
+    __atomic_store_n(&animator_runs, false, __ATOMIC_SEQ_CST);
     TT_TRACE("dcomp: no thread for animations: they move at the program's commits and presents only\n");
 }

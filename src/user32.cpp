@@ -776,9 +776,11 @@ bool tt_user32::sync_backend(tt_window *w)
 
 /* ------------------------------------------------------------------ CreateWindow */
 
+void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a minimized window wait for this */
 void tt_user32::send_size_move(tt_window *w)
 {
     w->frame_dirty = false;
+    tt_dcomp_window_changed();
     LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
     if (__builtin_expect(tt_debug > 1, 0) && !tt_is_child(w) && !w->message_only) {
         static unsigned n;
