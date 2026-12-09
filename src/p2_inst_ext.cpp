@@ -2400,7 +2400,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI DeleteTrigger(WORD idx) override
     {
         tt::ScopedLock l(mstask_lock);
-        if (idx >= rec_->triggers.size()) return (HRESULT)0x8004130Au /* SCHED_E_TRIGGER_NOT_FOUND */;
+        if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
         rec_->triggers.erase(rec_->triggers.begin() + idx);
         return S_OK;
     }

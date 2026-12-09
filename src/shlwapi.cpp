@@ -402,7 +402,7 @@ struct Stream final : IStream_ {
     HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
         int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)pos : origin == 2 ? (int64_t)size() : -1;
-        if (base < 0 || base + off < 0) return (HRESULT)0x80030019;   /* STG_E_INVALIDFUNCTION */
+        if (base < 0 || base + off < 0) return (HRESULT)0x80030001;   /* STG_E_INVALIDFUNCTION */
         pos = (uint64_t)(base + off);
         /* SHCreateMemStream positions are 32-bit: the high part is cut off (Windows; a 32-bit caller's
          * "-sizeof(x)" offset arrives as +4G-n and must land n bytes back; bug: it seeked 4 GB ahead) */

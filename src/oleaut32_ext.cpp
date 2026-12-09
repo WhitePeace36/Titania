@@ -3239,7 +3239,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         char *u = tt_w2u(file_path.c_str(), -1);
         char *unix_p = u ? tt_win_to_unix(u) : nullptr;
         free(u);
-        if (!unix_p) return (HRESULT)0x80028029; /* TYPE_E_IOERROR */
+        if (!unix_p) return (HRESULT)0x80028CA2; /* TYPE_E_IOERROR */
         FILE *fp = fopen(unix_p, "wbe");
         free(unix_p);
         if (!fp) return (HRESULT)0x80028029;

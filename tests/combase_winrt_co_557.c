@@ -894,7 +894,7 @@ int main(void)
         ESP_BEGIN();
         hr = fn_CoCancelCall(0, 10);
         ESP_CHECK("CoCancelCall empty ESP");
-        CHECK(hr == (HRESULT)0x80010141 /* CO_E_CANCEL_DISABLED */, "CoCancelCall when none set -> CO_E_CANCEL_DISABLED");
+        CHECK(hr == (HRESULT)0x80010140 /* CO_E_CANCEL_DISABLED */, "CoCancelCall when none set -> CO_E_CANCEL_DISABLED");
 
         TestCancelObj tco = { &g_tco_vtbl, 1, 0, 0 };
         ESP_BEGIN();
@@ -992,8 +992,8 @@ int main(void)
         ESP_BEGIN();
         hr = fn_CoInvalidateRemoteMachineBindings(L"NONEXISTENT-MACHINE-557");
         ESP_CHECK("CoInvalidateRemoteMachineBindings ESP");
-        CHECK(hr == (HRESULT)0x00080015 /* CO_S_MACHINENAMENOTFOUND */, "CoInvalidateRemoteMachineBindings unknown -> CO_S_MACHINENAMENOTFOUND");
-        CHECK(fn_CoInvalidateRemoteMachineBindings(L"") == (HRESULT)0x00080015, "CoInvalidateRemoteMachineBindings empty cache");
+        CHECK(hr == (HRESULT)0x00080013 /* CO_S_MACHINENAMENOTFOUND */, "CoInvalidateRemoteMachineBindings unknown -> CO_S_MACHINENAMENOTFOUND");
+        CHECK(fn_CoInvalidateRemoteMachineBindings(L"") == (HRESULT)0x00080013, "CoInvalidateRemoteMachineBindings empty cache");
         CHECK(fn_CoInvalidateRemoteMachineBindings(NULL) == E_INVALIDARG, "CoInvalidateRemoteMachineBindings NULL");
         CHECK(fn_CoInvalidateRemoteMachineBindings((LPOLESTR)g_noaccess) == E_INVALIDARG, "CoInvalidateRemoteMachineBindings PAGE_NOACCESS");
 

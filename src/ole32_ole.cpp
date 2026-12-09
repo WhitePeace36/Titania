@@ -473,7 +473,7 @@ static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **us
         UINT wf = r.format(true);
         if (!r.bad) { if (!w.empty()) ut = w; if (wf) fmt = wf; }
     }
-    if (r.d.size() < 28) return (HRESULT)0x80030103;           /* STG_E_READFAULT: not even the header */
+    if (r.d.size() < 28) return (HRESULT)0x8003001E;           /* STG_E_READFAULT: not even the header */
     if (cf) *cf = (WORD)fmt;
     if (user_type) { *user_type = co_strdup((const WCHAR *)ut.c_str()); if (!*user_type) return E_OUTOFMEMORY_; }
     return S_OK;
@@ -499,7 +499,7 @@ static WINAPI HRESULT tt_GetConvertStg(IStorage_ *stg)
     std::vector<uint8_t> d;
     HRESULT hr = read_stream(stg, ole_name, &d);
     if (hr < 0) return hr;
-    if (d.size() < 8) return (HRESULT)0x80030103;              /* STG_E_READFAULT */
+    if (d.size() < 8) return (HRESULT)0x8003001E;              /* STG_E_READFAULT */
     return (d[4] & 4) ? S_OK : S_FALSE;
 }
 static WINAPI HRESULT tt_OleLoadFromStream(IStream_ *stm, const GUID *iid, void **out)

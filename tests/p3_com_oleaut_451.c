@@ -796,7 +796,7 @@ static void test_com_satellites(void)
             const WCHAR *bad_cases[] = { L"Bad.Type<Int32>", L"A..B", L"A.`1<Int32>", L".Leading", L"Trailing." };
             for (size_t bi = 0; bi < sizeof(bad_cases) / sizeof(bad_cases[0]); bi++) {
                 wcs(bad_cases[bi], (UINT32)wcslen(bad_cases[bi]), &hs);
-                CHECK(ro_ptn(hs, &nparts, &parts) == (HRESULT)0x80000018, "RoParseTypeName rejects invalid[%zu]", bi);
+                CHECK(ro_ptn(hs, &nparts, &parts) == (HRESULT)0x80000011 /* RO_E_METADATA_INVALID_TYPE_FORMAT */, "RoParseTypeName rejects invalid[%zu]", bi);
                 wds(hs);
             }
 

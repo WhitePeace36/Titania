@@ -4086,7 +4086,7 @@ static WINAPI HRESULT tt_StgSerializePropVariant(const PROPVARIANT *ppropvar, vo
         break;
     }
     default:
-        return (HRESULT)0x800300FCu; /* STG_E_INVALIDPARAMETER */
+        return (HRESULT)0x80030057u; /* STG_E_INVALIDPARAMETER */
     }
     void *mem = co_alloc(out.size());
     if (!mem) return E_OUTOFMEMORY_;

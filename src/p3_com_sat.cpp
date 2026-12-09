@@ -1505,7 +1505,7 @@ static WINAPI HRESULT tt_olepro_OleTranslateColor(DWORD clr, HANDLE hpal, DWORD 
 /* ================================================================== wintypes (8 exports) */
 
 constexpr HRESULT RO_E_METADATA_NAME_NOT_FOUND_      = (HRESULT)0x8000000F;
-constexpr HRESULT RO_E_METADATA_INVALID_TYPE_FORMAT_ = (HRESULT)0x80000018;
+constexpr HRESULT RO_E_METADATA_INVALID_TYPE_FORMAT_ = (HRESULT)0x80000011;
 
 static bool wcs_eq_ascii(const WCHAR *w, const char *a)
 {

@@ -240,7 +240,6 @@ constexpr HRESULT CO_E_NOTINITIALIZED_ = (HRESULT)0x800401F0;
 constexpr HRESULT CO_E_OBJNOTREG_ = (HRESULT)0x800401FB;
 constexpr HRESULT CO_E_OBJISREG_ = (HRESULT)0x800401FC;
 constexpr HRESULT CO_E_NOT_SUPPORTED_ = (HRESULT)0x80004021;
-constexpr HRESULT RPC_E_NO_CONTEXT_ = (HRESULT)0x80010117;
 constexpr HRESULT RPC_E_CALL_COMPLETE_ = (HRESULT)0x80010117;
 constexpr HRESULT MK_E_NOPREFIX_ = (HRESULT)0x800401EE;
 constexpr HRESULT MK_E_NOINVERSE_ = (HRESULT)0x800401EC;
@@ -424,7 +423,7 @@ public:
         if (!right) return E_INVALIDARG;
         DWORD sys = 0;
         if (right->IsSystemMoniker(&sys) == S_OK && sys == 3 /* MKSYS_ANTIMONIKER */) return S_OK;
-        if (only_not_generic) return (HRESULT)0x800401EA; /* MK_E_NEEDGENERIC */
+        if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_POINTER; *out = nullptr; return S_OK; }
@@ -1048,9 +1047,9 @@ public:
         *out = new FormatEtcEnum(std::move(v));
         return S_OK;
     }
-    /* the cache takes no data advises (Windows: OLE_E_ADVISENOTSUPPORTED from all three) */
+    /* the cache takes no data advises (Windows: OLE_E_ADVISENOTSUPPORTED), so no connection can be a known one */
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, tt::IUnknown *, DWORD *) override { return (HRESULT)0x80040003; }
-    HRESULT WINAPI DUnadvise(DWORD) override { return (HRESULT)0x80040003; }
+    HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_NOCONNECTION_; }
     HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return (HRESULT)0x80040003; }
 
     /* IViewObject / IViewObject2 */
@@ -1767,7 +1766,7 @@ static WINAPI HRESULT tt_CoQueryClientBlanket(DWORD *authn_svc, DWORD *authz_svc
     if (imp_level) *imp_level = 3;     /* RPC_C_IMP_LEVEL_IMPERSONATE */
     if (privs) *privs = nullptr;
     if (caps) *caps = 0;
-    return hr < 0 ? hr : RPC_E_NO_CONTEXT_; /* no active remote ORPC call */
+    return hr < 0 ? hr : RPC_E_CALL_COMPLETE_; /* no active remote ORPC call (Windows' code for it) */
 }
 
 static WINAPI HRESULT tt_CoQueryProxyBlanket(tt::IUnknown *proxy, DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ,

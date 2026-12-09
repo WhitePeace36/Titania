@@ -242,7 +242,7 @@ public:
     HRESULT WINAPI ComposeWith(IMoniker_fs *, BOOL, IMoniker_fs **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
-        return (HRESULT)0x800401E4 /* MK_E_NEEDGENERIC */;
+        return (HRESULT)0x800401E2 /* MK_E_NEEDGENERIC */;
     }
     HRESULT WINAPI Enum(BOOL, void **pp) override
     {
@@ -271,7 +271,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI IsRunning(void *, IMoniker_fs *, IMoniker_fs *) override { return S_FALSE; }
-    HRESULT WINAPI GetTimeOfLastChange(void *, IMoniker_fs *, FILETIME_fs *) override { return (HRESULT)0x800401E9 /* MK_E_UNAVAILABLE */; }
+    HRESULT WINAPI GetTimeOfLastChange(void *, IMoniker_fs *, FILETIME_fs *) override { return (HRESULT)0x800401E3 /* MK_E_UNAVAILABLE */; }
     HRESULT WINAPI Inverse(IMoniker_fs **pp) override
     {
         if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
