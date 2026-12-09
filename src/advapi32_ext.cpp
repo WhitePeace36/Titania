@@ -2648,8 +2648,8 @@ LONG tt_lsa_delete_impl(HANDLE obj_h)
         return ST_INVALID_HANDLE_;
     int kind = o->u.custom.kind;
     void *data = o->u.custom.data;
-    if (!tt_handle_close_if(obj_h, o.get()))
-        return ST_INVALID_HANDLE_;
+    NTSTATUS cst = tt_handle_close_if_nt(obj_h, o.get());
+    if (cst != 0) return (LONG)cst;
     if (kind == LSA_KIND_SECRET) {
         tt::ScopedLock lk(lsa_ext_lock);
         auto *so = (lsa_secret_obj *)data;

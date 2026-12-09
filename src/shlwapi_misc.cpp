@@ -21,7 +21,7 @@ HANDLE map_handle(HANDLE h, DWORD from, DWORD to, DWORD access, DWORD options)
     HANDLE dst = to == cur_pid() ? cur_process() : K32(OpenProcess, HANDLE, DWORD, BOOL, DWORD)(PROCESS_DUP_HANDLE_, FALSE, to);
     HANDLE out = nullptr;
     if (src && dst)
-        K32(DuplicateHandle, BOOL, HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)(src, h, dst, &out, access, FALSE, options);
+        tt_duplicate_handle_internal(src, h, dst, &out, access, FALSE, options);
     if (src && src != cur_process()) K32(CloseHandle, BOOL, HANDLE)(src);
     if (dst && dst != cur_process()) K32(CloseHandle, BOOL, HANDLE)(dst);
     return out;

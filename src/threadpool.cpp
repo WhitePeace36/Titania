@@ -946,9 +946,8 @@ static bool wait_arm(wait_state *w, HANDLE h, const int64_t *timeout)
     keep_last_error kle;
     if (!h) return wait_set(w, false);
     int64_t deadline = timeout ? due_from_filetime(timeout) : INT64_MAX;
-    static DupHandle_fn dh = k32<DupHandle_fn>("DuplicateHandle");
     HANDLE self = (HANDLE)(LONG_PTR)-1, dup = nullptr;
-    if (!dh(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
+    if (!tt_duplicate_handle_internal(self, h, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) dup = nullptr;
     uint8_t kind = GB_NONE;   /* what a satisfied wait consumes (manual-reset objects: nothing) */
     if (tt::Ref o = dup ? tt::handle(dup) : tt::Ref()) {
         switch (o->type) {

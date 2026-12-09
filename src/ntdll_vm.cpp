@@ -13,6 +13,7 @@
  * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "module_lookup.h"
 #include <dirent.h>
 #include <errno.h>
@@ -963,14 +964,18 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
                  sec, want, (unsigned long long)off_val, (size_t)wsz, (unsigned)alloc_type, (unsigned)prot, (unsigned)st);
     return st;
 }
-static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
-                                               ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count)
+static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
+                                               ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count, bool probe_args)
 {
-    NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
-    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
     int64_t off_val = 0;
-    if (offset && !tt_probe_read_i64(&offset->QuadPart, &off_val, &pst)) return pst;
+    if (probe_args) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+        if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+        if (offset && !tt_probe_read_i64(&offset->QuadPart, &off_val, &pst)) return pst;
+    } else {
+        if (offset) off_val = offset->QuadPart;
+    }
     void *local_base = NULL;
     SIZE_T local_size = 0;
     memcpy(&local_base, base, sizeof local_base);
@@ -1020,6 +1025,11 @@ static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void 
         memcpy(size, &local_size, sizeof local_size);
     }
     return trace(st);
+}
+static WINAPI NTSTATUS tt_NtMapViewOfSectionEx(HANDLE sec, HANDLE process, void **base, const LARGE_INTEGER *offset, SIZE_T *size,
+                                               ULONG alloc_type, ULONG prot, const EXT_PARAM *params, ULONG count)
+{
+    return nt_map_view_of_section_ex_impl(sec, process, base, offset, size, alloc_type, prot, params, count, true);
 }
 static WINAPI NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr)
 {
@@ -1136,11 +1146,15 @@ static NTSTATUS alloc_writeback(pid_t pid, ULONG type, ULONG prot, void **base, 
     memcpy(size, &local_size, sizeof local_size);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
+static NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot, bool probe_args)
 {
-    NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
-    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    if (probe_args) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+        if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    } else if (!base || !size) {
+        return ST_ACCESS_VIOLATION;
+    }
     void *local_base = NULL;
     SIZE_T local_size = 0;
     memcpy(&local_base, base, sizeof local_base);
@@ -1164,11 +1178,23 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, U
     if (st != ST_SUCCESS) return st;
     return alloc_writeback(pid, type, prot, base, size, local_base, local_size);
 }
-static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
+static WINAPI NTSTATUS tt_NtAllocateVirtualMemory(HANDLE process, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
 {
-    NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
-    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    return nt_allocate_virtual_memory_impl(process, base, zero_bits, size, type, prot, true);
+}
+NTSTATUS tt_nt_allocate_virtual_memory_internal(HANDLE hp, void **base, ULONG_PTR zero_bits, SIZE_T *size, ULONG type, ULONG prot)
+{
+    return nt_allocate_virtual_memory_impl(hp, base, zero_bits, size, type, prot, false);
+}
+static NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count, bool probe_args)
+{
+    if (probe_args) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+        if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    } else if (!base || !size) {
+        return ST_ACCESS_VIOLATION;
+    }
     void *local_base = NULL;
     SIZE_T local_size = 0;
     memcpy(&local_base, base, sizeof local_base);
@@ -1199,12 +1225,18 @@ static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base,
     if (st != ST_SUCCESS) return st;
     return alloc_writeback(pid, type, prot, base, size, local_base, local_size);
 }
-/* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */
-static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
+static WINAPI NTSTATUS tt_NtAllocateVirtualMemoryEx(HANDLE process, void **base, SIZE_T *size, ULONG type, ULONG prot, const EXT_PARAM *params, ULONG count)
 {
-    NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
-    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    return nt_allocate_virtual_memory_ex_impl(process, base, size, type, prot, params, count, true);
+}
+/* MAP_PROCESS (1): resident in the working set; MAP_SYSTEM (2) needs a privilege programs lack */
+static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
+{
+    if (probe_args) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+        if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    }
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if (type & 2) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
@@ -1226,11 +1258,17 @@ static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_
     memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
+static WINAPI NTSTATUS tt_NtLockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
-    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    return nt_lock_virtual_memory_impl(process, base, size, type, true);
+}
+static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, ULONG type, bool probe_args)
+{
+    if (probe_args) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+        if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    }
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
     if (type & 2) return (NTSTATUS)0xC0000061;
@@ -1259,12 +1297,18 @@ static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZ
     memcpy(base, &ab, sizeof ab); memcpy(size, &len, sizeof len);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE_T *size, void *iosb)
+static WINAPI NTSTATUS tt_NtUnlockVirtualMemory(HANDLE process, void **base, SIZE_T *size, ULONG type)
 {
-    NTSTATUS pst = ST_ACCESS_VIOLATION;
-    if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
-    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
-    if (iosb && !tt_probe_write_iosb(iosb, &pst)) return pst;
+    return nt_unlock_virtual_memory_impl(process, base, size, type, true);
+}
+static NTSTATUS nt_flush_virtual_memory_impl(HANDLE process, void **base, SIZE_T *size, void *iosb, bool probe_args)
+{
+    if (probe_args) {
+        NTSTATUS pst = ST_ACCESS_VIOLATION;
+        if (!tt_probe_write_range(base, sizeof *base, &pst)) return pst;
+        if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+        if (iosb && !tt_probe_write_iosb(iosb, &pst)) return pst;
+    }
     if (NTSTATUS st = process_status(process)) return st;
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
@@ -1297,6 +1341,14 @@ static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE
     void *ab = (void *)a;
     memcpy(base, &ab, sizeof ab); memcpy(size, &n, sizeof n);
     return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_NtFlushVirtualMemory(HANDLE process, void **base, SIZE_T *size, void *iosb)
+{
+    return nt_flush_virtual_memory_impl(process, base, size, iosb, true);
+}
+NTSTATUS tt_nt_flush_virtual_memory_internal(HANDLE hp, void **base, SIZE_T *size, void *iosb)
+{
+    return nt_flush_virtual_memory_impl(hp, base, size, iosb, false);
 }
 
 struct VM_RANGE_ENTRY_ { void *VirtualAddress; SIZE_T NumberOfBytes; };
@@ -1537,7 +1589,7 @@ bool numa_ok(DWORD node) { return node == 0 || node == 0xFFFFFFFF; }
 static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     LARGE_INTEGER off; off.QuadPart = (LONGLONG)offset;
-    NTSTATUS st = tt_NtMapViewOfSectionEx(h, process, &base, &off, &size, type, prot, params, count);
+    NTSTATUS st = nt_map_view_of_section_ex_impl(h, process, &base, &off, &size, type, prot, params, count, false);
     if (st) { tt_set_last_error(status_error(st)); return NULL; }
     return base;
 }
@@ -1595,7 +1647,7 @@ static WINAPI HANDLE tt_CreateFileMapping2(HANDLE file, void *sa, ULONG access, 
 }
 static WINAPI void *tt_VirtualAlloc2(HANDLE process, void *base, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
-    NTSTATUS st = tt_NtAllocateVirtualMemoryEx(process ? process : (HANDLE)(LONG_PTR)-1, &base, &size, type, prot, params, count);
+    NTSTATUS st = nt_allocate_virtual_memory_ex_impl(process ? process : (HANDLE)(LONG_PTR)-1, &base, &size, type, prot, params, count, false);
     if (st) { tt_set_last_error(status_error(st)); return NULL; }
     return base;
 }
@@ -1614,13 +1666,13 @@ static WINAPI BOOL tt_K32QueryWorkingSet(HANDLE process, void *buf, DWORD size)
 }
 static WINAPI BOOL tt_VirtualLock(void *addr, SIZE_T size)
 {
-    NTSTATUS st = tt_NtLockVirtualMemory((HANDLE)(LONG_PTR)-1, &addr, &size, 1);
+    NTSTATUS st = nt_lock_virtual_memory_impl((HANDLE)(LONG_PTR)-1, &addr, &size, 1, false);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualUnlock(void *addr, SIZE_T size)
 {
-    NTSTATUS st = tt_NtUnlockVirtualMemory((HANDLE)(LONG_PTR)-1, &addr, &size, 1);
+    NTSTATUS st = nt_unlock_virtual_memory_impl((HANDLE)(LONG_PTR)-1, &addr, &size, 1, false);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
     return TRUE;
 }
@@ -2398,10 +2450,6 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
         return ST_BUFFER_TOO_SMALL_;
     }
 
-    API(nqvm, "ntdll", NtQueryVirtualMemory,
-        NTSTATUS (WINAPI *NtQueryVirtualMemory_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *));
-    if (!nqvm) return ST_NOT_SUPPORTED;
-
     uintptr_t limit = tt_max_app_address();
     uintptr_t cur = (uintptr_t)base_addr & ~(uintptr_t)0xFFFu;
     if (cur >= limit) {
@@ -2423,7 +2471,7 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
         MBI m = {};
         SIZE_T mret = 0;
         NTSTATUS qst = is_self ? (query((void *)cur, &m) ? ST_SUCCESS : ST_INVALID_PARAMETER)
-                               : nqvm(process, (void *)cur, 0 /* MemoryBasicInformation */, &m, sizeof m, &mret);
+                               : tt_nt_query_virtual_memory_internal(process, (void *)cur, 0 /* MemoryBasicInformation */, &m, sizeof m, &mret);
         if (qst != ST_SUCCESS || m.RegionSize == 0) break;
         memcpy(dst + (size_t)count * sizeof(MBI), &m, sizeof m);
         count++;

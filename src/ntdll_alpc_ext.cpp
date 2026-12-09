@@ -11,6 +11,7 @@
  * Operates on the shared tt_alpc::PortChannel objects from src/ntdll_syscalls_ext.cpp.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "ntdll_alpc_internal.h"
 #include <algorithm>
 #include <cstring>
@@ -497,14 +498,11 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderProcess(HANDLE *out, HANDLE port_h, PO
     if (has_nm) return ST_INVALID_PARAMETER;
     if (!mhdr.ClientId.UniqueProcess) return ST_INVALID_CID;
 
-    typedef NTSTATUS (WINAPI *open_proc_fn)(HANDLE *, DWORD, const void *, const CLIENT_ID_ *);
-    auto fn = (open_proc_fn)tt_builtin_lookup("ntdll", "NtOpenProcess");
-    if (!fn) return ST_UNSUCCESSFUL;
     CLIENT_ID_ cid = { mhdr.ClientId.UniqueProcess, nullptr };
     OA_ clean_oa{};
     clean_oa.Length = sizeof clean_oa;
     clean_oa.Attributes = oa ? oa_copy.Attributes : 0;
-    return fn(out, access, &clean_oa, &cid);
+    return tt_nt_open_process_internal(out, access, &clean_oa, &cid, true);
 }
 
 static WINAPI NTSTATUS tt_NtAlpcOpenSenderThread(HANDLE *out, HANDLE port_h, PORT_MESSAGE_ *msg,
@@ -525,14 +523,11 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderThread(HANDLE *out, HANDLE port_h, POR
     if (has_nm) return ST_INVALID_PARAMETER;
     if (!mhdr.ClientId.UniqueThread) return ST_INVALID_CID;
 
-    typedef NTSTATUS (WINAPI *open_thr_fn)(HANDLE *, DWORD, const void *, const CLIENT_ID_ *);
-    auto fn = (open_thr_fn)tt_builtin_lookup("ntdll", "NtOpenThread");
-    if (!fn) return ST_UNSUCCESSFUL;
     CLIENT_ID_ cid = { mhdr.ClientId.UniqueProcess, mhdr.ClientId.UniqueThread };
     OA_ clean_oa{};
     clean_oa.Length = sizeof clean_oa;
     clean_oa.Attributes = oa ? oa_copy.Attributes : 0;
-    return fn(out, access, &clean_oa, &cid);
+    return tt_nt_open_thread_internal(out, access, &clean_oa, &cid, true);
 }
 
 static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class, void *info,

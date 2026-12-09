@@ -27,6 +27,7 @@
  *     RtlWow64RequestCrossProcessHeavyFlush)
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "ntdll_alpc_internal.h"
 #include "ktm_internal.h"
 #include <algorithm>
@@ -1786,9 +1787,6 @@ static WINAPI NTSTATUS tt_NtCreateThread(HANDLE *out, DWORD access, const OA_ *o
     start = (void *)(uintptr_t)(eax ? eax : eip);
     arg   = (void *)(uintptr_t)ebx;
 #endif
-    typedef NTSTATUS (WINAPI *cte_t)(HANDLE *, DWORD, const OA_ *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, void *);
-    auto fn = (cte_t)tt_builtin_lookup("ntdll", "NtCreateThreadEx");
-    if (!fn) return ST_NOT_IMPLEMENTED;
     struct PS_ATTR_ { ULONG_PTR Attribute; SIZE_T Size; void *ValuePtr; SIZE_T *ReturnLength; };
     struct PS_LIST_ { SIZE_T TotalLength; PS_ATTR_ Attrs[1]; } attrs{};
     CLIENT_ID_ local_cid{};
@@ -1796,7 +1794,8 @@ static WINAPI NTSTATUS tt_NtCreateThread(HANDLE *out, DWORD access, const OA_ *o
         attrs.TotalLength = sizeof attrs;
         attrs.Attrs[0] = { 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */, sizeof local_cid, &local_cid, nullptr };
     }
-    NTSTATUS r = fn(out, access, oa, process, start, arg, suspended ? 1u : 0u, 0, 0, 0, cid ? &attrs : nullptr);
+    NTSTATUS r = tt_nt_create_thread_ex_internal(out, access, oa, process, start, arg, suspended ? 1u : 0u, 0, 0, 0,
+                                                 cid ? &attrs : nullptr, true, true, false);
     if (r == ST_OK && cid) memcpy(cid, &local_cid, sizeof local_cid);
     return r;
 }
@@ -2407,11 +2406,8 @@ static WINAPI NTSTATUS tt_RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *
     NTSTATUS st = 0;
     if (!is_wow64 || !probe_wr(is_wow64, sizeof *is_wow64, &st)) return is_wow64 ? st : ST_ACCESS_VIOLATION;
     if (info && !probe_wr(info, sizeof *info, &st)) return st;
-    typedef NTSTATUS (WINAPI *qip_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
-    auto fn = (qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess");
-    if (!fn) return ST_NOT_IMPLEMENTED;
     ULONG_PTR peb32 = 0;
-    NTSTATUS r = fn(process, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr);
+    NTSTATUS r = tt_nt_query_info_process_internal(process, 26 /* ProcessWow64Information */, &peb32, sizeof peb32, nullptr);
     if (r) return r;
     *is_wow64 = peb32 ? 1 : 0;
     if (peb32 && info) {

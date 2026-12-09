@@ -54,6 +54,7 @@ enum { SVC_STOPPED = 1, SVC_START_PENDING, SVC_STOP_PENDING, SVC_RUNNING, SVC_CO
 
 bool tt_hb_peer_ok(int sock);   /* hbroker.cpp */
 const char *tt_rt_dir(void);
+DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted); /* security_access.cpp */
 
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
@@ -684,16 +685,11 @@ HANDLE caller_token(void)
  * an older Titania stored it); false: ERROR_ACCESS_DENIED (or AccessCheck's error: ERROR_PRIVILEGE_NOT_HELD) */
 bool caller_access(std::vector<BYTE> sd, const std::vector<BYTE> *fallback, const DWORD *mapping, DWORD desired, DWORD *granted)
 {
-    typedef BOOL (WINAPI *ac_t)(void *, HANDLE, DWORD, const DWORD *, void *, DWORD *, DWORD *, BOOL *);
-    HANDLE tok = caller_token();
-    BYTE privs[64]; DWORD plen = sizeof privs, got = 0; BOOL ok = FALSE;
-    bool checked = tok && !sd.empty() && adv<ac_t>("AccessCheck")(sd.data(), tok, desired, mapping, privs, &plen, &got, &ok);
-    if (tok && !checked && fallback) {
-        sd = *fallback; plen = sizeof privs;
-        checked = !sd.empty() && adv<ac_t>("AccessCheck")(sd.data(), tok, desired, mapping, privs, &plen, &got, &ok);
-    }
-    if (tok) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(tok);
-    if (!checked || !ok) { if (!checked || tt_get_last_error() != 1314) tt_set_last_error(ERROR_ACCESS_DENIED); return false; }
+    DWORD got = 0;
+    DWORD err = sd.empty() ? 1338u : tt_access_check_host(sd.data(), desired, mapping, &got);
+    if (err == 1338u /* ERROR_INVALID_SECURITY_DESCR */ && fallback && !fallback->empty())
+        err = tt_access_check_host(fallback->data(), desired, mapping, &got);
+    if (err) { tt_set_last_error(err == 1314u ? 1314u : ERROR_ACCESS_DENIED); return false; }
     *granted = got;
     return true;
 }
@@ -824,8 +820,12 @@ static WINAPI BOOL tt_DeleteService(HANDLE h)
 }
 static WINAPI BOOL tt_CloseServiceHandle(HANDLE h)
 {
-    if (!tt::handle(h, TT_OBJ_CUSTOM)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(h);
+    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!o || (o->u.custom.kind != 'M' && o->u.custom.kind != 'V') || !tt_handle_close_if(h, o.get())) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 /* ---- queries ---- */

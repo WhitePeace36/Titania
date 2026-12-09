@@ -1,5 +1,6 @@
 /* file_map.cpp: file mappings, SEC_IMAGE sections, views (split from file.cpp) */
 #include "file_internal.h"
+#include "nt_internal.h"
 
 /* ------------------------------------------------------------------ file mappings */
 
@@ -501,10 +502,8 @@ static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f)
 static WINAPI BOOL tt_FlushViewOfFile(const void *p, SIZE_T n)
 {
     struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
-    typedef NTSTATUS (WINAPI *flush_t)(HANDLE, void **, SIZE_T *, IOSB *);
-    static flush_t flush = (flush_t)tt_builtin_lookup("ntdll", "NtFlushVirtualMemory");
     void *base = (void *)p; SIZE_T size = n;
-    NTSTATUS st = flush((HANDLE)(LONG_PTR)-1, &base, &size, &io);
+    NTSTATUS st = tt_nt_flush_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &size, &io);
     if (st == (NTSTATUS)0xC0000088) st = 0;   /* STATUS_NOT_MAPPED_DATA */
     if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
     return TRUE;

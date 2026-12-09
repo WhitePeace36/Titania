@@ -188,6 +188,7 @@ struct reg_value {
 };
 struct notify_entry {
     HANDLE event = nullptr;
+    tt::Ref ev_obj;
     tt_wstr printer;
     bool is_server = false;
     DWORD watch_flags = 0;
@@ -1113,10 +1114,10 @@ static tt_wstr env_arch_subdir(const char16_t *env)
     return w_of(u"x64");
 }
 
-static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, const char16_t *sub, bool wide)
+static BOOL get_spool_dir_impl(const WCHAR *server, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, const char16_t *sub, bool wide, bool probe_needed = true)
 {
     NTSTATUS st = 0;
-    if (!needed || !tt_probe_write_range(needed, sizeof(DWORD), &st)) {
+    if (!needed || (probe_needed && !tt_probe_write_range(needed, sizeof(DWORD), &st))) {
         tt_set_last_error(!needed ? ERR_RPC_NULL_PTR_ : ERR_INVALID_USER_BUF_);
         return FALSE;
     }
@@ -1370,11 +1371,11 @@ static WINAPI BOOL tt_DeletePrinterDriverExA(LPSTR srv, LPSTR env, LPSTR name, D
 static WINAPI BOOL tt_DeletePrinterDriverW(LPWSTR srv, LPWSTR env, LPWSTR name) { return delete_printer_driver_ex_impl(srv, env, name, 0, 0); }
 static WINAPI BOOL tt_DeletePrinterDriverA(LPSTR srv, LPSTR env, LPSTR name) { return tt_DeletePrinterDriverExA(srv, env, name, 0, 0); }
 
-static LONG upload_driver_pkg_impl(const WCHAR *server, const WCHAR *inf, const WCHAR *env, DWORD flags, HWND hwnd, void *dest, ULONG *cch, bool wide)
+static LONG upload_driver_pkg_impl(const WCHAR *server, const WCHAR *inf, const WCHAR *env, DWORD flags, HWND hwnd, void *dest, ULONG *cch, bool wide, bool probe_inf = true)
 {
     (void)flags; (void)hwnd;
     NTSTATUS st = 0;
-    if (!inf || !tt_probe_read_range(inf, 2, &st) || !*inf || !cch || !tt_probe_write_range(cch, sizeof(ULONG), &st))
+    if (!inf || (probe_inf && !tt_probe_read_range(inf, 2, &st)) || !*inf || !cch || !tt_probe_write_range(cch, sizeof(ULONG), &st))
         return (LONG)0x80070057; /* E_INVALIDARG */
     if (!is_local_server(server)) return (LONG)(0x80070000u | ERR_INVALID_PRN_NAME_);
     if (!tt_ws_validate_env(env, false)) return (LONG)(0x80070000u | ERR_INVALID_ENV_);
@@ -1400,12 +1401,14 @@ static LONG upload_driver_pkg_impl(const WCHAR *server, const WCHAR *inf, const 
 }
 static WINAPI LONG tt_UploadPrinterDriverPackageW(LPCWSTR srv, LPCWSTR inf, LPCWSTR env, DWORD flags, HWND hwnd, LPWSTR dest, ULONG *cch)
 {
-    return upload_driver_pkg_impl(srv, inf, env, flags, hwnd, dest, cch, true);
+    return upload_driver_pkg_impl(srv, inf, env, flags, hwnd, dest, cch, true, true);
 }
 static WINAPI LONG tt_UploadPrinterDriverPackageA(LPCSTR srv, LPCSTR inf, LPCSTR env, DWORD flags, HWND hwnd, LPSTR dest, ULONG *cch)
 {
+    NTSTATUS st = 0;
+    if (!inf || !tt_probe_read_range(inf, 1, &st) || !*inf) return (LONG)0x80070057;
     tt_wstr ws = read_str_arg(srv, false), wi = read_str_arg(inf, false), we = read_str_arg(env, false);
-    return upload_driver_pkg_impl(srv ? ws.c_str() : nullptr, inf ? wi.c_str() : nullptr, env ? we.c_str() : nullptr, flags, hwnd, dest, cch, false);
+    return upload_driver_pkg_impl(srv ? ws.c_str() : nullptr, wi.c_str(), env ? we.c_str() : nullptr, flags, hwnd, dest, cch, false, false);
 }
 
 /* ================================================================== Printers (Add / Delete / Set / Reset / Connections) */
@@ -1887,12 +1890,12 @@ static std::vector<char> multisz_w_to_a(const std::vector<uint8_t> &raw)
     return out;
 }
 
-static DWORD set_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *val, DWORD type, const BYTE *data, DWORD cb, bool wide)
+static DWORD set_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *val, DWORD type, const BYTE *data, DWORD cb, bool wide, bool probe_val = true)
 {
     tt_wstr root;
     if (!handle_reg_root(hp, &root)) return ERR_INVALID_HANDLE_;
     NTSTATUS st = 0;
-    if (!val || !tt_probe_read_range(val, 2, &st) || !*val) return ERR_INVALID_PARAM_;
+    if (!val || (probe_val && !tt_probe_read_range(val, 2, &st)) || !*val) return ERR_INVALID_PARAM_;
     if (cb && (!data || !tt_probe_read_range(data, cb, &st))) return ERR_INVALID_PARAM_;
     tt_wstr sub = normalize_reg_subkey(root, key);
     tt_wstr vname(val);
@@ -1920,29 +1923,33 @@ static DWORD set_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
 }
 static WINAPI DWORD tt_SetPrinterDataExW(HANDLE h, LPCWSTR key, LPCWSTR val, DWORD type, BYTE *data, DWORD cb)
 {
-    return set_printer_data_ex_impl(h, key, val, type, data, cb, true);
+    return set_printer_data_ex_impl(h, key, val, type, data, cb, true, true);
 }
 static WINAPI DWORD tt_SetPrinterDataExA(HANDLE h, LPCSTR key, LPCSTR val, DWORD type, BYTE *data, DWORD cb)
 {
+    NTSTATUS st = 0;
+    if (!val || !tt_probe_read_range(val, 1, &st) || !*val) return ERR_INVALID_PARAM_;
     tt_wstr wk = read_str_arg(key, false), wv = read_str_arg(val, false);
-    return set_printer_data_ex_impl(h, key ? wk.c_str() : nullptr, val ? wv.c_str() : nullptr, type, data, cb, false);
+    return set_printer_data_ex_impl(h, key ? wk.c_str() : nullptr, wv.c_str(), type, data, cb, false, false);
 }
 static WINAPI DWORD tt_SetPrinterDataW(HANDLE h, LPWSTR val, DWORD type, BYTE *data, DWORD cb)
 {
-    return set_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", val, type, data, cb, true);
+    return set_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", val, type, data, cb, true, true);
 }
 static WINAPI DWORD tt_SetPrinterDataA(HANDLE h, LPSTR val, DWORD type, BYTE *data, DWORD cb)
 {
+    NTSTATUS st = 0;
+    if (!val || !tt_probe_read_range(val, 1, &st) || !*val) return ERR_INVALID_PARAM_;
     tt_wstr wv = read_str_arg(val, false);
-    return set_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", val ? wv.c_str() : nullptr, type, data, cb, false);
+    return set_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", wv.c_str(), type, data, cb, false, false);
 }
 
-static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *val, DWORD *ptype, BYTE *data, DWORD cb, DWORD *needed, bool wide)
+static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *val, DWORD *ptype, BYTE *data, DWORD cb, DWORD *needed, bool wide, bool probe_val = true)
 {
     tt_wstr root;
     if (!handle_reg_root(hp, &root)) return ERR_INVALID_HANDLE_;
     NTSTATUS st = 0;
-    if (!val || !tt_probe_read_range(val, 2, &st) || !*val ||
+    if (!val || (probe_val && !tt_probe_read_range(val, 2, &st)) || !*val ||
         !needed || !tt_probe_write_range(needed, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
     if (ptype && !tt_probe_write_range(ptype, sizeof(DWORD), &st)) return ERR_INVALID_PARAM_;
     if (cb && (!data || !tt_probe_write_range(data, cb, &st))) return ERR_INVALID_USER_BUF_;
@@ -1990,29 +1997,33 @@ static DWORD get_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *
 }
 static WINAPI DWORD tt_GetPrinterDataExW(HANDLE h, LPCWSTR key, LPCWSTR val, DWORD *ptype, BYTE *data, DWORD cb, DWORD *need)
 {
-    return get_printer_data_ex_impl(h, key, val, ptype, data, cb, need, true);
+    return get_printer_data_ex_impl(h, key, val, ptype, data, cb, need, true, true);
 }
 static WINAPI DWORD tt_GetPrinterDataExA(HANDLE h, LPCSTR key, LPCSTR val, DWORD *ptype, BYTE *data, DWORD cb, DWORD *need)
 {
+    NTSTATUS st = 0;
+    if (!val || !tt_probe_read_range(val, 1, &st) || !*val) return ERR_INVALID_PARAM_;
     tt_wstr wk = read_str_arg(key, false), wv = read_str_arg(val, false);
-    return get_printer_data_ex_impl(h, key ? wk.c_str() : nullptr, val ? wv.c_str() : nullptr, ptype, data, cb, need, false);
+    return get_printer_data_ex_impl(h, key ? wk.c_str() : nullptr, wv.c_str(), ptype, data, cb, need, false, false);
 }
 static WINAPI DWORD tt_GetPrinterDataW(HANDLE h, LPWSTR val, DWORD *ptype, BYTE *data, DWORD cb, DWORD *need)
 {
-    return get_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", val, ptype, data, cb, need, true);
+    return get_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", val, ptype, data, cb, need, true, true);
 }
 static WINAPI DWORD tt_GetPrinterDataA(HANDLE h, LPSTR val, DWORD *ptype, BYTE *data, DWORD cb, DWORD *need)
 {
+    NTSTATUS st = 0;
+    if (!val || !tt_probe_read_range(val, 1, &st) || !*val) return ERR_INVALID_PARAM_;
     tt_wstr wv = read_str_arg(val, false);
-    return get_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", val ? wv.c_str() : nullptr, ptype, data, cb, need, false);
+    return get_printer_data_ex_impl(h, (const WCHAR *)u"PrinterDriverData", wv.c_str(), ptype, data, cb, need, false, false);
 }
 
-static DWORD delete_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *val)
+static DWORD delete_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHAR *val, bool probe_val = true)
 {
     tt_wstr root;
     if (!handle_reg_root(hp, &root)) return ERR_INVALID_HANDLE_;
     NTSTATUS st = 0;
-    if (!val || !tt_probe_read_range(val, 2, &st) || !*val) return ERR_INVALID_PARAM_;
+    if (!val || (probe_val && !tt_probe_read_range(val, 2, &st)) || !*val) return ERR_INVALID_PARAM_;
     tt_wstr sub = normalize_reg_subkey(root, key);
     spooler_state &s = S();
     std::lock_guard<std::mutex> g(s.mu);
@@ -2023,11 +2034,13 @@ static DWORD delete_printer_data_ex_impl(HANDLE hp, const WCHAR *key, const WCHA
     if (!kit->second.values.erase(lower_w(val))) return ERR_FILE_NOT_FOUND_;
     return ERR_SUCCESS_;
 }
-static WINAPI DWORD tt_DeletePrinterDataExW(HANDLE h, LPCWSTR key, LPCWSTR val) { return delete_printer_data_ex_impl(h, key, val); }
+static WINAPI DWORD tt_DeletePrinterDataExW(HANDLE h, LPCWSTR key, LPCWSTR val) { return delete_printer_data_ex_impl(h, key, val, true); }
 static WINAPI DWORD tt_DeletePrinterDataExA(HANDLE h, LPCSTR key, LPCSTR val)
 {
+    NTSTATUS st = 0;
+    if (!val || !tt_probe_read_range(val, 1, &st) || !*val) return ERR_INVALID_PARAM_;
     tt_wstr wk = read_str_arg(key, false), wv = read_str_arg(val, false);
-    return delete_printer_data_ex_impl(h, key ? wk.c_str() : nullptr, val ? wv.c_str() : nullptr);
+    return delete_printer_data_ex_impl(h, key ? wk.c_str() : nullptr, wv.c_str(), false);
 }
 
 static DWORD enum_printer_data_impl(HANDLE hp, DWORD idx, void *vname, DWORD cb_vname, DWORD *pcb_vname, DWORD *ptype, BYTE *data, DWORD cb_data, DWORD *pcb_data, bool wide)
@@ -2237,9 +2250,10 @@ static WINAPI HANDLE tt_FindFirstPrinterChangeNotification(HANDLE hp, DWORD fdwF
     if (!CreateEventW_) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return INVALID_HANDLE_VALUE; }
     HANDLE ev = CreateEventW_(nullptr, TRUE, FALSE, nullptr);
     if (!ev) return INVALID_HANDLE_VALUE;
+    tt::Ref ev_obj = tt::handle(ev, TT_OBJ_EVENT);
     spooler_state &s = S();
     std::lock_guard<std::mutex> g(s.mu);
-    s.notifies.push_back({ ev, d.name, is_srv, fdwFlags ? fdwFlags : 0xFFFFFFFFu, 0 });
+    s.notifies.push_back(notify_entry{ ev, std::move(ev_obj), d.name, is_srv, fdwFlags ? fdwFlags : 0xFFFFFFFFu, 0 });
     return ev;
 }
 
@@ -2302,21 +2316,36 @@ static WINAPI BOOL tt_FreePrinterNotifyInfo(void *pInfo)
 static WINAPI BOOL tt_FindClosePrinterChangeNotification(HANDLE hChange)
 {
     if (!hChange || hChange == INVALID_HANDLE_VALUE) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    tt::Ref ev_ref;
     bool found = false;
     {
         spooler_state &s = S();
         std::lock_guard<std::mutex> g(s.mu);
         for (size_t i = 0; i < s.notifies.size(); i++) {
             if (s.notifies[i].event == hChange) {
-                s.notifies.erase(s.notifies.begin() + (long)i);
+                if (s.notifies[i].ev_obj) {
+                    tt_object *raw = s.notifies[i].ev_obj.get();
+                    __atomic_add_fetch(&raw->refs, 1, __ATOMIC_ACQ_REL);
+                    ev_ref = tt::Ref(raw);
+                }
                 found = true;
                 break;
             }
         }
     }
-    if (!found) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
-    return CloseHandle_ ? CloseHandle_(hChange) : TRUE;
+    if (!found || !ev_ref) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    if (!tt_handle_close_if(hChange, ev_ref.get())) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    {
+        spooler_state &s = S();
+        std::lock_guard<std::mutex> g(s.mu);
+        for (size_t i = 0; i < s.notifies.size(); i++) {
+            if (s.notifies[i].event == hChange && s.notifies[i].ev_obj.get() == ev_ref.get()) {
+                s.notifies.erase(s.notifies.begin() + (long)i);
+                break;
+            }
+        }
+    }
+    return TRUE;
 }
 
 /* ================================================================== Misc winspool.drv exports */
@@ -2446,13 +2475,13 @@ static WINAPI DWORD tt_PerfCollect(LPWSTR lpValueName, void **lppData, DWORD *lp
 }
 static WINAPI DWORD tt_PerfClose(void) { return ERR_SUCCESS_; }
 
-static WINAPI BOOL tt_XcvDataW(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbIn, BYTE *outData, DWORD cbOut, DWORD *pcbNeed, DWORD *pdwStatus)
+static BOOL xcv_data_impl(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbIn, BYTE *outData, DWORD cbOut, DWORD *pcbNeed, DWORD *pdwStatus, bool probe_status)
 {
     if (!tt_ws_is_valid_handle(hXcv, nullptr, nullptr, nullptr)) return FALSE;
     NTSTATUS st = 0;
     if (!dataName || !tt_probe_read_range(dataName, 2, &st) || !*dataName ||
         !pcbNeed || !tt_probe_write_range(pcbNeed, sizeof(DWORD), &st) ||
-        !pdwStatus || !tt_probe_write_range(pdwStatus, sizeof(DWORD), &st)) {
+        !pdwStatus || (probe_status && !tt_probe_write_range(pdwStatus, sizeof(DWORD), &st))) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
     if (cbIn && (!inData || !tt_probe_read_range(inData, cbIn, &st))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
@@ -2507,6 +2536,10 @@ static WINAPI BOOL tt_XcvDataW(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWOR
     }
     *pdwStatus = ERR_INVALID_PARAM_;
     return TRUE;
+}
+static WINAPI BOOL tt_XcvDataW(HANDLE hXcv, LPCWSTR dataName, BYTE *inData, DWORD cbIn, BYTE *outData, DWORD cbOut, DWORD *pcbNeed, DWORD *pdwStatus)
+{
+    return xcv_data_impl(hXcv, dataName, inData, cbIn, outData, cbOut, pcbNeed, pdwStatus, true);
 }
 
 /* ================================================================== spoolss (20 exports) */
@@ -2731,7 +2764,7 @@ WINAPI BOOL lmon_xcv_open(LPCWSTR obj, DWORD access, HANDLE *ph)
 WINAPI DWORD lmon_xcv_data(HANDLE hXcv, LPCWSTR name, BYTE *inb, DWORD cbin, BYTE *outb, DWORD cbout, DWORD *need)
 {
     DWORD status = ERR_SUCCESS_;
-    if (!tt_XcvDataW(hXcv, name, inb, cbin, outb, cbout, need, &status)) return tt_get_last_error();
+    if (!xcv_data_impl(hXcv, name, inb, cbin, outb, cbout, need, &status, false)) return tt_get_last_error();
     return status;
 }
 WINAPI BOOL lmon_xcv_close(HANDLE hXcv)
@@ -3798,8 +3831,9 @@ static WINAPI BOOL lspl_SplGetPrinterDriverEx(HANDLE h, LPWSTR env, DWORD lvl, L
 }
 static WINAPI BOOL lspl_SplGetDriverDir(LPWSTR buf, DWORD cb, HANDLE hs)
 {
+    (void)hs;
     DWORD need = 0;
-    return lspl_SplGetPrinterDriverDirectory(nullptr, nullptr, 1, (LPBYTE)buf, cb, &need, hs);
+    return get_spool_dir_impl(nullptr, nullptr, 1, (LPBYTE)buf, cb, &need, u"DRIVERS", true, false);
 }
 static WINAPI DWORD lspl_SplGetPrinterData(HANDLE h, LPWSTR val, LPDWORD type, LPBYTE data, DWORD cb, LPDWORD need)
 {

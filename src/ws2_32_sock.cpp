@@ -72,9 +72,17 @@ void tt_sock_last_close(tt_object *o) { if (o->u.file.sock) sock_teardown(o); }
 WINAPI int tt_ws2::tt_closesocket(SOCKET h)
 {
     int fd = -1;
-    { sref r; if (!r.get(h)) return SOCKET_ERROR; fd = r.fd; }
+    tt::Ref obj;
+    {
+        sref r;
+        if (!r.get(h)) return SOCKET_ERROR;
+        fd = r.fd;
+        r.unpin();
+        obj = std::move(r.o);
+    }
+    if (!obj) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (tt_debug >= 2) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
-    if (!tt_handle_close((HANDLE)h)) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
+    if (!tt_handle_close_if((HANDLE)h, obj.get())) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     return 0;
 }
 static WINAPI int tt_shutdown(SOCKET h, int how)

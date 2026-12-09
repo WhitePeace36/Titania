@@ -7,6 +7,7 @@
  * Paths are translated by tt_win_to_unix (drive mapping + case-insensitive resolution).
  */
 #include "file_internal.h"
+#include "nt_internal.h"
 #include <sys/uio.h>
 #include <vector>
 static HANDLE std_handles[3];
@@ -1303,8 +1304,6 @@ DWORD tt_file::nt_error(NTSTATUS st)
 static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, DWORD size)
 {
     struct IOSB { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
-    typedef NTSTATUS (WINAPI *set_t)(HANDLE, IOSB *, void *, ULONG, int);
-    static set_t nt_set = (set_t)tt_builtin_lookup("ntdll", "NtSetInformationFile");
     int nt;
     switch (cls) {
     case 0: nt = 4; break;    /* FileBasicInfo -> FileBasicInformation */
@@ -1318,6 +1317,10 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
     default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     if (!buf) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    {
+        NTSTATUS pst = 0;
+        if (size && !tt_probe_read_range(buf, size, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    }
     NTSTATUS st;
     if (nt == 10 || nt == 65) {
         const size_t P = sizeof(void *);   /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
@@ -1340,8 +1343,8 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
         memcpy(ri.data(), buf, 2 * P);
         *(DWORD *)(ri.data() + 2 * P) = (DWORD)name.size() * 2;
         memcpy(ri.data() + 2 * P + 4, name.data(), name.size() * 2);
-        st = nt_set(h, &io, ri.data(), (ULONG)ri.size(), nt);
-    } else st = nt_set(h, &io, buf, size, nt);
+        st = tt_nt_set_info_file_internal(h, &io, ri.data(), (ULONG)ri.size(), nt);
+    } else st = tt_nt_set_info_file_internal(h, &io, buf, size, nt);
     if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
     return TRUE;
 }

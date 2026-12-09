@@ -12,6 +12,7 @@
  * Note: CsrGetProcessId is already exported in src/ntdll.cpp.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -553,13 +554,9 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
     if (!tt_probe_read_val(PriorityClass, &req, &pst)) return pst;
     if (!tt_probe_write_range(PriorityClass, sizeof(ULONG), &pst)) return pst;
 
-    API(qproc, "ntdll", NtQueryInformationProcess, NTSTATUS (WINAPI *NtQueryInformationProcess_t)(HANDLE, ULONG, void *, ULONG, ULONG *));
-    API(sproc, "ntdll", NtSetInformationProcess, NTSTATUS (WINAPI *NtSetInformationProcess_t)(HANDLE, ULONG, const void *, ULONG));
-    if (!qproc || !sproc) return ST_NOT_SUPPORTED;
-
     PROCESS_PRIORITY_CLASS_ ppc = {};
     if (req == 0) {
-        NTSTATUS st = qproc(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+        NTSTATUS st = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
         if (st < 0) return st;
         ULONG cur = ppc.PriorityClass;
         memcpy(PriorityClass, &cur, sizeof(cur));
@@ -567,7 +564,7 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
     }
 
     if (req > 0xFFu) return ST_INVALID_PARAMETER;
-    NTSTATUS qst = qproc(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
+    NTSTATUS qst = tt_nt_query_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc), nullptr);
     if (qst < 0) {
         /* A handle granted only PROCESS_SET_INFORMATION fails query with STATUS_ACCESS_DENIED;
          * default Foreground = 0 and still apply the requested priority class. */
@@ -575,7 +572,7 @@ static WINAPI NTSTATUS tt_CsrSetPriorityClass(HANDLE Process, ULONG *PriorityCla
         ppc.Foreground = 0;
     }
     ppc.PriorityClass = (BYTE)req;
-    return sproc(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc));
+    return tt_nt_set_info_process_internal(Process, 18 /* ProcessPriorityClass */, &ppc, sizeof(ppc));
 }
 
 static WINAPI NTSTATUS tt_CsrpProcessCallbackRequest(void *ApiMessage)

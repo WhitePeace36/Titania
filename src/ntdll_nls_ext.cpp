@@ -3,6 +3,7 @@
  * NlsAnsiCodePage / NlsMbCodePageTag / NlsMbOemCodePageTag data exports.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "codepage.h"
 #include "nls.h"
 #include <vector>
@@ -253,14 +254,19 @@ static DWORD cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, DWO
 }
 
 static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc,
-                                          UINT cp, bool upcase, bool nul_terminate)
+                                          UINT cp, bool upcase, bool nul_terminate, bool probe_dst = true)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!dst || !src) return ST_ACCESS_VIOLATION;
     UNICODE_STRING u = {};
     STRING_ d = {};
-    if (!tt_probe_read_val(src, &u, &st) || !tt_probe_read_val(dst, &d, &st)) return st;
-    if (!tt_probe_write_range(dst, sizeof(*dst), &st)) return st;
+    if (!tt_probe_read_val(src, &u, &st)) return st;
+    if (probe_dst) {
+        if (!tt_probe_read_val(dst, &d, &st)) return st;
+        if (!tt_probe_write_range(dst, sizeof(*dst), &st)) return st;
+    } else {
+        memcpy(&d, dst, sizeof(d));
+    }
     if (u.Length && (!u.Buffer || !tt_probe_read_range(u.Buffer, u.Length, &st))) return st ? st : ST_ACCESS_VIOLATION;
     DWORD raw = cp_wc_to_mb(cp, nullptr, 0, u.Buffer, u.Length / 2, upcase);
     DWORD need = raw + (nul_terminate ? 1u : 0u);
@@ -285,7 +291,7 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
         ret = ST_BUFFER_OVERFLOW;
         DWORD fit = nul_terminate ? (DWORD)(d.MaximumLength - 1u) : (DWORD)d.MaximumLength;
         if (!d.Buffer) return ST_ACCESS_VIOLATION;
-        if (!tt_probe_write_range(d.Buffer, d.MaximumLength, &st)) return st;
+        if (probe_dst && !tt_probe_write_range(d.Buffer, d.MaximumLength, &st)) return st;
         if (fit) fit = cp_wc_to_mb(cp, d.Buffer, fit, u.Buffer, u.Length / 2, upcase);
         if (nul_terminate) d.Buffer[fit] = 0;
         dst->Length = (USHORT)fit;
@@ -293,7 +299,7 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
     }
     if (need) {
         if (!d.Buffer) return ST_ACCESS_VIOLATION;
-        if (!tt_probe_write_range(d.Buffer, need, &st)) return st;
+        if (probe_dst && !tt_probe_write_range(d.Buffer, need, &st)) return st;
         if (raw) cp_wc_to_mb(cp, d.Buffer, raw, u.Buffer, u.Length / 2, upcase);
         if (nul_terminate) d.Buffer[raw] = 0;
     }
@@ -482,15 +488,24 @@ static WINAPI WCHAR tt_RtlAnsiCharToUnicodeChar(char **ansi)
     return t->mb ? t->mb[ch] : (WCHAR)ch;
 }
 
-static WINAPI NTSTATUS tt_RtlMultiByteToUnicodeSize(DWORD *size, LPCSTR str, ULONG len)
+static NTSTATUS rtl_mb_to_unicode_size_impl(DWORD *size, LPCSTR str, ULONG len, bool probe_size)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!size) return ST_ACCESS_VIOLATION;
     if (len && (!str || !tt_probe_read_range(str, len, &st))) return st ? st : ST_ACCESS_VIOLATION;
     DWORD wchars = len ? cp_mb_to_wc(tt_acp, nullptr, 0, str, len) : 0;
     DWORD bytes = wchars * sizeof(WCHAR);
-    if (!tt_probe_write_val(size, bytes, &st)) return st;
+    if (probe_size) {
+        if (!tt_probe_write_val(size, bytes, &st)) return st;
+    } else {
+        *size = bytes;
+    }
     return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlMultiByteToUnicodeSize(DWORD *size, LPCSTR str, ULONG len)
+{
+    return rtl_mb_to_unicode_size_impl(size, str, len, true);
 }
 
 static WINAPI DWORD tt_RtlAnsiStringToUnicodeSize(const STRING_ *str)
@@ -500,7 +515,7 @@ static WINAPI DWORD tt_RtlAnsiStringToUnicodeSize(const STRING_ *str)
     STRING_ s = {};
     if (!tt_probe_read_val(str, &s, &st)) return sizeof(WCHAR);
     DWORD bytes = 0;
-    if (s.Length && s.Buffer) tt_RtlMultiByteToUnicodeSize(&bytes, s.Buffer, s.Length);
+    if (s.Length && s.Buffer) rtl_mb_to_unicode_size_impl(&bytes, s.Buffer, s.Length, false);
     return bytes + sizeof(WCHAR);
 }
 
@@ -663,7 +678,12 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeStringToOemString(STRING_ *dst, const 
 
 static WINAPI NTSTATUS tt_RtlUpcaseUnicodeStringToCountedOemString(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
-    return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, true, false);
+    return convert_ustr_to_mb_string(dst, src, alloc, tt_oemcp, true, false, true);
+}
+
+NTSTATUS tt_rtl_upcase_ustr_to_counted_oem_internal(void *dst_oem, const void *src_us, BOOLEAN alloc_buf)
+{
+    return convert_ustr_to_mb_string((STRING_ *)dst_oem, (const UNICODE_STRING *)src_us, alloc_buf, tt_oemcp, true, false, false);
 }
 
 /* ================================================================== Locale */

@@ -1306,13 +1306,14 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
     HANDLE d = __atomic_load_n(&dir, __ATOMIC_ACQUIRE);
     if (!d) {
         /* a service is in session 0: its directory is the global one (review 265 R-L1) */
-        static const char16_t sess[] = u"\\Sessions\\1\\BaseNamedObjects", glob[] = u"\\BaseNamedObjects";
-        const char16_t *name = tt_session0 ? glob : sess;
-        UNICODE_STRING us = {};
-        us.Length = (USHORT)((tt_session0 ? sizeof glob : sizeof sess) - 2); us.MaximumLength = us.Length + 2; us.Buffer = (WCHAR *)name;
-        OA oa = { sizeof oa, NULL, &us, 0, NULL, NULL };
-        NTSTATUS st = tt_NtOpenDirectoryObject(&d, 0xF000F, &oa);
-        if (st) return st;
+        int target_dir = tt_session0 ? DIR_BNO_GLOBAL : DIR_BNO_SESS1;
+        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        if (!o) return ST_NO_MEMORY;
+        o->u.custom.kind = DIR_KIND;
+        o->u.custom.data = (void *)(intptr_t)(target_dir + 2);
+        o->u.custom.destroy = dir_destroy;
+        d = tt_handle_alloc_access(o, map_dir_access(0xF000F));
+        if (!d) { tt_object_release(o); return ST_NO_MEMORY; }
         HANDLE expected = NULL;
         if (!__atomic_compare_exchange_n(&dir, &expected, d, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_handle_close(d); d = expected; }
         else tt_handle_set_flags(d, 2, 2);   /* HANDLE_FLAG_PROTECT_FROM_CLOSE: the program cannot close it */

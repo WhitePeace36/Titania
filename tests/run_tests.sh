@@ -1875,6 +1875,7 @@ run "kernelbase_w1_542 (kernelbase Wave KB-1: 48 KB-1 + 5 Win10/11 API-set expor
 run "kernel32_win10_txf_543 (Wave K32-1: 48 kernel32-only exports — TxF, AWE scatter, ThreadProfiling, VolumeMountPoint, Bandwidth, ShortName, UMS, JobSet, NUMA, PipeAttr, Debug)" "KERNEL32_WIN10_TXF_543 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernel32_win10_txf_543.exe
 run "advapi32_lsa_efs_546 (Wave ADV-3: final 75 advapi32 exports — LSA Account/TD/DomainPolicy/CAP/Sec, LogonUserEx/CredRename/MSChap, Safer/CodeAuthz, EFS, AppMgmt -> advapi32 100%)" "ADVAPI32_LSA_EFS_546 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania advapi32_lsa_efs_546.exe
 run "kernelbase_appmodel_547 (kernelbase Wave KB-2: 108 kernelbase-only AppModel, Packaging, AppContainer, AppX & PSM exports)" "KERNELBASE_APPMODEL_547 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_appmodel_547.exe
+run "siblings_545 (Topic 545: 123 host-pointer-to-tt_probe_* fixes across 39 files + 12 tt_handle_close_if TOCTOU/state-before-close APIs)" "SIBLINGS_545 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania siblings_545.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

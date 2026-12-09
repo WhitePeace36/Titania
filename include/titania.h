@@ -1460,6 +1460,8 @@ void tt_object_release(tt_object *o);
 tt_object *tt_object_new(int type);
 bool tt_handle_close(HANDLE h);
 bool tt_handle_close_if(HANDLE h, tt_object *expect);   /* only while h still refers to expect */
+NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect);   /* 0, STATUS_HANDLE_NOT_CLOSABLE, or STATUS_INVALID_HANDLE */
+bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts);
 /* the last handle of a file, pipe, socket or device was closed (iocp.cpp): its pending I/O is
  * cancelled (STATUS_CANCELLED to the event, APC and port), as Windows' IRP_MJ_CLEANUP does */
 void tt_io_last_close(tt_object *o);

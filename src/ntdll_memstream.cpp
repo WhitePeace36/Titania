@@ -11,6 +11,7 @@
  *              RtlCloneMemoryStream
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "com.h"
 #include <pthread.h>
 #include <stdint.h>
@@ -365,16 +366,16 @@ static WINAPI HRESULT tt_RtlReadMemoryStream(RtlIStream_ *This, void *Buffer, UL
     return HR_OK;
 }
 
-static WINAPI HRESULT tt_RtlReadOutOfProcessMemoryStream(RtlIStream_ *This, void *Buffer, ULONG Length, ULONG *BytesRead)
+static HRESULT rtl_read_oop_memstream_impl(RtlIStream_ *This, void *Buffer, ULONG Length, ULONG *BytesRead, bool probe_buf)
 {
     NTSTATUS pst = 0;
     if (BytesRead) {
-        if (!tt_probe_write_range(BytesRead, sizeof(ULONG), &pst)) return HR_POINTER;
+        if (probe_buf && !tt_probe_write_range(BytesRead, sizeof(ULONG), &pst)) return HR_POINTER;
         ULONG zero = 0;
         memcpy(BytesRead, &zero, sizeof(zero));
     }
     if (!This || !tt_probe_write_range(This, sizeof(RTL_MEMORY_STREAM_), &pst)) return HR_INVALIDARG;
-    if (Length > 0 && (!Buffer || !tt_probe_write_range(Buffer, Length, &pst))) return HR_POINTER;
+    if (Length > 0 && (!Buffer || (probe_buf && !tt_probe_write_range(Buffer, Length, &pst)))) return HR_POINTER;
 
     auto *s = reinterpret_cast<RTL_MEMORY_STREAM_ *>(This);
     if (!stream_bounds_ok(s)) return HR_INVALIDARG;
@@ -384,11 +385,9 @@ static WINAPI HRESULT tt_RtlReadOutOfProcessMemoryStream(RtlIStream_ *This, void
     if (to_read == 0) return HR_OK;
 
     if (!s->ProcessHandle) return HR_INVALIDARG;
-    API(nt_rvm, "ntdll", NtReadVirtualMemory, NTSTATUS (WINAPI *NtReadVirtualMemory_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *));
-    if (!nt_rvm) return HR_FAIL;
 
     SIZE_T actual = 0;
-    NTSTATUS st = nt_rvm(s->ProcessHandle, s->Current, Buffer, (SIZE_T)to_read, &actual);
+    NTSTATUS st = tt_nt_read_virtual_memory_internal(s->ProcessHandle, s->Current, Buffer, (SIZE_T)to_read, &actual);
     if (actual > (SIZE_T)to_read) actual = (SIZE_T)to_read;
     s->Current += actual;
     if (BytesRead) {
@@ -397,6 +396,11 @@ static WINAPI HRESULT tt_RtlReadOutOfProcessMemoryStream(RtlIStream_ *This, void
     }
     if (st < 0) return hresult_from_nt(st);
     return HR_OK;
+}
+
+static WINAPI HRESULT tt_RtlReadOutOfProcessMemoryStream(RtlIStream_ *This, void *Buffer, ULONG Length, ULONG *BytesRead)
+{
+    return rtl_read_oop_memstream_impl(This, Buffer, Length, BytesRead, true);
 }
 
 static WINAPI HRESULT tt_RtlWriteMemoryStream(RtlIStream_ *This, const void *Buffer, ULONG Length, ULONG *BytesWritten)
@@ -535,20 +539,23 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
     uint64_t total_read = 0, total_written = 0;
     HRESULT hr = HR_OK;
 
-    BYTE bounce[4096];
+    /* Allocate bounce buffer & written count in guest heap so tvtbl->Write (which may probe its args) succeeds on i386 non-LAA too. */
+    struct copy_scratch_ { BYTE buf[4096]; ULONG written; };
+    auto *sc = static_cast<copy_scratch_ *>(tt_heap_alloc(sizeof(copy_scratch_), false));
+    if (!sc) return E_OUTOFMEMORY;
     while (remaining > 0) {
-        ULONG want = (remaining > sizeof(bounce)) ? (ULONG)sizeof(bounce) : (ULONG)remaining;
+        ULONG want = (remaining > sizeof(sc->buf)) ? (ULONG)sizeof(sc->buf) : (ULONG)remaining;
         ULONG got = 0;
-        HRESULT read_hr = tt_RtlReadOutOfProcessMemoryStream(This, bounce, want, &got);
+        HRESULT read_hr = rtl_read_oop_memstream_impl(This, sc->buf, want, &got, false);
         if (got > 0) {
             total_read += got;
-            ULONG written = 0;
+            sc->written = 0;
             HRESULT write_hr = HR_OK;
             {
                 tt::AppCall app;
-                write_hr = tvtbl->Write(Target, bounce, got, &written);
+                write_hr = tvtbl->Write(Target, sc->buf, got, &sc->written);
             }
-            total_written += written;
+            total_written += sc->written;
             remaining -= got;
             if (write_hr < 0) {
                 hr = write_hr;
@@ -561,6 +568,7 @@ static WINAPI HRESULT tt_RtlCopyOutOfProcessMemoryStreamTo(RtlIStream_ *This, Rt
         }
         if (got == 0) break;
     }
+    tt_heap_free(sc);
 
     if (BytesRead) memcpy(BytesRead, &total_read, sizeof(total_read));
     if (BytesWritten) memcpy(BytesWritten, &total_written, sizeof(total_written));

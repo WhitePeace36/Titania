@@ -2436,12 +2436,10 @@ static WINAPI DWORD tt_RegisterIdleTask(
         return ERR_INVALID_PARAMETER_;
 
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, LPCWSTR);
-    typedef BOOL (WINAPI *dh_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
     typedef BOOL (WINAPI *ch_t)(HANDLE);
     auto ce = lookup_api<ce_t>("kernel32", "CreateEventW");
-    auto dh = lookup_api<dh_t>("kernel32", "DuplicateHandle");
     auto ch = lookup_api<ch_t>("kernel32", "CloseHandle");
-    if (!ce || !dh || !ch) return ERR_CALL_NOT_IMPL_;
+    if (!ce || !ch) return ERR_CALL_NOT_IMPL_;
 
     HANDLE ev_start = ce(nullptr, TRUE, FALSE, nullptr);
     if (!ev_start) return ERR_NOT_ENOUGH_MEMORY_;
@@ -2450,7 +2448,7 @@ static WINAPI DWORD tt_RegisterIdleTask(
 
     HANDLE cur_proc = (HANDLE)(intptr_t)-1;
     HANDLE own_start = nullptr;
-    if (!dh(cur_proc, ev_start, cur_proc, &own_start, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+    if (!tt_duplicate_handle_internal(cur_proc, ev_start, cur_proc, &own_start, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
         ch(ev_stop);
         ch(ev_start);
         return ERR_NOT_ENOUGH_MEMORY_;

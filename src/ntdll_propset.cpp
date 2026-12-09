@@ -13,6 +13,7 @@
  *   plugplay   NtGetPlugPlayEvent, ZwGetPlugPlayEvent
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "com.h"
 #include <algorithm>
 #include <map>
@@ -1190,10 +1191,6 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
     memcpy(OutContext, &nil, sizeof(nil));
     if (!RootDirectory) return ST_INVALID_HANDLE;
 
-    API(nt_create_key, "ntdll", NtCreateKey,
-        NTSTATUS (WINAPI *NtCreateKey_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES_ *, ULONG, UNICODE_STRING *, ULONG, ULONG *));
-    if (!nt_create_key) return ST_NOT_SUPPORTED;
-
     WCHAR rxact_name_buf[6] = { 'R', 'X', 'A', 'C', 'T', 0 };
     UNICODE_STRING rxact_name = {};
     rxact_name.Length = 10;
@@ -1207,7 +1204,7 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
 
     HANDLE rx_key = nullptr;
     ULONG disp = 0;
-    NTSTATUS st = nt_create_key(&rx_key, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp);
+    NTSTATUS st = tt_nt_create_key_internal(&rx_key, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp, false);
     if (st < 0) return st;
 
     auto *ctx = static_cast<RTL_RXACT_CONTEXT_ *>(tt_heap_alloc(sizeof(RTL_RXACT_CONTEXT_), true));
@@ -1351,52 +1348,26 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
         Context->RXactLog = nullptr;
     }
 
-    API(nt_create_key, "ntdll", NtCreateKey,
-        NTSTATUS (WINAPI *NtCreateKey_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES_ *, ULONG, UNICODE_STRING *, ULONG, ULONG *));
-    API(nt_open_key, "ntdll", NtOpenKey,
-        NTSTATUS (WINAPI *NtOpenKey_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES_ *));
-    API(nt_set_val, "ntdll", NtSetValueKey,
-        NTSTATUS (WINAPI *NtSetValueKey_t)(HANDLE, UNICODE_STRING *, ULONG, ULONG, const void *, ULONG));
     API(nt_del_key, "ntdll", NtDeleteKey,
         NTSTATUS (WINAPI *NtDeleteKey_t)(HANDLE));
-    API(nt_del_val, "ntdll", NtDeleteValueKey,
-        NTSTATUS (WINAPI *NtDeleteValueKey_t)(HANDLE, UNICODE_STRING *));
     API(nt_flush_key, "ntdll", NtFlushKey,
         NTSTATUS (WINAPI *NtFlushKey_t)(HANDLE));
     API(nt_close, "ntdll", NtClose,
         NTSTATUS (WINAPI *NtClose_t)(HANDLE));
 
-    if (!nt_create_key || !nt_open_key || !nt_set_val || !nt_del_key || !nt_del_val || !nt_close)
+    if (!nt_del_key || !nt_close)
         return ST_NOT_SUPPORTED;
 
     NTSTATUS final_st = ST_SUCCESS;
     for (const auto &act : ops) {
-        /* Allocate string/value bounce buffers in guest heap so Nt*Key probes succeed on both x64 and i386. */
-        size_t key_bytes = (act.subkey.size() + 1) * sizeof(WCHAR);
-        size_t val_bytes = (act.value_name.size() + 1) * sizeof(WCHAR);
-        size_t data_bytes = act.value_data.size();
-        auto *key_buf = static_cast<WCHAR *>(tt_heap_alloc(key_bytes, true));
-        auto *val_buf = static_cast<WCHAR *>(tt_heap_alloc(val_bytes, true));
-        BYTE *data_buf = data_bytes ? static_cast<BYTE *>(tt_heap_alloc(data_bytes, false)) : nullptr;
-        if (!key_buf || !val_buf || (data_bytes && !data_buf)) {
-            if (key_buf) tt_heap_free(key_buf);
-            if (val_buf) tt_heap_free(val_buf);
-            if (data_buf) tt_heap_free(data_buf);
-            if (final_st == ST_SUCCESS) final_st = ST_NO_MEMORY;
-            continue;
-        }
-        if (!act.subkey.empty()) memcpy(key_buf, act.subkey.data(), act.subkey.size() * sizeof(WCHAR));
-        if (!act.value_name.empty()) memcpy(val_buf, act.value_name.data(), act.value_name.size() * sizeof(WCHAR));
-        if (data_bytes) memcpy(data_buf, act.value_data.data(), data_bytes);
-
         UNICODE_STRING key_us = {};
         key_us.Length = (USHORT)(act.subkey.size() * sizeof(WCHAR));
-        key_us.MaximumLength = (USHORT)key_bytes;
-        key_us.Buffer = key_buf;
+        key_us.MaximumLength = (USHORT)((act.subkey.size() + 1) * sizeof(WCHAR));
+        key_us.Buffer = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(act.subkey.c_str()));
         UNICODE_STRING val_us = {};
         val_us.Length = (USHORT)(act.value_name.size() * sizeof(WCHAR));
-        val_us.MaximumLength = (USHORT)val_bytes;
-        val_us.Buffer = val_buf;
+        val_us.MaximumLength = (USHORT)((act.value_name.size() + 1) * sizeof(WCHAR));
+        val_us.Buffer = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(act.value_name.c_str()));
 
         if (act.op == RXACT_OP_SET_VALUE || act.op == RXACT_OP_SET_ATTR) {
             HANDLE h = act.key_handle;
@@ -1408,17 +1379,15 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
                 oa.ObjectName = &key_us;
                 oa.Attributes = 0x40 /* OBJ_CASE_INSENSITIVE */;
                 ULONG disp = 0;
-                NTSTATUS st = nt_create_key(&h, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp);
+                NTSTATUS st = tt_nt_create_key_internal(&h, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp, false);
                 if (st < 0) {
                     if (final_st == ST_SUCCESS) final_st = st;
-                    tt_heap_free(key_buf);
-                    tt_heap_free(val_buf);
-                    if (data_buf) tt_heap_free(data_buf);
                     continue;
                 }
                 opened = true;
             }
-            NTSTATUS st = nt_set_val(h, &val_us, 0, act.value_type, data_buf, (ULONG)data_bytes);
+            const void *data_ptr = act.value_data.empty() ? nullptr : act.value_data.data();
+            NTSTATUS st = tt_nt_set_value_key_internal(h, &val_us, 0, act.value_type, data_ptr, (ULONG)act.value_data.size(), false);
             if (st < 0 && final_st == ST_SUCCESS) final_st = st;
             if (opened) nt_close(h);
         } else if (act.op == RXACT_OP_DELETE || act.op == RXACT_OP_DELETE_ATTR) {
@@ -1432,24 +1401,17 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
                 oa.ObjectName = &key_us;
                 oa.Attributes = 0x40 /* OBJ_CASE_INSENSITIVE */;
                 DWORD acc = del_value ? 0x0002u /* KEY_SET_VALUE */ : 0x00010000u /* DELETE */;
-                NTSTATUS st = nt_open_key(&h, acc, &oa);
+                NTSTATUS st = tt_nt_open_key_ex_internal(&h, acc, &oa, 0, false);
                 if (st < 0) {
                     if (final_st == ST_SUCCESS) final_st = st;
-                    tt_heap_free(key_buf);
-                    tt_heap_free(val_buf);
-                    if (data_buf) tt_heap_free(data_buf);
                     continue;
                 }
                 opened = true;
             }
-            NTSTATUS st = del_value ? nt_del_val(h, &val_us) : nt_del_key(h);
+            NTSTATUS st = del_value ? tt_nt_delete_value_key_internal(h, &val_us) : nt_del_key(h);
             if (st < 0 && final_st == ST_SUCCESS) final_st = st;
             if (opened) nt_close(h);
         }
-
-        tt_heap_free(key_buf);
-        tt_heap_free(val_buf);
-        if (data_buf) tt_heap_free(data_buf);
     }
 
     if (flush && nt_flush_key && root_key) nt_flush_key(root_key);

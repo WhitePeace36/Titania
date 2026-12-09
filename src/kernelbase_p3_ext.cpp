@@ -832,19 +832,13 @@ static bool valid_computer_name_str(const std::u16string &s, size_t max_len)
     return true;
 }
 
-static WINAPI BOOL tt_SetComputerNameExW(int type, const WCHAR *buf)
+static BOOL set_computer_name_ex_impl(int type, const std::u16string &name)
 {
     if (type < 4 || type > 6) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     size_t max_len = (type == 4 /* PhysicalNetBIOS */) ? 15u : 63u;
-    std::u16string name;
-    DWORD perr = 0;
-    if (!probe_copy_wstr(buf, name, max_len + 1, &perr)) {
-        tt_set_last_error(perr);
-        return FALSE;
-    }
     if (!valid_computer_name_str(name, max_len)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -870,8 +864,28 @@ static WINAPI BOOL tt_SetComputerNameExW(int type, const WCHAR *buf)
     return TRUE;
 }
 
+static WINAPI BOOL tt_SetComputerNameExW(int type, const WCHAR *buf)
+{
+    if (type < 4 || type > 6) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t max_len = (type == 4 /* PhysicalNetBIOS */) ? 15u : 63u;
+    std::u16string name;
+    DWORD perr = 0;
+    if (!probe_copy_wstr(buf, name, max_len + 1, &perr)) {
+        tt_set_last_error(perr);
+        return FALSE;
+    }
+    return set_computer_name_ex_impl(type, name);
+}
+
 static WINAPI BOOL tt_SetComputerNameExA(int type, const char *buf)
 {
+    if (type < 4 || type > 6) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::string abuf;
     DWORD perr = 0;
     if (!probe_copy_astr(buf, abuf, 256, &perr)) {
@@ -879,7 +893,8 @@ static WINAPI BOOL tt_SetComputerNameExA(int type, const char *buf)
         return FALSE;
     }
     tt::A16 w(abuf.c_str());
-    return tt_SetComputerNameExW(type, w.c_str());
+    std::u16string name = w.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(w.c_str())) : std::u16string();
+    return set_computer_name_ex_impl(type, name);
 }
 
 static WINAPI BOOL tt_SetComputerNameW(const WCHAR *buf)
@@ -890,6 +905,18 @@ static WINAPI BOOL tt_SetComputerNameW(const WCHAR *buf)
 static WINAPI BOOL tt_SetComputerNameA(const char *buf)
 {
     return tt_SetComputerNameExA(4 /* ComputerNamePhysicalNetBIOS */, buf);
+}
+
+static std::u16string dns_hostname_to_netbios(const std::u16string &whost)
+{
+    std::u16string out;
+    for (char16_t c : whost) {
+        if (c == '.') break;
+        if (out.size() >= 15u) break;
+        if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
+        out.push_back(c);
+    }
+    return out;
 }
 
 static WINAPI BOOL tt_DnsHostnameToComputerNameExW(const WCHAR *hostname, WCHAR *computer_name, DWORD *size)
@@ -904,13 +931,7 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameExW(const WCHAR *hostname, WCHAR 
         tt_set_last_error(perr);
         return FALSE;
     }
-    std::u16string out;
-    for (char16_t c : whost) {
-        if (c == '.') break;
-        if (out.size() >= 15u) break;
-        if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
-        out.push_back(c);
-    }
+    std::u16string out = dns_hostname_to_netbios(whost);
     DWORD len = (DWORD)out.size();
     if (!computer_name || *size < len + 1) {
         *size = len + 1;
@@ -948,11 +969,10 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *com
         return FALSE;
     }
     tt::A16 wh(ahost.c_str());
-    WCHAR wout[32]{};
-    DWORD wlen = 32;
-    if (!tt_DnsHostnameToComputerNameW(wh.c_str(), wout, &wlen)) return FALSE;
+    std::u16string whost = wh.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(wh.c_str())) : std::u16string();
+    std::u16string out = dns_hostname_to_netbios(whost);
     /* L1: convert via tt_w2acp instead of lossy narrowing. */
-    char *acp = tt_w2acp(wout, (int)wlen);
+    char *acp = tt_w2acp(reinterpret_cast<const WCHAR *>(out.c_str()), (int)out.size());
     if (!acp) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     DWORD alen = (DWORD)strlen(acp);
     if (!computer_name || *size < alen + 1) {
@@ -1025,9 +1045,7 @@ static WINAPI NTSTATUS tt_RemapPredefinedHandleInternal(HKEY hkey, HKEY override
     if (idx < 0) return (NTSTATUS)0xC0000008;
     HKEY dup = nullptr;
     if (override_key) {
-        static void *s_dup;
-        auto pDup = k32_fn<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>(&s_dup, "DuplicateHandle");
-        if (!pDup || !pDup((HANDLE)(LONG_PTR)-1, override_key, (HANDLE)(LONG_PTR)-1, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
+        if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, override_key, (HANDLE)(LONG_PTR)-1, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
             return (NTSTATUS)0xC0000008;
     }
     tt::ScopedLock lk(g_predef_lock);
@@ -1537,14 +1555,9 @@ static bool res_id_from_w(LPCWSTR p, ResIdKey &out, DWORD *err)
     return true;
 }
 
-static WINAPI HANDLE tt_BeginUpdateResourceW(LPCWSTR file_name, BOOL delete_existing)
+static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delete_existing)
 {
-    std::u16string wpath;
-    DWORD perr = 0;
-    if (!probe_copy_wstr(file_name, wpath, 32768, &perr) || wpath.empty()) {
-        tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
-        return nullptr;
-    }
+    if (wpath.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     if (!u.c_str() || !*u.c_str()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     char *unix_path = tt_win_to_unix(u.c_str());
@@ -1584,6 +1597,17 @@ static WINAPI HANDLE tt_BeginUpdateResourceW(LPCWSTR file_name, BOOL delete_exis
     return (HANDLE)ctx;
 }
 
+static WINAPI HANDLE tt_BeginUpdateResourceW(LPCWSTR file_name, BOOL delete_existing)
+{
+    std::u16string wpath;
+    DWORD perr = 0;
+    if (!probe_copy_wstr(file_name, wpath, 32768, &perr) || wpath.empty()) {
+        tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    return begin_update_resource_impl(wpath, delete_existing);
+}
+
 static WINAPI HANDLE tt_BeginUpdateResourceA(LPCSTR file_name, BOOL delete_existing)
 {
     std::string apath;
@@ -1593,17 +1617,12 @@ static WINAPI HANDLE tt_BeginUpdateResourceA(LPCSTR file_name, BOOL delete_exist
         return nullptr;
     }
     tt::A16 w(apath.c_str());
-    return tt_BeginUpdateResourceW(w.c_str(), delete_existing);
+    std::u16string wpath = w.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(w.c_str())) : std::u16string();
+    return begin_update_resource_impl(wpath, delete_existing);
 }
 
-static WINAPI BOOL tt_UpdateResourceW(HANDLE hupd, LPCWSTR type, LPCWSTR name, WORD lang, void *data, DWORD cb)
+static BOOL update_resource_impl(HANDLE hupd, const ResIdKey &tk, const ResIdKey &nk, WORD lang, void *data, DWORD cb)
 {
-    ResIdKey tk, nk;
-    DWORD perr = 0;
-    if (!res_id_from_w(type, tk, &perr) || !res_id_from_w(name, nk, &perr)) {
-        tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     if (cb && (!data || !probe_read(data, cb))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
@@ -1632,31 +1651,47 @@ static WINAPI BOOL tt_UpdateResourceW(HANDLE hupd, LPCWSTR type, LPCWSTR name, W
     return TRUE;
 }
 
+static bool res_id_from_a(LPCSTR p, ResIdKey &out, DWORD *err)
+{
+    if (!p) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
+    if (((uintptr_t)p >> 16) == 0) {
+        out.is_str = false;
+        out.id = (WORD)(uintptr_t)p;
+        return true;
+    }
+    std::string a;
+    if (!probe_copy_astr(p, a, 256, err) || a.empty()) return false;
+    tt::A16 w(a.c_str());
+    std::u16string s = w.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(w.c_str())) : std::u16string();
+    if (s.empty()) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
+    for (char16_t &c : s) {
+        if (c >= 'a' && c <= 'z') c = (char16_t)(c - 32);
+    }
+    out.is_str = true;
+    out.str = std::move(s);
+    return true;
+}
+
+static WINAPI BOOL tt_UpdateResourceW(HANDLE hupd, LPCWSTR type, LPCWSTR name, WORD lang, void *data, DWORD cb)
+{
+    ResIdKey tk, nk;
+    DWORD perr = 0;
+    if (!res_id_from_w(type, tk, &perr) || !res_id_from_w(name, nk, &perr)) {
+        tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return update_resource_impl(hupd, tk, nk, lang, data, cb);
+}
+
 static WINAPI BOOL tt_UpdateResourceA(HANDLE hupd, LPCSTR type, LPCSTR name, WORD lang, void *data, DWORD cb)
 {
-    std::string at, an;
+    ResIdKey tk, nk;
     DWORD perr = 0;
-    WCHAR *wt = nullptr, *wn = nullptr;
-    if (((uintptr_t)type >> 16) != 0) {
-        if (!probe_copy_astr(type, at, 256, &perr)) { tt_set_last_error(perr); return FALSE; }
-        wt = tt_acp2w(at.c_str(), -1);
-    } else {
-        wt = (WCHAR *)type;
+    if (!res_id_from_a(type, tk, &perr) || !res_id_from_a(name, nk, &perr)) {
+        tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
-    if (((uintptr_t)name >> 16) != 0) {
-        if (!probe_copy_astr(name, an, 256, &perr)) {
-            if ((uintptr_t)type >> 16) free(wt);
-            tt_set_last_error(perr);
-            return FALSE;
-        }
-        wn = tt_acp2w(an.c_str(), -1);
-    } else {
-        wn = (WCHAR *)name;
-    }
-    BOOL ok = tt_UpdateResourceW(hupd, wt, wn, lang, data, cb);
-    if ((uintptr_t)type >> 16) free(wt);
-    if ((uintptr_t)name >> 16) free(wn);
-    return ok;
+    return update_resource_impl(hupd, tk, nk, lang, data, cb);
 }
 
 static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
@@ -2268,14 +2303,8 @@ static pthread_mutex_t g_locale_ov_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, std::u16string> g_locale_overrides;
 static std::unordered_map<uint64_t, std::u16string> g_calendar_overrides;
 
-static WINAPI BOOL tt_SetLocaleInfoW(DWORD lcid, DWORD lctype, const WCHAR *data)
+static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
 {
-    std::u16string wdata;
-    DWORD perr = 0;
-    if (!probe_copy_wstr(data, wdata, 256, &perr)) {
-        tt_set_last_error(perr);
-        return FALSE;
-    }
     static void *s_ivl;
     auto pIVL = k32_fn<BOOL (WINAPI *)(DWORD, DWORD)>(&s_ivl, "IsValidLocale");
     if (lcid && lcid != 0x0400u && lcid != 0x0800u && pIVL && !pIVL(lcid, 2)) {
@@ -2288,6 +2317,17 @@ static WINAPI BOOL tt_SetLocaleInfoW(DWORD lcid, DWORD lctype, const WCHAR *data
     return TRUE;
 }
 
+static WINAPI BOOL tt_SetLocaleInfoW(DWORD lcid, DWORD lctype, const WCHAR *data)
+{
+    std::u16string wdata;
+    DWORD perr = 0;
+    if (!probe_copy_wstr(data, wdata, 256, &perr)) {
+        tt_set_last_error(perr);
+        return FALSE;
+    }
+    return set_locale_info_impl(lcid, lctype, std::move(wdata));
+}
+
 static WINAPI BOOL tt_SetLocaleInfoA(DWORD lcid, DWORD lctype, const char *data)
 {
     std::string adata;
@@ -2297,7 +2337,17 @@ static WINAPI BOOL tt_SetLocaleInfoA(DWORD lcid, DWORD lctype, const char *data)
         return FALSE;
     }
     tt::A16 w(adata.c_str());
-    return tt_SetLocaleInfoW(lcid, lctype, w.c_str());
+    std::u16string wdata = w.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(w.c_str())) : std::u16string();
+    return set_locale_info_impl(lcid, lctype, std::move(wdata));
+}
+
+static int set_calendar_info_impl(DWORD lcid, DWORD calid, DWORD caltype, std::u16string wdata)
+{
+    if (!calid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    tt::ScopedLock lk(g_locale_ov_lock);
+    uint64_t key = ((uint64_t)lcid << 32) | ((uint64_t)(calid & 0xFFu) << 24) | (uint64_t)(caltype & 0xFFFFu);
+    g_calendar_overrides[key] = std::move(wdata);
+    return 1;
 }
 
 static WINAPI int tt_SetCalendarInfoW(DWORD lcid, DWORD calid, DWORD caltype, const WCHAR *data)
@@ -2308,22 +2358,20 @@ static WINAPI int tt_SetCalendarInfoW(DWORD lcid, DWORD calid, DWORD caltype, co
         tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return 0;
     }
-    tt::ScopedLock lk(g_locale_ov_lock);
-    uint64_t key = ((uint64_t)lcid << 32) | ((uint64_t)(calid & 0xFFu) << 24) | (uint64_t)(caltype & 0xFFFFu);
-    g_calendar_overrides[key] = std::move(wdata);
-    return 1;
+    return set_calendar_info_impl(lcid, calid, caltype, std::move(wdata));
 }
 
 static WINAPI int tt_SetCalendarInfoA(DWORD lcid, DWORD calid, DWORD caltype, const char *data)
 {
     std::string adata;
     DWORD perr = 0;
-    if (!probe_copy_astr(data, adata, 256, &perr)) {
-        tt_set_last_error(perr);
+    if (!calid || !probe_copy_astr(data, adata, 256, &perr)) {
+        tt_set_last_error(perr ? perr : ERROR_INVALID_PARAMETER);
         return 0;
     }
     tt::A16 w(adata.c_str());
-    return tt_SetCalendarInfoW(lcid, calid, caltype, w.c_str());
+    std::u16string wdata = w.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(w.c_str())) : std::u16string();
+    return set_calendar_info_impl(lcid, calid, caltype, std::move(wdata));
 }
 
 /* ============================================================================

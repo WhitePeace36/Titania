@@ -79,7 +79,6 @@ K32(WriteFile, BOOL, (HANDLE, const void *, DWORD, DWORD *, void *))
 K32(SetFilePointerEx, BOOL, (HANDLE, int64_t, int64_t *, DWORD))
 K32(GetFileType, DWORD, (HANDLE))
 K32(CloseHandle, BOOL, (HANDLE))
-K32(DuplicateHandle, BOOL, (HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))
 K32(CreateFileW, HANDLE, (const WCHAR *, DWORD, DWORD, SA *, DWORD, DWORD, HANDLE))
 K32(GetLastError, DWORD, (void))
 K32(SetLastError, void, (DWORD))
@@ -543,7 +542,7 @@ static CDECL int tt__dup2(int od, int nd)
     else if (io->wxflag & WX_OPEN) {
         HANDLE h;
         KeepErrno k;
-        if (DuplicateHandle_p()(cur_process(), io->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+        if (tt_duplicate_handle_internal(cur_process(), io->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
             int wx = io->wxflag & ~WX_DONTINHERIT;
             int em = io->exflag & (EF_UTF8 | EF_UTF16 | EF_UNK_UNICODE);
             if (in->wxflag & WX_OPEN) {
@@ -571,7 +570,7 @@ static CDECL int tt__dup(int od)
         IoLock l(od);
         if (l.i == &badioinfo || !(l.i->wxflag & WX_OPEN)) return fail(EBADF_);
         KeepErrno k;
-        if (!DuplicateHandle_p()(cur_process(), l.i->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+        if (!tt_duplicate_handle_internal(cur_process(), l.i->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
             DWORD e = GetLastError_p()();
             *tt_crt_doserrno() = e;
             k.e = dos_to_errno(e);

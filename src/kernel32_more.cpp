@@ -11,6 +11,7 @@
  *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
 #include <ctype.h>
@@ -246,9 +247,8 @@ static WINAPI int tt__lclose(int f)
 /* ------------------------------------------------------------------ processes, time */
 static WINAPI DWORD tt_GetProcessIdOfThread(HANDLE h)
 {
-    typedef LONG (WINAPI *nqit_t)(HANDLE, int, void *, ULONG, ULONG *);
     struct TBI { LONG ExitStatus; void *Teb; ULONG_PTR pid, tid, aff; LONG pr, bpr; } tbi = {};
-    if (api<nqit_t>("ntdll", "NtQueryInformationThread")(h, 0, &tbi, sizeof tbi, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    if (tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
     return (DWORD)tbi.pid;
 }
 static WINAPI UINT tt_GetSystemWow64Directory2W(WCHAR *buf, UINT n, WORD machine)

@@ -1603,10 +1603,9 @@ static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwC
     *pdwCookie = 0;
     if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
 
-    HANDLE cur = K32(GetCurrentProcess, HANDLE, void)();
+    HANDLE cur = (HANDLE)(LONG_PTR)-1;
     HANDLE dup = nullptr;
-    if (!K32(DuplicateHandle, BOOL, HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)(
-            cur, hEvent, cur, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+    if (!tt_duplicate_handle_internal(cur, hEvent, cur, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
         DWORD e = tt_get_last_error();
         return e ? hr_from_win32(e) : E_INVALIDARG;
     }

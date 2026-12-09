@@ -1007,7 +1007,7 @@ static WINAPI PVOID tt_RtlPcToFileHeader(PVOID pc, PVOID *base)
     if (base) *base = b;
     return b;
 }
-static WINAPI NTSTATUS tt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out)
+static NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out)
 {
     const NTSTATUS ST_OK = 0;
     const NTSTATUS ST_INVALID_PARAM = (NTSTATUS)0xC000000Du;
@@ -1017,8 +1017,10 @@ static WINAPI NTSTATUS tt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG 
     const uint64_t NT64_SIZE = 4u + sizeof(IMAGE_FILE_HEADER) + 240u;   /* sizeof(IMAGE_NT_HEADERS64) */
 
     if (!out) return ST_INVALID_PARAM;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(*out), &pst)) return pst;
+    if (probe_out) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(out, sizeof(*out), &pst)) return pst;
+    }
     *out = NULL;
     if (flags & ~RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK) return ST_INVALID_PARAM;
     if (!base || base == (void *)(intptr_t)-1) return ST_INVALID_PARAM;
@@ -1072,10 +1074,14 @@ static WINAPI NTSTATUS tt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG 
     *out = (IMAGE_NT_HEADERS_N *)(void *)nt;
     return ST_OK;
 }
+static WINAPI NTSTATUS tt_RtlImageNtHeaderEx(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out)
+{
+    return rtl_image_nt_header_ex_impl(flags, base, size, out, true);
+}
 static WINAPI PVOID tt_RtlImageNtHeader(HMODULE h)
 {
     IMAGE_NT_HEADERS_N *nt = NULL;
-    return tt_RtlImageNtHeaderEx(1u /* RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK */, h, 0, &nt) == 0 ? nt : NULL;
+    return rtl_image_nt_header_ex_impl(1u /* RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK */, h, 0, &nt, false) == 0 ? nt : NULL;
 }
 
 /* Resource APIs: PE resources are parsed directly from the image. */

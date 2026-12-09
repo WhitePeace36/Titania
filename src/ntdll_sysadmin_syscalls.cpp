@@ -22,6 +22,7 @@
  * validate everything and then refuse with STATUS_ACCESS_DENIED (as SetFirmwareEnvironmentVariable does).
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -239,20 +240,20 @@ void open_subkeys(const std::string &root, HANDLE self, std::vector<OpenSubKey> 
     }
 }
 
-typedef NTSTATUS (WINAPI *NtOpenKeyEx_t)(HANDLE *, DWORD, const void *, ULONG);
 typedef NTSTATUS (WINAPI *NtLoadKeyEx_t)(const void *, const void *, ULONG, HANDLE, HANDLE, DWORD, HANDLE *, void *);
 
 /* open the target key of NtQueryOpenSubKeys[Ex] (KEY_READ, as Windows) and find its path; it must be a hive root */
 NTSTATUS open_hive_root(const void *oa, HANDLE *h, std::string &path)
 {
-    static void *slot;
-    NtOpenKeyEx_t open_key = (NtOpenKeyEx_t)tt_cached_builtin(&slot, "ntdll", "NtOpenKeyEx");
-    if (!open_key) return ST_NOT_IMPLEMENTED;
     *h = nullptr;
-    if (NTSTATUS st = open_key(h, KEY_READ_, oa, 0)) return st;
+    if (NTSTATUS st = tt_nt_open_key_ex_internal(h, KEY_READ_, oa, 0, true)) return st;
     tt::Ref r = tt::handle(*h, TT_OBJ_KEY);
     NTSTATUS st = !r || !key_path(r, path) ? ST_INVALID_PARAMETER : is_hive_root_path(path) ? ST_OK : ST_INVALID_PARAMETER;
-    if (st) { tt_handle_close(*h); *h = nullptr; }
+    if (st) {
+        if (r) tt_handle_close_if(*h, r.get());
+        else tt_handle_close(*h);
+        *h = nullptr;
+    }
     return st;
 }
 

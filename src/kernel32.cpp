@@ -870,26 +870,35 @@ static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }
 /* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
  * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as
  * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */
-static int console_kind(HANDLE h);
-int tt_console_kind(HANDLE h) { return console_kind(h); }
+static int console_kind_ref(HANDLE h, tt_object **out_obj);
+int tt_console_kind(HANDLE h) { return console_kind_ref(h, nullptr); }
+int tt_console_kind_ref(HANDLE h, tt_object **out_obj) { return console_kind_ref(h, out_obj); }
 /* a terminal handle ('i'/'o') */
-int tt_console_tty_kind(HANDLE h)
+static int console_tty_kind_ref(HANDLE h, tt_object **out_obj)
 {
+    if (out_obj) *out_obj = nullptr;
     if (h == (HANDLE)(LONG_PTR)-10 || h == (HANDLE)(LONG_PTR)-11 || h == (HANDLE)(LONG_PTR)-12) h = tt_std_handle(-(int)(LONG_PTR)h - 10);
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o || o->u.file.fd < 0 || !isatty(o->u.file.fd)) return 0;
-    if (o->u.file.fd == 0) return 'i';
-    if (o->u.file.fd <= 2) return 'o';
-    int fl = fcntl(o->u.file.fd, F_GETFL);
-    return (fl & O_ACCMODE) == O_RDONLY ? 'i' : 'o';
+    int k;
+    if (o->u.file.fd == 0) k = 'i';
+    else if (o->u.file.fd <= 2) k = 'o';
+    else {
+        int fl = fcntl(o->u.file.fd, F_GETFL);
+        k = (fl & O_ACCMODE) == O_RDONLY ? 'i' : 'o';
+    }
+    if (out_obj) *out_obj = o.release();
+    return k;
 }
+int tt_console_tty_kind(HANDLE h) { return console_tty_kind_ref(h, nullptr); }
 /* terminal handles and off-screen screen buffers (console_output.cpp) */
-static int console_kind(HANDLE h)
+static int console_kind_ref(HANDLE h, tt_object **out_obj)
 {
-    extern int tt_console_buffer_kind(HANDLE h);
-    if (int k = tt_console_buffer_kind(h)) return k;
-    return tt_console_tty_kind(h);
+    extern int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj);
+    if (int k = tt_console_buffer_kind_ref(h, out_obj)) return k;
+    return console_tty_kind_ref(h, out_obj);
 }
+static int console_kind(HANDLE h) { return console_kind_ref(h, nullptr); }
 static DWORD console_input_mode = 0x1F7, console_output_mode = 0x7;   /* defaults; output includes VIRTUAL_TERMINAL_PROCESSING */
 DWORD tt_console_input_mode(void) { return console_input_mode; }
 static WINAPI BOOL tt_GetConsoleMode(HANDLE h, DWORD *m)

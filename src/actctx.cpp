@@ -27,6 +27,7 @@
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1060,18 +1061,37 @@ static WINAPI NTSTATUS tt_RtlQueryInformationActiveActivationContext(ULONG cls, 
     return tt_RtlQueryInformationActivationContext(QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX, nullptr, nullptr, cls, buf, size, retlen);
 }
 
-static WINAPI NTSTATUS tt_RtlFindActivationContextSectionString(ULONG flags, const void *ext, ULONG id,
-    const UNICODE_STRING *str, void *data)
+static NTSTATUS rtl_find_actctx_section_string_impl(ULONG flags, const void *ext, ULONG id,
+    const UNICODE_STRING *str, void *data, bool probe_str)
 {
-    NTSTATUS pst = 0;
     if (!str) return (NTSTATUS)0xC000000D;
     std::u16string s;
-    if (!tt_probe_unicode_string(str, s, &pst)) return pst;
+    if (probe_str) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_unicode_string(str, s, &pst)) return pst;
+    } else {
+        if ((str->Length & 1u) != 0 || str->Length > str->MaximumLength) return (NTSTATUS)0xC000000D;
+        if (str->Length > 0) {
+            if (!str->Buffer) return (NTSTATUS)0xC000000D;
+            s.assign(reinterpret_cast<const char16_t *>(str->Buffer), str->Length / 2);
+        }
+    }
     DWORD saved = tt_get_last_error();
     BOOL ok = tt_FindActCtxSectionStringW(flags, ext, id, (LPCWSTR)s.c_str(), data);
     DWORD err = tt_get_last_error();
     tt_set_last_error(saved);
     return ok ? 0 : actctx_err_to_nt(err);
+}
+
+static WINAPI NTSTATUS tt_RtlFindActivationContextSectionString(ULONG flags, const void *ext, ULONG id,
+    const UNICODE_STRING *str, void *data)
+{
+    return rtl_find_actctx_section_string_impl(flags, ext, id, str, data, true);
+}
+
+NTSTATUS tt_rtl_find_actctx_section_string_internal(ULONG flags, const void *ext_guid, ULONG section_id, const void *str_us, void *out_data)
+{
+    return rtl_find_actctx_section_string_impl(flags, ext_guid, section_id, (const UNICODE_STRING *)str_us, out_data, false);
 }
 
 static WINAPI NTSTATUS tt_RtlFindActivationContextSectionGuid(ULONG flags, const void *ext, ULONG id,

@@ -304,6 +304,22 @@ DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_
     *granted = r.granted;
     return 0;
 }
+DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted)
+{
+    *granted = 0;
+    TokRef t((HANDLE)(LONG_PTR)-6);
+    if (!t) return ERROR_ACCESS_DENIED;
+    if (token_type_imp(t.t) && (t.t->kind & 0xFF) < 1) return ERROR_ACCESS_DENIED;
+    if (!sd || !sd_has_owner_group((const SD_ *)sd)) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
+    const GENERIC_MAPPING_ *gm = (const GENERIC_MAPPING_ *)map;
+    DWORD want = map_generic(desired & ~0x02000000u, gm) | (desired & 0x02000000u);
+    ac_out r;
+    access_check((const SD_ *)sd, t.t, want, gm, NULL, NULL, 0, r);
+    if (r.status == ST_PRIVILEGE_NOT_HELD_) return 1314;
+    if (r.status) return ERROR_ACCESS_DENIED;
+    *granted = r.granted;
+    return 0;
+}
 static DWORD nt_to_win(NTSTATUS_S st)
 {
     switch ((DWORD)st) {
@@ -1212,7 +1228,8 @@ static WINAPI LONG tt_LsaClose(HANDLE h)
     if (!o || (o->u.custom.kind != 'L' && o->u.custom.kind != LSA_KIND_TRUSTED_DOMAIN &&
                o->u.custom.kind != LSA_KIND_SECRET && o->u.custom.kind != LSA_KIND_ACCOUNT))
         return ST_LSA_INVALID_HANDLE_;
-    return tt_handle_close_if(h, o.get()) ? 0 : ST_LSA_INVALID_HANDLE_;
+    NTSTATUS st = tt_handle_close_if_nt(h, o.get());
+    return st == 0 ? 0 : (LONG)st;
 }
 static WINAPI LONG tt_LsaFreeMemory(void *p) { if (p) tt_heap_free(p); return 0; }
 static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, ULONG n)

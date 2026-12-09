@@ -974,7 +974,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
         std::vector<BYTE> f;
         if (id == 3) {
             HANDLE dup = nullptr, self = (HANDLE)(intptr_t)-1;
-            api<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("kernel32", "DuplicateHandle")(self, (HANDLE)para, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */);
+            tt_duplicate_handle_internal(self, (HANDLE)para, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */);
             if (!dup) { store_release(s); *err = ERROR_INVALID_HANDLE; return nullptr; }
             s->hfile = dup;
             read_handle(dup, f);

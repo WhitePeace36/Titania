@@ -13,6 +13,7 @@
  *   securemem  RtlRegisterSecureMemoryCacheCallback, RtlFlushSecureMemoryCache
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include <algorithm>
 #include <deque>
 #include <pthread.h>
@@ -151,21 +152,15 @@ static WINAPI NTSTATUS tt_RtlSetProcessIsCritical(BOOLEAN new_val, BOOLEAN *old_
             return ST_UNSUCCESSFUL;
         }
     }
-    API(qproc, "ntdll", NtQueryInformationProcess,
-        NTSTATUS (WINAPI *NtQueryInformationProcess_t)(HANDLE, ULONG, void *, ULONG, ULONG *));
-    API(sproc, "ntdll", NtSetInformationProcess,
-        NTSTATUS (WINAPI *NtSetInformationProcess_t)(HANDLE, ULONG, void *, ULONG));
-    if (!sproc) return ST_NOT_SUPPORTED;
-
     if (old_val) {
         ULONG cur = 0;
-        if (qproc && qproc((HANDLE)(LONG_PTR)-1, 29 /* ProcessBreakOnTermination */, &cur, sizeof(cur), nullptr) == ST_SUCCESS)
+        if (tt_nt_query_info_process_internal((HANDLE)(LONG_PTR)-1, 29 /* ProcessBreakOnTermination */, &cur, sizeof(cur), nullptr) == ST_SUCCESS)
             *old_val = cur ? TRUE : FALSE;
         else
             *old_val = FALSE;
     }
     ULONG v = new_val ? 1u : 0u;
-    return sproc((HANDLE)(LONG_PTR)-1, 29 /* ProcessBreakOnTermination */, &v, sizeof(v));
+    return tt_nt_set_info_process_internal((HANDLE)(LONG_PTR)-1, 29 /* ProcessBreakOnTermination */, &v, sizeof(v));
 }
 
 static WINAPI NTSTATUS tt_RtlSetThreadIsCritical(BOOLEAN new_val, BOOLEAN *old_val, BOOLEAN need_breaks)
@@ -182,10 +177,8 @@ static WINAPI NTSTATUS tt_RtlSetThreadIsCritical(BOOLEAN new_val, BOOLEAN *old_v
     if (old_val) *old_val = g_thread_is_critical ? TRUE : FALSE;
     if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
 
-    API(sthr, "ntdll", NtSetInformationThread,
-        NTSTATUS (WINAPI *NtSetInformationThread_t)(HANDLE, ULONG, void *, ULONG));
     ULONG v = new_val ? 1u : 0u;
-    NTSTATUS st = sthr ? sthr((HANDLE)(LONG_PTR)-2, 18 /* ThreadBreakOnTermination */, &v, sizeof(v)) : ST_SUCCESS;
+    NTSTATUS st = tt_nt_set_info_thread_internal((HANDLE)(LONG_PTR)-2, 18 /* ThreadBreakOnTermination */, &v, sizeof(v));
     if (!st) g_thread_is_critical = (new_val != 0);
     return st;
 }
@@ -287,9 +280,7 @@ static WINAPI NTSTATUS tt_RtlRemoteCall(HANDLE process, HANDLE thread, void *cal
 
     API(susp, "ntdll", NtSuspendThread, NTSTATUS (WINAPI *NtSuspendThread_t)(HANDLE, ULONG *));
     API(res,  "ntdll", NtResumeThread,  NTSTATUS (WINAPI *NtResumeThread_t)(HANDLE, ULONG *));
-    API(gctx, "ntdll", NtGetContextThread, NTSTATUS (WINAPI *NtGetContextThread_t)(HANDLE, CONTEXT *));
-    API(sctx, "ntdll", NtSetContextThread, NTSTATUS (WINAPI *NtSetContextThread_t)(HANDLE, const CONTEXT *));
-    if (!gctx || !sctx || !susp || !res) return ST_NOT_SUPPORTED;
+    if (!susp || !res) return ST_NOT_SUPPORTED;
 
     bool did_suspend = false;
     if (!already_suspended) {
@@ -300,7 +291,7 @@ static WINAPI NTSTATUS tt_RtlRemoteCall(HANDLE process, HANDLE thread, void *cal
 
     CONTEXT ctx = {};
     ctx.ContextFlags = CONTEXT_FULL;
-    NTSTATUS st = gctx(thread, &ctx);
+    NTSTATUS st = tt_nt_get_context_thread_internal(thread, &ctx);
     if (!st) {
 #if TT_64
         uintptr_t orig_sp = (uintptr_t)ctx.Rsp;
@@ -342,7 +333,7 @@ static WINAPI NTSTATUS tt_RtlRemoteCall(HANDLE process, HANDLE thread, void *cal
             for (size_t i = 4; i < idx; i++) slots[1 + i] = eff_args[i];
             ctx.Rsp = (DWORD64)sp;
             ctx.Rip = (DWORD64)(uintptr_t)call_site;
-            st = sctx(thread, &ctx);
+            st = tt_nt_set_context_thread_internal(thread, &ctx);
         }
 #else
         uintptr_t orig_sp = (uintptr_t)ctx.Esp;
@@ -374,7 +365,7 @@ static WINAPI NTSTATUS tt_RtlRemoteCall(HANDLE process, HANDLE thread, void *cal
             for (ULONG i = 0; i < arg_count; i++) slots[pos++] = (DWORD)local_args[i];
             ctx.Esp = (DWORD)sp;
             ctx.Eip = (DWORD)(uintptr_t)call_site;
-            st = sctx(thread, &ctx);
+            st = tt_nt_set_context_thread_internal(thread, &ctx);
         }
 #endif
     }

@@ -1004,12 +1004,9 @@ UINT preview_billboard_impl(DWORD hprev, const ustr &ctrl, const ustr *bb)
 HANDLE dup_event_handle(HANDLE ev)
 {
     if (!ev) return nullptr;
-    typedef BOOL (WINAPI *dup_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
-    auto pDup = api<dup_t>("kernel32", "DuplicateHandle");
-    if (!pDup) return nullptr;
     HANDLE me = (HANDLE)(intptr_t)-1;
     HANDLE dup = nullptr;
-    if (!pDup(me, ev, me, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return nullptr;
+    if (!tt_duplicate_handle_internal(me, ev, me, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return nullptr;
     return dup;
 }
 

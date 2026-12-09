@@ -20,6 +20,7 @@
  *                              RtlAssert, RtlCopyMemoryNonTemporal, RtlNtStatusToDosErrorNoTeb, RtlIsEcCode, WinSqm*
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "nls.h"
 #include <algorithm>
 #include <atomic>
@@ -593,14 +594,9 @@ static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, b
     oa.Length = sizeof(OA_);
     oa.ObjectName = &us;
     oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
-    if (create) {
-        LOOKUP_API(fn, "ntdll", NtCreateKey, NTSTATUS (WINAPI *)(HANDLE *, DWORD, const OA_ *, ULONG, const UNICODE_STRING *, ULONG, ULONG *));
-        if (!fn) return ST_NOT_IMPLEMENTED;
-        return fn(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, nullptr);
-    }
-    LOOKUP_API(fn, "ntdll", NtOpenKey, NTSTATUS (WINAPI *)(HANDLE *, DWORD, const OA_ *));
-    if (!fn) return ST_NOT_IMPLEMENTED;
-    return fn(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa);
+    if (create)
+        return tt_nt_create_key_internal(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, nullptr, false);
+    return tt_nt_open_key_ex_internal(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, false);
 }
 
 /* ================================================================== Misc state */
@@ -791,11 +787,9 @@ static WINAPI NTSTATUS tt_RtlDestroyHandleTable(RTL_HANDLE_TABLE_ *tab)
     NTSTATUS st = ST_SUCCESS;
     if (!tab || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return st ? st : ST_INVALID_PARAMETER;
     if (!tab->FirstHandle) return ST_SUCCESS;
-    LOOKUP_API(vfree, "ntdll", NtFreeVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, SIZE_T *, ULONG));
-    if (!vfree) return ST_NOT_IMPLEMENTED;
     void *base = tab->FirstHandle;
     SIZE_T sz = 0;
-    NTSTATUS ret = vfree((HANDLE)(LONG_PTR)-1, &base, &sz, 0x8000 /* MEM_RELEASE */);
+    NTSTATUS ret = tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &sz, 0x8000 /* MEM_RELEASE */);
     tab->FirstHandle = tab->ReservedMemory = tab->MaxHandle = tab->NextFree = nullptr;
     return ret;
 }
@@ -806,13 +800,11 @@ static WINAPI RTL_HANDLE_ *tt_RtlAllocateHandle(RTL_HANDLE_TABLE_ *tab, ULONG *i
     if (!tab || !tt_probe_write_range(tab, sizeof(RTL_HANDLE_TABLE_), &st)) return nullptr;
     if (tab->HandleSize < sizeof(RTL_HANDLE_) || !tab->MaxHandleCount) return nullptr;
     if ((SIZE_T)tab->MaxHandleCount > SIZE_MAX / (SIZE_T)tab->HandleSize) return nullptr;
-    LOOKUP_API(valloc, "ntdll", NtAllocateVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG));
-    if (!valloc) return nullptr;
     SIZE_T total_bytes = (SIZE_T)tab->MaxHandleCount * (SIZE_T)tab->HandleSize;
     if (!tab->FirstHandle) {
         void *base = nullptr;
         SIZE_T max_sz = total_bytes;
-        if (valloc((HANDLE)(LONG_PTR)-1, &base, 0, &max_sz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */) != ST_SUCCESS)
+        if (tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, 0, &max_sz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */) != ST_SUCCESS)
             return nullptr;
         tab->FirstHandle = base;
         tab->ReservedMemory = base;
@@ -832,7 +824,7 @@ static WINAPI RTL_HANDLE_ *tt_RtlAllocateHandle(RTL_HANDLE_TABLE_ *tab, ULONG *i
         if (commit_step > max_commit_rem - already_committed_u) commit_step = max_commit_rem - already_committed_u;
         void *addr = already_committed;
         SIZE_T commit = commit_step;
-        if (valloc((HANDLE)(LONG_PTR)-1, &addr, 0, &commit, 0x1000 /* MEM_COMMIT */, 0x04) != ST_SUCCESS)
+        if (tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &addr, 0, &commit, 0x1000 /* MEM_COMMIT */, 0x04) != ST_SUCCESS)
             return nullptr;
         BYTE *limit = already_committed + commit;
         if (limit > max_h) limit = max_h;
@@ -908,15 +900,29 @@ static WINAPI NTSTATUS tt_RtlpNtCreateKey(HANDLE *retkey, DWORD access, const OA
 {
     (void)title_idx; (void)cls; (void)options;
     NTSTATUS st = ST_SUCCESS;
+    if (!tt_probe_write_range(retkey, sizeof(HANDLE), &st)) return st;
+    if (dispos && !tt_probe_write_range(dispos, sizeof(ULONG), &st)) return st;
     OA_ oa = {};
-    const OA_ *use_oa = attr;
+    std::u16string oname;
+    UNICODE_STRING local_us = {};
     if (attr) {
         if (!tt_probe_read_val(attr, &oa, &st)) return st;
+        if (oa.ObjectName) {
+            if (!tt_probe_unicode_string(oa.ObjectName, oname, &st)) return st;
+            local_us.Length = local_us.MaximumLength = (USHORT)(oname.size() * 2);
+            local_us.Buffer = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(oname.c_str()));
+            oa.ObjectName = &local_us;
+        }
         oa.Attributes &= ~(0x10u | 0x20u); /* OBJ_PERMANENT | OBJ_EXCLUSIVE */
-        use_oa = &oa;
     }
-    LOOKUP_API(fn, "ntdll", NtCreateKey, NTSTATUS (WINAPI *)(HANDLE *, DWORD, const OA_ *, ULONG, const UNICODE_STRING *, ULONG, ULONG *));
-    return fn ? fn(retkey, access, use_oa, 0, nullptr, 0, dispos) : ST_NOT_IMPLEMENTED;
+    HANDLE out_h = nullptr;
+    ULONG out_disp = 0;
+    NTSTATUS ret = tt_nt_create_key_internal(&out_h, access, attr ? &oa : nullptr, 0, nullptr, 0, dispos ? &out_disp : nullptr, false);
+    if (ret == ST_SUCCESS) {
+        memcpy(retkey, &out_h, sizeof out_h);
+        if (dispos) memcpy(dispos, &out_disp, sizeof out_disp);
+    }
+    return ret;
 }
 
 static WINAPI NTSTATUS tt_RtlpNtOpenKey(HANDLE *retkey, DWORD access, OA_ *attr)
@@ -943,14 +949,12 @@ static WINAPI NTSTATUS tt_RtlpNtEnumerateSubKey(HANDLE hkey, UNICODE_STRING *out
     UNICODE_STRING u = {};
     if (!tt_probe_read_val(out, &u, &st)) return st;
     if (!tt_probe_write_range(out, sizeof(UNICODE_STRING), &st)) return st;
-    LOOKUP_API(fn, "ntdll", NtEnumerateKey, NTSTATUS (WINAPI *)(HANDLE, ULONG, ULONG, void *, ULONG, ULONG *));
-    if (!fn) return ST_NOT_IMPLEMENTED;
     /* KEY_BASIC_INFORMATION: LastWriteTime(8), TitleIndex(4), NameLength(4), Name[] */
     constexpr ULONG kHdr = 16;
     ULONG buflen = u.MaximumLength ? (kHdr + u.MaximumLength) : 0;
     std::vector<BYTE> buf(buflen ? buflen : kHdr);
     ULONG res = 0;
-    NTSTATUS ret = fn(hkey, index, 0 /* KeyBasicInformation */, buflen ? buf.data() : nullptr, buflen, &res);
+    NTSTATUS ret = tt_nt_enumerate_key_internal(hkey, index, 0 /* KeyBasicInformation */, buflen ? buf.data() : nullptr, buflen, &res);
     ULONG name_len = res >= kHdr ? res - kHdr : 0;
     if (ret == ST_BUFFER_OVERFLOW || ret == ST_BUFFER_TOO_SMALL) {
         out->Length = (USHORT)name_len;
@@ -976,8 +980,6 @@ static WINAPI NTSTATUS tt_RtlpNtQueryValueKey(HANDLE hkey, ULONG *result_type, B
     NTSTATUS st = ST_SUCCESS;
     DWORD cap = 0;
     if (result_len && !tt_probe_read_val(result_len, &cap, &st)) return st;
-    LOOKUP_API(fn, "ntdll", NtQueryValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *, ULONG, void *, ULONG, ULONG *));
-    if (!fn) return ST_NOT_IMPLEMENTED;
     /* KEY_VALUE_PARTIAL_INFORMATION: TitleIndex(4), Type(4), DataLength(4), Data[] */
     constexpr ULONG kHdr = 12;
     BYTE sbuf[256] = {};
@@ -986,13 +988,13 @@ static WINAPI NTSTATUS tt_RtlpNtQueryValueKey(HANDLE hkey, ULONG *result_type, B
     ULONG buflen = sizeof(sbuf);
     UNICODE_STRING empty = {};
     ULONG res = 0;
-    NTSTATUS ret = fn(hkey, &empty, 2 /* KeyValuePartialInformation */, buf, buflen, &res);
+    NTSTATUS ret = tt_nt_query_value_key_internal(hkey, &empty, 2 /* KeyValuePartialInformation */, buf, buflen, &res);
     if ((ret == ST_BUFFER_OVERFLOW || ret == ST_BUFFER_TOO_SMALL) && res > buflen && cap > 0) {
         hbuf = (BYTE *)malloc(res);
         if (!hbuf) return ST_NO_MEMORY;
         buf = hbuf;
         buflen = res;
-        ret = fn(hkey, &empty, 2 /* KeyValuePartialInformation */, buf, buflen, &res);
+        ret = tt_nt_query_value_key_internal(hkey, &empty, 2 /* KeyValuePartialInformation */, buf, buflen, &res);
     }
     if (ret == ST_SUCCESS || ret == ST_BUFFER_OVERFLOW) {
         ULONG vtype = 0, dlen = 0;
@@ -1017,20 +1019,16 @@ static WINAPI NTSTATUS tt_RtlpNtQueryValueKey(HANDLE hkey, ULONG *result_type, B
 
 static WINAPI NTSTATUS tt_RtlpNtSetValueKey(HANDLE hkey, ULONG type, const void *data, ULONG count)
 {
-    LOOKUP_API(fn, "ntdll", NtSetValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *, ULONG, ULONG, const void *, ULONG));
-    if (!fn) return ST_NOT_IMPLEMENTED;
     UNICODE_STRING empty = {};
-    return fn(hkey, &empty, 0, type, data, count);
+    return tt_nt_set_value_key_internal(hkey, &empty, 0, type, data, count, true);
 }
 
 static NTSTATUS validate_reg_handle(HANDLE h)
 {
     if (!h) return ST_INVALID_HANDLE;
-    LOOKUP_API(qk, "ntdll", NtQueryKey, NTSTATUS (WINAPI *)(HANDLE, ULONG, void *, ULONG, ULONG *));
-    if (!qk) return ST_SUCCESS;
     BYTE tmp[32] = {};
     ULONG res = 0;
-    NTSTATUS st = qk(h, 0 /* KeyBasicInformation */, tmp, sizeof(tmp), &res);
+    NTSTATUS st = tt_nt_query_key_internal(h, 0 /* KeyBasicInformation */, tmp, sizeof(tmp), &res);
     if (st == ST_SUCCESS || st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) return ST_SUCCESS;
     return ST_INVALID_HANDLE;
 }
@@ -1071,19 +1069,17 @@ static WINAPI NTSTATUS tt_RtlCreateRegistryKey(ULONG rel, WCHAR *path)
 
 static WINAPI NTSTATUS tt_RtlDeleteRegistryValue(ULONG rel, const WCHAR *path, const WCHAR *value_name)
 {
-    LOOKUP_API(delv, "ntdll", NtDeleteValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *));
     LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
-    if (!delv) return ST_NOT_IMPLEMENTED;
     size_t vlen = 0;
     if (value_name && (!tt_safe_wcsnlen(value_name, 32768, &vlen) || vlen >= 32768)) return ST_ACCESS_VIOLATION;
     UNICODE_STRING vs = {};
     vs.Length = vs.MaximumLength = (USHORT)(vlen * 2);
     vs.Buffer = (WCHAR *)value_name;
-    if (rel & RTL_REG_HANDLE) return delv((HANDLE)path, &vs);
+    if (rel & RTL_REG_HANDLE) return tt_nt_delete_value_key_internal((HANDLE)path, &vs);
     HANDLE hk = nullptr;
     NTSTATUS st = open_reg_rel(rel, path, &hk, false);
     if (st) return st;
-    st = delv(hk, &vs);
+    st = tt_nt_delete_value_key_internal(hk, &vs);
     if (cl) cl(hk);
     return st;
 }
@@ -1091,19 +1087,17 @@ static WINAPI NTSTATUS tt_RtlDeleteRegistryValue(ULONG rel, const WCHAR *path, c
 static WINAPI NTSTATUS tt_RtlWriteRegistryValue(ULONG rel, const WCHAR *path, const WCHAR *name,
     ULONG type, void *data, ULONG len)
 {
-    LOOKUP_API(setv, "ntdll", NtSetValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *, ULONG, ULONG, const void *, ULONG));
     LOOKUP_API(cl, "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
-    if (!setv) return ST_NOT_IMPLEMENTED;
     size_t nlen = 0;
     if (name && (!tt_safe_wcsnlen(name, 32768, &nlen) || nlen >= 32768)) return ST_ACCESS_VIOLATION;
     UNICODE_STRING vs = {};
     vs.Length = vs.MaximumLength = (USHORT)(nlen * 2);
     vs.Buffer = (WCHAR *)name;
-    if (rel & RTL_REG_HANDLE) return setv((HANDLE)path, &vs, 0, type, data, len);
+    if (rel & RTL_REG_HANDLE) return tt_nt_set_value_key_internal((HANDLE)path, &vs, 0, type, data, len, true);
     HANDLE hk = nullptr;
     NTSTATUS st = open_reg_rel(rel, path, &hk, false);
     if (st) return st;
-    st = setv(hk, &vs, 0, type, data, len);
+    st = tt_nt_set_value_key_internal(hk, &vs, 0, type, data, len, true);
     if (cl) cl(hk);
     return st;
 }
@@ -1114,13 +1108,8 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
     NTSTATUS st = ST_SUCCESS;
     if (!table) return ST_INVALID_PARAMETER;
     if (!path && ((rel & RTL_REG_HANDLE) || (rel & 0xFFu) == RTL_REG_ABSOLUTE)) return ST_INVALID_PARAMETER;
-    LOOKUP_API(qval, "ntdll", NtQueryValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *, ULONG, void *, ULONG, ULONG *));
-    LOOKUP_API(eval, "ntdll", NtEnumerateValueKey, NTSTATUS (WINAPI *)(HANDLE, ULONG, ULONG, void *, ULONG, ULONG *));
-    LOOKUP_API(dval, "ntdll", NtDeleteValueKey, NTSTATUS (WINAPI *)(HANDLE, const UNICODE_STRING *));
-    LOOKUP_API(okey, "ntdll", NtOpenKey, NTSTATUS (WINAPI *)(HANDLE *, DWORD, const OA_ *));
     LOOKUP_API(cl,   "ntdll", NtClose, NTSTATUS (WINAPI *)(HANDLE));
     LOOKUP_API(exp,  "ntdll", RtlExpandEnvironmentStrings_U, NTSTATUS (WINAPI *)(void *, const UNICODE_STRING *, UNICODE_STRING *, ULONG *));
-    if (!qval || !eval) return ST_NOT_IMPLEMENTED;
 
     bool owned_top = false;
     HANDLE topkey = nullptr;
@@ -1281,7 +1270,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (h && h != topkey && cl) cl(h);
             if (q.Flags & RTL_QREG_SUBKEY) {
                 h = nullptr;
-                if (!q.Name || !okey) { ret = ST_INVALID_PARAMETER; break; }
+                if (!q.Name) { ret = ST_INVALID_PARAMETER; break; }
                 size_t slen = 0;
                 if (!tt_safe_wcsnlen(q.Name, 32768, &slen) || slen >= 32768) { ret = ST_ACCESS_VIOLATION; break; }
                 UNICODE_STRING sub_us = make_ustr((USHORT)(slen * 2), (USHORT)(slen * 2), (WCHAR *)q.Name);
@@ -1290,7 +1279,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 oa.RootDirectory = topkey;
                 oa.ObjectName = &sub_us;
                 oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
-                NTSTATUS os = okey(&h, 0x20019u /* KEY_READ */, &oa);
+                NTSTATUS os = tt_nt_open_key_ex_internal(&h, 0x20019u /* KEY_READ */, &oa, 0, false);
                 if (os) { ret = os; break; }
             } else {
                 h = topkey;
@@ -1313,22 +1302,22 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             for (ULONG i = 0;;) {
                 ULONG need = 0;
                 std::vector<BYTE> buf(256);
-                NTSTATUS es = eval(h, i, 1 /* KeyValueFullInformation */, buf.data(), (ULONG)buf.size(), &need);
+                NTSTATUS es = tt_nt_enumerate_value_key_internal(h, i, 1 /* KeyValueFullInformation */, buf.data(), (ULONG)buf.size(), &need);
                 if (es == ST_NO_MORE_ENTRIES) break;
                 if (es == ST_BUFFER_OVERFLOW || es == ST_BUFFER_TOO_SMALL) {
                     buf.resize(need + 8);
-                    es = eval(h, i, 1, buf.data(), (ULONG)buf.size(), &need);
+                    es = tt_nt_enumerate_value_key_internal(h, i, 1, buf.data(), (ULONG)buf.size(), &need);
                 }
                 if (es) break;
                 count++;
                 NTSTATUS rs = report_val(buf.data(), q);
                 if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; goto done; }
                 bool deleted = false;
-                if ((q.Flags & RTL_QREG_DELETE) && dval) {
+                if (q.Flags & RTL_QREG_DELETE) {
                     ULONG nlen = 0;
                     memcpy(&nlen, buf.data() + 16, 4);
                     UNICODE_STRING vn = make_ustr((USHORT)nlen, (USHORT)nlen, (WCHAR *)(buf.data() + 20));
-                    if (dval(h, &vn) == ST_SUCCESS) deleted = true;
+                    if (tt_nt_delete_value_key_internal(h, &vn) == ST_SUCCESS) deleted = true;
                 }
                 if (!deleted) i++;
             }
@@ -1339,10 +1328,10 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             UNICODE_STRING vn = make_ustr((USHORT)(nlen * 2), (USHORT)(nlen * 2), (WCHAR *)q.Name);
             ULONG need = 0;
             std::vector<BYTE> buf(256);
-            NTSTATUS qs = qval(h, &vn, 1 /* KeyValueFullInformation */, buf.data(), (ULONG)buf.size(), &need);
+            NTSTATUS qs = tt_nt_query_value_key_internal(h, &vn, 1 /* KeyValueFullInformation */, buf.data(), (ULONG)buf.size(), &need);
             if (qs == ST_BUFFER_OVERFLOW || qs == ST_BUFFER_TOO_SMALL) {
                 buf.resize(need + 8);
-                qs = qval(h, &vn, 1, buf.data(), (ULONG)buf.size(), &need);
+                qs = tt_nt_query_value_key_internal(h, &vn, 1, buf.data(), (ULONG)buf.size(), &need);
             }
             if (qs != ST_SUCCESS) {
                 if (q.Flags & RTL_QREG_REQUIRED) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
@@ -1353,7 +1342,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             } else {
                 NTSTATUS rs = report_val(buf.data(), q);
                 if (rs != ST_SUCCESS && ((q.Flags & RTL_QREG_DIRECT) || rs != ST_BUFFER_TOO_SMALL)) { ret = rs; break; }
-                if ((q.Flags & RTL_QREG_DELETE) && dval) dval(h, &vn);
+                if (q.Flags & RTL_QREG_DELETE) tt_nt_delete_value_key_internal(h, &vn);
             }
         }
     }
@@ -1697,8 +1686,12 @@ static WINAPI BOOLEAN tt_RtlIsNameLegalDOS8Dot3(const UNICODE_STRING *unicode, S
     STRING_ local_oem = {};
     local_oem.Length = 0; local_oem.MaximumLength = 12; local_oem.Buffer = local_buf;
     STRING_ *use_oem = oem ? oem : &local_oem;
-    if (oem && !tt_probe_write_range(oem, sizeof(STRING_), &st)) return FALSE;
-    if (u2oem(use_oem, unicode, FALSE) != ST_SUCCESS) return FALSE;
+    if (oem) {
+        if (!tt_probe_write_range(oem, sizeof(STRING_), &st)) return FALSE;
+        if (u2oem(oem, unicode, FALSE) != ST_SUCCESS) return FALSE;
+    } else {
+        if (tt_rtl_upcase_ustr_to_counted_oem_internal(&local_oem, unicode, FALSE) != ST_SUCCESS) return FALSE;
+    }
     if (use_oem->Length == 0 || use_oem->Length > 12) return FALSE;
     const char *s = use_oem->Buffer;
     USHORT n = use_oem->Length;
@@ -1875,23 +1868,21 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
     if (reserve < 0x100000) reserve = 0x100000;
     if (reserve > SIZE_MAX - (SIZE_T)0xFFFFu) return ST_INVALID_PARAMETER;
     reserve = (reserve + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
-    LOOKUP_API(valloc, "ntdll", NtAllocateVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG));
-    LOOKUP_API(vfree,  "ntdll", NtFreeVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, SIZE_T *, ULONG));
-    if (!valloc) return ST_NOT_IMPLEMENTED;
     void *base = nullptr;
     SIZE_T rsz = reserve;
-    NTSTATUS ret = valloc((HANDLE)(LONG_PTR)-1, &base, zero_bits, &rsz, 0x2000 /* MEM_RESERVE */, 0x04);
+    NTSTATUS ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, zero_bits, &rsz, 0x2000 /* MEM_RESERVE */, 0x04);
     if (ret) return ret;
     void *guard = (BYTE *)base + 4096;
     SIZE_T gsz = 4096;
-    ret = valloc((HANDLE)(LONG_PTR)-1, &guard, 0, &gsz, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
+    ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &guard, 0, &gsz, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
     if (!ret) {
         void *comm = (BYTE *)base + 8192;
         SIZE_T csz = reserve - 8192;
-        ret = valloc((HANDLE)(LONG_PTR)-1, &comm, 0, &csz, 0x1000, 0x04);
+        ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &comm, 0, &csz, 0x1000, 0x04);
     }
     if (ret) {
-        if (vfree) { void *fb = base; SIZE_T fsz = 0; vfree((HANDLE)(LONG_PTR)-1, &fb, &fsz, 0x8000); }
+        void *fb = base; SIZE_T fsz = 0;
+        tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &fb, &fsz, 0x8000);
         return ret;
     }
     stack->OldStackBase = nullptr;
@@ -1905,11 +1896,9 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
 static WINAPI void tt_RtlFreeUserStack(void *stack)
 {
     if (!stack) return;
-    LOOKUP_API(vfree, "ntdll", NtFreeVirtualMemory, NTSTATUS (WINAPI *)(HANDLE, void **, SIZE_T *, ULONG));
-    if (!vfree) return;
     void *base = stack;
     SIZE_T sz = 0;
-    vfree((HANDLE)(LONG_PTR)-1, &base, &sz, 0x8000 /* MEM_RELEASE */);
+    tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &sz, 0x8000 /* MEM_RELEASE */);
 }
 
 static WINAPI NTSTATUS tt_RtlInitializeNtUserPfn(const void *procsA, ULONG sizeA,

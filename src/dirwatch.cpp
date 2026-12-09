@@ -732,17 +732,36 @@ static WINAPI BOOL tt_FindNextChangeNotification(HANDLE h)
 }
 static WINAPI BOOL tt_FindCloseChangeNotification(HANDLE h)
 {
+    tt::Ref ev_ref;
+    HANDLE uh = tt_handle_untag(h);
+    pthread_mutex_lock(&dw_lock);
+    auto it = notify_handles.find(uh);
+    if (it == notify_handles.end() || !it->second || !it->second->event) {
+        pthread_mutex_unlock(&dw_lock);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt_object *ev_obj = it->second->event;
+    __atomic_add_fetch(&ev_obj->refs, 1, __ATOMIC_ACQ_REL);
+    ev_ref = tt::Ref(ev_obj);
+    pthread_mutex_unlock(&dw_lock);
+
+    if (!tt_handle_close_if(h, ev_ref.get())) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+
     dw_completion comp;
     tt_object *ev = nullptr;
     pthread_mutex_lock(&dw_lock);
-    auto it = notify_handles.find(tt_handle_untag(h));
-    if (it == notify_handles.end()) { pthread_mutex_unlock(&dw_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    watch_free_locked(it->second, &comp, &ev);
-    notify_handles.erase(it);
+    auto it2 = notify_handles.find(uh);
+    if (it2 != notify_handles.end() && it2->second && it2->second->event == ev_ref.get()) {
+        watch_free_locked(it2->second, &comp, &ev);
+        notify_handles.erase(it2);
+    }
     pthread_mutex_unlock(&dw_lock);
     complete_unlocked(comp);
     if (ev) tt_object_release(ev);
-    tt_handle_close(h);
     return TRUE;
 }
 

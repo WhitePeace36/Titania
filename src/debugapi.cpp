@@ -37,6 +37,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "module_lookup.h"
 #include <dirent.h>
 #include <errno.h>
@@ -1221,10 +1222,8 @@ void *query_thread_teb(HANDLE hThread)
 {
     if (!hThread) return NULL;
     struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread, AffinityMask; LONG Priority, BasePriority; };
-    typedef NTSTATUS (WINAPI *nqit_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
-    static void *slot; nqit_t nqit = (nqit_t)tt_cached_builtin(&slot, "ntdll", "NtQueryInformationThread");
     TBI tbi = {};
-    if (nqit && nqit(hThread, 0 /* ThreadBasicInformation */, &tbi, sizeof tbi, NULL) == 0) return tbi.TebBaseAddress;
+    if (tt_nt_query_info_thread_internal(hThread, 0 /* ThreadBasicInformation */, &tbi, sizeof tbi, NULL) == 0) return tbi.TebBaseAddress;
     return NULL;
 }
 
@@ -1340,14 +1339,14 @@ DWORD win32_from_dbg_nt(NTSTATUS st)
 
 DWORD tt_dbg_rights(DWORD access) { return map_dbg_access(access); }   /* DuplicateHandle (sync.cpp) */
 
-static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags)
+static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags, bool probe_guest)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (probe_guest && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
     DBG_OA_ oa_copy = {};
     if (oa) {
-        if (!dbg_probe_read_range(oa, sizeof oa_copy, &pst)) return pst;
+        if (probe_guest && !dbg_probe_read_range(oa, sizeof oa_copy, &pst)) return pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
         if (oa_copy.Length != sizeof oa_copy) return DBG_ST_BAD_PARAM;
     }
@@ -1366,6 +1365,11 @@ static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const D
     if (oa_copy.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
     memcpy(out, &h, sizeof h);
     return DBG_ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtCreateDebugObject(HANDLE *out, DWORD access, const DBG_OA_ *oa, ULONG flags)
+{
+    return nt_create_debug_object_impl(out, access, oa, flags, true);
 }
 
 static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle)
@@ -1439,17 +1443,17 @@ static WINAPI NTSTATUS tt_NtRemoveProcessDebug(HANDLE process, HANDLE dbg_handle
     return DBG_ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_NtSetInformationDebugObject(HANDLE dbg_handle, ULONG info_class,
-                                                      void *info, ULONG len, ULONG *ret_len)
+static NTSTATUS nt_set_info_debug_object_impl(HANDLE dbg_handle, ULONG info_class,
+                                              void *info, ULONG len, ULONG *ret_len, bool probe_guest)
 {
     NTSTATUS pst = 0;
-    if (ret_len && !tt_probe_write_range(ret_len, sizeof(ULONG), &pst)) return pst;
+    if (probe_guest && ret_len && !tt_probe_write_range(ret_len, sizeof(ULONG), &pst)) return pst;
     if (info_class != 1 /* DebugObjectFlagsInformation */) return DBG_ST_BAD_PARAM;
     if (len != sizeof(ULONG)) {
         if (ret_len) { ULONG need = sizeof(ULONG); memcpy(ret_len, &need, sizeof need); }
         return DBG_ST_INFO_LEN;
     }
-    if (!dbg_probe_read_range(info, sizeof(ULONG), &pst)) return pst;
+    if (probe_guest && !dbg_probe_read_range(info, sizeof(ULONG), &pst)) return pst;
     ULONG flags = 0;
     memcpy(&flags, info, sizeof flags);
     if (flags & ~1u /* DEBUG_KILL_ON_CLOSE */) return DBG_ST_BAD_PARAM;
@@ -1465,6 +1469,12 @@ static WINAPI NTSTATUS tt_NtSetInformationDebugObject(HANDLE dbg_handle, ULONG i
     pthread_mutex_unlock(&d->mu);
     if (ret_len) { ULONG z = 0; memcpy(ret_len, &z, sizeof z); }
     return DBG_ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_NtSetInformationDebugObject(HANDLE dbg_handle, ULONG info_class,
+                                                      void *info, ULONG len, ULONG *ret_len)
+{
+    return nt_set_info_debug_object_impl(dbg_handle, info_class, info, len, ret_len, true);
 }
 
 static WINAPI NTSTATUS tt_NtWaitForDebugEvent(HANDLE dbg_handle, BOOLEAN alertable,
@@ -1506,13 +1516,15 @@ static WINAPI NTSTATUS tt_NtWaitForDebugEvent(HANDLE dbg_handle, BOOLEAN alertab
     return st;
 }
 
-static WINAPI NTSTATUS tt_NtDebugContinue(HANDLE dbg_handle, const DBG_CID_ *cid, NTSTATUS status)
+static NTSTATUS nt_debug_continue_impl(HANDLE dbg_handle, const DBG_CID_ *cid, NTSTATUS status, bool probe_cid)
 {
     DWORD st = (DWORD)status;
     if (st != DBG_CONTINUE_ && st != DBG_EXCEPTION_NOT_HANDLED_ && st != DBG_EXCEPTION_HANDLED_ && st != DBG_REPLY_LATER_)
         return DBG_ST_BAD_PARAM;
-    NTSTATUS pst = 0;
-    if (!dbg_probe_read_range(cid, sizeof *cid, &pst)) return pst;
+    if (probe_cid) {
+        NTSTATUS pst = 0;
+        if (!dbg_probe_read_range(cid, sizeof *cid, &pst)) return pst;
+    }
     DBG_CID_ c;
     memcpy(&c, cid, sizeof c);
     tt::Ref dr;
@@ -1543,6 +1555,11 @@ static WINAPI NTSTATUS tt_NtDebugContinue(HANDLE dbg_handle, const DBG_CID_ *cid
     return DBG_ST_SUCCESS;
 }
 
+static WINAPI NTSTATUS tt_NtDebugContinue(HANDLE dbg_handle, const DBG_CID_ *cid, NTSTATUS status)
+{
+    return nt_debug_continue_impl(dbg_handle, cid, status, true);
+}
+
 /* ---- ntdll DbgUi* layer (backed by TEB::DbgSsReserved[1] + Nt*Debug* syscalls) ---- */
 
 static WINAPI HANDLE tt_DbgUiGetThreadDebugObject(void)
@@ -1558,7 +1575,7 @@ static WINAPI NTSTATUS tt_DbgUiConnectToDbg(void)
     if (tt_DbgUiGetThreadDebugObject()) return DBG_ST_SUCCESS;
     HANDLE h = NULL;
     DBG_OA_ oa = { sizeof oa, NULL, NULL, 0, NULL, NULL };
-    NTSTATUS st = tt_NtCreateDebugObject(&h, 0x001F000Fu /* DEBUG_ALL_ACCESS */, &oa, 1 /* DEBUG_KILL_ON_CLOSE */);
+    NTSTATUS st = nt_create_debug_object_impl(&h, 0x001F000Fu /* DEBUG_ALL_ACCESS */, &oa, 1 /* DEBUG_KILL_ON_CLOSE */, false);
     if (st == DBG_ST_SUCCESS) tt_DbgUiSetThreadDebugObject(h);
     return st;
 }
@@ -1690,7 +1707,7 @@ static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
     HANDLE dbg = tt_DbgUiGetThreadDebugObject();
     if (!dbg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DBG_CID_ cid = { (HANDLE)(ULONG_PTR)pid, (HANDLE)(ULONG_PTR)tid };
-    NTSTATUS st = tt_NtDebugContinue(dbg, &cid, (NTSTATUS)status);
+    NTSTATUS st = nt_debug_continue_impl(dbg, &cid, (NTSTATUS)status, false);
     if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
     return TRUE;
 }
@@ -1728,7 +1745,7 @@ static WINAPI BOOL tt_DebugSetProcessKillOnExit(BOOL kill)
     HANDLE dbg = tt_DbgUiGetThreadDebugObject();
     if (!dbg) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     ULONG f = kill ? 1u : 0u;
-    NTSTATUS st = tt_NtSetInformationDebugObject(dbg, 1, &f, sizeof f, nullptr);
+    NTSTATUS st = nt_set_info_debug_object_impl(dbg, 1, &f, sizeof f, nullptr, false);
     if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
     return TRUE;
 }

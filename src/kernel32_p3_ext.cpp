@@ -43,6 +43,7 @@
 #include <vector>
 
 extern int tt_console_kind(HANDLE h);
+extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
 extern int tt_ktm_tx_state(HANDLE h);
 
 namespace {
@@ -191,11 +192,8 @@ static std::unordered_map<std::string, DosDevEntry> g_dosdev_map;
 static std::unordered_map<std::string, std::string> g_vol_mounts;
 static std::unordered_map<std::string, std::u16string> g_vol_labels;
 
-static WINAPI BOOL tt_DefineDosDeviceW(DWORD flags, const WCHAR *dev_name, const WCHAR *target_path)
+static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, const std::u16string *tgt_w)
 {
-    if (!dev_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string dev_w;
-    if (!probe_copy_wstr(dev_name, dev_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (dev_w.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & ~0x1Fu /* DDD_RAW_TARGET_PATH | REMOVE_DEFINITION | EXACT_MATCH_ON_REMOVE | NO_BROADCAST_SYSTEM | LUID_BROADCAST_DRIVE */) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -207,13 +205,8 @@ static WINAPI BOOL tt_DefineDosDeviceW(DWORD flags, const WCHAR *dev_name, const
     std::string key = to_lower_ascii(dev_u8);
 
     std::string target;
-    bool has_target = false;
-    if (target_path) {
-        std::u16string tgt_w;
-        if (!probe_copy_wstr(target_path, tgt_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        target = u16_to_utf8(tgt_w);
-        has_target = true;
-    }
+    bool has_target = (tgt_w != nullptr);
+    if (has_target) target = u16_to_utf8(*tgt_w);
 
     tt::ScopedLock lk(g_dosdev_lock);
     if (flags & 0x2u /* DDD_REMOVE_DEFINITION */) {
@@ -248,29 +241,34 @@ static WINAPI BOOL tt_DefineDosDeviceW(DWORD flags, const WCHAR *dev_name, const
     return TRUE;
 }
 
+static WINAPI BOOL tt_DefineDosDeviceW(DWORD flags, const WCHAR *dev_name, const WCHAR *target_path)
+{
+    if (!dev_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string dev_w, tgt_w;
+    if (!probe_copy_wstr(dev_name, dev_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (target_path && !probe_copy_wstr(target_path, tgt_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return define_dos_device_impl(flags, dev_w, target_path ? &tgt_w : nullptr);
+}
+
 static WINAPI BOOL tt_DefineDosDeviceA(DWORD flags, const char *dev_name, const char *target_path)
 {
     if (!dev_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ds;
     if (!probe_copy_astr(dev_name, ds, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 wd(ds.c_str());
+    std::u16string dev_w = wptr_to_u16(wd.c_str());
     if (target_path) {
         std::string ts;
         if (!probe_copy_astr(target_path, ts, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt::A16 wt(ts.c_str());
-        return tt_DefineDosDeviceW(flags, wd.c_str(), wt.c_str());
+        std::u16string tgt_w = wptr_to_u16(wt.c_str());
+        return define_dos_device_impl(flags, dev_w, &tgt_w);
     }
-    return tt_DefineDosDeviceW(flags, wd.c_str(), nullptr);
+    return define_dos_device_impl(flags, dev_w, nullptr);
 }
 
-static WINAPI BOOL tt_SetVolumeMountPointW(const WCHAR *mount_point, const WCHAR *volume_name)
+static BOOL set_volume_mount_point_impl(const std::u16string &mp_w, const std::u16string &vn_w)
 {
-    if (!mount_point || !volume_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string mp_w, vn_w;
-    if (!probe_copy_wstr(mount_point, mp_w, 4096) || !probe_copy_wstr(volume_name, vn_w, 4096)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
     std::string ms = u16_to_utf8(mp_w), vs = u16_to_utf8(vn_w);
     if (ms.empty() || vs.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ms.back() != '\\' || vs.back() != '\\') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
@@ -291,6 +289,17 @@ static WINAPI BOOL tt_SetVolumeMountPointW(const WCHAR *mount_point, const WCHAR
     return TRUE;
 }
 
+static WINAPI BOOL tt_SetVolumeMountPointW(const WCHAR *mount_point, const WCHAR *volume_name)
+{
+    if (!mount_point || !volume_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string mp_w, vn_w;
+    if (!probe_copy_wstr(mount_point, mp_w, 4096) || !probe_copy_wstr(volume_name, vn_w, 4096)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    return set_volume_mount_point_impl(mp_w, vn_w);
+}
+
 static WINAPI BOOL tt_SetVolumeMountPointA(const char *mount_point, const char *volume_name)
 {
     if (!mount_point || !volume_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -300,14 +309,11 @@ static WINAPI BOOL tt_SetVolumeMountPointA(const char *mount_point, const char *
         return FALSE;
     }
     tt::A16 wm(ms.c_str()), wv(vs.c_str());
-    return tt_SetVolumeMountPointW(wm.c_str(), wv.c_str());
+    return set_volume_mount_point_impl(wptr_to_u16(wm.c_str()), wptr_to_u16(wv.c_str()));
 }
 
-static WINAPI BOOL tt_DeleteVolumeMountPointW(const WCHAR *mount_point)
+static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
 {
-    if (!mount_point) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string mp_w;
-    if (!probe_copy_wstr(mount_point, mp_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     std::string ms = u16_to_utf8(mp_w);
     if (ms.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ms.back() != '\\') { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
@@ -321,13 +327,21 @@ static WINAPI BOOL tt_DeleteVolumeMountPointW(const WCHAR *mount_point)
     return TRUE;
 }
 
+static WINAPI BOOL tt_DeleteVolumeMountPointW(const WCHAR *mount_point)
+{
+    if (!mount_point) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string mp_w;
+    if (!probe_copy_wstr(mount_point, mp_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return delete_volume_mount_point_impl(mp_w);
+}
+
 static WINAPI BOOL tt_DeleteVolumeMountPointA(const char *mount_point)
 {
     if (!mount_point) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ms;
     if (!probe_copy_astr(mount_point, ms, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 wm(ms.c_str());
-    return tt_DeleteVolumeMountPointW(wm.c_str());
+    return delete_volume_mount_point_impl(wptr_to_u16(wm.c_str()));
 }
 
 static constexpr int KIND_VOL_MOUNT_FIND = 0x564D5046; /* 'VMPF' — unique, never collides with SCM 'M' */
@@ -339,21 +353,8 @@ struct VolMountFindCtx {
 
 static void vol_mount_find_destroy(void *p) { delete (VolMountFindCtx *)p; }
 
-static WINAPI HANDLE tt_FindFirstVolumeMountPointW(const WCHAR *root_path, WCHAR *out_name, DWORD out_len)
+static HANDLE find_first_volume_mount_point_impl(const std::u16string &rp_w, WCHAR *out_name, DWORD out_len)
 {
-    if (!root_path || !out_name || !out_len || out_len > SIZE_MAX / sizeof(WCHAR)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return INVALID_HANDLE_VALUE;
-    }
-    if (!probe_write(out_name, (size_t)out_len * sizeof(WCHAR))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return INVALID_HANDLE_VALUE;
-    }
-    std::u16string rp_w;
-    if (!probe_copy_wstr(root_path, rp_w, 4096)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return INVALID_HANDLE_VALUE;
-    }
     std::string rs = to_lower_ascii(u16_to_utf8(rp_w));
     if (rs.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
 
@@ -394,6 +395,24 @@ static WINAPI HANDLE tt_FindFirstVolumeMountPointW(const WCHAR *root_path, WCHAR
     return h;
 }
 
+static WINAPI HANDLE tt_FindFirstVolumeMountPointW(const WCHAR *root_path, WCHAR *out_name, DWORD out_len)
+{
+    if (!root_path || !out_name || !out_len || out_len > SIZE_MAX / sizeof(WCHAR)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (!probe_write(out_name, (size_t)out_len * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return INVALID_HANDLE_VALUE;
+    }
+    std::u16string rp_w;
+    if (!probe_copy_wstr(root_path, rp_w, 4096)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return INVALID_HANDLE_VALUE;
+    }
+    return find_first_volume_mount_point_impl(rp_w, out_name, out_len);
+}
+
 static WINAPI HANDLE tt_FindFirstVolumeMountPointA(const char *root_path, char *out_name, DWORD out_len)
 {
     if (!root_path || !out_name || !out_len) {
@@ -412,7 +431,7 @@ static WINAPI HANDLE tt_FindFirstVolumeMountPointA(const char *root_path, char *
     tt::A16 wr(rs.c_str());
     DWORD wcap = std::min<DWORD>(out_len, 32768u);
     std::vector<WCHAR> wbuf(wcap);
-    HANDLE h = tt_FindFirstVolumeMountPointW(wr.c_str(), wbuf.data(), wcap);
+    HANDLE h = find_first_volume_mount_point_impl(wptr_to_u16(wr.c_str()), wbuf.data(), wcap);
     if (h == INVALID_HANDLE_VALUE) return h;
     char *a = tt_w2acp(wbuf.data(), -1);
     if (!a) {
@@ -436,8 +455,11 @@ static WINAPI BOOL tt_FindVolumeMountPointClose(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != KIND_VOL_MOUNT_FIND) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return tt_handle_close(h) ? TRUE : FALSE;
+    if (!o || o->u.custom.kind != KIND_VOL_MOUNT_FIND || !tt_handle_close_if(h, o.get())) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 } // namespace
@@ -459,21 +481,16 @@ DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, 
 
 namespace {
 
-static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volume_name)
+static BOOL set_volume_label_impl(const std::u16string *rp_w, const std::u16string *lbl_w)
 {
     std::string key = "c:\\";
-    if (root_path) {
-        std::u16string rp_w;
-        if (!probe_copy_wstr(root_path, rp_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        std::string ru = u16_to_utf8(rp_w);
+    if (rp_w) {
+        std::string ru = u16_to_utf8(*rp_w);
         if (ru.empty()) { tt_set_last_error(ERROR_INVALID_NAME); return FALSE; }
         key = to_lower_ascii(ru);
         if (key.size() == 2 && key[1] == ':') key.push_back('\\');
     }
-    std::u16string lbl;
-    if (volume_name) {
-        if (!probe_copy_wstr(volume_name, lbl, 64)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    }
+    std::u16string lbl = lbl_w ? *lbl_w : std::u16string();
     if (lbl.size() > 32) {
         tt_set_last_error(ERROR_LABEL_TOO_LONG);
         return FALSE;
@@ -483,23 +500,30 @@ static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volum
     return TRUE;
 }
 
+static WINAPI BOOL tt_SetVolumeLabelW(const WCHAR *root_path, const WCHAR *volume_name)
+{
+    std::u16string rp_w, lbl;
+    if (root_path && !probe_copy_wstr(root_path, rp_w, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (volume_name && !probe_copy_wstr(volume_name, lbl, 64)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
+}
+
 static WINAPI BOOL tt_SetVolumeLabelA(const char *root_path, const char *volume_name)
 {
-    WCHAR *wr = nullptr, *wv = nullptr;
+    std::u16string rp_w, lbl;
     if (root_path) {
         std::string rs;
         if (!probe_copy_astr(root_path, rs, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        wr = tt_acp2w(rs.c_str(), -1);
+        tt::A16 wr(rs.c_str());
+        rp_w = wptr_to_u16(wr.c_str());
     }
     if (volume_name) {
         std::string vs;
-        if (!probe_copy_astr(volume_name, vs, 256)) { free(wr); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        wv = tt_acp2w(vs.c_str(), -1);
+        if (!probe_copy_astr(volume_name, vs, 256)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        tt::A16 wv(vs.c_str());
+        lbl = wptr_to_u16(wv.c_str());
     }
-    BOOL ok = tt_SetVolumeLabelW(wr, wv);
-    free(wr);
-    free(wv);
-    return ok;
+    return set_volume_label_impl(root_path ? &rp_w : nullptr, volume_name ? &lbl : nullptr);
 }
 
 /* MoveFileWithProgressW/A + ReplaceFile */
@@ -507,14 +531,9 @@ typedef DWORD (WINAPI *LPPROGRESS_ROUTINE_)(int64_t total_sz, int64_t total_xfer
                                             int64_t stream_xfer, DWORD stream_num, DWORD reason,
                                             HANDLE src_file, HANDLE dst_file, void *data);
 
-static WINAPI BOOL tt_MoveFileWithProgressW(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTINE_ prog,
-                                            void *data, DWORD flags)
+static BOOL move_file_with_progress_impl(const std::u16string &src_w, const std::u16string *dst_w,
+                                         LPPROGRESS_ROUTINE_ prog, void *data, DWORD flags)
 {
-    if (!src) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string src_w, dst_w;
-    if (!probe_copy_wstr(src, src_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (dst && !probe_copy_wstr(dst, dst_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-
     int64_t fsz = 0;
     bool src_exists = false;
     bool quiet = false;
@@ -538,11 +557,21 @@ static WINAPI BOOL tt_MoveFileWithProgressW(const WCHAR *src, const WCHAR *dst, 
     }
     static void *s_mfe;
     auto pMFE = k32_fn<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>(&s_mfe, "MoveFileExW");
-    BOOL ok = pMFE ? pMFE((const WCHAR *)src_w.c_str(), dst ? (const WCHAR *)dst_w.c_str() : nullptr, flags) : FALSE;
+    BOOL ok = pMFE ? pMFE((const WCHAR *)src_w.c_str(), dst_w ? (const WCHAR *)dst_w->c_str() : nullptr, flags) : FALSE;
     if (ok && prog && src_exists && !quiet) {
         prog(fsz, fsz, fsz, fsz, 1, 0 /* CALLBACK_CHUNK_FINISHED */, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, data);
     }
     return ok;
+}
+
+static WINAPI BOOL tt_MoveFileWithProgressW(const WCHAR *src, const WCHAR *dst, LPPROGRESS_ROUTINE_ prog,
+                                            void *data, DWORD flags)
+{
+    if (!src) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string src_w, dst_w;
+    if (!probe_copy_wstr(src, src_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (dst && !probe_copy_wstr(dst, dst_w, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    return move_file_with_progress_impl(src_w, dst ? &dst_w : nullptr, prog, data, flags);
 }
 
 static WINAPI BOOL tt_MoveFileWithProgressA(const char *src, const char *dst, LPPROGRESS_ROUTINE_ prog,
@@ -552,13 +581,15 @@ static WINAPI BOOL tt_MoveFileWithProgressA(const char *src, const char *dst, LP
     std::string ss;
     if (!probe_copy_astr(src, ss, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 ws(ss.c_str());
+    std::u16string src_w = wptr_to_u16(ws.c_str());
     if (dst) {
         std::string ds;
         if (!probe_copy_astr(dst, ds, 32768)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt::A16 wd(ds.c_str());
-        return tt_MoveFileWithProgressW(ws.c_str(), wd.c_str(), prog, data, flags);
+        std::u16string dst_w = wptr_to_u16(wd.c_str());
+        return move_file_with_progress_impl(src_w, &dst_w, prog, data, flags);
     }
-    return tt_MoveFileWithProgressW(ws.c_str(), nullptr, prog, data, flags);
+    return move_file_with_progress_impl(src_w, nullptr, prog, data, flags);
 }
 
 static WINAPI BOOL tt_ReplaceFile(const WCHAR *replaced, const WCHAR *replacement, const WCHAR *backup,
@@ -577,10 +608,10 @@ static bool is_dos83_illegal(WCHAR c)
     return strchr(bad, (char)c) != nullptr;
 }
 
-static WINAPI BOOL tt_CheckNameLegalDOS8Dot3W(const WCHAR *name, char *oem_name, DWORD oem_size,
-                                              BOOL *name_contains_spaces, BOOL *is_legal)
+static BOOL check_name_legal_dos83_impl(const std::u16string &s, char *oem_name, DWORD oem_size,
+                                        BOOL *name_contains_spaces, BOOL *is_legal)
 {
-    if (!name || !is_legal) {
+    if (!is_legal) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -589,11 +620,6 @@ static WINAPI BOOL tt_CheckNameLegalDOS8Dot3W(const WCHAR *name, char *oem_name,
         return FALSE;
     }
     if (name_contains_spaces && !probe_write(name_contains_spaces, sizeof(*name_contains_spaces))) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-    std::u16string s;
-    if (!probe_copy_wstr(name, s, 1024)) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -630,14 +656,29 @@ static WINAPI BOOL tt_CheckNameLegalDOS8Dot3W(const WCHAR *name, char *oem_name,
     return TRUE;
 }
 
+static WINAPI BOOL tt_CheckNameLegalDOS8Dot3W(const WCHAR *name, char *oem_name, DWORD oem_size,
+                                              BOOL *name_contains_spaces, BOOL *is_legal)
+{
+    if (!name || !is_legal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string s;
+    if (!probe_copy_wstr(name, s, 1024)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    return check_name_legal_dos83_impl(s, oem_name, oem_size, name_contains_spaces, is_legal);
+}
+
 static WINAPI BOOL tt_CheckNameLegalDOS8Dot3A(const char *name, char *oem_name, DWORD oem_size,
                                               BOOL *name_contains_spaces, BOOL *is_legal)
 {
-    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!name || !is_legal) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ns;
     if (!probe_copy_astr(name, ns, 1024)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 w(ns.c_str());
-    return tt_CheckNameLegalDOS8Dot3W(w.c_str(), oem_name, oem_size, name_contains_spaces, is_legal);
+    return check_name_legal_dos83_impl(wptr_to_u16(w.c_str()), oem_name, oem_size, name_contains_spaces, is_legal);
 }
 
 /* ============================================================================
@@ -1129,11 +1170,8 @@ static void k32_mailslot_destroy(void *p)
     delete m;
 }
 
-static WINAPI HANDLE tt_CreateMailslotW(const WCHAR *name, DWORD max_msg_size, DWORD read_timeout, void *sa)
+static HANDLE create_mailslot_impl(const std::u16string &nw, DWORD max_msg_size, DWORD read_timeout, void *sa)
 {
-    if (!name) { tt_set_last_error(ERROR_INVALID_NAME); return INVALID_HANDLE_VALUE; }
-    std::u16string nw;
-    if (!probe_copy_wstr(name, nw, 4096)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     std::string u = u16_to_utf8(nw);
     std::string low = to_lower_ascii(u);
     if (low.compare(0, 13, "\\\\.\\mailslot\\") != 0 || low.size() <= 13) {
@@ -1169,13 +1207,21 @@ static WINAPI HANDLE tt_CreateMailslotW(const WCHAR *name, DWORD max_msg_size, D
     return h;
 }
 
+static WINAPI HANDLE tt_CreateMailslotW(const WCHAR *name, DWORD max_msg_size, DWORD read_timeout, void *sa)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_NAME); return INVALID_HANDLE_VALUE; }
+    std::u16string nw;
+    if (!probe_copy_wstr(name, nw, 4096)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
+    return create_mailslot_impl(nw, max_msg_size, read_timeout, sa);
+}
+
 static WINAPI HANDLE tt_CreateMailslotA(const char *name, DWORD max_msg_size, DWORD read_timeout, void *sa)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_NAME); return INVALID_HANDLE_VALUE; }
     std::string ns;
     if (!probe_copy_astr(name, ns, 4096)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     tt::A16 w(ns.c_str());
-    return tt_CreateMailslotW(w.c_str(), max_msg_size, read_timeout, sa);
+    return create_mailslot_impl(wptr_to_u16(w.c_str()), max_msg_size, read_timeout, sa);
 }
 
 static WINAPI BOOL tt_GetMailslotInfo(HANDLE h, DWORD *max_msg, DWORD *next_size, DWORD *msg_count, DWORD *timeout)
@@ -1238,26 +1284,14 @@ static bool g_con_font_custom = false;
 static CONSOLE_FONT_INFOEX_K32 g_con_font = { sizeof(CONSOLE_FONT_INFOEX_K32), 0, 8, 16, 0x36, 400,
     { 'C','o','n','s','o','l','a','s',0 } };
 
-static WINAPI BOOL tt_AddConsoleAliasW(const WCHAR *source, const WCHAR *target, const WCHAR *exe_name)
+static BOOL add_console_alias_impl(std::u16string sorig, const std::u16string *tstr, const std::u16string &ew)
 {
-    if (!source || !exe_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string sorig, ew;
-    if (!probe_copy_wstr(source, sorig, 4096) || !probe_copy_wstr(exe_name, ew, 4096)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
     std::u16string ek = to_lower_u16(ew);
     std::u16string sk = to_lower_u16(sorig);
     if (ek.empty() || sk.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
 
-    std::u16string tstr;
-    if (target && !probe_copy_wstr(target, tstr, 4096)) {
-        tt_set_last_error(ERROR_NOACCESS);
-        return FALSE;
-    }
-
     tt::ScopedLock lk(g_con_ext_lock);
-    if (!target) {
+    if (!tstr) {
         auto it = g_con_aliases.find(ek);
         if (it != g_con_aliases.end()) {
             it->second.erase(sk);
@@ -1265,8 +1299,23 @@ static WINAPI BOOL tt_AddConsoleAliasW(const WCHAR *source, const WCHAR *target,
         }
         return TRUE;
     }
-    g_con_aliases[ek][sk] = { std::move(sorig), std::move(tstr) };
+    g_con_aliases[ek][sk] = { std::move(sorig), *tstr };
     return TRUE;
+}
+
+static WINAPI BOOL tt_AddConsoleAliasW(const WCHAR *source, const WCHAR *target, const WCHAR *exe_name)
+{
+    if (!source || !exe_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string sorig, ew, tstr;
+    if (!probe_copy_wstr(source, sorig, 4096) || !probe_copy_wstr(exe_name, ew, 4096)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (target && !probe_copy_wstr(target, tstr, 4096)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    return add_console_alias_impl(std::move(sorig), target ? &tstr : nullptr, ew);
 }
 
 static WINAPI BOOL tt_AddConsoleAliasA(const char *source, const char *target, const char *exe_name)
@@ -1278,13 +1327,16 @@ static WINAPI BOOL tt_AddConsoleAliasA(const char *source, const char *target, c
         return FALSE;
     }
     tt::A16 ws(ss.c_str()), we(es.c_str());
+    std::u16string sorig = wptr_to_u16(ws.c_str());
+    std::u16string ew = wptr_to_u16(we.c_str());
     if (target) {
         std::string ts;
         if (!probe_copy_astr(target, ts, 4096)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         tt::A16 wt(ts.c_str());
-        return tt_AddConsoleAliasW(ws.c_str(), wt.c_str(), we.c_str());
+        std::u16string tstr = wptr_to_u16(wt.c_str());
+        return add_console_alias_impl(std::move(sorig), &tstr, ew);
     }
-    return tt_AddConsoleAliasW(ws.c_str(), nullptr, we.c_str());
+    return add_console_alias_impl(std::move(sorig), nullptr, ew);
 }
 
 static WINAPI DWORD tt_GetConsoleAliasW(const WCHAR *source, WCHAR *target_buf, DWORD target_bytes, const WCHAR *exe_name)
@@ -1407,14 +1459,19 @@ static WINAPI DWORD tt_GetConsoleAliasesLengthA(const char *exe_name)
     return bytes;
 }
 
+static void expunge_console_command_history_impl(const std::u16string &ew)
+{
+    std::u16string ek = to_lower_u16(ew);
+    tt::ScopedLock lk(g_con_ext_lock);
+    g_con_history.erase(ek);
+}
+
 static WINAPI void tt_ExpungeConsoleCommandHistoryW(const WCHAR *exe_name)
 {
     if (!exe_name) return;
     std::u16string ew;
     if (!probe_copy_wstr(exe_name, ew, 4096)) return;
-    std::u16string ek = to_lower_u16(ew);
-    tt::ScopedLock lk(g_con_ext_lock);
-    g_con_history.erase(ek);
+    expunge_console_command_history_impl(ew);
 }
 
 static WINAPI void tt_ExpungeConsoleCommandHistoryA(const char *exe_name)
@@ -1423,7 +1480,7 @@ static WINAPI void tt_ExpungeConsoleCommandHistoryA(const char *exe_name)
     std::string es;
     if (!probe_copy_astr(exe_name, es, 4096)) return;
     tt::A16 we(es.c_str());
-    tt_ExpungeConsoleCommandHistoryW(we.c_str());
+    expunge_console_command_history_impl(wptr_to_u16(we.c_str()));
 }
 
 static WINAPI DWORD tt_GetConsoleCommandHistoryLengthW(const WCHAR *exe_name)
@@ -1547,15 +1604,20 @@ static WINAPI BOOL tt_GetConsoleInputExeNameA(DWORD buf_chars, char *buf)
     return TRUE;
 }
 
+static BOOL set_console_input_exe_name_impl(std::u16string s)
+{
+    if (s.empty() || s.size() >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock lk(g_con_ext_lock);
+    g_con_input_exe = std::move(s);
+    return TRUE;
+}
+
 static WINAPI BOOL tt_SetConsoleInputExeNameW(const WCHAR *name)
 {
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string s;
     if (!probe_copy_wstr(name, s, 260)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (s.empty() || s.size() >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock lk(g_con_ext_lock);
-    g_con_input_exe = std::move(s);
-    return TRUE;
+    return set_console_input_exe_name_impl(std::move(s));
 }
 
 static WINAPI BOOL tt_SetConsoleInputExeNameA(const char *name)
@@ -1564,7 +1626,7 @@ static WINAPI BOOL tt_SetConsoleInputExeNameA(const char *name)
     std::string ns;
     if (!probe_copy_astr(name, ns, 260)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::A16 w(ns.c_str());
-    return tt_SetConsoleInputExeNameW(w.c_str());
+    return set_console_input_exe_name_impl(wptr_to_u16(w.c_str()));
 }
 
 static WINAPI BOOL tt_ReadConsoleInputExW(HANDLE h, void *buf, DWORD len, DWORD *read_out, WORD flags)
@@ -1655,12 +1717,10 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
     if (flags & ~0x1u /* PSEUDOCONSOLE_INHERIT_CURSOR */)
         return (HRESULT)0x80070057;
 
-    static void *s_dup;
-    auto pDup = k32_fn<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>(&s_dup, "DuplicateHandle");
     HANDLE din = nullptr, dout = nullptr;
-    if (!pDup || !pDup((HANDLE)(LONG_PTR)-1, input, (HANDLE)(LONG_PTR)-1, &din, 0, FALSE, 2))
+    if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, input, (HANDLE)(LONG_PTR)-1, &din, 0, FALSE, 2))
         return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
-    if (!pDup((HANDLE)(LONG_PTR)-1, output, (HANDLE)(LONG_PTR)-1, &dout, 0, FALSE, 2)) {
+    if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, output, (HANDLE)(LONG_PTR)-1, &dout, 0, FALSE, 2)) {
         tt_handle_close(din);
         return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
     }
@@ -1721,17 +1781,21 @@ static WINAPI HANDLE tt_OpenConsoleW(const WCHAR *name, DWORD access, BOOL inher
 
 static WINAPI BOOL tt_CloseConsoleHandle(HANDLE h)
 {
-    if (!tt_console_kind(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return tt_handle_close(h) ? TRUE : FALSE;
+    tt_object *raw = nullptr;
+    int k = tt_console_kind_ref(h, &raw);
+    tt::Ref o(raw);
+    if (!k || !o || !tt_handle_close_if(h, o.get())) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    return TRUE;
 }
 
 static WINAPI HANDLE tt_DuplicateConsoleHandle(HANDLE src, DWORD access, BOOL inherit, DWORD opts)
 {
     if (!tt_console_kind(src)) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     HANDLE dst = INVALID_HANDLE_VALUE;
-    static void *s_dup;
-    auto pDup = k32_fn<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>(&s_dup, "DuplicateHandle");
-    if (!pDup || !pDup((HANDLE)(LONG_PTR)-1, src, (HANDLE)(LONG_PTR)-1, &dst, access, inherit, opts))
+    if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, src, (HANDLE)(LONG_PTR)-1, &dst, access, inherit, opts))
         return INVALID_HANDLE_VALUE;
     return dst;
 }
@@ -2241,11 +2305,15 @@ static WINAPI BOOL tt_CommConfigDialogW(const WCHAR *name, HWND hwnd, void *cc)
 
 static WINAPI BOOL tt_CommConfigDialogA(const char *name, HWND hwnd, void *cc)
 {
+    (void)hwnd;
     if (!name || !cc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string ns;
-    if (!probe_copy_astr(name, ns, 256)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    tt::A16 w(ns.c_str());
-    return tt_CommConfigDialogW(w.c_str(), hwnd, cc);
+    if (!probe_copy_astr(name, ns, 256) || !probe_read(cc, 4)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_CANCELLED);
+    return FALSE;
 }
 
 static WINAPI void tt_FatalExit(int exit_code)
@@ -2438,9 +2506,7 @@ static WINAPI HANDLE tt_ConvertToGlobalHandle(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     HANDLE dup = INVALID_HANDLE_VALUE;
-    static void *s_dup;
-    auto pDup = k32_fn<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>(&s_dup, "DuplicateHandle");
-    if (!pDup || !pDup((HANDLE)(LONG_PTR)-1, h, (HANDLE)(LONG_PTR)-1, &dup, 0, TRUE, 2))
+    if (!tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, h, (HANDLE)(LONG_PTR)-1, &dup, 0, TRUE, 2))
         return INVALID_HANDLE_VALUE;
     return dup;
 }

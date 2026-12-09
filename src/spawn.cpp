@@ -159,11 +159,8 @@ static bool fd_at_least(int &fd, int top)
     return true;
 }
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
-bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path)
+static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
-    *fd_out = -1; path->clear();
-    tt::Ref o = tt::handle(h, 0);
-    if (!o) return false;
     *e = tt_inherit_entry();
     e->handle = (uint32_t)(uintptr_t)h; e->type = (uint32_t)o->type;
     e->pad = tt_handle_access(h);   /* granted access (sections): a read-only handle stays read-only */
@@ -174,7 +171,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         extern bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags);
         if (o->u.file.pipe) {   /* named pipe end: a waiting server instance passes its listening socket */
             uint32_t pflags = 0;
-            if (!tt_pipe_inherit_info(o.get(), &src, path, &pflags)) return false;
+            if (!tt_pipe_inherit_info(o, &src, path, &pflags)) return false;
             e->flags |= pflags;
             break;
         }
@@ -183,7 +180,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         if (o->u.file.path) *path = o->u.file.path;
         extern bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny);
         uint8_t acc, deny;   /* the receiver registers the open's share state too (share.cpp) */
-        if (tt_share_info(o.get(), &acc, &deny)) e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
+        if (tt_share_info(o, &acc, &deny)) e->flags |= 0x8000u | (uint32_t)acc << 8 | (uint32_t)deny << 11;
         break;
     }
     case TT_OBJ_MAPPING:
@@ -197,25 +194,25 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         src = o->u.mapping.fd;
         break;
     case TT_OBJ_EVENT: case TT_OBJ_MUTEX: case TT_OBJ_SEMAPHORE: case TT_OBJ_TIMER: {
-        tt_obj_lock(o.get());
+        tt_obj_lock(o);
         errno = 0;
-        bool ok = tt_shobj_promote(o.get());
+        bool ok = tt_shobj_promote(o);
         int perr = errno;
-        tt_obj_unlock(o.get());
+        tt_obj_unlock(o);
         if (ok) src = o->sh->fd;
         else if (perr == EMFILE || perr == ENFILE || perr == ENOMEM) { *fd_out = -2; return false; }
         break;
     }
     case TT_OBJ_PROCESS: {
         if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
-            process_finish(o.get(), false);
-        tt_obj_lock(o.get());
+            process_finish(o, false);
+        tt_obj_lock(o);
         bool exited = o->u.process.exited;
         DWORD status = o->u.process.status;
         pid_t pid = o->u.process.pid;
         pid_t ppid = o->u.process.ppid;
         uint8_t wow64 = __atomic_load_n(&o->u.process.wow64, __ATOMIC_ACQUIRE);
-        tt_obj_unlock(o.get());
+        tt_obj_unlock(o);
         e->a = (uint64_t)(uint32_t)pid;
         e->b = ((uint64_t)(uint32_t)status << 32) | (uint64_t)(uint32_t)ppid;
         e->flags = (exited ? 1u : 0u) | (wow64 == 2 ? 2u : wow64 == 1 ? 4u : 0u);
@@ -224,7 +221,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
     case TT_OBJ_KEY: {   /* no fd: the key's path (registry.cpp), the registry is the prefix's */
         extern bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view);
         int view;
-        if (!tt_key_export(o.get(), path, &e->flags, &view) || path->size() >= 1000) { path->clear(); return false; }
+        if (!tt_key_export(o, path, &e->flags, &view) || path->size() >= 1000) { path->clear(); return false; }
         e->a = (uint64_t)view;
         return true;
     }
@@ -245,7 +242,7 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
         if (o->u.custom.kind == TT_KMT_NT_KIND) {
             int bfd = -1;
             uint32_t bflags = 0;
-            if (!tt_kmt_nt_bundle_export(o.get(), &bfd, &bflags)) {
+            if (!tt_kmt_nt_bundle_export(o, &bfd, &bflags)) {
                 if (bfd == -2) *fd_out = -2;
                 return false;
             }
@@ -270,6 +267,20 @@ bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *p
     if (held >= 0) close(held);
     if (*fd_out < 0) *fd_out = -2;
     return *fd_out >= 0;
+}
+bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path, tt_object **out_obj)
+{
+    *fd_out = -1; path->clear();
+    if (out_obj) *out_obj = nullptr;
+    tt::Ref o = tt::handle(h, 0);
+    if (!o) return false;
+    if (!object_export_obj(h, o.get(), e, fd_out, path)) return false;
+    if (out_obj) *out_obj = o.release();
+    return true;
+}
+bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd_out, std::string *path)
+{
+    return tt_object_export_ref(h, e, fd_out, path, nullptr);
 }
 /* takes the fd */
 tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
@@ -2101,7 +2112,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         return J_SUCCESS;   /* the other limits (CPU rates, network, notifications) are accepted, not enforced */
     }
 }
-NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret)
+NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool probe_ret = true)
 {
     tt::Ref jr; job *j = NULL;
     if (jh) {
@@ -2109,7 +2120,7 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret)
         if (!job_access_ok(jh, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
     }
     NTSTATUS pst = J_ACCESS_VIOLATION;
-    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (probe_ret && ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     BYTE *b = (BYTE *)info;
     auto need = [&](ULONG n) -> NTSTATUS {
@@ -2230,8 +2241,12 @@ static WINAPI BOOL tt_IsProcessInJob(HANDLE ph, HANDLE jh, BOOL *result)
 static WINAPI BOOL tt_SetInformationJobObject(HANDLE jh, int cls, void *info, DWORD len) { return job_bool(job_set(jh, (ULONG)cls, info, len)); }
 static WINAPI BOOL tt_QueryInformationJobObject(HANDLE jh, int cls, void *info, DWORD len, DWORD *ret)
 {
+    if (ret) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(ret, sizeof(DWORD), &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    }
     ULONG r = 0;
-    NTSTATUS st = job_query(jh, (ULONG)cls, info, len, &r);
+    NTSTATUS st = job_query(jh, (ULONG)cls, info, len, &r, false);
     if (ret && (!st || st == J_MORE_ENTRIES)) *ret = r;
     return job_bool(st);
 }

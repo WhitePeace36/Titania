@@ -952,7 +952,12 @@ static WINAPI BOOL tt_FindNextFileW(HANDLE h, WIN32_FIND_DATAW *fd)
     fill_find_w(fd, name, &st);
     return TRUE;
 }
-static WINAPI BOOL tt_FindClose(HANDLE h) { return tt_handle_close(h); }
+static WINAPI BOOL tt_FindClose(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FIND);
+    if (!o || !tt_handle_close_if(h, o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
 
 /* FindFirstStreamW / FindNextStreamW: host files have one stream, the unnamed data stream "::$DATA"
  * (directories have none: ERROR_HANDLE_EOF, as a directory without named streams on NTFS). The handle

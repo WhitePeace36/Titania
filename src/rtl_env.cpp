@@ -9,6 +9,7 @@
  * Names compare without case (Unicode case mapping); a name may start with '=' ("=C:").
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "nls.h"
 #include <string>
 #include <vector>
@@ -62,9 +63,8 @@ WCHAR *alloc_block(const std::vector<ustring> &es)
     size_t chars = 1;
     for (const ustring &e : es) chars += e.size() + 1;
     if (es.empty()) chars = 2;
-    API(alloc, "ntdll", NtAllocateVirtualMemory, NTSTATUS (WINAPI *NtAllocateVirtualMemory_t)(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG));
     void *base = NULL; SIZE_T size = chars * 2;
-    if (alloc((HANDLE)(LONG_PTR)-1, &base, 0, &size, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 4 /* PAGE_READWRITE */)) return NULL;
+    if (tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, 0, &size, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 4 /* PAGE_READWRITE */)) return NULL;
     char16_t *p = (char16_t *)base;
     for (const ustring &e : es) { memcpy(p, e.data(), e.size() * 2); p += e.size(); *p++ = 0; }
     *p++ = 0;
@@ -73,9 +73,8 @@ WCHAR *alloc_block(const std::vector<ustring> &es)
 }
 NTSTATUS free_block(WCHAR *env)
 {
-    API(vfree, "ntdll", NtFreeVirtualMemory, NTSTATUS (WINAPI *NtFreeVirtualMemory_t)(HANDLE, void **, SIZE_T *, ULONG));
     void *base = env; SIZE_T size = 0;
-    return vfree((HANDLE)(LONG_PTR)-1, &base, &size, 0x8000 /* MEM_RELEASE */);
+    return tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &size, 0x8000 /* MEM_RELEASE */);
 }
 /* %NAME% replaced by its value; unknown names and an unfinished % stay as they are */
 ustring expand(const WCHAR *env, const char16_t *s, size_t n)

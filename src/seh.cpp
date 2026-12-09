@@ -2633,7 +2633,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 /* RtlWalkFrameChain / RtlGetCallersAddress (x64): asm entry captures the caller's CONTEXT with
  * Rip = return address and Rsp = post-return stack pointer, then unwinds through PE .pdata /
  * leaf return slots using zero-syscall probes so corrupt stacks or invalid caller buffers never fault. */
-extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, void **callers, ULONG count, ULONG flags)
+static ULONG walk_frame_chain_from_impl(CONTEXT *ctx, void **callers, ULONG count, ULONG flags, bool probe_out)
 {
     ULONG skip = flags >> 8;
     if (!ctx || !callers || !count || skip >= count || !tt_thread_has_teb()) return 0;
@@ -2644,9 +2644,13 @@ extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, voi
         DWORD64 old_rsp = ctx->Rsp;
         if (!pc || !tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) break;
         if (i >= skip) {
-            NTSTATUS pst = 0;
             void *addr = (void *)pc;
-            if (!tt_probe_write_val(&callers[got], addr, &pst)) break;
+            if (probe_out) {
+                NTSTATUS pst = 0;
+                if (!tt_probe_write_val(&callers[got], addr, &pst)) break;
+            } else {
+                callers[got] = addr;
+            }
             got++;
         }
         DWORD64 base = 0, frame = 0;
@@ -2668,10 +2672,14 @@ extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, voi
     }
     return got;
 }
+extern "C" [[gnu::used]] WINAPI ULONG tt_walk_frame_chain_from(CONTEXT *ctx, void **callers, ULONG count, ULONG flags)
+{
+    return walk_frame_chain_from_impl(ctx, callers, count, flags, true);
+}
 extern "C" [[gnu::used]] WINAPI void tt_get_callers_address_from(CONTEXT *ctx, void **caller, void **callers_caller)
 {
     void *frames[2] = { nullptr, nullptr };
-    ULONG n = tt_walk_frame_chain_from(ctx, frames, 3, 1u << 8);
+    ULONG n = walk_frame_chain_from_impl(ctx, frames, 3, 1u << 8, false);
     if (caller) {
         NTSTATUS pst = 0;
         void *v = n > 0 ? frames[0] : nullptr;

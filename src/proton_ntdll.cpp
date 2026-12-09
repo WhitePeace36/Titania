@@ -13,6 +13,7 @@
  *   NtQueryInformationToken, NtOpenProcess
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -362,21 +363,37 @@ static __attribute__((noinline, cold)) void trace_open_process(DWORD pid, DWORD 
     TT_TRACE("NtOpenProcess(pid=%u, access=%#x, h=%p) -> %#x from %s\n",
              (unsigned)pid, (unsigned)access, h, (unsigned)st, c);
 }
-static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid)
+static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid, bool probe_out, bool probe_in)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    tt_oa oa_copy;
-    if (attr && !tt_probe_oa(attr, oa_copy, &pst)) return pst;
+    if (probe_out) {
+        if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    } else if (!out) {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    ULONG oa_attrs = 0;
+    if (attr) {
+        if (probe_in) {
+            tt_oa oa_copy;
+            if (!tt_probe_oa(attr, oa_copy, &pst)) return pst;
+            oa_attrs = oa_copy.Attributes;
+        } else {
+            oa_attrs = attr->Attributes;
+        }
+    }
     if (!cid) return ST_INVALID_PARAMETER;
     CLIENT_ID_ cid_copy;
-    if (!tt_probe_read_val(cid, &cid_copy, &pst)) return pst;
+    if (probe_in) {
+        if (!tt_probe_read_val(cid, &cid_copy, &pst)) return pst;
+    } else {
+        memcpy(&cid_copy, cid, sizeof cid_copy);
+    }
     HANDLE null_h = nullptr;
     memcpy(out, &null_h, sizeof null_h);
     DWORD pid = (DWORD)(ULONG_PTR)cid_copy.UniqueProcess;
     DWORD saved = tt_get_last_error();
     auto op = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
-    HANDLE h = op(access, attr && (oa_copy.Attributes & 0x2 /* OBJ_INHERIT */), pid);
+    HANDLE h = op(access, (oa_attrs & 0x2 /* OBJ_INHERIT */) != 0, pid);
     DWORD e = tt_get_last_error();
     tt_set_last_error(saved);
     NTSTATUS st = h ? ST_SUCCESS : (e == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : ST_INVALID_CID);
@@ -384,6 +401,14 @@ static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_
     if (__builtin_expect(tt_debug && (pid != (DWORD)getpid() || st < 0), 0))
         trace_open_process(pid, access, h, st, __builtin_return_address(0));
     return st;
+}
+static WINAPI NTSTATUS tt_NtOpenProcess(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *attr, const CLIENT_ID_ *cid)
+{
+    return nt_open_process_impl(out, access, attr, cid, true, true);
+}
+NTSTATUS tt_nt_open_process_internal(HANDLE *out, DWORD access, const void *oa, const void *cid, bool probe_out)
+{
+    return nt_open_process_impl(out, access, (const OBJECT_ATTRIBUTES_ *)oa, (const CLIENT_ID_ *)cid, probe_out, false);
 }
 
 /* Public Wine version exports in ntdll.dll (all callers, listed in ntdll EAT). */

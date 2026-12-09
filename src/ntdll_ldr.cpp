@@ -11,6 +11,7 @@
  * LdrAccessResource), LdrLockLoaderLock/LdrUnlockLoaderLock and the DLL notifications.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "module_lookup.h"
 #include <algorithm>
 #include <stdio.h>
@@ -468,8 +469,6 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
 {
     if (!key || !value) return ST_INVALID_PARAMETER;
     struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
-    API(open, "ntdll", NtOpenKey, NTSTATUS (WINAPI *NtOpenKey_t)(HANDLE *, DWORD, const OA *));
-    API(query, "ntdll", NtQueryValueKey, NTSTATUS (WINAPI *NtQueryValueKey_t)(HANDLE, const UNICODE_STRING *, int, void *, ULONG, ULONG *));
     API(close, "ntdll", NtClose, NTSTATUS (WINAPI *NtClose_t)(HANDLE));
     std::u16string k = ustr(key);
     size_t bs = k.find_last_of(u'\\');
@@ -478,7 +477,7 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     UNICODE_STRING ps = {}; ps.Length = ps.MaximumLength = (USHORT)(path.size() * 2); ps.Buffer = (WCHAR *)path.c_str();
     OA oa = { sizeof oa, NULL, &ps, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
     HANDLE hk = NULL;
-    if (NTSTATUS st = open(&hk, 1 /* KEY_QUERY_VALUE */, &oa)) return st;
+    if (NTSTATUS st = tt_nt_open_key_ex_internal(&hk, 1 /* KEY_QUERY_VALUE */, &oa, 0, false)) return st;
     size_t vn = 0; while (value[vn]) vn++;
     UNICODE_STRING vs = {}; vs.Length = vs.MaximumLength = (USHORT)(vn * 2); vs.Buffer = (WCHAR *)value;
     /* KEY_VALUE_PARTIAL_INFORMATION { TitleIndex, Type, DataLength, Data[] } */
@@ -488,7 +487,7 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     if (type == 4 /* REG_DWORD */) {
         if (out_size) *out_size = sizeof(ULONG);
         if (in_size < sizeof(ULONG)) st = ST_BUFFER_OVERFLOW;
-        else if (!(st = query(hk, &vs, 2 /* KeyValuePartialInformation */, buf.data(), (ULONG)buf.size() - 2, &got))) {
+        else if (!(st = tt_nt_query_value_key_internal(hk, &vs, 2 /* KeyValuePartialInformation */, buf.data(), (ULONG)buf.size() - 2, &got))) {
             ULONG vt = *(ULONG *)(buf.data() + 4), len = *(ULONG *)(buf.data() + 8);
             ULONG v = 0;
             if (vt == 4 && len >= 4) memcpy(&v, buf.data() + 12, 4);
@@ -503,7 +502,7 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
             if (data) memcpy(data, &v, sizeof v); else st = ST_ACCESS_VIOLATION;
         }
     } else {
-        st = query(hk, &vs, 2, buf.data(), (ULONG)buf.size() - 2, &got);
+        st = tt_nt_query_value_key_internal(hk, &vs, 2, buf.data(), (ULONG)buf.size() - 2, &got);
         if (!st || st == ST_BUFFER_OVERFLOW) {
             ULONG len = *(ULONG *)(buf.data() + 8);
             if (out_size) *out_size = len;
@@ -1637,15 +1636,13 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
         };
         static_assert(sizeof(KEYED_DATA_ASM_META_) == (TT_64 ? 40 : 20), "ACTCTX_SECTION_KEYED_DATA_ASSEMBLY_METADATA ABI");
         static_assert(sizeof(ACTCTX_SECTION_KEYED_DATA_) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
-        API(find_sxs, "ntdll", RtlFindActivationContextSectionString,
-            NTSTATUS (WINAPI *RtlFindActivationContextSectionString_t)(ULONG, const void *, ULONG, const UNICODE_STRING *, void *));
-        if (find_sxs) {
+        {
             UNICODE_STRING qs = {};
             qs.Length = qs.MaximumLength = (USHORT)(query.size() * 2);
             qs.Buffer = (WCHAR *)query.c_str();
             ACTCTX_SECTION_KEYED_DATA_ kd = {};
             kd.cbSize = sizeof(kd);
-            if (find_sxs(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, &qs, &kd) == ST_SUCCESS) {
+            if (tt_rtl_find_actctx_section_string_internal(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, &qs, &kd) == ST_SUCCESS) {
                 /* Active ActCtx matched the DLL name */
                 redirected = query;
             }

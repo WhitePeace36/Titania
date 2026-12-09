@@ -14,6 +14,7 @@
  * Line numbers need PDB/DWARF parsing and are not available (SymGetLineFromAddr fails).
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
 #include <pthread.h>
@@ -4424,8 +4425,7 @@ void remote_threads(HANDLE p, DWORD pid, const MINIDUMP_EXCEPTION_INFORMATION_ *
 void remote_modules(HANDLE p, std::vector<module_dump> &out)
 {
     struct PBI { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = {};
-    typedef LONG (WINAPI *nqip_t)(HANDLE, int, void *, ULONG, ULONG *);
-    if (api<nqip_t>("ntdll", "NtQueryInformationProcess")(p, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) return;
+    if (tt_nt_query_info_process_internal(p, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) return;
     ULONG_PTR ldr = 0;
     if (!rread(p, (ULONG64)(uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) return;
     ULONG64 head = ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
@@ -4508,13 +4508,12 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
         typedef DWORD (WINAPI *sr_t)(HANDLE);
         typedef BOOL (WINAPI *gtc_t)(HANDLE, CONTEXT *);
-        typedef LONG (WINAPI *nqit_t)(HANDLE, int, void *, ULONG, ULONG *);
         for (DWORD id : ids) {
             thread_dump t = {}; t.id = id;
             struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR p, tid, aff; LONG pr, bpr; } tbi = {};
             HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, id);
             if (!h) continue;
-            api<nqit_t>("kernel32", "NtQueryInformationThread")(h, 0, &tbi, sizeof tbi, nullptr);
+            tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr);
             t.teb = (ULONG64)tbi.TebBaseAddress;
             ULONG64 stack_base = t.teb ? *(ULONG_PTR *)((uint8_t *)tbi.TebBaseAddress + (TT_64 ? 8 : 4)) : 0;   /* NT_TIB.StackBase */
             if (id == self_tid) {

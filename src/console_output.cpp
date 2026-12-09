@@ -273,11 +273,15 @@ std::vector<WCHAR> from_ansi(const char *s, size_t n) { std::vector<WCHAR> w(n +
 }   /* namespace */
 
 /* kernel32.cpp's console_kind: off-screen buffers are console output handles */
-int tt_console_buffer_kind(HANDLE h)
+int tt_console_buffer_kind_ref(HANDLE h, tt_object **out_obj)
 {
+    if (out_obj) *out_obj = nullptr;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    return o && o->u.custom.kind == CSB_KIND ? 'o' : 0;
+    if (!o || o->u.custom.kind != CSB_KIND) return 0;
+    if (out_obj) *out_obj = o.release();
+    return 'o';
 }
+int tt_console_buffer_kind(HANDLE h) { return tt_console_buffer_kind_ref(h, nullptr); }
 /* file.cpp: bytes written to a terminal std handle: the model follows */
 void tt_console_written(int fd, const void *buf, size_t n)
 {

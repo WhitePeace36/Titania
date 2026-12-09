@@ -224,15 +224,20 @@ bool valid_dc(HDC hdc)
 
 /* ================================================================== t2embed (11 exports) */
 
-static WINAPI LONG tt_TTIsEmbeddingEnabledForFacename(LPCSTR facename, BOOL *enabled)
+static LONG tt_is_embedding_enabled_facename_impl(LPCSTR facename, BOOL *enabled, bool probe_face)
 {
     NTSTATUS st = 0;
-    if (!facename || !tt_probe_read_range(facename, 1, &st) || !*facename) return T2_E_FACENAMEINVALID;
+    if (!facename || (probe_face && !tt_probe_read_range(facename, 1, &st)) || !*facename) return T2_E_FACENAMEINVALID;
     if (!enabled || !tt_probe_write_range(enabled, sizeof(BOOL), &st)) return T2_E_PBENABLEDINVALID;
     std::string key = ascii_lower(facename);
     std::lock_guard<std::mutex> g(t2_mu);
     *enabled = t2_disabled_faces.count(key) ? FALSE : TRUE;
     return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTIsEmbeddingEnabledForFacename(LPCSTR facename, BOOL *enabled)
+{
+    return tt_is_embedding_enabled_facename_impl(facename, enabled, true);
 }
 
 static WINAPI LONG tt_TTEnableEmbeddingForFacename(LPCSTR facename, BOOL enable)
@@ -254,14 +259,14 @@ static WINAPI LONG tt_TTIsEmbeddingEnabled(HDC hdc, BOOL *enabled)
     UI("gdi32", GetTextFaceA, int (WINAPI *)(HDC, int, char *));
     char face[128] = {};
     if (!GetTextFaceA_ || GetTextFaceA_(hdc, sizeof face, face) <= 0) return T2_E_ERRORACCESSINGFACENAME;
-    return tt_TTIsEmbeddingEnabledForFacename(face, enabled);
+    return tt_is_embedding_enabled_facename_impl(face, enabled, false);
 }
 
-static WINAPI LONG tt_TTGetEmbeddingType(HDC hdc, ULONG *status)
+static LONG tt_get_embedding_type_impl(HDC hdc, ULONG *status, bool probe_status)
 {
     if (!valid_dc(hdc)) return T2_E_HDCINVALID;
     NTSTATUS st = 0;
-    if (!status || !tt_probe_write_range(status, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
+    if (!status || (probe_status && !tt_probe_write_range(status, sizeof(ULONG), &st))) return T2_E_PERMISSIONSINVALID;
     UI("gdi32", GetFontData, DWORD (WINAPI *)(HDC, DWORD, DWORD, void *, DWORD));
     if (!GetFontData_) return T2_E_NOTATRUETYPEFONT;
     /* Read OS/2 table (tag '2/SO' = 0x322F534F in little-endian DWORD) */
@@ -276,6 +281,11 @@ static WINAPI LONG tt_TTGetEmbeddingType(HDC hdc, ULONG *status)
     }
     *status = fstype_to_embed(be16(os2 + 8));
     return T2_E_NONE;
+}
+
+static WINAPI LONG tt_TTGetEmbeddingType(HDC hdc, ULONG *status)
+{
+    return tt_get_embedding_type_impl(hdc, status, true);
 }
 
 static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags, ULONG *pulPrivStatus,
@@ -373,7 +383,7 @@ static WINAPI LONG tt_TTEmbedFont(HDC hdc, ULONG ulFlags, ULONG ulCharSet, ULONG
     if (!lpfnWriteToStream) return T2_E_WRITETOSTREAMFAILED;
 
     ULONG perm = EMBED_INSTALLABLE_;
-    LONG r = tt_TTGetEmbeddingType(hdc, &perm);
+    LONG r = tt_get_embedding_type_impl(hdc, &perm, false);
     if (r != T2_E_NONE) return r;
     *pulPrivStatus = perm;
     *pulStatus = 0;

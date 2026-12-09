@@ -527,7 +527,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         if (!waitable) return NULL;
         HANDLE self = (HANDLE)(intptr_t)-1, out = NULL;   /* a handle of the program's own, which it closes */
-        if (!k32<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("DuplicateHandle")(self, waitable, self, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return NULL;
+        if (!tt_duplicate_handle_internal(self, waitable, self, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) return NULL;
         return out;
     }
     HRESULT WINAPI SetMatrixTransform(const M3x2 *m) override

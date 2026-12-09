@@ -10,6 +10,7 @@
  * and returns honest Windows HRESULTs / Win32 error codes.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "com.h"
 #include <pthread.h>
 #include <string>
@@ -300,16 +301,10 @@ void sl_close_handles_unlocked(const std::vector<HANDLE> &handles)
 
 bool sl_duplicate_event_handle(HANDLE src, HANDLE *out_dup)
 {
-    typedef BOOL (WINAPI *DuplicateHandle_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
-    static const DuplicateHandle_t dup_handle = (DuplicateHandle_t)tt_builtin_lookup("kernel32", "DuplicateHandle");
-    if (!dup_handle) {
-        *out_dup = src;
-        return true;
-    }
     HANDLE self = (HANDLE)(intptr_t)-1;
     HANDLE dup = nullptr;
     DWORD saved = tt_get_last_error();
-    BOOL ok = dup_handle(self, src, self, &dup, 0x0002u /* EVENT_MODIFY_STATE */, FALSE, 0);
+    bool ok = tt_duplicate_handle_internal(self, src, self, &dup, 0x0002u /* EVENT_MODIFY_STATE */, FALSE, 0);
     tt_set_last_error(saved);
     if (!ok || !dup) return false;
     *out_dup = dup;
@@ -319,14 +314,7 @@ bool sl_duplicate_event_handle(HANDLE src, HANDLE *out_dup)
 bool is_valid_event_handle(HANDLE h)
 {
     if (!h || h == INVALID_HANDLE_VALUE) return false;
-    typedef NTSTATUS (WINAPI *NtQueryEvent_t)(HANDLE, int, void *, ULONG, ULONG *);
-    static const NtQueryEvent_t query_ev = (NtQueryEvent_t)tt_builtin_lookup("ntdll", "NtQueryEvent");
-    if (!query_ev) return true;
-    DWORD saved = tt_get_last_error();
-    LONG info[2] = { 0, 0 };
-    NTSTATUS st = query_ev(h, 0, info, sizeof(info), nullptr);
-    tt_set_last_error(saved);
-    return st == 0 || st == (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */;
+    return (bool)tt::handle(h, TT_OBJ_EVENT);
 }
 
 bool sl_valid_handle(HSLC h)
@@ -460,20 +448,18 @@ static constexpr sl_policy_sz sl_default_szs[] = {
  * Windows 10 Pro policy table. */
 bool sl_lookup_windows_policy(const std::u16string &name, SLDATATYPE *out_type, std::vector<BYTE> &out_data)
 {
-    typedef NTSTATUS (WINAPI *NtQueryLicenseValue_t)(UNICODE_STRING *, ULONG *, void *, ULONG, ULONG *);
-    static const NtQueryLicenseValue_t query_nt = (NtQueryLicenseValue_t)tt_builtin_lookup("ntdll", "NtQueryLicenseValue");
-    if (query_nt && name.size() * 2 <= 0xFFFEu) {
+    if (name.size() * 2 <= 0xFFFEu) {
         std::vector<WCHAR> tmp(name.begin(), name.end());
         UNICODE_STRING u = {};
         u.Length = (USHORT)(tmp.size() * 2);
         u.MaximumLength = u.Length;
         u.Buffer = tmp.data();
         ULONG type = 0, need = 0;
-        NTSTATUS st = query_nt(&u, &type, nullptr, 0, &need);
+        NTSTATUS st = tt_nt_query_license_value_internal(&u, &type, nullptr, 0, &need);
         if (st == 0 || st == (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) {
             out_data.resize(need);
             ULONG got = 0;
-            if (need == 0 || query_nt(&u, &type, out_data.data(), need, &got) == 0) {
+            if (need == 0 || tt_nt_query_license_value_internal(&u, &type, out_data.data(), need, &got) == 0) {
                 out_data.resize(need ? got : 0);
                 *out_type = (SLDATATYPE)type;
                 return true;

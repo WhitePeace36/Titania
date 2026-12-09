@@ -664,7 +664,11 @@ WINAPI HANDLE tt_ws2::tt_WSACreateEvent(void)
     if (!fn) { fn = k32<HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCSTR)>("CreateEventA"); __atomic_store_n(&pCreateEventA, fn, __ATOMIC_RELEASE); }
     return fn(nullptr, TRUE, FALSE, nullptr);
 }
-static WINAPI BOOL tt_WSACloseEvent(HANDLE h) { return tt_handle_close(h); }
+static WINAPI BOOL tt_WSACloseEvent(HANDLE h)
+{
+    if (!tt_handle_close(h)) { set_wsa(ERROR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
 WINAPI BOOL tt_ws2::tt_WSASetEvent(HANDLE h)
 {
     static BOOL (WINAPI *pSetEvent)(HANDLE);

@@ -13,6 +13,7 @@
  * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include <algorithm>
 #include <sched.h>
 #include <string>
@@ -164,42 +165,55 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
 
 /* flags: THREAD_CREATE_FLAGS_CREATE_SUSPENDED 1, SKIP_THREAD_ATTACH 2, HIDE_FROM_DEBUGGER 4,
  * ..._LOADER_WORKER 0x10, SKIP_LOADER_INIT 0x20, BYPASS_PROCESS_FREEZE 0x40 */
-static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
-                                           SIZE_T zero_bits, SIZE_T stack, SIZE_T max_stack, PS_ATTRIBUTE_LIST *attrs)
+static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
+                                         SIZE_T zero_bits, SIZE_T stack, SIZE_T max_stack, const PS_ATTRIBUTE_LIST *attrs,
+                                         bool probe_out, bool probe_oa, bool probe_attr)
 {
     (void)zero_bits;
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (probe_out) {
+        if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    } else if (!out) {
+        return ST_ACCESS_VIOLATION;
+    }
     if (flags & ~0x7Fu) return ST_INVALID_PARAMETER;
     ULONG oa_attrs = 0;
     if (oa) {
-        tt_oa toa;
-        if (NTSTATUS st = capture_oa(oa, toa, true)) return st;
-        oa_attrs = toa.Attributes;
+        if (probe_oa) {
+            tt_oa toa;
+            if (NTSTATUS st = capture_oa(oa, toa, true)) return st;
+            oa_attrs = toa.Attributes;
+        } else {
+            oa_attrs = oa->Attributes;
+        }
     }
     struct out_attr { void *val; SIZE_T *ret; bool is_cid; };
     out_attr outs[8];
     size_t nouts = 0;
     bool want_cid = false, want_teb = false;
     if (attrs) {
-        if (!tt_probe_read_range(attrs, sizeof(SIZE_T), &pst)) return pst;
+        if (probe_attr && !tt_probe_read_range(attrs, sizeof(SIZE_T), &pst)) return pst;
         SIZE_T total_len = 0;
         memcpy(&total_len, &attrs->TotalLength, sizeof total_len);
         if (total_len < sizeof(SIZE_T)) return ST_INVALID_PARAMETER;
         size_t nattrs = (total_len - sizeof(SIZE_T)) / sizeof(PS_ATTRIBUTE);
         size_t probe_bytes = sizeof(SIZE_T) + nattrs * sizeof(PS_ATTRIBUTE);
-        if (!tt_probe_read_range(attrs, probe_bytes, &pst)) return pst;
+        if (probe_attr && !tt_probe_read_range(attrs, probe_bytes, &pst)) return pst;
         for (size_t i = 0; i < nattrs; i++) {
             PS_ATTRIBUTE a;
             memcpy(&a, (const uint8_t *)attrs + sizeof(SIZE_T) + i * sizeof(PS_ATTRIBUTE), sizeof a);
             if (a.Attribute == 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */ && a.Size >= sizeof(CLIENT_ID_)) {
-                if (!tt_probe_write_range(a.ValuePtr, sizeof(CLIENT_ID_), &pst)) return pst;
-                if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
+                if (probe_attr) {
+                    if (!tt_probe_write_range(a.ValuePtr, sizeof(CLIENT_ID_), &pst)) return pst;
+                    if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
+                }
                 if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, true };
                 want_cid = true;
             } else if (a.Attribute == 0x10004 /* PS_ATTRIBUTE_TEB_ADDRESS */ && a.Size >= sizeof(void *)) {
-                if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
-                if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
+                if (probe_attr) {
+                    if (!tt_probe_write_range(a.ValuePtr, sizeof(void *), &pst)) return pst;
+                    if (a.ReturnLength && !tt_probe_write_range(a.ReturnLength, sizeof(SIZE_T), &pst)) return pst;
+                }
                 if (nouts < 8) outs[nouts++] = { a.ValuePtr, a.ReturnLength, false };
                 want_teb = true;
             }
@@ -224,6 +238,18 @@ static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
+static WINAPI NTSTATUS tt_NtCreateThreadEx(HANDLE *out, DWORD access, const OA *oa, HANDLE process, void *start, void *arg, ULONG flags,
+                                           SIZE_T zero_bits, SIZE_T stack, SIZE_T max_stack, PS_ATTRIBUTE_LIST *attrs)
+{
+    return nt_create_thread_ex_impl(out, access, oa, process, start, arg, flags, zero_bits, stack, max_stack, attrs, true, true, true);
+}
+NTSTATUS tt_nt_create_thread_ex_internal(HANDLE *out, DWORD access, const void *oa, HANDLE hp, void *start, void *arg,
+                                         ULONG flags, SIZE_T zbits, SIZE_T commit, SIZE_T reserve, const void *attr_list,
+                                         bool probe_out, bool probe_oa, bool probe_attr)
+{
+    return nt_create_thread_ex_impl(out, access, (const OA *)oa, hp, start, arg, flags, zbits, commit, reserve,
+                                    (const PS_ATTRIBUTE_LIST *)attr_list, probe_out, probe_oa, probe_attr);
+}
 static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN suspended, ULONG zero_bits, SIZE_T max_stack, SIZE_T commit,
                                               void *start, void *arg, HANDLE *out, CLIENT_ID_ *cid)
 {
@@ -240,20 +266,36 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     if (out) memcpy(out, &h, sizeof h); else tt_handle_close(h);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid)
+static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid, bool probe_out, bool probe_in)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    if (probe_out) {
+        if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    } else if (!out) {
+        return ST_ACCESS_VIOLATION;
+    }
     CLIENT_ID_ c = {};
-    if (cid && !tt_probe_read_val(cid, &c, &pst)) return pst;   /* Windows probes the client id before the attributes */
+    if (cid) {
+        if (probe_in) {
+            if (!tt_probe_read_val(cid, &c, &pst)) return pst;   /* Windows probes the client id before the attributes */
+        } else {
+            memcpy(&c, cid, sizeof c);
+        }
+    }
     ULONG attrs = 0;
     bool named = false, len_ok = true;
     if (oa) {
-        tt_oa toa;
-        if (NTSTATUS st = capture_oa(oa, toa, false)) return st;
-        attrs = toa.Attributes;
-        named = toa.has_name;
-        len_ok = toa.Length == sizeof(OA);
+        if (probe_in) {
+            tt_oa toa;
+            if (NTSTATUS st = capture_oa(oa, toa, false)) return st;
+            attrs = toa.Attributes;
+            named = toa.has_name;
+            len_ok = toa.Length == sizeof(OA);
+        } else {
+            attrs = oa->Attributes;
+            named = oa->ObjectName != nullptr;
+            len_ok = oa->Length == sizeof(OA);
+        }
     }
     /* Windows opens a thread by name or by client id, never both and never neither */
     if (cid && named) return ST_INVALID_PARAMETER_MIX;
@@ -270,6 +312,14 @@ static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, 
                  (unsigned)(ULONG_PTR)c.UniqueThread, (unsigned)access, h, (unsigned)st,
                  tt_sud_unwrap_caller(__builtin_return_address(0)));
     return st;
+}
+static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid)
+{
+    return nt_open_thread_impl(out, access, oa, cid, true, true);
+}
+NTSTATUS tt_nt_open_thread_internal(HANDLE *out, DWORD access, const void *oa, const void *cid, bool probe_out)
+{
+    return nt_open_thread_impl(out, access, (const OA *)oa, (const CLIENT_ID_ *)cid, probe_out, false);
 }
 static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 {
@@ -452,10 +502,14 @@ static WINAPI NTSTATUS tt_NtTerminateThread(HANDLE h, LONG code)
     KeepLastError keep;
     return tt_(h, (DWORD)code) ? ST_SUCCESS : last_status();
 }
-static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
+static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
+    if (probe_ctx) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
+    } else if (!ctx) {
+        return ST_ACCESS_VIOLATION;
+    }
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x8 /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
@@ -467,10 +521,22 @@ static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
     memcpy(ctx, &local, sizeof local);
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
+static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
 {
-    NTSTATUS pst = 0;
-    if (!tt_probe_read_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
+    return nt_get_context_thread_impl(h, ctx, true);
+}
+NTSTATUS tt_nt_get_context_thread_internal(HANDLE ht, CONTEXT *ctx)
+{
+    return nt_get_context_thread_impl(ht, ctx, false);
+}
+static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe_ctx)
+{
+    if (probe_ctx) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_read_aligned(ctx, sizeof(CONTEXT), TT_64 ? 16 : 4, &pst)) return pst;
+    } else if (!ctx) {
+        return ST_ACCESS_VIOLATION;
+    }
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
@@ -479,6 +545,14 @@ static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
     API(stc, "kernel32", SetThreadContext, BOOL (WINAPI *SetThreadContext_t)(HANDLE, const void *));
     KeepLastError keep;
     return stc(h, &local) ? ST_SUCCESS : last_status();
+}
+static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
+{
+    return nt_set_context_thread_impl(h, ctx, true);
+}
+NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
+{
+    return nt_set_context_thread_impl(ht, ctx, false);
 }
 static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {

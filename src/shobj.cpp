@@ -1058,8 +1058,8 @@ static WINAPI BOOLEAN tt_ClosePrivateNamespace(HANDLE h, ULONG flags)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != PNS_KIND) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (flags & 1) pns_forget((pns *)o->u.custom.data);
     if (!tt_handle_close_if(h, o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (flags & 1) pns_forget((pns *)o->u.custom.data);
     return TRUE;
 }
 

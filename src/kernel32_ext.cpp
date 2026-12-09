@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
 #include <fcntl.h>
@@ -687,10 +688,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
         }
         DWORD req_access = hp == (HANDLE)(LONG_PTR)-1 ? 0x1F0FFFu /* PROCESS_ALL_ACCESS */ : (tt_handle_access(hp) & 0x1F0FFFu);
         if (!req_access) req_access = 0x0410u; /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */
-        typedef BOOL (WINAPI *dh_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
-        K32(dh, dh_t, "DuplicateHandle");
         HANDLE me_h = (HANDLE)(LONG_PTR)-1;
-        if (!dh || !dh(me_h, hp, me_h, &s->va_clone, req_access, FALSE, 0) || !s->va_clone) {
+        if (!tt_duplicate_handle_internal(me_h, hp, me_h, &s->va_clone, req_access, FALSE, 0) || !s->va_clone) {
             DWORD err = tt_get_last_error();
             pss_snapshot_destroy(s);
             return err ? err : ERROR_ACCESS_DENIED;
@@ -2438,11 +2437,12 @@ static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
     ULONG zero = 0;
     memcpy(ret, &zero, sizeof zero);
     if (len < sizeof(ULONG)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    typedef LONG (WINAPI *qsi_t)(int, void *, ULONG, ULONG *);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(map, len, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
     typedef ULONG (WINAPI *conv_t)(LONG);
-    static void *qsi_slot, *conv_slot;
+    static void *conv_slot;
     ULONG n = 0;
-    LONG st = ((qsi_t)tt_cached_builtin(&qsi_slot, "ntdll", "NtQuerySystemInformation"))(cls, map, len, &n);
+    LONG st = (LONG)tt_nt_query_system_info_internal(cls, map, len, &n);
     if (st) return set_error_ret(((conv_t)tt_cached_builtin(&conv_slot, "ntdll", "RtlNtStatusToDosError"))(st), FALSE);
     memcpy(ret, &n, sizeof n);
     return TRUE;
@@ -2829,12 +2829,10 @@ static WINAPI BOOL tt_SetProcessInformation(HANDLE p, int cls, void *info, DWORD
  * is refused (ERROR_ACCESS_DENIED); the options mask reports none. */
 static BOOL mitigation_nt(bool set, HANDLE p, int policy, DWORD *flags)
 {
-    typedef LONG (WINAPI *qip_t)(HANDLE, int, void *, ULONG, ULONG *);
-    typedef LONG (WINAPI *sip_t)(HANDLE, int, void *, ULONG);
     typedef ULONG (WINAPI *conv_t)(LONG);
     DWORD info[2] = { (DWORD)policy, set ? *flags : 0 };
-    LONG st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, 52, info, 8)
-                  : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, 52, info, 8, NULL);
+    LONG st = set ? (LONG)tt_nt_set_info_process_internal(p, 52, info, 8)
+                  : (LONG)tt_nt_query_info_process_internal(p, 52, info, 8, NULL);
     if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
     if (!set) *flags = info[1];
     return TRUE;
@@ -2861,10 +2859,8 @@ static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T l
 static WINAPI BOOL tt_GetProcessHandleCount(HANDLE p, DWORD *count)
 {
     if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    typedef LONG (WINAPI *qip_t)(HANDLE, int, void *, ULONG, ULONG *);
-    static void *qip_slot_; qip_t const qip = (qip_t)tt_cached_builtin(&qip_slot_, "ntdll", "NtQueryInformationProcess");
     ULONG n = 0;   /* (bug: a static buffer that every caller wrote at once, and the process handle was ignored) */
-    LONG st = qip(p, 20 /* ProcessHandleCount */, &n, sizeof n, NULL);
+    LONG st = (LONG)tt_nt_query_info_process_internal(p, 20 /* ProcessHandleCount */, &n, sizeof n, NULL);
     if (st) return set_error_ret(st == (LONG)0xC0000008 ? ERROR_INVALID_HANDLE : st == (LONG)0xC0000022 ? ERROR_ACCESS_DENIED : st == (LONG)0xC0000024 ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED, FALSE);
     *count = n;
     return TRUE;
@@ -2935,19 +2931,17 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
  * for exact Windows handle validation, access checks, and cross-process support. */
 static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, DWORD size)
 {
-    typedef NTSTATUS (WINAPI *nqvm_t)(HANDLE, const void *, int, void *, SIZE_T, SIZE_T *);
     typedef ULONG (WINAPI *conv_t)(NTSTATUS);
-    static void *nqvm_slot_, *conv_slot_;
-    nqvm_t const nqvm = (nqvm_t)tt_cached_builtin(&nqvm_slot_, "ntdll", "NtQueryVirtualMemory");
+    static void *conv_slot_;
     conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
     union { UNICODE_STRING us; char raw[sizeof(UNICODE_STRING) + 2048 * sizeof(WCHAR)]; } q;
     SIZE_T ret = 0;
-    NTSTATUS st = nqvm(p, addr, 2 /* MemoryMappedFilenameInformation */, &q, sizeof q, &ret);
+    NTSTATUS st = tt_nt_query_virtual_memory_internal(p, addr, 2 /* MemoryMappedFilenameInformation */, &q, sizeof q, &ret);
     std::vector<char> dyn;
     const UNICODE_STRING *us = &q.us;
     if (st == (NTSTATUS)0x80000005 /* STATUS_BUFFER_OVERFLOW */ && ret > sizeof q && ret <= 131072) {
         dyn.resize(ret);
-        st = nqvm(p, addr, 2, dyn.data(), dyn.size(), &ret);
+        st = tt_nt_query_virtual_memory_internal(p, addr, 2, dyn.data(), dyn.size(), &ret);
         us = (const UNICODE_STRING *)dyn.data();
     }
     if (st) return set_error_ret(conv(st), 0);
@@ -3027,35 +3021,44 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
     static void *nt_cte_slot_;
     void *fn = __atomic_load_n(&nt_cte_slot_, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!fn, 0)) fn = resolve_nt_create_thread_ex(&nt_cte_slot_);
-    oa_ oa = {};
+    struct scratch_ { HANDLE h; oa_ oa; cid_ cid; ps_list_ al; };
+    scratch_ stack_sc = {};
+    scratch_ *sc = &stack_sc;
+    bool heap_sc = false;
+    uintptr_t umax = tt_probe_user_max();
+    if ((uintptr_t)sc > umax || umax - (uintptr_t)sc < sizeof(*sc) - 1u) {
+        sc = (scratch_ *)tt_heap_alloc(sizeof(*sc), true);
+        if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        heap_sc = true;
+    }
     const oa_ *oap = NULL;
     if (sa) {
         sec_attr_ *s = (sec_attr_ *)sa;
-        if (s->inherit) { oa.len = sizeof oa; oa.attrs = 2 /* OBJ_INHERIT */; oap = &oa; }
+        if (s->inherit) { sc->oa.len = sizeof sc->oa; sc->oa.attrs = 2 /* OBJ_INHERIT */; oap = &sc->oa; }
     }
-    cid_ cid = {};
-    ps_list_ al = {};
     ps_list_ *alp = NULL;
     if (tid) {
-        al.total = sizeof al;
-        al.a[0].attr = 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */;
-        al.a[0].size = sizeof cid;
-        al.a[0].val = &cid;
-        al.a[0].ret = NULL;
-        alp = &al;
+        sc->al.total = sizeof sc->al;
+        sc->al.a[0].attr = 0x10003 /* PS_ATTRIBUTE_CLIENT_ID */;
+        sc->al.a[0].size = sizeof sc->cid;
+        sc->al.a[0].val = &sc->cid;
+        sc->al.a[0].ret = NULL;
+        alp = &sc->al;
     }
     ULONG nt_flags = (flags & 4u /* CREATE_SUSPENDED */) ? 1u : 0u;
     SIZE_T commit = (flags & 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? 0 : stack;
     SIZE_T reserve = (flags & 0x10000u) ? stack : 0;
-    HANDLE h = NULL;
-    NTSTATUS st = ((nt_cte_t)fn)(&h, 0x1FFFFFu /* THREAD_ALL_ACCESS */, oap, p, start, param, nt_flags, 0, commit, reserve, alp);
+    NTSTATUS st = ((nt_cte_t)fn)(&sc->h, 0x1FFFFFu /* THREAD_ALL_ACCESS */, oap, p, start, param, nt_flags, 0, commit, reserve, alp);
+    HANDLE h = sc->h;
+    HANDLE thr_id = sc->cid.thr;
+    if (heap_sc) tt_heap_free(sc);
     if (__builtin_expect(st < 0, 0)) {
         typedef ULONG (WINAPI *conv_t)(NTSTATUS);
         static void *conv_slot_; conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
         tt_set_last_error(conv(st));
         return NULL;
     }
-    if (tid) *tid = (DWORD)(ULONG_PTR)cid.thr;
+    if (tid) *tid = (DWORD)(ULONG_PTR)thr_id;
     return h;
 }
 static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, DWORD *tid)
