@@ -56,7 +56,7 @@ struct MeshSink final : tt::Com<MeshSink, ID2D1TessellationSink> {
     explicit MeshSink(Mesh *m) : mesh(m) { m->AddRef(); }
     ~MeshSink()
     {
-        if (!closed) mesh->state = Mesh::BROKEN;
+        if (!closed) { mesh->state = Mesh::BROKEN; mesh->drop(); }
         mesh->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1TessellationSink }); }

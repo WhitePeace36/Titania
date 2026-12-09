@@ -1097,7 +1097,9 @@ CommandList *list_of(ID2D1Image *img);
 void rt_detach_list(struct RT *rt);   /* the list was closed while it was rt's target */
 /* the list onto dc; base[unit]: the transform its coordinates in that unit mode (D2D1_UNIT_MODE) get */
 HRESULT list_play(CommandList *l, ID2D1DeviceContext *dc, const Mat base[2]);
-HRESULT list_bounds(CommandList *l, const Mat base[2], D2D1_RECT_F *out);
+/* in device pixels, where pens the transforms do not scale have their width; world: the list's DIPs to them;
+ * an empty list: all 0; everything: +-FLT_MAX */
+HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out);
 D2D1_RECT_F bounds_of(const Mat &m, const D2D1_RECT_F &r);   /* the box of the transformed rectangle */
 /* defined in one of d2d1.cpp and d2d1_target.cpp and used by the other */
 HRESULT bitmap_create(Device *d, D2D1_SIZE_U size, const void *data, UINT32 pitch, D2D1_PIXEL_FORMAT pf, float dx, float dy,

@@ -435,7 +435,9 @@ struct Measure final : SinkT<Measure> {
     static constexpr D2D1_RECT_F NOTHING = { INFINITY, INFINITY, -INFINITY, -INFINITY };
     D2D1_RECT_F acc = NOTHING;
     std::vector<D2D1_RECT_F> clips;
-    using SinkT::SinkT;
+    const float dpix, dpiy;
+    Measure(const Mat *b, float dx, float dy) : SinkT(b), dpix(dx), dpiy(dy) {}
+    float pen(float w) const { return unit ? w : w * (dpix / 96); }   /* like RT::stroke_polys */
     static D2D1_RECT_F cut(const D2D1_RECT_F &a, const D2D1_RECT_F &b)
     { return { fmaxf(a.left, b.left), fmaxf(a.top, b.top), fminf(a.right, b.right), fminf(a.bottom, b.bottom) }; }
     HRESULT put(D2D1_RECT_F r)
@@ -450,16 +452,17 @@ struct Measure final : SinkT<Measure> {
     {
         D2D1_RECT_F r;
         Mat x = xf();
-        HRESULT hr = g->GetWidenedBounds(w, s, &x, 0.25f, &r);
+        float h = 0;
+        HRESULT hr = g->GetWidenedBounds(fixed_pen(s, h) ? pen(w) : w, s, &x, 0.25f, &r);
         return FAILED(hr) ? hr : put(r);
     }
     static D2D1_RECT_F grow(const D2D1_RECT_F &r, float h) { return { r.left - h, r.top - h, r.right + h, r.bottom + h }; }
-    /* the transform moves the line, not the pen (then h is half a hairline for that type) */
-    static bool fixed_pen(ID2D1StrokeStyle *s, float &h)
+    /* the transform moves the line, not the pen (h: half its width, becomes device pixels) */
+    bool fixed_pen(ID2D1StrokeStyle *s, float &h) const
     {
         StrokeProps sp;
         if (!s || !stroke_props_of(s, &sp) || sp.transform_type == D2D1_STROKE_TRANSFORM_TYPE_NORMAL) return false;
-        if (sp.transform_type == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE) h = 0.5f;
+        h = sp.transform_type == D2D1_STROKE_TRANSFORM_TYPE_HAIRLINE ? 0.5f : pen(h);
         return true;
     }
     HRESULT WINAPI Clear(const D2D1_COLOR_F *c) override
@@ -528,10 +531,11 @@ struct Measure final : SinkT<Measure> {
         if (r) b = *r;
         else if (Bitmap *bm = bitmap_of(img)) b = { 0, 0, bm->w * 96.f / bm->dpix, bm->h * 96.f / bm->dpiy };
         else if (CommandList *l = list_of(img)) {
-            static const Mat same[2] = { IDENTITY, IDENTITY };
-            HRESULT hr = list_bounds(l, same, &b);
-            if (FAILED(hr)) return hr;
-            if (!(b.left < b.right)) return S_OK;
+            /* with its place in this list: its pens may not scale with it. xf() is for the unit now set, like
+             * the one the context plays it under */
+            Mat w = mul(Mat{ 1, 0, 0, 1, dx, dy }, xf());
+            HRESULT hr = list_bounds(l, unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w, dpix, dpiy, &b);
+            return FAILED(hr) ? hr : put(b);
         } else return E_INVALIDARG;
         return put(bounds_of(mul(Mat{ 1, 0, 0, 1, dx, dy }, xf()), b));
     }
@@ -569,9 +573,10 @@ struct Measure final : SinkT<Measure> {
     HRESULT WINAPI PopAxisAlignedClip() override { clips.pop_back(); return S_OK; }
     HRESULT WINAPI PopLayer() override { clips.pop_back(); return S_OK; }
 };
-HRESULT list_bounds(CommandList *l, const Mat base[2], D2D1_RECT_F *out)
+HRESULT list_bounds(CommandList *l, const Mat &world, float dpix, float dpiy, D2D1_RECT_F *out)
 {
-    auto *p = new Measure(base);
+    const Mat base[2] = { world, mul(Mat{ 96 / dpix, 0, 0, 96 / dpiy, 0, 0 }, world) };
+    auto *p = new Measure(base, dpix, dpiy);
     HRESULT hr = l->Stream(p);
     if (SUCCEEDED(hr)) *out = p->acc.left < p->acc.right ? p->acc : D2D1_RECT_F{ 0, 0, 0, 0 };
     p->Release();

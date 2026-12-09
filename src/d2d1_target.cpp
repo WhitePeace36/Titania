@@ -1,6 +1,7 @@
 /* d2d1_target.cpp: render targets: the drawing core, text, the ID2D1RenderTarget and ID2D1DeviceContext
  * interfaces, the target kinds (DXGI, HWND, DC, WIC, bitmap, context) and their creation (split from d2d1.cpp) */
 #include "d2d1_internal.h"
+#include <float.h>
 
 namespace d2d {
 
@@ -1556,14 +1557,17 @@ template <class I> struct DCFront : RTFront<I> {
         out[px] = world;
         out[!px] = px ? mul(mul(up, world), down) : mul(mul(down, world), up);
     }
+    /* of the image under world, in this context's units */
     HRESULT image_bounds(CommandList *l, const Mat &world, D2D1_RECT_F *out)
     {
-        Mat base[2];
-        list_bases(world, base);
+        float sx = r->dpix / 96, sy = r->dpiy / 96;
         bool px = r->unit == D2D1_UNIT_MODE_PIXELS;
-        /* measured in this context's units whatever the list's are */
-        base[!px] = mul(base[!px], px ? Mat{ r->dpix / 96, 0, 0, r->dpiy / 96, 0, 0 } : Mat{ 96 / r->dpix, 0, 0, 96 / r->dpiy, 0, 0 });
-        return list_bounds(l, base, out);
+        Mat up = { sx, 0, 0, sy, 0, 0 };
+        HRESULT hr = list_bounds(l, px ? mul(up, world) : mul(world, up), r->dpix, r->dpiy, out);
+        /* everything stays everything */
+        auto unit = [px](float &v, float s) { if (!px && fabsf(v) < FLT_MAX) v /= s; };
+        if (SUCCEEDED(hr)) { unit(out->left, sx); unit(out->top, sy); unit(out->right, sx); unit(out->bottom, sy); }
+        return hr;
     }
     HRESULT WINAPI GetImageLocalBounds(ID2D1Image *img, D2D1_RECT_F *out) override
     {
@@ -1654,7 +1658,8 @@ template <class I> struct DCFront : RTFront<I> {
             D2D1_RECT_F d = { o.x, o.y, o.x + (s.right - s.left), o.y + (s.bottom - s.top) };
             if (!composite) { r->draw_bitmap(b, &d, 1, interp != 0, &s); return; }
             if (!r->can_draw()) return;
-            as_image(r->xf, nullptr, &d, true, composite, [&] {
+            D2D1_RECT_F box = bounds_of(r->xf, d);
+            as_image(r->xf, nullptr, &box, true, composite, [&] {
                 UINT32 blend = r->blend;
                 r->blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
                 r->draw_bitmap(b, &d, 1, interp != 0, &s);
@@ -1670,9 +1675,9 @@ template <class I> struct DCFront : RTFront<I> {
         Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), base[2];
         D2D1_RECT_F bounds = { 0, 0, 0, 0 };
         if (composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
-            HRESULT hr = rect ? S_OK : image_bounds(l, IDENTITY, &bounds);
+            HRESULT hr = rect ? S_OK : image_bounds(l, world, &bounds);
             if (FAILED(hr)) { r->set_error(hr); return; }
-            if (rect) bounds = *rect;
+            if (rect) bounds = bounds_of(world, *rect);
         }
         list_bases(world, base);
         UINT32 aa = r->aa, text_aa = r->text_aa, blend = r->blend, unit = r->unit;
@@ -1690,8 +1695,8 @@ template <class I> struct DCFront : RTFront<I> {
         this->SetTextRenderingParams(params);
         if (params) params->Release();
     }
-    /* draw() as one image: cut to rect (NULL: not at all; both rectangles under world), through a layer of its
-     * own when layer is set, composited with the mode */
+    /* draw() as one image: cut to rect (NULL: not at all; under world), through a layer of its own when layer is
+     * set, composited with the mode; bounds: what BOUNDED_SOURCE_COPY replaces, transformed already */
     template <class F> void as_image(const Mat &world, const D2D1_RECT_F *rect, const D2D1_RECT_F *bounds, bool layer, UINT32 composite, F draw)
     {
         Mat xf = r->xf;
@@ -1699,8 +1704,9 @@ template <class I> struct DCFront : RTFront<I> {
         size_t depth = r->clips.size(), pushed = 0;
         static const D2D1_RECT_F everything = { -INFINITY, -INFINITY, INFINITY, INFINITY };
         D2D1_LAYER_PARAMETERS lp = { rect && !mask ? *rect : everything, nullptr, r->aa, IDENTITY, 1, nullptr, 0 };
-        r->xf = world;
+        r->xf = IDENTITY;
         if (bounded) { r->push_clip(bounds, D2D1_ANTIALIAS_MODE_ALIASED); pushed++; }
+        r->xf = world;
         /* a turned rectangle is the mask of a layer, which only touches the mask's box; the composite modes
          * also change what is around it and need a layer without one */
         if (composite || (layer && !mask)) { r->push_layer(&lp, nullptr, r->dev->composite_blend(composite)); pushed++; }

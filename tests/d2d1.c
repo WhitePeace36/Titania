@@ -2165,6 +2165,47 @@ static void test_command_list(void)
                && lb.left > want[k].left - h - .02f && lb.right < want[k].right + h + .02f, "type %d, %s: %#lx %f %f %f %f", type, what[k], hr, lb.left, lb.top, lb.right, lb.bottom);
             ID2D1Image_Release(l);
         }
+        /* a list recorded in DIPs or pixels, measured in both on a context of 192 DPI: a fixed pen has the list's units, a hairline is one pixel */
+        ID2D1RenderTarget_SetDpi(rt, 192, 192);
+        for (int rec = 0; rec < 2; rec++) {
+            D2D1_RECT_F box = { 20, 20, 40, 30 };
+            ID2D1DeviceContext_SetUnitMode(dc, rec ? D2D1_UNIT_MODE_PIXELS : D2D1_UNIT_MODE_DIPS);
+            l = list_begin(dc);
+            ID2D1RenderTarget_DrawRectangle(rt, &box, (ID2D1Brush *)br, type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 10 : 0, (ID2D1StrokeStyle *)fs);
+            list_end(dc, l, target);
+            float s = rec ? 1 : 2, p = type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 5 * s : .5f;   /* in pixels */
+            for (int m = 0; m < 2; m++) {
+                float u = m ? 1 : .5f;
+                ID2D1DeviceContext_SetUnitMode(dc, m ? D2D1_UNIT_MODE_PIXELS : D2D1_UNIT_MODE_DIPS);
+                hr = ID2D1DeviceContext_GetImageLocalBounds(dc, l, &lb);
+                ok(hr == S_OK && fabsf(lb.left - (20 * s - p) * u) < .01f && fabsf(lb.top - (20 * s - p) * u) < .01f && fabsf(lb.right - (40 * s + p) * u) < .01f && fabsf(lb.bottom - (30 * s + p) * u) < .01f,
+                   "type %d at 192 DPI, recorded in mode %d, measured in mode %d: %#lx %f %f %f %f", type, rec, m, hr, lb.left, lb.top, lb.right, lb.bottom);
+            }
+            ID2D1DeviceContext_SetUnitMode(dc, D2D1_UNIT_MODE_DIPS);
+            ID2D1Image_Release(l);
+        }
+        ID2D1RenderTarget_SetDpi(rt, 96, 96);
+        /* the scale around the list does not change the pen: in another list, and what BOUNDED_SOURCE_COPY replaces */
+        l = list_begin(dc);
+        ID2D1RenderTarget_DrawRectangle(rt, &big, (ID2D1Brush *)br, type == D2D1_STROKE_TRANSFORM_TYPE_FIXED ? 10 : 0, (ID2D1StrokeStyle *)fs);
+        list_end(dc, l, target);
+        ID2D1Image *outer = list_begin(dc);
+        ID2D1RenderTarget_SetTransform(rt, &tenth);
+        ID2D1DeviceContext_DrawImage(dc, l, NULL, NULL, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        ID2D1RenderTarget_SetTransform(rt, &identity);
+        list_end(dc, outer, target);
+        hr = ID2D1DeviceContext_GetImageLocalBounds(dc, outer, &lb);
+        ok(hr == S_OK && fabsf(lb.left - 20 + h) < .02f && fabsf(lb.top - 20 + h) < .02f && fabsf(lb.right - 40 - h) < .02f && fabsf(lb.bottom - 30 - h) < .02f,
+           "type %d in a scaled list: %#lx %f %f %f %f", type, hr, lb.left, lb.top, lb.right, lb.bottom);
+        ID2D1Image_Release(outer);
+        if (type == D2D1_STROKE_TRANSFORM_TYPE_FIXED) {
+            hr = draw_image(dc, l, NULL, NULL, D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY, &tenth, 1, 1);
+            ok(hr == S_OK, "a fixed pen copied at a tenth: %#lx", hr);
+            readback(tex);
+            DWORD pen = at(16, 25), far_pen = at(43, 25), around = at(12, 25);
+            ok(pen == far_pen && pen != around && around == 0xffff0000, "all of the pen: %#lx %#lx, around it %#lx", pen, far_pen, around);
+        }
+        ID2D1Image_Release(l);
         IUnknown_Release((IUnknown *)fs);
     }
     IUnknown_Release((IUnknown *)f1);
