@@ -90,7 +90,7 @@ static void test_resolution_and_hygiene(void)
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
     CHECK(kb != NULL && k32 != NULL, "base modules missing");
 
-    /* All 46 kernelbase-only exports in this wave (must exist on kernelbase, NOT kernel32) */
+    /* All 43 kernelbase-only exports in this wave (must exist on kernelbase, NOT kernel32) */
     static const char *const kb_only_names[] = {
         "AddResourceAttributeAce",
         "AddScopedPolicyIDAce",
@@ -113,14 +113,12 @@ static void test_resolution_and_hygiene(void)
         "InstallELAMCertificateInfo",
         "IsDeveloperModeEnabled",
         "IsDeveloperModePolicyApplied",
-        "IsProcessCritical",
         "IsSideloadingEnabled",
         "IsSideloadingPolicyApplied",
         "LoadEnclaveData",
         "LoadEnclaveImageA",
         "LoadEnclaveImageW",
         "QueryOptionalDelayLoadedAPI",
-        "QueryProtectedPolicy",
         "RegisterBadMemoryNotification",
         "ResolveDelayLoadsFromDll",
         "RsopLoggingEnabledInternal",
@@ -129,7 +127,6 @@ static void test_resolution_and_hygiene(void)
         "SetIsSideloadingEnabled",
         "SetProcessValidCallTargets",
         "SetProcessValidCallTargetsForMappedView",
-        "SetProtectedPolicy",
         "SharedLocalIsEnabled",
         "SubscribeEdpEnabledStateChange",
         "TerminateProcessOnMemoryExhaustion",
@@ -146,11 +143,14 @@ static void test_resolution_and_hygiene(void)
         CHECK(pk32 == NULL, "kernel32!%s leaked (must be kernelbase-only)", kb_only_names[i]);
     }
 
-    /* All 7 shared kernelbase + kernel32 exports in this wave */
+    /* All 10 shared kernelbase + kernel32 exports in this wave */
     static const char *const shared_names[] = {
         "GetProcessorSystemCycleTime",
+        "IsProcessCritical",
         "QueryProcessAffinityUpdateMode",
+        "QueryProtectedPolicy",
         "SetFileIoOverlappedRange",
+        "SetProtectedPolicy",
         "Wow64SuspendThread",
         "__misaligned_access",
         "SetProcessDynamicEHContinuationTargets",
@@ -163,10 +163,13 @@ static void test_resolution_and_hygiene(void)
         CHECK(pk32 != NULL, "kernel32!%s missing (shared export)", shared_names[i]);
     }
 
-    /* API-set verification: processthreads-l1-1-4, enclave-l1-1-1, memory-l1-1-7 */
+    /* API-set verification: processthreads-l1-1-4 (all l1-1-2..4 exports), enclave-l1-1-1, memory-l1-1-7 */
     HMODULE pt4 = LoadLibraryExW(L"api-ms-win-core-processthreads-l1-1-4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     CHECK(pt4 != NULL, "api-ms-win-core-processthreads-l1-1-4 failed to load");
     if (pt4) {
+        CHECK(GetProcAddress(pt4, "IsProcessCritical") != NULL, "l1-1-4 IsProcessCritical missing");
+        CHECK(GetProcAddress(pt4, "QueryProtectedPolicy") != NULL, "l1-1-4 QueryProtectedPolicy missing");
+        CHECK(GetProcAddress(pt4, "SetProtectedPolicy") != NULL, "l1-1-4 SetProtectedPolicy missing");
         CHECK(GetProcAddress(pt4, "SetProcessDynamicEHContinuationTargets") != NULL, "l1-1-4 EH missing");
         CHECK(GetProcAddress(pt4, "SetProcessDynamicEnforcedCetCompatibleRanges") != NULL, "l1-1-4 CET missing");
         FreeLibrary(pt4);
@@ -352,7 +355,7 @@ static void test_ace_tokencap_elam(const WCHAR *self_wpath, const WCHAR *nonpe_w
     BYTE cap_sid[16] = { 1, 2, 0, 0, 0, 0, 0, 15, 3, 0, 0, 0, 1, 0, 0, 0 };
 
     /* AddScopedPolicyIDAce */
-    BYTE acl_buf[256];
+    BYTE acl_buf[512];
     PACL acl = (PACL)acl_buf;
     CHECK(InitializeAcl(acl, sizeof(acl_buf), ACL_REVISION), "InitializeAcl");
     CHECK(pScoped(acl, ACL_REVISION, 0, 0, wd_sid), "AddScopedPolicyIDAce ok");
@@ -377,13 +380,54 @@ static void test_ace_tokencap_elam(const WCHAR *self_wpath, const WCHAR *nonpe_w
     cv1.Values.ppString = sarr;
     T_CLAIM_INFO ci = { 1, 0, 1, &cv1 };
 
+    /* M1 two-call exact-size regression: probe 8-byte ACL -> allocate exact rlen -> succeeds */
+    BYTE min_acl[8];
+    CHECK(InitializeAcl((PACL)min_acl, sizeof(min_acl), ACL_REVISION), "min acl");
     DWORD rlen = 0;
-    CHECK(!pResAce((PACL)tiny_acl, ACL_REVISION, 0, 0, wd_sid, &ci, &rlen) &&
-          GetLastError() == ERROR_INSUFFICIENT_BUFFER && rlen >= 40, "AddResourceAttributeAce size query rlen=%lu", (unsigned long)rlen);
+    CHECK(!pResAce((PACL)min_acl, ACL_REVISION, 0, 0, wd_sid, &ci, &rlen) &&
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER && rlen >= 48, "AddResourceAttributeAce size query rlen=%lu", (unsigned long)rlen);
+    BYTE *exact_acl_buf = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, rlen);
+    CHECK(exact_acl_buf != NULL, "HeapAlloc exact_acl_buf");
+    if (exact_acl_buf) {
+        DWORD rlen_exact = 0;
+        CHECK(InitializeAcl((PACL)exact_acl_buf, rlen, ACL_REVISION), "InitializeAcl exact");
+        CHECK(pResAce((PACL)exact_acl_buf, ACL_REVISION, 0, 0, wd_sid, &ci, &rlen_exact) && rlen_exact == rlen,
+              "M1 two-call AddResourceAttributeAce exact rlen=%lu got=%lu", (unsigned long)rlen, (unsigned long)rlen_exact);
+        ace = NULL;
+        CHECK(GetAce((PACL)exact_acl_buf, 0, (void **)&ace) && ace != NULL && ace->AceType == 0x12 && ace->AceSize == (WORD)(rlen - 8),
+              "M1 exact ACE size=%u want=%lu", ace ? ace->AceSize : 0, (unsigned long)(rlen - 8));
+        HeapFree(GetProcessHeap(), 0, exact_acl_buf);
+    }
+
+    /* M2: unaligned AclSize rejected with ERROR_INVALID_ACL */
+    BYTE unaligned_acl[32];
+    memset(unaligned_acl, 0, sizeof(unaligned_acl));
+    unaligned_acl[0] = ACL_REVISION;
+    *(WORD *)(unaligned_acl + 2) = 22; /* not 4-byte aligned */
+    CHECK(!pScoped((PACL)unaligned_acl, ACL_REVISION, 0, 0, wd_sid) && GetLastError() == 1336 /* ERROR_INVALID_ACL */,
+          "M2 unaligned AclSize rejected");
+
     DWORD rlen2 = 0;
-    CHECK(pResAce(acl, ACL_REVISION, 0, 0, wd_sid, &ci, &rlen2) && rlen2 == rlen, "AddResourceAttributeAce STRING ok");
+    CHECK(pResAce(acl, ACL_REVISION, 0, 0, wd_sid, &ci, &rlen2) && rlen2 == (DWORD)(8 + 20 + (rlen - 8)), "AddResourceAttributeAce STRING ok");
     ace = NULL;
-    CHECK(GetAce(acl, 1, (void **)&ace) && ace != NULL && ace->AceType == 0x12 && ace->AceSize == rlen2, "ResourceAttribute ACE header");
+    CHECK(GetAce(acl, 1, (void **)&ace) && ace != NULL && ace->AceType == 0x12 && ace->AceSize == (WORD)(rlen - 8), "ResourceAttribute ACE header");
+
+    /* Minor #10: FQBN relative format { DWORD64 Version; DWORD NameOffset; } */
+    WCHAR fqbn_name[] = L"O=CONTOSO";
+    T_FQBN fqbn = { 0x0001000200030004ULL, fqbn_name };
+    cv1.ValueType = 4; /* FQBN */
+    cv1.Values.pFqbn = &fqbn;
+    DWORD rlen_fqbn = 0;
+    CHECK(pResAce(acl, ACL_REVISION, 0, 0, wd_sid, &ci, &rlen_fqbn), "AddResourceAttributeAce FQBN ok");
+    ace = NULL;
+    if (GetAce(acl, 2, (void **)&ace) && ace) {
+        const BYTE *rel = (const BYTE *)ace + 8 + sizeof(wd_sid);
+        DWORD val_off = *(const DWORD *)(rel + 16);
+        DWORD64 ver = *(const DWORD64 *)(rel + val_off);
+        DWORD nm_off = *(const DWORD *)(rel + val_off + 8);
+        CHECK(ver == 0x0001000200030004ULL && nm_off > val_off && wcscmp((const WCHAR *)(rel + nm_off), L"O=CONTOSO") == 0,
+              "FQBN relative Version+NameOffset layout");
+    }
 
     DWORD64 uval = 0x1122334455667788ULL;
     cv1.ValueType = 2; /* UINT64 */
@@ -478,13 +522,27 @@ static void test_delayload_and_loader(void)
     dlfhl_t pFailL = (dlfhl_t)get_kb("DelayLoadFailureHookLookup");
 
     HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    HMODULE ntd = GetModuleHandleA("ntdll.dll");
     FARPROC p1 = pGPAFC(k32, "GetCurrentProcessId", (void *)&test_delayload_and_loader);
     FARPROC p2 = GetProcAddress(k32, "GetCurrentProcessId");
     CHECK(p1 != NULL && p1 == p2, "GetProcAddressForCaller match");
     CHECK(pGPAFC(k32, (LPCSTR)(uintptr_t)0x12340000u, NULL) == NULL && GetLastError() == ERROR_NOACCESS, "GetProcAddressForCaller bad ptr");
+    /* M4: __wine_* anti-cheat caller gate must NOT be bypassed by GetProcAddressForCaller */
+    SetLastError(0);
+    CHECK(pGPAFC(ntd, "__wine_unix_call", (void *)&test_delayload_and_loader) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
+          "M4 GetProcAddressForCaller __wine_* gated");
+    CHECK(pGPAFC(ntd, "__wine_unix_call", NULL) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND,
+          "M4 GetProcAddressForCaller __wine_* gated (NULL caller)");
 
     HMODULE self = GetModuleHandleA(NULL);
     CHECK(pQOpt(self, "kernel32.dll", "GetCurrentProcessId", 0), "QueryOptionalDelayLoadedAPI present");
+    CHECK(!pQOpt(self, "ntdll.dll", "__wine_unix_call", 0) && GetLastError() == ERROR_PROC_NOT_FOUND,
+          "Minor #6 QueryOptionalDelayLoadedAPI __wine_* gated");
+    /* Minor #6: querying an unloaded builtin must NOT load it or run DllMain */
+    if (GetModuleHandleA("version.dll") == NULL) {
+        CHECK(pQOpt(self, "version.dll", "GetFileVersionInfoSizeW", 0), "Minor #6 unloaded builtin query ok");
+        CHECK(GetModuleHandleA("version.dll") == NULL, "Minor #6 unloaded builtin was not loaded");
+    }
     CHECK(!pQOpt(self, "kernel32.dll", "NoSuchFunc542", 0) && GetLastError() == ERROR_PROC_NOT_FOUND, "QueryOptionalDelayLoadedAPI missing proc");
     CHECK(!pQOpt(self, "no_such_dll_542.dll", "Foo", 0) && GetLastError() == ERROR_MOD_NOT_FOUND, "QueryOptionalDelayLoadedAPI missing dll");
     CHECK(!pQOpt(self, "kernel32.dll", "GetCurrentProcessId", 1) && GetLastError() == ERROR_INVALID_PARAMETER, "QueryOptionalDelayLoadedAPI reserved");
@@ -496,7 +554,57 @@ static void test_delayload_and_loader(void)
     CHECK(pResDL(self, (LPCSTR)(uintptr_t)0x1234, 0) == (LONG)0xC0000005, "ResolveDelayLoadsFromDll bad str");
     BYTE junk[64] = {0};
     CHECK(pResDL(junk, "kernel32.dll", 0) == (LONG)0xC000007B, "ResolveDelayLoadsFromDll non-PE");
-    CHECK(GetLastError() == 0x12345678u, "ResolveDelayLoadsFromDll preserved LastError on errors");
+
+    /* C1 + Minor #7: crafted in-memory PE tests (wrong-arch magic, bogus ModuleHandleRVA, bogus INT name RVA, "*" wildcard, missing DLL) */
+    BYTE *pe = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(pe != NULL, "VirtualAlloc crafted PE");
+    if (pe) {
+        memset(pe, 0, 0x2000);
+        pe[0] = 'M'; pe[1] = 'Z';
+        *(DWORD *)(pe + 60) = 0x80;
+        pe[0x80] = 'P'; pe[0x81] = 'E';
+        /* Wrong-arch magic must fail with STATUS_INVALID_IMAGE_FORMAT (0xC000007B) */
+        *(WORD *)(pe + 0x80 + 24) = (sizeof(void *) == 8) ? 0x010Bu : 0x020Bu;
+        CHECK(pResDL(pe, "kernel32.dll", 0) == (LONG)0xC000007B, "C1 wrong-arch PE magic rejected");
+
+        /* Native-arch magic + delay-import directory at RVA 0x400 */
+        *(WORD *)(pe + 0x80 + 24) = (sizeof(void *) == 8) ? 0x020Bu : 0x010Bu;
+        size_t dd_off = (sizeof(void *) == 8) ? (0x80 + 24 + 108) : (0x80 + 24 + 92);
+        *(DWORD *)(pe + dd_off) = 16; /* NumberOfRvaAndSizes */
+        *(DWORD *)(pe + dd_off + 4 + 13 * 8) = 0x400; /* DelayImport RVA */
+        *(DWORD *)(pe + dd_off + 4 + 13 * 8 + 4) = 64; /* DelayImport Size */
+        /* Layout: 0x500="kernel32.dll", 0x540=ModuleHandle slot, 0x580=IAT, 0x5C0=INT, 0x600=IMAGE_IMPORT_BY_NAME */
+        memcpy(pe + 0x500, "kernel32.dll", 13);
+        *(WORD *)(pe + 0x600) = 0;
+        memcpy(pe + 0x602, "GetCurrentProcessId", 20);
+        *(ULONG_PTR *)(pe + 0x5C0) = 0x600;
+        *(ULONG_PTR *)(pe + 0x5C0 + sizeof(ULONG_PTR)) = 0;
+
+        /* 1) Unmapped ModuleHandleRVA -> STATUS_ACCESS_VIOLATION (no SIGSEGV) */
+        DWORD *desc = (DWORD *)(pe + 0x400);
+        desc[0] = 1; desc[1] = 0x500; desc[2] = 0x70000000u; desc[3] = 0x580; desc[4] = 0x5C0;
+        CHECK(pResDL(pe, "kernel32.dll", 0) == (LONG)0xC0000005, "C1 unmapped ModuleHandleRVA -> ACCESS_VIOLATION");
+
+        /* 2) Valid ModuleHandleRVA, unmapped IMAGE_IMPORT_BY_NAME RVA -> STATUS_ACCESS_VIOLATION */
+        desc[2] = 0x540;
+        *(ULONG_PTR *)(pe + 0x5C0) = 0x70000000u;
+        CHECK(pResDL(pe, "kernel32.dll", 0) == (LONG)0xC0000005, "C1 unmapped IMAGE_IMPORT_BY_NAME -> ACCESS_VIOLATION");
+
+        /* 3) Valid descriptor resolved via "*" wildcard -> STATUS_SUCCESS & IAT populated */
+        *(ULONG_PTR *)(pe + 0x5C0) = 0x600;
+        *(void **)(pe + 0x580) = NULL;
+        *(HMODULE *)(pe + 0x540) = NULL;
+        CHECK(pResDL(pe, "*", 0) == 0, "Minor #7 wildcard '*' resolve ok");
+        CHECK(*(void **)(pe + 0x580) == (void *)GetProcAddress(k32, "GetCurrentProcessId"), "wildcard populated IAT");
+
+        /* 4) Missing DLL -> STATUS_DLL_NOT_FOUND (0xC0000135) */
+        memcpy(pe + 0x500, "no_such_delay_542.dll", 22);
+        *(HMODULE *)(pe + 0x540) = NULL;
+        *(void **)(pe + 0x580) = NULL;
+        CHECK(pResDL(pe, "no_such_delay_542.dll", 0) == (LONG)0xC0000135, "Minor #7 missing DLL -> STATUS_DLL_NOT_FOUND");
+        VirtualFree(pe, 0, MEM_RELEASE);
+    }
+    CHECK(GetLastError() == 0x12345678u, "ResolveDelayLoadsFromDll preserved LastError on all paths");
 
     CHECK(pFailL(NULL, "Foo") == NULL, "DelayLoadFailureHookLookup NULL dll");
     void *fstub = pFailL("fake542.dll", "FakeProc");
@@ -574,6 +682,14 @@ static void test_proc_wow64_fileio_sys(const WCHAR *self_wpath, const WCHAR *non
     if (hSync != INVALID_HANDLE_VALUE) {
         CHECK(!pOvRng(hSync, ov_buf, sizeof(ov_buf)) && GetLastError() == ERROR_INVALID_PARAMETER, "SetFileIoOverlappedRange non-overlapped rejected");
         CloseHandle(hSync);
+    }
+    WCHAR tmp_dir2[MAX_PATH] = {0};
+    GetTempPathW(MAX_PATH, tmp_dir2);
+    HANDLE hDir = CreateFileW(tmp_dir2, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+    if (hDir != INVALID_HANDLE_VALUE) {
+        CHECK(!pOvRng(hDir, ov_buf, sizeof(ov_buf)) && GetLastError() == ERROR_INVALID_HANDLE, "SetFileIoOverlappedRange dir handle rejected");
+        CloseHandle(hDir);
     }
     CHECK(!pOvRng(NULL, ov_buf, 64) && GetLastError() == ERROR_INVALID_HANDLE, "SetFileIoOverlappedRange NULL handle");
 
@@ -666,11 +782,11 @@ static void test_remote_ptr_and_misc_policies(void)
     vbool_t  pRsop    = (vbool_t)get_kb("RsopLoggingEnabledInternal");
     vbool_t  pDecrRD  = (vbool_t)get_kb("CheckAllowDecryptedRemoteDestinationPolicy");
 
-    /* EncodeRemotePointer / DecodeRemotePointer (including cross-handle PID consistency + LastError preservation) */
+    /* EncodeRemotePointer / DecodeRemotePointer (matches EncodePointer/DecodePointer on self + LastError preservation) */
     SetLastError(0x13572468u);
     void *orig = (void *)(uintptr_t)0x12345670u, *enc = NULL, *dec = NULL;
-    CHECK(pEnc(GetCurrentProcess(), orig, &enc) == S_OK && enc != orig, "EncodeRemotePointer ok");
-    CHECK(pDec(GetCurrentProcess(), enc, &dec) == S_OK && dec == orig, "DecodeRemotePointer ok");
+    CHECK(pEnc(GetCurrentProcess(), orig, &enc) == S_OK && DecodePointer(enc) == orig, "EncodeRemotePointer matches DecodePointer");
+    CHECK(pDec(GetCurrentProcess(), EncodePointer(orig), &dec) == S_OK && dec == orig, "DecodeRemotePointer matches EncodePointer");
     HANDLE hSelf = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     if (hSelf) {
         void *dec2 = NULL;
