@@ -1871,6 +1871,7 @@ run "ntdll_wave7_539 with TITANIA_UAC=1 (Wave 7 privilege gates of an unelevated
 run "game_p0_540 (ntdll stub-first .text layout & NtReleaseSemaphore parity, Battle.net Mojo process-exit race, WMI IP4RouteTable & ASSOCIATORS OF, ProcessConsoleHostProcess & RtlAreLongPathsEnabled)" "GAME_P0_540 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania game_p0_540.exe
 run "ntdll_wave8_541 (ntdll Wave 8: final 41 KTM & RegistryTransaction syscalls -> 474/474 100% syscall closure)" "NTDLL_WAVE8_541 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_wave8_541.exe
 run "advapi32_sec_audit_544 (Wave ADV-1: 64 advapi32 Security/ACL/SD/Audit/Inheritance/Trustee exports + 11 shared kernelbase)" "ADVAPI32_SEC_AUDIT_544 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania advapi32_sec_audit_544.exe
+run "kernelbase_w1_542 (kernelbase Wave KB-1: 48 KB-1 + 5 Win10/11 API-set exports — Enclave, CFG/CET, Signing, BadMem, ProtectedPolicy, DelayLoad, Wow64, ACE/TokenCap + processthreads-l1-1-4)" "KERNELBASE_W1_542 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_w1_542.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

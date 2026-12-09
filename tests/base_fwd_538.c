@@ -333,16 +333,16 @@ static void test_nt_file_iosb_alignment(void)
 
 static void test_win11_apisets(void)
 {
-    printf("4. Win11 24H2 API-sets (file-l1-2-4, wow64-l1-1-2, xstate-l2-1-1; processthreads-l1-1-3)\n");
+    printf("4. Win11 24H2 API-sets (file-l1-2-4, processthreads-l1-1-4, wow64-l1-1-2, xstate-l2-1-1)\n");
     struct {
         const WCHAR *dll;
         const char *sym1;
         const char *sym2;
     } cases[] = {
-        { L"api-ms-win-core-file-l1-2-4.dll",           "GetTempPath2W",          "ReadDirectoryChangesExW" },
-        { L"api-ms-win-core-processthreads-l1-1-3.dll", "GetThreadDescription",   "GetProcessDefaultCpuSets" },
-        { L"api-ms-win-core-wow64-l1-1-2.dll",          "IsWow64Process2",        "IsWow64GuestMachineSupported" },
-        { L"api-ms-win-core-xstate-l2-1-1.dll",         "InitializeContext2",     "LocateXStateFeature" },
+        { L"api-ms-win-core-file-l1-2-4.dll",           "GetTempPath2W",                         "ReadDirectoryChangesExW" },
+        { L"api-ms-win-core-processthreads-l1-1-4.dll", "SetProcessDynamicEHContinuationTargets", "SetProcessDynamicEnforcedCetCompatibleRanges" },
+        { L"api-ms-win-core-wow64-l1-1-2.dll",          "IsWow64Process2",                       "IsWow64GuestMachineSupported" },
+        { L"api-ms-win-core-xstate-l2-1-1.dll",         "InitializeContext2",                    "LocateXStateFeature" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         HMODULE h = LoadLibraryExW(cases[i].dll, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -357,8 +357,8 @@ static void test_win11_apisets(void)
     HMODULE bad1 = LoadLibraryExW(L"api-ms-win-core-file-l1-2-9.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
     CHECK(bad1 == NULL, "api-ms-win-core-file-l1-2-9 unexpectedly loaded");
     if (bad1) FreeLibrary(bad1);
-    HMODULE bad2 = LoadLibraryExW(L"api-ms-win-core-processthreads-l1-1-4.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    CHECK(bad2 == NULL, "api-ms-win-core-processthreads-l1-1-4 unexpectedly loaded");
+    HMODULE bad2 = LoadLibraryExW(L"api-ms-win-core-processthreads-l1-1-9.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    CHECK(bad2 == NULL, "api-ms-win-core-processthreads-l1-1-9 unexpectedly loaded");
     if (bad2) FreeLibrary(bad2);
 }
 

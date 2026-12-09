@@ -2403,6 +2403,15 @@ static WINAPI BOOL tt_SetProcessAffinityUpdateMode(HANDLE process, DWORD flags)
     return TRUE;
 }
 
+} // namespace
+
+DWORD tt_get_process_affinity_update_mode(void)
+{
+    return g_affinity_update_mode.load(std::memory_order_relaxed);
+}
+
+namespace {
+
 struct GROUP_AFFINITY_K32 {
     ULONG_PTR Mask;
     WORD Group;
