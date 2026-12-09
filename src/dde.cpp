@@ -2149,6 +2149,18 @@ static WINAPI BOOL tt_DdeSetQualityOfService(HWND hwndClient, const SQOS_ *pqosN
     return TRUE;
 }
 
+bool tt_dde_query_qos(HWND hwndClient, void *out_qos)
+{
+    if (!out_qos) return false;
+    SQOS_ qos = { sizeof(SQOS_), 2 /* SecurityImpersonation */, 1 /* SECURITY_DYNAMIC_TRACKING */, 1 };
+    pthread_mutex_lock(&dde_lock);
+    auto it = hwnd_qos.find(hwndClient);
+    if (it != hwnd_qos.end()) qos = it->second;
+    pthread_mutex_unlock(&dde_lock);
+    memcpy(out_qos, &qos, sizeof qos);
+    return true;
+}
+
 static WINAPI BOOL tt_ImpersonateDdeClientWindow(HWND hWndClient, HWND hWndServer)
 {
     if (!tt_window_get(hWndClient) || !tt_window_get(hWndServer)) {

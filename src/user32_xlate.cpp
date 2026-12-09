@@ -402,6 +402,19 @@ DWORD tt_user_in_send_message_ex(void *reserved)
     return active_sent_frame ? active_sent_frame->flags : ISMEX_NOSEND_;
 }
 
+bool tt_user_query_active_sent(MSG *out)
+{
+    sent_frame *f = active_sent_frame;
+    if (!f || !f->s || !out) return false;
+    out->hwnd = f->s->hwnd;
+    out->message = f->s->msg;
+    out->wParam = f->s->w;
+    out->lParam = f->s->l;
+    out->time = msg_time();
+    out->pt = cursor_pos_get();
+    return true;
+}
+
 BOOL tt_user_reply_message(LRESULT r)
 {
     sent_frame *f = active_sent_frame;
