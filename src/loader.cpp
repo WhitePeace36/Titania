@@ -809,6 +809,7 @@ struct lazy_dir {
     uint8_t *table;
     builtin_layout layout;
     int state;   /* state: 0 reserved, 1 building, 2 built */
+    uint32_t dir_bytes;   /* the .pdata (x86-64) / .reloc (i386) size the header page was given */
     char lname[96];
 };
 static lazy_dir lazy_dirs[LAZY_DIR_MAX];
@@ -1699,13 +1700,39 @@ static inline IMAGE_NT_HEADERS_N *builtin_nt(uint8_t *page0) { return (IMAGE_NT_
 enum { BUILTIN_MAX_SECTIONS = 8 };   /* builtin_headers writes at most six */
 static_assert(TT_BUILTIN_NT_OFF + sizeof(IMAGE_NT_HEADERS_N) + BUILTIN_MAX_SECTIONS * sizeof(IMAGE_SECTION_HEADER) <= 0x400,
               "a builtin's headers fit the first 0x400 bytes of its header page");
-/* whether the header page of a loaded builtin still has the NT headers builtin_headers wrote: a program that
- * overwrote them (Windows lets it: VirtualProtect on the header page) gets no late fix-up written into its bytes */
-static bool builtin_header_intact(uint8_t *page0)
+/* whether hdr, a copy of the header page of a loaded builtin, still has the NT headers builtin_headers wrote: a
+ * program that overwrote them (Windows lets it: VirtualProtect on the header page) gets no late fix-up written into
+ * its bytes */
+static bool builtin_header_intact(uint8_t *hdr)
 {
-    const IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
+    const IMAGE_NT_HEADERS_N *nt = builtin_nt(hdr);
     return nt->Signature == 0x4550 && nt->FileHeader.Machine == PE_MACHINE && nt->OptionalHeader.Magic == PE_MAGIC &&
            nt->FileHeader.NumberOfSections <= BUILTIN_MAX_SECTIONS;
+}
+/* The late fix-up of a loaded builtin's header page: the size of data directory dir and the VirtualSize of section
+ * name. The page is the program's by then (review 578 F4): it may be PAGE_NOACCESS or a guard page (no read of it
+ * may fault, least of all in the fault handler that builds the directory), and its protection is the VM layer's
+ * record and the program's choice (the mprotect(PROT_READ) here took the write access of a program that keeps the
+ * page writable, Black Desert Online's way). So through /proc/self/mem: the kernel reads and writes a private page
+ * whatever its protection, and nothing changes for the other threads. Without /proc: no fix-up, the directory
+ * keeps the size of the first measurement (same or larger, zeros after the last entry). */
+static void patch_live_header(uint8_t *page0, unsigned dir, const char *name, uint32_t bytes)
+{
+    int fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    uint8_t hdr[0x400];   /* all of the headers: the static_assert above */
+    if (pread64(fd, hdr, sizeof hdr, (off64_t)(uintptr_t)page0) == (ssize_t)sizeof hdr && builtin_header_intact(hdr)) {
+        IMAGE_NT_HEADERS_N *nt = builtin_nt(hdr);
+        const IMAGE_SECTION_HEADER *sec = (const IMAGE_SECTION_HEADER *)(const void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
+        auto put = [&](const void *field) {
+            off64_t at = (off64_t)((uintptr_t)page0 + (size_t)((const uint8_t *)field - hdr));
+            if (pwrite64(fd, &bytes, 4, at) != 4) return;   /* no trace: this may run in the fault handler */
+        };
+        put(&nt->OptionalHeader.DataDirectory[dir].Size);
+        for (int i = 0; i < nt->FileHeader.NumberOfSections; i++)
+            if (!memcmp(sec[i].Name, name, strlen(name) + 1)) put(&sec[i].VirtualSize);
+    }
+    close(fd);
 }
 #ifdef __x86_64__
 /* Update DataDirectory[DIR_EXCEPTION].Size and the .pdata section VirtualSize to the exact generated
@@ -1715,13 +1742,11 @@ static void patch_pdata_header(uint8_t *page0, uint32_t pdata_bytes, bool live_p
 {
     IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
-    if (live_page && !builtin_header_intact(page0)) return;
-    if (live_page) mprotect(page0, 0x1000, PROT_READ | PROT_WRITE);
+    if (live_page) { patch_live_header(page0, DIR_EXCEPTION, ".pdata", pdata_bytes); return; }
     __atomic_store_n(&nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size, pdata_bytes, __ATOMIC_RELEASE);
     for (int i = 0; i < nt->FileHeader.NumberOfSections && i < BUILTIN_MAX_SECTIONS; i++)
         if (!memcmp(sec[i].Name, ".pdata", 7))
             __atomic_store_n(&sec[i].VirtualSize, pdata_bytes, __ATOMIC_RELEASE);
-    if (live_page) mprotect(page0, 0x1000, PROT_READ);
 }
 #else
 /* Update DataDirectory[DIR_BASERELOC].Size and the .reloc section VirtualSize to the exact generated
@@ -1731,13 +1756,11 @@ static void patch_reloc_header(uint8_t *page0, uint32_t reloc_bytes, bool live_p
 {
     IMAGE_NT_HEADERS_N *nt = builtin_nt(page0);
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
-    if (live_page && !builtin_header_intact(page0)) return;
-    if (live_page) mprotect(page0, 0x1000, PROT_READ | PROT_WRITE);
+    if (live_page) { patch_live_header(page0, DIR_BASERELOC, ".reloc", reloc_bytes); return; }
     __atomic_store_n(&nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size, reloc_bytes, __ATOMIC_RELEASE);
     for (int i = 0; i < nt->FileHeader.NumberOfSections && i < BUILTIN_MAX_SECTIONS; i++)
         if (!memcmp(sec[i].Name, ".reloc", 7))
             __atomic_store_n(&sec[i].VirtualSize, reloc_bytes, __ATOMIC_RELEASE);
-    if (live_page) mprotect(page0, 0x1000, PROT_READ);
 }
 #endif
 static void lazy_dir_build(lazy_dir &d, bool relay = false)
@@ -1778,16 +1801,14 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #ifdef __x86_64__
     if (L.pdata_rva) {
         uint32_t final_pdata = ok ? pdata_bytes : 0;
-        const IMAGE_NT_HEADERS_N *nt = builtin_nt(d.base);
-        if (__atomic_load_n(&nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size, __ATOMIC_RELAXED) != final_pdata)
-            patch_pdata_header(d.base, final_pdata, true);
+        /* against the size the loader wrote, not the header's: that page is the program's to change or hide */
+        if (d.dir_bytes != final_pdata) { patch_pdata_header(d.base, final_pdata, true); d.dir_bytes = final_pdata; }
     }
 #else
     if (L.reloc_rva) {
         uint32_t final_reloc = ok ? reloc_bytes : 0;
-        const IMAGE_NT_HEADERS_N *nt = builtin_nt(d.base);
-        if (__atomic_load_n(&nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size, __ATOMIC_RELAXED) != final_reloc)
-            patch_reloc_header(d.base, final_reloc, true);
+        /* against the size the loader wrote, not the header's: that page is the program's to change or hide */
+        if (d.dir_bytes != final_reloc) { patch_reloc_header(d.base, final_reloc, true); d.dir_bytes = final_reloc; }
     }
 #endif
     if (!ok && dir) memset(dir, 0, span);   /* an empty directory */
@@ -3016,6 +3037,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
                            (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum)) {
             pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
         }
+        d.dir_bytes = TT_64 ? pdata_bytes : reloc_bytes;
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {

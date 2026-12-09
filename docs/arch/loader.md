@@ -128,17 +128,23 @@ resolves imports, applies section protections, and handles:
   filled from its own directory (`tt_builtin_image_view_fill`: each name's builtin function); a file whose
   directory names a function this runtime lacks is refused (ERROR_BAD_EXE_FORMAT), never code jumping to 0
   (review 216 M2). Writing: never over a file another program put there (link/RENAME_NOREPLACE as the stubs'
-  data files), fsync before the rename; one of ours left empty, zeroed or cut short by a crash is written
+  data files), no fsync (a file a power loss left empty is written again); one of ours left empty, zeroed or cut short by a crash is written
   again (review 216 L1; a native installer that has just created the file empty and not written it yet would
   lose it: one start per runtime update, accepted).
   Header (`src/builtin_image.h`, Topic 578): every generated image and stub starts as a Windows system DLL does:
   the DOS header link writes, the MS-DOS stub program at 0x40, zeros where link has its Rich header (no tool ids
-  to tell), NT headers at 0xF8 (`TT_BUILTIN_NT_OFF`; Windows 10: 0xD8-0x128). Programs use a system DLL's DOS stub
+  to tell), NT headers at 0xF8 (`TT_BUILTIN_NT_OFF`). Programs use a system DLL's DOS stub
   as scratch space (Black Desert Online: a jump stub at ntdll+0x40). The loader's own code reaches a builtin's NT
   headers by that constant and takes layout and function table from its records (`lazy_dir::layout`,
   `tt_module::pdata`), never from the header page, which is the program's to change. A file of ours is told by
-  that DOS part with SizeOfHeaders 0x1000 at FileAlignment 0x200 (no linker writes it), or by the form of before
-  (e_lfanew 0x40 after a DOS header of zeros; stubs: 0x80), which the next start rewrites in place. Open: no base
+  that DOS part with `builtin_headers`' TimeDateStamp, or by the form of before (e_lfanew 0x40 after a DOS header
+  of zeros; stubs: 0x80), which the next start rewrites in place; both with SizeOfHeaders 0x1000 at FileAlignment
+  0x200 (no linker writes it; the constants are shared with the writer in `src/builtin_image.h`). The recognised
+  forms are append-only: one a released runtime wrote stays recognised. Downgrade: a runtime older than Topic 578
+  cannot use a prefix a newer runtime has touched - it does not know the 0xF8 form, leaves those files as foreign
+  and maps the generated DLLs as native ones (crash in the first call into ucrtbase & co.). A late fix-up of a
+  loaded builtin's header page (`patch_live_header`) goes through /proc/self/mem: no faulting read, the page's
+  protection stays what the program set. Open: no base
   relocation (x86-64), debug or load config directory; ntdll's `NlsAnsiCodePage`, `NlsMbCodePageTag` and
   `NlsMbOemCodePageTag` data exports are not in the image's export directory.
   Open (review 216): L4 the file has the writing process's ntdll layout (system call stubs on; a process
