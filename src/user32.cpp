@@ -515,9 +515,10 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
     case -24: {   /* GCLP_WNDPROC: a procedure handle names its procedure and kind (review 99 M3: stored as is) */
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        p = proc_in(p);
+        WNDPROC in = proc_in(p);
         pthread_mutex_lock(&win_lock);
-        c->proc = p; c->unicode = k; c->dual = false;   /* an application's procedure: one kind */
+        c->proc = in;
+        if (in == p) { c->unicode = k; c->dual = false; }   /* an application's procedure: one kind; Titania's own set back: the class's kind stays */
         pthread_mutex_unlock(&win_lock);
         break;
     }
