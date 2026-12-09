@@ -83,9 +83,10 @@ struct IEnumSTATPROPSETSTG_ : tt::IUnknown {
     virtual HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) = 0;
 };
 struct IPropertySetStorage_ : tt::IUnknown {
-    virtual HRESULT WINAPI Create(const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) = 0;
-    virtual HRESULT WINAPI Open(const GUID &fmtid, DWORD mode, IPropertyStorage_ **out) = 0;
-    virtual HRESULT WINAPI Delete(const GUID &fmtid) = 0;
+    /* REFFMTID as C has it: a program may pass NULL, which a reference cannot be tested for */
+    virtual HRESULT WINAPI Create(const GUID *fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) = 0;
+    virtual HRESULT WINAPI Open(const GUID *fmtid, DWORD mode, IPropertyStorage_ **out) = 0;
+    virtual HRESULT WINAPI Delete(const GUID *fmtid) = 0;
     virtual HRESULT WINAPI Enum(IEnumSTATPROPSETSTG_ **out) = 0;
 };
 
@@ -534,9 +535,6 @@ bool get_value(In &r, PV &v, UINT cp, int depth)
 
 const char B32[] = "abcdefghijklmnopqrstuvwxyz012345";
 static const char16_t SUMMARY_NAME[] = u"\5SummaryInformation", DOCSUM_NAME[] = u"\5DocumentSummaryInformation";
-/* A program's NULL for a REFFMTID: E_INVALIDARG on Windows (bug: a fault). The compiler takes a reference for
- * non-null, so it is asked through a pointer it cannot see through. */
-bool null_ref(const void *p) { const void *volatile q = p; return !q; }
 ustr fmtid_name(const GUID &g)
 {
     if (g == FMTID_SummaryInformation_) return SUMMARY_NAME;
@@ -1035,11 +1033,12 @@ public:
         if (iid == IID_IPropertySetStorage) { AddRef(); *out = this; return S_OK; }
         return stg->QueryInterface(iid, out);   /* the storage's identity */
     }
-    HRESULT WINAPI Create(const GUID &fmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) override
+    HRESULT WINAPI Create(const GUID *pfmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) override
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
-        if (null_ref(&fmtid)) return E_INVALIDARG;
+        if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
+        const GUID &fmtid = *pfmtid;
         if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) == STGM_READ || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
@@ -1079,11 +1078,12 @@ public:
         *out = p;
         return S_OK;
     }
-    HRESULT WINAPI Open(const GUID &fmtid, DWORD mode, IPropertyStorage_ **out) override
+    HRESULT WINAPI Open(const GUID *pfmtid, DWORD mode, IPropertyStorage_ **out) override
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
-        if (null_ref(&fmtid)) return E_INVALIDARG;
+        if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
+        const GUID &fmtid = *pfmtid;
         if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & ~(0x73u | STGM_TRANSACTED | STGM_DIRECT))) return cfb::STG_E_INVALIDFLAG;
         ustr name = fmtid_name(fmtid);
         DWORD sm = (mode & 3) | STGM_SHARE_EXCLUSIVE;
@@ -1108,9 +1108,10 @@ public:
         *out = p;
         return S_OK;
     }
-    HRESULT WINAPI Delete(const GUID &fmtid) override
+    HRESULT WINAPI Delete(const GUID *pfmtid) override
     {
-        if (null_ref(&fmtid)) return E_INVALIDARG;
+        if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
+        const GUID &fmtid = *pfmtid;
         ustr name = fmtid_name(fmtid);
         if (fmtid == FMTID_UserDefinedProperties_) {
             /* only its section goes */
@@ -1147,7 +1148,7 @@ public:
             co_free(st.pwcsName);
             if (n.empty() || n[0] != 5 || name_fmtid(n, &g) < 0) continue;
             IPropertyStorage_ *ps = nullptr;
-            if (Open(g, STGM_READ | STGM_SHARE_EXCLUSIVE, &ps) < 0) continue;
+            if (Open(&g, STGM_READ | STGM_SHARE_EXCLUSIVE, &ps) < 0) continue;
             STATPROPSETSTG_ s;
             ps->Stat(&s);
             items->push_back(s);
