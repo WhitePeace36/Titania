@@ -80,12 +80,25 @@ typedef struct {
     HRESULT (WINAPI *GetRuntimeClassName)(IActivatableClassReg_T *, HSTRING *);
     HRESULT (WINAPI *GetTrustLevel)(IActivatableClassReg_T *, int *);
     HRESULT (WINAPI *get_ActivatableClassId)(IActivatableClassReg_T *, HSTRING *);
-    HRESULT (WINAPI *get_DllPath)(IActivatableClassReg_T *, HSTRING *);
     HRESULT (WINAPI *get_ActivationType)(IActivatableClassReg_T *, int *);
     HRESULT (WINAPI *get_RegistrationScope)(IActivatableClassReg_T *, int *);
+    HRESULT (WINAPI *get_RegisteredTrustLevel)(IActivatableClassReg_T *, int *);
     HRESULT (WINAPI *get_Attributes)(IActivatableClassReg_T *, void **);
 } IActivatableClassReg_Vtbl;
 struct IActivatableClassReg_T { const IActivatableClassReg_Vtbl *lpVtbl; };
+
+typedef struct IDllServerActivatableReg_T IDllServerActivatableReg_T;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IDllServerActivatableReg_T *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IDllServerActivatableReg_T *);
+    ULONG   (WINAPI *Release)(IDllServerActivatableReg_T *);
+    HRESULT (WINAPI *GetIids)(IDllServerActivatableReg_T *, ULONG *, GUID **);
+    HRESULT (WINAPI *GetRuntimeClassName)(IDllServerActivatableReg_T *, HSTRING *);
+    HRESULT (WINAPI *GetTrustLevel)(IDllServerActivatableReg_T *, int *);
+    HRESULT (WINAPI *get_DllPath)(IDllServerActivatableReg_T *, HSTRING *);
+    HRESULT (WINAPI *get_ThreadingType)(IDllServerActivatableReg_T *, int *);
+} IDllServerActivatableReg_Vtbl;
+struct IDllServerActivatableReg_T { const IDllServerActivatableReg_Vtbl *lpVtbl; };
 
 typedef struct IComCatalog_T IComCatalog_T;
 typedef struct {
@@ -105,10 +118,30 @@ typedef struct {
 } IComCatalog_Vtbl;
 struct IComCatalog_T { const IComCatalog_Vtbl *lpVtbl; };
 
+typedef struct IComCatalogSCM_T IComCatalogSCM_T;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IComCatalogSCM_T *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IComCatalogSCM_T *);
+    ULONG   (WINAPI *Release)(IComCatalogSCM_T *);
+    HRESULT (WINAPI *GetClassInfo)(IComCatalogSCM_T *, DWORD, void *, REFGUID, REFIID, void **);
+    HRESULT (WINAPI *GetApplicationInfo)(IComCatalogSCM_T *, void *, REFGUID, REFIID, void **);
+    HRESULT (WINAPI *GetProcessInfo)(IComCatalogSCM_T *, DWORD, void *, REFGUID, REFIID, void **);
+    HRESULT (WINAPI *GetServerGroupInfo)(IComCatalogSCM_T *, void *, REFGUID, REFIID, void **);
+    HRESULT (WINAPI *GetRetQueueInfo)(IComCatalogSCM_T *, void *, WCHAR *, REFIID, void **);
+    HRESULT (WINAPI *GetApplicationInfoForExe)(IComCatalogSCM_T *, void *, WCHAR *, REFIID, void **);
+    HRESULT (WINAPI *GetTypeLibrary)(IComCatalogSCM_T *, void *, REFGUID, DWORD, DWORD, REFIID, void **);
+    HRESULT (WINAPI *GetInterfaceInfo)(IComCatalogSCM_T *, void *, REFGUID, REFIID, void **);
+    HRESULT (WINAPI *FlushCache)(IComCatalogSCM_T *);
+    HRESULT (WINAPI *GetClassInfoFromProgId)(IComCatalogSCM_T *, void *, WCHAR *, REFIID, void **);
+} IComCatalogSCM_Vtbl;
+struct IComCatalogSCM_T { const IComCatalogSCM_Vtbl *lpVtbl; };
+
 static const GUID IID_IRestrictedErrorInfo_L =
     { 0x82BA7092, 0x4C88, 0x427D, { 0xA7, 0xBC, 0x16, 0xDD, 0x93, 0xFE, 0xB6, 0x7E } };
 static const GUID IID_IActivatableClassReg_L =
     { 0x60D27C8D, 0x5F61, 0x4CCE, { 0xB7, 0x51, 0x69, 0x0F, 0xAE, 0x66, 0xAA, 0x53 } };
+static const GUID IID_IDllServerActivatableReg_L =
+    { 0x00E9476E, 0x45E0, 0x4D97, { 0x9D, 0xA4, 0xFD, 0x29, 0x36, 0x74, 0xBE, 0xD4 } };
 static const GUID IID_IActivationFactory_L =
     { 0x00000035, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 static const GUID IID_ICancelMethodCalls_L =
@@ -117,6 +150,10 @@ static const GUID IID_IMarshal_L =
     { 0x00000003, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 static const GUID IID_IComCatalog_L =
     { 0x000001E0, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID IID_IComCatalogSCM_L =
+    { 0x000001FD, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID IID_WildcardSpoofCookie_L =
+    { 0x7C9A4E21, 0x3F82, 0x4B6A, { 0x9E, 0x11, 0x2D, 0x5F, 0x8A, 0x43, 0xC1, 0x09 } };
 static const GUID CLSID_TestUnmarshaler =
     { 0x55700001, 0x1111, 0x4444, { 0x88, 0x88, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 } };
 static const GUID CLSID_TestUnregistered =
@@ -208,6 +245,20 @@ static HRESULT WINAPI dummy_qi(IUnknown *self, REFIID iid, void **out)
 static ULONG WINAPI dummy_addref(IUnknown *self) { return (ULONG)InterlockedIncrement(&((DummyUnk *)self)->refs); }
 static ULONG WINAPI dummy_release(IUnknown *self) { return (ULONG)InterlockedDecrement(&((DummyUnk *)self)->refs); }
 static const IUnknownVtbl g_dummy_vtbl = { dummy_qi, dummy_addref, dummy_release };
+
+/* Spoofed guest COM object answering QI for internal cookie IID (M10 regression) */
+static HRESULT WINAPI spoof_qi(IUnknown *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_WildcardSpoofCookie_L)) {
+        self->lpVtbl->AddRef(self);
+        *out = self;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static const IUnknownVtbl g_spoof_vtbl = { spoof_qi, dummy_addref, dummy_release };
 
 /* Guest ICancelMethodCalls implementation */
 typedef struct TestCancelObj TestCancelObj;
@@ -567,6 +618,11 @@ int main(void)
                   "Matching error HRESULT == E_ACCESSDENIED");
             CHECK(rei->lpVtbl->GetReference(rei, &ref) == S_OK && ref != NULL && ref[0] != 0,
                   "Matching error has non-empty reference");
+            /* M6 regression: fault-safe write check on GetReference / GetErrorDetails */
+            CHECK(rei->lpVtbl->GetReference(rei, (BSTR *)g_noaccess) == E_POINTER,
+                  "M6: GetReference PAGE_NOACCESS -> E_POINTER");
+            CHECK(rei->lpVtbl->GetErrorDetails(rei, (BSTR *)g_noaccess, &ehr, &rdesc, &sid) == E_POINTER,
+                  "M6: GetErrorDetails PAGE_NOACCESS -> E_POINTER");
             if (ref) {
                 IRestrictedErrorInfo_T *resolved = NULL;
                 ESP_BEGIN();
@@ -585,6 +641,16 @@ int main(void)
             }
             SysFreeString(desc); SysFreeString(rdesc); SysFreeString(sid);
             rei->lpVtbl->Release(rei);
+
+            /* M7 regression: thread error slot preserved on repeat matching call */
+            IRestrictedErrorInfo_T *rei2 = NULL, *rei3 = NULL;
+            CHECK(fn_RoGetMatchingRestrictedErrorInfo(E_ACCESSDENIED, (void **)&rei2) == S_OK && rei2 != NULL,
+                  "M7: repeat RoGetMatchingRestrictedErrorInfo preserves slot");
+            CHECK(fn_RoGetMatchingRestrictedErrorInfo(E_ACCESSDENIED, (void **)&rei3) == S_OK && rei3 != NULL,
+                  "M7: third RoGetMatchingRestrictedErrorInfo still returns matching object");
+            if (rei2) rei2->lpVtbl->Release(rei2);
+            if (rei3) rei3->lpVtbl->Release(rei3);
+            fn_RoClearError();
         }
         CHECK(fn_RoGetMatchingRestrictedErrorInfo(E_FAIL, (void **)g_noaccess) == E_POINTER,
               "RoGetMatchingRestrictedErrorInfo PAGE_NOACCESS");
@@ -621,12 +687,16 @@ int main(void)
                   "RoReportFailedDelegate PAGE_NOACCESS delegate");
             rei->lpVtbl->Release(rei);
         }
+        /* m11 regression: exact-length cchMax succeeds in RoReportCapabilityCheckFailure */
+        CHECK(fn_RoReportCapabilityCheckFailure(E_ACCESSDENIED, 5, L"hello", L"internetClient") == S_OK,
+              "m11: RoReportCapabilityCheckFailure exact cchMax=5 succeeds");
+        fn_RoClearError();
         CHECK(fn_RoReportCapabilityCheckFailure(S_OK, 0, L"x", L"y") == E_INVALIDARG,
               "RoReportCapabilityCheckFailure rejects S_OK");
         CHECK(fn_RoReportCapabilityCheckFailure(E_FAIL, 0, (const WCHAR *)g_noaccess, NULL) == E_INVALIDARG,
               "RoReportCapabilityCheckFailure rejects PAGE_NOACCESS msg");
 
-        /* RoGetActivatableClassRegistration */
+        /* RoGetActivatableClassRegistration (C3: exact vtable + separate IDllServerActivatableClassRegistration) */
         HSTRING hcls = NULL, hunk = NULL;
         fn_WindowsCreateString(L"Titania.Test557.CustomClass", 27, &hcls);
         fn_WindowsCreateString(L"Titania.Test557.NonExistent", 27, &hunk);
@@ -642,22 +712,44 @@ int main(void)
         CHECK(hr == S_OK && acr != NULL, "RoGetActivatableClassRegistration finds registered class");
         if (acr) {
             HSTRING cid = NULL, dpath = NULL, rcn = NULL;
-            int atype = -1, rscope = -1, tlev = -1;
+            int atype = -1, rscope = -1, tlev = -1, rtlev = -1, thtype = -1;
             void *attrs = (void *)1;
+            ESP_BEGIN();
             CHECK(acr->lpVtbl->get_ActivatableClassId(acr, &cid) == S_OK && cid != NULL, "get_ActivatableClassId");
+            ESP_CHECK("get_ActivatableClassId ESP");
             if (cid) {
                 const WCHAR *s = fn_WindowsGetStringRawBuffer(cid, NULL);
                 CHECK(wcscmp(s, L"Titania.Test557.CustomClass") == 0, "ActivatableClassId text matches");
                 fn_WindowsDeleteString(cid);
             }
-            CHECK(acr->lpVtbl->get_DllPath(acr, &dpath) == S_OK && dpath != NULL, "get_DllPath");
-            if (dpath) fn_WindowsDeleteString(dpath);
-            CHECK(acr->lpVtbl->get_ActivationType(acr, &atype) == S_OK && atype == 0, "get_ActivationType == InProcess");
-            CHECK(acr->lpVtbl->get_RegistrationScope(acr, &rscope) == S_OK, "get_RegistrationScope");
-            CHECK(acr->lpVtbl->get_Attributes(acr, &attrs) == S_OK && attrs == NULL, "get_Attributes");
+            ESP_BEGIN();
+            CHECK(acr->lpVtbl->get_ActivationType(acr, &atype) == S_OK && atype == 0, "C3: get_ActivationType == InProcess");
+            ESP_CHECK("get_ActivationType ESP");
+            ESP_BEGIN();
+            CHECK(acr->lpVtbl->get_RegistrationScope(acr, &rscope) == S_OK && rscope == 0, "C3: get_RegistrationScope == Inbox");
+            ESP_CHECK("get_RegistrationScope ESP");
+            ESP_BEGIN();
+            CHECK(acr->lpVtbl->get_RegisteredTrustLevel(acr, &rtlev) == S_OK && rtlev == 0, "C3: get_RegisteredTrustLevel == BaseTrust");
+            ESP_CHECK("get_RegisteredTrustLevel ESP");
+            CHECK(acr->lpVtbl->get_Attributes(acr, &attrs) == S_OK && attrs == NULL, "C3: get_Attributes");
             CHECK(acr->lpVtbl->GetRuntimeClassName(acr, &rcn) == S_OK && rcn != NULL, "GetRuntimeClassName");
             if (rcn) fn_WindowsDeleteString(rcn);
             CHECK(acr->lpVtbl->GetTrustLevel(acr, &tlev) == S_OK && tlev == 0, "GetTrustLevel");
+
+            /* C3: separate IDllServerActivatableClassRegistration interface */
+            IDllServerActivatableReg_T *dreg = NULL;
+            CHECK(acr->lpVtbl->QueryInterface(acr, &IID_IDllServerActivatableReg_L, (void **)&dreg) == S_OK && dreg != NULL,
+                  "C3: QI IDllServerActivatableClassRegistration");
+            if (dreg) {
+                ESP_BEGIN();
+                CHECK(dreg->lpVtbl->get_DllPath(dreg, &dpath) == S_OK && dpath != NULL, "C3: IDllServer::get_DllPath");
+                ESP_CHECK("get_DllPath ESP");
+                if (dpath) fn_WindowsDeleteString(dpath);
+                ESP_BEGIN();
+                CHECK(dreg->lpVtbl->get_ThreadingType(dreg, &thtype) == S_OK && thtype == 0, "C3: IDllServer::get_ThreadingType");
+                ESP_CHECK("get_ThreadingType ESP");
+                dreg->lpVtbl->Release(dreg);
+            }
             void *qi_out = NULL;
             CHECK(acr->lpVtbl->QueryInterface(acr, &IID_IActivatableClassReg_L, &qi_out) == S_OK && qi_out == acr,
                   "QI IActivatableClassRegistration");
@@ -713,6 +805,14 @@ int main(void)
               "WindowsInspectString(NULL) -> S_OK, 0, 0");
         CHECK(fn_WindowsInspectString((UINT_PTR)hs, 0x9999, rpm_read_cb, NULL, &ilen, &iaddr) == E_INVALIDARG,
               "WindowsInspectString invalid machine");
+#ifndef _WIN64
+        CHECK(fn_WindowsInspectString((UINT_PTR)hs, IMAGE_FILE_MACHINE_AMD64, rpm_read_cb, NULL, &ilen, &iaddr) == E_INVALIDARG,
+              "m12: 32-bit WindowsInspectString rejects AMD64 machine");
+#endif
+        /* m12 regression: malformed HSTRING (len > 0, buf == NULL) rejected */
+        struct { uint32_t flags, len, r0, r1; uintptr_t buf; } bad_hstr = { 0, 5, 0, 0, 0 };
+        CHECK(fn_WindowsInspectString((UINT_PTR)&bad_hstr, mach, rpm_read_cb, NULL, &ilen, &iaddr) == E_INVALIDARG,
+              "m12: WindowsInspectString rejects malformed HSTRING (len>0, buf=0)");
         CHECK(fn_WindowsInspectString((UINT_PTR)hs, mach, rpm_read_cb, NULL, (UINT32 *)g_noaccess, &iaddr) == E_INVALIDARG,
               "WindowsInspectString PAGE_NOACCESS length");
         fn_WindowsDeleteString(hs);
@@ -722,6 +822,25 @@ int main(void)
         fn_WindowsCreateString(L"foo-bar-foo-baz-foo", 19, &hsrc);
         fn_WindowsCreateString(L"foo", 3, &hold);
         fn_WindowsCreateString(L"XY", 2, &hrep);
+
+        /* C1 regression: needle longer than haystack (oldlen > slen) must NOT underflow or OOB read */
+        {
+            HSTRING hshort = NULL, hlong = NULL, hcopy = NULL;
+            fn_WindowsCreateString(L"hi", 2, &hshort);
+            fn_WindowsCreateString(L"much-longer-needle", 18, &hlong);
+            ESP_BEGIN();
+            hr = fn_WindowsReplaceString(hshort, hlong, hrep, &hcopy);
+            ESP_CHECK("WindowsReplaceString(oldlen > slen) ESP");
+            CHECK(hr == S_OK && hcopy != NULL, "C1: WindowsReplaceString(oldlen > slen) succeeds");
+            if (hcopy) {
+                UINT32 clen = 0;
+                const WCHAR *cbuf = fn_WindowsGetStringRawBuffer(hcopy, &clen);
+                CHECK(clen == 2 && wcscmp(cbuf, L"hi") == 0, "C1: WindowsReplaceString(oldlen > slen) returns copy");
+                fn_WindowsDeleteString(hcopy);
+            }
+            fn_WindowsDeleteString(hshort);
+            fn_WindowsDeleteString(hlong);
+        }
 
         ESP_BEGIN();
         hr = fn_WindowsReplaceString(hsrc, hold, hrep, &hout);
@@ -803,17 +922,37 @@ int main(void)
         CHECK(hr == S_OK && tco.refs == 1, "CoSetCancelObject(NULL) pops and Releases");
         CHECK(fn_CoTestCancel() == (HRESULT)0x80010115, "CoTestCancel after pop -> RPC_S_CALLPENDING");
 
+        /* M9 regression: (a) non-ICancelMethodCalls object doesn't poison canceled state;
+         * (b) canceling nested inner cancel object doesn't leak canceled state to outer */
+        {
+            DummyUnk nocmc = { &g_dummy_vtbl, 1, 99 };
+            CHECK(fn_CoSetCancelObject((IUnknown *)&nocmc) == S_OK, "M9: push non-ICancelMethodCalls");
+            CHECK(fn_CoCancelCall(0, 1) == E_NOINTERFACE, "M9: CoCancelCall on non-ICancelMethodCalls -> E_NOINTERFACE");
+            CHECK(fn_CoTestCancel() == (HRESULT)0x80010115, "M9: CoTestCancel stays RPC_S_CALLPENDING after failed QI");
+            CHECK(fn_CoSetCancelObject(NULL) == S_OK && nocmc.refs == 1, "M9: pop non-ICancelMethodCalls");
+
+            TestCancelObj c1 = { &g_tco_vtbl, 1, 0, 0 };
+            TestCancelObj c2 = { &g_tco_vtbl, 1, 0, 0 };
+            CHECK(fn_CoSetCancelObject((IUnknown *)&c1) == S_OK, "M9: push outer c1");
+            CHECK(fn_CoSetCancelObject((IUnknown *)&c2) == S_OK, "M9: push inner c2");
+            CHECK(fn_CoCancelCall(0, 3) == S_OK && c2.canceled == 1 && c1.canceled == 0, "M9: cancel inner c2 only");
+            CHECK(fn_CoTestCancel() == (HRESULT)0x80010002, "M9: inner c2 is canceled");
+            CHECK(fn_CoSetCancelObject(NULL) == S_OK && c2.refs == 1, "M9: pop inner c2");
+            CHECK(fn_CoTestCancel() == (HRESULT)0x80010115, "M9: outer c1 remains RPC_S_CALLPENDING");
+            CHECK(fn_CoSetCancelObject(NULL) == S_OK && c1.refs == 1, "M9: pop outer c1");
+        }
+
         CHECK(fn_CoSetCancelObject((IUnknown *)g_noaccess) == E_INVALIDARG, "CoSetCancelObject PAGE_NOACCESS");
         CHECK(fn_CoGetCancelObject(0, &IID_ICancelMethodCalls_L, (void **)g_noaccess) == E_POINTER, "CoGetCancelObject PAGE_NOACCESS out");
         CHECK(fn_CoGetCancelObject(0, (REFIID)g_noaccess, &cobj) == E_INVALIDARG, "CoGetCancelObject PAGE_NOACCESS iid");
 
-        /* CoGetStdMarshalEx */
+        /* CoGetStdMarshalEx (C2: SMEXF_SERVER=0x01, SMEXF_HANDLER=0x02, zero outer refcount cycle) */
         DummyUnk outer = { &g_dummy_vtbl, 1, 42 };
         IUnknown *inner = NULL;
         ESP_BEGIN();
         hr = fn_CoGetStdMarshalEx((IUnknown *)&outer, 1 /* SMEXF_SERVER */, &inner);
         ESP_CHECK("CoGetStdMarshalEx ESP");
-        CHECK(hr == S_OK && inner != NULL, "CoGetStdMarshalEx(SMEXF_SERVER) succeeds");
+        CHECK(hr == S_OK && inner != NULL && outer.refs == 1, "C2: CoGetStdMarshalEx(SMEXF_SERVER) creates zero refcount cycle on outer");
         if (inner) {
             IUnknown *iu = NULL;
             CHECK(inner->lpVtbl->QueryInterface(inner, &IID_IUnknown, (void **)&iu) == S_OK && iu == inner,
@@ -826,13 +965,15 @@ int main(void)
             if (im) ((IUnknown *)im)->lpVtbl->Release((IUnknown *)im);
             CHECK(outer.refs == before, "StdMarshalEx IMarshal Release delegates to outer");
             inner->lpVtbl->Release(inner);
+            CHECK(outer.refs == 1, "C2: outer refcount remains 1 after inner Release");
         }
-        CHECK(fn_CoGetStdMarshalEx((IUnknown *)&outer, 0 /* SMEXF_HANDLER */, &inner) == S_OK && inner != NULL,
-              "CoGetStdMarshalEx(SMEXF_HANDLER) succeeds");
+        CHECK(fn_CoGetStdMarshalEx((IUnknown *)&outer, 2 /* SMEXF_HANDLER */, &inner) == S_OK && inner != NULL && outer.refs == 1,
+              "C2: CoGetStdMarshalEx(SMEXF_HANDLER=0x02) succeeds without ref cycle");
         if (inner) inner->lpVtbl->Release(inner);
-        CHECK(fn_CoGetStdMarshalEx((IUnknown *)&outer, 2, &inner) == E_INVALIDARG, "CoGetStdMarshalEx invalid flag");
-        CHECK(fn_CoGetStdMarshalEx((IUnknown *)g_noaccess, 0, &inner) == E_INVALIDARG, "CoGetStdMarshalEx PAGE_NOACCESS outer");
-        CHECK(fn_CoGetStdMarshalEx((IUnknown *)&outer, 0, (IUnknown **)g_noaccess) == E_POINTER, "CoGetStdMarshalEx PAGE_NOACCESS out");
+        CHECK(fn_CoGetStdMarshalEx((IUnknown *)&outer, 0, &inner) == E_INVALIDARG, "C2: CoGetStdMarshalEx rejects 0");
+        CHECK(fn_CoGetStdMarshalEx((IUnknown *)&outer, 3, &inner) == E_INVALIDARG, "C2: CoGetStdMarshalEx rejects 3");
+        CHECK(fn_CoGetStdMarshalEx((IUnknown *)g_noaccess, 1, &inner) == E_INVALIDARG, "CoGetStdMarshalEx PAGE_NOACCESS outer");
+        CHECK(fn_CoGetStdMarshalEx((IUnknown *)&outer, 1, (IUnknown **)g_noaccess) == E_POINTER, "CoGetStdMarshalEx PAGE_NOACCESS out");
 
         /* CoGetSystemSecurityPermissions */
         for (DWORD sd_type = 0; sd_type < 4; sd_type++) {
@@ -920,6 +1061,18 @@ int main(void)
         ESP_CHECK("CoVrfReleaseThreadState ESP");
         fn_CoVrfReleaseThreadState(NULL);
         fn_CoVrfReleaseThreadState(g_noaccess);
+        /* M8 regression: forged guest buffer with VRF_STATE_MAGIC is NOT freed and rejected by Check */
+        {
+            DWORD *forged = (DWORD *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 64);
+            CHECK(forged != NULL, "M8: alloc forged VRF buffer");
+            if (forged) {
+                forged[0] = 0x56524654u; /* 'VRFT' */
+                CHECK(fn_CoVrfCheckThreadState(forged) == E_INVALIDARG, "M8: CoVrfCheckThreadState rejects forged buffer");
+                fn_CoVrfReleaseThreadState(forged);
+                CHECK(forged[0] == 0x56524654u, "M8: CoVrfReleaseThreadState leaves forged guest buffer untouched");
+                HeapFree(GetProcessHeap(), 0, forged);
+            }
+        }
         CHECK(fn_CoVrfGetThreadState((void **)g_noaccess) == E_INVALIDARG, "CoVrfGetThreadState PAGE_NOACCESS");
         CHECK(fn_CoVrfCheckThreadState(g_noaccess) == E_INVALIDARG, "CoVrfCheckThreadState PAGE_NOACCESS");
         CHECK(fn_CoPushServiceDomain((IUnknown *)g_noaccess) == E_INVALIDARG, "CoPushServiceDomain PAGE_NOACCESS");
@@ -953,6 +1106,12 @@ int main(void)
         CHECK(hr == S_OK, "CoReactivateObject succeeds first time");
         CHECK(fn_CoReactivateObject((IUnknown *)&obj1, cookie) == E_UNEXPECTED, "CoReactivateObject rejects second reactivation");
         if (cookie) cookie->lpVtbl->Release(cookie);
+        /* M10 regression: spoofed COM cookie answering QI(IID_TT_DeactivationCookie_) must be rejected */
+        {
+            DummyUnk spoof = { &g_spoof_vtbl, 1, 777 };
+            CHECK(fn_CoReactivateObject((IUnknown *)&obj1, (IUnknown *)&spoof) == E_INVALIDARG && spoof.refs == 1,
+                  "M10: CoReactivateObject rejects spoofed guest COM cookie");
+        }
         CHECK(fn_CoDeactivateObject((IUnknown *)g_noaccess, &cookie) == E_INVALIDARG, "CoDeactivateObject PAGE_NOACCESS");
         CHECK(fn_CoDeactivateObject((IUnknown *)&obj1, (IUnknown **)g_noaccess) == E_POINTER, "CoDeactivateObject PAGE_NOACCESS out");
         CHECK(fn_CoReactivateObject((IUnknown *)&obj1, (IUnknown *)g_noaccess) == E_INVALIDARG, "CoReactivateObject PAGE_NOACCESS cookie");
@@ -995,6 +1154,21 @@ int main(void)
 #endif
         CHECK(fn_CoGetModuleType(L"C:\\nonexistent_file_557.dll", &mtype) == (HRESULT)0x80070002,
               "CoGetModuleType nonexistent file -> 0x80070002");
+        /* m15 regression: non-PE file returns HRESULT_FROM_WIN32(ERROR_BAD_EXE_FORMAT) */
+        {
+            WCHAR tmp_dir[MAX_PATH] = { 0 }, tmp_file[MAX_PATH] = { 0 };
+            if (GetTempPathW(MAX_PATH, tmp_dir) && GetTempFileNameW(tmp_dir, L"cb2", 0, tmp_file)) {
+                HANDLE hf = CreateFileW(tmp_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hf != INVALID_HANDLE_VALUE) {
+                    DWORD wr = 0;
+                    WriteFile(hf, "not a PE file", 13, &wr, NULL);
+                    CloseHandle(hf);
+                }
+                CHECK(fn_CoGetModuleType(tmp_file, &mtype) == (HRESULT)0x800700C1,
+                      "m15: CoGetModuleType non-PE -> ERROR_BAD_EXE_FORMAT (0x800700C1)");
+                DeleteFileW(tmp_file);
+            }
+        }
         CHECK(fn_CoGetModuleType((LPCWSTR)g_noaccess, &mtype) == E_INVALIDARG, "CoGetModuleType PAGE_NOACCESS path");
         CHECK(fn_CoGetModuleType(exe_path, (int *)g_noaccess) == E_INVALIDARG, "CoGetModuleType PAGE_NOACCESS out");
 
@@ -1041,7 +1215,7 @@ int main(void)
         CHECK(fn_CLSIDFromOle1Class((LPCWSTR)g_noaccess, &g1, TRUE) == CO_E_CLASSSTRING, "CLSIDFromOle1Class PAGE_NOACCESS name");
         CHECK(fn_CLSIDFromOle1Class(L"x", (LPCLSID)g_noaccess, TRUE) == E_INVALIDARG, "CLSIDFromOle1Class PAGE_NOACCESS out");
 
-        /* FreePropVariantArrayWorker */
+        /* FreePropVariantArrayWorker (C5: cyclic VT_VECTOR|VT_VARIANT, bad vt, PAGE_NOACCESS nested ptr) */
         PROPVARIANT pvs[2];
         memset(pvs, 0, sizeof(pvs));
         pvs[0].vt = VT_UI4;
@@ -1054,11 +1228,41 @@ int main(void)
         ESP_CHECK("FreePropVariantArrayWorker ESP");
         CHECK(hr == S_OK && pvs[0].vt == VT_EMPTY && pvs[1].vt == VT_EMPTY,
               "FreePropVariantArrayWorker clears PROPVARIANT array");
+        /* C5: self-cyclic VT_VECTOR | VT_VARIANT must NOT stack-overflow or free stack pointer */
+        {
+            PROPVARIANT cyc;
+            memset(&cyc, 0, sizeof(cyc));
+            cyc.vt = VT_VECTOR | VT_VARIANT;
+            cyc.capropvar.cElems = 1;
+            cyc.capropvar.pElems = &cyc;
+            CHECK(fn_FreePropVariantArrayWorker(1, &cyc) == DISP_E_BADVARTYPE && cyc.vt == VT_EMPTY,
+                  "C5: FreePropVariantArrayWorker rejects cyclic VT_VECTOR|VT_VARIANT -> DISP_E_BADVARTYPE");
+        }
+        /* C5: invalid vt propagates DISP_E_BADVARTYPE while still clearing valid siblings */
+        {
+            PROPVARIANT mix[2];
+            memset(mix, 0, sizeof(mix));
+            mix[0].vt = 0xFFFF;
+            mix[1].vt = VT_UI4;
+            mix[1].ulVal = 99;
+            CHECK(fn_FreePropVariantArrayWorker(2, mix) == DISP_E_BADVARTYPE && mix[0].vt == VT_EMPTY && mix[1].vt == VT_EMPTY,
+                  "C5: FreePropVariantArrayWorker propagates DISP_E_BADVARTYPE and clears remaining elements");
+        }
+        /* C5: unmapped nested ca.p fails safely with E_INVALIDARG */
+        {
+            PROPVARIANT badv;
+            memset(&badv, 0, sizeof(badv));
+            badv.vt = VT_VECTOR | VT_UI4;
+            badv.caul.cElems = 4;
+            badv.caul.pElems = (ULONG *)g_noaccess;
+            CHECK(fn_FreePropVariantArrayWorker(1, &badv) == E_INVALIDARG && badv.vt == VT_EMPTY,
+                  "C5: FreePropVariantArrayWorker probes nested ca.p -> E_INVALIDARG");
+        }
         CHECK(fn_FreePropVariantArrayWorker(0, NULL) == S_OK, "FreePropVariantArrayWorker(0, NULL) -> S_OK");
         CHECK(fn_FreePropVariantArrayWorker(1, (PROPVARIANT *)g_noaccess) == E_INVALIDARG,
               "FreePropVariantArrayWorker PAGE_NOACCESS");
 
-        /* GetCatalogHelper */
+        /* GetCatalogHelper (C4: separate IComCatalog and 5-arg IComCatalogSCM vtables) */
         IComCatalog_T *cat = NULL;
         ESP_BEGIN();
         hr = fn_GetCatalogHelper(&IID_IComCatalog_L, (void **)&cat);
@@ -1067,8 +1271,26 @@ int main(void)
         if (cat) {
             CHECK(cat->lpVtbl->FlushCache(cat) == S_OK, "IComCatalog::FlushCache == S_OK");
             void *ci = NULL;
+            ESP_BEGIN();
             CHECK(cat->lpVtbl->GetClassInfo(cat, &CLSID_TestUnregistered, &IID_IUnknown, &ci) == REGDB_E_CLASSNOTREG,
                   "IComCatalog::GetClassInfo unregistered -> REGDB_E_CLASSNOTREG");
+            ESP_CHECK("IComCatalog::GetClassInfo ESP");
+
+            /* C4 regression: QI IComCatalogSCM and call 5-arg GetClassInfo with i386 ESP check */
+            IComCatalogSCM_T *scm = NULL;
+            CHECK(cat->lpVtbl->QueryInterface(cat, &IID_IComCatalogSCM_L, (void **)&scm) == S_OK && scm != NULL,
+                  "C4: QI IComCatalogSCM returns separate tear-off");
+            if (scm) {
+                CHECK((void *)scm != (void *)cat, "C4: IComCatalogSCM pointer distinct from IComCatalog");
+                ESP_BEGIN();
+                CHECK(scm->lpVtbl->GetClassInfo(scm, 1, NULL, &CLSID_TestUnregistered, &IID_IUnknown, &ci) == REGDB_E_CLASSNOTREG,
+                      "C4: IComCatalogSCM::GetClassInfo (5 args) -> REGDB_E_CLASSNOTREG");
+                ESP_CHECK("C4: IComCatalogSCM::GetClassInfo ESP");
+                ESP_BEGIN();
+                CHECK(scm->lpVtbl->FlushCache(scm) == S_OK, "C4: IComCatalogSCM::FlushCache == S_OK");
+                ESP_CHECK("C4: IComCatalogSCM::FlushCache ESP");
+                scm->lpVtbl->Release(scm);
+            }
             cat->lpVtbl->Release(cat);
         }
         CHECK(fn_GetCatalogHelper((REFIID)g_noaccess, (void **)&cat) == E_INVALIDARG, "GetCatalogHelper PAGE_NOACCESS iid");
