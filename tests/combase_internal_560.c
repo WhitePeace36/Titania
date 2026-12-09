@@ -183,7 +183,7 @@ typedef BOOL    (WINAPI *fn_InternalIsApartmentInitialized)(void);
 typedef HRESULT (WINAPI *fn_InternalOleModalLoopBlockFn)(void);
 typedef HRESULT (WINAPI *fn_InternalSTAInvoke)(RPCOLEMESSAGE_T *, DWORD, IRpcStubBuffer_T *, IRpcChannelBuffer_T *, void *, DWORD *);
 typedef HRESULT (WINAPI *fn_InternalSetAptCallCtrlOnTlsIfRequired)(void);
-typedef HRESULT (WINAPI *fn_InternalStubInvoke)(RPCOLEMESSAGE_T *, const GUID *, IRpcStubBuffer_T *, IRpcChannelBuffer_T *, DWORD *);
+typedef HRESULT (WINAPI *fn_InternalStubInvoke)(RPCOLEMESSAGE_T *, void *, IRpcStubBuffer_T *, IRpcChannelBuffer_T *, void *, DWORD *);
 
 typedef HRESULT (WINAPI *fn_HkOleRegisterObject)(const GUID *, const GUID *, void *, BOOL);
 typedef BOOL    (WINAPI *fn_InternalCoIsSurrogateProcess)(void);
@@ -633,8 +633,25 @@ int main(void)
             IMarshal *pm = NULL;
             CHECK(IUnknown_QueryInterface((IUnknown *)&outer, &IID_IMarshal_L, (void **)&pm) == S_OK && pm != NULL, "Agg outer QI(IMarshal)");
             CHECK(outer.refs == 2, "Agg IMarshal AddRef delegates to outer");
-            if (pm) IMarshal_Release(pm);
+            if (pm) {
+                /* C2 regression: PAGE_NOACCESS pv into StdIdentityMarshalTearOff::MarshalInterface must return E_INVALIDARG */
+                IStream *stm = NULL;
+                if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &stm)) && stm) {
+                    CHECK(IMarshal_MarshalInterface(pm, stm, &IID_IUnknown_L, g_noaccess, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == E_INVALIDARG,
+                          "C2: StdIdentity MarshalInterface NOACCESS pv -> E_INVALIDARG");
+                    IStream_Release(stm);
+                }
+                IMarshal_Release(pm);
+            }
             CHECK(outer.refs == 1, "Agg IMarshal Release delegates to outer");
+
+            /* M6 regression: Aggregated QI(IID_IStdIdentity) must delegate AddRef/Release to outer */
+            IUnknown *pstdid = NULL;
+            CHECK(IUnknown_QueryInterface((IUnknown *)&outer, &IID_IStdId_L, (void **)&pstdid) == S_OK && pstdid != NULL, "M6: Agg outer QI(IStdIdentity)");
+            CHECK(outer.refs == 2, "M6: Agg IStdIdentity AddRef delegates to outer");
+            if (pstdid) IUnknown_Release(pstdid);
+            CHECK(outer.refs == 1, "M6: Agg IStdIdentity Release delegates to outer");
+
             outer.inner = NULL;
             IUnknown_Release(inner_id);
         }
@@ -649,25 +666,107 @@ int main(void)
         if (agg_unk) {
             IMarshal *pm = NULL;
             CHECK(IUnknown_QueryInterface(agg_unk, &IID_IMarshal_L, (void **)&pm) == S_OK && pm != NULL, "CAggId QI(IMarshal)");
-            if (pm) IMarshal_Release(pm);
+            if (pm) {
+                /* C2 regression: PAGE_NOACCESS pv into AggIdMarshalTearOff::MarshalInterface must return E_INVALIDARG */
+                IStream *stm = NULL;
+                if (SUCCEEDED(CreateStreamOnHGlobal(NULL, TRUE, &stm)) && stm) {
+                    CHECK(IMarshal_MarshalInterface(pm, stm, &IID_IUnknown_L, g_noaccess, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == E_INVALIDARG,
+                          "C2: AggId MarshalInterface NOACCESS pv -> E_INVALIDARG");
+                    IStream_Release(stm);
+                }
+                IMarshal_Release(pm);
+            }
             IUnknown_Release(agg_unk);
         }
         CHECK(pInternalCreateCAggId(&CLSID_Test560, 0, (IUnknown *)&outer, &IID_IMarshal_L, &bad_agg) == CLASS_E_NOAGGREGATION, "CreateCAggId agg non-IUnknown -> CLASS_E_NOAGGREGATION");
         IUnknown *inner_agg = NULL;
         CHECK(pInternalCreateCAggId(&CLSID_Test560, 0, (IUnknown *)&outer, &IID_IUnknown_L, (void **)&inner_agg) == S_OK && inner_agg != NULL, "CreateCAggId agg IUnknown S_OK");
         CHECK(outer.refs == 1, "CreateCAggId agg zero cycle");
-        if (inner_agg) IUnknown_Release(inner_agg);
+        if (inner_agg) {
+            outer.inner = inner_agg;
+            IUnknown *pstdid = NULL;
+            CHECK(IUnknown_QueryInterface((IUnknown *)&outer, &IID_IStdId_L, (void **)&pstdid) == S_OK && pstdid != NULL, "M6: CAggId Agg QI(IStdIdentity)");
+            CHECK(outer.refs == 2, "M6: CAggId Agg IStdIdentity delegates AddRef to outer");
+            if (pstdid) IUnknown_Release(pstdid);
+            CHECK(outer.refs == 1, "M6: CAggId Agg IStdIdentity delegates Release to outer");
+            outer.inner = NULL;
+            IUnknown_Release(inner_agg);
+        }
         CHECK(pInternalCreateCAggId((const GUID *)g_noaccess, 0, NULL, &IID_IUnknown_L, &bad_agg) == E_INVALIDARG, "CreateCAggId NOACCESS clsid");
         CHECK(pInternalCreateCAggId(&CLSID_Test560, 0, NULL, &IID_IUnknown_L, (void **)g_noaccess) == E_POINTER, "CreateCAggId NOACCESS ppv");
+
+        /* M4 regression: compact 72-byte OBJREF_STANDARD abutting PAGE_NOACCESS guard page */
+        {
+            BYTE *two_pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            CHECK(two_pages != NULL, "M4: VirtualAlloc 2 pages");
+            if (two_pages) {
+                DWORD oldp = 0;
+                CHECK(VirtualProtect(two_pages + 4096, 4096, PAGE_NOACCESS, &oldp), "M4: guard page PAGE_NOACCESS");
+                OBJREF_T *compact_ref = (OBJREF_T *)(two_pages + 4096 - 72);
+                memset(compact_ref, 0, 72);
+                CHECK(pInternalMarshalObjRef(compact_ref, &IID_TestCustom, (IUnknown *)&obj, MSHLFLAGS_TABLESTRONG, MSHCTX_INPROC, NULL) == S_OK,
+                      "M4: InternalMarshalObjRef compact 72B abutting PAGE_NOACCESS");
+                OXID_INFO_T compact_ox;
+                memset(&compact_ox, 0, sizeof(compact_ox));
+                CHECK(pInternalFillLocalOXIDInfo(compact_ref, &compact_ox) == S_OK,
+                      "M4: InternalFillLocalOXIDInfo compact 72B");
+                void *cu = NULL;
+                CHECK(pInternalUnmarshalObjRef(compact_ref, &cu, FALSE) == S_OK && cu == (void *)&obj,
+                      "M4: InternalUnmarshalObjRef compact 72B");
+                if (cu) IUnknown_Release((IUnknown *)cu);
+                CHECK(pInternalReleaseMarshalObjRef(compact_ref) == S_OK,
+                      "M4: InternalReleaseMarshalObjRef compact 72B");
+                BOOL loc = FALSE;
+                CHECK(pInternalCompleteObjRef(compact_ref, &compact_ox, &IID_TestCustom, &loc) == S_OK && loc == TRUE,
+                      "M4: InternalCompleteObjRef compact 72B");
+                pInternalFreeObjRef(compact_ref);
+                CHECK(compact_ref->signature == 0 && compact_ref->flags == 0, "M4: InternalFreeObjRef compact 72B");
+
+                /* M4: InternalCompleteObjRef must NOT clobber OBJREF_CUSTOM into OBJREF_STANDARD */
+                OBJREF_T cust_ref;
+                memset(&cust_ref, 0, sizeof(cust_ref));
+                cust_ref.signature = 0x574F454Du;
+                cust_ref.flags = 4u; /* OBJREF_CUSTOM */
+                CHECK(pInternalCompleteObjRef(&cust_ref, &compact_ox, &IID_TestCustom, &loc) == (HRESULT)0x8001011D,
+                      "M4: InternalCompleteObjRef rejects OBJREF_CUSTOM without clobbering");
+                CHECK(cust_ref.flags == 4u, "M4: OBJREF_CUSTOM flags preserved");
+
+                /* M4: invalid DUALSTRINGARRAY (wSecurityOffset > wNumEntries) rejected */
+                DUALSTRINGARRAY_T bad_dsa = { 2, 10, { 0, 0 } };
+                compact_ox.psa = &bad_dsa;
+                memset(compact_ref, 0, 72);
+                CHECK(pInternalCompleteObjRef(compact_ref, &compact_ox, &IID_TestCustom, &loc) == E_INVALIDARG,
+                      "M4: InternalCompleteObjRef rejects malformed DUALSTRINGARRAY");
+
+                VirtualFree(two_pages, 0, MEM_RELEASE);
+            }
+
+            /* m9 regression: mutually exclusive TABLESTRONG|TABLEWEAK rejected; TABLEWEAK sets cPublicRefs=0 */
+            OBJREF_T wk_ref;
+            memset(&wk_ref, 0, sizeof(wk_ref));
+            CHECK(pInternalMarshalObjRef(&wk_ref, &IID_TestCustom, (IUnknown *)&obj,
+                                         MSHLFLAGS_TABLESTRONG | MSHLFLAGS_TABLEWEAK, MSHCTX_INPROC, NULL) == E_INVALIDARG,
+                  "m9: TABLESTRONG|TABLEWEAK rejected");
+            CHECK(pInternalMarshalObjRef(&wk_ref, &IID_TestCustom, (IUnknown *)&obj,
+                                         MSHLFLAGS_TABLEWEAK, MSHCTX_INPROC, NULL) == S_OK,
+                  "m9: TABLEWEAK marshal S_OK");
+            CHECK(wk_ref.u_objref.u_standard.std.cPublicRefs == 0u && obj.refs == 1,
+                  "m9: TABLEWEAK cPublicRefs=0 and holds no strong ref");
+            CHECK(pInternalReleaseMarshalObjRef(&wk_ref) == S_OK && obj.refs == 1,
+                  "m9: TABLEWEAK release S_OK without under-releasing obj");
+        }
     }
 
     /* ---- Group 4: Apartment / Call Control / Channel / STA & Stub Invoke (9) ---- */
     {
+        /* m10 regression: InternalCallerIsAppContainer must preserve LastError */
         BOOL is_ac = TRUE;
+        SetLastError(0x13572468u);
         ESP_BEGIN();
         HRESULT hr = pInternalCallerIsAppContainer(&is_ac);
         ESP_CHECK("InternalCallerIsAppContainer ESP");
         CHECK(hr == S_OK && is_ac == FALSE, "InternalCallerIsAppContainer S_OK & FALSE");
+        CHECK(GetLastError() == 0x13572468u, "m10: InternalCallerIsAppContainer preserves LastError");
         CHECK(pInternalCallerIsAppContainer(NULL) == E_POINTER, "InternalCallerIsAppContainer NULL -> E_POINTER");
         CHECK(pInternalCallerIsAppContainer((BOOL *)g_noaccess) == E_POINTER, "InternalCallerIsAppContainer NOACCESS -> E_POINTER");
 
@@ -691,14 +790,28 @@ int main(void)
         CHECK(pInternalCMLSendReceive(&msg, (ULONG *)g_noaccess, &chnl) == E_INVALIDARG, "CMLSendReceive NOACCESS status");
         CHECK(pInternalCMLSendReceive(&msg, &status, (IRpcChannelBuffer_T *)g_noaccess) == E_INVALIDARG, "CMLSendReceive NOACCESS chnl");
 
+        /* C1 regression: exact 6-arg Windows InternalStubInvoke (@24 on i386), pIPIDEntry untouched */
+        DWORD fake_stdid = 0x11223344u;
+        DWORD fake_ipid_entry = 0x55667788u;
         DWORD fault = 0xDEADBEEFu;
         ESP_BEGIN();
-        hr = pInternalStubInvoke(&msg, &IID_IUnknown_L, &stub, &chnl, &fault);
-        ESP_CHECK("InternalStubInvoke ESP");
-        CHECK(hr == S_OK && stub.invoke_calls == 1 && fault == 0 && msg.rpcFlags == 0xBEEFu, "InternalStubInvoke dispatches Invoke");
-        CHECK(pInternalStubInvoke((RPCOLEMESSAGE_T *)g_noaccess, &IID_IUnknown_L, &stub, &chnl, &fault) == E_INVALIDARG, "StubInvoke NOACCESS msg");
-        CHECK(pInternalStubInvoke(&msg, (const GUID *)g_noaccess, &stub, &chnl, &fault) == E_INVALIDARG, "StubInvoke NOACCESS riid");
-        CHECK(pInternalStubInvoke(&msg, NULL, &stub, &chnl, (DWORD *)g_noaccess) == E_INVALIDARG, "StubInvoke NOACCESS fault");
+        hr = pInternalStubInvoke(&msg, &fake_stdid, &stub, &chnl, &fake_ipid_entry, &fault);
+        ESP_CHECK("C1: InternalStubInvoke 6-arg @24 ESP");
+        CHECK(hr == S_OK && stub.invoke_calls == 1 && fault == 0 && msg.rpcFlags == 0xBEEFu, "C1: InternalStubInvoke 6-arg dispatches Invoke");
+        CHECK(fake_stdid == 0x11223344u && fake_ipid_entry == 0x55667788u, "C1: pStdId and pIPIDEntry untouched");
+        CHECK(pInternalStubInvoke((RPCOLEMESSAGE_T *)g_noaccess, NULL, &stub, &chnl, NULL, &fault) == E_INVALIDARG, "StubInvoke NOACCESS msg");
+        CHECK(pInternalStubInvoke(&msg, NULL, &stub, &chnl, NULL, (DWORD *)g_noaccess) == E_INVALIDARG, "StubInvoke NOACCESS fault");
+
+        /* M7 regression: truncated vtable (NULL slot 5 Invoke) rejected cleanly */
+        {
+            void *trunc_vtbl[6] = { (void *)stub_qi, (void *)stub_addref, (void *)stub_release,
+                                    (void *)stub_connect, (void *)stub_disconnect, NULL };
+            struct { void **lpVtbl; } bad_stub = { trunc_vtbl };
+            CHECK(pInternalStubInvoke(&msg, NULL, (IRpcStubBuffer_T *)&bad_stub, &chnl, NULL, &fault) == E_INVALIDARG,
+                  "M7: StubInvoke rejects NULL vtable slot 5");
+            CHECK(pInternalSTAInvoke(&msg, 1u, (IRpcStubBuffer_T *)&bad_stub, &chnl, NULL, &fault) == E_INVALIDARG,
+                  "M7: STAInvoke rejects NULL vtable slot 5");
+        }
 
         /* STAInvoke with CALLCAT_INPUTSYNC (3): nested sync outcall MUST be blocked with RPC_E_CANTCALLOUT_ININPUTSYNCCALL */
         stub.check_can_make_outcall = TRUE;
@@ -807,6 +920,34 @@ int main(void)
         CHECK(pInternalRegisterWindowPropInterface(hwnd, &std_in, &ox_in, (DWORD_PTR *)g_noaccess) == E_POINTER, "RegisterWindowPropInterface NOACCESS cookie");
         CHECK(pInternalGetWindowPropInterface(hwnd, 1, FALSE, (STDOBJREF_T *)g_noaccess, &ox_out) == E_INVALIDARG, "GetWindowPropInterface NOACCESS std");
         CHECK(pInternalGetWindowPropInterface(hwnd, 1, FALSE, &std_out, (OXID_INFO_T *)g_noaccess) == E_INVALIDARG, "GetWindowPropInterface NOACCESS oxid");
+
+        /* C3 regression: destroyed window rejected & recycled HWND cannot alias dead window;
+         * DDE cache entry for destroyed window pruned cleanly */
+        {
+            HWND tmp_w = CreateWindowExW(0, wc.lpszClassName, L"CB3Tmp", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+            CHECK(tmp_w != NULL, "C3: CreateWindowExW tmp_w");
+            DWORD_PTR tmp_ck = 0;
+            CHECK(pInternalRegisterWindowPropInterface(tmp_w, &std_in, &ox_in, &tmp_ck) == S_OK && tmp_ck != 0,
+                  "C3: RegisterWindowPropInterface on tmp_w");
+            CHECK(pInternalCCSetDdeServerWindow(0x5602u, tmp_w) == TRUE, "C3: CCSetDdeServerWindow on tmp_w");
+            DestroyWindow(tmp_w);
+
+            CHECK(pInternalGetWindowPropInterface(tmp_w, tmp_ck, FALSE, &std_out, &ox_out) == E_INVALIDARG,
+                  "C3: destroyed window rejected by InternalGetWindowPropInterface");
+
+            DDECLASSINFO_T dde_dead;
+            memset(&dde_dead, 0, sizeof(dde_dead));
+            dde_dead.dwRegistrationKey = 0x5602u;
+            CHECK(pInternalCCGetClassInformationFromKey(&dde_dead) == FALSE,
+                  "C3: destroyed DDE window entry pruned from g_dde_cache");
+
+            /* Creating a new window that may recycle tmp_w's HWND slot must NEVER inherit tmp_ck */
+            HWND tmp_w2 = CreateWindowExW(0, wc.lpszClassName, L"CB3Tmp2", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+            CHECK(tmp_w2 != NULL, "C3: CreateWindowExW tmp_w2");
+            CHECK(pInternalGetWindowPropInterface(tmp_w2, tmp_ck, FALSE, &std_out, &ox_out) == E_FAIL,
+                  "C3: recycled/new HWND cannot alias dead window's registration");
+            DestroyWindow(tmp_w2);
+        }
 
         /* DragDrop start/stop */
         ESP_BEGIN();

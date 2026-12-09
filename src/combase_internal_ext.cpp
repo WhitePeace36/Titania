@@ -23,6 +23,7 @@
  *      InternalRegisterWindowPropInterface, InternalSetOleThunkWowPtr
  */
 #include "titania.h"
+#include "user.h"
 #include "com.h"
 #include "ndr.h"
 #include "orpc.h"
@@ -34,11 +35,10 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <new>
-#include <unordered_set>
 #include <vector>
 
-long tt_com_apartment(void);                /* src/misc.cpp */
-void *tt_ole_tls_alloc(void);               /* src/misc.cpp */
+long tt_com_apartment(void);                 /* src/misc.cpp */
+void *tt_ole_tls_alloc(void);                /* src/misc.cpp */
 bool tt_ole32_is_surrogate_registered(void); /* src/ole32_ext.cpp */
 
 /* ================================================================== Named COM namespace
@@ -58,6 +58,8 @@ constexpr DWORD MSHCTX_CROSSCTX_                  = 4u;
 constexpr DWORD MSHLFLAGS_NORMAL_                 = 0u;
 constexpr DWORD MSHLFLAGS_TABLESTRONG_            = 1u;
 constexpr DWORD MSHLFLAGS_TABLEWEAK_              = 2u;
+constexpr DWORD MSHLFLAGS_NOPING_                 = 4u;
+constexpr DWORD MSHLFLAGS_VALID_MASK_             = MSHLFLAGS_TABLESTRONG_ | MSHLFLAGS_TABLEWEAK_ | MSHLFLAGS_NOPING_;
 
 constexpr DWORD OBJREF_SIGNATURE_                 = 0x574F454Du; /* 'MEOW' */
 constexpr DWORD OBJREF_STANDARD_                  = 0x00000001u;
@@ -123,11 +125,21 @@ inline bool safe_read_range(const void *p, size_t n)
     return tt_peek_u8((const void *)end, &b);
 }
 
-inline bool probe_com_obj(const void *p)
+/* Probe COM object pointer and verify at least min_slots non-NULL vtable slots
+ * (default 3 = QueryInterface/AddRef/Release; 5 = IStream/IRpcChannelBuffer; 6 = IRpcStubBuffer). */
+inline bool probe_com_obj(const void *p, size_t min_slots = 3)
 {
-    if (!p) return false;
-    void *vtbl = nullptr, *fn0 = nullptr;
-    return tt_peek_ptr(p, &vtbl) && vtbl != nullptr && tt_peek_ptr(vtbl, &fn0) && fn0 != nullptr;
+    if (!p || min_slots == 0) return false;
+    void *vtbl = nullptr;
+    if (!tt_peek_ptr(p, &vtbl) || !vtbl) return false;
+    uintptr_t base = (uintptr_t)vtbl;
+    if (min_slots > (~(uintptr_t)0 - base) / sizeof(void *)) return false;
+    for (size_t i = 0; i < min_slots; i++) {
+        void *fn = nullptr;
+        if (!tt_peek_ptr((const void *)(base + i * sizeof(void *)), &fn) || !fn)
+            return false;
+    }
+    return true;
 }
 
 inline bool probe_fn_ptr(const void *p)
@@ -192,30 +204,50 @@ struct DUALSTRINGARRAY_ {
 };
 static_assert(sizeof(DUALSTRINGARRAY_) == 8, "minimal DUALSTRINGARRAY layout");
 
+struct OBJREF_HDR_ {
+    DWORD signature;
+    DWORD flags;
+    GUID  iid;
+};
+static_assert(sizeof(OBJREF_HDR_) == 24, "OBJREF header layout");
+
+struct OBJREF_STANDARD_BODY_ {
+    STDOBJREF_       std;
+    DUALSTRINGARRAY_ saResAddr;
+};
+
+struct OBJREF_HANDLER_BODY_ {
+    STDOBJREF_       std;
+    GUID             clsid;
+    DUALSTRINGARRAY_ saResAddr;
+};
+
+struct OBJREF_CUSTOM_BODY_ {
+    GUID   clsid;
+    ULONG  cbExtension;
+    ULONG  size;
+    BYTE  *pData;
+};
+
 struct OBJREF_ {
     DWORD signature;
     DWORD flags;
     GUID  iid;
     union {
-        struct {
-            STDOBJREF_       std;
-            DUALSTRINGARRAY_ saResAddr;
-        } u_standard;
-        struct {
-            STDOBJREF_       std;
-            GUID             clsid;
-            DUALSTRINGARRAY_ saResAddr;
-        } u_handler;
-        struct {
-            GUID   clsid;
-            ULONG  cbExtension;
-            ULONG  size;
-            BYTE  *pData;
-        } u_custom;
+        OBJREF_STANDARD_BODY_ u_standard;
+        OBJREF_HANDLER_BODY_  u_handler;
+        OBJREF_CUSTOM_BODY_   u_custom;
     } u_objref;
 };
 #pragma pack(pop)
-static_assert(offsetof(OBJREF_, iid) == 8 && offsetof(OBJREF_, u_objref) == 24, "OBJREF header layout");
+
+constexpr size_t OBJREF_HDR_SIZE_      = sizeof(OBJREF_HDR_);                                     /* 24 B */
+constexpr size_t OBJREF_STANDARD_SIZE_ = OBJREF_HDR_SIZE_ + sizeof(OBJREF_STANDARD_BODY_);        /* 72 B */
+constexpr size_t OBJREF_HANDLER_SIZE_  = OBJREF_HDR_SIZE_ + sizeof(OBJREF_HANDLER_BODY_);         /* 88 B */
+constexpr size_t OBJREF_CUSTOM_SIZE_   = OBJREF_HDR_SIZE_ + sizeof(OBJREF_CUSTOM_BODY_);          /* 56 B (x64) / 52 B (i386) */
+
+static_assert(offsetof(OBJREF_, iid) == 8 && offsetof(OBJREF_, u_objref) == OBJREF_HDR_SIZE_, "OBJREF header offsets");
+static_assert(OBJREF_STANDARD_SIZE_ == 72 && OBJREF_HANDLER_SIZE_ == 88, "OBJREF variant sizes");
 
 struct COMVERSION_ {
     USHORT MajorVersion;
@@ -233,17 +265,21 @@ struct OXID_INFO_ {
 };
 static_assert(sizeof(OXID_INFO_) == (TT_64 ? 48 : 40), "OXID_INFO layout");
 
-struct MSG_ {
-    HWND   hwnd;
-    UINT   message;
-    WPARAM wParam;
-    LPARAM lParam;
-    DWORD  time;
-    LONG   pt_x;
-    LONG   pt_y;
-};
-
 typedef HRESULT (WINAPI *LPFNGETCLASSOBJECT_)(const GUID *, const GUID *, void **);
+
+/* Overflow-safe guest probe for DUALSTRINGARRAY headers and variable-length aStringArray[]. */
+static bool probe_dual_string_array_read(const DUALSTRINGARRAY_ *dsa)
+{
+    if (!dsa) return false;
+    NTSTATUS st = 0;
+    struct DsaHdr { USHORT wNumEntries; USHORT wSecurityOffset; } hdr{};
+    if (!tt_probe_read_val((const DsaHdr *)dsa, &hdr, &st)) return false;
+    if (hdr.wSecurityOffset > hdr.wNumEntries) return false;
+    constexpr size_t k_hdr = offsetof(DUALSTRINGARRAY_, aStringArray);
+    if ((size_t)hdr.wNumEntries > (SIZE_MAX - k_hdr) / sizeof(USHORT)) return false;
+    size_t total = k_hdr + (size_t)hdr.wNumEntries * sizeof(USHORT);
+    return tt_probe_read_range(dsa, total, &st);
+}
 
 /* ---- COM Interfaces (named namespace -> external linkage, no IPA devirt) ---- */
 
@@ -320,21 +356,25 @@ struct StdIdentityHandler final : tt::IUnknown {
         return created;
     }
 
-    /* Non-delegating IUnknown (returned directly to aggregator when outer != nullptr) */
+    /* Non-delegating IUnknown (returned directly to aggregator when outer != nullptr).
+     * Under COM aggregation rules, ONLY IID_IUnknown returns non-delegating this when outer != nullptr;
+     * IID_IStdIdentity_ and IID_IMarshal_ return the delegating tear-off AddRef'd via outer. */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IStdIdentity_) {
+        if (iid == IID_IUnknown || (!outer && iid == IID_IStdIdentity_)) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (iid == IID_IMarshal_) {
+        if (iid == IID_IMarshal_ || (outer && iid == IID_IStdIdentity_)) {
             if (outer) outer->AddRef();
             else AddRef();
-            *out = static_cast<IMarshal_ *>(&marshal_tearoff);
+            *out = (iid == IID_IMarshal_)
+                ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
+                : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -394,7 +434,8 @@ HRESULT WINAPI StdIdentityMarshalTearOff::GetMarshalSizeMax(const GUID &iid, voi
 
 HRESULT WINAPI StdIdentityMarshalTearOff::MarshalInterface(void *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags)
 {
-    if (!probe_com_obj(st) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (pv && !probe_com_obj(pv, 3)) return E_INVALIDARG;
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) return E_OUTOFMEMORY;
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -405,7 +446,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::UnmarshalInterface(void *st, const GUI
 {
     if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (!probe_com_obj(st) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
     IMarshal_ *m = owner->ensure_stdm(iid, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->UnmarshalInterface(st, iid, out);
@@ -413,7 +454,7 @@ HRESULT WINAPI StdIdentityMarshalTearOff::UnmarshalInterface(void *st, const GUI
 
 HRESULT WINAPI StdIdentityMarshalTearOff::ReleaseMarshalData(void *st)
 {
-    if (!probe_com_obj(st)) return E_INVALIDARG;
+    if (!probe_com_obj(st, 5)) return E_INVALIDARG;
     IMarshal_ *m = owner->ensure_stdm(IID_IUnknown, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->ReleaseMarshalData(st);
@@ -484,15 +525,17 @@ struct AggIdHandler final : tt::IUnknown {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IStdIdentity_) {
+        if (iid == IID_IUnknown || (!outer && iid == IID_IStdIdentity_)) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (iid == IID_IMarshal_) {
+        if (iid == IID_IMarshal_ || (outer && iid == IID_IStdIdentity_)) {
             if (outer) outer->AddRef();
             else AddRef();
-            *out = static_cast<IMarshal_ *>(&marshal_tearoff);
+            *out = (iid == IID_IMarshal_)
+                ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
+                : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -552,7 +595,8 @@ HRESULT WINAPI AggIdMarshalTearOff::GetMarshalSizeMax(const GUID &iid, void *pv,
 
 HRESULT WINAPI AggIdMarshalTearOff::MarshalInterface(void *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags)
 {
-    if (!probe_com_obj(st) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (pv && !probe_com_obj(pv, 3)) return E_INVALIDARG;
     IMarshal_ *m = owner->ensure_stdm(iid, ctx, pvctx, flags);
     if (!m) return E_OUTOFMEMORY;
     void *target = pv ? pv : (owner->outer ? (void *)owner->outer : (void *)owner);
@@ -563,7 +607,7 @@ HRESULT WINAPI AggIdMarshalTearOff::UnmarshalInterface(void *st, const GUID &iid
 {
     if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (!probe_com_obj(st) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!probe_com_obj(st, 5) || !safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
     IMarshal_ *m = owner->ensure_stdm(iid, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->UnmarshalInterface(st, iid, out);
@@ -571,7 +615,7 @@ HRESULT WINAPI AggIdMarshalTearOff::UnmarshalInterface(void *st, const GUID &iid
 
 HRESULT WINAPI AggIdMarshalTearOff::ReleaseMarshalData(void *st)
 {
-    if (!probe_com_obj(st)) return E_INVALIDARG;
+    if (!probe_com_obj(st, 5)) return E_INVALIDARG;
     IMarshal_ *m = owner->ensure_stdm(IID_IUnknown, MSHCTX_INPROC_, nullptr, MSHLFLAGS_NORMAL_);
     if (!m) return E_OUTOFMEMORY;
     return m->ReleaseMarshalData(st);
@@ -598,20 +642,47 @@ struct ExcTelemetry {
 };
 static ExcTelemetry g_exc_telemetry{};
 
-/* DDE class cache entries */
+/* Live tt_window helpers: tt_window structs are never freed and w->destroyed is set atomically
+ * on DestroyWindow, so keying by tt_window* eliminates recycled-HWND aliasing and TOCTOU races. */
+static inline bool window_dead(const tt_window *w)
+{
+    return !w || __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
+}
+
+static inline tt_window *resolve_live_window(HWND hwnd)
+{
+    if (!hwnd) return nullptr;
+    tt_window *w = tt_window_get(hwnd);
+    return window_dead(w) ? nullptr : w;
+}
+
+/* DDE class cache entries (keyed by registration key, referencing live tt_window*) */
 struct DdeCacheEntry {
-    DWORD key;
-    GUID  clsid;
-    DWORD context;
-    DWORD flags;
-    DWORD tid;
-    HWND  hwnd_dde;
+    DWORD      key;
+    GUID       clsid;
+    DWORD      context;
+    DWORD      flags;
+    DWORD      tid;
+    tt_window *win_dde;
     tt::IUnknown *punk;
-    int   in_use;
-    bool  removed;
+    int        in_use;
+    bool       removed;
 };
 static std::vector<DdeCacheEntry> g_dde_cache;
 constexpr size_t MAX_DDE_ENTRIES = 1024;
+
+static void prune_dead_dde_locked(void)
+{
+    for (size_t i = 0; i < g_dde_cache.size(); ) {
+        auto &e = g_dde_cache[i];
+        if (e.win_dde && window_dead(e.win_dde)) e.win_dde = nullptr;
+        if (e.in_use == 0 && (e.removed || (!e.win_dde && !e.punk))) {
+            g_dde_cache.erase(g_dde_cache.begin() + (long)i);
+        } else {
+            i++;
+        }
+    }
+}
 
 /* Internal OBJREF marshal table */
 struct ObjRefEntry {
@@ -630,13 +701,12 @@ struct ObjRefEntry {
     orpc::ObjRef remote_ref;
 };
 static std::vector<ObjRefEntry> g_objref_table;
-static std::unordered_set<void *> g_tracked_objref_ptrs;
 static uint64_t g_next_oid = 1;
 constexpr size_t MAX_OBJREF_ENTRIES = 4096;
 
-/* Window property interface table (RegisterDragDrop / AssignEndpointObject) */
+/* Window property interface table (keyed by live tt_window*, pruned on every access) */
 struct WinPropEntry {
-    HWND       hwnd;
+    tt_window *win;
     DWORD_PTR  cookie;
     STDOBJREF_ std;
     OXID_INFO_ oxid;
@@ -644,6 +714,16 @@ struct WinPropEntry {
 static std::vector<WinPropEntry> g_winprop_table;
 static uint64_t g_next_winprop_cookie = 1;
 constexpr size_t MAX_WINPROP_ENTRIES = 1024;
+
+static void prune_dead_winprops_locked(void)
+{
+    for (size_t i = 0; i < g_winprop_table.size(); ) {
+        if (window_dead(g_winprop_table[i].win))
+            g_winprop_table.erase(g_winprop_table.begin() + (long)i);
+        else
+            i++;
+    }
+}
 
 /* Surrogate state */
 static volatile LONG g_is_surrogate_proc = 0;
@@ -676,7 +756,7 @@ constexpr size_t MAX_HOOK_REGS = 512;
 
 /* WOW thunk pointer & DragDrop counters */
 static void *g_ole_thunk_wow_ptr = nullptr;
-static volatile LONG g_dd_active_global = 0;
+static volatile ULONG g_dd_active_global = 0;
 
 /* Tiny per-thread call-control / drag-drop state (12 bytes total — well within 48 KiB TLS budget) */
 static __thread DWORD t_active_callcat = 0;
@@ -722,10 +802,11 @@ static LONG eval_exception_filter(EXCEPTION_POINTERS_ *lpep, const GUID *riid, U
     if (is_fatal_exception_code(er.ExceptionCode))
         return EXCEPTION_CONTINUE_SEARCH_;
 
+    DWORD tid = current_tid(); /* Outside g_state_lock */
     {
         tt::ScopedLock l(g_state_lock);
         g_exc_telemetry.last_code   = er.ExceptionCode;
-        g_exc_telemetry.last_tid    = current_tid();
+        g_exc_telemetry.last_tid    = tid;
         g_exc_telemetry.last_method = dwMethod;
         g_exc_telemetry.last_iid    = giid;
         g_exc_telemetry.count++;
@@ -778,18 +859,42 @@ static bool is_zero_guid(const GUID &g)
     return g == z;
 }
 
+/* Read & validate a standard or handler OBJREF without over-probing past its active variant arm. */
+static HRESULT read_std_or_handler_objref(const OBJREF_ *objref, OBJREF_HDR_ *hdr_out, STDOBJREF_ *std_out)
+{
+    NTSTATUS st = 0;
+    OBJREF_HDR_ hdr{};
+    if (!objref || !tt_probe_read_val((const OBJREF_HDR_ *)objref, &hdr, &st))
+        return E_INVALIDARG;
+    if (hdr.signature != OBJREF_SIGNATURE_)
+        return RPC_E_INVALID_OBJREF_;
+
+    if (hdr.flags == OBJREF_STANDARD_) {
+        if (!tt_probe_read_range(objref, OBJREF_STANDARD_SIZE_, &st))
+            return E_INVALIDARG;
+        if (!probe_dual_string_array_read(&objref->u_objref.u_standard.saResAddr))
+            return RPC_E_INVALID_OBJREF_;
+        *hdr_out = hdr;
+        *std_out = objref->u_objref.u_standard.std;
+        return S_OK;
+    }
+    if (hdr.flags == OBJREF_HANDLER_) {
+        if (!tt_probe_read_range(objref, OBJREF_HANDLER_SIZE_, &st))
+            return E_INVALIDARG;
+        if (!probe_dual_string_array_read(&objref->u_objref.u_handler.saResAddr))
+            return RPC_E_INVALID_OBJREF_;
+        *hdr_out = hdr;
+        *std_out = objref->u_objref.u_handler.std;
+        return S_OK;
+    }
+    return RPC_E_INVALID_OBJREF_;
+}
+
 struct CallCatGuard {
     DWORD prev;
     explicit CallCatGuard(DWORD next) : prev(t_active_callcat) { t_active_callcat = next; }
     ~CallCatGuard() { t_active_callcat = prev; }
 };
-
-static bool check_is_window(HWND hwnd)
-{
-    if (!hwnd) return false;
-    auto fn = cb_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
-    return fn ? (fn(hwnd) != FALSE) : true;
-}
 
 } // namespace combase_internal_ext
 
@@ -826,52 +931,45 @@ static WINAPI void tt_InternalCCFreeUnused(DWORD dwUnloadDelay)
     auto free_unused = cb_api<void (WINAPI *)(DWORD, DWORD)>("ole32", "CoFreeUnusedLibrariesEx");
     if (free_unused) free_unused(dwUnloadDelay, 0);
 
-    /* Snapshot candidate HWNDs under lock, validate outside lock, then clear destroyed ones */
-    std::vector<std::pair<DWORD, HWND>> hwnds;
-    {
-        tt::ScopedLock l(g_state_lock);
-        for (const auto &e : g_dde_cache) {
-            if (!e.removed && e.hwnd_dde) hwnds.push_back({ e.key, e.hwnd_dde });
-        }
-    }
-    std::vector<DWORD> stale_keys;
-    for (const auto &p : hwnds) {
-        if (!check_is_window(p.second)) stale_keys.push_back(p.first);
-    }
-    if (!stale_keys.empty()) {
-        tt::ScopedLock l(g_state_lock);
-        for (DWORD k : stale_keys) {
-            for (auto &e : g_dde_cache) {
-                if (e.key == k) e.hwnd_dde = nullptr;
-            }
-        }
-    }
+    tt::ScopedLock l(g_state_lock);
+    prune_dead_dde_locked();
+    prune_dead_winprops_locked();
 }
 
 static WINAPI BOOL tt_InternalCCSetDdeServerWindow(DWORD dwKey, HWND hwndDdeServer)
 {
     if (dwKey == 0) return FALSE;
-    if (hwndDdeServer && !check_is_window(hwndDdeServer)) return FALSE;
+    tt_window *win = nullptr;
+    if (hwndDdeServer) {
+        win = resolve_live_window(hwndDdeServer);
+        if (!win) return FALSE;
+    }
 
     DWORD tid = current_tid();
     tt::ScopedLock l(g_state_lock);
-    for (auto &e : g_dde_cache) {
+    prune_dead_dde_locked();
+
+    for (size_t i = 0; i < g_dde_cache.size(); i++) {
+        auto &e = g_dde_cache[i];
         if (!e.removed && e.key == dwKey) {
-            e.hwnd_dde = hwndDdeServer;
+            e.win_dde = win;
+            if (!e.win_dde && !e.punk && e.in_use == 0)
+                g_dde_cache.erase(g_dde_cache.begin() + (long)i);
             return TRUE;
         }
     }
-    if (!hwndDdeServer) return FALSE;
+    if (!win) return FALSE;
     if (g_dde_cache.size() >= MAX_DDE_ENTRIES) return FALSE;
+
     DdeCacheEntry ne{};
-    ne.key      = dwKey;
-    ne.context  = CLSCTX_LOCAL_SERVER_;
-    ne.flags    = 0;
-    ne.tid      = tid;
-    ne.hwnd_dde = hwndDdeServer;
-    ne.punk     = nullptr;
-    ne.in_use   = 0;
-    ne.removed  = false;
+    ne.key     = dwKey;
+    ne.context = CLSCTX_LOCAL_SERVER_;
+    ne.flags   = 0;
+    ne.tid     = tid;
+    ne.win_dde = win;
+    ne.punk    = nullptr;
+    ne.in_use  = 0;
+    ne.removed = false;
     g_dde_cache.push_back(ne);
     return TRUE;
 }
@@ -892,6 +990,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationFromKey(DDECLASSINFO_ *lpDdeI
     bool pinned = false;
     {
         tt::ScopedLock l(g_state_lock);
+        prune_dead_dde_locked();
         for (auto &e : g_dde_cache) {
             if (!e.removed && e.key == in.dwRegistrationKey) {
                 ctx = e.context;
@@ -954,6 +1053,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     bool pinned = false;
     {
         tt::ScopedLock l(g_state_lock);
+        prune_dead_dde_locked();
         for (auto &e : g_dde_cache) {
             if (!e.removed && !is_zero_guid(e.clsid) && e.clsid == gclsid && (e.context & mask)) {
                 ctx = e.context;
@@ -1001,7 +1101,7 @@ static WINAPI BOOL tt_InternalCCGetClassInformationForDde(const GUID *rclsid, DD
     auto get_co = cb_api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject");
     if (!get_co) return FALSE;
     tt::IUnknown *cf = nullptr;
-    if (get_co(&gclsid, mask, nullptr, &IID_IUnknown, (void **)&cf) < 0 || !cf)
+    if (get_co(&gclsid, mask, nullptr, &IID_IUnknown, (void **)&cf) < 0 || !probe_com_obj(cf, 3))
         return FALSE;
 
     DDECLASSINFO_ out = in;
@@ -1026,15 +1126,19 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
 {
     (void)pvDestCtx;
     NTSTATUS st = 0;
-    if (!objref || !tt_probe_write_range(objref, sizeof(OBJREF_), &st)) return E_INVALIDARG;
+    /* Only probe & write OBJREF_STANDARD_SIZE_ (72 B), never 88 B union max (u_handler) */
+    if (!objref || !tt_probe_write_range(objref, OBJREF_STANDARD_SIZE_, &st)) return E_INVALIDARG;
     GUID giid{};
     if (!riid || !tt_probe_read_val(riid, &giid, &st)) return E_INVALIDARG;
-    if (!probe_com_obj(punk)) return E_INVALIDARG;
+    if (!probe_com_obj(punk, 3)) return E_INVALIDARG;
+    if ((mshlflags & ~MSHLFLAGS_VALID_MASK_) != 0u) return E_INVALIDARG;
+    if ((mshlflags & MSHLFLAGS_TABLESTRONG_) && (mshlflags & MSHLFLAGS_TABLEWEAK_)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
+    /* Query snapshotted giid (no TOCTOU re-read of *riid) and probe returned COM pointer */
     tt::IUnknown *itf = nullptr;
-    HRESULT hr = punk->QueryInterface(*riid, (void **)&itf);
-    if (hr < 0 || !itf) return hr < 0 ? hr : E_NOINTERFACE;
+    HRESULT hr = punk->QueryInterface(giid, (void **)&itf);
+    if (hr < 0 || !probe_com_obj(itf, 3)) return hr < 0 ? hr : E_NOINTERFACE;
 
     DWORD pid = current_pid();
     DWORD tid = current_tid();
@@ -1042,12 +1146,14 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
     uint64_t oid  = __atomic_fetch_add(&g_next_oid, 1, __ATOMIC_RELAXED);
     GUID ipid     = make_ipid(oid, pid, tid);
 
+    bool is_weak = (mshlflags & MSHLFLAGS_TABLEWEAK_) != 0u;
     bool cross_proc = (dwDestCtx != MSHCTX_INPROC_ && dwDestCtx != MSHCTX_CROSSCTX_);
     orpc::ObjRef remote_ref{};
     bool has_remote = false;
-    if (cross_proc) {
+    /* Do not retain a strong orpc export ref for MSHLFLAGS_TABLEWEAK */
+    if (cross_proc && !is_weak) {
         if (orpc::export_itf(itf, giid, 0, &remote_ref) >= 0) {
-            if (mshlflags & (MSHLFLAGS_TABLESTRONG_ | MSHLFLAGS_TABLEWEAK_))
+            if (mshlflags & MSHLFLAGS_TABLESTRONG_)
                 remote_ref.flags = (remote_ref.flags & ~orpc::REF_UNCLAIMED) | orpc::REF_TABLE;
             has_remote = true;
         }
@@ -1080,8 +1186,8 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
         itf->Release();
         return E_OUTOFMEMORY;
     }
-    if (mshlflags & MSHLFLAGS_TABLEWEAK_) {
-        /* Weak table marshal does not hold a strong reference */
+    if (is_weak) {
+        /* Weak table marshal holds no strong reference */
         itf->Release();
     }
 
@@ -1090,13 +1196,13 @@ static WINAPI HRESULT tt_InternalMarshalObjRef(OBJREF_ *objref, const GUID *riid
     out.flags     = OBJREF_STANDARD_;
     out.iid       = giid;
     out.u_objref.u_standard.std.flags       = mshlflags;
-    out.u_objref.u_standard.std.cPublicRefs = 1u;
+    out.u_objref.u_standard.std.cPublicRefs = is_weak ? 0u : 1u; /* MS-DCOM 2.2.18.1 */
     out.u_objref.u_standard.std.oxid        = oxid;
     out.u_objref.u_standard.std.oid         = oid;
     out.u_objref.u_standard.std.ipid        = ipid;
     out.u_objref.u_standard.saResAddr.wNumEntries     = 0;
     out.u_objref.u_standard.saResAddr.wSecurityOffset = 0;
-    *objref = out;
+    memcpy(objref, &out, OBJREF_STANDARD_SIZE_);
     return S_OK;
 }
 
@@ -1106,19 +1212,16 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
     NTSTATUS st = 0;
     if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
     *ppv = nullptr;
-    OBJREF_ in{};
-    if (!objref || !tt_probe_read_val(objref, &in, &st)) return E_INVALIDARG;
-    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
-    if (in.signature != OBJREF_SIGNATURE_) return RPC_E_INVALID_OBJREF_;
-
-    STDOBJREF_ std_ref{};
-    if (in.flags == OBJREF_STANDARD_) {
-        std_ref = in.u_objref.u_standard.std;
-    } else if (in.flags == OBJREF_HANDLER_) {
-        std_ref = in.u_objref.u_handler.std;
-    } else {
-        return RPC_E_INVALID_OBJREF_;
+    if (tt_com_apartment() < 0) {
+        /* Still validate objref pointer so callers pass valid args even when uninitialized */
+        if (!objref || !tt_probe_read_range(objref, OBJREF_HDR_SIZE_, &st)) return E_INVALIDARG;
+        return CO_E_NOTINITIALIZED_;
     }
+
+    OBJREF_HDR_ hdr{};
+    STDOBJREF_ std_ref{};
+    HRESULT hr = read_std_or_handler_objref(objref, &hdr, &std_ref);
+    if (hr < 0) return hr;
 
     tt::IUnknown *itf = nullptr;
     bool pinned = false;
@@ -1172,22 +1275,19 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
         if (drop) drop->Release();
     }
 
-    HRESULT hr = itf->QueryInterface(objref->iid, ppv);
+    /* Use snapshotted hdr.iid (never re-read guest objref->iid) */
+    hr = itf->QueryInterface(hdr.iid, ppv);
     itf->Release();
+    if (hr < 0) *ppv = nullptr;
     return hr;
 }
 
 static WINAPI HRESULT tt_InternalReleaseMarshalObjRef(OBJREF_ *objref)
 {
-    NTSTATUS st = 0;
-    OBJREF_ in{};
-    if (!objref || !tt_probe_read_val(objref, &in, &st)) return E_INVALIDARG;
-    if (in.signature != OBJREF_SIGNATURE_) return RPC_E_INVALID_OBJREF_;
-
+    OBJREF_HDR_ hdr{};
     STDOBJREF_ std_ref{};
-    if (in.flags == OBJREF_STANDARD_) std_ref = in.u_objref.u_standard.std;
-    else if (in.flags == OBJREF_HANDLER_) std_ref = in.u_objref.u_handler.std;
-    else return RPC_E_INVALID_OBJREF_;
+    HRESULT hr = read_std_or_handler_objref(objref, &hdr, &std_ref);
+    if (hr < 0) return hr;
 
     tt::IUnknown *drop = nullptr;
     orpc::ObjRef drop_remote{};
@@ -1217,15 +1317,18 @@ static WINAPI HRESULT tt_InternalReleaseMarshalObjRef(OBJREF_ *objref)
 static WINAPI HRESULT tt_InternalFillLocalOXIDInfo(OBJREF_ *objref, OXID_INFO_ *pOxidInfo)
 {
     NTSTATUS st = 0;
-    OBJREF_ in{};
-    if (!objref || !tt_probe_read_val(objref, &in, &st)) return E_INVALIDARG;
     if (!pOxidInfo || !tt_probe_write_range(pOxidInfo, sizeof(OXID_INFO_), &st)) return E_INVALIDARG;
-    if (in.signature != OBJREF_SIGNATURE_) return RPC_E_INVALID_OBJREF_;
+
+    OBJREF_HDR_ hdr{};
+    if (!objref || !tt_probe_read_val((const OBJREF_HDR_ *)objref, &hdr, &st)) return E_INVALIDARG;
+    if (hdr.signature != OBJREF_SIGNATURE_) return RPC_E_INVALID_OBJREF_;
 
     DWORD pid = current_pid();
     DWORD tid = current_tid();
-    if (in.flags == OBJREF_STANDARD_ || in.flags == OBJREF_HANDLER_) {
-        const STDOBJREF_ &s = (in.flags == OBJREF_STANDARD_) ? in.u_objref.u_standard.std : in.u_objref.u_handler.std;
+    if (hdr.flags == OBJREF_STANDARD_ || hdr.flags == OBJREF_HANDLER_) {
+        STDOBJREF_ s{};
+        HRESULT hr = read_std_or_handler_objref(objref, &hdr, &s);
+        if (hr < 0) return hr;
         tt::ScopedLock l(g_state_lock);
         for (const auto &e : g_objref_table) {
             if (!e.removed && e.oxid == s.oxid && e.oid == s.oid && e.ipid == s.ipid) {
@@ -1234,17 +1337,21 @@ static WINAPI HRESULT tt_InternalFillLocalOXIDInfo(OBJREF_ *objref, OXID_INFO_ *
                 break;
             }
         }
+    } else if (hdr.flags == OBJREF_CUSTOM_) {
+        if (!tt_probe_read_range(objref, OBJREF_CUSTOM_SIZE_, &st)) return E_INVALIDARG;
+    } else {
+        return RPC_E_INVALID_OBJREF_;
     }
 
     OXID_INFO_ info{};
-    info.dwTid              = tid;
-    info.dwPid              = pid;
-    info.dwAuthnHint        = 2u; /* RPC_C_AUTHN_LEVEL_CONNECT */
+    info.dwTid                = tid;
+    info.dwPid                = pid;
+    info.dwAuthnHint          = 2u; /* RPC_C_AUTHN_LEVEL_CONNECT */
     info.version.MajorVersion = 5u;
     info.version.MinorVersion = 7u;
-    info.ipidRemUnknown     = make_remunknown_ipid(pid, tid);
-    info.dwFlags            = 0u;
-    info.psa                = nullptr;
+    info.ipidRemUnknown       = make_remunknown_ipid(pid, tid);
+    info.dwFlags              = 0u;
+    info.psa                  = nullptr;
     *pOxidInfo = info;
     return S_OK;
 }
@@ -1253,25 +1360,38 @@ static WINAPI HRESULT tt_InternalCompleteObjRef(OBJREF_ *objref, const OXID_INFO
                                                 const GUID *riid, BOOL *pfLocal)
 {
     NTSTATUS st = 0;
-    if (!objref || !tt_probe_write_range(objref, sizeof(OBJREF_), &st)) return E_INVALIDARG;
+    if (!objref || !tt_probe_write_range(objref, OBJREF_HDR_SIZE_, &st)) return E_INVALIDARG;
     OXID_INFO_ ox{};
     if (!pOxidInfo || !tt_probe_read_val(pOxidInfo, &ox, &st)) return E_INVALIDARG;
+    if (ox.psa && !probe_dual_string_array_read(ox.psa)) return E_INVALIDARG;
     GUID giid{};
     if (!riid || !tt_probe_read_val(riid, &giid, &st)) return E_INVALIDARG;
     if (pfLocal && !tt_probe_write_range(pfLocal, sizeof(BOOL), &st)) return E_INVALIDARG;
 
+    OBJREF_HDR_ hdr{};
+    if (!tt_probe_read_val((const OBJREF_HDR_ *)objref, &hdr, &st)) return E_INVALIDARG;
+    if (hdr.signature != 0u && hdr.signature != OBJREF_SIGNATURE_)
+        return RPC_E_INVALID_OBJREF_;
+
+    DWORD target_flags = hdr.flags ? hdr.flags : OBJREF_STANDARD_;
+    if (target_flags != OBJREF_STANDARD_ && target_flags != OBJREF_HANDLER_)
+        return RPC_E_INVALID_OBJREF_;
+
+    size_t arm_size = (target_flags == OBJREF_HANDLER_) ? OBJREF_HANDLER_SIZE_ : OBJREF_STANDARD_SIZE_;
+    if (!tt_probe_write_range(objref, arm_size, &st)) return E_INVALIDARG;
+
     OBJREF_ cur{};
-    if (!tt_probe_read_val(objref, &cur, &st)) return E_INVALIDARG;
-
+    memcpy(&cur, objref, arm_size);
     cur.signature = OBJREF_SIGNATURE_;
-    if (cur.flags != OBJREF_STANDARD_ && cur.flags != OBJREF_HANDLER_)
-        cur.flags = OBJREF_STANDARD_;
-    cur.iid = giid;
+    cur.flags     = target_flags;
+    cur.iid       = giid;
 
-    STDOBJREF_ &std_ref = (cur.flags == OBJREF_HANDLER_) ? cur.u_objref.u_handler.std : cur.u_objref.u_standard.std;
-    if (std_ref.oxid == 0) std_ref.oxid = make_local_oxid(ox.dwPid ? ox.dwPid : current_pid(), ox.dwTid ? ox.dwTid : current_tid());
-    if (is_zero_guid(std_ref.ipid)) std_ref.ipid = ox.ipidRemUnknown;
-    *objref = cur;
+    STDOBJREF_ &std_ref = (target_flags == OBJREF_HANDLER_) ? cur.u_objref.u_handler.std : cur.u_objref.u_standard.std;
+    if (std_ref.oxid == 0)
+        std_ref.oxid = make_local_oxid(ox.dwPid ? ox.dwPid : current_pid(), ox.dwTid ? ox.dwTid : current_tid());
+    if (is_zero_guid(std_ref.ipid))
+        std_ref.ipid = ox.ipidRemUnknown;
+    memcpy(objref, &cur, arm_size);
 
     if (pfLocal) {
         DWORD my_pid = current_pid();
@@ -1283,27 +1403,16 @@ static WINAPI HRESULT tt_InternalCompleteObjRef(OBJREF_ *objref, const OXID_INFO
 static WINAPI void tt_InternalFreeObjRef(OBJREF_ *objref)
 {
     NTSTATUS st = 0;
-    if (!objref || !tt_probe_write_range(objref, sizeof(OBJREF_), &st)) return;
-    OBJREF_ cur{};
-    if (!tt_probe_read_val(objref, &cur, &st)) return;
+    /* Probe only the common 24-byte header (never over-probe past compact OBJREF_STANDARD/CUSTOM) */
+    if (!objref || !tt_probe_write_range(objref, OBJREF_HDR_SIZE_, &st)) return;
+    OBJREF_HDR_ hdr{};
+    if (!tt_probe_read_val((const OBJREF_HDR_ *)objref, &hdr, &st)) return;
 
-    void *to_free = nullptr;
-    if (cur.flags == OBJREF_CUSTOM_ && cur.u_objref.u_custom.pData) {
-        tt::ScopedLock l(g_state_lock);
-        auto it = g_tracked_objref_ptrs.find(cur.u_objref.u_custom.pData);
-        if (it != g_tracked_objref_ptrs.end()) {
-            to_free = *it;
-            g_tracked_objref_ptrs.erase(it);
-        }
+    if (hdr.flags == OBJREF_CUSTOM_ && tt_probe_write_range(objref, OBJREF_CUSTOM_SIZE_, &st)) {
+        objref->u_objref.u_custom.pData = nullptr;
     }
-    if (to_free) {
-        auto co_free = cb_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
-        if (co_free) co_free(to_free);
-    }
-
     objref->signature = 0;
     objref->flags     = 0;
-    if (cur.flags == OBJREF_CUSTOM_) objref->u_objref.u_custom.pData = nullptr;
 }
 
 static WINAPI HRESULT tt_InternalCreateIdentityHandler(tt::IUnknown *pUnkOuter, DWORD flags, void *pServerCtx,
@@ -1315,7 +1424,7 @@ static WINAPI HRESULT tt_InternalCreateIdentityHandler(tt::IUnknown *pUnkOuter, 
     GUID giid{};
     if (!riid || !tt_probe_read_val(riid, &giid, &st)) return E_INVALIDARG;
     if (pUnkOuter) {
-        if (!probe_com_obj(pUnkOuter)) return E_INVALIDARG;
+        if (!probe_com_obj(pUnkOuter, 3)) return E_INVALIDARG;
         if (!(giid == IID_IUnknown)) return CLASS_E_NOAGGREGATION;
     }
 
@@ -1337,7 +1446,7 @@ static WINAPI HRESULT tt_InternalCreateCAggId(const GUID *rclsid, DWORD dwFlags,
     if (!rclsid || !tt_probe_read_val(rclsid, &gclsid, &st)) return E_INVALIDARG;
     if (!riid || !tt_probe_read_val(riid, &giid, &st)) return E_INVALIDARG;
     if (pUnkOuter) {
-        if (!probe_com_obj(pUnkOuter)) return E_INVALIDARG;
+        if (!probe_com_obj(pUnkOuter, 3)) return E_INVALIDARG;
         if (!(giid == IID_IUnknown)) return CLASS_E_NOAGGREGATION;
     }
 
@@ -1358,7 +1467,7 @@ static WINAPI HRESULT tt_InternalCMLSendReceive(RPCOLEMESSAGE_ *pMsg, ULONG *pul
         if (!tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return E_INVALIDARG;
         *pulStatus = 0;
     }
-    if (!probe_com_obj(pChnl)) return E_INVALIDARG;
+    if (!probe_com_obj(pChnl, 5)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
     return pChnl->SendReceive(pMsg, pulStatus);
@@ -1370,6 +1479,9 @@ static WINAPI HRESULT tt_InternalCallerIsAppContainer(BOOL *pfIsAppContainer)
     if (!pfIsAppContainer || !tt_probe_write_range(pfIsAppContainer, sizeof(BOOL), &st))
         return E_POINTER;
     *pfIsAppContainer = FALSE;
+
+    /* Preserve caller's LastError across internal OpenThreadToken fallback */
+    DWORD saved_gle = tt_get_last_error();
 
     auto open_thread_tok = cb_api<BOOL (WINAPI *)(HANDLE, DWORD, BOOL, HANDLE *)>("advapi32", "OpenThreadToken");
     auto open_proc_tok   = cb_api<BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *)>("advapi32", "OpenProcessToken");
@@ -1391,6 +1503,7 @@ static WINAPI HRESULT tt_InternalCallerIsAppContainer(BOOL *pfIsAppContainer)
             *pfIsAppContainer = is_ac ? TRUE : FALSE;
     }
     if (tok && close_handle) close_handle(tok);
+    tt_set_last_error(saved_gle);
     return S_OK;
 }
 
@@ -1452,12 +1565,12 @@ static WINAPI HRESULT tt_InternalOleModalLoopBlockFn(void)
     if (test_cancel && test_cancel() == RPC_E_CALL_CANCELED_)
         return RPC_E_CALL_CANCELED_;
 
-    auto peek_msg  = cb_api<BOOL (WINAPI *)(MSG_ *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW");
-    auto trans_msg = cb_api<BOOL (WINAPI *)(const MSG_ *)>("user32", "TranslateMessage");
-    auto disp_msg  = cb_api<LRESULT (WINAPI *)(const MSG_ *)>("user32", "DispatchMessageW");
+    auto peek_msg  = cb_api<BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT)>("user32", "PeekMessageW");
+    auto trans_msg = cb_api<BOOL (WINAPI *)(const MSG *)>("user32", "TranslateMessage");
+    auto disp_msg  = cb_api<LRESULT (WINAPI *)(const MSG *)>("user32", "DispatchMessageW");
     auto post_quit = cb_api<void (WINAPI *)(int)>("user32", "PostQuitMessage");
     if (peek_msg && disp_msg) {
-        MSG_ msg{};
+        MSG msg{};
         for (int i = 0; i < 16; i++) {
             if (!peek_msg(&msg, nullptr, 0, 0, 1u /* PM_REMOVE */)) break;
             if (msg.message == 0x0012u /* WM_QUIT */) {
@@ -1481,7 +1594,7 @@ static WINAPI HRESULT tt_InternalSTAInvoke(RPCOLEMESSAGE_ *pMsg, DWORD CallCatIn
         *pdwFault = 0;
     }
     if (!pMsg || !tt_probe_write_range(pMsg, sizeof(RPCOLEMESSAGE_), &st)) return E_INVALIDARG;
-    if (!probe_com_obj(pStub) || !probe_com_obj(pChnl)) return E_INVALIDARG;
+    if (!probe_com_obj(pStub, 6) || !probe_com_obj(pChnl, 3)) return E_INVALIDARG;
 
     CallCatGuard guard(CallCatIn);
     return pStub->Invoke(pMsg, pChnl);
@@ -1495,20 +1608,21 @@ static WINAPI HRESULT tt_InternalSetAptCallCtrlOnTlsIfRequired(void)
     return S_OK;
 }
 
-static WINAPI HRESULT tt_InternalSbufInvoke(RPCOLEMESSAGE_ *pMsg, const GUID *riid, IRpcStubBuffer_ *pStub,
-                                            IRpcChannelBuffer_ *pChnl, DWORD *pdwFault)
+/* Exact Windows combase.dll 6-parameter InternalStubInvoke (@24 on i386):
+ *   (RPCOLEMESSAGE *pMsg, CStdIdentity *pStdId, IRpcStubBuffer *pStub,
+ *    IRpcChannelBuffer *pChnl, tagIPIDEntry *pIPIDEntry, DWORD *pdwFault) */
+static WINAPI HRESULT tt_InternalSbufInvoke(RPCOLEMESSAGE_ *pMsg, void *pStdId, IRpcStubBuffer_ *pStub,
+                                            IRpcChannelBuffer_ *pChnl, void *pIPIDEntry, DWORD *pdwFault)
 {
+    (void)pStdId;
+    (void)pIPIDEntry;
     NTSTATUS st = 0;
     if (pdwFault) {
         if (!tt_probe_write_range(pdwFault, sizeof(DWORD), &st)) return E_INVALIDARG;
         *pdwFault = 0;
     }
     if (!pMsg || !tt_probe_write_range(pMsg, sizeof(RPCOLEMESSAGE_), &st)) return E_INVALIDARG;
-    if (riid) {
-        GUID giid{};
-        if (!tt_probe_read_val(riid, &giid, &st)) return E_INVALIDARG;
-    }
-    if (!probe_com_obj(pStub) || !probe_com_obj(pChnl)) return E_INVALIDARG;
+    if (!probe_com_obj(pStub, 6) || !probe_com_obj(pChnl, 3)) return E_INVALIDARG;
 
     return pStub->Invoke(pMsg, pChnl);
 }
@@ -1539,11 +1653,11 @@ static WINAPI BOOL tt_InternalCoIsSurrogateProcess(void)
 
 static WINAPI HRESULT tt_InternalCoRegisterSurrogatedObject(tt::IUnknown *pObject)
 {
-    if (!probe_com_obj(pObject)) return E_INVALIDARG;
+    if (!probe_com_obj(pObject, 3)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
     tt::IUnknown *id = nullptr;
-    if (pObject->QueryInterface(IID_IUnknown, (void **)&id) < 0 || !id) {
+    if (pObject->QueryInterface(IID_IUnknown, (void **)&id) < 0 || !probe_com_obj(id, 3)) {
         pObject->AddRef();
         id = pObject;
     }
@@ -1582,7 +1696,7 @@ static WINAPI HRESULT tt_InternalCoRegisterDisconnectCallback(const GUID *riid, 
 
     GUID giid{};
     if (!riid || !tt_probe_read_val(riid, &giid, &st)) return E_INVALIDARG;
-    if (!probe_com_obj(pUnk)) return E_INVALIDARG;
+    if (!probe_com_obj(pUnk, 3)) return E_INVALIDARG;
     if (!probe_fn_ptr(pfnCallback)) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED_;
 
@@ -1641,15 +1755,19 @@ static WINAPI HRESULT tt_InternalRegisterWindowPropInterface(HWND hWnd, const ST
     OXID_INFO_ ox_copy{};
     if (!pStd || !tt_probe_read_val(pStd, &std_copy, &st)) return E_INVALIDARG;
     if (!pOxidInfo || !tt_probe_read_val(pOxidInfo, &ox_copy, &st)) return E_INVALIDARG;
-    if (!hWnd || !check_is_window(hWnd)) return E_INVALIDARG;
+    if (ox_copy.psa && !probe_dual_string_array_read(ox_copy.psa)) return E_INVALIDARG;
+
+    tt_window *win = resolve_live_window(hWnd);
+    if (!win) return E_INVALIDARG;
 
     DWORD_PTR cookie = (DWORD_PTR)__atomic_fetch_add(&g_next_winprop_cookie, 1, __ATOMIC_RELAXED);
     if (!cookie) cookie = (DWORD_PTR)__atomic_fetch_add(&g_next_winprop_cookie, 1, __ATOMIC_RELAXED);
 
     {
         tt::ScopedLock l(g_state_lock);
+        prune_dead_winprops_locked();
         if (g_winprop_table.size() >= MAX_WINPROP_ENTRIES) return E_OUTOFMEMORY;
-        g_winprop_table.push_back({ hWnd, cookie, std_copy, ox_copy });
+        g_winprop_table.push_back({ win, cookie, std_copy, ox_copy });
     }
     *pdwCookie = cookie;
     return S_OK;
@@ -1661,15 +1779,19 @@ static WINAPI HRESULT tt_InternalGetWindowPropInterface(HWND hWnd, DWORD_PTR dwC
     NTSTATUS st = 0;
     if (!pStd || !tt_probe_write_range(pStd, sizeof(STDOBJREF_), &st)) return E_INVALIDARG;
     if (!pOxidInfo || !tt_probe_write_range(pOxidInfo, sizeof(OXID_INFO_), &st)) return E_INVALIDARG;
-    if (!hWnd || !dwCookie) return E_INVALIDARG;
+    if (!dwCookie) return E_INVALIDARG;
+
+    tt_window *win = resolve_live_window(hWnd);
+    if (!win) return E_INVALIDARG;
 
     STDOBJREF_ std_out{};
     OXID_INFO_ ox_out{};
     bool found = false;
     {
         tt::ScopedLock l(g_state_lock);
+        prune_dead_winprops_locked();
         for (size_t i = 0; i < g_winprop_table.size(); i++) {
-            if (g_winprop_table[i].hwnd == hWnd && g_winprop_table[i].cookie == dwCookie) {
+            if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == dwCookie) {
                 std_out = g_winprop_table[i].std;
                 ox_out  = g_winprop_table[i].oxid;
                 if (fRevoke) g_winprop_table.erase(g_winprop_table.begin() + (long)i);
@@ -1689,12 +1811,14 @@ static WINAPI HRESULT tt_InternalNotifyDDStartOrStop(BOOL fStarting)
 {
     if (fStarting) {
         if (t_dd_depth < 0xFFFFFFFFu) t_dd_depth++;
-        __atomic_add_fetch(&g_dd_active_global, 1, __ATOMIC_ACQ_REL);
+        ULONG cur = __atomic_load_n(&g_dd_active_global, __ATOMIC_ACQUIRE);
+        while (cur < 0xFFFFFFFFu && !__atomic_compare_exchange_n(&g_dd_active_global, &cur, cur + 1u, false,
+                                                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     } else {
         if (t_dd_depth > 0) t_dd_depth--;
-        LONG cur = __atomic_load_n(&g_dd_active_global, __ATOMIC_ACQUIRE);
-        while (cur > 0 && !__atomic_compare_exchange_n(&g_dd_active_global, &cur, cur - 1, false,
-                                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        ULONG cur = __atomic_load_n(&g_dd_active_global, __ATOMIC_ACQUIRE);
+        while (cur > 0u && !__atomic_compare_exchange_n(&g_dd_active_global, &cur, cur - 1u, false,
+                                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
     }
     return S_OK;
 }
