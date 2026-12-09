@@ -191,7 +191,7 @@ typedef BOOL     (WINAPI *PFN_WriteConsoleInputVDMW)(HANDLE, const void *, DWORD
 
 typedef void *   (WINAPI *PFN_AllocLSCallback)(void *, void *);
 typedef void     (WINAPI *PFN_BaseAttachCompleteThunk)(void);
-typedef LONG     (WINAPI *PFN_BaseCheckRunApp)(HANDLE, LPCWSTR, void *, USHORT, ULONG *, void **, ULONG *, void **, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *);
+typedef BOOL     (WINAPI *PFN_BaseCheckRunApp)(HANDLE, LPCWSTR, void *, USHORT, ULONG *, void **, ULONG *, void **, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *);
 typedef LONG     (WINAPI *PFN_BaseCleanupAppcompatCache)(void);
 typedef LARGE_INTEGER *(WINAPI *PFN_BaseFormatTimeOut)(LARGE_INTEGER *, DWORD);
 typedef BOOL     (WINAPI *PFN_BaseGenerateAppCompatData)(LPCWSTR, LPCWSTR, void *, ULONG *, void *, ULONG *);
@@ -204,7 +204,7 @@ typedef BOOL     (WINAPI *PFN_Basep8BitToDynU)(TEST_UNICODE_STRING *, LPCSTR);
 typedef LONG     (WINAPI *PFN_BasepAllocActCtxBlk)(DWORD, void *, void *, void **);
 typedef BOOL     (WINAPI *PFN_BasepAnsiToDynU)(TEST_UNICODE_STRING *, LPCSTR);
 typedef LONG     (WINAPI *PFN_BasepCheckAppCompat)(HANDLE, LPCWSTR, void *, void **);
-typedef BOOL     (WINAPI *PFN_BasepCheckBadapp)(HANDLE, LPCWSTR, void *, USHORT, void *, ULONG *, void *, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *);
+typedef LONG     (WINAPI *PFN_BasepCheckBadapp)(HANDLE, LPCWSTR, void *, USHORT, void **, ULONG *, void **, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *, ULONG *);
 typedef LONG     (WINAPI *PFN_BasepCheckWinSafer)(HANDLE, LPCWSTR, HANDLE, void *, void *, void *, void *);
 typedef void     (WINAPI *PFN_BasepFreeActCtxBlk)(void *);
 typedef BOOL     (WINAPI *PFN_BasepFreeAppCompatData)(void *, void *, void *);
@@ -639,16 +639,52 @@ static void test_base_appcompat_wer_callbacks(HMODULE k32, HMODULE ntdll)
     CHECK(dyn.Length == 0 && dyn.MaximumLength == 2 && dyn.Buffer != NULL && dyn.Buffer[0] == 0);
     pRtlFreeU(&dyn);
 
+    /* M1 regression: CP1252 high-byte decoding (tt_cp_resolve -> tt_acp / tt_oemcp, NOT silent UTF-8) */
+    if (GetACP() == 1252) {
+        const char cp1252_s[] = { 'c', 'a', 'f', (char)0xE9, '\0' }; /* "café" in CP1252 */
+        CHECK(pAnsiToU(&dyn, cp1252_s));
+        CHECK(dyn.Length == 8 && dyn.Buffer != NULL &&
+              dyn.Buffer[0] == L'c' && dyn.Buffer[1] == L'a' &&
+              dyn.Buffer[2] == L'f' && dyn.Buffer[3] == (WCHAR)0x00E9u);
+        pRtlFreeU(&dyn);
+
+        PFN_DosPathToSessionPathA pDosA_m1 = (PFN_DosPathToSessionPathA)GetProcAddress(k32, "DosPathToSessionPathA");
+        const char cp1252_path[] = { 'C', ':', '\\', 'c', 'a', 'f', (char)0xE9, '\0' };
+        LPSTR outA_m1 = NULL;
+        CHECK(pDosA_m1(5, cp1252_path, &outA_m1) && outA_m1 != NULL);
+        if (outA_m1) {
+            const char want[] = { '\\', 'S', 'e', 's', 's', 'i', 'o', 'n', 's', '\\', '5', '\\',
+                                  'D', 'o', 's', 'D', 'e', 'v', 'i', 'c', 'e', 's', '\\',
+                                  'C', ':', '\\', 'c', 'a', 'f', (char)0xE9, '\0' };
+            CHECK(strcmp(outA_m1, want) == 0);
+            CHECK(LocalFree((HLOCAL)outA_m1) == NULL);
+        }
+
+        if (GetOEMCP() == 437) {
+            const char oem437_e[] = { (char)0x82, '\0' }; /* 0x82 = U+00E9 in CP437, U+201A in CP1252 */
+            SetFileApisToOEM();
+            CHECK(p8BitToU(&dyn, oem437_e));
+            CHECK(dyn.Length == 2 && dyn.Buffer != NULL && dyn.Buffer[0] == (WCHAR)0x00E9u);
+            pRtlFreeU(&dyn);
+            SetFileApisToANSI();
+            CHECK(p8BitToU(&dyn, oem437_e));
+            CHECK(dyn.Length == 2 && dyn.Buffer != NULL && dyn.Buffer[0] == (WCHAR)0x201Au);
+            pRtlFreeU(&dyn);
+        }
+    }
+
     SetLastError(0);
     CHECK(!pAnsiToU(NULL, "abc") && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);
     CHECK(!pAnsiToU(&dyn, (LPCSTR)bad_ptr()) && GetLastError() == ERROR_NOACCESS);
 
-    /* BasepAllocateActivationContextActivationBlock / Free */
+    /* BasepAllocateActivationContextActivationBlock / Free + M2 tampered guest block regression */
     void *act_blk = NULL;
     SetLastError(LAST_ERR_SENTINEL);
     CHECK(pAllocAct(0, (void *)(uintptr_t)0x1010u, (void *)(uintptr_t)0x2020u, &act_blk) == STATUS_SUCCESS);
     CHECK(act_blk != NULL && GetLastError() == LAST_ERR_SENTINEL);
+    /* Tamper with guest-visible block bytes (including h_actctx slot) before Free: must use host-side handle */
+    memset(act_blk, 0xDF, 2 * sizeof(DWORD) + 3 * sizeof(void *));
     pFreeAct(act_blk);
     CHECK(GetLastError() == LAST_ERR_SENTINEL);
     CHECK(pAllocAct(0xFFu, NULL, NULL, &act_blk) == STATUS_INVALID_PARAMETER && GetLastError() == LAST_ERR_SENTINEL);
@@ -675,15 +711,19 @@ static void test_base_appcompat_wer_callbacks(HMODULE k32, HMODULE ntdll)
     ULONG reason = 7, sdb_sz = 7, sxs_sz = 7, fusion = 7, f1 = 7, f2 = 7, f3 = 7, f4 = 7, f5 = 7;
     void *sdb_ptr = (void *)(uintptr_t)1, *sxs_ptr = (void *)(uintptr_t)2;
     SetLastError(LAST_ERR_SENTINEL);
-    CHECK(pChkRunApp(NULL, L"C:\\app.exe", NULL, 0, &reason, &sdb_ptr, &sdb_sz, &sxs_ptr, &sxs_sz, &fusion, &f1, &f2, &f3) == STATUS_SUCCESS);
+    CHECK(pChkRunApp(NULL, L"C:\\app.exe", NULL, 0, &reason, &sdb_ptr, &sdb_sz, &sxs_ptr, &sxs_sz, &fusion, &f1, &f2, &f3) == TRUE);
     CHECK(reason == 0 && sdb_ptr == NULL && sdb_sz == 0 && sxs_ptr == NULL && sxs_sz == 0 && fusion == 0 && f1 == 0 && f2 == 0 && f3 == 0);
     CHECK(GetLastError() == LAST_ERR_SENTINEL);
-    CHECK(pChkRunApp(NULL, (LPCWSTR)bad_ptr(), NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == STATUS_ACCESS_VIOLATION);
-
-    ULONG ac_sz = 9, sx_sz = 9;
-    CHECK(pGenAc(L"C:\\app.exe", NULL, NULL, &ac_sz, NULL, &sx_sz) && ac_sz == 0 && sx_sz == 0);
     SetLastError(0);
-    CHECK(!pGenAc(NULL, NULL, NULL, &ac_sz, NULL, &sx_sz) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!pChkRunApp(NULL, (LPCWSTR)bad_ptr(), NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_NOACCESS);
+
+    /* M3 regression: BaseGenerateAppCompatData clears pAppCompatData & pSxsData to NULL */
+    void *gen_ac = (void *)(uintptr_t)0x1234u, *gen_sxs = (void *)(uintptr_t)0x5678u;
+    ULONG ac_sz = 9, sx_sz = 9;
+    CHECK(pGenAc(L"C:\\app.exe", NULL, &gen_ac, &ac_sz, &gen_sxs, &sx_sz));
+    CHECK(gen_ac == NULL && ac_sz == 0 && gen_sxs == NULL && sx_sz == 0);
+    SetLastError(0);
+    CHECK(!pGenAc(NULL, NULL, &gen_ac, &ac_sz, &gen_sxs, &sx_sz) && GetLastError() == ERROR_INVALID_PARAMETER);
 
     ULONG qsz = 16;
     BYTE qbuf[16];
@@ -693,7 +733,15 @@ static void test_base_appcompat_wer_callbacks(HMODULE k32, HMODULE ntdll)
 
     void *ac_data = (void *)(uintptr_t)1;
     CHECK(pChkAc(NULL, L"C:\\app.exe", NULL, &ac_data) == STATUS_SUCCESS && ac_data == NULL && GetLastError() == LAST_ERR_SENTINEL);
-    CHECK(pChkBad(NULL, L"C:\\app.exe", NULL, 0, NULL, &sdb_sz, NULL, &sxs_sz, &fusion, &f1, &f2, &f3, &f4, &f5));
+
+    /* M3 + m1 regression: BasepCheckBadapp returns NTSTATUS, preserves LastError, clears ptr outputs */
+    void *bad_sdb = (void *)(uintptr_t)0xAAAAu, *bad_sxs = (void *)(uintptr_t)0xBBBBu;
+    sdb_sz = 11; sxs_sz = 22; fusion = 33; f1 = 1; f2 = 2; f3 = 3; f4 = 4; f5 = 5;
+    SetLastError(LAST_ERR_SENTINEL);
+    CHECK(pChkBad(NULL, L"C:\\app.exe", NULL, 0, &bad_sdb, &sdb_sz, &bad_sxs, &sxs_sz, &fusion, &f1, &f2, &f3, &f4, &f5) == STATUS_SUCCESS);
+    CHECK(bad_sdb == NULL && sdb_sz == 0 && bad_sxs == NULL && sxs_sz == 0 && fusion == 0 && f1 == 0 && f2 == 0 && f3 == 0 && f4 == 0 && f5 == 0);
+    CHECK(GetLastError() == LAST_ERR_SENTINEL);
+    CHECK(pChkBad(NULL, L"C:\\app.exe", NULL, 0, (void **)bad_ptr(), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == STATUS_ACCESS_VIOLATION && GetLastError() == LAST_ERR_SENTINEL);
     SetLastError(LAST_ERR_SENTINEL);
     CHECK(pChkSafer(NULL, L"C:\\app.exe", NULL, NULL, NULL, NULL, NULL) == STATUS_SUCCESS && GetLastError() == LAST_ERR_SENTINEL);
     CHECK(pFreeAc(NULL, NULL, NULL));
@@ -792,8 +840,8 @@ static void test_i386_stdcall_arities(HMODULE k32)
     /* Large arity: RegisterConsoleVDM (11), BaseCheckRunApp (13), BasepCheckBadapp (14) */
     memset(a14, 0, sizeof(a14));
     CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "RegisterConsoleVDM"), a14, 11, 0, &eax) == 0 && eax == 1);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BaseCheckRunApp"), a14, 13, 0, &eax) == 0 && eax == 0);
-    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BasepCheckBadapp"), a14, 14, 0, &eax) == 0 && eax == 1);
+    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BaseCheckRunApp"), a14, 13, 0, &eax) == 0 && eax == 1);
+    CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BasepCheckBadapp"), a14, 14, 0, &eax) == 0 && eax == 0);
     CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BaseQueryModuleData"), a14, 7, 0, &eax) == 0);
     CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "BasepCheckWinSaferRestrictions"), a14, 7, 0, &eax) == 0 && eax == 0);
     CHECK(abi32_esp_drift((const void *)GetProcAddress(k32, "CheckElevation"), a14, 5, 0, &eax) == 0);

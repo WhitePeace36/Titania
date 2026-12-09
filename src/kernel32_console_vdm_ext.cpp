@@ -46,7 +46,6 @@
 #include <string.h>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 extern int tt_console_kind(HANDLE h);
@@ -831,13 +830,14 @@ static WINAPI BOOL tt_DosPathToSessionPathA(DWORD SessionId, const char *InPath,
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
     }
-    int need_w = tt_mb_to_utf16(0, in_a.data(), (int)in_a.size(), nullptr, 0);
+    unsigned acp = tt_cp_resolve(0u);
+    int need_w = tt_mb_to_utf16(acp, in_a.data(), (int)in_a.size(), nullptr, 0);
     if (need_w <= 0) {
         tt_set_last_error(ERR_NO_UNICODE_TRANS_K32);
         return FALSE;
     }
     std::u16string in_w((size_t)need_w, u'\0');
-    int got_w = tt_mb_to_utf16(0, in_a.data(), (int)in_a.size(),
+    int got_w = tt_mb_to_utf16(acp, in_a.data(), (int)in_a.size(),
                                reinterpret_cast<WCHAR *>(&in_w[0]), need_w);
     if (got_w <= 0) {
         tt_set_last_error(ERR_NO_UNICODE_TRANS_K32);
@@ -1098,21 +1098,20 @@ static WINAPI void tt_BaseAttachCompleteThunk(void)
 }
 
 /* 39. BaseCheckRunApp (i386 @52: 13 x 4 bytes) */
-static WINAPI NTSTATUS tt_BaseCheckRunApp(HANDLE FileHandle,
-                                          const WCHAR *ApplicationName,
-                                          void *Environment,
-                                          USHORT ExeType,
-                                          ULONG *pReason,
-                                          void **SdbQueryAppCompatData,
-                                          ULONG *SdbQueryAppCompatDataSize,
-                                          void **SxsData,
-                                          ULONG *SxsDataSize,
-                                          ULONG *FusionFlags,
-                                          ULONG *SomeFlag1,
-                                          ULONG *SomeFlag2,
-                                          ULONG *SomeFlag3)
+static WINAPI BOOL tt_BaseCheckRunApp(HANDLE FileHandle,
+                                      const WCHAR *ApplicationName,
+                                      void *Environment,
+                                      USHORT ExeType,
+                                      ULONG *pReason,
+                                      void **SdbQueryAppCompatData,
+                                      ULONG *SdbQueryAppCompatDataSize,
+                                      void **SxsData,
+                                      ULONG *SxsDataSize,
+                                      ULONG *FusionFlags,
+                                      ULONG *SomeFlag1,
+                                      ULONG *SomeFlag2,
+                                      ULONG *SomeFlag3)
 {
-    SaveLastError save_le;
     (void)FileHandle;
     (void)Environment;
     (void)ExeType;
@@ -1121,18 +1120,22 @@ static WINAPI NTSTATUS tt_BaseCheckRunApp(HANDLE FileHandle,
         std::u16string app;
         DWORD err = 0;
         if (!probe_copy_wstr(ApplicationName, app, 32767, &err)) {
-            return err == ERR_NOACCESS_K32 ? ST_ACCESS_VIOL_K32 : ST_INVALID_PARAM_K32;
+            tt_set_last_error(err);
+            return FALSE;
         }
     }
-    if (pReason && !probe_write(pReason, sizeof(ULONG))) return ST_ACCESS_VIOL_K32;
-    if (SdbQueryAppCompatData && !probe_write(SdbQueryAppCompatData, sizeof(void *))) return ST_ACCESS_VIOL_K32;
-    if (SdbQueryAppCompatDataSize && !probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) return ST_ACCESS_VIOL_K32;
-    if (SxsData && !probe_write(SxsData, sizeof(void *))) return ST_ACCESS_VIOL_K32;
-    if (SxsDataSize && !probe_write(SxsDataSize, sizeof(ULONG))) return ST_ACCESS_VIOL_K32;
-    if (FusionFlags && !probe_write(FusionFlags, sizeof(ULONG))) return ST_ACCESS_VIOL_K32;
-    if (SomeFlag1 && !probe_write(SomeFlag1, sizeof(ULONG))) return ST_ACCESS_VIOL_K32;
-    if (SomeFlag2 && !probe_write(SomeFlag2, sizeof(ULONG))) return ST_ACCESS_VIOL_K32;
-    if (SomeFlag3 && !probe_write(SomeFlag3, sizeof(ULONG))) return ST_ACCESS_VIOL_K32;
+    if ((pReason && !probe_write(pReason, sizeof(ULONG))) ||
+        (SdbQueryAppCompatData && !probe_write(SdbQueryAppCompatData, sizeof(void *))) ||
+        (SdbQueryAppCompatDataSize && !probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
+        (SxsData && !probe_write(SxsData, sizeof(void *))) ||
+        (SxsDataSize && !probe_write(SxsDataSize, sizeof(ULONG))) ||
+        (FusionFlags && !probe_write(FusionFlags, sizeof(ULONG))) ||
+        (SomeFlag1 && !probe_write(SomeFlag1, sizeof(ULONG))) ||
+        (SomeFlag2 && !probe_write(SomeFlag2, sizeof(ULONG))) ||
+        (SomeFlag3 && !probe_write(SomeFlag3, sizeof(ULONG)))) {
+        tt_set_last_error(ERR_NOACCESS_K32);
+        return FALSE;
+    }
 
     if (pReason) write_guest(pReason, (ULONG)0);
     if (SdbQueryAppCompatData) write_guest(SdbQueryAppCompatData, (void *)nullptr);
@@ -1143,7 +1146,7 @@ static WINAPI NTSTATUS tt_BaseCheckRunApp(HANDLE FileHandle,
     if (SomeFlag1) write_guest(SomeFlag1, (ULONG)0);
     if (SomeFlag2) write_guest(SomeFlag2, (ULONG)0);
     if (SomeFlag3) write_guest(SomeFlag3, (ULONG)0);
-    return ST_SUCCESS_K32;
+    return TRUE;
 }
 
 static pthread_mutex_t g_base_state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1214,7 +1217,9 @@ static WINAPI BOOL tt_BaseGenerateAppCompatData(const WCHAR *ApplicationName,
         tt_set_last_error(ERR_NOACCESS_K32);
         return FALSE;
     }
+    if (pAppCompatData) write_guest((void **)pAppCompatData, (void *)nullptr);
     if (pcbAppCompatData) write_guest(pcbAppCompatData, (ULONG)0);
+    if (pSxsData) write_guest((void **)pSxsData, (void *)nullptr);
     if (pcbSxsData) write_guest(pcbSxsData, (ULONG)0);
     return TRUE;
 }
@@ -1319,6 +1324,7 @@ static WINAPI BOOL tt_BaseVerifyUnicodeString(const UNICODE_STRING *String)
 
 static BOOL str_to_dynamic_unicode_string(UNICODE_STRING *UnicodeString, const char *lpSourceString, unsigned cp)
 {
+    cp = tt_cp_resolve(cp);
     if (!UnicodeString || !lpSourceString) {
         tt_set_last_error(ERR_INVALID_PARAM_K32);
         return FALSE;
@@ -1372,7 +1378,7 @@ static BOOL str_to_dynamic_unicode_string(UNICODE_STRING *UnicodeString, const c
 /* 48. Basep8BitStringToDynamicUnicodeString (i386 @8) */
 static WINAPI BOOL tt_Basep8BitStringToDynamicUnicodeString(UNICODE_STRING *UnicodeString, const char *lpSourceString)
 {
-    return str_to_dynamic_unicode_string(UnicodeString, lpSourceString, tt_file_apis_oem ? 1u : 0u);
+    return str_to_dynamic_unicode_string(UnicodeString, lpSourceString, tt_file_apis_oem ? tt_oemcp : tt_acp);
 }
 
 struct ActCtxActivationBlock {
@@ -1385,7 +1391,7 @@ struct ActCtxActivationBlock {
 constexpr DWORD kActCtxBlockMagic = 0x41435442u; /* "ACTB" */
 
 static pthread_mutex_t g_actctx_blk_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<void *> g_actctx_blocks;
+static std::unordered_map<void *, HANDLE> g_actctx_blocks;
 
 /* 49. BasepAllocateActivationContextActivationBlock (i386 @16) */
 static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Flags,
@@ -1430,7 +1436,7 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
     {
         tt::ScopedLock lk(g_actctx_blk_lock);
         if (g_actctx_blocks.size() < kMaxActCtxBlocks) {
-            g_actctx_blocks.insert(blk);
+            g_actctx_blocks[blk] = h_cur;
             inserted = true;
         }
     }
@@ -1451,7 +1457,7 @@ static WINAPI NTSTATUS tt_BasepAllocateActivationContextActivationBlock(DWORD Fl
 /* 50. BasepAnsiStringToDynamicUnicodeString (i386 @8) */
 static WINAPI BOOL tt_BasepAnsiStringToDynamicUnicodeString(UNICODE_STRING *UnicodeString, const char *lpSourceString)
 {
-    return str_to_dynamic_unicode_string(UnicodeString, lpSourceString, 0u /* CP_ACP */);
+    return str_to_dynamic_unicode_string(UnicodeString, lpSourceString, tt_acp);
 }
 
 /* 51. BasepCheckAppCompat (i386 @16) */
@@ -1478,36 +1484,36 @@ static WINAPI NTSTATUS tt_BasepCheckAppCompat(HANDLE FileHandle,
 }
 
 /* 52. BasepCheckBadapp (i386 @56: 14 x 4 bytes) */
-static WINAPI BOOL tt_BasepCheckBadapp(HANDLE FileHandle,
-                                       const WCHAR *ApplicationName,
-                                       void *Environment,
-                                       USHORT ExeType,
-                                       void *SdbQueryAppCompatData,
-                                       ULONG *SdbQueryAppCompatDataSize,
-                                       void *SxsData,
-                                       ULONG *SxsDataSize,
-                                       ULONG *FusionFlags,
-                                       ULONG *SomeFlag1,
-                                       ULONG *SomeFlag2,
-                                       ULONG *SomeFlag3,
-                                       ULONG *SomeFlag4,
-                                       ULONG *SomeFlag5)
+static WINAPI NTSTATUS tt_BasepCheckBadapp(HANDLE FileHandle,
+                                           const WCHAR *ApplicationName,
+                                           void *Environment,
+                                           USHORT ExeType,
+                                           void **SdbQueryAppCompatData,
+                                           ULONG *SdbQueryAppCompatDataSize,
+                                           void **SxsData,
+                                           ULONG *SxsDataSize,
+                                           ULONG *FusionFlags,
+                                           ULONG *SomeFlag1,
+                                           ULONG *SomeFlag2,
+                                           ULONG *SomeFlag3,
+                                           ULONG *SomeFlag4,
+                                           ULONG *SomeFlag5)
 {
+    SaveLastError save_le;
     (void)FileHandle;
     (void)Environment;
     (void)ExeType;
-    (void)SdbQueryAppCompatData;
-    (void)SxsData;
 
     if (ApplicationName) {
         std::u16string app;
         DWORD err = 0;
         if (!probe_copy_wstr(ApplicationName, app, 32767, &err)) {
-            tt_set_last_error(err);
-            return FALSE;
+            return err == ERR_NOACCESS_K32 ? ST_ACCESS_VIOL_K32 : ST_INVALID_PARAM_K32;
         }
     }
-    if ((SdbQueryAppCompatDataSize && !probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
+    if ((SdbQueryAppCompatData && !probe_write(SdbQueryAppCompatData, sizeof(void *))) ||
+        (SdbQueryAppCompatDataSize && !probe_write(SdbQueryAppCompatDataSize, sizeof(ULONG))) ||
+        (SxsData && !probe_write(SxsData, sizeof(void *))) ||
         (SxsDataSize && !probe_write(SxsDataSize, sizeof(ULONG))) ||
         (FusionFlags && !probe_write(FusionFlags, sizeof(ULONG))) ||
         (SomeFlag1 && !probe_write(SomeFlag1, sizeof(ULONG))) ||
@@ -1515,11 +1521,12 @@ static WINAPI BOOL tt_BasepCheckBadapp(HANDLE FileHandle,
         (SomeFlag3 && !probe_write(SomeFlag3, sizeof(ULONG))) ||
         (SomeFlag4 && !probe_write(SomeFlag4, sizeof(ULONG))) ||
         (SomeFlag5 && !probe_write(SomeFlag5, sizeof(ULONG)))) {
-        tt_set_last_error(ERR_NOACCESS_K32);
-        return FALSE;
+        return ST_ACCESS_VIOL_K32;
     }
 
+    if (SdbQueryAppCompatData) write_guest(SdbQueryAppCompatData, (void *)nullptr);
     if (SdbQueryAppCompatDataSize) write_guest(SdbQueryAppCompatDataSize, (ULONG)0);
+    if (SxsData) write_guest(SxsData, (void *)nullptr);
     if (SxsDataSize) write_guest(SxsDataSize, (ULONG)0);
     if (FusionFlags) write_guest(FusionFlags, (ULONG)0);
     if (SomeFlag1) write_guest(SomeFlag1, (ULONG)0);
@@ -1527,7 +1534,7 @@ static WINAPI BOOL tt_BasepCheckBadapp(HANDLE FileHandle,
     if (SomeFlag3) write_guest(SomeFlag3, (ULONG)0);
     if (SomeFlag4) write_guest(SomeFlag4, (ULONG)0);
     if (SomeFlag5) write_guest(SomeFlag5, (ULONG)0);
-    return TRUE;
+    return ST_SUCCESS_K32;
 }
 
 /* 53. BasepCheckWinSaferRestrictions (i386 @28: 7 x 4 bytes) */
@@ -1568,10 +1575,7 @@ static WINAPI void tt_BasepFreeActivationContextActivationBlock(void *Activation
         tt::ScopedLock lk(g_actctx_blk_lock);
         auto it = g_actctx_blocks.find(ActivationBlock);
         if (it != g_actctx_blocks.end()) {
-            ActCtxActivationBlock *blk = (ActCtxActivationBlock *)ActivationBlock;
-            h_actctx = blk->h_actctx;
-            blk->magic = 0;
-            blk->h_actctx = nullptr;
+            h_actctx = it->second;
             g_actctx_blocks.erase(it);
             owned = true;
         }
@@ -1581,6 +1585,10 @@ static WINAPI void tt_BasepFreeActivationContextActivationBlock(void *Activation
             static void *s_rel_actctx;
             typedef void (WINAPI *ReleaseActCtx_t)(HANDLE);
             if (auto pRel = builtin_fn<ReleaseActCtx_t>(&s_rel_actctx, "kernel32", "ReleaseActCtx")) pRel(h_actctx);
+        }
+        if (probe_write(ActivationBlock, sizeof(ActCtxActivationBlock))) {
+            ActCtxActivationBlock zero_blk = {};
+            memcpy(ActivationBlock, &zero_blk, sizeof(zero_blk));
         }
         tt_heap_free(ActivationBlock);
     }
@@ -1676,10 +1684,10 @@ static WINAPI void tt_FreeLSCallback(void *cb)
         }
     }
     if (owned) {
-        LsCallbackDesc *desc = (LsCallbackDesc *)cb;
-        desc->magic = 0;
-        desc->target = nullptr;
-        desc->tmpl = nullptr;
+        if (probe_write(cb, sizeof(LsCallbackDesc))) {
+            LsCallbackDesc zero_desc = {};
+            memcpy(cb, &zero_desc, sizeof(zero_desc));
+        }
         tt_heap_free(cb);
     }
 }
