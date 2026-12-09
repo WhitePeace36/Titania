@@ -1,0 +1,3026 @@
+/*
+ * gdi_ddi_local_ext.cpp: gdi32.dll Wave GDI-3 (Topic 561) — final 74 exports bringing
+ * gdi32.dll to 100.0% (643/643 real, 0 stubs, 0 missing):
+ *   - DirectDraw Kernel-Mode Thunk Entries (15): GdiEntry1..12, GdiEntry14..16
+ *     (GdiEntry13 lives in src/user32_display.cpp)
+ *   - DCI Surface & WinWatch Legacy APIs (15): GdiDciBeginAccess,
+ *     GdiDciCreateOffscreenSurface, GdiDciCreateOverlaySurface, GdiDciCreatePrimarySurface,
+ *     GdiDciDestroySurface, GdiDciDrawSurface, GdiDciEndAccess, GdiDciEnumSurface,
+ *     GdiDciInitialize, GdiDciSetClipList, GdiDciSetDestination, GdiWinWatchClose,
+ *     GdiWinWatchDidStatusChange, GdiWinWatchGetClipList, GdiWinWatchOpen
+ *   - Client-Side Local Handle Conversion / Cache Helpers (26): GdiAssociateObject,
+ *     GdiCleanCacheDC, GdiConvertAndCheckDC, GdiConvertBitmap, GdiConvertBitmapV5,
+ *     GdiConvertBrush, GdiConvertDC, GdiConvertEnhMetaFile, GdiConvertFont,
+ *     GdiConvertMetaFilePict, GdiConvertPalette, GdiConvertRegion, GdiCreateLocalBitmap,
+ *     GdiCreateLocalBrush, GdiCreateLocalEnhMetaFile, GdiCreateLocalFont,
+ *     GdiCreateLocalMetaFilePict, GdiCreateLocalPalette, GdiCreateLocalRegion,
+ *     GdiDeleteLocalDC, GdiDeleteLocalObject, GdiGetLocalBitmap, GdiGetLocalBrush,
+ *     GdiGetLocalDC, GdiGetLocalFont, GdiReleaseLocalDC
+ *   - Local Selection, Handle Tracking, UMPD, Init & Batch/Error Internals (18):
+ *     ByeByeGDI, Gdi32DllInitialize, GdiBatchLimit, GdiDisableUMPDSandboxing,
+ *     GdiFixUpHandle, GdiHandleBeingTracked, GdiIsUMPDSandboxingEnabled,
+ *     GdiProcessSetup, GdiQueryTable, GdiSetAttrs, GdiSetLastError, GdiSetServerAttr,
+ *     GdiTrackHCreate, GdiTrackHDelete, GdiValidateHandle, SelectBrushLocal,
+ *     SelectFontLocal, pstackConnect
+ */
+#include "titania.h"
+#include "gdi_internal.h"
+#include "display.h"
+#include "user.h"
+
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <string.h>
+#include <algorithm>
+#include <new>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+/* ---- Status / Win32 error / DCI / Clipboard constants ---- */
+constexpr NTSTATUS ST_SUCCESS_              = 0x00000000;
+constexpr NTSTATUS ST_GUARD_PAGE_           = (NTSTATUS)0x80000001u;
+constexpr NTSTATUS ST_ACCESS_VIOLATION_     = (NTSTATUS)0xC0000005u;
+
+constexpr DWORD ERR_NOACCESS_               = 998u;
+constexpr DWORD ERR_BUSY_                   = 170u;
+constexpr DWORD ERR_INVALID_WINDOW_HANDLE_  = 1400u;
+constexpr DWORD ERR_NOT_FOUND_              = 1168u;
+constexpr DWORD ERR_INVALID_DATA_           = 13u;
+
+constexpr int DCI_OK_                       = 0;
+constexpr int DCI_FAIL_GENERIC_             = -1;
+constexpr int DCI_FAIL_INVALIDSURFACE_      = -3;
+constexpr int DCI_FAIL_UNSUPPORTED_         = -4;
+constexpr int DCI_ERR_INVALIDRECT_          = -6;
+constexpr int DCI_ERR_UNSUPPORTEDFORMAT_    = -7;
+constexpr int DCI_ERR_INVALIDCLIPLIST_      = -15;
+
+constexpr DWORD CF_BITMAP_                  = 2u;
+constexpr DWORD CF_DIB_                     = 8u;
+constexpr DWORD CF_DIBV5_                   = 17u;
+constexpr UINT  GMEM_MOVEABLE_              = 0x0002u;
+constexpr UINT  GMEM_ZEROINIT_              = 0x0040u;
+
+/* ---- Custom TT_OBJ_CUSTOM kinds ---- */
+constexpr int TT_DDRAW_KM_KIND_             = 0x44444B4D; /* 'DDKM' */
+constexpr int TT_DDRAW_SURF_KM_KIND_        = 0x4444534B; /* 'DDSK' */
+constexpr int TT_WINWATCH_KIND_             = 0x57574154; /* 'WWAT' */
+
+/* ---- DirectDraw / DCI / GDI ABI constants (verified against MinGW x64 & i386 ddrawi.h/dciman.h) ---- */
+constexpr size_t DD_GBL_SIZE_               = TT_64 ? 1808u : 1624u;
+constexpr size_t DD_GBL_OFF_FLAGS_          = 4u;
+constexpr size_t DD_GBL_OFF_HDD_            = TT_64 ? 1144u : 1076u;
+
+constexpr size_t DD_LCL_SIZE_               = TT_64 ? 184u : 104u;
+constexpr size_t DD_LCL_OFF_LPGBL_          = TT_64 ? 8u : 4u;
+constexpr size_t DD_LCL_OFF_HDD_            = TT_64 ? 160u : 92u;
+
+constexpr size_t SURF_LCL_SIZE_             = TT_64 ? 216u : 160u;
+constexpr size_t SURF_LCL_OFF_LPSURFMORE_   = 0u;
+constexpr size_t SURF_LCL_OFF_LPGBL_        = TT_64 ? 8u : 4u;
+constexpr size_t SURF_LCL_OFF_HDDSURFACE_   = TT_64 ? 16u : 8u;
+constexpr size_t SURF_LCL_OFF_DWFLAGS_      = TT_64 ? 48u : 28u;
+constexpr size_t SURF_LCL_OFF_HDC_          = TT_64 ? 96u : 68u;
+
+constexpr size_t SURF_GBL_SIZE_             = TT_64 ? 96u : 72u;
+constexpr size_t SURF_GBL_OFF_LPDD_         = TT_64 ? 24u : 16u;
+constexpr size_t SURF_GBL_OFF_WHEIGHT_      = TT_64 ? 44u : 28u;
+constexpr size_t SURF_GBL_OFF_WWIDTH_       = TT_64 ? 46u : 30u;
+constexpr size_t SURF_GBL_OFF_DDPF_         = TT_64 ? 64u : 40u;
+
+constexpr size_t SURF_MORE_SIZE_            = TT_64 ? 240u : 136u;
+constexpr size_t SURF_MORE_OFF_LPDDLCL_     = TT_64 ? 16u : 8u;
+constexpr size_t SURF_MORE_OFF_SURFHND_     = TT_64 ? 176u : 100u;
+
+constexpr size_t DDHALINFO_SIZE_            = TT_64 ? 528u : 460u;
+constexpr size_t DDHALINFO_OFF_VMIDATA_     = TT_64 ? 32u : 16u;
+constexpr size_t DDHALINFO_OFF_DDCAPS_      = TT_64 ? 120u : 96u;
+constexpr size_t DDHALINFO_OFF_FREQ_        = TT_64 ? 436u : 412u;
+constexpr size_t DDHALINFO_OFF_DWFLAGS_     = TT_64 ? 480u : 436u;
+
+constexpr size_t DDHAL_DDCALLBACKS_SIZE_    = TT_64 ? 88u : 48u;
+constexpr size_t DDHAL_SURFCB_SIZE_         = TT_64 ? 120u : 64u;
+constexpr size_t DDHAL_PALCB_SIZE_          = TT_64 ? 24u : 16u;
+constexpr size_t DDHAL_EXEBUFCB_SIZE_       = TT_64 ? 48u : 28u;
+constexpr size_t VIDMEM_SIZE_               = TT_64 ? 48u : 32u;
+
+constexpr size_t DCISURFACEINFO_SIZE_       = TT_64 ? 88u : 72u;
+constexpr size_t DCIOFFSCREEN_SIZE_         = TT_64 ? 112u : 84u;
+
+constexpr DWORD DDRAWI_DISPLAYDRV_          = 0x00000020u;
+constexpr DWORD DDRAWISURF_HASDC_           = 0x00000080u;
+constexpr DWORD DDHALINFO_ISPRIMARYDISPLAY_ = 0x00000001u;
+constexpr DWORD DDPF_RGB_                   = 0x00000040u;
+constexpr DWORD DDCAPS_BLT_                 = 0x00000040u;
+constexpr DWORD DDCAPS_BLTCOLORFILL_        = 0x04000000u;
+constexpr DWORD DDCAPS_CANBLTSYSMEM_        = 0x08000000u;
+constexpr DWORD DDSCAPS_BACKBUFFER_         = 0x00000004u;
+constexpr DWORD DDSCAPS_FLIP_               = 0x00000010u;
+constexpr DWORD DDSCAPS_OFFSCREENPLAIN_     = 0x00000040u;
+constexpr DWORD DDSCAPS_PRIMARYSURFACE_     = 0x00000200u;
+
+struct DDPIXELFORMAT_ABI_ {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwFourCC;
+    DWORD dwRGBBitCount;
+    DWORD dwRBitMask;
+    DWORD dwGBitMask;
+    DWORD dwBBitMask;
+    DWORD dwRGBAlphaBitMask;
+};
+static_assert(sizeof(DDPIXELFORMAT_ABI_) == 32, "DDPIXELFORMAT size");
+
+struct VIDMEMINFO_ABI_ {
+    ULONG_PTR fpPrimary;
+    DWORD     dwFlags;
+    DWORD     dwDisplayWidth;
+    DWORD     dwDisplayHeight;
+    LONG      lDisplayPitch;
+    DDPIXELFORMAT_ABI_ ddpfDisplay;
+    DWORD     dwOffscreenAlign;
+    DWORD     dwOverlayAlign;
+    DWORD     dwTextureAlign;
+    DWORD     dwZBufferAlign;
+    DWORD     dwAlphaAlign;
+    DWORD     dwNumHeaps;
+    void     *pvmList;
+};
+static_assert(sizeof(VIDMEMINFO_ABI_) == (TT_64 ? 88 : 80), "VIDMEMINFO ABI size");
+
+struct DDCORECAPS_ABI_ {
+    DWORD dwSize;
+    DWORD dwCaps;
+    DWORD dwCaps2;
+    DWORD dwCKeyCaps;
+    DWORD dwFXCaps;
+    DWORD dwFXAlphaCaps;
+    DWORD dwPalCaps;
+    DWORD dwSVCaps;
+    DWORD dwAlpha[6];
+    DWORD dwZBufferBitDepths;
+    DWORD dwVidMemTotal;
+    DWORD dwVidMemFree;
+    DWORD dwMaxVisibleOverlays;
+    DWORD dwCurrVisibleOverlays;
+    DWORD dwNumFourCCCodes;
+    DWORD dwAlign[5];
+    DWORD dwRops[8];
+    DWORD ddsCaps;
+    DWORD dwStretch[6];
+    DWORD dwReserved[3];
+    DWORD dwSVB[3];
+    DWORD dwSVBRops[8];
+    DWORD dwVSB[3];
+    DWORD dwVSBRops[8];
+    DWORD dwSSB[3];
+    DWORD dwSSBRops[8];
+    DWORD dwMaxVideoPorts;
+    DWORD dwCurrVideoPorts;
+    DWORD dwSVBCaps2;
+};
+static_assert(sizeof(DDCORECAPS_ABI_) == 316, "DDCORECAPS size");
+
+struct RGNDATAHEADER_GDI_ {
+    DWORD dwSize;
+    DWORD iType;
+    DWORD nCount;
+    DWORD nRgnSize;
+    RECT  rcBound;
+};
+static_assert(sizeof(RGNDATAHEADER_GDI_) == 32, "RGNDATAHEADER size");
+
+struct METAFILEPICT_GDI_ {
+    LONG    mm;
+    LONG    xExt;
+    LONG    yExt;
+    HGDIOBJ hMF;
+};
+static_assert(sizeof(METAFILEPICT_GDI_) == (TT_64 ? 24 : 16), "METAFILEPICT ABI size");
+
+struct GDI_TABLE_ENTRY_ {
+    void *KernelData;
+    WORD  ProcessId;
+    WORD  Count;
+    WORD  Upper;
+    BYTE  Type;
+    BYTE  Flags;
+    void *UserData;
+};
+static_assert(sizeof(GDI_TABLE_ENTRY_) == (TT_64 ? 24 : 16), "GDI_TABLE_ENTRY ABI size");
+
+struct PALETTEENTRY_GDI_ {
+    BYTE peRed;
+    BYTE peGreen;
+    BYTE peBlue;
+    BYTE peFlags;
+};
+static_assert(sizeof(PALETTEENTRY_GDI_) == 4, "PALETTEENTRY size");
+
+constexpr size_t GDI_QUERY_TABLE_SLOTS_ = 4096u;
+constexpr size_t MAX_DIBV5_BYTES_       = 64u * 1024u * 1024u;
+constexpr size_t MAX_SIDE_MAP_PRUNE_    = 64u;
+constexpr size_t MAX_DD_ATTACHED_       = 256u;
+
+/* ---- Builtin lookup helper ---- */
+template <class F>
+F cached_fn(void **slot, const char *dll, const char *name)
+{
+    return (F)tt_cached_builtin(slot, dll, name);
+}
+
+/* ---- Probe NTSTATUS -> Win32 LastError ---- */
+DWORD nt_probe_to_win32(NTSTATUS st)
+{
+    return (st == ST_ACCESS_VIOLATION_ || st == ST_GUARD_PAGE_) ? ERR_NOACCESS_ : ERROR_INVALID_PARAMETER;
+}
+
+/* ---- Global lock (NEVER nested with gdi_lock(); NEVER held across probes/allocs/callbacks) ---- */
+pthread_mutex_t g_ddi_local_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* ---- Custom handle payload structs ---- */
+struct dd_km_obj {
+    uint64_t gen = 0;
+    int      monitor = 0;
+    DWORD    width = 1920;
+    DWORD    height = 1080;
+    DWORD    bpp = 32;
+    DWORD    refresh = 60;
+    ULONG    last_uniqueness = 0;
+};
+
+struct dd_surf_km_obj {
+    uint64_t gen = 0;
+    HANDLE   hdd = nullptr;
+    bool     primary = false;
+    DWORD    width = 0;
+    DWORD    height = 0;
+    DWORD    bpp = 32;
+    HWND     visrgn_hwnd = nullptr;
+    HDC      active_dc = nullptr;
+    HGDIOBJ  active_bm = nullptr;
+    HGDIOBJ  prev_bm = nullptr;
+    uint32_t texture_handle = 0;
+    bool     dx_handle_claimed = false;
+    std::vector<HANDLE> attached;
+};
+
+struct winwatch_obj {
+    uint64_t gen = 0;
+    HWND     hwnd = nullptr;
+    RECT     last_rect = {};
+    bool     last_visible = false;
+    bool     last_valid = false;
+    ULONG    last_uniq = 0;
+    bool     changed = false;
+};
+
+/* ---- Side-map entries keyed with live const gdi_obj* identity ---- */
+struct dc_cache_entry {
+    const gdi_obj *obj = nullptr;
+    void          *server_attr = nullptr;
+    uint64_t       sync_seq = 0;
+    bool           attrs_dirty = false;
+};
+
+struct obj_assoc_entry {
+    const gdi_obj *obj = nullptr;
+    ULONG_PTR      assoc = 0;
+};
+
+struct tracked_handle_entry {
+    const gdi_obj *obj = nullptr;
+    uint64_t       seq = 0;
+    DWORD          tid = 0;
+};
+
+struct dci_dc_entry {
+    const gdi_obj *obj = nullptr;
+    uint64_t       seq = 0;
+};
+
+std::unordered_map<HDC, dc_cache_entry>            g_dc_cache_state;
+std::unordered_map<HGDIOBJ, obj_assoc_entry>       g_obj_assoc;
+std::unordered_map<HGDIOBJ, tracked_handle_entry>  g_tracked_handles;
+std::unordered_map<HDC, dci_dc_entry>              g_dci_initialized;
+
+uint64_t g_km_gen = 0;
+uint32_t g_tex_handle_seq = 0x1000u;
+uint64_t g_track_seq = 0;
+uint64_t g_dci_seq = 0;
+uint64_t g_dc_sync_seq = 0;
+
+int      g_umpd_sandboxing_enabled = 1;
+int      g_gdi_process_setup_done = 0;
+uint32_t g_gdi_process_setup_count = 0;
+uint32_t g_gdi_shutdown_seq = 0;
+int      g_pstack_connected = 0;
+uint32_t g_pstack_connect_seq = 0;
+HINSTANCE g_gdi32_dll_hinst = nullptr;
+bool      g_gdi32_dll_attached = false;
+
+GDI_TABLE_ENTRY_ *g_query_table_mem = nullptr;
+
+/* ---- Custom object destructors (always run outside g_ddi_local_lock) ---- */
+void destroy_dd_km_obj(void *p)
+{
+    delete static_cast<dd_km_obj *>(p);
+}
+
+void destroy_dd_surf_km_obj(void *p)
+{
+    auto *s = static_cast<dd_surf_km_obj *>(p);
+    if (!s) return;
+    HDC dc = nullptr;
+    HGDIOBJ bm = nullptr;
+    HGDIOBJ prev = nullptr;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        dc = s->active_dc;
+        bm = s->active_bm;
+        prev = s->prev_bm;
+        s->active_dc = nullptr;
+        s->active_bm = nullptr;
+        s->prev_bm = nullptr;
+    }
+    if (dc) {
+        typedef HGDIOBJ (WINAPI *so_t)(HDC, HGDIOBJ);
+        typedef BOOL (WINAPI *ddc_t)(HDC);
+        static void *so_slot, *ddc_slot;
+        auto pSo = cached_fn<so_t>(&so_slot, "gdi32", "SelectObject");
+        auto pDdc = cached_fn<ddc_t>(&ddc_slot, "gdi32", "DeleteDC");
+        if (prev && pSo) pSo(dc, prev);
+        if (pDdc) pDdc(dc);
+    }
+    if (bm) tt_DeleteObject(bm);
+    delete s;
+}
+
+void destroy_winwatch_obj(void *p)
+{
+    delete static_cast<winwatch_obj *>(p);
+}
+
+/* ---- Helper: query current display uniqueness via GdiEntry13 ---- */
+ULONG query_display_uniqueness()
+{
+    typedef ULONG (WINAPI *ge13_t)(void);
+    static void *slot;
+    auto fn = cached_fn<ge13_t>(&slot, "gdi32", "GdiEntry13");
+    return fn ? fn() : 1u;
+}
+
+/* ---- Helper: query monitor geometry safely ---- */
+void query_monitor_mode(int mon, DWORD *w_out, DWORD *h_out, DWORD *bpp_out, DWORD *hz_out)
+{
+    int count = tt_wl_monitor_count();
+    if (mon < 0 || mon >= count) mon = 0;
+    DWORD w = 1920, h = 1080, bpp = 32, hz = 60;
+    if (count > 0) {
+        tt_monitor *m = tt_wl_monitor(mon);
+        if (m) {
+            int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED);
+            int eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+            int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
+            int mw = ew ? ew : (m->logical_w > 0 ? m->logical_w : m->native_w);
+            int mh = eh ? eh : (m->logical_h > 0 ? m->logical_h : m->native_h);
+            if (mw > 0) w = (DWORD)mw;
+            if (mh > 0) h = (DWORD)mh;
+            if (eb > 0) bpp = (DWORD)eb;
+            if (m->refresh_mhz >= 1000) hz = (DWORD)((m->refresh_mhz + 500) / 1000);
+        }
+    }
+    if (w_out) *w_out = w;
+    if (h_out) *h_out = h;
+    if (bpp_out) *bpp_out = bpp;
+    if (hz_out) *hz_out = hz ? hz : 60u;
+}
+
+/* ---- Helper: prune stale GDI handle side-maps without nesting locks ---- */
+template <class K, class V>
+void prune_stale_gdi_map(std::unordered_map<K, V> &map, int expect_type)
+{
+    std::vector<std::pair<K, const gdi_obj *>> snap;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        if (map.size() < MAX_SIDE_MAP_PRUNE_) return;
+        snap.reserve(map.size());
+        for (const auto &kv : map) snap.push_back({ kv.first, kv.second.obj });
+    }
+    std::vector<std::pair<K, const gdi_obj *>> dead;
+    {
+        gdi_guard g;
+        for (const auto &p : snap) {
+            const gdi_obj *live = gdi_get((HGDIOBJ)p.first, expect_type);
+            if (!live || live != p.second) dead.push_back(p);
+        }
+    }
+    if (dead.empty()) return;
+    tt::ScopedLock l(g_ddi_local_lock);
+    for (const auto &p : dead) {
+        auto it = map.find(p.first);
+        if (it != map.end() && it->second.obj == p.second) map.erase(it);
+    }
+}
+
+/* ---- Helper: safe guest BITMAPINFO probe & snapshot (TOCTOU-proof header pinning) ---- */
+bool probe_and_snapshot_bmi(const void *pbmi, UINT usage, std::vector<uint8_t> &snap,
+                            DWORD *err_out)
+{
+    *err_out = ERROR_INVALID_PARAMETER;
+    if (!pbmi || usage > 2u) return false;
+    NTSTATUS pst = ST_SUCCESS_;
+    DWORD bsz = 0;
+    if (!tt_probe_read_val((const DWORD *)pbmi, &bsz, &pst)) {
+        *err_out = nt_probe_to_win32(pst);
+        return false;
+    }
+    size_t table_off = 0;
+    size_t entry_sz = 0;
+    unsigned bpp = 0, clr = 0;
+    DWORD comp = 0;
+    bool is_core = false;
+    WORD core_words[4] = {};
+    BIH hdr = {};
+    if (bsz == 12u) {
+        if (!tt_probe_read_range(pbmi, 12u, &pst)) {
+            *err_out = nt_probe_to_win32(pst);
+            return false;
+        }
+        memcpy(core_words, (const uint8_t *)pbmi + 4, sizeof core_words);
+        bpp = core_words[3];
+        is_core = true;
+        table_off = 12u;
+        entry_sz = (usage == 1u) ? 2u : (usage == 2u) ? 0u : 3u;
+    } else if (bsz >= 40u && bsz <= 4096u) {
+        if (!tt_probe_read_range(pbmi, bsz, &pst)) {
+            *err_out = nt_probe_to_win32(pst);
+            return false;
+        }
+        memcpy(&hdr, pbmi, sizeof hdr);
+        hdr.biSize = bsz;
+        bpp = hdr.biBitCount;
+        comp = hdr.biCompression;
+        clr = hdr.biClrUsed;
+        size_t min_hdr = (comp == 6u) ? 56u : (comp == 3u) ? 52u : 40u;
+        table_off = std::max<size_t>(bsz, min_hdr);
+        entry_sz = (usage == 1u) ? 2u : (usage == 2u) ? 0u : 4u;
+    } else {
+        return false;
+    }
+
+    size_t colors = 0;
+    if (bpp > 0u && bpp <= 8u) {
+        size_t max_c = (size_t)1u << bpp;
+        colors = clr ? std::min<size_t>(clr, max_c) : max_c;
+    }
+    size_t table_bytes = 0, total_bytes = 0;
+    if (!tt::checked_mul(colors, entry_sz, &table_bytes) ||
+        !tt::checked_add(table_off, table_bytes, &total_bytes)) {
+        return false;
+    }
+    if (!tt_probe_read_range(pbmi, total_bytes, &pst)) {
+        *err_out = nt_probe_to_win32(pst);
+        return false;
+    }
+    snap.resize(total_bytes);
+    memcpy(snap.data(), pbmi, total_bytes);
+    if (is_core) {
+        memcpy(snap.data(), &bsz, sizeof bsz);
+        memcpy(snap.data() + 4, core_words, sizeof core_words);
+    } else {
+        memcpy(snap.data(), &hdr, sizeof hdr);
+    }
+    return true;
+}
+
+/* ---- Helper: read/write typed field inside an already-probed guest struct ---- */
+template <class T>
+T read_off(const void *base, size_t off)
+{
+    T v{};
+    memcpy(&v, (const uint8_t *)base + off, sizeof(T));
+    return v;
+}
+
+template <class T>
+void write_off(void *base, size_t off, T v)
+{
+    memcpy((uint8_t *)base + off, &v, sizeof(T));
+}
+
+/* ---- Helper: lookup custom handle with expected kind ---- */
+tt_object *get_custom_obj(HANDLE h, int kind)
+{
+    if (!h) return nullptr;
+    tt_object *o = tt_handle_get(h, TT_OBJ_CUSTOM);
+    if (!o) return nullptr;
+    if (o->u.custom.kind != kind || !o->u.custom.data) {
+        tt_object_release(o);
+        return nullptr;
+    }
+    return o;
+}
+
+/* ---- Helper: create custom handle with destructor ---- */
+HANDLE alloc_custom_obj(int kind, void *data, void (*dtor)(void *))
+{
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) {
+        if (dtor) dtor(data);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    o->u.custom.kind = kind;
+    o->u.custom.data = data;
+    o->u.custom.destroy = dtor;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return h;
+}
+
+/* ---- Helper: check whether a DC supports display gamma ramp (matches gdi_misc.cpp) ---- */
+bool is_display_gamma_dc(HDC hdc)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(hdc);
+    return dc && dc->kind != 4 && dc->kind != 5 && dc->kind != 6 && !dc->print;
+}
+
+/* ---- Helper: query live window rect & visibility safely (no host ptr into user32 probes) ---- */
+bool query_window_state(HWND hwnd, RECT *rc_out, bool *vis_out)
+{
+    if (!hwnd) return false;
+    tt_window *w = tt_window_get(hwnd);
+    if (!w || w->destroyed) return false;
+    if (rc_out) *rc_out = w->rect;
+    if (vis_out) *vis_out = w->visible;
+    return true;
+}
+
+/* ---- Helper: extract live hDD from DDRAWI_DIRECTDRAW_LCL (direct hDD or lpGbl->hDD) ---- */
+bool extract_hdd_from_ddlcl(const void *pDDraw, HANDLE *hdd_out, DWORD *err_out)
+{
+    *hdd_out = nullptr;
+    *err_out = ERROR_INVALID_PARAMETER;
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pDDraw, DD_LCL_SIZE_, &pst)) {
+        *err_out = nt_probe_to_win32(pst);
+        return false;
+    }
+    ULONG_PTR hdd = read_off<ULONG_PTR>(pDDraw, DD_LCL_OFF_HDD_);
+    if (!hdd) {
+        void *lpgbl = read_off<void *>(pDDraw, DD_LCL_OFF_LPGBL_);
+        if (lpgbl) {
+            if (!tt_probe_read_range(lpgbl, DD_GBL_SIZE_, &pst)) {
+                *err_out = nt_probe_to_win32(pst);
+                return false;
+            }
+            hdd = read_off<ULONG_PTR>(lpgbl, DD_GBL_OFF_HDD_);
+        }
+    }
+    *hdd_out = (HANDLE)hdd;
+    return true;
+}
+
+} /* anonymous namespace */
+
+/* ============================================================================
+ * 1. DirectDraw Kernel-Mode Thunk Entries (GdiEntry1..12, 14..16 — 15 exports)
+ * ============================================================================ */
+
+/* GdiEntry1 / DdCreateDirectDrawObject (@8) */
+static WINAPI BOOL tt_GdiEntry1(void *pDirectDrawGlobal, HDC hdc)
+{
+    if (!pDirectDrawGlobal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(pDirectDrawGlobal, DD_GBL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    int mon = 0;
+    if (hdc) {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hdc);
+        if (!dc) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        mon = dc->monitor;
+    }
+    auto *obj = new (std::nothrow) dd_km_obj();
+    if (!obj) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    obj->monitor = mon;
+    query_monitor_mode(mon, &obj->width, &obj->height, &obj->bpp, &obj->refresh);
+    obj->last_uniqueness = query_display_uniqueness();
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        obj->gen = ++g_km_gen;
+    }
+    HANDLE h = alloc_custom_obj(TT_DDRAW_KM_KIND_, obj, destroy_dd_km_obj);
+    if (!h) return FALSE;
+
+    DWORD flags = read_off<DWORD>(pDirectDrawGlobal, DD_GBL_OFF_FLAGS_);
+    write_off<DWORD>(pDirectDrawGlobal, DD_GBL_OFF_FLAGS_, flags | DDRAWI_DISPLAYDRV_);
+    write_off<ULONG_PTR>(pDirectDrawGlobal, DD_GBL_OFF_HDD_, (ULONG_PTR)h);
+    return TRUE;
+}
+
+/* GdiEntry2 / DdQueryDirectDrawObject (@44) */
+static WINAPI BOOL tt_GdiEntry2(void *pDirectDrawGlobal, void *pHalInfo,
+                                void *pDDCallbacks, void *pDDSurfaceCallbacks,
+                                void *pDDPaletteCallbacks, void *pD3dCallbacks,
+                                void *pD3dDriverData, void *pD3dBufferCallbacks,
+                                void *pD3dTextureFormats, DWORD *pdwFourCC,
+                                void *pvmList)
+{
+    (void)pD3dTextureFormats;
+    if (!pDirectDrawGlobal || !pHalInfo) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pDirectDrawGlobal, DD_GBL_SIZE_, &pst) ||
+        !tt_probe_write_range(pHalInfo, DDHALINFO_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    /* Probe all optional guest outputs BEFORE mutating any output buffer */
+    if (pDDCallbacks && !tt_probe_write_range(pDDCallbacks, DDHAL_DDCALLBACKS_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pDDSurfaceCallbacks && !tt_probe_write_range(pDDSurfaceCallbacks, DDHAL_SURFCB_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pDDPaletteCallbacks && !tt_probe_write_range(pDDPaletteCallbacks, DDHAL_PALCB_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pD3dCallbacks && !tt_probe_write_range(pD3dCallbacks, sizeof(DWORD), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pD3dDriverData && !tt_probe_write_range(pD3dDriverData, sizeof(DWORD), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pD3dBufferCallbacks && !tt_probe_write_range(pD3dBufferCallbacks, DDHAL_EXEBUFCB_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pdwFourCC && !tt_probe_write_range(pdwFourCC, sizeof(DWORD), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pvmList && !tt_probe_write_range(pvmList, VIDMEM_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+
+    HANDLE hdd = (HANDLE)read_off<ULONG_PTR>(pDirectDrawGlobal, DD_GBL_OFF_HDD_);
+    tt_object *o = get_custom_obj(hdd, TT_DDRAW_KM_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    DWORD w = 1920, h = 1080, bpp = 32, hz = 60;
+    {
+        auto *km = static_cast<dd_km_obj *>(o->u.custom.data);
+        tt::ScopedLock l(g_ddi_local_lock);
+        w = km->width;
+        h = km->height;
+        bpp = km->bpp;
+        hz = km->refresh;
+    }
+    tt_object_release(o);
+
+    tt_display_adapter ad = {};
+    tt_display_adapter_info(&ad);
+    DWORD vram_total = ad.vram_total > 0 ? (DWORD)std::min<uint64_t>(ad.vram_total, 0x7FFFFFFFull) : (256u * 1024u * 1024u);
+    DWORD vram_used = (DWORD)std::min<uint64_t>(ad.vram_used, vram_total);
+    DWORD vram_free = vram_total - vram_used;
+
+    memset(pHalInfo, 0, DDHALINFO_SIZE_);
+    write_off<DWORD>(pHalInfo, 0, (DWORD)DDHALINFO_SIZE_);
+
+    VIDMEMINFO_ABI_ vmi = {};
+    vmi.dwDisplayWidth = w;
+    vmi.dwDisplayHeight = h;
+    vmi.lDisplayPitch = (LONG)(w * ((bpp + 7u) / 8u));
+    vmi.ddpfDisplay.dwSize = sizeof(DDPIXELFORMAT_ABI_);
+    vmi.ddpfDisplay.dwFlags = DDPF_RGB_;
+    vmi.ddpfDisplay.dwRGBBitCount = bpp;
+    vmi.ddpfDisplay.dwRBitMask = (bpp == 16u) ? 0x0000F800u : 0x00FF0000u;
+    vmi.ddpfDisplay.dwGBitMask = (bpp == 16u) ? 0x000007E0u : 0x0000FF00u;
+    vmi.ddpfDisplay.dwBBitMask = (bpp == 16u) ? 0x0000001Fu : 0x000000FFu;
+    vmi.dwOffscreenAlign = 4u;
+    vmi.dwOverlayAlign = 4u;
+    vmi.dwTextureAlign = 4u;
+    vmi.dwZBufferAlign = 4u;
+    vmi.dwAlphaAlign = 4u;
+    memcpy((uint8_t *)pHalInfo + DDHALINFO_OFF_VMIDATA_, &vmi, sizeof vmi);
+
+    DDCORECAPS_ABI_ caps = {};
+    caps.dwSize = sizeof(DDCORECAPS_ABI_);
+    caps.dwCaps = DDCAPS_BLT_ | DDCAPS_BLTCOLORFILL_ | DDCAPS_CANBLTSYSMEM_;
+    caps.dwVidMemTotal = vram_total;
+    caps.dwVidMemFree = vram_free;
+    caps.ddsCaps = DDSCAPS_OFFSCREENPLAIN_ | DDSCAPS_PRIMARYSURFACE_ | DDSCAPS_FLIP_ | DDSCAPS_BACKBUFFER_;
+    memcpy((uint8_t *)pHalInfo + DDHALINFO_OFF_DDCAPS_, &caps, sizeof caps);
+
+    write_off<DWORD>(pHalInfo, DDHALINFO_OFF_FREQ_, hz);
+    write_off<DWORD>(pHalInfo, DDHALINFO_OFF_DWFLAGS_, DDHALINFO_ISPRIMARYDISPLAY_);
+
+    if (pDDCallbacks) {
+        memset(pDDCallbacks, 0, DDHAL_DDCALLBACKS_SIZE_);
+        write_off<DWORD>(pDDCallbacks, 0, (DWORD)DDHAL_DDCALLBACKS_SIZE_);
+    }
+    if (pDDSurfaceCallbacks) {
+        memset(pDDSurfaceCallbacks, 0, DDHAL_SURFCB_SIZE_);
+        write_off<DWORD>(pDDSurfaceCallbacks, 0, (DWORD)DDHAL_SURFCB_SIZE_);
+    }
+    if (pDDPaletteCallbacks) {
+        memset(pDDPaletteCallbacks, 0, DDHAL_PALCB_SIZE_);
+        write_off<DWORD>(pDDPaletteCallbacks, 0, (DWORD)DDHAL_PALCB_SIZE_);
+    }
+    if (pD3dBufferCallbacks) {
+        memset(pD3dBufferCallbacks, 0, DDHAL_EXEBUFCB_SIZE_);
+        write_off<DWORD>(pD3dBufferCallbacks, 0, (DWORD)DDHAL_EXEBUFCB_SIZE_);
+    }
+    return TRUE;
+}
+
+/* GdiEntry3 / DdDeleteDirectDrawObject (@4) */
+static WINAPI BOOL tt_GdiEntry3(void *pDirectDrawGlobal)
+{
+    if (!pDirectDrawGlobal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(pDirectDrawGlobal, DD_GBL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    HANDLE hdd = (HANDLE)read_off<ULONG_PTR>(pDirectDrawGlobal, DD_GBL_OFF_HDD_);
+    tt_object *o = get_custom_obj(hdd, TT_DDRAW_KM_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    bool closed = tt_handle_close_if(hdd, o);
+    tt_object_release(o);
+    if (!closed) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    write_off<ULONG_PTR>(pDirectDrawGlobal, DD_GBL_OFF_HDD_, 0);
+    return TRUE;
+}
+
+/* GdiEntry4 / DdCreateSurfaceObject (@8) */
+static WINAPI BOOL tt_GdiEntry4(void *pSurfaceLocal, BOOL bPrimarySurface)
+{
+    if (!pSurfaceLocal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(pSurfaceLocal, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+
+    HANDLE hdd = nullptr;
+    DWORD w = 0, h = 0, bpp = 32;
+    void *lpgbl = read_off<void *>(pSurfaceLocal, SURF_LCL_OFF_LPGBL_);
+    if (lpgbl) {
+        if (!tt_probe_read_range(lpgbl, SURF_GBL_SIZE_, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return FALSE;
+        }
+        w = read_off<WORD>(lpgbl, SURF_GBL_OFF_WWIDTH_);
+        h = read_off<WORD>(lpgbl, SURF_GBL_OFF_WHEIGHT_);
+        DDPIXELFORMAT_ABI_ pf = read_off<DDPIXELFORMAT_ABI_>(lpgbl, SURF_GBL_OFF_DDPF_);
+        if (pf.dwRGBBitCount == 8u || pf.dwRGBBitCount == 16u ||
+            pf.dwRGBBitCount == 24u || pf.dwRGBBitCount == 32u) {
+            bpp = pf.dwRGBBitCount;
+        }
+        void *lpdd = read_off<void *>(lpgbl, SURF_GBL_OFF_LPDD_);
+        if (lpdd) {
+            if (!tt_probe_read_range(lpdd, DD_GBL_SIZE_, &pst)) {
+                tt_set_last_error(nt_probe_to_win32(pst));
+                return FALSE;
+            }
+            hdd = (HANDLE)read_off<ULONG_PTR>(lpdd, DD_GBL_OFF_HDD_);
+        }
+    }
+    if (!hdd) {
+        void *lpmore = read_off<void *>(pSurfaceLocal, SURF_LCL_OFF_LPSURFMORE_);
+        if (lpmore) {
+            if (!tt_probe_read_range(lpmore, SURF_MORE_SIZE_, &pst)) {
+                tt_set_last_error(nt_probe_to_win32(pst));
+                return FALSE;
+            }
+            void *lpdd_lcl = read_off<void *>(lpmore, SURF_MORE_OFF_LPDDLCL_);
+            if (lpdd_lcl) {
+                DWORD err = 0;
+                if (!extract_hdd_from_ddlcl(lpdd_lcl, &hdd, &err)) {
+                    tt_set_last_error(err);
+                    return FALSE;
+                }
+            }
+        }
+    }
+    if (w == 0 || h == 0) {
+        DWORD mw = 64, mh = 64;
+        query_monitor_mode(0, &mw, &mh, nullptr, nullptr);
+        if (bPrimarySurface) {
+            if (w == 0) w = mw;
+            if (h == 0) h = mh;
+        } else {
+            if (w == 0) w = 64;
+            if (h == 0) h = 64;
+        }
+    }
+
+    auto *surf = new (std::nothrow) dd_surf_km_obj();
+    if (!surf) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    surf->hdd = hdd;
+    surf->primary = (bPrimarySurface != FALSE);
+    surf->width = w;
+    surf->height = h;
+    surf->bpp = bpp;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        surf->gen = ++g_km_gen;
+        if (!++g_tex_handle_seq) g_tex_handle_seq = 1u;
+        surf->texture_handle = g_tex_handle_seq;
+    }
+
+    HANDLE hs = alloc_custom_obj(TT_DDRAW_SURF_KM_KIND_, surf, destroy_dd_surf_km_obj);
+    if (!hs) return FALSE;
+    write_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDDSURFACE_, (ULONG_PTR)hs);
+    return TRUE;
+}
+
+/* GdiEntry5 / DdDeleteSurfaceObject (@4) */
+static WINAPI BOOL tt_GdiEntry5(void *pSurfaceLocal)
+{
+    if (!pSurfaceLocal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(pSurfaceLocal, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    HANDLE hs = (HANDLE)read_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDDSURFACE_);
+    tt_object *o = get_custom_obj(hs, TT_DDRAW_SURF_KM_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    bool closed = tt_handle_close_if(hs, o);
+    tt_object_release(o);
+    if (!closed) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    write_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDDSURFACE_, 0);
+    write_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDC_, 0);
+    DWORD flags = read_off<DWORD>(pSurfaceLocal, SURF_LCL_OFF_DWFLAGS_);
+    write_off<DWORD>(pSurfaceLocal, SURF_LCL_OFF_DWFLAGS_, flags & ~DDRAWISURF_HASDC_);
+    return TRUE;
+}
+
+/* GdiEntry6 / DdResetVisrgn (@8) */
+static WINAPI BOOL tt_GdiEntry6(void *pSurfaceLocal, HWND hWnd)
+{
+    if (!pSurfaceLocal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pSurfaceLocal, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    HANDLE hs = (HANDLE)read_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDDSURFACE_);
+    tt_object *o = get_custom_obj(hs, TT_DDRAW_SURF_KM_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (hWnd && !query_window_state(hWnd, nullptr, nullptr)) {
+        tt_object_release(o);
+        tt_set_last_error(ERR_INVALID_WINDOW_HANDLE_);
+        return FALSE;
+    }
+    {
+        auto *surf = static_cast<dd_surf_km_obj *>(o->u.custom.data);
+        tt::ScopedLock l(g_ddi_local_lock);
+        surf->visrgn_hwnd = hWnd;
+    }
+    tt_object_release(o);
+    return TRUE;
+}
+
+/* GdiEntry7 / DdGetDC (@8) */
+static WINAPI HDC tt_GdiEntry7(void *pSurfaceLocal, void *pColorTable)
+{
+    if (!pSurfaceLocal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(pSurfaceLocal, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return nullptr;
+    }
+    PALETTEENTRY_GDI_ pal_snap[256] = {};
+    bool has_pal = false;
+    if (pColorTable) {
+        if (!tt_probe_read_range(pColorTable, sizeof pal_snap, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return nullptr;
+        }
+        memcpy(pal_snap, pColorTable, sizeof pal_snap);
+        has_pal = true;
+    }
+
+    HANDLE hs = (HANDLE)read_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDDSURFACE_);
+    tt_object *o = get_custom_obj(hs, TT_DDRAW_SURF_KM_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    auto *surf = static_cast<dd_surf_km_obj *>(o->u.custom.data);
+    HDC existing_dc = nullptr;
+    DWORD w = 64, h = 64, bpp = 32;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        existing_dc = surf->active_dc;
+        w = surf->width;
+        h = surf->height;
+        bpp = surf->bpp;
+    }
+    if (existing_dc) {
+        bool live = false;
+        {
+            gdi_guard g;
+            live = (gdi_get_dc(existing_dc) != nullptr);
+        }
+        if (live) {
+            tt_object_release(o);
+            tt_set_last_error(ERR_BUSY_);
+            return nullptr;
+        }
+        HGDIOBJ stale_bm = nullptr;
+        {
+            tt::ScopedLock l(g_ddi_local_lock);
+            if (surf->active_dc == existing_dc) {
+                stale_bm = surf->active_bm;
+                surf->active_dc = nullptr;
+                surf->active_bm = nullptr;
+                surf->prev_bm = nullptr;
+            }
+        }
+        if (stale_bm) tt_DeleteObject(stale_bm);
+    }
+
+    w = std::clamp<DWORD>(w ? w : 64u, 1u, 8192u);
+    h = std::clamp<DWORD>(h ? h : 64u, 1u, 8192u);
+    if (bpp != 8u && bpp != 16u && bpp != 24u && bpp != 32u) bpp = 32u;
+
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef HGDIOBJ (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    typedef HGDIOBJ (WINAPI *so_t)(HDC, HGDIOBJ);
+    typedef BOOL (WINAPI *ddc_t)(HDC);
+    static void *s_ccdc, *s_cdib, *s_so, *s_ddc;
+    auto pCcdc = cached_fn<ccdc_t>(&s_ccdc, "gdi32", "CreateCompatibleDC");
+    auto pCdib = cached_fn<cdib_t>(&s_cdib, "gdi32", "CreateDIBSection");
+    auto pSo = cached_fn<so_t>(&s_so, "gdi32", "SelectObject");
+    auto pDdc = cached_fn<ddc_t>(&s_ddc, "gdi32", "DeleteDC");
+    if (!pCcdc || !pCdib || !pSo || !pDdc) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+
+    HDC hdc = pCcdc(nullptr);
+    if (!hdc) {
+        tt_object_release(o);
+        return nullptr;
+    }
+
+    /* Build DIB header (top-down) including optional 256-entry RGBQUAD table for 8bpp */
+    std::vector<uint8_t> bmi_buf(sizeof(BIH) + (bpp == 8u ? 256u * 4u : 0u), 0);
+    BIH bih = {};
+    bih.biSize = sizeof(BIH);
+    bih.biWidth = (LONG)w;
+    bih.biHeight = -(LONG)h;
+    bih.biPlanes = 1;
+    bih.biBitCount = (WORD)bpp;
+    bih.biCompression = 0; /* BI_RGB */
+    memcpy(bmi_buf.data(), &bih, sizeof bih);
+    if (bpp == 8u) {
+        uint8_t *rgbq = bmi_buf.data() + sizeof(BIH);
+        for (size_t i = 0; i < 256u; i++) {
+            if (has_pal) {
+                rgbq[i * 4 + 0] = pal_snap[i].peBlue;
+                rgbq[i * 4 + 1] = pal_snap[i].peGreen;
+                rgbq[i * 4 + 2] = pal_snap[i].peRed;
+                rgbq[i * 4 + 3] = 0;
+            } else {
+                rgbq[i * 4 + 0] = (uint8_t)i;
+                rgbq[i * 4 + 1] = (uint8_t)i;
+                rgbq[i * 4 + 2] = (uint8_t)i;
+                rgbq[i * 4 + 3] = 0;
+            }
+        }
+    }
+
+    void *bits = nullptr;
+    HGDIOBJ hbm = pCdib(hdc, bmi_buf.data(), 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0);
+    if (!hbm) {
+        pDdc(hdc);
+        tt_object_release(o);
+        return nullptr;
+    }
+    HGDIOBJ prev_bm = pSo(hdc, hbm);
+
+    bool raced = false;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        if (surf->active_dc != nullptr) {
+            raced = true;
+        } else {
+            surf->active_dc = hdc;
+            surf->active_bm = hbm;
+            surf->prev_bm = prev_bm;
+        }
+    }
+    tt_object_release(o);
+
+    if (raced) {
+        if (prev_bm) pSo(hdc, prev_bm);
+        pDdc(hdc);
+        tt_DeleteObject(hbm);
+        tt_set_last_error(ERR_BUSY_);
+        return nullptr;
+    }
+
+    write_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDC_, (ULONG_PTR)hdc);
+    DWORD flags = read_off<DWORD>(pSurfaceLocal, SURF_LCL_OFF_DWFLAGS_);
+    write_off<DWORD>(pSurfaceLocal, SURF_LCL_OFF_DWFLAGS_, flags | DDRAWISURF_HASDC_);
+    return hdc;
+}
+
+/* GdiEntry8 / DdReleaseDC (@4) */
+static WINAPI BOOL tt_GdiEntry8(void *pSurfaceLocal)
+{
+    if (!pSurfaceLocal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(pSurfaceLocal, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    HANDLE hs = (HANDLE)read_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDDSURFACE_);
+    tt_object *o = get_custom_obj(hs, TT_DDRAW_SURF_KM_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    auto *surf = static_cast<dd_surf_km_obj *>(o->u.custom.data);
+    HDC dc = nullptr;
+    HGDIOBJ bm = nullptr;
+    HGDIOBJ prev = nullptr;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        dc = surf->active_dc;
+        bm = surf->active_bm;
+        prev = surf->prev_bm;
+        surf->active_dc = nullptr;
+        surf->active_bm = nullptr;
+        surf->prev_bm = nullptr;
+    }
+    tt_object_release(o);
+
+    if (!dc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    typedef HGDIOBJ (WINAPI *so_t)(HDC, HGDIOBJ);
+    typedef BOOL (WINAPI *ddc_t)(HDC);
+    static void *s_so, *s_ddc;
+    auto pSo = cached_fn<so_t>(&s_so, "gdi32", "SelectObject");
+    auto pDdc = cached_fn<ddc_t>(&s_ddc, "gdi32", "DeleteDC");
+    if (prev && pSo) pSo(dc, prev);
+    if (pDdc) pDdc(dc);
+    if (bm) tt_DeleteObject(bm);
+
+    write_off<ULONG_PTR>(pSurfaceLocal, SURF_LCL_OFF_HDC_, 0);
+    DWORD flags = read_off<DWORD>(pSurfaceLocal, SURF_LCL_OFF_DWFLAGS_);
+    write_off<DWORD>(pSurfaceLocal, SURF_LCL_OFF_DWFLAGS_, flags & ~DDRAWISURF_HASDC_);
+    return TRUE;
+}
+
+/* GdiEntry9 / DdCreateDIBSection (@24) */
+static WINAPI HGDIOBJ tt_GdiEntry9(HDC hdc, const void *pbmi, UINT iUsage,
+                                   void **ppvBits, HANDLE hSectionApp, DWORD dwOffset)
+{
+    NTSTATUS pst = ST_SUCCESS_;
+    if (ppvBits && !tt_probe_write_range(ppvBits, sizeof(void *), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return nullptr;
+    }
+    std::vector<uint8_t> snap;
+    DWORD err = ERROR_INVALID_PARAMETER;
+    if (!probe_and_snapshot_bmi(pbmi, iUsage, snap, &err)) {
+        if (ppvBits) *ppvBits = nullptr;
+        tt_set_last_error(err);
+        return nullptr;
+    }
+    if (hdc) {
+        gdi_guard g;
+        if (!gdi_get_dc(hdc)) {
+            if (ppvBits) *ppvBits = nullptr;
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+    }
+    typedef HGDIOBJ (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    static void *s_cdib;
+    auto pCdib = cached_fn<cdib_t>(&s_cdib, "gdi32", "CreateDIBSection");
+    if (!pCdib) {
+        if (ppvBits) *ppvBits = nullptr;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    void *bits_out = nullptr;
+    HGDIOBJ hbm = pCdib(hdc, snap.data(), iUsage, &bits_out, hSectionApp, dwOffset);
+    if (ppvBits) *ppvBits = hbm ? bits_out : nullptr;
+    return hbm;
+}
+
+/* GdiEntry10 / DdReenableDirectDrawObject (@8) */
+static WINAPI BOOL tt_GdiEntry10(void *pDirectDrawGlobal, BOOL *pbNewMode)
+{
+    if (!pDirectDrawGlobal) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pDirectDrawGlobal, DD_GBL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pbNewMode && !tt_probe_write_range(pbNewMode, sizeof(BOOL), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    HANDLE hdd = (HANDLE)read_off<ULONG_PTR>(pDirectDrawGlobal, DD_GBL_OFF_HDD_);
+    tt_object *o = get_custom_obj(hdd, TT_DDRAW_KM_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    auto *km = static_cast<dd_km_obj *>(o->u.custom.data);
+    int mon = 0;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        mon = km->monitor;
+    }
+    DWORD cur_w = 0, cur_h = 0, cur_bpp = 0, cur_hz = 0;
+    query_monitor_mode(mon, &cur_w, &cur_h, &cur_bpp, &cur_hz);
+    ULONG cur_uniq = query_display_uniqueness();
+
+    bool changed = false;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        if (cur_uniq != km->last_uniqueness || cur_w != km->width ||
+            cur_h != km->height || cur_bpp != km->bpp) {
+            changed = true;
+            km->last_uniqueness = cur_uniq;
+            km->width = cur_w;
+            km->height = cur_h;
+            km->bpp = cur_bpp;
+            km->refresh = cur_hz;
+        }
+    }
+    tt_object_release(o);
+    if (pbNewMode) *pbNewMode = changed ? TRUE : FALSE;
+    return TRUE;
+}
+
+/* GdiEntry11 / DdAttachSurface (@8) */
+static WINAPI BOOL tt_GdiEntry11(void *pSurfaceFrom, void *pSurfaceTo)
+{
+    if (!pSurfaceFrom || !pSurfaceTo) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pSurfaceFrom, SURF_LCL_SIZE_, &pst) ||
+        !tt_probe_read_range(pSurfaceTo, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    HANDLE hfrom = (HANDLE)read_off<ULONG_PTR>(pSurfaceFrom, SURF_LCL_OFF_HDDSURFACE_);
+    HANDLE hto = (HANDLE)read_off<ULONG_PTR>(pSurfaceTo, SURF_LCL_OFF_HDDSURFACE_);
+    if (!hfrom || !hto || hfrom == hto) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_object *ofrom = get_custom_obj(hfrom, TT_DDRAW_SURF_KM_KIND_);
+    if (!ofrom) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt_object *oto = get_custom_obj(hto, TT_DDRAW_SURF_KM_KIND_);
+    if (!oto) {
+        tt_object_release(ofrom);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    auto *sfrom = static_cast<dd_surf_km_obj *>(ofrom->u.custom.data);
+    bool ok = true;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        if (std::find(sfrom->attached.begin(), sfrom->attached.end(), hto) == sfrom->attached.end()) {
+            if (sfrom->attached.size() >= MAX_DD_ATTACHED_) {
+                ok = false;
+            } else {
+                sfrom->attached.push_back(hto);
+            }
+        }
+    }
+    tt_object_release(oto);
+    tt_object_release(ofrom);
+    if (!ok) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* GdiEntry12 / DdUnattachSurface (@8) */
+static WINAPI void tt_GdiEntry12(void *pSurface, void *pSurfaceAttached)
+{
+    if (!pSurface || !pSurfaceAttached) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pSurface, SURF_LCL_SIZE_, &pst) ||
+        !tt_probe_read_range(pSurfaceAttached, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return;
+    }
+    HANDLE hs = (HANDLE)read_off<ULONG_PTR>(pSurface, SURF_LCL_OFF_HDDSURFACE_);
+    HANDLE hatt = (HANDLE)read_off<ULONG_PTR>(pSurfaceAttached, SURF_LCL_OFF_HDDSURFACE_);
+    tt_object *os = get_custom_obj(hs, TT_DDRAW_SURF_KM_KIND_);
+    if (!os) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return;
+    }
+    auto *surf = static_cast<dd_surf_km_obj *>(os->u.custom.data);
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        auto it = std::find(surf->attached.begin(), surf->attached.end(), hatt);
+        if (it != surf->attached.end()) surf->attached.erase(it);
+    }
+    tt_object_release(os);
+}
+
+/* GdiEntry14 / DdGetDxHandle (@12) */
+static WINAPI HANDLE tt_GdiEntry14(void *pDDraw, void *pSurface, BOOL bRelease)
+{
+    if (!pDDraw && !pSurface) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (pSurface) {
+        if (!tt_probe_read_range(pSurface, SURF_LCL_SIZE_, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return nullptr;
+        }
+        if (pDDraw && !tt_probe_read_range(pDDraw, DD_LCL_SIZE_, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return nullptr;
+        }
+        HANDLE hs = (HANDLE)read_off<ULONG_PTR>(pSurface, SURF_LCL_OFF_HDDSURFACE_);
+        tt_object *os = get_custom_obj(hs, TT_DDRAW_SURF_KM_KIND_);
+        if (!os) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        auto *surf = static_cast<dd_surf_km_obj *>(os->u.custom.data);
+        {
+            tt::ScopedLock l(g_ddi_local_lock);
+            surf->dx_handle_claimed = (bRelease == FALSE);
+        }
+        tt_object_release(os);
+        return bRelease ? nullptr : hs;
+    }
+
+    HANDLE hdd = nullptr;
+    DWORD err = 0;
+    if (!extract_hdd_from_ddlcl(pDDraw, &hdd, &err)) {
+        tt_set_last_error(err);
+        return nullptr;
+    }
+    tt_object *od = get_custom_obj(hdd, TT_DDRAW_KM_KIND_);
+    if (!od) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    tt_object_release(od);
+    return bRelease ? nullptr : hdd;
+}
+
+/* GdiEntry15 / DdSetGammaRamp (@12) */
+static WINAPI BOOL tt_GdiEntry15(void *pDDraw, HDC hdc, void *lpGammaRamp)
+{
+    if (!lpGammaRamp) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(lpGammaRamp, 3u * 256u * sizeof(WORD), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return FALSE;
+    }
+    if (pDDraw) {
+        HANDLE hdd = nullptr;
+        DWORD err = 0;
+        if (!extract_hdd_from_ddlcl(pDDraw, &hdd, &err)) {
+            tt_set_last_error(err);
+            return FALSE;
+        }
+        if (hdd) {
+            tt_object *od = get_custom_obj(hdd, TT_DDRAW_KM_KIND_);
+            if (!od) {
+                tt_set_last_error(ERROR_INVALID_HANDLE);
+                return FALSE;
+            }
+            tt_object_release(od);
+        }
+    }
+    if (hdc && !is_display_gamma_dc(hdc)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WORD ramp[3 * 256];
+    memcpy(ramp, lpGammaRamp, sizeof ramp);
+    for (int i = 0; i < 3 * 256; i++) {
+        if ((ramp[i] >> 8) != (i & 255)) {
+            tt_set_last_error(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+/* GdiEntry16 / DdSwapTextureHandles (@12) */
+static WINAPI DWORD tt_GdiEntry16(void *pDDraw, void *pDDSLcl1, void *pDDSLcl2)
+{
+    if (!pDDSLcl1 || !pDDSLcl2) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pDDSLcl1, SURF_LCL_SIZE_, &pst) ||
+        !tt_probe_read_range(pDDSLcl2, SURF_LCL_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return 0;
+    }
+    if (pDDraw) {
+        HANDLE hdd = nullptr;
+        DWORD err = 0;
+        if (!extract_hdd_from_ddlcl(pDDraw, &hdd, &err)) {
+            tt_set_last_error(err);
+            return 0;
+        }
+        if (hdd) {
+            tt_object *od = get_custom_obj(hdd, TT_DDRAW_KM_KIND_);
+            if (!od) {
+                tt_set_last_error(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            tt_object_release(od);
+        }
+    }
+
+    void *more1 = read_off<void *>(pDDSLcl1, SURF_LCL_OFF_LPSURFMORE_);
+    void *more2 = read_off<void *>(pDDSLcl2, SURF_LCL_OFF_LPSURFMORE_);
+    if (more1 && more2) {
+        if (!tt_probe_write_range(more1, SURF_MORE_SIZE_, &pst) ||
+            !tt_probe_write_range(more2, SURF_MORE_SIZE_, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return 0;
+        }
+    }
+
+    HANDLE hs1 = (HANDLE)read_off<ULONG_PTR>(pDDSLcl1, SURF_LCL_OFF_HDDSURFACE_);
+    HANDLE hs2 = (HANDLE)read_off<ULONG_PTR>(pDDSLcl2, SURF_LCL_OFF_HDDSURFACE_);
+    tt_object *o1 = get_custom_obj(hs1, TT_DDRAW_SURF_KM_KIND_);
+    if (!o1) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    tt_object *o2 = get_custom_obj(hs2, TT_DDRAW_SURF_KM_KIND_);
+    if (!o2) {
+        tt_object_release(o1);
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    {
+        auto *s1 = static_cast<dd_surf_km_obj *>(o1->u.custom.data);
+        auto *s2 = static_cast<dd_surf_km_obj *>(o2->u.custom.data);
+        tt::ScopedLock l(g_ddi_local_lock);
+        std::swap(s1->texture_handle, s2->texture_handle);
+    }
+    tt_object_release(o2);
+    tt_object_release(o1);
+
+    if (more1 && more2 && more1 != more2) {
+        DWORD h1 = read_off<DWORD>(more1, SURF_MORE_OFF_SURFHND_);
+        DWORD h2 = read_off<DWORD>(more2, SURF_MORE_OFF_SURFHND_);
+        write_off<DWORD>(more1, SURF_MORE_OFF_SURFHND_, h2);
+        write_off<DWORD>(more2, SURF_MORE_OFF_SURFHND_, h1);
+    }
+    return 1u;
+}
+
+/* ============================================================================
+ * 2. DCI Surface & WinWatch Legacy APIs (15 exports)
+ * ============================================================================ */
+
+/* GdiDciInitialize (@4) */
+static WINAPI BOOL tt_GdiDciInitialize(HDC hdc)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    const gdi_obj *dc_obj = nullptr;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hdc);
+        if (!dc || dc->kind == 4 || dc->kind == 5 || dc->kind == 6 || dc->print) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        dc_obj = dc;
+    }
+    prune_stale_gdi_map(g_dci_initialized, G_DC);
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_dci_initialized[hdc] = { dc_obj, ++g_dci_seq };
+    }
+    return TRUE;
+}
+
+/* GdiDciCreatePrimarySurface (@8) */
+static WINAPI int tt_GdiDciCreatePrimarySurface(HDC hdc, void **lplpSurface)
+{
+    if (!lplpSurface) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(lplpSurface, sizeof(void *), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    *lplpSurface = nullptr;
+    if (!is_display_gamma_dc(hdc)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return DCI_FAIL_GENERIC_;
+    }
+    /* Direct framebuffer mapping is unavailable under composited display (Windows Vista+/DWM) */
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+/* GdiDciCreateOffscreenSurface (@40) */
+static WINAPI int tt_GdiDciCreateOffscreenSurface(HDC hdc, DWORD dwCompression,
+                                                  DWORD dwRedMask, DWORD dwGreenMask,
+                                                  DWORD dwBlueMask, DWORD dwWidth,
+                                                  DWORD dwHeight, DWORD dwDCICaps,
+                                                  DWORD dwBitCount, void **lplpSurface)
+{
+    (void)dwCompression; (void)dwRedMask; (void)dwGreenMask; (void)dwBlueMask; (void)dwDCICaps;
+    if (!lplpSurface) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(lplpSurface, sizeof(void *), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    *lplpSurface = nullptr;
+    if (!is_display_gamma_dc(hdc)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return DCI_FAIL_GENERIC_;
+    }
+    if (dwWidth == 0 || dwHeight == 0) return DCI_ERR_INVALIDRECT_;
+    if (dwBitCount != 8u && dwBitCount != 16u && dwBitCount != 24u && dwBitCount != 32u) {
+        return DCI_ERR_UNSUPPORTEDFORMAT_;
+    }
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+/* GdiDciCreateOverlaySurface (@12) */
+static WINAPI int tt_GdiDciCreateOverlaySurface(HDC hdc, void *lpOffscreenSurf, void **lplpSurface)
+{
+    if (!lplpSurface) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_write_range(lplpSurface, sizeof(void *), &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    if (lpOffscreenSurf && !tt_probe_read_range(lpOffscreenSurf, DCISURFACEINFO_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    *lplpSurface = nullptr;
+    if (!is_display_gamma_dc(hdc)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return DCI_FAIL_GENERIC_;
+    }
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+/* GdiDciDestroySurface (@4) */
+static WINAPI void tt_GdiDciDestroySurface(void *pdci)
+{
+    if (!pdci) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    DWORD sz = 0;
+    if (!tt_probe_read_val((const DWORD *)pdci, &sz, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return;
+    }
+    if (sz < DCISURFACEINFO_SIZE_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    }
+}
+
+/* GdiDciBeginAccess (@20) */
+static WINAPI int tt_GdiDciBeginAccess(void *pdci, int x, int y, int dx, int dy)
+{
+    (void)x; (void)y;
+    if (!pdci) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pdci, DCISURFACEINFO_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    DWORD sz = read_off<DWORD>(pdci, 0);
+    if (sz < DCISURFACEINFO_SIZE_) return DCI_FAIL_INVALIDSURFACE_;
+    if (dx <= 0 || dy <= 0) return DCI_ERR_INVALIDRECT_;
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+/* GdiDciEndAccess (@4) */
+static WINAPI void tt_GdiDciEndAccess(void *pdci)
+{
+    if (!pdci) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    DWORD sz = 0;
+    if (!tt_probe_read_val((const DWORD *)pdci, &sz, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return;
+    }
+    if (sz < DCISURFACEINFO_SIZE_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    }
+}
+
+/* GdiDciDrawSurface (@4) */
+static WINAPI int tt_GdiDciDrawSurface(void *pdci)
+{
+    if (!pdci) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pdci, DCIOFFSCREEN_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    DWORD sz = read_off<DWORD>(pdci, 0);
+    if (sz < DCISURFACEINFO_SIZE_) return DCI_FAIL_INVALIDSURFACE_;
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+/* GdiDciEnumSurface (@20) */
+static WINAPI int tt_GdiDciEnumSurface(HDC hdc, RECT *lprDst, RECT *lprSrc,
+                                       void *lpFnCallback, void *lpContext)
+{
+    (void)lpContext;
+    if (!hdc || !lpFnCallback) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    RECT dst = {}, src = {};
+    if (lprDst) {
+        if (!tt_probe_read_val(lprDst, &dst, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return DCI_FAIL_GENERIC_;
+        }
+        if (dst.right < dst.left || dst.bottom < dst.top) return DCI_ERR_INVALIDRECT_;
+    }
+    if (lprSrc) {
+        if (!tt_probe_read_val(lprSrc, &src, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return DCI_FAIL_GENERIC_;
+        }
+        if (src.right < src.left || src.bottom < src.top) return DCI_ERR_INVALIDRECT_;
+    }
+    if (!is_display_gamma_dc(hdc)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return DCI_FAIL_GENERIC_;
+    }
+    return DCI_OK_;
+}
+
+/* GdiDciSetClipList (@8) */
+static WINAPI int tt_GdiDciSetClipList(void *pdci, void *prd)
+{
+    if (!pdci) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(pdci, DCIOFFSCREEN_SIZE_, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    DWORD sz = read_off<DWORD>(pdci, 0);
+    if (sz < DCISURFACEINFO_SIZE_) return DCI_FAIL_INVALIDSURFACE_;
+    if (prd) {
+        RGNDATAHEADER_GDI_ rdh = {};
+        if (!tt_probe_read_val((const RGNDATAHEADER_GDI_ *)prd, &rdh, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return DCI_ERR_INVALIDCLIPLIST_;
+        }
+        if (rdh.dwSize != sizeof(RGNDATAHEADER_GDI_) || rdh.iType != 1u /* RDH_RECTANGLES */) {
+            return DCI_ERR_INVALIDCLIPLIST_;
+        }
+    }
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+/* GdiDciSetDestination (@12) */
+static WINAPI int tt_GdiDciSetDestination(void *pdci, RECT *dst, RECT *src)
+{
+    if (!pdci || !dst || !src) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return DCI_FAIL_GENERIC_;
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    RECT rdst = {}, rsrc = {};
+    if (!tt_probe_read_range(pdci, DCIOFFSCREEN_SIZE_, &pst) ||
+        !tt_probe_read_val(dst, &rdst, &pst) ||
+        !tt_probe_read_val(src, &rsrc, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return DCI_FAIL_GENERIC_;
+    }
+    DWORD sz = read_off<DWORD>(pdci, 0);
+    if (sz < DCISURFACEINFO_SIZE_) return DCI_FAIL_INVALIDSURFACE_;
+    if (rdst.right < rdst.left || rdst.bottom < rdst.top ||
+        rsrc.right < rsrc.left || rsrc.bottom < rsrc.top) {
+        return DCI_ERR_INVALIDRECT_;
+    }
+    return DCI_FAIL_UNSUPPORTED_;
+}
+
+/* GdiWinWatchOpen (@4) */
+static WINAPI HANDLE tt_GdiWinWatchOpen(HWND hwnd)
+{
+    RECT rc = {};
+    bool vis = false;
+    if (!query_window_state(hwnd, &rc, &vis)) {
+        tt_set_last_error(ERR_INVALID_WINDOW_HANDLE_);
+        return nullptr;
+    }
+    auto *w = new (std::nothrow) winwatch_obj();
+    if (!w) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    w->hwnd = hwnd;
+    w->last_rect = rc;
+    w->last_visible = vis;
+    w->last_valid = true;
+    w->last_uniq = query_display_uniqueness();
+    w->changed = false;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        w->gen = ++g_km_gen;
+    }
+    return alloc_custom_obj(TT_WINWATCH_KIND_, w, destroy_winwatch_obj);
+}
+
+/* GdiWinWatchClose (@4) */
+static WINAPI void tt_GdiWinWatchClose(HANDLE hWW)
+{
+    tt_object *o = get_custom_obj(hWW, TT_WINWATCH_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return;
+    }
+    tt_handle_close_if(hWW, o);
+    tt_object_release(o);
+}
+
+/* GdiWinWatchDidStatusChange (@4) */
+static WINAPI BOOL tt_GdiWinWatchDidStatusChange(HANDLE hWW)
+{
+    tt_object *o = get_custom_obj(hWW, TT_WINWATCH_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    auto *w = static_cast<winwatch_obj *>(o->u.custom.data);
+    HWND hwnd = nullptr;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        hwnd = w->hwnd;
+    }
+    RECT cur_rc = {};
+    bool cur_vis = false;
+    bool cur_valid = query_window_state(hwnd, &cur_rc, &cur_vis);
+    ULONG cur_uniq = query_display_uniqueness();
+
+    BOOL changed = FALSE;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        if (w->changed ||
+            w->last_valid != cur_valid ||
+            w->last_visible != cur_vis ||
+            w->last_uniq != cur_uniq ||
+            memcmp(&w->last_rect, &cur_rc, sizeof(RECT)) != 0) {
+            changed = TRUE;
+            w->last_valid = cur_valid;
+            w->last_visible = cur_vis;
+            w->last_rect = cur_rc;
+            w->last_uniq = cur_uniq;
+            w->changed = false;
+        }
+    }
+    tt_object_release(o);
+    return changed;
+}
+
+/* GdiWinWatchGetClipList (@16) */
+static WINAPI UINT tt_GdiWinWatchGetClipList(HANDLE hWW, RECT *prc, UINT size, void *prd)
+{
+    NTSTATUS pst = ST_SUCCESS_;
+    RECT clip_in = {};
+    bool has_clip = false;
+    if (prc) {
+        if (!tt_probe_read_val(prc, &clip_in, &pst)) {
+            tt_set_last_error(nt_probe_to_win32(pst));
+            return 0;
+        }
+        has_clip = true;
+    }
+    tt_object *o = get_custom_obj(hWW, TT_WINWATCH_KIND_);
+    if (!o) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    auto *w = static_cast<winwatch_obj *>(o->u.custom.data);
+    HWND hwnd = nullptr;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        hwnd = w->hwnd;
+    }
+    RECT wr = {};
+    bool vis = false;
+    bool valid = query_window_state(hwnd, &wr, &vis);
+    ULONG cur_uniq = query_display_uniqueness();
+    if (!valid) {
+        tt_object_release(o);
+        tt_set_last_error(ERR_INVALID_WINDOW_HANDLE_);
+        return 0;
+    }
+
+    RECT eff = wr;
+    if (has_clip) {
+        eff.left = std::max(eff.left, clip_in.left);
+        eff.top = std::max(eff.top, clip_in.top);
+        eff.right = std::min(eff.right, clip_in.right);
+        eff.bottom = std::min(eff.bottom, clip_in.bottom);
+    }
+    bool non_empty = vis && (eff.right > eff.left) && (eff.bottom > eff.top);
+    UINT need = (UINT)(sizeof(RGNDATAHEADER_GDI_) + (non_empty ? sizeof(RECT) : 0u));
+
+    if (!prd || size == 0u) {
+        tt_object_release(o);
+        return need;
+    }
+    if (size < need) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if (!tt_probe_write_range(prd, need, &pst)) {
+        tt_object_release(o);
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return 0;
+    }
+
+    RGNDATAHEADER_GDI_ hdr = {};
+    hdr.dwSize = sizeof(RGNDATAHEADER_GDI_);
+    hdr.iType = 1u; /* RDH_RECTANGLES */
+    hdr.nCount = non_empty ? 1u : 0u;
+    hdr.nRgnSize = non_empty ? (DWORD)sizeof(RECT) : 0u;
+    hdr.rcBound = non_empty ? eff : RECT{ 0, 0, 0, 0 };
+    memcpy(prd, &hdr, sizeof hdr);
+    if (non_empty) memcpy((uint8_t *)prd + sizeof hdr, &eff, sizeof eff);
+
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        w->last_rect = wr;
+        w->last_visible = vis;
+        w->last_valid = true;
+        w->last_uniq = cur_uniq;
+        w->changed = false;
+    }
+    tt_object_release(o);
+    return need;
+}
+
+/* ============================================================================
+ * 3. Client-Side Local Handle Conversion / Cache Helpers (26 exports)
+ * ============================================================================ */
+
+static HGDIOBJ validate_gdi_handle_type(HGDIOBJ h, int type)
+{
+    if (!h) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    gdi_guard g;
+    if (!gdi_get(h, type)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    return h;
+}
+
+/* GdiConvertBitmap (@4) */
+static WINAPI HGDIOBJ tt_GdiConvertBitmap(HGDIOBJ hbm)
+{
+    return validate_gdi_handle_type(hbm, G_BITMAP);
+}
+
+/* GdiConvertBrush (@4) */
+static WINAPI HGDIOBJ tt_GdiConvertBrush(HGDIOBJ hbr)
+{
+    return validate_gdi_handle_type(hbr, G_BRUSH);
+}
+
+/* GdiConvertDC (@4) */
+static WINAPI HDC tt_GdiConvertDC(HDC hdc)
+{
+    return (HDC)validate_gdi_handle_type((HGDIOBJ)hdc, G_DC);
+}
+
+/* GdiConvertAndCheckDC (@4) */
+static WINAPI HDC tt_GdiConvertAndCheckDC(HDC hdc)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    const gdi_obj *dc_obj = nullptr;
+    bool dirty = false;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hdc);
+        if (!dc || dc->doomed) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        dc_obj = dc;
+        dirty = dc->has_dirty;
+    }
+    if (dirty) {
+        typedef BOOL (WINAPI *gf_t)(void);
+        static void *slot;
+        auto fn = cached_fn<gf_t>(&slot, "gdi32", "GdiFlush");
+        if (fn) fn();
+    }
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        auto it = g_dc_cache_state.find(hdc);
+        if (it != g_dc_cache_state.end() && it->second.obj == dc_obj) {
+            it->second.attrs_dirty = false;
+        }
+    }
+    return hdc;
+}
+
+/* GdiConvertFont (@4) */
+static WINAPI HGDIOBJ tt_GdiConvertFont(HGDIOBJ hfont)
+{
+    return validate_gdi_handle_type(hfont, G_FONT);
+}
+
+/* GdiConvertPalette (@4) */
+static WINAPI HGDIOBJ tt_GdiConvertPalette(HGDIOBJ hpal)
+{
+    return validate_gdi_handle_type(hpal, G_PAL);
+}
+
+/* GdiConvertRegion (@4) */
+static WINAPI HGDIOBJ tt_GdiConvertRegion(HGDIOBJ hrgn)
+{
+    return validate_gdi_handle_type(hrgn, G_REGION);
+}
+
+/* GdiConvertEnhMetaFile (@4) */
+static WINAPI HGDIOBJ tt_GdiConvertEnhMetaFile(HGDIOBJ hemf)
+{
+    return validate_gdi_handle_type(hemf, G_ENHMETAFILE);
+}
+
+/* GdiConvertMetaFilePict (@4) */
+static WINAPI HANDLE tt_GdiConvertMetaFilePict(HANDLE hmf)
+{
+    if (!hmf) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    {
+        gdi_guard g;
+        if (gdi_get((HGDIOBJ)hmf, G_METAFILE)) return hmf;
+    }
+    typedef SIZE_T (WINAPI *gsz_t)(HANDLE);
+    typedef void *(WINAPI *glk_t)(HANDLE);
+    typedef BOOL (WINAPI *gul_t)(HANDLE);
+    static void *s_gsz, *s_glk, *s_gul;
+    auto pGsz = cached_fn<gsz_t>(&s_gsz, "kernel32", "GlobalSize");
+    auto pGlk = cached_fn<glk_t>(&s_glk, "kernel32", "GlobalLock");
+    auto pGul = cached_fn<gul_t>(&s_gul, "kernel32", "GlobalUnlock");
+    if (!pGsz || !pGlk || !pGul) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    SIZE_T sz = pGsz(hmf);
+    if (sz < sizeof(METAFILEPICT_GDI_)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    void *ptr = pGlk(hmf);
+    if (!ptr) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    METAFILEPICT_GDI_ mfp = {};
+    memcpy(&mfp, ptr, sizeof mfp);
+    pGul(hmf);
+
+    bool ok = false;
+    {
+        gdi_guard g;
+        ok = (mfp.hMF && gdi_get(mfp.hMF, G_METAFILE) != nullptr);
+    }
+    if (!ok) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    return hmf;
+}
+
+/* GdiConvertBitmapV5 (@16) — MS15-072 overflow-safe CF_DIBV5 -> CF_DIB / CF_DIBV5 / CF_BITMAP */
+static WINAPI HANDLE tt_GdiConvertBitmapV5(const void *lpBits, DWORD cbBits,
+                                           HANDLE hPal, DWORD iFormat)
+{
+    if (!lpBits || cbBits < 40u || cbBits > MAX_DIBV5_BYTES_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (iFormat != CF_BITMAP_ && iFormat != CF_DIB_ && iFormat != CF_DIBV5_) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (hPal) {
+        gdi_guard g;
+        if (!gdi_get((HGDIOBJ)hPal, G_PAL)) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+    }
+    NTSTATUS pst = ST_SUCCESS_;
+    if (!tt_probe_read_range(lpBits, cbBits, &pst)) {
+        tt_set_last_error(nt_probe_to_win32(pst));
+        return nullptr;
+    }
+    /* Single guest snapshot — zero TOCTOU */
+    std::vector<uint8_t> src(cbBits);
+    memcpy(src.data(), lpBits, cbBits);
+
+    BIH hdr = {};
+    memcpy(&hdr, src.data(), sizeof hdr);
+    if (hdr.biSize < 40u || hdr.biSize > cbBits || hdr.biSize > 4096u) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+    if (hdr.biWidth <= 0 || hdr.biWidth > 32768 ||
+        hdr.biHeight == 0 || hdr.biHeight == INT32_MIN) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+    uint32_t abs_h = (uint32_t)(hdr.biHeight < 0 ? -(int64_t)hdr.biHeight : (int64_t)hdr.biHeight);
+    if (abs_h == 0u || abs_h > 32768u || hdr.biPlanes != 1u) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+    if (hdr.biBitCount != 1u && hdr.biBitCount != 4u && hdr.biBitCount != 8u &&
+        hdr.biBitCount != 16u && hdr.biBitCount != 24u && hdr.biBitCount != 32u) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+    if (hdr.biCompression != 0u /* BI_RGB */ &&
+        hdr.biCompression != 3u /* BI_BITFIELDS */ &&
+        hdr.biCompression != 6u /* BI_ALPHABITFIELDS */) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+
+    size_t src_masks_bytes = 0;
+    DWORD masks[4] = { 0, 0, 0, 0 };
+    bool has_bitfields = (hdr.biCompression == 3u || hdr.biCompression == 6u);
+    if (hdr.biSize == 40u) {
+        if (hdr.biCompression == 3u) src_masks_bytes = 12u;
+        else if (hdr.biCompression == 6u) src_masks_bytes = 16u;
+        if (src_masks_bytes > 0u) {
+            if (cbBits - 40u < src_masks_bytes) {
+                tt_set_last_error(ERR_INVALID_DATA_);
+                return nullptr;
+            }
+            memcpy(masks, src.data() + 40u, src_masks_bytes);
+        }
+    } else if (has_bitfields && hdr.biSize >= 52u) {
+        memcpy(masks, src.data() + 40u, hdr.biSize >= 56u ? 16u : 12u);
+    }
+    if (has_bitfields && (!masks[0] || !masks[1] || !masks[2])) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+
+    size_t colors = 0;
+    if (hdr.biBitCount <= 8u) {
+        size_t max_c = (size_t)1u << hdr.biBitCount;
+        colors = hdr.biClrUsed ? std::min<size_t>(hdr.biClrUsed, max_c) : max_c;
+    } else if (hdr.biClrUsed > 0u) {
+        colors = std::min<size_t>(hdr.biClrUsed, 256u);
+    }
+
+    size_t table_off = 0, table_bytes = 0, bits_off = 0;
+    if (!tt::checked_add((size_t)hdr.biSize, src_masks_bytes, &table_off) ||
+        !tt::checked_mul(colors, (size_t)4u, &table_bytes) ||
+        !tt::checked_add(table_off, table_bytes, &bits_off) ||
+        bits_off > src.size()) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+
+    uint64_t row_bits = (uint64_t)(uint32_t)hdr.biWidth * (uint64_t)hdr.biBitCount;
+    uint64_t stride64 = ((row_bits + 31u) / 32u) * 4u;
+    uint64_t img64 = stride64 * (uint64_t)abs_h;
+    if (img64 == 0u || img64 > MAX_DIBV5_BYTES_ || (uint64_t)(src.size() - bits_off) < img64) {
+        tt_set_last_error(ERR_INVALID_DATA_);
+        return nullptr;
+    }
+    size_t img_bytes = (size_t)img64;
+
+    if (iFormat == CF_BITMAP_) {
+        size_t dst_masks = has_bitfields ? 12u : 0u;
+        size_t hdr_total = 0;
+        if (!tt::checked_add((size_t)40u + dst_masks, table_bytes, &hdr_total)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        std::vector<uint8_t> dib_hdr(hdr_total, 0);
+        BIH out_hdr = hdr;
+        out_hdr.biSize = 40u;
+        out_hdr.biCompression = has_bitfields ? 3u : 0u;
+        out_hdr.biSizeImage = (DWORD)img_bytes;
+        out_hdr.biClrUsed = (DWORD)colors;
+        memcpy(dib_hdr.data(), &out_hdr, 40u);
+        if (dst_masks) memcpy(dib_hdr.data() + 40u, masks, 12u);
+        if (table_bytes) memcpy(dib_hdr.data() + 40u + dst_masks, src.data() + table_off, table_bytes);
+
+        typedef HGDIOBJ (WINAPI *cdib_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+        static void *s_cdib;
+        auto pCdib = cached_fn<cdib_t>(&s_cdib, "gdi32", "CreateDIBSection");
+        if (!pCdib) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        void *dib_bits = nullptr;
+        HGDIOBJ hbm = pCdib(nullptr, dib_hdr.data(), 0, &dib_bits, nullptr, 0);
+        if (!hbm) return nullptr;
+        if (dib_bits) memcpy(dib_bits, src.data() + bits_off, img_bytes);
+        return (HANDLE)hbm;
+    }
+
+    typedef HANDLE (WINAPI *ga_t)(UINT, SIZE_T);
+    typedef void *(WINAPI *glk_t)(HANDLE);
+    typedef BOOL (WINAPI *gul_t)(HANDLE);
+    typedef HANDLE (WINAPI *gf_t)(HANDLE);
+    static void *s_ga, *s_glk, *s_gul, *s_gf;
+    auto pGa = cached_fn<ga_t>(&s_ga, "kernel32", "GlobalAlloc");
+    auto pGlk = cached_fn<glk_t>(&s_glk, "kernel32", "GlobalLock");
+    auto pGul = cached_fn<gul_t>(&s_gul, "kernel32", "GlobalUnlock");
+    auto pGf = cached_fn<gf_t>(&s_gf, "kernel32", "GlobalFree");
+    if (!pGa || !pGlk || !pGul || !pGf) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+
+    if (iFormat == CF_DIB_) {
+        size_t dst_masks = has_bitfields ? 12u : 0u;
+        size_t prefix = 0, dst_size = 0;
+        if (!tt::checked_add((size_t)40u + dst_masks, table_bytes, &prefix) ||
+            !tt::checked_add(prefix, img_bytes, &dst_size)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        HANDLE hg = pGa(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, dst_size);
+        if (!hg) return nullptr;
+        uint8_t *dst = (uint8_t *)pGlk(hg);
+        if (!dst) {
+            pGf(hg);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        BIH out_hdr = hdr;
+        out_hdr.biSize = 40u;
+        out_hdr.biCompression = has_bitfields ? 3u : 0u;
+        out_hdr.biSizeImage = (DWORD)img_bytes;
+        out_hdr.biClrUsed = (DWORD)colors;
+        memcpy(dst, &out_hdr, 40u);
+        if (dst_masks) memcpy(dst + 40u, masks, 12u);
+        if (table_bytes) memcpy(dst + 40u + dst_masks, src.data() + table_off, table_bytes);
+        memcpy(dst + prefix, src.data() + bits_off, img_bytes);
+        pGul(hg);
+        return hg;
+    }
+
+    /* CF_DIBV5: normalize header to >= 124-byte BITMAPV5HEADER + color table + bits */
+    size_t v5_hdr_sz = std::max<size_t>(hdr.biSize, 124u);
+    size_t prefix = 0, dst_size = 0;
+    if (!tt::checked_add(v5_hdr_sz, table_bytes, &prefix) ||
+        !tt::checked_add(prefix, img_bytes, &dst_size)) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    HANDLE hg = pGa(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, dst_size);
+    if (!hg) return nullptr;
+    uint8_t *dst = (uint8_t *)pGlk(hg);
+    if (!dst) {
+        pGf(hg);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    memcpy(dst, src.data(), hdr.biSize);
+    write_off<DWORD>(dst, 0u, (DWORD)v5_hdr_sz);
+    write_off<DWORD>(dst, 20u, (DWORD)img_bytes);
+    write_off<DWORD>(dst, 32u, (DWORD)colors);
+    if (hdr.biSize < 124u) {
+        if (has_bitfields) memcpy(dst + 40u, masks, hdr.biCompression == 6u ? 16u : 12u);
+        /* bV5CSType at offset 56 = LCS_sRGB ('sRGB' = 0x73524742) */
+        write_off<DWORD>(dst, 56u, 0x73524742u);
+    }
+    if (table_bytes) memcpy(dst + v5_hdr_sz, src.data() + table_off, table_bytes);
+    memcpy(dst + prefix, src.data() + bits_off, img_bytes);
+    pGul(hg);
+    return hg;
+}
+
+/* GdiCreateLocalBitmap (@4) */
+static WINAPI HGDIOBJ tt_GdiCreateLocalBitmap(HGDIOBJ hbm)
+{
+    if (hbm) return validate_gdi_handle_type(hbm, G_BITMAP);
+    ensure_stock();
+    gdi_guard g;
+    gdi_bitmap *b = new_bitmap(1, 1, 32);
+    if (!b) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    HGDIOBJ h = gdi_add(b);
+    if (!h) {
+        destroy(b);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return h;
+}
+
+/* GdiCreateLocalBrush (@4) */
+static WINAPI HGDIOBJ tt_GdiCreateLocalBrush(HGDIOBJ hbr)
+{
+    if (hbr) return validate_gdi_handle_type(hbr, G_BRUSH);
+    return tt_CreateSolidBrush(0);
+}
+
+/* GdiCreateLocalFont (@4) */
+static WINAPI HGDIOBJ tt_GdiCreateLocalFont(HGDIOBJ hfont)
+{
+    if (hfont) return validate_gdi_handle_type(hfont, G_FONT);
+    ensure_stock();
+    gdi_guard g;
+    auto *f = new (std::nothrow) gdi_font();
+    if (!f) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    f->type = G_FONT;
+    f->lf.lfHeight = -16;
+    f->lf.lfWeight = 400;
+    HGDIOBJ h = gdi_add(f);
+    if (!h) {
+        destroy(f);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return h;
+}
+
+/* GdiCreateLocalPalette (@4) */
+static WINAPI HGDIOBJ tt_GdiCreateLocalPalette(HGDIOBJ hpal)
+{
+    if (hpal) return validate_gdi_handle_type(hpal, G_PAL);
+    ensure_stock();
+    gdi_guard g;
+    auto *p = new (std::nothrow) gdi_palette();
+    if (!p) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    p->type = G_PAL;
+    p->entries = { 0x00000000u, 0x00FFFFFFu };
+    HGDIOBJ h = gdi_add(p);
+    if (!h) {
+        destroy(p);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return h;
+}
+
+/* GdiCreateLocalRegion (@4) */
+static WINAPI HGDIOBJ tt_GdiCreateLocalRegion(HGDIOBJ hrgn)
+{
+    if (hrgn) return validate_gdi_handle_type(hrgn, G_REGION);
+    ensure_stock();
+    gdi_guard g;
+    auto *r = new (std::nothrow) gdi_region();
+    if (!r) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    r->type = G_REGION;
+    HGDIOBJ h = gdi_add(r);
+    if (!h) {
+        destroy(r);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    return h;
+}
+
+/* GdiCreateLocalEnhMetaFile (@4) */
+static WINAPI HGDIOBJ tt_GdiCreateLocalEnhMetaFile(HGDIOBJ hemf)
+{
+    if (!validate_gdi_handle_type(hemf, G_ENHMETAFILE)) return nullptr;
+    typedef HGDIOBJ (WINAPI *cemf_t)(HGDIOBJ, LPCWSTR);
+    static void *slot;
+    auto pCemf = cached_fn<cemf_t>(&slot, "gdi32", "CopyEnhMetaFileW");
+    return pCemf ? pCemf(hemf, nullptr) : nullptr;
+}
+
+/* GdiCreateLocalMetaFilePict (@4) */
+static WINAPI HANDLE tt_GdiCreateLocalMetaFilePict(HANDLE hmf)
+{
+    if (!hmf) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    typedef HGDIOBJ (WINAPI *cmf_t)(HGDIOBJ, LPCWSTR);
+    typedef HANDLE (WINAPI *ga_t)(UINT, SIZE_T);
+    typedef SIZE_T (WINAPI *gsz_t)(HANDLE);
+    typedef void *(WINAPI *glk_t)(HANDLE);
+    typedef BOOL (WINAPI *gul_t)(HANDLE);
+    typedef HANDLE (WINAPI *gf_t)(HANDLE);
+    typedef BOOL (WINAPI *dmf_t)(HGDIOBJ);
+    static void *s_cmf, *s_ga, *s_gsz, *s_glk, *s_gul, *s_gf, *s_dmf;
+    auto pCmf = cached_fn<cmf_t>(&s_cmf, "gdi32", "CopyMetaFileW");
+    auto pGa = cached_fn<ga_t>(&s_ga, "kernel32", "GlobalAlloc");
+    auto pGsz = cached_fn<gsz_t>(&s_gsz, "kernel32", "GlobalSize");
+    auto pGlk = cached_fn<glk_t>(&s_glk, "kernel32", "GlobalLock");
+    auto pGul = cached_fn<gul_t>(&s_gul, "kernel32", "GlobalUnlock");
+    auto pGf = cached_fn<gf_t>(&s_gf, "kernel32", "GlobalFree");
+    auto pDmf = cached_fn<dmf_t>(&s_dmf, "gdi32", "DeleteMetaFile");
+    if (!pCmf || !pGa || !pGsz || !pGlk || !pGul || !pGf || !pDmf) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+
+    METAFILEPICT_GDI_ mfp = {};
+    mfp.mm = 8; /* MM_ANISOTROPIC */
+    HGDIOBJ src_mf = nullptr;
+    {
+        gdi_guard g;
+        if (gdi_get((HGDIOBJ)hmf, G_METAFILE)) src_mf = (HGDIOBJ)hmf;
+    }
+    if (!src_mf) {
+        SIZE_T sz = pGsz(hmf);
+        if (sz < sizeof(METAFILEPICT_GDI_)) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        void *ptr = pGlk(hmf);
+        if (!ptr) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+        memcpy(&mfp, ptr, sizeof mfp);
+        pGul(hmf);
+        {
+            gdi_guard g;
+            if (mfp.hMF && gdi_get(mfp.hMF, G_METAFILE)) src_mf = mfp.hMF;
+        }
+    }
+    if (!src_mf) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+
+    HGDIOBJ dup = pCmf(src_mf, nullptr);
+    if (!dup) return nullptr;
+
+    HANDLE hg = pGa(GMEM_MOVEABLE_ | GMEM_ZEROINIT_, sizeof(METAFILEPICT_GDI_));
+    if (!hg) {
+        pDmf(dup);
+        return nullptr;
+    }
+    void *dst = pGlk(hg);
+    if (!dst) {
+        pGf(hg);
+        pDmf(dup);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    mfp.hMF = dup;
+    memcpy(dst, &mfp, sizeof mfp);
+    pGul(hg);
+    return hg;
+}
+
+/* GdiGetLocalBitmap (@4) */
+static WINAPI HGDIOBJ tt_GdiGetLocalBitmap(HGDIOBJ hbm)
+{
+    return validate_gdi_handle_type(hbm, G_BITMAP);
+}
+
+/* GdiGetLocalBrush (@4) */
+static WINAPI HGDIOBJ tt_GdiGetLocalBrush(HGDIOBJ hbr)
+{
+    return validate_gdi_handle_type(hbr, G_BRUSH);
+}
+
+/* GdiGetLocalDC (@4) */
+static WINAPI HDC tt_GdiGetLocalDC(HDC hdc)
+{
+    return (HDC)validate_gdi_handle_type((HGDIOBJ)hdc, G_DC);
+}
+
+/* GdiGetLocalFont (@4) */
+static WINAPI HGDIOBJ tt_GdiGetLocalFont(HGDIOBJ hfont)
+{
+    return validate_gdi_handle_type(hfont, G_FONT);
+}
+
+/* GdiDeleteLocalDC (@4) */
+static WINAPI BOOL tt_GdiDeleteLocalDC(HDC hdc)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    {
+        gdi_guard g;
+        if (!gdi_get_dc(hdc)) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+    }
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_dc_cache_state.erase(hdc);
+        g_dci_initialized.erase(hdc);
+        g_obj_assoc.erase((HGDIOBJ)hdc);
+        g_tracked_handles.erase((HGDIOBJ)hdc);
+    }
+    typedef BOOL (WINAPI *ddc_t)(HDC);
+    static void *slot;
+    auto pDdc = cached_fn<ddc_t>(&slot, "gdi32", "DeleteDC");
+    return pDdc ? pDdc(hdc) : FALSE;
+}
+
+/* GdiDeleteLocalObject (@4) */
+static WINAPI BOOL tt_GdiDeleteLocalObject(HGDIOBJ hobj)
+{
+    if (!hobj) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    int otype = 0;
+    {
+        gdi_guard g;
+        gdi_obj *o = gdi_get(hobj);
+        if (!o) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        otype = o->type;
+    }
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_obj_assoc.erase(hobj);
+        g_tracked_handles.erase(hobj);
+        if (otype == G_DC || otype == G_MEMDC || otype == G_METADC || otype == G_ENHMETADC) {
+            g_dc_cache_state.erase((HDC)hobj);
+            g_dci_initialized.erase((HDC)hobj);
+        }
+    }
+    if (otype == G_DC || otype == G_MEMDC || otype == G_METADC || otype == G_ENHMETADC) {
+        typedef BOOL (WINAPI *ddc_t)(HDC);
+        static void *slot;
+        auto pDdc = cached_fn<ddc_t>(&slot, "gdi32", "DeleteDC");
+        return pDdc ? pDdc((HDC)hobj) : FALSE;
+    }
+    return tt_DeleteObject(hobj);
+}
+
+/* GdiReleaseLocalDC (@4) */
+static WINAPI BOOL tt_GdiReleaseLocalDC(HDC hdc)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    {
+        gdi_guard g;
+        if (!gdi_get_dc(hdc)) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+    }
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_dc_cache_state.erase(hdc);
+    }
+    return TRUE;
+}
+
+/* GdiCleanCacheDC (@4) */
+static WINAPI BOOL tt_GdiCleanCacheDC(HDC hdc)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    bool dirty = false;
+    {
+        gdi_guard g;
+        gdi_dc *dc = gdi_get_dc(hdc);
+        if (!dc) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        }
+        dirty = dc->has_dirty;
+    }
+    if (dirty) {
+        typedef BOOL (WINAPI *gf_t)(void);
+        static void *slot;
+        auto fn = cached_fn<gf_t>(&slot, "gdi32", "GdiFlush");
+        if (fn) fn();
+    }
+    prune_stale_gdi_map(g_dc_cache_state, G_DC);
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_dc_cache_state.erase(hdc);
+    }
+    return TRUE;
+}
+
+/* GdiAssociateObject (@8) */
+static WINAPI BOOL tt_GdiAssociateObject(HGDIOBJ hobj, ULONG_PTR hAssoc)
+{
+    if (!hobj) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    const gdi_obj *live = nullptr;
+    {
+        gdi_guard g;
+        live = gdi_get(hobj);
+    }
+    if (!live) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    prune_stale_gdi_map(g_obj_assoc, 0);
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        if (hAssoc) g_obj_assoc[hobj] = { live, hAssoc };
+        else g_obj_assoc.erase(hobj);
+    }
+    return TRUE;
+}
+
+/* ============================================================================
+ * 4. Local Selection, Handle Tracking, UMPD, Init & Batch/Error Internals (18)
+ * ============================================================================ */
+
+/* ByeByeGDI (@0) */
+static WINAPI BOOL tt_ByeByeGDI(void)
+{
+    typedef BOOL (WINAPI *gf_t)(void);
+    static void *slot;
+    auto fn = cached_fn<gf_t>(&slot, "gdi32", "GdiFlush");
+    if (fn) fn();
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_dc_cache_state.clear();
+        g_dci_initialized.clear();
+        g_obj_assoc.clear();
+    }
+    __atomic_add_fetch(&g_gdi_shutdown_seq, 1u, __ATOMIC_RELAXED);
+    return TRUE;
+}
+
+/* Gdi32DllInitialize (@12) */
+static WINAPI BOOL tt_Gdi32DllInitialize(HINSTANCE hinst, DWORD reason, void *reserved)
+{
+    if (reason > 3u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (reason == 1u /* DLL_PROCESS_ATTACH */) {
+        ensure_stock();
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_gdi32_dll_hinst = hinst;
+        g_gdi32_dll_attached = true;
+    } else if (reason == 0u /* DLL_PROCESS_DETACH */ && !reserved) {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_gdi32_dll_attached = false;
+    }
+    typedef BOOL (WINAPI *gdi_init_t)(HANDLE, DWORD, void *);
+    static void *slot;
+    auto fn = cached_fn<gdi_init_t>(&slot, "gdi32", "GdiDllInitialize");
+    return fn ? fn((HANDLE)hinst, reason, reserved) : TRUE;
+}
+
+/* GdiProcessSetup (@0) */
+static WINAPI void tt_GdiProcessSetup(void)
+{
+    ensure_stock();
+    __atomic_store_n(&g_gdi_process_setup_done, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_gdi_process_setup_count, 1u, __ATOMIC_RELAXED);
+}
+
+/* GdiBatchLimit (@0) */
+static WINAPI DWORD tt_GdiBatchLimit(void)
+{
+    typedef DWORD (WINAPI *ggbl_t)(void);
+    static void *slot;
+    auto fn = cached_fn<ggbl_t>(&slot, "gdi32", "GdiGetBatchLimit");
+    return fn ? fn() : 20u;
+}
+
+/* GdiDisableUMPDSandboxing (@0) */
+static WINAPI BOOL tt_GdiDisableUMPDSandboxing(void)
+{
+    __atomic_store_n(&g_umpd_sandboxing_enabled, 0, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+/* GdiIsUMPDSandboxingEnabled (@0) */
+static WINAPI BOOL tt_GdiIsUMPDSandboxingEnabled(void)
+{
+    return __atomic_load_n(&g_umpd_sandboxing_enabled, __ATOMIC_ACQUIRE) ? TRUE : FALSE;
+}
+
+/* GdiFixUpHandle (@4) */
+static WINAPI HGDIOBJ tt_GdiFixUpHandle(HGDIOBJ hobj)
+{
+    if (!hobj) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    uint64_t hi = (uint64_t)(uintptr_t)hobj >> 32;
+    if (hi != 0u && hi != 0xFFFFFFFFu) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    gdi_guard g;
+    if (gdi_obj *exact = gdi_get(hobj)) return exact->handle;
+    /* Reconstruct full handle from low 20-bit slot index (and optional 4-bit type nibble) */
+    uint32_t v = (uint32_t)(uintptr_t)hobj;
+    uint32_t idx = v & 0xFFFFFu;
+    uint32_t req_type = (v >> 20) & 0xFu;
+    if (idx > 0u && idx < table.size() && table[idx] != nullptr) {
+        gdi_obj *o = table[idx];
+        if (req_type == 0u || req_type == (uint32_t)(o->type & 0xF)) {
+            return o->handle;
+        }
+    }
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return nullptr;
+}
+
+/* GdiValidateHandle (@4) */
+static WINAPI BOOL tt_GdiValidateHandle(HGDIOBJ hobj)
+{
+    if (!hobj) return FALSE;
+    gdi_guard g;
+    return gdi_get(hobj) != nullptr ? TRUE : FALSE;
+}
+
+/* GdiTrackHCreate (@4) */
+static WINAPI HGDIOBJ tt_GdiTrackHCreate(HGDIOBJ hobj)
+{
+    if (!hobj) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    const gdi_obj *live = nullptr;
+    {
+        gdi_guard g;
+        live = gdi_get(hobj);
+    }
+    if (!live) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    typedef DWORD (WINAPI *gtid_t)(void);
+    static void *slot;
+    auto pGtid = cached_fn<gtid_t>(&slot, "kernel32", "GetCurrentThreadId");
+    DWORD tid = pGtid ? pGtid() : 0u;
+    prune_stale_gdi_map(g_tracked_handles, 0);
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        g_tracked_handles[hobj] = { live, ++g_track_seq, tid };
+    }
+    return hobj;
+}
+
+/* GdiTrackHDelete (@4) */
+static WINAPI BOOL tt_GdiTrackHDelete(HGDIOBJ hobj)
+{
+    if (!hobj) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    bool removed = false;
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        removed = (g_tracked_handles.erase(hobj) > 0u);
+    }
+    if (!removed) {
+        tt_set_last_error(ERR_NOT_FOUND_);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* GdiHandleBeingTracked (@4) */
+static WINAPI BOOL tt_GdiHandleBeingTracked(HGDIOBJ hobj)
+{
+    if (!hobj) return FALSE;
+    const gdi_obj *live = nullptr;
+    {
+        gdi_guard g;
+        live = gdi_get(hobj);
+    }
+    tt::ScopedLock l(g_ddi_local_lock);
+    auto it = g_tracked_handles.find(hobj);
+    if (it == g_tracked_handles.end()) return FALSE;
+    if (!live || it->second.obj != live) {
+        g_tracked_handles.erase(it);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* GdiQueryTable (@0) — guest-accessible GDI_TABLE_ENTRY array (zero raw host pointers leaked) */
+static WINAPI void *tt_GdiQueryTable(void)
+{
+    ensure_stock();
+    GDI_TABLE_ENTRY_ *tbl = __atomic_load_n(&g_query_table_mem, __ATOMIC_ACQUIRE);
+    if (!tbl) {
+        typedef void *(WINAPI *va_t)(void *, SIZE_T, DWORD, DWORD);
+        typedef BOOL (WINAPI *vf_t)(void *, SIZE_T, DWORD);
+        static void *s_va, *s_vf;
+        auto pVa = cached_fn<va_t>(&s_va, "kernel32", "VirtualAlloc");
+        auto pVf = cached_fn<vf_t>(&s_vf, "kernel32", "VirtualFree");
+        if (!pVa) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        SIZE_T bytes = GDI_QUERY_TABLE_SLOTS_ * sizeof(GDI_TABLE_ENTRY_);
+        auto *fresh = (GDI_TABLE_ENTRY_ *)pVa(nullptr, bytes, 0x3000u /* MEM_COMMIT|MEM_RESERVE */, 0x04u /* PAGE_READWRITE */);
+        if (!fresh) return nullptr;
+        GDI_TABLE_ENTRY_ *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&g_query_table_mem, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (pVf) pVf(fresh, 0, 0x8000u /* MEM_RELEASE */);
+            tbl = expected;
+        } else {
+            tbl = fresh;
+        }
+    }
+
+    typedef DWORD (WINAPI *gpid_t)(void);
+    static void *s_pid;
+    auto pPid = cached_fn<gpid_t>(&s_pid, "kernel32", "GetCurrentProcessId");
+    WORD pid = (WORD)(pPid ? pPid() : 1u);
+
+    struct slot_snap {
+        uint32_t idx;
+        uintptr_t handle;
+        BYTE type;
+        BYTE flags;
+    };
+    std::vector<slot_snap> snaps;
+    {
+        gdi_guard g;
+        size_t limit = std::min(table.size(), GDI_QUERY_TABLE_SLOTS_);
+        snaps.reserve(limit);
+        for (size_t i = 1; i < limit; i++) {
+            if (gdi_obj *o = table[i]) {
+                snaps.push_back({ (uint32_t)i, (uintptr_t)o->handle, (BYTE)(o->type & 0xFF), (BYTE)(o->stock ? 1u : 0u) });
+            }
+        }
+    }
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        memset(tbl, 0, GDI_QUERY_TABLE_SLOTS_ * sizeof(GDI_TABLE_ENTRY_));
+        for (const auto &s : snaps) {
+            GDI_TABLE_ENTRY_ &e = tbl[s.idx];
+            /* Synthetic non-null token (handle value) — never exposes host heap pointer */
+            e.KernelData = (void *)s.handle;
+            e.ProcessId = pid;
+            e.Count = 1u;
+            e.Upper = (WORD)((s.handle >> 16) & 0xFFFFu);
+            e.Type = s.type;
+            e.Flags = s.flags;
+            e.UserData = nullptr;
+        }
+    }
+    return tbl;
+}
+
+/* GdiSetAttrs (@4) */
+static WINAPI BOOL tt_GdiSetAttrs(HDC hdc)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    const gdi_obj *dc_obj = nullptr;
+    {
+        gdi_guard g;
+        dc_obj = gdi_get_dc(hdc);
+    }
+    if (!dc_obj) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    prune_stale_gdi_map(g_dc_cache_state, G_DC);
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        auto &e = g_dc_cache_state[hdc];
+        e.obj = dc_obj;
+        e.attrs_dirty = false;
+        e.sync_seq = ++g_dc_sync_seq;
+    }
+    return TRUE;
+}
+
+/* GdiSetLastError (@4) */
+static WINAPI void tt_GdiSetLastError(DWORD dwErrCode)
+{
+    tt_set_last_error(dwErrCode);
+}
+
+/* GdiSetServerAttr (@8) */
+static WINAPI BOOL tt_GdiSetServerAttr(HDC hdc, void *pAttr)
+{
+    if (!hdc) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    const gdi_obj *dc_obj = nullptr;
+    {
+        gdi_guard g;
+        dc_obj = gdi_get_dc(hdc);
+    }
+    if (!dc_obj) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    prune_stale_gdi_map(g_dc_cache_state, G_DC);
+    {
+        tt::ScopedLock l(g_ddi_local_lock);
+        auto &e = g_dc_cache_state[hdc];
+        e.obj = dc_obj;
+        e.server_attr = pAttr;
+        e.sync_seq = ++g_dc_sync_seq;
+    }
+    return TRUE;
+}
+
+/* SelectBrushLocal (@8) */
+static WINAPI HGDIOBJ tt_SelectBrushLocal(HDC hdc, HGDIOBJ hbr)
+{
+    if (!hdc || !hbr) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    {
+        gdi_guard g;
+        if (!gdi_get_dc(hdc) || !gdi_get(hbr, G_BRUSH)) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+    }
+    typedef HGDIOBJ (WINAPI *so_t)(HDC, HGDIOBJ);
+    static void *slot;
+    auto pSo = cached_fn<so_t>(&slot, "gdi32", "SelectObject");
+    return pSo ? pSo(hdc, hbr) : nullptr;
+}
+
+/* SelectFontLocal (@8) */
+static WINAPI HGDIOBJ tt_SelectFontLocal(HDC hdc, HGDIOBJ hfont)
+{
+    if (!hdc || !hfont) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    {
+        gdi_guard g;
+        if (!gdi_get_dc(hdc) || !gdi_get(hfont, G_FONT)) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return nullptr;
+        }
+    }
+    typedef HGDIOBJ (WINAPI *so_t)(HDC, HGDIOBJ);
+    static void *slot;
+    auto pSo = cached_fn<so_t>(&slot, "gdi32", "SelectObject");
+    return pSo ? pSo(hdc, hfont) : nullptr;
+}
+
+/* pstackConnect (@0) */
+static WINAPI BOOL tt_pstackConnect(void)
+{
+    typedef BOOL (WINAPI *gis_t)(void);
+    static void *slot;
+    auto fn = cached_fn<gis_t>(&slot, "gdi32", "GdiInitSpool");
+    BOOL ok = fn ? fn() : TRUE;
+    if (ok) {
+        __atomic_store_n(&g_pstack_connected, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_pstack_connect_seq, 1u, __ATOMIC_RELAXED);
+    }
+    return ok;
+}
+
+TT_EXPORTS("gdi32", gdi32_ddi_local_ext,
+    /* DirectDraw KM thunks (15) */
+    TT_X(GdiEntry1),
+    TT_X(GdiEntry2),
+    TT_X(GdiEntry3),
+    TT_X(GdiEntry4),
+    TT_X(GdiEntry5),
+    TT_X(GdiEntry6),
+    TT_X(GdiEntry7),
+    TT_X(GdiEntry8),
+    TT_X(GdiEntry9),
+    TT_X(GdiEntry10),
+    TT_X(GdiEntry11),
+    TT_X(GdiEntry12),
+    TT_X(GdiEntry14),
+    TT_X(GdiEntry15),
+    TT_X(GdiEntry16),
+    /* DCI Surface & WinWatch (15) */
+    TT_X(GdiDciBeginAccess),
+    TT_X(GdiDciCreateOffscreenSurface),
+    TT_X(GdiDciCreateOverlaySurface),
+    TT_X(GdiDciCreatePrimarySurface),
+    TT_X(GdiDciDestroySurface),
+    TT_X(GdiDciDrawSurface),
+    TT_X(GdiDciEndAccess),
+    TT_X(GdiDciEnumSurface),
+    TT_X(GdiDciInitialize),
+    TT_X(GdiDciSetClipList),
+    TT_X(GdiDciSetDestination),
+    TT_X(GdiWinWatchClose),
+    TT_X(GdiWinWatchDidStatusChange),
+    TT_X(GdiWinWatchGetClipList),
+    TT_X(GdiWinWatchOpen),
+    /* Local handle conversion / cache helpers (26) */
+    TT_X(GdiAssociateObject),
+    TT_X(GdiCleanCacheDC),
+    TT_X(GdiConvertAndCheckDC),
+    TT_X(GdiConvertBitmap),
+    TT_X(GdiConvertBitmapV5),
+    TT_X(GdiConvertBrush),
+    TT_X(GdiConvertDC),
+    TT_X(GdiConvertEnhMetaFile),
+    TT_X(GdiConvertFont),
+    TT_X(GdiConvertMetaFilePict),
+    TT_X(GdiConvertPalette),
+    TT_X(GdiConvertRegion),
+    TT_X(GdiCreateLocalBitmap),
+    TT_X(GdiCreateLocalBrush),
+    TT_X(GdiCreateLocalEnhMetaFile),
+    TT_X(GdiCreateLocalFont),
+    TT_X(GdiCreateLocalMetaFilePict),
+    TT_X(GdiCreateLocalPalette),
+    TT_X(GdiCreateLocalRegion),
+    TT_X(GdiDeleteLocalDC),
+    TT_X(GdiDeleteLocalObject),
+    TT_X(GdiGetLocalBitmap),
+    TT_X(GdiGetLocalBrush),
+    TT_X(GdiGetLocalDC),
+    TT_X(GdiGetLocalFont),
+    TT_X(GdiReleaseLocalDC),
+    /* Selection, tracking, UMPD, init & batch/error internals (18) */
+    TT_X(ByeByeGDI),
+    TT_X(Gdi32DllInitialize),
+    TT_X(GdiBatchLimit),
+    TT_X(GdiDisableUMPDSandboxing),
+    TT_X(GdiFixUpHandle),
+    TT_X(GdiHandleBeingTracked),
+    TT_X(GdiIsUMPDSandboxingEnabled),
+    TT_X(GdiProcessSetup),
+    TT_X(GdiQueryTable),
+    TT_X(GdiSetAttrs),
+    TT_X(GdiSetLastError),
+    TT_X(GdiSetServerAttr),
+    TT_X(GdiTrackHCreate),
+    TT_X(GdiTrackHDelete),
+    TT_X(GdiValidateHandle),
+    TT_X(SelectBrushLocal),
+    TT_X(SelectFontLocal),
+    TT_X(pstackConnect)
+)
