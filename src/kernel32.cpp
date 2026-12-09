@@ -428,6 +428,12 @@ static DWORD zone_for_year_uncached(int year, TIME_ZONE_INFORMATION *tz, WCHAR *
 struct zone_cache { int year; time_t at; DWORD id; TIME_ZONE_INFORMATION tz; WCHAR key[128]; char tzenv[128]; };
 static zone_cache zcache[2];
 static pthread_mutex_t zcache_lock = PTHREAD_MUTEX_INITIALIZER;
+void tt_tz_invalidate_cache(void)
+{
+    pthread_mutex_lock(&zcache_lock);
+    memset(zcache, 0, sizeof(zcache));
+    pthread_mutex_unlock(&zcache_lock);
+}
 static DWORD zone_for_year(int year, TIME_ZONE_INFORMATION *tz, WCHAR *key)
 {
     time_t now = time(NULL);
@@ -485,6 +491,18 @@ static WINAPI DWORD tt_GetDynamicTimeZoneInformation(DYNAMIC_TIME_ZONE_INFORMATI
 {
     if (!dtz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (DWORD)-1; }
     memset(dtz, 0, sizeof *dtz);
+    extern bool tt_get_dtz_override(void *dtzi_out);
+    if (tt_get_dtz_override(dtz)) {
+        if (dtz->tz.StandardDate.wMonth == 0 || dtz->tz.DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
+        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+        return tm.tm_isdst > 0 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
+    }
+    extern bool tt_get_tz_override(void *tzi_out);
+    if (tt_get_tz_override(&dtz->tz)) {
+        if (dtz->tz.StandardDate.wMonth == 0 || dtz->tz.DaylightDate.wMonth == 0) return 0 /* TIME_ZONE_ID_UNKNOWN */;
+        time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
+        return tm.tm_isdst > 0 ? 2u /* TIME_ZONE_ID_DAYLIGHT */ : 1u /* TIME_ZONE_ID_STANDARD */;
+    }
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     return zone_for_year(tm.tm_year + 1900, &dtz->tz, dtz->TimeZoneKeyName);
 }

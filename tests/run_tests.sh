@@ -1877,6 +1877,7 @@ run "advapi32_lsa_efs_546 (Wave ADV-3: final 75 advapi32 exports — LSA Account
 run "kernelbase_appmodel_547 (kernelbase Wave KB-2: 108 kernelbase-only AppModel, Packaging, AppContainer, AppX & PSM exports)" "KERNELBASE_APPMODEL_547 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_appmodel_547.exe
 run "siblings_545 (Topic 545: 123 host-pointer-to-tt_probe_* fixes across 39 files + 12 tt_handle_close_if TOCTOU/state-before-close APIs)" "SIBLINGS_545 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania siblings_545.exe
 run "kernelbase_state_548 (kernelbase Wave KB-3: 95 kernelbase-only State Repository/Roaming, Bem, Stm, Quirks & Group Policy Internal exports)" "KERNELBASE_STATE_548 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_state_548.exe
+run "kernelbase_nls_549 (kernelbase Wave KB-4: 56 NLS, Locale, MUI, TimeZone, String, Console & Shlwapi exports — 21 shared kernel32 + 35 kb-only)" "KERNELBASE_NLS_549 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_nls_549.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

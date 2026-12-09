@@ -3155,3 +3155,23 @@ TT_EXPORTS("kernel32", kernel32_p3_ext,
 TT_EXPORTS("sechost", sechost_p3_ext,
     TT_X(I_ScRegisterDeviceNotification),
     TT_X(I_ScUnregisterDeviceNotification))
+
+void tt_con_snapshot_alias_exes(std::vector<std::u16string> &out)
+{
+    out.clear();
+    tt::ScopedLock lk(g_con_ext_lock);
+    out.reserve(g_con_aliases.size());
+    for (const auto &kv : g_con_aliases) out.push_back(kv.first);
+}
+
+bool tt_con_snapshot_aliases(const std::u16string &exe_lower,
+                             std::vector<std::pair<std::u16string, std::u16string>> &out)
+{
+    out.clear();
+    tt::ScopedLock lk(g_con_ext_lock);
+    auto it = g_con_aliases.find(exe_lower);
+    if (it == g_con_aliases.end()) return false;
+    out.reserve(it->second.size());
+    for (const auto &kv : it->second) out.push_back(kv.second);
+    return true;
+}

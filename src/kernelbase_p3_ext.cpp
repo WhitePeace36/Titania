@@ -61,6 +61,7 @@ void tt_awe_on_virtual_free(void *base, size_t size);
 /* Exported to src/kernel32_sysinfo.cpp / src/kernel32.cpp: getter hooks for M1 state continuity. */
 void tt_get_system_time_adjustment_state(DWORD *adj, BOOL *disabled);
 bool tt_get_tz_override(void *tzi_out);
+extern void tt_clear_dtz_override(void);
 
 namespace {
 
@@ -546,11 +547,14 @@ static WINAPI BOOL tt_SetTimeZoneInformation(const TIME_ZONE_INFORMATION_K32 *tz
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    tt::ScopedLock lk(g_tz_override_lock);
-    g_tz_override = *tzi;
-    g_tz_override.StandardName[31] = 0;
-    g_tz_override.DaylightName[31] = 0;
-    g_tz_has_override = true;
+    {
+        tt::ScopedLock lk(g_tz_override_lock);
+        g_tz_override = *tzi;
+        g_tz_override.StandardName[31] = 0;
+        g_tz_override.DaylightName[31] = 0;
+        g_tz_has_override = true;
+    }
+    tt_clear_dtz_override();
     return TRUE;
 }
 
@@ -2605,6 +2609,16 @@ bool tt_get_tz_override(void *tzi_out)
     if (!g_tz_has_override) return false;
     if (tzi_out) memcpy(tzi_out, &g_tz_override, sizeof(g_tz_override));
     return true;
+}
+
+void tt_set_tz_override(const void *tzi_in)
+{
+    if (!tzi_in) return;
+    tt::ScopedLock lk(g_tz_override_lock);
+    memcpy(&g_tz_override, tzi_in, sizeof(g_tz_override));
+    g_tz_override.StandardName[31] = 0;
+    g_tz_override.DaylightName[31] = 0;
+    g_tz_has_override = true;
 }
 
 /* kernelbase-only exports (listed in src/kernelbase_only.inc; CopyMemoryNonTemporal is owned by Topic 452) */

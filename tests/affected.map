@@ -483,3 +483,5 @@ src/nt_internal.h         ^(siblings_545|ntdll|ntdll_wave6_534|ntdll_wave7_539|s
 tests/siblings_545.c      ^siblings_545\b
 src/kernelbase_state_ext.cpp ^(kernelbase_state_548|base_fwd_538|export_parity|builtin|appmodel)\b
 tests/kernelbase_state_548.c ^kernelbase_state_548\b
+src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|codepage|console|base_fwd_538|export_parity|builtin|shlwapi)\b
+tests/kernelbase_nls_549.c ^kernelbase_nls_549\b
