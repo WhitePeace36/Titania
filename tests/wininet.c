@@ -1335,6 +1335,33 @@ static void ftp_tests(HINTERNET s)
             CHECK(ReadFile(hf, d, sizeof d, &rd, NULL) && rd == 14 && !memcmp(d, "PUT_AND_GET_OK", 14), "FTP get content '%s'", d);
             CloseHandle(hf);
         }
+        /* Topic 566: FtpPutFileEx / FtpGetFileEx (ANSI remote name, wide local name) */
+        {
+            WCHAR loc_ex[MAX_PATH];
+            swprintf(loc_ex, MAX_PATH, L"%lstt_ftp_ex_566.bin", tmpdir);
+            DeleteFileW(loc_ex);
+            CHECK(FtpPutFileEx(fc, loc_src, "remote_ex.bin", FTP_TRANSFER_TYPE_BINARY, 0), "FtpPutFileEx");
+            CHECK(FtpGetFileEx(fc, "remote_ex.bin", loc_ex, TRUE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0), "FtpGetFileEx");
+            SetLastError(0);
+            CHECK(!FtpGetFileEx(fc, "remote_ex.bin", loc_ex, TRUE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0) && GetLastError() == ERROR_FILE_EXISTS,
+                  "FtpGetFileEx failIfExists");
+            HANDLE hx = CreateFileW(loc_ex, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            char d[32] = { 0 }; DWORD rd = 0;
+            CHECK(hx != INVALID_HANDLE_VALUE && ReadFile(hx, d, sizeof d, &rd, NULL) && rd == 14 && !memcmp(d, "PUT_AND_GET_OK", 14), "FtpGetFileEx content '%s'", d);
+            if (hx != INVALID_HANDLE_VALUE) CloseHandle(hx);
+            DeleteFileW(loc_ex);
+            SetLastError(0);
+            CHECK(!FtpGetFileEx(fc, NULL, loc_ex, FALSE, 0, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "FtpGetFileEx NULL remote");
+            SetLastError(0);
+            CHECK(!FtpGetFileEx(fc, "remote_ex.bin", NULL, FALSE, 0, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "FtpGetFileEx NULL local");
+            SetLastError(0);
+            CHECK(!FtpPutFileEx(fc, NULL, "x.bin", 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "FtpPutFileEx NULL local");
+            SetLastError(0);
+            CHECK(!FtpPutFileEx(fc, loc_src, NULL, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "FtpPutFileEx NULL remote");
+            SetLastError(0);
+            CHECK(!FtpPutFileEx((HINTERNET)(ULONG_PTR)0x566566, loc_src, "x.bin", 0, 0) && GetLastError() == ERROR_INVALID_HANDLE, "FtpPutFileEx bad handle");
+            CHECK(FtpDeleteFileA(fc, "remote_ex.bin"), "delete remote_ex.bin");
+        }
         /* H4: FtpGetFile with fail_if_exists=FALSE preserves existing local file on remote 550 error */
         write_file_bytes_w(loc_dst, "KEEP_ME_INTACT", 14);
         CHECK(!FtpGetFileW(fc, L"missing_550.bin", loc_dst, FALSE, FILE_ATTRIBUTE_NORMAL, FTP_TRANSFER_TYPE_BINARY, 0),
@@ -2046,6 +2073,176 @@ static void test_ftp_close_unblocks_read_454(HINTERNET s)
     closesocket(st.ls);
 }
 
+/* ---- Topic 566: the legacy/internal wininet exports of docs/missing/p1-5-network.md ---- */
+static void legacy_566_tests(HINTERNET s)
+{
+    HMODULE wi = GetModuleHandleA("wininet.dll");
+    BOOL (WINAPI *pGetHdr)(DWORD, DWORD *) = (void *)GetProcAddress(wi, "GetUrlCacheHeaderData");
+    BOOL (WINAPI *pSetHdr)(DWORD, DWORD) = (void *)GetProcAddress(wi, "SetUrlCacheHeaderData");
+    BOOL (WINAPI *pIncHdr)(DWORD, DWORD *) = (void *)GetProcAddress(wi, "IncrementUrlCacheHeaderData");
+    BOOL (WINAPI *pWriteExA)(HINTERNET, INTERNET_BUFFERSA *, DWORD, DWORD_PTR) = (void *)GetProcAddress(wi, "InternetWriteFileExA");
+    BOOL (WINAPI *pWriteExW)(HINTERNET, INTERNET_BUFFERSW *, DWORD, DWORD_PTR) = (void *)GetProcAddress(wi, "InternetWriteFileExW");
+    BOOL (WINAPI *pAlgA)(DWORD, char *, DWORD *, DWORD) = (void *)GetProcAddress(wi, "InternetAlgIdToStringA");
+    BOOL (WINAPI *pAlgW)(DWORD, WCHAR *, DWORD *, DWORD) = (void *)GetProcAddress(wi, "InternetAlgIdToStringW");
+    BOOL (WINAPI *pProtA)(DWORD, char *, DWORD *, DWORD) = (void *)GetProcAddress(wi, "InternetSecurityProtocolToStringA");
+    BOOL (WINAPI *pProtW)(DWORD, WCHAR *, DWORD *, DWORD) = (void *)GetProcAddress(wi, "InternetSecurityProtocolToStringW");
+    BOOL (WINAPI *pDav)(const char *, const char *, BOOL *, HWND, void *) = (void *)GetProcAddress(wi, "HttpCheckDavCompliance");
+    DWORD (WINAPI *pShowSec)(HWND, void *) = (void *)GetProcAddress(wi, "ShowSecurityInfo");
+    BOOL (WINAPI *pShowCert)(HWND, void *) = (void *)GetProcAddress(wi, "ShowCertificate");
+    BOOL (WINAPI *pZones)(void) = (void *)GetProcAddress(wi, "UrlZonesDetach");
+    BOOL (WINAPI *pNexus)(void) = (void *)GetProcAddress(wi, "ForceNexusLookup");
+    BOOL (WINAPI *pNexusEx)(BOOL, WCHAR *, DWORD *, WCHAR *, DWORD *) = (void *)GetProcAddress(wi, "ForceNexusLookupExW");
+    BOOL (WINAPI *pDialCb)(DWORD, const void *) = (void *)GetProcAddress(wi, "InternetAutodialCallback");
+    BOOL (WINAPI *pFortezza)(DWORD, HWND, DWORD_PTR) = (void *)GetProcAddress(wi, "InternetFortezzaCommand");
+    BOOL (WINAPI *pCertUrl)(const char *, char *, DWORD) = (void *)GetProcAddress(wi, "InternetGetCertByURL");
+    BOOL (WINAPI *pCertUrlA)(const char *, char *, DWORD) = (void *)GetProcAddress(wi, "InternetGetCertByURLA");
+    BOOL (WINAPI *pCachePath)(const char *) = (void *)GetProcAddress(wi, "UpdateUrlCacheContentPath");
+    CHECK(pGetHdr && pSetHdr && pIncHdr && pWriteExA && pWriteExW && pAlgA && pAlgW && pProtA && pProtW && pDav && pShowSec && pShowCert
+          && pZones && pNexus && pNexusEx && pDialCb && pFortezza && pCertUrl && pCertUrlA && pCachePath
+          && GetProcAddress(wi, "FtpGetFileEx") && GetProcAddress(wi, "FtpPutFileEx"), "566 exports present");
+    if (!pGetHdr || !pSetHdr || !pIncHdr || !pWriteExA || !pWriteExW || !pAlgA || !pAlgW || !pProtA || !pProtW || !pDav || !pShowSec || !pShowCert
+        || !pZones || !pNexus || !pNexusEx || !pDialCb || !pFortezza || !pCertUrl || !pCertUrlA || !pCachePath) return;
+
+    /* cache header slots: set, get, shared with Increment; 32 slots */
+    DWORD v = 0;
+    CHECK(pSetHdr(31, 0x566) && pGetHdr(31, &v) && v == 0x566, "header data set/get %lx", v);
+    CHECK(pIncHdr(31, &v) && v == 0x567 && pGetHdr(31, &v) && v == 0x567, "header data shared with Increment %lx", v);
+    CHECK(pSetHdr(31, 0) && pSetHdr(0, 0) , "header data reset");
+    SetLastError(0);
+    CHECK(!pSetHdr(32, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "SetUrlCacheHeaderData index 32");
+    SetLastError(0);
+    CHECK(!pGetHdr(32, &v) && GetLastError() == ERROR_INVALID_PARAMETER, "GetUrlCacheHeaderData index 32");
+    SetLastError(0);
+    CHECK(!pGetHdr(0, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "GetUrlCacheHeaderData NULL");
+    CHECK(!pGetHdr(0, (DWORD *)(ULONG_PTR)16) && GetLastError() == ERROR_INVALID_PARAMETER, "GetUrlCacheHeaderData bad pointer");
+
+    /* InternetWriteFileEx: a PUT body in two pieces, one per charset form */
+    char buf[256];
+    HINTERNET c = InternetConnectA(s, "127.0.0.1", (INTERNET_PORT)port, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    HINTERNET r = HttpOpenRequestA(c, "PUT", "/echo", NULL, NULL, NULL, 0, 0);
+    INTERNET_BUFFERSA ib = { sizeof ib };
+    ib.dwBufferTotal = 10;
+    CHECK(HttpSendRequestExA(r, &ib, NULL, 0, 0), "566 HttpSendRequestEx");
+    INTERNET_BUFFERSA wa = { sizeof wa };
+    wa.lpvBuffer = (void *)"abcde"; wa.dwBufferLength = 5;
+    INTERNET_BUFFERSW ww = { sizeof ww };
+    ww.lpvBuffer = (void *)"fghij"; ww.dwBufferLength = 5;
+    CHECK(pWriteExA(r, &wa, 0, 0), "InternetWriteFileExA");
+    CHECK(pWriteExW(r, &ww, 0, 0), "InternetWriteFileExW");
+    SetLastError(0);
+    wa.dwStructSize--;
+    CHECK(!pWriteExA(r, &wa, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetWriteFileExA wrong dwStructSize");
+    wa.dwStructSize++;
+    SetLastError(0);
+    CHECK(!pWriteExA(r, NULL, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetWriteFileExA NULL buffers");
+    wa.lpvBuffer = (void *)(ULONG_PTR)16;
+    SetLastError(0);
+    CHECK(!pWriteExA(r, &wa, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetWriteFileExA bad data pointer");
+    CHECK(HttpEndRequestA(r, NULL, 0, 0), "566 HttpEndRequest");
+    CHECK(read_all(r, buf, sizeof buf) == 10 && !strcmp(buf, "abcdefghij"), "InternetWriteFileEx body '%s'", buf);
+    InternetCloseHandle(r);
+    wa.lpvBuffer = (void *)"abcde";
+    SetLastError(0);
+    CHECK(!pWriteExA((HINTERNET)(ULONG_PTR)0x566566, &wa, 0, 0) && GetLastError() == ERROR_INVALID_HANDLE, "InternetWriteFileExA bad handle");
+    InternetCloseHandle(c);
+
+    /* names of algorithms and protocols: exact fit, one short, size query, unknown ids */
+    DWORD n = sizeof buf;
+    WCHAR wbuf[64];
+    CHECK(pAlgA(CALG_RC4, buf, &n, 0) && !strcmp(buf, "RC4") && n == 3, "AlgId RC4 '%s' %lu", buf, n);
+    n = 4; memset(buf, 'x', 8);
+    CHECK(pAlgA(CALG_MD5, buf, &n, 0) && !strcmp(buf, "MD5") && n == 3 && buf[4] == 'x', "AlgId exact fit");
+    n = 3; buf[0] = 'x'; SetLastError(0);
+    CHECK(!pAlgA(CALG_MD5, buf, &n, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == 4 && buf[0] == 'x', "AlgId one short %lu", n);
+    n = 0; SetLastError(0);
+    CHECK(!pAlgA(CALG_3DES, NULL, &n, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == sizeof "Triple DES", "AlgId size query %lu", n);
+    n = 64;
+    CHECK(pAlgW(CALG_RSA_KEYX, wbuf, &n, 0) && !lstrcmpW(wbuf, L"RSA") && n == 3, "AlgIdW RSA");
+    n = sizeof buf; SetLastError(0);
+    CHECK(!pAlgA(0x12345, buf, &n, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "AlgId unknown");
+    SetLastError(0);
+    CHECK(!pAlgA(CALG_RC4, buf, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "AlgId NULL length");
+    n = sizeof buf; SetLastError(0);
+    CHECK(!pAlgA(CALG_RC4, buf, &n, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "AlgId reserved");
+    n = 64; SetLastError(0);
+    CHECK(!pAlgW(CALG_RC4, (WCHAR *)(ULONG_PTR)16, &n, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "AlgIdW bad buffer");
+    n = sizeof buf;
+    CHECK(pProtA(0x800 /* SP_PROT_TLS1_2_CLIENT */, buf, &n, 0) && !strcmp(buf, "TLS 1.2") && n == 7, "Protocol TLS 1.2 '%s'", buf);
+    n = sizeof buf;
+    CHECK(pProtA(0x30 /* SSL3 client+server */, buf, &n, 0) && !strcmp(buf, "SSL 3.0"), "Protocol SSL 3.0 '%s'", buf);
+    n = 64;
+    CHECK(pProtW(0x80, wbuf, &n, 0) && !lstrcmpW(wbuf, L"TLS 1.0") && n == 7, "ProtocolW TLS 1.0");
+    n = 7; SetLastError(0);
+    CHECK(!pProtW(0x80, wbuf, &n, 0) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == 8, "ProtocolW one short %lu", n);
+    n = sizeof buf; SetLastError(0);
+    CHECK(!pProtA(0x880 /* two versions */, buf, &n, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "Protocol mix");
+    n = sizeof buf; SetLastError(0);
+    CHECK(!pProtA(0, buf, &n, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "Protocol 0");
+
+    /* HttpCheckDavCompliance against the test server's OPTIONS */
+    char url[128];
+    BOOL found = -1;
+    snprintf(url, sizeof url, "%sdav", base);
+    CHECK(pDav(url, "1", &found, NULL, NULL) && found == TRUE, "DAV class 1 found %d", found);
+    found = -1;
+    CHECK(pDav(url, "2", &found, NULL, NULL) && found == TRUE, "DAV class 2 found %d", found);
+    found = -1;
+    CHECK(pDav(url, "3", &found, NULL, NULL) && found == FALSE, "DAV class 3 absent %d", found);
+    found = -1;
+    snprintf(url, sizeof url, "%secho", base);
+    CHECK(pDav(url, "1", &found, NULL, NULL) && found == FALSE, "no DAV header %d", found);
+    found = -1; SetLastError(0);
+    CHECK(!pDav("http://127.0.0.1:1/dav", "1", &found, NULL, NULL) && found == FALSE && GetLastError() != 0, "DAV unreachable server");
+    SetLastError(0);
+    CHECK(!pDav("nonsense", "1", &found, NULL, NULL) && GetLastError() == ERROR_INTERNET_INVALID_URL, "DAV bad URL");
+    SetLastError(0);
+    CHECK(!pDav(NULL, "1", &found, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "DAV NULL url");
+    SetLastError(0);
+    CHECK(!pDav(url, NULL, &found, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "DAV NULL token");
+    SetLastError(0);
+    CHECK(!pDav(url, "1", NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "DAV NULL result");
+
+    /* certificate dialogs (no UI in the test): argument checks */
+    struct { DWORD size; void *cert; void *chain; DWORD rest[16]; } si = { sizeof si, &si };
+    CHECK(pShowSec(NULL, &si) == ERROR_SUCCESS, "ShowSecurityInfo");
+    CHECK(pShowSec(NULL, NULL) == ERROR_INVALID_PARAMETER, "ShowSecurityInfo NULL");
+    si.cert = NULL;
+    CHECK(pShowSec(NULL, &si) == ERROR_INVALID_PARAMETER, "ShowSecurityInfo no certificate");
+    si.cert = &si; si.size = 2;
+    CHECK(pShowSec(NULL, &si) == ERROR_INVALID_PARAMETER, "ShowSecurityInfo short dwSize");
+    CHECK(pShowCert(NULL, &si), "ShowCertificate");
+    SetLastError(0);
+    CHECK(!pShowCert(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "ShowCertificate NULL");
+    CHECK(pZones(), "UrlZonesDetach");
+
+    /* features Titania does not have: honest failure, arguments checked first */
+    DWORD l1 = 8, l2 = 8;
+    WCHAR w1[8], w2[8];
+    SetLastError(0);
+    CHECK(!pNexus() && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "ForceNexusLookup");
+    SetLastError(0);
+    CHECK(!pNexusEx(TRUE, w1, &l1, w2, &l2) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "ForceNexusLookupExW");
+    SetLastError(0);
+    CHECK(!pNexusEx(TRUE, w1, (DWORD *)(ULONG_PTR)16, w2, &l2) && GetLastError() == ERROR_INVALID_PARAMETER, "ForceNexusLookupExW bad length pointer");
+    SetLastError(0);
+    CHECK(!pDialCb(0, NULL) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetAutodialCallback");
+    SetLastError(0);
+    CHECK(!pFortezza(1, NULL, 0) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetFortezzaCommand logon");
+    SetLastError(0);
+    CHECK(!pFortezza(0, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetFortezzaCommand bad command");
+    SetLastError(0);
+    CHECK(!pCertUrl(base, buf, sizeof buf) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "InternetGetCertByURL");
+    SetLastError(0);
+    CHECK(!pCertUrlA(NULL, buf, sizeof buf) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetGetCertByURLA NULL url");
+    SetLastError(0);
+    CHECK(!pCertUrlA(base, NULL, 16) && GetLastError() == ERROR_INVALID_PARAMETER, "InternetGetCertByURLA NULL buffer");
+    SetLastError(0);
+    CHECK(!pCachePath("C:\\newcache") && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "UpdateUrlCacheContentPath");
+    SetLastError(0);
+    CHECK(!pCachePath(NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "UpdateUrlCacheContentPath NULL");
+}
+
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
@@ -2066,6 +2263,7 @@ int main(int argc, char **argv)
     jsproxy_tests();
     hhctrl_tests();
     test_topic_432_stubs();
+    legacy_566_tests(s);
     InternetCloseHandle(s);
     async_tests();
     crack_tests();

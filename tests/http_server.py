@@ -112,6 +112,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     do_PUT = do_POST
 
+    def do_OPTIONS(self):   # /dav is a WebDAV class 1 and 2 server, everything else plain HTTP
+        dav = [("DAV", "1, 2")] if self.path == "/dav" else []
+        self.reply(200, b"", [("Allow", "OPTIONS, GET, HEAD, POST, PUT")] + dav)
+
 
 def tls_context():
     d = tempfile.mkdtemp()

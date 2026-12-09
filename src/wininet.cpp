@@ -1398,7 +1398,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
 }
 
 /* ---- InternetOpenUrl ---- */
-static void *open_url(void *s, const std::string &url, const std::string &hdrs, DWORD flags, DWORD_PTR ctx)
+static void *open_url(void *s, const std::string &url, const std::string &hdrs, DWORD flags, DWORD_PTR ctx, const char *verb = "GET")
 {
     href sh = get(s, K_SESSION);
     if (!sh) return nullptr;
@@ -1413,7 +1413,7 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
     c->port = p.port[1] > p.port[0] ? (WORD)atoi(url.c_str() + p.port[0]) : 0;
     c->user = url.substr(p.user[0], p.user[1] - p.user[0]); c->pass = url.substr(p.pass[0], p.pass[1] - p.pass[0]);
     std::string obj = url.substr(p.path[0], p.extra[0] - p.path[0]) + url.substr(p.extra[0], url.find('#', p.extra[0]) - p.extra[0]);
-    href h = open_request_from(c, "GET", obj, "", "", flags | (scheme == "https" ? 0x00800000 : 0), ctx);
+    href h = open_request_from(c, verb, obj, "", "", flags | (scheme == "https" ? 0x00800000 : 0), ctx);
     unref(c);   /* h owns the only ref to internal K_CONNECT now (freed on h's close or failure) */
     if (!h) return nullptr;
     if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERR(17) /* OPERATION_CANCELLED */); return nullptr; }
@@ -5266,7 +5266,212 @@ static WINAPI BOOL tt_DeleteWpadCacheForNetworks(DWORD flags)
     return TRUE;
 }
 
+/* ---- legacy and internal exports (winineti.h; none is documented on learn.microsoft.com) ---- */
+
+/* FtpGetFileEx / FtpPutFileEx (wininet.h): the remote name as the server's bytes (ANSI), the local one wide */
+static WINAPI BOOL tt_FtpGetFileEx(HANDLE c, const char *remote, const WCHAR *local, BOOL fail_exist, DWORD attrs, DWORD flags, DWORD_PTR ctx)
+{
+    (void)attrs;
+    size_t n1 = 0, n2 = 0;
+    if (!remote || !local || !tt_safe_strnlen(remote, 1, 4096, &n1) || !tt_safe_wcsnlen(local, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_get_file_impl(c, a8(remote, (int)n1), u8(local, (int)n2), fail_exist, flags, ctx);
+}
+static WINAPI BOOL tt_FtpPutFileEx(HANDLE c, const WCHAR *local, const char *remote, DWORD flags, DWORD_PTR ctx)
+{
+    size_t n1 = 0, n2 = 0;
+    if (!local || !remote || !tt_safe_wcsnlen(local, 4096, &n1) || !tt_safe_strnlen(remote, 1, 4096, &n2)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return ftp_put_file_impl(c, u8(local, (int)n1), a8(remote, (int)n2), flags, ctx);
+}
+
+/* Get/SetUrlCacheHeaderData: the 32 DWORD slots of the cache index header (CACHE_HEADER_DATA_*), the ones
+ * IncrementUrlCacheHeaderData counts in */
+static WINAPI BOOL tt_GetUrlCacheHeaderData(DWORD idx, DWORD *out)
+{
+    if (idx >= 32 || !out || !tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    DWORD v = g_cache_header_data[idx];
+    pthread_mutex_unlock(&g_cache_mu);
+    memcpy(out, &v, sizeof v);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetUrlCacheHeaderData(DWORD idx, DWORD value)
+{
+    if (idx >= 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    pthread_mutex_lock(&g_cache_mu);
+    g_cache_header_data[idx] = value;
+    pthread_mutex_unlock(&g_cache_mu);
+    return TRUE;
+}
+
+/* InternetWriteFileExA/W: InternetWriteFile with the data in an INTERNET_BUFFERS (the counterpart of
+ * InternetReadFileEx; like it, only the first buffer of a chain is used). A short write is a failure. */
+template <class C> static BOOL write_ex(HANDLE r, inet_buffers<C> *b)
+{
+    inet_buffers<C> in;
+    if (!b || !tt_mem_readable(b, sizeof in)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memcpy(&in, b, sizeof in);
+    if (in.dwStructSize != sizeof in) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD done = 0;
+    if (!tt_InternetWriteFile(r, in.lpvBuffer, in.dwBufferLength, &done)) return FALSE;
+    if (done != in.dwBufferLength) { tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_InternetWriteFileExA(HANDLE r, inet_buffers<char> *b, DWORD f, DWORD_PTR c) { (void)f; (void)c; return write_ex(r, b); }
+static WINAPI BOOL tt_InternetWriteFileExW(HANDLE r, inet_buffers<WCHAR> *b, DWORD f, DWORD_PTR c) { (void)f; (void)c; return write_ex(r, b); }
+
+/* InternetAlgIdToString / InternetSecurityProtocolToString: the display name of a CryptoAPI ALG_ID or of
+ * an SP_PROT_* protocol (what the certificate dialogs show). *len is in characters: in, the buffer; out,
+ * the length without the NUL, or with it when the buffer is too small (ERROR_INSUFFICIENT_BUFFER). */
+template <class C> static BOOL name_out(const char *name, C *buf, DWORD *len, DWORD reserved)
+{
+    if (!name || reserved || !len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD have, n = (DWORD)strlen(name);
+    memcpy(&have, len, sizeof have);
+    if (!buf || have <= n) {
+        n++;
+        memcpy(len, &n, sizeof n);
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(buf, ((size_t)n + 1) * sizeof(C))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    for (DWORD i = 0; i <= n; i++) { C ch = (C)(unsigned char)name[i]; memcpy((BYTE *)buf + i * sizeof(C), &ch, sizeof ch); }   /* names are ASCII */
+    memcpy(len, &n, sizeof n);
+    return TRUE;
+}
+static const char *alg_id_name(DWORD alg)
+{
+    static const struct { DWORD id; const char *name; } t[] = {
+        { 0x8001, "MD2" }, { 0x8002, "MD4" }, { 0x8003, "MD5" }, { 0x8004, "SHA" }, { 0x8005, "MAC" }, { 0x8009, "HMAC" },
+        { 0x800C, "SHA256" }, { 0x800D, "SHA384" }, { 0x800E, "SHA512" },
+        { 0x2400, "RSA" }, { 0xA400, "RSA" }, { 0x2200, "DSS" }, { 0x2203, "ECDSA" },
+        { 0xAA01, "Diffie-Hellman" }, { 0xAA02, "Diffie-Hellman" }, { 0xAA04, "KEA" }, { 0xAA05, "ECDH" }, { 0xAE06, "ECDH" },
+        { 0x6601, "DES" }, { 0x6602, "RC2" }, { 0x6603, "Triple DES" }, { 0x6609, "Triple DES" }, { 0x660A, "Skipjack" },
+        { 0x660E, "AES" }, { 0x660F, "AES" }, { 0x6610, "AES" }, { 0x6611, "AES" }, { 0x6801, "RC4" }, { 0x6802, "SEAL" },
+    };
+    for (auto &e : t) if (e.id == alg) return e.name;
+    return nullptr;
+}
+/* the client and server bits of one protocol version (schannel.h SP_PROT_*) name it; a mix names nothing */
+static const char *sec_protocol_name(DWORD prot)
+{
+    static const struct { DWORD mask; const char *name; } t[] = {
+        { 0x0003, "PCT 1.0" }, { 0x000C, "SSL 2.0" }, { 0x0030, "SSL 3.0" }, { 0x00C0, "TLS 1.0" },
+        { 0x0300, "TLS 1.1" }, { 0x0C00, "TLS 1.2" }, { 0x3000, "TLS 1.3" },
+    };
+    for (auto &e : t) if (prot && !(prot & ~e.mask)) return e.name;
+    return nullptr;
+}
+static WINAPI BOOL tt_InternetAlgIdToStringA(DWORD alg, char *buf, DWORD *len, DWORD reserved) { return name_out(alg_id_name(alg), buf, len, reserved); }
+static WINAPI BOOL tt_InternetAlgIdToStringW(DWORD alg, WCHAR *buf, DWORD *len, DWORD reserved) { return name_out(alg_id_name(alg), buf, len, reserved); }
+static WINAPI BOOL tt_InternetSecurityProtocolToStringA(DWORD prot, char *buf, DWORD *len, DWORD reserved) { return name_out(sec_protocol_name(prot), buf, len, reserved); }
+static WINAPI BOOL tt_InternetSecurityProtocolToStringW(DWORD prot, WCHAR *buf, DWORD *len, DWORD reserved) { return name_out(sec_protocol_name(prot), buf, len, reserved); }
+
+/* HttpCheckDavCompliance: asks the server with OPTIONS and looks for the compliance class (RFC 4918 "1",
+ * "2", ...) in its DAV header. TRUE once the server answered; *found tells whether the class is listed. */
+static bool dav_lists(const std::string &dav, const std::string &want)
+{
+    size_t i = 0;
+    while (i <= dav.size()) {
+        size_t e = dav.find(',', i);
+        if (e == std::string::npos) e = dav.size();
+        size_t a = i, b = e;
+        while (a < b && (dav[a] == ' ' || dav[a] == '\t')) a++;
+        while (b > a && (dav[b - 1] == ' ' || dav[b - 1] == '\t')) b--;
+        if (b - a == want.size() && !strncasecmp(dav.c_str() + a, want.c_str(), want.size())) return true;
+        i = e + 1;
+    }
+    return false;
+}
+static WINAPI BOOL tt_HttpCheckDavCompliance(const char *url, const char *token, BOOL *found, HANDLE hwnd, void *reserved)
+{
+    (void)hwnd; (void)reserved;
+    size_t n1 = 0, n2 = 0;
+    if (!url || !token || !found || !tt_mem_writable(found, sizeof *found) || !tt_safe_strnlen(url, 1, 8192, &n1) || !n1
+        || !tt_safe_strnlen(token, 1, 256, &n2) || !n2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    BOOL no = FALSE;
+    memcpy(found, &no, sizeof no);
+    HANDLE ses = tt_InternetOpenA("Microsoft-WebDAV-MiniRedir", 0 /* PRECONFIG */, nullptr, nullptr, 0);
+    if (!ses) return FALSE;
+    HANDLE req = open_url(ses, a8(url, (int)n1), "", 0x84000000 /* RELOAD | NO_CACHE_WRITE */, 0, "OPTIONS");
+    DWORD err = tt_get_last_error();
+    if (req) {
+        char dav[1024] = "DAV";
+        DWORD len = sizeof dav;
+        if (tt_HttpQueryInfoA(req, 0xFFFF /* HTTP_QUERY_CUSTOM */, dav, &len, nullptr) && dav_lists(std::string(dav, len), std::string(token, n2))) {
+            BOOL yes = TRUE;
+            memcpy(found, &yes, sizeof yes);
+        }
+        tt_InternetCloseHandle(req);
+    }
+    tt_InternetCloseHandle(ses);
+    if (!req) tt_set_last_error(err);
+    return req != nullptr;
+}
+
+/* The certificate dialogs. Like ShowX509EncodedCertificate above, the arguments are checked and the call
+ * returns as if the user had closed the dialog: it only informs, the program gets nothing back from it. */
+static WINAPI DWORD tt_ShowSecurityInfo(HANDLE parent, void *info)
+{
+    (void)parent;
+    struct { DWORD size; void *cert; } head;   /* INTERNET_SECURITY_INFO starts with dwSize, pCertificate */
+    if (!info || !tt_mem_readable(info, sizeof head)) return ERROR_INVALID_PARAMETER;
+    memcpy(&head, info, sizeof head);
+    if (head.size < sizeof head || !head.cert) return ERROR_INVALID_PARAMETER;
+    return 0;
+}
+static WINAPI BOOL tt_ShowCertificate(HANDLE parent, void *cert)
+{
+    (void)parent;
+    if (!cert || !tt_mem_readable(cert, sizeof(void *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+/* UrlZonesDetach: drops what the zone manager keeps per thread; Titania's keeps nothing there */
+static WINAPI BOOL tt_UrlZonesDetach(void) { return TRUE; }
+
+/* What Titania has no counterpart for, failing the way a system without the feature does: the Passport
+ * nexus (service shut down), Fortezza cards, dial-up autodial callbacks, certificates by URL, and moving
+ * the cache directory (its place follows the prefix). Arguments are still checked first. */
+static BOOL legacy_unsupported(const char *what)
+{
+    TT_FIXME("wininet: %s is not supported\n", what);
+    tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */);
+    return FALSE;
+}
+static WINAPI BOOL tt_ForceNexusLookup(void) { return legacy_unsupported("ForceNexusLookup"); }
+static WINAPI BOOL tt_ForceNexusLookupExW(BOOL force, WCHAR *reg_url, DWORD *reg_len, WCHAR *realm, DWORD *realm_len)
+{
+    (void)force; (void)reg_url; (void)realm;
+    if ((reg_len && !tt_mem_writable(reg_len, sizeof *reg_len)) || (realm_len && !tt_mem_writable(realm_len, sizeof *realm_len))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return legacy_unsupported("ForceNexusLookupExW");
+}
+static WINAPI BOOL tt_InternetAutodialCallback(DWORD op, const void *param) { (void)op; (void)param; return legacy_unsupported("InternetAutodialCallback"); }
+static WINAPI BOOL tt_InternetFortezzaCommand(DWORD cmd, HANDLE hwnd, DWORD_PTR reserved)
+{
+    (void)hwnd; (void)reserved;
+    if (cmd < 1 || cmd > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* FORTEZZA_CMD_LOGON, _LOGOFF, _CHANGE_PERSONALITY */
+    return legacy_unsupported("InternetFortezzaCommand");
+}
+static WINAPI BOOL tt_InternetGetCertByURLA(const char *url, char *text, DWORD cb)
+{
+    size_t n = 0;
+    if (!url || !tt_safe_strnlen(url, 1, 8192, &n) || !n || (cb && (!text || !tt_mem_writable(text, cb)))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return legacy_unsupported("InternetGetCertByURL");
+}
+static WINAPI BOOL tt_InternetGetCertByURL(const char *url, char *text, DWORD cb) { return tt_InternetGetCertByURLA(url, text, cb); }
+static WINAPI BOOL tt_UpdateUrlCacheContentPath(const char *path)
+{
+    size_t n = 0;
+    if (!path || !tt_safe_strnlen(path, 1, 4096, &n) || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return legacy_unsupported("UpdateUrlCacheContentPath");
+}
+
+
 TT_EXPORTS("wininet", wininet,
+    TT_X(FtpGetFileEx), TT_X(FtpPutFileEx), TT_X(GetUrlCacheHeaderData), TT_X(SetUrlCacheHeaderData), TT_X(InternetWriteFileExA),
+    TT_X(InternetWriteFileExW), TT_X(InternetAlgIdToStringA), TT_X(InternetAlgIdToStringW), TT_X(InternetSecurityProtocolToStringA), TT_X(InternetSecurityProtocolToStringW),
+    TT_X(HttpCheckDavCompliance), TT_X(ShowSecurityInfo), TT_X(ShowCertificate), TT_X(UrlZonesDetach), TT_X(ForceNexusLookup),
+    TT_X(ForceNexusLookupExW), TT_X(InternetAutodialCallback), TT_X(InternetFortezzaCommand), TT_X(InternetGetCertByURL), TT_X(InternetGetCertByURLA),
+    TT_X(UpdateUrlCacheContentPath),
     TT_X(InternetGetConnectedState), TT_X(InternetGetConnectedStateEx), TT_X(InternetGetConnectedStateExW), TT_X(InternetGetConnectedStateExA),
     TT_X(InternetAttemptConnect), TT_X(InternetCheckConnectionW), TT_X(InternetCheckConnectionA),
     TT_X(InternetQueryOptionW), TT_X(InternetQueryOptionA),
