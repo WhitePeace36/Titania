@@ -1890,6 +1890,7 @@ run "gdi_opm_icm_555 (gdi32 Wave GDI-1: 50 exports — ICM/ColorMatch/Gamut, OPM
 run "user32_dwm_band_556 (Wave U32-1: 59 user32 exports + SetProcessRestrictionExemption stub fix — gSharedInfo/gapfnScSendMessage, bands, DComp/DWM, win32u wrappers, shell actions)" "USER32_DWM_BAND_556 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_dwm_band_556.exe
 run "combase_winrt_co_557 (Wave CB-2: 45 combase exports — 20 remaining DOC Ro*/WinRT/Strings/CoCancel*/Security/Marshal + 25 undoc ServiceDomain/Verifier/Lifecycle/TLS/Catalog/FuncDescs)" "COMBASE_WINRT_CO_557 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combase_winrt_co_557.exe
 run "gdi_font_emf_558 (gdi32 Wave GDI-2: 54 exports — Fonts/EUDC/Glyphs/VariationStore/UFI + EMF Spooling/Forms/Printer/Script/GLS/DeviceCapabilitiesEx)" "GDI_FONT_EMF_558 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania gdi_font_emf_558.exe
+run "user32_rim_inject_559 (Wave U32-2: 52 user32 exports — 23 RIM* + 11 Input Injection + 18 Delegated/Handwriting/Inertia/InputSpace/MIT/Cursor/DManip)" "USER32_RIM_INJECT_559 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_rim_inject_559.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
