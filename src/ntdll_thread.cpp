@@ -509,7 +509,7 @@ static TT_TRACE_NI void trace_context_flags(const char *fn, HANDLE h, const void
     memcpy(&f, (const uint8_t *)ctx + offsetof(CONTEXT, ContextFlags), sizeof f);
     tt_log("%s(%p, %p): ContextFlags=%#x\n", fn, h, ctx, (unsigned)f);
 }
-static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx)
+static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx, tt_self_context *self = nullptr)
 {
     if (probe_ctx) {
         NTSTATUS pst = 0;
@@ -523,21 +523,16 @@ static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx)
     if (!tt_process_access_ok(h, 0x8 /* THREAD_GET_CONTEXT */)) return ST_ACCESS_DENIED;
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
-    API(gtc, "kernel32", GetThreadContext, BOOL (WINAPI *GetThreadContext_t)(HANDLE, void *));
     KeepLastError keep;
-    if (!gtc(h, &local)) return last_status();
+    if (!tt_thread_context(h, &local, false, self)) return last_status();
     memcpy(ctx, &local, sizeof local);
     return ST_SUCCESS;
-}
-static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx)
-{
-    return nt_get_context_thread_impl(h, ctx, true);
 }
 NTSTATUS tt_nt_get_context_thread_internal(HANDLE ht, CONTEXT *ctx)
 {
     return nt_get_context_thread_impl(ht, ctx, false);
 }
-static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe_ctx)
+static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe_ctx, tt_self_context *self = nullptr)
 {
     if (probe_ctx) {
         NTSTATUS pst = 0;
@@ -551,14 +546,33 @@ static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe
     if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
-    API(stc, "kernel32", SetThreadContext, BOOL (WINAPI *SetThreadContext_t)(HANDLE, const void *));
     KeepLastError keep;
-    return stc(h, &local) ? ST_SUCCESS : last_status();
+    return tt_thread_context(h, &local, true, self) ? ST_SUCCESS : last_status();
 }
-static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
+#ifdef __x86_64__
+/* x64: the exports are seh_asm.S's entries (SELF_CTX_ENTRY). They capture the caller's frame, which is the calling
+ * thread's own context as the system call returns: what NtGetContextThread reports of it, and what
+ * NtSetContextThread changes (the thread then goes on with it, rax = STATUS_SUCCESS). */
+extern "C" {
+WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx);
+WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx);
+__attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_nt_get_context_entry(HANDLE h, void *ctx, tt_self_context *self)
 {
-    return nt_set_context_thread_impl(h, ctx, true);
+    tt_self_context_init(self);
+    return nt_get_context_thread_impl(h, ctx, true, self);
 }
+__attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_nt_set_context_entry(HANDLE h, const void *ctx, tt_self_context *self)
+{
+    tt_self_context_init(self);
+    NTSTATUS st = nt_set_context_thread_impl(h, ctx, true, self);
+    if (!st && self->apply) tt_self_context_leave(self, 0);
+    return st;
+}
+}
+#else
+static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx) { return nt_get_context_thread_impl(h, ctx, true); }
+static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx) { return nt_set_context_thread_impl(h, ctx, true); }
+#endif
 NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
 {
     return nt_set_context_thread_impl(ht, ctx, false);

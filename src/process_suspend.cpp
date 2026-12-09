@@ -1957,7 +1957,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
     if (!err && !set) { memcpy(c, &mine, sizeof mine); c->ContextFlags = f; }
     return err;
 }
-BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
+BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
@@ -1967,21 +1967,47 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (t == tt_current()) {
-        /* only its debug registers (hardware breakpoints on itself, as anti-tamper and hooking code sets them) */
-        if (set && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(t, c); return TRUE; }
-        if (!set) {   /* through a real handle to itself as through the pseudo handle (bug: ERROR_NOT_SUPPORTED) */
-            /* only the parts asked for, as Windows (bug: the capture went into the caller's CONTEXT and replaced
-             * all of it, also what the program kept in the parts it did not ask for) */
-            extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
-            DWORD f = c->ContextFlags;
-            CONTEXT now;
-            ((void (WINAPI *)(CONTEXT *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(&now);
-            if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &now, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
-            c->ContextFlags = f;
-            if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
+        DWORD f = c->ContextFlags;
+        if (set) {
+            /* By the parts asked for, as Windows: none of them (ContextFlags 0, or the architecture bit alone) changes
+             * nothing and succeeds. (Bug: only the debug registers alone were accepted, everything else was
+             * ERROR_NOT_SUPPORTED: a packer's call with ContextFlags 0 failed and it gave up.) The debug registers
+             * are the thread's hardware breakpoints. The control, integer and floating point parts are what the
+             * call returns to the program with: they go into the frame captured at the call's entry (self), which
+             * the entry then leaves through. Without one (32-bit; a caller inside the runtime) these stay
+             * ERROR_NOT_SUPPORTED, and nothing is applied. Segments and the XSTATE part are accepted and left as
+             * they are. */
+            DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : 0;
+            DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
+            if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+            if (parts & 0x10) tt_dr_set(t, c);
+#ifdef __x86_64__
+            if (regs) {
+                CONTEXT *d = &self->ctx;
+                if (regs & 1) { d->Rip = c->Rip; d->Rsp = c->Rsp; d->EFlags = c->EFlags; d->SegCs = c->SegCs; }
+                /* a system call's frame has the non-volatile registers only: the volatile ones are the kernel's on
+                 * return, rax the status (Windows reports such a frame as CONTEXT_SERVICE_ACTIVE) */
+                if (regs & 2) {
+                    d->Rbx = c->Rbx; d->Rbp = c->Rbp; d->Rsi = c->Rsi; d->Rdi = c->Rdi;
+                    d->R12 = c->R12; d->R13 = c->R13; d->R14 = c->R14; d->R15 = c->R15;
+                }
+                if (regs & 8) { memcpy(&d->FltSave, &c->FltSave, sizeof d->FltSave); d->MxCsr = c->MxCsr; }
+                self->apply = 1;
+            }
+#endif
             return TRUE;
         }
-        tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;   /* the rest of the current thread is handled by the caller */
+        /* through a real handle to itself as through the pseudo handle (bug: ERROR_NOT_SUPPORTED) */
+        /* only the parts asked for, as Windows (bug: the capture went into the caller's CONTEXT and replaced
+         * all of it, also what the program kept in the parts it did not ask for) */
+        extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        CONTEXT now;
+        const CONTEXT *src = self ? &self->ctx : &now;
+        if (!self) ((void (WINAPI *)(CONTEXT *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(&now);
+        if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
+        c->ContextFlags = f;
+        if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
+        return TRUE;
     }
     DWORD err = thread_context(t, c, set);
     if (err) { tt_set_last_error(err); return FALSE; }

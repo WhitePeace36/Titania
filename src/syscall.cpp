@@ -1361,6 +1361,48 @@ bool tt_syscall_step_stub(void *ucv)
     tt_syscall_redirect(ucv, (uintptr_t)base + 32u * idx + 0x14, false);
     return true;
 }
+/* The calling thread's own context for Nt{Get,Set}ContextThread and kernel32's wrappers. c is the frame their entry
+ * captured (seh_asm.S SELF_CTX_ENTRY): the non-volatile registers, Rip = the entry's return address, Rsp = its slot.
+ * What Windows shows there is the return from the system call, so:
+ *  - the program's own "syscall" / int 0x2e (the caller is tt_sud_nt_entry): the address after the instruction,
+ *    the program's stack pointer, flags and rbp, from tt_sud_nt_entry's frame;
+ *  - ntdll's stub or a call of the export: the "ret" after the stub's "syscall" (NtGetContextThread + 0x14) with
+ *    Rsp at the return address, which that "ret" pops. A context read here and set again from the same stack depth
+ *    so returns from the second call, as on Windows.
+ * tt_self_context_leave: the thread goes on with the context (a SetThreadContext changed it): the registers a
+ * system call's return leaves (rax the result, rcx = Rip, r11 = the flags, the other volatile ones cleared), and no
+ * instrumentation callback (as NtContinue). */
+extern "C" char tt_instr_nt_entry[], tt_instr_nt_entry_end[], tt_self_ctx_ret[];
+extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec);
+void tt_self_context_init(tt_self_context *self)
+{
+    CONTEXT *c = &self->ctx;
+    uintptr_t ret = (uintptr_t)c->Rip;
+    self->apply = 0; self->raw_frame = 0;
+    c->Dr0 = c->Dr1 = c->Dr2 = c->Dr3 = c->Dr6 = c->Dr7 = 0;
+    c->SegCs = 0x33; c->SegDs = c->SegEs = c->SegSs = c->SegGs = 0x2b; c->SegFs = 0x53;   /* Windows' selectors, as every context here shows them */
+    if (in_span(ret, tt_sud_nt_entry, tt_sud_nt_entry_end)) {
+        const uintptr_t *f = (const uintptr_t *)c->Rbp;   /* tt_sud_nt_entry's rbp: the program's, then the header */
+        self->raw_frame = (uintptr_t)f;
+        c->Rbp = f[0]; c->Rsp = f[1]; c->Rip = f[2]; c->EFlags = (DWORD)f[3];
+        return;
+    }
+    if (in_span(ret, tt_instr_nt_entry, tt_instr_nt_entry_end)) {   /* a stub, with an instrumentation callback set */
+        const uintptr_t *f = (const uintptr_t *)c->Rbp;
+        c->Rbp = f[0]; c->Rsp = f[1];
+    }
+    int n = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtGetContextThread");
+    uint8_t *stubs = stubs_on && n >= 0 ? tt_ntdll_stubs() : NULL;
+    c->Rip = stubs ? (uintptr_t)stubs + 32u * (unsigned)n + 0x14 : (uintptr_t)tt_self_ctx_ret;
+}
+void tt_self_context_leave(tt_self_context *self, uint64_t rax)
+{
+    CONTEXT *c = &self->ctx;
+    c->Rax = rax; c->Rcx = c->Rip; c->R11 = c->EFlags;
+    c->Rdx = c->R8 = c->R9 = c->R10 = 0;
+    if (self->raw_frame) tt_sud_last_caller = ((const uintptr_t *)self->raw_frame)[4];   /* as tt_sud_nt_entry's exit */
+    tt_RtlRestoreContext(c, NULL);
+}
 /* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
  * as the instruction leaves them). rt_sigprocmask acts on the mask the handler's return puts back; a new thread or
  * a vfork cannot be made from here */

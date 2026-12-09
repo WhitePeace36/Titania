@@ -1739,6 +1739,15 @@ void tt_dbg_dll(const struct tt_module *m, bool load);
 void tt_dbg_process_exit(DWORD code);
 bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set);   /* a thread stopped at an event: its context there */
 void tt_dr_set(tt_thread *t, const CONTEXT *c);   /* the debug registers of a context (CONTEXT_DEBUG_REGISTERS) */
+/* The calling thread's own context as its GetThreadContext / SetThreadContext call (Nt or kernel32) returns to the
+ * program: x64 captures it at the call's entry (seh_asm.S SELF_CTX_ENTRY, syscall.cpp tt_self_context_init); 32-bit
+ * has none (NULL). apply: a SetThreadContext changed it, the call leaves through tt_self_context_leave. */
+struct tt_self_context { CONTEXT ctx; uint64_t apply; uint64_t raw_frame; };
+BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self = nullptr);   /* process_suspend.cpp */
+#ifdef __x86_64__
+void tt_self_context_init(tt_self_context *self);
+void __attribute__((noreturn)) tt_self_context_leave(tt_self_context *self, uint64_t rax);
+#endif
 void tt_dr_get(tt_thread *t, CONTEXT *c);
 void tt_dr_clear(tt_thread *t);
 void tt_dr_trap(CONTEXT *c, const void *siginfo);   /* signal handler: a single step or breakpoint hit (Dr6) */

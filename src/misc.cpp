@@ -1314,22 +1314,47 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
-static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c)
+static BOOL get_thread_context(HANDLE h, CONTEXT *c, tt_self_context *self)
 {
     if (!c) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
-    BOOL ok = tt_thread_context(h, c, false);
+    BOOL ok = tt_thread_context(h, c, false, self);
     if (__builtin_expect(tt_debug >= 2, 0)) tt_log("GetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
     return ok;
 }
-static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c)
+static BOOL set_thread_context(HANDLE h, const CONTEXT *c, tt_self_context *self)
 {
-    extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
     if (h == (HANDLE)(LONG_PTR)-2 && c && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
-    BOOL ok = tt_thread_context(h, (CONTEXT *)c, true);
+    BOOL ok = tt_thread_context(h, (CONTEXT *)c, true, self);
     if (__builtin_expect(tt_debug >= 2, 0) && c) tt_log("SetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
     return ok;
 }
+#ifdef __x86_64__
+/* x64: the exports are seh_asm.S's entries (SELF_CTX_ENTRY), which capture the caller's frame for the calling thread's
+ * own context and call these. */
+extern "C" {
+WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c);
+WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c);
+__attribute__((visibility("hidden"))) WINAPI BOOL tt_get_thread_context_entry(HANDLE h, CONTEXT *c, tt_self_context *self)
+{
+    tt_self_context_init(self);
+    return get_thread_context(h, c, self);
+}
+__attribute__((visibility("hidden"))) WINAPI BOOL tt_set_thread_context_entry(HANDLE h, const CONTEXT *c, tt_self_context *self)
+{
+    tt_self_context_init(self);
+    DWORD64 rip = self->ctx.Rip, rsp = self->ctx.Rsp;
+    BOOL ok = set_thread_context(h, c, self);
+    /* On Windows the thread goes on with rax = STATUS_SUCCESS, the system call's. Where the context is this call's
+     * own return (what a GetThreadContext from the same stack depth reported: the stub's "ret", this return slot)
+     * that runs on through kernelbase's frame and SetThreadContext returns TRUE: so it does here. */
+    if (ok && self->apply) tt_self_context_leave(self, self->ctx.Rip == rip && self->ctx.Rsp == rsp);
+    return ok;
+}
+}
+#else
+static WINAPI BOOL tt_GetThreadContext(HANDLE h, CONTEXT *c) { return get_thread_context(h, c, NULL); }
+static WINAPI BOOL tt_SetThreadContext(HANDLE h, const CONTEXT *c) { return set_thread_context(h, c, NULL); }
+#endif
 /* The rights asked for (bug: every handle could do everything). None at all: ERROR_ACCESS_DENIED (SeAccessCheck grants
  * nothing for an empty mask; bug: OpenProcess(0) gave a handle). Mandatory integrity as Windows labels processes
  * (NO_WRITE_UP | NO_READ_UP, the process token's default label policy): a caller below the target's level loses the

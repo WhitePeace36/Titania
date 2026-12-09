@@ -3076,7 +3076,6 @@ static BOOL wow64_context(HANDLE h, void *c, bool set)
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     return tt_rthread_context_machine(o.get(), c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 0x14C, set);
 #else
-    extern BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set);
     return tt_thread_context(h, (CONTEXT *)c, set);
 #endif
 }

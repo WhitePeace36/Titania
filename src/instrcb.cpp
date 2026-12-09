@@ -248,6 +248,8 @@ __asm__(".pushsection .text\n"
         "    .cfi_def_cfa %rsp, 8\n"
         "    ret\n"
         "    .cfi_endproc\n"
+        ".globl tt_instr_nt_entry_end\n.hidden tt_instr_nt_entry_end\n"
+        "tt_instr_nt_entry_end:\n"
         ".size tt_instr_nt_entry, .-tt_instr_nt_entry\n"
         /* tt_instr_kiuser_call(entry, fn, a1, a2, a3, regs) (ms_abi): a transition to user mode at entry
          * (KiUserApcDispatcher, LdrInitializeThunk) through the callback. For APCs (regs == NULL), the caller's state

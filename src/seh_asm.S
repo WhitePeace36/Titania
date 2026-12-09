@@ -233,6 +233,47 @@ tt_restore_context_iret:
     movq 0x80(%rcx), %rcx
     iretq
 
+/* Nt{Get,Set}ContextThread and kernel32's Get/SetThreadContext: impl(h, ctx, tt_self_context *self) with the caller's
+ * frame in self (titania.h): the non-volatile registers as the call found them, Rsp = the slot of the return address
+ * (where Windows' stub stands at its "syscall"), Rip = the return address (tt_self_context_init makes the address
+ * the program sees of it), rax and the volatile registers 0. That is the calling thread's own context as the call
+ * returns: read by Get, changed by Set, which then leaves through it (tt_self_context_leave). tt_self_ctx_ret: the
+ * "ret" such a context names when ntdll has no system call stubs. */
+.macro SELF_CTX_ENTRY name, impl
+    .globl \name
+    .type \name, @function
+\name:
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-16, %rsp
+    subq $0x510, %rsp                  /* 0x20 home, 0x10 free, tt_self_context (0x4d0 + 0x10) */
+    leaq 0x30(%rsp), %rax
+    SAVE_REGS
+    movq $0, 0x80(%rax)
+    movq $0, 0x88(%rax)
+    movq $0, 0xb8(%rax)
+    movq $0, 0xc0(%rax)
+    movq (%rbp), %r10
+    movq %r10, 0xa0(%rax)
+    leaq 8(%rbp), %r10
+    movq %r10, 0x98(%rax)
+    movq 8(%rbp), %r10
+    movq %r10, 0xf8(%rax)
+    movq %rax, %r8
+    call \impl
+    movq %rbp, %rsp
+    popq %rbp
+    ret
+    .size \name, .-\name
+.endm
+SELF_CTX_ENTRY tt_NtGetContextThread, tt_nt_get_context_entry
+    .globl tt_self_ctx_ret
+    .hidden tt_self_ctx_ret
+    .set tt_self_ctx_ret, . - 1
+SELF_CTX_ENTRY tt_NtSetContextThread, tt_nt_set_context_entry
+SELF_CTX_ENTRY tt_GetThreadContext, tt_get_thread_context_entry
+SELF_CTX_ENTRY tt_SetThreadContext, tt_set_thread_context_entry
+
 /* void RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args) */
     .globl tt_RaiseException
     .type tt_RaiseException, @function
