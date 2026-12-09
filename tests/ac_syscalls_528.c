@@ -148,11 +148,13 @@ static void test_table(void)
     cpe_t cpe[3] = { (cpe_t)ntn("CreateProcessEx"), (cpe_t)ntp("ZwCreateProcessEx"), (cpe_t)emit_raw(16, N_CREATE_PROCESS_EX, 9) };
     HANDLE me = GetCurrentProcess(), limited = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 4096, NULL), sec_ro = NULL;
+    CHECK(sec && DuplicateHandle(me, sec, me, &sec_ro, SECTION_MAP_READ, FALSE, 0));
     CHECK(limited != NULL && ev != NULL);
     for (int i = 0; i < 3; i++) {
         if (!ahc[i] || !cpe[i]) { CHECK(!"Nt/Zw export missing"); continue; }
         US_ image = { 0, 0, NULL };
-        CHECKX(ahc[i](0, &image), ST_NOT_FOUND);              /* lookup: nothing cached */
+        CHECKX(ahc[i](0, &image), ST_NOT_FOUND);              /* lookup: nothing cached (empty name: unverified on Windows 10) */
         CHECKX(ahc[i](0, NULL), ST_INVALID_PARAMETER);
         CHECKX(ahc[i](0, (void *)(ULONG_PTR)0x10), ST_AV);
         arm_guard(guard_page);
@@ -163,6 +165,13 @@ static void test_table(void)
         CHECKX(ahc[i](0, rw_guard + 4096 - sizeof(US_)), ST_NOT_FOUND);   /* ends exactly at the page end */
         CHECKX(ahc[i](2, &image), ST_ACCESS_DENIED);          /* update: SeTcbPrivilege only */
         CHECKX(ahc[i](3, NULL), ST_ACCESS_DENIED);            /* flush */
+        CHECKX(ahc[i](1, &image), ST_ACCESS_DENIED);          /* remove */
+        CHECKX(ahc[i](4, &image), ST_ACCESS_DENIED);          /* snapshots, database refresh */
+        CHECKX(ahc[i](5, &image), ST_ACCESS_DENIED);
+        CHECKX(ahc[i](7, &image), ST_ACCESS_DENIED);
+        for (ULONG c = 8; c <= 10; c++) CHECKX(ahc[i](c, &image), ST_NOT_SUPPORTED);   /* not privilege-gated */
+        CHECKX(ahc[i](6, &image), ST_NOT_FOUND);
+        CHECKX(ahc[i](11, &image), ST_NOT_FOUND);
         CHECKX(ahc[i](12, &image), ST_INVALID_PARAMETER);     /* past the last service class */
         CHECKX(ahc[i](0xFFFFFFFFu, &image), ST_INVALID_PARAMETER);
 
@@ -175,6 +184,16 @@ static void test_table(void)
         CHECKX(cpe[i](&np, 0, NULL, NULL, 0, NULL, NULL, NULL, 0), ST_INVALID_PARAMETER);         /* no parent */
         CHECKX(cpe[i](&np, 0, NULL, me, 0x80000000u, NULL, NULL, NULL, 0), ST_INVALID_PARAMETER); /* unknown flag */
         CHECKX(cpe[i](&np, 0, NULL, me, 0x4, NULL, NULL, NULL, 0), ST_NOT_SUPPORTED);             /* INHERIT_HANDLES */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0x300, NULL, NULL, NULL, 0), ST_NOT_SUPPORTED);           /* INHERIT_FROM_PARENT | SUSPENDED */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0x20000, NULL, NULL, NULL, 0), ST_NOT_SUPPORTED);         /* highest named flag */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0x40000, NULL, NULL, NULL, 0), ST_INVALID_PARAMETER);     /* first unnamed bit */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0, NULL, NULL, NULL, 1), ST_INVALID_PARAMETER);           /* job level, no job set */
+        void *bad_oa = (void *)(ULONG_PTR)0x10;               /* unreadable, but the parent is looked at first */
+        CHECKX(cpe[i](&np, 0, bad_oa, (HANDLE)(ULONG_PTR)0xBAD0, 0, NULL, NULL, NULL, 0), ST_INVALID_HANDLE);
+        CHECKX(cpe[i](&np, 0, bad_oa, me, 0, NULL, NULL, NULL, 0), ST_AV);
+        CHECKX(cpe[i](&np, 0, bad_oa, me, 0, ev, NULL, NULL, 0), ST_AV);                          /* ... and before the section */
+        CHECKX(cpe[i](&np, 0, NULL, me, 0, sec, NULL, NULL, 0), ST_NOT_SUPPORTED);
+        CHECKX(cpe[i](&np, 0, NULL, me, 0, sec_ro, NULL, NULL, 0), ST_ACCESS_DENIED);             /* needs SECTION_MAP_EXECUTE */
         CHECKX(cpe[i](&np, 0, NULL, (HANDLE)(ULONG_PTR)0xBAD0, 0, NULL, NULL, NULL, 0), ST_INVALID_HANDLE);
         CHECKX(cpe[i](&np, 0, NULL, (HANDLE)(LONG_PTR)-2, 0, NULL, NULL, NULL, 0), ST_OBJECT_TYPE_MISMATCH);
         CHECKX(cpe[i](&np, 0, NULL, ev, 0, NULL, NULL, NULL, 0), ST_OBJECT_TYPE_MISMATCH);
@@ -190,6 +209,8 @@ static void test_table(void)
     CHECKX(((cp_t)ntn("CreateProcess"))(&np2, 0, NULL, me, TRUE, NULL, NULL, NULL), ST_NOT_SUPPORTED);
     CloseHandle(ev);
     CloseHandle(limited);
+    CloseHandle(sec_ro);
+    CloseHandle(sec);
 }
 
 static void test_wfmo32(void)

@@ -2313,40 +2313,47 @@ static WINAPI NTSTATUS tt_NtAcquireProcessActivityReference(HANDLE *out, HANDLE 
 }
 
 /* The legacy thread-less process creation (a process object from an image section, its first thread made later by
- * NtCreateThread). Arguments are checked in the kernel's order; a process without a thread cannot exist here, so a
- * valid request ends in STATUS_NOT_SUPPORTED. */
+ * NtCreateThread). Arguments are checked in PspCreateProcess' order (flags, parent, job level, object attributes,
+ * section, debug port, exception port); a process without a thread cannot exist here, so a valid request ends in
+ * STATUS_NOT_SUPPORTED. */
 static WINAPI NTSTATUS tt_NtCreateProcessEx(HANDLE *out, ACCESS_MASK access, const OA *oa, HANDLE parent_proc,
                                             ULONG flags, HANDLE section_h, HANDLE debug_port, HANDLE exception_port,
                                             ULONG job_member_level)
 {
-    (void)access; (void)job_member_level;
+    (void)access;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (!parent_proc) return ST_INVALID_PARAMETER;   /* the kernel wants a parent before it looks at anything else */
-    /* BREAKAWAY, NO_DEBUG_INHERIT, INHERIT_HANDLES, OVERRIDE_ADDRESS_SPACE, LARGE_PAGES, LARGE_PAGE_SYSTEM_DLL */
-    if (flags & ~0x3Fu) return ST_INVALID_PARAMETER;
-    if (oa) {
-        std::u16string n;
-        OA oa_copy = {};
-        if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
-        if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
-    }
+    /* Windows 10's exact legal mask is not known; the highest PROCESS_CREATE_FLAGS_* bit any header names is 0x20000,
+     * so only bits above it are certainly illegal. Everything else gets the honest answer below. */
+    if (flags & ~0x0003FFFFu) return ST_INVALID_PARAMETER;
     if ((LONG_PTR)parent_proc != -1) {
         tt::Ref pr;
         if (NTSTATUS hst = typed(parent_proc, TT_OBJ_PROCESS, pr)) return hst;
         DWORD granted = tt_handle_access(parent_proc);
         if (granted && !(granted & 0x0080u /* PROCESS_CREATE_PROCESS */)) return ST_ACCESS_DENIED;
     }
+    if (job_member_level) return ST_INVALID_PARAMETER;   /* a level needs a parent in a job set: none exists here */
+    if (oa) {
+        std::u16string n;
+        OA oa_copy = {};
+        if (NTSTATUS st = object_name(oa, n, false, &oa_copy)) return st;
+        if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
+    }
     if (section_h) {
         tt::Ref sr;
         if (NTSTATUS hst = typed(section_h, TT_OBJ_MAPPING, sr)) return hst;
+        DWORD granted = tt_handle_access(section_h);
+        if (granted && !(granted & 0x0008u /* SECTION_MAP_EXECUTE */)) return ST_ACCESS_DENIED;
     }
     if (debug_port) {
         tt::Ref dr;
         if (NTSTATUS hst = typed(debug_port, TT_OBJ_CUSTOM, dr)) return hst;
         if (dr->u.custom.kind != 0x4E544442 && dr->u.custom.kind != 'D') return ST_OBJECT_TYPE_MISMATCH;
+        DWORD granted = tt_handle_access(debug_port);
+        if (granted && !(granted & 0x0002u /* DEBUG_PROCESS_ASSIGN */)) return ST_ACCESS_DENIED;
     }
-    if (exception_port) {
+    if (exception_port) {   /* referenced with no particular access */
         tt::Ref er;
         if (NTSTATUS hst = typed(exception_port, TT_OBJ_CUSTOM, er)) return hst;
         int k = er->u.custom.kind;
@@ -2355,24 +2362,31 @@ static WINAPI NTSTATUS tt_NtCreateProcessEx(HANDLE *out, ACCESS_MASK access, con
     return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
 }
 
-/* Windows' NtCreateProcess is NtCreateProcessEx with the inherit flag folded into Flags. */
+/* Windows' NtCreateProcess is NtCreateProcessEx with its options folded into Flags: the inherit argument and the
+ * low tag bit of the section (breakaway) and debug port (no debug inherit) handles. */
 static WINAPI NTSTATUS tt_NtCreateProcess(HANDLE *out, ACCESS_MASK access, const OA *oa,
                                           HANDLE parent_proc, BOOLEAN inherit_table,
                                           HANDLE section_h, HANDLE debug_port, HANDLE exception_port)
 {
-    return tt_NtCreateProcessEx(out, access, oa, parent_proc, inherit_table ? 0x4u /* INHERIT_HANDLES */ : 0,
-                                section_h, debug_port, exception_port, 0);
+    ULONG flags = (inherit_table ? 0x4u /* INHERIT_HANDLES */ : 0) | (((ULONG_PTR)section_h & 1) ? 0x1u : 0) |
+                  (((ULONG_PTR)debug_port & 1) ? 0x2u : 0);
+    return tt_NtCreateProcessEx(out, access, oa, parent_proc, flags, section_h, debug_port, exception_port, 0);
 }
 
-/* The application-compatibility (shim) cache. It is filled by the session manager's TCB-privileged callers only and
- * nothing fills it here, so a lookup finds no entry (the caller then evaluates the image itself) and the maintenance
- * classes are refused as for any caller without SeTcbPrivilege. */
+/* The application-compatibility (shim) cache. Nothing fills it here, so a lookup finds no entry and the caller
+ * evaluates the image itself.
+ * Known from the Server 2003 kernel: a class past the last one is STATUS_INVALID_PARAMETER; remove, update and flush
+ * (1-3) need SeTcbPrivilege. Assumed alike: the snapshot and database-refresh classes (4, 5, 7). Not known for
+ * Windows 10: the quirk, hardware-id and process-data classes (8-10), which ordinary processes issue; they get the
+ * generic STATUS_NOT_SUPPORTED. The Windows 10 layout of the data is undocumented: the read probe is only a fault
+ * guard for its first bytes, not a claim about the structure, and what an empty image name answers is unverified. */
 static WINAPI NTSTATUS tt_NtApphelpCacheControl(ULONG service_class, const void *service_data)
 {
-    enum { Lookup = 0, LookupCdb = 6, LookupWndb = 11, Max = 12 };
+    enum { Lookup = 0, Snapshot = 5, LookupCdb = 6, RefreshCdb = 7, LookupWndb = 11, Max = 12 };
     if (service_class >= Max) return ST_INVALID_PARAMETER;
     if (service_class != Lookup && service_class != LookupCdb && service_class != LookupWndb)
-        return ST_ACCESS_DENIED;
+        return service_class <= Snapshot || service_class == RefreshCdb ? ST_ACCESS_DENIED
+                                                                        : (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
     if (!service_data) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     if (!obj_probe_read_range(service_data, sizeof(UNICODE_STRING), &pst)) return pst;
