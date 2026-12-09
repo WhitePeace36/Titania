@@ -250,7 +250,7 @@ static bool read_guest_wstr(const WCHAR *p, size_t max_chars, std::u16string &ou
 {
     if (!p) return false;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(p, max_chars, &len)) return false;
+    if (!tt_safe_cwcsnlen(p, max_chars, &len)) return false;
     out.resize(len);
     if (len) memcpy(&out[0], p, len * sizeof(WCHAR));
     return true;
@@ -305,11 +305,19 @@ static void append_u16_uint(std::u16string &out, uint64_t val, int min_digits)
     for (int i = n - 1; i >= 0; i--) out.push_back((char16_t)(unsigned char)buf[i]);
 }
 
+static WCHAR fold_lower_u16(WCHAR c)
+{
+    if (c < 0x80u) return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32u) : c;
+    WCHAR out = c;
+    if (tt_nls_case(tt_nls_invariant(), false, &c, 1, &out, 1) == 1) return out;
+    return c;
+}
+
 static bool u16_ieq(const std::u16string &a, const std::u16string &b)
 {
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); i++) {
-        if (towlower((wint_t)a[i]) != towlower((wint_t)b[i])) return false;
+        if (fold_lower_u16((WCHAR)a[i]) != fold_lower_u16((WCHAR)b[i])) return false;
     }
     return true;
 }
@@ -391,7 +399,7 @@ static int format_duration_impl(const tt_nls_locale *loc, DWORD dwFlags,
             continue;
         }
         if (c == 'd') { has_d = true; while (i < fmt.size() && fmt[i] == 'd') i++; }
-        else if (c == 'h') { has_h = true; while (i < fmt.size() && fmt[i] == 'h') i++; }
+        else if (c == 'h' || c == 'H') { has_h = true; while (i < fmt.size() && fmt[i] == c) i++; }
         else if (c == 'm') { has_m = true; while (i < fmt.size() && fmt[i] == 'm') i++; }
         else if (c == 's') { has_s = true; while (i < fmt.size() && fmt[i] == 's') i++; }
         else i++;
@@ -426,11 +434,11 @@ static int format_duration_impl(const tt_nls_locale *loc, DWORD dwFlags,
             }
             continue;
         }
-        if (c == 'd' || c == 'h' || c == 'm' || c == 's') {
+        if (c == 'd' || c == 'h' || c == 'H' || c == 'm' || c == 's') {
             size_t j = i;
             while (j < fmt.size() && fmt[j] == c) j++;
             int count = (int)(j - i);
-            uint64_t v = (c == 'd') ? days : (c == 'h' ? hours : (c == 'm' ? mins : secs));
+            uint64_t v = (c == 'd') ? days : ((c == 'h' || c == 'H') ? hours : (c == 'm' ? mins : secs));
             append_u16_uint(out, v, count);
             i = j;
             continue;
@@ -553,8 +561,8 @@ static UINT hijri_days_in_month(UINT hy, UINT hm)
     return (hm & 1u) ? 30u : 29u;
 }
 
-/* Epoch: Hijri 1-01-01 = Gregorian 622-07-18 (Windows Hijri epoch = RD 227014) */
-static constexpr int64_t kHijriEpochRD = 227014; /* greg_to_rd(622, 7, 18) */
+/* Epoch: Hijri 1-01-01 = Gregorian 622-07-18 (Windows Hijri epoch = 0-based RD 227013) */
+static constexpr int64_t kHijriEpochRD = 227013; /* greg_to_rd(622, 7, 18) */
 
 static int64_t hijri_to_rd(UINT hy, UINT hm, UINT hd)
 {
@@ -634,9 +642,9 @@ static bool cal_to_greg_year(DWORD calId, UINT year, UINT era, int &gy)
     if (calId == CAL_JAPAN_K2) {
         if (era < 1 || era > kJapanEraCount || year < 1) return false;
         const JapanEra &e = kJapanEras[era - 1];
-        int g = (e.start_y - 1) + (int)year;
-        if (g < e.start_y || g > e.end_y) return false;
-        gy = g;
+        UINT max_y = (UINT)(e.end_y - e.start_y + 1);
+        if (year > max_y) return false;
+        gy = e.start_y + (int)(year - 1u);
         return true;
     }
     if (calId == CAL_TAIWAN_K2) {
@@ -989,6 +997,7 @@ struct HeapTagState {
 };
 
 pthread_mutex_t g_heap_k2_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_vbuf_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HANDLE, HeapTagState> g_heap_tags_k2;
 std::unordered_map<HANDLE, DWORD> g_heap_flags_k2;
 
@@ -1395,18 +1404,8 @@ static WINAPI BOOL tt_AdjustCalendarDate(CALDATETIME_K2 *lpCalDateTime, int calU
     }
 
     if (calUnit == 1 || calUnit == 2) { /* YearUnit / MonthUnit */
-        int64_t new_year = (int64_t)dt.Year;
-        int64_t new_month = (int64_t)dt.Month;
-        if (calUnit == 1) {
-            new_year += (int64_t)amount;
-        } else {
-            int64_t total_m = (new_year - 1) * 12 + (new_month - 1) + (int64_t)amount;
-            if (total_m < 0) { tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE; }
-            new_year = total_m / 12 + 1;
-            new_month = total_m % 12 + 1;
-        }
         if (dt.CalId == CAL_JAPAN_K2) {
-            /* Convert to Gregorian year offset, then map back to Japanese era */
+            /* Convert to Gregorian year/month first so subtracting across era boundaries succeeds */
             int gy = 0;
             if (!cal_to_greg_year(dt.CalId, dt.Year, dt.Era, gy)) {
                 tt_set_last_error(ERR_INVALID_PARAMETER_K2);
@@ -1433,6 +1432,16 @@ static WINAPI BOOL tt_AdjustCalendarDate(CALDATETIME_K2 *lpCalDateTime, int calU
             }
             memcpy(lpCalDateTime, &res, sizeof(res));
             return TRUE;
+        }
+        int64_t new_year = (int64_t)dt.Year;
+        int64_t new_month = (int64_t)dt.Month;
+        if (calUnit == 1) {
+            new_year += (int64_t)amount;
+        } else {
+            int64_t total_m = (new_year - 1) * 12 + (new_month - 1) + (int64_t)amount;
+            if (total_m < 0) { tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE; }
+            new_year = total_m / 12 + 1;
+            new_month = total_m % 12 + 1;
         }
         if (new_year < 1 || new_year > 100000) {
             tt_set_last_error(ERR_INVALID_PARAMETER_K2);
@@ -1468,9 +1477,9 @@ static WINAPI BOOL tt_AdjustCalendarDate(CALDATETIME_K2 *lpCalDateTime, int calU
     switch (calUnit) {
     case 3: delta_days = (int64_t)amount * 7LL; break;
     case 4: delta_days = (int64_t)amount; break;
-    case 5: delta_ticks = (int64_t)amount * kTicksPerHour; break;
-    case 6: delta_ticks = (int64_t)amount * kTicksPerMin; break;
-    case 7: delta_ticks = (int64_t)amount * kTicksPerSec; break;
+    case 5: delta_days = (int64_t)amount / 24LL;    delta_ticks = ((int64_t)amount % 24LL) * kTicksPerHour; break;
+    case 6: delta_days = (int64_t)amount / 1440LL;  delta_ticks = ((int64_t)amount % 1440LL) * kTicksPerMin; break;
+    case 7: delta_days = (int64_t)amount / 86400LL; delta_ticks = ((int64_t)amount % 86400LL) * kTicksPerSec; break;
     case 8: delta_ticks = (int64_t)amount; break;
     default: tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE;
     }
@@ -1556,15 +1565,23 @@ static WINAPI BOOL tt_GetCalendarWeekNumber(const CALDATETIME_K2 *lpCalDateTime,
     }
 
     /* Start of this calendar year */
-    CALDATETIME_K2 jan1 = dt;
-    jan1.Month = 1; jan1.Day = 1; jan1.Hour = 0; jan1.Minute = 0; jan1.Second = 0; jan1.Tick = 0;
-    int64_t rd_jan1 = 0;
-    if (!cal_date_to_rd(jan1, rd_jan1)) {
-        /* E.g. Japanese era starting mid-year: clamp to era start */
+    auto year_start_rd = [](const CALDATETIME_K2 &d, int64_t &out_rd) -> bool {
+        CALDATETIME_K2 j1 = d;
+        j1.Month = 1; j1.Day = 1; j1.Hour = 0; j1.Minute = 0; j1.Second = 0; j1.Tick = 0;
+        if (cal_date_to_rd(j1, out_rd)) return true;
+        if (d.CalId == CAL_JAPAN_K2 && d.Era >= 1 && d.Era <= kJapanEraCount) {
+            const JapanEra &e = kJapanEras[d.Era - 1];
+            out_rd = greg_to_rd(e.start_y, (unsigned)e.start_m, (unsigned)e.start_d);
+            return true;
+        }
         int64_t min_rd = 0, max_rd = 0;
-        cal_supported_rd_range(dt.CalId, min_rd, max_rd);
-        rd_jan1 = min_rd;
-    }
+        if (!cal_supported_rd_range(d.CalId, min_rd, max_rd)) return false;
+        out_rd = min_rd;
+        return true;
+    };
+
+    int64_t rd_jan1 = 0;
+    year_start_rd(dt, rd_jan1);
 
     int64_t doy = rd - rd_jan1; /* 0-based day of year */
     int jan1_dow = (int)rd_to_dow(rd_jan1);
@@ -1575,10 +1592,8 @@ static WINAPI BOOL tt_GetCalendarWeekNumber(const CALDATETIME_K2 *lpCalDateTime,
         int64_t prev_end = rd_jan1 - 1;
         CALDATETIME_K2 pe = {};
         if (!rd_to_cal_date(prev_end, dt.CalId, pe)) return 52u;
-        CALDATETIME_K2 pstart = pe;
-        pstart.Month = 1; pstart.Day = 1;
         int64_t rd_pstart = 0;
-        if (!cal_date_to_rd(pstart, rd_pstart)) return 52u;
+        if (!year_start_rd(pe, rd_pstart)) return 52u;
         int64_t pdoy = prev_end - rd_pstart;
         int poff = ((int)rd_to_dow(rd_pstart) - (int)firstDayOfWeek + 7) % 7;
         if (four_day_rule) {
@@ -1625,6 +1640,7 @@ static WINAPI BOOL tt_IsCalendarLeapYear(DWORD calId, UINT year, UINT era)
         tt_set_last_error(ERR_INVALID_PARAMETER_K2);
         return FALSE;
     }
+    tt_set_last_error(ERR_SUCCESS_K2);
     return leap ? TRUE : FALSE;
 }
 
@@ -1653,6 +1669,7 @@ static WINAPI BOOL tt_IsCalendarLeapDay(DWORD calId, UINT year, UINT month, UINT
         tt_set_last_error(ERR_INVALID_PARAMETER_K2);
         return FALSE;
     }
+    tt_set_last_error(ERR_SUCCESS_K2);
     if (!leap) return FALSE;
     if (calId == CAL_HIJRI_K2 || calId == CAL_UMALQURA_K2) {
         return (month == 12u && day == 30u) ? TRUE : FALSE;
@@ -1854,7 +1871,7 @@ static WINAPI int tt_LoadStringBaseW(HINSTANCE hInstance, UINT uID, WCHAR *lpBuf
     UINT target = uID & 15u;
     WORD slen = 0;
     for (UINT idx = 0; idx <= target; idx++) {
-        if (off + 2u > res_bytes) {
+        if (res_bytes - off < 2u) {
             if (cchBufferMax > 0) lpBuffer[0] = 0;
             tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
             return 0;
@@ -1973,7 +1990,7 @@ static WINAPI HANDLE tt_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, 
     }
     if (idx == g_sort_slots.size()) g_sort_slots.push_back({});
     SortHandleSlot &s = g_sort_slots[idx];
-    s.gen = (uint16_t)((s.gen + 1u) & 0x0FFFu);
+    s.gen = (uint16_t)((s.gen + 1u) & 0x0Fu);
     if (s.gen == 0) s.gen = 1;
     uint32_t raw = SORT_HANDLE_TAG_K2 | (((uint32_t)s.gen & 0x0Fu) << 12) | (uint32_t)(idx & 0x0FFFu);
     s.handle = (HANDLE)(uintptr_t)raw;
@@ -2121,8 +2138,8 @@ static CDECL int tt_uaw_wcsicmp(const void *String1, const void *String2)
     for (size_t i = 0; i < 0x10000000u; i++) {
         WCHAR ca = 0, cb = 0;
         if (!uaw_read_u16(a + i * 2u, &ca) || !uaw_read_u16(b + i * 2u, &cb)) return 0;
-        wint_t la = towlower((wint_t)ca);
-        wint_t lb = towlower((wint_t)cb);
+        WCHAR la = fold_lower_u16(ca);
+        WCHAR lb = fold_lower_u16(cb);
         if (la != lb) return (int)la - (int)lb;
         if (ca == 0) return 0;
     }
@@ -2266,21 +2283,36 @@ static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
         return FALSE;
     }
     VIRTUAL_BUFFER_K2 vb = {};
-    if (!probe_read_val(Buffer, &vb) || !probe_write(Buffer, sizeof(vb))) {
-        tt_set_last_error(ERR_NOACCESS_K2);
-        return FALSE;
-    }
-    if (!vb.Base) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
-        return FALSE;
+    bool overlaps = false;
+    {
+        tt::ScopedLock l(g_vbuf_lock);
+        if (!probe_read_val(Buffer, &vb) || !probe_write(Buffer, sizeof(vb))) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return FALSE;
+        }
+        if (!vb.Base) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+            return FALSE;
+        }
+        uintptr_t buf_lo = (uintptr_t)Buffer;
+        uintptr_t buf_hi = buf_lo + sizeof(vb);
+        uintptr_t reg_lo = (uintptr_t)vb.Base;
+        uintptr_t reg_hi = (uintptr_t)vb.ReserveLimit;
+        overlaps = (reg_hi > reg_lo) && (buf_lo < reg_hi && buf_hi > reg_lo);
+        /* Claim and clear Buffer BEFORE releasing vb.Base to prevent both double-free TOCTOU
+         * and post-MEM_RELEASE SIGSEGV when Buffer resides inside [Base, ReserveLimit). */
+        VIRTUAL_BUFFER_K2 cleared = {};
+        memcpy(Buffer, &cleared, sizeof(cleared));
     }
     NTSTATUS st = tt_virtual_free(vb.Base, 0, MEM_RELEASE_K2);
     if (st < 0) {
+        if (!overlaps) {
+            tt::ScopedLock l(g_vbuf_lock);
+            if (probe_write(Buffer, sizeof(vb))) memcpy(Buffer, &vb, sizeof(vb));
+        }
         tt_set_last_error(ntstatus_to_win32(st));
         return FALSE;
     }
-    VIRTUAL_BUFFER_K2 cleared = {};
-    memcpy(Buffer, &cleared, sizeof(cleared));
     return TRUE;
 }
 
@@ -2301,8 +2333,13 @@ static WINAPI DWORD tt_VirtualBufferExceptionHandler(DWORD ExceptionCode,
     if (!probe_read_val(Buffer, &vb))
         return EXC_CONTINUE_SEARCH_K2;
 
+    uintptr_t base = (uintptr_t)vb.Base;
+    uintptr_t clim = (uintptr_t)vb.CommitLimit;
+    uintptr_t rlim = (uintptr_t)vb.ReserveLimit;
     uintptr_t fault_addr = (uintptr_t)er.ExceptionInformation[1];
-    if (fault_addr >= (uintptr_t)vb.Base && fault_addr < (uintptr_t)vb.ReserveLimit) {
+    /* Only extend uncommitted pages in [CommitLimit, ReserveLimit); faults inside already-committed
+     * [Base, CommitLimit) (e.g. PAGE_READONLY/PAGE_NOACCESS) must return EXCEPTION_CONTINUE_SEARCH. */
+    if (base && base <= clim && fault_addr >= clim && fault_addr < rlim) {
         if (tt_ExtendVirtualBuffer(Buffer, (void *)fault_addr))
             return EXC_CONTINUE_EXECUTION_K2;
     }
@@ -2343,9 +2380,16 @@ static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR 
         }
         for (size_t count = 0; count < 64u; count++) {
             WCHAR ch = 0;
-            if (!probe_read_val(p, &ch) || ch == 0) break;
+            if (!probe_read_val(p, &ch)) {
+                tt_set_last_error(ERR_NOACCESS_K2);
+                return 0u;
+            }
+            if (ch == 0) break;
             std::u16string nm;
-            if (!read_guest_wstr(p, 256, nm)) break;
+            if (!read_guest_wstr(p, 256, nm)) {
+                tt_set_last_error(ERR_NOACCESS_K2);
+                return 0u;
+            }
             names.push_back(prefix.empty() ? nm : (prefix + nm));
             p += nm.size() + 1;
         }
@@ -2717,6 +2761,7 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
         return ST_ACCESS_VIOLATION_K2;
     if (out_len > 0 && !VariableValue) return ST_INVALID_PARAM_K2;
     if (out_len > 0) {
+        if (Unicode && (size_t)out_len > SIZE_MAX / sizeof(WCHAR)) return ST_ACCESS_VIOLATION_K2;
         size_t out_bytes = Unicode ? (size_t)out_len * sizeof(WCHAR) : (size_t)out_len;
         if (!probe_write(VariableValue, out_bytes)) return ST_ACCESS_VIOLATION_K2;
     }
@@ -2741,25 +2786,29 @@ static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN Write
                  (LPCWSTR)gdef.ptr, (LPWSTR)gtmp.ptr, kTmpCap, (LPCWSTR)gf.ptr);
     }
 
+    bool multi_sz = (SectionOperation != 0) || !has_app || !has_var;
+    ULONG extra = multi_sz ? 2u : 1u;
+
     if (Unicode) {
-        ULONG extra = SectionOperation ? 2u : 1u;
         ULONG need = got + extra;
         if (out_len < need) {
             *VariableValueLength = need;
             return ST_BUFFER_OVERFLOW_K2;
         }
-        memcpy(VariableValue, gtmp.ptr, (size_t)need * sizeof(WCHAR));
+        if (got) memcpy(VariableValue, gtmp.ptr, (size_t)got * sizeof(WCHAR));
+        for (ULONG k = 0; k < extra; k++) ((WCHAR *)VariableValue)[got + k] = 0;
         *VariableValueLength = got;
         return ST_SUCCESS_K2;
     }
     std::u16string res_w((const char16_t *)gtmp.ptr, got);
     std::string res_a = u16_to_ansi(res_w);
-    ULONG need = (ULONG)res_a.size() + 1u;
+    ULONG need = (ULONG)res_a.size() + extra;
     if (out_len < need) {
         *VariableValueLength = need;
         return ST_BUFFER_OVERFLOW_K2;
     }
-    memcpy(VariableValue, res_a.c_str(), need);
+    if (!res_a.empty()) memcpy(VariableValue, res_a.data(), res_a.size());
+    for (ULONG k = 0; k < extra; k++) ((char *)VariableValue)[res_a.size() + k] = '\0';
     *VariableValueLength = (ULONG)res_a.size();
     return ST_SUCCESS_K2;
 }
@@ -2770,8 +2819,11 @@ static WINAPI DWORD tt_QueryWin31IniFilesMappedToRegistry(DWORD dwFlags, WCHAR *
     SaveLastError sle;
     (void)dwFlags;
     if (cchBuffer > 0 && !lpBuffer) return ERR_INVALID_PARAMETER_K2;
-    if (cchBuffer > 0 && !probe_write(lpBuffer, (size_t)cchBuffer * sizeof(WCHAR)))
-        return ERR_NOACCESS_K2;
+    if (cchBuffer > 0) {
+        if ((size_t)cchBuffer > SIZE_MAX / sizeof(WCHAR)
+            || !probe_write(lpBuffer, (size_t)cchBuffer * sizeof(WCHAR)))
+            return ERR_NOACCESS_K2;
+    }
     if (lpcchReturn && !probe_write(lpcchReturn, sizeof(DWORD)))
         return ERR_NOACCESS_K2;
 

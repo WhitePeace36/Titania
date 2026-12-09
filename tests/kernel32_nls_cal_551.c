@@ -116,9 +116,11 @@ static void test_duration_and_mui(void)
     int got = p_GetDurationFormat(0x0409, 0, NULL, dur, L"d'd 'hh:mm:ss.fff", buf, 128);
     CHECK(got == 16 && wcscmp(buf, L"1d 02:03:04.567") == 0, "GetDurationFormat full got=%d '%ls'", got, buf);
 
-    /* Rollover: omit 'd' -> 26 hours */
+    /* Rollover: omit 'd' -> 26 hours (both lowercase 'hh' and uppercase 'HH') */
     got = p_GetDurationFormat(0x0409, 0, NULL, dur, L"hh:mm:ss", buf, 128);
     CHECK(got == 9 && wcscmp(buf, L"26:03:04") == 0, "GetDurationFormat rollover got=%d '%ls'", got, buf);
+    got = p_GetDurationFormat(0x0409, 0, NULL, dur, L"HH:mm:ss", buf, 128);
+    CHECK(got == 9 && wcscmp(buf, L"26:03:04") == 0, "GetDurationFormat uppercase HH got=%d '%ls'", got, buf);
 
     /* lpDuration takes precedence over ullDuration */
     SYSTEMTIME st = {0};
@@ -223,13 +225,16 @@ static void test_calendar_apis(void)
     SetLastError(0);
     CHECK(p_ConvertNLSDayOfWeekToWin32DayOfWeek(7) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "NLS DOW invalid");
 
-    /* Leap year / month / day */
+    /* Leap year / month / day + LastError cleared on valid FALSE (M4) */
+    SetLastError(ERROR_INVALID_DATA);
+    CHECK(p_IsCalendarLeapYear(1, 2023, 1) == FALSE && GetLastError() == ERROR_SUCCESS, "2023 non-leap clears LastError");
+    SetLastError(ERROR_INVALID_DATA);
+    CHECK(p_IsCalendarLeapDay(1, 2024, 2, 28, 1) == FALSE && GetLastError() == ERROR_SUCCESS, "2024-02-28 clears LastError");
     CHECK(p_IsCalendarLeapYear(1, 2024, 1) == TRUE, "2024 leap");
-    CHECK(p_IsCalendarLeapYear(1, 2023, 1) == FALSE, "2023 non-leap");
     CHECK(p_IsCalendarLeapYear(1, 1900, 1) == FALSE, "1900 non-leap");
     CHECK(p_IsCalendarLeapYear(1, 2000, 1) == TRUE, "2000 leap");
+    CHECK(p_IsCalendarLeapYear(3, 0x7FFFFFFFu, 5) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER, "Japan huge year no overflow");
     CHECK(p_IsCalendarLeapDay(1, 2024, 2, 29, 1) == TRUE, "2024-02-29 leap day");
-    CHECK(p_IsCalendarLeapDay(1, 2024, 2, 28, 1) == FALSE, "2024-02-28 not leap day");
     CHECK(p_IsCalendarLeapMonth(1, 2024, 2, 1) == FALSE, "Gregorian no leap month");
     CHECK(p_GetCalendarDaysInMonth(1, 2, 2024, 1) == 29, "Feb 2024 = 29");
     CHECK(p_GetCalendarDaysInMonth(1, 2, 2023, 1) == 28, "Feb 2023 = 28");
@@ -261,6 +266,16 @@ static void test_calendar_apis(void)
     CHECK(st_back.wYear == 2024 && st_back.wMonth == 2 && st_back.wDay == 29 && st_back.wMilliseconds == 250,
           "Hijri roundtrip %u-%u-%u", st_back.wYear, st_back.wMonth, st_back.wDay);
 
+    /* M7: Hijri epoch 622-07-18 == Hijri 1-01-01 & max 9666-04-03 */
+    SYSTEMTIME st_hj_epoch = { 622, 7, 0, 18, 0, 0, 0, 0 };
+    CALDATETIME_T hj_e = {0}, hj_lo = {0}, hj_hi = {0};
+    CHECK(p_ConvertSystemTimeToCalDateTime(&st_hj_epoch, 6, &hj_e)
+          && hj_e.Year == 1 && hj_e.Month == 1 && hj_e.Day == 1,
+          "Hijri epoch 622-07-18 == 1-1-1 got %u-%u-%u", hj_e.Year, hj_e.Month, hj_e.Day);
+    CHECK(p_GetCalendarSupportedDateRange(6, &hj_lo, &hj_hi)
+          && hj_lo.Year == 1 && hj_hi.Year == 9666 && hj_hi.Month == 4 && hj_hi.Day == 3,
+          "Hijri range max 9666-4-3 got %u-%u-%u", hj_hi.Year, hj_hi.Month, hj_hi.Day);
+
     /* Cross-calendar CompareCalendarDates & GetCalendarDifferenceInDays */
     LONG cmp = 99, diff = 99;
     CHECK(p_CompareCalendarDates(&greg, &jp, &cmp) && cmp == 0, "Compare Greg vs Japan eq");
@@ -279,6 +294,30 @@ static void test_calendar_apis(void)
     CHECK(p_ConvertSystemTimeToCalDateTime(&st_heisei, 3, &jtrans) && jtrans.Era == 4 && jtrans.Year == 31, "Heisei 31");
     CHECK(p_AdjustCalendarDate(&jtrans, 4 /* DayUnit */, 1), "Heisei->Reiwa +1d");
     CHECK(jtrans.Era == 5 && jtrans.Year == 1 && jtrans.Month == 5 && jtrans.Day == 1, "Reiwa 1-05-01");
+
+    /* M2: Japanese MonthUnit subtraction across era boundary (Reiwa 1-06-15 - 6m -> Heisei 30-12-15) */
+    SYSTEMTIME st_r1_jun = { 2019, 6, 0, 15, 0, 0, 0, 0 };
+    CALDATETIME_T jsub = {0};
+    CHECK(p_ConvertSystemTimeToCalDateTime(&st_r1_jun, 3, &jsub), "ST->Reiwa 1-6-15");
+    CHECK(p_AdjustCalendarDate(&jsub, 2 /* MonthUnit */, -6)
+          && jsub.Era == 4 && jsub.Year == 30 && jsub.Month == 12 && jsub.Day == 15,
+          "Reiwa -6m -> Heisei 30-12-15 got e=%u y=%u m=%u d=%u", jsub.Era, jsub.Year, jsub.Month, jsub.Day);
+
+    /* M3: HourUnit INT_MAX / INT_MIN fails cleanly without overflow wrap */
+    CALDATETIME_T ovf = greg;
+    SetLastError(0);
+    CHECK(!p_AdjustCalendarDate(&ovf, 5 /* HourUnit */, 0x7FFFFFFF) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "HourUnit INT_MAX fails cleanly");
+    SetLastError(0);
+    CHECK(!p_AdjustCalendarDate(&ovf, 5 /* HourUnit */, (int)0x80000000u) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "HourUnit INT_MIN fails cleanly");
+
+    /* M1: GetCalendarWeekNumber for Japanese Reiwa 1 (2019-05-15 -> week 3, not ~7860) */
+    SYSTEMTIME st_r1_may15 = { 2019, 5, 0, 15, 0, 0, 0, 0 };
+    CALDATETIME_T jr1 = {0};
+    UINT jwk = 0;
+    CHECK(p_ConvertSystemTimeToCalDateTime(&st_r1_may15, 3, &jr1), "ST->Reiwa 1-5-15");
+    CHECK(p_GetCalendarWeekNumber(&jr1, 0, 0, &jwk) && jwk == 3, "Reiwa 1-5-15 week=3 got=%u", jwk);
 
     /* UpdateCalendarDayOfWeek */
     adj.DayOfWeek = 99;
@@ -448,6 +487,11 @@ static void test_heap_and_vbuf(void)
     ((volatile unsigned char *)vb.Base)[4096 * 5 + 17] = 0x77;
     CHECK(((volatile unsigned char *)vb.Base)[4096 * 5 + 17] == 0x77, "VB page 5 rw after handler");
 
+    /* C3: Fault inside already-committed [Base, CommitLimit) returns EXCEPTION_CONTINUE_SEARCH */
+    er.ExceptionInformation[1] = (ULONG_PTR)vb.Base + 16;
+    CHECK(p_VirtualBufferExceptionHandler(STATUS_ACCESS_VIOLATION, &ep, &vb) == EXCEPTION_CONTINUE_SEARCH,
+          "VB handler ignores already-committed page fault");
+
     /* Non-AV or out-of-range returns EXCEPTION_CONTINUE_SEARCH */
     CHECK(p_VirtualBufferExceptionHandler(STATUS_INTEGER_DIVIDE_BY_ZERO, &ep, &vb) == EXCEPTION_CONTINUE_SEARCH,
           "VB handler ignores non-AV");
@@ -457,6 +501,15 @@ static void test_heap_and_vbuf(void)
 
     CHECK(p_TrimVirtualBuffer(&vb) && vb.CommitLimit == vb.Base, "TrimVirtualBuffer");
     CHECK(p_FreeVirtualBuffer(&vb) && vb.Base == NULL, "FreeVirtualBuffer");
+
+    /* C2: FreeVirtualBuffer when Buffer descriptor itself lives inside [Base, ReserveLimit) */
+    VIRTUAL_BUFFER_T vb2 = {0};
+    CHECK(p_CreateVirtualBuffer(&vb2, 4096, 65536), "CreateVirtualBuffer self-hosted");
+    if (vb2.Base) {
+        VIRTUAL_BUFFER_T *self_vb = (VIRTUAL_BUFFER_T *)vb2.Base;
+        *self_vb = vb2;
+        CHECK(p_FreeVirtualBuffer(self_vb) == TRUE, "FreeVirtualBuffer self-hosted no SIGSEGV");
+    }
 
     /* Heap tags / flags / usage / extend */
     HANDLE hHeap = HeapCreate(0, 4096, 0);
@@ -482,6 +535,21 @@ static void test_heap_and_vbuf(void)
         SetLastError(0);
         CHECK(p_HeapExtend(hHeap, 0, seg, 4096) == FALSE && GetLastError() != 0, "HeapExtend err=%lu", GetLastError());
         if (seg) VirtualFree(seg, 0, MEM_RELEASE);
+
+        /* M5: HeapCreateTagsW with unmapped page mid-lpTagNames fails with ERROR_NOACCESS */
+        void *guard2 = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+        if (guard2) {
+            if (VirtualAlloc(guard2, 4096, MEM_COMMIT, PAGE_READWRITE)) {
+                WCHAR *tail = (WCHAR *)((unsigned char *)guard2 + 4096 - 10);
+                tail[0] = L'A'; tail[1] = L'B'; tail[2] = 0; tail[3] = L'C'; tail[4] = L'D';
+                /* next WCHAR crosses into uncommitted/unmapped page */
+                SetLastError(0);
+                DWORD bad_tag = p_HeapCreateTagsW(hHeap, 0, NULL, tail);
+                CHECK(bad_tag == 0 && GetLastError() == ERROR_NOACCESS,
+                      "HeapCreateTagsW mid-unmapped fails tag=0x%lx err=%lu", bad_tag, GetLastError());
+            }
+            VirtualFree(guard2, 0, MEM_RELEASE);
+        }
 
         HeapDestroy(hHeap);
     }
@@ -567,6 +635,27 @@ static void test_compname_lz_ini_complus_eventlog(void)
     ULONG rlen = 64;
     CHECK(p_BaseDllReadWriteIniFile(TRUE, FALSE, FALSE, iniPath, L"Sec1", L"Key1", rval, &rlen) == 0
           && wcscmp(rval, L"Val123") == 0, "BaseDllReadWriteIniFile read W='%ls'", rval);
+    /* M6: ANSI SectionOperation & NULL-key reads preserve double-NUL termination */
+    char sec_a[64];
+    memset(sec_a, 0xCC, sizeof(sec_a));
+    ULONG slen_a = sizeof(sec_a);
+    char iniPathA[MAX_PATH] = {0};
+    WideCharToMultiByte(CP_ACP, 0, iniPath, -1, iniPathA, MAX_PATH, NULL, NULL);
+    CHECK(p_BaseDllReadWriteIniFile(FALSE, FALSE, TRUE, iniPathA, "Sec1", NULL, sec_a, &slen_a) == 0
+          && strcmp(sec_a, "Key1=Val123") == 0 && sec_a[slen_a] == '\0' && sec_a[slen_a + 1] == '\0',
+          "BaseDllReadWriteIniFile ANSI section double-NUL len=%lu", slen_a);
+    WCHAR keys_w[64];
+    memset(keys_w, 0xCC, sizeof(keys_w));
+    ULONG klen_w = 64;
+    CHECK(p_BaseDllReadWriteIniFile(TRUE, FALSE, FALSE, iniPath, L"Sec1", NULL, keys_w, &klen_w) == 0
+          && wcscmp(keys_w, L"Key1") == 0 && keys_w[klen_w] == 0 && keys_w[klen_w + 1] == 0,
+          "BaseDllReadWriteIniFile W NULL-key double-NUL len=%lu", klen_w);
+    /* C1: 32-bit size_t overflow guard (0x80000000 * 2 wraps to 0 on i386) */
+    ULONG ovf_len = 0x80000000u;
+    CHECK(p_BaseDllReadWriteIniFile(TRUE, FALSE, FALSE, iniPath, L"Sec1", L"Key1", bad_ptr(), &ovf_len) == (LONG)0xC0000005u,
+          "BaseDllReadWriteIniFile 0x80000000 overflow guarded");
+    CHECK(p_QueryWin31IniFilesMappedToRegistry(0, (LPWSTR)bad_ptr(), 0x80000000u, &m31ret) == ERROR_NOACCESS,
+          "QueryWin31IniFilesMappedToRegistry 0x80000000 overflow guarded");
     CHECK(GetLastError() == 1357, "INI APIs preserved LastError got=%lu", GetLastError());
     DeleteFileW(iniPath);
 
