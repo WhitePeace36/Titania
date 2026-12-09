@@ -2783,6 +2783,108 @@ static void test_dhcpcsvc6(NET_LUID lo_luid)
     FreeLibrary(h);
 }
 
+/* Topic 566: DnsValidateUtf8Byte, DnsRecordBuild_UTF8 / _W */
+static void test_dnsapi_566(void)
+{
+    HMODULE hdns = LoadLibraryA("dnsapi.dll");
+    DNS_STATUS (WINAPI *pVal)(BYTE, DWORD *) = (void *)GetProcAddress(hdns, "DnsValidateUtf8Byte");
+    PDNS_RECORDA (WINAPI *pBuild8)(PDNS_RRSET, const char *, WORD, BOOL, UCHAR, INT, char **) = (void *)GetProcAddress(hdns, "DnsRecordBuild_UTF8");
+    PDNS_RECORDW (WINAPI *pBuildW)(PDNS_RRSET, const WCHAR *, WORD, BOOL, UCHAR, INT, WCHAR **) = (void *)GetProcAddress(hdns, "DnsRecordBuild_W");
+    void (WINAPI *pFree)(void *, int) = (void *)GetProcAddress(hdns, "DnsRecordListFree");
+    CHECK(pVal && pBuild8 && pBuildW && pFree);
+    if (!pVal || !pBuild8 || !pBuildW || !pFree) return;
+
+    /* a validator step per byte: "a", U+00E9, U+20AC, U+1F600 pass; stray and missing trail bytes fail */
+    static const BYTE good[] = { 'a', 0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80, 'z' };
+    DWORD trail = 0;
+    for (unsigned i = 0; i < sizeof good; i++) CHECK(pVal(good[i], &trail) == ERROR_SUCCESS);
+    CHECK(trail == 0);
+    trail = 0; CHECK(pVal(0xE2, &trail) == ERROR_SUCCESS && trail == 2);
+    CHECK(pVal(0x82, &trail) == ERROR_SUCCESS && trail == 1);
+    CHECK(pVal('a', &trail) == ERROR_INVALID_DATA && trail == 1);      /* ASCII inside a sequence */
+    CHECK(pVal(0xC3, &trail) == ERROR_INVALID_DATA && trail == 1);     /* lead inside a sequence */
+    trail = 0; CHECK(pVal(0x80, &trail) == ERROR_INVALID_DATA);        /* trail byte without a lead */
+    trail = 0; CHECK(pVal(0xF8, &trail) == ERROR_INVALID_DATA);        /* 5-byte lead */
+    trail = 0; CHECK(pVal(0xFF, &trail) == ERROR_INVALID_DATA && trail == 0);
+    CHECK(pVal('a', NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(pVal('a', (DWORD *)(ULONG_PTR)16) == ERROR_INVALID_PARAMETER);
+
+    /* A into a record set, then SRV (wide) appended; the list frees as one */
+    DNS_RRSET set;
+    DNS_RRSET_INIT(set);
+    char *a_args[] = { (char *)"192.0.2.7" };
+    PDNS_RECORDA ra = pBuild8(&set, "host.example", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, a_args);
+    CHECK(ra != NULL);
+    if (ra) {
+        CHECK(ra->wType == DNS_TYPE_A && ra->wDataLength == sizeof(DNS_A_DATA) && ra->Data.A.IpAddress == inet_addr("192.0.2.7"));
+        CHECK(!strcmp(ra->pName, "host.example") && ra->Flags.S.Section == DnsSectionAnswer && !ra->Flags.S.Delete && ra->Flags.S.CharSet == DnsCharSetUtf8);
+        CHECK(set.pFirstRR == (PDNS_RECORD)ra && set.pLastRR == (PDNS_RECORD)ra && ra->pNext == NULL);
+    }
+    WCHAR *srv_args[] = { (WCHAR *)L"10", (WCHAR *)L"20", (WCHAR *)L"65535", (WCHAR *)L"target.example" };
+    PDNS_RECORDW rs = pBuildW(&set, L"_svc._tcp.example", DNS_TYPE_SRV, FALSE, DnsSectionAuthority, 4, srv_args);
+    CHECK(rs != NULL);
+    if (rs && ra) {
+        CHECK(rs->wType == DNS_TYPE_SRV && rs->Data.SRV.wPriority == 10 && rs->Data.SRV.wWeight == 20 && rs->Data.SRV.wPort == 65535);
+        CHECK(!lstrcmpW(rs->Data.SRV.pNameTarget, L"target.example") && !lstrcmpW(rs->pName, L"_svc._tcp.example"));
+        CHECK(rs->Flags.S.Delete && rs->Flags.S.Section == DnsSectionAuthority && rs->Flags.S.CharSet == DnsCharSetUnicode);
+        CHECK(ra->pNext == (PDNS_RECORDA)rs && set.pLastRR == (PDNS_RECORD)rs && set.pFirstRR == (PDNS_RECORD)ra);
+    }
+    DNS_RRSET_TERMINATE(set);
+    pFree(set.pFirstRR, DnsFreeRecordList);
+
+    /* the other text forms */
+    char *v6[] = { (char *)"2001:db8::1" };
+    PDNS_RECORDA r = pBuild8(NULL, "h", DNS_TYPE_AAAA, TRUE, DnsSectionAnswer, 1, v6);
+    static const BYTE want6[16] = { 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    CHECK(r && r->wDataLength == 16 && !memcmp(&r->Data.AAAA, want6, 16));
+    pFree(r, DnsFreeRecordList);
+    char *mx[] = { (char *)"5", (char *)"mail.example" };
+    r = pBuild8(NULL, "example", DNS_TYPE_MX, TRUE, DnsSectionAnswer, 2, mx);
+    CHECK(r && r->Data.MX.wPreference == 5 && !strcmp(r->Data.MX.pNameExchange, "mail.example"));
+    pFree(r, DnsFreeRecordList);
+    char *cn[] = { (char *)"real.example" };
+    r = pBuild8(NULL, "alias.example", DNS_TYPE_CNAME, TRUE, DnsSectionAnswer, 1, cn);
+    CHECK(r && !strcmp(r->Data.CNAME.pNameHost, "real.example"));
+    pFree(r, DnsFreeRecordList);
+    char *txt[] = { (char *)"one", (char *)"", (char *)"thr\xC3\xA9" "e" };
+    r = pBuild8(NULL, "t.example", DNS_TYPE_TEXT, TRUE, DnsSectionAnswer, 3, txt);
+    CHECK(r && r->Data.TXT.dwStringCount == 3 && !strcmp(r->Data.TXT.pStringArray[0], "one") && !r->Data.TXT.pStringArray[1][0]
+          && !strcmp(r->Data.TXT.pStringArray[2], "thr\xC3\xA9" "e"));
+    pFree(r, DnsFreeRecordList);
+    char *soa[] = { (char *)"ns.example", (char *)"admin.example", (char *)"4294967295", (char *)"3600", (char *)"600", (char *)"86400", (char *)"60" };
+    r = pBuild8(NULL, "example", DNS_TYPE_SOA, TRUE, DnsSectionAnswer, 7, soa);
+    CHECK(r && r->Data.SOA.dwSerialNo == 0xFFFFFFFFu && r->Data.SOA.dwRefresh == 3600 && r->Data.SOA.dwRetry == 600 && r->Data.SOA.dwExpire == 86400
+          && r->Data.SOA.dwDefaultTtl == 60 && !strcmp(r->Data.SOA.pNamePrimaryServer, "ns.example") && !strcmp(r->Data.SOA.pNameAdministrator, "admin.example"));
+    pFree(r, DnsFreeRecordList);
+    /* no arguments: a record without data (update prerequisites and deletes) */
+    r = pBuild8(NULL, "gone.example", DNS_TYPE_A, FALSE, DnsSectionPrereq, 0, NULL);
+    CHECK(r && r->wDataLength == 0 && r->wType == DNS_TYPE_A && r->Flags.S.Delete && !strcmp(r->pName, "gone.example"));
+    pFree(r, DnsFreeRecordList);
+
+    /* failures: text that does not parse, wrong counts, range edges, unknown type, bad pointers */
+    char *bad_ip[] = { (char *)"192.0.2.256" };
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, bad_ip) && GetLastError() == ERROR_INVALID_DATA);
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 2, mx) && GetLastError() == ERROR_INVALID_DATA);
+    char *srv_over[] = { (char *)"10", (char *)"20", (char *)"65536", (char *)"t" };
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_SRV, TRUE, DnsSectionAnswer, 4, srv_over) && GetLastError() == ERROR_INVALID_DATA);
+    char *soa_over[] = { (char *)"ns", (char *)"adm", (char *)"4294967296", (char *)"1", (char *)"1", (char *)"1", (char *)"1" };
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_SOA, TRUE, DnsSectionAnswer, 7, soa_over) && GetLastError() == ERROR_INVALID_DATA);
+    char *mx_neg[] = { (char *)"-1", (char *)"m" };
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_MX, TRUE, DnsSectionAnswer, 2, mx_neg) && GetLastError() == ERROR_INVALID_DATA);
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", 0x7777, TRUE, DnsSectionAnswer, 1, a_args) && GetLastError() == DNS_ERROR_INVALID_TYPE);
+    SetLastError(0); CHECK(!pBuild8(NULL, NULL, DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, a_args) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, -1, a_args) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, 4, 1, a_args) && GetLastError() == ERROR_INVALID_PARAMETER);
+    char *null_arg[] = { NULL };
+    SetLastError(0); CHECK(!pBuild8(NULL, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, null_arg) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!pBuild8((PDNS_RRSET)(ULONG_PTR)16, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, a_args) && GetLastError() == ERROR_INVALID_PARAMETER);
+    DNS_RRSET broken = { NULL, NULL };   /* not DNS_RRSET_INIT'ed: nowhere to link the record */
+    SetLastError(0); CHECK(!pBuild8(&broken, "h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, a_args) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!pBuildW(NULL, L"h", DNS_TYPE_A, TRUE, DnsSectionAnswer, 1, (WCHAR **)(ULONG_PTR)16) && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
+
 int main(void)
 {
     WSADATA wsa;
@@ -2796,6 +2898,7 @@ int main(void)
     test_iphlpapi_netio(lo_luid, lo_idx);
     test_dnsapi();
     test_dnsapi_mdns();
+    test_dnsapi_566();
     WSACleanup();
     if (!fails) printf("NSI_DNS OK\n");
     return fails ? 1 : 0;

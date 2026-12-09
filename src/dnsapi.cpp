@@ -5277,7 +5277,178 @@ static WINAPI LONG tt_DnsUpdateTest_A(HANDLE h, const char *n, DWORD o, void *s)
 static WINAPI LONG tt_DnsUpdateTest_W(HANDLE h, const WCHAR *n, DWORD o, void *s) { return update_test_impl(h, n, o, s, CS_UNICODE); }
 static WINAPI LONG tt_DnsUpdateTest_UTF8(HANDLE h, const char *n, DWORD o, void *s) { return update_test_impl(h, n, o, s, CS_UTF8); }
 
-TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsQuery_W), TT_X(DnsQuery_A), TT_X(DnsQuery_UTF8), TT_X(DnsFree), TT_X(DnsRecordListFree),
+/* DnsValidateUtf8Byte (undocumented): one step of a UTF-8 validator. *trail is the number of continuation
+ * bytes still owed by the sequence in progress; the byte must fit that state, and the count is updated. */
+static WINAPI LONG tt_DnsValidateUtf8Byte(BYTE ch, DWORD *trail)
+{
+    enum : LONG { ERROR_INVALID_DATA_ = 13 };
+    if (!trail || !tt_mem_writable(trail, sizeof *trail)) return ERROR_INVALID_PARAMETER;
+    DWORD n;
+    memcpy(&n, trail, sizeof n);
+    if (ch < 0x80) return n ? ERROR_INVALID_DATA_ : 0;
+    if ((ch & 0xC0) == 0x80) {            /* continuation byte: only inside a sequence */
+        if (!n) return ERROR_INVALID_DATA_;
+        n--;
+    } else {                               /* lead byte: only between sequences */
+        if (n) return ERROR_INVALID_DATA_;
+        if ((ch & 0xE0) == 0xC0) n = 1;
+        else if ((ch & 0xF0) == 0xE0) n = 2;
+        else if ((ch & 0xF8) == 0xF0) n = 3;
+        else return ERROR_INVALID_DATA_;
+    }
+    memcpy(trail, &n, sizeof n);
+    return 0;
+}
+
+/* DnsRecordBuild_UTF8 / _W (undocumented): one DNS_RECORD from text arguments, the way a zone file or an
+ * update tool writes the data (A: address; MX: preference, exchange; SRV: priority, weight, port, target;
+ * SOA: primary, admin, serial, refresh, retry, expire, minimum; TXT: strings). No arguments give a record
+ * without data (wDataLength 0), as dynamic-update prerequisites and deletes use. The record is appended to
+ * the DNS_RRSET when one is given. Unlike Windows the owner name is copied into the record's allocation, so
+ * DnsRecordListFree frees everything and the record does not dangle when the caller's string goes away.
+ * Failure: NULL, last error ERROR_INVALID_PARAMETER (arguments), DNS_ERROR_INVALID_TYPE (no text form for
+ * the type) or ERROR_INVALID_DATA (text that does not parse). */
+static bool rb_num(const std::string &s, DWORD max, DWORD &out)
+{
+    if (s.empty() || s.size() > 10) return false;
+    unsigned long long v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        v = v * 10 + (unsigned)(c - '0');
+    }
+    if (v > max) return false;
+    out = (DWORD)v;
+    return true;
+}
+static bool rb_text(const void *src, int cs, std::string &out)
+{
+    std::u16string w;
+    if (!read_dns_input_str(src, 0, cs, w)) return false;
+    char *u = tt_w2u((const WCHAR *)w.c_str(), -1);
+    if (!u) return false;
+    out = u;
+    free(u);
+    return true;
+}
+/* the record for (type, args), or nullptr with *err set */
+static DNS_RECORD_ *rb_make(int cs, const std::string &name, WORD type, BYTE section, const std::vector<std::string> &a, DWORD *err)
+{
+    enum : DWORD { ERROR_INVALID_DATA_ = 13, DNS_ERROR_INVALID_TYPE_ = 9551 };
+    DNS_RECORD_ *r = nullptr;
+    DWORD n[5] = {};
+    *err = ERROR_INVALID_DATA_;
+    if (a.empty()) {
+        r = new_record(cs, name, type, 0, 0, {}, section);
+    } else switch (type) {
+    case T_A_: {
+        struct in_addr a4;
+        if (a.size() != 1 || inet_pton(AF_INET, a[0].c_str(), &a4) != 1) return nullptr;
+        if ((r = new_record(cs, name, type, 0, 4, {}, section))) memcpy(&r->Data.A, &a4, 4);
+        break;
+    }
+    case T_AAAA_: {
+        struct in6_addr a6;
+        if (a.size() != 1 || inet_pton(AF_INET6, a[0].c_str(), &a6) != 1) return nullptr;
+        if ((r = new_record(cs, name, type, 0, 16, {}, section))) memcpy(r->Data.AAAA, &a6, 16);
+        break;
+    }
+    case T_NS_: case 3 /* MD */: case 4 /* MF */: case T_CNAME_: case 7 /* MB */: case 8 /* MG */: case 9 /* MR */: case T_PTR_:
+        if (a.size() != 1) return nullptr;
+        if ((r = new_record(cs, name, type, 0, sizeof r->Data.PTR, a, section))) fill(r, cs, a, { &r->Data.PTR.pNameHost });
+        break;
+    case T_MX_: case 18 /* AFSDB */: case 21 /* RT */: {
+        if (a.size() != 2 || !rb_num(a[0], 0xFFFF, n[0])) return nullptr;
+        std::vector<std::string> s{ a[1] };
+        if ((r = new_record(cs, name, type, 0, sizeof r->Data.MX, s, section))) {
+            r->Data.MX.wPreference = (WORD)n[0];
+            fill(r, cs, s, { &r->Data.MX.pNameExchange });
+        }
+        break;
+    }
+    case T_SRV_: {
+        if (a.size() != 4 || !rb_num(a[0], 0xFFFF, n[0]) || !rb_num(a[1], 0xFFFF, n[1]) || !rb_num(a[2], 0xFFFF, n[2])) return nullptr;
+        std::vector<std::string> s{ a[3] };
+        if ((r = new_record(cs, name, type, 0, sizeof r->Data.SRV, s, section))) {
+            r->Data.SRV.wPriority = (WORD)n[0];
+            r->Data.SRV.wWeight = (WORD)n[1];
+            r->Data.SRV.wPort = (WORD)n[2];
+            fill(r, cs, s, { &r->Data.SRV.pNameTarget });
+        }
+        break;
+    }
+    case T_SOA_: {
+        if (a.size() != 7) return nullptr;
+        for (int i = 0; i < 5; i++) if (!rb_num(a[2 + i], 0xFFFFFFFFu, n[i])) return nullptr;
+        std::vector<std::string> s{ a[0], a[1] };
+        if ((r = new_record(cs, name, type, 0, sizeof r->Data.SOA, s, section))) {
+            r->Data.SOA.dwSerialNo = n[0];
+            r->Data.SOA.dwRefresh = n[1];
+            r->Data.SOA.dwRetry = n[2];
+            r->Data.SOA.dwExpire = n[3];
+            r->Data.SOA.dwDefaultTtl = n[4];
+            fill(r, cs, s, { &r->Data.SOA.pNamePrimaryServer, &r->Data.SOA.pNameAdministrator });
+        }
+        break;
+    }
+    case 14 /* MINFO */: case 17 /* RP */:
+        if (a.size() != 2) return nullptr;
+        if ((r = new_record(cs, name, type, 0, sizeof r->Data.MINFO, a, section)))
+            fill(r, cs, a, { &r->Data.MINFO.pNameMailbox, &r->Data.MINFO.pNameErrorsMailbox });
+        break;
+    case T_TXT_: case 13 /* HINFO */: case 19 /* X25 */: case 20 /* ISDN */: {
+        size_t dl = offsetof(decltype(DNS_RECORD_::Data.TXT), pStringArray) + sizeof(void *) * a.size();
+        if (!(r = new_record(cs, name, type, 0, dl, a, section))) break;   /* argc is capped, dl cannot overflow */
+        r->Data.TXT.dwStringCount = (DWORD)a.size();
+        std::vector<void **> slots;
+        for (size_t i = 0; i < a.size(); i++) slots.push_back(&r->Data.TXT.pStringArray[i]);
+        fill(r, cs, a, slots);
+        break;
+    }
+    default:
+        *err = DNS_ERROR_INVALID_TYPE_;
+        return nullptr;
+    }
+    if (!r) { *err = 8 /* ERROR_NOT_ENOUGH_MEMORY */; return nullptr; }
+    r->dwReserved = 0;   /* new_record's scratch offset when the record has no strings */
+    return r;
+}
+static DNS_RECORD_ *record_build_impl(void *rrset, const void *owner, WORD type, BOOL add, BYTE section, int argc, void *const *argv, int cs)
+{
+    struct rrset_t { DNS_RECORD_ *first, *last; } set = {};
+    std::string name;
+    std::vector<std::string> a;
+    bool ok = argc >= 0 && argc <= 256 && section <= 3 && rb_text(owner, cs, name)
+              && (!argc || (argv && tt_mem_readable(argv, (size_t)argc * sizeof(void *))));
+    for (int i = 0; ok && i < argc; i++) {
+        void *p;
+        memcpy(&p, argv + i, sizeof p);
+        a.emplace_back();
+        ok = rb_text(p, cs, a.back());
+    }
+    if (ok && rrset) {   /* DNS_RRSET_INIT points pLastRR at the set itself, so pLastRR->pNext is always a store */
+        ok = tt_mem_writable(rrset, sizeof set);
+        if (ok) { memcpy(&set, rrset, sizeof set); ok = set.last && tt_mem_writable(set.last, sizeof(void *)); }
+    }
+    if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    DWORD err = 0;
+    DNS_RECORD_ *r = rb_make(cs, name, type, section, a, &err);
+    if (!r) { tt_set_last_error(err); return nullptr; }
+    if (!add) r->Flags |= 4;   /* Delete */
+    if (rrset) {
+        memcpy(set.last, &r, sizeof r);   /* pNext is the first member */
+        set.last = r;
+        memcpy((BYTE *)rrset + sizeof(void *), &set.last, sizeof set.last);
+    }
+    return r;
+}
+static WINAPI DNS_RECORD_ *tt_DnsRecordBuild_UTF8(void *rrset, const char *owner, WORD type, BOOL add, BYTE section, int argc, char **argv)
+{ return record_build_impl(rrset, owner, type, add, section, argc, (void *const *)argv, CS_UTF8); }
+static WINAPI DNS_RECORD_ *tt_DnsRecordBuild_W(void *rrset, const WCHAR *owner, WORD type, BOOL add, BYTE section, int argc, WCHAR **argv)
+{ return record_build_impl(rrset, owner, type, add, section, argc, (void *const *)argv, CS_UNICODE); }
+
+
+TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsValidateUtf8Byte), TT_X(DnsRecordBuild_UTF8), TT_X(DnsRecordBuild_W),
+    TT_X(DnsQuery_W), TT_X(DnsQuery_A), TT_X(DnsQuery_UTF8), TT_X(DnsFree), TT_X(DnsRecordListFree),
     TT_X(DnsQueryEx), TT_X(DnsCancelQuery), TT_X(DnsValidateName_W), TT_X(DnsValidateName_A), TT_X(DnsValidateName_UTF8),
     TT_X(DnsNameCompare_W), TT_X(DnsNameCompare_A), TT_X(DnsNameCompare_UTF8),
     TT_X(DnsFlushResolverCache), TT_X(DnsFlushResolverCacheEntry_A),
