@@ -1,0 +1,524 @@
+/*
+ * rasapi32's phonebook files and saved credentials (src/rasapi32.cpp has the API).
+ *
+ * A phonebook is Windows' rasphone.pbk: an INI-style text file, one "[entry name]" section per entry with its
+ * "key=value" lines; blocks inside a section start at NETCOMPONENTS=, at each MEDIA= (a link: one per subentry) and,
+ * in a link, at DEVICE= (the device type, then one group of keys per phone number, each starting at PhoneNumber=).
+ * A section with Encoding=1 is UTF-8, any other one in the ANSI code page. The system's phonebooks are
+ * %ProgramData%\Microsoft\Network\Connections\Pbk\rasphone.pbk (all users) and the same below %APPDATA% (the user's);
+ * a program may name any other file.
+ *
+ * Reading takes no lock: every writer writes a temporary file in the same folder and renames it over the phonebook,
+ * so a reader sees the old or the new file whole. Writers (also in other processes) serialise on an exclusive
+ * flock of the phonebook itself and re-open it when it was replaced while they waited. A section nothing changed is
+ * written back byte for byte; a changed one keeps the keys it had that rasapi32 does not know.
+ * Malformed files are read as far as they parse; a file above PBK_MAX bytes is not loaded (ERROR_CANNOT_LOAD_PHONEBOOK).
+ * Only regular files are opened (never a device, pipe or folder a program names).
+ *
+ * Credentials and dial parameters never go into the phonebook: they are a record per entry (its DialParamsUID),
+ * protected with CryptProtectData (the prefix's DPAPI key, as credman's file store) and kept below
+ * HKLM\SECURITY\Runtime\Ras, which programs cannot open (Windows keeps them as LSA secrets).
+ */
+#include "rasapi32_pbk.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define ERROR_CANNOT_OPEN_PHONEBOOK 621
+#define ERROR_CANNOT_LOAD_PHONEBOOK 622
+#define ERROR_CANNOT_WRITE_PHONEBOOK 624
+
+bool tt_reg_private_blob_get(const char16_t *sub, const char16_t *name, std::string *out);   /* registry.cpp */
+void tt_reg_private_blob_set(const char16_t *sub, const char16_t *name, const void *data, size_t n);
+
+namespace pbk {
+namespace {
+constexpr size_t PBK_MAX = 8u << 20;       /* far above any real phonebook (an entry is a few KiB) */
+constexpr size_t LINES_MAX = 8192;         /* shortcut: lines of one entry beyond this are not read (an entry has ~200) */
+
+bool same_name(const char16_t *a, const WCHAR *b)
+{
+    typedef int (WINAPI *cso_t)(const WCHAR *, int, const WCHAR *, int, BOOL);
+    static const cso_t cso = (cso_t)tt_builtin_lookup("kernel32", "CompareStringOrdinal");
+    return cso((const WCHAR *)a, -1, b, -1, TRUE) == 2 /* CSTR_EQUAL */;
+}
+std::string trim(const char *s, size_t n)
+{
+    while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r')) n--;
+    return std::string(s, n);
+}
+std::string from_acp(const std::string &s)
+{
+    if (s.empty()) return s;
+    char *u = tt_a2u(s.data(), (int)s.size(), tt_acp);
+    std::string r = u ? u : "";
+    free(u);
+    return r;
+}
+std::u16string decode(const char *s, size_t n, bool utf8)
+{
+    if (!n) return {};
+    WCHAR *w = utf8 ? tt_u2w(s, (int)n) : tt_a2w(s, (int)n, tt_acp);
+    std::u16string r = w ? (const char16_t *)w : u"";
+    free(w);
+    return r;
+}
+std::string utf8_of(const WCHAR *w)
+{
+    tt::U8 u(w);
+    return u.c_str() ? u.c_str() : "";
+}
+bool is_marker(const std::string &k) { return key_is(k, "NETCOMPONENTS") || key_is(k, "MEDIA") || key_is(k, "DEVICE"); }
+
+/* the lines of a section's bytes (after its header line): "key=value", trimmed; blank, comment and other lines are
+ * not kept (Windows does not keep them either when it rewrites an entry) */
+std::vector<line> parse_lines(const std::string &bytes, const section &s)
+{
+    std::vector<line> out;
+    const char *p = bytes.data() + s.off, *end = p + s.len;
+    const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+    p = nl ? nl + 1 : end;   /* the header */
+    while (p < end && out.size() < LINES_MAX) {
+        nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end;
+        const char *eq = (const char *)memchr(p, '=', (size_t)(le - p));
+        std::string first = trim(p, (size_t)((eq ? eq : le) - p));
+        if (eq && !first.empty() && first[0] != ';') {
+            line l{ first, trim(eq + 1, (size_t)(le - eq - 1)) };
+            if (!s.utf8) { l.key = from_acp(l.key); l.value = from_acp(l.value); }
+            out.push_back(std::move(l));
+        }
+        p = nl ? nl + 1 : end;
+    }
+    return out;
+}
+
+std::string serialize(const file &f)
+{
+    std::string out(f.bytes, 0, f.head);
+    auto newline = [&] { if (!out.empty() && out.back() != '\n') out += "\r\n"; };
+    for (const section &s : f.secs) {
+        if (s.gone) continue;
+        newline();
+        if (s.edit < 0) { out.append(f.bytes, s.off, s.len); continue; }
+        const edited &e = f.edits[(size_t)s.edit];
+        out += "[" + e.name + "]\r\n";
+        for (const line &l : e.lines) {
+            if (is_marker(l.key)) out += "\r\n";
+            out += l.key + "=" + l.value + "\r\n";
+        }
+        out += "\r\n";
+    }
+    return out;
+}
+
+DWORD read_fd(int fd, file &f)
+{
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) return ERROR_CANNOT_OPEN_PHONEBOOK;
+    if ((uint64_t)st.st_size > PBK_MAX) return ERROR_CANNOT_LOAD_PHONEBOOK;
+    f.bytes.clear();
+    char buf[16384];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return ERROR_CANNOT_LOAD_PHONEBOOK;
+        if (!n) break;
+        if (f.bytes.size() + (size_t)n > PBK_MAX) return ERROR_CANNOT_LOAD_PHONEBOOK;
+        f.bytes.append(buf, (size_t)n);
+    }
+    f.exists = true;
+    f.parse();
+    return 0;
+}
+/* a path that exists and is not a regular file is never opened (a device open can have effects, a FIFO blocks) */
+bool not_a_file(const char *path)
+{
+    struct stat st;
+    return !stat(path, &st) && !S_ISREG(st.st_mode);
+}
+/* the system phonebooks' folder (Microsoft\Network\Connections\Pbk), made as Windows makes it on the first write */
+void make_dirs(const file &f)
+{
+    typedef BOOL (WINAPI *cd_t)(const WCHAR *, void *);
+    static const cd_t cd = (cd_t)tt_builtin_lookup("kernel32", "CreateDirectoryW");
+    for (size_t i = 3; i < f.path.size(); i++)
+        if (f.path[i] == u'\\') cd((const WCHAR *)f.path.substr(0, i).c_str(), nullptr);
+}
+bool folder(int csidl, std::u16string *out)
+{
+    typedef LONG (WINAPI *gfp_t)(HANDLE, int, HANDLE, DWORD, WCHAR *);
+    static const gfp_t gfp = (gfp_t)tt_builtin_lookup("shell32", "SHGetFolderPathW");
+    WCHAR p[MAX_PATH];
+    if (!gfp || gfp(nullptr, csidl, nullptr, 0, p) != 0 || !p[0]) return false;
+    *out = (const char16_t *)p;
+    return true;
+}
+bool set_unix(file &f)
+{
+    char *u = tt_win_to_unix(utf8_of((const WCHAR *)f.path.c_str()).c_str());
+    if (!u) return false;
+    f.unix_path = u;
+    free(u);
+    return true;
+}
+const char16_t pbk_sub[] = u"\\Microsoft\\Network\\Connections\\Pbk\\rasphone.pbk";
+} // namespace
+
+/* keys compare case-insensitively, except the upper-case block markers: "DEVICE=" starts a link's device block,
+ * "Device=" names its device */
+bool key_is(const std::string &k, const char *key)
+{
+    static const char *const markers[] = { "DEVICE", "MEDIA", "NETCOMPONENTS" };
+    if (strcasecmp(k.c_str(), key)) return false;
+    for (const char *m : markers)
+        if (!strcmp(k.c_str(), m) != !strcmp(key, m)) return false;
+    return true;
+}
+
+std::u16string file::name(int i) const
+{
+    const section &s = secs[(size_t)i];
+    if (s.edit >= 0) return decode(edits[(size_t)s.edit].name.data(), edits[(size_t)s.edit].name.size(), true);
+    return decode(bytes.data() + s.name_off, s.name_len, s.utf8);
+}
+int file::find(const WCHAR *n) const
+{
+    for (size_t i = 0; i < secs.size(); i++)
+        if (!secs[i].gone && same_name(name((int)i).c_str(), n)) return (int)i;
+    return -1;
+}
+std::vector<line> file::read_lines(int i) const
+{
+    const section &s = secs[(size_t)i];
+    return s.edit >= 0 ? edits[(size_t)s.edit].lines : parse_lines(bytes, s);
+}
+std::vector<line> &file::lines(int i)
+{
+    section &s = secs[(size_t)i];
+    if (s.edit < 0) {
+        std::u16string n = name(i);
+        edited e{ utf8_of((const WCHAR *)n.c_str()), parse_lines(bytes, s) };
+        span b = entry_block(e.lines);
+        if (!get(e.lines, b, "Encoding")) e.lines.insert(e.lines.begin(), line{ "Encoding", "1" });
+        else set(e.lines, b, "Encoding", "1");   /* written in UTF-8 from now on */
+        s.edit = (int32_t)edits.size();
+        edits.push_back(std::move(e));
+    }
+    return edits[(size_t)s.edit].lines;
+}
+int file::add(const WCHAR *n)
+{
+    secs.push_back(section{ 0, 0, 0, 0, (int32_t)edits.size(), true, false });
+    edits.push_back(edited{ utf8_of(n), { line{ "Encoding", "1" } } });
+    return (int)secs.size() - 1;
+}
+void file::rename(int i, const WCHAR *n)
+{
+    lines(i);
+    edits[(size_t)secs[(size_t)i].edit].name = utf8_of(n);
+}
+bool file::changed() const
+{
+    for (const section &s : secs)
+        if (s.gone || s.edit >= 0) return true;
+    return false;
+}
+/* the section index: headers are lines whose first non-blank character is '[' and that have a ']' */
+void file::parse()
+{
+    secs.clear();
+    edits.clear();
+    head = (uint32_t)bytes.size();
+    const char *base = bytes.data(), *p = base, *end = base + bytes.size();
+    section *cur = nullptr;
+    while (p < end) {
+        const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+        const char *le = nl ? nl : end, *q = p;
+        while (q < le && (*q == ' ' || *q == '\t')) q++;
+        const char *rb = nullptr;
+        if (q < le && *q == '[')
+            for (const char *r = le; r > q + 1; r--) if (r[-1] == ']') { rb = r - 1; break; }
+        if (rb) {
+            if (cur) cur->len = (uint32_t)(p - base) - cur->off;
+            else head = (uint32_t)(p - base);
+            secs.push_back(section{ (uint32_t)(p - base), 0, (uint32_t)(q + 1 - base), (uint32_t)(rb - q - 1), -1, false, false });
+            cur = &secs.back();
+        } else if (cur && !cur->utf8) {
+            const char *eq = (const char *)memchr(q, '=', (size_t)(le - q));
+            if (eq && key_is(trim(q, (size_t)(eq - q)), "Encoding") && trim(eq + 1, (size_t)(le - eq - 1)) == "1") cur->utf8 = true;
+        }
+        p = nl ? nl + 1 : end;
+    }
+    if (cur) cur->len = (uint32_t)bytes.size() - cur->off;
+}
+
+DWORD books(const WCHAR *path, std::vector<file> *out)
+{
+    out->clear();
+    std::u16string common, user;
+    bool have = folder(0x23 /* CSIDL_COMMON_APPDATA */, &common) && folder(0x1A /* CSIDL_APPDATA */, &user);
+    common += pbk_sub;
+    user += pbk_sub;
+    size_t len = 0;
+    if (path && !tt_safe_cwcsnlen(path, 32768, &len)) return ERROR_INVALID_PARAMETER;
+    if (!path || !len) {
+        if (!have) return ERROR_CANNOT_OPEN_PHONEBOOK;
+        for (int i = 0; i < 2; i++) {
+            file f;
+            f.path = i ? user : common;
+            f.all_users = !i;
+            f.is_default = true;
+            if (!set_unix(f)) return ERROR_CANNOT_OPEN_PHONEBOOK;
+            out->push_back(std::move(f));
+        }
+        return 0;
+    }
+    typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    static const gfpn_t gfpn = (gfpn_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    std::vector<WCHAR> full(32768);
+    DWORD n = gfpn(path, (DWORD)full.size(), full.data(), nullptr);
+    if (!n || n >= full.size()) return ERROR_CANNOT_OPEN_PHONEBOOK;
+    file f;
+    f.path.assign((const char16_t *)full.data(), n);
+    f.all_users = have && same_name(common.c_str(), (const WCHAR *)f.path.c_str());
+    f.is_default = f.all_users || (have && same_name(user.c_str(), (const WCHAR *)f.path.c_str()));   /* missing: empty */
+    if (!set_unix(f)) return ERROR_CANNOT_OPEN_PHONEBOOK;
+    out->push_back(std::move(f));
+    return 0;
+}
+
+DWORD load(file &f)
+{
+    f.exists = false;
+    f.bytes.clear();
+    f.parse();
+    if (not_a_file(f.unix_path.c_str())) return ERROR_CANNOT_OPEN_PHONEBOOK;
+    int fd = open(f.unix_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT || errno == ENOTDIR ? 0 : ERROR_CANNOT_OPEN_PHONEBOOK;
+    DWORD r = read_fd(fd, f);
+    close(fd);
+    return r;
+}
+
+/* create: a missing phonebook is made (empty; the system ones with their folder) */
+DWORD lock_load(file &f, bool create, int *out)
+{
+    const char *path = f.unix_path.c_str();
+    for (int tries = 0; tries < 64; tries++) {
+        if (not_a_file(path)) return ERROR_CANNOT_OPEN_PHONEBOOK;
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK);
+        if (fd < 0 && errno == ENOENT && create) {
+            if (f.is_default) make_dirs(f);
+            fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOCTTY | O_NONBLOCK, 0666);
+            if (fd < 0 && errno == EEXIST) continue;
+        }
+        if (fd < 0) return ERROR_CANNOT_OPEN_PHONEBOOK;
+        int r;
+        while ((r = flock(fd, LOCK_EX)) && errno == EINTR) {}
+        struct stat a, b;
+        if (r || fstat(fd, &a)) { close(fd); return ERROR_CANNOT_OPEN_PHONEBOOK; }
+        /* replaced (or removed) by another writer while this one waited: lock the file the path names now */
+        if (stat(path, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) { close(fd); continue; }
+        if (DWORD e = read_fd(fd, f)) { close(fd); return e; }
+        *out = fd;
+        return 0;
+    }
+    return ERROR_CANNOT_OPEN_PHONEBOOK;
+}
+
+DWORD commit(file &f)
+{
+    std::string data = serialize(f);
+    char *real = realpath(f.unix_path.c_str(), nullptr);   /* a link is followed: the file it names is replaced */
+    std::string target = real ? real : f.unix_path;
+    free(real);
+    size_t slash = target.rfind('/');
+    if (slash == std::string::npos) return ERROR_CANNOT_WRITE_PHONEBOOK;
+    std::string tmp = target.substr(0, slash + 1) + "." + target.substr(slash + 1) + ".XXXXXX";
+    struct stat st;
+    mode_t mode = !stat(target.c_str(), &st) ? (st.st_mode & 07777) : 0644;
+    int fd = mkostemp(&tmp[0], O_CLOEXEC);
+    if (fd < 0) return ERROR_CANNOT_WRITE_PHONEBOOK;
+    bool ok = !fchmod(fd, mode);
+    for (size_t off = 0; ok && off < data.size();) {
+        ssize_t n = write(fd, data.data() + off, data.size() - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ok = false;
+        else off += (size_t)n;
+    }
+    ok = ok && !fsync(fd);
+    ok = !close(fd) && ok;
+    if (!ok || rename(tmp.c_str(), target.c_str())) {
+        unlink(tmp.c_str());
+        return ERROR_CANNOT_WRITE_PHONEBOOK;
+    }
+    f.bytes.swap(data);
+    f.parse();
+    return 0;
+}
+
+void unlock(int fd)
+{
+    if (fd >= 0) close(fd);   /* drops the flock */
+}
+
+/* ---- blocks of an entry's lines ---- */
+span entry_block(const std::vector<line> &l)
+{
+    size_t i = 0;
+    while (i < l.size() && !key_is(l[i].key, "MEDIA") && !key_is(l[i].key, "NETCOMPONENTS")) i++;
+    return { 0, i };
+}
+int link_count(const std::vector<line> &l)
+{
+    int n = 0;
+    for (const line &x : l) n += key_is(x.key, "MEDIA");
+    return n;
+}
+span link_block(const std::vector<line> &l, int want)
+{
+    int n = -1;
+    for (size_t i = 0; i < l.size(); i++) {
+        if (!key_is(l[i].key, "MEDIA") || ++n != want) continue;
+        size_t e = i + 1;
+        while (e < l.size() && !key_is(l[e].key, "MEDIA") && !key_is(l[e].key, "NETCOMPONENTS")) e++;
+        return { i, e };
+    }
+    return { l.size(), l.size() };
+}
+span device_block(const std::vector<line> &l, span link)
+{
+    for (size_t i = link.b; i < link.e; i++)
+        if (key_is(l[i].key, "DEVICE")) return { i, link.e };
+    return { link.e, link.e };
+}
+std::vector<span> phone_groups(const std::vector<line> &l, span dev)
+{
+    static const char *const keys[] = { "AreaCode", "CountryCode", "CountryID", "UseDialingRules", "Comment", "FriendlyName" };
+    std::vector<span> out;
+    for (size_t i = dev.b; i < dev.e; i++) {
+        if (!key_is(l[i].key, "PhoneNumber")) continue;
+        size_t e = i + 1;
+        for (; e < dev.e; e++) {
+            bool in = false;
+            for (const char *k : keys) in = in || key_is(l[e].key, k);
+            if (!in) break;
+        }
+        out.push_back({ i, e });
+        i = e - 1;
+    }
+    return out;
+}
+const std::string *get(const std::vector<line> &l, span s, const char *key)
+{
+    for (size_t i = s.b; i < s.e && i < l.size(); i++)
+        if (key_is(l[i].key, key)) return &l[i].value;
+    return nullptr;
+}
+void set(std::vector<line> &l, span s, const char *key, const std::string &value)
+{
+    for (size_t i = s.b; i < s.e && i < l.size(); i++)
+        if (key_is(l[i].key, key)) { l[i].value = value; return; }
+    l.insert(l.begin() + (ptrdiff_t)(s.e < l.size() ? s.e : l.size()), line{ key, value });
+}
+
+/* ---- saved credentials ---- */
+namespace {
+struct blob { DWORD cb; BYTE *pb; };
+const char16_t *scope(bool all_users) { return all_users ? u"Ras\\AllUsers" : u"Ras\\User"; }
+void uid_name(DWORD uid, char16_t out[11])
+{
+    char d[11]; int n = 0;
+    do d[n++] = (char)('0' + uid % 10); while (uid /= 10);
+    for (int i = 0; i < n; i++) out[i] = (char16_t)d[n - 1 - i];
+    out[n] = 0;
+}
+BYTE entropy_bytes[] = "Titania RAS credentials";
+void wipe(std::string &s) { if (!s.empty()) explicit_bzero(&s[0], s.size()); }
+void wipe(std::u16string &s) { if (!s.empty()) explicit_bzero(&s[0], s.size() * 2); }
+void put_u32(std::string &o, uint32_t v) { o.append((const char *)&v, 4); }
+} // namespace
+
+secret::~secret() { wipe(user); wipe(password); wipe(domain); wipe(psk); wipe(callback); wipe(eap); }
+
+bool secret_get(bool all_users, DWORD uid, secret *s)
+{
+    typedef BOOL (WINAPI *unprot_t)(blob *, WCHAR **, blob *, void *, void *, DWORD, blob *);
+    typedef HANDLE (WINAPI *lfree_t)(HANDLE);
+    static const unprot_t unprot = (unprot_t)tt_builtin_lookup("crypt32", "CryptUnprotectData");
+    static const lfree_t lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
+    char16_t name[11];
+    uid_name(uid, name);
+    std::string stored;
+    if (!tt_reg_private_blob_get(scope(all_users), name, &stored) || stored.size() > 0x400000) return false;   /* above 1 MiB EAP data + DPAPI framing */
+    blob in{ (DWORD)stored.size(), (BYTE *)stored.data() }, ent{ sizeof entropy_bytes, entropy_bytes }, out{ 0, nullptr };
+    if (!unprot || !unprot(&in, nullptr, &ent, nullptr, nullptr, 1 /* CRYPTPROTECT_UI_FORBIDDEN */, &out)) return false;
+    /* "RAS1", have, then user, password, domain, psk, callback (UTF-16) and eap (bytes), each with a u32 length */
+    std::string plain((const char *)out.pb, out.cb);
+    explicit_bzero(out.pb, out.cb);
+    lfree(out.pb);
+    bool ok = plain.size() >= 8 && !memcmp(plain.data(), "RAS1", 4);
+    size_t at = 8;
+    auto field = [&](std::string *dst) {
+        uint32_t n = 0;
+        if (!ok || plain.size() - at < 4) { ok = false; return; }
+        memcpy(&n, plain.data() + at, 4);
+        at += 4;
+        if (plain.size() - at < n) { ok = false; return; }
+        dst->assign(plain.data() + at, n);
+        at += n;
+    };
+    std::string f[6];
+    for (std::string &x : f) field(&x);
+    if (ok) {
+        memcpy(&s->have, plain.data() + 4, 4);
+        std::u16string *w[5] = { &s->user, &s->password, &s->domain, &s->psk, &s->callback };
+        for (int i = 0; i < 5; i++) w[i]->assign((const char16_t *)f[i].data(), f[i].size() / 2);
+        s->eap = f[5];
+    }
+    for (std::string &x : f) wipe(x);
+    wipe(plain);
+    return ok;
+}
+
+DWORD secret_put(bool all_users, DWORD uid, const secret &s)
+{
+    typedef BOOL (WINAPI *prot_t)(blob *, const WCHAR *, blob *, void *, void *, DWORD, blob *);
+    typedef HANDLE (WINAPI *lfree_t)(HANDLE);
+    static const prot_t prot = (prot_t)tt_builtin_lookup("crypt32", "CryptProtectData");
+    static const lfree_t lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
+    char16_t name[11];
+    uid_name(uid, name);
+    if (!s.have) { tt_reg_private_blob_set(scope(all_users), name, nullptr, 0); return 0; }
+    std::string plain("RAS1");
+    put_u32(plain, s.have);
+    const std::u16string *w[5] = { &s.user, &s.password, &s.domain, &s.psk, &s.callback };
+    for (const std::u16string *x : w) { put_u32(plain, (uint32_t)(x->size() * 2)); plain.append((const char *)x->data(), x->size() * 2); }
+    put_u32(plain, (uint32_t)s.eap.size());
+    plain += s.eap;
+    blob in{ (DWORD)plain.size(), (BYTE *)plain.data() }, ent{ sizeof entropy_bytes, entropy_bytes }, out{ 0, nullptr };
+    BOOL ok = prot && prot(&in, (const WCHAR *)u"RAS credentials", &ent, nullptr, nullptr,
+                           1 /* CRYPTPROTECT_UI_FORBIDDEN */, &out);
+    wipe(plain);
+    if (!ok) return ERROR_ACCESS_DENIED;
+    tt_reg_private_blob_set(scope(all_users), name, out.pb, out.cb);
+    lfree(out.pb);
+    return 0;
+}
+
+void secret_drop(DWORD uid)
+{
+    char16_t name[11];
+    uid_name(uid, name);
+    tt_reg_private_blob_set(scope(false), name, nullptr, 0);
+    tt_reg_private_blob_set(scope(true), name, nullptr, 0);
+}
+
+} // namespace pbk
