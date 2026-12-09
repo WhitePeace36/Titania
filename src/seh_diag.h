@@ -312,23 +312,27 @@ static inline bool tt_gp_privileged_insn(const uint8_t *pc)
 {
     uint8_t b = 0, m = 0;
     int n = 0;
-    for (;; n++) {   /* legacy prefixes (an instruction has at most 15 bytes) */
+    for (;; n++) {   /* legacy prefixes and, x64, REX in any number and order (an instruction has at most 15 bytes) */
         if (n >= 14 || !tt_peek_u8(pc + n, &b)) return false;
+#ifdef __x86_64__
+        if ((b & 0xF0) == 0x40) continue;
+#endif
         if (b != 0x66 && b != 0x67 && b != 0x2E && b != 0x36 && b != 0x3E && b != 0x26 && b != 0x64 && b != 0x65 &&
             b != 0xF0 && b != 0xF2 && b != 0xF3) break;
     }
-#ifdef __x86_64__
-    if ((b & 0xF0) == 0x40 && !tt_peek_u8(pc + ++n, &b)) return false;   /* REX */
-#endif
     if (b == 0xF4 || b == 0xFA || b == 0xFB) return true;                 /* hlt, cli, sti */
     if ((b >= 0x6C && b <= 0x6F) || (b >= 0xE4 && b <= 0xE7) || (b >= 0xEC && b <= 0xEF)) return true;   /* ins/outs, in/out */
     if (b != 0x0F || !tt_peek_u8(pc + n + 1, &b)) return false;
     if (b == 0x06 || b == 0x07 || b == 0x08 || b == 0x09 || (b >= 0x20 && b <= 0x23) || b == 0x30 || b == 0x32 || b == 0x35)
         return true;   /* clts, sysret, invd, wbinvd, mov to/from CRn/DRn, wrmsr, rdmsr, sysexit */
-    if (b != 0x00 && b != 0x01) return false;
+    if (b != 0x00 && b != 0x01 && b != 0x38 && b != 0xC7) return false;
     if (!tt_peek_u8(pc + n + 2, &m)) return false;
+    if (b == 0x38) return m == 0x82;                                      /* invpcid */
     unsigned reg = (m >> 3) & 7;
+    if (b == 0xC7) return (m & 0xC0) != 0xC0 && (reg == 3 || reg == 5);   /* xrstors, xsaves */
     if (b == 0x00) return reg == 2 || reg == 3;                           /* lldt, ltr */
     if ((m & 0xC0) != 0xC0) return reg == 2 || reg == 3 || reg == 6 || reg == 7;   /* lgdt, lidt, lmsw, invlpg */
-    return reg == 6 || m == 0xD1 || m == 0xF8;                            /* lmsw reg, xsetbv, swapgs */
+    /* lmsw reg, xsetbv, swapgs; AMD: vmrun, vmload, vmsave, stgi, clgi, skinit, invlpga (not vmmcall, D9), invlpgb/
+     * rmpadjust/rmpupdate, tlbsync/psmash/pvalidate. (Not listed: rdpmc, which Windows lets user mode execute.) */
+    return reg == 6 || m == 0xD1 || m == 0xF8 || (m >= 0xD8 && m <= 0xDF && m != 0xD9) || m >= 0xFE;
 }

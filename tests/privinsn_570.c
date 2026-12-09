@@ -77,6 +77,8 @@ int main(void)
 #ifdef _WIN64
     PRIV(16, 0x48, 0x0F, 0x21, 0xC0);   /* (with REX.W) */
     PRIV(16, 0x41, 0x0F, 0x20, 0xC0);   /* mov r8, cr0 */
+    PRIV(16, 0x48, 0x48, 0x0F, 0x21, 0xC0);   /* REX twice, as a protector's junk prefixes (bug: an access violation) */
+    PRIV(16, 0x48, 0x66, 0xED);         /* REX before a legacy prefix (the same) */
     PRIV(16, 0x0F, 0x01, 0x11);         /* lidt [rcx] (rcx = 0: the privilege check comes first) */
     PRIV(16, 0x0F, 0x01, 0xF8);         /* swapgs */
 #else
