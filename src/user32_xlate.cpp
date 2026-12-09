@@ -42,6 +42,26 @@ WNDPROC tt_user32::pe_defproc(int id, WNDPROC fallback)
     }
     return fallback;
 }
+/* Titania's procedure p (host code) as a program reads it: a default procedure a runtime class was registered with
+ * (comctl32's unimplemented classes, the IME window) is user32's export, a class procedure its TT_IMAGE_PROCS thunk */
+__attribute__((noinline)) WNDPROC tt_user32::host_proc_out(WNDPROC p)
+{
+    static const void *const def[4] = { (const void *)tt_DefWindowProcA, (const void *)tt_DefWindowProcW, tt_defdlgproc_a, tt_defdlgproc_w };
+    for (int i = 0; i < 4; i++) if ((const void *)p == def[i]) return pe_defproc(i, p);
+    /* GetWindowLongPtr(GWLP_WNDPROC) is called often by some programs: a found thunk is remembered (builtin images
+     * are never unmapped). A slot is written once, host before thunk; a second procedure on the same slot is
+     * looked up every time. */
+    static struct { const void *host, *thunk; } seen[256];
+    auto &e = seen[((uintptr_t)p >> 4) & 255];
+    if (__atomic_load_n(&e.host, __ATOMIC_ACQUIRE) == (const void *)p)
+        if (const void *t = __atomic_load_n(&e.thunk, __ATOMIC_ACQUIRE)) return (WNDPROC)t;
+    const void *t = tt_image_proc((const void *)p);
+    const void *none = nullptr;
+    if (t != (const void *)p &&
+        (__atomic_compare_exchange_n(&e.host, &none, (const void *)p, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) || none == (const void *)p))
+        __atomic_store_n(&e.thunk, t, __ATOMIC_RELEASE);
+    return (WNDPROC)t;
+}
 /* Cache the host ELF target pointers of the A/W default procedures once; tt_builtin_thunk_target()
  * unwraps any builtin DLL's in-image .text thunk (including user32 -> ntdll forwarders and
  * TITANIA_RELAY=1 trampolines) back to these exact targets on both x64 and i386. */
@@ -198,7 +218,11 @@ bool tt_user32::proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
 /* procedure p of kind `unicode` as a caller of kind want_unicode sees it */
 WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode)
 {
-    if (!p || unicode == want_unicode) return p;
+    /* Titania's own procedure is its image address for both kinds, as a system class's A and W procedures are on
+     * Windows (never a handle: a program that asks VirtualQuery about it expects a module); CallWindowProcA/W
+     * translate for it by the window's kind (runtime_takes_unicode) */
+    WNDPROC out = proc_out(p);
+    if (!p || unicode == want_unicode || out != p) return out;
     pthread_mutex_lock(&proc_lock);
     int i = 0;
     while (i < proc_slots && !(proc_slot[i].proc == p && proc_slot[i].unicode == unicode)) i++;

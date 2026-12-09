@@ -661,6 +661,8 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     return defproc(h, m, wp, lp);
 }
+/* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */
+TT_IMAGE_PROCS("user32", wndproc_scrollbar, (void *)scrollbar_proc)
 WNDPROC tt_scrollbar_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     static const char n[] = "scrollbar";

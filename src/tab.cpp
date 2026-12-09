@@ -542,3 +542,4 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_tab_proc(void) { return (WNDPROC)tab_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_tab, (void *)tab_proc)

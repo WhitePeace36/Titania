@@ -346,3 +346,4 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_syslink_proc(void) { return (WNDPROC)syslink_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_syslink, (void *)syslink_proc)

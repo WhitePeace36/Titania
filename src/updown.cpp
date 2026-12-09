@@ -384,6 +384,7 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_updown_proc(void) { return (WNDPROC)updown_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_updown, (void *)updown_proc)
 
 static WINAPI HWND tt_CreateUpDownControl(DWORD style, int x, int y, int cx, int cy, HWND parent, int id, HINSTANCE inst, HWND buddy,
                                           int upper, int lower, int pos)

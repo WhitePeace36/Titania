@@ -587,3 +587,4 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_tooltip_proc(void) { return (WNDPROC)tooltip_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_tooltips, (void *)tooltip_proc)

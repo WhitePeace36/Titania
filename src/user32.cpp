@@ -337,7 +337,7 @@ static WNDPROC class_proc_for(const tt_class *c, bool want)
     if (is_builtin_proc((const void *)c->proc, tt_defdlgproc_w))
         return want ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w)
                     : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
-    return c->proc;
+    return proc_out(c->proc);
 }
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
  * another thread in between took the class kind instead of its creating API's) */
@@ -349,6 +349,7 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     WNDPROC proc = wc->lpfnWndProc; bool kind = unicode;
     /* an unknown handle is refused, as SetClassLongPtr(GCLP_WNDPROC) does (review 99 N3: kept and called) */
     if (proc_is_handle((const void *)proc) && !proc_from_handle((const void *)proc, &proc, &kind)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    proc = proc_in(proc);   /* a superclass of a system class: its procedure as GetClassInfo gave it */
     pthread_mutex_lock(&win_lock);
     if (find_class(wc->lpszClassName, unicode)) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_CLASS_ALREADY_EXISTS); return 0; }
     tt_class *c = ((tt_class*)calloc(1, sizeof *c));
@@ -514,6 +515,7 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
     case -24: {   /* GCLP_WNDPROC: a procedure handle names its procedure and kind (review 99 M3: stored as is) */
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        p = proc_in(p);
         pthread_mutex_lock(&win_lock);
         c->proc = p; c->unicode = k; c->dual = false;   /* an application's procedure: one kind */
         pthread_mutex_unlock(&win_lock);

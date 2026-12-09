@@ -1069,3 +1069,4 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_treeview_proc(void) { return (WNDPROC)treeview_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_treeview, (void *)treeview_proc)

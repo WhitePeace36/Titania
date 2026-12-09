@@ -608,6 +608,8 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 
 /* the window procedure of a system class, or NULL (user32 registers these lazily) */
+/* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */
+TT_IMAGE_PROCS("user32", wndproc_controls, (void *)listbox_proc)
 WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int *kind)
 {
     *kind = -1;   /* both kinds unless said otherwise */

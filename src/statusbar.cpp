@@ -370,6 +370,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_status_proc(void) { return (WNDPROC)status_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_statusbar, (void *)status_proc)
 
 /* CreateStatusWindow: a visible status bar child at the bottom of the parent */
 static WINAPI HWND tt_CreateStatusWindowW(LONG style, const WCHAR *text, HWND parent, UINT id)

@@ -562,7 +562,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
         old = (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        w->proc = p; w->proc_unicode = k;
+        w->proc = proc_in(p); w->proc_unicode = k;
         break;
     }
     case GWLP_HINSTANCE: w->inst = (HINSTANCE)v; break;

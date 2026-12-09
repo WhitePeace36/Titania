@@ -702,6 +702,8 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   /* namespace */
 
 /* class lookup for controls.cpp's tt_system_class_proc */
+/* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */
+TT_IMAGE_PROCS("user32", wndproc_combobox, (void *)combo_proc)
 WNDPROC tt_combobox_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     static const char want[] = "combobox";

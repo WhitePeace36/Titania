@@ -1117,6 +1117,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_toolbar_proc(void) { return (WNDPROC)toolbar_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_toolbar, (void *)toolbar_proc)
 
 static WINAPI HWND tt_CreateToolbarEx(HWND parent, DWORD style, UINT id, int nbitmaps, HINSTANCE bminst, UINT_PTR bmid, const void *buttons,
                                       int nbuttons, int dx_button, int dy_button, int dx_bitmap, int dy_bitmap, UINT struct_size)

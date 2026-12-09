@@ -1717,3 +1717,4 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 WNDPROC tt_header_proc(void) { return (WNDPROC)header_proc; }
 WNDPROC tt_listview_proc(void) { return (WNDPROC)listview_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_listview, (void *)header_proc, (void *)listview_proc)

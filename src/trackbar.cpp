@@ -410,3 +410,4 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_trackbar_proc(void) { return (WNDPROC)trackbar_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_trackbar, (void *)trackbar_proc)

@@ -1227,6 +1227,8 @@ static LRESULT WINAPI menu_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     return defproc(h, m, wp, lp);
 }
+/* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */
+TT_IMAGE_PROCS("user32", wndproc_menu, (void *)menu_wndproc)
 WNDPROC tt_menu_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     static const char n[] = "#32768";

@@ -195,3 +195,4 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_progress_proc(void) { return (WNDPROC)progress_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_progress, (void *)progress_proc)

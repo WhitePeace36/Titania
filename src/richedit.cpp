@@ -2397,6 +2397,10 @@ LRESULT WINAPI re20_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_
 LRESULT WINAPI re50_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_impl(h, m, wp, lp, 4); }
 LRESULT WINAPI re10_proc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re_proc_impl(h, m, wp, lp, 1); }
 
+/* each RichEdit class procedure in the image of the DLL that registers it */
+TT_IMAGE_PROCS("riched20", wndproc_re20, (void *)re20_proc)
+TT_IMAGE_PROCS("msftedit", wndproc_re50, (void *)re50_proc)
+TT_IMAGE_PROCS("riched32", wndproc_re10, (void *)re10_proc)
 void register_one(const char *name, wndproc_t proc, bool unicode)
 {
     struct WNDCLASSW_ { UINT style; wndproc_t proc; int cbClsExtra, cbWndExtra; HINSTANCE inst; HANDLE icon, cursor, brush; const void *menu, *name; };

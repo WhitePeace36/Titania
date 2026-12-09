@@ -505,6 +505,7 @@ void frame_insets(DWORD style, DWORD exstyle, RECT *ins);
 void frame_insets(const tt_window *w, RECT *ins);
 enum pe_defproc_id { PE_DEFWND_A, PE_DEFWND_W, PE_DEFDLG_A, PE_DEFDLG_W };
 WNDPROC pe_defproc(int id, WNDPROC fallback);
+WNDPROC host_proc_out(WNDPROC p);
 } // namespace tt_user32
 using namespace tt_user32;
 
@@ -566,6 +567,11 @@ static inline bool runtime_proc(const void *p)
 {
     return runtime_proc_elf(p) || runtime_proc_elf(tt_builtin_thunk_target(p));
 }
+/* Window procedures at the program's boundary (cold paths: class and window queries and setters). Titania's own
+ * class procedures stay host pointers inside (dispatch calls them straight); what a program reads is the thunk in
+ * the owning DLL's image (TT_IMAGE_PROCS), and such a thunk handed back in names the host procedure again. */
+static inline WNDPROC proc_out(WNDPROC p) { return runtime_proc_elf((const void *)p) ? host_proc_out(p) : p; }
+static inline WNDPROC proc_in(WNDPROC p) { return (WNDPROC)tt_image_proc_host((const void *)p); }
 static inline bool is_builtin_proc(const void *p, const void *target)
 {
     return tt_builtin_thunk_target(p) == target;

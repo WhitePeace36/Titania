@@ -149,3 +149,4 @@ LRESULT WINAPI hotkey_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }   // namespace
 
 WNDPROC tt_hotkey_proc(void) { return (WNDPROC)hotkey_proc; }
+TT_IMAGE_PROCS("comctl32", wndproc_hotkey, (void *)hotkey_proc)
