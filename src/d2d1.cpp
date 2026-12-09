@@ -2,7 +2,8 @@
  * Direct2D (d2d1.dll) on Direct3D 11 (DXVK). Design: docs/arch/graphics.md, "Direct2D".
  * Files: d2d1_internal.h (GUIDs, D3D11/DXGI and D2D interfaces, the factory, device and resource classes),
  * d2d1.cpp (their code, exports), d2d1_target.cpp (render targets and their interfaces), d2d1_list.cpp (command lists),
- * d2d1_geom.cpp (geometries, strokes, masks), d2d1_clip.cpp (boolean operations), d2d1_mesh.cpp.
+ * d2d1_geom.cpp (geometries, strokes, masks), d2d1_clip.cpp (boolean operations), d2d1_mesh.cpp,
+ * d2d1_effect.h, d2d1_effect.cpp (effects and their properties), d2d1_effect_render.cpp (drawing them).
  *
  * Every drawing call becomes one quad on the target's D3D11 device: geometry (shapes, paths,
  * strokes, glyph outlines) is flattened and rasterised on the CPU into an 8-bit coverage mask
@@ -19,9 +20,9 @@
  * DrawText/DrawTextLayout go through IDWriteTextLayout::Draw with Titania's text renderer. DirectWrite
  * is used through its COM interfaces only.
  *
- * Not yet: effects (ID2D1Effect), printing, SVG, ink, gradient meshes, ID2D1Factory3+ / ID2D1Device2+ / ID2D1DeviceContext2+.
+ * Not yet: custom effects (ID2D1EffectImpl), printing, SVG, ink, gradient meshes, ID2D1Factory3+ / ID2D1Device2+ / ID2D1DeviceContext2+.
  */
-#include "d2d1_internal.h"
+#include "d2d1_effect.h"
 namespace d2d {
 
 /* ---- the factory ---- */
@@ -214,7 +215,7 @@ void Device::submit()
                 memcpy(m.pData, &data[k.off], sizeof(Params));
                 d3d::unmap(c, cb_op);
             }
-            d3d::ps_shader(c, ps_op);
+            d3d::ps_shader(c, k.res ? k.res : ps_op);   /* an effect's shader has its constants and second input there too */
             d3d::ps_opacity(c, cb_op, k.srv, k.samp);
             break;
         }
@@ -232,10 +233,10 @@ void Device::submit()
 }
 void *Device::sampler(bool linear, UINT ex, UINT ey)
 {
-    ex = std::min(ex, 2u); ey = std::min(ey, 2u);
+    ex = std::min(ex, 3u); ey = std::min(ey, 3u);
     void *&s = samplers[linear][ex][ey];
     if (!s) {
-        static const UINT addr[3] = { 3 /* CLAMP */, 1 /* WRAP */, 2 /* MIRROR */ };
+        static const UINT addr[4] = { 3 /* CLAMP */, 1 /* WRAP */, 2 /* MIRROR */, 4 /* BORDER */ };
         d3d::SAMPLER_DESC d = { linear ? 0x15u : 0u, addr[ex], addr[ey], 3, 0, 1, 1 /* NEVER */, { 0, 0, 0, 0 }, 0, 0 };
         if (FAILED(d3d::create_sampler(dev, &d, &s))) s = nullptr;
     }
@@ -410,7 +411,7 @@ BrushCore *brush_core(ID2D1Brush *b)
     return c;
 }
 /* a brush of its own with the same properties (the application may change or release the original) */
-bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img); }
+bool is_image(ID2D1Image *img) { return bitmap_of(img) || list_of(img) || effect_of(img); }
 ID2D1Brush *brush_clone(const BrushCore &c)
 {
     D2D1_BRUSH_PROPERTIES p = { c.opacity, c.xf };

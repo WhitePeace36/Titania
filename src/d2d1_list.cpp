@@ -5,7 +5,7 @@
  * Brushes are copied (the application may change them afterwards), other objects are referenced.
  * The drawing state is recorded when a drawing call finds it changed, so the setters cost nothing.
  * Only closed lists can be drawn and nothing is added to a closed one: lists cannot contain themselves. */
-#include "d2d1_internal.h"
+#include "d2d1_effect.h"
 #include <float.h>
 
 namespace d2d {
@@ -58,8 +58,9 @@ HRESULT CommandList::brush(ID2D1Brush *b, void **out)
     if (!c) return E_INVALIDARG;
     if (c->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     if (c->bmp && c->bmp->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
-    if (c->img) TRY(check_image(c->img));
-    ID2D1Brush *n = brush_clone(*c);
+    BrushCore k = *c;
+    if (k.img) TRY(take_image(k.img));
+    ID2D1Brush *n = brush_clone(k);
     brush_core(n)->frozen = true;
     refs.push_back(n);
     *out = n;
@@ -78,9 +79,25 @@ HRESULT CommandList::check_geometry(ID2D1Geometry *g)
     geometry_release(gi);
     return hr;
 }
-HRESULT CommandList::check_image(ID2D1Image *img)
+static HRESULT check_bitmap(Device *dev, ID2D1Image *img)
 {
-    if (Bitmap *b = bitmap_of(img)) return b->dev->dev == dev->dev ? S_OK : D2DERR_WRONG_RESOURCE_DOMAIN;
+    Bitmap *b = bitmap_of(img);
+    return !b ? E_INVALIDARG : b->dev->dev == dev->dev ? S_OK : D2DERR_WRONG_RESOURCE_DOMAIN;
+}
+HRESULT CommandList::take_image(ID2D1Image *&img)
+{
+    if (bitmap_of(img)) return check_bitmap(dev, img);
+    if (Effect *e = effect_of(img)) {
+        /* as it is now, like a brush: the list does not change with the effect */
+        Effect *copy;
+        int below = -1;   /* the deepest list in the graph */
+        TRY(effect_snapshot(e, dev, &copy, &below));
+        refs.push_back(&copy->output);
+        if (below >= MAX_LIST_DEPTH) return D2DERR_CYCLIC_GRAPH;
+        depth = std::max(depth, below + 1);
+        img = &copy->output;
+        return S_OK;
+    }
     CommandList *l = list_of(img);
     if (!l) return E_INVALIDARG;
     if (l->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
@@ -178,8 +195,7 @@ HRESULT CommandList::rectangle(const D2D1_RECT_F &r, ID2D1Brush *b, float w, ID2
 }
 HRESULT CommandList::bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float opacity, UINT32 interp, const D2D1_RECT_F *src, const D2D1_MATRIX_4X4_F *persp)
 {
-    if (!bitmap_of(bmp)) return E_INVALIDARG;
-    TRY(check_image(bmp));
+    TRY(check_bitmap(dev, bmp));
     void *block = nullptr;
     if (persp) {
         if (!(block = malloc(sizeof *persp))) return E_OUTOFMEMORY;
@@ -194,7 +210,7 @@ HRESULT CommandList::bitmap(ID2D1Bitmap *bmp, const D2D1_RECT_F *dst, float opac
 }
 HRESULT CommandList::image(ID2D1Image *img, const D2D1_POINT_2F *offset, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
 {
-    TRY(check_image(img));
+    TRY(take_image(img));
     ListOp &o = add_draw(ListOp::IMAGE);
     if (composite != D2D1_COMPOSITE_MODE_SOURCE_OVER) group = true;
     rects(o, nullptr, rect);
@@ -206,9 +222,8 @@ HRESULT CommandList::image(ID2D1Image *img, const D2D1_POINT_2F *offset, const D
 HRESULT CommandList::opacity_mask(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src)
 {
     if (st.aa != D2D1_ANTIALIAS_MODE_ALIASED) return D2DERR_WRONG_STATE;
-    if (!bitmap_of(mask)) return E_INVALIDARG;
     void *br;
-    TRY(check_image(mask));
+    TRY(check_bitmap(dev, mask));
     TRY(brush(b, &br));
     ListOp &o = add_draw(ListOp::OPACITY_MASK);
     rects(o, dst, src);
@@ -536,6 +551,9 @@ struct Measure final : SinkT<Measure> {
             Mat w = mul(Mat{ 1, 0, 0, 1, dx, dy }, xf());
             HRESULT hr = list_bounds(l, unit ? mul(Mat{ dpix / 96, 0, 0, dpiy / 96, 0, 0 }, w) : w, dpix, dpiy, &b);
             return FAILED(hr) ? hr : put(b);
+        } else if (Effect *e = effect_of(img)) {
+            HRESULT hr = effect_bounds(EffectHost(e->dev, dpix, dpiy, unit != 0), e, &b);
+            if (FAILED(hr)) return hr;
         } else return E_INVALIDARG;
         return put(bounds_of(mul(Mat{ 1, 0, 0, 1, dx, dy }, xf()), b));
     }

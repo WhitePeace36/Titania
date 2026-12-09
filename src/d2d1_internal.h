@@ -462,6 +462,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     pthread_mutex_t lock;
     void *d3d = nullptr;   /* the D3D11 device of HWND, DC and WIC targets (created on first use) */
     struct Device *idev = nullptr;   /* Direct2D's device on it, shared by all those targets (not a reference) */
+    std::vector<tt::IUnknown *> effect_props;   /* what GetEffectProperties returned */
     explicit Factory(bool multi) : mt(multi)
     {
         pthread_mutexattr_t a;
@@ -470,7 +471,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
         pthread_mutex_init(&lock, &a);
         pthread_mutexattr_destroy(&a);
     }
-    ~Factory() { d3d::release(d3d); pthread_mutex_destroy(&lock); }
+    ~Factory() { for (tt::IUnknown *p : effect_props) d3d::release(p); d3d::release(d3d); pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI ReloadSystemMetrics() override { return S_OK; }
     void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) override;
@@ -508,10 +509,9 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     HRESULT WINAPI CreateGdiMetafile(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; TT_FIXME("d2d1: GDI metafiles are not implemented\n"); return E_NOTIMPL; }
     HRESULT WINAPI RegisterEffectFromStream(const GUID &, tt::IUnknown *, const void *, UINT32, void *) override { TT_FIXME("d2d1: custom effects are not implemented\n"); return E_NOTIMPL; }
     HRESULT WINAPI RegisterEffectFromString(const GUID &, const WCHAR *, const void *, UINT32, void *) override { TT_FIXME("d2d1: custom effects are not implemented\n"); return E_NOTIMPL; }
-    HRESULT WINAPI UnregisterEffect(const GUID &) override { return (HRESULT)0x80070490; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND): nothing is registered */ }
-    HRESULT WINAPI GetRegisteredEffects(GUID *, UINT32, UINT32 *ret, UINT32 *reg) override
-    { if (ret) *ret = 0; if (reg) *reg = 0; return S_OK; }
-    HRESULT WINAPI GetEffectProperties(const GUID &, tt::IUnknown **p) override { if (p) *p = nullptr; return (HRESULT)0x80070490; }
+    HRESULT WINAPI UnregisterEffect(const GUID &) override { return D2DERR_EFFECT_IS_NOT_REGISTERED; }   /* the built-in ones stay */
+    HRESULT WINAPI GetRegisteredEffects(GUID *effects, UINT32 n, UINT32 *returned, UINT32 *registered) override;   /* src/d2d1_effect.cpp */
+    HRESULT WINAPI GetEffectProperties(const GUID &clsid, tt::IUnknown **props) override;
     HRESULT internal_device(void **out);
     HRESULT shared_device(struct Device **out);
 };
@@ -585,7 +585,8 @@ struct Device final : tt::Com<Device, ID2D1Device1> {
     void *vs = nullptr, *ps = nullptr, *rs = nullptr, *cb = nullptr, *mask = nullptr, *mask_srv = nullptr;
     void *ps_op = nullptr, *cb_op = nullptr;   /* draws with an opacity brush (made on first use) */
     void *blend[5 + 13] = {};            /* D2D1_PRIMITIVE_BLEND: source over, copy, min, add, max; D2D1_COMPOSITE_MODE on first use */
-    void *samplers[2][3][3] = {};        /* [linear][address u][address v] */
+    void *ps_fx = nullptr, *ps_kernel = nullptr;   /* effects (made on first use) */
+    void *samplers[2][4][4] = {};        /* [linear][address u][address v]: D2D1_EXTEND_MODE, 3: transparent */
     bool own;                            /* our device: no application state to keep */
     /* D2D's pipeline is bound (and on the application's device its state swapped in) while in;
      * bound: the render target whose target and viewport are set. Several targets share a device
@@ -690,7 +691,7 @@ struct Device final : tt::Com<Device, ID2D1Device1> {
     ~Device()
     {
         if (factory->idev == this) factory->idev = nullptr;
-        for (void *p : { state, vs, ps, ps_op, cb_op, rs, cb, mask, mask_srv }) d3d::release(p);
+        for (void *p : { state, vs, ps, ps_op, cb_op, ps_fx, ps_kernel, rs, cb, mask, mask_srv }) d3d::release(p);
         for (void *b : blend) d3d::release(b);
         for (auto &a : samplers) for (auto &b : a) for (void *s : b) d3d::release(s);
         drop_cmds();
@@ -949,7 +950,7 @@ struct BitmapBrush final : BrushT<BitmapBrush, ID2D1BitmapBrush1> {
     void WINAPI SetInterpolationMode1(UINT32 m) override { if (core.frozen) return; if (m <= 5) core.interp = m; }
     UINT32 WINAPI GetInterpolationMode1() override { return core.interp; }
 };
-/* an image Titania can draw: a bitmap or a command list */
+/* an image Titania can draw: a bitmap, a command list or an effect */
 bool is_image(ID2D1Image *img);
 struct ImageBrush final : BrushT<ImageBrush, ID2D1ImageBrush> {
     ImageBrush(Factory *f, ID2D1Image *img, const D2D1_IMAGE_BRUSH_PROPERTIES &ip, const D2D1_BRUSH_PROPERTIES *p) : BrushT(f, BR_IMAGE, p)
@@ -1091,7 +1092,7 @@ private:
     HRESULT brush(ID2D1Brush *b, void **out);
     HRESULT stroke_style(ID2D1StrokeStyle *s);
     HRESULT check_geometry(ID2D1Geometry *g);
-    HRESULT check_image(ID2D1Image *img);
+    HRESULT take_image(ID2D1Image *&img);   /* may it be in this list? An effect becomes a copy, which the list keeps */
 };
 CommandList *list_of(ID2D1Image *img);
 void rt_detach_list(struct RT *rt);   /* the list was closed while it was rt's target */

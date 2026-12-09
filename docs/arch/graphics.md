@@ -193,7 +193,7 @@ the factory. The effects framework and the shader compiler entry points return `
   GCN1 test machine (the test uses a fake device). The driver's own shader intrinsics
   (`IAmdExtD3DShaderIntrinsics`) answer `E_NOTIMPL`.
 
-## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_list.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_clip.cpp`, `src/d2d1_mesh.cpp`, `src/d2d1_shaders.hlsl`)
+## Direct2D (`src/d2d1.cpp`, `src/d2d1_target.cpp`, `src/d2d1_list.cpp`, `src/d2d1_internal.h`, `src/d2d1_geom.cpp`, `src/d2d1_clip.cpp`, `src/d2d1_mesh.cpp`, `src/d2d1_effect.cpp`, `src/d2d1_effect_render.cpp`, `src/d2d1_shaders.hlsl`, `src/d2d1_effects.hlsl`)
 
 d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels on the GPU:
 - **Geometry** (`d2d1_geom.cpp`): paths (lines, Beziers, SVG-style arcs split into cubics of at
@@ -255,7 +255,15 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   blend states of that layer. An error while recording stays in the list: `Close`, `Stream` and drawing it return it. Image bounds come from a third sink that measures. Ink, sprites and metafiles are not recorded.
 - **Image brushes**: the whole of a bitmap is a bitmap brush. Any other source rectangle, and command lists, are drawn into a tile texture
   first (`RT::image_tile`), by a context of the render target's own in the same batch, and the sampler extends that.
-- **Colour contexts** hold a colour space or an ICC profile and are kept by bitmaps; nothing converts colours with them (the colour management effect would).
+- **Colour contexts** hold a colour space or an ICC profile and are kept by bitmaps; only the colour management effect converts with them.
+- **Effects** (`d2d1_effect.cpp`: one table with the 28 built-in effects, their properties, defaults and ranges; `d2d1_effect_render.cpp`):
+  a graph is evaluated in pixels of the target without the context's transform. Bounds go from the inputs to the output, the needed part
+  from the output back, then each effect is drawn once into a texture of that part, even when several others use it. All but the blurs are cases of one pixel
+  shader (`ps_fx`); blurs and morphology are passes of `ps_kernel`. A large deviation is blurred on a smaller copy. Textures are BGRA8, or RGBA16F for
+  linear targets, deep inputs and `Precision`; they come from a pool per context (128 MB, unused ones go after two frames), and
+  a part too big for one is drawn coarser. Walks over a graph are iterative; a circle is `D2DERR_CYCLIC_GRAPH`
+  when it is drawn. Command lists and the brushes in them keep a copy of the graph as it was. `Cached` and `Sharpness` are only stored. Unknown and missing effects (turbulence, lighting,
+  convolve, histogram, the photo effects, custom ones) are `D2DERR_EFFECT_IS_NOT_REGISTERED`; ICC profiles count as sRGB (FIXME). Tested in `tests/d2d1_effect.c`.
 - **Interface versions**: `ID2D1Factory2`, `ID2D1Device1`, `ID2D1DeviceContext1`. Geometry realisations hold the geometry and stroke and are
   drawn through the mask cache. `QueryInterface` refuses the next versions because most of their methods are missing.
   `ID2D1DeviceContext2` needs ink, gradient meshes, image sources, 3D lookup tables, metafiles and transformed image sources.

@@ -1,6 +1,6 @@
 /* d2d1_target.cpp: render targets: the drawing core, text, the ID2D1RenderTarget and ID2D1DeviceContext
  * interfaces, the target kinds (DXGI, HWND, DC, WIC, bitmap, context) and their creation (split from d2d1.cpp) */
-#include "d2d1_internal.h"
+#include "d2d1_effect.h"
 #include <float.h>
 
 namespace d2d {
@@ -58,8 +58,9 @@ struct RT {
     std::vector<ClipEntry> clips;
     std::vector<Bitmap *> pool;   /* layer textures, the last used at the end */
     size_t pool_max = 8;
-    struct ContextObj *scratch = nullptr;   /* draws the tiles of image brushes: */
-    std::vector<Bitmap *> tiles;            /* the last ones; a draw uses at most one */
+    struct ContextObj *scratch = nullptr;   /* draws the tiles of image brushes and the images below effects */
+    std::vector<Bitmap *> tiles;            /* the last tiles; a draw uses at most one */
+    EffectPool effects;
     bool opacity = false;   /* the current draw has an opacity brush: */
     Params op;
     void *op_srv, *op_samp;
@@ -265,6 +266,8 @@ struct RT {
         return true;
     }
     Bitmap *image_tile(const BrushCore &c, const Mat &m, Mat *to_brush);
+    template <class F> HRESULT on_texture(Bitmap *t, F draw);   /* draw(scratch) onto the cleared texture */
+    void effects_end_frame();
     /* the alpha of b on top of the brush already in p, until the caller has drawn and clears `opacity`;
      * false: nothing to draw */
     bool setup_opacity(ID2D1Brush *b, Params &p)
@@ -875,6 +878,7 @@ RT::~RT()
         if (dev) leave();
         for (Bitmap *b : pool) b->Release();
         for (Bitmap *b : tiles) b->Release();
+        effects.trim(0, 0);
         scratch_release(scratch);
         if (target) target->Release();
         set_list(nullptr);
@@ -958,6 +962,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
     }
     leave();
     drawing = false;
+    effects_end_frame();
     if (kind == RT_HWND && swapchain && target) {
         typedef BOOL (WINAPI *ii_t)(HWND);
         ii_t iconic = (ii_t)tt_builtin_lookup("user32", "IsIconic");
@@ -1456,6 +1461,13 @@ template <class I> struct RTFront : I {
 };
 
 /* ---- ID2D1DeviceContext and ID2D1DeviceContext1 ---- */
+/* the context an effect is drawn on (src/d2d1_effect_render.cpp) */
+struct ContextHost final : EffectHost {
+    RT *r;
+    explicit ContextHost(RT *rt) : EffectHost(rt->dev, rt->dpix, rt->dpiy, rt->unit == D2D1_UNIT_MODE_PIXELS), r(rt)
+    { linear = r->target && fmt_linear(r->target->pf.format); pool = &r->effects; }
+    HRESULT leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky) override;
+};
 template <class I> struct DCFront : RTFront<I> {
     using RTFront<I>::r;
     HRESULT WINAPI CreateBitmap1(D2D1_SIZE_U size, const void *data, UINT32 pitch, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitmap1 **out) override
@@ -1501,8 +1513,7 @@ template <class I> struct DCFront : RTFront<I> {
         d3d::release(tex);
         return bitmap_color(hr, props, out);
     }
-    HRESULT WINAPI CreateEffect(const GUID &, tt::IUnknown **out) override
-    { if (out) *out = nullptr; TT_FIXME("d2d1: effects are not implemented\n"); return (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */; }
+    HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **out) override { return effect_create(r->dev, clsid, out); }
     HRESULT WINAPI CreateGradientStopCollection1(const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 pre, UINT32 post, UINT32 precision, UINT32 extend, UINT32 interp, ID2D1GradientStopCollection1 **out) override
     {
         if (!out) return E_POINTER;
@@ -1574,6 +1585,7 @@ template <class I> struct DCFront : RTFront<I> {
         RTL;
         if (!out) return E_INVALIDARG;
         if (CommandList *l = list_of(img)) return image_bounds(l, IDENTITY, out);
+        if (Effect *e = effect_of(img)) return effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e, out);
         Bitmap *b = bitmap_of(img);
         if (!b) return E_INVALIDARG;
         if (r->unit == D2D1_UNIT_MODE_PIXELS) *out = { 0, 0, (float)b->w, (float)b->h };
@@ -1587,8 +1599,10 @@ template <class I> struct DCFront : RTFront<I> {
         if (CommandList *cl = list_of(img)) return image_bounds(cl, r->xf, out);
         D2D1_RECT_F l;
         HRESULT hr = GetImageLocalBounds(img, &l);
-        if (SUCCEEDED(hr)) *out = bounds_of(r->xf, l);
-        return hr;
+        if (FAILED(hr)) return hr;
+        *out = bounds_of(r->xf, l);
+        if (effect_of(img)) for (float *v : { &out->left, &out->top, &out->right, &out->bottom }) *v = std::clamp(*v, -2147483648.f, 2147483648.f);
+        return S_OK;
     }
     HRESULT WINAPI GetGlyphRunWorldBounds(D2D1_POINT_2F origin, const DWRITE_GLYPH_RUN *run, UINT32, D2D1_RECT_F *out) override
     {
@@ -1650,7 +1664,11 @@ template <class I> struct DCFront : RTFront<I> {
         RECORD(image(img, offset, rect, interp, composite));
         Bitmap *b = bitmap_of(img);
         CommandList *l = b ? nullptr : list_of(img);
-        if (!b && !l) { r->set_error(E_INVALIDARG); return; }
+        if (!b && !l) {
+            if (Effect *e = effect_of(img)) draw_effect(e, offset ? *offset : D2D1_POINT_2F{ 0, 0 }, rect, interp, composite);
+            else r->set_error(E_INVALIDARG);
+            return;
+        }
         D2D1_POINT_2F o = offset ? *offset : D2D1_POINT_2F{ 0, 0 };
         if (b) {
             float W = b->w * 96.f / b->dpix, H = b->h * 96.f / b->dpiy;
@@ -1694,6 +1712,53 @@ template <class I> struct DCFront : RTFront<I> {
         r->dev->replay_depth--;
         this->SetTextRenderingParams(params);
         if (params) params->Release();
+    }
+    void draw_effect(Effect *e, D2D1_POINT_2F o, const D2D1_RECT_F *rect, UINT32 interp, UINT32 composite)
+    {
+        if (!r->can_draw()) return;
+        Mat world = mul(Mat{ 1, 0, 0, 1, o.x - (rect ? rect->left : 0), o.y - (rect ? rect->top : 0) }, r->xf), xf = r->xf, inv;
+        ContextHost h(r);
+        /* the pixels of the output that can be seen, and those the filter reads around them */
+        Mat px = mul(Mat{ (float)(1 / h.sx()), 0, 0, (float)(1 / h.sy()), 0, 0 }, mul(world, r->unit == D2D1_UNIT_MODE_PIXELS ? IDENTITY : Mat{ r->dpix / 96, 0, 0, r->dpiy / 96, 0, 0 }));
+        ClipInfo ci;
+        EffectResult res;
+        D2D1_RECT_F d = { 0, 0, 0, 0 }, s = d;
+        HRESULT hr = S_OK;
+        if (r->clip_info(ci, false) && invert(px, &inv)) {
+            D2D1_RECT_F v = bounds_of(inv, { (float)ci.sc.l, (float)ci.sc.t, (float)ci.sc.r, (float)ci.sc.b });
+            v = { v.left - 2, v.top - 2, v.right + 2, v.bottom + 2 };
+            if (rect) v = { fmaxf(v.left, (float)(rect->left * h.sx()) - 2), fmaxf(v.top, (float)(rect->top * h.sy()) - 2),
+                            fminf(v.right, (float)(rect->right * h.sx()) + 2), fminf(v.bottom, (float)(rect->bottom * h.sy()) + 2) };
+            hr = effect_render(h, e, v, &res);
+        }
+        if (SUCCEEDED(hr) && res.b) {
+            /* where its texture is, in this context's units; only the part in rect */
+            d = { (float)(res.x / h.sx()), (float)(res.y / h.sy()), (float)((res.x + res.b->w / res.kx) / h.sx()), (float)((res.y + res.b->h / res.ky) / h.sy()) };
+            if (rect) d = { fmaxf(d.left, rect->left), fmaxf(d.top, rect->top), fminf(d.right, rect->right), fminf(d.bottom, rect->bottom) };
+            auto texel = [](float v, double scale, double first, double k) { return (float)((v * scale - first) * k); };
+            s = { texel(d.left, h.sx(), res.x, res.kx), texel(d.top, h.sy(), res.y, res.ky), texel(d.right, h.sx(), res.x, res.kx), texel(d.bottom, h.sy(), res.y, res.ky) };
+        }
+        D2D1_RECT_F box = { 0, 0, 0, 0 };
+        if (SUCCEEDED(hr) && composite == D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY) {
+            if (rect) box = *rect;
+            else hr = effect_bounds(h, e, &box);
+            box = bounds_of(world, box);
+        }
+        if (FAILED(hr)) { r->set_error(hr); return; }
+        auto draw = [&] {
+            if (!res.b || !(d.left < d.right && d.top < d.bottom)) return;
+            r->xf = world;
+            r->draw_bitmap(res.b, &d, 1, interp != 0 || res.kx != 1 || res.ky != 1, &s);
+            r->xf = xf;
+        };
+        if (!composite) draw();
+        else as_image(xf, nullptr, &box, true, composite, [&] {
+            UINT32 blend = r->blend;
+            r->blend = D2D1_PRIMITIVE_BLEND_SOURCE_OVER;
+            draw();
+            r->blend = blend;
+        });
+        if (res.b) r->effects.give(res.b, res.deep);
     }
     /* draw() as one image: cut to rect (NULL: not at all; under world), through a layer of its own when layer is
      * set, composited with the mode; bounds: what BOUNDED_SOURCE_COPY replaces, transformed already */
@@ -1766,10 +1831,43 @@ template <class I> struct DCFront : RTFront<I> {
         r->draw_bitmap(bmp, dst, opacity, interp != 0, src);
     }
     void WINAPI PushLayer1(const D2D1_LAYER_PARAMETERS *p, ID2D1Layer *layer) override { RTL; r->push_layer(p, layer); }
-    HRESULT WINAPI InvalidateEffectInputRectangle(tt::IUnknown *, UINT32, const D2D1_RECT_F *) override { return E_INVALIDARG; }
-    HRESULT WINAPI GetEffectInvalidRectangleCount(tt::IUnknown *, UINT32 *n) override { if (n) *n = 0; return E_INVALIDARG; }
-    HRESULT WINAPI GetEffectInvalidRectangles(tt::IUnknown *, D2D1_RECT_F *, UINT32) override { return E_INVALIDARG; }
-    HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *, const D2D1_RECT_F *, const void *, D2D1_RECT_F *, UINT32) override { return E_INVALIDARG; }
+    HRESULT WINAPI InvalidateEffectInputRectangle(tt::IUnknown *o, UINT32 i, const D2D1_RECT_F *rect) override
+    {
+        RTL;
+        Effect *e = effect_of(o);
+        return e && rect ? effect_invalidate(ContextHost(r), e, i, *rect) : E_INVALIDARG;
+    }
+    HRESULT WINAPI GetEffectInvalidRectangleCount(tt::IUnknown *o, UINT32 *n) override
+    {
+        RTL;
+        if (n) *n = 0;
+        Effect *e = effect_of(o);
+        if (!e || !n) return E_INVALIDARG;
+        std::vector<D2D1_RECT_F> v;
+        HRESULT hr = effect_dirty(ContextHost(r), e, &v);
+        *n = (UINT32)v.size();
+        return hr;
+    }
+    HRESULT WINAPI GetEffectInvalidRectangles(tt::IUnknown *o, D2D1_RECT_F *out, UINT32 n) override
+    {
+        RTL;
+        Effect *e = effect_of(o);
+        if (!e || (n && !out)) return E_INVALIDARG;
+        std::vector<D2D1_RECT_F> v;
+        HRESULT hr = effect_dirty(ContextHost(r), e, &v);
+        if (FAILED(hr)) return hr;
+        if (n < v.size()) return D2DERR_INSUFFICIENT_BUFFER;
+        for (UINT32 i = 0; i < n; i++) out[i] = i < v.size() ? v[i] : D2D1_RECT_F{ 0, 0, 0, 0 };
+        return S_OK;
+    }
+    HRESULT WINAPI GetEffectRequiredInputRectangles(tt::IUnknown *o, const D2D1_RECT_F *rect, const void *in, D2D1_RECT_F *out, UINT32 n) override
+    {
+        RTL;
+        Effect *e = effect_of(o);
+        if (!e || (n && (!in || !out))) return E_INVALIDARG;
+        static const D2D1_RECT_F all = { -INFINITY, -INFINITY, INFINITY, INFINITY };   /* documented: NULL is the whole output */
+        return effect_required(ContextHost(r), e, rect ? *rect : all, (const EffectInput *)in, out, n);
+    }
     void WINAPI FillOpacityMask1(ID2D1Bitmap *mask, ID2D1Brush *b, const D2D1_RECT_F *dst, const D2D1_RECT_F *src) override
     { RTL; RECORD(opacity_mask(mask, b, dst, src)); r->fill_opacity_mask(mask, b, dst, src); }
 };
@@ -1894,8 +1992,50 @@ struct TileAxis {
         }
     }
 };
+template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
+{
+    if (!scratch) {
+        scratch = new ContextObj();
+        dev->AddRef();
+        rt_setup(scratch->core, factory, dev, RT_CONTEXT, 96, 96);
+        scratch->core.pool_max = 4;   /* its size changes with every texture */
+    }
+    RT &s = scratch->core;
+    s.set_target(t);
+    s.dpix = dpix; s.dpiy = dpiy; s.unit = unit;   /* for lists with pixel units */
+    s.error = S_OK;
+    s.drawing = true;
+    dev->tiles++;
+    s.clear(nullptr);
+    draw(*scratch);
+    dev->tiles--;
+    s.drawing = false;
+    s.set_target(nullptr);
+    return s.error;
+}
+HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky)
+{
+    return r->on_texture(dst, [&](ContextObj &c) {
+        if (Bitmap *b = bitmap_of(img)) {   /* its texels are dst's */
+            c.core.unit = D2D1_UNIT_MODE_PIXELS;
+            c.core.xf = IDENTITY;
+            float l = (float)round(-x * kx), t = (float)round(-y * ky);
+            D2D1_RECT_F d = { l, t, l + b->w, t + b->h };
+            c.core.draw_bitmap(b, &d, 1, false, nullptr);
+            return;
+        }
+        double ux = pixels ? 1 : 96 / r->dpix, uy = pixels ? 1 : 96 / r->dpiy;
+        c.core.xf = { (float)kx, 0, 0, (float)ky, (float)(-x * kx * ux), (float)(-y * ky * uy) };
+        c.DrawImage(img, nullptr, nullptr, 1, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    });
+}
+/* also of the contexts that draw below this one */
+void RT::effects_end_frame()
+{
+    for (RT *x = this; x; x = x->scratch ? &x->scratch->core : nullptr) x->effects.end_frame();
+}
 /* The source rectangle of an image brush as a texture the sampler can extend (the upper left corner of the
- * rectangle is the brush's origin): bitmaps with their own pixels, command lists with the device's.
+ * rectangle is the brush's origin): bitmaps with their own pixels, command lists and effects with the device's.
  * Drawn again for every use: what a list or bitmap shows may have changed. m: brush to device;
  * to_brush: the tile's texels to the brush. NULL: nothing to draw.
  * shortcut: a repeated list is at most 4096 texels wide, then stretched; draw the visible repeats if that shows. */
@@ -1924,27 +2064,13 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
         if (tiles.size() >= 4) { tiles.front()->Release(); tiles.erase(tiles.begin()); }   /* commands keep their textures */
     }
     tiles.push_back(t);
-    if (!scratch) {
-        scratch = new ContextObj();
-        dev->AddRef();
-        rt_setup(scratch->core, factory, dev, RT_CONTEXT, 96, 96);
-        scratch->core.pool_max = 4;   /* its size changes with every tile */
-    }
-    RT &s = scratch->core;
-    s.set_target(t);
-    s.dpix = dpix; s.dpiy = dpiy; s.unit = unit;   /* for lists with pixel units */
-    bool px = unit == D2D1_UNIT_MODE_PIXELS;
-    double ux = px ? 1 : 96 / dpix, uy = px ? 1 : 96 / dpiy;
-    s.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-c.src.left * x.k - x.first) * ux), (float)((-c.src.top * y.k - y.first) * uy) };
-    s.error = S_OK;
-    s.drawing = true;
-    dev->tiles++;
-    s.clear(nullptr);
-    scratch->DrawImage(c.img, nullptr, nullptr, c.interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    dev->tiles--;
-    s.drawing = false;
-    s.set_target(nullptr);
-    if (FAILED(s.error)) { set_error(s.error); return nullptr; }
+    HRESULT hr = on_texture(t, [&](ContextObj &s) {
+        bool px = unit == D2D1_UNIT_MODE_PIXELS;
+        double ux = px ? 1 : 96 / dpix, uy = px ? 1 : 96 / dpiy;
+        s.core.xf = { (float)(x.k * ux), 0, 0, (float)(y.k * uy), (float)((-c.src.left * x.k - x.first) * ux), (float)((-c.src.top * y.k - y.first) * uy) };
+        s.DrawImage(c.img, nullptr, nullptr, c.interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+    });
+    if (FAILED(hr)) { set_error(hr); return nullptr; }
     *to_brush = { (float)(1 / x.k), 0, 0, (float)(1 / y.k), (float)(x.first / x.k), (float)(y.first / y.k) };
     return t;
 }

@@ -33,7 +33,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | `vulkan-1.dll` / `winevulkan.dll` bridge (633 commands, Vulkan 1.4 headers) | ✅ |
 | **Direct3D 11 via DXVK** (d3d11 + dxgi, swapchain, present) | ✅ |
 | **Direct3D 8, 9, 10 via DXVK** (d3d10.dll/d3d10_1.dll are Titania's, over DXVK's d3d10core) | ✅ |
-| **Direct2D** on D3D11/DXVK (shapes, paths, strokes, gradient and bitmap brushes, clips, layers, glyph runs; no effects) | ✅ |
+| **Direct2D** on D3D11/DXVK (shapes, paths, strokes, gradient and bitmap brushes, clips, layers, glyph runs, the common built-in effects) | ✅ |
 | **Direct3D 12 via VKD3D-Proton 3.1** (d3d12 + d3d12core, DXGI from DXVK, swapchain on the queue) | ✅ |
 | AMD driver libraries: AGS 4.0-6.3 (`amd_ags_x64`/`x86`, replaces the game's copy), ADL (`atiadlxx`), `amdxc64` for VKD3D-Proton (Anti-Lag, FSR 4 upgrade with `FSR4_UPGRADE=1`); real GPU data from Vulkan and amdgpu | ✅ |
 | **DirectStorage** (Microsoft's dstorage.dll 1.2/1.4 beside the game; GDeflate on the GPU via VKD3D-Proton, or the CPU) | ✅ |
