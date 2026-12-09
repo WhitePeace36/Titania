@@ -1199,7 +1199,7 @@ constexpr int max_layers = 8;   /* within each other: each a texture of the targ
 struct Frozen { XKind kind; Val p[16]; std::vector<int> members; M44 m; };
 struct Source {
     int node;
-    struct { M44 m; int xform; } t[3];   /* the visual's transform, its effect's, IDCompositionVisual3's, applied in this order; xform: Scene::xforms, -1: m */
+    struct { M44 m; int xform; bool ident; } t[3];   /* the visual's transform, its effect's, IDCompositionVisual3's, applied in this order; xform: Scene::xforms, -1: m */
     Val ox, oy, opacity, fade /* the effect group's */, clip[12];
 };
 struct Scene {
@@ -1425,9 +1425,10 @@ M44 matrix44(const M3x2 &v) { return { { { v.m11, v.m12, 0, 0 }, { v.m21, v.m22,
 /* n's own values at time t */
 void sample(const Scene &s, Node &n, const Source &o, int64_t t)
 {
-    M44 m = ident44;
-    for (auto &x : o.t) m = then(m, x.xform >= 0 ? s.xforms[(size_t)x.xform].m : x.m);
-    n.turned = turned(m);
+    M44 m = ident44;   /* (most visuals have no transform: no products of identities, a Commit samples every visual) */
+    bool any = false;
+    for (auto &x : o.t) if (!x.ident) { m = then(m, x.xform >= 0 ? s.xforms[(size_t)x.xform].m : x.m); any = true; }
+    n.turned = any && turned(m);
     n.m = moved(flat(m), o.ox.at(t), o.oy.at(t));   /* the transforms, then the offset */
     auto unit = [](float f) { return std::max(0.0f, std::min(1.0f, f)); };
     n.opacity = unit(o.opacity.at(t)) * unit(o.fade.at(t));
@@ -1459,9 +1460,11 @@ void snapshot(Scene &s, Visual *v, int parent, uint64_t id, Begin &begin, int de
     o.t[0].m = matrix44(v->m); o.t[1].m = ident44; o.t[2].m = v->m3;
     for (int i = 0; i < 3; i++) {
         o.t[i].xform = -1;
-        if (!x[i]) continue;
-        o.t[i].m = x[i]->matrix(id);
-        if (x[i]->moves) { o.t[i].xform = x[i]->freeze(s.xforms, id, begin); moves = true; }
+        if (x[i]) {
+            o.t[i].m = x[i]->matrix(id);
+            if (x[i]->moves) { o.t[i].xform = x[i]->freeze(s.xforms, id, begin); moves = true; }
+        }
+        o.t[i].ident = o.t[i].xform < 0 && !memcmp(&o.t[i].m, &ident44, sizeof ident44);
     }
     if (moves) { s.sources.push_back(o); s.next = begin.get(); }
     else sample(s, n, o, 0);
@@ -2169,6 +2172,7 @@ HRESULT core_commit(Core *c)
         for (Target *t : targets) {
             if (t->core != c || t->scene_gen == c->gen) continue;
             Scene s;
+            s.nodes.reserve(t->scene.nodes.size());
             if (t->root) snapshot(s, t->root, -1, ++snapshots, begin, 0);
             if (s.next == never) place(s);
             else advance(s, s.next);
