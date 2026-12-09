@@ -27,7 +27,8 @@
  * (dcomp_anim.h) are evaluated for the frame composed; while something moves, a thread of our own composes it frame by
  * frame (dcomp_animator.inc, also on why that is safe). A visual is flat in 3D, and so is what its parent sees of it
  * (DCOMPOSITION_DEPTH_MODE_TREE): projected quads. Not done: filter effects, visuals that share a 3D space.
- * Honest E_NOTIMPL: filter effect objects, surface factories, CreateSurfaceFromHandle/Hwnd, Scroll;
+ * Contents of one target must be of one D3D11 device (the first one's; others, e.g. another surface factory's, are traced
+ * and left out), and a surface from a handle shows nothing. Honest E_NOTIMPL: filter effect objects, CreateSurfaceFromHwnd;
  * IDCompositionDevice4 and later are not offered (Chromium checks them and goes without).
  */
 #include "titania.h"
@@ -78,6 +79,7 @@ TT_GUID(IID_IDCompositionScaleTransform3D, 0x2a9e9ead, 0x364b, 0x4b15, 0xa7, 0xc
 TT_GUID(IID_IDCompositionRotateTransform3D, 0xd8f5b23f, 0xd429, 0x4a91, 0xb5, 0x5a, 0xd2, 0xf4, 0x5f, 0xd7, 0x5b, 0x18);
 TT_GUID(IID_IDCompositionMatrixTransform3D, 0x4b3363f0, 0x643b, 0x41b7, 0xb6, 0xe0, 0xcc, 0xf2, 0x2d, 0x34, 0x46, 0x7c);
 TT_GUID(IID_IDCompositionEffectGroup, 0xa7929a74, 0xe6b2, 0x4bd6, 0x8b, 0x95, 0x40, 0x40, 0x11, 0x9c, 0xa3, 0x4d);
+TT_GUID(IID_IDCompositionSurfaceFactory, 0xe334bc12, 0x3937, 0x4e02, 0x85, 0xeb, 0xfc, 0xf4, 0xeb, 0x30, 0xd2, 0xc8);
 TT_GUID(IID_IDCompositionAnimation, 0xcbfd91d9, 0x51b2, 0x45e4, 0xb3, 0xde, 0xd1, 0x9c, 0xcf, 0xb8, 0x63, 0xc5);
 TT_GUID(IID_tt_dcomp_surface_handle, 0x44435348, 0x1234, 0x4567, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67);
 constexpr int DCOMP_SURFACE_HANDLE_KIND = 0x44435348;   /* "DCSH": TT_OBJ_CUSTOM kind for DCompositionCreateSurfaceHandle */
@@ -130,6 +132,10 @@ struct IDCompSurface : tt::IUnknown {
 struct IDCompVirtualSurface : IDCompSurface {
     virtual HRESULT WINAPI Resize(UINT w, UINT h) = 0;
     virtual HRESULT WINAPI Trim(const RECT *rects, UINT n) = 0;
+};
+struct IDCompSurfaceFactory : tt::IUnknown {
+    virtual HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT fmt, UINT alpha, IDCompSurface **out) = 0;
+    virtual HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT fmt, UINT alpha, IDCompVirtualSurface **out) = 0;
 };
 struct IDCompAnimation : tt::IUnknown {
     virtual HRESULT WINAPI Reset() = 0;
@@ -780,7 +786,8 @@ HRESULT core_stats(FrameStats *s);
 int clock_monitor();
 int64_t next_frame();
 HRESULT core_visual(Core *c, IDCompVisual **out);
-HRESULT core_surface(Core *c, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out);
+HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out);   /* d3d: its rendering device */
+HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out);
 HRESULT core_clip(Core *c, IDCompRectClip **out);
 HRESULT core_target(Core *c, HWND h, BOOL topmost, IDCompTarget **out);
 HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out);
@@ -799,8 +806,8 @@ HRESULT nimpl(void **out) { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI Commit() override { return core_commit(core); } \
     HRESULT WINAPI WaitForCommitCompletion() override { return S_OK; } \
     HRESULT WINAPI GetFrameStatistics(FrameStats *s) override { return core_stats(s); } \
-    HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, w, h, f, a, false, (void **)out); } \
-    HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, w, h, f, a, true, (void **)out); } \
+    HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, core->d3d, w, h, f, a, false, (void **)out); } \
+    HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, core->d3d, w, h, f, a, true, (void **)out); } \
     HRESULT WINAPI CreateTranslateTransform(void **out) override { return core_xform(core, X_TRANSLATE, false, out); } \
     HRESULT WINAPI CreateScaleTransform(void **out) override { return core_xform(core, X_SCALE, false, out); } \
     HRESULT WINAPI CreateRotateTransform(void **out) override { return core_xform(core, X_ROTATE, false, out); } \
@@ -820,7 +827,7 @@ struct DeviceDesktop final : IDCompDesktopDevice {
     Core *core;
     TT_DEV2_COMMON
     HRESULT WINAPI CreateVisual(IDCompVisual **out) override { return core_visual(core, out); }
-    HRESULT WINAPI CreateSurfaceFactory(tt::IUnknown *, void **out) override { return nimpl(out); }
+    HRESULT WINAPI CreateSurfaceFactory(tt::IUnknown *dev, void **out) override { return core_surface_factory(core, dev, out); }
     HRESULT WINAPI CreateTargetForHwnd(HWND h, BOOL top, IDCompTarget **out) override { return core_target(core, h, top, out); }
     HRESULT WINAPI CreateSurfaceFromHandle(HANDLE h, tt::IUnknown **out) override { return core_surface_from_handle(core, h, out); }
     HRESULT WINAPI CreateSurfaceFromHwnd(HWND, tt::IUnknown **out) override { return nimpl((void **)out); }
@@ -829,7 +836,7 @@ struct DeviceV3 final : IDCompDevice3 {
     Core *core;
     TT_DEV2_COMMON
     HRESULT WINAPI CreateVisual(IDCompVisual **out) override { return core_visual(core, out); }
-    HRESULT WINAPI CreateSurfaceFactory(tt::IUnknown *, void **out) override { return nimpl(out); }
+    HRESULT WINAPI CreateSurfaceFactory(tt::IUnknown *dev, void **out) override { return core_surface_factory(core, dev, out); }
 #define TT_EFFECT(n) HRESULT WINAPI n(void **out) override { return nimpl(out); }
     TT_EFFECT(CreateGaussianBlurEffect) TT_EFFECT(CreateBrightnessEffect) TT_EFFECT(CreateColorMatrixEffect) TT_EFFECT(CreateShadowEffect)
     TT_EFFECT(CreateHueRotationEffect) TT_EFFECT(CreateSaturationEffect) TT_EFFECT(CreateTurbulenceEffect) TT_EFFECT(CreateLinearTransferEffect)
@@ -917,11 +924,11 @@ struct RectClip final : Obj<IDCompRectClip> {
 };
 
 struct Surface final : Obj<IDCompVirtualSurface> {
-    void *tex = NULL;   /* ID3D11Texture2D on core->d3d */
+    void *d3d = NULL, *tex = NULL;   /* referenced: the ID3D11Device that draws it (the device's or its factory's), an ID3D11Texture2D there */
     UINT w = 0, h = 0, fmt = 0, alpha = 0;
     bool virt = false, drawing = false;
     using Obj::Obj;
-    void destroy() override { rel(tex); delete this; }
+    void destroy() override { rel(tex); rel(d3d); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!virt && iid == IID_IDCompositionVirtualSurface) { if (out) *out = NULL; return out ? E_NOINTERFACE : E_POINTER; }
@@ -944,7 +951,7 @@ struct Surface final : Obj<IDCompVirtualSurface> {
     HRESULT WINAPI EndDraw() override { Lock l; touch(); if (!drawing) return DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; drawing = false; return S_OK; }
     HRESULT WINAPI SuspendDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
     HRESULT WINAPI ResumeDraw() override { Lock l; touch(); return drawing ? S_OK : DCOMPOSITION_ERROR_SURFACE_NOT_BEING_RENDERED; }
-    HRESULT WINAPI Scroll(const RECT *, const RECT *, int, int) override { return E_NOTIMPL; }
+    HRESULT WINAPI Scroll(const RECT *scroll, const RECT *clip, int dx, int dy) override;
     HRESULT WINAPI Resize(UINT nw, UINT nh) override;
     HRESULT WINAPI Trim(const RECT *rects, UINT n) override { return !rects && n ? E_INVALIDARG : S_OK; }   /* the memory stays (it is one texture) */
 };
@@ -972,6 +979,48 @@ void *make_texture(void *d3d, UINT w, UINT h, UINT fmt, void *from)
     }
     return t;
 }
+/* the pixels of scroll (NULL: all) moved by dx, dy, as far as they land in clip (NULL: the surface); the others stay */
+HRESULT WINAPI Surface::Scroll(const RECT *scroll, const RECT *clip, int dx, int dy)
+{
+    Lock l;
+    if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
+    const int64_t W = w, H = h;
+    int64_t l0 = 0, t0 = 0, r0 = W, b0 = H;   /* where they land */
+    if (scroll) { l0 = std::max<int64_t>(l0, scroll->left); t0 = std::max<int64_t>(t0, scroll->top); r0 = std::min<int64_t>(r0, scroll->right); b0 = std::min<int64_t>(b0, scroll->bottom); }
+    l0 = std::max<int64_t>(l0 + dx, 0); t0 = std::max<int64_t>(t0 + dy, 0); r0 = std::min(r0 + dx, W); b0 = std::min(b0 + dy, H);
+    if (clip) { l0 = std::max<int64_t>(l0, clip->left); t0 = std::max<int64_t>(t0, clip->top); r0 = std::min<int64_t>(r0, clip->right); b0 = std::min<int64_t>(b0, clip->bottom); }
+    if (l0 >= r0 || t0 >= b0 || (!dx && !dy) || !tex) return S_OK;
+    /* D3D11 has no copy within one texture whose parts overlap: over another one */
+    UINT cw = (UINT)(r0 - l0), ch = (UINT)(b0 - t0);
+    void *tmp = sc_texture(d3d, cw, ch, fmt, 0), *ctx = NULL;
+    if (!tmp) return E_OUTOFMEMORY;
+    vf<void (WINAPI *)(void *, void **)>(d3d, DEV_GetImmediateContext)(d3d, &ctx);
+    auto copy = vf<void (WINAPI *)(void *, void *, UINT, UINT, UINT, UINT, void *, UINT, const Box *)>(ctx, CTX_CopySubresourceRegion);
+    Box from = { (UINT)(l0 - dx), (UINT)(t0 - dy), 0, (UINT)(r0 - dx), (UINT)(b0 - dy), 1 }, all = { 0, 0, 0, cw, ch, 1 };
+    copy(ctx, tmp, 0, 0, 0, 0, tex, 0, &from);
+    copy(ctx, tex, 0, (UINT)l0, (UINT)t0, 0, tmp, 0, &all);
+    rel(ctx); rel(tmp);
+    touch();
+    return S_OK;
+}
+/* IDCompositionSurfaceFactory: surfaces of the same composition device drawn with another D3D11 device */
+struct SurfaceFactory final : Obj<IDCompSurfaceFactory> {
+    void *d3d;   /* referenced */
+    SurfaceFactory(Core *c, void *d) : Obj(c), d3d(d) {}
+    void destroy() override { rel(d3d); delete this; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionSurfaceFactory }); }
+    HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT f, UINT a, IDCompSurface **out) override { return core_surface(core, d3d, w, h, f, a, false, (void **)out); }
+    HRESULT WINAPI CreateVirtualSurface(UINT w, UINT h, UINT f, UINT a, IDCompVirtualSurface **out) override { return core_surface(core, d3d, w, h, f, a, true, (void **)out); }
+};
+HRESULT core_surface_factory(Core *c, tt::IUnknown *dev, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = NULL;
+    void *d3d = NULL;
+    if (!dev || qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* as DCompositionCreateDevice2: only D3D11 rendering devices */
+    *out = static_cast<IDCompSurfaceFactory *>(new SurfaceFactory(c, d3d));
+    return S_OK;
+}
 HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
 {
     Lock l; touch();
@@ -979,7 +1028,7 @@ HRESULT WINAPI Surface::Resize(UINT nw, UINT nh)
     if (drawing) return DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED;
     if (nw > 16384 || nh > 16384) return E_INVALIDARG;
     if (nw == w && nh == h) return S_OK;
-    void *t = nw && nh ? make_texture(core->d3d, nw, nh, fmt, tex) : NULL;
+    void *t = nw && nh ? make_texture(d3d, nw, nh, fmt, tex) : NULL;
     if (nw && nh && !t) return E_OUTOFMEMORY;
     rel(tex); tex = t; w = nw; h = nh;
     return S_OK;
@@ -1432,7 +1481,7 @@ void collect(const Scene &s, std::vector<Item> &out, void **dev, bool *busy)
         } else if (!n.content_handle) {
             Surface *f = static_cast<Surface *>(ours<IDCompVirtualSurface>(n.content));
             if (f && f->drawing) *busy = true;
-            else if (f && f->tex) { tex = f->tex; ref(tex); d = f->core->d3d; ref(d); opaque = f->alpha == 3 /* IGNORE */; w = f->w; h = f->h; }
+            else if (f && f->tex) { tex = f->tex; ref(tex); d = f->d3d; ref(d); opaque = f->alpha == 3 /* IGNORE */; w = f->w; h = f->h; }
         }
         if (tex && d && (!*dev || *dev == d)) { if (!*dev) { *dev = d; ref(d); } out.push_back({ tex, m, &n, n.layer, n.alpha, opaque, w, h }); tex = NULL; }
         else if (tex && d) TT_TRACE("dcomp: content %p of another D3D device not composed\n", (void *)n.content);
@@ -2061,7 +2110,7 @@ HRESULT core_clip(Core *c, IDCompRectClip **out)
     *out = new RectClip(c);
     return S_OK;
 }
-HRESULT core_surface(Core *c, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out)
+HRESULT core_surface(Core *c, void *d3d, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
@@ -2069,11 +2118,12 @@ HRESULT core_surface(Core *c, UINT w, UINT h, UINT fmt, UINT alpha, bool virt, v
     if (fmt != 87 && fmt != 28 && fmt != 10 && fmt != 24) return E_INVALIDARG;
     if (alpha > 3 || alpha == 2 /* STRAIGHT */) return E_INVALIDARG;
     if ((!virt && (!w || !h)) || w > 16384 || h > 16384) return E_INVALIDARG;
-    if (!c->d3d) return E_INVALIDARG;   /* no rendering device was given to the device */
+    if (!d3d) return E_INVALIDARG;   /* no rendering device was given to the device */
     Lock l;
-    void *t = w && h ? make_texture(c->d3d, w, h, fmt, NULL) : NULL;
+    void *t = w && h ? make_texture(d3d, w, h, fmt, NULL) : NULL;
     if (w && h && !t) return E_OUTOFMEMORY;
     Surface *s = new Surface(c);
+    s->d3d = d3d; ref(d3d);
     s->tex = t; s->w = w; s->h = h; s->fmt = fmt; s->virt = virt; s->alpha = alpha;
     *out = static_cast<IDCompVirtualSurface *>(s);
     return S_OK;

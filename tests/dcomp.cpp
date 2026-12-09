@@ -927,6 +927,63 @@ static void test_effects(Shown &o, IDCompositionDesktopDevice *other)
     CHECK(gr->Release() == 0); CHECK(g->Release() == 0); CHECK(g2->Release() == 0); CHECK(og->Release() == 0); CHECK(a->Release() == 0);
     CHECK(ro->Release() == 0); CHECK(t1->Release() == 0); CHECK(t2->Release() == 0); CHECK(mx->Release() == 0); CHECK(sc->Release() == 0);
 }
+/* ---- surface factories, IDCompositionSurface::Scroll */
+static void test_surfaces(Shown &o)
+{
+    IDCompositionDesktopDevice *d = o.d; IDCompositionSurfaceFactory *f = (IDCompositionSurfaceFactory *)1; IDCompositionSurface *s = (IDCompositionSurface *)1; IDCompositionVirtualSurface *vs = NULL;
+    CHECK_HR(d->CreateSurfaceFactory(NULL, &f), E_INVALIDARG); CHECK(f == NULL);
+    CHECK_HR(d->CreateSurfaceFactory(o.ctx, &f), E_INVALIDARG);   /* no rendering device */
+    CHECK_HR(d->CreateSurfaceFactory(o.dev, NULL), E_INVALIDARG);
+    /* a composition device without a rendering device gets its surfaces from a factory */
+    IDCompositionDesktopDevice *bare = NULL; IDCompositionSurfaceFactory *bf = NULL; ID3D11Texture2D *tex = NULL; POINT off;
+    CHECK_HR(DCompositionCreateDevice2(NULL, __uuidof(IDCompositionDesktopDevice), (void **)&bare), S_OK);
+    if (bare) {
+        CHECK_HR(bare->CreateSurfaceFactory(o.dev, &bf), S_OK);
+        if (!bf) return;
+        CHECK_HR(bf->CreateSurface(0, 8, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &s), E_INVALIDARG); CHECK(s == NULL);
+        CHECK_HR(bf->CreateSurface(8, 8, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &s), S_OK);
+        CHECK_HR(bf->CreateVirtualSurface(0, 0, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_IGNORE, &vs), S_OK);
+        CHECK(bf->Release() == 0);   /* its surfaces live on */
+        if (vs) { CHECK_HR(vs->Scroll(NULL, NULL, 1, 1), S_OK); /* (no pixels) */ CHECK_HR(vs->Resize(16, 16), S_OK); vs->Release(); }
+        if (s) {
+            ID3D11Device *got = NULL;
+            CHECK_HR(s->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+            if (tex) { tex->GetDevice(&got); CHECK(got == o.dev); if (got) got->Release(); tex->Release(); }
+            CHECK_HR(s->EndDraw(), S_OK);
+            CHECK_HR(o.v->SetContent(s), E_INVALIDARG);   /* still another composition device's */
+            s->Release();
+        }
+        CHECK(bare->Release() == 0);
+    }
+    CHECK_HR(d->CreateSurfaceFactory(o.dev, &f), S_OK);
+    if (!f) return;
+    CHECK_HR(f->CreateSurface(100, 60, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), S_OK);
+    CHECK(f->Release() == 0);
+    if (!s) return;
+    CHECK_HR(s->BeginDraw(NULL, __uuidof(ID3D11Texture2D), (void **)&tex, &off), S_OK);
+    if (tex) { clear(o.dev, o.ctx, tex, 0, 1, 0); tex->Release(); }
+    CHECK_HR(s->Scroll(NULL, NULL, 1, 0), DCOMPOSITION_ERROR_SURFACE_BEING_RENDERED_);
+    CHECK_HR(s->EndDraw(), S_OK);
+    CHECK_HR(o.v->SetContent(s), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(50, 30, 0x00FF00);
+    CHECK_HR(o.v->SetContent(o.s), S_OK);
+    s->Release();
+    /* the red half (0..49) and the white one: everything 30 to the right, what is uncovered stays; parts overlap */
+    CHECK_HR(o.s->Scroll(NULL, NULL, 30, 0), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(0, 5, 0xFF0000); PX(79, 5, 0xFF0000); PX(80, 5, 0xFFFFFF); PX(99, 59, 0xFFFFFF);
+    /* a piece: white 80..99 x 0..19 by -80,+20, seen only where x < 10 */
+    RECT from = { 80, -5, 500, 20 }, in = { -100, 0, 10, 100 }, none = { 10, 10, 10, 10 };
+    CHECK_HR(o.s->Scroll(&from, &in, -80, 20), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(0, 20, 0xFFFFFF); PX(9, 39, 0xFFFFFF); PX(10, 30, 0xFF0000); PX(5, 19, 0xFF0000); PX(5, 40, 0xFF0000); PX(85, 5, 0xFFFFFF);
+    /* nothing to move: no change, also with offsets far outside */
+    CHECK_HR(o.s->Scroll(&none, NULL, 5, 5), S_OK); CHECK_HR(o.s->Scroll(NULL, &none, 5, 5), S_OK); CHECK_HR(o.s->Scroll(NULL, NULL, 0x7FFFFFFF, -0x7FFFFFFF - 1), S_OK);
+    long long n = frames();
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(frames() == n);
+}
 /* an unprotected device whose program goes on drawing while the animator composes, and Commits inside Enter/Leave (a
  * lock order inversion would hang here); a single-threaded device has no animator */
 static void test_animation_threads(UINT flags)
@@ -1012,6 +1069,7 @@ static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx)
     test_animation_api(o, other);
     test_animation(o);
     test_effects(o, other);
+    test_surfaces(o);
     o.close();
     CHECK(other->Release() == 0); CHECK(d->Release() == 0);   /* every object let go of its device */
     test_animation_threads(0);

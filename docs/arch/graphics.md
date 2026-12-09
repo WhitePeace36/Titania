@@ -474,9 +474,10 @@ dcomp's own (`SwapDeviceContextState`; shaders precompiled to DXBC, `src/dcomp_q
   protection off and D3D12 swapchains have no animator: the value of the moment at each Commit and Present.
 - Test hook: `TitaniaDcompTest` (with `TITANIA_TEST_HOOKS=1`) keeps a copy of each composed frame and reads its pixels.
 - `TITANIA_DCOMP=0`: `DCompositionCreateDevice*` return E_NOTIMPL (Chromium then presents to its window).
-- Not composed: filter effects, HDR metadata, YUV swapchains; filter effect objects, surface
-  factories, `CreateSurfaceFromHandle/Hwnd` and `Scroll` are E_NOTIMPL; `IDCompositionDevice4`+ is not
-  offered.
+- Surface factories make surfaces of another D3D11 device for the same composition device. A target composes the
+  contents of one D3D11 device (its first content's): those of a second one in the same tree are left out (traced).
+- Not composed: filter effects, HDR metadata, YUV swapchains, `SetTransformParent`, surfaces from handles (taken, show
+  nothing); filter effect objects and `CreateSurfaceFromHwnd` are E_NOTIMPL; `IDCompositionDevice4`+ is not offered.
 - WebView2 (runtime 158): with its GPU compositor and with the software one (`--disable-gpu`, Edge's
   `ForceSWDCompWhenDCompFallbackRequired` path: a WARP device, a composition swapchain, `Present1`)
   the page is on screen, every pixel of the host's client area (`tests/webview2.c show`).
