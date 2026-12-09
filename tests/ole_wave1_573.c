@@ -151,6 +151,8 @@ static void test_valid(void)
 
     ESP_BEGIN();
     CHECK(pIsValidPtrOut(NULL, 16) == FALSE, "IsValidPtrOut: NULL is not a valid out pointer");
+    CHECK(pIsValidPtrOut(NULL, 0) == TRUE, "IsValidPtrOut: zero bytes are writable anywhere, at NULL too");
+    CHECK(pIsValidPtrOut(g_guard + PAGE, 0) == TRUE, "IsValidPtrOut: zero bytes at a no-access page");
     ESP_CHECK("IsValidPtrOut");
     CHECK(pIsValidPtrOut(buf, sizeof buf) == TRUE, "IsValidPtrOut: writable buffer");
     CHECK(pIsValidPtrOut(g_ro, 1) == FALSE, "IsValidPtrOut: read-only page");
@@ -364,6 +366,27 @@ static void test_create_ex(void)
     obj = NULL;
     CHECK_HR(pOleCreateEx(&CLSID_Wave573, &IID_IOleObject, 0, OLERENDER_FORMAT, 2, advf, fmts, NULL, NULL, NULL, stg, &obj), S_OK, "OleCreateEx: two cached formats");
     if (obj) { CHECK(cache_count(obj, CF_DIB) == 1 && cache_count(obj, CF_ENHMETAFILE) == 1, "OleCreateEx: both formats cached, once each"); IUnknown_Release((IUnknown *)obj); }
+    /* OLERENDER_DRAW with a sink: the sink becomes the view advise; there is no connection id for it */
+    obj = NULL;
+    conns[0] = 0x5a;
+    CHECK_HR(pOleCreateEx(&CLSID_Wave573, &IID_IViewObject, 0, OLERENDER_DRAW, 0, NULL, NULL, (IAdviseSink *)&sink, conns, NULL, stg, &obj), S_OK, "OleCreateEx: OLERENDER_DRAW with a sink");
+    if (obj) {
+        IAdviseSink *got = NULL;
+        DWORD asp = 0, af = 99;
+        CHECK(IViewObject_GetAdvise((IViewObject *)obj, &asp, &af, &got) == S_OK && got == (IAdviseSink *)&sink && asp == DVASPECT_CONTENT && af == 0,
+              "OleCreateEx: OLERENDER_DRAW connects the sink with IViewObject::SetAdvise");
+        if (got) IAdviseSink_Release(got);
+        CHECK(conns[0] == 0x5a, "OleCreateEx: a view advise leaves the connection array alone");
+        IViewObject_SetAdvise((IViewObject *)obj, DVASPECT_CONTENT, 0, NULL);
+        IUnknown_Release((IUnknown *)obj);
+    }
+    obj = NULL;
+    CHECK_HR(pOleCreateEx(&CLSID_Wave573, &IID_IViewObject, 0, OLERENDER_DRAW, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), S_OK, "OleCreateEx: OLERENDER_DRAW without a sink");
+    if (obj) {
+        IAdviseSink *got = (IAdviseSink *)1;
+        CHECK(IViewObject_GetAdvise((IViewObject *)obj, NULL, NULL, &got) == S_OK && got == NULL, "OleCreateEx: no view advise without a sink");
+        IUnknown_Release((IUnknown *)obj);
+    }
     obj = NULL;
     conns[0] = conns[1] = 0;
     CHECK_HR(pOleCreateEx(&CLSID_Wave573, &IID_IDataObject, 0, OLERENDER_FORMAT, 2, advf, fmts, (IAdviseSink *)&sink, conns, NULL, stg, &obj), S_OK, "OleCreateEx: two advised formats");
@@ -390,13 +413,119 @@ static void test_create_ex(void)
     if (SUCCEEDED(CreateDataCache(NULL, &CLSID_Wave573, &IID_IDataObject, (void **)&cache_data)) && cache_data) {
         DWORD c = 0;
         CHECK_HR(IDataObject_DAdvise(cache_data, &fmts[0], 0, (IAdviseSink *)&sink, &c), OLE_E_ADVISENOTSUPPORTED, "data cache: DAdvise");
-        CHECK_HR(IDataObject_DUnadvise(cache_data, 1), OLE_E_ADVISENOTSUPPORTED, "data cache: DUnadvise");
+        CHECK(c == 0, "data cache: no connection from a refused DAdvise");
+        CHECK_HR(IDataObject_DUnadvise(cache_data, 1), OLE_E_NOCONNECTION, "data cache: DUnadvise knows no connection");
+        CHECK_HR(IDataObject_DUnadvise(cache_data, 0), OLE_E_NOCONNECTION, "data cache: DUnadvise(0)");
         IDataObject_Release(cache_data);
     }
     if (reg) CoRevokeClassObject(reg);
 
     IMoniker_Release(mk);
     IStorage_Release(stg);
+}
+
+/* ================================================================== the handler's data advises and a running server */
+
+typedef struct { const void *vtbl; LONG refs; int advised, unadvised; IAdviseSink *sink; CLIPFORMAT cf; DWORD advf, gone, next; HRESULT hr; } Srv;
+static HRESULT WINAPI srv_qi(IUnknown *iface, REFIID iid, void **out)
+{
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IDataObject)) { ((Srv *)iface)->refs++; *out = iface; return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI srv_addref(IUnknown *iface) { return (ULONG)++((Srv *)iface)->refs; }
+static ULONG WINAPI srv_release(IUnknown *iface) { return (ULONG)--((Srv *)iface)->refs; }
+static HRESULT WINAPI srv_dadvise(IDataObject *iface, FORMATETC *f, DWORD advf, IAdviseSink *sink, DWORD *conn)
+{
+    Srv *s = (Srv *)iface;
+    s->advised++;
+    if (FAILED(s->hr)) return s->hr;
+    s->sink = sink; s->cf = f->cfFormat; s->advf = advf;
+    *conn = ++s->next;
+    return S_OK;
+}
+static HRESULT WINAPI srv_dunadvise(IDataObject *iface, DWORD conn)
+{
+    Srv *s = (Srv *)iface;
+    s->unadvised++;
+    s->gone = conn;
+    return S_OK;
+}
+static void *srv_vtbl[12];
+static Srv g_srv = { srv_vtbl, 1, 0, 0, NULL, 0, 0, 0, 100, S_OK };
+static HRESULT WINAPI srvcf_create(IClassFactory *iface, IUnknown *outer, REFIID iid, void **out) { return srv_qi((IUnknown *)&g_srv, iid, out); }
+static const IClassFactoryVtbl srvcf_vtbl = { cf_qi, cf_addref, cf_release, srvcf_create, cf_lock };
+static IClassFactory g_srvcf = { (IClassFactoryVtbl *)&srvcf_vtbl };
+static void WINAPI sink_changed(IAdviseSink *iface, FORMATETC *f, STGMEDIUM *m) { ((Obj *)iface)->advises++; }
+
+static void test_handler_advise(void)
+{
+    static const CLSID CLSID_Srv573 = { 0x5730573c, 0x3333, 0x4444, { 8, 7, 6, 5, 4, 3, 2, 1 } };
+    static void *live_sink_vtbl[8];
+    FORMATETC fmt = { CF_DIB, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    STGMEDIUM med;
+    IDataObject *h = NULL;
+    IOleObject *oo = NULL;
+    IEnumSTATDATA *e = NULL;
+    STATDATA sd;
+    DWORD reg = 0, c1 = 0, c2 = 0, c3 = 99, remote1, remote2;
+    int held = 0;
+    for (int i = 0; i < 12; i++) srv_vtbl[i] = (void *)oo_notimpl;
+    srv_vtbl[0] = (void *)srv_qi; srv_vtbl[1] = (void *)srv_addref; srv_vtbl[2] = (void *)srv_release;
+    srv_vtbl[9] = (void *)srv_dadvise; srv_vtbl[10] = (void *)srv_dunadvise;
+    memcpy(live_sink_vtbl, sink_vtbl, sizeof live_sink_vtbl);
+    live_sink_vtbl[3] = (void *)sink_changed;
+    Obj sink = { live_sink_vtbl, 1, &IID_IAdviseSink, NULL, 0 };
+
+    CHECK_HR(CoRegisterClassObject(&CLSID_Srv573, (IUnknown *)&g_srvcf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg), S_OK, "handler advise: CoRegisterClassObject");
+    CHECK_HR(OleCreateDefaultHandler(&CLSID_Srv573, NULL, &IID_IDataObject, (void **)&h), S_OK, "handler advise: OleCreateDefaultHandler");
+    if (!h) { if (reg) CoRevokeClassObject(reg); return; }
+    IDataObject_QueryInterface(h, &IID_IOleObject, (void **)&oo);
+
+    CHECK_HR(IDataObject_DAdvise(h, &fmt, 0, (IAdviseSink *)&sink, &c1), S_OK, "handler: DAdvise before the server runs");
+    CHECK(c1 != 0 && g_srv.advised == 0, "handler: not running, the advise is held");
+    CHECK_HR(OleRun((IUnknown *)h), S_OK, "handler: OleRun");
+    CHECK(g_srv.advised == 1 && g_srv.sink == (IAdviseSink *)&sink && g_srv.cf == CF_DIB && g_srv.advf == 0, "handler: Run hands the held advise to the server");
+    remote1 = g_srv.next;
+    CHECK_HR(OleRun((IUnknown *)h), S_OK, "handler: OleRun while running");
+    CHECK(g_srv.advised == 1, "handler: a second Run does not advise again");
+
+    fmt.cfFormat = CF_ENHMETAFILE; fmt.tymed = TYMED_ENHMF;
+    CHECK_HR(IDataObject_DAdvise(h, &fmt, ADVF_PRIMEFIRST, (IAdviseSink *)&sink, &c2), S_OK, "handler: DAdvise while the server runs");
+    CHECK(c2 != 0 && c2 != c1 && g_srv.advised == 2 && g_srv.cf == CF_ENHMETAFILE && g_srv.advf == ADVF_PRIMEFIRST, "handler: forwarded at once, format and flags as given");
+    remote2 = g_srv.next;
+    CHECK(sink.advises == 0, "handler: the first notification is the running server's to send");
+    memset(&med, 0, sizeof med);
+    if (g_srv.sink) IAdviseSink_OnDataChange(g_srv.sink, &fmt, &med);
+    CHECK(sink.advises == 1, "handler: the server's notification reaches the caller's sink");
+
+    g_srv.hr = DV_E_FORMATETC;
+    CHECK_HR(IDataObject_DAdvise(h, &fmt, 0, (IAdviseSink *)&sink, &c3), DV_E_FORMATETC, "handler: a running server's refusal is the answer");
+    CHECK(c3 == 0, "handler: no connection from a refused advise");
+    g_srv.hr = S_OK;
+    if (IDataObject_EnumDAdvise(h, &e) == S_OK && e) {
+        while (IEnumSTATDATA_Next(e, 1, &sd, NULL) == S_OK) { held++; if (sd.pAdvSink) IAdviseSink_Release(sd.pAdvSink); }
+        IEnumSTATDATA_Release(e);
+    }
+    CHECK(held == 2, "handler: the refused advise is not held either");
+
+    CHECK_HR(IDataObject_DUnadvise(h, c1), S_OK, "handler: DUnadvise while running");
+    CHECK(g_srv.unadvised == 1 && g_srv.gone == remote1, "handler: the server's connection goes with it");
+    CHECK_HR(IDataObject_DUnadvise(h, c1), OLE_E_NOCONNECTION, "handler: DUnadvise twice");
+    CHECK(g_srv.unadvised == 1, "handler: an unknown connection does not reach the server");
+
+    if (oo) {
+        CHECK_HR(IOleObject_Close(oo, OLECLOSE_NOSAVE), S_OK, "handler: Close");
+        CHECK(g_srv.unadvised == 2 && g_srv.gone == remote2, "handler: Close takes the remaining advise off the server");
+        CHECK_HR(OleRun((IUnknown *)h), S_OK, "handler: OleRun after Close");
+        CHECK(g_srv.advised == 4 && g_srv.cf == CF_ENHMETAFILE, "handler: the advise it still holds goes to the new server");
+        IOleObject_Release(oo);
+    }
+    IDataObject_Release(h);
+    CHECK(g_srv.unadvised == 3, "handler: its release disconnects the server");
+    CHECK(sink.refs == 1, "handler: no reference on the sink is left");
+    CHECK(g_srv.refs == 1, "handler: no reference on the server is left");
+    if (reg) CoRevokeClassObject(reg);
 }
 
 /* ================================================================== OleConvertOLESTREAMToIStorageEx */
@@ -506,6 +635,21 @@ static void test_olestream_ex(void)
     CHECK(cf == 0x1234 && w == 0 && h == 0 && size == 3 && med.tymed == TYMED_HGLOBAL, "OleConvertOLESTREAMToIStorageEx: generic format and size");
     if (med.tymed == TYMED_HGLOBAL) ReleaseStgMedium(&med);
 
+    /* a generic presentation whose format is a registered name (format number 0): refused, not guessed */
+    os.pos = 0;
+    at = put32(b, pres, 0x501);
+    at = put32(b, at, 5);
+    at = put_str(b, at, "MyClass");
+    at = put32(b, at, 0);
+    at = put_str(b, at, "Wave573Format");
+    at = put32(b, at, 3);
+    memcpy(b + at, "xyz", 3);
+    os.size = at + 3;
+    memset(&med, 0, sizeof med);
+    cf = 99; size = 99;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), CONVERT10_E_OLESTREAM_FMT, "OleConvertOLESTREAMToIStorageEx: registered-format presentation");
+    CHECK(cf == 0 && size == 0 && med.tymed == TYMED_NULL, "OleConvertOLESTREAMToIStorageEx: no format, size or medium from a refused presentation");
+
     /* no presentation: outputs zeroed, medium untouched */
     os.pos = 0;
     at = put32(b, pres, 0x501);
@@ -552,12 +696,17 @@ static void test_olestream_ex(void)
     CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, NULL), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx: NULL medium");
     med.tymed = TYMED_ISTREAM;
     med.pstm = NULL;
-    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), E_INVALIDARG, "OleConvertOLESTREAMToIStorageEx: stream medium without a stream");
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), DV_E_STGMEDIUM, "OleConvertOLESTREAMToIStorageEx: stream medium without a stream");
+    med.tymed = TYMED_HGLOBAL;
+    CHECK_HR(pOleConvertOLESTREAMToIStorageEx((OLESTREAM *)&os, stg, &cf, &w, &h, &size, &med), DV_E_TYMED, "OleConvertOLESTREAMToIStorageEx: a medium that is neither empty nor a stream");
 
     /* the base conversion reports a short stream with the GET code (it had the PUT one) */
     os.pos = 0;
     os.size = 6;
     CHECK_HR(OleConvertOLESTREAMToIStorage((OLESTREAM *)&os, stg, NULL), CONVERT10_E_OLESTREAM_GET, "OleConvertOLESTREAMToIStorage: short stream is CONVERT10_E_OLESTREAM_GET");
+    /* and the other direction reports a stream that takes nothing with the PUT code (it had the GET one) */
+    CHECK_HR(OleConvertIStorageToOLESTREAM(stg, (OLESTREAM *)&os), CONVERT10_E_OLESTREAM_PUT, "OleConvertIStorageToOLESTREAM: failing Put is CONVERT10_E_OLESTREAM_PUT");
+    CHECK_HR(OleConvertIStorageToOLESTREAM(NULL, (OLESTREAM *)&os), E_INVALIDARG, "OleConvertIStorageToOLESTREAM: NULL storage");
 
     if (stm) IStream_Release(stm);
     IStorage_Release(stg);
@@ -638,6 +787,13 @@ static void test_ole_stream(void)
     }
     CHECK_HR(pReadOleStg(stg, NULL, NULL, NULL, NULL, NULL), S_OK, "ReadOleStg: every output optional");
     CHECK_HR(pWriteOleStg(stg, NULL, 0, NULL), S_OK, "WriteOleStg: stream output optional");
+    /* the document bit is the container's and survives a rewrite as the convert bit does */
+    CHECK_HR(pSetDocumentBitStg(stg, TRUE), S_OK, "SetDocumentBitStg(TRUE) before a rewrite");
+    CHECK_HR(pWriteOleStg(stg, NULL, 0, NULL), S_OK, "WriteOleStg over a header with both bits");
+    CHECK_HR(pReadOleStg(stg, &flags, NULL, NULL, NULL, NULL), S_OK, "ReadOleStg after the rewrite");
+    CHECK(flags == 6, "WriteOleStg: the document bit and the convert bit both survive");
+    CHECK_HR(pGetDocumentBitStg(stg), S_OK, "GetDocumentBitStg: still set after WriteOleStg");
+    CHECK_HR(pSetDocumentBitStg(stg, FALSE), S_OK, "SetDocumentBitStg(FALSE) after the rewrite");
 
     /* an object with a relative moniker */
     Obj oo = { oleobj_vtbl, 1, &IID_IOleObject, NULL, 0 };
@@ -676,6 +832,28 @@ static void test_ole_stream(void)
         if (len < 8) CHECK_HR(pGetDocumentBitStg(stg), STG_E_READFAULT, "GetDocumentBitStg: empty stream");
         else CHECK_HR(pGetDocumentBitStg(stg), S_OK, "GetDocumentBitStg: flags readable in a 19 byte stream");
     }
+    /* 12 bytes (document and convert bits set) are not a whole header: SetDocumentBitStg fails and leaves them alone */
+    s = NULL;
+    IStorage_CreateStream(stg, ole_stream, STGM_NEW, 0, 0, &s);
+    if (s) { DWORD junk[3] = { 0x02000001, 6, 0 }; IStream_Write(s, junk, 12, &n); IStream_Release(s); }
+    CHECK_HR(pSetDocumentBitStg(stg, FALSE), STG_E_READFAULT, "SetDocumentBitStg: a short stream is not reset");
+    CHECK_HR(pSetDocumentBitStg(stg, TRUE), STG_E_READFAULT, "SetDocumentBitStg(TRUE): a short stream is not reset either");
+    CHECK_HR(pGetDocumentBitStg(stg), S_OK, "SetDocumentBitStg: the short stream's document bit is untouched");
+    CHECK_HR(GetConvertStg(stg), S_OK, "SetDocumentBitStg: the short stream's convert bit is untouched");
+    s = NULL;
+    if (SUCCEEDED(IStorage_OpenStream(stg, ole_stream, NULL, STGM_RWX, 0, &s)) && s) {
+        STATSTG st;
+        memset(&st, 0, sizeof st);
+        CHECK(IStream_Stat(s, &st, STATFLAG_NONAME) == S_OK && st.cbSize.QuadPart == 12, "SetDocumentBitStg: the short stream keeps its length");
+        IStream_Release(s);
+    } else CHECK(0, "short \\1Ole stream opens");
+    /* an empty one holds nothing to lose: it gets the fresh header */
+    s = NULL;
+    IStorage_CreateStream(stg, ole_stream, STGM_NEW, 0, 0, &s);
+    if (s) IStream_Release(s);
+    CHECK_HR(pSetDocumentBitStg(stg, TRUE), S_OK, "SetDocumentBitStg: an empty stream gets a header");
+    CHECK_HR(pReadOleStg(stg, &flags, NULL, NULL, NULL, NULL), S_OK, "ReadOleStg: the header SetDocumentBitStg wrote into the empty stream");
+    CHECK(flags == 2, "SetDocumentBitStg: only the document bit in the fresh header");
     IStorage_DestroyElement(stg, ole_stream);
     CHECK_HR(pReadOleStg(stg, &flags, &opt, &res, &mk, &s), STG_E_FILENOTFOUND, "ReadOleStg: no stream");
 
@@ -773,14 +951,18 @@ static void test_fill_lockbytes(void)
     CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt: one byte past the filled part");
     off.QuadPart = 0xFFFFFFFFFFFFFFFFull;
     CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt: offset + size wraps");
-    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc, 8, &n), STG_E_MEDIUMFULL, "FillAt: offset + size wraps");
 
-    /* FillAt beyond the end moves the high-water mark; then the rest in order */
+    /* FillAt is not implemented (on Windows neither): nothing is written, the filled part does not move */
     off.QuadPart = 100;
-    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc + 100, 28, &n), S_OK, "FillAt");
-    CHECK(n == 28, "FillAt: bytes written");
+    n = 99;
+    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc + 100, 28, &n), E_NOTIMPL, "FillAt");
+    CHECK(n == 0, "FillAt: no bytes written");
+    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc + 100, 28, NULL), E_NOTIMPL, "FillAt: no count");
+    off.QuadPart = 93;
+    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "ReadAt: FillAt did not extend the filled part");
+    CHECK_HR(IFillLockBytes_FillAppend(flb, doc + 100, 28, &n), S_OK, "FillAppend: the next 28 bytes");
     off.QuadPart = 120;
-    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "ReadAt: FillAt extended the filled part");
+    CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "ReadAt: FillAppend extended the filled part");
     off.QuadPart = size;
     CHECK_HR(IFillLockBytes_SetFillSize(flb, off), S_OK, "SetFillSize");
     STATSTG st;
@@ -802,7 +984,7 @@ static void test_fill_lockbytes(void)
     CHECK(ILockBytes_ReadAt(rd, off, buf, 8, &n) == S_OK && n == 0, "ReadAt at the end after a normal end: the array's own answer");
     CHECK_HR(IFillLockBytes_FillAppend(flb, doc, 4, &n), STG_E_TERMINATED, "FillAppend after Terminate");
     off.QuadPart = 0;
-    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc, 4, &n), STG_E_TERMINATED, "FillAt after Terminate");
+    CHECK_HR(IFillLockBytes_FillAt(flb, off, doc, 4, &n), E_NOTIMPL, "FillAt after Terminate");
     ILockBytes_Release(rd);
     CHECK(IFillLockBytes_Release(flb) == 0, "IFillLockBytes: last reference");
     ILockBytes_Release(lb);
@@ -847,6 +1029,9 @@ static void test_fill_lockbytes(void)
         stg = NULL;
         CHECK_HR(pStgOpenAsyncDocfileOnIFillLockBytes(flb, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stg), E_PENDING, "file: half a header is pending");
         if (stg) IStorage_Release(stg);
+        stg = (IStorage *)1;
+        HRESULT flag_hr = pStgOpenAsyncDocfileOnIFillLockBytes(flb, 0xFFFF0000u, 0, &stg);
+        CHECK(FAILED(flag_hr) && flag_hr != E_PENDING && stg == NULL, "file: a bad mode while filling is its own error, not pending");
         CHECK_HR(IFillLockBytes_FillAppend(flb, doc + 256, (ULONG)(size - 256), &n), S_OK, "file: FillAppend the rest");
         CHECK_HR(IFillLockBytes_Terminate(flb, FALSE), S_OK, "file: Terminate");
         stg = NULL;
@@ -855,6 +1040,32 @@ static void test_fill_lockbytes(void)
         IFillLockBytes_Release(flb);
         WIN32_FILE_ATTRIBUTE_DATA fa;
         CHECK(GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == size, "file: holds exactly the filled bytes");
+
+        /* a file that is already there: never truncated, its bytes are the filled part, FillAppend goes behind them */
+        flb = NULL; rd = NULL;
+        CHECK_HR(pStgGetIFillLockBytesOnFile(path, &flb), S_OK, "StgGetIFillLockBytesOnFile: existing file");
+        if (flb) {
+            CHECK(GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == size, "existing file: not truncated by the open");
+            IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd);
+            off.QuadPart = size - 8;
+            if (rd) {
+                CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "existing file: its last bytes read while filling");
+                CHECK(n == 8 && !memcmp(buf, doc + size - 8, 8), "existing file: the old bytes");
+                off.QuadPart = size - 7;
+                CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "existing file: one byte past it is pending");
+            }
+            CHECK_HR(IFillLockBytes_FillAppend(flb, "tail", 4, &n), S_OK, "existing file: FillAppend");
+            if (rd) {
+                off.QuadPart = size - 4;
+                CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), S_OK, "existing file: old end and new bytes in one read");
+                CHECK(n == 8 && !memcmp(buf, doc + size - 4, 4) && !memcmp(buf + 4, "tail", 4), "existing file: the append went behind the old bytes");
+                off.QuadPart = 0;
+                CHECK(ILockBytes_ReadAt(rd, off, buf, 8, &n) == S_OK && !memcmp(buf, doc, 8), "existing file: the start was not overwritten");
+                ILockBytes_Release(rd);
+            }
+            IFillLockBytes_Release(flb);
+            CHECK(GetFileAttributesExW(path, GetFileExInfoStandard, &fa) && fa.nFileSizeLow == size + 4, "existing file: old size plus the appended bytes");
+        }
         CHECK(DeleteFileW(path), "file: closed with the last reference");
     }
     free(doc);
@@ -1041,6 +1252,7 @@ int main(void)
     test_query_release();
     test_relative_path();
     test_create_ex();
+    test_handler_advise();
     test_olestream_ex();
     test_ole_stream();
     test_fill_lockbytes();

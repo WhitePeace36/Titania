@@ -320,7 +320,7 @@ src/comdlg_extra.cpp    ^(p3_ui_print_449|filedlg|printing|export_parity|builtin
 src/ui_satellites.cpp   ^(eat_sparse_p2_469|p3_ui_print_449|export_parity|builtin)\b
 tests/p3_ui_print_449.c ^p3_ui_print_449\b
 src/oleaut32_var.cpp    ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
-src/oleaut32_ext.cpp    ^(p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
+src/oleaut32_ext.cpp    ^(ole_wave1_573|p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
 src/p3_com_sat.cpp      ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
 tests/p3_com_oleaut_451.c ^p3_com_oleaut_451\b
 src/ntdll_sec_ext.cpp   ^(ntdll_wave5_532|p3_ntdll_452|ntdll|security|export_parity|builtin)\b
@@ -332,13 +332,13 @@ src/kernel32_p3_ext.cpp ^(p3_kernel_453|kernelext|process|files|export_parity|bu
 tests/p3_kernel_453.c   ^p3_kernel_453\b
 src/ndr_ext.cpp         ^(p3_com_450|rpcrt4|rpcndr|comlocal|marshal|export_parity|builtin)\b
 src/rpcrt4_ext.cpp      ^(p3_com_450|rpcrt4|rpcndr|export_parity|builtin)\b
-src/ole32_ext.cpp       ^(p3_com_450|comrt|comlocal|marshal|storage|oledrag|export_parity|builtin)\b
+src/ole32_ext.cpp       ^(ole_wave1_573|p3_com_450|comrt|comlocal|marshal|storage|oledrag|export_parity|builtin)\b
 src/combase_ext.cpp     ^(p3_com_450|comrt|comlocal|marshal|export_parity|builtin)\b
 tests/p3_com_450.c      ^p3_com_450\b
 src/msvcrt_ext.cpp      ^(p3_crt_456|crt|crtext|export_parity|builtin)\b
 tests/p3_crt_456.c      ^p3_crt_456\b
 src/avifil32.cpp        ^(sibling_com_ipa_457|export_parity)\b
-src/usrmarshal.cpp      ^(sibling_com_ipa_457|marshal|rpcndr|comlocal)\b
+src/usrmarshal.cpp      ^(ole_wave1_573|sibling_com_ipa_457|marshal|rpcndr|comlocal)\b
 tests/sibling_com_ipa_457.c ^sibling_com_ipa_457\b
 src/win32u_ext.cpp      ^(p4_win32u_458|syscall|export_parity|gdi|user32ext|builtin)\b
 tests/p4_win32u_458.c   ^p4_win32u_458\b
