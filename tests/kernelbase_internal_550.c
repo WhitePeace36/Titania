@@ -315,12 +315,20 @@ static void test_pcw(HMODULE kb)
     CHECK(pSetSec(&cs, 4, sd_rel) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
     CHECK(pQrySec(&cs, 4, sd_out, 4, &needed) == ST_BUFFER_TOO_SMALL_ && needed == sizeof(sd_rel) && GetLastError() == SENTINEL_LE);
     CHECK(pQrySec(&cs, 4, sd_out, sizeof(sd_out), &needed) == ST_SUCCESS_ && needed == sizeof(sd_rel) && memcmp(sd_rel, sd_out, sizeof(sd_rel)) == 0);
-    /* Absolute SECURITY_DESCRIPTOR packing */
+    /* Absolute SECURITY_DESCRIPTOR packing + M3-R2 stale Sacl/Dacl when SE_*_PRESENT is clear */
     SECURITY_DESCRIPTOR abs_sd;
     InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION);
+    abs_sd.Control = 0;
+    abs_sd.Sacl = (PACL)(uintptr_t)0xDEAD;
+    abs_sd.Dacl = (PACL)(uintptr_t)0xBEEF;
     CHECK(pSetSec(&cs, 4, &abs_sd) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
     needed = 0;
     CHECK(pQrySec(&cs, 4, sd_out, sizeof(sd_out), &needed) == ST_SUCCESS_ && needed == 20u && sd_out[0] == 1 && (sd_out[3] & 0x80));
+    /* Self-relative SD with Control=SE_SELF_RELATIVE (no SE_*_PRESENT) and bogus Sacl/Dacl offsets */
+    BYTE sd_rel_stale[20] = {0};
+    sd_rel_stale[0] = 1; sd_rel_stale[3] = 0x80;
+    sd_rel_stale[12] = 0xFF; sd_rel_stale[16] = 0xFF;
+    CHECK(pSetSec(&cs, 4, sd_rel_stale) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
     CHECK(pClrSec(&cs) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
     CHECK(pQrySec(&cs, 4, sd_out, sizeof(sd_out), &needed) == ST_NOT_FOUND_ && GetLastError() == SENTINEL_LE);
 

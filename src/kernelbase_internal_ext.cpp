@@ -504,6 +504,8 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
         return false;
     }
 
+    constexpr WORD SE_DACL_PRESENT_  = 0x0004u;
+    constexpr WORD SE_SACL_PRESENT_  = 0x0010u;
     constexpr WORD SE_SELF_RELATIVE_ = 0x8000u;
     if (rel.Control & SE_SELF_RELATIVE_) {
         size_t total = sizeof(SD_REL_HDR);
@@ -546,13 +548,23 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
             if ((size_t)off + (size_t)acl_sz > total) total = (size_t)off + (size_t)acl_sz;
             return true;
         };
+        DWORD sacl_off = (rel.Control & SE_SACL_PRESENT_) ? rel.Sacl : 0u;
+        DWORD dacl_off = (rel.Control & SE_DACL_PRESENT_) ? rel.Dacl : 0u;
         if (!check_sid_off(rel.Owner) || !check_sid_off(rel.Group) ||
-            !check_acl_off(rel.Sacl) || !check_acl_off(rel.Dacl)) {
+            !check_acl_off(sacl_off) || !check_acl_off(dacl_off)) {
             return false;
         }
         if (!tt_probe_read_range(sd, total, st_out)) return false;
         out.resize(total);
         memcpy(out.data(), sd, total);
+        if (!(rel.Control & SE_SACL_PRESENT_)) {
+            DWORD z = 0u;
+            memcpy(out.data() + offsetof(SD_REL_HDR, Sacl), &z, sizeof(z));
+        }
+        if (!(rel.Control & SE_DACL_PRESENT_)) {
+            DWORD z = 0u;
+            memcpy(out.data() + offsetof(SD_REL_HDR, Dacl), &z, sizeof(z));
+        }
         return true;
     }
 
@@ -600,8 +612,10 @@ static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> 
         memcpy(dst.data(), p, acl_sz);
         return true;
     };
+    void *abs_sacl = (abs.Control & SE_SACL_PRESENT_) ? abs.Sacl : nullptr;
+    void *abs_dacl = (abs.Control & SE_DACL_PRESENT_) ? abs.Dacl : nullptr;
     if (!read_sid_ptr(abs.Owner, owner_b) || !read_sid_ptr(abs.Group, group_b) ||
-        !read_acl_ptr(abs.Sacl, sacl_b) || !read_acl_ptr(abs.Dacl, dacl_b)) {
+        !read_acl_ptr(abs_sacl, sacl_b) || !read_acl_ptr(abs_dacl, dacl_b)) {
         return false;
     }
 
