@@ -180,7 +180,7 @@ def expand_fn_macros(s, body):
     """expand this file's one-parameter export macros (TT_NTZW(name) -> TT_X(Nt##name), { "Zw" #name, ... })"""
     for name, par, val in re.findall(r'^#\s*define\s+(\w+)\((\w+)\)[ \t]+((?:[^\n]*\\\n)*[^\n]*)', s, re.M):
         val = val.replace('\\\n', ' ')
-        if not is_export_macro(val):
+        if not is_export_macro(val) and not re.search(r'\{\s*"[^"]*"\s*#', val):   # { "Etw" #n, ... }
             continue
         def one(m, par=par, val=val):
             a = m.group(1)
@@ -316,6 +316,9 @@ def lookup(d, name):
         return lookup('usp10', name)
     if d == 'ncrypt' and name.startswith('BCrypt'):
         return lookup('bcrypt', name)
+    if d == 'ntdll' and re.match(r'Zw[A-Z]', name) and name[2:] not in ('CurrentTeb', 'GetTickCount', 'GetPlugPlayEvent'):
+        r = lookup('ntdll', 'Nt' + name[2:])   # tt_loader::ntdll_has_zw_alias: every Nt system call answers as Zw too
+        if r: return r
     if d == 'ntdll' and (name[0] == '_' or name[0].islower()):
         r = lookup('msvcrt', name)
         if r: return r
