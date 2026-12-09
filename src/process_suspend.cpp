@@ -1969,6 +1969,13 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set)
     if (t == tt_current()) {
         /* only its debug registers (hardware breakpoints on itself, as anti-tamper and hooking code sets them) */
         if (set && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(t, c); return TRUE; }
+        if (!set) {   /* through a real handle to itself as through the pseudo handle (bug: ERROR_NOT_SUPPORTED) */
+            DWORD f = c->ContextFlags;
+            ((void (WINAPI *)(CONTEXT *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(c);
+            c->ContextFlags = f;
+            if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
+            return TRUE;
+        }
         tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE;   /* the rest of the current thread is handled by the caller */
     }
     DWORD err = thread_context(t, c, set);
