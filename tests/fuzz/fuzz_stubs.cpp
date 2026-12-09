@@ -48,6 +48,10 @@ WEAK void fuzz_init(void)
 /* ---- globals ---- */
 WEAK __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_peek_fault_vm;
 WEAK void tt_nosuspend_leave_slow(void) {}
+/* syscall.cpp's (titania.h inlines reference them from code no harness runs) */
+WEAK __thread uintptr_t tt_sys_stack_lo, tt_sys_stack_top, tt_sys_stack_cur;
+WEAK uint8_t tt_trace_syscalls;
+WEAK WINAPI unsigned tt_thread_acp(void) { return 1252; }
 WEAK uint64_t tt_region_filter;
 WEAK bool tt_mutex_region_named(const pthread_mutex_t *) { return false; }
 WEAK int tt_mutex_lock_blocked(pthread_mutex_t *m) { return pthread_mutex_lock(m); }

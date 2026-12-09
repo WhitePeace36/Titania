@@ -41,7 +41,8 @@ FUZZ_LDFLAGS_usrmarshal  := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_security_sd := -Wl,--unresolved-symbols=ignore-all
 FUZZ_LDFLAGS_dnsapi      :=
 FUZZ_LDFLAGS_cursoricon  :=
-fuzz_objs = $(patsubst %,$(FUZZ_BUILD)/obj/%.o,$(FUZZ_OBJS_$(1)))
+# safe_util: tt_safe_strnlen and the other helpers of include/titania.h's inlines, in every harness
+fuzz_objs = $(patsubst %,$(FUZZ_BUILD)/obj/%.o,$(FUZZ_OBJS_$(1)) safe_util)
 
 fuzz: $(FUZZERS:%=$(FUZZ_BUILD)/%_fuzz) $(FUZZ_BUILD)/safe_util_test
 $(FUZZ_BUILD)/obj:
