@@ -54,6 +54,21 @@ inline bool is_affine(const Hom &h) { return h.m[0][2] == 0 && h.m[1][2] == 0 &&
 inline Hom moved(Hom h, float x, float y) { for (auto &r : h.m) { r[0] += x * r[2]; r[1] += y * r[2]; } return h; }
 /* (x, y, 1) * h: the point is x' / w', y' / w' where w' > 0 (behind the viewer otherwise) */
 inline void apply(const Hom &h, float x, float y, float out[3]) { for (int j = 0; j < 3; j++) out[j] = h.m[0][j] * x + h.m[1][j] * y + h.m[2][j]; }
+/* whether a plane shows its back after m: the image of z = 0 is mirrored on the screen and m itself mirrors nothing (a
+ * half turn about y), or the other way round; a mirroring 2D scale is no turn */
+inline bool turned(const M44 &a)
+{
+    const auto &m = a.m;
+    if (m[0][2] == 0 && m[1][2] == 0 && m[2][0] == 0 && m[2][1] == 0 && m[2][2] > 0 && m[2][3] == 0 && m[3][2] == 0) return false;   /* a 2D one */
+    auto d2 = [&](int r, int i, int j) { return (double)m[r][i] * m[r + 1][j] - (double)m[r][j] * m[r + 1][i]; };
+    double det = d2(0, 0, 1) * d2(2, 2, 3) - d2(0, 0, 2) * d2(2, 1, 3) + d2(0, 0, 3) * d2(2, 1, 2)
+               + d2(0, 1, 2) * d2(2, 0, 3) - d2(0, 1, 3) * d2(2, 0, 2) + d2(0, 2, 3) * d2(2, 0, 1);
+    Hom h = flat(a);
+    double f = h.m[0][0] * ((double)h.m[1][1] * h.m[2][2] - (double)h.m[1][2] * h.m[2][1])
+             - h.m[0][1] * ((double)h.m[1][0] * h.m[2][2] - (double)h.m[1][2] * h.m[2][0])
+             + h.m[0][2] * ((double)h.m[1][0] * h.m[2][1] - (double)h.m[1][1] * h.m[2][0]);
+    return det * f < 0;
+}
 /* false: h has no inverse (a plane seen edge-on) */
 inline bool invert(const Hom &h, Hom *out)
 {

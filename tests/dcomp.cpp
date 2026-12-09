@@ -19,6 +19,7 @@
 #include <d3d12.h>
 #include <d3d11_4.h>
 __CRT_UUID_DECL(IDCompositionVirtualSurface, 0xae471c51, 0x5f53, 0x4a24, 0x8d, 0x3e, 0xd0, 0xc3, 0x9c, 0x30, 0xb3, 0xf0)   /* missing in mingw's dcomp.h */
+__CRT_UUID_DECL(IDCompositionEffectGroup, 0xa7929a74, 0xe6b2, 0x4bd6, 0x8b, 0x95, 0x40, 0x40, 0x11, 0x9c, 0xa3, 0x4d)
 __CRT_UUID_DECL(IDCompositionEffect, 0xec81b08f, 0xbfcb, 0x4e8d, 0xb1, 0x93, 0xa9, 0x15, 0x58, 0x79, 0x99, 0xe8)
 __CRT_UUID_DECL(IDCompositionTransform3D, 0x71185722, 0x246b, 0x41f2, 0xaa, 0xd1, 0x04, 0x43, 0xf7, 0xf4, 0xbf, 0xc2)
 __CRT_UUID_DECL(IDCompositionTransform, 0xfd55faa7, 0x37e0, 0x4c20, 0x95, 0xd2, 0x9b, 0xe4, 0x5b, 0xc3, 0x3f, 0x55)
@@ -142,10 +143,9 @@ static void test_api(HWND w, HWND w2)
     IDCompositionSurface *s = (IDCompositionSurface *)1;
     CHECK_HR(d->CreateSurface(16, 16, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s), E_INVALIDARG);
     CHECK(s == NULL);
-    /* not implemented, honestly */
-    IDCompositionEffectGroup *eg = (IDCompositionEffectGroup *)1;
-    CHECK_HR(d->CreateEffectGroup(&eg), E_NOTIMPL);
-    CHECK(eg == NULL);
+    /* not implemented, honestly: filter effects */
+    IDCompositionGaussianBlurEffect *bl = (IDCompositionGaussianBlurEffect *)1;
+    if (d3) { CHECK_HR(d3->CreateGaussianBlurEffect(&bl), E_NOTIMPL); CHECK(bl == NULL); }
     CHECK_HR(d->Commit(), S_OK);   /* nothing to show */
     a->Release(); b->Release(); c->Release(); t->Release();
     if (d3) d3->Release();
@@ -771,6 +771,162 @@ static void test_animation(Shown &o)
     CHECK_HR(d->Commit(), S_OK);
     CHECK(g->Release() == 0); CHECK(tr->Release() == 0); CHECK(c->Release() == 0); CHECK(a->Release() == 0);
 }
+/* ---- effects: IDCompositionVisual3 (not in mingw's headers) */
+struct Visual3 : IDCompositionVisualDebug {
+    virtual HRESULT WINAPI SetDepthMode(int mode) = 0;
+    virtual HRESULT WINAPI SetOffsetZ(IDCompositionAnimation *a) = 0;
+    virtual HRESULT WINAPI SetOffsetZ(float v) = 0;
+    virtual HRESULT WINAPI SetOpacity(IDCompositionAnimation *a) = 0;
+    virtual HRESULT WINAPI SetOpacity(float v) = 0;
+    virtual HRESULT WINAPI SetTransform3D(IDCompositionTransform3D *t) = 0;
+    virtual HRESULT WINAPI SetTransform3D(const D3DMATRIX &m) = 0;
+    virtual HRESULT WINAPI SetVisible(BOOL v) = 0;
+};
+static void test_effects(Shown &o, IDCompositionDesktopDevice *other)
+{
+    IDCompositionDesktopDevice *d = o.d; IDCompositionVisual2 *v = o.v; Visual3 *v3 = NULL;
+    IDCompositionEffectGroup *g = NULL, *g2 = NULL, *og = NULL; IDCompositionAnimation *a = NULL;
+    IDCompositionRotateTransform3D *ro = NULL; IDCompositionTranslateTransform3D *t1 = NULL, *t2 = NULL; IDCompositionMatrixTransform3D *mx = NULL; IDCompositionScaleTransform3D *sc = NULL;
+    IDCompositionTransform3D *gr = (IDCompositionTransform3D *)1; IDCompositionTransform *flat = (IDCompositionTransform *)1; IUnknown *q = NULL;
+    CHECK_HR(v->QueryInterface(IID_Visual3, (void **)&v3), S_OK);
+    CHECK_HR(d->CreateEffectGroup(NULL), E_INVALIDARG);
+    CHECK_HR(d->CreateEffectGroup(&g), S_OK); CHECK_HR(d->CreateEffectGroup(&g2), S_OK); CHECK_HR(other->CreateEffectGroup(&og), S_OK); CHECK_HR(d->CreateAnimation(&a), S_OK);
+    CHECK_HR(d->CreateRotateTransform3D(&ro), S_OK); CHECK_HR(d->CreateTranslateTransform3D(&t1), S_OK); CHECK_HR(d->CreateTranslateTransform3D(&t2), S_OK);
+    CHECK_HR(d->CreateMatrixTransform3D(&mx), S_OK); CHECK_HR(d->CreateScaleTransform3D(&sc), S_OK);
+    if (!v3 || !g || !g2 || !og || !a || !ro || !t1 || !t2 || !mx || !sc) return;
+    /* what is what: a group is an effect, a 3D transform is no 2D one */
+    CHECK_HR(g->QueryInterface(__uuidof(IDCompositionEffect), (void **)&q), S_OK); if (q) q->Release();
+    CHECK_HR(g->QueryInterface(__uuidof(IDCompositionTransform3D), (void **)&q), E_NOINTERFACE);
+    CHECK_HR(ro->QueryInterface(__uuidof(IDCompositionTransform3D), (void **)&q), S_OK); if (q) q->Release();
+    CHECK_HR(ro->QueryInterface(__uuidof(IDCompositionTransform), (void **)&q), E_NOINTERFACE);
+    CHECK_HR(v->SetTransform((IDCompositionTransform *)(IUnknown *)ro), E_INVALIDARG);
+    IDCompositionTransform *three = (IDCompositionTransform *)(IUnknown *)ro;
+    CHECK_HR(d->CreateTransformGroup(&three, 1, &flat), E_INVALIDARG); CHECK(flat == NULL);
+    IDCompositionTransform3D *nul = NULL;
+    CHECK_HR(d->CreateTransform3DGroup(&nul, 1, &gr), E_INVALIDARG); CHECK(gr == NULL);
+    /* another device's, or no effect; values */
+    CHECK_HR(v->SetEffect(og), E_INVALIDARG); CHECK_HR(v->SetEffect((IDCompositionEffect *)v), E_INVALIDARG); CHECK_HR(g->SetTransform3D((IDCompositionTransform3D *)g2), E_INVALIDARG);
+    CHECK_HR(g->SetOpacity(NAN_), E_INVALIDARG); CHECK_HR(g->SetOpacity((IDCompositionAnimation *)NULL), E_INVALIDARG);
+    CHECK_HR(v3->SetOpacity(INF_), E_INVALIDARG); CHECK_HR(v3->SetOffsetZ(NAN_), E_INVALIDARG); CHECK_HR(ro->SetAxisX(NAN_), E_INVALIDARG);
+    CHECK_HR(mx->SetMatrixElement(4, 0, 1.0f), E_INVALIDARG); CHECK_HR(mx->SetMatrixElement(0, 4, 1.0f), E_INVALIDARG);
+    D3DMATRIX p = {}; p._11 = p._22 = p._33 = p._44 = 1; p._34 = INF_;
+    CHECK_HR(mx->SetMatrix(p), E_INVALIDARG); CHECK_HR(v3->SetTransform3D(p), E_INVALIDARG);
+    CHECK_HR(v->SetOpacityMode((DCOMPOSITION_OPACITY_MODE)5), E_INVALIDARG); CHECK_HR(v->SetBackFaceVisibility((DCOMPOSITION_BACKFACE_VISIBILITY)5), E_INVALIDARG);
+    CHECK_HR(v->SetBorderMode(DCOMPOSITION_BORDER_MODE_INHERIT), S_OK);
+
+    /* opacity: the group's, the visual's own, and both */
+    CHECK_HR(g->SetOpacity(0.5f), S_OK); CHECK_HR(v->SetEffect(g), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(10, 10, 0x800000); PX(90, 10, 0x808080);
+    CHECK_HR(v3->SetOpacity(0.5f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(10, 10, 0x400000); PX(90, 10, 0x404040);
+    CHECK_HR(v3->SetOpacity(1.0f), S_OK); CHECK_HR(v->SetEffect(NULL), S_OK);
+    /* a subtree fades as one picture: the blue square hides the red below it at half opacity too */
+    IDCompositionSurface *blue = o.surface(40, 40, 0, 0, 1), *green = o.surface(20, 20, 0, 1, 0);
+    IDCompositionVisual2 *kid = NULL, *side = NULL;
+    CHECK_HR(d->CreateVisual(&kid), S_OK); CHECK_HR(d->CreateVisual(&side), S_OK);
+    if (!kid || !side) return;
+    CHECK_HR(kid->SetContent(blue), S_OK); CHECK_HR(kid->SetOffsetX(10.0f), S_OK); CHECK_HR(kid->SetOffsetY(10.0f), S_OK); CHECK_HR(v->AddVisual(kid, FALSE, NULL), S_OK);
+    CHECK_HR(side->SetContent(green), S_OK); CHECK_HR(side->SetOffsetX(200.0f), S_OK); CHECK_HR(o.root->AddVisual(side, FALSE, NULL), S_OK);
+    CHECK_HR(v->SetEffect(g), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(5, 5, 0x800000); PX(20, 20, 0x000080); PX(90, 20, 0x808080); PX(210, 10, 0x00FF00); PX(150, 10, 0);
+    /* faded groups within a faded group */
+    CHECK_HR(g2->SetOpacity(0.5f), S_OK); CHECK_HR(o.root->SetEffect(g2), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(5, 5, 0x400000); PX(20, 20, 0x000040); PX(210, 10, 0x008000);
+    CHECK_HR(o.root->SetEffect(NULL), S_OK);
+    /* DCOMPOSITION_OPACITY_MODE_MULTIPLY: each part by itself, the red shines through the blue */
+    CHECK_HR(v->SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(5, 5, 0x800000); PX(20, 20, 0x400080);
+    CHECK_HR(v->SetOpacityMode(DCOMPOSITION_OPACITY_MODE_INHERIT), S_OK);
+    /* more groups within each other than there are layers: faded all the same */
+    IDCompositionVisual2 *chain[12] = {}, *up = kid;
+    CHECK_HR(g2->SetOpacity(0.9f), S_OK);
+    for (IDCompositionVisual2 *&c : chain) { CHECK_HR(d->CreateVisual(&c), S_OK); if (!c) return; CHECK_HR(c->SetContent(green), S_OK); CHECK_HR(c->SetEffect(g2), S_OK); CHECK_HR(up->AddVisual(c, FALSE, NULL), S_OK); up = c; }
+    CHECK_HR(d->Commit(), S_OK);
+    PX(45, 45, 0x000080); PX(5, 5, 0x800000);
+    CHECK_HR(kid->RemoveAllVisuals(), S_OK);
+    for (int i = 0; i < 11; i++) { CHECK_HR(chain[i]->RemoveVisual(chain[i + 1]), S_OK); }
+    for (IDCompositionVisual2 *c : chain) CHECK(c->Release() == 0);
+    /* opacity 0 shows nothing of the subtree */
+    CHECK_HR(g->SetOpacity(0.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(5, 5, 0); PX(20, 20, 0); PX(210, 10, 0x00FF00);
+    /* animated, to a half */
+    CHECK_HR(a->AddCubic(0, 1, -1, 0, 0), S_OK); CHECK_HR(a->End(0.3, 0.5f), S_OK);
+    CHECK_HR(g->SetOpacity(a), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(animator_gone());
+    PX(5, 5, 0x800000); PX(20, 20, 0x000080);
+    CHECK_HR(v->RemoveVisual(kid), S_OK); CHECK_HR(o.root->RemoveVisual(side), S_OK); CHECK_HR(g->SetOpacity(1.0f), S_OK);
+
+    /* 3D: turned by 60 degrees about the upright axis through its middle: half as wide */
+    CHECK_HR(ro->SetAxisX(0.0f), S_OK); CHECK_HR(ro->SetAxisY(1.0f), S_OK); CHECK_HR(ro->SetAxisZ(0.0f), S_OK); CHECK_HR(ro->SetCenterX(50.0f), S_OK); CHECK_HR(ro->SetAngle(60.0f), S_OK);
+    CHECK_HR(g->SetTransform3D(ro), S_OK); CHECK_HR(v->SetOffsetX(100.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(127, 30, 0xFF0000); PX(147, 30, 0xFF0000); PX(152, 30, 0xFFFFFF); PX(172, 30, 0xFFFFFF); PX(122, 30, 0); PX(178, 30, 0); PX(150, 61, 0);
+    /* half a turn: the back, mirrored; hidden when asked, but not a mirroring scale */
+    CHECK_HR(ro->SetAngle(180.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(105, 30, 0xFFFFFF); PX(195, 30, 0xFF0000);
+    CHECK_HR(v->SetBackFaceVisibility(DCOMPOSITION_BACKFACE_VISIBILITY_HIDDEN), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(105, 30, 0); PX(195, 30, 0);
+    CHECK_HR(sc->SetScaleX(-1.0f), S_OK); CHECK_HR(sc->SetCenterX(50.0f), S_OK); CHECK_HR(g->SetTransform3D(sc), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(105, 30, 0xFFFFFF); PX(195, 30, 0xFF0000);
+    CHECK_HR(v->SetBackFaceVisibility(DCOMPOSITION_BACKFACE_VISIBILITY_INHERIT), S_OK);
+    /* perspective, a viewer 100 away: the near (left) edge is 106 tall at x = 106, the far one 42 tall at 167 */
+    CHECK_HR(ro->SetCenterX(0.0f), S_OK); CHECK_HR(ro->SetAngle(60.0f), S_OK);
+    CHECK_HR(t1->SetOffsetX(-50.0f), S_OK); CHECK_HR(t1->SetOffsetY(-30.0f), S_OK); CHECK_HR(t2->SetOffsetX(150.0f), S_OK); CHECK_HR(t2->SetOffsetY(130.0f), S_OK);
+    p._34 = -1 / 100.0f;
+    CHECK_HR(mx->SetMatrix(p), S_OK);
+    IDCompositionTransform3D *in[4] = { t1, ro, mx, t2 };
+    CHECK_HR(d->CreateTransform3DGroup(in, 4, &gr), S_OK);
+    CHECK_HR(v->SetEffect(gr), S_OK); CHECK_HR(v->SetOffsetX(0.0f), S_OK);   /* a transform by itself is an effect too */
+    CHECK_HR(d->Commit(), S_OK);
+    PX(110, 84, 0xFF0000); PX(110, 74, 0); PX(110, 176, 0xFF0000); PX(165, 112, 0xFFFFFF); PX(165, 103, 0); PX(147, 130, 0xFF0000); PX(153, 130, 0xFFFFFF); PX(103, 130, 0); PX(170, 130, 0);
+    /* clips go with it */
+    D2D_RECT_F half = { 0, 0, 50, 60 };
+    CHECK_HR(v->SetClip(half), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(147, 130, 0xFF0000); PX(153, 130, 0); PX(110, 84, 0xFF0000);
+    CHECK_HR(v->SetClip((IDCompositionClip *)NULL), S_OK);
+    /* a viewer 20 away: the near part is behind him, the rest reaches the window's edge */
+    CHECK_HR(mx->SetMatrixElement(2, 3, -1 / 20.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(155, 130, 0xFFFFFF); PX(160, 130, 0); PX(50, 130, 0xFF0000); PX(2, 130, 0xFF0000);
+    /* seen edge-on: nothing */
+    CHECK_HR(ro->SetAngle(90.0f), S_OK); CHECK_HR(mx->SetMatrixElement(2, 3, 0.0f), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(140, 130, 0); PX(160, 130, 0);
+    /* IDCompositionVisual3's own 3D transform: an object, a matrix */
+    CHECK_HR(v->SetEffect(NULL), S_OK); CHECK_HR(v3->SetTransform3D(t2), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(150, 130, 0xFF0000); PX(249, 189, 0xFFFFFF); PX(149, 130, 0);
+    p._34 = 0; p._14 = 0.01f; p._41 = 20;   /* w = 1 + x / 100: the right edge at (100 + 20) / 2, half as tall */
+    CHECK_HR(v3->SetTransform3D(p), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    PX(21, 50, 0xFF0000); PX(17, 10, 0); PX(58, 10, 0xFFFFFF); PX(58, 40, 0); PX(64, 10, 0);
+    CHECK_HR(v3->SetTransform3D((IDCompositionTransform3D *)NULL), S_OK);
+    /* an animated angle, over half a turn */
+    CHECK_HR(a->Reset(), S_OK); CHECK_HR(a->AddCubic(0, 0, 600, 0, 0), S_OK); CHECK_HR(a->End(0.3, 180), S_OK);
+    CHECK_HR(ro->SetAngle(a), S_OK); CHECK_HR(ro->SetCenterX(50.0f), S_OK); CHECK_HR(g->SetTransform3D(ro), S_OK); CHECK_HR(v->SetEffect(g), S_OK);
+    CHECK_HR(d->Commit(), S_OK);
+    CHECK(animator_gone());
+    PX(5, 30, 0xFFFFFF); PX(95, 30, 0xFF0000);
+    CHECK_HR(v->SetEffect(NULL), S_OK);
+    long long n = hook_fn(0) >> 32;
+    CHECK_HR(d->Commit(), S_OK);
+    PX(5, 30, 0xFF0000);
+    CHECK(hook_fn(0) >> 32 == n);   /* a plain copy again */
+    v3->Release(); blue->Release(); green->Release(); kid->Release(); side->Release();
+    CHECK(gr->Release() == 0); CHECK(g->Release() == 0); CHECK(g2->Release() == 0); CHECK(og->Release() == 0); CHECK(a->Release() == 0);
+    CHECK(ro->Release() == 0); CHECK(t1->Release() == 0); CHECK(t2->Release() == 0); CHECK(mx->Release() == 0); CHECK(sc->Release() == 0);
+}
 /* an unprotected device whose program goes on drawing while the animator composes, and Commits inside Enter/Leave (a
  * lock order inversion would hang here); a single-threaded device has no animator */
 static void test_animation_threads(UINT flags)
@@ -855,6 +1011,7 @@ static void test_objects(ID3D11Device *dev, ID3D11DeviceContext *ctx)
     test_clips(o);
     test_animation_api(o, other);
     test_animation(o);
+    test_effects(o, other);
     o.close();
     CHECK(other->Release() == 0); CHECK(d->Release() == 0);   /* every object let go of its device */
     test_animation_threads(0);

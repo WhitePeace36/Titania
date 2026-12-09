@@ -1,4 +1,4 @@
-/* dcomp.cpp's animation and transform objects. */
+/* dcomp.cpp's animation, transform and effect group objects. */
 
 /* IDCompositionAnimation: builds a curve; a property that follows it keeps the curve as it was then */
 struct Animation final : Obj<IDCompAnimation> {
@@ -49,14 +49,14 @@ M44 xform_matrix(XKind kind, const float *p)
 {
     M44 m = ident44;
     switch (kind) {
-    case X_TRANSLATE2: return translate44(p[0], p[1], p[2]);
-    case X_SCALE2: m.m[0][0] = p[0]; m.m[1][1] = p[1]; m.m[2][2] = p[2]; return about(m, p[3], p[4], p[5]);
-    case X_ROTATE2: return about(rotate44(p[0], p[1], p[2], p[3]), p[4], p[5], p[6]);
-    case X_SKEW2:   /* D2D's Matrix3x2F::Skew */
+    case X_TRANSLATE: return translate44(p[0], p[1], p[2]);
+    case X_SCALE: m.m[0][0] = p[0]; m.m[1][1] = p[1]; m.m[2][2] = p[2]; return about(m, p[3], p[4], p[5]);
+    case X_ROTATE: return about(rotate44(p[0], p[1], p[2], p[3]), p[4], p[5], p[6]);
+    case X_SKEW:   /* D2D's Matrix3x2F::Skew */
         m.m[0][1] = (float)tan(p[1] * M_PI / 180); m.m[1][0] = (float)tan(p[0] * M_PI / 180);
         return about(m, p[3], p[4], p[5]);
-    case X_MATRIX2: memcpy(m.m, p, sizeof m.m); return m;
-    case X_GROUP2: break;   /* (its members') */
+    case X_MATRIX: memcpy(m.m, p, sizeof m.m); return m;
+    case X_GROUP: break;   /* (its members') */
     }
     return m;
 }
@@ -66,6 +66,7 @@ struct Xform {
     tt::IUnknown *self;          /* the COM object (its reference count) */
     Core *owner;
     XKind kind;
+    bool d3;                     /* an IDCompositionTransform3D that is no IDCompositionTransform */
     /* translate: x y z; scale: x y z, centre x y z; rotate: angle, axis x y z, centre x y z; skew: angle x y, -,
      * centre x y z; matrix: m[row][column]. A 2D object leaves the defaults in the rest. */
     Val p[16];
@@ -74,11 +75,11 @@ struct Xform {
     uint64_t seen = 0;           /* the snapshot m and moves are of */
     M44 m; bool moves = false;   /* moves: something is animated, here or in a member; m is then its state without */
     uint64_t frozen_in = 0; int frozen = 0;   /* the snapshot it is in as Frozen, and where */
-    Xform(tt::IUnknown *s, Core *c, XKind k) : self(s), owner(c), kind(k)
+    Xform(tt::IUnknown *s, Core *c, XKind k, bool d) : self(s), owner(c), kind(k), d3(d)
     {
-        if (k == X_SCALE2) p[0].v = p[1].v = p[2].v = 1;
-        if (k == X_ROTATE2) p[3].v = 1;
-        if (k == X_MATRIX2) p[0].v = p[5].v = p[10].v = p[15].v = 1;
+        if (k == X_SCALE) p[0].v = p[1].v = p[2].v = 1;
+        if (k == X_ROTATE) p[3].v = 1;
+        if (k == X_MATRIX) p[0].v = p[5].v = p[10].v = p[15].v = 1;
     }
     const M44 &matrix(uint64_t snapshot)
     {
@@ -103,35 +104,47 @@ Xform *as_xform(tt::IUnknown *o, Core *c)
 }
 template <class I> struct XObj : Obj<I>, Xform {
     const GUID *iid;
-    XObj(Core *c, XKind k, const GUID *g) : Obj<I>(c), Xform(static_cast<I *>(this), c, k), iid(g) {}
+    XObj(Core *c, XKind k, const GUID *g, bool d = false) : Obj<I>(c), Xform(static_cast<I *>(this), c, k, d), iid(g) {}
     virtual ~XObj() {}
     void destroy() override { Lock l; for (Xform *x : members) x->self->Release(); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &g, void **out) override
     {
         if (out && g == IID_tt_dcomp_xform) { this->AddRef(); *out = static_cast<Xform *>(this); return S_OK; }
-        return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, &IID_IDCompositionTransform, iid });
+        return this->answer(g, out, { &IID_IDCompositionEffect, &IID_IDCompositionTransform3D, d3 ? iid : &IID_IDCompositionTransform, iid });
     }
 };
 #define TT_XPROP(n, i) HRESULT WINAPI n##A(void *a) override { return follow(p[i], a); } HRESULT WINAPI n(float v) override { return set(p[i], v); }
 struct Translate2 final : XObj<IDCompTranslateTransform> {
-    explicit Translate2(Core *c) : XObj(c, X_TRANSLATE2, &IID_IDCompositionTranslateTransform) {}
+    explicit Translate2(Core *c) : XObj(c, X_TRANSLATE, &IID_IDCompositionTranslateTransform) {}
     TT_XPROP(SetOffsetX, 0) TT_XPROP(SetOffsetY, 1)
 };
 struct Scale2 final : XObj<IDCompScaleTransform> {
-    explicit Scale2(Core *c) : XObj(c, X_SCALE2, &IID_IDCompositionScaleTransform) {}
+    explicit Scale2(Core *c) : XObj(c, X_SCALE, &IID_IDCompositionScaleTransform) {}
     TT_XPROP(SetScaleX, 0) TT_XPROP(SetScaleY, 1) TT_XPROP(SetCenterX, 3) TT_XPROP(SetCenterY, 4)
 };
 struct Rotate2 final : XObj<IDCompRotateTransform> {
-    explicit Rotate2(Core *c) : XObj(c, X_ROTATE2, &IID_IDCompositionRotateTransform) {}
+    explicit Rotate2(Core *c) : XObj(c, X_ROTATE, &IID_IDCompositionRotateTransform) {}
     TT_XPROP(SetAngle, 0) TT_XPROP(SetCenterX, 4) TT_XPROP(SetCenterY, 5)
 };
 struct Skew2 final : XObj<IDCompSkewTransform> {
-    explicit Skew2(Core *c) : XObj(c, X_SKEW2, &IID_IDCompositionSkewTransform) {}
+    explicit Skew2(Core *c) : XObj(c, X_SKEW, &IID_IDCompositionSkewTransform) {}
     TT_XPROP(SetAngleX, 0) TT_XPROP(SetAngleY, 1) TT_XPROP(SetCenterX, 3) TT_XPROP(SetCenterY, 4)
+};
+struct Translate3 final : XObj<IDCompTranslateTransform3D> {
+    explicit Translate3(Core *c) : XObj(c, X_TRANSLATE, &IID_IDCompositionTranslateTransform3D, true) {}
+    TT_XPROP(SetOffsetX, 0) TT_XPROP(SetOffsetY, 1) TT_XPROP(SetOffsetZ, 2)
+};
+struct Scale3 final : XObj<IDCompScaleTransform3D> {
+    explicit Scale3(Core *c) : XObj(c, X_SCALE, &IID_IDCompositionScaleTransform3D, true) {}
+    TT_XPROP(SetScaleX, 0) TT_XPROP(SetScaleY, 1) TT_XPROP(SetScaleZ, 2) TT_XPROP(SetCenterX, 3) TT_XPROP(SetCenterY, 4) TT_XPROP(SetCenterZ, 5)
+};
+struct Rotate3 final : XObj<IDCompRotateTransform3D> {
+    explicit Rotate3(Core *c) : XObj(c, X_ROTATE, &IID_IDCompositionRotateTransform3D, true) {}
+    TT_XPROP(SetAngle, 0) TT_XPROP(SetAxisX, 1) TT_XPROP(SetAxisY, 2) TT_XPROP(SetAxisZ, 3) TT_XPROP(SetCenterX, 4) TT_XPROP(SetCenterY, 5) TT_XPROP(SetCenterZ, 6)
 };
 #undef TT_XPROP
 struct Matrix2 final : XObj<IDCompMatrixTransform> {
-    explicit Matrix2(Core *c) : XObj(c, X_MATRIX2, &IID_IDCompositionMatrixTransform) {}
+    explicit Matrix2(Core *c) : XObj(c, X_MATRIX, &IID_IDCompositionMatrixTransform) {}
     static int at(int row, int col) { return row < 0 || row > 2 || col < 0 || col > 1 ? -1 : (row == 2 ? 3 : row) * 4 + col; }
     HRESULT WINAPI SetMatrix(const M3x2 &v) override
     {
@@ -143,22 +156,74 @@ struct Matrix2 final : XObj<IDCompMatrixTransform> {
     HRESULT WINAPI SetMatrixElementA(int row, int col, void *a) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : follow(p[i], a); }
     HRESULT WINAPI SetMatrixElement(int row, int col, float v) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : set(p[i], v); }
 };
-struct Group2 final : XObj<IDCompTransform> { explicit Group2(Core *c) : XObj(c, X_GROUP2, &IID_IDCompositionTransform) {} };
+struct Matrix3 final : XObj<IDCompMatrixTransform3D> {
+    explicit Matrix3(Core *c) : XObj(c, X_MATRIX, &IID_IDCompositionMatrixTransform3D, true) {}
+    static int at(int row, int col) { return row < 0 || row > 3 || col < 0 || col > 3 ? -1 : row * 4 + col; }
+    HRESULT WINAPI SetMatrix(const M44 &v) override
+    {
+        if (!all_finite(&v.m[0][0], 16)) return E_INVALIDARG;
+        Lock l; touch();
+        for (int i = 0; i < 16; i++) p[i].set((&v.m[0][0])[i]);
+        return S_OK;
+    }
+    HRESULT WINAPI SetMatrixElementA(int row, int col, void *a) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : follow(p[i], a); }
+    HRESULT WINAPI SetMatrixElement(int row, int col, float v) override { int i = at(row, col); return i < 0 ? E_INVALIDARG : set(p[i], v); }
+};
+struct Group final : XObj<IDCompTransform> { Group(Core *c, bool d) : XObj(c, X_GROUP, d ? &IID_IDCompositionTransform3D : &IID_IDCompositionTransform, d) {} };
 
-HRESULT core_xform(Core *c, XKind kind, void **out)
+/* IDCompositionEffectGroup: an opacity and a 3D transform for a visual's subtree */
+struct EffectGroup final : Obj<IDCompEffectGroup> {
+    Val opacity = { 1 };
+    Xform *xf = NULL;   /* referenced */
+    using Obj::Obj;
+    void destroy() override { if (xf) xf->self->Release(); delete this; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return answer(iid, out, { &IID_IDCompositionEffect, &IID_IDCompositionEffectGroup, &IID_tt_dcomp_effect_group }); }
+    HRESULT WINAPI SetOpacityA(void *a) override { return follow(opacity, a); }
+    HRESULT WINAPI SetOpacity(float v) override { return set(opacity, v); }
+    HRESULT WINAPI SetTransform3D(tt::IUnknown *t) override
+    {
+        Lock l;
+        Xform *x = as_xform(t, core);
+        if (t && !x) return E_INVALIDARG;
+        touch();
+        if (x) x->self->AddRef();
+        if (xf) xf->self->Release();
+        xf = x;
+        return S_OK;
+    }
+};
+HRESULT core_effect_group(Core *c, void **out)
 {
     if (!out) return E_INVALIDARG;
-    switch (kind) {
-    case X_TRANSLATE2: *out = static_cast<IDCompTransform *>(new Translate2(c)); break;
-    case X_SCALE2: *out = static_cast<IDCompTransform *>(new Scale2(c)); break;
-    case X_ROTATE2: *out = static_cast<IDCompTransform *>(new Rotate2(c)); break;
-    case X_SKEW2: *out = static_cast<IDCompTransform *>(new Skew2(c)); break;
-    case X_MATRIX2: *out = static_cast<IDCompTransform *>(new Matrix2(c)); break;
-    default: *out = NULL; return E_NOTIMPL;
-    }
+    *out = static_cast<IDCompEffectGroup *>(new EffectGroup(c));
     return S_OK;
 }
-HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, void **out)
+/* the effect group the program hands in; NULL: not one of this device */
+EffectGroup *as_effect_group(tt::IUnknown *o, Core *c)
+{
+    void *x = NULL;
+    if (!o || o->QueryInterface(IID_tt_dcomp_effect_group, &x) < 0 || !x) return NULL;
+    o->Release();   /* (the caller's reference keeps it) */
+    EffectGroup *g = static_cast<EffectGroup *>((IDCompEffectGroup *)x);
+    return g->core == c ? g : NULL;
+}
+
+HRESULT core_xform(Core *c, XKind kind, bool d3, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    IDCompTransform *x = NULL;
+    switch (kind) {
+    case X_TRANSLATE: if (d3) x = new Translate3(c); else x = new Translate2(c); break;
+    case X_SCALE: if (d3) x = new Scale3(c); else x = new Scale2(c); break;
+    case X_ROTATE: if (d3) x = new Rotate3(c); else x = new Rotate2(c); break;
+    case X_SKEW: x = new Skew2(c); break;
+    case X_MATRIX: if (d3) x = new Matrix3(c); else x = new Matrix2(c); break;
+    case X_GROUP: break;   /* core_xform_group */
+    }
+    *out = x;
+    return x ? S_OK : E_NOTIMPL;
+}
+HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, bool d3, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
@@ -168,11 +233,11 @@ HRESULT core_xform_group(Core *c, tt::IUnknown **in, UINT n, void **out)
     int depth = 0;
     for (UINT i = 0; i < n; i++) {
         Xform *x = as_xform(in[i], c);
-        if (!x || x->depth >= 256) return E_INVALIDARG;   /* 256: matrix() and destroy() recurse */
+        if (!x || (x->d3 && !d3) || x->depth >= 256) return E_INVALIDARG;   /* 256: matrix() and destroy() recurse */
         depth = std::max(depth, x->depth + 1);
         m.push_back(x);
     }
-    Group2 *g = new Group2(c);
+    Group *g = new Group(c, d3);
     for (Xform *x : m) x->self->AddRef();
     g->members = std::move(m); g->depth = depth;
     *out = static_cast<IDCompTransform *>(g);
