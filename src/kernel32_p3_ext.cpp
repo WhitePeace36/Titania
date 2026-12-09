@@ -446,7 +446,9 @@ DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, 
 {
     if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
     tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != KIND_VOL_MOUNT_FIND || !o->u.custom.data) return ERROR_INVALID_HANDLE;
+    if (!o || o->u.custom.kind != KIND_VOL_MOUNT_FIND ||
+        o->u.custom.destroy != vol_mount_find_destroy || !o->u.custom.data)
+        return ERROR_INVALID_HANDLE;
     auto *st = (VolMountFindCtx *)o->u.custom.data;
     tt::ScopedLock lk(g_dosdev_lock);
     if (st->idx >= st->items.size()) return ERROR_NO_MORE_FILES;

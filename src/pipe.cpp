@@ -39,6 +39,7 @@
 #include <time.h>
 #include <limits.h>
 #include <unistd.h>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -202,6 +203,7 @@ struct tt_pipe {
     size_t left_size() const { return left.size() - loff; }
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
+    std::map<std::pair<DWORD, std::string>, std::vector<uint8_t>> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
 };
 
 namespace {
@@ -449,6 +451,35 @@ void tt_pipe_release(tt_object *o)
     if (p->listen_fd >= 0) close(p->listen_fd);
     if (p->n) ns_release(p->n);
     delete p;
+}
+
+bool tt_pipe_set_attr(tt_object *o, DWORD attr_type, const std::string &name,
+                      const uint8_t *val, size_t val_len)
+{
+    if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return false;
+    tt_pipe *p = o->u.file.pipe;
+    auto key = std::make_pair(attr_type, name);
+    tt::ScopedLock lk(p->rl);
+    if (val_len == 0) {
+        p->attrs.erase(key);
+        return true;
+    }
+    if (!p->attrs.count(key) && p->attrs.size() >= 256u) return false;
+    p->attrs[std::move(key)].assign(val, val + val_len);
+    return true;
+}
+
+bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
+                      std::vector<uint8_t> &out)
+{
+    if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return false;
+    tt_pipe *p = o->u.file.pipe;
+    auto key = std::make_pair(attr_type, name);
+    tt::ScopedLock lk(p->rl);
+    auto it = p->attrs.find(key);
+    if (it == p->attrs.end()) return false;
+    out = it->second;
+    return true;
 }
 
 /* ================================================================== server */

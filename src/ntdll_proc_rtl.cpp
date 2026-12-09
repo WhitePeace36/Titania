@@ -716,20 +716,33 @@ static WINAPI NTSTATUS tt_RtlCancelTimer(HANDLE queue, HANDLE timer)
 namespace {
 
 typedef NTSTATUS (WINAPI *SECURE_MEM_CB)(void *, SIZE_T);
+typedef BOOLEAN  (WINAPI *SECURE_MEM_BOOL_CB)(void *, SIZE_T);
+struct SecureMemCbEntry {
+    void *cb;
+    bool returns_boolean;
+};
 pthread_mutex_t g_sec_mem_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<SECURE_MEM_CB> g_sec_mem_cbs;
+std::vector<SecureMemCbEntry> g_sec_mem_cbs;
 
 } // namespace
 
-static WINAPI NTSTATUS tt_RtlRegisterSecureMemoryCacheCallback(SECURE_MEM_CB callback)
+NTSTATUS tt_secure_mem_cache_register(void *callback, bool returns_boolean)
 {
     if (!callback) return ST_INVALID_PARAMETER;
     tt::ScopedLock l(g_sec_mem_lock);
-    for (SECURE_MEM_CB existing : g_sec_mem_cbs) {
-        if (existing == callback) return ST_SUCCESS;
+    for (SecureMemCbEntry &existing : g_sec_mem_cbs) {
+        if (existing.cb == callback) {
+            existing.returns_boolean = returns_boolean;
+            return ST_SUCCESS;
+        }
     }
-    g_sec_mem_cbs.push_back(callback);
+    g_sec_mem_cbs.push_back({ callback, returns_boolean });
     return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlRegisterSecureMemoryCacheCallback(SECURE_MEM_CB callback)
+{
+    return tt_secure_mem_cache_register((void *)callback, false);
 }
 
 bool tt_secure_mem_cache_deregister(void *callback)
@@ -737,7 +750,7 @@ bool tt_secure_mem_cache_deregister(void *callback)
     if (!callback) return false;
     tt::ScopedLock l(g_sec_mem_lock);
     for (auto it = g_sec_mem_cbs.begin(); it != g_sec_mem_cbs.end(); ++it) {
-        if ((void *)*it == callback) {
+        if (it->cb == callback) {
             g_sec_mem_cbs.erase(it);
             return true;
         }
@@ -747,20 +760,29 @@ bool tt_secure_mem_cache_deregister(void *callback)
 
 static WINAPI BOOLEAN tt_RtlFlushSecureMemoryCache(void *addr, SIZE_T len)
 {
-    std::vector<SECURE_MEM_CB> snap;
+    std::vector<SecureMemCbEntry> snap;
     {
         tt::ScopedLock l(g_sec_mem_lock);
         snap = g_sec_mem_cbs;
     }
     if (snap.empty()) return FALSE;
     bool any_flushed = false;
-    for (SECURE_MEM_CB cb : snap) {
-        NTSTATUS r = ST_UNSUCCESSFUL;
-        {
-            tt::AppCall app;
-            r = cb(addr, len);
+    for (const SecureMemCbEntry &entry : snap) {
+        if (entry.returns_boolean) {
+            BOOLEAN ok = FALSE;
+            {
+                tt::AppCall app;
+                ok = ((SECURE_MEM_BOOL_CB)entry.cb)(addr, len);
+            }
+            if (ok != 0) any_flushed = true;
+        } else {
+            NTSTATUS r = ST_UNSUCCESSFUL;
+            {
+                tt::AppCall app;
+                r = ((SECURE_MEM_CB)entry.cb)(addr, len);
+            }
+            if (r >= 0) any_flushed = true; /* NT_SUCCESS(r) */
         }
-        if (r >= 0) any_flushed = true; /* NT_SUCCESS(r) */
     }
     return any_flushed ? TRUE : FALSE;
 }

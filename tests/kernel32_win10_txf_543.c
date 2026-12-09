@@ -130,18 +130,18 @@ typedef BOOL    (WINAPI *PFN_CancelWake)(HANDLE);
 typedef BOOL    (WINAPI *PFN_CloseSysH)(HANDLE);
 typedef BOOL    (WINAPI *PFN_CreateJobSet)(ULONG, JOB_SET_ARRAY_T *, ULONG);
 typedef HANDLE  (WINAPI *PFN_CreateKThread)(LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE, LPVOID, DWORD, LPDWORD);
-typedef BOOL    (WINAPI *PFN_CreateProcIntSec)(HANDLE, LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *, HANDLE *);
+typedef BOOL    (WINAPI *PFN_CreateProcIntSec)(void);
 typedef BOOL    (WINAPI *PFN_GetUmPolicy)(LPDWORD);
 typedef BOOL    (WINAPI *PFN_SetUmPolicy)(DWORD);
 typedef void    (WINAPI *PFN_ThkVoid)(void);
-typedef UINT64  (WINAPI *PFN_NumaQueryNode)(ULONG, const ULONG_PTR *, ULONG_PTR *, ULONG);
-typedef HANDLE  (WINAPI *PFN_OpenDataFile)(LPCWSTR, DWORD);
+typedef UINT64  (WINAPI *PFN_NumaQueryNode)(ULONG, const ULONG_PTR *, ULONG_PTR *, SIZE_T);
+typedef HANDLE  (WINAPI *PFN_OpenDataFile)(HANDLE, DWORD);
 typedef BOOL    (WINAPI *PFN_PrivMoveIdW)(LPCWSTR, LPCWSTR, DWORD);
 typedef BOOL    (WINAPI *PFN_ReplacePart)(LPWSTR, LPWSTR, ULONG);
 typedef BOOL    (WINAPI *PFN_SetMsgWait)(HANDLE, ULONG);
 typedef BOOL    (WINAPI *PFN_SetPipeAttr)(HANDLE, DWORD, LPSTR, PVOID, SIZE_T);
 typedef HANDLE  (WINAPI *PFN_SetTimerQ)(HANDLE, WAITORTIMERCALLBACK, PVOID, DWORD, DWORD, BOOL);
-typedef void    (WINAPI *PFN_DebugOut)(LPCSTR);
+typedef void    (__cdecl *PFN_DebugOut)(DWORD, LPCSTR, ...);
 typedef void    (__cdecl *PFN_DebugPrintf)(LPCSTR, ...);
 typedef int     (__cdecl *PFN_dprintf)(LPCSTR, ...);
 
@@ -189,6 +189,14 @@ static BOOLEAN WINAPI my_sec_mem_cb(PVOID addr, SIZE_T range)
     return TRUE;
 }
 
+static volatile int g_sec_cb_false_hits;
+static BOOLEAN WINAPI my_sec_mem_cb_false(PVOID addr, SIZE_T range)
+{
+    (void)addr; (void)range;
+    g_sec_cb_false_hits++;
+    return FALSE;
+}
+
 static void test_secure_mem_cache(void)
 {
     printf("2. AddSecureMemoryCacheCallback / RemoveSecureMemoryCacheCallback\n");
@@ -205,16 +213,25 @@ static void test_secure_mem_cache(void)
     SetLastError(0);
     CHECK(!pRem(my_sec_mem_cb) && GetLastError() == ERROR_INVALID_PARAMETER, "Remove(unregistered)");
 
+    /* M3: BOOLEAN callback returning FALSE must make RtlFlushSecureMemoryCache return FALSE */
+    g_sec_cb_false_hits = 0;
+    CHECK(pAdd(my_sec_mem_cb_false), "Add(false cb)");
+    CHECK(pFlush((PVOID)0x10000, 0x1000) == FALSE, "Flush with FALSE-returning BOOLEAN cb -> FALSE");
+    CHECK(g_sec_cb_false_hits == 1, "false cb invoked once");
+
+    /* Register TRUE-returning BOOLEAN cb -> RtlFlushSecureMemoryCache returns TRUE */
     g_sec_cb_hits = 0;
     CHECK(pAdd(my_sec_mem_cb), "Add(cb)");
-    CHECK(pFlush((PVOID)0x10000, 0x2000), "RtlFlushSecureMemoryCache should invoke cb");
-    CHECK(g_sec_cb_hits == 1 && g_sec_cb_last_len == 0x2000, "cb hits=%d len=%zu", g_sec_cb_hits, (size_t)g_sec_cb_last_len);
+    CHECK(pFlush((PVOID)0x10000, 0x2000) == TRUE, "RtlFlushSecureMemoryCache should invoke cb and return TRUE");
+    CHECK(g_sec_cb_hits == 1 && g_sec_cb_last_len == 0x2000 && g_sec_cb_false_hits == 2,
+          "cb hits=%d len=%zu false_hits=%d", g_sec_cb_hits, (size_t)g_sec_cb_last_len, g_sec_cb_false_hits);
 
+    CHECK(pRem(my_sec_mem_cb_false), "Remove(false cb)");
     CHECK(pRem(my_sec_mem_cb), "Remove(cb)");
     CHECK(!pRem(my_sec_mem_cb) && GetLastError() == ERROR_INVALID_PARAMETER, "Remove(cb) twice");
 
     g_sec_cb_hits = 0;
-    pFlush((PVOID)0x10000, 0x3000);
+    CHECK(pFlush((PVOID)0x10000, 0x3000) == FALSE, "removed cb -> FALSE");
     CHECK(g_sec_cb_hits == 0, "removed cb must not be called");
 }
 
@@ -441,7 +458,38 @@ static void test_thread_profiling(void)
     CHECK(pDis(NULL) == ERROR_INVALID_HANDLE, "Disable NULL");
     CHECK(GetLastError() == LAST_ERR_SENTINEL, "invalid calls preserved LastError");
 
-    /* Real enable + query + read + disable lifecycle */
+    /* M2: read-only thread handles MUST NOT be allowed to enable profiling */
+    HANDLE hRoTh = OpenThread(THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+    if (hRoTh) {
+        HANDLE hTmp = NULL;
+        CHECK(pEn(hRoTh, 1, 0, &hTmp) == ERROR_ACCESS_DENIED && hTmp == NULL,
+              "M2: EnableThreadProfiling rejects THREAD_QUERY_INFORMATION-only handle");
+        CloseHandle(hRoTh);
+    }
+    HANDLE hRoLim = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+    if (hRoLim) {
+        HANDLE hTmp = NULL;
+        CHECK(pEn(hRoLim, 1, 0, &hTmp) == ERROR_ACCESS_DENIED && hTmp == NULL,
+              "M2: EnableThreadProfiling rejects THREAD_QUERY_LIMITED_INFORMATION-only handle");
+        CloseHandle(hRoLim);
+    }
+
+    /* Minor 1: EnableThreadProfiling(Flags=0, hw=0x1) does not populate dispatch CycleTime */
+    HANDLE hNoDisp = NULL;
+    CHECK(pEn(GetCurrentThread(), 0, 0x1, &hNoDisp) == ERROR_SUCCESS && hNoDisp != NULL,
+          "EnableThreadProfiling(Flags=0, hw=1)");
+    if (hNoDisp) {
+        PERF_DATA_T pd0;
+        memset(&pd0, 0, sizeof(pd0));
+        pd0.Size = sizeof(pd0);
+        pd0.Version = 1;
+        CHECK(pRd(hNoDisp, 3, &pd0) == ERROR_SUCCESS && pd0.CycleTime == 0 &&
+              pd0.ContextSwitchCount == 0 && pd0.HwCountersCount == 1,
+              "Flags=0 suppresses dispatch metrics while keeping HW counters");
+        CHECK(pDis(hNoDisp) == ERROR_SUCCESS, "Disable Flags=0 handle");
+    }
+
+    /* Real enable + query + read + protected-close + disable lifecycle */
     CHECK(pEn(GetCurrentThread(), 1, 0x5 /* 2 hw counters: bit 0 and bit 2 */, &hProf) == ERROR_SUCCESS && hProf != NULL,
           "EnableThreadProfiling");
     CHECK(GetLastError() == LAST_ERR_SENTINEL, "Enable preserved LastError");
@@ -486,6 +534,14 @@ static void test_thread_profiling(void)
     CHECK(pRd(hProf, 1, &pd2) == ERROR_SUCCESS && pd2.CycleTime > c1 && pd2.HwCountersCount == 0,
           "Read #2 monotonic CycleTime");
 
+    /* M1: HANDLE_FLAG_PROTECT_FROM_CLOSE prevents DisableThreadProfiling without corrupting live session */
+    if (SetHandleInformation(hProf, HANDLE_FLAG_PROTECT_FROM_CLOSE, HANDLE_FLAG_PROTECT_FROM_CLOSE)) {
+        CHECK(pDis(hProf) == ERROR_INVALID_HANDLE, "M1: Disable on protected handle fails");
+        CHECK(pQry(GetCurrentThread(), &enabled) == ERROR_SUCCESS && enabled == TRUE,
+              "M1: session stays active after failed protected Disable");
+        SetHandleInformation(hProf, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+    }
+    SetLastError(LAST_ERR_SENTINEL);
     CHECK(pDis(hProf) == ERROR_SUCCESS, "DisableThreadProfiling");
     CHECK(pDis(hProf) == ERROR_INVALID_HANDLE, "Disable twice");
     CHECK(pQry(GetCurrentThread(), &enabled) == ERROR_SUCCESS && enabled == FALSE, "Query after Disable");
@@ -609,6 +665,13 @@ static void test_mapping_volmount_bw_shortname_ums(void)
         CHECK(pSetBw(hf, 50, 16384, TRUE, &xfer, &outs) && xfer >= 4096 && outs >= 1, "SetFileBandwidthReservation");
         CHECK(pGetBw(hf, &per, &bpp, &disc, &xfer, &outs) && per == 50 && bpp == 16384 && disc == TRUE,
               "stored GetFileBandwidthReservation");
+        /* C1 regression: near-UINT32_MAX bytes_per_period must not wrap to xfer=0 / SIGFPE */
+        CHECK(pSetBw(hf, 100, 0xFFFFFFFFu, FALSE, &xfer, &outs) && xfer == 65536u && outs == 64u,
+              "C1: SetFileBandwidthReservation(0xFFFFFFFF) xfer=%lu outs=%lu", (unsigned long)xfer, (unsigned long)outs);
+        CHECK(pSetBw(hf, 100, 0xFFFFF001u, FALSE, &xfer, &outs) && xfer == 65536u && outs == 64u,
+              "C1: SetFileBandwidthReservation(0xFFFFF001)");
+        CHECK(pSetBw(hf, 100, 0xFFFF0002u, FALSE, &xfer, &outs) && xfer == 65536u && outs == 64u,
+              "C1: SetFileBandwidthReservation(0xFFFF0002)");
         CHECK(pSetBw(hf, 0, 0, FALSE, &xfer, &outs), "clear bandwidth reservation");
         CHECK(pGetBw(hf, &per, &bpp, &disc, &xfer, &outs) && per == 0 && bpp == 0, "cleared GetFileBandwidthReservation");
         SetLastError(0);
@@ -626,13 +689,20 @@ static void test_mapping_volmount_bw_shortname_ums(void)
         SetLastError(0);
         CHECK(!pSsnW(hf, (LPCWSTR)0x1234) && GetLastError() == ERROR_NOACCESS, "SetFileShortNameW bad ptr");
 
-        /* Read-only handle denied for SetFileShortName */
+        /* Read-only and write-without-DELETE handles denied for SetFileShortName */
         HANDLE hro = CreateFileW(fpathW, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hro != INVALID_HANDLE_VALUE) {
             SetLastError(0);
             CHECK(!pSsnW(hro, L"RO~1.DAT") && GetLastError() == ERROR_ACCESS_DENIED, "SetFileShortNameW RO denied");
             CloseHandle(hro);
+        }
+        HANDLE hwo = CreateFileW(fpathW, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hwo != INVALID_HANDLE_VALUE) {
+            SetLastError(0);
+            CHECK(!pSsnW(hwo, L"WO~1.DAT") && GetLastError() == ERROR_ACCESS_DENIED, "SetFileShortNameW WRITE-without-DELETE denied");
+            CloseHandle(hwo);
         }
         CloseHandle(hf);
     }
@@ -738,18 +808,9 @@ static void test_undocumented_19(void)
     SetLastError(0);
     CHECK(pKThread(NULL, 0, NULL, NULL, 0, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "CreateKernelThread(NULL)");
 
-    /* CreateProcessInternalWSecure */
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
-    memset(&pi, 0, sizeof(pi));
-    HANDLE newTok = (HANDLE)(uintptr_t)0x1234;
+    /* M4: CreateProcessInternalWSecure@0 */
     SetLastError(0);
-    CHECK(!pCpiSec((HANDLE)(uintptr_t)0xDEAD, L"Z:\\nonexistent_k32_1.exe", NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi, &newTok) &&
-          GetLastError() == ERROR_INVALID_HANDLE && newTok == NULL, "CreateProcessInternalWSecure bad token");
-    SetLastError(0);
-    CHECK(!pCpiSec(NULL, L"Z:\\nonexistent_k32_1.exe", NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi, (HANDLE *)0x1234) &&
-          GetLastError() == ERROR_NOACCESS, "CreateProcessInternalWSecure bad new_token ptr");
+    CHECK(!pCpiSec() && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED, "CreateProcessInternalWSecure@0");
 
     /* Get/SetProcessUserModeExceptionPolicy */
     DWORD pol = 0xDEADBEEFu;
@@ -778,19 +839,19 @@ static void test_undocumented_19(void)
     SetLastError(0);
     CHECK(pNumaQ(1, (const ULONG_PTR *)0x1234, outPages, sizeof(outPages)) == 0 && GetLastError() == ERROR_NOACCESS, "NumaQ bad ptr");
 
-    /* OpenDataFile + PrivMoveFileIdentityW */
+    /* OpenDataFile(HANDLE, DWORD) + PrivMoveFileIdentityW */
     WCHAR tmpDirW[MAX_PATH], df1[MAX_PATH], df2[MAX_PATH];
     GetTempPathW(MAX_PATH, tmpDirW);
     swprintf(df1, MAX_PATH, L"%sk32_odf_%lu.bin", tmpDirW, (unsigned long)GetCurrentProcessId());
     swprintf(df2, MAX_PATH, L"%sk32_pmv_%lu.bin", tmpDirW, (unsigned long)GetCurrentProcessId());
     DeleteFileW(df1); DeleteFileW(df2);
-    HANDLE hf = CreateFileW(df1, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE hf = CreateFileW(df1, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD bw = 0;
     WriteFile(hf, "DATA543", 7, &bw, NULL);
-    CloseHandle(hf);
+    SetFilePointer(hf, 0, NULL, FILE_BEGIN);
 
-    HANDLE hdf = pOpenData(df1, 0);
-    CHECK(hdf != INVALID_HANDLE_VALUE, "OpenDataFile valid");
+    HANDLE hdf = pOpenData(hf, 0);
+    CHECK(hdf != INVALID_HANDLE_VALUE && hdf != hf, "OpenDataFile(valid file handle)");
     if (hdf != INVALID_HANDLE_VALUE) {
         char buf[16] = { 0 };
         DWORD br = 0;
@@ -798,9 +859,14 @@ static void test_undocumented_19(void)
         CloseHandle(hdf);
     }
     SetLastError(0);
-    CHECK(pOpenData(df1, 1) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER, "OpenDataFile reserved!=0");
+    CHECK(pOpenData(hf, 1) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER, "OpenDataFile unused!=0");
+    CloseHandle(hf);
     SetLastError(0);
-    CHECK(pOpenData((LPCWSTR)0x1234, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_NOACCESS, "OpenDataFile bad ptr");
+    CHECK(pOpenData(INVALID_HANDLE_VALUE, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE, "OpenDataFile bad handle");
+    HANDLE hEv2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SetLastError(0);
+    CHECK(pOpenData(hEv2, 0) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_HANDLE, "OpenDataFile non-file handle");
+    CloseHandle(hEv2);
 
     CHECK(pPrivMove(df1, df2, 1 /* MOVEFILE_REPLACE_EXISTING */), "PrivMoveFileIdentityW");
     CHECK(GetFileAttributesW(df1) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(df2) != INVALID_FILE_ATTRIBUTES,
@@ -836,6 +902,13 @@ static void test_undocumented_19(void)
         SetLastError(0);
         CHECK(!pPipeAttr(hp, 0, "BadVal", (PVOID)0x1234, 8) && GetLastError() == ERROR_NOACCESS, "bad attr val ptr");
         CloseHandle(hp);
+        /* M6: recreate pipe after close (handle/object slot reuse) — attributes cleanly owned by tt_pipe */
+        HANDLE hp2 = CreateNamedPipeW(pipeName, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, NULL);
+        CHECK(hp2 != INVALID_HANDLE_VALUE, "M6: recreate pipe after close");
+        if (hp2 != INVALID_HANDLE_VALUE) {
+            CHECK(pPipeAttr(hp2, 0, "FreshAttr", (PVOID)val, sizeof(val)), "M6: set attr on recreated pipe");
+            CloseHandle(hp2);
+        }
     }
     SetLastError(0);
     CHECK(!pPipeAttr(INVALID_HANDLE_VALUE, 0, "X", NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE, "bad pipe handle");
@@ -859,11 +932,11 @@ static void test_undocumented_19(void)
         CloseHandle(hTev);
     }
 
-    /* _DebugOut, _DebugPrintf, dprintf (LastError preserved + safe bad ptrs) */
+    /* _DebugOut (cdecl varargs), _DebugPrintf, dprintf (LastError preserved + safe bad ptrs) */
     SetLastError(LAST_ERR_SENTINEL);
-    pDbgOut("k32-1 debug out test\n");
-    pDbgOut(NULL);
-    pDbgOut((LPCSTR)0x1234);
+    pDbgOut(0, "k32-1 debug out %d %s\n", 543, "ok");
+    pDbgOut(0, NULL);
+    pDbgOut(0, (LPCSTR)0x1234);
     pDbgPrf("k32-1 debug printf %d %s\n", 543, "ok");
     pDbgPrf(NULL);
     pDbgPrf((LPCSTR)0x1234);
@@ -895,9 +968,9 @@ static void test_i386_abi_stack(void)
     CHECK(abi32_esp_drift(GetProcAddress(g_k32, "_DebugPrintf"), a_dp, 3, 12, NULL) == 0, "i386 _DebugPrintf cdecl drift");
     CHECK(abi32_esp_drift(GetProcAddress(g_k32, "dprintf"), a_dp, 3, 12, NULL) == 0, "i386 dprintf cdecl drift");
 
-    /* _DebugOut@4 (stdcall) */
-    unsigned a_do[1] = { (unsigned)(uintptr_t)"i386 _DebugOut\n" };
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "_DebugOut"), a_do, 1, 0, NULL) == 0, "i386 _DebugOut@4 drift");
+    /* M5: _DebugOut (cdecl varargs: caller pops 4 words = 16 bytes) */
+    unsigned a_do[4] = { 0u, (unsigned)(uintptr_t)fmt, 543u, (unsigned)(uintptr_t)"ok" };
+    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "_DebugOut"), a_do, 4, 16, NULL) == 0, "i386 _DebugOut cdecl drift");
 
     /* SetFileBandwidthReservation@24 (6 words) */
     unsigned a_bw[6] = { 0, 0, 0, 0, 0, 0 };
@@ -909,10 +982,9 @@ static void test_i386_abi_stack(void)
     CHECK(abi32_esp_drift(GetProcAddress(g_k32, "CopyFileTransactedW"), a_cp, 7, 0, &eax) == 0 && eax == 0,
           "i386 CopyFileTransactedW@28 drift");
 
-    /* CreateProcessInternalWSecure@48 (12 words) */
-    unsigned a_cpis[12] = { 0xDEAD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "CreateProcessInternalWSecure"), a_cpis, 12, 0, &eax) == 0 && eax == 0,
-          "i386 CreateProcessInternalWSecure@48 drift");
+    /* M4: CreateProcessInternalWSecure@0 (0 words) */
+    CHECK(abi32_esp_drift(GetProcAddress(g_k32, "CreateProcessInternalWSecure"), NULL, 0, 0, &eax) == 0 && eax == 0,
+          "i386 CreateProcessInternalWSecure@0 drift");
 }
 #endif
 

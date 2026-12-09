@@ -38,8 +38,11 @@
 #include <vector>
 
 extern int tt_ktm_tx_state(HANDLE h);
+extern NTSTATUS tt_secure_mem_cache_register(void *callback, bool returns_boolean);
 extern bool tt_secure_mem_cache_deregister(void *callback);
 extern DWORD tt_vol_mount_find_take(HANDLE h, DWORD (*accept)(const std::string &item, void *ctx), void *ctx);
+extern bool tt_pipe_set_attr(tt_object *o, DWORD attr_type, const std::string &name,
+                             const uint8_t *val, size_t val_len);
 
 namespace {
 
@@ -51,6 +54,7 @@ constexpr DWORD ERR_NOT_ENOUGH_MEMORY           = 8u;
 constexpr DWORD ERR_BAD_LENGTH                  = 24u;
 constexpr DWORD ERR_NOT_SUPPORTED               = 50u;
 constexpr DWORD ERR_INVALID_PARAMETER           = 87u;
+constexpr DWORD ERR_CALL_NOT_IMPLEMENTED        = 120u;
 constexpr DWORD ERR_INSUFFICIENT_BUFFER         = 122u;
 constexpr DWORD ERR_ALREADY_EXISTS              = 183u;
 constexpr DWORD ERR_MORE_DATA                   = 234u;
@@ -109,7 +113,7 @@ static bool probe_copy_wstr(const WCHAR *src, std::u16string &out, size_t max_ch
     out.clear();
     if (!src) return false;
     size_t len = 0;
-    if (!tt_safe_strnlen(src, sizeof(WCHAR), max_chars, &len)) return false;
+    if (!tt_safe_cwcsnlen(src, max_chars, &len)) return false;
     out.resize(len);
     if (len) memcpy(&out[0], src, len * sizeof(WCHAR));
     return true;
@@ -120,7 +124,7 @@ static bool probe_copy_astr(const char *src, std::string &out, size_t max_chars 
     out.clear();
     if (!src) return false;
     size_t len = 0;
-    if (!tt_safe_strnlen(src, 1, max_chars, &len)) return false;
+    if (!tt_safe_cstrnlen(src, max_chars, &len)) return false;
     out.resize(len);
     if (len) memcpy(&out[0], src, len);
     return true;
@@ -198,13 +202,7 @@ static WINAPI BOOL tt_AddSecureMemoryCacheCallback(PSECURE_MEMORY_CACHE_CALLBACK
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    static void *s_reg;
-    auto reg = ntdll_fn<NTSTATUS (WINAPI *)(void *)>(&s_reg, "RtlRegisterSecureMemoryCacheCallback");
-    if (!reg) {
-        tt_set_last_error(ERR_NOT_SUPPORTED);
-        return FALSE;
-    }
-    NTSTATUS st = reg((void *)cb);
+    NTSTATUS st = tt_secure_mem_cache_register((void *)cb, true);
     if (st < 0) {
         tt_set_last_error(ntstatus_to_win32(st));
         return FALSE;
@@ -641,19 +639,24 @@ static uint64_t current_thread_csw()
     return 0;
 }
 
+static void thread_prof_last_close(void *p)
+{
+    auto *s = (ThreadProfSession *)p;
+    if (!s) return;
+    tt::ScopedLock lk(g_prof_lock);
+    if (s->active) {
+        auto it = g_prof_by_tid.find(s->tid);
+        if (it != g_prof_by_tid.end() && it->second == s)
+            g_prof_by_tid.erase(it);
+        s->active = false;
+    }
+}
+
 static void thread_prof_destroy(void *p)
 {
     auto *s = (ThreadProfSession *)p;
     if (!s) return;
-    {
-        tt::ScopedLock lk(g_prof_lock);
-        if (s->active) {
-            auto it = g_prof_by_tid.find(s->tid);
-            if (it != g_prof_by_tid.end() && it->second == s)
-                g_prof_by_tid.erase(it);
-            s->active = false;
-        }
-    }
+    thread_prof_last_close(s);
     delete s;
 }
 
@@ -667,7 +670,8 @@ static WINAPI DWORD tt_EnableThreadProfiling(HANDLE thread_handle, DWORD flags,
     if (hw_counters & ~0xFFFFull) return ERR_INVALID_PARAMETER;
 
     DWORD tid = 0, err = 0;
-    if (!resolve_thread_tid(thread_handle, 0x0060u | 0x0800u, &tid, &err)) return err;
+    /* Enabling profiling mutates thread state: require THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION. */
+    if (!resolve_thread_tid(thread_handle, 0x0020u | 0x0400u, &tid, &err)) return err;
 
     auto *sess = new ThreadProfSession{};
     sess->tid = tid;
@@ -694,6 +698,7 @@ static WINAPI DWORD tt_EnableThreadProfiling(HANDLE thread_handle, DWORD flags,
     o->u.custom.kind = KIND_THREAD_PROF;
     o->u.custom.data = sess;
     o->u.custom.destroy = thread_prof_destroy;
+    o->u.custom.last_close = thread_prof_last_close;
     HANDLE h = tt_handle_alloc(o);
     if (!h) {
         tt_object_release(o);
@@ -711,18 +716,12 @@ static WINAPI DWORD tt_DisableThreadProfiling(HANDLE perf_data_handle)
     tt::Ref o = tt::handle(perf_data_handle, TT_OBJ_CUSTOM);
     if (!o || o->u.custom.kind != KIND_THREAD_PROF || o->u.custom.destroy != thread_prof_destroy || !o->u.custom.data)
         return ERR_INVALID_HANDLE;
-    auto *sess = (ThreadProfSession *)o->u.custom.data;
-    {
-        tt::ScopedLock lk(g_prof_lock);
-        if (sess->active) {
-            auto it = g_prof_by_tid.find(sess->tid);
-            if (it != g_prof_by_tid.end() && it->second == sess)
-                g_prof_by_tid.erase(it);
-            sess->active = false;
-        }
-    }
-    o = tt::Ref();
-    return tt_handle_close(perf_data_handle) ? ERR_SUCCESS : ERR_INVALID_HANDLE;
+    /* Close atomically while holding o so concurrent handle reuse or HANDLE_FLAG_PROTECT_FROM_CLOSE
+     * cannot close an unrelated handle or tear down a still-live session. */
+    if (!tt_handle_close_if(perf_data_handle, o.get()))
+        return ERR_INVALID_HANDLE;
+    thread_prof_last_close(o->u.custom.data);
+    return ERR_SUCCESS;
 }
 
 static WINAPI DWORD tt_QueryThreadProfiling(HANDLE thread_handle, BOOLEAN *enabled)
@@ -776,6 +775,7 @@ static WINAPI DWORD tt_ReadThreadProfilingData(HANDLE perf_data_handle, DWORD fl
     uint64_t hw_mask = 0;
     DWORD target_tid = 0;
     uint64_t start_csw = 0;
+    bool dispatch_enabled = false;
     {
         tt::ScopedLock lk(g_prof_lock);
         if (!sess->active) return ERR_INVALID_HANDLE;
@@ -783,7 +783,8 @@ static WINAPI DWORD tt_ReadThreadProfilingData(HANDLE perf_data_handle, DWORD fl
         hw_mask = sess->hw_counters;
         target_tid = sess->tid;
         start_csw = sess->start_csw;
-        if (flags & READ_PROF_DISPATCH_) {
+        dispatch_enabled = (sess->flags & 0x1u /* THREAD_PROFILING_FLAG_DISPATCH */) != 0;
+        if ((flags & READ_PROF_DISPATCH_) && dispatch_enabled) {
             uint64_t cyc = elapsed_ns * 2ull;
             if (cyc <= sess->last_cycles) cyc = sess->last_cycles + 1ull;
             sess->last_cycles = cyc;
@@ -791,7 +792,7 @@ static WINAPI DWORD tt_ReadThreadProfilingData(HANDLE perf_data_handle, DWORD fl
         }
     }
 
-    if (flags & READ_PROF_DISPATCH_) {
+    if ((flags & READ_PROF_DISPATCH_) && dispatch_enabled) {
         if (target_tid == current_tid()) {
             uint64_t cur_csw = current_thread_csw();
             out.ContextSwitchCount = (cur_csw >= start_csw) ? (DWORD)(cur_csw - start_csw) : 0u;
@@ -1011,11 +1012,11 @@ static WINAPI BOOL tt_SetFileBandwidthReservation(HANDLE file, DWORD period_ms, 
         tt::ScopedLock lk(g_file_meta_lock);
         g_bw_res.erase(key);
     } else {
-        /* Page-aligned transfer unit up to 64 KiB, outstanding count 1..64. */
-        DWORD aligned = (bytes_per_period <= 4096u) ? 4096u
-                      : std::min<DWORD>(65536u, (bytes_per_period + 4095u) & ~4095u);
-        xfer = aligned;
-        outs = std::clamp<DWORD>((bytes_per_period + xfer - 1u) / xfer, 1u, 64u);
+        /* Page-aligned transfer unit up to 64 KiB, outstanding count 1..64 (uint64_t avoids 32-bit overflow). */
+        uint64_t bpp = bytes_per_period;
+        xfer = (bpp <= 4096ull) ? 4096u
+             : (DWORD)std::min<uint64_t>(65536ull, (bpp + 4095ull) & ~4095ull);
+        outs = (DWORD)std::clamp<uint64_t>((bpp + xfer - 1ull) / xfer, 1ull, 64ull);
         BandwidthReservation r{ period_ms, bytes_per_period, discardable ? TRUE : FALSE, xfer, outs };
         tt::ScopedLock lk(g_file_meta_lock);
         g_bw_res[key] = r;
@@ -1086,6 +1087,29 @@ static bool is_valid_8dot3_short_name(const std::u16string &s)
     return true;
 }
 
+static BOOL set_file_short_name_impl(HANDLE file, const std::u16string &sn)
+{
+    FileInodeKey key{};
+    DWORD err = 0;
+    if (!file_handle_inode(file, &key, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    DWORD granted = tt_handle_access(file);
+    if (granted && !(granted & (0x00010000u /* DELETE */ | 0x10000000u /* GENERIC_ALL */))) {
+        tt_set_last_error(ERR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (!is_valid_8dot3_short_name(sn)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_file_meta_lock);
+    if (sn.empty()) g_short_names.erase(key);
+    else g_short_names[key] = sn;
+    return TRUE;
+}
+
 static WINAPI BOOL tt_SetFileShortNameW(HANDLE file, LPCWSTR short_name)
 {
     if (!short_name) {
@@ -1097,25 +1121,7 @@ static WINAPI BOOL tt_SetFileShortNameW(HANDLE file, LPCWSTR short_name)
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
-    FileInodeKey key{};
-    DWORD err = 0;
-    if (!file_handle_inode(file, &key, &err)) {
-        tt_set_last_error(err);
-        return FALSE;
-    }
-    DWORD granted = tt_handle_access(file);
-    if (granted && !(granted & (0x00010000u /* DELETE */ | 0x40000000u | 0x10000000u | 0x00000002u))) {
-        tt_set_last_error(ERR_ACCESS_DENIED);
-        return FALSE;
-    }
-    if (!is_valid_8dot3_short_name(sn)) {
-        tt_set_last_error(ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    tt::ScopedLock lk(g_file_meta_lock);
-    if (sn.empty()) g_short_names.erase(key);
-    else g_short_names[key] = std::move(sn);
-    return TRUE;
+    return set_file_short_name_impl(file, sn);
 }
 
 static WINAPI BOOL tt_SetFileShortNameA(HANDLE file, LPCSTR short_name)
@@ -1129,8 +1135,12 @@ static WINAPI BOOL tt_SetFileShortNameA(HANDLE file, LPCSTR short_name)
         tt_set_last_error(ERR_NOACCESS);
         return FALSE;
     }
-    tt::A16 wn(sn.c_str());
-    return tt_SetFileShortNameW(file, wn.c_str());
+    tt::A16 wn(sn.c_str(), -1, tt_file_cp());
+    if (!wn.c_str()) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    return set_file_short_name_impl(file, std::u16string((const char16_t *)wn.c_str()));
 }
 
 /* ============================================================================
@@ -1231,28 +1241,10 @@ static WINAPI HANDLE tt_CreateKernelThread(void *sa, SIZE_T stack_size,
     return fn ? fn(sa, stack_size, start_addr, param, creation_flags, thread_id) : nullptr;
 }
 
-static WINAPI BOOL tt_CreateProcessInternalWSecure(HANDLE user_token, LPCWSTR app, LPWSTR cmdline,
-                                                   void *proc_attr, void *thread_attr, BOOL inherit,
-                                                   DWORD flags, void *env, LPCWSTR cur_dir,
-                                                   void *si, void *pi, HANDLE *new_token)
+static WINAPI BOOL tt_CreateProcessInternalWSecure(void)
 {
-    if (new_token) {
-        if (!probe_write(new_token, sizeof(*new_token))) {
-            tt_set_last_error(ERR_NOACCESS);
-            return FALSE;
-        }
-        *new_token = nullptr;
-    }
-    if (user_token && !is_pseudo_handle(user_token) && !tt::handle(user_token, 0)) {
-        tt_set_last_error(ERR_INVALID_HANDLE);
-        return FALSE;
-    }
-    static void *s_cpiw;
-    auto fn = k32_fn<BOOL (WINAPI *)(HANDLE, LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *,
-                                     LPCWSTR, void *, void *, HANDLE *)>(&s_cpiw, "CreateProcessInternalW");
-    return fn ? fn(user_token, app, cmdline, proc_attr, thread_attr, inherit, flags, env,
-                   cur_dir, si, pi, new_token)
-              : FALSE;
+    tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
 }
 
 static std::atomic<DWORD> g_um_exception_policy{ 1u /* PROCESS_CALLBACK_FILTER_ENABLED */ };
@@ -1285,7 +1277,7 @@ static WINAPI void tt_K32Thk1632Epilog(void) {}
 static WINAPI void tt_K32Thk1632Prolog(void) {}
 
 static WINAPI uint64_t tt_NumaVirtualQueryNode(ULONG num_ranges, const ULONG_PTR *range_list,
-                                               ULONG_PTR *virt_page_and_node, ULONG max_out_len)
+                                               ULONG_PTR *virt_page_and_node, SIZE_T max_out_len)
 {
     if (!num_ranges || num_ranges > 4096u || !range_list || !virt_page_and_node ||
         max_out_len < sizeof(ULONG_PTR)) {
@@ -1297,12 +1289,13 @@ static WINAPI uint64_t tt_NumaVirtualQueryNode(ULONG num_ranges, const ULONG_PTR
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return 0;
     }
-    if (!probe_read(range_list, in_bytes) || !probe_write(virt_page_and_node, max_out_len)) {
+    size_t max_entries = (size_t)max_out_len / sizeof(ULONG_PTR);
+    size_t count = std::min<size_t>((size_t)num_ranges, max_entries);
+    size_t out_bytes = count * sizeof(ULONG_PTR);
+    if (!probe_read(range_list, in_bytes) || !probe_write(virt_page_and_node, out_bytes)) {
         tt_set_last_error(ERR_NOACCESS);
         return 0;
     }
-    size_t max_entries = (size_t)max_out_len / sizeof(ULONG_PTR);
-    size_t count = std::min<size_t>((size_t)num_ranges, max_entries);
     for (size_t i = 0; i < count; i++) {
         ULONG_PTR va = 0;
         memcpy(&va, range_list + i, sizeof(va));
@@ -1313,24 +1306,32 @@ static WINAPI uint64_t tt_NumaVirtualQueryNode(ULONG num_ranges, const ULONG_PTR
     return (uint64_t)count;
 }
 
-static WINAPI HANDLE tt_OpenDataFile(LPCWSTR file_name, DWORD reserved)
+static WINAPI HANDLE tt_OpenDataFile(HANDLE file, DWORD unused)
 {
-    if (!file_name || reserved != 0) {
+    if (unused != 0) {
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-    std::u16string s_path;
-    if (!probe_copy_wstr(file_name, s_path)) {
-        tt_set_last_error(ERR_NOACCESS);
+    if (!file || file == INVALID_HANDLE_VALUE || is_pseudo_handle(file)) {
+        tt_set_last_error(ERR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
     }
-    static void *s_cf;
-    auto fn = k32_fn<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(
-        &s_cf, "CreateFileW");
-    return fn ? fn((const WCHAR *)s_path.c_str(), 0x80000000u /* GENERIC_READ */,
-                   0x1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */,
-                   0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr)
-              : INVALID_HANDLE_VALUE;
+    tt::Ref f = tt::handle(file, 0);
+    if (!f || f->type != TT_OBJ_FILE) {
+        tt_set_last_error(ERR_INVALID_HANDLE);
+        return INVALID_HANDLE_VALUE;
+    }
+    /* Allocate a new handle table entry directly on the file object (no host stack pointer
+     * passed to DuplicateHandle's tt_probe_write_range). */
+    DWORD granted = tt_handle_access(file);
+    __atomic_add_fetch(&f->refs, 1, __ATOMIC_ACQ_REL);
+    HANDLE dup = tt_handle_alloc_access(f.get(), granted);
+    if (!dup) {
+        tt_object_release(f.get());
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    return dup;
 }
 
 static WINAPI BOOL tt_PrivMoveFileIdentityW(LPCWSTR old_name, LPCWSTR new_name, DWORD flags)
@@ -1364,22 +1365,30 @@ static WINAPI BOOL tt_ReplacePartitionUnit(LPWSTR target_part, LPWSTR spare_part
         tt_set_last_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    UNICODE_STRING us_t{}, us_s{};
-    us_t.Length = (USHORT)(s_target.size() * sizeof(WCHAR));
-    us_t.MaximumLength = (USHORT)((s_target.size() + 1) * sizeof(WCHAR));
-    us_t.Buffer = target_part;
-    us_s.Length = (USHORT)(s_spare.size() * sizeof(WCHAR));
-    us_s.MaximumLength = (USHORT)((s_spare.size() + 1) * sizeof(WCHAR));
-    us_s.Buffer = spare_part;
+    /* Place UNICODE_STRING descriptors on the guest heap so NtReplacePartitionUnit's
+     * tt_probe_unicode_string (<= tt_probe_user_max()) never rejects a host stack address. */
+    UNICODE_STRING *us = (UNICODE_STRING *)tt_heap_alloc(2 * sizeof(UNICODE_STRING), true);
+    if (!us) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    us[0].Length = (USHORT)(s_target.size() * sizeof(WCHAR));
+    us[0].MaximumLength = (USHORT)((s_target.size() + 1) * sizeof(WCHAR));
+    us[0].Buffer = target_part;
+    us[1].Length = (USHORT)(s_spare.size() * sizeof(WCHAR));
+    us[1].MaximumLength = (USHORT)((s_spare.size() + 1) * sizeof(WCHAR));
+    us[1].Buffer = spare_part;
 
     static void *s_rpu;
     auto fn = ntdll_fn<NTSTATUS (WINAPI *)(const UNICODE_STRING *, const UNICODE_STRING *, ULONG)>(
         &s_rpu, "NtReplacePartitionUnit");
     if (!fn) {
+        tt_heap_free(us);
         tt_set_last_error(ERR_NOT_SUPPORTED);
         return FALSE;
     }
-    NTSTATUS st = fn(&us_t, &us_s, flags);
+    NTSTATUS st = fn(&us[0], &us[1], flags);
+    tt_heap_free(us);
     if (st < 0) {
         tt_set_last_error(ntstatus_to_win32(st));
         return FALSE;
@@ -1387,42 +1396,16 @@ static WINAPI BOOL tt_ReplacePartitionUnit(LPWSTR target_part, LPWSTR spare_part
     return TRUE;
 }
 
-static pthread_mutex_t g_mwi_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<HANDLE, ULONG> g_mwi_counts;
-
 static WINAPI BOOL tt_SetMessageWaitingIndicator(HANDLE msg_indicator, ULONG msg_count)
 {
+    (void)msg_count;
     if (!msg_indicator || msg_indicator == INVALID_HANDLE_VALUE || is_pseudo_handle(msg_indicator) ||
         !tt::handle(msg_indicator, 0)) {
         tt_set_last_error(ERR_INVALID_HANDLE);
         return FALSE;
     }
-    tt::ScopedLock lk(g_mwi_lock);
-    if (msg_count == 0) g_mwi_counts.erase(msg_indicator);
-    else g_mwi_counts[msg_indicator] = msg_count;
     return TRUE;
 }
-
-struct PipeAttrKey {
-    uint64_t pipe_id;
-    DWORD attr_type;
-    std::string name;
-    bool operator==(const PipeAttrKey &o) const {
-        return pipe_id == o.pipe_id && attr_type == o.attr_type && name == o.name;
-    }
-};
-
-struct PipeAttrHash {
-    size_t operator()(const PipeAttrKey &k) const {
-        size_t h = std::hash<uint64_t>{}(k.pipe_id);
-        h ^= std::hash<DWORD>{}(k.attr_type) * 0x9e3779b97f4a7c15ull;
-        h ^= std::hash<std::string>{}(k.name) + 0x517cc1b727220a95ull + (h << 6) + (h >> 2);
-        return h;
-    }
-};
-
-static pthread_mutex_t g_pipe_attr_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<PipeAttrKey, std::vector<uint8_t>, PipeAttrHash> g_pipe_attrs;
 
 static WINAPI BOOL tt_SetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR attr_name,
                                             void *attr_val, SIZE_T attr_val_len)
@@ -1467,10 +1450,10 @@ static WINAPI BOOL tt_SetNamedPipeAttribute(HANDLE pipe, DWORD attr_type, LPSTR 
         memcpy(val.data(), attr_val, (size_t)attr_val_len);
     }
 
-    PipeAttrKey key{ (uint64_t)(uintptr_t)f->u.file.pipe, attr_type, std::move(name) };
-    tt::ScopedLock lk(g_pipe_attr_lock);
-    if (attr_val_len == 0) g_pipe_attrs.erase(key);
-    else g_pipe_attrs[std::move(key)] = std::move(val);
+    if (!tt_pipe_set_attr(f.get(), attr_type, name, val.data(), val.size())) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -1494,15 +1477,18 @@ static WINAPI HANDLE tt_SetTimerQueueTimer(HANDLE timer_queue, void *callback, v
     return timer;
 }
 
-static WINAPI void tt__DebugOut(LPCSTR str)
+static CDECL void tt__DebugOut(DWORD flags, LPCSTR fmt, ...)
 {
     SaveLastError save_le;
-    if (!str) return;
-    std::string s;
-    if (!probe_copy_astr(str, s, 4096)) return;
-    static void *s_ods;
-    auto fn = k32_fn<void (WINAPI *)(LPCSTR)>(&s_ods, "OutputDebugStringA");
-    if (fn) fn(s.c_str());
+    (void)flags;
+    if (!fmt) return;
+    static void *s_vdp;
+    auto fn = ntdll_fn<ULONG (WINAPI *)(ULONG, ULONG, LPCSTR, void *)>(&s_vdp, "vDbgPrintEx");
+    if (!fn) return;
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    fn(~0u, 0u, fmt, (void *)ap);
+    tt_va_end(ap);
 }
 
 static CDECL void tt__DebugPrintf(LPCSTR fmt, ...)
