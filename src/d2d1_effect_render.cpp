@@ -293,18 +293,21 @@ struct Graph {
     HRESULT build(Effect *root, Device *dev, std::vector<Override> *given = nullptr)
     {
         /* with a stack of its own: graphs can be deeper than the thread's */
-        struct Step { Effect *e; std::vector<int> in; };
+        struct Step { Effect *e; std::vector<int> in; bool raw; };
         std::vector<Step> stack;
-        std::unordered_map<const void *, int> seen;   /* -1: on the stack */
+        /* an object below a colour management effect is another node than the same one elsewhere (Node::raw): the
+         * key is its address with that in the lowest bit, which is 0 in the address of a C++ object */
+        std::unordered_map<uintptr_t, int> seen;   /* -1: on the stack */
+        auto key_of = [](const void *p, bool raw) { return (uintptr_t)p | raw; };
         /* objects of another factory are under another lock, even on the same D3D device */
         auto domain = [&](const Device *d) { return d->factory != dev->factory ? D2DERR_WRONG_FACTORY : d->dev != dev->dev ? D2DERR_WRONG_RESOURCE_DOMAIN : S_OK; };
-        auto enter = [&](Effect *e) -> HRESULT {
+        auto enter = [&](Effect *e, bool raw) -> HRESULT {
             if (HRESULT bad = domain(e->dev)) return bad;
-            seen[e] = -1;
-            stack.push_back({ e, {} });
+            seen[key_of(e, raw)] = -1;
+            stack.push_back({ e, {}, raw });
             return S_OK;
         };
-        HRESULT hr = enter(root);
+        HRESULT hr = enter(root, false);
         while (SUCCEEDED(hr) && !stack.empty()) {
             Step &s = stack.back();
             UINT32 i = (UINT32)s.in.size();
@@ -312,7 +315,8 @@ struct Graph {
                 Node n;
                 n.e = s.e;
                 n.in = std::move(s.in);
-                seen[s.e] = (int)nodes.size();
+                n.raw = s.raw;
+                seen[key_of(s.e, s.raw)] = (int)nodes.size();
                 nodes.push_back(std::move(n));
                 stack.pop_back();
                 continue;
@@ -330,18 +334,21 @@ struct Graph {
             ID2D1Image *img = s.e->inputs[i];
             if (!img) return D2DERR_INVALID_GRAPH_CONFIGURATION;
             Effect *child = effect_of(img);
-            const void *key = child;
+            bool raw = s.raw || s.e->desc.kind == FX_COLOR_MANAGEMENT;
+            const void *obj = child;
             if (!child) {
-                if ((n.bmp = bitmap_of(img))) key = n.bmp;
-                else if ((n.list = list_of(img))) key = n.list;
+                if ((n.bmp = bitmap_of(img))) obj = n.bmp;
+                else if ((n.list = list_of(img))) obj = n.list;
                 else return E_INVALIDARG;
             }
+            uintptr_t key = key_of(obj, raw);
             auto it = seen.find(key);
             if (it != seen.end()) {
                 if (it->second < 0) return D2DERR_CYCLIC_GRAPH;
                 s.in.push_back(it->second);
-            } else if (child) hr = enter(child);
+            } else if (child) hr = enter(child, raw);
             else {
+                n.raw = raw;
                 if (HRESULT bad = domain(n.bmp ? n.bmp->dev : n.list->dev)) return bad;
                 if (n.list) hr = n.list->usable();
                 seen[key] = (int)nodes.size();
@@ -354,9 +361,6 @@ struct Graph {
     HRESULT measure(const EffectHost &h)
     {
         std::vector<Box> in;
-        for (size_t k = nodes.size(); k-- > 0;)
-            if (const Effect *e = nodes[k].e)
-                for (int i : nodes[k].in) nodes[i].raw |= nodes[k].raw || e->desc.kind == FX_COLOR_MANAGEMENT;
         for (Node &n : nodes) {
             n.deep = h.linear;
             if (n.e) {
@@ -913,7 +917,7 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
     HRESULT hr = g.build(e, h.dev);
     if (SUCCEEDED(hr)) hr = g.measure(h);
     if (FAILED(hr)) return hr;
-    for (const Node &n : g.nodes) if (n.bmp && n.bmp == h.target) return D2DERR_BITMAP_BOUND_AS_TARGET;
+    for (const Node &n : g.nodes) if (h.is_target(n.bmp)) return D2DERR_BITMAP_BOUND_AS_TARGET;
     if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) return S_OK;
     if (!(h.sx() > 0 && h.sy() > 0 && isfinite(h.sx()) && isfinite(h.sy()))) return S_OK;   /* SetDpi takes infinity */
     g.request(h, { region.left, region.top, region.right, region.bottom });

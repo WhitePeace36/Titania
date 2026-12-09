@@ -1510,6 +1510,28 @@ static void test_lists(void)
     hr = draw_with(out(top), 0, 0, NULL, 1, 0, NULL, 0);
     ok(hr == E_OUTOFMEMORY && GetTickCount() - t0 < 30000, "2^16 effects below one: %#lx in %lu ms", hr, GetTickCount() - t0);
     REL(top); REL(level);
+
+    /* the bitmap drawn into, reached through a list or a brush, is no input either */
+    ID2D1Image *self_list = list_begin();
+    ID2D1RenderTarget_DrawBitmap(AS_RT(dc), (ID2D1Bitmap *)target, NULL, 1, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, NULL);
+    list_end(self_list);
+    Fx *through = fx_on(&FX_Opacity, self_list);
+    hr = draw_with(out(through), 0, 0, NULL, 1, 0, NULL, 0);
+    ok(hr == (HRESULT)0x88990025, "the target in a list below an effect: %#lx", hr);
+    D2D1_IMAGE_BRUSH_PROPERTIES tp = { { 0, 0, 8, 8 }, D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_INTERPOLATION_MODE_LINEAR };
+    D2D1_RECT_F fill = { 0, 0, 16, 16 };
+    for (int k = 0; k < 2; k++) {
+        Fx *self = k ? fx_on(&FX_Opacity, target) : NULL;
+        ID2D1ImageBrush *tb = NULL;
+        ok(ID2D1DeviceContext_CreateImageBrush(dc, k ? out(self) : self_list, &tp, NULL, &tb) == S_OK, "an image brush");
+        ID2D1RenderTarget_BeginDraw(AS_RT(dc));
+        ID2D1RenderTarget_FillRectangle(AS_RT(dc), &fill, (ID2D1Brush *)tb);
+        hr = ID2D1RenderTarget_EndDraw(AS_RT(dc), NULL, NULL);
+        ok(hr == (HRESULT)0x88990025, "the target in %s of a brush: %#lx", k ? "an effect" : "a list", hr);
+        REL(tb);
+        if (self) REL(self);
+    }
+    REL(through); REL(self_list);
 }
 
 /* "d2d1_effect.exe worst": how long the most work one pass may have takes (bands of 2^27 texel reads) */
@@ -1625,10 +1647,13 @@ static void test_linear_target(void)
     ID2D1DeviceContext_CreateColorContext(dc, D2D1_COLOR_SPACE_SCRGB, NULL, 0, &scrgb_cc);
     set(cm, D2D1_COLORMANAGEMENT_PROP_SOURCE_COLOR_CONTEXT, &srgb_cc, sizeof srgb_cc);
     set(cm, D2D1_COLORMANAGEMENT_PROP_DESTINATION_COLOR_CONTEXT, &scrgb_cc, sizeof scrgb_cc);
-    for (int k = 0; k < 3; k++) {
+    /* the same bitmap with and without colour management: (3, 3) is the one without, converted for the target */
+    Fx *both = fx_on(&CLSID_D2D1Composite, b), *right = moved(out(cm), 8, 0);
+    both->v->SetInput(both, 1, out(right), TRUE);
+    for (int k = 0; k < 4; k++) {
         ID2D1RenderTarget_BeginDraw(AS_RT(dc));
         ID2D1RenderTarget_Clear(AS_RT(dc), NULL);
-        ID2D1DeviceContext_DrawImage(dc, out(k == 2 ? cm : k ? flood : e), NULL, NULL, 1, 0);
+        ID2D1DeviceContext_DrawImage(dc, out(k == 3 ? both : k == 2 ? cm : k ? flood : e), NULL, NULL, 1, 0);
         hr = ID2D1RenderTarget_EndDraw(AS_RT(dc), NULL, NULL);
         ok(hr == S_OK, "EndDraw: %#lx", hr);
         ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)s, (ID3D11Resource *)t);
@@ -1640,11 +1665,12 @@ static void test_linear_target(void)
             ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)s, 0);
         }
         /* colour management converts once: not the bitmap for the target first */
-        double w[3][4] = { { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 }, { 4, 2, 0.5, 1 }, { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 } };
-        static const char *what[3] = { "a bitmap", "flood", "sRGB to scRGB" };
+        double w[4][4] = { { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 }, { 4, 2, 0.5, 1 }, { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 },
+                           { lin(0x80 / 255.), lin(0x40 / 255.), lin(0xc0 / 255.), 1 } };
+        static const char *what[4] = { "a bitmap", "flood", "sRGB to scRGB", "a bitmap also below colour management" };
         for (int i = 0; i < 4; i++) ok(fabs(v[i] - w[k][i]) < 0.005, "%s on a linear target, channel %d: %g, want %g", what[k], i, v[i], w[k][i]);
     }
-    REL(e); REL(flood); REL(cm);
+    REL(e); REL(flood); REL(cm); REL(both); REL(right);
     ID2D1DeviceContext_SetTarget(dc, (ID2D1Image *)target);
     /* on an 8-bit target: a 16-bit bitmap through colour management, and brighter than white through opacity */
     static UINT16 half[4 * 4 * 4];

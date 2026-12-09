@@ -59,6 +59,14 @@ struct RT {
     std::vector<Bitmap *> pool;   /* layer textures, the last used at the end */
     size_t pool_max = 8;
     struct ContextObj *scratch = nullptr;   /* draws the tiles of image brushes and the images below effects */
+    const RT *outer = nullptr;              /* of a scratch context while it draws: the context it draws for */
+    /* what this context and those it draws for are drawing into cannot be read: D2DERR_BITMAP_BOUND_AS_TARGET.
+     * shortcut: a context's own target is only refused through effects, lists and brushes drawn for it */
+    bool bound_as_target(const Bitmap *b, bool own) const
+    {
+        for (const RT *x = own ? this : outer; x; x = x->outer) if (b && x->target == b) return true;
+        return false;
+    }
     std::vector<Bitmap *> tiles;            /* the last tiles; a draw uses at most one */
     EffectPool effects;
     bool opacity = false;   /* the current draw has an opacity brush: */
@@ -254,6 +262,7 @@ struct RT {
         if (!bm || !bm->w || !bm->h) return false;
         if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
         if (!bm->srv) { set_error(D2DERR_INVALID_CALL); return false; }
+        if (bound_as_target(bm, false)) { set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return false; }
         if (!invert(m, &inv)) return false;
         float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
         p.m0[0] = inv._11 / W; p.m0[1] = inv._21 / W; p.m0[2] = inv._31 / W;
@@ -509,6 +518,7 @@ struct RT {
         if (!bm) { set_error(E_INVALIDARG); return false; }
         if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
         if (!bm->srv) { if (bm->w && bm->h) set_error(D2DERR_INVALID_CALL); return false; }
+        if (bound_as_target(bm, false)) { set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return false; }
         float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
         D2D1_RECT_F d = dst ? *dst : D2D1_RECT_F{ 0, 0, W, H }, s = src ? *src : D2D1_RECT_F{ 0, 0, W, H };
         if (d.right == d.left || d.bottom == d.top) return false;
@@ -1465,7 +1475,8 @@ template <class I> struct RTFront : I {
 struct ContextHost final : EffectHost {
     RT *r;
     explicit ContextHost(RT *rt) : EffectHost(rt->dev, rt->dpix, rt->dpiy, rt->unit == D2D1_UNIT_MODE_PIXELS), r(rt)
-    { linear = r->target && fmt_linear(r->target->pf.format); pool = &r->effects; target = r->target; }
+    { linear = r->target && fmt_linear(r->target->pf.format); pool = &r->effects; }
+    bool is_target(const Bitmap *b) const override { return r->bound_as_target(b, true); }
     HRESULT leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky) override;
 };
 template <class I> struct DCFront : RTFront<I> {
@@ -2006,6 +2017,7 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
     }
     RT &s = scratch->core;
     s.set_target(t);
+    s.outer = this;
     s.dpix = dpix; s.dpiy = dpiy; s.unit = unit;   /* for lists with pixel units */
     s.error = S_OK;
     s.drawing = true;
@@ -2015,6 +2027,7 @@ template <class F> HRESULT RT::on_texture(Bitmap *t, F draw)
     dev->tiles--;
     s.drawing = false;
     s.set_target(nullptr);
+    s.outer = nullptr;
     return s.error;
 }
 HRESULT ContextHost::leaf(ID2D1Image *img, Bitmap *dst, double x, double y, double kx, double ky)
