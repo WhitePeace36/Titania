@@ -468,6 +468,11 @@ WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relo
 static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING *key, const WCHAR *value, ULONG type, void *data, ULONG in_size, ULONG *out_size)
 {
     if (!key || !value) return ST_INVALID_PARAMETER;
+    if ((uintptr_t)value > tt_probe_user_max()) return ST_ACCESS_VIOLATION;
+    size_t vn = 0;
+    NTSTATUS pst = 0;
+    if (!tt_safe_wcsnlen(value, 32768, &vn) || vn >= 32768) return ST_ACCESS_VIOLATION;
+    if (!tt_probe_read_range(value, (vn + 1) * sizeof(WCHAR), &pst)) return pst;
     struct OA { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
     API(close, "ntdll", NtClose, NTSTATUS (WINAPI *NtClose_t)(HANDLE));
     std::u16string k = ustr(key);
@@ -478,7 +483,6 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptions(const UNICODE_STRING
     OA oa = { sizeof oa, NULL, &ps, 0x40 /* OBJ_CASE_INSENSITIVE */, NULL, NULL };
     HANDLE hk = NULL;
     if (NTSTATUS st = tt_nt_open_key_ex_internal(&hk, 1 /* KEY_QUERY_VALUE */, &oa, 0, false)) return st;
-    size_t vn = 0; while (value[vn]) vn++;
     UNICODE_STRING vs = {}; vs.Length = vs.MaximumLength = (USHORT)(vn * 2); vs.Buffer = (WCHAR *)value;
     /* KEY_VALUE_PARTIAL_INFORMATION { TitleIndex, Type, DataLength, Data[] } */
     std::vector<BYTE> buf(12 + (type == 4 ? 128 : in_size) + 2);

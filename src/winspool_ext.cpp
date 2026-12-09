@@ -2316,30 +2316,26 @@ static WINAPI BOOL tt_FreePrinterNotifyInfo(void *pInfo)
 static WINAPI BOOL tt_FindClosePrinterChangeNotification(HANDLE hChange)
 {
     if (!hChange || hChange == INVALID_HANDLE_VALUE) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    tt::Ref ev_ref;
+    tt::Ref cur = tt::handle(hChange, TT_OBJ_EVENT);
+    if (!cur) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     bool found = false;
     {
         spooler_state &s = S();
         std::lock_guard<std::mutex> g(s.mu);
         for (size_t i = 0; i < s.notifies.size(); i++) {
-            if (s.notifies[i].event == hChange) {
-                if (s.notifies[i].ev_obj) {
-                    tt_object *raw = s.notifies[i].ev_obj.get();
-                    __atomic_add_fetch(&raw->refs, 1, __ATOMIC_ACQ_REL);
-                    ev_ref = tt::Ref(raw);
-                }
+            if (s.notifies[i].event == hChange && s.notifies[i].ev_obj.get() == cur.get()) {
                 found = true;
                 break;
             }
         }
     }
-    if (!found || !ev_ref) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
-    if (!tt_handle_close_if(hChange, ev_ref.get())) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    if (!found) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    if (!tt_handle_close_if(hChange, cur.get())) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     {
         spooler_state &s = S();
         std::lock_guard<std::mutex> g(s.mu);
         for (size_t i = 0; i < s.notifies.size(); i++) {
-            if (s.notifies[i].event == hChange && s.notifies[i].ev_obj.get() == ev_ref.get()) {
+            if (s.notifies[i].event == hChange && s.notifies[i].ev_obj.get() == cur.get()) {
                 s.notifies.erase(s.notifies.begin() + (long)i);
                 break;
             }

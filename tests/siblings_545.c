@@ -544,6 +544,24 @@ static void test_cat_c(void)
             DWORD val = 0x545u;
             CHECK(pWrite(5, sub, L"TestDword", REG_DWORD, &val, sizeof(val)) == 0);
             CHECK(pDel(5, sub, L"TestDword") == 0);
+
+            /* Kernel-space guest WCHAR * pointers MUST be rejected with STATUS_ACCESS_VIOLATION */
+#ifdef _WIN64
+            const WCHAR *kptr = (const WCHAR *)(uintptr_t)0xFFFF800000000000ULL;
+#else
+            const WCHAR *kptr = (const WCHAR *)(uintptr_t)0xFFFF0000u;
+#endif
+            CHECK(pWrite(5, sub, kptr, REG_DWORD, &val, sizeof(val)) == (NTSTATUS_)0xC0000005u);
+            CHECK(pDel(5, sub, kptr) == (NTSTATUS_)0xC0000005u);
+            CHECK(pCheck(5, (WCHAR *)kptr) == (NTSTATUS_)0xC0000005u);
+            typedef NTSTATUS_ (WINAPI *qifeo_t)(const US_ *, const WCHAR *, ULONG, void *, ULONG, ULONG *);
+            qifeo_t pQifeo = (qifeo_t)GetProcAddress(nt, "LdrQueryImageFileExecutionOptions");
+            if (pQifeo) {
+                US_ ku;
+                init_us(&ku, L"siblings_545.exe");
+                DWORD outv = 0, outsz = 0;
+                CHECK(pQifeo(&ku, kptr, REG_DWORD, &outv, sizeof(outv), &outsz) == (NTSTATUS_)0xC0000005u);
+            }
         }
 
         typedef NTSTATUS_ (WINAPI *rx_init_t)(HANDLE, BOOLEAN, void **);
