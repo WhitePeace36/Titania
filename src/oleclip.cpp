@@ -206,6 +206,9 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW")(h, msg, wp, lp);
 }
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("ole32", wndproc_clip, (void *)clip_wndproc)
+TT_IMAGE_PROCS("combase", wndproc_clip_cb, (void *)clip_wndproc)
 HWND owner_window()
 {
     K32(GetCurrentThreadId, DWORD (WINAPI *)(void));

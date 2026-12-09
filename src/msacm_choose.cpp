@@ -261,6 +261,8 @@ INT_PTR WINAPI choose_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("msacm32", dlgproc_choose, (void *)choose_proc)
 
 /* the default template: msacm32's layout and control IDs */
 struct Tpl {

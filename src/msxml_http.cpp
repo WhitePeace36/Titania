@@ -66,6 +66,10 @@ HRESULT from_win32(DWORD e) { return (HRESULT)(0x80070000 | (e & 0xffff)); }
  * posted to it from the worker (tt_post_native) and delivered by the thread's message loop */
 enum { WM_XHR_STATE = 0x0400 + 0x58 };   /* WM_USER + n: a private message of our window class */
 LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("msxml3", wndproc_xhr3, (void *)xhr_wndproc)
+TT_IMAGE_PROCS("msxml6", wndproc_xhr6, (void *)xhr_wndproc)
+TT_IMAGE_PROCS("msxml", wndproc_xhr, (void *)xhr_wndproc)
 static __thread HWND xhr_wnd;
 HWND thread_window()
 {

@@ -275,6 +275,8 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("user32", dlgproc_msgbox, (void *)box_proc)
 
 /* the dialog template: icon, text, buttons (positions come from layout()) */
 void put_w(std::vector<WORD> &t, const char16_t *s) { do t.push_back(*s); while (*s++); }

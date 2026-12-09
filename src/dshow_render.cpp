@@ -190,6 +190,8 @@ constexpr UINT WM_QUIT_RENDERER = 0x0400 + 0x2A1;   /* WM_USER + n: the window t
 class VideoRenderer;
 pthread_once_t class_once = PTHREAD_ONCE_INIT;
 LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l);
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("quartz", wndproc_video, (void *)video_wndproc)
 void register_class()
 {
     WNDCLASSW_ wc = {};

@@ -903,6 +903,8 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     auto dwp = (dwp_t)tt_cached_builtin(&slot_, "user32", "DefWindowProcW");
     return dwp ? dwp(hwnd, msg, wp, lp) : 0;
 }
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("atl", wndproc_atlax, (void *)atl_ax_wndproc)
 
 } /* anonymous namespace */
 

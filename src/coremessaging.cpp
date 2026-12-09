@@ -1191,6 +1191,8 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     auto pDef = (def_t)tt_cached_builtin(&slot_, "user32", "DefWindowProcW");
     return pDef ? pDef(hwnd, msg, wp, lp) : 0;
 }
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("coremessaging", wndproc_dq, (void *)dq_wndproc)
 
 HWND create_dq_message_window()
 {

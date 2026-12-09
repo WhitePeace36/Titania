@@ -256,6 +256,8 @@ static WINAPI INT_PTR msgcheck_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("shlwapi", dlgproc_msgcheck, (void *)msgcheck_proc)
 /* the dialog template: icon, text, check box, the buttons uType asks for (MB_OK, MB_OKCANCEL, MB_YESNO) */
 static void put_w(std::vector<WORD> &t, const char16_t *s) { do t.push_back(*s); while (*s++); }
 static void put_item(std::vector<WORD> &t, DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls, const char16_t *text)

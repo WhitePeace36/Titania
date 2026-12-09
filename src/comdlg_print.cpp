@@ -328,6 +328,8 @@ INT_PTR WINAPI props_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("comdlg32", dlgproc_props, (void *)props_proc)
 
 }   /* namespace */
 
@@ -469,6 +471,8 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     end_dialog(d, IDOK_);
     return TRUE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("comdlg32", dlgproc_print, (void *)print_proc)
 tpl print_template(bool ex)
 {
     tpl t(u"Print", 280, 186);
@@ -573,6 +577,8 @@ INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     end_dialog(d, IDOK_);
     return TRUE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("comdlg32", dlgproc_setup, (void *)setup_proc)
 tpl setup_template(bool page, bool metric)
 {
     tpl t(page ? u"Page Setup" : u"Print Setup", 280, page ? 170 : 118);

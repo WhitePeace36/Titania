@@ -747,6 +747,8 @@ static LRESULT WINAPI avicap_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return FALSE;
     }
 }
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("avicap32", wndproc_avicap, (void *)avicap_wndproc)
 
 static bool ensure_cap_class(void)
 {

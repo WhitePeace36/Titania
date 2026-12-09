@@ -497,7 +497,9 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
         dialogs[h] = d;
     }
-    set_long(h, DWLP_DLGPROC, (LONG_PTR)proc);
+    /* a builtin dialog's procedure (message box, common dialogs, property sheet) is stored as its image thunk: the
+     * program reads these bytes itself (GetWindowLongPtr), and DefDlgProc calls what they hold */
+    set_long(h, DWLP_DLGPROC, (LONG_PTR)tt_image_proc((const void *)proc));
     if (d->font) {
         send(h, WM_SETFONT_, (WPARAM)d->font, FALSE);
         if (d->dead || !is_window(h)) return nullptr;

@@ -698,6 +698,8 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("comctl32", dlgproc_sheet, (void *)sheet_proc)
 
 /* the sheet's dialog template: buttons (and a tab control) placed by layout() */
 struct tmpl {

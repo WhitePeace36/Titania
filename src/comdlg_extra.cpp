@@ -390,6 +390,8 @@ INT_PTR WINAPI fr_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("comdlg32", dlgproc_fr, (void *)fr_dlg_proc)
 
 HWND find_replace_common(FINDREPLACE_ *fr, bool replace, bool wide)
 {
@@ -533,6 +535,8 @@ INT_PTR WINAPI cc_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("comdlg32", dlgproc_cc, (void *)cc_dlg_proc)
 
 BOOL choose_color_common(CHOOSECOLOR_ *cc)
 {
@@ -686,6 +690,8 @@ INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
     }
     return FALSE;
 }
+/* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("comdlg32", dlgproc_cf, (void *)cf_dlg_proc)
 
 BOOL choose_font_common(CHOOSEFONT_ *cf, bool wide)
 {

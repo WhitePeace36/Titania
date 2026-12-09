@@ -511,6 +511,8 @@ WINAPI LRESULT mag_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     return tt_ui::defproc(hwnd, msg, wp, lp);
 }
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("magnification", wndproc_mag, (void *)mag_wndproc)
 } /* anonymous namespace */
 
 static WINAPI BOOL tt_MagInitialize(void)

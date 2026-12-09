@@ -287,6 +287,9 @@ LRESULT WINAPI apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_ORPC) { if (my_apt) drain(my_apt, false, wp); return 0; }
     return fn<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW")(h, msg, wp, lp);
 }
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("ole32", wndproc_apt, (void *)apt_wndproc)
+TT_IMAGE_PROCS("combase", wndproc_apt_cb, (void *)apt_wndproc)
 /* the calling thread's STA record (made when the apartment first exports an object) */
 Apt *sta_here(void)
 {

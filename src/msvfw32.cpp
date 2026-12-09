@@ -1971,6 +1971,8 @@ static WINAPI LRESULT mciwnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     auto def_proc = lookup_api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "DefWindowProcW");
     return def_proc ? def_proc(hwnd, msg, wp, lp) : 0;
 }
+/* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
+TT_IMAGE_PROCS("msvfw32", wndproc_mciwnd, (void *)mciwnd_proc)
 
 /* ================================================================== Exported VFW functions */
 
