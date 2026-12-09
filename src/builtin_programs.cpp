@@ -318,24 +318,35 @@ bool file_is_stub(const char *path, const char *file, bool dll)
     return r > 0 && stub_of(b.data(), (size_t)r, file, dll);
 }
 
-/* write want to path unless it is there already or a real file (installed by something else) has that name */
+bool place_new(const char *tmp, const char *path);
+/* write want to path unless it is there already or a real file (installed by something else) has that name. As
+ * write_image (review 578 F5): regular files only and nothing through a symbolic link (Z: is the host's root), a
+ * temporary file of our own making, no rename over a file that is not a stub of ours. */
 bool write_file(const char *path, const std::vector<uint8_t> &want, const char *file, bool dll)
 {
-    std::vector<uint8_t> have(want.size() + 0x10000);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
+    bool ours = false;   /* a file of that name to replace: one of ours */
+    struct stat st;
+    if (!lstat(path, &st)) {
+        if (!S_ISREG(st.st_mode)) return true;   /* a symbolic link or anything else: not ours */
+        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return true;
+        std::vector<uint8_t> have(want.size() + 0x10000);
         ssize_t r = read(fd, have.data(), have.size());
         close(fd);
         if (r == (ssize_t)want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
-        if (r >= 0 && !stub_of(have.data(), (size_t)r, file, dll)) return true;
+        if (r < 0 || !stub_of(have.data(), (size_t)r, file, dll)) return true;
+        ours = true;
     }
     char tmp[4200];
     snprintf(tmp, sizeof tmp, "%s.tt-%d", path, (int)getpid());
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    unlink(tmp);
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
     if (fd < 0) return false;
     bool ok = write(fd, want.data(), want.size()) == (ssize_t)want.size();
-    close(fd);
-    if (!ok || rename(tmp, path)) { unlink(tmp); return false; }
+    if (close(fd)) ok = false;
+    if (!ok) { unlink(tmp); return false; }
+    if (!ours) return place_new(tmp, path);
+    if (rename(tmp, path)) { unlink(tmp); return false; }
     return true;
 }
 
