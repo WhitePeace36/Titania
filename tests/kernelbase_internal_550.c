@@ -128,21 +128,21 @@ typedef void    (WINAPI *PFN_DsFreeNgcKey)(void *);
 typedef DWORD   (WINAPI *PFN_DsReadNgcKeyW)(LPCWSTR, LPCWSTR, DWORD *, BYTE **);
 typedef DWORD   (WINAPI *PFN_DsWriteNgcKeyW)(LPCWSTR, LPCWSTR, DWORD, const BYTE *);
 
-typedef LONG    (WINAPI *PFN_PcwRegisterCounterSet)(HANDLE *, const US_T *, const void *, ULONG);
-typedef LONG    (WINAPI *PFN_PcwDisconnectCounterSet)(HANDLE);
+typedef LONG    (WINAPI *PFN_PcwRegisterCounterSet)(HANDLE *, const US_T *, const void *);
+typedef LONG    (WINAPI *PFN_PcwDisconnectCounterSet)(HANDLE, ULONG);
 typedef LONG    (WINAPI *PFN_PcwCreateQuery)(HANDLE *, const void *);
-typedef LONG    (WINAPI *PFN_PcwAddQueryItem)(HANDLE, ULONG, const US_T *, const US_T *, const US_T *, ULONG, const void *);
+typedef LONG    (WINAPI *PFN_PcwAddQueryItem)(HANDLE, ULONG, const US_T *, const US_T *, const US_T *, ULONG, const void *, ULONG, ULONG);
 typedef LONG    (WINAPI *PFN_PcwRemoveQueryItem)(HANDLE, ULONG);
 typedef LONG    (WINAPI *PFN_PcwSetQueryItemUserData)(HANDLE, ULONG, ULONG_PTR);
 typedef LONG    (WINAPI *PFN_PcwCollectData)(HANDLE, void *, ULONG, ULONG *);
 typedef LONG    (WINAPI *PFN_PcwEnumerateInstances)(const US_T *, const US_T *, const US_T *, void *, ULONG, ULONG *);
-typedef LONG    (WINAPI *PFN_PcwCreateNotifier)(HANDLE *, const US_T *, ULONG);
-typedef LONG    (WINAPI *PFN_PcwIsNotifierAlive)(HANDLE, BOOLEAN *);
-typedef LONG    (WINAPI *PFN_PcwSendNotification)(HANDLE, ULONG, const void *, ULONG, void *, ULONG, ULONG *);
-typedef LONG    (WINAPI *PFN_PcwSendStatelessNotification)(const US_T *, ULONG, const void *, ULONG, void *, ULONG, ULONG *);
+typedef LONG    (WINAPI *PFN_PcwCreateNotifier)(HANDLE *, const US_T *);
+typedef LONG    (WINAPI *PFN_PcwIsNotifierAlive)(HANDLE, BOOLEAN *, ULONG);
+typedef LONG    (WINAPI *PFN_PcwSendNotification)(HANDLE, ULONG, const void *, ULONG, void *, ULONG, ULONG *, void *);
+typedef LONG    (WINAPI *PFN_PcwSendStatelessNotification)(const US_T *, ULONG, const void *, ULONG, void *, ULONG, ULONG *, void *);
 typedef LONG    (WINAPI *PFN_PcwReadNotificationData)(HANDLE, void *, ULONG, ULONG *);
 typedef LONG    (WINAPI *PFN_PcwCompleteNotification)(HANDLE, ULONG, LONG, const void *, ULONG);
-typedef LONG    (WINAPI *PFN_PcwSetCounterSetSecurity)(const US_T *, ULONG, const void *, ULONG);
+typedef LONG    (WINAPI *PFN_PcwSetCounterSetSecurity)(const US_T *, ULONG, const void *);
 typedef LONG    (WINAPI *PFN_PcwQueryCounterSetSecurity)(const US_T *, ULONG, void *, ULONG, ULONG *);
 typedef LONG    (WINAPI *PFN_PcwClearCounterSetSecurity)(const US_T *);
 
@@ -168,7 +168,7 @@ typedef BOOL    (WINAPI *PFN_BaseInitAC)(void);
 typedef BOOL    (WINAPI *PFN_BaseCleanupAC)(void *);
 typedef BOOL    (WINAPI *PFN_BaseIsACDisabled)(void);
 typedef BOOL    (WINAPI *PFN_BaseCheckAC)(LPCWSTR, HANDLE, LPCWSTR, ULONG *);
-typedef BOOL    (WINAPI *PFN_BaseCheckACEx)(LPCWSTR, HANDLE, LPCWSTR, DWORD, ULONG *);
+typedef BOOL    (WINAPI *PFN_BaseCheckACEx)(LPCWSTR, HANDLE, LPCWSTR, USHORT, ULONG *, ULONG);
 typedef BOOL    (WINAPI *PFN_BaseUpdateAC)(LPCWSTR, HANDLE, BOOL);
 typedef BOOL    (WINAPI *PFN_BaseDumpAC)(void);
 typedef LONG    (WINAPI *PFN_BaseReadAC)(HANDLE, void **, DWORD *);
@@ -179,13 +179,13 @@ typedef WCHAR * (WINAPI *PFN_BaseGetDllPath)(LPCWSTR, const void *);
 typedef void    (WINAPI *PFN_BaseRelPath)(WCHAR *);
 typedef WCHAR * (WINAPI *PFN_BaseGetExePath)(LPCWSTR);
 typedef void    (WINAPI *PFN_BaseInvCache)(void);
-typedef OA_T *  (WINAPI *PFN_BaseFormatOA)(OA_T *, SECURITY_ATTRIBUTES *, US_T *);
+typedef LONG    (WINAPI *PFN_BaseFormatOA)(OA_T *, SECURITY_ATTRIBUTES *, US_T *, OA_T **);
 typedef void    (WINAPI *PFN_BasepAdjustOA)(OA_T *);
 typedef void *  (WINAPI *PFN_GetAdjustOARoutine)(void);
 typedef void    (WINAPI *PFN_BaseMarkForDel)(HANDLE, ULONG);
-typedef DWORD   (WINAPI *PFN_BasepCopyCb)(BOOL, DWORD, void *, void *, DWORD);
+typedef DWORD   (WINAPI *PFN_BasepCopyCb)(LONGLONG, LONGLONG, LONGLONG, LONGLONG, DWORD, DWORD, HANDLE, HANDLE, void *);
 typedef BOOL    (WINAPI *PFN_BasepCopyExW)(LPCWSTR, LPCWSTR, void *, void *, BOOL *, DWORD, DWORD, HANDLE *, HANDLE *);
-typedef LONG    (WINAPI *PFN_BasepNotifyTrk)(HANDLE, HANDLE, LPCWSTR, LPCWSTR);
+typedef LONG    (WINAPI *PFN_BasepNotifyTrk)(HANDLE *, const OA_T *, HANDLE, const US_T *);
 typedef BOOL    (WINAPI *PFN_PrivCopyExW)(LPCWSTR, LPCWSTR, void *, void *, BOOL *, DWORD);
 typedef BOOL    (WINAPI *PFN_MoveTxW)(LPCWSTR, LPCWSTR, void *, void *, DWORD, HANDLE);
 typedef BOOL    (WINAPI *PFN_ReplaceInt)(LPCWSTR, LPCWSTR, LPCWSTR, DWORD, void *, void *);
@@ -193,7 +193,7 @@ typedef BOOL    (WINAPI *PFN_NotifyMountMgr)(LPCWSTR, LPCWSTR, BOOL);
 typedef BOOL    (WINAPI *PFN_GetPipeAttr)(HANDLE, DWORD, LPSTR, void *, SIZE_T *);
 typedef BOOL    (WINAPI *PFN_SetPipeAttr)(HANDLE, DWORD, LPSTR, void *, SIZE_T);
 typedef BOOL    (WINAPI *PFN_PipeEvSelect)(HANDLE, DWORD, HANDLE);
-typedef BOOL    (WINAPI *PFN_PipeEvEnum)(HANDLE, HANDLE, DWORD *);
+typedef BOOL    (WINAPI *PFN_PipeEvEnum)(HANDLE, DWORD *, HANDLE);
 typedef BOOL    (WINAPI *PFN_GetSerAtom)(WORD, void *, DWORD *);
 typedef HRESULT (WINAPI *PFN_WerpLoadStr)(HMODULE, LPCWSTR, HANDLE, DWORD);
 typedef HRESULT (WINAPI *PFN_WerpUseStr)(LPCWSTR);
@@ -295,21 +295,32 @@ static void test_pcw(HMODULE kb)
 
     HANDLE hReg = NULL, hRegDup = NULL;
     SetLastError(SENTINEL_LE);
-    CHECK(pReg(&hReg, &cs, NULL, 0) == ST_SUCCESS_ && hReg != NULL && GetLastError() == SENTINEL_LE);
+    CHECK(pReg(&hReg, &cs, NULL) == ST_SUCCESS_ && hReg != NULL && GetLastError() == SENTINEL_LE);
     /* Handle must be opaque kernel handle, not raw host pointer */
     CHECK(((uintptr_t)hReg & 0xFFFF00000000ULL) == 0, "hReg=%p", hReg);
-    CHECK(pReg(&hRegDup, &cs, NULL, 0) == ST_OBJECT_NAME_COLLISION_ && GetLastError() == SENTINEL_LE);
-    CHECK(pReg(&hRegDup, &odd, NULL, 0) == ST_INVALID_PARAMETER_ && GetLastError() == SENTINEL_LE);
-    CHECK(pReg((HANDLE *)(uintptr_t)0xDEAD, &cs, NULL, 0) == ST_ACCESS_VIOLATION_ && GetLastError() == SENTINEL_LE);
+    CHECK(pReg(&hRegDup, &cs, NULL) == ST_OBJECT_NAME_COLLISION_ && GetLastError() == SENTINEL_LE);
+    CHECK(pReg(&hRegDup, &odd, NULL) == ST_INVALID_PARAMETER_ && GetLastError() == SENTINEL_LE);
+    CHECK(pReg((HANDLE *)(uintptr_t)0xDEAD, &cs, NULL) == ST_ACCESS_VIOLATION_ && GetLastError() == SENTINEL_LE);
 
-    /* Security descriptor set / query (two-call) / clear */
-    BYTE sd_in[24];
-    for (int i = 0; i < 24; i++) sd_in[i] = (BYTE)(0xA0 + i);
-    BYTE sd_out[24] = {0};
+    /* Security descriptor set / query (two-call) / clear (M3: self-relative + absolute + bad SD) */
+    BYTE sd_rel[20] = {0};
+    sd_rel[0] = 1; /* Revision */
+    sd_rel[2] = 0x00; sd_rel[3] = 0x80; /* SE_SELF_RELATIVE (0x8000) */
+    BYTE sd_out[64] = {0};
     ULONG needed = 0;
-    CHECK(pSetSec(&cs, 4, sd_in, sizeof(sd_in)) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
-    CHECK(pQrySec(&cs, 4, sd_out, 4, &needed) == ST_BUFFER_TOO_SMALL_ && needed == sizeof(sd_in) && GetLastError() == SENTINEL_LE);
-    CHECK(pQrySec(&cs, 4, sd_out, sizeof(sd_out), &needed) == ST_SUCCESS_ && needed == sizeof(sd_in) && memcmp(sd_in, sd_out, sizeof(sd_in)) == 0);
+    CHECK(pSetSec(&cs, 4, NULL) == ST_INVALID_PARAMETER_ && GetLastError() == SENTINEL_LE);
+    CHECK(pSetSec(&cs, 4, (const void *)(uintptr_t)0xDEAD) == ST_ACCESS_VIOLATION_ && GetLastError() == SENTINEL_LE);
+    BYTE bad_sd[20] = {0}; bad_sd[0] = 99; /* bad revision */
+    CHECK(pSetSec(&cs, 4, bad_sd) == ST_INVALID_PARAMETER_ && GetLastError() == SENTINEL_LE);
+    CHECK(pSetSec(&cs, 4, sd_rel) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
+    CHECK(pQrySec(&cs, 4, sd_out, 4, &needed) == ST_BUFFER_TOO_SMALL_ && needed == sizeof(sd_rel) && GetLastError() == SENTINEL_LE);
+    CHECK(pQrySec(&cs, 4, sd_out, sizeof(sd_out), &needed) == ST_SUCCESS_ && needed == sizeof(sd_rel) && memcmp(sd_rel, sd_out, sizeof(sd_rel)) == 0);
+    /* Absolute SECURITY_DESCRIPTOR packing */
+    SECURITY_DESCRIPTOR abs_sd;
+    InitializeSecurityDescriptor(&abs_sd, SECURITY_DESCRIPTOR_REVISION);
+    CHECK(pSetSec(&cs, 4, &abs_sd) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
+    needed = 0;
+    CHECK(pQrySec(&cs, 4, sd_out, sizeof(sd_out), &needed) == ST_SUCCESS_ && needed == 20u && sd_out[0] == 1 && (sd_out[3] & 0x80));
     CHECK(pClrSec(&cs) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
     CHECK(pQrySec(&cs, 4, sd_out, sizeof(sd_out), &needed) == ST_NOT_FOUND_ && GetLastError() == SENTINEL_LE);
 
@@ -318,14 +329,14 @@ static void test_pcw(HMODULE kb)
     CHECK(pEnumInst(NULL, &cs, NULL, NULL, 0, &ret) == ST_BUFFER_TOO_SMALL_ && ret == sizeof(ULONG));
     CHECK(pEnumInst(NULL, &cs, NULL, &inst_buf, sizeof(inst_buf), &ret) == ST_SUCCESS_ && ret == sizeof(ULONG) && inst_buf == 0);
     CHECK(pEnumInst(NULL, &missing, NULL, &inst_buf, sizeof(inst_buf), &ret) == ST_OBJECT_NAME_NOT_FOUND_);
-    CHECK(pSendSL(&cs, 7, sd_in, 8, NULL, 0, &ret) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
-    CHECK(pSendSL(&missing, 7, sd_in, 8, NULL, 0, &ret) == ST_OBJECT_NAME_NOT_FOUND_);
+    CHECK(pSendSL(&cs, 7, sd_rel, 8, NULL, 0, &ret, NULL) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
+    CHECK(pSendSL(&missing, 7, sd_rel, 8, NULL, 0, &ret, NULL) == ST_OBJECT_NAME_NOT_FOUND_);
 
     /* Query lifecycle */
     HANDLE hQ = NULL;
     CHECK(pCrQ(&hQ, NULL) == ST_SUCCESS_ && hQ != NULL && GetLastError() == SENTINEL_LE);
-    CHECK(pAddQ(hQ, 10, NULL, &cs, NULL, 3, (const void *)(uintptr_t)0x55) == ST_SUCCESS_);
-    CHECK(pAddQ(hQ, 10, NULL, &cs, NULL, 3, NULL) == ST_OBJECT_NAME_COLLISION_);
+    CHECK(pAddQ(hQ, 10, NULL, &cs, NULL, 3, (const void *)(uintptr_t)0x55, 0, 0) == ST_SUCCESS_);
+    CHECK(pAddQ(hQ, 10, NULL, &cs, NULL, 3, NULL, 0, 0) == ST_OBJECT_NAME_COLLISION_);
     CHECK(pSetUD(hQ, 10, 0x77) == ST_SUCCESS_);
     CHECK(pSetUD(hQ, 999, 0x77) == ST_NOT_FOUND_);
 
@@ -341,15 +352,15 @@ static void test_pcw(HMODULE kb)
     /* Notifier lifecycle */
     HANDLE hN = NULL;
     BOOLEAN alive = 0;
-    CHECK(pCrNotif(&hN, &cs, 0) == ST_SUCCESS_ && hN != NULL && GetLastError() == SENTINEL_LE);
-    CHECK(pAlive(hN, &alive) == ST_SUCCESS_ && alive == 1);
-    CHECK(pAlive((HANDLE)(uintptr_t)0xBEEF, &alive) == ST_INVALID_HANDLE_);
+    CHECK(pCrNotif(&hN, &cs) == ST_SUCCESS_ && hN != NULL && GetLastError() == SENTINEL_LE);
+    CHECK(pAlive(hN, &alive, 0) == ST_SUCCESS_ && alive == 1);
+    CHECK(pAlive((HANDLE)(uintptr_t)0xBEEF, &alive, 0) == ST_INVALID_HANDLE_);
 
     BYTE nbuf[32] = {0};
     ret = 0;
     CHECK(pReadN(hN, nbuf, sizeof(nbuf), &ret) == ST_NO_MORE_ENTRIES_ && ret == 0);
     const char msg[] = "PCW-MSG-550";
-    CHECK(pSendN(hN, 42, msg, (ULONG)sizeof(msg), NULL, 0, &ret) == ST_SUCCESS_);
+    CHECK(pSendN(hN, 42, msg, (ULONG)sizeof(msg), NULL, 0, &ret, NULL) == ST_SUCCESS_);
     CHECK(pReadN(hN, nbuf, 4, &ret) == ST_BUFFER_TOO_SMALL_ && ret == sizeof(ULONG) + sizeof(msg));
     CHECK(pReadN(hN, nbuf, sizeof(nbuf), &ret) == ST_SUCCESS_ && ret == sizeof(ULONG) + sizeof(msg));
     ULONG got_id = 0;
@@ -359,7 +370,7 @@ static void test_pcw(HMODULE kb)
     CHECK(CloseHandle(hN));
 
     /* Disconnect counter set & close */
-    CHECK(pDisconn(hReg) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
+    CHECK(pDisconn(hReg, 0) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
     CHECK(pEnumInst(NULL, &cs, NULL, &inst_buf, sizeof(inst_buf), &ret) == ST_OBJECT_NAME_NOT_FOUND_);
     CHECK(CloseHandle(hReg));
 }
@@ -403,6 +414,17 @@ static void test_regkrn(HMODULE kb)
     CHECK(pOpA(HKEY_CURRENT_USER, "Software\\TitaniaKB5TestA", 0, KEY_READ, &hk2, NULL) == ERROR_SUCCESS && hk2 != NULL);
     CHECK(pClose(hk2) == ERROR_SUCCESS && pClose(hk) == ERROR_SUCCESS);
     CHECK(pDelA(HKEY_CURRENT_USER, "Software\\TitaniaKB5TestA", 0, 0, NULL) == ERROR_SUCCESS);
+
+    /* M1 regression: CLOSE_LOCAL_HANDLE_INTERNAL and RegCloseKey must reject non-key handles without closing them */
+    HANDLE non_key_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(non_key_ev != NULL);
+    if (non_key_ev) {
+        SetLastError(SENTINEL_LE);
+        CHECK(pClose((HKEY)non_key_ev) == ERROR_INVALID_HANDLE && GetLastError() == SENTINEL_LE);
+        CHECK(RegCloseKey((HKEY)non_key_ev) == ERROR_INVALID_HANDLE);
+        CHECK(SetEvent(non_key_ev) == TRUE);
+        CHECK(CloseHandle(non_key_ev) == TRUE);
+    }
 
     /* Bad pointers & Reserved */
     CHECK(pCrW(HKEY_CURRENT_USER, L"Software\\Bad", 1, NULL, 0, KEY_READ, NULL, &hk, NULL, NULL) == ERROR_INVALID_PARAMETER);
@@ -470,7 +492,7 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
     CHECK(pUpdAC(L"C:\\test550.exe", NULL, FALSE) == TRUE);
     CHECK(pChkAC(L"C:\\TEST550.EXE", NULL, NULL, &reason) == TRUE && reason == 1);
     reason = 0;
-    CHECK(pChkACEx(L"C:\\test550.exe", NULL, NULL, 0, &reason) == TRUE && reason == 1);
+    CHECK(pChkACEx(L"C:\\test550.exe", NULL, NULL, 0, &reason, 0) == TRUE && reason == 1);
     CHECK(pUpdAC(L"C:\\test550.exe", NULL, TRUE) == TRUE);
     CHECK(pChkAC(L"C:\\test550.exe", NULL, NULL, &reason) == FALSE && reason == 0);
     CHECK(pDumpAC() == TRUE && pCleanAC(NULL) == TRUE);
@@ -506,6 +528,7 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
     WCHAR *exe_path = pGetExe(NULL);
     CHECK(exe_path != NULL && exe_path[0] != 0);
     pRelExe(exe_path);
+    CHECK(pGetExe((LPCWSTR)(uintptr_t)0xDEAD) == NULL && GetLastError() == ERROR_NOACCESS);
     SetLastError(SENTINEL_LE);
     pInvDll();
     pInvProc();
@@ -517,14 +540,18 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
     PFN_GetAdjustOARoutine pGetAdj = (PFN_GetAdjustOARoutine)GetProcAddress(kb, "GetAdjustObjectAttributesForPrivateNamespaceRoutine");
 
     OA_T oa;
+    OA_T *res_oa = (OA_T *)(uintptr_t)0x1234;
     memset(&oa, 0xCC, sizeof(oa));
-    CHECK(pFmtOA(&oa, NULL, NULL) == NULL);
+    SetLastError(SENTINEL_LE);
+    CHECK(pFmtOA(&oa, NULL, NULL, &res_oa) == ST_SUCCESS_ && res_oa == NULL && GetLastError() == SENTINEL_LE);
     SECURITY_ATTRIBUTES sa = { sizeof(sa), (void *)(uintptr_t)0x1000, TRUE };
     US_T obj_name = make_us(L"TestObj550");
-    OA_T *res_oa = pFmtOA(&oa, &sa, &obj_name);
-    CHECK(res_oa == &oa && oa.Length == sizeof(oa) && oa.ObjectName == &obj_name &&
-          oa.Attributes == 0x2u && oa.SecurityDescriptor == sa.lpSecurityDescriptor);
-    CHECK(pFmtOA((OA_T *)(uintptr_t)0xDEAD, &sa, &obj_name) == NULL && GetLastError() == ERROR_NOACCESS);
+    CHECK(pFmtOA(&oa, &sa, &obj_name, &res_oa) == ST_SUCCESS_ && res_oa == &oa &&
+          oa.Length == sizeof(oa) && oa.ObjectName == &obj_name &&
+          oa.Attributes == 0x2u && oa.SecurityDescriptor == sa.lpSecurityDescriptor &&
+          GetLastError() == SENTINEL_LE);
+    CHECK(pFmtOA((OA_T *)(uintptr_t)0xDEAD, &sa, &obj_name, &res_oa) == ST_ACCESS_VIOLATION_ && GetLastError() == SENTINEL_LE);
+    CHECK(pFmtOA(&oa, &sa, &obj_name, NULL) == ST_INVALID_PARAMETER_ && GetLastError() == SENTINEL_LE);
 
     void *guest_adj = pGetAdj();
     CHECK(guest_adj != NULL && in_module_image(kb, (FARPROC)guest_adj), "guest_adj=%p", guest_adj);
@@ -547,9 +574,12 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
     PFN_NotifyMountMgr   pMount    = (PFN_NotifyMountMgr)GetProcAddress(k32, "NotifyMountMgr");
 
     SetLastError(SENTINEL_LE);
-    CHECK(pCopyCb(TRUE, 0, NULL, NULL, 0) == 0u && pCopyCb(FALSE, 0, NULL, NULL, 0) == 1u && GetLastError() == SENTINEL_LE);
-    CHECK(pTrk(NULL, NULL, L"C:\\a", L"C:\\b") == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
-    CHECK(pTrk(NULL, NULL, (LPCWSTR)(uintptr_t)0xDEAD, NULL) == ST_ACCESS_VIOLATION_ && GetLastError() == SENTINEL_LE);
+    CHECK(pCopyCb(100, 50, 100, 50, 1, 0, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, NULL) == 0u && GetLastError() == SENTINEL_LE);
+    HANDLE trk_h = NULL;
+    US_T trk_path = make_us(L"\\??\\C:\\b");
+    CHECK(pTrk(&trk_h, &oa, (HANDLE)(uintptr_t)0x44, &trk_path) == ST_SUCCESS_ && GetLastError() == SENTINEL_LE);
+    CHECK(pTrk((HANDLE *)(uintptr_t)0xDEAD, NULL, (HANDLE)(uintptr_t)0x44, NULL) == ST_ACCESS_VIOLATION_ && GetLastError() == SENTINEL_LE);
+    CHECK(pTrk(NULL, NULL, (HANDLE)(uintptr_t)0x44, (const US_T *)(uintptr_t)0xDEAD) == ST_ACCESS_VIOLATION_ && GetLastError() == SENTINEL_LE);
 
     CHECK(pMount(L"C:\\", L"\\\\?\\Volume{0}\\", TRUE) == TRUE);
     CHECK(pMount(NULL, NULL, FALSE) == FALSE && GetLastError() == ERROR_INVALID_PARAMETER);
@@ -581,10 +611,10 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
     CHECK(pReplInt(f_cp1, f_cp2, f_bak, 0, NULL, NULL) == TRUE);
     CHECK(GetFileAttributesW(f_bak) != INVALID_FILE_ATTRIBUTES);
 
-    /* BaseMarkFileForDelete */
-    hf = CreateFileW(f_del, GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    /* BaseMarkFileForDelete (m4: also clears FILE_ATTRIBUTE_READONLY) */
+    hf = CreateFileW(f_del, GENERIC_WRITE | DELETE | FILE_WRITE_ATTRIBUTES, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_READONLY, NULL);
     CHECK(hf != INVALID_HANDLE_VALUE);
-    pMarkDel(hf, 0);
+    pMarkDel(hf, FILE_ATTRIBUTE_READONLY);
     CloseHandle(hf);
     CHECK(GetFileAttributesW(f_del) == INVALID_FILE_ATTRIBUTES);
 
@@ -633,9 +663,9 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
         HANDLE hev = CreateEventW(NULL, TRUE, FALSE, NULL);
         DWORD emask = 0;
         CHECK(pPipeSel(hp, 0x05u, hev) == TRUE);
-        CHECK(pPipeEnm(hp, hev, &emask) == TRUE && emask == 0x05u);
+        CHECK(pPipeEnm(hp, &emask, hev) == TRUE && emask == 0x05u);
         CHECK(pPipeSel(hp, 0u, NULL) == TRUE);
-        CHECK(pPipeEnm(hp, NULL, &emask) == TRUE && emask == 0u);
+        CHECK(pPipeEnm(hp, &emask, NULL) == TRUE && emask == 0u);
         CloseHandle(hev);
         CloseHandle(hp);
     }
@@ -681,12 +711,14 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
     CHECK(hio != INVALID_HANDLE_VALUE);
     if (hio != INVALID_HANDLE_VALUE) {
         SetLastError(SENTINEL_LE);
-        int nw = pHwpr(hio, L"KB5-%ls-%d\n", L"OK", 550);
-        CHECK(nw == 11 && GetLastError() == SENTINEL_LE, "nw=%d", nw);
+        int nw = pHwpr(hio, L"KB5-%ls-%d\n", L"OK\x00DC", 550);
+        CHECK(nw == 12 && GetLastError() == SENTINEL_LE, "nw=%d", nw);
         SetFilePointer(hio, 0, NULL, FILE_BEGIN);
-        WCHAR line[64] = {0};
+        WCHAR line[64];
+        line[0] = L'Z';
+        CHECK(pHgets(line, 1, hio) == line && line[0] == 0);
         WCHAR *got = pHgets(line, 64, hio);
-        CHECK(got == line && wcscmp(line, L"KB5-OK-550\n") == 0, "got=%p", got);
+        CHECK(got == line && wcscmp(line, L"KB5-OK\x00DC-550\n") == 0, "got=%p", got);
         CloseHandle(hio);
         DeleteFileW(f_io);
     }
@@ -700,15 +732,45 @@ static void test_i386_abi(HMODULE kb, HMODULE k32)
     CHECK(abi32_esp_drift(GetProcAddress(kb, "DsBindWithSpnExW"), a6, 6, 0, NULL) == 0);
     unsigned a1[1] = { 0 };
     CHECK(abi32_esp_drift(GetProcAddress(kb, "DsFreeNgcKey"), a1, 1, 0, NULL) == 0);
+
+    /* All 10 fixed C1 stdcall functions + M2 BasepCopyFileCallback@52 */
+    ULONG ac_reason = 0;
+    unsigned a_acex[6] = { 0, 0, 0, 0, (unsigned)(uintptr_t)&ac_reason, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(k32, "BaseCheckAppcompatCacheEx"), a_acex, 6, 0, NULL) == 0);
+    OA_T oa;
+    OA_T *ret_oa = NULL;
+    unsigned a_foa[4] = { (unsigned)(uintptr_t)&oa, 0, 0, (unsigned)(uintptr_t)&ret_oa };
+    CHECK(abi32_esp_drift(GetProcAddress(k32, "BaseFormatObjectAttributes"), a_foa, 4, 0, NULL) == 0);
+
+    HANDLE hreg = NULL;
+    unsigned a_preg[3] = { (unsigned)(uintptr_t)&hreg, 0, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwRegisterCounterSet"), a_preg, 3, 0, NULL) == 0);
+    unsigned a_pdis[2] = { 0, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwDisconnectCounterSet"), a_pdis, 2, 0, NULL) == 0);
+    unsigned a_padd[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwAddQueryItem"), a_padd, 9, 0, NULL) == 0);
+    HANDLE hnot = NULL;
+    unsigned a_pcrn[2] = { (unsigned)(uintptr_t)&hnot, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwCreateNotifier"), a_pcrn, 2, 0, NULL) == 0);
+    if (hnot) CloseHandle(hnot);
+    BOOLEAN alive = 0;
+    unsigned a_palv[3] = { 0, (unsigned)(uintptr_t)&alive, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwIsNotifierAlive"), a_palv, 3, 0, NULL) == 0);
+    unsigned a_psnd[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwSendNotification"), a_psnd, 8, 0, NULL) == 0);
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwSendStatelessNotification"), a_psnd, 8, 0, NULL) == 0);
+    unsigned a_psec[3] = { 0, 0, 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwSetCounterSetSecurity"), a_psec, 3, 0, NULL) == 0);
+
+    unsigned a_cb52[13] = { 0 };
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "BasepCopyFileCallback"), a_cb52, 13, 0, NULL) == 0);
+
     HANDLE hq = NULL;
     unsigned a2[2] = { (unsigned)(uintptr_t)&hq, 0 };
     CHECK(abi32_esp_drift(GetProcAddress(kb, "PcwCreateQuery"), a2, 2, 0, NULL) == 0);
     if (hq) CloseHandle(hq);
     CHECK(abi32_esp_drift(GetProcAddress(kb, "RegKrnGetTermsrvRegistryExtensionFlags"), NULL, 0, 0, NULL) == 0);
     CHECK(abi32_esp_drift(GetProcAddress(kb, "RegKrnSetTermsrvRegistryExtensionFlags"), a1, 1, 0, NULL) == 0);
-    OA_T oa;
-    unsigned a3[3] = { (unsigned)(uintptr_t)&oa, 0, 0 };
-    CHECK(abi32_esp_drift(GetProcAddress(k32, "BaseFormatObjectAttributes"), a3, 3, 0, NULL) == 0);
     CHECK(abi32_esp_drift(GetProcAddress(kb, "GetAdjustObjectAttributesForPrivateNamespaceRoutine"), NULL, 0, 0, NULL) == 0);
     unsigned a4[4] = { 0, 0, 0, 0 };
     CHECK(abi32_esp_drift(GetProcAddress(k32, "WerpNotifyLoadStringResource"), a4, 4, 0, NULL) == 0);

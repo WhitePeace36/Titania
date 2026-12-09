@@ -478,8 +478,154 @@ static PcwNotifierObj *get_pcw_notifier(HANDLE h, tt::Ref &hold)
     return (PcwNotifierObj *)hold->u.custom.data;
 }
 
+static bool probe_copy_security_descriptor(const void *sd, std::vector<uint8_t> &out, NTSTATUS *st_out)
+{
+    out.clear();
+    if (!sd) {
+        *st_out = ST_INVALID_PARAMETER_;
+        return false;
+    }
+    struct SD_REL_HDR {
+        BYTE  Revision;
+        BYTE  Sbz1;
+        WORD  Control;
+        DWORD Owner;
+        DWORD Group;
+        DWORD Sacl;
+        DWORD Dacl;
+    };
+    static_assert(sizeof(SD_REL_HDR) == 20u, "SD_REL_HDR size");
+
+    if (!tt_probe_read_range(sd, sizeof(SD_REL_HDR), st_out)) return false;
+    SD_REL_HDR rel{};
+    memcpy(&rel, sd, sizeof(rel));
+    if (rel.Revision != 1u) {
+        *st_out = ST_INVALID_PARAMETER_;
+        return false;
+    }
+
+    constexpr WORD SE_SELF_RELATIVE_ = 0x8000u;
+    if (rel.Control & SE_SELF_RELATIVE_) {
+        size_t total = sizeof(SD_REL_HDR);
+        auto check_sid_off = [&](DWORD off) -> bool {
+            if (!off) return true;
+            if (off < sizeof(SD_REL_HDR) || off > MAX_PCW_PAYLOAD_BYTES_ - 8u) {
+                *st_out = ST_INVALID_PARAMETER_;
+                return false;
+            }
+            uint8_t sh[8];
+            if (!tt_probe_read_range((const uint8_t *)sd + off, sizeof(sh), st_out)) return false;
+            memcpy(sh, (const uint8_t *)sd + off, sizeof(sh));
+            if (sh[0] != 1u || sh[1] > 15u) {
+                *st_out = ST_INVALID_PARAMETER_;
+                return false;
+            }
+            size_t slen = 8u + (size_t)sh[1] * 4u;
+            if ((size_t)off + slen > MAX_PCW_PAYLOAD_BYTES_) {
+                *st_out = ST_INVALID_PARAMETER_;
+                return false;
+            }
+            if ((size_t)off + slen > total) total = (size_t)off + slen;
+            return true;
+        };
+        auto check_acl_off = [&](DWORD off) -> bool {
+            if (!off) return true;
+            if (off < sizeof(SD_REL_HDR) || off > MAX_PCW_PAYLOAD_BYTES_ - 8u) {
+                *st_out = ST_INVALID_PARAMETER_;
+                return false;
+            }
+            uint8_t ah[8];
+            if (!tt_probe_read_range((const uint8_t *)sd + off, sizeof(ah), st_out)) return false;
+            memcpy(ah, (const uint8_t *)sd + off, sizeof(ah));
+            WORD acl_sz = 0u;
+            memcpy(&acl_sz, ah + 2, sizeof(acl_sz));
+            if (acl_sz < 8u || (size_t)off + (size_t)acl_sz > MAX_PCW_PAYLOAD_BYTES_) {
+                *st_out = ST_INVALID_PARAMETER_;
+                return false;
+            }
+            if ((size_t)off + (size_t)acl_sz > total) total = (size_t)off + (size_t)acl_sz;
+            return true;
+        };
+        if (!check_sid_off(rel.Owner) || !check_sid_off(rel.Group) ||
+            !check_acl_off(rel.Sacl) || !check_acl_off(rel.Dacl)) {
+            return false;
+        }
+        if (!tt_probe_read_range(sd, total, st_out)) return false;
+        out.resize(total);
+        memcpy(out.data(), sd, total);
+        return true;
+    }
+
+    /* Absolute SECURITY_DESCRIPTOR: probe header + referenced SIDs/ACLs and pack self-relative */
+    struct SD_ABS_HDR {
+        BYTE  Revision;
+        BYTE  Sbz1;
+        WORD  Control;
+        void *Owner;
+        void *Group;
+        void *Sacl;
+        void *Dacl;
+    };
+    SD_ABS_HDR abs{};
+    if (!tt_probe_read_range(sd, sizeof(abs), st_out)) return false;
+    memcpy(&abs, sd, sizeof(abs));
+    if (abs.Revision != 1u) {
+        *st_out = ST_INVALID_PARAMETER_;
+        return false;
+    }
+
+    std::vector<uint8_t> owner_b, group_b, sacl_b, dacl_b;
+    auto read_sid_ptr = [&](void *p, std::vector<uint8_t> &dst) -> bool {
+        if (!p) return true;
+        uint8_t sh[8];
+        if (!tt_probe_read_range(p, sizeof(sh), st_out)) return false;
+        memcpy(sh, p, sizeof(sh));
+        if (sh[0] != 1u || sh[1] > 15u) { *st_out = ST_INVALID_PARAMETER_; return false; }
+        size_t slen = 8u + (size_t)sh[1] * 4u;
+        if (!tt_probe_read_range(p, slen, st_out)) return false;
+        dst.resize(slen);
+        memcpy(dst.data(), p, slen);
+        return true;
+    };
+    auto read_acl_ptr = [&](void *p, std::vector<uint8_t> &dst) -> bool {
+        if (!p) return true;
+        uint8_t ah[8];
+        if (!tt_probe_read_range(p, sizeof(ah), st_out)) return false;
+        memcpy(ah, p, sizeof(ah));
+        WORD acl_sz = 0u;
+        memcpy(&acl_sz, ah + 2, sizeof(acl_sz));
+        if (acl_sz < 8u || acl_sz > MAX_PCW_PAYLOAD_BYTES_) { *st_out = ST_INVALID_PARAMETER_; return false; }
+        if (!tt_probe_read_range(p, acl_sz, st_out)) return false;
+        dst.resize(acl_sz);
+        memcpy(dst.data(), p, acl_sz);
+        return true;
+    };
+    if (!read_sid_ptr(abs.Owner, owner_b) || !read_sid_ptr(abs.Group, group_b) ||
+        !read_acl_ptr(abs.Sacl, sacl_b) || !read_acl_ptr(abs.Dacl, dacl_b)) {
+        return false;
+    }
+
+    size_t total = sizeof(SD_REL_HDR) + owner_b.size() + group_b.size() + sacl_b.size() + dacl_b.size();
+    if (total > MAX_PCW_PAYLOAD_BYTES_) {
+        *st_out = ST_INVALID_PARAMETER_;
+        return false;
+    }
+    SD_REL_HDR packed{};
+    packed.Revision = 1u;
+    packed.Sbz1 = abs.Sbz1;
+    packed.Control = (WORD)(abs.Control | SE_SELF_RELATIVE_);
+    size_t off = sizeof(SD_REL_HDR);
+    out.resize(total);
+    if (!owner_b.empty()) { packed.Owner = (DWORD)off; memcpy(out.data() + off, owner_b.data(), owner_b.size()); off += owner_b.size(); }
+    if (!group_b.empty()) { packed.Group = (DWORD)off; memcpy(out.data() + off, group_b.data(), group_b.size()); off += group_b.size(); }
+    if (!sacl_b.empty())  { packed.Sacl  = (DWORD)off; memcpy(out.data() + off, sacl_b.data(),  sacl_b.size());  off += sacl_b.size();  }
+    if (!dacl_b.empty())  { packed.Dacl  = (DWORD)off; memcpy(out.data() + off, dacl_b.data(),  dacl_b.size());  off += dacl_b.size();  }
+    memcpy(out.data(), &packed, sizeof(packed));
+    return true;
+}
+
 static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_STRING *name,
-                                               const void *security_descriptor, ULONG flags)
+                                               const void *security_descriptor)
 {
     SaveLastError save_le;
     if (!ph_reg) return ST_INVALID_PARAMETER_;
@@ -494,10 +640,7 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     std::vector<uint8_t> sd_bytes;
     bool has_sd = false;
     if (security_descriptor) {
-        /* Validate at least the 20-byte Win32 SECURITY_DESCRIPTOR header */
-        if (!tt_probe_read_range(security_descriptor, 20u, &st)) return st;
-        sd_bytes.resize(20u);
-        memcpy(sd_bytes.data(), security_descriptor, 20u);
+        if (!probe_copy_security_descriptor(security_descriptor, sd_bytes, &st)) return st;
         has_sd = true;
     }
 
@@ -505,7 +648,7 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     auto *reg = new PcwCounterSetReg();
     reg->upper_name = key;
     reg->orig_name = std::move(cs_name);
-    reg->flags = flags;
+    reg->flags = 0u;
     reg->connected = true;
     reg->has_sd = has_sd;
     reg->sd = std::move(sd_bytes);
@@ -541,9 +684,10 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     return ST_SUCCESS_;
 }
 
-static WINAPI NTSTATUS tt_PcwDisconnectCounterSet(HANDLE h_reg)
+static WINAPI NTSTATUS tt_PcwDisconnectCounterSet(HANDLE h_reg, ULONG flags)
 {
     SaveLastError save_le;
+    (void)flags;
     tt::Ref hold;
     PcwCounterSetReg *reg = get_pcw_reg(h_reg, hold);
     if (!reg) return ST_INVALID_HANDLE_;
@@ -592,9 +736,12 @@ static WINAPI NTSTATUS tt_PcwAddQueryItem(HANDLE h_query, ULONG id,
                                          const UNICODE_STRING *machine_name,
                                          const UNICODE_STRING *counterset_name,
                                          const UNICODE_STRING *instance_mask,
-                                         ULONG flags, const void *user_data)
+                                         ULONG flags, const void *user_data,
+                                         ULONG reserved1, ULONG reserved2)
 {
     SaveLastError save_le;
+    (void)reserved1;
+    (void)reserved2;
     tt::Ref hold;
     PcwQueryObj *q = get_pcw_query(h_query, hold);
     if (!q) return ST_INVALID_HANDLE_;
@@ -733,8 +880,7 @@ static WINAPI NTSTATUS tt_PcwEnumerateInstances(const UNICODE_STRING *machine_na
     return ST_SUCCESS_;
 }
 
-static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_STRING *name,
-                                            ULONG flags)
+static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_STRING *name)
 {
     SaveLastError save_le;
     if (!ph_notifier) return ST_INVALID_PARAMETER_;
@@ -752,7 +898,7 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
     }
     auto *n = new PcwNotifierObj();
     n->name = std::move(n_name);
-    n->flags = flags;
+    n->flags = 0u;
     n->alive = true;
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -772,9 +918,10 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
     return ST_SUCCESS_;
 }
 
-static WINAPI NTSTATUS tt_PcwIsNotifierAlive(HANDLE h_notifier, BOOLEAN *p_is_alive)
+static WINAPI NTSTATUS tt_PcwIsNotifierAlive(HANDLE h_notifier, BOOLEAN *p_is_alive, ULONG flags)
 {
     SaveLastError save_le;
+    (void)flags;
     tt::Ref hold;
     PcwNotifierObj *n = get_pcw_notifier(h_notifier, hold);
     if (!n) return ST_INVALID_HANDLE_;
@@ -790,9 +937,10 @@ static WINAPI NTSTATUS tt_PcwIsNotifierAlive(HANDLE h_notifier, BOOLEAN *p_is_al
 static WINAPI NTSTATUS tt_PcwSendNotification(HANDLE h_notifier, ULONG notif_id,
                                              const void *in_buf, ULONG in_size,
                                              void *out_buf, ULONG out_size,
-                                             ULONG *bytes_returned)
+                                             ULONG *bytes_returned, void *overlapped)
 {
     SaveLastError save_le;
+    (void)overlapped;
     tt::Ref hold;
     PcwNotifierObj *n = get_pcw_notifier(h_notifier, hold);
     if (!n) return ST_INVALID_HANDLE_;
@@ -830,10 +978,11 @@ static WINAPI NTSTATUS tt_PcwSendStatelessNotification(const UNICODE_STRING *cou
                                                       ULONG notif_id,
                                                       const void *in_buf, ULONG in_size,
                                                       void *out_buf, ULONG out_size,
-                                                      ULONG *bytes_returned)
+                                                      ULONG *bytes_returned, void *overlapped)
 {
     SaveLastError save_le;
     (void)notif_id;
+    (void)overlapped;
     NTSTATUS st = ST_SUCCESS_;
     std::u16string cs;
     if (!probe_unicode_str(counterset_name, cs, &st)) return st;
@@ -928,24 +1077,16 @@ static WINAPI NTSTATUS tt_PcwCompleteNotification(HANDLE h_notifier, ULONG notif
 
 static WINAPI NTSTATUS tt_PcwSetCounterSetSecurity(const UNICODE_STRING *counterset_name,
                                                   ULONG security_info,
-                                                  const void *security_descriptor,
-                                                  ULONG sd_length)
+                                                  const void *security_descriptor)
 {
     SaveLastError save_le;
     NTSTATUS st = ST_SUCCESS_;
     std::u16string cs;
     if (!probe_unicode_str(counterset_name, cs, &st)) return st;
     if (cs.empty()) return ST_INVALID_PARAMETER_;
-    if (sd_length > MAX_PCW_PAYLOAD_BYTES_) return ST_INVALID_PARAMETER_;
-    if (sd_length > 0u) {
-        if (!security_descriptor) return ST_INVALID_PARAMETER_;
-        if (!tt_probe_read_range(security_descriptor, sd_length, &st)) return st;
-    } else if (!security_descriptor) {
-        return ST_INVALID_PARAMETER_;
-    }
 
-    std::vector<uint8_t> sd_copy(sd_length);
-    if (sd_length > 0u) memcpy(sd_copy.data(), security_descriptor, sd_length);
+    std::vector<uint8_t> sd_copy;
+    if (!probe_copy_security_descriptor(security_descriptor, sd_copy, &st)) return st;
 
     std::u16string key = to_upper_u16(cs);
     std::lock_guard<std::mutex> lk(g_pcw_mu);
@@ -1061,10 +1202,12 @@ static void *get_or_alloc_guest_slot(void **slot_ptr, size_t bytes, bool init_hk
 static WINAPI LONG tt_CLOSE_LOCAL_HANDLE_INTERNAL(HKEY h_key)
 {
     SaveLastError save_le;
-    if (!h_key) return (LONG)ERR_INVALID_HANDLE_;
-    static void *s_rc = nullptr;
-    auto fn = cached_fn<LONG (WINAPI *)(HKEY)>(&s_rc, "advapi32", "RegCloseKey");
-    return fn ? fn(h_key) : (LONG)ERR_NOT_SUPPORTED_;
+    if (is_predefined_hkey(h_key)) return (LONG)ERR_SUCCESS_;
+    if (!h_key || h_key == INVALID_HANDLE_VALUE || is_pseudo_handle(h_key))
+        return (LONG)ERR_INVALID_HANDLE_;
+    tt::Ref o = tt::handle(h_key, TT_OBJ_KEY);
+    if (!o) return (LONG)ERR_INVALID_HANDLE_;
+    return tt_handle_close_if(h_key, o.get()) ? (LONG)ERR_SUCCESS_ : (LONG)ERR_INVALID_HANDLE_;
 }
 
 static WINAPI LONG tt_GetHivePath(HKEY h_key, WCHAR *psz_path, DWORD *pcch_path)
@@ -1423,8 +1566,10 @@ static WINAPI BOOL tt_BaseCheckAppcompatCache(LPCWSTR app_name, HANDLE file_hand
 }
 
 static WINAPI BOOL tt_BaseCheckAppcompatCacheEx(LPCWSTR app_name, HANDLE file_handle,
-                                                LPCWSTR env, DWORD flags, ULONG *pdw_reason)
+                                                LPCWSTR env, USHORT exe_type,
+                                                ULONG *pdw_reason, ULONG flags)
 {
+    (void)exe_type;
     (void)flags;
     return check_appcompat_cache_impl(app_name, file_handle, env, pdw_reason);
 }
@@ -1661,7 +1806,13 @@ static WINAPI void tt_BaseReleaseProcessDllPath(WCHAR *p_path)
 
 static WINAPI WCHAR *tt_BaseGetProcessExePath(LPCWSTR lp_name)
 {
-    (void)lp_name;
+    if (lp_name) {
+        std::u16string tmp;
+        if (!probe_copy_wstr(lp_name, tmp, 4096)) {
+            tt_set_last_error(ERR_NOACCESS_);
+            return nullptr;
+        }
+    }
     std::u16string dir = query_current_exe_dir();
     return alloc_tracked_guest_wstr(dir);
 }
@@ -1686,31 +1837,27 @@ static WINAPI void tt_BaseInvalidateProcessSearchPathCache(void)
 
 /* ---- 4C. Object Attributes & Private Namespace (3 exports) ---- */
 
-static WINAPI tt_oa_raw *tt_BaseFormatObjectAttributes(tt_oa_raw *oa,
-                                                       const SECURITY_ATTRIBUTES_KB5 *sa,
-                                                       UNICODE_STRING *object_name)
+static WINAPI NTSTATUS tt_BaseFormatObjectAttributes(tt_oa_raw *oa,
+                                                     const SECURITY_ATTRIBUTES_KB5 *sa,
+                                                     UNICODE_STRING *object_name,
+                                                     tt_oa_raw **returned_oa)
 {
-    if (!sa && !object_name) return nullptr;
-    if (!oa) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
-        return nullptr;
-    }
-    if (!probe_write(oa, sizeof(*oa))) {
-        tt_set_last_error(ERR_NOACCESS_);
-        return nullptr;
-    }
+    SaveLastError save_le;
+    if (!returned_oa) return ST_INVALID_PARAMETER_;
+    NTSTATUS st = ST_SUCCESS_;
+    if (!tt_probe_write_range(returned_oa, sizeof(*returned_oa), &st)) return st;
+    *returned_oa = nullptr;
+
+    if (!sa && !object_name) return ST_SUCCESS_;
+    if (!oa) return ST_INVALID_PARAMETER_;
+    if (!tt_probe_write_range(oa, sizeof(*oa), &st)) return st;
+
     SECURITY_ATTRIBUTES_KB5 sa_copy{};
     if (sa) {
-        if (!probe_read(sa, sizeof(sa_copy))) {
-            tt_set_last_error(ERR_NOACCESS_);
-            return nullptr;
-        }
+        if (!tt_probe_read_range(sa, sizeof(sa_copy), &st)) return st;
         memcpy(&sa_copy, sa, sizeof(sa_copy));
     }
-    if (object_name && !probe_read(object_name, sizeof(*object_name))) {
-        tt_set_last_error(ERR_NOACCESS_);
-        return nullptr;
-    }
+    if (object_name && !tt_probe_read_range(object_name, sizeof(*object_name), &st)) return st;
 
     oa->Length = sizeof(tt_oa_raw);
     oa->RootDirectory = nullptr;
@@ -1718,7 +1865,8 @@ static WINAPI tt_oa_raw *tt_BaseFormatObjectAttributes(tt_oa_raw *oa,
     oa->Attributes = (sa && sa_copy.bInheritHandle) ? 0x00000002u /* OBJ_INHERIT */ : 0u;
     oa->SecurityDescriptor = sa ? sa_copy.lpSecurityDescriptor : nullptr;
     oa->SecurityQualityOfService = nullptr;
-    return oa;
+    *returned_oa = oa;
+    return ST_SUCCESS_;
 }
 
 static WINAPI void tt_BasepAdjustObjectAttributesForPrivateNamespace(tt_oa_raw *oa)
@@ -1757,28 +1905,52 @@ static WINAPI void *tt_GetAdjustObjectAttributesForPrivateNamespaceRoutine(void)
 static WINAPI void tt_BaseMarkFileForDelete(HANDLE file_handle, ULONG file_attributes)
 {
     SaveLastError save_le;
-    (void)file_attributes;
     if (!file_handle || file_handle == INVALID_HANDLE_VALUE || is_pseudo_handle(file_handle))
         return;
     struct {
         ULONG_PTR Status;
         ULONG_PTR Information;
     } iosb{};
+    if (file_attributes & 0x1u /* FILE_ATTRIBUTE_READONLY */) {
+        struct {
+            int64_t CreationTime;
+            int64_t LastAccessTime;
+            int64_t LastWriteTime;
+            int64_t ChangeTime;
+            DWORD   FileAttributes;
+            DWORD   Pad;
+        } bi{};
+        DWORD cleared = file_attributes & ~0x1u;
+        bi.FileAttributes = cleared ? cleared : 0x80u /* FILE_ATTRIBUTE_NORMAL */;
+        (void)tt_nt_set_info_file_internal(file_handle, &iosb, &bi, sizeof(bi),
+                                           4 /* FileBasicInformation */);
+    }
     BYTE delete_flag = 1u;
     (void)tt_nt_set_info_file_internal(file_handle, &iosb, &delete_flag, sizeof(delete_flag),
                                        13 /* FileDispositionInformation */);
 }
 
-static WINAPI DWORD tt_BasepCopyFileCallback(BOOL continue_by_default, DWORD win32_err,
-                                             void *context, void *stream_bytes_copied,
-                                             DWORD callback_reason)
+static WINAPI DWORD tt_BasepCopyFileCallback(LONGLONG total_file_size,
+                                             LONGLONG total_bytes_transferred,
+                                             LONGLONG stream_size,
+                                             LONGLONG stream_bytes_transferred,
+                                             DWORD stream_number,
+                                             DWORD callback_reason,
+                                             HANDLE src_file,
+                                             HANDLE dst_file,
+                                             void *data)
 {
     SaveLastError save_le;
-    (void)win32_err;
-    (void)context;
-    (void)stream_bytes_copied;
+    (void)total_file_size;
+    (void)total_bytes_transferred;
+    (void)stream_size;
+    (void)stream_bytes_transferred;
+    (void)stream_number;
     (void)callback_reason;
-    return continue_by_default ? 0u /* PROGRESS_CONTINUE */ : 1u /* PROGRESS_CANCEL */;
+    (void)src_file;
+    (void)dst_file;
+    (void)data;
+    return 0u; /* PROGRESS_CONTINUE */
 }
 
 static WINAPI BOOL tt_BasepCopyFileExW(LPCWSTR existing_name, LPCWSTR new_name,
@@ -1822,15 +1994,24 @@ static WINAPI BOOL tt_BasepCopyFileExW(LPCWSTR existing_name, LPCWSTR new_name,
     return fn(existing_name, new_name, progress_routine, data, pb_cancel, copy_flags);
 }
 
-static WINAPI NTSTATUS tt_BasepNotifyTrackingService(HANDLE src_handle, HANDLE dst_handle,
-                                                     LPCWSTR src_path, LPCWSTR dst_path)
+static WINAPI NTSTATUS tt_BasepNotifyTrackingService(HANDLE *existing_handle,
+                                                     const tt_oa_raw *oa,
+                                                     HANDLE new_handle,
+                                                     const UNICODE_STRING *new_path)
 {
     SaveLastError save_le;
-    (void)src_handle;
-    (void)dst_handle;
-    size_t len = 0u;
-    if (src_path && !tt_safe_cwcsnlen(src_path, 32768u, &len)) return ST_ACCESS_VIOLATION_;
-    if (dst_path && !tt_safe_cwcsnlen(dst_path, 32768u, &len)) return ST_ACCESS_VIOLATION_;
+    (void)new_handle;
+    NTSTATUS st = ST_SUCCESS_;
+    if (existing_handle && !tt_probe_write_range(existing_handle, sizeof(*existing_handle), &st))
+        return st;
+    if (oa) {
+        tt_oa parsed{};
+        if (!tt_probe_oa(oa, parsed, &st)) return st;
+    }
+    if (new_path) {
+        std::u16string tmp;
+        if (!probe_unicode_str(new_path, tmp, &st)) return st;
+    }
     /* Standalone workstation: Distributed Link Tracking service not required */
     return ST_SUCCESS_;
 }
@@ -2048,7 +2229,7 @@ static WINAPI BOOL tt_NamedPipeEventSelect(HANDLE pipe, DWORD event_mask, HANDLE
     return TRUE;
 }
 
-static WINAPI BOOL tt_NamedPipeEventEnum(HANDLE pipe, HANDLE event_handle, DWORD *p_event_mask)
+static WINAPI BOOL tt_NamedPipeEventEnum(HANDLE pipe, DWORD *p_event_mask, HANDLE event_handle)
 {
     if (!pipe || pipe == INVALID_HANDLE_VALUE || is_pseudo_handle(pipe)) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
@@ -2057,6 +2238,14 @@ static WINAPI BOOL tt_NamedPipeEventEnum(HANDLE pipe, HANDLE event_handle, DWORD
     tt::Ref f = tt::handle(pipe, 0);
     if (!f || f->type != TT_OBJ_FILE || !f->u.file.pipe) {
         tt_set_last_error(ERR_INVALID_HANDLE_);
+        return FALSE;
+    }
+    if (!p_event_mask) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (!probe_write(p_event_mask, sizeof(*p_event_mask))) {
+        tt_set_last_error(ERR_NOACCESS_);
         return FALSE;
     }
     if (event_handle) {
@@ -2069,14 +2258,6 @@ static WINAPI BOOL tt_NamedPipeEventEnum(HANDLE pipe, HANDLE event_handle, DWORD
             tt_set_last_error(ERR_INVALID_HANDLE_);
             return FALSE;
         }
-    }
-    if (!p_event_mask) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
-        return FALSE;
-    }
-    if (!probe_write(p_event_mask, sizeof(*p_event_mask))) {
-        tt_set_last_error(ERR_NOACCESS_);
-        return FALSE;
     }
 
     DWORD mask = 0u;
@@ -2201,6 +2382,10 @@ static CDECL WCHAR *tt_hgets(WCHAR *buf, int max_count, HANDLE h_file)
     if ((size_t)max_count > (SIZE_MAX / sizeof(WCHAR))) return nullptr;
     if (!probe_write(buf, (size_t)max_count * sizeof(WCHAR))) return nullptr;
     if (!h_file || h_file == INVALID_HANDLE_VALUE || is_pseudo_handle(h_file)) return nullptr;
+    if (max_count == 1) {
+        buf[0] = 0;
+        return buf;
+    }
 
     static void *s_rf = nullptr;
     auto pRF = cached_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>(
@@ -2214,13 +2399,54 @@ static CDECL WCHAR *tt_hgets(WCHAR *buf, int max_count, HANDLE h_file)
     auto *sc = (HgetsScratch *)tt_heap_alloc(sizeof(HgetsScratch), true);
     if (!sc) return nullptr;
 
+    auto read_byte = [&](unsigned char &out_b) -> bool {
+        sc->got = 0u;
+        if (!pRF(h_file, &sc->ch, 1u, &sc->got, nullptr) || sc->got == 0u) return false;
+        out_b = sc->ch;
+        return true;
+    };
+
     int pos = 0;
     while (pos < max_count - 1) {
-        sc->got = 0u;
-        if (!pRF(h_file, &sc->ch, 1u, &sc->got, nullptr) || sc->got == 0u) break;
-        if (sc->ch == '\r') continue;
-        buf[pos++] = (WCHAR)sc->ch;
-        if (sc->ch == '\n') break;
+        unsigned char b0 = 0u;
+        if (!read_byte(b0)) break;
+        if (b0 == '\r') continue;
+        if (b0 < 0x80u) {
+            buf[pos++] = (WCHAR)b0;
+            if (b0 == '\n') break;
+            continue;
+        }
+        uint32_t cp = 0xFFFDu;
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            unsigned char b1 = 0u;
+            if (read_byte(b1) && (b1 & 0xC0u) == 0x80u)
+                cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            unsigned char b1 = 0u, b2 = 0u;
+            if (read_byte(b1) && (b1 & 0xC0u) == 0x80u &&
+                read_byte(b2) && (b2 & 0xC0u) == 0x80u) {
+                uint32_t v = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+                if (v >= 0x800u && !(v >= 0xD800u && v <= 0xDFFFu)) cp = v;
+            }
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            unsigned char b1 = 0u, b2 = 0u, b3 = 0u;
+            if (read_byte(b1) && (b1 & 0xC0u) == 0x80u &&
+                read_byte(b2) && (b2 & 0xC0u) == 0x80u &&
+                read_byte(b3) && (b3 & 0xC0u) == 0x80u) {
+                uint32_t v = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                             ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+                if (v >= 0x10000u && v <= 0x10FFFFu) cp = v;
+            }
+        }
+        if (cp <= 0xFFFFu) {
+            buf[pos++] = (WCHAR)cp;
+        } else if (pos + 2 <= max_count - 1) {
+            cp -= 0x10000u;
+            buf[pos++] = (WCHAR)(0xD800u | (cp >> 10));
+            buf[pos++] = (WCHAR)(0xDC00u | (cp & 0x3FFu));
+        } else {
+            buf[pos++] = (WCHAR)0xFFFDu;
+        }
     }
     tt_heap_free(sc);
     if (pos == 0) return nullptr;
@@ -2252,6 +2478,10 @@ static CDECL int tt_hwprintf(HANDLE h_file, const WCHAR *fmt, ...)
     if (n < 0) {
         size_t actual = 0u;
         while (actual < cap - 1u && wbuf[actual]) actual++;
+        if (actual == 0u) {
+            tt_heap_free(wbuf);
+            return -1;
+        }
         n = (int)actual;
     }
 

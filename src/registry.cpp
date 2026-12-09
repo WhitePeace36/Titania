@@ -3811,7 +3811,9 @@ static WINAPI LONG tt_RegCloseKey(HANDLE k)
 {
     TT_REG_CALL;
     if ((((ULONG_PTR)predefined(k)) & 0xFFFFFFF0u) == 0x80000000u) return ERROR_SUCCESS;   /* predefined keys */
-    return tt_handle_close(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    tt::Ref o = tt::handle(k, TT_OBJ_KEY);
+    if (!o) return ERROR_INVALID_HANDLE;
+    return tt_handle_close_if(k, o.get()) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 /* the changes are in the log already: make them durable */
 static WINAPI LONG tt_RegFlushKey(HANDLE k)
