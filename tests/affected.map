@@ -8,7 +8,13 @@
 # core: every test goes through these
 include/titania.h       FULL
 include/com.h           FULL
-src/ntdll*.cpp          FULL
+# ntdll: the core files run everything; every other src/ntdll_*.cpp has its own line below (a "src/ntdll*.cpp FULL"
+# glob here made all of those lines dead: FULL wins)
+src/ntdll.cpp           FULL
+src/ntdll_vm.cpp        FULL
+src/ntdll_thread.cpp    FULL
+src/ntdll_sysinfo.cpp   FULL
+src/ntdll_obj.cpp       ^(ntdll|ntdll_wave\w+|ntdll_ext_433|ntdll_wcp_timer2_513|keyed_event_probe_508|sync|syscall|shared|process|security|iocp|ac_\w+|kmt_keyed_mutex_shm_506|export_parity|builtin)\b
 src/loader*.cpp         FULL
 src/loader_internal.h   FULL
 src/sync.cpp            FULL
