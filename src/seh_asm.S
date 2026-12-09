@@ -250,8 +250,12 @@ tt_restore_context_iret:
     .globl \name
     .type \name, @function
 \name:
+    .cfi_startproc
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x510, %rsp                  /* 0x20 home, 0x10 free, tt_self_context (0x4d0 + 0x10) */
     leaq 0x30(%rsp), %rax
@@ -270,7 +274,9 @@ tt_restore_context_iret:
     call \impl
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
     .size \name, .-\name
 .endm
 SELF_CTX_ENTRY tt_NtGetContextThread, tt_nt_get_context_entry

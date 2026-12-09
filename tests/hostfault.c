@@ -422,6 +422,24 @@ static void run_child(const char *exe, const char *mode, DWORD want)
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
 }
 
+#ifdef __x86_64__
+/* an instrumentation callback (counts, passes on): continuing after a host fault goes through ntdll's NtContinue */
+volatile LONG icb_calls;
+void icb(void);
+__asm__(".text\n.globl icb\nicb:\n    pushfq\n    lock incl icb_calls(%rip)\n    popfq\n    jmp *%r10\n");
+static void test_vectored_with_callback(void)
+{
+    struct { ULONG version, reserved; void *cb; } i = { 0, 0, (void *)icb };
+    LONG (WINAPI *sip)(HANDLE, ULONG, void *, ULONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationProcess");
+    DWORD old;
+    CHECK(VirtualProtect(noaccess + 0x1000, 0x1000, PAGE_NOACCESS, &old), "callback: VirtualProtect");
+    CHECK(sip && sip(GetCurrentProcess(), 40, &i, sizeof i) == 0, "callback: set");
+    test_vectored();
+    i.cb = NULL;
+    CHECK(sip && sip(GetCurrentProcess(), 40, &i, sizeof i) == 0, "callback: clear");
+    CHECK(icb_calls > 0, "callback: never called");
+}
+#endif
 int main(int argc, char **argv)
 {
     HMODULE crt = GetModuleHandleA("msvcrt.dll");
@@ -438,6 +456,9 @@ int main(int argc, char **argv)
     if (argc > 1) return child(argv[1]);
     setvbuf(stdout, NULL, _IONBF, 0);
     test_vectored();
+#ifdef __x86_64__
+    test_vectored_with_callback();
+#endif
     test_frame();
     test_callback();
     test_guard();

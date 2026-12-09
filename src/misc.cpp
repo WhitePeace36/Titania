@@ -1316,16 +1316,19 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
 }
 static BOOL get_thread_context(HANDLE h, CONTEXT *c, tt_self_context *self)
 {
-    if (!c) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    NTSTATUS pst;   /* as NtGetContextThread probes it: a bad or misaligned pointer is ERROR_NOACCESS */
+    if (!c || !tt_probe_write_aligned(c, sizeof *c, TT_64 ? 16 : 4, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     BOOL ok = tt_thread_context(h, c, false, self);
     if (__builtin_expect(tt_debug >= 2, 0)) tt_log("GetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
     return ok;
 }
 static BOOL set_thread_context(HANDLE h, const CONTEXT *c, tt_self_context *self)
 {
-    if (h == (HANDLE)(LONG_PTR)-2 && c && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
+    NTSTATUS pst;   /* as NtSetContextThread probes it (bug: a bad pointer was read) */
+    if (!c || !tt_probe_read_aligned(c, sizeof *c, TT_64 ? 16 : 4, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (h == (HANDLE)(LONG_PTR)-2 && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
     BOOL ok = tt_thread_context(h, (CONTEXT *)c, true, self);
-    if (__builtin_expect(tt_debug >= 2, 0) && c) tt_log("SetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
+    if (__builtin_expect(tt_debug >= 2, 0)) tt_log("SetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
     return ok;
 }
 #ifdef __x86_64__

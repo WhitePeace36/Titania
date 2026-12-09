@@ -7,6 +7,13 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-09: the trap flag across system calls (577)
+
+The SIGSYS handler clears TF in the frame it returns to (one `and`); the `int 0x2e` exit tests the saved flags
+once. `NtClose(invalid)` in a loop, baseline and new binary alternated on a loaded host (load 8-20, so minima):
+direct `syscall` 2765 -> 2265 ns (quiet host before: ~2400), through ntdll's stub 7.2 -> 6.8 ns. No change
+beyond noise.
+
 ## 2026-12-09: fault-safe lstrlen/lstrcpy (576)
 
 The lstr functions answer memory that cannot be used with 0/NULL as on Windows (no fault in host code): a

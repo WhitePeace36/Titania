@@ -1981,6 +1981,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self)
             DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
             if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
             if (parts & 0x10) tt_dr_set(t, c);
+            if ((parts & 0x40) && tt_debug) tt_log("SetThreadContext on the calling thread: the XSTATE part (AVX state) is not applied\n");
 #ifdef __x86_64__
             if (regs) {
                 CONTEXT *d = &self->ctx;

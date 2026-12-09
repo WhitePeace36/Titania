@@ -198,6 +198,11 @@ static void test_set_context_no_parts(void)
     CHECKX((DWORD)set(GetCurrentThread(), NULL), 0xC0000005u);
     CHECKX((DWORD)set((HANDLE)(ULONG_PTR)0x7FFFFFF0, &z), 0xC0000008u);
     CHECKX((DWORD)set(GetCurrentThread(), (CONTEXT *)((char *)&z + 1)), 0x80000002u);   /* STATUS_DATATYPE_MISALIGNMENT */
+    /* kernel32 with a pointer that cannot be read or written (bug: read unprobed, a fault in the runtime) */
+    SetLastError(0);
+    CHECK(!SetThreadContext(GetCurrentThread(), (CONTEXT *)(ULONG_PTR)16) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0);
+    CHECK(!GetThreadContext(GetCurrentThread(), (CONTEXT *)(ULONG_PTR)16) && GetLastError() == ERROR_NOACCESS);
     HANDLE weak = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
     CHECK(weak != NULL);
     if (weak) {

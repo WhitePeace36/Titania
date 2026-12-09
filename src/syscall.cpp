@@ -1374,9 +1374,10 @@ void tt_self_context_init(tt_self_context *self)
     }
     if (in_span(ret, tt_instr_nt_entry, tt_instr_nt_entry_end)) {   /* a stub, with an instrumentation callback set */
         const uintptr_t *f = (const uintptr_t *)c->Rbp;
-        c->Rbp = f[0]; c->Rsp = f[1];
+        c->Rbp = f[0]; c->Rsp = f[1]; c->EFlags = (DWORD)f[-2];   /* (the flags the stub was called with) */
     }
-    int n = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtGetContextThread");
+    int n = __atomic_load_n(&self_ctx_stub, __ATOMIC_RELAXED);
+    if (n < 0 && stubs_on && (n = tt_syscall_stub_index(TT_STUBS_NTDLL, "NtGetContextThread")) >= 0) __atomic_store_n(&self_ctx_stub, n, __ATOMIC_RELAXED);
     uint8_t *stubs = stubs_on && n >= 0 ? tt_ntdll_stubs() : NULL;
     c->Rip = stubs ? (uintptr_t)stubs + 32u * (unsigned)n + 0x14 : (uintptr_t)tt_self_ctx_ret;
 }
