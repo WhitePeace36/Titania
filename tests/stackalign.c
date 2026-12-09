@@ -497,16 +497,17 @@ static void run_mod(unsigned mod, const char *self, const char *tmpfile)
         }
     }
 #ifndef _WIN64
-    /* Direct WOW64 syscall crossing (implemented + unimplemented + out-of-range) and ntdll _alldvrm/_aulldvrm (topic 524) */
+    /* Direct WOW64 syscall crossing (implemented, three arguments, out-of-range) and ntdll _alldvrm/_aulldvrm (topic 524) */
     {
         HMODULE nt = GetModuleHandleA("ntdll.dll");
-        /* Windows 10 SSNs: NtClose = 0x0F, NtYieldExecution = 0x46, NtMapUserPhysicalPagesScatter (unimplemented) = 0x03 */
+        /* Windows 10 SSNs: NtClose = 0x0F, NtYieldExecution = 0x46, NtMapUserPhysicalPagesScatter = 0x03 (implemented since
+         * ntdll wave 3; every ntdll number is now, so no STATUS_NOT_IMPLEMENTED crossing is left to enter) */
         const uintptr_t bad_h[] = { (uintptr_t)0xdead0 };
         CHECK(call_wow64_at_sp(0x0Fu, mod, 1, bad_h) == (LONG)0xC0000008L /* STATUS_INVALID_HANDLE */);
         LONG yst = call_wow64_at_sp(0x46u, mod, 0, NULL);
         CHECK(yst == 0 || yst == 0x40000024L /* STATUS_NO_YIELD_PERFORMED */);
         const uintptr_t ua[] = { 0, 0, 0 };
-        CHECK(call_wow64_at_sp(0x03u, mod, 3, ua) == (LONG)0xC0000002L /* STATUS_NOT_IMPLEMENTED via label 4: */);
+        CHECK(call_wow64_at_sp(0x03u, mod, 3, ua) == 0 /* no pages: STATUS_SUCCESS */);
         CHECK(call_wow64_at_sp(0x1FFEu, mod, 0, NULL) == (LONG)0xC000001CL /* STATUS_INVALID_SYSTEM_SERVICE */);
         void *p_sdvrm = (void *)GetProcAddress(nt, "_alldvrm");
         void *p_udvrm = (void *)GetProcAddress(nt, "_aulldvrm");
