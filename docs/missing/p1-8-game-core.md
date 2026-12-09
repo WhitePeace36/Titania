@@ -28,7 +28,7 @@
 - [x] Live non-Titania parent process visibility across SystemProcessIdInformation (class 88), SystemProcessInformation (class 5), and TH32CS_SNAPPROCESS via /proc/<pid>/exe (AION 2 / Steam / reaper).
 - [x] Hot-path performance & Wayland frame pacing: 0-XMM-spill WINAPI sync/wait/input/time paths, WaitOnAddress/CV LIFO + short spin, WM_MOUSEMOVE msg_waiting wake-gating, tt-wayland wp_presentation_feedback throttling + vk_surface wp_content_type_v1, PR_SET_TIMERSLACK + 100 ns wait precision, leaf Invariant-TSC QPC, and never mutating Linux thread priorities (setpriority/sched_setscheduler/rtkit) from Windows priority APIs (Deadlock / GW2).
 - [x] In-image builtin WNDPROC thunk identity (tt_builtin_thunk_target across all builtin DLLs with compact lazy PE EATs) and User32 sync_backend/ShowWindow/SetWindowLong WM_SIZE state machine parity (FragPunk / codepage awmsg).
-- [x] Wayland buffer attach refcounting (gdi_buf::busy + wl_buffer.release), seat keyboard/pointer loss teardown, CLOCK_MONOTONIC pthread_cond_clockwait, and i386 inline-asm [[gnu::noinline, gnu::noipa]] enforced via tools/audit_guardrails.py.
+- [ ] Wayland buffer attach refcounting (gdi_buf::busy + wl_buffer.release), seat keyboard/pointer loss teardown, CLOCK_MONOTONIC pthread_cond_clockwait, and i386 inline-asm [[gnu::noinline, gnu::noipa]] enforced via tools/audit_guardrails.py.
 - [x] x64/i386 SEH/CONTEXT parity (EFlags restore/sanitize, Dr0-Dr7, CONTEXT_ARCH, XState) and per-DLL shared-export-table ordinal parity in src/ordinals.inc (Plutonium BO2 / xinput* / dwmapi / shcore / uxtheme).
 - [x] i386: realign the stack to 16 bytes at every crossing from Windows code into host code (native anti-cheat modules, lsteamclient, unix-call thunks, Vulkan); CachyOS lib32-glibc fork() faulted on a 4-byte-aligned stack (BattleBit EAC launcher, topic 207e).
 - [ ] Untrusted binary parser & integer-overflow safety + libFuzzer regression coverage across GDI/GDI+/WIC/MSI/CAB/LZX/version/cursoricon/DNS/ASN.1/OLE/MF/DShow/XAudio2 under -fno-exceptions (GW2 / Wave C fuzzers).
@@ -36,7 +36,7 @@
 - [x] System DLLs exist as files in system32/SysWOW64 matching the loaded images (AION 2 opened system32\ntdll.dll, topic 216).
 - [x] The prefix looks like a fresh Windows 10: directories, files and registry keys programs probe (C:\windows\WinSxS missing broke Plutonium; topics 214b, 218).
 - [x] Symlinks are reparse points (FILE_ATTRIBUTE_REPARSE_POINT): recursive deletes and copies must not follow them (topic 212 review H1).
-- [x] No Wine or Linux details leak to ordinary programs (wine_* exports via GetProcAddress made GW2 report "Wine 0.0-unknown"; DECISIONS 46). Also check environment variables and registry.
+- [ ] No Wine or Linux details leak to ordinary programs (wine_* exports via GetProcAddress made GW2 report "Wine 0.0-unknown"; DECISIONS 46). Also check environment variables and registry.
 - [x] System information is consistent across APIs: GetPerformanceInfo, GlobalMemoryStatusEx, processor identity, the host name's addresses (topic 215).
 - [ ] 32-bit D3DCompile needs a 32-bit vkd3d (Plutonium launcher draws nothing): ship it with Titania's deps.
 - [ ] Behaviour audit of functions that look implemented but differ from Windows in edge cases (CommandLineToArgvW, WSAIoctl argument sizes, optional-NULL crypt32/cert store handles, versioned cbSize structs, UTF-16 vs UTF-8 sizing): compare with Wine's tests per DLL.
