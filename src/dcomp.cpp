@@ -1220,6 +1220,9 @@ struct Target final : Obj<IDCompTarget> {
     /* chain made for the animator (target_chain): its frame-latency waitable object (NULL: none), and the counts of it
      * that presents of program threads could not take (the animator takes them before its own) */
     bool waitable = false; HANDLE latency = NULL; int debt = 0;
+    /* new_chain failed (at fail_w x fail_h): not again before retry (QPC) unless the size changes */
+    bool failed = false; UINT fail_w = 0, fail_h = 0; int64_t retry = 0;
+    bool switching = false;   /* the animator replaces chain (animator_switch): busy, but a compose is left to it, not waited for */
     Pipe *pipe = NULL;                       /* drawing on chain_dev (scaled, translucent content) */
     void *bb = NULL, *rtv = NULL;            /* chain's buffer 0 and its render target view (kept: review 107 M3) */
     UINT cw = 0, ch = 0;
@@ -1703,44 +1706,63 @@ bool set_shaders(Pipe *p, void *ctx, const Scene &s, const Item &it, UINT iw, UI
     return true;
 }
 /* the target's own swapchain on its window, on device dev, at the window's client size; false: none */
-bool target_chain(Target *t, void *dev)
+/* t's window's client size; false: none (no window, or empty) */
+bool client_size(Target *t, UINT *cw, UINT *ch)
 {
     tt_window *w = tt_window_get(t->hwnd);
     if (!w || w->destroyed) return false;
-    UINT cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)), ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top));
-    if (!cw || !ch) return false;
+    *cw = (UINT)std::max(0L, (long)(w->client.right - w->client.left)); *ch = (UINT)std::max(0L, (long)(w->client.bottom - w->client.top));
+    return *cw && *ch;
+}
+/* A swapchain on t's window, made with dev; NULL: none, now (one that failed is tried again after half a second or at
+ * another size: not at every compose). want: for the animator (*latency: its frame-latency waitable object, NULL: none).
+ * Under the lock, or with t busy (presenting) */
+void *new_chain(Target *t, void *dev, UINT cw, UINT ch, bool want, HANDLE *latency)
+{
+    *latency = NULL;
+    if (t->failed && cw == t->fail_w && ch == t->fail_h && (int64_t)tt_qpc_100ns() < t->retry) return NULL;
+    void *dxgi = NULL, *adapter = NULL, *factory = NULL, *chain = NULL;
+    qi(dev, IID_IDXGIDevice, &dxgi);
+    if (dxgi) vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter)(dxgi, &adapter);
+    if (adapter) vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent)(adapter, &IID_IDXGIFactory2, &factory);
+    SwapDesc1 d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
+    HRESULT hr = factory ? vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd)(factory, dev, t->hwnd, &d, NULL, NULL, &chain) : E_FAIL;
+    rel(factory); rel(adapter); rel(dxgi);
+    if (hr < 0 || !chain) {
+        if (!t->failed) TT_TRACE("dcomp: no swapchain on window %p (%ux%u): %#x; tried again every half second\n", t->hwnd, cw, ch, (unsigned)hr);
+        t->failed = true; t->fail_w = cw; t->fail_h = ch; t->retry = (int64_t)tt_qpc_100ns() + 5000000;
+        return NULL;
+    }
+    t->failed = false;
+    if (want) {
+        void *sc2 = NULL;
+        qi(chain, IID_IDXGISwapChain2, &sc2);
+        if (sc2 && vf<HRESULT (WINAPI *)(void *, UINT)>(sc2, SC2_SetMaximumFrameLatency)(sc2, 2) >= 0)   /* (two frames queued, the device's default) */
+            *latency = vf<HANDLE (WINAPI *)(void *)>(sc2, SC2_GetFrameLatencyWaitableObject)(sc2);
+        rel(sc2);
+    }
+    TT_TRACE("dcomp: composing into window %p (%ux%u)%s\n", t->hwnd, cw, ch, want ? " for the animator" : "");
+    return chain;
+}
+bool target_chain(Target *t, void *dev)
+{
+    UINT cw, ch;
+    if (!client_size(t, &cw, &ch)) return false;
+    if (t->chain_dev && t->chain_dev != dev) {
+        t->drop_chain();
+        pipe_free(t->pipe); t->pipe = NULL;
+    }
     /* Once the animator may present it, a new chain: a frame-latency waitable object, which the animator waits on before it
      * enters the program's context, and a third buffer, so its present in there waits neither for the GPU nor for a
      * buffer. New, so that the count starts right (each present adds one, and before nobody took them); only then,
      * because such a chain ignores the device's maximum frame latency and a third buffer costs every present some CPU
-     * time. (The animator drops the old one outside the context: animator_switch.) */
-    bool want = t->may == Target::YES;
-    if (t->chain_dev && (t->chain_dev != dev || (t->chain && want && !t->waitable))) {
-        bool same = t->chain_dev == dev;
-        t->drop_chain();
-        if (!same) { pipe_free(t->pipe); t->pipe = NULL; }
-    }
+     * time. The animator switches outside the program's context (animator_switch); until then the old chain stays. */
     if (!t->chain) {
-        void *dxgi = NULL, *adapter = NULL, *factory = NULL;
-        qi(dev, IID_IDXGIDevice, &dxgi);
-        if (dxgi) vf<HRESULT (WINAPI *)(void *, void **)>(dxgi, DXGIDEV_GetAdapter)(dxgi, &adapter);
-        if (adapter) vf<HRESULT (WINAPI *)(void *, const GUID *, void **)>(adapter, DXGIOBJ_GetParent)(adapter, &IID_IDXGIFactory2, &factory);
-        /* a frame-latency waitable object: the animator waits for a finished frame before it enters the program's context,
-         * so its present there does not wait for the GPU */
-        SwapDesc1 d = { cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, FALSE, 1, 0, 0x20 /* RENDER_TARGET_OUTPUT */, want ? 3u : 2u, 0 /* STRETCH */, 4 /* FLIP_DISCARD */, 0, want ? 0x40u /* FRAME_LATENCY_WAITABLE_OBJECT */ : 0 };
-        HRESULT hr = factory ? vf<HRESULT (WINAPI *)(void *, void *, HWND, const SwapDesc1 *, const void *, void *, void **)>(factory, FAC_CreateSwapChainForHwnd)(factory, dev, t->hwnd, &d, NULL, NULL, &t->chain) : E_FAIL;
-        rel(factory); rel(adapter); rel(dxgi);
-        if (hr < 0 || !t->chain) { t->chain = NULL; TT_TRACE("dcomp: no swapchain on window %p: %#x\n", t->hwnd, (unsigned)hr); return false; }
+        bool want = t->may == Target::YES;
+        HANDLE latency;
+        if (!(t->chain = new_chain(t, dev, cw, ch, want, &latency))) return false;
         ref(dev); rel(t->chain_dev); t->chain_dev = dev;   /* (it may be there still: animator_switch) */
-        t->cw = cw; t->ch = ch; t->waitable = want;
-        if (want) {
-            void *sc2 = NULL;
-            qi(t->chain, IID_IDXGISwapChain2, &sc2);
-            if (sc2 && vf<HRESULT (WINAPI *)(void *, UINT)>(sc2, SC2_SetMaximumFrameLatency)(sc2, 2) >= 0)   /* (two frames queued, the device's default) */
-                t->latency = vf<HANDLE (WINAPI *)(void *)>(sc2, SC2_GetFrameLatencyWaitableObject)(sc2);
-            rel(sc2);
-        }
-        TT_TRACE("dcomp: composing into window %p (%ux%u)%s\n", t->hwnd, cw, ch, want ? " for the animator" : "");
+        t->cw = cw; t->ch = ch; t->waitable = want; t->latency = latency;
     } else if (cw != t->cw || ch != t->ch) {
         rel(t->rtv); rel(t->bb); t->rtv = t->bb = NULL;   /* (DXGI resizes only buffers nobody holds) */
         if (vf<HRESULT (WINAPI *)(void *, UINT, UINT, UINT, UINT, UINT)>(t->chain, SC_ResizeBuffers)(t->chain, 0, cw, ch, 0, t->waitable ? 0x40 : 0) < 0) return false;
@@ -1954,7 +1976,7 @@ void present_chain(Target *t, void *chain, UINT sync)
 }
 /* t, claimed, composed on this thread of the program if pick() still wants it; dev: t->device(), released here. *busy: another
  * thread presents it, try again after its present */
-template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, bool late, bool *busy)
+template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, bool late, bool *busy, bool *left = NULL)
 {
     *busy = false;
     bool claimed = true;
@@ -1975,7 +1997,7 @@ template <class P> void *compose(Target *t, void *dev, P pick, const Ask &a, boo
                     t->presented = t->frame;
                 }
                 if (!other && dev && t->scene.next != never) animate(t, dev, c);
-            } else if (late || (a.nowait && !t->by_animator)) t->pending = true;
+            } else if (late || t->switching || (a.nowait && !t->by_animator)) { t->pending = true; if (left) *left = t->switching; }
             else *busy = true;
         }
         rel(dev);
@@ -1988,6 +2010,7 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
 {
     void *chain = NULL;
     struct timespec until = {};
+    bool left = false;
     for (bool late = false, busy = true; busy;) {
         void *dev;
         {
@@ -1999,15 +2022,18 @@ template <class P> bool show(Target *t, P pick, const Ask &a)
                 unheard_waits += t->unheard;
             }
             t->claims++;
-            while (t->presenting && !t->dead && !late && (!a.nowait || t->by_animator)) {
+            while (t->presenting && !t->switching && !t->dead && !late && (!a.nowait || t->by_animator)) {
                 if (!until.tv_sec) { until = in_ms(500); waited++; }
                 late = pthread_cond_clockwait(&idle_cv, &lock, CLOCK_MONOTONIC, &until) != 0;
             }
             dev = t->device();
         }
-        chain = compose(t, dev, pick, a, late, &busy);
+        chain = compose(t, dev, pick, a, late, &busy, &left);
     }
-    if (!chain) return false;
+    if (!chain) {   /* left to the animator, which replaces the chain: the program's sync interval waits all the same */
+        for (UINT i = 0; left && i < a.sync && i < 4; i++) { int mon = clock_monitor(); if (mon >= 0) tt_vblank_wait(mon, tt_vblank_now()); else usleep(16667); }
+        return false;
+    }
     for (int n = 0; chain; n++) {
         present_chain(t, chain, n ? 0 : a.sync);
         rel(chain); chain = NULL;

@@ -1090,6 +1090,7 @@ static void test_animation_presents(ID3D11Device *dev, ID3D11DeviceContext *ctx,
     CHECK_HR(d->Commit(), S_OK);
     DCOMPOSITION_FRAME_STATISTICS st; CHECK_HR(d->GetFrameStatistics(&st), S_OK);
     double rate = (double)st.currentCompositionRate.Numerator / st.currentCompositionRate.Denominator;
+    pump(100);   /* the animator's swapchain first: presents meanwhile are left to it (one frame for several) */
     long long n0 = frames();
     LARGE_INTEGER t0 = qpc();
     for (int i = 0; i < 60; i++) { CHECK_HR(sc->Present(1, 0), S_OK); pump(1); }

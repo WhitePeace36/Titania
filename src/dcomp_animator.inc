@@ -67,29 +67,44 @@ bool has_size(Target *t, bool *gone)
     for (int i = 0; w && i < 64; i++, w = tt_window_get(w->parent)) if (w->minimized || !w->visible) return false;
     return true;
 }
-/* t (held) has a chain from before the animator: it goes here, outside the program's context (destroying a swapchain may
- * wait for the GPU), and the compose makes the animator's (target_chain). Busy meanwhile, as if presenting: no other
- * thread composes, so no second swapchain on the window. */
-void animator_switch(Target *t)
+/* t (held) has a chain from before the animator: it is replaced by the animator's here (target_chain), outside the
+ * program's context, where destroying a swapchain may wait for the GPU and making one a Vulkan swapchain (D3D11 makes
+ * them without the context). Busy meanwhile, as if presenting: no other thread composes, so no second swapchain on the
+ * window, and nobody else touches its fields; but a thread that would compose leaves that to the animator (pending)
+ * instead of waiting. false: the old chain is still there (another thread composes now: next time) */
+bool animator_switch(Target *t)
 {
-    void *o[3];
+    void *o[3], *dev;
+    UINT cw, ch;
     {
         Lock l;
-        if (t->may != Target::YES || !t->chain || t->waitable || t->presenting || t->claims || t->dead) return;
+        if (t->may != Target::YES || !t->chain || t->waitable || t->dead || !client_size(t, &cw, &ch)) return true;
+        if (t->presenting || t->claims) return false;
         o[0] = t->rtv; o[1] = t->bb; o[2] = t->chain;
-        t->rtv = t->bb = t->chain = NULL;   /* (chain_dev stays for the pipe; target_chain sees no chain) */
-        t->presenting = t->by_animator = true;
+        t->rtv = t->bb = t->chain = NULL;   /* (chain_dev stays for the pipe) */
+        dev = t->chain_dev; ref(dev);
+        t->presenting = t->by_animator = t->switching = true;
     }
+    int64_t t0 = (int64_t)tt_qpc_100ns();
     for (int i = 0; i < 3; i++) rel(o[i]);
+    int64_t t1 = (int64_t)tt_qpc_100ns();
+    HANDLE latency;
+    void *chain = new_chain(t, dev, cw, ch, true, &latency);   /* (else the next compose tries, in the context) */
+    TT_TRACE("dcomp: window %p: the old swapchain went in %.1f ms (frames on the GPU), the animator's came in %.1f ms\n", t->hwnd, (t1 - t0) / 1e4, ((int64_t)tt_qpc_100ns() - t1) / 1e4);
     Lock l;
-    t->presenting = t->by_animator = false;
+    if (chain && !t->dead && t->chain_dev == dev) { t->chain = chain; t->latency = latency; t->waitable = true; t->cw = cw; t->ch = ch; chain = NULL; latency = NULL; }
+    rel(chain);
+    if (latency) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(latency);
+    rel(dev);
+    t->presenting = t->by_animator = t->switching = false;   /* (a compose left meanwhile: pending, done by animator_show next) */
     pthread_cond_broadcast(&idle_cv);
+    return true;
 }
 /* the frame at time frame for t (held), unless somebody composed it already; dev: the device the animator may use for it */
 void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
 {
     void *chain = NULL, *other = NULL;
-    animator_switch(t);
+    if (!animator_switch(t)) return;   /* (not on the old chain: its present in the context would wait for the GPU) */
     /* its last frames still on the GPU (a program that keeps it busy): wait for one before the context is entered, not
      * in the Present inside it, where the program's threads would wait as well; first for those of program threads that
      * could not take theirs. Not this frame after two refreshes. */
