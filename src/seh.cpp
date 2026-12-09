@@ -2183,6 +2183,12 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         tt_syscall_redirect(uc, (uintptr_t)pc + 2, true);
         return;
     }
+    /* int 2c / int 2d (seh_diag.h); the debug services that raise nothing go on after the instruction's 3 bytes */
+    tt_soft_int soft = {};
+    bool soft_int = sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13
+        && tt_soft_int_decode((unsigned long)uc->uc_mcontext.gregs[REG_ERR], (uint64_t)uc->uc_mcontext.gregs[REG_RAX],
+                              (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) != 0x23u, &soft);
+    if (soft_int && soft.skip) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(pc + (DWORD64)soft.ip_off); return; }
     /* Topic 525: a hand-mapped copy of an x64 builtin's system32 file jumped through a sentinel slot in .data
      * (#GP with error code 0): fill the copy's table on the host syscall stack outside the signal handler. */
     if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13
@@ -2299,10 +2305,19 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             /* #GP (non-canonical address, refused gate): Windows reports { 0, ~0 } (bug: the gate's error code read
              * as a write of address 0); of a privileged instruction: STATUS_PRIVILEGED_INSTRUCTION, no parameters
              * (bug: an access violation too, which a handler waiting for 0xC0000096 passed on) */
-            if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13 && !vm && !overflow_return) {
+            greg_t trapno = uc->uc_mcontext.gregs[REG_TRAPNO];
+            /* (#SS, a non-canonical address through rsp or rbp, and #NP are SIGBUS here and the same violation there) */
+            if (si->si_code == SI_KERNEL && (trapno == 13 || trapno == 12 || trapno == 11) && !vm && !overflow_return) {
                 rec->ExceptionInformation[0] = 0;
                 rec->ExceptionInformation[1] = ~(ULONG_PTR)0;
-                if (!err && tt_gp_privileged_insn((const uint8_t *)pc)) {
+                if (soft_int) {
+                    rec->ExceptionCode = soft.code;
+                    rec->NumberParameters = soft.nparams;
+                    rec->ExceptionInformation[0] = soft.nparams ? ff->ctx.Rax : 0;
+                    rec->ExceptionInformation[1] = 0;
+                    rec->ExceptionAddress = (void *)(pc + (DWORD64)soft.addr_off);
+                    ff->ctx.Rip = pc + (DWORD64)soft.ip_off;
+                } else if (trapno == 13 && !err && tt_gp_privileged_insn((const uint8_t *)pc)) {
                     rec->ExceptionCode = 0xC0000096;   /* STATUS_PRIVILEGED_INSTRUCTION */
                     rec->NumberParameters = 0;
                     rec->ExceptionInformation[1] = 0;

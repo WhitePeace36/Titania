@@ -316,6 +316,26 @@ static inline bool tt_trap_single_step(int si_code, long trapno)
     return si_code == 2 /* TRAP_TRACE */ || si_code == 4 /* TRAP_HWBKPT */ || si_code == 6 /* TRAP_PERF */
         || (si_code == 1 /* TRAP_BRKPT */ && trapno == 1);
 }
+/* "int n" in the program's code that Windows gives a meaning (the #GP's error code names the gate: n << 3 | 2; values
+ * as Wine's ntdll exception tests record them from Windows):
+ *  - int 2c, an assertion: STATUS_ASSERTION_FAILURE at the instruction, no parameters;
+ *  - int 2d, the debug service: STATUS_BREAKPOINT with one parameter, rax; the kernel skips the instruction and
+ *    the byte after it (ExceptionAddress, 3 bytes on) and then backs the context up by one as for every breakpoint
+ *    (2 bytes on: continuing runs that byte, with a debugger attached it would be skipped). In 64-bit code the
+ *    print and symbol services (rax 1, 3, 4, 5) raise nothing and go on 3 bytes on; 32-bit code on 64-bit Windows
+ *    gets the breakpoint for every value.
+ * int 29 (__fastfail) and int 2e (a system call) are the handlers' own; any other n stays the access violation. */
+struct tt_soft_int { DWORD code; DWORD nparams; int addr_off, ip_off; bool skip; };
+static inline bool tt_soft_int_decode(unsigned long err, uint64_t ax, bool code64, tt_soft_int *o)
+{
+    if ((err & 7) != 2) return false;
+    if (err >> 3 == 0x2C) { *o = { 0xC0000420u /* STATUS_ASSERTION_FAILURE */, 0, 0, 0, false }; return true; }
+    if (err >> 3 != 0x2D) return false;
+    if (code64 && (ax == 1 || ax == 3 || ax == 4 || ax == 5)) *o = { 0, 0, 0, 3, true };
+    else *o = { 0x80000003u /* STATUS_BREAKPOINT */, 1, 3, 2, false };
+    return true;
+}
+
 /* A #GP with error code 0 at pc: is the instruction there one that only ring 0 may execute? Windows raises
  * STATUS_PRIVILEGED_INSTRUCTION (no parameters) for those, STATUS_ACCESS_VIOLATION { 0, ~0 } for the other causes (a
  * non-canonical address, a segment limit). Anti-tamper code executes "mov rax, dr0", "hlt", "in" on purpose and

@@ -1169,10 +1169,20 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->NumberParameters = 2;
         rec->ExceptionInformation[0] = overflow_return ? 1 : (g[REG_ERR] & 0x10) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
         rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;
-        if (sig == SIGSEGV && si->si_code == SI_KERNEL && g[REG_TRAPNO] == 13 && !vm && !overflow_return) {   /* #GP: { 0, ~0 } as on Windows */
+        /* #GP (and #SS, #NP, which are SIGBUS here): { 0, ~0 } as on Windows; the rest as seh.cpp */
+        if (si->si_code == SI_KERNEL && (g[REG_TRAPNO] == 13 || g[REG_TRAPNO] == 12 || g[REG_TRAPNO] == 11) && !vm && !overflow_return) {
+            tt_soft_int soft = {};
             rec->ExceptionInformation[0] = 0;
             rec->ExceptionInformation[1] = ~(ULONG_PTR)0;
-            if (!g[REG_ERR] && tt_gp_privileged_insn((const uint8_t *)pc)) {   /* (bug: an access violation too) */
+            /* int 2c / int 2d (seh_diag.h): 32-bit code on 64-bit Windows, every debug service raises */
+            if (g[REG_TRAPNO] == 13 && tt_soft_int_decode((unsigned long)g[REG_ERR], (uint32_t)g[REG_EAX], false, &soft)) {
+                rec->ExceptionCode = soft.code;
+                rec->NumberParameters = soft.nparams;
+                rec->ExceptionInformation[0] = soft.nparams ? ff->ctx.Eax : 0;
+                rec->ExceptionInformation[1] = 0;
+                rec->ExceptionAddress = (void *)(pc + (uintptr_t)soft.addr_off);
+                ff->ctx.Eip = (DWORD)(pc + (uintptr_t)soft.ip_off);
+            } else if (g[REG_TRAPNO] == 13 && !g[REG_ERR] && tt_gp_privileged_insn((const uint8_t *)pc)) {   /* (bug: an access violation too) */
                 rec->ExceptionCode = 0xC0000096u;   /* STATUS_PRIVILEGED_INSTRUCTION, no parameters */
                 rec->NumberParameters = 0;
                 rec->ExceptionInformation[1] = 0;
