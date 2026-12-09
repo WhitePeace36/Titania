@@ -1892,6 +1892,7 @@ run "combase_winrt_co_557 (Wave CB-2: 45 combase exports — 20 remaining DOC Ro
 run "gdi_font_emf_558 (gdi32 Wave GDI-2: 54 exports — Fonts/EUDC/Glyphs/VariationStore/UFI + EMF Spooling/Forms/Printer/Script/GLS/DeviceCapabilitiesEx)" "GDI_FONT_EMF_558 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania gdi_font_emf_558.exe
 run "user32_rim_inject_559 (Wave U32-2: 52 user32 exports — 23 RIM* + 11 Input Injection + 18 Delegated/Handwriting/Inertia/InputSpace/MIT/Cursor/DManip)" "USER32_RIM_INJECT_559 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_rim_inject_559.exe
 run "gdi_ddi_local_561 (gdi32 Wave GDI-3: final 74 exports -> gdi32 100.0% — GdiEntry1..16, GdiDci*/GdiWinWatch*, GdiConvert*/Local*, Tracking/UMPD/QueryTable)" "GDI_DDI_LOCAL_561 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania gdi_ddi_local_561.exe
+run "combase_internal_560 (Wave CB-3: final 34 combase exports -> 100.0% — ExceptionFilters, ClassCache/DDE, ObjRef/OXID/Identity, STA/StubInvoke/CallCtrl, Surrogate/Disconnect/WinProp/DD/WOW/Hook)" "COMBASE_INTERNAL_560 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combase_internal_560.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

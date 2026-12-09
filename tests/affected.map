@@ -506,3 +506,5 @@ src/user32_rim_inject_ext.cpp ^(user32_rim_inject_559|user32_dwm_band_556|rawinp
 tests/user32_rim_inject_559.c ^user32_rim_inject_559\b
 src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|ddraw|printing|export_parity|builtin)\b
 tests/gdi_ddi_local_561.c ^gdi_ddi_local_561\b
+src/combase_internal_ext.cpp ^(combase_internal_560|combase_winrt_co_557|combase_proxy_554|comrt|marshal|comlocal|rpcndr|winrt_classes_closure_488|p3_com_450|export_parity|builtin)\b
+tests/combase_internal_560.c ^combase_internal_560\b

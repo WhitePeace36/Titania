@@ -1835,6 +1835,13 @@ static WINAPI HRESULT tt_CoRegisterSurrogateEx(const GUID *pid, void *reserved)
     return S_OK;
 }
 
+bool tt_ole32_is_surrogate_registered(void)
+{
+    tt::ScopedLock l(g_com_ext_lock);
+    static const GUID zero_guid{};
+    return g_surrogate != nullptr || !(g_surrogate_pid == zero_guid);
+}
+
 static WINAPI HRESULT tt_CoSwitchCallContext(tt::IUnknown *new_obj, tt::IUnknown **old_obj)
 {
     if (!old_obj) return E_INVALIDARG;
