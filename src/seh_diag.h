@@ -303,3 +303,32 @@ static inline void tt_seh_log_details(const EXCEPTION_RECORD *rec)
     else if (rec->ExceptionCode == TT_EXC_DELPHI)
         tt_seh_log_delphi(rec);
 }
+
+/* A #GP with error code 0 at pc: is the instruction there one that only ring 0 may execute? Windows raises
+ * STATUS_PRIVILEGED_INSTRUCTION (no parameters) for those, STATUS_ACCESS_VIOLATION { 0, ~0 } for the other causes (a
+ * non-canonical address, a segment limit). Anti-tamper code executes "mov rax, dr0", "hlt", "in" on purpose and
+ * waits for exactly that code. Fault-safe (tt_peek_u8) and async-signal-safe: called from the fault handlers. */
+static inline bool tt_gp_privileged_insn(const uint8_t *pc)
+{
+    uint8_t b = 0, m = 0;
+    int n = 0;
+    for (;; n++) {   /* legacy prefixes (an instruction has at most 15 bytes) */
+        if (n >= 14 || !tt_peek_u8(pc + n, &b)) return false;
+        if (b != 0x66 && b != 0x67 && b != 0x2E && b != 0x36 && b != 0x3E && b != 0x26 && b != 0x64 && b != 0x65 &&
+            b != 0xF0 && b != 0xF2 && b != 0xF3) break;
+    }
+#ifdef __x86_64__
+    if ((b & 0xF0) == 0x40 && !tt_peek_u8(pc + ++n, &b)) return false;   /* REX */
+#endif
+    if (b == 0xF4 || b == 0xFA || b == 0xFB) return true;                 /* hlt, cli, sti */
+    if ((b >= 0x6C && b <= 0x6F) || (b >= 0xE4 && b <= 0xE7) || (b >= 0xEC && b <= 0xEF)) return true;   /* ins/outs, in/out */
+    if (b != 0x0F || !tt_peek_u8(pc + n + 1, &b)) return false;
+    if (b == 0x06 || b == 0x07 || b == 0x08 || b == 0x09 || (b >= 0x20 && b <= 0x23) || b == 0x30 || b == 0x32 || b == 0x35)
+        return true;   /* clts, sysret, invd, wbinvd, mov to/from CRn/DRn, wrmsr, rdmsr, sysexit */
+    if (b != 0x00 && b != 0x01) return false;
+    if (!tt_peek_u8(pc + n + 2, &m)) return false;
+    unsigned reg = (m >> 3) & 7;
+    if (b == 0x00) return reg == 2 || reg == 3;                           /* lldt, ltr */
+    if ((m & 0xC0) != 0xC0) return reg == 2 || reg == 3 || reg == 6 || reg == 7;   /* lgdt, lidt, lmsw, invlpg */
+    return reg == 6 || m == 0xD1 || m == 0xF8;                            /* lmsw reg, xsetbv, swapgs */
+}

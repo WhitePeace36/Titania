@@ -2166,11 +2166,17 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             greg_t err = uc->uc_mcontext.gregs[REG_ERR];
             rec->ExceptionInformation[0] = overflow_return ? 1 : (err & 0x10) ? 8 : (err & 2) ? 1 : 0;
             rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;
-            /* #GP (privileged instruction, non-canonical address, refused gate): Windows reports { 0, ~0 } (bug:
-             * the gate's error code read as a write of address 0) */
+            /* #GP (non-canonical address, refused gate): Windows reports { 0, ~0 } (bug: the gate's error code read
+             * as a write of address 0); of a privileged instruction: STATUS_PRIVILEGED_INSTRUCTION, no parameters
+             * (bug: an access violation too, which a handler waiting for 0xC0000096 passed on) */
             if (sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13 && !vm && !overflow_return) {
                 rec->ExceptionInformation[0] = 0;
                 rec->ExceptionInformation[1] = ~(ULONG_PTR)0;
+                if (!err && tt_gp_privileged_insn((const uint8_t *)pc)) {
+                    rec->ExceptionCode = 0xC0000096;   /* STATUS_PRIVILEGED_INSTRUCTION */
+                    rec->NumberParameters = 0;
+                    rec->ExceptionInformation[1] = 0;
+                }
             }
         }
         break;

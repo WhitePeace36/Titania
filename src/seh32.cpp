@@ -1110,6 +1110,11 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (sig == SIGSEGV && si->si_code == SI_KERNEL && g[REG_TRAPNO] == 13 && !vm && !overflow_return) {   /* #GP: { 0, ~0 } as on Windows */
             rec->ExceptionInformation[0] = 0;
             rec->ExceptionInformation[1] = ~(ULONG_PTR)0;
+            if (!g[REG_ERR] && tt_gp_privileged_insn((const uint8_t *)pc)) {   /* (bug: an access violation too) */
+                rec->ExceptionCode = 0xC0000096u;   /* STATUS_PRIVILEGED_INSTRUCTION, no parameters */
+                rec->NumberParameters = 0;
+                rec->ExceptionInformation[1] = 0;
+            }
         }
         break;
     case SIGILL: rec->ExceptionCode = 0xC000001Du; break;
