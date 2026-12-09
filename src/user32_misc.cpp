@@ -1508,8 +1508,50 @@ static WINAPI BOOL tt_CalculatePopupWindowPosition(const POINT *anchor, const SI
 }
 /* SoundSentry shows its visual signal only while SPI_GETSOUNDSENTRY says it is on. It is always off here: nothing to show */
 static WINAPI BOOL tt_SoundSentry(void) { return TRUE; }
-/* needs a developer license on the system, which there is none of here */
-static WINAPI BOOL tt_SetProcessRestrictionExemption(BOOL enable) { (void)enable; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+/* Per-process restriction exemption (Windows 10+ Developer Mode gated policy state). */
+static uint32_t g_proc_restriction_exemption = 0;
+bool tt_user32_restriction_exemption_enabled(void)
+{
+    return __atomic_load_n(&g_proc_restriction_exemption, __ATOMIC_ACQUIRE) != 0;
+}
+static bool user32_dev_mode_active(void)
+{
+    /* Query kernelbase!IsDeveloperModeEnabled only when our stack variable sits inside the guest user VA range
+     * (never pass an out-of-range host pointer into tt_probe_write_range on i386 non-LAA). */
+    BOOL dev = FALSE;
+    if ((uintptr_t)&dev + sizeof(dev) - 1 <= tt_probe_user_max()) {
+        typedef LONG (WINAPI *idme_t)(BOOL *);
+        static void *slot = nullptr;
+        auto fn = (idme_t)tt_cached_builtin(&slot, "kernelbase", "IsDeveloperModeEnabled");
+        if (fn && fn(&dev) == 0) return dev != FALSE;
+    }
+    typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rq_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rc_t)(HANDLE);
+    static void *s_ro = nullptr, *s_rq = nullptr, *s_rc = nullptr;
+    auto pOpen  = (ro_t)tt_cached_builtin(&s_ro, "advapi32", "RegOpenKeyExW");
+    auto pQuery = (rq_t)tt_cached_builtin(&s_rq, "advapi32", "RegQueryValueExW");
+    auto pClose = (rc_t)tt_cached_builtin(&s_rc, "advapi32", "RegCloseKey");
+    if (!pOpen || !pQuery || !pClose) return false;
+    HANDLE hk = nullptr;
+    if (pOpen((HANDLE)(ULONG_PTR)0x80000002u /* HKLM */,
+              (const WCHAR *)u"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AppModelUnlock",
+              0, 0x20019u /* KEY_READ */, &hk) != 0 || !hk)
+        return false;
+    DWORD type = 0, val = 0, sz = sizeof(val);
+    LONG r = pQuery(hk, (const WCHAR *)u"AllowDevelopmentWithoutDevLicense", nullptr, &type, (BYTE *)&val, &sz);
+    pClose(hk);
+    return r == 0 && type == 4 /* REG_DWORD */ && val != 0;
+}
+static WINAPI BOOL tt_SetProcessRestrictionExemption(BOOL enable)
+{
+    if (!user32_dev_mode_active()) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    __atomic_store_n(&g_proc_restriction_exemption, enable ? 1u : 0u, __ATOMIC_RELEASE);
+    return TRUE;
+}
 
 static WINAPI LRESULT tt_PackTouchHitTestingProximityEvaluation(const TOUCH_HIT_TESTING_INPUT_ *pHitTestingInput,
                                                                 const TOUCH_HIT_TESTING_PROXIMITY_EVALUATION_ *pProximityEvaluation)

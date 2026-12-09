@@ -1,0 +1,1324 @@
+/*
+ * user32_dwm_band_ext.cpp: Wave U32-1 (Topic 556) — user32.dll Window Bands,
+ * DWM/DirectComposition/Visual Identifiers, win32u direct wrappers, documented
+ * user32 gaps, and CoreWindow/Modern Shell window actions (57 exports; paired
+ * with gSharedInfo/gapfnScSendMessage in loader.cpp and SetProcessRestrictionExemption
+ * in user32_misc.cpp for 59 missing + 1 stub = 60 items).
+ */
+#include "user32_internal.h"
+#include <pthread.h>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+extern bool tt_user32_restriction_exemption_enabled(void); /* src/user32_misc.cpp */
+
+namespace {
+
+constexpr DWORD U32_ERR_INVALID_HANDLE        = 6u;
+constexpr DWORD U32_ERR_ACCESS_DENIED         = 5u;
+constexpr DWORD U32_ERR_INVALID_PARAMETER     = 87u;
+constexpr DWORD U32_ERR_ALREADY_EXISTS        = 183u;
+constexpr DWORD U32_ERR_NOACCESS              = 998u;
+constexpr DWORD U32_ERR_NOT_FOUND             = 1168u;
+constexpr DWORD U32_ERR_INVALID_WINDOW_HANDLE = 1400u;
+
+constexpr DWORD ZBID_DEFAULT_          = 0u;
+constexpr DWORD ZBID_DESKTOP_          = 1u;
+constexpr DWORD ZBID_ABOVELOCK_UX_     = 18u;
+
+constexpr UINT CURSOR_SCALING_NONE_    = 1u;
+constexpr UINT CURSOR_SCALING_DEFAULT_ = 2u;
+
+constexpr UINT TDF_REGISTER_           = 1u;
+constexpr UINT TDF_UNREGISTER_         = 2u;
+
+struct WINDOWCOMPOSITIONATTRIBDATA_ {
+    DWORD Attrib;
+    void *pvData;
+    SIZE_T cbData;
+};
+
+struct PROCESS_UICONTEXT_INFORMATION_ {
+    DWORD Context;
+    DWORD Flags;
+};
+
+struct LUID_ {
+    DWORD LowPart;
+    LONG HighPart;
+};
+
+struct U32_GUID_ {
+    DWORD Data1;
+    WORD Data2;
+    WORD Data3;
+    BYTE Data4[8];
+};
+
+struct DcompTargetKey {
+    HWND hwnd;
+    bool topmost;
+    bool operator==(const DcompTargetKey &o) const { return hwnd == o.hwnd && topmost == o.topmost; }
+};
+
+struct DcompTargetKeyHash {
+    size_t operator()(const DcompTargetKey &k) const {
+        return std::hash<uintptr_t>{}((uintptr_t)k.hwnd) ^ (k.topmost ? 0x9e3779b9u : 0u);
+    }
+};
+
+struct TransitionState {
+    DWORD a2, a3, a4, a5, a6, a7;
+};
+
+struct MoveSizeState {
+    UINT mode;
+    LPARAM lparam;
+};
+
+pthread_mutex_t g_u32_ext_lock = PTHREAD_MUTEX_INITIALIZER;
+
+std::unordered_map<HWND, DWORD> g_window_bands;
+std::unordered_map<HWND, DWORD> g_window_band_flags;
+std::unordered_set<HWND> g_tooltip_dismiss;
+std::unordered_map<HWND, TransitionState> g_comp_transitions;
+std::unordered_map<HWND, U32_GUID_> g_visual_ids;
+std::unordered_map<DcompTargetKey, HANDLE, DcompTargetKeyHash> g_dcomp_targets;
+uintptr_t g_next_dcomp_target = 0x44430001u;
+std::unordered_map<HWND, BOOL> g_overlay_windows;
+std::unordered_map<HWND, DWORD> g_suppressed_actions;
+std::unordered_map<HWND, DWORD> g_last_window_action;
+std::unordered_map<HWND, DWORD> g_shell_mgmt_behavior;
+std::unordered_map<HWND, MoveSizeState> g_move_size_state;
+std::unordered_set<HWND> g_display_change_suppressed;
+std::unordered_set<HWND> g_cloaked_notify;
+std::unordered_set<HWND> g_custom_dock_targets;
+std::unordered_set<HWND> g_core_windows;
+std::vector<HWND> g_covered_windows;
+
+uint64_t g_dwm_update_id = 1;
+uint32_t g_dwm_kernel_started = 1;
+uint32_t g_dwm_screen_updates_locked = 0;
+uint32_t g_dwm_notifications_enabled = 1;
+uint32_t g_dwm_composited = 1;
+uint32_t g_dwm_remote_occluded = 0;
+uint32_t g_dwm_hittest_release_gen = 0;
+uint32_t g_start_glass_flags = 0;
+uint32_t g_redirection_started = 1;
+HANDLE g_remote_occlusion_event = nullptr;
+
+__thread UINT tl_cursor_creation_scaling = CURSOR_SCALING_DEFAULT_;
+
+template <class F>
+static inline F u32_fn(void **slot, const char *dll, const char *name)
+{
+    return (F)tt_cached_builtin(slot, dll, name);
+}
+
+static inline bool probe_r(const void *p, size_t n)
+{
+    NTSTATUS st = 0;
+    return tt_probe_read_range(p, n, &st);
+}
+
+static inline bool probe_w(void *p, size_t n)
+{
+    NTSTATUS st = 0;
+    return tt_probe_write_range(p, n, &st);
+}
+
+static inline DWORD current_tid(void)
+{
+    typedef DWORD (WINAPI *fn_t)(void);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "kernel32", "GetCurrentThreadId");
+    return fn ? fn() : 0u;
+}
+
+static inline DWORD current_pid(void)
+{
+    typedef DWORD (WINAPI *fn_t)(void);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "kernel32", "GetCurrentProcessId");
+    return fn ? fn() : 0u;
+}
+
+static inline HWND desktop_hwnd(void)
+{
+    typedef HWND (WINAPI *fn_t)(void);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "user32", "GetDesktopWindow");
+    return fn ? fn() : HWND_FROM_INDEX(DESKTOP_INDEX);
+}
+
+static inline bool guid_equal(const U32_GUID_ &a, const U32_GUID_ &b)
+{
+    return memcmp(&a, &b, sizeof(U32_GUID_)) == 0;
+}
+
+static inline bool valid_wnd_or_foreign(HWND hwnd, tt_window **out_w, tt_xwin_info *out_xi)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (w) {
+        if (out_w) *out_w = w;
+        return true;
+    }
+    if (out_w) *out_w = nullptr;
+    tt_xwin_info xi{};
+    if (tt_user32::foreign(hwnd, &xi)) {
+        if (out_xi) *out_xi = xi;
+        return true;
+    }
+    return false;
+}
+
+static void prune_dead_hwnds_locked(void)
+{
+    auto prune_map = [](auto &m) {
+        if (m.size() <= 256) return;
+        for (auto it = m.begin(); it != m.end(); ) {
+            if (!tt_window_get(it->first)) it = m.erase(it);
+            else ++it;
+        }
+    };
+    auto prune_set = [](auto &s) {
+        if (s.size() <= 256) return;
+        for (auto it = s.begin(); it != s.end(); ) {
+            if (!tt_window_get(*it)) it = s.erase(it);
+            else ++it;
+        }
+    };
+    prune_map(g_window_bands);
+    prune_map(g_window_band_flags);
+    prune_set(g_tooltip_dismiss);
+    prune_map(g_comp_transitions);
+    prune_map(g_visual_ids);
+    prune_map(g_overlay_windows);
+    prune_map(g_suppressed_actions);
+    prune_map(g_last_window_action);
+    prune_map(g_shell_mgmt_behavior);
+    prune_map(g_move_size_state);
+    prune_set(g_display_change_suppressed);
+    prune_set(g_cloaked_notify);
+    prune_set(g_custom_dock_targets);
+    prune_set(g_core_windows);
+    if (g_dcomp_targets.size() > 256) {
+        for (auto it = g_dcomp_targets.begin(); it != g_dcomp_targets.end(); ) {
+            if (!tt_window_get(it->first.hwnd)) it = g_dcomp_targets.erase(it);
+            else ++it;
+        }
+    }
+}
+
+} // namespace
+
+/* ============================================================================
+ * 1. win32u Direct Wrappers (3 exports)
+ * ============================================================================ */
+
+static WINAPI HANDLE tt_DeferWindowPosAndBand(HANDLE hdwp, HWND hwnd, HWND after,
+                                              int x, int y, int cx, int cy,
+                                              UINT flags, UINT band)
+{
+    if (band > ZBID_ABOVELOCK_UX_) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    typedef HANDLE (WINAPI *fn_t)(HANDLE, HWND, HWND, int, int, int, int, UINT, UINT, UINT);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "win32u", "NtUserDeferWindowPosAndBand");
+    HANDLE res = fn ? fn(hdwp, hwnd, after, x, y, cx, cy, flags, band, 0u) : nullptr;
+    if (res && band != ZBID_DEFAULT_ && tt_window_get(hwnd)) {
+        tt::ScopedLock l(g_u32_ext_lock);
+        prune_dead_hwnds_locked();
+        g_window_bands[hwnd] = band;
+    }
+    return res;
+}
+
+static WINAPI BOOL tt_EndDeferWindowPosEx(HANDLE hdwp, BOOL bAsync)
+{
+    typedef BOOL (WINAPI *fn_t)(HANDLE, BOOL);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "win32u", "NtUserEndDeferWindowPosEx");
+    return fn ? fn(hdwp, bAsync) : FALSE;
+}
+
+static WINAPI int tt_GetWindowRgnEx(HWND hwnd, HANDLE hrgn, UINT flags)
+{
+    if (flags != 0u) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    typedef int (WINAPI *fn_t)(HWND, HANDLE, UINT);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "win32u", "NtUserGetWindowRgnEx");
+    return fn ? fn(hwnd, hrgn, flags) : 0;
+}
+
+/* ============================================================================
+ * 2. Documented user32 Exports (3 exports)
+ * ============================================================================ */
+
+static WINAPI BOOL tt_IsWow64Message(void)
+{
+    /* Native 64-bit / same-arch message queue: messages do not originate from a WOW64 cross-arch sender. */
+    tt_thread *t = tt_ensure_thread();
+    return (t && tt_user32::queue_of(t) == nullptr) ? FALSE : FALSE;
+}
+
+static WINAPI BOOL tt_RegisterForTooltipDismissNotification(HWND hwnd, UINT tdFlags)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (tdFlags != TDF_REGISTER_ && tdFlags != TDF_UNREGISTER_) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    if (tdFlags == TDF_REGISTER_) {
+        g_tooltip_dismiss.insert(hwnd);
+        return TRUE;
+    }
+    if (g_tooltip_dismiss.erase(hwnd) == 0) {
+        tt_set_last_error(U32_ERR_NOT_FOUND);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI UINT tt_SetThreadCursorCreationScaling(UINT cursorDpi)
+{
+    if (cursorDpi != CURSOR_SCALING_NONE_ &&
+        cursorDpi != CURSOR_SCALING_DEFAULT_ &&
+        (cursorDpi < 96u || cursorDpi > 960u)) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return 0u;
+    }
+    UINT prev = tl_cursor_creation_scaling;
+    tl_cursor_creation_scaling = cursorDpi;
+    return prev;
+}
+
+/* ============================================================================
+ * 3. Window Bands, Creation, TopLevel, Region & Composition (14 exports)
+ * ============================================================================ */
+
+static WINAPI HWND tt_CreateWindowInBand(DWORD dwExStyle, const WCHAR *lpClassName, const WCHAR *lpWindowName,
+                                         DWORD dwStyle, int x, int y, int nWidth, int nHeight,
+                                         HWND hWndParent, HMENU hMenu, HINSTANCE hInstance,
+                                         void *lpParam, DWORD dwBand)
+{
+    if (dwBand > ZBID_ABOVELOCK_UX_) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    typedef HWND (WINAPI *fn_t)(DWORD, const WCHAR *, const WCHAR *, DWORD,
+                                int, int, int, int, HWND, HMENU, HINSTANCE, void *);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "user32", "CreateWindowExW");
+    if (!fn) return nullptr;
+    HWND hwnd = fn(dwExStyle, lpClassName, lpWindowName, dwStyle,
+                   x, y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    if (hwnd) {
+        DWORD eff_band = (tt_is_child_style(dwStyle) || dwBand == ZBID_DEFAULT_) ? ZBID_DESKTOP_ : dwBand;
+        tt::ScopedLock l(g_u32_ext_lock);
+        prune_dead_hwnds_locked();
+        g_window_bands[hwnd] = eff_band;
+    }
+    return hwnd;
+}
+
+static WINAPI HWND tt_CreateWindowInBandEx(DWORD dwExStyle, const WCHAR *lpClassName, const WCHAR *lpWindowName,
+                                           DWORD dwStyle, int x, int y, int nWidth, int nHeight,
+                                           HWND hWndParent, HMENU hMenu, HINSTANCE hInstance,
+                                           void *lpParam, DWORD dwBand, DWORD dwInternalFlag)
+{
+    if (dwBand > ZBID_ABOVELOCK_UX_) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    HWND hwnd = tt_CreateWindowInBand(dwExStyle, lpClassName, lpWindowName, dwStyle,
+                                      x, y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam, dwBand);
+    if (hwnd && dwInternalFlag) {
+        tt::ScopedLock l(g_u32_ext_lock);
+        g_window_band_flags[hwnd] = dwInternalFlag;
+    }
+    return hwnd;
+}
+
+static WINAPI HWND tt_CreateWindowIndirect(const void *pParam)
+{
+    if (!pParam) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    CREATESTRUCTW cs{};
+    if (!probe_r(pParam, sizeof(CREATESTRUCTW))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return nullptr;
+    }
+    memcpy(&cs, pParam, sizeof(cs));
+    if (!cs.lpszClass) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if ((uintptr_t)cs.lpszClass > 0xFFFFu) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)cs.lpszClass, 512u, &len)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return nullptr;
+        }
+    }
+    if (cs.lpszName) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)cs.lpszName, 4096u, &len)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return nullptr;
+        }
+    }
+    typedef HWND (WINAPI *fn_t)(DWORD, const WCHAR *, const WCHAR *, DWORD,
+                                int, int, int, int, HWND, HMENU, HINSTANCE, void *);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "user32", "CreateWindowExW");
+    if (!fn) return nullptr;
+    return fn(cs.dwExStyle, (const WCHAR *)cs.lpszClass, (const WCHAR *)cs.lpszName, (DWORD)cs.style,
+              cs.x, cs.y, cs.cx, cs.cy, cs.hwndParent, cs.hMenu, cs.hInstance, cs.lpCreateParams);
+}
+
+static WINAPI HWND tt_GetTopLevelWindow(HWND hwnd)
+{
+    if (!hwnd || hwnd == desktop_hwnd()) return nullptr;
+    tt_window *w = nullptr;
+    tt_xwin_info xi{};
+    if (!valid_wnd_or_foreign(hwnd, &w, &xi)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
+    HWND root = tt_user32::tt_GetAncestor(hwnd, 2u /* GA_ROOT */);
+    if (!root || root == desktop_hwnd()) return nullptr;
+    return root;
+}
+
+static WINAPI BOOL tt_GetWindowBand(HWND hwnd, DWORD *pdwBand)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pdwBand) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_w(pdwBand, sizeof(DWORD))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    DWORD band = ZBID_DESKTOP_;
+    {
+        tt::ScopedLock l(g_u32_ext_lock);
+        auto it = g_window_bands.find(hwnd);
+        if (it != g_window_bands.end()) band = it->second;
+    }
+    memcpy(pdwBand, &band, sizeof(band));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pAttrData) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WINDOWCOMPOSITIONATTRIBDATA_ d{};
+    if (!probe_r(pAttrData, sizeof(d))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    memcpy(&d, pAttrData, sizeof(d));
+    if (d.Attrib == 0u || d.Attrib > 64u || d.cbData > 65536u) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (d.cbData > 0u) {
+        if (!d.pvData) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!probe_w(d.pvData, d.cbData)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
+        memset(d.pvData, 0, d.cbData);
+    }
+    if (d.Attrib == 1u /* WCA_NCRENDERING_ENABLED */ && d.cbData >= sizeof(BOOL)) {
+        BOOL on = TRUE;
+        memcpy(d.pvData, &on, sizeof(on));
+    } else if (d.Attrib == 8u /* WCA_EXTENDED_FRAME_BOUNDS */ && d.cbData >= sizeof(RECT)) {
+        RECT r = w->rect;
+        memcpy(d.pvData, &r, sizeof(r));
+    } else if (d.Attrib == 14u /* WCA_CLOAKED */ && d.cbData >= sizeof(DWORD)) {
+        DWORD cloaked = 0u;
+        memcpy(d.pvData, &cloaked, sizeof(cloaked));
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetWindowCompositionInfo(HWND hwnd, void *pCompInfo)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pCompInfo) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD first = 0u;
+    if (!probe_r(pCompInfo, sizeof(DWORD))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    memcpy(&first, pCompInfo, sizeof(first));
+    size_t sz = (first >= 8u && first <= 1024u) ? (size_t)first : (2u * sizeof(DWORD));
+    if (!probe_w(pCompInfo, sz)) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    memset(pCompInfo, 0, sz);
+    DWORD composited = __atomic_load_n(&g_dwm_composited, __ATOMIC_RELAXED) ? 1u : 0u;
+    if (first >= 8u && first <= 1024u) {
+        memcpy(pCompInfo, &first, sizeof(first));
+        memcpy((BYTE *)pCompInfo + sizeof(DWORD), &composited, sizeof(composited));
+    } else {
+        memcpy(pCompInfo, &composited, sizeof(composited));
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetWindowMinimizeRect(HWND hwnd, RECT *lprc)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!lprc) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_w(lprc, sizeof(RECT))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    RECT m = tt_user32::monitor_rect(tt_user32::window_monitor(w));
+    LONG bar_h = 40;
+    LONG btn_w = 160;
+    RECT out{};
+    out.left = m.left;
+    out.top = (m.bottom - m.top > bar_h) ? (m.bottom - bar_h) : m.top;
+    out.right = (m.right - m.left > btn_w) ? (m.left + btn_w) : m.right;
+    out.bottom = m.bottom;
+    memcpy(lprc, &out, sizeof(out));
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_GetWindowProcessHandle(HWND hwnd, DWORD dwDesiredAccess)
+{
+    tt_window *w = nullptr;
+    tt_xwin_info xi{};
+    if (!valid_wnd_or_foreign(hwnd, &w, &xi)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
+    DWORD pid = w ? current_pid() : (DWORD)tt_xwin_owner(hwnd, nullptr);
+    if (!pid) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
+    DWORD access = dwDesiredAccess ? dwDesiredAccess : 0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */;
+    typedef HANDLE (WINAPI *fn_t)(DWORD, BOOL, DWORD);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "kernel32", "OpenProcess");
+    return fn ? fn(access, FALSE, pid) : nullptr;
+}
+
+static WINAPI BOOL tt_IsInDesktopWindowBand(HWND hwnd)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    DWORD band = ZBID_DESKTOP_;
+    {
+        tt::ScopedLock l(g_u32_ext_lock);
+        auto it = g_window_bands.find(hwnd);
+        if (it != g_window_bands.end()) band = it->second;
+    }
+    return (band == ZBID_DESKTOP_ || band == ZBID_DEFAULT_) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_IsTopLevelWindow(HWND hwnd)
+{
+    if (!hwnd || hwnd == desktop_hwnd()) return FALSE;
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_xwin_info xi{};
+        if (tt_user32::foreign(hwnd, &xi))
+            return (!tt_is_child_style(xi.style) && (!xi.parent || (HWND)(uintptr_t)xi.parent == desktop_hwnd())) ? TRUE : FALSE;
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    return !tt_is_child(w) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_SetWindowBand(HWND hwnd, HWND hwndInsertAfter, DWORD dwBand)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (dwBand > ZBID_ABOVELOCK_UX_) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD eff_band = (dwBand == ZBID_DEFAULT_) ? ZBID_DESKTOP_ : dwBand;
+    {
+        tt::ScopedLock l(g_u32_ext_lock);
+        g_window_bands[hwnd] = eff_band;
+    }
+    if (hwndInsertAfter) {
+        typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+        static void *slot = nullptr;
+        auto fn = u32_fn<swp_t>(&slot, "user32", "SetWindowPos");
+        if (fn) fn(hwnd, hwndInsertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetWindowCompositionTransition(HWND hwnd, DWORD a2, DWORD a3, DWORD a4,
+                                                     DWORD a5, DWORD a6, DWORD a7)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    g_comp_transitions[hwnd] = { a2, a3, a4, a5, a6, a7 };
+    return TRUE;
+}
+
+static WINAPI int tt_SetWindowRgnEx(HWND hwnd, HANDLE hrgn, UINT uFlags)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    typedef int (WINAPI *fn_t)(HWND, HANDLE, BOOL);
+    static void *slot = nullptr;
+    auto fn = u32_fn<fn_t>(&slot, "user32", "SetWindowRgn");
+    return fn ? fn(hwnd, hrgn, (uFlags & 1u) ? TRUE : FALSE) : 0;
+}
+
+/* ============================================================================
+ * 4. DComposition, Visual Identifiers, DWM & Redirection (24 exports)
+ * ============================================================================ */
+
+static WINAPI BOOL tt_AddVisualIdentifier(HWND hwnd, const U32_GUID_ *pVisualId)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pVisualId) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    U32_GUID_ id{};
+    if (!probe_r(pVisualId, sizeof(id))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    memcpy(&id, pVisualId, sizeof(id));
+    tt::ScopedLock l(g_u32_ext_lock);
+    g_visual_ids[hwnd] = id;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_RemoveVisualIdentifier(HWND hwnd)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    if (g_visual_ids.erase(hwnd) == 0) {
+        tt_set_last_error(U32_ERR_NOT_FOUND);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CreateDCompositionHwndTarget(HWND hwnd, BOOL bTopmost, HANDLE *phTarget)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!phTarget) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_w(phTarget, sizeof(HANDLE))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(g_u32_ext_lock);
+        DcompTargetKey key{ hwnd, bTopmost != FALSE };
+        if (g_dcomp_targets.find(key) != g_dcomp_targets.end()) {
+            tt_set_last_error(U32_ERR_ALREADY_EXISTS);
+            return FALSE;
+        }
+        h = (HANDLE)(g_next_dcomp_target++);
+        g_dcomp_targets[key] = h;
+    }
+    memcpy(phTarget, &h, sizeof(h));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DestroyDCompositionHwndTarget(HWND hwnd, BOOL bTopmost)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    DcompTargetKey key{ hwnd, bTopmost != FALSE };
+    if (g_dcomp_targets.erase(key) == 0) {
+        tt_set_last_error(U32_ERR_NOT_FOUND);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetDCompositionHwndBitmap(HWND hwnd, HANDLE *phBitmap)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!phBitmap) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_w(phBitmap, sizeof(HANDLE))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    int bw = (int)(w->rect.right - w->rect.left);
+    int bh = (int)(w->rect.bottom - w->rect.top);
+    if (bw < 1) bw = 1; else if (bw > 4096) bw = 4096;
+    if (bh < 1) bh = 1; else if (bh > 4096) bh = 4096;
+    typedef HANDLE (WINAPI *cb_t)(int, int, UINT, UINT, const void *);
+    static void *slot = nullptr;
+    auto fn = u32_fn<cb_t>(&slot, "gdi32", "CreateBitmap");
+    HANDLE hbmp = fn ? fn(bw, bh, 1u, 32u, nullptr) : nullptr;
+    if (!hbmp) return FALSE;
+    memcpy(phBitmap, &hbmp, sizeof(hbmp));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DwmGetDxRgn(HWND hwnd, HANDLE hrgn, DWORD dwFlags)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!hrgn) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    (void)dwFlags;
+    typedef int (WINAPI *gwr_t)(HWND, HANDLE);
+    static void *s_gwr = nullptr;
+    auto pGwr = u32_fn<gwr_t>(&s_gwr, "user32", "GetWindowRgn");
+    if (pGwr && pGwr(hwnd, hrgn) != 0) return TRUE;
+    typedef BOOL (WINAPI *srr_t)(HANDLE, int, int, int, int);
+    static void *s_srr = nullptr;
+    auto pSrr = u32_fn<srr_t>(&s_srr, "gdi32", "SetRectRgn");
+    if (!pSrr) return FALSE;
+    int ww = (int)(w->rect.right - w->rect.left);
+    int wh = (int)(w->rect.bottom - w->rect.top);
+    if (ww < 0) ww = 0;
+    if (wh < 0) wh = 0;
+    return pSrr(hrgn, 0, 0, ww, wh);
+}
+
+static WINAPI BOOL tt_DwmGetDxSharedSurface(HWND hwnd, HANDLE *phSurface, LUID_ *pAdapterLuid,
+                                            ULONG *pFmtWindow, ULONG *pPresentFlags,
+                                            ULONGLONG *pWin32kUpdateId)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (phSurface && !probe_w(phSurface, sizeof(HANDLE))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (pAdapterLuid && !probe_w(pAdapterLuid, sizeof(LUID_))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (pFmtWindow && !probe_w(pFmtWindow, sizeof(ULONG))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (pPresentFlags && !probe_w(pPresentFlags, sizeof(ULONG))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (pWin32kUpdateId && !probe_w(pWin32kUpdateId, sizeof(ULONGLONG))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    if (phSurface) {
+        HANDLE h = nullptr;
+        memcpy(phSurface, &h, sizeof(h));
+    }
+    if (pAdapterLuid) {
+        LUID_ luid{ 1u, 0 };
+        memcpy(pAdapterLuid, &luid, sizeof(luid));
+    }
+    if (pFmtWindow) {
+        ULONG fmt = 87u; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+        memcpy(pFmtWindow, &fmt, sizeof(fmt));
+    }
+    if (pPresentFlags) {
+        ULONG pf = 0u;
+        memcpy(pPresentFlags, &pf, sizeof(pf));
+    }
+    if (pWin32kUpdateId) {
+        ULONGLONG uid = __atomic_add_fetch(&g_dwm_update_id, 1u, __ATOMIC_RELAXED);
+        memcpy(pWin32kUpdateId, &uid, sizeof(uid));
+    }
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_DwmGetRemoteSessionOcclusionEvent(void)
+{
+    HANDLE cur = __atomic_load_n(&g_remote_occlusion_event, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
+    static void *slot = nullptr;
+    auto fn = u32_fn<ce_t>(&slot, "kernel32", "CreateEventW");
+    if (!fn) return nullptr;
+    HANDLE ev = fn(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) return nullptr;
+    HANDLE expected = nullptr;
+    if (!__atomic_compare_exchange_n(&g_remote_occlusion_event, &expected, ev, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        static void *s_ch = nullptr;
+        auto pClose = u32_fn<ch_t>(&s_ch, "kernel32", "CloseHandle");
+        if (pClose) pClose(ev);
+        return expected;
+    }
+    return ev;
+}
+
+static WINAPI DWORD tt_DwmGetRemoteSessionOcclusionState(void)
+{
+    return __atomic_load_n(&g_dwm_remote_occluded, __ATOMIC_RELAXED);
+}
+
+static WINAPI NTSTATUS tt_DwmKernelShutdown(void)
+{
+    __atomic_store_n(&g_dwm_kernel_started, 0u, __ATOMIC_RELEASE);
+    return 0; /* STATUS_SUCCESS */
+}
+
+static WINAPI NTSTATUS tt_DwmKernelStartup(void)
+{
+    __atomic_store_n(&g_dwm_kernel_started, 1u, __ATOMIC_RELEASE);
+    return 0; /* STATUS_SUCCESS */
+}
+
+static WINAPI BOOL tt_DwmLockScreenUpdates(BOOL bLock)
+{
+    __atomic_store_n(&g_dwm_screen_updates_locked, bLock ? 1u : 0u, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DwmValidateWindow(HWND hwnd, ULONG flags)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    (void)flags;
+    typedef BOOL (WINAPI *vr_t)(HWND, const RECT *);
+    static void *slot = nullptr;
+    auto fn = u32_fn<vr_t>(&slot, "user32", "ValidateRect");
+    if (fn) fn(hwnd, nullptr);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DwmWindowNotificationsEnabled(void)
+{
+    return __atomic_load_n(&g_dwm_notifications_enabled, __ATOMIC_RELAXED) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_IsServerSideWindow(HWND hwnd)
+{
+    if (hwnd == desktop_hwnd()) return TRUE;
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    return FALSE;
+}
+
+static WINAPI BOOL tt_IsThreadDesktopComposited(void)
+{
+    return __atomic_load_n(&g_dwm_composited, __ATOMIC_RELAXED) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_IsWindowInDestroy(HWND hwnd)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    return (w->destroying || w->destroyed) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pVisualId,
+                                                  const POINT *pPtsIn, POINT *pPtsOut, UINT cPoints)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (cPoints > 0x100000u || (size_t)cPoints > SIZE_MAX / sizeof(POINT)) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    U32_GUID_ req_id{};
+    bool has_req = false;
+    if (pVisualId) {
+        if (!probe_r(pVisualId, sizeof(req_id))) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
+        memcpy(&req_id, pVisualId, sizeof(req_id));
+        has_req = true;
+    }
+    size_t bytes = (size_t)cPoints * sizeof(POINT);
+    if (bytes > 0u) {
+        if (!pPtsIn || !pPtsOut) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (!probe_r(pPtsIn, bytes) || !probe_w(pPtsOut, bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
+    }
+    if (has_req) {
+        tt::ScopedLock l(g_u32_ext_lock);
+        auto it = g_visual_ids.find(hwnd);
+        if (it != g_visual_ids.end() && !guid_equal(it->second, req_id)) {
+            tt_set_last_error(U32_ERR_NOT_FOUND);
+            return FALSE;
+        }
+    }
+    if (bytes > 0u) {
+        LONG ox = 0, oy = 0;
+        tt_user32::client_origin(w, &ox, &oy);
+        if (pPtsIn != pPtsOut) memmove(pPtsOut, pPtsIn, bytes);
+        for (UINT i = 0; i < cPoints; i++) {
+            pPtsOut[i].x += ox;
+            pPtsOut[i].y += oy;
+        }
+    }
+    return TRUE;
+}
+
+static WINAPI int tt_MapVisualRelativePoints(HWND hwndFrom, const U32_GUID_ *pVisFrom,
+                                             HWND hwndTo, const U32_GUID_ *pVisTo,
+                                             const POINT *pPtsIn, POINT *pPtsOut, UINT cPoints)
+{
+    if (hwndFrom && hwndFrom != desktop_hwnd() && !tt_window_get(hwndFrom)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    if (hwndTo && hwndTo != desktop_hwnd() && !tt_window_get(hwndTo)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
+    if (cPoints > 0x100000u || (size_t)cPoints > SIZE_MAX / sizeof(POINT)) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (pVisFrom && !probe_r(pVisFrom, sizeof(U32_GUID_))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return 0;
+    }
+    if (pVisTo && !probe_r(pVisTo, sizeof(U32_GUID_))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return 0;
+    }
+    size_t bytes = (size_t)cPoints * sizeof(POINT);
+    if (bytes > 0u) {
+        if (!pPtsIn || !pPtsOut) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return 0;
+        }
+        if (!probe_r(pPtsIn, bytes) || !probe_w(pPtsOut, bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return 0;
+        }
+        if (pPtsIn != pPtsOut) memmove(pPtsOut, pPtsIn, bytes);
+    }
+    if (cPoints == 0u) return 1;
+    typedef int (WINAPI *mwp_t)(HWND, HWND, POINT *, UINT);
+    static void *slot = nullptr;
+    auto fn = u32_fn<mwp_t>(&slot, "user32", "MapWindowPoints");
+    return fn ? fn(hwndFrom, hwndTo, pPtsOut, cPoints) : 0;
+}
+
+static WINAPI BOOL tt_NotifyOverlayWindow(HWND hwnd, BOOL bShow)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    g_overlay_windows[hwnd] = bShow ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ReleaseDwmHitTestWaiters(void)
+{
+    __atomic_add_fetch(&g_dwm_hittest_release_gen, 1u, __ATOMIC_RELAXED);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ShowStartGlass(DWORD dwFlags)
+{
+    __atomic_store_n(&g_start_glass_flags, dwFlags, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SignalRedirectionStartComplete(void)
+{
+    __atomic_store_n(&g_redirection_started, 1u, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WaitForRedirectionStartComplete(void)
+{
+    return __atomic_load_n(&g_redirection_started, __ATOMIC_ACQUIRE) ? TRUE : FALSE;
+}
+
+/* ============================================================================
+ * 5. CoreWindow & Modern Shell Window Actions (13 exports)
+ * ============================================================================ */
+
+static WINAPI BOOL tt_ApplyWindowAction(HWND hwnd, const void *pAction)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pAction) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD action_kind = 0u;
+    if (!probe_r(pAction, sizeof(DWORD))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    memcpy(&action_kind, pAction, sizeof(action_kind));
+    tt::ScopedLock l(g_u32_ext_lock);
+    auto it = g_suppressed_actions.find(hwnd);
+    if (it != g_suppressed_actions.end() && action_kind && (it->second & action_kind) == action_kind) {
+        tt_set_last_error(U32_ERR_ACCESS_DENIED);
+        return FALSE;
+    }
+    g_last_window_action[hwnd] = action_kind;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EnableWindowShellWindowManagementBehavior(HWND hwnd, DWORD dwBehavior, BOOL bEnable)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    DWORD &bits = g_shell_mgmt_behavior[hwnd];
+    if (bEnable) bits |= dwBehavior;
+    else bits &= ~dwBehavior;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetProcessUIContextInformation(HANDLE hProcess, void *pInfo)
+{
+    if (!hProcess) {
+        tt_set_last_error(U32_ERR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (hProcess != (HANDLE)(LONG_PTR)-1) {
+        typedef DWORD (WINAPI *gpid_t)(HANDLE);
+        static void *slot = nullptr;
+        auto fn = u32_fn<gpid_t>(&slot, "kernel32", "GetProcessId");
+        if (!fn || fn(hProcess) == 0u) {
+            tt_set_last_error(U32_ERR_INVALID_HANDLE);
+            return FALSE;
+        }
+    }
+    if (!pInfo) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_w(pInfo, sizeof(PROCESS_UICONTEXT_INFORMATION_))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    PROCESS_UICONTEXT_INFORMATION_ info{};
+    info.Context = 0u; /* PROCESS_UICONTEXT_DESKTOP */
+    info.Flags = tt_user32_restriction_exemption_enabled() ? 2u /* PROCESS_UIF_RESTRICTIONS_DISABLED */ : 0u;
+    memcpy(pInfo, &info, sizeof(info));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetSuppressedWindowActions(HWND hwnd, DWORD *pdwActions)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pdwActions) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_w(pdwActions, sizeof(DWORD))) {
+        tt_set_last_error(U32_ERR_NOACCESS);
+        return FALSE;
+    }
+    DWORD actions = 0u;
+    {
+        tt::ScopedLock l(g_u32_ext_lock);
+        auto it = g_suppressed_actions.find(hwnd);
+        if (it != g_suppressed_actions.end()) actions = it->second;
+    }
+    memcpy(pdwActions, &actions, sizeof(actions));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SuppressWindowActions(HWND hwnd, DWORD dwActions)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    g_suppressed_actions[hwnd] = dwActions;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_InternalStartMoveSize(HWND hwnd, UINT uMode, LPARAM lParam)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    g_move_size_state[hwnd] = { uMode, lParam };
+    return TRUE;
+}
+
+static WINAPI BOOL tt_IsWindowDisplayChangeSuppressed(HWND hwnd)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    return g_display_change_suppressed.count(hwnd) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_SuppressWindowDisplayChange(HWND hwnd, BOOL bSuppress)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    if (bSuppress) g_display_change_suppressed.insert(hwnd);
+    else g_display_change_suppressed.erase(hwnd);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_RaiseLowerShellWindow(HWND hwnd, BOOL bRaise)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+    static void *slot = nullptr;
+    auto fn = u32_fn<swp_t>(&slot, "user32", "SetWindowPos");
+    if (!fn) return FALSE;
+    HWND insert_after = bRaise ? (HWND)(LONG_PTR)0 /* HWND_TOP */ : (HWND)(LONG_PTR)1 /* HWND_BOTTOM */;
+    return fn(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static WINAPI BOOL tt_RegisterCloakedNotification(HWND hwnd, BOOL bRegister)
+{
+    tt_window *w = tt_window_get(hwnd);
+    if (!w) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (w->thread && (DWORD)w->thread->tid != current_tid()) {
+        tt_set_last_error(U32_ERR_ACCESS_DENIED);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    if (bRegister) g_cloaked_notify.insert(hwnd);
+    else g_cloaked_notify.erase(hwnd);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_RegisterForCustomDockTargets(HWND hwnd, BOOL bRegister)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    if (bRegister) g_custom_dock_targets.insert(hwnd);
+    else g_custom_dock_targets.erase(hwnd);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetCoreWindow(HWND hwnd, BOOL bCoreWindow)
+{
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    if (bCoreWindow) g_core_windows.insert(hwnd);
+    else g_core_windows.erase(hwnd);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetCoveredWindowStates(const HWND *pHwnds, UINT cHwnds)
+{
+    if (cHwnds > 4096u || (size_t)cHwnds > SIZE_MAX / sizeof(HWND)) {
+        tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<HWND> local;
+    if (cHwnds > 0u) {
+        if (!pHwnds) {
+            tt_set_last_error(U32_ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        size_t bytes = (size_t)cHwnds * sizeof(HWND);
+        if (!probe_r(pHwnds, bytes)) {
+            tt_set_last_error(U32_ERR_NOACCESS);
+            return FALSE;
+        }
+        local.resize(cHwnds);
+        memcpy(local.data(), pHwnds, bytes);
+    }
+    tt::ScopedLock l(g_u32_ext_lock);
+    g_covered_windows = std::move(local);
+    return TRUE;
+}
+
+TT_EXPORTS("user32", user32_dwm_band_ext,
+    /* win32u direct wrappers (3) */
+    TT_X(DeferWindowPosAndBand),
+    TT_X(EndDeferWindowPosEx),
+    TT_X(GetWindowRgnEx),
+    /* Documented user32 exports (3) */
+    TT_X(IsWow64Message),
+    TT_X(RegisterForTooltipDismissNotification),
+    TT_X(SetThreadCursorCreationScaling),
+    /* Window bands, creation, toplevel, region & composition (14) */
+    TT_X(CreateWindowInBand),
+    TT_X(CreateWindowInBandEx),
+    TT_X(CreateWindowIndirect),
+    TT_X(GetTopLevelWindow),
+    TT_X(GetWindowBand),
+    TT_X(GetWindowCompositionAttribute),
+    TT_X(GetWindowCompositionInfo),
+    TT_X(GetWindowMinimizeRect),
+    TT_X(GetWindowProcessHandle),
+    TT_X(IsInDesktopWindowBand),
+    TT_X(IsTopLevelWindow),
+    TT_X(SetWindowBand),
+    TT_X(SetWindowCompositionTransition),
+    TT_X(SetWindowRgnEx),
+    /* DComposition, visual identifiers, DWM & redirection (24) */
+    TT_X(AddVisualIdentifier),
+    TT_X(CreateDCompositionHwndTarget),
+    TT_X(DestroyDCompositionHwndTarget),
+    TT_X(DwmGetDxRgn),
+    TT_X(DwmGetDxSharedSurface),
+    TT_X(DwmGetRemoteSessionOcclusionEvent),
+    TT_X(DwmGetRemoteSessionOcclusionState),
+    TT_X(DwmKernelShutdown),
+    TT_X(DwmKernelStartup),
+    TT_X(DwmLockScreenUpdates),
+    TT_X(DwmValidateWindow),
+    TT_X(DwmWindowNotificationsEnabled),
+    TT_X(GetDCompositionHwndBitmap),
+    TT_X(IsServerSideWindow),
+    TT_X(IsThreadDesktopComposited),
+    TT_X(IsWindowInDestroy),
+    TT_X(MapPointsByVisualIdentifier),
+    TT_X(MapVisualRelativePoints),
+    TT_X(NotifyOverlayWindow),
+    TT_X(ReleaseDwmHitTestWaiters),
+    TT_X(RemoveVisualIdentifier),
+    TT_X(ShowStartGlass),
+    TT_X(SignalRedirectionStartComplete),
+    TT_X(WaitForRedirectionStartComplete),
+    /* CoreWindow & modern shell window actions (13) */
+    TT_X(ApplyWindowAction),
+    TT_X(EnableWindowShellWindowManagementBehavior),
+    TT_X(GetProcessUIContextInformation),
+    TT_X(GetSuppressedWindowActions),
+    TT_X(InternalStartMoveSize),
+    TT_X(IsWindowDisplayChangeSuppressed),
+    TT_X(RaiseLowerShellWindow),
+    TT_X(RegisterCloakedNotification),
+    TT_X(RegisterForCustomDockTargets),
+    TT_X(SetCoreWindow),
+    TT_X(SetCoveredWindowStates),
+    TT_X(SuppressWindowActions),
+    TT_X(SuppressWindowDisplayChange))

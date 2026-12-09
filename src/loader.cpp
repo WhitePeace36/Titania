@@ -739,6 +739,9 @@ static bool is_inimage_data_export(const char *lname, const char *name)
         if (!strcmp(name, "Wow64Transition")) return true;
 #endif
     }
+    if (!strcmp(lname, "user32")) {
+        if (!strcmp(name, "gSharedInfo") || !strcmp(name, "gapfnScSendMessage")) return true;
+    }
 #ifndef __x86_64__
     if (!strcmp(lname, "win32u") && !strcmp(name, "Wow64Transition")) return true;
 #endif
@@ -789,7 +792,7 @@ enum : uint32_t { LAZY_TEXT_AT = 0x1000, LAZY_THUNK = 32, LAZY_THUNK_SPAN = 0x10
                   LAZY_RELOC = TT_64 ? 0 : 0x20000, LAZY_DIR_MAX = 512 };
 struct builtin_layout {
     size_t size;
-    bool dir, stubs, raise, body, nt_body, w32_data;
+    bool dir, stubs, raise, body, nt_body, w32_data, u32_data;
     uint32_t thunk_rva, thunk_end, stubs_rva, stubs_span;
     uint32_t raise_rva, nt_body_rva, body_rva, text_end;
     uint32_t dir_rva, dir_end, unwind_rva;
@@ -915,8 +918,44 @@ enum : uint32_t {
     NT_DATA_INITBLK_OFF = 0x100,  /* ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes) */
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
     K32_DATA_PTRS_OFF   = 0x200,  /* kernel32 k32_body_ptrs (GetProcAddress) off .data + 0 */
+    U32_DATA_SHAREDINFO_OFF = 0x000, /* user32!gSharedInfo (SHAREDINFO, <= 0x240 bytes) */
+    U32_DATA_SC_SENDMSG_OFF = 0x300, /* user32!gapfnScSendMessage (32 dispatch slots, <= 0x100 bytes) */
+    U32_DATA_SERVERINFO_OFF = 0x500, /* user32 in-image SERVERINFO target for gSharedInfo.psi */
+    U32_DATA_HANDLELIST_OFF = 0x700, /* user32 in-image HANDLEENTRY table for gSharedInfo.aheList */
+    U32_DATA_DISPINFO_OFF   = 0x900, /* user32 in-image DISPLAYINFO target for gSharedInfo.pDispInfo */
 };
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
+struct TT_USER32_WNDMSG {
+    DWORD maxMsgs;
+    uint8_t *abMsgs;
+};
+struct TT_USER32_SHAREDINFO {
+    void *psi;
+    void *aheList;
+    ULONG HeEntrySize;
+    void *pDispInfo;
+    ULONG_PTR ulSharedDelta;
+    TT_USER32_WNDMSG awmControl[31];
+    TT_USER32_WNDMSG DefWindowMsgs;
+    TT_USER32_WNDMSG DefWindowSpecMsgs;
+};
+static_assert(U32_DATA_SHAREDINFO_OFF + sizeof(TT_USER32_SHAREDINFO) <= U32_DATA_SC_SENDMSG_OFF, "gSharedInfo fits before gapfnScSendMessage");
+static_assert(U32_DATA_SC_SENDMSG_OFF + 32u * sizeof(void *) <= U32_DATA_SERVERINFO_OFF, "gapfnScSendMessage fits before SERVERINFO");
+static TT_USER32_SHAREDINFO tt_u32_sharedinfo_fallback = {};
+static void *tt_u32_sc_sendmsg_fallback[32] = {};
+TT_EXPORTS("user32", user32_wave1_data,
+    { "gSharedInfo", (void *)&tt_u32_sharedinfo_fallback },
+    { "gapfnScSendMessage", (void *)&tt_u32_sc_sendmsg_fallback })
+static void fill_u32_sharedinfo(uint8_t *base, uint32_t data_rva, TT_USER32_SHAREDINFO *si)
+{
+    memset(si, 0, sizeof *si);
+    si->HeEntrySize = TT_64 ? 24u : 12u;
+    if (base) {
+        si->psi = base + data_rva + U32_DATA_SERVERINFO_OFF;
+        si->aheList = base + data_rva + U32_DATA_HANDLELIST_OFF;
+        si->pDispInfo = base + data_rva + U32_DATA_DISPINFO_OFF;
+    }
+}
 static PS_SYSTEM_DLL_INIT_BLOCK tt_ntdll_init_block_fallback = { sizeof(PS_SYSTEM_DLL_INIT_BLOCK) };
 static int32_t tt_ntdll_fltused_fallback = 1;
 TT_EXPORTS("ntdll", ntdll_wave1_data,
@@ -1476,6 +1515,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             } else if (is_ntdll && !strcmp(en, "_fltused")) {
                 emit_pad(i);
                 f = L.data_rva + NT_DATA_FLTUSED_OFF;
+            } else if (!strcmp(lname, "user32") && !strcmp(en, "gSharedInfo")) {
+                emit_pad(i);
+                f = L.data_rva + U32_DATA_SHAREDINFO_OFF;
+            } else if (!strcmp(lname, "user32") && !strcmp(en, "gapfnScSendMessage")) {
+                emit_pad(i);
+                f = L.data_rva + U32_DATA_SC_SENDMSG_OFF;
 #ifndef __x86_64__
             } else if ((is_ntdll || is_w32) && !strcmp(en, "Wow64Transition")) {
                 emit_pad(i);
@@ -1834,6 +1879,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.size = LAZY_TEXT_AT;
     L.raise = !strcmp(lname, "kernelbase");
     L.nt_body = !strcmp(lname, "ntdll");
+    L.u32_data = !strcmp(lname, "user32");
 #ifdef __x86_64__
     extern bool tt_syscall_stubs_active(void);
     L.stubs = stub_set(lname) >= 0 && tt_syscall_stubs_active();
@@ -1876,7 +1922,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         L.size += L.reloc_span;
     }
     L.data_rva = (uint32_t)L.size;
-    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data) ? 0x1000u : 0u);
+    L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data) ? 0x1000u : 0u);
     L.size = (size_t)L.table_rva + L.table_span;
     return L;
 }
@@ -2181,6 +2227,10 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         if (L.body) {
             k32_body_code(b + L.body_rva, L.body_rva, L.data_rva + K32_DATA_PTRS_OFF);
             memcpy(b + L.data_rva + K32_DATA_PTRS_OFF, &TT_MANUAL_BUILTIN_SENTINEL, 8);
+        }
+        if (L.u32_data) {
+            ULONG he_sz = 24u;
+            memcpy(b + L.data_rva + U32_DATA_SHAREDINFO_OFF + offsetof(TT_USER32_SHAREDINFO, HeEntrySize), &he_sz, sizeof he_sz);
         }
 #else
         (void)pdata_bytes;
@@ -2512,6 +2562,13 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
             memcpy(base + table_rva + NT_DATA_INITBLK_OFF, &blk, sizeof blk);
         }
     }
+    if (ret > 0 && L.u32_data && table_rva == L.data_rva && table_size >= 0x1000u && !manual) {
+        TT_USER32_SHAREDINFO si;
+        fill_u32_sharedinfo(base, L.data_rva, &si);
+        memcpy(base + table_rva + U32_DATA_SHAREDINFO_OFF, &si, sizeof si);
+        uint32_t c_handles = 16u;
+        memcpy(base + table_rva + U32_DATA_SERVERINFO_OFF + (TT_64 ? 8u : 4u), &c_handles, sizeof c_handles);
+    }
     if (dir) munmap(dir, span);
     if (thunks) munmap(thunks, tspan);
     if (table) munmap(table, L.table_span);
@@ -2815,6 +2872,22 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&nt_body_ptrs, ptrs, __ATOMIC_RELAXED);
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
+        }
+        if (L.u32_data) {   /* user32's in-image .data exports (gSharedInfo, gapfnScSendMessage) */
+            uint8_t *data_pg = m->base + L.data_rva;
+            TT_USER32_SHAREDINFO si;
+            fill_u32_sharedinfo(m->base, L.data_rva, &si);
+            mprotect(data_pg, 0x1000, PROT_READ | PROT_WRITE);
+#ifdef __x86_64__
+            ULONG he_sz = 24u;
+            pe_sum_at(disk_sum, L.data_rva + U32_DATA_SHAREDINFO_OFF + offsetof(TT_USER32_SHAREDINFO, HeEntrySize), &he_sz, sizeof he_sz);
+#endif
+            memcpy(data_pg + U32_DATA_SHAREDINFO_OFF, &si, sizeof si);
+            uint32_t c_handles = 16u;
+            memcpy(data_pg + U32_DATA_SERVERINFO_OFF + (TT_64 ? 8u : 4u), &c_handles, sizeof c_handles);
+#ifndef __x86_64__
+            mprotect(data_pg, 0x1000, PROT_READ);
+#endif
         }
 #ifndef __x86_64__
         if (L.w32_data) {

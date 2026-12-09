@@ -496,3 +496,5 @@ tests/combase_proxy_554.c ^combase_proxy_554\b
 tests/codepage_siblings_553.c ^codepage_siblings_553\b
 src/gdi_opm_icm_dpi.cpp ^(gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|display|dpi|dpi_pm|dpi_sys|export_parity|builtin)\b
 tests/gdi_opm_icm_555.c ^gdi_opm_icm_555\b
+src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|user32ext|user32sizes|user32_docgaps|user32_hooks|winhier|dwm|dcomp|p2_ui_435|p3_ui_core_446|p4_win32u_458|export_parity|builtin)\b
+tests/user32_dwm_band_556.c ^user32_dwm_band_556\b
