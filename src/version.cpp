@@ -459,7 +459,9 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     size_t copied = std::min<size_t>(n, std::min(b.size(), base));
     memcpy(data, b.data(), copied);
     /* VerQueryValue walks wLength bytes of the caller's buffer: a buffer smaller than the block (truncated, as
-     * Windows does) must not send it past what was copied */
+     * Windows does) must not send it past what was copied. Rewriting wLength is Titania's own choice: whether
+     * Windows does it for a truncated buffer is unverified (Wine leaves it), so a program reading the WORD to
+     * learn the needed size sees the clamped value */
     uint16_t total = 0;
     if (n >= 2) memcpy(&total, data, 2);
     if (total > copied) { total = (uint16_t)copied; memcpy(data, &total, 2); }
@@ -504,7 +506,10 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     const uint8_t *v; UINT n; bool text;
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; return FALSE; }
     if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
-    /* the ANSI copy lives in the FE2X-marked scratch tail after the VS_VERSIONINFO block */
+    /* the ANSI copy lives in the FE2X-marked scratch tail after the VS_VERSIONINFO block.
+     * Limit: the block carries no buffer size, so with a buffer shorter than block + 8 (truncated, or exactly the
+     * block) the 8-byte peek below is past the caller's buffer; tt_mem_readable only keeps it from faulting, and
+     * neighbouring bytes that happen to read "FE2X" would be taken for the tail */
     uint16_t total = 0;
     memcpy(&total, block, 2);
     size_t base = ((size_t)total + 3u) & ~(size_t)3u;
