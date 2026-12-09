@@ -1908,7 +1908,7 @@ NTSTATUS probe_job_oa(const JOA *oa, probed_job_oa *out, bool capture_sd)
     if (!oa) return J_SUCCESS;
     NTSTATUS st = J_ACCESS_VIOLATION;
     if (!job_probe_read_val(oa, &out->oa, &st)) return st;
-    if (out->oa.Length != sizeof(JOA)) return J_INVALID_PARAMETER;
+    if (!tt_oa_header_ok(out->oa.Length, out->oa.Attributes)) return J_INVALID_PARAMETER;
     out->local_oa = out->oa;
     if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
     if (out->oa.ObjectName) {

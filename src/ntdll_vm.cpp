@@ -193,7 +193,7 @@ NTSTATUS probe_oa_copy(const OA *oa, probed_oa *out, bool capture_sd)
     if (!oa) return ST_SUCCESS;
     NTSTATUS st = ST_ACCESS_VIOLATION;
     if (!probe_read_val(oa, &out->oa, &st)) return st;
-    if (out->oa.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+    if (!tt_oa_header_ok(out->oa.Length, out->oa.Attributes)) return ST_INVALID_PARAMETER;
     out->local_oa = out->oa;
     if (!capture_sd) out->local_oa.SecurityDescriptor = NULL;
     if (out->oa.ObjectName) {

@@ -2435,7 +2435,7 @@ static NTSTATUS kmt_parse_oa(const void *oa_ptr, bool need_name, KMT_OBJECT_ATTR
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(oa_ptr, sizeof(KMT_OBJECT_ATTRIBUTES), &pst)) return pst;
     memcpy(oa_out, oa_ptr, sizeof *oa_out);
-    if (oa_out->Length != sizeof(KMT_OBJECT_ATTRIBUTES)) return KMT_STATUS_INVALID_PARAMETER;
+    if (!tt_oa_header_ok(oa_out->Length, oa_out->Attributes)) return KMT_STATUS_INVALID_PARAMETER;
     if (oa_out->SecurityDescriptor) {
         if (!tt_probe_read_range(oa_out->SecurityDescriptor, 4, &pst)) return pst;
     }

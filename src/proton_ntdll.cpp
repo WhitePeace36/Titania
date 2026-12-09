@@ -375,7 +375,7 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     if (attr) {
         if (probe_in) {
             tt_oa oa_copy;
-            if (!tt_probe_oa(attr, oa_copy, &pst)) return pst;
+            if (!tt_probe_oa(attr, oa_copy, &pst, false)) return pst;   /* PsOpenProcess: no Length rule */
             oa_attrs = oa_copy.Attributes;
         } else {
             oa_attrs = attr->Attributes;

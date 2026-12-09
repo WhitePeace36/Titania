@@ -883,7 +883,17 @@ struct tt_oa {
     bool has_name;
     std::u16string name;
 };
-static inline bool tt_probe_oa(const void *oa_ptr, tt_oa &out, NTSTATUS *status)
+/* The object manager's first look at an OBJECT_ATTRIBUTES (ObpCaptureObjectCreateInformation, every create and
+ * open by name): Length is exactly the structure's size and Attributes has no bit outside OBJ_VALID_ATTRIBUTES
+ * (0x1FF2 since Windows 10 1607), else STATUS_INVALID_PARAMETER -- before the name, security descriptor or root
+ * directory are looked at. Wine's ntdll:om/file/reg tests record the Length rule for all sizes 0..2*sizeof. */
+static inline bool tt_oa_header_ok(ULONG length, ULONG attributes)
+{
+    return length == sizeof(tt_oa_raw) && !(attributes & ~0x1FF2u);
+}
+/* check_header = false only for the calls that read the fields without the object manager (NtOpenProcess,
+ * NtOpenThread: any Length) and for traces */
+static inline bool tt_probe_oa(const void *oa_ptr, tt_oa &out, NTSTATUS *status, bool check_header = true)
 {
     out.Length = 0; out.RootDirectory = NULL; out.Attributes = 0;
     out.SecurityDescriptor = NULL; out.SecurityQualityOfService = NULL;
@@ -895,6 +905,10 @@ static inline bool tt_probe_oa(const void *oa_ptr, tt_oa &out, NTSTATUS *status)
     out.Attributes = raw.Attributes;
     out.SecurityDescriptor = raw.SecurityDescriptor;
     out.SecurityQualityOfService = raw.SecurityQualityOfService;
+    if (check_header && !tt_oa_header_ok(raw.Length, raw.Attributes)) {
+        if (status) *status = (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+        return false;
+    }
     if (raw.ObjectName) {
         if (!tt_probe_unicode_string(raw.ObjectName, out.name, status)) return false;
         out.has_name = true;

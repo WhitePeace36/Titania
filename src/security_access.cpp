@@ -1397,6 +1397,8 @@ static WINAPI NTSTATUS_S tt_NtDuplicateToken(HANDLE src, DWORD access, obj_attrs
         if (!chk) return token_err_to_nt(src, err);
         token_unref(chk);
     }
+    /* the new token is an object created with these attributes (ObCreateObject), after the source handle */
+    if (has_oa && !tt_oa_header_ok(local_oa.Length, local_oa.attrs)) return (NTSTATUS_S)0xC000000D;
     if (type == 1 && !(has_oa && local_oa.qos)) level = 2;   /* a primary token: the level does not apply */
     HANDLE h_out = NULL;
     DWORD e = duplicate_token(src, access, level, type, effective, &h_out);

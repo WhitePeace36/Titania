@@ -7,6 +7,7 @@
  *     ReadDirectoryChangesW, NtLockFile, and EVENT_MODIFY_STATE on optional Event handles)
  *  5. NtSetInformationThread unknown / query-only ThreadInformationClass -> STATUS_INVALID_INFO_CLASS (0xC0000003)
  *  6. NtWaitForSingleObject / NtWaitForMultipleObjects / WaitForSingleObject on non-waitable object types & SYNCHRONIZE
+ *  7. OBJECT_ATTRIBUTES Length / Attributes validation of the Nt create and open calls (topic 579)
  */
 #include <windows.h>
 #include <stdio.h>
@@ -534,6 +535,142 @@ static void test_non_waitable_objects(void)
     CloseHandle(ev);
 }
 
+/* ---- 7. OBJECT_ATTRIBUTES header (topic 579): every create and open by name goes through the object manager's
+ * capture, which wants Length == sizeof(OBJECT_ATTRIBUTES) and no Attributes bit outside OBJ_VALID_ATTRIBUTES
+ * (0x1FF2) before it looks at anything else: STATUS_INVALID_PARAMETER (Wine's ntdll:om test_name_limits records
+ * it for every Length 0..2*sizeof). NtOpenProcess / NtOpenThread by client id read the fields directly: any Length.
+ * Bug: Length 0 (any Length) was accepted by the event/mutant/semaphore/timer/keyed event, file, key, pipe and
+ * mailslot calls. ---- */
+#ifndef OBJ_INHERIT
+#define OBJ_INHERIT 0x2
+#define OBJ_CASE_INSENSITIVE 0x40
+#endif
+#define NTFN(name) ((void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), name))
+typedef NTSTATUS (*oa_call_t)(OA_ *oa, HANDLE *out);
+#define OA_CALL(id, name, sig, args) \
+    static NTSTATUS id(OA_ *oa, HANDLE *out) { static NTSTATUS (WINAPI *f) sig; if (!f) f = NTFN(name); return f ? f args : (NTSTATUS)0xC0000002; }
+static IOSB_ oa_io;
+static LARGE_INTEGER oa_size = { .QuadPart = 4096 }, oa_timeout = { .QuadPart = -10000000 };
+static USTR_ oa_target;
+static BYTE oa_info[64];
+static HANDLE oa_token;
+OA_CALL(oa_cr_event, "NtCreateEvent", (HANDLE *, ACCESS_MASK, OA_ *, int, BOOLEAN), (out, EVENT_ALL_ACCESS, oa, 0, FALSE))
+OA_CALL(oa_cr_mutant, "NtCreateMutant", (HANDLE *, ACCESS_MASK, OA_ *, BOOLEAN), (out, MUTANT_ALL_ACCESS, oa, FALSE))
+OA_CALL(oa_cr_sem, "NtCreateSemaphore", (HANDLE *, ACCESS_MASK, OA_ *, LONG, LONG), (out, SEMAPHORE_ALL_ACCESS, oa, 0, 1))
+OA_CALL(oa_cr_timer, "NtCreateTimer", (HANDLE *, ACCESS_MASK, OA_ *, int), (out, TIMER_ALL_ACCESS, oa, 0))
+OA_CALL(oa_cr_keyed, "NtCreateKeyedEvent", (HANDLE *, ACCESS_MASK, OA_ *, ULONG), (out, 0xF0003, oa, 0))
+OA_CALL(oa_cr_iocp, "NtCreateIoCompletion", (HANDLE *, ACCESS_MASK, OA_ *, ULONG), (out, 0x1F0003, oa, 0))
+OA_CALL(oa_cr_job, "NtCreateJobObject", (HANDLE *, ACCESS_MASK, OA_ *), (out, JOB_OBJECT_ALL_ACCESS, oa))
+OA_CALL(oa_cr_section, "NtCreateSection", (HANDLE *, ACCESS_MASK, OA_ *, LARGE_INTEGER *, ULONG, ULONG, HANDLE), (out, SECTION_ALL_ACCESS, oa, &oa_size, PAGE_READWRITE, SEC_COMMIT, NULL))
+OA_CALL(oa_cr_dir, "NtCreateDirectoryObject", (HANDLE *, ACCESS_MASK, OA_ *), (out, 0xF000F, oa))
+OA_CALL(oa_cr_symlink, "NtCreateSymbolicLinkObject", (HANDLE *, ACCESS_MASK, OA_ *, USTR_ *), (out, 0xF0001, oa, &oa_target))
+OA_CALL(oa_cr_debug, "NtCreateDebugObject", (HANDLE *, ACCESS_MASK, OA_ *, ULONG), (out, 0x1F000F, oa, 0))
+OA_CALL(oa_dup_token, "NtDuplicateToken", (HANDLE, ACCESS_MASK, OA_ *, BOOLEAN, int, HANDLE *), (oa_token, 0, oa, FALSE, 2 /* TokenImpersonation */, out))
+OA_CALL(oa_op_event, "NtOpenEvent", (HANDLE *, ACCESS_MASK, OA_ *), (out, SYNCHRONIZE, oa))
+OA_CALL(oa_op_mutant, "NtOpenMutant", (HANDLE *, ACCESS_MASK, OA_ *), (out, SYNCHRONIZE, oa))
+OA_CALL(oa_op_sem, "NtOpenSemaphore", (HANDLE *, ACCESS_MASK, OA_ *), (out, SYNCHRONIZE, oa))
+OA_CALL(oa_op_timer, "NtOpenTimer", (HANDLE *, ACCESS_MASK, OA_ *), (out, SYNCHRONIZE, oa))
+OA_CALL(oa_op_keyed, "NtOpenKeyedEvent", (HANDLE *, ACCESS_MASK, OA_ *), (out, 0xF0003, oa))
+OA_CALL(oa_op_iocp, "NtOpenIoCompletion", (HANDLE *, ACCESS_MASK, OA_ *), (out, 0x1F0003, oa))
+OA_CALL(oa_op_job, "NtOpenJobObject", (HANDLE *, ACCESS_MASK, OA_ *), (out, JOB_OBJECT_QUERY, oa))
+OA_CALL(oa_op_section, "NtOpenSection", (HANDLE *, ACCESS_MASK, OA_ *), (out, SECTION_MAP_READ, oa))
+OA_CALL(oa_op_dir, "NtOpenDirectoryObject", (HANDLE *, ACCESS_MASK, OA_ *), (out, 1 /* DIRECTORY_QUERY */, oa))
+OA_CALL(oa_op_symlink, "NtOpenSymbolicLinkObject", (HANDLE *, ACCESS_MASK, OA_ *), (out, 1 /* SYMBOLIC_LINK_QUERY */, oa))
+OA_CALL(oa_cr_file, "NtCreateFile", (HANDLE *, ACCESS_MASK, OA_ *, IOSB_ *, LARGE_INTEGER *, ULONG, ULONG, ULONG, ULONG, void *, ULONG),
+        (out, SYNCHRONIZE | FILE_READ_ATTRIBUTES, oa, &oa_io, NULL, 0, 7, 1 /* FILE_OPEN */, 0x21 /* DIRECTORY | SYNCHRONOUS_IO_NONALERT */, NULL, 0))
+OA_CALL(oa_op_file, "NtOpenFile", (HANDLE *, ACCESS_MASK, OA_ *, IOSB_ *, ULONG, ULONG), (out, SYNCHRONIZE | FILE_READ_ATTRIBUTES, oa, &oa_io, 7, 0x21))
+OA_CALL(oa_q_attr, "NtQueryAttributesFile", (OA_ *, void *), (oa, oa_info))
+OA_CALL(oa_q_fullattr, "NtQueryFullAttributesFile", (OA_ *, void *), (oa, oa_info))
+OA_CALL(oa_cr_key, "NtCreateKey", (HANDLE *, ACCESS_MASK, OA_ *, ULONG, USTR_ *, ULONG, ULONG *), (out, KEY_READ, oa, 0, NULL, 0, NULL))
+OA_CALL(oa_op_key, "NtOpenKey", (HANDLE *, ACCESS_MASK, OA_ *), (out, KEY_READ, oa))
+OA_CALL(oa_op_keyex, "NtOpenKeyEx", (HANDLE *, ACCESS_MASK, OA_ *, ULONG), (out, KEY_READ, oa, 0))
+OA_CALL(oa_cr_pipe, "NtCreateNamedPipeFile", (HANDLE *, ULONG, OA_ *, IOSB_ *, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, LARGE_INTEGER *),
+        (out, GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE, oa, &oa_io, 3, 2 /* FILE_CREATE */, 0x20, 0, 0, 0, 1, 256, 256, &oa_timeout))
+OA_CALL(oa_cr_mailslot, "NtCreateMailslotFile", (HANDLE *, ULONG, OA_ *, IOSB_ *, ULONG, ULONG, ULONG, LARGE_INTEGER *), (out, GENERIC_READ, oa, &oa_io, 0, 0, 0, NULL))
+
+static void test_oa_header(void)
+{
+    WCHAR pipe[64], slot[64];
+    _snwprintf(pipe, 64, L"\\Device\\NamedPipe\\tt579_oa_%lu", GetCurrentProcessId());
+    _snwprintf(slot, 64, L"\\Device\\MailSlot\\tt579_oa_%lu", GetCurrentProcessId());
+    init_us(&oa_target, L"\\BaseNamedObjects");
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &oa_token), "OpenProcessToken %lu", GetLastError());
+    /* name NULL: an unnamed create; else the object a valid header reaches. ok: the status of the valid header
+     * (-1: anything but STATUS_INVALID_PARAMETER -- an object that is not there, a privilege) */
+    static const WCHAR none[] = L"\\BaseNamedObjects\\tt579_oa_none", windir[] = L"\\??\\C:\\windows",
+                       key[] = L"\\Registry\\Machine\\Software";
+    const struct { const char *what; oa_call_t fn; const WCHAR *name; NTSTATUS ok; BOOL no_handle; } calls[] = {
+        { "NtCreateEvent", oa_cr_event, NULL, 0 }, { "NtCreateMutant", oa_cr_mutant, NULL, 0 },
+        { "NtCreateSemaphore", oa_cr_sem, NULL, 0 }, { "NtCreateTimer", oa_cr_timer, NULL, 0 },
+        { "NtCreateKeyedEvent", oa_cr_keyed, NULL, 0 }, { "NtCreateIoCompletion", oa_cr_iocp, NULL, 0 },
+        { "NtCreateJobObject", oa_cr_job, NULL, 0 }, { "NtCreateSection", oa_cr_section, NULL, 0 },
+        { "NtCreateDirectoryObject", oa_cr_dir, NULL, 0 }, { "NtCreateSymbolicLinkObject", oa_cr_symlink, NULL, -1 },
+        { "NtCreateDebugObject", oa_cr_debug, NULL, 0 }, { "NtDuplicateToken", oa_dup_token, NULL, -1 },
+        { "NtOpenEvent", oa_op_event, none, -1 }, { "NtOpenMutant", oa_op_mutant, none, -1 },
+        { "NtOpenSemaphore", oa_op_sem, none, -1 }, { "NtOpenTimer", oa_op_timer, none, -1 },
+        { "NtOpenKeyedEvent", oa_op_keyed, none, -1 }, { "NtOpenIoCompletion", oa_op_iocp, none, -1 },
+        { "NtOpenJobObject", oa_op_job, none, -1 }, { "NtOpenSection", oa_op_section, none, -1 },
+        { "NtOpenDirectoryObject", oa_op_dir, none, -1 }, { "NtOpenSymbolicLinkObject", oa_op_symlink, none, -1 },
+        { "NtCreateFile", oa_cr_file, windir, 0 }, { "NtOpenFile", oa_op_file, windir, 0 },
+        { "NtQueryAttributesFile", oa_q_attr, windir, 0, TRUE }, { "NtQueryFullAttributesFile", oa_q_fullattr, windir, 0, TRUE },
+        { "NtCreateKey", oa_cr_key, key, 0 }, { "NtOpenKey", oa_op_key, key, 0 }, { "NtOpenKeyEx", oa_op_keyex, key, 0 },
+        { "NtCreateNamedPipeFile", oa_cr_pipe, pipe, 0 }, { "NtCreateMailslotFile", oa_cr_mailslot, slot, 0 },
+    };
+    const struct { ULONG length, attrs; } bad[] = {
+        { 0, 0 }, { sizeof(OA_) - 1, 0 }, { sizeof(OA_) + 1, 0 }, { 2 * sizeof(OA_), 0 }, { sizeof(ULONG), 0 },
+        { sizeof(OA_), 0x1 }, { sizeof(OA_), 0x2000 }, { sizeof(OA_), 0x80000000u }, { 0, OBJ_CASE_INSENSITIVE },
+    };
+    for (unsigned i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        USTR_ us;
+        OA_ oa = { sizeof oa, NULL, NULL, OBJ_CASE_INSENSITIVE, NULL, NULL };
+        if (calls[i].name) { init_us(&us, calls[i].name); oa.ObjectName = &us; }
+        for (unsigned b = 0; b < sizeof bad / sizeof bad[0]; b++) {
+            OA_ o = oa;
+            o.Length = bad[b].length; o.Attributes = bad[b].attrs;
+            HANDLE h = NULL;
+            NTSTATUS st = calls[i].fn(&o, &h);
+            CHECK(st == ST_INVALID_PARAMETER, "%s Length %lu Attributes %#lx: %#lx", calls[i].what, bad[b].length, bad[b].attrs, (ULONG)st);
+            if (st >= 0 && h) pNtClose(h);
+        }
+        /* the header comes before the name: a bad Length with an unreadable name is still the parameter */
+        OA_ o = oa;
+        o.Length = 0; o.ObjectName = (USTR_ *)(ULONG_PTR)1;
+        HANDLE h = NULL;
+        NTSTATUS st = calls[i].fn(&o, &h);
+        CHECK(st == ST_INVALID_PARAMETER, "%s Length 0, bad name: %#lx", calls[i].what, (ULONG)st);
+        /* a valid header: the plain call */
+        o = oa; o.Attributes = OBJ_CASE_INSENSITIVE | OBJ_INHERIT | 0x400 /* OBJ_FORCE_ACCESS_CHECK */;
+        h = NULL;
+        st = calls[i].fn(&o, &h);
+        if (calls[i].ok == -1) CHECK(st != ST_INVALID_PARAMETER, "%s valid header: %#lx", calls[i].what, (ULONG)st);
+        else CHECK(st == calls[i].ok, "%s valid header: %#lx", calls[i].what, (ULONG)st);
+        if (st >= 0 && h && !calls[i].no_handle) pNtClose(h);
+    }
+    /* the handle pointer is probed before the attributes are looked at */
+    OA_ zero = { 0 };
+    NTSTATUS (WINAPI *cr_event)(HANDLE *, ACCESS_MASK, OA_ *, int, BOOLEAN) = NTFN("NtCreateEvent");
+    /* the mask's newest bits (OBJ_IGNORE_IMPERSONATED_DEVICEMAP, OBJ_DONT_REPARSE) are valid ones */
+    OA_ top = { sizeof top, NULL, NULL, 0x1800 | OBJ_INHERIT, NULL, NULL };
+    HANDLE th = NULL;
+    NTSTATUS tst = cr_event(&th, EVENT_ALL_ACCESS, &top, 0, FALSE);
+    CHECK(tst == ST_SUCCESS, "NtCreateEvent Attributes 0x1802: %#lx", (ULONG)tst);
+    if (tst >= 0) pNtClose(th);
+    CHECK(cr_event(NULL, EVENT_ALL_ACCESS, &zero, 0, FALSE) == ST_ACCESS_VIOLATION, "NtCreateEvent(NULL handle, Length 0)");
+    /* no object manager capture: a process or thread by its client id, whatever the Length */
+    struct { HANDLE pid, tid; } cid = { (HANDLE)(ULONG_PTR)GetCurrentProcessId(), NULL };
+    NTSTATUS (WINAPI *open_process)(HANDLE *, ACCESS_MASK, OA_ *, void *) = NTFN("NtOpenProcess");
+    NTSTATUS (WINAPI *open_thread)(HANDLE *, ACCESS_MASK, OA_ *, void *) = NTFN("NtOpenThread");
+    HANDLE h = NULL;
+    NTSTATUS st = open_process(&h, PROCESS_QUERY_LIMITED_INFORMATION, &zero, &cid);
+    CHECK(st == ST_SUCCESS, "NtOpenProcess Length 0: %#lx", (ULONG)st);
+    if (st >= 0) pNtClose(h);
+    cid.pid = NULL; cid.tid = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+    st = open_thread(&h, THREAD_QUERY_LIMITED_INFORMATION, &zero, &cid);
+    CHECK(st == ST_SUCCESS, "NtOpenThread Length 0: %#lx", (ULONG)st);
+    if (st >= 0) pNtClose(h);
+    CloseHandle(oa_token);
+}
+
 int main(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -568,6 +705,7 @@ int main(void)
         test_file_dir_access();
         test_set_info_thread();
         test_non_waitable_objects();
+        test_oa_header();
     }
 
     printf(fails ? "AC_NT_PARITY_526 FAIL (%d)\n" : "AC_NT_PARITY_526 OK\n", fails);

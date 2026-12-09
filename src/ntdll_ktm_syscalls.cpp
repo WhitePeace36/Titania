@@ -253,7 +253,7 @@ NTSTATUS resolve_ktm_oa(const OA_ *oa, bool need_name, std::u16string &canon_out
     if (!rd(oa, sizeof(OA_), sizeof(ULONG), &st)) return st;
     OA_ oa_copy{};
     memcpy(&oa_copy, oa, sizeof oa_copy);
-    if (oa_copy.Length != sizeof(OA_)) return ST_INVALID_PARAMETER;
+    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
     if (attrs_out) *attrs_out = oa_copy.Attributes;
     if (oa_copy.SecurityDescriptor && !tt_sec::probe_sd_read((const SD_ *)oa_copy.SecurityDescriptor, &st))
         return st;

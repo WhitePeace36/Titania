@@ -194,7 +194,7 @@ bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_n
     if (!oa) return true;
     if (!tt_probe_read_range(oa, sizeof oa_copy, st)) return false;
     memcpy(&oa_copy, oa, sizeof oa_copy);
-    if (oa_copy.Length != sizeof oa_copy) { *st = ST_INVALID_PARAMETER; return false; }
+    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) { *st = ST_INVALID_PARAMETER; return false; }
     if (oa_copy.ObjectName) {
         if (!read_us(oa_copy.ObjectName, name, st)) return false;
         has_name = !name.empty();

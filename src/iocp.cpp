@@ -1244,7 +1244,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     if (oa) {
         if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
-        if (oa_copy.Length != sizeof oa_copy) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
+        if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
         if (oa_copy.ObjectName) {
             if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
             UNICODE_STRING us;
@@ -1306,7 +1306,7 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     if (!oa || !iocp_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);
-    if (oa_copy.Length != sizeof oa_copy || !oa_copy.ObjectName) return (LONG)0xC000000D;
+    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes) || !oa_copy.ObjectName) return (LONG)0xC000000D;
     if (!iocp_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return (LONG)pst;
     UNICODE_STRING us;
     memcpy(&us, oa_copy.ObjectName, sizeof us);
@@ -1356,7 +1356,7 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     if (oa) {
         if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
-        if (oa_copy.Length != sizeof oa_copy) return (LONG)0xC000000D;
+        if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return (LONG)0xC0000017;
@@ -1572,7 +1572,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
     if (oa) {
         if (!iocp_probe_read_range(oa, sizeof oa_copy, &pst)) return (LONG)pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
-        if (oa_copy.Length != sizeof oa_copy) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
+        if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return (LONG)0xC000000D;                 /* STATUS_INVALID_PARAMETER */
         if (oa_copy.RootDirectory) {
             if (iocp_pseudo_handle(oa_copy.RootDirectory, true)) return (LONG)0xC0000024;
             tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);

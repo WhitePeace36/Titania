@@ -179,6 +179,8 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     OA oa_copy;
     memcpy(&oa_copy, oa, sizeof oa_copy);
     if (oa_out) *oa_out = oa_copy;
+    /* Bug: any Length was taken (0 too) where Windows fails every create and open, named or not */
+    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
     if (!oa_copy.ObjectName) return need_name ? ST_OBJECT_PATH_SYNTAX_BAD : ST_SUCCESS;
     if (!obj_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
     UNICODE_STRING us;
@@ -397,7 +399,7 @@ bool tt_nt_known_dll_resolve(const void *oa_p, std::string &dll_out, bool &wow64
     if (!obj_probe_read_range(oa_p, sizeof(OA), &pst)) { *status_out = pst; return true; }
     OA oa;
     memcpy(&oa, oa_p, sizeof oa);
-    if (oa.Length != sizeof(OA)) { *status_out = ST_INVALID_PARAMETER; return true; }
+    if (!tt_oa_header_ok(oa.Length, oa.Attributes)) { *status_out = ST_INVALID_PARAMETER; return true; }
     bool ci = (oa.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     inherit_out = (oa.Attributes & OBJ_INHERIT) != 0;
 
@@ -742,7 +744,7 @@ static NTSTATUS probe_oa_open(const OA *oa, OA &oa_copy, std::u16string &name_ou
     NTSTATUS pst = 0;
     if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     memcpy(&oa_copy, oa, sizeof(OA));
-    if (oa_copy.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
     if (oa_copy.ObjectName) {
         if (!obj_probe_read_range(oa_copy.ObjectName, sizeof(UNICODE_STRING), &pst)) return pst;
         UNICODE_STRING us;
@@ -1684,7 +1686,7 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
     if (oa) {
         if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
-        if (oa_copy.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+        if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
         NTSTATUS st = object_name(oa, n, false, &oa_copy);
         if (st) return st;
         if (oa_copy.SecurityDescriptor && !obj_probe_sd(oa_copy.SecurityDescriptor, &pst)) return pst;
@@ -2208,7 +2210,7 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
     if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     OA oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);
-    if (oa_copy.Length != sizeof oa_copy) return ST_INVALID_PARAMETER;
+    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return ST_INVALID_PARAMETER;
     if (oa_copy.RootDirectory) {
         tt::Ref rr;
         if (NTSTATUS hst = typed(oa_copy.RootDirectory, TT_OBJ_CUSTOM, rr)) return hst;

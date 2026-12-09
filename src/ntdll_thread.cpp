@@ -101,8 +101,7 @@ namespace {
 NTSTATUS capture_oa(const OA *oa, tt_oa &out, bool create)
 {
     NTSTATUS pst = 0;
-    if (!tt_probe_oa(oa, out, &pst)) return pst;
-    if (create && out.Length != sizeof(OA)) return ST_INVALID_PARAMETER;
+    if (!tt_probe_oa(oa, out, &pst, create)) return pst;
     if (!create) return ST_SUCCESS;
     if (const BYTE *sd = (const BYTE *)out.SecurityDescriptor) {
         if (!tt_sec::probe_sd_read((const SD_ *)sd, &pst)) return pst;   /* the header, its SIDs and ACLs */

@@ -1348,7 +1348,7 @@ static NTSTATUS nt_create_debug_object_impl(HANDLE *out, DWORD access, const DBG
     if (oa) {
         if (probe_guest && !dbg_probe_read_range(oa, sizeof oa_copy, &pst)) return pst;
         memcpy(&oa_copy, oa, sizeof oa_copy);
-        if (oa_copy.Length != sizeof oa_copy) return DBG_ST_BAD_PARAM;
+        if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) return DBG_ST_BAD_PARAM;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return DBG_ST_NO_MEM;

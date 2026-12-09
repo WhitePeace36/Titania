@@ -182,7 +182,6 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
     tt_oa oa_copy;
     if (oa) {
         if (!tt_probe_oa(oa, oa_copy, &pst)) return pst;
-        if (oa_copy.Length != sizeof(tt_oa_raw)) return ST_INVALID_PARAMETER;
     }
 
     /* Validate CompletionPortHandle (must be TT_OBJ_IOCP with IO_COMPLETION_MODIFY_STATE). */

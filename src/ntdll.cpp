@@ -567,7 +567,7 @@ static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT
     if (oa) {
         NTSTATUS pst = 0;
         tt_oa oac;
-        if (!tt_probe_oa(oa, oac, &pst)) {
+        if (!tt_probe_oa(oa, oac, &pst, false)) {
             pstr = "(bad-oa)";
         } else if (!oac.has_name) {
             pstr = oac.RootDirectory ? "(root-only)" : "(no-name)";
