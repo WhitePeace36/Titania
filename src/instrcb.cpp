@@ -306,6 +306,7 @@ __asm__(".pushsection .text\n"
         "    leaq 0x4d0(%rsp), %rsi\n"           /* host_ctx */
         "    call tt_instr_ldr_setup\n"
         "    movq %rsp, %rcx\n"
+        "    movq $0, -8(%rsp)\n"              /* no return address there (the call above left the host's: a stack walk saw it, a "ret" looped) */
         "    leaq -8(%rsp), %rsp\n"             /* Windows enters LdrInitializeThunk as if called: rsp = CONTEXT - 8 */
         "    jmp 7f\n"
         "4:  movq %rsp, %rcx\n"

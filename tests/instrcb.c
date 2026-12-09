@@ -54,6 +54,7 @@ volatile LONG cb_count, cb_skipped;
 volatile ULONG_PTR cb_r10[256], cb_rax[256], cb_rcx[256], cb_r11[256], cb_efl[256], cb_rsp[256], cb_tid[256];
 volatile LONG cb_raise_count, cb_raise_arm;
 volatile ULONG_PTR ldr_raise_target;
+volatile ULONG_PTR ctx_entry_slot;   /* [CONTEXT - 8] = [rsp] at LdrInitializeThunk's entry */
 void instr_cb(void);
 void instr_cb_raise(void);
 void instr_cb_ldr_raise(void);
@@ -132,6 +133,8 @@ __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
         "    cmpq ldr_raise_target(%rip), %r10\n"
         "    jne 9f\n"
         "    movb $1, %gs:0x2ec\n"
+        "    movq -8(%rcx), %rax\n"
+        "    movq %rax, ctx_entry_slot(%rip)\n"
         "    pushq %r10\n"
         "    pushq %rcx\n"
         "    subq $0x28, %rsp\n"
@@ -955,13 +958,14 @@ static void test_thread_start_context(void)
 {
     ctxthr_fn get = (ctxthr_fn)GetProcAddress(nt, "NtGetContextThread"), set = (ctxthr_fn)GetProcAddress(nt, "NtSetContextThread");
     ldr_raise_target = (ULONG_PTR)GetProcAddress(nt, "LdrInitializeThunk");
-    ctx_probe_hits = 0; ctx_probe_get = ctx_probe_set = -1;
+    ctx_probe_hits = 0; ctx_probe_get = ctx_probe_set = -1; ctx_entry_slot = ~(ULONG_PTR)0;
     LONG attach_before = tls_attach_count;
     CHECK(set_cb((void *)instr_cb_ctx) == 0);
     CHECKX(hook_run(start_tls, 60), 360);
     CHECK(set_cb(NULL) == 0);
     CHECK(ctx_probe_hits == 1);
     CHECKX(ctx_probe_addr & 15, 0);
+    CHECKX(ctx_entry_slot, 0);   /* no return address at the entry (bug: one into the runtime's host code) */
     CHECKX(ctx_probe_get, 0);
     CHECKX(ctx_probe_set, 0);
     CHECK(tls_attach_count == attach_before + 1);
