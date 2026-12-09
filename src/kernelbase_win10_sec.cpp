@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <mutex>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
@@ -1253,8 +1254,9 @@ static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *
     if (nthdr[0] != 'P' || nthdr[1] != 'E' || nthdr[2] != 0 || nthdr[3] != 0) return false;
     uint16_t magic = 0;
     memcpy(&magic, nthdr + 24, 2);
-    size_t dd_off = (magic == 0x010Bu) ? (24u + 92u) : (magic == 0x020Bu) ? (24u + 108u) : 0u;
-    if (!dd_off) return false;
+    constexpr uint16_t want_magic = TT_64 ? 0x020Bu : 0x010Bu;
+    if (magic != want_magic) return false;
+    constexpr size_t dd_off = TT_64 ? (24u + 108u) : (24u + 92u);
     const BYTE *dd_p = rva_ptr64(nt_p, dd_off);
     if (!dd_p || !probe_read(dd_p, 12)) return false;
     uint32_t num_dd = 0, exp_rva = 0, exp_sz = 0;
@@ -1271,6 +1273,7 @@ static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *
     memcpy(&addr_funcs, ed_p + 28, 4);
     memcpy(&addr_names, ed_p + 32, 4);
     memcpy(&addr_ords,  ed_p + 36, 4);
+    if (!num_funcs || !addr_funcs) return false;
     if (by_ord) {
         uint32_t ord = (uint32_t)(uintptr_t)ord_or_name;
         if (ord < ord_base || ord - ord_base >= num_funcs) return false;
@@ -1279,6 +1282,7 @@ static bool image_resource_has_export(HMODULE img_res, bool by_ord, const char *
         NTSTATUS pst = 0;
         return fp && tt_probe_read_val((const uint32_t *)fp, &rva, &pst) && rva != 0;
     }
+    if (!num_names || !addr_names || !addr_ords) return false;
     uint32_t capped = std::min<uint32_t>(num_names, 65536u);
     for (uint32_t i = 0; i < capped; i++) {
         const BYTE *np = rva_ptr64(base, (uint64_t)addr_names + (uint64_t)i * 4ull);
@@ -1382,7 +1386,13 @@ static __attribute__((noinline)) WINAPI BOOL tt_QueryOptionalDelayLoadedAPI(HMOD
     bool is_apiset = (pIASI && (bare.compare(0, 4, "api-") == 0 || bare.compare(0, 4, "ext-") == 0) &&
                       pIASI(bare.c_str()));
     if (is_apiset || tt_is_builtin_dll(lname.c_str()) || tt_is_builtin_dll(bare.c_str())) {
-        void *sym = tt_builtin_lookup(bare.c_str(), by_ord ? lpProcName : proc_name.c_str());
+        char ord_buf[16];
+        const char *sym_name = proc_name.c_str();
+        if (by_ord) {
+            snprintf(ord_buf, sizeof ord_buf, "#%u", (unsigned)(uintptr_t)lpProcName);
+            sym_name = ord_buf;
+        }
+        void *sym = tt_builtin_lookup(bare.c_str(), sym_name);
         if (!sym) { tt_set_last_error(ERROR_PROC_NOT_FOUND); return FALSE; }
         return TRUE;
     }

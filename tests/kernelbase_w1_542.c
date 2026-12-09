@@ -538,10 +538,15 @@ static void test_delayload_and_loader(void)
     CHECK(pQOpt(self, "kernel32.dll", "GetCurrentProcessId", 0), "QueryOptionalDelayLoadedAPI present");
     CHECK(!pQOpt(self, "ntdll.dll", "__wine_unix_call", 0) && GetLastError() == ERROR_PROC_NOT_FOUND,
           "Minor #6 QueryOptionalDelayLoadedAPI __wine_* gated");
-    /* Minor #6: querying an unloaded builtin must NOT load it or run DllMain */
+    /* Minor #6 + R2 C1: querying an unloaded builtin (by name & by integer ordinal) must NOT crash or load it */
     if (GetModuleHandleA("version.dll") == NULL) {
         CHECK(pQOpt(self, "version.dll", "GetFileVersionInfoSizeW", 0), "Minor #6 unloaded builtin query ok");
+        (void)pQOpt(self, "version.dll", (LPCSTR)(uintptr_t)1, 0); /* R2 C1: integer ordinal must not SIGSEGV */
         CHECK(GetModuleHandleA("version.dll") == NULL, "Minor #6 unloaded builtin was not loaded");
+    }
+    if (GetModuleHandleA("shlwapi.dll") == NULL) {
+        (void)pQOpt(self, "shlwapi.dll", (LPCSTR)(uintptr_t)1, 0); /* R2 C1: ordinal lookup on unloaded shlwapi */
+        CHECK(GetModuleHandleA("shlwapi.dll") == NULL, "shlwapi not loaded by ordinal query");
     }
     CHECK(!pQOpt(self, "kernel32.dll", "NoSuchFunc542", 0) && GetLastError() == ERROR_PROC_NOT_FOUND, "QueryOptionalDelayLoadedAPI missing proc");
     CHECK(!pQOpt(self, "no_such_dll_542.dll", "Foo", 0) && GetLastError() == ERROR_MOD_NOT_FOUND, "QueryOptionalDelayLoadedAPI missing dll");
