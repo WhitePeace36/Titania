@@ -7,6 +7,25 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-09: fault-safe lstrlen/lstrcpy (576)
+
+The lstr functions answer memory that cannot be used with 0/NULL as on Windows (no fault in host code): a
+fault-safe read of the first character of each page (`tt_peek_u8/u16`, no system call), then a scan inside the
+page: two SSE2 vectors inline, then libc's `strnlen` behind an `ms_abi` trampoline for bytes (a direct SysV call
+costs the `WINAPI` function its xmm6-15 spills on every call) and four vectors a step for 16-bit units.
+`tests/bench.c`, ns per call, x64, pinned to one core, median of 5 alternating runs (machine under load):
+
+| Call | main (strlen / scalar loop, faults) | now |
+|---|---|---|
+| lstrlenA, 16 characters | 8.3 | 8.4 |
+| lstrlenA, 4096 | 41.5 | 72.5 |
+| lstrlenW, 16 | 16.6 | 12.7 |
+| lstrlenW, 4096 | 2457 | 232 |
+| lstrcpyW, 16 | 19.2 | 19.5 |
+| lstrcpyW, 4096 | 2585 | 323 |
+
+lstrlenA of a long string pays for the page-wise scan (the buffer spans three pages: three scans instead of one).
+
 ## 2026-12-04: VirtualQuery of host memory, region table (217, Unity/il2cpp)
 
 `tests/vm.exe bench` on the host (14 CPUs), base 2499a29 and new alternated, 3 runs each, pinned to 4 CPUs

@@ -37,6 +37,17 @@ int main(void) {
     t = now_ns(); for (int i = 0; i < N; i++) { EnterCriticalSection(&cs); LeaveCriticalSection(&cs); } printf("CriticalSection enter+leave   %7.1f ns\n", (now_ns() - t) / N);
     t = now_ns(); for (int i = 0; i < N; i++) { AcquireSRWLockExclusive(&srw); ReleaseSRWLockExclusive(&srw); } printf("SRWLOCK exclusive acq+rel     %7.1f ns\n", (now_ns() - t) / N);
     LARGE_INTEGER q; t = now_ns(); for (int i = 0; i < N; i++) QueryPerformanceCounter(&q); printf("QueryPerformanceCounter       %7.1f ns\n", (now_ns() - t) / N);
+    {   /* the lstr functions: fault-safe per page, a vectorised scan inside it */
+        static char a16[17], a4k[4097]; static WCHAR w16[17], w4k[4097], wd[4097]; volatile int sink = 0;
+        memset(a16, 'x', 16); memset(a4k, 'x', 4096);
+        for (int i = 0; i < 4096; i++) { w4k[i] = 'x'; if (i < 16) w16[i] = 'x'; }
+        t = now_ns(); for (int i = 0; i < N; i++) sink += lstrlenA(a16); printf("lstrlenA 16                   %7.1f ns\n", (now_ns() - t) / N);
+        t = now_ns(); for (int i = 0; i < N / 10; i++) sink += lstrlenA(a4k); printf("lstrlenA 4096                 %7.1f ns\n", (now_ns() - t) / (N / 10));
+        t = now_ns(); for (int i = 0; i < N; i++) sink += lstrlenW(w16); printf("lstrlenW 16                   %7.1f ns\n", (now_ns() - t) / N);
+        t = now_ns(); for (int i = 0; i < N / 10; i++) sink += lstrlenW(w4k); printf("lstrlenW 4096                 %7.1f ns\n", (now_ns() - t) / (N / 10));
+        t = now_ns(); for (int i = 0; i < N; i++) lstrcpyW(wd, w16); printf("lstrcpyW 16                   %7.1f ns\n", (now_ns() - t) / N);
+        t = now_ns(); for (int i = 0; i < N / 10; i++) lstrcpyW(wd, w4k); printf("lstrcpyW 4096                 %7.1f ns\n", (now_ns() - t) / (N / 10));
+    }
     DWORD k = TlsAlloc(); t = now_ns(); for (int i = 0; i < N; i++) TlsGetValue(k); printf("TlsGetValue                   %7.1f ns\n", (now_ns() - t) / N);
     HANDLE e = CreateEventA(NULL, TRUE, TRUE, NULL); t = now_ns(); for (int i = 0; i < N / 10; i++) WaitForSingleObject(e, 0); printf("WaitForSingleObject(signaled) %7.1f ns\n", (now_ns() - t) / (N / 10));
     ev_a = CreateEventA(NULL, FALSE, FALSE, NULL); ev_b = CreateEventA(NULL, FALSE, FALSE, NULL);

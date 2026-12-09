@@ -4,6 +4,7 @@
  * the address space layout), kernel32_heap.cpp (heaps, Local/Global memory), kernel32_sysinfo.cpp (system
  * information, versions, processor topology).
  */
+#include <emmintrin.h>
 #include "kernel32_internal.h"
 #include "module_lookup.h"
 #include "timezones.h"
@@ -866,18 +867,50 @@ static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_ca
  * and lstrcpynA filled the whole buffer with zeros (strncpy), past the end of one smaller than n. */
 static inline bool lstr_peek(const char *p, char *c) { return tt_peek_u8(p, (uint8_t *)c); }
 static inline bool lstr_peek(const WCHAR *p, WCHAR *c) { return tt_peek_u16(p, (uint16_t *)c); }
+/* libc's strnlen behind an ms_abi call: it is a SysV function, and a WINAPI function that calls one directly saves
+ * xmm6-15 on every call, also for the short strings that never get there */
+#ifdef __x86_64__
+static __attribute__((ms_abi, noinline)) size_t lstr_strnlen(const char *p, size_t n) { return strnlen(p, n); }
+#else
+static __attribute__((noinline)) size_t lstr_strnlen(const char *p, size_t n) { return strnlen(p, n); }
+#endif
+/* the characters before a NUL in p[0..room), all in one readable page: two vectors inline (short strings, most of
+ * them), then libc's scan for bytes and, as it has none for 16-bit units, four vectors a step for those.
+ * Bug: a byte loop, where strlen took 32-64 bytes a step. Measured: docs/BENCHMARKS.md. */
+template <typename C> static inline __attribute__((always_inline)) size_t lstr_scan(const C *p, size_t room)
+{
+    size_t n = 0;
+#ifdef __SSE2__
+    enum : size_t { V = 16 / sizeof(C) };   /* characters in a vector */
+    const __m128i z = _mm_setzero_si128();
+    auto nul = [&](size_t i) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+        return sizeof(C) == 1 ? _mm_cmpeq_epi8(v, z) : _mm_cmpeq_epi16(v, z);
+    };
+    auto first = [](__m128i m) { return (size_t)__builtin_ctz((unsigned)_mm_movemask_epi8(m)) / sizeof(C); };
+    for (; n < 2 * V && n + V <= room; n += V) { __m128i m = nul(n); if (_mm_movemask_epi8(m)) return n + first(m); }
+    if (sizeof(C) == 1) return n + lstr_strnlen((const char *)p + n, room - n);
+    for (; n + 4 * V <= room; n += 4 * V)
+        if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(nul(n), nul(n + V)), _mm_or_si128(nul(n + 2 * V), nul(n + 3 * V))))) break;
+    for (; n + V <= room; n += V) { __m128i m = nul(n); if (_mm_movemask_epi8(m)) return n + first(m); }
+#endif
+    while (n < room && p[n]) n++;
+    return n;
+}
 /* the length, at most max characters; -1: not readable */
-template <typename C> static intptr_t lstr_len(const C *s, size_t max = 0x7fffffff)
+template <typename C> static inline __attribute__((always_inline)) intptr_t lstr_len(const C *s, size_t max = 0x7fffffff)
 {
     const C *p = s;
     while ((size_t)(p - s) < max) {
         C c;
         if (!lstr_peek(p, &c)) return -1;
         if (!c) break;
-        size_t room = (4096 - ((uintptr_t)p & 4095)) / sizeof(C), left = max - (size_t)(p - s), n = 1;   /* room 0: a WCHAR across two pages, read above */
+        size_t room = (4096 - ((uintptr_t)p & 4095)) / sizeof(C), left = max - (size_t)(p - s);
         if (room > left) room = left;
-        while (n < room && p[n]) n++;
+        if (!room) { p++; continue; }   /* a WCHAR across two pages, read above */
+        size_t n = lstr_scan(p, room);
         p += n;
+        if (n < room) break;   /* the NUL */
     }
     return p - s;
 }

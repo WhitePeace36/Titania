@@ -290,6 +290,19 @@ static void test_errors(void)
     CHECK(p_lstrlenW(w) == 0, "lstrlenW of an odd string into unreadable memory: %d", p_lstrlenW(w));
     w[3] = 0;
     CHECK(p_lstrlenW(w) == 3, "lstrlenW of an odd string: %d", p_lstrlenW(w));
+    {   /* every length around the scan's 8-character steps, ending at the last readable character, even and odd */
+        int len, odd, bad = 0;
+        for (odd = 0; odd < 2 && !bad; odd++)
+            for (len = 0; len < 70 && !bad; len++) {
+                memset(page + 0xf00, 'c', 0x100);
+                w = (WCHAR *)(page + 0x1000 - odd - 2 * (len + 1));
+                page[0x1000 - odd - 2] = page[0x1000 - odd - 1] = 0;
+                if (p_lstrlenW(w) != len) bad = 1 + len;
+                w[len] = 0x100;   /* only the low byte is 0: not the end, the string runs into unreadable memory */
+                if (!odd && p_lstrlenW(w) != 0) bad = 100 + len;
+            }
+        CHECK(!bad, "lstrlenW at every length before the end of a page: %d", bad);
+    }
     /* the copies: NULL for a source or destination that cannot be used, nothing written past the string */
     SetLastError(0xdeadbeef);
     CHECK(p_lstrcpyA(buf, noaccess) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "lstrcpyA from unreadable memory: error %lu", GetLastError());
