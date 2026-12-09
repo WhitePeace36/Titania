@@ -610,16 +610,11 @@ struct FileLockBytes final : tt::Com<FileLockBytes, ILockBytes> {
 struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     LONG refs = 1;
     ILockBytes *lb;
-    alignas(8) uint64_t high = 0;   /* bytes filled so far, from offset 0 */
+    alignas(8) uint64_t high;   /* bytes filled so far, from offset 0 */
     enum { FILLING, DONE, CANCELED } state = FILLING;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    /* what the array already holds counts as filled: FillAppend goes behind it, nothing of it is overwritten */
-    explicit FillLockBytes(ILockBytes *l) : lb(l)
-    {
-        lb->AddRef();
-        STATSTG st = {};
-        if (lb->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0) high = st.cbSize;
-    }
+    /* filled: bytes the array holds already and that count as arrived (FillAppend goes behind them) */
+    explicit FillLockBytes(ILockBytes *l, uint64_t filled = 0) : lb(l), high(filled) { lb->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -720,7 +715,8 @@ static WINAPI HRESULT tt_StgGetIFillLockBytesOnFile(const WCHAR *name, IFillLock
                                                     nullptr, 4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (f == (HANDLE)(intptr_t)-1) return FileLockBytes::last_error();
     FileLockBytes *file = new FileLockBytes(f);
-    *out = new FillLockBytes(file);
+    STATSTG st = {};
+    *out = new FillLockBytes(file, file->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 ? st.cbSize : 0);
     file->Release();
     return S_OK;
 }

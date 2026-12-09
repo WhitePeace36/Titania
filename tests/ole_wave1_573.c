@@ -1007,6 +1007,24 @@ static void test_fill_lockbytes(void)
     }
     ILockBytes_Release(lb);
 
+    /* a caller's array that already holds bytes: nothing of it has arrived yet, the fill starts at offset 0 */
+    lb = NULL; flb = NULL; rd = NULL;
+    CreateILockBytesOnHGlobal(NULL, TRUE, &lb);
+    off.QuadPart = 0;
+    ILockBytes_WriteAt(lb, off, "0123456789abcdef", 16, &n);
+    pStgGetIFillLockBytesOnILockBytes(lb, &flb);
+    if (flb) {
+        IFillLockBytes_QueryInterface(flb, &IID_ILockBytes, (void **)&rd);
+        if (rd) CHECK_HR(ILockBytes_ReadAt(rd, off, buf, 8, &n), E_PENDING, "pre-sized array: its bytes are pending until filled");
+        CHECK_HR(IFillLockBytes_FillAppend(flb, "ABCDEFGH", 8, &n), S_OK, "pre-sized array: FillAppend");
+        if (rd) {
+            CHECK(ILockBytes_ReadAt(rd, off, buf, 8, &n) == S_OK && n == 8 && !memcmp(buf, "ABCDEFGH", 8), "pre-sized array: the fill starts at offset 0");
+            ILockBytes_Release(rd);
+        }
+        IFillLockBytes_Release(flb);
+    }
+    ILockBytes_Release(lb);
+
     /* on a file */
     WCHAR path[MAX_PATH], bad[MAX_PATH];
     GetTempPathW(MAX_PATH - 40, path);
