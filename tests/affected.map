@@ -85,7 +85,7 @@ third_party/protocols/wlr-layer-shell-unstable-v1.xml ^tray_activation_517|^wlhi
 src/vblank.cpp          ^dwm|^pace|^vkinfo|^vkclear|^d3d|^opengl|remote swapchain|Weston at 144
 src/xembed.cpp          ^xwindow|embedded|remote swapchain
 src/xwindow.cpp         ^xwindow|embedded|remote swapchain|^clipboard across|^vk_rswap_timing_504\b
-src/user32_xlate.cpp    ^codepage awmsg|^window \(|^msgqueue|ANSI entry points|^combobox
+src/user32_xlate.cpp    ^codepage awmsg|^window \(|^msgqueue|ANSI entry points|^combobox|^wndproc_image_575
 src/user32_xproc.cpp    ^xwindow|embedded|^winhier
 src/user32_pointer.cpp  ^user32|export_parity|syscall
 src/dde.cpp             ^(user32|export_parity|builtin)\b

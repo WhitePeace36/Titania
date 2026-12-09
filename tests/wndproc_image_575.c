@@ -5,6 +5,7 @@
  * handing on through CallWindowProcA/W, calling it directly, superclassing, setting it back. */
 #include <windows.h>
 #include <commctrl.h>
+#include <ole2.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -113,6 +114,32 @@ static void test_class(const char *cls, HMODULE mod, BOOL text, BOOL wide_made, 
         CHECK(prev == sub_proc);
         CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa);
         if (text) { w[0] = 0; CHECK(GetWindowTextW(h, w, 32) == 3 && !lstrcmpW(w, L"one")); }
+        /* a system procedure's kind is its own: setting it back leaves the window the kind it had, whatever API
+         * does it (review 575 M2: the W-made control restored through the A API read as ANSI) */
+        CHECK(IsWindowUnicode(h) == unicode);
+    }
+    /* subclassed with one API, restored with the other: an application procedure takes the setting API's kind
+     * (Wine class.c: "SetWindowLongPtrA should have changed window to ANSI"), the system one gives the window's back */
+    for (int wide = 1; wide >= 0; wide--) {
+        WNDPROC o = wide ? (WNDPROC)SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)sub_proc) : (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)sub_proc);
+        sub_wide = wide; old_proc = o;
+        CHECK(!IsWindowUnicode(h) == !wide);
+        /* the application's procedure, read by the other kind's API, is a procedure handle (as on Windows) */
+        CHECK(((ULONG_PTR)(wide ? SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)o) : SetWindowLongPtrW(h, GWLP_WNDPROC, (LONG_PTR)o)) >> 16) == 0xFFFF);
+        CHECK(IsWindowUnicode(h) == unicode);
+        CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == pw && (WNDPROC)GetWindowLongPtrA(h, GWLP_WNDPROC) == pa);
+    }
+    /* text through the address with either API: each caller gets and gives text of its own kind, also with the
+     * address the other getter returned (Titania: one address for both; on Windows the A and W procedures of most
+     * system classes are two addresses, each run as is) */
+    if (text) {
+        CHECK(CallWindowProcA(pw, h, WM_SETTEXT, 0, (LPARAM)"drei") == TRUE);
+        w[0] = 0; CHECK(CallWindowProcW(pa, h, WM_GETTEXT, 32, (LPARAM)w) == 4 && !lstrcmpW(w, L"drei"));
+        a[0] = 0; CHECK(CallWindowProcA(pw, h, WM_GETTEXT, 32, (LPARAM)a) == 4 && !strcmp(a, "drei"));
+        CHECK(CallWindowProcW(pa, h, WM_SETTEXT, 0, (LPARAM)L"vier!") == TRUE);
+        a[0] = 0; CHECK(CallWindowProcA(pa, h, WM_GETTEXT, 32, (LPARAM)a) == 5 && !strcmp(a, "vier!"));
+        w[0] = 0; CHECK(CallWindowProcW(pw, h, WM_GETTEXT, 32, (LPARAM)w) == 5 && !lstrcmpW(w, L"vier!"));
+        a[0] = 0; CHECK(GetWindowTextA(h, a, 32) == 5 && !strcmp(a, "vier!"));
     }
     DestroyWindow(parent);
 }
@@ -145,6 +172,101 @@ static void test_superclass(void)
     CHECK(UnregisterClassW(L"wp575edit", c.hInstance));
 }
 
+/* comctl32's window subclassing: the window's procedure is then comctl32's master procedure, an address in comctl32's
+ * image (review 575 H1: the host address); removing the last subclass gives the original back, the kind never changes */
+static int ssub_seen;
+static LRESULT CALLBACK ssub_proc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref)
+{
+    if (m == WM_GETTEXTLENGTH && id == 7 && ref == 0x575) ssub_seen++;
+    return DefSubclassProc(h, m, w, l);
+}
+static void test_subclass(HMODULE cc)
+{
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    printf("  SetWindowSubclass\n");
+    for (int kind = 0; kind < 3; kind++) {   /* an application's ANSI window, a W-made and an A-made EDIT */
+        HWND h = kind == 0 ? CreateWindowExA(0, "wp575", "abc", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL)
+               : kind == 1 ? CreateWindowExW(0, L"EDIT", L"abc", WS_POPUP, 0, 0, 80, 20, NULL, NULL, NULL, NULL)
+                           : CreateWindowExA(0, "EDIT", "abc", WS_POPUP, 0, 0, 80, 20, NULL, NULL, NULL, NULL);
+        WNDPROC before, during;
+        DWORD_PTR ref = 0;
+        CHECK(h != NULL);
+        if (!h) continue;
+        before = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
+        CHECK(IsWindowUnicode(h) == (kind == 1));
+        CHECK(SetWindowSubclass(h, ssub_proc, 7, 0x575));
+        during = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
+        CHECK(in_image((const void *)during, cc));
+        CHECK(in_image((const void *)GetWindowLongPtrA(h, GWLP_WNDPROC), cc));
+        CHECK(IsWindowUnicode(h) == (kind == 1));
+        CHECK(GetWindowSubclass(h, ssub_proc, 7, &ref) && ref == 0x575);
+        ssub_seen = 0;
+        CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 1);
+        CHECK(CallWindowProcW(during, h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 2);   /* the address is callable */
+        /* a program's own subclass on top, set back afterwards: comctl32's procedure and the kind are as before */
+        old_proc = (WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)sub_proc); sub_wide = FALSE;
+        CHECK(old_proc == during);
+        CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 3);
+        CHECK((WNDPROC)SetWindowLongPtrA(h, GWLP_WNDPROC, (LONG_PTR)old_proc) == sub_proc);
+        CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == during && IsWindowUnicode(h) == (kind == 1));
+        CHECK(RemoveWindowSubclass(h, ssub_proc, 7));
+        CHECK(!RemoveWindowSubclass(h, ssub_proc, 7));   /* no longer there */
+        CHECK((WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC) == before);
+        CHECK(IsWindowUnicode(h) == (kind == 1));
+        CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 3);
+        DestroyWindow(h);
+    }
+    SetLastError(0xdead); CHECK(!SetWindowSubclass(NULL, ssub_proc, 1, 0));
+    CHECK(!SetWindowSubclass(GetDesktopWindow(), NULL, 1, 0));
+    /* procedures Titania itself puts on windows a program can reach: an up-down control's buddy (through comctl32's
+     * subclassing), a combo box's edit and list */
+    {
+        HWND p = CreateWindowExA(0, "wp575", "p", WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, NULL, NULL, NULL, NULL);
+        HWND e = CreateWindowExW(0, L"EDIT", L"1", WS_CHILD | WS_VISIBLE, 0, 0, 60, 20, p, NULL, NULL, NULL);
+        HWND ud = CreateWindowExW(0, UPDOWN_CLASSW, NULL, WS_CHILD | WS_VISIBLE | UDS_ARROWKEYS | UDS_SETBUDDYINT, 60, 0, 16, 20, p, NULL, NULL, NULL);
+        HWND cb = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWN, 0, 30, 100, 100, p, NULL, NULL, NULL);
+        COMBOBOXINFO ci = { sizeof ci };
+        CHECK(p && e && ud && cb);
+        SendMessageW(ud, UDM_SETBUDDY, (WPARAM)e, 0);
+        CHECK((HWND)SendMessageW(ud, UDM_GETBUDDY, 0, 0) == e);
+        CHECK(in_image((const void *)GetWindowLongPtrW(e, GWLP_WNDPROC), NULL));
+        CHECK(IsWindowUnicode(e));
+        CHECK(GetComboBoxInfo(cb, &ci) && ci.hwndItem && ci.hwndList);
+        CHECK(in_image((const void *)GetWindowLongPtrW(ci.hwndItem, GWLP_WNDPROC), u32));
+        CHECK(in_image((const void *)GetWindowLongPtrW(ci.hwndList, GWLP_WNDPROC), u32));
+        CHECK(in_image((const void *)GetWindowLongPtrA(ci.hwndItem, GWLP_WNDPROC), u32));
+        DestroyWindow(p);
+    }
+}
+
+/* OleSetMenuDescriptor hooks the application's frame window: ole32's procedure, an address in ole32's image */
+static void test_ole_frame(void)
+{
+    HMODULE ole = GetModuleHandleA("ole32.dll");
+    OLEMENUGROUPWIDTHS widths = { { 1, 0, 0, 0, 0, 0 } };
+    HMENU menu = CreateMenu();
+    HOLEMENU om;
+    HWND frame = CreateWindowExA(0, "wp575", "frame", WS_OVERLAPPEDWINDOW, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    HWND obj = CreateWindowExA(0, "wp575", "obj", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    WNDPROC before = (WNDPROC)GetWindowLongPtrA(frame, GWLP_WNDPROC);
+    printf("  OleSetMenuDescriptor\n");
+    CHECK(SUCCEEDED(OleInitialize(NULL)));
+    CHECK(ole && menu && frame && obj);
+    om = OleCreateMenuDescriptor(menu, &widths);
+    CHECK(om != NULL);
+    CHECK(OleSetMenuDescriptor(om, frame, obj, NULL, NULL) == S_OK);
+    CHECK(in_image((const void *)GetWindowLongPtrA(frame, GWLP_WNDPROC), ole));
+    CHECK(in_image((const void *)GetWindowLongPtrW(frame, GWLP_WNDPROC), ole));
+    CHECK(SendMessageA(frame, WM_GETTEXTLENGTH, 0, 0) == 5);   /* messages still reach the frame's own procedure */
+    CHECK(OleSetMenuDescriptor(NULL, frame, NULL, NULL, NULL) == S_OK);
+    CHECK((WNDPROC)GetWindowLongPtrA(frame, GWLP_WNDPROC) == before);
+    CHECK(!IsWindowUnicode(frame));
+    CHECK(OleSetMenuDescriptor(om, NULL, obj, NULL, NULL) == E_INVALIDARG);
+    OleDestroyMenuDescriptor(om);
+    DestroyWindow(obj); DestroyWindow(frame); DestroyMenu(menu);
+    OleUninitialize();
+}
+
 /* what is not a window: errors as before, nothing to read */
 static void test_misuse(void)
 {
@@ -174,6 +296,8 @@ static void CALLBACK box_timer(HWND h, UINT m, UINT_PTR id, DWORD t)
     if (!box) return;
     box_checked = 1 + in_image((const void *)GetWindowLongPtrW(box, DWLP_DLGPROC), GetModuleHandleA("user32.dll"));
     CHECK(in_image((const void *)GetWindowLongPtrW(box, GWLP_WNDPROC), NULL));
+    /* its buttons carry a procedure of the box's: user32 too (review 575 M3) */
+    CHECK(GetDlgItem(box, IDOK) && in_image((const void *)GetWindowLongPtrW(GetDlgItem(box, IDOK), GWLP_WNDPROC), GetModuleHandleA("user32.dll")));
     PostMessageA(box, WM_COMMAND, IDOK, 0);
 }
 
@@ -202,6 +326,8 @@ int main(void)
         for (int wide = 0; wide < 2; wide++) test_class(comctl[i], cc, FALSE, wide, TRUE);   /* comctl32 registers Unicode classes */
     /* a class comctl32 registers without a procedure of its own is a default procedure: an image address too */
     CHECK(GetClassInfoExA(NULL, "ReBarWindow32", &ci) && in_image((const void *)ci.lpfnWndProc, NULL));
+    test_subclass(cc);
+    test_ole_frame();
     printf("richedit\n");
     re = LoadLibraryA("riched20.dll");
     CHECK(re != NULL);
