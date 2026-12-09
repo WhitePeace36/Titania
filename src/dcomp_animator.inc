@@ -20,8 +20,9 @@
  *   and Present of the program.
  * - Locks (Ctx): the context first, then dcomp's lock, which the animator only tries: it never waits for one while it
  *   holds the other. It presents with the context still entered: a program thread that presents inside Enter/Leave can
- *   then never meet a present of the animator's that waits for the context. (DXVK's Present takes the context anyway, and
- *   without a sync interval it waits only for a GPU that is frames behind.) Nobody leaves work to the animator. */
+ *   then never meet a present of the animator's that waits for the context. Its own waits stay outside the context: for
+ *   a frame the GPU finished (the chain's frame-latency waitable object, two frames queued), and with a third buffer
+ *   for one to draw into, so a GPU-bound program's threads do not wait on its present. Nobody leaves work to it. */
 enum { DEV_GetCreationFlags = 38 };
 bool animator_runs;
 uint64_t animator_turns;      /* test hook */
@@ -70,6 +71,14 @@ bool has_size(Target *t, bool *gone)
 void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
 {
     void *chain = NULL, *other = NULL;
+    /* its last frames still on the GPU (a program that keeps it busy): wait for one before the context is entered, not
+     * in the Present inside it, where the program's threads would wait as well. Not this frame after two refreshes. */
+    HANDLE self = (HANDLE)(intptr_t)-1, wait = NULL;
+    { Lock l; if (t->latency && !t->dead) k32<BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD)>("DuplicateHandle")(self, t->latency, self, &wait, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */); }
+    if (wait && k32<DWORD (WINAPI *)(HANDLE, DWORD)>("WaitForSingleObject")(wait, (DWORD)std::max<int64_t>(10, period / 5000)) != 0) {
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(wait);
+        return;
+    }
     for (int i = 0; i < 10; i++) {   /* (not then: the program composes all the time, and those frames are animated too) */
         if (i) usleep(200);
         Ctx c(dev);
@@ -90,6 +99,10 @@ void animator_show(Target *t, void *dev, int64_t frame, int64_t period)
         if (t->may == Target::YES) t->may = Target::OFF;
         TT_TRACE("dcomp: target %p: the program turned multithread protection off: animations move at its commits and presents only\n", (void *)t);
         break;
+    }
+    if (wait) {
+        if (!chain) k32<BOOL (WINAPI *)(HANDLE, LONG, LONG *)>("ReleaseSemaphore")(wait, 1, NULL);   /* (no frame: the count back) */
+        k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(wait);
     }
     rel(other); rel(chain);
     if (!chain) return;
