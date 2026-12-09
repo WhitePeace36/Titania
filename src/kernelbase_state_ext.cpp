@@ -1,0 +1,3572 @@
+/*
+ * Topic 548: kernelbase.dll Wave KB-3 — 95 kernelbase-only exports
+ * (plan-kernel-waves.md KB-3).
+ *
+ * Groups:
+ *   1. State Repository & Roaming (52)
+ *   2. Bem — Brokered Extension Manager (5)
+ *   3. Stm — Chunked Stream Buffer (8)
+ *   4. Quirks — AppCompat Feature Flags (8)
+ *   5. Group Policy Internal (22)
+ *
+ * All 95 symbols are listed in src/kernelbase_only.inc and registered under
+ * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
+ */
+#include "titania.h"
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <limits.h>
+#include <memory>
+#include <mutex>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+extern bool tt_heap_free_checked(void *p);
+
+namespace {
+
+typedef LONG HRESULT;
+
+struct FILETIME {
+    DWORD dwLowDateTime;
+    DWORD dwHighDateTime;
+};
+
+struct GUID {
+    uint32_t Data1;
+    uint16_t Data2;
+    uint16_t Data3;
+    uint8_t  Data4[8];
+};
+
+static_assert(sizeof(FILETIME) == 8, "FILETIME ABI size");
+static_assert(sizeof(GUID) == 16, "GUID ABI size");
+
+/* Win32 error codes not guaranteed in titania.h */
+constexpr DWORD ERR_FILE_NOT_FOUND_KB3      = 2;
+constexpr DWORD ERR_INVALID_HANDLE_KB3      = 6;
+constexpr DWORD ERR_OUTOFMEMORY_KB3         = 14;
+constexpr DWORD ERR_NOT_READY_KB3           = 21;
+constexpr DWORD ERR_INVALID_PARAMETER_KB3   = 87;
+constexpr DWORD ERR_INSUFFICIENT_BUFFER_KB3 = 122;
+constexpr DWORD ERR_ALREADY_EXISTS_KB3      = 183;
+constexpr DWORD ERR_NOT_OWNER_KB3           = 288;
+constexpr DWORD ERR_NOACCESS_KB3            = 998;
+constexpr DWORD ERR_NOT_FOUND_KB3           = 1168;
+constexpr DWORD ERR_INVALID_SID_KB3         = 1337;
+constexpr DWORD ERR_TIMEOUT_KB3             = 1460;
+
+/* HRESULTs */
+constexpr HRESULT HR_OK_KB3         = 0;
+constexpr HRESULT HR_E_POINTER_KB3  = (HRESULT)0x80004003;
+constexpr HRESULT HR_E_FAIL_KB3     = (HRESULT)0x80004005;
+constexpr HRESULT HR_E_OUTOFMEM_KB3 = (HRESULT)0x8007000E;
+constexpr HRESULT HR_E_INVALID_KB3  = (HRESULT)0x80070057;
+
+/* NTSTATUS codes for Stm* */
+constexpr NTSTATUS ST_OK_KB3               = 0;
+constexpr NTSTATUS ST_ACCESS_VIOLATION_KB3 = (NTSTATUS)0xC0000005;
+constexpr NTSTATUS ST_INVALID_PARAM_KB3    = (NTSTATUS)0xC000000D;
+constexpr NTSTATUS ST_BUFFER_TOO_SMALL_KB3 = (NTSTATUS)0xC0000023;
+constexpr NTSTATUS ST_INSUFFICIENT_RES_KB3 = (NTSTATUS)0xC000009A;
+constexpr NTSTATUS ST_BUFFER_OVERFLOW_KB3  = (NTSTATUS)0x80000005;
+
+struct SaveLastError {
+    DWORD saved;
+    SaveLastError() : saved(tt_get_last_error()) {}
+    ~SaveLastError() { tt_set_last_error(saved); }
+    SaveLastError(const SaveLastError &) = delete;
+    SaveLastError &operator=(const SaveLastError &) = delete;
+};
+
+static bool probe_read(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_read_range(p, n, &st);
+}
+
+static bool probe_write(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_write_range(p, n, &st);
+}
+
+template <typename T>
+static bool probe_read_val(const T *p, T *out)
+{
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_read_val(p, out, &st);
+}
+
+template <typename T>
+static bool probe_write_val(T *p, const T &val)
+{
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_write_val(p, val, &st);
+}
+
+static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_chars, DWORD *err)
+{
+    out.clear();
+    if (!p) {
+        if (err) *err = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    for (size_t i = 0; i < max_chars; i++) {
+        WCHAR ch = 0;
+        NTSTATUS st = 0;
+        if (!tt_probe_read_val(p + i, &ch, &st)) {
+            if (err) *err = ERR_NOACCESS_KB3;
+            return false;
+        }
+        if (ch == 0) return true;
+        out.push_back((char16_t)ch);
+    }
+    if (err) *err = ERR_INVALID_PARAMETER_KB3;
+    return false;
+}
+
+static bool probe_copy_astr(const char *p, std::string &out, size_t max_chars, DWORD *err)
+{
+    out.clear();
+    if (!p) {
+        if (err) *err = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    for (size_t i = 0; i < max_chars; i++) {
+        char ch = 0;
+        NTSTATUS st = 0;
+        if (!tt_probe_read_val(p + i, &ch, &st)) {
+            if (err) *err = ERR_NOACCESS_KB3;
+            return false;
+        }
+        if (ch == 0) return true;
+        out.push_back(ch);
+    }
+    if (err) *err = ERR_INVALID_PARAMETER_KB3;
+    return false;
+}
+
+static std::u16string ascii_to_u16(const std::string &s)
+{
+    std::u16string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back((char16_t)c);
+    return out;
+}
+
+static std::u16string fold_ascii_lower(const std::u16string &s)
+{
+    std::u16string out;
+    out.reserve(s.size());
+    for (char16_t c : s) {
+        if (c >= u'A' && c <= u'Z') out.push_back((char16_t)(c + 32));
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static bool write_wstr_buf(const std::u16string &src, WCHAR *buf, UINT32 *cch_inout, DWORD *err_out)
+{
+    if (!cch_inout) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    UINT32 cap = 0;
+    if (!probe_read_val(cch_inout, &cap) || !probe_write(cch_inout, sizeof(UINT32))) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    if (!buf && cap > 0) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    if (src.size() >= (size_t)UINT32_MAX) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    UINT32 need = (UINT32)(src.size() + 1);
+    if (!buf || cap < need) {
+        *cch_inout = need;
+        if (err_out) *err_out = ERR_INSUFFICIENT_BUFFER_KB3;
+        return false;
+    }
+    size_t bytes = (size_t)need * sizeof(WCHAR);
+    if (!probe_write(buf, bytes)) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    if (!src.empty()) memcpy(buf, src.data(), src.size() * sizeof(WCHAR));
+    buf[src.size()] = 0;
+    *cch_inout = need;
+    return true;
+}
+
+static bool precheck_wstr_buf(WCHAR *buf, UINT32 *cch_inout, DWORD *err_out)
+{
+    if (!cch_inout) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    UINT32 cap = 0;
+    if (!probe_read_val(cch_inout, &cap) || !probe_write(cch_inout, sizeof(UINT32))) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    if (!buf && cap > 0) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    if (buf && cap > 0) {
+        if (cap > (UINT32)(SIZE_MAX / sizeof(WCHAR))) {
+            if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+            return false;
+        }
+        if (!probe_write(buf, sizeof(WCHAR))) {
+            if (err_out) *err_out = ERR_NOACCESS_KB3;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Format a binary Windows SID into S-1-... string after full guest probing. */
+static bool probe_sid_to_u16(const void *sid, std::u16string &out, DWORD *err_out)
+{
+    out.clear();
+    if (!sid) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    BYTE hdr[8] = {};
+    if (!probe_read(sid, sizeof(hdr))) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    memcpy(hdr, sid, sizeof(hdr));
+    BYTE rev = hdr[0];
+    BYTE sub_cnt = hdr[1];
+    if (rev != 1 || sub_cnt > 15) {
+        if (err_out) *err_out = ERR_INVALID_SID_KB3;
+        return false;
+    }
+    size_t total = 8u + (size_t)sub_cnt * 4u;
+    if (!probe_read(sid, total)) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    uint64_t auth = 0;
+    for (int i = 2; i < 8; i++) auth = (auth << 8) | hdr[i];
+    char buf[256];
+    int pos = snprintf(buf, sizeof(buf), "S-%u-%llu", (unsigned)rev, (unsigned long long)auth);
+    const uint8_t *raw = (const uint8_t *)sid;
+    for (BYTE i = 0; i < sub_cnt && pos > 0 && (size_t)pos < sizeof(buf) - 16; i++) {
+        uint32_t sub = 0;
+        memcpy(&sub, raw + 8u + (size_t)i * 4u, 4);
+        pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "-%u", (unsigned)sub);
+    }
+    out = ascii_to_u16(std::string(buf));
+    return true;
+}
+
+/* =========================================================================
+ * Opaque Generation-Tagged Handle Codec (ZERO raw host heap pointers!)
+ * Layout: [31:24] tag (0xA1..0xC1) | [23:12] gen (1..4095) | [11:0] slot
+ * ========================================================================= */
+constexpr uint8_t TAG_STATE_KB3      = 0xA1;
+constexpr uint8_t TAG_CONTAINER_KB3  = 0xA2;
+constexpr uint8_t TAG_ATOM_KB3       = 0xA3;
+constexpr uint8_t TAG_LOCK_KB3       = 0xA4;
+constexpr uint8_t TAG_NOTIFY_KB3     = 0xA5;
+constexpr uint8_t TAG_SUB_KB3        = 0xA6;
+constexpr uint8_t TAG_BEM_REF_KB3    = 0xB1;
+constexpr uint8_t TAG_BEM_CTR_KB3    = 0xB2;
+constexpr uint8_t TAG_GP_CRITSEC_KB3 = 0xC1;
+
+static inline HANDLE encode_handle(uint8_t tag, uint16_t gen, uint16_t slot)
+{
+    uint32_t raw = ((uint32_t)tag << 24) | (((uint32_t)gen & 0xFFFu) << 12) | ((uint32_t)slot & 0xFFFu);
+    return (HANDLE)(uintptr_t)raw;
+}
+
+static inline bool decode_handle(HANDLE h, uint8_t expected_tag, uint16_t &gen_out, uint16_t &slot_out)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v == 0) return false;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+    if ((v >> 32) != 0) return false;
+#endif
+    uint32_t raw = (uint32_t)v;
+    if ((uint8_t)(raw >> 24) != expected_tag) return false;
+    uint16_t gen = (uint16_t)((raw >> 12) & 0xFFFu);
+    if (gen == 0) return false;
+    gen_out = gen;
+    slot_out = (uint16_t)(raw & 0xFFFu);
+    return true;
+}
+
+static inline uint16_t next_gen(uint16_t g)
+{
+    uint16_t ng = (uint16_t)(g + 1u);
+    if (ng > 0xFFFu || ng == 0) ng = 1;
+    return ng;
+}
+
+/* =========================================================================
+ * GROUP 1: State Repository & Roaming (52 exports)
+ * ========================================================================= */
+
+constexpr size_t MAX_STATE_REPOS_KB3      = 256;
+constexpr size_t MAX_STATE_HANDLES_KB3    = 1024;
+constexpr size_t MAX_CTR_HANDLES_KB3      = 2048;
+constexpr size_t MAX_ATOM_HANDLES_KB3     = 1024;
+constexpr size_t MAX_LOCK_HANDLES_KB3     = 512;
+constexpr size_t MAX_NOTIFY_HANDLES_KB3   = 512;
+constexpr size_t MAX_SUB_HANDLES_KB3      = 512;
+constexpr size_t MAX_CONTAINERS_PER_REPO  = 1024;
+constexpr size_t MAX_VALUES_PER_NODE      = 512;
+constexpr size_t MAX_CHILDREN_PER_NODE    = 128;
+constexpr size_t MAX_ATOMS_PER_NODE       = 256;
+constexpr size_t MAX_LOCKS_PER_REPO       = 256;
+constexpr size_t MAX_NOTIFIES_PER_REPO    = 256;
+constexpr uint32_t MAX_CONTAINER_DEPTH    = 32;
+constexpr size_t MAX_VALUE_BYTES_KB3      = 65536;
+constexpr size_t MAX_NAME_CHARS_KB3       = 255;
+
+/* Flat-buffer enumeration item layout (all Name pointers reside inside caller's buf) */
+struct STATE_ENUM_ITEM_KB3 {
+    DWORD  ItemType;   /* 1 = Value, 2 = Subcontainer */
+    DWORD  ValueType;
+    UINT32 DataSize;
+    WCHAR *Name;
+};
+
+struct StateValue {
+    std::u16string orig_name;
+    DWORD type = 0;
+    std::vector<uint8_t> data;
+    uint64_t mod_time = 0;
+};
+
+struct StateAtomData {
+    std::u16string orig_name;
+    std::unordered_map<std::u16string, StateValue> values;
+};
+
+struct StateContainerNode {
+    std::u16string orig_name;
+    uint32_t depth = 0;
+    std::unordered_map<std::u16string, StateValue> values;
+    std::unordered_map<std::u16string, std::shared_ptr<StateContainerNode>> children;
+    std::unordered_map<std::u16string, StateAtomData> atoms;
+};
+
+struct StateLockRecord {
+    uint64_t owner_serial = 0;
+    uint32_t recursion = 0;
+};
+
+struct StateRepo {
+    std::u16string repo_key;
+    std::u16string user_sid;
+    std::u16string pkg_family;
+    std::u16string root_folder_override;
+    UINT32 version = 0;
+    uint64_t roaming_last_observed = 0;
+    size_t total_containers = 0;
+    std::unordered_map<DWORD, std::shared_ptr<StateContainerNode>> roots;
+    std::unordered_map<std::u16string, bool> registered_locks;
+    std::unordered_map<std::u16string, StateLockRecord> active_locks;
+    std::unordered_map<std::u16string, uint64_t> notifications;
+};
+
+struct StateHandleSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::shared_ptr<StateRepo> repo;
+};
+
+struct ContainerHandleSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::shared_ptr<StateRepo> repo;
+    DWORD location = 1;
+    std::shared_ptr<StateContainerNode> node;
+    bool created_new = false;
+};
+
+struct AtomHandleSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::shared_ptr<StateRepo> repo;
+    std::shared_ptr<StateContainerNode> parent;
+    std::u16string name;
+    std::unordered_map<std::u16string, StateValue> staged;
+};
+
+struct LockHandleSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::shared_ptr<StateRepo> repo;
+    std::u16string name_key;
+    uint32_t handle_holds = 0;
+    uint64_t hold_owner = 0;
+};
+
+struct NotifyHandleSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::shared_ptr<StateRepo> repo;
+    std::u16string name_key;
+};
+
+typedef void (WINAPI *STATE_CHANGE_CALLBACK_KB3)(void *context);
+
+struct SubHandleSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::shared_ptr<StateRepo> repo;
+    std::u16string name_key;
+    STATE_CHANGE_CALLBACK_KB3 callback = nullptr;
+    void *context = nullptr;
+};
+
+static std::mutex g_state_mu;
+static std::condition_variable g_state_lock_cv;
+static std::unordered_map<std::u16string, std::shared_ptr<StateRepo>> g_state_repos;
+static std::deque<std::u16string> g_state_repo_order;
+
+static std::vector<StateHandleSlot>     g_state_handles;
+static std::vector<ContainerHandleSlot> g_ctr_handles;
+static std::vector<AtomHandleSlot>      g_atom_handles;
+static std::vector<LockHandleSlot>      g_lock_handles;
+static std::vector<NotifyHandleSlot>    g_notify_handles;
+static std::vector<SubHandleSlot>       g_sub_handles;
+
+static std::u16string get_default_packages_base()
+{
+    char *la = tt_env_get("LOCALAPPDATA");
+    std::string base;
+    if (la && la[0]) {
+        base = la;
+        free(la);
+    } else {
+        if (la) free(la);
+        char *up = tt_env_get("USERPROFILE");
+        if (up && up[0]) {
+            base = std::string(up) + "\\AppData\\Local";
+            free(up);
+        } else {
+            if (up) free(up);
+            base = "C:\\Users\\user\\AppData\\Local";
+        }
+    }
+    while (base.size() > 3 && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+    base += "\\Packages";
+    return ascii_to_u16(base);
+}
+
+static std::u16string get_system_packages_base()
+{
+    char *pd = tt_env_get("ProgramData");
+    std::string base;
+    if (pd && pd[0]) {
+        base = pd;
+        free(pd);
+    } else {
+        if (pd) free(pd);
+        base = "C:\\ProgramData";
+    }
+    while (base.size() > 3 && (base.back() == '\\' || base.back() == '/')) base.pop_back();
+    base += "\\Microsoft\\Windows\\AppRepository\\Packages";
+    return ascii_to_u16(base);
+}
+
+static std::shared_ptr<StateRepo> get_or_create_repo_locked(const std::u16string &user_sid,
+                                                            const std::u16string &pkg_family)
+{
+    std::u16string key = fold_ascii_lower(user_sid) + u"|" + fold_ascii_lower(pkg_family);
+    auto it = g_state_repos.find(key);
+    if (it != g_state_repos.end()) return it->second;
+
+    if (g_state_repos.size() >= MAX_STATE_REPOS_KB3) {
+        /* Evict oldest idle repo (no live handle referencing it) */
+        for (auto oit = g_state_repo_order.begin(); oit != g_state_repo_order.end(); ) {
+            auto rit = g_state_repos.find(*oit);
+            if (rit == g_state_repos.end()) {
+                oit = g_state_repo_order.erase(oit);
+                continue;
+            }
+            if (rit->second.use_count() == 1) {
+                g_state_repos.erase(rit);
+                oit = g_state_repo_order.erase(oit);
+                break;
+            }
+            ++oit;
+        }
+        if (g_state_repos.size() >= MAX_STATE_REPOS_KB3) return nullptr;
+    }
+
+    auto repo = std::make_shared<StateRepo>();
+    repo->repo_key = key;
+    repo->user_sid = user_sid;
+    repo->pkg_family = pkg_family;
+    g_state_repos.emplace(key, repo);
+    g_state_repo_order.push_back(key);
+    return repo;
+}
+
+template <typename SlotT>
+static bool alloc_slot_locked(std::vector<SlotT> &vec, size_t max_cap, uint16_t &slot_out, uint16_t &gen_out)
+{
+    for (size_t i = 0; i < vec.size(); i++) {
+        if (!vec[i].active) {
+            vec[i].gen = next_gen(vec[i].gen);
+            vec[i].active = true;
+            slot_out = (uint16_t)i;
+            gen_out = vec[i].gen;
+            return true;
+        }
+    }
+    if (vec.size() >= max_cap) return false;
+    SlotT s{};
+    s.active = true;
+    s.gen = 1;
+    slot_out = (uint16_t)vec.size();
+    gen_out = s.gen;
+    vec.push_back(std::move(s));
+    return true;
+}
+
+template <typename SlotT>
+static SlotT *lookup_slot_locked(std::vector<SlotT> &vec, HANDLE h, uint8_t tag)
+{
+    uint16_t gen = 0, slot = 0;
+    if (!decode_handle(h, tag, gen, slot)) return nullptr;
+    if (slot >= vec.size()) return nullptr;
+    SlotT &s = vec[slot];
+    if (!s.active || s.gen != gen) return nullptr;
+    return &s;
+}
+
+static HANDLE open_state_impl(const std::u16string &user_sid, const std::u16string &pkg_family)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto repo = get_or_create_repo_locked(user_sid, pkg_family);
+    if (!repo) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_state_handles, MAX_STATE_HANDLES_KB3, slot, gen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    g_state_handles[slot].repo = std::move(repo);
+    return encode_handle(TAG_STATE_KB3, gen, slot);
+}
+
+static std::shared_ptr<StateContainerNode> get_root_container_locked(StateRepo &repo, DWORD location, bool create, bool *created_new)
+{
+    if (location == 0) location = 1;
+    auto it = repo.roots.find(location);
+    if (it != repo.roots.end()) {
+        if (created_new) *created_new = false;
+        return it->second;
+    }
+    if (!create) return nullptr;
+    if (repo.total_containers >= MAX_CONTAINERS_PER_REPO) return nullptr;
+    auto node = std::make_shared<StateContainerNode>();
+    node->orig_name = u"";
+    node->depth = 0;
+    repo.roots.emplace(location, node);
+    repo.total_containers++;
+    if (created_new) *created_new = true;
+    return node;
+}
+
+static bool split_container_path(const std::u16string &path, std::vector<std::u16string> &segs)
+{
+    segs.clear();
+    size_t i = 0, n = path.size();
+    while (i < n) {
+        while (i < n && (path[i] == u'\\' || path[i] == u'/')) i++;
+        if (i >= n) break;
+        size_t start = i;
+        while (i < n && path[i] != u'\\' && path[i] != u'/') i++;
+        std::u16string seg = path.substr(start, i - start);
+        if (seg.empty() || seg.size() > MAX_NAME_CHARS_KB3 || seg == u"." || seg == u"..")
+            return false;
+        segs.push_back(std::move(seg));
+        if (segs.size() > MAX_CONTAINER_DEPTH) return false;
+    }
+    return true;
+}
+
+static size_t count_subtree_nodes(const std::shared_ptr<StateContainerNode> &n)
+{
+    if (!n) return 0;
+    size_t cnt = 1;
+    for (const auto &kv : n->children) cnt += count_subtree_nodes(kv.second);
+    return cnt;
+}
+
+static void override_mod_times_rec(const std::shared_ptr<StateContainerNode> &node,
+                                   uint64_t start_ft, uint64_t end_ft, uint64_t override_ft)
+{
+    if (!node) return;
+    for (auto &kv : node->values) {
+        if (kv.second.mod_time >= start_ft && kv.second.mod_time <= end_ft)
+            kv.second.mod_time = override_ft;
+    }
+    for (auto &akv : node->atoms) {
+        for (auto &vkv : akv.second.values) {
+            if (vkv.second.mod_time >= start_ft && vkv.second.mod_time <= end_ft)
+                vkv.second.mod_time = override_ft;
+        }
+    }
+    for (auto &ckv : node->children)
+        override_mod_times_rec(ckv.second, start_ft, end_ft, override_ft);
+}
+
+static bool pack_enum_items(const std::vector<std::tuple<DWORD, DWORD, UINT32, std::u16string>> &items,
+                            void *buf, UINT32 *buf_size, DWORD *err_out)
+{
+    if (!buf_size) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    UINT32 cap = 0;
+    if (!probe_read_val(buf_size, &cap) || !probe_write(buf_size, sizeof(UINT32))) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    if (!buf && cap > 0) {
+        if (err_out) *err_out = ERR_INVALID_PARAMETER_KB3;
+        return false;
+    }
+    if (buf && cap > 0 && !probe_write(buf, 1)) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    if (items.empty()) {
+        *buf_size = 0;
+        return true;
+    }
+    size_t array_bytes = items.size() * sizeof(STATE_ENUM_ITEM_KB3);
+    size_t str_bytes = 0;
+    for (const auto &it : items) {
+        str_bytes += (std::get<3>(it).size() + 1) * sizeof(WCHAR);
+    }
+    size_t total = array_bytes + str_bytes;
+    if (total > (size_t)UINT32_MAX) {
+        if (err_out) *err_out = ERR_OUTOFMEMORY_KB3;
+        return false;
+    }
+    if (!buf || cap < (UINT32)total) {
+        *buf_size = (UINT32)total;
+        if (err_out) *err_out = ERR_INSUFFICIENT_BUFFER_KB3;
+        return false;
+    }
+    if (!probe_write(buf, total)) {
+        if (err_out) *err_out = ERR_NOACCESS_KB3;
+        return false;
+    }
+    uint8_t *base = (uint8_t *)buf;
+    STATE_ENUM_ITEM_KB3 *arr = (STATE_ENUM_ITEM_KB3 *)base;
+    size_t str_off = array_bytes;
+    for (size_t i = 0; i < items.size(); i++) {
+        const auto &name = std::get<3>(items[i]);
+        WCHAR *dst_name = (WCHAR *)(base + str_off);
+        if (!name.empty()) memcpy(dst_name, name.data(), name.size() * sizeof(WCHAR));
+        dst_name[name.size()] = 0;
+        arr[i].ItemType  = std::get<0>(items[i]);
+        arr[i].ValueType = std::get<1>(items[i]);
+        arr[i].DataSize  = std::get<2>(items[i]);
+        arr[i].Name      = dst_name;
+        str_off += (name.size() + 1) * sizeof(WCHAR);
+    }
+    *buf_size = (UINT32)total;
+    return true;
+}
+
+/* --- 1A. State Open / Close / Reset / Version / Folders / Roaming (17) --- */
+
+static WINAPI HANDLE tt_OpenState(void)
+{
+    return open_state_impl(u"S-1-5-21-0-0-0-1000", u"DefaultPackage_0000000000000");
+}
+
+static WINAPI HANDLE tt_OpenStateExplicit(HANDLE user_token, const WCHAR *pkg_family_name)
+{
+    (void)user_token;
+    std::u16string pfn;
+    DWORD err = 0;
+    if (!probe_copy_wstr(pkg_family_name, pfn, MAX_NAME_CHARS_KB3 + 1, &err) || pfn.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    return open_state_impl(u"S-1-5-21-0-0-0-1000", pfn);
+}
+
+static WINAPI HANDLE tt_OpenStateExplicitForUserSid(void *user_sid, const WCHAR *pkg_family_name)
+{
+    std::u16string sid_str = u"S-1-5-21-0-0-0-1000";
+    DWORD err = 0;
+    if (user_sid) {
+        if (!probe_sid_to_u16(user_sid, sid_str, &err)) {
+            tt_set_last_error(err);
+            return nullptr;
+        }
+    }
+    std::u16string pfn;
+    if (!probe_copy_wstr(pkg_family_name, pfn, MAX_NAME_CHARS_KB3 + 1, &err) || pfn.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    return open_state_impl(sid_str, pfn);
+}
+
+static WINAPI HANDLE tt_OpenStateExplicitForUserSidString(const WCHAR *user_sid_str, const WCHAR *pkg_family_name)
+{
+    std::u16string sid_str = u"S-1-5-21-0-0-0-1000";
+    DWORD err = 0;
+    if (user_sid_str) {
+        if (!probe_copy_wstr(user_sid_str, sid_str, MAX_NAME_CHARS_KB3 + 1, &err) || sid_str.empty()) {
+            tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+            return nullptr;
+        }
+    }
+    std::u16string pfn;
+    if (!probe_copy_wstr(pkg_family_name, pfn, MAX_NAME_CHARS_KB3 + 1, &err) || pfn.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    return open_state_impl(sid_str, pfn);
+}
+
+static WINAPI BOOL tt_CloseState(HANDLE state)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->active = false;
+    slot->repo.reset();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ResetState(HANDLE state)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->repo->roots.clear();
+    slot->repo->total_containers = 0;
+    slot->repo->version = 0;
+    slot->repo->roaming_last_observed = 0;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetStateVersion(HANDLE state, UINT32 *version)
+{
+    if (!version) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(version, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    *version = slot->repo->version;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetStateVersion(HANDLE state, UINT32 version)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->repo->version = version;
+    return TRUE;
+}
+
+static std::u16string compute_repo_root_locked(const StateRepo &repo)
+{
+    if (!repo.root_folder_override.empty()) return repo.root_folder_override;
+    return get_default_packages_base() + u"\\" + repo.pkg_family;
+}
+
+static WINAPI BOOL tt_GetStateFolder(HANDLE state, DWORD folder_type, WCHAR *buf, UINT32 *cch)
+{
+    DWORD err = 0;
+    if (!precheck_wstr_buf(buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (folder_type > 16) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::u16string root;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+        if (!slot || !slot->repo) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        root = compute_repo_root_locked(*slot->repo);
+    }
+    const char16_t *sub = u"\\LocalState";
+    switch (folder_type) {
+    case 0:
+    case 1: sub = u"\\LocalState"; break;
+    case 2: sub = u"\\RoamingState"; break;
+    case 3: sub = u"\\TempState"; break;
+    case 4: sub = u"\\LocalCache"; break;
+    case 5: sub = u"\\Settings"; break;
+    case 6: sub = u"\\AC"; break;
+    default: sub = u"\\LocalState"; break;
+    }
+    std::u16string full = root + sub;
+    if (!write_wstr_buf(full, buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetStateRootFolder(HANDLE state, WCHAR *buf, UINT32 *cch)
+{
+    DWORD err = 0;
+    if (!precheck_wstr_buf(buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    std::u16string root;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+        if (!slot || !slot->repo) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        root = compute_repo_root_locked(*slot->repo);
+    }
+    if (!write_wstr_buf(root, buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetStateRootFolderBase(HANDLE state, WCHAR *buf, UINT32 *cch)
+{
+    DWORD err = 0;
+    if (!precheck_wstr_buf(buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (state) {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        if (!lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3)) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+    }
+    std::u16string base = get_default_packages_base();
+    if (!write_wstr_buf(base, buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetStateSettingsFolder(HANDLE state, WCHAR *buf, UINT32 *cch)
+{
+    DWORD err = 0;
+    if (!precheck_wstr_buf(buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    std::u16string path;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+        if (!slot || !slot->repo) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        path = compute_repo_root_locked(*slot->repo) + u"\\Settings";
+    }
+    if (!write_wstr_buf(path, buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetSystemStateRootFolder(HANDLE state, WCHAR *buf, UINT32 *cch)
+{
+    DWORD err = 0;
+    if (!precheck_wstr_buf(buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    std::u16string pkg;
+    if (state) {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+        if (!slot || !slot->repo) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        pkg = slot->repo->pkg_family;
+    }
+    std::u16string path = get_system_packages_base();
+    if (!pkg.empty()) path += u"\\" + pkg;
+    if (!write_wstr_buf(path, buf, cch, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SaveStateRootFolderPath(HANDLE state, const WCHAR *path)
+{
+    std::u16string p;
+    DWORD err = 0;
+    if (!probe_copy_wstr(path, p, 32767, &err) || p.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->repo->root_folder_override = std::move(p);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetRoamingLastObservedChangeTime(HANDLE state, FILETIME *change_time)
+{
+    if (!change_time) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(change_time, sizeof(FILETIME))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    uint64_t t = slot->repo->roaming_last_observed;
+    FILETIME ft;
+    ft.dwLowDateTime = (DWORD)(t & 0xFFFFFFFFu);
+    ft.dwHighDateTime = (DWORD)(t >> 32);
+    memcpy(change_time, &ft, sizeof(ft));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetRoamingLastObservedChangeTime(HANDLE state, const FILETIME *change_time)
+{
+    if (!change_time) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    FILETIME ft = {};
+    if (!probe_read_val(change_time, &ft)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->repo->roaming_last_observed = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_OverrideRoamingDataModificationTimesInRange(HANDLE state,
+                                                                  const FILETIME *start_time,
+                                                                  const FILETIME *end_time,
+                                                                  const FILETIME *override_time)
+{
+    if (!start_time || !end_time || !override_time) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    FILETIME sft = {}, eft = {}, oft = {};
+    if (!probe_read_val(start_time, &sft) || !probe_read_val(end_time, &eft) || !probe_read_val(override_time, &oft)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    uint64_t s = ((uint64_t)sft.dwHighDateTime << 32) | sft.dwLowDateTime;
+    uint64_t e = ((uint64_t)eft.dwHighDateTime << 32) | eft.dwLowDateTime;
+    uint64_t o = ((uint64_t)oft.dwHighDateTime << 32) | oft.dwLowDateTime;
+    if (s > e) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto rit = slot->repo->roots.find(2 /* Roaming */);
+    if (rit != slot->repo->roots.end()) {
+        override_mod_times_rec(rit->second, s, e, o);
+    }
+    return TRUE;
+}
+
+/* --- 1B. State Container Operations (12) --- */
+
+static HANDLE open_or_create_subpath_locked(std::shared_ptr<StateRepo> repo,
+                                            DWORD location,
+                                            std::shared_ptr<StateContainerNode> base,
+                                            const std::vector<std::u16string> &segs,
+                                            DWORD disposition,
+                                            bool root_created_new,
+                                            DWORD *err_out)
+{
+    /* disposition: 0/1 = OPEN_ALWAYS/CREATE_ALWAYS, 2 = OPEN_EXISTING, 3 = CREATE_NEW */
+    if (disposition > 3) {
+        *err_out = ERR_INVALID_PARAMETER_KB3;
+        return nullptr;
+    }
+    auto cur = base;
+    bool created_final = root_created_new;
+    for (size_t i = 0; i < segs.size(); i++) {
+        bool is_last = (i + 1 == segs.size());
+        std::u16string key = fold_ascii_lower(segs[i]);
+        auto cit = cur->children.find(key);
+        if (cit != cur->children.end()) {
+            if (is_last && disposition == 3) {
+                *err_out = ERR_ALREADY_EXISTS_KB3;
+                return nullptr;
+            }
+            cur = cit->second;
+            created_final = false;
+        } else {
+            if (disposition == 2) {
+                *err_out = ERR_FILE_NOT_FOUND_KB3;
+                return nullptr;
+            }
+            if (cur->depth >= MAX_CONTAINER_DEPTH) {
+                *err_out = ERR_INVALID_PARAMETER_KB3;
+                return nullptr;
+            }
+            if (cur->children.size() >= MAX_CHILDREN_PER_NODE || repo->total_containers >= MAX_CONTAINERS_PER_REPO) {
+                *err_out = ERR_OUTOFMEMORY_KB3;
+                return nullptr;
+            }
+            auto child = std::make_shared<StateContainerNode>();
+            child->orig_name = segs[i];
+            child->depth = cur->depth + 1;
+            cur->children.emplace(key, child);
+            repo->total_containers++;
+            cur = child;
+            created_final = true;
+        }
+    }
+    if (segs.empty() && disposition == 3 && !root_created_new) {
+        *err_out = ERR_ALREADY_EXISTS_KB3;
+        return nullptr;
+    }
+    uint16_t hslot = 0, hgen = 0;
+    if (!alloc_slot_locked(g_ctr_handles, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
+        *err_out = ERR_OUTOFMEMORY_KB3;
+        return nullptr;
+    }
+    g_ctr_handles[hslot].repo = repo;
+    g_ctr_handles[hslot].location = location ? location : 1;
+    g_ctr_handles[hslot].node = cur;
+    g_ctr_handles[hslot].created_new = created_final;
+    return encode_handle(TAG_CONTAINER_KB3, hgen, hslot);
+}
+
+static WINAPI HANDLE tt_CreateStateContainer(HANDLE state, DWORD location, const WCHAR *name, DWORD disposition)
+{
+    if (location > 16 || disposition > 3) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::vector<std::u16string> segs;
+    if (name) {
+        std::u16string s;
+        DWORD err = 0;
+        if (!probe_copy_wstr(name, s, 4096, &err)) {
+            tt_set_last_error(err);
+            return nullptr;
+        }
+        if (!s.empty() && !split_container_path(s, segs)) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+            return nullptr;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return nullptr;
+    }
+    bool allow_create_root = (disposition != 2);
+    bool root_new = false;
+    auto root = get_root_container_locked(*sslot->repo, location, allow_create_root, &root_new);
+    if (!root) {
+        tt_set_last_error(disposition == 2 ? ERR_FILE_NOT_FOUND_KB3 : ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    DWORD err = 0;
+    HANDLE h = open_or_create_subpath_locked(sslot->repo, location, root, segs, disposition, root_new, &err);
+    if (!h) tt_set_last_error(err);
+    return h;
+}
+
+static WINAPI HANDLE tt_CreateStateSubcontainer(HANDLE parent_container, const WCHAR *name, DWORD disposition)
+{
+    if (disposition > 3) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::u16string s;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, s, 4096, &err) || s.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::vector<std::u16string> segs;
+    if (!split_container_path(s, segs) || segs.empty()) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *pslot = lookup_slot_locked(g_ctr_handles, parent_container, TAG_CONTAINER_KB3);
+    if (!pslot || !pslot->repo || !pslot->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return nullptr;
+    }
+    auto repo = pslot->repo;
+    auto node = pslot->node;
+    DWORD loc = pslot->location;
+    HANDLE h = open_or_create_subpath_locked(std::move(repo), loc, std::move(node), segs, disposition, false, &err);
+    if (!h) tt_set_last_error(err);
+    return h;
+}
+
+static WINAPI BOOL tt_CloseStateContainer(HANDLE container)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->active = false;
+    slot->repo.reset();
+    slot->node.reset();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DeleteStateContainer(HANDLE state, DWORD location, const WCHAR *name)
+{
+    if (location > 16) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::vector<std::u16string> segs;
+    if (name) {
+        std::u16string s;
+        DWORD err = 0;
+        if (!probe_copy_wstr(name, s, 4096, &err)) {
+            tt_set_last_error(err);
+            return FALSE;
+        }
+        if (!s.empty() && !split_container_path(s, segs)) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+            return FALSE;
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    DWORD loc = location ? location : 1;
+    auto rit = sslot->repo->roots.find(loc);
+    if (rit == sslot->repo->roots.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return FALSE;
+    }
+    if (segs.empty()) {
+        size_t removed = count_subtree_nodes(rit->second);
+        sslot->repo->roots.erase(rit);
+        if (sslot->repo->total_containers >= removed) sslot->repo->total_containers -= removed;
+        else sslot->repo->total_containers = 0;
+        return TRUE;
+    }
+    auto cur = rit->second;
+    for (size_t i = 0; i + 1 < segs.size(); i++) {
+        auto it = cur->children.find(fold_ascii_lower(segs[i]));
+        if (it == cur->children.end()) {
+            tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+            return FALSE;
+        }
+        cur = it->second;
+    }
+    auto target = cur->children.find(fold_ascii_lower(segs.back()));
+    if (target == cur->children.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return FALSE;
+    }
+    size_t removed = count_subtree_nodes(target->second);
+    cur->children.erase(target);
+    if (sslot->repo->total_containers >= removed) sslot->repo->total_containers -= removed;
+    else sslot->repo->total_containers = 0;
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_DuplicateStateContainerHandle(HANDLE container)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *src = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!src || !src->repo || !src->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return nullptr;
+    }
+    auto repo = src->repo;
+    auto node = src->node;
+    DWORD loc = src->location;
+    bool cnew = src->created_new;
+    uint16_t hslot = 0, hgen = 0;
+    if (!alloc_slot_locked(g_ctr_handles, MAX_CTR_HANDLES_KB3, hslot, hgen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    g_ctr_handles[hslot].repo = std::move(repo);
+    g_ctr_handles[hslot].location = loc;
+    g_ctr_handles[hslot].node = std::move(node);
+    g_ctr_handles[hslot].created_new = cnew;
+    return encode_handle(TAG_CONTAINER_KB3, hgen, hslot);
+}
+
+static WINAPI BOOL tt_GetStateContainerDepth(HANDLE container, UINT32 *depth)
+{
+    if (!depth) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(depth, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!slot || !slot->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    *depth = slot->node->depth;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_QueryStateContainerCreatedNew(HANDLE container, BOOL *created_new)
+{
+    if (!created_new) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(created_new, sizeof(BOOL))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    *created_new = slot->created_new ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *name,
+                                               DWORD value_type, const void *data, UINT32 data_size)
+{
+    std::u16string vname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, vname, MAX_NAME_CHARS_KB3 + 1, &err) || vname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (data_size > MAX_VALUE_BYTES_KB3) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (data_size > 0 && !data) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::vector<uint8_t> bytes;
+    if (data_size > 0) {
+        if (!probe_read(data, data_size)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
+        bytes.resize(data_size);
+        memcpy(bytes.data(), data, data_size);
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!slot || !slot->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    std::u16string key = fold_ascii_lower(vname);
+    auto it = slot->node->values.find(key);
+    if (it == slot->node->values.end() && slot->node->values.size() >= MAX_VALUES_PER_NODE) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
+    StateValue sv;
+    sv.orig_name = std::move(vname);
+    sv.type = value_type;
+    sv.data = std::move(bytes);
+    sv.mod_time = tt_kuser_system_time();
+    slot->node->values[key] = std::move(sv);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ReadStateContainerValue(HANDLE container, const WCHAR *name,
+                                              DWORD *value_type, void *data, UINT32 *data_size)
+{
+    if (!data_size) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    UINT32 cap = 0;
+    if (!probe_read_val(data_size, &cap) || !probe_write(data_size, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (value_type && !probe_write(value_type, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (!data && cap > 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (data && cap > 0 && !probe_write(data, 1)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::u16string vname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, vname, MAX_NAME_CHARS_KB3 + 1, &err) || vname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    DWORD vtype = 0;
+    std::vector<uint8_t> bytes;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+        if (!slot || !slot->node) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        auto it = slot->node->values.find(fold_ascii_lower(vname));
+        if (it == slot->node->values.end()) {
+            tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+            return FALSE;
+        }
+        vtype = it->second.type;
+        bytes = it->second.data;
+    }
+    if (value_type) *value_type = vtype;
+    UINT32 need = (UINT32)bytes.size();
+    if (!data || cap < need) {
+        *data_size = need;
+        tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
+        return FALSE;
+    }
+    if (need > 0) {
+        if (!probe_write(data, need)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
+        memcpy(data, bytes.data(), need);
+    }
+    *data_size = need;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DeleteStateContainerValue(HANDLE container, const WCHAR *name)
+{
+    std::u16string vname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, vname, MAX_NAME_CHARS_KB3 + 1, &err) || vname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!slot || !slot->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto it = slot->node->values.find(fold_ascii_lower(vname));
+    if (it == slot->node->values.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return FALSE;
+    }
+    slot->node->values.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_QueryStateContainerItemInfo(HANDLE container, const WCHAR *name,
+                                                   DWORD *item_type, DWORD *value_type, UINT32 *data_size)
+{
+    if (item_type && !probe_write(item_type, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (value_type && !probe_write(value_type, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (data_size && !probe_write(data_size, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::u16string iname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, iname, MAX_NAME_CHARS_KB3 + 1, &err) || iname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!slot || !slot->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    std::u16string key = fold_ascii_lower(iname);
+    auto vit = slot->node->values.find(key);
+    if (vit != slot->node->values.end()) {
+        if (item_type) *item_type = 1;
+        if (value_type) *value_type = vit->second.type;
+        if (data_size) *data_size = (UINT32)vit->second.data.size();
+        return TRUE;
+    }
+    auto cit = slot->node->children.find(key);
+    if (cit != slot->node->children.end()) {
+        if (item_type) *item_type = 2;
+        if (value_type) *value_type = 0;
+        if (data_size) *data_size = 0;
+        return TRUE;
+    }
+    tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_EnumerateStateContainerItems(HANDLE container, DWORD item_filter,
+                                                    void *buf, UINT32 *buf_size)
+{
+    if (!buf_size) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    UINT32 cap = 0;
+    if (!probe_read_val(buf_size, &cap) || !probe_write(buf_size, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (!buf && cap > 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (buf && cap > 0 && !probe_write(buf, 1)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    DWORD filt = item_filter ? item_filter : 3u;
+    std::vector<std::tuple<DWORD, DWORD, UINT32, std::u16string>> items;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+        if (!slot || !slot->node) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        if (filt & 1u) {
+            for (const auto &kv : slot->node->values) {
+                items.emplace_back(1u, kv.second.type, (UINT32)kv.second.data.size(), kv.second.orig_name);
+            }
+        }
+        if (filt & 2u) {
+            for (const auto &kv : slot->node->children) {
+                items.emplace_back(2u, 0u, 0u, kv.second->orig_name);
+            }
+        }
+    }
+    DWORD err = 0;
+    if (!pack_enum_items(items, buf, buf_size, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* --- 1C. State Atom Operations (9) --- */
+
+static WINAPI HANDLE tt_CreateStateAtom(HANDLE container, const WCHAR *name)
+{
+    std::u16string aname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, aname, MAX_NAME_CHARS_KB3 + 1, &err) || aname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *cslot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!cslot || !cslot->repo || !cslot->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return nullptr;
+    }
+    auto repo = cslot->repo;
+    auto parent = cslot->node;
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_atom_handles, MAX_ATOM_HANDLES_KB3, slot, gen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    g_atom_handles[slot].repo = std::move(repo);
+    g_atom_handles[slot].parent = std::move(parent);
+    g_atom_handles[slot].name = std::move(aname);
+    g_atom_handles[slot].staged.clear();
+    return encode_handle(TAG_ATOM_KB3, gen, slot);
+}
+
+static WINAPI HANDLE tt_OpenStateAtom(HANDLE container, const WCHAR *name)
+{
+    std::u16string aname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, aname, MAX_NAME_CHARS_KB3 + 1, &err) || aname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *cslot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
+    if (!cslot || !cslot->repo || !cslot->node) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return nullptr;
+    }
+    auto ait = cslot->node->atoms.find(fold_ascii_lower(aname));
+    if (ait == cslot->node->atoms.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return nullptr;
+    }
+    auto repo = cslot->repo;
+    auto parent = cslot->node;
+    auto orig_name = ait->second.orig_name;
+    auto vals = ait->second.values;
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_atom_handles, MAX_ATOM_HANDLES_KB3, slot, gen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    g_atom_handles[slot].repo = std::move(repo);
+    g_atom_handles[slot].parent = std::move(parent);
+    g_atom_handles[slot].name = std::move(orig_name);
+    g_atom_handles[slot].staged = std::move(vals);
+    return encode_handle(TAG_ATOM_KB3, gen, slot);
+}
+
+static WINAPI BOOL tt_CloseStateAtom(HANDLE atom)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->active = false;
+    slot->repo.reset();
+    slot->parent.reset();
+    slot->staged.clear();
+    slot->name.clear();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CommitStateAtom(HANDLE atom)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
+    if (!slot || !slot->parent) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    std::u16string key = fold_ascii_lower(slot->name);
+    auto it = slot->parent->atoms.find(key);
+    if (it == slot->parent->atoms.end() && slot->parent->atoms.size() >= MAX_ATOMS_PER_NODE) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
+    StateAtomData data;
+    data.orig_name = slot->name;
+    data.values = slot->staged;
+    slot->parent->atoms[key] = std::move(data);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
+                                          DWORD value_type, const void *data, UINT32 data_size)
+{
+    std::u16string vname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, vname, MAX_NAME_CHARS_KB3 + 1, &err) || vname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (data_size > MAX_VALUE_BYTES_KB3 || (data_size > 0 && !data)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::vector<uint8_t> bytes;
+    if (data_size > 0) {
+        if (!probe_read(data, data_size)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
+        bytes.resize(data_size);
+        memcpy(bytes.data(), data, data_size);
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    std::u16string key = fold_ascii_lower(vname);
+    if (slot->staged.find(key) == slot->staged.end() && slot->staged.size() >= MAX_VALUES_PER_NODE) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
+    StateValue sv;
+    sv.orig_name = std::move(vname);
+    sv.type = value_type;
+    sv.data = std::move(bytes);
+    sv.mod_time = tt_kuser_system_time();
+    slot->staged[key] = std::move(sv);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ReadStateAtomValue(HANDLE atom, const WCHAR *name,
+                                         DWORD *value_type, void *data, UINT32 *data_size)
+{
+    if (!data_size) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    UINT32 cap = 0;
+    if (!probe_read_val(data_size, &cap) || !probe_write(data_size, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (value_type && !probe_write(value_type, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (!data && cap > 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (data && cap > 0 && !probe_write(data, 1)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::u16string vname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, vname, MAX_NAME_CHARS_KB3 + 1, &err) || vname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    DWORD vtype = 0;
+    std::vector<uint8_t> bytes;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
+        if (!slot) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        auto it = slot->staged.find(fold_ascii_lower(vname));
+        if (it == slot->staged.end()) {
+            tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+            return FALSE;
+        }
+        vtype = it->second.type;
+        bytes = it->second.data;
+    }
+    if (value_type) *value_type = vtype;
+    UINT32 need = (UINT32)bytes.size();
+    if (!data || cap < need) {
+        *data_size = need;
+        tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
+        return FALSE;
+    }
+    if (need > 0) {
+        if (!probe_write(data, need)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
+        memcpy(data, bytes.data(), need);
+    }
+    *data_size = need;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DeleteStateAtomValue(HANDLE atom, const WCHAR *name)
+{
+    std::u16string vname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, vname, MAX_NAME_CHARS_KB3 + 1, &err) || vname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto it = slot->staged.find(fold_ascii_lower(vname));
+    if (it == slot->staged.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return FALSE;
+    }
+    slot->staged.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_QueryStateAtomValueInfo(HANDLE atom, const WCHAR *name,
+                                              DWORD *value_type, UINT32 *data_size)
+{
+    if (value_type && !probe_write(value_type, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (data_size && !probe_write(data_size, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::u16string vname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, vname, MAX_NAME_CHARS_KB3 + 1, &err) || vname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto it = slot->staged.find(fold_ascii_lower(vname));
+    if (it == slot->staged.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return FALSE;
+    }
+    if (value_type) *value_type = it->second.type;
+    if (data_size) *data_size = (UINT32)it->second.data.size();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EnumerateStateAtomValues(HANDLE atom, void *buf, UINT32 *buf_size)
+{
+    if (!buf_size) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    UINT32 cap = 0;
+    if (!probe_read_val(buf_size, &cap) || !probe_write(buf_size, sizeof(UINT32))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (!buf && cap > 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (buf && cap > 0 && !probe_write(buf, 1)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::vector<std::tuple<DWORD, DWORD, UINT32, std::u16string>> items;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
+        if (!slot) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        for (const auto &kv : slot->staged) {
+            items.emplace_back(1u, kv.second.type, (UINT32)kv.second.data.size(), kv.second.orig_name);
+        }
+    }
+    DWORD err = 0;
+    if (!pack_enum_items(items, buf, buf_size, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* --- 1D. State Lock Operations (6) --- */
+
+static WINAPI BOOL tt_RegisterStateLock(HANDLE state, const WCHAR *name)
+{
+    std::u16string lname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, lname, MAX_NAME_CHARS_KB3 + 1, &err) || lname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    std::u16string key = fold_ascii_lower(lname);
+    if (sslot->repo->registered_locks.find(key) == sslot->repo->registered_locks.end() &&
+        sslot->repo->registered_locks.size() >= MAX_LOCKS_PER_REPO) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
+    sslot->repo->registered_locks[key] = true;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_UnregisterStateLock(HANDLE state, const WCHAR *name)
+{
+    std::u16string lname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, lname, MAX_NAME_CHARS_KB3 + 1, &err) || lname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto it = sslot->repo->registered_locks.find(fold_ascii_lower(lname));
+    if (it == sslot->repo->registered_locks.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return FALSE;
+    }
+    sslot->repo->registered_locks.erase(it);
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_CreateStateLock(HANDLE state, const WCHAR *name)
+{
+    std::u16string lname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, lname, MAX_NAME_CHARS_KB3 + 1, &err) || lname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return nullptr;
+    }
+    std::u16string key = fold_ascii_lower(lname);
+    if (sslot->repo->active_locks.find(key) == sslot->repo->active_locks.end() &&
+        sslot->repo->active_locks.size() >= MAX_LOCKS_PER_REPO) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_lock_handles, MAX_LOCK_HANDLES_KB3, slot, gen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    g_lock_handles[slot].repo = sslot->repo;
+    g_lock_handles[slot].name_key = std::move(key);
+    g_lock_handles[slot].handle_holds = 0;
+    g_lock_handles[slot].hold_owner = 0;
+    return encode_handle(TAG_LOCK_KB3, gen, slot);
+}
+
+static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms)
+{
+    uint64_t me = tt_issuer();
+    if (me == 0) me = 1;
+    std::unique_lock<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto repo = slot->repo;
+    std::u16string key = slot->name_key;
+    auto can_acquire = [&]() -> bool {
+        auto *cur = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+        if (!cur) return true; /* handle closed concurrently */
+        auto it = repo->active_locks.find(key);
+        return it == repo->active_locks.end() || it->second.recursion == 0 || it->second.owner_serial == me;
+    };
+    if (!can_acquire()) {
+        if (timeout_ms == 0) {
+            tt_set_last_error(ERR_TIMEOUT_KB3);
+            return FALSE;
+        } else if (timeout_ms == 0xFFFFFFFFu) {
+            g_state_lock_cv.wait(lk, can_acquire);
+        } else {
+            if (!g_state_lock_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), can_acquire)) {
+                tt_set_last_error(ERR_TIMEOUT_KB3);
+                return FALSE;
+            }
+        }
+    }
+    slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+    if (!slot || !slot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto &rec = repo->active_locks[key];
+    rec.owner_serial = me;
+    rec.recursion++;
+    slot->handle_holds++;
+    slot->hold_owner = me;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ReleaseStateLock(HANDLE lock)
+{
+    uint64_t me = tt_issuer();
+    if (me == 0) me = 1;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+        if (!slot || !slot->repo) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        auto it = slot->repo->active_locks.find(slot->name_key);
+        if (slot->handle_holds == 0 || it == slot->repo->active_locks.end() ||
+            it->second.recursion == 0 || it->second.owner_serial != me) {
+            tt_set_last_error(ERR_NOT_OWNER_KB3);
+            return FALSE;
+        }
+        it->second.recursion--;
+        slot->handle_holds--;
+        if (it->second.recursion == 0) {
+            it->second.owner_serial = 0;
+            slot->repo->active_locks.erase(it);
+            notify = true;
+        }
+    }
+    if (notify) g_state_lock_cv.notify_all();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CloseStateLock(HANDLE lock)
+{
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
+        if (!slot) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        if (slot->repo && slot->handle_holds > 0) {
+            auto it = slot->repo->active_locks.find(slot->name_key);
+            if (it != slot->repo->active_locks.end() && it->second.owner_serial == slot->hold_owner) {
+                if (it->second.recursion <= slot->handle_holds) {
+                    slot->repo->active_locks.erase(it);
+                    notify = true;
+                } else {
+                    it->second.recursion -= slot->handle_holds;
+                }
+            }
+        }
+        slot->active = false;
+        slot->repo.reset();
+        slot->name_key.clear();
+        slot->handle_holds = 0;
+        slot->hold_owner = 0;
+    }
+    if (notify) g_state_lock_cv.notify_all();
+    return TRUE;
+}
+
+/* --- 1E. State Change Notification Operations (8) --- */
+
+static WINAPI BOOL tt_RegisterStateChangeNotification(HANDLE state, const WCHAR *name)
+{
+    std::u16string nname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, nname, MAX_NAME_CHARS_KB3 + 1, &err) || nname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    std::u16string key = fold_ascii_lower(nname);
+    if (sslot->repo->notifications.find(key) == sslot->repo->notifications.end() &&
+        sslot->repo->notifications.size() >= MAX_NOTIFIES_PER_REPO) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
+    sslot->repo->notifications.emplace(key, 0ULL);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_UnregisterStateChangeNotification(HANDLE state, const WCHAR *name)
+{
+    std::u16string nname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, nname, MAX_NAME_CHARS_KB3 + 1, &err) || nname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto it = sslot->repo->notifications.find(fold_ascii_lower(nname));
+    if (it == sslot->repo->notifications.end()) {
+        tt_set_last_error(ERR_FILE_NOT_FOUND_KB3);
+        return FALSE;
+    }
+    sslot->repo->notifications.erase(it);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CheckIfStateChangeNotificationExists(HANDLE state, const WCHAR *name, BOOL *exists)
+{
+    if (!exists) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(exists, sizeof(BOOL))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::u16string nname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, nname, MAX_NAME_CHARS_KB3 + 1, &err) || nname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    *exists = (sslot->repo->notifications.find(fold_ascii_lower(nname)) != sslot->repo->notifications.end())
+              ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state, const WCHAR *name)
+{
+    std::u16string nname;
+    DWORD err = 0;
+    if (!probe_copy_wstr(name, nname, MAX_NAME_CHARS_KB3 + 1, &err) || nname.empty()) {
+        tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
+    if (!sslot || !sslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return nullptr;
+    }
+    std::u16string key = fold_ascii_lower(nname);
+    if (sslot->repo->notifications.find(key) == sslot->repo->notifications.end()) {
+        if (sslot->repo->notifications.size() >= MAX_NOTIFIES_PER_REPO) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return nullptr;
+        }
+        sslot->repo->notifications.emplace(key, 0ULL);
+    }
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_notify_handles, MAX_NOTIFY_HANDLES_KB3, slot, gen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    g_notify_handles[slot].repo = sslot->repo;
+    g_notify_handles[slot].name_key = std::move(key);
+    return encode_handle(TAG_NOTIFY_KB3, gen, slot);
+}
+
+static WINAPI BOOL tt_CloseStateChangeNotification(HANDLE notify)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->active = false;
+    slot->repo.reset();
+    slot->name_key.clear();
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SubscribeStateChangeNotification(HANDLE notify, void *callback,
+                                                       void *context, HANDLE *subscription)
+{
+    if (!subscription || !callback) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(subscription, sizeof(HANDLE))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (!probe_read(callback, 1)) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *nslot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
+    if (!nslot || !nslot->repo) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    auto repo = nslot->repo;
+    auto nkey = nslot->name_key;
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_sub_handles, MAX_SUB_HANDLES_KB3, slot, gen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return FALSE;
+    }
+    g_sub_handles[slot].repo = std::move(repo);
+    g_sub_handles[slot].name_key = std::move(nkey);
+    g_sub_handles[slot].callback = (STATE_CHANGE_CALLBACK_KB3)callback;
+    g_sub_handles[slot].context = context;
+    HANDLE sh = encode_handle(TAG_SUB_KB3, gen, slot);
+    memcpy(subscription, &sh, sizeof(sh));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_UnsubscribeStateChangeNotification(HANDLE subscription)
+{
+    std::lock_guard<std::mutex> lk(g_state_mu);
+    auto *slot = lookup_slot_locked(g_sub_handles, subscription, TAG_SUB_KB3);
+    if (!slot) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    slot->active = false;
+    slot->repo.reset();
+    slot->name_key.clear();
+    slot->callback = nullptr;
+    slot->context = nullptr;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
+{
+    std::vector<std::pair<STATE_CHANGE_CALLBACK_KB3, void *>> callbacks;
+    {
+        std::lock_guard<std::mutex> lk(g_state_mu);
+        auto *nslot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
+        if (!nslot || !nslot->repo) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        nslot->repo->notifications[nslot->name_key]++;
+        for (const auto &sub : g_sub_handles) {
+            if (sub.active && sub.repo == nslot->repo && sub.name_key == nslot->name_key && sub.callback) {
+                callbacks.emplace_back(sub.callback, sub.context);
+            }
+        }
+    }
+    /* Invoke guest callbacks outside the mutex to prevent re-entrancy deadlocks */
+    for (const auto &cb : callbacks) {
+        cb.first(cb.second);
+    }
+    return TRUE;
+}
+
+/* =========================================================================
+ * GROUP 2: Bem — Brokered Extension Manager (5 exports, bemapiset.h ABI)
+ * ========================================================================= */
+
+typedef void (WINAPI *BEM_FREE_CB_KB3)(void *interface_instance);
+
+constexpr size_t MAX_BEM_REFS_KB3      = 1024;
+constexpr size_t MAX_BEM_CONTRACTS_KB3 = 512;
+
+struct BemRefTarget {
+    GUID iid = {};
+    void *iface = nullptr;
+    BEM_FREE_CB_KB3 free_cb = nullptr;
+    uint32_t refs = 1;
+};
+
+struct BemRefSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::shared_ptr<BemRefTarget> target;
+};
+
+struct BemContractSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    std::u16string dll_path;
+    GUID extension_id = {};
+    const void *contract_desc = nullptr;
+    void *host_contract = nullptr;
+};
+
+static std::mutex g_bem_mu;
+static std::vector<BemRefSlot>      g_bem_refs;
+static std::vector<BemContractSlot> g_bem_contracts;
+
+static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_instance,
+                                            BEM_FREE_CB_KB3 free_callback, void **reference)
+{
+    SaveLastError save_le;
+    if (!reference) return HR_E_POINTER_KB3;
+    if (!probe_write(reference, sizeof(void *))) return HR_E_POINTER_KB3;
+    void *zero = nullptr;
+    memcpy(reference, &zero, sizeof(zero));
+    if (!iid || !interface_instance) return HR_E_INVALID_KB3;
+    GUID gid = {};
+    if (!probe_read_val(iid, &gid)) return HR_E_POINTER_KB3;
+    if (free_callback && !probe_read((const void *)free_callback, 1)) return HR_E_POINTER_KB3;
+
+    std::lock_guard<std::mutex> lk(g_bem_mu);
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_bem_refs, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    auto target = std::make_shared<BemRefTarget>();
+    target->iid = gid;
+    target->iface = interface_instance;
+    target->free_cb = free_callback;
+    target->refs = 1;
+    g_bem_refs[slot].target = std::move(target);
+    void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
+    memcpy(reference, &h, sizeof(h));
+    return HR_OK_KB3;
+}
+
+static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_reference)
+{
+    SaveLastError save_le;
+    if (!copied_reference) return HR_E_POINTER_KB3;
+    if (!probe_write(copied_reference, sizeof(void *))) return HR_E_POINTER_KB3;
+    void *zero = nullptr;
+    memcpy(copied_reference, &zero, sizeof(zero));
+    if (!reference) return HR_E_INVALID_KB3;
+
+    std::lock_guard<std::mutex> lk(g_bem_mu);
+    auto *src = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
+    if (!src || !src->target) return HR_E_INVALID_KB3;
+    auto target = src->target;
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_bem_refs, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    target->refs++;
+    g_bem_refs[slot].target = std::move(target);
+    void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
+    memcpy(copied_reference, &h, sizeof(h));
+    return HR_OK_KB3;
+}
+
+static WINAPI void tt_BemFreeReference(void *reference)
+{
+    SaveLastError save_le;
+    if (!reference) return;
+    BEM_FREE_CB_KB3 cb = nullptr;
+    void *iface = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_bem_mu);
+        auto *slot = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
+        if (!slot) return;
+        auto target = std::move(slot->target);
+        slot->active = false;
+        if (target && target->refs > 0) {
+            target->refs--;
+            if (target->refs == 0 && target->free_cb) {
+                cb = target->free_cb;
+                iface = target->iface;
+            }
+        }
+    }
+    if (cb) cb(iface);
+}
+
+static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID *extension_id,
+                                               const void *contract_desc, void *host_contract,
+                                               void **contract)
+{
+    SaveLastError save_le;
+    if (!contract) return HR_E_POINTER_KB3;
+    if (!probe_write(contract, sizeof(void *))) return HR_E_POINTER_KB3;
+    void *zero = nullptr;
+    memcpy(contract, &zero, sizeof(zero));
+    if (!dll_path || !extension_id || !contract_desc) return HR_E_INVALID_KB3;
+
+    std::u16string path;
+    DWORD err = 0;
+    if (!probe_copy_wstr(dll_path, path, 4096, &err))
+        return err == ERR_NOACCESS_KB3 ? HR_E_POINTER_KB3 : HR_E_INVALID_KB3;
+    if (path.empty()) return HR_E_INVALID_KB3;
+    GUID eid = {};
+    if (!probe_read_val(extension_id, &eid)) return HR_E_POINTER_KB3;
+    if (!probe_read(contract_desc, sizeof(DWORD))) return HR_E_POINTER_KB3;
+
+    std::lock_guard<std::mutex> lk(g_bem_mu);
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_bem_contracts, MAX_BEM_CONTRACTS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
+    g_bem_contracts[slot].dll_path = std::move(path);
+    g_bem_contracts[slot].extension_id = eid;
+    g_bem_contracts[slot].contract_desc = contract_desc;
+    g_bem_contracts[slot].host_contract = host_contract;
+    void *h = (void *)encode_handle(TAG_BEM_CTR_KB3, gen, slot);
+    memcpy(contract, &h, sizeof(h));
+    return HR_OK_KB3;
+}
+
+static WINAPI void tt_BemFreeContract(void *contract)
+{
+    SaveLastError save_le;
+    if (!contract) return;
+    std::lock_guard<std::mutex> lk(g_bem_mu);
+    auto *slot = lookup_slot_locked(g_bem_contracts, (HANDLE)contract, TAG_BEM_CTR_KB3);
+    if (!slot) return;
+    slot->active = false;
+    slot->dll_path.clear();
+    slot->contract_desc = nullptr;
+    slot->host_contract = nullptr;
+}
+
+/* =========================================================================
+ * GROUP 3: Stm — Chunked Stream Buffer (8 exports, 100% guest-heap backed!)
+ * ========================================================================= */
+
+constexpr ULONG STM_MAGIC_KB3         = 0x53544D31u; /* 'STM1' */
+constexpr ULONG STM_FLAG_EXT_FLAT_KB3 = 0x00000001u;
+constexpr ULONG STM_DEF_CHUNK_KB3     = 4096u;
+constexpr ULONG STM_MAX_CHUNK_KB3     = 16u * 1024u * 1024u;
+constexpr ULONG STM_MAX_STREAM_KB3    = 64u * 1024u * 1024u;
+constexpr ULONG STM_MAX_WALK_KB3      = 4096u;
+
+struct STM_CHUNK_KB3 {
+    STM_CHUNK_KB3 *Next;      /* guest heap pointer (tt_heap_alloc) */
+    ULONG          Capacity;
+    ULONG          Used;
+    ULONG          Reserved;  /* keeps payload 8-byte aligned on both i386 & x64 */
+};
+
+struct STM_STREAM_KB3 {
+    ULONG          Magic;
+    ULONG          TotalSize;
+    ULONG          ChunkSize;
+    ULONG          MaxSize;
+    STM_CHUNK_KB3 *Head;       /* guest heap pointer */
+    STM_CHUNK_KB3 *Tail;       /* guest heap pointer */
+    void          *FlatBuffer; /* caller-owned or guest heap pointer */
+    ULONG          FlatSize;
+    ULONG          Flags;
+};
+
+static inline uint8_t *stm_chunk_data(STM_CHUNK_KB3 *c)
+{
+    return (uint8_t *)(c + 1);
+}
+
+static bool stm_validate(STM_STREAM_KB3 *s, NTSTATUS *st_out)
+{
+    if (!s) {
+        *st_out = ST_INVALID_PARAM_KB3;
+        return false;
+    }
+    if (!probe_write(s, sizeof(*s))) {
+        *st_out = ST_ACCESS_VIOLATION_KB3;
+        return false;
+    }
+    if (s->Magic != STM_MAGIC_KB3) {
+        *st_out = ST_INVALID_PARAM_KB3;
+        return false;
+    }
+    return true;
+}
+
+static STM_CHUNK_KB3 *stm_alloc_chunk(ULONG payload_cap)
+{
+    if (payload_cap > STM_MAX_STREAM_KB3) return nullptr;
+    size_t alloc_sz = sizeof(STM_CHUNK_KB3) + (size_t)payload_cap;
+    STM_CHUNK_KB3 *c = (STM_CHUNK_KB3 *)tt_heap_alloc(alloc_sz, true);
+    if (!c) return nullptr;
+    c->Next = nullptr;
+    c->Capacity = payload_cap;
+    c->Used = 0;
+    c->Reserved = 0;
+    return c;
+}
+
+static void stm_free_chunks(STM_CHUNK_KB3 *head)
+{
+    STM_CHUNK_KB3 *cur = head;
+    for (ULONG i = 0; cur && i < STM_MAX_WALK_KB3; i++) {
+        STM_CHUNK_KB3 hdr = {};
+        if (!probe_read_val(cur, &hdr)) break;
+        STM_CHUNK_KB3 *next = hdr.Next;
+        tt_heap_free_checked(cur);
+        if (next == cur) break;
+        cur = next;
+    }
+}
+
+static bool stm_copy_out(const STM_STREAM_KB3 *s, uint8_t *dst, ULONG dst_cap)
+{
+    if (s->TotalSize > dst_cap) return false;
+    ULONG copied = 0;
+    if (s->FlatBuffer && s->FlatSize > 0 && !s->Head) {
+        ULONG n = std::min(s->TotalSize, s->FlatSize);
+        if (n > 0) {
+            if (!probe_read(s->FlatBuffer, n)) return false;
+            memcpy(dst, s->FlatBuffer, n);
+            copied += n;
+        }
+    } else if (s->FlatBuffer && s->FlatSize > 0 && s->Head) {
+        /* Prefix data in FlatBuffer (filled up to FlatSize before spilling to chunks) */
+        ULONG n = std::min(s->TotalSize, s->FlatSize);
+        if (n > 0) {
+            if (!probe_read(s->FlatBuffer, n)) return false;
+            memcpy(dst, s->FlatBuffer, n);
+            copied += n;
+        }
+    }
+    STM_CHUNK_KB3 *cur = s->Head;
+    for (ULONG i = 0; cur && copied < s->TotalSize && i < STM_MAX_WALK_KB3; i++) {
+        STM_CHUNK_KB3 hdr = {};
+        if (!probe_read_val(cur, &hdr)) return false;
+        ULONG take = std::min(hdr.Used, s->TotalSize - copied);
+        if (take > 0) {
+            const uint8_t *src = stm_chunk_data(cur);
+            if (!probe_read(src, take)) return false;
+            memcpy(dst + copied, src, take);
+            copied += take;
+        }
+        cur = hdr.Next;
+    }
+    return copied == s->TotalSize;
+}
+
+static void *stm_reserve_impl(STM_STREAM_KB3 *s, ULONG size, ULONG alignment, NTSTATUS *st_out)
+{
+    *st_out = ST_OK_KB3;
+    ULONG align = 1u;
+    if (alignment > 1u) {
+        if ((alignment & (alignment - 1u)) != 0 || alignment > 64u) {
+            *st_out = ST_INVALID_PARAM_KB3;
+            return nullptr;
+        }
+        align = alignment;
+    }
+    ULONG max_sz = (s->MaxSize && s->MaxSize <= STM_MAX_STREAM_KB3) ? s->MaxSize : STM_MAX_STREAM_KB3;
+    uint64_t pad = (align - (s->TotalSize % align)) % align;
+    uint64_t need_total = (uint64_t)s->TotalSize + pad + (uint64_t)size;
+    if (need_total > (uint64_t)max_sz) {
+        *st_out = ST_BUFFER_OVERFLOW_KB3;
+        return nullptr;
+    }
+
+    /* Fast path: fits directly inside FlatBuffer when no chunks have been spilled yet */
+    if (!s->Head && s->FlatBuffer && need_total <= (uint64_t)s->FlatSize) {
+        uint8_t *base = (uint8_t *)s->FlatBuffer;
+        if (pad > 0) {
+            if (!probe_write(base + s->TotalSize, (size_t)pad)) {
+                *st_out = ST_ACCESS_VIOLATION_KB3;
+                return nullptr;
+            }
+            memset(base + s->TotalSize, 0, (size_t)pad);
+        }
+        void *ret = base + s->TotalSize + pad;
+        if (size > 0 && !probe_write(ret, size)) {
+            *st_out = ST_ACCESS_VIOLATION_KB3;
+            return nullptr;
+        }
+        s->TotalSize = (ULONG)need_total;
+        return ret;
+    }
+
+    /* If we have partial data in FlatBuffer and need to spill into chunks, migrate FlatBuffer prefix
+     * into a chunk so chunk-stream accounting stays exact (TotalSize == sum(chunk.Used)). */
+    if (!s->Head && s->FlatBuffer && s->TotalSize > 0) {
+        ULONG cap = std::max(s->ChunkSize ? s->ChunkSize : STM_DEF_CHUNK_KB3, s->TotalSize);
+        STM_CHUNK_KB3 *first = stm_alloc_chunk(cap);
+        if (!first) {
+            *st_out = ST_INSUFFICIENT_RES_KB3;
+            return nullptr;
+        }
+        if (!probe_read(s->FlatBuffer, s->TotalSize)) {
+            tt_heap_free(first);
+            *st_out = ST_ACCESS_VIOLATION_KB3;
+            return nullptr;
+        }
+        memcpy(stm_chunk_data(first), s->FlatBuffer, s->TotalSize);
+        first->Used = s->TotalSize;
+        s->Head = s->Tail = first;
+        if (!(s->Flags & STM_FLAG_EXT_FLAT_KB3)) tt_heap_free_checked(s->FlatBuffer);
+        s->FlatBuffer = nullptr;
+        s->FlatSize = 0;
+        s->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    } else if (!s->Head && s->FlatBuffer && s->TotalSize == 0) {
+        if (!(s->Flags & STM_FLAG_EXT_FLAT_KB3)) tt_heap_free_checked(s->FlatBuffer);
+        s->FlatBuffer = nullptr;
+        s->FlatSize = 0;
+        s->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    }
+
+    /* Check if tail chunk has room for pad + size */
+    if (s->Tail) {
+        STM_CHUNK_KB3 hdr = {};
+        if (!probe_write(s->Tail, sizeof(STM_CHUNK_KB3)) || !probe_read_val(s->Tail, &hdr)) {
+            *st_out = ST_ACCESS_VIOLATION_KB3;
+            return nullptr;
+        }
+        if (hdr.Capacity > STM_MAX_STREAM_KB3 || hdr.Used > hdr.Capacity) {
+            *st_out = ST_INVALID_PARAM_KB3;
+            return nullptr;
+        }
+        uint64_t rem = (uint64_t)(hdr.Capacity - hdr.Used);
+        if (pad + (uint64_t)size <= rem) {
+            uint8_t *dst = stm_chunk_data(s->Tail) + hdr.Used;
+            if (pad + (uint64_t)size > 0 && !probe_write(dst, (size_t)(pad + size))) {
+                *st_out = ST_ACCESS_VIOLATION_KB3;
+                return nullptr;
+            }
+            if (pad > 0) memset(dst, 0, (size_t)pad);
+            void *ret = dst + pad;
+            s->Tail->Used = (ULONG)(hdr.Used + pad + size);
+            s->TotalSize = (ULONG)need_total;
+            return ret;
+        }
+    }
+
+    /* Allocate new chunk big enough for pad + size */
+    ULONG def_chunk = s->ChunkSize ? s->ChunkSize : STM_DEF_CHUNK_KB3;
+    ULONG need_chunk = (ULONG)(pad + size);
+    ULONG cap = std::max(def_chunk, need_chunk);
+    if (cap > STM_MAX_STREAM_KB3) cap = need_chunk;
+    STM_CHUNK_KB3 *nc = stm_alloc_chunk(cap);
+    if (!nc) {
+        *st_out = ST_INSUFFICIENT_RES_KB3;
+        return nullptr;
+    }
+    if (pad > 0) memset(stm_chunk_data(nc), 0, (size_t)pad);
+    void *ret = stm_chunk_data(nc) + pad;
+    nc->Used = (ULONG)(pad + size);
+    if (!s->Head) {
+        s->Head = s->Tail = nc;
+    } else {
+        s->Tail->Next = nc;
+        s->Tail = nc;
+    }
+    s->TotalSize = (ULONG)need_total;
+    return ret;
+}
+
+static WINAPI NTSTATUS tt_StmInitialize(STM_STREAM_KB3 *stream, void *flat_buf,
+                                        ULONG flat_size, ULONG chunk_size, ULONG max_size)
+{
+    SaveLastError save_le;
+    if (!stream) return ST_INVALID_PARAM_KB3;
+    if (!probe_write(stream, sizeof(*stream))) return ST_ACCESS_VIOLATION_KB3;
+    if (flat_buf && flat_size > 0 && !probe_write(flat_buf, flat_size)) return ST_ACCESS_VIOLATION_KB3;
+    if (!flat_buf && flat_size > 0) return ST_INVALID_PARAM_KB3;
+
+    ULONG cs = chunk_size ? std::min(chunk_size, STM_MAX_CHUNK_KB3) : STM_DEF_CHUNK_KB3;
+    ULONG ms = max_size ? std::min(max_size, STM_MAX_STREAM_KB3) : STM_MAX_STREAM_KB3;
+    STM_STREAM_KB3 init = {};
+    init.Magic      = STM_MAGIC_KB3;
+    init.TotalSize  = 0;
+    init.ChunkSize  = cs;
+    init.MaxSize    = ms;
+    init.Head       = nullptr;
+    init.Tail       = nullptr;
+    init.FlatBuffer = (flat_buf && flat_size > 0) ? flat_buf : nullptr;
+    init.FlatSize   = (flat_buf && flat_size > 0) ? flat_size : 0;
+    init.Flags      = (flat_buf && flat_size > 0) ? STM_FLAG_EXT_FLAT_KB3 : 0;
+    memcpy(stream, &init, sizeof(init));
+    return ST_OK_KB3;
+}
+
+static WINAPI void tt_StmDeinitialize(STM_STREAM_KB3 *stream)
+{
+    SaveLastError save_le;
+    NTSTATUS st = 0;
+    if (!stm_validate(stream, &st)) return;
+    stm_free_chunks(stream->Head);
+    if (stream->FlatBuffer && !(stream->Flags & STM_FLAG_EXT_FLAT_KB3)) {
+        tt_heap_free_checked(stream->FlatBuffer);
+    }
+    memset(stream, 0, sizeof(*stream));
+}
+
+static WINAPI void *tt_StmAllocateFlat(STM_STREAM_KB3 *stream, ULONG size)
+{
+    NTSTATUS st = 0;
+    if (!stm_validate(stream, &st)) {
+        tt_set_last_error(st == ST_ACCESS_VIOLATION_KB3 ? ERR_NOACCESS_KB3 : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    ULONG max_sz = (stream->MaxSize && stream->MaxSize <= STM_MAX_STREAM_KB3) ? stream->MaxSize : STM_MAX_STREAM_KB3;
+    if (size > max_sz) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    size_t alloc_sz = size ? (size_t)size : 1u;
+    void *flat = tt_heap_alloc(alloc_sz, true);
+    if (!flat) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    if (stream->TotalSize > 0 && size >= stream->TotalSize) {
+        if (!stm_copy_out(stream, (uint8_t *)flat, size)) {
+            tt_heap_free(flat);
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return nullptr;
+        }
+        stm_free_chunks(stream->Head);
+        stream->Head = stream->Tail = nullptr;
+    } else if (stream->TotalSize == 0) {
+        stm_free_chunks(stream->Head);
+        stream->Head = stream->Tail = nullptr;
+    } else {
+        /* Requested flat size smaller than existing stream data */
+        tt_heap_free(flat);
+        tt_set_last_error(ERR_INSUFFICIENT_BUFFER_KB3);
+        return nullptr;
+    }
+    if (stream->FlatBuffer && !(stream->Flags & STM_FLAG_EXT_FLAT_KB3)) {
+        tt_heap_free_checked(stream->FlatBuffer);
+    }
+    stream->FlatBuffer = flat;
+    stream->FlatSize = size;
+    stream->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    return flat;
+}
+
+static WINAPI void *tt_StmReserve(STM_STREAM_KB3 *stream, ULONG size, ULONG alignment)
+{
+    NTSTATUS st = 0;
+    if (!stm_validate(stream, &st)) {
+        tt_set_last_error(st == ST_ACCESS_VIOLATION_KB3 ? ERR_NOACCESS_KB3 : ERR_INVALID_PARAMETER_KB3);
+        return nullptr;
+    }
+    void *p = stm_reserve_impl(stream, size, alignment, &st);
+    if (!p) {
+        DWORD err = ERR_OUTOFMEMORY_KB3;
+        if (st == ST_INVALID_PARAM_KB3) err = ERR_INVALID_PARAMETER_KB3;
+        else if (st == ST_ACCESS_VIOLATION_KB3) err = ERR_NOACCESS_KB3;
+        else if (st == ST_BUFFER_OVERFLOW_KB3) err = ERR_INSUFFICIENT_BUFFER_KB3;
+        tt_set_last_error(err);
+    }
+    return p;
+}
+
+static WINAPI NTSTATUS tt_StmWrite(STM_STREAM_KB3 *stream, const void *data, ULONG size)
+{
+    SaveLastError save_le;
+    NTSTATUS st = 0;
+    if (!stm_validate(stream, &st)) return st;
+    if (size == 0) return ST_OK_KB3;
+    if (!data) return ST_INVALID_PARAM_KB3;
+    if (!probe_read(data, size)) return ST_ACCESS_VIOLATION_KB3;
+    void *dst = stm_reserve_impl(stream, size, 1u, &st);
+    if (!dst) return st;
+    memcpy(dst, data, size);
+    return ST_OK_KB3;
+}
+
+static WINAPI NTSTATUS tt_StmCoalesceChunks(STM_STREAM_KB3 *stream, void *dest_buf, ULONG dest_size)
+{
+    SaveLastError save_le;
+    NTSTATUS st = 0;
+    if (!stm_validate(stream, &st)) return st;
+
+    if (dest_buf) {
+        if (dest_size < stream->TotalSize) return ST_BUFFER_TOO_SMALL_KB3;
+        if (stream->TotalSize > 0) {
+            if (!probe_write(dest_buf, stream->TotalSize)) return ST_ACCESS_VIOLATION_KB3;
+            if (!stm_copy_out(stream, (uint8_t *)dest_buf, dest_size)) return ST_ACCESS_VIOLATION_KB3;
+        }
+        return ST_OK_KB3;
+    }
+
+    /* Internal coalesce into a single guest-heap FlatBuffer */
+    if (!stream->Head) return ST_OK_KB3;
+    size_t alloc_sz = stream->TotalSize ? (size_t)stream->TotalSize : 1u;
+    void *flat = tt_heap_alloc(alloc_sz, true);
+    if (!flat) return ST_INSUFFICIENT_RES_KB3;
+    if (stream->TotalSize > 0 && !stm_copy_out(stream, (uint8_t *)flat, stream->TotalSize)) {
+        tt_heap_free(flat);
+        return ST_ACCESS_VIOLATION_KB3;
+    }
+    stm_free_chunks(stream->Head);
+    stream->Head = stream->Tail = nullptr;
+    if (stream->FlatBuffer && !(stream->Flags & STM_FLAG_EXT_FLAT_KB3)) {
+        tt_heap_free_checked(stream->FlatBuffer);
+    }
+    stream->FlatBuffer = flat;
+    stream->FlatSize = stream->TotalSize;
+    stream->Flags &= ~STM_FLAG_EXT_FLAT_KB3;
+    return ST_OK_KB3;
+}
+
+static WINAPI NTSTATUS tt_StmReduceSize(STM_STREAM_KB3 *stream, ULONG new_size)
+{
+    SaveLastError save_le;
+    NTSTATUS st = 0;
+    if (!stm_validate(stream, &st)) return st;
+    if (new_size > stream->TotalSize) return ST_INVALID_PARAM_KB3;
+    if (new_size == stream->TotalSize) return ST_OK_KB3;
+
+    if (!stream->Head) {
+        stream->TotalSize = new_size;
+        return ST_OK_KB3;
+    }
+
+    ULONG keep = new_size;
+    STM_CHUNK_KB3 *cur = stream->Head;
+    STM_CHUNK_KB3 *new_tail = nullptr;
+    STM_CHUNK_KB3 *to_free = nullptr;
+    for (ULONG i = 0; cur && i < STM_MAX_WALK_KB3; i++) {
+        STM_CHUNK_KB3 hdr = {};
+        if (!probe_read_val(cur, &hdr)) return ST_ACCESS_VIOLATION_KB3;
+        if (keep == 0) {
+            to_free = cur;
+            break;
+        }
+        if (hdr.Used >= keep) {
+            if (!probe_write(cur, sizeof(STM_CHUNK_KB3))) return ST_ACCESS_VIOLATION_KB3;
+            cur->Used = keep;
+            to_free = hdr.Next;
+            cur->Next = nullptr;
+            new_tail = cur;
+            keep = 0;
+            break;
+        }
+        keep -= hdr.Used;
+        new_tail = cur;
+        cur = hdr.Next;
+    }
+    if (!new_tail) {
+        stream->Head = stream->Tail = nullptr;
+    } else {
+        stream->Tail = new_tail;
+    }
+    stm_free_chunks(to_free);
+    stream->TotalSize = new_size;
+    return ST_OK_KB3;
+}
+
+static WINAPI NTSTATUS tt_StmAlignSize(STM_STREAM_KB3 *stream)
+{
+    SaveLastError save_le;
+    NTSTATUS st = 0;
+    if (!stm_validate(stream, &st)) return st;
+    ULONG rem = stream->TotalSize & 7u;
+    if (rem == 0) return ST_OK_KB3;
+    ULONG pad = 8u - rem;
+    void *p = stm_reserve_impl(stream, pad, 1u, &st);
+    if (!p) return st;
+    memset(p, 0, pad);
+    return ST_OK_KB3;
+}
+
+/* =========================================================================
+ * GROUP 4: Quirks — AppCompat Feature Flags (8 exports)
+ * ========================================================================= */
+
+static WINAPI LONG tt_QuirkGetData(ULONG quirk_id, void *out_data)
+{
+    SaveLastError save_le;
+    (void)quirk_id;
+    if (!out_data) return (LONG)ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(out_data, sizeof(DWORD))) return (LONG)ERR_NOACCESS_KB3;
+    DWORD zero = 0;
+    memcpy(out_data, &zero, sizeof(zero));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_QuirkGetData2(const void *quirk_desc, void *out_data)
+{
+    SaveLastError save_le;
+    if (!quirk_desc || !out_data) return (LONG)ERR_INVALID_PARAMETER_KB3;
+    if (!probe_read(quirk_desc, sizeof(DWORD))) return (LONG)ERR_NOACCESS_KB3;
+    if (!probe_write(out_data, sizeof(DWORD))) return (LONG)ERR_NOACCESS_KB3;
+    DWORD zero = 0;
+    memcpy(out_data, &zero, sizeof(zero));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_QuirkIsEnabled2(ULONG_PTR quirk_id, const void *context, BOOL *enabled_out)
+{
+    (void)quirk_id;
+    if (context && !probe_read(context, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    if (enabled_out) {
+        if (!probe_write(enabled_out, sizeof(BOOL))) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
+        BOOL no = FALSE;
+        memcpy(enabled_out, &no, sizeof(no));
+    }
+    return FALSE;
+}
+
+static WINAPI LONG tt_QuirkIsEnabledForProcess(HANDLE process, ULONG_PTR quirk_id, BOOL *enabled)
+{
+    SaveLastError save_le;
+    (void)quirk_id;
+    if (!enabled) return (LONG)ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
+    if (process && process != (HANDLE)(intptr_t)-1) {
+        tt_object *o = tt_handle_get(process, TT_OBJ_PROCESS);
+        if (!o) return (LONG)ERR_INVALID_HANDLE_KB3;
+        tt_object_release(o);
+    }
+    BOOL no = FALSE;
+    memcpy(enabled, &no, sizeof(no));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_QuirkIsEnabledForPackage(const WCHAR *pkg_full_name, ULONG_PTR quirk_id,
+                                               ULONG flags, BOOL *enabled)
+{
+    SaveLastError save_le;
+    (void)quirk_id; (void)flags;
+    if (!enabled) return (LONG)ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
+    std::u16string pfn;
+    DWORD err = 0;
+    if (!probe_copy_wstr(pkg_full_name, pfn, 256, &err) || pfn.empty())
+        return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
+    BOOL no = FALSE;
+    memcpy(enabled, &no, sizeof(no));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_QuirkIsEnabledForPackage2(HANDLE user_token, const WCHAR *pkg_full_name,
+                                                const WCHAR *app_name, ULONG_PTR quirk_id,
+                                                ULONG flags, BOOL *enabled)
+{
+    SaveLastError save_le;
+    (void)user_token; (void)quirk_id; (void)flags;
+    if (!enabled) return (LONG)ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
+    std::u16string pfn;
+    DWORD err = 0;
+    if (!probe_copy_wstr(pkg_full_name, pfn, 256, &err) || pfn.empty())
+        return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
+    if (app_name) {
+        std::u16string an;
+        if (!probe_copy_wstr(app_name, an, 256, &err)) return (LONG)err;
+    }
+    BOOL no = FALSE;
+    memcpy(enabled, &no, sizeof(no));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_QuirkIsEnabledForPackage3(HANDLE user_token, const WCHAR *pkg_full_name,
+                                                ULONG_PTR quirk_id, ULONG flags, BOOL *enabled)
+{
+    SaveLastError save_le;
+    (void)user_token; (void)quirk_id; (void)flags;
+    if (!enabled) return (LONG)ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
+    std::u16string pfn;
+    DWORD err = 0;
+    if (!probe_copy_wstr(pkg_full_name, pfn, 256, &err) || pfn.empty())
+        return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
+    BOOL no = FALSE;
+    memcpy(enabled, &no, sizeof(no));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_QuirkIsEnabledForPackage4(HANDLE user_token, const WCHAR *pkg_full_name,
+                                                const void *quirk_info, ULONG flags, BOOL *enabled)
+{
+    SaveLastError save_le;
+    (void)user_token; (void)flags;
+    if (!enabled) return (LONG)ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(enabled, sizeof(BOOL))) return (LONG)ERR_NOACCESS_KB3;
+    std::u16string pfn;
+    DWORD err = 0;
+    if (!probe_copy_wstr(pkg_full_name, pfn, 256, &err) || pfn.empty())
+        return (LONG)(err ? err : ERR_INVALID_PARAMETER_KB3);
+    if (quirk_info && !probe_read(quirk_info, sizeof(DWORD)))
+        return (LONG)ERR_NOACCESS_KB3;
+    BOOL no = FALSE;
+    memcpy(enabled, &no, sizeof(no));
+    return ERROR_SUCCESS;
+}
+
+/* =========================================================================
+ * GROUP 5: Group Policy Internal (22 exports, userenv.h / gpapi ABI)
+ * ========================================================================= */
+
+constexpr size_t MAX_GP_CRITSECS_KB3  = 256;
+constexpr size_t MAX_GP_NOTIFIES_KB3  = 256;
+constexpr size_t MAX_GP_SYNCSIDS_KB3  = 128;
+constexpr size_t MAX_GPO_FREE_WALK    = 256;
+
+struct GROUP_POLICY_OBJECTA_KB3 {
+    DWORD  dwOptions;
+    DWORD  dwVersion;
+    char  *lpDSPath;
+    char  *lpFileSysPath;
+    char  *lpDisplayName;
+    char   szGPOName[50];
+    DWORD  GPOLink;
+    intptr_t lParam;
+    GROUP_POLICY_OBJECTA_KB3 *pNext;
+    GROUP_POLICY_OBJECTA_KB3 *pPrev;
+    char  *lpExtensions;
+    intptr_t lParam2;
+    char  *lpLink;
+};
+
+struct GROUP_POLICY_OBJECTW_KB3 {
+    DWORD  dwOptions;
+    DWORD  dwVersion;
+    WCHAR *lpDSPath;
+    WCHAR *lpFileSysPath;
+    WCHAR *lpDisplayName;
+    WCHAR  szGPOName[50];
+    DWORD  GPOLink;
+    intptr_t lParam;
+    GROUP_POLICY_OBJECTW_KB3 *pNext;
+    GROUP_POLICY_OBJECTW_KB3 *pPrev;
+    WCHAR *lpExtensions;
+    intptr_t lParam2;
+    WCHAR *lpLink;
+};
+
+struct POLICY_REFRESH_INFO_KB3 {
+    DWORD Reason;
+    DWORD Mode;
+};
+
+struct GpCritSecSlot {
+    bool active = false;
+    uint16_t gen = 0;
+    bool machine = false;
+    uint64_t owner_serial = 0;
+};
+
+struct GpNotifyEntry {
+    HANDLE ev = nullptr;
+    bool machine = false;
+};
+
+static std::mutex g_gp_mu;
+static std::condition_variable g_gp_cs_cv;
+static uint64_t g_gp_owner[2] = { 0, 0 }; /* [0] = user, [1] = machine */
+static uint32_t g_gp_depth[2] = { 0, 0 };
+static std::vector<GpCritSecSlot> g_gp_critsecs;
+static std::vector<GpNotifyEntry> g_gp_notifies;
+static std::unordered_map<std::u16string, bool> g_gp_force_sync;
+static std::deque<std::u16string> g_gp_force_sync_order;
+
+static void signal_gp_events(bool machine)
+{
+    std::vector<HANDLE> targets;
+    {
+        std::lock_guard<std::mutex> lk(g_gp_mu);
+        for (const auto &e : g_gp_notifies) {
+            if (e.machine == machine) targets.push_back(e.ev);
+        }
+    }
+    for (HANDLE ev : targets) {
+        tt_object *o = tt_handle_get(ev, TT_OBJ_EVENT);
+        if (o) {
+            tt_event_set(o);
+            tt_object_release(o);
+        }
+    }
+}
+
+static WINAPI DWORD tt_AreThereVisibleLogoffScriptsInternal(BOOL *visible)
+{
+    SaveLastError save_le;
+    if (!visible) return ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(visible, sizeof(BOOL))) return ERR_NOACCESS_KB3;
+    BOOL no = FALSE;
+    memcpy(visible, &no, sizeof(no));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_AreThereVisibleShutdownScriptsInternal(BOOL *visible)
+{
+    SaveLastError save_le;
+    if (!visible) return ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(visible, sizeof(BOOL))) return ERR_NOACCESS_KB3;
+    BOOL no = FALSE;
+    memcpy(visible, &no, sizeof(no));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI HANDLE tt_EnterCriticalPolicySectionInternal(BOOL machine)
+{
+    uint64_t me = tt_issuer();
+    if (me == 0) me = 1;
+    int idx = machine ? 1 : 0;
+    std::unique_lock<std::mutex> lk(g_gp_mu);
+    g_gp_cs_cv.wait(lk, [&]() {
+        return g_gp_depth[idx] == 0 || g_gp_owner[idx] == me;
+    });
+    uint16_t slot = 0, gen = 0;
+    if (!alloc_slot_locked(g_gp_critsecs, MAX_GP_CRITSECS_KB3, slot, gen)) {
+        tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+        return nullptr;
+    }
+    g_gp_owner[idx] = me;
+    g_gp_depth[idx]++;
+    g_gp_critsecs[slot].machine = (machine != FALSE);
+    g_gp_critsecs[slot].owner_serial = me;
+    return encode_handle(TAG_GP_CRITSEC_KB3, gen, slot);
+}
+
+static WINAPI BOOL tt_LeaveCriticalPolicySectionInternal(HANDLE section)
+{
+    uint64_t me = tt_issuer();
+    if (me == 0) me = 1;
+    bool notify = false;
+    {
+        std::lock_guard<std::mutex> lk(g_gp_mu);
+        auto *slot = lookup_slot_locked(g_gp_critsecs, section, TAG_GP_CRITSEC_KB3);
+        if (!slot) {
+            tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+            return FALSE;
+        }
+        int idx = slot->machine ? 1 : 0;
+        if (slot->owner_serial != me || g_gp_depth[idx] == 0 || g_gp_owner[idx] != me) {
+            tt_set_last_error(ERR_NOT_OWNER_KB3);
+            return FALSE;
+        }
+        g_gp_depth[idx]--;
+        if (g_gp_depth[idx] == 0) {
+            g_gp_owner[idx] = 0;
+            notify = true;
+        }
+        slot->active = false;
+        slot->owner_serial = 0;
+    }
+    if (notify) g_gp_cs_cv.notify_all();
+    return TRUE;
+}
+
+static WINAPI DWORD tt_ForceSyncFgPolicyInternal(const WCHAR *user_sid)
+{
+    SaveLastError save_le;
+    std::u16string key = u"MACHINE";
+    if (user_sid) {
+        DWORD err = 0;
+        if (!probe_copy_wstr(user_sid, key, 256, &err)) return err;
+        if (key.empty()) key = u"MACHINE";
+        else key = fold_ascii_lower(key);
+    }
+    std::lock_guard<std::mutex> lk(g_gp_mu);
+    if (g_gp_force_sync.find(key) == g_gp_force_sync.end()) {
+        if (g_gp_force_sync.size() >= MAX_GP_SYNCSIDS_KB3 && !g_gp_force_sync_order.empty()) {
+            g_gp_force_sync.erase(g_gp_force_sync_order.front());
+            g_gp_force_sync_order.pop_front();
+        }
+        g_gp_force_sync_order.push_back(key);
+    }
+    g_gp_force_sync[key] = true;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_FreeGPOListInternalA(void *gpo_list)
+{
+    if (!gpo_list) return TRUE;
+    GROUP_POLICY_OBJECTA_KB3 *cur = (GROUP_POLICY_OBJECTA_KB3 *)gpo_list;
+    for (size_t i = 0; cur && i < MAX_GPO_FREE_WALK; i++) {
+        GROUP_POLICY_OBJECTA_KB3 node = {};
+        if (!probe_read_val(cur, &node)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
+        if (node.lpDSPath)      tt_heap_free_checked(node.lpDSPath);
+        if (node.lpFileSysPath) tt_heap_free_checked(node.lpFileSysPath);
+        if (node.lpDisplayName) tt_heap_free_checked(node.lpDisplayName);
+        if (node.lpExtensions)  tt_heap_free_checked(node.lpExtensions);
+        if (node.lpLink)        tt_heap_free_checked(node.lpLink);
+        tt_heap_free_checked(cur);
+        if (node.pNext == cur) break;
+        cur = node.pNext;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_FreeGPOListInternalW(void *gpo_list)
+{
+    if (!gpo_list) return TRUE;
+    GROUP_POLICY_OBJECTW_KB3 *cur = (GROUP_POLICY_OBJECTW_KB3 *)gpo_list;
+    for (size_t i = 0; cur && i < MAX_GPO_FREE_WALK; i++) {
+        GROUP_POLICY_OBJECTW_KB3 node = {};
+        if (!probe_read_val(cur, &node)) {
+            tt_set_last_error(ERR_NOACCESS_KB3);
+            return FALSE;
+        }
+        if (node.lpDSPath)      tt_heap_free_checked(node.lpDSPath);
+        if (node.lpFileSysPath) tt_heap_free_checked(node.lpFileSysPath);
+        if (node.lpDisplayName) tt_heap_free_checked(node.lpDisplayName);
+        if (node.lpExtensions)  tt_heap_free_checked(node.lpExtensions);
+        if (node.lpLink)        tt_heap_free_checked(node.lpLink);
+        tt_heap_free_checked(cur);
+        if (node.pNext == cur) break;
+        cur = node.pNext;
+    }
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GenerateGPNotificationInternal(BOOL machine, const WCHAR *mgmt_product,
+                                                      DWORD mgmt_options)
+{
+    SaveLastError save_le;
+    (void)mgmt_options;
+    if (mgmt_product) {
+        std::u16string mp;
+        DWORD err = 0;
+        if (!probe_copy_wstr(mgmt_product, mp, 256, &err)) return err;
+    }
+    signal_gp_events(machine != FALSE);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_GetAppliedGPOListInternalA(DWORD flags, const char *machine_name,
+                                                  void *sid_user, const GUID *guid_ext,
+                                                  void **gpo_list)
+{
+    SaveLastError save_le;
+    (void)flags;
+    if (!guid_ext || !gpo_list) return ERR_INVALID_PARAMETER_KB3;
+    GUID gid = {};
+    if (!probe_read_val(guid_ext, &gid)) return ERR_NOACCESS_KB3;
+    if (!probe_write(gpo_list, sizeof(void *))) return ERR_NOACCESS_KB3;
+    if (machine_name) {
+        std::string mn;
+        DWORD err = 0;
+        if (!probe_copy_astr(machine_name, mn, 260, &err)) return err;
+    }
+    if (sid_user) {
+        std::u16string sid_str;
+        DWORD err = 0;
+        if (!probe_sid_to_u16(sid_user, sid_str, &err)) return err;
+    }
+    void *zero = nullptr;
+    memcpy(gpo_list, &zero, sizeof(zero));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_GetAppliedGPOListInternalW(DWORD flags, const WCHAR *machine_name,
+                                                  void *sid_user, const GUID *guid_ext,
+                                                  void **gpo_list)
+{
+    SaveLastError save_le;
+    (void)flags;
+    if (!guid_ext || !gpo_list) return ERR_INVALID_PARAMETER_KB3;
+    GUID gid = {};
+    if (!probe_read_val(guid_ext, &gid)) return ERR_NOACCESS_KB3;
+    if (!probe_write(gpo_list, sizeof(void *))) return ERR_NOACCESS_KB3;
+    if (machine_name) {
+        std::u16string mn;
+        DWORD err = 0;
+        if (!probe_copy_wstr(machine_name, mn, 260, &err)) return err;
+    }
+    if (sid_user) {
+        std::u16string sid_str;
+        DWORD err = 0;
+        if (!probe_sid_to_u16(sid_user, sid_str, &err)) return err;
+    }
+    void *zero = nullptr;
+    memcpy(gpo_list, &zero, sizeof(zero));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_GetGPOListInternalA(HANDLE token, const char *name, const char *host_name,
+                                          const char *computer_name, DWORD flags, void **gpo_list)
+{
+    (void)token; (void)flags;
+    if (!gpo_list) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(gpo_list, sizeof(void *))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    DWORD err = 0;
+    std::string tmp;
+    if (name && !probe_copy_astr(name, tmp, 260, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (host_name && !probe_copy_astr(host_name, tmp, 260, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (computer_name && !probe_copy_astr(computer_name, tmp, 260, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    void *zero = nullptr;
+    memcpy(gpo_list, &zero, sizeof(zero));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetGPOListInternalW(HANDLE token, const WCHAR *name, const WCHAR *host_name,
+                                          const WCHAR *computer_name, DWORD flags, void **gpo_list)
+{
+    (void)token; (void)flags;
+    if (!gpo_list) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
+        return FALSE;
+    }
+    if (!probe_write(gpo_list, sizeof(void *))) {
+        tt_set_last_error(ERR_NOACCESS_KB3);
+        return FALSE;
+    }
+    DWORD err = 0;
+    std::u16string tmp;
+    if (name && !probe_copy_wstr(name, tmp, 260, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (host_name && !probe_copy_wstr(host_name, tmp, 260, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (computer_name && !probe_copy_wstr(computer_name, tmp, 260, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    void *zero = nullptr;
+    memcpy(gpo_list, &zero, sizeof(zero));
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GetNextFgPolicyRefreshInfoInternal(const WCHAR *user_sid, void *info)
+{
+    SaveLastError save_le;
+    if (!info) return ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(info, sizeof(POLICY_REFRESH_INFO_KB3))) return ERR_NOACCESS_KB3;
+    std::u16string key = u"MACHINE";
+    if (user_sid) {
+        DWORD err = 0;
+        if (!probe_copy_wstr(user_sid, key, 256, &err)) return err;
+        if (key.empty()) key = u"MACHINE";
+        else key = fold_ascii_lower(key);
+    }
+    bool forced = false;
+    {
+        std::lock_guard<std::mutex> lk(g_gp_mu);
+        auto it = g_gp_force_sync.find(key);
+        if (it != g_gp_force_sync.end()) forced = it->second;
+    }
+    POLICY_REFRESH_INFO_KB3 out = {};
+    out.Reason = forced ? 4u /* GPReasonSyncForced */ : 0u;
+    out.Mode   = forced ? 1u /* GPModeSyncForeground */ : 0u;
+    memcpy(info, &out, sizeof(out));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_GetPreviousFgPolicyRefreshInfoInternal(const WCHAR *user_sid, void *info)
+{
+    SaveLastError save_le;
+    if (!info) return ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(info, sizeof(POLICY_REFRESH_INFO_KB3))) return ERR_NOACCESS_KB3;
+    if (user_sid) {
+        std::u16string tmp;
+        DWORD err = 0;
+        if (!probe_copy_wstr(user_sid, tmp, 256, &err)) return err;
+    }
+    POLICY_REFRESH_INFO_KB3 out = { 0u, 0u };
+    memcpy(info, &out, sizeof(out));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_HasPolicyForegroundProcessingCompletedInternal(BOOL machine, HANDLE user_token,
+                                                                       const WCHAR *user_sid,
+                                                                       BOOL *completed, DWORD *status)
+{
+    SaveLastError save_le;
+    (void)machine; (void)user_token;
+    if (!completed) return ERR_INVALID_PARAMETER_KB3;
+    if (!probe_write(completed, sizeof(BOOL))) return ERR_NOACCESS_KB3;
+    if (status && !probe_write(status, sizeof(DWORD))) return ERR_NOACCESS_KB3;
+    if (user_sid) {
+        std::u16string tmp;
+        DWORD err = 0;
+        if (!probe_copy_wstr(user_sid, tmp, 256, &err)) return err;
+    }
+    BOOL yes = TRUE;
+    memcpy(completed, &yes, sizeof(yes));
+    if (status) {
+        DWORD ok = ERROR_SUCCESS;
+        memcpy(status, &ok, sizeof(ok));
+    }
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_IsSyncForegroundPolicyRefresh(HANDLE user_token, BOOL machine)
+{
+    (void)user_token;
+    std::lock_guard<std::mutex> lk(g_gp_mu);
+    if (machine) {
+        auto it = g_gp_force_sync.find(u"MACHINE");
+        return (it != g_gp_force_sync.end() && it->second) ? TRUE : FALSE;
+    }
+    return FALSE;
+}
+
+static WINAPI BOOL tt_RefreshPolicyInternal(BOOL machine)
+{
+    signal_gp_events(machine != FALSE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_RefreshPolicyExInternal(BOOL machine, DWORD options)
+{
+    (void)options;
+    signal_gp_events(machine != FALSE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_RegisterGPNotificationInternal(HANDLE event_handle, BOOL machine)
+{
+    tt_object *o = tt_handle_get(event_handle, TT_OBJ_EVENT);
+    if (!o) {
+        tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+        return FALSE;
+    }
+    tt_object_release(o);
+
+    std::lock_guard<std::mutex> lk(g_gp_mu);
+    for (auto &e : g_gp_notifies) {
+        if (e.ev == event_handle) {
+            e.machine = (machine != FALSE);
+            return TRUE;
+        }
+    }
+    if (g_gp_notifies.size() >= MAX_GP_NOTIFIES_KB3) {
+        /* Prune closed event handles */
+        for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
+            tt_object *live = tt_handle_get(it->ev, TT_OBJ_EVENT);
+            if (!live) {
+                it = g_gp_notifies.erase(it);
+            } else {
+                tt_object_release(live);
+                ++it;
+            }
+        }
+        if (g_gp_notifies.size() >= MAX_GP_NOTIFIES_KB3) {
+            tt_set_last_error(ERR_OUTOFMEMORY_KB3);
+            return FALSE;
+        }
+    }
+    g_gp_notifies.push_back({ event_handle, machine != FALSE });
+    return TRUE;
+}
+
+static WINAPI BOOL tt_UnregisterGPNotificationInternal(HANDLE event_handle)
+{
+    std::lock_guard<std::mutex> lk(g_gp_mu);
+    for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ++it) {
+        if (it->ev == event_handle) {
+            g_gp_notifies.erase(it);
+            return TRUE;
+        }
+    }
+    tt_set_last_error(ERR_INVALID_HANDLE_KB3);
+    return FALSE;
+}
+
+static WINAPI DWORD tt_WaitForMachinePolicyForegroundProcessingInternal(void)
+{
+    SaveLastError save_le;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_WaitForUserPolicyForegroundProcessingInternal(void)
+{
+    SaveLastError save_le;
+    return ERROR_SUCCESS;
+}
+
+} // namespace
+
+TT_EXPORTS("kernelbase", kernelbase_state_ext,
+    /* 1. State Repository & Roaming (52) */
+    TT_X(AcquireStateLock),
+    TT_X(CheckIfStateChangeNotificationExists),
+    TT_X(CloseState),
+    TT_X(CloseStateAtom),
+    TT_X(CloseStateChangeNotification),
+    TT_X(CloseStateContainer),
+    TT_X(CloseStateLock),
+    TT_X(CommitStateAtom),
+    TT_X(CreateStateAtom),
+    TT_X(CreateStateChangeNotification),
+    TT_X(CreateStateContainer),
+    TT_X(CreateStateLock),
+    TT_X(CreateStateSubcontainer),
+    TT_X(DeleteStateAtomValue),
+    TT_X(DeleteStateContainer),
+    TT_X(DeleteStateContainerValue),
+    TT_X(DuplicateStateContainerHandle),
+    TT_X(EnumerateStateAtomValues),
+    TT_X(EnumerateStateContainerItems),
+    TT_X(GetRoamingLastObservedChangeTime),
+    TT_X(GetStateContainerDepth),
+    TT_X(GetStateFolder),
+    TT_X(GetStateRootFolder),
+    TT_X(GetStateRootFolderBase),
+    TT_X(GetStateSettingsFolder),
+    TT_X(GetStateVersion),
+    TT_X(GetSystemStateRootFolder),
+    TT_X(OpenState),
+    TT_X(OpenStateAtom),
+    TT_X(OpenStateExplicit),
+    TT_X(OpenStateExplicitForUserSid),
+    TT_X(OpenStateExplicitForUserSidString),
+    TT_X(OverrideRoamingDataModificationTimesInRange),
+    TT_X(PublishStateChangeNotification),
+    TT_X(QueryStateAtomValueInfo),
+    TT_X(QueryStateContainerCreatedNew),
+    TT_X(QueryStateContainerItemInfo),
+    TT_X(ReadStateAtomValue),
+    TT_X(ReadStateContainerValue),
+    TT_X(RegisterStateChangeNotification),
+    TT_X(RegisterStateLock),
+    TT_X(ReleaseStateLock),
+    TT_X(ResetState),
+    TT_X(SaveStateRootFolderPath),
+    TT_X(SetRoamingLastObservedChangeTime),
+    TT_X(SetStateVersion),
+    TT_X(SubscribeStateChangeNotification),
+    TT_X(UnregisterStateChangeNotification),
+    TT_X(UnregisterStateLock),
+    TT_X(UnsubscribeStateChangeNotification),
+    TT_X(WriteStateAtomValue),
+    TT_X(WriteStateContainerValue),
+    /* 2. Bem (5) */
+    TT_X(BemCopyReference),
+    TT_X(BemCreateContractFrom),
+    TT_X(BemCreateReference),
+    TT_X(BemFreeContract),
+    TT_X(BemFreeReference),
+    /* 3. Stm (8) */
+    TT_X(StmAlignSize),
+    TT_X(StmAllocateFlat),
+    TT_X(StmCoalesceChunks),
+    TT_X(StmDeinitialize),
+    TT_X(StmInitialize),
+    TT_X(StmReduceSize),
+    TT_X(StmReserve),
+    TT_X(StmWrite),
+    /* 4. Quirks (8) */
+    TT_X(QuirkGetData),
+    TT_X(QuirkGetData2),
+    TT_X(QuirkIsEnabled2),
+    TT_X(QuirkIsEnabledForPackage),
+    TT_X(QuirkIsEnabledForPackage2),
+    TT_X(QuirkIsEnabledForPackage3),
+    TT_X(QuirkIsEnabledForPackage4),
+    TT_X(QuirkIsEnabledForProcess),
+    /* 5. Group Policy Internal (22) */
+    TT_X(AreThereVisibleLogoffScriptsInternal),
+    TT_X(AreThereVisibleShutdownScriptsInternal),
+    TT_X(EnterCriticalPolicySectionInternal),
+    TT_X(ForceSyncFgPolicyInternal),
+    TT_X(FreeGPOListInternalA),
+    TT_X(FreeGPOListInternalW),
+    TT_X(GenerateGPNotificationInternal),
+    TT_X(GetAppliedGPOListInternalA),
+    TT_X(GetAppliedGPOListInternalW),
+    TT_X(GetGPOListInternalA),
+    TT_X(GetGPOListInternalW),
+    TT_X(GetNextFgPolicyRefreshInfoInternal),
+    TT_X(GetPreviousFgPolicyRefreshInfoInternal),
+    TT_X(HasPolicyForegroundProcessingCompletedInternal),
+    TT_X(IsSyncForegroundPolicyRefresh),
+    TT_X(LeaveCriticalPolicySectionInternal),
+    TT_X(RefreshPolicyExInternal),
+    TT_X(RefreshPolicyInternal),
+    TT_X(RegisterGPNotificationInternal),
+    TT_X(UnregisterGPNotificationInternal),
+    TT_X(WaitForMachinePolicyForegroundProcessingInternal),
+    TT_X(WaitForUserPolicyForegroundProcessingInternal)
+)
