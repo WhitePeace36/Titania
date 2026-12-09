@@ -58,6 +58,8 @@ void instr_cb(void);
 void instr_cb_raise(void);
 void instr_cb_ldr_raise(void);
 void instr_cb_pass(void);
+void instr_cb_ctx(void);
+void instr_ctx_probe(void);
 __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
         "    pushfq\n"
         "    cmpb $0, %gs:0x2ec\n"
@@ -121,6 +123,23 @@ __asm__(".text\n.globl instr_cb\ninstr_cb:\n"
         ".globl instr_cb_ldr_int3\ninstr_cb_ldr_int3:\n"
         "    int3\n"
         "1:  movb $0, %gs:0x2ec\n"
+        "9:  jmp *%r10\n"
+        /* a callback as a packer's: at a new thread's LdrInitializeThunk it calls a compiled function with no
+         * realignment of its own (pushes for an entry with rsp = 8 mod 16, Windows' for every transition) */
+        ".globl instr_cb_ctx\ninstr_cb_ctx:\n"
+        "    cmpb $0, %gs:0x2ec\n"
+        "    jne 9f\n"
+        "    cmpq ldr_raise_target(%rip), %r10\n"
+        "    jne 9f\n"
+        "    movb $1, %gs:0x2ec\n"
+        "    pushq %r10\n"
+        "    pushq %rcx\n"
+        "    subq $0x28, %rsp\n"
+        "    call instr_ctx_probe\n"
+        "    addq $0x28, %rsp\n"
+        "    popq %rcx\n"
+        "    popq %r10\n"
+        "    movb $0, %gs:0x2ec\n"
         "9:  jmp *%r10\n"
         ".globl instr_cb_pass\ninstr_cb_pass:\n"
         "    jmp *%r10\n");
@@ -491,8 +510,8 @@ void hook_c(int which, CONTEXT *c)
     FlushInstructionCache(GetCurrentProcess(), hook_target[which], 12);
 }
 __asm__(".text\n.globl hook_ldr\nhook_ldr:\n"
-        "    pushq %rcx\n    movq %rcx, %rdx\n    xorl %ecx, %ecx\n    subq $0x28, %rsp\n    call hook_c\n    addq $0x28, %rsp\n"
-        "    popq %rcx\n    jmp *hook_target(%rip)\n"
+        "    pushq %rcx\n    movq %rcx, %rdx\n    xorl %ecx, %ecx\n    subq $0x20, %rsp\n    call hook_c\n    addq $0x20, %rsp\n"
+        "    popq %rcx\n    jmp *hook_target(%rip)\n"   /* (entered with rsp = 8 mod 16, as a called function) */
         ".globl hook_cont\nhook_cont:\n"
         "    pushq %rcx\n    pushq %rdx\n    movq %rcx, %rdx\n    movl $2, %ecx\n    subq $0x28, %rsp\n    call hook_c\n"
         "    addq $0x28, %rsp\n    popq %rdx\n    popq %rcx\n    jmp *hook_target+16(%rip)\n"
@@ -712,14 +731,8 @@ static NTSTATUS WINAPI hook_cont_robust(CONTEXT *ctx, BOOLEAN alert)
     return ((cont_fn)hook_target[2])(target, alert);
 }
 
-/* Trampoline so LdrInitializeThunk C hooks enter with standard Win64 rsp = 8 mod 16 */
-void hook_ldr_tramp(void);
-void (WINAPI *hook_ldr_cb)(CONTEXT *ctx);
-__asm__(".text\n.globl hook_ldr_tramp\nhook_ldr_tramp:\n"
-        "    subq $0x20, %rsp\n"
-        "    call *hook_ldr_cb(%rip)\n"
-        "    ud2\n");
-
+/* LdrInitializeThunk C hooks are jumped to directly: Windows enters the export with rsp = 8 mod 16 (rcx - 8), a
+ * function's entry (bug: rsp = rcx, 0 mod 16, so a compiled hook's or callback's locals were misaligned) */
 /* H1 + L1: LdrInitializeThunk hook forwarding a stack copy via C call (enters tt_LdrInitializeThunk with rsp = 8 mod 16) */
 static void WINAPI hook_ldr_stack_copy(CONTEXT *ctx)
 {
@@ -787,7 +800,7 @@ static LONG CALLBACK ldr_frame_sp_veh(EXCEPTION_POINTERS *ep)
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT || ep->ExceptionRecord->ExceptionAddress != instr_cb_ldr_int3)
         return EXCEPTION_CONTINUE_SEARCH;
     InterlockedIncrement(&ldr_raise_hits);
-    if (ep->ContextRecord->Rsp == ep->ContextRecord->Rcx) InterlockedIncrement(&ldr_raise_sp_ok);
+    if (ep->ContextRecord->Rsp + 8 == ep->ContextRecord->Rcx) InterlockedIncrement(&ldr_raise_sp_ok);
     ep->ContextRecord->Rip++;
     if (ldr_raise_use_ntcont) ncontinue(ep->ContextRecord, FALSE);
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -854,8 +867,7 @@ static void test_hooks_robustness(void)
     /* H1e + L1: LdrInitializeThunk hook forwarding a STACK COPY via C call (rsp = 8 mod 16) */
     attach_before = tls_attach_count;
     tls_magic_ok = 0;
-    hook_ldr_cb = hook_ldr_stack_copy;
-    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr_tramp));
+    CHECK(hook_set(0, "LdrInitializeThunk", (void (*)(void))hook_ldr_stack_copy));
     CHECKX(hook_run(start_a, 5), 321);
     CHECK(hook_hits[0] == 1);
     CHECK(tls_attach_count == attach_before + 1);
@@ -885,8 +897,7 @@ static void test_hooks_robustness(void)
     /* M2: LdrInitializeThunk hook bypassing NtContinue via RtlRestoreContext, followed by a normal NtContinue */
     attach_before = tls_attach_count;
     bypass_hits = 0; bypass_ntcont_resumed = 0;
-    hook_ldr_cb = hook_ldr_bypass_rtlrestore;
-    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr_tramp));
+    CHECK(hook_set(0, "LdrInitializeThunk", (void (*)(void))hook_ldr_bypass_rtlrestore));
     CHECKX(hook_run(start_after_bypass, 5), 0x55);
     CHECK(bypass_hits == 1);
     CHECK(bypass_ntcont_resumed == 1);
@@ -895,15 +906,14 @@ static void test_hooks_robustness(void)
     /* Nested APC inside LdrInitializeThunk hook + stack copy forward */
     attach_before = tls_attach_count;
     nested_apc_hits = 0; tls_magic_ok = 0;
-    hook_ldr_cb = hook_ldr_nested_apc;
-    CHECK(hook_set(0, "LdrInitializeThunk", hook_ldr_tramp));
+    CHECK(hook_set(0, "LdrInitializeThunk", (void (*)(void))hook_ldr_nested_apc));
     CHECKX(hook_run(start_a, 5), 344);
     CHECK(hook_hits[0] == 1);
     CHECK(nested_apc_hits == 1);
     CHECK(tls_attach_count == attach_before + 1);
     CHECK(tls_magic_ok == 1);
 
-    /* Breakpoint at %rsp == ldr_init.frame_sp (zero-push callback at LdrInitializeThunk entry),
+    /* Breakpoint at the entry %rsp = ldr_init.frame_sp - 8 (zero-push callback at LdrInitializeThunk entry),
      * resumed both via EXCEPTION_CONTINUE_EXECUTION and via VEH NtContinue(ep->ContextRecord, FALSE) */
     ldr_raise_target = (ULONG_PTR)GetProcAddress(nt, "LdrInitializeThunk");
     CHECK(ldr_raise_target != 0);
@@ -922,6 +932,55 @@ static void test_hooks_robustness(void)
     }
     CHECK(set_cb(NULL) == 0);
     RemoveVectoredExceptionHandler(vh);
+}
+
+/* ARC Raiders / THE FINALS (bug): the packer's callback reads and sets its own debug registers at a new thread's first
+ * entry to user mode, with a CONTEXT that is a local of a compiled function. LdrInitializeThunk was entered with rsp =
+ * 0 mod 16, the local was misaligned and NtSetContextThread answered STATUS_DATATYPE_MISALIGNMENT, as it must. */
+typedef NTSTATUS (WINAPI *ctxthr_fn)(HANDLE, CONTEXT *);
+static volatile LONG ctx_probe_hits; static volatile NTSTATUS ctx_probe_get, ctx_probe_set; static volatile ULONG_PTR ctx_probe_addr;
+__attribute__((noinline, used)) void instr_ctx_probe(void)
+{
+    CONTEXT c;
+    ctxthr_fn get = (ctxthr_fn)GetProcAddress(nt, "NtGetContextThread"), set = (ctxthr_fn)GetProcAddress(nt, "NtSetContextThread");
+    memset(&c, 0, sizeof c);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    ctx_probe_addr = (ULONG_PTR)&c;
+    ctx_probe_get = get(GetCurrentThread(), &c);
+    c.Dr0 = c.Dr1 = c.Dr2 = c.Dr3 = 0; c.Dr7 = 0;
+    ctx_probe_set = set(GetCurrentThread(), &c);
+    InterlockedIncrement(&ctx_probe_hits);
+}
+static void test_thread_start_context(void)
+{
+    ctxthr_fn get = (ctxthr_fn)GetProcAddress(nt, "NtGetContextThread"), set = (ctxthr_fn)GetProcAddress(nt, "NtSetContextThread");
+    ldr_raise_target = (ULONG_PTR)GetProcAddress(nt, "LdrInitializeThunk");
+    ctx_probe_hits = 0; ctx_probe_get = ctx_probe_set = -1;
+    LONG attach_before = tls_attach_count;
+    CHECK(set_cb((void *)instr_cb_ctx) == 0);
+    CHECKX(hook_run(start_tls, 60), 360);
+    CHECK(set_cb(NULL) == 0);
+    CHECK(ctx_probe_hits == 1);
+    CHECKX(ctx_probe_addr & 15, 0);
+    CHECKX(ctx_probe_get, 0);
+    CHECKX(ctx_probe_set, 0);
+    CHECK(tls_attach_count == attach_before + 1);
+    /* the alignment rule itself stays Windows': a CONTEXT that is not 16-aligned is STATUS_DATATYPE_MISALIGNMENT */
+    static char buf[sizeof(CONTEXT) + 32];
+    CONTEXT *mis = (CONTEXT *)((((ULONG_PTR)buf + 15) & ~(ULONG_PTR)15) + 8);
+    mis->ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECKX((ULONG)get(GetCurrentThread(), mis), 0x80000002);
+    CHECKX((ULONG)set(GetCurrentThread(), mis), 0x80000002);
+    /* a real handle to the current thread reads as the pseudo handle does (bug: ERROR_NOT_SUPPORTED) */
+    HANDLE me = NULL;
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_INTEGER | CONTEXT_DEBUG_REGISTERS;
+    CHECK(DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    c.Dr7 = 0x1234;
+    CHECK(GetThreadContext(me, &c) && c.ContextFlags == (CONTEXT_INTEGER | CONTEXT_DEBUG_REGISTERS) && c.Dr7 == 0);
+    CHECKX(get(me, &c), 0);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECKX(set(me, &c), 0);
+    if (me) CloseHandle(me);
 }
 
 /* a callback that raises an exception inside itself (Disabled set: the exception's transition passes through) */
@@ -1167,6 +1226,7 @@ int main(int argc, char **argv)
     CHECK(cb_count == 0);
     test_hooks();
     test_hooks_robustness();
+    test_thread_start_context();
     test_other_process();
     test_win32u_instr();
     test_instr_clear_sysret();

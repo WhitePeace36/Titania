@@ -16,7 +16,8 @@
  *  - an exception the hardware raised: the thread goes to ntdll!KiUserExceptionDispatcher with the CONTEXT at rsp
  *    and the EXCEPTION_RECORD at rsp + 0x4f0, Windows' layout (seh.cpp), through the callback (r10 = the dispatcher);
  *  - a user APC: ntdll!KiUserApcDispatcher with the CONTEXT at rsp (P1Home-P3Home the arguments, P4Home the routine),
- *    which calls it and NtContinue; a new thread: ntdll!LdrInitializeThunk with rcx = rsp = the CONTEXT (its Rcx, Rdx,
+ *    which calls it and NtContinue; a new thread: ntdll!LdrInitializeThunk with rcx = the CONTEXT and rsp = rcx - 8
+ *    (8 mod 16 as after a call, Windows' entry: its prologue and a callback's locals rely on it; the CONTEXT's Rcx, Rdx,
  *    Rip and Rsp the initial context's, RtlUserThreadStart and the start routine and argument or what a SetThreadContext
  *    before the first resume set; a hook's change of them takes effect), before DLL_THREAD_ATTACH. Both always, callback or
  *    not: a program's hook on either export fires as on Windows (cost: one RtlCaptureContext and NtContinue, ~10 ns
@@ -253,8 +254,9 @@ __asm__(".pushsection .text\n"
          * is captured into a CONTEXT on the stack (P1Home-P4Home a1, a2, a3, fn; Rcx, Rdx a1, a2) and KiUserApcDispatcher
          * calls NtContinue on it to come back here once more (the flag at [rbp - 8]). For LdrInitializeThunk (regs !=
          * NULL), the host frame is captured into an untouched host CONTEXT at [rsp + 0x4d0] while a clean initial guest
-         * CONTEXT at [rsp] carries regs (Rcx, Rdx, Rip, Rsp); tt_NtContinue (seh.cpp) copies hook edits to those four
-         * registers into regs and restores the untouched host CONTEXT to resume here. */
+         * CONTEXT at [rsp] carries regs (Rcx, Rdx, Rip, Rsp) and the entry is made with rsp 8 below it (8 mod 16, a
+         * function's entry: a callback or hook compiled for Windows keeps its locals aligned); tt_NtContinue (seh.cpp)
+         * copies hook edits to those four registers into regs and restores the untouched host CONTEXT to resume here. */
         ".globl tt_instr_kiuser_call\n.hidden tt_instr_kiuser_call\n.type tt_instr_kiuser_call,@function\n"
         "tt_instr_kiuser_call:\n"
         "    .cfi_startproc\n"
@@ -303,8 +305,11 @@ __asm__(".pushsection .text\n"
         "3:  movq %rsp, %rdi\n"                  /* guest_ctx */
         "    leaq 0x4d0(%rsp), %rsi\n"           /* host_ctx */
         "    call tt_instr_ldr_setup\n"
-        "4:  movq -0x10(%rbp), %r10\n"
         "    movq %rsp, %rcx\n"
+        "    leaq -8(%rsp), %rsp\n"             /* Windows enters LdrInitializeThunk as if called: rsp = CONTEXT - 8 */
+        "    jmp 7f\n"
+        "4:  movq %rsp, %rcx\n"
+        "7:  movq -0x10(%rbp), %r10\n"
         "    movq tt_instr_callback(%rip), %rax\n"
         "    testq %rax, %rax\n"
         "    jz 1f\n"
