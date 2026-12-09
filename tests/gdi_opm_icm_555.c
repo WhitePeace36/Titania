@@ -163,7 +163,7 @@ int main(void)
 
     typedef NTSTATUS (WINAPI *pGetSuggestedOPM)(const UNICODE_STRING_T *, DWORD *);
     typedef NTSTATUS (WINAPI *pCreateOPMs)(const UNICODE_STRING_T *, DWORD, DWORD, DWORD *, HANDLE *);
-    typedef NTSTATUS (WINAPI *pCreateOPM)(const UNICODE_STRING_T *, DWORD, HANDLE *);
+    typedef NTSTATUS (WINAPI *pCreateOPM)(const UNICODE_STRING_T *, HANDLE *);
     typedef NTSTATUS (WINAPI *pDestroyOPM)(HANDLE);
     typedef NTSTATUS (WINAPI *pGetCertSize)(const UNICODE_STRING_T *, DWORD, ULONG *);
     typedef NTSTATUS (WINAPI *pGetCert)(const UNICODE_STRING_T *, DWORD, BYTE *, ULONG);
@@ -183,9 +183,9 @@ int main(void)
 
     typedef HBITMAP (WINAPI *pCreateBmDx)(HDC, UINT, UINT, DWORD, HANDLE);
     typedef HBITMAP (WINAPI *pCreateBmDx2)(HDC, UINT, UINT, DWORD, DWORD, DWORD, HANDLE);
-    typedef BOOL (WINAPI *pBeginGdi)(HBITMAP, BOOL);
-    typedef BOOL (WINAPI *pEndGdi)(HBITMAP, BOOL, BOOL *);
-    typedef HBITMAP (WINAPI *pCreateSessDib)(HDC, HANDLE, DWORD, const BITMAPINFO *, UINT, DWORD, DWORD, ULONG_PTR);
+    typedef BOOL (WINAPI *pBeginGdi)(HBITMAP, BOOL, ULONG_PTR);
+    typedef BOOL (WINAPI *pEndGdi)(HBITMAP, BOOL, BOOL *, ULONG_PTR);
+    typedef HBITMAP (WINAPI *pCreateSessDib)(HDC, HANDLE, DWORD, const BITMAPINFO *, UINT);
     typedef BOOL (WINAPI *pDwmRemoting)(void);
 
     typedef HBITMAP (WINAPI *pSetBmAttr)(HBITMAP, DWORD);
@@ -399,9 +399,10 @@ int main(void)
         CHECK(fnCreateOPMs(&dev_ok, 1, 2, &nout, (HANDLE *)bad_page) == ST_ACCESS_VIOLATION, "CreateOPMProtectedOutputs PAGE_NOACCESS");
 
         HANDLE single_h = (HANDLE)(uintptr_t)0x1234;
-        CHECK(fnCreateOPM(&dev_ok, 1, &single_h) == ST_GRAPHICS_OPM_NOT_SUPPORTED && single_h == NULL, "CreateOPMProtectedOutput OPM");
-        CHECK(fnCreateOPM(&dev_ok, 0, &single_h) == ST_GRAPHICS_COPP_NOT_SUPPORTED, "CreateOPMProtectedOutput COPP");
-        CHECK(fnCreateOPM(&dev_ok, 1, NULL) == ST_INVALID_PARAMETER, "CreateOPMProtectedOutput NULL");
+        CHECK(fnCreateOPM(&dev_ok, &single_h) == ST_GRAPHICS_OPM_NOT_SUPPORTED && single_h == NULL, "CreateOPMProtectedOutput@8 valid");
+        CHECK(fnCreateOPM(&dev_bad, &single_h) == ST_GRAPHICS_INVALID_DISPLAY_ADAPTER, "CreateOPMProtectedOutput@8 bogus dev");
+        CHECK(fnCreateOPM(&dev_ok, NULL) == ST_INVALID_PARAMETER, "CreateOPMProtectedOutput@8 NULL");
+        CHECK(fnCreateOPM(&dev_ok, (HANDLE *)bad_page) == ST_ACCESS_VIOLATION, "CreateOPMProtectedOutput@8 PAGE_NOACCESS");
 
         CHECK(fnDestroyOPM(NULL) == ST_GRAPHICS_OPM_INVALID_HANDLE, "DestroyOPMProtectedOutput NULL");
         CHECK(fnDestroyOPM((HANDLE)(uintptr_t)0xBAD0) == ST_GRAPHICS_OPM_INVALID_HANDLE, "DestroyOPMProtectedOutput bogus");
@@ -424,7 +425,7 @@ int main(void)
 
         BYTE rand_buf[16];
         BYTE enc_buf[256];
-        static BYTE big_in[4096], big_out[4096];
+        static BYTE big_in[4112], big_out[4096];
         memset(enc_buf, 0, sizeof enc_buf);
         memset(big_in, 0, sizeof big_in);
         CHECK(fnGetOPMRand(fake_opm, rand_buf) == ST_GRAPHICS_OPM_INVALID_HANDLE, "GetOPMRandomNumber invalid handle");
@@ -433,10 +434,22 @@ int main(void)
         CHECK(fnSetOPMKey(fake_opm, bad_page) == ST_ACCESS_VIOLATION, "SetOPMSigningKey PAGE_NOACCESS");
         CHECK(fnConfigOPM(fake_opm, big_in, 0, NULL) == ST_GRAPHICS_OPM_INVALID_HANDLE, "ConfigureOPM invalid handle");
         CHECK(fnConfigOPM(fake_opm, bad_page, 0, NULL) == ST_ACCESS_VIOLATION, "ConfigureOPM PAGE_NOACCESS");
-        CHECK(fnGetOPMInfo(fake_opm, big_in, big_out) == ST_GRAPHICS_OPM_INVALID_HANDLE, "GetOPMInformation invalid handle");
+        CHECK(fnGetOPMInfo(fake_opm, big_in, big_out) == ST_GRAPHICS_OPM_INVALID_HANDLE, "GetOPMInformation 4112B invalid handle");
         CHECK(fnGetOPMInfo(fake_opm, big_in, bad_page) == ST_ACCESS_VIOLATION, "GetOPMInformation PAGE_NOACCESS");
         CHECK(fnGetCOPPInfo(fake_opm, big_in, big_out) == ST_GRAPHICS_OPM_INVALID_HANDLE, "GetCOPPCompatibleOPMInfo invalid handle");
         CHECK(fnGetCOPPInfo(fake_opm, bad_page, big_out) == ST_ACCESS_VIOLATION, "GetCOPPCompatibleOPMInfo PAGE_NOACCESS");
+
+        /* M3 regression: 4096B RW page + 4096B PAGE_NOACCESS page -> GetOPMInformation (4112B)
+         * must return ST_ACCESS_VIOLATION while GetCOPPCompatibleOPMInformation (4096B) reaches handle check. */
+        BYTE *two_pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(two_pages != NULL, "VirtualAlloc 8192 for M3");
+        if (two_pages) {
+            DWORD old_prot = 0;
+            CHECK(VirtualProtect(two_pages + 4096, 4096, PAGE_NOACCESS, &old_prot), "VirtualProtect guard page");
+            CHECK(fnGetOPMInfo(fake_opm, two_pages, big_out) == ST_ACCESS_VIOLATION, "GetOPMInformation 4112B boundary probe");
+            CHECK(fnGetCOPPInfo(fake_opm, two_pages, big_out) == ST_GRAPHICS_OPM_INVALID_HANDLE, "GetCOPPCompatibleOPMInfo 4096B boundary probe");
+            VirtualFree(two_pages, 0, MEM_RELEASE);
+        }
         ESP_END("OPM");
     }
 
@@ -466,6 +479,7 @@ int main(void)
         CHECK(fnGetPMDesc(pm_arr[0], 2, desc) == ST_BUFFER_TOO_SMALL, "GetPhysicalMonitorDescription tiny buf");
         CHECK(fnGetPMDesc(pm_arr[0], 128, desc) == ST_SUCCESS && desc[0] != 0, "GetPhysicalMonitorDescription valid");
         CHECK(fnGetPMDesc(pm_arr[0], 128, (LPWSTR)bad_page) == ST_ACCESS_VIOLATION, "GetPhysicalMonitorDescription PAGE_NOACCESS");
+        CHECK(fnGetPMDesc(NULL, 128, (LPWSTR)bad_page) == ST_ACCESS_VIOLATION, "GetPhysicalMonitorDescription probe-before-handle");
         CHECK(fnDestroyPM(pm_arr[0]) == ST_SUCCESS, "DestroyPhysicalMonitorInternal valid");
         CHECK(fnDestroyPM(pm_arr[0]) == ST_GRAPHICS_INVALID_PHYSICAL_MONITOR_HANDLE, "DestroyPhysicalMonitorInternal double-destroy");
         CHECK(fnGetPMDesc(pm_arr[0], 128, desc) == ST_GRAPHICS_INVALID_PHYSICAL_MONITOR_HANDLE, "GetPhysicalMonitorDescription after destroy");
@@ -502,15 +516,23 @@ int main(void)
         CHECK(dx2 != NULL, "CreateBitmapFromDxSurface2");
 
         BOOL dev_rem = TRUE;
-        CHECK(fnEndGdi(dx1, FALSE, &dev_rem) == FALSE, "EndGdiRendering before Begin fails");
-        CHECK(fnBeginGdi(dx1, TRUE) == TRUE, "BeginGdiRendering");
-        CHECK(fnBeginGdi(dx1, FALSE) == FALSE, "BeginGdiRendering double-begin fails");
-        CHECK(fnEndGdi(dx1, FALSE, (BOOL *)bad_page) == FALSE, "EndGdiRendering PAGE_NOACCESS");
-        CHECK(fnEndGdi(dx1, FALSE, &dev_rem) == TRUE && dev_rem == FALSE, "EndGdiRendering succeeds");
-        CHECK(fnEndGdi(dx1, FALSE, &dev_rem) == FALSE, "EndGdiRendering double-end fails");
-        CHECK(fnBeginGdi(NULL, FALSE) == FALSE, "BeginGdiRendering NULL");
+        CHECK(fnEndGdi(dx1, FALSE, &dev_rem, 0) == FALSE, "EndGdiRendering@16 before Begin fails");
+        CHECK(fnBeginGdi(dx1, TRUE, 0) == TRUE, "BeginGdiRendering@12");
+        CHECK(fnBeginGdi(dx1, FALSE, 0) == FALSE, "BeginGdiRendering@12 double-begin fails");
+        CHECK(fnEndGdi(dx1, FALSE, (BOOL *)bad_page, 0) == FALSE, "EndGdiRendering@16 PAGE_NOACCESS");
+        CHECK(fnEndGdi(dx1, FALSE, &dev_rem, 0) == TRUE && dev_rem == FALSE, "EndGdiRendering@16 succeeds");
+        CHECK(fnEndGdi(dx1, FALSE, &dev_rem, 0) == FALSE, "EndGdiRendering@16 double-end fails");
+        CHECK(fnBeginGdi(NULL, FALSE, 0) == FALSE, "BeginGdiRendering@12 NULL");
         DeleteObject(dx1);
         DeleteObject(dx2);
+
+        /* M5 regression: 135 create/BeginGdiRendering/delete cycles (wraps 7-bit GDI gen) */
+        for (int iter = 0; iter < 135; iter++) {
+            HBITMAP tbm = CreateCompatibleBitmap(memdc, 4, 4);
+            CHECK(tbm != NULL, "M5 iter %d CreateCompatibleBitmap", iter);
+            CHECK(fnBeginGdi(tbm, FALSE, 0) == TRUE, "M5 iter %d BeginGdiRendering not poisoned by stale gen", iter);
+            DeleteObject(tbm); /* delete while in_gdi_render == true */
+        }
 
         BITMAPINFO bmi;
         memset(&bmi, 0, sizeof bmi);
@@ -520,14 +542,14 @@ int main(void)
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = BI_RGB;
-        HBITMAP sdib = fnCreateSessDib(memdc, NULL, 0, &bmi, DIB_RGB_COLORS, sizeof(BITMAPINFOHEADER), 0, 0);
-        CHECK(sdib != NULL, "CreateSessionMappedDIBSection anonymous");
+        HBITMAP sdib = fnCreateSessDib(memdc, NULL, 0, &bmi, DIB_RGB_COLORS);
+        CHECK(sdib != NULL, "CreateSessionMappedDIBSection@20 anonymous");
         if (sdib) {
             memset(&bm_info, 0, sizeof bm_info);
             CHECK(GetObjectW(sdib, sizeof bm_info, &bm_info) == sizeof bm_info && bm_info.bmWidth == 32 && bm_info.bmHeight == 16, "SessionMappedDIB dims");
             DeleteObject(sdib);
         }
-        CHECK(fnCreateSessDib(memdc, NULL, 0, (const BITMAPINFO *)bad_page, DIB_RGB_COLORS, 40, 0, 0) == NULL, "CreateSessionMappedDIBSection PAGE_NOACCESS");
+        CHECK(fnCreateSessDib(memdc, NULL, 0, (const BITMAPINFO *)bad_page, DIB_RGB_COLORS) == NULL, "CreateSessionMappedDIBSection@20 PAGE_NOACCESS");
 
         CHECK(fnDwmRemoting() == TRUE, "DwmCreatedBitmapRemotingOutput");
         CHECK(((pDwmRemoting)pOrd1014)() == TRUE, "DwmCreatedBitmapRemotingOutput ord 1014");
@@ -539,26 +561,31 @@ int main(void)
      * ================================================================ */
     {
         ESP_BEGIN();
-        /* Bitmap attributes */
+        /* M1: Bitmap attributes (SC_BB_STOCKOBJ = 1 toggles gdi_obj::stock + rejects invalid flags) */
         HBITMAP hb = CreateCompatibleBitmap(memdc, 16, 16);
         CHECK(hb != NULL, "CreateCompatibleBitmap");
         CHECK(fnGetBmAttr(hb) == 0, "GetBitmapAttributes initial 0");
-        CHECK(fnSetBmAttr(hb, 0x1) == hb && fnGetBmAttr(hb) == 0x1, "SetBitmapAttributes 0x1");
-        CHECK(fnSetBmAttr(hb, 0x4) == hb && fnGetBmAttr(hb) == 0x5, "SetBitmapAttributes 0x4 -> 0x5");
-        CHECK(fnClrBmAttr(hb, 0x1) == hb && fnGetBmAttr(hb) == 0x4, "ClearBitmapAttributes 0x1 -> 0x4");
-        CHECK(fnClrBmAttr(hb, 0x4) == hb && fnGetBmAttr(hb) == 0x0, "ClearBitmapAttributes 0x4 -> 0x0");
+        CHECK(fnSetBmAttr(hb, 0x2) == NULL, "SetBitmapAttributes invalid flag 0x2 rejected");
+        CHECK(fnClrBmAttr(hb, 0x4) == NULL, "ClearBitmapAttributes invalid flag 0x4 rejected");
+        CHECK(fnSetBmAttr(hb, 0x1) == hb && fnGetBmAttr(hb) == 0x1, "SetBitmapAttributes SC_BB_STOCKOBJ");
+        CHECK(DeleteObject(hb) == TRUE && GetObjectType(hb) == OBJ_BITMAP, "Stock-promoted bitmap survives DeleteObject");
+        CHECK(fnClrBmAttr(hb, 0x1) == hb && fnGetBmAttr(hb) == 0x0, "ClearBitmapAttributes SC_BB_STOCKOBJ -> 0");
+        CHECK(DeleteObject(hb) == TRUE && GetObjectType(hb) == 0, "Cleared bitmap deleted by DeleteObject");
         CHECK(fnSetBmAttr(NULL, 1) == NULL && fnClrBmAttr(NULL, 1) == NULL && fnGetBmAttr(NULL) == 0, "BitmapAttributes NULL");
-        DeleteObject(hb);
 
-        /* Brush attributes */
+        /* M1: Brush attributes (SC_BB_STOCKOBJ = 1 toggles gdi_obj::stock + protects system stock brush) */
         HBRUSH hbr = CreateSolidBrush(RGB(10, 20, 30));
         CHECK(hbr != NULL, "CreateSolidBrush");
         CHECK(fnGetBrAttr(hbr) == 0, "GetBrushAttributes initial 0");
-        CHECK(fnSetBrAttr(hbr, 0x2) == hbr && fnGetBrAttr(hbr) == 0x2, "SetBrushAttributes 0x2");
-        CHECK(fnClrBrAttr(hbr, 0x2) == hbr && fnGetBrAttr(hbr) == 0x0, "ClearBrushAttributes 0x2 -> 0");
-        CHECK((fnGetBrAttr((HBRUSH)GetStockObject(WHITE_BRUSH)) & 1u) != 0, "Stock brush has bit 1");
+        CHECK(fnSetBrAttr(hbr, 0x2) == NULL, "SetBrushAttributes invalid flag 0x2 rejected");
+        CHECK(fnSetBrAttr(hbr, 0x1) == hbr && fnGetBrAttr(hbr) == 0x1, "SetBrushAttributes SC_BB_STOCKOBJ");
+        CHECK(DeleteObject(hbr) == TRUE && GetObjectType(hbr) == OBJ_BRUSH, "Stock-promoted brush survives DeleteObject");
+        CHECK(fnClrBrAttr(hbr, 0x1) == hbr && fnGetBrAttr(hbr) == 0x0, "ClearBrushAttributes SC_BB_STOCKOBJ -> 0");
+        CHECK(DeleteObject(hbr) == TRUE && GetObjectType(hbr) == 0, "Cleared brush deleted by DeleteObject");
+        HBRUSH stock_white = (HBRUSH)GetStockObject(WHITE_BRUSH);
+        CHECK(fnGetBrAttr(stock_white) == 1u, "Stock brush has SC_BB_STOCKOBJ");
+        CHECK(fnClrBrAttr(stock_white, 1u) == NULL && fnGetBrAttr(stock_white) == 1u, "System stock brush protected from ClearBrushAttributes");
         CHECK(fnSetBrAttr(NULL, 1) == NULL && fnClrBrAttr(NULL, 1) == NULL && fnGetBrAttr(NULL) == 0, "BrushAttributes NULL");
-        DeleteObject(hbr);
 
         /* DPI Scale values & Scaled bitmaps */
         UINT dc_scale = fnGetDcDpi(memdc);
@@ -642,6 +669,20 @@ int main(void)
         CHECK(GetCurrentObject(memdc, OBJ_BRUSH) == orig_br, "PolyPatBlt preserved DC brush");
         CHECK(fnPolyPatBlt(memdc, PATCOPY, rects, 2, 1) == FALSE, "PolyPatBlt nonzero mode rejected");
         CHECK(fnPolyPatBlt(memdc, PATCOPY, (const POLYPATBLT_T *)bad_page, 2, 0) == FALSE, "PolyPatBlt PAGE_NOACCESS");
+        /* M2 regression: HRGN passed as hBrush must be rejected and must NOT clobber clip region */
+        HRGN clip_orig = CreateRectRgn(0, 0, 20, 20);
+        HRGN bogus_rgn = CreateRectRgn(1, 1, 5, 5);
+        SelectClipRgn(memdc, clip_orig);
+        POLYPATBLT_T bad_rect = { 0, 0, 8, 8, (HBRUSH)bogus_rgn };
+        CHECK(fnPolyPatBlt(memdc, PATCOPY, &bad_rect, 1, 0) == FALSE, "PolyPatBlt rejects HRGN as hBrush");
+        RECT cbox = { 0, 0, 0, 0 };
+        GetClipBox(memdc, &cbox);
+        CHECK(cbox.left == 0 && cbox.top == 0 && cbox.right == 20 && cbox.bottom == 20,
+              "PolyPatBlt with HRGN did not clobber clip region (got %ld,%ld,%ld,%ld)",
+              cbox.left, cbox.top, cbox.right, cbox.bottom);
+        SelectClipRgn(memdc, NULL);
+        DeleteObject(clip_orig);
+        DeleteObject(bogus_rgn);
         SelectObject(memdc, old_bm);
         DeleteObject(red_br);
         DeleteObject(grn_br);
@@ -696,7 +737,11 @@ int main(void)
             CHECK(sdc != NULL, "GdiGetDC(hspool)");
             CHECK(fnGdiGetDC(hspool) == sdc, "GdiGetDC returns cached DC for spool handle");
             CHECK(fnGdiIsScreenDC(sdc) == FALSE, "GdiIsScreenDC(spoolDC) == FALSE");
-            CHECK(fnGdiRelDC(sdc) == TRUE, "GdiReleaseDC(spoolDC) == TRUE");
+            /* M4 regression: deleting cached DC via DeleteDC must evict stale entry so next GdiGetDC returns a live DC */
+            CHECK(DeleteDC(sdc) == TRUE, "DeleteDC(spoolDC)");
+            HDC sdc2 = fnGdiGetDC(hspool);
+            CHECK(sdc2 != NULL && GetObjectType(sdc2) != 0, "GdiGetDC after DeleteDC allocates fresh live DC");
+            CHECK(fnGdiRelDC(sdc2) == TRUE, "GdiReleaseDC(spoolDC) == TRUE");
             fnDelSpool(hspool);
         }
         HDC scr = GetDC(NULL);
