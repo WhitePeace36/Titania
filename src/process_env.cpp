@@ -975,6 +975,74 @@ const char *tt_process::prefix_path(char *buf, size_t n)
     return buf;
 }
 
+static void ssl_ca_bundle_init(const char *prefix)
+{
+    /* Fast path: already populated (single stat avoids opening Program Files on every process start). */
+    char fast[PATH_MAX];
+    struct stat st;
+    if (snprintf(fast, sizeof fast, "%s/drive_c/Program Files/Common Files/SSL/cert.pem", prefix) < (int)sizeof fast &&
+        !stat(fast, &st))
+        return;
+    const char *ca_paths[] = {
+        getenv("SSL_CERT_FILE"),
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        "/etc/ca-certificates/extracted/tls-ca-bundle.pem",
+    };
+    const char *host_ca = NULL;
+    struct stat hst;
+    for (const char *p : ca_paths) {
+        if (p && p[0] == '/' && !stat(p, &hst) && S_ISREG(hst.st_mode) && !access(p, R_OK)) { host_ca = p; break; }
+    }
+    if (!host_ca) return;
+    /* Open each component with O_NOFOLLOW so we never create files outside the prefix through a symlink. */
+    int dfd = open(prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (const char *c : { "drive_c", "Program Files", "Common Files", "SSL" }) {
+        if (dfd < 0) break;
+        mkdirat(dfd, c, 0755);
+        int n = openat(dfd, c, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(dfd);
+        dfd = n;
+    }
+    if (dfd < 0) return;
+    if (!fstatat(dfd, "cert.pem", &st, 0)) { close(dfd); return; }   /* present and target exists */
+    if (!fstatat(dfd, "cert.pem", &st, AT_SYMLINK_NOFOLLOW) && S_ISLNK(st.st_mode))
+        unlinkat(dfd, "cert.pem", 0);   /* replace dangling symlink */
+    if (symlinkat(host_ca, dfd, "cert.pem") && errno != EEXIST) {
+        /* Fallback for filesystems without symlink support: atomic copy */
+        int in = open(host_ca, O_RDONLY | O_CLOEXEC);
+        if (in >= 0) {
+            char tmp[64];
+            snprintf(tmp, sizeof tmp, ".tt-cert-%d.tmp", (int)getpid());
+            unlinkat(dfd, tmp, 0);
+            int out = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+            if (out >= 0) {
+                char io[8192];
+                bool ok = true;
+                for (;;) {
+                    ssize_t r = read(in, io, sizeof io);
+                    if (r < 0) { if (errno == EINTR) continue; ok = false; break; }
+                    if (r == 0) break;
+                    ssize_t off = 0;
+                    while (off < r) {
+                        ssize_t w = write(out, io + off, (size_t)(r - off));
+                        if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
+                        off += w;
+                    }
+                    if (!ok) break;
+                }
+                if (close(out)) ok = false;
+                if (ok && linkat(dfd, tmp, dfd, "cert.pem", 0) && errno != EEXIST)
+                    (void)renameat2(dfd, tmp, dfd, "cert.pem", RENAME_NOREPLACE);
+                unlinkat(dfd, tmp, 0);
+            }
+            close(in);
+        }
+    }
+    close(dfd);
+}
+
 static void prefix_init(void)
 {
     char buf[PATH_MAX];
@@ -1028,6 +1096,7 @@ static void prefix_init(void)
     tt_sxs_prefix_init(tt_prefix);
     extern void tt_skeleton_prefix_init(const char *prefix);   /* the rest of a fresh Windows' folders and files (src/skeleton.cpp) */
     tt_skeleton_prefix_init(tt_prefix);
+    ssl_ca_bundle_init(tt_prefix);
     extern void tt_fonts_dir_sync(void);
     tt_fonts_dir_sync();
     extern void tt_builtin_programs_install(const char *prefix);

@@ -133,16 +133,19 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
     HMODULE res_mod = h;
     if (((uintptr_t)h & 3) == 0) {
         tt::module_loc loc = h ? tt::locate_module_by_addr(h) : tt::locate_module_locked(tt_main_module);
-        if (!loc.found) return E_RES_TYPE;
-        if (loc.builtin) {
+        if (!loc.found) {
+            if (!h) return E_RES_TYPE;
+            /* Non-NULL unregistered handle may be a manually-mapped PE: let FindResourceExW probe it. */
+        } else if (loc.builtin) {
             bool nt = !strcmp(loc.name, "ntdll.dll"), sys = !strcmp(loc.name, "kernel32.dll") || !strcmp(loc.name, "kernelbase.dll");
             if (!nt && !sys) return E_RES_TYPE;
             if (!english_ok(lang)) return E_RES_LANG;
             *ascii = nt ? table_find(ntdll_messages, sizeof ntdll_messages / sizeof *ntdll_messages, id) : system_message(id);
             *ascii_table = true;
             return *ascii ? 0 : E_MR_MID_NOT_FOUND;
+        } else {
+            res_mod = (HMODULE)loc.base;
         }
-        res_mod = (HMODULE)loc.base;
     }
     auto find = k32<HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR, WORD)>("FindResourceExW");
     auto load = k32<void *(WINAPI *)(HMODULE, HANDLE)>("LoadResource");

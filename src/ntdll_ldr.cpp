@@ -569,14 +569,18 @@ struct ParsedPeFile {
     uint32_t size_of_headers;
 };
 
-bool parse_pe_buffer(const uint8_t *b, size_t len, ParsedPeFile *pe)
+bool parse_pe_buffer(const uint8_t *b, size_t len, ParsedPeFile *pe, bool probe_guest = false)
 {
-    if (!b || len < 0x40 || b[0] != 'M' || b[1] != 'Z') return false;
+    NTSTATUS pst = 0;
+    if (!b || len < 0x40) return false;
+    if (probe_guest && !tt_probe_read_range(b, 0x40, &pst)) return false;
+    if (b[0] != 'M' || b[1] != 'Z') return false;
     uint32_t e = 0;
     memcpy(&e, b + 0x3C, 4);
     size_t opt_off = 0;
     if (__builtin_add_overflow((size_t)e, (size_t)24, &opt_off) || opt_off > len || len - opt_off < 68)
         return false;
+    if (probe_guest && !tt_probe_read_range(b + e, 24 + 68, &pst)) return false;
     if (memcmp(b + e, "PE\0\0", 4) != 0) return false;
     uint16_t num_sec = 0, opt_sz = 0, chars = 0, magic = 0;
     memcpy(&num_sec, b + e + 6, 2);
@@ -587,6 +591,7 @@ bool parse_pe_buffer(const uint8_t *b, size_t len, ParsedPeFile *pe)
     if (!pe64 && magic != 0x010Bu) return false;
     size_t min_opt = pe64 ? 112u : 96u;
     if (opt_sz < min_opt || opt_sz > len - opt_off) return false;
+    if (probe_guest && !tt_probe_read_range(b + opt_off, opt_sz, &pst)) return false;
     size_t sec_off = 0;
     if (__builtin_add_overflow(opt_off, (size_t)opt_sz, &sec_off)) return false;
     size_t sec_bytes = 0;
@@ -916,7 +921,6 @@ bool resolve_module_image(HMODULE h, const uint8_t **base_out, size_t *size_out)
         if (!vq || !vq(b, &mbi, sizeof(mbi)) || mbi.State != 0x1000u /* MEM_COMMIT */ || mbi.RegionSize < 0x40)
             return false;
         size_t mapped_sz = (size_t)mbi.RegionSize;
-        if (!tt_probe_read_range(b, mapped_sz, &pst)) return false;
         *base_out = b;
         *size_out = mapped_sz;
         return true;
@@ -932,17 +936,33 @@ bool resolve_module_image(HMODULE h, const uint8_t **base_out, size_t *size_out)
         *size_out = sz;
         return true;
     }
-    /* Fallback: in-memory PE buffer not registered in module list (e.g. mapped image/test PE) */
+    /* Fallback: in-memory PE buffer not registered in module list (e.g. manually-mapped PE / test PE).
+     * Probe ONLY DOS + NT + OptionalHeader — NEVER the full SizeOfImage, because manually-mapped PEs
+     * can have unmapped / PAGE_NOACCESS gaps between sections. */
     const uint8_t *raw = (const uint8_t *)h;
     NTSTATUS pst = 0;
     if (!tt_probe_read_range(raw, 0x40, &pst) || raw[0] != 'M' || raw[1] != 'Z') return false;
     uint32_t e = 0;
     memcpy(&e, raw + 0x3C, 4);
-    if (e > 0x100000u || !tt_probe_read_range(raw + e, 24 + 68, &pst)) return false;
+    if (e == 0 || e > 0x10000000u) return false;
+    uintptr_t umax = tt_probe_user_max();
+    uintptr_t raddr = (uintptr_t)raw;
+    if (raddr > umax || (uint64_t)e > (uint64_t)(umax - raddr) || (uint64_t)(umax - raddr) - e < 24u + 68u)
+        return false;
+    if (!tt_probe_read_range(raw + e, 24u + 68u, &pst)) return false;
     if (memcmp(raw + e, "PE\0\0", 4) != 0) return false;
+    uint16_t opt_sz = 0, opt_magic = 0;
+    memcpy(&opt_sz, raw + e + 20, 2);
+    memcpy(&opt_magic, raw + e + 24, 2);
+    bool pe64 = (opt_magic == 0x020Bu);
+    if (!pe64 && opt_magic != 0x010Bu) return false;
+    size_t min_opt = pe64 ? 112u : 96u;
+    if (opt_sz < min_opt) return false;
     uint32_t soi = 0;
     memcpy(&soi, raw + e + 24 + 56, 4);
-    if (soi < 0x100 || !tt_probe_read_range(raw, soi, &pst)) return false;
+    if (soi < 0x100u || (uint64_t)soi - 1u > (uint64_t)(umax - raddr)) return false;
+    if ((uint64_t)e + 24u + (uint64_t)opt_sz > (uint64_t)soi) return false;
+    if (!tt_probe_read_range(raw + e + 24, opt_sz, &pst)) return false;
     *base_out = raw;
     *size_out = soi;
     return true;
@@ -951,11 +971,13 @@ bool resolve_module_image(HMODULE h, const uint8_t **base_out, size_t *size_out)
 bool res_view_from_base(const uint8_t *base, size_t size, ResView *rv)
 {
     ParsedPeFile pe = {};
-    if (!parse_pe_buffer(base, size, &pe) || pe.num_data_dirs <= 2) return false;
+    if (!parse_pe_buffer(base, size, &pe, true) || pe.num_data_dirs <= 2) return false;
     uint32_t rva = 0, rsz = 0;
     memcpy(&rva, base + pe.data_dirs_off + 16, 4);
     memcpy(&rsz, base + pe.data_dirs_off + 20, 4);
     if (!rva || !rsz || rva >= size || size - rva < sizeof(RES_DIR_)) return false;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(base + rva, sizeof(RES_DIR_), &pst)) return false;
     rv->base = base;
     rv->img_size = size;
     rv->root = base + rva;
@@ -966,11 +988,14 @@ bool res_view_from_base(const uint8_t *base, size_t size, ResView *rv)
 const RES_DIR_ *res_dir_at(const ResView &rv, uint32_t off, uint32_t *count_out)
 {
     if (off > rv.lim || rv.lim - off < sizeof(RES_DIR_)) return nullptr;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(rv.root + off, sizeof(RES_DIR_), &pst)) return nullptr;
     const RES_DIR_ *d = (const RES_DIR_ *)(rv.root + off);
     uint32_t n = (uint32_t)d->NumberOfNamedEntries + (uint32_t)d->NumberOfIdEntries;
     size_t need = 0;
     if (__builtin_mul_overflow((size_t)n, sizeof(RES_ENTRY_), &need) || need > rv.lim - off - sizeof(RES_DIR_))
         return nullptr;
+    if (need && !tt_probe_read_range(rv.root + off + sizeof(RES_DIR_), need, &pst)) return nullptr;
     *count_out = n;
     return d;
 }
@@ -979,10 +1004,13 @@ const WORD *res_name_at(const ResView &rv, uint32_t name_field)
 {
     uint32_t off = name_field & 0x7FFFFFFFu;
     if (off > rv.lim || rv.lim - off < 2) return nullptr;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(rv.root + off, 2, &pst)) return nullptr;
     const WORD *s = (const WORD *)(rv.root + off);
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)s[0], (size_t)2, &bytes) || bytes > rv.lim - off - 2)
         return nullptr;
+    if (bytes && !tt_probe_read_range(rv.root + off + 2, bytes, &pst)) return nullptr;
     return s;
 }
 
@@ -1052,6 +1080,8 @@ NTSTATUS res_find_ex(const ResView &rv, const ULONG_PTR *path, ULONG level, bool
             if (!hit) return ST_RESOURCE_LANG_NOT_FOUND;
             if (hit->OffsetToData & 0x80000000u) return ST_RESOURCE_DATA_NOT_FOUND;
             if (hit->OffsetToData > rv.lim || rv.lim - hit->OffsetToData < sizeof(RES_DATA_)) return ST_RESOURCE_DATA_NOT_FOUND;
+            NTSTATUS dpst = 0;
+            if (!tt_probe_read_range(rv.root + hit->OffsetToData, sizeof(RES_DATA_), &dpst)) return ST_RESOURCE_DATA_NOT_FOUND;
             const RES_DATA_ *de = (const RES_DATA_ *)(rv.root + hit->OffsetToData);
             if (de->OffsetToData > rv.img_size || de->Size > rv.img_size - de->OffsetToData) return ST_RESOURCE_DATA_NOT_FOUND;
             *out = (void *)de;
@@ -1094,6 +1124,8 @@ void res_enum_walk(const ResView &rv, uint32_t dir_off, ULONG depth, const ULONG
         } else {
             if (e.OffsetToData & 0x80000000u) continue;
             if (e.OffsetToData > rv.lim || rv.lim - e.OffsetToData < sizeof(RES_DATA_)) continue;
+            NTSTATUS dpst = 0;
+            if (!tt_probe_read_range(rv.root + e.OffsetToData, sizeof(RES_DATA_), &dpst)) continue;
             const RES_DATA_ *de = (const RES_DATA_ *)(rv.root + e.OffsetToData);
             if (de->OffsetToData > rv.img_size || de->Size > rv.img_size - de->OffsetToData) continue;
             LDR_ENUM_RESOURCE_ENTRY_ rec = {};
@@ -1209,10 +1241,11 @@ static WINAPI NTSTATUS tt_LdrCreateOutOfProcessImage(ULONG flags, HANDLE process
     size_t img_size = 0;
     if (!resolve_module_image(hmod, &base, &img_size)) return ST_INVALID_IMAGE_FORMAT;
     ParsedPeFile pe = {};
-    if (!parse_pe_buffer(base, img_size, &pe)) return ST_INVALID_IMAGE_FORMAT;
+    if (!parse_pe_buffer(base, img_size, &pe, true)) return ST_INVALID_IMAGE_FORMAT;
     size_t hdr_sz = pe.size_of_headers ? (size_t)pe.size_of_headers : (pe.sections_off + (size_t)pe.num_sections * 40);
     if (hdr_sz > img_size) hdr_sz = img_size;
     if (hdr_sz > 1024u * 1024u) hdr_sz = 1024u * 1024u;
+    if (!tt_probe_read_range(base, hdr_sz, &pst)) return ST_INVALID_IMAGE_FORMAT;
     uint8_t *copy = (uint8_t *)malloc(hdr_sz);
     if (!copy) return ST_NO_MEMORY;
     memcpy(copy, base, hdr_sz);

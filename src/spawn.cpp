@@ -2123,8 +2123,8 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     if (probe_ret && ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     BYTE *b = (BYTE *)info;
-    auto need = [&](ULONG n) -> NTSTATUS {
-        if (len < n) return J_INFO_LENGTH_MISMATCH;
+    auto exact = [&](ULONG n) -> NTSTATUS {
+        if (len != n || !b) return J_INFO_LENGTH_MISMATCH;
         memset(b, 0, n);
         if (ret) memcpy(ret, &n, sizeof n);
         return J_SUCCESS;
@@ -2133,16 +2133,16 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     NTSTATUS st;
     switch (cls) {
     case 1: case 8:   /* basic accounting (48 bytes: TotalProcesses at 36, ActiveProcesses at 40), + IO_COUNTERS (48) */
-        if ((st = need(cls == 1 ? 48 : 96))) return st;
+        if ((st = exact(cls == 1 ? 48 : 96))) return st;
         if (j) {
             DWORD tot = j->total, act = (DWORD)j->procs.size() + j->has_self;
             memcpy(b + 36, &tot, sizeof tot);
             memcpy(b + 40, &act, sizeof act);
         }
         return J_SUCCESS;
-    case 2: if ((st = need(JOB_BASIC_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags; memcpy(b + 16, &lf, sizeof lf); } return J_SUCCESS;
-    case 9: if ((st = need(JOB_EXT_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags; memcpy(b + 16, &lf, sizeof lf); } return J_SUCCESS;
-    case 4: if ((st = need(4))) return st; if (j) { DWORD ui = j->ui; memcpy(b, &ui, sizeof ui); } return J_SUCCESS;
+    case 2: if ((st = exact(JOB_BASIC_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags; memcpy(b + 16, &lf, sizeof lf); } return J_SUCCESS;
+    case 9: if ((st = exact(JOB_EXT_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags; memcpy(b + 16, &lf, sizeof lf); } return J_SUCCESS;
+    case 4: if ((st = exact(4))) return st; if (j) { DWORD ui = j->ui; memcpy(b, &ui, sizeof ui); } return J_SUCCESS;
     case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST: the running members */
         const ULONG E = sizeof(ULONG_PTR), H = 2 * sizeof(DWORD) > E ? 2 * sizeof(DWORD) : E;
         if (len < H + E) return J_INFO_LENGTH_MISMATCH;   /* the header and one entry */

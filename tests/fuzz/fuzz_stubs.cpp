@@ -46,7 +46,7 @@ WEAK void fuzz_init(void)
 }
 
 /* ---- globals ---- */
-WEAK __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked;
+WEAK __thread int tt_nosuspend, tt_suspend_pending, tt_ns_blocked, tt_peek_fault_vm;
 WEAK void tt_nosuspend_leave_slow(void) {}
 WEAK uint64_t tt_region_filter;
 WEAK bool tt_mutex_region_named(const pthread_mutex_t *) { return false; }

@@ -6554,7 +6554,8 @@ int main(int argc, char **argv)
     /* SYSTEM_BASIC_INFORMATION: 7 ULONGs, 3 ULONG_PTRs, then NumberOfProcessors (64 bytes on x64, 44 on x86) */
     const int nproc_off = sizeof(void *) == 8 ? 56 : 40;
     ULONG got = 0;
-    CHECK(NtQuerySystemInformation(0, sbi, sizeof sbi, &got) == 0 && got == (sizeof(void *) == 8 ? 64 : 44));
+    const ULONG sbi_sz = sizeof(void *) == 8 ? 64 : 44;
+    CHECK(NtQuerySystemInformation(0, sbi, sbi_sz, &got) == 0 && got == sbi_sz);
     CHECK(sbi[nproc_off] == (BYTE)si.dwNumberOfProcessors && *(ULONG *)(sbi + 8) == 4096);
     CHECK(*(ULONG_PTR *)(sbi + 28 + (sizeof(void *) == 8 ? 4 : 0) + sizeof(void *)) == (ULONG_PTR)si.lpMaximumApplicationAddress);
     ULONG need = 0;

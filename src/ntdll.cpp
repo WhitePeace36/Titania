@@ -1398,13 +1398,14 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     }
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
+    auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
     switch (cls) {
     case 0: {   /* SystemBasicInformation */
         struct SBI { ULONG Reserved, TimerResolution, PageSize, NumberOfPhysicalPages, LowestPhysicalPageNumber,
                      HighestPhysicalPageNumber, AllocationGranularity; ULONG_PTR MinimumUserModeAddress, MaximumUserModeAddress,
                      ActiveProcessorsAffinityMask; char NumberOfProcessors; };
         static_assert(sizeof(SBI) == (TT_64 ? 64 : 44), "SYSTEM_BASIC_INFORMATION");
-        if (!need(sizeof(SBI))) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(sizeof(SBI))) return ST_INFO_LENGTH_MISMATCH;
         SBI *o = (SBI *)b;
         memset(o, 0, sizeof *o);
         ULONG pages = (ULONG)(tt_phys_total() / 4096);
@@ -1626,8 +1627,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     case 16: return sysinfo_handles(false, buf, len, ret);   /* SystemHandleInformation */
     case 64: return sysinfo_handles(true, buf, len, ret);    /* SystemExtendedHandleInformation */
     case 35: { if (!need(2)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; b[1] = 1; return ST_SUCCESS; }            /* SystemKernelDebuggerInformation: none */
-    case 50: { if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = TT_64 ? (ULONG_PTR)0xFFFF800000000000ull : (ULONG_PTR)0x80000000u; return ST_SUCCESS; }   /* SystemRangeStartInformation */
-    case 103: { if (!need(8)) return ST_INFO_LENGTH_MISMATCH; ((ULONG *)b)[0] = 8; ((ULONG *)b)[1] = 1; return ST_SUCCESS; }   /* SystemCodeIntegrityInformation: enabled */
+    case 50: { if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = TT_64 ? (ULONG_PTR)0xFFFF800000000000ull : (ULONG_PTR)0x80000000u; return ST_SUCCESS; }   /* SystemRangeStartInformation */
+    case 103: { if (!exact(8)) return ST_INFO_LENGTH_MISMATCH; ((ULONG *)b)[0] = 8; ((ULONG *)b)[1] = 1; return ST_SUCCESS; }   /* SystemCodeIntegrityInformation: enabled */
     default: { extern NTSTATUS tt_sysinfo_more(int, void *, ULONG, ULONG *); return tt_sysinfo_more(cls, buf, len, ret); }   /* ntdll_sysinfo.cpp */
     }
 }
@@ -1848,28 +1849,28 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return ST_SUCCESS;
     }
     case 26: {   /* ProcessWow64Information: the 32-bit PEB of a WOW64 process, else 0 */
-        if (!need(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
         extern int tt_process_is_32bit(HANDLE h);
         int r = tt_process_is_32bit(h);
         *(ULONG_PTR *)b = r > 0 ? (h == (HANDLE)(LONG_PTR)-1 ? (ULONG_PTR)tt_peb : (ULONG_PTR)0x7FFDE000) : 0;
         return ST_SUCCESS;
     }
-    case 24: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
-    case 29: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
+    case 24: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
+    case 29: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
     case 18: case 22: case 33: {   /* ProcessPriorityClass, ProcessPriorityBoost, ProcessIoPriority (process_thread.cpp) */
         extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
         return tt_process_sched_info(false, h, cls, buf, len, ret);
     }
     case 12: {   /* ProcessDefaultHardErrorMode: the error mode with SEM_FAILCRITICALERRORS inverted (kernelbase flips it back) */
-        if (!need(4)) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         *(ULONG *)b = (self_process(h) ? k32<UINT (WINAPI *)(void)>("kernel32", "GetErrorMode")() : 0) ^ 1u;
         return ST_SUCCESS;
     }
-    case 34: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1 | 0x8; return ST_SUCCESS; }   /* ProcessExecuteFlags: DEP on, permanent */
+    case 34: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 0x1 | 0x8; return ST_SUCCESS; }   /* ProcessExecuteFlags: DEP on, permanent */
     case 39: case 77: case 97: {   /* ProcessPagePriority, ProcessPowerThrottlingState, ProcessLeapSecondInformation: this
                                     * process's or another's (tt_process_info_serve); one that does not answer: the defaults */
         ULONG n = cls == 39 ? 4 : cls == 77 ? 12 : 8;
-        if (!need(n)) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(n)) return ST_INFO_LENGTH_MISMATCH;
         uint8_t d[24] = {};
         if (cls == 39) d[0] = 5;
         bool reached = true;
@@ -1926,7 +1927,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return ST_SUCCESS;
     }
     case 4: {   /* ProcessTimes: KERNEL_USER_TIMES */
-        if (!need(32)) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(32)) return ST_INFO_LENGTH_MISMATCH;
         struct tms t; times(&t); long hz = sysconf(_SC_CLK_TCK);
         int64_t *q = (int64_t *)b; struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
         q[0] = to_ft(now) - (int64_t)(clock() / CLOCKS_PER_SEC) * 10000000LL; q[1] = 0;
@@ -2180,13 +2181,13 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         }
     }
     uint8_t *b = (uint8_t *)buf;
-    auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
+    auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
     if (remote && cls != 0) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
         struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
         static_assert(sizeof(TBI) == (TT_64 ? 48 : 28), "THREAD_BASIC_INFORMATION");
-        if (!need(sizeof(TBI))) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(sizeof(TBI))) return ST_INFO_LENGTH_MISMATCH;
         TBI *o = (TBI *)b;
         memset(o, 0, sizeof *o);
         if (remote) {
@@ -2204,15 +2205,15 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         return ST_SUCCESS;
     }
     case 9: {
-        if (!need(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
+        if (!exact(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
         void *sa = (void *)t->start;
         if (!sa) { void *ep = tt_module_entry(tt_main_module); sa = ep ? ep : tt_ntdll_rtl_user_thread_start(); }
         memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */
-    case 17: { if (!need(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
-    case 20: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = t->finished ? 1 : 0; memcpy(b, &v, 4); return ST_SUCCESS; } /* ThreadIsTerminated */
-    case 12: { if (!need(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }                   /* ThreadAmILastThread */
+    case 17: { if (!exact(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
+    case 20: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = t->finished ? 1 : 0; memcpy(b, &v, 4); return ST_SUCCESS; } /* ThreadIsTerminated */
+    case 12: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }                   /* ThreadAmILastThread */
     default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
     }
 }
@@ -2611,7 +2612,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     case 0: {   /* ObjectBasicInformation */
         ULONG sz = 56;
         if (ret) memcpy(ret, &sz, sizeof sz);
-        if (len < 56 || !b) return ST_INFO_LENGTH_MISMATCH;
+        if (len != 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
         ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : handle_granted_access(h, o.get());

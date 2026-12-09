@@ -1894,6 +1894,7 @@ run "user32_rim_inject_559 (Wave U32-2: 52 user32 exports — 23 RIM* + 11 Input
 run "gdi_ddi_local_561 (gdi32 Wave GDI-3: final 74 exports -> gdi32 100.0% — GdiEntry1..16, GdiDci*/GdiWinWatch*, GdiConvert*/Local*, Tracking/UMPD/QueryTable)" "GDI_DDI_LOCAL_561 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania gdi_ddi_local_561.exe
 run "combase_internal_560 (Wave CB-3: final 34 combase exports -> 100.0% — ExceptionFilters, ClassCache/DDE, ObjRef/OXID/Identity, STA/StubInvoke/CallCtrl, Surrogate/Disconnect/WinProp/DD/WOW/Hook)" "COMBASE_INTERNAL_560 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combase_internal_560.exe
 run "user32_mag_desk_ime_562 (Wave U32-3: 55 user32 exports — 13 Magnification/ColorTransform + 8 Shutdown/Reasons + 16 Desktop/WinSta/Session/MMCSS + 18 IME/LPK/TSF/DBCS/MBCS/RemoteFonts)" "USER32_MAG_DESK_IME_562 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_mag_desk_ime_562.exe
+run "game_p0_563 (Topic 563: Black Ops Cold War exact-length NtQuery*, ARC Raiders/THE FINALS manual PE with PAGE_NOACCESS gap resources+exports, OpenSSL prefix cert.pem)" "GAME_P0_563 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania game_p0_563.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

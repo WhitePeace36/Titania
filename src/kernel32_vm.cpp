@@ -1542,11 +1542,24 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if (!res) *err = (addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_NOT_ENOUGH_MEMORY);
     return res;
 }
+static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD err, const void *ra)
+{
+    if (tt_code_is_titania(ra)) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(ra, c, sizeof c);
+    TT_TRACE("VirtualAlloc(%p, %#zx, %#x, %#x) failed: err=%u from %s\n",
+             addr, (size_t)size, (unsigned)type, (unsigned)prot, (unsigned)err, c);
+}
 WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
 {
     DWORD e;
     void *r = tt_virtual_alloc(addr, size, type, prot, &e);
-    if (!r) tt_set_last_error(e);
+    if (!r) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            trace_valloc_fail(addr, size, type, prot, e, __builtin_return_address(0));
+        tt_set_last_error(e);
+    }
     return r;
 }
 /* The ...Ex calls (and the Nt ones) on another Titania process run there, through its handle broker (VirtualAllocEx &

@@ -547,6 +547,164 @@ static inline bool gpa_streq(const char *a, const char *b)   /* inline: strcmp w
     while (*a && *a == *b) { a++; b++; }
     return *a == *b;
 }
+static NTSTATUS rtl_image_nt_header_ex_impl(ULONG flags, PVOID base, ULONGLONG size, IMAGE_NT_HEADERS_N **out, bool probe_out);
+
+/* Page-striding fault-safe read probe using tt_peek_u8 (zero syscalls, no external tt_peek_fault_vm).
+ * Callers MUST bounds-check offsets against image size first so ASan fuzzers never peek out of bounds. */
+static bool pe_readable_range(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p;
+    uintptr_t last = a + n - 1;
+    if (last < a) return false;
+    uintptr_t cur = a;
+    for (;;) {
+        uint8_t b = 0;
+        if (!tt_peek_u8((const void *)cur, &b)) return false;
+        if ((cur | 4095u) >= last) return true;
+        cur = (cur | 4095u) + 1;
+    }
+}
+
+/* Validate an unregistered manually-mapped PE base in memory. Probes ONLY DOS + NT + OptionalHeader
+ * fields — NEVER the full SizeOfImage, because manually-mapped PEs have unmapped/PAGE_NOACCESS gaps
+ * between sections. */
+static bool manual_pe_validate(HMODULE h, const uint8_t **nt_out, size_t *size_out)
+{
+    if (!h || ((uintptr_t)h & 3u)) return false;
+    IMAGE_NT_HEADERS_N *nt_hdr = NULL;
+    if (rtl_image_nt_header_ex_impl(1u /* RTL_IMAGE_NT_HEADER_EX_FLAG_NO_RANGE_CHECK */, h, 0, &nt_hdr, false) != 0 || !nt_hdr)
+        return false;
+    const uint8_t *nt = (const uint8_t *)nt_hdr;
+    const uint8_t *opt = nt + 4u + sizeof(IMAGE_FILE_HEADER);
+    uint16_t opt_magic = 0;
+    if (!tt_peek_u16(opt, &opt_magic) || (opt_magic != 0x020Bu && opt_magic != 0x010Bu)) return false;
+    uint16_t opt_sz = 0;
+    if (!tt_peek_u16(nt + 4u + offsetof(IMAGE_FILE_HEADER, SizeOfOptionalHeader), &opt_sz)) return false;
+    size_t min_opt = (opt_magic == 0x020Bu) ? 112u : 96u;
+    if (opt_sz < min_opt) return false;
+    uint32_t soi = 0;
+    if (!tt_peek_u32(opt + 56u, &soi) || soi < 0x100u) return false;
+    uintptr_t baddr = (uintptr_t)h;
+    uintptr_t umax = tt_probe_user_max();
+    if (baddr > umax || (uint64_t)soi - 1u > (uint64_t)(umax - baddr)) return false;
+    uint64_t nt_off = (uint64_t)(nt - (const uint8_t *)h);
+    if (nt_off > (uint64_t)soi || (uint64_t)soi - nt_off < 24u + (uint64_t)opt_sz) return false;
+    if (nt_out) *nt_out = nt;
+    if (size_out) *size_out = (size_t)soi;
+    return true;
+}
+
+/* Fault-safe export resolution from a manually-mapped PE base (with possible section gaps).
+ * Never probes the full SizeOfImage; only touches PE header + EAT directory + probed entries. */
+static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe)
+{
+    const uint8_t *nt = NULL;
+    size_t img_size = 0;
+    if (!manual_pe_validate(h, &nt, &img_size)) {
+        *valid_pe = false;
+        return NULL;
+    }
+    *valid_pe = true;
+    const uint8_t *base = (const uint8_t *)h;
+    const uint8_t *opt = nt + 4u + sizeof(IMAGE_FILE_HEADER);
+    uint16_t opt_magic = 0, opt_sz = 0;
+    if (!tt_peek_u16(opt, &opt_magic) || !tt_peek_u16(nt + 20u, &opt_sz)) return NULL;
+    bool pe64 = (opt_magic == 0x020Bu);
+    size_t min_opt = pe64 ? 112u : 96u;
+    uint32_t ndirs = 0;
+    if (!tt_peek_u32(opt + (pe64 ? 108u : 92u), &ndirs) || ndirs == 0 || opt_sz < min_opt + 8u) return NULL;
+    uint32_t exp_rva = 0, exp_sz = 0;
+    if (!tt_peek_u32(opt + min_opt, &exp_rva) || !tt_peek_u32(opt + min_opt + 4u, &exp_sz)) return NULL;
+    if (!exp_rva || !exp_sz || !rva_in(img_size, exp_rva, sizeof(IMAGE_EXPORT_DIRECTORY))) return NULL;
+    if (!pe_readable_range(base + exp_rva, sizeof(IMAGE_EXPORT_DIRECTORY))) return NULL;
+    IMAGE_EXPORT_DIRECTORY ed = {};
+    memcpy(&ed, base + exp_rva, sizeof ed);
+    if (!ed.NumberOfFunctions || ed.NumberOfFunctions > 0x100000u) return NULL;
+    if (!rva_in(img_size, ed.AddressOfFunctions, (uint64_t)ed.NumberOfFunctions * 4u)) return NULL;
+
+    bool by_name = ((uintptr_t)name >> 16) != 0;
+    DWORD idx = (DWORD)-1;
+    if (by_name) {
+        if (!ed.NumberOfNames || ed.NumberOfNames > 0x100000u) return NULL;
+        if (!rva_in(img_size, ed.AddressOfNames, (uint64_t)ed.NumberOfNames * 4u)) return NULL;
+        if (!rva_in(img_size, ed.AddressOfNameOrdinals, (uint64_t)ed.NumberOfNames * 2u)) return NULL;
+        /* Read caller-supplied export name safely before binary searching */
+        char target[512];
+        size_t tlen = 0;
+        for (;;) {
+            uint8_t ch = 0;
+            if (!tt_peek_u8((const uint8_t *)name + tlen, &ch)) return NULL;
+            if (tlen >= sizeof target) return NULL;
+            target[tlen] = (char)ch;
+            if (!ch) break;
+            tlen++;
+        }
+        int lo = 0, hi = (int)ed.NumberOfNames - 1;
+        while (lo <= hi) {
+            int mid = lo + (hi - lo) / 2;
+            uint32_t nrva = 0;
+            if (!tt_peek_u32(base + ed.AddressOfNames + (size_t)mid * 4u, &nrva) || nrva >= img_size) break;
+            size_t lim = img_size - nrva;
+            int cmp = 0;
+            for (size_t k = 0;; k++) {
+                uint8_t a = (uint8_t)target[k];
+                uint8_t b = 0;
+                if (k >= lim) { cmp = a ? 1 : 0; break; }
+                if (!tt_peek_u8(base + nrva + k, &b)) return NULL;
+                if (a != b) { cmp = (int)a - (int)b; break; }
+                if (!a) break;
+            }
+            if (!cmp) {
+                uint16_t ord_idx = 0;
+                if (!tt_peek_u16(base + ed.AddressOfNameOrdinals + (size_t)mid * 2u, &ord_idx)) return NULL;
+                idx = ord_idx;
+                break;
+            }
+            if (cmp < 0) hi = mid - 1; else lo = mid + 1;
+        }
+    } else {
+        DWORD ord = (DWORD)(uintptr_t)name;
+        if (ord >= ed.Base && ord - ed.Base < ed.NumberOfFunctions) idx = ord - ed.Base;
+    }
+    if (idx == (DWORD)-1 || idx >= ed.NumberOfFunctions) return NULL;
+    uint32_t f_rva = 0;
+    if (!tt_peek_u32(base + ed.AddressOfFunctions + (size_t)idx * 4u, &f_rva) || !f_rva) return NULL;
+    if (f_rva >= exp_rva && (uint64_t)(f_rva - exp_rva) < (uint64_t)exp_sz) {
+        if (f_rva >= img_size) return NULL;
+        char fwd[256];
+        size_t flen = 0, lim = img_size - f_rva;
+        for (;;) {
+            if (flen >= sizeof fwd || flen >= lim) return NULL;
+            uint8_t ch = 0;
+            if (!tt_peek_u8(base + f_rva + flen, &ch)) return NULL;
+            fwd[flen] = (char)ch;
+            if (!ch) break;
+            flen++;
+        }
+        char *dot = strrchr(fwd, '.');
+        if (!dot || dot == fwd || !dot[1]) return NULL;
+        char dll[260];
+        size_t dlen = (size_t)(dot - fwd);
+        if (dlen + 5 > sizeof dll) return NULL;
+        memcpy(dll, fwd, dlen);
+        memcpy(dll + dlen, ".dll", 5);
+        tt_module *tm = tt_load_library(dll, NULL);
+        if (!tm) return NULL;
+        const char *sym = dot + 1;
+        if (sym[0] == '#') {
+            char *endp = NULL;
+            unsigned long o = strtoul(sym + 1, &endp, 10);
+            if (!endp || *endp || !o || o > 0xFFFFu) return NULL;
+            return (FARPROC)tt_get_proc_address(tm, NULL, (WORD)o);
+        }
+        return (FARPROC)tt_get_proc_address(tm, sym, 0);
+    }
+    if (f_rva >= img_size) return NULL;
+    return (FARPROC)(base + f_rva);
+}
+
 static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 {
     /* Builtins and tt_main_module are never unloaded, so they stay lock-free on this path.
@@ -564,8 +722,33 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
             if (m->builtin || m == tt_main_module) perm = m;
         });
     }
-    if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     bool by_name = (uintptr_t)name >> 16;
+    if (!found) {
+        bool valid_pe = false;
+        FARPROC mp = manual_pe_get_proc_address(h, name, &valid_pe);
+        if (!valid_pe) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (!mp) {
+            if (by_name) {
+                if (pe_readable_range(name, 1)) {
+                    char safe[128];
+                    size_t i = 0;
+                    for (; i + 1 < sizeof safe; i++) {
+                        uint8_t ch = 0;
+                        if (!tt_peek_u8((const uint8_t *)name + i, &ch) || !ch) break;
+                        safe[i] = (ch >= 0x20 && ch < 0x7f) ? (char)ch : '?';
+                    }
+                    safe[i] = '\0';
+                    TT_TRACE("GetProcAddress(%p, %s) -> NULL\n", (void *)h, safe);
+                } else {
+                    TT_TRACE("GetProcAddress(%p, <unreadable:%p>) -> NULL\n", (void *)h, (const void *)name);
+                }
+            } else {
+                TT_TRACE("GetProcAddress(%p, #%u) -> NULL\n", (void *)h, (unsigned)(uintptr_t)name);
+            }
+            tt_set_last_error(ERROR_PROC_NOT_FOUND);
+        }
+        return mp;
+    }
     void *p = NULL;
     char mod_name[64] = "";
     if (perm) {
@@ -1098,9 +1281,11 @@ namespace { struct res_ctx { uint8_t *base, *root; size_t size, lim; }; }
 static RES_DIR *res_dir(const res_ctx &c, DWORD off, int *n)
 {
     if (off > c.lim || c.lim - off < sizeof(RES_DIR)) return NULL;
+    if (!pe_readable_range(c.root + off, sizeof(RES_DIR))) return NULL;
     RES_DIR *d = (RES_DIR *)(c.root + off);
     int k = d->NumberOfNamedEntries + d->NumberOfIdEntries;
     if ((c.lim - off - sizeof(RES_DIR)) / sizeof(RES_ENTRY) < (size_t)k) return NULL;
+    if (k > 0 && !pe_readable_range(c.root + off + sizeof(RES_DIR), (size_t)k * sizeof(RES_ENTRY))) return NULL;
     *n = k;
     return d;
 }
@@ -1109,8 +1294,11 @@ static const WORD *res_name(const res_ctx &c, DWORD name)
 {
     size_t off = name & 0x7FFFFFFF;
     if (off > c.lim || c.lim - off < 2) return NULL;
-    const WORD *s = (const WORD *)(c.root + off);
-    return (c.lim - off - 2) / 2 < s[0] ? NULL : s;
+    uint16_t len = 0;
+    if (!tt_peek_u16(c.root + off, &len)) return NULL;
+    if ((c.lim - off - 2) / 2 < len) return NULL;
+    if (len && !pe_readable_range(c.root + off + 2, (size_t)len * 2)) return NULL;
+    return (const WORD *)(c.root + off);
 }
 /* Fault-safe length of a caller-supplied LPCWSTR resource ID (PE resource name length fits in WORD).
  * Returns false if any character faults (unmapped/unreadable pointer). */
@@ -1187,11 +1375,20 @@ static uint8_t *res_image(HMODULE h, size_t *size = nullptr)
         if (size) *size = tt_main_module->size;
         return tt_main_module->base;
     }
-    return tt::with_module_by_addr(h, [size](tt_module *m) -> uint8_t * {
+    uint8_t *mod_base = tt::with_module_by_addr(h, [size](tt_module *m) -> uint8_t * {
         if (!m) return NULL;
         if (size) *size = m->size;
         return m->base;
     });
+    if (mod_base) return mod_base;
+    /* Fallback: manually-mapped PE image not registered in PEB->Ldr (e.g. Embark runtime.dll, XignCode3).
+     * Validate only PE headers (never contiguous SizeOfImage, which may have unmapped/PAGE_NOACCESS gaps). */
+    size_t soi = 0;
+    if (manual_pe_validate(h, NULL, &soi)) {
+        if (size) *size = soi;
+        return (uint8_t *)h;
+    }
+    return NULL;
 }
 static bool res_root_at(uint8_t *base, size_t size, res_ctx *c);
 static bool res_root(HMODULE h, res_ctx *c)
@@ -1207,12 +1404,29 @@ static bool res_root_at(uint8_t *base, size_t size, res_ctx *c)
      * .NET runtime reads its version resource this way): its directories are where its own optional header
      * has them. Bug: the PE32+ layout was assumed, a PE32 file's resources were looked up at a wrong RVA and
      * the search ran off the image (System.Windows.Forms crashed the process). */
-    uint8_t *opt = (uint8_t *)&nt_headers(base)->OptionalHeader;
-    bool pe64 = *(WORD *)opt == 0x20B;
-    if (*(DWORD *)(opt + (pe64 ? 108 : 92)) <= 2) return false;   /* NumberOfRvaAndSizes */
-    IMAGE_DATA_DIRECTORY *rd = (IMAGE_DATA_DIRECTORY *)(opt + (pe64 ? 112 : 96)) + 2;
-    if (!rd->VirtualAddress || !rd->Size || !rva_in(size, rd->VirtualAddress, sizeof(RES_DIR))) return false;   /* VA 0: none (F6) */
-    *c = { base, base + rd->VirtualAddress, size, size - rd->VirtualAddress };
+    if (!base || size < sizeof(IMAGE_DOS_HEADER) || !pe_readable_range(base, sizeof(IMAGE_DOS_HEADER))) return false;
+    uint16_t mz = 0;
+    uint32_t raw_lfanew = 0;
+    if (!tt_peek_u16(base, &mz) || mz != 0x5A4Du) return false;
+    if (!tt_peek_u32(base + offsetof(IMAGE_DOS_HEADER, e_lfanew), &raw_lfanew)) return false;
+    int32_t lfanew = (int32_t)raw_lfanew;
+    if (lfanew <= 0 || !rva_in(size, (uint32_t)lfanew, 4u + sizeof(IMAGE_FILE_HEADER) + 96u)) return false;
+    uint8_t *nt = base + (uint32_t)lfanew;
+    uint32_t sig = 0;
+    if (!tt_peek_u32(nt, &sig) || sig != 0x00004550u) return false;
+    uint16_t opt_sz = 0, opt_magic = 0;
+    if (!tt_peek_u16(nt + 20u, &opt_sz) || !tt_peek_u16(nt + 24u, &opt_magic)) return false;
+    bool pe64 = (opt_magic == 0x020Bu);
+    if (!pe64 && opt_magic != 0x010Bu) return false;
+    size_t min_opt = pe64 ? 112u : 96u;
+    if (opt_sz < min_opt + 24u || !rva_in(size, (uint64_t)(uint32_t)lfanew + 24u, opt_sz)) return false;
+    uint8_t *opt = nt + 24u;
+    uint32_t ndirs = 0;
+    if (!tt_peek_u32(opt + (pe64 ? 108u : 92u), &ndirs) || ndirs <= 2u) return false;   /* NumberOfRvaAndSizes */
+    uint32_t rva = 0, rsz = 0;
+    if (!tt_peek_u32(opt + min_opt + 16u, &rva) || !tt_peek_u32(opt + min_opt + 20u, &rsz)) return false;
+    if (!rva || !rsz || !rva_in(size, rva, sizeof(RES_DIR))) return false;   /* VA 0: none (F6) */
+    *c = { base, base + rva, size, size - rva };
     int n;
     return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
 }
@@ -1259,6 +1473,7 @@ static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD la
     if (hit->OffsetToData & 0x80000000) return RES_DATA_NOT_FOUND;   /* a directory where data belongs */
     /* the data entry, and the data it names, inside the image */
     if (hit->OffsetToData > c->lim || c->lim - hit->OffsetToData < sizeof(RES_DATA)) return RES_DATA_NOT_FOUND;
+    if (!pe_readable_range(c->root + hit->OffsetToData, sizeof(RES_DATA))) return RES_DATA_NOT_FOUND;
     const RES_DATA *d = (const RES_DATA *)(c->root + hit->OffsetToData);
     if (!rva_in(c->size, d->OffsetToData, d->Size)) return RES_DATA_NOT_FOUND;
     *out = c->root + hit->OffsetToData;
@@ -1274,19 +1489,36 @@ const char *tt_main_manifest(size_t *len)
     *len = d->Size;
     return (const char *)c.base + d->OffsetToData;
 }
+static __attribute__((noinline, cold)) void trace_findres_fail(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang, NTSTATUS st, DWORD err, const void *ra)
+{
+    if (tt_code_is_titania(ra)) return;
+    tt::module_loc loc = h && !((uintptr_t)h & 3) ? tt::locate_module_by_addr(h) : tt::module_loc{};
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(ra, c, sizeof c);
+    TT_TRACE("FindResourceExW(%p [%s], type=%#lx name=%#lx lang=%#x) failed: status=%#x err=%u from %s\n",
+             h, loc.found ? loc.name : (h ? "?" : "(main)"), (unsigned long)(uintptr_t)type, (unsigned long)(uintptr_t)name,
+             (unsigned)lang, (unsigned)st, (unsigned)err, c);
+}
 static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, WORD lang)
 {
     void *r = NULL;
     res_ctx c;
     bool have = res_root(h, &c);
-    switch (res_locate(have ? &c : NULL, type, name, lang, 3, false, &r)) {
-    case 0: return r;
-    case (NTSTATUS)0xC0000005: tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL;
-    case RES_NAME_NOT_FOUND: tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL;
-    case RES_LANG_NOT_FOUND: tt_set_last_error(1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */); return NULL;
-    case RES_DATA_NOT_FOUND: if (have) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; } [[fallthrough]];
-    default: tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */); return NULL;
+    NTSTATUS st = res_locate(have ? &c : NULL, type, name, lang, 3, false, &r);
+    if (!st) return r;
+    DWORD err;
+    switch (st) {
+    case (NTSTATUS)0xC0000005: err = 998 /* ERROR_NOACCESS */; break;
+    case RES_NAME_NOT_FOUND: err = 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */; break;
+    case RES_LANG_NOT_FOUND: err = 1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */; break;
+    case RES_DATA_NOT_FOUND: err = have ? 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */ : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */; break;
+    default: err = 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */; break;
     }
+    if (__builtin_expect(tt_debug >= 2, 0))
+        trace_findres_fail(h, type, name, lang, st, err, __builtin_return_address(0));
+    tt_set_last_error(err);
+    return NULL;
 }
 /* LDR_RESOURCE_INFO { Type, Name, Language } (ULONG_PTR, ULONG_PTR, ULONG). A NULL module has no
  * resources here (Wine: STATUS_RESOURCE_DATA_NOT_FOUND). */
@@ -1318,7 +1550,10 @@ static WINAPI NTSTATUS tt_LdrFindResource_U(HMODULE h, const LDR_RESOURCE_INFO_ 
 static WINAPI NTSTATUS tt_LdrFindResourceDirectory_U(HMODULE h, const LDR_RESOURCE_INFO_ *info, ULONG level, void **dir) { return ldr_find(h, info, level, true, dir); }
 static WINAPI NTSTATUS tt_LdrAccessResource(HMODULE h, const RES_DATA *entry, void **ptr, ULONG *size)
 {
-    if (!entry || !tt_mem_readable(entry, sizeof *entry)) return (NTSTATUS)0xC0000005;
+    NTSTATUS pst = 0;
+    if (!entry || !tt_probe_read_range(entry, sizeof *entry, &pst)) return entry ? pst : (NTSTATUS)0xC0000005;
+    if (ptr && !tt_probe_write_range(ptr, sizeof *ptr, &pst)) return pst;
+    if (size && !tt_probe_write_range(size, sizeof *size, &pst)) return pst;
     size_t img_size = 0;
     uint8_t *base = h ? res_image(h, &img_size) : NULL;
     if (!base) return RES_DATA_NOT_FOUND;
@@ -1353,6 +1588,7 @@ static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
     size_t size = 0;
     uint8_t *base = res_image(h, &size);
     if (!res || !base) return NULL;
+    if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     const RES_DATA *d = (const RES_DATA *)res;
     if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
     return base + d->OffsetToData;
@@ -1474,7 +1710,13 @@ static WINAPI BOOL tt_EnumResourceLanguagesExA(HMODULE h, LPCSTR type, LPCSTR na
 static WINAPI BOOL tt_EnumResourceLanguagesA(HMODULE h, LPCSTR type, LPCSTR name, void *fn, LONG_PTR p)
 { return tt_EnumResourceLanguagesExA(h, type, name, fn, p, 0, 0); }
 static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
-static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res) { (void)h; return res ? ((RES_DATA *)res)->Size : 0; }
+static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
+{
+    (void)h;
+    if (!res) return 0;
+    uint32_t sz = 0;
+    return tt_peek_u32((const uint8_t *)res + offsetof(RES_DATA, Size), &sz) ? sz : 0;
+}
 static WINAPI BOOL tt_FreeResource(HANDLE h)
 {
     /* Win32 FreeResource is a legacy no-op returning 0 (FALSE) on success; validate handle readability cleanly. */

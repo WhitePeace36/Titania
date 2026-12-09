@@ -338,7 +338,7 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
 NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
 {
     if (ret) *ret = 2;
-    if (len < 2) return ST_INFO_LENGTH_MISMATCH;
+    if (len != 2 || !buf) return ST_INFO_LENGTH_MISMATCH;
     if (access("/sys/firmware/efi", F_OK)) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
     uint8_t *b = (uint8_t *)buf;
     b[0] = 0; b[1] = 1;

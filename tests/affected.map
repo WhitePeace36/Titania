@@ -503,6 +503,7 @@ tests/combase_winrt_co_557.c ^combase_winrt_co_557\b
 src/gdi_font_emf_ext.cpp ^(gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|printing|export_parity|builtin)\b
 tests/gdi_font_emf_558.c ^gdi_font_emf_558\b
 src/user32_rim_inject_ext.cpp ^(user32_rim_inject_559|user32_dwm_band_556|rawinput|keyboard|user32ext|cursoricon|export_parity|builtin)\b
+tests/game_p0_563.c ^game_p0_563\b
 tests/user32_rim_inject_559.c ^user32_rim_inject_559\b
 src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|gdi_font_emf_558|gdi_opm_icm_555|gdi32|gdi|gdifont|gdiwl|ddraw|printing|export_parity|builtin)\b
 tests/gdi_ddi_local_561.c ^gdi_ddi_local_561\b

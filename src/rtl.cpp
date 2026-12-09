@@ -124,27 +124,46 @@ ULONG count_set(const RTL_BITMAP *b)
     return n;
 }
 
-/* ---- PE images ---- */
+/* ---- PE images (fault-safe per-header probing; never probes full SizeOfImage) ---- */
 const uint8_t *nt_hdr(const void *base)
 {
-    const uint8_t *b = (const uint8_t *)base;
-    if (!b || b[0] != 'M' || b[1] != 'Z') return nullptr;
-    uint32_t off; memcpy(&off, b + 0x3C, 4);
-    if (off > 0x10000000 || memcmp(b + off, "PE\0\0", 4)) return nullptr;
-    return b + off;
+    if (!base) return nullptr;
+    uintptr_t baddr = (uintptr_t)base;
+    uintptr_t umax = tt_probe_user_max();
+    if (baddr > umax || umax - baddr < 0x3Fu) return nullptr;
+    uint16_t mz = 0;
+    if (!tt_peek_u16(base, &mz) || mz != 0x5A4Du) return nullptr;
+    uint32_t off = 0;
+    if (!tt_peek_u32((const uint8_t *)base + 0x3Cu, &off) || off == 0 || off >= 0x10000000u) return nullptr;
+    if ((uint64_t)off > (uint64_t)(umax - baddr) || (uint64_t)(umax - baddr) - off < 26u) return nullptr;
+    const uint8_t *nt = (const uint8_t *)base + off;
+    uint32_t sig = 0;
+    if (!tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
+    return nt;
 }
 struct section { char name[8]; DWORD vsize, va, rawsize, rawptr, relocs, lines; WORD nrelocs, nlines; DWORD flags; };
 const section *sections(const uint8_t *nt, WORD *n)
 {
-    WORD opt; memcpy(n, nt + 6, 2); memcpy(&opt, nt + 20, 2);
-    return (const section *)(nt + 24 + opt);
+    uint16_t nsec = 0, opt = 0;
+    if (!nt || !tt_peek_u16(nt + 6u, &nsec) || !tt_peek_u16(nt + 20u, &opt)) return nullptr;
+    uintptr_t ntaddr = (uintptr_t)nt;
+    uintptr_t umax = tt_probe_user_max();
+    if (ntaddr > umax || (uint64_t)24u + opt > (uint64_t)(umax - ntaddr)) return nullptr;
+    const section *sec = (const section *)(nt + 24u + opt);
+    size_t sbytes = (size_t)nsec * sizeof(section);
+    NTSTATUS pst = 0;
+    if (sbytes && !tt_probe_read_range(sec, sbytes, &pst)) return nullptr;
+    *n = nsec;
+    return sec;
 }
 const section *rva_section(const uint8_t *nt, DWORD rva)
 {
-    WORD n; const section *s = sections(nt, &n);
+    WORD n = 0;
+    const section *s = sections(nt, &n);
+    if (!s) return nullptr;
     for (WORD i = 0; i < n; i++) {
         DWORD size = s[i].vsize ? s[i].vsize : s[i].rawsize;
-        if (rva >= s[i].va && rva < s[i].va + size) return &s[i];
+        if ((uint64_t)rva >= (uint64_t)s[i].va && (uint64_t)rva < (uint64_t)s[i].va + (uint64_t)size) return &s[i];
     }
     return nullptr;
 }
@@ -839,33 +858,54 @@ static WINAPI BOOLEAN tt_RtlTimeFieldsToTime(const TIME_FIELDS *f, LARGE_INTEGER
 
 static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size)
 {
+    NTSTATUS pst = 0;
+    if (size) {
+        if (!tt_probe_write_range(size, sizeof(*size), &pst)) return nullptr;
+        *size = 0;
+    }
     const uint8_t *nt = nt_hdr(base);
-    if (size) *size = 0;
     if (!nt) return nullptr;
-    WORD magic; memcpy(&magic, nt + 24, 2);
-    const uint8_t *dd; DWORD ndirs;
-    if (magic == 0x20B) { memcpy(&ndirs, nt + 24 + 108, 4); dd = nt + 24 + 112; }
-    else if (magic == 0x10B) { memcpy(&ndirs, nt + 24 + 92, 4); dd = nt + 24 + 96; }
+    uint16_t magic = 0, opt_sz = 0;
+    if (!tt_peek_u16(nt + 24u, &magic) || !tt_peek_u16(nt + 20u, &opt_sz)) return nullptr;
+    size_t min_opt;
+    uint32_t ndirs = 0;
+    if (magic == 0x20Bu) { min_opt = 112u; if (opt_sz < min_opt || !tt_peek_u32(nt + 24u + 108u, &ndirs)) return nullptr; }
+    else if (magic == 0x10Bu) { min_opt = 96u; if (opt_sz < min_opt || !tt_peek_u32(nt + 24u + 92u, &ndirs)) return nullptr; }
     else return nullptr;
+    uint32_t max_dirs = (uint32_t)((opt_sz - min_opt) / 8u);
+    if (ndirs > 16u) ndirs = 16u;
+    if (ndirs > max_dirs) ndirs = max_dirs;
     if (dir >= ndirs) return nullptr;
-    DWORD rva, sz; memcpy(&rva, dd + dir * 8, 4); memcpy(&sz, dd + dir * 8 + 4, 4);
+    const uint8_t *dd = nt + 24u + min_opt;
+    uint32_t rva = 0, sz = 0;
+    if (!tt_peek_u32(dd + (size_t)dir * 8u, &rva) || !tt_peek_u32(dd + (size_t)dir * 8u + 4u, &sz)) return nullptr;
     if (!rva) return nullptr;
     if (size) *size = sz;
-    if (image || rva < 0x1000) return (uint8_t *)base + rva;
+    if (image || rva < 0x1000u) return (uint8_t *)base + rva;
     const section *s = rva_section(nt, rva);                         /* a file mapping: sections at their raw offsets */
     return s ? (uint8_t *)base + (rva - s->va + s->rawptr) : nullptr;
 }
 static WINAPI void *tt_RtlImageRvaToSection(const void *nt, HMODULE base, ULONG rva)
 {
     (void)base;
-    if (!nt || memcmp(nt, "PE\0\0", 4)) return nullptr;
+    uint32_t sig = 0;
+    if (!nt || !tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
     return (void *)rva_section((const uint8_t *)nt, rva);
 }
 static WINAPI void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, const section **cache)
 {
-    if (!nt || !base || memcmp(nt, "PE\0\0", 4)) return nullptr;
-    const section *s = cache && *cache ? *cache : nullptr;
-    if (s) { DWORD size = s->vsize ? s->vsize : s->rawsize; if (rva < s->va || rva >= s->va + size) s = nullptr; }
+    uint32_t sig = 0;
+    if (!nt || !base || !tt_peek_u32(nt, &sig) || sig != 0x00004550u) return nullptr;
+    NTSTATUS pst = 0;
+    const section *s = nullptr;
+    if (cache) {
+        if (!tt_probe_read_val(cache, &s, &pst) || !tt_probe_write_range(cache, sizeof(*cache), &pst)) return nullptr;
+        if (s && !tt_probe_read_range(s, sizeof(*s), &pst)) s = nullptr;
+    }
+    if (s) {
+        DWORD size = s->vsize ? s->vsize : s->rawsize;
+        if ((uint64_t)rva < (uint64_t)s->va || (uint64_t)rva >= (uint64_t)s->va + (uint64_t)size) s = nullptr;
+    }
     if (!s) s = rva_section((const uint8_t *)nt, rva);
     if (!s) return nullptr;
     if (cache) *cache = s;
