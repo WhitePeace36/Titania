@@ -41,6 +41,13 @@ struct IDataObject_ : tt::IUnknown {
     virtual HRESULT WINAPI DAdvise(FORMATETC_ *fmt, DWORD advf, tt::IUnknown *sink, DWORD *conn) = 0;
     virtual HRESULT WINAPI DUnadvise(DWORD conn) = 0;
 };
+struct IViewObject_ : tt::IUnknown {   /* only SetAdvise is called; the slots before it keep its place */
+    virtual HRESULT WINAPI Draw(DWORD, LONG, void *, void *, void *, void *, const void *, const void *, void *, ULONG_PTR) = 0;
+    virtual HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, void *, void **) = 0;
+    virtual HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Unfreeze(DWORD) = 0;
+    virtual HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, tt::IUnknown *sink) = 0;
+};
 struct IOleObject_ : tt::IUnknown {
     virtual HRESULT WINAPI SetClientSite(tt::IUnknown *) = 0;
     virtual HRESULT WINAPI GetClientSite(tt::IUnknown **) = 0;
@@ -64,19 +71,21 @@ struct IFillLockBytes_ : tt::IUnknown {
 
 TT_GUID(IID_IMoniker_, 0x0000000f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleCache_1, 0x0000011e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IViewObject_1, 0x0000010d, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDataObject_1, 0x0000010e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IFillLockBytes_, 0x99caf010, 0x415e, 0x11cf, 0x88, 0x14, 0x00, 0xaa, 0x00, 0xb5, 0x69, 0xf5);
 /* private: answered only by FillLockBytes below, with itself */
 TT_GUID(IID_FillLockBytesSelf, 0x6f1c3b52, 0x9d0e, 0x4a67, 0xb3, 0x21, 0x57, 0x3a, 0x0c, 0x1e, 0x88, 0x4d);
 
 constexpr HRESULT MK_S_HIM_ = (HRESULT)0x000401E5, E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
-constexpr HRESULT DV_E_TYMED_ = (HRESULT)0x80040069;
+constexpr HRESULT DV_E_TYMED_ = (HRESULT)0x80040069, DV_E_STGMEDIUM_ = (HRESULT)0x80040066;
 constexpr HRESULT CONVERT10_E_OLESTREAM_GET_ = (HRESULT)0x800401C0, CONVERT10_E_OLESTREAM_FMT_ = (HRESULT)0x800401C2;
 constexpr HRESULT STG_E_INVALIDPOINTER_ = (HRESULT)0x80030009, STG_E_INVALIDNAME_ = (HRESULT)0x800300FC,
                   STG_E_FILEALREADYEXISTS_ = (HRESULT)0x80030050, STG_E_READFAULT_ = (HRESULT)0x8003001E,
                   STG_E_WRITEFAULT_ = (HRESULT)0x8003001D, STG_E_MEDIUMFULL_ = (HRESULT)0x80030070,
                   STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INCOMPLETE_ = (HRESULT)0x80030201,
-                  STG_E_TERMINATED_ = (HRESULT)0x80030202, E_PENDING_ = (HRESULT)0x8000000A;
+                  STG_E_TERMINATED_ = (HRESULT)0x80030202, STG_E_INVALIDHEADER_ = (HRESULT)0x800300FB,
+                  STG_E_DOCFILECORRUPT_ = (HRESULT)0x80030109, E_PENDING_ = (HRESULT)0x8000000A;
 constexpr DWORD STGM_SALL = 0x12;   /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -85,7 +94,8 @@ template <class F> static F api(const char *dll, const char *n) { return (F)tt_b
 
 /* NULL is a valid "in" pointer; a non-NULL one must be readable for cb bytes */
 static WINAPI BOOL tt_IsValidPtrIn(const void *p, UINT cb) { return !p || !cb || tt_mem_readable(p, cb); }
-static WINAPI BOOL tt_IsValidPtrOut(void *p, UINT cb) { return p && (!cb || tt_mem_writable(p, cb)); }
+/* !IsBadWritePtr(p, cb): nothing to write is valid for any pointer, NULL too */
+static WINAPI BOOL tt_IsValidPtrOut(void *p, UINT cb) { return !cb || (p && tt_mem_writable(p, cb)); }
 static WINAPI BOOL tt_IsValidIid(const GUID *iid) { return iid && tt_mem_readable(iid, sizeof(GUID)); }
 
 /* the vtable of an object whose QueryInterface slot can be read, without trusting the pointer */
@@ -204,7 +214,7 @@ static WINAPI HRESULT tt_MonikerRelativePathTo(IMoniker *src, IMoniker *dst, IMo
 
 /* ================================================================== OleCreate*Ex */
 
-constexpr DWORD OLERENDER_NONE_ = 0, OLERENDER_FORMAT_ = 2, OLERENDER_ASIS_ = 3;
+constexpr DWORD OLERENDER_NONE_ = 0, OLERENDER_DRAW_ = 1, OLERENDER_FORMAT_ = 2, OLERENDER_ASIS_ = 3;
 
 /* The argument rules Microsoft documents for the whole family: formats (and their advf) only with
  * OLERENDER_FORMAT, where there is at least one; connections only with a sink. */
@@ -253,15 +263,28 @@ static HRESULT create_ex_formats(void **out, ULONG n, DWORD *advf, FORMATETC_ *f
     if (hr < 0) { obj->Release(); *out = nullptr; }
     return hr;
 }
+/* OLERENDER_DRAW with a sink: the sink becomes the object's view advise (IViewObject::SetAdvise, content
+ * aspect), as Microsoft documents. A view advise has no connection id, so the caller's array stays untouched;
+ * an object without IViewObject, or one that refuses the sink, is still the created object. */
+static void create_ex_view_advise(tt::IUnknown *obj, tt::IUnknown *sink)
+{
+    IViewObject_ *view = nullptr;
+    if (obj->QueryInterface(IID_IViewObject_1, (void **)&view) < 0 || !view) return;
+    view->SetAdvise(1 /* DVASPECT_CONTENT */, 0, sink);
+    view->Release();
+}
 /* The base creators run with OLERENDER_NONE when the Ex call lists formats: each format gets its own advf here.
- * OLECREATE_LEAVERUNNING has nothing to act on: Titania's handler never starts a local server for creation. */
+ * OLECREATE_LEAVERUNNING has nothing to act on: the base creators do not run the object (the handler starts
+ * its server only on IRunnableObject::Run). */
 template <class Base> static HRESULT create_ex(Base base, const GUID *iid, DWORD flags, DWORD render, ULONG n, DWORD *advf,
                                                FORMATETC_ *fmts, tt::IUnknown *sink, DWORD *conns, IStorage *stg, void **out)
 {
     HRESULT hr = create_ex_check(iid, flags, render, n, advf, fmts, sink, conns, stg, out);
     if (hr < 0) return hr;
     hr = base(render == OLERENDER_FORMAT_ ? OLERENDER_NONE_ : render);
-    if (hr < 0 || !*out || !n) return hr;
+    if (hr < 0 || !*out) return hr;
+    if (render == OLERENDER_DRAW_ && sink) create_ex_view_advise((tt::IUnknown *)*out, sink);
+    if (!n) return hr;
     return create_ex_formats(out, n, advf, fmts, sink, conns);
 }
 
@@ -338,14 +361,15 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
     return S_OK;
 }
 /* The presentation object after the embedded object: header (version, FormatID 0 = none), class name, then a
- * standard (METAFILEPICT/BITMAP/DIB: width, height, size, data) or generic (clipboard format, size, data) body. */
+ * standard (METAFILEPICT/BITMAP/DIB: width, height, size, data) or generic (clipboard format, size, data) body.
+ * A generic body whose format is a registered name is CONVERT10_E_OLESTREAM_FMT (the storage is converted). */
 static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorage *stg, WORD *cf, LONG *width, LONG *height,
                                                          DWORD *size, STGMEDIUM_ *med)
 {
     if (!os || !stg || !cf || !width || !height || !size || !med) return E_INVALIDARG;
     if (!os->lpstbl || !os->lpstbl->Get) return E_INVALIDARG;
     if (med->tymed != TYMED_NULL_ && med->tymed != TYMED_ISTREAM_) return DV_E_TYMED_;
-    if (med->tymed == TYMED_ISTREAM_ && !med->u.pstm) return E_INVALIDARG;
+    if (med->tymed == TYMED_ISTREAM_ && !med->u.pstm) return DV_E_STGMEDIUM_;
     *cf = 0; *width = *height = 0; *size = 0;
     HRESULT hr = api<HRESULT (WINAPI *)(OLESTREAM_ *, IStorage *, const void *)>("ole32", "OleConvertOLESTREAMToIStorage")(os, stg, nullptr);
     if (hr < 0) return hr;
@@ -362,11 +386,8 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx(OLESTREAM_ *os, IStorag
         if (!os_u32(os, &w) || !os_u32(os, &h)) return CONVERT10_E_OLESTREAM_GET_;
     } else {
         if (!os_u32(os, &fmt)) return CONVERT10_E_OLESTREAM_GET_;
-        if (!fmt) {   /* a registered format, by name */
-            char name[256];
-            if (!os_str(os, name, sizeof name) || !name[0]) return CONVERT10_E_OLESTREAM_FMT_;
-            fmt = api<UINT (WINAPI *)(const char *)>("user32", "RegisterClipboardFormatA")(name);
-        }
+        /* 0: a registered format given by name. Its layout is not known for certain here, and a wrong guess
+         * would hand out garbage as presentation data: refused. */
         if (!fmt || fmt > 0xFFFF) return CONVERT10_E_OLESTREAM_FMT_;
     }
     if (!os_u32(os, &n)) return CONVERT10_E_OLESTREAM_GET_;
@@ -419,7 +440,8 @@ static WINAPI HRESULT tt_GetDocumentBitStg(IStorage *stg)
     if (hr < 0) return hr;
     return (head[1] & OBJFLAGS_DOCUMENT) ? S_OK : S_FALSE;
 }
-/* sets or clears the bit; a storage without the stream gets a fresh header */
+/* sets or clears the bit; a storage without the stream (or with an empty one) gets a fresh header. A stream
+ * that holds something but not a whole header is left as it is: the call fails. */
 static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
 {
     if (!stg) return E_INVALIDARG;
@@ -427,7 +449,12 @@ static WINAPI HRESULT tt_SetDocumentBitStg(IStorage *stg, BOOL document)
     HRESULT hr = tt_OpenOrCreateStream(stg, ole_name, &s);
     if (hr < 0 || !s) return hr < 0 ? hr : E_UNEXPECTED_;
     OleHeader h = {};
-    bool fresh = read_all(s, &h, sizeof h) < 0;
+    ULONG got = 0;
+    if ((hr = s->Read(&h, sizeof h, &got)) < 0 || (got && got < sizeof h)) {
+        s->Release();
+        return hr < 0 ? hr : STG_E_READFAULT_;
+    }
+    bool fresh = !got;
     if (fresh) h = { OLE_VERSION, 0, 0, 0 };
     DWORD nf = document ? h.flags | OBJFLAGS_DOCUMENT : h.flags & ~OBJFLAGS_DOCUMENT;
     if (fresh || nf != h.flags) {
@@ -486,15 +513,20 @@ static HRESULT write_moniker(IStream *s, IMoniker *mk)
     if ((hr = s->Seek((int64_t)at, 0, nullptr)) >= 0 && (hr = write_all(s, &size, 4)) >= 0) hr = s->Seek((int64_t)end, 0, nullptr);
     return hr;
 }
-/* A fresh "\1Ole": header (the convert bit of the old stream survives), then the object's relative moniker
+/* A fresh "\1Ole": header (the document and convert bits of the old stream survive), then the object's relative moniker
  * when it has one. obj may be NULL (no moniker). */
 static WINAPI HRESULT tt_WriteOleStg(IStorage *stg, IOleObject_ *obj, DWORD reserved, IStream **stm_out)
 {
     if (stm_out) *stm_out = nullptr;
     if (!stg) return E_INVALIDARG;
     OleHeader h = { OLE_VERSION, 0, 0, reserved };
-    if (api<HRESULT (WINAPI *)(IStorage *)>("ole32", "GetConvertStg")(stg) == S_OK) h.flags |= OBJFLAGS_CONVERT;
     IStream *s = nullptr;
+    if (stg->OpenStream(ole_name, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &s) >= 0 && s) {
+        DWORD old[2] = {};
+        if (read_all(s, old, sizeof old) >= 0) h.flags = old[1] & (OBJFLAGS_DOCUMENT | OBJFLAGS_CONVERT);
+        s->Release();
+        s = nullptr;
+    }
     HRESULT hr = stg->CreateStream(ole_name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s);
     if (hr < 0 || !s) return hr < 0 ? hr : E_UNEXPECTED_;
     IMoniker *mk = nullptr;
@@ -581,7 +613,13 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     alignas(8) uint64_t high = 0;   /* bytes filled so far, from offset 0 */
     enum { FILLING, DONE, CANCELED } state = FILLING;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    explicit FillLockBytes(ILockBytes *l) : lb(l) { lb->AddRef(); }
+    /* what the array already holds counts as filled: FillAppend goes behind it, nothing of it is overwritten */
+    explicit FillLockBytes(ILockBytes *l) : lb(l)
+    {
+        lb->AddRef();
+        STATSTG st = {};
+        if (lb->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0) high = st.cbSize;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -598,31 +636,37 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
         if (!r) { lb->Release(); delete this; }
         return (ULONG)r;
     }
-    /* the caller holds lock */
-    HRESULT fill(uint64_t off, const void *pv, ULONG cb, ULONG *written)
+    /* The array is a program's object and may call back into this one from WriteAt: it is written without the
+     * lock. Appends are serialised by their own lock, so the mark read before the write is still the end after it. */
+    pthread_mutex_t append_lock = PTHREAD_MUTEX_INITIALIZER;
+    HRESULT WINAPI FillAppend(const void *pv, ULONG cb, ULONG *written) override
     {
         if (written) *written = 0;
         if (!pv && cb) return STG_E_INVALIDPOINTER_;
-        if (state != FILLING) return STG_E_TERMINATED_;
-        uint64_t end;
+        tt::ScopedLock serial(append_lock);
+        uint64_t off, end;
+        {
+            tt::ScopedLock l(lock);
+            if (state != FILLING) return STG_E_TERMINATED_;
+            off = high;
+        }
         if (__builtin_add_overflow(off, (uint64_t)cb, &end)) return STG_E_MEDIUMFULL_;
         ULONG put = 0;
         HRESULT hr = cb ? lb->WriteAt(off, pv, cb, &put) : S_OK;
         if (hr < 0) return hr;
         if (put > cb) put = cb;   /* a foreign array's count is not trusted */
-        if (off + put > high) high = off + put;
+        {
+            tt::ScopedLock l(lock);
+            high = off + put;
+        }
         if (written) *written = put;
         return S_OK;
     }
-    HRESULT WINAPI FillAppend(const void *pv, ULONG cb, ULONG *written) override
+    /* Windows does not implement it either (documented: E_NOTIMPL) */
+    HRESULT WINAPI FillAt(uint64_t, const void *, ULONG, ULONG *written) override
     {
-        tt::ScopedLock l(lock);
-        return fill(high, pv, cb, written);
-    }
-    HRESULT WINAPI FillAt(uint64_t off, const void *pv, ULONG cb, ULONG *written) override
-    {
-        tt::ScopedLock l(lock);
-        return fill(off, pv, cb, written);
+        if (written) *written = 0;
+        return E_NOTIMPL;
     }
     HRESULT WINAPI SetFillSize(uint64_t size) override { return lb->SetSize(size); }
     HRESULT WINAPI Terminate(BOOL canceled) override
@@ -663,7 +707,8 @@ static WINAPI HRESULT tt_StgGetIFillLockBytesOnILockBytes(ILockBytes *lb, IFillL
     *out = new FillLockBytes(lb);
     return S_OK;
 }
-/* the file is created when missing and keeps what it holds (a resumed download) */
+/* The file is created when missing. An existing one is never truncated: what it holds is the filled part, and
+ * FillAppend continues behind it (Windows' handling of an existing file is not known; this one loses no data). */
 static WINAPI HRESULT tt_StgGetIFillLockBytesOnFile(const WCHAR *name, IFillLockBytes_ **out)
 {
     if (!out) return STG_E_INVALIDPOINTER_;
@@ -692,10 +737,13 @@ static WINAPI HRESULT tt_StgOpenAsyncDocfileOnIFillLockBytes(tt::IUnknown *flb, 
     typedef HRESULT (WINAPI *open_t)(ILockBytes *, IStorage *, DWORD, SNB, DWORD, IStorage **);
     hr = api<open_t>("ole32", "StgOpenStorageOnILockBytes")(lb, nullptr, mode, nullptr, 0, out);
     lb->Release();
-    /* A storage that does not open while the fill still runs is one whose header or directory has not arrived
-     * (the opener sees a short array, not the pending read): try again later. After Terminate the error stands. */
+    /* While the fill still runs, the errors a missing or half-arrived header gives (the opener sees a short
+     * array, not the pending read) mean: try again later. Any other error, and any after Terminate, stands.
+     * The private IID is one no foreign object has a reason to answer, so the cast is to this file's class. */
+    bool short_header = hr == STG_E_FILEALREADYEXISTS_ || hr == STG_E_INVALIDHEADER_ || hr == STG_E_READFAULT_ ||
+                        hr == STG_E_DOCFILECORRUPT_;
     IFillLockBytes_ *self = nullptr;
-    if (hr < 0 && hr != E_PENDING_ && flb->QueryInterface(IID_FillLockBytesSelf, (void **)&self) >= 0 && self) {
+    if (short_header && flb->QueryInterface(IID_FillLockBytesSelf, (void **)&self) >= 0 && self) {
         if (static_cast<FillLockBytes *>(self)->filling()) hr = E_PENDING_;
         self->Release();
     }
