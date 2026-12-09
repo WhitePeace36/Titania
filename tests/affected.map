@@ -487,3 +487,5 @@ src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|codepage|console|base_fwd_538|ex
 tests/kernelbase_nls_549.c ^kernelbase_nls_549\b
 src/kernelbase_internal_ext.cpp ^(kernelbase_internal_550|pipe|registry|files|kernel32_win10_txf_543|base_fwd_538|export_parity|builtin)\b
 tests/kernelbase_internal_550.c ^kernelbase_internal_550\b
+src/kernel32_console_vdm_ext.cpp ^(kernel32_console_vdm_552|console|export_parity|builtin|sxs|kernelext)\b
+tests/kernel32_console_vdm_552.c ^kernel32_console_vdm_552\b
