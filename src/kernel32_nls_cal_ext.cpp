@@ -1,0 +1,3014 @@
+/*
+ * Topic 551: kernel32.dll Wave K32-2 — 70 kernel32-only exports
+ * (plan-kernel-waves.md K32-2).
+ *
+ * Groups:
+ *   1. Documented (3): GetDurationFormat, NotifyUILanguageChange, uaw_wcslen
+ *   2. Calendar / NLS / Sort / MUI / Daylight / UAW (40)
+ *   3. Heap & VirtualBuffer (10)
+ *   4. Alternate Computer Names, LZ, Ini, ComPlus, EventLog (17)
+ *
+ * All 70 exports are registered exclusively on kernel32.dll via
+ * TT_EXPORTS("kernel32", ...).
+ */
+#include "titania.h"
+#include "nls.h"
+#include "codepage.h"
+#include "fingerprint.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <limits.h>
+#include <pthread.h>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <wctype.h>
+
+extern int tt_console_tty_kind(HANDLE h);
+extern int tt_console_buffer_kind(HANDLE h);
+
+namespace {
+
+/* Win32 error codes */
+constexpr DWORD ERR_SUCCESS_K2              = 0u;
+constexpr DWORD ERR_FILE_NOT_FOUND_K2       = 2u;
+constexpr DWORD ERR_INVALID_HANDLE_K2       = 6u;
+constexpr DWORD ERR_NOT_ENOUGH_MEMORY_K2    = 8u;
+constexpr DWORD ERR_OUTOFMEMORY_K2          = 14u;
+constexpr DWORD ERR_NOT_SUPPORTED_K2        = 50u;
+constexpr DWORD ERR_INVALID_PARAMETER_K2    = 87u;
+constexpr DWORD ERR_CALL_NOT_IMPLEMENTED_K2 = 120u;
+constexpr DWORD ERR_INSUFFICIENT_BUFFER_K2  = 122u;
+constexpr DWORD ERR_ALREADY_EXISTS_K2       = 183u;
+constexpr DWORD ERR_MORE_DATA_K2            = 234u;
+constexpr DWORD ERR_NOACCESS_K2             = 998u;
+constexpr DWORD ERR_INVALID_FLAGS_K2        = 1004u;
+constexpr DWORD ERR_NOT_FOUND_K2            = 1168u;
+constexpr DWORD ERR_RESOURCE_NOT_FOUND_K2   = 1814u;
+
+/* NTSTATUS codes */
+constexpr NTSTATUS ST_SUCCESS_K2           = 0;
+constexpr NTSTATUS ST_BUFFER_OVERFLOW_K2   = (NTSTATUS)0x80000005u;
+constexpr NTSTATUS ST_ACCESS_VIOLATION_K2  = (NTSTATUS)0xC0000005u;
+constexpr NTSTATUS ST_INVALID_PARAM_K2     = (NTSTATUS)0xC000000Du;
+constexpr NTSTATUS ST_BUFFER_TOO_SMALL_K2  = (NTSTATUS)0xC0000023u;
+constexpr NTSTATUS ST_UNSUCCESSFUL_K2      = (NTSTATUS)0xC0000001u;
+constexpr NTSTATUS ST_NOT_SUPPORTED_K2     = (NTSTATUS)0xC00000BBu;
+
+/* Memory flags */
+constexpr DWORD MEM_COMMIT_K2    = 0x1000u;
+constexpr DWORD MEM_RESERVE_K2   = 0x2000u;
+constexpr DWORD MEM_DECOMMIT_K2  = 0x4000u;
+constexpr DWORD MEM_RELEASE_K2   = 0x8000u;
+constexpr DWORD PAGE_RW_K2       = 0x04u;
+
+/* Exception filter return values */
+constexpr DWORD EXC_CONTINUE_SEARCH_K2    = 0u;
+constexpr DWORD EXC_CONTINUE_EXECUTION_K2 = 0xFFFFFFFFu;
+
+/* Calendar IDs */
+constexpr DWORD CAL_GREGORIAN_K2              = 1u;
+constexpr DWORD CAL_GREGORIAN_US_K2           = 2u;
+constexpr DWORD CAL_JAPAN_K2                  = 3u;
+constexpr DWORD CAL_TAIWAN_K2                 = 4u;
+constexpr DWORD CAL_KOREA_K2                  = 5u;
+constexpr DWORD CAL_HIJRI_K2                  = 6u;
+constexpr DWORD CAL_THAI_K2                   = 7u;
+constexpr DWORD CAL_GREGORIAN_ME_FRENCH_K2    = 9u;
+constexpr DWORD CAL_GREGORIAN_ARABIC_K2       = 10u;
+constexpr DWORD CAL_GREGORIAN_XLIT_ENGLISH_K2 = 11u;
+constexpr DWORD CAL_GREGORIAN_XLIT_FRENCH_K2  = 12u;
+constexpr DWORD CAL_UMALQURA_K2               = 23u;
+
+/* Locale / Date flags */
+constexpr DWORD LOCALE_NOUSEROVERRIDE_K2 = 0x80000000u;
+constexpr DWORD LOCALE_USE_CP_ACP_K2     = 0x40000000u;
+constexpr DWORD DATE_SHORTDATE_K2        = 0x00000001u;
+constexpr DWORD DATE_LONGDATE_K2         = 0x00000002u;
+constexpr DWORD DATE_YEARMONTH_K2        = 0x00000008u;
+constexpr DWORD DATE_LTRREADING_K2       = 0x00000010u;
+constexpr DWORD DATE_RTLREADING_K2       = 0x00000020u;
+constexpr DWORD DATE_AUTOLAYOUT_K2       = 0x00000040u;
+constexpr DWORD DATE_MONTHDAY_K2         = 0x00000080u;
+
+/* MUI flags */
+constexpr DWORD MUI_LANGUAGE_ID_K2   = 0x00000004u;
+constexpr DWORD MUI_LANGUAGE_NAME_K2 = 0x00000008u;
+
+/* LZ errors */
+constexpr int LZERROR_BADINHANDLE_K2 = -1;
+
+/* Structs matching Windows ABI */
+struct SYSTEMTIME_K2 {
+    WORD wYear;
+    WORD wMonth;
+    WORD wDayOfWeek;
+    WORD wDay;
+    WORD wHour;
+    WORD wMinute;
+    WORD wSecond;
+    WORD wMilliseconds;
+};
+static_assert(sizeof(SYSTEMTIME_K2) == 16, "SYSTEMTIME ABI size");
+
+struct CALDATETIME_K2 {
+    DWORD CalId;
+    UINT  Era;
+    UINT  Year;
+    UINT  Month;
+    UINT  Day;
+    UINT  DayOfWeek;
+    UINT  Hour;
+    UINT  Minute;
+    UINT  Second;
+    ULONG Tick;
+};
+static_assert(sizeof(CALDATETIME_K2) == 40, "CALDATETIME ABI size");
+
+struct VIRTUAL_BUFFER_K2 {
+    void *Base;
+    ULONG PageSize;
+    void *CommitLimit;
+    void *ReserveLimit;
+};
+
+struct EXCEPTION_POINTERS_K2 {
+    EXCEPTION_RECORD *ExceptionRecord;
+    void *ContextRecord;
+};
+
+struct RTL_HEAP_USAGE_K2 {
+    ULONG  Length;
+    SIZE_T BytesAllocated;
+    SIZE_T BytesCommitted;
+    SIZE_T BytesReserved;
+    SIZE_T BytesReservedMaximum;
+    void  *Entries;
+    void  *AddedEntries;
+    void  *RemovedEntries;
+    ULONG_PTR Reserved[8];
+};
+static_assert(sizeof(RTL_HEAP_USAGE_K2) == (TT_64 ? 0x80 : 0x40), "RTL_HEAP_USAGE ABI size");
+
+struct RTL_HEAP_TAG_INFO_K2 {
+    ULONG  NumberOfAllocations;
+    ULONG  NumberOfFrees;
+    SIZE_T BytesAllocated;
+};
+static_assert(sizeof(RTL_HEAP_TAG_INFO_K2) == (TT_64 ? 16 : 12), "RTL_HEAP_TAG_INFO ABI size");
+
+struct SaveLastError {
+    DWORD saved;
+    SaveLastError() : saved(tt_get_last_error()) {}
+    ~SaveLastError() { tt_set_last_error(saved); }
+    SaveLastError(const SaveLastError &) = delete;
+    SaveLastError &operator=(const SaveLastError &) = delete;
+};
+
+struct GuestBuf {
+    void *ptr = nullptr;
+    explicit GuestBuf(size_t n, bool zero = false) {
+        if (n) ptr = tt_heap_alloc(n, zero);
+    }
+    ~GuestBuf() {
+        if (ptr) tt_heap_free(ptr);
+    }
+    GuestBuf(GuestBuf &&o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+    GuestBuf &operator=(GuestBuf &&o) noexcept {
+        if (this != &o) {
+            if (ptr) tt_heap_free(ptr);
+            ptr = o.ptr;
+            o.ptr = nullptr;
+        }
+        return *this;
+    }
+    GuestBuf(const GuestBuf &) = delete;
+    GuestBuf &operator=(const GuestBuf &) = delete;
+};
+
+template <class Fn>
+static Fn k32_fn(void **slot, const char *name)
+{
+    return (Fn)tt_cached_builtin(slot, "kernel32", name);
+}
+
+template <class Fn>
+static Fn ntdll_fn(void **slot, const char *name)
+{
+    return (Fn)tt_cached_builtin(slot, "ntdll", name);
+}
+
+template <class Fn>
+static Fn adv32_fn(void **slot, const char *name)
+{
+    return (Fn)tt_cached_builtin(slot, "advapi32", name);
+}
+
+static DWORD ntstatus_to_win32(NTSTATUS st)
+{
+    static void *s_conv;
+    auto conv = ntdll_fn<ULONG (WINAPI *)(NTSTATUS)>(&s_conv, "RtlNtStatusToDosError");
+    return conv ? (DWORD)conv(st) : ERR_INVALID_PARAMETER_K2;
+}
+
+static bool probe_read(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_read_range(p, n, &st);
+}
+
+static bool probe_write(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_write_range(p, n, &st);
+}
+
+template <typename T>
+static bool probe_read_val(const T *p, T *out)
+{
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_read_val(p, out, &st);
+}
+
+template <typename T>
+static bool probe_write_val(T *p, const T &val)
+{
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_write_val(p, val, &st);
+}
+
+static bool read_guest_wstr(const WCHAR *p, size_t max_chars, std::u16string &out)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(p, max_chars, &len)) return false;
+    out.resize(len);
+    if (len) memcpy(&out[0], p, len * sizeof(WCHAR));
+    return true;
+}
+
+static bool read_guest_astr(const char *p, size_t max_chars, std::string &out)
+{
+    if (!p) return false;
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(p, max_chars, &len)) return false;
+    out.assign(p, len);
+    return true;
+}
+
+static std::u16string ansi_to_u16(const std::string &s)
+{
+    if (s.empty()) return {};
+    WCHAR *w = tt_acp2w(s.c_str(), (int)s.size());
+    if (!w) return {};
+    size_t n = tt_wcslen(w);
+    std::u16string r((const char16_t *)w, n);
+    free(w);
+    return r;
+}
+
+static std::string u16_to_ansi(const std::u16string &s)
+{
+    if (s.empty()) return {};
+    int need = tt_utf16_to_acp((const WCHAR *)s.data(), (int)s.size(), nullptr, 0);
+    if (need <= 0) return {};
+    std::string out((size_t)need, '\0');
+    int got = tt_utf16_to_acp((const WCHAR *)s.data(), (int)s.size(), &out[0], need);
+    if (got <= 0) return {};
+    out.resize((size_t)got);
+    return out;
+}
+
+static void append_u16_ascii(std::u16string &out, const char *s)
+{
+    for (; *s; s++) out.push_back((char16_t)(unsigned char)*s);
+}
+
+static void append_u16_uint(std::u16string &out, uint64_t val, int min_digits)
+{
+    char buf[32];
+    int n = 0;
+    do {
+        buf[n++] = (char)('0' + (val % 10));
+        val /= 10;
+    } while (val > 0 && n < 30);
+    while (n < min_digits && n < 30) buf[n++] = '0';
+    for (int i = n - 1; i >= 0; i--) out.push_back((char16_t)(unsigned char)buf[i]);
+}
+
+static bool u16_ieq(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (towlower((wint_t)a[i]) != towlower((wint_t)b[i])) return false;
+    }
+    return true;
+}
+
+/* ==================================================================
+ * Group 1: Documented — GetDurationFormat & NotifyUILanguageChange
+ * ================================================================== */
+
+static int format_duration_impl(const tt_nls_locale *loc, DWORD dwFlags,
+                                const SYSTEMTIME_K2 *lpDuration, ULONGLONG ullDuration,
+                                const WCHAR *lpFormat, WCHAR *lpDurationStr, int cchDuration)
+{
+    if (!loc) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0;
+    }
+    if (dwFlags & ~LOCALE_NOUSEROVERRIDE_K2) {
+        tt_set_last_error(ERR_INVALID_FLAGS_K2);
+        return 0;
+    }
+    if (lpFormat && (dwFlags & LOCALE_NOUSEROVERRIDE_K2)) {
+        tt_set_last_error(ERR_INVALID_FLAGS_K2);
+        return 0;
+    }
+    if (cchDuration < 0 || (cchDuration > 0 && !lpDurationStr)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0;
+    }
+    if (cchDuration > 0 && !probe_write(lpDurationStr, (size_t)cchDuration * sizeof(WCHAR))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return 0;
+    }
+
+    uint64_t total_100ns = ullDuration;
+    if (lpDuration) {
+        SYSTEMTIME_K2 st = {};
+        if (!probe_read_val(lpDuration, &st)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0;
+        }
+        if (st.wHour > 23 || st.wMinute > 59 || st.wSecond > 59 || st.wMilliseconds > 999) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+            return 0;
+        }
+        uint64_t secs = (uint64_t)st.wDay * 86400ULL + (uint64_t)st.wHour * 3600ULL
+                      + (uint64_t)st.wMinute * 60ULL + (uint64_t)st.wSecond;
+        total_100ns = secs * 10000000ULL + (uint64_t)st.wMilliseconds * 10000ULL;
+    }
+
+    std::u16string fmt;
+    if (lpFormat) {
+        if (!read_guest_wstr(lpFormat, 2048, fmt)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0;
+        }
+    } else {
+        const WCHAR *def = tt_nls_str(loc, 0x5Du /* LOCALE_SDURATION */);
+        if (def && def[0]) {
+            fmt.assign((const char16_t *)def);
+        } else {
+            fmt = u"hh:mm:ss";
+        }
+    }
+
+    /* Pass 1: discover which units appear outside quoted literals */
+    bool has_d = false, has_h = false, has_m = false, has_s = false;
+    for (size_t i = 0; i < fmt.size(); ) {
+        char16_t c = fmt[i];
+        if (c == '\'') {
+            i++;
+            while (i < fmt.size()) {
+                if (fmt[i] == '\'') {
+                    i++;
+                    if (i < fmt.size() && fmt[i] == '\'') { i++; continue; }
+                    break;
+                }
+                i++;
+            }
+            continue;
+        }
+        if (c == 'd') { has_d = true; while (i < fmt.size() && fmt[i] == 'd') i++; }
+        else if (c == 'h') { has_h = true; while (i < fmt.size() && fmt[i] == 'h') i++; }
+        else if (c == 'm') { has_m = true; while (i < fmt.size() && fmt[i] == 'm') i++; }
+        else if (c == 's') { has_s = true; while (i < fmt.size() && fmt[i] == 's') i++; }
+        else i++;
+    }
+
+    uint64_t rem = total_100ns;
+    uint64_t days = 0, hours = 0, mins = 0, secs = 0;
+    if (has_d) { days  = rem / 864000000000ULL; rem %= 864000000000ULL; }
+    if (has_h) { hours = rem / 36000000000ULL;  rem %= 36000000000ULL;  }
+    if (has_m) { mins  = rem / 600000000ULL;    rem %= 600000000ULL;    }
+    if (has_s) { secs  = rem / 10000000ULL;     rem %= 10000000ULL;     }
+    uint64_t frac7 = rem % 10000000ULL; /* 7 decimal digits of fractional second */
+
+    /* Pass 2: emit formatted duration */
+    std::u16string out;
+    out.reserve(fmt.size() + 32);
+    for (size_t i = 0; i < fmt.size(); ) {
+        char16_t c = fmt[i];
+        if (c == '\'') {
+            i++;
+            while (i < fmt.size()) {
+                if (fmt[i] == '\'') {
+                    i++;
+                    if (i < fmt.size() && fmt[i] == '\'') {
+                        out.push_back('\'');
+                        i++;
+                        continue;
+                    }
+                    break;
+                }
+                out.push_back(fmt[i++]);
+            }
+            continue;
+        }
+        if (c == 'd' || c == 'h' || c == 'm' || c == 's') {
+            size_t j = i;
+            while (j < fmt.size() && fmt[j] == c) j++;
+            int count = (int)(j - i);
+            uint64_t v = (c == 'd') ? days : (c == 'h' ? hours : (c == 'm' ? mins : secs));
+            append_u16_uint(out, v, count);
+            i = j;
+            continue;
+        }
+        if (c == 'f' || c == 'F') {
+            size_t j = i;
+            while (j < fmt.size() && fmt[j] == c) j++;
+            int count = (int)(j - i);
+            if (count > 9) count = 9;
+            char digits[10];
+            uint64_t t = frac7;
+            for (int k = 6; k >= 0; k--) { digits[k] = (char)('0' + (t % 10)); t /= 10; }
+            digits[7] = '0';
+            digits[8] = '0';
+            int emit = count;
+            if (c == 'F') {
+                while (emit > 0 && digits[emit - 1] == '0') emit--;
+            }
+            for (int k = 0; k < emit; k++) out.push_back((char16_t)(unsigned char)digits[k]);
+            i = j;
+            continue;
+        }
+        out.push_back(c);
+        i++;
+    }
+
+    int need = (int)out.size() + 1;
+    if (cchDuration == 0) return need;
+    if (cchDuration < need) {
+        tt_set_last_error(ERR_INSUFFICIENT_BUFFER_K2);
+        return 0;
+    }
+    if (!out.empty()) memcpy(lpDurationStr, out.data(), out.size() * sizeof(WCHAR));
+    lpDurationStr[out.size()] = 0;
+    return need;
+}
+
+/* ==================================================================
+ * Group 2A: Calendar / CALDATETIME Arithmetic & Formatting (17)
+ * ================================================================== */
+
+/* Howard Hinnant civil <-> Rata Die (0001-01-01 = day 0, Mon = 1) */
+static int64_t greg_to_rd(int64_t y, unsigned m, unsigned d)
+{
+    y -= (m <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    /* Hinnant epoch 0000-03-01 -> 0001-01-01 is day 306 */
+    return era * 146097 + (int64_t)doe - 306;
+}
+
+static void rd_to_greg(int64_t rd, int &y, unsigned &m, unsigned &d)
+{
+    int64_t z = rd + 306;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097);
+    unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t yr = (int64_t)yoe + era * 400;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    unsigned mp = (5 * doy + 2) / 153;
+    d = doy - (153 * mp + 2) / 5 + 1;
+    m = mp + (mp < 10 ? 3 : -9);
+    yr += (m <= 2);
+    y = (int)yr;
+}
+
+static UINT rd_to_dow(int64_t rd)
+{
+    /* 0001-01-01 (rd=0) is Monday (1). Sun=0..Sat=6 */
+    int64_t r = (rd + 1) % 7;
+    if (r < 0) r += 7;
+    return (UINT)r;
+}
+
+static bool is_greg_leap(int y)
+{
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+static UINT greg_days_in_month(int y, UINT m)
+{
+    static const UINT md[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (m < 1 || m > 12) return 0;
+    return md[m - 1] + (m == 2 && is_greg_leap(y) ? 1u : 0u);
+}
+
+/* Japanese Imperial eras: 1=Meiji, 2=Taisho, 3=Showa, 4=Heisei, 5=Reiwa */
+struct JapanEra {
+    UINT era;
+    int start_y, start_m, start_d;
+    int end_y, end_m, end_d;
+    const char *name;
+};
+
+static const JapanEra kJapanEras[] = {
+    { 1, 1868,  9,  8, 1912,  7, 29, "Meiji"  },
+    { 2, 1912,  7, 30, 1926, 12, 24, "Taisho" },
+    { 3, 1926, 12, 25, 1989,  1,  7, "Showa"  },
+    { 4, 1989,  1,  8, 2019,  4, 30, "Heisei" },
+    { 5, 2019,  5,  1, 9999, 12, 31, "Reiwa"  },
+};
+static constexpr UINT kJapanEraCount = 5;
+
+/* Tabular Hijri (Islamic) calendar arithmetic */
+static bool is_hijri_leap(UINT hy)
+{
+    /* 30-year cycle: years 2,5,7,10,13,16,18,21,24,26,29 are leap */
+    static const uint32_t mask = (1u << 2) | (1u << 5) | (1u << 7) | (1u << 10) | (1u << 13)
+                               | (1u << 16) | (1u << 18) | (1u << 21) | (1u << 24) | (1u << 26) | (1u << 29);
+    UINT r = hy % 30u;
+    return (mask & (1u << r)) != 0;
+}
+
+static UINT hijri_days_in_month(UINT hy, UINT hm)
+{
+    if (hm < 1 || hm > 12) return 0;
+    if (hm == 12) return is_hijri_leap(hy) ? 30u : 29u;
+    return (hm & 1u) ? 30u : 29u;
+}
+
+/* Epoch: Hijri 1-01-01 = Gregorian 622-07-18 (Windows Hijri epoch = RD 227014) */
+static constexpr int64_t kHijriEpochRD = 227014; /* greg_to_rd(622, 7, 18) */
+
+static int64_t hijri_to_rd(UINT hy, UINT hm, UINT hd)
+{
+    int64_t y = (int64_t)hy - 1;
+    int64_t cycles = y / 30;
+    int64_t rem_y = y % 30;
+    int64_t days = cycles * 10631 + rem_y * 354;
+    for (UINT i = 1; i <= (UINT)rem_y; i++) {
+        if (is_hijri_leap(i)) days++;
+    }
+    for (UINT m = 1; m < hm; m++) days += hijri_days_in_month(hy, m);
+    days += (int64_t)(hd - 1);
+    return kHijriEpochRD + days;
+}
+
+static bool rd_to_hijri(int64_t rd, UINT &hy, UINT &hm, UINT &hd)
+{
+    if (rd < kHijriEpochRD) return false;
+    int64_t d = rd - kHijriEpochRD;
+    int64_t cycles = d / 10631;
+    d %= 10631;
+    UINT y = (UINT)(cycles * 30 + 1);
+    for (;;) {
+        int64_t ylen = is_hijri_leap(y) ? 355 : 354;
+        if (d < ylen) break;
+        d -= ylen;
+        y++;
+    }
+    UINT m = 1;
+    while (m <= 12) {
+        int64_t mlen = (int64_t)hijri_days_in_month(y, m);
+        if (d < mlen) break;
+        d -= mlen;
+        m++;
+    }
+    hy = y;
+    hm = m;
+    hd = (UINT)(d + 1);
+    return hy >= 1 && hy <= 9666;
+}
+
+static bool is_supported_calid(DWORD calId)
+{
+    switch (calId) {
+    case CAL_GREGORIAN_K2:
+    case CAL_GREGORIAN_US_K2:
+    case CAL_JAPAN_K2:
+    case CAL_TAIWAN_K2:
+    case CAL_KOREA_K2:
+    case CAL_HIJRI_K2:
+    case CAL_THAI_K2:
+    case CAL_GREGORIAN_ME_FRENCH_K2:
+    case CAL_GREGORIAN_ARABIC_K2:
+    case CAL_GREGORIAN_XLIT_ENGLISH_K2:
+    case CAL_GREGORIAN_XLIT_FRENCH_K2:
+    case CAL_UMALQURA_K2:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool is_greg_like_calid(DWORD calId)
+{
+    return calId == CAL_GREGORIAN_K2 || calId == CAL_GREGORIAN_US_K2
+        || calId == CAL_GREGORIAN_ME_FRENCH_K2 || calId == CAL_GREGORIAN_ARABIC_K2
+        || calId == CAL_GREGORIAN_XLIT_ENGLISH_K2 || calId == CAL_GREGORIAN_XLIT_FRENCH_K2;
+}
+
+static bool cal_to_greg_year(DWORD calId, UINT year, UINT era, int &gy)
+{
+    if (is_greg_like_calid(calId)) {
+        if (era != 1 || year < 1 || year > 9999) return false;
+        gy = (int)year;
+        return true;
+    }
+    if (calId == CAL_JAPAN_K2) {
+        if (era < 1 || era > kJapanEraCount || year < 1) return false;
+        const JapanEra &e = kJapanEras[era - 1];
+        int g = (e.start_y - 1) + (int)year;
+        if (g < e.start_y || g > e.end_y) return false;
+        gy = g;
+        return true;
+    }
+    if (calId == CAL_TAIWAN_K2) {
+        if (era != 1 || year < 1 || year > 8088) return false;
+        gy = (int)year + 1911;
+        return true;
+    }
+    if (calId == CAL_KOREA_K2) {
+        if (era != 1 || year < 2334 || year > 12332) return false;
+        gy = (int)year - 2333;
+        return true;
+    }
+    if (calId == CAL_THAI_K2) {
+        if (era != 1 || year < 544 || year > 10542) return false;
+        gy = (int)year - 543;
+        return true;
+    }
+    return false;
+}
+
+static bool cal_is_leap_year(DWORD calId, UINT year, UINT era, bool &out)
+{
+    if (!is_supported_calid(calId)) return false;
+    if (calId == CAL_HIJRI_K2 || calId == CAL_UMALQURA_K2) {
+        if (era != 1 || year < 1 || year > 9666) return false;
+        out = is_hijri_leap(year);
+        return true;
+    }
+    int gy = 0;
+    if (!cal_to_greg_year(calId, year, era, gy)) return false;
+    out = is_greg_leap(gy);
+    return true;
+}
+
+static UINT cal_months_in_year(DWORD calId, UINT year, UINT era)
+{
+    bool dummy = false;
+    if (!cal_is_leap_year(calId, year, era, dummy)) return 0;
+    return 12u;
+}
+
+static UINT cal_days_in_month(DWORD calId, UINT month, UINT year, UINT era)
+{
+    if (!is_supported_calid(calId) || month < 1 || month > 12) return 0;
+    if (calId == CAL_HIJRI_K2 || calId == CAL_UMALQURA_K2) {
+        if (era != 1 || year < 1 || year > 9666) return 0;
+        return hijri_days_in_month(year, month);
+    }
+    int gy = 0;
+    if (!cal_to_greg_year(calId, year, era, gy)) return 0;
+    return greg_days_in_month(gy, month);
+}
+
+static bool cal_supported_rd_range(DWORD calId, int64_t &min_rd, int64_t &max_rd)
+{
+    if (!is_supported_calid(calId)) return false;
+    max_rd = greg_to_rd(9999, 12, 31);
+    if (calId == CAL_JAPAN_K2) {
+        min_rd = greg_to_rd(1868, 9, 8);
+    } else if (calId == CAL_TAIWAN_K2) {
+        min_rd = greg_to_rd(1912, 1, 1);
+    } else if (calId == CAL_HIJRI_K2 || calId == CAL_UMALQURA_K2) {
+        min_rd = kHijriEpochRD;
+        max_rd = hijri_to_rd(9666, 4, 3);
+        int64_t gmax = greg_to_rd(9999, 12, 31);
+        if (max_rd > gmax) max_rd = gmax;
+    } else {
+        min_rd = greg_to_rd(1, 1, 1);
+    }
+    return true;
+}
+
+static bool cal_date_to_rd(const CALDATETIME_K2 &dt, int64_t &rd_out)
+{
+    if (!is_supported_calid(dt.CalId)) return false;
+    if (dt.Hour > 23 || dt.Minute > 59 || dt.Second > 59 || dt.Tick > 9999999u) return false;
+    UINT dim = cal_days_in_month(dt.CalId, dt.Month, dt.Year, dt.Era);
+    if (dim == 0 || dt.Day < 1 || dt.Day > dim) return false;
+
+    int64_t rd = 0;
+    if (dt.CalId == CAL_HIJRI_K2 || dt.CalId == CAL_UMALQURA_K2) {
+        rd = hijri_to_rd(dt.Year, dt.Month, dt.Day);
+    } else {
+        int gy = 0;
+        if (!cal_to_greg_year(dt.CalId, dt.Year, dt.Era, gy)) return false;
+        rd = greg_to_rd(gy, dt.Month, dt.Day);
+        if (dt.CalId == CAL_JAPAN_K2) {
+            const JapanEra &e = kJapanEras[dt.Era - 1];
+            int64_t lo = greg_to_rd(e.start_y, (unsigned)e.start_m, (unsigned)e.start_d);
+            int64_t hi = greg_to_rd(e.end_y, (unsigned)e.end_m, (unsigned)e.end_d);
+            if (rd < lo || rd > hi) return false;
+        }
+    }
+    int64_t min_rd = 0, max_rd = 0;
+    if (!cal_supported_rd_range(dt.CalId, min_rd, max_rd)) return false;
+    if (rd < min_rd || rd > max_rd) return false;
+    rd_out = rd;
+    return true;
+}
+
+static bool rd_to_cal_date(int64_t rd, DWORD calId, CALDATETIME_K2 &dt)
+{
+    int64_t min_rd = 0, max_rd = 0;
+    if (!cal_supported_rd_range(calId, min_rd, max_rd)) return false;
+    if (rd < min_rd || rd > max_rd) return false;
+
+    dt.CalId = calId;
+    dt.DayOfWeek = rd_to_dow(rd);
+
+    if (calId == CAL_HIJRI_K2 || calId == CAL_UMALQURA_K2) {
+        UINT hy = 0, hm = 0, hd = 0;
+        if (!rd_to_hijri(rd, hy, hm, hd)) return false;
+        dt.Era = 1;
+        dt.Year = hy;
+        dt.Month = hm;
+        dt.Day = hd;
+        return true;
+    }
+
+    int gy = 0;
+    unsigned gm = 0, gd = 0;
+    rd_to_greg(rd, gy, gm, gd);
+    dt.Month = gm;
+    dt.Day = gd;
+
+    if (calId == CAL_JAPAN_K2) {
+        for (UINT i = kJapanEraCount; i > 0; i--) {
+            const JapanEra &e = kJapanEras[i - 1];
+            int64_t lo = greg_to_rd(e.start_y, (unsigned)e.start_m, (unsigned)e.start_d);
+            if (rd >= lo) {
+                dt.Era = e.era;
+                dt.Year = (UINT)(gy - e.start_y + 1);
+                return true;
+            }
+        }
+        return false;
+    }
+    dt.Era = 1;
+    if (calId == CAL_TAIWAN_K2) dt.Year = (UINT)(gy - 1911);
+    else if (calId == CAL_KOREA_K2) dt.Year = (UINT)(gy + 2333);
+    else if (calId == CAL_THAI_K2) dt.Year = (UINT)(gy + 543);
+    else dt.Year = (UINT)gy;
+    return true;
+}
+
+static int format_cal_date_impl(const tt_nls_locale *loc, DWORD dwFlags,
+                                const CALDATETIME_K2 *lpCalDateTime,
+                                const WCHAR *lpFormat, WCHAR *lpDateStr, int cchDate)
+{
+    if (!loc || !lpCalDateTime) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0;
+    }
+    constexpr DWORD kStyleFlags = DATE_SHORTDATE_K2 | DATE_LONGDATE_K2 | DATE_YEARMONTH_K2 | DATE_MONTHDAY_K2;
+    constexpr DWORD kAllowedFlags = kStyleFlags | DATE_LTRREADING_K2 | DATE_RTLREADING_K2 | DATE_AUTOLAYOUT_K2
+                                  | LOCALE_NOUSEROVERRIDE_K2 | LOCALE_USE_CP_ACP_K2;
+    if (dwFlags & ~kAllowedFlags) {
+        tt_set_last_error(ERR_INVALID_FLAGS_K2);
+        return 0;
+    }
+    if (lpFormat && (dwFlags & kStyleFlags)) {
+        tt_set_last_error(ERR_INVALID_FLAGS_K2);
+        return 0;
+    }
+    if (cchDate < 0 || (cchDate > 0 && !lpDateStr)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0;
+    }
+    if (cchDate > 0 && !probe_write(lpDateStr, (size_t)cchDate * sizeof(WCHAR))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return 0;
+    }
+
+    CALDATETIME_K2 dt = {};
+    if (!probe_read_val(lpCalDateTime, &dt)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return 0;
+    }
+    int64_t rd = 0;
+    if (!cal_date_to_rd(dt, rd)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0;
+    }
+    UINT dow = rd_to_dow(rd);
+
+    std::u16string fmt;
+    if (lpFormat) {
+        if (!read_guest_wstr(lpFormat, 2048, fmt)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0;
+        }
+    } else {
+        DWORD lctype = 0x1Fu; /* LOCALE_SSHORTDATE */
+        if (dwFlags & DATE_LONGDATE_K2) lctype = 0x20u;
+        else if (dwFlags & DATE_YEARMONTH_K2) lctype = 0x1006u;
+        else if (dwFlags & DATE_MONTHDAY_K2) lctype = 0x78u;
+        const WCHAR *def = tt_nls_str(loc, lctype);
+        if (def && def[0]) fmt.assign((const char16_t *)def);
+        else fmt = u"M/d/yyyy";
+    }
+
+    static const char *const kHijriMonths[12] = {
+        "Muharram", "Safar", "Rabi' al-Awwal", "Rabi' al-Thani",
+        "Jumada al-Ula", "Jumada al-Akhirah", "Rajab", "Sha'ban",
+        "Ramadan", "Shawwal", "Dhu al-Qi'dah", "Dhu al-Hijjah"
+    };
+
+    std::u16string out;
+    out.reserve(fmt.size() + 32);
+    for (size_t i = 0; i < fmt.size(); ) {
+        char16_t c = fmt[i];
+        if (c == '\'') {
+            i++;
+            while (i < fmt.size()) {
+                if (fmt[i] == '\'') {
+                    i++;
+                    if (i < fmt.size() && fmt[i] == '\'') { out.push_back('\''); i++; continue; }
+                    break;
+                }
+                out.push_back(fmt[i++]);
+            }
+            continue;
+        }
+        size_t j = i;
+        while (j < fmt.size() && fmt[j] == c) j++;
+        int n = (int)(j - i);
+
+        if (c == 'g') {
+            const char *era_name = "A.D.";
+            if (dt.CalId == CAL_JAPAN_K2 && dt.Era >= 1 && dt.Era <= kJapanEraCount)
+                era_name = kJapanEras[dt.Era - 1].name;
+            else if (dt.CalId == CAL_TAIWAN_K2) era_name = "Minguo";
+            else if (dt.CalId == CAL_THAI_K2) era_name = "B.E.";
+            else if (dt.CalId == CAL_KOREA_K2) era_name = "Tangun";
+            else if (dt.CalId == CAL_HIJRI_K2 || dt.CalId == CAL_UMALQURA_K2) era_name = "A.H.";
+            append_u16_ascii(out, era_name);
+            i = j;
+        } else if (c == 'y') {
+            if (n == 1) append_u16_uint(out, dt.Year % 100u, 1);
+            else if (n == 2) append_u16_uint(out, dt.Year % 100u, 2);
+            else append_u16_uint(out, dt.Year, n >= 5 ? 5 : 4);
+            i = j;
+        } else if (c == 'M') {
+            if (n == 1) append_u16_uint(out, dt.Month, 1);
+            else if (n == 2) append_u16_uint(out, dt.Month, 2);
+            else if (dt.CalId == CAL_HIJRI_K2 || dt.CalId == CAL_UMALQURA_K2) {
+                const char *mn = kHijriMonths[(dt.Month - 1) % 12];
+                if (n == 3) {
+                    for (int k = 0; k < 3 && mn[k]; k++) out.push_back((char16_t)(unsigned char)mn[k]);
+                } else {
+                    append_u16_ascii(out, mn);
+                }
+            } else {
+                const WCHAR *mn = tt_nls_month(loc, (int)(dt.Month - 1), n == 3);
+                if (mn && mn[0]) out.append((const char16_t *)mn);
+                else append_u16_uint(out, dt.Month, 2);
+            }
+            i = j;
+        } else if (c == 'd') {
+            if (n == 1) append_u16_uint(out, dt.Day, 1);
+            else if (n == 2) append_u16_uint(out, dt.Day, 2);
+            else {
+                const WCHAR *dn = tt_nls_day(loc, (int)dow, n == 3);
+                if (dn && dn[0]) out.append((const char16_t *)dn);
+                else append_u16_uint(out, dt.Day, 2);
+            }
+            i = j;
+        } else {
+            out.push_back(c);
+            i++;
+        }
+    }
+
+    int need = (int)out.size() + 1;
+    if (cchDate == 0) return need;
+    if (cchDate < need) {
+        tt_set_last_error(ERR_INSUFFICIENT_BUFFER_K2);
+        return 0;
+    }
+    if (!out.empty()) memcpy(lpDateStr, out.data(), out.size() * sizeof(WCHAR));
+    lpDateStr[out.size()] = 0;
+    return need;
+}
+
+/* ==================================================================
+ * Group 2B: UAW (Unaligned Wide String) helpers
+ * ================================================================== */
+
+static bool uaw_read_u16(const uint8_t *p, WCHAR *out)
+{
+    if (!probe_read(p, 2)) return false;
+    memcpy(out, p, 2);
+    return true;
+}
+
+static bool uaw_read_str(const void *p, size_t max_chars, std::u16string &out)
+{
+    if (!p) return false;
+    const uint8_t *b = (const uint8_t *)p;
+    out.clear();
+    for (size_t i = 0; i < max_chars; i++) {
+        WCHAR ch = 0;
+        if (!uaw_read_u16(b + i * 2, &ch)) return false;
+        if (ch == 0) return true;
+        out.push_back((char16_t)ch);
+    }
+    return true;
+}
+
+/* ==================================================================
+ * Group 2C: Sort Handle Table, Console NLS Mode, Daylight Flag
+ * ================================================================== */
+
+constexpr uint32_t SORT_HANDLE_TAG_K2 = 0x53540000u; /* 'ST' */
+constexpr size_t   MAX_SORT_HANDLES   = 4096u;
+
+struct SortHandleSlot {
+    bool in_use = false;
+    uint16_t gen = 0;
+    HANDLE handle = nullptr;
+    const tt_nls_locale *loc = nullptr;
+    DWORD flags = 0;
+};
+
+pthread_mutex_t g_sort_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<SortHandleSlot> g_sort_slots;
+
+pthread_mutex_t g_console_nls_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<HANDLE, DWORD> g_console_nls_modes;
+constexpr size_t MAX_CONSOLE_NLS_ENTRIES = 1024u;
+
+std::atomic<DWORD> g_daylight_flag{0};
+
+/* ==================================================================
+ * Group 3: Heap Tag Table (guest-heap-backed names) & Heap Flags
+ * ================================================================== */
+
+constexpr size_t MAX_TAGGED_HEAPS = 64u;
+constexpr size_t MAX_TAGS_PER_HEAP = 256u;
+
+struct HeapTagEntry {
+    WCHAR *guest_name = nullptr; /* allocated via tt_heap_alloc(25 * 2) */
+    ULONG  allocs = 0;
+    ULONG  frees = 0;
+    SIZE_T bytes = 0;
+};
+
+struct HeapTagState {
+    std::vector<HeapTagEntry> tags;
+};
+
+pthread_mutex_t g_heap_k2_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<HANDLE, HeapTagState> g_heap_tags_k2;
+std::unordered_map<HANDLE, DWORD> g_heap_flags_k2;
+
+static bool validate_heap_handle(HANDLE hHeap)
+{
+    if (!hHeap) return false;
+    static void *s_val;
+    auto val = ntdll_fn<BOOLEAN (WINAPI *)(HANDLE, ULONG, const void *)>(&s_val, "RtlValidateHeap");
+    return val && val(hHeap, 0, nullptr) != 0;
+}
+
+/* ==================================================================
+ * Group 4: Alternate Computer Names Store & ComPlus Status
+ * ================================================================== */
+
+constexpr size_t MAX_ALT_COMP_NAMES = 64u;
+pthread_mutex_t g_comp_names_lock = PTHREAD_MUTEX_INITIALIZER;
+bool g_comp_names_init = false;
+std::u16string g_primary_comp_name;
+std::vector<std::u16string> g_alt_comp_names;
+
+std::atomic<ULONG> g_complus_status{TT_64 ? 1u : 0u};
+
+static void ensure_comp_names_init_locked()
+{
+    if (g_comp_names_init) return;
+    std::string host = tt_fp::dns_host_name();
+    if (host.empty()) host = tt_fp::computer_name();
+    if (host.empty()) host = "TITANIA";
+    g_primary_comp_name.clear();
+    for (char c : host) g_primary_comp_name.push_back((char16_t)(unsigned char)c);
+    g_comp_names_init = true;
+}
+
+static bool valid_computer_name_str(const std::u16string &s)
+{
+    if (s.empty() || s.size() > 255) return false;
+    for (char16_t c : s) {
+        if (c < 0x20 || c == ' ' || c == '\\' || c == '/' || c == ':' || c == '*'
+            || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')
+            return false;
+    }
+    return true;
+}
+
+static DWORD add_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
+{
+    if (ulFlags != 0 || !valid_computer_name_str(name)) return ERR_INVALID_PARAMETER_K2;
+    tt::ScopedLock l(g_comp_names_lock);
+    ensure_comp_names_init_locked();
+    if (u16_ieq(g_primary_comp_name, name)) return ERR_ALREADY_EXISTS_K2;
+    for (const auto &e : g_alt_comp_names) {
+        if (u16_ieq(e, name)) return ERR_ALREADY_EXISTS_K2;
+    }
+    if (g_alt_comp_names.size() >= MAX_ALT_COMP_NAMES) return ERR_NOT_ENOUGH_MEMORY_K2;
+    g_alt_comp_names.push_back(name);
+    return ERR_SUCCESS_K2;
+}
+
+static DWORD remove_alt_comp_name_impl(const std::u16string &name, ULONG ulFlags)
+{
+    if (ulFlags != 0 || name.empty() || name.size() > 255) return ERR_INVALID_PARAMETER_K2;
+    tt::ScopedLock l(g_comp_names_lock);
+    ensure_comp_names_init_locked();
+    for (auto it = g_alt_comp_names.begin(); it != g_alt_comp_names.end(); ++it) {
+        if (u16_ieq(*it, name)) {
+            g_alt_comp_names.erase(it);
+            return ERR_SUCCESS_K2;
+        }
+    }
+    return ERR_FILE_NOT_FOUND_K2;
+}
+
+static DWORD set_primary_comp_name_impl(const std::u16string &name, ULONG ulFlags)
+{
+    if (ulFlags != 0 || !valid_computer_name_str(name)) return ERR_INVALID_PARAMETER_K2;
+    tt::ScopedLock l(g_comp_names_lock);
+    ensure_comp_names_init_locked();
+    if (u16_ieq(g_primary_comp_name, name)) return ERR_SUCCESS_K2;
+    /* Promote existing alternate or replace primary */
+    for (auto it = g_alt_comp_names.begin(); it != g_alt_comp_names.end(); ++it) {
+        if (u16_ieq(*it, name)) {
+            std::u16string old_primary = g_primary_comp_name;
+            g_primary_comp_name = *it;
+            *it = old_primary;
+            return ERR_SUCCESS_K2;
+        }
+    }
+    g_primary_comp_name = name;
+    return ERR_SUCCESS_K2;
+}
+
+static DWORD collect_comp_names(int nameType, ULONG ulFlags, std::vector<std::u16string> &out)
+{
+    if (ulFlags != 0 || nameType < 0 || nameType > 2) return ERR_INVALID_PARAMETER_K2;
+    tt::ScopedLock l(g_comp_names_lock);
+    ensure_comp_names_init_locked();
+    out.clear();
+    if (nameType == 0 || nameType == 2) out.push_back(g_primary_comp_name);
+    if (nameType == 1 || nameType == 2) {
+        for (const auto &e : g_alt_comp_names) out.push_back(e);
+    }
+    return ERR_SUCCESS_K2;
+}
+
+} // namespace
+
+/* ==================================================================
+ * Exported Functions — Group 1: Documented (3)
+ * ================================================================== */
+
+static WINAPI int tt_GetDurationFormat(DWORD Locale, DWORD dwFlags, const SYSTEMTIME_K2 *lpDuration,
+                                       ULONGLONG ullDuration, const WCHAR *lpFormat,
+                                       WCHAR *lpDurationStr, int cchDuration)
+{
+    return format_duration_impl(tt_nls_from_lcid(Locale), dwFlags, lpDuration, ullDuration,
+                                lpFormat, lpDurationStr, cchDuration);
+}
+
+static WINAPI BOOL tt_NotifyUILanguageChange(DWORD dwFlags, const WCHAR *pcwstrNewLanguage,
+                                             const WCHAR *pcwstrPreviousLanguage,
+                                             DWORD dwReserved, DWORD *pdwStatusRtrn)
+{
+    if (dwReserved != 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if ((dwFlags & MUI_LANGUAGE_ID_K2) && (dwFlags & MUI_LANGUAGE_NAME_K2)) {
+        tt_set_last_error(ERR_INVALID_FLAGS_K2);
+        return FALSE;
+    }
+    constexpr DWORD kAllowedMuiFlags = 0x0FFCu;
+    if (dwFlags & ~kAllowedMuiFlags) {
+        tt_set_last_error(ERR_INVALID_FLAGS_K2);
+        return FALSE;
+    }
+    if (pcwstrNewLanguage) {
+        std::u16string tmp;
+        if (!read_guest_wstr(pcwstrNewLanguage, 256, tmp)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return FALSE;
+        }
+    }
+    if (pcwstrPreviousLanguage) {
+        std::u16string tmp;
+        if (!read_guest_wstr(pcwstrPreviousLanguage, 256, tmp)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return FALSE;
+        }
+    }
+    if (pdwStatusRtrn) {
+        DWORD zero = 0;
+        if (!probe_write_val(pdwStatusRtrn, zero)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static CDECL SIZE_T tt_uaw_wcslen(const void *String)
+{
+    SaveLastError sle;
+    if (!String) return 0;
+    const uint8_t *b = (const uint8_t *)String;
+    SIZE_T len = 0;
+    for (; len < 0x10000000u; len++) {
+        WCHAR ch = 0;
+        if (!uaw_read_u16(b + len * 2, &ch)) return 0;
+        if (ch == 0) break;
+    }
+    return len;
+}
+
+/* ==================================================================
+ * Exported Functions — Group 2: Calendar / NLS / Sort / MUI / Daylight / UAW (40)
+ * ================================================================== */
+
+static WINAPI BOOL tt_IsValidCalDateTime(CALDATETIME_K2 *lpCalDateTime, DWORD calId)
+{
+    if (!lpCalDateTime) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 dt = {};
+    if (!probe_read_val(lpCalDateTime, &dt)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    if (!is_supported_calid(calId) || dt.CalId != calId) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    int64_t rd = 0;
+    if (!cal_date_to_rd(dt, rd)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ConvertCalDateTimeToSystemTime(const CALDATETIME_K2 *lpCalDateTime,
+                                                     SYSTEMTIME_K2 *lpSystemTime)
+{
+    if (!lpCalDateTime || !lpSystemTime) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 dt = {};
+    if (!probe_read_val(lpCalDateTime, &dt)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    if (!probe_write(lpSystemTime, sizeof(SYSTEMTIME_K2))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    int64_t rd = 0;
+    if (!cal_date_to_rd(dt, rd)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    int gy = 0;
+    unsigned gm = 0, gd = 0;
+    rd_to_greg(rd, gy, gm, gd);
+    SYSTEMTIME_K2 st = {};
+    st.wYear         = (WORD)gy;
+    st.wMonth        = (WORD)gm;
+    st.wDayOfWeek    = (WORD)rd_to_dow(rd);
+    st.wDay          = (WORD)gd;
+    st.wHour         = (WORD)dt.Hour;
+    st.wMinute       = (WORD)dt.Minute;
+    st.wSecond       = (WORD)dt.Second;
+    st.wMilliseconds = (WORD)(dt.Tick / 10000u);
+    memcpy(lpSystemTime, &st, sizeof(st));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ConvertSystemTimeToCalDateTime(const SYSTEMTIME_K2 *lpSysTime,
+                                                     DWORD calId, CALDATETIME_K2 *lpCalDateTime)
+{
+    if (!lpSysTime || !lpCalDateTime || !is_supported_calid(calId)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    SYSTEMTIME_K2 st = {};
+    if (!probe_read_val(lpSysTime, &st)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    if (!probe_write(lpCalDateTime, sizeof(CALDATETIME_K2))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    if (st.wYear < 1 || st.wYear > 9999 || st.wMonth < 1 || st.wMonth > 12) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    UINT dim = greg_days_in_month((int)st.wYear, st.wMonth);
+    if (st.wDay < 1 || st.wDay > dim || st.wHour > 23 || st.wMinute > 59
+        || st.wSecond > 59 || st.wMilliseconds > 999) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    int64_t rd = greg_to_rd((int)st.wYear, st.wMonth, st.wDay);
+    CALDATETIME_K2 dt = {};
+    if (!rd_to_cal_date(rd, calId, dt)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    dt.Hour   = st.wHour;
+    dt.Minute = st.wMinute;
+    dt.Second = st.wSecond;
+    dt.Tick   = (ULONG)st.wMilliseconds * 10000u;
+    memcpy(lpCalDateTime, &dt, sizeof(dt));
+    return TRUE;
+}
+
+static WINAPI UINT tt_ConvertNLSDayOfWeekToWin32DayOfWeek(UINT nlsDayOfWeek)
+{
+    if (nlsDayOfWeek > 6u) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0u;
+    }
+    return (nlsDayOfWeek + 1u) % 7u;
+}
+
+static WINAPI BOOL tt_UpdateCalendarDayOfWeek(CALDATETIME_K2 *lpCalDateTime)
+{
+    if (!lpCalDateTime) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 dt = {};
+    if (!probe_read_val(lpCalDateTime, &dt) || !probe_write(lpCalDateTime, sizeof(dt))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    int64_t rd = 0;
+    if (!cal_date_to_rd(dt, rd)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    dt.DayOfWeek = rd_to_dow(rd);
+    memcpy(lpCalDateTime, &dt, sizeof(dt));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CompareCalendarDates(const CALDATETIME_K2 *lpCalDateTime1,
+                                           const CALDATETIME_K2 *lpCalDateTime2,
+                                           LONG *lpCompareResult)
+{
+    if (!lpCalDateTime1 || !lpCalDateTime2 || !lpCompareResult) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 dt1 = {}, dt2 = {};
+    if (!probe_read_val(lpCalDateTime1, &dt1) || !probe_read_val(lpCalDateTime2, &dt2)
+        || !probe_write(lpCompareResult, sizeof(LONG))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    int64_t rd1 = 0, rd2 = 0;
+    if (!cal_date_to_rd(dt1, rd1) || !cal_date_to_rd(dt2, rd2)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    int64_t tod1 = (((int64_t)dt1.Hour * 60 + dt1.Minute) * 60 + dt1.Second) * 10000000LL + dt1.Tick;
+    int64_t tod2 = (((int64_t)dt2.Hour * 60 + dt2.Minute) * 60 + dt2.Second) * 10000000LL + dt2.Tick;
+    LONG cmp = 0;
+    if (rd1 < rd2) cmp = -1;
+    else if (rd1 > rd2) cmp = 1;
+    else if (tod1 < tod2) cmp = -1;
+    else if (tod1 > tod2) cmp = 1;
+    *lpCompareResult = cmp;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetCalendarDifferenceInDays(const CALDATETIME_K2 *lpCalDateTime1,
+                                                  const CALDATETIME_K2 *lpCalDateTime2,
+                                                  LONG *lpResult)
+{
+    if (!lpCalDateTime1 || !lpCalDateTime2 || !lpResult) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 dt1 = {}, dt2 = {};
+    if (!probe_read_val(lpCalDateTime1, &dt1) || !probe_read_val(lpCalDateTime2, &dt2)
+        || !probe_write(lpResult, sizeof(LONG))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    int64_t rd1 = 0, rd2 = 0;
+    if (!cal_date_to_rd(dt1, rd1) || !cal_date_to_rd(dt2, rd2)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    int64_t diff = rd2 - rd1;
+    if (diff < INT32_MIN || diff > INT32_MAX) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    *lpResult = (LONG)diff;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_AdjustCalendarDate(CALDATETIME_K2 *lpCalDateTime, int calUnit, int amount)
+{
+    if (!lpCalDateTime || calUnit < 0 || calUnit > 8) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 dt = {};
+    if (!probe_read_val(lpCalDateTime, &dt) || !probe_write(lpCalDateTime, sizeof(dt))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    int64_t rd = 0;
+    if (!cal_date_to_rd(dt, rd)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+
+    if (amount == 0) {
+        dt.DayOfWeek = rd_to_dow(rd);
+        memcpy(lpCalDateTime, &dt, sizeof(dt));
+        return TRUE;
+    }
+
+    if (calUnit == 0) { /* EraUnit */
+        int64_t new_era = (int64_t)dt.Era + (int64_t)amount;
+        if (dt.CalId != CAL_JAPAN_K2 || new_era < 1 || new_era > (int64_t)kJapanEraCount) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+            return FALSE;
+        }
+        dt.Era = (UINT)new_era;
+        UINT dim = cal_days_in_month(dt.CalId, dt.Month, dt.Year, dt.Era);
+        if (dim == 0) { tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE; }
+        if (dt.Day > dim) dt.Day = dim;
+        if (!cal_date_to_rd(dt, rd)) { tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE; }
+        dt.DayOfWeek = rd_to_dow(rd);
+        memcpy(lpCalDateTime, &dt, sizeof(dt));
+        return TRUE;
+    }
+
+    if (calUnit == 1 || calUnit == 2) { /* YearUnit / MonthUnit */
+        int64_t new_year = (int64_t)dt.Year;
+        int64_t new_month = (int64_t)dt.Month;
+        if (calUnit == 1) {
+            new_year += (int64_t)amount;
+        } else {
+            int64_t total_m = (new_year - 1) * 12 + (new_month - 1) + (int64_t)amount;
+            if (total_m < 0) { tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE; }
+            new_year = total_m / 12 + 1;
+            new_month = total_m % 12 + 1;
+        }
+        if (dt.CalId == CAL_JAPAN_K2) {
+            /* Convert to Gregorian year offset, then map back to Japanese era */
+            int gy = 0;
+            if (!cal_to_greg_year(dt.CalId, dt.Year, dt.Era, gy)) {
+                tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+                return FALSE;
+            }
+            int64_t gy_new = gy;
+            int64_t gm_new = (int64_t)dt.Month;
+            if (calUnit == 1) {
+                gy_new += (int64_t)amount;
+            } else {
+                int64_t tm = (gy_new - 1) * 12 + (gm_new - 1) + (int64_t)amount;
+                if (tm < 0) { tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE; }
+                gy_new = tm / 12 + 1;
+                gm_new = tm % 12 + 1;
+            }
+            if (gy_new < 1 || gy_new > 9999) { tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE; }
+            UINT dim = greg_days_in_month((int)gy_new, (UINT)gm_new);
+            UINT nd = dt.Day > dim ? dim : dt.Day;
+            int64_t new_rd = greg_to_rd(gy_new, (unsigned)gm_new, nd);
+            CALDATETIME_K2 res = dt;
+            if (!rd_to_cal_date(new_rd, dt.CalId, res)) {
+                tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+                return FALSE;
+            }
+            memcpy(lpCalDateTime, &res, sizeof(res));
+            return TRUE;
+        }
+        if (new_year < 1 || new_year > 100000) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+            return FALSE;
+        }
+        UINT dim = cal_days_in_month(dt.CalId, (UINT)new_month, (UINT)new_year, dt.Era);
+        if (dim == 0) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+            return FALSE;
+        }
+        dt.Year = (UINT)new_year;
+        dt.Month = (UINT)new_month;
+        if (dt.Day > dim) dt.Day = dim;
+        if (!cal_date_to_rd(dt, rd)) {
+            tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+            return FALSE;
+        }
+        dt.DayOfWeek = rd_to_dow(rd);
+        memcpy(lpCalDateTime, &dt, sizeof(dt));
+        return TRUE;
+    }
+
+    /* Week(3), Day(4), Hour(5), Minute(6), Second(7), Tick(8) */
+    constexpr int64_t kTicksPerSec  = 10000000LL;
+    constexpr int64_t kTicksPerMin  = 60LL * kTicksPerSec;
+    constexpr int64_t kTicksPerHour = 60LL * kTicksPerMin;
+    constexpr int64_t kTicksPerDay  = 24LL * kTicksPerHour;
+
+    int64_t tod = (int64_t)dt.Hour * kTicksPerHour + (int64_t)dt.Minute * kTicksPerMin
+                + (int64_t)dt.Second * kTicksPerSec + (int64_t)dt.Tick;
+    int64_t delta_days = 0;
+    int64_t delta_ticks = 0;
+    switch (calUnit) {
+    case 3: delta_days = (int64_t)amount * 7LL; break;
+    case 4: delta_days = (int64_t)amount; break;
+    case 5: delta_ticks = (int64_t)amount * kTicksPerHour; break;
+    case 6: delta_ticks = (int64_t)amount * kTicksPerMin; break;
+    case 7: delta_ticks = (int64_t)amount * kTicksPerSec; break;
+    case 8: delta_ticks = (int64_t)amount; break;
+    default: tt_set_last_error(ERR_INVALID_PARAMETER_K2); return FALSE;
+    }
+
+    int64_t new_tod = tod + delta_ticks;
+    int64_t carry_days = new_tod / kTicksPerDay;
+    new_tod %= kTicksPerDay;
+    if (new_tod < 0) { new_tod += kTicksPerDay; carry_days -= 1; }
+
+    int64_t new_rd = rd + delta_days + carry_days;
+    CALDATETIME_K2 res = {};
+    if (!rd_to_cal_date(new_rd, dt.CalId, res)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    res.Hour   = (UINT)(new_tod / kTicksPerHour); new_tod %= kTicksPerHour;
+    res.Minute = (UINT)(new_tod / kTicksPerMin);  new_tod %= kTicksPerMin;
+    res.Second = (UINT)(new_tod / kTicksPerSec);  new_tod %= kTicksPerSec;
+    res.Tick   = (ULONG)new_tod;
+    memcpy(lpCalDateTime, &res, sizeof(res));
+    return TRUE;
+}
+
+static WINAPI UINT tt_GetCalendarDaysInMonth(DWORD calId, UINT month, UINT year, UINT era)
+{
+    UINT d = cal_days_in_month(calId, month, year, era);
+    if (d == 0) tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+    return d;
+}
+
+static WINAPI UINT tt_GetCalendarMonthsInYear(DWORD calId, UINT year, UINT era)
+{
+    UINT m = cal_months_in_year(calId, year, era);
+    if (m == 0) tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+    return m;
+}
+
+static WINAPI BOOL tt_GetCalendarSupportedDateRange(DWORD calId, CALDATETIME_K2 *lpCalMinDateTime,
+                                                    CALDATETIME_K2 *lpCalMaxDateTime)
+{
+    if (!is_supported_calid(calId) || !lpCalMinDateTime || !lpCalMaxDateTime) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (!probe_write(lpCalMinDateTime, sizeof(CALDATETIME_K2))
+        || !probe_write(lpCalMaxDateTime, sizeof(CALDATETIME_K2))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    int64_t min_rd = 0, max_rd = 0;
+    if (!cal_supported_rd_range(calId, min_rd, max_rd)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 lo = {}, hi = {};
+    if (!rd_to_cal_date(min_rd, calId, lo) || !rd_to_cal_date(max_rd, calId, hi)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    hi.Hour = 23; hi.Minute = 59; hi.Second = 59; hi.Tick = 9999999u;
+    memcpy(lpCalMinDateTime, &lo, sizeof(lo));
+    memcpy(lpCalMaxDateTime, &hi, sizeof(hi));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetCalendarWeekNumber(const CALDATETIME_K2 *lpCalDateTime,
+                                            UINT firstDayOfWeek, UINT firstWeekOfYear,
+                                            UINT *lpWeekNumber)
+{
+    if (!lpCalDateTime || !lpWeekNumber || firstDayOfWeek > 6u || firstWeekOfYear > 2u) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    CALDATETIME_K2 dt = {};
+    if (!probe_read_val(lpCalDateTime, &dt) || !probe_write(lpWeekNumber, sizeof(UINT))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    int64_t rd = 0;
+    if (!cal_date_to_rd(dt, rd)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+
+    /* Start of this calendar year */
+    CALDATETIME_K2 jan1 = dt;
+    jan1.Month = 1; jan1.Day = 1; jan1.Hour = 0; jan1.Minute = 0; jan1.Second = 0; jan1.Tick = 0;
+    int64_t rd_jan1 = 0;
+    if (!cal_date_to_rd(jan1, rd_jan1)) {
+        /* E.g. Japanese era starting mid-year: clamp to era start */
+        int64_t min_rd = 0, max_rd = 0;
+        cal_supported_rd_range(dt.CalId, min_rd, max_rd);
+        rd_jan1 = min_rd;
+    }
+
+    int64_t doy = rd - rd_jan1; /* 0-based day of year */
+    int jan1_dow = (int)rd_to_dow(rd_jan1);
+    int offset = (jan1_dow - (int)firstDayOfWeek + 7) % 7;
+
+    auto prev_year_last_week = [&](bool four_day_rule) -> UINT {
+        if (rd_jan1 <= 0) return 52u;
+        int64_t prev_end = rd_jan1 - 1;
+        CALDATETIME_K2 pe = {};
+        if (!rd_to_cal_date(prev_end, dt.CalId, pe)) return 52u;
+        CALDATETIME_K2 pstart = pe;
+        pstart.Month = 1; pstart.Day = 1;
+        int64_t rd_pstart = 0;
+        if (!cal_date_to_rd(pstart, rd_pstart)) return 52u;
+        int64_t pdoy = prev_end - rd_pstart;
+        int poff = ((int)rd_to_dow(rd_pstart) - (int)firstDayOfWeek + 7) % 7;
+        if (four_day_rule) {
+            int dfirst = 7 - poff;
+            return (dfirst >= 4) ? (UINT)((pdoy + poff) / 7 + 1)
+                                 : (UINT)((pdoy - dfirst) / 7 + 1);
+        }
+        int pfull = (poff == 0) ? 0 : (7 - poff);
+        return (pdoy < pfull) ? 52u : (UINT)((pdoy - pfull) / 7 + 1);
+    };
+
+    UINT week = 1;
+    if (firstWeekOfYear == 0u) {
+        /* FirstDay: week 1 contains Jan 1 */
+        week = (UINT)((doy + offset) / 7 + 1);
+    } else if (firstWeekOfYear == 1u) {
+        /* FirstFullWeek: week 1 begins on first firstDayOfWeek of year */
+        int first_full = (offset == 0) ? 0 : (7 - offset);
+        if (doy < first_full) {
+            week = prev_year_last_week(false);
+        } else {
+            week = (UINT)((doy - first_full) / 7 + 1);
+        }
+    } else {
+        /* FirstFourDayWeek (ISO 8601 when firstDayOfWeek==1) */
+        int days_in_first = 7 - offset;
+        if (days_in_first >= 4) {
+            week = (UINT)((doy + offset) / 7 + 1);
+        } else if (doy < days_in_first) {
+            week = prev_year_last_week(true);
+        } else {
+            week = (UINT)((doy - days_in_first) / 7 + 1);
+        }
+    }
+
+    *lpWeekNumber = week;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_IsCalendarLeapYear(DWORD calId, UINT year, UINT era)
+{
+    bool leap = false;
+    if (!cal_is_leap_year(calId, year, era, leap)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    return leap ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_IsCalendarLeapMonth(DWORD calId, UINT year, UINT month, UINT era)
+{
+    /* None of the supported solar/lunar calendars here (Gregorian, Japan, Taiwan, Korea, Thai, Hijri)
+     * have intercalary leap months, so validate arguments and return FALSE (preserving LastError=0 on valid). */
+    UINT months = cal_months_in_year(calId, year, era);
+    if (months == 0 || month < 1 || month > months) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    tt_set_last_error(ERR_SUCCESS_K2);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_IsCalendarLeapDay(DWORD calId, UINT year, UINT month, UINT day, UINT era)
+{
+    UINT dim = cal_days_in_month(calId, month, year, era);
+    if (dim == 0 || day < 1 || day > dim) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    bool leap = false;
+    if (!cal_is_leap_year(calId, year, era, leap)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (!leap) return FALSE;
+    if (calId == CAL_HIJRI_K2 || calId == CAL_UMALQURA_K2) {
+        return (month == 12u && day == 30u) ? TRUE : FALSE;
+    }
+    return (month == 2u && day == 29u) ? TRUE : FALSE;
+}
+
+static WINAPI BOOL tt_GetCalendarDateFormat(DWORD Locale, DWORD dwFlags,
+                                            const CALDATETIME_K2 *lpCalDateTime,
+                                            const WCHAR *lpFormat, WCHAR *lpDateStr, int cchDate)
+{
+    return format_cal_date_impl(tt_nls_from_lcid(Locale), dwFlags, lpCalDateTime,
+                                lpFormat, lpDateStr, cchDate);
+}
+
+static WINAPI BOOL tt_GetCalendarDateFormatEx(const WCHAR *lpszLocale, DWORD dwFlags,
+                                              const CALDATETIME_K2 *lpCalDateTime,
+                                              const WCHAR *lpFormat, WCHAR *lpDateStr, int cchDate)
+{
+    std::u16string loc_name;
+    const tt_nls_locale *loc = nullptr;
+    if (lpszLocale) {
+        if (!read_guest_wstr(lpszLocale, 256, loc_name)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0;
+        }
+        loc = tt_nls_from_name((const WCHAR *)loc_name.c_str());
+    } else {
+        loc = tt_nls_from_name(nullptr);
+    }
+    return format_cal_date_impl(loc, dwFlags, lpCalDateTime, lpFormat, lpDateStr, cchDate);
+}
+
+/* --- NLS / Sort / MUI / Console NLS / Daylight (16) --- */
+
+static WINAPI NTSTATUS tt_CreateNlsSecurityDescriptor(void *pSecurityDescriptor,
+                                                     SIZE_T SecurityDescriptorSize,
+                                                     ULONG AccessMask)
+{
+    SaveLastError sle;
+    (void)AccessMask;
+    constexpr SIZE_T kMinSdSize = TT_64 ? 40u : 20u;
+    if (!pSecurityDescriptor) return ST_INVALID_PARAM_K2;
+    if (SecurityDescriptorSize < kMinSdSize) return ST_BUFFER_TOO_SMALL_K2;
+    if (!probe_write(pSecurityDescriptor, (size_t)SecurityDescriptorSize)) return ST_ACCESS_VIOLATION_K2;
+    memset(pSecurityDescriptor, 0, (size_t)SecurityDescriptorSize);
+    /* SECURITY_DESCRIPTOR: Revision = 1, Control = 0 (null DACL = full access) */
+    uint8_t *sd = (uint8_t *)pSecurityDescriptor;
+    sd[0] = 1; /* SECURITY_DESCRIPTOR_REVISION */
+    return ST_SUCCESS_K2;
+}
+
+static WINAPI BOOL tt_GetConsoleNlsMode(HANDLE hConsole, DWORD *lpdwNlsMode)
+{
+    if (!lpdwNlsMode) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (!probe_write(lpdwNlsMode, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    if (tt_console_buffer_kind(hConsole) == 0 && tt_console_tty_kind(hConsole) == 0) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_console_nls_lock);
+    auto it = g_console_nls_modes.find(hConsole);
+    *lpdwNlsMode = (it != g_console_nls_modes.end()) ? it->second : 0u;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetConsoleNlsMode(HANDLE hConsole, DWORD fdwNlsMode)
+{
+    if (tt_console_buffer_kind(hConsole) == 0 && tt_console_tty_kind(hConsole) == 0) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return FALSE;
+    }
+    constexpr DWORD kValidNlsModeMask = 0x001FFFFFu;
+    if (fdwNlsMode & ~kValidNlsModeMask) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_console_nls_lock);
+    if (g_console_nls_modes.size() >= MAX_CONSOLE_NLS_ENTRIES
+        && g_console_nls_modes.find(hConsole) == g_console_nls_modes.end()) {
+        g_console_nls_modes.clear();
+    }
+    g_console_nls_modes[hConsole] = fdwNlsMode;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GetDefaultSortkeySize(DWORD *lpDefaultSortkeySize)
+{
+    SaveLastError sle;
+    if (!lpDefaultSortkeySize) return ERR_INVALID_PARAMETER_K2;
+    DWORD sz = 0x40000u; /* 65536 * 4 bytes default sortkey table */
+    if (!probe_write_val(lpDefaultSortkeySize, sz)) return ERR_NOACCESS_K2;
+    return ERR_SUCCESS_K2;
+}
+
+static WINAPI DWORD tt_GetLinguistLangSize(DWORD *lpLinguistLangSize)
+{
+    SaveLastError sle;
+    if (!lpLinguistLangSize) return ERR_INVALID_PARAMETER_K2;
+    DWORD sz = 0x1000u;
+    if (!probe_write_val(lpLinguistLangSize, sz)) return ERR_NOACCESS_K2;
+    return ERR_SUCCESS_K2;
+}
+
+static WINAPI NTSTATUS tt_GetNlsSectionName(UINT CodePage, UINT Base, ULONG Unknown,
+                                            const char *BaseName, char *Result, ULONG ResultSize)
+{
+    SaveLastError sle;
+    (void)Unknown;
+    if (!Result || ResultSize == 0) return ST_INVALID_PARAM_K2;
+    if (Base == 0) Base = 10u;
+    if (Base != 10u && Base != 16u && Base != 8u && Base != 2u) return ST_INVALID_PARAM_K2;
+
+    std::string prefix = "\\NLS\\NlsSectionCP";
+    if (BaseName) {
+        if (!read_guest_astr(BaseName, 256, prefix)) return ST_ACCESS_VIOLATION_K2;
+    }
+    char digits[40];
+    int dn = 0;
+    UINT v = CodePage;
+    do {
+        UINT r = v % Base;
+        digits[dn++] = (char)(r < 10 ? ('0' + r) : ('A' + (r - 10)));
+        v /= Base;
+    } while (v > 0 && dn < 36);
+    std::string full = prefix;
+    for (int i = dn - 1; i >= 0; i--) full.push_back(digits[i]);
+
+    if (full.size() + 1 > (size_t)ResultSize) return ST_BUFFER_TOO_SMALL_K2;
+    if (!probe_write(Result, full.size() + 1)) return ST_ACCESS_VIOLATION_K2;
+    memcpy(Result, full.c_str(), full.size() + 1);
+    return ST_SUCCESS_K2;
+}
+
+static WINAPI BOOL tt_IsValidUILanguage(WORD langid)
+{
+    if (langid == 0) return FALSE;
+    return tt_nls_from_lcid((DWORD)langid) != nullptr ? TRUE : FALSE;
+}
+
+static WINAPI int tt_LoadStringBaseW(HINSTANCE hInstance, UINT uID, WCHAR *lpBuffer, int cchBufferMax)
+{
+    if (!lpBuffer || cchBufferMax < 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0;
+    }
+    if (cchBufferMax == 0) {
+        if (!probe_write(lpBuffer, sizeof(const WCHAR *))) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0;
+        }
+    } else {
+        if ((size_t)cchBufferMax > 0x3FFFFFFFu
+            || !probe_write(lpBuffer, (size_t)cchBufferMax * sizeof(WCHAR))) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0;
+        }
+    }
+    if (uID > 0xFFFFu) {
+        if (cchBufferMax > 0) lpBuffer[0] = 0;
+        tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+        return 0;
+    }
+
+    static void *s_fr, *s_lr, *s_lk, *s_sr;
+    auto pFind = k32_fn<HANDLE (WINAPI *)(HMODULE, LPCWSTR, LPCWSTR)>(&s_fr, "FindResourceW");
+    auto pLoad = k32_fn<HANDLE (WINAPI *)(HMODULE, HANDLE)>(&s_lr, "LoadResource");
+    auto pLock = k32_fn<void *(WINAPI *)(HANDLE)>(&s_lk, "LockResource");
+    auto pSize = k32_fn<DWORD (WINAPI *)(HMODULE, HANDLE)>(&s_sr, "SizeofResource");
+    if (!pFind || !pLoad || !pLock || !pSize) {
+        if (cchBufferMax > 0) lpBuffer[0] = 0;
+        tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+        return 0;
+    }
+
+    HANDLE hRes = pFind((HMODULE)hInstance, (LPCWSTR)(uintptr_t)((uID >> 4) + 1u), (LPCWSTR)(uintptr_t)6u /* RT_STRING */);
+    if (!hRes) {
+        if (cchBufferMax > 0) lpBuffer[0] = 0;
+        tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+        return 0;
+    }
+    DWORD res_bytes = pSize((HMODULE)hInstance, hRes);
+    HANDLE hData = pLoad((HMODULE)hInstance, hRes);
+    const uint8_t *base = hData ? (const uint8_t *)pLock(hData) : nullptr;
+    if (!base || res_bytes < 2u || !probe_read(base, res_bytes)) {
+        if (cchBufferMax > 0) lpBuffer[0] = 0;
+        tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+        return 0;
+    }
+
+    /* Walk Pascal length-prefixed UTF-16 entries inside the 16-string block with strict bounds checks */
+    size_t off = 0;
+    UINT target = uID & 15u;
+    WORD slen = 0;
+    for (UINT idx = 0; idx <= target; idx++) {
+        if (off + 2u > res_bytes) {
+            if (cchBufferMax > 0) lpBuffer[0] = 0;
+            tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+            return 0;
+        }
+        memcpy(&slen, base + off, 2u);
+        off += 2u;
+        size_t entry_bytes = (size_t)slen * 2u;
+        if (entry_bytes > res_bytes - off) {
+            if (cchBufferMax > 0) lpBuffer[0] = 0;
+            tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+            return 0;
+        }
+        if (idx < target) off += entry_bytes;
+    }
+
+    const WCHAR *str_ptr = (const WCHAR *)(base + off);
+    if (cchBufferMax == 0) {
+        if (slen == 0) {
+            const WCHAR *nullp = nullptr;
+            memcpy(lpBuffer, &nullp, sizeof(nullp));
+            tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+            return 0;
+        }
+        memcpy(lpBuffer, &str_ptr, sizeof(str_ptr));
+        return (int)slen;
+    }
+    if (slen == 0) {
+        lpBuffer[0] = 0;
+        tt_set_last_error(ERR_RESOURCE_NOT_FOUND_K2);
+        return 0;
+    }
+    int copy_n = (int)slen;
+    if (copy_n > cchBufferMax - 1) copy_n = cchBufferMax - 1;
+    if (copy_n > 0) memcpy(lpBuffer, str_ptr, (size_t)copy_n * sizeof(WCHAR));
+    lpBuffer[copy_n] = 0;
+    return copy_n;
+}
+
+static WINAPI NTSTATUS tt_NlsConvertIntegerToString(ULONG Value, ULONG Base, ULONG Paddinglength,
+                                                   WCHAR *pResultBuf, ULONG Size)
+{
+    SaveLastError sle;
+    if (!pResultBuf || Size == 0) return ST_INVALID_PARAM_K2;
+    if (Base == 0) Base = 10u;
+    if (Base != 2u && Base != 8u && Base != 10u && Base != 16u) return ST_INVALID_PARAM_K2;
+    if (Paddinglength > 1024u) return ST_BUFFER_TOO_SMALL_K2;
+
+    char digits[40];
+    int dn = 0;
+    ULONG v = Value;
+    do {
+        ULONG r = v % Base;
+        digits[dn++] = (char)(r < 10 ? ('0' + r) : ('A' + (r - 10)));
+        v /= Base;
+    } while (v > 0 && dn < 36);
+
+    ULONG total = (ULONG)dn;
+    if (Paddinglength > total) total = Paddinglength;
+    if (total + 1u > Size) return ST_BUFFER_TOO_SMALL_K2;
+    if (!probe_write(pResultBuf, (size_t)(total + 1u) * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_K2;
+
+    ULONG pos = 0;
+    while (pos + (ULONG)dn < total) pResultBuf[pos++] = (WCHAR)'0';
+    for (int i = dn - 1; i >= 0; i--) pResultBuf[pos++] = (WCHAR)(unsigned char)digits[i];
+    pResultBuf[pos] = 0;
+    return ST_SUCCESS_K2;
+}
+
+static WINAPI BOOL tt_NlsResetProcessLocale(void)
+{
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NotifyNLSUserCache(void)
+{
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetDaylightFlag(DWORD fDaylight)
+{
+    g_daylight_flag.store(fDaylight, std::memory_order_release);
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_SortGetHandle(const WCHAR *lpLocaleName, DWORD dwFlags, void *lpSortVersion)
+{
+    const tt_nls_locale *loc = nullptr;
+    if (lpLocaleName) {
+        std::u16string name;
+        if (!read_guest_wstr(lpLocaleName, 256, name)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return nullptr;
+        }
+        loc = tt_nls_from_name((const WCHAR *)name.c_str());
+    } else {
+        loc = tt_nls_user();
+    }
+    if (!loc) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return nullptr;
+    }
+    if (lpSortVersion) {
+        DWORD sz = 0;
+        if (!probe_read_val((const DWORD *)lpSortVersion, &sz)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return nullptr;
+        }
+    }
+
+    tt::ScopedLock l(g_sort_lock);
+    size_t idx = 0;
+    while (idx < g_sort_slots.size() && g_sort_slots[idx].in_use) idx++;
+    if (idx >= MAX_SORT_HANDLES) {
+        tt_set_last_error(ERR_OUTOFMEMORY_K2);
+        return nullptr;
+    }
+    if (idx == g_sort_slots.size()) g_sort_slots.push_back({});
+    SortHandleSlot &s = g_sort_slots[idx];
+    s.gen = (uint16_t)((s.gen + 1u) & 0x0FFFu);
+    if (s.gen == 0) s.gen = 1;
+    uint32_t raw = SORT_HANDLE_TAG_K2 | (((uint32_t)s.gen & 0x0Fu) << 12) | (uint32_t)(idx & 0x0FFFu);
+    s.handle = (HANDLE)(uintptr_t)raw;
+    s.loc = loc;
+    s.flags = dwFlags;
+    s.in_use = true;
+    return s.handle;
+}
+
+static WINAPI BOOL tt_SortCloseHandle(HANDLE hSortHandle)
+{
+    uintptr_t raw = (uintptr_t)hSortHandle;
+    if (!raw || raw > 0xFFFFFFFFu) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return FALSE;
+    }
+    uint32_t v = (uint32_t)raw;
+    if ((v & 0xFFFF0000u) != SORT_HANDLE_TAG_K2) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return FALSE;
+    }
+    size_t idx = (size_t)(v & 0x0FFFu);
+    tt::ScopedLock l(g_sort_lock);
+    if (idx >= g_sort_slots.size() || !g_sort_slots[idx].in_use || g_sort_slots[idx].handle != hSortHandle) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return FALSE;
+    }
+    g_sort_slots[idx].in_use = false;
+    g_sort_slots[idx].handle = nullptr;
+    g_sort_slots[idx].loc = nullptr;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ValidateLCType(const void *pLocHashNode, DWORD LCType,
+                                     WCHAR **ppLCData, WCHAR **ppEnd)
+{
+    (void)pLocHashNode;
+    if (ppLCData && !probe_write_val(ppLCData, (WCHAR *)nullptr)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    if (ppEnd && !probe_write_val(ppEnd, (WCHAR *)nullptr)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    DWORD base = LCType & 0xFFFFu;
+    bool valid = (base >= 0x0001u && base <= 0x007Fu) || (base >= 0x1001u && base <= 0x101Fu);
+    if (!valid) {
+        tt_set_last_error(ERR_INVALID_FLAGS_K2);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI DWORD tt_ValidateLocale(DWORD Locale)
+{
+    const tt_nls_locale *loc = tt_nls_from_lcid(Locale);
+    if (!loc) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return 0u;
+    }
+    DWORD resolved = tt_nls_lcid(loc);
+    return resolved ? resolved : 0x0409u;
+}
+
+/* --- UAW unaligned wide-string APIs (7 more; uaw_wcslen above) --- */
+
+static WINAPI int tt_uaw_lstrcmpW(const void *String1, const void *String2)
+{
+    SaveLastError sle;
+    if (!String1 && !String2) return 0;
+    if (!String1) return -1;
+    if (!String2) return 1;
+    std::u16string a, b;
+    if (!uaw_read_str(String1, 0x1000000u, a) || !uaw_read_str(String2, 0x1000000u, b)) return 0;
+    int r = tt_nls_compare(tt_nls_user(), 0, (const WCHAR *)a.data(), (int)a.size(),
+                           (const WCHAR *)b.data(), (int)b.size());
+    return r ? (r - 2) : 0;
+}
+
+static WINAPI int tt_uaw_lstrcmpiW(const void *String1, const void *String2)
+{
+    SaveLastError sle;
+    if (!String1 && !String2) return 0;
+    if (!String1) return -1;
+    if (!String2) return 1;
+    std::u16string a, b;
+    if (!uaw_read_str(String1, 0x1000000u, a) || !uaw_read_str(String2, 0x1000000u, b)) return 0;
+    int r = tt_nls_compare(tt_nls_user(), 1u /* NORM_IGNORECASE */, (const WCHAR *)a.data(), (int)a.size(),
+                           (const WCHAR *)b.data(), (int)b.size());
+    return r ? (r - 2) : 0;
+}
+
+static WINAPI int tt_uaw_lstrlenW(const void *String)
+{
+    SaveLastError sle;
+    if (!String) return 0;
+    const uint8_t *b = (const uint8_t *)String;
+    int len = 0;
+    for (; len < INT_MAX; len++) {
+        WCHAR ch = 0;
+        if (!uaw_read_u16(b + (size_t)len * 2u, &ch)) return 0;
+        if (ch == 0) break;
+    }
+    return len;
+}
+
+static CDECL void *tt_uaw_wcschr(const void *String, WCHAR Character)
+{
+    SaveLastError sle;
+    if (!String) return nullptr;
+    const uint8_t *b = (const uint8_t *)String;
+    for (size_t i = 0; i < 0x10000000u; i++) {
+        WCHAR ch = 0;
+        if (!uaw_read_u16(b + i * 2u, &ch)) return nullptr;
+        if (ch == Character) return (void *)(b + i * 2u);
+        if (ch == 0) break;
+    }
+    return nullptr;
+}
+
+static CDECL void *tt_uaw_wcscpy(void *Destination, const void *Source)
+{
+    SaveLastError sle;
+    if (!Destination || !Source) return nullptr;
+    std::u16string src;
+    if (!uaw_read_str(Source, 0x1000000u, src)) return nullptr;
+    size_t bytes = (src.size() + 1u) * 2u;
+    if (!probe_write(Destination, bytes)) return nullptr;
+    uint8_t *d = (uint8_t *)Destination;
+    if (!src.empty()) memmove(d, src.data(), src.size() * 2u);
+    WCHAR nul = 0;
+    memcpy(d + src.size() * 2u, &nul, 2u);
+    return Destination;
+}
+
+static CDECL int tt_uaw_wcsicmp(const void *String1, const void *String2)
+{
+    SaveLastError sle;
+    if (!String1 && !String2) return 0;
+    if (!String1) return -1;
+    if (!String2) return 1;
+    const uint8_t *a = (const uint8_t *)String1;
+    const uint8_t *b = (const uint8_t *)String2;
+    for (size_t i = 0; i < 0x10000000u; i++) {
+        WCHAR ca = 0, cb = 0;
+        if (!uaw_read_u16(a + i * 2u, &ca) || !uaw_read_u16(b + i * 2u, &cb)) return 0;
+        wint_t la = towlower((wint_t)ca);
+        wint_t lb = towlower((wint_t)cb);
+        if (la != lb) return (int)la - (int)lb;
+        if (ca == 0) return 0;
+    }
+    return 0;
+}
+
+static CDECL void *tt_uaw_wcsrchr(const void *String, WCHAR Character)
+{
+    SaveLastError sle;
+    if (!String) return nullptr;
+    const uint8_t *b = (const uint8_t *)String;
+    void *last = nullptr;
+    for (size_t i = 0; i < 0x10000000u; i++) {
+        WCHAR ch = 0;
+        if (!uaw_read_u16(b + i * 2u, &ch)) return nullptr;
+        if (ch == Character) last = (void *)(b + i * 2u);
+        if (ch == 0) break;
+    }
+    return last;
+}
+
+/* ==================================================================
+ * Exported Functions — Group 3: Heap & VirtualBuffer (10)
+ * ================================================================== */
+
+static WINAPI BOOL tt_CreateVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer, SIZE_T CommitSize, SIZE_T ReserveSize)
+{
+    if (!Buffer) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (!probe_write(Buffer, sizeof(VIRTUAL_BUFFER_K2))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    constexpr SIZE_T kPage = 4096u;
+    constexpr SIZE_T kMaxVbSize = TT_64 ? (SIZE_T)(1ULL << 34) : (SIZE_T)(1u << 29);
+
+    if (CommitSize > kMaxVbSize || ReserveSize > kMaxVbSize) {
+        tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_K2);
+        return FALSE;
+    }
+    SIZE_T commit = CommitSize ? ((CommitSize + kPage - 1u) & ~(kPage - 1u)) : 0u;
+    SIZE_T reserve = ReserveSize ? ((ReserveSize + kPage - 1u) & ~(kPage - 1u)) : (commit ? commit : 65536u);
+    if (reserve < commit) reserve = commit;
+    if (reserve == 0) reserve = kPage;
+
+    DWORD err = 0;
+    void *base = tt_virtual_alloc(nullptr, reserve, MEM_RESERVE_K2, PAGE_RW_K2, &err);
+    if (!base) {
+        tt_set_last_error(err ? err : ERR_NOT_ENOUGH_MEMORY_K2);
+        return FALSE;
+    }
+    if (commit > 0) {
+        void *c = tt_virtual_alloc(base, commit, MEM_COMMIT_K2, PAGE_RW_K2, &err);
+        if (!c) {
+            tt_virtual_free(base, 0, MEM_RELEASE_K2);
+            tt_set_last_error(err ? err : ERR_NOT_ENOUGH_MEMORY_K2);
+            return FALSE;
+        }
+    }
+
+    VIRTUAL_BUFFER_K2 vb = {};
+    vb.Base         = base;
+    vb.PageSize     = (ULONG)kPage;
+    vb.CommitLimit  = (uint8_t *)base + commit;
+    vb.ReserveLimit = (uint8_t *)base + reserve;
+    memcpy(Buffer, &vb, sizeof(vb));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_ExtendVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer, void *Address)
+{
+    if (!Buffer) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    VIRTUAL_BUFFER_K2 vb = {};
+    if (!probe_read_val(Buffer, &vb) || !probe_write(Buffer, sizeof(vb))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    uintptr_t base = (uintptr_t)vb.Base;
+    uintptr_t clim = (uintptr_t)vb.CommitLimit;
+    uintptr_t rlim = (uintptr_t)vb.ReserveLimit;
+    uintptr_t addr = (uintptr_t)Address;
+    if (!base || vb.PageSize != 4096u || clim < base || rlim < clim || addr < base || addr >= rlim
+        || addr > UINTPTR_MAX - 4096u) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (addr < clim) return TRUE; /* already committed */
+
+    uintptr_t new_clim = (addr + 1u + 4095u) & ~(uintptr_t)4095u;
+    if (new_clim > rlim) new_clim = rlim;
+    SIZE_T delta = (SIZE_T)(new_clim - clim);
+    DWORD err = 0;
+    if (!tt_virtual_alloc((void *)clim, delta, MEM_COMMIT_K2, PAGE_RW_K2, &err)) {
+        tt_set_last_error(err ? err : ERR_NOT_ENOUGH_MEMORY_K2);
+        return FALSE;
+    }
+    vb.CommitLimit = (void *)new_clim;
+    memcpy(Buffer, &vb, sizeof(vb));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_TrimVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
+{
+    if (!Buffer) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    VIRTUAL_BUFFER_K2 vb = {};
+    if (!probe_read_val(Buffer, &vb) || !probe_write(Buffer, sizeof(vb))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    uintptr_t base = (uintptr_t)vb.Base;
+    uintptr_t clim = (uintptr_t)vb.CommitLimit;
+    uintptr_t rlim = (uintptr_t)vb.ReserveLimit;
+    if (!base || vb.PageSize != 4096u || clim < base || rlim < clim) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (clim > base) {
+        NTSTATUS st = tt_virtual_free(vb.Base, (SIZE_T)(clim - base), MEM_DECOMMIT_K2);
+        if (st < 0) {
+            tt_set_last_error(ntstatus_to_win32(st));
+            return FALSE;
+        }
+        vb.CommitLimit = vb.Base;
+        memcpy(Buffer, &vb, sizeof(vb));
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_FreeVirtualBuffer(VIRTUAL_BUFFER_K2 *Buffer)
+{
+    if (!Buffer) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    VIRTUAL_BUFFER_K2 vb = {};
+    if (!probe_read_val(Buffer, &vb) || !probe_write(Buffer, sizeof(vb))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    if (!vb.Base) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    NTSTATUS st = tt_virtual_free(vb.Base, 0, MEM_RELEASE_K2);
+    if (st < 0) {
+        tt_set_last_error(ntstatus_to_win32(st));
+        return FALSE;
+    }
+    VIRTUAL_BUFFER_K2 cleared = {};
+    memcpy(Buffer, &cleared, sizeof(cleared));
+    return TRUE;
+}
+
+static WINAPI DWORD tt_VirtualBufferExceptionHandler(DWORD ExceptionCode,
+                                                     EXCEPTION_POINTERS_K2 *ExceptionInfo,
+                                                     VIRTUAL_BUFFER_K2 *Buffer)
+{
+    SaveLastError sle;
+    if (ExceptionCode != (DWORD)ST_ACCESS_VIOLATION_K2 || !ExceptionInfo || !Buffer)
+        return EXC_CONTINUE_SEARCH_K2;
+    EXCEPTION_POINTERS_K2 ep = {};
+    if (!probe_read_val(ExceptionInfo, &ep) || !ep.ExceptionRecord)
+        return EXC_CONTINUE_SEARCH_K2;
+    EXCEPTION_RECORD er = {};
+    if (!probe_read_val(ep.ExceptionRecord, &er) || er.NumberParameters < 2)
+        return EXC_CONTINUE_SEARCH_K2;
+    VIRTUAL_BUFFER_K2 vb = {};
+    if (!probe_read_val(Buffer, &vb))
+        return EXC_CONTINUE_SEARCH_K2;
+
+    uintptr_t fault_addr = (uintptr_t)er.ExceptionInformation[1];
+    if (fault_addr >= (uintptr_t)vb.Base && fault_addr < (uintptr_t)vb.ReserveLimit) {
+        if (tt_ExtendVirtualBuffer(Buffer, (void *)fault_addr))
+            return EXC_CONTINUE_EXECUTION_K2;
+    }
+    return EXC_CONTINUE_SEARCH_K2;
+}
+
+static WINAPI DWORD tt_HeapCreateTagsW(HANDLE hHeap, DWORD dwFlags, const WCHAR *lpTagPrefix,
+                                       const WCHAR *lpTagNames)
+{
+    (void)dwFlags;
+    if (!validate_heap_handle(hHeap)) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return 0u;
+    }
+    std::u16string prefix;
+    if (lpTagPrefix) {
+        if (!read_guest_wstr(lpTagPrefix, 256, prefix)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0u;
+        }
+    }
+    std::vector<std::u16string> names;
+    if (lpTagNames) {
+        const WCHAR *p = lpTagNames;
+        WCHAR first = 0;
+        if (!probe_read_val(p, &first)) {
+            tt_set_last_error(ERR_NOACCESS_K2);
+            return 0u;
+        }
+        if (first == '!') {
+            std::u16string pfx;
+            if (!read_guest_wstr(p + 1, 256, pfx)) {
+                tt_set_last_error(ERR_NOACCESS_K2);
+                return 0u;
+            }
+            prefix = pfx;
+            p += 1 + pfx.size() + 1;
+        }
+        for (size_t count = 0; count < 64u; count++) {
+            WCHAR ch = 0;
+            if (!probe_read_val(p, &ch) || ch == 0) break;
+            std::u16string nm;
+            if (!read_guest_wstr(p, 256, nm)) break;
+            names.push_back(prefix.empty() ? nm : (prefix + nm));
+            p += nm.size() + 1;
+        }
+    }
+    if (names.empty()) names.push_back(prefix.empty() ? u"Tag" : prefix);
+
+    tt::ScopedLock l(g_heap_k2_lock);
+    if (g_heap_tags_k2.size() >= MAX_TAGGED_HEAPS && g_heap_tags_k2.find(hHeap) == g_heap_tags_k2.end()) {
+        tt_set_last_error(ERR_OUTOFMEMORY_K2);
+        return 0u;
+    }
+    HeapTagState &st = g_heap_tags_k2[hHeap];
+    if (st.tags.size() + names.size() > MAX_TAGS_PER_HEAP) {
+        tt_set_last_error(ERR_OUTOFMEMORY_K2);
+        return 0u;
+    }
+    DWORD first_index = (DWORD)(st.tags.size() + 1u);
+    std::vector<HeapTagEntry> added;
+    added.reserve(names.size());
+    for (const auto &nm : names) {
+        WCHAR *gstr = (WCHAR *)tt_heap_alloc(25u * sizeof(WCHAR), true);
+        if (!gstr) {
+            for (auto &a : added) tt_heap_free(a.guest_name);
+            tt_set_last_error(ERR_OUTOFMEMORY_K2);
+            return 0u;
+        }
+        size_t copy_n = nm.size() > 24u ? 24u : nm.size();
+        if (copy_n) memcpy(gstr, nm.data(), copy_n * sizeof(WCHAR));
+        gstr[copy_n] = 0;
+        HeapTagEntry e = {};
+        e.guest_name = gstr;
+        added.push_back(e);
+    }
+    for (auto &e : added) st.tags.push_back(e);
+    return first_index << 18u; /* HEAP_TAG_SHIFT = 18 */
+}
+
+static WINAPI WCHAR *tt_HeapQueryTagW(HANDLE hHeap, DWORD dwFlags, WORD wTagIndex,
+                                      BOOL bResetCounters, void *lpTagInfo)
+{
+    (void)dwFlags;
+    if (!validate_heap_handle(hHeap)) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return nullptr;
+    }
+    if (lpTagInfo && !probe_write(lpTagInfo, sizeof(RTL_HEAP_TAG_INFO_K2))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return nullptr;
+    }
+    if (wTagIndex == 0) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return nullptr;
+    }
+
+    tt::ScopedLock l(g_heap_k2_lock);
+    auto it = g_heap_tags_k2.find(hHeap);
+    if (it == g_heap_tags_k2.end() || wTagIndex > it->second.tags.size()) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return nullptr;
+    }
+    HeapTagEntry &e = it->second.tags[(size_t)wTagIndex - 1u];
+    if (lpTagInfo) {
+        RTL_HEAP_TAG_INFO_K2 info = {};
+        info.NumberOfAllocations = e.allocs;
+        info.NumberOfFrees       = e.frees;
+        info.BytesAllocated      = e.bytes;
+        memcpy(lpTagInfo, &info, sizeof(info));
+    }
+    if (bResetCounters) {
+        e.allocs = 0;
+        e.frees  = 0;
+        e.bytes  = 0;
+    }
+    return e.guest_name;
+}
+
+static WINAPI BOOL tt_HeapExtend(HANDLE hHeap, DWORD dwFlags, void *lpBase, SIZE_T dwBytes)
+{
+    static void *s_ext;
+    auto fn = ntdll_fn<NTSTATUS (WINAPI *)(HANDLE, ULONG, void *, SIZE_T)>(&s_ext, "RtlExtendHeap");
+    if (!fn) {
+        tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_K2);
+        return FALSE;
+    }
+    NTSTATUS st = fn(hHeap, dwFlags, lpBase, dwBytes);
+    if (st < 0) {
+        tt_set_last_error(ntstatus_to_win32(st));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_HeapSetFlags(HANDLE hHeap, DWORD dwFlags)
+{
+    if (!validate_heap_handle(hHeap)) {
+        tt_set_last_error(ERR_INVALID_HANDLE_K2);
+        return FALSE;
+    }
+    tt::ScopedLock l(g_heap_k2_lock);
+    if (g_heap_flags_k2.size() >= 1024u && g_heap_flags_k2.find(hHeap) == g_heap_flags_k2.end()) {
+        g_heap_flags_k2.clear();
+    }
+    g_heap_flags_k2[hHeap] = dwFlags;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_HeapUsage(HANDLE hHeap, DWORD dwFlags, BOOL bFirstCall, BOOL bNeeded,
+                                RTL_HEAP_USAGE_K2 *lpUsage)
+{
+    static void *s_usage;
+    auto fn = ntdll_fn<NTSTATUS (WINAPI *)(HANDLE, ULONG, RTL_HEAP_USAGE_K2 *)>(&s_usage, "RtlUsageHeap");
+    if (!fn) {
+        tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_K2);
+        return FALSE;
+    }
+    ULONG flags = dwFlags;
+    if (bFirstCall) flags |= 0x00000001u; /* HEAP_USAGE_ALLOCATED_BLOCKS */
+    if (bNeeded)    flags |= 0x00000002u; /* HEAP_USAGE_FREE_BUFFER */
+    NTSTATUS st = fn(hHeap, flags, lpUsage);
+    if (st < 0) {
+        tt_set_last_error(ntstatus_to_win32(st));
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* ==================================================================
+ * Exported Functions — Group 4: Alternate Computer Names, LZ, Ini,
+ *                               ComPlus, EventLog (17)
+ * ================================================================== */
+
+static WINAPI DWORD tt_AddLocalAlternateComputerNameW(const WCHAR *lpDnsFQHostname, ULONG ulFlags)
+{
+    SaveLastError sle;
+    if (!lpDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
+    std::u16string name;
+    if (!read_guest_wstr(lpDnsFQHostname, 260, name)) return ERR_NOACCESS_K2;
+    return add_alt_comp_name_impl(name, ulFlags);
+}
+
+static WINAPI DWORD tt_AddLocalAlternateComputerNameA(const char *lpDnsFQHostname, ULONG ulFlags)
+{
+    SaveLastError sle;
+    if (!lpDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
+    std::string a;
+    if (!read_guest_astr(lpDnsFQHostname, 260, a)) return ERR_NOACCESS_K2;
+    return add_alt_comp_name_impl(ansi_to_u16(a), ulFlags);
+}
+
+static WINAPI DWORD tt_RemoveLocalAlternateComputerNameW(const WCHAR *lpAltDnsFQHostname, ULONG ulFlags)
+{
+    SaveLastError sle;
+    if (!lpAltDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
+    std::u16string name;
+    if (!read_guest_wstr(lpAltDnsFQHostname, 260, name)) return ERR_NOACCESS_K2;
+    return remove_alt_comp_name_impl(name, ulFlags);
+}
+
+static WINAPI DWORD tt_RemoveLocalAlternateComputerNameA(const char *lpAltDnsFQHostname, ULONG ulFlags)
+{
+    SaveLastError sle;
+    if (!lpAltDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
+    std::string a;
+    if (!read_guest_astr(lpAltDnsFQHostname, 260, a)) return ERR_NOACCESS_K2;
+    return remove_alt_comp_name_impl(ansi_to_u16(a), ulFlags);
+}
+
+static WINAPI DWORD tt_SetLocalPrimaryComputerNameW(const WCHAR *lpAltDnsFQHostname, ULONG ulFlags)
+{
+    SaveLastError sle;
+    if (!lpAltDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
+    std::u16string name;
+    if (!read_guest_wstr(lpAltDnsFQHostname, 260, name)) return ERR_NOACCESS_K2;
+    return set_primary_comp_name_impl(name, ulFlags);
+}
+
+static WINAPI DWORD tt_SetLocalPrimaryComputerNameA(const char *lpAltDnsFQHostname, ULONG ulFlags)
+{
+    SaveLastError sle;
+    if (!lpAltDnsFQHostname) return ERR_INVALID_PARAMETER_K2;
+    std::string a;
+    if (!read_guest_astr(lpAltDnsFQHostname, 260, a)) return ERR_NOACCESS_K2;
+    return set_primary_comp_name_impl(ansi_to_u16(a), ulFlags);
+}
+
+static WINAPI DWORD tt_EnumerateLocalComputerNamesW(int NameType, ULONG ulFlags,
+                                                   WCHAR *lpBuffer, DWORD *lpcchBuffer)
+{
+    SaveLastError sle;
+    if (!lpcchBuffer) return ERR_INVALID_PARAMETER_K2;
+    DWORD cap = 0;
+    if (!probe_read_val(lpcchBuffer, &cap) || !probe_write(lpcchBuffer, sizeof(DWORD)))
+        return ERR_NOACCESS_K2;
+
+    std::vector<std::u16string> list;
+    DWORD rc = collect_comp_names(NameType, ulFlags, list);
+    if (rc != ERR_SUCCESS_K2) return rc;
+
+    /* Multi-SZ format: each name + NUL, plus final NUL (at least 2 WCHARs if empty) */
+    size_t need = 1;
+    for (const auto &s : list) need += s.size() + 1;
+    if (list.empty()) need = 2;
+
+    if (!lpBuffer || cap < need) {
+        *lpcchBuffer = (DWORD)need;
+        return ERR_MORE_DATA_K2;
+    }
+    if (!probe_write(lpBuffer, need * sizeof(WCHAR))) return ERR_NOACCESS_K2;
+
+    size_t pos = 0;
+    for (const auto &s : list) {
+        if (!s.empty()) {
+            memcpy(lpBuffer + pos, s.data(), s.size() * sizeof(WCHAR));
+            pos += s.size();
+        }
+        lpBuffer[pos++] = 0;
+    }
+    if (list.empty()) lpBuffer[pos++] = 0;
+    lpBuffer[pos++] = 0;
+    *lpcchBuffer = (DWORD)pos;
+    return ERR_SUCCESS_K2;
+}
+
+static WINAPI DWORD tt_EnumerateLocalComputerNamesA(int NameType, ULONG ulFlags,
+                                                   char *lpBuffer, DWORD *lpcchBuffer)
+{
+    SaveLastError sle;
+    if (!lpcchBuffer) return ERR_INVALID_PARAMETER_K2;
+    DWORD cap = 0;
+    if (!probe_read_val(lpcchBuffer, &cap) || !probe_write(lpcchBuffer, sizeof(DWORD)))
+        return ERR_NOACCESS_K2;
+
+    std::vector<std::u16string> wlist;
+    DWORD rc = collect_comp_names(NameType, ulFlags, wlist);
+    if (rc != ERR_SUCCESS_K2) return rc;
+
+    std::vector<std::string> alist;
+    alist.reserve(wlist.size());
+    size_t need = 1;
+    for (const auto &w : wlist) {
+        std::string a = u16_to_ansi(w);
+        need += a.size() + 1;
+        alist.push_back(std::move(a));
+    }
+    if (alist.empty()) need = 2;
+
+    if (!lpBuffer || cap < need) {
+        *lpcchBuffer = (DWORD)need;
+        return ERR_MORE_DATA_K2;
+    }
+    if (!probe_write(lpBuffer, need)) return ERR_NOACCESS_K2;
+
+    size_t pos = 0;
+    for (const auto &a : alist) {
+        if (!a.empty()) {
+            memcpy(lpBuffer + pos, a.data(), a.size());
+            pos += a.size();
+        }
+        lpBuffer[pos++] = '\0';
+    }
+    if (alist.empty()) lpBuffer[pos++] = '\0';
+    lpBuffer[pos++] = '\0';
+    *lpcchBuffer = (DWORD)pos;
+    return ERR_SUCCESS_K2;
+}
+
+static WINAPI NTSTATUS tt_BaseDllReadWriteIniFile(BOOLEAN Unicode, BOOLEAN WriteOperation,
+                                                  BOOLEAN SectionOperation, const void *FileName,
+                                                  const void *ApplicationName, const void *VariableName,
+                                                  void *VariableValue, ULONG *VariableValueLength)
+{
+    SaveLastError sle;
+    auto read_opt = [&](const void *p, std::u16string &out, bool &present) -> bool {
+        present = (p != nullptr);
+        if (!p) return true;
+        if (Unicode) return read_guest_wstr((const WCHAR *)p, 4096, out);
+        std::string a;
+        if (!read_guest_astr((const char *)p, 4096, a)) return false;
+        out = ansi_to_u16(a);
+        return true;
+    };
+
+    std::u16string file_w, app_w, var_w;
+    bool has_file = false, has_app = false, has_var = false;
+    if (!read_opt(FileName, file_w, has_file)
+        || !read_opt(ApplicationName, app_w, has_app)
+        || !read_opt(VariableName, var_w, has_var)) {
+        return ST_ACCESS_VIOLATION_K2;
+    }
+    if (!has_file || file_w.empty()) file_w = u"win.ini";
+
+    /* Put strings into guest heap buffers before calling public profile APIs */
+    auto make_guest_w = [](const std::u16string &s) -> GuestBuf {
+        GuestBuf gb((s.size() + 1u) * sizeof(WCHAR), true);
+        if (gb.ptr && !s.empty()) memcpy(gb.ptr, s.data(), s.size() * sizeof(WCHAR));
+        return gb;
+    };
+    GuestBuf gf = make_guest_w(file_w);
+    GuestBuf ga = has_app ? make_guest_w(app_w) : GuestBuf(0);
+    GuestBuf gv = has_var ? make_guest_w(var_w) : GuestBuf(0);
+    if (!gf.ptr || (has_app && !ga.ptr) || (has_var && !gv.ptr)) return ST_UNSUCCESSFUL_K2;
+
+    if (WriteOperation) {
+        if (SectionOperation) {
+            static void *s_wps;
+            auto wps = k32_fn<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR)>(&s_wps, "WritePrivateProfileSectionW");
+            if (!wps || !has_app) return ST_INVALID_PARAM_K2;
+            if (VariableValue) {
+                /* Multi-SZ double-NUL terminated section data */
+                std::u16string msz;
+                if (Unicode) {
+                    const WCHAR *p = (const WCHAR *)VariableValue;
+                    for (size_t k = 0; k < 8192; ) {
+                        WCHAR ch = 0;
+                        if (!probe_read_val(p + k, &ch)) return ST_ACCESS_VIOLATION_K2;
+                        msz.push_back((char16_t)ch);
+                        k++;
+                        if (ch == 0) {
+                            WCHAR nxt = 0;
+                            if (!probe_read_val(p + k, &nxt)) return ST_ACCESS_VIOLATION_K2;
+                            if (nxt == 0) { msz.push_back(0); break; }
+                        }
+                    }
+                } else {
+                    const char *p = (const char *)VariableValue;
+                    for (size_t k = 0; k < 8192; ) {
+                        std::string item;
+                        if (!read_guest_astr(p + k, 4096, item)) return ST_ACCESS_VIOLATION_K2;
+                        if (item.empty()) { msz.push_back(0); break; }
+                        msz += ansi_to_u16(item);
+                        msz.push_back(0);
+                        k += item.size() + 1;
+                    }
+                    msz.push_back(0);
+                }
+                GuestBuf tmp((msz.size() + 2u) * sizeof(WCHAR), true);
+                if (!tmp.ptr) return ST_UNSUCCESSFUL_K2;
+                if (!msz.empty()) memcpy(tmp.ptr, msz.data(), msz.size() * sizeof(WCHAR));
+                BOOL ok = wps((LPCWSTR)ga.ptr, (LPCWSTR)tmp.ptr, (LPCWSTR)gf.ptr);
+                return ok ? ST_SUCCESS_K2 : ST_UNSUCCESSFUL_K2;
+            }
+            BOOL ok = wps((LPCWSTR)ga.ptr, nullptr, (LPCWSTR)gf.ptr);
+            return ok ? ST_SUCCESS_K2 : ST_UNSUCCESSFUL_K2;
+        }
+        static void *s_wp;
+        auto wp = k32_fn<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR)>(&s_wp, "WritePrivateProfileStringW");
+        if (!wp) return ST_INVALID_PARAM_K2;
+        if (VariableValue) {
+            std::u16string vw;
+            bool hv = false;
+            if (!read_opt(VariableValue, vw, hv)) return ST_ACCESS_VIOLATION_K2;
+            GuestBuf gval = make_guest_w(vw);
+            if (!gval.ptr) return ST_UNSUCCESSFUL_K2;
+            BOOL ok = wp(has_app ? (LPCWSTR)ga.ptr : nullptr,
+                         has_var ? (LPCWSTR)gv.ptr : nullptr,
+                         (LPCWSTR)gval.ptr, (LPCWSTR)gf.ptr);
+            return ok ? ST_SUCCESS_K2 : ST_UNSUCCESSFUL_K2;
+        }
+        BOOL ok = wp(has_app ? (LPCWSTR)ga.ptr : nullptr,
+                     has_var ? (LPCWSTR)gv.ptr : nullptr,
+                     nullptr, (LPCWSTR)gf.ptr);
+        return ok ? ST_SUCCESS_K2 : ST_UNSUCCESSFUL_K2;
+    }
+
+    /* Read operation */
+    if (!VariableValueLength) return ST_INVALID_PARAM_K2;
+    ULONG out_len = 0;
+    if (!probe_read_val(VariableValueLength, &out_len) || !probe_write(VariableValueLength, sizeof(ULONG)))
+        return ST_ACCESS_VIOLATION_K2;
+    if (out_len > 0 && !VariableValue) return ST_INVALID_PARAM_K2;
+    if (out_len > 0) {
+        size_t out_bytes = Unicode ? (size_t)out_len * sizeof(WCHAR) : (size_t)out_len;
+        if (!probe_write(VariableValue, out_bytes)) return ST_ACCESS_VIOLATION_K2;
+    }
+
+    constexpr DWORD kTmpCap = 8192u;
+    GuestBuf gtmp(kTmpCap * sizeof(WCHAR), true);
+    GuestBuf gdef(sizeof(WCHAR), true);
+    if (!gtmp.ptr || !gdef.ptr) return ST_UNSUCCESSFUL_K2;
+
+    DWORD got = 0;
+    if (SectionOperation) {
+        static void *s_gps;
+        auto gps = k32_fn<DWORD (WINAPI *)(LPCWSTR, LPWSTR, DWORD, LPCWSTR)>(&s_gps, "GetPrivateProfileSectionW");
+        if (!gps || !has_app) return ST_INVALID_PARAM_K2;
+        got = gps((LPCWSTR)ga.ptr, (LPWSTR)gtmp.ptr, kTmpCap, (LPCWSTR)gf.ptr);
+    } else {
+        static void *s_gp;
+        auto gp = k32_fn<DWORD (WINAPI *)(LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, DWORD, LPCWSTR)>(&s_gp, "GetPrivateProfileStringW");
+        if (!gp) return ST_INVALID_PARAM_K2;
+        got = gp(has_app ? (LPCWSTR)ga.ptr : nullptr,
+                 has_var ? (LPCWSTR)gv.ptr : nullptr,
+                 (LPCWSTR)gdef.ptr, (LPWSTR)gtmp.ptr, kTmpCap, (LPCWSTR)gf.ptr);
+    }
+
+    if (Unicode) {
+        ULONG extra = SectionOperation ? 2u : 1u;
+        ULONG need = got + extra;
+        if (out_len < need) {
+            *VariableValueLength = need;
+            return ST_BUFFER_OVERFLOW_K2;
+        }
+        memcpy(VariableValue, gtmp.ptr, (size_t)need * sizeof(WCHAR));
+        *VariableValueLength = got;
+        return ST_SUCCESS_K2;
+    }
+    std::u16string res_w((const char16_t *)gtmp.ptr, got);
+    std::string res_a = u16_to_ansi(res_w);
+    ULONG need = (ULONG)res_a.size() + 1u;
+    if (out_len < need) {
+        *VariableValueLength = need;
+        return ST_BUFFER_OVERFLOW_K2;
+    }
+    memcpy(VariableValue, res_a.c_str(), need);
+    *VariableValueLength = (ULONG)res_a.size();
+    return ST_SUCCESS_K2;
+}
+
+static WINAPI DWORD tt_QueryWin31IniFilesMappedToRegistry(DWORD dwFlags, WCHAR *lpBuffer,
+                                                         DWORD cchBuffer, DWORD *lpcchReturn)
+{
+    SaveLastError sle;
+    (void)dwFlags;
+    if (cchBuffer > 0 && !lpBuffer) return ERR_INVALID_PARAMETER_K2;
+    if (cchBuffer > 0 && !probe_write(lpBuffer, (size_t)cchBuffer * sizeof(WCHAR)))
+        return ERR_NOACCESS_K2;
+    if (lpcchReturn && !probe_write(lpcchReturn, sizeof(DWORD)))
+        return ERR_NOACCESS_K2;
+
+    /* No legacy Win3.1 INI-to-registry mappings configured */
+    if (lpBuffer && cchBuffer >= 2u) {
+        lpBuffer[0] = 0;
+        lpBuffer[1] = 0;
+    } else if (lpBuffer && cchBuffer == 1u) {
+        lpBuffer[0] = 0;
+    }
+    if (lpcchReturn) *lpcchReturn = 0u;
+    return ERR_SUCCESS_K2;
+}
+
+static WINAPI ULONG tt_GetComPlusPackageInstallStatus(void)
+{
+    return g_complus_status.load(std::memory_order_acquire);
+}
+
+static WINAPI BOOL tt_SetComPlusPackageInstallStatus(ULONG flag)
+{
+    if (flag & ~1u) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    g_complus_status.store(flag, std::memory_order_release);
+    return TRUE;
+}
+
+static WINAPI DWORD tt_GetProductName(WCHAR *lpProductName, DWORD *lpcchProductName)
+{
+    SaveLastError sle;
+    if (!lpcchProductName) return ERR_INVALID_PARAMETER_K2;
+    DWORD cap = 0;
+    if (!probe_read_val(lpcchProductName, &cap) || !probe_write(lpcchProductName, sizeof(DWORD)))
+        return ERR_NOACCESS_K2;
+
+    static const char16_t kProd[] = u"Windows 10 Pro";
+    constexpr DWORD kLen = (DWORD)(sizeof(kProd) / sizeof(kProd[0]) - 1u);
+    constexpr DWORD kNeed = kLen + 1u;
+
+    if (!lpProductName || cap < kNeed) {
+        *lpcchProductName = kNeed;
+        return ERR_INSUFFICIENT_BUFFER_K2;
+    }
+    if (!probe_write(lpProductName, (size_t)kNeed * sizeof(WCHAR))) return ERR_NOACCESS_K2;
+    memcpy(lpProductName, kProd, (size_t)kNeed * sizeof(WCHAR));
+    *lpcchProductName = kLen;
+    return ERR_SUCCESS_K2;
+}
+
+static WINAPI int tt_LZCreateFileW(const WCHAR *lpszFileName, DWORD dwDesiredAccess,
+                                   DWORD dwShareMode, DWORD dwCreationDisposition,
+                                   WCHAR *lpszExpandedName)
+{
+    if (!lpszFileName) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return LZERROR_BADINHANDLE_K2;
+    }
+    std::u16string fname;
+    if (!read_guest_wstr(lpszFileName, 32768, fname)) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return LZERROR_BADINHANDLE_K2;
+    }
+    if (lpszExpandedName && !probe_write(lpszExpandedName, (fname.size() + 1u) * sizeof(WCHAR))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return LZERROR_BADINHANDLE_K2;
+    }
+
+    static void *s_cf, *s_lzinit;
+    auto pCreate = k32_fn<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(&s_cf, "CreateFileW");
+    auto pLZInit = k32_fn<int (WINAPI *)(int)>(&s_lzinit, "LZInit");
+    if (!pCreate) {
+        tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_K2);
+        return LZERROR_BADINHANDLE_K2;
+    }
+
+    HANDLE h = pCreate(lpszFileName, dwDesiredAccess, dwShareMode, nullptr,
+                       dwCreationDisposition, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (h == (HANDLE)(intptr_t)-1 && (dwDesiredAccess & 0x80000000u) && dwCreationDisposition == 3u /* OPEN_EXISTING */) {
+        /* Try packed name ("foo.txt" -> "foo.tx_", "foo" -> "foo._") in guest-heap scratch */
+        std::u16string packed = fname;
+        size_t base = packed.find_last_of(u"\\/:");
+        base = (base == std::u16string::npos) ? 0 : base + 1;
+        size_t dot = packed.rfind(u'.');
+        if (dot == std::u16string::npos || dot < base) packed += u"._";
+        else if (packed.size() - dot - 1 < 3) packed += u'_';
+        else packed.back() = u'_';
+
+        GuestBuf gp((packed.size() + 1u) * sizeof(WCHAR), true);
+        if (gp.ptr) {
+            memcpy(gp.ptr, packed.data(), packed.size() * sizeof(WCHAR));
+            h = pCreate((LPCWSTR)gp.ptr, dwDesiredAccess, dwShareMode, nullptr,
+                        dwCreationDisposition, 0x80u, nullptr);
+        }
+    }
+    if (h == (HANDLE)(intptr_t)-1) return LZERROR_BADINHANDLE_K2;
+
+    if (lpszExpandedName) {
+        memcpy(lpszExpandedName, fname.data(), fname.size() * sizeof(WCHAR));
+        lpszExpandedName[fname.size()] = 0;
+    }
+
+    int fd = (int)(intptr_t)h;
+    if ((dwDesiredAccess & 0x80000000u) && !(dwDesiredAccess & 0x40000000u) && pLZInit) {
+        int lzh = pLZInit(fd);
+        if (lzh >= 0) return lzh;
+    }
+    return fd;
+}
+
+static WINAPI void tt_LZCloseFile(int hFile)
+{
+    SaveLastError sle;
+    static void *s_lzc;
+    auto pLZClose = k32_fn<void (WINAPI *)(int)>(&s_lzc, "LZClose");
+    if (pLZClose) pLZClose(hFile);
+}
+
+static WINAPI BOOL tt_QueryNumberOfEventLogRecords(HANDLE hEventLog, DWORD *NumberOfRecords)
+{
+    if (!NumberOfRecords) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (!probe_write(NumberOfRecords, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    static void *s_gnr;
+    auto fn = adv32_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>(&s_gnr, "GetNumberOfEventLogRecords");
+    if (!fn) {
+        tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_K2);
+        return FALSE;
+    }
+    return fn(hEventLog, NumberOfRecords);
+}
+
+static WINAPI BOOL tt_QueryOldestEventLogRecord(HANDLE hEventLog, DWORD *OldestRecord)
+{
+    if (!OldestRecord) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_K2);
+        return FALSE;
+    }
+    if (!probe_write(OldestRecord, sizeof(DWORD))) {
+        tt_set_last_error(ERR_NOACCESS_K2);
+        return FALSE;
+    }
+    static void *s_gor;
+    auto fn = adv32_fn<BOOL (WINAPI *)(HANDLE, DWORD *)>(&s_gor, "GetOldestEventLogRecord");
+    if (!fn) {
+        tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_K2);
+        return FALSE;
+    }
+    return fn(hEventLog, OldestRecord);
+}
+
+/* ==================================================================
+ * Export Table — 70 kernel32-only exports (Wave K32-2)
+ * ================================================================== */
+
+TT_EXPORTS("kernel32", kernel32_nls_cal_ext,
+    /* Documented (3) */
+    TT_X(GetDurationFormat),
+    TT_X(NotifyUILanguageChange),
+    TT_X(uaw_wcslen),
+
+    /* Calendar / NLS / Sort / MUI / Daylight / UAW (40) */
+    TT_X(AdjustCalendarDate),
+    TT_X(CompareCalendarDates),
+    TT_X(ConvertCalDateTimeToSystemTime),
+    TT_X(ConvertNLSDayOfWeekToWin32DayOfWeek),
+    TT_X(ConvertSystemTimeToCalDateTime),
+    TT_X(CreateNlsSecurityDescriptor),
+    TT_X(GetCalendarDateFormat),
+    TT_X(GetCalendarDateFormatEx),
+    TT_X(GetCalendarDaysInMonth),
+    TT_X(GetCalendarDifferenceInDays),
+    TT_X(GetCalendarMonthsInYear),
+    TT_X(GetCalendarSupportedDateRange),
+    TT_X(GetCalendarWeekNumber),
+    TT_X(GetConsoleNlsMode),
+    TT_X(GetDefaultSortkeySize),
+    TT_X(GetLinguistLangSize),
+    TT_X(GetNlsSectionName),
+    TT_X(IsCalendarLeapDay),
+    TT_X(IsCalendarLeapMonth),
+    TT_X(IsCalendarLeapYear),
+    TT_X(IsValidCalDateTime),
+    TT_X(IsValidUILanguage),
+    TT_X(LoadStringBaseW),
+    TT_X(NlsConvertIntegerToString),
+    TT_X(NlsResetProcessLocale),
+    TT_X(NotifyNLSUserCache),
+    TT_X(SetConsoleNlsMode),
+    TT_X(SetDaylightFlag),
+    TT_X(SortCloseHandle),
+    TT_X(SortGetHandle),
+    TT_X(UpdateCalendarDayOfWeek),
+    TT_X(ValidateLCType),
+    TT_X(ValidateLocale),
+    TT_X(uaw_lstrcmpW),
+    TT_X(uaw_lstrcmpiW),
+    TT_X(uaw_lstrlenW),
+    TT_X(uaw_wcschr),
+    TT_X(uaw_wcscpy),
+    TT_X(uaw_wcsicmp),
+    TT_X(uaw_wcsrchr),
+
+    /* Heap & VirtualBuffer (10) */
+    TT_X(CreateVirtualBuffer),
+    TT_X(ExtendVirtualBuffer),
+    TT_X(FreeVirtualBuffer),
+    TT_X(HeapCreateTagsW),
+    TT_X(HeapExtend),
+    TT_X(HeapQueryTagW),
+    TT_X(HeapSetFlags),
+    TT_X(HeapUsage),
+    TT_X(TrimVirtualBuffer),
+    TT_X(VirtualBufferExceptionHandler),
+
+    /* Alternate Computer Names, LZ, Ini, ComPlus, EventLog (17) */
+    TT_X(AddLocalAlternateComputerNameA),
+    TT_X(AddLocalAlternateComputerNameW),
+    TT_X(BaseDllReadWriteIniFile),
+    TT_X(EnumerateLocalComputerNamesA),
+    TT_X(EnumerateLocalComputerNamesW),
+    TT_X(GetComPlusPackageInstallStatus),
+    TT_X(GetProductName),
+    TT_X(LZCloseFile),
+    TT_X(LZCreateFileW),
+    TT_X(QueryNumberOfEventLogRecords),
+    TT_X(QueryOldestEventLogRecord),
+    TT_X(QueryWin31IniFilesMappedToRegistry),
+    TT_X(RemoveLocalAlternateComputerNameA),
+    TT_X(RemoveLocalAlternateComputerNameW),
+    TT_X(SetComPlusPackageInstallStatus),
+    TT_X(SetLocalPrimaryComputerNameA),
+    TT_X(SetLocalPrimaryComputerNameW)
+)

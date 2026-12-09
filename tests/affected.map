@@ -489,3 +489,5 @@ src/kernelbase_internal_ext.cpp ^(kernelbase_internal_550|pipe|registry|files|ke
 tests/kernelbase_internal_550.c ^kernelbase_internal_550\b
 src/kernel32_console_vdm_ext.cpp ^(kernel32_console_vdm_552|console|export_parity|builtin|sxs|kernelext)\b
 tests/kernel32_console_vdm_552.c ^kernel32_console_vdm_552\b
+src/kernel32_nls_cal_ext.cpp ^(kernel32_nls_cal_551|codepage|console|eventlog|export_parity|builtin)\b
+tests/kernel32_nls_cal_551.c ^kernel32_nls_cal_551\b
