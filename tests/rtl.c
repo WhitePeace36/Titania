@@ -1491,9 +1491,10 @@ static void *export_target(void *p)
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
     if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) &&
         ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;
-    /* In-image .data export (e.g. LdrSystemDllInitBlock, _fltused) */
+    /* In-image .data export (ntdll LdrSystemDllInitBlock, _fltused; user32 gSharedInfo, gapfnScSendMessage): a
+     * .data section is PAGE_READWRITE (tests/game_blockers_535.c) */
     MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_READONLY) return p;
+    if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && (mbi.Protect == PAGE_READONLY || mbi.Protect == PAGE_READWRITE)) return p;
     return NULL;
 #else
     /* On i386 every base-DLL code export resolves to in-image code (14-byte Win32 hotpatch/hook-safe
@@ -1883,6 +1884,7 @@ static void test_builtin_export_dir(void)
             const char *nm = (const char *)nb + nnames[i];
             if (nm[0] != 'N' || nm[1] != 't' || nm[2] < 'A' || nm[2] > 'Z') continue;
             if (!strcmp(nm, "NtCurrentTeb") || !strcmp(nm, "NtGetTickCount")) continue;
+            if (!strcmp(nm, "NtGetPlugPlayEvent")) continue;   /* no system call, no Zw name (src/loader_builtin.cpp) */
             char zw[128];
             size_t nl = strlen(nm);
             if (nl >= sizeof zw) continue;
@@ -2033,7 +2035,8 @@ static void test_builtin_export_dir(void)
                     const char *nm = (const char *)(mb + en[k]);
                     int in_text = r >= t_lo && r < t_hi;
                     int in_fwd = r >= edd->VirtualAddress && r < edd->VirtualAddress + edd->Size;
-                    int in_data = (!strcmp(nm, "Wow64Transition") || !strcmp(nm, "LdrSystemDllInitBlock") || !strcmp(nm, "_fltused"))
+                    int in_data = (!strcmp(nm, "Wow64Transition") || !strcmp(nm, "LdrSystemDllInitBlock") || !strcmp(nm, "_fltused") ||
+                                   !strcmp(nm, "gSharedInfo") || !strcmp(nm, "gapfnScSendMessage"))   /* user32's */
                                   && r >= d_lo && r + sizeof(int) <= d_hi;
                     if (!r || r >= bh->OptionalHeader.SizeOfImage || (!in_text && !in_fwd && !in_data)) bad_rva++;
                 }
