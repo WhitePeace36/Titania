@@ -168,6 +168,32 @@ static void extensions(void)
     struct sockaddr_in cl; int cll = sizeof cl; getsockname(c, (struct sockaddr *)&cl, &cll);
     CHECK(ll == sizeof(struct sockaddr_in) && loc->sa_family == AF_INET && ((struct sockaddr_in *)loc)->sin_port == a.sin_port);
     CHECK(rl == sizeof(struct sockaddr_in) && ((struct sockaddr_in *)rem)->sin_port == cl.sin_port);
+    {   /* topic 580: WSAEnumNetworkEvents writes the error codes of the events it reports only (all ten were zeroed) */
+        SOCKET u = socket(AF_INET, SOCK_DGRAM, 0); struct sockaddr_in ub = { 0 }; ub.sin_family = AF_INET; ub.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        WSAEVENT ue = WSACreateEvent(); WSANETWORKEVENTS ne; memset(&ne, 0xAB, sizeof ne);
+        CHECK(!bind(u, (struct sockaddr *)&ub, sizeof ub) && !WSAEventSelect(u, ue, FD_READ | FD_WRITE) && !WSAEnumNetworkEvents(u, ue, &ne));
+        CHECK(ne.lNetworkEvents == FD_WRITE && ne.iErrorCode[FD_WRITE_BIT] == 0 && ne.iErrorCode[FD_READ_BIT] == (int)0xABABABAB && ne.iErrorCode[FD_CLOSE_BIT] == (int)0xABABABAB);
+        CHECK(WSAEnumNetworkEvents(u, ue, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        closesocket(u); WSACloseEvent(ue);
+    }
+    {   /* topic 580: Windows takes any local address size (0 too) and any remote size but 0; a block too small for an
+         * address leaves GetAcceptExSockaddrs' outputs for it untouched and the other address is still found
+         * (AcceptEx failed with WSAEINVAL; GetAcceptExSockaddrs zeroed everything, the remote address was lost) */
+        SOCKET as5 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP), c5 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        char b5[64]; WSAOVERLAPPED o5 = { 0 }; HANDLE e5 = CreateEventA(NULL, TRUE, FALSE, NULL);
+        o5.hEvent = (HANDLE)((ULONG_PTR)e5 | 1);   /* low bit: no packet for the listener's port */
+        o5.Internal = 0xdead;
+        CHECK(!pAcceptEx(l, as5, b5, 0, sizeof(struct sockaddr_in) + 16, 0, &n, &o5) && WSAGetLastError() == WSAEFAULT);   /* remote size 0 */
+        CHECK(!pAcceptEx(l, as5, b5, 0, 0, sizeof(struct sockaddr_in) + 16, &n, &o5) && WSAGetLastError() == ERROR_IO_PENDING);
+        CHECK(connect(c5, (struct sockaddr *)&a, sizeof a) == 0);
+        CHECK(WaitForSingleObject(e5, 3000) == WAIT_OBJECT_0 && o5.Internal == 0);
+        struct sockaddr *l5 = (void *)(ULONG_PTR)0xbeef, *r5 = NULL; int ll5 = 77, rl5 = 0;
+        struct sockaddr_in c5a; int c5l = sizeof c5a; getsockname(c5, (struct sockaddr *)&c5a, &c5l);
+        pSockaddrs(b5, 0, 0, sizeof(struct sockaddr_in) + 16, &l5, &ll5, &r5, &rl5);
+        CHECK(l5 == (void *)(ULONG_PTR)0xbeef && ll5 == 77);
+        CHECK(r5 && rl5 == sizeof(struct sockaddr_in) && !memcmp(r5, &c5a, 8));
+        closesocket(c5); closesocket(as5); CloseHandle(e5);
+    }
     char buf[8];
     CHECK(recv(as, buf, sizeof buf, 0) == 2 && !memcmp(buf, "hi", 2));   /* the accept socket owns the connection */
     int secs = -1, sl = sizeof secs;

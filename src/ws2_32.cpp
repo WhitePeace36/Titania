@@ -140,6 +140,14 @@ void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *
     if (n >= 2) { uint16_t fam = (uint16_t)family_to_win(a->ss_family); memcpy(wa, &fam, sizeof fam); }
     *wlen = (int)alen;
 }
+/* connect(2), restarted when interrupted. After a failed attempt Linux answers the next connect() on the socket
+ * once with ECONNABORTED (that call only drops the old attempt); Windows just connects again. */
+int tt_ws2::host_connect(int fd, const sockaddr *a, socklen_t n)
+{
+    int rc, dropped = 0;
+    do rc = connect(fd, a, n); while (rc < 0 && (errno == EINTR || (errno == ECONNABORTED && !dropped++)));
+    return rc;
+}
 
 /* ------------------------------------------------------------------ startup */
 
@@ -1375,6 +1383,7 @@ void tt_sock_destroy(tt_object *o)
         tt_object *old = ev_bind_set_locked(s, nullptr);
         if (old) tt_object_release(old);
     }
+    if (s->deferred_fd >= 0) close(s->deferred_fd);
     pthread_mutex_destroy(&s->wm);
     pthread_mutex_destroy(&s->m);
     delete s;

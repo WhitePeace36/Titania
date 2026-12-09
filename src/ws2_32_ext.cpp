@@ -18,11 +18,12 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
     if (!l.get(ls) || !a.get(as)) return FALSE;
     if (!ov || !buf) { set_wsa(WSAEFAULT); return FALSE; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }
-    if (l.s->state != ST_LISTENING || a.s->state != ST_FRESH || llen < 16 + 4 || rmlen < 16 + 4) { set_wsa(WSAEINVAL); return FALSE; }
+    if (l.s->state != ST_LISTENING || a.s->state != ST_FRESH) { set_wsa(WSAEINVAL); return FALSE; }
+    if (!rmlen) { set_wsa(WSAEFAULT); return FALSE; }   /* Windows takes any local size and any remote size but 0; an address that does not fit is cut */
     uint64_t total = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
     if (total > UINT32_MAX || total > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)total < (uintptr_t)buf ||
         (rlen && !user_writable(buf, rlen)) ||
-        !user_writable((char *)buf + rlen, llen) ||
+        (llen && !user_writable((char *)buf + rlen, llen)) ||
         !user_writable((char *)buf + rlen + llen, rmlen)) {
         set_wsa(WSAEFAULT); return FALSE;
     }
@@ -31,29 +32,31 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
     op->acc = a.o.release(); op->abuf = (char *)buf; op->rlen = rlen; op->llen = llen; op->rmlen = rmlen;
     return submit(l.s, op, true, bytes) == 0;
 }
+/* An address block is { int length; sockaddr } (put_addr_block). A block too small to hold one leaves its outputs
+ * untouched, as Windows (bug: both were zeroed first and a zero local size dropped the remote address too). */
+static void accept_addr_block(char *p, DWORD space, void **addr, int *addr_len)
+{
+    int n = 0;
+    if (space < 4 + 2 || !user_readable(p, 4)) return;
+    memcpy(&n, p, 4);
+    if (n < 0 || (DWORD)n > space - 4) n = (int)(space - 4);
+    if (addr && user_writable(addr, sizeof *addr)) *addr = p + 4;
+    if (addr_len && user_writable(addr_len, sizeof *addr_len)) *addr_len = n;
+}
 static WINAPI void tt_GetAcceptExSockaddrs(void *buf, DWORD rlen, DWORD llen, DWORD rmlen, void **local, int *local_len, void **remote, int *remote_len)
 {
-    if (local && user_writable(local, sizeof(*local))) *local = nullptr;
-    if (local_len && user_writable(local_len, sizeof(*local_len))) *local_len = 0;
-    if (remote && user_writable(remote, sizeof(*remote))) *remote = nullptr;
-    if (remote_len && user_writable(remote_len, sizeof(*remote_len))) *remote_len = 0;
-    if (!buf || llen < 4 || rmlen < 4) return;
-    uint64_t off1 = (uint64_t)rlen;
-    uint64_t off2 = off1 + (uint64_t)llen;
-    uint64_t end = off2 + (uint64_t)rmlen;
-    if (end > UINT32_MAX || end > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)end < (uintptr_t)buf) return;
-    char *p = (char *)buf + (size_t)off1;
-    if (!user_readable(p, 4)) return;
-    int n = 0;
-    memcpy(&n, p, 4);
-    if (local && user_writable(local, sizeof(*local))) *local = p + 4;
-    if (local_len && user_writable(local_len, sizeof(*local_len))) *local_len = n;
-    p = (char *)buf + (size_t)off2;
-    if (!user_readable(p, 4)) return;
-    memcpy(&n, p, 4);
-    if (remote && user_writable(remote, sizeof(*remote))) *remote = p + 4;
-    if (remote_len && user_writable(remote_len, sizeof(*remote_len))) *remote_len = n;
+    uint64_t end = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
+    if (!buf || end > UINT32_MAX || end > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)end < (uintptr_t)buf) {   /* no buffer to point into: nothing */
+        if (local && user_writable(local, sizeof *local)) *local = nullptr;
+        if (local_len && user_writable(local_len, sizeof *local_len)) *local_len = 0;
+        if (remote && user_writable(remote, sizeof *remote)) *remote = nullptr;
+        if (remote_len && user_writable(remote_len, sizeof *remote_len)) *remote_len = 0;
+        return;
+    }
+    accept_addr_block((char *)buf + rlen, llen, local, local_len);
+    accept_addr_block((char *)buf + rlen + llen, rmlen, remote, remote_len);
 }
+static int submit_pending(tt_sock *s, sock_op *op);
 static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *sendbuf, DWORD sendlen, DWORD *sent, WSAOV *ov)
 {
     sref r; if (!r.get(h)) return FALSE;
@@ -64,14 +67,14 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
-    int rc;
-    do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
+    int rc = host_connect(r.fd, (sockaddr *)&ss, n);
     if (rc && errno != EINPROGRESS) { int e = errno; if (e == EISCONN) complete_connecting(r.s); errno = e; fail(); return FALSE; }
     set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     op->kind = OP_CONNECT;
     if (sendbuf && sendlen) { op->iov_push({ sendbuf, sendlen }); op->total = sendlen; }
-    return submit(r.s, op, false, sent) == 0;
+    (void)sent;   /* only for a ConnectEx that finishes at once, and it never does on Windows */
+    return submit_pending(r.s, op) == 0;   /* also a refusal the host knows already arrives as the completion (bug: FALSE with WSAECONNREFUSED, no completion) */
 }
 /* queue an operation that completes later even when it could finish now (TransmitFile, TransmitPackets
  * report ERROR_IO_PENDING on Windows) */
@@ -651,7 +654,7 @@ static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_
     LONG got = r.s->ev ? r.s->recorded & r.s->mask : 0;   /* recorded events outside the mask stay for a later selection */
     ne->lNetworkEvents = got;
     if (tt_debug > 1 && got) TT_TRACE("WSAEnumNetworkEvents(%p) -> %#x\n", (void *)h, (unsigned)got);
-    for (int i = 0; i < 10; i++) ne->iErrorCode[i] = (got >> i) & 1 ? r.s->errs[i] : 0;
+    for (int i = 0; i < 10; i++) if ((got >> i) & 1) ne->iErrorCode[i] = r.s->errs[i];   /* the codes of events not reported stay as the caller left them (Windows) */
     __atomic_store_n(&r.s->recorded, r.s->recorded & ~got, __ATOMIC_RELAXED);
     if (ev && reset_ev) reset_ev(ev);   /* under the lock: a new event cannot slip between */
     pthread_mutex_unlock(&r.s->m);

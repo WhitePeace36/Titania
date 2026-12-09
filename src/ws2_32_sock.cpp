@@ -111,13 +111,31 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     set_state(r.s, ST_LISTENING);
     return 0;
 }
-static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
+/* WSAAccept's condition function on a connection the host already accepted (it cannot be looked at in the
+ * listen queue): the caller's and the own address, no connect data or QoS. Returns CF_ACCEPT 0, CF_REJECT 1, CF_DEFER 2. */
+typedef int (WINAPI *accept_cond_t)(WSABUF *caller_id, WSABUF *caller_data, void *sqos, void *gqos, WSABUF *callee_id, WSABUF *callee_data, unsigned *group, DWORD_PTR data);
+static __attribute__((noinline)) int accept_condition(accept_cond_t cond, DWORD_PTR data, int fd, const sockaddr_storage *peer, socklen_t peer_len)
+{
+    sockaddr_storage own = {}; socklen_t own_len = sizeof own;
+    char caller[32] = {}, callee[32] = {}; int caller_len = sizeof caller, callee_len = sizeof callee;
+    addr_out(peer, peer_len, caller, &caller_len);
+    if (!getsockname(fd, (sockaddr *)&own, &own_len)) addr_out(&own, own_len, callee, &callee_len); else callee_len = 0;
+    WSABUF id = { (ULONG)caller_len, caller }, me = { (ULONG)callee_len, callee }, none = { 0, nullptr };
+    unsigned group = 0;
+    return cond(&id, &none, nullptr, nullptr, &me, &none, &group, data);
+}
+static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t cond, DWORD_PTR data)
 {
     sref r; if (!r.get(h)) return INVALID_SOCKET;
     if (a && !addr_buf_ok(a, len, r.s->family)) { fault(); return INVALID_SOCKET; }   /* checked before a connection is taken */
     sockaddr_storage ss; socklen_t n;
-    int fd;
-    for (;;) {
+    int fd = -1;
+    if (__builtin_expect(__atomic_load_n(&r.s->deferred_fd, __ATOMIC_RELAXED) >= 0, 0)) {   /* a deferred connection is still the first in line */
+        fd = __atomic_exchange_n(&r.s->deferred_fd, -1, __ATOMIC_ACQ_REL);
+        n = sizeof ss;
+        if (fd >= 0 && getpeername(fd, (sockaddr *)&ss, &n)) { close(fd); fd = -1; }   /* it went away meanwhile: the next one */
+    }
+    while (fd < 0) {
         n = sizeof ss;
         fd = accept4(r.fd, (sockaddr *)&ss, &n, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (fd >= 0) break;
@@ -128,6 +146,24 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
     int e = errno;
     if (fd >= 0 || e == EAGAIN) reenable(r.s, WS_FD_ACCEPT, fd >= 0);
     if (fd < 0) { errno = e; fail(); return INVALID_SOCKET; }
+    if (cond) {
+        int verdict = accept_condition(cond, data, fd, &ss, n);
+        if (verdict == 2 /* CF_DEFER */) {
+            /* shortcut: select/FD_ACCEPT and AcceptEx do not see the deferred connection, only accept/WSAAccept
+             * do; upgrade when a program polls for it after deferring */
+            int old = __atomic_exchange_n(&r.s->deferred_fd, fd, __ATOMIC_ACQ_REL);
+            if (old >= 0) close(old);   /* two threads deferred at once: one deferred connection is kept */
+            set_wsa(WSATRY_AGAIN);
+            return INVALID_SOCKET;
+        }
+        if (verdict != 0 /* CF_ACCEPT */) {
+            struct linger reset = { 1, 0 };   /* CF_REJECT: the peer gets a reset */
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
+            close(fd);
+            set_wsa(WSAECONNREFUSED);
+            return INVALID_SOCKET;
+        }
+    }
     tt_sock *ns = nullptr;
     SOCKET out = sock_handle(fd, r.s->family, r.s->type, r.s->proto, true, &ns);
     if (out == INVALID_SOCKET) { close(fd); return INVALID_SOCKET; }
@@ -147,7 +183,8 @@ static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len)
     addr_out(&ss, n, a, len);
     return out;
 }
-static WINAPI SOCKET tt_WSAAccept(SOCKET h, void *a, int *len, void *cond, DWORD_PTR data) { (void)cond; (void)data; return tt_accept(h, a, len); }
+static WINAPI SOCKET tt_accept(SOCKET h, void *a, int *len) { return accept_common(h, a, len, nullptr, 0); }
+static WINAPI SOCKET tt_WSAAccept(SOCKET h, void *a, int *len, void *cond, DWORD_PTR data) { return accept_common(h, a, len, (accept_cond_t)cond, data); }
 static __attribute__((noinline)) void fmt_peer(const sockaddr_storage &ss, char *out, size_t cap)
 {
     char ip[64] = "";
@@ -169,8 +206,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (!a || len < 2 || !user_readable(a, (size_t)len)) return fault();
     if (r.s->state == ST_LISTENING) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: Linux says EISCONN */
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
-    int rc;
-    do rc = connect(r.fd, (sockaddr *)&ss, n); while (rc < 0 && errno == EINTR);
+    int rc = host_connect(r.fd, (sockaddr *)&ss, n);
     if (!rc) { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); return 0; }
     if (errno != EINPROGRESS) {
         int e = errno;
@@ -204,6 +240,9 @@ static void trace_data(const char *what, SOCKET h, const char *b, long n)
     out[o] = 0;
     TT_TRACE("%s(%p) %ld: %s\n", what, (void *)h, n, out);
 }
+/* send/recv/sendto/recvfrom that worked: Windows leaves 0 in WSAGetLastError (a "recv() > 0 || error == WSAEWOULDBLOCK"
+ * loop ends at the peer's close; with the stale WSAEWOULDBLOCK of an earlier call it spun for ever) */
+static inline int ok_len(int n) { wsa_error = 0; tt_set_last_error(0); return n; }
 static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -215,7 +254,7 @@ static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
         errno = e;
     }
     trace_data("send", h, b, (long)k);
-    return k < 0 ? fail() : (int)k;
+    return k < 0 ? fail() : ok_len((int)k);
 }
 int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
 WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
@@ -234,7 +273,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         got += (size_t)k;
         if (!(flags & 8) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
     }
-    return (int)got;
+    return ok_len((int)got);
 }
 static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const void *a, int alen)
 {
@@ -243,7 +282,7 @@ static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const v
     if (a && alen) { n = addr_in(a, alen, &ss); if (!n) return fault(); }
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, n ? (sockaddr *)&ss : nullptr, n, flags);
-    return k < 0 ? fail() : (int)k;
+    return k < 0 ? fail() : ok_len((int)k);
 }
 static bool from_ok(const tt_sock *s, void *from, const int *fromlen);
 static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, int *alen)
@@ -257,7 +296,7 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
     if (k < 0) return fail();
     if (a && alen && m.msg_namelen) addr_out(&ss, m.msg_namelen, a, alen);
     if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
-    return (int)k;
+    return ok_len((int)k);
 }
 static bool unbound_addr(const sockaddr_storage *a)
 {
@@ -420,12 +459,13 @@ static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
     return false;
 }
 static uint32_t emu_key(int level, int opt) { return ((uint32_t)level << 16) ^ (uint32_t)opt; }
-static int emu_get(tt_sock *s, int level, int opt)
+static bool emu_find(tt_sock *s, int level, int opt, int *v)
 {
     tt::ScopedLock l(s->m);
-    for (auto &e : s->emu) if (e.first == emu_key(level, opt)) return e.second;
-    return 0;
+    for (auto &e : s->emu) if (e.first == emu_key(level, opt)) { *v = e.second; return true; }
+    return false;
 }
+static int emu_get(tt_sock *s, int level, int opt) { int v = 0; emu_find(s, level, opt, &v); return v; }
 static void emu_set(tt_sock *s, int level, int opt, int v)
 {
     tt::ScopedLock l(s->m);
@@ -486,7 +526,16 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     }
     case K_RAW: return sso(s, hl, ho, val, (socklen_t)len);
     case K_EMU: emu_set(r.s, level, opt, v); return 0;
-    case K_INT: return sso(s, hl, ho, &v, sizeof v);
+    case K_INT:
+        if (hl == SOL_SOCKET && (ho == SO_SNDBUF || ho == SO_RCVBUF)) {
+            /* Windows reports the size as set; the host clamps and doubles it. SO_SNDBUF 0 only turns Winsock's
+             * copy of the data off, a send is still taken whole: the host's smallest buffer would make
+             * non-blocking sends partial or fail with WSAEWOULDBLOCK, so the host buffer stays as it is. */
+            int rc = ho == SO_SNDBUF && !v ? 0 : sso(s, hl, ho, &v, sizeof v);
+            if (!rc) emu_set(r.s, level, opt, v);
+            return rc;
+        }
+        return sso(s, hl, ho, &v, sizeof v);
     }
     /* K_SPECIAL */
     if (level == 0xFFFF) switch (opt) {
@@ -587,7 +636,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_ERROR && hl == SOL_SOCKET && v) v = errno_to_wsa(v);
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
-        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF)) v /= 2;   /* Linux reports doubled buffer sizes */
+        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v /= 2;   /* as set, else the host's (Linux reports doubled buffer sizes) */
         if (*len >= 4) { *(int *)val = v; *len = 4; } else if (*len >= 1) { *val = (char)v; *len = 1; } else { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         return 0;
     }
@@ -1146,8 +1195,8 @@ static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, 
     ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     if (cur == S_PENDING) {
         if (!wait) { set_wsa(WSA_IO_INCOMPLETE); return FALSE; }
-        tt_ov_wait_sync(ov);
-        cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+        if (!tt_ov_wait_event(ov)) tt_ov_wait_sync(ov);
+        cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);   /* still pending after the event: a success code, reported below */
     }
     *bytes = (DWORD)ov->InternalHigh;
     if (flags) *flags = 0;

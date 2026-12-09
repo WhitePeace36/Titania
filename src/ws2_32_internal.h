@@ -174,6 +174,7 @@ struct alignas(64) tt_sock {
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
+    int deferred_fd = -1;                      /* atomic: the connection a WSAAccept condition deferred (CF_DEFER), for the next accept */
 
     /* Isolated cache line for blocking-waiter list leaf lock (order: m -> wm) */
     alignas(64) pthread_mutex_t wm = PTHREAD_MUTEX_INITIALIZER;
@@ -197,6 +198,7 @@ struct sock_waiter { sock_waiter *next; pid_t tid; bool aborted; tt_sock *s; soc
 bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32.cpp: safe on native threads */
 extern uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err);   /* hbroker.cpp */
 extern void tt_ov_wait_sync(void *ovp);        /* iocp.cpp: ov_wait_buckets Dekker protocol */
+extern bool tt_ov_wait_event(void *ovp);       /* iocp.cpp: wait for the OVERLAPPED's event, if it has one */
 extern void tt_ov_wake_if_needed(void *ovp);   /* iocp.cpp: wake waiters only when bucket count > 0 */
 struct apc_args { ws_cb cb; DWORD err, bytes; WSAOV *ov; };
 #define WSA_FLAG_OVERLAPPED 0x01
@@ -228,6 +230,7 @@ void abort_waiters_locked(tt_sock *s);
 bool addr_buf_ok(void *wa, int *wlen, int family);
 socklen_t addr_in(const void *wa, int len, sockaddr_storage *out);
 void addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *wlen);
+int host_connect(int fd, const sockaddr *a, socklen_t n);
 tt_sock *adopt(tt_object *o);
 WINAPI void apc_tramp(ULONG_PTR p);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);

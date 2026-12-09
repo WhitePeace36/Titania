@@ -172,7 +172,7 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
     bool ok = false;
     for (addrinfo *a = res; a && !ok; a = a->ai_next) {
         int rc;
-        do rc = connect(r.fd, a->ai_addr, a->ai_addrlen); while (rc < 0 && errno == EINTR);
+        rc = host_connect(r.fd, a->ai_addr, a->ai_addrlen);
         if (rc && errno == EINPROGRESS) {
             int64_t rem = -1;
             if (has_to) {

@@ -104,6 +104,16 @@ void tt_ov_wait_sync(void *ovp)
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, NULL, NULL, 0);
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
 }
+/* WSAGetOverlappedResult told to wait: Windows waits for the OVERLAPPED's event when it has one, not for the status,
+ * so a program that signals the event itself gets its answer while the status still says pending (bug: only the
+ * status was waited for, such a call never returned). False: no event, the caller waits for the status. */
+bool tt_ov_wait_event(void *ovp)
+{
+    HANDLE ev = (HANDLE)((ULONG_PTR)((OVERLAPPED_ *)ovp)->hEvent & ~(ULONG_PTR)1);   /* bit 0: "no completion packet" */
+    if (!ev || !tt::handle(ev, TT_OBJ_EVENT)) return false;
+    tt_wait_single(ev, 0xFFFFFFFF, false);
+    return true;
+}
 
 /* Cached fd kind in o->u.file.waits bits 5..6 (bits 0..1: sync_waits, bit 2: NO_NOWAIT, bits 3..4: seekable). */
 enum { FD_KIND_SHIFT = 5, FD_KIND_MASK = 3u << FD_KIND_SHIFT,

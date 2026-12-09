@@ -50,6 +50,15 @@ static void tcp_roundtrip(int af, const char *addr) {
     closesocket(c); closesocket(listener);
     printf("tcp %s ok\n", af == AF_INET ? "IPv4" : "IPv6");
 }
+static int cond_calls, cond_verdict; static u_short cond_port, cond_callee_port; static DWORD_PTR cond_data;
+static int CALLBACK accept_cond(LPWSABUF caller, LPWSABUF caller_data, LPQOS sqos, LPQOS gqos, LPWSABUF callee, LPWSABUF callee_data, GROUP *g, DWORD_PTR data)
+{
+    (void)caller_data; (void)sqos; (void)gqos; (void)callee_data; (void)g;
+    cond_calls++; cond_data = data ? data : cond_data;
+    if (caller && caller->len >= sizeof(struct sockaddr_in)) cond_port = ((struct sockaddr_in *)caller->buf)->sin_port;
+    if (callee && callee->len >= sizeof(struct sockaddr_in)) cond_callee_port = ((struct sockaddr_in *)callee->buf)->sin_port;
+    return cond_verdict;
+}
 int main(void) {
     WSADATA wd; CHECK(WSAStartup(MAKEWORD(2, 2), &wd) == 0 && wd.wVersion == 0x0202, "WSAStartup");
     tcp_roundtrip(AF_INET, "127.0.0.1");
@@ -91,6 +100,46 @@ int main(void) {
     CHECK(n4 >= 1, "getaddrinfo IPv4 result with port");
     freeaddrinfo(res);
     CHECK(getaddrinfo("no-such-host.invalid", NULL, &hints, &res) == WSAHOST_NOT_FOUND, "unknown host error");
+    /* WSAAccept's condition function (it was ignored: CF_DEFER took the connection away and the next accept hung) */
+    {
+        SOCKET ls = socket(AF_INET, SOCK_STREAM, 0), c1 = socket(AF_INET, SOCK_STREAM, 0), c2 = socket(AF_INET, SOCK_STREAM, 0), a;
+        struct sockaddr_in la = { 0 }, peer = { 0 }; int ll = sizeof la, pl = sizeof peer; char b;
+        la.sin_family = AF_INET; la.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(!bind(ls, (struct sockaddr *)&la, sizeof la) && !listen(ls, 4) && !getsockname(ls, (struct sockaddr *)&la, &ll), "WSAAccept: listener");
+        CHECK(!connect(c1, (struct sockaddr *)&la, sizeof la), "WSAAccept: connect");
+        cond_calls = 0; cond_verdict = CF_DEFER; cond_port = 0;
+        a = WSAAccept(ls, NULL, NULL, accept_cond, 0x580);
+        getsockname(c1, (struct sockaddr *)&peer, &pl);
+        CHECK(a == INVALID_SOCKET && WSAGetLastError() == WSATRY_AGAIN && cond_calls == 1, "WSAAccept(CF_DEFER): WSATRY_AGAIN, %d calls", cond_calls);
+        CHECK(cond_port == peer.sin_port && cond_callee_port == la.sin_port && cond_data == 0x580, "WSAAccept condition: caller and callee address, callback data");
+        CHECK(send(c1, "d", 1, 0) == 1, "the deferred connection stays open");
+        cond_verdict = CF_ACCEPT; pl = sizeof peer;
+        a = WSAAccept(ls, (struct sockaddr *)&peer, &pl, accept_cond, 0);
+        CHECK(a != INVALID_SOCKET && cond_calls == 2 && peer.sin_port == cond_port && recv(a, &b, 1, 0) == 1 && b == 'd', "WSAAccept(CF_ACCEPT) takes the deferred connection");
+        closesocket(a);
+        CHECK(!connect(c2, (struct sockaddr *)&la, sizeof la), "WSAAccept: second connect");
+        cond_verdict = CF_REJECT;
+        a = WSAAccept(ls, NULL, NULL, accept_cond, 0);
+        CHECK(a == INVALID_SOCKET && WSAGetLastError() == WSAECONNREFUSED && cond_calls == 3, "WSAAccept(CF_REJECT): WSAECONNREFUSED");
+        CHECK(recv(c2, &b, 1, 0) == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET, "a rejected connection is reset");
+        u_long nb = 1; ioctlsocket(ls, FIONBIO, &nb);
+        CHECK(WSAAccept(ls, NULL, NULL, accept_cond, 0) == INVALID_SOCKET && WSAGetLastError() == WSAEWOULDBLOCK && cond_calls == 3, "WSAAccept: nothing queued, no condition call");
+        CHECK(WSAAccept(INVALID_SOCKET, NULL, NULL, accept_cond, 0) == INVALID_SOCKET && WSAGetLastError() == WSAENOTSOCK, "WSAAccept(no socket)");
+        /* buffer sizes read back as set (the host's clamped, halved value came back); SO_SNDBUF 0 does not make
+         * a non-blocking send fail or go partial (it shrank the host buffer to its minimum) */
+        SOCKET c3 = socket(AF_INET, SOCK_STREAM, 0), a3 = INVALID_SOCKET; int v = 4096, vl = sizeof v; char blk[2048] = { 0 };
+        CHECK(!setsockopt(c3, SOL_SOCKET, SO_RCVBUF, (char *)&v, sizeof v) && !getsockopt(c3, SOL_SOCKET, SO_RCVBUF, (char *)&v, &vl) && v == 4096 && vl == 4, "SO_RCVBUF reads back as set: %d", v);
+        v = 0; CHECK(!setsockopt(c3, SOL_SOCKET, SO_RCVBUF, (char *)&v, sizeof v) && !getsockopt(c3, SOL_SOCKET, SO_RCVBUF, (char *)&v, &vl) && v == 0, "SO_RCVBUF 0 reads back 0: %d", v);
+        v = 1024; CHECK(!setsockopt(c3, SOL_SOCKET, SO_SNDBUF, (char *)&v, sizeof v) && !getsockopt(c3, SOL_SOCKET, SO_SNDBUF, (char *)&v, &vl) && v == 1024, "SO_SNDBUF reads back as set: %d", v);
+        v = 0; CHECK(!setsockopt(c3, SOL_SOCKET, SO_SNDBUF, (char *)&v, sizeof v) && !getsockopt(c3, SOL_SOCKET, SO_SNDBUF, (char *)&v, &vl) && v == 0, "SO_SNDBUF 0 reads back 0: %d", v);
+        ioctlsocket(ls, FIONBIO, &(u_long){ 0 });
+        CHECK(!connect(c3, (struct sockaddr *)&la, sizeof la) && (a3 = accept(ls, NULL, NULL)) != INVALID_SOCKET, "SO_SNDBUF 0: connect");
+        ioctlsocket(c3, FIONBIO, &nb);
+        for (int i = 0; i < 3; i++) CHECK(send(c3, blk, sizeof blk, 0) == sizeof blk, "non-blocking send %d with SO_SNDBUF 0 is taken whole", i);
+        CHECK(setsockopt(c3, SOL_SOCKET, SO_SNDBUF, NULL, 4) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT, "setsockopt(SO_SNDBUF, NULL)");
+        closesocket(a3); closesocket(c3);
+        closesocket(c1); closesocket(c2); closesocket(ls);
+    }
     char s6[64]; struct in6_addr x; inet_pton(AF_INET6, "fe80::1", &x); inet_ntop(AF_INET6, &x, s6, sizeof s6);
     CHECK(!strcmp(s6, "fe80::1"), "inet_ntop v6");
     CHECK(inet_addr("10.1.2.3") == htonl(0x0A010203), "inet_addr");
