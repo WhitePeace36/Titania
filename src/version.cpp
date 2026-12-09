@@ -166,10 +166,14 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
         return false;
     }
     out.resize(data_size);
-    bool ok = pread_all(fd, out.data(), data_size, data_off);
+    bool ok = pread_all(fd, out.data(), data_size, data_off) && data_size >= 6;   /* (less than a node header: none) */
     close(fd);
-    if (!ok) out.clear();
-    return ok;
+    if (!ok) { out.clear(); return false; }
+    /* the tree is walked by its own wLength: never past the resource's data, whatever the file claims */
+    uint16_t total;
+    memcpy(&total, out.data(), 2);
+    if (total > out.size()) { total = (uint16_t)out.size(); memcpy(out.data(), &total, 2); }
+    return true;
 }
 
 /* ---- building a VS_VERSIONINFO */
@@ -452,7 +456,13 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     if (!data || !block_of(file, b)) return FALSE;
     memset(data, 0, n);
     size_t base = version_base_len(b);
-    memcpy(data, b.data(), std::min<size_t>(n, std::min(b.size(), base)));
+    size_t copied = std::min<size_t>(n, std::min(b.size(), base));
+    memcpy(data, b.data(), copied);
+    /* VerQueryValue walks wLength bytes of the caller's buffer: a buffer smaller than the block (truncated, as
+     * Windows does) must not send it past what was copied */
+    uint16_t total = 0;
+    if (n >= 2) memcpy(&total, data, 2);
+    if (total > copied) { total = (uint16_t)copied; memcpy(data, &total, 2); }
     if (n < base + 8) return TRUE;
     memcpy((uint8_t *)data + base, "FE2X", 4);   /* marks the scratch tail + records its byte capacity */
     uint32_t avail = (uint32_t)(n - (base + 8));

@@ -3219,6 +3219,22 @@ int main(void)
             CHECK(intact);
             free(small_buf);
         }
+        /* a buffer smaller than the block: truncated, and VerQueryValue stays inside it (the block's wLength said
+         * more than was copied: the walk ran past the caller's buffer, here into a no-access page) */
+        BYTE *pg = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        DWORD oldp;
+        CHECK(pg && VirtualProtect(pg + 0x1000, 0x1000, PAGE_NOACCESS, &oldp));
+        if (pg) {
+            static const DWORD cut[] = { 2, 6, 40, 92 };   /* the header, into the root's key, into its value */
+            for (int i = 0; i < 4; i++) {
+                BYTE *tb = pg + 0x1000 - cut[i];
+                void *tv = (void *)1; UINT tl = 99;
+                CHECK(cut[i] < raw_len && GetFileVersionInfoW(self, 0, cut[i], tb) && *(WORD *)tb <= cut[i]);
+                CHECK(!VerQueryValueW(tb, L"\\StringFileInfo\\040904b0\\ProductName", &tv, &tl) && !tv && !tl);
+                if (VerQueryValueW(tb, L"\\", &tv, &tl)) CHECK((BYTE *)tv >= tb && (BYTE *)tv + tl <= pg + 0x1000);
+            }
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
     }
     free(vb);
     vs = GetFileVersionInfoSizeW(L"kernel32.dll", &vh);

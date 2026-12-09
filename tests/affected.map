@@ -58,6 +58,7 @@ src/ndr.cpp             ^fuzz-regress
 src/security*.cpp       ^fuzz-regress
 src/dnsapi.cpp          ^fuzz-regress
 src/cursoricon.cpp      ^fuzz-regress
+src/version.cpp         ^fuzz-regress
 
 # no test sees these
 *.md                    NONE
