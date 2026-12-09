@@ -958,6 +958,23 @@ static void test_geometry(void)
         ok(hr == S_OK, "a blurred flood at scale %g: %#lx", k, hr);
         ok_px(5, 40, 0x80804000, 1, "a blurred flood at scale %g", k);
     }
+    REL(c);
+    /* eight transforms of 1e-38 by 1e38 and one of 0.03 below a blurred flood: sizes no float or texture has,
+     * which must neither loop for ever nor draw garbage */
+    c = fx_on(&CLSID_D2D1GaussianBlur, out(e));
+    void *below = out(c);
+    Fx *tr[9];
+    for (int i = 0; i < 9; i++) {
+        D2D1_MATRIX_3X2_F m9 = { { { i < 8 ? 1e-38f : 0.03f, 0, 0, i < 8 ? 1e38f : 1, 0, 0 } } };
+        tr[i] = fx_on(&CLSID_D2D12DAffineTransform, below);
+        set(tr[i], D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX, &m9, sizeof m9);
+        below = out(tr[i]);
+    }
+    DWORD t0 = GetTickCount();
+    HRESULT hr9 = draw_with(below, 0, 0, NULL, 1, 0, NULL, 0);
+    ok(GetTickCount() - t0 < 20000, "nine transforms took %lu ms: %#lx", GetTickCount() - t0, hr9);
+    ok(hr9 == S_OK || hr9 == E_OUTOFMEMORY || hr9 == (HRESULT)0x88990008, "nine transforms: %#lx", hr9);
+    for (int i = 0; i < 9; i++) REL(tr[i]);
     REL(c); REL(e);
 
     /* 3D: an affine matrix does what the 2D effect does; a perspective as computed here */
@@ -1526,6 +1543,17 @@ static void test_rectangles(void)
     ok(hr == S_OK && rect_is(r[0], 4, 4, 26, 26), "required: %#lx %g %g %g %g", hr, r[0].left, r[0].top, r[0].right, r[0].bottom);
     hr = dc->lpVtbl->GetEffectRequiredInputRectangles(dc, (ID2D1Effect *)crop, NULL, &d, r, 1);
     ok(hr == S_OK && rect_is(r[0], 0, 0, 36, 36), "for everything: %#lx %g %g %g %g", hr, r[0].left, r[0].top, r[0].right, r[0].bottom);
+    /* infinite is +-2^31, also at another DPI */
+    Fx *flood = fx(&CLSID_D2D1Flood), *fb = fx_on(&CLSID_D2D1GaussianBlur, out(flood));
+    D2D1_EFFECT_INPUT_DESCRIPTION fd = { (ID2D1Effect *)fb, 0, { -2147483648.f, -2147483648.f, 2147483648.f, 2147483648.f } };
+    for (int k = 0; k < 2; k++) {
+        set_dpi(k ? 192 : 96);
+        hr = dc->lpVtbl->GetEffectRequiredInputRectangles(dc, (ID2D1Effect *)fb, NULL, &fd, r, 1);
+        ok(hr == S_OK && r[0].left == -2147483648.f && r[0].top == -2147483648.f && r[0].right == 2147483648.f && r[0].bottom == 2147483648.f,
+           "everything of a flood at %d DPI: %#lx %g %g %g %g", k ? 192 : 96, hr, r[0].left, r[0].top, r[0].right, r[0].bottom);
+    }
+    set_dpi(96);
+    REL(fb); REL(flood);
     Fx *other = fx_on(&CLSID_D2D1Crop, b);
     d.effect = (ID2D1Effect *)other;
     hr = dc->lpVtbl->GetEffectRequiredInputRectangles(dc, (ID2D1Effect *)crop, &part, &d, r, 1);

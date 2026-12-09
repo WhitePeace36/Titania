@@ -28,6 +28,15 @@ Box join(const Box &a, const Box &b)
     return { fmin(a.l, b.l), fmin(a.t, b.t), fmax(a.r, b.r), fmax(a.b, b.b) };
 }
 Box grow(const Box &a, double x, double y) { return a.empty() ? NOTHING : Box{ a.l - x, a.t - y, a.r + x, a.b + y }; }
+/* what is ever drawn: +-2^31 pixels, Windows' infinity. Finite sides whose width is finite too (a side that is no
+ * number: nothing) */
+const double LIMIT = 2147483648.0;
+Box limited(const Box &a)
+{
+    auto side = [](double v) { return fmin(fmax(v, -LIMIT), LIMIT); };
+    Box r = { side(a.l), side(a.t), side(a.r), side(a.b) };
+    return r.empty() ? NOTHING : r;
+}
 Box outward(const Box &a, double grid = 1) { return { floor(a.l / grid) * grid, floor(a.t / grid) * grid, ceil(a.r / grid) * grid, ceil(a.b / grid) * grid }; }
 /* the pixels whose centres are inside */
 Box centres(const Box &a)
@@ -157,7 +166,7 @@ double reach(double sigma) { return ceil(3 * fabs(sigma) - 1e-6); }
 double reduction(double sigma, UINT32 optimization)
 {
     double f = 1, least = optimization == 0 ? 2 : optimization == 1 ? 4 : 8;
-    while (sigma / (f * 2) >= least) f *= 2;
+    while (f < 0x1p40 && sigma / (f * 2) >= least) f *= 2;
     return f;
 }
 double blur_reduction(const Effect &e, Sigma s) { return reduction(fmin(s.x, s.y), e.u(e.desc.kind == FX_SHADOW ? 2 : 1)); }
@@ -367,15 +376,14 @@ struct Graph {
     void request(const EffectHost &h, const Box &region)
     {
         /* an infinite side: a perspective shows everything up to the horizon. Far enough, then */
-        auto finite = [](Box b) { const double FAR = 1e6; return Box{ isfinite(b.l) ? b.l : -FAR, isfinite(b.t) ? b.t : -FAR, isfinite(b.r) ? b.r : FAR, isfinite(b.b) ? b.b : FAR }; };
-        nodes.back().need = outward(cut(region, nodes.back().bounds));
+        nodes.back().need = outward(limited(cut(region, nodes.back().bounds)));
         for (size_t k = nodes.size(); k-- > 0;) {
             Node &n = nodes[k];
             for (int i : n.in) {
                 nodes[i].users++;
                 if (n.need.empty()) continue;
                 Box p = cut(input_part(h, *n.e, n.need, nodes[i].bounds), nodes[i].bounds);
-                if (!p.empty()) nodes[i].need = join(nodes[i].need, outward(finite(p)));
+                if (!p.empty()) nodes[i].need = join(nodes[i].need, outward(limited(p)));
             }
         }
     }
@@ -424,8 +432,9 @@ struct Renderer {
     Renderer(EffectHost &host, Graph &graph) : h(host), dev(host.dev), g(graph) {}
 
     /* a texture for that part, whole texels of 1/kx by 1/ky pixels */
-    EffectResult texture(const Box &part, double kx, double ky, bool deep)
+    EffectResult texture(const Box &whole, double kx, double ky, bool deep)
     {
+        Box part = limited(whole);
         EffectResult r;
         r.deep = deep; r.x = part.l; r.y = part.t;
         auto side = [](double v) { return (UINT32)fmin(fmax(1, ceil(v - 1e-6)), 1 << 30); };   /* too big: no texture, an error */
@@ -438,8 +447,10 @@ struct Renderer {
         return r;
     }
     /* one that covers the part, coarser when it would be too big */
-    EffectResult texture_for(const Box &part, bool deep)
+    EffectResult texture_for(const Box &whole, bool deep)
     {
+        Box part = limited(whole);
+        if (part.empty()) part = { 0, 0, 1, 1 };
         double k = fmin(1, fmin(fmin(MAX_SIDE / part.w(), MAX_SIDE / part.h()), sqrt(MAX_AREA / (part.w() * part.h()))));
         if (k >= 1) return texture(part, 1, 1, deep);
         return texture(part, fmax(1, floor(part.w() * k)) / part.w(), fmax(1, floor(part.h() * k)) / part.h(), deep);
@@ -577,11 +588,13 @@ struct Renderer {
             return;
         }
         double f = blur_reduction(*n.e, s);
-        while (f * fmin(o.kx, o.ky) < 0.999) f *= 2;
+        while (f < 0x1p40 && f * fmin(o.kx, o.ky) < 0.999) f *= 2;
         Box part = outward(cut(grow(need, reach(s.x) + f, reach(s.y) + f), ib), f), target = outward(f > 1 ? grow(need, f, f) : need, f);
         EffectResult cur = in;
         bool own = false;
+        int steps = 0;
         for (double k = 1; k < f || cur.kx * f != 1 || cur.ky * f != 1;) {
+            if (++steps > 64) { hr = D2DERR_INTERNAL_ERROR; break; }   /* a size that is no number: never the right one */
             if (k < f) k = fmin(fmax(k * 8, 1 / fmin(cur.kx, cur.ky)), f);   /* never finer than the input: a huge part has a coarse one */
             EffectResult d = texture(part, 1 / k, 1 / k, o.deep);
             fx = {};
@@ -627,7 +640,7 @@ struct Renderer {
         double len = 2 * f, count = fmin(len, 128);
         const Box &ib = g.nodes[n.in[0]].bounds;
         Box part = outward(cut(grow(n.need, reach(v.x) + 1, reach(v.y) + 1), hard_edges(e) ? ib : grow(ib, f + 1, f + 1)));
-        EffectResult a = texture_for(part.empty() ? Box{ 0, 0, 1, 1 } : part, o.deep);
+        EffectResult a = texture_for(part, o.deep);
         kernel(a, in, K_AVERAGE, dx * len / count, dy * len / count, count, 0, true, address);
         double rest = sqrt(fmax(s * s - (len * len - 1) / 12, 1e-4)) / f;
         kernel(o, a, K_GAUSS, dx * f, dy * f, reach(rest), -0.5 / (rest * rest), true, address);
@@ -820,7 +833,7 @@ struct Renderer {
 /* pixels to what the context measures in, with Windows' infinity */
 D2D1_RECT_F to_units(const EffectHost &h, const Box &b)
 {
-    auto side = [](double v, double s) { v /= s; return fabs(v) < 2147483648.0 ? (float)v : copysignf(2147483648.f, (float)v); };
+    auto side = [](double v, double s) { if (!(fabs(v) < LIMIT)) return copysignf(2147483648.f, (float)v); v /= s; return fabs(v) < LIMIT ? (float)v : copysignf(2147483648.f, (float)v); };
     if (b.empty()) return { 0, 0, 0, 0 };
     return { side(b.l, h.sx()), side(b.t, h.sy()), side(b.r, h.sx()), side(b.b, h.sy()) };
 }
@@ -891,6 +904,7 @@ HRESULT effect_render(EffectHost &h, Effect *e, const D2D1_RECT_F &region, Effec
     if (SUCCEEDED(hr)) hr = g.measure(h);
     if (FAILED(hr)) return hr;
     if (!isfinite(region.left) || !isfinite(region.top) || !isfinite(region.right) || !isfinite(region.bottom)) return S_OK;
+    if (!(h.sx() > 0 && h.sy() > 0 && isfinite(h.sx()) && isfinite(h.sy()))) return S_OK;   /* SetDpi takes infinity */
     g.request(h, { region.left, region.top, region.right, region.bottom });
     if (!effect_pipeline(h.dev)) return E_FAIL;
     Device *d = h.dev;
