@@ -438,6 +438,27 @@ static void test_continue(void)
     CHECK(cb_count == 0);
 }
 
+/* NtSetContextThread on the calling thread is a system call that returns, with the new context: the callback is
+ * called with r10 = the new Rip and rax = STATUS_SUCCESS (bug: not called, as after NtContinue) */
+static void test_self_set(void)
+{
+    static CONTEXT ctx;
+    static volatile LONG pass;
+    NTSTATUS (WINAPI *setctx)(HANDLE, CONTEXT *) = (void *)GetProcAddress(nt, "NtSetContextThread");
+    pass = 0;
+    capture(&ctx);
+    if (InterlockedIncrement(&pass) == 1) {
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        reset();
+        setctx(GetCurrentThread(), &ctx);
+        CHECK(0);   /* not reached */
+    }
+    CHECK(pass == 2);
+    CHECK(cb_count == 1);
+    CHECKX(cb_r10[0], ctx.Rip);
+    CHECKX(cb_rax[0], 0);
+}
+
 /* user APCs: KiUserApcDispatcher with its arguments; a system call inside the APC is called back as well */
 static volatile ULONG_PTR apc_arg; static volatile LONG apc_calls;
 static void WINAPI apc_fn(ULONG_PTR a) { apc_arg = a; apc_calls++; yield(); }
@@ -1210,6 +1231,7 @@ int main(int argc, char **argv)
     test_trap_flag(0);
     CHECK(set_cb((void *)instr_cb) == 0);
     test_continue();
+    test_self_set();
     test_apc();
     test_thread();
     /* the bare pointer form, and taking it away: no call on the way out of that call, none after */

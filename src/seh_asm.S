@@ -163,13 +163,15 @@ tt_restore_context_asm:
     popfq
     ret
 
-/* void tt_restore_context_iret(CONTEXT *ctx) (SysV: rdi) -- never returns. As tt_restore_context_asm, with the
- * flags: iretq loads TF and RF, so a single step traps after the first instruction at Rip (popf would trap one
- * instruction early) and a hardware execute breakpoint lets that instruction run once. */
+/* void tt_restore_context_iret(CONTEXT *ctx, bool step_at_rip) (SysV: rdi, esi) -- never returns. As
+ * tt_restore_context_asm, with the flags: iretq loads TF and RF, so a single step traps after the first instruction
+ * at Rip and a hardware execute breakpoint lets that instruction run once. step_at_rip (the caller: only with TF in
+ * the context): a popfq of the new flags right before the iretq, whose trap then comes after the iretq, at Rip. */
     .globl tt_restore_context_iret
     .type tt_restore_context_iret, @function
 tt_restore_context_iret:
     movq %rdi, %rcx
+    movzbl %sil, %r8d                  /* step_at_rip: kept until r8 is loaded */
     testb $15, %cl
     jnz 1f
     fxrstor 0x100(%rcx)
@@ -191,8 +193,9 @@ tt_restore_context_iret:
     movq %r11, %rsp
 2:
     ldmxcsr 0x34(%rcx)
-    subq $40, %rsp
+    subq $56, %rsp                     /* the iretq frame and, above it, step_at_rip */
     andq $-16, %rsp
+    movq %r8, 40(%rsp)
     movq 0xf8(%rcx), %rax
     movq %rax, (%rsp)                  /* rip */
     movq 0x98(%rcx), %rdx
@@ -231,7 +234,11 @@ tt_restore_context_iret:
     movq 0xe8(%rcx), %r14
     movq 0xf0(%rcx), %r15
     movq 0x80(%rcx), %rcx
-    iretq
+    cmpq $0, 40(%rsp)
+    je 6f
+    pushq 16(%rsp)
+    popfq
+6:  iretq
 
 /* Nt{Get,Set}ContextThread and kernel32's Get/SetThreadContext: impl(h, ctx, tt_self_context *self) with the caller's
  * frame in self (titania.h): the non-volatile registers as the call found them, Rsp = the slot of the return address

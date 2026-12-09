@@ -33,7 +33,7 @@
 extern "C" {
 extern WINAPI void tt_RtlCaptureContext(CONTEXT *);
 extern WINAPI void __attribute__((noreturn)) tt_restore_context_asm(CONTEXT *, EXCEPTION_RECORD *);
-extern void __attribute__((noreturn)) tt_restore_context_iret(CONTEXT *);
+extern void __attribute__((noreturn)) tt_restore_context_iret(CONTEXT *, bool step_at_rip);
 WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
 extern WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 extern WINAPI void tt_RtlRaiseException(EXCEPTION_RECORD *);
@@ -877,7 +877,11 @@ extern __thread CONTEXT *tt_ldr_init_host;   /* instrcb.cpp: active LdrInitializ
 extern WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi);
 extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
 extern bool tt_syscall_step_exit(void *ucv), tt_syscall_step_stub(void *ucv);   /* syscall.cpp: the trap flag across a system call */
-extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
+static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3, bool retriable);
+/* step_at_rip: with the trap flag in the context the single step is reported at Rip itself, before its first
+ * instruction, as a system call's return does it (SetThreadContext on the calling thread); NtContinue and
+ * RtlRestoreContext step one instruction (Wine's ntdll exception tests, test_single_step_address). */
+static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip)
 {
     alignas(16) CONTEXT safe_ctx;
     memcpy(&safe_ctx, ctx, sizeof safe_ctx);
@@ -914,6 +918,17 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
         safe_ctx.Rip = (DWORD64)resume;
         TT_TRACE("consolidated unwind: callback %p resumes at %p\n", (void *)cb, resume);
     }
+    if ((DWORD64)((int64_t)(safe_ctx.Rip << 16) >> 16) != safe_ctx.Rip) {
+        /* Rip is no address: the iretq below would fault in the runtime's code. The program gets the access violation
+         * at that Rip with the context it asked for (assumed: Windows' exact record is not verified). */
+        EXCEPTION_RECORD av = {};
+        av.ExceptionCode = (DWORD)STATUS_ACCESS_VIOLATION;
+        av.ExceptionAddress = (void *)safe_ctx.Rip;
+        av.NumberParameters = 2;
+        av.ExceptionInformation[1] = ~(ULONG_PTR)0;
+        dispatch_exception(&av, &safe_ctx, false, false);
+        tt_exit_process((int)STATUS_ACCESS_VIOLATION);
+    }
     sanitize_fp_state(&safe_ctx);
     /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
@@ -921,9 +936,10 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *c
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
     /* M-1: always restore via iretq on the current stack so 0 bytes below safe_ctx.Rsp are ever written
      * (and TF/RF single-step/HW-breakpoint semantics work uniformly for every NtContinue/RtlRestoreContext). */
-    (void)rec;
-    tt_restore_context_iret(&safe_ctx);
+    tt_restore_context_iret(&safe_ctx, step_at_rip && (safe_ctx.EFlags & 0x100));
 }
+extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec) { restore_context(ctx, rec, false); }
+void __attribute__((noreturn)) tt_restore_context_step(CONTEXT *ctx) { restore_context(ctx, NULL, true); }   /* syscall.cpp */
 
 static bool stack_ok(DWORD64 frame)
 {

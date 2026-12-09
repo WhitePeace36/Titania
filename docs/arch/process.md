@@ -169,7 +169,7 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   TEB may start with all signals blocked; a blocked SUD SIGSYS kills the process). `int 0x2e` in the program's
   code takes the same way (seh.cpp). The handler only rewrites registers.
   **The trap flag** crosses a system call as on Windows: the entry runs without it, the exit's `popfq` puts it
-  back, the CPU traps at the final jump (`tt_sud_step_jmp1-3`) and the fault handler reports the single step at
+  back, the CPU traps at the final jump (`tt_sud_step_jmp1-2`; `int 2e`: a `popfq` right before its `iretq`) and the fault handler reports the single step at
   the address the call returns to (rax the result, rcx = that address, r11 = the flags with TF). A step into a
   stub's builtin (the program single-steps ntdll's stub) is turned into that same path with the stub's `ret`
   (stub + 0x14) as the return. No cost without TF. 32-bit: a step ends at `call fs:[0xC0]` (not done).
@@ -178,8 +178,10 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   the system call (Rip = the stub's `ret` or the address after the program's `syscall`, Rsp = the return slot, the
   non-volatile registers). Set decides by the parts asked for: none succeeds and changes nothing; debug registers
   are perf breakpoints; control, integer (non-volatile only, a system call frame) and floating point go into the
-  frame and the call leaves through it (`tt_self_context_leave`, rax = STATUS_SUCCESS). Segments and XSTATE are
-  accepted and ignored. 32-bit: no frame, those parts stay ERROR_NOT_SUPPORTED.
+  frame and the call leaves through it (`tt_self_context_leave`, rax = STATUS_SUCCESS), through the
+  instrumentation callback when one is set; with TF the step is reported at the new Rip itself. A Rip that is
+  no address raises the access violation { 0, -1 } there (NtContinue too). Segments and XSTATE are accepted and
+  ignored (XSTATE: a `TITANIA_DEBUG` line). 32-bit: no frame, those parts stay ERROR_NOT_SUPPORTED.
 - **Stubs**: ntdll's `Nt`/`Zw` exports (x86-64; imports, GetProcAddress and the export directory agree) are
   32-byte stubs after the thunks, one per number (unimplemented ones too, exported, so sorting the Zw exports by
   address gives the numbers), with Windows' bytes up to `syscall; ret`;

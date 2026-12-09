@@ -386,6 +386,32 @@ static __attribute__((noinline)) void context_roundtrip(const char *how, ctx_fn 
         CHECKX(landed[2], 0x5555666677778888ull);
         CHECKX(landed[3], (ULONG_PTR)stack + sizeof stack - 0x108);
     }
+    /* with the trap flag in the context the step is reported at the new Rip itself, before its first instruction
+     * (bug: one instruction later, as NtContinue does it) */
+    phase = 0;
+    RtlCaptureContext(&back);
+    if (phase == 0) {
+        phase = 1;
+        c.EFlags |= 0x100;
+        nev = 0;
+        st = set(GetCurrentThread(), &c);
+        CHECK(!"the thread went on after a context with a new Rip and the trap flag");
+    } else {
+        CHECK(nev == 1); CHECKX(ev[0].code, 0x80000004u); CHECKX(ev[0].addr, (ULONG_PTR)page + 0x800); CHECKX(ev[0].ip, (ULONG_PTR)page + 0x800);
+        CHECKX(ev[0].ax, 0);
+        CHECKX(landed[1], 0x1111222233334444ull);
+    }
+}
+#define BAD_RIP 0x8000000000001000ull
+static volatile LONG badrip_hits;
+static LONG CALLBACK badrip_veh(EXCEPTION_POINTERS *ep)
+{
+    EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if ((ULONG_PTR)r->ExceptionAddress != BAD_RIP) return EXCEPTION_CONTINUE_SEARCH;
+    if (r->ExceptionCode == 0xC0000005u && r->NumberParameters == 2 && !r->ExceptionInformation[0] && r->ExceptionInformation[1] == ~(ULONG_PTR)0
+        && ep->ContextRecord->Rip == BAD_RIP) badrip_hits++;
+    RtlRestoreContext(&back, NULL);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 static void test_self_context(void)
 {
@@ -425,6 +451,24 @@ static void test_self_context(void)
         CHECK(!SetThreadContext(weak, &c) && GetLastError() == ERROR_ACCESS_DENIED);
         CloseHandle(weak);
     }
+    /* a Rip that is no address (not canonical), set or continued to: the program's access violation { 0, -1 } at
+     * that Rip (bug: a fault at the runtime's own iretq) */
+    static volatile int which;
+    void *bh = AddVectoredExceptionHandler(1, badrip_veh);
+    for (which = 0; which < 2; which++) {
+        badrip_hits = 0; phase = 0;
+        RtlCaptureContext(&back);
+        if (phase == 0) {
+            phase = 1;
+            c = back;
+            c.ContextFlags = CONTEXT_CONTROL;
+            c.Rip = BAD_RIP;
+            if (which) ((NTSTATUS (WINAPI *)(CONTEXT *, BOOLEAN))GetProcAddress(nt, "NtContinue"))(&c, FALSE);
+            else set(GetCurrentThread(), &c);
+            CHECK(!"the thread went on after a context whose Rip is no address");
+        } else CHECK(badrip_hits == 1);
+    }
+    RemoveVectoredExceptionHandler(bh);
     /* a real handle to itself works as the pseudo handle does */
     HANDLE self = OpenThread(THREAD_ALL_ACCESS, FALSE, GetCurrentThreadId());
     CHECK(self != NULL);

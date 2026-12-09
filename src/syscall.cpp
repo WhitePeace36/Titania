@@ -553,12 +553,10 @@ __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_lo __attri
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_top __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_scratch __attribute__((tls_model("local-exec")));
 __attribute__((visibility("hidden"))) __thread uintptr_t tt_sys_stack_cur __attribute__((tls_model("local-exec")));
-/* where an int 0x2e made with the trap flag set goes on (tt_sud_step_jmp3) */
-__attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_step_resume __attribute__((tls_model("local-exec")));
 static __thread int tt_sys_fiber_parked;
 extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[], tt_sud_host_entry[], tt_sud_host_entry_end[], tt_sud_host_syscall[], tt_sud_host_block[],
     tt_sud_host_popped[], tt_sud_host_entry32[], tt_sud_host_entry32_end[], tt_sud_host_int80[], tt_sud_host_block32[],
-    tt_sud_step_jmp1[], tt_sud_step_jmp2[], tt_sud_step_jmp3[];
+    tt_sud_step_jmp1[], tt_sud_step_jmp2[];
 }
 void tt_syscall_stack_init(void *lo, void *top)
 {
@@ -621,12 +619,11 @@ const void *tt_sud_unwrap_caller(const void *ra)
  * back to guest_rsp without touching flags, and jumps to resume_rip (or tt_instr_callback with r10=resume_rip).
  * The trap flag: a call made with TF set single-steps on Windows at the instruction it returns to. The entry runs
  * without it (tt_syscall_redirect); "popfq" puts it back, so the CPU traps after the one instruction that follows,
- * at the final jump (tt_sud_step_jmp1-3, the registers already the program's): the fault handler makes that jump
+ * at the final jump (tt_sud_step_jmp1-2, the registers already the program's): the fault handler makes that jump
  * and reports the step there (tt_syscall_step_exit). Without TF the paths are as they were, no test added. */
 __asm__(".pushsection .text\n"
         ".globl tt_sud_nt_entry\n.hidden tt_sud_nt_entry\n.type tt_sud_nt_entry,@function\n"
         ".globl tt_sud_step_jmp1\n.hidden tt_sud_step_jmp1\n.globl tt_sud_step_jmp2\n.hidden tt_sud_step_jmp2\n"
-        ".globl tt_sud_step_jmp3\n.hidden tt_sud_step_jmp3\n"
         "tt_sud_nt_entry:\n"
         "    .cfi_startproc\n"
         "    .cfi_def_cfa %rsp, 16\n"            /* 8(%rsp) is resume_rip */
@@ -746,8 +743,6 @@ __asm__(".pushsection .text\n"
         "    movq 0(%rsp), %rdx\n"               /* guest_rsp */
         "    movq 8(%rsp), %r8\n"                /* resume_rip */
         "    movq 16(%rsp), %r9\n"               /* guest_rflags */
-        "    testl $0x100, %r9d\n"               /* TF: iretq would trap one instruction late */
-        "    jnz 13f\n"
         "    subq $40, %rsp\n"                   /* 40-byte iretq frame on host syscall stack */
         "    movq %r8, 0(%rsp)\n"                /* rip */
         "    xorl %r10d, %r10d\n"
@@ -762,23 +757,11 @@ __asm__(".pushsection .text\n"
         "    xorl %r8d, %r8d\n"
         "    xorl %r9d, %r9d\n"
         "    xorl %r10d, %r10d\n"
-        "    iretq\n"
-        "13: .cfi_restore_state\n"
-        "    .cfi_remember_state\n"
-        "    movq %r8, %fs:tt_sud_step_resume@tpoff\n"
-        "    pushq %r9\n"                        /* on host syscall stack */
-        "    .cfi_adjust_cfa_offset 8\n"
-        "    xorl %edx, %edx\n"
-        "    xorl %r8d, %r8d\n"
-        "    xorl %r9d, %r9d\n"
-        "    xorl %r10d, %r10d\n"
+        "    testl $0x100, 16(%rsp)\n"           /* TF: iretq alone would trap one instruction late; a popfq right */
+        "    jz 13f\n"                           /* before it traps after the iretq, at the return address */
+        "    pushq 16(%rsp)\n"
         "    popfq\n"
-        "    .cfi_adjust_cfa_offset -8\n"
-        "    movq 0(%rsp), %rsp\n"               /* restore guest_rsp without altering flags */
-        "    .cfi_def_cfa %rsp, 0\n"
-        "    .cfi_undefined %rip\n"
-        "tt_sud_step_jmp3:\n"
-        "    jmp *%fs:tt_sud_step_resume@tpoff\n"
+        "13: iretq\n"
         "7:  .cfi_restore_state\n"
         "    movq 8(%rsp), %r10\n"               /* resume_rip */
         "    xorl %edx, %edx\n"
@@ -1333,7 +1316,8 @@ void tt_syscall_redirect(void *ucv, uintptr_t resume, bool is_int2e)
 }
 /* The fault handler's (seh.cpp) for a single-step trap outside the program's code.
  * tt_syscall_step_exit: at the last jump of a system call made with the trap flag set: the jump is made here, true,
- * and the step is the program's at that address (rcx and r11 as the kernel's return leaves them).
+ * and the step is the program's at that address (rcx and r11 as the kernel's return leaves them: assumed, no test
+ * of Wine's pins them).
  * tt_syscall_step_stub: at a system call stub's table entry, which the stub's jump reached with the trap flag set
  * (the program steps through ntdll's stub): the call goes on as the stub's "syscall" would, back at the stub's "ret"
  * (stub + 0x14), where Windows reports the next step. Exports that are no system calls there stay plain calls. */
@@ -1342,7 +1326,6 @@ bool tt_syscall_step_exit(void *ucv)
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_RIP];
     if (pc == (uintptr_t)tt_sud_step_jmp1 || pc == (uintptr_t)tt_sud_step_jmp2) g[REG_RIP] = g[REG_RCX];
-    else if (pc == (uintptr_t)tt_sud_step_jmp3) g[REG_RIP] = (greg_t)tt_sud_step_resume;
     else return false;
     return true;
 }
@@ -1370,10 +1353,12 @@ bool tt_syscall_step_stub(void *ucv)
  *    Rsp at the return address, which that "ret" pops. A context read here and set again from the same stack depth
  *    so returns from the second call, as on Windows.
  * tt_self_context_leave: the thread goes on with the context (a SetThreadContext changed it): the registers a
- * system call's return leaves (rax the result, rcx = Rip, r11 = the flags, the other volatile ones cleared), and no
- * instrumentation callback (as NtContinue). */
+ * system call's return leaves (rax the result, rcx = Rip, r11 = the flags, the other volatile ones cleared), through
+ * the instrumentation callback when one is set, a single step (TF in the flags) reported at Rip itself. */
 extern "C" char tt_instr_nt_entry[], tt_instr_nt_entry_end[], tt_self_ctx_ret[];
-extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec);
+extern void __attribute__((noreturn)) tt_restore_context_step(CONTEXT *ctx);   /* seh.cpp */
+extern "C" __attribute__((visibility("hidden"))) void *tt_instr_callback;        /* instrcb.cpp */
+static int self_ctx_stub = -1;   /* NtGetContextThread's stub index, looked up once the stubs are on */
 void tt_self_context_init(tt_self_context *self)
 {
     CONTEXT *c = &self->ctx;
@@ -1400,8 +1385,15 @@ void tt_self_context_leave(tt_self_context *self, uint64_t rax)
     CONTEXT *c = &self->ctx;
     c->Rax = rax; c->Rcx = c->Rip; c->R11 = c->EFlags;
     c->Rdx = c->R8 = c->R9 = c->R10 = 0;
-    if (self->raw_frame) tt_sud_last_caller = ((const uintptr_t *)self->raw_frame)[4];   /* as tt_sud_nt_entry's exit */
-    tt_RtlRestoreContext(c, NULL);
+    if (self->raw_frame) {   /* as tt_sud_nt_entry's exit: its trace record, the caller before this call */
+        uintptr_t *f = (uintptr_t *)self->raw_frame;
+        if (tt_trace_syscalls) { f[-2] = (uintptr_t)rax; tt_syscall_trace_log((const sud_trace_rec *)&f[-7], (const void *)f[2]); }
+        tt_sud_last_caller = f[4];
+    }
+    /* the call returns like every system call: through the instrumentation callback when one is set (r10 = where
+     * the thread goes on), unlike NtContinue */
+    if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE)) { c->R10 = c->Rip; c->Rip = (DWORD64)(uintptr_t)cb; }
+    tt_restore_context_step(c);
 }
 /* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
  * as the instruction leaves them). rt_sigprocmask acts on the mask the handler's return puts back; a new thread or
