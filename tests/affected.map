@@ -518,3 +518,5 @@ src/user32_mag_desk_ime_ext.cpp ^(user32_mag_desk_ime_562|user32_rim_inject_559|
 tests/user32_mag_desk_ime_562.c ^user32_mag_desk_ime_562\b
 src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|user32_rim_inject_559|user32_dwm_band_556|user32ext|winhier|export_parity|builtin)\b
 tests/user32_shell_legacy_564.c ^user32_shell_legacy_564\b
+src/ole32_ole1.cpp ^(ole_wave1_573|p3_com_450|storage|comrt|export_parity|builtin)\b
+tests/ole_wave1_573.c ^ole_wave1_573\b
