@@ -1,0 +1,3070 @@
+/*
+ * Topic 547: kernelbase.dll Wave KB-2 — 108 kernelbase-only AppModel, Packaging,
+ * AppContainer, AppX & PSM exports (plan-kernel-waves.md KB-2).
+ *
+ * Groups:
+ *   1. Documented AppModel / Packaging (23)
+ *   2. AppContainer (7)
+ *   3. AppX (13)
+ *   4. PSM — Process State Manager (11)
+ *   5. Package Context / Status / Folder / ProductId (54)
+ *
+ * All 108 symbols are listed in src/kernelbase_only.inc and registered under
+ * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
+ */
+#include "titania.h"
+
+#include <algorithm>
+#include <atomic>
+#include <limits.h>
+#include <mutex>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+#include <time.h>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
+
+namespace {
+
+typedef LONG HRESULT;
+typedef HANDLE HKEY;
+
+constexpr LONG APPMODEL_ERROR_NO_PACKAGE_KB2     = 15700;
+constexpr LONG APPMODEL_ERROR_NO_APPLICATION_KB2 = 15703;
+constexpr LONG ERROR_NOT_FOUND_KB2               = 1168;
+constexpr LONG ERROR_INVALID_ACL_KB2             = 1336;
+constexpr LONG ERROR_INVALID_SID_KB2             = 1337;
+constexpr LONG ERROR_NO_TOKEN_KB2                = 1008;
+constexpr LONG ERROR_ALREADY_EXISTS_KB2          = 183;
+constexpr LONG ERROR_NO_MORE_ITEMS_KB2           = 259;
+constexpr DWORD ERROR_OUTOFMEMORY_KB2            = 14;
+
+#ifndef S_OK
+#define S_OK ((HRESULT)0)
+#endif
+#ifndef E_INVALIDARG
+#define E_INVALIDARG ((HRESULT)0x80070057)
+#endif
+#ifndef E_OUTOFMEMORY
+#define E_OUTOFMEMORY ((HRESULT)0x8007000E)
+#endif
+#ifndef E_FAIL
+#define E_FAIL ((HRESULT)0x80004005)
+#endif
+
+constexpr HRESULT hr_from_win32(DWORD err)
+{
+    return err == 0 ? S_OK : (HRESULT)((err & 0xFFFFu) | 0x80070000u);
+}
+
+constexpr NTSTATUS ST_SUCCESS_KB2          = 0;
+constexpr NTSTATUS ST_ACCESS_VIOLATION_KB2 = (NTSTATUS)0xC0000005;
+constexpr NTSTATUS ST_INVALID_HANDLE_KB2   = (NTSTATUS)0xC0000008;
+constexpr NTSTATUS ST_INVALID_PARAM_KB2    = (NTSTATUS)0xC000000D;
+constexpr NTSTATUS ST_ACCESS_DENIED_KB2    = (NTSTATUS)0xC0000022;
+constexpr NTSTATUS ST_BUFFER_TOO_SMALL_KB2 = (NTSTATUS)0xC0000023;
+constexpr NTSTATUS ST_NO_TOKEN_KB2         = (NTSTATUS)0xC000007C;
+constexpr NTSTATUS ST_NOT_FOUND_KB2        = (NTSTATUS)0xC0000225;
+
+constexpr size_t PKG_NAME_MIN_KB2    = 3;
+constexpr size_t PKG_NAME_MAX_KB2    = 50;
+constexpr size_t PKG_PUB_MIN_KB2     = 3;
+constexpr size_t PKG_PUB_MAX_KB2     = 8192;
+constexpr size_t PKG_PUBID_LEN_KB2   = 13;
+constexpr size_t PKG_RESID_MAX_KB2   = 30;
+constexpr size_t PKG_FULL_MAX_KB2    = 127;
+constexpr size_t PKG_FAM_MAX_KB2     = 64;
+constexpr size_t PKG_PRAID_MIN_KB2   = 1;
+constexpr size_t PKG_PRAID_MAX_KB2   = 64;
+constexpr size_t PKG_AUMID_MAX_KB2   = 130;
+constexpr size_t PSM_DYNID_MAX_KB2   = 64;
+constexpr size_t AC_MONIKER_MAX_KB2  = 64;
+
+/* PackageOrigin enum values */
+constexpr int32_t PACKAGE_ORIGIN_UNSIGNED_KB2 = 1;
+
+/* PACKAGE_ID / PACKAGE_INFO exact Win32 ABI (pshpack4.h in appmodel.h) */
+#pragma pack(push, 4)
+struct PACKAGE_VERSION_KB2 {
+    union {
+        UINT64 Version;
+        struct {
+            USHORT Revision;
+            USHORT Build;
+            USHORT Minor;
+            USHORT Major;
+        };
+    };
+};
+
+struct PACKAGE_ID_KB2 {
+    UINT32 reserved;
+    UINT32 processorArchitecture;
+    PACKAGE_VERSION_KB2 version;
+    WCHAR *name;
+    WCHAR *publisher;
+    WCHAR *resourceId;
+    WCHAR *publisherId;
+};
+
+struct PACKAGE_INFO_KB2 {
+    UINT32 reserved;
+    UINT32 flags;
+    WCHAR *path;
+    WCHAR *packageFullName;
+    WCHAR *packageFamilyName;
+    PACKAGE_ID_KB2 packageId;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(PACKAGE_VERSION_KB2) == 8, "PACKAGE_VERSION ABI size");
+static_assert(sizeof(PACKAGE_ID_KB2) == (TT_64 ? 48 : 32), "PACKAGE_ID ABI size");
+static_assert(sizeof(PACKAGE_INFO_KB2) == (TT_64 ? 80 : 52), "PACKAGE_INFO ABI size");
+
+struct SECURITY_CAPABILITIES_KB2 {
+    void *AppContainerSid;
+    void *Capabilities;
+    DWORD CapabilityCount;
+    DWORD Reserved;
+};
+
+struct SID_AND_ATTRIBUTES_KB2 {
+    void *Sid;
+    DWORD Attributes;
+};
+
+struct ACL_HDR_KB2 {
+    BYTE AclRevision;
+    BYTE Sbz1;
+    WORD AclSize;
+    WORD AceCount;
+    WORD Sbz2;
+};
+
+struct ACE_HDR_KB2 {
+    BYTE AceType;
+    BYTE AceFlags;
+    WORD AceSize;
+};
+
+/* ============================================================================
+ * Core RAII, Probing & Guest-Heap Scratch Utilities
+ * ============================================================================ */
+
+struct SaveLastError {
+    DWORD saved;
+    SaveLastError() : saved(tt_get_last_error()) {}
+    ~SaveLastError() { tt_set_last_error(saved); }
+    SaveLastError(const SaveLastError &) = delete;
+    SaveLastError &operator=(const SaveLastError &) = delete;
+};
+
+struct GuestScratch {
+    BYTE *ptr;
+    size_t cap;
+    explicit GuestScratch(size_t n) : ptr((BYTE *)tt_heap_alloc(n, true)), cap(ptr ? n : 0) {}
+    ~GuestScratch() { if (ptr) tt_heap_free(ptr); }
+    GuestScratch(const GuestScratch &) = delete;
+    GuestScratch &operator=(const GuestScratch &) = delete;
+    explicit operator bool() const { return ptr != nullptr; }
+};
+
+static bool probe_read(const void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_read_range(p, n, &st);
+}
+
+static bool probe_write(void *p, size_t n)
+{
+    if (!n) return true;
+    if (!p) return false;
+    NTSTATUS st = 0;
+    return tt_probe_write_range(p, n, &st);
+}
+
+static bool probe_copy_wstr(const WCHAR *p, std::u16string &out, size_t max_chars, DWORD *err)
+{
+    out.clear();
+    if (!p) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
+    for (size_t i = 0; i <= max_chars; i++) {
+        WCHAR ch = 0;
+        NTSTATUS st = 0;
+        if (!tt_probe_read_val(p + i, &ch, &st)) {
+            if (err) *err = ERROR_NOACCESS;
+            return false;
+        }
+        if (ch == 0) return true;
+        if (i == max_chars) {
+            if (err) *err = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+        out.push_back((char16_t)ch);
+    }
+    if (err) *err = ERROR_INVALID_PARAMETER;
+    return false;
+}
+
+static char16_t ascii_tolower16(char16_t c)
+{
+    return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c;
+}
+
+static std::u16string to_lower_ascii(const std::u16string &s)
+{
+    std::u16string r = s;
+    for (char16_t &c : r) c = ascii_tolower16(c);
+    return r;
+}
+
+static bool eq_ascii_ci(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (ascii_tolower16(a[i]) != ascii_tolower16(b[i])) return false;
+    }
+    return true;
+}
+
+static bool eq_ascii_ci_lit(const std::u16string &a, const char16_t *lit)
+{
+    size_t n = 0;
+    while (lit[n]) n++;
+    if (a.size() != n) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (ascii_tolower16(a[i]) != ascii_tolower16(lit[i])) return false;
+    }
+    return true;
+}
+
+static LONG give_wstr(const std::u16string &s, UINT32 *len, WCHAR *buf)
+{
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    UINT32 have = *len;
+    if (!buf && have > 0) return ERROR_INVALID_PARAMETER;
+    if (s.size() >= (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
+    UINT32 need = (UINT32)s.size() + 1;
+    if (!buf || have < need) {
+        *len = need;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if ((size_t)need > SIZE_MAX / sizeof(WCHAR)) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(buf, (size_t)need * sizeof(WCHAR))) return ERROR_NOACCESS;
+    memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
+    *len = need;
+    return ERROR_SUCCESS;
+}
+
+static NTSTATUS give_wstr_nt(const std::u16string &s, WCHAR *buf, ULONG *len)
+{
+    if (!len) return ST_INVALID_PARAM_KB2;
+    if (!probe_write(len, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
+    ULONG have = *len;
+    if (!buf && have > 0) return ST_INVALID_PARAM_KB2;
+    if (s.size() >= (size_t)UINT32_MAX) return ST_INVALID_PARAM_KB2;
+    ULONG need = (ULONG)s.size() + 1;
+    if (!buf || have < need) {
+        *len = need;
+        return ST_BUFFER_TOO_SMALL_KB2;
+    }
+    if ((size_t)need > SIZE_MAX / sizeof(WCHAR)) return ST_INVALID_PARAM_KB2;
+    if (!probe_write(buf, (size_t)need * sizeof(WCHAR))) return ST_ACCESS_VIOLATION_KB2;
+    memcpy(buf, s.c_str(), (size_t)need * sizeof(WCHAR));
+    *len = need;
+    return ST_SUCCESS_KB2;
+}
+
+static LONG give_bytes(const void *src, size_t nbytes, UINT32 *len, void *buf)
+{
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    UINT32 have = *len;
+    if (!buf && have > 0) return ERROR_INVALID_PARAMETER;
+    if (nbytes > (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
+    UINT32 need = (UINT32)nbytes;
+    if (!buf || have < need) {
+        *len = need;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (need > 0 && !probe_write(buf, need)) return ERROR_NOACCESS;
+    if (need > 0) memcpy(buf, src, need);
+    *len = need;
+    return ERROR_SUCCESS;
+}
+
+/* ============================================================================
+ * AppModel Identity Validation, Parsing & Formatting
+ * ============================================================================ */
+
+static const struct { UINT32 code; const char16_t *name; } g_arches[] = {
+    { 0,  u"x86" },
+    { 5,  u"arm" },
+    { 9,  u"x64" },
+    { 11, u"neutral" },
+    { 12, u"arm64" },
+};
+
+static const char16_t *arch_to_name(UINT32 code)
+{
+    for (const auto &a : g_arches) if (a.code == code) return a.name;
+    return nullptr;
+}
+
+static bool name_to_arch(const std::u16string &s, UINT32 *code)
+{
+    for (const auto &a : g_arches) {
+        if (eq_ascii_ci_lit(s, a.name)) {
+            if (code) *code = a.code;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_reserved_dos_name(const std::u16string &s)
+{
+    /* Strip everything from first '.' onward for Windows reserved-name rule */
+    size_t dot = s.find(u'.');
+    std::u16string base = (dot == std::u16string::npos) ? s : s.substr(0, dot);
+    if (base.size() < 3 || base.size() > 4) return false;
+    static const char16_t *const reserved[] = {
+        u"CON", u"PRN", u"AUX", u"NUL",
+        u"COM1", u"COM2", u"COM3", u"COM4", u"COM5", u"COM6", u"COM7", u"COM8", u"COM9",
+        u"LPT1", u"LPT2", u"LPT3", u"LPT4", u"LPT5", u"LPT6", u"LPT7", u"LPT8", u"LPT9",
+    };
+    for (const char16_t *r : reserved) {
+        if (eq_ascii_ci_lit(base, r)) return true;
+    }
+    return false;
+}
+
+static bool is_valid_pkg_name_char(char16_t c)
+{
+    return (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') ||
+           (c >= u'0' && c <= u'9') || c == u'.' || c == u'-';
+}
+
+static bool validate_pkg_name(const std::u16string &name)
+{
+    if (name.size() < PKG_NAME_MIN_KB2 || name.size() > PKG_NAME_MAX_KB2) return false;
+    if (name.front() == u'.' || name.back() == u'.') return false;
+    for (size_t i = 0; i < name.size(); i++) {
+        if (!is_valid_pkg_name_char(name[i])) return false;
+        if (name[i] == u'.' && i + 1 < name.size() && name[i + 1] == u'.') return false;
+    }
+    if (is_reserved_dos_name(name)) return false;
+    return true;
+}
+
+static bool validate_resource_id(const std::u16string &rid)
+{
+    if (rid.size() > PKG_RESID_MAX_KB2) return false;
+    if (rid.empty()) return true;
+    if (rid.front() == u'.' || rid.back() == u'.') return false;
+    for (size_t i = 0; i < rid.size(); i++) {
+        char16_t c = rid[i];
+        if (!is_valid_pkg_name_char(c) && c != u'~') return false;
+        if (c == u'.' && i + 1 < rid.size() && rid[i + 1] == u'.') return false;
+    }
+    if (is_reserved_dos_name(rid)) return false;
+    return true;
+}
+
+static bool is_crockford_base32(char16_t c)
+{
+    char16_t lo = ascii_tolower16(c);
+    if (lo >= u'0' && lo <= u'9') return true;
+    if (lo >= u'a' && lo <= u'z') {
+        return lo != u'i' && lo != u'l' && lo != u'o' && lo != u'u';
+    }
+    return false;
+}
+
+static bool validate_publisher_id(const std::u16string &pid)
+{
+    if (pid.size() != PKG_PUBID_LEN_KB2) return false;
+    for (char16_t c : pid) {
+        if (!is_crockford_base32(c)) return false;
+    }
+    return true;
+}
+
+static bool compute_publisher_id(const std::u16string &publisher, std::u16string &out)
+{
+    static const char alphabet[] = "0123456789abcdefghjkmnpqrstvwxyz";
+    uint8_t h[32];
+    if (!tt_sha256(publisher.data(), publisher.size() * sizeof(char16_t), h)) return false;
+    uint64_t bits = 0;
+    for (int i = 0; i < 8; i++) bits = (bits << 8) | h[i];
+    out.resize(PKG_PUBID_LEN_KB2);
+    for (size_t i = 0; i < PKG_PUBID_LEN_KB2; i++) {
+        int shift = 64 - 5 * (int)(i + 1);
+        unsigned v = shift >= 0 ? (unsigned)(bits >> shift) & 31u : (unsigned)(bits << -shift) & 31u;
+        out[i] = (char16_t)alphabet[v];
+    }
+    return true;
+}
+
+struct ParsedFullName {
+    std::u16string name;
+    USHORT major = 0, minor = 0, build = 0, revision = 0;
+    UINT32 arch = 0;
+    std::u16string arch_str;
+    std::u16string resource_id;
+    std::u16string publisher_id;
+    std::u16string family_name() const { return name + u"_" + publisher_id; }
+};
+
+static bool parse_version_str(const std::u16string &vstr, USHORT out[4])
+{
+    if (vstr.empty() || vstr.size() > 23) return false;
+    int part = 0;
+    uint32_t v = 0;
+    int digits = 0;
+    for (size_t i = 0; i <= vstr.size(); i++) {
+        char16_t c = (i < vstr.size()) ? vstr[i] : u'.';
+        if (c >= u'0' && c <= u'9') {
+            if (digits == 1 && v == 0) return false; /* no leading zeros like 01 */
+            v = v * 10u + (uint32_t)(c - u'0');
+            digits++;
+            if (v > 0xFFFFu || digits > 5) return false;
+        } else if (c == u'.') {
+            if (digits == 0 || part >= 4) return false;
+            out[part++] = (USHORT)v;
+            v = 0;
+            digits = 0;
+        } else {
+            return false;
+        }
+    }
+    return part == 4;
+}
+
+static bool parse_full_name(const std::u16string &full, ParsedFullName &out)
+{
+    if (full.empty() || full.size() > PKG_FULL_MAX_KB2) return false;
+    size_t pos[4];
+    int us = 0;
+    for (size_t i = 0; i < full.size(); i++) {
+        if (full[i] == u'_') {
+            if (us >= 4) return false;
+            pos[us++] = i;
+        }
+    }
+    if (us != 4) return false;
+    std::u16string name = full.substr(0, pos[0]);
+    std::u16string ver  = full.substr(pos[0] + 1, pos[1] - pos[0] - 1);
+    std::u16string arch = full.substr(pos[1] + 1, pos[2] - pos[1] - 1);
+    std::u16string res  = full.substr(pos[2] + 1, pos[3] - pos[2] - 1);
+    std::u16string pid  = full.substr(pos[3] + 1);
+    USHORT vparts[4];
+    UINT32 acode = 0;
+    if (!validate_pkg_name(name)) return false;
+    if (!parse_version_str(ver, vparts)) return false;
+    if (!name_to_arch(arch, &acode)) return false;
+    if (!validate_resource_id(res)) return false;
+    if (!validate_publisher_id(pid)) return false;
+    out.name = std::move(name);
+    out.major = vparts[0];
+    out.minor = vparts[1];
+    out.build = vparts[2];
+    out.revision = vparts[3];
+    out.arch = acode;
+    out.arch_str = std::move(arch);
+    out.resource_id = std::move(res);
+    out.publisher_id = std::move(pid);
+    return true;
+}
+
+static bool parse_family_name(const std::u16string &fam, std::u16string &name, std::u16string &pid)
+{
+    if (fam.empty() || fam.size() > PKG_FAM_MAX_KB2) return false;
+    size_t us = std::u16string::npos;
+    for (size_t i = 0; i < fam.size(); i++) {
+        if (fam[i] == u'_') {
+            if (us != std::u16string::npos) return false;
+            us = i;
+        }
+    }
+    if (us == std::u16string::npos) return false;
+    std::u16string n = fam.substr(0, us);
+    std::u16string p = fam.substr(us + 1);
+    if (!validate_pkg_name(n) || !validate_publisher_id(p)) return false;
+    name = std::move(n);
+    pid  = std::move(p);
+    return true;
+}
+
+static bool validate_praid(const std::u16string &praid)
+{
+    if (praid.size() < PKG_PRAID_MIN_KB2 || praid.size() > PKG_PRAID_MAX_KB2) return false;
+    for (char16_t c : praid) {
+        bool ok = (c >= u'A' && c <= u'Z') || (c >= u'a' && c <= u'z') ||
+                  (c >= u'0' && c <= u'9') || c == u'.' || c == u'_' || c == u'-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static bool parse_aumid(const std::u16string &aumid, std::u16string &pfn, std::u16string &praid)
+{
+    if (aumid.empty() || aumid.size() > PKG_AUMID_MAX_KB2) return false;
+    size_t bang = std::u16string::npos;
+    for (size_t i = 0; i < aumid.size(); i++) {
+        if (aumid[i] == u'!') {
+            if (bang != std::u16string::npos) return false;
+            bang = i;
+        }
+    }
+    if (bang == std::u16string::npos) return false;
+    std::u16string f = aumid.substr(0, bang);
+    std::u16string r = aumid.substr(bang + 1);
+    std::u16string n, p;
+    if (!parse_family_name(f, n, p) || !validate_praid(r)) return false;
+    pfn = std::move(f);
+    praid = std::move(r);
+    return true;
+}
+
+/* ============================================================================
+ * SID & Token Helpers (Guest-Scratch-Safe, No Host Stack Pointers to Exports)
+ * ============================================================================ */
+
+static bool probe_sid_copy(const void *sid, std::vector<BYTE> &out, DWORD *err)
+{
+    out.clear();
+    if (!sid) { if (err) *err = ERROR_INVALID_PARAMETER; return false; }
+    BYTE hdr[8];
+    if (!probe_read(sid, sizeof hdr)) { if (err) *err = ERROR_NOACCESS; return false; }
+    memcpy(hdr, sid, sizeof hdr);
+    if (hdr[0] != 1 || hdr[1] > 15) { if (err) *err = ERROR_INVALID_SID_KB2; return false; }
+    size_t len = 8u + 4u * (size_t)hdr[1];
+    if (!probe_read(sid, len)) { if (err) *err = ERROR_NOACCESS; return false; }
+    out.resize(len);
+    memcpy(out.data(), sid, len);
+    return true;
+}
+
+static bool is_sid_bytes_valid(const BYTE *b, size_t max_bytes, size_t *len_out = nullptr)
+{
+    if (max_bytes < 8) return false;
+    if (b[0] != 1 || b[1] > 15) return false;
+    size_t len = 8u + 4u * (size_t)b[1];
+    if (len > max_bytes) return false;
+    if (len_out) *len_out = len;
+    return true;
+}
+
+static bool is_appcontainer_sid_bytes(const BYTE *b, size_t len)
+{
+    if (len < 16 || b[0] != 1 || b[1] < 2) return false;
+    if (b[2] != 0 || b[3] != 0 || b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 15) return false;
+    DWORD sub0 = 0;
+    memcpy(&sub0, b + 8, 4);
+    return sub0 == 2u; /* SECURITY_APP_PACKAGE_BASE_RID (S-1-15-2-*) */
+}
+
+static bool is_capability_sid_bytes(const BYTE *b, size_t len)
+{
+    if (len < 16 || b[0] != 1 || b[1] < 2) return false;
+    if (b[2] != 0 || b[3] != 0 || b[4] != 0 || b[5] != 0 || b[6] != 0 || b[7] != 15) return false;
+    DWORD sub0 = 0;
+    memcpy(&sub0, b + 8, 4);
+    return sub0 == 3u; /* SECURITY_CAPABILITY_BASE_RID (S-1-15-3-*) */
+}
+
+static bool is_app_package_or_cap_sid_bytes(const BYTE *b, size_t len)
+{
+    return is_appcontainer_sid_bytes(b, len) || is_capability_sid_bytes(b, len);
+}
+
+static std::u16string format_sid_u16(const BYTE *b, size_t len)
+{
+    if (!is_sid_bytes_valid(b, len)) return {};
+    uint64_t auth = 0;
+    for (int i = 0; i < 6; i++) auth = (auth << 8) | b[2 + i];
+    char tmp[64];
+    if (auth < 0x100000000ull) snprintf(tmp, sizeof tmp, "S-1-%u", (unsigned)auth);
+    else snprintf(tmp, sizeof tmp, "S-1-0x%llx", (unsigned long long)auth);
+    std::string s = tmp;
+    BYTE count = b[1];
+    for (BYTE i = 0; i < count; i++) {
+        DWORD sub = 0;
+        memcpy(&sub, b + 8 + 4 * i, 4);
+        snprintf(tmp, sizeof tmp, "-%u", (unsigned)sub);
+        s += tmp;
+    }
+    std::u16string out;
+    out.reserve(s.size());
+    for (char c : s) out.push_back((char16_t)(unsigned char)c);
+    return out;
+}
+
+static std::string sid_bytes_key(const std::vector<BYTE> &v)
+{
+    return std::string((const char *)v.data(), v.size());
+}
+
+/* Windows AppContainer SID derivation: S-1-15-2-<7 DWORDs from first 28 bytes of SHA-256(lowercase UTF-16LE)> */
+static bool derive_ac_sid_bytes(const std::u16string &moniker, BYTE out[40])
+{
+    if (moniker.empty() || moniker.size() > AC_MONIKER_MAX_KB2) return false;
+    std::u16string lower = to_lower_ascii(moniker);
+    uint8_t h[32];
+    if (!tt_sha256(lower.data(), lower.size() * sizeof(char16_t), h)) return false;
+    out[0] = 1;  /* Revision */
+    out[1] = 8;  /* SubAuthorityCount */
+    out[2] = 0; out[3] = 0; out[4] = 0; out[5] = 0; out[6] = 0; out[7] = 15; /* SECURITY_APP_PACKAGE_AUTHORITY */
+    DWORD sub0 = 2u; /* SECURITY_APP_PACKAGE_BASE_RID */
+    memcpy(out + 8, &sub0, 4);
+    memcpy(out + 12, h, 28);
+    return true;
+}
+
+static bool check_process_handle_kb2(HANDLE h, DWORD want_access, DWORD *err_out)
+{
+    if (h == (HANDLE)(LONG_PTR)-1) return true;
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o) {
+        if (err_out) *err_out = ERROR_INVALID_HANDLE;
+        return false;
+    }
+    if (want_access && !tt_process_access_ok(h, want_access)) {
+        if (err_out) *err_out = ERROR_ACCESS_DENIED;
+        return false;
+    }
+    return true;
+}
+
+/* Validate token handle and fetch its unique 64-bit TokenId via guest-heap scratch (no host pointers). */
+static bool query_token_id_kb2(HANDLE token, uint64_t *token_id_out, DWORD *err_out)
+{
+    SaveLastError save_le;
+    typedef BOOL (WINAPI *gti_t)(HANDLE, DWORD, void *, DWORD, DWORD *);
+    static void *s_gti = nullptr;
+    auto pGTI = (gti_t)tt_cached_builtin(&s_gti, "advapi32", "GetTokenInformation");
+    if (!pGTI) { if (err_out) *err_out = ERROR_NOT_SUPPORTED; return false; }
+    GuestScratch gs(80);
+    if (!gs) { if (err_out) *err_out = ERROR_OUTOFMEMORY_KB2; return false; }
+    void *stats = gs.ptr;
+    DWORD *retlen = (DWORD *)(gs.ptr + 64);
+    if (!pGTI(token, 10u /* TokenStatistics */, stats, 56u, retlen)) {
+        if (err_out) *err_out = tt_get_last_error();
+        return false;
+    }
+    if (token_id_out) {
+        uint64_t id = 0;
+        memcpy(&id, stats, sizeof id);
+        *token_id_out = id;
+    }
+    return true;
+}
+
+static NTSTATUS dos_to_nt_handle_err(DWORD err)
+{
+    switch (err) {
+    case ERROR_INVALID_HANDLE:  return ST_INVALID_HANDLE_KB2;
+    case ERROR_ACCESS_DENIED:   return ST_ACCESS_DENIED_KB2;
+    case ERROR_NO_TOKEN_KB2:    return ST_NO_TOKEN_KB2;
+    case ERROR_NOACCESS:        return ST_ACCESS_VIOLATION_KB2;
+    case ERROR_NOT_FOUND_KB2:   return ST_NOT_FOUND_KB2;
+    default:                    return ST_INVALID_PARAM_KB2;
+    }
+}
+
+/* ============================================================================
+ * Guest-Scratch-Safe Registry Helpers (PackageRepository\Packages)
+ * ============================================================================ */
+
+static const char16_t kPackagesKey[] =
+    u"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\PackageRepository\\Packages";
+
+#define HKLM_KB2 ((HANDLE)(ULONG_PTR)(LONG_PTR)(LONG)0x80000002)
+
+typedef LONG (WINAPI *RegOpenKeyExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+typedef LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+typedef LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+typedef LONG (WINAPI *RegCloseKey_t)(HANDLE);
+
+static bool reg_get_installed_path(const std::u16string &full, std::u16string &path_out, DWORD *origin_out = nullptr)
+{
+    SaveLastError save_le;
+    tt_reg_system reg_sys_;
+    static void *s_rgv = nullptr;
+    auto pRGV = (RegGetValueW_t)tt_cached_builtin(&s_rgv, "advapi32", "RegGetValueW");
+    if (!pRGV) return false;
+
+    std::u16string sub = kPackagesKey;
+    sub += u'\\';
+    sub += full;
+    size_t sub_bytes = (sub.size() + 1) * sizeof(WCHAR);
+    const char16_t val_path[] = u"Path";
+    const char16_t val_orig[] = u"Origin";
+
+    /* Layout inside GuestScratch:
+     *   [0 .. sub_bytes)          : subkey WCHARs
+     *   aligned + 32              : value name WCHARs
+     *   aligned + 64              : DWORD len
+     *   aligned + 80 .. +2128     : output WCHAR[1024]
+     */
+    size_t off_val = (sub_bytes + 7u) & ~7u;
+    size_t off_len = off_val + 32u;
+    size_t off_buf = off_len + 16u;
+    GuestScratch gs(off_buf + 2048u);
+    if (!gs) return false;
+
+    WCHAR *g_sub = (WCHAR *)gs.ptr;
+    WCHAR *g_val = (WCHAR *)(gs.ptr + off_val);
+    DWORD *g_len = (DWORD *)(gs.ptr + off_len);
+    WCHAR *g_buf = (WCHAR *)(gs.ptr + off_buf);
+
+    memcpy(g_sub, sub.c_str(), sub_bytes);
+    memcpy(g_val, val_path, sizeof val_path);
+    *g_len = 2048u;
+    if (pRGV(HKLM_KB2, g_sub, g_val, 0x2u | 0x4u /* RRF_RT_REG_SZ | EXPAND_SZ */, nullptr, g_buf, g_len) != ERROR_SUCCESS)
+        return false;
+
+    size_t wchars = 0;
+    while (wchars < 1024u && g_buf[wchars]) wchars++;
+    path_out.assign((const char16_t *)g_buf, wchars);
+
+    if (origin_out) {
+        *origin_out = (DWORD)PACKAGE_ORIGIN_UNSIGNED_KB2;
+        memcpy(g_val, val_orig, sizeof val_orig);
+        *g_len = sizeof(DWORD);
+        DWORD orig = 0;
+        if (pRGV(HKLM_KB2, g_sub, g_val, 0x10u /* RRF_RT_REG_DWORD */, nullptr, g_buf, g_len) == ERROR_SUCCESS &&
+            *g_len == sizeof(DWORD)) {
+            memcpy(&orig, g_buf, sizeof orig);
+            if (orig <= 6u) *origin_out = orig;
+        }
+    }
+    return true;
+}
+
+static void reg_enum_installed_packages_by_family(const std::u16string &fam_name,
+                                                  const std::u16string &fam_pid,
+                                                  std::vector<std::u16string> &out)
+{
+    out.clear();
+    SaveLastError save_le;
+    tt_reg_system reg_sys_;
+    static void *s_open = nullptr, *s_enum = nullptr, *s_close = nullptr;
+    auto pOpen  = (RegOpenKeyExW_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
+    auto pEnum  = (RegEnumKeyExW_t)tt_cached_builtin(&s_enum, "advapi32", "RegEnumKeyExW");
+    auto pClose = (RegCloseKey_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
+    if (!pOpen || !pEnum || !pClose) return;
+
+    size_t key_bytes = sizeof(kPackagesKey);
+    size_t off_h   = (key_bytes + 7u) & ~7u;
+    size_t off_len = off_h + 16u;
+    size_t off_buf = off_len + 16u;
+    GuestScratch gs(off_buf + 512u);
+    if (!gs) return;
+
+    WCHAR *g_key  = (WCHAR *)gs.ptr;
+    HANDLE *g_h   = (HANDLE *)(gs.ptr + off_h);
+    DWORD *g_len  = (DWORD *)(gs.ptr + off_len);
+    WCHAR *g_name = (WCHAR *)(gs.ptr + off_buf);
+
+    memcpy(g_key, kPackagesKey, key_bytes);
+    if (pOpen(HKLM_KB2, g_key, 0, 0x20019u /* KEY_READ */, g_h) != ERROR_SUCCESS) return;
+    HANDLE hkey = *g_h;
+
+    for (DWORD idx = 0;; idx++) {
+        *g_len = 256u;
+        if (pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        std::u16string full((const char16_t *)g_name, *g_len);
+        ParsedFullName pf;
+        if (!parse_full_name(full, pf)) continue;
+        if (eq_ascii_ci(pf.name, fam_name) && eq_ascii_ci(pf.publisher_id, fam_pid)) {
+            out.push_back(std::move(full));
+        }
+    }
+    pClose(hkey);
+}
+
+static void reg_enum_package_apps(const std::u16string &full, const std::u16string &family,
+                                  std::vector<std::u16string> &aumids)
+{
+    aumids.clear();
+    SaveLastError save_le;
+    tt_reg_system reg_sys_;
+    static void *s_open = nullptr, *s_enum = nullptr, *s_close = nullptr;
+    auto pOpen  = (RegOpenKeyExW_t)tt_cached_builtin(&s_open, "advapi32", "RegOpenKeyExW");
+    auto pEnum  = (RegEnumKeyExW_t)tt_cached_builtin(&s_enum, "advapi32", "RegEnumKeyExW");
+    auto pClose = (RegCloseKey_t)tt_cached_builtin(&s_close, "advapi32", "RegCloseKey");
+    if (!pOpen || !pEnum || !pClose) return;
+
+    std::u16string sub = kPackagesKey;
+    sub += u'\\';
+    sub += full;
+    sub += u"\\Applications";
+    size_t sub_bytes = (sub.size() + 1) * sizeof(WCHAR);
+    size_t off_h   = (sub_bytes + 7u) & ~7u;
+    size_t off_len = off_h + 16u;
+    size_t off_buf = off_len + 16u;
+    GuestScratch gs(off_buf + 512u);
+    if (!gs) return;
+
+    WCHAR *g_sub  = (WCHAR *)gs.ptr;
+    HANDLE *g_h   = (HANDLE *)(gs.ptr + off_h);
+    DWORD *g_len  = (DWORD *)(gs.ptr + off_len);
+    WCHAR *g_name = (WCHAR *)(gs.ptr + off_buf);
+    memcpy(g_sub, sub.c_str(), sub_bytes);
+
+    if (pOpen(HKLM_KB2, g_sub, 0, 0x20019u /* KEY_READ */, g_h) != ERROR_SUCCESS) return;
+    HANDLE hkey = *g_h;
+    for (DWORD idx = 0;; idx++) {
+        *g_len = 256u;
+        if (pEnum(hkey, idx, g_name, g_len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        std::u16string entry((const char16_t *)g_name, *g_len);
+        if (entry.find(u'!') != std::u16string::npos) {
+            aumids.push_back(std::move(entry));
+        } else if (validate_praid(entry)) {
+            aumids.push_back(family + u"!" + entry);
+        }
+    }
+    pClose(hkey);
+}
+
+/* ============================================================================
+ * Opaque Generation-Tagged Handle Table for PACKAGE_INFO_REFERENCE & Contexts
+ * (NEVER exposes host heap pointers to guest code!)
+ * ============================================================================ */
+
+enum PkgHandleKind : uint32_t {
+    PKGH_INFO         = 1,
+    PKGH_CTX_PKG      = 2,
+    PKGH_CTX_APP      = 3,
+    PKGH_CTX_APP_RES  = 4,
+    PKGH_CTX_RES      = 5,
+    PKGH_CTX_SEC      = 6,
+    PKGH_CTX_PLATFORM = 7,
+};
+
+struct PkgInfoRecord {
+    bool in_use = false;
+    uint32_t gen = 1;
+    std::u16string full_name;
+    std::u16string path;
+    ParsedFullName parsed;
+};
+
+static constexpr size_t MAX_PKG_HANDLES = 1024;
+static std::mutex g_pkg_mu;
+static PkgInfoRecord g_pkg_slots[MAX_PKG_HANDLES];
+
+static void *encode_pkg_handle(uint32_t slot, uint32_t gen, PkgHandleKind kind)
+{
+    uint32_t h = (0xAu << 28) | ((gen & 0xFFFu) << 16) | (((uint32_t)kind & 0xFu) << 12) | (slot & 0xFFFu);
+    return (void *)(uintptr_t)h;
+}
+
+static bool decode_pkg_handle(void *raw, PkgHandleKind expected_kind, uint32_t *slot_out, uint32_t *gen_out)
+{
+    uint64_t v = (uint64_t)(uintptr_t)raw;
+    if (!v || (v >> 32) != 0) return false;
+    uint32_t u = (uint32_t)v;
+    if ((u >> 28) != 0xAu) return false;
+    uint32_t kind = (u >> 12) & 0xFu;
+    uint32_t slot = u & 0xFFFu;
+    uint32_t gen  = (u >> 16) & 0xFFFu;
+    if (kind != (uint32_t)expected_kind || slot >= MAX_PKG_HANDLES || gen == 0) return false;
+    if (slot_out) *slot_out = slot;
+    if (gen_out)  *gen_out  = gen;
+    return true;
+}
+
+static bool snapshot_pkg_handle(void *raw, PkgHandleKind expected_kind, PkgInfoRecord &snap)
+{
+    uint32_t slot = 0, gen = 0;
+    if (!decode_pkg_handle(raw, expected_kind, &slot, &gen)) return false;
+    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    const PkgInfoRecord &rec = g_pkg_slots[slot];
+    if (!rec.in_use || rec.gen != gen) return false;
+    snap = rec;
+    return true;
+}
+
+static LONG open_package_info_impl(const WCHAR *packageFullName, UINT32 reserved, void **packageInfoReference)
+{
+    if (reserved != 0 || !packageInfoReference) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageInfoReference, sizeof(void *))) return ERROR_NOACCESS;
+    *packageInfoReference = nullptr;
+
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string path;
+    if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
+
+    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    for (uint32_t i = 0; i < MAX_PKG_HANDLES; i++) {
+        if (!g_pkg_slots[i].in_use) {
+            g_pkg_slots[i].in_use = true;
+            if (g_pkg_slots[i].gen == 0 || g_pkg_slots[i].gen >= 0xFFFu) g_pkg_slots[i].gen = 1;
+            g_pkg_slots[i].full_name = std::move(full);
+            g_pkg_slots[i].path      = std::move(path);
+            g_pkg_slots[i].parsed    = std::move(parsed);
+            *packageInfoReference = encode_pkg_handle(i, g_pkg_slots[i].gen, PKGH_INFO);
+            return ERROR_SUCCESS;
+        }
+    }
+    return (LONG)ERROR_OUTOFMEMORY_KB2;
+}
+
+/* ============================================================================
+ * AppContainer Registration Table & AppContainer Token Metadata
+ * ============================================================================ */
+
+struct AcRegEntry {
+    std::u16string moniker;
+    std::u16string display_name;
+};
+
+static std::mutex g_ac_mu;
+static std::unordered_map<std::string, AcRegEntry> g_ac_registry;
+static std::unordered_map<uint64_t, std::vector<BYTE>> g_ac_tokens;
+
+/* ============================================================================
+ * Package Status, Version & Alternate Roots State
+ * ============================================================================ */
+
+static std::mutex g_status_mu;
+static std::unordered_map<std::u16string, UINT32> g_pkg_status_machine;
+static std::unordered_map<std::string, UINT32>    g_pkg_status_user;
+static std::atomic<UINT32> g_pkg_status_version{1};
+static std::atomic<UINT32> g_appmodel_version{1};
+static std::vector<std::u16string> g_alt_pkg_roots;
+
+static std::string user_status_key(const std::vector<BYTE> &user_sid, const std::u16string &full_lower)
+{
+    std::string k;
+    k.reserve(user_sid.size() + 1 + full_lower.size() * 2);
+    k.append((const char *)user_sid.data(), user_sid.size());
+    k.push_back('|');
+    k.append((const char *)full_lower.data(), full_lower.size() * sizeof(char16_t));
+    return k;
+}
+
+/* ============================================================================
+ * PSM Key Parsing Helpers
+ * ============================================================================ */
+
+struct ParsedPsmKey {
+    std::u16string package_full_name;
+    std::u16string app_name;
+    std::u16string dynamic_id;
+    bool is_dynamic = false;
+};
+
+static bool validate_psm_dynamic_id(const std::u16string &dyn)
+{
+    if (dyn.empty() || dyn.size() > PSM_DYNID_MAX_KB2) return false;
+    for (char16_t c : dyn) {
+        if (c == u'+' || c < 0x21 || c > 0x7E) return false;
+    }
+    return true;
+}
+
+static bool parse_psm_key(const std::u16string &key, ParsedPsmKey &out)
+{
+    if (key.empty() || key.size() > 300) return false;
+    size_t plus1 = key.find(u'+');
+    if (plus1 == std::u16string::npos || plus1 == 0) return false;
+    size_t plus2 = key.find(u'+', plus1 + 1);
+    std::u16string pkg = key.substr(0, plus1);
+    ParsedFullName pf;
+    if (!parse_full_name(pkg, pf)) return false;
+
+    std::u16string app, dyn;
+    bool is_dyn = false;
+    if (plus2 == std::u16string::npos) {
+        app = key.substr(plus1 + 1);
+        if (!validate_praid(app)) return false;
+    } else {
+        if (key.find(u'+', plus2 + 1) != std::u16string::npos) return false;
+        app = key.substr(plus1 + 1, plus2 - plus1 - 1);
+        dyn = key.substr(plus2 + 1);
+        if (!validate_praid(app) || !validate_psm_dynamic_id(dyn)) return false;
+        is_dyn = true;
+    }
+    out.package_full_name = std::move(pkg);
+    out.app_name          = std::move(app);
+    out.dynamic_id        = std::move(dyn);
+    out.is_dynamic        = is_dyn;
+    return true;
+}
+
+} // namespace
+
+/* ============================================================================
+ * GROUP 1: Documented AppModel / Packaging (23 exports)
+ * ============================================================================ */
+
+static WINAPI LONG tt_OpenPackageInfoByFullName(const WCHAR *packageFullName, UINT32 reserved,
+                                                void **packageInfoReference)
+{
+    SaveLastError save_le;
+    return open_package_info_impl(packageFullName, reserved, packageInfoReference);
+}
+
+static WINAPI LONG tt_ClosePackageInfo(void *packageInfoReference)
+{
+    SaveLastError save_le;
+    uint32_t slot = 0, gen = 0;
+    if (!decode_pkg_handle(packageInfoReference, PKGH_INFO, &slot, &gen))
+        return ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    PkgInfoRecord &rec = g_pkg_slots[slot];
+    if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
+    rec.in_use = false;
+    rec.gen = (rec.gen >= 0xFFFu) ? 1u : (rec.gen + 1u);
+    rec.full_name.clear();
+    rec.path.clear();
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetPackageInfo(void *packageInfoReference, UINT32 flags,
+                                     UINT32 *bufferLength, BYTE *buffer, UINT32 *count)
+{
+    SaveLastError save_le;
+    (void)flags;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    UINT32 have = *bufferLength;
+    if (!buffer && have > 0) return ERROR_INVALID_PARAMETER;
+    if (count && !probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
+
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(packageInfoReference, PKGH_INFO, snap))
+        return ERROR_INVALID_PARAMETER;
+
+    std::u16string fam = snap.parsed.family_name();
+    size_t str_chars = (snap.path.size() + 1) + (snap.full_name.size() + 1) +
+                       (fam.size() + 1) + (snap.parsed.name.size() + 1) +
+                       (snap.parsed.resource_id.size() + 1) + (snap.parsed.publisher_id.size() + 1);
+    size_t need_sz = sizeof(PACKAGE_INFO_KB2) + str_chars * sizeof(WCHAR);
+    if (need_sz > (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
+    UINT32 need = (UINT32)need_sz;
+
+    if (!buffer || have < need) {
+        *bufferLength = need;
+        if (count) *count = 0;
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!probe_write(buffer, need)) return ERROR_NOACCESS;
+
+    PACKAGE_INFO_KB2 *pi = (PACKAGE_INFO_KB2 *)buffer;
+    memset(pi, 0, sizeof(*pi));
+    pi->packageId.processorArchitecture = snap.parsed.arch;
+    pi->packageId.version.Major    = snap.parsed.major;
+    pi->packageId.version.Minor    = snap.parsed.minor;
+    pi->packageId.version.Build    = snap.parsed.build;
+    pi->packageId.version.Revision = snap.parsed.revision;
+
+    WCHAR *w = (WCHAR *)(pi + 1);
+    auto put = [&](const std::u16string &s) -> WCHAR * {
+        WCHAR *dst = w;
+        memcpy(w, s.c_str(), (s.size() + 1) * sizeof(WCHAR));
+        w += s.size() + 1;
+        return dst;
+    };
+    pi->path                  = put(snap.path);
+    pi->packageFullName       = put(snap.full_name);
+    pi->packageFamilyName     = put(fam);
+    pi->packageId.name        = put(snap.parsed.name);
+    pi->packageId.publisher   = nullptr;
+    pi->packageId.resourceId  = put(snap.parsed.resource_id);
+    pi->packageId.publisherId = put(snap.parsed.publisher_id);
+
+    *bufferLength = need;
+    if (count) *count = 1;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetPackageApplicationIds(void *packageInfoReference, UINT32 *bufferLength,
+                                               BYTE *buffer, UINT32 *count)
+{
+    SaveLastError save_le;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    UINT32 have = *bufferLength;
+    if (!buffer && have > 0) return ERROR_INVALID_PARAMETER;
+    if (count && !probe_write(count, sizeof(UINT32))) return ERROR_NOACCESS;
+
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(packageInfoReference, PKGH_INFO, snap))
+        return ERROR_INVALID_PARAMETER;
+
+    std::vector<std::u16string> aumids;
+    reg_enum_package_apps(snap.full_name, snap.parsed.family_name(), aumids);
+    if (aumids.empty()) {
+        *bufferLength = 0;
+        if (count) *count = 0;
+        return ERROR_SUCCESS;
+    }
+
+    if (aumids.size() > (size_t)UINT32_MAX / sizeof(WCHAR *)) return ERROR_INVALID_PARAMETER;
+    size_t ptr_bytes = aumids.size() * sizeof(WCHAR *);
+    size_t str_chars = 0;
+    for (const auto &a : aumids) {
+        if (a.size() + 1 > ((size_t)UINT32_MAX - ptr_bytes) / sizeof(WCHAR) - str_chars)
+            return ERROR_INVALID_PARAMETER;
+        str_chars += a.size() + 1;
+    }
+    size_t need_sz = ptr_bytes + str_chars * sizeof(WCHAR);
+    if (need_sz > (size_t)UINT32_MAX) return ERROR_INVALID_PARAMETER;
+    UINT32 need = (UINT32)need_sz;
+
+    if (!buffer || have < need) {
+        *bufferLength = need;
+        if (count) *count = (UINT32)aumids.size();
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    if (!probe_write(buffer, need)) return ERROR_NOACCESS;
+
+    WCHAR **ptrs = (WCHAR **)buffer;
+    WCHAR *w = (WCHAR *)(buffer + ptr_bytes);
+    for (size_t i = 0; i < aumids.size(); i++) {
+        ptrs[i] = w;
+        memcpy(w, aumids[i].c_str(), (aumids[i].size() + 1) * sizeof(WCHAR));
+        w += aumids[i].size() + 1;
+    }
+    *bufferLength = need;
+    if (count) *count = (UINT32)aumids.size();
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_FindPackagesByPackageFamily(const WCHAR *packageFamilyName, UINT32 packageFilters,
+                                                  UINT32 *count, WCHAR **packageFullNames,
+                                                  UINT32 *bufferLength, WCHAR *buffer,
+                                                  UINT32 *packageProperties)
+{
+    SaveLastError save_le;
+    (void)packageFilters;
+    if (!count || !bufferLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(count, sizeof(UINT32)) || !probe_write(bufferLength, sizeof(UINT32)))
+        return ERROR_NOACCESS;
+    UINT32 have_count = *count;
+    UINT32 have_chars = *bufferLength;
+    if ((!packageFullNames && have_count > 0) || (!buffer && have_chars > 0))
+        return ERROR_INVALID_PARAMETER;
+
+    DWORD err = 0;
+    std::u16string fam;
+    if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
+    std::u16string fam_name, fam_pid;
+    if (!parse_family_name(fam, fam_name, fam_pid)) return ERROR_INVALID_PARAMETER;
+
+    std::vector<std::u16string> found;
+    reg_enum_installed_packages_by_family(fam_name, fam_pid, found);
+
+    size_t total_chars = 0;
+    for (const auto &s : found) {
+        if (s.size() + 1 > (size_t)UINT32_MAX / sizeof(WCHAR) - total_chars)
+            return ERROR_INVALID_PARAMETER;
+        total_chars += s.size() + 1;
+    }
+    if (found.size() > (size_t)UINT32_MAX / sizeof(WCHAR *))
+        return ERROR_INVALID_PARAMETER;
+
+    *count = (UINT32)found.size();
+    *bufferLength = (UINT32)total_chars;
+    if (found.empty()) return ERROR_SUCCESS;
+
+    if (!packageFullNames || !buffer || have_count < found.size() || have_chars < total_chars)
+        return ERROR_INSUFFICIENT_BUFFER;
+
+    if (!probe_write(packageFullNames, found.size() * sizeof(WCHAR *)) ||
+        !probe_write(buffer, total_chars * sizeof(WCHAR)) ||
+        (packageProperties && !probe_write(packageProperties, found.size() * sizeof(UINT32))))
+        return ERROR_NOACCESS;
+
+    WCHAR *w = buffer;
+    for (size_t i = 0; i < found.size(); i++) {
+        packageFullNames[i] = w;
+        memcpy(w, found[i].c_str(), (found[i].size() + 1) * sizeof(WCHAR));
+        w += found[i].size() + 1;
+        if (packageProperties) packageProperties[i] = 0;
+    }
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_FormatApplicationUserModelId(const WCHAR *packageFamilyName,
+                                                   const WCHAR *packageRelativeApplicationId,
+                                                   UINT32 *applicationUserModelIdLength,
+                                                   WCHAR *applicationUserModelId)
+{
+    SaveLastError save_le;
+    if (!applicationUserModelIdLength) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string fam, praid;
+    if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
+    if (!probe_copy_wstr(packageRelativeApplicationId, praid, PKG_PRAID_MAX_KB2, &err)) return (LONG)err;
+    std::u16string n, p;
+    if (!parse_family_name(fam, n, p) || !validate_praid(praid))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string aumid = fam + u"!" + praid;
+    return give_wstr(aumid, applicationUserModelIdLength, applicationUserModelId);
+}
+
+static WINAPI LONG tt_ParseApplicationUserModelId(const WCHAR *applicationUserModelId,
+                                                  UINT32 *packageFamilyNameLength,
+                                                  WCHAR *packageFamilyName,
+                                                  UINT32 *packageRelativeApplicationIdLength,
+                                                  WCHAR *packageRelativeApplicationId)
+{
+    SaveLastError save_le;
+    if (!packageFamilyNameLength || !packageRelativeApplicationIdLength)
+        return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageFamilyNameLength, sizeof(UINT32)) ||
+        !probe_write(packageRelativeApplicationIdLength, sizeof(UINT32)))
+        return ERROR_NOACCESS;
+    UINT32 have_pfn   = *packageFamilyNameLength;
+    UINT32 have_praid = *packageRelativeApplicationIdLength;
+    if ((!packageFamilyName && have_pfn > 0) || (!packageRelativeApplicationId && have_praid > 0))
+        return ERROR_INVALID_PARAMETER;
+
+    DWORD err = 0;
+    std::u16string aumid;
+    if (!probe_copy_wstr(applicationUserModelId, aumid, PKG_AUMID_MAX_KB2, &err)) return (LONG)err;
+    std::u16string pfn, praid;
+    if (!parse_aumid(aumid, pfn, praid)) return ERROR_INVALID_PARAMETER;
+
+    UINT32 need_pfn   = (UINT32)pfn.size() + 1;
+    UINT32 need_praid = (UINT32)praid.size() + 1;
+    *packageFamilyNameLength = need_pfn;
+    *packageRelativeApplicationIdLength = need_praid;
+
+    if (!packageFamilyName || have_pfn < need_pfn ||
+        !packageRelativeApplicationId || have_praid < need_praid)
+        return ERROR_INSUFFICIENT_BUFFER;
+
+    if (!probe_write(packageFamilyName, (size_t)need_pfn * sizeof(WCHAR)) ||
+        !probe_write(packageRelativeApplicationId, (size_t)need_praid * sizeof(WCHAR)))
+        return ERROR_NOACCESS;
+
+    memcpy(packageFamilyName, pfn.c_str(), (size_t)need_pfn * sizeof(WCHAR));
+    memcpy(packageRelativeApplicationId, praid.c_str(), (size_t)need_praid * sizeof(WCHAR));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_PackageFamilyNameFromFullName(const WCHAR *packageFullName,
+                                                    UINT32 *packageFamilyNameLength,
+                                                    WCHAR *packageFamilyName)
+{
+    SaveLastError save_le;
+    if (!packageFamilyNameLength) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+    return give_wstr(parsed.family_name(), packageFamilyNameLength, packageFamilyName);
+}
+
+static WINAPI LONG tt_PackageNameAndPublisherIdFromFamilyName(const WCHAR *packageFamilyName,
+                                                              UINT32 *packageNameLength,
+                                                              WCHAR *packageName,
+                                                              UINT32 *packagePublisherIdLength,
+                                                              WCHAR *packagePublisherId)
+{
+    SaveLastError save_le;
+    if (!packageNameLength || !packagePublisherIdLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageNameLength, sizeof(UINT32)) ||
+        !probe_write(packagePublisherIdLength, sizeof(UINT32)))
+        return ERROR_NOACCESS;
+    UINT32 have_name = *packageNameLength;
+    UINT32 have_pid  = *packagePublisherIdLength;
+    if ((!packageName && have_name > 0) || (!packagePublisherId && have_pid > 0))
+        return ERROR_INVALID_PARAMETER;
+
+    DWORD err = 0;
+    std::u16string fam;
+    if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
+    std::u16string name, pid;
+    if (!parse_family_name(fam, name, pid)) return ERROR_INVALID_PARAMETER;
+
+    UINT32 need_name = (UINT32)name.size() + 1;
+    UINT32 need_pid  = (UINT32)pid.size() + 1;
+    *packageNameLength = need_name;
+    *packagePublisherIdLength = need_pid;
+
+    if (!packageName || have_name < need_name || !packagePublisherId || have_pid < need_pid)
+        return ERROR_INSUFFICIENT_BUFFER;
+
+    if (!probe_write(packageName, (size_t)need_name * sizeof(WCHAR)) ||
+        !probe_write(packagePublisherId, (size_t)need_pid * sizeof(WCHAR)))
+        return ERROR_NOACCESS;
+
+    memcpy(packageName, name.c_str(), (size_t)need_name * sizeof(WCHAR));
+    memcpy(packagePublisherId, pid.c_str(), (size_t)need_pid * sizeof(WCHAR));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_VerifyPackageFullName(const WCHAR *packageFullName)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    return parse_full_name(full, parsed) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI LONG tt_VerifyPackageFamilyName(const WCHAR *packageFamilyName)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::u16string fam;
+    if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
+    std::u16string n, p;
+    return parse_family_name(fam, n, p) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI LONG tt_VerifyPackageId(const PACKAGE_ID_KB2 *packageId)
+{
+    SaveLastError save_le;
+    if (!packageId) return ERROR_INVALID_PARAMETER;
+    if (!probe_read(packageId, sizeof(*packageId))) return ERROR_NOACCESS;
+    PACKAGE_ID_KB2 id;
+    memcpy(&id, packageId, sizeof(id));
+
+    if (!arch_to_name(id.processorArchitecture)) return ERROR_INVALID_PARAMETER;
+
+    DWORD err = 0;
+    std::u16string name;
+    if (!probe_copy_wstr(id.name, name, PKG_NAME_MAX_KB2, &err)) return (LONG)err;
+    if (!validate_pkg_name(name)) return ERROR_INVALID_PARAMETER;
+
+    if (id.resourceId) {
+        std::u16string rid;
+        if (!probe_copy_wstr(id.resourceId, rid, PKG_RESID_MAX_KB2, &err)) return (LONG)err;
+        if (!validate_resource_id(rid)) return ERROR_INVALID_PARAMETER;
+    }
+
+    std::u16string pub_str, pid_str;
+    bool has_pub = false, has_pid = false;
+    if (id.publisher) {
+        if (!probe_copy_wstr(id.publisher, pub_str, PKG_PUB_MAX_KB2, &err)) return (LONG)err;
+        if (pub_str.size() < PKG_PUB_MIN_KB2 || pub_str.size() > PKG_PUB_MAX_KB2)
+            return ERROR_INVALID_PARAMETER;
+        has_pub = true;
+    }
+    if (id.publisherId) {
+        if (!probe_copy_wstr(id.publisherId, pid_str, PKG_PUBID_LEN_KB2, &err)) return (LONG)err;
+        if (!validate_publisher_id(pid_str)) return ERROR_INVALID_PARAMETER;
+        has_pid = true;
+    }
+    if (!has_pub && !has_pid) return ERROR_INVALID_PARAMETER;
+    if (has_pub && has_pid) {
+        std::u16string derived;
+        if (!compute_publisher_id(pub_str, derived) || !eq_ascii_ci(derived, pid_str))
+            return ERROR_INVALID_PARAMETER;
+    }
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_VerifyPackageRelativeApplicationId(const WCHAR *packageRelativeApplicationId)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::u16string praid;
+    if (!probe_copy_wstr(packageRelativeApplicationId, praid, PKG_PRAID_MAX_KB2, &err)) return (LONG)err;
+    return validate_praid(praid) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI LONG tt_VerifyApplicationUserModelId(const WCHAR *applicationUserModelId)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::u16string aumid;
+    if (!probe_copy_wstr(applicationUserModelId, aumid, PKG_AUMID_MAX_KB2, &err)) return (LONG)err;
+    std::u16string pfn, praid;
+    return parse_aumid(aumid, pfn, praid) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI LONG tt_GetPackageId(HANDLE hProcess, UINT32 *bufferLength, BYTE *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!buffer && *bufferLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!check_process_handle_kb2(hProcess, 0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, &err))
+        return (LONG)err;
+    return APPMODEL_ERROR_NO_PACKAGE_KB2;
+}
+
+static WINAPI LONG tt_GetApplicationUserModelId(HANDLE hProcess,
+                                               UINT32 *applicationUserModelIdLength,
+                                               WCHAR *applicationUserModelId)
+{
+    SaveLastError save_le;
+    if (!applicationUserModelIdLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(applicationUserModelIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!applicationUserModelId && *applicationUserModelIdLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!check_process_handle_kb2(hProcess, 0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, &err))
+        return (LONG)err;
+    return APPMODEL_ERROR_NO_APPLICATION_KB2;
+}
+
+static WINAPI LONG tt_GetApplicationUserModelIdFromToken(HANDLE token,
+                                                        UINT32 *applicationUserModelIdLength,
+                                                        WCHAR *applicationUserModelId)
+{
+    SaveLastError save_le;
+    if (!applicationUserModelIdLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(applicationUserModelIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!applicationUserModelId && *applicationUserModelIdLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!query_token_id_kb2(token, nullptr, &err)) return (LONG)err;
+    return APPMODEL_ERROR_NO_APPLICATION_KB2;
+}
+
+static WINAPI LONG tt_GetPackageFamilyNameFromToken(HANDLE token,
+                                                    UINT32 *packageFamilyNameLength,
+                                                    WCHAR *packageFamilyName)
+{
+    SaveLastError save_le;
+    if (!packageFamilyNameLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageFamilyNameLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!packageFamilyName && *packageFamilyNameLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!query_token_id_kb2(token, nullptr, &err)) return (LONG)err;
+    return APPMODEL_ERROR_NO_PACKAGE_KB2;
+}
+
+static WINAPI LONG tt_GetPackageFullNameFromToken(HANDLE token,
+                                                  UINT32 *packageFullNameLength,
+                                                  WCHAR *packageFullName)
+{
+    SaveLastError save_le;
+    if (!packageFullNameLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageFullNameLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!packageFullName && *packageFullNameLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    if (!query_token_id_kb2(token, nullptr, &err)) return (LONG)err;
+    return APPMODEL_ERROR_NO_PACKAGE_KB2;
+}
+
+static WINAPI LONG tt_GetStagedPackageOrigin(const WCHAR *packageFullName, int32_t *origin)
+{
+    SaveLastError save_le;
+    if (!origin) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(origin, sizeof(int32_t))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string path;
+    DWORD orig = 0;
+    if (!reg_get_installed_path(full, path, &orig)) return ERROR_NOT_FOUND_KB2;
+    *origin = (int32_t)orig;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetStagedPackagePathByFullName(const WCHAR *packageFullName,
+                                                     UINT32 *pathLength, WCHAR *path)
+{
+    SaveLastError save_le;
+    if (!pathLength) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string inst;
+    if (!reg_get_installed_path(full, inst)) return ERROR_NOT_FOUND_KB2;
+    return give_wstr(inst, pathLength, path);
+}
+
+/* BOOL API: sets LastError on failure */
+static WINAPI BOOL tt_GetAppContainerAce(void *Acl, DWORD StartingAceIndex,
+                                         void **AppContainerAce, DWORD *AppContainerAceIndex)
+{
+    if (AppContainerAce) {
+        if (!probe_write(AppContainerAce, sizeof(void *))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        *AppContainerAce = nullptr;
+    }
+    if (AppContainerAceIndex) {
+        if (!probe_write(AppContainerAceIndex, sizeof(DWORD))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
+    if (!Acl) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_read(Acl, sizeof(ACL_HDR_KB2))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    ACL_HDR_KB2 hdr;
+    memcpy(&hdr, Acl, sizeof(hdr));
+    if ((hdr.AclRevision != 2 && hdr.AclRevision != 4) || hdr.AclSize < sizeof(ACL_HDR_KB2)) {
+        tt_set_last_error(ERROR_INVALID_ACL_KB2);
+        return FALSE;
+    }
+    if (!probe_read(Acl, hdr.AclSize)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (StartingAceIndex > hdr.AceCount) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    const BYTE *base = (const BYTE *)Acl;
+    size_t off = sizeof(ACL_HDR_KB2);
+    for (DWORD i = 0; i < hdr.AceCount; i++) {
+        if (off + sizeof(ACE_HDR_KB2) > hdr.AclSize) {
+            tt_set_last_error(ERROR_INVALID_ACL_KB2);
+            return FALSE;
+        }
+        ACE_HDR_KB2 ah;
+        memcpy(&ah, base + off, sizeof(ah));
+        if (ah.AceSize < sizeof(ACE_HDR_KB2) || off + ah.AceSize > hdr.AclSize) {
+            tt_set_last_error(ERROR_INVALID_ACL_KB2);
+            return FALSE;
+        }
+        if (i >= StartingAceIndex) {
+            size_t sid_off = 0;
+            BYTE t = ah.AceType;
+            /* Standard / callback ACEs with SID at offset 8 */
+            if (t == 0 || t == 1 || t == 2 || t == 3 || t == 9 || t == 10 || t == 13 || t == 14) {
+                sid_off = 8;
+            } else if (t == 5 || t == 6 || t == 7 || t == 8 || t == 11 || t == 12 || t == 15 || t == 16) {
+                /* Object ACEs: ACE_HEADER (4) + Mask (4) + Flags (4) + optional GUIDs */
+                if (ah.AceSize >= 12) {
+                    DWORD obj_flags = 0;
+                    memcpy(&obj_flags, base + off + 8, 4);
+                    sid_off = 12;
+                    if (obj_flags & 0x1u) sid_off += 16;
+                    if (obj_flags & 0x2u) sid_off += 16;
+                }
+            }
+            if (sid_off != 0 && sid_off + 8 <= ah.AceSize) {
+                const BYTE *sid_p = base + off + sid_off;
+                size_t sid_max = (size_t)ah.AceSize - sid_off;
+                size_t sid_sz = 0;
+                if (is_sid_bytes_valid(sid_p, sid_max, &sid_sz) &&
+                    is_app_package_or_cap_sid_bytes(sid_p, sid_sz)) {
+                    if (AppContainerAce) *AppContainerAce = (void *)(base + off);
+                    if (AppContainerAceIndex) *AppContainerAceIndex = i;
+                    return TRUE;
+                }
+            }
+        }
+        off += ah.AceSize;
+    }
+    tt_set_last_error(ERROR_NOT_FOUND_KB2);
+    return FALSE;
+}
+
+/* BOOL API: sets LastError on failure */
+static WINAPI BOOL tt_GetAppContainerNamedObjectPath(HANDLE Token, void *AppContainerSid,
+                                                     ULONG ObjectPathLength, WCHAR *ObjectPath,
+                                                     ULONG *ReturnLength)
+{
+    if (!ReturnLength) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_write(ReturnLength, sizeof(ULONG))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    if (ObjectPathLength > 0 && !ObjectPath) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Token and AppContainerSid are mutually exclusive on Windows */
+    if (Token && AppContainerSid) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    std::vector<BYTE> sid_bytes;
+    if (AppContainerSid) {
+        DWORD err = 0;
+        if (!probe_sid_copy(AppContainerSid, sid_bytes, &err)) {
+            tt_set_last_error(err);
+            return FALSE;
+        }
+        if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    } else {
+        HANDLE htok = Token ? Token : (HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */;
+        uint64_t tid = 0;
+        DWORD err = 0;
+        if (!query_token_id_kb2(htok, &tid, &err)) {
+            tt_set_last_error(err);
+            return FALSE;
+        }
+        std::lock_guard<std::mutex> lk(g_ac_mu);
+        auto it = g_ac_tokens.find(tid);
+        if (it == g_ac_tokens.end()) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        sid_bytes = it->second;
+    }
+
+    std::u16string sid_str = format_sid_u16(sid_bytes.data(), sid_bytes.size());
+    std::u16string path = u"AppContainerNamedObjects\\" + sid_str;
+    ULONG need = (ULONG)path.size() + 1;
+    *ReturnLength = need;
+    if (!ObjectPath || ObjectPathLength < need) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!probe_write(ObjectPath, (size_t)need * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    memcpy(ObjectPath, path.c_str(), (size_t)need * sizeof(WCHAR));
+    return TRUE;
+}
+
+/* ============================================================================
+ * GROUP 2: AppContainer (7 exports)
+ * ============================================================================ */
+
+static HRESULT derive_ac_sid_alloc(const WCHAR *moniker_ptr, void **sid_out)
+{
+    if (!sid_out) return E_INVALIDARG;
+    if (!probe_write(sid_out, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+    *sid_out = nullptr;
+
+    DWORD err = 0;
+    std::u16string moniker;
+    if (!probe_copy_wstr(moniker_ptr, moniker, PKG_FULL_MAX_KB2, &err))
+        return hr_from_win32(err);
+    if (moniker.empty() || moniker.size() > AC_MONIKER_MAX_KB2)
+        return E_INVALIDARG;
+
+    BYTE raw[40];
+    if (!derive_ac_sid_bytes(moniker, raw)) return E_FAIL;
+
+    void *mem = tt_heap_alloc(sizeof(raw), false);
+    if (!mem) return E_OUTOFMEMORY;
+    memcpy(mem, raw, sizeof(raw));
+    *sid_out = mem;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppContainerDeriveSidFromMoniker(const WCHAR *moniker, void **sid)
+{
+    SaveLastError save_le;
+    return derive_ac_sid_alloc(moniker, sid);
+}
+
+static WINAPI BOOL tt_AppContainerFreeMemory(void *memory)
+{
+    SaveLastError save_le;
+    if (memory) tt_heap_free(memory);
+    return TRUE;
+}
+
+static WINAPI HRESULT tt_AppContainerRegisterSid(void *sid, const WCHAR *moniker, const WCHAR *displayName)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::vector<BYTE> sid_bytes;
+    if (!probe_sid_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
+    if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
+
+    std::u16string mon, disp;
+    if (!probe_copy_wstr(moniker, mon, 256, &err)) return hr_from_win32(err);
+    if (mon.empty()) return E_INVALIDARG;
+    if (!probe_copy_wstr(displayName, disp, 512, &err)) return hr_from_win32(err);
+
+    std::string key = sid_bytes_key(sid_bytes);
+    std::lock_guard<std::mutex> lk(g_ac_mu);
+    auto it = g_ac_registry.find(key);
+    if (it != g_ac_registry.end()) {
+        return hr_from_win32(ERROR_ALREADY_EXISTS_KB2);
+    }
+    g_ac_registry.emplace(std::move(key), AcRegEntry{ std::move(mon), std::move(disp) });
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppContainerUnregisterSid(void *sid)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::vector<BYTE> sid_bytes;
+    if (!probe_sid_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
+    if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
+
+    std::string key = sid_bytes_key(sid_bytes);
+    std::lock_guard<std::mutex> lk(g_ac_mu);
+    auto it = g_ac_registry.find(key);
+    if (it == g_ac_registry.end()) return hr_from_win32(ERROR_NOT_FOUND_KB2);
+    g_ac_registry.erase(it);
+    return S_OK;
+}
+
+static HRESULT ac_lookup_string(void *sid, WCHAR **out, bool want_display)
+{
+    if (!out) return E_INVALIDARG;
+    if (!probe_write(out, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
+    *out = nullptr;
+
+    DWORD err = 0;
+    std::vector<BYTE> sid_bytes;
+    if (!probe_sid_copy(sid, sid_bytes, &err)) return hr_from_win32(err);
+    if (!is_appcontainer_sid_bytes(sid_bytes.data(), sid_bytes.size())) return E_INVALIDARG;
+
+    std::u16string val;
+    {
+        std::lock_guard<std::mutex> lk(g_ac_mu);
+        auto it = g_ac_registry.find(sid_bytes_key(sid_bytes));
+        if (it == g_ac_registry.end()) return hr_from_win32(ERROR_NOT_FOUND_KB2);
+        val = want_display ? it->second.display_name : it->second.moniker;
+    }
+
+    size_t nbytes = (val.size() + 1) * sizeof(WCHAR);
+    WCHAR *mem = (WCHAR *)tt_heap_alloc(nbytes, false);
+    if (!mem) return E_OUTOFMEMORY;
+    memcpy(mem, val.c_str(), nbytes);
+    *out = mem;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppContainerLookupMoniker(void *sid, WCHAR **moniker)
+{
+    SaveLastError save_le;
+    return ac_lookup_string(sid, moniker, false);
+}
+
+static WINAPI HRESULT tt_AppContainerLookupDisplayNameMrtReference(void *sid, WCHAR **displayName)
+{
+    SaveLastError save_le;
+    return ac_lookup_string(sid, displayName, true);
+}
+
+/* BOOL API: sets LastError on failure */
+static WINAPI BOOL tt_CreateAppContainerToken(HANDLE ExistingTokenHandle,
+                                              SECURITY_CAPABILITIES_KB2 *SecurityCapabilities,
+                                              HANDLE *TokenHandle)
+{
+    if (!TokenHandle) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_write(TokenHandle, sizeof(HANDLE))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    *TokenHandle = nullptr;
+
+    if (!SecurityCapabilities) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!probe_read(SecurityCapabilities, sizeof(*SecurityCapabilities))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
+    SECURITY_CAPABILITIES_KB2 sc;
+    memcpy(&sc, SecurityCapabilities, sizeof(sc));
+    if (sc.Reserved != 0 || !sc.AppContainerSid) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    DWORD err = 0;
+    std::vector<BYTE> ac_sid;
+    if (!probe_sid_copy(sc.AppContainerSid, ac_sid, &err)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    if (!is_appcontainer_sid_bytes(ac_sid.data(), ac_sid.size())) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if (sc.CapabilityCount > 0) {
+        if (!sc.Capabilities || sc.CapabilityCount > 4096u) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        size_t arr_sz = (size_t)sc.CapabilityCount * sizeof(SID_AND_ATTRIBUTES_KB2);
+        if (!probe_read(sc.Capabilities, arr_sz)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        const auto *caps = (const SID_AND_ATTRIBUTES_KB2 *)sc.Capabilities;
+        for (DWORD i = 0; i < sc.CapabilityCount; i++) {
+            SID_AND_ATTRIBUTES_KB2 entry;
+            memcpy(&entry, &caps[i], sizeof(entry));
+            std::vector<BYTE> csid;
+            if (!probe_sid_copy(entry.Sid, csid, &err)) {
+                tt_set_last_error(err);
+                return FALSE;
+            }
+            if (!is_capability_sid_bytes(csid.data(), csid.size())) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+        }
+    }
+
+    typedef BOOL (WINAPI *dte_t)(HANDLE, DWORD, void *, int, int, HANDLE *);
+    static void *s_dte = nullptr;
+    auto pDTE = (dte_t)tt_cached_builtin(&s_dte, "advapi32", "DuplicateTokenEx");
+    if (!pDTE) {
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+
+    GuestScratch gs(16);
+    if (!gs) {
+        tt_set_last_error(ERROR_OUTOFMEMORY_KB2);
+        return FALSE;
+    }
+    HANDLE *g_out = (HANDLE *)gs.ptr;
+    HANDLE src_tok = ExistingTokenHandle ? ExistingTokenHandle : (HANDLE)(LONG_PTR)-4 /* GetCurrentProcessToken */;
+    if (!pDTE(src_tok, 0xF01FFu /* TOKEN_ALL_ACCESS */, nullptr, 2 /* SecurityImpersonation */,
+              1 /* TokenPrimary */, g_out)) {
+        /* DuplicateTokenEx already set exact LastError */
+        return FALSE;
+    }
+
+    HANDLE new_tok = *g_out;
+    uint64_t tid = 0;
+    if (query_token_id_kb2(new_tok, &tid, nullptr)) {
+        std::lock_guard<std::mutex> lk(g_ac_mu);
+        g_ac_tokens[tid] = std::move(ac_sid);
+    }
+    *TokenHandle = new_tok;
+    return TRUE;
+}
+
+/* ============================================================================
+ * GROUP 3: AppX (13 exports)
+ * ============================================================================ */
+
+static WINAPI void tt_AppXFreeMemory(void *p)
+{
+    SaveLastError save_le;
+    if (p) tt_heap_free(p);
+}
+
+static WINAPI HRESULT tt_AppXGetOSMaxVersionTested(const WCHAR *packageFullName, UINT64 *targetOsVersion)
+{
+    SaveLastError save_le;
+    if (!targetOsVersion) return E_INVALIDARG;
+    if (!probe_write(targetOsVersion, sizeof(UINT64))) return hr_from_win32(ERROR_NOACCESS);
+    if (!packageFullName) return hr_from_win32(APPMODEL_ERROR_NO_PACKAGE_KB2);
+
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return E_INVALIDARG;
+
+    std::u16string path;
+    if (!reg_get_installed_path(full, path)) return hr_from_win32(ERROR_NOT_FOUND_KB2);
+    *targetOsVersion = 0x000A00004A650000ull; /* 10.0.19045.0 */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppXGetOSMinVersion(const WCHAR *packageFullName, UINT64 *minOsVersion)
+{
+    SaveLastError save_le;
+    if (!minOsVersion) return E_INVALIDARG;
+    if (!probe_write(minOsVersion, sizeof(UINT64))) return hr_from_win32(ERROR_NOACCESS);
+    if (!packageFullName) return hr_from_win32(APPMODEL_ERROR_NO_PACKAGE_KB2);
+
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return E_INVALIDARG;
+
+    std::u16string path;
+    if (!reg_get_installed_path(full, path)) return hr_from_win32(ERROR_NOT_FOUND_KB2);
+    *minOsVersion = 0x000A000028000000ull; /* 10.0.10240.0 */
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppXGetDevelopmentMode(const WCHAR *packageFullName, DWORD *devMode)
+{
+    SaveLastError save_le;
+    if (!devMode) return E_INVALIDARG;
+    if (!probe_write(devMode, sizeof(DWORD))) return hr_from_win32(ERROR_NOACCESS);
+    if (!packageFullName) return hr_from_win32(APPMODEL_ERROR_NO_PACKAGE_KB2);
+
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return E_INVALIDARG;
+
+    std::u16string path;
+    if (!reg_get_installed_path(full, path)) return hr_from_win32(ERROR_NOT_FOUND_KB2);
+    *devMode = 0;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppXGetPackageSid(const WCHAR *packageMoniker, void **sid)
+{
+    SaveLastError save_le;
+    if (!sid) return E_INVALIDARG;
+    if (!probe_write(sid, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+    *sid = nullptr;
+
+    DWORD err = 0;
+    std::u16string mon;
+    if (!probe_copy_wstr(packageMoniker, mon, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
+    if (mon.empty()) return E_INVALIDARG;
+
+    /* If caller passed a full package name, normalize to its package family name */
+    ParsedFullName parsed;
+    std::u16string target = parse_full_name(mon, parsed) ? parsed.family_name() : mon;
+    if (target.size() > AC_MONIKER_MAX_KB2) return E_INVALIDARG;
+
+    BYTE raw[40];
+    if (!derive_ac_sid_bytes(target, raw)) return E_FAIL;
+    void *mem = tt_heap_alloc(sizeof(raw), false);
+    if (!mem) return E_OUTOFMEMORY;
+    memcpy(mem, raw, sizeof(raw));
+    *sid = mem;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppXLookupMoniker(void *sid, WCHAR **moniker)
+{
+    SaveLastError save_le;
+    return ac_lookup_string(sid, moniker, false);
+}
+
+static WINAPI HRESULT tt_AppXLookupDisplayName(void *sid, WCHAR **displayName)
+{
+    SaveLastError save_le;
+    return ac_lookup_string(sid, displayName, true);
+}
+
+static WINAPI HRESULT tt_AppXGetApplicationData(const WCHAR *packageFullName,
+                                                const WCHAR *applicationId,
+                                                const WCHAR *propertyName,
+                                                WCHAR **value)
+{
+    SaveLastError save_le;
+    if (!value) return E_INVALIDARG;
+    if (!probe_write(value, sizeof(WCHAR *))) return hr_from_win32(ERROR_NOACCESS);
+    *value = nullptr;
+
+    DWORD err = 0;
+    std::u16string full, app, prop;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
+    if (!probe_copy_wstr(applicationId, app, PKG_PRAID_MAX_KB2, &err)) return hr_from_win32(err);
+    if (!probe_copy_wstr(propertyName, prop, 256, &err)) return hr_from_win32(err);
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed) || !validate_praid(app) || prop.empty())
+        return E_INVALIDARG;
+    return hr_from_win32(ERROR_NOT_FOUND_KB2);
+}
+
+static WINAPI HRESULT tt_AppXGetPackageCapabilities(const WCHAR *packageMoniker,
+                                                    UINT32 *capabilityCount, void **capabilitySids,
+                                                    UINT32 *deviceCapCount, void **deviceCapSids)
+{
+    SaveLastError save_le;
+    if (!capabilityCount || !capabilitySids || !deviceCapCount || !deviceCapSids)
+        return E_INVALIDARG;
+    if (!probe_write(capabilityCount, sizeof(UINT32)) ||
+        !probe_write(capabilitySids, sizeof(void *)) ||
+        !probe_write(deviceCapCount, sizeof(UINT32)) ||
+        !probe_write(deviceCapSids, sizeof(void *)))
+        return hr_from_win32(ERROR_NOACCESS);
+    *capabilityCount = 0;
+    *capabilitySids  = nullptr;
+    *deviceCapCount  = 0;
+    *deviceCapSids   = nullptr;
+
+    DWORD err = 0;
+    std::u16string mon;
+    if (!probe_copy_wstr(packageMoniker, mon, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
+    if (mon.empty()) return E_INVALIDARG;
+
+    std::u16string path;
+    if (reg_get_installed_path(mon, path)) return S_OK;
+    return hr_from_win32(ERROR_NOT_FOUND_KB2);
+}
+
+static WINAPI HRESULT tt_AppXUpdatePackageCapabilities(const WCHAR *packageMoniker,
+                                                       UINT32 capCount, void *capSids,
+                                                       UINT32 devCapCount, void *devCapSids)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::u16string mon;
+    if (!probe_copy_wstr(packageMoniker, mon, PKG_FULL_MAX_KB2, &err)) return hr_from_win32(err);
+    if (mon.empty()) return E_INVALIDARG;
+    if (capCount > 0 && !capSids) return E_INVALIDARG;
+    if (devCapCount > 0 && !devCapSids) return E_INVALIDARG;
+    std::u16string path;
+    if (reg_get_installed_path(mon, path)) return S_OK;
+    return hr_from_win32(ERROR_NOT_FOUND_KB2);
+}
+
+static WINAPI HRESULT tt_AppXPreCreationExtension(void *token, const WCHAR *imagePath,
+                                                  void *secCaps, void *errCtx, void **appxCtx)
+{
+    SaveLastError save_le;
+    (void)token; (void)imagePath; (void)secCaps; (void)errCtx;
+    if (appxCtx) {
+        if (!probe_write(appxCtx, sizeof(void *))) return hr_from_win32(ERROR_NOACCESS);
+        *appxCtx = nullptr;
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_AppXPostSuccessExtension(void *processHandle, void *appxCtx)
+{
+    SaveLastError save_le;
+    (void)processHandle; (void)appxCtx;
+    return S_OK;
+}
+
+static WINAPI void tt_AppXReleaseAppXContext(void *appxCtx)
+{
+    SaveLastError save_le;
+    (void)appxCtx;
+}
+
+/* ============================================================================
+ * GROUP 4: PSM — Process State Manager (11 exports)
+ * All return NTSTATUS or BOOLEAN without clobbering LastError!
+ * ============================================================================ */
+
+static WINAPI NTSTATUS tt_PsmCreateKey(const WCHAR *packageFullName, const WCHAR *applicationName,
+                                       WCHAR *keyBuffer, ULONG *keyLength)
+{
+    SaveLastError save_le;
+    if (!keyLength) return ST_INVALID_PARAM_KB2;
+    DWORD err = 0;
+    std::u16string full, app;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err))
+        return dos_to_nt_handle_err(err);
+    if (!probe_copy_wstr(applicationName, app, PKG_PRAID_MAX_KB2, &err))
+        return dos_to_nt_handle_err(err);
+
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed) || !validate_praid(app))
+        return ST_INVALID_PARAM_KB2;
+
+    std::u16string key = full + u"+" + app;
+    return give_wstr_nt(key, keyBuffer, keyLength);
+}
+
+static WINAPI NTSTATUS tt_PsmCreateKeyWithDynamicId(const WCHAR *packageFullName,
+                                                    const WCHAR *applicationName,
+                                                    const WCHAR *dynamicId,
+                                                    WCHAR *keyBuffer, ULONG *keyLength)
+{
+    SaveLastError save_le;
+    if (!keyLength) return ST_INVALID_PARAM_KB2;
+    DWORD err = 0;
+    std::u16string full, app, dyn;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err))
+        return dos_to_nt_handle_err(err);
+    if (!probe_copy_wstr(applicationName, app, PKG_PRAID_MAX_KB2, &err))
+        return dos_to_nt_handle_err(err);
+    if (!probe_copy_wstr(dynamicId, dyn, PSM_DYNID_MAX_KB2, &err))
+        return dos_to_nt_handle_err(err);
+
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed) || !validate_praid(app) || !validate_psm_dynamic_id(dyn))
+        return ST_INVALID_PARAM_KB2;
+
+    std::u16string key = full + u"+" + app + u"+" + dyn;
+    return give_wstr_nt(key, keyBuffer, keyLength);
+}
+
+static WINAPI BOOLEAN tt_PsmIsValidKey(const WCHAR *key)
+{
+    SaveLastError save_le;
+    std::u16string ks;
+    if (!probe_copy_wstr(key, ks, 300, nullptr)) return FALSE;
+    ParsedPsmKey pk;
+    return parse_psm_key(ks, pk) ? TRUE : FALSE;
+}
+
+static WINAPI BOOLEAN tt_PsmIsDynamicKey(const WCHAR *key)
+{
+    SaveLastError save_le;
+    std::u16string ks;
+    if (!probe_copy_wstr(key, ks, 300, nullptr)) return FALSE;
+    ParsedPsmKey pk;
+    return (parse_psm_key(ks, pk) && pk.is_dynamic) ? TRUE : FALSE;
+}
+
+static WINAPI BOOLEAN tt_PsmIsChildKey(const WCHAR *parentKey, const WCHAR *childKey)
+{
+    SaveLastError save_le;
+    std::u16string s1, s2;
+    if (!probe_copy_wstr(parentKey, s1, 300, nullptr)) return FALSE;
+    if (!probe_copy_wstr(childKey, s2, 300, nullptr)) return FALSE;
+    ParsedPsmKey p1, p2;
+    if (!parse_psm_key(s1, p1) || !parse_psm_key(s2, p2)) return FALSE;
+    return (!p1.is_dynamic && p2.is_dynamic &&
+            eq_ascii_ci(p1.package_full_name, p2.package_full_name) &&
+            eq_ascii_ci(p1.app_name, p2.app_name)) ? TRUE : FALSE;
+}
+
+static WINAPI BOOLEAN tt_PsmEqualApplication(const WCHAR *key1, const WCHAR *key2)
+{
+    SaveLastError save_le;
+    std::u16string s1, s2;
+    if (!probe_copy_wstr(key1, s1, 300, nullptr)) return FALSE;
+    if (!probe_copy_wstr(key2, s2, 300, nullptr)) return FALSE;
+    ParsedPsmKey p1, p2;
+    if (!parse_psm_key(s1, p1) || !parse_psm_key(s2, p2)) return FALSE;
+    return (eq_ascii_ci(p1.package_full_name, p2.package_full_name) &&
+            eq_ascii_ci(p1.app_name, p2.app_name)) ? TRUE : FALSE;
+}
+
+static WINAPI BOOLEAN tt_PsmEqualPackage(const WCHAR *key1, const WCHAR *key2)
+{
+    SaveLastError save_le;
+    std::u16string s1, s2;
+    if (!probe_copy_wstr(key1, s1, 300, nullptr)) return FALSE;
+    if (!probe_copy_wstr(key2, s2, 300, nullptr)) return FALSE;
+    ParsedPsmKey p1, p2;
+    if (!parse_psm_key(s1, p1) || !parse_psm_key(s2, p2)) return FALSE;
+    return eq_ascii_ci(p1.package_full_name, p2.package_full_name) ? TRUE : FALSE;
+}
+
+static WINAPI NTSTATUS tt_PsmGetPackageFullNameFromKey(const WCHAR *key, WCHAR *nameBuffer,
+                                                       ULONG *nameLength)
+{
+    SaveLastError save_le;
+    if (!nameLength) return ST_INVALID_PARAM_KB2;
+    DWORD err = 0;
+    std::u16string ks;
+    if (!probe_copy_wstr(key, ks, 300, &err)) return dos_to_nt_handle_err(err);
+    ParsedPsmKey pk;
+    if (!parse_psm_key(ks, pk)) return ST_INVALID_PARAM_KB2;
+    return give_wstr_nt(pk.package_full_name, nameBuffer, nameLength);
+}
+
+static WINAPI NTSTATUS tt_PsmGetApplicationNameFromKey(const WCHAR *key, WCHAR *nameBuffer,
+                                                       ULONG *nameLength)
+{
+    SaveLastError save_le;
+    if (!nameLength) return ST_INVALID_PARAM_KB2;
+    DWORD err = 0;
+    std::u16string ks;
+    if (!probe_copy_wstr(key, ks, 300, &err)) return dos_to_nt_handle_err(err);
+    ParsedPsmKey pk;
+    if (!parse_psm_key(ks, pk)) return ST_INVALID_PARAM_KB2;
+    return give_wstr_nt(pk.app_name, nameBuffer, nameLength);
+}
+
+static WINAPI NTSTATUS tt_PsmGetKeyFromProcess(HANDLE processHandle, WCHAR *keyBuffer, ULONG *keyLength)
+{
+    SaveLastError save_le;
+    if (!keyLength) return ST_INVALID_PARAM_KB2;
+    if (!probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
+    if (!keyBuffer && *keyLength > 0) return ST_INVALID_PARAM_KB2;
+    DWORD err = 0;
+    if (!check_process_handle_kb2(processHandle, 0x1000u, &err))
+        return dos_to_nt_handle_err(err);
+    return ST_NOT_FOUND_KB2;
+}
+
+static WINAPI NTSTATUS tt_PsmGetKeyFromToken(HANDLE tokenHandle, WCHAR *keyBuffer, ULONG *keyLength)
+{
+    SaveLastError save_le;
+    if (!keyLength) return ST_INVALID_PARAM_KB2;
+    if (!probe_write(keyLength, sizeof(ULONG))) return ST_ACCESS_VIOLATION_KB2;
+    if (!keyBuffer && *keyLength > 0) return ST_INVALID_PARAM_KB2;
+    DWORD err = 0;
+    if (!query_token_id_kb2(tokenHandle, nullptr, &err))
+        return dos_to_nt_handle_err(err);
+    return ST_NOT_FOUND_KB2;
+}
+
+/* ============================================================================
+ * GROUP 5: Package Context / Status / Folder / ProductId (54 exports)
+ * All return LONG (Win32 error) without clobbering LastError!
+ * ============================================================================ */
+
+/* --- 5A. Current Process Package Contexts (6) --- */
+
+static LONG current_pkg_ctx_impl(UINT32 index, void *reserved, void **out)
+{
+    (void)index;
+    if (reserved != nullptr || !out) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(out, sizeof(void *))) return ERROR_NOACCESS;
+    *out = nullptr;
+    return APPMODEL_ERROR_NO_PACKAGE_KB2;
+}
+
+static WINAPI LONG tt_GetCurrentPackageContext(UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return current_pkg_ctx_impl(index, reserved, ctx);
+}
+
+static WINAPI LONG tt_GetCurrentPackageApplicationContext(UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return current_pkg_ctx_impl(index, reserved, ctx);
+}
+
+static WINAPI LONG tt_GetCurrentPackageApplicationResourcesContext(UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return current_pkg_ctx_impl(index, reserved, ctx);
+}
+
+static WINAPI LONG tt_GetCurrentPackageResourcesContext(UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return current_pkg_ctx_impl(index, reserved, ctx);
+}
+
+static WINAPI LONG tt_GetCurrentPackageSecurityContext(UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return current_pkg_ctx_impl(index, reserved, ctx);
+}
+
+static WINAPI LONG tt_GetCurrentTargetPlatformContext(UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return current_pkg_ctx_impl(index, reserved, ctx);
+}
+
+/* --- 5B. Package Contexts from PACKAGE_INFO_REFERENCE (6) --- */
+
+static LONG pkg_ctx_from_ref(void *pkgInfoRef, UINT32 index, void *reserved, void **out, PkgHandleKind kind)
+{
+    if (reserved != nullptr || !out) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(out, sizeof(void *))) return ERROR_NOACCESS;
+    *out = nullptr;
+
+    uint32_t slot = 0, gen = 0;
+    if (!decode_pkg_handle(pkgInfoRef, PKGH_INFO, &slot, &gen))
+        return ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> lk(g_pkg_mu);
+    const PkgInfoRecord &rec = g_pkg_slots[slot];
+    if (!rec.in_use || rec.gen != gen) return ERROR_INVALID_PARAMETER;
+    if (index > 0) return ERROR_NO_MORE_ITEMS_KB2;
+    *out = encode_pkg_handle(slot, gen, kind);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetPackageContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_PKG);
+}
+
+static WINAPI LONG tt_GetPackageApplicationContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_APP);
+}
+
+static WINAPI LONG tt_GetPackageApplicationResourcesContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_APP_RES);
+}
+
+static WINAPI LONG tt_GetPackageResourcesContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_RES);
+}
+
+static WINAPI LONG tt_GetPackageSecurityContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_SEC);
+}
+
+static WINAPI LONG tt_GetTargetPlatformContext(void *pkgInfoRef, UINT32 index, void *reserved, void **ctx)
+{
+    SaveLastError save_le;
+    return pkg_ctx_from_ref(pkgInfoRef, index, reserved, ctx, PKGH_CTX_PLATFORM);
+}
+
+/* --- 5C. Package Properties (7) --- */
+
+static bool pkg_string_property(const PkgInfoRecord &rec, UINT32 propId, std::u16string &out)
+{
+    switch (propId) {
+    case 1: out = rec.parsed.name; return true;
+    case 4: out = rec.parsed.resource_id; return true;
+    case 6: out = rec.parsed.publisher_id; return true;
+    case 7: out = rec.parsed.family_name(); return true;
+    case 8: out = rec.full_name; return true;
+    case 9: out = rec.path; return true;
+    default: return false;
+    }
+}
+
+static WINAPI LONG tt_GetPackageProperty(void *packageContext, UINT32 propertyId,
+                                         UINT32 *bufferSize, void *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(packageContext, PKGH_CTX_PKG, snap))
+        return ERROR_INVALID_PARAMETER;
+
+    if (propertyId == 2) {
+        PACKAGE_VERSION_KB2 v{};
+        v.Major = snap.parsed.major;
+        v.Minor = snap.parsed.minor;
+        v.Build = snap.parsed.build;
+        v.Revision = snap.parsed.revision;
+        return give_bytes(&v.Version, sizeof(v.Version), bufferSize, buffer);
+    }
+    if (propertyId == 3) {
+        return give_bytes(&snap.parsed.arch, sizeof(snap.parsed.arch), bufferSize, buffer);
+    }
+    std::u16string s;
+    if (pkg_string_property(snap, propertyId, s)) {
+        return give_bytes(s.c_str(), (s.size() + 1) * sizeof(WCHAR), bufferSize, buffer);
+    }
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static WINAPI LONG tt_GetPackagePropertyString(void *packageContext, UINT32 propertyId,
+                                               UINT32 *bufferLength, WCHAR *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(packageContext, PKGH_CTX_PKG, snap))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string s;
+    if (!pkg_string_property(snap, propertyId, s)) return ERROR_NOT_FOUND_KB2;
+    return give_wstr(s, bufferLength, buffer);
+}
+
+static WINAPI LONG tt_GetPackageApplicationProperty(void *appContext, UINT32 propertyId,
+                                                    UINT32 *bufferSize, void *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(appContext, PKGH_CTX_APP, snap))
+        return ERROR_INVALID_PARAMETER;
+    if (propertyId == 1) {
+        std::u16string aumid = snap.parsed.family_name() + u"!App";
+        return give_bytes(aumid.c_str(), (aumid.size() + 1) * sizeof(WCHAR), bufferSize, buffer);
+    }
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static WINAPI LONG tt_GetPackageApplicationPropertyString(void *appContext, UINT32 propertyId,
+                                                          UINT32 *bufferLength, WCHAR *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(appContext, PKGH_CTX_APP, snap))
+        return ERROR_INVALID_PARAMETER;
+    if (propertyId == 1) {
+        std::u16string aumid = snap.parsed.family_name() + u"!App";
+        return give_wstr(aumid, bufferLength, buffer);
+    }
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static WINAPI LONG tt_GetPackageResourcesProperty(void *resContext, UINT32 propertyId,
+                                                  UINT32 *bufferSize, void *buffer)
+{
+    SaveLastError save_le;
+    (void)propertyId;
+    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(bufferSize, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!buffer && *bufferSize > 0) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(resContext, PKGH_CTX_RES, snap) &&
+        !snapshot_pkg_handle(resContext, PKGH_CTX_APP_RES, snap))
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static WINAPI LONG tt_GetPackageSecurityProperty(void *secContext, UINT32 propertyId,
+                                                 UINT32 *bufferSize, void *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(secContext, PKGH_CTX_SEC, snap))
+        return ERROR_INVALID_PARAMETER;
+    if (propertyId == 1) {
+        BYTE sid[40];
+        if (!derive_ac_sid_bytes(snap.parsed.family_name(), sid)) return ERROR_INVALID_PARAMETER;
+        return give_bytes(sid, sizeof(sid), bufferSize, buffer);
+    }
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static WINAPI LONG tt_GetPackageTargetPlatformProperty(void *tpContext, UINT32 propertyId,
+                                                       UINT32 *bufferSize, void *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferSize) return ERROR_INVALID_PARAMETER;
+    PkgInfoRecord snap;
+    if (!snapshot_pkg_handle(tpContext, PKGH_CTX_PLATFORM, snap))
+        return ERROR_INVALID_PARAMETER;
+    if (propertyId == 1) {
+        UINT64 ver = 0x000A00004A650000ull; /* 10.0.19045.0 */
+        return give_bytes(&ver, sizeof(ver), bufferSize, buffer);
+    }
+    return ERROR_NOT_FOUND_KB2;
+}
+
+/* --- 5D. Package Status & Version (10) --- */
+
+static WINAPI LONG tt_GetPackageStatus(const WCHAR *packageFullName, UINT32 *packageStatus)
+{
+    SaveLastError save_le;
+    if (!packageStatus) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string key = to_lower_ascii(full);
+    std::lock_guard<std::mutex> lk(g_status_mu);
+    auto it = g_pkg_status_machine.find(key);
+    *packageStatus = (it != g_pkg_status_machine.end()) ? it->second : 0u;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetPackageStatusForUser(void *userSid, const WCHAR *packageFullName,
+                                              UINT32 *packageStatus)
+{
+    SaveLastError save_le;
+    if (!packageStatus) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    std::vector<BYTE> usid;
+    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::string k = user_status_key(usid, to_lower_ascii(full));
+    std::lock_guard<std::mutex> lk(g_status_mu);
+    auto it = g_pkg_status_user.find(k);
+    *packageStatus = (it != g_pkg_status_user.end()) ? it->second : 0u;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetEffectivePackageStatusForUser(void *userSid, const WCHAR *packageFullName,
+                                                       UINT32 *packageStatus)
+{
+    SaveLastError save_le;
+    if (!packageStatus) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(packageStatus, sizeof(UINT32))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    std::vector<BYTE> usid;
+    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string mkey = to_lower_ascii(full);
+    std::string ukey = user_status_key(usid, mkey);
+    std::lock_guard<std::mutex> lk(g_status_mu);
+    UINT32 ms = 0, us = 0;
+    auto mit = g_pkg_status_machine.find(mkey);
+    if (mit != g_pkg_status_machine.end()) ms = mit->second;
+    auto uit = g_pkg_status_user.find(ukey);
+    if (uit != g_pkg_status_user.end()) us = uit->second;
+    *packageStatus = ms | us;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_UpdatePackageStatus(const WCHAR *packageFullName, UINT32 packageStatus)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string key = to_lower_ascii(full);
+    {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        g_pkg_status_machine[key] = packageStatus;
+    }
+    g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_UpdatePackageStatusForUser(void *userSid, const WCHAR *packageFullName,
+                                                 UINT32 packageStatus)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::vector<BYTE> usid;
+    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::string k = user_status_key(usid, to_lower_ascii(full));
+    {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        g_pkg_status_user[k] = packageStatus;
+    }
+    g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_RemovePackageStatus(const WCHAR *packageFullName)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string key = to_lower_ascii(full);
+    {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        g_pkg_status_machine.erase(key);
+    }
+    g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_RemovePackageStatusForUser(void *userSid, const WCHAR *packageFullName)
+{
+    SaveLastError save_le;
+    DWORD err = 0;
+    std::vector<BYTE> usid;
+    if (userSid && !probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::string k = user_status_key(usid, to_lower_ascii(full));
+    {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        g_pkg_status_user.erase(k);
+    }
+    g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_IncrementPackageStatusVersion(void)
+{
+    SaveLastError save_le;
+    g_pkg_status_version.fetch_add(1, std::memory_order_relaxed);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetAppModelVersion(UINT32 *version)
+{
+    SaveLastError save_le;
+    if (!version) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(version, sizeof(UINT32))) return ERROR_NOACCESS;
+    *version = g_appmodel_version.load(std::memory_order_relaxed);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_InvalidateAppModelVersionCache(void)
+{
+    SaveLastError save_le;
+    g_appmodel_version.fetch_add(1, std::memory_order_relaxed);
+    return ERROR_SUCCESS;
+}
+
+/* --- 5E. Package Info/Install/Volume/Roots/MultiUser (8) --- */
+
+static WINAPI LONG tt_OpenPackageInfoByFullNameForUser(void *userSid, const WCHAR *packageFullName,
+                                                       UINT32 reserved, void **packageInfoReference)
+{
+    SaveLastError save_le;
+    if (userSid) {
+        DWORD err = 0;
+        std::vector<BYTE> usid;
+        if (!probe_sid_copy(userSid, usid, &err)) return (LONG)err;
+    }
+    return open_package_info_impl(packageFullName, reserved, packageInfoReference);
+}
+
+static WINAPI LONG tt_GetPackageInstallTime(const WCHAR *packageFullName, UINT64 *installTime)
+{
+    SaveLastError save_le;
+    if (!installTime) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(installTime, sizeof(UINT64))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string path;
+    if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    UINT64 ft = ((UINT64)ts.tv_sec + 11644473600ull) * 10000000ull + (UINT64)(ts.tv_nsec / 100);
+    *installTime = ft;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetPackageOSMaxVersionTested(const WCHAR *packageFullName, UINT64 *targetOsVersion)
+{
+    SaveLastError save_le;
+    if (!targetOsVersion) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(targetOsVersion, sizeof(UINT64))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string path;
+    if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
+    *targetOsVersion = 0x000A00004A650000ull; /* 10.0.19045.0 */
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_CouldMultiUserAppsBehaviorBePossibleForPackage(const WCHAR *packageFullName,
+                                                                     BOOL *isPossible)
+{
+    SaveLastError save_le;
+    if (!isPossible) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(isPossible, sizeof(BOOL))) return ERROR_NOACCESS;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+    *isPossible = FALSE;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetPackagePathOnVolume(const WCHAR *packageFullName, UINT32 volumeKey,
+                                             UINT32 *pathLength, WCHAR *path)
+{
+    SaveLastError save_le;
+    (void)volumeKey;
+    if (!pathLength) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+
+    std::u16string inst;
+    if (!reg_get_installed_path(full, inst)) return ERROR_NOT_FOUND_KB2;
+    return give_wstr(inst, pathLength, path);
+}
+
+static WINAPI LONG tt_GetPackageVolumeSisPath(UINT32 volumeKey, UINT32 *pathLength, WCHAR *path)
+{
+    SaveLastError save_le;
+    if (!pathLength) return ERROR_INVALID_PARAMETER;
+    if (volumeKey > 1u) return ERROR_NOT_FOUND_KB2;
+    return give_wstr(u"C:\\Program Files\\WindowsApps", pathLength, path);
+}
+
+static WINAPI LONG tt_SaveAlternatePackageRootPath(const WCHAR *rootPath, UINT32 flags)
+{
+    SaveLastError save_le;
+    (void)flags;
+    DWORD err = 0;
+    std::u16string root;
+    if (!probe_copy_wstr(rootPath, root, 4096, &err)) return (LONG)err;
+    if (root.empty()) return ERROR_INVALID_PARAMETER;
+
+    std::lock_guard<std::mutex> lk(g_status_mu);
+    for (const auto &r : g_alt_pkg_roots) {
+        if (eq_ascii_ci(r, root)) return ERROR_SUCCESS;
+    }
+    if (g_alt_pkg_roots.size() >= 64u) return (LONG)ERROR_OUTOFMEMORY_KB2;
+    g_alt_pkg_roots.push_back(std::move(root));
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_GetAlternatePackageRoots(UINT32 *bufferLength, WCHAR *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    std::u16string joined;
+    {
+        std::lock_guard<std::mutex> lk(g_status_mu);
+        for (size_t i = 0; i < g_alt_pkg_roots.size(); i++) {
+            if (i > 0) joined += u';';
+            joined += g_alt_pkg_roots[i];
+        }
+    }
+    return give_wstr(joined, bufferLength, buffer);
+}
+
+/* --- 5F. Folders & Metadata Paths (9) --- */
+
+static LONG state_folder_unavailable(HANDLE hState, WCHAR *path, UINT32 *len)
+{
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!path && *len > 0) return ERROR_INVALID_PARAMETER;
+    if (!hState) return ERROR_INVALID_HANDLE;
+    return APPMODEL_ERROR_NO_PACKAGE_KB2;
+}
+
+static WINAPI LONG tt_GetAppDataFolder(HANDLE hState, WCHAR *path, UINT32 *len)
+{
+    SaveLastError save_le;
+    return state_folder_unavailable(hState, path, len);
+}
+
+static WINAPI LONG tt_GetPublisherRootFolder(HANDLE hState, WCHAR *path, UINT32 *len)
+{
+    SaveLastError save_le;
+    return state_folder_unavailable(hState, path, len);
+}
+
+static WINAPI LONG tt_GetPublisherCacheFolder(HANDLE hState, const WCHAR *subFolder,
+                                              WCHAR *path, UINT32 *len)
+{
+    SaveLastError save_le;
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!path && *len > 0) return ERROR_INVALID_PARAMETER;
+    if (subFolder) {
+        DWORD err = 0;
+        std::u16string sub;
+        if (!probe_copy_wstr(subFolder, sub, 260, &err)) return (LONG)err;
+    }
+    if (!hState) return ERROR_INVALID_HANDLE;
+    return APPMODEL_ERROR_NO_PACKAGE_KB2;
+}
+
+static WINAPI LONG tt_GetSharedLocalFolder(HANDLE hState, WCHAR *path, UINT32 *len)
+{
+    SaveLastError save_le;
+    return state_folder_unavailable(hState, path, len);
+}
+
+static WINAPI LONG tt_GetSystemAppDataFolder(HANDLE hState, WCHAR *path, UINT32 *len)
+{
+    SaveLastError save_le;
+    return state_folder_unavailable(hState, path, len);
+}
+
+static WINAPI LONG tt_GetSystemAppDataKey(HANDLE hPackage, HKEY *phKey, void *reserved1, void *reserved2)
+{
+    SaveLastError save_le;
+    (void)reserved1; (void)reserved2;
+    if (!phKey) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(phKey, sizeof(HKEY))) return ERROR_NOACCESS;
+    *phKey = nullptr;
+    if (!hPackage) return ERROR_INVALID_HANDLE;
+    return APPMODEL_ERROR_NO_PACKAGE_KB2;
+}
+
+static WINAPI LONG tt_GetSystemMetadataPath(UINT32 *bufferLength, WCHAR *buffer)
+{
+    SaveLastError save_le;
+    return give_wstr(u"C:\\ProgramData\\Microsoft\\Windows\\AppRepository", bufferLength, buffer);
+}
+
+static WINAPI LONG tt_GetSystemMetadataPathForPackage(const WCHAR *packageFullName,
+                                                      UINT32 *bufferLength, WCHAR *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string full;
+    if (!probe_copy_wstr(packageFullName, full, PKG_FULL_MAX_KB2, &err)) return (LONG)err;
+    ParsedFullName parsed;
+    if (!parse_full_name(full, parsed)) return ERROR_INVALID_PARAMETER;
+    std::u16string p = u"C:\\ProgramData\\Microsoft\\Windows\\AppRepository\\Packages\\" + full;
+    return give_wstr(p, bufferLength, buffer);
+}
+
+static WINAPI LONG tt_GetSystemMetadataPathForPackageFamily(const WCHAR *packageFamilyName,
+                                                            UINT32 *bufferLength, WCHAR *buffer)
+{
+    SaveLastError save_le;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string fam;
+    if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
+    std::u16string n, p;
+    if (!parse_family_name(fam, n, p)) return ERROR_INVALID_PARAMETER;
+    std::u16string path = u"C:\\ProgramData\\Microsoft\\Windows\\AppRepository\\Families\\" + fam;
+    return give_wstr(path, bufferLength, buffer);
+}
+
+/* --- 5G. ProductId & PackageSid Conversions (8) --- */
+
+static WINAPI LONG tt_PackageSidFromFamilyName(const WCHAR *packageFamilyName,
+                                               UINT32 *sidLength, void *sid)
+{
+    SaveLastError save_le;
+    if (!sidLength) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string fam;
+    if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
+    std::u16string n, p;
+    if (!parse_family_name(fam, n, p)) return ERROR_INVALID_PARAMETER;
+
+    BYTE raw[40];
+    if (!derive_ac_sid_bytes(fam, raw)) return ERROR_INVALID_PARAMETER;
+    return give_bytes(raw, sizeof(raw), sidLength, sid);
+}
+
+static WINAPI LONG tt_ProductIdFromPackageFamilyName(const WCHAR *packageFamilyName,
+                                                     UINT32 *productIdLength, WCHAR *productId)
+{
+    SaveLastError save_le;
+    if (!productIdLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(productIdLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!productId && *productIdLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string fam;
+    if (!probe_copy_wstr(packageFamilyName, fam, PKG_FAM_MAX_KB2, &err)) return (LONG)err;
+    std::u16string n, p;
+    if (!parse_family_name(fam, n, p)) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static LONG from_product_id_wstr(const WCHAR *productId, UINT32 *len, WCHAR *buf)
+{
+    if (!len) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(len, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!buf && *len > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string pid;
+    if (!probe_copy_wstr(productId, pid, 128, &err)) return (LONG)err;
+    if (pid.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static WINAPI LONG tt_PackageFamilyNameFromProductId(const WCHAR *productId,
+                                                     UINT32 *packageFamilyNameLength,
+                                                     WCHAR *packageFamilyName)
+{
+    SaveLastError save_le;
+    return from_product_id_wstr(productId, packageFamilyNameLength, packageFamilyName);
+}
+
+static WINAPI LONG tt_PackageFullNameFromProductId(const WCHAR *productId,
+                                                   UINT32 *packageFullNameLength,
+                                                   WCHAR *packageFullName)
+{
+    SaveLastError save_le;
+    return from_product_id_wstr(productId, packageFullNameLength, packageFullName);
+}
+
+static WINAPI LONG tt_PackageRelativeApplicationIdFromProductId(const WCHAR *productId,
+                                                                UINT32 *praidLength,
+                                                                WCHAR *praid)
+{
+    SaveLastError save_le;
+    return from_product_id_wstr(productId, praidLength, praid);
+}
+
+static WINAPI LONG tt_ApplicationUserModelIdFromProductId(const WCHAR *productId,
+                                                          UINT32 *aumidLength,
+                                                          WCHAR *aumid)
+{
+    SaveLastError save_le;
+    return from_product_id_wstr(productId, aumidLength, aumid);
+}
+
+static WINAPI LONG tt_PackageIdFromProductId(const WCHAR *productId, UINT32 flags,
+                                             UINT32 *bufferLength, BYTE *buffer)
+{
+    SaveLastError save_le;
+    (void)flags;
+    if (!bufferLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(bufferLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!buffer && *bufferLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string pid;
+    if (!probe_copy_wstr(productId, pid, 128, &err)) return (LONG)err;
+    if (pid.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_FOUND_KB2;
+}
+
+static WINAPI LONG tt_PackageSidFromProductId(const WCHAR *productId,
+                                              UINT32 *sidLength, void *sid)
+{
+    SaveLastError save_le;
+    if (!sidLength) return ERROR_INVALID_PARAMETER;
+    if (!probe_write(sidLength, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!sid && *sidLength > 0) return ERROR_INVALID_PARAMETER;
+    DWORD err = 0;
+    std::u16string pid;
+    if (!probe_copy_wstr(productId, pid, 128, &err)) return (LONG)err;
+    if (pid.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_FOUND_KB2;
+}
+
+/* ============================================================================
+ * Export Registration (108 exact KB-2 kernelbase-only exports)
+ * ============================================================================ */
+
+TT_EXPORTS("kernelbase", kernelbase_appmodel_ext,
+    /* Documented AppModel / Packaging (23) */
+    TT_X(ClosePackageInfo),
+    TT_X(FindPackagesByPackageFamily),
+    TT_X(FormatApplicationUserModelId),
+    TT_X(GetAppContainerAce),
+    TT_X(GetAppContainerNamedObjectPath),
+    TT_X(GetApplicationUserModelId),
+    TT_X(GetApplicationUserModelIdFromToken),
+    TT_X(GetPackageApplicationIds),
+    TT_X(GetPackageFamilyNameFromToken),
+    TT_X(GetPackageFullNameFromToken),
+    TT_X(GetPackageId),
+    TT_X(GetPackageInfo),
+    TT_X(GetStagedPackageOrigin),
+    TT_X(GetStagedPackagePathByFullName),
+    TT_X(OpenPackageInfoByFullName),
+    TT_X(PackageFamilyNameFromFullName),
+    TT_X(PackageNameAndPublisherIdFromFamilyName),
+    TT_X(ParseApplicationUserModelId),
+    TT_X(VerifyApplicationUserModelId),
+    TT_X(VerifyPackageFamilyName),
+    TT_X(VerifyPackageFullName),
+    TT_X(VerifyPackageId),
+    TT_X(VerifyPackageRelativeApplicationId),
+    /* AppContainer (7) */
+    TT_X(AppContainerDeriveSidFromMoniker),
+    TT_X(AppContainerFreeMemory),
+    TT_X(AppContainerLookupDisplayNameMrtReference),
+    TT_X(AppContainerLookupMoniker),
+    TT_X(AppContainerRegisterSid),
+    TT_X(AppContainerUnregisterSid),
+    TT_X(CreateAppContainerToken),
+    /* AppX (13) */
+    TT_X(AppXFreeMemory),
+    TT_X(AppXGetApplicationData),
+    TT_X(AppXGetDevelopmentMode),
+    TT_X(AppXGetOSMaxVersionTested),
+    TT_X(AppXGetOSMinVersion),
+    TT_X(AppXGetPackageCapabilities),
+    TT_X(AppXGetPackageSid),
+    TT_X(AppXLookupDisplayName),
+    TT_X(AppXLookupMoniker),
+    TT_X(AppXPostSuccessExtension),
+    TT_X(AppXPreCreationExtension),
+    TT_X(AppXReleaseAppXContext),
+    TT_X(AppXUpdatePackageCapabilities),
+    /* PSM (11) */
+    TT_X(PsmCreateKey),
+    TT_X(PsmCreateKeyWithDynamicId),
+    TT_X(PsmEqualApplication),
+    TT_X(PsmEqualPackage),
+    TT_X(PsmGetApplicationNameFromKey),
+    TT_X(PsmGetKeyFromProcess),
+    TT_X(PsmGetKeyFromToken),
+    TT_X(PsmGetPackageFullNameFromKey),
+    TT_X(PsmIsChildKey),
+    TT_X(PsmIsDynamicKey),
+    TT_X(PsmIsValidKey),
+    /* Package Context / Status / Folder / ProductId (54) */
+    TT_X(ApplicationUserModelIdFromProductId),
+    TT_X(CouldMultiUserAppsBehaviorBePossibleForPackage),
+    TT_X(GetAlternatePackageRoots),
+    TT_X(GetAppDataFolder),
+    TT_X(GetAppModelVersion),
+    TT_X(GetCurrentPackageApplicationContext),
+    TT_X(GetCurrentPackageApplicationResourcesContext),
+    TT_X(GetCurrentPackageContext),
+    TT_X(GetCurrentPackageResourcesContext),
+    TT_X(GetCurrentPackageSecurityContext),
+    TT_X(GetCurrentTargetPlatformContext),
+    TT_X(GetEffectivePackageStatusForUser),
+    TT_X(GetPackageApplicationContext),
+    TT_X(GetPackageApplicationProperty),
+    TT_X(GetPackageApplicationPropertyString),
+    TT_X(GetPackageApplicationResourcesContext),
+    TT_X(GetPackageContext),
+    TT_X(GetPackageInstallTime),
+    TT_X(GetPackageOSMaxVersionTested),
+    TT_X(GetPackagePathOnVolume),
+    TT_X(GetPackageProperty),
+    TT_X(GetPackagePropertyString),
+    TT_X(GetPackageResourcesContext),
+    TT_X(GetPackageResourcesProperty),
+    TT_X(GetPackageSecurityContext),
+    TT_X(GetPackageSecurityProperty),
+    TT_X(GetPackageStatus),
+    TT_X(GetPackageStatusForUser),
+    TT_X(GetPackageTargetPlatformProperty),
+    TT_X(GetPackageVolumeSisPath),
+    TT_X(GetPublisherCacheFolder),
+    TT_X(GetPublisherRootFolder),
+    TT_X(GetSharedLocalFolder),
+    TT_X(GetSystemAppDataFolder),
+    TT_X(GetSystemAppDataKey),
+    TT_X(GetSystemMetadataPath),
+    TT_X(GetSystemMetadataPathForPackage),
+    TT_X(GetSystemMetadataPathForPackageFamily),
+    TT_X(GetTargetPlatformContext),
+    TT_X(IncrementPackageStatusVersion),
+    TT_X(InvalidateAppModelVersionCache),
+    TT_X(OpenPackageInfoByFullNameForUser),
+    TT_X(PackageFamilyNameFromProductId),
+    TT_X(PackageFullNameFromProductId),
+    TT_X(PackageIdFromProductId),
+    TT_X(PackageRelativeApplicationIdFromProductId),
+    TT_X(PackageSidFromFamilyName),
+    TT_X(PackageSidFromProductId),
+    TT_X(ProductIdFromPackageFamilyName),
+    TT_X(RemovePackageStatus),
+    TT_X(RemovePackageStatusForUser),
+    TT_X(SaveAlternatePackageRootPath),
+    TT_X(UpdatePackageStatus),
+    TT_X(UpdatePackageStatusForUser))
