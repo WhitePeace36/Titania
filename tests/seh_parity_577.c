@@ -109,6 +109,15 @@ static void test_soft_ints(void)
     static const unsigned char int2c[] = { 0xCD, 0x2C, 0xC3 };
     run(int2c, sizeof int2c, 0);
     CHECK(nev == 1); CHECKX(ev[0].code, 0xC0000420u); CHECKX(ev[0].addr, P16); CHECKX(ev[0].ip, P16); CHECKX(ev[0].n, 0);
+    /* with prefixes the addresses count from the instruction's CD byte (bug: from its first prefix) */
+    static const unsigned char pfx2c[] = { 0xF3, 0xCD, 0x2C, 0xC3 };
+    run(pfx2c, sizeof pfx2c, 0);
+    CHECK(nev == 1); CHECKX(ev[0].code, 0xC0000420u); CHECKX(ev[0].addr, P16 + 1); CHECKX(ev[0].ip, P16 + 1);
+    static const unsigned char pfx2d[] = { 0x31, 0xC0, 0x66, 0x66, 0xCD, 0x2D, 0x90, 0x90, 0xC3 };   /* xor eax, eax; 66 66 int 2d */
+    resume = 0;
+    run(pfx2d, sizeof pfx2d, 0);
+    CHECK(nev == 1); CHECKX(ev[0].code, 0x80000003u); CHECKX(ev[0].addr, P16 + 4 + 3); CHECKX(ev[0].ip, P16 + 4 + 2);
+    resume = (ULONG_PTR)page;
     /* any other "int n" a program may not use: an access violation { 0, -1 } at the instruction */
     static const unsigned char ints[] = { 0x01, 0x02, 0x05, 0x20, 0x2F, 0x30, 0xFF,
 #ifdef _WIN64   /* (the 32-bit runtime has no system call interception: there int 0x80 is still Linux's) */
@@ -220,13 +229,18 @@ static void test_other_traps(void)
     run(bound, sizeof bound, 0);
     CHECK(nev == 1); CHECKX(ev[0].code, 0xC000008Cu); CHECKX(ev[0].n, 0); CHECKX(ev[0].ip, P16 + 9); CHECKX(ev[0].addr, P16 + 9);
 #endif
-    /* #AC: an unaligned read with EFLAGS.AC set raises nothing, Windows does not check alignment in user mode
-     * (bug: SIGBUS, an access violation) */
+    /* #AC: an unaligned read with EFLAGS.AC set. 64-bit Windows: one exception per thread, AC in its context, the
+     * read goes through after it and a second one raises nothing; 32-bit code: none at all (Wine's ntdll exception
+     * tests; they do not pin the code, nor does this). Bug: SIGBUS, an access violation each time. */
     static const unsigned char ac[] = { 0x9C, 0x81, 0x0C, 0x24, 0, 0, 4, 0, 0x9D,          /* pushf; or [sp], AC; popf */
                                         0x8B, 0x44, 0x24, 0x01,                            /* +9 mov eax, [sp + 1] */
                                         0x9C, 0x81, 0x24, 0x24, 0xFF, 0xFF, 0xFB, 0xFF, 0x9D, 0xC3 };
     resume = 0;
     run(ac, sizeof ac, 0);
+#ifdef _WIN64
+    CHECK(nev == 1); CHECKX(ev[0].ip, P16 + 9); CHECKX(ev[0].addr, P16 + 9); CHECKX(ev[0].n, 0); CHECK(ev[0].efl & 0x40000);
+    run(ac, sizeof ac, 0);
+#endif
     CHECK(nev == 0);
 }
 

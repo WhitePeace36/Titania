@@ -988,7 +988,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ucontext_t *uc = (ucontext_t *)ucv;
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t pc = (uintptr_t)g[REG_EIP];
-    /* #AC: Windows does not enable alignment checks for user mode; the flag goes off, the access runs again (seh.cpp) */
+    /* #AC: no exception for 32-bit code on Windows (Wine's test: 0; 64-bit code gets one, seh.cpp): the flag goes off,
+     * the access runs again */
     if (sig == SIGBUS && si->si_code == BUS_ADRALN && (g[REG_EFL] & 0x40000)) { g[REG_EFL] &= ~(greg_t)0x40000; return; }
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
      * memory faults only so SIGABRT is never swallowed by siglongjmp */
@@ -1177,7 +1178,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             rec->ExceptionInformation[0] = 0;
             rec->ExceptionInformation[1] = ~(ULONG_PTR)0;
             /* int 2c / int 2d (seh_diag.h): 32-bit code on 64-bit Windows, every debug service raises */
-            if (g[REG_TRAPNO] == 13 && tt_soft_int_decode((unsigned long)g[REG_ERR], (uint32_t)g[REG_EAX], false, &soft)) {
+            if (g[REG_TRAPNO] == 13 && tt_soft_int_decode((unsigned long)g[REG_ERR], (uint32_t)g[REG_EAX], false, (const uint8_t *)pc, &soft)) {
                 rec->ExceptionCode = soft.code;
                 rec->NumberParameters = soft.nparams;
                 rec->ExceptionInformation[0] = soft.nparams ? ff->ctx.Eax : 0;
@@ -1189,9 +1190,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                 rec->NumberParameters = 0;
                 rec->ExceptionInformation[1] = 0;
             }
-        } else if (si->si_code == SI_KERNEL && (g[REG_TRAPNO] == 4 || g[REG_TRAPNO] == 5) && !vm && !overflow_return) {
+        } else if (DWORD of_br = si->si_code == SI_KERNEL && !vm && !overflow_return ? tt_trap_of_br((long)g[REG_TRAPNO], (const uint8_t *)pc) : 0) {
             /* into (#OF, a trap: reported one byte back) and bound (#BR) are SIGSEGV on Linux (bug: access violations) */
-            rec->ExceptionCode = g[REG_TRAPNO] == 4 ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW */ : 0xC000008Cu /* STATUS_ARRAY_BOUNDS_EXCEEDED */;
+            rec->ExceptionCode = of_br;
             rec->NumberParameters = 0;
             rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
             if (g[REG_TRAPNO] == 4) rec->ExceptionAddress = (void *)(pc - 1);

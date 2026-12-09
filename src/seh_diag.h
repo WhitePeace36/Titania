@@ -324,16 +324,38 @@ static inline bool tt_trap_single_step(int si_code, long trapno)
  *    (2 bytes on: continuing runs that byte, with a debugger attached it would be skipped). In 64-bit code the
  *    print and symbol services (rax 1, 3, 4, 5) raise nothing and go on 3 bytes on; 32-bit code on 64-bit Windows
  *    gets the breakpoint for every value.
+ * The offsets count from the instruction's CD byte: prefixes before it (66, F3 ...) are skipped by a fault-safe
+ * scan from pc, the faulting instruction's start.
  * int 29 (__fastfail) and int 2e (a system call) are the handlers' own; any other n stays the access violation. */
 struct tt_soft_int { DWORD code; DWORD nparams; int addr_off, ip_off; bool skip; };
-static inline bool tt_soft_int_decode(unsigned long err, uint64_t ax, bool code64, tt_soft_int *o)
+static inline bool tt_soft_int_decode(unsigned long err, uint64_t ax, bool code64, const uint8_t *pc, tt_soft_int *o)
 {
     if ((err & 7) != 2) return false;
-    if (err >> 3 == 0x2C) { *o = { 0xC0000420u /* STATUS_ASSERTION_FAILURE */, 0, 0, 0, false }; return true; }
-    if (err >> 3 != 0x2D) return false;
-    if (code64 && (ax == 1 || ax == 3 || ax == 4 || ax == 5)) *o = { 0, 0, 0, 3, true };
+    if (err >> 3 == 0x2C) *o = { 0xC0000420u /* STATUS_ASSERTION_FAILURE */, 0, 0, 0, false };
+    else if (err >> 3 != 0x2D) return false;
+    else if (code64 && (ax == 1 || ax == 3 || ax == 4 || ax == 5)) *o = { 0, 0, 0, 3, true };
     else *o = { 0x80000003u /* STATUS_BREAKPOINT */, 1, 3, 2, false };
-    return true;
+    /* the instruction must be there: a SIGSEGV the kernel forces without a trap carries the thread's last trap
+     * number and error code */
+    uint8_t b, v;
+    for (int n = 0; n < 14 && tt_peek_u8(pc + n, &b); n++)
+        if (b == 0xCD) {
+            if (!tt_peek_u8(pc + n + 1, &v) || v != (err >> 3)) return false;
+            o->addr_off += n; o->ip_off += n;
+            return true;
+        }
+    return false;
+}
+/* #OF and #BR, SIGSEGV with the trap number on Linux: Windows' code, or 0 when the instruction is not there (the
+ * stale trap number of a forced signal, above). pc: after "into" / "int 4" (a trap), at "bound" (a fault; 32-bit
+ * code only: in 64-bit code 62 is the EVEX prefix and nothing raises #BR). */
+static inline DWORD tt_trap_of_br(long trapno, const uint8_t *pc)
+{
+    uint8_t a, b;
+    if (trapno == 4 && tt_peek_u8(pc - 1, &b) && (b == 0xCE || (b == 0x04 && tt_peek_u8(pc - 2, &a) && a == 0xCD)))
+        return 0xC0000095u;   /* STATUS_INTEGER_OVERFLOW */
+    if (!TT_64 && trapno == 5 && tt_peek_u8(pc, &b) && b == 0x62) return 0xC000008Cu;   /* STATUS_ARRAY_BOUNDS_EXCEEDED */
+    return 0;
 }
 
 /* A #GP with error code 0 at pc: is the instruction there one that only ring 0 may execute? Windows raises

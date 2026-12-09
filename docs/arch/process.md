@@ -305,8 +305,10 @@ A complete x64 SEH implementation:
   bytes on, context 2 bytes on, one parameter rax; in 64-bit code rax 1/3/4/5 raise nothing), `int 2c`
   STATUS_ASSERTION_FAILURE, `int 29` fast fail, `int 2e` a system call, any other `int n` and #GP/#SS/#NP an
   access violation { 0, -1 }; #OF STATUS_INTEGER_OVERFLOW, #BR STATUS_ARRAY_BOUNDS_EXCEEDED; #AC
-  raises nothing (EFLAGS.AC goes off and the access runs, Windows has no user-mode alignment checks; the 32-bit
-  runtime does not intercept `int 0x80`). Not decoded: #DE is always a divide by zero (32-bit Windows tells an overflowing
+  (an unaligned access with EFLAGS.AC): in 64-bit code the thread's first one is dispatched once with AC in the
+  context (STATUS_DATATYPE_MISALIGNMENT, the code assumed), every later one and the runtime's own code just run
+  with AC cleared (Windows keeps AC in the program's flags, not done); 32-bit code: none, as on Windows. The
+  32-bit runtime does not intercept `int 0x80`. Not decoded: #DE is always a divide by zero (32-bit Windows tells an overflowing
   idiv apart), an x87/SSE denormal operand comes as underflow, a bad LOCK prefix as illegal instruction.
 - A handler's "continue execution" goes through ntdll's `NtContinue` stub (as `KiUserExceptionDispatcher`), so
   a program that rewrote the stub sees it.

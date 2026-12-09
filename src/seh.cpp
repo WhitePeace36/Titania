@@ -2022,13 +2022,20 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
     DWORD64 pc = uc->uc_mcontext.gregs[REG_RIP];
-    /* #AC: an unaligned access with EFLAGS.AC set. Windows does not enable alignment checks for user mode: the
-     * access goes through. So the flag goes off and the instruction runs again (the runtime's own code under a
-     * program's AC, this handler included, comes here too). */
-    if (sig == SIGBUS && si->si_code == BUS_ADRALN && (uc->uc_mcontext.gregs[REG_EFL] & 0x40000)) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }
+    /* #AC: an unaligned access with EFLAGS.AC set. 64-bit Windows raises one exception for it, the context with AC,
+     * and lets every later unaligned access of the thread through (Wine's ntdll exception tests, test_exceptions'
+     * align_check: 1 exception, where Wine has 0). So: the first one in the program's code is dispatched (below);
+     * for every other one (the retry after the handler, the runtime's own code under a program's AC) the flag
+     * goes off and the instruction runs again. Not as there: the program's pushf shows AC cleared after that.
+     * A signal handler starts with the interrupted code's AC: off, before this one reads unaligned itself. */
+    bool ac = sig == SIGBUS && si->si_code == BUS_ADRALN && (uc->uc_mcontext.gregs[REG_EFL] & 0x40000);
+    if (uc->uc_mcontext.gregs[REG_EFL] & 0x40000) __builtin_ia32_writeeflags_u64(__builtin_ia32_readeflags_u64() & ~0x40000ull);
+    static __thread bool ac_reported;
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    if (ac && (ac_reported || tt_unwind_guard || host_exec_code(pc))) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
      * memory faults only so SIGABRT is never swallowed by siglongjmp */
-    { extern __thread sigjmp_buf *tt_unwind_guard; if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1); }
+    if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1);
     /* Re-entrancy guard (SA_NODEFER is set): checked before tt_vm_fault/lookup_entry/host chain so a
      * secondary fault during fatal crash logging never takes locks or enters Windows SEH dispatch. */
     if (in_fatal_crash) {
@@ -2138,6 +2145,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             known = true;
     }
     if (!pe_thread || !known) {
+        if (ac) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }   /* not the program's code: above */
         if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
             if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]))) return;
@@ -2201,7 +2209,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     tt_soft_int soft = {};
     bool soft_int = sig == SIGSEGV && si->si_code == SI_KERNEL && uc->uc_mcontext.gregs[REG_TRAPNO] == 13
         && tt_soft_int_decode((unsigned long)uc->uc_mcontext.gregs[REG_ERR], (uint64_t)uc->uc_mcontext.gregs[REG_RAX],
-                              (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) != 0x23u, &soft);
+                              (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) != 0x23u, (const uint8_t *)pc, &soft);
     if (soft_int && soft.skip) { uc->uc_mcontext.gregs[REG_RIP] = (greg_t)(pc + (DWORD64)soft.ip_off); return; }
     /* Topic 525: a hand-mapped copy of an x64 builtin's system32 file jumped through a sentinel slot in .data
      * (#GP with error code 0): fill the copy's table on the host syscall stack outside the signal handler. */
@@ -2336,13 +2344,20 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                     rec->NumberParameters = 0;
                     rec->ExceptionInformation[1] = 0;
                 }
-            } else if (si->si_code == SI_KERNEL && (trapno == 4 || trapno == 5) && !vm && !overflow_return) {
+            } else if (DWORD of_br = si->si_code == SI_KERNEL && !vm && !overflow_return ? tt_trap_of_br((long)trapno, (const uint8_t *)pc) : 0) {
                 /* #OF ("int 4"; into in 32-bit code) and #BR (bound) are SIGSEGV on Linux: Windows' codes, no
                  * parameters. The overflow is a trap: reported one byte back, as the kernel there backs it up. */
-                rec->ExceptionCode = trapno == 4 ? 0xC0000095 /* STATUS_INTEGER_OVERFLOW */ : 0xC000008C /* STATUS_ARRAY_BOUNDS_EXCEEDED */;
+                rec->ExceptionCode = of_br;
                 rec->NumberParameters = 0;
                 rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
-                if (trapno == 4) rec->ExceptionAddress = (void *)(pc - 1);
+                if (trapno == 4) rec->ExceptionAddress = (void *)(pc - 1);   /* (assumed: Wine's tests do not pin it) */
+            } else if (ac) {
+                /* the thread's one alignment exception (above). STATUS_DATATYPE_MISALIGNMENT is assumed: Wine's test
+                 * pins the count and the context's AC, not the code */
+                ac_reported = true;
+                rec->ExceptionCode = 0x80000002;
+                rec->NumberParameters = 0;
+                rec->ExceptionInformation[0] = rec->ExceptionInformation[1] = 0;
             }
         }
         break;
@@ -2391,8 +2406,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * ever until the stack was used up, here the program gets the exception. The trap flag goes off as Windows'
      * KiDispatchException clears it (the CONTEXT keeps the program's flags without it): with it the dispatcher, or the
      * callback, would single-step itself (bug: with a callback a "pushfq; or TF; popfq" recursed in the callback until
-     * the stack was gone). r11 = the flags, as on the system call paths. */
-    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x100;
+     * the stack was gone). r11 = the flags, as on the system call paths. (AC: the CONTEXT keeps it, the dispatcher
+     * is the runtime's code and reads unaligned.) */
+    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40100;
     uc->uc_mcontext.gregs[REG_R11] = uc->uc_mcontext.gregs[REG_EFL];
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
