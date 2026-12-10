@@ -1945,6 +1945,7 @@ run "runtime_av_605 (Topic 605: 14 runtime AV & RIP=0 fixes across crypt32, secu
 run "guardrail_burndown_608 (Topic 608 guardrail burndown: GlobalLock bounds, NULL-GUID WINAPI exports, live file symlink RO-clear fallback, CreateFileMapping tt_fd_fill & INI hex parse)" "GUARDRAIL_BURNDOWN_608 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania guardrail_burndown_608.exe
 run "text_msi_wmi_609 (Topic 609 conformance crashes: dwrite NumberSubst/BitmapRenderTarget/FontFaceFromHdc/singular GDI layout, riched20 EM_GETOLEINTERFACE/IRichEditOle/TOM/txtsrv, msi empty DB & CA SEH, wbemprox IClientSecurity/semi-sync/LocalTime/namespaces)" "TEXT_MSI_WMI_609 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania text_msi_wmi_609.exe
 run "guardrail_burndown_613 (Topic 613 guardrail burndown Wave 2: ddraw/marshal/wic NULL-GUID exports, UTF-16 case folding, webservices WS_WSZ_TYPE repeating/union)" "GUARDRAIL_BURNDOWN_613 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania guardrail_burndown_613.exe
+run "shell_ui_611 (Topic 611 conformance crash fixes: ItemDialog, TaskbarList, NamespaceTreeControl, AutoComplete, ExplorerBrowser, ShellDispatch, ShellView/CDefView/NewMenu, OpenFileName)" "SHELL_UI_611 OK" env WAYLAND_DISPLAY=titania-none-$$ DBUS_SESSION_BUS_ADDRESS= PIPEWIRE_REMOTE=titania-no-such-server ../titania shell_ui_611.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
