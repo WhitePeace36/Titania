@@ -197,7 +197,7 @@ static void wdtp_marshal_w(ULONG *flags, ULONG real_flags, WireWrite &ww, tt::IU
 {
     (void)flags;
     if (ww.failed) return;
-    if (!unk) { ww.fail(RPC_X_NULL_REF_POINTER); return; }
+    if (!unk) return;   /* Windows writes nothing and raises nothing for a null interface (ole32:usrmarshal.c:705-708) */
     IStream_ *st = tt_create_memory_stream();
     if (!st) { ww.fail(RPC_X_NO_MEMORY); return; }
     HRESULT hr = api<marshal_t>("ole32", "CoMarshalInterface")(st, iid, unk, real_flags & 0xFFFF, nullptr, 0 /* MSHLFLAGS_NORMAL */);
