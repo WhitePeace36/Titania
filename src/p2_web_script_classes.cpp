@@ -5252,6 +5252,12 @@ struct IServiceProvider_ : IUnknown {
     virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) = 0;
 };
 
+struct IActiveScriptSiteWindow_ : IUnknown {
+    virtual HRESULT WINAPI GetWindow(HWND *phwnd) = 0;
+    virtual HRESULT WINAPI EnableModeless(BOOL fEnable) = 0;
+};
+TT_GUID(IID_IActiveScriptSiteWindow_, 0xD10F6761, 0x83E9, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+
 struct IDispatchEx_ : IDispatch {
     virtual HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) = 0;
     virtual HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
@@ -7754,13 +7760,63 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                 }
                 return script_raise_error(st, sc, src, true, desc, true, help, help_ctx);
             }
-            /* Call foo(...) or bare sub call "foo arg1, arg2" */
+            /* Call foo(...) or Call foo (Sub invocation: DISPATCH_METHOD, pvarRes = NULL) */
             if (rest.size() > 5 && script_ieq(rest.substr(0, 5), u"call ")) {
-                VARIANT tmp;
-                tt_VariantInit(&tmp);
-                HRESULT hr = script_eval_expr(scope, st, rest.substr(5), &tmp, depth + 1);
-                tt_VariantClear(&tmp);
-                if (FAILED(hr)) return hr;
+                std::u16string ce = script_trim(rest.substr(5));
+                bool handled_call = false;
+                if (!ce.empty() && script_is_ident_start(ce[0])) {
+                    size_t sp = 0;
+                    while (sp < ce.size() && script_is_ident_char(ce[sp])) sp++;
+                    std::u16string nm = ce.substr(0, sp);
+                    std::u16string tail = script_trim(ce.substr(sp));
+                    if (tail.empty()) {
+                        bool host_found = false;
+                        std::vector<VARIANT> no_args;
+                        HRESULT hr = script_invoke_host_global(st, nm, no_args, nullptr, &host_found);
+                        if (host_found) {
+                            if (FAILED(hr)) return hr;
+                            handled_call = true;
+                        }
+                    } else if (tail.size() >= 2 && tail.front() == '(' && tail.back() == ')') {
+                        int pd = 0; char16_t q = 0; bool closes_at_end = true;
+                        for (size_t k = 0; k + 1 < tail.size(); k++) {
+                            if (q) { if (tail[k] == q) q = 0; continue; }
+                            if (tail[k] == '"') { q = '"'; continue; }
+                            if (tail[k] == '(') pd++;
+                            else if (tail[k] == ')' && --pd == 0) { closes_at_end = false; break; }
+                        }
+                        if (closes_at_end) {
+                            std::vector<VARIANT> args;
+                            std::u16string inner = script_trim(tail.substr(1, tail.size() - 2));
+                            if (!inner.empty()) {
+                                std::vector<std::u16string> ra;
+                                script_split_top(inner, ',', ra);
+                                for (const auto &a : ra) {
+                                    VARIANT av;
+                                    tt_VariantInit(&av);
+                                    auto ta = script_trim(a);
+                                    if (ta.empty()) { av.vt = VT_ERROR; av.scode = (HRESULT)0x80020004; }
+                                    else script_eval_expr(scope, st, ta, &av, depth + 1);
+                                    args.push_back(av);
+                                }
+                            }
+                            bool host_found = false;
+                            HRESULT hr = script_invoke_host_global(st, nm, args, nullptr, &host_found);
+                            for (auto &a : args) tt_VariantClear(&a);
+                            if (host_found) {
+                                if (FAILED(hr)) return hr;
+                                handled_call = true;
+                            }
+                        }
+                    }
+                }
+                if (!handled_call) {
+                    VARIANT tmp;
+                    tt_VariantInit(&tmp);
+                    HRESULT hr = script_eval_expr(scope, st, ce, &tmp, depth + 1);
+                    tt_VariantClear(&tmp);
+                    if (FAILED(hr)) return hr;
+                }
                 continue;
             }
             /* Assignment: [Set] name[()] = expr  or  [Set] obj.prop = expr */
@@ -7805,7 +7861,8 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                 size_t dot = lhs.find_last_of(u'.');
                 bool is_member_lhs = false;
                 std::u16string base_expr, pnm;
-                if (dot != std::u16string::npos && dot > 0 && dot + 1 < lhs.size()) {
+                if (dot != std::u16string::npos && dot > 0 && dot + 1 < lhs.size() &&
+                    lhs[dot - 1] != u' ' && lhs[dot - 1] != u'\t') {
                     base_expr = script_trim(lhs.substr(0, dot));
                     pnm = script_trim(lhs.substr(dot + 1));
                     bool valid_pnm = !pnm.empty() && script_is_ident_start(pnm[0]);
@@ -7876,7 +7933,8 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                         std::u16string prop_e = tdot != std::u16string::npos ? script_trim(target.substr(tdot + 1)) : target;
                         bool valid_p = !prop_e.empty() && script_is_ident_start(prop_e[0]);
                         for (char16_t c : prop_e) if (!script_is_ident_char(c)) { valid_p = false; break; }
-                        if (valid_p && (tdot == std::u16string::npos || is_valid_member_base(base_e))) {
+                        if (valid_p && (tdot == std::u16string::npos ||
+                                        (tdot > 0 && target[tdot - 1] != u' ' && target[tdot - 1] != u'\t' && is_valid_member_base(base_e)))) {
                             VARIANT vv;
                             tt_VariantInit(&vv);
                             HRESULT hr = script_eval_expr(scope, st, rhs, &vv, depth + 1);
@@ -9749,8 +9807,39 @@ class ScriptControlObj final : public IScriptControl_ {
     };
 
     class ScriptControlSiteObj final : public IActiveScriptSite_ {
+        struct ServiceProviderTearOff final : public IServiceProvider_ {
+            ScriptControlSiteObj *p_;
+            explicit ServiceProviderTearOff(ScriptControlSiteObj *p) : p_(p) {}
+            HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+            ULONG WINAPI AddRef() override { return p_->AddRef(); }
+            ULONG WINAPI Release() override { return p_->Release(); }
+            HRESULT WINAPI QueryService(const GUID &, const GUID &, void **ppv) override
+            {
+                if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+                *ppv = nullptr;
+                return E_NOINTERFACE;
+            }
+        };
+        struct SiteWindowTearOff final : public IActiveScriptSiteWindow_ {
+            ScriptControlSiteObj *p_;
+            explicit SiteWindowTearOff(ScriptControlSiteObj *p) : p_(p) {}
+            HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+            ULONG WINAPI AddRef() override { return p_->AddRef(); }
+            ULONG WINAPI Release() override { return p_->Release(); }
+            HRESULT WINAPI GetWindow(HWND *phwnd) override
+            {
+                if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER;
+                *phwnd = p_->hwnd_;
+                return S_OK;
+            }
+            HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
+        };
         LONG refs_ = 1;
+        HWND hwnd_ = nullptr;
+        ServiceProviderTearOff sp_to_{ this };
+        SiteWindowTearOff win_to_{ this };
     public:
+        explicit ScriptControlSiteObj(HWND hwnd) : hwnd_(hwnd) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             HRESULT hr = S_OK;
@@ -9758,6 +9847,12 @@ class ScriptControlObj final : public IScriptControl_ {
             if (!probe_qi_args(riid, out, &hr)) return hr;
             if (*riid == IID_IUnknown || *riid == IID_IActiveScriptSite_) {
                 AddRef(); *out = static_cast<IActiveScriptSite_ *>(this); return S_OK;
+            }
+            if (*riid == IID_IServiceProvider_) {
+                AddRef(); *out = static_cast<IServiceProvider_ *>(&sp_to_); return S_OK;
+            }
+            if (*riid == IID_IActiveScriptSiteWindow_) {
+                AddRef(); *out = static_cast<IActiveScriptSiteWindow_ *>(&win_to_); return S_OK;
             }
             return E_NOINTERFACE;
         }
@@ -9781,7 +9876,7 @@ class ScriptControlObj final : public IScriptControl_ {
             return E_NOTIMPL;
         }
         HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) override { return S_OK; }
-        HRESULT WINAPI OnStateChange(LONG) override { return S_OK; }
+        HRESULT WINAPI OnStateChange(LONG) override { return E_NOTIMPL; }
         HRESULT WINAPI OnScriptError(IUnknown *) override { return S_OK; }
         HRESULT WINAPI OnEnterScript() override { return S_OK; }
         HRESULT WINAPI OnLeaveScript() override { return S_OK; }
@@ -9924,13 +10019,17 @@ public:
         if (FAILED(hr) || !eng) return (HRESULT)0x800A017Cu;
 
         bool safe_sub = false;
-        pthread_mutex_lock(&mu_); safe_sub = (safe_subset_ != VARIANT_FALSE); pthread_mutex_unlock(&mu_);
+        HWND site_hwnd = nullptr;
+        pthread_mutex_lock(&mu_);
+        safe_sub = (safe_subset_ != VARIANT_FALSE);
+        site_hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(site_hwnd_));
+        pthread_mutex_unlock(&mu_);
         IObjectSafety_ *os = nullptr;
         if (SUCCEEDED(eng->QueryInterface(IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
             os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 1u, safe_sub ? 1u : 0u);
             os->Release();
         }
-        auto *site = new (std::nothrow) ScriptControlSiteObj();
+        auto *site = new (std::nothrow) ScriptControlSiteObj(site_hwnd);
         if (!site) { eng->Close(); eng->Release(); return E_OUTOFMEMORY; }
         hr = eng->SetScriptSite(site);
         site->Release();

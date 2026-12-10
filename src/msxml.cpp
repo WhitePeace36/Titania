@@ -107,6 +107,7 @@ DOM_IID(IID_Node, 0x2933bf80); DOM_IID(IID_Document, 0x2933bf81); DOM_IID(IID_No
 DOM_IID(IID_CharacterData, 0x2933bf84); DOM_IID(IID_Attribute, 0x2933bf85); DOM_IID(IID_Element, 0x2933bf86); DOM_IID(IID_Text, 0x2933bf87);
 DOM_IID(IID_Comment, 0x2933bf88); DOM_IID(IID_PI, 0x2933bf89); DOM_IID(IID_CDATA, 0x2933bf8a);
 DOM_IID(IID_DocumentType, 0x2933bf8b); DOM_IID(IID_IXMLDOMNotation, 0x2933bf8c); DOM_IID(IID_IXMLDOMEntity, 0x2933bf8d);
+DOM_IID(IID_EntityRef, 0x2933bf8e);
 DOM_IID(IID_Implementation, 0x2933bf8f);
 DOM_IID(IID_Document2, 0x2933bf95); DOM_IID(IID_Document3, 0x2933bf96);
 MSX_GUID(IID_Fragment, 0x3efaa413, 0x272f, 0x11d2, 0x83, 0x6f, 0x00, 0x00, 0xf8, 0x7a, 0x77, 0x82);
@@ -180,6 +181,7 @@ struct IXMLDOMComment : IXMLDOMCharacterData {};
 struct IXMLDOMCDATASection : IXMLDOMText {};
 struct IXMLDOMProcessingInstruction : IXMLDOMNode { M get_target(BSTR *) = 0; M get_data(BSTR *) = 0; M put_data(BSTR) = 0; };
 struct IXMLDOMDocumentFragment : IXMLDOMNode {};
+struct IXMLDOMEntityReference : IXMLDOMNode {};
 struct IXMLDOMNodeList : IDispatch { M get_item(LONG, IXMLDOMNode **) = 0; M get_length(LONG *) = 0; M nextNode(IXMLDOMNode **) = 0; M reset() = 0; M get__newEnum(IUnknown **) = 0; };
 struct IXMLDOMSelection : IXMLDOMNodeList {
     M get_expr(BSTR *) = 0; M put_expr(BSTR) = 0; M get_context(IXMLDOMNode **) = 0; M putref_context(IXMLDOMNode *) = 0; M peekNode(IXMLDOMNode **) = 0;
@@ -1411,6 +1413,7 @@ struct PI : NodeImpl<IXMLDOMProcessingInstruction> {
     HRESULT WINAPI put_data(BSTR d) override { LOCK; xmlNodeSetContent(node, X(utf8(d))); return S_OK; }
 };
 struct Fragment : NodeImpl<IXMLDOMDocumentFragment> { using NodeImpl::NodeImpl; bool supports(const GUID &i) override { return same(i, IID_Fragment); } };
+struct EntityRef : NodeImpl<IXMLDOMEntityReference> { using NodeImpl::NodeImpl; bool supports(const GUID &i) override { return same(i, IID_EntityRef); } };
 struct PlainNode : NodeImpl<IXMLDOMNode> { using NodeImpl::NodeImpl; bool supports(const GUID &) override { return false; } };
 struct Attribute : NodeImpl<IXMLDOMAttribute> {
     using NodeImpl::NodeImpl;
@@ -1564,6 +1567,7 @@ IXMLDOMNode *wrap(xmlNodePtr n, Document *doc)
     case XML_COMMENT_NODE: return new Comment(n, doc);
     case XML_PI_NODE: return new PI(n, doc);
     case XML_DOCUMENT_FRAG_NODE: return new Fragment(n, doc);
+    case XML_ENTITY_REF_NODE: return new (std::nothrow) EntityRef(n, doc);
     case XML_DTD_NODE: return create_doctype_node(n, doc);
     case XML_DOCUMENT_NODE: doc->AddRef(); return doc;
     default: return new PlainNode(n, doc);

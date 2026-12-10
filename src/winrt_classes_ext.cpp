@@ -10076,8 +10076,8 @@ struct IStringable_uri_ : tt::IInspectable {
 
 class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
     LONG refs_ = 1;
-    std::u16string raw_, abs_, scheme_, user_, pass_, host_, domain_, path_, ext_, query_, frag_;
-    int32_t port_ = 0;
+    std::u16string raw_, abs_, disp_, scheme_, user_, pass_, host_, domain_, path_, ext_, query_, frag_;
+    int32_t port_ = -1;
 
     struct CanonTearOff final : IUriRuntimeClassWithAbsoluteCanonical_ {
         UriRuntimeClassImpl *outer = nullptr;
@@ -10103,21 +10103,46 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
     } str_;
 
     static bool is_alpha(char16_t c) { return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z'); }
+    static bool is_digit(char16_t c) { return c >= u'0' && c <= u'9'; }
+    static bool is_hex(char16_t c) { return is_digit(c) || (c >= u'a' && c <= u'f') || (c >= u'A' && c <= u'F'); }
     static char16_t to_lower(char16_t c) { return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c; }
 
     bool parse(const std::u16string &raw_in)
     {
         if (raw_in.empty()) return false;
-        raw_ = raw_in;
-        std::u16string in = raw_in;
+        std::u16string in;
+        in.reserve(raw_in.size());
+        for (char16_t c : raw_in) {
+            if (c != u'\t' && c != u'\r' && c != u'\n') in.push_back(c);
+        }
+        if (in.empty()) return false;
+        raw_ = in;
+        port_ = -1;
+
         size_t colon = in.find(u':');
-        if (colon == std::u16string::npos || colon == 0 || !is_alpha(in[0])) return false;
+        if (colon == std::u16string::npos || colon == 0) return false;
+        if (!is_alpha(in[0]) && !is_digit(in[0])) return false;
+
+        /* Implicit file scheme for single drive letter (e.g. "a:", "a:/", "a:b/c") */
+        if (colon == 1 && is_alpha(in[0])) {
+            scheme_ = u"file";
+            path_ = u"/" + in;
+            abs_ = u"file:///" + in;
+            disp_ = abs_;
+            size_t last_slash = path_.rfind(u'/');
+            size_t dot = path_.rfind(u'.');
+            if (dot != std::u16string::npos && (last_slash == std::u16string::npos || dot > last_slash))
+                ext_ = path_.substr(dot);
+            return true;
+        }
+
         scheme_.clear();
         for (size_t i = 0; i < colon; i++) {
             char16_t c = in[i];
-            if (!is_alpha(c) && !(c >= u'0' && c <= u'9') && c != u'+' && c != u'-' && c != u'.') return false;
+            if (!is_alpha(c) && !is_digit(c) && c != u'+' && c != u'-' && c != u'.') return false;
             scheme_.push_back(to_lower(c));
         }
+        const bool is_known = (scheme_ == u"http" || scheme_ == u"https" || scheme_ == u"ftp" || scheme_ == u"telnet");
         if (scheme_ == u"file") {
             for (auto &c : in) if (c == u'\\') c = u'/';
         }
@@ -10129,63 +10154,137 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
         size_t end_path = (qmark != std::u16string::npos && qmark < end_no_frag) ? qmark : end_no_frag;
         if (qmark != std::u16string::npos && qmark < end_no_frag) query_ = in.substr(qmark, end_no_frag - qmark);
 
+        /* Reject malformed percent-encoding (e.g. %z, %2z) on known schemes */
+        if (is_known) {
+            for (size_t i = p; i < end_path; i++) {
+                if (in[i] == u'%') {
+                    if (i + 2 >= end_path || !is_hex(in[i + 1]) || !is_hex(in[i + 2])) return false;
+                    i += 2;
+                }
+            }
+        }
+
         bool has_auth = (p + 1 < end_path && in[p] == u'/' && in[p + 1] == u'/');
+        bool has_user_colon = false;
+        bool has_explicit_port = false;
         if (has_auth) {
             p += 2;
             size_t slash = in.find(u'/', p);
             size_t auth_end = (slash != std::u16string::npos && slash < end_path) ? slash : end_path;
             std::u16string auth = in.substr(p, auth_end - p);
+            /* Reject query/at ambiguity like http://u:p?a@ */
+            if (is_known && auth_end == end_path && qmark != std::u16string::npos && query_.find(u'@') != std::u16string::npos &&
+                auth.find(u':') != std::u16string::npos && auth.find(u'@') == std::u16string::npos)
+                return false;
             size_t at = auth.rfind(u'@');
             std::u16string hostport = auth;
             if (at != std::u16string::npos) {
                 std::u16string ui = auth.substr(0, at);
                 hostport = auth.substr(at + 1);
                 size_t uc = ui.find(u':');
-                if (uc != std::u16string::npos) { user_ = ui.substr(0, uc); pass_ = ui.substr(uc + 1); }
-                else user_ = ui;
+                if (uc != std::u16string::npos) {
+                    has_user_colon = true;
+                    user_ = ui.substr(0, uc);
+                    pass_ = ui.substr(uc + 1);
+                } else {
+                    user_ = ui;
+                }
             }
-            size_t pc = hostport.rfind(u':');
-            if (pc != std::u16string::npos && hostport.find(u']') == std::u16string::npos) {
-                host_ = hostport.substr(0, pc);
-                std::u16string ps = hostport.substr(pc + 1);
-                int32_t pv = 0;
-                for (char16_t c : ps) if (c >= u'0' && c <= u'9' && pv < 65536) pv = pv * 10 + (int32_t)(c - u'0');
-                port_ = pv;
+            if (!hostport.empty() && hostport[0] == u'[') {
+                size_t rb = hostport.find(u']');
+                if (rb == std::u16string::npos) return false;
+                std::u16string v6 = hostport.substr(1, rb - 1);
+                if (v6.find(u':') == std::u16string::npos || v6.find(u'%') != std::u16string::npos) return false;
+                host_ = v6;
+                if (rb + 1 < hostport.size()) {
+                    if (hostport[rb + 1] != u':') return false;
+                    std::u16string ps = hostport.substr(rb + 2);
+                    if (!ps.empty()) {
+                        int32_t pv = 0;
+                        for (char16_t c : ps) {
+                            if (!is_digit(c)) return false;
+                            pv = pv * 10 + (int32_t)(c - u'0');
+                            if (pv > 65535) return false;
+                        }
+                        port_ = pv;
+                        has_explicit_port = true;
+                    }
+                }
             } else {
-                host_ = hostport;
+                size_t pc = hostport.rfind(u':');
+                if (pc != std::u16string::npos) {
+                    std::u16string ps = hostport.substr(pc + 1);
+                    if (ps.empty()) {
+                        if (is_known) {
+                            host_ = hostport.substr(0, pc);
+                        } else {
+                            host_ = hostport;
+                        }
+                    } else {
+                        bool all_dig = true;
+                        int32_t pv = 0;
+                        for (char16_t c : ps) {
+                            if (!is_digit(c)) { all_dig = false; break; }
+                            pv = pv * 10 + (int32_t)(c - u'0');
+                            if (pv > 65535) { all_dig = false; break; }
+                        }
+                        if (!all_dig) {
+                            if (is_known) return false;
+                            host_ = hostport;
+                        } else {
+                            host_ = hostport.substr(0, pc);
+                            port_ = pv;
+                            has_explicit_port = true;
+                        }
+                    }
+                } else {
+                    host_ = hostport;
+                }
             }
             for (auto &c : host_) c = to_lower(c);
             path_ = (auth_end < end_path) ? in.substr(auth_end, end_path - auth_end) : std::u16string(u"/");
         } else {
             path_ = in.substr(p, end_path - p);
         }
-        if (port_ == 0) {
-            if (scheme_ == u"http") port_ = 80;
-            else if (scheme_ == u"https") port_ = 443;
-            else if (scheme_ == u"ftp") port_ = 21;
-        }
-        domain_ = host_;
+        int32_t def_port_val = (scheme_ == u"http") ? 80 : (scheme_ == u"https") ? 443 : (scheme_ == u"ftp") ? 21 : (scheme_ == u"telnet") ? 23 : -1;
+        if (!has_explicit_port) port_ = def_port_val;
+        domain_ = (host_.find(u'.') != std::u16string::npos && host_.find(u':') == std::u16string::npos) ? host_ : (host_.find(u'.') != std::u16string::npos ? host_ : std::u16string());
         size_t last_slash = path_.rfind(u'/');
         size_t dot = path_.rfind(u'.');
         if (dot != std::u16string::npos && (last_slash == std::u16string::npos || dot > last_slash))
             ext_ = path_.substr(dot);
 
-        abs_ = scheme_ + u":";
-        if (has_auth) {
-            abs_ += u"//";
-            if (!user_.empty()) {
-                abs_ += user_;
-                if (!pass_.empty()) { abs_ += u":"; abs_ += pass_; }
-                abs_ += u"@";
+        auto build_uri = [&](bool include_userinfo) -> std::u16string {
+            std::u16string out = scheme_ + u":";
+            if (has_auth) {
+                out += u"//";
+                if (include_userinfo && (!user_.empty() || !pass_.empty())) {
+                    out += user_;
+                    if (has_user_colon) { out += u":"; out += pass_; }
+                    out += u"@";
+                }
+                if (host_.find(u':') != std::u16string::npos && !host_.empty() && host_.back() != u':') {
+                    out += u"[" + host_ + u"]";
+                } else {
+                    out += host_;
+                }
+                bool omit_port = !has_explicit_port || (def_port_val >= 0 && port_ == def_port_val);
+                if (!omit_port && port_ >= 0) {
+                    char pbuf[16]; snprintf(pbuf, sizeof(pbuf), ":%d", port_);
+                    for (const char *q = pbuf; *q; q++) out.push_back((char16_t)*q);
+                }
             }
-            abs_ += host_;
-            bool def_port = (scheme_ == u"http" && port_ == 80) || (scheme_ == u"https" && port_ == 443) || (scheme_ == u"ftp" && port_ == 21) || port_ == 0;
-            if (!def_port) {
-                char pbuf[16]; snprintf(pbuf, sizeof(pbuf), ":%d", port_);
-                for (const char *q = pbuf; *q; q++) abs_.push_back((char16_t)*q);
-            }
+            out += path_ + query_ + frag_;
+            return out;
+        };
+
+        if (!has_auth && (scheme_ == u"http" || scheme_ == u"https" || scheme_ == u"ftp")) {
+            abs_.clear();
+            disp_ = build_uri(false);
+        } else {
+            abs_ = build_uri(true);
+            disp_ = build_uri(!(scheme_ == u"http" || scheme_ == u"https" || scheme_ == u"ftp"));
         }
-        abs_ += path_ + query_ + frag_;
         return true;
     }
 
@@ -10223,7 +10322,7 @@ public:
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Uri", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI get_AbsoluteUri(HSTRING *v) override { return make_hstring_u16_out(abs_, v); }
-    HRESULT WINAPI get_DisplayUri(HSTRING *v) override { return make_hstring_u16_out(abs_, v); }
+    HRESULT WINAPI get_DisplayUri(HSTRING *v) override { return make_hstring_u16_out(disp_, v); }
     HRESULT WINAPI get_Domain(HSTRING *v) override { return make_hstring_u16_out(domain_, v); }
     HRESULT WINAPI get_Extension(HSTRING *v) override { return make_hstring_u16_out(ext_, v); }
     HRESULT WINAPI get_Fragment(HSTRING *v) override { return make_hstring_u16_out(frag_, v); }
@@ -10235,7 +10334,7 @@ public:
     HRESULT WINAPI get_RawUri(HSTRING *v) override { return make_hstring_u16_out(raw_, v); }
     HRESULT WINAPI get_SchemeName(HSTRING *v) override { return make_hstring_u16_out(scheme_, v); }
     HRESULT WINAPI get_UserName(HSTRING *v) override { return make_hstring_u16_out(user_, v); }
-    HRESULT WINAPI get_Port(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = port_; return S_OK; }
+    HRESULT WINAPI get_Port(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; if (port_ < 0) { *v = 0; return S_FALSE; } *v = port_; return S_OK; }
     HRESULT WINAPI get_Suspicious(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0; return S_OK; }
     HRESULT WINAPI Equals(IUriRuntimeClass_ *other, uint8_t *v) override
     {

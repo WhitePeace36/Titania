@@ -3247,12 +3247,8 @@ public:
         if (old) old->Release();
     }
 
-    HRESULT load_from_stream(IUnknown *pStm)
+    HRESULT parse_xml_bytes(const std::string &xml)
     {
-        if (!probe_com_obj(pStm, 3)) return E_INVALIDARG;
-        std::string xml;
-        HRESULT hr = read_stream_capped(pStm, &xml, kMaxXmlBytes);
-        if (hr < 0) return hr;
         xmlDocPtr doc = xmlReadMemory(xml.data(), (int)xml.size(), "document.xml", nullptr,
                                       XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_NONET | XML_PARSE_NOBLANKS);
         if (!doc) return E_FAIL;
@@ -3274,6 +3270,15 @@ public:
         }
         if (old) old->Release();
         return new_root ? S_OK : E_FAIL;
+    }
+
+    HRESULT load_from_stream(IUnknown *pStm)
+    {
+        if (!probe_com_obj(pStm, 3)) return E_INVALIDARG;
+        std::string xml;
+        HRESULT hr = read_stream_capped(pStm, &xml, kMaxXmlBytes);
+        if (hr < 0) return hr;
+        return parse_xml_bytes(xml);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3421,9 +3426,49 @@ public:
     {
         std::u16string s;
         if (!safe_read_wstr(p, &s)) return E_INVALIDARG;
-        ScopedLock lk(&mu_);
-        url_ = std::move(s);
-        return S_OK;
+        {
+            ScopedLock lk(&mu_);
+            url_ = s;
+        }
+        if (s.empty()) {
+            reset_doc();
+            return S_OK;
+        }
+        std::u16string fpath = s;
+        auto starts_ci = [](const std::u16string &a, const char16_t *pref, size_t n) {
+            if (a.size() < n) return false;
+            for (size_t i = 0; i < n; i++) {
+                char16_t c = a[i];
+                if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+                if (c != pref[i]) return false;
+            }
+            return true;
+        };
+        if (starts_ci(fpath, u"file:///", 8)) {
+            fpath = fpath.substr(8);
+            for (char16_t &c : fpath) if (c == u'/') c = u'\\';
+        } else if (starts_ci(fpath, u"file://", 7)) {
+            fpath = fpath.substr(7);
+            for (char16_t &c : fpath) if (c == u'/') c = u'\\';
+        }
+        auto create_f = api_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+        auto gfs = api_fn<DWORD (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetFileSize");
+        auto read_f = api_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+        auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        if (!create_f || !gfs || !read_f || !close_h) return E_FAIL;
+        HANDLE hf = create_f(reinterpret_cast<const WCHAR *>(fpath.c_str()), 0x80000000u /* GENERIC_READ */,
+                             1u /* FILE_SHARE_READ */, nullptr, 3u /* OPEN_EXISTING */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (hf == (HANDLE)(LONG_PTR)-1) return (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */;
+        DWORD hi = 0;
+        DWORD lo = gfs(hf, &hi);
+        if (hi != 0 || lo > kMaxXmlBytes) { close_h(hf); return E_OUTOFMEMORY; }
+        std::string xml(lo, '\0');
+        DWORD got = 0;
+        BOOL ok = (lo == 0) ? TRUE : read_f(hf, xml.data(), lo, &got, nullptr);
+        close_h(hf);
+        if (!ok) return E_FAIL;
+        xml.resize(got);
+        return parse_xml_bytes(xml);
     }
     HRESULT WINAPI get_mimeType(BSTR *p) override
     {
