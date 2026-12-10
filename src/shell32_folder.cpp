@@ -91,7 +91,7 @@ static const Virtual virtuals[] = {
     { &CLSID_Libraries_, &KF_Libraries_, -1, u"Libraries", VIRT, nullptr, false },
     { &CLSID_Network_, &KF_Network_, 0x12, u"Network", VIRT | SFGAO_HASSUBFOLDER, nullptr, false },
     { &CLSID_Internet_, &KF_Internet_, 0x01, u"Internet Explorer", SFGAO_CANLINK | SFGAO_HASPROPSHEET, nullptr, false },
-    { &CLSID_ControlPanel_, &KF_ControlPanel_, 0x03, u"Control Panel", SFGAO_CANLINK | SFGAO_FOLDER, &CLSID_MyComputer_, false },
+    { &CLSID_ControlPanel_, &KF_ControlPanel_, 0x03, u"Control Panel", SFGAO_CANLINK | SFGAO_FOLDER | SFGAO_HASSUBFOLDER, &CLSID_MyComputer_, false },
     { &CLSID_Printers_, &KF_Printers_, 0x04, u"Printers", VIRT, &CLSID_ControlPanel_, false },
     { &CLSID_Connections_, &KF_Connections_, 0x31, u"Network Connections", VIRT, &CLSID_ControlPanel_, false },
 };
@@ -431,6 +431,8 @@ wstr last_name(const Loc &l, const void *pidl, DWORD shgdn)
 {
     const uint8_t *last = last_item(pidl);
     Item it = last ? decode(last) : Item();
+    if ((shgdn & (SHGDN_FORPARSING | 0x4000 /* SHGDN_FORADDRESSBAR */)) == (SHGDN_FORPARSING | 0x4000) && it.type == Item::Reg)
+        shgdn = SHGDN_INFOLDER;
     if (shgdn & SHGDN_FORPARSING) {
         if ((shgdn & SHGDN_INFOLDER) && it.type == Item::File) return it.name;
         if ((shgdn & SHGDN_INFOLDER) && it.type == Item::Reg) return guid_text(it.guid);
@@ -506,6 +508,20 @@ DWORD attributes(const Loc &l, DWORD wanted)
         if (l.path.size() > 4 && !icmp(l.path.substr(l.path.size() - 4), W(u".lnk"))) a |= SFGAO_LINK;
     }
     return a;
+}
+
+/* what GetAttributesOf / ParseDisplayName answer for the bits asked: nothing for nothing, and for items that have (or
+ * could have) a bit asked for, also the cheap ones nobody asked about */
+static DWORD answer(const Loc &l, DWORD asked)
+{
+    DWORD a = attributes(l, asked);
+    if (!asked) return 0;
+    if (l.kind == Ns::Computer) return a;
+    if (l.kind != Ns::Fs) return a & asked;
+    if (!(asked & (a | SFGAO_LINK | SFGAO_READONLY | SFGAO_STREAM))) return 0;
+    if (asked & (SFGAO_CANDELETE | SFGAO_CANMOVE)) asked |= SFGAO_CANDELETE | SFGAO_CANMOVE;
+    return a & (asked | SFGAO_CANCOPY | SFGAO_CANLINK | SFGAO_STORAGE | SFGAO_HASPROPSHEET | SFGAO_DROPTARGET | SFGAO_STORAGEANCESTOR |
+                SFGAO_FILESYSANCESTOR | SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_STREAM);
 }
 
 /* ------------------------------------------------------------------ parsing names */
@@ -613,6 +629,19 @@ static HRESULT parse_shell_url(const wstr &rest, void *pbc, Pidl &out)
     return parse_path(e == wstr::npos ? path : join(path, rest.substr(e + 1)), pbc, out);
 }
 
+/* a name the desktop parses: backslashes only, no empty, "." or ".." component, no "c:name" */
+static bool plain_path(const wstr &p)
+{
+    if (p.find(u'/') != wstr::npos || (is_drive(p) && p.size() > 2 && p[2] != u'\\')) return false;
+    for (size_t s = is_unc(p) ? 2 : 0; s < p.size();) {
+        size_t e = p.find(u'\\', s);
+        wstr c = p.substr(s, e == wstr::npos ? e : e - s);
+        if (c.empty() || c == W(u".") || c == W(u"..")) return false;
+        s = e == wstr::npos ? p.size() : e + 1;
+    }
+    return true;
+}
+
 HRESULT parse_absolute(const wstr &name, void *pbc, Pidl &out)
 {
     if (name.empty()) { out = pidl_for_virtual(CLSID_MyComputer_); return S_OK; }
@@ -625,6 +654,7 @@ HRESULT parse_absolute(const wstr &name, void *pbc, Pidl &out)
         if (!fn || fn(name.c_str(), b.data(), &n, 0) != S_OK) return E_INVALIDARG;
         return parse_path(b.data(), pbc, out);
     }
+    if (!plain_path(name)) return E_INVALIDARG;
     wstr p = name;
     if (is_drive(p) || is_unc(p)) return parse_path(full_path(p), pbc, out);
     return parse_path(full_path(join(desktop_dir(), p)), pbc, out);
@@ -760,8 +790,8 @@ public:
         }
         if (hr >= 0 && rel.empty()) hr = E_INVALIDARG;
         if (hr < 0) return hr;
-        if (eaten && tt_mem_writable(eaten, sizeof(*eaten))) *eaten = (ULONG)name.size();
-        if (attrs && tt_mem_writable(attrs, sizeof(*attrs)) && *attrs) *attrs &= attributes(child(rel.data()), *attrs);
+        (void)eaten;   /* Windows leaves it alone */
+        if (attrs && tt_mem_writable(attrs, sizeof(*attrs)) && *attrs) *attrs = answer(child(rel.data()), *attrs);
         *ppidl = pidl_dup(rel);
         return *ppidl ? S_OK : E_OUTOFMEMORY;
     }
@@ -805,12 +835,7 @@ public:
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
         Pidl full = pidl_concat(abs_, pidl);
         if (l.kind == Ns::Virtual && !find_virtual(l.guid)) return bind_registered(l.guid, full, riid, out);
-        if (l.kind == Ns::Fs) {
-            DWORD fa = file_attrs(l.path);
-            if (fa == NO_ATTRS && l.path.size() > 3) return last_error() == 3 ? HR_PATH_NOT_FOUND : HR_FILE_NOT_FOUND;
-            if (fa != NO_ATTRS && !(fa & A_DIR)) return HR_PATH_NOT_FOUND;   /* a file is no folder */
-        }
-        (void)pbc;
+        (void)pbc;   /* no check for the file itself: Windows binds to files and to what is gone too */
         auto *f = new ShellFolderImpl(std::move(full));
         HRESULT hr = f->QueryInterface(riid, out);
         f->Release();
@@ -855,15 +880,21 @@ public:
     {
         if (!inout || !tt_mem_writable(inout, sizeof(*inout))) return E_INVALIDARG;
         if (n && !valid_array(n, pidls)) return E_INVALIDARG;
-        DWORD want = *inout ? *inout : ~0u, all = ~0u;
-        if (!n) all = attributes(loc_, want);
+        DWORD want = *inout, all = ~0u;
+        if (!n) all = loc_.kind == Ns::Computer ? attributes(loc_, want) & want & ~SFGAO_CANLINK : attributes(loc_, want) & want;
         for (UINT i = 0; i < n; i++) {
             Loc l = child(pidls[i]);
-            if (l.kind == Ns::Invalid) return E_INVALIDARG;
+            if (l.kind == Ns::Invalid || (loc_.kind == Ns::Computer && pidl_size(pidls[i]) <= 2)) return E_INVALIDARG;
             if ((want & SFGAO_VALIDATE) && l.kind == Ns::Fs && file_attrs(l.path) == NO_ATTRS) return HR_FILE_NOT_FOUND;
-            all &= attributes(l, want);
+            all &= n == 1 ? answer(l, want) : attributes(l, want);
         }
-        *inout = *inout ? *inout & all : all;
+        if (n > 1) {
+            /* several items: what can be done with all of them */
+            const DWORD change = SFGAO_CANMOVE | SFGAO_CANRENAME | SFGAO_CANDELETE;
+            all &= SFGAO_CANCOPY | SFGAO_CANLINK | SFGAO_HASPROPSHEET | SFGAO_DROPTARGET | SFGAO_FILESYSTEM | (want & change ? change : 0) |
+                   (want == ~0u ? 0 : want & (SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSANCESTOR));
+        }
+        *inout = all;
         return S_OK;
     }
 
@@ -871,7 +902,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
-        if (!n || !valid_array(n, pidls)) return E_INVALIDARG;
+        if (n ? !valid_array(n, pidls) : riid != IID_IContextMenu_) return E_INVALIDARG;
         if (riid == IID_IContextMenu_ || riid == IID_IContextMenu2_) return context_menu(hwnd, n, pidls, riid, out);
         if (riid == IID_IDataObject_s32) {
             auto fn = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void **, tt::IUnknown *, const GUID *, void **);
@@ -1071,6 +1102,7 @@ HRESULT WINAPI ShellFolderPersist::GetClassID(GUID *clsid)
 }
 HRESULT WINAPI ShellFolderPersist::Initialize(const void *pidl)
 {
+    if (!pidl && owner_->loc_.kind == Ns::Desktop) return S_OK;   /* its place is fixed */
     Pidl p = pidl_copy(pidl);
     if (p.empty()) return E_INVALIDARG;
     Loc l = walk(Loc(), p.data());

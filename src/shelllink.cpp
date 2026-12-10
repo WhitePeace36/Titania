@@ -551,8 +551,7 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
     close(h);
     if (!o->parse(buf.data(), buf.size())) return E_FAIL;
     tt::ScopedLock g(o->lock);
-    o->cur_file = full_path(name);
-    if (o->cur_file.empty()) o->cur_file = name;
+    o->cur_file = name;   /* as given: GetCurFile answers just this */
     (void)mode;
     return S_OK;
 }
@@ -578,7 +577,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
     if (!ok) return HR_WIN32(err ? err : 112 /* ERROR_DISK_FULL */);
     {
         tt::ScopedLock g(o->lock);
-        if (remember || !name) { o->cur_file = target; o->dirty = false; }
+        if (remember || !name) { if (name) o->cur_file = name; o->dirty = false; }
     }
     tt_shortcuts_changed(target.c_str());
     set_error(0);

@@ -771,13 +771,11 @@ public:
         return S_FALSE;
     }
     HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumShellItems_s32 **ppenum) override
+    HRESULT WINAPI Clone(IEnumShellItems_s32 **ppenum) override   /* not on Windows either */
     {
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
-        auto *c = new EnumShellItemsImpl(items_);
-        c->idx_ = idx_;
-        *ppenum = c;
-        return S_OK;
+        *ppenum = nullptr;
+        return E_NOTIMPL;
     }
 };
 
@@ -828,7 +826,7 @@ public:
     {
         if (!ppsi || !tt_mem_writable(ppsi, sizeof(*ppsi))) return E_POINTER;
         *ppsi = nullptr;
-        if (idx >= items_.size()) return E_INVALIDARG;
+        if (idx >= items_.size()) return E_FAIL;
         *ppsi = items_[idx];
         if (*ppsi) (*ppsi)->AddRef();
         return S_OK;

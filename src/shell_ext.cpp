@@ -1060,7 +1060,8 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     tt_window *w = tt_window_get(h);
     if (!w) {   /* no object of this process: the desktop has one all the same */
         auto is_window = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
-        if (!is_window || !is_window(h)) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+        auto desktop = TT_BUILTIN_FN("user32", GetDesktopWindow, HWND);
+        if ((!desktop || h != desktop()) && (!is_window || !is_window(h))) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
     }
 
     tt::IUnknown *store = nullptr;
@@ -1148,7 +1149,43 @@ static WINAPI HRESULT tt_SHGetDesktopFolder(void **out) { return tt_shell32_get_
 SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
 SHELL_NOTIMPL(SHOpenWithDialog, HWND h, const void *info)
 SHELL_NOTIMPL(SHCreateAssociationRegistration, const GUID *iid, void **out)
-SHELL_NOTIMPL(SHGetStockIconInfo, int id, UINT flags, void *info)
+/* SHGetStockIconInfo: the icons come from the system's own (message box) icons and the file type icons */
+struct stock_icon_info { DWORD size; HANDLE icon; int sys_index, index; WCHAR path[260]; };
+static WINAPI HRESULT tt_SHGetStockIconInfo(int id, UINT flags, void *info)
+{
+    auto *o = (stock_icon_info *)info;
+    if (!o || !tt_mem_writable(o, sizeof *o) || o->size != sizeof *o) return E_INVALIDARG_;
+    o->icon = nullptr;
+    o->sys_index = o->index = -1;
+    o->path[0] = 0;
+    if (id < 0 || id >= 181 /* SIID_MAX_ICONS */) return E_INVALIDARG_;
+    auto dir = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
+    size_t n = dir ? dir(o->path, 240) : 0;
+    const char16_t tail[] = u"\\shell32.dll";
+    if (n && n < 240) memcpy(o->path + n, tail, sizeof tail);
+    o->index = id == 1 || id == 0 ? 0 : id == 2 ? -3 : id == 3 ? -4 : id == 4 ? -5 : id == 77 ? -245 : 0;
+    const bool file = id <= 4 || id == 55;
+    if (file || (flags & 0x4000 /* SHGSI_SYSICONINDEX */)) {
+        struct { HANDLE icon; int idx; DWORD attrs; WCHAR name[260], type[80]; } fi = {};
+        auto get = TT_BUILTIN_FN("shell32", SHGetFileInfoW, UINT_PTR, const WCHAR *, DWORD, void *, UINT, UINT);
+        bool folder = id == 3 || id == 4;
+        /* SHGSI_* share their values with SHGFI_* (icon, small, shell size, link overlay, selected, index) */
+        UINT want = (flags & 0x1C105) | 0x10 /* SHGFI_USEFILEATTRIBUTES */;
+        if (get && (flags & 0x4100)) get((const WCHAR *)(id == 2 ? u"x.exe" : u"x"), folder ? 0x10 : 0x80, &fi, sizeof fi, want);
+        if (flags & 0x4000) o->sys_index = fi.idx;
+        if (flags & 0x100) o->icon = fi.icon;
+    }
+    if ((flags & 0x100 /* SHGSI_ICON */) && !o->icon) {
+        UINT res = id == 77 ? 32518 : id == 78 ? 32515 : id == 79 ? 32516 : id == 80 ? 32513 : id == 23 ? 32514 : 32512;
+        auto load = TT_BUILTIN_FN("user32", LoadIconW, HANDLE, HMODULE, const WCHAR *);
+        auto copy = TT_BUILTIN_FN("user32", CopyIcon, HANDLE, HANDLE);   /* the caller destroys it */
+        HANDLE h = load ? load(nullptr, (const WCHAR *)(uintptr_t)res) : nullptr;
+        o->icon = h && copy ? copy(h) : nullptr;
+        if (!o->icon) return (HRESULT)0x80004005; /* E_FAIL */
+    }
+    return S_OK;
+}
+static_assert(sizeof(stock_icon_info) == (sizeof(void *) == 8 ? 544 : 536));
 
 /* SHGetMalloc / CoGetMalloc: an IMalloc on the CoTaskMem heap */
 namespace tt_shell_ext_com {
