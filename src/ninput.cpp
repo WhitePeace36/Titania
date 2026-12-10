@@ -1515,6 +1515,15 @@ static WINAPI LRESULT tt_DefaultInputHandler(HWND hwnd, UINT msg, WPARAM wParam,
     return def_proc ? def_proc(hwnd, msg, wParam, lParam) : 0;
 }
 
+static WINAPI HRESULT tt_ninput_ordinal_2502(HANDLE interactionContext, void *a, void *b)
+{
+    (void)a; (void)b;
+    InteractionContext *ctx = acquire_ctx(interactionContext);
+    if (!ctx) return E_HANDLE_;
+    ctx->release();
+    return S_OK_;
+}
+
 TT_EXPORTS("ninput", ninput,
     TT_X(DefaultInputHandler),
     TT_X(CreateInteractionContext),
@@ -1539,4 +1548,5 @@ TT_EXPORTS("ninput", ninput,
     TT_X(GetMouseWheelParameterInteractionContext),
     TT_X(SetPivotInteractionContext),
     TT_X(ResetInteractionContext),
-    TT_X(StopInteractionContext))
+    TT_X(StopInteractionContext),
+    { "#2502", (void *)tt_ninput_ordinal_2502 })
