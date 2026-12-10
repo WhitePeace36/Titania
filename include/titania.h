@@ -586,6 +586,7 @@ typedef struct tt_thread {
     void *sock_pins;                /* Winsock calls in flight on this thread (ws2_32.cpp pin_table) and its registered waits: */
     void *sock_waiters;             /* released when it is terminated or exits from inside one (tt_sock_thread_gone) */
     uint32_t sio;                   /* synchronous I/O (tt::SyncIo, iocp.cpp): generation << 2 | state (0 none, 1 blocked in one, 2 CancelSynchronousIo ended it) */
+    uint32_t reg_watches;           /* 1: registry change notifications may be bound to this thread (registry.cpp add_watch) */
     void *sio_iosb;                 /* the IO_STATUS_BLOCK of the NT call it is in (NtCancelSynchronousIoFile's filter), NULL: none */
     void *sio_frame;                /* the owning tt::SyncIo (its stack frame): one below a later wait's frame was unwound */
     void *sio_stack;                /* the stack_base sio_frame lives on (a fiber's stack: frames on others are not compared) */
@@ -1256,7 +1257,8 @@ typedef struct tt_object {
         /* registry key (registry.cpp): its node and WOW64 view (32/64); cr: opened through HKEY_CLASSES_ROOT, node is
          * the HKCU\Software\Classes half and mnode the HKLM one; cr_user: opened on the user's half (else the HKLM one); the
          * other half may be NULL or deleted, looked for again when cr_gen is stale */
-        struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user; char *pend; } key;   /* pend: an inherited/duplicated key's path, found on first use (registry.cpp) */
+        struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user, watched; uint8_t notify; char *pend; } key;   /* pend: an inherited/duplicated key's path, found on first use (registry.cpp);
+                 * watched: change notifications were asked for, notify: which (bit 4: the subtree's too) */
         struct { void *data; void (*destroy)(void *); void (*last_close)(void *); int kind; } custom;
         struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) | TT_IOCP_CLOSED_BIT */
     } u;

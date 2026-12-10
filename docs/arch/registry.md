@@ -88,7 +88,19 @@ The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering 
 `RegNotifyChangeKeyValue` (one-shot, filters and subtrees, changes of any process). Hive files of
 their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegReplaceKey`, and
 `NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive is written back to its file
-after each change and at unload.
+after each change and at unload. A key's class name is a `#class="..."` line (a `K` record in the log; older builds
+skip both). Names of `Nt*Key` may hold NULs: such a key or value is one of its own, `\x00` in the files.
+
+Program pointers: an unreadable or unwritable one is `ERROR_NOACCESS`. Nothing of the program is touched unguarded
+while the registry lock (and, in a write, the hive's flock) is held: names and data are read before it (`Str`,
+`set_value`), results written with `copy_user`/`put_u32`, which report a fault instead of raising it.
+
+`HKEY_PERFORMANCE_DATA`, `_TEXT` and `_NLSTEXT` are no keys (`performance_key`): counter names and help texts, and
+"Global" or object numbers as a data block without objects (`tt_perf_key_value`, src/pdh.cpp).
+
+Change notifications (`add_watch`): the first one of a handle fixes filter and subtree for the later ones; the event is
+reset; a change, the last close of the handle, or the end of the calling thread (not with
+`REG_NOTIFY_THREAD_AGNOSTIC`) completes one, with `NtNotifyChangeKey`'s IO_STATUS_BLOCK and APC.
 
 ## Security
 

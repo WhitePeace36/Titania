@@ -315,6 +315,9 @@ static bool read_host_oa(const OBJECT_ATTRIBUTES_ *oa, tt_oa &oac)
     }
     return true;
 }
+}
+void tt_reg_counted_name(std::u16string *n);   /* registry.cpp: a name that may hold NULs, for its functions */
+namespace {
 /* "\Registry\Machine\Software\X" -> (HKLM, "Software\X"); "\Registry\User\<sid>\X" -> HKCU */
 NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &sub, tt_oa *oa_out = nullptr, bool probe_oa = true)
 {
@@ -329,13 +332,14 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
     if (!oac.has_name) return ST_INVALID_PARAMETER;
     if (oa_out) *oa_out = oac;
     std::u16string n = oac.name;
+    tt_reg_counted_name(&n);
     if (oac.RootDirectory) {
         if (NTSTATUS_ st = key_ref(oac.RootDirectory)) return st;
         *root = oac.RootDirectory;
         sub = n;
         return ST_SUCCESS;
     }
-    auto take = [&](const char *pfx) { size_t l = strlen(pfx); if (!istarts(n, pfx)) return false; sub = n.size() > l ? n.substr(l + (n[l] == u'\\' ? 1 : 0)) : u""; return true; };
+    auto take = [&](const char *pfx) { size_t l = strlen(pfx); if (!istarts(n, pfx) || (n.size() > l && n[l] != u'\\')) return false; sub = n.size() > l ? n.substr(l + (n[l] == u'\\' ? 1 : 0)) : u""; return true; };
     if (take("\\Registry\\Machine")) { *root = (HANDLE)(ULONG_PTR)0x80000002; return ST_SUCCESS; }
     if (istarts(n, "\\Registry\\User\\")) {
         std::u16string rest = n.substr(15);
@@ -362,6 +366,10 @@ NTSTATUS_ reg_status(LONG e)
     case 5: return ST_ACCESS_DENIED;
     case 6: return ST_INVALID_HANDLE;
     case 87: return ST_INVALID_PARAMETER;
+    case 122: return ST_BUFFER_TOO_SMALL;
+    case 998: return ST_ACCESS_VIOLATION;      /* ERROR_NOACCESS */
+    case 1010: return ST_INVALID_HANDLE;       /* ERROR_BADKEY */
+    case 1338: return (NTSTATUS_)0xC0000079;   /* ERROR_INVALID_SECURITY_DESCR */
     case 161: return (NTSTATUS_)0xC000003B;    /* ERROR_BAD_PATHNAME: STATUS_OBJECT_PATH_SYNTAX_BAD */
     case 183: return ST_OBJECT_NAME_COLLISION;
     case 1314: return (NTSTATUS_)0xC0000061;   /* ERROR_PRIVILEGE_NOT_HELD: STATUS_PRIVILEGE_NOT_HELD */
@@ -3230,8 +3238,8 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
     }
+    std::u16string cs;
     if (cls) {
-        std::u16string cs;
         if (probe_oa) {
             if (!tt_probe_unicode_string(cls, cs, &pst)) return (NTSTATUS_)pst;
         } else if (!read_host_us(cls, cs)) {
@@ -3244,7 +3252,8 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     FN(rck, "advapi32", RegCreateKeyExW, LONG (WINAPI *RegCreateKeyExW_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *));
     HANDLE h = NULL;
     DWORD d = 0;
-    LONG e = rck(root, (const WCHAR *)sub.c_str(), 0, NULL, opts & 1 /* REG_OPTION_VOLATILE */, nt_key_access(access), NULL, &h, &d);
+    struct { DWORD len; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, FALSE };
+    LONG e = rck(root, (const WCHAR *)sub.c_str(), 0, cls ? (WCHAR *)cs.c_str() : NULL, opts & 1 /* REG_OPTION_VOLATILE */, nt_key_access(access), sa.sd ? &sa : NULL, &h, &d);
     if (e == 0) {
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);
@@ -3292,11 +3301,10 @@ static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)
 {
     if (NTSTATUS_ st = key_ref(k)) return st;
-    extern DWORD tt_key_need(HANDLE k, DWORD rights);   /* registry.cpp */
-    if (DWORD e = tt_key_need(k, 0x10000 /* DELETE */)) return reg_status((LONG)e);
-    FN(rdk, "advapi32", RegDeleteKeyW, LONG (WINAPI *RegDeleteKeyW_t)(HANDLE, const WCHAR *));
-    static const WCHAR empty[1] = { 0 };
-    return reg_status(rdk(k, empty));
+    extern LONG tt_reg_delete_handle(HANDLE k);   /* registry.cpp */
+    LONG e = tt_reg_delete_handle(k);
+    /* (Windows: deleting a key that is deleted already succeeds; one with subkeys is STATUS_CANNOT_DELETE) */
+    return e == 1018 /* ERROR_KEY_DELETED */ ? ST_SUCCESS : e == 145 /* ERROR_DIR_NOT_EMPTY */ ? (NTSTATUS_)0xC0000121 : reg_status(e);
 }
 static WINAPI NTSTATUS_ tt_NtFlushKey(HANDLE k)
 {
@@ -3318,6 +3326,7 @@ static NTSTATUS_ nt_set_value_key_impl(HANDLE k, const UNICODE_STRING *name, ULO
     }
     if (probe_data && size && !tt_probe_read_range(data, size, &pst)) return (NTSTATUS_)pst;
     if (NTSTATUS_ st = key_ref(k)) return st;
+    tt_reg_counted_name(&n);
     extern LONG tt_reg_set_value_raw(HANDLE k, const WCHAR *name, DWORD type, const void *data, DWORD len);   /* registry.cpp */
     return reg_status(tt_reg_set_value_raw(k, (const WCHAR *)n.c_str(), type, data, size));
 }
@@ -3337,6 +3346,7 @@ static NTSTATUS_ nt_delete_value_key_impl(HANDLE k, const UNICODE_STRING *name, 
         }
     }
     if (NTSTATUS_ st = key_ref(k)) return st;
+    tt_reg_counted_name(&n);
     FN(rdv, "advapi32", RegDeleteValueW, LONG (WINAPI *RegDeleteValueW_t)(HANDLE, const WCHAR *));
     return reg_status(rdv(k, (const WCHAR *)n.c_str()));
 }
@@ -3365,11 +3375,11 @@ static NTSTATUS_ value_info(int cls, const std::u16string &name, DWORD type, con
     case 2: h[0] = 0; h[1] = type; h[2] = dl; memcpy(b, h, 12); break;
     case 3: h[0] = type; h[1] = dl; memcpy(b, h, 8); break;
     }
-    if (len < total) return ST_BUFFER_OVERFLOW;
-    if (cls == 0) memcpy(b + fixed, name.data(), nl);
-    if (cls == 1) { memcpy(b + fixed, name.data(), nl); if (dl) memcpy(b + h[2], data.data(), dl); }
-    if (cls == 2 || cls == 3) { if (dl) memcpy(b + fixed, data.data(), dl); }
-    return ST_SUCCESS;
+    /* too small a buffer gets as much of the name and the data as fits (Windows) */
+    auto put = [&](ULONG at, const void *src, ULONG n) { if (n && at < len) memcpy(b + at, src, n < len - at ? n : len - at); };
+    if (cls <= 1) put(fixed, name.data(), nl);
+    if (cls >= 1) put(cls == 1 ? h[2] : fixed, data.data(), dl);
+    return len < total ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }
 static NTSTATUS_ nt_query_value_key_impl(HANDLE k, const UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
@@ -3384,11 +3394,18 @@ static NTSTATUS_ nt_query_value_key_impl(HANDLE k, const UNICODE_STRING *name, i
     }
     if (NTSTATUS_ st = key_ref(k)) return st;
     FN(rqv, "advapi32", RegQueryValueExW, LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
+    std::u16string path = n;
+    tt_reg_counted_name(&path);
     DWORD type = 0, size = 0;
-    LONG e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, NULL, &size);
+    LONG e = rqv(k, (const WCHAR *)path.c_str(), NULL, &type, NULL, &size);
     if (e) return reg_status(e);
-    std::vector<BYTE> data(size);
-    if (size && (e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, data.data(), &size))) return reg_status(e);
+    std::vector<BYTE> data;
+    do {   /* (again when it grew in between) */
+        data.resize(size + 1);
+        size = (DWORD)data.size();
+        e = rqv(k, (const WCHAR *)path.c_str(), NULL, &type, data.data(), &size);
+    } while (e == 234 /* ERROR_MORE_DATA */);
+    if (e) return reg_status(e);
     data.resize(size);
     return value_info(cls, n, type, data, buf, len, ret);
 }
@@ -3473,8 +3490,13 @@ static NTSTATUS_ nt_enumerate_value_key_impl(HANDLE k, ULONG index, int cls, voi
     WCHAR name[16384]; DWORD nl = 16384, type = 0, size = 0;
     LONG e = rev(k, index, name, &nl, NULL, &type, NULL, &size);
     if (e) return reg_status(e);
-    std::vector<BYTE> data(size); nl = 16384;
-    if (size && (e = rev(k, index, name, &nl, NULL, &type, data.data(), &size))) return reg_status(e);
+    std::vector<BYTE> data;
+    do {
+        data.resize(size + 1);
+        size = (DWORD)data.size(); nl = 16384;
+        e = rev(k, index, name, &nl, NULL, &type, data.data(), &size);
+    } while (e == 234);
+    if (e) return reg_status(e);
     data.resize(size);
     return value_info(cls, std::u16string((const char16_t *)name, nl), type, data, buf, len, ret);
 }
@@ -3482,35 +3504,43 @@ static WINAPI NTSTATUS_ tt_NtEnumerateValueKey(HANDLE k, ULONG index, int cls, v
 {
     return nt_enumerate_value_key_impl(k, index, cls, buf, len, ret, true);
 }
-/* KEY_BASIC/NODE/FULL/NAME/CACHED_INFORMATION */
-static NTSTATUS_ key_info(HANDLE k, int cls, const std::u16string &name, void *buf, ULONG len, ULONG *ret)
+extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive);   /* registry.cpp */
+/* KEY_BASIC/NODE/FULL/NAME/CACHED_INFORMATION of k */
+static NTSTATUS_ key_info(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 {
     FN(rqi, "advapi32", RegQueryInfoKeyW, LONG (WINAPI *RegQueryInfoKeyW_t)(HANDLE, WCHAR *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, DWORD *, int64_t *));
     DWORD subs = 0, maxsub = 0, maxcls = 0, vals = 0, maxvn = 0, maxvd = 0; int64_t ft = 0;
-    if (k) { LONG e = rqi(k, NULL, NULL, NULL, &subs, &maxsub, &maxcls, &vals, &maxvn, &maxvd, NULL, &ft); if (e) return reg_status(e); }
-    uint8_t *b = (uint8_t *)buf; ULONG nl = (ULONG)name.size() * 2, fixed, total;
+    std::u16string name, kclass, path;
+    int hive;
+    if (LONG e = tt_reg_key_names(k, &name, &kclass, &path, &hive)) return reg_status(e);
+    if (cls == 3) name = (hive == 0 ? u"\\REGISTRY\\MACHINE" : hive == 3 ? u"\\REGISTRY\\A" : u"\\REGISTRY\\USER") + (hive == 1 ? u"\\" + wide(user_sid_string()) : u"") + path;
+    else if (LONG e = rqi(k, NULL, NULL, NULL, &subs, &maxsub, &maxcls, &vals, &maxvn, &maxvd, NULL, &ft)) return reg_status(e);
+    uint8_t *b = (uint8_t *)buf; ULONG nl = (ULONG)name.size() * 2, cl = (ULONG)kclass.size() * 2, coff = 0, fixed, total;
     switch (cls) {
     case 0: fixed = 16; total = fixed + nl; break;     /* Basic: LastWriteTime, TitleIndex, NameLength, Name */
-    case 1: fixed = 24; total = fixed + nl; break;     /* Node: + ClassOffset, ClassLength */
-    case 2: fixed = 44; total = fixed; break;          /* Full */
+    case 1: fixed = 24; coff = (fixed + nl + 3) & ~3u; total = cl ? coff + cl : fixed + nl; break;   /* Node: + ClassOffset, ClassLength; Name, class */
+    case 2: fixed = 44; coff = fixed; total = fixed + cl; break;   /* Full: ... , class */
     case 3: fixed = 4; total = fixed + nl; break;      /* Name: NameLength, Name (full path) */
     case 4: fixed = 40; total = fixed; break;          /* Cached */
     default: return ST_INVALID_PARAMETER;
     }
     if (ret) memcpy(ret, &total, sizeof total);
     if (len < fixed || !b) return ST_BUFFER_TOO_SMALL;
-    memset(b, 0, fixed);
+    ULONG u[11] = {};   /* from u[2]: behind LastWriteTime */
+    memcpy(u, &ft, 8);
+    ULONG class_at = cl ? coff : (ULONG)-1;
     switch (cls) {
-    case 0: *(int64_t *)b = ft; ((ULONG *)b)[3] = nl; break;
-    case 1: *(int64_t *)b = ft; ((ULONG *)b)[3] = (ULONG)-1; ((ULONG *)b)[5] = nl; break;
-    case 2: { *(int64_t *)b = ft; ULONG *u = (ULONG *)(b + 8); u[1] = (ULONG)-1; u[3] = subs; u[4] = maxsub * 2; u[5] = maxcls * 2; u[6] = vals; u[7] = maxvn * 2; u[8] = maxvd; break; }
-    case 3: ((ULONG *)b)[0] = nl; break;
-    case 4: { *(int64_t *)b = ft; ULONG *u = (ULONG *)(b + 8); u[1] = subs; u[2] = maxsub * 2; u[3] = vals; u[4] = maxvn * 2; u[5] = maxvd; u[6] = nl; break; }
+    case 0: u[3] = nl; break;
+    case 1: u[3] = class_at; u[4] = cl; u[5] = nl; break;
+    case 2: u[3] = class_at; u[4] = cl; u[5] = subs; u[6] = maxsub * 2; u[7] = maxcls * 2; u[8] = vals; u[9] = maxvn * 2; u[10] = maxvd; break;
+    case 3: u[0] = nl; break;
+    case 4: u[3] = subs; u[4] = maxsub * 2; u[5] = vals; u[6] = maxvn * 2; u[7] = maxvd; u[8] = nl; break;
     }
-    if (len < total) return ST_BUFFER_OVERFLOW;
-    if (cls == 0 || cls == 3) memcpy(b + fixed, name.data(), nl);
-    if (cls == 1) memcpy(b + fixed, name.data(), nl);
-    return ST_SUCCESS;
+    memcpy(b, u, fixed);
+    auto put = [&](ULONG at, const void *src, ULONG n) { if (n && at < len) memcpy(b + at, src, n < len - at ? n : len - at); };
+    if (cls == 0 || cls == 1 || cls == 3) put(fixed, name.data(), nl);
+    if (cls == 1 || cls == 2) put(coff, kclass.data(), cl);
+    return len < total ? ST_BUFFER_OVERFLOW : ST_SUCCESS;
 }
 static NTSTATUS_ nt_enumerate_key_impl(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
@@ -3520,11 +3550,12 @@ static NTSTATUS_ nt_enumerate_key_impl(HANDLE k, ULONG index, int cls, void *buf
         if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     }
     if (NTSTATUS_ st = key_ref(k)) return st;
-    FN(rek, "advapi32", RegEnumKeyExW, LONG (WINAPI *RegEnumKeyExW_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, int64_t *));
-    WCHAR name[256]; DWORD nl = 256;
-    LONG e = rek(k, index, name, &nl, NULL, NULL, NULL, NULL);
-    if (e) return reg_status(e);
-    return key_info(NULL, cls == 2 ? 0 : cls, std::u16string((const char16_t *)name, nl), buf, len, ret);
+    extern LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out);   /* registry.cpp */
+    HANDLE sub = NULL;
+    if (LONG e = tt_reg_enum_open(k, index, &sub)) return reg_status(e);
+    NTSTATUS_ st = key_info(sub, cls, buf, len, ret);
+    tt_handle_close(sub);
+    return st;
 }
 static WINAPI NTSTATUS_ tt_NtEnumerateKey(HANDLE k, ULONG index, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -3538,9 +3569,7 @@ static NTSTATUS_ nt_query_key_impl(HANDLE k, int cls, void *buf, ULONG len, ULON
         if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     }
     if (NTSTATUS_ st = key_ref(k)) return st;
-    std::u16string name;
-    if (cls == 3) name = u"\\REGISTRY";   /* full path names are not tracked per handle */
-    return key_info(k, cls, name, buf, len, ret);
+    return key_info(k, cls, buf, len, ret);
 }
 static WINAPI NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -3584,6 +3613,7 @@ static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
     if (name && !tt_probe_unicode_string(name, n, &pst)) return (NTSTATUS_)pst;
     if (NTSTATUS_ st = key_ref(k)) return st;
     if (!name) return ST_INVALID_PARAMETER;
+    tt_reg_counted_name(&n);
     FN(rrk, "advapi32", RegRenameKey, LONG (WINAPI *RegRenameKey_t)(HANDLE, const WCHAR *, const WCHAR *));
     return reg_status(rrk(k, NULL, (const WCHAR *)n.c_str()));
 }
@@ -3591,37 +3621,27 @@ static WINAPI NTSTATUS_ tt_NtRenameKey(HANDLE k, UNICODE_STRING *name)
 static WINAPI NTSTATUS_ tt_NtNotifyChangeMultipleKeys(HANDLE k, ULONG count, OBJECT_ATTRIBUTES_ *subs, HANDLE event, void *apc, void *ctx, IOSB *io,
                                                       ULONG filter, BOOLEAN subtree, void *buf, ULONG len, BOOLEAN async)
 {
-    (void)apc; (void)ctx; (void)buf; (void)len;
+    TT_REG_CALL;
+    (void)buf; (void)len;   /* what changed is not reported: not on Windows either */
     NTSTATUS pst = 0;
     if (io && !tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
-    if (count && subs) {
-        size_t sbytes = 0;
-        if (tt::mul_overflow((size_t)count, sizeof(OBJECT_ATTRIBUTES_), &sbytes))
-            return ST_ACCESS_VIOLATION;
-        if (!tt_probe_read_range(subs, sbytes, &pst))
-            return (NTSTATUS_)pst;
-    }
+    if (count > 1 || (count && !subs) || (filter & ~(0xFu | 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */))) return ST_INVALID_PARAMETER;
+    if (count && !tt_probe_read_range(subs, sizeof *subs, &pst)) return (NTSTATUS_)pst;
     if (NTSTATUS_ st = key_ref(k)) return st;
     if (event) {
         tt::Ref ev_ref;
         if (NTSTATUS_ est = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return est;
     }
-    FN(rn, "advapi32", RegNotifyChangeKeyValue, LONG (WINAPI *RegNotifyChangeKeyValue_t)(HANDLE, BOOL, DWORD, HANDLE, BOOL));
-    if (async && !event) return ST_INVALID_PARAMETER;
-    if (count && !subs) return ST_INVALID_PARAMETER;
-    std::vector<HANDLE> others;
-    for (ULONG i = 0; i < count; i++) {   /* the subordinate keys signal the same event */
-        HANDLE h = NULL;
-        NTSTATUS_ st = nt_open_key_ex_impl(&h, 0x10 /* KEY_NOTIFY */, &subs[i], 0, false, true);
-        if (st) { for (HANDLE o : others) tt_handle_close(o); return st; }
-        others.push_back(h);
-    }
-    if (!async && count) { for (HANDLE o : others) tt_handle_close(o); return ST_NOT_SUPPORTED; }
-    for (HANDLE o : others) { LONG e = rn(o, subtree, filter, event, TRUE); tt_handle_close(o); if (e) return reg_status(e); }
-    LONG e = rn(k, subtree, filter, async ? event : NULL, async);
-    if (e) return reg_status(e);
-    if (io) io->Status = async ? (NTSTATUS_)0x103 : ST_SUCCESS;
-    return async ? (NTSTATUS_)0x103 /* STATUS_PENDING */ : ST_SUCCESS;
+    HANDLE sub = NULL;   /* a second key that completes the same call */
+    if (count) if (NTSTATUS_ st = nt_open_key_ex_impl(&sub, 0x10 /* KEY_NOTIFY */, subs, 0, false, true)) return st;
+    if (io && async) { IOSB pending = {}; pending.Status = (NTSTATUS_)0x103; memcpy((void *)io, &pending, sizeof pending); }
+    extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);   /* registry.cpp */
+    NTSTATUS_ st = (NTSTATUS_)tt_reg_notify(k, sub, subtree, filter, event, async, apc, ctx, io);
+    if (sub) tt_handle_close(sub);
+    if (((ULONG)st & 0xFFFF0000u) == 0xC0070000u) return reg_status((LONG)((ULONG)st & 0xFFFF));
+    if (async) return st;
+    if (io) { IOSB done = {}; done.Status = st; memcpy((void *)io, &done, sizeof done); }
+    return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtNotifyChangeKey(HANDLE k, HANDLE event, void *apc, void *ctx, IOSB *io, ULONG filter, BOOLEAN subtree, void *buf, ULONG len, BOOLEAN async)
 { return tt_NtNotifyChangeMultipleKeys(k, 0, NULL, event, apc, ctx, io, filter, subtree, buf, len, async); }
@@ -3647,21 +3667,22 @@ static WINAPI NTSTATUS_ tt_NtQueryMultipleValueKey(HANDLE k, KEY_VALUE_ENTRY_ *l
     if (NTSTATUS_ st = key_ref(k)) return st;
     if (!len) return ST_INVALID_PARAMETER;
     if (count && !list) return ST_INVALID_PARAMETER;
-    FN(rqv, "advapi32", RegQueryValueExW, LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
-    ULONG total = 0;
+    std::vector<std::u16string> names(count);
     for (ULONG i = 0; i < count; i++) {
         UNICODE_STRING *vn = NULL;
         memcpy(&vn, &list[i].ValueName, sizeof vn);
-        std::u16string n;
-        if (vn && !tt_probe_unicode_string(vn, n, &pst)) return (NTSTATUS_)pst;
-        DWORD type = 0, size = 0;
-        LONG e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, NULL, &size);
-        if (e) return reg_status(e);
-        list[i].Type = type; list[i].DataLength = size; list[i].DataOffset = total;
-        if (buf && total <= room && size <= room - total && size) {
-            DWORD got = size;
-            if ((e = rqv(k, (const WCHAR *)n.c_str(), NULL, &type, (BYTE *)buf + total, &got))) return reg_status(e);
-        }
+        if (vn && !tt_probe_unicode_string(vn, names[i], &pst)) return (NTSTATUS_)pst;
+        tt_reg_counted_name(&names[i]);
+    }
+    extern LONG tt_reg_query_values(HANDLE h, const std::vector<std::u16string> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data);
+    std::vector<DWORD> types;
+    std::vector<std::vector<uint8_t>> data;
+    if (LONG e = tt_reg_query_values(k, names, &types, &data)) return reg_status(e);
+    ULONG total = 0;
+    for (ULONG i = 0; i < count; i++) {
+        ULONG size = (ULONG)data[i].size();
+        list[i].Type = types[i]; list[i].DataLength = size; list[i].DataOffset = total;
+        if (buf && total <= room && size <= room - total && size) memcpy((BYTE *)buf + total, data[i].data(), size);
         total += size;
     }
     if (ret) memcpy(ret, &total, sizeof total);

@@ -2099,7 +2099,8 @@ static void test_pointers_and_results(void)
     r = RegDeleteKeyW(sub, L""); CHECK(r == 0, "delete by a KEY_SET_VALUE handle %ld", r); RegCloseKey(sub); RegCloseKey(low);
     r = RegDeleteKeyA(k, NULL); CHECK(r == ERROR_INVALID_PARAMETER, "delete NULL %ld", r);
     r = RegCreateKeyExW(k, L"n", 0, NULL, 0, KEY_READ, NULL, NULL, NULL); CHECK(r == ERROR_BADKEY, "create without output %ld", r);
-    sub = (HKEY)0x1234; r = RegOpenKeyExW(NULL, L"x", 0, KEY_READ, &sub); CHECK(r == ERROR_INVALID_HANDLE && sub == (HKEY)0x1234, "no key %ld %p", r, sub);
+    sub = (HKEY)0x1234; r = RegOpenKeyExW(NULL, L"x", 0, KEY_READ, &sub); CHECK(r == ERROR_INVALID_HANDLE && !sub, "no key W %ld %p", r, sub);
+    sub = (HKEY)0x1234; r = RegOpenKeyExA(NULL, "x", 0, KEY_READ, &sub); CHECK(r == ERROR_INVALID_HANDLE && sub == (HKEY)0x1234, "no key A %ld %p", r, sub);
 #ifdef _WIN64
     r = RegOpenKeyExW((HKEY)(0x80000001ull | 1ull << 32), L"Software", 0, KEY_READ, &sub); CHECK(r == 0, "predefined key's upper half %ld", r);
     if (!r) RegCloseKey(sub);
@@ -2135,6 +2136,144 @@ static void test_pointers_and_results(void)
     free(big); VirtualFree(pg, 0, MEM_RELEASE);
     RegDeleteTreeW(k, NULL); RegCloseKey(k); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaPtr");
 }
+/* ---- class names, deletion, terminators, change notifications, what Nt*Key report ---- */
+typedef struct { USHORT len, max; const WCHAR *buf; } US588;
+typedef struct { ULONG len; HANDLE root; US588 *name; ULONG attrs; void *sd, *qos; } OA588;
+static LONG (WINAPI *nt_notify)(HANDLE, HANDLE, void *, void *, void *, ULONG, BOOLEAN, void *, ULONG, BOOLEAN);
+static int apc588;
+static void WINAPI notify_apc(void *ctx, void *io, ULONG r) { (void)io; (void)r; apc588 = (int)(INT_PTR)ctx; }
+static struct { HKEY k; HANDLE ev; DWORD flags; LONG r; } w588;
+static DWORD WINAPI notify_thread(void *p)
+{
+    (void)p;
+    w588.r = RegNotifyChangeKeyValue(w588.k, TRUE, REG_NOTIFY_CHANGE_NAME | w588.flags, w588.ev, TRUE);
+    return 0;
+}
+/* another thread unmaps the buffers of registry calls: none may keep the registry locked */
+static char *race_page; static volatile LONG race_stop;
+static DWORD WINAPI race_thread(void *p)
+{
+    DWORD old;
+    (void)p;
+    while (!race_stop) { VirtualProtect(race_page, 4096, PAGE_NOACCESS, &old); VirtualProtect(race_page, 4096, PAGE_READWRITE, &old); }
+    return 0;
+}
+static DWORD WINAPI race_probe(void *p) { HKEY k = p; return RegSetValueExW(k, L"after", 0, REG_SZ, (BYTE *)L"x", 4); }
+static void test_keys_588(void)
+{
+    HKEY k, sub, k2; LONG r; DWORD n, type, d; char a[64]; WCHAR w[64];
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    LONG (WINAPI *create)(HANDLE *, DWORD, OA588 *, ULONG, US588 *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtCreateKey");
+    LONG (WINAPI *open)(HANDLE *, DWORD, OA588 *) = (void *)GetProcAddress(nt, "NtOpenKey");
+    LONG (WINAPI *del)(HANDLE) = (void *)GetProcAddress(nt, "NtDeleteKey");
+    LONG (WINAPI *query)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryKey");
+    LONG (WINAPI *enumk)(HANDLE, ULONG, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtEnumerateKey");
+    LONG (WINAPI *qval)(HANDLE, US588 *, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryValueKey");
+    LONG (WINAPI *sval)(HANDLE, US588 *, ULONG, ULONG, const void *, ULONG) = (void *)GetProcAddress(nt, "NtSetValueKey");
+    LONG (WINAPI *dval)(HANDLE, US588 *) = (void *)GetProcAddress(nt, "NtDeleteValueKey");
+    nt_notify = (void *)GetProcAddress(nt, "NtNotifyChangeKey");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Titania588");
+    CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Titania588", 0, (WCHAR *)L"my class", 0, KEY_ALL_ACCESS, NULL, &k, NULL), "create");
+
+    /* class names */
+    n = 64; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 8 && !wcscmp(w, L"my class"), "class W %ld %lu", r, n);
+    n = 4; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INSUFFICIENT_BUFFER && n == 8 && w[0] == 'x', "class short W %ld %lu", r, n);
+    n = 4; r = RegQueryInfoKeyA(k, a, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_MORE_DATA && n == 3 && !strcmp(a, "my "), "class short A %ld %lu", r, n);
+    n = 0; a[0] = 'x'; r = RegQueryInfoKeyA(k, a, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 0 && a[0] == 'x', "class no room %ld %lu", r, n);
+    CHECK(RegQueryInfoKeyW(k, w, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER, "class without length");
+    CHECK(!RegCreateKeyExA(k, "sub", 0, "c2", 0, KEY_ALL_ACCESS, NULL, &sub, NULL), "sub");
+    n = 64; r = RegQueryInfoKeyW(k, NULL, NULL, NULL, NULL, NULL, &n, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 2, "longest class %ld %lu", r, n);
+    n = 64; d = 64; r = RegEnumKeyExW(k, 0, w, &n, NULL, (WCHAR *)a, &d, NULL); CHECK(r == 0 && d == 2 && !wcscmp((WCHAR *)a, L"c2"), "enum class %ld %lu", r, d);
+    n = 64; d = 2; r = RegEnumKeyExA(k, 0, a, &n, NULL, a + 32, &d, NULL); CHECK(r == ERROR_MORE_DATA && n == 64 && d == 2, "enum class short %ld %lu", r, d);
+
+    /* what the kernel's calls report */
+    union { ULONG u[64]; BYTE b[256]; WCHAR w[128]; } q; ULONG len;
+    r = query(sub, 3, &q, sizeof q, &len);
+    CHECK(r == 0 && q.u[0] + 4 == len && !_wcsnicmp(q.w + 2, L"\\REGISTRY\\USER\\S-1-5-", 22) && !_wcsnicmp((WCHAR *)(q.b + len) - 24, L"\\Software\\Titania588\\sub", 24), "key name %lx %lu", r, len);
+    r = query(sub, 0, &q, sizeof q, &len); CHECK(r == 0 && q.u[3] == 6 && len == 22 && !memcmp(q.b + 16, L"sub", 6), "basic %lx %lu", r, len);
+    r = query(sub, 1, &q, sizeof q, &len); CHECK(r == 0 && q.u[4] == 4 && q.u[5] == 6 && q.u[3] == 32 && len == 36 && !memcmp(q.b + 32, L"c2", 4), "node %lx %lu", r, len);
+    r = query(sub, 0, &q, 18, &len); CHECK(r == (LONG)0x80000005 && len == 22 && q.w[8] == 's', "cut name %lx", r);
+    r = query(sub, 4, &q, sizeof q, &len); CHECK(r == 0 && q.u[8] == 6, "cached %lx %lu", r, q.u[8]);
+    RegSetValueExW(sub, L"v", 0, REG_SZ, (BYTE *)L"abcd", 10);
+    r = enumk(k, 0, 2, &q, sizeof q, &len); CHECK(r == 0 && len == 48 && q.u[4] == 4 && q.u[5] == 0 && q.u[8] == 1 && q.u[9] == 2 && q.u[10] == 10, "enumerate full %lx %lu %lu", r, len, q.u[8]);
+    US588 v = { 2, 2, L"v" };
+    r = qval(sub, &v, 2, &q, 16, &len); CHECK(r == (LONG)0x80000005 && len == 22 && !memcmp(q.b + 12, L"ab", 4), "cut data %lx %lu", r, len);
+
+    /* names with a NUL: their own keys and values */
+    HANDLE h = NULL; ULONG disp = 0;
+    static const WCHAR hidden[] = L"sub\0x"; US588 hn = { 10, 10, hidden }; OA588 oa = { sizeof oa, k, &hn, 0x40 };
+    r = create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, &disp); CHECK(r == 0 && disp == 1, "key with a NUL %lx %lu", r, disp);
+    r = query(h, 0, &q, sizeof q, &len); CHECK(r == 0 && q.u[3] == 10 && !memcmp(q.b + 16, hidden, 10), "its name %lx %lu", r, q.u[3]);
+    n = 0; RegQueryInfoKeyW(k, NULL, NULL, NULL, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(n == 2, "two keys %lu", n);
+    r = sval(h, &hn, 0, REG_DWORD, &d, 4); CHECK(r == 0, "value with a NUL %lx", r);
+    r = qval(h, &hn, 2, &q, sizeof q, &len); CHECK(r == 0 && len == 16, "read back %lx", r);
+    n = 0; r = RegQueryValueExW((HKEY)h, L"sub", NULL, &type, NULL, &n); CHECK(r == ERROR_FILE_NOT_FOUND, "not its first half %ld", r);
+    r = dval(h, &hn); CHECK(r == 0, "deleted %lx", r);
+    r = del(h); CHECK(r == 0, "delete %lx", r);
+    r = del(h); CHECK(r == 0, "delete again %lx", r);
+    RegCloseKey((HKEY)h);
+    static const WCHAR foo[] = L"\\Registry\\MachineSoftware"; US588 fn = { sizeof foo - 2, sizeof foo, foo }; OA588 fo = { sizeof fo, NULL, &fn, 0x40 };
+    r = open(&h, KEY_READ, &fo); CHECK(r < 0, "no boundary %lx", r);
+
+    /* deletion */
+    r = del(k); CHECK(r == (LONG)0xC0000121, "NtDeleteKey with subkeys %lx", r);
+    CHECK(RegDeleteKeyExW(sub, NULL, 0, 0) == ERROR_INVALID_PARAMETER && RegDeleteKeyExA(sub, NULL, 0, 0) == ERROR_INVALID_PARAMETER, "RegDeleteKeyEx(NULL)");
+    CHECK(!RegOpenKeyW(k, L"sub", &k2), "still there"); RegCloseKey(k2);
+
+    /* the A functions' terminator is one byte */
+    RegSetValueExA(k, "s", 0, REG_SZ, (BYTE *)"abc", 3);
+    static const BYTE raw[6] = { 'a', 0, 'b', 0, 'c', 0 }; US588 sn = { 2, 2, L"s" }; sval(k, &sn, 0, REG_SZ, raw, 6);
+    memset(a, 0x55, sizeof a); n = 4; r = RegQueryValueExA(k, "s", NULL, NULL, (BYTE *)a, &n); CHECK(r == 0 && n == 3 && !memcmp(a, "abc\0\x55", 5), "terminator %ld %lu", r, n);
+    memset(a, 0x55, sizeof a); n = 5; r = RegQueryValueExA(k, "s", NULL, NULL, (BYTE *)a, &n); CHECK(r == 0 && n == 3 && !memcmp(a, "abc\0\x55", 5), "one byte of it %ld %lu", r, n);
+    memset(w, 0x55, sizeof w); n = 7; r = RegQueryValueExW(k, L"s", NULL, NULL, (BYTE *)w, &n); CHECK(r == 0 && n == 6 && w[3] == 0x5555, "no room W %ld", r);
+    /* RegGetValue */
+    RegSetValueExW(k, L"e", 0, REG_EXPAND_SZ, (BYTE *)L"x", 4); n = 64;
+    r = RegGetValueW(k, NULL, L"e", RRF_RT_REG_EXPAND_SZ, NULL, w, &n); CHECK(r == ERROR_UNSUPPORTED_TYPE, "RRF_RT_REG_EXPAND_SZ alone %ld", r);
+    n = 0; r = RegGetValueA(k, NULL, "e", RRF_RT_REG_SZ, NULL, NULL, &n); CHECK(r == 0 && n == 3, "expanded size A %ld %lu", r, n);
+    n = 64; r = RegGetValueA(k, NULL, "e", RRF_RT_REG_SZ, NULL, a, &n); CHECK(r == 0 && n == 2, "expanded A %ld %lu", r, n);
+    /* the performance text keys */
+    HKEY pt = (HKEY)(LONG_PTR)(LONG)0x80000050;
+    CHECK(RegSetValueExA(pt, "x", 0, REG_SZ, (BYTE *)"x", 2) == ERROR_BADKEY && RegSetValueExA(HKEY_PERFORMANCE_DATA, "x", 0, REG_SZ, (BYTE *)"x", 2) == ERROR_INVALID_HANDLE, "set");
+    CHECK(RegEnumKeyA(pt, 0, a, 64) == ERROR_NO_MORE_ITEMS && RegOpenKeyA(pt, NULL, &k2) == ERROR_INVALID_HANDLE, "enum, open");
+    n = 9; d = 9; r = RegQueryInfoKeyA(pt, NULL, NULL, NULL, &n, NULL, NULL, &d, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 0 && d == 2, "info %ld", r);
+    n = 64; r = RegEnumValueA(pt, 0, a, &n, NULL, NULL, NULL, NULL); CHECK(r == ERROR_MORE_DATA && n == 64, "enum value %ld", r);
+
+    /* notifications: the event is reset, ends with the thread and with the key's handle, completes IO_STATUS_BLOCK and APC */
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    r = RegNotifyChangeKeyValue(k, TRUE, REG_NOTIFY_CHANGE_NAME, ev, TRUE); CHECK(r == 0 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "event reset %ld", r);
+    CHECK(!RegCreateKeyW(k, L"n1", &k2) && WaitForSingleObject(ev, 1000) == 0, "signalled"); RegCloseKey(k2);
+    for (int i = 0; i < 2; i++) {
+        w588.k = k; w588.ev = ev; w588.flags = i ? REG_NOTIFY_THREAD_AGNOSTIC : 0;
+        HANDLE t = CreateThread(NULL, 0, notify_thread, NULL, 0, NULL);
+        WaitForSingleObject(t, INFINITE); CloseHandle(t);
+        CHECK(!w588.r && WaitForSingleObject(ev, 0) == (DWORD)(i ? WAIT_TIMEOUT : 0), "thread ended %d", i);
+    }
+    CHECK(!RegOpenKeyW(k, L"sub", &k2), "open");
+    struct { LONG_PTR st; ULONG_PTR info; } io = { 1, 1 };
+    CHECK(nt_notify(k2, NULL, notify_apc, (void *)(INT_PTR)588, &io, REG_NOTIFY_CHANGE_LAST_SET, FALSE, NULL, 0, TRUE) == 0x103 && (LONG)io.st == 0x103, "pending");
+    RegSetValueExW(k2, L"x", 0, REG_SZ, (BYTE *)L"", 2);
+    SleepEx(0, TRUE); CHECK(apc588 == 588 && (LONG)io.st == 0x10C && io.info == 0, "APC %d %lx", apc588, (LONG)io.st);
+    r = nt_notify(k2, ev, NULL, NULL, &io, 0, FALSE, NULL, 0, TRUE); CHECK(r == 0x103, "filter 0 %lx", r);
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "not yet"); RegCloseKey(k2);
+    CHECK(WaitForSingleObject(ev, 0) == 0 && (LONG)io.st == 0x10B, "closed %lx", (LONG)io.st);
+    CHECK(nt_notify(k, ev, NULL, NULL, &io, 0x80, FALSE, NULL, 0, TRUE) == (LONG)0xC000000D, "bad filter");
+    CloseHandle(ev); RegCloseKey(sub);
+
+    /* a buffer protected in the middle of a call (copy protections do that to theirs) */
+    race_page = VirtualAlloc(NULL, 4096, MEM_COMMIT, PAGE_READWRITE);
+    static BYTE big[4096]; memset(big, 'x', sizeof big);
+    RegSetValueExW(k, L"big", 0, REG_BINARY, big, sizeof big);
+    HANDLE t = CreateThread(NULL, 0, race_thread, NULL, 0, NULL);
+    for (int i = 0; i < 3000; i++) {
+        n = 4096; r = RegQueryValueExW(k, L"big", NULL, NULL, (BYTE *)race_page, &n);
+        if (r && r != ERROR_NOACCESS) { CHECK(0, "race %ld", r); break; }
+    }
+    race_stop = 1; WaitForSingleObject(t, INFINITE); CloseHandle(t); VirtualFree(race_page, 0, MEM_RELEASE);
+    t = CreateThread(NULL, 0, race_probe, k, 0, NULL); CHECK(WaitForSingleObject(t, 5000) == 0, "the registry is locked"); CloseHandle(t);
+
+    RegDeleteTreeW(k, NULL); RegCloseKey(k); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Titania588");
+}
+
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -2392,6 +2531,7 @@ int main(int argc, char **argv) {
         }
     }
     test_pointers_and_results();
+    test_keys_588();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

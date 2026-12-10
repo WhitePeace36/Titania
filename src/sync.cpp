@@ -110,7 +110,11 @@ static void object_destroy(tt_object *o)
     if (o->type == TT_OBJ_THREAD) { extern void tt_thread_object_destroy(tt_object *o); tt_thread_object_destroy(o); }
     if (o->type == TT_OBJ_IOCP) tt_iocp_destroy(o);
     if (o->type == TT_OBJ_TIMER) { extern void tt_timer_destroy(tt_object *o); tt_timer_destroy(o); }
-    if (o->type == TT_OBJ_KEY) free(o->u.key.pend);
+    if (o->type == TT_OBJ_KEY) {
+        extern void tt_reg_key_closed(tt_object *o);   /* registry.cpp */
+        if (o->u.key.watched) tt_reg_key_closed(o);
+        free(o->u.key.pend);
+    }
     if (o->port) { tt_iocp_file_gone(o); tt_object_release(o->port); }
     if (o->sh) tt_shobj_destroy(o);
     free(o->sd);
@@ -2126,6 +2130,8 @@ void tt_thread_finished(tt_thread *t)
     cancel_wait(t);
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
+    extern void tt_reg_thread_exit(tt_thread *t);   /* registry.cpp */
+    if (t->reg_watches) tt_reg_thread_exit(t);
     tt_object *o = t->handle_obj;
     if (!o) { __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); tt_token_thread_exit(t); tt_timer_rundown(t); return; }
     olock(o);
