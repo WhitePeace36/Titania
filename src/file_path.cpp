@@ -925,7 +925,9 @@ static tt_object *find_open(const char *wpat)
     if (!d) { tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno)); free(ud); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
     o->u.find.dir = d; o->u.find.dirpath = ud;
-    o->u.find.pattern = strdup(!strcmp(pat, "*.*") ? "*" : pat);
+    std::string q;   /* only * and ? are special to Windows: "a[1].txt" is that file, not a1.txt */
+    for (const char *c = !strcmp(pat, "*.*") ? "*" : pat; *c; c++) { if (*c == '[') q += "[[]"; else q += *c; }
+    o->u.find.pattern = strdup(q.c_str());
     return o;
 }
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)

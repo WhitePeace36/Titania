@@ -251,9 +251,10 @@ bool wild_match(const std::u16string &mask, const std::string &name)
 {
     if (mask.empty() || mask == u"*" || mask == u"*.*") return true;
     std::string m = utf8(mask), lower_m, lower_n;
-    for (char c : m) lower_m += (char)tolower((unsigned char)(c == '<' ? '*' : c == '>' ? '?' : c == '"' ? '.' : c));
+    for (char c : m) if (c == '[') lower_m += "[[]";   /* no set in a Windows pattern */
+        else lower_m += (char)tolower((unsigned char)(c == '<' ? '*' : c == '>' ? '?' : c == '"' ? '.' : c));
     for (char c : name) lower_n += (char)tolower((unsigned char)c);
-    return fnmatch(lower_m.c_str(), lower_n.c_str(), 0) == 0;
+    return fnmatch(lower_m.c_str(), lower_n.c_str(), FNM_NOESCAPE) == 0;
 }
 
 /* ---- registry paths ---- */
