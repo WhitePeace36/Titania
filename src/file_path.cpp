@@ -369,8 +369,32 @@ static DWORD copy_out_u8(const char *s, LPSTR buf, DWORD n) { DWORD l = (DWORD)s
 static DWORD copy_out_a(const char *s, LPSTR buf, DWORD n) { tt::UA a(s, tt_file_cp()); return copy_out_u8(a, buf, n); }
 static DWORD copy_out_w(const char *s, LPWSTR buf, DWORD n) { WCHAR *w = tt_u2w(s, -1); DWORD l = (DWORD)tt_wcslen(w); if (l >= n) { free(w); return l + 1; } memcpy(buf, w, (l + 1) * 2); free(w); return l; }
 
-static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf) { char *t = tt_env_get("TEMP"); char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\", t ? t : "C:\\windows\\temp"); free(t); return copy_out_u8(p, buf, n); }
-static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf) { char p[MAX_PATH]; u8_GetTempPath(sizeof p, p); return copy_out_w(p, buf, n); }
+/* GetTempPath: the first of TMP, TEMP, USERPROFILE that is set, else the Windows directory; as a full path
+ * ("C:" is the current directory of C:) with one trailing backslash */
+static WINAPI DWORD u8_GetTempPath(DWORD n, LPSTR buf)
+{
+    char *t = nullptr;
+    for (const char *v : { "TMP", "TEMP", "USERPROFILE" }) {
+        t = tt_env_get(v);
+        if (t && *t) break;
+        free(t); t = nullptr;
+    }
+    char p[PATH_MAX * 2];
+    full_path(t ? t : "C:\\windows", p, sizeof p - 1);
+    free(t);
+    size_t l = strlen(p);
+    if (l && p[l - 1] != '\\') { p[l] = '\\'; p[l + 1] = 0; }
+    return copy_out_u8(p, buf, n);
+}
+/* The W function clears what it does not use (Windows): all n characters when the path does not fit, else from
+ * the path's end up to n, at most 32767 characters. The A function leaves the rest alone. */
+static WINAPI DWORD tt_GetTempPathW(DWORD n, LPWSTR buf)
+{
+    char p[PATH_MAX * 2]; u8_GetTempPath(sizeof p, p);
+    DWORD r = copy_out_w(p, buf, n), cap = n < 32767 ? n : 32767;
+    if (buf && n) { DWORD from = r < n ? r : 0; if (from < cap) memset(buf + from, 0, (size_t)(cap - from) * 2); }
+    return r;
+}
 static WINAPI DWORD tt_GetTempPath2W(DWORD n, LPWSTR buf) { return tt_GetTempPathW(n, buf); }
 /* GetTempFileName (B2): the name is built in a MAX_PATH buffer: a directory longer than MAX_PATH - 14
  * fails with ERROR_BUFFER_OVERFLOW (Windows; it used to overflow a stack buffer). With unique == 0 the
@@ -1022,7 +1046,7 @@ static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
     return copy_out_a(tmp, buf, n);
 }
 static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirectory(tt::AU(p, FCP)); }
-static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[MAX_PATH * 4]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }
+static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[PATH_MAX * 2]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }
 /* GetTempPath2: SYSTEM processes get C:\Windows\SystemTemp; a program's process never runs as SYSTEM */
 static WINAPI DWORD tt_GetTempPath2A(DWORD n, LPSTR buf) { return tt_GetTempPathA(n, buf); }
 static WINAPI UINT tt_GetTempFileNameA(LPCSTR dir, LPCSTR pre, UINT unique, LPSTR out)
