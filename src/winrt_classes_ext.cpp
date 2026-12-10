@@ -1020,13 +1020,16 @@ public:
         if (__atomic_exchange_n(&assigned_, 1, __ATOMIC_ACQ_REL) != 0) return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         if (handler) {
             handler->AddRef();
+            handler->AddRef(); /* ref for handler_ storage if not closed */
+            bool stored = false;
             {
                 tt::ScopedLock l(mu_);
                 if (!__atomic_load_n(&closed_, __ATOMIC_ACQUIRE)) {
                     handler_ = handler;
-                    handler->AddRef();
+                    stored = true;
                 }
             }
+            if (!stored) handler->Release();
             AddRef();
             handler->Invoke(this, hr_ >= 0 ? 1 : 3);
             handler->Release();
