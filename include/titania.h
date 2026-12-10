@@ -1271,6 +1271,7 @@ typedef struct tt_object {
     struct tt_object *port;
     ULONG_PTR port_key;
     uint8_t port_flags;                       /* FILE_SKIP_COMPLETION_PORT_ON_SUCCESS (1), FILE_SKIP_SET_EVENT_ON_HANDLE (2) */
+    uint32_t nt_busy;                         /* atomic count of pending event-less NT I/O requests on this file/socket (nt_io.cpp, sync.cpp) */
     uint32_t sock_ev_dirty;                   /* atomic count of WSAEventSelect sockets with deferred FD_READ/FD_OOB re-arm on this event */
     struct tt_shobj *sh;                      /* events, mutexes, semaphores shared with other processes (shobj.cpp) */
     void *sd;                                 /* its security descriptor (security.cpp: DWORD length + self-relative), NULL: the defaults */

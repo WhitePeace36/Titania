@@ -556,7 +556,7 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 {
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    o->port_flags = flags;
+    __atomic_or_fetch(&o->port_flags, flags, __ATOMIC_RELEASE);
     return TRUE;
 }
 
@@ -888,7 +888,11 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!cancel_all_kinds(o.get(), (OVERLAPPED_ *)tt_nt_req_find(ov), NULL)) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
+    tt_nt_req *pin = nullptr;
+    OVERLAPPED_ *target = (OVERLAPPED_ *)tt_nt_req_find_pin(ov, &pin);
+    bool any = cancel_all_kinds(o.get(), target, NULL);
+    if (pin) tt_nt_req_unpin(pin);
+    if (!any) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
 /* CancelIo: only the operations the calling thread issued on the object (bug: it cancelled every
@@ -1268,7 +1272,10 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
-    bool any = cancel_all_kinds(o.get(), (OVERLAPPED_ *)tt_nt_req_find(req), NULL);
+    tt_nt_req *pin = nullptr;
+    OVERLAPPED_ *target = (OVERLAPPED_ *)tt_nt_req_find_pin(req, &pin);
+    bool any = cancel_all_kinds(o.get(), target, NULL);
+    if (pin) tt_nt_req_unpin(pin);
     NTSTATUS st = any ? 0 : (NTSTATUS)0xC0000225;                                     /* STATUS_NOT_FOUND */
     IOSB_ out = {};
     out.Status = (LONG)st;

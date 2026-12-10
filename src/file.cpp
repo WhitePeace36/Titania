@@ -595,7 +595,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (ov && eof) { tt_set_last_error(o->u.file.overlapped ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov) 
+static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov)
 {
     if (nread) *nread = 0;   /* also when it fails, as on Windows */
     return file_read(h, buf, n, nread, ov, 0);
@@ -677,7 +677,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (pend) { if (written) *written = 0; tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov) 
+static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov)
 {
     if (written) *written = 0;
     return file_write(h, buf, n, written, ov, 0);
@@ -954,18 +954,31 @@ static NTSTATUS nt_file_async(HANDLE h, tt_object *o, tt_object *ev, void *apc, 
 {
     if (apc && o->port) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER: a completion port's handle takes no APC */
     int fd = o->u.file.fd;
-    if (!o->u.file.pipe && !o->u.file.sock && fd > 2 && seekable(o, fd)) {   /* such a handle has no file pointer */
+    bool reg = !o->u.file.pipe && !o->u.file.sock && fd > 2 && seekable(o, fd);
+    if (reg) {   /* such a handle has no file pointer */
         if (write && has_off && off == -1 /* FILE_WRITE_TO_END_OF_FILE */) off = lseek(fd, 0, SEEK_END);
         else if (!has_off || off < 0) return (NTSTATUS)0xC000000D;
     } else off = 0;
-    tt_nt_req *q = tt_nt_req_begin(io, ev, apc, ctx, off);
+    tt_nt_req *q = tt_nt_req_begin(o, io, ev, apc, ctx, off);
     if (!q) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
     DWORD saved = tt_get_last_error(), done = 0;
     BOOL ok = write ? file_write(h, buf, len, &done, (OVERLAPPED *)&q->ov, key) : file_read(h, buf, len, &done, (OVERLAPPED *)&q->ov, key);
     DWORD e = ok ? 0 : tt_get_last_error();
     NTSTATUS st = ok ? 0 : win_error_to_status(e);
+    if (!ok && o->u.file.sock) {
+        NTSTATUS os = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
+        if (os && os != (NTSTATUS)0x103) st = os;
+    }
     /* the few devices that do not know OVERLAPPED (/dev/null): done */
     if (ok && !q->completed) tt_nt_req_complete(o, q, 0, done, true);
+    /* regular seekable file with no event, APC, or IOCP packet: wait synchronously for io_uring completion
+     * so buffer and IO_STATUS_BLOCK are ready on return (legal on Windows; avoids returning pending) */
+    if (!ok && e == 997 && reg && !ev && !apc && !(o->port && ctx)) {
+        tt_ov_wait_sync(&q->ov);
+        st = (NTSTATUS)__atomic_load_n(&q->ov.Internal, __ATOMIC_ACQUIRE);
+        ok = (st == 0);
+        e = 0;
+    }
     st = tt_nt_req_end(q, ok, e, st);
     tt_set_last_error(saved);
     return st;
@@ -987,9 +1000,13 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     }
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
     if (eobj) tt_event_reset(eobj.get());
-    if (len && !file_probe_read_range(buf, len, &pst))   /* (a file's driver finds it out, not the system call) */
-        return fobj->type == TT_OBJ_FILE && !fobj->u.file.pipe && !fobj->u.file.sock ? (NTSTATUS)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */ : pst;
-    if (has_off && off_val < -2) return (NTSTATUS)0xC000000D;
+    if (len && !file_probe_read_range(buf, len, &pst)) {   /* (a file's driver finds user-range faults out; ProbeForRead rejects above user range) */
+        uintptr_t a = (uintptr_t)buf, end;
+        bool bad_range = __builtin_add_overflow(a, (uintptr_t)(len - 1), &end) || end > tt_probe_user_max();
+        return !bad_range && fobj->type == TT_OBJ_FILE && !fobj->u.file.pipe && !fobj->u.file.sock
+            ? (NTSTATUS)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */ : pst;
+    }
+    if (has_off && off_val < -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, true, &zs)) return zs;

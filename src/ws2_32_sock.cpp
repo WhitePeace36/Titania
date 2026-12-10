@@ -244,11 +244,21 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (!a || len < 2 || !user_readable(a, (size_t)len)) return fault();
     if (r.s->state == ST_LISTENING) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }   /* bug: Linux says EISCONN */
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
+    if (r.s->state == ST_FRESH) {
+        pthread_mutex_lock(&r.s->m);
+        r.s->errs[4] = 0; r.s->peek_err = 0;
+        pthread_mutex_unlock(&r.s->m);
+    }
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
     if (!rc) { reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); return 0; }
     if (errno != EINPROGRESS) {
         int e = errno;
         if (e == EISCONN) complete_connecting(r.s);
+        else if (e != EALREADY && r.s->type == SOCK_STREAM && r.s->state == ST_FRESH) {
+            pthread_mutex_lock(&r.s->m);
+            r.s->errs[4] = errno_to_wsa(e);
+            pthread_mutex_unlock(&r.s->m);
+        }
         if (tt_debug && (e != EALREADY || tt_debug >= 3)) {
             char b[80] = "";
             tt_ws_fmt_peer(ss, b, sizeof b);
@@ -262,8 +272,10 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (tt_debug) { char b[80] = ""; int e = errno; tt_ws_fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
     if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
-    int err = 0; socklen_t l = sizeof err; getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &l);
-    if (err) { set_state(r.s, ST_FRESH); set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
+    pthread_mutex_lock(&r.s->m);
+    int err = connect_result_locked(r.s);
+    pthread_mutex_unlock(&r.s->m);
+    if (err) { set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
     set_connected(r.s);
     return 0;
 }
@@ -683,9 +695,25 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     case K_INT: {
         /* a UDP socket's ICMP errors are no socket error on Windows (a port unreachable is the next
            receive's reset): taken with the error queue (bug: the read left the queue, POLLERR for good) */
-        if (ho == SO_ERROR && hl == SOL_SOCKET && is_udp(r.s)) { udp_note(r.s, udp_errq_take(s, 0).cls); v = 0; }
-        else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
-        if (ho == SO_ERROR && hl == SOL_SOCKET && v) v = errno_to_wsa(v);
+        if (ho == SO_ERROR && hl == SOL_SOCKET) {
+            if (is_udp(r.s)) { udp_note(r.s, udp_errq_take(s, 0).cls); v = 0; }
+            else {
+                if (host_int(hl, ho, &v)) return SOCKET_ERROR;
+                if (v) v = errno_to_wsa(v);
+                if (r.s->type == SOCK_STREAM) {
+                    pthread_mutex_lock(&r.s->m);
+                    if (v) {
+                        if (r.s->state == ST_CONNECTING) { r.s->errs[4] = v; r.s->state = ST_FRESH; r.s->afd_mute = 0; }
+                    } else if (r.s->peek_err) {
+                        v = errno_to_wsa(r.s->peek_err);
+                        r.s->peek_err = 0;
+                    } else if (r.s->errs[4]) {
+                        v = r.s->errs[4];
+                    }
+                    pthread_mutex_unlock(&r.s->m);
+                }
+            }
+        } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;   /* as set, else Windows' default for both (the host's sizes differ per protocol and say nothing a program can use) */
         if (*len >= 4) { *(int *)val = v; *len = 4; } else if (*len >= 1) { *val = (char)v; *len = 1; } else { set_wsa(WSAEFAULT); return SOCKET_ERROR; }

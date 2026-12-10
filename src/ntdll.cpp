@@ -547,9 +547,9 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         }
     }
     {   /* \Device\Afd and anything below it: the socket driver (ws2_32_afd.cpp) */
-        extern HANDLE tt_afd_open();
+        extern HANDLE tt_afd_open(bool inherit);
         if (!oac.RootDirectory && istarts(oac.name, "\\Device\\Afd") && (oac.name.size() == 11 || oac.name[11] == u'\\')) {
-            HANDLE h = tt_afd_open();
+            HANDLE h = tt_afd_open((oac.Attributes & 2 /* OBJ_INHERIT */) != 0);
             if (!h) return io->Status = (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
             memcpy(out, &h, sizeof h);
             io->Information = 1;   /* FILE_OPENED */
@@ -1016,7 +1016,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (len < sizeof flags) return ST_INFO_LENGTH_MISMATCH;
         memcpy(&flags, buf, sizeof flags);
         if (flags & ~7u) return ST_INVALID_PARAMETER;
-        o->port_flags |= flags;
+        __atomic_or_fetch(&o->port_flags, (uint8_t)flags, __ATOMIC_RELEASE);
         io->Information = 0;
         return io->Status = ST_SUCCESS;
     }
@@ -1310,7 +1310,7 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     }
-    if (o->u.file.sock || (code & ~0xFFFu) == 0x12000) {
+    if (o->type == TT_OBJ_FILE && (o->u.file.sock || (code & ~0xFFFu) == 0x12000)) {
         extern bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *res);
         NTSTATUS st;
         if (tt_afd_ioctl(h, o.get(), ev_ref.get(), apc, ctx, io, code, in, inl, out, outl, &st)) return (NTSTATUS_)st;
@@ -1394,7 +1394,7 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
     }
     if (o->type == TT_OBJ_FILE && o->u.file.pipe && o->u.file.overlapped && (code >> 16) == 0x11) {
         if (apc && o->port) return ST_INVALID_PARAMETER;
-        tt_nt_req *q = tt_nt_req_begin(io, ev_ref.get(), apc, ctx, 0);
+        tt_nt_req *q = tt_nt_req_begin(o.get(), io, ev_ref.get(), apc, ctx, 0);
         if (!q) return (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
         DWORD saved = tt_get_last_error();
         ULONG_PTR info = 0;

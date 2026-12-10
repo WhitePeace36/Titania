@@ -164,6 +164,9 @@ struct alignas(64) tt_sock {
     bool rd_shut = false;                      /* shutdown(SD_RECEIVE) */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
     uint32_t armed = 0;                        /* active epoll mask (0 when disarmed by EPOLLONESHOT/MOD) */
+    uint32_t afd_want = 0;                     /* atomic: the epoll events AFD polls need, 0: none */
+    uint32_t afd_mute = 0;                     /* AFD epoll bits that completed no poll: masked in update_interest (m) */
+    int peek_err = 0;                          /* host errno consumed by an internal MSG_PEEK, returned once by recv/SO_ERROR (m) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
@@ -178,8 +181,6 @@ struct alignas(64) tt_sock {
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
     struct tt_ws2::afd_ent *afd_polls = nullptr; struct tt_ws2::afd_poll *afd_main = nullptr;   /* IOCTL_AFD_POLL requests watching it (ws2_32_afd.cpp, afd_lock) */
-    uint32_t afd_want = 0;                     /* atomic: the epoll events those need, 0: none */
-    bool afd_quiet = false;                    /* hung up and none of them wants that: not watched for them (m) */
     int deferred_fd = -1;                      /* atomic: the connection a WSAAccept condition deferred (CF_DEFER), for the next accept */
 
     /* Isolated cache line for blocking-waiter list leaf lock (order: m -> wm) */
@@ -234,10 +235,12 @@ void run_user_apcs();
 uintptr_t cur_sp();
 extern pthread_once_t ep_once;
 void reactor_start();
+void finishing_begin();
+void finishing_end();
 void wait_reactor_finishing();
 tt_sock *sock_new(tt_object *o, int family, int type, int proto);
 extern uint64_t afd_next;
-void afd_ready(tt_sock *s, std::vector<afd_poll *> &out);
+void afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out);
 void afd_closed(tt_sock *s, std::vector<afd_poll *> &out);
 void afd_finish(std::vector<afd_poll *> &v);
 int afd_timeouts(std::vector<afd_poll *> &out);
@@ -292,6 +295,7 @@ bool reuse_locked(tt_sock *s);
 bool selected(const tt_sock *s);
 void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
 void set_connected(tt_sock *s);
+int connect_result_locked(tt_sock *s);
 void complete_connecting(tt_sock *s);
 void set_state(tt_sock *s, int state);
 void set_wsa(int e);

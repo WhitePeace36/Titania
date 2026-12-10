@@ -41,35 +41,57 @@ afd_poll *polls;
 }
 uint64_t tt_ws2::afd_next;                 /* atomic: the earliest deadline, 0: none (the reactor's timeout) */
 
-/* s->m held: the poll events the socket has now; *status: of a failed connection */
-static int afd_flags(tt_sock *s, int *status)
+static int connect_err_status(int wsa)
+{
+    int e = wsa == WSAECONNREFUSED ? ECONNREFUSED : wsa == WSAETIMEDOUT ? ETIMEDOUT :
+            wsa == WSAENETUNREACH ? ENETUNREACH : wsa == WSAEHOSTUNREACH ? EHOSTUNREACH :
+            wsa == WSAECONNRESET ? ECONNRESET : wsa == WSAECONNABORTED ? ECONNABORTED :
+            wsa == WSAEACCES ? EACCES : ECONNREFUSED;
+    return (int)errno_status(e);
+}
+/* s->m held: the poll events the socket has now; *status: of a failed connection; *rev_out: host poll revents */
+static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
 {
     int fd = s->o->u.file.fd, f = 0;
     *status = 0;
+    if (rev_out) *rev_out = 0;
     if (fd < 0) return P_CLOSE;
     bool stream = s->type == SOCK_STREAM;
     if (stream && s->state == ST_FRESH) {
         if (!s->errs[4]) return 0;
-        *status = (int)errno_status(s->errs[4] == WSAECONNREFUSED ? ECONNREFUSED : s->errs[4] == WSAETIMEDOUT ? ETIMEDOUT :
-                                    s->errs[4] == WSAENETUNREACH ? ENETUNREACH : s->errs[4] == WSAEHOSTUNREACH ? EHOSTUNREACH : ECONNREFUSED);
+        *status = connect_err_status(s->errs[4]);
         return P_CONNECT_ERR;
     }
     pollfd pf = { fd, POLLIN | POLLPRI | POLLOUT | POLLRDHUP, 0 };
     if (poll(&pf, 1, 0) < 0) return 0;
     int r = pf.revents;
+    if (rev_out) *rev_out = r;
     if (s->state == ST_LISTENING) return (r & POLLIN) || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0 ? P_ACCEPT : 0;
-    if (!stream) return (r & (POLLIN | POLLERR) ? P_READ : 0) | (r & POLLOUT ? P_WRITE : 0);
-    if (s->state == ST_CONNECTING && !(r & POLLOUT)) return 0;   /* (a connection that is up or failed: process() moved the state) */
+    if (!stream) return ((r & (POLLIN | POLLERR)) || (is_udp(s) && udp_readable_pending(s)) ? P_READ : 0) | (r & POLLOUT ? P_WRITE : 0);
+    if (s->state == ST_CONNECTING) {
+        if (!(r & (POLLOUT | POLLERR | POLLHUP))) return 0;
+        int cerr = connect_result_locked(s);
+        if (selected(s)) post_events(s, cerr ? WS_FD_CONNECT : WS_FD_CONNECT | WS_FD_WRITE);
+        if (cerr) {
+            *status = connect_err_status(s->errs[4]);
+            return P_CONNECT_ERR;
+        }
+    }
     f = P_CONNECT;
+    bool reset = s->dead || s->peek_err != 0;
     if (r & (POLLIN | POLLERR | POLLHUP | POLLRDHUP)) {
         char c;
         ssize_t k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
         if (k > 0) f |= P_READ;
-        else if (k < 0 && errno != EAGAIN && errno != EINTR) s->dead = true;
+        else if (k < 0 && errno != EAGAIN && errno != EINTR) {
+            int e = errno;
+            if (!s->peek_err) s->peek_err = e;
+            reset = true;
+        }
         if (k == 0 || (r & POLLRDHUP)) f |= P_HUP;
     }
     if (s->rd_shut) f &= ~P_HUP;   /* (its own shutdown(SD_RECEIVE), which the host reports like the peer's) */
-    if (s->dead) return (f & ~P_HUP) | P_RESET | P_WRITE;
+    if (reset) return (f & ~P_HUP) | P_RESET | P_WRITE;
     if (r & POLLPRI) {
         int in = 0; socklen_t l = sizeof in;
         getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &in, &l);
@@ -77,14 +99,16 @@ static int afd_flags(tt_sock *s, int *status)
     }
     return r & POLLOUT ? f | P_WRITE : f;
 }
-/* afd_lock held: what the reactor has to watch for the polls on a socket */
+/* afd_lock held: what the reactor has to watch for the polls on a socket (precise bits to avoid spinning on idle sockets) */
 static void want_locked(tt_sock *s)
 {
     uint32_t w = 0;
     for (afd_ent *e = s->afd_polls; e; e = e->next) {
-        if (e->mask & (P_READ | P_ACCEPT | P_HUP | P_RESET)) w |= EPOLLIN | EPOLLRDHUP;
+        if (e->mask & (P_READ | P_ACCEPT)) w |= EPOLLIN;
+        if (e->mask & P_HUP) w |= EPOLLRDHUP;
         if (e->mask & P_OOB) w |= EPOLLPRI;
-        if (e->mask & (P_WRITE | P_CONNECT | P_CONNECT_ERR)) w |= EPOLLOUT;
+        if (e->mask & P_WRITE) w |= EPOLLOUT;
+        if (e->mask & (P_RESET | P_CONNECT | P_CONNECT_ERR)) w |= EPOLLERR;
     }
     __atomic_store_n(&s->afd_want, w, __ATOMIC_RELEASE);
 }
@@ -129,12 +153,13 @@ static void complete(afd_poll *p, bool sync)
         poll_sock *os = (poll_sock *)((poll_params *)p->out + 1);
         for (size_t i = 0; i < p->n; i++) k += p->e[i].flags != 0;
         len = sizeof(poll_params) + k * sizeof(poll_sock);
-        NTSTATUS st;
-        if (tt_probe_write_range(p->out, len, &st)) {
-            poll_params h = p->head; h.count = k;
-            memcpy(p->out, &h, sizeof h);
+        poll_params h = p->head; h.count = k;
+        if (tt_poke_copy(p->out, &h, sizeof h)) {
             for (size_t i = 0; i < p->n; i++)
-                if (p->e[i].flags) { poll_sock x = { p->e[i].h, p->e[i].flags, p->e[i].status }; memcpy(os++, &x, sizeof x); }
+                if (p->e[i].flags) {
+                    poll_sock x = { p->e[i].h, p->e[i].flags, p->e[i].status };
+                    if (!tt_poke_copy(os++, &x, sizeof x)) break;
+                }
         }
     }
     tt_overlapped_complete(p->owner, p->ov, p->status, len, sync);
@@ -143,17 +168,29 @@ static void complete(afd_poll *p, bool sync)
 void tt_ws2::afd_finish(std::vector<afd_poll *> &v) { for (afd_poll *p : v) complete(p, false); v.clear(); }
 
 /* s->m held, something happened on a socket some poll watches (afd_polls) */
-void tt_ws2::afd_ready(tt_sock *s, std::vector<afd_poll *> &out)
+void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out)
 {
-    int status, f = afd_flags(s, &status);
-    tt::ScopedLock l(afd_lock);
-    for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
-        nx = e->next;
-        if (!(f & e->mask)) continue;
-        e->flags = f & e->mask; e->status = status;
-        if (nx && nx->p == e->p) nx = nx->next;   /* (the same socket twice in one poll: take_locked unlinks both) */
-        take_locked(e->p, 0, out);
+    int status, rev = 0;
+    int f = afd_flags(s, &status, &rev);
+    size_t before = out.size();
+    {
+        tt::ScopedLock l(afd_lock);
+        for (afd_ent *e = s->afd_polls, *nx; e; e = nx) {
+            nx = e->next;
+            if (!(f & e->mask)) continue;
+            e->flags = f & e->mask; e->status = status;
+            if (nx && nx->p == e->p) nx = nx->next;   /* (the same socket twice in one poll: take_locked unlinks both) */
+            take_locked(e->p, 0, out);
+        }
+        if (out.size() > before) finishing_begin();   /* under afd_lock so afd_cancel/close waits for afd_finish */
     }
+    if (out.size() == before) {
+        uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE);
+        uint32_t still = (rev & POLLIN ? (uint32_t)EPOLLIN : 0u) | (rev & POLLPRI ? (uint32_t)EPOLLPRI : 0u) |
+                         (rev & POLLOUT ? (uint32_t)EPOLLOUT : 0u) | (rev & POLLRDHUP ? (uint32_t)EPOLLRDHUP : 0u);
+        s->afd_mute |= ev & w & still;
+    }
+    if (ev & (EPOLLERR | EPOLLHUP)) s->afd_mute = ~0u;   /* cannot be masked in epoll: stop arming AFD on this socket */
 }
 /* the reactor: polls whose time is over; milliseconds until the next one, -1 none */
 int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
@@ -162,6 +199,7 @@ int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
     tt::ScopedLock l(afd_lock);
     uint64_t now = mono_ns();
     for (afd_poll *p = polls, *nx; p; p = nx) { nx = p->next; if (p->deadline && p->deadline <= now) take_locked(p, 0x102 /* STATUS_TIMEOUT */, out); }
+    if (!out.empty()) finishing_begin();   /* under afd_lock so afd_cancel/close waits for afd_finish */
     uint64_t t = afd_next;
     if (!t) return -1;
     uint64_t ms = t <= now ? 0 : (t - now + 999999) / 1000000;
@@ -220,7 +258,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     if (any || !h.timeout) { complete(p, true); *err = 0; return 0; }
     if (h.timeout != INT64_MAX) {
         int64_t rel = h.timeout;   /* 100 ns: negative is relative, else absolute (the system time) */
-        if (rel < 0) rel = -rel;
+        if (rel < 0) rel = rel == INT64_MIN ? INT64_MAX : -rel;
         else { timespec ts; clock_gettime(CLOCK_REALTIME, &ts); rel -= (int64_t)ts.tv_sec * 10000000 + ts.tv_nsec / 100 + 116444736000000000LL; if (rel < 1) rel = 1; }
         if (rel > INT64_MAX / 400) rel = INT64_MAX / 400;
         p->deadline = mono_ns() + (uint64_t)rel * 100;
@@ -248,9 +286,17 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     for (tt_object *so : arm) {
         tt_sock *s = so->u.file.sock;
         pthread_mutex_lock(&s->m);
-        if (s->closed) afd_closed(s, done); else { s->afd_quiet = false; update_interest(s); }
+        if (s->closed) afd_closed(s, done); else { s->afd_mute = 0; update_interest(s); }
         pthread_mutex_unlock(&s->m);
         tt_object_release(so);
+    }
+    /* if \Device\Afd's last handle closed concurrently while linking, cancel the poll now */
+    if (o->u.file.sock && !o->u.file.sock->type && __atomic_load_n(&o->u.file.sock->closed, __ATOMIC_SEQ_CST)) {
+        tt::ScopedLock l(afd_lock);
+        for (afd_poll *q = polls, *nx; q; q = nx) {
+            nx = q->next;
+            if (q->owner == o) take_locked(q, S_CANCELLED, done);
+        }
     }
     if (wake) { uint64_t one = 1; ssize_t w = write(ep_wake, &one, 8); (void)w; }
     afd_finish(done);
@@ -258,14 +304,17 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     return 0x103;
 }
 /* NtOpenFile/NtCreateFile of \Device\Afd, \Device\Afd\anything */
-HANDLE tt_afd_open()
+HANDLE tt_afd_open(bool inherit)
 {
     int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
     if (fd < 0) return nullptr;
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = fd;
     sock_new(o, 0, 0, 0);
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return nullptr; }
+    if (inherit) tt_handle_set_flags(h, 1, 1);
+    return h;
 }
 template <class F> static F k_ws(const char *n) { return (F)tt_builtin_lookup("ws2_32", n); }
 struct recv_params { WSABUF *bufs; ULONG n; int afd, tdi; };
@@ -358,7 +407,7 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
     if (apc && o->port) { *res = STATUS_INVALID_PARAMETER; return true; }
     if (fn != A_POLL && !o->u.file.sock->type) { *res = (NTSTATUS)0xC0000008; return true; }
     DWORD saved = tt_get_last_error(), err = 1;
-    tt_nt_req *q = tt_nt_req_begin(iosb, ev, apc, ctx, 0);
+    tt_nt_req *q = tt_nt_req_begin(o, iosb, ev, apc, ctx, 0);
     if (!q) { *res = (NTSTATUS)0xC000009A; return true; }
     NTSTATUS st = 0x103;
     if (fn == A_POLL) st = afd_poll_ioctl(o, q, in, inl, out, outl, &err);
@@ -407,13 +456,22 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
         case A_GETSOCKNAME: st = afd_getsockname(r, out, outl, &info); goto now;
         case A_LISTEN: {
             static auto lis = k_ws<int (WINAPI *)(SOCKET, int)>("listen");
-            st = inl < 12 ? STATUS_INVALID_PARAMETER : !lis((SOCKET)h, ((const int *)in)[1]) ? 0 : (NTSTATUS)0xC000000D;
+            int backlog = 0;
+            if (inl >= 12) memcpy(&backlog, (const char *)in + 4, sizeof backlog);
+            st = inl < 12 ? STATUS_INVALID_PARAMETER : !lis((SOCKET)h, backlog) ? 0 : (NTSTATUS)0xC000000D;
             goto now;
         }
         case A_DISCONNECT: {   /* { flags: 1 send, 2 receive, 4 abort; timeout } */
             if (inl < 4) { st = STATUS_INVALID_PARAMETER; break; }
             static auto shut = k_ws<int (WINAPI *)(SOCKET, int)>("shutdown");
-            int f = *(const int *)in & 3;
+            int df = 0;
+            memcpy(&df, in, sizeof df);
+            int f = df & 3;
+            if (df & 4) {   /* AFD_DISCONNECT_ABORT: linger {1,0} + full disconnect */
+                struct linger lg = { 1, 0 };
+                setsockopt(r.fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+                f = 3;
+            }
             st = !f ? 0 : !shut((SOCKET)h, f == 1 ? SHUT_WR : f == 2 ? SHUT_RD : SHUT_RDWR) ? 0 : (NTSTATUS)0xC000020C /* STATUS_CONNECTION_DISCONNECTED */;
             goto now;
         }

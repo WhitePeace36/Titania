@@ -303,23 +303,29 @@ static pthread_mutex_t rel_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_object *> rel_list;   /* references dropped by the reactor after its current batch */
 
 static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
-/* operations the reactor took off their queues and has not finished yet: cancelling and closing wait for them, as
- * Windows has an I/O's completion before CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after
- * closesocket had returned and the program had freed it). Odd: finishing; the futex word waiters sleep on */
+/* operations taken off their queues (reactor ops, AFD polls, IP Helper address-change notes) and not
+ * finished yet: cancelling and closing wait for them, as Windows has an I/O's completion before
+ * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
+ * and the program had freed it). Plain count of active finishers; waiters sleep on its futex word. */
 static uint32_t finishing, finishing_waiters;
+void tt_ws2::finishing_begin() { __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST); }
+void tt_ws2::finishing_end()
+{
+    if (__atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST) == 0 &&
+        __atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST))
+        syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+}
 static void wait_finishing()
 {
     if (on_reactor_thread) return;
     uint32_t v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST);
-    if (!(v & 1)) return;
+    if (!v) return;
+    tt_nosuspend_enter();
     __atomic_add_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&finishing, __ATOMIC_SEQ_CST) == v) syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
+    while ((v = __atomic_load_n(&finishing, __ATOMIC_SEQ_CST)) != 0)
+        syscall(SYS_futex, &finishing, FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
     __atomic_sub_fetch(&finishing_waiters, 1, __ATOMIC_SEQ_CST);
-}
-static void finishing_over()
-{
-    __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST)) syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    tt_nosuspend_leave();
 }
 void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
 static void *reactor(void *)
@@ -330,7 +336,7 @@ static void *reactor(void *)
     std::vector<afd_poll *> pdone;
     for (;;) {
         int wait = afd_timeouts(pdone);
-        afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
+        if (!pdone.empty()) { afd_finish(pdone); finishing_end(); }   /* (the ones whose time is over, before this thread sleeps) */
         int n = epoll_wait(ep_fd, evs, 64, wait);
         if (n < 0) { if (errno == EINTR) continue; break; }
         for (int i = 0; i < n; i++) {
@@ -338,14 +344,18 @@ static void *reactor(void *)
             tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: its registration reference is released after this batch at the earliest */
             pthread_mutex_lock(&s->m);
             if (!s->closed && s->armed) process(s, evs[i].events, done, pdone);
-            if (!done.empty()) __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST);   /* (under s->m: whoever finds the queue empty sees it) */
+            bool has_done = !done.empty();
+            if (has_done) finishing_begin();   /* (under s->m: whoever finds the queue empty sees it) */
             pthread_mutex_unlock(&s->m);
-            if (!done.empty()) {
+            if (has_done) {
                 for (done_op &d : done) finish(d.op, d.status, false);
                 done.clear();
-                finishing_over();
+                finishing_end();
             }
-            afd_finish(pdone);
+            if (!pdone.empty()) {
+                afd_finish(pdone);
+                finishing_end();
+            }
         }
         std::vector<tt_object *> rel;
         { tt::ScopedLock l(rel_lock); rel.swap(rel_list); }
@@ -398,8 +408,10 @@ void tt_ws2::update_interest(tt_sock *s)
     if (!s->rq.empty()) want |= EPOLLIN | EPOLLRDHUP;
     if (!s->wq.empty()) want |= EPOLLOUT;
     /* (a stream socket not connected yet would report a hangup all the time) */
-    if (uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE); __builtin_expect(w, 0) && !s->afd_quiet && (s->type != SOCK_STREAM || s->state != ST_FRESH))
-        want |= s->state == ST_CONNECTING ? EPOLLOUT : s->state == ST_LISTENING ? w & EPOLLIN : w;
+    if (uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE); __builtin_expect(w, 0) && (s->type != SOCK_STREAM || s->state != ST_FRESH)) {
+        uint32_t aw = s->state == ST_CONNECTING ? EPOLLOUT : s->state == ST_LISTENING ? (w & EPOLLIN) : w;
+        want |= aw & ~s->afd_mute;
+    }
     int fd = s->o->u.file.fd;
     if (s->closed || fd < 0) want = 0;
     if (want == s->armed) return;
@@ -582,6 +594,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
     retire_fd_locked(s, old);
     s->state = ST_FRESH; s->rd_eof = s->dead = false; s->connected_at = 0;
+    s->afd_mute = 0; s->peek_err = 0; s->errs[4] = 0;
     if (s->deferred_reenable) {
         __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
         if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
@@ -750,6 +763,21 @@ static void slice_iov(const iovec *iov, size_t niov, size_t skip, iovec *stk, si
     *out_iov = dst;
     *out_n = n;
 }
+static inline int take_peek_err_locked(tt_sock *s)
+{
+    int pe = s->peek_err;
+    if (pe) s->peek_err = 0;
+    return pe;
+}
+static inline int take_peek_err(tt_sock *s)
+{
+    if (!__builtin_expect(__atomic_load_n(&s->peek_err, __ATOMIC_RELAXED), 0)) return 0;
+    pthread_mutex_lock(&s->m);
+    int pe = s->peek_err;
+    if (pe) s->peek_err = 0;
+    pthread_mutex_unlock(&s->m);
+    return pe;
+}
 /* one attempt: 0 not ready, 1 finished (*st set), 2 moved to another socket's queue */
 static int attempt(tt_sock *s, sock_op *op, DWORD *st)
 {
@@ -763,6 +791,9 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             char peek;
             ssize_t r;
             do r = recv(fd, &peek, 1, (op->flags & MSG_OOB) | MSG_PEEK | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            if (r == 0 || (r < 0 && errno == ENOTCONN)) {
+                if (int pe = take_peek_err_locked(s)) { *st = errno_status(pe); return 1; }
+            }
             if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
             if (r < 0) { *st = errno_status(errno); return 1; }
             op->done = 0;
@@ -783,6 +814,9 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             if (u == 1) errno = ECONNRESET;
             if (u) break;
         }
+        if (r == 0 || (r < 0 && errno == ENOTCONN)) {
+            if (int pe = take_peek_err_locked(s)) { *st = errno_status(pe); return 1; }
+        }
         if (r < 0 && errno == EAGAIN) return 0;
         if (r < 0) { *st = errno_status(errno); return 1; }
         op->done = (size_t)r;
@@ -801,9 +835,8 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
     case OP_CONNECT: {
         pollfd p = { fd, POLLOUT, 0 };
         if (poll(&p, 1, 0) <= 0) return 0;
-        int err = 0; socklen_t l = sizeof err; getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l);
-        if (err) { s->state = ST_FRESH; *st = errno_status(err); return 1; }
-        s->state = ST_CONNECTED; s->connected_at = time(nullptr);
+        int err = connect_result_locked(s);
+        if (err) { *st = errno_status(err); return 1; }
         op->kind = OP_SEND;
         if (!op->total) { *st = 0; return 1; }
     }
@@ -858,15 +891,16 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         abort_waiters_locked(as);
         retire_fd_locked(as, old);
         as->state = ST_CONNECTED; as->connected_at = time(nullptr);
+        as->afd_mute = 0;
         as->family = s->family; as->type = s->type; as->proto = s->proto;
         put_addr_block(op->abuf + op->rlen, op->llen, &local, ll);
         put_addr_block(op->abuf + op->rlen + op->llen, op->rmlen, &peer, pl);
         op->accepted = true;
-        if (!op->rlen) { pthread_mutex_unlock(&as->m); *st = 0; return 1; }
+        if (!op->rlen) { update_interest(as); pthread_mutex_unlock(&as->m); *st = 0; return 1; }
         ssize_t r;
         do r = recv(nfd, op->abuf, op->rlen, MSG_DONTWAIT); while (r < 0 && errno == EINTR);
-        if (r >= 0) { pthread_mutex_unlock(&as->m); op->done = (size_t)r; *st = 0; return 1; }
-        if (errno != EAGAIN) { int e = errno; pthread_mutex_unlock(&as->m); *st = errno_status(e); return 1; }
+        if (r >= 0) { update_interest(as); pthread_mutex_unlock(&as->m); op->done = (size_t)r; *st = 0; return 1; }
+        if (errno != EAGAIN) { int e = errno; update_interest(as); pthread_mutex_unlock(&as->m); *st = errno_status(e); return 1; }
         op->tracked = true;
         s->accepted_ops.push_back(op);
         as->rq.push_back(op);
@@ -932,11 +966,10 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
     bool peek_eagain = false;
     if (s->state == ST_CONNECTING) {
         if (e & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {
-            int err = 0; socklen_t l = sizeof err; getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l);
-            fire |= WS_FD_CONNECT; s->errs[4] = err ? errno_to_wsa(err) : 0;
+            int err = connect_result_locked(s);
+            fire |= WS_FD_CONNECT;
             if (tt_debug) TT_TRACE("socket fd %d: connected (error %d), mask %#x enabled %#x ev %p\n", fd, err, (unsigned)s->mask, (unsigned)s->enabled, (void *)s->ev);
-            if (err) s->state = ST_FRESH;
-            else { s->state = ST_CONNECTED; s->connected_at = time(nullptr); fire |= WS_FD_WRITE; }
+            if (!err) fire |= WS_FD_WRITE;
         }
     } else if (s->state == ST_LISTENING) {
         if (e & EPOLLIN) fire |= WS_FD_ACCEPT;
@@ -948,11 +981,13 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
         if (e & (EPOLLIN | EPOLLRDHUP | EPOLLERR | EPOLLHUP)) {
             char c; ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
             int err = r < 0 ? errno : 0;
+            if (r < 0 && err != EAGAIN && err != EINTR && !s->peek_err) s->peek_err = err;
             if (r > 0) fire |= WS_FD_READ;
             /* A reset is FD_CLOSE with WSAECONNABORTED on Windows (not the WSAECONNRESET the
              * WSAAsyncSelect page suggests): Wine's test_close_events checks that against Windows. */
-            if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (e & EPOLLERR))) {
-                if (!s->dead) { s->dead = true; fire |= WS_FD_CLOSE; s->errs[5] = !err || err == ECONNRESET || err == EPIPE ? WSAECONNABORTED : errno_to_wsa(err); }
+            if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (e & EPOLLERR)) || (!r && s->peek_err)) {
+                int ce = err ? err : s->peek_err;
+                if (!s->dead) { s->dead = true; fire |= WS_FD_CLOSE; s->errs[5] = !ce || ce == ECONNRESET || ce == EPIPE ? WSAECONNABORTED : errno_to_wsa(ce); }
             } else if (!s->rd_eof && (r == 0 || (e & (EPOLLRDHUP | EPOLLHUP)))) {
                 /* the FIN: FD_CLOSE at once, also while data is still unread (FD_READ comes first) */
                 s->rd_eof = true; fire |= WS_FD_CLOSE; s->errs[5] = 0;
@@ -971,10 +1006,8 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
             if (e & ((s->armed & ~ops) | EPOLLERR | EPOLLHUP)) __atomic_store_n(&s->quiet, true, __ATOMIC_RELAXED);
         }
     }
-    if (__builtin_expect(__atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE), 0)) {
-        afd_ready(s, pout);
-        if (e & (EPOLLERR | EPOLLHUP)) s->afd_quiet = true;   /* it stays so: for a poll that does not ask for that it would report for ever */
-    }
+    if (__builtin_expect(__atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE), 0))
+        afd_ready(s, e, pout);
     s->armed = 0;   /* EPOLLONESHOT disarmed this fd on event delivery */
     update_interest(s);
 }
@@ -1262,6 +1295,9 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             char peek;
             ssize_t r;
             do r = recv(fd, &peek, 1, (flags & MSG_OOB) | MSG_PEEK | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
+            if (r == 0 || (r < 0 && errno == ENOTCONN)) {
+                if (int pe = take_peek_err_locked(s)) { r = -1; errno = pe; }
+            }
             if (r >= 0) {
                 if (msg) msg->dwFlags = 0;
                 pthread_mutex_unlock(&s->m);
@@ -1297,6 +1333,9 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 int u = udp_icmp_recv(s, fd, errno);
                 if (u == 1) errno = ECONNRESET;
                 if (u) break;
+            }
+            if (r == 0 || (r < 0 && errno == ENOTCONN)) {
+                if (int pe = take_peek_err_locked(s)) { r = -1; errno = pe; }
             }
             if (r >= 0) {
                 if (from && fromlen) addr_out(&ss, m.msg_namelen, from, fromlen);
@@ -1419,7 +1458,7 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     pthread_mutex_unlock(&s->m);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
     bool polled = afd_cancel(o, ov, only);
-    if (c.empty() && !polled) wait_finishing();   /* (nothing left to cancel, but its completion may be on its way) */
+    wait_finishing();   /* always: the reactor may still be finishing another op or poll it took off this handle */
     return !c.empty() || polled;
 }
 bool tt_sock_synchronous(tt_object *o) { return o->u.file.sock->sync_io; }
@@ -1666,12 +1705,14 @@ void tt_ws2::flush_deferred_locked(tt_sock *s)
                         char c;
                         ssize_t r = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
                         int err = r < 0 ? errno : 0;
+                        if (r < 0 && err != EAGAIN && err != EINTR && !s->peek_err) s->peek_err = err;
                         if (r > 0 && (act & WS_FD_READ)) fire |= WS_FD_READ;
-                        if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (re & POLLERR))) {
+                        if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (re & POLLERR)) || (!r && s->peek_err)) {
+                            int ce = err ? err : s->peek_err;
                             if (!s->dead) {
                                 s->dead = true;
                                 fire |= WS_FD_CLOSE;
-                                s->errs[5] = (!err || err == ECONNRESET || err == EPIPE) ? WSAECONNABORTED : errno_to_wsa(err);
+                                s->errs[5] = (!ce || ce == ECONNRESET || ce == EPIPE) ? WSAECONNABORTED : errno_to_wsa(ce);
                             }
                         } else if (!s->rd_eof && (r == 0 || (re & (POLLRDHUP | POLLHUP)))) {
                             s->rd_eof = true;
@@ -1787,10 +1828,22 @@ void tt_ws2::reenable(tt_sock *s, LONG bits, bool consumed)
     if (selected(s)) { __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED); update_interest(s); }
     pthread_mutex_unlock(&s->m);
 }
+int tt_ws2::connect_result_locked(tt_sock *s)
+{
+    int fd = s->o->u.file.fd;
+    int err = 0; socklen_t l = sizeof err;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l);
+    s->errs[4] = err ? errno_to_wsa(err) : 0;
+    s->afd_mute = 0;
+    if (err) s->state = ST_FRESH;
+    else { s->state = ST_CONNECTED; s->connected_at = time(nullptr); }
+    return err;
+}
 void tt_ws2::set_state(tt_sock *s, int state)
 {
     pthread_mutex_lock(&s->m);
     s->state = state;
+    s->afd_mute = 0;
     if (state == ST_CONNECTED) s->connected_at = time(nullptr);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
@@ -1800,6 +1853,7 @@ void tt_ws2::set_connected(tt_sock *s)
 {
     pthread_mutex_lock(&s->m);
     s->state = ST_CONNECTED; s->connected_at = time(nullptr);
+    s->afd_mute = 0;
     post_connected(s);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
@@ -1809,6 +1863,7 @@ void tt_ws2::complete_connecting(tt_sock *s)
     pthread_mutex_lock(&s->m);
     if (s->state == ST_CONNECTING) {
         s->state = ST_CONNECTED; s->connected_at = time(nullptr);
+        s->afd_mute = 0;
         post_connected(s);
         update_interest(s);
     }
@@ -2001,6 +2056,9 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable)
         if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) break;
     }
     int e = errno;
+    if (n == 0 || (n < 0 && e == ENOTCONN)) {
+        if (int pe = take_peek_err(r.s)) { n = -1; e = pe; }
+    }
     if (n >= 0 && r.s->state == ST_CONNECTING) set_state(r.s, ST_CONNECTED);
     bool consumed = (n >= 0 && !(flags & MSG_PEEK)) || (e == ECONNRESET && is_udp(r.s));
     if (n >= 0 || e == EAGAIN || (e == ECONNRESET && is_udp(r.s))) reenable(r.s, WS_FD_READ | WS_FD_OOB, consumed);

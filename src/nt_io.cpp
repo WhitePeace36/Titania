@@ -2,14 +2,34 @@
 #include "nt_io.h"
 
 extern void tt_iocp_post(tt_object *o, ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes);
+extern void tt_ov_wake_if_needed(void *ovp);
 
 tt_nt_req tt_nt_reqs[TT_NT_REQS];   /* .bss: only the slots in use cost memory */
 LONG tt_nt_req_live;                /* requests begun and not done (atomic) */
 static pthread_mutex_t req_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_nt_req *req_free;
 static size_t req_used;             /* slots handed out at least once */
+static constexpr size_t REQ_BUCKETS = 256;
+static tt_nt_req *req_buckets[REQ_BUCKETS];
 
-tt_nt_req *tt_nt_req_begin(void *iosb, tt_object *ev, void *apc, void *ctx, int64_t off)
+static inline size_t iosb_bucket(const void *p)
+{
+    uintptr_t h = (uintptr_t)p >> 4;
+    h ^= h >> 8;
+    return h & (REQ_BUCKETS - 1);
+}
+
+static void req_clear_busy(tt_nt_req *r)
+{
+    tt_object *f = __atomic_exchange_n(&r->file, nullptr, __ATOMIC_ACQ_REL);
+    if (!f) return;
+    tt_obj_lock(f);
+    if (__atomic_sub_fetch(&f->nt_busy, 1, __ATOMIC_ACQ_REL) == 0) tt_obj_wake_locked(f);
+    tt_obj_unlock(f);
+    tt_object_release(f);
+}
+
+tt_nt_req *tt_nt_req_begin(tt_object *o, void *iosb, tt_object *ev, void *apc, void *ctx, int64_t off)
 {
     tt_nt_req *r;
     {
@@ -17,14 +37,30 @@ tt_nt_req *tt_nt_req_begin(void *iosb, tt_object *ev, void *apc, void *ctx, int6
         if (req_free) { r = req_free; req_free = r->next; }
         else if (req_used < TT_NT_REQS) r = &tt_nt_reqs[req_used++];
         else return nullptr;
-        r->iosb = iosb;             /* under the lock, as tt_nt_req_find reads it */
+        r->iosb = iosb;             /* under the lock, as tt_nt_req_find_pin reads it */
+        r->refs = 2;
+        r->completed = false;
+        if (iosb) {
+            tt_nt_req **hd = &req_buckets[iosb_bucket(iosb)];
+            r->hnext = *hd;
+            if (*hd) (*hd)->hpprev = &r->hnext;
+            r->hpprev = hd;
+            *hd = r;
+        } else {
+            r->hnext = nullptr;
+            r->hpprev = nullptr;
+        }
     }
     r->ov.Internal = r->ov.InternalHigh = 0;
     r->ov.Offset = (DWORD)off; r->ov.OffsetHigh = (DWORD)((uint64_t)off >> 32);
     r->ov.hEvent = nullptr;         /* the event and the packet are tt_nt_req_complete's */
-    r->ev = ev; r->apc = apc; r->ctx = ctx; r->thread = nullptr;
-    r->refs = 2; r->completed = false;
+    r->ev = ev; r->file = nullptr; r->apc = apc; r->ctx = ctx; r->thread = nullptr;
     if (ev) { __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL); tt_event_reset(ev); }
+    else if (o && o->type == TT_OBJ_FILE && !(__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 2)) {
+        __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&r->file, o, __ATOMIC_RELEASE);
+    }
     if (apc) { r->thread = tt_current(); tt_thread_pin(r->thread); }
     __atomic_add_fetch(&tt_nt_req_live, 1, __ATOMIC_RELAXED);
     return r;
@@ -32,9 +68,16 @@ tt_nt_req *tt_nt_req_begin(void *iosb, tt_object *ev, void *apc, void *ctx, int6
 static void req_unref(tt_nt_req *r, LONG n)
 {
     if (__atomic_sub_fetch(&r->refs, n, __ATOMIC_ACQ_REL)) return;
+    req_clear_busy(r);
     if (r->ev) tt_object_release(r->ev);
     __atomic_sub_fetch(&tt_nt_req_live, 1, __ATOMIC_RELAXED);
     tt::ScopedLock l(req_lock);
+    if (r->hpprev) {
+        *r->hpprev = r->hnext;
+        if (r->hnext) r->hnext->hpprev = r->hpprev;
+        r->hpprev = nullptr;
+        r->hnext = nullptr;
+    }
     r->iosb = nullptr; r->next = req_free; req_free = r;
 }
 NTSTATUS tt_nt_req_end(tt_nt_req *r, bool ok, DWORD error, NTSTATUS failed)
@@ -57,23 +100,35 @@ void tt_nt_queue_apc(tt_thread *t, void *fn, void *ctx, void *iosb)
 
 void tt_nt_req_complete(tt_object *o, tt_nt_req *r, DWORD status, ULONG_PTR bytes, bool sync_success)
 {
-    tt_object *port = o && !r->apc && r->ctx && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
+    tt_object *port = o && !r->apc && r->ctx && !(sync_success && (__atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
-    r->ov.InternalHigh = bytes;
-    __atomic_store_n(&r->ov.Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
     char *io = (char *)r->iosb;
     if (tt_poke((ULONG_PTR *)(io + sizeof(void *)), bytes)) tt_poke<true>((DWORD *)io, status);
+    tt_ov_wake_if_needed(r->iosb);
+    r->ov.InternalHigh = bytes;
     __atomic_store_n(&r->completed, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->ov.Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+    tt_ov_wake_if_needed(&r->ov);
+    req_clear_busy(r);
     if (r->ev) tt_event_set(r->ev);
     if (r->apc) tt_nt_queue_apc(r->thread, r->apc, r->ctx, r->iosb);
     else if (port) tt_iocp_post(port, key, r->ctx, status, bytes);
     req_unref(r, 1);
 }
-void *tt_nt_req_find(void *iosb)
+void *tt_nt_req_find_pin(void *iosb, tt_nt_req **pin)
 {
+    *pin = nullptr;
     if (!iosb || !__atomic_load_n(&tt_nt_req_live, __ATOMIC_RELAXED)) return iosb;
     tt::ScopedLock l(req_lock);
-    for (size_t i = 0; i < req_used; i++)
-        if (tt_nt_reqs[i].iosb == iosb && !__atomic_load_n(&tt_nt_reqs[i].completed, __ATOMIC_ACQUIRE)) return &tt_nt_reqs[i];
+    for (tt_nt_req *r = req_buckets[iosb_bucket(iosb)]; r; r = r->hnext) {
+        if (r->iosb != iosb || __atomic_load_n(&r->completed, __ATOMIC_ACQUIRE)) continue;
+        LONG rc = __atomic_load_n(&r->refs, __ATOMIC_RELAXED);
+        while (rc > 0 && !__atomic_compare_exchange_n(&r->refs, &rc, rc + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+        if (rc > 0) { *pin = r; return r; }
+    }
     return iosb;
+}
+void tt_nt_req_unpin(tt_nt_req *r)
+{
+    if (r) req_unref(r, 1);
 }

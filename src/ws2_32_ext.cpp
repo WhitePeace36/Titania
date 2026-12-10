@@ -67,6 +67,11 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
+    if (r.s->state == ST_FRESH) {
+        pthread_mutex_lock(&r.s->m);
+        r.s->errs[4] = 0; r.s->peek_err = 0;
+        pthread_mutex_unlock(&r.s->m);
+    }
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
     if (__builtin_expect(tt_debug, 0)) {   /* the peer: the only place an overlapped connect names it */
         extern void tt_ws_fmt_peer(const sockaddr_storage &ss, char *out, size_t cap);   /* ws2_32_sock.cpp */
@@ -80,6 +85,9 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
         if (e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH || e == ETIMEDOUT || e == ECONNRESET) {
             /* the host knows the outcome at once (no route): on Windows a connection that cannot be made is still
              * pending first and completes with the error (event, port, Internal), exactly once */
+            pthread_mutex_lock(&r.s->m);
+            r.s->errs[4] = errno_to_wsa(e);
+            pthread_mutex_unlock(&r.s->m);
             sock_op *op = new_op(r.o.get(), ov, nullptr);
             op->kind = OP_CONNECT;
             tt_overlapped_start(ov);
@@ -280,9 +288,13 @@ static void addr_changed(void *p)
             c.push_back(*it); it = s->notes.erase(it);
         }
         s->note_armed = false;
+        if (!c.empty()) finishing_begin();
         pthread_mutex_unlock(&s->m);
     }
-    for (sock_op *op : c) finish(op, 0, false);
+    if (!c.empty()) {
+        for (sock_op *op : c) finish(op, 0, false);
+        finishing_end();
+    }
     tt_object_release(o);
 }
 static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WSAOV *ov, void *cb)
@@ -657,7 +669,9 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
         /* the connection ended before: FD_CLOSE again (after FD_READ for data still unread); epoll
          * no longer reports the hang-up */
         char c; LONG f = WS_FD_CLOSE;
-        if (recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
+        ssize_t k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (k > 0) { f |= WS_FD_READ; s->errs[0] = 0; }
+        else if (k < 0 && errno != EAGAIN && errno != EINTR && !s->peek_err) s->peek_err = errno;
         post_events(s, f);
     } else memset(s->errs, 0, sizeof s->errs);
     update_interest(s);

@@ -190,7 +190,7 @@ src/services.cpp        ^(services|tasksched)
 src/share.cpp           ^(files|ntdll|shared|process|dllpath)
 src/steam.cpp           ^(steam|anticheat)
 src/uring.cpp           ^(iocp|files|pipe|ntdll)
-src/nt_io.cpp           ^(afd|iocp|files|pipe|ntdll|sockext)
+src/nt_io.*             ^(afd|iocp|files|pipe|ntdll|sockext)
 src/wgi.cpp             ^(gameinput|xinput|dinput|hid)
 src/wgi_ff.cpp          ^gameinput \(
 src/amd_*               ^amdlibs
