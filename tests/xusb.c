@@ -666,7 +666,7 @@ int main(void)
     for (int k = 0; k < 2 && dinput; k++) {
         CHECK(!_wcsicmp(before[k].di, before[k].raw), "GUIDANDPATH %ls == RIDI_DEVICENAME %ls", before[k].di, before[k].raw);
         CHECK(in_hid_list(before[k].di), "a SetupDi HID interface: %ls", before[k].di);
-        CHECK(wcsstr(before[k].di, L"&ig_00#") != NULL && wcsstr(before[k].raw, L"&IG_00#") != NULL, "XInput pads carry IG_00: %ls", before[k].raw);
+        CHECK(wcsstr(before[k].di, L"&IG_00#") != NULL && wcsstr(before[k].raw, L"&IG_00#") != NULL, "XInput pads carry IG_00: %ls", before[k].raw);
         HANDLE hh = CreateFileW(before[k].raw, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
         struct { ULONG size; USHORT vid, pid, ver; } a = { sizeof a };   /* HIDD_ATTRIBUTES */
         BOOLEAN (WINAPI *attrs)(HANDLE, void *) = (void *)GetProcAddress(LoadLibraryA("hid.dll"), "HidD_GetAttributes");

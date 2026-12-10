@@ -498,7 +498,7 @@ static void test_joystick(IDirectInput8A *di)
     CHECK(vp.dwData == MAKELONG(0x046d, 0xc215));
     DIPROPGUIDANDPATH gp = { { sizeof gp, sizeof(DIPROPHEADER), 0, DIPH_DEVICE } };
     CHECK_HR(IDirectInputDevice8_GetProperty(j, DIPROP_GUIDANDPATH, &gp.diph), DI_OK);
-    CHECK(wcsstr(gp.wszPath, L"vid_046d&pid_c215&ig_00") != NULL);       /* the XInput pad 0: "IG_" marks XInput devices */
+    CHECK(wcsstr(gp.wszPath, L"VID_046D&PID_C215&IG_00") != NULL);       /* the XInput pad 0: "IG_" marks XInput devices */
     /* raw input lists the stick as a HID device (SDL matches DirectInput devices against it) */
     {
         RAWINPUTDEVICELIST rl[8]; UINT rn = 8;
