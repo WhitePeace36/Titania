@@ -988,6 +988,7 @@ static void *thread_trampoline(void *p)
                 }
                 code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
+                tt_crt_thread_module_release(t);
             }
         } else {
             extern void tt_syscall_pc_set(uintptr_t pc);

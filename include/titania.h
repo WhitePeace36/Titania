@@ -517,6 +517,7 @@ typedef struct tt_thread {
     bool counted;                   /* keeps the process alive (process.cpp live_threads): program threads, not Titania's own */
     uint8_t crt_kind;               /* 0: CreateThread, 1: _beginthreadex, 2: _beginthread */
     HANDLE crt_own;                 /* _beginthread: thread's own handle, closed on return or _endthread */
+    void *crt_module;               /* _beginthread[ex]: the start routine's module, referenced until the thread ends (tt_crt_thread_module_release); (void *)-1 once released */
     uint8_t mem_priority;           /* SetThreadInformation (process_thread.cpp): ThreadMemoryPriority + 1, 0: normal */
     uint8_t throttle[2];            /* ThreadPowerThrottling ControlMask, StateMask */
     bool dyn_code_optout;           /* ThreadDynamicCodePolicy: THREAD_DYNAMIC_CODE_ALLOW set (an ACG opt-out) */
@@ -1593,6 +1594,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
 void tt_vm_hide_range(const void *base, size_t size);
 HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), void *arg, DWORD flags, DWORD *tid, DWORD *err);
 void tt_crt_close_own(tt_thread *t);
+void tt_crt_thread_module_release(tt_thread *t);   /* misc.cpp: a _beginthread[ex] thread ends */
 /* MEMORY_BASIC_INFORMATION of either runtime (a 64-bit process answers a 32-bit one and the other way round) */
 struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
 /* MEMORY_REGION_INFORMATION of either runtime (32/64-bit cross-arch safe layout) */
