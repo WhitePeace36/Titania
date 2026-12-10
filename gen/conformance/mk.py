@@ -189,8 +189,7 @@ class Rules:
             'CC = ' + cc, 'WIDL ?= widl', 'WINDRES ?= %s-windres' % TRIPLE[arch], 'DLLTOOL ?= %s-dlltool' % TRIPLE[arch],
             'AR = %s-ar' % TRIPLE[arch], 'MK = python3 -I gen/conformance/mk.py',
             'INC = ' + inc,
-            # warnings off: the imported code is not ours to fix
-            'CFLAGS = -w -O2 -nostdinc -isystem %s -D__WINESRC__ -D__WINE_PE_BUILD -fno-strict-aliasing '
+            'CFLAGS = -O2 -nostdinc -isystem %s -D__WINESRC__ -D__WINE_PE_BUILD -fno-strict-aliasing '
             '-ffunction-sections -mlong-double-64 %s' % (gccinc, machine),
             'IDLFLAGS = --nostdinc -D__WINESRC__ -L%s/tlb %s' % (out, widl),
             'RCFLAGS = -D__WINESRC__ -D_MSVCR_VER=0',
@@ -248,7 +247,7 @@ class Rules:
             if s.endswith('.c') and exists(p) and (static or 'implib' in pragma(p)) and 'unix' not in pragma(p):
                 o = '%s/lib/%s/%s.o' % (self.out, name, s[:-2])
                 parents = ' '.join('-I' + os.path.normpath(d + '/' + x) for x in v.get('PARENTSRC', []))
-                self.compile(o, p, '-I%s %s -I%s/dlls/msvcrt %s %s' % (d, parents, WINE, define, '-fno-builtin' if is_crt(name) else ''))
+                self.compile(o, p, '-w -I%s %s -I%s/dlls/msvcrt %s %s' % (d, parents, WINE, define, '-fno-builtin' if is_crt(name) else ''))
                 objs.append(o)
         if name == 'winecrt0':
             objs.append(self.out + '/lib/crt_sections.o')
@@ -282,7 +281,9 @@ class Rules:
         parents = [os.path.normpath(src + '/' + p) for p in v.get('PARENTSRC', [])]
         inc = ' '.join('-I' + d for d in [t, src] + parents)
         extra = ' '.join(v.get('EXTRADEFS', []))
-        flags = '%s %s %s' % (inc, extra, crt_define(imports))
+        # warnings off for the imported code: it is not ours to fix
+        warn = '-Wall' if name.startswith('titania/') else '-w'
+        flags = '%s %s %s %s' % (warn, inc, extra, crt_define(imports))
         if is_crt(v['TESTDLL'][0].removesuffix('.dll')):
             flags += ' -fno-builtin'
         objs, idl_headers, units, proxies, sources, generated = [], [], [], [], [], []
@@ -349,6 +350,10 @@ class Rules:
         self.compile(t + '/testlist.o', t + '/testlist.c', flags)
         objs.append(t + '/testlist.o')
         files, libs = self.link_libs(imports)
+        if name.startswith('titania/'):     # what Wine's .spec does not have, mingw's library may
+            own = subprocess.run([TRIPLE[self.arch] + '-gcc', '-print-file-name=lib%s.a' % os.path.basename(name)],
+                                 capture_output=True, text=True).stdout.strip()
+            libs += ' ' + own if '/' in own else ''
         exe = '%s/%s' % (t, exe_of(name, src))
         link = ' '.join(v.get('EXTRADLLFLAGS', []) or ['-Wl,--subsystem,console'])
         self.rule(exe, ' '.join(objs) + ' ' + files, '$(CC) -o $@ $(LDFLAGS) %s %s %s' % (link, ' '.join(objs), libs), headers=False)

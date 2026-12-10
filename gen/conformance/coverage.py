@@ -5,7 +5,8 @@
   coverage.py report ARCH BUILD [dll ...]              writes docs/conformance/<dll>.txt and the table in docs/CONFORMANCE.md
 
 An export is
-  checked      called by a conformance unit (the relay saw it) whose source names it, or named in Titania's tests/*.c
+  checked      called by a conformance unit (the relay saw it) whose source names it
+  own test     named in one of Titania's tests/*.c (they are not run here, and some only look whether it exists)
   called       called, but no test names it: something else the test does calls it, nothing looks at its result
   not reached  a conformance unit names it, but the call was not seen: skipped, or the unit crashes before it (a crash
                also loses the calls the unit made)
@@ -33,7 +34,7 @@ CALL = re.compile(r'^\[titania:\d+\]\s+\d+\s+(\S+)!(\S+)$', re.M)
 COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|/\*.*?\*/|//[^\n]*', re.S)
 IDENT = re.compile(r'[A-Za-z_]\w*')
 DOCS = os.path.join(c.ROOT, 'docs/conformance')
-STATES = ['checked', 'called', 'not reached', 'untested']
+STATES = ['checked', 'own test', 'called', 'not reached', 'untested']
 
 
 def key(dll, name):
@@ -107,7 +108,7 @@ def cmd_report(a):
     os.makedirs(relay, exist_ok=True)
     a.timeout = 120
     sb = c.sandbox_args(a, relay)
-    called, named, checked, missing = set(), set(), set(), []
+    called, named, checked, own, missing = set(), set(), set(), set(), []
     skip = mk.not_built()
     for test, src in mk.tests().items():
         headers = set()
@@ -128,7 +129,7 @@ def cmd_report(a):
                 missing.append(test)
     for f in sorted(os.listdir(os.path.join(c.ROOT, 'tests'))):
         if f.endswith('.c'):
-            checked |= names_in('tests/' + f)
+            own |= names_in('tests/' + f)
     scope = a.dlls or NETWORK + CORE
     total = {}
     os.makedirs(DOCS, exist_ok=True)
@@ -142,20 +143,23 @@ def cmd_report(a):
         state = {}
         for n in names:
             k = key(d, n)
-            state[n] = ('checked' if k in checked or n in checked and not n.startswith('Dll') else 'called' if k in called
-                        else 'not reached' if n in named and not n.startswith('Dll') else 'untested')
+            shared = n.startswith('Dll')    # a name says nothing about which DLL's is meant
+            state[n] = ('checked' if k in checked else 'own test' if n in own and not shared else 'called' if k in called
+                        else 'not reached' if n in named and not shared else 'untested')
             if missing and old is not None and n not in old:
                 state[n] = 'checked'
         count = total[d] = {s: sum(x == s for x in state.values()) for s in STATES}
         with open(path, 'w') as f:
             f.write('# %s: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested\n' % d)
             for n in sorted(names):
-                if state[n] != 'checked':
+                if state[n] not in ('checked', 'own test'):
                     f.write('\t'.join([n, state[n]] + ([reasons[n]] if n in reasons else [])) + '\n')
         print('%-14s %5d exports: %s' % (d, len(names), ', '.join('%d %s' % (count[s], s) for s in STATES)))
     if missing:
-        print('no calls recorded for %d tests: make conformance-coverage DLL=all for the whole picture' % len(set(missing)))
-    write_table(total)
+        print('no calls recorded for %d tests, so the table stays as it is: make conformance-coverage DLL=all'
+              % len(set(missing)))
+    else:
+        write_table(total)
 
 
 def write_table(total):
@@ -172,7 +176,7 @@ def write_table(total):
     rows.pop('DLL', None)
     order = [d for d in NETWORK + CORE if d in rows] + sorted(set(rows) - set(NETWORK + CORE))
     sums = [sum(int(x) for x in col) for col in zip(*(rows[d].strip('| ').split(' | ')[1:] for d in order))]
-    lines = ['| DLL | exports | checked | called | not reached | untested |', '|---|---|---|---|---|---|'] \
+    lines = ['| DLL | exports | %s |' % ' | '.join(STATES), '|---' * (len(STATES) + 2) + '|'] \
         + [rows[d] for d in order] + ['| all | %s |' % ' | '.join(map(str, sums))]
     with open(path, 'w') as f:
         f.write(head + start + '\n'.join(lines) + '\n' + end + tail)
