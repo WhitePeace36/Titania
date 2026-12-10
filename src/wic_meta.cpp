@@ -406,6 +406,41 @@ public:
                 static const char *const names[] = { "WhitePointX", "WhitePointY", "RedX", "RedY", "GreenX", "GreenY", "BlueX", "BlueY" };
                 for (int i = 0; i < 8; i++) add_w(names[i], wic_pv_ui(VT_UI4, be32(d + 4 * i)));
             }
+        } else if (fmt == GUID_MetadataFormatIfd || fmt == GUID_MetadataFormatExif || fmt == GUID_MetadataFormatGps) {
+            uint64_t cur_off = 0, np = 0;
+            /* buf was read from current stream pos; to resolve absolute TIFF offsets, also read from start if cur_off > 0 */
+            std::vector<BYTE> full;
+            bool le = !(opts & 1);   /* WICPersistOptionBigEndian = 1 */
+            if (SUCCEEDED(s->Seek(0, 1, &cur_off))) {
+                /* cur_off is now after our read; compute original offset = cur_off - n */
+                uint64_t orig_off = cur_off >= n ? cur_off - n : 0;
+                if (orig_off > 0 && orig_off <= kMaxMetaBytes && SUCCEEDED(s->Seek(0, 0, &np))) {
+                    for (;;) {
+                        ULONG got = 0;
+                        HRESULT rhr = s->Read(tmp, sizeof tmp, &got);
+                        if (FAILED(rhr) || !got) break;
+                        if (got > sizeof tmp) got = sizeof tmp;
+                        size_t take = std::min<size_t>(got, kMaxMetaBytes - full.size());
+                        full.insert(full.end(), tmp, tmp + take);
+                        if (full.size() >= kMaxMetaBytes || rhr == S_FALSE) break;
+                    }
+                    s->Seek((int64_t)cur_off, 0, &np);
+                }
+                const BYTE *base = full.empty() ? p : full.data();
+                size_t blen = full.empty() ? n : full.size();
+                size_t ioff = full.empty() ? 0 : (size_t)orig_off;
+                if (IWICMetadataReader_ *parsed = wic_parse_ifd(base, blen, ioff, le, fmt)) {
+                    UINT cnt = 0;
+                    if (SUCCEEDED(parsed->GetCount(&cnt))) {
+                        for (UINT k = 0; k < cnt; k++) {
+                            wic_item it = {};
+                            if (SUCCEEDED(parsed->GetValueByIndex(k, &it.schema, &it.id, &it.value)))
+                                items.push_back(it);
+                        }
+                    }
+                    parsed->Release();
+                }
+            }
         } else if (fmt == GUID_MetadataFormatUnknown) {
             if (n) {
                 wic_item it; memset(&it, 0, sizeof it);

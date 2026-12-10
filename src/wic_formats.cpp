@@ -351,11 +351,11 @@ public:
             else if (d.photo <= 1 && d.spp == 2 && d.bps == 8) fmt = &GUID_WICPixelFormat32bppBGRA;
             else if (d.photo == 2 && d.spp == 3) fmt = d.bps == 8 ? &GUID_WICPixelFormat24bppBGR : d.bps == 16 ? &GUID_WICPixelFormat48bppRGB : nullptr;
             else if (d.photo == 2 && d.spp >= 4) fmt = d.bps == 8 ? (d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA) : d.bps == 16 ? (d.extra == 1 ? &GUID_WICPixelFormat64bppPRGBA : &GUID_WICPixelFormat64bppRGBA) : nullptr;
-            else if (d.photo == 3 && d.spp == 1 && (d.bps == 4 || d.bps == 8)) {
-                fmt = d.bps == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
+            else if (d.photo == 3 && d.spp == 1 && (d.bps == 1 || d.bps == 4 || d.bps == 8)) {
+                fmt = d.bps == 1 ? &GUID_WICPixelFormat1bppIndexed : d.bps == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
                 unsigned nc = 1u << d.bps;
                 if (d.cmap.size() >= 3 * nc) for (unsigned k = 0; k < nc; k++) f.pal.push_back(0xff000000u | (WICColor)(d.cmap[k] >> 8) << 16 | (WICColor)(d.cmap[nc + k] >> 8) << 8 | (d.cmap[2 * nc + k] >> 8));
-                else { bool ok; f.pal = wic_predefined_palette(d.bps == 4 ? WICBitmapPaletteTypeFixedGray16 : WICBitmapPaletteTypeFixedGray256, false, &ok); }
+                else { bool ok; f.pal = wic_predefined_palette(d.bps == 1 ? WICBitmapPaletteTypeFixedBW : d.bps == 4 ? WICBitmapPaletteTypeFixedGray16 : WICBitmapPaletteTypeFixedGray256, false, &ok); }
                 f.has_pal = true;
             } else if (d.photo == 5 && d.spp == 4 && d.bps == 8) fmt = &GUID_WICPixelFormat32bppCMYK;
             if (!f.w || !f.h || !fmt) { if (frames.empty() && ifds.empty() && !fmt && f.w) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT; }
@@ -494,7 +494,7 @@ public:
         out.push_back(wic_parse_ifd(data->p, data->n, ifds[i].off, le, GUID_MetadataFormatIfd));
         return true;
     }
-    DWORD caps() override { return 2 | 8; }
+    DWORD caps() override { return 2 | 4 | 8; }
 };
 
 /* ===================================================================== DDS */
