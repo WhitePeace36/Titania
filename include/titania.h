@@ -668,7 +668,7 @@ static inline __attribute__((always_inline)) bool tt_peek_u16(const void *a, uin
     uint16_t v;
     __asm__ goto("1: movw (%1), %0\n"
                  ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : "=r"(v) : "r"(a) : : fault);
+                 : "=r"(v) : "r"(a) : "memory" : fault);
     *out = v;
     return true;
 fault:

@@ -91,6 +91,11 @@ their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegRep
 after each change and at unload. A key's class name is a `#class="..."` line (a `K` record in the log; older builds
 skip both). Names of `Nt*Key` may hold NULs: such a key or value is one of its own, `\x00` in the files.
 
+Names compare as `RtlUpcaseUnicodeChar` sees them (`lower`, in memory only: files and log keep the case given). Values are
+listed, and written to the files, in the order they were made in (`Value::seq`). A link (`REG_OPTION_CREATE_LINK`) is a
+`#link` line (an `L` record); `locate` follows it on every path a program gives, checks each step against the closed keys
+(SECURITY, SAM) and stops after 32. `\REGISTRY` (`top_key`) can be opened and listed only.
+
 Program pointers: an unreadable or unwritable one is `ERROR_NOACCESS`. Nothing of the program is touched unguarded
 while the registry lock (and, in a write, the hive's flock) is held: names and data are read before it (`Str`,
 `set_value`), results written with `copy_user`/`put_u32`, which report a fault instead of raising it.

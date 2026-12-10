@@ -34,7 +34,6 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-#include <wctype.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -58,12 +57,17 @@ using u16 = std::u16string;
 #define REG_LINK 6
 #define REG_MULTI_SZ 7
 #define REG_QWORD 11
+#define REG_LINK 6
 #define ERROR_UNSUPPORTED_TYPE 1630
 #define ERROR_KEY_DELETED 1018
 #define ERROR_CHILD_MUST_BE_VOLATILE 1021
 #define ERROR_BAD_PATHNAME 161
 #define ERROR_BAD_NETPATH 53
 #define REG_OPTION_VOLATILE 1
+#define REG_OPTION_CREATE_LINK 2
+#define REG_OPTION_BACKUP_RESTORE 4
+#define REG_OPTION_OPEN_LINK 8
+#define OPT_NO_PARENTS 0x10000   /* NtCreateKey: the key's parent has to be there */
 
 #define HKEY_CLASSES_ROOT ((HANDLE)(ULONG_PTR)0x80000000)
 #define HKEY_CURRENT_USER ((HANDLE)(ULONG_PTR)0x80000001)
@@ -80,28 +84,31 @@ bool tt_reg_checks;
 /* security_objects.cpp: a key's access check from its descriptor chain (tt_key_sd_chain) */
 DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted);
 bool tt_key_creation_sd(const void *sa, std::vector<BYTE> *sd, bool *dyn);
+char *tt_user_sid_string(void);          /* security.cpp, malloc'd */
 std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type);   /* pdh.cpp */
 
 namespace {
 #define PRIVATE_KEY u"SECURITY\\Runtime"   /* Titania's own per-prefix data (seed_defaults, tt_reg_private_*) */
-
-u16 lower(const u16 &s)
-{
-    u16 r(s);
-    for (auto &c : r) c = (char16_t)towlower(c);
-    return r;
-}
 
 /* Nt*Key names are counted and may hold NULs (copy protections hide keys behind them), while everything here walks
  * NUL-terminated paths: on its way in a NUL is NAME_NUL (no character); the names in the tree hold the real one */
 const char16_t NAME_NUL = 0xFFFF;
 u16 path_of(u16 s) { std::replace(s.begin(), s.end(), u'\0', NAME_NUL); return s; }
 u16 name_of(u16 s) { std::replace(s.begin(), s.end(), NAME_NUL, u'\0'); return s; }
+/* a key's or value's name as the trees sort and find it (in memory only): without case, as RtlUpcaseUnicodeChar sees it
+ * (bug: towlower, in the C locale ASCII's alone) */
+u16 lower(std::u16string_view s)
+{
+    u16 r(s);
+    for (auto &c : r) c = c < 0x80 ? (char16_t)(c - u'A' < 26u ? c + 32 : c) : c == NAME_NUL ? u'\0' : (char16_t)tt_upcase16((WCHAR)c);
+    return r;
+}
 
 struct Value {
     u16 name;
     DWORD type = REG_NONE;
     std::vector<uint8_t> data;
+    uint32_t seq = 0;                    /* its place among the key's values: the order they were made in (RegEnumValue) */
 };
 
 uint64_t next_tracked_map_id()
@@ -117,6 +124,7 @@ struct TrackedMap {
     Map m;
     const uint64_t id = next_tracked_map_id();
     uint64_t gen = 0;
+    uint32_t seq = 0;                    /* the newest Value's */
 
     bool empty() const { return m.empty(); }
     size_t size() const { return m.size(); }
@@ -125,13 +133,28 @@ struct TrackedMap {
     auto end() const { return m.cend(); }
     auto find(const u16 &k) const { return m.find(k); }
 
-    void set(const u16 &k, const T &v) { m[k] = v; gen++; }
-    void set(const u16 &k, T &&v) { m[k] = std::move(v); gen++; }
+    void set(const u16 &k, T v)
+    {
+        auto [it, made] = m.try_emplace(k);
+        if constexpr (std::is_same_v<T, Value>) {   /* a value keeps its place and the name it was made with */
+            v.seq = made ? ++seq : it->second.seq;
+            if (!made) v.name = it->second.name;
+        }
+        it->second = std::move(v); gen++;
+    }
     size_t erase(const u16 &k) { size_t n = m.erase(k); if (n) gen++; return n; }
     auto erase(typename Map::const_iterator it) { gen++; return m.erase(it); }
     void clear() { if (!m.empty()) { m.clear(); gen++; } }
-    void assign(const TrackedMap &o) { m = o.m; gen++; }
+    void assign(const TrackedMap &o) { m = o.m; seq = o.seq; gen++; }
 };
+/* a key's values as RegEnumValue lists them */
+std::vector<const Value *> in_order(const TrackedMap<Value> &m)
+{
+    std::vector<const Value *> r;
+    for (auto &v : m) r.push_back(&v.second);
+    std::sort(r.begin(), r.end(), [](const Value *a, const Value *b) { return a->seq < b->seq; });
+    return r;
+}
 
 struct Key {
     u16 name;
@@ -142,6 +165,7 @@ struct Key {
     uint32_t user_flags = 0;
     bool deleted = false;
     bool vol = false;                    /* REG_OPTION_VOLATILE: never written to the hive file */
+    bool link = false;                   /* REG_OPTION_CREATE_LINK: opens go on at its SymbolicLinkValue (locate) */
     u16 cls;                             /* the class name it was created with, in the hive */
     std::vector<uint8_t> sd;             /* the security descriptor set on it (security_objects.cpp), in the hive; empty: the defaults */
     bool sd_dyn = false;                 /* its DACL's inherited part follows the parent (TT_SD_DYNAMIC) */
@@ -171,6 +195,7 @@ struct Registry {
     } hv[2];
     char boot_id[40] = "";
 } reg;
+bool have_links;   /* some key is a link: lookups have to watch for them */
 /* recursive for the registry's own nesting, never held across the program's code: a no-suspend region (a thread
  * stopped by SuspendThread inside it blocked every registry call of the suspender) */
 __attribute__((constructor)) static void reg_lock_region(void) { tt_mutex_region(&reg.lock); }
@@ -189,9 +214,9 @@ void touch(Key *k) { k->write_time = now_ft(); }
  * snapshot (tmp + rename) and a new, empty log, both carrying the next epoch, so a log that a crash
  * left behind next to a newer snapshot is ignored. Volatile keys live only in the log, which records
  * the boot it belongs to: after a reboot they are gone. ---- */
-enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_SD, OP_CLASS };
-const char op_letters[] = "CSVDXRAK";   /* a record's first character; a version that does not know one skips the record */
-/* OP_RENAME: val.name is the new name; OP_CLASS: the class; OP_SD: val.data the key's security descriptor (empty: none), val.type its sd_dyn */
+enum OpKind { OP_CREATE, OP_SET, OP_DELVAL, OP_DELKEY, OP_CLEAR, OP_RENAME, OP_SD, OP_CLASS, OP_LINK };
+const char op_letters[] = "CSVDXRAKL";   /* a record's first character; a version that does not know one skips the record */
+/* OP_RENAME: val.name is the new name; OP_CLASS: the class; OP_LINK: Key::link is set; OP_SD: val.data the key's security descriptor (empty: none), val.type its sd_dyn */
 struct Op { OpKind kind; bool vol = false; u16 path; Value val; uint64_t time = 0; };
 const off_t COMPACT_AT = 1 << 20;   /* a log this large is folded into the snapshot */
 
@@ -240,7 +265,8 @@ struct NotifyDone { void *apc, *ctx, *io; };
 struct Watch {
     Key *key, *key2; bool subtree; DWORD filter; tt_object *event; bool cr; uint32_t gen;
     const tt_object *handle;             /* the key's handle object: its last close ends the watch (tt_reg_key_closed) */
-    tt_thread *thread;                   /* the caller, whose end ends it too; nullptr: REG_NOTIFY_THREAD_AGNOSTIC */
+    tt_thread *thread;                   /* the caller: its end ends the watch (unless agnostic), the APC goes to it */
+    bool agnostic;                       /* REG_NOTIFY_THREAD_AGNOSTIC */
     NotifyDone done;
 };
 std::vector<Watch> watches;
@@ -283,15 +309,14 @@ void notify(Key *k, DWORD what)
 /* a deleted key completes every notification pending on it */
 void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watches[i].key == k || watches[i].key2 == k) fire(i); else i++; }
 
-Key *child(Key *k, const u16 &sub, bool create, bool *created = nullptr, bool vol = false, bool live = true)
+Key *child(Key *k, std::u16string_view sub, bool create, bool *created = nullptr, bool vol = false, bool live = true)
 {
     u16 l = lower(sub);
-    if (__builtin_expect(l.find(NAME_NUL) != u16::npos, 0)) l = name_of(std::move(l));
     auto it = k->children.find(l);
     if (it != k->children.end()) return it->second;
     if (!create) return nullptr;
     Key *c = new Key;
-    c->name = name_of(sub); c->parent = k; c->hive = k->hive; c->write_time = now_ft(); c->vol = vol || k->vol;
+    c->name = name_of(u16(sub)); c->parent = k; c->hive = k->hive; c->write_time = now_ft(); c->vol = vol || k->vol;
     k->children.set(l, c);
     if (live) {
         record(OP_CREATE, c);
@@ -313,7 +338,7 @@ Key *walk(Key *k, const char16_t *path, bool create, bool *created = nullptr, bo
         const char16_t *e = p;
         while (*e && *e != u'\\') e++;
         bool c = false;
-        k = child(k, u16(p, e - p), create, &c, vol, live);
+        k = child(k, { p, (size_t)(e - p) }, create, &c, vol, live);
         if (created && c) *created = true;
         p = e;
     }
@@ -532,18 +557,19 @@ bool parse_sd(const char *p, std::vector<uint8_t> &sd, bool *dyn)
 void write_key(FILE *f, Key *k, const u16 &path, bool keep_vol = false, uint64_t epoch = 0)
 {
     if (k->vol && !keep_vol) return;   /* volatile keys (and their subkeys, which must be volatile too) */
-    if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty()) {
+    if (epoch || !k->values.empty() || k->children.empty() || !k->sd.empty() || !k->cls.empty() || k->link) {
         fprintf(f, "\n[%s] %llu\n", escape(path).c_str(), (unsigned long long)k->write_time);
         if (epoch) fprintf(f, "#titania-epoch=%llu\n", (unsigned long long)epoch);
         if (!k->cls.empty()) fprintf(f, "#class=\"%s\"\n", wine_escape(k->cls).c_str());   /* as in Wine's files */
+        if (k->link) fprintf(f, "#link\n");   /* as in Wine's files */
         if (!k->sd.empty()) fprintf(f, "#sd=%s\n", sd_text(k->sd, k->sd_dyn).c_str());
-        for (auto &v : k->values) fprintf(f, "\"%s\"=%s\n", escape(v.second.name).c_str(), value_text(v.second, true).c_str());
+        for (const Value *v : in_order(k->values)) fprintf(f, "\"%s\"=%s\n", escape(v->name).c_str(), value_text(*v, true).c_str());
     }
     for (auto &c : k->children) write_key(f, c.second, path.empty() ? c.second->name : path + u"\\" + c.second->name, keep_vol);
 }
 
 /* one log record per line: C vol time "path" | S time "path" "name"=value | V time "path" "name" |
- * D time "path" | X time "path" | R time "path" "new name" | A time "path" <dyn> <descriptor hex> | K time "path" "class" */
+ * D time "path" | X time "path" | R time "path" "new name" | A time "path" <dyn> <descriptor hex> | K time "path" "class" | L time "path" */
 std::string op_text(const Op &op)
 {
     char head[48];
@@ -590,6 +616,7 @@ void apply(Key *root, const Op &op, bool live)
     switch (op.kind) {
     case OP_CREATE: break;
     case OP_CLASS: k->cls = op.val.name; break;
+    case OP_LINK: k->link = have_links = true; break;
     case OP_SD:
         k->sd = op.val.data; k->sd_dyn = op.val.type != 0;
         if (live && !k->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
@@ -691,6 +718,8 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
         } else if (!strncmp(line, "#class=\"", 8) && cur) {
             const char *p = line + 8;
             cur->cls = wine_unescape(&p);
+        } else if (!strcmp(line, "#link") && cur) {
+            cur->link = have_links = true;
         } else if ((line[0] == '"' || (line[0] == '@' && line[1] == '=')) && cur) {   /* '@': Wine's default value */
             const char *p = line + 1;
             Value v; if (line[0] == '"') v.name = wine ? wine_unescape(&p) : unescape(&p);
@@ -842,6 +871,7 @@ void sync(Key *live, Key *fresh)
     if (fresh->write_time) live->write_time = fresh->write_time;
     live->vol = fresh->vol;
     live->cls = fresh->cls;
+    live->link = fresh->link;
     if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); }
     if (!live->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     std::vector<u16> gone;
@@ -1009,8 +1039,9 @@ void volatile_records(Key *k, const u16 &path, std::string &out)
             Op op; op.kind = OP_CREATE; op.vol = true; op.path = p; op.time = c.second->write_time;
             out += op_text(op);
             if (!c.second->cls.empty()) { Op a; a.kind = OP_CLASS; a.path = p; a.time = op.time; a.val.name = c.second->cls; out += op_text(a); }
+            if (c.second->link) { Op a; a.kind = OP_LINK; a.path = p; a.time = op.time; out += op_text(a); }
             if (!c.second->sd.empty()) { Op a; a.kind = OP_SD; a.path = p; a.time = op.time; a.val.data = c.second->sd; a.val.type = c.second->sd_dyn; out += op_text(a); }
-            for (auto &v : c.second->values) { Op s; s.kind = OP_SET; s.path = p; s.val = v.second; s.time = c.second->write_time; out += op_text(s); }
+            for (const Value *v : in_order(c.second->values)) { Op s; s.kind = OP_SET; s.path = p; s.val = *v; s.time = c.second->write_time; out += op_text(s); }
         }
         volatile_records(c.second, p, out);
     }
@@ -1371,13 +1402,15 @@ void seed_time_zones(Key *m, Key *tk)
 {
     size_t n; uint64_t hash;
     const tt_tz_zone *z = tt_tz_zones(&n, &hash);
-    char src[48]; snprintf(src, sizeof src, "%016llx %s", (unsigned long long)hash, tt_tz_tzdata);
+    char src[48]; snprintf(src, sizeof src, "%016llx %s mui", (unsigned long long)hash, tt_tz_tzdata);
     if (source_current(tk, u"TimeZonesTable", src)) return;
     Key *root = walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones", true);
     for (size_t i = 0; i < n; i++) {
         Key *k = walk(root, z[i].key, true);
         put_sz(k, u"Display", std::u16string(z[i].display));
         put_sz(k, u"Std", std::u16string(z[i].std)); put_sz(k, u"Dlt", std::u16string(z[i].dlt));
+        auto mui = [&](const char16_t *name, int which) { put_sz(k, name, utf16("@tzres.dll,-" + std::to_string(tt_tzres_id(i, which)))); };
+        mui(u"MUI_Display", TT_TZRES_DISPLAY); mui(u"MUI_Dlt", TT_TZRES_DLT); mui(u"MUI_Std", TT_TZRES_STD);
         put_value(k, u"TZI", REG_BINARY, z[i].tzi, 44);
         put_dynamic_dst(k, z[i].dyn, z[i].first, z[i].last);
     }
@@ -2076,11 +2109,13 @@ bool hkcr_overridden() { return overrides[0] && !overrides[0]->deleted; }
 
 /* resolve an HKEY (predefined or opened) to a node and its view; caller holds reg.lock. An HKCR key
  * resolves to the key it stands for (the user's half if there is one); cr gets both halves. */
-bool key_gone;   /* key_of found an open key that was deleted */
-LONG no_key() { return key_gone ? ERROR_KEY_DELETED : ERROR_INVALID_HANDLE; }
-Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr)
+LONG key_err;   /* why key_of found none */
+LONG no_key() { return key_err; }
+/* "\REGISTRY" itself (NtOpenKey), above the two trees: can be listed and opened from, nothing else (top_ok: a call that does one of these) */
+Key top_key;
+Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr, bool top_ok = false)
 {
-    key_gone = false;
+    key_err = ERROR_INVALID_HANDLE;
     refresh_all();   /* other processes' changes first */
     if (predefined(h) == HKEY_CLASSES_ROOT && !hkcr_overridden()) {
         if (view) *view = NATIVE_VIEW;
@@ -2093,7 +2128,7 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr)
     if (!o) return nullptr;
     if (o->u.key.pend) {   /* a key handle from another process (tt_key_import): its key, now that the registry is here */
         const char *p = o->u.key.pend;
-        Key *k = walk(p[0] == 'M' ? &reg.machine : &reg.users, utf16(p + 1).c_str(), false);
+        Key *k = walk(p[0] == 'M' ? &reg.machine : &reg.users, utf16(p + 1).c_str(), false);   /* (a NUL in a name travels as NAME_NUL) */
         free(o->u.key.pend); o->u.key.pend = nullptr;
         if (o->u.key.cr_user || !o->u.key.cr) o->u.key.node = k; else o->u.key.mnode = k;
         o->u.key.cr_gen = key_births - 1;   /* the other half: looked for below */
@@ -2105,7 +2140,7 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr)
          * looked for again when it is missing or deleted (re-registered: deleted, then created again) */
         Key *m = (Key *)o->u.key.mnode;
         Key *prim = o->u.key.cr_user ? k : m;
-        if (!prim || prim->deleted) { key_gone = true; return nullptr; }
+        if (!prim || prim->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
         Key *&other = o->u.key.cr_user ? m : k;
         if ((!other || other->deleted) && o->u.key.cr_gen != key_births) {
             o->u.key.cr_gen = key_births;
@@ -2117,7 +2152,8 @@ Key *key_of(HANDLE h, int *view = nullptr, Cr *cr = nullptr)
         if (cr) { cr->on = true; cr->user = k; cr->mach = m; }
         return k ? k : m;
     }
-    if (!k || k->deleted) { key_gone = true; return nullptr; }
+    if (!k || k->deleted) { key_err = ERROR_KEY_DELETED; return nullptr; }
+    if (k == &top_key && !top_ok) { key_err = ERROR_ACCESS_DENIED; return nullptr; }
     return k;
 }
 
@@ -2340,7 +2376,7 @@ void resolve(Key *p, const char16_t *sub, int view, Key **start, const char16_t 
     if (m < nt || nt < TOP) {
         size_t from = k <= d ? k : d;
         Key *cur = anc[from];
-        for (size_t i = from; i < outn && cur; i++) cur = child(cur, u16(out[i].s, out[i].n), false);
+        for (size_t i = from; i < outn && cur; i++) cur = child(cur, { out[i].s, out[i].n }, false);
         for (size_t i = m; i < d && cur; i++) cur = child(cur, anc[i + 1]->name, false);
         if (cur) {
             *start = cur;
@@ -2403,11 +2439,36 @@ bool put_u32(void *p, uint32_t v)   /* p: optional */
 fault:
     return false;
 }
+inline bool peek_word(const void *a, size_t *out)
+{
+    size_t v;
+    __asm__ goto("1: mov (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : "memory" : fault);
+    *out = v;
+    return true;
+fault:
+    return false;
+}
+inline bool put_word(void *a, size_t v)
+{
+    __asm__ goto("1: mov %1, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : : "r"(a), "r"(v) : "memory" : fault);
+    return true;
+fault:
+    return false;
+}
 bool copy_user(void *dst, const void *src, size_t n)
 {
     int ok;
-    uint32_t dw;
-    if (n == sizeof dw && dst) return tt_peek_u32(src, &dw) && put_u32(dst, dw);   /* most values; a short rep movsb is slow */
+    /* most names and values: a short rep movsb is slow */
+    if (n == 4 && dst) { uint32_t dw; return tt_peek_u32(src, &dw) && put_u32(dst, dw); }
+    if (size_t v; n >= sizeof v && n <= 64) {
+        auto word = [&](size_t at) { return peek_word((const char *)src + at, &v) && put_word((char *)dst + at, v); };
+        for (size_t at = 0; at + sizeof v <= n; at += sizeof v) if (!word(at)) return false;
+        return n % sizeof v == 0 || word(n - sizeof v);
+    }
     __asm__ volatile("1: rep movsb\n\t"
                      "movl $1, %0\n\t"
                      "jmp 3f\n"
@@ -2422,17 +2483,6 @@ bool str_ok(const char *s)
     uint8_t b = 1;
     for (; s && b; s++) if (!tt_peek_u8(s, &b)) return false;
     return true;
-}
-inline bool peek_word(const void *a, size_t *out)
-{
-    size_t v;
-    __asm__ goto("1: mov (%1), %0\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : "=r"(v) : "r"(a) : : fault);
-    *out = v;
-    return true;
-fault:
-    return false;
 }
 /* a W export's string, read once before the lock: the program's own could go away (or change) under it */
 struct Str {
@@ -2639,23 +2689,85 @@ LONG need_privilege(DWORD luid)
     return tt_access_limited() && !tt_privilege_enabled(luid) ? 1314 /* ERROR_PRIVILEGE_NOT_HELD */ : 0;
 }
 
+/* Where the program's path sub below p leads in a view: through "\REGISTRY" and HKEY_USERS\<the user's SID>, the 32-bit
+ * view and links (not one the path ends with, with open_link). p and sub change; bufs holds a rewritten sub.
+ * ERROR_SUCCESS (whether the key is there is for the caller to find out) or why it leads nowhere. */
+struct PathBufs { u16 view, link; };
+void make_top()
+{
+    top_key.name = u"REGISTRY";
+    top_key.children.set(u"machine", &reg.machine);
+    top_key.children.set(u"user", &reg.users);
+}
+const char16_t LINK_VALUE[] = u"symboliclinkvalue";
+LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &bufs)
+{
+    if (closed(*p, *sub)) return ERROR_ACCESS_DENIED;
+    bool moved = false;   /* another path than the one checked above */
+    for (int hops = 0;; hops++) {
+        auto next = [&](const char16_t *&s) {
+            while (*s == u'\\') s++;
+            const char16_t *e = s;
+            while (*e && *e != u'\\') e++;
+            std::u16string_view c(s, (size_t)(e - s));
+            s = e;
+            return c;
+        };
+        if (*p == &top_key && *sub) {
+            const char16_t *s = *sub;
+            if (auto c = next(s); !c.empty()) {
+                if (!(*p = child(&top_key, c, false))) return ERROR_FILE_NOT_FOUND;
+                *sub = s; moved = true;
+            }
+        }
+        if (*p == &reg.users && *sub) {
+            static const u16 sid = [] { char *u = tt_user_sid_string(); u16 r = utf16(u ? u : ""); free(u); return r; }();
+            const char16_t *s = *sub;
+            auto c = next(s);
+            if (lower(c) == lower(sid) && !child(*p, c, false)) { *p = reg.current_user; *sub = s; }
+        }
+        resolve(*p, *sub, view, p, sub, bufs.view);
+        if (moved && closed(*p, *sub)) return ERROR_ACCESS_DENIED;
+        if (!have_links || !*sub) return ERROR_SUCCESS;
+        Key *k = *p;
+        const char16_t *s = *sub;
+        do { auto c = next(s); k = c.empty() ? nullptr : child(k, c, false); } while (k && !k->link);
+        const char16_t *rest = s;
+        while (*rest == u'\\') rest++;
+        if (!k || (open_link && !*rest)) return ERROR_SUCCESS;
+        if (hops == 32) return ERROR_INVALID_PARAMETER;   /* they lead in a circle */
+        auto v = k->values.find(LINK_VALUE);
+        if (v == k->values.end()) return ERROR_FILE_NOT_FOUND;
+        u16 to((const char16_t *)v->second.data.data(), v->second.data.size() / 2);
+        const u16 pfx = u"\\registry\\";
+        if (lower(std::u16string_view(to).substr(0, pfx.size())) != pfx) return ERROR_FILE_NOT_FOUND;
+        to = path_of(to.substr(pfx.size())) + u'\\' + rest;
+        bufs.link.swap(to);   /* (sub may be in the old one) */
+        if (top_key.children.empty()) make_top();
+        *p = &top_key; *sub = bufs.link.c_str();
+    }
+}
 void set_class(Key *k, const u16 &cls);
+void set_link(Key *k);
 /* the key sub below p in a view, created (with its parents) when missing and create is set; enforce: the program's
  * create needs KEY_CREATE_SUB_KEY on the deepest existing key (re-checked after Txn catch_up) */
-LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key **out, bool *created, bool enforce = false, HANDLE ph = nullptr,
+LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key **out, bool *created, bool enforce = false, HANDLE ph = nullptr,
               const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr)
 {
     *out = nullptr; *created = false;
-    if (closed(p, sub)) return ERROR_ACCESS_DENIED;
     Key *p0 = p;
-    u16 buf;
-    resolve(p, sub, view, &p, &sub, buf);   /* the 32-bit view: where the path really leads */
+    const bool vol = opt & REG_OPTION_VOLATILE, link = opt & REG_OPTION_CREATE_LINK;
+    PathBufs bufs;
+    if (LONG e = locate(&p, &sub, view, opt & (REG_OPTION_OPEN_LINK | REG_OPTION_CREATE_LINK), bufs)) return e;
+    if (create && link && walk(p, sub, false)) return ERROR_ALREADY_EXISTS;
     if ((*out = walk(p, sub, false)) || !create) return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+    if (p == &top_key) return ERROR_ACCESS_DENIED;
     Txn t(p->hive);
     if (p->deleted) return ERROR_KEY_DELETED;
-    if ((*out = walk(p, sub, false))) return ERROR_SUCCESS;
+    if ((*out = walk(p, sub, false))) return link ? ERROR_ALREADY_EXISTS : ERROR_SUCCESS;
     /* the deepest key that exists: a volatile one takes only volatile subkeys */
     Key *a = p;
+    const char16_t *rest = sub;
     for (const char16_t *s = sub; *s;) {
         while (*s == u'\\') s++;
         if (!*s) break;
@@ -2664,6 +2776,13 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key 
         Key *c = child(a, u16(s, e - s), false);
         if (!c) break;
         a = c; s = e;
+        rest = s;
+    }
+    if (opt & OPT_NO_PARENTS) {
+        while (*rest == u'\\') rest++;
+        while (*rest && *rest != u'\\') rest++;
+        while (*rest == u'\\') rest++;
+        if (*rest) return ERROR_FILE_NOT_FOUND;
     }
     if (a->vol && !vol && !mount_of(a)) return ERROR_CHILD_MUST_BE_VOLATILE;
     /* the descriptor of the deepest key on the way, which the kernel opens, decides; when the new key goes right below
@@ -2675,6 +2794,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, bool vol, Key 
     if (!k) return ERROR_FILE_NOT_FOUND;
     if (*created) {
         touch(k);
+        if (link) set_link(k);
         if (cls && !cls->empty()) set_class(k, *cls);
         if (init_sd) {
             /* commit the creator's SD in the same Txn and lock scope as OP_CREATE (no ACL TOCTOU window) */
@@ -2713,14 +2833,14 @@ int existing_depth(Key *p, const char16_t *sub, int view)
 /* RegOpenKeyEx/RegCreateKeyEx. A subkey starting with a backslash is ERROR_BAD_PATHNAME (HKCR, a
  * merged view on Windows, skips it); RegOpenKeyEx of a predefined key without a subkey returns the
  * predefined key itself; a non-volatile key cannot be created below a volatile one. */
-LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol, DWORD sam,
+LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, DWORD opt, DWORD sam,
                    const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
     int pview;
     Cr cr;
-    Key *p = key_of(parent, &pview, &cr);
+    Key *p = key_of(parent, &pview, &cr, true);
     if (!p) { *out = nullptr; return no_key(); }
     int view = open_view(sam, pview);
     DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
@@ -2755,9 +2875,10 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     if (cr.on) {
         /* HKCR: both halves; a new key where the deepest existing part of its path is (HKLM on a tie) */
         Key *u = nullptr, *m = nullptr;
-        if (cr.user) find_key(cr.user, sub, view, false, false, &u, &created);
-        if (cr.mach) find_key(cr.mach, sub, view, false, false, &m, &created);
+        if (cr.user) find_key(cr.user, sub, view, false, opt, &u, &created);
+        if (cr.mach) find_key(cr.mach, sub, view, false, opt, &m, &created);
         if (u || m) {
+            if (create && (opt & REG_OPTION_CREATE_LINK)) { *out = nullptr; return ERROR_ALREADY_EXISTS; }
             if (LONG e = grant(u ? u : m, false, &g)) { *out = nullptr; return e; }
             if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
             *out = new_cr_handle(u, m, view, g);
@@ -2765,14 +2886,14 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
         bool user = existing_depth(cr.user, sub, view) > existing_depth(cr.mach, sub, view);
-        r = find_key(user ? cr.user : cr.mach, sub, view, true, vol, &k, &created, true, parent, init_sd, init_sd_dyn, cls);
+        r = find_key(user ? cr.user : cr.mach, sub, view, true, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls);
         if (!r) r = grant(k, created, &g);
         if (r) { *out = nullptr; return r; }
         if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
         *out = user ? new_cr_handle(k, nullptr, view, g) : new_cr_handle(nullptr, k, view, g);
         return ERROR_SUCCESS;
     }
-    r = find_key(p, sub, view, create, vol, &k, &created, true, parent, init_sd, init_sd_dyn, cls);
+    r = find_key(p, sub, view, create, opt, &k, &created, true, parent, init_sd, init_sd_dyn, cls);
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
@@ -2783,14 +2904,14 @@ bool is_performance(HANDLE h);
 LONG performance_key(HANDLE h, LONG text);
 /* ... and a key a program looks for a Microsoft runtime with (src/redist.cpp: WebView2Loader's EdgeUpdate key)
  * that is not there may start that runtime's install; outside the registry lock */
-LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, bool vol = false, DWORD sam = 0,
+LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWORD *disp, DWORD opt = 0, DWORD sam = 0,
               const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     if (is_performance(parent) && (create || sub)) return performance_key(parent, ERROR_INVALID_HANDLE);
     HANDLE h = nullptr;   /* the program's variables are written without the lock */
     DWORD d = 0;
-    LONG r = open_key_impl(parent, sub, create, &h, &d, vol, sam, init_sd, init_sd_dyn, cls);
+    LONG r = open_key_impl(parent, sub, create, &h, &d, opt, sam, init_sd, init_sd_dyn, cls);
     *out = h;
     if (!r && disp) *disp = d;
     if (r == ERROR_FILE_NOT_FOUND && !create && sub && *sub) {
@@ -2857,9 +2978,8 @@ void migrate_wow64()
 /* an existing key below p in a view (nullptr: none) */
 Key *sub_key(Key *p, int view, const char16_t *sub)
 {
-    u16 buf;
-    resolve(p, sub, view, &p, &sub, buf);
-    return walk(p, sub, false);
+    PathBufs bufs;
+    return locate(&p, &sub, view, false, bufs) ? nullptr : walk(p, sub, false);
 }
 /* ... below an opened key, through HKCR's halves (the user's first) */
 Key *sub_key(Key *p, const Cr &cr, int view, const char16_t *sub)
@@ -2905,7 +3025,7 @@ LONG locked_sub(Key *p, Cr &cr, int view, const char16_t *sub, std::optional<Txn
 /* a value of k, or of the HKLM half of an HKCR key (the user's half wins) */
 const Value *find_value(Key *k, const Cr &cr, const char16_t *name)
 {
-    u16 l = lower(name ? name_of(name) : u16());
+    u16 l = lower(name ? name : u"");
     auto it = k->values.find(l);
     if (it != k->values.end()) return &it->second;
     if (cr.on && cr.mach && cr.mach != k) {
@@ -2937,7 +3057,7 @@ struct EnumCache {
         }
         if (!hit) {
             /* fast path: probing index 0 without count (e.g. checking if a key is empty) avoids building a vector */
-            if (!count && idx == 0) {
+            if (!count && idx == 0 && (!std::is_same_v<T, Value> || a.size() + (b ? b->size() : 0) <= 1)) {
                 if (!b) return a.empty() ? nullptr : &a.begin()->second;
                 if (a.empty()) return b->empty() ? nullptr : &b->begin()->second;
                 if (b->empty()) return &a.begin()->second;
@@ -2946,7 +3066,10 @@ struct EnumCache {
             hit = victim;
             hit->ida = ida; hit->idb = idb; hit->ga = ga; hit->gb = gb;
             hit->items.clear();
-            if (!b) {
+            if constexpr (std::is_same_v<T, Value>) {
+                hit->items = in_order(a);
+                if (b) for (const Value *v : in_order(*b)) if (!a.count(lower(v->name))) hit->items.push_back(v);
+            } else if (!b) {
                 hit->items.reserve(a.size());
                 for (auto &kv : a) hit->items.push_back(&kv.second);
             } else {
@@ -3013,7 +3136,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     if (!mem_in(data, len)) return ERROR_NOACCESS;
     /* the program's data is read before the lock is taken (copy_user says why) */
     Value v; v.name = name ? name_of(name) : u16(); v.type = type;
-    if (v.name.size() > 32767) return ERROR_INVALID_PARAMETER;
+    if (v.name.size() > 16383) return ERROR_INVALID_PARAMETER;
     if (ansi && is_string_type(type)) v.data = from_ansi(data, len);
     else if (len) v.data.assign(data, data + len);
     u16 ln = lower(v.name);
@@ -3023,6 +3146,7 @@ LONG set_value(HANDLE h, const char16_t *name, DWORD type, const BYTE *data, DWO
     if (LONG e = need(h, k, KEY_SET)) return e;
     Txn t(k->hive);
     if (k->deleted) return ERROR_KEY_DELETED;
+    if (k->link && (type != REG_LINK || ln != LINK_VALUE)) return ERROR_ACCESS_DENIED;   /* a link holds where it leads, nothing else */
     /* stored as given, also without a terminator (Windows); readers that need one (RegGetValue) add it */
     record(OP_SET, k, &v);
     k->values.set(ln, std::move(v));
@@ -3079,6 +3203,8 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     LONG r = query_value(k, name, &t, nullptr, &n, ansi);
     std::vector<uint8_t> v;
     while (r == ERROR_SUCCESS || r == ERROR_MORE_DATA) {   /* (again when it grew in between) */
+        /* HKEY_PERFORMANCE_DATA's MORE_DATA says nothing about the size (bug: endless) */
+        if (r == ERROR_MORE_DATA && n + 2 <= v.size()) n = (DWORD)v.size() * 2;
         v.resize(n + 2);
         if ((r = query_value(k, name, &t, v.data(), &n, ansi)) == ERROR_SUCCESS) break;
     }
@@ -3134,7 +3260,7 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
     if (is_performance(h)) return performance_key(h, ERROR_NO_MORE_ITEMS);
     tt::ScopedLock l(reg.lock);
     Cr cr;
-    Key *k = key_of(h, nullptr, &cr);
+    Key *k = key_of(h, nullptr, &cr, true);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_ENUM)) return e;
     const Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
@@ -3226,7 +3352,7 @@ namespace {
 Key *clone(const Key *src)
 {
     Key *k = new Key;
-    k->name = src->name; k->cls = src->cls; k->values.assign(src->values); k->write_time = src->write_time; k->vol = src->vol;
+    k->name = src->name; k->cls = src->cls; k->link = src->link; k->values.assign(src->values); k->write_time = src->write_time; k->vol = src->vol;
     for (auto &c : src->children) { Key *d = clone(c.second); d->parent = k; k->children.set(c.first, d); }
     return k;
 }
@@ -3238,12 +3364,14 @@ void set_class(Key *k, const u16 &cls)
     Value v; v.name = cls;
     record(OP_CLASS, k, &v);
 }
+void set_link(Key *k) { k->link = have_links = true; record(OP_LINK, k); }
 void copy_into(Key *dst, const Key *src, bool vol)
 {
     if (!src->cls.empty() && dst->cls != src->cls) set_class(dst, src->cls);
-    for (auto &v : src->values) {
-        record(OP_SET, dst, &v.second);
-        dst->values.set(v.first, v.second);
+    if (src->link && !dst->link) set_link(dst);
+    for (const Value *v : in_order(src->values)) {
+        record(OP_SET, dst, v);
+        dst->values.set(lower(v->name), *v);
     }
     if (!src->values.empty()) { touch(dst); notify(dst, NOTIFY_LAST_SET); }
     for (auto &c : src->children) copy_into(child(dst, c.second->name, true, nullptr, vol), c.second, vol);
@@ -3367,6 +3495,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     if (LONG r = locked_sub(p, cr, view, sub, t, &k)) return r;
     if (LONG e = sub && *sub ? need_key(k, 0x20006 /* KEY_WRITE */) : need(h, k, 0x20006)) return e;
     if (!to || !*to) return ERROR_INVALID_PARAMETER;
+    if (DWORD a; !(sub && *sub) && !is_predefined(h) && (a = tt_handle_access(h)) && (a & 0x20006) != 0x20006) return ERROR_ACCESS_DENIED;
     u16 name = name_of(to);
     for (const char16_t *c = to; *c; c++) if (*c == u'\\') return ERROR_INVALID_PARAMETER;
     bool mounted = false;
@@ -3374,7 +3503,7 @@ LONG rename_key(HANDLE h, const char16_t *sub, const char16_t *to)
     if (!k->parent || k == &reg.machine || k == reg.current_user || mounted) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
     u16 from = lower(k->name), nl = lower(name);
-    if (nl != from && parent->children.count(nl)) return ERROR_ACCESS_DENIED;   /* STATUS_CANNOT_DELETE */
+    if (parent->children.count(nl)) return ERROR_ALREADY_EXISTS;   /* its own name too */
     Value v; v.name = name;
     record(OP_RENAME, k, &v);
     parent->children.erase(from);
@@ -3734,17 +3863,18 @@ DWORD tt_key_need(HANDLE k, DWORD rights)
     if (!key) return (DWORD)no_key();
     return (DWORD)need(k, key, rights);
 }
-/* NtQueryKey (ntdll.cpp): the key's name, its class, and its path below hive 0 HKLM, 1 the user's hive, 2 HKEY_USERS, 3 an application hive */
-LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive)
+/* NtQueryKey (ntdll.cpp): the key's name, its class, its time and its path below hive 0 HKLM, 1 the user's hive, 2 HKEY_USERS, 3 an application hive, 4 \REGISTRY */
+LONG tt_reg_key_names(HANDLE h, u16 *name, u16 *cls, u16 *path, int *hive, uint64_t *time)
 {
     tt::ScopedLock l(reg.lock);
-    Key *k = key_of(h);
+    Key *k = key_of(h, nullptr, nullptr, true);
     if (!k) return no_key();
+    if (time) { if (LONG e = need(h, k, KEY_QUERY)) return e; *time = k->write_time; }
     *name = k->name; *cls = k->cls;
     path->clear();
     Key *a = k;
     for (; a->parent && a != reg.current_user; a = a->parent) *path = u"\\" + a->name + *path;
-    *hive = a == &reg.machine ? 0 : a == reg.current_user ? 1 : a == &reg.users ? 2 : 3;
+    *hive = a == &reg.machine ? 0 : a == reg.current_user ? 1 : a == &reg.users ? 2 : a == &top_key ? 4 : 3;
     return ERROR_SUCCESS;
 }
 /* NtEnumerateKey: a handle of Titania's own to the index-th subkey */
@@ -3754,7 +3884,7 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
     tt::ScopedLock l(reg.lock);
     int view;
     Cr cr;
-    Key *k = key_of(h, &view, &cr);
+    Key *k = key_of(h, &view, &cr, true);
     if (!k) return no_key();
     if (LONG e = need(h, k, KEY_ENUM)) return e;
     Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, index);
@@ -3779,6 +3909,8 @@ LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DW
     }
     return ERROR_SUCCESS;
 }
+/* NtRenameKey; ERROR_ALREADY_EXISTS: a key of that name is there */
+LONG tt_reg_rename(HANDLE h, const char16_t *to) { TT_REG_CALL; return rename_key(h, nullptr, to); }
 /* NtSetInformationKey (ntdll.cpp): KeyWriteTimeInformation (0), KeyWow64FlagsInformation (1), KeySetHandleTagsInformation (5) */
 LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len)
 {
@@ -3829,7 +3961,7 @@ bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view)
     Key *a = k;
     for (; a->parent; a = a->parent) p = p.empty() ? a->name : a->name + u"\\" + p;
     if (a != &reg.machine && a != &reg.users) return false;
-    *path = (a == &reg.machine ? "M" : "U") + utf8(p);
+    *path = (a == &reg.machine ? "M" : "U") + utf8(path_of(p));
     return true;
 }
 /* NtSaveMergedKeys (ntdll_sysadmin_syscalls.cpp): low's persistent subtree with high's persistent values and subkeys
@@ -3839,7 +3971,7 @@ static Key *clone_persistent(const Key *src)
 {
     Key *k = new Key;
     k->name = src->name;
-    k->cls = src->cls;
+    k->cls = src->cls; k->link = src->link;
     if (!src->vol) {
         k->values.assign(src->values);
         k->write_time = src->write_time;
@@ -3855,7 +3987,7 @@ static Key *clone_persistent(const Key *src)
 static void overlay_persistent(Key *dst, const Key *src)
 {
     if (src->vol) return;
-    for (auto &v : src->values) dst->values.set(v.first, v.second);
+    for (const Value *v : in_order(src->values)) dst->values.set(lower(v->name), *v);
     if (src->write_time > dst->write_time) dst->write_time = src->write_time;
     for (auto &c : src->children) {
         if (c.second->vol) continue;
@@ -4098,8 +4230,8 @@ std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); (void)opt; return open_key(k, ssub.s, false, out, nullptr, false, sam); }
-static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); (void)opt; if (!k) return ERROR_INVALID_HANDLE; /* *out stays (the W function clears it) */ u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, false, sam); }
+static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
+static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); if (!k) return ERROR_INVALID_HANDLE; /* *out stays (the W function clears it) */ u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
 {
@@ -4118,15 +4250,36 @@ static WINAPI LONG tt_RegOpenKeyA(HANDLE k, LPCSTR sub, HANDLE *out)
     return tt_RegOpenKeyExA(k, sub, 0, 0x02000000, out);
 }
 static bool sa_ok(const void *sa);
+static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp);
+/* NtCreateKey, NtOpenKeyEx (ntdll.cpp): RegCreateKeyEx / RegOpenKeyEx; parent_there: a key is not made with its parents; cls == nullptr: open only */
+LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const u16 *cls, DWORD opt, DWORD sam, bool open_link, bool parent_there, void *sa, HANDLE *out, DWORD *disp)
+{
+    TT_REG_CALL;
+    opt = (opt & ~(DWORD)REG_OPTION_OPEN_LINK) | (open_link ? REG_OPTION_OPEN_LINK : 0);
+    if (cls) return create_key_sa(root, sub, *cls, opt | (parent_there ? OPT_NO_PARENTS : 0), sam, sa, out, disp);
+    return open_key(root, sub, !*sub /* a handle of its own, also for a root key */, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+}
+/* ... "\REGISTRY" itself */
+LONG tt_reg_open_top(DWORD sam, HANDLE *out)
+{
+    TT_REG_CALL;
+    if ((tt_key_map(sam) & ~0x02020019u /* MAXIMUM_ALLOWED, KEY_READ */)) return ERROR_ACCESS_DENIED;
+    tt::ScopedLock l(reg.lock);
+    refresh_all();
+    if (top_key.children.empty()) make_top();
+    return (*out = new_handle(&top_key, NATIVE_VIEW, 0x20019 /* KEY_READ */)) ? ERROR_SUCCESS : ERROR_NOT_ENOUGH_MEMORY;
+}
 /* RegCreateKeyEx's SECURITY_ATTRIBUTES: the inherit flag, and a new key keeps the descriptor */
 static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
 {
     if (DWORD e = tt_sa_check(sa)) return (LONG)e;
+    if (opt & ~(0x1Fu | OPT_NO_PARENTS)) return ERROR_INVALID_PARAMETER;
+    if (opt & REG_OPTION_BACKUP_RESTORE) sam = (sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | 0x02000000 /* MAXIMUM_ALLOWED */;
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
     bool has_sd = sa && tt_key_creation_sd(sa, &init_sd, &init_sd_dyn);
     DWORD d = 0;
-    LONG r = open_key(k, sub, true, out, &d, opt & REG_OPTION_VOLATILE, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
+    LONG r = open_key(k, sub, true, out, &d, opt, sam, has_sd ? &init_sd : nullptr, init_sd_dyn, &cls);
     if (disp) *disp = d;
     if (r || !out || !*out || !sa) return r;
     if (tt_sa_inherit(sa) && !is_predefined(*out)) tt_handle_set_flags(*out, 1, 1);
@@ -4203,7 +4356,7 @@ static WINAPI LONG tt_RegSetValueW(HANDLE k, LPCWSTR sub, DWORD t, LPCWSTR d, DW
     (void)l;
     if (t != REG_SZ || !d) return ERROR_INVALID_PARAMETER;
     HANDLE h; LONG r = open_key(k, ssub.s, true, &h, nullptr, false, KEY_SET); if (r) return r;
-    r = set_value(h, nullptr, t, (const BYTE *)d, (DWORD)(tt_wcslen(d) + 1) * 2, false); tt_handle_close(h); return r;
+    r = set_value(h, nullptr, t, (const BYTE *)sd.s, (DWORD)(tt_wcslen((LPCWSTR)sd.s) + 1) * 2, false); tt_handle_close(h); return r;
 }
 static WINAPI LONG tt_RegSetValueA(HANDLE k, LPCSTR sub, DWORD t, LPCSTR d, DWORD l)
 {
@@ -4285,7 +4438,7 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
         if (sd) sd_len = (DWORD)tt_key_sd(k, 7, &sd_err).size();
         tt::ScopedLock l(reg.lock);
         Cr cr;
-        Key *key = key_of(k, nullptr, &cr); if (!key) return no_key();
+        Key *key = key_of(k, nullptr, &cr, true); if (!key) return no_key();
         if (LONG e = need(k, key, KEY_QUERY)) return e;
         name = key->cls;
         time = key->write_time;
@@ -4360,10 +4513,12 @@ static void start_watcher()
     pthread_attr_destroy(&a);
 }
 
-/* the watch of a RegNotifyChangeKeyValue or NtNotifyChangeKey on k (of `thread`, nullptr: anyone's; `sub`: NtNotifyChangeMultipleKeys'
+/* the watch of a RegNotifyChangeKeyValue or NtNotifyChangeKey on k (of the calling thread; `sub`: NtNotifyChangeMultipleKeys'
  * second key). The first watch of a handle fixes what it and the later ones report; the event is reset. */
-static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref &ev, tt_thread *thread, const NotifyDone &done)
+static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref &ev, const NotifyDone &done)
 {
+    bool agnostic = filter & 0x10000000u;
+    tt_thread *thread = agnostic && !done.apc ? nullptr : tt_current();
     tt::ScopedLock l(reg.lock);
     Cr cr, cr2;
     Key *second = sub ? key_of(sub, nullptr, &cr2) : nullptr;
@@ -4377,9 +4532,10 @@ static LONG add_watch(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, tt::Ref 
         filter = o->u.key.notify & 0xF; subtree = o->u.key.notify & 0x10;
     }
     if (ev) tt_event_reset(ev.get());
+    if (done.io) { const ULONG_PTR pending[2] = { 0x103 /* STATUS_PENDING */, 0 }; copy_user(done.io, pending, sizeof pending); }
     if (thread) thread->reg_watches = 1;
     watches.push_back({ key, second ? second : cr.on && cr.mach != key ? cr.mach : nullptr, subtree != FALSE, filter & 0xF, ev ? ev.release() : nullptr,
-                        cr.on && !second, key_births, o.get(), thread, done });
+                        cr.on && !second, key_births, o.get(), thread, agnostic, done });
     start_watcher();
     return ERROR_SUCCESS;
 }
@@ -4393,7 +4549,12 @@ void tt_reg_key_closed(tt_object *o)
 void tt_reg_thread_exit(tt_thread *t)
 {
     tt::ScopedLock l(reg.lock);
-    for (size_t i = 0; i < watches.size();) if (watches[i].thread == t) { watches[i].done.apc = nullptr; fire(i, NOTIFY_CLEANUP); } else i++;
+    for (size_t i = 0; i < watches.size();) 
+        if (watches[i].thread == t) {
+            watches[i].done = {};   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
+            watches[i].thread = nullptr;
+            if (watches[i].agnostic) i++; else fire(i, NOTIFY_CLEANUP);
+        } else i++;
 }
 /* RegNotifyChangeKeyValue: asynchronous calls signal the event once; synchronous ones block until a
  * change, made by this process or another one */
@@ -4411,20 +4572,23 @@ NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE 
 {
     const NTSTATUS win32 = (NTSTATUS)0xC0070000;
     HANDLE own = nullptr;
-    if (!async) {
+    tt::Ref ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref(), sync_ev;
+    if (event && !ev) return win32 | ERROR_INVALID_HANDLE;
+    if (!async) {   /* waits for an event of its own; the program's is set behind it */
+        sync_ev = std::move(ev);
+        if (sync_ev) tt_event_reset(sync_ev.get());
         typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, LPCWSTR);
         own = ((ce_t)tt_builtin_lookup("kernel32", "CreateEventW"))(nullptr, TRUE, FALSE, nullptr);
         if (!own) return win32 | ERROR_NOT_ENOUGH_MEMORY;
-        event = own;
+        ev = tt::handle(own, TT_OBJ_EVENT);
     }
-    tt::Ref ev = event ? tt::handle(event, TT_OBJ_EVENT) : tt::Ref();
-    if (event && !ev) return win32 | ERROR_INVALID_HANDLE;
     NotifyDone done = { apc, ctx, io };
-    LONG e = add_watch(k, sub, subtree, filter, ev, filter & 0x10000000u ? nullptr : tt_current(), async ? done : NotifyDone{});
+    LONG e = add_watch(k, sub, subtree, filter, ev, async ? done : NotifyDone{});
     if (own) {
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
         if (!e) ((wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject"))(own, 0xFFFFFFFF);
         tt_handle_close(own);
+        if (!e && sync_ev) tt_event_set(sync_ev.get());
     }
     return e ? win32 | (NTSTATUS)e : async ? 0x103 /* STATUS_PENDING */ : NOTIFY_ENUM_DIR;
 }
@@ -4491,7 +4655,7 @@ static WINAPI LONG tt_RegSetKeySecurity(HANDLE k, DWORD what, void *sd)
 /* whole trees and hive files */
 static WINAPI LONG tt_RegCopyTreeW(HANDLE s, LPCWSTR sub, HANDLE d) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok); return copy_tree(s, ssub.s, d); }
 static WINAPI LONG tt_RegCopyTreeA(HANDLE s, LPCSTR sub, HANDLE d) { TT_REG_CALL_ARGS(str_ok(sub)); u16 w = from_a(sub); return copy_tree(s, sub ? w.c_str() : nullptr, d); }
-static WINAPI LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { Str ssub(sub), sto(to); TT_REG_CALL_ARGS(ssub.ok && sto.ok); return rename_key(k, ssub.s, sto.s); }
+static WINAPI LONG tt_RegRenameKey(HANDLE k, LPCWSTR sub, LPCWSTR to) { Str ssub(sub), sto(to); TT_REG_CALL_ARGS(ssub.ok && sto.ok); LONG e = rename_key(k, ssub.s, sto.s); return e == ERROR_ALREADY_EXISTS ? ERROR_ACCESS_DENIED : e; }
 static WINAPI LONG tt_RegSaveKeyW(HANDLE k, LPCWSTR file, void *sa) { Str sfile(file); TT_REG_CALL_ARGS(sfile.ok); (void)sa; return save_key(k, sfile.s); }
 static WINAPI LONG tt_RegSaveKeyA(HANDLE k, LPCSTR file, void *sa) { TT_REG_CALL_ARGS(str_ok(file)); (void)sa; u16 w = from_a(file); return save_key(k, file ? w.c_str() : nullptr); }
 /* REG_STANDARD_FORMAT 1, REG_LATEST_FORMAT 2, REG_NO_COMPRESSION 4: one format here */
