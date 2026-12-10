@@ -1619,8 +1619,8 @@ namespace {
 TT_GUID(IID_IDirect3DDevice9_evr, 0xd0223b96, 0xbf7a, 0x43fd, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb);
 TT_GUID(IID_IDirect3DDevice9Ex_evr, 0xb18b10ce, 0x2649, 0x405a, 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a);
 TT_GUID(IID_IDirect3DDeviceManager9_evr, 0xa0cade0f, 0x06d5, 0x4cf4, 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75);
-TT_GUID(IID_IQualProp_evr, 0x1bd0ecb0, 0xf8e2, 0x11ce, 0xaa, 0xc6, 0x00, 0x20, 0xaf, 0x0b, 0x99, 0xa6);
-TT_GUID(IID_IMFQualityAdviseLimits_evr, 0xdfcd8e4e, 0x30b5, 0x4567, 0xac, 0xaa, 0x8e, 0xb5, 0xb7, 0x85, 0x3d, 0xc9);
+TT_GUID(IID_IQualProp_evr, 0x1bd0ecb0, 0xf8e2, 0x11ce, 0xaa, 0xc6, 0x00, 0x20, 0xaf, 0x0b, 0x99, 0xa3);
+TT_GUID(IID_IMFQualityAdviseLimits_evr, 0xdfcd8e4d, 0x30b5, 0x4567, 0xac, 0xaa, 0x8e, 0xb5, 0xb7, 0x85, 0x3d, 0xc9);
 TT_GUID(IID_IMFVideoDeviceID_, 0xa38d9567, 0x5a9c, 0x4f3c, 0xb2, 0x93, 0x8e, 0xb4, 0x15, 0xb2, 0x79, 0xba);
 TT_GUID(IID_IMFVideoPresenter_, 0x29aff080, 0x182a, 0x4a5d, 0xaf, 0x3b, 0x44, 0x8f, 0x3a, 0x63, 0x46, 0xcb);
 TT_GUID(IID_IMFVideoMixerControl_, 0xa5c6c53f, 0xc202, 0x4aa5, 0x96, 0x95, 0x17, 0x5b, 0xa8, 0xc5, 0x08, 0xa5);
@@ -2576,11 +2576,31 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI SetDropMode(DWORD mode) override { if (mode > 5) return (HRESULT)0xC00D3700; drop_mode_ = mode; return S_OK; }
-    HRESULT WINAPI SetQualityLevel(DWORD level) override { if (level > 5) return (HRESULT)0xC00D3701; quality_level_ = level; return S_OK; }
-    HRESULT WINAPI GetDropMode(DWORD *mode) override { if (!mode) return E_POINTER; *mode = drop_mode_; return S_OK; }
-    HRESULT WINAPI GetQualityLevel(DWORD *level) override { if (!level) return E_POINTER; *level = quality_level_; return S_OK; }
-    HRESULT WINAPI DropTime(LONGLONG) override { return (HRESULT)0xC00D3702; }
+    HRESULT WINAPI SetDropMode(DWORD mode) override
+    {
+        if (mode > 5) return (HRESULT)0xC00DA028; /* MF_E_NO_MORE_DROP_MODES */
+        __atomic_store_n(&drop_mode_, mode, __ATOMIC_RELAXED);
+        return S_OK;
+    }
+    HRESULT WINAPI SetQualityLevel(DWORD level) override
+    {
+        if (level > 5) return (HRESULT)0xC00DA029; /* MF_E_NO_MORE_QUALITY_LEVELS */
+        __atomic_store_n(&quality_level_, level, __ATOMIC_RELAXED);
+        return S_OK;
+    }
+    HRESULT WINAPI GetDropMode(DWORD *mode) override
+    {
+        if (!mode) return E_POINTER;
+        *mode = __atomic_load_n(&drop_mode_, __ATOMIC_RELAXED);
+        return S_OK;
+    }
+    HRESULT WINAPI GetQualityLevel(DWORD *level) override
+    {
+        if (!level) return E_POINTER;
+        *level = __atomic_load_n(&quality_level_, __ATOMIC_RELAXED);
+        return S_OK;
+    }
+    HRESULT WINAPI DropTime(LONGLONG) override { return (HRESULT)0xC00DA02A; /* MF_E_DROPTIME_NOT_SUPPORTED */ }
 };
 class PresenterQualityLimits final : public IMFQualityAdviseLimits_evr {
     EvrVideoPresenter *p_;

@@ -340,10 +340,14 @@ const Win32 &w32()
 void unref_queue(UserQueue *q)
 {
     if (__atomic_sub_fetch(&q->refs, 1, __ATOMIC_ACQ_REL)) return;
+    DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
+    for (WorkEntry &e : q->items) if (e.r) e.r->Release();
+    q->items.clear();
     if (q->wake) w32().CloseHandle(q->wake);
     pthread_cond_destroy(&q->idle);
     pthread_mutex_destroy(&q->m);
     delete q;
+    if (target) tt_rtwq_unlock_work_queue(target);
 }
 
 UserQueue *find_queue_locked(DWORD id)
@@ -1130,9 +1134,7 @@ HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
         }
     }
     if (!q) return RTWQ_E_INVALID_WORKQUEUE;
-    DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
     destroy_queue(q, false);
-    if (target) tt_rtwq_unlock_work_queue(target);
     return S_OK;
 }
 

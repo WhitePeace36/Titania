@@ -799,24 +799,40 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         bool has_ts = false;
         LONGLONG last_ts = 0;
     };
+    pthread_mutex_t start_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t start_cv_ = PTHREAD_COND_INITIALIZER;
+    bool starting_ = false;
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     IMFMediaSource_ *source_ = nullptr;
     IMFPresentationDescriptor_ *pd_ = nullptr;
     std::vector<StreamInfo> streams_;
     bool shutdown_src_ = false;
     bool need_restart_ = true;
+    uint64_t restart_gen_ = 0;
     bool has_pending_pos_ = false;
     LONGLONG pending_pos_ = 0;
 
     HRESULT ensure_started()
     {
+        {
+            tt::ScopedLock sl(start_lock_);
+            while (starting_) pthread_cond_wait(&start_cv_, &start_lock_);
+            starting_ = true;
+        }
+        auto finish = [&]() {
+            tt::ScopedLock sl(start_lock_);
+            starting_ = false;
+            pthread_cond_broadcast(&start_cv_);
+        };
         DWORD want_streams = 0;
         bool has_pos = false;
         LONGLONG pos_val = 0;
+        uint64_t gen = 0;
         {
             tt::ScopedLock l(lock_);
-            if (!need_restart_) return S_OK;
-            for (const auto &s : streams_) if (s.selected) want_streams++;
+            if (!need_restart_) { l.unlock(); finish(); return S_OK; }
+            gen = restart_gen_;
+            for (const auto &s : streams_) if (s.selected && !s.stream) want_streams++;
             has_pos = has_pending_pos_;
             pos_val = pending_pos_;
             has_pending_pos_ = false;
@@ -825,10 +841,11 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         if (has_pos) { pv.vt = VT_I8; pv.hVal = pos_val; }
         static constexpr GUID kGuidNull = {};
         HRESULT hr = source_->Start(pd_, &kGuidNull, &pv);
-        if (hr < 0) return hr;
+        if (hr < 0) { finish(); return hr; }
         bool got_started = false;
         DWORD got_streams = 0;
         std::vector<StreamBox *> old_boxes;
+        HRESULT err_hr = S_OK;
         for (int iter = 0; iter < 128; iter++) {
             DWORD eflags = (got_started && got_streams >= want_streams) ? 1u /* MF_EVENT_FLAG_NO_WAIT */ : 0u;
             IMFMediaEvent_ *ev = nullptr;
@@ -836,7 +853,19 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
             if (ehr < 0 || !ev) break;
             MediaEventType et = (MediaEventType)0;
             ev->GetType(&et);
+            HRESULT ev_status = S_OK;
+            ev->GetStatus(&ev_status);
+            if (et == MEError_) {
+                ev->Release();
+                err_hr = ev_status < 0 ? ev_status : E_FAIL;
+                break;
+            }
             if (et == MESourceStarted || et == MESourceSeeked) {
+                if (ev_status < 0) {
+                    ev->Release();
+                    err_hr = ev_status;
+                    break;
+                }
                 got_started = true;
             } else if (et == MENewStream || et == MEUpdatedStream) {
                 PROPVARIANT v = {};
@@ -855,19 +884,23 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
                             if (!nb) {
                                 ms->Release();
                             } else {
-                                tt::ScopedLock l(lock_);
-                                bool placed = false;
-                                for (auto &si : streams_) {
-                                    if (si.id == sid) {
-                                        if (si.stream) old_boxes.push_back(si.stream);
-                                        si.stream = nb;
-                                        placed = true;
-                                        break;
+                                bool was_missing = false;
+                                {
+                                    tt::ScopedLock l(lock_);
+                                    bool placed = false;
+                                    for (auto &si : streams_) {
+                                        if (si.id == sid) {
+                                            if (!si.stream) was_missing = true;
+                                            else old_boxes.push_back(si.stream);
+                                            si.stream = nb;
+                                            placed = true;
+                                            break;
+                                        }
                                     }
+                                    if (!placed) old_boxes.push_back(nb);
                                 }
-                                if (!placed) old_boxes.push_back(nb);
+                                if (was_missing) got_streams++;
                             }
-                            got_streams++;
                         }
                         u->Release();
                     }
@@ -876,10 +909,12 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
             ev->Release();
         }
         for (StreamBox *b : old_boxes) b->unpin();
+        if (err_hr < 0) { finish(); return err_hr; }
         {
             tt::ScopedLock l(lock_);
-            need_restart_ = false;
+            if (restart_gen_ == gen) need_restart_ = false;
         }
+        finish();
         return S_OK;
     }
 
@@ -916,6 +951,9 @@ public:
             if (shutdown_src_) source_->Shutdown();
             source_->Release();
         }
+        pthread_cond_destroy(&start_cv_);
+        pthread_mutex_destroy(&start_lock_);
+        pthread_mutex_destroy(&lock_);
     }
 
     HRESULT init(IMFMediaSource_ *src, IMFAttributes_ *attrs)
@@ -979,6 +1017,7 @@ public:
     HRESULT WINAPI SetStreamSelection(DWORD index, BOOL selected) override
     {
         std::vector<DWORD> pd_indices;
+        std::vector<StreamBox *> drop_streams;
         bool changed = false;
         {
             tt::ScopedLock l(lock_);
@@ -988,6 +1027,7 @@ public:
                     BOOL ns = selected ? TRUE : FALSE;
                     if (streams_[i].selected != ns) changed = true;
                     streams_[i].selected = ns;
+                    if (!ns && streams_[i].stream) { drop_streams.push_back(streams_[i].stream); streams_[i].stream = nullptr; }
                     pd_indices.push_back(streams_[i].pd_index);
                 }
             } else {
@@ -996,13 +1036,16 @@ public:
                 BOOL ns = selected ? TRUE : FALSE;
                 if (s->selected != ns) changed = true;
                 s->selected = ns;
+                if (!ns && s->stream) { drop_streams.push_back(s->stream); s->stream = nullptr; }
                 pd_indices.push_back(s->pd_index);
             }
             if (changed) {
                 need_restart_ = true;
+                restart_gen_++;
                 for (auto &si : streams_) { si.has_ts = false; si.last_ts = 0; si.eos = false; }
             }
         }
+        for (StreamBox *b : drop_streams) b->unpin();
         if (pd_) {
             for (DWORD pi : pd_indices) {
                 if (selected) pd_->SelectStream(pi); else pd_->DeselectStream(pi);
@@ -1101,6 +1144,7 @@ public:
         tt::ScopedLock l(lock_);
         for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
         need_restart_ = true;
+        restart_gen_++;
         if (pos.vt == VT_I8) { has_pending_pos_ = true; pending_pos_ = pos.hVal; }
         else { has_pending_pos_ = false; pending_pos_ = 0; }
         return S_OK;
@@ -1200,7 +1244,21 @@ public:
             if (hr < 0 || !ev) break;
             MediaEventType et = (MediaEventType)0;
             ev->GetType(&et);
+            HRESULT ev_status = S_OK;
+            ev->GetStatus(&ev_status);
+            if (et == MEError_) {
+                ev->Release();
+                sb->unpin();
+                if (stream_flags) *stream_flags = RF_ERROR;
+                return ev_status < 0 ? ev_status : E_FAIL;
+            }
             if (et == MEMediaSample) {
+                if (ev_status < 0) {
+                    ev->Release();
+                    sb->unpin();
+                    if (stream_flags) *stream_flags = RF_ERROR;
+                    return ev_status;
+                }
                 PROPVARIANT v = {};
                 IMFSample_ *smp = nullptr;
                 if (ev->GetValue(&v) >= 0) {
