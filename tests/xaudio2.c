@@ -403,6 +403,37 @@ static void test_xaudio29(HMODULE xa_dll)
           tap_buf[at + 1012] == 1000 / 32768.0f);   /* the next block starts over */
     IXAudio2SourceVoice_DestroyVoice(src);
 
+    /* MS ADPCM malformed wSamplesPerBlock checks (spb < 2 underflow, odd mono spb -> 1-byte OOB) */
+    {
+        BYTE bad_adpcm[sizeof(WAVEFORMATEX) + 32];
+        memcpy(bad_adpcm, adpcm_fmt, sizeof bad_adpcm);
+        WAVEFORMATEX *bf = (WAVEFORMATEX *)bad_adpcm;
+        BYTE *bx = bad_adpcm + sizeof(WAVEFORMATEX);
+        IXAudio2SourceVoice *bv = NULL;
+        /* spb == 1 (underflow in spb - 2) */
+        bf->nBlockAlign = 7; bx[0] = 1; bx[1] = 0;
+        CHECK(IXAudio2_CreateSourceVoice(xa, &bv, bf, 0, 2.0f, NULL, NULL, NULL) == XAUDIO2_E_INVALID_CALL && !bv);
+        /* mono spb == 3 with block == 7 ((3 - 2) * 1 is odd) */
+        bf->nBlockAlign = 7; bx[0] = 3; bx[1] = 0;
+        CHECK(IXAudio2_CreateSourceVoice(xa, &bv, bf, 0, 2.0f, NULL, NULL, NULL) == XAUDIO2_E_INVALID_CALL && !bv);
+        /* WAVE_FORMAT_EXTENSIBLE with ADPCM subformat: valid spb accepted, odd mono spb rejected */
+        static const GUID sub_adpcm = { 0x0002, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
+        BYTE ext_adpcm[sizeof(WAVEFORMATEXTENSIBLE) + 32];
+        memset(ext_adpcm, 0, sizeof ext_adpcm);
+        WAVEFORMATEXTENSIBLE *ex = (WAVEFORMATEXTENSIBLE *)ext_adpcm;
+        ex->Format = (WAVEFORMATEX){ WAVE_FORMAT_EXTENSIBLE, 1, 48000, 48000 * 512 / 1012, 512, 4, 22 + 32 };
+        ex->Samples.wSamplesPerBlock = 1012;
+        ex->dwChannelMask = 4;
+        ex->SubFormat = sub_adpcm;
+        memcpy(ext_adpcm + sizeof(WAVEFORMATEXTENSIBLE), ax, 32);
+        CHECK(IXAudio2_CreateSourceVoice(xa, &bv, &ex->Format, 0, 2.0f, NULL, NULL, NULL) == S_OK && bv);
+        if (bv) { IXAudio2SourceVoice_DestroyVoice(bv); bv = NULL; }
+        ex->Format.nBlockAlign = 7;
+        ext_adpcm[sizeof(WAVEFORMATEXTENSIBLE) + 0] = 3;
+        ext_adpcm[sizeof(WAVEFORMATEXTENSIBLE) + 1] = 0;
+        CHECK(IXAudio2_CreateSourceVoice(xa, &bv, &ex->Format, 0, 2.0f, NULL, NULL, NULL) == XAUDIO2_E_INVALID_CALL && !bv);
+    }
+
     /* ---- submix voices: stages, a filter, the builtin volume meter */
     IXAudio2SubmixVoice *sub1 = NULL, *sub2 = NULL;
     IUnknown *vm = NULL;

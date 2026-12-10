@@ -563,16 +563,22 @@ public:
     ~XAudio2Ext() { x_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IXAudio2Extension) { AddRef(); *out = this; return S_OK; }
-        return x_->QueryInterface(iid, out);
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IXAudio2Extension) { AddRef(); *out = this; return S_OK; }
+        return x_->QueryInterface(*piid, out);
     }
     void WINAPI GetProcessingQuantum(UINT32 *num, UINT32 *den) override { if (num) *num = 1; if (den) *den = 100; }
     void WINAPI GetProcessor(UINT32 *p) override { if (p) *p = 1; }
 };
 HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && !v28_ && iid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new XAudio2Ext(this)); return S_OK; }
-    return qi(iid, out, { v28_ ? &IID_IXAudio2_28 : &IID_IXAudio2_29 });
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (!v28_ && *piid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new XAudio2Ext(this)); return S_OK; }
+    return qi(*piid, out, { v28_ ? &IID_IXAudio2_28 : &IID_IXAudio2_29 });
 }
 
 HRESULT xa2_create(IXAudio2 **out, UINT32 flags, bool v28)

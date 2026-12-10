@@ -81,7 +81,7 @@ bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f)
         const BYTE *x = (const BYTE *)(wf + 1) + ext_off;
         f->spb = x[0] | x[1] << 8;
         unsigned ncoef = x[2] | x[3] << 8;
-        if (ncoef < 7 || !f->spb || f->block != (f->spb - 2) * f->ch / 2 + 7 * f->ch) return false;
+        if (ncoef < 7 || f->spb < 2 || (((f->spb - 2) * f->ch) & 1) || f->block != (f->spb - 2) * f->ch / 2 + 7 * f->ch) return false;
         for (int i = 0; i < 7; i++) { f->coef[i][0] = (short)(x[4 + i * 4] | x[5 + i * 4] << 8); f->coef[i][1] = (short)(x[6 + i * 4] | x[7 + i * 4] << 8); }
         return true;
     }

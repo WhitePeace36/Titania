@@ -272,8 +272,11 @@ public:
     ~HrtfParams() { d_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IXAPOHrtfParameters) { AddRef(); *out = this; return S_OK; }
-        return d_->QueryInterface(iid, out);
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IXAPOHrtfParameters) { AddRef(); *out = this; return S_OK; }
+        return d_->QueryInterface(*piid, out);
     }
     HRESULT WINAPI SetSourcePosition(const HrtfPosition *p) override
     {
@@ -301,8 +304,11 @@ public:
 
 HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && iid == IID_IXAPOHrtfParameters) { *out = static_cast<IXAPOHrtfParameters *>(new HrtfParams(this)); return S_OK; }
-    return qi(iid, out, { &IID_IXAPO });
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IXAPOHrtfParameters) { *out = static_cast<IXAPOHrtfParameters *>(new HrtfParams(this)); return S_OK; }
+    return qi(*piid, out, { &IID_IXAPO });
 }
 
 /* the documented limits; NULL members (or a NULL init) take the defaults: natural decay, +12/-96 dB, unity

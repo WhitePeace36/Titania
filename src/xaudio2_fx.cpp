@@ -78,8 +78,11 @@ public:
     ~XapoParams() { d_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters)) { this->AddRef(); *out = this; return S_OK; }
-        return d_->QueryInterface(iid, out);
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IXAPOParameters) { this->AddRef(); *out = this; return S_OK; }
+        return d_->QueryInterface(*piid, out);
     }
     void WINAPI SetParameters(const void *p, UINT32 n) override { d_->set_params(p, n); }
     void WINAPI GetParameters(void *p, UINT32 n) override { d_->get_params(p, n); }
@@ -92,8 +95,11 @@ public:
     VolumeMeter(const GUID &clsid) : XapoBase(clsid, "AudioVolumeMeter", XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_REQUIRED) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<VolumeMeter>(this)); return S_OK; }
-        return qi(iid, out, { &IID_IXAPO });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IXAPOParameters) { *out = static_cast<IXAPOParameters *>(new XapoParams<VolumeMeter>(this)); return S_OK; }
+        return qi(*piid, out, { &IID_IXAPO });
     }
     void locked() { tt::ScopedLock l(lock_); memset(peak_, 0, sizeof peak_); memset(rms_, 0, sizeof rms_); }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
@@ -171,8 +177,11 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<Reverb>(this)); return S_OK; }
-        return qi(iid, out, { &IID_IXAPO });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IXAPOParameters) { *out = static_cast<IXAPOParameters *>(new XapoParams<Reverb>(this)); return S_OK; }
+        return qi(*piid, out, { &IID_IXAPO });
     }
     void locked()
     {
@@ -258,8 +267,11 @@ public:
         : XapoBase<D>(clsid, name, XAPO_FLAG_CHANNELS_MUST_MATCH | XAPO_FLAG_FRAMERATE_MUST_MATCH | XAPO_FLAG_INPLACE_SUPPORTED), p_(def) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IXAPOParameters)) { *out = static_cast<IXAPOParameters *>(new XapoParams<D>(static_cast<D *>(this))); return S_OK; }
-        return this->qi(iid, out, { &IID_IXAPO });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IXAPOParameters) { *out = static_cast<IXAPOParameters *>(new XapoParams<D>(static_cast<D *>(this))); return S_OK; }
+        return this->qi(*piid, out, { &IID_IXAPO });
     }
     void set_params(const void *p, UINT32 n)
     {
