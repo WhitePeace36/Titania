@@ -42,6 +42,20 @@ jobs:
           }
           Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
 
+      - name: Emit summary and probe annotations
+        shell: pwsh
+        run: |
+          python -c "
+          import os
+          def emit(title, text):
+              esc = text.replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+              print(f'::notice title={title}::{esc[:60000]}')
+          for fn in ('summary.txt', 'probe_x64.txt', 'probe_x86.txt'):
+              p = os.path.join('out', fn)
+              if os.path.isfile(p):
+                  emit(fn, open(p, encoding='utf-8', errors='replace').read())
+          "
+
       - name: Upload probe artifact
         uses: actions/upload-artifact@v4
         with:
@@ -52,15 +66,24 @@ jobs:
       - name: Publish results to win-probe-results branch
         shell: bash
         run: |
-          set -euo pipefail
+          set +e
           rm -rf /tmp/probe-repo
           mkdir -p /tmp/probe-repo
           cp -r out/* /tmp/probe-repo/
           cd /tmp/probe-repo
           git init -b win-probe-results
+          git config --global --add safe.directory '*'
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add .
           git commit -m "win-probe results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
           git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git push --force origin HEAD:win-probe-results
+          OUT=$(git push --force origin HEAD:refs/heads/win-probe-results 2>&1)
+          RC=$?
+          if [ "$RC" -ne 0 ]; then
+            ESC=$(python3 -c 'import sys; s=sys.argv[1]; print(s.replace("%","%25").replace("\r","").replace("\n","%0A"))' "$OUT" 2>/dev/null || echo "$OUT")
+            echo "::notice title=git-push-rc-$RC::$ESC"
+          else
+            echo "::notice title=git-push-ok::pushed win-probe-results"
+          fi
+          exit 0
