@@ -387,6 +387,9 @@ class HlinkAsyncBSC final : public tt::Com<HlinkAsyncBSC, IBindStatusCallback_hl
     std::u16string fn_;
     bool has_fn_ = false;
     bool active_ = false;
+    uint32_t nav_seq_ = 0;       /* the StdHlink navigation this callback belongs to */
+    bool obj_handled_ = false;   /* OnObjectAvailable navigated: StdHlink::Navigate must not again (H1) */
+    bool stop_handled_ = false;  /* OnStopBinding reported OnNavigationComplete */
 
     std::shared_ptr<IBindStatusCallback_hl> snap_inner()
     {
@@ -399,15 +402,15 @@ class HlinkAsyncBSC final : public tt::Com<HlinkAsyncBSC, IBindStatusCallback_hl
 public:
     HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
                   ttcom::IMoniker *mk, std::shared_ptr<IHlinkSite_hl> site, DWORD site_data,
-                  DWORD grf, std::u16string loc, bool has_loc, std::u16string fn, bool has_fn);
+                  DWORD grf, std::u16string loc, bool has_loc, std::u16string fn, bool has_fn, uint32_t nav_seq);
     ~HlinkAsyncBSC();
-    void detach();
+    void detach(bool *obj_handled = nullptr, bool *stop_handled = nullptr);
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) { *out = nullptr; return E_INVALIDARG_; }
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG_; }
         if (*p == IID_IUnknown || *p == IID_IBindStatusCallback_hl) {
             AddRef();
             *out = static_cast<IBindStatusCallback_hl *>(this);
@@ -454,24 +457,27 @@ public:
         std::shared_ptr<ttcom::IMoniker> mk;
         DWORD grf = 0;
         std::u16string loc, fn;
-        bool hl = false, hf = false;
+        bool hl = false, hf = false, nav = false;
         {
             pthread_mutex_lock(&cb_lock_);
             in = inner_;
             bc = bc_ctx_;
             mk = mk_;
             grf = grf_; loc = loc_; hl = has_loc_; fn = fn_; hf = has_fn_;
+            nav = punk && active_;
+            if (nav) obj_handled_ = true;
             pthread_mutex_unlock(&cb_lock_);
         }
         if (in) in->OnObjectAvailable(riid, punk);
-        if (punk) {
+        if (nav) {
+            HRESULT hr = S_OK;
             IHlinkTarget_hl *tgt = nullptr;
             if (SUCCEEDED(punk->QueryInterface(IID_IHlinkTarget_hl, (void **)&tgt)) && tgt) {
                 if (bc) tgt->SetBrowseContext(bc.get());
-                tgt->Navigate(grf, hl ? (const WCHAR *)loc.c_str() : nullptr);
+                hr = tgt->Navigate(grf, hl ? (const WCHAR *)loc.c_str() : nullptr);
                 tgt->Release();
             }
-            if (bc) {
+            if (bc && SUCCEEDED(hr)) {
                 bc->OnNavigateHlink(grf, mk.get(), hl ? (const WCHAR *)loc.c_str() : nullptr,
                                     hf ? (const WCHAR *)fn.c_str() : nullptr, nullptr);
             }
@@ -497,11 +503,12 @@ class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
     bool has_params_ = false;
     bool absolute_ = false;
     bool async_nav_ = false;
+    uint32_t nav_seq_ = 0;   /* which navigation holds async_nav_: each clears only its own claim (M2) */
 
-    void clear_async_nav()
+    void clear_async_nav(uint32_t seq)
     {
         pthread_mutex_lock(&lock_);
-        async_nav_ = false;
+        if (nav_seq_ == seq) async_nav_ = false;
         pthread_mutex_unlock(&lock_);
     }
 
@@ -869,6 +876,7 @@ public:
             }
         }
 
+        bool nav_done = false, stop_done = false;
         if (mk) {
             /* Windows creates its own bind context with an internal IBindStatusCallback wrapper for BindToObject */
             ttcom::IBindCtx *bc = nullptr;
@@ -880,16 +888,35 @@ public:
                 bc = pibc;
             }
             if (bc) {
-                HlinkAsyncBSC *wrapper = new HlinkAsyncBSC(this, pihlbc, pibsc, mk, site, sd, grfHLNF, loc, hl, fn, hf);
+                /* claimed here, under lock_, where it is checked (M2: a concurrent or reentrant Navigate passed the
+                 * first check while this one was in guest code) */
+                pthread_mutex_lock(&lock_);
+                bool busy = async_nav_;
+                uint32_t seq = busy ? 0 : ++nav_seq_;
+                if (!busy) async_nav_ = true;
+                pthread_mutex_unlock(&lock_);
+                HlinkAsyncBSC *wrapper = busy ? nullptr
+                    : new (std::nothrow) HlinkAsyncBSC(this, pihlbc, pibsc, mk, site, sd, grfHLNF, loc, hl, fn, hf, seq);
+                if (!wrapper) {
+                    if (!busy) clear_async_nav(seq);
+                    if (own_bc) bc->Release();
+                    mk->Release();
+                    return busy ? (HRESULT)0x8000FFFF /* E_UNEXPECTED */ : E_OUTOFMEMORY_;
+                }
                 auto rbsc = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD)>("urlmon", "RegisterBindStatusCallback");
                 if (rbsc) rbsc(bc, wrapper, nullptr, 0);
 
-                pthread_mutex_lock(&lock_);
-                async_nav_ = true;
-                pthread_mutex_unlock(&lock_);
-
+                /* the wrapper stays registered and attached through the BindToStorage fallback: it forwards pibsc's
+                 * callbacks there too (H1) */
                 tt::IUnknown *bound = nullptr;
                 hr = mk->BindToObject(bc, nullptr, IID_IUnknown, (void **)&bound);
+                if (FAILED(hr)) {
+                    /* Fallback: BindToStorage for URL monikers that yield an IStream */
+                    tt::IUnknown *stm = nullptr;
+                    HRESULT shr = mk->BindToStorage(bc, nullptr, IID_IUnknown, (void **)&stm);
+                    if (stm) stm->Release();
+                    if (SUCCEEDED(shr)) hr = shr == (HRESULT)0x000401E8 ? shr : S_OK;
+                }
                 if (hr == (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */) {
                     if (bound) bound->Release();
                     if (own_bc) bc->Release();
@@ -898,36 +925,35 @@ public:
                     return (HRESULT)0x000401E8;
                 }
 
-                wrapper->detach();
+                /* what the wrapper already did, synchronously inside the bind, is not done again (H1) */
+                bool obj_done = false;
+                wrapper->detach(&obj_done, &stop_done);
+                if (!own_bc) {
+                    auto revoke = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *)>("urlmon", "RevokeBindStatusCallback");
+                    if (revoke) revoke(bc, wrapper);
+                }
                 wrapper->Release();
-                clear_async_nav();
+                clear_async_nav(seq);
+                if (obj_done) nav_done = true;
 
-                if (SUCCEEDED(hr) && bound) {
+                if (SUCCEEDED(hr) && bound && !obj_done) {
                     IHlinkTarget_hl *tgt = nullptr;
                     if (SUCCEEDED(bound->QueryInterface(IID_IHlinkTarget_hl, (void **)&tgt)) && tgt) {
                         if (pihlbc) tgt->SetBrowseContext(pihlbc);
                         hr = tgt->Navigate(grfHLNF, hl ? (const WCHAR *)loc.c_str() : nullptr);
                         tgt->Release();
                     }
-                    bound->Release();
-                } else if (FAILED(hr)) {
-                    /* Fallback: BindToStorage for URL monikers that yield an IStream */
-                    tt::IUnknown *stm = nullptr;
-                    HRESULT shr = mk->BindToStorage(bc, nullptr, IID_IUnknown, (void **)&stm);
-                    if (SUCCEEDED(shr)) {
-                        if (stm) stm->Release();
-                        hr = S_OK;
-                    }
                 }
+                if (bound) bound->Release();
                 if (own_bc) bc->Release();
             }
         }
 
-        if (SUCCEEDED(hr) && pihlbc) {
+        if (SUCCEEDED(hr) && pihlbc && !nav_done) {
             pihlbc->OnNavigateHlink(grfHLNF, mk, hl ? (const WCHAR *)loc.c_str() : nullptr,
                                     hf ? (const WCHAR *)fn.c_str() : nullptr, nullptr);
         }
-        if (site) site->OnNavigationComplete(sd, 0, hr, nullptr);
+        if (site && !stop_done) site->OnNavigationComplete(sd, 0, hr, nullptr);
         if (mk) mk->Release();
         return hr;
     }
@@ -966,15 +992,15 @@ StdHlinkPersist::~StdHlinkPersist() { owner_->Release(); }
 
 HlinkAsyncBSC::HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
                              ttcom::IMoniker *mk, std::shared_ptr<IHlinkSite_hl> site, DWORD site_data,
-                             DWORD grf, std::u16string loc, bool has_loc, std::u16string fn, bool has_fn)
+                             DWORD grf, std::u16string loc, bool has_loc, std::u16string fn, bool has_fn, uint32_t nav_seq)
     : hlink_(hl), bc_ctx_(make_com_ref_hl(bc)), inner_(make_com_ref_hl(inner)), mk_(make_com_ref_hl(mk)),
       site_(std::move(site)), site_data_(site_data), grf_(grf),
-      loc_(std::move(loc)), has_loc_(has_loc), fn_(std::move(fn)), has_fn_(has_fn), active_(true)
+      loc_(std::move(loc)), has_loc_(has_loc), fn_(std::move(fn)), has_fn_(has_fn), active_(true), nav_seq_(nav_seq)
 {
     if (hlink_) hlink_->AddRef();
 }
 
-void HlinkAsyncBSC::detach()
+void HlinkAsyncBSC::detach(bool *obj_handled, bool *stop_handled)
 {
     StdHlink *hl = nullptr;
     std::shared_ptr<IHlinkBrowseContext_hl> bc;
@@ -991,9 +1017,11 @@ void HlinkAsyncBSC::detach()
         site = std::move(site_);
         was_active = active_;
         active_ = false;
+        if (obj_handled) *obj_handled = obj_handled_;
+        if (stop_handled) *stop_handled = stop_handled_;
         pthread_mutex_unlock(&cb_lock_);
     }
-    if (was_active && hl) hl->clear_async_nav();
+    if (was_active && hl) hl->clear_async_nav(nav_seq_);
     if (hl) hl->Release();
 }
 
@@ -1022,9 +1050,10 @@ HRESULT WINAPI HlinkAsyncBSC::OnStopBinding(HRESULT hresult, const WCHAR *szErro
         sd = site_data_;
         was_active = active_;
         active_ = false;
+        if (site) stop_handled_ = true;
         pthread_mutex_unlock(&cb_lock_);
     }
-    if (was_active && hl) hl->clear_async_nav();
+    if (was_active && hl) hl->clear_async_nav(nav_seq_);
     HRESULT hr = in ? in->OnStopBinding(hresult, szError) : S_OK;
     if (site) site->OnNavigationComplete(sd, 0, hresult, nullptr);
     if (hl) hl->Release();

@@ -409,7 +409,7 @@ public:
     {
         if (!out) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (*p == IID_IUnknown || *p == IID_IConnectionPoint_nlm) {
             AddRef();
             *out = static_cast<IConnectionPoint *>(this);
@@ -490,7 +490,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         for (int k = 0; k < EV_KINDS; k++)
             if (*p == *event_iids[k]) { pts_[k].AddRef(); *out = &pts_[k]; return S_OK; }
         return CONNECT_E_NOCONNECTION;
@@ -507,7 +507,7 @@ public:
     {
         if (!out) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (*p == IID_IConnectionPointContainer_nlm) { AddRef(); *out = static_cast<IConnectionPointContainer *>(&cpc_); return S_OK; }
         if (*p == IID_INetworkCostManager) { AddRef(); *out = static_cast<INetworkCostManager *>(&cost_mgr_); return S_OK; }
         return qi(*p, out, { &IID_IDispatch_nlm, &IID_INetworkListManager });

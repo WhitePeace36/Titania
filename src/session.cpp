@@ -1452,9 +1452,10 @@ static void copy_wts_w(WCHAR *dst, size_t cap, const std::string &src)
 }
 static void copy_wts_a(char *dst, size_t cap, const std::string &src)
 {
-    size_t n = src.size();
+    tt::UA a(src.c_str());   /* UTF-8 inside, the ANSI code page out: as WTSUserName/WTSDomainName (L5) */
+    size_t n = a.c_str() ? strlen(a.c_str()) : 0;
     if (n >= cap) n = cap - 1;
-    if (n) memcpy(dst, src.data(), n);
+    if (n) memcpy(dst, a.c_str(), n);
     dst[n] = 0;
 }
 

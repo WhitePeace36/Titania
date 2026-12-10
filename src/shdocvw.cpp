@@ -959,9 +959,10 @@ class WebBrowserObj final : public tt::Com<WebBrowserObj, tt_shdocvw_com::IOleOb
     std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb> site_;
     LONG cx_ = 0, cy_ = 0;
 public:
-    explicit WebBrowserObj(const GUID &clsid) : clsid_(clsid) {}
+    explicit WebBrowserObj(const GUID &clsid) : clsid_(clsid) { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
     ~WebBrowserObj()
     {
+        __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL);   /* DllCanUnloadNow (L4) */
         site_.reset();
         pthread_mutex_destroy(&lock_);
     }
@@ -969,7 +970,7 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (*p == IID_IUnknown || *p == IID_IOleObject_wb_) {
             AddRef();
             *out = static_cast<tt_shdocvw_com::IOleObject_wb *>(this);

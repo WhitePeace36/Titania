@@ -560,6 +560,11 @@ static int g_hl_target_nav_calls = 0;
 static int g_hl_bsc_stop_calls = 0;
 static LONG g_hl_bc_refs = 1;
 static LONG g_hl_bsc_refs = 1;
+static int g_hl_mk_mode = 0;        /* 0: async bind, 1: synchronous bind that calls back, 2: BindToObject fails */
+static int g_hl_onnav_calls = 0;
+static int g_hl_bsc_start_calls = 0;
+static IHlink *g_hl_link = NULL;
+static HRESULT g_hl_reentrant_hr = S_OK;
 
 static HRESULT WINAPI hl_tgt_QI(IHlinkTarget *iface, REFIID riid, void **ppv)
 {
@@ -591,7 +596,7 @@ static HRESULT WINAPI hl_bc_Rev(IHlinkBrowseContext *i, DWORD a) { (void)i;(void
 static HRESULT WINAPI hl_bc_SetWI(IHlinkBrowseContext *i, HLBWINFO *a) { (void)i;(void)a; return S_OK; }
 static HRESULT WINAPI hl_bc_GetWI(IHlinkBrowseContext *i, HLBWINFO *a) { (void)i;(void)a; return S_OK; }
 static HRESULT WINAPI hl_bc_SetInit(IHlinkBrowseContext *i, IMoniker *a, LPCWSTR b, LPCWSTR c) { (void)i;(void)a;(void)b;(void)c; return S_OK; }
-static HRESULT WINAPI hl_bc_OnNav(IHlinkBrowseContext *i, DWORD a, IMoniker *b, LPCWSTR c, LPCWSTR d, ULONG *e) { (void)i;(void)a;(void)b;(void)c;(void)d;(void)e; return S_OK; }
+static HRESULT WINAPI hl_bc_OnNav(IHlinkBrowseContext *i, DWORD a, IMoniker *b, LPCWSTR c, LPCWSTR d, ULONG *e) { (void)i;(void)a;(void)b;(void)c;(void)d;(void)e; g_hl_onnav_calls++; return S_OK; }
 static HRESULT WINAPI hl_bc_Upd(IHlinkBrowseContext *i, ULONG a, IMoniker *b, LPCWSTR c, LPCWSTR d) { (void)i;(void)a;(void)b;(void)c;(void)d; return S_OK; }
 static HRESULT WINAPI hl_bc_Enum(IHlinkBrowseContext *i, DWORD a, DWORD b, IEnumHLITEM **c) { (void)i;(void)a;(void)b;(void)c; return E_NOTIMPL; }
 static HRESULT WINAPI hl_bc_Query(IHlinkBrowseContext *i, DWORD a, ULONG b) { (void)i;(void)a;(void)b; return E_NOTIMPL; }
@@ -613,7 +618,7 @@ static HRESULT WINAPI hl_bsc_QI(IBindStatusCallback *iface, REFIID riid, void **
 }
 static ULONG WINAPI hl_bsc_AddRef(IBindStatusCallback *i) { (void)i; return (ULONG)InterlockedIncrement(&g_hl_bsc_refs); }
 static ULONG WINAPI hl_bsc_Release(IBindStatusCallback *i) { (void)i; return (ULONG)InterlockedDecrement(&g_hl_bsc_refs); }
-static HRESULT WINAPI hl_bsc_Start(IBindStatusCallback *i, DWORD a, IBinding *b) { (void)i;(void)a;(void)b; return S_OK; }
+static HRESULT WINAPI hl_bsc_Start(IBindStatusCallback *i, DWORD a, IBinding *b) { (void)i;(void)a;(void)b; g_hl_bsc_start_calls++; return S_OK; }
 static HRESULT WINAPI hl_bsc_Prio(IBindStatusCallback *i, LONG *a) { (void)i;(void)a; return E_NOTIMPL; }
 static HRESULT WINAPI hl_bsc_Low(IBindStatusCallback *i, DWORD a) { (void)i;(void)a; return S_OK; }
 static HRESULT WINAPI hl_bsc_Prog(IBindStatusCallback *i, ULONG a, ULONG b, ULONG c, LPCWSTR d) { (void)i;(void)a;(void)b;(void)c;(void)d; return S_OK; }
@@ -652,9 +657,37 @@ static HRESULT WINAPI hl_mk_BindToObj(IMoniker *i, IBindCtx *pbc, IMoniker *left
         CHECK(hr == S_OK && g_hl_async_bsc != NULL, "QI IBindStatusCallback hr=%#lx", hr);
         IUnknown_Release(holder);
     }
+    if (g_hl_mk_mode == 1) {
+        /* a moniker that binds synchronously and reports through the registered callback */
+        g_hl_reentrant_hr = IHlink_Navigate(g_hl_link, 0, g_hl_caller_bc, NULL, &g_hl_bc);
+        if (g_hl_async_bsc) {
+            IBindStatusCallback_OnObjectAvailable(g_hl_async_bsc, &IID_IUnknown, (IUnknown *)&g_hl_tgt);
+            IBindStatusCallback_OnStopBinding(g_hl_async_bsc, S_OK, NULL);
+        }
+        *ppv = &g_hl_tgt;
+        return S_OK;
+    }
+    if (g_hl_mk_mode == 2) return E_FAIL;
     return MK_S_ASYNCHRONOUS;
 }
-static HRESULT WINAPI hl_mk_BindToStg(IMoniker *i, IBindCtx *a, IMoniker *b, REFIID c, void **d) { (void)i;(void)a;(void)b;(void)c;(void)d; return E_UNEXPECTED; }
+static HRESULT WINAPI hl_mk_BindToStg(IMoniker *i, IBindCtx *a, IMoniker *b, REFIID c, void **d)
+{
+    (void)i; (void)b; (void)c;
+    if (g_hl_mk_mode != 2) return E_UNEXPECTED;
+    /* the storage bind reaches the caller's callback through the registered wrapper */
+    IUnknown *holder = NULL;
+    IBindStatusCallback *bsc = NULL;
+    static WCHAR key[] = L"_BSCB_Holder_";
+    if (IBindCtx_GetObjectParam(a, key, &holder) == S_OK && holder) {
+        if (IUnknown_QueryInterface(holder, &IID_IBindStatusCallback, (void **)&bsc) == S_OK && bsc) {
+            IBindStatusCallback_OnStartBinding(bsc, 0, NULL);
+            IBindStatusCallback_Release(bsc);
+        }
+        IUnknown_Release(holder);
+    }
+    *d = NULL;
+    return S_OK;
+}
 static HRESULT WINAPI hl_mk_Reduce(IMoniker *i, IBindCtx *a, DWORD b, IMoniker **c, IMoniker **d) { (void)i;(void)a;(void)b;(void)c;(void)d; return MK_S_REDUCED_TO_SELF; }
 static HRESULT WINAPI hl_mk_Compose(IMoniker *i, IMoniker *a, BOOL b, IMoniker **c) { (void)i;(void)a;(void)b;(void)c; return E_NOTIMPL; }
 static HRESULT WINAPI hl_mk_Enum(IMoniker *i, BOOL a, IEnumMoniker **b) { (void)i;(void)a;(void)b; return E_NOTIMPL; }
@@ -791,6 +824,108 @@ static void test_atl_ax_webbrowser(void)
     }
 }
 
+/* ---- rev-617 regression checks: H1, H2, M1, M2 ---- */
+typedef struct { void **v; LONG refs; IUnknown *site; } TestOle;
+static HRESULT STDMETHODCALLTYPE tole_qi(TestOle *t, REFIID iid, void **out) { (void)iid; InterlockedIncrement(&t->refs); *out = t; return S_OK; }
+static ULONG STDMETHODCALLTYPE tole_addref(TestOle *t) { return (ULONG)InterlockedIncrement(&t->refs); }
+static ULONG STDMETHODCALLTYPE tole_release(TestOle *t) { return (ULONG)InterlockedDecrement(&t->refs); }
+static HRESULT STDMETHODCALLTYPE tole_setsite(TestOle *t, IUnknown *site)
+{
+    if (site) IUnknown_AddRef(site);
+    if (t->site) IUnknown_Release(t->site);
+    t->site = site;
+    return S_OK;
+}
+static void *tole_vtbl[4] = { (void *)tole_qi, (void *)tole_addref, (void *)tole_release, (void *)tole_setsite };
+
+typedef HRESULT (WINAPI *fn_PVToStrVec)(const PROPVARIANT *, PWSTR *, ULONG, ULONG *);
+
+static void test_rev617_fixes(void)
+{
+    /* H1 + M2: hlink synchronous bind */
+    HMODULE hhl = GetModuleHandleA("hlink.dll");
+    fn_HlinkCreateFromMoniker pCreate = hhl ? (fn_HlinkCreateFromMoniker)(void *)GetProcAddress(hhl, "HlinkCreateFromMoniker") : NULL;
+    if (pCreate && pCreate(&g_hl_mk, NULL, L"test", NULL, 0, NULL, &IID_IHlink, (void **)&g_hl_link) == S_OK && g_hl_link &&
+        CreateBindCtx(0, &g_hl_caller_bc) == S_OK) {
+        g_hl_mk_mode = 1; g_hl_async_bsc = NULL; g_hl_target_nav_calls = 0; g_hl_onnav_calls = 0;
+        HRESULT hr = IHlink_Navigate(g_hl_link, 0, g_hl_caller_bc, &g_hl_bsc, &g_hl_bc);
+        CHECK(hr == S_OK, "H1 sync Navigate hr=%#lx", hr);
+        CHECK(g_hl_target_nav_calls == 1, "H1 IHlinkTarget::Navigate once, not again after the bind (%d)", g_hl_target_nav_calls);
+        CHECK(g_hl_onnav_calls == 1, "H1 OnNavigateHlink once (%d)", g_hl_onnav_calls);
+        CHECK(g_hl_reentrant_hr == E_UNEXPECTED, "M2 Navigate reentered during the bind -> E_UNEXPECTED (%#lx)", g_hl_reentrant_hr);
+        if (g_hl_async_bsc) { IBindStatusCallback_Release(g_hl_async_bsc); g_hl_async_bsc = NULL; }
+        CHECK(g_hl_bc_refs == 1 && g_hl_bsc_refs == 1, "H1 refs released bc=%ld bsc=%ld", g_hl_bc_refs, g_hl_bsc_refs);
+
+        g_hl_mk_mode = 2; g_hl_bsc_start_calls = 0; g_hl_onnav_calls = 0;
+        hr = IHlink_Navigate(g_hl_link, 0, g_hl_caller_bc, &g_hl_bsc, &g_hl_bc);
+        CHECK(hr == S_OK, "H1 BindToStorage fallback Navigate hr=%#lx (claim released after the sync bind)", hr);
+        CHECK(g_hl_bsc_start_calls == 1, "H1 BindToStorage fallback reaches the caller's IBindStatusCallback (%d)", g_hl_bsc_start_calls);
+        CHECK(g_hl_onnav_calls == 1, "H1 fallback OnNavigateHlink once (%d)", g_hl_onnav_calls);
+        if (g_hl_async_bsc) { IBindStatusCallback_Release(g_hl_async_bsc); g_hl_async_bsc = NULL; }
+        CHECK(g_hl_bc_refs == 1 && g_hl_bsc_refs == 1, "H1 fallback refs released bc=%ld bsc=%ld", g_hl_bc_refs, g_hl_bsc_refs);
+        g_hl_mk_mode = 0;
+    }
+    if (g_hl_link) { IHlink_Release(g_hl_link); g_hl_link = NULL; }
+    if (g_hl_caller_bc) { IBindCtx_Release(g_hl_caller_bc); g_hl_caller_bc = NULL; }
+
+    /* H2: no control <-> client site cycle without a window; a replaced control lets go of its site */
+    HMODULE hatl = GetModuleHandleA("atl.dll");
+    fn_AtlAxAttachControl pAttach = hatl ? (fn_AtlAxAttachControl)(void *)GetProcAddress(hatl, "AtlAxAttachControl") : NULL;
+    if (pAttach) {
+        TestOle a = { tole_vtbl, 1, NULL }, b = { tole_vtbl, 1, NULL };
+        IUnknown *cont = NULL;
+        CHECK(pAttach((IUnknown *)&a, NULL, &cont) == S_FALSE && cont, "H2 AtlAxAttachControl(ctrl, NULL) -> S_FALSE");
+        CHECK(a.site == NULL, "H2 no client site set without a window");
+        if (cont) IUnknown_Release(cont);
+        CHECK(a.refs == 1, "H2 control released with its windowless host (refs=%ld)", a.refs);
+
+        HWND hwnd = CreateWindowExW(0, L"AtlAxWin", L"", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        CHECK(hwnd != NULL, "H2 empty AtlAxWin window");
+        if (hwnd) {
+            cont = NULL;
+            CHECK(pAttach((IUnknown *)&a, hwnd, &cont) == S_OK && a.site != NULL, "H2 attach A: client site set");
+            if (cont) IUnknown_Release(cont);
+            cont = NULL;
+            CHECK(pAttach((IUnknown *)&b, hwnd, &cont) == S_OK && b.site != NULL, "H2 attach B on the same window");
+            if (cont) IUnknown_Release(cont);
+            CHECK(a.site == NULL && a.refs == 1, "H2 replaced control A let go of its site and was released (refs=%ld)", a.refs);
+            DestroyWindow(hwnd);
+            CHECK(b.site == NULL && b.refs == 1, "H2 WM_NCDESTROY releases B (refs=%ld)", b.refs);
+        }
+    }
+
+    /* M1: a VT_ARRAY|VT_BSTR whose SAFEARRAY has no data is rejected without leaving it locked */
+    HMODULE hp = GetModuleHandleA("propsys.dll");
+    fn_PVToStrVec pToVec = hp ? (fn_PVToStrVec)(void *)GetProcAddress(hp, "PropVariantToStringVector") : NULL;
+    if (pToVec) {
+        SAFEARRAY *psa = NULL;
+        CHECK(SafeArrayAllocDescriptor(1, &psa) == S_OK && psa, "M1 SafeArrayAllocDescriptor");
+        if (psa) {
+            psa->cbElements = sizeof(BSTR);
+            psa->fFeatures = FADF_BSTR;
+            psa->rgsabound[0].cElements = 2;
+            PROPVARIANT pv;
+            PWSTR out[2] = { NULL, NULL };
+            ULONG n = 99;
+            memset(&pv, 0, sizeof(pv));
+            pv.vt = VT_ARRAY | VT_BSTR;
+            pv.parray = psa;
+            CHECK(pToVec(&pv, out, 2, &n) == E_INVALIDARG && psa->cLocks == 0, "M1 no-data SAFEARRAY -> E_INVALIDARG, unlocked (cLocks=%lu)", psa->cLocks);
+            CHECK(SafeArrayDestroyDescriptor(psa) == S_OK, "M1 SafeArrayDestroyDescriptor after the failure");
+        }
+        SAFEARRAY *real = SafeArrayCreateVector(VT_BSTR, 0, 1);
+        if (real) {
+            PROPVARIANT pv;
+            ULONG n = 99;
+            memset(&pv, 0, sizeof(pv));
+            pv.vt = VT_ARRAY | VT_BSTR;
+            pv.parray = real;
+            CHECK(pToVec(&pv, NULL, 0, &n) == S_OK && n == 0 && real->cLocks == 0, "M1 PropVariantToStringVector(crgsz=0) -> S_OK");
+            SafeArrayDestroy(real);
+        }
+    }
+}
+
 int main(void)
 {
     CoInitialize(NULL);
@@ -805,6 +940,7 @@ int main(void)
     test_netprofm_shared_refs();
     test_hlink_async_navigate();
     test_atl_ax_webbrowser();
+    test_rev617_fixes();
     CoUninitialize();
 
     printf("sys_net_misc_617: %d passed, %d failed\n", g_pass, g_fail);

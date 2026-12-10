@@ -1624,7 +1624,7 @@ static WINAPI ULONG tt_PropVariantGetElementCount(const PROPVARIANT *ppropvar)
     PV v = read_pv(ppropvar);
     if (v.vt == VT_EMPTY || v.vt == VT_NULL) return 0;
     if (v.vt & VT_VECTOR) return v.ca.cElems;
-    if (v.vt & VT_ARRAY) {
+    if ((v.vt & (VT_ARRAY | VT_BYREF)) == VT_ARRAY) {   /* VT_BYREF: a SAFEARRAY **, not one (L1) */
         void *psa = v.punkVal;
         if (!psa || sa_get_dim(psa) != 1) return 0;
         LONG lb = 0, ub = -1;
@@ -1656,7 +1656,8 @@ static WINAPI HRESULT tt_PropVariantGetStringElem(const PROPVARIANT *ppropvar, U
         /* Windows checks idx < count first, then passes idx to SafeArrayGetElement (DISP_E_BADINDEX if < lbound) */
         if ((int64_t)idx < (int64_t)lb || (int64_t)idx > (int64_t)ub) return (HRESULT)0x8002000B; /* DISP_E_BADINDEX */
         void *data = nullptr;
-        if (sa_access(psa, &data) < 0 || !data) return E_INVALIDARG_;
+        if (sa_access(psa, &data) < 0) return E_INVALIDARG_;
+        if (!data) { sa_unaccess(psa); return E_INVALIDARG_; }   /* the access still locked it (M1) */
         const WCHAR *s = ((WCHAR *const *)data)[(size_t)((int64_t)idx - (int64_t)lb)];
         WCHAR *dup = tt_co_wcsdup(s ? s : (const WCHAR *)u"");
         sa_unaccess(psa);
@@ -1709,7 +1710,8 @@ static WINAPI HRESULT tt_PropVariantToStringVectorAlloc(const PROPVARIANT *pprop
         if (cnt > UINT32_MAX || cnt > (SIZE_MAX / sizeof(WCHAR *))) return E_OUTOFMEMORY_;
         ULONG n = (ULONG)cnt;
         void *data = nullptr;
-        if (sa_access(psa, &data) < 0 || !data) return E_INVALIDARG_;
+        if (sa_access(psa, &data) < 0) return E_INVALIDARG_;
+        if (!data) { sa_unaccess(psa); return E_INVALIDARG_; }   /* the access still locked it (M1) */
         WCHAR **arr = (WCHAR **)co_alloc((size_t)n * sizeof(WCHAR *));
         if (!arr) { sa_unaccess(psa); return E_OUTOFMEMORY_; }
         WCHAR *const *src = (WCHAR *const *)data;
@@ -1768,8 +1770,10 @@ static WINAPI HRESULT tt_PropVariantToStringVector(const PROPVARIANT *ppropvar, 
         if (ub < lb) return S_OK;
         uint64_t cnt = (uint64_t)((int64_t)ub - (int64_t)lb + 1);
         ULONG n = cnt < crgsz ? (ULONG)cnt : crgsz;
+        if (!n) return S_OK;
         void *data = nullptr;
-        if (sa_access(psa, &data) < 0 || !data) return E_INVALIDARG_;
+        if (sa_access(psa, &data) < 0) return E_INVALIDARG_;
+        if (!data) { sa_unaccess(psa); return E_INVALIDARG_; }   /* the access still locked it (M1) */
         WCHAR *const *src = (WCHAR *const *)data;
         for (ULONG i = 0; i < n; i++) {
             prgsz[i] = tt_co_wcsdup(src[i] ? src[i] : (const WCHAR *)u"");

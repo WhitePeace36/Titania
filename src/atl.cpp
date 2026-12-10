@@ -832,12 +832,13 @@ public:
         if (!pUnkControl) return E_INVALIDARG;
         hwnd_ = hWnd;
         set_control(pUnkControl);
+        /* no window: no WM_NCDESTROY would ever break a control <-> client site cycle, so none is made (H2) */
+        if (!hWnd) return S_FALSE;
         IOleObject_ *ole = nullptr;
         if (pUnkControl->QueryInterface(IID_IOleObject_, (void **)&ole) == S_OK && ole) {
             ole->SetClientSite(static_cast<IOleClientSite_ *>(&client_site_));
             ole->Release();
         }
-        if (!hWnd) return S_FALSE;
         auto new_host = make_ax_com_ref(static_cast<tt::IUnknown *>(this));
         auto new_ctrl = make_ax_com_ref(pUnkControl);
         std::shared_ptr<tt::IUnknown> old_host;
@@ -849,6 +850,14 @@ public:
             old_ctrl = std::move(rec.control);
             rec.host = std::move(new_host);
             rec.control = std::move(new_ctrl);
+        }
+        /* the control replaced on this window lets go of its site, as at WM_NCDESTROY (H2) */
+        if (old_ctrl && old_ctrl.get() != pUnkControl) {
+            IOleObject_ *old_ole = nullptr;
+            if (old_ctrl->QueryInterface(IID_IOleObject_, (void **)&old_ole) == S_OK && old_ole) {
+                old_ole->SetClientSite(nullptr);
+                old_ole->Release();
+            }
         }
         return S_OK;
     }
@@ -917,9 +926,10 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         CREATESTRUCTW_ cs;
         memcpy(&cs, (const void *)lp, sizeof cs);
         if (cs.lpszName && tt_mem_readable(cs.lpszName, sizeof(WCHAR)) && cs.lpszName[0]) {
-            auto *host = new AxHostWindow(hwnd);
-            host->CreateControlEx(cs.lpszName, hwnd, nullptr, nullptr, IID_IUnknown, nullptr);
-            host->Release();
+            if (auto *host = new (std::nothrow) AxHostWindow(hwnd)) {
+                host->CreateControlEx(cs.lpszName, hwnd, nullptr, nullptr, IID_IUnknown, nullptr);
+                host->Release();
+            }
         }
     }
     ensure_atl_msgs();
@@ -1773,7 +1783,8 @@ static WINAPI BOOL tt_AtlAxWinInit(void)
 static WINAPI HRESULT tt_AtlAxAttachControl(tt::IUnknown *pControl, HWND hWnd, tt::IUnknown **ppUnkContainer)
 {
     if (!pControl) return E_INVALIDARG;
-    auto *host = new AxHostWindow(hWnd);
+    auto *host = new (std::nothrow) AxHostWindow(hWnd);
+    if (!host) return E_OUTOFMEMORY;
     HRESULT hr = host->AttachControl(pControl, hWnd);
     if ((hr == S_OK || hr == S_FALSE) && ppUnkContainer) {
         host->AddRef();
@@ -1788,7 +1799,8 @@ static WINAPI HRESULT tt_AtlAxCreateControlEx(const WCHAR *lpszName, HWND hWnd, 
                                               const GUID *iidSink, tt::IUnknown *punkSink)
 {
     if (!hWnd) return E_INVALIDARG;
-    auto *host = new AxHostWindow(hWnd);
+    auto *host = new (std::nothrow) AxHostWindow(hWnd);
+    if (!host) return E_OUTOFMEMORY;
     HRESULT hr = host->CreateControlEx(lpszName, hWnd, pStream, ppUnkControl, iidSink ? *iidSink : IID_IUnknown, punkSink);
     if (hr == S_OK && ppUnkContainer) {
         host->AddRef();
