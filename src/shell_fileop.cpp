@@ -254,6 +254,8 @@ static ws full(const ws &p)
     DWORD n = K().GetFullPathNameW(W(p), 1024, buf, nullptr);
     return n && n < 1024 ? ws((const char16_t *)buf, n) : p;
 }
+/* a \\?\ name that the normalisation changes ("\\?\C:\d\x." is x then, "\\?\C:\d\ " the folder): refused, not its neighbour */
+static bool verbatim_changes(const ws &p) { return !p.compare(0, 4, u"\\\\?\\") && full(p) != p; }
 static size_t last_sep(const ws &p) { size_t s = p.find_last_of(u"\\/"); return s; }
 static ws leaf(const ws &p) { size_t s = last_sep(p); return s == ws::npos ? p : p.substr(s + 1); }
 static ws parent(const ws &p)
@@ -394,8 +396,6 @@ static bool walk_refused(const op_state &o, const std::string &u)
     struct stat st;
     return u.empty() || (!stat(u.c_str(), &st) && guarded(o, st)) || mount_root(u);
 }
-enum { ANS_YES, ANS_NO, ANS_CANCEL };
-/* test hook (TITANIA_TEST_HOOKS=1): the process variable TITANIA_TEST_FILEOP_ANSWERS answers the next prompts, one
 } // namespace fileop
 /* dir (a Windows path, a folder) is one no recursive or "*" delete empties, whoever asks for it (SHFileOperation, cmd's
  * rd /s and del, DelNode, scrrun): the host's /, a folder directly in it, $HOME, what contains it, a mount point, the
@@ -420,6 +420,8 @@ bool tt_host_protected(const WCHAR *dir)
     return !lstat(u.c_str(), &st) && S_ISLNK(st.st_mode) && tt_prefix_link(u.c_str()) && c.compare(0, prefix.size(), prefix);
 }
 namespace fileop {
+enum { ANS_YES, ANS_NO, ANS_CANCEL };
+/* test hook (TITANIA_TEST_HOOKS=1): the process variable TITANIA_TEST_FILEOP_ANSWERS answers the next prompts, one
  * letter each ('y' Yes, 'n' No, else Cancel), instead of a message box; the letters left stay in the variable */
 static int test_answer()
 {
@@ -860,6 +862,7 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
     ws p = full(entry);
     if (p.size() >= MAX_PATH) return DE_INVALIDFILES;
     if (drive_root(p)) return DE_ROOTDIR;
+    if (verbatim_changes(entry)) return DE_INVALIDFILES;
     struct stat st;
     std::string lit = ux(p);
     if (!has_wild(p) || (!lit.empty() && !lstat(lit.c_str(), &st))) {   /* a host name may contain * and ?: what exists is no pattern */
@@ -877,10 +880,10 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
     if (func != FO_COPY) {   /* review 227 L13: never everything in $HOME or a folder that contains it ($HOME\*) */
         std::string u = ux(d);
         if (!u.empty() && !stat(u.c_str(), &st) && guarded(o, st)) return ERROR_ACCESS_DENIED;
+        if (leaf(p).find_first_not_of(u"*?.") == ws::npos && tt_host_protected(W(d))) return ERROR_ACCESS_DENIED;   /* everything in it */
     }
     find_data fd;
     HANDLE h = K().FindFirstFileW(W(p), &fd);
-        if (leaf(p).find_first_not_of(u"*?.") == ws::npos && tt_host_protected(W(d))) return ERROR_ACCESS_DENIED;   /* everything in it */
     if (h == INVALID_HANDLE_VALUE) return 0;
     do {
         ws n((const char16_t *)fd.name);
@@ -943,7 +946,7 @@ static DWORD run_rename(op_state &o, const std::vector<ws> &from, const std::vec
     std::vector<item> v;
     if (DWORD e = expand(o, from[0], FO_RENAME, v)) return e;
     if (to.empty()) return DE_DIFFDIR;
-    if (has_wild(to[0])) return ERROR_INVALID_NAME_;
+    if (has_wild(to[0]) || verbatim_changes(to[0])) return ERROR_INVALID_NAME_;
     const item &it = v[0];
     ws target = full(to[0]);
     if (drive_root(target)) return DE_ROOTDIR;
@@ -973,7 +976,7 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
         if (!(pairwise || spread) && i) break;
         size_t k = pairwise || spread ? i : 0;
         if (k >= m) continue;
-        if (has_wild(to[k])) return ERROR_INVALID_NAME_;
+        if (has_wild(to[k]) || verbatim_changes(to[k])) return ERROR_INVALID_NAME_;
         if (pairwise && full(to[k]).size() >= MAX_PATH) return ERROR_ACCESS_DENIED;
     }
     for (size_t i = 0; i < n; i++) {
