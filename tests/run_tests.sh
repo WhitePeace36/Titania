@@ -803,6 +803,7 @@ run "activeds (ADSI helpers: ordinals, memory and strings, per-thread last error
 run "icu (icu.dll: __cdecl on x86, casing, collation, default time zone)" "ICU OK" env TITANIA_STRICT=1 ../titania icu.exe
 run "Winsock follow-ups (shared socket handles, network events, select checks, extension functions)" "SOCKEXT OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockext.exe
 run "\\Device\\Afd ioctls and NT asynchronous I/O (polls, pipes, files, completion ports)" "AFD OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania afd.exe
+run "runtime_av_606 (GDI+, D2D1, OpenGL32, AVIFIL32, MF/WASAPI, OLEACC, OLEDB32, NINPUT, INETCOMM runtime crash regressions)" "RUNTIME_AV_606 OK" env PIPEWIRE_REMOTE=titania-no-such-server ../titania runtime_av_606.exe
 run "Winsock robustness (bad pointers fail with WSAEFAULT, closesocket ends blocking calls, UDP and ICMP port unreachable)" "SOCKROBUST OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania sockrobust.exe
 run "Directory change notifications (ReadDirectoryChangesW, FindFirstChangeNotification)" "DIRWATCH OK" ../titania dirwatch.exe
 # a host (non-Titania) process with a TCP listener: no owner PID of a connection table may be one (audit2 3.6)
