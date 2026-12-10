@@ -34,6 +34,7 @@ typedef NTSTATUS (NTAPI *cancel_t)(HANDLE, IO_STATUS_BLOCK *, IO_STATUS_BLOCK *)
 static ioctl_t pIoctl, pFsctl;
 static rw_t pRead, pWrite;
 static cancel_t pCancelEx;
+static NTSTATUS (NTAPI *pOpen)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG);
 #define PENDING ((NTSTATUS)0x103)
 #define TIMEDOUT ((NTSTATUS)0x102)
 #define CANCELLED ((NTSTATUS)0xC0000120)
@@ -54,9 +55,9 @@ static void tcp_pair(SOCKET *a, SOCKET *b)
 static HANDLE afd_open(const WCHAR *name)
 {
     UNICODE_STRING u; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; HANDLE h = NULL;
-    RtlInitUnicodeString(&u, name);
+    u.Buffer = (WCHAR *)name; u.Length = (USHORT)(lstrlenW(name) * 2); u.MaximumLength = u.Length + 2;
     InitializeObjectAttributes(&oa, &u, 0, NULL, NULL);
-    return NtOpenFile(&h, SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) ? NULL : h;
+    return pOpen(&h, SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) ? NULL : h;
 }
 static NTSTATUS poll1(HANDLE h, HANDLE ev, void *ctx, IO_STATUS_BLOCK *io, SOCKET s, int flags, LONGLONG timeout, BOOLEAN excl, POLLP *out)
 {
@@ -342,6 +343,7 @@ int main(void)
     pIoctl = (ioctl_t)(void *)GetProcAddress(nt, "NtDeviceIoControlFile"); pFsctl = (ioctl_t)(void *)GetProcAddress(nt, "NtFsControlFile");
     pRead = (rw_t)(void *)GetProcAddress(nt, "NtReadFile"); pWrite = (rw_t)(void *)GetProcAddress(nt, "NtWriteFile");
     pCancelEx = (cancel_t)(void *)GetProcAddress(nt, "NtCancelIoFileEx");
+    pOpen = (void *)GetProcAddress(nt, "NtOpenFile");
     test_poll();
     test_sock_io();
     test_pipe_file();

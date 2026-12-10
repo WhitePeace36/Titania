@@ -329,8 +329,9 @@ static void *reactor(void *)
     std::vector<done_op> done;
     std::vector<afd_poll *> pdone;
     for (;;) {
-        int n = epoll_wait(ep_fd, evs, 64, afd_timeouts(pdone));
-        afd_finish(pdone);
+        int wait = afd_timeouts(pdone);
+        afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
+        int n = epoll_wait(ep_fd, evs, 64, wait);
         if (n < 0) { if (errno == EINTR) continue; break; }
         for (int i = 0; i < n; i++) {
             if (!evs[i].data.ptr) { uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r; continue; }
