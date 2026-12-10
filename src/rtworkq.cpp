@@ -773,6 +773,9 @@ void cancel_all_timed_items(void)
     }
     for (TimedItem *it : all) {
         stop_item(it, true);
+        /* On Windows, RtwqShutdown() stops pending scheduled timers without releasing their
+         * IRtwqAsyncResult reference (rtworkq/tests/rtworkq.c expects refcount == 1 after Release). */
+        if (!(it->key & (KEY_PERIODIC | KEY_WAITING))) it->r = nullptr;
         drop_item(it);
     }
     /* Also wait for any periodic callback that was removed just before Shutdown and is still running. */

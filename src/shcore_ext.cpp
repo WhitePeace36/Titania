@@ -682,7 +682,7 @@ struct PositionedInputStream final : IInputStream_ {
     {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
-        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_INVALIDARG;
+        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
 
         IStream_ *s = nullptr;
         uint64_t cur_pos = 0;
@@ -696,10 +696,7 @@ struct PositionedInputStream final : IInputStream_ {
 
         uint32_t cap = 0;
         HRESULT hr = buffer->get_Capacity(&cap);
-        if (hr >= 0 && count > cap) {
-            s->Release();
-            return E_INVALIDARG;
-        }
+        if (hr >= 0 && count > cap) hr = E_INVALIDARG;
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
@@ -807,7 +804,7 @@ struct PositionedOutputStream final : IOutputStream_ {
     {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
-        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_INVALIDARG;
+        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
 
         IStream_ *s = nullptr;
         uint64_t cur_pos = 0;
@@ -1137,16 +1134,13 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
-        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_INVALIDARG;
+        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
         if (!can_read) return E_ACCESSDENIED_;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;
         uint32_t cap = 0;
         HRESULT hr = buffer->get_Capacity(&cap);
-        if (hr >= 0 && count > cap) {
-            s->Release();
-            return E_INVALIDARG;
-        }
+        if (hr >= 0 && count > cap) hr = E_INVALIDARG;
         BYTE *dst = nullptr;
         if (hr >= 0) {
             void *ba = nullptr;
@@ -1177,7 +1171,7 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
     {
         if (!op || !tt_mem_writable(op, sizeof(void *))) return E_POINTER;
         *op = nullptr;
-        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_INVALIDARG;
+        if (!buffer || !tt_mem_readable(buffer, sizeof(void *))) return E_POINTER;
         if (!can_write) return E_ACCESSDENIED_;
         IStream_ *s = acquire_stream();
         if (!s) return RO_E_CLOSED_;

@@ -1025,6 +1025,11 @@ public:
     tt::IUnknown *d3d_mgr_ = nullptr;
     tt_mf_ifaces::SourceExtState *ext_ = nullptr;
     bool demux_eof_ = false, rewind_ = false, worker_ = false, ended_ = false;
+    float rate_ = 1.0f;
+    bool thin_ = false;
+    class Services;
+    class RateControl;
+    class RateSupport;
 
     void grab_ref() { tt::Com<MediaSource, IOrigin>::AddRef(); }
     MediaSource() { self = this; }
@@ -1122,24 +1127,7 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = nullptr;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == tt_mf_ifaces::IID_IMFMediaSourceTopologyProvider ||
-            *piid == tt_mf_ifaces::IID_IMFMetadataProvider) {
-            tt_mf_ifaces::SourceExtState *ext = nullptr;
-            {
-                tt::ScopedLock l(lock_);
-                if (!ext_) ext_ = tt_mf_ifaces::new_source_ext_state(this, this);
-                ext = ext_;
-            }
-            return tt_mf_ifaces::qi_source_ext(ext, *piid, out);
-        }
-        return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &tt_mf_ifaces::IID_IMFMediaSourceEx, &IID_TtMediaSource });
-    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI GetSourceAttributes(IMFAttributes_ **attributes) override
     {
         if (!attributes || !tt_mem_writable(attributes, sizeof(*attributes))) return E_POINTER;
@@ -1399,6 +1387,158 @@ HRESULT WINAPI SourceStream::GetMediaSource(IMFMediaSource_ **out)
     *out = src;
     return S_OK;
 }
+constexpr HRESULT MF_E_REVERSE_UNSUPPORTED_ = (HRESULT)0xC00D36D2;
+
+class MediaSource::RateControl final : public tt::Com<RateControl, IMFRateControl_> {
+public:
+    MediaSource *s;
+    explicit RateControl(MediaSource *x) : s(x) { s->grab_ref(); }
+    ~RateControl() { s->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_IMFRateControl });
+    }
+    HRESULT WINAPI SetRate(BOOL thin, float rate) override
+    {
+        if (rate < 0.0f) return MF_E_REVERSE_UNSUPPORTED_;
+        tt::ScopedLock l(s->lock_);
+        if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
+        bool thin_changed = (s->thin_ != (thin != 0));
+        s->thin_ = (thin != 0);
+        s->rate_ = rate;
+        PROPVARIANT pv = {};
+        pv.vt = VT_R4;
+        pv.fltVal = rate;
+        s->event((MediaEventType)217 /* MESourceRateChanged */, S_OK, &pv);
+        if (thin_changed) {
+            PROPVARIANT tv = {};
+            tv.vt = VT_INT;
+            tv.lVal = s->thin_ ? 1 : 0;
+            for (auto *st : s->streams_) if (st->active) st->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
+    {
+        if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+        tt::ScopedLock l(s->lock_);
+        if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
+        if (thin && tt_mem_writable(thin, sizeof(*thin))) *thin = s->thin_ ? TRUE : FALSE;
+        *rate = s->rate_;
+        return S_OK;
+    }
+};
+
+class MediaSource::RateSupport final : public tt::Com<RateSupport, IMFRateSupport_> {
+public:
+    MediaSource *s;
+    explicit RateSupport(MediaSource *x) : s(x) { s->grab_ref(); }
+    ~RateSupport() { s->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_IMFRateSupport });
+    }
+    HRESULT WINAPI GetSlowestRate(int dir, BOOL thin, float *rate) override
+    {
+        (void)thin;
+        if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+        *rate = 0.0f;
+        return dir ? MF_E_REVERSE_UNSUPPORTED_ : S_OK;
+    }
+    HRESULT WINAPI GetFastestRate(int dir, BOOL thin, float *rate) override
+    {
+        (void)thin;
+        if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+        *rate = 0.0f;
+        if (dir) return MF_E_REVERSE_UNSUPPORTED_;
+        *rate = 16.0f;
+        return S_OK;
+    }
+    HRESULT WINAPI IsRateSupported(BOOL thin, float rate, float *nearest) override
+    {
+        (void)thin;
+        if (nearest && tt_mem_writable(nearest, sizeof(*nearest))) *nearest = rate < 0.0f ? 0.0f : (rate > 16.0f ? 16.0f : rate);
+        if (rate < 0.0f) return MF_E_REVERSE_UNSUPPORTED_;
+        return rate > 16.0f ? MF_E_UNSUPPORTED_RATE : S_OK;
+    }
+};
+
+class MediaSource::Services final : public tt::Com<Services, IMFGetService_> {
+public:
+    MediaSource *s;
+    explicit Services(MediaSource *x) : s(x) { s->grab_ref(); }
+    ~Services() { s->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_IMFGetService });
+    }
+    HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *psvc = tt_refiid_ptr(service);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!psvc || !piid || !tt_mem_readable(psvc, sizeof(GUID)) || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        {
+            tt::ScopedLock l(s->lock_);
+            if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
+        }
+        if (*psvc == MF_RATE_CONTROL_SERVICE) {
+            if (*piid == IID_IMFRateControl) {
+                RateControl *rc = new (std::nothrow) RateControl(s);
+                if (!rc) return E_OUTOFMEMORY;
+                *out = static_cast<IMFRateControl_ *>(rc);
+                return S_OK;
+            }
+            if (*piid == IID_IMFRateSupport) {
+                RateSupport *rs = new (std::nothrow) RateSupport(s);
+                if (!rs) return E_OUTOFMEMORY;
+                *out = static_cast<IMFRateSupport_ *>(rs);
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        return MF_E_UNSUPPORTED_SERVICE;
+    }
+};
+
+HRESULT WINAPI MediaSource::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IMFGetService) {
+        Services *sv = new (std::nothrow) Services(this);
+        if (!sv) return E_OUTOFMEMORY;
+        *out = static_cast<IMFGetService_ *>(sv);
+        return S_OK;
+    }
+    if (*piid == tt_mf_ifaces::IID_IMFMediaSourceTopologyProvider ||
+        *piid == tt_mf_ifaces::IID_IMFMetadataProvider) {
+        tt_mf_ifaces::SourceExtState *ext = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!ext_) ext_ = tt_mf_ifaces::new_source_ext_state(this, this);
+            ext = ext_;
+        }
+        return tt_mf_ifaces::qi_source_ext(ext, *piid, out);
+    }
+    return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &tt_mf_ifaces::IID_IMFMediaSourceEx, &IID_TtMediaSource });
+}
+
 HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
 {
     MediaSource *src = acquire_source();

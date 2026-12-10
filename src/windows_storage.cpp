@@ -678,9 +678,9 @@ struct RasRefFactory final : tt::IActivationFactory {
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
-            if (!stream || !tt_mem_readable(stream, sizeof(void *))) return E_INVALIDARG;
-            *out = new RandomAccessStreamRefObj(stream, u"application/octet-stream");
-            return S_OK;
+            if (!stream || !tt_mem_readable(stream, sizeof(void *))) return E_POINTER;
+            *out = new (std::nothrow) RandomAccessStreamRefObj(stream, u"application/octet-stream");
+            return *out ? S_OK : E_OUTOFMEMORY;
         }
     };
 

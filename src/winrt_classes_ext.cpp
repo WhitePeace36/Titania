@@ -7022,6 +7022,149 @@ TT_GUID(IID_IPackage_pm_,                    0x163c792f, 0xbd75, 0x413c, 0xbf,0x
 TT_GUID(IID_IStorageFolder_pm_,              0x72d1cb78, 0xb3ef, 0x4f75, 0xa8,0x0b, 0x6f,0xd9,0xda,0xe2,0x94,0x4b);
 TT_GUID(IID_IStorageItem_pm_,                0x4207a996, 0xca2f, 0x42f7, 0xbd,0xe8, 0x8b,0x10,0x45,0x7a,0x7f,0x30);
 
+TT_GUID(IID_IDeploymentResult_pm_,                  0x2563b9ae, 0xb77d, 0x4c1f, 0x8a,0x7b, 0x20,0xe6,0xad,0x51,0x5e,0xf3);
+TT_GUID(IID_IAsyncOpProg_DeployResult_pm_,          0x5a97aab7, 0xb6ea, 0x55ac, 0xa5,0xdc, 0xd5,0xb1,0x64,0xd9,0x4e,0x94);
+
+struct IDeploymentResult_pm_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_ErrorText(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_ActivityId(GUID *v) = 0;
+    virtual HRESULT WINAPI get_ExtendedErrorCode(HRESULT *v) = 0;
+};
+
+struct IAsyncOpProgCompleted_Deploy_ : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(tt::IInspectable *op, int32_t status) = 0;
+};
+
+struct IAsyncOpProg_Deploy_ : tt::IInspectable {
+    virtual HRESULT WINAPI put_Progress(tt::IUnknown *handler) = 0;
+    virtual HRESULT WINAPI get_Progress(tt::IUnknown **handler) = 0;
+    virtual HRESULT WINAPI put_Completed(IAsyncOpProgCompleted_Deploy_ *handler) = 0;
+    virtual HRESULT WINAPI get_Completed(IAsyncOpProgCompleted_Deploy_ **handler) = 0;
+    virtual HRESULT WINAPI GetResults(IDeploymentResult_pm_ **res) = 0;
+};
+
+class DeploymentResultImpl final : public IDeploymentResult_pm_ {
+    LONG refs_ = 1;
+    HRESULT ext_hr_;
+    ~DeploymentResultImpl() = default;
+public:
+    explicit DeploymentResultImpl(HRESULT hr) : ext_hr_(hr) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDeploymentResult_pm_) {
+            AddRef(); *ppv = static_cast<IDeploymentResult_pm_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDeploymentResult_pm_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Management.Deployment.DeploymentResult", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_ErrorText(HSTRING *v) override { return make_hstring_out(u"AppX deployment not supported", v); }
+    HRESULT WINAPI get_ActivityId(GUID *v) override { if (!probe_out_val(v)) return E_POINTER; memset(v, 0, sizeof(*v)); return S_OK; }
+    HRESULT WINAPI get_ExtendedErrorCode(HRESULT *v) override { if (!probe_out_val(v)) return E_POINTER; *v = ext_hr_; return S_OK; }
+};
+
+class DeploymentAsyncOpImpl final : public IAsyncOpProg_Deploy_ {
+    LONG refs_ = 1;
+    uint32_t id_;
+    HRESULT ext_hr_;
+    IAsyncOpProgCompleted_Deploy_ *completed_ = nullptr;
+    tt::IUnknown *progress_ = nullptr;
+    struct InfoTearOff final : IAsyncInfo_ {
+        DeploymentAsyncOpImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI get_Id(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = outer->id_; return S_OK; }
+        HRESULT WINAPI get_Status(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 1 /* Completed */; return S_OK; }
+        HRESULT WINAPI get_ErrorCode(HRESULT *v) override { if (!probe_out_val(v)) return E_POINTER; *v = S_OK; return S_OK; }
+        HRESULT WINAPI Cancel() override { return S_OK; }
+        HRESULT WINAPI Close() override { return S_OK; }
+    } info_;
+    ~DeploymentAsyncOpImpl()
+    {
+        if (completed_) completed_->Release();
+        if (progress_) progress_->Release();
+    }
+public:
+    explicit DeploymentAsyncOpImpl(HRESULT ext_hr) : ext_hr_(ext_hr)
+    {
+        static uint32_t g_deploy_op_id = 0;
+        id_ = __atomic_add_fetch(&g_deploy_op_id, 1, __ATOMIC_RELAXED);
+        info_.outer = this;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IAsyncOpProg_DeployResult_pm_) {
+            AddRef(); *ppv = static_cast<IAsyncOpProg_Deploy_ *>(this); return S_OK;
+        }
+        if (id == IID_IAsyncInfo_) {
+            AddRef(); *ppv = static_cast<IAsyncInfo_ *>(&info_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IAsyncOpProg_DeployResult_pm_, &IID_IAsyncInfo_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.IAsyncOperationWithProgress", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI put_Progress(tt::IUnknown *h) override
+    {
+        if (h) h->AddRef();
+        if (progress_) progress_->Release();
+        progress_ = h;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Progress(tt::IUnknown **h) override
+    {
+        if (!probe_out_ptr((void **)h)) return E_POINTER;
+        *h = progress_;
+        if (progress_) progress_->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI put_Completed(IAsyncOpProgCompleted_Deploy_ *h) override
+    {
+        if (h) h->AddRef();
+        IAsyncOpProgCompleted_Deploy_ *old = completed_;
+        completed_ = h;
+        if (old) old->Release();
+        if (h) {
+            AddRef();
+            h->AddRef();
+            h->Invoke(this, 1 /* Completed */);
+            h->Release();
+            Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI get_Completed(IAsyncOpProgCompleted_Deploy_ **h) override
+    {
+        if (!probe_out_ptr((void **)h)) return E_POINTER;
+        *h = completed_;
+        if (completed_) completed_->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetResults(IDeploymentResult_pm_ **res) override
+    {
+        if (!probe_out_ptr((void **)res)) return E_POINTER;
+        DeploymentResultImpl *dr = new (std::nothrow) DeploymentResultImpl(ext_hr_);
+        if (!dr) return E_OUTOFMEMORY;
+        *res = dr;
+        return S_OK;
+    }
+};
+
 struct IStorageItem_pm_ : tt::IInspectable {
     virtual HRESULT WINAPI RenameAsyncOverloadDefaultOptions(HSTRING, tt::IInspectable **op) = 0;
     virtual HRESULT WINAPI RenameAsync(HSTRING, int32_t, tt::IInspectable **op) = 0;
@@ -7304,11 +7447,27 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPackageManager_, &IID_IPackageManager2_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Management.Deployment.PackageManager", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI AddPackageAsync(tt::IInspectable *, tt::IInspectable *, uint32_t, tt::IInspectable **op) override { if (!probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI AddPackageAsync(tt::IInspectable *uri, tt::IInspectable *, uint32_t options, tt::IInspectable **op) override
+    {
+        if (!probe_out_ptr((void **)op)) return E_POINTER;
+        if (!uri || (options & 2u /* DeploymentOptions_DevelopmentMode */)) return E_INVALIDARG;
+        DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(E_NOTIMPL);
+        if (!o) return E_OUTOFMEMORY;
+        *op = o;
+        return S_OK;
+    }
     HRESULT WINAPI UpdatePackageAsync(tt::IInspectable *, tt::IInspectable *, uint32_t, tt::IInspectable **op) override { if (!probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
     HRESULT WINAPI RemovePackageAsync(HSTRING, tt::IInspectable **op) override { if (!probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
     HRESULT WINAPI StagePackageAsync(tt::IInspectable *, tt::IInspectable *, tt::IInspectable **op) override { if (!probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
-    HRESULT WINAPI RegisterPackageAsync(tt::IInspectable *, tt::IInspectable *, uint32_t, tt::IInspectable **op) override { if (!probe_out_ptr((void **)op)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI RegisterPackageAsync(tt::IInspectable *uri, tt::IInspectable *, uint32_t, tt::IInspectable **op) override
+    {
+        if (!probe_out_ptr((void **)op)) return E_POINTER;
+        if (!uri) return E_INVALIDARG;
+        DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(E_NOTIMPL);
+        if (!o) return E_OUTOFMEMORY;
+        *op = o;
+        return S_OK;
+    }
     HRESULT WINAPI FindPackages(IIterable_<tt::IInspectable *> **pkgs) override { return make_default_pkgs(pkgs); }
     HRESULT WINAPI FindPackagesByUserSecurityId(HSTRING, IIterable_<tt::IInspectable *> **pkgs) override { return make_empty_pkgs(pkgs); }
     HRESULT WINAPI FindPackagesByNamePublisher(HSTRING name, HSTRING pub, IIterable_<tt::IInspectable *> **pkgs) override
@@ -9823,14 +9982,303 @@ static HRESULT dll_get_class_object_none(const GUID *rclsid, const GUID *riid, v
 using namespace tt_winrt_ext;
 
 /* ============================================================================
- * 21. All 57 WinRT Runtime Class Registrations (TT_WINRT_CLASS)
+ * 20b. Windows.Foundation.Uri
  * ============================================================================ */
 
-/* p3-3-com.md: wintypes (4) */
+TT_GUID(IID_IUriRuntimeClass_,                       0x9e365e57, 0x48b2, 0x4160, 0x95,0x6f, 0xc7,0x38,0x51,0x20,0xbb,0xfc);
+TT_GUID(IID_IUriRuntimeClassFactory_,                0x44a9796f, 0x723e, 0x4fdf, 0xa2,0x18, 0x03,0x3e,0x75,0xb0,0xc0,0x84);
+TT_GUID(IID_IUriRuntimeClassWithAbsoluteCanonical_,  0x758d9661, 0x221c, 0x480f, 0xa3,0x39, 0x50,0x65,0x66,0x73,0xf4,0x6f);
+TT_GUID(IID_IStringable_uri_,                        0x96369f54, 0x8eb6, 0x48f0, 0xab,0xce, 0xc1,0xb2,0x11,0xe6,0x27,0xc3);
+
+struct IUriRuntimeClass_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_AbsoluteUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_DisplayUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Domain(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Extension(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Fragment(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Host(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Password(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Path(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Query(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_QueryParsed(tt::IInspectable **decoder) = 0;
+    virtual HRESULT WINAPI get_RawUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_SchemeName(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_UserName(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Port(int32_t *v) = 0;
+    virtual HRESULT WINAPI get_Suspicious(uint8_t *v) = 0;
+    virtual HRESULT WINAPI Equals(IUriRuntimeClass_ *other, uint8_t *v) = 0;
+    virtual HRESULT WINAPI CombineUri(HSTRING rel, IUriRuntimeClass_ **out) = 0;
+};
+
+struct IUriRuntimeClassFactory_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateUri(HSTRING uri, IUriRuntimeClass_ **out) = 0;
+    virtual HRESULT WINAPI CreateWithRelativeUri(HSTRING base, HSTRING rel, IUriRuntimeClass_ **out) = 0;
+};
+
+struct IUriRuntimeClassWithAbsoluteCanonical_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_AbsoluteCanonicalUri(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_DisplayIri(HSTRING *v) = 0;
+};
+
+struct IStringable_uri_ : tt::IInspectable {
+    virtual HRESULT WINAPI ToString(HSTRING *v) = 0;
+};
+
+class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
+    LONG refs_ = 1;
+    std::u16string raw_, abs_, scheme_, user_, pass_, host_, domain_, path_, ext_, query_, frag_;
+    int32_t port_ = 0;
+
+    struct CanonTearOff final : IUriRuntimeClassWithAbsoluteCanonical_ {
+        UriRuntimeClassImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI get_AbsoluteCanonicalUri(HSTRING *v) override { return outer->get_AbsoluteUri(v); }
+        HRESULT WINAPI get_DisplayIri(HSTRING *v) override { return outer->get_DisplayUri(v); }
+    } canon_;
+
+    struct StringableTearOff final : IStringable_uri_ {
+        UriRuntimeClassImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI ToString(HSTRING *v) override { return outer->get_AbsoluteUri(v); }
+    } str_;
+
+    static bool is_alpha(char16_t c) { return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z'); }
+    static char16_t to_lower(char16_t c) { return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c; }
+
+    bool parse(const std::u16string &raw_in)
+    {
+        if (raw_in.empty()) return false;
+        raw_ = raw_in;
+        std::u16string in = raw_in;
+        size_t colon = in.find(u':');
+        if (colon == std::u16string::npos || colon == 0 || !is_alpha(in[0])) return false;
+        scheme_.clear();
+        for (size_t i = 0; i < colon; i++) {
+            char16_t c = in[i];
+            if (!is_alpha(c) && !(c >= u'0' && c <= u'9') && c != u'+' && c != u'-' && c != u'.') return false;
+            scheme_.push_back(to_lower(c));
+        }
+        if (scheme_ == u"file") {
+            for (auto &c : in) if (c == u'\\') c = u'/';
+        }
+        size_t p = colon + 1;
+        size_t hash = in.find(u'#', p);
+        size_t end_no_frag = (hash == std::u16string::npos) ? in.size() : hash;
+        if (hash != std::u16string::npos) frag_ = in.substr(hash);
+        size_t qmark = in.find(u'?', p);
+        size_t end_path = (qmark != std::u16string::npos && qmark < end_no_frag) ? qmark : end_no_frag;
+        if (qmark != std::u16string::npos && qmark < end_no_frag) query_ = in.substr(qmark, end_no_frag - qmark);
+
+        bool has_auth = (p + 1 < end_path && in[p] == u'/' && in[p + 1] == u'/');
+        if (has_auth) {
+            p += 2;
+            size_t slash = in.find(u'/', p);
+            size_t auth_end = (slash != std::u16string::npos && slash < end_path) ? slash : end_path;
+            std::u16string auth = in.substr(p, auth_end - p);
+            size_t at = auth.rfind(u'@');
+            std::u16string hostport = auth;
+            if (at != std::u16string::npos) {
+                std::u16string ui = auth.substr(0, at);
+                hostport = auth.substr(at + 1);
+                size_t uc = ui.find(u':');
+                if (uc != std::u16string::npos) { user_ = ui.substr(0, uc); pass_ = ui.substr(uc + 1); }
+                else user_ = ui;
+            }
+            size_t pc = hostport.rfind(u':');
+            if (pc != std::u16string::npos && hostport.find(u']') == std::u16string::npos) {
+                host_ = hostport.substr(0, pc);
+                std::u16string ps = hostport.substr(pc + 1);
+                int32_t pv = 0;
+                for (char16_t c : ps) if (c >= u'0' && c <= u'9' && pv < 65536) pv = pv * 10 + (int32_t)(c - u'0');
+                port_ = pv;
+            } else {
+                host_ = hostport;
+            }
+            for (auto &c : host_) c = to_lower(c);
+            path_ = (auth_end < end_path) ? in.substr(auth_end, end_path - auth_end) : std::u16string(u"/");
+        } else {
+            path_ = in.substr(p, end_path - p);
+        }
+        if (port_ == 0) {
+            if (scheme_ == u"http") port_ = 80;
+            else if (scheme_ == u"https") port_ = 443;
+            else if (scheme_ == u"ftp") port_ = 21;
+        }
+        domain_ = host_;
+        size_t last_slash = path_.rfind(u'/');
+        size_t dot = path_.rfind(u'.');
+        if (dot != std::u16string::npos && (last_slash == std::u16string::npos || dot > last_slash))
+            ext_ = path_.substr(dot);
+
+        abs_ = scheme_ + u":";
+        if (has_auth) {
+            abs_ += u"//";
+            if (!user_.empty()) {
+                abs_ += user_;
+                if (!pass_.empty()) { abs_ += u":"; abs_ += pass_; }
+                abs_ += u"@";
+            }
+            abs_ += host_;
+            bool def_port = (scheme_ == u"http" && port_ == 80) || (scheme_ == u"https" && port_ == 443) || (scheme_ == u"ftp" && port_ == 21) || port_ == 0;
+            if (!def_port) {
+                char pbuf[16]; snprintf(pbuf, sizeof(pbuf), ":%d", port_);
+                for (const char *q = pbuf; *q; q++) abs_.push_back((char16_t)*q);
+            }
+        }
+        abs_ += path_ + query_ + frag_;
+        return true;
+    }
+
+    ~UriRuntimeClassImpl() = default;
+public:
+    UriRuntimeClassImpl() { canon_.outer = this; str_.outer = this; }
+    static HRESULT create(const std::u16string &s, IUriRuntimeClass_ **out)
+    {
+        *out = nullptr;
+        UriRuntimeClassImpl *u = new (std::nothrow) UriRuntimeClassImpl();
+        if (!u) return E_OUTOFMEMORY;
+        if (!u->parse(s)) { u->Release(); return E_INVALIDARG; }
+        *out = u;
+        return S_OK;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IUriRuntimeClass_) {
+            AddRef(); *ppv = static_cast<IUriRuntimeClass_ *>(this); return S_OK;
+        }
+        if (id == IID_IUriRuntimeClassWithAbsoluteCanonical_) {
+            AddRef(); *ppv = static_cast<IUriRuntimeClassWithAbsoluteCanonical_ *>(&canon_); return S_OK;
+        }
+        if (id == IID_IStringable_uri_) {
+            AddRef(); *ppv = static_cast<IStringable_uri_ *>(&str_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IUriRuntimeClass_, &IID_IUriRuntimeClassWithAbsoluteCanonical_, &IID_IStringable_uri_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Uri", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_AbsoluteUri(HSTRING *v) override { return make_hstring_u16_out(abs_, v); }
+    HRESULT WINAPI get_DisplayUri(HSTRING *v) override { return make_hstring_u16_out(abs_, v); }
+    HRESULT WINAPI get_Domain(HSTRING *v) override { return make_hstring_u16_out(domain_, v); }
+    HRESULT WINAPI get_Extension(HSTRING *v) override { return make_hstring_u16_out(ext_, v); }
+    HRESULT WINAPI get_Fragment(HSTRING *v) override { return make_hstring_u16_out(frag_, v); }
+    HRESULT WINAPI get_Host(HSTRING *v) override { return make_hstring_u16_out(host_, v); }
+    HRESULT WINAPI get_Password(HSTRING *v) override { return make_hstring_u16_out(pass_, v); }
+    HRESULT WINAPI get_Path(HSTRING *v) override { return make_hstring_u16_out(path_, v); }
+    HRESULT WINAPI get_Query(HSTRING *v) override { return make_hstring_u16_out(query_, v); }
+    HRESULT WINAPI get_QueryParsed(tt::IInspectable **decoder) override { if (!probe_out_ptr((void **)decoder)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI get_RawUri(HSTRING *v) override { return make_hstring_u16_out(raw_, v); }
+    HRESULT WINAPI get_SchemeName(HSTRING *v) override { return make_hstring_u16_out(scheme_, v); }
+    HRESULT WINAPI get_UserName(HSTRING *v) override { return make_hstring_u16_out(user_, v); }
+    HRESULT WINAPI get_Port(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = port_; return S_OK; }
+    HRESULT WINAPI get_Suspicious(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI Equals(IUriRuntimeClass_ *other, uint8_t *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        *v = 0;
+        if (!other) return S_OK;
+        HSTRING h = nullptr;
+        if (other->get_AbsoluteUri(&h) >= 0) {
+            std::u16string hs;
+            if (h) read_hstring_u16(h, hs);
+            *v = (hs == abs_) ? 1 : 0;
+            if (h) tt_hstring_delete(h);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI CombineUri(HSTRING rel, IUriRuntimeClass_ **out) override
+    {
+        if (!probe_out_ptr((void **)out)) return E_POINTER;
+        std::u16string r;
+        if (rel) read_hstring_u16(rel, r);
+        if (r.find(u"://") != std::u16string::npos) return create(r, out);
+        std::u16string base = scheme_ + u"://" + host_;
+        if (!r.empty() && r[0] == u'/') return create(base + r, out);
+        size_t ls = path_.rfind(u'/');
+        std::u16string dir = (ls == std::u16string::npos) ? u"/" : path_.substr(0, ls + 1);
+        return create(base + dir + r, out);
+    }
+};
+
+class UriFactoryImpl final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct FactoryTearOff final : IUriRuntimeClassFactory_ {
+        UriFactoryImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI CreateUri(HSTRING uri, IUriRuntimeClass_ **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_POINTER;
+            std::u16string u;
+            if (!uri || !read_hstring_u16(uri, u)) return E_INVALIDARG;
+            return UriRuntimeClassImpl::create(u, out);
+        }
+        HRESULT WINAPI CreateWithRelativeUri(HSTRING base, HSTRING rel, IUriRuntimeClass_ **out) override
+        {
+            if (!probe_out_ptr((void **)out)) return E_POINTER;
+            std::u16string bs;
+            if (!base || !read_hstring_u16(base, bs)) return E_INVALIDARG;
+            IUriRuntimeClass_ *b = nullptr;
+            HRESULT hr = UriRuntimeClassImpl::create(bs, &b);
+            if (hr < 0 || !b) return hr < 0 ? hr : E_INVALIDARG;
+            hr = b->CombineUri(rel, out);
+            b->Release();
+            return hr;
+        }
+    } factory_;
+    ~UriFactoryImpl() = default;
+public:
+    UriFactoryImpl() { factory_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IActivationFactory) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_IUriRuntimeClassFactory_) {
+            AddRef(); *ppv = static_cast<IUriRuntimeClassFactory_ *>(&factory_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IUriRuntimeClassFactory_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Foundation.Uri", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+};
+
+/* ============================================================================
+ * 21. All 58 WinRT Runtime Class Registrations (TT_WINRT_CLASS)
+ * ============================================================================ */
+
+/* p3-3-com.md: wintypes (5) */
 TT_WINRT_CLASS(ApiInformation,                  u"Windows.Foundation.Metadata.ApiInformation",                                       create_obj<ApiInformationFactory>)
 TT_WINRT_CLASS(Buffer,                          u"Windows.Storage.Streams.Buffer",                                                   create_obj<BufferFactory>)
 TT_WINRT_CLASS(DataWriter,                      u"Windows.Storage.Streams.DataWriter",                                               get_singleton_obj<DataWriterFactory>)
 TT_WINRT_CLASS(PropertyValue,                   u"Windows.Foundation.PropertyValue",                                                 create_obj<PropertyValueFactory>)
+TT_WINRT_CLASS(FoundationUri,                   u"Windows.Foundation.Uri",                                                           create_obj<UriFactoryImpl>)
 
 /* p4-other.md: wpnapps (2), dataexchange (1), hvsimanagementapi (1) */
 TT_WINRT_CLASS(ToastNotification,               u"Windows.UI.Notifications.ToastNotification",                                       create_obj<ToastNotificationFactory>)
@@ -9909,7 +10357,8 @@ DEFINE_WINRT_DLL_AF(wintypes,
     { u"Windows.Foundation.Metadata.ApiInformation", create_obj<ApiInformationFactory> },
     { u"Windows.Storage.Streams.Buffer", create_obj<BufferFactory> },
     { u"Windows.Storage.Streams.DataWriter", get_singleton_obj<DataWriterFactory> },
-    { u"Windows.Foundation.PropertyValue", create_obj<PropertyValueFactory> })
+    { u"Windows.Foundation.PropertyValue", create_obj<PropertyValueFactory> },
+    { u"Windows.Foundation.Uri", create_obj<UriFactoryImpl> })
 
 DEFINE_WINRT_DLL_AF(wpnapps,
     { u"Windows.UI.Notifications.ToastNotification", create_obj<ToastNotificationFactory> },

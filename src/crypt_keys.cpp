@@ -9,6 +9,10 @@
 #include <openssl/pkcs12.h>
 #include <openssl/rand.h>
 #include <openssl/ec.h>
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/provider.h>
+#endif
+#include <pthread.h>
 #include <algorithm>
 
 using namespace cr;
@@ -282,9 +286,19 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
 
 /* ================================================================== PKCS#12 */
 namespace {
+static pthread_once_t pfx_prov_once = PTHREAD_ONCE_INIT;
+static void load_pfx_providers(void)
+{
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    /* Windows/legacy PKCS#12 blobs use pbeWithSHA1And40BitRC2-CBC, which OpenSSL 3 moves to the legacy provider. */
+    OSSL_PROVIDER_load(nullptr, "default");
+    OSSL_PROVIDER_load(nullptr, "legacy");
+#endif
+}
 bool pfx_parse(const BLOB *b, const WCHAR *pw, PKCS12 **out)
 {
     if (!b || !b->pbData) return false;
+    pthread_once(&pfx_prov_once, load_pfx_providers);
     const unsigned char *p = b->pbData;
     PKCS12 *p12 = d2i_PKCS12(NULL, &p, (long)b->cbData);
     if (!p12) return false;
@@ -322,12 +336,16 @@ static WINAPI BOOL tt_PFXVerifyPassword(BLOB *b, const WCHAR *pw, DWORD flags)
 static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
 {
     PKCS12 *p12 = nullptr;
-    if (!b) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (!b) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
     if (!pfx_parse(b, pw, &p12)) return (void *)(intptr_t)fail(E_BAD_ENCODE);
     std::string u; const char *use = nullptr;
     if (!pfx_mac_ok(p12, pw, u, &use)) { PKCS12_free(p12); return (void *)(intptr_t)fail(86 /* ERROR_INVALID_PASSWORD */); }
     EVP_PKEY *key = nullptr; X509 *leaf = nullptr; STACK_OF(X509) *ca = nullptr;
-    if (!PKCS12_parse(p12, use, &key, &leaf, &ca)) { PKCS12_free(p12); return (void *)(intptr_t)fail(86); }
+    if (!PKCS12_parse(p12, use, &key, &leaf, &ca) &&
+        !(u.empty() && PKCS12_parse(p12, use ? nullptr : "", &key, &leaf, &ca))) {
+        PKCS12_free(p12);
+        return (void *)(intptr_t)fail(86);
+    }
     /* the friendly name of the bags */
     std::string friendly;
     if (leaf) { int l = 0; const unsigned char *a = X509_alias_get0(leaf, &l); if (a && l > 0) friendly.assign((const char *)a, (size_t)l); }

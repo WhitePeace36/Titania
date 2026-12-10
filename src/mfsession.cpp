@@ -146,15 +146,15 @@ public:
     DWORD type_;
     ULONGLONG id_;
     ComRef<tt::IUnknown> object_;
-    std::vector<Link> inputs_, outputs_;           /* outputs hold references, inputs do not */
+    std::vector<Link> inputs_, outputs_;           /* both ends hold references (broken on disconnect/Clear/RemoveNode) */
     std::vector<IMFMediaType_ *> in_pref_, out_pref_;
 
     void grab_ref() { tt::Com<Node, INode>::AddRef(); }
     explicit Node(DWORD type) : type_(type), id_(next_id()) { self = this; }
     ~Node()
     {
-        for (size_t i = 0; i < outputs_.size(); i++) disconnect_output((DWORD)i);
-        for (auto &l : inputs_) if (l.node && l.node->outputs_.size() > l.index) { l.node->outputs_[l.index].node = nullptr; }
+        for (size_t i = 0; i < outputs_.size(); i++) disconnect_output_impl((DWORD)i, false);
+        for (auto &l : inputs_) if (l.node && l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this) { l.node->outputs_[l.index].node = nullptr; }
         object_.reset();
         for (auto *t : in_pref_) if (t) t->Release();
         for (auto *t : out_pref_) if (t) t->Release();
@@ -167,16 +167,38 @@ public:
         i->Release();
         return r;
     }
-    void disconnect_output(DWORD out)
+    void disconnect_output_impl(DWORD out, bool rel_self)
     {
+        if (out >= outputs_.size()) return;
         Link &l = outputs_[out];
         if (!l.node) return;
         Node *d = l.node;
-        if (d->inputs_.size() > l.index) d->inputs_[l.index].node = nullptr;
-        while (!d->inputs_.empty() && !d->inputs_.back().node) d->inputs_.pop_back();
+        DWORD idx = l.index;
         l.node = nullptr;
-        d->Release();
+        bool had_in = false;
+        if (d->inputs_.size() > idx && d->inputs_[idx].node == this) {
+            d->inputs_[idx].node = nullptr;
+            had_in = true;
+        }
+        while (!d->inputs_.empty() && !d->inputs_.back().node) d->inputs_.pop_back();
         while (!outputs_.empty() && !outputs_.back().node) outputs_.pop_back();
+        if (rel_self) grab_ref();
+        d->Release();
+        if (had_in && rel_self) this->Release();
+        if (rel_self) Release();
+    }
+    void disconnect_output(DWORD out) { disconnect_output_impl(out, true); }
+    void disconnect_all()
+    {
+        grab_ref();
+        while (!outputs_.empty()) {
+            size_t idx = outputs_.size() - 1;
+            if (outputs_[idx].node) disconnect_output_impl((DWORD)idx, true);
+            else outputs_.pop_back();
+        }
+        std::vector<Link> ins = inputs_;
+        for (auto &l : ins) if (l.node) l.node->disconnect_output(l.index);
+        Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -223,16 +245,21 @@ public:
         if (!d) return E_INVALIDARG;
         if (type_ == MF_TOPOLOGY_OUTPUT_NODE || d->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_FAIL;
         if (d == this) return E_INVALIDARG;
+        grab_ref();
+        d->grab_ref();
         if (out < outputs_.size() && outputs_[out].node) disconnect_output(out);
         if (in < d->inputs_.size() && d->inputs_[in].node) {   /* the downstream input was connected elsewhere */
-            Link &old = d->inputs_[in];
+            Link old = d->inputs_[in];
             old.node->disconnect_output(old.index);
         }
         if (outputs_.size() <= out) outputs_.resize(out + 1);
         if (d->inputs_.size() <= in) d->inputs_.resize(in + 1);
         outputs_[out] = { d, in };
-        d->AddRef();
+        d->grab_ref();
         d->inputs_[in] = { this, out };
+        grab_ref();
+        d->Release();
+        Release();
         return S_OK;
     }
     HRESULT WINAPI DisconnectOutput(DWORD out) override
@@ -339,7 +366,12 @@ public:
     tt_mf_ifaces::TopoExtState *ext_ = nullptr;
     void grab_ref() { tt::Com<Topology, ITopology>::AddRef(); }
     Topology() { self = this; }
-    ~Topology() { tt_mf_ifaces::delete_topo_ext_state(ext_); for (auto *n : nodes_) n->Release(); }
+    ~Topology()
+    {
+        tt_mf_ifaces::delete_topo_ext_state(ext_);
+        for (auto *n : nodes_) n->disconnect_all();
+        for (auto *n : nodes_) n->Release();
+    }
     static Topology *from(IMFTopology_ *t)
     {
         ITopology *i = nullptr;
@@ -387,14 +419,13 @@ public:
             tt::ScopedLock l(lock_);
             for (size_t i = 0; i < nodes_.size(); i++)
                 if (nodes_[i] == n) {
-                    for (size_t k = 0; k < n->outputs_.size(); k++) n->disconnect_output((DWORD)k);
-                    for (auto &in : n->inputs_) if (in.node) in.node->disconnect_output(in.index);
                     nodes_.erase(nodes_.begin() + (long)i);
                     drop = n;
                     break;
                 }
         }
         if (!drop) return E_INVALIDARG;
+        drop->disconnect_all();
         drop->Release();
         return S_OK;
     }
@@ -416,6 +447,7 @@ public:
             tt::ScopedLock l(lock_);
             drop.swap(nodes_);
         }
+        for (auto *n : drop) n->disconnect_all();
         for (auto *n : drop) n->Release();
         return S_OK;
     }
@@ -1024,6 +1056,45 @@ public:
         return S_OK;
     }
     float rate() { return rate_; }
+    bool shutdown_ = false;
+    bool is_shutdown() { tt::ScopedLock l(lock_); return shutdown_; }
+    HRESULT shutdown()
+    {
+        ComRef<IMFPresentationTimeSource_> drop_src;
+        std::vector<ComRef<IMFClockStateSink_>> drop_sinks;
+        {
+            tt::ScopedLock l(lock_);
+            shutdown_ = true;
+            state_ = MFCLOCK_STATE_STOPPED;
+            drop_src.swap(source_);
+            drop_sinks.swap(sinks_);
+        }
+        return S_OK;
+    }
+    class ShutdownObj;
+};
+class PresentationClock::ShutdownObj final : public tt::Com<ShutdownObj, IMFShutdown_> {
+public:
+    PresentationClock *c;
+    explicit ShutdownObj(PresentationClock *x) : c(x) { c->grab_ref(); }
+    ~ShutdownObj() { c->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid != IID_IMFShutdown && *piid != IID_IUnknown) return c->QueryInterface(*piid, out);
+        return qi(*piid, out, { &IID_IMFShutdown });
+    }
+    HRESULT WINAPI Shutdown() override { return c->shutdown(); }
+    HRESULT WINAPI GetShutdownStatus(DWORD *status) override
+    {
+        if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
+        if (!c->is_shutdown()) return MF_E_INVALIDREQUEST;
+        *status = 1 /* MFSHUTDOWN_COMPLETED */;
+        return S_OK;
+    }
 };
 /* IMFRateControl on the clock */
 class PresentationClock::Rate final : public tt::Com<Rate, IMFRateControl_> {
@@ -1064,6 +1135,12 @@ HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
         Rate *r = new (std::nothrow) Rate(this);
         if (!r) return E_OUTOFMEMORY;
         *out = static_cast<IMFRateControl_ *>(r);
+        return S_OK;
+    }
+    if (*piid == IID_IMFShutdown) {
+        ShutdownObj *sd = new (std::nothrow) ShutdownObj(this);
+        if (!sd) return E_OUTOFMEMORY;
+        *out = static_cast<IMFShutdown_ *>(sd);
         return S_OK;
     }
     return qi(*piid, out, { &IID_IMFClock, &IID_IMFPresentationClock, &IID_TtPresentationClock });
@@ -1801,12 +1878,17 @@ public:
     HRESULT WINAPI Close() override { return simple(C_CLOSE); }
     HRESULT WINAPI Shutdown() override
     {
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
-        shutdown_sinks();
-        state_ = SHUTDOWN;
-        queue_->Shutdown();
+        PresentationClock *clk = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
+            if (clock_) { clk = clock_; clk->grab_ref(); }
+            shutdown_sinks();
+            state_ = SHUTDOWN;
+            queue_->Shutdown();
+        }
+        if (clk) { clk->shutdown(); clk->Release(); }
         return S_OK;
     }
     HRESULT WINAPI GetClock(IMFClock_ **clock) override
@@ -1959,15 +2041,41 @@ HRESULT WINAPI Session::QueryInterface(const GUID &iid, void **out)
         *out = static_cast<IMFGetService_ *>(sv);
         return S_OK;
     }
+    if (*piid == IID_IMFRateControl) {
+        SessionRate *r = new (std::nothrow) SessionRate(this);
+        if (!r) return E_OUTOFMEMORY;
+        *out = static_cast<IMFRateControl_ *>(r);
+        return S_OK;
+    }
+    if (*piid == IID_IMFRateSupport) {
+        SessionRateSupport *rs = new (std::nothrow) SessionRateSupport(this);
+        if (!rs) return E_OUTOFMEMORY;
+        *out = static_cast<IMFRateSupport_ *>(rs);
+        return S_OK;
+    }
     return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSession });
 }
 HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    {
+        tt::ScopedLock l(s->lock_);
+        if (s->state_ == Session::SHUTDOWN) return MF_E_SHUTDOWN;
+    }
     if (service == MF_RATE_CONTROL_SERVICE) {
-        if (iid == IID_IMFRateControl) { *out = static_cast<IMFRateControl_ *>(new SessionRate(s)); return S_OK; }
-        if (iid == IID_IMFRateSupport) { *out = static_cast<IMFRateSupport_ *>(new SessionRateSupport(s)); return S_OK; }
+        if (iid == IID_IMFRateControl) {
+            SessionRate *r = new (std::nothrow) SessionRate(s);
+            if (!r) return E_OUTOFMEMORY;
+            *out = static_cast<IMFRateControl_ *>(r);
+            return S_OK;
+        }
+        if (iid == IID_IMFRateSupport) {
+            SessionRateSupport *rs = new (std::nothrow) SessionRateSupport(s);
+            if (!rs) return E_OUTOFMEMORY;
+            *out = static_cast<IMFRateSupport_ *>(rs);
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     std::vector<ComRef<IMFMediaSink_>> sinks;
