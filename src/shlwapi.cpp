@@ -30,21 +30,11 @@ void put(WCHAR *dst, const ws &s, size_t cap = MAXP) { size_t n = s.size() < cap
 
 static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
 {
-    if (!a || !b) return a ? 1 : b ? -1 : 0;
-    while (*a && *b) {
-        if (iswdigit(*a) && iswdigit(*b)) {
-            const WCHAR *sa = a, *sb = b;
-            while (*sa == '0') sa++; while (*sb == '0') sb++;
-            const WCHAR *ea = sa, *eb = sb; while (iswdigit(*ea)) ea++; while (iswdigit(*eb)) eb++;
-            if (ea - sa != eb - sb) return ea - sa < eb - sb ? -1 : 1;
-            for (; sa < ea; sa++, sb++) if (*sa != *sb) return *sa < *sb ? -1 : 1;
-            a = ea; b = eb; continue;
-        }
-        WCHAR x = (WCHAR)towlower(*a), y = (WCHAR)towlower(*b);
-        if (x != y) return x < y ? -1 : 1;
-        a++; b++;
-    }
-    return *a ? 1 : *b ? -1 : 0;
+    /* Explorer's order is CompareStringEx's; a missing string is its error 0 (Windows) */
+    typedef int (WINAPI *cmp_t)(const WCHAR *, DWORD, const WCHAR *, int, const WCHAR *, int, void *, void *, LPARAM);
+    static void *slot; cmp_t const cmp = (cmp_t)tt_cached_builtin(&slot, "kernel32", "CompareStringEx");
+    const DWORD flags = 0x8 | 0x10 | 0x10000 | 0x20000;   /* SORT_DIGITSASNUMBERS, LINGUISTIC_IGNORECASE, NORM_IGNOREKANATYPE, NORM_IGNOREWIDTH */
+    return cmp(nullptr, flags, a, -1, b, -1, nullptr, nullptr, 0) - 2;
 }
 /* StrFormatByteSize / StrFormatKBSize as Explorer shows sizes: below 1024 "N bytes"; otherwise three
  * significant digits of KB/MB/GB/TB/PB/EB ("1.50 KB", "12.3 MB", "976 KB"), cut off (or rounded with

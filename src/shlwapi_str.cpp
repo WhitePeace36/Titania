@@ -35,6 +35,19 @@ template <class C> int locale_cmp(const C *a, const C *b, int n, bool ci)
     } else r = compare_w(ci ? NORM_IGNORECASE_ : 0, a, (int)la, b, (int)lb);
     return r ? r - 2 : 0;
 }
+/* StrCmpN*: a missing string is an invalid parameter (CompareString's 0, less 2) */
+template <class C> int bounded_cmp(const C *a, const C *b, int n, bool ci)
+{
+    if (a && b) return locale_cmp(a, b, n, ci);
+    tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+    return -2;
+}
+template <class C> BOOL intl_equal(bool cs, const C *a, const C *b, int n)
+{
+    if (a && b) return !locale_cmp(a, b, n, !cs);
+    tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+    return FALSE;
+}
 /* code-unit comparison ("C" collation), optionally ASCII/Unicode upper-cased */
 template <class C> int ordinal_cmp(const C *a, const C *b, int n, bool ci)
 {
@@ -326,9 +339,9 @@ static WINAPI int tt_StrCmpW(const WCHAR *a, const WCHAR *b) { return locale_cmp
 static WINAPI int tt_StrCmpIA(const char *a, const char *b) { return locale_cmp(a, b, -1, true); }
 static WINAPI int tt_StrCmpIW(const WCHAR *a, const WCHAR *b) { return locale_cmp(a, b, -1, true); }
 static WINAPI int tt_StrCmpNA(const char *a, const char *b, int n) { return locale_cmp(a, b, n, false); }
-static WINAPI int tt_StrCmpNW(const WCHAR *a, const WCHAR *b, int n) { return locale_cmp(a, b, n, false); }
-static WINAPI int tt_StrCmpNIA(const char *a, const char *b, int n) { return locale_cmp(a, b, n, true); }
-static WINAPI int tt_StrCmpNIW(const WCHAR *a, const WCHAR *b, int n) { return locale_cmp(a, b, n, true); }
+static WINAPI int tt_StrCmpNW(const WCHAR *a, const WCHAR *b, int n) { return bounded_cmp(a, b, n, false); }
+static WINAPI int tt_StrCmpNIA(const char *a, const char *b, int n) { return bounded_cmp(a, b, n, true); }
+static WINAPI int tt_StrCmpNIW(const WCHAR *a, const WCHAR *b, int n) { return bounded_cmp(a, b, n, true); }
 static WINAPI int tt_StrCmpCA(const char *a, const char *b) { return ordinal_cmp(a, b, -1, false); }
 static WINAPI int tt_StrCmpCW(const WCHAR *a, const WCHAR *b) { return ordinal_cmp(a, b, -1, false); }
 static WINAPI int tt_StrCmpICA(const char *a, const char *b) { return ordinal_cmp(a, b, -1, true); }
@@ -337,11 +350,11 @@ static WINAPI int tt_StrCmpNCA(const char *a, const char *b, int n) { return n <
 static WINAPI int tt_StrCmpNCW(const WCHAR *a, const WCHAR *b, int n) { return n <= 0 ? 0 : ordinal_cmp(a, b, n, false); }
 static WINAPI int tt_StrCmpNICA(const char *a, const char *b, int n) { return n <= 0 ? 0 : ordinal_cmp(a, b, n, true); }
 static WINAPI int tt_StrCmpNICW(const WCHAR *a, const WCHAR *b, int n) { return n <= 0 ? 0 : ordinal_cmp(a, b, n, true); }
-static WINAPI BOOL tt_StrIsIntlEqualA(BOOL cs, const char *a, const char *b, int n) { return a && b && !locale_cmp(a, b, n, !cs); }
-static WINAPI BOOL tt_StrIsIntlEqualW(BOOL cs, const WCHAR *a, const WCHAR *b, int n) { return a && b && !locale_cmp(a, b, n, !cs); }
-/* ChrCmpI: FALSE when the characters match */
-static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) { return fold<char>(ansi_char(a), true) != fold<char>(ansi_char(b), true); }   /* see ansi_char */
-static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { return upc(a) != upc(b); }
+static WINAPI BOOL tt_StrIsIntlEqualA(BOOL cs, const char *a, const char *b, int n) { return intl_equal(cs, a, b, n); }
+static WINAPI BOOL tt_StrIsIntlEqualW(BOOL cs, const WCHAR *a, const WCHAR *b, int n) { return intl_equal(cs, a, b, n); }
+/* ChrCmpI: 0 when the characters match, else their order (-1, 1) */
+static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) { int x = fold<char>(ansi_char(a), true), y = fold<char>(ansi_char(b), true); return (x > y) - (x < y); }   /* see ansi_char */
+static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { int x = upc(a), y = upc(b); return (x > y) - (x < y); }
 
 static WINAPI char *tt_StrChrA(const char *s, WORD c) { return chr(s, c, false); }
 static WINAPI WCHAR *tt_StrChrW(const WCHAR *s, WCHAR c) { return chr(s, c, false); }
