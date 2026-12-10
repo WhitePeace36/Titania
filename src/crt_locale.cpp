@@ -199,12 +199,14 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     const tt_nls_locale *ct = li->cat[CRT_LC_CTYPE];
     UINT ccp = li->cp[CRT_LC_CTYPE];
     bool dbcs = (ccp == 932 || ccp == 936 || ccp == 949 || ccp == 950 || ccp == 1361);
-    if (dbcs) {
+    bool utf8 = ct && ccp == 65001;   /* a UTF-8 locale: 0xC2..0xF4 start a sequence and are nothing else, the other high bytes nothing at all */
+    if (dbcs || utf8) {
         unsigned short *tab = (unsigned short *)malloc(257 * sizeof(unsigned short));
         if (tab) {
             memcpy(tab, tt_crt_pctype() - 1, 257 * sizeof(unsigned short));
             for (int c = 0; c < 256; c++)
-                if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c + 1] |= 0x8000; /* _LEADBYTE */
+                if (utf8) { if (c >= 0x80) tab[c + 1] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0; }
+                else if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c + 1] |= 0x8000; /* _LEADBYTE */
             li->ctype1 = tab;
             li->pctype = tab + 1;
         } else {
