@@ -22,6 +22,8 @@
 #include <unordered_map>
 #include <vector>
 
+extern void tt_relay_dump(int n);
+
 namespace {
 struct tt_message { DWORD id; const char *text; };
 #include "messages.inc"
@@ -397,8 +399,26 @@ std::u16string widen(const char *s, bool utf8)   /* utf8: the ANSI code page (na
 }
 
 /* the common body: returns the TCHAR count, or 0 with the last error set */
-DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *buf, DWORD size, void *va, bool narrow)
+static bool is_resource_err_id(DWORD id)
 {
+    return id == 1450 /* ERROR_NO_SYSTEM_RESOURCES */ || id == 0xC000009Au /* STATUS_INSUFFICIENT_RESOURCES */ ||
+           id == 10055 /* WSAENOBUFS */ || id == 1816 /* ERROR_NOT_ENOUGH_QUOTA */ ||
+           id == 8 /* ERROR_NOT_ENOUGH_MEMORY */ || id == 14 /* ERROR_OUTOFMEMORY */ ||
+           id == 0x800705AAu /* HRESULT_FROM_WIN32(1450) */ || id == 0x8007000Eu /* E_OUTOFMEMORY */ ||
+           id == 0x80070008u /* HRESULT_FROM_WIN32(8) */;
+}
+
+DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *buf, DWORD size, void *va, bool narrow, const void *caller)
+{
+    if (__builtin_expect(tt_debug >= 2, 0) && (flags & F_SYSTEM) && is_resource_err_id(id)) {
+        tt::module_loc loc = tt::locate_module_by_addr(caller);
+        char where[160] = "";
+        if (loc.found) snprintf(where, sizeof where, " (%s+%#llx)", loc.name, (unsigned long long)((const uint8_t *)caller - loc.base));
+        TT_TRACE("FormatMessage%c(FROM_SYSTEM, id=%u/%#x) from %p%s\n", narrow ? 'A' : 'W', (unsigned)id, (unsigned)id, caller, where);
+        static int res_dumps;
+        if (getenv("TITANIA_RELAY") && __atomic_fetch_add(&res_dumps, 1, __ATOMIC_RELAXED) < 4)
+            ::tt_relay_dump(80);
+    }
     if (flags & F_ALLOCATE) { if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; } *(void **)buf = nullptr; }
     if (!(flags & (F_STRING | F_HMODULE | F_SYSTEM))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::u16string msg;
@@ -454,9 +474,9 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
 }
 
 static WINAPI DWORD tt_FormatMessageA(DWORD flags, LPCVOID src, DWORD id, DWORD lang, LPSTR buf, DWORD size, void *args)
-{ return format_message(flags, src, id, lang, buf, size, args, true); }
+{ return format_message(flags, src, id, lang, buf, size, args, true, __builtin_return_address(0)); }
 static WINAPI DWORD tt_FormatMessageW(DWORD flags, LPCVOID src, DWORD id, DWORD lang, LPWSTR buf, DWORD size, void *args)
-{ return format_message(flags, src, id, lang, buf, size, args, false); }
+{ return format_message(flags, src, id, lang, buf, size, args, false, __builtin_return_address(0)); }
 
 struct LDR_RESOURCE_INFO_FM { ULONG_PTR Type, Name; ULONG Language; };
 static WINAPI NTSTATUS tt_RtlFindMessage(HMODULE hmod, ULONG type, ULONG lang, ULONG msg_id, const MESSAGE_RESOURCE_ENTRY_ **ret)

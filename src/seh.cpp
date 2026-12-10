@@ -1468,6 +1468,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                    (unsigned long long)rec->ExceptionInformation[1]);
         else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
         tt_seh_log_details(rec);
+        if (rec->ExceptionCode == 0xe06d7363u && tt_debug >= 2)
+            tt_log("  cxx exception last_error=%u\n", (unsigned)tt_get_last_error());
         if (rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode & 0xF0000000) == 0xC0000000 || getenv("TITANIA_RELAY")) {   /* breakpoints and errors: where from */
             char line[1024]; int len = snprintf(line, sizeof line, "  stack:");
             pe_frames(*orig, line, &len, (int)sizeof line);
@@ -1475,7 +1477,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
             extern void tt_relay_dump(int n);
             static int dumps;   /* breakpoints and writes to NULL (Chromium's CHECK crashes): the calls that led there */
             bool deliberate = rec->ExceptionCode == 0x80000003 || (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] == 0);
-            if ((deliberate || getenv("TITANIA_RELAY")) && dumps++ < 4) tt_relay_dump(200);
+            if (rec->ExceptionCode != 0x406d1388u && (deliberate || getenv("TITANIA_RELAY")) && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 4) tt_relay_dump(200);
         }
         if (rec->ExceptionCode == 0xC0000005) {   /* likely callers: module addresses on the stack (PAGE_GUARD-safe) */
             char line[512]; int len = 0, found = 0;

@@ -440,10 +440,20 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
     if (!o->u.file.sock && !adopt(o)) return false;
     ULONG fn = code - AFD_BASE;
     if (apc && o->port) { *res = STATUS_INVALID_PARAMETER; return true; }
-    if (fn != A_POLL && !o->u.file.sock->type) { *res = (NTSTATUS)0xC0000008; return true; }
+    if (fn != A_POLL && !o->u.file.sock->type) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("afd_ioctl: non-poll fn=%#x on non-socket AFD handle %p -> STATUS_INVALID_HANDLE\n", (unsigned)fn, h);
+        *res = (NTSTATUS)0xC0000008;
+        return true;
+    }
     DWORD saved = tt_get_last_error(), err = 1;
     tt_nt_req *q = tt_nt_req_begin(o, iosb, ev, apc, ctx, 0);
-    if (!q) { *res = (NTSTATUS)0xC000009A; return true; }
+    if (!q) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("afd_ioctl: tt_nt_req_begin failed fn=%#x h=%p -> STATUS_INSUFFICIENT_RESOURCES\n", (unsigned)fn, h);
+        *res = (NTSTATUS)0xC000009A;
+        return true;
+    }
     NTSTATUS st = 0x103;
     if (fn == A_POLL) st = afd_poll_ioctl(o, q, in, inl, out, outl, &err);
     else {

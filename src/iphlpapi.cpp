@@ -2535,13 +2535,14 @@ DWORD put_reply4(const echo_result &e, const sockaddr_storage &dst, void *reply,
     memset(r, 0, sizeof *r);
     r->Address = e.status == IP_SUCCESS_ || e.from.ss_family == AF_INET ? ((const sockaddr_in *)(e.from.ss_family ? &e.from : &dst))->sin_addr.s_addr : ((const sockaddr_in *)&dst)->sin_addr.s_addr;
     r->Status = e.status; r->RoundTripTime = e.rtt;
-    r->Reserved = 1;   /* IcmpParseReplies reads the count here */
-    size_t room = size - sizeof *r, n = e.data.size() < room ? e.data.size() : room;
+    DWORD cnt = (e.status == IP_SUCCESS_ || e.status == IP_TTL_EXPIRED_TRANSIT_ || e.status == IP_DEST_HOST_UNREACHABLE_) ? 1 : 0;
+    r->Reserved = (USHORT)cnt;   /* IcmpParseReplies reads the count here */
+    size_t room = size > sizeof *r ? size - sizeof *r : 0, n = e.data.size() < room ? e.data.size() : room;
     r->Data = (char *)reply + sizeof *r;
     if (n) memcpy(r->Data, e.data.data(), n);
     r->DataSize = (USHORT)n;
     r->Options.Ttl = (BYTE)e.ttl;
-    return e.status == IP_SUCCESS_ || e.status == IP_TTL_EXPIRED_TRANSIT_ || e.status == IP_DEST_HOST_UNREACHABLE_ ? 1 : 0;
+    return cnt;
 }
 DWORD put_reply6(const echo_result &e, void *reply, DWORD size)
 {
@@ -2597,14 +2598,25 @@ static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
     return TRUE;
 }
 static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx, const sockaddr_storage *src, const sockaddr_storage &dst,
-                       const void *req, WORD reqlen, const IP_OPTION_INFO_ *opt, void *reply, DWORD size, DWORD timeout)
+                       const void *req, WORD reqlen, const IP_OPTION_INFO_ *opt, void *reply, DWORD size, DWORD timeout, bool is_v2)
 {
-    if (!icmp_get(h, fam)) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return 0; }
-    if (!reply || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); return 0; }
+    auto trace_echo = [&](DWORD ret, DWORD err) {
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            char ip[INET6_ADDRSTRLEN] = "?";
+            if (fam == AF_INET) inet_ntop(AF_INET, &((const sockaddr_in *)&dst)->sin_addr, ip, sizeof ip);
+            else inet_ntop(AF_INET6, &((const sockaddr_in6 *)&dst)->sin6_addr, ip, sizeof ip);
+            TT_TRACE("IcmpSendEcho%s(dst=%s, req=%u, reply=%u, timeout=%u, async=%d) -> %u (err=%u)\n",
+                     is_v2 ? "2" : "", ip, (unsigned)reqlen, (unsigned)size, (unsigned)timeout, (event || apc) ? 1 : 0, (unsigned)ret, (unsigned)err);
+        }
+    };
+    if (!icmp_get(h, fam)) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); trace_echo(0, 6); return 0; }
+    if (!reply || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
     DWORD hdr = fam == AF_INET ? (DWORD)sizeof(ICMP_REPLY_) : (DWORD)sizeof(ICMPV6_REPLY_);
-    if (size < hdr + reqlen + 8) { tt_set_last_error(IP_BUF_TOO_SMALL_); return 0; }   /* ERROR_INSUFFICIENT_BUFFER on newer Windows maps to it */
+    uint64_t min_sz = (uint64_t)hdr + (uint64_t)reqlen + (is_v2 ? 8ull : 0ull);
+    if ((uint64_t)size < min_sz) { tt_set_last_error(IP_BUF_TOO_SMALL_); trace_echo(0, IP_BUF_TOO_SMALL_); return 0; }   /* sync IcmpSendEcho needs hdr+reqlen; v2 adds +8 ICMP error header */
     if (event || apc) {
-        echo_job *j = new echo_job();
+        echo_job *j = new (std::nothrow) echo_job();
+        if (!j) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
         j->fam = fam; j->src = src ? *src : sockaddr_storage(); j->dst = dst; j->req.assign((const uint8_t *)req, (const uint8_t *)req + reqlen);
         j->has_opt = opt; if (opt) j->opt = *opt;
         j->reply = reply; j->size = size; j->timeout = timeout;
@@ -2614,22 +2626,24 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         int rc = pthread_create(&t, &a, echo_thread, j);
         pthread_attr_destroy(&a);
-        if (rc) { if (j->event) tt_object_release(j->event); delete j; tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); return 0; }
+        if (rc) { if (j->event) tt_object_release(j->event); if (j->thread_obj) tt_object_release(j->thread_obj); delete j; tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
         tt_set_last_error(ERR_IO_PENDING);
+        trace_echo(0, ERR_IO_PENDING);
         return 0;
     }
     echo_result e = do_echo(fam, src, dst, req, reqlen, opt, timeout);
     DWORD n = fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size);
     if (!n) tt_set_last_error(e.status);
+    trace_echo(n, n ? 0 : e.status);
     return n;
 }
 static sockaddr_storage v4addr(DWORD a) { sockaddr_storage s = {}; sockaddr_in *i = (sockaddr_in *)&s; i->sin_family = AF_INET; i->sin_addr.s_addr = a; return s; }
 static WINAPI DWORD tt_IcmpSendEcho(HANDLE h, DWORD dst, void *req, WORD reqlen, IP_OPTION_INFO_ *opt, void *reply, DWORD size, DWORD timeout)
-{ return send_echo(AF_INET, h, nullptr, nullptr, nullptr, nullptr, v4addr(dst), req, reqlen, opt, reply, size, timeout); }
+{ return send_echo(AF_INET, h, nullptr, nullptr, nullptr, nullptr, v4addr(dst), req, reqlen, opt, reply, size, timeout, false); }
 static WINAPI DWORD tt_IcmpSendEcho2(HANDLE h, HANDLE ev, void *apc, void *ctx, DWORD dst, void *req, WORD reqlen, IP_OPTION_INFO_ *opt, void *reply, DWORD size, DWORD timeout)
-{ return send_echo(AF_INET, h, ev, apc, ctx, nullptr, v4addr(dst), req, reqlen, opt, reply, size, timeout); }
+{ return send_echo(AF_INET, h, ev, apc, ctx, nullptr, v4addr(dst), req, reqlen, opt, reply, size, timeout, true); }
 static WINAPI DWORD tt_IcmpSendEcho2Ex(HANDLE h, HANDLE ev, void *apc, void *ctx, DWORD src, DWORD dst, void *req, WORD reqlen, IP_OPTION_INFO_ *opt, void *reply, DWORD size, DWORD timeout)
-{ sockaddr_storage s = v4addr(src); return send_echo(AF_INET, h, ev, apc, ctx, src ? &s : nullptr, v4addr(dst), req, reqlen, opt, reply, size, timeout); }
+{ sockaddr_storage s = v4addr(src); return send_echo(AF_INET, h, ev, apc, ctx, src ? &s : nullptr, v4addr(dst), req, reqlen, opt, reply, size, timeout, true); }
 static sockaddr_storage v6addr(const void *wa) { sockaddr_storage s = {}; if (wa) memcpy(&s, wa, sizeof(sockaddr_in6)); s.ss_family = AF_INET6; return s; }
 static WINAPI DWORD tt_Icmp6SendEcho2(HANDLE h, HANDLE ev, void *apc, void *ctx, const void *src, const void *dst, void *req, WORD reqlen, IP_OPTION_INFO_ *opt, void *reply, DWORD size, DWORD timeout)
 {
@@ -2637,7 +2651,7 @@ static WINAPI DWORD tt_Icmp6SendEcho2(HANDLE h, HANDLE ev, void *apc, void *ctx,
     sockaddr_storage s = v6addr(src), d = v6addr(dst);
     static const uint8_t zero[16] = {};
     bool has_src = src && memcmp(&((sockaddr_in6 *)&s)->sin6_addr, zero, 16);
-    return send_echo(AF_INET6, h, ev, apc, ctx, has_src ? &s : nullptr, d, req, reqlen, opt, reply, size, timeout);
+    return send_echo(AF_INET6, h, ev, apc, ctx, has_src ? &s : nullptr, d, req, reqlen, opt, reply, size, timeout, true);
 }
 static WINAPI DWORD tt_IcmpParseReplies(void *reply, DWORD size)
 {

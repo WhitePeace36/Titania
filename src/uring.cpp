@@ -277,6 +277,8 @@ void *tt_uring_reaper(void *)
                     else {
                         submit_res sr = submit_locked(IORING_OP_POLL_ADD, x->fd, 0, 0, 0, x->id, (unsigned)x->events, x, &cqe_buf);
                         if (sr == SUBMIT_OK) continue;
+                        if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
+                            TT_TRACE("uring: poll re-arm submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
                         status = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
                     }
                 }
@@ -305,6 +307,8 @@ void *tt_uring_reaper(void *)
                     submit_res sr = submit_locked(x->write ? IORING_OP_WRITE : IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
                                                   part(x->n - x->got), x->off + x->got, x->id, 0, x, &cqe_buf);
                     if (sr == SUBMIT_OK) continue;
+                    if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
+                        TT_TRACE("uring: short-io continuation submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
                     stop = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
                 }
             }
@@ -416,6 +420,8 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
         finish(x, ST_CANCELLED, x->got);
         tt_object_release(o); delete x;
     } else if (sr == SUBMIT_ERR) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("uring: rw submit failed fd=%d write=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd, (int)write);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
         tt_object_release(o); delete x;
@@ -459,6 +465,8 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
         return true;
     }
     if (sr == SUBMIT_ERR) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("uring: poll submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", fd);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         tt_ov_wake_if_needed(ov);
         tt_object_release(o); delete x;

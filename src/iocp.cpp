@@ -766,6 +766,8 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     p->fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
     p->cancel = eventfd(0, EFD_CLOEXEC);
     if (p->fd < 0 || p->cancel < 0) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("iocp async io: dup/eventfd failed fd=%d cancel=%d errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", p->fd, p->cancel, errno);
         if (p->cancel >= 0) close(p->cancel);
         if (p->fd >= 0) close(p->fd);
         delete p;
@@ -781,7 +783,10 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     { tt::ScopedLock l(pend_lock); pend.push_back(p); }
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
-    if (pthread_create(&th, &a, worker, p)) {
+    int pt_rc = pthread_create(&th, &a, worker, p);
+    if (pt_rc) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("iocp async io: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
         close(p->cancel); close(p->fd); transfer_done(o); tt_object_release(o); delete p;
@@ -808,6 +813,8 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     }
     int cfd = eventfd(0, EFD_CLOEXEC);
     if (cfd < 0) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("iocp connect_pipe: eventfd failed errno=%d -> STATUS_INSUFFICIENT_RESOURCES\n", errno);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -821,9 +828,12 @@ extern "C++" bool tt_async_accept(HANDLE h, tt_object *o, void *ovp, int listen_
     { tt::ScopedLock l(pend_lock); pend.push_back(p); }
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 64 << 10);
-    bool ok = pthread_create(&th, &a, worker, p) == 0;
+    int pt_rc = pthread_create(&th, &a, worker, p);
+    bool ok = pt_rc == 0;
     pthread_attr_destroy(&a);
     if (!ok) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("iocp connect_pipe: pthread_create failed rc=%d -> STATUS_INSUFFICIENT_RESOURCES\n", pt_rc);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
         close(p->cancel); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);

@@ -483,9 +483,11 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
                    (unsigned long)rec->ExceptionInformation[1]);
         else tt_log("dispatching exception %#x at %p%s\n", rec->ExceptionCode, rec->ExceptionAddress, where);
         tt_seh_log_details(rec);
+        if (rec->ExceptionCode == 0xe06d7363u && tt_debug >= 2)
+            tt_log("  cxx exception last_error=%u\n", (unsigned)tt_get_last_error());
         if (getenv("TITANIA_PAUSE_ON_FAULT")) { static int paused; if (!paused++) { tt_log("pausing 30 s (TITANIA_PAUSE_ON_FAULT)\n"); sleep(30); } }
         static int dumps;   /* the calls that led to the first exceptions */
-        if (getenv("TITANIA_RELAY") && dumps++ < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
+        if (rec->ExceptionCode != 0x406d1388u && getenv("TITANIA_RELAY") && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
     }
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
     if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx, &orig_fp); }
