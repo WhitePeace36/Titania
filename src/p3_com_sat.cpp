@@ -149,6 +149,40 @@ struct IMetaDataImport_ : tt::IUnknown {
     virtual HRESULT WINAPI IsGlobal(uint32_t pd, int *pbGlobal) = 0;                                                                         /* 64 */
 };
 
+struct IMetaDataImport2_ : IMetaDataImport_ {
+    virtual HRESULT WINAPI EnumGenericParams(void **phEnum, uint32_t tk, uint32_t *rGenericParams, ULONG cMax, ULONG *pcGenericParams) = 0;
+    virtual HRESULT WINAPI GetGenericParamProps(uint32_t gp, ULONG *pulParamSeq, DWORD *pdwParamFlags, uint32_t *ptOwner, DWORD *reserved,
+                                                WCHAR *wzName, ULONG cchName, ULONG *pchName) = 0;
+    virtual HRESULT WINAPI GetMethodSpecProps(uint32_t mi, uint32_t *tkParent, const uint8_t **ppvSigBlob, ULONG *pcbSigBlob) = 0;
+    virtual HRESULT WINAPI EnumGenericParamConstraints(void **phEnum, uint32_t tk, uint32_t *rConstraints, ULONG cMax, ULONG *pcConstraints) = 0;
+    virtual HRESULT WINAPI GetGenericParamConstraintProps(uint32_t gpc, uint32_t *ptGenericParam, uint32_t *ptkConstraintType) = 0;
+    virtual HRESULT WINAPI GetPEKind(DWORD *pdwPEKind, DWORD *pdwMachine) = 0;
+    virtual HRESULT WINAPI GetVersionString(WCHAR *pwzBuf, DWORD ccBufSize, DWORD *pccBufSize) = 0;
+    virtual HRESULT WINAPI EnumMethodSpecs(void **phEnum, uint32_t tk, uint32_t *rMethodSpecs, ULONG cMax, ULONG *pcMethodSpecs) = 0;
+};
+
+struct IMetaDataTables_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetStringHeapSize(ULONG *pcbStrings) = 0;
+    virtual HRESULT WINAPI GetBlobHeapSize(ULONG *pcbBlobs) = 0;
+    virtual HRESULT WINAPI GetGuidHeapSize(ULONG *pcbGuids) = 0;
+    virtual HRESULT WINAPI GetUserStringHeapSize(ULONG *pcbBlobs) = 0;
+    virtual HRESULT WINAPI GetNumTables(ULONG *pcTables) = 0;
+    virtual HRESULT WINAPI GetTableIndex(ULONG token, ULONG *pixTbl) = 0;
+    virtual HRESULT WINAPI GetTableInfo(ULONG ixTbl, ULONG *pcbRow, ULONG *pcRows, ULONG *pcCols, ULONG *piKey, const char **ppName) = 0;
+    virtual HRESULT WINAPI GetColumnInfo(ULONG ixTbl, ULONG ixCol, ULONG *poCol, ULONG *pcbCol, ULONG *pType, const char **ppName) = 0;
+    virtual HRESULT WINAPI GetCodedTokenInfo(ULONG ixCdTkn, ULONG *pcTokens, const ULONG **ppTokens, const char **ppName) = 0;
+    virtual HRESULT WINAPI GetRow(ULONG ixTbl, ULONG rid, const uint8_t **ppRow) = 0;
+    virtual HRESULT WINAPI GetColumn(ULONG ixTbl, ULONG ixCol, ULONG rid, ULONG *pVal) = 0;
+    virtual HRESULT WINAPI GetString(ULONG ixString, const char **ppString) = 0;
+    virtual HRESULT WINAPI GetBlob(ULONG ixBlob, ULONG *pcbData, const uint8_t **ppData) = 0;
+    virtual HRESULT WINAPI GetGuid(ULONG ixGuid, const GUID **ppGUID) = 0;
+    virtual HRESULT WINAPI GetUserString(ULONG ixUserString, ULONG *pcbData, const uint8_t **ppData) = 0;
+    virtual HRESULT WINAPI GetNextString(ULONG ixString, ULONG *pNext) = 0;
+    virtual HRESULT WINAPI GetNextBlob(ULONG ixBlob, ULONG *pNext) = 0;
+    virtual HRESULT WINAPI GetNextGuid(ULONG ixGuid, ULONG *pNext) = 0;
+    virtual HRESULT WINAPI GetNextUserString(ULONG ixUserString, ULONG *pNext) = 0;
+};
+
 struct IMetaDataDispenserEx_ : tt::IUnknown {
     virtual HRESULT WINAPI DefineScope(const GUID &rclsid, DWORD dwCreateFlags, const GUID &riid, tt::IUnknown **ppIUnk) = 0;
     virtual HRESULT WINAPI OpenScope(const WCHAR *szScope, DWORD dwOpenFlags, const GUID &riid, tt::IUnknown **ppIUnk) = 0;
@@ -205,6 +239,8 @@ using tt_com_sat::ITransactionDispenser_;
 using tt_com_sat::IHolder_;
 using tt_com_sat::IDispenserManager_;
 using tt_com_sat::IMetaDataImport_;
+using tt_com_sat::IMetaDataImport2_;
+using tt_com_sat::IMetaDataTables_;
 using tt_com_sat::IMetaDataDispenserEx_;
 using tt_com_sat::IMarshal_wt_;
 using tt_com_sat::IMapView_PropertySet_wt_;
@@ -2460,30 +2496,458 @@ TT_GUID(CLSID_CorMetaDataDispenser_, 0xE5CB7A31, 0x7512, 0x11D2, 0x89, 0xCE, 0x0
 TT_GUID(IID_IMetaDataDispenser_,     0x809C652E, 0x7396, 0x11D2, 0x97, 0x71, 0x00, 0xA0, 0xC9, 0xB4, 0xD5, 0x0C);
 TT_GUID(IID_IMetaDataDispenserEx_,   0x31BCFCE2, 0xDAFB, 0x11D2, 0x9F, 0x81, 0x00, 0xC0, 0x4F, 0x79, 0xA0, 0xA3);
 TT_GUID(IID_IMetaDataImport_,        0x7DAC8207, 0xD3AE, 0x4C75, 0x9B, 0x67, 0x92, 0x80, 0x1A, 0x49, 0x7D, 0x44);
+TT_GUID(IID_IMetaDataImport2_,       0xFCE5EFA0, 0x8BBA, 0x4F8E, 0xA0, 0x36, 0x8F, 0x20, 0x22, 0xB0, 0x84, 0x66);
+TT_GUID(IID_IMetaDataTables_,        0xD8F579AB, 0x402D, 0x4B8E, 0x82, 0xD9, 0x5D, 0x63, 0xB1, 0x06, 0x5C, 0x68);
 
-constexpr HRESULT CLDB_E_FILE_CORRUPT_     = (HRESULT)0x80131107;
+constexpr HRESULT CLDB_E_NO_DATA_          = (HRESULT)0x8013110B;
+constexpr HRESULT CLDB_E_FILE_CORRUPT_     = (HRESULT)0x8013110E;
 constexpr HRESULT CLDB_E_RECORD_NOTFOUND_  = (HRESULT)0x80131130;
 constexpr size_t  ROMD_MAX_SCOPE_BYTES     = 64u << 20;
 
-struct MetaDataImportImpl final : IMetaDataImport_ {
+/* ECMA-335 II.22 metadata tables & streams parser (strictly bounds-checked) */
+namespace romd_ecma {
+
+constexpr ULONG kNumTables = 45;
+constexpr ULONG kUSHORT = 97, kULONG = 99, kBYTE = 100, kSTRING = 101, kGUID = 102, kBLOB = 103;
+constexpr ULONG kCT_TypeDefOrRef = 64, kCT_HasConstant = 65, kCT_HasCustomAttribute = 66, kCT_HasFieldMarshal = 67;
+constexpr ULONG kCT_HasDeclSecurity = 68, kCT_MemberRefParent = 69, kCT_HasSemantics = 70, kCT_MethodDefOrRef = 71;
+constexpr ULONG kCT_MemberForwarded = 72, kCT_Implementation = 73, kCT_CustomAttributeType = 74;
+constexpr ULONG kCT_ResolutionScope = 75, kCT_TypeOrMethodDef = 76;
+
+struct ColDef { ULONG type; const char *name; };
+struct TblSchema { const char *name; ULONG key; ULONG ncols; ColDef cols[9]; };
+
+static const TblSchema kSchemas[kNumTables] = {
+    { "Module", 0xFFFFFFFFu, 5, { {kUSHORT,"Generation"}, {kSTRING,"Name"}, {kGUID,"Mvid"}, {kGUID,"EncId"}, {kGUID,"EncBaseId"} } },
+    { "TypeRef", 0xFFFFFFFFu, 3, { {kCT_ResolutionScope,"ResolutionScope"}, {kSTRING,"Name"}, {kSTRING,"Namespace"} } },
+    { "TypeDef", 0xFFFFFFFFu, 6, { {kULONG,"Flags"}, {kSTRING,"Name"}, {kSTRING,"Namespace"}, {kCT_TypeDefOrRef,"Extends"}, {4,"FieldList"}, {6,"MethodList"} } },
+    { "FieldPtr", 0xFFFFFFFFu, 1, { {4,"Field"} } },
+    { "Field", 0xFFFFFFFFu, 3, { {kUSHORT,"Flags"}, {kSTRING,"Name"}, {kBLOB,"Signature"} } },
+    { "MethodPtr", 0xFFFFFFFFu, 1, { {6,"Method"} } },
+    { "Method", 0xFFFFFFFFu, 6, { {kULONG,"RVA"}, {kUSHORT,"ImplFlags"}, {kUSHORT,"Flags"}, {kSTRING,"Name"}, {kBLOB,"Signature"}, {8,"ParamList"} } },
+    { "ParamPtr", 0xFFFFFFFFu, 1, { {8,"Param"} } },
+    { "Param", 0xFFFFFFFFu, 3, { {kUSHORT,"Flags"}, {kUSHORT,"Sequence"}, {kSTRING,"Name"} } },
+    { "InterfaceImpl", 0, 2, { {2,"Class"}, {kCT_TypeDefOrRef,"Interface"} } },
+    { "MemberRef", 0xFFFFFFFFu, 3, { {kCT_MemberRefParent,"Class"}, {kSTRING,"Name"}, {kBLOB,"Signature"} } },
+    { "Constant", 1, 3, { {kBYTE,"Type"}, {kCT_HasConstant,"Parent"}, {kBLOB,"Value"} } },
+    { "CustomAttribute", 0, 3, { {kCT_HasCustomAttribute,"Parent"}, {kCT_CustomAttributeType,"Type"}, {kBLOB,"Value"} } },
+    { "FieldMarshal", 0, 2, { {kCT_HasFieldMarshal,"Parent"}, {kBLOB,"NativeType"} } },
+    { "DeclSecurity", 1, 3, { {kUSHORT,"Action"}, {kCT_HasDeclSecurity,"Parent"}, {kBLOB,"PermissionSet"} } },
+    { "ClassLayout", 2, 3, { {kUSHORT,"PackingSize"}, {kULONG,"ClassSize"}, {2,"Parent"} } },
+    { "FieldLayout", 1, 2, { {kULONG,"OffSet"}, {4,"Field"} } },
+    { "StandAloneSig", 0xFFFFFFFFu, 1, { {kBLOB,"Signature"} } },
+    { "EventMap", 0xFFFFFFFFu, 2, { {2,"Parent"}, {20,"EventList"} } },
+    { "EventPtr", 0xFFFFFFFFu, 1, { {20,"Event"} } },
+    { "Event", 0xFFFFFFFFu, 3, { {kUSHORT,"EventFlags"}, {kSTRING,"Name"}, {kCT_TypeDefOrRef,"EventType"} } },
+    { "PropertyMap", 0xFFFFFFFFu, 2, { {2,"Parent"}, {23,"PropertyList"} } },
+    { "PropertyPtr", 0xFFFFFFFFu, 1, { {23,"Property"} } },
+    { "Property", 0xFFFFFFFFu, 3, { {kUSHORT,"PropFlags"}, {kSTRING,"Name"}, {kBLOB,"Type"} } },
+    { "MethodSemantics", 2, 3, { {kUSHORT,"Semantic"}, {6,"Method"}, {kCT_HasSemantics,"Association"} } },
+    { "MethodImpl", 0, 3, { {2,"Class"}, {kCT_MethodDefOrRef,"MethodBody"}, {kCT_MethodDefOrRef,"MethodDeclaration"} } },
+    { "ModuleRef", 0xFFFFFFFFu, 1, { {kSTRING,"Name"} } },
+    { "TypeSpec", 0xFFFFFFFFu, 1, { {kBLOB,"Signature"} } },
+    { "ImplMap", 1, 4, { {kUSHORT,"MappingFlags"}, {kCT_MemberForwarded,"MemberForwarded"}, {kSTRING,"ImportName"}, {26,"ImportScope"} } },
+    { "FieldRVA", 1, 2, { {kULONG,"RVA"}, {4,"Field"} } },
+    { "ENCLog", 0xFFFFFFFFu, 2, { {kULONG,"Token"}, {kULONG,"FuncCode"} } },
+    { "ENCMap", 0xFFFFFFFFu, 1, { {kULONG,"Token"} } },
+    { "Assembly", 0xFFFFFFFFu, 9, { {kULONG,"HashAlgId"}, {kUSHORT,"MajorVersion"}, {kUSHORT,"MinorVersion"}, {kUSHORT,"BuildNumber"}, {kUSHORT,"RevisionNumber"}, {kULONG,"Flags"}, {kBLOB,"PublicKey"}, {kSTRING,"Name"}, {kSTRING,"Locale"} } },
+    { "AssemblyProcessor", 0xFFFFFFFFu, 1, { {kULONG,"Processor"} } },
+    { "AssemblyOS", 0xFFFFFFFFu, 3, { {kULONG,"OSPlatformId"}, {kULONG,"OSMajorVersion"}, {kULONG,"OSMinorVersion"} } },
+    { "AssemblyRef", 0xFFFFFFFFu, 9, { {kUSHORT,"MajorVersion"}, {kUSHORT,"MinorVersion"}, {kUSHORT,"BuildNumber"}, {kUSHORT,"RevisionNumber"}, {kULONG,"Flags"}, {kBLOB,"PublicKeyOrToken"}, {kSTRING,"Name"}, {kSTRING,"Locale"}, {kBLOB,"HashValue"} } },
+    { "AssemblyRefProcessor", 0xFFFFFFFFu, 2, { {kULONG,"Processor"}, {35,"AssemblyRef"} } },
+    { "AssemblyRefOS", 0xFFFFFFFFu, 4, { {kULONG,"OSPlatformId"}, {kULONG,"OSMajorVersion"}, {kULONG,"OSMinorVersion"}, {35,"AssemblyRef"} } },
+    { "File", 0xFFFFFFFFu, 3, { {kULONG,"Flags"}, {kSTRING,"Name"}, {kBLOB,"HashValue"} } },
+    { "ExportedType", 0xFFFFFFFFu, 5, { {kULONG,"Flags"}, {kULONG,"TypeDefId"}, {kSTRING,"TypeName"}, {kSTRING,"TypeNamespace"}, {kCT_Implementation,"Implementation"} } },
+    { "ManifestResource", 0xFFFFFFFFu, 4, { {kULONG,"Offset"}, {kULONG,"Flags"}, {kSTRING,"Name"}, {kCT_Implementation,"Implementation"} } },
+    { "NestedClass", 0, 2, { {2,"NestedClass"}, {2,"EnclosingClass"} } },
+    { "GenericParam", 2, 4, { {kUSHORT,"Number"}, {kUSHORT,"Flags"}, {kCT_TypeOrMethodDef,"Owner"}, {kSTRING,"Name"} } },
+    { "MethodSpec", 0xFFFFFFFFu, 2, { {kCT_MethodDefOrRef,"Method"}, {kBLOB,"Instantiation"} } },
+    { "GenericParamConstraint", 0, 2, { {42,"Owner"}, {kCT_TypeDefOrRef,"Constraint"} } },
+};
+
+static inline uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline uint64_t rd64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+
+static bool decode_compressed_uint(const uint8_t *base, size_t size, size_t pos, uint32_t *val, size_t *consumed)
+{
+    if (pos >= size) return false;
+    uint8_t b0 = base[pos];
+    if ((b0 & 0x80u) == 0) { *val = b0; *consumed = 1; return true; }
+    if ((b0 & 0xC0u) == 0x80u) {
+        if (pos + 2 > size) return false;
+        *val = (((uint32_t)(b0 & 0x3Fu)) << 8) | base[pos + 1];
+        *consumed = 2;
+        return true;
+    }
+    if ((b0 & 0xE0u) == 0xC0u) {
+        if (pos + 4 > size) return false;
+        *val = (((uint32_t)(b0 & 0x1Fu)) << 24) | ((uint32_t)base[pos + 1] << 16) |
+               ((uint32_t)base[pos + 2] << 8) | base[pos + 3];
+        *consumed = 4;
+        return true;
+    }
+    return false;
+}
+
+struct ParsedMeta {
+    bool valid = false;
+    const uint8_t *str_heap = nullptr; size_t str_size = 0;
+    const uint8_t *blob_heap = nullptr; size_t blob_size = 0;
+    const uint8_t *guid_heap = nullptr; size_t guid_size = 0;
+    const uint8_t *us_heap = nullptr; size_t us_size = 0;
+    uint8_t heap_sizes = 0;
+    ULONG rows[kNumTables] = {};
+    ULONG row_size[kNumTables] = {};
+    const uint8_t *tbl_data[kNumTables] = {};
+    ULONG col_off[kNumTables][9] = {};
+    ULONG col_sz[kNumTables][9] = {};
+
+    ULONG coded_size(ULONG ct) const
+    {
+        static const struct { ULONG bits; ULONG cnt; ULONG tbls[22]; } kCT[] = {
+            { 2, 3,  { 2, 1, 27 } },                                                 /* TypeDefOrRef */
+            { 2, 3,  { 4, 8, 23 } },                                                 /* HasConstant */
+            { 5, 22, { 6, 4, 1, 2, 8, 9, 10, 0, 14, 23, 20, 17, 26, 27, 32, 35, 38, 39, 40, 42, 44, 43 } }, /* HasCustomAttribute */
+            { 1, 2,  { 4, 8 } },                                                     /* HasFieldMarshal */
+            { 2, 3,  { 2, 6, 32 } },                                                 /* HasDeclSecurity */
+            { 3, 5,  { 2, 1, 26, 6, 27 } },                                          /* MemberRefParent */
+            { 1, 2,  { 20, 23 } },                                                   /* HasSemantics */
+            { 1, 2,  { 6, 10 } },                                                    /* MethodDefOrRef */
+            { 1, 2,  { 4, 6 } },                                                     /* MemberForwarded */
+            { 2, 3,  { 38, 35, 39 } },                                               /* Implementation */
+            { 3, 2,  { 6, 10 } },                                                    /* CustomAttributeType */
+            { 2, 4,  { 0, 26, 35, 1 } },                                             /* ResolutionScope */
+            { 1, 2,  { 2, 6 } },                                                     /* TypeOrMethodDef */
+        };
+        if (ct < 64 || ct > 76) return 2;
+        const auto &def = kCT[ct - 64];
+        ULONG limit = 1u << (16 - def.bits);
+        for (ULONG i = 0; i < def.cnt; ++i)
+            if (def.tbls[i] < kNumTables && rows[def.tbls[i]] >= limit) return 4;
+        return 2;
+    }
+
+    static bool rva_to_off(const uint8_t *img, size_t sz, uint32_t sec_off, uint16_t nsec, uint32_t rva, size_t *out_off)
+    {
+        for (uint16_t i = 0; i < nsec; ++i) {
+            size_t sh = 0;
+            if (!tt::checked_add((size_t)sec_off, (size_t)i * 40u, &sh) || sh + 40u > sz) return false;
+            uint32_t vsz = rd32(img + sh + 8);
+            uint32_t va  = rd32(img + sh + 12);
+            uint32_t rsz = rd32(img + sh + 16);
+            uint32_t rpt = rd32(img + sh + 20);
+            uint32_t span = vsz > rsz ? vsz : rsz;
+            if (rva >= va && rva - va < span) {
+                size_t delta = rva - va;
+                if (delta >= rsz) return false;
+                return tt::checked_add((size_t)rpt, delta, out_off) && *out_off < sz;
+            }
+        }
+        return false;
+    }
+
+    bool parse(const uint8_t *img, size_t sz)
+    {
+        if (!img || sz < 16) return false;
+        size_t md_off = 0, md_sz = sz;
+        if (rd32(img) != 0x424A5342u) { /* Not raw BSJB -> parse PE + CLR header */
+            if (sz < 0x40 || img[0] != 'M' || img[1] != 'Z') return false;
+            uint32_t pe_off = rd32(img + 0x3C);
+            size_t pe_end = 0;
+            if (!tt::checked_add((size_t)pe_off, 24u, &pe_end) || pe_end > sz) return false;
+            if (rd32(img + pe_off) != 0x00004550u) return false;
+            uint16_t nsec = rd16(img + pe_off + 6);
+            uint16_t opt_sz = rd16(img + pe_off + 20);
+            size_t opt_off = pe_off + 24u;
+            size_t sec_off = 0;
+            if (!tt::checked_add(opt_off, (size_t)opt_sz, &sec_off) || sec_off > sz || opt_sz < 2) return false;
+            uint16_t magic = rd16(img + opt_off);
+            size_t dd_rel = (magic == 0x10Bu) ? 96u : (magic == 0x20Bu) ? 112u : 0;
+            if (!dd_rel || dd_rel + 15u * 8u > opt_sz) return false;
+            uint32_t num_rva = rd32(img + opt_off + dd_rel - 4);
+            if (num_rva <= 14) return false;
+            uint32_t cor_rva = rd32(img + opt_off + dd_rel + 14u * 8u);
+            uint32_t cor_sz  = rd32(img + opt_off + dd_rel + 14u * 8u + 4u);
+            if (!cor_rva || cor_sz < 16) return false;
+            size_t cor_off = 0;
+            if (!rva_to_off(img, sz, (uint32_t)sec_off, nsec, cor_rva, &cor_off) || cor_off + 16u > sz) return false;
+            uint32_t meta_rva = rd32(img + cor_off + 8);
+            uint32_t meta_sz  = rd32(img + cor_off + 12);
+            if (!meta_rva || meta_sz < 16) return false;
+            if (!rva_to_off(img, sz, (uint32_t)sec_off, nsec, meta_rva, &md_off)) return false;
+            size_t md_end = 0;
+            if (!tt::checked_add(md_off, (size_t)meta_sz, &md_end) || md_end > sz) return false;
+            md_sz = meta_sz;
+        }
+        const uint8_t *md = img + md_off;
+        if (md_sz < 16 || rd32(md) != 0x424A5342u) return false;
+        uint32_t ver_len = rd32(md + 12);
+        size_t pos = 0;
+        if (!tt::checked_add((size_t)16u, (size_t)ver_len, &pos)) return false;
+        pos = (pos + 3u) & ~size_t(3u);
+        if (pos + 4u > md_sz) return false;
+        uint16_t nstreams = rd16(md + pos + 2);
+        pos += 4u;
+        const uint8_t *tbl_stream = nullptr;
+        size_t tbl_stream_sz = 0;
+        for (uint16_t i = 0; i < nstreams; ++i) {
+            if (pos + 8u > md_sz) return false;
+            uint32_t soff = rd32(md + pos);
+            uint32_t ssz  = rd32(md + pos + 4);
+            pos += 8u;
+            size_t nstart = pos;
+            while (pos < md_sz && md[pos] != 0) pos++;
+            if (pos >= md_sz) return false;
+            const char *sname = (const char *)(md + nstart);
+            pos++;
+            pos = (pos + 3u) & ~size_t(3u);
+            size_t send = 0;
+            if (!tt::checked_add((size_t)soff, (size_t)ssz, &send) || send > md_sz) return false;
+            if (strcmp(sname, "#~") == 0 || strcmp(sname, "#-") == 0) { tbl_stream = md + soff; tbl_stream_sz = ssz; }
+            else if (strcmp(sname, "#Strings") == 0) { str_heap = md + soff; str_size = ssz; }
+            else if (strcmp(sname, "#Blob") == 0)    { blob_heap = md + soff; blob_size = ssz; }
+            else if (strcmp(sname, "#GUID") == 0)    { guid_heap = md + soff; guid_size = ssz; }
+            else if (strcmp(sname, "#US") == 0)      { us_heap = md + soff; us_size = ssz; }
+        }
+        if (!tbl_stream || tbl_stream_sz < 24u) return false;
+        heap_sizes = tbl_stream[6];
+        uint64_t valid_mask = rd64(tbl_stream + 8);
+        size_t tpos = 24u;
+        for (ULONG t = 0; t < 64; ++t) {
+            if (valid_mask & (1ULL << t)) {
+                if (tpos + 4u > tbl_stream_sz) return false;
+                uint32_t rc = rd32(tbl_stream + tpos);
+                tpos += 4u;
+                if (t < kNumTables) rows[t] = rc;
+            }
+        }
+        for (ULONG t = 0; t < kNumTables; ++t) {
+            ULONG off = 0;
+            for (ULONG c = 0; c < kSchemas[t].ncols; ++c) {
+                ULONG ty = kSchemas[t].cols[c].type;
+                ULONG csz = 2;
+                if (ty == kULONG) csz = 4;
+                else if (ty == kUSHORT) csz = 2;
+                else if (ty == kBYTE) csz = 2; /* Constant.Type is 1 byte + 1 byte padding = 2 bytes in #~ */
+                else if (ty == kSTRING) csz = (heap_sizes & 1u) ? 4 : 2;
+                else if (ty == kGUID)   csz = (heap_sizes & 2u) ? 4 : 2;
+                else if (ty == kBLOB)   csz = (heap_sizes & 4u) ? 4 : 2;
+                else if (ty >= 64 && ty <= 76) csz = coded_size(ty);
+                else if (ty < kNumTables) csz = (rows[ty] >= 65536u) ? 4 : 2;
+                col_off[t][c] = off;
+                col_sz[t][c] = (ty == kBYTE) ? 1 : csz;
+                off += csz;
+            }
+            row_size[t] = off;
+            size_t tbl_bytes = 0;
+            if (!tt::checked_mul((size_t)rows[t], (size_t)row_size[t], &tbl_bytes)) return false;
+            size_t tbl_end = 0;
+            if (!tt::checked_add(tpos, tbl_bytes, &tbl_end) || tbl_end > tbl_stream_sz) return false;
+            tbl_data[t] = rows[t] ? (tbl_stream + tpos) : nullptr;
+            tpos = tbl_end;
+        }
+        valid = true;
+        return true;
+    }
+};
+
+} // namespace romd_ecma
+
+struct MetaDataImportImpl final : IMetaDataImport2_ {
     LONG refs = 1;
     uint8_t *image = nullptr;
     size_t image_size = 0;
     std::basic_string<WCHAR> scope_name;
     GUID mvid = {};
+    romd_ecma::ParsedMeta meta;
+
+    struct TablesTearOff final : IMetaDataTables_ {
+        MetaDataImportImpl *outer;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetStringHeapSize(ULONG *pcb) override { if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER; *pcb = (ULONG)outer->meta.str_size; return S_OK; }
+        HRESULT WINAPI GetBlobHeapSize(ULONG *pcb) override { if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER; *pcb = (ULONG)outer->meta.blob_size; return S_OK; }
+        HRESULT WINAPI GetGuidHeapSize(ULONG *pcb) override { if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER; *pcb = (ULONG)outer->meta.guid_size; return S_OK; }
+        HRESULT WINAPI GetUserStringHeapSize(ULONG *pcb) override { if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER; *pcb = (ULONG)outer->meta.us_size; return S_OK; }
+        HRESULT WINAPI GetNumTables(ULONG *pc) override { if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = romd_ecma::kNumTables; return S_OK; }
+        HRESULT WINAPI GetTableIndex(ULONG token, ULONG *pix) override
+        {
+            if (!pix || !tt_mem_writable(pix, sizeof(*pix))) return E_POINTER;
+            ULONG idx = (token >> 24) & 0xFFu;
+            if (idx >= romd_ecma::kNumTables) return E_INVALIDARG;
+            *pix = idx;
+            return S_OK;
+        }
+        HRESULT WINAPI GetTableInfo(ULONG ix, ULONG *pcbRow, ULONG *pcRows, ULONG *pcCols, ULONG *piKey, const char **ppName) override
+        {
+            if (ix >= romd_ecma::kNumTables) return E_INVALIDARG;
+            if (pcbRow) { if (!tt_mem_writable(pcbRow, sizeof(*pcbRow))) return E_POINTER; *pcbRow = outer->meta.row_size[ix]; }
+            if (pcRows) { if (!tt_mem_writable(pcRows, sizeof(*pcRows))) return E_POINTER; *pcRows = outer->meta.rows[ix]; }
+            if (pcCols) { if (!tt_mem_writable(pcCols, sizeof(*pcCols))) return E_POINTER; *pcCols = romd_ecma::kSchemas[ix].ncols; }
+            if (piKey)  { if (!tt_mem_writable(piKey, sizeof(*piKey))) return E_POINTER; *piKey = romd_ecma::kSchemas[ix].key; }
+            if (ppName) { if (!tt_mem_writable(ppName, sizeof(*ppName))) return E_POINTER; *ppName = romd_ecma::kSchemas[ix].name; }
+            return S_OK;
+        }
+        HRESULT WINAPI GetColumnInfo(ULONG ixTbl, ULONG ixCol, ULONG *poCol, ULONG *pcbCol, ULONG *pType, const char **ppName) override
+        {
+            if (ixTbl >= romd_ecma::kNumTables || ixCol >= romd_ecma::kSchemas[ixTbl].ncols) return E_INVALIDARG;
+            if (poCol)  { if (!tt_mem_writable(poCol, sizeof(*poCol))) return E_POINTER; *poCol = outer->meta.col_off[ixTbl][ixCol]; }
+            if (pcbCol) { if (!tt_mem_writable(pcbCol, sizeof(*pcbCol))) return E_POINTER; *pcbCol = outer->meta.col_sz[ixTbl][ixCol]; }
+            if (pType)  { if (!tt_mem_writable(pType, sizeof(*pType))) return E_POINTER; *pType = romd_ecma::kSchemas[ixTbl].cols[ixCol].type; }
+            if (ppName) { if (!tt_mem_writable(ppName, sizeof(*ppName))) return E_POINTER; *ppName = romd_ecma::kSchemas[ixTbl].cols[ixCol].name; }
+            return S_OK;
+        }
+        HRESULT WINAPI GetCodedTokenInfo(ULONG, ULONG *pcTokens, const ULONG **ppTokens, const char **ppName) override
+        {
+            if (pcTokens) *pcTokens = 0;
+            if (ppTokens) *ppTokens = nullptr;
+            if (ppName) *ppName = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI GetRow(ULONG ixTbl, ULONG rid, const uint8_t **ppRow) override
+        {
+            if (!ppRow || !tt_mem_writable(ppRow, sizeof(*ppRow))) return E_POINTER;
+            *ppRow = nullptr;
+            if (ixTbl >= romd_ecma::kNumTables || rid == 0 || rid > outer->meta.rows[ixTbl] || !outer->meta.tbl_data[ixTbl])
+                return E_INVALIDARG;
+            *ppRow = outer->meta.tbl_data[ixTbl] + (size_t)(rid - 1) * outer->meta.row_size[ixTbl];
+            return S_OK;
+        }
+        HRESULT WINAPI GetColumn(ULONG ixTbl, ULONG ixCol, ULONG rid, ULONG *pVal) override
+        {
+            if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
+            *pVal = 0;
+            if (ixTbl >= romd_ecma::kNumTables || ixCol >= romd_ecma::kSchemas[ixTbl].ncols ||
+                rid == 0 || rid > outer->meta.rows[ixTbl] || !outer->meta.tbl_data[ixTbl])
+                return E_INVALIDARG;
+            const uint8_t *row = outer->meta.tbl_data[ixTbl] + (size_t)(rid - 1) * outer->meta.row_size[ixTbl];
+            ULONG off = outer->meta.col_off[ixTbl][ixCol];
+            ULONG csz = outer->meta.col_sz[ixTbl][ixCol];
+            if (csz == 1) *pVal = row[off];
+            else if (csz == 2) *pVal = romd_ecma::rd16(row + off);
+            else if (csz == 4) *pVal = romd_ecma::rd32(row + off);
+            else return E_INVALIDARG;
+            return S_OK;
+        }
+        HRESULT WINAPI GetString(ULONG ix, const char **ppStr) override
+        {
+            if (!ppStr || !tt_mem_writable(ppStr, sizeof(*ppStr))) return E_POINTER;
+            *ppStr = nullptr;
+            if (!outer->meta.str_heap || ix >= outer->meta.str_size) return CLDB_E_RECORD_NOTFOUND_;
+            const uint8_t *p = outer->meta.str_heap + ix;
+            if (!memchr(p, 0, outer->meta.str_size - ix)) return CLDB_E_FILE_CORRUPT_;
+            *ppStr = (const char *)p;
+            return S_OK;
+        }
+        HRESULT WINAPI GetBlob(ULONG ix, ULONG *pcb, const uint8_t **ppData) override
+        {
+            if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb)) || !ppData || !tt_mem_writable(ppData, sizeof(*ppData))) return E_POINTER;
+            *pcb = 0; *ppData = nullptr;
+            if (!outer->meta.blob_heap || ix >= outer->meta.blob_size) return CLDB_E_RECORD_NOTFOUND_;
+            uint32_t blen = 0; size_t c = 0;
+            if (!romd_ecma::decode_compressed_uint(outer->meta.blob_heap, outer->meta.blob_size, ix, &blen, &c)) return CLDB_E_FILE_CORRUPT_;
+            size_t end = 0;
+            if (!tt::checked_add((size_t)ix + c, (size_t)blen, &end) || end > outer->meta.blob_size) return CLDB_E_FILE_CORRUPT_;
+            *pcb = blen;
+            *ppData = outer->meta.blob_heap + ix + c;
+            return S_OK;
+        }
+        HRESULT WINAPI GetGuid(ULONG ix, const GUID **ppGuid) override
+        {
+            if (!ppGuid || !tt_mem_writable(ppGuid, sizeof(*ppGuid))) return E_POINTER;
+            *ppGuid = nullptr;
+            if (!outer->meta.guid_heap || ix == 0) return E_INVALIDARG;
+            size_t off = 0, end = 0;
+            if (!tt::checked_mul((size_t)(ix - 1), sizeof(GUID), &off) ||
+                !tt::checked_add(off, sizeof(GUID), &end) || end > outer->meta.guid_size)
+                return CLDB_E_RECORD_NOTFOUND_;
+            *ppGuid = (const GUID *)(outer->meta.guid_heap + off);
+            return S_OK;
+        }
+        HRESULT WINAPI GetUserString(ULONG ix, ULONG *pcb, const uint8_t **ppData) override
+        {
+            if (!pcb || !tt_mem_writable(pcb, sizeof(*pcb)) || !ppData || !tt_mem_writable(ppData, sizeof(*ppData))) return E_POINTER;
+            *pcb = 0; *ppData = nullptr;
+            if (!outer->meta.us_heap || ix >= outer->meta.us_size) return CLDB_E_RECORD_NOTFOUND_;
+            uint32_t blen = 0; size_t c = 0;
+            if (!romd_ecma::decode_compressed_uint(outer->meta.us_heap, outer->meta.us_size, ix, &blen, &c)) return CLDB_E_FILE_CORRUPT_;
+            size_t end = 0;
+            if (!tt::checked_add((size_t)ix + c, (size_t)blen, &end) || end > outer->meta.us_size) return CLDB_E_FILE_CORRUPT_;
+            *pcb = blen;
+            *ppData = outer->meta.us_heap + ix + c;
+            return S_OK;
+        }
+        HRESULT WINAPI GetNextString(ULONG ix, ULONG *pNext) override
+        {
+            if (!pNext || !tt_mem_writable(pNext, sizeof(*pNext))) return E_POINTER;
+            *pNext = 0;
+            if (!outer->meta.str_heap || ix >= outer->meta.str_size) return S_FALSE;
+            const uint8_t *z = (const uint8_t *)memchr(outer->meta.str_heap + ix, 0, outer->meta.str_size - ix);
+            if (!z) return S_FALSE;
+            size_t nxt = (size_t)(z - outer->meta.str_heap) + 1;
+            if (nxt >= outer->meta.str_size) return S_FALSE;
+            *pNext = (ULONG)nxt;
+            return S_OK;
+        }
+        HRESULT WINAPI GetNextBlob(ULONG ix, ULONG *pNext) override
+        {
+            if (!pNext || !tt_mem_writable(pNext, sizeof(*pNext))) return E_POINTER;
+            *pNext = 0;
+            if (!outer->meta.blob_heap || ix >= outer->meta.blob_size) return S_FALSE;
+            uint32_t blen = 0; size_t c = 0;
+            if (!romd_ecma::decode_compressed_uint(outer->meta.blob_heap, outer->meta.blob_size, ix, &blen, &c)) return S_FALSE;
+            size_t nxt = 0;
+            if (!tt::checked_add((size_t)ix + c, (size_t)blen, &nxt) || nxt >= outer->meta.blob_size) return S_FALSE;
+            *pNext = (ULONG)nxt;
+            return S_OK;
+        }
+        HRESULT WINAPI GetNextGuid(ULONG ix, ULONG *pNext) override
+        {
+            if (!pNext || !tt_mem_writable(pNext, sizeof(*pNext))) return E_POINTER;
+            *pNext = 0;
+            if (!outer->meta.guid_heap || (size_t)ix * sizeof(GUID) >= outer->meta.guid_size) return S_FALSE;
+            *pNext = ix + 1;
+            return S_OK;
+        }
+        HRESULT WINAPI GetNextUserString(ULONG ix, ULONG *pNext) override
+        {
+            if (!pNext || !tt_mem_writable(pNext, sizeof(*pNext))) return E_POINTER;
+            *pNext = 0;
+            if (!outer->meta.us_heap || ix >= outer->meta.us_size) return S_FALSE;
+            uint32_t blen = 0; size_t c = 0;
+            if (!romd_ecma::decode_compressed_uint(outer->meta.us_heap, outer->meta.us_size, ix, &blen, &c)) return S_FALSE;
+            size_t nxt = 0;
+            if (!tt::checked_add((size_t)ix + c, (size_t)blen, &nxt) || nxt >= outer->meta.us_size) return S_FALSE;
+            *pNext = (ULONG)nxt;
+            return S_OK;
+        }
+    };
+    TablesTearOff tables_;
 
     MetaDataImportImpl()
     {
         static const WCHAR def_name[] = { 'T','i','t','a','n','i','a','S','c','o','p','e',0 };
         scope_name = def_name;
+        tables_.outer = this;
     }
     ~MetaDataImportImpl() { free(image); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IMetaDataImport_) { AddRef(); *out = static_cast<IMetaDataImport_ *>(this); return S_OK; }
-        *out = nullptr; return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(*piid))) return E_INVALIDARG;
+        GUID id = *piid;
+        if (id == IID_IUnknown || id == IID_IMetaDataImport_ || id == IID_IMetaDataImport2_) {
+            AddRef(); *out = static_cast<IMetaDataImport2_ *>(this); return S_OK;
+        }
+        if (id == IID_IMetaDataTables_) {
+            AddRef(); *out = static_cast<IMetaDataTables_ *>(&tables_); return S_OK;
+        }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2581,6 +3045,31 @@ struct MetaDataImportImpl final : IMetaDataImport_ {
     HRESULT WINAPI GetNestedClassProps(uint32_t, uint32_t *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
     HRESULT WINAPI GetNativeCallConvFromSig(const void *, ULONG, ULONG *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
     HRESULT WINAPI IsGlobal(uint32_t, int *pbGlobal) override { if (pbGlobal) *pbGlobal = 0; return S_OK; }
+    /* IMetaDataImport2 */
+    HRESULT WINAPI EnumGenericParams(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
+    HRESULT WINAPI GetGenericParamProps(uint32_t, ULONG *, DWORD *, uint32_t *, DWORD *, WCHAR *, ULONG, ULONG *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI GetMethodSpecProps(uint32_t, uint32_t *, const uint8_t **, ULONG *p) override { if (p) *p = 0; return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI EnumGenericParamConstraints(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
+    HRESULT WINAPI GetGenericParamConstraintProps(uint32_t, uint32_t *, uint32_t *) override { return CLDB_E_RECORD_NOTFOUND_; }
+    HRESULT WINAPI GetPEKind(DWORD *pdwPEKind, DWORD *pdwMachine) override
+    {
+        if (pdwPEKind) *pdwPEKind = 1 /* peILonly */;
+        if (pdwMachine) *pdwMachine = 0x014Cu;
+        return S_OK;
+    }
+    HRESULT WINAPI GetVersionString(WCHAR *pwzBuf, DWORD ccBufSize, DWORD *pccBufSize) override
+    {
+        static const WCHAR v[] = { 'W','i','n','d','o','w','s','R','u','n','t','i','m','e',' ','1','.','4',0 };
+        DWORD need = (DWORD)tt_wcslen(v) + 1;
+        if (pccBufSize) *pccBufSize = need;
+        if (pwzBuf && ccBufSize > 0) {
+            DWORD copy = (need <= ccBufSize) ? need - 1 : ccBufSize - 1;
+            if (copy) memcpy(pwzBuf, v, copy * sizeof(WCHAR));
+            pwzBuf[copy] = 0;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI EnumMethodSpecs(void **, uint32_t, uint32_t *, ULONG, ULONG *c) override { if (c) *c = 0; return S_FALSE; }
 };
 
 struct RoOptSlot {
@@ -2648,14 +3137,17 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         m->image = buf;
         m->image_size = rd;
         m->scope_name = szScope;
+        if (!m->meta.parse(buf, rd)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
         HRESULT hr = m->QueryInterface(riid, (void **)ppIUnk);
         m->Release();
         return hr;
     }
     HRESULT WINAPI OpenScopeOnMemory(const void *pData, ULONG cbData, DWORD, const GUID &riid, tt::IUnknown **ppIUnk) override
     {
-        if (!pData || !cbData || !ppIUnk) return E_INVALIDARG;
+        if (!ppIUnk || !tt_mem_writable(ppIUnk, sizeof(*ppIUnk))) return E_INVALIDARG;
         *ppIUnk = nullptr;
+        if (!pData) return E_FAIL;
+        if (!cbData) return CLDB_E_NO_DATA_;
         if ((size_t)cbData > ROMD_MAX_SCOPE_BYTES) return CLDB_E_FILE_CORRUPT_;
         if (!tt_mem_readable(pData, (size_t)cbData)) return E_POINTER;
         uint8_t *buf = (uint8_t *)malloc((size_t)cbData);
@@ -2665,6 +3157,7 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
         if (!m) { free(buf); return E_OUTOFMEMORY; }
         m->image = buf;
         m->image_size = (size_t)cbData;
+        if (!m->meta.parse(buf, (size_t)cbData)) { m->Release(); return CLDB_E_FILE_CORRUPT_; }
         HRESULT hr = m->QueryInterface(riid, (void **)ppIUnk);
         m->Release();
         return hr;

@@ -1043,7 +1043,7 @@ static void test_com_satellites(void)
             /* H1: OpenScopeOnMemory rejects huge cbData cleanly */
             IUnknown *imp = NULL;
             BYTE tiny[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
-            CHECK(dv->OpenScopeOnMemory(disp, tiny, 0x10000000u, 0, &IID_MDImp, &imp) == (HRESULT)0x80131107 && imp == NULL, "RoMD OpenScopeOnMemory huge cap");
+            CHECK(dv->OpenScopeOnMemory(disp, tiny, 0x10000000u, 0, &IID_MDImp, &imp) == (HRESULT)0x8013110E && imp == NULL, "RoMD OpenScopeOnMemory huge cap");
 
             /* C3: DefineScope -> call IMetaDataImport slots 9, 10, 11, 61, 64 */
             CHECK(dv->DefineScope(disp, &CLSID_CMD, 0, &IID_MDImp, &imp) == S_OK && imp != NULL, "RoMD DefineScope");
