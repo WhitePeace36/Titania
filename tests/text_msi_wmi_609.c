@@ -25,6 +25,7 @@
 #include <wbemcli.h>
 #include <msi.h>
 #include <msiquery.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -176,6 +177,56 @@ static void test_dwrite(void)
 
 /* ------------------------------------------------------------------ 4-6: RichEdit OLE / TOM */
 
+/* Re-entrant IUnknown for H2 regression tests (replace_range / set_document / InsertObject / EM_SETOLECALLBACK) */
+typedef struct ReEntrantUnk {
+    const IUnknownVtbl *lpVtbl;
+    LONG refs;
+    LONG releases;
+    HWND hwnd;
+    IRichEditOle *reole;
+    int on_addref;   /* 1: re-entrant InsertObject during AddRef */
+    int on_release;  /* 1: WM_SETTEXT during Release, 2: EM_SETOLECALLBACK(0) during Release */
+} ReEntrantUnk;
+
+static HRESULT WINAPI reunk_qi(IUnknown *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (iid && IsEqualGUID(iid, &IID_IUnknown)) { *out = self; self->lpVtbl->AddRef(self); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI reunk_addref(IUnknown *self)
+{
+    ReEntrantUnk *u = (ReEntrantUnk *)self;
+    LONG r = ++u->refs;
+    if (u->on_addref == 1 && u->reole) {
+        u->on_addref = 0;
+        REOBJECT extra;
+        memset(&extra, 0, sizeof(extra));
+        extra.cbStruct = sizeof(extra);
+        extra.cp = 0;
+        extra.dvaspect = DVASPECT_CONTENT;
+        extra.dwUser = 99;
+        u->reole->lpVtbl->InsertObject(u->reole, &extra);
+    }
+    return (ULONG)r;
+}
+static ULONG WINAPI reunk_release(IUnknown *self)
+{
+    ReEntrantUnk *u = (ReEntrantUnk *)self;
+    u->releases++;
+    LONG r = --u->refs;
+    if (u->on_release == 1 && u->hwnd) {
+        u->on_release = 0;
+        SendMessageA(u->hwnd, WM_SETTEXT, 0, (LPARAM)"reentered");
+    } else if (u->on_release == 2 && u->hwnd) {
+        u->on_release = 0;
+        SendMessageA(u->hwnd, EM_SETOLECALLBACK, 0, 0);
+    }
+    return (ULONG)r;
+}
+static const IUnknownVtbl g_reunk_vtbl = { reunk_qi, reunk_addref, reunk_release };
+
 static void test_richedit(void)
 {
     HMODULE hm = LoadLibraryA("riched20.dll");
@@ -197,6 +248,10 @@ static void test_richedit(void)
             IOleClientSite *site = NULL;
             CHECK(reole->lpVtbl->GetClientSite(reole, &site) == S_OK && site != NULL);
             if (site) {
+                /* H1: NULL REFIID on ClientSite::QueryInterface must fail cleanly and zero *out */
+                void *bad_out = (void *)(ULONG_PTR)0xdeadbeef;
+                CHECK(IOleClientSite_QueryInterface(site, NULL, &bad_out) == E_POINTER && bad_out == NULL);
+
                 IOleWindow *ow = NULL;
                 HWND w = NULL;
                 CHECK(IOleClientSite_QueryInterface(site, &IID_IOleWindow, (void **)&ow) == S_OK && ow != NULL);
@@ -238,6 +293,23 @@ static void test_richedit(void)
 
             ITextRange *range = NULL;
             if (doc) {
+                /* M3: NULL REFIID on TomDocAdapter::QueryInterface must fail cleanly and zero *out */
+                void *bad_doc = (void *)(ULONG_PTR)0xdeadbeef;
+                CHECK(FAILED(ITextDocument_QueryInterface(doc, NULL, &bad_doc)) && bad_doc == NULL);
+
+                /* M1: Undo/Redo keeps ole_objs synchronized with 0xFFFC */
+                {
+                    LONG undone = 0, redone = 0;
+                    CHECK(ITextDocument_Undo(doc, 1, &undone) == S_OK && undone == 1);
+                    CHECK(reole->lpVtbl->GetObjectCount(reole) == 0);
+                    CHECK(ITextDocument_Redo(doc, 1, &redone) == S_OK && redone == 1);
+                    CHECK(reole->lpVtbl->GetObjectCount(reole) == 1);
+                    REOBJECT got2;
+                    memset(&got2, 0, sizeof(got2));
+                    got2.cbStruct = sizeof(got2);
+                    CHECK(reole->lpVtbl->GetObject(reole, 0, &got2, REO_GETOBJ_NO_INTERFACES) == S_OK && got2.dwUser == 42 && got2.cp == 0);
+                }
+
                 UINT tic = 0;
                 ITypeInfo *ti = NULL;
                 TYPEATTR *ta = NULL;
@@ -264,7 +336,38 @@ static void test_richedit(void)
 
                     ITextFont *font = NULL;
                     CHECK(ITextRange_GetFont(range, &font) == S_OK && font != NULL);
-                    if (font) ITextFont_Release(font);
+                    if (font) {
+                        /* L3: NaN rejected by float setters */
+                        float nan_v = nanf("");
+                        CHECK(ITextFont_SetSize(font, nan_v) == E_INVALIDARG);
+                        CHECK(ITextFont_SetKerning(font, nan_v) == E_INVALIDARG);
+                        CHECK(ITextDocument_SetDefaultTabStop(doc, nan_v) == E_INVALIDARG);
+                        ITextFont_Release(font);
+                    }
+
+                    /* M2: INT_MAX / INT_MIN movement clamping without signed 32-bit overflow */
+                    {
+                        ITextRange *r2 = NULL;
+                        CHECK(ITextDocument_Range(doc, 2, 4, &r2) == S_OK && r2 != NULL);
+                        if (r2) {
+                            LONG d = 0, s = 0, e = 0;
+                            CHECK(ITextRange_Move(r2, tomCharacter, 0x7fffffff, &d) == S_OK && d > 0);
+                            CHECK(ITextRange_GetStart(r2, &s) == S_OK && ITextRange_GetEnd(r2, &e) == S_OK && s == e && s >= 6);
+                            CHECK(ITextRange_MoveStart(r2, tomCharacter, (-2147483647 - 1), &d) == S_OK && d < 0);
+                            CHECK(ITextRange_GetStart(r2, &s) == S_OK && s == 0);
+                            CHECK(ITextRange_MoveEnd(r2, tomCharacter, 0x7fffffff, &d) == S_OK && d >= 0);
+                            ITextRange_Release(r2);
+                        }
+                        ITextSelection *sel_m = NULL;
+                        CHECK(ITextDocument_GetSelection(doc, &sel_m) == S_OK && sel_m != NULL);
+                        if (sel_m) {
+                            LONG d = 0, s = 0;
+                            CHECK(ITextSelection_MoveLeft(sel_m, tomCharacter, (-2147483647 - 1), tomMove, &d) >= 0);
+                            CHECK(ITextSelection_MoveLeft(sel_m, tomCharacter, 0x7fffffff, tomMove, &d) >= 0);
+                            CHECK(ITextSelection_GetStart(sel_m, &s) == S_OK && s == 0);
+                            ITextSelection_Release(sel_m);
+                        }
+                    }
 
                     ITextPara *para = NULL;
                     CHECK(ITextRange_GetPara(range, &para) == S_OK && para != NULL);
@@ -291,6 +394,64 @@ static void test_richedit(void)
         } else {
             DestroyWindow(hwnd);
         }
+    }
+    /* H2 + M2 Delete(INT_MAX): re-entrant guest AddRef/Release & large Delete */
+    HWND hwnd2 = CreateWindowExW(0, L"RichEdit20W", L"hello", WS_POPUP | ES_MULTILINE, 0, 0, 200, 100, NULL, NULL, NULL, NULL);
+    CHECK(hwnd2 != NULL);
+    if (hwnd2) {
+        IRichEditOle *reole2 = NULL;
+        CHECK(SendMessageA(hwnd2, EM_GETOLEINTERFACE, 0, (LPARAM)&reole2) == 1 && reole2 != NULL);
+        if (reole2) {
+            /* Re-entrant EM_SETOLECALLBACK during old callback Release must not double-release */
+            ReEntrantUnk cb = { &g_reunk_vtbl, 1, 0, hwnd2, NULL, 0, 2 };
+            CHECK(SendMessageA(hwnd2, EM_SETOLECALLBACK, 0, (LPARAM)&cb) == TRUE && cb.refs == 2);
+            CHECK(SendMessageA(hwnd2, EM_SETOLECALLBACK, 0, 0) == TRUE);
+            CHECK(cb.refs == 1 && cb.releases == 1);
+
+            /* Re-entrant InsertObject during AddRef + re-entrant WM_SETTEXT during Release */
+            ReEntrantUnk obj = { &g_reunk_vtbl, 1, 0, hwnd2, reole2, 1, 1 };
+            REOBJECT reo;
+            memset(&reo, 0, sizeof(reo));
+            reo.cbStruct = sizeof(reo);
+            reo.cp = 0;
+            reo.poleobj = (IOleObject *)&obj;
+            reo.dvaspect = DVASPECT_CONTENT;
+            reo.dwUser = 77;
+            CHECK(reole2->lpVtbl->InsertObject(reole2, &reo) == S_OK);
+            CHECK(reole2->lpVtbl->GetObjectCount(reole2) == 2 && obj.refs == 2);
+
+            /* WM_SETTEXT clears undo & ole_objs, invoking obj.Release -> re-entrant WM_SETTEXT("reentered") */
+            SendMessageA(hwnd2, WM_SETTEXT, 0, (LPARAM)"cleared");
+            CHECK(obj.refs == 1 && obj.releases == 1);
+            CHECK(reole2->lpVtbl->GetObjectCount(reole2) == 0);
+            char buf[32] = { 0 };
+            GetWindowTextA(hwnd2, buf, sizeof(buf));
+            CHECK(strcmp(buf, "reentered") == 0);
+
+            /* replace_range re-entrancy: insert obj, replace [0,1) with non-undoable EM_REPLACESEL */
+            obj.on_release = 1;
+            CHECK(reole2->lpVtbl->InsertObject(reole2, &reo) == S_OK && obj.refs == 2);
+            SendMessageA(hwnd2, EM_SETSEL, 0, 1);
+            SendMessageA(hwnd2, EM_REPLACESEL, FALSE, (LPARAM)"");
+            CHECK(obj.refs == 1 && obj.releases == 2 && reole2->lpVtbl->GetObjectCount(reole2) == 0);
+            memset(buf, 0, sizeof(buf));
+            GetWindowTextA(hwnd2, buf, sizeof(buf));
+            CHECK(strcmp(buf, "reentered") == 0);
+
+            /* M2: Delete with INT_MAX from cp=3 deletes remaining 6 chars cleanly */
+            ITextDocument *doc2 = NULL;
+            if (reole2->lpVtbl->QueryInterface(reole2, &MY_IID_ITextDocument, (void **)&doc2) == S_OK && doc2) {
+                ITextRange *rd = NULL;
+                if (ITextDocument_Range(doc2, 3, 3, &rd) == S_OK && rd) {
+                    LONG del = 0;
+                    CHECK(ITextRange_Delete(rd, tomCharacter, 0x7fffffff, &del) == S_OK && del == 6);
+                    ITextRange_Release(rd);
+                }
+                ITextDocument_Release(doc2);
+            }
+            reole2->lpVtbl->Release(reole2);
+        }
+        DestroyWindow(hwnd2);
     }
     FreeLibrary(hm);
 }
@@ -379,15 +540,27 @@ static void test_wmi(void)
     SysFreeString(ns);
 
     if (svc) {
+        /* H1: NULL REFIID on Services::QueryInterface must return E_POINTER and zero *out */
+        {
+            void *bad_svc = (void *)(ULONG_PTR)0xdeadbeef;
+            CHECK(IWbemServices_QueryInterface(svc, NULL, &bad_svc) == E_POINTER && bad_svc == NULL);
+        }
+
         /* 10. wbemprox:services - IClientSecurity distinct pointer & shared refcount */
         IClientSecurity *sec = NULL;
         hr = IWbemServices_QueryInterface(svc, &IID_IClientSecurity, (void **)&sec);
         CHECK(hr == S_OK && sec != NULL && (void *)sec != (void *)svc);
         if (sec) {
-            DWORD authn = 0;
+            DWORD authn = 0, caps = 0;
             CHECK(IClientSecurity_QueryBlanket(sec, (IUnknown *)svc, &authn, NULL, NULL, NULL, NULL, NULL, NULL) == S_OK);
             CHECK(IClientSecurity_SetBlanket(sec, (IUnknown *)svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL,
-                                             RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE) == S_OK);
+                                             RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_STATIC_CLOAKING) == S_OK);
+            /* L4: EOAC_DEFAULT preserves caps; CopyProxy(NULL, &cp) zeroes *cp */
+            CHECK(IClientSecurity_SetBlanket(sec, (IUnknown *)svc, RPC_C_AUTHN_DEFAULT, RPC_C_AUTHZ_DEFAULT, NULL,
+                                             RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_DEFAULT, NULL, EOAC_DEFAULT) == S_OK);
+            CHECK(IClientSecurity_QueryBlanket(sec, (IUnknown *)svc, NULL, NULL, NULL, NULL, NULL, NULL, &caps) == S_OK && caps == EOAC_STATIC_CLOAKING);
+            IUnknown *cp = (IUnknown *)(ULONG_PTR)0xdeadbeef;
+            CHECK(IClientSecurity_CopyProxy(sec, NULL, &cp) == E_INVALIDARG && cp == NULL);
             CHECK(IClientSecurity_Release(sec) == 1);
         }
 
@@ -398,6 +571,10 @@ static void test_wmi(void)
         hr = IWbemServices_ExecQuery(svc, wql, badq, WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY, NULL, &en);
         CHECK(hr == S_OK && en != NULL);
         if (en) {
+            /* H1: NULL REFIID on Enumerator::QueryInterface must return E_POINTER and zero *out */
+            void *bad_en = (void *)(ULONG_PTR)0xdeadbeef;
+            CHECK(IEnumWbemClassObject_QueryInterface(en, NULL, &bad_en) == E_POINTER && bad_en == NULL);
+
             IWbemClassObject *obj = (IWbemClassObject *)(ULONG_PTR)0xdeadbeef;
             ULONG cnt = 1;
             hr = IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &obj, &cnt);
