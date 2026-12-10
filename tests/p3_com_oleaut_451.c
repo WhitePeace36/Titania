@@ -429,6 +429,26 @@ static void test_variant_ops_and_parse(void)
     CHECK(VarXor(&t, &t, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_FALSE, "VarXor");
     CHECK(VarEqv(&t, &t, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_TRUE, "VarEqv");
     CHECK(VarImp(&t, &fls, &r) == S_OK && r.vt == VT_BOOL && r.boolVal == VARIANT_FALSE, "VarImp");
+    /* the operators' types: the arithmetic ones refuse unsigned integers, the integer ones work in I4 (I8 for an I8) */
+    {
+        VARIANT u, i4, rec;
+        memset(&u, 0, sizeof u); memset(&i4, 0, sizeof i4); memset(&rec, 0, sizeof rec);
+        u.vt = VT_UI4; u.ulVal = 0xFFFFFFFF; i4.vt = VT_I4; i4.lVal = 7; rec.vt = VT_RECORD;
+        CHECK(VarSub(&u, &i4, &r) == DISP_E_BADVARTYPE && VarSub(&nul, &u, &r) == DISP_E_BADVARTYPE, "VarSub(UI4)");
+        CHECK(VarSub(&i4, &rec, &r) == DISP_E_TYPEMISMATCH && VarSub(&rec, &i4, &r) == DISP_E_TYPEMISMATCH, "VarSub(record)");
+        CHECK(FAILED(VarMul(&u, &i4, &r)) && FAILED(VarAdd(&i4, &u, &r)), "VarMul, VarAdd(UI4)");
+        CHECK(VarAnd(&u, &i4, &r) == S_OK && r.vt == VT_I4 && r.lVal == 7, "VarAnd(UI4) is an I4");
+        CHECK(VarIdiv(&i4, &u, &r) == S_OK && r.vt == VT_I4 && r.lVal == -7, "VarIdiv(UI4): its bits as an I4");
+        CHECK(VarOr(&nul, &u, &r) == S_OK && r.vt == VT_I4 && r.lVal == -1, "NULL Or 0xFFFFFFFF = -1");
+        u.vt = VT_I8; u.llVal = 0x100000000LL;
+        CHECK(VarOr(&u, &i4, &r) == S_OK && r.vt == VT_I8 && r.llVal == 0x100000007LL, "VarOr(I8)");
+        u.vt = VT_UI8;
+        CHECK(VarOr(&u, &i4, &r) == DISP_E_OVERFLOW, "VarOr(UI8 beyond I4)");
+        i4.vt = VT_INT; u.vt = VT_I8;
+        CHECK(VarAnd(&u, &i4, &r) == DISP_E_BADVARTYPE, "VarAnd(I8, INT)");
+        u.vt = VT_VARIANT; i4.vt = VT_I4;
+        CHECK(VarMod(&u, &i4, &r) == DISP_E_TYPEMISMATCH, "VarMod(VT_VARIANT)");
+    }
 
     /* VarCat & VarCmp */
     VARIANT s1, s2;
@@ -1104,7 +1124,7 @@ static void test_round2_regressions(void)
         VariantInit(&u1); VariantInit(&u2);
         u1.vt = VT_UI8; u1.ullVal = 0x8000000000000000ULL;
         u2.vt = VT_UI8; u2.ullVal = 5ULL;
-        CHECK(VarAdd(&u1, &u2, &res) == S_OK && res.vt == VT_UI8 && res.ullVal == 0x8000000000000005ULL, "M3 VarAdd VT_UI8 > INT64_MAX");
+        CHECK(FAILED(VarAdd(&u1, &u2, &res)), "VarAdd refuses VT_UI8, as on Windows");
         CY cymax = { .int64 = 0x7FFFFFFFFFFFFFFFLL };
         CHECK(VarCyCmpR8(cymax, 922337203685477.625) == VARCMP_LT, "M3 VarCyCmpR8 CY_MAX < 922337203685477.625");
 
