@@ -433,3 +433,50 @@ static inline void tt_test_fault_on_signal_stack(void *bad)
     __asm__ volatile("mov %0, %%esp\n\tmovb $0, (%1)\n\tud2" : : "r"(sp), "r"(bad) : "memory");
 #endif
 }
+
+#ifdef TT_SEH_ENABLE_RESOURCE_WRITE
+/* Windows UnhandledExceptionFilter compatibility: a write access violation inside a loaded PE image's
+ * IMAGE_DIRECTORY_ENTRY_RESOURCE (.rsrc) unprotects ONLY the faulting page (preserving execute bit,
+ * rejecting PAGE_NOACCESS / PAGE_GUARD, without clobbering LastError) and continues execution. */
+static inline bool tt_check_resource_write(const EXCEPTION_RECORD *rec,
+                                           bool (*safe_read)(uintptr_t, void *, size_t))
+{
+    if (!rec || !safe_read || rec->ExceptionCode != 0xC0000005u ||
+        rec->NumberParameters < 2 || rec->ExceptionInformation[0] != 1)
+        return false;
+    uintptr_t fault = (uintptr_t)rec->ExceptionInformation[1];
+    tt::module_loc loc = tt::locate_module_by_addr((const void *)fault);
+    if (!loc.found || !loc.base || loc.size < 0x100u) return false;
+    uintptr_t base = (uintptr_t)loc.base;
+    uint16_t mz = 0, opt_sz = 0, magic = 0;
+    uint32_t lfanew = 0, sig = 0;
+    if (!safe_read(base, &mz, 2) || mz != 0x5A4Du) return false;
+    if (!safe_read(base + 0x3C, &lfanew, 4) || lfanew < 0x40u || lfanew > 0x100000u) return false;
+    if ((size_t)lfanew > loc.size || loc.size - (size_t)lfanew < 24u) return false;
+    if (!safe_read(base + lfanew, &sig, 4) || sig != 0x00004550u) return false;
+    if (!safe_read(base + lfanew + 20, &opt_sz, 2)) return false;
+    if ((size_t)opt_sz > loc.size - (size_t)lfanew - 24u) return false;
+    uintptr_t opt = base + lfanew + 24;
+    if (opt_sz < 2u || !safe_read(opt, &magic, 2)) return false;
+    size_t dir_off = (magic == 0x020Bu) ? 112u : (magic == 0x010Bu) ? 96u : 0u;
+    if (!dir_off || (size_t)opt_sz < dir_off + 24u) return false;
+    uint32_t num_rva = 0, rsrc_rva = 0, rsrc_sz = 0;
+    if (!safe_read(opt + dir_off - 4, &num_rva, 4) || num_rva <= 2u) return false;
+    if (!safe_read(opt + dir_off + 16, &rsrc_rva, 4) || !safe_read(opt + dir_off + 20, &rsrc_sz, 4))
+        return false;
+    if (!rsrc_rva || !rsrc_sz) return false;
+    if ((size_t)rsrc_rva >= loc.size || (size_t)rsrc_sz > loc.size - (size_t)rsrc_rva) return false;
+    uintptr_t rsrc_start = base + rsrc_rva;
+    if (rsrc_start < base || fault < rsrc_start || (fault - rsrc_start) >= (uintptr_t)rsrc_sz) return false;
+    uintptr_t page = fault & ~(uintptr_t)0xFFFu;
+    struct { void *base, *abase; DWORD aprot; SIZE_T size; DWORD state, prot, type; } mbi = {};
+    DWORD qerr = 0;
+    if (!tt_virtual_query((const void *)page, &mbi, sizeof mbi, &qerr)) return false;
+    if (mbi.state != 0x1000u /* MEM_COMMIT */ || (mbi.prot & 0x100u /* PAGE_GUARD */)) return false;
+    DWORD base_prot = mbi.prot & 0xFFu;
+    if (base_prot != 0x02u /* PAGE_READONLY */ && base_prot != 0x20u /* PAGE_EXECUTE_READ */) return false;
+    DWORD new_prot = (base_prot == 0x20u) ? 0x40u /* PAGE_EXECUTE_READWRITE */ : 0x04u /* PAGE_READWRITE */;
+    DWORD old_prot = 0;
+    return tt_virtual_protect((void *)page, 0x1000u, new_prot, &old_prot) == 0;
+}
+#endif

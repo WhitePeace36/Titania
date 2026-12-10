@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "module_lookup.h"
+#define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include <unwind.h>
 #include <setjmp.h>
@@ -1092,38 +1093,9 @@ static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
     top_filter_frame = other_stack ? prev : 0;
     return r;
 }
-/* Windows UnhandledExceptionFilter compatibility: a write access violation inside a loaded PE image's
- * IMAGE_DIRECTORY_ENTRY_RESOURCE (.rsrc) unprotects the resource directory to PAGE_READWRITE and continues. */
 static bool check_resource_write(const EXCEPTION_RECORD *rec)
 {
-    if (!rec || rec->ExceptionCode != 0xC0000005u || rec->NumberParameters < 2 || rec->ExceptionInformation[0] != 1)
-        return false;
-    uintptr_t fault = (uintptr_t)rec->ExceptionInformation[1];
-    tt::module_loc loc = tt::locate_module_by_addr((const void *)fault);
-    if (!loc.found || !loc.base) return false;
-    uintptr_t base = (uintptr_t)loc.base;
-    uint16_t mz = 0; uint32_t lfanew = 0, sig = 0; uint16_t magic = 0;
-    if (!tt_seh_safe_read(base, &mz, 2) || mz != 0x5A4Du) return false;
-    if (!tt_seh_safe_read(base + 0x3C, &lfanew, 4) || lfanew < 0x40 || lfanew > 0x100000u) return false;
-    if (!tt_seh_safe_read(base + lfanew, &sig, 4) || sig != 0x00004550u) return false;
-    uintptr_t opt = base + lfanew + 24;
-    if (!tt_seh_safe_read(opt, &magic, 2)) return false;
-    uintptr_t dir_off = (magic == 0x020Bu) ? 112 : (magic == 0x010Bu) ? 96 : 0;
-    if (!dir_off) return false;
-    uint32_t num_rva = 0, rsrc_rva = 0, rsrc_sz = 0;
-    if (!tt_seh_safe_read(opt + dir_off - 4, &num_rva, 4) || num_rva <= 2) return false;
-    if (!tt_seh_safe_read(opt + dir_off + 16, &rsrc_rva, 4) || !tt_seh_safe_read(opt + dir_off + 20, &rsrc_sz, 4))
-        return false;
-    if (!rsrc_rva || !rsrc_sz) return false;
-    uintptr_t rsrc_start = base + rsrc_rva;
-    if (rsrc_start < base || fault < rsrc_start || (fault - rsrc_start) >= rsrc_sz) return false;
-    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
-    vp_t vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
-    if (!vp) return false;
-    DWORD old_prot = 0;
-    if (!vp((void *)rsrc_start, rsrc_sz, 0x04 /* PAGE_READWRITE */, &old_prot)) return false;
-    /* Do not retry if the page was already writable (avoids infinite fault loop). */
-    return !(old_prot & (0x04u | 0x08u | 0x40u | 0x80u));
+    return tt_check_resource_write(rec, tt_seh_safe_read);
 }
 
 static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
