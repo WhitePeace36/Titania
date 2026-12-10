@@ -2340,7 +2340,8 @@ HRESULT WINAPI WsReceiveMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
         const WS_MESSAGE_DESCRIPTION *md = messageDescriptions[i];
         if (!probe_read_t(md)) return E_INVALIDARG;
         if (md->action && !probe_xml_string(md->action)) return E_INVALIDARG;
-        if (!md->action || (hasAction && xml_str_eq(&actionWs, md->action))) {
+        if (!md->action || (hasAction && xml_str_eq(&actionWs, md->action)) ||
+            (!hasAction && channel->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT)) {
             matchedIdx = i;
             matched = true;
             break;
@@ -3050,20 +3051,25 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                     if (pd.inputMessageIndex != 0xFFFF && pd.inputMessageIndex < sd->fieldCount) {
                         const auto *f = sd->fields[pd.inputMessageIndex];
                         if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
+                        const void *argSrc = arguments[i];
+                        if (pd.outputMessageIndex != 0xFFFF && argSrc) {
+                            if (!probe_read(argSrc, sizeof(void *))) { hr = E_INVALIDARG; break; }
+                            memcpy(&argSrc, argSrc, sizeof(void *));
+                        }
                         size_t endOff = 0;
                         if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
-                            if (arguments[i] && tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
-                                endOff <= inBodyBuf.size() && probe_read(arguments[i], sizeof(ULONG)))
-                                memcpy(inBodyBuf.data() + f->countOffset, arguments[i], sizeof(ULONG));
+                            if (argSrc && tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
+                                endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(ULONG)))
+                                memcpy(inBodyBuf.data() + f->countOffset, argSrc, sizeof(ULONG));
                         } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
-                            if (arguments[i] && tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
-                                endOff <= inBodyBuf.size() && probe_read(arguments[i], sizeof(void *)))
-                                memcpy(inBodyBuf.data() + f->offset, arguments[i], sizeof(void *));
+                            if (argSrc && tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
+                                endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(void *)))
+                                memcpy(inBodyBuf.data() + f->offset, argSrc, sizeof(void *));
                         } else {
                             ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
-                            if (sz > 0 && arguments[i] && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
-                                endOff <= inBodyBuf.size() && probe_read(arguments[i], sz))
-                                memcpy(inBodyBuf.data() + f->offset, arguments[i], sz);
+                            if (sz > 0 && argSrc && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
+                                endOff <= inBodyBuf.size() && probe_read(argSrc, sz))
+                                memcpy(inBodyBuf.data() + f->offset, argSrc, sz);
                         }
                     }
                 }
@@ -3125,20 +3131,24 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                     if (pd.outputMessageIndex != 0xFFFF && pd.outputMessageIndex < outSd->fieldCount && arguments[i]) {
                         const auto *f = outSd->fields[pd.outputMessageIndex];
                         if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
+                        if (!probe_read(arguments[i], sizeof(void *))) { hr = E_INVALIDARG; break; }
+                        void *argDst = nullptr;
+                        memcpy(&argDst, arguments[i], sizeof(void *));
+                        if (!argDst) continue;
                         size_t endOff = 0;
                         if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
                             if (tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
-                                endOff <= outBodyBuf.size() && probe_write((void *)arguments[i], sizeof(ULONG)))
-                                memcpy((void *)arguments[i], outBodyBuf.data() + f->countOffset, sizeof(ULONG));
+                                endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(ULONG)))
+                                memcpy(argDst, outBodyBuf.data() + f->countOffset, sizeof(ULONG));
                         } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
                             if (tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
-                                endOff <= outBodyBuf.size() && probe_write((void *)arguments[i], sizeof(void *)))
-                                memcpy((void *)arguments[i], outBodyBuf.data() + f->offset, sizeof(void *));
+                                endOff <= outBodyBuf.size() && probe_write(argDst, sizeof(void *)))
+                                memcpy(argDst, outBodyBuf.data() + f->offset, sizeof(void *));
                         } else {
                             ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
                             if (sz > 0 && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
-                                endOff <= outBodyBuf.size() && probe_write((void *)arguments[i], sz))
-                                memcpy((void *)arguments[i], outBodyBuf.data() + f->offset, sz);
+                                endOff <= outBodyBuf.size() && probe_write(argDst, sz))
+                                memcpy(argDst, outBodyBuf.data() + f->offset, sz);
                         }
                     }
                 }

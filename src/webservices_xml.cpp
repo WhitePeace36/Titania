@@ -5883,6 +5883,7 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
                                             void *value, ULONG valueSize, WS_ERROR *error, int recDepth) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
     if (!valid_reader(reader) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (readOpt < WS_READ_REQUIRED_VALUE || readOpt > WS_READ_NILLABLE_POINTER) return E_INVALIDARG;
     bool isPtrOpt = (readOpt == WS_READ_REQUIRED_POINTER || readOpt == WS_READ_OPTIONAL_POINTER ||
                      readOpt == WS_READ_NILLABLE_POINTER);
     ULONG innerSize = ws_type_size(type, typeDesc);
@@ -5969,19 +5970,52 @@ static HRESULT xml_write_type_internal_depth(WS_XML_WRITER *writer, WS_TYPE_MAPP
                                              ULONG valueSize, WS_ERROR *error, int recDepth) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
     if (!valid_writer(writer)) return E_INVALIDARG;
+    if (writeOpt < WS_WRITE_REQUIRED_VALUE || writeOpt > WS_WRITE_NILLABLE_POINTER) return E_INVALIDARG;
     bool isPtrOpt = (writeOpt == WS_WRITE_REQUIRED_POINTER || writeOpt == WS_WRITE_NILLABLE_POINTER);
+    if (type == WS_WSZ_TYPE && !isPtrOpt) return E_INVALIDARG;
+    if (writeOpt == WS_WRITE_NILLABLE_VALUE) {
+        bool nillable_val = (type == WS_XML_STRING_TYPE || type == WS_STRING_TYPE || type == WS_BYTES_TYPE ||
+                             type == WS_XML_QNAME_TYPE || type == WS_XML_BUFFER_TYPE || type == WS_STRUCT_TYPE ||
+                             type == WS_CUSTOM_TYPE);
+        if (!nillable_val) return E_INVALIDARG;
+    }
     ULONG innerSize = ws_type_size(type, typeDesc);
     const void *dataPtr = value;
     if (isPtrOpt) {
         if (!value || valueSize != sizeof(void *) || !probe_read(value, sizeof(void *))) return E_INVALIDARG;
         memcpy(&dataPtr, value, sizeof(void *));
         if (!dataPtr) {
-            if (writeOpt == WS_WRITE_NILLABLE_POINTER) return S_OK;
+            if (writeOpt == WS_WRITE_NILLABLE_POINTER) {
+                if (mapping == WS_ELEMENT_TYPE_MAPPING) return write_xsi_nil(writer, error);
+                return S_OK;
+            }
             return E_INVALIDARG;
         }
-        if (innerSize > 0 && !probe_read(dataPtr, innerSize)) return E_INVALIDARG;
+        if (type == WS_WSZ_TYPE) {
+            /* WS_WSZ_TYPE expects src = &wsz_ptr in write_content_value. */
+            dataPtr = value;
+        } else if (innerSize > 0 && !probe_read(dataPtr, innerSize)) {
+            return E_INVALIDARG;
+        }
     } else if (type != WS_VOID_TYPE) {
         if (!value || valueSize != innerSize || !probe_read(value, valueSize)) return E_INVALIDARG;
+        if (writeOpt == WS_WRITE_NILLABLE_VALUE) {
+            bool is_nil = false;
+            if (type == WS_XML_STRING_TYPE) {
+                const auto *s = (const WS_XML_STRING *)value;
+                is_nil = (s->length == 0 && s->bytes == nullptr);
+            } else if (type == WS_STRING_TYPE) {
+                const auto *s = (const WS_STRING *)value;
+                is_nil = (s->length == 0 && s->chars == nullptr);
+            } else if (type == WS_BYTES_TYPE) {
+                const auto *b = (const WS_BYTES *)value;
+                is_nil = (b->length == 0 && b->bytes == nullptr);
+            }
+            if (is_nil) {
+                if (mapping == WS_ELEMENT_TYPE_MAPPING) return write_xsi_nil(writer, error);
+                return S_OK;
+            }
+        }
     }
     return write_content_value(writer, type, typeDesc, dataPtr, innerSize, error, recDepth);
 }
