@@ -16,7 +16,8 @@ constexpr NTSTATUS ST_OK = 0, ST_OVERFLOW = (NTSTATUS)0x80000005, ST_TOO_SMALL =
     ST_INVALID_PARAMETER_ = (NTSTATUS)0xC000000D, ST_ACCESS_DENIED_ = (NTSTATUS)0xC0000022, ST_NOT_SUPPORTED = (NTSTATUS)0xC00000BB,
     ST_NOT_EMPTY = (NTSTATUS)0xC0000101, ST_NOT_A_DIRECTORY = (NTSTATUS)0xC0000103, ST_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
     ST_NOT_REPARSE = (NTSTATUS)0xC0000275, ST_TAG_INVALID = (NTSTATUS)0xC0000276, ST_TAG_MISMATCH = (NTSTATUS)0xC0000277,
-    ST_DATA_INVALID = (NTSTATUS)0xC0000278;
+    ST_DATA_INVALID = (NTSTATUS)0xC0000278, ST_INVALID_USER_BUFFER = (NTSTATUS)0xC00000E8,
+    ST_INVALID_BUFFER_SIZE = (NTSTATUS)0xC0000206;
 constexpr ULONG TAG_MOUNT_POINT = 0xA0000003u, TAG_SYMLINK = TT_REPARSE_TAG_SYMLINK;
 constexpr ULONG FSCTL_SET = 0x900A4, FSCTL_GET = 0x900A8, FSCTL_DELETE = 0x900AC;
 
@@ -63,8 +64,9 @@ std::string temp_name(const std::string &path)
 
 NTSTATUS get_reparse(tt_object *o, void *out, ULONG outl, ULONG *ret)
 {
+    if (!out || !outl) return ST_INVALID_USER_BUFFER;
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
-    if (!out || outl < 8) return ST_TOO_SMALL;   /* not even the header */
+    if (outl < 8) return ST_TOO_SMALL;   /* not even the header */
     char t[PATH_MAX];
     ssize_t n = readlinkat(o->u.file.fd, "", t, sizeof t - 1);
     if (n <= 0) return n == 0 ? ST_NOT_REPARSE : errno_status(errno);
@@ -141,8 +143,6 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
     if (tag != TAG_SYMLINK && tag != TAG_MOUNT_POINT) return ST_NOT_SUPPORTED;
     if (o->u.file.access && !(o->u.file.access & (2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) return ST_ACCESS_DENIED_;
     if (o->u.file.link == TT_FILE_VIA_LINK) return ST_ACCESS_DENIED_;   /* the target behind a link: never changed through it */
-    std::string target;
-    if (NTSTATUS st = parse_target(b, inl, tag, &target)) return st;
     std::string path;
     if (!tt_handle_name(o, &path)) return ST_NAME_NOT_FOUND;
     if (tt_drive_root_path(path.c_str())) return ST_ACCESS_DENIED_;   /* a drive root never becomes a reparse point (its dosdevices link stays) */
@@ -157,6 +157,8 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
         if (dir && !tt_dir_is_empty(path.c_str())) return ST_NOT_EMPTY;
         if (!dir && st.st_size) return ST_NOT_SUPPORTED;   /* a host link holds no data of its own */
     }
+    std::string target;
+    if (NTSTATUS st_parse = parse_target(b, inl, tag, &target)) return st_parse;
     std::string tmp = temp_name(path);
     if (symlink(target.c_str(), tmp.c_str())) return errno_status(errno);
     bool replace_dir = dir && !link && !plain;   /* a real directory: rename cannot put a link over it */
@@ -167,13 +169,14 @@ NTSTATUS set_reparse(tt_object *o, const void *in, ULONG inl)
         unlink(tmp.c_str());
         return errno_status(e);
     }
-    return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, false);
+    return rebind(o, path, open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC), true, dir);
 }
 
 NTSTATUS delete_reparse(tt_object *o, const void *in, ULONG inl)
 {
     const uint8_t *b = (const uint8_t *)in;
-    if (!b || inl < 8) return ST_DATA_INVALID;
+    if (!b || !inl) return ST_INVALID_BUFFER_SIZE;
+    if (inl < 8) return ST_DATA_INVALID;
     ULONG tag = rd32(b);
     if (tag == 0 || tag == 1) return ST_TAG_INVALID;
     if (rd16(b + 4) != 0 || inl != 8) return ST_DATA_INVALID;

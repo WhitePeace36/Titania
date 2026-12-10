@@ -126,8 +126,11 @@ static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share
 DWORD tt_file_link_stat(tt_object *o, struct stat *st)
 {
     if (o->type != TT_OBJ_FILE || o->u.file.link != TT_FILE_LINK) return 0;
-    struct stat t;
-    bool dir = o->u.file.path && !stat(o->u.file.path, &t) && S_ISDIR(t.st_mode);
+    bool dir = o->u.file.is_dir;
+    if (!dir && o->u.file.path) {
+        struct stat t;
+        if (!stat(o->u.file.path, &t) && S_ISDIR(t.st_mode)) dir = true;
+    }
     if (st) { st->st_mode = (dir ? S_IFDIR : S_IFREG) | (st->st_mode & 07777); st->st_size = 0; st->st_blocks = 0; }
     return 0x400 | (dir ? 0x10 : 0);
 }
