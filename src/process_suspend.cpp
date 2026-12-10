@@ -1089,7 +1089,7 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
 }
 extern void *tt_ntdll_svc_thread_start(void);   /* loader.cpp */
 #ifdef __x86_64__
-extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[];   /* syscall.cpp */
+extern char tt_sud_nt_entry[], tt_sud_step_jmp1[];   /* syscall.cpp */
 #endif
 /* true: pc is inside a host ELF object (Titania, libc, host libraries) or the Linux vDSO —
  * never a PE module, builtin image (ntdll), or VirtualAlloc JIT buffer (async-signal-safe). */
@@ -1118,9 +1118,10 @@ static _Unwind_Reason_Code host_unwrap_frame(struct _Unwind_Context *uc, void *a
         w->started = true;
     }
 #ifdef __x86_64__
-    /* Raw Windows syscall via SUD (tt_sud_nt_entry on tt_sys_stack): CFA is frame+16,
-     * frame[0] = guest_rsp, frame[1] = guest resume RIP after syscall/int 0x2e. */
-    if (ip >= (uintptr_t)tt_sud_nt_entry && ip < (uintptr_t)tt_sud_nt_entry_end) {
+    /* Raw Windows syscall via SUD (tt_sud_nt_entry on tt_sys_stack): every instruction before
+     * tt_sud_step_jmp1 has CFA = frame+16 (frame[0] = guest_rsp, frame[1] = guest resume RIP);
+     * at/after tt_sud_step_jmp1 (including int 0x2e iretq exit) CFA no longer points to frame+16. */
+    if (ip >= (uintptr_t)tt_sud_nt_entry && ip < (uintptr_t)tt_sud_step_jmp1) {
         uintptr_t cfa = (uintptr_t)_Unwind_GetCFA(uc);
         if (cfa >= 16 && !(cfa & 7)) {
             uintptr_t gsp = ((const uintptr_t *)cfa)[-2];
@@ -1339,7 +1340,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
                 bool at_so = so_show_return(t, ucv);
                 t->susp_pe = false;
                 if (pe && t->susp_shown) pe_show(t, &pw, t->susp_ctx);
-                else if (!at_so) mask_host_context(t, ucv, t->susp_ctx);
+                else if (!at_so && t->susp_shown) mask_host_context(t, ucv, t->susp_ctx);
                 if (t->susp_shown) { memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); t->susp_rgn = true; }
             }
             susp_ctx_unlock(t);
@@ -1374,7 +1375,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
     if (fresh && pe && t->susp_shown) { pe_show(t, &pw, t->susp_ctx); memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); }
-    else if (fresh && !at_overflow_return && mask_host_context(t, ucv, t->susp_ctx) && t->susp_shown) {
+    else if (fresh && !at_overflow_return && t->susp_shown && mask_host_context(t, ucv, t->susp_ctx)) {
         memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown);
         t->susp_rgn = true;
     }
