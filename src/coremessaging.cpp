@@ -493,7 +493,6 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     bool try_addref()
     {
@@ -939,7 +938,6 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     bool try_addref()
     {
@@ -1323,7 +1321,6 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {

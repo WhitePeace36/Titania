@@ -195,15 +195,13 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
         if (unix_path.empty()) return {};
         IDWriteFontFile *lf = dwrite_local_file(unix_path);
         if (!lf) return {};
-        IDWriteFontFile *drop = nullptr;
+        tt::ComPtr<IDWriteFontFile> cand(lf);
         tt::ComPtr<IDWriteFontFile> out;
         {
             tt::ScopedLock g(lock);
-            if (!file) file = tt::ComPtr<IDWriteFontFile>(lf);
-            else drop = lf;
+            if (!file) file = cand;
             out = file;
         }
-        if (drop) drop->Release();
         return out;
     }
 

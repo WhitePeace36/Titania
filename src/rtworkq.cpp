@@ -47,12 +47,15 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (out && tt_mem_writable(out, sizeof(*out)) && piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_TT_AsyncResult) {
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_TT_AsyncResult) {
             *out = this; AddRef(); return S_OK;
         }
         /* IID_IRtwqAsyncResult and IID_IMFAsyncResult are identical GUIDs. */
-        return qi(iid, out, { &IID_IMFAsyncResult });
+        return qi(*piid, out, { &IID_IMFAsyncResult });
     }
     HRESULT WINAPI GetState(tt::IUnknown **s) override
     {
@@ -196,11 +199,14 @@ public:
     MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (out && tt_mem_writable(out, sizeof(*out)) && piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_TT_MmcssOp) {
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_TT_MmcssOp) {
             *out = this; AddRef(); return S_OK;
         }
-        return qi(iid, out, {});
+        return qi(*piid, out, {});
     }
 };
 
