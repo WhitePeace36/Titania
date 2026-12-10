@@ -24,6 +24,7 @@
 #include "com.h"
 #include "oleauto.h"
 #include "user.h"
+extern HWND tt_user_focus_window(void);
 #include <math.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -823,10 +824,7 @@ bool is_valid_hwnd(HWND h)
 }
 HWND get_focus_hwnd()
 {
-    typedef HWND (WINAPI *fn_t)(void);
-    static void *s_;
-    auto fn = (fn_t)tt_cached_builtin(&s_, "user32", "GetFocus");
-    return fn ? fn() : nullptr;
+    return tt_user_focus_window();
 }
 HWND window_from_point(POINT pt)
 {

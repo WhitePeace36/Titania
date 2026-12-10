@@ -29,9 +29,8 @@ bool tt_menu_in_mode(void);
  * GetWindowRect, ScreenToClient and the mouse coordinates stay consistent with each other. */
 HWND tt_user32::set_capture(HWND h)
 {
-    HWND o = capture_hwnd;
-    capture_hwnd = h;
-    if (o && o != h && tt_window_get(o)) send_message(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
+    HWND o = __atomic_exchange_n(&capture_hwnd, h, __ATOMIC_ACQ_REL);
+    if (o && o != h && tt_window_get(o)) send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
     return o;
 }
 /* Menu tracking takes capture on the owner even if the owner already holds capture (notifying it with
@@ -39,12 +38,12 @@ HWND tt_user32::set_capture(HWND h)
 HWND tt_user_menu_capture(HWND h, bool enter)
 {
     if (enter) {
-        HWND o = capture_hwnd;
-        capture_hwnd = h;
-        if (o && tt_window_get(o)) send_message(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
+        HWND o = __atomic_exchange_n(&capture_hwnd, h, __ATOMIC_ACQ_REL);
+        if (o && tt_window_get(o)) send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
         return o;
     }
-    if (capture_hwnd == h) capture_hwnd = NULL;
+    HWND expected = h;
+    __atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     return h;
 }
 /* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
@@ -119,7 +118,11 @@ static void move_size_loop(HWND h, int wmsz)
     }
     __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
     clear_mouse_buttons();
-    if (capture_hwnd == h) { capture_hwnd = NULL; if (tt_window_get(h)) send_message(h, 0x0215 /* WM_CAPTURECHANGED */, 0, 0); }
+    {
+        HWND expected = h;
+        if (__atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED) && tt_window_get(h))
+            send_notify(h, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+    }
     if (tt_window_get(h)) send_message(h, 0x0232 /* WM_EXITSIZEMOVE */, 0, 0);
     if (quit) tt_PostQuitMessage(quit_code);
 }

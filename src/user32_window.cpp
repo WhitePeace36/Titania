@@ -609,9 +609,17 @@ tt_window *tt_user32::pointer_window;   /* the top-level window the Wayland poin
  * counts as nothing, so the passes end. */
 static void destroy_children(HWND h)
 {
+    tt_thread *me = tt_ensure_thread();
+    std::vector<HWND> cross_queued;
     for (bool again = true; again; ) {
         again = false;
         FOR_WINDOWS(c) if (!c->destroyed && !c->destroying && (c->parent == h || c->owner == h)) {
+            if (c->thread && c->thread != me) {
+                bool seen = false;
+                for (HWND q : cross_queued) if (q == c->hwnd) { seen = true; break; }
+                if (!seen) { cross_queued.push_back(c->hwnd); destroy_on_thread(c->thread, c->hwnd); }
+                continue;
+            }
             tt_DestroyWindow(c->hwnd);
             if (c->destroyed) again = true;
         }
@@ -677,7 +685,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     { tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
     tt_wlhints_destroyed(w);
-    if (focus_hwnd == h) focus_hwnd = NULL;
+    {
+        HWND expected = h;
+        __atomic_compare_exchange_n(&focus_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
     if (__atomic_load_n(&active_hwnd, __ATOMIC_RELAXED) == h) {
         __atomic_store_n(&active_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
         pthread_mutex_lock(&input_state_lock);
@@ -687,7 +698,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         update_pointer_mode();
     }
     if (wl_focus_hwnd == h) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);   /* the compositor focuses another surface next */
-    if (capture_hwnd == h) capture_hwnd = NULL;   /* the capture goes with its window (Wine's server clears it silently too) */
+    {
+        HWND expected = h;
+        __atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }   /* the capture goes with its window (Wine's server clears it silently too) */
     pthread_mutex_lock(&input_state_lock);
     if (pointer_window == w) pointer_window = NULL;   /* the backend's leave for a dead surface never comes */
     pthread_mutex_unlock(&input_state_lock);
@@ -714,8 +728,9 @@ bool tt_thread_has_window(HWND except)
 WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    /* another process's window: Windows refuses (only its own thread may destroy it) */
+    /* another process's or another thread's window: Windows refuses (only its own thread may destroy it) */
     if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (w->thread && w->thread != tt_ensure_thread()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     return destroy_window(w, DESTROY_CALL);
 }
 
@@ -813,7 +828,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         bool focus = !(hooked(WH_CBT_) && focus_hwnd != h && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)focus_hwnd));
         if (focus && focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
         set_active(w);
-        if (focus) { focus_hwnd = h; tt_imm_window_active(w); }
+        if (focus) { __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE); tt_imm_window_active(w); }
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
@@ -827,9 +842,27 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     return was;
 }
 WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd) { return show_window(h, cmd, false, nullptr); }
+struct async_show_args { HWND h; int cmd; };
+static void async_show_cb(void *p)
+{
+    async_show_args *a = (async_show_args *)p;
+    if (tt_window_get(a->h)) tt_ShowWindow(a->h, a->cmd);
+    delete a;
+}
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 {
-    if (!tt_window_get(h) && tt_xwin_owner(h, NULL)) return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, NULL, true);   /* queued, not waited for */
+    tt_window *w = tt_window_get(h);
+    if (!w) {
+        if (tt_xwin_owner(h, NULL)) return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, NULL, true);   /* queued, not waited for */
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (w->thread && w->thread != tt_ensure_thread()) {
+        async_show_args *a = new (std::nothrow) async_show_args{ h, cmd };
+        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_post_thread_call(w->thread, async_show_cb, a)) { delete a; return FALSE; }
+        return TRUE;
+    }
     return tt_ShowWindow(h, cmd);
 }
 /* another process's window (xwindow.cpp): what its owner says about it */

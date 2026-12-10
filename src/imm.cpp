@@ -26,6 +26,7 @@
 #include <unordered_set>
 #include <vector>
 
+extern HWND tt_user_focus_window(void);
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
 namespace {
@@ -189,7 +190,8 @@ imc_ref window_ctx(HWND h)
     return imc_ref(&default_imc);
 }
 LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW")(h, m, w, l); }
-HWND focus_window() { return api<HWND (WINAPI *)(void)>("user32", "GetFocus")(); }
+void send_notify(HWND h, UINT m, WPARAM w, LPARAM l) { api<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendNotifyMessageW")(h, m, w, l); }
+HWND focus_window() { return tt_user_focus_window(); }
 /* the window a context is used by now: the focus window if it uses it */
 HWND owner_of(imc *c) { HWND f = focus_window(); return f && window_ctx(f).get() == c ? f : nullptr; }
 
@@ -325,14 +327,14 @@ void tt_imm_window_destroyed(void) { if (tt_com_imm_entered() && !tt_imm_thread_
 /* user32's SetFocus: WM_IME_SETCONTEXT to both windows; text-input follows the new focus */
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 {
-    if (old_focus && tt_window_get(old_focus) && window_ctx(old_focus)) send(old_focus, WM_IME_SETCONTEXT, FALSE, (LPARAM)ISC_SHOWUIALL);
+    if (old_focus && tt_window_get(old_focus) && window_ctx(old_focus)) send_notify(old_focus, WM_IME_SETCONTEXT, FALSE, (LPARAM)ISC_SHOWUIALL);
     imc_ref c = new_focus ? window_ctx(new_focus) : imc_ref();
     bool open = false;
     if (c) { tt::ScopedLock l(imm_lock); open = c->open; }
     tt_window *top = new_focus ? tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(new_focus, 2)) : nullptr;
     if (tt_window *w = new_focus ? tt_window_get(new_focus) : nullptr) tt_imm_window_active(w);
     if (top) tt_wl_text_input_enable(top->wl, c && open && !thread_disabled(current_tid()));
-    if (c) { send(new_focus, WM_IME_SETCONTEXT, TRUE, (LPARAM)ISC_SHOWUIALL); report_cursor(new_focus); }
+    if (c) { send_notify(new_focus, WM_IME_SETCONTEXT, TRUE, (LPARAM)ISC_SHOWUIALL); report_cursor(new_focus); }
 }
 
 static WINAPI void *tt_ImmGetContext(HWND h)
@@ -1677,7 +1679,7 @@ static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag)
     if (himc && fFlag && !ctx_of(himc)) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
     if (hWnd && !tt_window_get(hWnd)) return FALSE;
     tt_com_imm_enter();
-    if (hWnd) send(hWnd, WM_IME_SETCONTEXT, fFlag ? 1 : 0, (LPARAM)ISC_SHOWUIALL);
+    if (hWnd) send_notify(hWnd, WM_IME_SETCONTEXT, fFlag ? 1 : 0, (LPARAM)ISC_SHOWUIALL);
     return TRUE;
 }
 
@@ -1857,8 +1859,7 @@ static WINAPI LRESULT tt_ImmSendIMEMessageExW(HWND hWnd, LPARAM lParam)
 static WINAPI LRESULT tt_ImmSendMessageToActiveDefImeWndW(UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == 0) return 0;
-    auto get_focus = api<HWND (WINAPI *)(void)>("user32", "GetFocus");
-    HWND focus = get_focus ? get_focus() : nullptr;
+    HWND focus = tt_user_focus_window();
     HWND def_ime = tt_ImmGetDefaultIMEWnd(focus);
     if (!def_ime) return 0;
     auto smw = api<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("user32", "SendMessageW");

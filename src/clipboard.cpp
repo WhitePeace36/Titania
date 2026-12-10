@@ -1266,7 +1266,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
         old = clip_owner != clip_open_wnd ? clip_owner : nullptr;
     }
     /* without the lock: an owner on another thread may be waiting for it in a clipboard call (deadlock) */
-    if (old && tt_window_get(old)) u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
+    if (old && tt_window_get(old)) u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
     tt::ScopedLock l(clip_lock);
     if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
     apply_foreign();

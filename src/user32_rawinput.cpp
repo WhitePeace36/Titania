@@ -330,6 +330,7 @@ void tt_user_thread_exit(tt_thread *t)
     if (t && t->tid) {
         DWORD owner = (DWORD)t->tid;
         __atomic_compare_exchange_n(&tt_block_input_owner_tid, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        attach_thread_exit((DWORD)t->tid);
     }
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
     windows_thread_exit(t);

@@ -173,6 +173,13 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
     return TRUE;
 }
 
+struct async_swp_args { HWND h, after; int x, y, cx, cy; UINT flags; };
+static void async_swp_cb(void *p)
+{
+    async_swp_args *a = (async_swp_args *)p;
+    if (tt_window_get(a->h)) tt_SetWindowPos(a->h, a->after, a->x, a->y, a->cx, a->cy, a->flags);
+    delete a;
+}
 WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     tt_window *w = tt_window_get(h);
@@ -183,6 +190,12 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         if (!xcall(h, XC_SETWINDOWPOS, (uint64_t)(intptr_t)after, flags & ~0x4000u, (uint32_t)x | ((uint64_t)(uint32_t)y << 32),
                    (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32), &r, async)) return FALSE;
         return async ? TRUE : (BOOL)r;
+    }
+    if ((flags & 0x4000 /* SWP_ASYNCWINDOWPOS */) && w->thread && w->thread != tt_ensure_thread()) {
+        async_swp_args *a = new (std::nothrow) async_swp_args{ h, after, x, y, cx, cy, flags & ~0x4000u };
+        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_post_thread_call(w->thread, async_swp_cb, a)) { delete a; return FALSE; }
+        return TRUE;
     }
     RECT old = w->rect;
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
@@ -283,8 +296,8 @@ static WINAPI BOOL tt_BringWindowToTop(HWND h)
     if (!w) return tt_SetWindowPos(h, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);   /* another process's, or ERROR_INVALID_WINDOW_HANDLE */
     if (!tt_SetWindowPos(h, (HWND)0, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) return FALSE;
     if (!(w = tt_window_get(h))) return TRUE;   /* destroyed by its WM_WINDOWPOSCHANGING */
-    if (tt_is_child_style(w->style)) send_message(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
-    else if ((w->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && active_hwnd != h) foreground(w, false);   /* (not a hidden one) */
+    if (tt_is_child_style(w->style)) send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
+    else if ((w->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) foreground(w, false);   /* (not a hidden one) */
     return TRUE;
 }
 /* SwitchToThisWindow: restores a visible minimized window when alt_tab (fUnknown) is TRUE,
@@ -309,9 +322,9 @@ static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
     }
     tt_SetWindowPos(h, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     if (!(w = tt_window_get(h)) || !(top = tt_window_get(top_hwnd))) return;
-    if (tt_is_child_style(w->style)) send_message(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
+    if (tt_is_child_style(w->style)) send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
     if (!(top = tt_window_get(top_hwnd))) return;
-    if ((top->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && active_hwnd != top_hwnd)
+    if ((top->style & (WS_MINIMIZE | WS_VISIBLE)) == WS_VISIBLE && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != top_hwnd)
         foreground(top, true);
 }
 /* WM_SHOWWINDOW (SW_PARENTCLOSING / SW_PARENTOPENING) to every window h owns: a visible one to hide, one hidden that
@@ -327,65 +340,121 @@ static WINAPI BOOL tt_ShowOwnedPopups(HWND h, BOOL show)
     }
     pthread_mutex_unlock(&win_lock);
     for (HWND o : owned)
-        send_message(o, WM_SHOWWINDOW, show ? 1 /* SW_SHOWNORMAL */ : 0 /* SW_HIDE */, show ? 3 /* SW_PARENTOPENING */ : 1 /* SW_PARENTCLOSING */);
+        send_notify(o, WM_SHOWWINDOW, show ? 1 /* SW_SHOWNORMAL */ : 0 /* SW_HIDE */, show ? 3 /* SW_PARENTOPENING */ : 1 /* SW_PARENTCLOSING */);
     return TRUE;
 }
-static WINAPI HWND tt_GetForegroundWindow(void) { return active_hwnd; }
-static WINAPI HWND tt_GetActiveWindow(void) { return active_hwnd; }
+static inline bool own_input_queue(const tt_window *w)
+{
+    return w && w->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)w->thread->tid);
+}
+HWND tt_user_focus_window(void) { return __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE); }
+static WINAPI HWND tt_GetForegroundWindow(void) { return __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE); }
+static WINAPI HWND tt_GetActiveWindow(void)
+{
+    HWND h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    return own_input_queue(tt_window_get(h)) ? h : NULL;
+}
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
-    HWND o = active_hwnd;
-    if (hooked(WH_CBT_) && h && h != o && tt_window_get(h) && cbt_refuses_activation(h, false)) return NULL;
-    if (tt_window *w = tt_window_get(h)) set_active(w); else active_hwnd = h;
-    return o;
+    HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    HWND prev = own_input_queue(tt_window_get(o)) ? o : NULL;
+    if (!h) {
+        if (!prev) return NULL;
+        HWND expected = prev;
+        __atomic_compare_exchange_n(&active_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        return prev;
+    }
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (!own_input_queue(w)) return NULL;
+    if (hooked(WH_CBT_) && h != o && cbt_refuses_activation(h, false)) return NULL;
+    set_active(w);
+    return prev;
 }
-static WINAPI HWND tt_GetFocus(void) { return focus_hwnd; }
+static WINAPI HWND tt_GetFocus(void)
+{
+    HWND h = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    if (!h) return NULL;
+    tt_window *w = tt_window_get(h);
+    if (w) return own_input_queue(w) ? h : NULL;
+    return tt_xembed_owns_child(h) ? h : NULL;
+}
 WINAPI HWND tt_user32::tt_SetFocus(HWND h)
 {
-    HWND o = focus_hwnd;
-    if (o == h) return o;
-    if (hooked(WH_CBT_) && (!h || tt_window_get(h)) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)o)) return NULL;
-    tt_window *ow = tt_window_get(o), *nw = tt_window_get(h);
+    tt_window *nw = h ? tt_window_get(h) : NULL;
+    if (h) {
+        if (nw) { if (!own_input_queue(nw)) return NULL; }
+        else if (!tt_xembed_owns_child(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    }
+    HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    tt_window *ow = tt_window_get(o);
+    HWND ret = ow ? (own_input_queue(ow) ? o : NULL) : (o && tt_xembed_owns_child(o) ? o : NULL);
+    if (!h && !ret) return NULL;
+    if (o == h) return ret;
+    if (hooked(WH_CBT_) && (!h || nw) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)o)) return NULL;
     /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
      * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */
     if (h && !nw && tt_xembed_owns_child(h)) {
         if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
-        focus_hwnd = h;
-        if (ow) send_message(o, WM_KILLFOCUS, (WPARAM)h, 0);
-        return o;
+        __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE);
+        if (ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
+        return ret;
     }
-    focus_hwnd = h;
+    __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE);
     if (o && !ow) tt_xembed_take_focus(o);   /* a child of another process embedded here had it: it is told */
     {   /* a window under a child embedded in another process's window: that process routes the keys here */
         HWND oe = embed_root(ow), ne = embed_root(nw);
         if (oe && oe != ne) tt_xembed_focus(oe, NULL, false);
         if (ne) tt_xembed_focus(ne, h, true);
     }
-    if (ow) send_message(o, WM_KILLFOCUS, (WPARAM)h, 0);
+    if (ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
     tt_imm_focus_changed(ow ? o : NULL, nw ? h : NULL);   /* WM_IME_SETCONTEXT, text input follows the focus */
-    if (nw) send_message(h, WM_SETFOCUS, (WPARAM)o, 0);
-    return o;
+    if (nw) send_notify(h, WM_SETFOCUS, (WPARAM)o, 0);
+    return ret;
 }
 /* the window losing the capture gets WM_CAPTURECHANGED (lParam: the new holder) */
 static void embed_capture_note(HWND o)
 {
-    HWND oe = embed_root(tt_window_get(o)), ne = embed_root(tt_window_get(capture_hwnd));
+    HWND oe = embed_root(tt_window_get(o)), ne = embed_root(tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE)));
     if (oe && oe != ne) tt_xembed_capture(oe, false);
     if (ne && ne != oe) tt_xembed_capture(ne, true);
+}
+static HWND release_own_capture(void)
+{
+    for (;;) {
+        HWND o = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+        if (!o || !own_input_queue(tt_window_get(o))) return NULL;
+        if (__atomic_compare_exchange_n(&capture_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (tt_window_get(o)) send_notify(o, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+            embed_capture_note(o);
+            return o;
+        }
+    }
 }
 static WINAPI HWND tt_SetCapture(HWND h)
 {
     extern bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return NULL;
-    HWND o = capture_hwnd; HWND r = set_capture(tt_window_get(h) ? h : NULL); embed_capture_note(o); return r;
+    if (!h) return release_own_capture();
+    tt_window *w = tt_window_get(h);
+    if (!w || !own_input_queue(w)) return NULL;
+    HWND o = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+    HWND r = set_capture(h);
+    embed_capture_note(o);
+    return own_input_queue(tt_window_get(r)) ? r : NULL;
 }
 static WINAPI BOOL tt_ReleaseCapture(void)
 {
     extern bool tt_menu_in_mode(void);
     if (tt_menu_in_mode()) return FALSE;
-    HWND o = capture_hwnd; set_capture(NULL); embed_capture_note(o); return TRUE;
+    release_own_capture();
+    return TRUE;
 }
-static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
+static WINAPI HWND tt_GetCapture(void)
+{
+    HWND h = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
+    return own_input_queue(tt_window_get(h)) ? h : NULL;
+}
 /* FlashWindow(Ex): the window asks for the user's attention. On Wayland that is an activation request
  * without an input serial (xdg_activation_v1): the compositor flashes the task bar entry until the
  * user goes to the window; it cannot be stopped from here (FLASHW_STOP does nothing) and the count and
@@ -418,10 +487,10 @@ static void update_now(tt_window *w, UINT f, int depth = 0)
 {
     if (!w || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
     if (f & RDW_UPDATENOW_) {
-        if (w->needs_paint) send_message(w->hwnd, WM_PAINT, 0, 0);
-        else if (w->needs_ncpaint) { w->needs_ncpaint = false; send_message(w->hwnd, 0x0085 /* WM_NCPAINT */, 1, 0); }
+        if (w->needs_paint) send_notify(w->hwnd, WM_PAINT, 0, 0);
+        else if (w->needs_ncpaint) { w->needs_ncpaint = false; send_notify(w->hwnd, 0x0085 /* WM_NCPAINT */, 1, 0); }
     } else if (f & RDW_ERASENOW_) {
-        if (w->needs_ncpaint) { w->needs_ncpaint = false; send_message(w->hwnd, 0x0085, 1, 0); }
+        if (w->needs_ncpaint) { w->needs_ncpaint = false; send_notify(w->hwnd, 0x0085, 1, 0); }
         if (w->erase_pending && w->thread == tt_ensure_thread()) {
             /* the background of the update region, which stays invalid for the WM_PAINT */
             typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);

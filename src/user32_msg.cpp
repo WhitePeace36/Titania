@@ -148,14 +148,16 @@ static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, UL
         return TRUE;
     }
     if (pointer_message(m, w, l)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+    if (!s) return FALSE;
     /* the reply goes to the sender's queue whenever the receiver gets to the message, maybe after the sender ended:
      * pinned, so it is never recycled for another thread meanwhile (review 100 F2: a freed sender was dereferenced) */
     if (kind == SENT_CALLBACK && cb) tt_thread_pin(me);
-    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
     s->hwnd = h; s->msg = m; s->w = w; s->l = l; s->sender = me; s->kind = kind; s->cb = cb; s->cb_data = data; s->from = from;
     queue_sent(win->thread, s);
     return TRUE;
 }
+void tt_user32::send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp) { send_async(h, m, wp, lp, nullptr, 0, SENT_NOTIFY, 2); }
 static WINAPI BOOL tt_SendNotifyMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY, 2); }
 static WINAPI BOOL tt_SendNotifyMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { return send_async(h, m, w, l, nullptr, 0, SENT_NOTIFY, 1); }
 static WINAPI BOOL tt_SendMessageCallbackW(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data)

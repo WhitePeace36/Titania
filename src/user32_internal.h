@@ -422,6 +422,9 @@ __attribute__((noinline)) bool runtime_takes_unicode(const tt_window *w, const v
 LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from, UINT flags, UINT timeout, LRESULT *res);
 LRESULT send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t from);
+void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
+bool same_input_queue(DWORD a, DWORD b);
+void attach_thread_exit(DWORD tid);
 void send_size_move(tt_window *w);
 bool sent_abandon(tt_sent *s);
 void sent_free_unwaited(tt_sent *s);
@@ -778,6 +781,8 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     return call(m, wp, lp);
 }
 BOOL tt_user_get_beep(void);
+bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
+HWND tt_user_focus_window(void);
 
 /* Windows' stacking order: topmost top-level windows above the others, then the z-order key */
 static inline bool z_above(const tt_window *a, const tt_window *b)

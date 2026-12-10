@@ -1041,7 +1041,7 @@ static void send_parent_notify(tt_window *w, UINT event, POINT spt)
         tt_window *p = tt_window_get(w->parent);
         if (!p) break;
         LONG ox, oy; client_origin(p, &ox, &oy);
-        send_message(p->hwnd, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)event, (LPARAM)((((spt.y - oy) & 0xFFFF) << 16) | ((spt.x - ox) & 0xFFFF)));
+        send_notify(p->hwnd, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)event, (LPARAM)((((spt.y - oy) & 0xFFFF) << 16) | ((spt.x - ox) & 0xFFFF)));
         w = p;
     }
 }
@@ -1049,14 +1049,14 @@ static void send_parent_notify(tt_window *w, UINT event, POINT spt)
  * WM_ACTIVATE with WA_CLICKACTIVE); the compositor's focus event that follows finds it active */
 static bool mouse_activate(tt_window *top)   /* false: a WH_CBT hook refused it */
 {
-    if (!top || active_hwnd == top->hwnd) return true;
+    if (!top || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == top->hwnd) return true;
     if (hooked(WH_CBT_) && (cbt_refuses_activation(top->hwnd, true) || top->destroyed)) return false;
-    HWND prev = active_hwnd;
+    HWND prev = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     tt_window *pw = tt_window_get(prev);
     set_active(top);
-    if (pw && pw->thread == top->thread) { send_message(prev, WM_NCACTIVATE, FALSE, 0); send_message(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE, HIWORD fMinimized */, (LPARAM)top->hwnd); }
-    send_message(top->hwnd, WM_NCACTIVATE, TRUE, 0);
-    send_message(top->hwnd, WM_ACTIVATE, 2 /* WA_CLICKACTIVE */, (LPARAM)prev);
+    if (pw && pw->thread == top->thread) { send_notify(prev, WM_NCACTIVATE, FALSE, 0); send_notify(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE, HIWORD fMinimized */, (LPARAM)top->hwnd); }
+    send_notify(top->hwnd, WM_NCACTIVATE, TRUE, 0);
+    send_notify(top->hwnd, WM_ACTIVATE, 2 /* WA_CLICKACTIVE */, (LPARAM)prev);
     tt_wl_activate(top->wl);
     return true;
 }
@@ -1075,7 +1075,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return false;
-    if (tt_window *c = tt_window_get(capture_hwnd)) {   /* captured since it was queued */
+    if (tt_window *c = tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE))) {   /* captured since it was queued */
         retarget(m, c);
         return !(hooked(WH_MOUSE_) && mouse_hook_eats(m, 1 /* HTCLIENT */, remove, extra));
     }
@@ -1130,11 +1130,13 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     if (press) {
         send_parent_notify(w, msg | (msg == WM_XBUTTONDOWN ? (UINT)(m->wParam & 0xFFFF0000) : 0), m->pt);
         if (!tt_window_get(w->hwnd)) return false;
-        if (w->hwnd != active_hwnd) {
+        if (w->hwnd != __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
             tt_window *top = w;
             while ((tt_is_child(top)) && tt_window_get(top->parent)) top = tt_window_get(top->parent);
             if ((top->style & (WS_POPUP | WS_CHILD)) != WS_CHILD) {
-                LRESULT ma = send_message(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
+                LRESULT ma = 0;
+                if (w->thread == tt_ensure_thread()) ma = send_message(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
+                else send_message_ex(w->hwnd, 0x0021 /* WM_MOUSEACTIVATE */, (WPARAM)top->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht), 2, 0x0002 /* SMTO_ABORTIFHUNG */, 500, &ma);
                 switch (ma) {
                 case 4: eat = true; break;                      /* MA_NOACTIVATEANDEAT */
                 case 3: break;                                  /* MA_NOACTIVATE */
@@ -1255,12 +1257,15 @@ static bool thread_exists(DWORD tid)
 static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
 {
     if (!gi || gi->cbSize != sizeof *gi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_window *act = tt_window_get(active_hwnd);
-    if (!tid) tid = act ? (DWORD)act->thread->tid : 0;          /* 0: the foreground thread */
+    HWND act_h = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    tt_window *act = tt_window_get(act_h);
+    if (!tid) tid = act && act->thread ? (DWORD)act->thread->tid : 0;   /* 0: the foreground thread */
     if (!tid || !thread_exists(tid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    auto mine = [&](HWND h) -> HWND { tt_window *w = tt_window_get(h); return w && (DWORD)w->thread->tid == tid ? h : NULL; };
+    auto mine = [&](HWND h) -> HWND { tt_window *w = tt_window_get(h); return w && w->thread && same_input_queue(tid, (DWORD)w->thread->tid) ? h : NULL; };
     memset((char *)gi + sizeof(DWORD), 0, sizeof *gi - sizeof(DWORD));
-    gi->hwndActive = mine(active_hwnd); gi->hwndFocus = mine(focus_hwnd); gi->hwndCapture = mine(capture_hwnd);
+    gi->hwndActive = mine(act_h);
+    gi->hwndFocus = mine(__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE));
+    gi->hwndCapture = mine(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE));
     extern DWORD tt_menu_gui_flags(DWORD tid);
     gi->flags |= tt_menu_gui_flags(tid);
     HWND ch; RECT cr; bool vis;
@@ -1270,13 +1275,76 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
     }
     return TRUE;
 }
+struct attach_edge { DWORD a, b, count; };
+static pthread_mutex_t attach_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<attach_edge> attach_edges;
+static uint32_t attach_count;
+bool tt_user32::same_input_queue(DWORD a, DWORD b)
+{
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return false;
+    pthread_mutex_lock(&attach_lock);
+    bool found = false;
+    if (!attach_edges.empty()) {
+        DWORD q[64];
+        size_t head = 0, tail = 0;
+        q[tail++] = a;
+        while (head < tail && !found) {
+            DWORD cur = q[head++];
+            for (const attach_edge &e : attach_edges) {
+                DWORD nxt = e.a == cur ? e.b : (e.b == cur ? e.a : 0);
+                if (!nxt) continue;
+                if (nxt == b) { found = true; break; }
+                bool seen = false;
+                for (size_t i = 0; i < tail; i++) if (q[i] == nxt) { seen = true; break; }
+                if (!seen && tail < 64) q[tail++] = nxt;
+            }
+        }
+    }
+    pthread_mutex_unlock(&attach_lock);
+    return found;
+}
+void tt_user32::attach_thread_exit(DWORD tid)
+{
+    if (__atomic_load_n(&attach_count, __ATOMIC_ACQUIRE) == 0) return;
+    pthread_mutex_lock(&attach_lock);
+    uint32_t removed = 0;
+    size_t out = 0;
+    for (size_t i = 0; i < attach_edges.size(); i++) {
+        if (attach_edges[i].a == tid || attach_edges[i].b == tid) removed += attach_edges[i].count;
+        else attach_edges[out++] = attach_edges[i];
+    }
+    attach_edges.resize(out);
+    if (removed) __atomic_sub_fetch(&attach_count, removed, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&attach_lock);
+}
 static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
 {
-    (void)attach;
-    /* Titania keeps one input state (keys, focus, active window, capture) per process, so every
-     * thread already shares it; the call only validates its arguments */
     if (from == to || !thread_exists(from) || !thread_exists(to)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return TRUE;
+    DWORD lo = from < to ? from : to, hi = from < to ? to : from;
+    pthread_mutex_lock(&attach_lock);
+    if (attach) {
+        bool inc = false;
+        for (attach_edge &e : attach_edges) {
+            if (e.a == lo && e.b == hi) { e.count++; inc = true; break; }
+        }
+        if (!inc) attach_edges.push_back({ lo, hi, 1 });
+        __atomic_add_fetch(&attach_count, 1, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&attach_lock);
+        return TRUE;
+    }
+    for (size_t i = 0; i < attach_edges.size(); i++) {
+        if (attach_edges[i].a == lo && attach_edges[i].b == hi) {
+            if (--attach_edges[i].count == 0) attach_edges.erase(attach_edges.begin() + (ptrdiff_t)i);
+            __atomic_sub_fetch(&attach_count, 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&attach_lock);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&attach_lock);
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
 }
 static WINAPI BOOL tt_InvalidateRgn(HWND h, HANDLE rgn, BOOL erase) { return tt_RedrawWindow(h, NULL, rgn, RDW_INVALIDATE_ | (erase ? RDW_ERASE_ : 0)); }
 static WINAPI BOOL tt_ValidateRgn(HWND h, HANDLE rgn) { return tt_RedrawWindow(h, NULL, rgn, RDW_VALIDATE_ | RDW_NOCHILDREN_); }

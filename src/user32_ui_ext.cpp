@@ -314,20 +314,45 @@ LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM l
     typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
-    static void *s1, *s2, *s3, *s4, *s5;
+    typedef LRESULT (WINAPI *smt_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
+    typedef DWORD (WINAPI *wtp_t)(HWND, DWORD *);
+    typedef DWORD (WINAPI *gcp_t)(void);
+    static void *s1, *s2, *s3, *s4, *s5, *s6, *s7, *s8, *s9, *s10, *s11;
     auto pEw = u_fn<ew_t>(&s1, "user32", "EnumWindows");
     auto pPm = wide ? u_fn<pm_t>(&s2, "user32", "PostMessageW") : u_fn<pm_t>(&s3, "user32", "PostMessageA");
     auto pSm = wide ? u_fn<sm_t>(&s4, "user32", "SendMessageW") : u_fn<sm_t>(&s5, "user32", "SendMessageA");
+    auto pSnm = wide ? u_fn<pm_t>(&s6, "user32", "SendNotifyMessageW") : u_fn<pm_t>(&s7, "user32", "SendNotifyMessageA");
+    auto pSmt = wide ? u_fn<smt_t>(&s8, "user32", "SendMessageTimeoutW") : u_fn<smt_t>(&s9, "user32", "SendMessageTimeoutA");
+    auto pWtp = u_fn<wtp_t>(&s10, "user32", "GetWindowThreadProcessId");
+    auto pGcp = u_fn<gcp_t>(&s11, "kernel32", "GetCurrentProcessId");
     if (!pEw || !pPm || !pSm) return 1;
     if (recips == 0) recips = 0x00000008u; /* BSM_APPLICATIONS */
+    DWORD self_pid = (flags & 0x00000002u /* BSF_IGNORECURRENTTASK */) && pGcp ? pGcp() : 0;
     std::vector<HWND> wins;
     pEw([](HWND h, LPARAM l) WINAPI -> BOOL {
         ((std::vector<HWND> *)l)->push_back(h);
         return TRUE;
     }, (LPARAM)&wins);
     for (HWND h : wins) {
+        if ((flags & 0x00000002u /* BSF_IGNORECURRENTTASK */) && pWtp) {
+            DWORD pid = 0;
+            pWtp(h, &pid);
+            if (pid == self_pid) continue;
+        }
         if (flags & 0x00000010u /* BSF_POSTMESSAGE */) {
             pPm(h, msg, wp, lp);
+        } else if (flags & 0x00000008u /* BSF_NOHANG */) {
+            if (flags & 0x00000001u /* BSF_QUERY */) {
+                DWORD_PTR r = 0;
+                if (pSmt && pSmt(h, msg, wp, lp, 0x0002u /* SMTO_ABORTIFHUNG */, 500, &r) && r == 0x424D5144 /* BROADCAST_QUERY_DENY */) {
+                    if (pbsm) pbsm->hwnd = h;
+                    return 0;
+                }
+            } else if (pSnm) {
+                pSnm(h, msg, wp, lp);
+            } else {
+                pPm(h, msg, wp, lp);
+            }
         } else {
             LRESULT r = pSm(h, msg, wp, lp);
             if ((flags & 0x00000001u /* BSF_QUERY */) && r == 0x424D5144 /* BROADCAST_QUERY_DENY */) {
