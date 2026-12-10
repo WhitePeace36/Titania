@@ -1,0 +1,138 @@
+# combase: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+CLIPFORMAT_UserFree64	untested
+CLIPFORMAT_UserMarshal64	untested
+CLIPFORMAT_UserSize64	untested
+CLSIDFromProgIDEx	untested
+CoCopyProxy	untested
+CoCreateErrorInfo	untested
+CoCreateInstanceFromApp	not reached
+CoFreeUnusedLibrariesEx	untested
+CoGetActivationState	untested
+CoGetCallState	untested
+CoGetCallerTID	untested
+CoGetDefaultContext	untested
+CoGetErrorInfo	untested
+CoGetInstanceFromFile	not reached
+CoGetInstanceFromIStorage	untested
+CoInitializeWOW	untested
+CoIsOle1Class	untested
+CoQueryClientBlanket	untested
+CoQueryProxyBlanket	not reached
+CoRegisterActivationFilter	untested
+CoRegisterChannelHook	not reached
+CoRegisterMallocSpy	not reached
+CoRegisterSurrogate	untested
+CoRegisterSurrogateEx	not reached
+CoRevokeMallocSpy	not reached
+CoSetErrorInfo	untested
+CoSuspendClassObjects	untested
+CoWaitForMultipleObjects	untested
+DllDebugObjectRPCHook	untested
+HACCEL_UserFree	untested
+HACCEL_UserFree64	untested
+HACCEL_UserMarshal64	untested
+HACCEL_UserSize64	untested
+HBITMAP_UserFree64	untested
+HBITMAP_UserSize64	untested
+HBITMAP_UserUnmarshal64	untested
+HBRUSH_UserFree	not reached
+HBRUSH_UserMarshal	not reached
+HBRUSH_UserMarshal64	untested
+HBRUSH_UserSize	not reached
+HBRUSH_UserSize64	untested
+HBRUSH_UserUnmarshal	not reached
+HBRUSH_UserUnmarshal64	untested
+HDC_UserFree	not reached
+HDC_UserFree64	untested
+HDC_UserMarshal64	untested
+HDC_UserSize	not reached
+HDC_UserUnmarshal64	untested
+HGLOBAL_UserFree64	untested
+HGLOBAL_UserMarshal64	untested
+HGLOBAL_UserUnmarshal64	untested
+HICON_UserFree	not reached
+HICON_UserFree64	untested
+HICON_UserMarshal	not reached
+HICON_UserSize	not reached
+HICON_UserSize64	untested
+HICON_UserUnmarshal	not reached
+HICON_UserUnmarshal64	untested
+HMENU_UserFree	untested
+HMENU_UserFree64	untested
+HMENU_UserSize64	untested
+HMENU_UserUnmarshal64	untested
+HPALETTE_UserFree64	untested
+HPALETTE_UserMarshal64	untested
+HPALETTE_UserSize64	untested
+HWND_UserFree64	untested
+HWND_UserMarshal64	untested
+HWND_UserUnmarshal64	untested
+IIDFromString	not reached
+InternalCoStdMarshalObject	untested
+NdrProxyForwardingFunction10	untested
+NdrProxyForwardingFunction11	untested
+NdrProxyForwardingFunction12	untested
+NdrProxyForwardingFunction13	untested
+NdrProxyForwardingFunction14	untested
+NdrProxyForwardingFunction15	untested
+NdrProxyForwardingFunction16	untested
+NdrProxyForwardingFunction17	untested
+NdrProxyForwardingFunction18	untested
+NdrProxyForwardingFunction19	untested
+NdrProxyForwardingFunction20	untested
+NdrProxyForwardingFunction21	untested
+NdrProxyForwardingFunction22	untested
+NdrProxyForwardingFunction23	untested
+NdrProxyForwardingFunction24	untested
+NdrProxyForwardingFunction25	untested
+NdrProxyForwardingFunction26	untested
+NdrProxyForwardingFunction27	untested
+NdrProxyForwardingFunction28	untested
+NdrProxyForwardingFunction29	untested
+NdrProxyForwardingFunction30	untested
+NdrProxyForwardingFunction31	untested
+NdrProxyForwardingFunction32	untested
+NdrProxyForwardingFunction4	untested
+NdrProxyForwardingFunction5	untested
+NdrProxyForwardingFunction6	untested
+NdrProxyForwardingFunction7	untested
+NdrProxyForwardingFunction8	untested
+NdrProxyForwardingFunction9	untested
+ObjectStublessClient10	untested
+ObjectStublessClient11	untested
+ObjectStublessClient12	untested
+ObjectStublessClient13	untested
+ObjectStublessClient14	untested
+ObjectStublessClient15	untested
+ObjectStublessClient16	untested
+ObjectStublessClient17	untested
+ObjectStublessClient18	untested
+ObjectStublessClient19	untested
+ObjectStublessClient20	untested
+ObjectStublessClient21	untested
+ObjectStublessClient22	untested
+ObjectStublessClient23	untested
+ObjectStublessClient24	untested
+ObjectStublessClient25	untested
+ObjectStublessClient26	untested
+ObjectStublessClient27	untested
+ObjectStublessClient28	untested
+ObjectStublessClient29	untested
+ObjectStublessClient30	untested
+ObjectStublessClient31	untested
+ObjectStublessClient32	untested
+ObjectStublessClient4	untested
+ObjectStublessClient5	untested
+ObjectStublessClient6	untested
+ObjectStublessClient7	untested
+ObjectStublessClient8	untested
+ObjectStublessClient9	untested
+ProgIDFromCLSID	not reached
+RoFailFastWithErrorContext	untested
+RoFailFastWithErrorContextInternal2	untested
+RoGetServerActivatableClasses	untested
+RoReportUnhandledError	untested
+RoTransformErrorW	untested
+StringFromCLSID	not reached
+WindowsCompareStringOrdinal	not reached
+WindowsIsStringEmpty	not reached

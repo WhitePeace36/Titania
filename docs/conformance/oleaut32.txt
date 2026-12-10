@@ -1,0 +1,210 @@
+# oleaut32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+ClearCustData	not reached
+CreateTypeLib	untested
+DllCanUnloadNow	untested
+DllGetClassObject	untested
+DllRegisterServer	untested
+DllUnregisterServer	untested
+DosDateTimeToVariantTime	not reached
+OaBuildVersion	untested
+OaEnablePerUserTLibRegistration	untested
+OleCreatePropertyFrame	untested
+SafeArrayCreateEx	not reached
+SafeArrayDestroyData	not reached
+SafeArrayPtrOfIndex	not reached
+SafeArraySetIID	not reached
+SafeArraySetRecordInfo	untested
+SysAddRefString	untested
+SysReAllocStringLen	not reached
+SysReleaseString	untested
+VarBoolFromCy	not reached
+VarBoolFromDate	not reached
+VarBoolFromDec	not reached
+VarBoolFromDisp	untested
+VarBoolFromI1	not reached
+VarBoolFromI2	not reached
+VarBoolFromI8	not reached
+VarBoolFromR4	not reached
+VarBoolFromStr	not reached
+VarBoolFromUI1	not reached
+VarBoolFromUI2	not reached
+VarBoolFromUI4	untested
+VarBoolFromUI8	not reached
+VarBstrCat	not reached
+VarBstrCmp	not reached
+VarBstrFromBool	not reached
+VarBstrFromI2	untested
+VarBstrFromI4	not reached
+VarBstrFromI8	untested
+VarBstrFromR4	not reached
+VarBstrFromR8	not reached
+VarBstrFromUI1	untested
+VarBstrFromUI2	untested
+VarBstrFromUI4	untested
+VarCyFromBool	not reached
+VarCyFromDate	not reached
+VarCyFromDisp	untested
+VarCyFromI1	not reached
+VarCyFromI2	not reached
+VarCyFromI8	not reached
+VarCyFromR4	not reached
+VarCyFromR8	not reached
+VarCyFromUI1	not reached
+VarCyFromUI2	not reached
+VarCyFromUI4	not reached
+VarCyFromUI8	not reached
+VarDateFromBool	not reached
+VarDateFromCy	not reached
+VarDateFromDec	not reached
+VarDateFromDisp	untested
+VarDateFromI1	not reached
+VarDateFromI2	not reached
+VarDateFromI8	not reached
+VarDateFromR4	not reached
+VarDateFromUI1	not reached
+VarDateFromUI2	not reached
+VarDateFromUI4	not reached
+VarDateFromUI8	not reached
+VarDecFromCy	not reached
+VarDecFromDate	not reached
+VarDecFromDisp	untested
+VarDecFromI1	not reached
+VarDecFromI8	not reached
+VarDecFromR4	not reached
+VarDecFromR8	not reached
+VarDecFromUI1	not reached
+VarDecFromUI2	not reached
+VarDecFromUI4	not reached
+VarDecFromUI8	not reached
+VarI1FromBool	not reached
+VarI1FromCy	not reached
+VarI1FromDate	not reached
+VarI1FromDec	not reached
+VarI1FromDisp	untested
+VarI1FromI2	not reached
+VarI1FromI8	not reached
+VarI1FromR4	not reached
+VarI1FromStr	not reached
+VarI1FromUI1	not reached
+VarI1FromUI2	not reached
+VarI1FromUI4	not reached
+VarI1FromUI8	not reached
+VarI2FromBool	not reached
+VarI2FromCy	not reached
+VarI2FromDate	not reached
+VarI2FromDec	not reached
+VarI2FromDisp	untested
+VarI2FromI1	not reached
+VarI2FromI4	not reached
+VarI2FromI8	not reached
+VarI2FromR4	not reached
+VarI2FromR8	not reached
+VarI2FromUI1	not reached
+VarI2FromUI2	not reached
+VarI2FromUI4	not reached
+VarI2FromUI8	not reached
+VarI4FromBool	not reached
+VarI4FromDate	not reached
+VarI4FromDec	not reached
+VarI4FromI1	not reached
+VarI4FromI2	not reached
+VarI4FromI8	not reached
+VarI4FromR4	not reached
+VarI4FromR8	not reached
+VarI4FromStr	not reached
+VarI4FromUI1	not reached
+VarI4FromUI2	not reached
+VarI4FromUI4	not reached
+VarI4FromUI8	not reached
+VarI8FromBool	not reached
+VarI8FromCy	not reached
+VarI8FromDate	not reached
+VarI8FromDec	not reached
+VarI8FromDisp	untested
+VarI8FromI1	not reached
+VarI8FromI2	not reached
+VarI8FromR4	not reached
+VarI8FromR8	not reached
+VarI8FromStr	not reached
+VarI8FromUI1	not reached
+VarI8FromUI2	not reached
+VarI8FromUI4	not reached
+VarR4FromBool	not reached
+VarR4FromCy	not reached
+VarR4FromDate	not reached
+VarR4FromDec	not reached
+VarR4FromDisp	untested
+VarR4FromI1	not reached
+VarR4FromI2	not reached
+VarR4FromI4	not reached
+VarR4FromI8	not reached
+VarR4FromR8	not reached
+VarR4FromUI1	not reached
+VarR4FromUI2	not reached
+VarR4FromUI4	not reached
+VarR4FromUI8	not reached
+VarR8FromBool	not reached
+VarR8FromCy	not reached
+VarR8FromDate	not reached
+VarR8FromDisp	untested
+VarR8FromI1	not reached
+VarR8FromI2	not reached
+VarR8FromI4	not reached
+VarR8FromR4	not reached
+VarR8FromUI1	not reached
+VarR8FromUI2	not reached
+VarR8FromUI4	not reached
+VarR8FromUI8	not reached
+VarUI1FromBool	not reached
+VarUI1FromCy	not reached
+VarUI1FromDate	not reached
+VarUI1FromDec	not reached
+VarUI1FromDisp	not reached
+VarUI1FromI2	not reached
+VarUI1FromI4	not reached
+VarUI1FromI8	not reached
+VarUI1FromR4	not reached
+VarUI1FromR8	not reached
+VarUI1FromUI2	not reached
+VarUI1FromUI4	not reached
+VarUI1FromUI8	not reached
+VarUI2FromBool	not reached
+VarUI2FromCy	not reached
+VarUI2FromDate	not reached
+VarUI2FromDec	not reached
+VarUI2FromDisp	untested
+VarUI2FromI1	not reached
+VarUI2FromI2	not reached
+VarUI2FromI4	not reached
+VarUI2FromI8	not reached
+VarUI2FromR4	not reached
+VarUI2FromR8	not reached
+VarUI2FromUI1	not reached
+VarUI2FromUI4	not reached
+VarUI2FromUI8	not reached
+VarUI4FromCy	not reached
+VarUI4FromDate	not reached
+VarUI4FromDec	not reached
+VarUI4FromDisp	untested
+VarUI4FromI1	not reached
+VarUI4FromI2	not reached
+VarUI4FromI4	not reached
+VarUI4FromR4	not reached
+VarUI4FromR8	not reached
+VarUI4FromStr	not reached
+VarUI4FromUI1	not reached
+VarUI4FromUI2	not reached
+VarUI4FromUI8	not reached
+VarUI8FromCy	not reached
+VarUI8FromDate	not reached
+VarUI8FromDec	not reached
+VarUI8FromDisp	untested
+VarUI8FromI1	not reached
+VarUI8FromI2	not reached
+VarUI8FromI8	not reached
+VarUI8FromR4	not reached
+VarUI8FromR8	not reached
+VarUI8FromUI1	not reached
+VarUI8FromUI2	not reached
+VarUI8FromUI4	not reached
+VariantTimeToDosDateTime	not reached

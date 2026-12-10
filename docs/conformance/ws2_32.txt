@@ -1,0 +1,26 @@
+# ws2_32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+WSAConnect	untested
+WSAConnectByNameW	untested
+WSAEnumNameSpaceProvidersA	not reached
+WSAGetQOSByName	untested
+WSAGetServiceClassInfoA	untested
+WSAGetServiceClassInfoW	untested
+WSAGetServiceClassNameByClassIdA	untested
+WSAInstallServiceClassA	untested
+WSAInstallServiceClassW	untested
+WSANSPIoctl	untested
+WSARemoveServiceClass	untested
+WSASetEvent	untested
+WSASetServiceA	untested
+WSASetServiceW	untested
+WSCEnableNSProvider	untested
+WSCEnumProtocols	untested
+WSCEnumProtocols32	untested
+WSCGetProviderPath	not reached
+WSCInstallNameSpace	untested
+WSCInstallProvider64_32	untested
+WSCSetApplicationCategory	untested
+WSCUnInstallNameSpace	untested
+WSCWriteProviderOrder	untested
+gethostbyaddr	untested
+getnameinfo	untested

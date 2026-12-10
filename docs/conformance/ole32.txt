@@ -1,0 +1,105 @@
+# ole32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+CLIPFORMAT_UserFree64	untested
+CLIPFORMAT_UserMarshal64	untested
+CLIPFORMAT_UserSize64	untested
+CLSIDFromProgIDEx	untested
+CoCopyProxy	untested
+CoCreateInstanceFromApp	not reached
+CoFreeAllLibraries	untested
+CoFreeLibrary	untested
+CoFreeUnusedLibrariesEx	untested
+CoGetActivationState	untested
+CoGetCallState	untested
+CoGetCallerTID	untested
+CoGetDefaultContext	untested
+CoGetInstanceFromFile	not reached
+CoGetInstanceFromIStorage	untested
+CoInitializeWOW	untested
+CoIsOle1Class	untested
+CoLoadLibrary	untested
+CoQueryClientBlanket	untested
+CoQueryProxyBlanket	not reached
+CoRegisterActivationFilter	untested
+CoRegisterChannelHook	not reached
+CoRegisterMallocSpy	not reached
+CoRegisterSurrogate	untested
+CoRegisterSurrogateEx	not reached
+CoRevokeMallocSpy	not reached
+CoSuspendClassObjects	untested
+CoWaitForMultipleObjects	untested
+DestroyRunningObjectTable	untested
+DllDebugObjectRPCHook	untested
+DllGetClassObject	untested
+DllRegisterServer	untested
+DllUnregisterServer	untested
+HACCEL_UserFree	untested
+HACCEL_UserFree64	untested
+HACCEL_UserMarshal64	untested
+HACCEL_UserSize64	untested
+HBITMAP_UserFree64	untested
+HBITMAP_UserSize64	untested
+HBITMAP_UserUnmarshal64	untested
+HBRUSH_UserFree	not reached
+HBRUSH_UserMarshal	not reached
+HBRUSH_UserMarshal64	untested
+HBRUSH_UserSize	not reached
+HBRUSH_UserSize64	untested
+HBRUSH_UserUnmarshal	not reached
+HBRUSH_UserUnmarshal64	untested
+HDC_UserFree	not reached
+HDC_UserFree64	untested
+HDC_UserMarshal64	untested
+HDC_UserSize	not reached
+HDC_UserUnmarshal64	untested
+HENHMETAFILE_UserFree	not reached
+HENHMETAFILE_UserMarshal	not reached
+HENHMETAFILE_UserSize	not reached
+HENHMETAFILE_UserUnmarshal	not reached
+HGLOBAL_UserFree64	untested
+HGLOBAL_UserMarshal64	untested
+HGLOBAL_UserUnmarshal64	untested
+HICON_UserFree	not reached
+HICON_UserFree64	untested
+HICON_UserMarshal	not reached
+HICON_UserSize	not reached
+HICON_UserSize64	untested
+HICON_UserUnmarshal	not reached
+HICON_UserUnmarshal64	untested
+HMENU_UserFree	untested
+HMENU_UserFree64	untested
+HMENU_UserSize64	untested
+HMENU_UserUnmarshal64	untested
+HMETAFILEPICT_UserFree	not reached
+HMETAFILE_UserFree	not reached
+HMETAFILE_UserMarshal	not reached
+HMETAFILE_UserSize	not reached
+HMETAFILE_UserUnmarshal	not reached
+HPALETTE_UserFree64	untested
+HPALETTE_UserMarshal64	untested
+HPALETTE_UserSize64	untested
+HWND_UserFree64	untested
+HWND_UserMarshal64	untested
+HWND_UserUnmarshal64	untested
+IIDFromString	not reached
+Ole32DllGetClassObject	untested
+OleConvertIStorageToOLESTREAMEx	untested
+OleCreateEmbeddingHelper	not reached
+OleCreateFromData	not reached
+OleCreateFromDataEx	untested
+OleCreateFromFileEx	untested
+OleCreateLink	untested
+OleCreateLinkFromData	untested
+OleCreateLinkToFile	untested
+OleCreateStaticFromData	not reached
+OleDoAutoConvert	not reached
+OleGetIconOfClass	untested
+OleGetIconOfFile	untested
+OleInitializeWOW	untested
+OleMetafilePictFromIconAndLabel	not reached
+OleNoteObjectVisible	untested
+OleQueryLinkFromData	untested
+OleRegEnumFormatEtc	untested
+ProgIDFromCLSID	not reached
+PropSysAllocString	untested
+PropSysFreeString	untested
+StringFromCLSID	not reached

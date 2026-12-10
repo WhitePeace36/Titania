@@ -1,0 +1,16 @@
+# shell32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+DragQueryFile	untested
+ExtractIconA	not reached
+ExtractIconExA	untested
+ILLoadFromStream	untested
+OpenRegStream	untested
+SHFileOperation	untested
+SHFreeShared	not reached
+SHGetPathFromIDListA	not reached
+SHLockShared	not reached
+SHOpenWithDialog	untested
+SHQueryUserNotificationState	untested
+SHSetInstanceExplorer	untested
+SHUnlockShared	not reached
+Shell_NotifyIcon	untested
+StrNCpyW	untested

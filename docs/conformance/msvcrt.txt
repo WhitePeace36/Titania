@@ -1,0 +1,978 @@
+# msvcrt: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+$I10_OUTPUT	untested
+??0__non_rtti_object@@QAE@ABV0@@Z	untested
+??0__non_rtti_object@@QAE@PBD@Z	untested
+??0__non_rtti_object@@QEAA@AEBV0@@Z	untested
+??0__non_rtti_object@@QEAA@PEBD@Z	untested
+??0bad_cast@@AAE@PBQBD@Z	untested
+??0bad_cast@@AEAA@PEBQEBD@Z	untested
+??0bad_cast@@QAE@ABQBD@Z	untested
+??0bad_cast@@QAE@ABV0@@Z	untested
+??0bad_cast@@QAE@PBD@Z	untested
+??0bad_cast@@QEAA@AEBQEBD@Z	untested
+??0bad_cast@@QEAA@AEBV0@@Z	untested
+??0bad_cast@@QEAA@PEBD@Z	untested
+??0bad_typeid@@QAE@ABV0@@Z	untested
+??0bad_typeid@@QAE@PBD@Z	untested
+??0bad_typeid@@QEAA@AEBV0@@Z	untested
+??0bad_typeid@@QEAA@PEBD@Z	untested
+??0exception@@QAE@ABQBD@Z	untested
+??0exception@@QAE@ABQBDH@Z	untested
+??0exception@@QAE@ABV0@@Z	untested
+??0exception@@QAE@XZ	untested
+??0exception@@QEAA@AEBQEBD@Z	untested
+??0exception@@QEAA@AEBQEBDH@Z	untested
+??0exception@@QEAA@AEBV0@@Z	untested
+??0exception@@QEAA@XZ	untested
+??1__non_rtti_object@@UAE@XZ	untested
+??1__non_rtti_object@@UEAA@XZ	untested
+??1bad_cast@@UAE@XZ	untested
+??1bad_cast@@UEAA@XZ	untested
+??1bad_typeid@@UAE@XZ	untested
+??1bad_typeid@@UEAA@XZ	untested
+??1exception@@UAE@XZ	untested
+??1exception@@UEAA@XZ	untested
+??1type_info@@UAE@XZ	untested
+??1type_info@@UEAA@XZ	untested
+??2@YAPAXI@Z	untested
+??2@YAPAXIHPBDH@Z	untested
+??2@YAPEAX_K@Z	untested
+??2@YAPEAX_KHPEBDH@Z	untested
+??3@YAXPAX@Z	untested
+??3@YAXPEAX@Z	untested
+??4__non_rtti_object@@QAEAAV0@ABV0@@Z	untested
+??4__non_rtti_object@@QEAAAEAV0@AEBV0@@Z	untested
+??4bad_cast@@QAEAAV0@ABV0@@Z	untested
+??4bad_cast@@QEAAAEAV0@AEBV0@@Z	untested
+??4bad_typeid@@QAEAAV0@ABV0@@Z	untested
+??4bad_typeid@@QEAAAEAV0@AEBV0@@Z	untested
+??4exception@@QAEAAV0@ABV0@@Z	untested
+??4exception@@QEAAAEAV0@AEBV0@@Z	untested
+??8type_info@@QBEHABV0@@Z	untested
+??8type_info@@QEBAHAEBV0@@Z	untested
+??9type_info@@QBEHABV0@@Z	untested
+??9type_info@@QEBAHAEBV0@@Z	untested
+??_7__non_rtti_object@@6B@	untested
+??_7bad_cast@@6B@	untested
+??_7bad_typeid@@6B@	untested
+??_7exception@@6B@	untested
+??_7type_info@@6B@	untested
+??_E__non_rtti_object@@UAEPAXI@Z	untested
+??_Ebad_cast@@UAEPAXI@Z	untested
+??_Ebad_typeid@@UAEPAXI@Z	untested
+??_Eexception@@UAEPAXI@Z	untested
+??_Fbad_cast@@QAEXXZ	untested
+??_Fbad_cast@@QEAAXXZ	untested
+??_Fbad_typeid@@QAEXXZ	untested
+??_Fbad_typeid@@QEAAXXZ	untested
+??_G__non_rtti_object@@UAEPAXI@Z	untested
+??_Gbad_cast@@UAEPAXI@Z	untested
+??_Gbad_typeid@@UAEPAXI@Z	untested
+??_Gexception@@UAEPAXI@Z	untested
+??_U@YAPAXI@Z	untested
+??_U@YAPAXIHPBDH@Z	untested
+??_U@YAPEAX_K@Z	untested
+??_U@YAPEAX_KHPEBDH@Z	untested
+??_V@YAXPAX@Z	untested
+??_V@YAXPEAX@Z	untested
+?_name_internal_method@type_info@@QBEPBDPAU__type_info_node@@@Z	untested
+?_name_internal_method@type_info@@QEBAPEBDPEAU__type_info_node@@@Z	untested
+?_query_new_handler@@YAP6AHI@ZXZ	untested
+?_query_new_handler@@YAP6AH_K@ZXZ	untested
+?_query_new_mode@@YAHXZ	untested
+?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z	untested
+?_set_new_handler@@YAP6AH_K@ZP6AH0@Z@Z	untested
+?_set_new_mode@@YAHH@Z	untested
+?_set_se_translator@@YAP6AXIPAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z	untested
+?_set_se_translator@@YAP6AXIPEAU_EXCEPTION_POINTERS@@@ZP6AXI0@Z@Z	untested
+?_type_info_dtor_internal_method@type_info@@QAEXXZ	untested
+?_type_info_dtor_internal_method@type_info@@QEAAXXZ	untested
+?before@type_info@@QBEHABV1@@Z	untested
+?before@type_info@@QEBAHAEBV1@@Z	untested
+?name@type_info@@QBEPBDXZ	untested
+?name@type_info@@QEBAPEBDXZ	untested
+?raw_name@type_info@@QBEPBDXZ	untested
+?raw_name@type_info@@QEBAPEBDXZ	untested
+?set_new_handler@@YAP6AXXZP6AXXZ@Z	untested
+?set_terminate@@YAP6AXXZP6AXXZ@Z	untested
+?set_unexpected@@YAP6AXXZP6AXXZ@Z	untested
+?terminate@@YAXXZ	untested
+?unexpected@@YAXXZ	untested
+?what@exception@@UBEPBDXZ	untested
+?what@exception@@UEBAPEBDXZ	untested
+_CIacos	untested
+_CIasin	untested
+_CIatan	untested
+_CIatan2	untested
+_CIcos	untested
+_CIcosh	untested
+_CIexp	untested
+_CIfmod	untested
+_CIlog	untested
+_CIlog10	untested
+_CIsinh	untested
+_CIsqrt	untested
+_CItan	untested
+_CItanh	untested
+_CreateFrameInfo	untested
+_CxxThrowException	untested
+_EH_prolog	untested
+_FindAndUnlinkFrame	untested
+_Getmonths	untested
+_HUGE	untested
+_IsExceptionObjectToBeDestroyed	untested
+_NLG_Dispatch2	untested
+_NLG_Return2	untested
+_SetWinRTOutOfMemoryExceptionCallback	untested
+_W_Getdays	untested
+_W_Getmonths	untested
+_W_Gettnames	not reached
+_Wcsftime	untested
+_ZdlPv	untested
+_Znwm	untested
+__AdjustPointer	not reached
+__C_specific_handler_noexcept	untested
+__CppXcptFilter	untested
+__CxxDetectRethrow	untested
+__CxxExceptionFilter	untested
+__CxxFrameHandler	untested
+__CxxFrameHandler2	untested
+__CxxFrameHandler4	not reached
+__CxxLongjmpUnwind	untested
+__CxxLongjmpUnwind@4	untested
+__CxxQueryExceptionSize	untested
+__CxxRegisterExceptionObject	untested
+__CxxUnregisterExceptionObject	untested
+__DestructExceptionObject	not reached
+__NLG_Dispatch2	untested
+__NLG_Return2	untested
+___lc_collate_cp_func	untested
+___lc_handle_func	untested
+___mb_cur_max_func	not reached
+___mb_cur_max_l_func	not reached
+__acrt_iob_func	untested
+__badioinfo	untested
+__clean_type_info_names_internal	untested
+__conio_common_vcprintf	untested
+__conio_common_vcprintf_p	untested
+__conio_common_vcprintf_s	untested
+__conio_common_vcwprintf	untested
+__conio_common_vcwprintf_p	untested
+__conio_common_vcwprintf_s	untested
+__crtCaptureCurrentContext	untested
+__crtCapturePreviousContext	untested
+__crtCreateSymbolicLinkW	untested
+__crtGetFileInformationByHandleEx	untested
+__crtSetFileInformationByHandle	untested
+__crtTerminateProcess	untested
+__crtUnhandledException	untested
+__crt_debugger_hook	untested
+__current_exception	not reached
+__current_exception_context	untested
+__daylight	not reached
+__dllonexit	untested
+__dstbias	not reached
+__fastfail	not reached
+__fpe_flt_rounds	not reached
+__intrinsic_setjmp	untested
+__intrinsic_setjmpex	untested
+__isascii	untested
+__lc_codepage_func	untested
+__lconv_init	untested
+__p__acmdln	untested
+__p__commode	untested
+__p__daylight	not reached
+__p__environ	not reached
+__p__fmode	untested
+__p__iob	untested
+__p__mbcasemap	untested
+__p__osver	untested
+__p__pwctype	untested
+__p__timezone	not reached
+__p__tzname	untested
+__p__wcmdln	untested
+__p__wenviron	not reached
+__p__winmajor	untested
+__p__winminor	untested
+__pctype_func	untested
+__processing_throw	not reached
+__set_app_type	called
+__std_terminate	untested
+__stdio_common_vfprintf	not reached
+__stdio_common_vfprintf_p	untested
+__stdio_common_vfprintf_s	untested
+__stdio_common_vfscanf	untested
+__stdio_common_vfwprintf	not reached
+__stdio_common_vfwprintf_p	untested
+__stdio_common_vfwprintf_s	untested
+__stdio_common_vfwscanf	untested
+__stdio_common_vsnprintf_s	not reached
+__stdio_common_vsnwprintf_s	not reached
+__stdio_common_vsprintf_p	untested
+__stdio_common_vsprintf_s	untested
+__stdio_common_vswprintf	not reached
+__stdio_common_vswprintf_p	untested
+__stdio_common_vswprintf_s	untested
+__stdio_common_vswscanf	untested
+__strncnt	not reached
+__swprintf_l	untested
+__sys_errlist	not reached
+__sys_nerr	not reached
+__telemetry_main_invoke_trigger	untested
+__telemetry_main_return_trigger	untested
+__timezone	untested
+__tzname	untested
+__unDNameEx	untested
+__uncaught_exception	untested
+__uncaught_exceptions	untested
+__vcrt_GetModuleFileNameW	untested
+__vcrt_InitializeCriticalSectionEx	untested
+__vcrt_LoadLibraryExW	untested
+__vswprintf_l	not reached
+__wargv	untested
+__wcserror_s	untested
+_abnormal_termination	untested
+_abs64	untested
+_acmdln	untested
+_adjust_fdiv	untested
+_assert	untested
+_atodbl_l	not reached
+_atol_l	untested
+_atoldbl_l	untested
+_atoll_l	untested
+_beep	untested
+_byteswap_uint64	untested
+_byteswap_ulong	not reached
+_byteswap_ushort	untested
+_calloc_base	untested
+_calloc_crt	untested
+_cgets	untested
+_chgsign	untested
+_chgsignf	untested
+_chgsignl	untested
+_chmod	not reached
+_chsize	not reached
+_close_nolock	untested
+_commit	untested
+_commit_nolock	untested
+_commode	untested
+_configure_wide_argv	untested
+_control87	not reached
+_copysign	untested
+_copysignl	untested
+_cprintf	untested
+_cprintf_l	untested
+_cprintf_p	untested
+_cputs	untested
+_cputws	untested
+_creat	not reached
+_crt_debugger_hook	untested
+_cscanf	untested
+_cscanf_l	untested
+_cscanf_s	untested
+_cscanf_s_l	untested
+_ctime32	untested
+_ctime32_s	not reached
+_cwait	untested
+_cwprintf	untested
+_cwprintf_l	untested
+_cwprintf_p	untested
+_cwscanf	untested
+_cwscanf_l	untested
+_cwscanf_s	untested
+_cwscanf_s_l	untested
+_difftime32	untested
+_dsign	not reached
+_dummy_p	untested
+_encoded_null	not reached
+_except_handler2	untested
+_except_handler3	untested
+_except_handler4_common	untested
+_execl	untested
+_execle	untested
+_execlp	untested
+_execlpe	untested
+_execve	untested
+_execvp	untested
+_execvpe	untested
+_expand	untested
+_fclose_nolock	untested
+_fdsign	not reached
+_fflush_nolock	not reached
+_fgetc_nolock	untested
+_fgetchar	untested
+_fgetwc_nolock	untested
+_fgetwchar	untested
+_fileinfo	untested
+_findfirst32	not reached
+_findfirst32i64	untested
+_findfirst64	not reached
+_findfirst64i32	not reached
+_findfirsti64	untested
+_findnext32	not reached
+_findnext32i64	untested
+_findnext64	not reached
+_findnext64i32	not reached
+_findnexti64	untested
+_finite	not reached
+_finitef	untested
+_fpclass	untested
+_fprintf_l	untested
+_fprintf_p	untested
+_fprintf_p_l	untested
+_fprintf_s_l	untested
+_fputc_nolock	untested
+_fputchar	untested
+_fputwc_nolock	untested
+_fputwchar	untested
+_fread_nolock	untested
+_fread_nolock_s	untested
+_fscanf_s_l	untested
+_fseek_nolock	untested
+_fseeki64	untested
+_fseeki64_nolock	untested
+_fstat32	untested
+_fstat32i64	untested
+_fstat64i32	untested
+_fstati64	untested
+_ftell_nolock	untested
+_ftelli64	untested
+_ftelli64_nolock	untested
+_ftime	untested
+_ftime32_s	untested
+_futime	untested
+_fwprintf_l	untested
+_fwprintf_p	untested
+_fwprintf_p_l	untested
+_fwprintf_s_l	untested
+_fwrite_nolock	untested
+_fwscanf_l	untested
+_fwscanf_s_l	untested
+_get_environ	not reached
+_get_initial_wide_environment	not reached
+_get_invalid_parameter_handler	not reached
+_get_narrow_winmain_command_line	not reached
+_get_osver	untested
+_get_output_format	not reached
+_get_printf_count_output	untested
+_get_stream_buffer_pointers	not reached
+_get_thread_local_invalid_parameter_handler	not reached
+_get_unexpected	not reached
+_get_wenviron	not reached
+_get_wide_winmain_command_line	untested
+_get_winmajor	untested
+_get_winminor	untested
+_getc_nolock	untested
+_getch_nolock	untested
+_getchar_nolock	untested
+_getche	untested
+_getche_nolock	untested
+_getdrive	not reached
+_getmaxstdio	untested
+_getpid	untested
+_getwc_nolock	untested
+_getwch_nolock	untested
+_getwchar_nolock	untested
+_getwche	untested
+_getwche_nolock	untested
+_getws	untested
+_getws_s	untested
+_global_unwind2	untested
+_gmtime32	not reached
+_gmtime32_s	not reached
+_gmtime64_s	not reached
+_heapchk	untested
+_heapset	untested
+_hypot	untested
+_hypotf	untested
+_initialize_narrow_environment	untested
+_initialize_wide_environment	untested
+_invalid_parameter_noinfo	untested
+_invalid_parameter_noinfo_noreturn	untested
+_invoke_watson	untested
+_is_exception_typeof	not reached
+_isalnum_l	untested
+_isatty	untested
+_iscntrl_l	untested
+_isdigit_l	untested
+_isgraph_l	untested
+_islower_l	untested
+_ismbbgraph	untested
+_ismbbkana_l	untested
+_ismbblead_l	untested
+_ismbbtrail_l	untested
+_ismbcalnum	untested
+_ismbcalnum_l	untested
+_ismbcalpha_l	untested
+_ismbcdigit_l	untested
+_ismbcgraph	untested
+_ismbcgraph_l	untested
+_ismbchira_l	untested
+_ismbckata_l	untested
+_ismbcl0	not reached
+_ismbcl0_l	untested
+_ismbcl1_l	untested
+_ismbcl2	not reached
+_ismbcl2_l	untested
+_ismbclegal_l	untested
+_ismbclower	untested
+_ismbclower_l	untested
+_ismbcprint	untested
+_ismbcprint_l	untested
+_ismbcpunct	untested
+_ismbcpunct_l	untested
+_ismbcspace	untested
+_ismbcspace_l	untested
+_ismbcsymbol	untested
+_ismbcsymbol_l	untested
+_ismbcupper	untested
+_ismbcupper_l	untested
+_ismbslead_l	untested
+_ismbstrail_l	untested
+_isnan	not reached
+_isprint_l	untested
+_isupper_l	untested
+_iswalpha_l	untested
+_iswcntrl_l	untested
+_iswdigit_l	untested
+_iswgraph_l	untested
+_iswlower_l	untested
+_iswprint_l	untested
+_iswpunct_l	untested
+_iswspace_l	untested
+_iswupper_l	untested
+_iswxdigit_l	untested
+_itow	not reached
+_j1	untested
+_libm_sse2_acos_precise	untested
+_libm_sse2_asin_precise	untested
+_libm_sse2_atan_precise	untested
+_libm_sse2_cos_precise	untested
+_libm_sse2_exp_precise	untested
+_libm_sse2_log10_precise	untested
+_libm_sse2_log_precise	untested
+_libm_sse2_sin_precise	untested
+_libm_sse2_tan_precise	untested
+_local_unwind2	untested
+_local_unwind4	untested
+_localtime32	untested
+_lock	untested
+_lock_locales	untested
+_logb	not reached
+_logbf	untested
+_lseek_nolock	untested
+_lseeki64	untested
+_lseeki64_nolock	untested
+_ltow	not reached
+_ltow_s	untested
+_malloc_crt	called
+_mbbtombc_l	untested
+_mbbtype_l	not reached
+_mbcasemap	untested
+_mbccpy	not reached
+_mbccpy_l	untested
+_mbccpy_s_l	untested
+_mbcjistojms_l	untested
+_mbcjmstojis_l	untested
+_mbclen_l	untested
+_mbctohira_l	untested
+_mbctokata_l	untested
+_mbctolower_l	untested
+_mbctombb_l	untested
+_mbctoupper_l	untested
+_mblen_l	untested
+_mbsbtype_l	untested
+_mbscat	untested
+_mbscat_s_l	untested
+_mbschr_l	untested
+_mbscmp_l	not reached
+_mbscoll	untested
+_mbscoll_l	untested
+_mbscpy	untested
+_mbscpy_s_l	untested
+_mbscspn_l	untested
+_mbsdec_l	untested
+_mbsicmp_l	untested
+_mbsicoll	untested
+_mbsicoll_l	untested
+_mbsinc_l	untested
+_mbslen_l	untested
+_mbslwr_l	untested
+_mbslwr_s	not reached
+_mbslwr_s_l	untested
+_mbsnbcat_l	untested
+_mbsnbcat_s	not reached
+_mbsnbcat_s_l	untested
+_mbsnbcmp_l	untested
+_mbsnbcnt_l	untested
+_mbsnbcoll	untested
+_mbsnbcoll_l	untested
+_mbsnbcpy_l	untested
+_mbsnbcpy_s_l	untested
+_mbsnbicmp_l	untested
+_mbsnbicoll	untested
+_mbsnbicoll_l	untested
+_mbsnbset_l	untested
+_mbsncat	untested
+_mbsncat_l	untested
+_mbsnccnt_l	untested
+_mbsncmp_l	untested
+_mbsncoll_l	untested
+_mbsncpy_l	untested
+_mbsnextc_l	not reached
+_mbsnicmp	untested
+_mbsnicmp_l	untested
+_mbsnicoll_l	untested
+_mbsninc_l	untested
+_mbsnlen_l	untested
+_mbsnset	untested
+_mbsnset_l	untested
+_mbspbrk_l	untested
+_mbsrchr_l	untested
+_mbsrev_l	untested
+_mbsset_l	untested
+_mbsspn_l	untested
+_mbsspnp	not reached
+_mbsspnp_l	untested
+_mbsstr_l	untested
+_mbstok_l	untested
+_mbstok_s_l	untested
+_mbstowcs_l	untested
+_mbsupr_l	untested
+_mbsupr_s_l	untested
+_mbtowc_l	untested
+_mkgmtime32	not reached
+_mktime32	untested
+_nextafter	untested
+_nextafterf	untested
+_osplatform	not reached
+_pgmptr	untested
+_printf_l	untested
+_printf_p	untested
+_printf_p_l	untested
+_printf_s_l	untested
+_putc_nolock	untested
+_putch	untested
+_putch_nolock	untested
+_putchar_nolock	untested
+_putwc_nolock	untested
+_putwch	untested
+_putwch_nolock	untested
+_putwchar_nolock	untested
+_putws	untested
+_read_nolock	untested
+_realloc_base	untested
+_recalloc	untested
+_rotl	untested
+_rotl64	untested
+_rotr	untested
+_scanf_l	untested
+_scanf_s_l	untested
+_scprintf_l	untested
+_scprintf_p	untested
+_scprintf_p_l	untested
+_scwprintf_l	untested
+_scwprintf_p	untested
+_scwprintf_p_l	untested
+_seh_longjmp_unwind	untested
+_seh_longjmp_unwind4	untested
+_seh_longjmp_unwind4@4	untested
+_seh_longjmp_unwind@4	untested
+_set_abort_behavior	not reached
+_set_app_type	untested
+_set_controlfp	untested
+_set_errno	not reached
+_set_se_translator	not reached
+_set_thread_local_invalid_parameter_handler	not reached
+_setjmp3	untested
+_setmaxstdio	not reached
+_setusermatherr	untested
+_sleep	untested
+_snprintf_c	untested
+_snprintf_c_l	untested
+_snprintf_l	untested
+_snprintf_s_l	untested
+_snscanf	untested
+_snscanf_s	untested
+_snwprintf_l	untested
+_snwprintf_s_l	untested
+_snwscanf	untested
+_snwscanf_l	untested
+_snwscanf_s	untested
+_sopen_dispatch	not reached
+_sopen_s_nolock	untested
+_spawnlp	untested
+_spawnlpe	untested
+_spawnve	untested
+_spawnvpe	untested
+_splitpath	not reached
+_splitpath_s	untested
+_sprintf_l	untested
+_sprintf_p_l	untested
+_sprintf_s_l	untested
+_sscanf_l	untested
+_sscanf_s_l	untested
+_strdate	not reached
+_stricoll_l	untested
+_strlwr_s_l	untested
+_strncoll_l	untested
+_strnicoll	not reached
+_strnicoll_l	untested
+_strrev	untested
+_strtime	not reached
+_strtime_s	not reached
+_strtof_l	untested
+_strtold_l	untested
+_strtoui64_l	untested
+_strupr_l	untested
+_strxfrm_l	untested
+_swprintf	untested
+_swprintf_c	untested
+_swprintf_c_l	untested
+_swprintf_p	untested
+_swprintf_p_l	untested
+_swprintf_s_l	untested
+_swscanf_l	untested
+_sys_errlist	not reached
+_telli64	not reached
+_time32	untested
+_tolower	not reached
+_toupper	not reached
+_towlower_l	not reached
+_ui64tow_s	untested
+_umask	untested
+_umask_s	untested
+_ungetc_nolock	untested
+_ungetch_nolock	untested
+_ungetwc_nolock	untested
+_ungetwch_nolock	untested
+_unlock	untested
+_unlock_locales	untested
+_utime	untested
+_utime64	untested
+_vcprintf	untested
+_vcprintf_l	untested
+_vcprintf_p	untested
+_vcwprintf	untested
+_vcwprintf_l	untested
+_vcwprintf_p	untested
+_vfprintf_l	untested
+_vfprintf_p	untested
+_vfprintf_p_l	untested
+_vfprintf_s_l	untested
+_vfwprintf_l	untested
+_vfwprintf_p	untested
+_vfwprintf_p_l	untested
+_vfwprintf_s_l	untested
+_vprintf_l	untested
+_vprintf_p	untested
+_vprintf_p_l	untested
+_vprintf_s_l	untested
+_vscprintf	not reached
+_vscprintf_l	untested
+_vscprintf_p	untested
+_vscprintf_p_l	untested
+_vscwprintf	not reached
+_vscwprintf_l	untested
+_vscwprintf_p	untested
+_vscwprintf_p_l	untested
+_vsnprintf_c	untested
+_vsnprintf_c_l	untested
+_vsnprintf_l	untested
+_vsnprintf_s	untested
+_vsnprintf_s_l	untested
+_vsnwprintf	not reached
+_vsnwprintf_l	untested
+_vsnwprintf_s	not reached
+_vsnwprintf_s_l	untested
+_vsprintf_l	untested
+_vsprintf_p	not reached
+_vsprintf_p_l	untested
+_vsprintf_s_l	untested
+_vswprintf	not reached
+_vswprintf_c	not reached
+_vswprintf_c_l	not reached
+_vswprintf_l	not reached
+_vswprintf_p	untested
+_vswprintf_p_l	not reached
+_vswprintf_s_l	untested
+_vwprintf_l	untested
+_vwprintf_p	untested
+_vwprintf_p_l	untested
+_vwprintf_s_l	untested
+_wassert	untested
+_wchdir	untested
+_wchmod	untested
+_wcmdln	untested
+_wcreat	untested
+_wcreate_locale	not reached
+_wcscoll_l	untested
+_wcsftime_l	untested
+_wcslwr_l	untested
+_wcslwr_s_l	untested
+_wcsncoll	not reached
+_wcsncoll_l	untested
+_wcsnicmp_l	untested
+_wcsnicoll_l	untested
+_wcstod_l	untested
+_wcstoi64_l	untested
+_wcstol_l	untested
+_wcstombs_l	untested
+_wcstoui64_l	untested
+_wcstoul_l	untested
+_wcstoull_l	untested
+_wcsupr_l	untested
+_wcsupr_s_l	untested
+_wcsxfrm_l	untested
+_wctime	untested
+_wctime32	untested
+_wctime32_s	untested
+_wctime64_s	untested
+_wctomb_l	untested
+_wexecl	untested
+_wexecle	untested
+_wexeclp	untested
+_wexeclpe	untested
+_wexecv	untested
+_wexecve	untested
+_wexecvpe	untested
+_wfdopen	untested
+_wfindfirst	untested
+_wfindfirst32	untested
+_wfindfirst32i64	untested
+_wfindfirst64i32	untested
+_wfindfirsti64	untested
+_wfindnext	untested
+_wfindnext32	untested
+_wfindnext32i64	untested
+_wfindnext64	untested
+_wfindnext64i32	untested
+_wfindnexti64	untested
+_wfopen_s	not reached
+_wfreopen	untested
+_wfreopen_s	untested
+_wfullpath	untested
+_wgetcwd	untested
+_wgetdcwd	untested
+_wperror	untested
+_wpgmptr	untested
+_wprintf_l	untested
+_wprintf_p	untested
+_wprintf_p_l	untested
+_wprintf_s_l	untested
+_write_nolock	untested
+_wscanf_l	untested
+_wscanf_s_l	untested
+_wsopen_dispatch	untested
+_wsopen_s_nolock	untested
+_wspawnl	untested
+_wspawnle	untested
+_wspawnlp	untested
+_wspawnlpe	untested
+_wspawnv	untested
+_wspawnve	untested
+_wspawnvpe	untested
+_wsplitpath	untested
+_wstat	untested
+_wstat32	untested
+_wstat32i64	untested
+_wstat64	untested
+_wstati64	untested
+_wtoi64_l	untested
+_wtol_l	untested
+_wtoll_l	untested
+_wutime	untested
+_wutime32	untested
+_y1	untested
+_yn	untested
+acosf	not reached
+acosh	not reached
+acoshl	untested
+acosl	untested
+asinf	not reached
+asinh	not reached
+asinhl	untested
+asinl	untested
+atan2l	untested
+atanh	not reached
+atanhl	untested
+atanl	untested
+bsearch	not reached
+cbrt	untested
+cbrtf	untested
+cbrtl	untested
+ceilf	not reached
+ceill	untested
+copysign	untested
+copysignf	untested
+copysignl	untested
+coshf	not reached
+coshl	untested
+cosl	untested
+ctime_s	untested
+difftime	untested
+erfcf	untested
+erfcl	untested
+erff	untested
+erfl	untested
+exp2	not reached
+exp2f	not reached
+exp2l	untested
+expf	not reached
+expm1	not reached
+expm1f	untested
+fabsl	untested
+fdim	untested
+fdimf	untested
+fdiml	untested
+feholdexcept	not reached
+fesetexceptflag	not reached
+floorl	untested
+fma	not reached
+fmaf	untested
+fmal	untested
+fmaxl	untested
+fminl	untested
+fmodl	untested
+fprintf_s	untested
+freopen	not reached
+freopen_s	untested
+frexp	untested
+frexpf	untested
+frexpl	untested
+fscanf_s	untested
+fwprintf_s	untested
+fwscanf	untested
+getc	not reached
+getchar	untested
+gets_s	untested
+getwc	untested
+getwchar	untested
+gmtime_s	untested
+hypotl	untested
+ilogbl	untested
+imaxabs	untested
+is_wctype	untested
+isalnum	not reached
+isascii	untested
+iscntrl	not reached
+isctype	untested
+isgraph	not reached
+islower	not reached
+isxdigit	not reached
+labs	not reached
+ldexpl	untested
+ldiv	untested
+lgamma	untested
+lgammaf	untested
+llabs	not reached
+llrint	untested
+llrintf	untested
+llrintl	untested
+llround	untested
+llroundl	untested
+localtime_s	untested
+log10l	untested
+log1p	not reached
+log2	not reached
+log2f	untested
+log2l	untested
+logb	untested
+logbf	untested
+logbl	untested
+logf	not reached
+logl	untested
+lrint	untested
+lrintf	untested
+lrintl	untested
+lround	untested
+lroundf	untested
+lroundl	untested
+modf	untested
+modff	not reached
+modfl	untested
+nanf	untested
+nanl	untested
+nearbyint	untested
+nearbyintf	untested
+nearbyintl	untested
+nextafter	untested
+nextafterl	untested
+nexttoward	not reached
+nexttowardf	not reached
+nexttowardl	not reached
+perror	untested
+powf	untested
+powl	untested
+printf_s	untested
+putc	untested
+putchar	not reached
+putwc	untested
+putwchar	untested
+qsort_s	not reached
+remainder	not reached
+remainderf	untested
+remainderl	untested
+remquo	untested
+remquof	untested
+rint	not reached
+rintf	untested
+rintl	untested
+roundf	untested
+roundl	untested
+scalblnf	untested
+scalblnl	untested
+scalbn	untested
+scalbnf	untested
+scalbnl	untested
+scanf_s	untested
+setbuf	not reached
+sinhf	not reached
+sinhl	untested
+sinl	untested
+sqrtl	untested
+strcasecmp	untested
+stricmp	not reached
+strpbrk	not reached
+strtok_s	not reached
+strtoumax	untested
+swprintf_s	untested
+swscanf_s	not reached
+tanf	untested
+tanhf	not reached
+tanhl	untested
+tanl	untested
+tgamma	not reached
+tgammaf	untested
+tgammal	untested
+tmpfile_s	not reached
+truncf	untested
+truncl	untested
+ungetwc	untested
+vfprintf	untested
+vfprintf_s	untested
+vfscanf	untested
+vfwprintf	untested
+vfwprintf_s	untested
+vprintf	called
+vprintf_s	untested
+vsprintf	not reached
+vsprintf_s	untested
+vsscanf	not reached
+vswprintf_s	untested
+vswscanf	untested
+vwprintf	untested
+vwprintf_s	untested
+wcrtomb	not reached
+wcscspn	untested
+wcspbrk	not reached
+wcsspn	untested
+wcstoimax	untested
+wcstoumax	untested
+wctob	not reached
+wmemcpy	untested
+wmemmove	untested
+wmemmove_s	not reached
+wprintf_s	untested
+wscanf	untested
+wscanf_s	untested

@@ -19,7 +19,7 @@ make conformance DLL=ntdll REPEAT=4         # run each unit 4 times, put what di
 
 A unit got **worse** when its status dropped (ok, failures, crash or time-out), a line fails that did not fail before, or
 it made less than half of its checks. It is run a second time before that counts. `missing` (Titania has no such
-DLL) and `deferred` (`tests/conformance/status.txt`) are not failures.
+DLL), `noload` (a DLL the test is linked to is missing) and `deferred` (`tests/conformance/status.txt`) are not failures.
 
 ## Record new results
 
@@ -107,18 +107,18 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | cryptowinrt | 1 | 0 / 0 / 1 / 0 | - |
 | cryptui | 1 | 0 / 1 / 0 / 0 | - |
 | cryptxml | 1 | 0 / 1 / 0 / 0 | - |
-| d2d1 | 1 | 0 / 0 / 0 / 1 | - |
+| d2d1 | 1 | 0 / 0 / 1 / 0 | - |
 | d3d10 | 3 | 1 / 1 / 1 / 0 | - |
 | d3d10_1 | 2 | 0 / 1 / 1 / 0 | - |
-| d3d10core | 1 | 0 / 0 / 0 / 1 | - |
-| d3d11 | 1 | 0 / 0 / 0 / 1 | - |
-| d3d12 | 1 | 0 / 0 / 0 / 1 | - |
-| d3d8 | 3 | 0 / 0 / 0 / 3 | - |
-| d3d9 | 4 | 0 / 0 / 0 / 4 | - |
+| d3d10core | 1 | 0 / 0 / 1 / 0 | - |
+| d3d11 | 1 | 0 / 0 / 1 / 0 | - |
+| d3d12 | 1 | 0 / 0 / 1 / 0 | - |
+| d3d8 | 3 | 1 / 0 / 2 / 0 | - |
+| d3d9 | 4 | 1 / 0 / 3 / 0 | - |
 | d3dcompiler_42 | 5 | 0 / 0 / 0 / 5 | - |
 | d3dcompiler_43 | 5 | 0 / 0 / 0 / 5 | - |
-| d3dcompiler_46 | 5 | 0 / 0 / 0 / 5 | - |
-| d3dcompiler_47 | 5 | 0 / 0 / 0 / 5 | - |
+| d3dcompiler_46 | 5 | 1 / 4 / 0 / 0 | - |
+| d3dcompiler_47 | 5 | 1 / 4 / 0 / 0 | - |
 | d3drm | 2 | 1 / 0 / 1 / 0 | - |
 | d3dx10_33 | 1 | 0 / 0 / 0 / 1 | - |
 | d3dx10_34 | 1 | 0 / 0 / 0 / 1 | - |
@@ -168,9 +168,9 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | dwrite | 3 | 0 / 0 / 3 / 0 | - |
 | dxcore | 1 | 0 / 1 / 0 / 0 | - |
 | dxdiagn | 2 | 0 / 1 / 1 / 0 | - |
-| dxgi | 1 | 0 / 0 / 0 / 1 | - |
-| dxva2 | 1 | 0 / 0 / 0 / 1 | - |
-| evr | 1 | 0 / 0 / 0 / 1 | - |
+| dxgi | 1 | 0 / 0 / 1 / 0 | - |
+| dxva2 | 1 | 0 / 1 / 0 / 0 | - |
+| evr | 1 | 0 / 0 / 1 / 0 | - |
 | explorer | 1 | 1 / 0 / 0 / 0 | - |
 | explorerframe | 2 | 0 / 0 / 2 / 0 | - |
 | faultrep | 1 | 1 / 0 / 0 / 0 | - |
@@ -212,11 +212,11 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | localui | 1 | 0 / 1 / 0 / 0 | - |
 | lz32 | 1 | 1 / 0 / 0 / 0 | - |
 | mapi32 | 3 | 3 / 0 / 0 / 0 | - |
-| mf | 3 | 0 / 0 / 0 / 3 | - |
+| mf | 3 | 0 / 0 / 3 / 0 | - |
 | mfmediaengine | 1 | 0 / 0 / 1 / 0 | - |
-| mfplat | 1 | 0 / 0 / 0 / 1 | - |
+| mfplat | 1 | 0 / 0 / 1 / 0 | - |
 | mfplay | 1 | 0 / 0 / 1 / 0 | - |
-| mfreadwrite | 1 | 0 / 0 / 0 / 1 | - |
+| mfreadwrite | 1 | 0 / 0 / 1 / 0 | - |
 | mfsrcsnk | 1 | 0 / 0 / 1 / 0 | - |
 | mlang | 1 | 0 / 1 / 0 / 0 | - |
 | mmcndmgr | 1 | 1 / 0 / 0 / 0 | - |
@@ -293,7 +293,7 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | qdvd | 2 | 0 / 0 / 2 / 0 | - |
 | qedit | 4 | 0 / 0 / 4 / 0 | - |
 | qmgr | 5 | 4 / 1 / 0 / 0 | - |
-| quartz | 19 | 0 / 0 / 0 / 19 | - |
+| quartz | 19 | 0 / 1 / 18 / 0 | - |
 | qwave | 1 | 1 / 0 / 0 / 0 | - |
 | rasapi32 | 1 | 1 / 0 / 0 / 0 | - |
 | reg | 6 | 2 / 4 / 0 / 0 | - |
@@ -358,7 +358,7 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | wer | 1 | 1 / 0 / 0 / 0 | - |
 | wevtapi | 1 | 0 / 1 / 0 / 0 | - |
 | wiaservc | 1 | 1 / 0 / 0 / 0 | - |
-| win32u | 2 | 0 / 0 / 0 / 2 | - |
+| win32u | 2 | 0 / 0 / 2 / 0 | - |
 | windows.applicationmodel | 1 | 0 / 0 / 1 / 0 | - |
 | windows.devices.bluetooth | 1 | 0 / 0 / 1 / 0 | - |
 | windows.devices.enumeration | 1 | 0 / 1 / 0 / 0 | - |
@@ -420,5 +420,5 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | xcopy | 1 | 0 / 0 / 0 / 1 | - |
 | xinput1_3 | 1 | 0 / 1 / 0 / 0 | - |
 | xmllite | 2 | 0 / 0 / 2 / 0 | - |
-| **all** | 878 | 163 / 340 / 232 / 143 | 0 / 0 / 0 / 0 |
+| **all** | 878 | 167 / 350 / 268 / 93 | 0 / 0 / 0 / 0 |
 <!-- end of table -->

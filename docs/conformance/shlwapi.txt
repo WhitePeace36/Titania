@@ -1,0 +1,353 @@
+# shlwapi: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+AppendMenuWrapW	untested
+AssocQueryStringByKeyA	untested
+CLSIDFromProgIDWrap	not reached
+CLSIDFromStringWrap	untested
+CallMsgFilterWrapW	untested
+CallWindowProcWrapW	untested
+CharLowerBuffWrapW	untested
+CharLowerWrapW	untested
+CharNextWrapW	untested
+CharPrevWrapW	untested
+CharToOemWrapW	untested
+CharUpperBuffWrapW	untested
+CharUpperWrapW	untested
+ColorAdjustLuma	untested
+CompareStringWrapW	untested
+ConnectToConnectionPoint	not reached
+CopyAcceleratorTableWrapW	untested
+CopyFileWrapW	untested
+CreateAcceleratorTableWrapW	untested
+CreateColorSpaceWrapW	untested
+CreateDialogIndirectParamWrapW	untested
+CreateDialogParamWrapW	untested
+CreateDirectoryWrapW	untested
+CreateEventWrapW	untested
+CreateFileWrapW	untested
+CreateFontIndirectWrapW	untested
+CreateICWrapW	untested
+CreateMetaFileWrapW	untested
+CreateMutexWrapW	untested
+CreateProcessWrapW	untested
+CreateSemaphoreWrapW	untested
+CreateWindowExWrapW	untested
+DdeCreateStringHandleWrapW	untested
+DdeInitializeWrapW	untested
+DdeQueryStringWrapW	untested
+DefWindowProcWrapW	untested
+DeleteFileWrapW	untested
+DeleteMenuWrap	untested
+DestroyMenuWrap	untested
+DialogBoxIndirectParamWrapW	untested
+DialogBoxParamWrapW	untested
+DispatchMessageWrapW	untested
+DllGetVersion	untested
+DoesStringRoundTripA	untested
+DoesStringRoundTripW	untested
+DragQueryFileWrapW	untested
+DrawTextExWrapW	untested
+DrawTextWrapW	untested
+EndDialogWrap	untested
+EnumFontFamiliesExWrapW	untested
+EnumFontFamiliesWrapW	untested
+EnumResourceNamesWrapW	untested
+ExpandEnvironmentStringsWrapW	untested
+ExtractIconExWrapW	untested
+ExtractIconWrapW	untested
+FDSA_DeleteItem	untested
+FDSA_Destroy	not reached
+FDSA_Initialize	not reached
+FDSA_InsertItem	untested
+FindFirstFileWrapW	untested
+FindNextFileWrapW	untested
+FindResourceWrapW	untested
+FindWindowExWrapW	untested
+FindWindowWrapW	untested
+FormatMessageWrapW	untested
+GUIDFromStringA	not reached
+GetAcceptLanguagesA	not reached
+GetAcceptLanguagesW	untested
+GetCharWidth32WrapW	untested
+GetCharacterPlacementWrapW	untested
+GetClassInfoExWrapW	untested
+GetClassInfoWrapW	untested
+GetClassLongWrapW	untested
+GetClassNameWrapW	untested
+GetClipboardFormatNameWrapW	untested
+GetCurrentDirectoryWrapW	untested
+GetDateFormatWrapW	untested
+GetDlgItemTextWrapW	untested
+GetEnvironmentVariableWrapW	untested
+GetFileAttributesWrapW	untested
+GetFullPathNameWrapW	untested
+GetLocaleInfoWrapW	untested
+GetLongPathNameWrapA	untested
+GetLongPathNameWrapW	untested
+GetMIMETypeSubKeyA	untested
+GetMIMETypeSubKeyW	untested
+GetMenuItemInfoWrapW	untested
+GetMenuPosFromID	untested
+GetMenuStringWrapW	untested
+GetMessageWrapW	untested
+GetModuleFileNameWrapW	untested
+GetNumberFormatWrapW	untested
+GetObjectWrapW	untested
+GetPerfTime	untested
+GetPrivateProfileIntWrapW	untested
+GetPrivateProfileStringWrapW	untested
+GetPrivateProfileStructWrapW	untested
+GetProfileStringWrapW	untested
+GetPropWrapW	untested
+GetShortPathNameWrapW	untested
+GetStringTypeExWrapW	untested
+GetSystemDirectoryWrapW	untested
+GetTempFileNameWrapW	untested
+GetTempPathWrapW	untested
+GetTextExtentPoint32WrapW	untested
+GetTextFaceWrapW	untested
+GetTimeFormatWrapW	untested
+GetUIVersion	untested
+GetUserNameWrapW	untested
+GetWindowLongWrapW	untested
+GetWindowTextLengthWrapW	untested
+GetWindowTextWrapW	untested
+GetWindowsDirectoryWrapW	untested
+GlobalAddAtomWrapW	untested
+GlobalFindAtomWrapW	untested
+IConnectionPoint_InvokeWithCancel	not reached
+IConnectionPoint_OnChanged	untested
+IConnectionPoint_SimpleInvoke	not reached
+IUnknown_CPContainerInvokeParam	untested
+IUnknown_CPContainerOnChanged	untested
+IUnknown_EnableModeless	untested
+IUnknown_Exec	untested
+IUnknown_GetClassID	not reached
+IUnknown_GetWindow	untested
+IUnknown_HasFocusIO	untested
+IUnknown_OnFocusChangeIS	untested
+IUnknown_OnFocusOCS	untested
+IUnknown_ProfferService	not reached
+IUnknown_QueryServiceExec	not reached
+IUnknown_QueryServiceForWebBrowserApp	untested
+IUnknown_QueryStatus	untested
+IUnknown_SetOwner	untested
+IUnknown_TranslateAcceleratorIO	untested
+IUnknown_TranslateAcceleratorOCS	untested
+IUnknown_UIActivateIO	untested
+InsertMenuItemWrapW	untested
+InsertMenuWrapW	untested
+IntlStrEqWorkerW	not reached
+IsBadStringPtrWrapW	untested
+IsCharAlphaNumericWrapW	untested
+IsCharAlphaWrapW	untested
+IsCharBlankW	untested
+IsCharCntrlW	untested
+IsCharDigitW	untested
+IsCharLowerWrapW	untested
+IsCharPunctW	untested
+IsCharSpaceW	untested
+IsCharUpperWrapW	untested
+IsCharXDigitW	untested
+IsDialogMessageWrapW	untested
+LoadAcceleratorsWrapW	untested
+LoadBitmapWrapW	untested
+LoadCursorWrapW	untested
+LoadIconWrapW	untested
+LoadImageWrapW	untested
+LoadLibraryExWrapW	untested
+LoadLibraryWrapW	untested
+LoadMenuWrapW	untested
+LoadStringWrapW	untested
+MIME_GetExtensionA	untested
+MIME_GetExtensionW	untested
+MLGetUILanguage	untested
+MessageBoxIndirectWrapW	untested
+MessageBoxWrapW	untested
+ModifyMenuWrapW	untested
+MoveFileWrapW	untested
+OemToCharWrapW	untested
+OpenEventWrapW	untested
+OutputDebugStringWrapW	untested
+PageSetupDlgWrapW	untested
+PathFileExistsAndAttributesA	untested
+PathFileExistsAndAttributesW	untested
+PathFileExistsDefExtA	untested
+PathFileExistsDefExtW	untested
+PathFindOnPathExA	untested
+PathFindOnPathExW	untested
+PathIsValidCharA	not reached
+PathIsValidCharW	not reached
+PathSkipLeadingSlashesA	untested
+PeekMessageWrapW	untested
+PostMessageWrapW	untested
+PostThreadMessageWrapW	untested
+QISearch	untested
+RegCreateKeyExWrapW	untested
+RegCreateKeyWrapW	untested
+RegDeleteKeyWrapW	untested
+RegDeleteValueWrapW	untested
+RegEnumKeyExWrapW	untested
+RegEnumKeyWrapW	untested
+RegEnumValueWrapW	untested
+RegOpenKeyExWrapW	untested
+RegOpenKeyWrapW	untested
+RegQueryInfoKeyWrapW	untested
+RegQueryValueExWrapW	untested
+RegQueryValueWrapW	untested
+RegSetValueExWrapW	untested
+RegSetValueWrapW	untested
+RegisterClassExWrapW	untested
+RegisterClassWrapW	untested
+RegisterClipboardFormatWrapW	untested
+RegisterExtensionForMIMETypeA	untested
+RegisterExtensionForMIMETypeW	untested
+RegisterMIMETypeForExtensionA	untested
+RegisterMIMETypeForExtensionW	untested
+RegisterWindowMessageWrapW	untested
+RemoveDirectoryWrapW	untested
+RemovePropWrapW	untested
+SHAboutInfoW	untested
+SHAddDataBlock	untested
+SHAnsiToUnicode	not reached
+SHAnsiToUnicodeCP	untested
+SHBrowseForFolderWrapW	untested
+SHChangeNotifyWrap	untested
+SHCheckMenuItem	untested
+SHCoCreateInstanceAC	untested
+SHCreateWorkerWindowA	not reached
+SHCreateWorkerWindowW	untested
+SHDefExtractIconWrapW	untested
+SHDefWindowProc	untested
+SHDeleteOrphanKeyA	untested
+SHEnableMenuItem	untested
+SHExpandEnvironmentStringsA	untested
+SHExpandEnvironmentStringsForUserA	untested
+SHExpandEnvironmentStringsForUserW	untested
+SHExpandEnvironmentStringsW	untested
+SHFileOperationWrapW	untested
+SHFillRectClr	untested
+SHFindDataBlock	untested
+SHFlushSFCacheWrap	untested
+SHFormatDateTimeA	not reached
+SHFormatDateTimeW	not reached
+SHFreeDataBlockList	untested
+SHFreeShared	not reached
+SHGetAppCompatFlags	untested
+SHGetCurColorRes	untested
+SHGetFileInfoWrapW	untested
+SHGetIniStringW	not reached
+SHGetMachineInfo	untested
+SHGetMenuFromID	untested
+SHGetNewLinkInfoWrapW	untested
+SHGetObjectCompatFlags	not reached
+SHGetPathFromIDListWrapW	untested
+SHGetRestriction	untested
+SHGetShellKey	not reached
+SHGetSystemWindowsDirectoryA	untested
+SHGetSystemWindowsDirectoryW	untested
+SHGetValueGoodBootA	untested
+SHGetValueGoodBootW	untested
+SHGetWebFolderFilePathW	untested
+SHGlobalCounterCreate	untested
+SHGlobalCounterCreateNamedA	untested
+SHGlobalCounterCreateNamedW	untested
+SHGlobalCounterDecrement	untested
+SHGlobalCounterGetValue	untested
+SHGlobalCounterIncrement	untested
+SHInterlockedCompareExchange	untested
+SHIsChildOrSelf	untested
+SHIsEmptyStream	untested
+SHIsSameObject	untested
+SHLoadIndirectString	untested
+SHLoadMenuPopup	untested
+SHLockShared	not reached
+SHMapHandle	not reached
+SHMenuIndexFromID	untested
+SHPackDispParams	not reached
+SHPinDllOfCLSID	untested
+SHPropagateMessage	untested
+SHPropertyBag_ReadLONG	not reached
+SHQueueUserWorkItem	untested
+SHReadDataBlockList	untested
+SHRegDeleteEmptyUSKeyA	untested
+SHRegDeleteUSValueA	untested
+SHRegGetCLSIDKeyA	untested
+SHRegGetCLSIDKeyW	untested
+SHRegGetPathA	not reached
+SHRegGetUSValueW	not reached
+SHRegOpenUSKeyA	untested
+SHRegQueryInfoUSKeyA	untested
+SHRegQueryUSValueA	untested
+SHRegSetPathA	untested
+SHRegisterClassA	untested
+SHRegisterClassW	untested
+SHRemoveAllSubMenus	untested
+SHRemoveDataBlock	untested
+SHRemoveDefaultDialogFont	untested
+SHRestrictionLookup	untested
+SHSearchMapInt	not reached
+SHSetDefaultDialogFont	untested
+SHSetIniStringW	not reached
+SHSetParentHwnd	not reached
+SHSetTimerQueueTimer	untested
+SHSetWindowBits	not reached
+SHStringFromGUIDA	untested
+SHStringFromGUIDW	untested
+SHStripMneumonicA	untested
+SHStripMneumonicW	untested
+SHUnicodeToAnsi	not reached
+SHUnicodeToAnsiCP	untested
+SHUnlockShared	not reached
+SHUnregisterClassesA	untested
+SHUnregisterClassesW	untested
+SHWaitForSendMessageThread	untested
+SHWeakQueryInterface	untested
+SHWeakReleaseInterface	untested
+SHWriteDataBlockList	untested
+SKAllocValueW	not reached
+SKDeleteValueW	not reached
+SKGetValueW	not reached
+SKSetValueW	not reached
+SearchPathWrapW	untested
+SendDlgItemMessageWrapW	untested
+SendMessageTimeoutWrapW	untested
+SendMessageWrapW	untested
+SetCurrentDirectoryWrapW	untested
+SetDlgItemTextWrapW	untested
+SetFileAttributesWrapW	untested
+SetMenuItemInfoWrapW	untested
+SetPropWrapW	untested
+SetWindowLongWrapW	untested
+SetWindowTextWrapW	untested
+SetWindowsHookExWrapW	untested
+ShellExecuteExWrapW	untested
+Shell_GetCachedImageIndexWrapA	untested
+Shell_GetCachedImageIndexWrapW	untested
+StartDocWrapW	untested
+StopWatchA	untested
+StopWatchFlush	untested
+StopWatchMode	untested
+StopWatchW	untested
+StrCmpA	untested
+StrCpyNXA	not reached
+StrCpyNXW	not reached
+StrNCpyW	untested
+SystemParametersInfoWrapW	untested
+TrackPopupMenuExWrap	untested
+TrackPopupMenuWrap	untested
+TranslateAcceleratorWrapW	untested
+UnregisterClassWrapW	untested
+UnregisterExtensionForMIMETypeA	untested
+UnregisterExtensionForMIMETypeW	untested
+UnregisterMIMETypeForExtensionA	untested
+UnregisterMIMETypeForExtensionW	untested
+VkKeyScanWrapW	untested
+WNetRestoreConnectionWrapW	untested
+WhichPlatform	untested
+WinHelpWrapW	untested
+WritePrivateProfileStringWrapW	untested
+WritePrivateProfileStructWrapW	untested
+wnsprintfA	not reached
+wvnsprintfA	untested
+wvnsprintfW	untested
+wvsprintfWrapW	untested

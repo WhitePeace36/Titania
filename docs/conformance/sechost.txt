@@ -1,0 +1,13 @@
+# sechost: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+ControlServiceExA	untested
+ControlServiceExW	untested
+CreateServiceA	not reached
+LookupAccountSidLocalA	untested
+LsaEnumerateAccountsWithUserRight	untested
+LsaSetInformationPolicy	untested
+QueryTraceProcessingHandle	untested
+RegisterServiceCtrlHandlerA	untested
+RegisterServiceCtrlHandlerExA	not reached
+RegisterServiceCtrlHandlerW	untested
+StartServiceA	not reached
+StartServiceCtrlDispatcherA	not reached

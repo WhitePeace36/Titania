@@ -1,0 +1,14 @@
+# wlanapi: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+WlanGetProfile	untested
+WlanGetProfileCustomUserData	untested
+WlanHostedNetworkForceStart	untested
+WlanHostedNetworkForceStop	untested
+WlanHostedNetworkInitSettings	untested
+WlanHostedNetworkRefreshSecuritySettings	untested
+WlanHostedNetworkSetProperty	untested
+WlanHostedNetworkSetSecondaryKey	untested
+WlanHostedNetworkStartUsing	untested
+WlanHostedNetworkStopUsing	untested
+WlanSaveTemporaryProfile	untested
+WlanSetProfileEapXmlUserData	untested
+WlanSetProfilePosition	untested

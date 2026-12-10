@@ -1,0 +1,8 @@
+# urlmon: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+CoInternetCombineUrlEx	not reached
+CoInternetGetProtocolFlags	untested
+CoInternetIsFeatureEnabledForIUri	untested
+FaultInIEFeature	untested
+HlinkNavigateMoniker	untested
+HlinkSimpleNavigateToMoniker	untested
+HlinkSimpleNavigateToString	untested

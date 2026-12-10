@@ -1,0 +1,142 @@
+# user32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+AnimateWindow	untested
+AnyPopup	untested
+ArrangeIconicWindows	not reached
+BroadcastSystemMessage	untested
+BroadcastSystemMessageA	not reached
+BroadcastSystemMessageExA	not reached
+BroadcastSystemMessageExW	not reached
+CalcChildScroll	untested
+CalcMenuBar	untested
+CascadeChildWindows	untested
+CascadeWindows	not reached
+ChangeMenuA	untested
+ChangeMenuW	untested
+CharLowerBuffW	untested
+CharNextExW	untested
+CharNextW	untested
+CharPrevExW	untested
+CharPrevW	untested
+CheckDlgButton	untested
+CheckMenuItem	not reached
+CreateDialogIndirectParamAorW	untested
+CreateDialogParamA	not reached
+CreateMDIWindowA	not reached
+CreateMDIWindowW	not reached
+DdeReconnect	untested
+DefFrameProcA	not reached
+DefFrameProcW	untested
+DialogBoxIndirectParamA	not reached
+DialogBoxIndirectParamAorW	untested
+DlgDirListA	not reached
+DlgDirListComboBoxA	untested
+DlgDirListComboBoxW	untested
+DlgDirListW	untested
+DlgDirSelectComboBoxExA	untested
+DlgDirSelectComboBoxExW	untested
+DlgDirSelectExA	not reached
+DlgDirSelectExW	untested
+DrawAnimatedRects	untested
+DrawCaptionTempA	untested
+DrawCaptionTempW	untested
+DrawEdge	untested
+DrawFocusRect	untested
+DrawMenuBar	not reached
+DrawMenuBarTemp	untested
+DrawTextExA	not reached
+DrawTextExW	not reached
+EditWndProc	untested
+EnumDesktopsW	not reached
+EnumPropsA	untested
+EnumPropsExA	untested
+EnumPropsW	untested
+EnumWindowStationsW	not reached
+FrameRect	untested
+GetAltTabInfo	untested
+GetAltTabInfoA	untested
+GetAltTabInfoW	untested
+GetDialogBaseUnits	not reached
+GetDlgItemInt	untested
+GetIconInfoExW	not reached
+GetInternalWindowPos	untested
+GetListBoxInfo	not reached
+GetShellWindow	not reached
+GetTaskmanWindow	untested
+GetUserObjectSecurity	not reached
+GetWindowDisplayAffinity	not reached
+GrayStringW	untested
+ImpersonateDdeClientWindow	untested
+InsertMenuA	not reached
+InsertMenuW	not reached
+InternalGetWindowIcon	not reached
+InvertRect	untested
+IsCharAlphaNumericW	untested
+IsCharAlphaW	untested
+IsCharLowerW	untested
+IsCharUpperW	untested
+IsDialogMessage	not reached
+KillSystemTimer	not reached
+LoadAcceleratorsA	not reached
+LoadBitmapA	not reached
+LoadCursorFromFileW	untested
+LoadKeyboardLayoutEx	not reached
+LoadLocalFonts	untested
+LoadMenuA	not reached
+LoadMenuIndirectW	untested
+LockWorkStation	untested
+MessageBoxExW	untested
+ModifyMenuW	not reached
+OemToCharBuffA	not reached
+OemToCharW	not reached
+OpenIcon	untested
+PrintWindow	not reached
+PrivateExtractIconExA	untested
+PrivateExtractIconExW	untested
+PrivateExtractIconsA	not reached
+PrivateExtractIconsW	untested
+RealGetWindowClass	untested
+RealGetWindowClassW	not reached
+RegisterClassExA	not reached
+RegisterDeviceNotificationA	not reached
+RegisterLogonProcess	untested
+RegisterServicesProcess	untested
+RegisterTasklist	untested
+RegisterUserApiHook	untested
+ScrollChildren	untested
+SendDlgItemMessageA	not reached
+SendIMEMessageExA	untested
+SendIMEMessageExW	untested
+SendMessageCallbackA	not reached
+SetAdditionalForegroundBoostProcesses	untested
+SetDebugErrorLevel	untested
+SetDeskWallpaper	untested
+SetDlgItemInt	not reached
+SetDlgItemTextA	untested
+SetInternalWindowPos	untested
+SetLogonNotifyWindow	untested
+SetProcessLaunchForegroundPolicy	not reached
+SetShellWindow	not reached
+SetShellWindowEx	untested
+SetSysColors	not reached
+SetSystemMenu	untested
+SetSystemTimer	not reached
+SetTaskmanWindow	untested
+SetUserObjectInformationW	not reached
+SetUserObjectSecurity	untested
+SetWindowDisplayAffinity	not reached
+SetWindowStationUser	untested
+SetWindowsHookA	not reached
+SetWindowsHookW	untested
+ShowWindowAsync	untested
+TabbedTextOutW	untested
+TileChildWindows	untested
+TileWindows	not reached
+TranslateAccelerator	untested
+TranslateAcceleratorA	not reached
+UnhookWindowsHook	not reached
+UnregisterClassA	not reached
+UnregisterUserApiHook	untested
+UserHandleGrantAccess	untested
+UserRealizePalette	untested
+WinHelpW	untested
+wvsprintfA	untested

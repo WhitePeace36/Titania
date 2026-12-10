@@ -1,0 +1,2 @@
+# bcrypt: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+BCryptGetFipsAlgorithmMode	not reached

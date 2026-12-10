@@ -1,0 +1,356 @@
+# ntdll: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+DbgPrompt	untested
+NtAccessCheckByTypeAndAuditAlarm	untested
+NtAcquireCrossVmMutant	untested
+NtAcquireProcessActivityReference	untested
+NtAddAtomEx	untested
+NtAlpcImpersonateClientOfPort	untested
+NtApphelpCacheControl	untested
+NtCreateCrossVmEvent	untested
+NtCreateCrossVmMutant	untested
+NtCreateDirectoryObjectEx	untested
+NtCreateJobSet	untested
+NtCreatePagingFile	untested
+NtCreateProcess	untested
+NtCreateProcessEx	untested
+NtCreateThread	untested
+NtCreateWnfStateName	untested
+NtDeleteWnfStateData	untested
+NtDeleteWnfStateName	untested
+NtDisplayString	untested
+NtGetCompleteWnfStateSubscription	untested
+NtInitiatePowerAction	untested
+NtLoadDriver	untested
+NtLoadKey2	untested
+NtMapUserPhysicalPagesScatter	untested
+NtNotifyChangeSession	untested
+NtOpenSession	untested
+NtQueryDirectoryFileEx	untested
+NtQueryInformationByName	untested
+NtQueryPortInformationProcess	untested
+NtQuerySecurityAttributesToken	untested
+NtQuerySystemEnvironmentValue	untested
+NtQueryWnfStateNameInformation	untested
+NtReplaceKey	untested
+NtSaveKeyEx	untested
+NtSetIRTimer	untested
+NtSetInformationSymbolicLink	untested
+NtSetLdtEntries	not reached
+NtSetSystemInformation	not reached
+NtSetTimerEx	untested
+NtSetVolumeInformationFile	untested
+NtSetWnfProcessNotificationEvent	untested
+NtShutdownSystem	untested
+NtSubscribeWnfStateChange	untested
+NtTraceControl	untested
+NtTraceEvent	untested
+NtUmsThreadYield	untested
+NtUnloadDriver	untested
+NtUnloadKey2	untested
+NtUnloadKeyEx	untested
+NtUnsubscribeWnfStateChange	untested
+NtUpdateWnfStateData	untested
+NtWaitForMultipleObjects32	untested
+NtWorkerFactoryWorkerReady	untested
+RtlAcquireSRWLockExclusive	untested
+RtlAcquireSRWLockShared	untested
+RtlCopyMemory	untested
+RtlCopyUnicodeString	untested
+RtlCreateUnicodeString	not reached
+RtlDumpResource	untested
+RtlExitUserProcess	untested
+RtlExitUserThread	not reached
+RtlFreeOemString	untested
+RtlGetEnabledExtendedFeatures	not reached
+RtlGetNtVersionNumbers	untested
+RtlGetSystemPreferredUILanguages	not reached
+RtlGetUserPreferredUILanguages	not reached
+RtlInitAnsiString	not reached
+RtlInitializeConditionVariable	untested
+RtlInitializeCriticalSectionAndSpinCount	untested
+RtlInitializeSListHead	untested
+RtlInitializeSRWLock	untested
+RtlInterlockedFlushSList	untested
+RtlInterlockedPopEntrySList	untested
+RtlInterlockedPushEntrySList	untested
+RtlInterlockedPushListSList	not reached
+RtlNewSecurityObject	untested
+RtlNewSecurityObjectEx	untested
+RtlOpenCurrentUser	not reached
+RtlReAllocateHeap	not reached
+RtlReleaseSRWLockExclusive	untested
+RtlReleaseSRWLockShared	untested
+RtlSetCriticalSectionSpinCount	untested
+RtlSetLastWin32ErrorAndNtStatusFromNtStatus	untested
+RtlSizeHeap	untested
+RtlTryEnterCriticalSection	untested
+RtlWakeAddressAll	not reached
+RtlWakeAddressSingle	not reached
+RtlWakeAllConditionVariable	untested
+RtlWakeConditionVariable	untested
+ZwAcceptConnectPort	untested
+ZwAccessCheck	untested
+ZwAccessCheckAndAuditAlarm	untested
+ZwAccessCheckByType	untested
+ZwAccessCheckByTypeAndAuditAlarm	untested
+ZwAcquireCrossVmMutant	untested
+ZwAcquireProcessActivityReference	untested
+ZwAddAtom	untested
+ZwAddAtomEx	untested
+ZwAdjustGroupsToken	untested
+ZwAdjustPrivilegesToken	untested
+ZwAlertThreadByThreadId	untested
+ZwAllocateReserveObject	untested
+ZwAllocateVirtualMemory	untested
+ZwAllocateVirtualMemoryEx	untested
+ZwAlpcAcceptConnectPort	untested
+ZwAlpcConnectPort	untested
+ZwAlpcCreatePort	untested
+ZwAlpcDisconnectPort	untested
+ZwAlpcImpersonateClientOfPort	untested
+ZwAlpcSendWaitReceivePort	untested
+ZwAreMappedFilesTheSame	untested
+ZwAssignProcessToJobObject	untested
+ZwCancelSynchronousIoFile	untested
+ZwCancelTimer	untested
+ZwClearEvent	untested
+ZwCloseObjectAuditAlarm	untested
+ZwCommitTransaction	untested
+ZwCompleteConnectPort	untested
+ZwConnectPort	untested
+ZwConvertBetweenAuxiliaryCounterAndPerformanceCounter	untested
+ZwCreateCrossVmEvent	untested
+ZwCreateCrossVmMutant	untested
+ZwCreateDirectoryObject	untested
+ZwCreateDirectoryObjectEx	untested
+ZwCreateEvent	untested
+ZwCreateFile	untested
+ZwCreateJobObject	untested
+ZwCreateJobSet	untested
+ZwCreateKey	untested
+ZwCreateKeyTransacted	untested
+ZwCreateKeyedEvent	untested
+ZwCreateLowBoxToken	untested
+ZwCreateMailslotFile	untested
+ZwCreateMutant	untested
+ZwCreateNamedPipeFile	untested
+ZwCreatePagingFile	untested
+ZwCreatePort	untested
+ZwCreateProcess	untested
+ZwCreateSection	untested
+ZwCreateSectionEx	untested
+ZwCreateSemaphore	untested
+ZwCreateSymbolicLinkObject	untested
+ZwCreateThread	untested
+ZwCreateThreadEx	untested
+ZwCreateTimer	untested
+ZwCreateToken	untested
+ZwCreateTransaction	untested
+ZwCreateWnfStateName	untested
+ZwDeleteAtom	untested
+ZwDeleteValueKey	untested
+ZwDeleteWnfStateData	untested
+ZwDeleteWnfStateName	untested
+ZwDisplayString	untested
+ZwDuplicateToken	untested
+ZwEnumerateKey	untested
+ZwEnumerateValueKey	untested
+ZwFindAtom	untested
+ZwFlushKey	untested
+ZwFlushVirtualMemory	untested
+ZwFreeVirtualMemory	untested
+ZwGetCompleteWnfStateSubscription	untested
+ZwGetCurrentProcessorNumber	untested
+ZwGetNlsSectionPtr	untested
+ZwImpersonateAnonymousToken	untested
+ZwImpersonateClientOfPort	untested
+ZwInitializeNlsFiles	untested
+ZwInitiatePowerAction	untested
+ZwIsProcessInJob	untested
+ZwListenPort	untested
+ZwLoadDriver	untested
+ZwLoadKey	untested
+ZwLoadKey2	untested
+ZwLoadKeyEx	untested
+ZwLockVirtualMemory	untested
+ZwMakePermanentObject	untested
+ZwMakeTemporaryObject	untested
+ZwMapUserPhysicalPagesScatter	untested
+ZwMapViewOfSection	not reached
+ZwMapViewOfSectionEx	untested
+ZwNotifyChangeDirectoryFile	untested
+ZwNotifyChangeKey	untested
+ZwNotifyChangeMultipleKeys	untested
+ZwNotifyChangeSession	untested
+ZwOpenEvent	untested
+ZwOpenFile	not reached
+ZwOpenIoCompletion	untested
+ZwOpenJobObject	untested
+ZwOpenKey	untested
+ZwOpenKeyEx	untested
+ZwOpenKeyTransacted	untested
+ZwOpenKeyTransactedEx	untested
+ZwOpenKeyedEvent	untested
+ZwOpenMutant	untested
+ZwOpenProcess	untested
+ZwOpenProcessToken	untested
+ZwOpenProcessTokenEx	untested
+ZwOpenSection	not reached
+ZwOpenSemaphore	untested
+ZwOpenSession	untested
+ZwOpenThreadToken	untested
+ZwOpenThreadTokenEx	untested
+ZwOpenTimer	untested
+ZwPrivilegeCheck	untested
+ZwProtectVirtualMemory	untested
+ZwPulseEvent	untested
+ZwQueryDebugFilterState	untested
+ZwQueryDefaultLocale	untested
+ZwQueryDefaultUILanguage	untested
+ZwQueryDirectoryFile	untested
+ZwQueryDirectoryFileEx	untested
+ZwQueryEaFile	untested
+ZwQueryEvent	untested
+ZwQueryFullAttributesFile	untested
+ZwQueryInformationAtom	untested
+ZwQueryInformationByName	untested
+ZwQueryInformationFile	untested
+ZwQueryInformationJobObject	untested
+ZwQueryInformationProcess	untested
+ZwQueryInformationThread	untested
+ZwQueryInformationToken	untested
+ZwQueryInstallUILanguage	untested
+ZwQueryIoCompletion	untested
+ZwQueryKey	untested
+ZwQueryMultipleValueKey	untested
+ZwQueryMutant	untested
+ZwQueryObject	untested
+ZwQueryPortInformationProcess	untested
+ZwQuerySection	untested
+ZwQuerySecurityAttributesToken	untested
+ZwQuerySemaphore	untested
+ZwQuerySystemEnvironmentValue	untested
+ZwQuerySystemEnvironmentValueEx	untested
+ZwQuerySystemInformation	untested
+ZwQuerySystemInformationEx	untested
+ZwQueryTimer	untested
+ZwQueryTimerResolution	untested
+ZwQueryValueKey	untested
+ZwQueryVirtualMemory	untested
+ZwQueryVolumeInformationFile	untested
+ZwQueryWnfStateNameInformation	untested
+ZwQueueApcThread	untested
+ZwQueueApcThreadEx	untested
+ZwQueueApcThreadEx2	untested
+ZwReadFileScatter	untested
+ZwReadRequestData	untested
+ZwReadVirtualMemory	untested
+ZwRegisterThreadTerminatePort	untested
+ZwReleaseKeyedEvent	untested
+ZwReleaseMutant	untested
+ZwReleaseSemaphore	untested
+ZwRemoveIoCompletion	untested
+ZwRemoveIoCompletionEx	untested
+ZwRenameKey	untested
+ZwReplaceKey	untested
+ZwReplyPort	untested
+ZwReplyWaitReceivePort	untested
+ZwReplyWaitReceivePortEx	untested
+ZwRequestWaitReplyPort	untested
+ZwResetEvent	untested
+ZwRestoreKey	untested
+ZwResumeProcess	untested
+ZwResumeThread	untested
+ZwRollbackTransaction	untested
+ZwSaveKey	untested
+ZwSaveKeyEx	untested
+ZwSecureConnectPort	untested
+ZwSetDebugFilterState	untested
+ZwSetDefaultLocale	untested
+ZwSetDefaultUILanguage	untested
+ZwSetEaFile	untested
+ZwSetEvent	untested
+ZwSetEventBoostPriority	untested
+ZwSetIRTimer	untested
+ZwSetInformationFile	untested
+ZwSetInformationJobObject	untested
+ZwSetInformationObject	untested
+ZwSetInformationSymbolicLink	untested
+ZwSetInformationThread	untested
+ZwSetInformationToken	untested
+ZwSetIntervalProfile	untested
+ZwSetIoCompletion	untested
+ZwSetIoCompletionEx	untested
+ZwSetLdtEntries	untested
+ZwSetSecurityObject	untested
+ZwSetSystemInformation	untested
+ZwSetSystemTime	untested
+ZwSetThreadExecutionState	untested
+ZwSetTimer	untested
+ZwSetTimerEx	untested
+ZwSetTimerResolution	untested
+ZwSetValueKey	untested
+ZwSetVolumeInformationFile	untested
+ZwSetWnfProcessNotificationEvent	untested
+ZwShutdownSystem	untested
+ZwSignalAndWaitForSingleObject	untested
+ZwSubscribeWnfStateChange	untested
+ZwSuspendProcess	untested
+ZwSuspendThread	untested
+ZwTerminateJobObject	untested
+ZwTerminateProcess	untested
+ZwTerminateThread	untested
+ZwTestAlert	untested
+ZwTraceControl	untested
+ZwTraceEvent	untested
+ZwUmsThreadYield	untested
+ZwUnloadDriver	untested
+ZwUnloadKey	untested
+ZwUnloadKey2	untested
+ZwUnloadKeyEx	untested
+ZwUnlockVirtualMemory	untested
+ZwUnmapViewOfSection	not reached
+ZwUnmapViewOfSectionEx	untested
+ZwUnsubscribeWnfStateChange	untested
+ZwUpdateWnfStateData	untested
+ZwWaitForAlertByThreadId	untested
+ZwWaitForDebugEvent	untested
+ZwWaitForKeyedEvent	untested
+ZwWaitForMultipleObjects32	untested
+ZwWorkerFactoryWorkerReady	untested
+ZwWriteFileGather	untested
+ZwWriteRequestData	untested
+ZwWriteVirtualMemory	untested
+__isascii	untested
+_itow	not reached
+_ltow	not reached
+_ltow_s	untested
+_splitpath	not reached
+_splitpath_s	untested
+_swprintf	untested
+_tolower	not reached
+_toupper	not reached
+_ui64tow_s	untested
+_vscprintf	not reached
+_vscwprintf	not reached
+_vsnprintf_s	untested
+_vsnwprintf	not reached
+_vsnwprintf_s	not reached
+_vswprintf	not reached
+bsearch	not reached
+isalnum	not reached
+iscntrl	not reached
+isgraph	not reached
+islower	not reached
+isxdigit	not reached
+labs	not reached
+qsort_s	not reached
+strpbrk	not reached
+strtok_s	not reached
+swprintf_s	untested
+vsprintf	not reached
+vsprintf_s	untested
+vswprintf_s	untested
+wcscspn	untested
+wcspbrk	not reached
+wcsspn	untested

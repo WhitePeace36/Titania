@@ -1,0 +1,66 @@
+# wininet: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+CreateUrlCacheContainerA	not reached
+DeleteUrlCacheContainerA	untested
+DeleteUrlCacheEntry	not reached
+FindFirstUrlCacheContainerA	untested
+FindFirstUrlCacheEntryExA	untested
+FindNextUrlCacheContainerA	untested
+FindNextUrlCacheContainerW	untested
+FindNextUrlCacheEntryExA	untested
+FreeUrlCacheSpaceA	untested
+FtpCommandW	untested
+FtpCreateDirectoryW	untested
+FtpDeleteFileW	untested
+FtpFindFirstFileW	untested
+FtpGetFileA	not reached
+FtpPutFileA	not reached
+FtpRemoveDirectoryA	not reached
+FtpRenameFileW	untested
+GopherFindFirstFileW	untested
+GopherGetAttributeW	untested
+GopherOpenFileW	untested
+HttpAddRequestHeadersA	not reached
+HttpEndRequestW	not reached
+HttpSendRequestExW	not reached
+HttpSendRequestW	not reached
+InternetCanonicalizeUrlA	not reached
+InternetCheckConnectionA	untested
+InternetCheckConnectionW	untested
+InternetConfirmZoneCrossing	untested
+InternetDial	untested
+InternetDialW	untested
+InternetEnumPerSiteCookieDecisionW	untested
+InternetFindNextFileW	untested
+InternetGetConnectedStateExA	not reached
+InternetGetCookieExA	not reached
+InternetGetLastResponseInfoW	untested
+InternetGetSecurityInfoByURL	not reached
+InternetGetSecurityInfoByURLA	not reached
+InternetGetSecurityInfoByURLW	untested
+InternetGoOnline	untested
+InternetGoOnlineW	untested
+InternetOpenUrlW	not reached
+InternetQueryFortezzaStatus	untested
+InternetReadFileExW	not reached
+InternetSetCookieExA	not reached
+InternetSetCookieExW	untested
+InternetSetDialState	untested
+InternetSetOptionExA	untested
+InternetSetOptionExW	untested
+InternetSetOptionW	not reached
+InternetSetStatusCallback	untested
+InternetSetStatusCallbackW	not reached
+InternetShowSecurityInfoByURL	untested
+InternetShowSecurityInfoByURLA	untested
+InternetShowSecurityInfoByURLW	untested
+IsUrlCacheEntryExpiredA	not reached
+LoadUrlCacheContent	untested
+ParseX509EncodedCertificateForListBoxEntry	untested
+ResumeSuspendedDownload	untested
+SetUrlCacheConfigInfoA	untested
+SetUrlCacheEntryGroup	untested
+SetUrlCacheEntryGroupA	untested
+SetUrlCacheEntryInfoA	not reached
+SetUrlCacheGroupAttributeA	untested
+ShowX509EncodedCertificate	untested
+UnlockUrlCacheEntryFile	untested

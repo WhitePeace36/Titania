@@ -1,0 +1,44 @@
+# crypt32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+CertAddCRLLinkToStore	untested
+CertAddCTLLinkToStore	untested
+CertDeleteCTLFromStore	untested
+CertDuplicateCTLContext	not reached
+CertDuplicateStore	not reached
+CertEnumCRLContextProperties	not reached
+CertEnumCTLContextProperties	not reached
+CertFindAttribute	not reached
+CertFindRDNAttr	not reached
+CertGetCRLContextProperty	not reached
+CertGetCTLContextProperty	not reached
+CertResyncCertificateChainEngine	untested
+CertSerializeCRLStoreElement	untested
+CertSerializeCTLStoreElement	untested
+CertSetCRLContextProperty	not reached
+CertSetCTLContextProperty	untested
+CryptBinaryToStringW	not reached
+CryptExportPublicKeyInfoEx	not reached
+CryptFindCertificateKeyProvInfo	untested
+CryptImportPublicKeyInfoEx	not reached
+CryptMemAlloc	not reached
+CryptMemRealloc	not reached
+CryptMsgSignCTL	untested
+CryptSetProviderU	untested
+CryptSignCertificate	not reached
+CryptSignHashU	untested
+CryptStringToBinaryW	not reached
+CryptVerifySignatureU	untested
+I_CertUpdateStore	not reached
+I_CryptGetAsn1Decoder	untested
+I_CryptGetAsn1Encoder	untested
+I_CryptGetOssGlobal	untested
+I_CryptInstallAsn1Module	untested
+I_CryptInstallOssGlobal	not reached
+I_CryptUninstallAsn1Module	untested
+PFXExportCertStore	untested
+RegCreateHKCUKeyExU	untested
+RegCreateKeyExU	untested
+RegDeleteValueU	untested
+RegEnumValueU	untested
+RegOpenHKCUKeyExU	untested
+RegQueryInfoKeyU	untested
+RegSetValueExU	untested

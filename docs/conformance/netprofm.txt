@@ -1,0 +1,5 @@
+# netprofm: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+DllCanUnloadNow	untested
+DllGetClassObject	untested
+DllRegisterServer	untested
+DllUnregisterServer	untested

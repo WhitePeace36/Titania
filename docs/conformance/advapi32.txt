@@ -1,0 +1,98 @@
+# advapi32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+AbortSystemShutdownA	untested
+AccessCheckAndAuditAlarmA	untested
+AdjustTokenGroups	untested
+BuildTrusteeWithObjectsAndNameA	not reached
+BuildTrusteeWithObjectsAndSidA	not reached
+BuildTrusteeWithSidA	not reached
+ClearEventLogW	untested
+ControlServiceExA	untested
+ControlServiceExW	untested
+CopySid	not reached
+CreatePrivateObjectSecurityWithMultipleInheritance	untested
+CreateProcessWithTokenW	untested
+CreateServiceA	not reached
+CryptEnumProvidersA	not reached
+EncryptFileA	untested
+EqualPrefixSid	not reached
+FlushTraceA	untested
+GetAuditedPermissionsFromAclA	untested
+GetNamedSecurityInfoExA	untested
+GetNamedSecurityInfoExW	untested
+GetSecurityInfoExA	untested
+GetSecurityInfoExW	untested
+GetSidIdentifierAuthority	not reached
+GetSidLengthRequired	not reached
+GetTrusteeFormA	untested
+GetTrusteeFormW	untested
+GetTrusteeNameA	not reached
+GetTrusteeNameW	untested
+GetTrusteeTypeA	untested
+GetTrusteeTypeW	untested
+InitializeSid	not reached
+InitiateShutdownA	untested
+InitiateSystemShutdownExA	untested
+InitiateSystemShutdownW	untested
+LookupAccountNameW	untested
+LookupAccountSidLocalA	untested
+LookupPrivilegeNameW	untested
+LookupSecurityDescriptorPartsA	untested
+LsaEnumerateAccounts	untested
+LsaEnumerateAccountsWithUserRight	untested
+LsaEnumerateTrustedDomains	untested
+LsaGetUserName	not reached
+LsaLookupNames	untested
+LsaLookupPrivilegeDisplayName	untested
+LsaLookupPrivilegeName	not reached
+LsaOpenTrustedDomainByName	untested
+LsaQueryTrustedDomainInfo	untested
+LsaQueryTrustedDomainInfoByName	untested
+LsaSetInformationPolicy	untested
+LsaSetTrustedDomainInfoByName	untested
+LsaSetTrustedDomainInformation	untested
+ObjectCloseAuditAlarmA	untested
+ObjectOpenAuditAlarmA	untested
+ObjectPrivilegeAuditAlarmA	untested
+OpenEncryptedFileRawA	untested
+PrivilegedServiceAuditAlarmA	untested
+QueryServiceLockStatusA	untested
+QueryTraceA	untested
+QueryTraceProcessingHandle	untested
+ReadEncryptedFileRaw	untested
+RegConnectRegistryW	untested
+RegCreateKeyTransactedA	untested
+RegDeleteKeyTransactedW	untested
+RegDisablePredefinedCache	untested
+RegLoadKeyW	untested
+RegOpenCurrentUser	not reached
+RegOpenKeyTransactedA	untested
+RegOpenKeyTransactedW	untested
+RegReplaceKeyW	untested
+RegSaveKeyExW	untested
+RegUnLoadKeyW	untested
+RegisterServiceCtrlHandlerA	untested
+RegisterServiceCtrlHandlerExA	not reached
+RegisterServiceCtrlHandlerW	untested
+RegisterWaitChainCOMCallback	untested
+SaferIdentifyLevel	untested
+SaferSetLevelInformation	untested
+SetNamedSecurityInfoW	untested
+SetPrivateObjectSecurityEx	untested
+StartServiceA	not reached
+StartServiceCtrlDispatcherA	not reached
+SystemFunction013	not reached
+SystemFunction014	not reached
+SystemFunction015	not reached
+SystemFunction016	not reached
+SystemFunction018	not reached
+SystemFunction020	not reached
+SystemFunction021	not reached
+SystemFunction022	not reached
+SystemFunction023	not reached
+SystemFunction024	not reached
+SystemFunction025	not reached
+SystemFunction026	not reached
+SystemFunction027	not reached
+TreeResetNamedSecurityInfoW	untested
+TreeSetNamedSecurityInfoW	untested
+UpdateTraceA	untested

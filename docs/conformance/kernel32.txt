@@ -1,0 +1,337 @@
+# kernel32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+AcceptSecurityContext	not reached
+AddDllDirectory	not reached
+AddVectoredContinueHandler	untested
+AppPolicyGetProcessTerminationMethod	untested
+AppPolicyGetShowDeveloperDiagnostic	untested
+AppPolicyGetThreadInitializationType	untested
+AppPolicyGetWindowingModel	untested
+ApplicationRecoveryFinished	untested
+ApplicationRecoveryInProgress	untested
+BaseThreadInitThunk	untested
+BuildCommDCBAndTimeoutsW	not reached
+CancelTimerQueueTimer	untested
+CapabilitiesRequestAndCapabilitiesReply	untested
+ChangeTimerQueueTimer	not reached
+CloseProfileUserMapping	untested
+CmdBatNotification	untested
+CommConfigDialogA	untested
+CommConfigDialogW	untested
+ConvertThreadToFiberEx	not reached
+CopyFile2	not reached
+CreateDirectoryExW	untested
+CreateDirectoryTransactedA	untested
+CreateDirectoryTransactedW	untested
+CreateFile2	not reached
+CreateFileMappingNumaW	untested
+CreateFileTransactedA	untested
+CreateFileTransactedW	untested
+CreateHardLinkTransactedA	untested
+CreateHardLinkTransactedW	untested
+CreateMutexExW	untested
+CreateProcessInternalA	untested
+CreateProcessInternalW	untested
+CreateRemoteThreadEx	not reached
+CreateSemaphoreExW	untested
+CreateSocketHandle	untested
+CreateTapePartition	untested
+CtrlRoutine	not reached
+DebugBreak	untested
+DecodeSystemPointer	untested
+DegaussMonitor	untested
+DeleteFileTransactedA	untested
+DeleteTimerQueue	untested
+DnsHostnameToComputerNameW	untested
+DuplicateConsoleHandle	not reached
+EncodeSystemPointer	untested
+EnumCalendarInfoExA	not reached
+EnumDateFormatsExA	untested
+EnumDateFormatsExW	untested
+EnumLanguageGroupLocalesA	not reached
+EnumResourceLanguagesW	untested
+EnumResourceNamesA	not reached
+EnumResourceNamesExA	untested
+EnumResourceNamesW	untested
+EnumResourceTypesExA	untested
+EnumSystemCodePagesA	untested
+EnumSystemLanguageGroupsA	not reached
+EnumSystemLocalesA	not reached
+EnumTimeFormatsA	not reached
+EnumUILanguagesA	not reached
+EnumerateSecurityPackagesA	not reached
+EnumerateSecurityPackagesW	untested
+EraseTape	untested
+ExecuteUmsThread	untested
+ExpungeConsoleCommandHistoryW	untested
+FT_Exit0	untested
+FT_Exit12	untested
+FT_Exit16	untested
+FT_Exit20	untested
+FT_Exit24	untested
+FT_Exit28	untested
+FT_Exit32	untested
+FT_Exit36	untested
+FT_Exit4	untested
+FT_Exit40	untested
+FT_Exit44	untested
+FT_Exit48	untested
+FT_Exit52	untested
+FT_Exit56	untested
+FT_Exit8	untested
+FT_Prolog	untested
+FT_Thunk	untested
+FatalAppExitW	untested
+FatalExit	untested
+FindAtomW	not reached
+FindFirstFileExA	not reached
+FindFirstFileExW	untested
+FindFirstFileTransactedA	untested
+FindFirstFileTransactedW	untested
+FindFirstVolumeA	not reached
+FindNextVolumeA	not reached
+FlushProcessWriteBuffers	not reached
+FreeLibraryAndExitThread	untested
+Get16DLLAddress	untested
+GetActiveProcessorGroupCount	not reached
+GetBinaryType	untested
+GetCapabilitiesStringLength	untested
+GetCompressedFileSizeA	untested
+GetConsoleAliasExesLengthA	untested
+GetConsoleAliasesLengthA	untested
+GetConsoleCommandHistoryA	untested
+GetConsoleCommandHistoryLengthA	untested
+GetConsoleCommandHistoryLengthW	untested
+GetConsoleCommandHistoryW	untested
+GetConsoleFontInfo	not reached
+GetConsoleInputWaitHandle	not reached
+GetConsoleKeyboardLayoutNameA	untested
+GetConsoleKeyboardLayoutNameW	untested
+GetConsoleProcessList	not reached
+GetConsoleWindow	not reached
+GetCurrencyFormatA	not reached
+GetCurrentProcessToken	not reached
+GetCurrentProcessorNumberEx	untested
+GetCurrentThreadEffectiveToken	not reached
+GetCurrentUmsThread	untested
+GetDiskFreeSpaceA	not reached
+GetDiskFreeSpaceExA	not reached
+GetDiskFreeSpaceW	not reached
+GetEnabledXStateFeatures	not reached
+GetFileAttributesTransactedA	untested
+GetFileAttributesTransactedW	untested
+GetFirmwareEnvironmentVariableExA	untested
+GetFirmwareEnvironmentVariableExW	untested
+GetHandleContext	untested
+GetLargePageMinimum	not reached
+GetLongPathNameW	not reached
+GetMachineTypeAttributes	not reached
+GetMaximumProcessorGroupCount	untested
+GetMonitorColorTemperature	untested
+GetMonitorDisplayAreaPosition	untested
+GetMonitorDisplayAreaSize	untested
+GetMonitorRedGreenOrBlueDrive	untested
+GetMonitorRedGreenOrBlueGain	untested
+GetMonitorTechnologyType	untested
+GetNamedPipeClientComputerNameW	untested
+GetNamedPipeHandleStateA	not reached
+GetNextUmsListItem	untested
+GetNumaNodeProcessorMaskEx	not reached
+GetNumaProcessorNode	not reached
+GetNumaProcessorNodeEx	not reached
+GetNumaProximityNodeEx	untested
+GetNumberFormatA	not reached
+GetNumberOfConsoleFonts	not reached
+GetNumberOfConsoleMouseButtons	untested
+GetPrivateProfileIntW	untested
+GetPrivateProfileSectionNamesW	not reached
+GetPrivateProfileStructW	untested
+GetProcessFlags	untested
+GetProcessGroupAffinity	untested
+GetProcessShutdownParameters	untested
+GetProductInfo	not reached
+GetProfileIntW	untested
+GetProfileSectionA	untested
+GetProfileSectionW	untested
+GetProfileStringA	not reached
+GetProfileStringW	untested
+GetShortPathNameW	not reached
+GetStartupInfoA	not reached
+GetSystemDefaultLocaleName	not reached
+GetSystemPowerStatus	not reached
+GetSystemRegistryQuota	not reached
+GetSystemWow64Directory2A	untested
+GetTapeParameters	untested
+GetTapePosition	untested
+GetTapeStatus	untested
+GetThreadPriorityBoost	not reached
+GetTimingReport	untested
+GetUmsCompletionListEvent	untested
+GetVolumePathNameA	not reached
+GetVolumePathNamesForVolumeNameA	not reached
+GlobalAddAtomExA	untested
+GlobalAddAtomExW	untested
+GlobalFix	untested
+GlobalUnWire	untested
+GlobalUnfix	untested
+GlobalWire	untested
+InitializeContext	not reached
+InitializeSecurityContextW	untested
+InterlockedPushListSList	untested
+InvalidateNLSCache	untested
+IsBadCodePtr	not reached
+IsBadHugeReadPtr	untested
+IsBadHugeWritePtr	untested
+IsBadStringPtrA	untested
+IsBadStringPtrW	called
+K32EnumProcesses	untested
+K32GetModuleBaseNameA	untested
+K32GetModuleFileNameExA	untested
+K32GetModuleFileNameExW	untested
+K32GetPerformanceInfo	untested
+K32GetProcessImageFileNameA	not reached
+LZDone	untested
+LoadModule	untested
+MakeCriticalSectionGlobal	untested
+MapHInstLS	untested
+MapHInstLS_PN	untested
+MapHInstSL	untested
+MapHInstSL_PN	untested
+MapHModuleLS	untested
+MapHModuleSL	untested
+MapSLFix	untested
+MapViewOfFile3FromApp	untested
+MapViewOfFileFromApp	not reached
+MapViewOfFileNuma2	untested
+Module32First	not reached
+Module32Next	not reached
+MoveFileTransactedA	untested
+MoveFileTransactedW	untested
+MoveFileWithProgressA	untested
+OpenConsoleW	not reached
+OpenProfileUserMapping	untested
+OpenVxDHandle	untested
+PathCchAddBackslashEx	not reached
+PathCchAppendEx	not reached
+PowerClearRequest	untested
+PowerCreateRequest	untested
+PowerSetRequest	untested
+PrepareTape	untested
+PrivateFreeLibrary	untested
+PrivateLoadLibrary	untested
+QT_Thunk	untested
+QueryContextAttributesW	not reached
+QueryCredentialsAttributesW	untested
+QueryProcessCycleTime	not reached
+QuerySecurityPackageInfoW	untested
+QueryThreadCycleTime	untested
+ReadConsoleA	not reached
+ReadConsoleInputExA	not reached
+ReadConsoleInputExW	not reached
+ReadConsoleOutputA	untested
+RegLoadKeyW	untested
+RegOpenCurrentUser	not reached
+RegSaveKeyExW	untested
+RegUnLoadKeyW	untested
+RegisterServiceProcess	untested
+RegisterWaitForInputIdle	untested
+ReinitializeCriticalSection	untested
+RemoveDirectoryTransactedA	untested
+RemoveDirectoryTransactedW	untested
+RemoveDllDirectory	not reached
+RemoveVectoredContinueHandler	untested
+RequestDeviceWakeup	untested
+RequestWakeupLatency	untested
+ResolveDelayLoadedAPI	not reached
+RestoreLastError	untested
+RestoreMonitorFactoryColorDefaults	untested
+RestoreMonitorFactoryDefaults	untested
+RoTransformErrorW	untested
+RtlCopyMemory	untested
+RtlExitUserThread	not reached
+RtlGetNtVersionNumbers	untested
+RtlGetSystemPreferredUILanguages	not reached
+RtlGetUserPreferredUILanguages	not reached
+RtlReAllocateHeap	not reached
+RtlSizeHeap	untested
+SMapLS	untested
+SMapLS_IP_EBP_12	untested
+SMapLS_IP_EBP_16	untested
+SMapLS_IP_EBP_20	untested
+SMapLS_IP_EBP_24	untested
+SMapLS_IP_EBP_28	untested
+SMapLS_IP_EBP_32	untested
+SMapLS_IP_EBP_36	untested
+SMapLS_IP_EBP_40	untested
+SMapLS_IP_EBP_8	untested
+SUnMapLS	untested
+SUnMapLS_IP_EBP_12	untested
+SUnMapLS_IP_EBP_16	untested
+SUnMapLS_IP_EBP_20	untested
+SUnMapLS_IP_EBP_24	untested
+SUnMapLS_IP_EBP_28	untested
+SUnMapLS_IP_EBP_32	untested
+SUnMapLS_IP_EBP_36	untested
+SUnMapLS_IP_EBP_40	untested
+SUnMapLS_IP_EBP_8	untested
+SaveCurrentMonitorSettings	untested
+SaveCurrentSettings	untested
+SearchPathA	not reached
+SetCPGlobal	untested
+SetCalendarInfoW	untested
+SetComputerNameA	untested
+SetComputerNameExW	untested
+SetComputerNameW	untested
+SetConsoleDisplayMode	untested
+SetConsoleFont	not reached
+SetConsoleIcon	untested
+SetConsoleKeyShortcuts	untested
+SetConsoleScreenBufferInfoEx	not reached
+SetContextAttributesW	untested
+SetCurrentConsoleFontEx	not reached
+SetFirmwareEnvironmentVariableExA	untested
+SetFirmwareEnvironmentVariableExW	untested
+SetHandleContext	untested
+SetLocalTime	untested
+SetLocaleInfoW	not reached
+SetMonitorColorTemperature	untested
+SetMonitorContrast	untested
+SetMonitorDisplayAreaPosition	untested
+SetMonitorDisplayAreaSize	untested
+SetMonitorRedGreenOrBlueDrive	untested
+SetMonitorRedGreenOrBlueGain	untested
+SetProcessShutdownParameters	untested
+SetTapeParameters	untested
+SetTapePosition	untested
+SetTermsrvAppInstallMode	untested
+SetThreadGroupAffinity	not reached
+SetThreadPriorityBoost	not reached
+SetThreadStackGuarantee	not reached
+SetWaitableTimerEx	untested
+SetXStateFeaturesMask	not reached
+TermsrvAppInstallMode	untested
+ThunkConnect32	untested
+TlsAllocInternal	untested
+TlsFreeInternal	untested
+UTRegister	untested
+UTUnRegister	untested
+UnMapSLFixArray	untested
+UninitializeCriticalSection	untested
+VerifyConsoleIoHandle	not reached
+VerifyVersionInfoA	not reached
+VirtualAlloc2FromApp	not reached
+VirtualAllocExNuma	untested
+WaitNamedPipeA	not reached
+Wow64GetThreadSelectorEntry	untested
+WriteConsoleInputA	not reached
+WritePrivateProfileSectionW	untested
+WritePrivateProfileStructW	untested
+WriteProfileSectionA	untested
+WriteProfileSectionW	untested
+WriteProfileStringA	not reached
+WriteProfileStringW	untested
+WriteTapemark	untested
+_hread	not reached
+_hwrite	not reached
+lstrcat	untested
+lstrcmp	untested
+lstrcmpi	untested

@@ -1,0 +1,5 @@
+# version: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+GetFileVersionInfoExA	untested
+GetFileVersionInfoExW	not reached
+GetFileVersionInfoSizeExA	untested
+GetFileVersionInfoSizeExW	not reached

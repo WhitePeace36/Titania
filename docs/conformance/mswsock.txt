@@ -1,0 +1,3 @@
+# mswsock: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+GetNameByTypeW	untested
+rexec	untested

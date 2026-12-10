@@ -1,0 +1,141 @@
+# gdi32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+AbortPath	not reached
+AddFontResourceExA	not reached
+AngleArc	not reached
+ArcTo	not reached
+CancelDC	untested
+Chord	not reached
+CloseFigure	not reached
+CombineTransform	not reached
+CopyEnhMetaFileA	not reached
+CopyMetaFileA	not reached
+CreateBitmapIndirect	not reached
+CreateBrushIndirect	not reached
+CreateColorSpaceA	not reached
+CreateDiscardableBitmap	not reached
+CreateEllipticRgnIndirect	untested
+CreateFontIndirectExW	untested
+CreateHalftonePalette	not reached
+CreateHatchBrush	not reached
+CreateICA	not reached
+CreatePenIndirect	not reached
+CreateRectRgnIndirect	not reached
+CreateScalableFontResourceA	not reached
+CreateScalableFontResourceW	untested
+D3DKMTCreateDCFromMemory	not reached
+D3DKMTDestroyDCFromMemory	not reached
+DPtoLP	not reached
+DrawEscape	untested
+EnableEUDC	untested
+EnumFontsW	untested
+EnumICMProfilesA	not reached
+EnumICMProfilesW	not reached
+ExtFloodFill	not reached
+ExtSelectClipRgn	not reached
+FillRgn	not reached
+FlattenPath	not reached
+FloodFill	not reached
+FrameRgn	untested
+GdiAlphaBlend	not reached
+GdiComment	not reached
+GdiDrawStream	untested
+GdiGetDevmodeForPage	untested
+GdiInitSpool	untested
+GdiRealizationInfo	not reached
+GdiSetPixelFormat	untested
+GdiSwapBuffers	untested
+GdiTransparentBlt	not reached
+GetArcDirection	not reached
+GetBitmapDimensionEx	untested
+GetBrushOrgEx	not reached
+GetCharWidthI	not reached
+GetCharWidthInfo	not reached
+GetCharWidthW	untested
+GetCharacterPlacementW	not reached
+GetDCBrushColor	untested
+GetDCOrgEx	not reached
+GetDCPenColor	untested
+GetDIBColorTable	not reached
+GetEnhMetaFileA	not reached
+GetEnhMetaFileDescriptionA	untested
+GetEnhMetaFilePixelFormat	untested
+GetFontFileData	not reached
+GetFontRealizationInfo	not reached
+GetFontResourceInfoW	untested
+GetFontUnicodeRanges	not reached
+GetGlyphIndicesA	not reached
+GetGlyphOutline	not reached
+GetGlyphOutlineA	not reached
+GetGraphicsMode	not reached
+GetKerningPairs	untested
+GetLogColorSpaceA	not reached
+GetMapMode	not reached
+GetMetaFileA	untested
+GetMiterLimit	not reached
+GetNearestPaletteIndex	untested
+GetPolyFillMode	not reached
+GetROP2	not reached
+GetRasterizerCaps	untested
+GetRelAbs	not reached
+GetStretchBltMode	not reached
+GetTextAlign	not reached
+GetTextCharacterExtra	not reached
+GetTextExtentExPointI	not reached
+GetTextExtentPointA	not reached
+GetTextExtentPointI	untested
+GetTextExtentPointW	not reached
+GetViewportExtEx	not reached
+GetWindowExtEx	not reached
+GetWindowOrgEx	not reached
+GetWorldTransform	not reached
+InvertRgn	untested
+NamedEscape	untested
+OffsetClipRgn	not reached
+OffsetRgn	untested
+OffsetViewportOrgEx	untested
+OffsetWindowOrgEx	untested
+PaintRgn	not reached
+Pie	not reached
+PlgBlt	not reached
+PolyBezier	not reached
+PolyBezierTo	not reached
+PolyDraw	not reached
+PolyPolygon	not reached
+PolyPolyline	not reached
+PolyTextOutA	untested
+PolyTextOutW	untested
+PolylineTo	not reached
+RealizePalette	not reached
+RectInRegion	not reached
+RectVisible	not reached
+ResetDCA	not reached
+ScaleViewportExtEx	untested
+ScaleWindowExtEx	not reached
+SetArcDirection	not reached
+SetBitmapBits	not reached
+SetBitmapDimensionEx	untested
+SetBrushOrgEx	not reached
+SetDCBrushColor	not reached
+SetDCPenColor	not reached
+SetDIBColorTable	not reached
+SetICMMode	not reached
+SetICMProfileA	not reached
+SetICMProfileW	not reached
+SetLayout	not reached
+SetMagicColors	untested
+SetMiterLimit	not reached
+SetPaletteEntries	not reached
+SetPolyFillMode	not reached
+SetRectRgn	not reached
+SetRelAbs	not reached
+SetTextCharacterExtra	not reached
+SetTextJustification	not reached
+SetVirtualResolution	not reached
+SetWindowOrgEx	not reached
+StrokeAndFillPath	not reached
+StrokePath	not reached
+UnrealizeObject	not reached
+UpdateICMRegKey	untested
+UpdateICMRegKeyA	untested
+UpdateICMRegKeyW	untested
+WidenPath	not reached

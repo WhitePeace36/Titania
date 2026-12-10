@@ -1,0 +1,15 @@
+# fwpuclnt: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+FwpmEventProviderFireNetEvent0	untested
+FwpmEventProviderIsNetEventTypeEnabled0	untested
+FwpmTraceRestoreDefaults0	untested
+FwpsAleExplicitCredentialsQuery0	untested
+FwpsGetInProcReplicaOffset0	untested
+IPsecKeyModuleAdd0	untested
+IPsecKeyModuleCompleteAcquire0	untested
+IPsecKeyModuleDelete0	untested
+IPsecSaInitiateAsync0	untested
+IkeextGetConfigParameters0	untested
+IkeextSaDbGetSecurityInfo0	untested
+IkeextSaDbSetSecurityInfo0	untested
+IkeextSetConfigParameters0	untested
+WfpClearIpsecProposal	untested

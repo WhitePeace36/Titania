@@ -1,0 +1,24 @@
+# shcore: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+IUnknown_GetClassID	not reached
+IUnknown_ProfferService	not reached
+SHAnsiToUnicode	not reached
+SHAnsiToUnicodeCP	untested
+SHCreateWorkerWindowW	untested
+SHFreeShared	not reached
+SHGetObjectCompatFlags	not reached
+SHGetValueGoodBootA	untested
+SHGetValueGoodBootW	untested
+SHGlobalCounterDecrement	untested
+SHGlobalCounterGetValue	untested
+SHGlobalCounterIncrement	untested
+SHIsEmptyStream	untested
+SHLockShared	not reached
+SHMapHandle	not reached
+SHQueueUserWorkItem	untested
+SHRegGetPathA	not reached
+SHRegSetPathA	untested
+SHRegisterClassW	untested
+SHUnicodeToAnsi	not reached
+SHUnicodeToAnsiCP	untested
+SHUnlockShared	not reached
+SHWaitForSendMessageThread	untested

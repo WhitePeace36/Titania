@@ -1,0 +1,10 @@
+# secur32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
+AcceptSecurityContext	not reached
+EnumerateSecurityPackagesA	not reached
+EnumerateSecurityPackagesW	untested
+InitializeSecurityContextW	untested
+LsaLogonUser	untested
+QueryContextAttributesW	not reached
+QueryCredentialsAttributesW	untested
+QuerySecurityPackageInfoW	untested
+SetContextAttributesW	untested
