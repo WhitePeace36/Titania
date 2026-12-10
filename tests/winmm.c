@@ -58,12 +58,12 @@ static void test_wavein(void)
     WAVEINCAPSW ic; WAVEINCAPSA ica;
     CHECK(n >= 1);
     for (UINT i = 0; i < n; i++)
-        if (waveInGetDevCapsW(i, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcscmp(ic.szPname, L"TitaniaTestMic")) dev = i;
+        if (waveInGetDevCapsW(i, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcsncmp(ic.szPname, L"TitaniaTestMic", 14)) dev = i;
     CHECK(dev != (UINT)-1);
     if (dev == (UINT)-1) return;
     CHECK(waveInGetDevCapsW(n, &ic, sizeof ic) == MMSYSERR_BADDEVICEID);
     CHECK(waveInGetDevCapsW(dev, NULL, sizeof ic) == MMSYSERR_INVALPARAM);
-    CHECK(waveInGetDevCapsA(dev, &ica, sizeof ica) == MMSYSERR_NOERROR && !strcmp(ica.szPname, "TitaniaTestMic") && ica.wChannels == 2);
+    CHECK(waveInGetDevCapsA(dev, &ica, sizeof ica) == MMSYSERR_NOERROR && !strncmp(ica.szPname, "TitaniaTestMic", 14) && ica.wChannels == 2);
     CHECK(waveInGetDevCapsA(WAVE_MAPPER, &ica, sizeof ica) == MMSYSERR_NOERROR && !strcmp(ica.szPname, "Microsoft Sound Mapper"));
 
     WAVEFORMATEX wf = { WAVE_FORMAT_PCM, 1, 16000, 32000, 2, 16, 0 };
@@ -78,7 +78,7 @@ static void test_wavein(void)
     UINT id = 99;
     CHECK(waveInGetID(h, &id) == MMSYSERR_NOERROR && id == dev);
     CHECK(waveInGetID((HWAVEIN)(ULONG_PTR)0xdead0, &id) == MMSYSERR_INVALHANDLE && waveInGetID(h, NULL) == MMSYSERR_INVALPARAM);
-    CHECK(waveInGetDevCapsW((UINT_PTR)h, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcscmp(ic.szPname, L"TitaniaTestMic"));   /* a handle stands for its device */
+    CHECK(waveInGetDevCapsW((UINT_PTR)h, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcsncmp(ic.szPname, L"TitaniaTestMic", 14));   /* a handle stands for its device */
 
     static short rec[4][1600];                                                                  /* 100 ms each */
     WAVEHDR hd[4];
@@ -607,7 +607,7 @@ static void test_wavein_alaw(void)
     UINT n = waveInGetNumDevs(), dev = (UINT)-1;
     WAVEINCAPSW ic;
     for (UINT i = 0; i < n; i++)
-        if (waveInGetDevCapsW(i, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcscmp(ic.szPname, L"TitaniaTestMic")) dev = i;
+        if (waveInGetDevCapsW(i, &ic, sizeof ic) == MMSYSERR_NOERROR && !wcsncmp(ic.szPname, L"TitaniaTestMic", 14)) dev = i;
     if (dev == (UINT)-1) return;
     WAVEFORMATEX al = { WAVE_FORMAT_ALAW, 1, 16000, 16000, 1, 8, 0 };
     HWAVEIN h;

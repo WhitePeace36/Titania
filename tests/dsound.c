@@ -109,7 +109,7 @@ static BOOL CALLBACK cap_enum_cb(LPGUID guid, LPCWSTR desc, LPCWSTR module, LPVO
 {
     (void)module; (void)ctx;
     if (capture_calls == 0) { CHECK(guid == NULL); CHECK(!lstrcmpW(desc, L"Primary Sound Capture Driver")); }
-    else if (guid && !lstrcmpW(desc, L"TitaniaTestMic")) { mic_guid = *guid; have_mic = 1; }
+    else if (guid && !wcsncmp(desc, L"TitaniaTestMic", 14)) { mic_guid = *guid; have_mic = 1; }
     capture_calls++;
     return TRUE;
 }

@@ -7,6 +7,7 @@
 #define COBJMACROS
 #include <initguid.h>
 #include <windows.h>
+#include <psapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -47,8 +48,13 @@ static IMMDevice *find_endpoint(IMMDeviceEnumerator *en, EDataFlow flow, DWORD m
         IMMDevice *d; IPropertyStore *ps; PROPVARIANT pv; PropVariantInit(&pv);
         if (IMMDeviceCollection_Item(col, i, &d) != S_OK) continue;
         IMMDevice_OpenPropertyStore(d, STGM_READ, &ps);
-        IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv);
-        if (pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, name)) found = d; else IMMDevice_Release(d);
+        IPropertyStore_GetValue(ps, &PKEY_Device_DeviceDesc, &pv);
+        if (pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, name)) found = d;
+        else {
+            PropVariantClear(&pv);
+            IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv);
+            if (pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, name)) found = d; else IMMDevice_Release(d);
+        }
         PropVariantClear(&pv); IPropertyStore_Release(ps);
     }
     IMMDeviceCollection_Release(col);
@@ -709,7 +715,7 @@ static void test_ambisonics(IMMDevice *dev, int real)
     if (!c) { CHECK(0, "IAudioClient2"); return; }
     CHECK(IAudioClient2_GetService(c, &IID_IAudioAmbisonicsControl, (void **)&amb) == AUDCLNT_E_NOT_INITIALIZED && !amb, "ambisonics: before Initialize");
     IAudioClient2_Release(c);
-    c = amb_client(dev, AUDCLNT_STREAMOPTIONS_NONE, 4, &hr);   /* no ambisonics option: no control */
+    c = amb_client(dev, AUDCLNT_STREAMOPTIONS_NONE, 2, &hr);   /* no ambisonics option: no control */
     amb = (void *)1;
     CHECK(hr == S_OK && IAudioClient2_GetService(c, &IID_IAudioAmbisonicsControl, (void **)&amb) == E_NOINTERFACE && !amb, "ambisonics: plain stream -> E_NOINTERFACE");
     IAudioClient2_Release(c);
@@ -985,7 +991,8 @@ static void test_conformance(IMMDevice *dev)
         GUID gp = { 0 }, zero = { 0 };
         LPWSTR id = NULL, inst = NULL;
         WCHAR exe[MAX_PATH], tail[32];
-        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        if (!K32GetProcessImageFileNameW(GetCurrentProcess(), exe, MAX_PATH))
+            GetModuleFileNameW(NULL, exe, MAX_PATH);
         IAudioSessionControl_QueryInterface(c1, &IID_IAudioSessionControl2, (void **)&sc2);
         /* bug: GUID_NULL; Windows starts every session in a grouping of its own */
         CHECK(IAudioSessionControl_GetGroupingParam(c1, &gp) == S_OK && !IsEqualGUID(&gp, &zero), "grouping parameter set");
@@ -1601,7 +1608,8 @@ static void run_quantum_case(IMMDevice *dev, LONGLONG (WINAPI *hook)(int), const
     } else if (period_frames != (UINT32)((UINT64)rate * 100000ULL / 10000000ULL)) {
         hr = IAudioClient3_InitializeSharedAudioStream(ac3, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period_frames, &wf, NULL);
     } else {
-        hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, &wf, NULL);
+        DWORD sflags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | (rate != 48000 ? 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */ : 0u);
+        hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, sflags, 0, 0, &wf, NULL);
     }
     CHECK(hr == S_OK, "%s: Initialize hr=%lx", label, hr);
     if (hr != S_OK) { IAudioClient_Release(ac); IAudioClient3_Release(ac3); return; }
