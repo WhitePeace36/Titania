@@ -31,6 +31,7 @@
 #include <sys/sysinfo.h>
 #include <unistd.h>
 #include <ctype.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -4282,12 +4283,12 @@ public:
     static HRESULT convert_to_bstr(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
                                    void *pSrc, void *pDst, DBLENGTH_ cbDstMaxLength, DBSTATUS_ *pdbsDstStatus)
     {
+        (void)cbDstMaxLength; /* fixed-length DBTYPE_BSTR ignores cbDstMaxLength per OLE DB spec */
         if (wSrcType == 1 /* DBTYPE_NULL */) {
             if (pdbsDstStatus) *pdbsDstStatus = 1; /* DBSTATUS_E_BADACCESSOR */
             return (HRESULT)0x80040E1D; /* DB_E_UNSUPPORTEDCONVERSION */
         }
         if (!pDst || !tt_mem_writable(pDst, sizeof(BSTR))) return E_INVALIDARG;
-        if (cbDstMaxLength != 0 && cbDstMaxLength < sizeof(BSTR)) return E_INVALIDARG;
         auto finish = [&](BSTR b) -> HRESULT {
             if (!b) return E_OUTOFMEMORY;
             memcpy(pDst, &b, sizeof(BSTR));
@@ -4300,32 +4301,41 @@ public:
             while (*s) w.push_back((char16_t)(unsigned char)*s++);
             return finish(alloc_bstr(w));
         };
+        auto dup_bstr = [&](BSTR sb) -> HRESULT {
+            if (!sb) return finish(alloc_bstr(u""));
+            if ((uintptr_t)sb < sizeof(UINT) ||
+                !tt_mem_readable((const BYTE *)sb - sizeof(UINT), sizeof(UINT)))
+                return E_INVALIDARG;
+            UINT slen = tt_SysStringLen(sb);
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)slen, sizeof(WCHAR), &bytes) ||
+                (bytes && !tt_mem_readable(sb, bytes)))
+                return E_INVALIDARG;
+            return finish(tt_SysAllocStringLen(sb, slen));
+        };
         if (wSrcType == 0 /* DBTYPE_EMPTY */) return finish(alloc_bstr(u""));
         if (wSrcType == 8 /* DBTYPE_BSTR */) {
             if (!pSrc || !tt_mem_readable(pSrc, sizeof(BSTR))) return E_INVALIDARG;
             BSTR sb = nullptr;
             memcpy(&sb, pSrc, sizeof(BSTR));
-            if (!sb) return finish(alloc_bstr(u""));
-            if (!tt_mem_readable(sb, sizeof(WCHAR))) return E_INVALIDARG;
-            UINT slen = tt_SysStringLen(sb);
-            return finish(tt_SysAllocStringLen(sb, slen));
+            return dup_bstr(sb);
         }
         if (wSrcType == 12 /* DBTYPE_VARIANT */) {
             if (!pSrc || !tt_mem_readable(pSrc, sizeof(VARIANT))) return E_INVALIDARG;
             VARIANT v;
             memcpy(&v, pSrc, sizeof(VARIANT));
             if (v.vt == VT_NULL) {
+                BSTR null_b = nullptr;
+                memcpy(pDst, &null_b, sizeof(BSTR));
+                if (pcbDstLength) *pcbDstLength = 0;
                 if (pdbsDstStatus) *pdbsDstStatus = 3; /* DBSTATUS_S_ISNULL */
                 return S_OK;
             }
             if (v.vt == VT_EMPTY) return finish(alloc_bstr(u""));
-            if (v.vt == VT_BSTR) {
-                if (!v.bstrVal) return finish(alloc_bstr(u""));
-                if (!tt_mem_readable(v.bstrVal, sizeof(WCHAR))) return E_INVALIDARG;
-                return finish(tt_SysAllocStringLen(v.bstrVal, tt_SysStringLen(v.bstrVal)));
-            }
-            if (v.vt == VT_I2 || v.vt == VT_I4 || v.vt == VT_I8 || v.vt == VT_UI1 || v.vt == VT_UI2 ||
-                v.vt == VT_UI4 || v.vt == VT_UI8 || v.vt == VT_R4 || v.vt == VT_R8 || v.vt == VT_BOOL) {
+            if (v.vt == VT_BSTR) return dup_bstr(v.bstrVal);
+            if (v.vt == VT_I1 || v.vt == VT_I2 || v.vt == VT_I4 || v.vt == VT_I8 ||
+                v.vt == VT_UI1 || v.vt == VT_UI2 || v.vt == VT_UI4 || v.vt == VT_UI8 ||
+                v.vt == VT_R4 || v.vt == VT_R8 || v.vt == VT_BOOL) {
                 return convert_to_bstr(v.vt, 0, pcbDstLength, &v.lVal, pDst, cbDstMaxLength, pdbsDstStatus);
             }
             return (HRESULT)0x80040E1D;
@@ -4351,19 +4361,27 @@ public:
             size_t len = cbSrcLength;
             if (len == 0) {
                 if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
-            } else if (!tt_mem_readable(pSrc, len)) return E_INVALIDARG;
-            WCHAR *w = tt_acp2w((const char *)pSrc, (int)len);
-            if (!w) return E_OUTOFMEMORY;
-            BSTR b = tt_SysAllocString(w);
-            free(w);
-            return finish(b);
+            } else {
+                if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
+            }
+            if (len == 0) return finish(alloc_bstr(u""));
+            int wlen = tt_acp_to_utf16((const char *)pSrc, (int)len, nullptr, 0);
+            if (wlen < 0) return E_INVALIDARG;
+            if (wlen == 0) return finish(alloc_bstr(u""));
+            std::vector<WCHAR> wbuf((size_t)wlen);
+            int written = tt_acp_to_utf16((const char *)pSrc, (int)len, wbuf.data(), wlen);
+            if (written < 0) return E_INVALIDARG;
+            return finish(tt_SysAllocStringLen(wbuf.data(), (UINT)written));
         }
         if (wSrcType == 130 /* DBTYPE_WSTR */) {
             if (!pSrc) return E_INVALIDARG;
             size_t wlen = cbSrcLength / sizeof(WCHAR);
             if (cbSrcLength == 0) {
                 if (!tt_safe_strnlen((const WCHAR *)pSrc, 2, 65536, &wlen)) return E_INVALIDARG;
-            } else if (!tt_mem_readable(pSrc, wlen * sizeof(WCHAR))) return E_INVALIDARG;
+            } else {
+                if (wlen > (size_t)(UINT_MAX / sizeof(WCHAR))) return E_INVALIDARG;
+                if (wlen && !tt_mem_readable(pSrc, wlen * sizeof(WCHAR))) return E_INVALIDARG;
+            }
             return finish(tt_SysAllocStringLen((const WCHAR *)pSrc, (UINT)wlen));
         }
         char buf[64];
@@ -4424,6 +4442,10 @@ public:
         if (pcbDstLength && !tt_mem_writable(pcbDstLength, sizeof(DBLENGTH_))) return E_INVALIDARG;
         if (pdbsDstStatus && !tt_mem_writable(pdbsDstStatus, sizeof(DBSTATUS_))) return E_INVALIDARG;
         if (dbsSrcStatus == 3 /* DBSTATUS_S_ISNULL */) {
+            if (wDstType == 8 /* DBTYPE_BSTR */ && pDst && tt_mem_writable(pDst, sizeof(BSTR))) {
+                BSTR null_b = nullptr;
+                memcpy(pDst, &null_b, sizeof(BSTR));
+            }
             if (pcbDstLength) *pcbDstLength = 0;
             if (pdbsDstStatus) *pdbsDstStatus = 3;
             return S_OK;
@@ -4470,6 +4492,10 @@ public:
                                      DBLENGTH_ *pcbDstLength, void *) override
     {
         if (!pcbDstLength || !tt_mem_writable(pcbDstLength, sizeof(DBLENGTH_))) return E_INVALIDARG;
+        if (wDstType == 8 /* DBTYPE_BSTR */ && CanConvert(wSrcType, wDstType) == S_OK) {
+            *pcbDstLength = sizeof(BSTR);
+            return S_OK;
+        }
         if (wSrcType == wDstType && pcbSrcLength && tt_mem_readable(pcbSrcLength, sizeof(DBLENGTH_))) {
             *pcbDstLength = *pcbSrcLength;
             return S_OK;
