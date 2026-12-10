@@ -607,6 +607,25 @@ static bool guard_consume_locked(uintptr_t a)
     region_set(page, 4096, np, 0);
     return true;
 }
+/* (mem_lock held, in a fault) The guard page at a was just lifted. When it lies in the thread's stack as its TEB
+ * describes it (DeallocationStack..StackBase: also a stack the program reserved itself and switched to) and the
+ * page below is still only reserved, Windows grows the stack instead of raising STATUS_GUARD_PAGE_VIOLATION:
+ * the page below becomes the new guard, StackLimit moves down, the access is retried. (Bug: the exception was
+ * raised, and its frame could not be written to the uncommitted stack.) The lowest page is never committed:
+ * there the old behaviour stays. Titania's own stacks are committed whole and do not come here. */
+static bool stack_grow_locked(tt_thread *t, uintptr_t a)
+{
+    if (!t || !t->teb) return false;
+    uintptr_t page = a & ~(uintptr_t)0xFFF, next = page - 0x1000;
+    uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
+    if (page < lo || page >= hi || next < lo + 0x1000) return false;
+    region_node *n = region_find((void *)next);
+    if (!n || n->r.state != MEM_RESERVE) return false;
+    if (mprotect((void *)next, 4096, win_to_prot(0x104)) != 0) return false;
+    region_set((uint8_t *)next, 4096, 0x104 /* PAGE_READWRITE | PAGE_GUARD */, MEM_COMMIT);
+    *(uintptr_t *)(t->teb + TEB_StackLimit) = page;
+    return true;
+}
 /* a probe that Windows makes in kernel mode or under an exception handler (IsBadReadPtr & co.) found addr
  * inaccessible: if that is a guard page, the probe has used the guard up, as on Windows, and still fails */
 bool tt_vm_guard_consume(const void *addr)
@@ -757,6 +776,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
         mem_lock_enter();
         region_in_fault = true;
         bool g = guard_consume_locked((uintptr_t)addr), now_ok = false;
+        bool grown = g && stack_grow_locked(t, (uintptr_t)addr);
         region_in_fault = false;
         if (!g) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
             region_node *n = region_find(addr);
@@ -765,6 +785,7 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
             if (!n) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) now_ok = true;
         }
         mem_lock_leave();
+        if (grown) return 3;
         if (g) return 1;
         if (now_ok) {   /* the access is retried; not forever, should the pages not be what the table says */
             static __thread uintptr_t last; static __thread int n;
