@@ -877,8 +877,7 @@ static HRESULT dp8_enum_sp_common(const GUID *pguidSP, DPN_SERVICE_PROVIDER_INFO
     if (!pcb || !pcRet || !tt_mem_writable(pcb, sizeof(DWORD)) || !tt_mem_writable(pcRet, sizeof(DWORD)))
         return E_POINTER;
     if (pguidSP && tt_mem_readable(pguidSP, sizeof(GUID)) && !guid_eq(*pguidSP, CLSID_DP8SP_TCPIP_)) {
-        *pcb = 0; *pcRet = 0;
-        return DPN_OK_;
+        return DPNERR_DOESNOTEXIST_;
     }
     static const char16_t k_name[] = u"DirectPlay8 TCP/IP Service Provider";
     DWORD name_bytes = (DWORD)sizeof(k_name);
@@ -981,13 +980,13 @@ static HRESULT WINAPI dp8net_GetSPCaps(DP8NetObj *self, const GUID *sp, DPN_SP_C
     if (!self->initialized) return DPNERR_UNINITIALIZED_;
     if (caps.dwSize < sizeof(DPN_SP_CAPS_)) return E_INVALIDARG;
     caps.dwFlags = 0x0F;
-    caps.dwNumThreads = 1;
+    caps.dwNumThreads = 3;
     caps.dwDefaultEnumCount = 5;
     caps.dwDefaultEnumRetryInterval = 1500;
     caps.dwDefaultEnumTimeout = 1500;
     caps.dwMaxEnumPayloadSize = 983;
     caps.dwBuffersPerThread = 1;
-    caps.dwSystemBufferSize = 8192;
+    caps.dwSystemBufferSize = 0x10000;
     memcpy(pcaps, &caps, sizeof(caps));
     return DPN_OK_;
 }
@@ -995,6 +994,9 @@ static HRESULT WINAPI dp8net_SetSPCaps(DP8NetObj *self, const GUID *sp, const DP
 {
     if (!sp || !caps || !tt_mem_readable(sp, sizeof(GUID)) || !tt_mem_readable(caps, sizeof(DPN_SP_CAPS_)))
         return E_POINTER;
+    DPN_SP_CAPS_ in = {};
+    memcpy(&in, caps, sizeof(in));
+    if (in.dwSize < sizeof(DPN_SP_CAPS_) || in.dwNumThreads == 0) return E_INVALIDARG;
     std::lock_guard<std::mutex> l(self->mtx);
     return self->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_;
 }
@@ -1019,7 +1021,21 @@ static HRESULT WINAPI dp8net_GetLocalHostAddrs(DP8NetObj *self, void **prgpAddr,
 }
 static HRESULT WINAPI dp8net_CancelAsync(DP8NetObj *s, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_ReturnBuffer(DP8NetObj *s, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *, void *, void *, void *, DWORD, DWORD, DWORD, DWORD, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
+static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *, void *, void *, DWORD dwUserDataSize, DWORD, DWORD, DWORD, void *, DWORD *pAsyncHandle, DWORD dwFlags)
+{
+    if (!pAppDesc || !tt_mem_readable(pAppDesc, sizeof(DWORD))) return E_POINTER;
+    const bool sync = (dwFlags & 0x80000000u) != 0; /* DPNENUMHOSTS_SYNC */
+    if (sync && pAsyncHandle) return E_INVALIDARG;
+    if (dwUserDataSize > 983) return (HRESULT)0x801581C0; /* DPNERR_ENUMQUERYTOOLARGE */
+    std::lock_guard<std::mutex> l(s->mtx);
+    if (!s->initialized) return DPNERR_UNINITIALIZED_;
+    if (sync) return DPN_OK_;
+    if (pAsyncHandle) {
+        if (!tt_mem_writable(pAsyncHandle, sizeof(DWORD))) return E_POINTER;
+        *pAsyncHandle = s->next_id++;
+    }
+    return (HRESULT)0x00158005; /* DPNSUCCESS_PENDING */
+}
 static HRESULT WINAPI dp8net_ConnectClient(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_ConnectPeer(DP8NetObj *s, const void *, void *, void *, const void *, const void *, const void *, DWORD, void *, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_SendClient(DP8NetObj *s, const void *, DWORD, DWORD, void *, DWORD *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? E_NOTIMPL : DPNERR_UNINITIALIZED_; }
@@ -2426,3 +2442,31 @@ TT_EXPORTS("dpwsockx", dpwsockx,
     { "SPInit", (void *)tt_SPInit },
     { "#1",     (void *)tt_SPInit }
 )
+
+static HRESULT create_dp4(const GUID &i, void **o)          { return dp_create_by_guid(CLSID_DirectPlay_, i, o); }
+static HRESULT create_dplobby(const GUID &i, void **o)      { return dp_create_by_guid(CLSID_DirectPlayLobby_, i, o); }
+static HRESULT create_dp8peer(const GUID &i, void **o)      { return dp_create_by_guid(CLSID_DirectPlay8Peer_, i, o); }
+static HRESULT create_dp8client(const GUID &i, void **o)    { return dp_create_by_guid(CLSID_DirectPlay8Client_, i, o); }
+static HRESULT create_dp8server(const GUID &i, void **o)    { return dp_create_by_guid(CLSID_DirectPlay8Server_, i, o); }
+static HRESULT create_dp8addr(const GUID &i, void **o)      { return dp_create_by_guid(CLSID_DirectPlay8Address_, i, o); }
+static HRESULT create_dp8lobapp(const GUID &i, void **o)    { return dp_create_by_guid(CLSID_DirectPlay8LobbiedApplication_, i, o); }
+static HRESULT create_dp8lobcli(const GUID &i, void **o)    { return dp_create_by_guid(CLSID_DirectPlay8LobbyClient_, i, o); }
+static HRESULT create_dpnhpast(const GUID &i, void **o)     { return dp_create_by_guid(CLSID_DirectPlayNATHelpPAST_, i, o); }
+static HRESULT create_dpnhupnp(const GUID &i, void **o)     { return dp_create_by_guid(CLSID_DirectPlayNATHelpUPnP_, i, o); }
+static HRESULT create_dpvcli(const GUID &i, void **o)       { return dp_create_by_guid(CLSID_DirectPlayVoiceClient_, i, o); }
+static HRESULT create_dpvsrv(const GUID &i, void **o)       { return dp_create_by_guid(CLSID_DirectPlayVoiceServer_, i, o); }
+static HRESULT create_dpvtest(const GUID &i, void **o)      { return dp_create_by_guid(CLSID_DirectPlayVoiceTest_, i, o); }
+
+TT_COM_CLASS(dp_DirectPlay,                 CLSID_DirectPlay_,                     create_dp4)
+TT_COM_CLASS(dp_DirectPlayLobby,            CLSID_DirectPlayLobby_,                create_dplobby)
+TT_COM_CLASS(dp_DirectPlay8Peer,            CLSID_DirectPlay8Peer_,                create_dp8peer)
+TT_COM_CLASS(dp_DirectPlay8Client,          CLSID_DirectPlay8Client_,              create_dp8client)
+TT_COM_CLASS(dp_DirectPlay8Server,          CLSID_DirectPlay8Server_,              create_dp8server)
+TT_COM_CLASS(dp_DirectPlay8Address,         CLSID_DirectPlay8Address_,             create_dp8addr)
+TT_COM_CLASS(dp_DirectPlay8LobbiedApp,      CLSID_DirectPlay8LobbiedApplication_,  create_dp8lobapp)
+TT_COM_CLASS(dp_DirectPlay8LobbyClient,     CLSID_DirectPlay8LobbyClient_,         create_dp8lobcli)
+TT_COM_CLASS(dp_DirectPlayNATHelpPAST,      CLSID_DirectPlayNATHelpPAST_,          create_dpnhpast)
+TT_COM_CLASS(dp_DirectPlayNATHelpUPnP,      CLSID_DirectPlayNATHelpUPnP_,          create_dpnhupnp)
+TT_COM_CLASS(dp_DirectPlayVoiceClient,      CLSID_DirectPlayVoiceClient_,          create_dpvcli)
+TT_COM_CLASS(dp_DirectPlayVoiceServer,      CLSID_DirectPlayVoiceServer_,          create_dpvsrv)
+TT_COM_CLASS(dp_DirectPlayVoiceTest,        CLSID_DirectPlayVoiceTest_,            create_dpvtest)
