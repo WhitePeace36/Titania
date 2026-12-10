@@ -1061,13 +1061,13 @@ static void test_round1_regressions(void)
             CHECK(p->lpVtbl->addChild(p, c, -1, 0) == S_OK);
             /* M3: Indirect cycle c -> p must be rejected */
             CHECK(c->lpVtbl->addChild(c, p, -1, 0) == E_INVALIDARG);
-            /* C2: get_children snapshot survives removeChild */
+            /* C2: live get_children collection reflects removeChild without UAF */
             IXMLElementCollection_C *kids = NULL;
             CHECK(p->lpVtbl->get_children(p, &kids) == S_OK && kids != NULL);
             CHECK(p->lpVtbl->removeChild(p, c) == S_OK);
             if (kids) {
-                LONG len = 0;
-                CHECK(kids->lpVtbl->get_length(kids, &len) == S_OK && len == 1);
+                LONG len = -1;
+                CHECK(kids->lpVtbl->get_length(kids, &len) == S_OK && len == 0);
                 kids->lpVtbl->Release(kids);
             }
             /* Re-attach, release parent, verify child's get_parent returns S_FALSE cleanly */

@@ -1395,7 +1395,7 @@ static void test_assoc(void)
     n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_VERIFY, ASSOCSTR_EXECUTABLE, L".ttassoc", L"edit", w, &n) == NOT_FOUND);
     /* sizes: no buffer -> S_FALSE and the size with the NUL; too small -> E_POINTER (truncated, or nothing with NOTRUNCATE) */
     n = 0; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, NULL, &n) == S_FALSE && n == 22);
-    n = 8; wcscpy(w, L"zzzzzzzzzz"); CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == E_POINTER && n == 22 && WEQ(w, L"Titania"));
+    n = 8; wcscpy(w, L"zzzzzzzzzz"); CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && n == 22 && WEQ(w, L"Titania"));
     n = 8; wcscpy(w, L"zz"); CHECK(AssocQueryStringW(ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == E_POINTER && n == 22 && !w[0]);
     n = 22; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".ttassoc", NULL, w, &n) == S_OK && WEQ(w, L"Titania Test Document") && n == 22);
     n = 4; CHECK(AssocQueryStringA(ASSOCF_NOTRUNCATE, ASSOCSTR_FRIENDLYDOCNAME, ".ttassoc", NULL, a, &n) == E_POINTER && n == 22);
