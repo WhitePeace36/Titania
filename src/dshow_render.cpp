@@ -673,7 +673,8 @@ public:
                 }
             }
         }
-        next_raw_.assign(p, p + (size_t)total64);
+        if (kind_ == KIND_VR && total64 <= 256ull * 1024ull * 1024ull)
+            next_raw_.assign(p, p + (size_t)total64);
         next_start_ = next_end_ = 0;
         s->GetTime(&next_start_, &next_end_);
         have_next_ = true;
@@ -1277,6 +1278,7 @@ HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
         { tt::ScopedLock sl(r->lock_); st = r->state_; }
         tt::ScopedLock lk(r->frame_lock_);
         size_t raw_sz = r->raw_bih_.biSizeImage ? (size_t)r->raw_bih_.biSizeImage : (size_t)r->w_ * (size_t)r->h_ * 4u;
+        if (raw_sz > (size_t)INT32_MAX - sizeof(BITMAPINFOHEADER_)) return E_OUTOFMEMORY;
         size_t need = sizeof(BITMAPINFOHEADER_) + raw_sz;
         if (!image) { *size = (LONG)need; return S_OK; }
         if (st != State_Paused) return (HRESULT)0x80040227 /* VFW_E_NOT_PAUSED */;

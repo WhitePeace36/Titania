@@ -3291,44 +3291,41 @@ class CUriObj final : public IUri_m {
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
             if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            auto read_exact = [&](void *dst, ULONG n, HRESULT &hr_out) -> bool {
+                ULONG got = 0;
+                hr_out = pStm->Read(dst, n, &got);
+                return !err_hr(hr_out) && got == n;
+            };
             uint32_t first = 0;
-            ULONG got = 0;
-            HRESULT hr = pStm->Read(&first, sizeof first, &got);
-            if (err_hr(hr) || got != sizeof first) return err_hr(hr) ? hr : E_FAIL;
+            HRESULT hr = S_OK;
+            if (!read_exact(&first, sizeof first, hr)) return err_hr(hr) ? hr : E_FAIL;
 
             std::u16string s;
             DWORD flags = Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m;
             if (first == CURI_MAGIC) {
                 uint32_t chars = 0;
-                hr = pStm->Read(&chars, sizeof chars, &got);
-                if (err_hr(hr) || got != sizeof chars || chars > MAX_WEB_CHARS) return E_FAIL;
+                if (!read_exact(&chars, sizeof chars, hr) || chars > MAX_WEB_CHARS) return E_FAIL;
                 s.resize(chars);
                 if (chars > 0) {
                     size_t bytes = 0;
                     if (!tt::checked_mul((size_t)chars, sizeof(WCHAR), &bytes)) return E_FAIL;
-                    got = 0;
-                    hr = pStm->Read(s.data(), (ULONG)bytes, &got);
-                    if (err_hr(hr) || got != (ULONG)bytes) return E_FAIL;
+                    if (!read_exact(s.data(), (ULONG)bytes, hr)) return E_FAIL;
                 }
             } else {
                 DWORD rest[6] = {};
-                hr = pStm->Read(rest, sizeof rest, &got);
-                if (err_hr(hr) || got != sizeof rest) return err_hr(hr) ? hr : E_FAIL;
+                if (!read_exact(rest, sizeof rest, hr)) return err_hr(hr) ? hr : E_FAIL;
                 flags = rest[2];
                 DWORD prop_count = 0;
-                hr = pStm->Read(&prop_count, sizeof prop_count, &got);
-                if (err_hr(hr) || got != sizeof prop_count || prop_count > 32) return E_FAIL;
+                if (!read_exact(&prop_count, sizeof prop_count, hr) || prop_count > 32) return E_FAIL;
                 bool have_raw = false;
                 for (DWORD i = 0; i < prop_count; i++) {
                     DWORD ph[2] = {};
-                    hr = pStm->Read(ph, sizeof ph, &got);
-                    if (err_hr(hr) || got != sizeof ph) return E_FAIL;
+                    if (!read_exact(ph, sizeof ph, hr)) return E_FAIL;
                     DWORD prop_id = ph[0], prop_bytes = ph[1];
                     if (prop_bytes > 4u * 1024u * 1024u) return E_FAIL;
                     if (prop_id == 11 /* Uri_PROPERTY_RAW_URI */ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
                         s.resize(prop_bytes / sizeof(WCHAR));
-                        hr = pStm->Read(s.data(), prop_bytes, &got);
-                        if (err_hr(hr) || got != prop_bytes) return E_FAIL;
+                        if (!read_exact(s.data(), prop_bytes, hr)) return E_FAIL;
                         while (!s.empty() && s.back() == 0) s.pop_back();
                         have_raw = true;
                     } else {
@@ -3336,8 +3333,7 @@ class CUriObj final : public IUri_m {
                         DWORD rem = prop_bytes;
                         while (rem > 0) {
                             DWORD chunk = rem < sizeof skip ? rem : (DWORD)sizeof skip;
-                            hr = pStm->Read(skip, chunk, &got);
-                            if (err_hr(hr) || got != chunk) return E_FAIL;
+                            if (!read_exact(skip, chunk, hr)) return E_FAIL;
                             rem -= chunk;
                         }
                     }
