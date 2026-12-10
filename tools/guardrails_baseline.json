@@ -54,10 +54,6 @@
       "ScriptModuleCollectionObj::get_Item",
       "ScriptModuleCollectionObj::get__NewEnum"
     ],
-    "src/qedit.cpp": [
-      "Grabber::receive",
-      "GrabberImpl::SetCallback"
-    ],
     "src/quartz.cpp": [
       "Graph::AddFilter",
       "Graph::FindFilterByName",
