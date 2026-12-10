@@ -1624,6 +1624,13 @@ static WINAPI ULONG tt_PropVariantGetElementCount(const PROPVARIANT *ppropvar)
     PV v = read_pv(ppropvar);
     if (v.vt == VT_EMPTY || v.vt == VT_NULL) return 0;
     if (v.vt & VT_VECTOR) return v.ca.cElems;
+    if (v.vt & VT_ARRAY) {
+        void *psa = v.punkVal;
+        if (!psa || sa_get_dim(psa) != 1) return 0;
+        LONG lb = 0, ub = -1;
+        if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0 || ub < lb) return 0;
+        return (ULONG)((int64_t)ub - (int64_t)lb + 1);
+    }
     return 1;
 }
 
@@ -1639,12 +1646,30 @@ static WINAPI HRESULT tt_PropVariantGetStringElem(const PROPVARIANT *ppropvar, U
         *ppszVal = tt_co_wcsdup(s ? s : (const WCHAR *)u"");
         return *ppszVal ? S_OK : E_OUTOFMEMORY_;
     }
+    if (v.vt == (VT_ARRAY | VT_BSTR)) {
+        void *psa = v.punkVal;
+        if (!psa || sa_get_dim(psa) != 1 || sa_get_elemsize(psa) != sizeof(WCHAR *)) return E_INVALIDARG_;
+        LONG lb = 0, ub = -1;
+        if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0) return E_INVALIDARG_;
+        uint64_t count = (ub >= lb) ? (uint64_t)((int64_t)ub - (int64_t)lb + 1) : 0;
+        if ((uint64_t)idx >= count) return E_INVALIDARG_;
+        /* Windows checks idx < count first, then passes idx to SafeArrayGetElement (DISP_E_BADINDEX if < lbound) */
+        if ((int64_t)idx < (int64_t)lb || (int64_t)idx > (int64_t)ub) return (HRESULT)0x8002000B; /* DISP_E_BADINDEX */
+        void *data = nullptr;
+        if (sa_access(psa, &data) < 0 || !data) return E_INVALIDARG_;
+        const WCHAR *s = ((WCHAR *const *)data)[(size_t)((int64_t)idx - (int64_t)lb)];
+        WCHAR *dup = tt_co_wcsdup(s ? s : (const WCHAR *)u"");
+        sa_unaccess(psa);
+        if (!dup) return E_OUTOFMEMORY_;
+        *ppszVal = dup;
+        return S_OK;
+    }
     if (idx != 0) return E_INVALIDARG_;
     if (v.vt == VT_LPWSTR || v.vt == VT_BSTR) {
         *ppszVal = tt_co_wcsdup(v.pwszVal ? v.pwszVal : (const WCHAR *)u"");
         return *ppszVal ? S_OK : E_OUTOFMEMORY_;
     }
-    return DISP_E_TYPEMISMATCH_;
+    return E_INVALIDARG_;
 }
 
 static WINAPI HRESULT tt_PropVariantToStringVectorAlloc(const PROPVARIANT *ppropvar, WCHAR ***prgsz, ULONG *pcElem)
@@ -1670,6 +1695,34 @@ static WINAPI HRESULT tt_PropVariantToStringVectorAlloc(const PROPVARIANT *pprop
                 return E_OUTOFMEMORY_;
             }
         }
+        *prgsz = arr;
+        *pcElem = n;
+        return S_OK;
+    }
+    if (v.vt == (VT_ARRAY | VT_BSTR)) {
+        void *psa = v.punkVal;
+        if (!psa || sa_get_dim(psa) != 1 || sa_get_elemsize(psa) != sizeof(WCHAR *)) return E_INVALIDARG_;
+        LONG lb = 0, ub = -1;
+        if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0) return E_INVALIDARG_;
+        if (ub < lb) return S_OK;
+        uint64_t cnt = (uint64_t)((int64_t)ub - (int64_t)lb + 1);
+        if (cnt > UINT32_MAX || cnt > (SIZE_MAX / sizeof(WCHAR *))) return E_OUTOFMEMORY_;
+        ULONG n = (ULONG)cnt;
+        void *data = nullptr;
+        if (sa_access(psa, &data) < 0 || !data) return E_INVALIDARG_;
+        WCHAR **arr = (WCHAR **)co_alloc((size_t)n * sizeof(WCHAR *));
+        if (!arr) { sa_unaccess(psa); return E_OUTOFMEMORY_; }
+        WCHAR *const *src = (WCHAR *const *)data;
+        for (ULONG i = 0; i < n; i++) {
+            arr[i] = tt_co_wcsdup(src[i] ? src[i] : (const WCHAR *)u"");
+            if (!arr[i]) {
+                for (ULONG j = 0; j < i; j++) co_free(arr[j]);
+                co_free(arr);
+                sa_unaccess(psa);
+                return E_OUTOFMEMORY_;
+            }
+        }
+        sa_unaccess(psa);
         *prgsz = arr;
         *pcElem = n;
         return S_OK;
@@ -1704,6 +1757,29 @@ static WINAPI HRESULT tt_PropVariantToStringVector(const PROPVARIANT *ppropvar, 
                 return E_OUTOFMEMORY_;
             }
         }
+        *pcElem = n;
+        return S_OK;
+    }
+    if (v.vt == (VT_ARRAY | VT_BSTR)) {
+        void *psa = v.punkVal;
+        if (!psa || sa_get_dim(psa) != 1 || sa_get_elemsize(psa) != sizeof(WCHAR *)) return E_INVALIDARG_;
+        LONG lb = 0, ub = -1;
+        if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0) return E_INVALIDARG_;
+        if (ub < lb) return S_OK;
+        uint64_t cnt = (uint64_t)((int64_t)ub - (int64_t)lb + 1);
+        ULONG n = cnt < crgsz ? (ULONG)cnt : crgsz;
+        void *data = nullptr;
+        if (sa_access(psa, &data) < 0 || !data) return E_INVALIDARG_;
+        WCHAR *const *src = (WCHAR *const *)data;
+        for (ULONG i = 0; i < n; i++) {
+            prgsz[i] = tt_co_wcsdup(src[i] ? src[i] : (const WCHAR *)u"");
+            if (!prgsz[i]) {
+                for (ULONG j = 0; j < i; j++) { co_free(prgsz[j]); prgsz[j] = nullptr; }
+                sa_unaccess(psa);
+                return E_OUTOFMEMORY_;
+            }
+        }
+        sa_unaccess(psa);
         *pcElem = n;
         return S_OK;
     }

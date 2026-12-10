@@ -458,6 +458,10 @@ static void process_params_fill(void)
     pp->ImagePathName.Buffer = ip;
     pp->ImagePathName.Length = (USHORT)(tt_wcslen(ip) * 2);
     pp->ImagePathName.MaximumLength = pp->ImagePathName.Length + 2;
+    WCHAR *wt = tt_u2w(tt_argv[0], -1);
+    pp->WindowTitle.Buffer = wt;
+    pp->WindowTitle.Length = (USHORT)(tt_wcslen(wt) * 2);
+    pp->WindowTitle.MaximumLength = pp->WindowTitle.Length + 2;
     pp->StdInput = tt_std_handle(0); pp->StdOutput = tt_std_handle(1); pp->StdError = tt_std_handle(2);
     tt_cwd_publish();
     peb_env_sync();

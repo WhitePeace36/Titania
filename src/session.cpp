@@ -1398,6 +1398,66 @@ static WINAPI BOOL tt_WTSFreeMemoryExW(DWORD cls, void *p, ULONG count)
 }
 static WINAPI BOOL tt_WTSFreeMemoryExA(DWORD cls, void *p, ULONG count) { return tt_WTSFreeMemoryExW(cls, p, count); }
 
+struct WTSINFOW_ {
+    DWORD State;
+    DWORD SessionId;
+    DWORD IncomingBytes;
+    DWORD OutgoingBytes;
+    DWORD IncomingFrames;
+    DWORD OutgoingFrames;
+    DWORD IncomingCompressedBytes;
+    DWORD OutgoingCompressedBytes;
+    WCHAR WinStationName[32];
+    WCHAR Domain[17];
+    WCHAR UserName[21];
+    alignas(8) int64_t ConnectTime;
+    int64_t DisconnectTime;
+    int64_t LastInputTime;
+    int64_t LogonTime;
+    int64_t CurrentTime;
+};
+static_assert(sizeof(WTSINFOW_) == 216, "WTSINFOW ABI");
+static_assert(offsetof(WTSINFOW_, ConnectTime) == 176, "WTSINFOW ConnectTime ABI");
+static_assert(offsetof(WTSINFOW_, CurrentTime) == 208, "WTSINFOW CurrentTime ABI");
+
+struct WTSINFOA_ {
+    DWORD State;
+    DWORD SessionId;
+    DWORD IncomingBytes;
+    DWORD OutgoingBytes;
+    DWORD IncomingFrames;
+    DWORD OutgoingFrames;
+    DWORD IncomingCompressedBytes;
+    DWORD OutgoingCompressedBytes;
+    char WinStationName[32];
+    char Domain[17];
+    char UserName[21];
+    alignas(8) int64_t ConnectTime;
+    int64_t DisconnectTime;
+    int64_t LastInputTime;
+    int64_t LogonTime;
+    int64_t CurrentTime;
+};
+static_assert(sizeof(WTSINFOA_) == 144, "WTSINFOA ABI");
+static_assert(offsetof(WTSINFOA_, ConnectTime) == 104, "WTSINFOA ConnectTime ABI");
+static_assert(offsetof(WTSINFOA_, CurrentTime) == 136, "WTSINFOA CurrentTime ABI");
+
+static void copy_wts_w(WCHAR *dst, size_t cap, const std::string &src)
+{
+    tt::U16 w(src.c_str());
+    size_t n = tt_wcslen(w.c_str());
+    if (n >= cap) n = cap - 1;
+    if (n) memcpy(dst, w.c_str(), n * sizeof(WCHAR));
+    dst[n] = 0;
+}
+static void copy_wts_a(char *dst, size_t cap, const std::string &src)
+{
+    size_t n = src.size();
+    if (n >= cap) n = cap - 1;
+    if (n) memcpy(dst, src.data(), n);
+    dst[n] = 0;
+}
+
 /* WTS_INFO_CLASS: strings are WCHAR, numbers DWORD (USHORT for protocol/product id, BYTE for IsRemoteSession) */
 static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int cls, WCHAR **out, DWORD *bytes)
 {
@@ -1434,6 +1494,24 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
     case 12: return num(0, 2);                                      /* WTSClientProductId */
     case 13: return num(0, 4);                                      /* WTSClientHardwareId */
     case 16: return num(0, 2);                                      /* WTSClientProtocolType: console */
+    case 24: {                                                      /* WTSSessionInfo */
+        WTSINFOW_ *info = (WTSINFOW_ *)wts_alloc(sizeof(WTSINFOW_));
+        if (!info) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        info->State = is_sess0 ? 4u : 0u;
+        info->SessionId = is_sess0 ? 0u : 1u;
+        copy_wts_w(info->WinStationName, 32, is_sess0 ? "Services" : "Console");
+        copy_wts_w(info->Domain, 17, is_sess0 ? "" : computer_name());
+        copy_wts_w(info->UserName, 21, is_sess0 ? "" : user_name());
+        int64_t logon = session_logon_filetime();
+        int64_t now = session_now_filetime();
+        info->ConnectTime = logon;
+        info->LogonTime = logon;
+        info->LastInputTime = now;
+        info->CurrentTime = now;
+        *out = (WCHAR *)info;
+        *bytes = sizeof(WTSINFOW_);
+        return TRUE;
+    }
     case 29: return num(0, 1);                                      /* WTSIsRemoteSession: FALSE */
     }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
@@ -1441,9 +1519,30 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
 }
 static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int cls, char **out, DWORD *bytes)
 {
+    if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !bytes || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(bytes, sizeof *bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
+    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
+    if (cls == 24 /* WTSSessionInfo */) {
+        bool is_sess0 = (session == 0) || (session == 0xFFFFFFFFu && tt_session0);
+        WTSINFOA_ *info = (WTSINFOA_ *)wts_alloc(sizeof(WTSINFOA_));
+        if (!info) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        info->State = is_sess0 ? 4u : 0u;
+        info->SessionId = is_sess0 ? 0u : 1u;
+        copy_wts_a(info->WinStationName, 32, is_sess0 ? "Services" : "Console");
+        copy_wts_a(info->Domain, 17, is_sess0 ? "" : computer_name());
+        copy_wts_a(info->UserName, 21, is_sess0 ? "" : user_name());
+        int64_t logon = session_logon_filetime();
+        int64_t now = session_now_filetime();
+        info->ConnectTime = logon;
+        info->LogonTime = logon;
+        info->LastInputTime = now;
+        info->CurrentTime = now;
+        *out = (char *)info;
+        *bytes = sizeof(WTSINFOA_);
+        return TRUE;
     }
     WCHAR *w = nullptr; DWORD n = 0;
     if (!tt_WTSQuerySessionInformationW(srv, session, cls, &w, &n)) return FALSE;
