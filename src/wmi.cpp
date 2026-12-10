@@ -94,6 +94,62 @@ static void add_u16_str(object &o, const char *n, const char *ascii)
     v.push_back(0);
     add_u16_arr(o, n, std::move(v));
 }
+static void add_id_qual(prop &p, LONG id)
+{
+    VARIANT v;
+    tt_VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = id;
+    LONG fl = WBEM_FLAVOR_FLAG_PROPAGATE_TO_INSTANCE | WBEM_FLAVOR_NOT_OVERRIDABLE | WBEM_FLAVOR_ORIGIN_PROPAGATED;
+    p.quals.emplace_back("ID", v, fl);
+}
+static bool build_method_sigs(const std::string &cls, const std::string &method,
+                              object &in_obj, bool &has_in, object &out_obj, bool &has_out)
+{
+    has_in = false;
+    has_out = false;
+    if (!ieq(cls, "Win32_Process")) return false;
+    out_obj = object{};
+    out_obj.cls = "__PARAMETERS";
+    out_obj.genus = WBEM_GENUS_CLASS;
+    if (ieq(method, "Create")) {
+        in_obj = object{};
+        in_obj.cls = "__PARAMETERS";
+        in_obj.genus = WBEM_GENUS_CLASS;
+        add_null(in_obj, "CommandLine", CIM_STRING); add_id_qual(in_obj.props.back(), 0);
+        add_null(in_obj, "CurrentDirectory", CIM_STRING); add_id_qual(in_obj.props.back(), 1);
+        add_null(in_obj, "ProcessStartupInformation", CIM_OBJECT); add_id_qual(in_obj.props.back(), 2);
+        has_in = true;
+        add_null(out_obj, "ProcessId", CIM_UINT32); add_id_qual(out_obj.props.back(), 3);
+        add_null(out_obj, "ReturnValue", CIM_UINT32);
+        has_out = true;
+        return true;
+    }
+    if (ieq(method, "GetOwner")) {
+        add_null(out_obj, "User", CIM_STRING); add_id_qual(out_obj.props.back(), 0);
+        add_null(out_obj, "Domain", CIM_STRING); add_id_qual(out_obj.props.back(), 1);
+        add_null(out_obj, "ReturnValue", CIM_UINT32);
+        has_out = true;
+        return true;
+    }
+    if (ieq(method, "GetOwnerSid")) {
+        add_null(out_obj, "Sid", CIM_STRING); add_id_qual(out_obj.props.back(), 0);
+        add_null(out_obj, "ReturnValue", CIM_UINT32);
+        has_out = true;
+        return true;
+    }
+    if (ieq(method, "Terminate")) {
+        in_obj = object{};
+        in_obj.cls = "__PARAMETERS";
+        in_obj.genus = WBEM_GENUS_CLASS;
+        add_null(in_obj, "Reason", CIM_UINT32); add_id_qual(in_obj.props.back(), 0);
+        has_in = true;
+        add_null(out_obj, "ReturnValue", CIM_UINT32);
+        has_out = true;
+        return true;
+    }
+    return false;
+}
 static const prop *find_prop(const object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
 static prop *find_prop_mut(object &o, const std::string &n) { for (auto &p : o.props) if (ieq(p.name, n)) return &p; return nullptr; }
 
@@ -2432,7 +2488,22 @@ public:
         pthread_mutex_unlock(&lock_);
         return match ? S_OK : WBEM_S_FALSE;
     }
-    HRESULT WINAPI GetMethod(LPCWSTR, LONG, IWbemClassObject **in, IWbemClassObject **out) override { if (in) *in = nullptr; if (out) *out = nullptr; return WBEM_E_NOT_FOUND; }
+    HRESULT WINAPI GetMethod(LPCWSTR name, LONG flags, IWbemClassObject **in, IWbemClassObject **out) override
+    {
+        if (in) *in = nullptr;
+        if (out) *out = nullptr;
+        if (!name || !*name || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        std::string cls = o_.cls;
+        pthread_mutex_unlock(&lock_);
+        object in_obj, out_obj;
+        bool has_in = false, has_out = false;
+        if (!build_method_sigs(cls, u8(name), in_obj, has_in, out_obj, has_out))
+            return WBEM_E_NOT_FOUND;
+        if (in && has_in) *in = new ClassObject(std::move(in_obj));
+        if (out && has_out) *out = new ClassObject(std::move(out_obj));
+        return S_OK;
+    }
     HRESULT WINAPI PutMethod(LPCWSTR, LONG, IWbemClassObject *, IWbemClassObject *) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteMethod(LPCWSTR) override { return E_NOTIMPL; }
     HRESULT WINAPI BeginMethodEnumeration(LONG) override { return S_OK; }
@@ -2444,7 +2515,20 @@ public:
         *q = nullptr;
         return WBEM_E_NOT_FOUND;
     }
-    HRESULT WINAPI GetMethodOrigin(LPCWSTR, BSTR *c) override { if (c) *c = nullptr; return WBEM_E_NOT_FOUND; }
+    HRESULT WINAPI GetMethodOrigin(LPCWSTR name, BSTR *c) override
+    {
+        if (c) *c = nullptr;
+        if (!name || !*name || !c) return WBEM_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&lock_);
+        std::string cls = o_.cls;
+        pthread_mutex_unlock(&lock_);
+        object in_obj, out_obj;
+        bool has_in = false, has_out = false;
+        if (!build_method_sigs(cls, u8(name), in_obj, has_in, out_obj, has_out))
+            return WBEM_E_NOT_FOUND;
+        *c = bstr_u8(cls);
+        return *c ? S_OK : E_OUTOFMEMORY;
+    }
 
     /* ---- IWbemObjectAccess ---- */
     HRESULT WINAPI GetPropertyHandle(LPCWSTR name, LONG *type, LONG *handle) override
@@ -3479,20 +3563,211 @@ public:
         if (!sink) return WBEM_E_INVALID_PARAMETER;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI ExecMethod(BSTR path, BSTR method, LONG flags, IWbemContext *, IWbemClassObject *, IWbemClassObject **out, IWbemCallResult **res) override
+    HRESULT exec_method_impl(BSTR path, BSTR method, IWbemClassObject *in_params, ClassObject **out_co)
+    {
+        *out_co = nullptr;
+        ClassObject *target = nullptr;
+        HRESULT hr = resolve_object_path(path, &target);
+        if (FAILED(hr) || !target) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
+        VARIANT cls_v;
+        tt_VariantInit(&cls_v);
+        std::string cls;
+        if (SUCCEEDED(target->Get((const WCHAR *)u"__CLASS", 0, &cls_v, nullptr, nullptr)) && cls_v.vt == VT_BSTR && cls_v.bstrVal)
+            cls = u8(cls_v.bstrVal);
+        tt_VariantClear(&cls_v);
+        std::string m = u8(method);
+        if (!ieq(cls, "Win32_Process")) {
+            target->Release();
+            return WBEM_E_METHOD_NOT_IMPLEMENTED;
+        }
+        object out;
+        out.cls = "__PARAMETERS";
+        out.genus = WBEM_GENUS_INSTANCE;
+        if (ieq(m, "Create")) {
+            std::u16string cmd, dir;
+            bool has_cmd = false, has_dir = false;
+            if (in_params) {
+                VARIANT v;
+                tt_VariantInit(&v);
+                if (SUCCEEDED(in_params->Get((const WCHAR *)u"CommandLine", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
+                    cmd.assign((const char16_t *)v.bstrVal);
+                    has_cmd = true;
+                }
+                tt_VariantClear(&v);
+                tt_VariantInit(&v);
+                if (SUCCEEDED(in_params->Get((const WCHAR *)u"CurrentDirectory", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal && v.bstrVal[0]) {
+                    dir.assign((const char16_t *)v.bstrVal);
+                    has_dir = true;
+                }
+                tt_VariantClear(&v);
+            }
+            if (!has_cmd) {
+                add_i(out, "ReturnValue", 21, CIM_UINT32);
+                add_null(out, "ProcessId", CIM_UINT32);
+                add_id_qual(out.props.back(), 3);
+            } else {
+                struct StartupInfoW_ {
+                    DWORD cb; WCHAR *lpReserved; WCHAR *lpDesktop; WCHAR *lpTitle;
+                    DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+                    WORD wShowWindow, cbReserved2; BYTE *lpReserved2;
+                    HANDLE hStdInput, hStdOutput, hStdError;
+                };
+                struct ProcInfo_ { HANDLE hProcess, hThread; DWORD dwProcessId, dwThreadId; };
+                using cp_t = BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, StartupInfoW_ *, ProcInfo_ *);
+                using close_t = BOOL (WINAPI *)(HANDLE);
+                using gle_t = DWORD (WINAPI *)(void);
+                auto cp = (cp_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+                auto close_h = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+                auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+                StartupInfoW_ si{};
+                si.cb = sizeof(si);
+                ProcInfo_ pi{};
+                std::vector<WCHAR> cmd_buf(cmd.size() + 1);
+                for (size_t i = 0; i < cmd.size(); i++) cmd_buf[i] = (WCHAR)cmd[i];
+                cmd_buf[cmd.size()] = 0;
+                BOOL ok = cp ? cp(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                                  has_dir ? (const WCHAR *)dir.c_str() : nullptr, &si, &pi) : FALSE;
+                if (ok) {
+                    if (close_h) {
+                        if (pi.hThread) close_h(pi.hThread);
+                        if (pi.hProcess) close_h(pi.hProcess);
+                    }
+                    add_i(out, "ReturnValue", 0, CIM_UINT32);
+                    add_i(out, "ProcessId", pi.dwProcessId, CIM_UINT32);
+                    add_id_qual(out.props.back(), 3);
+                } else {
+                    DWORD err = gle ? gle() : 2;
+                    LONG rc = (err == 2 || err == 3) ? 9 : (err == 5 ? 2 : 8);
+                    add_i(out, "ReturnValue", rc, CIM_UINT32);
+                    add_null(out, "ProcessId", CIM_UINT32);
+                    add_id_qual(out.props.back(), 3);
+                }
+            }
+            target->Release();
+            *out_co = new ClassObject(std::move(out));
+            return S_OK;
+        }
+        if (ieq(m, "GetOwner")) {
+            using gun_t = BOOL (WINAPI *)(WCHAR *, DWORD *);
+            auto gun = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameW");
+            std::string user;
+            WCHAR ubuf[256];
+            DWORD ulen = 256;
+            if (gun && gun(ubuf, &ulen) && ubuf[0]) user = u8(ubuf);
+            else {
+                const char *eu = getenv("USER");
+                user = (eu && *eu) ? eu : "user";
+            }
+            std::string dom = hostname_upper();
+            add_i(out, "ReturnValue", 0, CIM_UINT32);
+            add_s(out, "User", user, CIM_STRING); add_id_qual(out.props.back(), 0);
+            add_s(out, "Domain", dom, CIM_STRING); add_id_qual(out.props.back(), 1);
+            target->Release();
+            *out_co = new ClassObject(std::move(out));
+            return S_OK;
+        }
+        if (ieq(m, "GetOwnerSid")) {
+            using opt_t = BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *);
+            using gti_t = BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *);
+            using cs2s_t = BOOL (WINAPI *)(void *, WCHAR **);
+            using lfree_t = HANDLE (WINAPI *)(HANDLE);
+            using close_t = BOOL (WINAPI *)(HANDLE);
+            auto opt = (opt_t)tt_builtin_lookup("advapi32", "OpenProcessToken");
+            auto gti = (gti_t)tt_builtin_lookup("advapi32", "GetTokenInformation");
+            auto cs2s = (cs2s_t)tt_builtin_lookup("advapi32", "ConvertSidToStringSidW");
+            auto lfree = (lfree_t)tt_builtin_lookup("kernel32", "LocalFree");
+            auto close_h = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            std::string sid_str = "S-1-5-21-0-0-0-1000";
+            HANDLE tok = nullptr;
+            if (opt && gti && cs2s && opt((HANDLE)(intptr_t)-1, 0x0008 /* TOKEN_QUERY */, &tok) && tok) {
+                DWORD need = 0;
+                gti(tok, 1 /* TokenUser */, nullptr, 0, &need);
+                if (need > sizeof(void *) && need < 65536) {
+                    std::vector<BYTE> buf(need);
+                    if (gti(tok, 1, buf.data(), need, &need)) {
+                        void *sid = nullptr;
+                        memcpy(&sid, buf.data(), sizeof(void *));
+                        WCHAR *s = nullptr;
+                        if (sid && cs2s(sid, &s) && s) {
+                            sid_str = u8(s);
+                            if (lfree) lfree(s);
+                        }
+                    }
+                }
+                if (close_h) close_h(tok);
+            }
+            add_i(out, "ReturnValue", 0, CIM_UINT32);
+            add_s(out, "Sid", sid_str, CIM_STRING); add_id_qual(out.props.back(), 0);
+            target->Release();
+            *out_co = new ClassObject(std::move(out));
+            return S_OK;
+        }
+        if (ieq(m, "Terminate")) {
+            DWORD pid = 0, reason = 0;
+            VARIANT v;
+            tt_VariantInit(&v);
+            if (SUCCEEDED(target->Get((const WCHAR *)u"ProcessId", 0, &v, nullptr, nullptr))) {
+                if (v.vt == VT_I4 || v.vt == VT_UI4) pid = (DWORD)v.ulVal;
+            }
+            tt_VariantClear(&v);
+            if (in_params) {
+                tt_VariantInit(&v);
+                if (SUCCEEDED(in_params->Get((const WCHAR *)u"Reason", 0, &v, nullptr, nullptr))) {
+                    if (v.vt == VT_I4 || v.vt == VT_UI4) reason = (DWORD)v.ulVal;
+                }
+                tt_VariantClear(&v);
+            }
+            using op_t = HANDLE (WINAPI *)(DWORD, BOOL, DWORD);
+            using tp_t = BOOL (WINAPI *)(HANDLE, UINT);
+            using close_t = BOOL (WINAPI *)(HANDLE);
+            auto op = (op_t)tt_builtin_lookup("kernel32", "OpenProcess");
+            auto tp = (tp_t)tt_builtin_lookup("kernel32", "TerminateProcess");
+            auto close_h = (close_t)tt_builtin_lookup("kernel32", "CloseHandle");
+            LONG rc = 2;
+            if (pid && op && tp) {
+                HANDLE h = op(1 /* PROCESS_TERMINATE */, FALSE, pid);
+                if (h) {
+                    if (tp(h, reason)) rc = 0;
+                    if (close_h) close_h(h);
+                }
+            }
+            add_i(out, "ReturnValue", rc, CIM_UINT32);
+            target->Release();
+            *out_co = new ClassObject(std::move(out));
+            return S_OK;
+        }
+        target->Release();
+        return WBEM_E_METHOD_NOT_IMPLEMENTED;
+    }
+    HRESULT WINAPI ExecMethod(BSTR path, BSTR method, LONG flags, IWbemContext *, IWbemClassObject *in_params, IWbemClassObject **out, IWbemCallResult **res) override
     {
         if (out) *out = nullptr;
         if (res) *res = nullptr;
         if (!path || !method) return WBEM_E_INVALID_PARAMETER;
+        ClassObject *co = nullptr;
+        HRESULT hr = exec_method_impl(path, method, in_params, &co);
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
-        if (semisync) { *res = new CallResult(WBEM_E_METHOD_NOT_IMPLEMENTED, nullptr, nullptr); return S_OK; }
-        return WBEM_E_METHOD_NOT_IMPLEMENTED;
+        if (semisync) {
+            *res = new CallResult(hr, co, nullptr);
+            if (co) co->Release();
+            return S_OK;
+        }
+        if (SUCCEEDED(hr) && out) *out = co;
+        else if (co) co->Release();
+        return hr;
     }
-    HRESULT WINAPI ExecMethodAsync(BSTR path, BSTR method, LONG, IWbemContext *, IWbemClassObject *, IWbemObjectSink *sink) override
+    HRESULT WINAPI ExecMethodAsync(BSTR path, BSTR method, LONG, IWbemContext *, IWbemClassObject *in_params, IWbemObjectSink *sink) override
     {
         if (!sink || !path || !method) return WBEM_E_INVALID_PARAMETER;
+        ClassObject *co = nullptr;
+        HRESULT hr = exec_method_impl(path, method, in_params, &co);
         sink->AddRef();
-        sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_METHOD_NOT_IMPLEMENTED, nullptr, nullptr);
+        if (SUCCEEDED(hr) && co) {
+            IWbemClassObject *obj = co;
+            sink->Indicate(1, &obj);
+        }
+        if (co) co->Release();
+        sink->SetStatus(WBEM_STATUS_COMPLETE, hr, nullptr, nullptr);
         sink->Release();
         return S_OK;
     }
