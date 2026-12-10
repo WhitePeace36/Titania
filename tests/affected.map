@@ -578,4 +578,5 @@ src/fiber.cpp           ^followups_589\b
 src/actctx.cpp          ^followups_589\b
 src/iocp.cpp            ^followups_589\b
 src/credman.cpp         ^followups_589\b
+tests/runtime_av_605.c  ^runtime_av_605\b
 tests/bench.c           NONE
