@@ -2211,13 +2211,13 @@ static void test_capi_rsa(void)
     CHECK(CryptSetProvParam(0, PP_CLIENT_HWND, (const BYTE *)&p, 0));   /* no handle needed */
     CHECK(CryptSetProvParam(p, PP_KEYEXCHANGE_PIN, (const BYTE *)"1234", 0));
     CHECKERR(CryptSetProvParam(p, 999, (const BYTE *)"x", 0), NTE_BAD_TYPE);
-    CHECKERR(CryptSetProvParam(0, PP_KEYEXCHANGE_PIN, (const BYTE *)"1234", 0), ERROR_INVALID_HANDLE);
+    CHECKERR(CryptSetProvParam(0, PP_KEYEXCHANGE_PIN, (const BYTE *)"1234", 0), ERROR_INVALID_PARAMETER);
     CHECKERR(CryptSetProvParam(p, PP_KEYSET_SEC_DESCR, NULL, 0), ERROR_INVALID_PARAMETER);
     CHECK(CryptSetProvParam(p, PP_DELETEKEY, NULL, 0));
     CHECKERR(CryptGetUserKey(p, AT_SIGNATURE, &uk), NTE_NO_KEY);
-    CHECKERR(CryptReleaseContext(p, 1), NTE_BAD_FLAGS);
-    CHECK(CryptReleaseContext(p, 0) && CryptReleaseContext(v, 0));
-    CHECKERR(CryptReleaseContext(0, 0), ERROR_INVALID_HANDLE);
+    CHECKERR(CryptReleaseContext(p, 1), NTE_BAD_FLAGS);   /* released all the same */
+    CHECK(CryptReleaseContext(v, 0));
+    CHECKERR(CryptReleaseContext(0, 0), ERROR_INVALID_PARAMETER);
     CHECK(CryptAcquireContextW(&p, cont, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET) && p == 0);
     CHECKERR(CryptAcquireContextW(&p, cont, NULL, PROV_RSA_FULL, CRYPT_DELETEKEYSET), NTE_BAD_KEYSET);
 

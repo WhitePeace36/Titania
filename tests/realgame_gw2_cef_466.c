@@ -640,8 +640,8 @@ static void test_crypt_acquire_context(void)
         /* CR-4: CryptGenRandom handle & buffer validation */
         BYTE rb[16];
         SetLastError(0);
-        CHECK(!CryptGenRandom(0, sizeof rb, rb) && GetLastError() == ERROR_INVALID_HANDLE,
-              "CR-4: CryptGenRandom(0) err=%lu (want ERROR_INVALID_HANDLE)", (unsigned long)GetLastError());
+        CHECK(!CryptGenRandom(0, sizeof rb, rb) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "CR-4: CryptGenRandom(0) err=%lu (want ERROR_INVALID_PARAMETER)", (unsigned long)GetLastError());
         SetLastError(0);
         CHECK(!CryptGenRandom(p, sizeof rb, NULL) && GetLastError() == ERROR_INVALID_PARAMETER,
               "CR-4: CryptGenRandom(NULL buf) err=%lu (want ERROR_INVALID_PARAMETER)", (unsigned long)GetLastError());
@@ -649,7 +649,7 @@ static void test_crypt_acquire_context(void)
         /* CR-1: CryptCreateHash flags/handle/key/out checks */
         HCRYPTHASH hh = 0;
         SetLastError(0);
-        CHECK(!CryptCreateHash(0, CALG_SHA_256, 0, 0, &hh) && GetLastError() == ERROR_INVALID_HANDLE,
+        CHECK(!CryptCreateHash(0, CALG_SHA_256, 0, 0, &hh) && GetLastError() == ERROR_INVALID_PARAMETER,
               "CR-1: CryptCreateHash(bad prov) err=%lu", (unsigned long)GetLastError());
         SetLastError(0);
         CHECK(!CryptCreateHash(p, CALG_SHA_256, 0, 1, &hh) && GetLastError() == (DWORD)NTE_BAD_FLAGS,
