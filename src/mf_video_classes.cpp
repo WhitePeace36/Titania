@@ -222,10 +222,9 @@ class SchemeHandler final : public tt::Com<SchemeHandler, IMFSchemeHandler_> {
         IMFSourceResolver_ *r = nullptr;
         {
             tt::ScopedLock l(lock_);
-            r = resolver_;
-            if (r) r->AddRef();
+            r = resolver_;   /* write-once until ~SchemeHandler */
         }
-        if (r) return r;
+        if (r) { r->AddRef(); return r; }
         typedef HRESULT (WINAPI *fn_t)(IMFSourceResolver_ **);
         fn_t create_sr = (fn_t)tt_builtin_lookup("mfplat", "MFCreateSourceResolver");
         if (!create_sr) return nullptr;
@@ -236,15 +235,14 @@ class SchemeHandler final : public tt::Com<SchemeHandler, IMFSchemeHandler_> {
             tt::ScopedLock l(lock_);
             if (!resolver_) {
                 resolver_ = fresh;
-                resolver_->AddRef();
                 r = resolver_;
             } else {
                 r = resolver_;
-                r->AddRef();
                 drop = fresh;
             }
         }
         if (drop) drop->Release();
+        r->AddRef();
         return r;
     }
 
@@ -348,10 +346,9 @@ class ByteStreamHandler final : public tt::Com<ByteStreamHandler, IMFByteStreamH
         IMFSourceResolver_ *r = nullptr;
         {
             tt::ScopedLock l(lock_);
-            r = resolver_;
-            if (r) r->AddRef();
+            r = resolver_;   /* write-once until ~SchemeHandler */
         }
-        if (r) return r;
+        if (r) { r->AddRef(); return r; }
         typedef HRESULT (WINAPI *fn_t)(IMFSourceResolver_ **);
         fn_t create_sr = (fn_t)tt_builtin_lookup("mfplat", "MFCreateSourceResolver");
         if (!create_sr) return nullptr;
@@ -362,15 +359,14 @@ class ByteStreamHandler final : public tt::Com<ByteStreamHandler, IMFByteStreamH
             tt::ScopedLock l(lock_);
             if (!resolver_) {
                 resolver_ = fresh;
-                resolver_->AddRef();
                 r = resolver_;
             } else {
                 r = resolver_;
-                r->AddRef();
                 drop = fresh;
             }
         }
         if (drop) drop->Release();
+        r->AddRef();
         return r;
     }
 
@@ -650,8 +646,21 @@ static HRESULT create_rw_class_factory(const GUID &iid, void **out)
 class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFAttributes_ *attrs_ = nullptr;
-    IMFMediaType_ *in_type_ = nullptr;
-    IMFMediaType_ *out_type_ = nullptr;
+    struct MtBox {
+        LONG refs = 1;
+        IMFMediaType_ *p;
+        explicit MtBox(IMFMediaType_ *t) : p(t) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (p) p->Release();
+                delete this;
+            }
+        }
+    };
+    MtBox *in_type_ = nullptr;
+    MtBox *out_type_ = nullptr;
     IMFSample_ *pending_sample_ = nullptr;
 
     static bool is_supported_in_subtype(const GUID &sub)
@@ -680,8 +689,8 @@ public:
     ~H264EncoderMFT()
     {
         if (pending_sample_) pending_sample_->Release();
-        if (in_type_) in_type_->Release();
-        if (out_type_) out_type_->Release();
+        if (in_type_) in_type_->unpin();
+        if (out_type_) out_type_->unpin();
         if (attrs_) attrs_->Release();
     }
 
@@ -796,13 +805,18 @@ public:
         } else if (flags & 0x1u) {
             return S_OK;
         }
-        IMFMediaType_ *old = nullptr;
+        MtBox *next = nullptr;
+        if (cloned) {
+            next = new (std::nothrow) MtBox(cloned);
+            if (!next) { cloned->Release(); return E_OUTOFMEMORY; }
+        }
+        MtBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
             old = in_type_;
-            in_type_ = cloned;
+            in_type_ = next;
         }
-        if (old) old->Release();
+        if (old) old->unpin();
         return S_OK;
     }
 
@@ -826,13 +840,18 @@ public:
         } else if (flags & 0x1u) {
             return S_OK;
         }
-        IMFMediaType_ *old = nullptr;
+        MtBox *next = nullptr;
+        if (cloned) {
+            next = new (std::nothrow) MtBox(cloned);
+            if (!next) { cloned->Release(); return E_OUTOFMEMORY; }
+        }
+        MtBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
             old = out_type_;
-            out_type_ = cloned;
+            out_type_ = next;
         }
-        if (old) old->Release();
+        if (old) old->unpin();
         return S_OK;
     }
 
@@ -841,21 +860,21 @@ public:
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
-        IMFMediaType_ *cur = nullptr;
+        MtBox *cur = nullptr;
         {
             tt::ScopedLock l(lock_);
             cur = in_type_;
-            if (cur) cur->AddRef();
+            if (cur) cur->pin();
         }
         if (!cur) return MF_E_TRANSFORM_TYPE_NOT_SET;
         IMFMediaType_ *copy = nullptr;
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr >= 0 && copy) {
-            hr = cur->CopyAllItems(copy);
+            hr = cur->p->CopyAllItems(copy);
             if (hr >= 0) *type = copy;
             else copy->Release();
         }
-        cur->Release();
+        cur->unpin();
         return hr;
     }
 
@@ -864,21 +883,21 @@ public:
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
         *type = nullptr;
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
-        IMFMediaType_ *cur = nullptr;
+        MtBox *cur = nullptr;
         {
             tt::ScopedLock l(lock_);
             cur = out_type_;
-            if (cur) cur->AddRef();
+            if (cur) cur->pin();
         }
         if (!cur) return MF_E_TRANSFORM_TYPE_NOT_SET;
         IMFMediaType_ *copy = nullptr;
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr >= 0 && copy) {
-            hr = cur->CopyAllItems(copy);
+            hr = cur->p->CopyAllItems(copy);
             if (hr >= 0) *type = copy;
             else copy->Release();
         }
-        cur->Release();
+        cur->unpin();
         return hr;
     }
 

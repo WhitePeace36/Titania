@@ -432,8 +432,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
-        if (iid == IID_IWICDdsDecoder) { AddRef(); *o = this; return S_OK; }
-        return dec->QueryInterface(iid, o);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *o = nullptr; return E_POINTER; }
+        if (*piid == IID_IWICDdsDecoder) { AddRef(); *o = this; return S_OK; }
+        return dec->QueryInterface(*piid, o);
     }
     HRESULT WINAPI GetParameters(WICDdsParameters *p) override
     {
@@ -465,8 +467,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
-        if (iid == IID_IWICDdsFrameDecode) { AddRef(); *o = this; return S_OK; }
-        return fr->QueryInterface(iid, o);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *o = nullptr; return E_POINTER; }
+        if (*piid == IID_IWICDdsFrameDecode) { AddRef(); *o = this; return S_OK; }
+        return fr->QueryInterface(*piid, o);
     }
     HRESULT WINAPI GetSizeInBlocks(UINT *w, UINT *h) override
     {
@@ -490,8 +494,11 @@ public:
 TT_GUID(IID_TitaniaDecoderSelf, 0x7d3c1f52, 0x8a41, 0x4b0e, 0x9a, 0x61, 0x2f, 0x5e, 0x0c, 0x93, 0x44, 0xd1);
 HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
 {
-    if (o && iid == IID_TitaniaDecoderSelf) { *o = this; return S_OK; }   /* no reference: see wic_decoder_bytes */
-    if (o && iid == IID_IWICMetadataBlockReader) {
+    if (!o) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *o = nullptr; return E_POINTER; }
+    if (*piid == IID_TitaniaDecoderSelf) { *o = this; return S_OK; }   /* no reference: see wic_decoder_bytes */
+    if (*piid == IID_IWICMetadataBlockReader) {
         std::vector<IWICMetadataReader_ *> blocks;
         bool ok = false;
         {
@@ -500,17 +507,20 @@ HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
         }
         if (ok) { *o = wic_block_reader(this, *codec->container, std::move(blocks)); return S_OK; }
     }
-    if (o && iid == IID_IWICDdsDecoder && be->is_dds()) { *o = new DdsDecoderTearoff(this); return S_OK; }
-    return qi(iid, o, { &IID_IWICBitmapDecoder });
+    if (*piid == IID_IWICDdsDecoder && be->is_dds()) { *o = new DdsDecoderTearoff(this); return S_OK; }
+    return qi(*piid, o, { &IID_IWICBitmapDecoder });
 }
 HRESULT WINAPI Frame::QueryInterface(const GUID &iid, void **o)
 {
-    if (o && iid == IID_IWICMetadataBlockReader) {
+    if (!o) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *o = nullptr; return E_POINTER; }
+    if (*piid == IID_IWICMetadataBlockReader) {
         std::vector<IWICMetadataReader_ *> blocks;
         if (dec->be->frame_meta(index, blocks)) { *o = wic_block_reader(this, *dec->codec->container, std::move(blocks)); return S_OK; }
     }
-    if (o && iid == IID_IWICDdsFrameDecode && dec->be->is_dds()) { *o = new DdsFrame(this); return S_OK; }
-    return qi(iid, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
+    if (*piid == IID_IWICDdsFrameDecode && dec->be->is_dds()) { *o = new DdsFrame(this); return S_OK; }
+    return qi(*piid, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
 }
 }
 

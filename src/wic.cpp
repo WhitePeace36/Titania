@@ -92,8 +92,11 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TitaniaWicStream) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_IWICStream, &IID_IStream_, &IID_ISequentialStream_ });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TitaniaWicStream) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_IWICStream, &IID_IStream_, &IID_ISequentialStream_ });
     }
     HRESULT WINAPI Read(void *buf, ULONG n, ULONG *got) override
     {
@@ -1869,6 +1872,7 @@ static WINAPI HRESULT tt_WICMapShortNameToGuid(const WCHAR *name, GUID *g)
 }
 static WINAPI HRESULT tt_WICMapSchemaToName(const GUID *fmt, const WCHAR *schema, UINT cch, WCHAR *name, UINT *actual)
 {
+    if (!fmt || !schema || !actual || (!name && cch)) return E_INVALIDARG;
     static const struct { const char *uri, *name; } xmp[] = {
         { "http://ns.adobe.com/xap/1.0/", "xmp" }, { "http://ns.adobe.com/xap/1.0/rights/", "xmpRights" },
         { "http://ns.adobe.com/xap/1.0/mm/", "xmpMM" }, { "http://ns.adobe.com/xap/1.0/sType/ResourceRef#", "stRef" },
@@ -1877,7 +1881,6 @@ static WINAPI HRESULT tt_WICMapSchemaToName(const GUID *fmt, const WCHAR *schema
         { "http://ns.adobe.com/camera-raw-settings/1.0/", "crs" }, { "http://ns.microsoft.com/photo/1.0/", "MicrosoftPhoto" },
         { "http://ns.adobe.com/pdf/1.3/", "pdf" }, { "http://ns.adobe.com/exif/1.0/aux/", "aux" },
     };
-    if (!fmt || !schema || !actual || (!name && cch)) return E_INVALIDARG;
     if (!(*fmt == GUID_MetadataFormatXMP || *fmt == GUID_MetadataFormatXMPStruct)) return WINCODEC_ERR_PROPERTYNOTFOUND;
     char *u = tt_w2u(schema, -1);
     HRESULT hr = WINCODEC_ERR_PROPERTYNOTFOUND;

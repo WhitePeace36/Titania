@@ -374,7 +374,7 @@ public:
     AllocCallback callback_{ this };
     Tracking tracking_{ this };
     bool ex_;                                   /* mfplat's (IMFVideoSampleAllocatorEx) or evr's */
-    IMFDXGIDeviceManager_ *dxgi_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *dxgi_ = nullptr;
     tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *notify_ = nullptr;
     IMFMediaType_ *type_ = nullptr;
     UINT width_ = 0, height_ = 0;
@@ -384,7 +384,7 @@ public:
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
     explicit Allocator(bool ex) : ex_(ex) {}
-    ~Allocator() { release_samples(); if (type_) type_->Release(); if (dxgi_) dxgi_->Release(); if (notify_) notify_->drop(); }
+    ~Allocator() { release_samples(); if (type_) type_->Release(); if (dxgi_) dxgi_->drop(); if (notify_) notify_->drop(); }
     void release_samples()
     {
         for (auto *s : free_) s->Release();
@@ -441,12 +441,16 @@ public:
         *m = nullptr; *h = nullptr; *dev = nullptr;
         for (;;) {
             pthread_mutex_lock(&lock_);
-            if (!need() || dxgi_ == *m) return S_OK;
-            IMFDXGIDeviceManager_ *now = dxgi_;
-            if (now) now->AddRef();
+            IMFDXGIDeviceManager_ *cur = dxgi_ ? dxgi_->ptr : nullptr;
+            if (!need() || cur == *m) return S_OK;
+            tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *now_ref = dxgi_;
+            if (now_ref) now_ref->grab();
             pthread_mutex_unlock(&lock_);
             unlock_device(*m, *h, *dev);
             if (*m) (*m)->Release();
+            IMFDXGIDeviceManager_ *now = now_ref ? now_ref->ptr : nullptr;
+            if (now) now->AddRef();
+            if (now_ref) now_ref->drop();
             *m = now;
             HRESULT hr = lock_device(now, h, dev);
             if (hr < 0) { if (now) now->Release(); *m = nullptr; return hr; }
@@ -518,14 +522,19 @@ public:
             HRESULT hr = manager->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&m);
             if (hr < 0) return hr;   /* Direct3D 9 device managers: Titania has none */
         }
-        IMFDXGIDeviceManager_ *old_dxgi = nullptr;
+        tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *next_dxgi = nullptr;
+        if (m) {
+            next_dxgi = new (std::nothrow) tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_>(m, false);
+            if (!next_dxgi) { m->Release(); return E_OUTOFMEMORY; }
+        }
+        tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *old_dxgi = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (m != dxgi_) release_samples();   /* the samples hold the old device's textures */
+            if (m != (dxgi_ ? dxgi_->ptr : nullptr)) release_samples();   /* the samples hold the old device's textures */
             old_dxgi = dxgi_;
-            dxgi_ = m;
+            dxgi_ = next_dxgi;
         }
-        if (old_dxgi) old_dxgi->Release();
+        if (old_dxgi) old_dxgi->drop();
         return S_OK;
     }
     HRESULT WINAPI UninitializeSampleAllocator() override
@@ -646,18 +655,19 @@ HRESULT WINAPI Tracking::Invoke(IMFAsyncResult_ *r)
     obj->Release();
     if (hr < 0) return E_UNEXPECTED_;
     tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
+    bool recycled = false;
     {
         tt::ScopedLock l(a->lock_);
         for (size_t i = 0; i < a->used_.size(); i++)
-            if (a->used_[i] == s) {   /* back to the free list with a reference of its own */
+            if (a->used_[i] == s) {   /* move s's QI ref directly back to the free list */
                 a->used_.erase(a->used_.begin() + (ptrdiff_t)i);
                 a->free_.push_back(s);
-                s->AddRef();
+                recycled = true;
                 if ((nr = a->notify_)) nr->grab();
                 break;
             }
     }
-    s->Release();
+    if (!recycled) s->Release();
     if (nr) { nr->ptr->NotifyRelease(); nr->drop(); }   /* not for orphans of an old initialization */
     return S_OK;
 }

@@ -57,7 +57,21 @@ public:
 
 UINT next_token;
 pthread_mutex_t shared_lock = PTHREAD_MUTEX_INITIALIZER;
-DeviceManager *shared_manager;
+struct SharedMgrBox {
+    LONG refs = 1;
+    DeviceManager *p;
+    explicit SharedMgrBox(DeviceManager *m) : p(m) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+/* Raw SharedMgrBox* so process exit never runs COM Release() from a global destructor. */
+SharedMgrBox *shared_manager;
 unsigned shared_locks;
 }   /* namespace */
 
@@ -84,25 +98,52 @@ static WINAPI HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceMan
 static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
     if (!out) return E_POINTER;
-    tt::ScopedLock l(shared_lock);
-    if (!shared_manager) shared_manager = new DeviceManager(new_token());
-    else shared_manager->AddRef();
-    shared_locks++;
-    shared_manager->AddRef();
-    *out = shared_manager;
-    if (token) *token = shared_manager->token;
+    SharedMgrBox *box = nullptr;
+    {
+        tt::ScopedLock l(shared_lock);
+        if (shared_manager) {
+            box = shared_manager;
+            box->pin();
+            shared_locks++;
+        }
+    }
+    if (!box) {
+        DeviceManager *fresh = new (std::nothrow) DeviceManager(new_token());
+        if (!fresh) return E_OUTOFMEMORY;
+        SharedMgrBox *nb = new (std::nothrow) SharedMgrBox(fresh);
+        if (!nb) { fresh->Release(); return E_OUTOFMEMORY; }
+        {
+            tt::ScopedLock l(shared_lock);
+            if (!shared_manager) {
+                shared_manager = nb;
+                nb = nullptr;
+            }
+            box = shared_manager;
+            box->pin();
+            shared_locks++;
+        }
+        if (nb) nb->unpin();
+    }
+    DeviceManager *m = box->p;
+    m->AddRef();
+    UINT tok = m->token;
+    box->unpin();
+    *out = m;
+    if (token) *token = tok;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void)
 {
-    DeviceManager *m = nullptr;
+    SharedMgrBox *drop = nullptr;
     {
         tt::ScopedLock l(shared_lock);
         if (!shared_manager) return S_OK;
-        m = shared_manager;
-        if (!--shared_locks) shared_manager = nullptr;
+        if (!--shared_locks) {
+            drop = shared_manager;
+            shared_manager = nullptr;
+        }
     }
-    m->Release();
+    if (drop) drop->unpin();
     return S_OK;
 }
 
@@ -321,9 +362,12 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IMF2DBuffer || iid == IID_IMF2DBuffer2)) { *out = &twod_; AddRef(); return S_OK; }
-        if (out && iid == IID_IMFDXGIBuffer) { *out = &dxgi_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFMediaBuffer });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IMF2DBuffer || *piid == IID_IMF2DBuffer2) { *out = &twod_; AddRef(); return S_OK; }
+        if (*piid == IID_IMFDXGIBuffer) { *out = &dxgi_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFMediaBuffer });
     }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {

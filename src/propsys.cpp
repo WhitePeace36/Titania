@@ -3129,7 +3129,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        if (riid == IID_IUnknown || riid == IID_IObjectWithPropertyKey_ps || riid == IID_IPropertyChange_ps) {
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
+        if (*piid == IID_IUnknown || *piid == IID_IObjectWithPropertyKey_ps || *piid == IID_IPropertyChange_ps) {
             *ppv = static_cast<IPropertyChange_ps *>(this);
             AddRef();
             return S_OK;
@@ -3172,7 +3174,9 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
-        if (riid == IID_IUnknown || riid == IID_IPropertyChangeArray_ps) {
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *ppv = nullptr; return E_POINTER_; }
+        if (*piid == IID_IUnknown || *piid == IID_IPropertyChangeArray_ps) {
             *ppv = static_cast<IPropertyChangeArray_ps *>(this);
             AddRef();
             return S_OK;

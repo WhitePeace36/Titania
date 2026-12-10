@@ -547,6 +547,7 @@ DWORD tt_sec::duplicate_token(HANDLE src, DWORD access, int level, int type, boo
 static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int level, int type, HANDLE *out)
 {
     DWORD e = tt_sa_check(sa);
+    if (!e && !out) e = ERROR_INVALID_PARAMETER;
     if (!e) e = duplicate_token(src, access, level, type, false, out);
     if (e) { tt_set_last_error(e); return FALSE; }
     if (sa) {   /* the new token object keeps the descriptor (bug: it was ignored) */
@@ -1048,6 +1049,7 @@ static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
 static WINAPI BOOL tt_CopySid(DWORD len, void *dst, const void *src)
 {
     if (!sid_valid(src) || len < sid_len(src)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!dst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memcpy(dst, src, sid_len(src));
     return TRUE;
 }

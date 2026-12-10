@@ -147,8 +147,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ICatRegister) *out = static_cast<ICatRegister *>(this);
-        else if (iid == IID_ICatInformation) *out = static_cast<ICatInformation *>(this);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_ICatRegister) *out = static_cast<ICatRegister *>(this);
+        else if (*piid == IID_ICatInformation) *out = static_cast<ICatInformation *>(this);
         else { *out = nullptr; return E_NOINTERFACE; }
         AddRef();
         return S_OK;
@@ -247,8 +249,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ISynchronize) *out = static_cast<ISynchronize *>(this);
-        else if (iid == IID_ISynchronizeHandle) *out = static_cast<ISynchronizeHandle *>(this);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_ISynchronize) *out = static_cast<ISynchronize *>(this);
+        else if (*piid == IID_ISynchronizeHandle) *out = static_cast<ISynchronizeHandle *>(this);
         else { *out = nullptr; return E_NOINTERFACE; }
         AddRef();
         return S_OK;

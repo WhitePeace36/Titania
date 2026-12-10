@@ -629,7 +629,7 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlus(const GpGraphics *g, GpImage *img
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToFile(const GpGraphics *g, GpImage *img, INT *failed, const WCHAR *file, INT type, const WCHAR *desc, GpBitmap **out)
 {
-    if (!g || !file) return InvalidParameter;
+    if (!g || !file || !out) return InvalidParameter;
     GpStatus st = convert(img, failed, type, out);
     if (st != Ok) return st;
     HANDLE f = gdi().CopyEnhMetaFileW((*out)->meta->emf, file);
@@ -639,7 +639,7 @@ static WINAPI GpStatus tt_GdipConvertToEmfPlusToFile(const GpGraphics *g, GpImag
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToStream(const GpGraphics *g, GpImage *img, INT *failed, IStream_ *s, INT type, const WCHAR *desc, GpBitmap **out)
 {
-    if (!g || !s) return InvalidParameter;
+    if (!g || !s || !out) return InvalidParameter;
     GpStatus st = convert(img, failed, type, out);
     if (st != Ok) return st;
     UINT n = gdi().GetEnhMetaFileBits((*out)->meta->emf, 0, nullptr);

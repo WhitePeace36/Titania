@@ -368,7 +368,9 @@ struct Stream final : IStream_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = NULL; return E_POINTER; }
+        if (*piid == IID_IUnknown_ || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) { AddRef(); *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -523,7 +525,9 @@ struct DummyStream final : IStream_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_ || iid == IID_ISequentialStream_ || iid == IID_IStream_) { *out = this; return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = NULL; return E_POINTER; }
+        if (*piid == IID_IUnknown_ || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) { *out = this; return S_OK; }
         *out = NULL; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }

@@ -301,8 +301,9 @@ struct WrapperStream final : IStream_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown || iid == shl_ext::IID_ISequentialStream || iid == IID_IStream_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == shl_ext::IID_ISequentialStream || *piid == IID_IStream_) {
             AddRef();
             *out = static_cast<IStream_ *>(this);
             return S_OK;
@@ -458,8 +459,9 @@ struct PropertyBag final : IPropertyBag_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown || iid == shl_ext::IID_IPropertyBag) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == shl_ext::IID_IPropertyBag) {
             AddRef();
             *out = static_cast<IPropertyBag_ *>(this);
             return S_OK;

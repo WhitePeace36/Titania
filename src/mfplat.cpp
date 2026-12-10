@@ -51,16 +51,19 @@ public:
     ~MediaType() { for (auto &f : formats_) tt_heap_free(f.first); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IMFVideoMediaType || iid == IID_IMFAudioMediaType)) {
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IMFVideoMediaType || *piid == IID_IMFAudioMediaType) {
             GUID major;
             *out = nullptr;
-            if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !(major == (iid == IID_IMFVideoMediaType ? MFMediaType_Video : MFMediaType_Audio)))
+            if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !(major == (*piid == IID_IMFVideoMediaType ? MFMediaType_Video : MFMediaType_Audio)))
                 return E_NOINTERFACE;
             *out = static_cast<IMFFormatMediaType_ *>(this);
             AddRef();
             return S_OK;
         }
-        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFMediaType });
+        return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFMediaType });
     }
     const void *WINAPI GetFormat() override;
     HRESULT WINAPI GetVideoRepresentation(GUID, void **out, LONG) override { if (out) *out = nullptr; return MF_E_UNSUPPORTED_REPRESENTATION; }
@@ -269,7 +272,7 @@ public:
         for (auto *x : drop) x->Release();
         return res;
     }
-    HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override { if (!b) return E_INVALIDARG; tt::ScopedLock l(lock_); b->AddRef(); buffers_.push_back(b); return S_OK; }
+    HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override { if (!b) return E_INVALIDARG; b->AddRef(); tt::ScopedLock l(lock_); buffers_.push_back(b); return S_OK; }
     HRESULT WINAPI RemoveBufferByIndex(DWORD i) override
     {
         IMFMediaBuffer_ *drop = nullptr;
@@ -550,15 +553,19 @@ public:
     HRESULT WINAPI QueueEvent(IMFMediaEvent_ *ev) override
     {
         if (!ev) return E_POINTER;
-        IMFAsyncResult_ *r;
+        ev->AddRef();
+        IMFAsyncResult_ *r = nullptr;
+        bool shut = false;
         {
             tt::ScopedLock l(m_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            ev->AddRef();
-            events_.push_back(ev);
-            pthread_cond_broadcast(&c_);
-            r = complete_locked();
+            if (shutdown_) { shut = true; }
+            else {
+                events_.push_back(ev);
+                pthread_cond_broadcast(&c_);
+                r = complete_locked();
+            }
         }
+        if (shut) { ev->Release(); return MF_E_SHUTDOWN; }
         if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
@@ -661,7 +668,7 @@ public:
         (*out)->AddRef();
         return S_OK;
     }
-    HRESULT WINAPI AddElement(tt::IUnknown *e) override { tt::ScopedLock l(lock_); if (e) e->AddRef(); items_.push_back(e); return S_OK; }
+    HRESULT WINAPI AddElement(tt::IUnknown *e) override { if (e) e->AddRef(); tt::ScopedLock l(lock_); items_.push_back(e); return S_OK; }
     HRESULT WINAPI RemoveElement(DWORD i, tt::IUnknown **out) override
     {
         if (!out) return E_POINTER;
@@ -674,9 +681,9 @@ public:
     }
     HRESULT WINAPI InsertElementAt(DWORD i, tt::IUnknown *e) override
     {
+        if (e) e->AddRef();
         tt::ScopedLock l(lock_);
         if (i > items_.size()) items_.resize(i, nullptr);   /* Windows pads the gap with empty slots */
-        if (e) e->AddRef();
         items_.insert(items_.begin() + i, e);
         return S_OK;
     }
@@ -849,8 +856,11 @@ public:
     ~LegacyBuffer() { buf_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (iid == IID_IMFMediaBuffer) return buf_->QueryInterface(iid, out);
-        return qi(iid, out, { &IID_IMediaBuffer });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IMFMediaBuffer) return buf_->QueryInterface(*piid, out);
+        return qi(*piid, out, { &IID_IMediaBuffer });
     }
     HRESULT WINAPI SetLength(DWORD len) override
     {

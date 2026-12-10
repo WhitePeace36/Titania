@@ -743,8 +743,11 @@ struct ColorContext final : tt::Com<ColorContext, ID2D1ColorContext> {
     ~ColorContext() { factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1ColorContext) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1ColorContext });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1ColorContext) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1ColorContext });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
     UINT32 WINAPI GetColorSpace() override { return space; }
@@ -770,8 +773,11 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
     ~Bitmap() { if (color) color->Release(); d3d::release(rtv); d3d::release(srv); d3d::release(tex); dev->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1Bitmap) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1Bitmap, &IID_ID2D1Bitmap1 });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1Bitmap) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1Bitmap, &IID_ID2D1Bitmap1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
     D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { *r = { w * 96.f / dpix, h * 96.f / dpiy }; return r; }
@@ -813,8 +819,11 @@ struct GradientStops final : tt::Com<GradientStops, ID2D1GradientStopCollection1
     ~GradientStops() { for (auto &r : ramps) { d3d::release(r.srv); d3d::release(r.tex); d3d::release(r.dev); } factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1Gradient) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1GradientStopCollection, &IID_ID2D1GradientStopCollection1 });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1Gradient) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GradientStopCollection, &IID_ID2D1GradientStopCollection1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
     UINT32 WINAPI GetGradientStopCount() override { return (UINT32)stops.size(); }
@@ -993,8 +1002,11 @@ struct Layer final : tt::Com<Layer, ID2D1Layer> {
     ~Layer() { factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1Layer) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Layer });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1Layer) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Layer });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
     D2D1_SIZE_F *WINAPI GetSize(D2D1_SIZE_F *r) override { *r = size; return r; }
@@ -1007,8 +1019,11 @@ struct StateBlock final : tt::Com<StateBlock, ID2D1DrawingStateBlock1> {
     ~StateBlock() { if (params) params->Release(); factory->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1StateBlock) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1StateBlock) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1DrawingStateBlock, &IID_ID2D1DrawingStateBlock1 });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory; factory->AddRef(); }
     void WINAPI GetDescription(D2D1_DRAWING_STATE_DESCRIPTION *o) override { if (o) memcpy(o, &d, sizeof *o); }
@@ -1031,8 +1046,11 @@ struct Realization final : tt::Com<Realization, ID2D1GeometryRealization> {
     ~Realization() { if (style) style->Release(); geometry->Release(); dev->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1Realization) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1GeometryRealization });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1Realization) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1GeometryRealization });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
 };
@@ -1073,8 +1091,11 @@ struct CommandList final : tt::Com<CommandList, ID2D1CommandList> {
     ~CommandList();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1CommandList) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_D2D1CommandList) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource_, &IID_ID2D1Image, &IID_ID2D1CommandList });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = dev->factory; dev->factory->AddRef(); }
     HRESULT WINAPI Stream(ID2D1CommandSink *sink) override;

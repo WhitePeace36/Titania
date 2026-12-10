@@ -240,10 +240,15 @@ public:
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
     {
-        tt::ScopedLock l(lock_);
-        r->AddRef();
-        result_ = r;
-        pthread_cond_broadcast(&cond_);
+        if (r) r->AddRef();
+        IMFAsyncResult_ *old = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            old = result_;
+            result_ = r;
+            pthread_cond_broadcast(&cond_);
+        }
+        if (old) old->Release();
         return S_OK;
     }
 };
@@ -423,8 +428,9 @@ public:
     bool on_worker() const { return worker_ && pthread_equal(pthread_self(), worker_tid_); }
 
     /* ---------------------------------------------------------------- stream configuration */
-    /* sets up `s` to take `in` (stream locked, state INITIAL) */
-    HRESULT configure(Stream *s, IMFMediaType_ *in, IMFAttributes_ *params)
+    /* sets up `s` to take `in` (stream locked, state INITIAL); takes ownership of pre-AddRef'd `params`
+     * when `params != s->params`, returning the replaced params in `*dropped_params` to release outside lock_ */
+    HRESULT configure(Stream *s, IMFMediaType_ *in, IMFAttributes_ *params, IMFAttributes_ **dropped_params = nullptr)
     {
         GUID tmajor, tsub, imajor, isub;
         if (!s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &tmajor) < 0 || s->target->GetGUID(MF_MT_SUBTYPE, &tsub) < 0) return MF_E_INVALIDMEDIATYPE;
@@ -434,9 +440,11 @@ public:
         if (!video && !guid_eq(tmajor, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
         s->close_codec();
         s->video = video;
-        if (params) params->AddRef();
-        if (s->params) s->params->Release();
-        s->params = params;
+        if (params != s->params) {
+            if (dropped_params) *dropped_params = s->params;
+            else if (s->params) s->params->Release();
+            s->params = params;
+        }
         HRESULT hr = S_OK;
         ULONGLONG fs = 0, fr = 0;
         if (s->target->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 || in->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0)
@@ -1117,21 +1125,34 @@ public:
     HRESULT WINAPI SetInputMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) override
     {
         if (!type) return E_INVALIDARG;
+        if (params) params->AddRef();
         IMFMediaType_ *old = nullptr;
+        IMFAttributes_ *old_params = nullptr;
+        bool params_taken = false;
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
             Stream *s = stream(index);
-            if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
-            HRESULT hr = configure(s, type, params);
-            if (hr < 0) { s->close_codec(); return hr; }
-            old = s->input;
-            s->input = nullptr;
-            tt_mf_create_media_type(&s->input);
-            type->CopyAllItems(s->input);
+            if (!s) hr = MF_E_INVALIDSTREAMNUMBER;
+            else if (state_ != INITIAL) hr = MF_E_INVALIDREQUEST;
+            else {
+                bool same_params = (params == s->params);
+                hr = configure(s, type, params, &old_params);
+                if (!same_params && s->params == params) params_taken = true;
+                if (hr < 0) {
+                    s->close_codec();
+                } else {
+                    old = s->input;
+                    s->input = nullptr;
+                    tt_mf_create_media_type(&s->input);
+                    type->CopyAllItems(s->input);
+                }
+            }
         }
+        if (params && !params_taken) params->Release();
+        if (old_params) old_params->Release();
         if (old) old->Release();
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI BeginWriting() override
     {
@@ -1187,27 +1208,38 @@ public:
     HRESULT WINAPI WriteSample(DWORD index, IMFSample_ *sample) override
     {
         if (!sample) return E_INVALIDARG;
+        sample->AddRef();
         LONGLONG t;
         DWORD len = 0, n = 0;
-        tt::ScopedLock l(lock_);
-        Stream *s;
-        HRESULT hr = check_writing(index, &s);
-        if (hr < 0) return hr;
-        if (error_ < 0) return error_;
-        if ((hr = sample->GetSampleTime(&t)) < 0) return hr;
-        sample->GetBufferCount(&n);
-        sample->GetTotalLength(&len);
-        if (!n || !len) return E_INVALIDARG;
-        s->stats.llLastTimestampReceived = t;
-        s->stats.qwNumSamplesReceived++;
-        /* never on the worker (WriteSample from OnMarker): it would wait for itself */
-        while (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0) pthread_cond_wait(&cond_, &lock_);
-        if (state_ != WRITING) return MF_E_INVALIDREQUEST;
-        sample->AddRef();
-        s->queued++;
-        s->stats.dwByteCountQueued += len;
-        enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr });
-        return S_OK;
+        HRESULT hr = S_OK;
+        bool queued = false;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s;
+            hr = check_writing(index, &s);
+            if (hr >= 0 && error_ < 0) hr = error_;
+            if (hr >= 0) hr = sample->GetSampleTime(&t);
+            if (hr >= 0) {
+                sample->GetBufferCount(&n);
+                sample->GetTotalLength(&len);
+                if (!n || !len) hr = E_INVALIDARG;
+            }
+            if (hr >= 0) {
+                s->stats.llLastTimestampReceived = t;
+                s->stats.qwNumSamplesReceived++;
+                /* never on the worker (WriteSample from OnMarker): it would wait for itself */
+                while (throttle_ && !on_worker() && s->queued >= THROTTLE && state_ == WRITING && error_ >= 0) pthread_cond_wait(&cond_, &lock_);
+                if (state_ != WRITING) hr = MF_E_INVALIDREQUEST;
+                else {
+                    s->queued++;
+                    s->stats.dwByteCountQueued += len;
+                    enqueue(Op{ OP_SAMPLE, index, sample, t, nullptr });
+                    queued = true;
+                }
+            }
+        }
+        if (!queued) sample->Release();
+        return hr;
     }
     HRESULT WINAPI SendStreamTick(DWORD index, LONGLONG time) override
     {
@@ -1336,36 +1368,75 @@ public:
     HRESULT set_target(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params)
     {
         if (!type) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        Stream *s = stream(index);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
-        GUID a, b;
-        if (type->GetGUID(MF_MT_MAJOR_TYPE, &a) < 0 || !s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0 || !guid_eq(a, b)) return MF_E_INVALIDMEDIATYPE;
-        IMFMediaType_ *old = s->target;
-        IMFAttributes_ *old_params = s->params;
-        if (old_params) old_params->AddRef();
-        tt_mf_create_media_type(&s->target);
-        type->CopyAllItems(s->target);
-        HRESULT hr = s->input ? configure(s, s->input, params ? params : s->params) : S_OK;
-        if (hr < 0) {   /* back to the old type with the old parameters (configure replaced them) */
-            s->target->Release(); s->target = old;
-            if (s->input) configure(s, s->input, old_params);
-        } else old->Release();
-        if (old_params) old_params->Release();
+        IMFMediaType_ *cloned = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&cloned);
+        if (hr < 0 || !cloned) return hr < 0 ? hr : E_OUTOFMEMORY;
+        type->CopyAllItems(cloned);
+        if (params) params->AddRef();
+        IMFMediaType_ *drop_type = cloned;
+        IMFAttributes_ *drop_params = params;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(index);
+            if (!s) hr = MF_E_INVALIDSTREAMNUMBER;
+            else if (state_ != INITIAL) hr = MF_E_INVALIDREQUEST;
+            else {
+                GUID a, b;
+                if (cloned->GetGUID(MF_MT_MAJOR_TYPE, &a) < 0 || !s->target || s->target->GetGUID(MF_MT_MAJOR_TYPE, &b) < 0 || !guid_eq(a, b)) {
+                    hr = MF_E_INVALIDMEDIATYPE;
+                } else {
+                    IMFMediaType_ *old = s->target;
+                    IMFAttributes_ *old_params = s->params;
+                    IMFAttributes_ *use_params = params ? params : old_params;
+                    IMFAttributes_ *replaced_params = nullptr;
+                    s->target = cloned;
+                    hr = s->input ? configure(s, s->input, use_params, &replaced_params) : S_OK;
+                    if (hr < 0) {
+                        /* back to the old type with the old parameters */
+                        s->target = old;
+                        s->params = old_params;
+                        if (s->input) configure(s, s->input, old_params);
+                        drop_type = cloned;
+                        drop_params = params;
+                    } else {
+                        drop_type = old;
+                        if (params) {
+                            if (!s->input) { replaced_params = old_params; s->params = params; }
+                            drop_params = (params == old_params) ? params : replaced_params;
+                        } else {
+                            drop_params = nullptr;
+                        }
+                    }
+                }
+            }
+        }
+        if (drop_type) drop_type->Release();
+        if (drop_params) drop_params->Release();
         return hr;
     }
     HRESULT place_params(DWORD index, IMFAttributes_ *params)
     {
         if (!params) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        Stream *s = stream(index);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        if (state_ == INITIAL && s->input) return configure(s, s->input, params);
         params->AddRef();
-        if (s->params) s->params->Release();
-        s->params = params;   /* FFmpeg's encoders take no parameter changes mid-stream */
-        return S_OK;
+        IMFAttributes_ *drop_params = params;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(index);
+            if (!s) {
+                hr = MF_E_INVALIDSTREAMNUMBER;
+            } else if (state_ == INITIAL && s->input) {
+                IMFAttributes_ *replaced = nullptr;
+                bool same = (params == s->params);
+                hr = configure(s, s->input, params, &replaced);
+                drop_params = same ? params : (s->params == params ? replaced : params);
+            } else {
+                drop_params = s->params;
+                s->params = params;   /* FFmpeg's encoders take no parameter changes mid-stream */
+            }
+        }
+        if (drop_params) drop_params->Release();
+        return hr;
     }
 };
 

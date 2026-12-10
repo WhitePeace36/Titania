@@ -1634,19 +1634,21 @@ HRESULT SurfIface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) return E_POINTER;
     int v = 0;
-    if (iid == IID_IUnknown) v = ver;
-    else if (iid == IID_IDirectDrawSurface) v = 1;
-    else if (iid == IID_IDirectDrawSurface2) v = 2;
-    else if (iid == IID_IDirectDrawSurface3) v = 3;
-    else if (iid == IID_IDirectDrawSurface4) v = 4;
-    else if (iid == IID_IDirectDrawSurface7) v = 7;
+    if (*piid == IID_IUnknown) v = ver;
+    else if (*piid == IID_IDirectDrawSurface) v = 1;
+    else if (*piid == IID_IDirectDrawSurface2) v = 2;
+    else if (*piid == IID_IDirectDrawSurface3) v = 3;
+    else if (*piid == IID_IDirectDrawSurface4) v = 4;
+    else if (*piid == IID_IDirectDrawSurface7) v = 7;
     if (!v) {
         /* IDirect3DTexture/2: the shells d7vk loads textures through (only for it); IDirect3DDevice*, gamma/colour
          * control: not here */
-        if ((iid == IID_IDirect3DTexture || iid == IID_IDirect3DTexture2) && from_wrapper(__builtin_return_address(0))) {
+        if ((*piid == IID_IDirect3DTexture || *piid == IID_IDirect3DTexture2) && from_wrapper(__builtin_return_address(0))) {
             surf_addref(s);
-            *out = iid == IID_IDirect3DTexture ? (void *)static_cast<ITex1 *>(&s->tex1) : (void *)static_cast<ITex2 *>(&s->tex2);
+            *out = *piid == IID_IDirect3DTexture ? (void *)static_cast<ITex1 *>(&s->tex1) : (void *)static_cast<ITex2 *>(&s->tex2);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -2294,7 +2296,9 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (iid != IID_IUnknown && iid != IID_IDirect3DDevice7) return E_NOINTERFACE;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid != IID_IUnknown && *piid != IID_IDirect3DDevice7) return E_NOINTERFACE;
         AddRef();
         *out = static_cast<IDev7 *>(this);
         return S_OK;
@@ -2332,15 +2336,21 @@ public:
 
 HRESULT D3D3Iface::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && (iid == IID_IDirect3D3 || iid == IID_IUnknown)) { AddRef(); *out = static_cast<ID3D3 *>(this); return S_OK; }
-    return d->i4.QueryInterface(iid, out);
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IDirect3D3 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D3 *>(this); return S_OK; }
+    return d->i4.QueryInterface(*piid, out);
 }
 ULONG D3D3Iface::AddRef() { return d->i4.AddRef(); }
 ULONG D3D3Iface::Release() { return d->i4.Release(); }
 HRESULT D3D7Iface::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && (iid == IID_IDirect3D7 || iid == IID_IUnknown)) { AddRef(); *out = static_cast<ID3D7 *>(this); return S_OK; }
-    return d->i7.QueryInterface(iid, out);
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IDirect3D7 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D7 *>(this); return S_OK; }
+    return d->i7.QueryInterface(*piid, out);
 }
 ULONG D3D7Iface::AddRef() { return d->i7.AddRef(); }
 ULONG D3D7Iface::Release() { return d->i7.Release(); }
@@ -2363,7 +2373,9 @@ HRESULT D3D7Iface::CreateDevice(const GUID &clsid, void *surface, void **out)
 HRESULT Palette::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IDirectDrawPalette) { AddRef(); *out = static_cast<IPal *>(this); return S_OK; }
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IUnknown || *piid == IID_IDirectDrawPalette) { AddRef(); *out = static_cast<IPal *>(this); return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
 }
@@ -2411,7 +2423,9 @@ HRESULT Palette::SetEntries(DWORD f, DWORD base, DWORD n, PALETTEENTRY *in)
 HRESULT Clipper::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IDirectDrawClipper) { AddRef(); *out = static_cast<IClip *>(this); return S_OK; }
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IUnknown || *piid == IID_IDirectDrawClipper) { AddRef(); *out = static_cast<IClip *>(this); return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
 }
@@ -3040,7 +3054,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IClassFactory) { *out = this; return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IClassFactory) { *out = this; return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }

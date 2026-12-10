@@ -3034,7 +3034,14 @@ public:
 };
 
 class UPnPNAT final : public tt::Com<UPnPNAT, IUPnPNAT> {
+    IStaticPortMappingCollection *static_coll_ = nullptr;
+    IDynamicPortMappingCollection *dyn_coll_ = nullptr;
 public:
+    ~UPnPNAT()
+    {
+        if (static_coll_) static_coll_->Release();
+        if (dyn_coll_) dyn_coll_->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_IUPnPNAT }); }
     FW_DISPATCH_IMPL
 
@@ -3042,13 +3049,15 @@ public:
     HRESULT WINAPI get_StaticPortMappingCollection(IStaticPortMappingCollection **collection) override
     {
         if (!collection) return E_POINTER;
-        *collection = nullptr;
+        if (static_coll_) static_coll_->AddRef();
+        *collection = static_coll_;
         return S_OK;
     }
     HRESULT WINAPI get_DynamicPortMappingCollection(IDynamicPortMappingCollection **collection) override
     {
         if (!collection) return E_POINTER;
-        *collection = nullptr;
+        if (dyn_coll_) dyn_coll_->AddRef();
+        *collection = dyn_coll_;
         return S_OK;
     }
     HRESULT WINAPI get_NATEventManager(INATEventManager **manager) override

@@ -363,16 +363,17 @@ struct StdIdentityHandler final : tt::IUnknown {
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || (!outer && iid == IID_IStdIdentity_)) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_)) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (iid == IID_IMarshal_ || (outer && iid == IID_IStdIdentity_)) {
+        if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
             if (outer) outer->AddRef();
             else AddRef();
-            *out = (iid == IID_IMarshal_)
+            *out = (*piid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
             return S_OK;
@@ -524,16 +525,17 @@ struct AggIdHandler final : tt::IUnknown {
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || (!outer && iid == IID_IStdIdentity_)) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_)) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (iid == IID_IMarshal_ || (outer && iid == IID_IStdIdentity_)) {
+        if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
             if (outer) outer->AddRef();
             else AddRef();
-            *out = (iid == IID_IMarshal_)
+            *out = (*piid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
             return S_OK;

@@ -103,6 +103,7 @@ static WINAPI DWORD tt_CertGetPublicKeyLength(DWORD enc, const SPKI *k)
 }
 static WINAPI LONG tt_CertVerifyTimeValidity(const FT *t, const CERT_INFO *i)
 {
+    if (!i) { tt_set_last_error(E_INVALIDARG_); return -1; }
     uint64_t now = t ? ft64(*t) : now_ft();
     if (now < ft64(i->NotBefore)) return -1;
     if (now > ft64(i->NotAfter)) return 1;
@@ -110,6 +111,7 @@ static WINAPI LONG tt_CertVerifyTimeValidity(const FT *t, const CERT_INFO *i)
 }
 static WINAPI LONG tt_CertVerifyCRLTimeValidity(const FT *t, const CRL_INFO *i)
 {
+    if (!i) { tt_set_last_error(E_INVALIDARG_); return -1; }
     uint64_t now = t ? ft64(*t) : now_ft();
     if (now < ft64(i->ThisUpdate)) return -1;
     if (ft64(i->NextUpdate) && now > ft64(i->NextUpdate)) return 1;
@@ -117,6 +119,7 @@ static WINAPI LONG tt_CertVerifyCRLTimeValidity(const FT *t, const CRL_INFO *i)
 }
 static WINAPI BOOL tt_CertVerifyValidityNesting(const CERT_INFO *s, const CERT_INFO *i)
 {
+    if (!s || !i) return FALSE;
     return tt_CertVerifyTimeValidity(&s->NotBefore, i) == 0 && tt_CertVerifyTimeValidity(&s->NotAfter, i) == 0;
 }
 static WINAPI EXT *tt_CertFindExtension(const char *oid, DWORD n, EXT *exts)

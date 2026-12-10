@@ -195,8 +195,30 @@ int wcsicmp_s32(const wstr &a, const wstr &b)
 }
 
 /* Temporary property store table keyed by normalized item path (for SHSetTemporaryPropertyForItem / GetPropertyStore) */
+struct TempPropBox {
+    LONG refs = 1;
+    IPropertyStore_s32 *p;
+    explicit TempPropBox(IPropertyStore_s32 *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+class TempPropRef {
+    TempPropBox *b_ = nullptr;
+public:
+    explicit TempPropRef(TempPropBox *b) : b_(b) {}
+    TempPropRef(const TempPropRef &) = delete;
+    TempPropRef &operator=(const TempPropRef &) = delete;
+    ~TempPropRef() { if (b_) b_->unpin(); }
+};
 pthread_mutex_t temp_props_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<std::string, IPropertyStore_s32 *> temp_props_by_path;
+/* Raw TempPropBox* values so process exit never runs COM Release() from a global destructor. */
+std::unordered_map<std::string, TempPropBox *> temp_props_by_path;
 
 std::string temp_prop_key(const wstr &path)
 {
@@ -208,34 +230,48 @@ std::string temp_prop_key(const wstr &path)
 IPropertyStore_s32 *get_or_create_temp_prop_store(const wstr &path, bool create)
 {
     std::string key = temp_prop_key(path);
+    TempPropBox *hit = nullptr;
     {
         tt::ScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
-            it->second->AddRef();
-            return it->second;
+            hit = it->second;
+            hit->pin();
         }
+    }
+    if (hit) {
+        TempPropRef ref(hit);
+        IPropertyStore_s32 *res = hit->p;
+        res->AddRef();
+        return res;
     }
     if (!create) return nullptr;
     auto fn = TT_BUILTIN_FN("propsys", PSCreateMemoryPropertyStore, HRESULT, const GUID *, void **);
     if (!fn) return nullptr;
     IPropertyStore_s32 *ps = nullptr;
     if (fn(&IID_IPropertyStore_s32, (void **)&ps) != S_OK || !ps) return nullptr;
-    IPropertyStore_s32 *winner = nullptr;
+    ps->AddRef();   /* map owns one ref inside box, caller keeps ps */
+    TempPropBox *nb = new (std::nothrow) TempPropBox(ps);
+    if (!nb) { ps->Release(); ps->Release(); return nullptr; }
+    TempPropBox *win = nullptr;
     {
         tt::ScopedLock l(temp_props_lock);
         auto it = temp_props_by_path.find(key);
         if (it != temp_props_by_path.end()) {
-            winner = it->second;
-            winner->AddRef();
+            win = it->second;
+            win->pin();
         } else {
-            ps->AddRef();   /* map owns one ref, caller gets the other */
-            temp_props_by_path.emplace(std::move(key), ps);
-            return ps;
+            temp_props_by_path.emplace(std::move(key), nb);
+            nb = nullptr;
         }
     }
+    if (!win) return ps;
+    if (nb) nb->unpin();
     ps->Release();
-    return winner;
+    TempPropRef ref(win);
+    IPropertyStore_s32 *res = win->p;
+    res->AddRef();
+    return res;
 }
 
 /* Standard Windows Shell filesystem PROPERTYKEYs (exact propkey.h GUIDs + PIDs) */
@@ -482,12 +518,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IShellItem_s32 || iid == IID_IShellItem2_s32) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IShellItem_s32 || *piid == IID_IShellItem2_s32) {
             AddRef();
             *out = static_cast<IShellItem2_s32 *>(this);
             return S_OK;
         }
-        if (iid == IID_IPersist_s32 || iid == IID_IPersistIDList_s32) {
+        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistIDList_s32) {
             *out = static_cast<IPersistIDList_s32 *>(new ShellItemPersistIDList(this));
             return S_OK;
         }

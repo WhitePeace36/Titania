@@ -45,9 +45,10 @@ recurring across new code:
        `src/kernel32.cpp`) so Windows apps never fight host Linux schedulers.
  10. anon-ns-com-interface:
        Flags guest-visible COM/WinRT interfaces or concrete classes declaring
-       COM vtable slots inside anonymous namespaces (`namespace { ... }`),
-       which GCC `-O2` IPA devirtualization can unconditionally devirtualize
-       and crash on guest-implemented COM objects.
+       COM vtable slots inside anonymous namespaces (`namespace { ... }`) or
+       inside function bodies (both have internal linkage), which GCC `-O2`
+       IPA devirtualization can unconditionally devirtualize and crash on
+       guest-implemented COM objects.
  11. refguid-null-ub:
        Flags `TT_EXPORTS`-registered `WINAPI` functions taking `const GUID &` /
        `REFIID` / `REFGUID` / `REFCLSID` directly instead of `const GUID *`
@@ -1401,11 +1402,94 @@ def _flatten_class_top_level(class_body: str) -> str:
     return "".join(out)
 
 
+def _scan_internal_linkage_com_classes(
+    code: str, scope_open: int, scope_body: str, scope_label: str, rel: str
+) -> List[Finding]:
+    """Scan a brace-delimited internal-linkage scope (anonymous namespace or function body) for COM interfaces."""
+    classes: List[Tuple[str, str, int, str]] = []
+    cpos = 1
+    while cpos < len(scope_body):
+        cm = _ANON_CLASS_RE.search(scope_body, cpos)
+        if not cm:
+            break
+        cname = cm.group(1)
+        bases = cm.group(2) or ""
+        bopen = cm.end() - 1
+        bclose = _extract_balanced_braces(scope_body, bopen)
+        top_s = _flatten_class_top_level(scope_body[bopen:bclose])
+        line = _line_no(code, scope_open + cm.start())
+        classes.append((cname, bases, line, top_s))
+        cpos = cm.end()
+
+    if not classes:
+        return []
+
+    flagged: Dict[str, Tuple[int, str]] = {}
+    for cname, bases, line, top_s in classes:
+        decls = top_s.split(";")
+        has_non_ovr_winapi_virt = False
+        has_non_ovr_any_virt = False
+        for d in decls:
+            if not _VIRT_DECL_RE.search(d):
+                continue
+            if _OVERRIDE_KW_RE.search(d):
+                continue
+            # Ignore virtual destructors (~Name)
+            if re.search(r"~\s*" + re.escape(cname) + r"\b", d):
+                continue
+            has_non_ovr_any_virt = True
+            if _WINAPI_CALLCONV_RE.search(d):
+                has_non_ovr_winapi_virt = True
+                break
+        bases_no_com = _TT_COM_WRAPPER_RE.sub("", bases)
+        has_direct_com_base = bool(_COM_DIRECT_BASE_RE.search(bases_no_com))
+        if has_non_ovr_winapi_virt:
+            flagged[cname] = (
+                line,
+                f"COM/WinRT interface `{cname}` declares `virtual ... WINAPI` inside {scope_label} "
+                "(move to a named external-linkage namespace to prevent GCC `-O2` IPA devirtualization)",
+            )
+        elif has_direct_com_base and has_non_ovr_any_virt:
+            flagged[cname] = (
+                line,
+                f"COM/WinRT interface `{cname}` derives from IUnknown/IDispatch/IInspectable and declares `virtual` methods inside {scope_label} "
+                "(move to a named external-linkage namespace to prevent GCC `-O2` IPA devirtualization)",
+            )
+
+    # Transitive check: empty derived interfaces inheriting from a flagged internal-linkage COM interface
+    changed = True
+    while changed:
+        changed = False
+        for cname, bases, line, _ in classes:
+            if cname in flagged or not bases:
+                continue
+            for parent in list(flagged.keys()):
+                if re.search(rf"\b{re.escape(parent)}\b", bases):
+                    flagged[cname] = (
+                        line,
+                        f"COM/WinRT interface `{cname}` derives from {scope_label} COM interface `{parent}` "
+                        "(move both to a named external-linkage namespace)",
+                    )
+                    changed = True
+                    break
+
+    return [
+        Finding(
+            check="anon-ns-com-interface",
+            path=rel,
+            line=line,
+            key=cname,
+            message=msg,
+        )
+        for cname, (line, msg) in flagged.items()
+    ]
+
+
 def check_anon_ns_com_interface(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
         raw = cache.raw(rel)
-        if "namespace" not in raw:
+        if "struct" not in raw and "class" not in raw:
             continue
         if (
             "virtual" not in raw
@@ -1416,89 +1500,37 @@ def check_anon_ns_com_interface(files: Sequence[Tuple[str, str]], cache: "CodeCa
         ):
             continue
         code = cache.stripped_no_strings(rel)
-        pos_ns = 0
-        while True:
-            nm = _ANON_NS_RE.search(code, pos_ns)
-            if not nm:
-                break
-            ns_open = nm.end() - 1
-            ns_end = _extract_balanced_braces(code, ns_open)
-            ns_body = code[ns_open:ns_end]
-            pos_ns = ns_end
-
-            # Collect all struct/class definitions inside this anonymous namespace
-            classes: List[Tuple[str, str, int, str]] = []
-            cpos = 1
-            while cpos < len(ns_body):
-                cm = _ANON_CLASS_RE.search(ns_body, cpos)
-                if not cm:
+        anon_spans: List[Tuple[int, int]] = []
+        if "namespace" in raw:
+            pos_ns = 0
+            while True:
+                nm = _ANON_NS_RE.search(code, pos_ns)
+                if not nm:
                     break
-                cname = cm.group(1)
-                bases = cm.group(2) or ""
-                bopen = cm.end() - 1
-                bclose = _extract_balanced_braces(ns_body, bopen)
-                top_s = _flatten_class_top_level(ns_body[bopen:bclose])
-                line = _line_no(code, ns_open + cm.start())
-                classes.append((cname, bases, line, top_s))
-                cpos = cm.end()
-
-            flagged: Dict[str, Tuple[int, str]] = {}
-            for cname, bases, line, top_s in classes:
-                decls = top_s.split(";")
-                has_non_ovr_winapi_virt = False
-                has_non_ovr_any_virt = False
-                for d in decls:
-                    if not _VIRT_DECL_RE.search(d):
-                        continue
-                    if _OVERRIDE_KW_RE.search(d):
-                        continue
-                    # Ignore virtual destructors (~Name)
-                    if re.search(r"~\s*" + re.escape(cname) + r"\b", d):
-                        continue
-                    has_non_ovr_any_virt = True
-                    if _WINAPI_CALLCONV_RE.search(d):
-                        has_non_ovr_winapi_virt = True
-                        break
-                bases_no_com = _TT_COM_WRAPPER_RE.sub("", bases)
-                has_direct_com_base = bool(_COM_DIRECT_BASE_RE.search(bases_no_com))
-                if has_non_ovr_winapi_virt:
-                    flagged[cname] = (
-                        line,
-                        f"COM/WinRT interface `{cname}` declares `virtual ... WINAPI` inside anonymous namespace "
-                        "(move to a named external-linkage namespace to prevent GCC `-O2` IPA devirtualization)",
+                ns_open = nm.end() - 1
+                ns_end = _extract_balanced_braces(code, ns_open)
+                anon_spans.append((ns_open, ns_end))
+                pos_ns = ns_end
+                findings.extend(
+                    _scan_internal_linkage_com_classes(
+                        code, ns_open, code[ns_open:ns_end], "anonymous namespace", rel
                     )
-                elif has_direct_com_base and has_non_ovr_any_virt:
-                    flagged[cname] = (
-                        line,
-                        f"COM/WinRT interface `{cname}` derives from IUnknown/IDispatch/IInspectable and declares `virtual` methods inside anonymous namespace "
-                        "(move to a named external-linkage namespace to prevent GCC `-O2` IPA devirtualization)",
-                    )
+                )
 
-            # Transitive check: empty derived interfaces inheriting from a flagged anon-ns COM interface
-            changed = True
-            while changed:
-                changed = False
-                for cname, bases, line, _ in classes:
-                    if cname in flagged or not bases:
-                        continue
-                    for parent in list(flagged.keys()):
-                        if re.search(rf"\b{re.escape(parent)}\b", bases):
-                            flagged[cname] = (
-                                line,
-                                f"COM/WinRT interface `{cname}` derives from anonymous-namespace COM interface `{parent}` "
-                                "(move both to a named external-linkage namespace)",
-                            )
-                            changed = True
-                            break
-
-            for cname, (line, msg) in flagged.items():
-                findings.append(Finding(
-                    check="anon-ns-com-interface",
-                    path=rel,
-                    line=line,
-                    key=cname,
-                    message=msg,
-                ))
+        # Also check function-local struct/class declarations (same internal-linkage IPA devirt hazard)
+        for fn in cache.functions(rel):
+            if any(lo <= fn.body_start < hi for lo, hi in anon_spans):
+                continue
+            fn_body = code[fn.body_start:fn.body_end]
+            if "struct" not in fn_body and "class" not in fn_body:
+                continue
+            if "virtual" not in fn_body:
+                continue
+            findings.extend(
+                _scan_internal_linkage_com_classes(
+                    code, fn.body_start, fn_body, f"function `{fn.name}`", rel
+                )
+            )
     return findings
 
 
@@ -2427,6 +2459,12 @@ def run_self_test() -> int:
                '    if (drop) drop->Release();\n'
                '}\n'
                'static void good_case(uint16_t c) { (void)tt_downcase16_hot(c); }\n'
+               'static void good_fn_local_override(void) {\n'
+               '    struct LocalImpl final : tt::Com<LocalImpl, IGoodCom> {\n'
+               '        HRESULT WINAPI Bar() override { return S_OK; }\n'
+               '    };\n'
+               '    (void)sizeof(LocalImpl);\n'
+               '}\n'
                'static int good_shm(size_t sz) {\n'
                '    int fd = memfd_create("ok", 0);\n'
                '    if (fd >= 0 && !tt_fd_fill(fd, sz)) { close(fd); return -1; }\n'
@@ -2512,7 +2550,7 @@ def run_self_test() -> int:
                '    const char *m = "MakeThreadRealtime";\n'
                '    (void)m;\n'
                '}\n')
-        # Check 10 violations (anon-ns COM interface, final COM class, and transitive derived interface)
+        # Check 10 violations (anon-ns COM interface, final COM class, transitive derived interface, and function-local COM interface)
         _write(bad_root, "src/bad_com.cpp",
                'namespace {\n'
                'struct IBadCom : tt::IUnknown {\n'
@@ -2522,6 +2560,12 @@ def run_self_test() -> int:
                'struct BadFinal final : tt::Com<BadFinal, tt::IUnknown> {\n'
                '    virtual HRESULT WINAPI Next() { return 0; }\n'
                '};\n'
+               '}\n'
+               'static void bad_fn_local_com(void) {\n'
+               '    struct ILocalBadCom : tt::IUnknown {\n'
+               '        virtual HRESULT WINAPI CallGuest() = 0;\n'
+               '    };\n'
+               '    (void)sizeof(ILocalBadCom *);\n'
                '}\n')
         # Check 11 violations (TT_EXPORTS WINAPI taking REFIID/const GUID &, and custom QI without tt_refiid_ptr)
         _write(bad_root, "src/bad_refguid.cpp",
@@ -2705,11 +2749,12 @@ def run_self_test() -> int:
         )
         c10 = by_check.get("anon-ns-com-interface", [])
         expect(
-            len(c10) == 3
+            len(c10) == 4
             and any("IBadCom" in f.message for f in c10)
             and any("IBadDerived" in f.message for f in c10)
-            and any("BadFinal" in f.message for f in c10),
-            f"check 10 catches anon-ns COM interface, transitive derived interface, and final COM class (got {[f.message for f in c10]})",
+            and any("BadFinal" in f.message for f in c10)
+            and any("ILocalBadCom" in f.message for f in c10),
+            f"check 10 catches anon-ns COM interface, transitive derived interface, final COM class, and function-local COM interface (got {[f.message for f in c10]})",
         )
         c11 = by_check.get("refguid-null-ub", [])
         expect(

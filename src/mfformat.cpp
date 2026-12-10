@@ -324,6 +324,8 @@ static WINAPI BOOL tt_MFIsFormatYUV(DWORD code)
 
 static WINAPI HRESULT tt_MFCopyImage(BYTE *dst, LONG dst_stride, const BYTE *src, LONG src_stride, DWORD width, DWORD lines)
 {
+    if (!width || !lines) return S_OK;
+    if (!dst || !src) return E_POINTER;
     size_t total = 0;
     if (dst_stride > 0 && dst_stride == src_stride && (DWORD)dst_stride == width &&
         tt::checked_mul((size_t)width, (size_t)lines, &total)) {
@@ -1663,6 +1665,20 @@ public:
     HRESULT WINAPI SetSurfaceType(DWORD type) override;
 };
 
+template <class T> struct EvrComBox {
+    LONG refs = 1;
+    T *p;
+    explicit EvrComBox(T *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+
 class EvrVideoMixer final : public tt::AggCom<EvrVideoMixer, IMFTransform_> {
 public:
     struct InputStream {
@@ -1670,7 +1686,7 @@ public:
         DWORD zorder = 0;
         MFVideoNormalizedRect_ out_rect = { 0.0f, 0.0f, 1.0f, 1.0f };
         IMFMediaType_ *type = nullptr;
-        IMFAttributes_ *attrs = nullptr;
+        EvrComBox<IMFAttributes_> *attrs = nullptr;
         IMFSample_ *sample = nullptr;
     };
 
@@ -1696,14 +1712,19 @@ public:
         tt_mf_create_attributes(&out_attrs_);
         InputStream s;
         s.id = 0; s.zorder = 0;
-        tt_mf_create_attributes(&s.attrs);
+        IMFAttributes_ *a = nullptr;
+        tt_mf_create_attributes(&a);
+        if (a) {
+            s.attrs = new (std::nothrow) EvrComBox<IMFAttributes_>(a);
+            if (!s.attrs) a->Release();
+        }
         inputs_.push_back(s);
     }
     ~EvrVideoMixer()
     {
         for (auto &s : inputs_) {
             if (s.type) s.type->Release();
-            if (s.attrs) s.attrs->Release();
+            if (s.attrs) s.attrs->unpin();
             if (s.sample) s.sample->Release();
         }
         if (out_type_) out_type_->Release();
@@ -1779,12 +1800,20 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        InputStream *s = find_stream_locked(id);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        *out = s->attrs;
-        if (s->attrs) s->attrs->AddRef();
-        return s->attrs ? S_OK : E_OUTOFMEMORY;
+        EvrComBox<IMFAttributes_> *ab = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            InputStream *s = find_stream_locked(id);
+            if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            ab = s->attrs;
+            if (ab) ab->pin();
+        }
+        if (!ab) return E_OUTOFMEMORY;
+        IMFAttributes_ *a = ab->p;
+        a->AddRef();
+        ab->unpin();
+        *out = a;
+        return S_OK;
     }
     HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IMFAttributes_ **out) override
     {
@@ -1799,7 +1828,7 @@ public:
     {
         if (id == 0) return E_INVALIDARG;   /* reference stream 0 cannot be deleted */
         IMFMediaType_ *drop_type = nullptr;
-        IMFAttributes_ *drop_attrs = nullptr;
+        EvrComBox<IMFAttributes_> *drop_attrs = nullptr;
         IMFSample_ *drop_sample = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1818,7 +1847,7 @@ public:
         }
     removed:
         if (drop_type) drop_type->Release();
-        if (drop_attrs) drop_attrs->Release();
+        if (drop_attrs) drop_attrs->unpin();
         if (drop_sample) drop_sample->Release();
         return S_OK;
     }
@@ -1826,19 +1855,28 @@ public:
     {
         if (!ids) return E_POINTER;
         if (!n) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        if (n > EVR_MAX_INPUT_STREAMS || inputs_.size() > EVR_MAX_INPUT_STREAMS - n) return E_INVALIDARG;
-        for (DWORD i = 0; i < n; i++) {
-            if (find_stream_locked(ids[i])) return E_INVALIDARG;
-            for (DWORD j = 0; j < i; j++) if (ids[j] == ids[i]) return E_INVALIDARG;
+        std::vector<IMFAttributes_ *> drop;
+        {
+            tt::ScopedLock l(lock_);
+            if (n > EVR_MAX_INPUT_STREAMS || inputs_.size() > EVR_MAX_INPUT_STREAMS - n) return E_INVALIDARG;
+            for (DWORD i = 0; i < n; i++) {
+                if (find_stream_locked(ids[i])) return E_INVALIDARG;
+                for (DWORD j = 0; j < i; j++) if (ids[j] == ids[i]) return E_INVALIDARG;
+            }
+            for (DWORD i = 0; i < n; i++) {
+                InputStream s;
+                s.id = ids[i];
+                s.zorder = (DWORD)inputs_.size();
+                IMFAttributes_ *a = nullptr;
+                tt_mf_create_attributes(&a);
+                if (a) {
+                    s.attrs = new (std::nothrow) EvrComBox<IMFAttributes_>(a);
+                    if (!s.attrs) drop.push_back(a);
+                }
+                inputs_.push_back(s);
+            }
         }
-        for (DWORD i = 0; i < n; i++) {
-            InputStream s;
-            s.id = ids[i];
-            s.zorder = (DWORD)inputs_.size();
-            tt_mf_create_attributes(&s.attrs);
-            inputs_.push_back(s);
-        }
+        for (IMFAttributes_ *a : drop) a->Release();
         return S_OK;
     }
     HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override
@@ -2000,14 +2038,18 @@ public:
     {
         if (!sample) return E_POINTER;
         if (flags) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        InputStream *s = find_stream_locked(id);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        if (!s->type) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        if (s->sample) return MF_E_NOTACCEPTING;
         sample->AddRef();
-        s->sample = sample;
-        return S_OK;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            InputStream *s = find_stream_locked(id);
+            if (!s) hr = MF_E_INVALIDSTREAMNUMBER;
+            else if (!s->type) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
+            else if (s->sample) hr = MF_E_NOTACCEPTING;
+            else s->sample = sample;
+        }
+        if (hr < 0) sample->Release();
+        return hr;
     }
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
     {
@@ -2248,9 +2290,9 @@ public:
     PresenterLookupClient lookup_client_{ this };
     PresenterGetService get_service_{ this };
     PresenterMemConfig mem_config_{ this };
-    IMFTransform_ *mixer_ = nullptr;
+    EvrComBox<IMFTransform_> *mixer_ = nullptr;
     IMFPresentationClock_ *clock_ = nullptr;
-    IMFFormatMediaType_ *media_type_ = nullptr;
+    EvrComBox<IMFFormatMediaType_> *media_type_ = nullptr;
     HWND hwnd_ = nullptr;
     MFVideoNormalizedRect_ src_ = { 0.0f, 0.0f, 1.0f, 1.0f };
     RECT dst_ = {};
@@ -2262,8 +2304,8 @@ public:
 
     ~EvrVideoPresenter()
     {
-        if (media_type_) media_type_->Release();
-        if (mixer_) mixer_->Release();
+        if (media_type_) media_type_->unpin();
+        if (mixer_) mixer_->unpin();
         if (clock_) clock_->Release();
     }
     HRESULT inner_qi(const GUID &iid, void **out)
@@ -2285,9 +2327,10 @@ public:
     {
         if (msg > 7 /* MFVP_MESSAGE_CANCELSTEP */) return E_INVALIDARG;
         if (msg == 1 /* MFVP_MESSAGE_INVALIDATEMEDIATYPE */) {
-            IMFTransform_ *m = nullptr;
-            { tt::ScopedLock l(lock_); m = mixer_; if (m) m->AddRef(); }
-            if (m) {
+            EvrComBox<IMFTransform_> *mb = nullptr;
+            { tt::ScopedLock l(lock_); mb = mixer_; if (mb) mb->pin(); }
+            if (mb) {
+                IMFTransform_ *m = mb->p;
                 IMFMediaType_ *t = nullptr;
                 if (m->GetOutputAvailableType(0, 0, &t) >= 0 && t) {
                     if (m->SetOutputType(0, t, 0) >= 0) {
@@ -2296,20 +2339,25 @@ public:
                             ULONGLONG fs = 0, par = 0;
                             t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
                             t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par);
-                            IMFFormatMediaType_ *old = nullptr;
-                            {
-                                tt::ScopedLock l(lock_);
-                                old = media_type_;
-                                media_type_ = vt;
-                                if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
-                                if ((par >> 32) && (UINT)par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
+                            EvrComBox<IMFFormatMediaType_> *next = new (std::nothrow) EvrComBox<IMFFormatMediaType_>(vt);
+                            if (!next) {
+                                vt->Release();
+                            } else {
+                                EvrComBox<IMFFormatMediaType_> *old = nullptr;
+                                {
+                                    tt::ScopedLock l(lock_);
+                                    old = media_type_;
+                                    media_type_ = next;
+                                    if (fs) { w_ = (UINT)(fs >> 32); h_ = (UINT)fs; }
+                                    if ((par >> 32) && (UINT)par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
+                                }
+                                if (old) old->unpin();
                             }
-                            if (old) old->Release();
                         }
                     }
                     t->Release();
                 }
-                m->Release();
+                mb->unpin();
             }
         }
         return S_OK;
@@ -2318,10 +2366,17 @@ public:
     {
         if (!type) return E_POINTER;
         *type = nullptr;
-        tt::ScopedLock l(lock_);
-        if (!media_type_) return MF_E_NOT_INITIALIZED;
-        *type = media_type_;
-        media_type_->AddRef();
+        EvrComBox<IMFFormatMediaType_> *mt = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            mt = media_type_;
+            if (mt) mt->pin();
+        }
+        if (!mt) return MF_E_NOT_INITIALIZED;
+        IMFFormatMediaType_ *v = mt->p;
+        v->AddRef();
+        mt->unpin();
+        *type = v;
         return S_OK;
     }
 };
@@ -2427,31 +2482,36 @@ HRESULT WINAPI PresenterLookupClient::InitServicePointers(IMFTopologyServiceLook
     if (lookup->LookupService(4 /* ALL */, 0, MR_VIDEO_MIXER_SERVICE_, IID_IMFTransform, (void **)&mixer, &n) < 0 || !n) mixer = nullptr;
     n = 1;
     if (lookup->LookupService(4 /* ALL */, 0, MR_VIDEO_RENDER_SERVICE, IID_IMFPresentationClock, (void **)&clock, &n) < 0 || !n) clock = nullptr;
-    IMFTransform_ *old_m = nullptr;
+    EvrComBox<IMFTransform_> *next_m = nullptr;
+    if (mixer) {
+        next_m = new (std::nothrow) EvrComBox<IMFTransform_>(mixer);
+        if (!next_m) { mixer->Release(); if (clock) clock->Release(); return E_OUTOFMEMORY; }
+    }
+    EvrComBox<IMFTransform_> *old_m = nullptr;
     IMFPresentationClock_ *old_c = nullptr;
     {
         tt::ScopedLock l(p_->lock_);
-        old_m = p_->mixer_; p_->mixer_ = mixer;
+        old_m = p_->mixer_; p_->mixer_ = next_m;
         old_c = p_->clock_; p_->clock_ = clock;
     }
-    if (old_m) old_m->Release();
+    if (old_m) old_m->unpin();
     if (old_c) old_c->Release();
     return S_OK;
 }
 HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()
 {
-    IMFTransform_ *old_m = nullptr;
+    EvrComBox<IMFTransform_> *old_m = nullptr;
     IMFPresentationClock_ *old_c = nullptr;
-    IMFFormatMediaType_ *old_t = nullptr;
+    EvrComBox<IMFFormatMediaType_> *old_t = nullptr;
     {
         tt::ScopedLock l(p_->lock_);
         old_m = p_->mixer_; p_->mixer_ = nullptr;
         old_c = p_->clock_; p_->clock_ = nullptr;
         old_t = p_->media_type_; p_->media_type_ = nullptr;
     }
-    if (old_m) old_m->Release();
+    if (old_m) old_m->unpin();
     if (old_c) old_c->Release();
-    if (old_t) old_t->Release();
+    if (old_t) old_t->unpin();
     return S_OK;
 }
 

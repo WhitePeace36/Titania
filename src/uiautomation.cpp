@@ -1071,10 +1071,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        if (iid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -1102,7 +1105,7 @@ UiaNode *acquire_node(void *huianode)
     pthread_mutex_lock(&g_uia_lock);
     auto it = g_live_nodes.find(cand);
     UiaNode *res = (it != g_live_nodes.end()) ? cand : nullptr;
-    if (res) res->AddRef();
+    if (res) res->addref_internal();
     pthread_mutex_unlock(&g_uia_lock);
     return res;
 }
@@ -1195,6 +1198,7 @@ public:
     {
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
         *pRetVal = nullptr;
+        if (!is_valid_hwnd(hwnd_)) return UIA_E_ELEMENTNOTAVAILABLE_;
         return S_OK;
     }
     HRESULT WINAPI GetPropertyValue(int propertyId, VARIANT *pRetVal) override
@@ -1299,6 +1303,7 @@ public:
     {
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
         *pRetVal = nullptr;
+        if (!is_valid_hwnd(hwnd_)) return UIA_E_ELEMENTNOTAVAILABLE_;
         return S_OK;
     }
 };
@@ -1405,6 +1410,7 @@ HRESULT WINAPI HwndFragmentTearOff::GetEmbeddedFragmentRoots(SAFEARRAY **pRetVal
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
     *pRetVal = nullptr;
+    if (!is_valid_hwnd(owner->hwnd())) return UIA_E_ELEMENTNOTAVAILABLE_;
     return S_OK;
 }
 
@@ -1421,6 +1427,7 @@ HRESULT WINAPI HwndFragmentTearOff::get_FragmentRoot(IRawElementProviderFragment
 {
     if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
     *pRetVal = nullptr;
+    if (!is_valid_hwnd(owner->hwnd())) return UIA_E_ELEMENTNOTAVAILABLE_;
     return S_OK;
 }
 
@@ -1465,6 +1472,7 @@ int role_to_control_type(LONG role)
 class UiaIAccessibleProvider final : public tt::Com<UiaIAccessibleProvider, IRawElementProviderSimple_> {
     IAccessible_uia_ *acc_;
     LONG child_id_;
+    IUnknown *pattern_ = nullptr;
 public:
     UiaIAccessibleProvider(IAccessible_uia_ *acc, LONG cid) : acc_(acc), child_id_(cid)
     {
@@ -1472,6 +1480,7 @@ public:
     }
     ~UiaIAccessibleProvider()
     {
+        if (pattern_) pattern_->Release();
         if (acc_) acc_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1488,7 +1497,8 @@ public:
     HRESULT WINAPI GetPatternProvider(int, IUnknown **pRetVal) override
     {
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = nullptr;
+        if (pattern_) pattern_->AddRef();
+        *pRetVal = pattern_;
         return S_OK;
     }
     HRESULT WINAPI GetPropertyValue(int propertyId, VARIANT *pRetVal) override
@@ -2488,6 +2498,7 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement_> {
         }
     }
 
+    IUIAutomationElement_ *cached_parent_ = nullptr;
 public:
     explicit ComElement(void *hnode)
     {
@@ -2501,6 +2512,7 @@ public:
         pthread_mutex_lock(&g_uia_lock);
         g_live_elements.erase(static_cast<IUIAutomationElement_ *>(this));
         pthread_mutex_unlock(&g_uia_lock);
+        if (cached_parent_) cached_parent_->Release();
         if (hnode_) tt_UiaNodeRelease(hnode_);
     }
     void *hnode() const { return hnode_; }
@@ -2573,17 +2585,22 @@ public:
     }
     HRESULT WINAPI GetCachedPropertyValue(int pid, VARIANT *v) override { return GetCurrentPropertyValue(pid, v); }
     HRESULT WINAPI GetCachedPropertyValueEx(int pid, BOOL ign, VARIANT *v) override { return GetCurrentPropertyValueEx(pid, ign, v); }
-    HRESULT WINAPI GetCurrentPatternAs(int, const GUID &, void **p) override
+    HRESULT WINAPI GetCurrentPatternAs(int pid, const GUID &riid, void **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
         *p = nullptr;
-        return S_OK;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        IUnknown *unk = nullptr;
+        HRESULT hr = GetCurrentPattern(pid, &unk);
+        if (hr != S_OK || !unk) return hr;
+        hr = unk->QueryInterface(*piid, p);
+        unk->Release();
+        return hr;
     }
-    HRESULT WINAPI GetCachedPatternAs(int, const GUID &, void **p) override
+    HRESULT WINAPI GetCachedPatternAs(int pid, const GUID &riid, void **p) override
     {
-        if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
-        *p = nullptr;
-        return S_OK;
+        return GetCurrentPatternAs(pid, riid, p);
     }
     HRESULT WINAPI GetCurrentPattern(int pid, IUnknown **p) override
     {
@@ -2605,7 +2622,8 @@ public:
     HRESULT WINAPI GetCachedParent(IUIAutomationElement_ **p) override
     {
         if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
-        *p = nullptr;
+        if (cached_parent_) cached_parent_->AddRef();
+        *p = cached_parent_;
         return S_OK;
     }
     HRESULT WINAPI GetCachedChildren(IUIAutomationElementArray_ **c) override
@@ -2671,6 +2689,12 @@ public:
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = nullptr;
+        VARIANT v = {};
+        if (tt_UiaGetPropertyValue(hnode_, 30018 /* UIA_LabeledByPropertyId */, &v) == S_OK &&
+            v.vt == VT_UNKNOWN && v.punkVal) {
+            v.punkVal->QueryInterface(IID_IUIAutomationElement_, (void **)r);
+        }
+        tt_VariantClear(&v);
         return S_OK;
     }
     HRESULT WINAPI get_CurrentAriaRole(BSTR *r) override { return get_bstr_prop(PROP_AriaRole, r); }
@@ -2759,7 +2783,7 @@ static UiaNode *acquire_node_from_com_element(IUIAutomationElement_ *el)
     if (g_live_elements.find(el) != g_live_elements.end()) {
         UiaNode *cand = static_cast<UiaNode *>(static_cast<ComElement *>(el)->hnode());
         if (cand && g_live_nodes.find(cand) != g_live_nodes.end()) {
-            cand->AddRef();
+            cand->addref_internal();
             node = cand;
         }
     }
@@ -4477,7 +4501,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        if (iid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -4523,7 +4549,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        if (iid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown) { AddRef(); *out = static_cast<tt::IUnknown *>(this); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }

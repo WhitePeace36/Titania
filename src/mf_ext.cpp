@@ -30,6 +30,7 @@
 #include <sys/random.h>
 #include <errno.h>
 #include <arpa/inet.h>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -1802,38 +1803,43 @@ HRESULT copy_attributes(IMFAttributes_ *src, IMFAttributes_ **out)
 /* ---- IMFTranscodeProfile: three snapshots of the caller's attribute stores */
 class TranscodeProfile final : public tt::Com<TranscodeProfile, IMFTranscodeProfile_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    IMFAttributes_ *sets_[3] = {};   /* audio, video, container */
+    ObjRef<IMFAttributes_> *sets_[3] = {};   /* audio, video, container */
     HRESULT set(int i, IMFAttributes_ *attrs)
     {
         IMFAttributes_ *copy = nullptr;
         HRESULT hr = copy_attributes(attrs, &copy);   /* the caller's store, read outside our lock */
         if (hr < 0) return hr;
-        IMFAttributes_ *old;
+        ObjRef<IMFAttributes_> *next = nullptr;
+        if (copy) {
+            next = new (std::nothrow) ObjRef<IMFAttributes_>(copy);
+            if (!next) { copy->Release(); return E_OUTOFMEMORY; }
+        }
+        ObjRef<IMFAttributes_> *old;
         {
             tt::ScopedLock l(lock_);
             old = sets_[i];
-            sets_[i] = copy;
+            sets_[i] = next;
         }
-        if (old) old->Release();
+        if (old) old->drop();
         return S_OK;
     }
     HRESULT get(int i, IMFAttributes_ **out)
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        IMFAttributes_ *cur;
+        ObjRef<IMFAttributes_> *cur;
         {
             tt::ScopedLock l(lock_);
             cur = sets_[i];
-            if (cur) cur->AddRef();
+            if (cur) cur->grab();
         }
         if (!cur) return S_OK;
-        HRESULT hr = copy_attributes(cur, out);   /* callers change their copy, not the profile */
-        cur->Release();
+        HRESULT hr = copy_attributes(cur->ptr, out);   /* callers change their copy, not the profile */
+        cur->drop();
         return hr;
     }
 public:
-    ~TranscodeProfile() { for (IMFAttributes_ *a : sets_) if (a) a->Release(); }
+    ~TranscodeProfile() { for (ObjRef<IMFAttributes_> *a : sets_) if (a) a->drop(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTranscodeProfile }); }
     HRESULT WINAPI SetAudioAttributes(IMFAttributes_ *a) override { return set(0, a); }
     HRESULT WINAPI GetAudioAttributes(IMFAttributes_ **a) override { return get(0, a); }
@@ -1953,8 +1959,11 @@ public:
     ~TranscodeSinkActivate() { if (bs_activate_) bs_activate_->drop(); if (profile_) profile_->drop(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IMFTranscodeSinkInfoProvider) { AddRef(); *out = &info_; return S_OK; }
-        return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IMFTranscodeSinkInfoProvider) { AddRef(); *out = &info_; return S_OK; }
+        return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFActivate });
     }
     HRESULT set_file(const WCHAR *path)
     {
@@ -2316,14 +2325,18 @@ public:
     IMFMediaEventQueue_ *should_forward(MediaEventType type)
     {
         int slot = state_slot(type);
-        tt::ScopedLock l(lock_);
-        if (shut_) return nullptr;
-        if (slot >= 0) {
-            if (++counts_[slot] < expected_) return nullptr;
-            counts_[slot] = 0;
+        IMFMediaEventQueue_ *q = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shut_) return nullptr;
+            if (slot >= 0) {
+                if (++counts_[slot] < expected_) return nullptr;
+                counts_[slot] = 0;
+            }
+            q = queue_;   /* immutable for AggregateSource's lifetime */
         }
-        queue_->AddRef();   /* Titania's internal EventQueue */
-        return queue_;
+        if (q) q->AddRef();
+        return q;
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
@@ -2350,12 +2363,9 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (shut_) return MF_E_SHUTDOWN;
-            pd = pd_;
-            pd->AddRef();   /* Titania's internal PresentationDescriptor */
+            pd = pd_;   /* immutable for AggregateSource's lifetime */
         }
-        HRESULT hr = pd->Clone(out);
-        pd->Release();
-        return hr;
+        return pd->Clone(out);
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
     {
@@ -2581,8 +2591,9 @@ public:
             tt::ScopedLock l(lock_);
             for (Entry &e : entries_) if (e.url == u && e.realm == r) { c = e.cred; opts = e.options; break; }
             if (!c) { c = new NetCredential; entries_.push_back({ u, r, c, 0 }); }
-            c->AddRef();
         }
+        /* entries_ never erases while CredentialCache lives, so c stays alive outside lock_ */
+        c->AddRef();
         if (flags & AUTH_LOGGED_ON_USER) c->set_logged_on(true);
         *req = c->requirements(opts);
         *cred = c;
@@ -2596,9 +2607,9 @@ public:
             tt::ScopedLock l(lock_);
             Entry *e = find(cred);
             if (!e) return E_INVALIDARG;
-            if (!good) { bad = e->cred; bad->AddRef(); }
+            if (!good) bad = e->cred;
         }
-        if (bad) { bad->forget(); bad->Release(); }   /* a rejected credential is asked for again */
+        if (bad) bad->forget();   /* a rejected credential is asked for again */
         return S_OK;
     }
     HRESULT WINAPI SetUserOptions(IMFNetCredential_ *cred, DWORD options) override

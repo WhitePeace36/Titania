@@ -17,6 +17,7 @@
 #include "user.h"
 #include "com.h"
 #include "istream.h"
+#include <new>
 #include <vector>
 #include <string.h>
 
@@ -72,7 +73,30 @@ namespace {
 enum { CF_BITMAP_ = 2, CF_METAFILEPICT_ = 3, CF_PALETTE_ = 9, CF_ENHMETAFILE_ = 14 };
 
 pthread_mutex_t clip_lock = PTHREAD_MUTEX_INITIALIZER;
-IDataObject_ *clip_src;            /* the object OleSetClipboard put on the clipboard (a reference) */
+struct ClipBox {
+    LONG refs = 1;
+    IDataObject_ *p;
+    explicit ClipBox(IDataObject_ *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+class ClipRef {
+    ClipBox *b_ = nullptr;
+public:
+    ClipRef() = default;
+    explicit ClipRef(ClipBox *b) : b_(b) {}
+    ClipRef(const ClipRef &) = delete;
+    ClipRef &operator=(const ClipRef &) = delete;
+    ~ClipRef() { if (b_) b_->unpin(); }
+};
+/* Raw ClipBox* so process exit never runs COM Release() from a global destructor. */
+ClipBox *clip_src;                 /* the object OleSetClipboard put on the clipboard (boxed reference) */
 std::vector<FORMATETC_> clip_fmts; /* its formats, as enumerated */
 HWND clip_wnd;                     /* the owner window (thread of the last OleSetClipboard) */
 DWORD clip_wnd_thread;
@@ -171,36 +195,36 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
     U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
     return SetClipboardData_(f.cfFormat, h) != nullptr;
 }
-void release_src_locked(IDataObject_ **out) { *out = clip_src; clip_src = nullptr; clip_fmts.clear(); }
+void release_src_locked(ClipBox **out) { *out = clip_src; clip_src = nullptr; clip_fmts.clear(); }
 
 LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case 0x0305: {                                   /* WM_RENDERFORMAT */
         pthread_mutex_lock(&clip_lock);
-        IDataObject_ *src = clip_src; if (src) src->AddRef();
+        ClipBox *box = clip_src; if (box) box->pin();
         FORMATETC_ f = { (WORD)wp, nullptr, 1, -1, tymed_for((UINT)wp) };
         for (const auto &e : clip_fmts) if (e.cfFormat == (WORD)wp) { f = e; break; }
         pthread_mutex_unlock(&clip_lock);
-        if (src) { render_one(src, f); src->Release(); }
+        if (box) { ClipRef ref(box); render_one(box->p, f); }
         return 0;
     }
     case 0x0306: {                                   /* WM_RENDERALLFORMATS */
         pthread_mutex_lock(&clip_lock);
-        IDataObject_ *src = clip_src; if (src) src->AddRef();
+        ClipBox *box = clip_src; if (box) box->pin();
         std::vector<FORMATETC_> fmts = clip_fmts;
         pthread_mutex_unlock(&clip_lock);
-        if (!src) return 0;
+        if (!box) return 0;
+        ClipRef ref(box);
         U32(OpenClipboard, BOOL (WINAPI *)(HWND));
         U32(CloseClipboard, BOOL (WINAPI *)(void));
-        if (OpenClipboard_(h)) { for (const auto &f : fmts) render_one(src, f); CloseClipboard_(); }
-        src->Release();
+        if (OpenClipboard_(h)) { for (const auto &f : fmts) render_one(box->p, f); CloseClipboard_(); }
         return 0;
     }
     case 0x0307: {                                   /* WM_DESTROYCLIPBOARD: someone else owns it now */
-        IDataObject_ *old;
+        ClipBox *old;
         pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
-        if (old) old->Release();
+        if (old) old->unpin();
         return 0;
     }
     }
@@ -364,9 +388,9 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
     if (!data) {
         HRESULT hr = S_OK;
         if (GetClipboardOwner_() == w && !EmptyClipboard_()) hr = CLIPBRD_E_CANT_EMPTY;
-        IDataObject_ *old;
+        ClipBox *old;
         pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
-        if (old) old->Release();
+        if (old) old->unpin();
         return CloseClipboard_() ? hr : CLIPBRD_E_CANT_CLOSE;
     }
     if (!EmptyClipboard_()) { CloseClipboard_(); return CLIPBRD_E_CANT_EMPTY; }   /* our old object goes in WM_DESTROYCLIPBOARD */
@@ -398,38 +422,40 @@ static WINAPI HRESULT tt_OleSetClipboard(IDataObject_ *data)
         SetClipboardData_(ole_private_format(), priv);
     }
     data->AddRef();
+    ClipBox *box = new (std::nothrow) ClipBox(data);
+    if (!box) { data->Release(); CloseClipboard_(); return E_OUTOFMEMORY; }
     pthread_mutex_lock(&clip_lock);
-    IDataObject_ *old = clip_src;
-    clip_src = data; clip_fmts = fmts;
+    ClipBox *old = clip_src;
+    clip_src = box; clip_fmts = fmts;
     pthread_mutex_unlock(&clip_lock);
-    if (old) old->Release();
+    if (old) old->unpin();
     return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
 }
 static WINAPI HRESULT tt_OleFlushClipboard(void)
 {
     pthread_mutex_lock(&clip_lock);
-    IDataObject_ *src = clip_src; if (src) src->AddRef();
+    ClipBox *box = clip_src; if (box) box->pin();
     std::vector<FORMATETC_> fmts = clip_fmts;
     HWND w = clip_wnd;
     pthread_mutex_unlock(&clip_lock);
-    if (!src) return S_OK;
+    if (!box) return S_OK;
+    ClipRef ref(box);
     U32(OpenClipboard, BOOL (WINAPI *)(HWND));
     U32(CloseClipboard, BOOL (WINAPI *)(void));
-    if (!OpenClipboard_(w)) { src->Release(); return CLIPBRD_E_CANT_OPEN; }
-    for (const auto &f : fmts) render_one(src, f);
-    IDataObject_ *old;
+    if (!OpenClipboard_(w)) return CLIPBRD_E_CANT_OPEN;
+    for (const auto &f : fmts) render_one(box->p, f);
+    ClipBox *old;
     pthread_mutex_lock(&clip_lock);
-    if (clip_src == src) release_src_locked(&old); else old = nullptr;
+    if (clip_src == box) release_src_locked(&old); else old = nullptr;
     pthread_mutex_unlock(&clip_lock);
-    if (old) old->Release();
-    src->Release();
+    if (old) old->unpin();
     return CloseClipboard_() ? S_OK : CLIPBRD_E_CANT_CLOSE;
 }
 static WINAPI HRESULT tt_OleIsCurrentClipboard(IDataObject_ *data)
 {
     if (!data) return S_FALSE;
     pthread_mutex_lock(&clip_lock);
-    bool cur = clip_src == data;
+    bool cur = clip_src && clip_src->p == data;
     HWND w = clip_wnd;
     pthread_mutex_unlock(&clip_lock);
     U32(GetClipboardOwner, HWND (WINAPI *)(void));

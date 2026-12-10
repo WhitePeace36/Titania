@@ -472,8 +472,10 @@ struct SwapChain final : IDXGISwapChain4_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDXGIObject || iid == IID_IDXGIDeviceSubObject || iid == IID_IDXGISwapChain || iid == IID_IDXGISwapChain1
-            || iid == IID_IDXGISwapChain2 || iid == IID_IDXGISwapChain3 || iid == IID_IDXGISwapChain4 || iid == IID_tt_dcomp_swapchain) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = NULL; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IDXGIObject || *piid == IID_IDXGIDeviceSubObject || *piid == IID_IDXGISwapChain || *piid == IID_IDXGISwapChain1
+            || *piid == IID_IDXGISwapChain2 || *piid == IID_IDXGISwapChain3 || *piid == IID_IDXGISwapChain4 || *piid == IID_tt_dcomp_swapchain) {
             AddRef(); *out = static_cast<IDXGISwapChain4_ *>(this); return S_OK;
         }
         *out = NULL;
@@ -973,8 +975,11 @@ struct Surface final : Obj<IDCompVirtualSurface> {
     void destroy() override { rel(tex); rel(d3d); delete this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!virt && iid == IID_IDCompositionVirtualSurface) { if (out) *out = NULL; return out ? E_NOINTERFACE : E_POINTER; }
-        return answer(iid, out, { &IID_IDCompositionSurface, &IID_IDCompositionVirtualSurface });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = NULL; return E_POINTER; }
+        if (!virt && *piid == IID_IDCompositionVirtualSurface) { *out = NULL; return E_NOINTERFACE; }
+        return answer(*piid, out, { &IID_IDCompositionSurface, &IID_IDCompositionVirtualSurface });
     }
     HRESULT WINAPI BeginDraw(const RECT *r, const GUID &iid, void **out, POINT *offset) override
     {

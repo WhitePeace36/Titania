@@ -28,12 +28,14 @@ inline bool is_intres(const void *p) { return (ULONG_PTR)p >> 16 == 0; }
 /* SHRegisterClass: registers the class unless the instance already has it (TRUE then) */
 static WINAPI DWORD tt_SHRegisterClassA(WNDCLASS_ *wc)
 {
+    if (!wc) return FALSE;
     WNDCLASS_ old;
     if (U32(GetClassInfoA, BOOL, HINSTANCE, const char *, WNDCLASS_ *)(wc->inst, (const char *)wc->name, &old)) return TRUE;
     return U32(RegisterClassA, WORD, const WNDCLASS_ *)(wc);
 }
 static WINAPI DWORD tt_SHRegisterClassW(WNDCLASS_ *wc)
 {
+    if (!wc) return FALSE;
     WNDCLASS_ old;
     if (U32(GetClassInfoW, BOOL, HINSTANCE, const WCHAR *, WNDCLASS_ *)(wc->inst, (const WCHAR *)wc->name, &old)) return TRUE;
     return U32(RegisterClassW, WORD, const WNDCLASS_ *)(wc);

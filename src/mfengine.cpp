@@ -308,7 +308,7 @@ public:
     DWORD worker_tid_ = 0;
     std::u16string url_;
     bool have_url_ = false;
-    IMFByteStream_ *bytes_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFByteStream_> *bytes_ = nullptr;
     USHORT net_ = NET_EMPTY, ready_ = READY_NOTHING, err_code_ = ERR_NOERROR;
     HRESULT err_ext_ = S_OK;
     DWORD preload_ = 0;
@@ -327,9 +327,9 @@ public:
     unsigned gen_ = 0;           /* bumped by every load: events of older sessions are dropped */
     std::deque<Cmd> cmds_;
     /* the playback graph (worker thread) */
-    IMFMediaSession_ *session_ = nullptr;
-    IMFMediaSource_ *source_ = nullptr;
-    IMFPresentationDescriptor_ *pd_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFMediaSession_> *session_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFMediaSource_> *source_ = nullptr;
+    tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd_ = nullptr;
     IMFPresentationClock_ *clock_ = nullptr;
     IMFSimpleAudioVolume_ *vol_ = nullptr;
     IMFRateControl_ *ratectl_ = nullptr;
@@ -386,7 +386,7 @@ public:
         for (FrameBuf *b : spare_) delete b;
         if (notify_) notify_->Release();
         if (dxgi_) dxgi_->Release();
-        if (bytes_) bytes_->Release();
+        if (bytes_) bytes_->drop();
         tt_mf_ifaces::delete_timed_text_state(tt_state_);
         tt_mf_ifaces::delete_engine_ext_state(ext_state_);
     }
@@ -493,7 +493,10 @@ public:
     }
     void teardown()
     {
-        IMFMediaSession_ *s; IMFMediaSource_ *src; IMFPresentationDescriptor_ *pd; IMFPresentationClock_ *clk;
+        tt_mf_ifaces::ComRef<IMFMediaSession_> *s;
+        tt_mf_ifaces::ComRef<IMFMediaSource_> *src;
+        tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd;
+        IMFPresentationClock_ *clk;
         IMFSimpleAudioVolume_ *v; IMFRateControl_ *rc;
         {
             tt::ScopedLock l(lock_);
@@ -504,9 +507,9 @@ public:
         if (v) v->Release();
         if (rc) rc->Release();
         if (clk) clk->Release();
-        if (s) { s->Shutdown(); s->Release(); }
-        if (src) { src->Shutdown(); src->Release(); }
-        if (pd) pd->Release();
+        if (s) { s->ptr->Shutdown(); s->drop(); }
+        if (src) { src->ptr->Shutdown(); src->drop(); }
+        if (pd) pd->drop();
     }
     void unload()
     {
@@ -646,11 +649,11 @@ public:
 
     void load(unsigned gen)
     {
-        std::u16string url; IMFByteStream_ *bs; bool had;
+        std::u16string url; tt_mf_ifaces::ComRef<IMFByteStream_> *bs = nullptr; bool had;
         {
             tt::ScopedLock l(lock_);
             if (gen != gen_ || shutdown_) return;
-            url = url_; bs = bytes_; if (bs) bs->AddRef();
+            url = url_; bs = bytes_; if (bs) bs->grab();
             had = loaded_ || ready_ != READY_NOTHING;
         }
         teardown();
@@ -662,18 +665,20 @@ public:
         clear_frame();
         if (had) notify(EV_EMPTIED);
         notify(EV_LOADSTART);
-        HRESULT hr = probe(url, bs, mode_ == MODE_FRAME_SERVER);
-        if (hr < 0) { if (bs) bs->Release(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
+        HRESULT hr = probe(url, bs ? bs->ptr : nullptr, mode_ == MODE_FRAME_SERVER);
+        if (hr < 0) { if (bs) bs->drop(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
+        bool stale = false;
         {
             tt::ScopedLock l(lock_);
-            if (gen != gen_) { if (bs) bs->Release(); return; }
-            ready_ = READY_METADATA;
+            if (gen != gen_) { stale = true; }
+            else ready_ = READY_METADATA;
         }
+        if (stale) { if (bs) bs->drop(); return; }
         notify(EV_DURATIONCHANGE);
         notify(EV_LOADEDMETADATA);
         if (has_video_) notify(EV_FORMATCHANGE);
-        hr = open_session(url, bs, gen);
-        if (bs) bs->Release();
+        hr = open_session(url, bs ? bs->ptr : nullptr, gen);
+        if (bs) bs->drop();
         if (hr < 0) { teardown(); fail(ERR_SRC_NOT_SUPPORTED, hr); return; }
         bool frame, play;
         {
@@ -717,21 +722,31 @@ public:
         IMFPresentationDescriptor_ *pd = nullptr;
         hr = src->CreatePresentationDescriptor(&pd);
         if (hr < 0) { src->Shutdown(); src->Release(); return hr; }
+        auto *src_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFMediaSource_>(src, false);
+        auto *pd_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFPresentationDescriptor_>(pd, false);
+        if (!src_ref || !pd_ref) {
+            if (src_ref) { src_ref->ptr->Shutdown(); src_ref->drop(); } else { src->Shutdown(); src->Release(); }
+            if (pd_ref) pd_ref->drop(); else pd->Release();
+            return E_OUTOFMEMORY;
+        }
         {
             tt::ScopedLock l(lock_);
-            source_ = src; pd_ = pd;
+            source_ = src_ref; pd_ = pd_ref;
         }
         return build_graph(gen);
     }
     /* the topology for the selected streams (the first audio and video stream by default) and a session */
     HRESULT build_graph(unsigned gen)
     {
-        IMFMediaSource_ *src; IMFPresentationDescriptor_ *pd; Mode mode; HWND hwnd; bool vid_ok;
+        tt_mf_ifaces::ComRef<IMFMediaSource_> *src_ref; tt_mf_ifaces::ComRef<IMFPresentationDescriptor_> *pd_ref;
+        Mode mode; HWND hwnd; bool vid_ok;
         {
             tt::ScopedLock l(lock_);
-            src = source_; pd = pd_; mode = mode_; hwnd = hwnd_; vid_ok = !(flags_ & CREATE_AUDIOONLY);
-            src->AddRef(); pd->AddRef();
+            src_ref = source_; pd_ref = pd_; mode = mode_; hwnd = hwnd_; vid_ok = !(flags_ & CREATE_AUDIOONLY);
+            src_ref->grab(); pd_ref->grab();
         }
+        IMFMediaSource_ *src = src_ref->ptr;
+        IMFPresentationDescriptor_ *pd = pd_ref->ptr;
         IMFTopology_ *topo = nullptr;
         HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFTopology_ **)>("mf", "MFCreateTopology")(&topo);
         DWORD n = 0;
@@ -789,15 +804,17 @@ public:
         IMFClock_ *clk = nullptr; IMFPresentationClock_ *pc = nullptr;
         if (hr >= 0 && s->GetClock(&clk) >= 0) { clk->QueryInterface(IID_IMFPresentationClock, (void **)&pc); clk->Release(); }
         if (topo) topo->Release();
-        src->Release(); pd->Release();
+        src_ref->drop(); pd_ref->drop();
         if (hr < 0) { if (s) { s->Shutdown(); s->Release(); } if (pc) pc->Release(); return hr; }
+        auto *s_ref = new (std::nothrow) tt_mf_ifaces::ComRef<IMFMediaSession_>(s, false);
+        if (!s_ref) { s->Shutdown(); s->Release(); if (pc) pc->Release(); return E_OUTOFMEMORY; }
         tt::ScopedLock l(lock_);
-        session_ = s; clock_ = pc; ss_ = SS_STOPPED;
+        session_ = s_ref; clock_ = pc; ss_ = SS_STOPPED;
         return S_OK;
     }
     void apply_streams()
     {
-        IMFMediaSession_ *s; bool was_playing; unsigned gen;
+        tt_mf_ifaces::ComRef<IMFMediaSession_> *s; bool was_playing; unsigned gen;
         IMFPresentationClock_ *old_clock = nullptr;
         IMFSimpleAudioVolume_ *old_vol = nullptr;
         IMFRateControl_ *old_ratectl = nullptr;
@@ -814,7 +831,7 @@ public:
         if (old_clock) old_clock->Release();
         if (old_vol) old_vol->Release();
         if (old_ratectl) old_ratectl->Release();
-        if (s) { s->Shutdown(); s->Release(); }
+        if (s) { s->ptr->Shutdown(); s->drop(); }
         if (build_graph(gen) < 0) { fail(ERR_DECODE, MF_E_TOPO_UNSUPPORTED); return; }
         if (was_playing) start_session(true);
     }
@@ -828,7 +845,7 @@ public:
         resume_at_pos_ = false;
         want_playing_ = true;
         ss_ = SS_RUNNING;
-        session_->Start(&GUID_NULL_, &pv);
+        session_->ptr->Start(&GUID_NULL_, &pv);
     }
     void do_play()
     {
@@ -865,7 +882,7 @@ public:
         if (clock_ && !want_playing_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
         playing_ = false; want_playing_ = false;
         ss_ = SS_PAUSED;
-        session_->Pause();
+        session_->ptr->Pause();
     }
     void do_seek(LONGLONG pos)
     {
@@ -877,7 +894,7 @@ public:
         if (playing_ || (!paused_ && ss_ == SS_RUNNING)) {
             seeking_ = true;
             ss_ = SS_RUNNING;
-            session_->Start(&GUID_NULL_, &pv);
+            session_->ptr->Start(&GUID_NULL_, &pv);
             return;
         }
         /* paused: run the session just long enough to present the frame at the new position (muted) */
@@ -889,7 +906,7 @@ public:
         l.unlock();
         apply_volume();
         tt::ScopedLock l2(lock_);
-        if (session_) session_->Start(&GUID_NULL_, &pv);
+        if (session_) session_->ptr->Start(&GUID_NULL_, &pv);
     }
 
     void session_event(IMFMediaEvent_ *ev)
@@ -908,20 +925,23 @@ public:
             UINT st = 0;
             ev->GetUINT32(MF_EVENT_TOPOLOGY_STATUS, &st);
             if (st != MF_TOPOSTATUS_READY) break;
-            IMFMediaSession_ *s;
-            { tt::ScopedLock l(lock_); s = session_; if (s) s->AddRef(); }
+            tt_mf_ifaces::ComRef<IMFMediaSession_> *s;
+            { tt::ScopedLock l(lock_); s = session_; if (s) s->grab(); }
             if (!s) break;
             auto get_service = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService");
             IMFSimpleAudioVolume_ *v = nullptr; IMFRateControl_ *rc = nullptr;
-            get_service(s, MR_POLICY_VOLUME_SERVICE, IID_IMFSimpleAudioVolume, (void **)&v);
-            get_service(s, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
-            s->Release();
+            get_service(s->ptr, MR_POLICY_VOLUME_SERVICE, IID_IMFSimpleAudioVolume, (void **)&v);
+            get_service(s->ptr, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
+            s->drop();
+            IMFSimpleAudioVolume_ *old_v = nullptr;
+            IMFRateControl_ *old_rc = nullptr;
             {
                 tt::ScopedLock l(lock_);
-                if (vol_) vol_->Release();
-                if (ratectl_) ratectl_->Release();
+                old_v = vol_; old_rc = ratectl_;
                 vol_ = v; ratectl_ = rc;
             }
+            if (old_v) old_v->Release();
+            if (old_rc) old_rc->Release();
             apply_volume();
             bool r1;
             { tt::ScopedLock l(lock_); r1 = rate_ != 1.0; }
@@ -963,7 +983,7 @@ public:
                 pos_ = 0; seeking_ = true;
                 PROPVARIANT pv; memset(&pv, 0, sizeof pv);
                 pv.vt = VT_I8; pv.hVal = 0;
-                if (session_) { ss_ = SS_RUNNING; session_->Start(&GUID_NULL_, &pv); }
+                if (session_) { ss_ = SS_RUNNING; session_->ptr->Start(&GUID_NULL_, &pv); }
                 break;
             }
             {
@@ -995,7 +1015,7 @@ public:
             step = step_; step_ = false;
             resume_at_pos_ = timeout && !scrub_done_;   /* the clock ran on past the target */
             if (ended) ss_ = SS_STOPPED;   /* the session stopped itself; a Pause now would fail */
-            else if (session_ && ss_ == SS_RUNNING) { ss_ = SS_PAUSED; session_->Pause(); }
+            else if (session_ && ss_ == SS_RUNNING) { ss_ = SS_PAUSED; session_->ptr->Pause(); }
         }
         apply_volume();
         if (step) notify(EV_FRAMESTEPCOMPLETED);
@@ -1005,19 +1025,20 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown || iid == IID_IMFMediaEngine || iid == IID_IMFMediaEngineEx) { AddRef(); *out = this; return S_OK; }
-        if (iid == tt_mf_ifaces::IID_IMFTimedText) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IMFMediaEngine || *piid == IID_IMFMediaEngineEx) { AddRef(); *out = this; return S_OK; }
+        if (*piid == tt_mf_ifaces::IID_IMFTimedText) {
             tt::ScopedLock l(ext_lock_);
             if (!tt_state_) tt_state_ = tt_mf_ifaces::new_timed_text_state(this);
-            return tt_mf_ifaces::qi_timed_text(tt_state_, iid, out);
+            return tt_mf_ifaces::qi_timed_text(tt_state_, *piid, out);
         }
-        if (iid == tt_mf_ifaces::IID_IMFMediaEngineExtension ||
-            iid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements ||
-            iid == tt_mf_ifaces::IID_IMFMediaEngineAudioEndpointId) {
+        if (*piid == tt_mf_ifaces::IID_IMFMediaEngineExtension ||
+            *piid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements ||
+            *piid == tt_mf_ifaces::IID_IMFMediaEngineAudioEndpointId) {
             tt::ScopedLock l(ext_lock_);
             if (!ext_state_) ext_state_ = tt_mf_ifaces::new_engine_ext_state(this);
-            return tt_mf_ifaces::qi_engine_ext(ext_state_, iid, out);
+            return tt_mf_ifaces::qi_engine_ext(ext_state_, *piid, out);
         }
         *out = nullptr;
         return E_NOINTERFACE;
@@ -1071,15 +1092,20 @@ public:
     }
     HRESULT set_source(const WCHAR *url, IMFByteStream_ *bs)
     {
-        if (bs) bs->AddRef();
-        IMFByteStream_ *drop = nullptr;
+        tt_mf_ifaces::ComRef<IMFByteStream_> *next = nullptr;
+        if (bs) {
+            bs->AddRef();
+            next = new (std::nothrow) tt_mf_ifaces::ComRef<IMFByteStream_>(bs, false);
+            if (!next) { bs->Release(); return E_OUTOFMEMORY; }
+        }
+        tt_mf_ifaces::ComRef<IMFByteStream_> *drop = nullptr;
         HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock_);
-            if (shutdown_) { drop = bs; res = MF_E_SHUTDOWN; }
+            if (shutdown_) { drop = next; res = MF_E_SHUTDOWN; }
             else {
                 drop = bytes_;
-                bytes_ = bs;
+                bytes_ = next;
                 have_url_ = url || bs;
                 url_ = url ? std::u16string((const char16_t *)url) : std::u16string();
                 net_ = have_url_ ? NET_LOADING : NET_EMPTY;
@@ -1088,7 +1114,7 @@ public:
                 pthread_cond_broadcast(&cond_);
             }
         }
-        if (drop) drop->Release();
+        if (drop) drop->drop();
         return res;
     }
     HRESULT WINAPI SetSource(BSTR url) override { return set_source(url, nullptr); }
@@ -1771,16 +1797,16 @@ public:
     }
     HRESULT WINAPI UpdateVideoStream(const MFVideoNormalizedRect_ *src, const RECT *dst, const MFARGB_ *) override
     {
-        IMFMediaSession_ *s;
+        tt_mf_ifaces::ComRef<IMFMediaSession_> *s;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (mode_ != MODE_RENDERING || !session_) return S_OK;
-            s = session_; s->AddRef();
+            s = session_; s->grab();
         }
         IMFVideoDisplayControl_ *dc = nullptr;
-        HRESULT hr = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService")(s, MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&dc);
-        s->Release();
+        HRESULT hr = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService")(s->ptr, MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&dc);
+        s->drop();
         if (hr < 0) return S_OK;   /* the renderer is not up yet */
         hr = dc->SetVideoPosition(src, dst);
         dc->Release();
@@ -1827,7 +1853,7 @@ public:
         if (shutdown_) return MF_E_SHUTDOWN;
         if (not_loaded()) return E_FAIL;
         if (!v) return E_POINTER;
-        return pd_->GetItem(key, v);
+        return pd_->ptr->GetItem(key, v);
     }
     HRESULT WINAPI GetNumberOfStreams(DWORD *n) override
     {
@@ -1835,17 +1861,17 @@ public:
         if (shutdown_) return MF_E_SHUTDOWN;
         if (not_loaded()) return E_FAIL;
         if (!n) return E_POINTER;
-        return pd_->GetStreamDescriptorCount(n);
+        return pd_->ptr->GetStreamDescriptorCount(n);
     }
     HRESULT stream(DWORD i, IMFStreamDescriptor_ **sd, BOOL *sel)
     {
         if (shutdown_) return MF_E_SHUTDOWN;
         if (not_loaded()) return E_FAIL;
         DWORD n = 0;
-        pd_->GetStreamDescriptorCount(&n);
+        pd_->ptr->GetStreamDescriptorCount(&n);
         if (i >= n) return E_INVALIDARG;
         BOOL s = FALSE;
-        HRESULT hr = pd_->GetStreamDescriptorByIndex(i, &s, sd);
+        HRESULT hr = pd_->ptr->GetStreamDescriptorByIndex(i, &s, sd);
         if (sel) *sel = s;
         return hr;
     }
@@ -1883,7 +1909,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             hr = stream(i, &sd, nullptr);
-            if (hr >= 0) hr = enabled ? pd_->SelectStream(i) : pd_->DeselectStream(i);
+            if (hr >= 0) hr = enabled ? pd_->ptr->SelectStream(i) : pd_->ptr->DeselectStream(i);
         }
         if (sd) sd->Release();
         return hr;
@@ -1989,14 +2015,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == tt_mf_ifaces::IID_IMFMediaEngineClassFactory2) { AddRef(); *out = &cf2_; return S_OK; }
-        if (iid == tt_mf_ifaces::IID_IMFMediaEngineExtension || iid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == tt_mf_ifaces::IID_IMFMediaEngineClassFactory2) { AddRef(); *out = &cf2_; return S_OK; }
+        if (*piid == tt_mf_ifaces::IID_IMFMediaEngineExtension || *piid == tt_mf_ifaces::IID_IMFMediaEngineSrcElements) {
             tt::ScopedLock l(ext_lock_);
             if (!ext_state_) ext_state_ = tt_mf_ifaces::new_engine_ext_state(this);
-            return tt_mf_ifaces::qi_engine_ext(ext_state_, iid, out);
+            return tt_mf_ifaces::qi_engine_ext(ext_state_, *piid, out);
         }
-        return qi(iid, out, { &IID_IMFMediaEngineClassFactory, &IID_IMFMediaEngineClassFactoryEx });
+        return qi(*piid, out, { &IID_IMFMediaEngineClassFactory, &IID_IMFMediaEngineClassFactoryEx });
     }
     HRESULT WINAPI CreateInstance(DWORD flags, IMFAttributes_ *attrs, IMFMediaEngine_ **out) override
     {

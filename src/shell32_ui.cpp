@@ -1185,7 +1185,16 @@ public:
 
 /* ---- PropSheetExtArray backing struct & handle registry ---- */
 struct PropSheetExtArrayImpl {
+    LONG refs = 1;
     std::vector<IShellPropSheetExt_u32 *> handlers;
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            for (auto *ext : handlers) if (ext) ext->Release();
+            delete this;
+        }
+    }
 };
 pthread_mutex_t psxa_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<PropSheetExtArrayImpl *> psxa_live;
@@ -1777,42 +1786,38 @@ static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSub
 static WINAPI UINT tt_SHAddFromPropSheetExtArray(HANDLE hpsxa, void *lpfnAddPage, LPARAM lParam)
 {
     if (!hpsxa || !lpfnAddPage) return 0;
-    std::vector<IShellPropSheetExt_u32 *> snap;
+    PropSheetExtArrayImpl *arr = nullptr;
     {
         tt::ScopedLock l(psxa_lock);
-        auto *arr = (PropSheetExtArrayImpl *)hpsxa;
-        if (psxa_live.find(arr) == psxa_live.end()) return 0;
-        snap = arr->handlers;
-        for (auto *ext : snap) if (ext) ext->AddRef();
+        auto *cand = (PropSheetExtArrayImpl *)hpsxa;
+        if (psxa_live.find(cand) == psxa_live.end()) return 0;
+        arr = cand;
+        arr->pin();
     }
     UINT added = 0;
-    for (auto *ext : snap) {
-        if (ext) {
-            if (ext->AddPages(lpfnAddPage, lParam) >= 0) added++;
-            ext->Release();
-        }
+    for (auto *ext : arr->handlers) {
+        if (ext && ext->AddPages(lpfnAddPage, lParam) >= 0) added++;
     }
+    arr->unpin();
     return added;
 }
 
 static WINAPI UINT tt_SHReplaceFromPropSheetExtArray(HANDLE hpsxa, UINT uPageID, void *lpfnReplaceWith, LPARAM lParam)
 {
     if (!hpsxa || !lpfnReplaceWith) return 0;
-    std::vector<IShellPropSheetExt_u32 *> snap;
+    PropSheetExtArrayImpl *arr = nullptr;
     {
         tt::ScopedLock l(psxa_lock);
-        auto *arr = (PropSheetExtArrayImpl *)hpsxa;
-        if (psxa_live.find(arr) == psxa_live.end()) return 0;
-        snap = arr->handlers;
-        for (auto *ext : snap) if (ext) ext->AddRef();
+        auto *cand = (PropSheetExtArrayImpl *)hpsxa;
+        if (psxa_live.find(cand) == psxa_live.end()) return 0;
+        arr = cand;
+        arr->pin();
     }
     UINT count = 0;
-    for (auto *ext : snap) {
-        if (ext) {
-            if (ext->ReplacePage(uPageID, lpfnReplaceWith, lParam) >= 0) count++;
-            ext->Release();
-        }
+    for (auto *ext : arr->handlers) {
+        if (ext && ext->ReplacePage(uPageID, lpfnReplaceWith, lParam) >= 0) count++;
     }
+    arr->unpin();
     return count;
 }
 
@@ -1827,8 +1832,7 @@ static WINAPI void tt_SHDestroyPropSheetExtArray(HANDLE hpsxa)
         arr = *it;
         psxa_live.erase(it);
     }
-    for (auto *ext : arr->handlers) if (ext) ext->Release();
-    delete arr;
+    arr->unpin();
 }
 
 /* ------------------------------------------------------------------ SHAssocEnumHandlers* */
