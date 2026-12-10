@@ -24,6 +24,8 @@
 #include <time.h>
 #include <unistd.h>
 
+bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no recursive delete empties ($HOME, the host's /, ...) */
+
 namespace cli {
 namespace {
 
@@ -1078,6 +1080,7 @@ int b_md(const ws &rest, const IO &io)
  * so the tree's links cannot lead the delete outside it */
 bool remove_tree(const ws &d)
 {
+    if (tt_host_protected(W(d))) return false;
     bool ok = true;
     for (const FindData &f : find(d + u"\\*")) {
         ws p = d + u"\\" + ws((const char16_t *)f.name);
@@ -1099,12 +1102,14 @@ int b_rd(const ws &rest, const IO &io)
     }
     if (dirs.empty()) return syntax_error(io);
     int rc = 0;
-    for (const ws &d : dirs) {
+    for (const ws &a : dirs) {
+        /* one full path for every step; nothing but blanks and dots ("%UNSET%", " ", "...") would be the current directory */
+        ws d = a == u"." || a == u".." || a.find_first_not_of(u" .") != ws::npos ? full_path(a) : ws();
         if (!is_dir(d)) { fail(io, exists(d) ? u"The directory name is invalid.\n" : u"The system cannot find the file specified.\n"); rc = 2; continue; }
         if (s) {
-            if (!q && !confirm(io, d + u", Are you sure (Y/N)? ")) continue;
+            if (!q && !confirm(io, a + u", Are you sure (Y/N)? ")) continue;
             bool link = attrs(d) & 0x400;   /* rd /s on a directory symlink: the link only, as Windows */
-            if (!(link ? RemoveDirectoryW_()(W(d)) != 0 : remove_tree(full_path(d)))) { fail(io, u"Access is denied.\n"); rc = 5; }
+            if (!(link ? RemoveDirectoryW_()(W(d)) != 0 : remove_tree(d))) { fail(io, u"Access is denied.\n"); rc = 5; }
         } else if (!RemoveDirectoryW_()(W(d))) {
             DWORD e = GetLastError_()();
             fail(io, e == 145 ? u"The directory is not empty.\n" : u"Access is denied.\n");
@@ -1117,6 +1122,7 @@ int b_rd(const ws &rest, const IO &io)
 /* del: files matching each name (a directory: its files), /s in subdirectories too */
 int del_in(const ws &dir, const ws &pat, bool sub, bool force, bool quiet, const IO &io, int &deleted)
 {
+    if ((sub || pat.find_first_not_of(u"*?.") == ws::npos) && tt_host_protected(W(dir))) { fail(io, u"Access is denied - " + dir + u"\n"); return 0; }
     for (const FindData &f : find(dir + pat)) {
         if (f.attr & 0x10) continue;
         ws p = dir + ws((const char16_t *)f.name);
@@ -1144,6 +1150,7 @@ int b_del(const ws &rest, const IO &io)
     }
     if (names.empty()) return syntax_error(io);
     for (ws n : names) {
+        if (n.find_first_not_of(u' ') == ws::npos) { fail(io, u"Could Not Find " + n + u"\n"); continue; }   /* not the current directory */
         ws full = full_path(n), dir, pat;
         if (is_dir(full)) { dir = full + u"\\"; pat = u"*"; }
         else { dir = dir_of(full); pat = full.substr(dir.size()); }
@@ -1194,6 +1201,7 @@ int b_copy(const ws &rest, const IO &io, bool batch, bool move)
         ws full = full_path(s);
         if (has_wild(full) || is_dir(full)) {
             ws dir = is_dir(full) ? full + u"\\" : dir_of(full), pat = is_dir(full) ? ws(u"*") : full.substr(dir_of(full).size());
+            if (move && pat.find_first_not_of(u"*?.") == ws::npos && tt_host_protected(W(dir))) { fail(io, u"Access is denied.\n"); return 1; }
             for (const FindData &f : find(dir + pat)) if (!(f.attr & 0x10) || move) files.push_back(dir + ws((const char16_t *)f.name));
         } else if (exists(full)) files.push_back(full);
     }

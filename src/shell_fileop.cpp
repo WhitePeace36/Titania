@@ -21,6 +21,7 @@
 
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 extern bool tt_drive_root_path(const char *u);   /* file_path.cpp */
+extern bool tt_prefix_link(const char *u);       /* file_path.cpp */
 
 /* ------------------------------------------------------------------ CharPrev / CharNextEx */
 
@@ -395,6 +396,30 @@ static bool walk_refused(const op_state &o, const std::string &u)
 }
 enum { ANS_YES, ANS_NO, ANS_CANCEL };
 /* test hook (TITANIA_TEST_HOOKS=1): the process variable TITANIA_TEST_FILEOP_ANSWERS answers the next prompts, one
+} // namespace fileop
+/* dir (a Windows path, a folder) is one no recursive or "*" delete empties, whoever asks for it (SHFileOperation, cmd's
+ * rd /s and del, DelNode, scrrun): the host's /, a folder directly in it, $HOME, what contains it, a mount point, the
+ * root of a drive but C: ("rd /s %UNSET%\" on the user's own disk), a profile folder linked out of the prefix
+ * (users\x\Documents -> $HOME/Documents: no reparse point to a walk). What lies in them goes by its own name. */
+bool tt_host_protected(const WCHAR *dir)
+{
+    using namespace fileop;
+    static const std::vector<std::pair<dev_t, ino_t>> guard = guard_ids();
+    static const std::string c_root = canon(ux(u"C:\\"), false), prefix = canon(tt_prefix ? tt_prefix : "", false) + "/";
+    std::string u = ux(S((const char16_t *)dir));
+    if (u.empty()) return true;
+    char *rp = realpath(u.c_str(), nullptr);
+    if (!rp) return errno != ENOENT && errno != ENOTDIR;
+    std::string c = rp;
+    free(rp);
+    struct stat st;
+    if (stat(c.c_str(), &st)) return true;
+    for (auto &g : guard) if (g.first == st.st_dev && g.second == st.st_ino) return true;
+    if (c == c_root) return false;
+    if (c.find('/', 1) == std::string::npos || mount_root(c) || tt_drive_root_path(u.c_str())) return true;
+    return !lstat(u.c_str(), &st) && S_ISLNK(st.st_mode) && tt_prefix_link(u.c_str()) && c.compare(0, prefix.size(), prefix);
+}
+namespace fileop {
  * letter each ('y' Yes, 'n' No, else Cancel), instead of a message box; the letters left stay in the variable */
 static int test_answer()
 {
@@ -855,6 +880,7 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
     }
     find_data fd;
     HANDLE h = K().FindFirstFileW(W(p), &fd);
+        if (leaf(p).find_first_not_of(u"*?.") == ws::npos && tt_host_protected(W(d))) return ERROR_ACCESS_DENIED;   /* everything in it */
     if (h == INVALID_HANDLE_VALUE) return 0;
     do {
         ws n((const char16_t *)fd.name);

@@ -796,10 +796,10 @@ bool tt_drive_root_path(const char *u)
 /* a directory link the prefix layout owns, which Windows has as a plain folder: a drive root, and the user profile
  * links Wine-made prefixes have (users/<user>/Documents, Desktop, AppData, ... -> $HOME/..., Lutris' users/<login>
  * -> steamuser), entries directly under drive_c/users or drive_c/users/<x>. Old games compare their save folder's
- * attributes with FILE_ATTRIBUTE_DIRECTORY exactly. Trade-off: a recursive delete (rd /s) of such a folder enters it
- * and empties the linked host folder, the data the program sees as that folder anyway. Decided by the path only, and
+ * attributes with FILE_ATTRIBUTE_DIRECTORY exactly. Trade-off: a program's own recursive delete of such a folder enters
+ * it and empties the linked host folder (Titania's deletes do not: tt_host_protected). Decided by the path only, and
  * only called for links. */
-static bool prefix_link(const char *u)
+bool tt_prefix_link(const char *u)
 {
     if (tt_drive_root_path(u)) return true;
     const char *r = in_prefix(u);
@@ -834,7 +834,7 @@ int tt_link_kind(const char *path, struct stat *st, struct timespec *birth)
     if (birth) *birth = bt;
     if (!S_ISDIR(t.st_mode)) return TT_LINK_FILE;
     const char *b = strrchr(path, '/');
-    return case_alias_target(path, b ? b + 1 : path) || prefix_link(path) ? TT_LINK_PLAIN : TT_LINK_DIR;
+    return case_alias_target(path, b ? b + 1 : path) || tt_prefix_link(path) ? TT_LINK_PLAIN : TT_LINK_DIR;
 }
 /* the attributes a link of that kind adds: REPARSE_POINT for directory and dangling links */
 static inline DWORD link_reparse(int kind) { return kind == TT_LINK_DIR || kind == TT_LINK_DANGLING ? 0x400 : 0; }

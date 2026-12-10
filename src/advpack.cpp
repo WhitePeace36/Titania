@@ -28,6 +28,8 @@
 #include <unordered_map>
 #include <vector>
 
+bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no recursive delete empties ($HOME, the host's /, ...) */
+
 using msi::api;
 using msi::ansi_to_u16;
 using msi::u16_to_ansi;
@@ -829,6 +831,7 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
             if (is_root && (flags & ADN_DONT_DEL_DIR)) return HR_S_OK;
             return rem_dir(wc(path)) ? HR_S_OK : HR_E_FAIL;
         }
+        if (tt_host_protected(wc(path))) return HR_E_FAIL;
         if (!(flags & ADN_DEL_IF_EMPTY)) {
             ustr pattern = join_path(path, u"*");
             WIN32_FIND_DATAW_ fd = {};
