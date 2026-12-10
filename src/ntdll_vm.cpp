@@ -433,13 +433,13 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
                 tt_virtual_free(r, 0, 0x8000 /* MEM_RELEASE */); r = NULL;
             } else if (!r && va_err != ERROR_INVALID_ADDRESS) break;   /* not a lost race */
         }
-        if (!r) return ST_NO_MEMORY;
     } else r = tt_virtual_alloc(want ? (void *)start : NULL, n, type, prot, &va_err);
     /* a given address that cannot be had: taken (also when only its 64 KiB unit is), or not reserved for a commit.
      * Bug: every failure at an address read as that conflict, a commit the system has no memory for too. */
     if (!r) {
         if (va_err == ERROR_INVALID_ADDRESS) return want ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
         if (va_err == 50 /* ERROR_NOT_SUPPORTED */) return ST_NOT_SUPPORTED;
+        if (va_err == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
         if (va_err == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
         return ST_NO_MEMORY;
     }

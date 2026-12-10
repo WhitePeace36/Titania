@@ -704,7 +704,8 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
     }
     case 149:
     case 163:
-        if (qlen) return ST_INVALID_PARAMETER;
+        /* Windows ExpQuerySystemInformation ignores InputBuffer/InputBufferLength (after probing) for
+         * SystemKernelDebuggerInformationEx (149) and SystemKernelDebuggerFlags (163). */
         return tt_sysinfo_more(cls, buf, len, ret);
     case 175: {   /* SystemCpuSetInformation: query = optional process handle (qlen == 0 or sizeof(HANDLE)) */
         HANDLE proc = NULL;

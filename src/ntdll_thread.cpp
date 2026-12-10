@@ -119,7 +119,8 @@ void WINAPI apc3_thunk(ULONG_PTR p)
     a.fn(a.a1, a.a2, a.a3);
 }
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
-                       bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack, CLIENT_ID_ *cid_out, void **teb_out)
+                       ULONG nt_flags, bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack,
+                       CLIENT_ID_ *cid_out, void **teb_out)
 {
     if (!out) return ST_ACCESS_VIOLATION;
     pid_t rpid = 0;
@@ -160,19 +161,33 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
         return ST_SUCCESS;
     }
     DWORD tid = 0, err = 0;
-    /* If HIDE_FROM_DEBUGGER is requested, start suspended so dbg_hidden is set before the thread runs. */
-    HANDLE h = tt_thread_create_internal(req_stack, (DWORD (WINAPI *)(void *))start, arg, ct_flags, &tid, &err);
+    uint16_t teb_bits = 0;
+    if (nt_flags & 0x02u /* THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH */) teb_bits |= 0x0008u; /* SameTebFlags.SkipThreadAttach */
+    if (nt_flags & 0x10u /* THREAD_CREATE_FLAGS_LOADER_WORKER */)      teb_bits |= 0x0040u; /* SameTebFlags.LoaderWorker */
+    if (nt_flags & 0x20u /* THREAD_CREATE_FLAGS_SKIP_LOADER_INIT */)   teb_bits |= 0x0080u; /* SameTebFlags.SkipLoaderInit */
+    bool need_pre_resume = hide_dbg || teb_bits != 0;
+    DWORD local_ct_flags = ct_flags | (need_pre_resume ? 4u /* CREATE_SUSPENDED */ : 0u);
+    /* Start suspended when HIDE_FROM_DEBUGGER or SameTebFlags bits must be applied before the thread runs. */
+    HANDLE h = tt_thread_create_internal(req_stack, (DWORD (WINAPI *)(void *))start, arg, local_ct_flags, &tid, &err);
     if (!h) {
         return err == ERROR_NOT_ENOUGH_MEMORY ? ST_NO_MEMORY :
                err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED :
                err == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_NO_MEMORY;
     }
-    if (hide_dbg || teb_out) {
+    if (need_pre_resume || teb_out) {
         tt::Ref r = tt::handle(h, TT_OBJ_THREAD);
-        if (hide_dbg && r && r->u.thread.t) r->u.thread.t->dbg_hidden = true;
-        if (teb_out) *teb_out = r && r->u.thread.t ? r->u.thread.t->teb : NULL;
+        if (r && r->u.thread.t) {
+            if (hide_dbg) r->u.thread.t->dbg_hidden = true;
+            if (teb_bits && r->u.thread.t->teb) {
+                uint16_t *sf = (uint16_t *)(r->u.thread.t->teb + (TT_64 ? 0x17EE : 0x0FCA));
+                __atomic_fetch_or(sf, teb_bits, __ATOMIC_RELEASE);
+            }
+            if (teb_out) *teb_out = r->u.thread.t->teb;
+        } else if (teb_out) {
+            *teb_out = NULL;
+        }
     }
-    if (hide_dbg && !suspended) {
+    if (need_pre_resume && !suspended) {
         KeepLastError keep;
         API(rt, "kernel32", ResumeThread, DWORD (WINAPI *ResumeThread_t)(HANDLE));
         rt(h);
@@ -247,9 +262,11 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};
     void *teb_val = NULL;
-    NTSTATUS st = create_thread(&h, process, start, arg, (flags & 1) != 0, (flags & 4) != 0,
+    NTSTATUS st = create_thread(&h, process, start, arg, (flags & 1) != 0, (flags & 4) != 0, flags,
                                 (oa_attrs & 2 /* OBJ_INHERIT */) != 0, true, access, stack, max_stack,
                                 want_cid ? &cid_val : NULL, want_teb ? &teb_val : NULL);
+    if (__builtin_expect(tt_debug >= 2, 0))
+        TT_TRACE("NtCreateThreadEx(start=%p, arg=%p, flags=%#lx) -> %#lx\n", start, arg, (unsigned long)flags, (unsigned long)st);
     if (st) return st;
     for (size_t i = 0; i < nouts; i++) {
         if (outs[i].is_cid) {
@@ -284,7 +301,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     if (cid && !tt_probe_write_range(cid, sizeof(CLIENT_ID_), &pst)) return pst;
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};
-    NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, false, false, 0, commit, max_stack,
+    NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, 0, false, false, 0, commit, max_stack,
                                 cid ? &cid_val : NULL, NULL);
     if (st) return st;
     if (cid) memcpy(cid, &cid_val, sizeof cid_val);

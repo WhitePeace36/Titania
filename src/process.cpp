@@ -891,6 +891,50 @@ extern void *tt_ntdll_rtl_user_thread_start(void);
 extern void *tt_ntdll_svc_thread_start(void);
 #ifdef __x86_64__
 extern void *tt_ntdll_entry_thunk(void);
+extern void *tt_k32_btit_thunk(void);
+static thread_local uintptr_t guest_entry_host_rsp;
+extern "C" __attribute__((used, noinline)) uintptr_t tt_guest_thread_take_host_rsp(DWORD code)
+{
+    uintptr_t sp = guest_entry_host_rsp;
+    guest_entry_host_rsp = 0;
+    if (!sp) tt_ExitThread(code);
+    return sp;
+}
+extern "C" DWORD tt_call_guest_thread_x64(void *nt_entry, void *start, void *arg, void *k32_btit, uintptr_t init_sp, uintptr_t *saved_rsp);
+extern "C" void tt_guest_thread_return(void);
+__asm__(".pushsection .text\n"
+        ".globl tt_call_guest_thread_x64\n.hidden tt_call_guest_thread_x64\n.type tt_call_guest_thread_x64,@function\n"
+        "tt_call_guest_thread_x64:\n    .cfi_startproc\n"
+        "    pushq %rbp\n    .cfi_def_cfa_offset 16\n    .cfi_offset %rbp, -16\n"
+        "    pushq %rbx\n    .cfi_def_cfa_offset 24\n    .cfi_offset %rbx, -24\n"
+        "    pushq %r12\n    .cfi_def_cfa_offset 32\n    .cfi_offset %r12, -32\n"
+        "    pushq %r13\n    .cfi_def_cfa_offset 40\n    .cfi_offset %r13, -40\n"
+        "    pushq %r14\n    .cfi_def_cfa_offset 48\n    .cfi_offset %r14, -48\n"
+        "    pushq %r15\n    .cfi_def_cfa_offset 56\n    .cfi_offset %r15, -56\n"
+        "    movq %rsp, (%r9)\n"
+        "    movq %rdi, %rax\n"
+        "    movq %rcx, %r10\n"
+        "    movq %rsi, %rcx\n"
+        "    movq %r8, %rsp\n"
+        "    movq %r10, %r8\n"
+        "    xorl %ebx, %ebx\n    xorl %ebp, %ebp\n    xorl %esi, %esi\n    xorl %edi, %edi\n"
+        "    xorl %r9d, %r9d\n    xorl %r10d, %r10d\n    xorl %r11d, %r11d\n"
+        "    xorl %r12d, %r12d\n    xorl %r13d, %r13d\n    xorl %r14d, %r14d\n    xorl %r15d, %r15d\n"
+        "    cld\n"
+        "    jmp *%rax\n"
+        "    .cfi_endproc\n.size tt_call_guest_thread_x64,.-tt_call_guest_thread_x64\n"
+        ".globl tt_guest_thread_return\n.hidden tt_guest_thread_return\n.type tt_guest_thread_return,@function\n"
+        "tt_guest_thread_return:\n    .cfi_startproc\n"
+        "    movl %ecx, %ebx\n"
+        "    andq $-16, %rsp\n"
+        "    movl %ebx, %edi\n"
+        "    call tt_guest_thread_take_host_rsp\n"
+        "    movq %rax, %rsp\n"
+        "    movl %ebx, %eax\n"
+        "    popq %r15\n    popq %r14\n    popq %r13\n    popq %r12\n    popq %rbx\n    popq %rbp\n"
+        "    ret\n"
+        "    .cfi_endproc\n.size tt_guest_thread_return,.-tt_guest_thread_return\n"
+        ".popsection\n");
 #endif
 extern void tt_loader_unlock_for_thread_exit(void);
 static uintptr_t host_elf_lo, host_elf_len;
@@ -960,6 +1004,12 @@ static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
 #endif
     __builtin_unreachable();
 }
+static inline uint16_t thread_same_teb_flags(const tt_thread *t)
+{
+    if (!t || !t->teb) return 0;
+    const uint16_t *sf = (const uint16_t *)(t->teb + (TT_64 ? 0x17EE : 0x0FCA));
+    return __atomic_load_n(sf, __ATOMIC_ACQUIRE);
+}
 /* What a thread does before its start routine: TLS, pending priority and affinity, DLL_THREAD_ATTACH. */
 static void thread_attach_calls(void *p)
 {
@@ -967,7 +1017,8 @@ static void thread_attach_calls(void *p)
     tt_tls_alloc_for_thread(t);
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
-    tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
+    if (!(thread_same_teb_flags(t) & (0x0008u /* SkipThreadAttach */ | 0x0080u /* SkipLoaderInit */)))
+        tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
 }
 /* A thread's first way into user mode, then thread_attach_calls. x86-64: through ntdll!LdrInitializeThunk with the
  * initial context's Rcx, Rdx, Rip and Rsp, the ones a SetThreadContext before the first resume set (instrcb.cpp: its
@@ -975,19 +1026,24 @@ static void thread_attach_calls(void *p)
  * Windows' LdrInitializeThunk continues that CONTEXT (thread_trampoline: a moved Rip or Rsp goes there). */
 static void thread_init_calls(void *p)
 {
-#ifdef __x86_64__
     tt_thread *t = (tt_thread *)p;
-    extern void tt_instr_thread_start(ULONG_PTR regs[4]);
-    CONTEXT *ic = t->init_ctx;
-    const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)(t->win32_start ? t->win32_start : (void *)t->start), ic ? ic->Rdx : (ULONG_PTR)t->arg,
-                              ic ? ic->Rip : (ULONG_PTR)rtl_user_thread_start_addr(), ic ? ic->Rsp : t->init_sp };
-    ULONG_PTR r[4] = { in[0], in[1], in[2], in[3] };
-    tt_instr_thread_start(r);
-    if (memcmp(r, in, sizeof in)) {
-        if (!ic && (ic = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) { initial_context(t, ic); t->init_ctx = ic; }
-        if (ic) { ic->Rcx = r[0]; ic->Rdx = r[1]; ic->Rip = r[2]; ic->Rsp = r[3]; }
-        else TT_TRACE("thread %d: LdrInitializeThunk context change lost (no memory)\n", (int)t->tid);
+    uint16_t sf = thread_same_teb_flags(t);
+#ifdef __x86_64__
+    if (!(sf & 0x0080u /* SkipLoaderInit */)) {
+        extern void tt_instr_thread_start(ULONG_PTR regs[4]);
+        CONTEXT *ic = t->init_ctx;
+        const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)(t->win32_start ? t->win32_start : (void *)t->start), ic ? ic->Rdx : (ULONG_PTR)t->arg,
+                                  ic ? ic->Rip : (ULONG_PTR)rtl_user_thread_start_addr(), ic ? ic->Rsp : t->init_sp };
+        ULONG_PTR r[4] = { in[0], in[1], in[2], in[3] };
+        tt_instr_thread_start(r);
+        if (memcmp(r, in, sizeof in)) {
+            if (!ic && (ic = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) { initial_context(t, ic); t->init_ctx = ic; }
+            if (ic) { ic->Rcx = r[0]; ic->Rdx = r[1]; ic->Rip = r[2]; ic->Rsp = r[3]; }
+            else TT_TRACE("thread %d: LdrInitializeThunk context change lost (no memory)\n", (int)t->tid);
+        }
     }
+#else
+    (void)sf;
 #endif
     thread_attach_calls(p);
 }
@@ -1137,8 +1193,8 @@ static void *thread_trampoline(void *p)
 #ifdef __x86_64__
                 if (!is_host_titania_code((const void *)start)) {
                     if (void *ew = tt_ntdll_entry_thunk()) {
-                        typedef DWORD (WINAPI *entry_wrap_t)(DWORD (WINAPI *)(void *), void *);
-                        code = ((entry_wrap_t)ew)(start, arg);
+                        memset((void *)t->init_sp, 0, 0x100);
+                        code = tt_call_guest_thread_x64(ew, (void *)start, arg, tt_k32_btit_thunk(), t->init_sp, &guest_entry_host_rsp);
                     } else {
                         code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
                     }
@@ -1152,6 +1208,9 @@ static void *thread_trampoline(void *p)
                 tt_crt_thread_module_release(t);
             }
         } else if (jret == 2) {
+#ifdef __x86_64__
+            guest_entry_host_rsp = 0;
+#endif
             /* Thread exited off-stack because its original pthread stack belonged to a live converted-thread
              * fiber; cleanup already ran on the scratch stack and DeleteFiber/borrower exit has released S1. */
             free(ef.off_stack_buf);
@@ -1161,6 +1220,9 @@ static void *thread_trampoline(void *p)
             reap_threads(t);
             return NULL;
         } else {
+#ifdef __x86_64__
+            guest_entry_host_rsp = 0;
+#endif
             extern void tt_syscall_pc_set(uintptr_t pc);
             tt_syscall_pc_set(0);   /* (selector at BLOCK: DLL_THREAD_DETACH runs the program's code) */
 #ifdef __x86_64__
@@ -1683,8 +1745,8 @@ static void *win_main_thread(void *p)
 #ifdef __x86_64__
     int code;
     if (void *ew = tt_ntdll_entry_thunk()) {
-        typedef DWORD (WINAPI *entry_wrap_t)(DWORD (WINAPI *)(void *), void *);
-        code = (int)((entry_wrap_t)ew)((DWORD (WINAPI *)(void *))entry, entry_arg);
+        memset((void *)init_sp, 0, 0x100);
+        code = (int)tt_call_guest_thread_x64(ew, (void *)entry, entry_arg, tt_k32_btit_thunk(), init_sp, &guest_entry_host_rsp);
     } else {
         code = (int)tt_call_entry((DWORD (WINAPI *)(void *))entry, entry_arg, TT_ENTRY_THREAD);
     }
