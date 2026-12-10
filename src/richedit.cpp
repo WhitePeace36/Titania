@@ -2927,6 +2927,44 @@ struct ITextPara_ : IDispatch_ {
     virtual HRESULT WINAPI GetTab(LONG i, float *pos, LONG *align, LONG *leader) = 0;
 };
 
+TT_GUID(IID_IDataObject_,    0x0000010E, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumFORMATETC_, 0x00000103, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
+struct FORMATETC_ { WORD cfFormat; void *ptd; DWORD dwAspect; LONG lindex; DWORD tymed; };
+struct STGMEDIUM_ { DWORD tymed; HANDLE h; tt::IUnknown *pUnkForRelease; };
+
+struct IEnumFORMATETC_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, FORMATETC_ *rgelt, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumFORMATETC_ **out) = 0;
+};
+
+struct IDataObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) = 0;
+    virtual HRESULT WINAPI GetDataHere(FORMATETC_ *f, STGMEDIUM_ *m) = 0;
+    virtual HRESULT WINAPI QueryGetData(FORMATETC_ *f) = 0;
+    virtual HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) = 0;
+    virtual HRESULT WINAPI SetData(FORMATETC_ *f, STGMEDIUM_ *m, BOOL release) = 0;
+    virtual HRESULT WINAPI EnumFormatEtc(DWORD dir, IEnumFORMATETC_ **out) = 0;
+    virtual HRESULT WINAPI DAdvise(FORMATETC_ *f, DWORD advf, void *sink, DWORD *conn) = 0;
+    virtual HRESULT WINAPI DUnadvise(DWORD conn) = 0;
+    virtual HRESULT WINAPI EnumDAdvise(void **out) = 0;
+};
+
+struct IRichEditOleCallback_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetNewStorage(void **stg) = 0;
+    virtual HRESULT WINAPI GetInPlaceContext(void **frame, void **doc, void *info) = 0;
+    virtual HRESULT WINAPI ShowContainerUI(BOOL show) = 0;
+    virtual HRESULT WINAPI QueryInsertObject(const GUID *clsid, void *stg, LONG cp) = 0;
+    virtual HRESULT WINAPI DeleteObject(void *oleobj) = 0;
+    virtual HRESULT WINAPI QueryAcceptData(void *dataobj, WORD *cf, DWORD reco, BOOL really, HANDLE hmeta) = 0;
+    virtual HRESULT WINAPI ContextSensitiveHelp(BOOL enter_mode) = 0;
+    virtual HRESULT WINAPI GetClipboardData(CHARRANGE_ *chrg, DWORD reco, void **dataobj) = 0;
+    virtual HRESULT WINAPI GetDragDropEffect(BOOL drag, DWORD grfKeyState, DWORD *effect) = 0;
+    virtual HRESULT WINAPI GetContextMenu(WORD seltype, void *oleobj, CHARRANGE_ *chrg, HANDLE *hmenu) = 0;
+};
+
 } // namespace tt_tom
 
 namespace {
@@ -4481,7 +4519,149 @@ HRESULT WINAPI ole_HandsOffStorage(re_IRichEditOle *, LONG) { return E_INVALIDAR
 HRESULT WINAPI ole_SaveCompleted(re_IRichEditOle *, LONG, void *) { return E_INVALIDARG; }
 HRESULT WINAPI ole_InPlaceDeactivate(re_IRichEditOle *) { return S_OK; }
 HRESULT WINAPI ole_ContextSensitiveHelp(re_IRichEditOle *, BOOL) { return S_OK; }
-HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *, CHARRANGE_ *, DWORD, void **pp) { if (pp) *pp = nullptr; return E_NOTIMPL; }
+struct ReEnumFormatEtc final : tt::Com<ReEnumFormatEtc, tt_tom::IEnumFORMATETC_> {
+    std::vector<tt_tom::FORMATETC_> fmts;
+    size_t pos = 0;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_IEnumFORMATETC_ }); }
+    HRESULT WINAPI Next(ULONG celt, tt_tom::FORMATETC_ *rgelt, ULONG *fetched) override
+    {
+        if (fetched) *fetched = 0;
+        if (!rgelt && celt) return E_INVALIDARG;
+        ULONG n = 0;
+        while (n < celt && pos < fmts.size()) rgelt[n++] = fmts[pos++];
+        if (fetched) *fetched = n;
+        return n == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        if (celt > fmts.size() - pos) { pos = fmts.size(); return S_FALSE; }
+        pos += celt;
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
+    HRESULT WINAPI Clone(tt_tom::IEnumFORMATETC_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        auto *c = new (std::nothrow) ReEnumFormatEtc();
+        if (!c) { *out = nullptr; return E_OUTOFMEMORY; }
+        c->fmts = fmts; c->pos = pos;
+        *out = c;
+        return S_OK;
+    }
+};
+
+struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
+    std::u16string utext;
+    std::string atext, rtf;
+    UINT cf_rtf = 0;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_IDataObject_ }); }
+    HRESULT check_fmt(const tt_tom::FORMATETC_ *f) const
+    {
+        if (!f) return E_INVALIDARG;
+        if (f->dwAspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006B /* DV_E_DVASPECT */;
+        if (f->lindex != -1) return (HRESULT)0x80040068 /* DV_E_LINDEX */;
+        if (!(f->tymed & 1 /* TYMED_HGLOBAL */)) return (HRESULT)0x80040069 /* DV_E_TYMED */;
+        if (f->cfFormat == 13 /* CF_UNICODETEXT */ || f->cfFormat == 1 /* CF_TEXT */ || (cf_rtf && f->cfFormat == (WORD)cf_rtf))
+            return S_OK;
+        return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
+    }
+    HRESULT WINAPI GetData(tt_tom::FORMATETC_ *f, tt_tom::STGMEDIUM_ *m) override
+    {
+        if (!f || !m) return E_INVALIDARG;
+        memset(m, 0, sizeof(*m));
+        HRESULT hr = check_fmt(f);
+        if (hr < 0) return hr;
+        UI("kernel32", GlobalAlloc, HANDLE (WINAPI *)(UINT, SIZE_T));
+        UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
+        UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
+        UI("kernel32", GlobalFree, HANDLE (WINAPI *)(HANDLE));
+        const void *src = nullptr;
+        size_t sz = 0;
+        if (f->cfFormat == 13) { src = utext.c_str(); sz = (utext.size() + 1) * 2; }
+        else if (f->cfFormat == 1) { src = atext.c_str(); sz = atext.size() + 1; }
+        else { src = rtf.c_str(); sz = rtf.size() + 1; }
+        HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, sz);
+        if (!g) return E_OUTOFMEMORY;
+        void *p = GlobalLock_(g);
+        if (!p) { GlobalFree_(g); return E_OUTOFMEMORY; }
+        memcpy(p, src, sz);
+        GlobalUnlock_(g);
+        m->tymed = 1 /* TYMED_HGLOBAL */;
+        m->h = g;
+        m->pUnkForRelease = nullptr;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDataHere(tt_tom::FORMATETC_ *, tt_tom::STGMEDIUM_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI QueryGetData(tt_tom::FORMATETC_ *f) override { return check_fmt(f); }
+    HRESULT WINAPI GetCanonicalFormatEtc(tt_tom::FORMATETC_ *, tt_tom::FORMATETC_ *out) override
+    {
+        if (!out) return E_INVALIDARG;
+        out->ptd = nullptr;
+        return (HRESULT)0x00040130 /* DATA_S_SAMEFORMATETC */;
+    }
+    HRESULT WINAPI SetData(tt_tom::FORMATETC_ *, tt_tom::STGMEDIUM_ *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI EnumFormatEtc(DWORD dir, tt_tom::IEnumFORMATETC_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (dir != 1 /* DATADIR_GET */) return E_NOTIMPL;
+        auto *en = new (std::nothrow) ReEnumFormatEtc();
+        if (!en) return E_OUTOFMEMORY;
+        en->fmts.push_back({ 13, nullptr, 1, -1, 1 });
+        en->fmts.push_back({ 1, nullptr, 1, -1, 1 });
+        if (cf_rtf) en->fmts.push_back({ (WORD)cf_rtf, nullptr, 1, -1, 1 });
+        *out = en;
+        return S_OK;
+    }
+    HRESULT WINAPI DAdvise(tt_tom::FORMATETC_ *, DWORD, void *, DWORD *) override { return (HRESULT)0x80040003 /* OLE_E_ADVISENOTSUPPORTED */; }
+    HRESULT WINAPI DUnadvise(DWORD) override { return (HRESULT)0x80040003; }
+    HRESULT WINAPI EnumDAdvise(void **) override { return (HRESULT)0x80040003; }
+};
+
+HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DWORD reco, void **pp)
+{
+    if (!pp) return E_INVALIDARG;
+    *pp = nullptr;
+    re *e = iface->ed;
+    if (!e) return E_CO_RELEASED;
+    int n = len(e);
+    int lo, hi;
+    if (chrg) {
+        lo = chrg->cpMin < 0 ? 0 : std::min((int)chrg->cpMin, n);
+        hi = chrg->cpMax < 0 ? n : std::min((int)chrg->cpMax, n);
+        if (lo > hi) std::swap(lo, hi);
+    } else {
+        lo = std::min(sel_lo(e), n);
+        hi = std::min(sel_hi(e), n);
+    }
+    if (e->ole_cb) {
+        auto *cb = static_cast<tt_tom::IRichEditOleCallback_ *>(e->ole_cb);
+        cb->AddRef();
+        CHARRANGE_ cr = { lo, hi };
+        void *cb_obj = nullptr;
+        HRESULT hr = cb->GetClipboardData(&cr, reco, &cb_obj);
+        cb->Release();
+        if (hr != E_NOTIMPL) {
+            if (hr >= 0) *pp = cb_obj;
+            return hr;
+        }
+        e = iface->ed;
+        if (!e) return E_CO_RELEASED;
+        n = len(e);
+        lo = std::min(lo, n);
+        hi = std::min(hi, n);
+    }
+    auto *obj = new (std::nothrow) ReDataObject();
+    if (!obj) return E_OUTOFMEMORY;
+    obj->utext = range_text(e, lo, hi, true, true);
+    /* Windows replaces embedded OLE object placeholders (U+FFFC) with spaces in clipboard plain text */
+    for (char16_t &ch : obj->utext) if (ch == 0xFFFC) ch = u' ';
+    obj->atext = cp_encode(0, obj->utext);
+    obj->rtf = rtf_write(e->d, lo, hi);
+    obj->cf_rtf = rtf_format();
+    *pp = static_cast<tt_tom::IDataObject_ *>(obj);
+    return S_OK;
+}
 HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *, void *, WORD, HANDLE) { return E_NOTIMPL; }
 
 const re_IRichEditOleVtbl ole_vtbl = {
