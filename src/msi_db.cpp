@@ -755,16 +755,18 @@ UINT Database::commit()
     std::vector<std::pair<ustr, std::vector<uint8_t>>> out;
     /* _Tables */
     { std::vector<uint8_t> b; for (auto &o : outs) put_ref(b, look(o.name)); out.push_back({ stream_encode(u"_Tables", true), b }); }
-    /* _Columns: column-major */
+    /* _Columns: column-major (omitted when the database has no persistent columns, matching Windows) */
     {
-        std::vector<uint8_t> b;
         std::vector<std::tuple<uint32_t, int, uint32_t, int>> rows;
         for (auto &o : outs) { int k = 1; for (size_t c : o.cols) rows.push_back({ look(o.name), k++, look(o.t->cols[c].name), o.t->cols[c].type }); }
-        for (auto &r : rows) put_ref(b, std::get<0>(r));
-        for (auto &r : rows) put16(b, (uint32_t)(std::get<1>(r) + 0x8000));
-        for (auto &r : rows) put_ref(b, std::get<2>(r));
-        for (auto &r : rows) put16(b, (uint32_t)(std::get<3>(r) + 0x8000));
-        out.push_back({ stream_encode(u"_Columns", true), b });
+        if (!rows.empty()) {
+            std::vector<uint8_t> b;
+            for (auto &r : rows) put_ref(b, std::get<0>(r));
+            for (auto &r : rows) put16(b, (uint32_t)(std::get<1>(r) + 0x8000));
+            for (auto &r : rows) put_ref(b, std::get<2>(r));
+            for (auto &r : rows) put16(b, (uint32_t)(std::get<3>(r) + 0x8000));
+            out.push_back({ stream_encode(u"_Columns", true), b });
+        }
     }
     for (auto &o : outs) {
         std::vector<Row *> rows;

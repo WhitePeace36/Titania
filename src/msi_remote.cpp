@@ -459,7 +459,11 @@ int ca_server_main(void *rd, void *wr)
             Ptr<Remote> session(new Remote(hinst, O_PACKAGE, false));
             DWORD hs = handle_new(session.get());
             session = Ptr<Remote>();
-            UINT r = ((UINT (WINAPI *)(DWORD))fn)(hs);
+            struct CaCall { UINT (WINAPI *fn)(DWORD); DWORD hs; UINT r; };
+            CaCall cc = { (UINT (WINAPI *)(DWORD))fn, hs, E_INSTALL_FAILURE };
+            DWORD ex = 0;
+            UINT r = tt_seh_guard([](void *a) { CaCall *c = (CaCall *)a; c->r = c->fn(c->hs); }, &cc, nullptr, nullptr, &ex)
+                ? cc.r : E_INSTALL_FAILURE;
             /* what the action leaves open is closed now, as Windows closes a custom action's handles */
             handle_close_all();
             done.u(DONE_RAN).u(r);

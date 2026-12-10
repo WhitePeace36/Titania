@@ -2591,9 +2591,17 @@ static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ig
     UINT r = E_INSTALL_FAILURE;
     if (fn) {
         DWORD hi = handle_new(p);
-        r = ((UINT (WINAPI *)(DWORD))fn)(hi);
+        struct CaCall { UINT (WINAPI *fn)(DWORD); DWORD hi; UINT r; };
+        CaCall cc = { (UINT (WINAPI *)(DWORD))fn, hi, E_INSTALL_FAILURE };
+        DWORD ex = 0;
+        if (tt_seh_guard([](void *a) { CaCall *c = (CaCall *)a; c->r = c->fn(c->hi); }, &cc, nullptr, nullptr, &ex)) {
+            r = cc.r;
+            p->log("Custom action: %s!%s returned %u", u8(dll_path).c_str(), e.c_str(), r);
+        } else {
+            r = E_INSTALL_FAILURE;
+            p->log("Custom action: %s!%s raised exception 0x%08x", u8(dll_path).c_str(), e.c_str(), (unsigned)ex);
+        }
         handle_close(hi);
-        p->log("Custom action: %s!%s returned %u", u8(dll_path).c_str(), e.c_str(), r);
     } else p->log("Custom action: %s has no export %s", u8(dll_path).c_str(), e.c_str());
     k32<BOOL (WINAPI *)(void *)>("FreeLibrary")(h);
     if (ignore) return ERROR_SUCCESS;
