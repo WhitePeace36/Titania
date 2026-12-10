@@ -365,7 +365,7 @@ bool query(const uint8_t *block, const std::u16string &path, const uint8_t **val
 {
     view v;
     uint16_t total; memcpy(&total, block, 2);
-    if (total < 6) return false;
+    if (total < 6 || !tt_mem_readable(block, total)) return false;
     const uint8_t *end = block + total;
     if (!parse(block, end, &v)) return false;
     size_t pos = 0;
@@ -493,21 +493,23 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD
 }
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {
-    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_mem_writable(out, sizeof *out) ||
-        (len && !tt_mem_writable(len, sizeof *len))) {
+    size_t slen = 0;
+    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_safe_wcsnlen(sub, 4096, &slen) ||
+        !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     const uint8_t *v; UINT n; bool text;
-    if (!query((const uint8_t *)block, (const char16_t *)sub, &v, &n, &text)) { *out = nullptr; if (len) *len = 0; tt_set_last_error(1813); return FALSE; }
+    if (!query((const uint8_t *)block, std::u16string((const char16_t *)sub, slen), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; tt_set_last_error(1813); return FALSE; }
     *out = (void *)v;
     if (len) *len = n;   /* characters for strings, bytes for binary values */
     return TRUE;
 }
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
-    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_mem_writable(out, sizeof *out) ||
-        (len && !tt_mem_writable(len, sizeof *len))) {
+    size_t slen = 0;
+    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_safe_strnlen(sub, 1, 4096, &slen) ||
+        !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -548,27 +550,29 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
             if (scratch_off < scratch_cap) {
                 size_t cap = std::min<size_t>(slot_cap, scratch_cap - scratch_off);
                 char *dst = (char *)block + base + 8 + scratch_off;
-                int written = 0;
-                if (!wtmp.empty() && cap > 1) {
-                    int r = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, (int)(cap - 1));
-                    if (r >= 0) {
-                        written = r;
-                    } else {
-                        for (size_t i = 0; i < wtmp.size(); ) {
-                            size_t step = (wtmp[i] >= 0xD800 && wtmp[i] <= 0xDBFF && i + 1 < wtmp.size() && wtmp[i + 1] >= 0xDC00 && wtmp[i + 1] <= 0xDFFF) ? 2 : 1;
-                            char tmp[8];
-                            int k = tt_utf16_to_acp(wtmp.data() + i, (int)step, tmp, (int)sizeof tmp);
-                            if (k <= 0 || (size_t)written + (size_t)k >= cap) break;
-                            memcpy(dst + written, tmp, (size_t)k);
-                            written += k;
-                            i += step;
+                if (cap > 0 && tt_mem_writable(dst, cap)) {
+                    int written = 0;
+                    if (!wtmp.empty() && cap > 1) {
+                        int r = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, (int)(cap - 1));
+                        if (r >= 0) {
+                            written = r;
+                        } else {
+                            for (size_t i = 0; i < wtmp.size(); ) {
+                                size_t step = (wtmp[i] >= 0xD800 && wtmp[i] <= 0xDBFF && i + 1 < wtmp.size() && wtmp[i + 1] >= 0xDC00 && wtmp[i + 1] <= 0xDFFF) ? 2 : 1;
+                                char tmp[8];
+                                int k = tt_utf16_to_acp(wtmp.data() + i, (int)step, tmp, (int)sizeof tmp);
+                                if (k <= 0 || (size_t)written + (size_t)k >= cap) break;
+                                memcpy(dst + written, tmp, (size_t)k);
+                                written += k;
+                                i += step;
+                            }
                         }
                     }
+                    dst[written] = '\0';
+                    *out = dst;
+                    if (len) *len = (UINT)written + 1;
+                    return TRUE;
                 }
-                dst[written] = '\0';
-                *out = dst;
-                if (len) *len = (UINT)written + 1;
-                return TRUE;
             }
         }
     }

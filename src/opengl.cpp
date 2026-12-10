@@ -147,27 +147,45 @@ static void (*real_glGetBooleanv)(GLenum, GLboolean *);
 static void (*real_glGetFloatv)(GLenum, GLfloat *);
 static void (*real_glGetDoublev)(GLenum, GLdouble *);
 static void (*real_glGetUnsignedBytevEXT)(GLenum, GLubyte *);
+static void (*real_glGetIntegeri_v)(GLenum, GLuint, GLint *);
+static void (*real_glGetInteger64i_v)(GLenum, GLuint, int64_t *);
+static void (*real_glGetBooleani_v)(GLenum, GLuint, GLboolean *);
+static void (*real_glGetFloati_v)(GLenum, GLuint, GLfloat *);
+static void (*real_glGetDoublei_v)(GLenum, GLuint, GLdouble *);
+static void (*real_glGetUnsignedBytei_vEXT)(GLenum, GLuint, GLubyte *);
 
 static bool gl_ctx_has_win32_mem_ext();
 static inline bool is_win32_mem_enum(GLenum pname) { return pname == 0x9599 /* GL_DEVICE_LUID_EXT */ || pname == 0x959A /* GL_DEVICE_NODE_MASK_EXT */; }
-static void wrap_glGetIntegerv(GLenum pname, GLint *p) { real_glGetIntegerv(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetInteger64v(GLenum pname, int64_t *p) { real_glGetInteger64v(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetBooleanv(GLenum pname, GLboolean *p) { real_glGetBooleanv(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetFloatv(GLenum pname, GLfloat *p) { real_glGetFloatv(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetDoublev(GLenum pname, GLdouble *p) { real_glGetDoublev(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
-static void wrap_glGetUnsignedBytevEXT(GLenum pname, GLubyte *p) { real_glGetUnsignedBytevEXT(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetIntegerv(GLenum pname, GLint *p) { __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetInteger64v(GLenum pname, int64_t *p) { __atomic_load_n(&real_glGetInteger64v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetBooleanv(GLenum pname, GLboolean *p) { __atomic_load_n(&real_glGetBooleanv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetFloatv(GLenum pname, GLfloat *p) { __atomic_load_n(&real_glGetFloatv, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetDoublev(GLenum pname, GLdouble *p) { __atomic_load_n(&real_glGetDoublev, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetUnsignedBytevEXT(GLenum pname, GLubyte *p) { __atomic_load_n(&real_glGetUnsignedBytevEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetIntegeri_v(GLenum target, GLuint index, GLint *p) { __atomic_load_n(&real_glGetIntegeri_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
+static void wrap_glGetInteger64i_v(GLenum target, GLuint index, int64_t *p) { __atomic_load_n(&real_glGetInteger64i_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
+static void wrap_glGetBooleani_v(GLenum target, GLuint index, GLboolean *p) { __atomic_load_n(&real_glGetBooleani_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
+static void wrap_glGetFloati_v(GLenum target, GLuint index, GLfloat *p) { __atomic_load_n(&real_glGetFloati_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
+static void wrap_glGetDoublei_v(GLenum target, GLuint index, GLdouble *p) { __atomic_load_n(&real_glGetDoublei_v, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
+static void wrap_glGetUnsignedBytei_vEXT(GLenum target, GLuint index, GLubyte *p) { __atomic_load_n(&real_glGetUnsignedBytei_vEXT, __ATOMIC_ACQUIRE)(is_win32_mem_enum(target) && !gl_ctx_has_win32_mem_ext() ? 0 : target, index, p); }
 
 static void *wrap_gl_win32_get(const char *name, void *p)
 {
     if (!p) return nullptr;
     /* Guard GL_DEVICE_NODE_MASK_EXT / GL_DEVICE_LUID_EXT: Mesa's st_Get*v dereferences a NULL
      * pipe_screen->get_device_node_mask pointer on drivers without GL_EXT_memory_object_win32. */
-    if (!strcmp(name, "glGetIntegerv")) { real_glGetIntegerv = (decltype(real_glGetIntegerv))p; return (void *)wrap_glGetIntegerv; }
-    if (!strcmp(name, "glGetInteger64v")) { real_glGetInteger64v = (decltype(real_glGetInteger64v))p; return (void *)wrap_glGetInteger64v; }
-    if (!strcmp(name, "glGetBooleanv")) { real_glGetBooleanv = (decltype(real_glGetBooleanv))p; return (void *)wrap_glGetBooleanv; }
-    if (!strcmp(name, "glGetFloatv")) { real_glGetFloatv = (decltype(real_glGetFloatv))p; return (void *)wrap_glGetFloatv; }
-    if (!strcmp(name, "glGetDoublev")) { real_glGetDoublev = (decltype(real_glGetDoublev))p; return (void *)wrap_glGetDoublev; }
-    if (!strcmp(name, "glGetUnsignedBytevEXT")) { real_glGetUnsignedBytevEXT = (decltype(real_glGetUnsignedBytevEXT))p; return (void *)wrap_glGetUnsignedBytevEXT; }
+    if (!strcmp(name, "glGetIntegerv")) { __atomic_store_n(&real_glGetIntegerv, (decltype(real_glGetIntegerv))p, __ATOMIC_RELEASE); return (void *)wrap_glGetIntegerv; }
+    if (!strcmp(name, "glGetInteger64v")) { __atomic_store_n(&real_glGetInteger64v, (decltype(real_glGetInteger64v))p, __ATOMIC_RELEASE); return (void *)wrap_glGetInteger64v; }
+    if (!strcmp(name, "glGetBooleanv")) { __atomic_store_n(&real_glGetBooleanv, (decltype(real_glGetBooleanv))p, __ATOMIC_RELEASE); return (void *)wrap_glGetBooleanv; }
+    if (!strcmp(name, "glGetFloatv")) { __atomic_store_n(&real_glGetFloatv, (decltype(real_glGetFloatv))p, __ATOMIC_RELEASE); return (void *)wrap_glGetFloatv; }
+    if (!strcmp(name, "glGetDoublev")) { __atomic_store_n(&real_glGetDoublev, (decltype(real_glGetDoublev))p, __ATOMIC_RELEASE); return (void *)wrap_glGetDoublev; }
+    if (!strcmp(name, "glGetUnsignedBytevEXT")) { __atomic_store_n(&real_glGetUnsignedBytevEXT, (decltype(real_glGetUnsignedBytevEXT))p, __ATOMIC_RELEASE); return (void *)wrap_glGetUnsignedBytevEXT; }
+    if (!strcmp(name, "glGetIntegeri_v")) { __atomic_store_n(&real_glGetIntegeri_v, (decltype(real_glGetIntegeri_v))p, __ATOMIC_RELEASE); return (void *)wrap_glGetIntegeri_v; }
+    if (!strcmp(name, "glGetInteger64i_v")) { __atomic_store_n(&real_glGetInteger64i_v, (decltype(real_glGetInteger64i_v))p, __ATOMIC_RELEASE); return (void *)wrap_glGetInteger64i_v; }
+    if (!strcmp(name, "glGetBooleani_v")) { __atomic_store_n(&real_glGetBooleani_v, (decltype(real_glGetBooleani_v))p, __ATOMIC_RELEASE); return (void *)wrap_glGetBooleani_v; }
+    if (!strcmp(name, "glGetFloati_v")) { __atomic_store_n(&real_glGetFloati_v, (decltype(real_glGetFloati_v))p, __ATOMIC_RELEASE); return (void *)wrap_glGetFloati_v; }
+    if (!strcmp(name, "glGetDoublei_v")) { __atomic_store_n(&real_glGetDoublei_v, (decltype(real_glGetDoublei_v))p, __ATOMIC_RELEASE); return (void *)wrap_glGetDoublei_v; }
+    if (!strcmp(name, "glGetUnsignedBytei_vEXT")) { __atomic_store_n(&real_glGetUnsignedBytei_vEXT, (decltype(real_glGetUnsignedBytei_vEXT))p, __ATOMIC_RELEASE); return (void *)wrap_glGetUnsignedBytei_vEXT; }
     return p;
 }
 
@@ -301,13 +319,34 @@ static bool gl_ctx_has_win32_mem_ext()
 {
     if (!cur_ctx) return false;
     if (cur_ctx->win32_mem_ext >= 0) return cur_ctx->win32_mem_ext != 0;
-    const char *ext = p_glGetString ? (const char *)p_glGetString(0x1F03 /* GL_EXTENSIONS */) : nullptr;
     bool has = false;
-    if (ext) {
-        static const char tok[] = "GL_EXT_memory_object_win32";
-        const size_t n = sizeof(tok) - 1;
-        for (const char *p = ext; (p = strstr(p, tok)); p += n) {
-            if ((p == ext || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' ')) { has = true; break; }
+    static const char tok[] = "GL_EXT_memory_object_win32";
+    auto get_str = __atomic_load_n(&p_glGetString, __ATOMIC_ACQUIRE);
+    auto get_stri = __atomic_load_n(&p_glGetStringi, __ATOMIC_ACQUIRE);
+    auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
+    int major = 0;
+    if (get_str && (void *)get_str != (void *)gl_noop) {
+        const char *ver = (const char *)get_str(0x1F02 /* GL_VERSION */);
+        if (ver) {
+            while (*ver && (*ver < '0' || *ver > '9')) ver++;
+            major = atoi(ver);
+        }
+    }
+    if (major >= 3 && get_stri && (void *)get_stri != (void *)gl_noop && get_iv) {
+        /* GL 3.0+ (including 3.2+ Core Profile): glGetString(GL_EXTENSIONS) would set GL_INVALID_ENUM. */
+        GLint num_ext = 0;
+        get_iv(0x821D /* GL_NUM_EXTENSIONS */, &num_ext);
+        for (GLint i = 0; i < num_ext; i++) {
+            const char *e = (const char *)get_stri(0x1F03 /* GL_EXTENSIONS */, (GLuint)i);
+            if (e && !strcmp(e, tok)) { has = true; break; }
+        }
+    } else if (get_str && (void *)get_str != (void *)gl_noop) {
+        const char *ext = (const char *)get_str(0x1F03 /* GL_EXTENSIONS */);
+        if (ext) {
+            const size_t n = sizeof(tok) - 1;
+            for (const char *p = ext; (p = strstr(p, tok)); p += n) {
+                if ((p == ext || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' ')) { has = true; break; }
+            }
         }
     }
     cur_ctx->win32_mem_ext = has ? 1 : 0;

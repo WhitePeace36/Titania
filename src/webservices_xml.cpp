@@ -6002,14 +6002,26 @@ static HRESULT xml_write_type_internal_depth(WS_XML_WRITER *writer, WS_TYPE_MAPP
         if (writeOpt == WS_WRITE_NILLABLE_VALUE) {
             bool is_nil = false;
             if (type == WS_XML_STRING_TYPE) {
-                const auto *s = (const WS_XML_STRING *)value;
-                is_nil = (s->length == 0 && s->bytes == nullptr);
+                WS_XML_STRING s = {};
+                memcpy(&s, value, sizeof(s));
+                is_nil = (s.length == 0 && s.bytes == nullptr);
             } else if (type == WS_STRING_TYPE) {
-                const auto *s = (const WS_STRING *)value;
-                is_nil = (s->length == 0 && s->chars == nullptr);
+                WS_STRING s = {};
+                memcpy(&s, value, sizeof(s));
+                is_nil = (s.length == 0 && s.chars == nullptr);
             } else if (type == WS_BYTES_TYPE) {
-                const auto *b = (const WS_BYTES *)value;
-                is_nil = (b->length == 0 && b->bytes == nullptr);
+                WS_BYTES b = {};
+                memcpy(&b, value, sizeof(b));
+                is_nil = (b.length == 0 && b.bytes == nullptr);
+            } else if (type == WS_XML_BUFFER_TYPE) {
+                WS_XML_BUFFER *buf = nullptr;
+                memcpy(&buf, value, sizeof(buf));
+                is_nil = (buf == nullptr);
+            } else if (type == WS_XML_QNAME_TYPE) {
+                WS_XML_QNAME qn = {};
+                memcpy(&qn, value, sizeof(qn));
+                is_nil = (qn.localName.length == 0 && qn.localName.bytes == nullptr &&
+                          qn.ns.length == 0 && qn.ns.bytes == nullptr);
             }
             if (is_nil) {
                 if (mapping == WS_ELEMENT_TYPE_MAPPING) return write_xsi_nil(writer, error);
