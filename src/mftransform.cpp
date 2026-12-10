@@ -129,12 +129,17 @@ struct IMediaObject_mft : tt::IUnknown {
     virtual HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, DMO_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) = 0;
     virtual HRESULT WINAPI Lock(LONG lock) = 0;
 };
+struct IPropertyBag_mft : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *name, void *var, tt::IUnknown *err_log) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *name, void *var) = 0;
+};
 }   /* namespace tt_mft_dmo */
 
 namespace {
 using tt_mft_dmo::DMO_MEDIA_TYPE_;
 using tt_mft_dmo::DMO_OUTPUT_DATA_BUFFER_;
 using tt_mft_dmo::IMediaObject_mft;
+using tt_mft_dmo::IPropertyBag_mft;
 constexpr AVRational TB_100NS = { 1, 10000000 };
 
 class Transform final : public tt::AggCom<Transform, IMFTransform_> {
@@ -158,7 +163,14 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     AVFrame *ensure_frame() { if (!frame_) frame_ = av.av_frame_alloc(); return frame_; }
     AVPacket *ensure_pkt() { if (!pkt_) pkt_ = av.av_packet_alloc(); return pkt_; }
     bool compressed() const { return info_->decoder; }
+    bool is_mp3dec() const { return guid_eq(*info_->clsid, CLSID_CMP3DecMediaObject); }
     bool is_wmadec() const { return guid_eq(*info_->clsid, CLSID_CWMADecMediaObject); }
+    bool has_propbag() const
+    {
+        return guid_eq(*info_->clsid, CLSID_CWMADecMediaObject) ||
+               guid_eq(*info_->clsid, CLSID_CWMVDecMediaObject) ||
+               guid_eq(*info_->clsid, CLSID_CResamplerMediaObject);
+    }
     void reset_stream()
     {
         if (has_pending_ && frame_) av.av_frame_unref(frame_);
@@ -366,7 +378,14 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     }
 
 public:
-    explicit Transform(const MftInfo *info) : info_(info) { tt_mf_create_attributes(&attrs_); }
+    explicit Transform(const MftInfo *info) : info_(info)
+    {
+        tt_mf_create_attributes(&attrs_);
+        if (attrs_ && guid_eq(*info->clsid, CLSID_VideoProcessorMFT)) {
+            static constexpr GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_ = { 0x53476a11, 0x3f13, 0x49fb, { 0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41 } };
+            attrs_->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_, 1);
+        }
+    }
     ~Transform()
     {
         close_decoder();
@@ -381,7 +400,9 @@ public:
     }
     tt_mf_ifaces::VideoProcExtState *vp_ext_ = nullptr;
     class DmoTearOff;
+    class PropBagTearOff;
     DmoTearOff *dmo_ = nullptr;
+    PropBagTearOff *propbag_ = nullptr;
     void delete_dmo();
     HRESULT inner_qi(const GUID &iid, void **out);
     HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
@@ -456,6 +477,33 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            if (is_mp3dec()) {
+                UINT32 in_ch = 2, in_sr = 44100;
+                geometry_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &in_ch);
+                geometry_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &in_sr);
+                if (!in_sr) in_sr = 44100;
+                const bool stereo = (in_ch >= 2);
+                const DWORD count = stereo ? 4u : 2u;
+                if (i >= count) return MF_E_NO_MORE_TYPES;
+                const UINT32 ch = (stereo && i < 2) ? 2u : 1u;
+                const UINT32 bps = (i & 1u) ? 8u : 16u;
+                const UINT32 ba = ch * (bps / 8u);
+                IMFMediaType_ *mt = nullptr;
+                HRESULT hr = tt_mf_create_media_type(&mt);
+                if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
+                mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, ch);
+                mt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, in_sr);
+                mt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, bps);
+                mt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, ba);
+                mt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, in_sr * ba);
+                mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1);
+                mt->SetUINT32(MF_MT_SAMPLE_SIZE, ba);
+                *type = mt;
+                return S_OK;
+            }
             DWORD n = 0;
             while (info_->out[n]) n++;
             if (i >= n) return MF_E_NO_MORE_TYPES;
@@ -784,6 +832,7 @@ public:
 };
 
 TT_GUID(IID_IMediaObject_mft, 0xd8ad0f58, 0x5494, 0x4102, 0x97, 0xc5, 0xec, 0x79, 0x8e, 0x59, 0xbc, 0xf4);
+TT_GUID(IID_IPropertyBag_mft, 0x55272a00, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
 TT_GUID(FORMAT_WaveFormatEx_mft, 0x05589f81, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 
 struct __attribute__((packed)) WFX_ {
@@ -910,7 +959,20 @@ public:
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = t_->GetOutputAvailableType(0, type_idx, &mt);
         if (hr < 0) return hr == MF_E_NO_MORE_TYPES ? (HRESULT)0x80040206 : (hr == MF_E_TRANSFORM_TYPE_NOT_SET ? (HRESULT)0x80040203 : hr);
+        BOOL saved_fixed = 0, saved_temp = 0;
+        ULONG saved_size = 0;
+        bool preserve = t_->is_mp3dec() && pmt && tt_mem_readable(pmt, sizeof(*pmt));
+        if (preserve) {
+            saved_fixed = pmt->bFixedSizeSamples;
+            saved_temp = pmt->bTemporalCompression;
+            saved_size = pmt->lSampleSize;
+        }
         hr = mf_to_dmo_mt(mt, pmt);
+        if (hr >= 0 && preserve) {
+            pmt->bFixedSizeSamples = saved_fixed;
+            pmt->bTemporalCompression = saved_temp;
+            pmt->lSampleSize = saved_size;
+        }
         mt->Release();
         return hr;
     }
@@ -919,6 +981,14 @@ public:
         if (idx) return (HRESULT)0x80040201;
         if (flags & 2 /* DMO_SET_TYPEF_CLEAR */) return t_->SetInputType(0, nullptr, 0);
         if (!pmt) return E_POINTER;
+        if (t_->is_mp3dec() && tt_mem_readable(pmt, sizeof(*pmt))) {
+            if (!guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_) ||
+                !tt_mem_readable(pmt->pbFormat, sizeof(WFX_)))
+                return (HRESULT)0x80040205;
+            WFX_ w = {};
+            memcpy(&w, pmt->pbFormat, sizeof(w));
+            if (w.ch == 0 || w.ch > 2 || !w.sr) return (HRESULT)0x80040205;
+        }
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = dmo_to_mf_mt(pmt, &mt);
         if (hr < 0) return hr;
@@ -931,6 +1001,24 @@ public:
         if (idx) return (HRESULT)0x80040201;
         if (flags & 2 /* DMO_SET_TYPEF_CLEAR */) return t_->SetOutputType(0, nullptr, 0);
         if (!pmt) return E_POINTER;
+        if (t_->is_mp3dec() && tt_mem_readable(pmt, sizeof(*pmt))) {
+            if (!guid_eq(pmt->formattype, FORMAT_WaveFormatEx_mft) || !pmt->pbFormat || pmt->cbFormat < sizeof(WFX_) ||
+                !tt_mem_readable(pmt->pbFormat, sizeof(WFX_)))
+                return (HRESULT)0x80040205;
+            WFX_ w = {};
+            memcpy(&w, pmt->pbFormat, sizeof(w));
+            UINT32 in_ch = 0, in_sr = 0;
+            {
+                tt::ScopedLock l(t_->lock_);
+                if (!t_->in_) return (HRESULT)0x80040203;
+                t_->geometry_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &in_ch);
+                t_->geometry_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &in_sr);
+            }
+            if (!w.ch || !w.sr || !w.bps) return (HRESULT)0x80040205;
+            if (in_ch && w.ch > in_ch) return E_INVALIDARG;
+            if (w.ba != w.ch * (w.bps / 8) || w.abps != w.sr * w.ba) return E_INVALIDARG;
+            if (in_sr && w.sr != in_sr && w.sr * 2 != in_sr && w.sr * 4 != in_sr) return (HRESULT)0x80040205;
+        }
         IMFMediaType_ *mt = nullptr;
         HRESULT hr = dmo_to_mf_mt(pmt, &mt);
         if (hr < 0) return hr;
@@ -1084,10 +1172,32 @@ public:
     }
 };
 
+class Transform::PropBagTearOff final : public IPropertyBag_mft {
+    Transform *t_;
+public:
+    explicit PropBagTearOff(Transform *t) : t_(t) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return t_->AddRef(); }
+    ULONG WINAPI Release() override { return t_->Release(); }
+    HRESULT WINAPI Read(const WCHAR *name, void *var, tt::IUnknown *err_log) override
+    {
+        (void)err_log;
+        if (!name || !var) return E_POINTER;
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI Write(const WCHAR *name, void *var) override
+    {
+        if (!name || !var) return E_POINTER;
+        return S_OK;
+    }
+};
+
 void Transform::delete_dmo()
 {
     delete dmo_;
     dmo_ = nullptr;
+    delete propbag_;
+    propbag_ = nullptr;
 }
 
 HRESULT Transform::inner_qi(const GUID &iid, void **out)
@@ -1106,6 +1216,18 @@ HRESULT Transform::inner_qi(const GUID &iid, void **out)
         if (!d) return E_OUTOFMEMORY;
         AddRef();
         *out = static_cast<IMediaObject_mft *>(d);
+        return S_OK;
+    }
+    if (has_propbag() && *piid == IID_IPropertyBag_mft) {
+        PropBagTearOff *pb = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!propbag_) propbag_ = new (std::nothrow) PropBagTearOff(this);
+            pb = propbag_;
+        }
+        if (!pb) return E_OUTOFMEMORY;
+        AddRef();
+        *out = static_cast<IPropertyBag_mft *>(pb);
         return S_OK;
     }
     if (*piid == tt_mf_ifaces::IID_IMFVideoProcessorControl ||

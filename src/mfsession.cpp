@@ -653,11 +653,41 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
                 return hr;
             }
             obj->Release();
+            bool is_evr = false;
+            {
+                DWORD sid = 0;
+                if (ss->GetIdentifier(&sid) >= 0) {
+                    UINT32 cur_sid = 0;
+                    if (down->GetUINT32(MF_TOPONODE_STREAMID, &cur_sid) < 0)
+                        down->SetUINT32(MF_TOPONODE_STREAMID, sid);
+                }
+                IMFMediaSink_ *ms = nullptr;
+                if (ss->GetMediaSink(&ms) >= 0 && ms) {
+                    tt::IUnknown *vr = nullptr;
+                    if (ms->QueryInterface(IID_IMFVideoRenderer, (void **)&vr) >= 0 && vr) {
+                        is_evr = true;
+                        vr->Release();
+                    }
+                    ms->Release();
+                }
+            }
             IMFMediaTypeHandler_ *h = nullptr;
             hr = ss->GetMediaTypeHandler(&h);
             ss->Release();
             if (hr < 0) return hr;
-            if (h->IsMediaTypeSupported(type, nullptr) >= 0) { hr = h->SetCurrentMediaType(type); h->Release(); return hr; }
+            if (h->IsMediaTypeSupported(type, nullptr) >= 0) {
+                hr = h->SetCurrentMediaType(type);
+                h->Release();
+                if (hr >= 0 && is_evr && up->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) {
+                    IMFTransform_ *copier = nullptr;
+                    if (tt_mf_create_transform(type, &copier) >= 0 && copier) {
+                        if (copier->SetOutputType(0, type, 0) >= 0)
+                            return insert(up, up_out, down, in, copier, type);
+                        copier->Release();
+                    }
+                }
+                return hr;
+            }
             /* a Titania decoder/converter straight to one of the sink's types */
             IMFTransform_ *t = nullptr;
             hr = tt_mf_create_transform(type, &t);
@@ -774,14 +804,14 @@ public:
         HRESULT hr = sources.empty() ? MF_E_TOPO_UNSUPPORTED : S_OK;
         for (Node *n : sources) {
             if (hr < 0) break;
-            tt::IUnknown *u = nullptr;
             IMFPresentationDescriptor_ *pd = nullptr;
             IMFStreamDescriptor_ *sd = nullptr;
-            if (n->GetUnknown(MF_TOPONODE_SOURCE, IID_IMFMediaSource, (void **)&u) < 0) { hr = MF_E_TOPO_MISSING_SOURCE; break; }
-            u->Release();
             if (n->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd) < 0) { hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR; break; }
             pd->Release();
             if (n->GetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, IID_IMFStreamDescriptor, (void **)&sd) < 0) { hr = MF_E_TOPO_MISSING_STREAM_DESCRIPTOR; break; }
+            UINT64 mstart = 0;
+            if (n->GetUINT64(MF_TOPONODE_MEDIASTART, &mstart) < 0)
+                n->SetUINT64(MF_TOPONODE_MEDIASTART, 0);
             IMFMediaTypeHandler_ *h = nullptr;
             IMFMediaType_ *type = nullptr;
             sd->GetMediaTypeHandler(&h);
@@ -1112,13 +1142,11 @@ public:
     bool is_shutdown() { tt::ScopedLock l(lock_); return shutdown_; }
     HRESULT shutdown()
     {
-        ComRef<IMFPresentationTimeSource_> drop_src;
         std::vector<ComRef<IMFClockStateSink_>> drop_sinks;
         {
             tt::ScopedLock l(lock_);
             shutdown_ = true;
             state_ = MFCLOCK_STATE_STOPPED;
-            drop_src.swap(source_);
             drop_sinks.swap(sinks_);
         }
         return S_OK;

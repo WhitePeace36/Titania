@@ -33,18 +33,9 @@ public:
     tt::IUnknown *object, *state;
     IMFAsyncCallback_ *callback;
     HRESULT status = S_OK;
-    AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s) : object(o), state(s), callback(cb)
-    {
-        if (o) o->AddRef();
-        if (s) s->AddRef();
-        if (cb) cb->AddRef();
-    }
-    ~AsyncResult()
-    {
-        if (object) object->Release();
-        if (state) state->Release();
-        if (callback) callback->Release();
-    }
+    bool tracked_lock = false;
+    AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
+    ~AsyncResult();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -124,8 +115,34 @@ pthread_mutex_t platform_lock_m = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t platform_cv = PTHREAD_COND_INITIALIZER;
 int startup_count = 0;
 int platform_lock_count = 0;
+int live_async_results = 0;
+int async_result_locks = 0;
 bool platform_starting_up = false;
 bool platform_shutting_down = false;
+
+AsyncResult::AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
+    : object(o), state(s), callback(cb)
+{
+    if (o) o->AddRef();
+    if (s) s->AddRef();
+    if (cb) cb->AddRef();
+}
+
+AsyncResult::~AsyncResult()
+{
+    if (tracked_lock) {
+        tt::ScopedLock l(platform_lock_m);
+        if (live_async_results > 0) live_async_results--;
+        if (startup_count <= 0 && async_result_locks > live_async_results) {
+            int drop = async_result_locks - live_async_results;
+            async_result_locks = live_async_results;
+            platform_lock_count -= drop;
+        }
+    }
+    if (object) object->Release();
+    if (state) state->Release();
+    if (callback) callback->Release();
+}
 __thread int in_platform_transition = 0;
 struct PlatformEvBox {
     LONG refs = 1;
@@ -231,6 +248,7 @@ struct UserQueue {
     int running = 0;          /* items currently inside Invoke */
     bool draining = false;    /* WQ_STANDARD: drain job active; WQ_SERIAL: item dispatched to target */
     bool dead = false;
+    bool closing = false;     /* unlocked: drain remaining items, then exit */
     HANDLE wake = nullptr;    /* WQ_WINDOW: auto-reset event */
     bool long_running = false;
     /* shared work queue identity & MMCSS metadata (protected by queues_lock) */
@@ -427,7 +445,7 @@ void window_queue(void *p)
         while (run_one(q)) {}
         {
             tt::ScopedLock l(q->m);
-            if (q->dead) break;
+            if (q->dead || (q->closing && q->items.empty())) break;
         }
         w.MsgWaitForMultipleObjectsEx(1, &q->wake, 0xFFFFFFFF, 0x04FF /* QS_ALLINPUT */, 4 /* MWMO_INPUTAVAILABLE */);
         while (w.PeekMessageW(msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) { w.TranslateMessage(msg); w.DispatchMessageW(msg); }
@@ -573,8 +591,17 @@ void invoke_async_take(IMFAsyncResult_ *r, LONG priority = 0)
     if (put_result(queue, r, priority) < 0) put_result(1, r, priority);
 }
 
-void destroy_queue(UserQueue *q)
+void destroy_queue(UserQueue *q, bool drop_items = true)
 {
+    if (!drop_items) {
+        {
+            tt::ScopedLock l(q->m);
+            q->closing = true;
+            if (q->wake) w32().SetEvent(q->wake);
+        }
+        unref_queue(q);
+        return;
+    }
     std::deque<WorkEntry> dropped;
     {
         tt::ScopedLock l(q->m);
@@ -906,6 +933,11 @@ HRESULT tt_rtwq_shutdown(void)
         if (startup_count <= 0) return S_OK;
         if (--startup_count > 0) return S_OK;
         platform_lock_count--;
+        if (async_result_locks > live_async_results) {
+            int drop = async_result_locks - live_async_results;
+            async_result_locks = live_async_results;
+            platform_lock_count -= drop;
+        }
         if (!platform_shutting_down) {
             platform_shutting_down = true;
             set_shutting = true;
@@ -971,7 +1003,21 @@ HRESULT tt_rtwq_unlock_platform(void)
 HRESULT tt_rtwq_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new AsyncResult(obj, cb, state);
+    *out = nullptr;
+    AsyncResult *r = new (std::nothrow) AsyncResult(obj, cb, state);
+    if (!r) return E_OUTOFMEMORY;
+    {
+        tt::ScopedLock l(platform_lock_m);
+        if (startup_count > 0) {
+            r->tracked_lock = true;
+            live_async_results++;
+            if (live_async_results > async_result_locks) {
+                async_result_locks++;
+                platform_lock_count++;
+            }
+        }
+    }
+    *out = r;
     return S_OK;
 }
 
@@ -1085,7 +1131,7 @@ HRESULT tt_rtwq_unlock_work_queue(DWORD queue)
     }
     if (!q) return RTWQ_E_INVALID_WORKQUEUE;
     DWORD target = (q->type == WQ_SERIAL) ? q->target_id : 0;
-    destroy_queue(q);
+    destroy_queue(q, false);
     if (target) tt_rtwq_unlock_work_queue(target);
     return S_OK;
 }

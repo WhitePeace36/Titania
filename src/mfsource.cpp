@@ -295,10 +295,12 @@ class FileStream final : public tt::Com<FileStream, IMFByteStream_> {
     tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
-        ByteCount *c = new ByteCount(n);
-        IMFAsyncResult_ *r;
-        tt_mf_create_async_result(c, cb, state, &r);
+        ByteCount *c = new (std::nothrow) ByteCount(n);
+        if (!c) return E_OUTOFMEMORY;
+        IMFAsyncResult_ *r = nullptr;
+        HRESULT cr = tt_mf_create_async_result(c, cb, state, &r);
         c->Release();
+        if (cr < 0 || !r) return cr < 0 ? cr : E_OUTOFMEMORY;
         r->SetStatus(hr);
         tt_mf_invoke(r);
         r->Release();
@@ -469,14 +471,36 @@ class StreamByteStream final : public tt::Com<StreamByteStream, IMFByteStream_> 
     tt_mf_ifaces::ByteStreamExtState *ext_ = nullptr;
     HRESULT complete(HRESULT hr, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state)
     {
-        ByteCount *c = new ByteCount(n);
-        IMFAsyncResult_ *r;
-        tt_mf_create_async_result(c, cb, state, &r);
+        ByteCount *c = new (std::nothrow) ByteCount(n);
+        if (!c) return E_OUTOFMEMORY;
+        IMFAsyncResult_ *r = nullptr;
+        HRESULT cr = tt_mf_create_async_result(c, cb, state, &r);
         c->Release();
+        if (cr < 0 || !r) return cr < 0 ? cr : E_OUTOFMEMORY;
         r->SetStatus(hr);
         tt_mf_invoke(r);
         r->Release();
         return S_OK;
+    }
+    struct AsyncIoJob {
+        StreamByteStream *self;
+        BYTE *rbuf;
+        const BYTE *wbuf;
+        ULONG n;
+        IMFAsyncCallback_ *cb;
+        tt::IUnknown *state;
+        bool write;
+    };
+    static void run_io_job(void *p)
+    {
+        AsyncIoJob *j = (AsyncIoJob *)p;
+        ULONG done = 0;
+        HRESULT hr = j->write ? j->self->Write(j->wbuf, j->n, &done) : j->self->Read(j->rbuf, j->n, &done);
+        j->self->complete(hr, done, j->cb, j->state);
+        j->cb->Release();
+        if (j->state) j->state->Release();
+        j->self->Release();
+        delete j;
     }
     HRESULT seek_locked() { return s_->Seek((int64_t)pos_, 0 /* STREAM_SEEK_SET */, nullptr); }
 public:
@@ -548,9 +572,13 @@ public:
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!buf || !cb) return E_INVALIDARG;
-        ULONG got = 0;
-        HRESULT hr = Read(buf, n, &got);
-        return complete(hr, got, cb, state);
+        AsyncIoJob *j = new (std::nothrow) AsyncIoJob{ this, buf, nullptr, n, cb, state, false };
+        if (!j) return E_OUTOFMEMORY;
+        AddRef();
+        cb->AddRef();
+        if (state) state->AddRef();
+        tt_mf_queue_work(run_io_job, j);
+        return S_OK;
     }
     HRESULT WINAPI EndRead(IMFAsyncResult_ *r, ULONG *got) override { return end_count(r, got); }
     HRESULT WINAPI Write(const BYTE *buf, ULONG n, ULONG *written) override
@@ -568,9 +596,13 @@ public:
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!buf || !cb) return E_INVALIDARG;
-        ULONG done = 0;
-        HRESULT hr = Write(buf, n, &done);
-        return complete(hr, done, cb, state);
+        AsyncIoJob *j = new (std::nothrow) AsyncIoJob{ this, nullptr, buf, n, cb, state, true };
+        if (!j) return E_OUTOFMEMORY;
+        AddRef();
+        cb->AddRef();
+        if (state) state->AddRef();
+        tt_mf_queue_work(run_io_job, j);
+        return S_OK;
     }
     HRESULT WINAPI EndWrite(IMFAsyncResult_ *r, ULONG *written) override { return end_count(r, written); }
     HRESULT WINAPI Seek(int origin, LONGLONG off, DWORD flags, QWORD *pos) override
@@ -957,11 +989,15 @@ public:
     int av_index = 0;
     AVStream *st = nullptr;
     TtAvAnnexB annexb;
-    bool active = false, was_active = false, eos = false;
+    struct SampleReq {
+        tt::IUnknown *token;
+        bool thin;
+    };
+    bool active = false, was_active = false, eos = false, active_thin = false;
     std::deque<AVPacket *> packets;
     size_t packet_bytes = 0;
     bool queue_capped = false;
-    std::deque<tt::IUnknown *> requests;   /* tokens (nullptr allowed) */
+    std::deque<SampleReq> requests;   /* tokens (nullptr allowed) + requested thin state */
     ~SourceStream();
     MediaSource *acquire_source();
     MediaSource *detach_source();
@@ -1006,7 +1042,7 @@ public:
     void clear()
     {
         clear_packets();
-        for (auto *t : requests) if (t) t->Release();
+        for (auto &r : requests) if (r.token) r.token->Release();
         requests.clear();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaStream }); }
@@ -1322,26 +1358,36 @@ public:
             if (s->av_index == p->stream_index && s->active && !s->eos) { s->push_packet(p); return; }
         av.av_packet_free(&p);
     }
-    /* answers the first request of `s`; false when nothing could be done */
-    void deliver(SourceStream *s)
+    /* answers the first request of `s`; appends tokens/samples to release outside lock_ */
+    void deliver(SourceStream *s, std::vector<tt::IUnknown *> &drop)
     {
+        SourceStream::SampleReq req = s->requests.front();
+        s->requests.pop_front();
         AVPacket *p = nullptr;
+        bool skipped = false;
         for (;;) {
             while (s->packets.empty() && !demux_eof_) demux();
             if (s->packets.empty()) break;
             p = s->pop_packet();
-            if (thin_ && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(p->flags & AV_PKT_FLAG_KEY)) {
+            if (req.thin && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(p->flags & AV_PKT_FLAG_KEY)) {
+                skipped = true;
                 av.av_packet_free(&p);
                 p = nullptr;
                 continue;
             }
             break;
         }
-        tt::IUnknown *token = s->requests.front();
-        s->requests.pop_front();
+        if (req.thin != s->active_thin && (!req.thin || skipped || !p)) {
+            s->active_thin = req.thin;
+            PROPVARIANT tv = {};
+            tv.vt = VT_INT;
+            tv.lVal = s->active_thin ? 1 : 0;
+            s->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
+        }
+        tt::IUnknown *token = req.token;
         if (!p) {
-            if (token) token->Release();
-            for (auto *t : s->requests) if (t) t->Release();
+            if (token) drop.push_back(token);
+            for (auto &r : s->requests) if (r.token) drop.push_back(r.token);
             s->requests.clear();
             s->eos = true;
             s->event(MEEndOfStream);
@@ -1361,20 +1407,26 @@ public:
         } else tt_av_sample(p->data, (size_t)p->size, ts, tt_av_to_100ns(p->duration, tb), &smp);
         av.av_packet_free(&p);
         if (key) smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
-        if (token) { smp->SetUnknown(MFSampleExtension_Token, token); token->Release(); }
+        if (token) { smp->SetUnknown(MFSampleExtension_Token, token); drop.push_back(token); }
         s->event_unk(MEMediaSample, smp);
-        smp->Release();
+        drop.push_back(smp);
     }
     static void worker(void *p)
     {
         MediaSource *src = (MediaSource *)p;
         for (;;) {
-            tt::ScopedLock l(src->lock_);
-            SourceStream *s = nullptr;
-            if (src->state_ == STARTED)
-                for (auto *x : src->streams_) if (x->active && !x->requests.empty()) { s = x; break; }
-            if (!s) { src->worker_ = false; break; }
-            src->deliver(s);
+            std::vector<tt::IUnknown *> drop;
+            bool done = false;
+            {
+                tt::ScopedLock l(src->lock_);
+                SourceStream *s = nullptr;
+                if (src->state_ == STARTED)
+                    for (auto *x : src->streams_) if (x->active && !x->requests.empty()) { s = x; break; }
+                if (!s) { src->worker_ = false; done = true; }
+                else src->deliver(s, drop);
+            }
+            for (auto *u : drop) u->Release();
+            if (done) break;
         }
         src->Release();
     }
@@ -1431,19 +1483,12 @@ public:
         if (rate > 16.0f) return MF_E_UNSUPPORTED_RATE;
         tt::ScopedLock l(s->lock_);
         if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
-        bool thin_changed = (s->thin_ != (thin != 0));
         s->thin_ = (thin != 0);
         s->rate_ = rate;
         PROPVARIANT pv = {};
         pv.vt = VT_R4;
         pv.fltVal = rate;
         s->event((MediaEventType)217 /* MESourceRateChanged */, S_OK, &pv);
-        if (thin_changed) {
-            PROPVARIANT tv = {};
-            tv.vt = VT_INT;
-            tv.lVal = s->thin_ ? 1 : 0;
-            for (auto *st : s->streams_) if (st->active) st->event((MediaEventType)215 /* MEStreamThinMode */, S_OK, &tv);
-        }
         return S_OK;
     }
     HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
@@ -1576,7 +1621,7 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
         else if (!active || src->state_ == MediaSource::STOPPED) hr = MF_E_MEDIA_SOURCE_WRONGSTATE;
         else if (eos) hr = MF_E_END_OF_STREAM;
         else {
-            requests.push_back(token);
+            requests.push_back({ token, src->thin_ });
             pushed = true;
             src->kick();
         }

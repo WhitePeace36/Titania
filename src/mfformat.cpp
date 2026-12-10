@@ -1593,10 +1593,34 @@ struct IMFQualityAdvise_evr : tt::IUnknown {
     virtual HRESULT WINAPI GetQualityLevel(DWORD *level) = 0;
     virtual HRESULT WINAPI DropTime(LONGLONG interval) = 0;
 };
+struct IMFQualityAdviseLimits_evr : tt::IUnknown {
+    virtual HRESULT WINAPI GetMaximumDropMode(DWORD *mode) = 0;
+    virtual HRESULT WINAPI GetMinimumQualityLevel(DWORD *level) = 0;
+};
+struct IQualProp_evr : tt::IUnknown {
+    virtual HRESULT WINAPI get_FramesDroppedInRenderer(int *frames) = 0;
+    virtual HRESULT WINAPI get_FramesDrawn(int *frames) = 0;
+    virtual HRESULT WINAPI get_AvgFrameRate(int *fps) = 0;
+    virtual HRESULT WINAPI get_Jitter(int *jitter) = 0;
+    virtual HRESULT WINAPI get_AvgSyncOffset(int *offset) = 0;
+    virtual HRESULT WINAPI get_DevSyncOffset(int *offset) = 0;
+};
+struct IDirect3DDeviceManager9_evr : tt::IUnknown {
+    virtual HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT token) = 0;
+    virtual HRESULT WINAPI OpenDeviceHandle(HANDLE *handle) = 0;
+    virtual HRESULT WINAPI CloseDeviceHandle(HANDLE handle) = 0;
+    virtual HRESULT WINAPI TestDevice(HANDLE handle) = 0;
+    virtual HRESULT WINAPI LockDevice(HANDLE handle, void **device, BOOL block) = 0;
+    virtual HRESULT WINAPI UnlockDevice(HANDLE handle, BOOL save_state) = 0;
+    virtual HRESULT WINAPI GetVideoService(HANDLE handle, const GUID &riid, void **service) = 0;
+};
 
 namespace {
 TT_GUID(IID_IDirect3DDevice9_evr, 0xd0223b96, 0xbf7a, 0x43fd, 0x92, 0xbd, 0xa4, 0x3b, 0x0d, 0x82, 0xb9, 0xeb);
 TT_GUID(IID_IDirect3DDevice9Ex_evr, 0xb18b10ce, 0x2649, 0x405a, 0x87, 0x0f, 0x95, 0xf7, 0x77, 0xd4, 0x31, 0x3a);
+TT_GUID(IID_IDirect3DDeviceManager9_evr, 0xa0cade0f, 0x06d5, 0x4cf4, 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75);
+TT_GUID(IID_IQualProp_evr, 0x1bd0ecb0, 0xf8e2, 0x11ce, 0xaa, 0xc6, 0x00, 0x20, 0xaf, 0x0b, 0x99, 0xa6);
+TT_GUID(IID_IMFQualityAdviseLimits_evr, 0xdfcd8e4e, 0x30b5, 0x4567, 0xac, 0xaa, 0x8e, 0xb5, 0xb7, 0x85, 0x3d, 0xc9);
 TT_GUID(IID_IMFVideoDeviceID_, 0xa38d9567, 0x5a9c, 0x4f3c, 0xb2, 0x93, 0x8e, 0xb4, 0x15, 0xb2, 0x79, 0xba);
 TT_GUID(IID_IMFVideoPresenter_, 0x29aff080, 0x182a, 0x4a5d, 0xaf, 0x3b, 0x44, 0x8f, 0x3a, 0x63, 0x46, 0xcb);
 TT_GUID(IID_IMFVideoMixerControl_, 0xa5c6c53f, 0xc202, 0x4aa5, 0x96, 0x95, 0x17, 0x5b, 0xa8, 0xc5, 0x08, 0xa5);
@@ -2489,6 +2513,100 @@ public:
     HRESULT WINAPI GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type) override;
     HRESULT WINAPI SetSurfaceType(DWORD type) override;
 };
+class PresenterQualProp final : public IQualProp_evr {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterQualProp(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI get_FramesDroppedInRenderer(int *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_FramesDrawn(int *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_AvgFrameRate(int *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_Jitter(int *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_AvgSyncOffset(int *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_DevSyncOffset(int *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+};
+class PresenterPosMapper final : public IMFVideoPositionMapper_ {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterPosMapper(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI MapOutputCoordinateToInputStream(float xo, float yo, DWORD, DWORD, float *xi, float *yi) override
+    {
+        if (!xi || !yi) return E_POINTER;
+        *xi = xo; *yi = yo;
+        return S_OK;
+    }
+};
+class PresenterRateSupport final : public IMFRateSupport_ {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterRateSupport(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetSlowestRate(int dir, BOOL, float *rate) override
+    {
+        if (!rate) return E_POINTER;
+        if (dir < 0 || dir > 1) return E_INVALIDARG;
+        *rate = 0.0f;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFastestRate(int dir, BOOL, float *rate) override
+    {
+        if (!rate) return E_POINTER;
+        if (dir < 0 || dir > 1) return E_INVALIDARG;
+        *rate = (dir == 1) ? -1000.0f : 1000.0f;
+        return S_OK;
+    }
+    HRESULT WINAPI IsRateSupported(BOOL, float rate, float *nearest) override
+    {
+        if (nearest) *nearest = rate;
+        return S_OK;
+    }
+};
+class PresenterQualityAdvise final : public IMFQualityAdvise_evr {
+    EvrVideoPresenter *p_;
+    DWORD drop_mode_ = 0, quality_level_ = 0;
+public:
+    explicit PresenterQualityAdvise(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetDropMode(DWORD mode) override { if (mode > 5) return (HRESULT)0xC00D3700; drop_mode_ = mode; return S_OK; }
+    HRESULT WINAPI SetQualityLevel(DWORD level) override { if (level > 5) return (HRESULT)0xC00D3701; quality_level_ = level; return S_OK; }
+    HRESULT WINAPI GetDropMode(DWORD *mode) override { if (!mode) return E_POINTER; *mode = drop_mode_; return S_OK; }
+    HRESULT WINAPI GetQualityLevel(DWORD *level) override { if (!level) return E_POINTER; *level = quality_level_; return S_OK; }
+    HRESULT WINAPI DropTime(LONGLONG) override { return (HRESULT)0xC00D3702; }
+};
+class PresenterQualityLimits final : public IMFQualityAdviseLimits_evr {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterQualityLimits(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetMaximumDropMode(DWORD *mode) override { if (!mode) return E_POINTER; *mode = 0; return S_OK; }
+    HRESULT WINAPI GetMinimumQualityLevel(DWORD *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
+};
+class PresenterD3DManager final : public IDirect3DDeviceManager9_evr {
+    EvrVideoPresenter *p_;
+public:
+    explicit PresenterD3DManager(EvrVideoPresenter *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT token) override;
+    HRESULT WINAPI OpenDeviceHandle(HANDLE *handle) override;
+    HRESULT WINAPI CloseDeviceHandle(HANDLE handle) override;
+    HRESULT WINAPI TestDevice(HANDLE handle) override;
+    HRESULT WINAPI LockDevice(HANDLE handle, void **device, BOOL block) override;
+    HRESULT WINAPI UnlockDevice(HANDLE handle, BOOL save_state) override;
+    HRESULT WINAPI GetVideoService(HANDLE handle, const GUID &riid, void **service) override;
+};
 
 class EvrVideoPresenter final : public tt::AggCom<EvrVideoPresenter, IMFVideoPresenter_> {
 public:
@@ -2498,6 +2616,13 @@ public:
     PresenterLookupClient lookup_client_{ this };
     PresenterGetService get_service_{ this };
     PresenterMemConfig mem_config_{ this };
+    PresenterQualProp qual_prop_{ this };
+    PresenterPosMapper pos_mapper_{ this };
+    PresenterRateSupport rate_support_{ this };
+    PresenterQualityAdvise quality_advise_{ this };
+    PresenterQualityLimits quality_limits_{ this };
+    PresenterD3DManager d3d_mgr_{ this };
+    EvrComBox<IDirect3DDeviceManager9_evr> *inner_dm_ = nullptr;
     EvrComBox<IMFTransform_> *mixer_ = nullptr;
     IMFPresentationClock_ *clock_ = nullptr;
     EvrComBox<IMFFormatMediaType_> *media_type_ = nullptr;
@@ -2512,18 +2637,51 @@ public:
 
     ~EvrVideoPresenter()
     {
+        if (inner_dm_) inner_dm_->unpin();
         if (media_type_) media_type_->unpin();
         if (mixer_) mixer_->unpin();
         if (clock_) clock_->Release();
     }
+    EvrComBox<IDirect3DDeviceManager9_evr> *ensure_dm()
+    {
+        {
+            tt::ScopedLock l(lock_);
+            if (inner_dm_) { inner_dm_->pin(); return inner_dm_; }
+        }
+        typedef HRESULT (WINAPI *create_dm_t)(UINT *, void **);
+        static void *dm_slot;
+        auto create_dm = (create_dm_t)tt_cached_builtin(&dm_slot, "dxva2", "DXVA2CreateDirect3DDeviceManager9");
+        if (!create_dm) return nullptr;
+        UINT token = 0;
+        IDirect3DDeviceManager9_evr *raw = nullptr;
+        if (create_dm(&token, (void **)&raw) < 0 || !raw) return nullptr;
+        EvrComBox<IDirect3DDeviceManager9_evr> *box = new (std::nothrow) EvrComBox<IDirect3DDeviceManager9_evr>(raw);
+        if (!box) { raw->Release(); return nullptr; }
+        EvrComBox<IDirect3DDeviceManager9_evr> *ret = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!inner_dm_) { inner_dm_ = box; box = nullptr; }
+            ret = inner_dm_;
+            ret->pin();
+        }
+        if (box) box->unpin();
+        return ret;
+    }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         if (guid_eq(iid, IID_IMFVideoDeviceID_)) { *out = &dev_id_; AddRef(); return S_OK; }
         if (guid_eq(iid, IID_IMFVideoDisplayControl)) { *out = &display_; AddRef(); return S_OK; }
         if (guid_eq(iid, IID_IMFTopologyServiceLookupClient_)) { *out = &lookup_client_; AddRef(); return S_OK; }
         if (guid_eq(iid, IID_IMFGetService)) { *out = &get_service_; AddRef(); return S_OK; }
         if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) { *out = &mem_config_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IQualProp_evr)) { *out = &qual_prop_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFVideoPositionMapper_)) { *out = &pos_mapper_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFRateSupport)) { *out = &rate_support_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFQualityAdvise_evr)) { *out = &quality_advise_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IMFQualityAdviseLimits_evr)) { *out = &quality_limits_; AddRef(); return S_OK; }
+        if (guid_eq(iid, IID_IDirect3DDeviceManager9_evr)) { *out = &d3d_mgr_; AddRef(); return S_OK; }
         return qi(iid, out, { &IID_IMFClockStateSink, &IID_IMFVideoPresenter_ });
     }
     HRESULT WINAPI OnClockStart(LONGLONG, LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
@@ -2650,9 +2808,10 @@ HRESULT WINAPI PresenterDisplay::GetAspectRatioMode(DWORD *mode)
 }
 HRESULT WINAPI PresenterDisplay::SetVideoWindow(HWND hwnd)
 {
+    if (!hwnd) return E_INVALIDARG;
     static void *is_win_slot;
     auto is_win = (BOOL (WINAPI *)(HWND))tt_cached_builtin(&is_win_slot, "user32", "IsWindow");
-    if (hwnd && is_win && !is_win(hwnd)) return E_INVALIDARG;
+    if (is_win && !is_win(hwnd)) return E_INVALIDARG;
     tt::ScopedLock l(p_->lock_);
     p_->hwnd_ = hwnd;
     return S_OK;
@@ -2731,15 +2890,104 @@ HRESULT WINAPI PresenterGetService::GetService(const GUID &service, const GUID &
     if (!out) return E_POINTER;
     *out = nullptr;
     if (guid_eq(service, MR_VIDEO_RENDER_SERVICE)) {
-        if (guid_eq(iid, IID_IMFVideoDisplayControl) || guid_eq(iid, IID_IMFVideoPresenter_) || guid_eq(iid, IID_IMFClockStateSink))
+        if (guid_eq(iid, IID_IMFVideoDisplayControl) || guid_eq(iid, IID_IMFVideoPresenter_) || guid_eq(iid, IID_IMFClockStateSink) ||
+            guid_eq(iid, IID_IMFVideoPositionMapper_) || guid_eq(iid, IID_IMFTopologyServiceLookupClient_) ||
+            guid_eq(iid, IID_IQualProp_evr) || guid_eq(iid, IID_IMFRateSupport) || guid_eq(iid, IID_IMFGetService) ||
+            guid_eq(iid, IID_IMFVideoDeviceID_) || guid_eq(iid, IID_IMFQualityAdvise_evr) ||
+            guid_eq(iid, IID_IMFQualityAdviseLimits_evr) || guid_eq(iid, IID_IDirect3DDeviceManager9_evr))
             return p_->QueryInterface(iid, out);
         return E_NOINTERFACE;
     }
     if (guid_eq(service, MR_VIDEO_ACCELERATION_SERVICE_)) {
-        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) return p_->QueryInterface(iid, out);
+        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr) || guid_eq(iid, IID_IDirect3DDeviceManager9_evr))
+            return p_->QueryInterface(iid, out);
         return E_NOINTERFACE;
     }
     return MF_E_UNSUPPORTED_SERVICE;
+}
+
+HRESULT WINAPI PresenterQualProp::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterQualProp::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterQualProp::Release() { return p_->Release(); }
+
+HRESULT WINAPI PresenterPosMapper::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterPosMapper::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterPosMapper::Release() { return p_->Release(); }
+
+HRESULT WINAPI PresenterRateSupport::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterRateSupport::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterRateSupport::Release() { return p_->Release(); }
+
+HRESULT WINAPI PresenterQualityAdvise::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterQualityAdvise::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterQualityAdvise::Release() { return p_->Release(); }
+
+HRESULT WINAPI PresenterQualityLimits::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterQualityLimits::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterQualityLimits::Release() { return p_->Release(); }
+
+HRESULT WINAPI PresenterD3DManager::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }
+ULONG WINAPI PresenterD3DManager::AddRef() { return p_->AddRef(); }
+ULONG WINAPI PresenterD3DManager::Release() { return p_->Release(); }
+HRESULT WINAPI PresenterD3DManager::ResetDevice(tt::IUnknown *device, UINT token)
+{
+    auto *b = p_->ensure_dm();
+    if (!b) return E_NOTIMPL;
+    HRESULT hr = b->p->ResetDevice(device, token);
+    b->unpin();
+    return hr;
+}
+HRESULT WINAPI PresenterD3DManager::OpenDeviceHandle(HANDLE *handle)
+{
+    if (!handle) return E_POINTER;
+    *handle = nullptr;
+    auto *b = p_->ensure_dm();
+    if (!b) return E_NOTIMPL;
+    HRESULT hr = b->p->OpenDeviceHandle(handle);
+    b->unpin();
+    return hr;
+}
+HRESULT WINAPI PresenterD3DManager::CloseDeviceHandle(HANDLE handle)
+{
+    auto *b = p_->ensure_dm();
+    if (!b) return E_NOTIMPL;
+    HRESULT hr = b->p->CloseDeviceHandle(handle);
+    b->unpin();
+    return hr;
+}
+HRESULT WINAPI PresenterD3DManager::TestDevice(HANDLE handle)
+{
+    auto *b = p_->ensure_dm();
+    if (!b) return E_NOTIMPL;
+    HRESULT hr = b->p->TestDevice(handle);
+    b->unpin();
+    return hr;
+}
+HRESULT WINAPI PresenterD3DManager::LockDevice(HANDLE handle, void **device, BOOL block)
+{
+    if (device) *device = nullptr;
+    auto *b = p_->ensure_dm();
+    if (!b) return E_NOTIMPL;
+    HRESULT hr = b->p->LockDevice(handle, device, block);
+    b->unpin();
+    return hr;
+}
+HRESULT WINAPI PresenterD3DManager::UnlockDevice(HANDLE handle, BOOL save_state)
+{
+    auto *b = p_->ensure_dm();
+    if (!b) return E_NOTIMPL;
+    HRESULT hr = b->p->UnlockDevice(handle, save_state);
+    b->unpin();
+    return hr;
+}
+HRESULT WINAPI PresenterD3DManager::GetVideoService(HANDLE handle, const GUID &riid, void **service)
+{
+    if (service) *service = nullptr;
+    auto *b = p_->ensure_dm();
+    if (!b) return E_NOTIMPL;
+    HRESULT hr = b->p->GetVideoService(handle, riid, service);
+    b->unpin();
+    return hr;
 }
 
 HRESULT WINAPI PresenterMemConfig::QueryInterface(const GUID &iid, void **out) { return p_->QueryInterface(iid, out); }

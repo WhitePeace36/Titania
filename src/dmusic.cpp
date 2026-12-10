@@ -3782,6 +3782,7 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
     struct TrackEntry { ComRef<IDirectMusicTrack8_> track; DWORD group; DWORD flags; };
     std::vector<TrackEntry> tracks_;
     std::vector<MidiSegEvent> midi_events_;
+    bool std_midi_file_ = false;
     ComRef<IDirectMusicGraph_> graph_;
     std::vector<DWORD> pchannels_;
     std::vector<GUID> notifs_;
@@ -3943,6 +3944,7 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
             old_tracks.swap(self->tracks_);   /* L8: reload replaces previously loaded tracks */
             self->tracks_.swap(new_tracks);
             self->midi_events_.swap(parsed_events);
+            self->std_midi_file_ = false;
         }
     }
 public:
@@ -3957,14 +3959,16 @@ public:
         std::lock_guard<std::mutex> l(g_dm_seg_mu);
         g_dm_segs.erase(static_cast<IDirectMusicSegment8_ *>(this));
     }
-    static std::vector<MidiSegEvent> copy_midi_events(IDirectMusicSegment8_ *seg)
+    static std::vector<MidiSegEvent> copy_midi_events(IDirectMusicSegment8_ *seg, bool *std_midi = nullptr)
     {
         std::vector<MidiSegEvent> out;
+        if (std_midi) *std_midi = false;
         std::lock_guard<std::mutex> gl(g_dm_seg_mu);
         auto it = g_dm_segs.find(seg);
         if (it != g_dm_segs.end()) {
             std::lock_guard<std::mutex> sl(it->second->mtx_);
             out = it->second->midi_events_;
+            if (std_midi) *std_midi = it->second->std_midi_file_;
         }
         return out;
     }
@@ -4155,7 +4159,7 @@ public:
         for (auto &t : snap) {
             if (!t.track || (dwGroupBits && !(t.group & dwGroupBits))) continue;
             if (t.track.get()->IsParamSupported(&g) == S_OK) {
-                if (matched == dwIndex) { hr = t.track.get()->GetParam(&g, mtTime, pmtNext, pParam); break; }
+                if (matched == dwIndex || dwIndex == 0x80000000u) { hr = t.track.get()->GetParam(&g, mtTime, pmtNext, pParam); break; }
                 matched++;
             }
         }
@@ -4169,15 +4173,17 @@ public:
         {
             std::lock_guard<std::mutex> l(mtx_);
             snap = tracks_;
+            if (guid_eq(g, GUID_StandardMIDIFile_)) std_midi_file_ = true;
         }
         HRESULT hr = DMUS_E_TRACK_NOT_FOUND_;
         DWORD matched = 0;
+        const bool all_tracks = (dwIndex == 0x80000000u || dwIndex == 0xFFFFFFFFu);
         for (auto &t : snap) {
             if (!t.track || (dwGroupBits && !(t.group & dwGroupBits))) continue;
             if (t.track.get()->IsParamSupported(&g) == S_OK) {
-                if (matched == dwIndex || dwIndex == 0xFFFFFFFFu) {
+                if (matched == dwIndex || all_tracks) {
                     hr = t.track.get()->SetParam(&g, mtTime, pParam);
-                    if (dwIndex != 0xFFFFFFFFu) break;
+                    if (!all_tracks) break;
                 }
                 matched++;
             }
@@ -4600,13 +4606,34 @@ public:
         if (gr.get()->GetTool(0, &first_tool) != S_OK || !first_tool) return;
         first_tool->Release();
 
-        std::vector<MidiSegEvent> events = DirectMusicSegmentObj::copy_midi_events(pSegment);
+        bool std_midi = false;
+        std::vector<MidiSegEvent> events = DirectMusicSegmentObj::copy_midi_events(pSegment, &std_midi);
         DMUS_PMSG_ *dirty = nullptr;
         if (AllocPMsg(sizeof(DMUS_PMSG_), &dirty) == S_OK && dirty) {
             dirty->mtTime = start_mt;
             dirty->dwFlags = DMUS_PMSGF_MUSICTIME_;
             dirty->dwType = DMUS_PMSGT_DIRTY_;
             dispatch_pmsg_through_graph(dirty);
+        }
+        if (std_midi) {
+            bool has_patch[16] = {};
+            for (const auto &ev : events) {
+                if (ev.kind == MidiSegEvent::Patch && ev.pchannel < 16)
+                    has_patch[ev.pchannel] = true;
+            }
+            for (DWORD ch = 0; ch < 16; ch++) {
+                if (has_patch[ch]) continue;
+                DMUS_PMSG_ *raw = nullptr;
+                if (AllocPMsg(sizeof(DMUS_PATCH_PMSG_), &raw) == S_OK && raw) {
+                    auto *pm = (DMUS_PATCH_PMSG_ *)raw;
+                    pm->hdr.mtTime = start_mt;
+                    pm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                    pm->hdr.dwPChannel = ch;
+                    pm->hdr.dwType = DMUS_PMSGT_PATCH_;
+                    pm->byInstrument = 0;
+                    dispatch_pmsg_through_graph(raw);
+                }
+            }
         }
         for (const auto &ev : events) {
             if (ev.kind == MidiSegEvent::Patch) {

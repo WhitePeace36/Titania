@@ -772,6 +772,20 @@ struct MtBox {
     }
 };
 
+struct StreamBox {
+    IMFMediaStream_ *p;
+    LONG refs = 1;
+    explicit StreamBox(IMFMediaStream_ *s) : p(s) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+
 class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     struct StreamInfo {
         DWORD id = 0;
@@ -780,13 +794,94 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         IMFStreamDescriptor_ *sd = nullptr;
         IMFMediaType_ *native = nullptr;
         MtBox *current = nullptr;
+        StreamBox *stream = nullptr;
         bool eos = false;
+        bool has_ts = false;
+        LONGLONG last_ts = 0;
     };
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     IMFMediaSource_ *source_ = nullptr;
     IMFPresentationDescriptor_ *pd_ = nullptr;
     std::vector<StreamInfo> streams_;
     bool shutdown_src_ = false;
+    bool need_restart_ = true;
+    bool has_pending_pos_ = false;
+    LONGLONG pending_pos_ = 0;
+
+    HRESULT ensure_started()
+    {
+        DWORD want_streams = 0;
+        bool has_pos = false;
+        LONGLONG pos_val = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (!need_restart_) return S_OK;
+            for (const auto &s : streams_) if (s.selected) want_streams++;
+            has_pos = has_pending_pos_;
+            pos_val = pending_pos_;
+            has_pending_pos_ = false;
+        }
+        PROPVARIANT pv = {};
+        if (has_pos) { pv.vt = VT_I8; pv.hVal = pos_val; }
+        static constexpr GUID kGuidNull = {};
+        HRESULT hr = source_->Start(pd_, &kGuidNull, &pv);
+        if (hr < 0) return hr;
+        bool got_started = false;
+        DWORD got_streams = 0;
+        std::vector<StreamBox *> old_boxes;
+        for (int iter = 0; iter < 128; iter++) {
+            DWORD eflags = (got_started && got_streams >= want_streams) ? 1u /* MF_EVENT_FLAG_NO_WAIT */ : 0u;
+            IMFMediaEvent_ *ev = nullptr;
+            HRESULT ehr = source_->GetEvent(eflags, &ev);
+            if (ehr < 0 || !ev) break;
+            MediaEventType et = (MediaEventType)0;
+            ev->GetType(&et);
+            if (et == MESourceStarted || et == MESourceSeeked) {
+                got_started = true;
+            } else if (et == MENewStream || et == MEUpdatedStream) {
+                PROPVARIANT v = {};
+                if (ev->GetValue(&v) >= 0) {
+                    if (v.vt == VT_UNKNOWN && v.punkVal) {
+                        tt::IUnknown *u = (tt::IUnknown *)v.punkVal;
+                        IMFMediaStream_ *ms = nullptr;
+                        if (u->QueryInterface(IID_IMFMediaStream, (void **)&ms) >= 0 && ms) {
+                            DWORD sid = 0;
+                            IMFStreamDescriptor_ *sd = nullptr;
+                            if (ms->GetStreamDescriptor(&sd) >= 0 && sd) {
+                                sd->GetStreamIdentifier(&sid);
+                                sd->Release();
+                            }
+                            StreamBox *nb = new (std::nothrow) StreamBox(ms);
+                            if (!nb) {
+                                ms->Release();
+                            } else {
+                                tt::ScopedLock l(lock_);
+                                bool placed = false;
+                                for (auto &si : streams_) {
+                                    if (si.id == sid) {
+                                        if (si.stream) old_boxes.push_back(si.stream);
+                                        si.stream = nb;
+                                        placed = true;
+                                        break;
+                                    }
+                                }
+                                if (!placed) old_boxes.push_back(nb);
+                            }
+                            got_streams++;
+                        }
+                        u->Release();
+                    }
+                }
+            }
+            ev->Release();
+        }
+        for (StreamBox *b : old_boxes) b->unpin();
+        {
+            tt::ScopedLock l(lock_);
+            need_restart_ = false;
+        }
+        return S_OK;
+    }
 
     StreamInfo *stream_of(DWORD index, DWORD *out_idx = nullptr)
     {
@@ -811,6 +906,7 @@ public:
     ~GenericSourceReader()
     {
         for (auto &s : streams_) {
+            if (s.stream) s.stream->unpin();
             if (s.current) s.current->unpin();
             if (s.native) s.native->Release();
             if (s.sd) s.sd->Release();
@@ -883,19 +979,28 @@ public:
     HRESULT WINAPI SetStreamSelection(DWORD index, BOOL selected) override
     {
         std::vector<DWORD> pd_indices;
+        bool changed = false;
         {
             tt::ScopedLock l(lock_);
             if (index == ALL_STREAMS) {
                 pd_indices.reserve(streams_.size());
                 for (size_t i = 0; i < streams_.size(); i++) {
-                    streams_[i].selected = selected ? TRUE : FALSE;
+                    BOOL ns = selected ? TRUE : FALSE;
+                    if (streams_[i].selected != ns) changed = true;
+                    streams_[i].selected = ns;
                     pd_indices.push_back(streams_[i].pd_index);
                 }
             } else {
                 StreamInfo *s = stream_of(index);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
-                s->selected = selected ? TRUE : FALSE;
+                BOOL ns = selected ? TRUE : FALSE;
+                if (s->selected != ns) changed = true;
+                s->selected = ns;
                 pd_indices.push_back(s->pd_index);
+            }
+            if (changed) {
+                need_restart_ = true;
+                for (auto &si : streams_) { si.has_ts = false; si.last_ts = 0; si.eos = false; }
             }
         }
         if (pd_) {
@@ -992,9 +1097,12 @@ public:
     }
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
     {
-        (void)format; (void)pos;
+        (void)format;
         tt::ScopedLock l(lock_);
-        for (auto &s : streams_) s.eos = false;
+        for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
+        need_restart_ = true;
+        if (pos.vt == VT_I8) { has_pending_pos_ = true; pending_pos_ = pos.hVal; }
+        else { has_pending_pos_ = false; pending_pos_ = 0; }
         return S_OK;
     }
     HRESULT WINAPI ReadSample(DWORD index, DWORD flags, DWORD *actual, DWORD *stream_flags, LONGLONG *ts, IMFSample_ **sample) override
@@ -1009,13 +1117,47 @@ public:
             if (index == ALL_STREAMS /* MF_SOURCE_READER_ANY_STREAM */) {
                 bool found = false;
                 for (size_t i = 0; i < streams_.size(); i++) {
-                    if (streams_[i].selected) { idx = (DWORD)i; found = true; break; }
+                    if (streams_[i].selected && !streams_[i].eos && !streams_[i].has_ts) {
+                        idx = (DWORD)i;
+                        found = true;
+                        break;
+                    }
                 }
-                if (!found) return MF_E_INVALIDREQUEST;
+                if (!found) {
+                    LONGLONG best_ts = 0;
+                    for (size_t i = 0; i < streams_.size(); i++) {
+                        if (!streams_[i].selected || streams_[i].eos) continue;
+                        if (!found || streams_[i].last_ts < best_ts) {
+                            best_ts = streams_[i].last_ts;
+                            idx = (DWORD)i;
+                            found = true;
+                        }
+                    }
+                }
+                if (!found) {
+                    bool any_sel = false;
+                    for (size_t i = 0; i < streams_.size(); i++) if (streams_[i].selected) { idx = (DWORD)i; any_sel = true; break; }
+                    if (!any_sel) {
+                        if (stream_flags) *stream_flags = RF_ERROR;
+                        return MF_E_INVALIDREQUEST;
+                    }
+                    if (actual) *actual = idx;
+                    if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
+                    return S_OK;
+                }
             } else {
                 StreamInfo *s = stream_of(index, &idx);
                 if (!s) return MF_E_INVALIDSTREAMNUMBER;
-                if (!s->selected) return MF_E_INVALIDREQUEST;
+                if (!s->selected) {
+                    if (actual) *actual = idx;
+                    if (stream_flags) *stream_flags = RF_ERROR;
+                    return MF_E_INVALIDREQUEST;
+                }
+                if (s->eos) {
+                    if (actual) *actual = idx;
+                    if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
+                    return S_OK;
+                }
             }
         }
         if (actual) *actual = idx;
@@ -1023,6 +1165,79 @@ public:
             if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
             return S_OK;
         }
+        HRESULT hr = ensure_started();
+        if (hr < 0) {
+            if (stream_flags) *stream_flags = RF_ERROR;
+            return hr;
+        }
+        StreamBox *sb = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (idx < streams_.size() && streams_[idx].stream) {
+                sb = streams_[idx].stream;
+                sb->pin();
+            }
+        }
+        if (!sb) {
+            if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
+            return S_OK;
+        }
+        hr = sb->p->RequestSample(nullptr);
+        if (hr < 0) {
+            sb->unpin();
+            if (hr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
+                tt::ScopedLock l(lock_);
+                if (idx < streams_.size()) streams_[idx].eos = true;
+                if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
+                return S_OK;
+            }
+            if (stream_flags) *stream_flags = RF_ERROR;
+            return hr;
+        }
+        for (int iter = 0; iter < 64; iter++) {
+            IMFMediaEvent_ *ev = nullptr;
+            hr = sb->p->GetEvent(0, &ev);
+            if (hr < 0 || !ev) break;
+            MediaEventType et = (MediaEventType)0;
+            ev->GetType(&et);
+            if (et == MEMediaSample) {
+                PROPVARIANT v = {};
+                IMFSample_ *smp = nullptr;
+                if (ev->GetValue(&v) >= 0) {
+                    if (v.vt == VT_UNKNOWN && v.punkVal) {
+                        tt::IUnknown *u = (tt::IUnknown *)v.punkVal;
+                        u->QueryInterface(IID_IMFSample, (void **)&smp);
+                        u->Release();
+                    }
+                }
+                ev->Release();
+                LONGLONG st = 0;
+                if (smp) smp->GetSampleTime(&st);
+                {
+                    tt::ScopedLock l(lock_);
+                    if (idx < streams_.size()) {
+                        streams_[idx].has_ts = true;
+                        streams_[idx].last_ts = st;
+                    }
+                }
+                if (ts) *ts = st;
+                if (sample) *sample = smp; else if (smp) smp->Release();
+                sb->unpin();
+                return S_OK;
+            }
+            if (et == MEEndOfStream) {
+                ev->Release();
+                {
+                    tt::ScopedLock l(lock_);
+                    if (idx < streams_.size()) streams_[idx].eos = true;
+                }
+                if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
+                sb->unpin();
+                return S_OK;
+            }
+            ev->Release();
+        }
+        sb->unpin();
         if (stream_flags) *stream_flags = RF_ENDOFSTREAM;
         return S_OK;
     }
