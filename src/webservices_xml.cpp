@@ -5189,7 +5189,8 @@ HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envV
 }
 
 static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const void *typeDesc,
-                                  WS_HEAP *heap, void *dst, ULONG dstSize, WS_ERROR *error, int recDepth = 0);
+                                  WS_HEAP *heap, void *dst, ULONG dstSize, WS_ERROR *error,
+                                  int recDepth = 0, bool structStartElem = true);
 static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const void *typeDesc,
                                    const void *src, ULONG srcSize, WS_ERROR *error, int recDepth = 0);
 static HRESULT read_element_internal(WS_XML_READER *reader, const WS_ELEMENT_DESCRIPTION *elementDescription,
@@ -5205,7 +5206,7 @@ static bool field_in_bounds(ULONG structSize, ULONG offset, ULONG len) {
 }
 
 static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRIPTION *sd,
-                                   WS_HEAP *heap, void *dst, WS_ERROR *error, int recDepth) {
+                                   WS_HEAP *heap, void *dst, WS_ERROR *error, int recDepth, bool readStartElem = true) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
     if (!probe_read_t(sd)) return E_INVALIDARG;
     if (sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount)) return E_INVALIDARG;
@@ -5227,8 +5228,8 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             elemFields.push_back(f);
     }
 
-    /* Read attributes from current start element BEFORE advancing into children */
-    if (reader->curNode && !reader->atEndElement && reader->curNode->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) {
+    /* Read attributes from current start element BEFORE advancing into children (only when positioned on struct's own start element) */
+    if (readStartElem && reader->curNode && !reader->atEndElement && reader->curNode->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) {
         for (const auto *f : attrFields) {
             if (!f->localName) continue;
             WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
@@ -5290,8 +5291,8 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
         }
     }
 
-    /* Advance past start element if we are positioned on it */
-    if (reader->curNode && !reader->atEndElement && reader->curNode->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) {
+    /* Advance past start element if we are positioned on the struct's own start element */
+    if (readStartElem && reader->curNode && !reader->atEndElement && reader->curNode->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) {
         HRESULT hr = WsReadStartElement(reader, error);
         if (FAILED(hr)) return hr;
     }
@@ -5434,7 +5435,8 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
 }
 
 static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const void *typeDesc,
-                                  WS_HEAP *heap, void *dst, ULONG dstSize, WS_ERROR *error, int recDepth) {
+                                  WS_HEAP *heap, void *dst, ULONG dstSize, WS_ERROR *error,
+                                  int recDepth, bool structStartElem) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
     auto read_scalar = [&](WS_VALUE_TYPE vt) -> HRESULT {
         return WsReadValue(reader, vt, dst, dstSize, error);
@@ -5596,7 +5598,7 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
         case WS_STRUCT_TYPE: {
             const auto *sd = (const WS_STRUCT_DESCRIPTION *)typeDesc;
             if (!sd || !probe_read_t(sd) || dstSize != sd->size) return E_INVALIDARG;
-            return read_struct_content(reader, sd, heap, dst, error, recDepth + 1);
+            return read_struct_content(reader, sd, heap, dst, error, recDepth + 1, structStartElem);
         }
         case WS_UNION_TYPE: {
             const auto *ud = (const WS_UNION_DESCRIPTION *)typeDesc;
@@ -5981,11 +5983,11 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
     if (isPtrOpt && type != WS_WSZ_TYPE) {
         void *alloc = heap_alloc_zero(heap, innerSize ? innerSize : 1);
         if (!alloc) return WS_E_QUOTA_EXCEEDED;
-        HRESULT hr = read_content_value(reader, type, typeDesc, heap, alloc, innerSize, error, recDepth);
+        HRESULT hr = read_content_value(reader, type, typeDesc, heap, alloc, innerSize, error, recDepth, false);
         if (SUCCEEDED(hr)) memcpy(value, &alloc, sizeof(void *));
         return hr;
     }
-    return read_content_value(reader, type, typeDesc, heap, value, valueSize, error, recDepth);
+    return read_content_value(reader, type, typeDesc, heap, value, valueSize, error, recDepth, false);
 }
 
 HRESULT xml_read_type_internal(WS_XML_READER *reader, WS_TYPE_MAPPING mapping, WS_TYPE type,

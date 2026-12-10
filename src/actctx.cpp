@@ -1551,7 +1551,6 @@ static_assert(sizeof(ACTCTX_ASM_DETAILED_INFO_) == (TT_64 ? 104 : 88) &&
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)
 {
     if (written && !tt_mem_writable(written, sizeof(*written))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (buf && size && !tt_mem_writable(buf, size)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     actctx *c = nullptr;   /* a reference of ours, handed to the caller by class 1 */
     if (flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) {
         c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
@@ -1584,6 +1583,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         SIZE_T need = sizeof(ACTCTX_DETAILED_INFO_) + w_rm.size() * sizeof(WCHAR) + w_ad.size() * sizeof(WCHAR);
         if (written) *written = need;
         if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         memset(buf, 0, need);
         ACTCTX_DETAILED_INFO_ info = {};
         info.ulFormatVersion = 1;
@@ -1631,9 +1631,10 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
                       (w_id.size() + w_mp.size() + w_ad.size()) * sizeof(WCHAR);
         if (written) *written = need;
         if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         memset(buf, 0, need);
         ACTCTX_ASM_DETAILED_INFO_ info = {};
-        info.ulMetadataSatelliteRosterIndex = idx;
+        info.ulManifestVersionMajor = 1;
         info.ulFileCount = ai.file_count;
         BYTE *tail = (BYTE *)buf + sizeof(ACTCTX_ASM_DETAILED_INFO_);
         if (!w_id.empty()) {

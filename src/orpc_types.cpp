@@ -1249,20 +1249,30 @@ const Iface *orpc::lookup(const GUID &iid)
     /* outside the lock: loading a proxy DLL runs its code, a base interface recurses */
     Iface *f = builtin(iid);
     if (!f) {
-        char gs[40], key[200]; WCHAR v[64];
-        guid_str(iid, gs);
-        snprintf(key, sizeof key, "Interface\\%s\\ProxyStubClsid32", gs);
-        GUID ps;
-        bool have = reg_sz(key, nullptr, v, sizeof v) && parse_guid(v, &ps);
+        GUID ps{};
+        bool have = false;
+        typedef HRESULT (WINAPI *get_ps_t)(const GUID *, GUID *);
+        if (auto get_ps = fn<get_ps_t>("ole32", "CoGetPSClsid")) {
+            if (get_ps(&iid, &ps) >= 0) have = true;
+        }
+        if (!have) {
+            char gs[40], key[200]; WCHAR v[64];
+            guid_str(iid, gs);
+            snprintf(key, sizeof key, "Interface\\%s\\ProxyStubClsid32", gs);
+            have = reg_sz(key, nullptr, v, sizeof v) && parse_guid(v, &ps);
+        }
         if (have && !(ps == CLSID_PSOAInterface) && !(ps == CLSID_PSDispatch)) f = from_proxy_dll(iid, ps);
         if (!f) f = from_typelib(iid);
         if (!f && have && ps == CLSID_PSDispatch) { f = iface_new(iid, 7); dispatch_methods(f); }   /* a dispinterface */
     }
     if (f && !f->ps && !TT_64)   /* i386: every slot's proxy must know what to pop (review 103 F2) */
         for (uint32_t i = 3; i < f->nmethods; i++) if (!f->m[i].stack) { f->proxyable = false; TT_TRACE("orpc: {%08x-...} method %u: argument size unknown, no proxy\n", iid.d1, i); break; }
+    if (!f) {
+        TT_TRACE("orpc: no marshaller for {%08x-%04x-...}\n", iid.d1, iid.d2);
+        return nullptr;
+    }
     tt::ScopedLock l(cache_lock);
     for (const CacheEntry &e : *cache) if (e.iid == iid) return e.f;   /* another thread was first */
     cache->push_back({ iid, f });
-    if (!f) TT_TRACE("orpc: no marshaller for {%08x-%04x-...}\n", iid.d1, iid.d2);
     return f;
 }

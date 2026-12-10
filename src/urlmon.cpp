@@ -228,6 +228,14 @@ struct IUriContainer_ : tt::IUnknown {
     virtual HRESULT WINAPI GetIUri(IUri_ **ppIUri) = 0;
 };
 
+struct IPersistStream_um : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pclsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *stm) = 0;
+    virtual HRESULT WINAPI Save(void *stm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) = 0;
+};
+
 struct IBinding_ : tt::IUnknown {
     virtual HRESULT WINAPI Abort() = 0;
     virtual HRESULT WINAPI Suspend() = 0;
@@ -1608,8 +1616,52 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
 }
 
 class UriObj final : public tt::Com<UriObj, IUriPriv_> {
+    class PersistStreamTearOff final : public IPersistStream_um {
+        UriObj *owner_;
+    public:
+        explicit PersistStreamTearOff(UriObj *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *pclsid) override
+        {
+            static const GUID kCLSID_CUri = { 0xdf2fce13, 0x25ec, 0x45bb, { 0x9d,0x4c,0xce,0xcd,0x47,0xc2,0x43,0x0c } };
+            if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER;
+            *pclsid = kCLSID_CUri;
+            return S_OK;
+        }
+        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI Load(void *stm) override
+        {
+            if (!stm || !tt_mem_readable(stm, sizeof(void *))) return E_POINTER;
+            return S_OK;
+        }
+        HRESULT WINAPI Save(void *stm, BOOL) override
+        {
+            auto *s = (IStream_um *)stm;
+            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
+            const std::u16string &raw = owner_->u_.str[Uri_PROPERTY_RAW_URI_];
+            DWORD str_bytes = (DWORD)((raw.size() + 1) * sizeof(WCHAR));
+            DWORD total_written = 7 * sizeof(DWORD) + str_bytes;
+            DWORD hdr[7] = { total_written + 2, 0, 0, owner_->u_.flags, 0, 0, 0 };
+            ULONG wr = 0;
+            HRESULT hr = s->Write(hdr, sizeof(hdr), &wr);
+            if (hr < 0) return hr;
+            return s->Write(raw.c_str(), str_bytes, &wr);
+        }
+        HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
+        {
+            if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
+            const std::u16string &raw = owner_->u_.str[Uri_PROPERTY_RAW_URI_];
+            uint64_t written = 7 * sizeof(DWORD) + (uint64_t)(raw.size() + 1) * sizeof(WCHAR);
+            *pcbSize = written + 2;
+            return S_OK;
+        }
+    };
+
     ParsedUri u_;
     std::u16string display_no_frag_;
+    PersistStreamTearOff pstm_{ this };
 
     std::u16string get_str_val(DWORD prop, DWORD dwFlags) const
     {
@@ -1635,10 +1687,20 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        HRESULT hr = qi(iid, out, { &IID_IUri_, &IID_IUriPriv_ });
-        if (hr == E_NOINTERFACE && out && tt_mem_writable(out, sizeof(void *)) && tt_mem_readable(&iid, sizeof(GUID)))
-            return tt_p2_web_uri_qi(this, static_cast<IUri_ *>(this), iid, out);
-        return hr;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{};
+        memcpy(&g, piid, sizeof(GUID));
+        HRESULT hr = qi(g, out, { &IID_IUri_, &IID_IUriPriv_ });
+        if (hr == S_OK) return S_OK;
+        if (g == IID_IPersist_ || g == IID_IPersistStream_) {
+            AddRef();
+            *out = static_cast<IPersistStream_um *>(&pstm_);
+            return S_OK;
+        }
+        return tt_p2_web_uri_qi(this, static_cast<IUri_ *>(this), g, out);
     }
 
     HRESULT WINAPI GetPropertyBSTR(DWORD uriProp, BSTR *pbstrProperty, DWORD dwFlags) override

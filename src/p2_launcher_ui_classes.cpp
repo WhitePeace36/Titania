@@ -3655,7 +3655,7 @@ class ACLMultiImpl final : public IACList_ {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI Append(tt::IUnknown *punk) override
         {
-            if (!punk) return E_INVALIDARG;
+            if (!punk) return E_FAIL;
             punk->AddRef();
             ComBox *b = new (std::nothrow) ComBox(punk);
             if (!b) { punk->Release(); return E_OUTOFMEMORY; }
@@ -3696,12 +3696,73 @@ class ACLMultiImpl final : public IACList_ {
                 size_t bytes = 0;
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(WCHAR *), &bytes) || !tt_mem_writable(rgelt, bytes))
                     return E_POINTER;
+                memset(rgelt, 0, bytes);
             }
             if (pceltFetched) *pceltFetched = 0;
-            return celt == 0 ? S_OK : S_FALSE;
+            if (celt == 0) return S_OK;
+
+            ULONG got = 0;
+            while (got < celt) {
+                ComBox *b = nullptr;
+                size_t idx = 0;
+                pthread_mutex_lock(&owner_->mu_);
+                idx = owner_->cur_idx_;
+                if (idx < owner_->items_.size()) {
+                    b = owner_->items_[idx];
+                    if (b) b->pin();
+                }
+                pthread_mutex_unlock(&owner_->mu_);
+                if (!b) break;
+
+                ULONG sub_got = 0;
+                HRESULT shr = S_FALSE;
+                IEnumString_ *es = nullptr;
+                if (b->ptr && b->ptr->QueryInterface(IID_IEnumString_, (void **)&es) == S_OK && es) {
+                    shr = es->Next(celt - got, rgelt + got, &sub_got);
+                    es->Release();
+                }
+                b->unpin();
+                if (sub_got > 0) got += sub_got;
+                if (shr == S_OK && got >= celt) break;
+
+                pthread_mutex_lock(&owner_->mu_);
+                if (owner_->cur_idx_ == idx) owner_->cur_idx_++;
+                pthread_mutex_unlock(&owner_->mu_);
+            }
+            if (pceltFetched) *pceltFetched = got;
+            return got == celt ? S_OK : S_FALSE;
         }
-        HRESULT WINAPI Skip(ULONG celt) override { return celt == 0 ? S_OK : S_FALSE; }
-        HRESULT WINAPI Reset() override { return S_OK; }
+        HRESULT WINAPI Skip(ULONG celt) override
+        {
+            ULONG left = celt;
+            while (left > 0) {
+                WCHAR *tmp = nullptr;
+                ULONG got = 0;
+                HRESULT hr = Next(1, &tmp, &got);
+                if (tmp) tt_heap_free(tmp);
+                if (hr != S_OK || got == 0) return S_FALSE;
+                left--;
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI Reset() override
+        {
+            std::vector<ComBox *> snap;
+            pthread_mutex_lock(&owner_->mu_);
+            owner_->cur_idx_ = 0;
+            snap = owner_->items_;
+            for (auto *b : snap) if (b) b->pin();
+            pthread_mutex_unlock(&owner_->mu_);
+            for (auto *b : snap) {
+                IEnumString_ *es = nullptr;
+                if (b && b->ptr && b->ptr->QueryInterface(IID_IEnumString_, (void **)&es) == S_OK && es) {
+                    es->Reset();
+                    es->Release();
+                }
+                if (b) b->unpin();
+            }
+            return S_OK;
+        }
         HRESULT WINAPI Clone(IEnumString_ **ppenum) override
         {
             if (!probe_out_ptr((void **)ppenum)) return E_POINTER;
@@ -3714,6 +3775,7 @@ class ACLMultiImpl final : public IACList_ {
     ObjMgrTearOff objmgr_;
     EnumTearOff enumstr_;
     std::vector<ComBox *> items_;
+    size_t cur_idx_ = 0;
 
     ~ACLMultiImpl()
     {
@@ -3759,6 +3821,7 @@ public:
         if (pszExpand && !probe_wstr_strict(pszExpand, s)) return E_INVALIDARG;
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
+        cur_idx_ = 0;
         snap = items_;
         for (auto *b : snap) b->pin();
         pthread_mutex_unlock(&mu_);

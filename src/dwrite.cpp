@@ -477,23 +477,24 @@ struct GdiMemStream final : tt::Com<GdiMemStream, IDWriteFontFileStream> {
     }
     void WINAPI ReleaseFileFragment(void *) override {}
     HRESULT WINAPI GetFileSize(UINT64 *s) override { if (!s) return E_INVALIDARG; *s = bytes ? bytes->size() : 0; return S_OK; }
-    HRESULT WINAPI GetLastWriteTime(UINT64 *t) override { if (!t) return E_INVALIDARG; *t = 0; return S_OK; }
+    HRESULT WINAPI GetLastWriteTime(UINT64 *t) override { if (!t) return E_INVALIDARG; return E_NOTIMPL; }
 };
 struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    uint64_t next_id = 1;
-    std::unordered_map<uint64_t, std::weak_ptr<std::vector<uint8_t>>> entries;
+    uint32_t next_id = 1;
+    std::unordered_map<uint32_t, std::weak_ptr<std::vector<uint8_t>>> entries;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFileLoader }); }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
-    uint64_t add(const std::shared_ptr<std::vector<uint8_t>> &data)
+    uint32_t add(const std::shared_ptr<std::vector<uint8_t>> &data)
     {
         tt::ScopedLock l(lock);
         if (entries.size() > 64) {
             for (auto it = entries.begin(); it != entries.end(); )
                 it = it->second.expired() ? entries.erase(it) : std::next(it);
         }
-        uint64_t id = next_id++;
+        uint32_t id = next_id++;
+        if (!id) id = next_id++;
         entries[id] = data;
         return id;
     }
@@ -501,8 +502,8 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
     {
         if (!stream) return E_INVALIDARG;
         *stream = NULL;
-        if (!key || size != sizeof(uint64_t)) return E_INVALIDARG;
-        uint64_t id = 0;
+        if (!key || size != sizeof(uint32_t) || !tt_mem_readable(key, sizeof(uint32_t))) return E_INVALIDARG;
+        uint32_t id = 0;
         memcpy(&id, key, sizeof id);
         std::shared_ptr<std::vector<uint8_t>> data;
         {
@@ -510,8 +511,8 @@ struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
             auto it = entries.find(id);
             if (it != entries.end()) data = it->second.lock();
         }
-        if (!data) return DWRITE_E_FILENOTFOUND;
-        auto *s = new GdiMemStream();
+        auto *s = new (std::nothrow) GdiMemStream();
+        if (!s) return E_OUTOFMEMORY;
         s->bytes = std::move(data);
         *stream = s;
         return S_OK;
@@ -1843,7 +1844,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
                     std::vector<uint8_t> copy = *data;
                     auto fd = open_face_memory(std::move(copy), 0);
                     if (fd) {
-                        uint64_t id = gdi_mem_loader.add(data);
+                        uint32_t id = gdi_mem_loader.add(data);
                         auto *ff = new FontFile();
                         ff->key.resize(sizeof id);
                         memcpy(ff->key.data(), &id, sizeof id);

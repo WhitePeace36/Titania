@@ -1221,6 +1221,7 @@ static WINAPI LONG tt_OleLockRunning(tt::IUnknown *obj, BOOL lock, BOOL last)
     r->Release();
     return hr;
 }
+static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g);
 /* CoGetObject: the class monikers "new:{clsid}" and "Elevation:Administrator!new:{clsid}" (the process
  * is elevated already) create the object; other display names go through MkParseDisplayName + BindToObject. */
 static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID *iid, void **out)
@@ -1236,10 +1237,12 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
         n = n.substr(bang + 1);
     }
     if (starts(u"new:")) {
-        std::u16string g = n.substr(4);
-        if (!g.empty() && g[0] != u'{') g = u"{" + g + u"}";
+        std::u16string raw = n.substr(4);
         GUID clsid;
-        if (tt_CLSIDFromString((const WCHAR *)g.c_str(), &clsid) < 0) return (LONG)0x800401E4;
+        if (tt_CLSIDFromStringOrProgID((const WCHAR *)raw.c_str(), &clsid) < 0) {
+            std::u16string braced = (!raw.empty() && raw[0] != u'{') ? (u"{" + raw + u"}") : raw;
+            if (tt_CLSIDFromString((const WCHAR *)braced.c_str(), &clsid) < 0) return (LONG)0x800401E4;
+        }
         auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, LONG, const GUID &, void *, DWORD, const GUID &, void **);
         return cci ? cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, *iid, out) : (LONG)0x800401E4;
     }

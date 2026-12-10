@@ -2988,7 +2988,76 @@ public:
     HRESULT WINAPI put_Attributes(LONG a) override { pthread_mutex_lock(&mu_); attrs_ = a; pthread_mutex_unlock(&mu_); return S_OK; }
 };
 
+struct ADOConnectionConstruction15_ : tt::IUnknown {
+    virtual HRESULT WINAPI get_DSO(tt::IUnknown **ppDSO) = 0;
+    virtual HRESULT WINAPI get_Session(tt::IUnknown **ppSession) = 0;
+    virtual HRESULT WINAPI WrapDSOandSession(tt::IUnknown *pDSO, tt::IUnknown *pSession) = 0;
+};
+TT_GUID(IID_ADOConnectionConstruction15_, 0x00000516, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+TT_GUID(IID_ADOConnectionConstruction_,   0x00000551, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
+
 class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
+    struct UnkBox {
+        tt::IUnknown *p = nullptr;
+        explicit UnkBox(tt::IUnknown *u) : p(u) {}
+        ~UnkBox() { if (p) p->Release(); }
+    };
+    class ConstructionTearOff final : public ADOConnectionConstruction15_ {
+        ADOConnectionObj *owner_;
+    public:
+        explicit ConstructionTearOff(ADOConnectionObj *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI get_DSO(tt::IUnknown **ppDSO) override
+        {
+            if (!ppDSO || !tt_mem_writable(ppDSO, sizeof(void *))) return E_POINTER;
+            *ppDSO = nullptr;
+            std::shared_ptr<UnkBox> snap;
+            pthread_mutex_lock(&owner_->mu_);
+            snap = owner_->dso_;
+            pthread_mutex_unlock(&owner_->mu_);
+            if (snap && snap->p) { snap->p->AddRef(); *ppDSO = snap->p; }
+            return S_OK;
+        }
+        HRESULT WINAPI get_Session(tt::IUnknown **ppSession) override
+        {
+            if (!ppSession || !tt_mem_writable(ppSession, sizeof(void *))) return E_POINTER;
+            *ppSession = nullptr;
+            std::shared_ptr<UnkBox> snap;
+            pthread_mutex_lock(&owner_->mu_);
+            snap = owner_->session_;
+            pthread_mutex_unlock(&owner_->mu_);
+            if (snap && snap->p) { snap->p->AddRef(); *ppSession = snap->p; }
+            return S_OK;
+        }
+        HRESULT WINAPI WrapDSOandSession(tt::IUnknown *pDSO, tt::IUnknown *pSession) override
+        {
+            std::shared_ptr<UnkBox> nd, ns;
+            if (pDSO) {
+                pDSO->AddRef();
+                UnkBox *b = new (std::nothrow) UnkBox(pDSO);
+                if (!b) { pDSO->Release(); return E_OUTOFMEMORY; }
+                nd.reset(b);
+            }
+            if (pSession) {
+                pSession->AddRef();
+                UnkBox *b = new (std::nothrow) UnkBox(pSession);
+                if (!b) { pSession->Release(); return E_OUTOFMEMORY; }
+                ns.reset(b);
+            }
+            std::shared_ptr<UnkBox> old_d, old_s;
+            pthread_mutex_lock(&owner_->mu_);
+            old_d = std::move(owner_->dso_);
+            old_s = std::move(owner_->session_);
+            owner_->dso_ = std::move(nd);
+            owner_->session_ = std::move(ns);
+            owner_->state_ = 1; /* adStateOpen */
+            pthread_mutex_unlock(&owner_->mu_);
+            return S_OK;
+        }
+    };
+
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string conn_str_;
     std::u16string default_db_;
@@ -3001,8 +3070,15 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
     LONG mode_ = 0;
     LONG state_ = 0; /* adStateClosed */
     LONG tx_level_ = 0;
+    std::shared_ptr<UnkBox> dso_, session_;
+    ConstructionTearOff constr_{ this };
 public:
-    ~ADOConnectionObj() { pthread_mutex_destroy(&mu_); }
+    ~ADOConnectionObj()
+    {
+        dso_.reset();
+        session_.reset();
+        pthread_mutex_destroy(&mu_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3011,6 +3087,9 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID__ADO_ ||
             iid == IID_Connection15_ || iid == IID__Connection_) {
             AddRef(); *out = static_cast<_Connection_ *>(this); return S_OK;
+        }
+        if (iid == IID_ADOConnectionConstruction15_ || iid == IID_ADOConnectionConstruction_) {
+            AddRef(); *out = static_cast<ADOConnectionConstruction15_ *>(&constr_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -5081,10 +5160,27 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
         HRESULT WINAPI SetProperties(ULONG, void *) override { return S_OK; }
     };
 
+    class PersistTearOff final : public tt::IUnknown {
+        MsdasqlObj *p_;
+    public:
+        explicit PersistTearOff(MsdasqlObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        virtual HRESULT WINAPI GetClassID(GUID *pclsid)
+        {
+            if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER;
+            *pclsid = CLSID_MSDASQL_;
+            return S_OK;
+        }
+    };
+
     PropsTearOff props_{ this };
+    PersistTearOff persist_{ this };
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        static const GUID kIID_IPersist = { 0x0000010c, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
         HRESULT hr = S_OK;
         if (!probe_qi_args(iid, out, &hr)) return hr;
         if (iid == IID_IUnknown || iid == IID_IDBInitialize_) {
@@ -5092,6 +5188,9 @@ public:
         }
         if (iid == IID_IDBProperties_) {
             AddRef(); *out = static_cast<IDBProperties_ *>(&props_); return S_OK;
+        }
+        if (iid == kIID_IPersist) {
+            AddRef(); *out = static_cast<PersistTearOff *>(&persist_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -9517,12 +9616,36 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
         HRESULT WINAPI DisplayUI(LONG, BSTR, const BSTR, const VARIANT *) override { return E_NOTIMPL; }
     };
 
+    class ConnPtContainerTearOff final : public tt::IUnknown {
+        SpVoiceObj *p_;
+    public:
+        explicit ConnPtContainerTearOff(SpVoiceObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum)
+        {
+            if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+            *ppEnum = nullptr;
+            return E_NOTIMPL;
+        }
+        virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, void **ppCP)
+        {
+            if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
+            *ppCP = nullptr;
+            if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_POINTER;
+            return (HRESULT)0x80040200; /* CONNECT_E_NOCONNECTION */
+        }
+    };
+
     SpeechVoiceTearOff disp_{ this };
+    ConnPtContainerTearOff cpc_{ this };
 public:
     ~SpVoiceObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        static const GUID kIID_ICPC = { 0xb196b284, 0xbab4, 0x101a, { 0xb6,0x9c,0x00,0xaa,0x00,0x34,0x1d,0x07 } };
         HRESULT hr = S_OK;
         if (!probe_qi_args(iid, out, &hr)) return hr;
         if (iid == IID_IUnknown || iid == IID_ISpNotifySource_ || iid == IID_ISpEventSource_ || iid == IID_ISpVoice_) {
@@ -9530,6 +9653,9 @@ public:
         }
         if (iid == IID_IDispatch_ || iid == IID_ISpeechVoice_) {
             AddRef(); *out = static_cast<ISpeechVoice_ *>(&disp_); return S_OK;
+        }
+        if (iid == kIID_ICPC) {
+            AddRef(); *out = static_cast<ConnPtContainerTearOff *>(&cpc_); return S_OK;
         }
         return E_NOINTERFACE;
     }
