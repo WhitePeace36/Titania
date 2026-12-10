@@ -1298,6 +1298,7 @@ static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
         if (!o) { close(fd); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         o->u.file.fd = fd;
         o->u.file.overlapped = true;
+        o->nt_busy = 1;
         *h = tt_handle_alloc(o);
         if (!*h) { tt_object_release(o); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
         return 0;

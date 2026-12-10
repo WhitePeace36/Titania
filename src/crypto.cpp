@@ -907,15 +907,13 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
     DWORD algid, kl; memcpy(&algid, data + 4, 4); memcpy(&kl, data + 8, 4);
     if (12 + (uint64_t)kl > len) return fail(NTE_BAD_KEY);
     if (algid == CALG_AES_) algid = kl == 16 ? CALG_AES_128_ : kl == 24 ? CALG_AES_192_ : kl == 32 ? CALG_AES_256_ : 0;
-    if (sym_alg(algid)) {   /* a cipher key: its length must suit the algorithm */
-        if (!(flags & 0x100u /* CRYPT_IPSEC_HMAC_KEY */)) {
-            unsigned want = sym_keylen(algid, 0, pv->base);
-            if (algid == CALG_RC4_) {
-                unsigned max_kl = pv->base ? 7u : 16u;
-                if (kl < 5 || kl > max_kl) return fail(NTE_BAD_DATA_);
-            } else if (kl != want) {
-                return fail(NTE_BAD_DATA_);
-            }
+    if (sym_alg(algid) && !(flags & 0x100u /* CRYPT_IPSEC_HMAC_KEY */)) {   /* a cipher key: its length must suit the algorithm */
+        unsigned want = sym_keylen(algid, 0, pv->base);
+        if (algid == CALG_RC4_) {
+            unsigned max_kl = pv->base ? 7u : 16u;
+            if (kl < 5 || kl > max_kl) return fail(NTE_BAD_DATA_);
+        } else if (kl != want) {
+            return fail(NTE_BAD_DATA_);
         }
         *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv.get());
         return TRUE;
@@ -982,7 +980,8 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     (void)f;
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!sym_alg(k->algid)) return fail(NTE_BAD_KEY);
+    if (!sym_alg(k->algid) || (sym_block(k->algid) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
+        return fail(NTE_BAD_KEY);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
@@ -1009,7 +1008,8 @@ static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     (void)f;
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!sym_alg(k->algid)) return fail(NTE_BAD_KEY);
+    if (!sym_alg(k->algid) || (sym_block(k->algid) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
+        return fail(NTE_BAD_KEY);
     if (!l || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);

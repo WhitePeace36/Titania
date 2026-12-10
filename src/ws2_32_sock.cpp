@@ -725,7 +725,9 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     int v = 0;
     switch (kind) {
     case K_TIMEO: return put_dword(opt == 0x1005 ? r.s->snd_ms : r.s->rcv_ms);
-    case K_EMU: return put_dword((DWORD)emu_get(r.s, level, opt));
+    case K_EMU:
+        if (level == 0xFFFF && opt == 0x0001) return put_bool(emu_get(r.s, level, opt) != 0);
+        return put_dword((DWORD)emu_get(r.s, level, opt));
     case K_LINGER: {
         struct linger l; socklen_t n = sizeof l;
         if (getsockopt(s, hl, ho, &l, &n)) return fail();
@@ -768,7 +770,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;   /* as set, else Windows' default for both (the host's sizes differ per protocol and say nothing a program can use) */
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF || ho == SO_ERROR || ho == SO_TYPE))
             return put_dword((DWORD)v);
-        if (hl == SOL_SOCKET && (ho == SO_BROADCAST || ho == SO_OOBINLINE || ho == SO_DEBUG))
+        if (hl == SOL_SOCKET && (ho == SO_BROADCAST || ho == SO_OOBINLINE))
             return put_bool(v != 0);
         if ((hl == SOL_SOCKET && (ho == SO_KEEPALIVE || ho == SO_DONTROUTE)) ||
             (hl == IPPROTO_TCP && ho == TCP_NODELAY) ||
