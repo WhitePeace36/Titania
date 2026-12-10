@@ -1062,7 +1062,7 @@ static WINAPI BOOL tt_NtGdiGetFontFileData(DWORD instance_id, DWORD file_index, 
     uint64_t off = 0;
     if (!offset || !w32_read_val(offset, &off)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (buff_size > 0xFFFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (buff_size && (!buff || !w32_probe_w(buff, buff_size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    /* gdi32!GetFontFileData checks the file range before probing buff (ERROR_INVALID_PARAMETER vs ERROR_NOACCESS). */
     W32_FN(BOOL, "gdi32", GetFontFileData, DWORD, DWORD, uint64_t, void *, SIZE_T);
     return fn ? fn(instance_id, file_index, off, buff, buff_size) : FALSE;
 }
@@ -3441,59 +3441,108 @@ static WINAPI ULONG_PTR tt_NtUserQueryWindow(HWND hwnd, ULONG cls)
 
 struct w32_hwnd_collect {
     std::vector<HWND> data;
-    HWND filter_parent;
     DWORD filter_tid;
+    BOOL (WINAPI *enum_child)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
+    DWORD (WINAPI *get_tid)(HWND, DWORD *);
 };
 static WINAPI BOOL w32_hwnd_collect_cb(HWND h, LPARAM lp)
 {
     auto *b = (w32_hwnd_collect *)lp;
-    if (b->filter_parent) {
-        W32_FN(HWND, "user32", GetAncestor, HWND, UINT);
-        if (!fn || fn(h, 1 /* GA_PARENT */) != b->filter_parent) return TRUE;
-    }
-    if (b->filter_tid) {
-        W32_FN(DWORD, "user32", GetWindowThreadProcessId, HWND, DWORD *);
-        if (!fn || fn(h, nullptr) != b->filter_tid) return TRUE;
-    }
+    if (b->filter_tid && (!b->get_tid || b->get_tid(h, nullptr) != b->filter_tid)) return TRUE;
     b->data.push_back(h);
+    return TRUE;
+}
+static WINAPI BOOL w32_hwnd_collect_tree_cb(HWND h, LPARAM lp)
+{
+    auto *b = (w32_hwnd_collect *)lp;
+    if (!b->filter_tid || (b->get_tid && b->get_tid(h, nullptr) == b->filter_tid))
+        b->data.push_back(h);
+    if (b->enum_child) b->enum_child(h, w32_hwnd_collect_cb, lp);
     return TRUE;
 }
 
 static WINAPI NTSTATUS tt_NtUserBuildHwndList(HANDLE desktop, HWND parent, BOOLEAN children,
     BOOLEAN hide_immersive, ULONG tid, ULONG max_count, HWND *list, ULONG *needed)
 {
-    (void)desktop; (void)hide_immersive;
+    (void)hide_immersive;
     if (!needed || (max_count && !list)) return W32_ST_INVALID_PARAM;
     if (!w32_probe_w(needed, sizeof(ULONG))) return W32_ST_ACCESS_VIOLATION;
     size_t lbytes = 0;
     if (max_count && (!w32_mul_ok(max_count, sizeof(HWND), &lbytes) || !w32_probe_w(list, lbytes)))
         return W32_ST_ACCESS_VIOLATION;
-    w32_hwnd_collect b{ {}, nullptr, 0 };
-    W32_FN(HWND, "user32", GetDesktopWindow, void);
-    bool top = !parent || (fn && parent == fn());
-    if (top) {
+
+    if (desktop) {
+        WCHAR type[32] = {};
+        DWORD uoi_need = 0;
+        W32_FN2(BOOL, "user32", GetUserObjectInformationW, HANDLE, int, void *, DWORD, DWORD *);
+        if (!p_GetUserObjectInformationW ||
+            !p_GetUserObjectInformationW(desktop, 3 /* UOI_TYPE */, type, sizeof(type), &uoi_need) ||
+            std::u16string((const char16_t *)type) != u"Desktop")
+            return W32_ST_INVALID_HANDLE;
+    }
+
+    W32_FN2(HWND, "user32", GetDesktopWindow, void);
+    HWND desktop_hwnd = p_GetDesktopWindow ? p_GetDesktopWindow() : nullptr;
+
+    if (parent) {
+        W32_FN2(BOOL, "user32", IsWindow, HWND);
+        if (parent != desktop_hwnd && (!p_IsWindow || !p_IsWindow(parent)))
+            return W32_ST_INVALID_HANDLE;
+    }
+
+    if (tid) {
+        W32_FN2(DWORD, "kernel32", GetCurrentThreadId, void);
+        if (!p_GetCurrentThreadId || tid != p_GetCurrentThreadId()) {
+            W32_FN2(HANDLE, "kernel32", OpenThread, DWORD, BOOL, DWORD);
+            W32_FN2(BOOL, "kernel32", CloseHandle, HANDLE);
+            HANDLE ht = p_OpenThread ? p_OpenThread(0x0400u /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tid) : nullptr;
+            if (!ht) return W32_ST_INVALID_HANDLE;
+            if (p_CloseHandle) p_CloseHandle(ht);
+        }
+    }
+
+    W32_FN2(BOOL, "user32", EnumChildWindows, HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
+    W32_FN2(DWORD, "user32", GetWindowThreadProcessId, HWND, DWORD *);
+    w32_hwnd_collect b{ {}, tid, p_EnumChildWindows, p_GetWindowThreadProcessId };
+
+    if (desktop) {
+        if (!children) {
+            W32_FN2(BOOL, "user32", EnumDesktopWindows, HANDLE, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
+            if (p_EnumDesktopWindows) p_EnumDesktopWindows(desktop, w32_hwnd_collect_cb, (LPARAM)&b);
+        }
+    } else if (!parent) {
         if (tid) {
+            b.filter_tid = 0;   /* EnumThreadWindows already filters by tid */
             W32_FN2(BOOL, "user32", EnumThreadWindows, DWORD, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
             if (p_EnumThreadWindows) p_EnumThreadWindows(tid, w32_hwnd_collect_cb, (LPARAM)&b);
         } else {
             W32_FN2(BOOL, "user32", EnumWindows, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
             if (p_EnumWindows) p_EnumWindows(w32_hwnd_collect_cb, (LPARAM)&b);
         }
+    } else if (children) {
+        if (parent == desktop_hwnd) {
+            W32_FN2(BOOL, "user32", EnumWindows, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
+            if (p_EnumWindows) p_EnumWindows(w32_hwnd_collect_tree_cb, (LPARAM)&b);
+        } else if (p_EnumChildWindows) {
+            p_EnumChildWindows(parent, w32_hwnd_collect_cb, (LPARAM)&b);
+        }
     } else {
-        b.filter_parent = children ? nullptr : parent;
-        b.filter_tid = tid;
-        tt_set_last_error(0);
-        W32_FN2(BOOL, "user32", EnumChildWindows, HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
-        BOOL ok = p_EnumChildWindows ? p_EnumChildWindows(parent, w32_hwnd_collect_cb, (LPARAM)&b) : FALSE;
-        if (!ok && tt_get_last_error() == ERROR_INVALID_WINDOW_HANDLE) {
-            *needed = 0;
-            return W32_ST_INVALID_HANDLE;
+        /* children == FALSE with non-NULL parent: enumerate parent and its following siblings in Z-order */
+        W32_FN2(HWND, "user32", GetWindow, HWND, UINT);
+        HWND cur = parent;
+        for (size_t guard = 0; cur && guard < 65536u; guard++) {
+            if (!tid || (p_GetWindowThreadProcessId && p_GetWindowThreadProcessId(cur, nullptr) == tid))
+                b.data.push_back(cur);
+            cur = p_GetWindow ? p_GetWindow(cur, 2u /* GW_HWNDNEXT */) : nullptr;
         }
     }
+
+    /* Windows always terminates NtUserBuildHwndList with HWND_BOTTOM (1) and includes it in *needed. */
+    b.data.push_back((HWND)(uintptr_t)1);
     ULONG count = (ULONG)b.data.size();
     *needed = count;
     if (count > max_count) return W32_ST_BUFFER_TOO_SMALL;
-    if (count) memcpy(list, b.data.data(), (size_t)count * sizeof(HWND));
+    memcpy(list, b.data.data(), (size_t)count * sizeof(HWND));
     return W32_ST_SUCCESS;
 }
 
@@ -3589,7 +3638,13 @@ static WINAPI ULONG_PTR tt_NtGdiGetColorAdjustment(ULONG_PTR a1, ULONG_PTR a2) {
 static WINAPI ULONG_PTR tt_NtGdiGetDeviceCaps(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "gdi32", GetDeviceCaps, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetDeviceGammaRamp(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "gdi32", GetDeviceGammaRamp, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetFontData(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) { W32_FN(ULONG_PTR, "gdi32", GetFontData, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4, a5) : 0; }
-static WINAPI ULONG_PTR tt_NtGdiGetFontFileInfo(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) { W32_FN(ULONG_PTR, "gdi32", GetFontFileInfo, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4, a5) : 0; }
+static WINAPI BOOL tt_NtGdiGetFontFileInfo(DWORD instance_id, DWORD file_index, void *info, SIZE_T size, SIZE_T *needed)
+{
+    if (needed && !w32_probe_w(needed, sizeof(SIZE_T))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (info && size && !w32_probe_w(info, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    W32_FN(BOOL, "gdi32", GetFontFileInfo, DWORD, DWORD, void *, SIZE_T, SIZE_T *);
+    return fn ? fn(instance_id, file_index, info, size, needed) : FALSE;
+}
 static WINAPI ULONG_PTR tt_NtGdiGetFontUnicodeRanges(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "gdi32", GetFontUnicodeRanges, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetGlyphIndicesW(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4, ULONG_PTR a5) { W32_FN(ULONG_PTR, "gdi32", GetGlyphIndicesW, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4, a5) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetKerningPairs(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "gdi32", GetKerningPairsW, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
@@ -3600,7 +3655,14 @@ static WINAPI ULONG_PTR tt_NtGdiGetPath(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3
 static WINAPI ULONG_PTR tt_NtGdiGetPixel(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "gdi32", GetPixel, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetRandomRgn(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "gdi32", GetRandomRgn, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetRasterizerCaps(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "gdi32", GetRasterizerCaps, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
-static WINAPI ULONG_PTR tt_NtGdiGetRealizationInfo(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "gdi32", GetFontRealizationInfo, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
+static WINAPI BOOL tt_NtGdiGetRealizationInfo(HDC hdc, void *info)
+{
+    DWORD sz = 0;
+    if (!info || !w32_read_val((const DWORD *)info, &sz) || (sz != 16u && sz != 24u) || !w32_probe_w(info, sz))
+        return FALSE;
+    W32_FN(BOOL, "gdi32", GetFontRealizationInfo, HDC, void *);
+    return fn ? fn(hdc, info) : FALSE;
+}
 static WINAPI ULONG_PTR tt_NtGdiGetRegionData(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3) { W32_FN(ULONG_PTR, "gdi32", GetRegionData, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetRgnBox(ULONG_PTR a1, ULONG_PTR a2) { W32_FN(ULONG_PTR, "gdi32", GetRgnBox, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2) : 0; }
 static WINAPI ULONG_PTR tt_NtGdiGetSpoolMessage(ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, ULONG_PTR a4) { W32_FN(ULONG_PTR, "gdi32", GdiGetSpoolMessage, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR); return fn ? fn(a1, a2, a3, a4) : 0; }
