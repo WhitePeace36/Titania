@@ -62,8 +62,7 @@ static volatile uint32_t period_us = 15625;     /* timer resolution */
  * wrap-around without 49.7 days of uptime. Shifts GetTickCount(64), timeGetTime, message times and
  * the page's TickCount and InterruptTime together; QueryPerformanceCounter is not shifted. */
 uint64_t tt_tick_offset_100ns;
-volatile uint32_t tt_kuser_unbiased[3];         /* the unbiased interrupt time at the last tick, a KSYSTEM_TIME */
-static uint64_t bias_100ns, unbiased_last, it_last; /* under update_lock */
+static uint64_t bias_100ns, it_last; /* under update_lock */
 static uint32_t default_us = 1000;              /* the period while nobody asks for a finer one */
 static uint32_t period_wake;                    /* futex: the period changed */
 tt_qpc_tsc tt_qpc_tsc_state;                    /* seqlock for leaf ms_abi invariant-TSC QPC */
@@ -274,10 +273,6 @@ static void update_clocks(void)
     it_last = it;
     bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
-    /* the unbiased time is read, not computed from the bias: it is right even in a tick whose bias was not */
-    if (ub < unbiased_last) ub = unbiased_last;
-    unbiased_last = ub;
-    ks_store(tt_kuser_unbiased, ub);
     ks_write(0x014, filetime_now());                /* SystemTime */
     uint64_t ms = it / 10000;
     put<uint32_t>(0x000, (uint32_t)ms);             /* TickCountLowDeprecated */

@@ -451,25 +451,41 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_ProcessParameters 0x020
 #define PEB_ProcessHeap       0x030
 #define PEB_ApiSetMap         0x068
+#define PEB_TlsBitmap         0x078   /* RTL_BITMAP *: 64 bits in TlsBitmapBits */
+#define PEB_TlsBitmapBits     0x080
+#define PEB_TlsExpansionBitmap 0x320  /* RTL_BITMAP *: 1024 bits in TlsExpansionBitmapBits */
+#define PEB_TlsExpansionBitmapBits 0x328
 #define PEB_NumberOfProcessors 0x0B8
 #define PEB_NtGlobalFlag      0x0BC
 #define PEB_OSMajorVersion    0x118
 #define PEB_OSMinorVersion    0x11C
 #define PEB_OSBuildNumber     0x120
 #define PEB_OSPlatformId      0x124
+#define PEB_SessionId         0x2C0
 #else   /* 32-bit PEB */
 #define PEB_ImageBaseAddress  0x008
 #define PEB_Ldr               0x00C
 #define PEB_ProcessParameters 0x010
 #define PEB_ProcessHeap       0x018
 #define PEB_ApiSetMap         0x038
+#define PEB_TlsBitmap         0x040
+#define PEB_TlsBitmapBits     0x044
+#define PEB_TlsExpansionBitmap 0x150
+#define PEB_TlsExpansionBitmapBits 0x154
 #define PEB_NumberOfProcessors 0x064
 #define PEB_NtGlobalFlag      0x068
 #define PEB_OSMajorVersion    0x0A4
 #define PEB_OSMinorVersion    0x0A8
 #define PEB_OSBuildNumber     0x0AC
 #define PEB_OSPlatformId      0x0B0
+#define PEB_SessionId         0x1D4
 #endif
+/* The two RTL_BITMAP headers PEB_TlsBitmap / PEB_TlsExpansionBitmap point to (ntdll data on Windows) own the last
+ * bytes of the PEB page; nothing else may use that tail. */
+struct tt_peb_bitmap { unsigned int bits; unsigned int *buf; };   /* RTL_BITMAP: 8 bytes on i386, 16 on x64 */
+#define PEB_TlsBitmapHeaders  (PEB_SIZE - 2 * sizeof(tt_peb_bitmap))
+static_assert(sizeof(tt_peb_bitmap) == 2 * sizeof(void *), "RTL_BITMAP layout");
+static_assert(PEB_TlsBitmapHeaders >= PEB_TlsExpansionBitmapBits + 128, "the TLS bitmap headers lie above every PEB field");
 
 #define TEB_SIZE              0x2000   /* also on 32-bit: the tt_thread pointer lives at 0x1FF8 */
 #define TEB_ExceptionList     0x000
@@ -1201,6 +1217,7 @@ struct tt_sem_state { LONG count, max; };
 /* due: CLOCK_MONOTONIC ns (INT64_MAX: never); due_ft: an absolute timer's next expiry as a UTC FILETIME (0: a relative one),
  * due is re-converted from it when the wall clock is set (sync.cpp, tt_clock_watch) */
 struct tt_timer_state { bool manual, signaled, armed; uint8_t pad_; uint32_t gen; int64_t due; int32_t period; uint32_t fires; int64_t due_ft; };
+#define TT_IOCP_CLOSED_BIT 0x80000000u   /* in tt_object::u.iocp.queued: the port is closed and stays signaled (sync.cpp tests != 0, iocp.cpp masks it for the depth) */
 typedef struct tt_object {
     int type;
     int refs;
@@ -1240,7 +1257,7 @@ typedef struct tt_object {
          * other half may be NULL or deleted, looked for again when cr_gen is stale */
         struct { void *node; int view; void *mnode; uint32_t cr_gen; bool cr, cr_user; char *pend; } key;   /* pend: an inherited/duplicated key's path, found on first use (registry.cpp) */
         struct { void *data; void (*destroy)(void *); void (*last_close)(void *); int kind; } custom;
-        struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) */
+        struct { void *port; uint32_t queued; } iocp;   /* iocp.cpp; queued: packets waiting (a wait on the port: signaled) | TT_IOCP_CLOSED_BIT */
     } u;
     /* completion port association (CreateIoCompletionPort on a file or socket) */
     struct tt_object *port;
@@ -1912,6 +1929,9 @@ int tt_stat_win(const char *unix_path, struct stat *st, DWORD *reparse, struct t
 enum { TT_FILE_VIA_LINK = 1, TT_FILE_LINK = 2, TT_FILE_VIA_PLAIN = 3 };
 DWORD tt_file_link_stat(tt_object *o, struct stat *st);   /* a TT_FILE_LINK handle's fstat as Windows sees the link: 0x400, else 0 */
 void   tt_cwd_set(const char *win, const char *host); /* SetCurrentDirectory of a 32-bit process: the Windows string and the host dir */
+/* a window station or desktop handle (user32_misc.cpp: outside the handle table): its name; false for any other */
+bool   tt_user_object_name(HANDLE h, bool *desktop, char *name, size_t n, DWORD *access, int *refs);
+void   tt_cwd_publish(void);                     /* the current directory into PEB->ProcessParameters (after it changed) */
 char  *tt_cwd_get(void);                         /* malloc'd: the current directory as Windows names it (src/process.cpp) */
 extern char *tt_prefix;                           /* unix path of prefix root */
 /* <prefix>/<rel> (prefix NULL: tt_prefix) with each existing component in its on-disk case (windows/syswow64 of a
@@ -1946,7 +1966,11 @@ const char *tt_user_name(void);
 void   tt_shortcuts_changed_unix(const char *unix_path);
 char  *tt_env_get(const char *name);             /* Windows environment, malloc'd or NULL */
 extern const char *tt_service_name;              /* the service this process runs (SCM-started), else NULL (src/process.cpp) */
+void tt_session0_enter(void);                    /* sets tt_session0 and the PEB's SessionId (process_env.cpp) */
 extern bool tt_session0;                         /* in session 0: a service, or its CreateProcess child (no user token; process_env.cpp) */
+/* The one session id every reporter uses (PEB, ProcessIdToSessionId, NtQueryInformationProcess, token, WTS, pipes,
+ * object names): 0 for a session-0 process, else the console session 1. */
+static inline unsigned tt_session_id(void) { return tt_session0 ? 0u : 1u; }
 void   tt_env_set(const char *name, const char *value);
 extern int tt_argc;
 extern char **tt_argv;
@@ -2041,11 +2065,17 @@ struct alignas(64) tt_qpc_tsc {
     uint64_t max_dtsc;     /* validity window in TSC ticks (>= 100 ms) */
 };
 extern tt_qpc_tsc tt_qpc_tsc_state;
-/* the unbiased interrupt time at the page's last tick (InterruptTime - InterruptTimeBias), kept by the updater
- * in process memory as a KSYSTEM_TIME: a reader of the two page fields can pair a new InterruptTime with an old
- * bias at the moment the bias changes (after a resume); this value never steps back */
-extern volatile uint32_t tt_kuser_unbiased[3];
-static inline uint64_t tt_kuser_unbiased_time(void) { return tt_ksystem_time(tt_kuser_unbiased); }
+/* The unbiased interrupt time as Windows computes it, from the page: InterruptTime - InterruptTimeBias, the bias read
+ * again until it is the same on both sides of the InterruptTime read (a resume stores the new bias right before the
+ * new InterruptTime: only a reader between those two stores sees a too small value, once per suspend). A program that does the subtraction itself gets the same value (bug: a separate
+ * CLOCK_MONOTONIC reading that differed from the page's two fields in almost every tick). */
+static inline uint64_t tt_kuser_unbiased_time(void)
+{
+    const volatile uint64_t *bias = (const volatile uint64_t *)(uintptr_t)0x7FFE03B0;   /* InterruptTimeBias */
+    uint64_t b, it;
+    do { b = *bias; it = tt_kuser_interrupt_time(); } while (b != *bias);
+    return it > b ? it - b : 0;
+}
 void tt_init_environment(int argc, char **argv, const char *exe_unix);
 extern char  *tt_cmdline_a;
 extern WCHAR *tt_cmdline_w;
