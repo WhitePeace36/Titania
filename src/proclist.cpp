@@ -71,6 +71,28 @@ void tt_proclist_register(void)
     close(fd);
     if (!ok || rename(tmp.c_str(), f.c_str())) unlink(tmp.c_str());
 }
+/* CreateProcess, in the parent: the child is a process of the list from the moment it exists, as on Windows (bug,
+ * topic 581: until it had loaded its image and registered itself, another process could neither list nor open it:
+ * a launcher's service opening the game it was just told about). The child's own entry replaces this one (its
+ * rename); this one never replaces the child's (link fails on an existing name). A child that never gets as far
+ * leaves an entry of a dead process, which the next listing removes. */
+void tt_proclist_register_child(pid_t pid, const char *unix_exe, const WCHAR *cmdline)
+{
+    std::string f = entry_file((DWORD)pid);
+    if (f.empty()) return;
+    char *img = tt_unix_to_win(unix_exe), *cmd = cmdline ? tt_w2u(cmdline, -1) : nullptr;
+    std::string data = "parent=" + std::to_string(getpid()) + "\nimage=" + (img ? img : "") + "\ncmd=" + (cmd ? cmd : "") + "\npeb=0\n";
+    free(img); free(cmd);
+    for (char &c : data) if (c == '\r') c = ' ';
+    std::string tmp = f + ".ptmp";   /* (the child's own is .tmp) */
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
+    close(fd);
+    if (ok && link(tmp.c_str(), f.c_str())) {}   /* EEXIST: the child was faster */
+    unlink(tmp.c_str());
+}
 void tt_proclist_unregister(void)
 {
     if (!tt_main_module) return;
@@ -278,7 +300,8 @@ int tt_process_scope(DWORD pid)
 {
     if (!pid || (int32_t)pid < 0) return 0;
     if (pid == (DWORD)getpid()) return 1;
-    if (has_entry(pid) || tt_steam_presented_pid(pid)) return 1;
+    DWORD child_il;   /* a child of ours is a process from CreateProcess on, before it has registered here */
+    if (has_entry(pid) || tt_spawn_child_il((pid_t)pid, &child_il) || tt_steam_presented_pid(pid)) return 1;
     tt_procinfo hp;
     return pid == (DWORD)tt_parent_pid() && tt_host_parent(hp) ? 2 : 0;   /* (Steam as the parent: it opens, above) */
 }

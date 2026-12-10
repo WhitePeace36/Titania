@@ -117,6 +117,14 @@ static int check_unlisted(DWORD pid)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) { Sleep(120000); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "spawner")) {   /* starts a process and ends at once: its exit code is that process's id */
+        char c[MAX_PATH + 16], e[MAX_PATH];
+        GetModuleFileNameA(NULL, e, sizeof e);
+        snprintf(c, sizeof c, "\"%s\" child", e);
+        STARTUPINFOA s2 = { sizeof s2 }; PROCESS_INFORMATION p2;
+        if (!CreateProcessA(NULL, c, NULL, NULL, FALSE, 0, NULL, NULL, &s2, &p2)) return 0;
+        ExitProcess(p2.dwProcessId);
+    }
     HMODULE nt = GetModuleHandleA("ntdll.dll"), k32 = GetModuleHandleA("kernel32.dll");
     pNtOpenProcess = (void *)GetProcAddress(nt, "NtOpenProcess");
     pNtOpenThread = (void *)GetProcAddress(nt, "NtOpenThread");
@@ -255,6 +263,26 @@ int main(int argc, char **argv)
     CHECK(tprobed > 60000);
     SetLastError(0xdeadbeef);
     CHECK(!OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+    /* A process somebody else has just created is a process at once, to list and to open: it does not have to load its
+     * image first (bug in the first cut of topic 581: a launcher's service could not open the game it was told about) */
+    {
+        PROCESS_INFORMATION sp; DWORD gpid = 0;
+        snprintf(cmd, sizeof cmd, "\"%s\" spawner", exe);
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &sp));
+        CHECK(WaitForSingleObject(sp.hProcess, 30000) == WAIT_OBJECT_0 && GetExitCodeProcess(sp.hProcess, &gpid) && gpid != 0);
+        CloseHandle(sp.hThread); CloseHandle(sp.hProcess);
+        HANDLE g = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, gpid);
+        CHECK(g != NULL);
+        nT = toolhelp_pids(T);
+        CHECK(has(T, nT, gpid));
+        if (g) {
+            WCHAR img[600]; DWORD n = 600;
+            CHECK(QueryFullProcessImageNameW(g, 0, img, &n) && n);
+            CHECK(TerminateProcess(g, 0) && WaitForSingleObject(g, 10000) == WAIT_OBJECT_0);
+            CloseHandle(g);
+        }
+    }
 
     /* an ended process is no process any more once its last handle is gone */
     TerminateProcess(pi.hProcess, 0);

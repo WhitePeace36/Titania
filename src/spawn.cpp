@@ -1200,6 +1200,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (end_pipe[1] >= 0) { close(end_pipe[1]); end_pipe[1] = -1; }   /* only the child holds it */
     if (r) { close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, opt.exe.c_str());
+    { extern void tt_proclist_register_child(pid_t pid, const char *unix_exe, const WCHAR *cmdline); tt_proclist_register_child(pid, opt.exe.c_str(), (const WCHAR *)opt.cmd.c_str()); }
 
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
     o->u.process.pid = pid; o->u.process.pidfd = pidfd_open(pid); o->u.process.shared = sh;
