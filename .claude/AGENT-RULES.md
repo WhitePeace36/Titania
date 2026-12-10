@@ -11,9 +11,11 @@ Workflow
   floor — optionally `claude-opus-5-5-high` only for some coding workers when quota is available; never Hydrogen/Flash/Flash Lite); review and analysis agents (`gemini-4-neon-high`) do not count
   toward the 4-worker cap. Fill free worker slots from the in-repo implementation roadmap (`docs/missing/`, P1 first);
   refresh it with `gen/missing/update.sh` periodically when substantial changes accumulate (not after every single task).
-- Build: `nice -n 10 make -j4`, incremental and x64 only. No full 64-bit or 32-bit builds (maintainer, 2026-12-10): no
-  `make clean`, no build of main for a baseline, no second architecture. Start a new topic in a finished worktree that
-  is already built. i386: only compile the changed files as a check; build and run 32-bit only for 32-bit-specific changes.
+- Build: only the coordinator builds, x64 and i386 together, about every 2 hours, with all ready branches (maintainer,
+  2026-12-10). Implementation agents do not build; compiling a single changed file as a check is fine, linking is not.
+- Who tests: the coordinator, after that build. Implementation agents write tests and list what to run at the next
+  build; they run tests themselves only where the roadmap needs it (Wine's units of their topic, existing binary).
+  This replaces "run the affected tests" in CLAUDE.md and below for them.
 - Tests: only the affected ones (`make check-affected QUIET=1` or `make check QUIET=1 TITANIA_TEST_ONLY='<regex>'`),
   sandboxed in `bwrap` for any potentially destructive tests (and any Titania run). Edge cases: exact end of
   buffers/streams, struct sizes/ABI, NULL/invalid args, extreme values, i386.
