@@ -998,7 +998,7 @@ public:
             IWICFormatConverter_ *c; wic_create_converter(&c);
             IWICPalette_ *p = nullptr;
             if (f->has_pal) { wic_create_palette(&p); p->InitializeCustom(f->pal.data(), (UINT)f->pal.size()); }
-            hr = c->Initialize(s, *f->pf->guid, 0, p, 0, WICBitmapPaletteTypeCustom);
+            hr = c->Initialize(s, f->pf->guid, 0, p, 0, WICBitmapPaletteTypeCustom);
             if (p) p->Release();
             if (SUCCEEDED(hr)) hr = wic_read_source(c, f->pf, px, w, h, st, nullptr, &r);
             c->Release();

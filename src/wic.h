@@ -101,6 +101,25 @@ struct IWICBitmap_ : IWICBitmapSource_ {
     virtual HRESULT WINAPI SetPalette(IWICPalette_ *pal) = 0;
     virtual HRESULT WINAPI SetResolution(double x, double y) = 0;
 };
+struct IMILBitmapSource_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetSize(UINT *w, UINT *h) = 0;
+    virtual HRESULT WINAPI GetPixelFormat(int *fmt) = 0;
+    virtual HRESULT WINAPI GetResolution(double *x, double *y) = 0;
+    virtual HRESULT WINAPI CopyPalette(IWICPalette_ *pal) = 0;
+    virtual HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) = 0;
+};
+struct IMILBitmap_ : IMILBitmapSource_ {
+    virtual HRESULT WINAPI unknown1(void **out) = 0;
+    virtual HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IWICBitmapLock_ **lock) = 0;
+    virtual HRESULT WINAPI Unlock(IWICBitmapLock_ *lock) = 0;
+    virtual HRESULT WINAPI SetPalette(IWICPalette_ *pal) = 0;
+    virtual HRESULT WINAPI SetResolution(double x, double y) = 0;
+    virtual HRESULT WINAPI AddDirtyRect(const WICRect *rc) = 0;
+};
+struct IMILBitmapScaler_ : IMILBitmapSource_ {
+    virtual HRESULT WINAPI unknown1(void **out) = 0;
+    virtual HRESULT WINAPI Initialize(IMILBitmapSource_ *src, UINT w, UINT h, DWORD mode) = 0;
+};
 struct IWICPalette_ : tt::IUnknown {
     virtual HRESULT WINAPI InitializePredefined(DWORD type, BOOL transparent) = 0;
     virtual HRESULT WINAPI InitializeCustom(const WICColor *colors, UINT count) = 0;
@@ -114,8 +133,8 @@ struct IWICPalette_ : tt::IUnknown {
     virtual HRESULT WINAPI HasAlpha(BOOL *r) = 0;
 };
 struct IWICFormatConverter_ : IWICBitmapSource_ {
-    virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *src, const GUID &dst, DWORD dither, IWICPalette_ *pal, double alpha_threshold, DWORD pal_type) = 0;
-    virtual HRESULT WINAPI CanConvert(const GUID &src, const GUID &dst, BOOL *can) = 0;
+    virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *src, const GUID *dst, DWORD dither, IWICPalette_ *pal, double alpha_threshold, DWORD pal_type) = 0;
+    virtual HRESULT WINAPI CanConvert(const GUID *src, const GUID *dst, BOOL *can) = 0;
 };
 struct IWICBitmapScaler_ : IWICBitmapSource_ {
     virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *src, UINT w, UINT h, DWORD mode) = 0;
@@ -127,7 +146,7 @@ struct IWICBitmapFlipRotator_ : IWICBitmapSource_ {
     virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *src, DWORD options) = 0;
 };
 struct IWICColorTransform_ : IWICBitmapSource_ {
-    virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *src, IWICColorContext_ *from, IWICColorContext_ *to, const GUID &fmt) = 0;
+    virtual HRESULT WINAPI Initialize(IWICBitmapSource_ *src, IWICColorContext_ *from, IWICColorContext_ *to, const GUID *fmt) = 0;
 };
 struct IWICColorContext_ : tt::IUnknown {
     virtual HRESULT WINAPI InitializeFromFilename(const WCHAR *name) = 0;
@@ -205,7 +224,45 @@ struct IWICPixelFormatInfo2_ : IWICComponentInfo_ {
     virtual HRESULT WINAPI SupportsTransparency(BOOL *r) = 0;
     virtual HRESULT WINAPI GetNumericRepresentation(DWORD *r) = 0;
 };
-struct WICBitmapPattern { uint64_t Position; ULONG Length; BYTE *Pattern; BYTE *Mask; BOOL EndOfStream; };
+struct WICBitmapPattern { alignas(8) uint64_t Position; ULONG Length; BYTE *Pattern; BYTE *Mask; BOOL EndOfStream; };
+struct WICMetadataPattern { alignas(8) uint64_t Position; ULONG Length; BYTE *Pattern; BYTE *Mask; alignas(8) uint64_t DataOffset; };
+struct WICMetadataHeader { alignas(8) uint64_t Position; ULONG Length; BYTE *Header; alignas(8) uint64_t DataOffset; };
+#ifdef __x86_64__
+static_assert(sizeof(WICBitmapPattern) == 40, "WICBitmapPattern x64 ABI");
+static_assert(sizeof(WICMetadataPattern) == 40, "WICMetadataPattern x64 ABI");
+static_assert(sizeof(WICMetadataHeader) == 32, "WICMetadataHeader x64 ABI");
+#else
+static_assert(sizeof(WICBitmapPattern) == 24, "WICBitmapPattern i386 ABI");
+static_assert(sizeof(WICMetadataPattern) == 32 && offsetof(WICMetadataPattern, DataOffset) == 24, "WICMetadataPattern i386 ABI");
+static_assert(sizeof(WICMetadataHeader) == 24 && offsetof(WICMetadataHeader, DataOffset) == 16, "WICMetadataHeader i386 ABI");
+#endif
+struct IWICMetadataHandlerInfo_ : IWICComponentInfo_ {
+    virtual HRESULT WINAPI GetMetadataFormat(GUID *g) = 0;
+    virtual HRESULT WINAPI GetContainerFormats(UINT count, GUID *fmts, UINT *actual) = 0;
+    virtual HRESULT WINAPI GetDeviceManufacturer(UINT cch, WCHAR *s, UINT *actual) = 0;
+    virtual HRESULT WINAPI GetDeviceModels(UINT cch, WCHAR *s, UINT *actual) = 0;
+    virtual HRESULT WINAPI DoesRequireFullStream(BOOL *r) = 0;
+    virtual HRESULT WINAPI DoesSupportPadding(BOOL *r) = 0;
+    virtual HRESULT WINAPI DoesRequireFixedSize(BOOL *r) = 0;
+};
+struct IWICMetadataReaderInfo_ : IWICMetadataHandlerInfo_ {
+    virtual HRESULT WINAPI GetPatterns(const GUID *container, UINT size, WICMetadataPattern *p, UINT *count, UINT *actual) = 0;
+    virtual HRESULT WINAPI MatchesPattern(const GUID *container, IStream_ *s, BOOL *r) = 0;
+    virtual HRESULT WINAPI CreateInstance(IWICMetadataReader_ **r) = 0;
+};
+struct IWICMetadataWriterInfo_ : IWICMetadataHandlerInfo_ {
+    virtual HRESULT WINAPI GetHeader(const GUID *container, UINT size, WICMetadataHeader *h, UINT *actual) = 0;
+    virtual HRESULT WINAPI CreateInstance(IWICMetadataWriter_ **w) = 0;
+};
+struct IWICPersistStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(IStream_ *s) = 0;
+    virtual HRESULT WINAPI Save(IStream_ *s, BOOL clear_dirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *size) = 0;
+    virtual HRESULT WINAPI LoadEx(IStream_ *s, const GUID *vendor, DWORD opts) = 0;
+    virtual HRESULT WINAPI SaveEx(IStream_ *s, DWORD opts, BOOL clear_dirty) = 0;
+};
 struct IWICBitmapCodecInfo_ : IWICComponentInfo_ {
     virtual HRESULT WINAPI GetContainerFormat(GUID *g) = 0;
     virtual HRESULT WINAPI GetPixelFormats(UINT count, GUID *fmts, UINT *actual) = 0;
@@ -413,9 +470,9 @@ struct IWICImagingFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) = 0;
     virtual HRESULT WINAPI CreateDecoderFromStream(IStream_ *s, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
     virtual HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR h, const GUID *vendor, DWORD opt, IWICBitmapDecoder_ **d) = 0;
-    virtual HRESULT WINAPI CreateComponentInfo(const GUID &clsid, IWICComponentInfo_ **info) = 0;
-    virtual HRESULT WINAPI CreateDecoder(const GUID &container, const GUID *vendor, IWICBitmapDecoder_ **d) = 0;
-    virtual HRESULT WINAPI CreateEncoder(const GUID &container, const GUID *vendor, IWICBitmapEncoder_ **e) = 0;
+    virtual HRESULT WINAPI CreateComponentInfo(const GUID *clsid, IWICComponentInfo_ **info) = 0;
+    virtual HRESULT WINAPI CreateDecoder(const GUID *container, const GUID *vendor, IWICBitmapDecoder_ **d) = 0;
+    virtual HRESULT WINAPI CreateEncoder(const GUID *container, const GUID *vendor, IWICBitmapEncoder_ **e) = 0;
     virtual HRESULT WINAPI CreatePalette(IWICPalette_ **p) = 0;
     virtual HRESULT WINAPI CreateFormatConverter(IWICFormatConverter_ **c) = 0;
     virtual HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **s) = 0;
@@ -424,25 +481,25 @@ struct IWICImagingFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateStream(IWICStream_ **s) = 0;
     virtual HRESULT WINAPI CreateColorContext(IWICColorContext_ **c) = 0;
     virtual HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) = 0;
-    virtual HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID &fmt, DWORD opt, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID *fmt, DWORD opt, IWICBitmap_ **b) = 0;
     virtual HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) = 0;
     virtual HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *s, UINT x, UINT y, UINT w, UINT h, IWICBitmap_ **b) = 0;
-    virtual HRESULT WINAPI CreateBitmapFromMemory(UINT w, UINT h, const GUID &fmt, UINT stride, UINT size, BYTE *buf, IWICBitmap_ **b) = 0;
+    virtual HRESULT WINAPI CreateBitmapFromMemory(UINT w, UINT h, const GUID *fmt, UINT stride, UINT size, BYTE *buf, IWICBitmap_ **b) = 0;
     virtual HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) = 0;
     virtual HRESULT WINAPI CreateBitmapFromHICON(HICON icon, IWICBitmap_ **b) = 0;
     virtual HRESULT WINAPI CreateComponentEnumerator(DWORD types, DWORD opt, IEnumUnknown_ **e) = 0;
     virtual HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *d, IWICFastMetadataEncoder_ **e) = 0;
     virtual HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *f, IWICFastMetadataEncoder_ **e) = 0;
-    virtual HRESULT WINAPI CreateQueryWriter(const GUID &fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateQueryWriter(const GUID *fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
     virtual HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) = 0;
 };
 struct IWICImagingFactory2_ : IWICImagingFactory_ {
     virtual HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) = 0;
 };
 struct IWICComponentFactory_ : IWICImagingFactory_ {
-    virtual HRESULT WINAPI CreateMetadataReader(const GUID &fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) = 0;
-    virtual HRESULT WINAPI CreateMetadataReaderFromContainer(const GUID &fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) = 0;
-    virtual HRESULT WINAPI CreateMetadataWriter(const GUID &fmt, const GUID *vendor, DWORD opts, IWICMetadataWriter_ **w) = 0;
+    virtual HRESULT WINAPI CreateMetadataReader(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) = 0;
+    virtual HRESULT WINAPI CreateMetadataReaderFromContainer(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) = 0;
+    virtual HRESULT WINAPI CreateMetadataWriter(const GUID *fmt, const GUID *vendor, DWORD opts, IWICMetadataWriter_ **w) = 0;
     virtual HRESULT WINAPI CreateMetadataWriterFromReader(IWICMetadataReader_ *r, const GUID *vendor, IWICMetadataWriter_ **w) = 0;
     virtual HRESULT WINAPI CreateQueryReaderFromBlockReader(IWICMetadataBlockReader_ *br, IWICMetadataQueryReader_ **qr) = 0;
     virtual HRESULT WINAPI CreateQueryWriterFromBlockWriter(IWICMetadataBlockWriter_ *bw, IWICMetadataQueryWriter_ **qw) = 0;

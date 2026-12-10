@@ -722,7 +722,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
         WICRect rc = { 0, 0, (INT)w, (INT)h };
         IWICFormatConverter_ *c = nullptr;
         wic_create_converter(&c);
-        hr = c ? c->Initialize(wb, GUID_WICPixelFormat32bppBGRA, 0, nullptr, 0, 0) : E_OUTOFMEMORY;
+        hr = c ? c->Initialize(wb, &GUID_WICPixelFormat32bppBGRA, 0, nullptr, 0, 0) : E_OUTOFMEMORY;
         if (SUCCEEDED(hr)) hr = c->CopyPixels(&rc, (UINT)b->stride, (UINT)b->stride * h, b->bits);
         if (c) c->Release();
         if (FAILED(hr)) { delete b; st = gp_status(hr); }
@@ -820,7 +820,7 @@ GpStatus encode(GpBitmap *b, IStream_ *s, const GUID *clsid, const EncoderParame
     IWICBitmapEncoder_ *e = nullptr;
     IWICBitmapFrameEncode_ *fr = nullptr;
     IPropertyBag2_ *bag = nullptr;
-    HRESULT hr = f->CreateEncoder(*codec->container, nullptr, &e);
+    HRESULT hr = f->CreateEncoder(codec->container, nullptr, &e);
     if (SUCCEEDED(hr)) hr = e->Initialize(s, WICBitmapNoCache);
     if (SUCCEEDED(hr)) hr = e->CreateNewFrame(&fr, &bag);
     if (SUCCEEDED(hr) && bag && params && *codec->container == GUID_ContainerFormatJpeg)

@@ -524,7 +524,7 @@ static WINAPI HRESULT tt_IWICFormatConverter_Initialize_Proxy(IWICFormatConverte
                                                               double alphaThresholdPercent, DWORD paletteTranslate)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_guid_r(dstFormat)) return E_INVALIDARG;
-    return iface->Initialize(pISource, *dstFormat, dither, pIPalette, alphaThresholdPercent, paletteTranslate);
+    return iface->Initialize(pISource, dstFormat, dither, pIPalette, alphaThresholdPercent, paletteTranslate);
 }
 
 /* ===================================================================== IWICImagingFactory */
@@ -562,7 +562,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateComponentInfo_Proxy(IWICImagin
 {
     if (!wic_iface_valid(pFactory, 6) || !wic_probe_guid_r(clsidComponent) || !wic_probe_out(ppIInfo, sizeof(*ppIInfo)))
         return E_INVALIDARG;
-    return pFactory->CreateComponentInfo(*clsidComponent, ppIInfo);
+    return pFactory->CreateComponentInfo(clsidComponent, ppIInfo);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateEncoder_Proxy(IWICImagingFactory_ *pFactory, const GUID *guidContainerFormat,
@@ -571,7 +571,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateEncoder_Proxy(IWICImagingFacto
     if (!wic_iface_valid(pFactory, 8) || !wic_probe_guid_r(guidContainerFormat) || !wic_probe_opt_guid_r(pguidVendor) ||
         !wic_probe_out(ppIEncoder, sizeof(*ppIEncoder)))
         return E_INVALIDARG;
-    return pFactory->CreateEncoder(*guidContainerFormat, pguidVendor, ppIEncoder);
+    return pFactory->CreateEncoder(guidContainerFormat, pguidVendor, ppIEncoder);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreatePalette_Proxy(IWICImagingFactory_ *pFactory, IWICPalette_ **ppIPalette)
@@ -623,7 +623,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmap_Proxy(IWICImagingFactor
 {
     if (!wic_iface_valid(pFactory, 17) || !wic_probe_guid_r(pixelFormat) || !wic_probe_out(ppIBitmap, sizeof(*ppIBitmap)))
         return E_INVALIDARG;
-    return pFactory->CreateBitmap(uiWidth, uiHeight, *pixelFormat, option, ppIBitmap);
+    return pFactory->CreateBitmap(uiWidth, uiHeight, pixelFormat, option, ppIBitmap);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFromSource_Proxy(IWICImagingFactory_ *pFactory, IWICBitmapSource_ *piBitmapSource,
@@ -640,7 +640,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFromMemory_Proxy(IWICIma
     if (!wic_iface_valid(pFactory, 20) || !wic_probe_guid_r(pixelFormat) || !wic_probe_out(ppIBitmap, sizeof(*ppIBitmap)))
         return E_INVALIDARG;
     if (cbBufferSize && (!pbBuffer || !tt_mem_readable(pbBuffer, cbBufferSize))) return E_INVALIDARG;
-    return pFactory->CreateBitmapFromMemory(uiWidth, uiHeight, *pixelFormat, cbStride, cbBufferSize, pbBuffer, ppIBitmap);
+    return pFactory->CreateBitmapFromMemory(uiWidth, uiHeight, pixelFormat, cbStride, cbBufferSize, pbBuffer, ppIBitmap);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateBitmapFromHBITMAP_Proxy(IWICImagingFactory_ *pFactory, HANDLE hBitmap, HANDLE hPalette,
@@ -678,7 +678,7 @@ static WINAPI HRESULT tt_IWICImagingFactory_CreateQueryWriter_Proxy(IWICImagingF
     if (!wic_iface_valid(pFactory, 26) || !wic_probe_guid_r(guidMetadataFormat) || !wic_probe_opt_guid_r(pguidVendor) ||
         !wic_probe_out(ppIQueryWriter, sizeof(*ppIQueryWriter)))
         return E_INVALIDARG;
-    return pFactory->CreateQueryWriter(*guidMetadataFormat, pguidVendor, ppIQueryWriter);
+    return pFactory->CreateQueryWriter(guidMetadataFormat, pguidVendor, ppIQueryWriter);
 }
 
 static WINAPI HRESULT tt_IWICImagingFactory_CreateQueryWriterFromReader_Proxy(IWICImagingFactory_ *pFactory,
@@ -962,7 +962,7 @@ static WINAPI HRESULT tt_IWICColorTransform_Initialize_Proxy(IWICColorTransform_
                                                              const GUID *pixelFmtDest)
 {
     if (!wic_iface_valid(iface, 8) || !wic_probe_guid_r(pixelFmtDest)) return E_INVALIDARG;
-    return iface->Initialize(pIBitmapSource, pIContextSource, pIContextDest, *pixelFmtDest);
+    return iface->Initialize(pIBitmapSource, pIContextSource, pIContextDest, pixelFmtDest);
 }
 
 static WINAPI HRESULT tt_wcext_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)

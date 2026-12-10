@@ -748,7 +748,7 @@ static WINAPI GpStatus tt_GdipInitializePalette(UINT *pal, INT type, INT desired
         if (!f) return OutOfMemory;
         IWICBitmap_ *wb = nullptr;
         IWICPalette_ *p = nullptr;
-        HRESULT hr = f->CreateBitmapFromMemory(b->w, b->h, GUID_WICPixelFormat24bppBGR, (UINT)stride, (UINT)px.n, px.p, &wb);
+        HRESULT hr = f->CreateBitmapFromMemory(b->w, b->h, &GUID_WICPixelFormat24bppBGR, (UINT)stride, (UINT)px.n, px.p, &wb);
         if (SUCCEEDED(hr)) hr = wic_create_palette(&p);
         if (SUCCEEDED(hr)) hr = p->InitializeFromBitmap((IWICBitmapSource_ *)wb, (UINT)desired, transparent);
         if (SUCCEEDED(hr)) {
