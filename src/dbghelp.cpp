@@ -4315,8 +4315,14 @@ struct MD_SYSINFO { USHORT ProcessorArchitecture, ProcessorLevel, ProcessorRevis
 struct MD_MISC { ULONG32 SizeOfInfo, Flags1, ProcessId, ProcessCreateTime, ProcessUserTime, ProcessKernelTime; };
 struct MD_EXCEPTION { ULONG32 ExceptionCode, ExceptionFlags; ULONG64 ExceptionRecord, ExceptionAddress; ULONG32 NumberParameters, unused; ULONG64 ExceptionInformation[15]; };
 struct MD_EXC_STREAM { ULONG32 ThreadId, alignment; MD_EXCEPTION ExceptionRecord; MD_LOC ThreadContext; };
+struct MD_THREAD_NAME { ULONG32 ThreadId; ULONG64 RvaOfThreadName; };
+struct MD_THREAD_INFO_LIST { ULONG32 SizeOfHeader, SizeOfEntry, NumberOfEntries; };
+struct MD_THREAD_INFO { ULONG32 ThreadId, DumpFlags, DumpError, ExitStatus; ULONG64 CreateTime, ExitTime, KernelTime, UserTime, StartAddress, Affinity; };
+struct MD_TOKEN_INFO_LIST { ULONG32 TokenListSize, TokenListEntries, ListHeaderSize, ElementHeaderSize; };
 #pragma pack(pop)
-static_assert(sizeof(MD_MODULE) == 108 && sizeof(MD_THREAD) == 48 && sizeof(MD_SYSINFO) == 56 && sizeof(MD_EXC_STREAM) == 168 && sizeof(MD_HEADER) == 32);
+static_assert(sizeof(MD_MODULE) == 108 && sizeof(MD_THREAD) == 48 && sizeof(MD_SYSINFO) == 56 &&
+              sizeof(MD_EXC_STREAM) == 168 && sizeof(MD_HEADER) == 32 && sizeof(MD_THREAD_NAME) == 12 &&
+              sizeof(MD_THREAD_INFO_LIST) == 12 && sizeof(MD_THREAD_INFO) == 64 && sizeof(MD_TOKEN_INFO_LIST) == 16);
 #pragma pack(push, 4)                                   /* the SDK packs these API structures to 4 too */
 struct MINIDUMP_EXCEPTION_INFORMATION_ { DWORD ThreadId; EXCEPTION_POINTERS *ExceptionPointers; BOOL ClientPointers; };
 struct MINIDUMP_USER_STREAM_ { ULONG32 Type; ULONG BufferSize; void *Buffer; };
@@ -4336,9 +4342,18 @@ struct dump_writer {
         add(w.data(), len + 2);
         return rva;
     }
+    ULONG32 add_u16string(const std::u16string &s)
+    {
+        ULONG32 len = (ULONG32)(s.size() * 2);
+        std::vector<WCHAR> w(s.size() + 1, 0);
+        if (!s.empty()) memcpy(w.data(), s.data(), len);
+        ULONG32 rva = add(&len, 4);
+        add(w.data(), len + 2);
+        return rva;
+    }
     template <class T> T *at(ULONG32 rva) { return (T *)(buf.data() + rva); }
 };
-struct thread_dump { DWORD id; ULONG64 teb; CONTEXT ctx; ULONG64 stack_lo; std::vector<uint8_t> stack; };
+struct thread_dump { DWORD id; ULONG64 teb; CONTEXT ctx; ULONG64 stack_lo; std::vector<uint8_t> stack; std::u16string name; };
 void cpuid(unsigned leaf, unsigned r[4]) { __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(0)); }
 #if defined(__SANITIZE_ADDRESS__)
 /* a thread's raw stack, red zones of make asan's instrumented frames included: copied byte by byte without ASan */
@@ -4403,7 +4418,7 @@ void remote_threads(HANDLE p, DWORD pid, const MINIDUMP_EXCEPTION_INFORMATION_ *
         HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, e.tid);
         if (!h) continue;
         alignas(16) CONTEXT c = {};
-        c.ContextFlags = TT_64 ? 0x10000B : 0x1000B;
+        c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;   /* CONTEXT_ALL */
         bool susp = api<sr_t>("kernel32", "SuspendThread")(h) != (DWORD)-1;
         bool got = susp && api<gtc_t>("kernel32", "GetThreadContext")(h, &c);
         if (susp) api<sr_t>("kernel32", "ResumeThread")(h);
@@ -4464,7 +4479,7 @@ void remote_modules(HANDLE p, std::vector<module_dump> &out)
 static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, int type, MINIDUMP_EXCEPTION_INFORMATION_ *exc,
                                         MINIDUMP_USER_STREAM_INFORMATION_ *user, void *callback)
 {
-    (void)type; (void)callback;
+    (void)callback;
     if (!file || file == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE_); return FALSE; }
     DWORD hpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process);
     if (!hpid || hpid != pid) { tt_set_last_error(hpid ? ERROR_INVALID_PARAMETER_ : ERROR_INVALID_HANDLE_); return FALSE; }   /* the handle and the id name one process */
@@ -4515,18 +4530,30 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
             if (!h) continue;
             tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr);
             t.teb = (ULONG64)tbi.TebBaseAddress;
+            {
+                typedef LONG (WINAPI *gtd_t)(HANDLE, WCHAR **);
+                typedef void *(WINAPI *lf_t)(void *);
+                WCHAR *desc = nullptr;
+                if (auto gtd = api<gtd_t>("kernel32", "GetThreadDescription")) {
+                    if (gtd(h, &desc) >= 0 && desc) {
+                        if (*desc) t.name.assign((const char16_t *)desc);
+                        if (auto lf = api<lf_t>("kernel32", "LocalFree")) lf(desc);
+                    }
+                }
+            }
             ULONG64 stack_base = t.teb ? *(ULONG_PTR *)((uint8_t *)tbi.TebBaseAddress + (TT_64 ? 8 : 4)) : 0;   /* NT_TIB.StackBase */
             if (id == self_tid) {
                 if (exc && exc->ThreadId == id && exc_ctxp) t.ctx = *exc_ctxp;
                 else {                                                  /* fxsave needs 16-byte alignment */
                     alignas(16) CONTEXT c = {};
-                    c.ContextFlags = TT_64 ? 0x10000B : 0x1000B;
+                    c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;
                     api<void (WINAPI *)(CONTEXT *)>("kernel32", "RtlCaptureContext")(&c);
+                    c.ContextFlags |= TT_64 ? 0x10001Fu : 0x1003Fu;     /* CONTEXT_ALL */
                     t.ctx = c;
                 }
             } else {
                 alignas(16) CONTEXT c = {};
-                c.ContextFlags = TT_64 ? 0x10000B : 0x1000B;                     /* CONTEXT_FULL */
+                c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;          /* CONTEXT_ALL */                     /* CONTEXT_FULL */
                 if (api<sr_t>("kernel32", "SuspendThread")(h) == (DWORD)-1) { tt_handle_close(h); continue; }
                 bool got = api<gtc_t>("kernel32", "GetThreadContext")(h, &c);
                 t.ctx = c;
@@ -4565,10 +4592,12 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         }
     }
     dump_writer w;
-    MD_HEADER hdr = { 0x504D444D /* "MDMP" */, 0xA793, 0, 0, 0, (ULONG32)time(nullptr), 0 };
+    MD_HEADER hdr = { 0x504D444D /* "MDMP" */, 0xA793, 0, 0, 0, (ULONG32)time(nullptr), (ULONG64)(ULONG32)type };
     w.add(&hdr, sizeof hdr);
     std::vector<MD_DIR> dirs;
-    int nstreams = 5 + (exc ? 1 : 0) + (user ? (int)user->UserStreamCount : 0);
+    bool want_thread_info = (type & 0x1000 /* MiniDumpWithThreadInfo */) != 0;
+    bool want_token = (type & 0x80000 /* MiniDumpWithTokenInformation */) != 0;
+    int nstreams = 8 + (want_thread_info ? 1 : 0) + (want_token ? 1 : 0) + (exc ? 1 : 0) + (user ? (int)user->UserStreamCount : 0);
     ULONG32 dir_rva = w.add(std::vector<uint8_t>(sizeof(MD_DIR) * (size_t)nstreams).data(), sizeof(MD_DIR) * (size_t)nstreams);
     /* system info */
     {
@@ -4650,6 +4679,50 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
         ULONG32 mrva = w.add(&mcount, 4);
         if (!mems.empty()) w.add(mems.data(), mems.size() * sizeof(MD_MEM));
         dirs.push_back({ 5 /* MemoryListStream */, { (ULONG32)(4 + mems.size() * sizeof(MD_MEM)), mrva } });
+    }
+    /* ThreadNamesStream (24): emitted on Win10+ whenever SetThreadDescription is supported */
+    {
+        std::vector<MD_THREAD_NAME> names;
+        for (const thread_dump &t : threads) {
+            if (t.name.empty()) continue;
+            MD_THREAD_NAME tn = { t.id, (ULONG64)w.add_u16string(t.name) };
+            names.push_back(tn);
+        }
+        ULONG32 count = (ULONG32)names.size();
+        ULONG32 rva = w.add(&count, 4);
+        if (!names.empty()) w.add(names.data(), names.size() * sizeof(MD_THREAD_NAME));
+        dirs.push_back({ 24 /* ThreadNamesStream */, { (ULONG32)(4 + names.size() * sizeof(MD_THREAD_NAME)), rva } });
+    }
+    /* SystemMemoryInfoStream (21) & ProcessVmCountersStream (22) */
+    {
+        uint8_t smi[488] = {};
+        USHORT rev = 1;
+        ULONG32 page_sz = 4096;
+        long phys = sysconf(_SC_PHYS_PAGES);
+        ULONG32 phys_pages = phys > 0 ? ((uint64_t)phys > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG32)(uint64_t)phys) : 0;
+        memcpy(smi + 0, &rev, 2);
+        memcpy(smi + 4, &page_sz, 4);
+        memcpy(smi + 8, &phys_pages, 4);
+        ULONG32 srva = w.add(smi, sizeof smi);
+        dirs.push_back({ 21 /* SystemMemoryInfoStream */, { (ULONG32)sizeof smi, srva } });
+
+        uint8_t vmc[96] = {};
+        memcpy(vmc + 0, &rev, 2);
+        ULONG32 vrva = w.add(vmc, sizeof vmc);
+        dirs.push_back({ 22 /* ProcessVmCountersStream */, { (ULONG32)sizeof vmc, vrva } });
+    }
+    if (want_thread_info) {
+        MD_THREAD_INFO_LIST hdr_ti = { sizeof(MD_THREAD_INFO_LIST), sizeof(MD_THREAD_INFO), (ULONG32)threads.size() };
+        std::vector<MD_THREAD_INFO> ti(threads.size());
+        for (size_t i = 0; i < threads.size(); i++) { ti[i] = {}; ti[i].ThreadId = threads[i].id; }
+        ULONG32 rva = w.add(&hdr_ti, sizeof hdr_ti);
+        if (!ti.empty()) w.add(ti.data(), ti.size() * sizeof(MD_THREAD_INFO));
+        dirs.push_back({ 17 /* ThreadInfoListStream */, { (ULONG32)(sizeof hdr_ti + ti.size() * sizeof(MD_THREAD_INFO)), rva } });
+    }
+    if (want_token) {
+        MD_TOKEN_INFO_LIST tok = { sizeof(MD_TOKEN_INFO_LIST), 0, sizeof(MD_TOKEN_INFO_LIST), 16 };
+        ULONG32 rva = w.add(&tok, sizeof tok);
+        dirs.push_back({ 19 /* TokenStream */, { (ULONG32)sizeof tok, rva } });
     }
     if (exc) {
         MD_EXC_STREAM es = {};
