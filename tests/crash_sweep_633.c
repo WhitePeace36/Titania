@@ -30,7 +30,7 @@ static const GUID kCLSID_DOMDocument30   = { 0xf5078f32, 0xc551, 0x11d3, { 0x89,
 static const GUID kCLSID_XMLSchemaCache  = { 0x373984c9, 0xb845, 0x449b, { 0x91,0xe7,0x45,0xac,0x83,0x03,0x6a,0xde } };
 static const GUID kCLSID_XMLDocument     = { 0xcfc399af, 0xd876, 0x11d0, { 0x9c,0x10,0x00,0xc0,0x4f,0xc9,0x9c,0x8e } };
 static const GUID kCLSID_MXXMLWriter     = { 0xfc220ad8, 0xa72a, 0x4ee8, { 0x92,0x6e,0x0b,0x7a,0xd1,0x52,0xa0,0x20 } };
-static const GUID kCLSID_SAXAttributes   = { 0x4dd4d196, 0xbfcc, 0x43d6, { 0x9e,0xc8,0x03,0x13,0xeb,0x73,0x23,0x41 } };
+static const GUID kCLSID_SAXAttributes   = { 0x4dd441ad, 0x526d, 0x4a77, { 0x9f,0x1b,0x98,0x41,0xed,0x80,0x2f,0xb0 } };
 static const GUID kCLSID_SAXXMLReader60  = { 0x88d96a0c, 0xf192, 0x11d4, { 0xa6,0x5f,0x00,0x40,0x96,0x32,0x51,0xe5 } };
 static const GUID kCLSID_ManualResetEvent= { 0x0000032c, 0x0000, 0x0000, { 0xc0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 static const GUID kCLSID_JScript         = { 0xf414c260, 0x6ac0, 0x11cf, { 0xb6,0xd1,0x00,0xaa,0x00,0xbb,0xbb,0x58 } };
@@ -58,13 +58,13 @@ typedef struct MiniDOMDoc2Vtbl {
     HRESULT (WINAPI *GetTypeInfo)(MiniDOMDoc2 *, UINT, LCID, ITypeInfo **);
     HRESULT (WINAPI *GetIDsOfNames)(MiniDOMDoc2 *, REFIID, LPOLESTR *, UINT, LCID, DISPID *);
     HRESULT (WINAPI *Invoke)(MiniDOMDoc2 *, DISPID, REFIID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *);
-    /* IXMLDOMNode (34 methods: slots 7..40) */
-    void *node_pad[31];
+    /* IXMLDOMNode (36 methods: slots 7..42) */
+    void *node_pad[29];
     HRESULT (WINAPI *selectNodes)(MiniDOMDoc2 *, BSTR, IUnknown **);
     HRESULT (WINAPI *selectSingleNode)(MiniDOMDoc2 *, BSTR, IUnknown **);
-    void *node_pad2[1];
-    /* IXMLDOMDocument (29 methods: slots 41..69) */
-    void *doc_pad[24];
+    void *node_pad2[5];
+    /* IXMLDOMDocument (slots 43..) */
+    void *doc_pad[22];
     HRESULT (WINAPI *loadXML)(MiniDOMDoc2 *, BSTR, VARIANT_BOOL *);
     void *doc_pad2[4];
 } MiniDOMDoc2Vtbl;
@@ -615,6 +615,13 @@ static const IActiveScriptSiteVtbl k_ms_vtbl = {
 };
 static MiniSite g_site = { &k_ms_vtbl };
 
+static const GUID kIID_IActiveScriptParse =
+#ifdef _WIN64
+    { 0xc7ef7658, 0xe1ee, 0x480e, { 0x97,0xea,0xd5,0x2c,0xb4,0xd7,0x6d,0x17 } };
+#else
+    { 0xbb1a2ae2, 0xa4f9, 0x11cf, { 0x8f,0x20,0x00,0x80,0x5f,0x2c,0xd0,0x64 } };
+#endif
+
 static void test_jscript_fixes(void)
 {
     IActiveScript *as = NULL;
@@ -623,7 +630,7 @@ static void test_jscript_fixes(void)
     if (!as) return;
 
     IActiveScriptParse *parse = NULL;
-    hr = IActiveScript_QueryInterface(as, &IID_IActiveScriptParse, (void **)&parse);
+    hr = IActiveScript_QueryInterface(as, &kIID_IActiveScriptParse, (void **)&parse);
     CHECK(hr == S_OK && parse != NULL, "JScript QI(IActiveScriptParse)");
     if (parse) {
         IActiveScript_SetScriptSite(as, (IActiveScriptSite *)&g_site);
@@ -697,7 +704,7 @@ static void test_vbscript_fixes(void)
     if (!as) return;
 
     IActiveScriptParse *parse = NULL;
-    hr = IActiveScript_QueryInterface(as, &IID_IActiveScriptParse, (void **)&parse);
+    hr = IActiveScript_QueryInterface(as, &kIID_IActiveScriptParse, (void **)&parse);
     CHECK(hr == S_OK && parse != NULL, "VBScript QI(IActiveScriptParse)");
     if (parse) {
         IActiveScript_SetScriptSite(as, (IActiveScriptSite *)&g_site);

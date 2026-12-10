@@ -191,7 +191,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (priid) {
                 if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
                 GUID g{}; memcpy(&g, priid, sizeof(GUID));
-                if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) && !same(g, IID_XMLHTTPRequest)) {
+                if (!same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) && !same(g, IID_XMLHTTPRequest)) {
                     *supported = 0; *enabled = 0; return E_NOINTERFACE;
                 }
             }
@@ -206,7 +206,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (priid) {
                 if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
                 GUID g{}; memcpy(&g, priid, sizeof(GUID));
-                if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) && !same(g, IID_XMLHTTPRequest))
+                if (!same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) && !same(g, IID_XMLHTTPRequest))
                     return E_NOINTERFACE;
             }
             if (mask & ~0x0bu) return E_FAIL;
