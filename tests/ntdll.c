@@ -270,6 +270,7 @@ static void test_sysinfo(void)
     CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == 0 && !wcsncmp(nb, L"\\Device\\", 8) && wcsstr(nb, L"ntdll.exe") &&
           pid_info.name.Length == wcslen(nb) * 2);
     pid_info.pid = (HANDLE)(ULONG_PTR)0x7FFFFFF0;
+    pid_info.name.Length = 0;
     CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == (NTSTATUS)0xC000000B);   /* STATUS_INVALID_CID */
     CHECK(pNtQuerySystemInformation(88, &pid_info, 4, &ret) == ST_INFO_LENGTH_MISMATCH);
     /* SystemBootEnvironmentInformation */

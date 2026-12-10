@@ -553,9 +553,9 @@ static void test_created(void)
                 bps++;
                 CHECK(ev.u.Exception.dwFirstChance && ev.dwThreadId == pi.dwThreadId && dlls > 0 && kernel32);
 #ifdef _WIN64
-                /* M1: initial breakpoint ExceptionAddress must match ntdll!DbgBreakPoint inside the child's ntdll.dll */
+                /* M1: initial breakpoint ExceptionAddress matches ntdll!DbgUserBreakPoint inside the child's ntdll.dll */
                 HMODULE pnt = GetModuleHandleA("ntdll.dll");
-                ULONG_PTR bp_rva = (ULONG_PTR)GetProcAddress(pnt, "DbgBreakPoint") - (ULONG_PTR)pnt;
+                ULONG_PTR bp_rva = (ULONG_PTR)GetProcAddress(pnt, "DbgUserBreakPoint") - (ULONG_PTR)pnt;
                 BYTE op = 0;
                 CHECK(child_ntdll != NULL && (ULONG_PTR)r->ExceptionAddress - (ULONG_PTR)child_ntdll == bp_rva);
                 CHECK(read_mem(pi.hProcess, r->ExceptionAddress, &op, 1) && op == 0xCC);
