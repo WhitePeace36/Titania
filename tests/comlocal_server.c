@@ -247,6 +247,8 @@ int main(int argc, char **argv)
         if (!strcmp(argv[k], "-mta")) mta = TRUE;
     }
     if (!embedding) { printf("comlocal_server: started without -Embedding\n"); return 3; }
+    WCHAR cwd[MAX_PATH], sys[MAX_PATH];   /* COM starts servers in system32, not in the client's directory */
+    if (!GetCurrentDirectoryW(MAX_PATH, cwd) || !GetSystemDirectoryW(sys, MAX_PATH) || _wcsicmp(cwd, sys)) { printf("comlocal_server: started in %ls\n", cwd); return 8; }
     if (mta) {   /* calls run on COM's threads */
         DWORD c = 0;
         mta_done = CreateEventW(NULL, TRUE, FALSE, NULL);

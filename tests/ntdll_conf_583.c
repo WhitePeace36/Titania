@@ -16,6 +16,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -151,6 +152,70 @@ static void test_env(void)
         if (back) CHECK(pRtlDestroyEnvironment(back) == 0);
     }
     CHECK(pRtlCreateEnvironment(FALSE, &env) == 0 && env && !env[0] && pRtlDestroyEnvironment(env) == 0);
+
+    /* a set with `old` frees nothing: the block set before comes back, with the variables as they are now (bug: a copy
+     * came back and the block was freed, so the caller's own RtlDestroyEnvironment freed it a second time) */
+    SetEnvironmentVariableW(L"TT583", L"one");
+    WCHAR *a = NULL, *orig = NULL, *x = NULL;
+    CHECK(pRtlCreateEnvironment(TRUE, &a) == 0 && a);
+    if (!a) return;
+    CHECK(pRtlSetCurrentEnvironment(a, &orig) == 0 && orig && orig != a);
+    SetEnvironmentVariableW(L"TT583", L"two");
+    CHECK(pRtlSetCurrentEnvironment(orig, &x) == 0 && x == a, "%p, not %p", x, a);
+    const WCHAR *v = x ? x : L"";
+    while (*v && wcsncmp(v, L"TT583=", 6)) v += wcslen(v) + 1;
+    CHECK(!wcscmp(v, L"TT583=two"), "%ls", v);
+    CHECK(pRtlSetCurrentEnvironment(a, &x) == 0 && x == orig && pRtlDestroyEnvironment(orig) == 0);   /* ours to free */
+    /* the block moved while it was the process's (as Wine's env.c does): the set leaves the old address alone */
+    WCHAR *moved = HeapReAlloc(GetProcessHeap(), 0, a, HeapSize(GetProcessHeap(), 0, a) + (1 << 20));
+    CHECK(moved && moved != a);
+    x = NULL;
+    if (moved) {
+        CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && x && x != moved && HeapSize(GetProcessHeap(), 0, x) != (SIZE_T)-1);
+        CHECK(pRtlDestroyEnvironment(x) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1);
+        CHECK(pRtlSetCurrentEnvironment(moved, &x) == 0 && x == moved);   /* the one it already is */
+        CHECK(pRtlSetCurrentEnvironment(moved, NULL) == 0 && HeapSize(GetProcessHeap(), 0, moved) != (SIZE_T)-1);
+    }
+    CHECK(GetEnvironmentVariableW(L"TT583", NULL, 0) == 4 && HeapValidate(GetProcessHeap(), 0, NULL));
+    SetEnvironmentVariableW(L"TT583", NULL);
+}
+
+/* Windows' upcase table has only mappings that lead back (N3 of the re-review): micro sign, dotless i, long s, final
+ * sigma and their like have no upper case, dotted I and the Kelvin sign no lower case */
+static void test_upcase(void)
+{
+    NTFN(WCHAR, RtlUpcaseUnicodeChar, WCHAR);
+    NTFN(WCHAR, RtlDowncaseUnicodeChar, WCHAR);
+    NTFN(NTSTATUS_, RtlUpcaseUnicodeString, US_ *, const US_ *, BOOLEAN);
+    NTFN(BOOLEAN, RtlEqualUnicodeString, const US_ *, const US_ *, BOOLEAN);
+    NTFN(BOOLEAN, RtlPrefixUnicodeString, const US_ *, const US_ *, BOOLEAN);
+    NTFN(LONG, RtlCompareUnicodeStrings, const WCHAR *, SIZE_T, const WCHAR *, SIZE_T, BOOLEAN);
+    static const WCHAR alone[] = { 0xb5, 0x131, 0x17f, 0x1c5, 0x1c8, 0x1cb, 0x1f2, 0x345, 0x3c2, 0x3d0, 0x3f5, 0x1e9b, 0x1fbe, 0xd800, 0x4e00 };
+    static const WCHAR pairs[][2] = { { 'a', 'A' }, { 0xe9, 0xc9 }, { 0xff, 0x178 }, { 0x3c3, 0x3a3 }, { 0x1c6, 0x1c4 }, { 0x43f, 0x41f }, { 0xff41, 0xff21 } };
+    static const WCHAR low[] = { 0x130, 0x3f4, 0x1e9e, 0x2126, 0x212a, 0x212b };
+    for (size_t i = 0; i < ARRAYSIZE(alone); i++) {
+        WCHAR c = alone[i], s[2] = { c, 0 }, m = 0, b[2] = { c, 0 };
+        US_ su = { 2, 4, s }, du = { 0, 4, b };
+        CHECK(pRtlUpcaseUnicodeChar(c) == c, "%x -> %x", c, pRtlUpcaseUnicodeChar(c));
+        CHECK(pRtlUpcaseUnicodeString(&du, &su, FALSE) == 0 && b[0] == c, "string %x -> %x", c, b[0]);
+        CHECK((WCHAR)(ULONG_PTR)CharUpperW((WCHAR *)(ULONG_PTR)c) == c && CharUpperBuffW(b, 1) == 1 && b[0] == c, "CharUpper %x -> %x", c, b[0]);
+        CHECK(LCMapStringEx(L"en-US", LCMAP_UPPERCASE, s, 1, &m, 1, NULL, NULL, 0) == 1 && m == c, "LCMapString %x -> %x", c, m);
+    }
+    for (size_t i = 0; i < ARRAYSIZE(pairs); i++)
+        CHECK(pRtlUpcaseUnicodeChar(pairs[i][0]) == pairs[i][1] && pRtlDowncaseUnicodeChar(pairs[i][1]) == pairs[i][0] &&
+              CompareStringOrdinal(&pairs[i][0], 1, &pairs[i][1], 1, TRUE) == CSTR_EQUAL && FindStringOrdinal(FIND_FROMSTART, &pairs[i][0], 1, &pairs[i][1], 1, TRUE) == 0, "%x", pairs[i][0]);
+    for (size_t i = 0; i < ARRAYSIZE(low); i++)
+        CHECK(pRtlDowncaseUnicodeChar(low[i]) == low[i] && (WCHAR)(ULONG_PTR)CharLowerW((WCHAR *)(ULONG_PTR)low[i]) == low[i], "%x -> %x", low[i], pRtlDowncaseUnicodeChar(low[i]));
+    WCHAR m = 0;
+    CHECK(LCMapStringEx(L"en-US", LCMAP_UPPERCASE | LCMAP_LINGUISTIC_CASING, L"\xb5", 1, &m, 1, NULL, NULL, 0) == 1 && m == 0x39c, "linguistic: %x", m);
+    /* final sigma and sigma, dotless i and I are different names */
+    US_ a, b;
+    us(&a, L"x\x3c2"); us(&b, L"X\x3c3");
+    CHECK(!pRtlEqualUnicodeString(&a, &b, TRUE) && !pRtlPrefixUnicodeString(&a, &b, TRUE) && pRtlCompareUnicodeStrings(L"x\x3c2", 2, L"X\x3c3", 2, TRUE) > 0);
+    CHECK(CompareStringOrdinal(L"\x131", 1, L"I", 1, TRUE) == CSTR_GREATER_THAN && FindStringOrdinal(FIND_FROMSTART, L"a\x131", 2, L"I", 1, TRUE) == -1);
+    us(&a, L"stra\xdf\x65"); us(&b, L"STRA\xdf\x45zz");
+    CHECK(pRtlPrefixUnicodeString(&a, &b, TRUE) && !pRtlPrefixUnicodeString(&a, &b, FALSE) && !pRtlPrefixUnicodeString(&b, &a, TRUE));
+    CHECK(pRtlCompareUnicodeStrings(L"ab\xe9", 3, L"AB\xc9", 3, TRUE) == 0 && pRtlCompareUnicodeStrings(L"ab", 2, L"AB\xc9", 3, TRUE) < 0 && pRtlCompareUnicodeStrings(L"a", 1, L"A", 1, FALSE) > 0);
 }
 
 static void test_object_names(void)
@@ -386,8 +451,8 @@ static void test_misc(void)
     US_ x, y;
     us(&x, L"\x00e9t\x00e9"); us(&y, L"\x00c9T\x00c9");
     CHECK(pRtlCompareUnicodeString(&x, &y, TRUE) == 0 && pRtlCompareUnicodeString(&x, &y, FALSE) == 0xe9 - 0xc9);
-    us(&x, L"\x00b5"); us(&y, L"a");   /* micro sign upcases to U+039C */
-    CHECK(pRtlCompareUnicodeString(&x, &y, TRUE) == 0x39c - 'A', "%ld", pRtlCompareUnicodeString(&x, &y, TRUE));
+    us(&x, L"\x00b5"); us(&y, L"a");   /* the micro sign has no upper case */
+    CHECK(pRtlCompareUnicodeString(&x, &y, TRUE) == 0xb5 - 'A', "%ld", pRtlCompareUnicodeString(&x, &y, TRUE));
 
     US_ none = { 0, 0, NULL }, dst = { 4, 14, NULL };
     CHECK(pRtlAppendUnicodeStringToString(&dst, &none) == 0 && dst.Length == 4);   /* nothing to append: no Buffer needed */
@@ -474,6 +539,34 @@ static void check_session(DWORD want)
     CHECK(found, "own process in the WTS list");
     if (pi) free_mem(pi);
 }
+/* the session id of a process's token; -1 without one */
+static DWORD token_session(HANDLE process)
+{
+    HANDLE tok = NULL;
+    DWORD v = (DWORD)-1, len = 0;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &tok)) return v;
+    if (!GetTokenInformation(tok, TokenSessionId, &v, sizeof v, &len)) v = (DWORD)-1;
+    CloseHandle(tok);
+    return v;
+}
+/* winsta.dll's process lists: TS_SYS_PROCESS_INFORMATION up to SessionId */
+typedef struct {
+    ULONG Next, Threads; ULONGLONG Times[6]; US_ ImageName; LONG Priority; ULONG_PTR Pid, Parent; ULONG Handles, SessionId;
+} TS_PROC_;
+static void check_winsta(DWORD want)
+{
+    HMODULE ws = LoadLibraryA("winsta.dll");
+    BOOLEAN (WINAPI *enum_procs)(HANDLE, void **) = ws ? (void *)GetProcAddress(ws, "WinStationEnumerateProcesses") : NULL;
+    BOOLEAN (WINAPI *all)(HANDLE, ULONG, ULONG *, void **) = ws ? (void *)GetProcAddress(ws, "WinStationGetAllProcesses") : NULL;
+    BOOLEAN (WINAPI *free_mem)(void *) = ws ? (void *)GetProcAddress(ws, "WinStationFreeMemory") : NULL;
+    CHECK(enum_procs && all && free_mem);
+    if (!enum_procs || !all || !free_mem) return;
+    TS_PROC_ *p = NULL; struct { TS_PROC_ *p; DWORD n; void *sid; } *l = NULL; ULONG n = 0;
+    CHECK(enum_procs(NULL, (void **)&p) && p && p->Pid == GetCurrentProcessId() && p->SessionId == want, "WinStationEnumerateProcesses %lu", p ? (unsigned long)p->SessionId : 99);
+    CHECK(all(NULL, 0, &n, (void **)&l) && l && n == 1 && l->p->Pid == GetCurrentProcessId() && l->p->SessionId == want, "WinStationGetAllProcesses %lu", l ? (unsigned long)l->p->SessionId : 99);
+    if (p) free_mem(p);
+    if (l) free_mem(l);
+}
 static PROCESS_INFORMATION spawn_self(const char *arg)
 {
     char exe[MAX_PATH], cmd[MAX_PATH + 64];
@@ -487,13 +580,16 @@ static PROCESS_INFORMATION spawn_self(const char *arg)
 static void test_session(void)
 {
     check_session(1);
+    check_winsta(1);
     DWORD v = 0xdead;
     SetLastError(0);
     CHECK(!ProcessIdToSessionId(0x7ffffff0, &v) && GetLastError() == ERROR_INVALID_PARAMETER, "a PID nobody has: %lu", (unsigned long)GetLastError());
     CHECK(!ProcessIdToSessionId(GetCurrentProcessId(), NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     /* a session-0 process (the service marker, as the SCM sets it) says 0 through every one of them */
     SetEnvironmentVariableA("TITANIA_SERVICE", "tt583");
-    PROCESS_INFORMATION pi = spawn_self("session0");
+    char arg[32];
+    snprintf(arg, sizeof arg, "session0 %lu", (unsigned long)GetCurrentProcessId());
+    PROCESS_INFORMATION pi = spawn_self(arg);
     SetEnvironmentVariableA("TITANIA_SERVICE", NULL);
     if (pi.hProcess) {
         DWORD code = 99;
@@ -543,7 +639,9 @@ static void test_crt_more(void)
     WCHAR w[8] = L"aBc\xe9";
     CHECK(p_wcsupr_s(w, 8) == 0 && !wcscmp(w, L"ABC\xe9") && p_wcslwr_s(w, 8) == 0 && !wcscmp(w, L"abc\xe9"));   /* ASCII only */
     CHECK(p_wcsupr_s(NULL, 8) == 22 && p_wcslwr_s(NULL, 8) == 22);
-    CHECK(p_wcsupr_s(w, 0) == 22 && p_wcslwr_s(w, 0) == 22 && p_strupr_s((char *)w, 0) == 22 && p_strlwr_s((char *)w, 0) == 22 && w[0] == 'a');   /* no room: not touched */
+    WCHAR w0[] = L"aB", w1[] = L"aB";
+    char a0[] = "aB", a1[] = "aB";
+    CHECK(p_wcsupr_s(w0, 0) == 22 && p_wcslwr_s(w1, 0) == 22 && p_strupr_s(a0, 0) == 22 && p_strlwr_s(a1, 0) == 22 && !w0[0] && !w1[0] && !a0[0] && !a1[0]);   /* size 0: emptied */
     CHECK(p_wcsupr_s(w, 4) == 22 && !w[0]);   /* no terminator within the size: emptied, EINVAL */
     char a[8] = "aB\xe9z";
     CHECK(p_strupr(a) == a && !strcmp(a, "AB\xe9Z") && p_strlwr(a) == a && !strcmp(a, "ab\xe9z"));
@@ -726,21 +824,30 @@ static void test_fix_misc(void)
     CHECK(!EnterSynchronizationBarrier(NULL, 0));
 }
 
-static DWORD session0_child(void)
+static DWORD session0_child(DWORD parent)
 {
     check_session(0);
+    check_winsta(0);
+    /* a service's view of another process's token agrees with ProcessIdToSessionId: the console session (bug: its own 0) */
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, parent), me = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
+    DWORD s = 99;
+    CHECK(ProcessIdToSessionId(parent, &s) && s == 1 && p && token_session(p) == 1, "parent's token: session %lu", (unsigned long)token_session(p));
+    CHECK(me && token_session(me) == 0 && token_session(GetCurrentProcess()) == 0);
+    if (p) CloseHandle(p);
+    if (me) CloseHandle(me);
     return fails ? 1 : 0;
 }
 
 int main(int argc, char **argv)
 {
     nt = GetModuleHandleA("ntdll.dll");
-    if (argc > 1 && !strcmp(argv[1], "session0")) return (int)session0_child();
+    if (argc > 1 && !strcmp(argv[1], "session0")) return (int)session0_child(argc > 2 ? strtoul(argv[2], NULL, 10) : 0);
     if (argc > 1 && !strcmp(argv[1], "sleep")) { Sleep(30000); return 0; }
     test_crt();
     test_strings();
     test_peb();
     test_env();
+    test_upcase();
     test_object_names();
     test_alert();
     test_port_close();

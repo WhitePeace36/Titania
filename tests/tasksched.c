@@ -1098,8 +1098,14 @@ static void test_start_service(void)
     SC_HANDLE h = m ? OpenServiceW(m, L"Schedule", SERVICE_START | SERVICE_QUERY_STATUS) : NULL;
     CHECK(h != NULL);
     if (!h) return;
+    /* started from a directory of ours: the service runs in system32 and does not keep it */
+    WCHAR cur[MAX_PATH], from[MAX_PATH];
+    GetCurrentDirectoryW(MAX_PATH, cur);
+    marker(L"tt_sched_from", from); CreateDirectoryW(from, NULL);
+    CHECK(SetCurrentDirectoryW(from));
     SetLastError(0xdeadbeef);
     BOOL ok = StartServiceW(h, 0, NULL);
+    CHECK(SetCurrentDirectoryW(cur));
     if (!ok) printf("FAIL StartService(Schedule): %lu\n", GetLastError()), fails++;
     SERVICE_STATUS_PROCESS st = {}; DWORD n;
     CHECK(QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&st, sizeof st, &n) && st.dwCurrentState == SERVICE_RUNNING);
@@ -1110,6 +1116,7 @@ static void test_start_service(void)
     CHECK(p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT && st.dwProcessId != GetCurrentProcessId());
     CHECK(p && QueryFullProcessImageNameW(p, 0, img, &il) && wcslen(img) > 12 && !_wcsicmp(img + wcslen(img) - 12, L"\\svchost.exe"));
     if (p) CloseHandle(p);
+    CHECK(RemoveDirectoryW(from));
     SetLastError(0xdeadbeef);
     CHECK(!StartServiceW(h, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING);
     CloseServiceHandle(h); CloseServiceHandle(m);
