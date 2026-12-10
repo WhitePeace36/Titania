@@ -57,12 +57,12 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt);   /
 extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m);
 /* one stat in every layout and for every name. msvcrt.dll refuses "dir\" (a trailing slash on anything
  * but a root), the UCRT accepts it. */
-template <class T, bool big_size, bool big_time> static int stat_to(const char *p, const WCHAR *w, int fd, T *out, bool ucrt)
+template <class T, bool big_size, bool big_time> static int stat_to(const char *p, const WCHAR *w, int fd, T *out, bool ucrt, bool by_fd = false)
 {
-    if ((!p && !w && fd < 0) || !out) return invalid(EINVAL_), -1;
+    if ((!by_fd && !p && !w) || !out) return invalid(EINVAL_), -1;
     ms_stat64 s;
     int r;
-    if (fd >= 0 || (!p && !w)) r = tt_crt_stat_fd(fd, &s);
+    if (by_fd) r = tt_crt_stat_fd(fd, &s);
     else if (w) r = tt_crt_stat_path(w, &s, ucrt);
     else { WCHAR *t = tt_acp2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
     if (r) return -1;
@@ -85,12 +85,12 @@ template <class T, bool big_size, bool big_time> static int stat_to(const char *
     static CDECL int pre##_wstat64(const WCHAR *p, ms_stat64 *o) { return stat_to<ms_stat64, true, true>(nullptr, p, -1, o, ucrt); }
 STAT_FAMILY(tt_, false)
 STAT_FAMILY(ucrt_, true)
-static CDECL int tt__fstat32(int fd, ms_stat32 *o) { return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, o, false); }
+static CDECL int tt__fstat32(int fd, ms_stat32 *o) { return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, o, false, true); }
 /* msvcrt.dll's _fstat: struct _stat64i32 on x64, struct _stat32 on x86 (bug: x86 got the x64 layout) */
 static CDECL int tt__fstat(int fd, void *o)
 {
-    if (TT_64) return stat_to<ms_stat64i32, false, true>(nullptr, nullptr, fd, (ms_stat64i32 *)o, false);
-    return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, (ms_stat32 *)o, false);
+    if (TT_64) return stat_to<ms_stat64i32, false, true>(nullptr, nullptr, fd, (ms_stat64i32 *)o, false, true);
+    return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, (ms_stat32 *)o, false, true);
 }
 
 struct utimbuf64_ { I64 actime; I64 modtime; };

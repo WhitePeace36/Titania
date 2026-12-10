@@ -1180,8 +1180,13 @@ static void test_closed_descriptor(void)
     CHECK(_lseek(fd, 0, SEEK_CUR) == -1 && errno == EBADF && closed_calls == 3);
     CHECK(_commit(fd) == -1 && errno == EBADF && closed_calls == 4);
     struct _stat64 st;
+    struct _stat32 st32;
+    int (__cdecl *ms_fstat)(int, void *) = (int (__cdecl *)(int, void *))crt("_fstat");
+    int (__cdecl *ms_fstat32)(int, struct _stat32 *) = (int (__cdecl *)(int, struct _stat32 *))crt("_fstat32");
+    CHECK(ms_fstat && ms_fstat32);
     CLOSED(_filelength(fd)); CLOSED(_filelengthi64(fd)); CLOSED(_eof(fd)); CLOSED(_dup(fd)); CLOSED(_dup2(fd, 20)); CLOSED(_dup2(fd, fd));
     CLOSED(_dup2(0, -5)); CLOSED(_dup2(0, 100000)); CLOSED(_locking(fd, 2 /* _LK_NBLCK */, 1)); CLOSED(_get_osfhandle(fd)); CLOSED(_fstat64(fd, &st));
+    CLOSED(ms_fstat(fd, &st)); CLOSED(ms_fstat(-1, &st)); CLOSED(ms_fstat32(-1, &st32));
     CLOSED(_lseek(-1, 0, SEEK_CUR)); CLOSED(_get_osfhandle(100000)); CLOSED(_filelength(-1)); CLOSED(_chsize(fd, 0)); CLOSED(_chsize(-1, 0));
     /* _isatty: only a number beyond the table */
     closed_calls = 0; errno = 0;
@@ -1190,7 +1195,11 @@ static void test_closed_descriptor(void)
     /* _fileno(stdout) of a GUI program that has none: no handler (bug: _commit said success) */
     NO_STREAM(_commit(-2)); NO_STREAM(_read(-2, &c, 1)); NO_STREAM(_write(-2, &c, 1)); NO_STREAM(_lseek(-2, 0, SEEK_CUR)); NO_STREAM(_close(-2));
     NO_STREAM(_filelength(-2)); NO_STREAM(_dup(-2)); NO_STREAM(_dup2(-2, 20)); NO_STREAM(_dup2(0, -2)); NO_STREAM(_fstat64(-2, &st));
+    NO_STREAM(ms_fstat(-2, &st)); NO_STREAM(ms_fstat32(-2, &st32));
     NO_STREAM(_setmode(-2, _O_BINARY)); NO_STREAM(_chsize(-2, 0)); NO_STREAM(_get_osfhandle(-2));
+    closed_calls = 0; errno = 0;
+    CHECK(ms_fstat(-1, NULL) == -1 && errno == EINVAL && closed_calls == 1);
+    CHECK(ms_fstat32(-1, NULL) == -1 && errno == EINVAL && closed_calls == 2);
     _set_invalid_parameter_handler(NULL);
     /* open ones */
     fd = _open("lock589.txt", _O_CREAT | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
