@@ -27,10 +27,8 @@ extern bool tt_prefix_link(const char *u);       /* file_path.cpp */
 
 static WINAPI LPWSTR tt_CharPrevW(LPCWSTR start, LPCWSTR cur)
 {
-    if (!start || !cur || cur <= start) return (LPWSTR)start;
-    const WCHAR *p = cur - 1;
-    if (p > start && p[0] >= 0xDC00 && p[0] <= 0xDFFF && p[-1] >= 0xD800 && p[-1] <= 0xDBFF) p--;   /* surrogate pair */
-    return (LPWSTR)p;
+    /* Windows CharPrevW never reads memory: cur > start -> cur - 1, else cur (NULL/wild start safe). */
+    return (LPWSTR)(cur > start ? cur - 1 : cur);
 }
 
 /* ------------------------------------------------------------------ dialog items */

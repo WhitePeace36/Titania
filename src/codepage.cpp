@@ -810,7 +810,7 @@ static WINAPI BOOL tt_IsDBCSLeadByte(BYTE b)
 /* user32's character stepping: a lead byte and its trail byte are one character (never a NUL trail) */
 static inline const char *cp_next(const cp_table *t, const char *s)
 {
-    if (!*s) return s;
+    if (!s || !*s) return s;
     return t && t->maxchar == 2 && tt_cp_lead(t, (unsigned char)s[0]) && s[1] ? s + 2 : s + 1;
 }
 static inline const char *cp_prev(const cp_table *t, const char *start, const char *ptr)

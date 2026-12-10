@@ -1231,8 +1231,7 @@ static WINAPI LPWSTR tt_CharNextExW(WORD codepage, LPCWSTR ptr, DWORD flags)
 static WINAPI LPWSTR tt_CharPrevExW(WORD codepage, LPCWSTR start, LPCWSTR ptr, DWORD flags)
 {
     (void)codepage; (void)flags;
-    if (!ptr) return nullptr;
-    return (LPWSTR)(ptr > start ? ptr - 1 : start);
+    return (LPWSTR)(ptr > start ? ptr - 1 : ptr);
 }
 
 static WINAPI BOOL tt_DelegateInput(void *a, void *b, void *c, void *d, void *e, void *f)
