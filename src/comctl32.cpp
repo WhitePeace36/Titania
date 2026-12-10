@@ -31,6 +31,9 @@ template <class F> F g32(const char *name) { return (F)tt_builtin_lookup("gdi32"
 /* ================================================================== registration */
 
 static pthread_once_t classes_once = PTHREAD_ONCE_INIT;
+static const char *const class_names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
+    "tooltips_class32", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "ReBarWindow32", "SysHeader32", "SysLink",
+    "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
 static void register_classes(void)
 {
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
@@ -39,9 +42,6 @@ static void register_classes(void)
     static void *rc_slot_; rc_t const rc = (rc_t)tt_cached_builtin(&rc_slot_, "user32", "RegisterClassW");
     dwp_t dwp = u32<dwp_t>("DefWindowProcW");
     if (!rc || !dwp) return;
-    static const char *const names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
-        "tooltips_class32", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "ReBarWindow32", "SysHeader32", "SysLink",
-        "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
     /* the controls Titania implements (one source file each) */
     extern WNDPROC_ tt_listview_proc(void), tt_header_proc(void), tt_treeview_proc(void), tt_progress_proc(void), tt_status_proc(void),
         tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void), tt_toolbar_proc(void), tt_tab_proc(void), tt_syslink_proc(void);
@@ -51,7 +51,7 @@ static void register_classes(void)
         { "msctls_updown32", tt_updown_proc }, { "msctls_hotkey32", tt_hotkey_proc }, { "tooltips_class32", tt_tooltip_proc },
         { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
     };
-    for (const char *n : names) {
+    for (const char *n : class_names) {
         WCHAR *w = tt_u2w(n, -1);
         WNDCLASSW_ wc = {};
         wc.style = 0x4008 /* CS_GLOBALCLASS | CS_DBLCLKS */; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
@@ -60,6 +60,16 @@ static void register_classes(void)
         rc(&wc);
         free(w);
     }
+}
+/* registers the classes when name is one of them (user32.cpp, a window of a class nobody registered) */
+bool tt_comctl32_register(const WCHAR *name)
+{
+    for (const char *n : class_names) {
+        size_t i = 0;
+        while (n[i] && towlower((wint_t)n[i]) == towlower(name[i])) i++;
+        if (!n[i] && !name[i]) { pthread_once(&classes_once, register_classes); return true; }
+    }
+    return false;
 }
 static WINAPI void tt_InitCommonControls(void) { pthread_once(&classes_once, register_classes); }
 static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc) { if (icc && icc[0] < 8) return FALSE; pthread_once(&classes_once, register_classes); return TRUE; }

@@ -320,6 +320,7 @@ struct class_key {
 tt_class *find_class(const class_key &k, bool any);   /* win_lock held */
 tt_class *find_or_system_class(const class_key &k, bool any, tt_class *copy);   /* copy: the class as found, under win_lock */
 tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy);   /* (win32u_ext.cpp) */
+WNDPROC dual_proc(WNDPROC p, bool unicode);
 DWORD fix_exstyle(DWORD style, DWORD ex);
 bool foreign(HWND h, tt_xwin_info *i);
 void foreign_children(HWND parent, std::vector<xm_win> &out);

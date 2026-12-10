@@ -327,6 +327,16 @@ static bool class_taken(const class_key &k, bool global, bool system)   /* win_l
 /* system classes with a real window procedure (controls.cpp), registered on first use; kind: -1 both
  * (a window takes its creating API's), else the class's fixed kind (0 ANSI, 1 Unicode) */
 WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int *kind);
+bool tt_comctl32_register(const WCHAR *name);   /* comctl32.cpp */
+/* a system class's procedure as a caller of a kind sees it: the default procedures exist in both, in user32's image */
+WNDPROC tt_user32::dual_proc(WNDPROC p, bool unicode)
+{
+    if (is_builtin_proc((const void *)p, tt_defdlgproc_w))
+        return unicode ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w) : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
+    if (is_builtin_proc((const void *)p, (const void *)tt_DefWindowProcW))
+        return unicode ? pe_defproc(PE_DEFWND_W, tt_DefWindowProcW) : pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
+    return p;
+}
 tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
     auto find = [&](bool any) {
@@ -339,11 +349,15 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
     if (tt_class *c = find(false)) return c;
     const WCHAR *n = k.name;
     int extra = 0, kind = -1; UINT style = 0;
-    if (WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind)) {
-        if (is_builtin_proc((const void *)proc, tt_defdlgproc_w)) proc = pe_defproc(PE_DEFDLG_W, proc);
+    WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
+    /* system classes without a procedure of their own (MDICLIENT: yet) */
+    for (const char16_t *plain : { u"mdiclient", u"ime", u"message", u"#32769", u"#32771", u"#32772" })
+        if (!proc && !wcscmp_ci(n, (const WCHAR *)plain)) proc = (WNDPROC)tt_DefWindowProcW;
+    if (proc) {
+        proc = dual_proc(proc, true);
         WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
         register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
-    }
+    } else tt_comctl32_register(n);   /* a program may use the common controls without loading comctl32, as with a manifest on Windows */
     return find(any);
 }
 tt_class *tt_user32::find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy) { return find_or_system_class(class_key(name, unicode, inst), true, copy); }
@@ -352,10 +366,8 @@ tt_class *tt_user32::find_class_of(const void *name, HINSTANCE inst, bool unicod
 static WNDPROC class_proc_for(const tt_class *c, bool want)
 {
     if (!c->dual) return proc_for(c->proc, c->unicode, want);
-    if (is_builtin_proc((const void *)c->proc, tt_defdlgproc_w))
-        return want ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w)
-                    : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
-    return proc_out(c->proc);
+    WNDPROC p = dual_proc(c->proc, want);
+    return p != c->proc ? p : proc_out(p);
 }
 /* A class's menu name in both kinds: GetClassLongPtrA/W and GetClassInfo answer the matching one (Wine user32:class
  * test_class_name; bug: not kept, the answer was NULL); a resource ID is the same value in both. Made from program

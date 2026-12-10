@@ -223,23 +223,15 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_class cls_now;
     tt_class *cls = find_or_system_class(class_key(cls_name, unicode, inst), true, &cls_now);
     if (!cls) {
-        /* system classes used by games/launchers for hidden helper windows */
-        WNDPROC defproc = unicode ? pe_defproc(PE_DEFWND_W, tt_DefWindowProcW)
-                                  : pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
-        WNDCLASSEXW wc = { sizeof wc, 0, defproc, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
-        if (!register_class(&wc, unicode)) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }
-        cls = find_or_system_class(class_key(cls_name, unicode, inst), true, &cls_now);
-        if (!cls) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }   /* unregistered meanwhile */
+        if (tt_debug) { class_key k(cls_name, unicode); TT_TRACE("CreateWindow: no class %s\n", tt_w2u(k.name, -1)); }
+        tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL;
     }
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
     /* a child of no window (a stale handle) fails as on Windows; another process's window is a parent too */
     if (tt_is_child_style(style) && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
     }
-    WNDPROC win_proc = cls_now.proc;
-    if (cls_now.dual && is_builtin_proc((const void *)win_proc, tt_defdlgproc_w))
-        win_proc = kind ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w)
-                        : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
+    WNDPROC win_proc = cls_now.dual ? dual_proc(cls_now.proc, kind) : cls_now.proc;
     /* the program's title, read before win_lock is taken: a fault under the lock would leave it locked for good */
     WCHAR *text = !title ? nullptr : unicode ? wcs_dup((const WCHAR *)title) : tt_acp2w((const char *)title, -1);   /* the ANSI code page */
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)cls_now.wnd_extra + 8);
