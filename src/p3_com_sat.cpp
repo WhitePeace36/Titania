@@ -2596,6 +2596,7 @@ struct ParsedMeta {
     const uint8_t *blob_heap = nullptr; size_t blob_size = 0;
     const uint8_t *guid_heap = nullptr; size_t guid_size = 0;
     const uint8_t *us_heap = nullptr; size_t us_size = 0;
+    const char *version = nullptr; size_t version_len = 0;   /* the BSJB header's version string */
     uint8_t heap_sizes = 0;
     ULONG rows[kNumTables] = {};
     ULONG row_size[kNumTables] = {};
@@ -2683,10 +2684,13 @@ struct ParsedMeta {
         const uint8_t *md = img + md_off;
         if (md_sz < 16 || rd32(md) != 0x424A5342u) return false;
         uint32_t ver_len = rd32(md + 12);
-        size_t pos = 0;
-        if (!tt::checked_add((size_t)16u, (size_t)ver_len, &pos)) return false;
-        pos = (pos + 3u) & ~size_t(3u);
-        if (pos + 4u > md_sz) return false;
+        size_t pos = 0, aligned = 0, hdr_end = 0;
+        /* checked all the way: on i386 16 + ver_len + 3 wraps (H4) */
+        if (!tt::checked_add((size_t)16u, (size_t)ver_len, &pos) || !tt::checked_add(pos, (size_t)3u, &aligned)) return false;
+        pos = aligned & ~size_t(3u);
+        if (!tt::checked_add(pos, (size_t)4u, &hdr_end) || hdr_end > md_sz) return false;
+        version = (const char *)md + 16;
+        version_len = strnlen(version, ver_len);
         uint16_t nstreams = rd16(md + pos + 2);
         pos += 4u;
         const uint8_t *tbl_stream = nullptr;
@@ -2801,9 +2805,9 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         }
         HRESULT WINAPI GetCodedTokenInfo(ULONG, ULONG *pcTokens, const ULONG **ppTokens, const char **ppName) override
         {
-            if (pcTokens) *pcTokens = 0;
-            if (ppTokens) *ppTokens = nullptr;
-            if (ppName) *ppName = nullptr;
+            if (pcTokens) { if (!tt_mem_writable(pcTokens, sizeof(*pcTokens))) return E_POINTER; *pcTokens = 0; }
+            if (ppTokens) { if (!tt_mem_writable(ppTokens, sizeof(*ppTokens))) return E_POINTER; *ppTokens = nullptr; }
+            if (ppName) { if (!tt_mem_writable(ppName, sizeof(*ppName))) return E_POINTER; *ppName = nullptr; }
             return E_NOTIMPL;
         }
         HRESULT WINAPI GetRow(ULONG ixTbl, ULONG rid, const uint8_t **ppRow) override
@@ -2907,7 +2911,8 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         {
             if (!pNext || !tt_mem_writable(pNext, sizeof(*pNext))) return E_POINTER;
             *pNext = 0;
-            if (!outer->meta.guid_heap || (size_t)ix * sizeof(GUID) >= outer->meta.guid_size) return S_FALSE;
+            /* 1-based: index n is valid while n * 16 <= the heap's size (M2: no i386 overflow, no partial last GUID) */
+            if (!outer->meta.guid_heap || ix >= outer->meta.guid_size / sizeof(GUID)) return S_FALSE;
             *pNext = ix + 1;
             return S_OK;
         }
@@ -3053,18 +3058,20 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
     HRESULT WINAPI GetGenericParamConstraintProps(uint32_t, uint32_t *, uint32_t *) override { return CLDB_E_RECORD_NOTFOUND_; }
     HRESULT WINAPI GetPEKind(DWORD *pdwPEKind, DWORD *pdwMachine) override
     {
-        if (pdwPEKind) *pdwPEKind = 1 /* peILonly */;
-        if (pdwMachine) *pdwMachine = 0x014Cu;
+        if (pdwPEKind) { if (!tt_mem_writable(pdwPEKind, sizeof(*pdwPEKind))) return E_POINTER; *pdwPEKind = 1 /* peILonly */; }
+        if (pdwMachine) { if (!tt_mem_writable(pdwMachine, sizeof(*pdwMachine))) return E_POINTER; *pdwMachine = 0x014Cu; }
         return S_OK;
     }
     HRESULT WINAPI GetVersionString(WCHAR *pwzBuf, DWORD ccBufSize, DWORD *pccBufSize) override
     {
-        static const WCHAR v[] = { 'W','i','n','d','o','w','s','R','u','n','t','i','m','e',' ','1','.','4',0 };
-        DWORD need = (DWORD)tt_wcslen(v) + 1;
-        if (pccBufSize) *pccBufSize = need;
+        static const char dflt[] = "WindowsRuntime 1.4";
+        const char *v = meta.version_len ? meta.version : dflt;
+        DWORD need = (DWORD)(meta.version_len ? meta.version_len : sizeof dflt - 1) + 1;
+        if (pccBufSize) { if (!tt_mem_writable(pccBufSize, sizeof(*pccBufSize))) return E_POINTER; *pccBufSize = need; }
         if (pwzBuf && ccBufSize > 0) {
+            if (!tt_mem_writable(pwzBuf, (size_t)ccBufSize * sizeof(WCHAR))) return E_POINTER;
             DWORD copy = (need <= ccBufSize) ? need - 1 : ccBufSize - 1;
-            if (copy) memcpy(pwzBuf, v, copy * sizeof(WCHAR));
+            for (DWORD i = 0; i < copy; ++i) pwzBuf[i] = (WCHAR)(uint8_t)v[i];
             pwzBuf[copy] = 0;
         }
         return S_OK;

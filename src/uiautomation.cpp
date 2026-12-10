@@ -907,19 +907,25 @@ struct UiaReserved final : tt::IUnknown {
         GUID id = *piid;
         if (id == IID_IUnknown) { *out = static_cast<tt::IUnknown *>(this); return S_OK; }
         if (id == IID_IMarshal_uia) {
-            auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))tt_builtin_lookup("ole32", "CoCreateFreeThreadedMarshaler");
-            if (!fn) return E_NOINTERFACE;
-            tt::IUnknown *ftm = nullptr;
-            HRESULT hr = fn(nullptr, &ftm);
-            if (hr < 0 || !ftm) return hr < 0 ? hr : E_NOINTERFACE;
-            hr = ftm->QueryInterface(IID_IMarshal_uia, out);
-            ftm->Release();
-            return hr;
+            /* one free-threaded marshaler aggregated by this singleton, kept for its lifetime: its IMarshal's
+             * QueryInterface(IID_IUnknown) is this object (M1: was a new non-aggregated one per query) */
+            tt::IUnknown *ftm = __atomic_load_n(&ftm_, __ATOMIC_ACQUIRE);
+            if (!ftm) {
+                auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))tt_builtin_lookup("ole32", "CoCreateFreeThreadedMarshaler");
+                if (!fn) return E_NOINTERFACE;
+                tt::IUnknown *fresh = nullptr;
+                HRESULT hr = fn(static_cast<tt::IUnknown *>(this), &fresh);
+                if (hr < 0 || !fresh) return hr < 0 ? hr : E_NOINTERFACE;
+                if (__atomic_compare_exchange_n(&ftm_, &ftm, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) ftm = fresh;
+                else fresh->Release();
+            }
+            return ftm->QueryInterface(IID_IMarshal_uia, out);
         }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 1; }
     ULONG WINAPI Release() override { return 1; }
+    tt::IUnknown *ftm_ = nullptr;   /* the aggregated marshaler's inner IUnknown */
 };
 UiaReserved g_uia_mixed, g_uia_not_supported;
 

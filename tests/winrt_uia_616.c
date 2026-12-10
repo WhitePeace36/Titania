@@ -574,9 +574,23 @@ static void test_rometadata(void)
         CHECK(((get_str_t)((ComObj *)tbl)->v[14])(tbl, 1, &sname) == S_OK && sname && strcmp(sname, "test.winmd") == 0, "GetString(1)");
         CHECK(((get_blob_t)((ComObj *)tbl)->v[15])(tbl, 1, &v, &blob) == S_OK && v == 4 && blob && blob[0] == 0xAA, "GetBlob(1)");
         CHECK(((get_guid_t)((ComObj *)tbl)->v[16])(tbl, 1, &g) == S_OK && g && ((const BYTE *)g)[0] == 0x10, "GetGuid(1)");
+        typedef HRESULT (STDMETHODCALLTYPE *next_t)(void *, ULONG, ULONG *);
+        next_t pNextGuid = (next_t)((ComObj *)tbl)->v[20];
+        CHECK(pNextGuid(tbl, 0, &v) == S_OK && v == 1, "M2 GetNextGuid(0) -> 1");
+        CHECK(pNextGuid(tbl, 1, &v) == S_FALSE, "M2 GetNextGuid(last) -> S_FALSE");
+        CHECK(pNextGuid(tbl, 0x10000000u, &v) == S_FALSE, "M2 GetNextGuid(0x10000000) -> S_FALSE (no i386 wrap)");
+        CHECK(pNextGuid(tbl, 0xFFFFFFFFu, &v) == S_FALSE, "M2 GetNextGuid(0xFFFFFFFF) -> S_FALSE");
         CHECK(com_qi(tbl, &kIID_IMetaDataImport2, &imp2) == S_OK && imp2, "IMetaDataTables QI IMetaDataImport2");
         if (imp2) com_rel(imp2);
         com_rel(tbl);
+    }
+    /* H4: a version length that wraps 16 + len + 3 on i386 is corrupt, not offset 0 */
+    {
+        void *bad = NULL;
+        uint32_t huge = 0xFFFFFFEDu;
+        memcpy(img + 12, &huge, 4);
+        CHECK(pOpenMem(disp, img, 224, 0, &kIID_IMetaDataTables, &bad) == (HRESULT)0x8013110Eu && !bad, "H4 BSJB ver_len 0xFFFFFFED -> CLDB_E_FILE_CORRUPT");
+        if (bad) com_rel(bad);
     }
     com_rel(disp);
 }
@@ -602,22 +616,174 @@ static void test_uia_reserved_marshal(void)
     void *m = NULL;
     CHECK(com_qi(ns, &kIID_IMarshal, &m) == S_OK && m, "NotSupported QI IMarshal");
     if (m) {
-        CHECK(com_addref(m) == 2, "NotSupported IMarshal AddRef == 2");
-        CHECK(com_rel(m) == 1, "NotSupported IMarshal Release == 1");
-        CHECK(com_rel(m) == 0, "NotSupported IMarshal Release == 0");
+        CHECK(com_addref(m) == 1, "NotSupported IMarshal AddRef: the singleton's");
+        CHECK(com_rel(m) == 1, "NotSupported IMarshal Release: the singleton's");
     }
     m = NULL;
     CHECK(com_qi(ma, &kIID_IMarshal, &m) == S_OK && m, "MixedAttribute QI IMarshal");
     if (m) {
-        CHECK(com_addref(m) == 2, "MixedAttribute IMarshal AddRef == 2");
-        CHECK(com_rel(m) == 1, "MixedAttribute IMarshal Release == 1");
-        CHECK(com_rel(m) == 0, "MixedAttribute IMarshal Release == 0");
+        CHECK(com_addref(m) == 1, "MixedAttribute IMarshal AddRef: the singleton's");
+        CHECK(com_rel(m) == 1, "MixedAttribute IMarshal Release: the singleton's");
     }
 
     IStream *st = NULL;
     IUnknown *unmarshaled = NULL;
     CHECK(CoMarshalInterThreadInterfaceInStream(&IID_IUnknown, ns, &st) == S_OK && st, "CoMarshalInterThreadInterfaceInStream(NotSupported)");
     CHECK(CoGetInterfaceAndReleaseStream(st, &IID_IUnknown, (void **)&unmarshaled) == S_OK && unmarshaled == ns, "CoGetInterfaceAndReleaseStream == NotSupported");
+}
+
+/* ---- rev-616 regression checks (H1-H4, M1-M3) ---- */
+static const GUID kIID_IIterableConstraint = { 0x88E6436C,0x3253,0x520B,{0x9E,0xD8,0xA6,0x3B,0x17,0x8C,0x44,0xA2} };
+static const GUID kIID_IIterableVoiceInfo  = { 0x3C33BB52,0xBD98,0x5C8C,{0xAD,0xEE,0xEE,0x8D,0xA0,0x62,0x8E,0xFC} };
+
+/* a refcounted COM object usable as a completion handler (slot 3: Invoke) or a vector element */
+typedef struct { void **v; LONG refs; LONG invoked; } TestObj;
+static HRESULT STDMETHODCALLTYPE to_qi(void *t, REFIID iid, void **out) { (void)iid; InterlockedIncrement(&((TestObj *)t)->refs); *out = t; return S_OK; }
+static ULONG STDMETHODCALLTYPE to_addref(void *t) { return (ULONG)InterlockedIncrement(&((TestObj *)t)->refs); }
+static ULONG STDMETHODCALLTYPE to_release(void *t) { return (ULONG)InterlockedDecrement(&((TestObj *)t)->refs); }
+static HRESULT STDMETHODCALLTYPE to_invoke(void *t, void *op, INT32 st) { (void)op; (void)st; InterlockedIncrement(&((TestObj *)t)->invoked); return S_OK; }
+static void *to_vtbl[6] = { (void *)to_qi, (void *)to_addref, (void *)to_release, (void *)to_invoke, (void *)to_invoke, (void *)to_invoke };
+
+typedef HRESULT (STDMETHODCALLTYPE *obj_out_t)(void *, void **);
+typedef HRESULT (STDMETHODCALLTYPE *obj_in_t)(void *, void *);
+typedef HRESULT (STDMETHODCALLTYPE *u32_out_t)(void *, UINT32 *);
+typedef HRESULT (STDMETHODCALLTYPE *byte_out_t)(void *, BYTE *);
+typedef HRESULT (STDMETHODCALLTYPE *at_t)(void *, UINT32, void **);
+typedef HRESULT (STDMETHODCALLTYPE *getmany_t)(void *, UINT32, UINT32, void **, UINT32 *);
+
+static volatile LONG g_stop;
+static void *g_race_vec;
+static DWORD WINAPI vec_reader(void *arg)
+{
+    (void)arg;
+    while (!g_stop) {
+        void *it = NULL, *many[2] = { NULL, NULL };
+        UINT32 n = 0;
+        if (((at_t)((ComObj *)g_race_vec)->v[6])(g_race_vec, 0, &it) == S_OK && it) com_rel(it);
+        if (((getmany_t)((ComObj *)g_race_vec)->v[16])(g_race_vec, 0, 2, many, &n) == S_OK)
+            for (UINT32 i = 0; i < n; ++i) if (many[i]) com_rel(many[i]);
+    }
+    return 0;
+}
+
+static void test_rev616_fixes(void)
+{
+    /* H1: CompletedAsyncOp get_Completed/put_Completed vs Close */
+    {
+        HSTRING kcls = mk_hstr(L"Windows.Security.Credentials.KeyCredentialManager");
+        void *kc = NULL, *op = NULL, *ai = NULL, *got = NULL;
+        CHECK(pRoGetActivationFactory(kcls, &kIID_IKeyCredStatics, &kc) == S_OK && kc, "H1 KeyCredentialManager factory");
+        pWindowsDeleteString(kcls);
+        TestObj h = { to_vtbl, 1, 0 };
+        if (kc && ((obj_out_t)((ComObj *)kc)->v[6])(kc, &op) == S_OK && op) {
+            CHECK(((obj_in_t)((ComObj *)op)->v[6])(op, &h) == S_OK && h.invoked == 1, "H1 put_Completed invokes the completed op's handler");
+            CHECK(h.refs == 2, "H1 handler stored (one ref)");
+            CHECK(((obj_out_t)((ComObj *)op)->v[7])(op, &got) == S_OK && got == &h && h.refs == 3, "H1 get_Completed returns the handler AddRef'd");
+            if (got) com_rel(got);
+            CHECK(com_qi(op, &kIID_IAsyncInfo, &ai) == S_OK && ai, "H1 QI IAsyncInfo");
+            if (ai) {
+                CHECK(((HRESULT (STDMETHODCALLTYPE *)(void *))((ComObj *)ai)->v[10])(ai) == S_OK && h.refs == 1, "H1 Close releases the stored handler");
+                got = (void *)(uintptr_t)1;
+                CHECK(((obj_out_t)((ComObj *)op)->v[7])(op, &got) == (HRESULT)0x8000000Eu, "H1 get_Completed after Close -> E_ILLEGAL_METHOD_CALL");
+                com_rel(ai);
+            }
+            com_rel(op);
+        }
+        if (kc) com_rel(kc);
+    }
+
+    /* H2 + M3: SpeechRecognizer constraints vector */
+    {
+        HSTRING rcls = mk_hstr(L"Windows.Media.SpeechRecognition.SpeechRecognizer");
+        void *ri = NULL, *sr = NULL, *cons = NULL, *iter = NULL, *it = NULL, *cur = NULL, *many[2] = { NULL, NULL };
+        CHECK(pRoActivateInstance(rcls, &ri) == S_OK && ri, "H2 SpeechRecognizer activate");
+        pWindowsDeleteString(rcls);
+        if (ri && com_qi(ri, &kIID_ISpeechRec, &sr) == S_OK && sr && ((obj_out_t)((ComObj *)sr)->v[7])(sr, &cons) == S_OK && cons) {
+            TestObj a = { to_vtbl, 1, 0 }, b = { to_vtbl, 1, 0 };
+            CHECK(((obj_in_t)((ComObj *)cons)->v[13])(cons, &a) == S_OK && a.refs == 2, "H2 Append");
+            UINT32 n = 99;
+            CHECK(((getmany_t)((ComObj *)cons)->v[16])(cons, 0xFFFFFFFFu, 2, many, &n) == S_OK && n == 0, "H2 GetMany(start=0xFFFFFFFF) does not wrap to item 0");
+            BYTE has = 0;
+            CHECK(com_qi(cons, &kIID_IIterableConstraint, &iter) == S_OK && iter, "M3 constraints QI IIterable");
+            if (iter) {
+                CHECK(((obj_out_t)((ComObj *)iter)->v[6])(iter, &it) == S_OK && it, "M3 constraints First");
+                if (it) {
+                    CHECK(((byte_out_t)((ComObj *)it)->v[7])(it, &has) == S_OK && has == 1, "M3 constraints iterator HasCurrent");
+                    CHECK(((obj_out_t)((ComObj *)it)->v[6])(it, &cur) == S_OK && cur == &a, "M3 constraints iterator Current");
+                    if (cur) com_rel(cur);
+                    CHECK(((byte_out_t)((ComObj *)it)->v[8])(it, &has) == S_OK && has == 0, "M3 constraints iterator MoveNext -> end");
+                    com_rel(it);
+                }
+                com_rel(iter);
+            }
+            /* readers racing mutators: removed items must outlive any in-flight GetAt/GetMany */
+            g_race_vec = cons; g_stop = 0;
+            HANDLE th = CreateThread(NULL, 0, vec_reader, NULL, 0, NULL);
+            for (int i = 0; i < 20000; ++i) {
+                ((HRESULT (STDMETHODCALLTYPE *)(void *, UINT32, void *))((ComObj *)cons)->v[10])(cons, 0, (i & 1) ? (void *)&a : (void *)&b);
+                if (!(i % 64)) { ((HRESULT (STDMETHODCALLTYPE *)(void *))((ComObj *)cons)->v[15])(cons); ((obj_in_t)((ComObj *)cons)->v[13])(cons, &a); }
+            }
+            g_stop = 1;
+            if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+            ((HRESULT (STDMETHODCALLTYPE *)(void *))((ComObj *)cons)->v[15])(cons);
+            CHECK(a.refs == 1 && b.refs == 1, "H2 no reference lost or leaked across racing readers");
+            com_rel(cons);
+        }
+        if (sr) com_rel(sr);
+        if (ri) com_rel(ri);
+    }
+
+    /* M3: AllVoices IIterable */
+    {
+        HSTRING cls = mk_hstr(L"Windows.Media.SpeechSynthesis.SpeechSynthesizer");
+        void *vs = NULL, *vv = NULL, *iter = NULL, *it = NULL, *cur = NULL, *v0 = NULL;
+        CHECK(pRoGetActivationFactory(cls, &kIID_IInstalledVoices, &vs) == S_OK && vs, "M3 IInstalledVoicesStatic");
+        pWindowsDeleteString(cls);
+        if (vs && ((obj_out_t)((ComObj *)vs)->v[6])(vs, &vv) == S_OK && vv) {
+            BYTE has = 0;
+            CHECK(com_qi(vv, &kIID_IIterableVoiceInfo, &iter) == S_OK && iter, "M3 AllVoices QI IIterable");
+            if (iter && ((obj_out_t)((ComObj *)iter)->v[6])(iter, &it) == S_OK && it) {
+                CHECK(((byte_out_t)((ComObj *)it)->v[7])(it, &has) == S_OK && has == 1, "M3 AllVoices iterator HasCurrent");
+                CHECK(((at_t)((ComObj *)vv)->v[6])(vv, 0, &v0) == S_OK && v0, "M3 AllVoices GetAt(0)");
+                CHECK(((obj_out_t)((ComObj *)it)->v[6])(it, &cur) == S_OK && cur && cur == v0, "M3 AllVoices iterator Current == GetAt(0)");
+                if (cur) com_rel(cur);
+                if (v0) com_rel(v0);
+                com_rel(it);
+            }
+            if (iter) com_rel(iter);
+            com_rel(vv);
+        }
+        if (vs) com_rel(vs);
+    }
+
+    /* H3: a huge Buffer is E_OUTOFMEMORY or a real buffer, never an abort */
+    {
+        HSTRING cls = mk_hstr(L"Windows.Storage.Streams.Buffer");
+        void *af = NULL, *bf = NULL, *buf = NULL;
+        if (pRoGetActivationFactory(cls, &kIID_IActivationFactory, &af) == S_OK && af && com_qi(af, &kIID_IBufferFactory, &bf) == S_OK && bf) {
+            HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, UINT32, void **))((ComObj *)bf)->v[6])(bf, 0x7FFFFFFFu, &buf);
+            UINT32 cap = 0;
+            CHECK((hr == E_OUTOFMEMORY && !buf) || (hr == S_OK && buf && ((u32_out_t)((ComObj *)buf)->v[6])(buf, &cap) == S_OK && cap == 0x7FFFFFFFu),
+                  "H3 Buffer Create(0x7FFFFFFF) -> S_OK or E_OUTOFMEMORY");
+            if (buf) com_rel(buf);
+        }
+        pWindowsDeleteString(cls);
+        if (bf) com_rel(bf);
+        if (af) com_rel(af);
+    }
+
+    /* M1: the reserved values' IMarshal is one aggregated marshaler: same pointer, IUnknown is the value */
+    {
+        HMODULE h = GetModuleHandleA("uiautomationcore.dll");
+        typedef HRESULT (WINAPI *get_res_t)(IUnknown **);
+        get_res_t pNS = h ? (get_res_t)(void *)GetProcAddress(h, "UiaGetReservedNotSupportedValue") : NULL;
+        IUnknown *ns = NULL;
+        if (pNS && pNS(&ns) == S_OK && ns) {
+            void *m1 = NULL, *m2 = NULL, *unk = NULL;
+            CHECK(com_qi(ns, &kIID_IMarshal, &m1) == S_OK && com_qi(ns, &kIID_IMarshal, &m2) == S_OK && m1 && m1 == m2, "M1 IMarshal is cached");
+            CHECK(m1 && com_qi(m1, &kIID_IUnknown, &unk) == S_OK && unk == (void *)ns, "M1 IMarshal QI IUnknown is the reserved value");
+        }
+    }
 }
 
 int main(void)
@@ -642,6 +808,7 @@ int main(void)
     test_winrt_units_commit2();
     test_rometadata();
     test_uia_reserved_marshal();
+    test_rev616_fixes();
 
     pRoUninitialize();
 

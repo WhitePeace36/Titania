@@ -260,6 +260,8 @@ public:
     DataList dl;
     PropStore props;
     IPropertyStore_sl *inner_props = nullptr;
+    uint32_t props_readers = 0;
+    std::vector<IPropertyStore_sl *> props_retired;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
     ShellLink() { a.o = this; pf.o = this; ps.o = this; dl.o = this; props.o = this; }
@@ -267,23 +269,33 @@ public:
     {
         IPropertyStore_sl *p = __atomic_exchange_n(&inner_props, nullptr, __ATOMIC_ACQ_REL);
         if (p) p->Release();
+        for (IPropertyStore_sl *q : props_retired) q->Release();
         pthread_mutex_destroy(&lock);
     }
 
+    /* the in-memory property store, AddRef'd (the caller releases it). parse() drops it on a reload: one it drops
+     * while a caller is between reading the pointer and its AddRef waits in props_retired for the last such caller */
     IPropertyStore_sl *ensure_prop_store()
     {
-        IPropertyStore_sl *p = __atomic_load_n(&inner_props, __ATOMIC_ACQUIRE);
-        if (p) return p;
-        auto fn = (HRESULT (WINAPI *)(const GUID *, void **))tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
-        if (!fn) return nullptr;
-        void *pv = nullptr;
-        if (fn(&IID_IPropertyStore_, &pv) < 0 || !pv) return nullptr;
-        auto *fresh = static_cast<IPropertyStore_sl *>(pv);
-        IPropertyStore_sl *expected = nullptr;
-        if (__atomic_compare_exchange_n(&inner_props, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return fresh;
-        fresh->Release();
-        return expected;
+        IPropertyStore_sl *p, *fresh = nullptr;
+        for (;;) {
+            {
+                tt::ScopedLock g(lock);
+                if (!inner_props && fresh) { inner_props = fresh; fresh = nullptr; }
+                if ((p = inner_props)) props_readers++;
+            }
+            if (p) break;
+            auto fn = (HRESULT (WINAPI *)(const GUID *, void **))tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+            void *pv = nullptr;
+            if (!fn || fn(&IID_IPropertyStore_, &pv) < 0 || !pv) return nullptr;
+            fresh = static_cast<IPropertyStore_sl *>(pv);
+        }
+        if (fresh) fresh->Release();   /* another thread's store won */
+        p->AddRef();
+        std::vector<IPropertyStore_sl *> drain;
+        { tt::ScopedLock g(lock); if (!--props_readers) drain.swap(props_retired); }
+        for (IPropertyStore_sl *q : drain) q->Release();
+        return p;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -479,9 +491,16 @@ public:
         if (!tt_lnk_parse(data, n, nl)) return false;
         if (!nl.env_target.empty()) nl.path = expand(nl.env_target);
         if (!nl.icon_env.empty()) nl.icon = expand(nl.icon_env);
-        tt::ScopedLock g(lock);
-        l = nl;
-        dirty = false;
+        IPropertyStore_sl *old;
+        {
+            tt::ScopedLock g(lock);
+            l = nl;
+            dirty = false;
+            old = inner_props;   /* the properties set before belong to the link loaded before */
+            inner_props = nullptr;
+            if (old && props_readers) { props_retired.push_back(old); old = nullptr; }
+        }
+        if (old) old->Release();
         return true;
     }
 };
@@ -738,25 +757,32 @@ HRESULT WINAPI PropStore::GetCount(DWORD *cProps)
 {
     IPropertyStore_sl *p = o->ensure_prop_store();
     if (!p) return E_OUTOFMEMORY;
-    return p->GetCount(cProps);
+    HRESULT hr = p->GetCount(cProps);
+    p->Release();
+    return hr;
 }
 HRESULT WINAPI PropStore::GetAt(DWORD iProp, void *pkey)
 {
     IPropertyStore_sl *p = o->ensure_prop_store();
     if (!p) return E_OUTOFMEMORY;
-    return p->GetAt(iProp, pkey);
+    HRESULT hr = p->GetAt(iProp, pkey);
+    p->Release();
+    return hr;
 }
 HRESULT WINAPI PropStore::GetValue(const void *key, void *pv)
 {
     IPropertyStore_sl *p = o->ensure_prop_store();
     if (!p) return E_OUTOFMEMORY;
-    return p->GetValue(key, pv);
+    HRESULT hr = p->GetValue(key, pv);
+    p->Release();
+    return hr;
 }
 HRESULT WINAPI PropStore::SetValue(const void *key, const void *pv)
 {
     IPropertyStore_sl *p = o->ensure_prop_store();
     if (!p) return E_OUTOFMEMORY;
     HRESULT hr = p->SetValue(key, pv);
+    p->Release();
     if (hr >= 0) { tt::ScopedLock g(o->lock); o->dirty = true; }
     return hr;
 }
@@ -765,6 +791,7 @@ HRESULT WINAPI PropStore::Commit()
     IPropertyStore_sl *p = o->ensure_prop_store();
     if (!p) return E_OUTOFMEMORY;
     HRESULT hr = p->Commit();
+    p->Release();
     if (hr >= 0) { tt::ScopedLock g(o->lock); o->dirty = true; }
     return hr;
 }
