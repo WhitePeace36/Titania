@@ -772,8 +772,10 @@ HRESULT dwrite_create_number_substitution(int method, const WCHAR *locale, BOOL 
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if (!locale || method < 0 || method > 4) return E_INVALIDARG;
-    std::string tag = utf8(locale);
+    if (method < 0 || method > 4) return E_INVALIDARG;
+    /* NONE ignores the locale (NULL and unknown tags are valid on Windows) */
+    if (method != 2 /* NONE */ && !locale) return E_INVALIDARG;
+    std::string tag = locale ? utf8(locale) : std::string();
     if (method != 2 /* NONE */) {
         /* the locale must name a known language */
         std::string loc = icu_locale(tag);

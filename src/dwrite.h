@@ -49,6 +49,8 @@ TT_GUID(IID_IDWriteFontFileStream, 0x6d4865fe, 0x0ab8, 0x4d91, 0x8f, 0x62, 0x5d,
 TT_GUID(IID_IDWriteLocalizedStrings, 0x08256209, 0x099a, 0x4b34, 0xb8, 0x6d, 0xc2, 0x2b, 0x11, 0x0e, 0x77, 0x71);
 TT_GUID(IID_IDWriteRenderingParams, 0x2f0da53a, 0x2add, 0x47cd, 0x82, 0xee, 0xd9, 0xec, 0x34, 0x68, 0x8e, 0x75);
 TT_GUID(IID_IDWriteGlyphRunAnalysis, 0x7d97dbf7, 0xe085, 0x42d4, 0x81, 0xe3, 0x6a, 0x88, 0x3b, 0xde, 0xd1, 0x18);
+TT_GUID(IID_IDWriteBitmapRenderTarget, 0x5e5a32a3, 0x8dff, 0x4773, 0x9f, 0xf6, 0x06, 0x96, 0xea, 0xb7, 0x72, 0x67);
+TT_GUID(IID_IDWriteBitmapRenderTarget1, 0x791e8298, 0x3ef3, 0x4230, 0x98, 0x80, 0xc9, 0xbd, 0xec, 0xc4, 0x20, 0x64);
 TT_GUID(IID_IDWriteGdiInterop, 0x1edd9491, 0x9853, 0x4299, 0x89, 0x8f, 0x64, 0x32, 0x98, 0x3b, 0x6f, 0x3a);
 TT_GUID(IID_IDWriteFactory1, 0x30572f99, 0xdac6, 0x41db, 0xa1, 0x6e, 0x04, 0x86, 0x30, 0x7e, 0x60, 0x6a);
 TT_GUID(IID_IDWriteFactory2, 0x0439fc60, 0xca44, 0x4994, 0x8d, 0xee, 0x3a, 0x9a, 0xf7, 0xb7, 0x32, 0xec);
@@ -95,6 +97,7 @@ struct POINT2F { FLOAT x, y; };
 struct BEZIER { POINT2F p1, p2, p3; };
 struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet, lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
 struct RECT_ { LONG left, top, right, bottom; };
+struct SIZE_ { LONG cx, cy; };
 TT_ASSERT64(sizeof(DWRITE_GLYPH_RUN_) == 48 && sizeof(LOGFONTW_) == 92, "DirectWrite layouts");
 struct DWRITE_FONT_METRICS1_ {
     DWRITE_FONT_METRICS_ base;
@@ -266,6 +269,20 @@ struct IDWriteGlyphRunAnalysis : tt::IUnknown {
     virtual HRESULT WINAPI GetAlphaTextureBounds(int type, RECT_ *bounds) = 0;
     virtual HRESULT WINAPI CreateAlphaTexture(int type, const RECT_ *bounds, BYTE *alpha, UINT32 size) = 0;
     virtual HRESULT WINAPI GetAlphaBlendParams(IDWriteRenderingParams *p, FLOAT *gamma, FLOAT *contrast, FLOAT *cleartype) = 0;
+};
+struct IDWriteBitmapRenderTarget : tt::IUnknown {
+    virtual HRESULT WINAPI DrawGlyphRun(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run, IDWriteRenderingParams *params, DWORD color, RECT_ *blackbox) = 0;
+    virtual HDC WINAPI GetMemoryDC() = 0;
+    virtual FLOAT WINAPI GetPixelsPerDip() = 0;
+    virtual HRESULT WINAPI SetPixelsPerDip(FLOAT ppd) = 0;
+    virtual HRESULT WINAPI GetCurrentTransform(DWRITE_MATRIX_ *t) = 0;
+    virtual HRESULT WINAPI SetCurrentTransform(const DWRITE_MATRIX_ *t) = 0;
+    virtual HRESULT WINAPI GetSize(SIZE_ *sz) = 0;
+    virtual HRESULT WINAPI Resize(UINT32 w, UINT32 h) = 0;
+};
+struct IDWriteBitmapRenderTarget1 : IDWriteBitmapRenderTarget {
+    virtual int WINAPI GetTextAntialiasMode() = 0;
+    virtual HRESULT WINAPI SetTextAntialiasMode(int mode) = 0;
 };
 struct IDWriteGdiInterop : tt::IUnknown {
     virtual HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFont **font) = 0;

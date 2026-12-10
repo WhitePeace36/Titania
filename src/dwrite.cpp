@@ -462,12 +462,69 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
 };
 LocalLoader local_loader;
 
+/* built-in memory loader for GDI AddFontMemResourceEx fonts opened via CreateFontFaceFromHdc */
+struct GdiMemStream final : tt::Com<GdiMemStream, IDWriteFontFileStream> {
+    std::shared_ptr<std::vector<uint8_t>> bytes;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFileStream }); }
+    HRESULT WINAPI ReadFileFragment(const void **start, UINT64 off, UINT64 n, void **ctx) override
+    {
+        if (!start || !ctx) return E_INVALIDARG;
+        *ctx = NULL;
+        if (!bytes || off > bytes->size() || n > bytes->size() - off) { *start = NULL; return E_FAIL; }
+        *start = bytes->data() + off;
+        return S_OK;
+    }
+    void WINAPI ReleaseFileFragment(void *) override {}
+    HRESULT WINAPI GetFileSize(UINT64 *s) override { if (!s) return E_INVALIDARG; *s = bytes ? bytes->size() : 0; return S_OK; }
+    HRESULT WINAPI GetLastWriteTime(UINT64 *t) override { if (!t) return E_INVALIDARG; *t = 0; return S_OK; }
+};
+struct GdiMemLoader final : tt::Com<GdiMemLoader, IDWriteFontFileLoader> {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t next_id = 1;
+    std::unordered_map<uint64_t, std::weak_ptr<std::vector<uint8_t>>> entries;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFileLoader }); }
+    ULONG WINAPI AddRef() override { return 2; }
+    ULONG WINAPI Release() override { return 1; }
+    uint64_t add(const std::shared_ptr<std::vector<uint8_t>> &data)
+    {
+        tt::ScopedLock l(lock);
+        if (entries.size() > 64) {
+            for (auto it = entries.begin(); it != entries.end(); )
+                it = it->second.expired() ? entries.erase(it) : std::next(it);
+        }
+        uint64_t id = next_id++;
+        entries[id] = data;
+        return id;
+    }
+    HRESULT WINAPI CreateStreamFromKey(const void *key, UINT32 size, IDWriteFontFileStream **stream) override
+    {
+        if (!stream) return E_INVALIDARG;
+        *stream = NULL;
+        if (!key || size != sizeof(uint64_t)) return E_INVALIDARG;
+        uint64_t id = 0;
+        memcpy(&id, key, sizeof id);
+        std::shared_ptr<std::vector<uint8_t>> data;
+        {
+            tt::ScopedLock l(lock);
+            auto it = entries.find(id);
+            if (it != entries.end()) data = it->second.lock();
+        }
+        if (!data) return DWRITE_E_FILENOTFOUND;
+        auto *s = new GdiMemStream();
+        s->bytes = std::move(data);
+        *stream = s;
+        return S_OK;
+    }
+};
+GdiMemLoader gdi_mem_loader;
+
 TT_GUID(IID_TitaniaFontFile, 0x7469746e, 0x6466, 0x696c, 0x65, 0x00, 0x64, 0x77, 0x72, 0x69, 0x74, 0x65);
 std::atomic<const void *> font_file_vtable{ nullptr };
 struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
     std::vector<uint8_t> key;
     tt::ComPtr<IDWriteFontFileLoader> loader;   /* null: the local loader */
     std::string unix_path;                       /* local files */
+    std::shared_ptr<std::vector<uint8_t>> mem_pin; /* keeps GdiMemLoader entry alive */
     FontFile() { font_file_vtable.store(*(void *const *)static_cast<IDWriteFontFile *>(this), std::memory_order_relaxed); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFile, &IID_TitaniaFontFile }); }
     HRESULT WINAPI GetReferenceKey(const void **k, UINT32 *size) override { if (!k || !size) return E_INVALIDARG; *k = key.data(); *size = (UINT32)key.size(); return S_OK; }
@@ -1514,6 +1571,184 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
 }
 
 /* ---- GDI interop ---- */
+typedef HANDLE HGDIOBJ_;
+struct Gdi32Fns {
+    HDC (WINAPI *CreateCompatibleDC)(HDC);
+    BOOL (WINAPI *DeleteDC)(HDC);
+    HGDIOBJ_ (WINAPI *SelectObject)(HDC, HGDIOBJ_);
+    BOOL (WINAPI *DeleteObject)(HGDIOBJ_);
+    HGDIOBJ_ (WINAPI *GetCurrentObject)(HDC, UINT);
+    int (WINAPI *GetObjectW)(HGDIOBJ_, int, void *);
+    int (WINAPI *SetGraphicsMode)(HDC, int);
+    int (WINAPI *GetDeviceCaps)(HDC, int);
+    HGDIOBJ_ (WINAPI *CreateDIBSection)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    DWORD (WINAPI *GetFontData)(HDC, DWORD, DWORD, void *, DWORD);
+};
+const Gdi32Fns &gdi32()
+{
+    static const Gdi32Fns f = {
+        (HDC (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "CreateCompatibleDC"),
+        (BOOL (WINAPI *)(HDC))tt_builtin_lookup("gdi32", "DeleteDC"),
+        (HGDIOBJ_ (WINAPI *)(HDC, HGDIOBJ_))tt_builtin_lookup("gdi32", "SelectObject"),
+        (BOOL (WINAPI *)(HGDIOBJ_))tt_builtin_lookup("gdi32", "DeleteObject"),
+        (HGDIOBJ_ (WINAPI *)(HDC, UINT))tt_builtin_lookup("gdi32", "GetCurrentObject"),
+        (int (WINAPI *)(HGDIOBJ_, int, void *))tt_builtin_lookup("gdi32", "GetObjectW"),
+        (int (WINAPI *)(HDC, int))tt_builtin_lookup("gdi32", "SetGraphicsMode"),
+        (int (WINAPI *)(HDC, int))tt_builtin_lookup("gdi32", "GetDeviceCaps"),
+        (HGDIOBJ_ (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD))tt_builtin_lookup("gdi32", "CreateDIBSection"),
+        (DWORD (WINAPI *)(HDC, DWORD, DWORD, void *, DWORD))tt_builtin_lookup("gdi32", "GetFontData"),
+    };
+    return f;
+}
+
+struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRenderTarget1> {
+    HDC memdc = nullptr;
+    HGDIOBJ_ default_bmp = nullptr;
+    HGDIOBJ_ dib = nullptr;
+    uint32_t *bits = nullptr;
+    SIZE_ sz = { 0, 0 };
+    FLOAT ppd = 1.0f;
+    DWRITE_MATRIX_ xform = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    int aa_mode = 0;   /* DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE */
+
+    ~BitmapRenderTarget()
+    {
+        const auto &g = gdi32();
+        if (memdc) {
+            if (default_bmp) g.SelectObject(memdc, default_bmp);
+            if (dib) g.DeleteObject(dib);
+            g.DeleteDC(memdc);
+        }
+    }
+    HRESULT init(HDC ref_dc, UINT32 w, UINT32 h)
+    {
+        if (w > 0x7fffffffu || h > 0x7fffffffu) return E_OUTOFMEMORY;
+        const auto &g = gdi32();
+        if (!g.CreateCompatibleDC || !g.SetGraphicsMode || !g.GetCurrentObject || !g.CreateDIBSection) return E_FAIL;
+        memdc = g.CreateCompatibleDC(ref_dc);
+        if (!memdc) return E_OUTOFMEMORY;
+        g.SetGraphicsMode(memdc, 2 /* GM_ADVANCED */);
+        default_bmp = g.GetCurrentObject(memdc, 7 /* OBJ_BITMAP */);
+        if (ref_dc && g.GetDeviceCaps) {
+            int dpi = g.GetDeviceCaps(ref_dc, 90 /* LOGPIXELSY */);
+            if (dpi > 0) ppd = (FLOAT)dpi / 96.0f;
+        }
+        if (w && h) return alloc_dib(w, h);
+        sz = { (LONG)w, (LONG)h };
+        return S_OK;
+    }
+    HRESULT alloc_dib(UINT32 w, UINT32 h)
+    {
+        const auto &g = gdi32();
+        if (w == 0 || h == 0) {
+            if (default_bmp) g.SelectObject(memdc, default_bmp);
+            if (dib) { g.DeleteObject(dib); dib = nullptr; bits = nullptr; }
+            sz = { (LONG)w, (LONG)h };
+            return S_OK;
+        }
+        size_t px = 0, bytes = 0;
+        if (w > 0x7fffffffu || h > 0x7fffffffu || __builtin_mul_overflow((size_t)w, (size_t)h, &px) ||
+            __builtin_mul_overflow(px, (size_t)4, &bytes))
+            return E_OUTOFMEMORY;
+        struct { DWORD sz; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xppm, yppm; DWORD used, imp; } bih = {};
+        bih.sz = sizeof(bih);
+        bih.w = (LONG)w;
+        bih.h = -(LONG)h;   /* top-down 32bpp */
+        bih.planes = 1;
+        bih.bpp = 32;
+        void *nbits = nullptr;
+        HGDIOBJ_ ndib = g.CreateDIBSection(memdc, &bih, 0 /* DIB_RGB_COLORS */, &nbits, nullptr, 0);
+        if (!ndib || !nbits) {
+            if (ndib) g.DeleteObject(ndib);
+            return E_OUTOFMEMORY;
+        }
+        g.SelectObject(memdc, ndib);
+        if (dib) g.DeleteObject(dib);
+        dib = ndib;
+        bits = (uint32_t *)nbits;
+        sz = { (LONG)w, (LONG)h };
+        return S_OK;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDWriteBitmapRenderTarget, &IID_IDWriteBitmapRenderTarget1 });
+    }
+    HRESULT WINAPI DrawGlyphRun(FLOAT x, FLOAT y, int measuring, const DWRITE_GLYPH_RUN_ *run, IDWriteRenderingParams *params, DWORD color, RECT_ *blackbox) override
+    {
+        if (blackbox) *blackbox = { 0, 0, 0, 0 };
+        /* Windows returns S_OK early on a zero-sized render target before validating params/measuring */
+        if (sz.cx == 0 || sz.cy == 0 || !bits) return S_OK;
+        if (!run || !params || measuring < 0 || measuring > 2) return E_INVALIDARG;
+        int mode = params->GetRenderingMode();
+        if (mode < 1 || mode > 5) mode = 4 /* DWRITE_RENDERING_MODE_NATURAL */;
+        IDWriteGlyphRunAnalysis *analysis = nullptr;
+        HRESULT hr = build_analysis(run, ppd, &xform, mode, measuring, aa_mode == 1, x, y, &analysis);
+        if (FAILED(hr)) return hr;
+        auto *a = static_cast<GlyphRunAnalysis *>(analysis);
+        if (blackbox) *blackbox = a->bounds;
+        uint32_t sr = color & 0xFF, sg = (color >> 8) & 0xFF, sb = (color >> 16) & 0xFF;
+        for (const GlyphBitmap &g : a->glyphs) {
+            int x0 = std::max(0, g.x), y0 = std::max(0, g.y);
+            int x1 = std::min((int)sz.cx, g.x + g.w), y1 = std::min((int)sz.cy, g.y + g.h);
+            for (int py = y0; py < y1; py++) {
+                uint32_t *dst = bits + (size_t)py * (size_t)sz.cx;
+                const uint8_t *src = g.a.data() + (size_t)(py - g.y) * (size_t)g.w;
+                for (int px = x0; px < x1; px++) {
+                    uint32_t al = src[px - g.x];
+                    if (!al) continue;
+                    uint32_t d = dst[px];
+                    uint32_t db = d & 0xFF, dg = (d >> 8) & 0xFF, dr = (d >> 16) & 0xFF;
+                    uint32_t ia = 255 - al;
+                    uint32_t or_ = (sr * al + dr * ia) / 255;
+                    uint32_t og_ = (sg * al + dg * ia) / 255;
+                    uint32_t ob_ = (sb * al + db * ia) / 255;
+                    dst[px] = (or_ << 16) | (og_ << 8) | ob_;
+                }
+            }
+        }
+        analysis->Release();
+        return S_OK;
+    }
+    HDC WINAPI GetMemoryDC() override { return memdc; }
+    FLOAT WINAPI GetPixelsPerDip() override { return ppd; }
+    HRESULT WINAPI SetPixelsPerDip(FLOAT v) override
+    {
+        if (!(v > 0.0f) || !isfinite(v)) return E_INVALIDARG;
+        ppd = v;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentTransform(DWRITE_MATRIX_ *t) override
+    {
+        if (!t) return E_INVALIDARG;
+        *t = xform;
+        return S_OK;
+    }
+    HRESULT WINAPI SetCurrentTransform(const DWRITE_MATRIX_ *t) override
+    {
+        xform = t ? *t : DWRITE_MATRIX_{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        return S_OK;
+    }
+    HRESULT WINAPI GetSize(SIZE_ *s) override
+    {
+        if (!s) return E_INVALIDARG;
+        *s = sz;
+        return S_OK;
+    }
+    HRESULT WINAPI Resize(UINT32 w, UINT32 h) override
+    {
+        if (w > 0x7fffffffu || h > 0x7fffffffu) return E_OUTOFMEMORY;
+        if ((LONG)w == sz.cx && (LONG)h == sz.cy) return S_OK;
+        return alloc_dib(w, h);
+    }
+    int WINAPI GetTextAntialiasMode() override { return aa_mode; }
+    HRESULT WINAPI SetTextAntialiasMode(int mode) override
+    {
+        if (mode < 0 || mode > 1) return E_INVALIDARG;
+        aa_mode = mode;
+        return S_OK;
+    }
+};
+
 struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteGdiInterop, &IID_IDWriteGdiInterop1 }); }
     HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFont **font) override
@@ -1544,8 +1779,57 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         font->Release();
         return hr;
     }
-    HRESULT WINAPI CreateFontFaceFromHdc(HDC dc, IDWriteFontFace **face) override { (void)dc; if (face) *face = NULL; return E_NOTIMPL; }
-    HRESULT WINAPI CreateBitmapRenderTarget(HDC dc, UINT32 w, UINT32 h, void **t) override { (void)dc; (void)w; (void)h; if (t) *t = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI CreateFontFaceFromHdc(HDC dc, IDWriteFontFace **face) override
+    {
+        if (!face) return E_INVALIDARG;
+        *face = NULL;
+        if (!dc) return E_INVALIDARG;
+        const auto &g = gdi32();
+        if (!g.GetCurrentObject || !g.GetObjectW) return E_FAIL;
+        HGDIOBJ_ hfont = g.GetCurrentObject(dc, 6 /* OBJ_FONT */);
+        if (!hfont) return E_FAIL;
+        LOGFONTW_ lf = {};
+        if (g.GetObjectW(hfont, (int)sizeof lf, &lf) <= 0) return E_FAIL;
+        IDWriteFont *font = NULL;
+        if (!FAILED(CreateFontFromLOGFONT(&lf, NULL, &font)) && font) {
+            HRESULT hr = font->CreateFontFace(face);
+            font->Release();
+            if (!FAILED(hr)) return S_OK;
+        }
+        /* Memory resource fonts (AddFontMemResourceEx) are not in the system collection: read SFNT bytes from GDI */
+        if (g.GetFontData) {
+            DWORD sz = g.GetFontData(dc, 0, 0, NULL, 0);
+            if (sz != 0 && sz != 0xFFFFFFFFu && sz <= (DWORD)INT32_MAX) {
+                auto data = std::make_shared<std::vector<uint8_t>>(sz);
+                if (g.GetFontData(dc, 0, 0, data->data(), sz) == sz) {
+                    std::vector<uint8_t> copy = *data;
+                    auto fd = open_face_memory(std::move(copy), 0);
+                    if (fd) {
+                        uint64_t id = gdi_mem_loader.add(data);
+                        auto *ff = new FontFile();
+                        ff->key.resize(sizeof id);
+                        memcpy(ff->key.data(), &id, sizeof id);
+                        ff->loader = tt::ComPtr<IDWriteFontFileLoader>(&gdi_mem_loader);
+                        ff->mem_pin = std::move(data);
+                        HRESULT hr = make_face(ff, std::string(), 0, 0, face, std::move(fd));
+                        ff->Release();
+                        return hr;
+                    }
+                }
+            }
+        }
+        return DWRITE_E_FILEFORMAT;
+    }
+    HRESULT WINAPI CreateBitmapRenderTarget(HDC dc, UINT32 w, UINT32 h, void **t) override
+    {
+        if (!t) return E_INVALIDARG;
+        *t = NULL;
+        auto *rt = new BitmapRenderTarget();
+        HRESULT hr = rt->init(dc, w, h);
+        if (FAILED(hr)) { rt->Release(); return hr; }
+        *t = static_cast<IDWriteBitmapRenderTarget *>(rt);
+        return S_OK;
+    }
 
     /* ---- IDWriteGdiInterop1 */
     static void copy_lf_face(const LOGFONTW_ *lf, WCHAR face[33])
@@ -1770,7 +2054,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         *p = r;
         return S_OK;
     }
-    HRESULT WINAPI RegisterFontFileLoader(IDWriteFontFileLoader *l) override { return l == (IDWriteFontFileLoader *)&local_loader ? DWRITE_E_ALREADYREGISTERED : reg(l); }
+    HRESULT WINAPI RegisterFontFileLoader(IDWriteFontFileLoader *l) override { return (l == (IDWriteFontFileLoader *)&local_loader || l == (IDWriteFontFileLoader *)&gdi_mem_loader) ? DWRITE_E_ALREADYREGISTERED : reg(l); }
     HRESULT WINAPI UnregisterFontFileLoader(IDWriteFontFileLoader *l) override { return unreg(l); }
     HRESULT WINAPI CreateTextFormat(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **f) override
     { return dwrite_create_text_format(family, c, weight, style, stretch, size, locale, f); }

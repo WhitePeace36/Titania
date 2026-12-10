@@ -1270,7 +1270,6 @@ HRESULT dwrite_create_text_layout(const WCHAR *s, UINT32 len, void *format, FLOA
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!format || (!s && len) || !(w >= 0) || !(h >= 0)) return E_INVALIDARG;
-    if (mode && t && t->m11 * t->m22 - t->m12 * t->m21 == 0) return E_INVALIDARG;   /* a singular transform */
     auto *l = new TextLayout();
     if (!read_format((IDWriteTextFormat *)format, l->fd)) { l->Release(); return E_INVALIDARG; }
     if (len && !dwrite_copy_text(l->text, s, len)) { l->Release(); return E_OUTOFMEMORY; }
