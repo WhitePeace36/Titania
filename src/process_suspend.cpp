@@ -25,6 +25,7 @@ extern "C" void tt_ucontext_force_cs64(void *ucv);
 struct pc_range { uintptr_t lo, hi; };
 static pc_range nostop[24], memcalls[16], libc_text[4], ldso_text[4];
 static int nlibc_text, nldso_text;
+static uintptr_t vdso_lo, vdso_hi;
 #ifndef __x86_64__
 static uintptr_t vsyscall_stub;   /* __kernel_vsyscall */
 #endif
@@ -213,6 +214,16 @@ static void nostop_init(void)
 {
     ldso_locks_init();
     dl_iterate_phdr(nostop_collect, NULL);
+    if (const uint8_t *vb = (const uint8_t *)getauxval(AT_SYSINFO_EHDR)) {
+        const ElfW(Ehdr) *eh = (const ElfW(Ehdr) *)vb;
+        const ElfW(Phdr) *ph = (const ElfW(Phdr) *)(vb + eh->e_phoff);
+        for (int i = 0; i < eh->e_phnum; i++)
+            if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_X)) {
+                vdso_lo = (uintptr_t)vb + ph[i].p_vaddr;
+                vdso_hi = vdso_lo + ph[i].p_memsz;
+                break;
+            }
+    }
     libc_handle = (dlopen)("libc.so.6", RTLD_LAZY | RTLD_NOLOAD);
 #ifndef __x86_64__
     vsyscall_stub = (uintptr_t)getauxval(AT_SYSINFO);
@@ -1076,6 +1087,101 @@ static bool pe_find(tt_thread *t, void *uc, pe_walk *w)
     errno = e;
     return ok;
 }
+extern void *tt_ntdll_svc_thread_start(void);   /* loader.cpp */
+#ifdef __x86_64__
+extern char tt_sud_nt_entry[], tt_sud_nt_entry_end[];   /* syscall.cpp */
+#endif
+/* true: pc is inside a host ELF object (Titania, libc, host libraries) or the Linux vDSO —
+ * never a PE module, builtin image (ntdll), or VirtualAlloc JIT buffer (async-signal-safe). */
+static bool is_host_elf_pc(uintptr_t pc)
+{
+    if (!pc) return false;
+    if (vdso_lo && pc >= vdso_lo && pc < vdso_hi) return true;
+    struct dl_find_object fo;
+    return _dl_find_object((void *)pc, &fo) == 0;
+}
+struct host_unwrap_walk {
+    uintptr_t pc, sp;
+    bool on_alt, started, found;
+    int frames;
+    uintptr_t guest_pc, guest_sp;
+};
+static _Unwind_Reason_Code host_unwrap_frame(struct _Unwind_Context *uc, void *arg)
+{
+    host_unwrap_walk *w = (host_unwrap_walk *)arg;
+    int before = 0;
+    uintptr_t ip = (uintptr_t)_Unwind_GetIPInfo(uc, &before);
+    if (++w->frames > 128 || !ip) return _URC_END_OF_STACK;
+    bool first = !w->started;
+    if (first) {
+        if (ip != w->pc) return _URC_NO_REASON;
+        w->started = true;
+    }
+#ifdef __x86_64__
+    /* Raw Windows syscall via SUD (tt_sud_nt_entry on tt_sys_stack): CFA is frame+16,
+     * frame[0] = guest_rsp, frame[1] = guest resume RIP after syscall/int 0x2e. */
+    if (ip >= (uintptr_t)tt_sud_nt_entry && ip < (uintptr_t)tt_sud_nt_entry_end) {
+        uintptr_t cfa = (uintptr_t)_Unwind_GetCFA(uc);
+        if (cfa >= 16 && !(cfa & 7)) {
+            uintptr_t gsp = ((const uintptr_t *)cfa)[-2];
+            uintptr_t gpc = ((const uintptr_t *)cfa)[-1];
+            if (gpc && !is_host_elf_pc(gpc)) {
+                w->guest_pc = gpc; w->guest_sp = gsp; w->found = true;
+                return _URC_END_OF_STACK;
+            }
+        }
+    }
+#endif
+    if (first) return _URC_NO_REASON;
+    /* Interrupted on the signal altstack (e.g. SUD SIGSYS / SEH signal handler):
+     * the first outer signal frame (before != 0) carries the interrupted guest PC and SP. */
+    if (w->on_alt && before) {
+        if (!is_host_elf_pc(ip)) {
+            w->guest_pc = ip; w->guest_sp = (uintptr_t)_Unwind_GetCFA(uc); w->found = true;
+        }
+        return _URC_END_OF_STACK;
+    }
+    return _URC_NO_REASON;
+}
+/* When pe_find found no returnable PE frame and the thread stopped in raw Linux host-ELF code
+ * (internal host-ELF service/threadpool thread, raw SUD syscall, or SUD signal altstack), hide the
+ * host-ELF PC and host stack pointer from GetThreadContext without arming pe_arm. Returns true
+ * when c was masked (caller keeps susp_shown + susp_rgn so SetThreadContext round-trips merge
+ * cleanly and never overwrite the live host ucontext with the masked RIP/RSP). */
+static bool mask_host_context(tt_thread *t, void *ucv, CONTEXT *c)
+{
+    uintptr_t pc = CTX_PC(c);
+    if (!is_host_elf_pc(pc)) return false;
+    uintptr_t sp = UC_SP(ucv);
+    const stack_t *ss = &((ucontext_t *)ucv)->uc_stack;
+    bool on_alt = ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size;
+    if (pe_walk_ok) {
+        host_unwrap_walk w = {};
+        w.pc = UC_PC(ucv); w.sp = sp; w.on_alt = on_alt;
+        int e = errno;
+        extern __thread sigjmp_buf *tt_unwind_guard;
+        sigjmp_buf jb, *outer = tt_unwind_guard;
+        if (sigsetjmp(jb, 1) == 0) {
+            tt_unwind_guard = &jb;
+            _Unwind_Backtrace(host_unwrap_frame, &w);
+        }
+        tt_unwind_guard = outer;
+        errno = e;
+        if (w.found) {
+            CTX_PC(c) = w.guest_pc;
+            if (w.guest_sp) CTX_SP(c) = w.guest_sp;
+        }
+    }
+    if (is_host_elf_pc(CTX_PC(c))) {
+        void *ws = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+        uintptr_t mpc = (ws && !is_host_elf_pc((uintptr_t)ws)) ? (uintptr_t)ws : (uintptr_t)tt_ntdll_svc_thread_start();
+        if (mpc) CTX_PC(c) = mpc;
+    }
+    uintptr_t lo = (uintptr_t)t->stack_limit, hi = (uintptr_t)t->stack_base;
+    if (lo && hi > lo && (CTX_SP(c) < lo || CTX_SP(c) >= hi))
+        CTX_SP(c) = (hi - lo >= 128) ? ((hi - 64) & ~(uintptr_t)15) : lo;
+    return true;
+}
 /* susp_ctx (just taken from the stop) becomes the program's last frame w found */
 static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c)
 {
@@ -1229,9 +1335,11 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             bool pe = !t->susp_dirty && !t->susp_seen && pe_find(t, ucv, &pw);
             susp_ctx_lock(t);
             if (!t->susp_dirty && !t->susp_seen) {   /* what GetThreadContext shows if it never gets out */
-                tt_ucontext_to_context(ucv, t->susp_ctx); so_show_return(t, ucv);
+                tt_ucontext_to_context(ucv, t->susp_ctx);
+                bool at_so = so_show_return(t, ucv);
                 t->susp_pe = false;
                 if (pe && t->susp_shown) pe_show(t, &pw, t->susp_ctx);
+                else if (!at_so) mask_host_context(t, ucv, t->susp_ctx);
                 if (t->susp_shown) { memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); t->susp_rgn = true; }
             }
             susp_ctx_unlock(t);
@@ -1266,6 +1374,10 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
     if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
     if (fresh && pe && t->susp_shown) { pe_show(t, &pw, t->susp_ctx); memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); }
+    else if (fresh && !at_overflow_return && mask_host_context(t, ucv, t->susp_ctx) && t->susp_shown) {
+        memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown);
+        t->susp_rgn = true;
+    }
     susp_ctx_unlock(t);
     __atomic_store_n(&t->susp_in, 1, __ATOMIC_SEQ_CST);
     /* declared terminated while it was still inside a region (tt_thread_terminated_at_exit): out of it now (this is

@@ -1057,7 +1057,11 @@ static WINAPI void tt_RtlSetUnhandledExceptionFilter(veh_fn f) { __atomic_store_
  * filter that never returns (it unwinds or longjmps out) does not leave it set for the thread (bug: a flag
  * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
  * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
+extern "C" volatile int tt_process_exiting;   /* process_thread.cpp */
 static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
+static __thread veh_fn top_filter_fn;         /* currently-executing top-level filter pointer */
+static __thread int top_filter_depth;         /* same-filter re-entrancy depth */
+static __thread bool top_filter_unhandled;    /* entered via unhandled() dispatcher */
 /* every jump that leaves frames (RtlRestoreContext/RtlUnwind targets, longjmp) reports its new stack pointer:
  * a filter call below it was left without returning (bug: the stale guard skipped the filter for every later
  * call deeper on the stack, which includes most real crashes) */
@@ -1124,26 +1128,54 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
     unwind_locks_drop(sp);
     if (tt_heap_noser && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     uintptr_t f = top_filter_frame;
-    if (f && frame_left(f, sp)) top_filter_frame = 0;
+    if (f && frame_left(f, sp)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
     while (guard_top && frame_left(guard_top->sp, sp)) guard_top = guard_top->prev;
     tt_syscall_stack_unwind(sp);
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }
-static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
+static __attribute__((noinline)) LONG invoke_top_filter(EXCEPTION_POINTERS *ep, bool from_unhandled)
 {
     veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
     if (!f) return 0;
-    uintptr_t here = (uintptr_t)__builtin_frame_address(0), prev = top_filter_frame;
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t prev_frame = top_filter_frame;
+    veh_fn prev_fn = top_filter_fn;
+    int prev_depth = top_filter_depth;
+    bool prev_unh = top_filter_unhandled;
     /* a guard outside this stack belongs to another fiber of the thread: not a call from inside the filter
      * (bug: compared across fiber stacks, the filter was skipped on a fiber whose stack lies lower) */
-    bool other_stack = prev && !on_this_stack(prev);
-    if (prev && !other_stack && here < prev) return 0;   /* deeper on the stack than the running call: from inside the filter */
-    top_filter_frame = here;             /* (a frame at or above an older one: that call was left by an unwind) */
+    bool other_stack = prev_frame && !on_this_stack(prev_frame);
+    bool nested = prev_frame && !other_stack && here < prev_frame;
+    if (nested) {
+        if (from_unhandled) return 0;   /* dispatcher fault inside active filter */
+        /* Block self-recursion from unhandled() immediately (e.g. CrashReporter_64.dll chaining to
+         * UnhandledExceptionFilter), while allowing direct recursive calls up to depth 2 (Windows /
+         * Wine kernel32:debugger.c:2460) and swapped-filter chains (f != prev_fn). */
+        if (prev_fn == f && (prev_unh || prev_depth >= 2)) return 0;
+    }
+    top_filter_frame = here;
+    top_filter_fn = f;
+    top_filter_depth = (nested && prev_fn == f) ? (prev_depth + 1) : 1;
+    top_filter_unhandled = from_unhandled || (nested && prev_unh);
     LONG r = f(ep);
-    top_filter_frame = other_stack ? prev : 0;
+    if (other_stack || nested) {
+        top_filter_frame = prev_frame;
+        top_filter_fn = prev_fn;
+        top_filter_depth = prev_depth;
+        top_filter_unhandled = prev_unh;
+    } else {
+        top_filter_frame = 0;
+        top_filter_fn = nullptr;
+        top_filter_depth = 0;
+        top_filter_unhandled = false;
+    }
     return r;
+}
+static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
+{
+    return invoke_top_filter(ep, true);
 }
 static bool check_resource_write(const EXCEPTION_RECORD *rec)
 {
@@ -1157,8 +1189,7 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     /* a debugger attached (ProcessDebugPort): EXCEPTION_CONTINUE_SEARCH without the program's filter, so the exception
      * reaches the debugger as its second chance (as Windows' UnhandledExceptionFilter) */
     if (tt_dbg_on) return 0;
-    veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
-    LONG r = f ? f(ep) : 0;
+    LONG r = invoke_top_filter(ep, false);
     if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
     if (tt_dbg_aedebug_launch() && tt_dbg_on) return 0;
     return 1 /* EXCEPTION_EXECUTE_HANDLER */;
@@ -1246,14 +1277,57 @@ static const char *host_object(DWORD64 pc, DWORD64 *off)
     *off = pc - (DWORD64)o.dlfo_link_map->l_addr;
     return slash ? slash + 1 : name && *name ? name : "titania";
 }
+static void log_exec_av_diag(const char *tag, const EXCEPTION_RECORD *rec)
+{
+    void *icb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE);
+    veh_fn tf_cur = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
+    uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
+    uint32_t ic_dis = 0;
+    uint64_t ic_prev_pc = 0;
+    if (teb) {
+        memcpy(&ic_dis, teb + 0x2ec, sizeof ic_dis);
+        memcpy(&ic_prev_pc, teb + 0x2d8, sizeof ic_prev_pc);
+    }
+    size_t veh_n = 0;
+    veh_fn veh_first = nullptr;
+    pthread_mutex_lock(&veh_lock);
+    for (veh *v = veh_list; v; v = v->next) { if (!veh_first) veh_first = v->fn; veh_n++; }
+    pthread_mutex_unlock(&veh_lock);
+    uintptr_t kued = (uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    uint8_t kb[16] = {}, rb[16] = {};
+    void *wow_exc = nullptr;
+    bool k_ok = kued && tt_seh_safe_read(kued, kb, sizeof kb);
+    if (k_ok && kb[0] == 0xFC && kb[1] == 0x48 && kb[2] == 0x8B && kb[3] == 0x05) {
+        int32_t disp = 0;
+        memcpy(&disp, kb + 4, 4);
+        tt_seh_safe_read(kued + 8 + (intptr_t)disp, &wow_exc, sizeof wow_exc);
+    }
+    bool r_ok = kued && tt_seh_safe_read(kued + 0xE0, rb, sizeof rb);
+    tt_log("  exec-av diag (%s at %p addr=%#llx): icb=%p teb.ic_dis=%u teb.ic_prev_pc=%#llx veh=%zu(first=%p) top_filter=%p kued=%#lx wow_exc=%p\n",
+           tag, rec->ExceptionAddress, (unsigned long long)rec->ExceptionInformation[1],
+           icb, (unsigned)ic_dis, (unsigned long long)ic_prev_pc, veh_n, (void *)veh_first,
+           (void *)tf_cur, (unsigned long)kued, wow_exc);
+    if (k_ok)
+        tt_log("  kued[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+               kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7],
+               kb[8], kb[9], kb[10], kb[11], kb[12], kb[13], kb[14], kb[15]);
+    if (r_ok)
+        tt_log("  rtldisp[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+               rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7],
+               rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15]);
+}
 static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0)
 {
+    if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
+        tt_exit_process((int)rec->ExceptionCode);
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) {
         tt_nosuspend = region; tt_ns_blocked = blocked;
         if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
         continue_execution(ctx, rec);
     }
+    if (rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8)
+        log_exec_av_diag("unhandled", rec);
     /* with a debugger: no top-level filter (UnhandledExceptionFilter says EXCEPTION_CONTINUE_SEARCH), the second chance
      * goes to the debugger; DBG_CONTINUE goes on at the context, anything else ends the process */
     if (tt_dbg_on) {
@@ -1288,42 +1362,6 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                loc.found ? (unsigned long)((uint8_t *)rec->ExceptionAddress - loc.base) : 0ul, by,
                rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long long)rec->ExceptionInformation[1]);
-        if (rec->ExceptionInformation[0] == 8) {
-            void *icb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE);
-            uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
-            uint32_t ic_dis = 0;
-            uint64_t ic_prev_pc = 0;
-            if (teb) {
-                memcpy(&ic_dis, teb + 0x2ec, sizeof ic_dis);
-                memcpy(&ic_prev_pc, teb + 0x2d8, sizeof ic_prev_pc);
-            }
-            size_t veh_n = 0;
-            veh_fn veh_first = nullptr;
-            pthread_mutex_lock(&veh_lock);
-            for (veh *v = veh_list; v; v = v->next) { if (!veh_first) veh_first = v->fn; veh_n++; }
-            pthread_mutex_unlock(&veh_lock);
-            uintptr_t kued = (uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
-            uint8_t kb[16] = {}, rb[16] = {};
-            void *wow_exc = nullptr;
-            bool k_ok = kued && tt_seh_safe_read(kued, kb, sizeof kb);
-            if (k_ok && kb[0] == 0xFC && kb[1] == 0x48 && kb[2] == 0x8B && kb[3] == 0x05) {
-                int32_t disp = 0;
-                memcpy(&disp, kb + 4, 4);
-                tt_seh_safe_read(kued + 8 + (intptr_t)disp, &wow_exc, sizeof wow_exc);
-            }
-            bool r_ok = kued && tt_seh_safe_read(kued + 0xE0, rb, sizeof rb);
-            tt_log("  exec-av diag: icb=%p teb.ic_dis=%u teb.ic_prev_pc=%#llx veh=%zu(first=%p) kued=%#lx wow_exc=%p\n",
-                   icb, (unsigned)ic_dis, (unsigned long long)ic_prev_pc, veh_n, (void *)veh_first,
-                   (unsigned long)kued, wow_exc);
-            if (k_ok)
-                tt_log("  kued[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                       kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7],
-                       kb[8], kb[9], kb[10], kb[11], kb[12], kb[13], kb[14], kb[15]);
-            if (r_ok)
-                tt_log("  rtldisp[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
-                       rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7],
-                       rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15]);
-        }
         if (tt_debug) {
             struct { void *base, *abase; DWORD aprot; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi = {};
             DWORD err = 0;
@@ -1567,6 +1605,12 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                        (const void *)k, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
                        wow_slot, (unsigned long long)wow_val, (int)wow_ok);
             }
+        }
+        if (rec->ExceptionCode == 0xC0000005 && rec->NumberParameters >= 2 && rec->ExceptionInformation[0] == 8) {
+            static int dumped_exec_av_icb;
+            if (__atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE) &&
+                !__atomic_exchange_n(&dumped_exec_av_icb, 1, __ATOMIC_RELAXED))
+                log_exec_av_diag("first-post-icb", rec);
         }
         if (rec->ExceptionCode == 0xe06d7363u && tt_debug >= 2)
             tt_log("  cxx exception last_error=%u\n", (unsigned)tt_get_last_error());
@@ -2499,6 +2543,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             crash_write_line(fd >= 0 ? fd : 2, loc_buf, lp);
             tt_relay_dump(120);
         }
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)0xC0000409);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
         _exit((int)0xC0000409);
     }
@@ -2559,6 +2604,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                 tt_relay_dump(120);
             }
         }
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)code);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, code);
         _exit((int)code);
     }

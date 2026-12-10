@@ -149,7 +149,11 @@ static WINAPI void tt_RtlSetUnhandledExceptionFilter(veh_fn f) { __atomic_store_
  * filter that never returns (it unwinds or longjmps out) does not leave it set for the thread (bug: a flag
  * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
  * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
+extern "C" volatile int tt_process_exiting;   /* process_thread.cpp */
 static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
+static __thread veh_fn top_filter_fn;         /* currently-executing top-level filter pointer */
+static __thread int top_filter_depth;         /* same-filter re-entrancy depth */
+static __thread bool top_filter_unhandled;    /* entered via unhandled() dispatcher */
 /* the lowest address code of this thread may run at: below StackLimit lies the room for the handlers of a stack
  * overflow (64 KiB at most; bug: RtlUnwind in such a handler refused its frames, STATUS_INVALID_DISPOSITION) */
 static uintptr_t stack_low(void)
@@ -185,7 +189,7 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
     uintptr_t f = top_filter_frame;
-    if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
+    if (f && sp > f && on_this_stack(f)) { top_filter_frame = 0; top_filter_fn = nullptr; top_filter_depth = 0; top_filter_unhandled = false; }
     if (tt_heap_noser && sp > tt_heap_noser && on_this_stack(tt_heap_noser)) tt_heap_noser = 0;
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
@@ -197,19 +201,44 @@ static void unwind_calls_left(uintptr_t sp)
     tt_thread *t = tt_current();
     if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, sp);
 }
-static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
+static __attribute__((noinline)) LONG invoke_top_filter(EXCEPTION_POINTERS *ep, bool from_unhandled)
 {
     veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
     if (!f) return 0;
-    uintptr_t here = (uintptr_t)__builtin_frame_address(0), prev = top_filter_frame;
+    uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t prev_frame = top_filter_frame;
+    veh_fn prev_fn = top_filter_fn;
+    int prev_depth = top_filter_depth;
+    bool prev_unh = top_filter_unhandled;
     /* a guard outside this stack belongs to another fiber of the thread: not a call from inside the filter
      * (bug: compared across fiber stacks, the filter was skipped on a fiber whose stack lies lower) */
-    bool other_stack = prev && !on_this_stack(prev);
-    if (prev && !other_stack && here < prev) return 0;   /* deeper on the stack than the running call: from inside the filter */
-    top_filter_frame = here;             /* (a frame at or above an older one: that call was left by an unwind) */
+    bool other_stack = prev_frame && !on_this_stack(prev_frame);
+    bool nested = prev_frame && !other_stack && here < prev_frame;
+    if (nested) {
+        if (from_unhandled) return 0;   /* dispatcher fault inside active filter */
+        if (prev_fn == f && (prev_unh || prev_depth >= 2)) return 0;
+    }
+    top_filter_frame = here;
+    top_filter_fn = f;
+    top_filter_depth = (nested && prev_fn == f) ? (prev_depth + 1) : 1;
+    top_filter_unhandled = from_unhandled || (nested && prev_unh);
     LONG r = f(ep);
-    top_filter_frame = other_stack ? prev : 0;
+    if (other_stack || nested) {
+        top_filter_frame = prev_frame;
+        top_filter_fn = prev_fn;
+        top_filter_depth = prev_depth;
+        top_filter_unhandled = prev_unh;
+    } else {
+        top_filter_frame = 0;
+        top_filter_fn = nullptr;
+        top_filter_depth = 0;
+        top_filter_unhandled = false;
+    }
     return r;
+}
+static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
+{
+    return invoke_top_filter(ep, true);
 }
 static bool check_resource_write(const EXCEPTION_RECORD *rec)
 {
@@ -221,8 +250,7 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     if (ep && ep->ExceptionRecord && (ep->ExceptionRecord->ExceptionFlags & 0x10u /* EXCEPTION_NESTED_CALL */)) return 0;
     if (ep && check_resource_write(ep->ExceptionRecord)) return -1 /* EXCEPTION_CONTINUE_EXECUTION */;
     if (tt_dbg_on) return 0;   /* a debugger: EXCEPTION_CONTINUE_SEARCH, its second chance (seh.cpp) */
-    veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
-    LONG r = f ? f(ep) : 0;
+    LONG r = invoke_top_filter(ep, false);
     if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
     if (tt_dbg_aedebug_launch() && tt_dbg_on) return 0;
     return 1 /* EXCEPTION_EXECUTE_HANDLER */;
@@ -361,6 +389,8 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
 }
 static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp)
 {
+    if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
+        tt_exit_process((int)rec->ExceptionCode);
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
@@ -1145,6 +1175,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
         extern void tt_relay_dump(int n);
         tt_relay_dump(120);
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)0xC0000409);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
         _exit((int)0xC0000409);
     }
@@ -1209,6 +1240,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                 tt_relay_dump(120);
             }
         }
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) tt_exit_process((int)code);
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, code);
         _exit((int)code);
     }

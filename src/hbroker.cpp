@@ -1087,15 +1087,28 @@ uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *
 {
     tt_hb_peer_dead = false;
     hb_msg m = {}; int fd; std::string path;
-    if (!tt_object_export(h, &m.e, &fd, &path)) { *err = fd == -2 ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_HANDLE; return 0; }
+    if (!tt_object_export(h, &m.e, &fd, &path)) {
+        *err = fd == -2 ? ERROR_TOO_MANY_OPEN_FILES : ERROR_INVALID_HANDLE;
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            int saved_errno = errno;
+            TT_TRACE("hbroker_put(pid=%d h=%p acc=%#x) export failed fd=%d err=%u\n", (int)pid, h, (unsigned)access, fd, (unsigned)*err);
+            errno = saved_errno;
+        }
+        return 0;
+    }
     m.op = HB_PUT; m.flags = inherit ? 1 : 0; m.access = access ? access : m.e.pad;
     snprintf(m.path, sizeof m.path, "%s", path.c_str());
     hb_msg r; int rfd; bool dead = false;
     *err = (DWORD)call(pid, m, fd, &r, &rfd, NULL, &dead);
     tt_hb_peer_dead = dead;
     if (dead) *err = ERROR_ACCESS_DENIED;
+    int saved_errno = errno;
     if (fd >= 0) close(fd);
     if (rfd >= 0) close(rfd);
+    if (__builtin_expect(*err != 0 && tt_debug >= 2, 0)) {
+        TT_TRACE("hbroker_put(pid=%d h=%p type=%u acc=%#x) failed err=%u dead=%d\n", (int)pid, h, (unsigned)m.e.type, (unsigned)m.access, (unsigned)*err, (int)dead);
+        errno = saved_errno;
+    }
     return *err ? 0 : r.handle;
 }
 /* another process's handle as a new object here (with its granted access), or NULL with *err */
@@ -1107,10 +1120,25 @@ tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *
     *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &dead);
     tt_hb_peer_dead = dead;
     if (dead) *err = ERROR_ACCESS_DENIED;
-    if (*err) { if (fd >= 0) close(fd); return NULL; }
+    if (*err) {
+        int saved_errno = errno;
+        if (fd >= 0) close(fd);
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            TT_TRACE("hbroker_get(pid=%d h=%#x close=%d) failed err=%u dead=%d\n", (int)pid, (unsigned)handle, (int)close_source, (unsigned)*err, (int)dead);
+            errno = saved_errno;
+        }
+        return NULL;
+    }
     *access = r.e.pad;
     tt_object *o = tt_object_import(&r.e, fd, r.path[0] ? r.path : NULL);
-    if (!o) *err = ERROR_INVALID_HANDLE;
+    if (!o) {
+        *err = ERROR_INVALID_HANDLE;
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            int saved_errno = errno;
+            TT_TRACE("hbroker_get(pid=%d h=%#x) import failed type=%u err=%u\n", (int)pid, (unsigned)handle, (unsigned)r.e.type, (unsigned)*err);
+            errno = saved_errno;
+        }
+    }
     return o;
 }
 bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
@@ -1121,7 +1149,12 @@ bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err)
     *err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &dead);
     tt_hb_peer_dead = dead;
     if (dead) *err = ERROR_ACCESS_DENIED;
+    int saved_errno = errno;
     if (fd >= 0) close(fd);
+    if (__builtin_expect(*err != 0 && tt_debug >= 2, 0)) {
+        TT_TRACE("hbroker_close(pid=%d h=%#x) failed err=%u dead=%d\n", (int)pid, (unsigned)handle, (unsigned)*err, (int)dead);
+        errno = saved_errno;
+    }
     return !*err;
 }
 

@@ -661,13 +661,23 @@ bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
 
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
-    if (!wname) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    if (!wname) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW(NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
+        tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE;
+    }
+    if (DWORD e = tt_sa_check(sa)) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW bad sa -> err=%u\n", (unsigned)e); errno = se; }
+        tt_set_last_error(e); return INVALID_HANDLE_VALUE;
+    }
     tt::U8 u(wname);
     const char *name = strip_prefix(u);
-    if (!name || !*name) { tt_set_last_error(ERROR_INVALID_NAME_); return INVALID_HANDLE_VALUE; }
+    if (!name || !*name) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ERROR_INVALID_NAME_); errno = se; }
+        tt_set_last_error(ERROR_INVALID_NAME_); return INVALID_HANDLE_VALUE;
+    }
     DWORD access = open_mode & 3;
     if (!access || max_inst - 1 > 254u || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s' om=%#x pm=%#x max=%u) bad param -> err=%u\n", name, (unsigned)open_mode, (unsigned)pipe_mode, (unsigned)max_inst, (unsigned)ERROR_INVALID_PARAMETER); errno = se; }
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
     ns *n = ns_open(pipe_base(name), true);
@@ -739,8 +749,14 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     o->u.file.pipe = p;
     o->u.file.access = (access & 1 ? 0x120089u : 0) | (access & 2 ? 0x120116u : 0);
     tt_object_created(o, sa);
+    HANDLE h = tt_handle_alloc_sa(o, sa);
+    if (__builtin_expect(tt_debug >= 2, 0)) {
+        int se = errno;
+        TT_TRACE("CreateNamedPipeW('%s' om=%#x pm=%#x max=%u) -> %p (slot=%d)\n", name, (unsigned)open_mode, (unsigned)pipe_mode, (unsigned)max_inst, h, slot);
+        errno = se;
+    }
     tt_set_last_error(0);
-    return tt_handle_alloc_sa(o, sa);
+    return h;
 }
 static WINAPI HANDLE tt_CreateNamedPipeA(const char *name, DWORD om, DWORD pm, DWORD mi, DWORD os, DWORD is, DWORD to, void *sa)
 {
@@ -786,8 +802,21 @@ static int install_accepted_fd(tt_object *o, tt_pipe *p, int c)
 static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
-    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!p->server || p->listen_fd < 0 || !p->n) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return FALSE; }
+    auto trace_ret = [&](BOOL r) -> BOOL {
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            DWORD se_err = tt_get_last_error();
+            int se = errno;
+            if (!r && se_err != ERROR_IO_PENDING)
+                TT_TRACE("ConnectNamedPipe(%p '%s' ov=%p) -> FALSE err=%u\n", h, p ? p->name.c_str() : "?", ov, (unsigned)se_err);
+            else if (r)
+                TT_TRACE("ConnectNamedPipe(%p '%s' ov=%p) -> TRUE\n", h, p ? p->name.c_str() : "?", ov);
+            errno = se;
+            tt_set_last_error(se_err);
+        }
+        return r;
+    };
+    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return trace_ret(FALSE); }
+    if (!p->server || p->listen_fd < 0 || !p->n) { tt_set_last_error(ERROR_INVALID_FUNCTION_); return trace_ret(FALSE); }
     guard(p->n);
     ns_slot *s = slot_of(p);
     if (s->state == S_DISCONNECTED) { s->state = S_LISTENING; bump(p->n); }   /* takes a client again */
@@ -799,20 +828,20 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     unguard(p->n);
     if (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED) {
         int fd = server_fd(ref.get(), p);
-        if (fd >= 0) return came_first(fd);
+        if (fd >= 0) return trace_ret(came_first(fd));
     }
     if (ov) tt_overlapped_start(ov);
     int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (c >= 0) {
         int fd = install_accepted_fd(ref.get(), p, c);
-        if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
-        return came_first(fd);
+        if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return trace_ret(FALSE); }
+        return trace_ret(came_first(fd));
     }
-    if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return FALSE; }
+    if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return trace_ret(FALSE); }
     if (ref->u.file.overlapped && ov) {
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
         counted.on = false;   /* tt_pipe_accept_done takes it back */
-        if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return trace_ret(FALSE); }
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }
@@ -825,20 +854,20 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     for (;;) {
         struct pollfd pf = { p->listen_fd, POLLIN, 0 };
         if (pipe_sio_poll(sio, !ref->u.file.overlapped && p->alertable, &pf, -1) < 0) {
-            if (errno == ECANCELED) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
-            if (errno != EINTR) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
+            if (errno == ECANCELED) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return trace_ret(FALSE); }
+            if (errno != EINTR) { tt_set_last_error(ERROR_BROKEN_PIPE_); return trace_ret(FALSE); }
         }
-        if (slot_state(p) == S_DISCONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* DisconnectNamedPipe from another thread */
+        if (slot_state(p) == S_DISCONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return trace_ret(FALSE); }   /* DisconnectNamedPipe from another thread */
         c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
         if (c >= 0) {
             int fd = install_accepted_fd(ref.get(), p, c);
-            if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+            if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return trace_ret(FALSE); }
             break;
         }
-        if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
+        if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED) { tt_set_last_error(ERROR_BROKEN_PIPE_); return trace_ret(FALSE); }
     }
     if (ov) tt_overlapped_complete(ref.get(), ov, 0, 0, true);
-    return TRUE;
+    return trace_ret(TRUE);
 }
 /* DisconnectNamedPipe: the client (connected or still queued) is dropped with what it had not read,
  * the instance takes no client until ConnectNamedPipe; a second call is ERROR_PIPE_NOT_CONNECTED */
@@ -883,7 +912,10 @@ void tt_pipe_set_alertable(tt_pipe *p, bool on)
 HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
 {
     ns *n = ns_open(pipe_base(name), false);
-    if (!n) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!n) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) ns_open missing -> err=%u\n", name, (unsigned)access, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
+        tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE;
+    }
     DWORD rights = tt_file_access(access) & ~0x100000u;
     bool rd = rights & 1 /* FILE_READ_DATA */, wr = rights & 2 /* FILE_WRITE_DATA */;
     guard(n);
@@ -914,7 +946,10 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     }
     bool message = pg->pipe_mode & 4;
     unguard(n);
-    if (err) { ns_release(n); tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
+    if (err) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) failed err=%u live=%d slot=%d\n", name, (unsigned)access, (unsigned)err, live, slot); errno = se; }
+        ns_release(n); tt_set_last_error(err); return INVALID_HANDLE_VALUE;
+    }
     wait_accepted(n, slot, gen, pending);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = s;
@@ -923,8 +958,10 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     tt_pipe *p = new tt_pipe();
     p->n = n; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
     o->u.file.pipe = p;
+    HANDLE h = tt_handle_alloc(o);
+    if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x flags=%#x) -> %p (slot=%d)\n", name, (unsigned)access, (unsigned)flags, h, slot); errno = se; }
     tt_set_last_error(0);
-    return tt_handle_alloc(o);
+    return h;
 }
 /* WaitNamedPipe: until an instance listens (TRUE), the timeout passes (ERROR_SEM_TIMEOUT) or no
  * instance is left (ERROR_FILE_NOT_FOUND, also at once when there is none). NMPWAIT_USE_DEFAULT_WAIT
@@ -933,9 +970,15 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
 {
     tt::U8 u(wname);
     const char *name = u.c_str() ? strip_prefix(u) : NULL;
-    if (!name) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return FALSE; }
+    if (!name) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) bad name -> err=161\n", u.c_str() ? u.c_str() : "", (unsigned)timeout); errno = se; }
+        tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return FALSE;
+    }
     ns *n = ns_open(pipe_base(name), false);
-    if (!n) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (!n) {
+        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("WaitNamedPipeW('%s' to=%u) missing -> err=%u\n", name, (unsigned)timeout, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
+        tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE;
+    }
     uint64_t start = tt_monotonic_100ns();
     BOOL ok = FALSE;
     for (bool first = true;; first = false) {
@@ -955,6 +998,14 @@ static WINAPI BOOL tt_WaitNamedPipeW(const WCHAR *wname, DWORD timeout)
         syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
     }
     ns_release(n);
+    if (__builtin_expect(tt_debug >= 2, 0)) {
+        DWORD se_err = tt_get_last_error();
+        int se = errno;
+        if (ok) TT_TRACE("WaitNamedPipeW('%s' to=%u) -> TRUE\n", name, (unsigned)timeout);
+        else TT_TRACE("WaitNamedPipeW('%s' to=%u) -> FALSE err=%u\n", name, (unsigned)timeout, (unsigned)se_err);
+        errno = se;
+        tt_set_last_error(se_err);
+    }
     return ok;
 }
 static WINAPI BOOL tt_WaitNamedPipeA(const char *name, DWORD timeout) { tt::A16 w(name); return tt_WaitNamedPipeW(w, timeout); }
@@ -973,11 +1024,23 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     if (done) *done = 0;
     if (ov) { tt_overlapped_start(ov); ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
-    if (o->u.file.access && !(o->u.file.access & (write ? 6u : 1u))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    auto fail_trace = [&]() -> BOOL {
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            DWORD se_err = tt_get_last_error();
+            int se = errno;
+            if (se_err != ERROR_IO_PENDING && se_err != ERROR_MORE_DATA)
+                TT_TRACE("pipe_io(%p '%s' %s n=%u ov=%p) failed err=%u\n", h, p ? p->name.c_str() : "?", write ? "W" : "R", (unsigned)n, ovp, (unsigned)se_err);
+            errno = se;
+            tt_set_last_error(se_err);
+        }
+        return FALSE;
+    };
+    if (o->u.file.access && !(o->u.file.access & (write ? 6u : 1u))) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
     int fd;
     NTSTATUS st = end_fd(o, p, &fd);
-    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
-    return pipe_io_on(h, o, fd, buf, n, done, ov, write);
+    if (st) { tt_set_last_error(status_error(st)); return fail_trace(); }
+    BOOL r = pipe_io_on(h, o, fd, buf, n, done, ov, write);
+    return r ? TRUE : fail_trace();
 }
 /* the transfer on an end whose state was checked (fd: its socket) */
 static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD *done, OVERLAPPED_ *ov, bool write)
@@ -1268,35 +1331,47 @@ typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, void *ov)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
-    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (ref->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto fail_trace = [&]() -> BOOL {
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            DWORD se_err = tt_get_last_error();
+            int se = errno;
+            if (se_err != ERROR_IO_PENDING && se_err != ERROR_MORE_DATA)
+                TT_TRACE("TransactNamedPipe(%p '%s' in=%u out=%u ov=%p) failed err=%u\n", h, p ? p->name.c_str() : "?", (unsigned)in_len, (unsigned)out_len, ov, (unsigned)se_err);
+            errno = se;
+            tt_set_last_error(se_err);
+        }
+        return FALSE;
+    };
+    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return fail_trace(); }
+    if (ref->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return fail_trace(); }
     /* FSCTL_PIPE_TRANSCEIVE wants FILE_READ_DATA and FILE_WRITE_DATA, before anything is written (bug: a handle without
      * the read right sent the question, then failed); the I/O manager checks that before the pipe looks at its read mode
      * (bug: ERROR_BAD_PIPE for a write-only end in byte read mode) */
-    if (ref->u.file.access && (ref->u.file.access & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-    if (!p->message || !p->read_mode) { tt_set_last_error(ERROR_BAD_PIPE_); return FALSE; }
+    if (ref->u.file.access && (ref->u.file.access & 3u) != 3u) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail_trace(); }
+    if (!p->message || !p->read_mode) { tt_set_last_error(ERROR_BAD_PIPE_); return fail_trace(); }
     int fd;
     NTSTATUS st = end_fd(ref.get(), p, &fd);
-    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    if (st) { tt_set_last_error(status_error(st)); return fail_trace(); }
     {
         tt::ScopedLock l(p->rl);
         int q = 0;
         if (p->left_size() || (ioctl(fd, FIONREAD, &q) == 0 && q > 0) || recv(fd, NULL, 0, MSG_PEEK | MSG_DONTWAIT | MSG_TRUNC) == 0) {
             struct pollfd pf = { fd, POLLRDHUP, 0 };
             bool hup = poll(&pf, 1, 0) == 1 && (pf.revents & (POLLRDHUP | POLLHUP));
-            if (!hup || p->left_size() || q) { tt_set_last_error(ERROR_PIPE_BUSY_); return FALSE; }
+            if (!hup || p->left_size() || q) { tt_set_last_error(ERROR_PIPE_BUSY_); return fail_trace(); }
         }
     }
     DWORD w = 0;
     st = pipe_send(p, fd, in, in_len, true, &w, !ref->u.file.overlapped);
-    if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    if (st) { tt_set_last_error(status_error(st)); return fail_trace(); }
     if (read) *read = 0;
     /* the read is part of the transaction, pending from the write on (Windows' FSCTL_PIPE_TRANSCEIVE): the answer is
      * ours even when the server has already disconnected again (bug: the read checked the end anew and failed with
      * ERROR_PIPE_NOT_CONNECTED, so crashpad's registration failed) */
     OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
     if (o) { tt_overlapped_start(o); o->InternalHigh = 0; __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
-    return pipe_io_on(h, ref.get(), fd, out, out_len, read, o, false);
+    BOOL r = pipe_io_on(h, ref.get(), fd, out, out_len, read, o, false);
+    return r ? TRUE : fail_trace();
 }
 static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *read, DWORD timeout)
 {

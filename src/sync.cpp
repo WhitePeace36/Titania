@@ -336,8 +336,11 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         return tt_key_dup_access(own_src, granted, access, opts, want);
     }
     if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
-        if (opts & 2 || (access & 0x02000000)) { *want = granted; return true; }
-        *want = tt_file_access(access) | TT_ACCESS_TRACKED_;
+        if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
+        DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0x001F01FFu;
+        DWORD req = tt_file_access(access);
+        if (req & ~have) return false;
+        *want = req | TT_ACCESS_TRACKED_;
         return true;
     }
     if (o->type == TT_OBJ_CUSTOM) {
@@ -645,7 +648,20 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
             return FALSE;
         }
     }
-    return tt_duplicate_handle_internal(sp, src, tp, dst, access, inherit, opts) ? TRUE : FALSE;
+    bool ok = tt_duplicate_handle_internal(sp, src, tp, dst, access, inherit, opts);
+    if (__builtin_expect(!ok && tt_debug >= 2, 0)) {
+        HANDLE self = (HANDLE)(LONG_PTR)-1;
+        if (sp != self || (tp && tp != self)) {
+            DWORD saved_err = tt_get_last_error();
+            int saved_errno = errno;
+            extern __thread bool tt_hb_peer_dead;
+            TT_TRACE("DuplicateHandle(sp=%p src=%p tp=%p acc=%#x opts=%#x) failed err=%u peer_dead=%d\n",
+                     sp, src, tp, (unsigned)access, (unsigned)opts, (unsigned)saved_err, (int)tt_hb_peer_dead);
+            errno = saved_errno;
+            tt_set_last_error(saved_err);
+        }
+    }
+    return ok ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)

@@ -424,8 +424,25 @@ bool tt_thread_tid_stopped(pid_t tid, bool suspended_too)
  * they came last, behind the registry save, which waits for the hive's file lock and compacts with fsync:
  * with a slow disk or several processes ending together the watchdog's 5 s ran out there and ExitProcess lost
  * the CRT buffers.) */
+extern "C" volatile int tt_process_exiting;
+volatile int tt_process_exiting;
+static pid_t exit_tid;
+static int exit_code_claimed;
 void tt_exit_process(int code)
 {
+    pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
+    if (!__atomic_compare_exchange_n(&exit_tid, &prev, me, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (prev == me) {
+            /* re-entered on the exiting thread (e.g. fault during teardown): keep original claimed code */
+            int c = __atomic_load_n(&exit_code_claimed, __ATOMIC_ACQUIRE);
+            exit_by_signal();
+            _exit(c);
+        }
+        for (;;) pause();   /* another thread already owns process exit */
+    }
+    __atomic_store_n(&exit_code_claimed, code, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_process_exiting, 1, __ATOMIC_RELEASE);
+    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* claim early so racing threads cannot overwrite with 0xc0000005 */
     if (tt_dbg_on) tt_dbg_process_exit((DWORD)code);   /* EXIT_PROCESS_DEBUG_EVENT: the debugger sees it before the process ends */
     shutdown_watchdog_arm((UINT)code, false);
     tt_timer_rundown(NULL);   /* the process's threads end: its timers with a completion routine stop everywhere */
@@ -440,7 +457,6 @@ void tt_exit_process(int code)
     tt_registry_save();
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
-    if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
     tt_proclist_unregister();   /* (late: a process that is still saving its registry is a process) */
     { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file, last before _exit so peers never race a dead broker while we flush/save */
     exit_by_signal();
