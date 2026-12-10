@@ -553,7 +553,7 @@ BSTR bstr_from_ascii_num(const char *buf, LCID lcid)
 }
 
 /* Dereference VT_BYREF and VT_DISPATCH (up to a bounded depth) for VarAdd/VarCmp/etc. */
-HRESULT variant_resolve(const VARIANT *src, VARIANT *out, LCID lcid = 0x409, bool keep_reserved = false)
+HRESULT variant_resolve(const VARIANT *src, VARIANT *out, LCID lcid = 0x409)
 {
     if (!src || !out) return E_INVALIDARG;
     tt_VariantInit(out);
@@ -562,8 +562,6 @@ HRESULT variant_resolve(const VARIANT *src, VARIANT *out, LCID lcid = 0x409, boo
     /* Nor a by-ref operand: Windows does not dereference here but fails (vartest.c VarSub/VarAdd/... matrices: every
      * extra flag is DISP_E_BADVARTYPE, an array DISP_E_TYPEMISMATCH). */
     if (src->vt & VT_ARRAY) return DISP_E_TYPEMISMATCH;   /* wins over every other flag */
-    /* VarCmp alone gives VT_RESERVED on an operand a meaning; its callers get the operand as it is (not owned) */
-    if (keep_reserved && (src->vt & VT_RESERVED) && !(src->vt & (VT_BYREF | VT_VECTOR))) { *out = *src; return S_OK; }
     if ((src->vt & VT_BYREF) || !tt_oa_vt_valid(src->vt)) return DISP_E_BADVARTYPE;
     /* type only: no operator reads these values, and Windows fails by type without touching the pointer
      * (vartest.c test_VarMod passes VT_UNKNOWN/VT_RECORD with a number in the union) */
@@ -2833,35 +2831,69 @@ static WINAPI HRESULT tt_VarXor(VARIANT *l, VARIANT *r, VARIANT *o) { return var
 static WINAPI HRESULT tt_VarEqv(VARIANT *l, VARIANT *r, VARIANT *o) { return var_bit_op(l, r, o, BIT_EQV); }
 static WINAPI HRESULT tt_VarImp(VARIANT *l, VARIANT *r, VARIANT *o) { return var_bit_op(l, r, o, BIT_IMP); }
 
+/* BSTR against a non-BSTR operand, the BSTR seen as the left one (Windows, vartest.c test_VarCmp): without
+ * VT_RESERVED the string is greater and is never read; VT_RESERVED on the string alone compares as strings; on
+ * the other operand (or both) a numeric string compares as a number (both: only its sign counts).
+ * Returns VARCMP_NULL when the caller has to compare `*num` numerically. */
+static HRESULT var_cmp_bstr_other(const VARIANT *bv, const VARIANT *ov, LCID lcid, ULONG flags, double *num)
+{
+    BSTR b = bv->bstrVal;
+    if ((ov->vt & VT_TYPEMASK) == VT_EMPTY) return (!b || !*b) ? VARCMP_EQ : VARCMP_GT;
+    bool bres = (bv->vt & VT_RESERVED) != 0, ores = (ov->vt & VT_RESERVED) != 0;
+    if (!bres && !ores) return VARCMP_GT;
+    if (bres && !ores) {
+        VARIANT o = *ov, s;
+        o.vt &= VT_TYPEMASK;
+        tt_VariantInit(&s);
+        HRESULT hr = tt_VariantChangeTypeEx(&s, &o, lcid, 0, VT_BSTR);
+        if (hr < 0) return hr;
+        auto vbcmp = oa_api<HRESULT (WINAPI *)(BSTR, BSTR, LCID, ULONG)>("oleaut32", "VarBstrCmp");
+        hr = vbcmp ? vbcmp(b, s.bstrVal, lcid, flags) : VARCMP_EQ;
+        tt_VariantClear(&s);
+        return hr;
+    }
+    if (!b || !*b) return VARCMP_GT;
+    VARIANT t = *bv;
+    t.vt = VT_BSTR;
+    if (var_to_r8(&t, num, lcid) != S_OK) return VARCMP_GT;
+    if (bres) return *num >= 0 ? VARCMP_GT : VARCMP_LT;
+    return VARCMP_NULL;
+}
+
 static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid, ULONG dwFlags)
 {
     if (!pvarLeft || !pvarRight) return E_INVALIDARG;
-    VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l, lcid, true);
-    if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r, lcid, true);
-    if (hr < 0) { tt_VariantClear(&l); return hr; }
+    /* Windows takes plain values only (VT_RESERVED aside), the left one up to VT_INT, the right one up to VT_I8,
+     * and refuses the types below; operands are read in place, never copied. */
+    VARTYPE lvt = pvarLeft->vt & VT_TYPEMASK, rvt = pvarRight->vt & VT_TYPEMASK;
+    if (((pvarLeft->vt | pvarRight->vt) & ~VT_TYPEMASK & ~VT_RESERVED) || lvt > VT_INT || rvt > VT_I8)
+        return DISP_E_BADVARTYPE;
+    const uint32_t refused = 1u << VT_I1 | 1u << VT_UI2 | 1u << VT_UI4 | 1u << VT_UI8 | 1u << VT_DISPATCH |
+                             1u << VT_VARIANT | 1u << VT_UNKNOWN | 1u << 15;
+    uint32_t xmask = 1u << lvt | 1u << rvt;
+    if (rvt == VT_INT || (xmask & refused)) return DISP_E_TYPEMISMATCH;
+    if (xmask == 1u << VT_ERROR) return VARCMP_EQ;
+    if (xmask & 1u << VT_ERROR) return DISP_E_TYPEMISMATCH;
+    if (xmask & 1u << VT_NULL) return VARCMP_NULL;
 
+    VARIANT l = *pvarLeft, r = *pvarRight;   /* shallow: nothing below owns or frees operand data */
+    l.vt = lvt; r.vt = rvt;
     HRESULT res = DISP_E_TYPEMISMATCH;
-    if (l.vt == VT_NULL || r.vt == VT_NULL) {
-        res = VARCMP_NULL;
-    } else if (l.vt == VT_EMPTY && r.vt == VT_EMPTY) {
+    if (lvt == VT_EMPTY && rvt == VT_EMPTY) {
         res = VARCMP_EQ;
-    } else if (l.vt == VT_BSTR && r.vt == VT_BSTR) {
+    } else if (lvt == VT_BSTR && rvt == VT_BSTR) {
         auto vbcmp = oa_api<HRESULT (WINAPI *)(BSTR, BSTR, LCID, ULONG)>("oleaut32", "VarBstrCmp");
         res = vbcmp ? vbcmp(l.bstrVal, r.bstrVal, lcid, dwFlags) : VARCMP_EQ;
-    } else if ((l.vt == VT_BSTR && r.vt == VT_EMPTY) || (l.vt == VT_EMPTY && r.vt == VT_BSTR)) {
-        auto vbcmp = oa_api<HRESULT (WINAPI *)(BSTR, BSTR, LCID, ULONG)>("oleaut32", "VarBstrCmp");
-        BSTR empty = nullptr;
-        res = vbcmp ? vbcmp(l.vt == VT_BSTR ? l.bstrVal : empty, r.vt == VT_BSTR ? r.bstrVal : empty, lcid, dwFlags) : VARCMP_EQ;
-    } else if (l.vt == VT_BSTR || r.vt == VT_BSTR) {
-        /* Try numeric comparison first using caller's lcid; otherwise strings > numbers */
-        double dl = 0.0, dr = 0.0;
-        if (var_to_r8(&l, &dl, lcid) == S_OK && var_to_r8(&r, &dr, lcid) == S_OK) {
-            res = dl < dr ? VARCMP_LT : (dl > dr ? VARCMP_GT : VARCMP_EQ);
-        } else {
-            res = (l.vt == VT_BSTR) ? VARCMP_GT : VARCMP_LT;
+    } else if (lvt == VT_BSTR || rvt == VT_BSTR) {
+        bool swap = lvt != VT_BSTR;
+        double num = 0.0, other = 0.0;
+        res = var_cmp_bstr_other(swap ? pvarRight : pvarLeft, swap ? pvarLeft : pvarRight, lcid, dwFlags, &num);
+        if (res == VARCMP_NULL) {
+            res = var_to_r8(swap ? &l : &r, &other, lcid);
+            if (res == S_OK) res = num < other ? VARCMP_LT : (num > other ? VARCMP_GT : VARCMP_EQ);
         }
+        if (swap && res == VARCMP_GT) res = VARCMP_LT;
+        else if (swap && res == VARCMP_LT) res = VARCMP_GT;
     } else if (l.vt == VT_DECIMAL || r.vt == VT_DECIMAL) {
         DECIMAL_ dl, dr;
         if (var_to_dec(&l, &dl) == S_OK && var_to_dec(&r, &dr) == S_OK) res = tt_VarDecCmp(&dl, &dr);
@@ -2893,7 +2925,6 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
             res = dl < dr ? VARCMP_LT : (dl > dr ? VARCMP_GT : VARCMP_EQ);
     }
 
-    tt_VariantClear(&l); tt_VariantClear(&r);
     return res;
 }
 
