@@ -553,12 +553,24 @@ void xmlnode_unlink(XmlNode *n) {
     n->nextSibling = nullptr;
 }
 
+static BYTE kEmptyXmlNsByte[1] = { 0 };
+
 static void sync_attr_pub(XmlNode::OwnedAttr *a) {
     a->prefixWs = make_xml_string_view(a->prefixStr);
     a->localNameWs = make_xml_string_view(a->localNameStr);
-    a->nsWs = make_xml_string_view(a->nsStr);
     a->pub.prefix = &a->prefixWs;
     a->pub.localName = &a->localNameWs;
+    if (a->pub.isXmlNs) {
+        /* WWSAPI exposes the declared namespace URI in attr->ns and an empty UTF-8 text in attr->value */
+        a->nsWs = make_xml_string_view(a->valStr);
+        if (!a->nsWs.bytes) a->nsWs.bytes = kEmptyXmlNsByte;
+        a->pub.ns = &a->nsWs;
+        a->valText.text.textType = WS_XML_TEXT_TYPE_UTF8;
+        a->valText.value = { 0, nullptr, nullptr, 0 };
+        a->pub.value = &a->valText.text;
+        return;
+    }
+    a->nsWs = make_xml_string_view(a->nsStr);
     a->pub.ns = &a->nsWs;
     if (a->customText) {
         if (a->customText->textType == WS_XML_TEXT_TYPE_BASE64) {
@@ -589,6 +601,7 @@ void xmlnode_sync_pub(XmlNode *n) {
         n->prefixWs = make_xml_string_view(n->prefixStr);
         n->localNameWs = make_xml_string_view(n->localNameStr);
         n->nsWs = make_xml_string_view(n->nsStr);
+        if (!n->nsWs.bytes) n->nsWs.bytes = kEmptyXmlNsByte;
         n->pub.elem.prefix = &n->prefixWs;
         n->pub.elem.localName = &n->localNameWs;
         n->pub.elem.ns = &n->nsWs;
@@ -4430,10 +4443,15 @@ HRESULT WINAPI WsWriteNode(WS_XML_WRITER *writer, const WS_XML_NODE *node, WS_ER
                     const WS_XML_ATTRIBUTE *a = e->attributes[i];
                     if (!probe_read_t(a)) return E_INVALIDARG;
                     if (a->isXmlNs) {
-                        if (a->value && !probe_ws_xml_text(a->value)) return E_INVALIDARG;
-                        std::string val = a->value ? xml_text_to_utf8(a->value) : std::string();
-                        WS_XML_STRING valWs = make_xml_string_view(val);
-                        hr = WsWriteXmlnsAttribute(writer, a->prefix, &valWs, a->singleQuote, error);
+                        if (a->ns) {
+                            if (!probe_xml_string(a->ns)) return E_INVALIDARG;
+                            hr = WsWriteXmlnsAttribute(writer, a->prefix, a->ns, a->singleQuote, error);
+                        } else {
+                            if (a->value && !probe_ws_xml_text(a->value)) return E_INVALIDARG;
+                            std::string val = a->value ? xml_text_to_utf8(a->value) : std::string();
+                            WS_XML_STRING valWs = make_xml_string_view(val);
+                            hr = WsWriteXmlnsAttribute(writer, a->prefix, &valWs, a->singleQuote, error);
+                        }
                     } else {
                         hr = WsWriteStartAttribute(writer, a->prefix, a->localName, a->ns, a->singleQuote, error);
                         if (SUCCEEDED(hr) && a->value) hr = WsWriteText(writer, a->value, error);
@@ -4942,7 +4960,7 @@ HRESULT xml_read_fault_internal(WS_XML_READER *reader, WS_ENVELOPE_VERSION envVe
             }
             if (FAILED(hr)) return hr;
         }
-        return S_OK;
+        return fault->code ? S_OK : WS_E_INVALID_FORMAT;
     }
 
     /* SOAP 1.2 Fault: Code, Reason, [Node], [Role], [Detail] */
@@ -5060,7 +5078,7 @@ HRESULT xml_read_fault_internal(WS_XML_READER *reader, WS_ENVELOPE_VERSION envVe
         memcpy(fault->reasons, reasons.data(), sz);
         fault->reasonCount = (ULONG)reasons.size();
     }
-    return S_OK;
+    return fault->code ? S_OK : WS_E_INVALID_FORMAT;
 }
 
 HRESULT xml_write_fault_internal(WS_XML_WRITER *writer, WS_ENVELOPE_VERSION envVer,

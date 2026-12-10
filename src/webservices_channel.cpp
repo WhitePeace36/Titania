@@ -905,7 +905,26 @@ HRESULT WINAPI WsWriteBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bo
     if (!valid_message(message) || !probe_read_t(bodyDescription)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_WRITING || !message->bodyWriter)
         return WS_E_INVALID_OPERATION;
-    return WsWriteElement(message->bodyWriter, bodyDescription, writeOption, value, valueSize, error);
+    WS_ELEMENT_DESCRIPTION localDesc = *bodyDescription;
+    WS_FAULT_DESCRIPTION faultDesc{};
+    static const BYTE kFaultName[] = "Fault";
+    WS_XML_STRING faultNameWs{ 5, (BYTE *)kFaultName, nullptr, 0 };
+    static const BYTE kSoap11Ns[] = "http://schemas.xmlsoap.org/soap/envelope/";
+    static const BYTE kSoap12Ns[] = "http://www.w3.org/2003/05/soap-envelope";
+    WS_XML_STRING soapNsWs{};
+    if (localDesc.type == WS_FAULT_TYPE) {
+        if (!localDesc.typeDescription) {
+            faultDesc.envelopeVersion = message->envelopeVersion;
+            localDesc.typeDescription = &faultDesc;
+        }
+        if (!localDesc.elementLocalName) localDesc.elementLocalName = &faultNameWs;
+        if (!localDesc.elementNs) {
+            const BYTE *ns = (message->envelopeVersion == WS_ENVELOPE_VERSION_SOAP_1_1) ? kSoap11Ns : kSoap12Ns;
+            soapNsWs = { (ULONG)strlen((const char *)ns), (BYTE *)ns, nullptr, 0 };
+            localDesc.elementNs = &soapNsWs;
+        }
+    }
+    return WsWriteElement(message->bodyWriter, &localDesc, writeOption, value, valueSize, error);
 }
 
 HRESULT WINAPI WsFlushBody(WS_MESSAGE *message, ULONG minSize, const WS_ASYNC_CONTEXT *asyncContext,
@@ -1005,7 +1024,13 @@ HRESULT WINAPI WsReadBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bod
     if (!valid_message(message) || !probe_read_t(bodyDescription)) return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_READING || !message->bodyReader)
         return WS_E_INVALID_OPERATION;
-    return WsReadElement(message->bodyReader, bodyDescription, readOption,
+    WS_ELEMENT_DESCRIPTION localDesc = *bodyDescription;
+    WS_FAULT_DESCRIPTION faultDesc{};
+    if (localDesc.type == WS_FAULT_TYPE && !localDesc.typeDescription) {
+        faultDesc.envelopeVersion = message->envelopeVersion;
+        localDesc.typeDescription = &faultDesc;
+    }
+    return WsReadElement(message->bodyReader, &localDesc, readOption,
                          heap ? heap : message->heap, value, valueSize, error);
 }
 
