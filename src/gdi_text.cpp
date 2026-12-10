@@ -1040,7 +1040,8 @@ static bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index)
 static WINAPI BOOL tt_GdiRealizationInfo(HDC h, DWORD *info)
 {
     DWORD flags, id; int face;
-    if (!info || !realization(h, &flags, &id, &face)) return FALSE;
+    NTSTATUS st = 0;
+    if (!info || !tt_probe_write_range(info, 3 * sizeof(DWORD), &st) || !realization(h, &flags, &id, &face)) return FALSE;
     const DWORD out[3] = { flags, 1, id };   /* (the second: a cache number) */
     memcpy(info, out, sizeof out);
     return TRUE;
@@ -1048,9 +1049,10 @@ static WINAPI BOOL tt_GdiRealizationInfo(HDC h, DWORD *info)
 static WINAPI BOOL tt_GetFontRealizationInfo(HDC h, void *info)
 {
     struct { DWORD size, flags, cache_num, instance_id, file_count; WORD face_index, simulations; } out = {};
-    if (!info) return FALSE;
-    memcpy(&out.size, info, sizeof out.size);
+    NTSTATUS st = 0;
+    if (!info || !tt_probe_read_val((const DWORD *)info, &out.size, &st)) return FALSE;
     if (out.size != 16 && out.size != 24) return FALSE;
+    if (!tt_probe_write_range(info, out.size, &st)) return FALSE;
     int face;
     if (!realization(h, &out.flags, &out.instance_id, &face)) return FALSE;
     out.cache_num = 1; out.file_count = 1; out.face_index = (WORD)face;
@@ -1067,6 +1069,9 @@ static ft_file *instance_file(DWORD id)
 /* a font's file: its time, size and path (a font in memory has no path) */
 static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, SIZE_T *needed)
 {
+    NTSTATUS pst = 0;
+    if (needed && !tt_probe_write_range(needed, sizeof *needed, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (info && size && !tt_probe_write_range(info, size, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (needed) *needed = 0;
     std::string path;
     struct { uint64_t time, size; } out = {};

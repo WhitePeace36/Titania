@@ -3477,7 +3477,7 @@ static WINAPI NTSTATUS tt_NtUserBuildHwndList(HANDLE desktop, HWND parent, BOOLE
         W32_FN2(BOOL, "user32", GetUserObjectInformationW, HANDLE, int, void *, DWORD, DWORD *);
         if (!p_GetUserObjectInformationW ||
             !p_GetUserObjectInformationW(desktop, 3 /* UOI_TYPE */, type, sizeof(type), &uoi_need) ||
-            std::u16string((const char16_t *)type) != u"Desktop")
+            uoi_need != sizeof(u"Desktop") || memcmp(type, u"Desktop", sizeof(u"Desktop")) != 0)
             return W32_ST_INVALID_HANDLE;
     }
 

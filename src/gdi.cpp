@@ -16,7 +16,8 @@ static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 void gdi_lock(void) { pthread_mutex_lock(&lock); }
 void gdi_unlock(void) { pthread_mutex_unlock(&lock); }
 
-/* Windows GDI_HANDLE_ENTRY (PEB->GdiSharedHandleTable->Handles[0x10000]): 24 bytes on x64 and i386 */
+/* Windows GDI_HANDLE_ENTRY (PEB->GdiSharedHandleTable->Handles[0x10000]):
+ * 24 bytes on x64 and WOW64 i386 (64-bit win32k shared table; native 32-bit Windows uses 16 bytes) */
 struct gdi_handle_entry_ {
     alignas(8) uint64_t Object;
     uint16_t ProcessId;
@@ -39,7 +40,7 @@ static pthread_once_t gdi_shared_once = PTHREAD_ONCE_INIT;
 static void init_gdi_shared_table(void)
 {
     void *p = tt_vm_mmap_user((size_t)GDI_MAX_HANDLES * sizeof(gdi_handle_entry_),
-                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p && p != MAP_FAILED) gdi_shared_entries = (gdi_handle_entry_ *)p;
 }
 extern "C" void *tt_gdi_shared_table_init(void)
@@ -48,7 +49,7 @@ extern "C" void *tt_gdi_shared_table_init(void)
     return gdi_shared_entries;
 }
 
-static uint8_t ntgdi_ext_type(int type)
+uint8_t tt_gdi::ntgdi_ext_type(int type)
 {
     switch (type) {
     case G_DC:          return 0x01; /* NTGDI_OBJ_DC */
@@ -100,7 +101,8 @@ HGDIOBJ gdi_add(gdi_obj *o)
     o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
     if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
         gdi_handle_entry_ &e = shared[i];
-        e.Object = (uint64_t)(uintptr_t)o;
+        /* Synthetic kernel-range token: never expose raw host C++ heap pointers to guest memory */
+        e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)o->handle;
         e.ProcessId = o->stock ? 0 : (uint16_t)getpid();
         e.LockCount = 0;
         e.Unique = unique;
@@ -1120,7 +1122,7 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
     if (!o) return FALSE;
     if (o->stock) return TRUE;
     if (o->type == G_DC || o->type == G_MEMDC) return FALSE;
-    tt_mf_object_deleted(h);
+    tt_mf_object_deleted(o->handle);
     if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
     destroy(o);
     return TRUE;

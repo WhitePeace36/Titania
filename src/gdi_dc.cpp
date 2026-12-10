@@ -770,6 +770,7 @@ static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
     gdi_dc *dc = gdi_get_dc(h);
     gdi_obj *o = gdi_get(obj);
     if (!dc || !o) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    obj = o->handle;
     if (dc->mf) tt_mf_select(dc, obj, o);
     HGDIOBJ *slot = nullptr;
     switch (o->type) {
@@ -816,6 +817,7 @@ static WINAPI HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)
     gdi_dc *dc = gdi_get_dc(h);
     gdi_obj *p = gdi_get(pal, G_PAL);
     if (!dc || !p) return nullptr;
+    pal = p->handle;
     if (dc->mf) tt_mf_select(dc, pal, p);
     HGDIOBJ old = dc->s.palette;
     p->selected++; dc->s.palette = pal; deselect(gdi_get(old));

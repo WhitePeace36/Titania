@@ -201,17 +201,6 @@ struct METAFILEPICT_GDI_ {
 };
 static_assert(sizeof(METAFILEPICT_GDI_) == (TT_64 ? 24 : 16), "METAFILEPICT ABI size");
 
-struct GDI_TABLE_ENTRY_ {
-    void *KernelData;
-    WORD  ProcessId;
-    WORD  Count;
-    WORD  Upper;
-    BYTE  Type;
-    BYTE  Flags;
-    void *UserData;
-};
-static_assert(sizeof(GDI_TABLE_ENTRY_) == (TT_64 ? 24 : 16), "GDI_TABLE_ENTRY ABI size");
-
 struct PALETTEENTRY_GDI_ {
     BYTE peRed;
     BYTE peGreen;
@@ -220,7 +209,6 @@ struct PALETTEENTRY_GDI_ {
 };
 static_assert(sizeof(PALETTEENTRY_GDI_) == 4, "PALETTEENTRY size");
 
-constexpr size_t GDI_QUERY_TABLE_SLOTS_ = 4096u;
 constexpr size_t MAX_DIBV5_BYTES_       = 64u * 1024u * 1024u;
 constexpr size_t MAX_SIDE_MAP_PRUNE_    = 64u;
 constexpr size_t MAX_DD_ATTACHED_       = 256u;
@@ -326,8 +314,6 @@ int      g_pstack_connected = 0;
 uint32_t g_pstack_connect_seq = 0;
 HINSTANCE g_gdi32_dll_hinst = nullptr;
 bool      g_gdi32_dll_attached = false;
-
-GDI_TABLE_ENTRY_ *g_query_table_mem = nullptr;
 
 /* ---- Custom object destructors (always run outside g_ddi_local_lock) ---- */
 void destroy_dd_km_obj(void *p)
@@ -2828,22 +2814,18 @@ static WINAPI HGDIOBJ tt_GdiFixUpHandle(HGDIOBJ hobj)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    uint64_t hi = (uint64_t)(uintptr_t)hobj >> 32;
-    if (hi != 0u && hi != 0xFFFFFFFFu) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return nullptr;
-    }
     gdi_guard g;
     if (gdi_obj *exact = gdi_get(hobj)) return exact->handle;
-    /* Reconstruct full handle ONLY when generation byte is 0 (truncated 20-bit slot handle);
+    /* Reconstruct full handle ONLY when generation byte is 0 (index + optional ExtType/StockFlag);
      * a non-zero generation that failed gdi_get() is a stale/deleted handle and must be rejected. */
     uint32_t v = (uint32_t)(uintptr_t)hobj;
     if ((v >> 24) == 0u) {
-        uint32_t idx = v & 0xFFFFFu;
-        uint32_t req_type = (v >> 20) & 0xFu;
+        uint32_t idx = v & 0xFFFFu;
+        uint32_t req_ext = (v >> 16) & 0x7Fu;
+        bool req_stock = ((v >> 23) & 1u) != 0u;
         if (idx > 0u && idx < table.size() && table[idx] != nullptr) {
             gdi_obj *o = table[idx];
-            if (req_type == 0u || req_type == (uint32_t)(o->type & 0xF)) {
+            if ((req_ext == 0u || req_ext == ntgdi_ext_type(o->type)) && (!req_stock || o->stock)) {
                 return o->handle;
             }
         }
@@ -2941,78 +2923,11 @@ static WINAPI BOOL tt_GdiHandleBeingTracked(HGDIOBJ hobj)
     return TRUE;
 }
 
-/* GdiQueryTable (@0) — guest-accessible GDI_TABLE_ENTRY array (zero raw host pointers leaked) */
+/* GdiQueryTable (@0) — returns PEB->GdiSharedHandleTable (24-byte GDICELL64 entries on x64 and WOW64 i386) */
 static WINAPI void *tt_GdiQueryTable(void)
 {
     ensure_stock();
-    GDI_TABLE_ENTRY_ *tbl = __atomic_load_n(&g_query_table_mem, __ATOMIC_ACQUIRE);
-    if (!tbl) {
-        typedef void *(WINAPI *va_t)(void *, SIZE_T, DWORD, DWORD);
-        typedef BOOL (WINAPI *vf_t)(void *, SIZE_T, DWORD);
-        static void *s_va, *s_vf;
-        auto pVa = cached_fn<va_t>(&s_va, "kernel32", "VirtualAlloc");
-        auto pVf = cached_fn<vf_t>(&s_vf, "kernel32", "VirtualFree");
-        if (!pVa) {
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return nullptr;
-        }
-        SIZE_T bytes = GDI_QUERY_TABLE_SLOTS_ * sizeof(GDI_TABLE_ENTRY_);
-        auto *fresh = (GDI_TABLE_ENTRY_ *)pVa(nullptr, bytes, 0x3000u /* MEM_COMMIT|MEM_RESERVE */, 0x04u /* PAGE_READWRITE */);
-        if (!fresh) return nullptr;
-        GDI_TABLE_ENTRY_ *expected = nullptr;
-        if (!__atomic_compare_exchange_n(&g_query_table_mem, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            if (pVf) pVf(fresh, 0, 0x8000u /* MEM_RELEASE */);
-            tbl = expected;
-        } else {
-            tbl = fresh;
-        }
-    }
-
-    typedef DWORD (WINAPI *gpid_t)(void);
-    static void *s_pid;
-    auto pPid = cached_fn<gpid_t>(&s_pid, "kernel32", "GetCurrentProcessId");
-    WORD pid = (WORD)(pPid ? pPid() : 1u);
-
-    struct slot_snap {
-        uint32_t idx;
-        uintptr_t handle;
-        BYTE type;
-        BYTE flags;
-    };
-    std::vector<slot_snap> snaps;
-    {
-        gdi_guard g;
-        size_t limit = std::min(table.size(), GDI_QUERY_TABLE_SLOTS_);
-        snaps.reserve(limit);
-        for (size_t i = 1; i < limit; i++) {
-            if (gdi_obj *o = table[i]) {
-                snaps.push_back({ (uint32_t)i, (uintptr_t)o->handle, (BYTE)(o->type & 0xFF), (BYTE)(o->stock ? 1u : 0u) });
-            }
-        }
-    }
-    {
-        tt::ScopedLock l(g_ddi_local_lock);
-        /* Update live slots in-place and zero only inactive indices (no transient blanking window) */
-        size_t s_i = 0;
-        for (size_t idx = 0; idx < GDI_QUERY_TABLE_SLOTS_; idx++) {
-            if (s_i < snaps.size() && snaps[s_i].idx == idx) {
-                const auto &s = snaps[s_i++];
-                GDI_TABLE_ENTRY_ entry = {};
-                /* Synthetic non-null token (handle value) — never exposes host heap pointer */
-                entry.KernelData = (void *)s.handle;
-                entry.ProcessId = pid;
-                entry.Count = 1u;
-                entry.Upper = (WORD)((s.handle >> 16) & 0xFFFFu);
-                entry.Type = s.type;
-                entry.Flags = s.flags;
-                entry.UserData = nullptr;
-                tbl[idx] = entry;
-            } else if (tbl[idx].KernelData != nullptr || tbl[idx].Type != 0u) {
-                memset(&tbl[idx], 0, sizeof(GDI_TABLE_ENTRY_));
-            }
-        }
-    }
-    return tbl;
+    return tt_gdi_shared_table_init();
 }
 
 /* GdiSetAttrs (@4) */

@@ -24,6 +24,8 @@ struct gdi_print {
     gdi_bitmap *idle = nullptr;   /* the DC's own 1x1 surface between pages: drawing there touches no shared bitmap */
 };
 
+extern "C" void *tt_gdi_shared_table_init(void);
+
 namespace tt_gdi {
 typedef struct { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; } LOGPEN_;
 typedef struct { UINT lbStyle; COLORREF lbColor; ULONG_PTR lbHatch; } LOGBRUSH_;
@@ -101,6 +103,7 @@ src_info dib_source(gdi_dc *dc, const gdi_bitmap *view);
 WINAPI UINT tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out);
 WINAPI UINT tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in);
 WINAPI int tt_SelectClipRgn(HDC h, HGDIOBJ rgn);
+uint8_t ntgdi_ext_type(int type);
 extern std::vector<gdi_obj *> table;
 } // namespace tt_gdi
 using namespace tt_gdi;
