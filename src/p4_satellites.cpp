@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -1174,7 +1175,13 @@ struct MimeBodyImpl final : IMimeBody_sat {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> data_;
     std::vector<std::pair<std::string, std::string>> headers_;
-    IStream_sat *src_stream_ = nullptr;
+    std::shared_ptr<std::pair<IStream_sat *, bool>> src_stream_;
+    static std::shared_ptr<std::pair<IStream_sat *, bool>> adopt_stream(IStream_sat *s) {
+        if (!s) return nullptr;
+        return std::shared_ptr<std::pair<IStream_sat *, bool>>(
+            new std::pair<IStream_sat *, bool>(s, true),
+            [](std::pair<IStream_sat *, bool> *p) { if (p) { if (p->first) p->first->Release(); delete p; } });
+    }
     std::string pri_type_, sub_type_, cte_str_;
     DWORD encoding_ = 4; /* IET_7BIT */
     HANDLE charset_ = nullptr;
@@ -1184,7 +1191,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     bool dirty_ = false;
     bool has_data_ = false;
     ~MimeBodyImpl() {
-        if (src_stream_) src_stream_->Release();
+        src_stream_.reset();
         pthread_mutex_destroy(&mu_);
     }
     static std::string trim_ws(const std::string &s) {
@@ -1333,13 +1340,13 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return S_OK;
     }
     HRESULT WINAPI InitNew() override {
-        IStream_sat *old = nullptr;
+        std::shared_ptr<std::pair<IStream_sat *, bool>> old;
         pthread_mutex_lock(&mu_);
         data_.clear(); headers_.clear(); pri_type_.clear(); sub_type_.clear(); cte_str_.clear();
-        old = src_stream_; src_stream_ = nullptr;
+        old = std::move(src_stream_);
         encoding_ = 4; /* IET_7BIT */ dirty_ = false; has_data_ = false;
         pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
+        old.reset();
         return S_OK;
     }
     HRESULT WINAPI GetPropInfo(LPCSTR, void *) override { return E_NOTIMPL; }
@@ -1516,17 +1523,17 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI GetData(DWORD ietEncoding, IStream_sat **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
-        IStream_sat *src = nullptr;
+        std::shared_ptr<std::pair<IStream_sat *, bool>> src_hold;
         std::vector<uint8_t> raw;
         DWORD cur_enc = 4;
         bool hd = false;
         pthread_mutex_lock(&mu_);
-        src = src_stream_;
-        if (src) src->AddRef();
+        src_hold = src_stream_;
         raw = data_;
         cur_enc = encoding_;
         hd = has_data_;
         pthread_mutex_unlock(&mu_);
+        IStream_sat *src = src_hold ? src_hold->first : nullptr;
         if (!hd && !src) return MIME_E_NO_DATA_;
         if (src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
             STATSTG_SAT st{};
@@ -1535,7 +1542,6 @@ struct MimeBodyImpl final : IMimeBody_sat {
             ULONGLONG end_pos = 0;
             if (SUCCEEDED(src->Seek(0, 2 /* STREAM_SEEK_END */, &end_pos)) && sz == 0) sz = end_pos;
             auto *sub = new (std::nothrow) MimeSubStreamImpl(src, sz);
-            src->Release();
             if (!sub) return E_OUTOFMEMORY;
             *pp = sub;
             return S_OK;
@@ -1550,12 +1556,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
                 HRESULT hr = src->Read(buf, sizeof(buf), &got);
                 if (got > sizeof(buf)) got = sizeof(buf);
                 if (got > 0) {
-                    if (raw.size() + got > MAX_SAT_STREAM_BYTES) { src->Release(); return (HRESULT)0x80030070; }
+                    if (raw.size() + got > MAX_SAT_STREAM_BYTES) return (HRESULT)0x80030070;
                     raw.insert(raw.end(), buf, buf + got);
                 }
                 if (FAILED(hr) || got == 0) break;
             }
-            src->Release();
         }
         std::vector<uint8_t> decoded;
         if (cur_enc == 1 /* IET_BASE64 */) decoded = mime_decode_base64(raw.data(), raw.size());
@@ -1585,31 +1590,31 @@ struct MimeBodyImpl final : IMimeBody_sat {
             if (!tt_safe_strnlen(pszSubType, 1, 256, &len)) return E_INVALIDARG;
             sub.assign(pszSubType, len);
         }
-        IStream_sat *new_stm = nullptr;
+        std::shared_ptr<std::pair<IStream_sat *, bool>> new_stm;
         if (*piid == IID_IStream_) {
             auto *s = static_cast<IStream_sat *>(pvObject);
             if (!sat_stream_vtable_ok(s, 5)) return E_INVALIDARG;
             s->AddRef();
-            new_stm = s;
+            new_stm = adopt_stream(s);
         }
-        IStream_sat *old_stm = nullptr;
+        std::shared_ptr<std::pair<IStream_sat *, bool>> old_stm;
         pthread_mutex_lock(&mu_);
         encoding_ = ietEncoding;
         if (pszPriType) pri_type_ = std::move(pri);
         if (pszSubType) sub_type_ = std::move(sub);
-        old_stm = src_stream_;
-        src_stream_ = new_stm;
+        old_stm = std::move(src_stream_);
+        src_stream_ = std::move(new_stm);
         data_.clear();
         has_data_ = true;
         dirty_ = true;
         pthread_mutex_unlock(&mu_);
-        if (old_stm) old_stm->Release();
+        old_stm.reset();
         return S_OK;
     }
     HRESULT WINAPI EmptyData() override {
-        IStream_sat *old = nullptr;
-        pthread_mutex_lock(&mu_); data_.clear(); old = src_stream_; src_stream_ = nullptr; has_data_ = false; pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
+        std::shared_ptr<std::pair<IStream_sat *, bool>> old;
+        pthread_mutex_lock(&mu_); data_.clear(); old = std::move(src_stream_); has_data_ = false; pthread_mutex_unlock(&mu_);
+        old.reset();
         return S_OK;
     }
     HRESULT WINAPI CopyTo(void *) override { return S_OK; }
@@ -1692,16 +1697,21 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> raw_;
-    std::vector<MimeBodyImpl *> bodies_;
+    using BodyHold = std::shared_ptr<MimeBodyImpl>;
+    static BodyHold adopt_body(MimeBodyImpl *b) {
+        if (!b) return nullptr;
+        return BodyHold(b, [](MimeBodyImpl *p) { if (p) p->Release(); });
+    }
+    std::vector<BodyHold> bodies_;
     bool dirty_ = false;
     ~MimeMessageImpl() {
-        for (auto *b : bodies_) if (b) b->Release();
+        bodies_.clear();
         pthread_mutex_destroy(&mu_);
     }
-    MimeBodyImpl *find_body_locked(HANDLE h) const {
+    BodyHold find_body_locked(HANDLE h) const {
         if (bodies_.empty()) return nullptr;
         if (h == (HANDLE)(intptr_t)-1 /* HBODY_ROOT */) return bodies_[0];
-        for (auto *b : bodies_) if (b && b->handle_ == h) return b;
+        for (const auto &b : bodies_) if (b && b->handle_ == h) return b;
         return nullptr;
     }
     static size_t find_hdr_end(const std::string &s, size_t start, size_t end, size_t *body_start) {
@@ -1715,7 +1725,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         }
         *body_start = end; return end;
     }
-    void parse_message_bodies(const std::vector<uint8_t> &raw, std::vector<MimeBodyImpl *> &out) {
+    void parse_message_bodies(const std::vector<uint8_t> &raw, std::vector<BodyHold> &out) {
         std::string text((const char *)raw.data(), raw.size());
         size_t bstart = 0;
         size_t hend = find_hdr_end(text, 0, text.size(), &bstart);
@@ -1729,8 +1739,8 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             root->data_.assign(raw.begin() + (ptrdiff_t)bstart, raw.end());
             root->has_data_ = true;
         }
-        out.push_back(root);
         std::string boundary = root->find_boundary_locked();
+        out.push_back(adopt_body(root));
         if (boundary.empty()) return;
         std::string delim = "--" + boundary;
         size_t pos = text.find(delim, bstart);
@@ -1757,7 +1767,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
                 child->data_.assign(raw.begin() + (ptrdiff_t)pbstart, raw.begin() + (ptrdiff_t)body_end);
                 child->has_data_ = true;
             }
-            out.push_back(child);
+            out.push_back(adopt_body(child));
             pos = next;
         }
     }
@@ -1796,7 +1806,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             }
             if (FAILED(hr) || got == 0) break;
         }
-        std::vector<MimeBodyImpl *> parsed, old_bodies;
+        std::vector<BodyHold> parsed, old_bodies;
         parse_message_bodies(loaded, parsed);
         pthread_mutex_lock(&mu_);
         raw_ = std::move(loaded);
@@ -1804,7 +1814,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         bodies_ = std::move(parsed);
         dirty_ = false;
         pthread_mutex_unlock(&mu_);
-        for (auto *b : old_bodies) if (b) b->Release();
+        old_bodies.clear();
         return S_OK;
     }
     HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) override {
@@ -1821,16 +1831,17 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI InitNew() override {
-        std::vector<MimeBodyImpl *> old_bodies;
+        std::vector<BodyHold> old_bodies;
         auto *root = new (std::nothrow) MimeBodyImpl();
         if (root) root->handle_ = (HANDLE)(uintptr_t)1;
+        BodyHold rh = adopt_body(root);
         pthread_mutex_lock(&mu_);
         raw_.clear();
         old_bodies.swap(bodies_);
-        if (root) bodies_.push_back(root);
+        if (rh) bodies_.push_back(std::move(rh));
         dirty_ = false;
         pthread_mutex_unlock(&mu_);
-        for (auto *b : old_bodies) if (b) b->Release();
+        old_bodies.clear();
         return S_OK;
     }
     /* IMimeMessageTree */
@@ -1850,19 +1861,16 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         const GUID *piid = sat_probe_qi(riid, ppv, &err);
         if (!piid) return err;
         *ppv = nullptr;
-        MimeBodyImpl *b = nullptr;
+        BodyHold b;
         pthread_mutex_lock(&mu_);
         if (bodies_.empty()) {
             auto *root = new (std::nothrow) MimeBodyImpl();
-            if (root) { root->handle_ = (HANDLE)(uintptr_t)1; bodies_.push_back(root); }
+            if (root) { root->handle_ = (HANDLE)(uintptr_t)1; bodies_.push_back(adopt_body(root)); }
         }
         b = find_body_locked(hBody);
-        if (b) b->AddRef();
         pthread_mutex_unlock(&mu_);
         if (!b) return MIME_E_NOT_FOUND_;
-        HRESULT hr = b->QueryInterface(*piid, ppv);
-        b->Release();
-        return hr;
+        return b->QueryInterface(*piid, ppv);
     }
     HRESULT WINAPI SaveBody(HANDLE, DWORD, IStream_sat *) override { return E_NOTIMPL; }
     HRESULT WINAPI InsertBody(DWORD, HANDLE, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
@@ -1913,9 +1921,9 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         *ph = nullptr;
         MIME_FINDBODY_ fb{};
         memcpy(&fb, pFind, sizeof(fb));
-        std::vector<MimeBodyImpl *> snap;
+        std::vector<BodyHold> snap;
         pthread_mutex_lock(&mu_);
-        for (size_t i = fb.dwReserved; i < bodies_.size(); i++) { bodies_[i]->AddRef(); snap.push_back(bodies_[i]); }
+        for (size_t i = fb.dwReserved; i < bodies_.size(); i++) snap.push_back(bodies_[i]);
         pthread_mutex_unlock(&mu_);
         HRESULT hr = MIME_E_NOT_FOUND_;
         for (size_t j = 0; j < snap.size(); j++) {
@@ -1927,22 +1935,18 @@ struct MimeMessageImpl final : IMimeMessage_sat {
                 break;
             }
         }
-        for (auto *b : snap) b->Release();
         return hr;
     }
     HRESULT WINAPI ResolveURL(HANDLE, LPCSTR, LPCSTR, DWORD, HANDLE *ph) override { if (ph) *ph = nullptr; return MIME_E_NOT_FOUND_; }
     HRESULT WINAPI ToMultipart(HANDLE, LPCSTR, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetBodyOffsets(HANDLE hBody, BODYOFFSETS_ *p) override {
         if (!p || !tt_mem_writable(p, sizeof(BODYOFFSETS_))) return E_INVALIDARG;
-        MimeBodyImpl *b = nullptr;
+        BodyHold b;
         pthread_mutex_lock(&mu_);
         b = find_body_locked(hBody);
-        if (b) b->AddRef();
         pthread_mutex_unlock(&mu_);
         if (!b) { memset(p, 0, sizeof(*p)); return MIME_E_NO_DATA_; }
-        HRESULT hr = b->GetOffsets(p);
-        b->Release();
-        return hr;
+        return b->GetOffsets(p);
     }
     HRESULT WINAPI GetCharset(HANDLE *ph) override {
         if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
@@ -1952,38 +1956,29 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI SetCharset(HANDLE, DWORD) override { return S_OK; }
     HRESULT WINAPI IsBodyType(HANDLE, DWORD) override { return S_FALSE; }
     HRESULT WINAPI IsContentType(HANDLE hBody, LPCSTR pri, LPCSTR sub) override {
-        MimeBodyImpl *b = nullptr;
+        BodyHold b;
         pthread_mutex_lock(&mu_);
         b = find_body_locked(hBody);
-        if (b) b->AddRef();
         pthread_mutex_unlock(&mu_);
         if (!b) return S_FALSE;
-        HRESULT hr = b->IsContentType(pri, sub);
-        b->Release();
-        return hr;
+        return b->IsContentType(pri, sub);
     }
     HRESULT WINAPI QueryBodyProp(HANDLE, LPCSTR, LPCSTR, BYTE, BYTE) override { return S_FALSE; }
     HRESULT WINAPI GetBodyProp(HANDLE hBody, LPCSTR pszName, DWORD dwFlags, void *pValue) override {
-        MimeBodyImpl *b = nullptr;
+        BodyHold b;
         pthread_mutex_lock(&mu_);
         b = find_body_locked(hBody);
-        if (b) b->AddRef();
         pthread_mutex_unlock(&mu_);
         if (!b) return MIME_E_NOT_FOUND_;
-        HRESULT hr = b->GetProp(pszName, dwFlags, pValue);
-        b->Release();
-        return hr;
+        return b->GetProp(pszName, dwFlags, pValue);
     }
     HRESULT WINAPI SetBodyProp(HANDLE hBody, LPCSTR pszName, DWORD dwFlags, const void *pValue) override {
-        MimeBodyImpl *b = nullptr;
+        BodyHold b;
         pthread_mutex_lock(&mu_);
         b = find_body_locked(hBody);
-        if (b) b->AddRef();
         pthread_mutex_unlock(&mu_);
         if (!b) return MIME_E_NOT_FOUND_;
-        HRESULT hr = b->SetProp(pszName, dwFlags, pValue);
-        b->Release();
-        return hr;
+        return b->SetProp(pszName, dwFlags, pValue);
     }
     HRESULT WINAPI DeleteBodyProp(HANDLE, LPCSTR) override { return MIME_E_NOT_FOUND_; }
     HRESULT WINAPI SetOption(DWORD, const void *) override { return S_OK; }

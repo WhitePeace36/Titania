@@ -6752,7 +6752,8 @@ public:
     {
         HRESULT hr = S_OK;
         if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_ITypeInfo_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (*piid == IID_IUnknown || *piid == IID_ITypeInfo_) {
             AddRef(); *out = static_cast<ITypeInfo *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -7417,7 +7418,8 @@ public:
     {
         HRESULT hr = S_OK;
         if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IEnumVARIANT_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (*piid == IID_IUnknown || *piid == IID_IEnumVARIANT_) {
             AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -8853,7 +8855,8 @@ public:
     {
         HRESULT hr = S_OK;
         if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_ISpEventSink_ || iid == IID_ISpTTSEngineSite_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (*piid == IID_IUnknown || *piid == IID_ISpEventSink_ || *piid == IID_ISpTTSEngineSite_) {
             AddRef(); *out = static_cast<ISpTTSEngineSite_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
