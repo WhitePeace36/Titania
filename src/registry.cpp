@@ -57,7 +57,6 @@ using u16 = std::u16string;
 #define REG_LINK 6
 #define REG_MULTI_SZ 7
 #define REG_QWORD 11
-#define REG_LINK 6
 #define ERROR_UNSUPPORTED_TYPE 1630
 #define ERROR_KEY_DELETED 1018
 #define ERROR_CHILD_MUST_BE_VOLATILE 1021
@@ -862,8 +861,14 @@ void bump(int hive)
 bool same_values(const Key *a, const Key *b)
 {
     if (a->values.size() != b->values.size()) return false;
-    for (auto ia = a->values.begin(), ib = b->values.begin(); ia != a->values.end(); ++ia, ++ib)
-        if (ia->first != ib->first || ia->second.name != ib->second.name || ia->second.type != ib->second.type || ia->second.data != ib->second.data) return false;
+    if (a->values.size() <= 1) {
+        if (a->values.empty()) return true;
+        auto ia = a->values.begin(), ib = b->values.begin();
+        return ia->first == ib->first && ia->second.name == ib->second.name && ia->second.type == ib->second.type && ia->second.data == ib->second.data;
+    }
+    auto oa = in_order(a->values), ob = in_order(b->values);
+    for (size_t i = 0; i < oa.size(); i++)
+        if (oa[i]->name != ob[i]->name || oa[i]->type != ob[i]->type || oa[i]->data != ob[i]->data) return false;
     return true;
 }
 void sync(Key *live, Key *fresh)
@@ -2742,7 +2747,10 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
         u16 to((const char16_t *)v->second.data.data(), v->second.data.size() / 2);
         const u16 pfx = u"\\registry\\";
         if (lower(std::u16string_view(to).substr(0, pfx.size())) != pfx) return ERROR_FILE_NOT_FOUND;
-        to = path_of(to.substr(pfx.size())) + u'\\' + rest;
+        size_t pos = pfx.size();
+        while (pos < to.size() && to[pos] == u'\\') pos++;
+        if (pos == to.size()) return ERROR_FILE_NOT_FOUND;
+        to = path_of(to.substr(pos)) + u'\\' + rest;
         bufs.link.swap(to);   /* (sub may be in the old one) */
         if (top_key.children.empty()) make_top();
         *p = &top_key; *sub = bufs.link.c_str();
@@ -2933,8 +2941,10 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
  * key. A write (Txn held). */
 void merge_missing(Key *dst, const Key *src)
 {
-    for (auto &v : src->values)
-        if (!dst->values.count(v.first)) { record(OP_SET, dst, &v.second); dst->values.set(v.first, v.second); }
+    for (const Value *v : in_order(src->values)) {
+        u16 l = lower(v->name);
+        if (!dst->values.count(l)) { record(OP_SET, dst, v); dst->values.set(l, *v); }
+    }
     for (auto &c : src->children) if (!c.second->vol) merge_missing(child(dst, c.second->name, true), c.second);
 }
 void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
@@ -2956,7 +2966,10 @@ void migrate_below(Key *src, Key *dst, std::vector<Comp> &path)
             Key *d = child(dst, k->name, true);
             if (rel == 2 || inst == 2) {
                 /* a parent of a shared key or of Installer: its values, then its children one by one */
-                for (auto &v : k->values) if (!d->values.count(v.first)) { record(OP_SET, d, &v.second); d->values.set(v.first, v.second); }
+                for (const Value *v : in_order(k->values)) {
+                    u16 l = lower(v->name);
+                    if (!d->values.count(l)) { record(OP_SET, d, v); d->values.set(l, *v); }
+                }
                 migrate_below(k, d, path);
             } else merge_missing(d, k);
         }
@@ -2980,7 +2993,9 @@ void migrate_wow64()
 Key *sub_key(Key *p, int view, const char16_t *sub)
 {
     PathBufs bufs;
-    return locate(&p, &sub, view, false, bufs) ? nullptr : walk(p, sub, false);
+    if (locate(&p, &sub, view, false, bufs)) return nullptr;
+    Key *k = walk(p, sub, false);
+    return k == &top_key ? nullptr : k;
 }
 /* ... below an opened key, through HKCR's halves (the user's first) */
 Key *sub_key(Key *p, const Cr &cr, int view, const char16_t *sub)
@@ -2998,28 +3013,30 @@ void cr_recheck(Cr &cr, int hive)
     if (!h && o && !o->deleted) h = counterpart(o, hive);
 }
 /* the key sub names below p (p itself when empty), with the lock of the hive it lives in taken (t) so
- * the lookup sees other processes' changes. Plain keys lock p's hive first. An HKCR key may be the
- * user's or the machine's, so look it up, lock its hive, look it up again, and retry when it moved. */
+ * the lookup sees other processes' changes. A link or an HKCR key may lead into the other hive, so look
+ * it up first, lock its hive, look it up again, and retry when it moved (avoids HKCU->HKLM flock inversion). */
 LONG locked_sub(Key *p, Cr &cr, int view, const char16_t *sub, std::optional<Txn> &t, Key **out)
 {
     if (closed(p, sub)) return ERROR_ACCESS_DENIED;
-    if (!cr.on) {
-        t.emplace(p->hive);
-        if (p->deleted) return ERROR_KEY_DELETED;
-        *out = sub && *sub ? sub_key(p, view, sub) : p;
-        return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
-    }
-    auto look = [&] { return sub && *sub ? sub_key(p, cr, view, sub) : cr.user ? cr.user : cr.mach; };
+    auto look = [&] {
+        if (sub && *sub) return sub_key(p, cr, view, sub);
+        return cr.on ? (cr.user ? cr.user : cr.mach) : p;
+    };
     for (int i = 0; i < 3; i++) {
         Key *k = look();
         if (!k) return ERROR_FILE_NOT_FOUND;
+        int hive = k->hive;
         t.reset();
-        t.emplace(k->hive);
-        cr_recheck(cr, k->hive);
-        if (!cr.user && !cr.mach) return ERROR_KEY_DELETED;
+        t.emplace(hive);
+        if (cr.on) {
+            cr_recheck(cr, hive);
+            if (!cr.user && !cr.mach) return ERROR_KEY_DELETED;
+        } else if (p->deleted) {
+            return ERROR_KEY_DELETED;
+        }
         Key *again = look();
         if (!again) return ERROR_FILE_NOT_FOUND;
-        if (again->hive == k->hive) { *out = again; return ERROR_SUCCESS; }
+        if (again->hive == hive) { *out = again; return ERROR_SUCCESS; }
     }
     return ERROR_FILE_NOT_FOUND;
 }
@@ -3333,7 +3350,7 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
     if (LONG e = sub && (!tree || *sub) ? need_key(k, right) : need(h, k, right)) return e;
     if (!tree && !k->children.empty()) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
     if (tree && !(sub && *sub)) { clear_key(k); return ERROR_SUCCESS; }   /* RegDeleteTree(h, NULL): delete contents, keep key */
-    if (!k->parent) return ERROR_ACCESS_DENIED;
+    if (!k->parent || k == reg.current_user) return ERROR_ACCESS_DENIED;
     Key *parent = k->parent;
     record(OP_DELKEY, k);
     parent->children.erase(lower(k->name));
@@ -3380,9 +3397,9 @@ void copy_into(Key *dst, const Key *src, bool vol)
 /* delete a key's values and subkeys (a write: Txn held); the HKLM root keeps its closed subkeys */
 void clear_key(Key *k)
 {
-    if (k == &reg.machine && !test_hooks()) {
+    if ((k == &reg.machine && !test_hooks()) || k == &reg.users) {
         for (auto it = k->children.begin(); it != k->children.end();)
-            if (closed_child(k, it->second)) ++it;
+            if (closed_child(k, it->second) || it->second == reg.current_user) ++it;
             else { record(OP_DELKEY, it->second); free_tree(it->second); it = k->children.erase(it); }
         for (auto &v : k->values) record(OP_DELVAL, k, &v.second);
         k->values.clear(); touch(k);
