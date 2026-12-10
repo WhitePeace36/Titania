@@ -3411,7 +3411,10 @@ TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
     uint32_t *f = CS_FUTEX(cs), c = 0;
-    if (__builtin_expect(__atomic_load_n(f, __ATOMIC_RELAXED) > 2, 0)) tt_RaiseException(0xC0000008 /* STATUS_INVALID_HANDLE */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
+    if (__builtin_expect(__atomic_load_n(f, __ATOMIC_RELAXED) > 2, 0)) {
+        __atomic_sub_fetch(&cs->LockCount, 4, __ATOMIC_RELAXED);   /* Windows has counted the waiter by then: the program sees it */
+        tt_RaiseException(0xC0000008 /* STATUS_INVALID_HANDLE */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
+    }
     /* Bounded time-calibrated spin before sleeping: respect SpinCount == 0 (zero spins),
      * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~4 us)
      * instead of burning 60-160 us in raw uncalibrated pause loops on modern Skylake+/Zen4+ cores. */
