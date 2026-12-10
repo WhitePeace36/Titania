@@ -1065,7 +1065,8 @@ static void *thread_trampoline(void *p)
     thread_list_remove(t);
     /* no SuspendThread/TerminateThread stop from here on: a thread that counts as ended must really end, or
      * its memory would never be freed. A suspender waiting for it gives up when it sees it finished, which
-     * is certain to come: only object locks are taken until then, and nobody is stopped holding one. (After
+     * is certain to come: only object locks and the registry's (tt_reg_thread_exit) are taken until then, and
+     * nobody is stopped holding one (the latter is a no-suspend region). (After
      * the list removal: ExitProcess suspends the listed threads while it holds the list lock.) */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);

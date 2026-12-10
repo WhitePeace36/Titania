@@ -2154,6 +2154,13 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     nt->OptionalHeader.SectionAlignment = 0x1000;
     /* both part of the file recognition, see image_nt_off */
     nt->OptionalHeader.FileAlignment = TT_BUILTIN_FILE_ALIGN; nt->OptionalHeader.SizeOfHeaders = TT_BUILTIN_HEADERS_SIZE;
+    nt->OptionalHeader.NumberOfRvaAndSizes = 16;
+    if (!L.nt_body) {   /* (all but ntdll) */
+        /* an empty list of imports, in the zeros behind the headers: hooks and overlays walk every module's, and one that does not look whether
+         * there is any read the MZ header as one */
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = TT_BUILTIN_HEADERS_SIZE - 32u;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 20;
+    }
     if (!L.dir) return;
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
     auto add = [&](const char *name, uint32_t rva, uint32_t vsize, uint32_t raw_size, uint32_t chars, bool raw) {
@@ -2189,15 +2196,8 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         add(".data", L.data_rva, data_span, 0, 0x40000040, false);
 #endif
     }
-    nt->OptionalHeader.NumberOfRvaAndSizes = 16;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = L.dir_rva;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = (TT_64 ? (L.dir_end - 16u) : L.dir_end) - L.dir_rva;
-    if (!L.nt_body) {   /* (all but ntdll) */
-        /* an empty list of imports, in the zeros behind the headers: hooks and overlays walk every module's, and one that does not look whether
-         * there is any read the MZ header as one */
-        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = TT_BUILTIN_HEADERS_SIZE - 32u;
-        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 20;
-    }
     if (L.pdata_span) {
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].VirtualAddress = L.pdata_rva;
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size = L.pdata_span;
