@@ -35,6 +35,8 @@
 #include <vector>
 #include <memory>
 
+bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no recursive delete empties ($HOME, the host's /, ...) */
+
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern HRESULT tt_msxml_read_stream(tt::IUnknown *u, std::string *out);
@@ -2463,16 +2465,23 @@ public:
     }
 };
 
+/* dir: a full path. A link goes, never what it leads to; the first failure ends it, as on Windows */
 static bool delete_folder_recursive(const std::u16string &dir, int depth = 0)
 {
-    if (depth > 32 || dir.empty()) return false;
+    if (depth > 32 || dir.size() <= 3) return false;
     auto df = lookup_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
     auto rd = lookup_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
-    if (!df || !rd) return false;
-    for (const auto &f : list_dir_entries(dir, false))
-        df(reinterpret_cast<const WCHAR *>(f.c_str()));
-    for (const auto &sub : list_dir_entries(dir, true))
-        delete_folder_recursive(sub, depth + 1);
+    auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (!df || !rd || !gfa) return false;
+    DWORD a = gfa(reinterpret_cast<const WCHAR *>(dir.c_str()));
+    if (a == ~0u || !(a & 0x10u)) return false;
+    if (!(a & 0x400u)) {
+        if (tt_host_protected(reinterpret_cast<const WCHAR *>(dir.c_str()))) return false;
+        for (const auto &f : list_dir_entries(dir, false))
+            if (!df(reinterpret_cast<const WCHAR *>(f.c_str()))) return false;
+        for (const auto &sub : list_dir_entries(dir, true))
+            if (!delete_folder_recursive(sub, depth + 1)) return false;
+    }
     return rd(reinterpret_cast<const WCHAR *>(dir.c_str())) != FALSE;
 }
 
@@ -2585,7 +2594,7 @@ public:
         *pbstrType = alloc_bstr(u"File Folder");
         return *pbstrType ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI Delete(VARIANT_BOOL) override { return delete_folder_recursive(snap_path()) ? S_OK : CTL_E_PATHNOTFOUND_; }
+    HRESULT WINAPI Delete(VARIANT_BOOL) override { return delete_folder_recursive(fso_full_path(snap_path())) ? S_OK : CTL_E_PATHNOTFOUND_; }
     HRESULT WINAPI Copy(BSTR, VARIANT_BOOL) override { return E_NOTIMPL; }
     HRESULT WINAPI Move(BSTR Destination) override
     {
@@ -2875,7 +2884,8 @@ public:
     {
         std::u16string p;
         if (!safe_read_wstr(FolderSpec, &p, false) || p.empty()) return E_INVALIDARG;
-        return delete_folder_recursive(fso_strip_trailing_seps(p)) ? S_OK : CTL_E_PATHNOTFOUND_;
+        if (is_sep(p.back())) return CTL_E_PATHNOTFOUND_;   /* as on Windows; "\\" would be the host's / */
+        return delete_folder_recursive(fso_full_path(p)) ? S_OK : CTL_E_PATHNOTFOUND_;
     }
     HRESULT WINAPI MoveFile(BSTR Source, BSTR Destination) override
     {
