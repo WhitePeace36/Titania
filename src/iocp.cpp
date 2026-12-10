@@ -1084,8 +1084,34 @@ static WINAPI __attribute__((noinline, cold)) BOOL ov_fail_status(DWORD st)
     tt_set_last_error(st == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status_to_error(st));
     return FALSE;
 }
-static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(OVERLAPPED_ *ov, DWORD *n, DWORD ms)
+/* Windows waits on hEvent, without one on the handle. true: *res is the function's result (the wait failed, timed
+ * out, was alerted, or ended with Internal still pending: a program that signals the event of an OVERLAPPED it
+ * completes itself; bug: such a wait slept forever on Internal, which only Titania's own completions wake).
+ * false: Internal is final, or the wait is the futex wait below.
+ * shortcut: without hEvent only an event passed as the handle is waited for; files, pipes and sockets keep the
+ * futex wait, which every completion in Titania wakes (they do not signal the file object). */
+static bool ov_wait_handle(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable, BOOL *res)
 {
+    HANDLE target = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);   /* bit 0: no completion packet, not part of the handle */
+    if (!ov->hEvent) {
+        tt::Ref o = tt::handle(h, 0);
+        if (o && o->type != TT_OBJ_EVENT) return false;
+        target = h;
+    }
+    DWORD r = tt_wait_single(target, ms, alertable);
+    *res = FALSE;
+    if (r == WAIT_FAILED) return true;   /* last error from the wait */
+    if (r) { tt_set_last_error(r); return true; }   /* WAIT_TIMEOUT, WAIT_IO_COMPLETION */
+    if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return false;
+    *n = (DWORD)ov->InternalHigh;
+    tt_set_last_error(997 /* ERROR_IO_PENDING */);
+    *res = TRUE;
+    return true;
+}
+static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+{
+    BOOL res;
+    if (ov_wait_handle(h, ov, n, ms, alertable, &res)) return res;
     uint32_t *slot = ov_wait_slot(ov);
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
     struct timespec end = {};
@@ -1123,12 +1149,11 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(OVERLAPP
 }
 static WINAPI TT_NOSP BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
 {
-    (void)h; (void)alertable;
     if (__builtin_expect(!ov || !n, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
     if (__builtin_expect(cur == ST_PENDING, 0)) {
         if (!ms) { tt_set_last_error(996 /* ERROR_IO_INCOMPLETE */); return FALSE; }
-        return ov_wait_slow(ov, n, ms);
+        return ov_wait_slow(h, ov, n, ms, alertable);
     }
     *n = (DWORD)ov->InternalHigh;
     DWORD st = (DWORD)cur;
