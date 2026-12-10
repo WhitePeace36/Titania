@@ -84,6 +84,13 @@ struct RT {
     BYTE *bits = nullptr;
     UINT32 dib_w = 0, dib_h = 0;
     IWICBitmap_ *wic = nullptr;
+    /* ID2D1GdiInteropRenderTarget: the DC handed out by GetDC, over a DIB with the target's pixels */
+    HDC gdi_dc = nullptr;
+    void *gdi_dib = nullptr, *gdi_old = nullptr;
+    BYTE *gdi_bits = nullptr;
+    HRESULT get_dc(UINT32 mode, HDC *out);
+    HRESULT release_dc(const RECT *update);
+    void gdi_free();
 
     ~RT();
     UINT32 width() const { return target ? target->w : 0; }
@@ -100,6 +107,7 @@ struct RT {
     }
     void set_target(Bitmap *b)
     {
+        if (gdi_dc) gdi_free();
         if (b) b->AddRef();
         if (target) target->Release();
         target = b;
@@ -127,7 +135,7 @@ struct RT {
     bool can_draw()
     {
         if (!drawing) return false;
-        if (!target || !target->rtv) { set_error(D2DERR_WRONG_STATE); return false; }
+        if (gdi_dc || !target || !target->rtv) { set_error(D2DERR_WRONG_STATE); return false; }
         return true;
     }
     bool clip_info(ClipInfo &ci, bool snap_all)
@@ -896,6 +904,7 @@ RT::~RT()
     }
     d3d::release(swapchain);
     d3d::release(staging);
+    gdi_free();
     if (memdc) {
         typedef void *(WINAPI *so_t)(HDC, void *);
         typedef BOOL (WINAPI *dd_t)(HDC);
@@ -960,6 +969,8 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
     if (t1) *t1 = 0;
     if (t2) *t2 = 0;
     if (!drawing) return D2DERR_WRONG_STATE;
+    if (gdi_dc) { gdi_free(); set_error(D2DERR_WRONG_STATE); }
+    if (kind == RT_DC && !hdc) set_error(D2DERR_WRONG_STATE);
     if (list && list->balance()) set_error(D2DERR_PUSH_POP_UNBALANCED);
     if (!clips.empty()) {
         while (!clips.empty()) {
@@ -1520,6 +1531,12 @@ template <class I> struct DCFront : RTFront<I> {
         if (SUCCEEDED(hr) && props && (props->bitmapOptions & D2D1_BITMAP_OPTIONS_TARGET) && !((Bitmap *)*out)->rtv) {
             ((Bitmap *)*out)->Release(); *out = nullptr; hr = E_INVALIDARG;
         }
+        if (SUCCEEDED(hr) && props && (props->bitmapOptions & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE)) {
+            d3d::TEX2D_DESC td;
+            d3d::tex_desc(tex, &td);
+            if (td.MiscFlags & 0x200) ((Bitmap *)*out)->options |= D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
+            else { ((Bitmap *)*out)->Release(); *out = nullptr; hr = E_INVALIDARG; }
+        }
         d3d::release(d);
         d3d::release(tex);
         return bitmap_color(hr, props, out);
@@ -1895,7 +1912,11 @@ struct DCTearOff final : DCFront<ID2D1DeviceContext1> {
     DCTearOff(RT *core, tt::IUnknown *o) : outer(o) { r = core; outer->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && is_context_iid(iid)) { AddRef(); *out = this; return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (is_context_iid(*piid)) { AddRef(); *out = this; return S_OK; }
         return outer->QueryInterface(iid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -1907,15 +1928,120 @@ struct DCTearOff final : DCFront<ID2D1DeviceContext1> {
     }
 };
 /* QueryInterface of the render target objects */
+struct BMIH { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; };
+typedef void *(WINAPI *gdi_so_t)(HDC, void *);
+typedef BOOL (WINAPI *gdi_do_t)(void *);
+typedef BOOL (WINAPI *gdi_dd_t)(HDC);
+
+/* ID2D1GdiInteropRenderTarget on targets whose bitmap is GDI-compatible (usage GDI_COMPATIBLE, DC targets,
+ * GDI-compatible bitmaps of contexts): GetDC hands out a memory DC over a DIB holding the target's pixels
+ * (D2D1_DC_INITIALIZE_MODE_COPY) or transparent black (CLEAR); ReleaseDC writes the updated part back. */
+void RT::gdi_free()
+{
+    if (!gdi_dc) return;
+    ((gdi_so_t)tt_builtin_lookup("gdi32", "SelectObject"))(gdi_dc, gdi_old);
+    if (gdi_dib) ((gdi_do_t)tt_builtin_lookup("gdi32", "DeleteObject"))(gdi_dib);
+    ((gdi_dd_t)tt_builtin_lookup("gdi32", "DeleteDC"))(gdi_dc);
+    gdi_dc = nullptr; gdi_dib = gdi_old = nullptr; gdi_bits = nullptr;
+}
+HRESULT RT::get_dc(UINT32 mode, HDC *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(HDC))) return E_POINTER;
+    *out = nullptr;
+    if (mode > 1u) return E_INVALIDARG;
+    if (d3d::removed_reason(dev->dev) != S_OK) return D2DERR_RECREATE_TARGET;
+    if (gdi_dc || !target) return D2DERR_WRONG_STATE;   /* a DC is out, or a DC target is not bound yet */
+    if (!(target->options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) || !target->tex ||
+        (target->pf.format != DXGI_FORMAT_B8G8R8A8_UNORM_ && target->pf.format != DXGI_FORMAT_B8G8R8X8_UNORM_))
+        return D2DERR_TARGET_NOT_GDI_COMPATIBLE;
+    if (!drawing) return D2DERR_WRONG_STATE;
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef void *(WINAPI *cds_t)(HDC, const BMIH *, UINT, void **, HANDLE, DWORD);
+    HDC dc = ((ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC"))(nullptr);
+    if (!dc) return E_OUTOFMEMORY;
+    BMIH bi = { sizeof bi, (LONG)width(), -(LONG)height(), 1, 32, 0, 0, 0, 0, 0, 0 };
+    void *bits = nullptr;
+    void *dib = ((cds_t)tt_builtin_lookup("gdi32", "CreateDIBSection"))(dc, &bi, 0, &bits, nullptr, 0);
+    gdi_dc = dc;
+    gdi_old = dib ? ((gdi_so_t)tt_builtin_lookup("gdi32", "SelectObject"))(dc, dib) : nullptr;
+    gdi_dib = dib;
+    gdi_bits = (BYTE *)bits;
+    if (!dib || !bits) { gdi_free(); return E_OUTOFMEMORY; }
+    /* CLEAR: a new DIB section is zero, transparent black */
+    HRESULT hr = mode == 0 /* D2D1_DC_INITIALIZE_MODE_COPY */ ? readback(gdi_bits, width() * 4) : S_OK;
+    if (FAILED(hr)) { gdi_free(); return hr; }
+    *out = dc;
+    return S_OK;
+}
+HRESULT RT::release_dc(const RECT *update)
+{
+    if (update && !tt_mem_readable(update, sizeof(RECT))) return E_INVALIDARG;
+    if (!gdi_dc) return D2DERR_WRONG_STATE;
+    LONG w = (LONG)width(), h = (LONG)height();
+    RECT r = update ? *update : RECT{ 0, 0, w, h };
+    r = { std::max(r.left, (LONG)0), std::max(r.top, (LONG)0), std::min(r.right, w), std::min(r.bottom, h) };
+    if (target && target->tex && r.left < r.right && r.top < r.bottom) {
+        d3d::BOX box = { (UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1 };
+        dev->submit();   /* after the draws recorded before GetDC */
+        d3d::update(dev->ctx, target->tex, &box, gdi_bits + ((size_t)r.top * (size_t)w + (size_t)r.left) * 4, (UINT)w * 4);
+    }
+    gdi_free();
+    return S_OK;
+}
+TT_GUID(IID_ID2D1GdiInteropRenderTarget_, 0xe0db51c3, 0x6f77, 0x4bae, 0xb3, 0xd5, 0xe4, 0x75, 0x09, 0xb3, 0x58, 0x38);
+struct ID2D1GdiInteropRenderTarget : tt::IUnknown {
+    virtual HRESULT WINAPI GetDC(UINT32 mode, HDC *dc) = 0;
+    virtual HRESULT WINAPI ReleaseDC(const RECT *update) = 0;
+};
+/* a tear-off over the target's core: QueryInterface answers as the target */
+struct GdiTearOff final : ID2D1GdiInteropRenderTarget {
+    RT *r;
+    tt::IUnknown *outer;
+    LONG refs = 1;
+    GdiTearOff(RT *core, tt::IUnknown *o) : r(core), outer(o) { outer->AddRef(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_ID2D1GdiInteropRenderTarget_) { AddRef(); *out = this; return S_OK; }
+        return outer->QueryInterface(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG n = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!n) { outer->Release(); delete this; }
+        return (ULONG)n;
+    }
+    HRESULT WINAPI GetDC(UINT32 mode, HDC *dc) override { FLock l(r->factory); return r->get_dc(mode, dc); }
+    HRESULT WINAPI ReleaseDC(const RECT *update) override { FLock l(r->factory); return r->release_dc(update); }
+};
+
+/* QueryInterface of the render target objects */
 template <class T> static HRESULT rt_qi(T *self, RT *core, const GUID &iid, void **out, std::initializer_list<const GUID *> own)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (iid == IID_TT_D2D1RenderTarget) { self->AddRef(); *out = core; return S_OK; }
-    bool match = iid == IID_IUnknown || iid == IID_ID2D1Resource_ || iid == IID_ID2D1RenderTarget;
-    for (const GUID *g : own) match = match || iid == *g;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (*piid == IID_TT_D2D1RenderTarget) { self->AddRef(); *out = core; return S_OK; }
+    bool match = *piid == IID_IUnknown || *piid == IID_ID2D1Resource_ || *piid == IID_ID2D1RenderTarget;
+    for (const GUID *g : own) match = match || *piid == *g;
     if (match) { self->AddRef(); *out = self; return S_OK; }
-    if (is_context_iid(iid)) { *out = static_cast<ID2D1DeviceContext1 *>(new DCTearOff(core, self)); return S_OK; }
+    if (is_context_iid(*piid)) {
+        auto *d = new (std::nothrow) DCTearOff(core, self);
+        if (!d) return E_OUTOFMEMORY;
+        *out = static_cast<ID2D1DeviceContext1 *>(d);
+        return S_OK;
+    }
+    if (*piid == IID_ID2D1GdiInteropRenderTarget_) {
+        auto *g = new (std::nothrow) GdiTearOff(core, self);
+        if (!g) return E_OUTOFMEMORY;
+        *out = static_cast<ID2D1GdiInteropRenderTarget *>(g);
+        return S_OK;
+    }
     return E_NOINTERFACE;
 }
 
@@ -1952,6 +2078,7 @@ struct HwndRTObj final : tt::Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
     {
         FLock l(core.factory);
         if (!size) return E_INVALIDARG;
+        if (core.gdi_dc) core.gdi_free();
         if (core.drawing) core.leave();
         D2D1_PIXEL_FORMAT pf = core.target ? core.target->pf : core.pf;
         core.set_target(nullptr);
@@ -1981,7 +2108,11 @@ struct ContextObj final : tt::Com<ContextObj, DCFront<ID2D1DeviceContext1>> {
     ContextObj() { r = &core; core.self = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && is_context_iid(iid)) { AddRef(); *out = static_cast<ID2D1DeviceContext1 *>(this); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (is_context_iid(*piid)) { AddRef(); *out = static_cast<ID2D1DeviceContext1 *>(this); return S_OK; }
         return rt_qi(this, &core, iid, out, {});
     }
 };
@@ -2092,7 +2223,6 @@ Bitmap *RT::image_tile(const BrushCore &c, const Mat &m, Mat *to_brush)
     return t;
 }
 
-struct BMIH { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; };
 HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
 {
     FLock l(core.factory);
@@ -2123,7 +2253,8 @@ HRESULT WINAPI DCRTObj::BindDC(HDC dc, const RECT *rc)
     core.old_bmp = so(core.memdc, core.dib);
     core.bits = (BYTE *)bits;
     Bitmap *b = nullptr;
-    HRESULT hr = bitmap_create(core.dev, { (UINT32)w, (UINT32)h }, nullptr, 0, core.pf, core.dpix, core.dpiy, D2D1_BITMAP_OPTIONS_TARGET, &b);
+    HRESULT hr = bitmap_create(core.dev, { (UINT32)w, (UINT32)h }, nullptr, 0, core.pf, core.dpix, core.dpiy,
+                               D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE, &b);
     if (FAILED(hr)) return hr;
     core.set_target(b);
     b->Release();
@@ -2155,7 +2286,8 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
     if (!s.width) s.width = 1;
     if (!s.height) s.height = 1;
     Bitmap *b = nullptr;
-    HRESULT hr = bitmap_create(parent->dev, s, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET, &b);
+    HRESULT hr = bitmap_create(parent->dev, s, nullptr, 0, pf, dx, dy,
+                               D2D1_BITMAP_OPTIONS_TARGET | (options ? (UINT32)D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE : 0u), &b);   /* D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_GDI_COMPATIBLE */
     if (FAILED(hr)) return hr;
     auto *o = new BitmapRTObj();
     parent->dev->AddRef();
@@ -2171,6 +2303,9 @@ static bool rt_props(const D2D1_RENDER_TARGET_PROPERTIES *p, float *dx, float *d
     if (p->type > 2 || p->usage > 3) return false;
     return dpi_pair(p->dpiX, p->dpiY, dx, dy, (float)system_dpi());
 }
+/* the target bitmap option of D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE */
+static UINT32 rt_gdi(const D2D1_RENDER_TARGET_PROPERTIES *p)
+{ return (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) ? (UINT32)D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE : 0u; }
 
 HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, const D2D1_RENDER_TARGET_PROPERTIES *p, ID2D1RenderTarget **out)
 {
@@ -2187,6 +2322,13 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     d3d::release(dd);
     Bitmap *b = nullptr;
     if (SUCCEEDED(hr)) hr = bitmap_wrap(dev, tex, p->pixelFormat, dx, dy, &b);
+    if (SUCCEEDED(hr) && (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE)) {
+        /* GDI-compatible use needs a GDI-compatible surface (D3D11_RESOURCE_MISC_GDI_COMPATIBLE) */
+        d3d::TEX2D_DESC td;
+        d3d::tex_desc(tex, &td);
+        if (td.MiscFlags & 0x200) b->options |= D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE;
+        else { b->Release(); b = nullptr; hr = E_INVALIDARG; }
+    }
     d3d::release(tex);
     if (SUCCEEDED(hr) && !b->rtv) { b->Release(); b = nullptr; hr = E_INVALIDARG; }
     if (FAILED(hr)) { if (dev) dev->Release(); return hr; }
@@ -2237,7 +2379,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
      * application never holds a swap chain buffer that would make ResizeBuffers fail */
     Bitmap *b = nullptr;
     if (SUCCEEDED(hr)) hr = bitmap_create(dev, { std::max(size.width, 1u), std::max(size.height, 1u) }, nullptr, 0,
-                                          { pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED }, dx, dy, D2D1_BITMAP_OPTIONS_TARGET, &b);
+                                          { pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED }, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | rt_gdi(p), &b);
     d3d::release(tex); d3d::release(dxgif); d3d::release(adapter); d3d::release(dxgidev); d3d::release(d3dev);
     if (FAILED(hr)) { d3d::release(sc); if (dev) dev->Release(); return hr; }
     b->pf = pf;
@@ -2293,7 +2435,7 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     Device *dev = nullptr;
     if (FAILED(hr = shared_device(&dev))) return hr;
     Bitmap *b = nullptr;
-    hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET, &b);
+    hr = bitmap_create(dev, { w, h }, nullptr, 0, pf, dx, dy, D2D1_BITMAP_OPTIONS_TARGET | rt_gdi(p), &b);
     if (FAILED(hr)) { dev->Release(); return hr; }
     auto *o = new PlainRTObj();
     rt_setup(o->core, this, dev, RT_WIC, dx, dy);

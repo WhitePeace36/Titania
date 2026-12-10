@@ -358,6 +358,7 @@ enum : DWORD {
 
 TT_GUID(IID_IDirectDraw, 0x6C14DB80, 0xA733, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
 TT_GUID(IID_IDirectDraw2, 0xB3A6F3E0, 0x2B43, 0x11CF, 0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56);
+TT_GUID(IID_IDirectDraw3, 0x618f8ad4, 0x8b7a, 0x11d0, 0x8f, 0xcc, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0x9d);
 TT_GUID(IID_IDirectDraw4, 0x9c59509a, 0x39bd, 0x11d1, 0x8c, 0x4a, 0x00, 0xc0, 0x4f, 0xd9, 0x30, 0xc5);
 TT_GUID(IID_IDirectDraw7, 0x15e65ec0, 0x3b9c, 0x11d2, 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b);
 TT_GUID(IID_IDirectDrawSurface, 0x6C14DB81, 0xA733, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
@@ -881,12 +882,13 @@ public:
 
 struct DirectDraw {
     DD1Iface i1;
-    DD7Iface i2, i4, i7;
+    DD7Iface i2, i3, i4, i7;        /* i3: IDirectDraw3 (IDirectDraw2 + GetSurfaceFromDC), ddrawex's objects only */
     D3D3Iface d3d3;
     D3D7Iface d3d7;
     LONG refs = 1;                  /* the application's references (all interfaces) */
     LONG internal = 1;              /* + objects that point here; the application's references count as one */
     bool initialized = true;
+    bool ex = false;                /* made by ddrawex's IDirectDrawFactory: answers IDirectDraw3 */
     HWND hwnd = nullptr;            /* SetCooperativeLevel's window */
     DWORD coop = 0;
     bool mode_set = false;          /* this object's SetDisplayMode set the process's mode (g_mode) */
@@ -905,6 +907,7 @@ void *dd_iface(DirectDraw *d, int ver)
     switch (ver) {
     case 1: return static_cast<IDD1 *>(&d->i1);
     case 2: return static_cast<IDD7 *>(&d->i2);
+    case 3: return static_cast<IDD7 *>(&d->i3);
     case 4: return static_cast<IDD7 *>(&d->i4);
     default: return static_cast<IDD7 *>(&d->i7);
     }
@@ -1409,7 +1412,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
             made[i]->attached_ver.push_back(0);
         }
     if (primary) d->primary = root;
-    *out = surf_iface(root, ver);
+    *out = surf_iface(root, ver == 3 ? 1 : ver);
     return DD_OK;
 }
 
@@ -2473,6 +2476,7 @@ template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out
     if (iid == IID_IUnknown) v = ver;
     else if (iid == IID_IDirectDraw) v = 1;
     else if (iid == IID_IDirectDraw2) v = 2;
+    else if (iid == IID_IDirectDraw3 && d->ex) v = 3;   /* plain ddraw: E_NOINTERFACE, as Windows */
     else if (iid == IID_IDirectDraw4) v = 4;
     else if (iid == IID_IDirectDraw7) v = 7;
     if (!v) {
@@ -2547,7 +2551,7 @@ template <class B> HRESULT DDImpl<B>::DuplicateSurface(void *sp, void **out)
     Surface *n = surface_new(d, ver);
     n->desc = s->desc; n->fmt = s->fmt; n->st = s->st; s->st->refs++;
     n->desc.dwFlags &= ~(DDSD_CKSRCBLT | DDSD_CKDESTBLT);
-    *out = surf_iface(n, ver == 1 || ver == 2 ? 1 : ver);
+    *out = surf_iface(n, ver < 4 ? 1 : ver);
     return DD_OK;
 }
 void fill_mode_desc(DDSD2 *o, DWORD size, DWORD w, DWORD h, DWORD bpp, DWORD rate)
@@ -2864,7 +2868,7 @@ HRESULT DD7Iface::GetSurfaceFromDC(HDC dc, void **out)
     Guard g;
     *out = nullptr;
     for (Surface *s : d->surfaces)
-        if (s->dc_out && s->st->dc && s->st->dc == dc) { *out = surf_iface(s, ver); surf_addref(s); return DD_OK; }
+        if (s->dc_out && s->st->dc && s->st->dc == dc) { *out = surf_iface(s, ver == 3 ? 1 : ver); surf_addref(s); return DD_OK; }   /* IDirectDraw3: an IDirectDrawSurface */
     return DDERR_NOTFOUND;
 }
 HRESULT DD7Iface::RestoreAllSurfaces()
@@ -2912,6 +2916,7 @@ DirectDraw *dd_new()
     DirectDraw *d = new DirectDraw();
     d->i1.d = d; d->i1.ver = 1;
     d->i2.d = d; d->i2.ver = 2;
+    d->i3.d = d; d->i3.ver = 3;
     d->i4.d = d; d->i4.ver = 4;
     d->i7.d = d; d->i7.ver = 7;
     d->d3d3.d = d; d->d3d7.d = d;
@@ -2931,7 +2936,11 @@ HRESULT WINAPI tt_DirectDrawCreate(GUID *guid, void **out, void *outer)
     if (outer) return CLASS_E_NOAGGREGATION;
     if (guid && guid != DDCREATE_HARDWAREONLY && guid != DDCREATE_EMULATIONONLY) return DDERR_INVALIDDIRECTDRAWGUID;
     w32_load();
-    *out = dd_iface(dd_new(), 1);
+    DirectDraw *d = dd_new();
+    /* builtin ddrawex!IDirectDrawFactory::CreateDirectDraw calls here from host code (no PE module) */
+    if (!tt::with_module_by_addr(__builtin_return_address(0), [](tt_module *m) { return m != nullptr; }))
+        d->ex = true;
+    *out = dd_iface(d, 1);
     return DD_OK;
 }
 HRESULT WINAPI tt_DirectDrawCreateEx(GUID *guid, void **out, const GUID *iid, void *outer)

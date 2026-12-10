@@ -8,8 +8,8 @@
  * interface (DXVK's device implements both).
  *
  * Also here: D3D10CreateBlob, the shader-profile queries, the state-block mask helpers and the shader
- * helpers (compile, preprocess, disassemble, signature blobs: Titania's d3dcompiler). The effects framework
- * (D3D10CreateEffectFromMemory) and state blocks are not implemented and fail honestly. D3D10ReflectShader wraps
+ * helpers (compile, preprocess, disassemble, signature blobs, fx_4_0 effects: Titania's d3dcompiler), and state blocks.
+ * The effects runtime (D3D10CreateEffectFromMemory) is not implemented and fails honestly. D3D10ReflectShader wraps
  * d3dcompiler's ID3D11ShaderReflection: the D3D10 interfaces are its prefixes, only some descriptions are shorter.
  */
 #include "titania.h"
@@ -125,9 +125,11 @@ static WINAPI HRESULT tt_D3D10CreateDeviceAndSwapChain1(IDXGIObject *a, UINT typ
 
 static WINAPI HRESULT tt_D3D10CreateBlob(SIZE_T n, ID3D10Blob **out)
 {
-    if (!out) return E_INVALIDARG;
-    *out = new Blob(n);
-    return S_OK;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+    Blob *b = new (std::nothrow) Blob(n);
+    if (b && !b->data) { b->Release(); b = nullptr; }
+    *out = b;
+    return b ? S_OK : E_OUTOFMEMORY;
 }
 static const char *profile(const char *kind, void *dev)
 {
@@ -226,12 +228,113 @@ static WINAPI BOOL tt_D3D10StateBlockMaskGetSetting(D3D10_STATE_BLOCK_MASK_ *m, 
     return f[idx >> 3] & (1u << (idx & 7));
 }
 
-/* the effects framework and state blocks: not implemented, and they say so */
+/* ID3D10StateBlock (as Wine's d3d10): Capture reads the masked device state through the ID3D10Device
+ * getters (holding the references they return), Apply writes it back through the setters, slot by slot.
+ * The device is DXVK's: its methods are called by d3d10.h vtable slot (IUnknown included). */
+TT_GUID(IID_ID3D10StateBlock_, 0x0803425a, 0x57f5, 0x4dd6, 0x94, 0x65, 0xa8, 0x75, 0x70, 0x83, 0x4a, 0x08);
+template <class... A> static void dev_call(tt::IUnknown *d, unsigned slot, A... a)
+{
+    typedef void (WINAPI *fn)(tt::IUnknown *, A...);
+    (*(fn **)d)[slot](d, a...);
+}
+namespace d3d10_ifaces {
+struct ID3D10StateBlock : tt::IUnknown {
+    virtual HRESULT WINAPI Capture() = 0;
+    virtual HRESULT WINAPI Apply() = 0;
+    virtual HRESULT WINAPI ReleaseAllDeviceObjects() = 0;
+    virtual HRESULT WINAPI GetDevice(tt::IUnknown **out) = 0;
+};
+struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
+    struct VP { INT x, y; UINT w, h; float zmin, zmax; };   /* D3D10_VIEWPORT */
+    struct RC { LONG l, t, r, b; };                         /* D3D10_RECT */
+    tt::IUnknown *dev;
+    D3D10_STATE_BLOCK_MASK_ mask;
+    struct Objs {   /* every captured reference: only pointers, released as one array */
+        tt::IUnknown *shader[3], *samplers[3][16], *srv[3][128], *cb[3][14];
+        tt::IUnknown *vb[16], *ib, *il, *rtv[8], *dsv, *dss, *blend, *rs, *so[4], *pred;
+    } o = {};
+    UINT vb_stride[16] = {}, vb_off[16] = {}, ib_fmt = 0, ib_off = 0, topology = 0, stencil_ref = 0, sample_mask = 0, so_off[4] = {};
+    UINT n_vp = 0, n_sc = 0;
+    BOOL pred_value = FALSE;
+    float blend_factor[4] = {};
+    VP vp[16] = {};
+    RC sc[16] = {};
+
+    StateBlock(tt::IUnknown *d, const D3D10_STATE_BLOCK_MASK_ &m) : dev(d), mask(m) { dev->AddRef(); }
+    ~StateBlock() { release(); dev->Release(); }
+    void release()
+    {
+        tt::IUnknown **p = (tt::IUnknown **)&o;
+        for (size_t i = 0; i < sizeof(o) / sizeof(*p); i++) if (p[i]) { p[i]->Release(); p[i] = nullptr; }
+    }
+    bool on(UINT type, UINT i)
+    {
+        UINT bits;
+        BYTE *f = mask_field(&mask, type, &bits);
+        return f && i < bits && (f[i >> 3] & (1u << (i & 7)));
+    }
+    /* VS/GS/PS: shader, samplers, shader resources, constant buffers (D3D10_DST_VS + 4 * stage ..) */
+    static constexpr unsigned set_slot[3][4] = { { 7, 20, 19, 3 }, { 17, 23, 22, 16 }, { 5, 6, 4, 10 } };
+    static constexpr unsigned get_slot[3][4] = { { 43, 52, 51, 39 }, { 49, 55, 54, 48 }, { 41, 42, 40, 44 } };
+    void transfer(bool get)
+    {
+        for (UINT s = 0; s < 3; s++) {
+            const unsigned *f = get ? get_slot[s] : set_slot[s];
+            UINT t = 5 + 4 * s;
+            if (on(t, 0)) { if (get) dev_call(dev, f[0], &o.shader[s]); else dev_call(dev, f[0], o.shader[s]); }
+            for (UINT i = 0; i < 16; i++) if (on(t + 1, i)) dev_call(dev, f[1], i, 1u, &o.samplers[s][i]);
+            for (UINT i = 0; i < 128; i++) if (on(t + 2, i)) dev_call(dev, f[2], i, 1u, &o.srv[s][i]);
+            for (UINT i = 0; i < 14; i++) if (on(t + 3, i)) dev_call(dev, f[3], i, 1u, &o.cb[s][i]);
+        }
+        for (UINT i = 0; i < 16; i++)
+            if (on(17, i)) dev_call(dev, get ? 46 : 12, i, 1u, &o.vb[i], &vb_stride[i], &vb_off[i]);
+        if (on(18, 0)) { if (get) dev_call(dev, 47, &o.ib, &ib_fmt, &ib_off); else dev_call(dev, 13, o.ib, ib_fmt, ib_off); }
+        if (on(19, 0)) { if (get) dev_call(dev, 45, &o.il); else dev_call(dev, 11, o.il); }
+        if (on(20, 0)) { if (get) dev_call(dev, 50, &topology); else dev_call(dev, 18, topology); }
+        if (on(2, 0)) { if (get) dev_call(dev, 56, 8u, o.rtv, &o.dsv); else dev_call(dev, 24, 8u, o.rtv, o.dsv); }
+        if (on(3, 0)) { if (get) dev_call(dev, 58, &o.dss, &stencil_ref); else dev_call(dev, 26, o.dss, stencil_ref); }
+        if (on(4, 0)) { if (get) dev_call(dev, 57, &o.blend, blend_factor, &sample_mask); else dev_call(dev, 25, o.blend, blend_factor, sample_mask); }
+        if (on(21, 0)) {
+            if (get) { n_vp = 0; dev_call(dev, 61, &n_vp, (VP *)nullptr); if (n_vp > 16) n_vp = 16; dev_call(dev, 61, &n_vp, vp); }
+            else dev_call(dev, 30, n_vp, vp);
+        }
+        if (on(22, 0)) {
+            if (get) { n_sc = 0; dev_call(dev, 62, &n_sc, (RC *)nullptr); if (n_sc > 16) n_sc = 16; dev_call(dev, 62, &n_sc, sc); }
+            else dev_call(dev, 31, n_sc, sc);
+        }
+        if (on(23, 0)) { if (get) dev_call(dev, 60, &o.rs); else dev_call(dev, 29, o.rs); }
+        if (on(1, 0)) { if (get) dev_call(dev, 59, 4u, o.so, so_off); else dev_call(dev, 27, 4u, o.so, so_off); }
+        if (on(24, 0)) { if (get) dev_call(dev, 53, &o.pred, &pred_value); else dev_call(dev, 21, o.pred, pred_value); }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10StateBlock_ }); }
+    HRESULT WINAPI Capture() override { release(); transfer(true); return S_OK; }
+    HRESULT WINAPI Apply() override { transfer(false); return S_OK; }
+    HRESULT WINAPI ReleaseAllDeviceObjects() override { release(); return S_OK; }
+    HRESULT WINAPI GetDevice(tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        dev->AddRef();
+        *out = dev;
+        return S_OK;
+    }
+};
+}
+static WINAPI HRESULT tt_D3D10CreateStateBlock(tt::IUnknown *dev, D3D10_STATE_BLOCK_MASK_ *mask, ID3D10StateBlock **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    if (!dev || !tt_mem_readable(dev, sizeof(void *)) || !mask || !tt_mem_readable(mask, sizeof(D3D10_STATE_BLOCK_MASK_)))
+        return E_INVALIDARG;
+    StateBlock *sb = new (std::nothrow) StateBlock(dev, *mask);
+    if (!sb) return E_OUTOFMEMORY;
+    *out = sb;
+    return S_OK;
+}
+
+/* the effects framework: not implemented, and it says so */
 #define NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { TT_FIXME(#name " is not implemented\n"); return E_NOTIMPL; }
 NOTIMPL(D3D10CreateEffectFromMemory, void *, SIZE_T, UINT, void *, void *, void **)
 NOTIMPL(D3D10CreateEffectPoolFromMemory, void *, SIZE_T, UINT, void *, void **)
-NOTIMPL(D3D10CompileEffectFromMemory, void *, SIZE_T, const char *, void *, void *, UINT, UINT, void **, void **)
-NOTIMPL(D3D10CreateStateBlock, void *, void *, void **)
 
 /* The shader helpers are d3dcompiler's functions under D3D10 names (D3D10_SHADER_* flags are D3DCOMPILE_*,
  * ID3D10Blob is ID3DBlob): Titania's builtin d3dcompiler (src/d3dcompiler.cpp) serves them, whatever
@@ -242,6 +345,22 @@ static WINAPI HRESULT tt_D3D10CompileShader(const char *src, SIZE_T n, const cha
 {
     return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>(
         "D3DCompile")(src, n, file, defs, inc, entry, profile, flags, 0, shader, errors);
+}
+/* fx_4_0 effect compilation is d3dcompiler's too (vkd3d-shader), as on Wine */
+static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const char *file, const void *defs, void *inc, UINT hlsl_flags,
+                                                      UINT fx_flags, void **effect, void **errors)
+{
+    if (effect) {
+        if (!tt_mem_writable(effect, sizeof(void *))) return E_INVALIDARG;
+        *effect = nullptr;
+    }
+    if (errors) {
+        if (!tt_mem_writable(errors, sizeof(void *))) return E_INVALIDARG;
+        *errors = nullptr;
+    }
+    auto fn = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>("D3DCompile");
+    if (!fn) return E_FAIL;
+    return fn(src, n, file, defs, inc, nullptr, "fx_4_0", hlsl_flags, fx_flags, effect, errors);
 }
 static WINAPI HRESULT tt_D3D10PreprocessShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, void **text, void **errors)
 {

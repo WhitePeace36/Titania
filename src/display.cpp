@@ -295,6 +295,25 @@ uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a)
     return used <= a.vram_total ? used : a.vram_total;
 }
 
+/* A card none of whose device nodes this process can open (a sandbox without /dev/dri, such as bwrap
+ * --dev /dev) is invisible to Vulkan, so it is no adapter here either: DXGI, D3DKMT and DXCore must
+ * name the adapter whose LUID the Vulkan devices carry (vulkan.cpp fix_device_luid), else vkd3d-proton
+ * finds no device for the DXCore adapter. NVIDIA's driver also works through /dev/nvidia*. */
+static bool drm_card_reachable(const std::string &card, const std::string &dev_dir, long ven)
+{
+    const char *override_root = getenv("TITANIA_DRM_ROOT");
+    if (override_root && *override_root) return true;   /* synthetic sysfs: no device nodes */
+    if (!access(("/dev/dri/" + card).c_str(), R_OK | W_OK)) return true;
+    if (ven == 0x10de && !access("/dev/nvidiactl", R_OK | W_OK)) return true;
+    bool r = false;
+    if (DIR *d = opendir((dev_dir + "/drm").c_str())) {
+        while (struct dirent *e = readdir(d))
+            if (!strncmp(e->d_name, "renderD", 7) && !access((std::string("/dev/dri/") + e->d_name).c_str(), R_OK | W_OK)) { r = true; break; }
+        closedir(d);
+    }
+    return r;
+}
+
 void tt_display_adapters(std::vector<tt_display_adapter> &out)
 {
     out.clear();
@@ -331,6 +350,7 @@ void tt_display_adapters(std::vector<tt_display_adapter> &out)
         if (ven < 0) continue;
         long cls = read_hex(dev + "/class", 0x030000);
         if (((uint32_t)cls >> 16) != 0x03) continue;
+        if (!drm_card_reachable(c, dev, ven)) continue;
         char real[PATH_MAX] = { 0 };
         const char *rp = realpath(dev.c_str(), real);
         std::string key = rp ? rp : dev;

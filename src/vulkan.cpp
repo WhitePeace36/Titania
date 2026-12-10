@@ -529,6 +529,16 @@ static bool surface_is_wayland(VkSurfaceKHR s) { bool r = false; pthread_mutex_l
 bool tt_vk_window_has_wayland_surface(HWND h) { bool r = false; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface && surfaces[i].hwnd == h && surfaces[i].wayland) { r = true; break; } pthread_mutex_unlock(&vk_lock); return r; }
 static HWND surface_hwnd(VkSurfaceKHR s) { HWND h = NULL; pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { h = surfaces[i].hwnd; break; } pthread_mutex_unlock(&vk_lock); return h; }
 static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) surfaces[i].surface = 0; pthread_mutex_unlock(&vk_lock); }
+/* a headless surface of this process whose HWND is not (or no longer) a window: Windows drivers create one
+ * for a NULL or dead HWND, then report it lost to the capability queries and refuse swapchains on it */
+static bool surface_is_windowless(VkSurfaceKHR s)
+{
+    bool local = false; HWND h = NULL;
+    pthread_mutex_lock(&vk_lock);
+    for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { local = !surfaces[i].remote && !surfaces[i].wayland; h = surfaces[i].hwnd; break; }
+    pthread_mutex_unlock(&vk_lock);
+    return local && !tt_window_get(h);
+}
 
 static void *host_gipa_live(VkInstance inst, const char *name)
 {
@@ -543,6 +553,7 @@ static void wsi_top_changed(void);
 static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32SurfaceCreateInfoKHR_ *info, const VkAllocationCallbacks *a, VkSurfaceKHR *out)
 {
     (void)a;
+    if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
     tt_window *w = tt_window_get(info->hwnd);
     if ((!w && tt_xwin_owner(info->hwnd, NULL)) || (w && tt_xembed_host(info->hwnd))) {   /* another process's window, or ours embedded in one: a headless surface, Titania's swapchains */
         VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
@@ -552,9 +563,8 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", info->hwnd, r);
         return r;
     }
-    if (!w) return VK_ERROR_INITIALIZATION_FAILED;
     void *display = NULL;
-    void *wls = (w->wl && tt_wl_available()) ? tt_wl_vulkan_surface(w->wl, &display) : NULL;
+    void *wls = (w && w->wl && tt_wl_available()) ? tt_wl_vulkan_surface(w->wl, &display) : NULL;
     VkResult r;
     if (wls) {
         VkWaylandSurfaceCreateInfoKHR ci = { VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR, NULL, 0, ((wl_display*)display), ((wl_surface*)wls) };
@@ -666,6 +676,7 @@ static void fix_extent(VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c)
 {
+    if (surface_is_windowless(s)) return VK_ERROR_SURFACE_LOST_KHR;
     VkResult r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, __ATOMIC_ACQUIRE)(pd, s, c);
     if (r == VK_SUCCESS) {
         fix_extent(s, c);
@@ -675,6 +686,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilitiesK
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice pd, const VkPhysicalDeviceSurfaceInfo2KHR *info, VkSurfaceCapabilities2KHR *c)
 {
+    if (info && surface_is_windowless(info->surface)) return VK_ERROR_SURFACE_LOST_KHR;
     VkResult r = __atomic_load_n(&tt_real_vkGetPhysicalDeviceSurfaceCapabilities2KHR, __ATOMIC_ACQUIRE)(pd, info, c);
     if (r == VK_SUCCESS) {
         fix_extent(info->surface, &c->surfaceCapabilities);
@@ -3108,7 +3120,7 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
 {
     PFN_vkCreateSwapchainKHR real_cs = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE);
     void *wls = surface_wls(ci->surface);
-    if (!wls) return real_cs(dev, ci, NULL, out);
+    if (!wls) return surface_is_windowless(ci->surface) ? VK_ERROR_INITIALIZATION_FAILED : real_cs(dev, ci, NULL, out);
     HWND hwnd = surface_hwnd(ci->surface);
     wsi_chain *slot = NULL;
     {
