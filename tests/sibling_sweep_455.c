@@ -441,6 +441,13 @@ static void test_loader_parity(void)
     CHECK(GetProcAddress(nt, "memcpy") != NULL);           /* ntdll's C-runtime subset stays */
     CHECK(GetProcAddress(nt, "_vsnprintf") != NULL);
     CHECK(eat_find(nt, "_wcsicmp") != NULL);
+    /* setjmp/longjmp are ntdll exports on x64 only (ntdll.spec: -arch=!i386); bug: i386 took msvcrt's */
+#ifdef _WIN64
+    CHECK(eat_find(nt, "longjmp") != NULL && GetProcAddress(nt, "_setjmp") != NULL);
+#else
+    CHECK(eat_find(nt, "longjmp") == NULL && eat_find(nt, "_setjmp") == NULL);
+    CHECK(GetProcAddress(nt, "longjmp") == NULL && GetProcAddress(nt, "_setjmp") == NULL && GetProcAddress(nt, "_setjmpex") == NULL);
+#endif
     CHECK(GetProcAddress(nt, "CertOpenStore") == NULL);
     CHECK(GetProcAddress(nt, "CreateFileW") == NULL);
 
