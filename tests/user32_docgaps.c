@@ -457,6 +457,50 @@ static void test_585_text(void)
     CHECK(GetTabbedTextExtentW((HDC)(ULONG_PTR)0xdeadbeef, L"a\tb", 3, 0, NULL) == 0 && TabbedTextOutW((HDC)(ULONG_PTR)0xdeadbeef, 0, 0, L"a", 1, 0, NULL, 0) == 0);
     ReleaseDC(NULL, dc);
 }
+static UINT sbm_seen; static int idle_seen; static MDICREATESTRUCTW mdi_seen;
+static LRESULT CALLBACK spy_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m >= SBM_SETPOS && m <= SBM_GETSCROLLINFO) { sbm_seen = m; return 3; }
+    if (m == WM_NCCREATE && (((CREATESTRUCTW *)lp)->dwExStyle & WS_EX_MDICHILD)) mdi_seen = *(MDICREATESTRUCTW *)((CREATESTRUCTW *)lp)->lpCreateParams;
+    if (m == WM_ENTERIDLE && wp == MSGF_MENU) { idle_seen++; EndMenu(); PostMessageW(h, WM_NULL, 0, 0); }
+    return DefWindowProcW(h, m, wp, lp);
+}
+static void test_585_messages(void)
+{
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = spy_proc; wc.lpszClassName = L"spy585"; RegisterClassW(&wc);
+    HWND h = CreateWindowW(L"spy585", L"", WS_POPUP | WS_VISIBLE, 0, 0, 50, 50, NULL, NULL, NULL, NULL);
+    MSG m; SCROLLINFO si = { sizeof si, SIF_ALL };
+    int lo, hi;
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    /* the scroll functions on a control are messages to it */
+    CHECK(GetScrollPos(h, SB_CTL) == 3 && sbm_seen == SBM_GETPOS);
+    GetScrollRange(h, SB_CTL, &lo, &hi); CHECK(sbm_seen == SBM_GETRANGE);
+    CHECK(SetScrollPos(h, SB_CTL, 5, FALSE) == 3 && sbm_seen == SBM_SETSCROLLINFO);
+    CHECK(GetScrollInfo(h, SB_CTL, &si) && sbm_seen == SBM_GETSCROLLINFO);
+    sbm_seen = 0; CHECK(SetScrollRange(h, SB_CTL, 0, 9, FALSE) && sbm_seen == SBM_SETSCROLLINFO);
+    HWND sb = CreateWindowW(L"scrollbar", L"", WS_CHILD, 0, 0, 50, 20, h, NULL, NULL, NULL);
+    CHECK(SetScrollRange(sb, SB_CTL, 2, 9, FALSE) && GetScrollRange(sb, SB_CTL, &lo, &hi) && lo == 2 && hi == 9);
+    SetScrollPos(sb, SB_CTL, 5, FALSE); CHECK(SetScrollPos(sb, SB_CTL, 6, FALSE) == 5 && GetScrollPos(sb, SB_CTL) == 6);
+    /* a bad MSG pointer: the message goes, the queue still works */
+    PostMessageW(h, WM_APP, 0, 0);
+    FAILS_WITH(PeekMessageW(NULL, h, WM_APP, WM_APP, PM_REMOVE), ERROR_NOACCESS);
+    CHECK(GetMessageW(NULL, h, WM_APP, WM_APP) == -1);
+    CHECK(!PeekMessageW(&m, h, WM_APP, WM_APP, PM_REMOVE) && PostMessageW(h, WM_APP, 0, 0) && PeekMessageW(&m, h, WM_APP, WM_APP, PM_REMOVE));
+    /* an MDI child gets an MDICREATESTRUCT with the original values */
+    HWND kid = CreateWindowExW(WS_EX_MDICHILD, L"spy585", L"t", 0, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, h, NULL, NULL, (void *)(LONG_PTR)77);
+    CHECK(kid && mdi_seen.lParam == 77 && mdi_seen.x == CW_USEDEFAULT && mdi_seen.cy == CW_USEDEFAULT && mdi_seen.style == 0 && !wcscmp(mdi_seen.szTitle, L"t"));
+    CHECK((GetWindowLongW(kid, GWL_STYLE) & (WS_CHILD | WS_CAPTION)) == (WS_CHILD | WS_CAPTION));
+    /* an open menu tells its owner that it waits */
+    HMENU pm = CreatePopupMenu(); AppendMenuA(pm, MF_STRING, 4, "x");
+    TrackPopupMenu(pm, TPM_RETURNCMD, 5, 5, 0, h, NULL);
+    CHECK(idle_seen > 0); DestroyMenu(pm);
+    DestroyWindow(h);
+    char buf[64]; DWORD need = 0;
+    HDESK d = GetThreadDesktop(GetCurrentThreadId());
+    CHECK(GetUserObjectInformationA(d, UOI_TYPE, buf, sizeof buf, &need) && need == 8);
+    FAILS_WITH(GetUserObjectInformationA(d, UOI_TYPE, NULL, 0, &need), ERROR_INSUFFICIENT_BUFFER);
+    CHECK(need == 16);
+}
 /* waits that never ended: GetComboBoxInfo and SetClipboardViewer need no answer from the window's thread,
  * HWND_BOTTOM and 0xFFFF as PeekMessage's window mean thread messages */
 static HANDLE go, ready;
@@ -542,6 +586,7 @@ int main(int argc, char **argv)
     test_585_menus();
     test_585_text();
     test_585_waits();
+    test_585_messages();
     test_popup();
     test_polygon();
     test_feedback();
