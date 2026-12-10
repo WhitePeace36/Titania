@@ -804,12 +804,6 @@
     "src/setupapi_inf.cpp": [
       "tt_SetupGetFieldCount"
     ],
-    "src/shlwapi_stream.cpp": [
-      "tt_IStream_Read",
-      "tt_IStream_Reset",
-      "tt_IStream_Size",
-      "tt_IStream_Write"
-    ],
     "src/shlwapi_ui.cpp": [
       "tt_SHRegisterClassA",
       "tt_SHRegisterClassW"

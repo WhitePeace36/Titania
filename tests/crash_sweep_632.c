@@ -307,7 +307,7 @@ static void check_splitter_pin_mt(const GUID *clsid, const WCHAR *pin_id, ULONG 
     typedef HRESULT (WINAPI *pNext_t)(void *, ULONG, struct AM_MT_632 **, ULONG *);
     void **fv = *(void ***)flt;
     void *pin = NULL;
-    hr = ((pFindPin_t)fv[10])(flt, pin_id, &pin);
+    hr = ((pFindPin_t)fv[11])(flt, pin_id, &pin);
     CHECK(hr == S_OK && pin != NULL, "%s FindPin hr=0x%08lx", label, (unsigned long)hr);
     if (pin) {
         void **pv = *(void ***)pin;
