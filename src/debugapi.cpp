@@ -502,11 +502,11 @@ static void *ntdll_export(const char *name)
 }
 /* the initial breakpoint and a break-in's: an int3 in DbgBreakPoint as the debugger sees it; nothing happens either
  * way (LdrpDoDebuggerBreak and DbgUiRemoteBreakin catch it) */
-void report_breakpoint(void)
+void report_breakpoint(bool initial = false)
 {
     alignas(16) CONTEXT c;
     capture(&c);
-    uintptr_t bp = (uintptr_t)ntdll_export("DbgBreakPoint");
+    uintptr_t bp = (uintptr_t)ntdll_export(initial ? "DbgUserBreakPoint" : "DbgBreakPoint");
     EXCEPTION_RECORD rec = {};
     rec.ExceptionCode = 0x80000003; rec.ExceptionAddress = (void *)bp; rec.NumberParameters = 1;
     set_pc(&c, bp + 1);
@@ -531,7 +531,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     pthread_mutex_lock(&state_lock);
     if (port_fd >= 0) { pthread_mutex_unlock(&state_lock); close(fd); return ERROR_INVALID_PARAMETER; }   /* STATUS_PORT_ALREADY_SET */
     int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-    port_fd = fd; kill_on_exit = true; no_inherit = created && only_this;
+    port_fd = fd; kill_on_exit = true; no_inherit = !created || only_this;
     __atomic_store_n(&start_sent, 0, __ATOMIC_RELEASE);   /* (set once CREATE_PROCESS went out: process_start, attach_events) */
     __atomic_store_n(&attach_pending, created ? 0u : 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&pending_breakin, (!created && auto_breakin) ? 1u : 0u, __ATOMIC_RELEASE);
@@ -564,7 +564,7 @@ DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
     }
     case HD_QUERY:
         if (fd >= 0) close(fd);
-        *out = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 ? 1u | (no_inherit ? 2u : 0u) : 0u;
+        *out = (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 ? 1u : 0u) | (no_inherit ? 2u : 0u);
         return 0;
     case HD_BREAK: {
         if (fd >= 0) close(fd);
@@ -691,7 +691,7 @@ void tt_dbg_process_start(tt_module *main)
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);
     send_event(&m, &c, img);
     for (const mod_info &i : modules_now(true)) { fill_dll(&m, i, (DWORD)self->tid); capture(&c); send_event(&m, &c, image_fd(i)); }
-    report_breakpoint();
+    report_breakpoint(true);
 }
 bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set)
 {
@@ -1507,7 +1507,7 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
     }
 
     pthread_mutex_lock(&d->mu);
-    target *t = add_target_locked(d, pid, sv[0], hp, false);
+    target *t = add_target_locked(d, pid, sv[0], hp, true);
     t->attach_q = std::move(init_q);
     t->attach_pos = 0;
     pthread_mutex_unlock(&d->mu);

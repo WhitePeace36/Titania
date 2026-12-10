@@ -2516,11 +2516,12 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
     if (proc_ref) {
         tt_object *o = proc_ref.get();
         tt::ScopedLock l(job_lock);
-        bool broke_one = false;
+        bool breaking = breakaway;
         for (size_t idx = self_jobs.size(); idx-- > 0;) {
             job *j = self_jobs[idx];
             if (j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) continue;
-            if (breakaway && !broke_one && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) { broke_one = true; continue; }
+            if (breaking && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) continue;
+            breaking = false;
             job_attach_locked(j, o);
         }
     }
@@ -2560,6 +2561,8 @@ static NTSTATUS create_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);
     probed_job_oa poa;
     if (NTSTATUS st = probe_job_oa(oa, &poa, true)) return st;
     std::u16string n;
@@ -2577,6 +2580,8 @@ static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero = NULL;
+    memcpy(out, &zero, sizeof zero);
     if (!oa) return J_INVALID_PARAMETER;
     probed_job_oa poa;
     if (NTSTATUS st = probe_job_oa(oa, &poa, false)) return st;
@@ -3147,6 +3152,17 @@ NTSTATUS win32_err_to_up_status(DWORD e)
     }
 }
 } // namespace
+
+bool tt_spawn_process_image_info(const char *unix_path, void *out_sii, size_t out_sz)
+{
+    if (!unix_path || !out_sii || out_sz != sizeof(SECTION_IMAGE_INFORMATION_)) return false;
+    SECTION_IMAGE_INFORMATION_ sii = {};
+    ULONG fail_state = 0;
+    USHORT fail_dll = 0;
+    if (read_pe_image_info(unix_path, sii, 0, false, 0, fail_state, fail_dll) != UP_SUCCESS) return false;
+    memcpy(out_sii, &sii, sizeof sii);
+    return true;
+}
 
 static WINAPI NTSTATUS tt_NtCreateUserProcess(
     HANDLE *ProcessHandle,

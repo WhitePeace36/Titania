@@ -1101,6 +1101,7 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
             { "ExitThread",                            "NTDLL.RtlExitUserThread" },
             { "GetCurrentProcessorNumber",             "NTDLL.NtGetCurrentProcessorNumber" },
             { "FlushProcessWriteBuffers",              "NTDLL.NtFlushProcessWriteBuffers" },
+            { "CtrlRoutine",                           "KERNELBASE.CtrlRoutine" },
 #ifdef __x86_64__
             { "__C_specific_handler",                  "NTDLL.__C_specific_handler" },
             { "__chkstk",                              "NTDLL.__chkstk" },

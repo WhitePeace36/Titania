@@ -305,6 +305,11 @@ Apt *sta_here(void)
     if (my_apt) return my_apt;
     long id = tt_com_apartment();
     if (id <= 0) return nullptr;
+    static bool ole32_loaded;
+    if (!__atomic_load_n(&ole32_loaded, __ATOMIC_ACQUIRE)) {
+        if (tt_load_library("ole32.dll", nullptr))
+            __atomic_store_n(&ole32_loaded, true, __ATOMIC_RELEASE);
+    }
     Apt *a = new Apt{ id, nullptr, eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {}, false, 0, 0, false, 0 };
     static const WCHAR cls[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','C','l','a','s','s',0 };
     static const WCHAR name[] = { 'O','l','e','M','a','i','n','T','h','r','e','a','d','W','n','d','N','a','m','e',0 };

@@ -452,6 +452,31 @@ static void process_params_fill(void)
 {
     RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
     pp->Flags |= 1;   /* RTL_USER_PROC_PARAMS_NORMALIZED: string buffers below are absolute pointers */
+    if (!(tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG))) {
+        bool has_ifeo = false;
+        const char *base = tt_argv[0] ? tt_argv[0] : "";
+        if (const char *s1 = strrchr(base, '\\')) base = s1 + 1;
+        if (const char *s2 = strrchr(base, '/')) base = s2 + 1;
+        if (*base) {
+            std::string sub = std::string("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\") + base;
+            WCHAR *subw = tt_u2w(sub.c_str(), -1);
+            if (subw) {
+                DWORD saved_err = tt_get_last_error();
+                typedef LONG (WINAPI *rok_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+                typedef LONG (WINAPI *rck_t)(HANDLE);
+                rok_t rok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+                rck_t rck = (rck_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+                HANDLE hk = NULL;
+                if (rok && rck && !rok((HANDLE)(intptr_t)(LONG)0x80000002, subw, 0, 0x20019 /* KEY_READ */, &hk)) {
+                    has_ifeo = true;
+                    rck(hk);
+                }
+                tt_set_last_error(saved_err);
+                free(subw);
+            }
+        }
+        if (!has_ifeo) pp->Flags |= 0x4000u;   /* RTL_USER_PROC_PARAMS_IMAGE_KEY_MISSING */
+    }
     pp->CommandLine.Buffer = tt_cmdline_w;
     pp->CommandLine.Length = (USHORT)(tt_wcslen(tt_cmdline_w) * 2);
     pp->CommandLine.MaximumLength = pp->CommandLine.Length + 2;

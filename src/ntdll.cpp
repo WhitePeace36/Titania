@@ -1927,7 +1927,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
         LONG set = self_process(h) ? __atomic_load_n(&proc_debug_flags, __ATOMIC_RELAXED) : -1;
-        ULONG fl = set >= 0 ? (ULONG)set : dbg && only ? 0 : 1;
+        ULONG fl = set >= 0 ? (ULONG)set : only ? 0 : 1;
         memcpy(b, &fl, sizeof fl);
         return ST_SUCCESS;
     }
@@ -2013,6 +2013,39 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             else c = zero;
         }
         memcpy(b, &c, sizeof c);
+        return ST_SUCCESS;
+    }
+    case 37: {   /* ProcessImageInformation: SECTION_IMAGE_INFORMATION (64B x64, 48B i386) */
+        constexpr ULONG sii_sz = TT_64 ? 64u : 48u;
+        if (!exact(sii_sz)) return ST_INFO_LENGTH_MISMATCH;
+        extern bool tt_spawn_process_image_info(const char *unix_path, void *out_sii, size_t out_sz);
+        uint8_t sii[64] = {};
+        bool ok = false;
+        if (self_process(h)) {
+            if (tt_main_module && tt_main_module->unix_path)
+                ok = tt_spawn_process_image_info(tt_main_module->unix_path, sii, sii_sz);
+        } else {
+            extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);
+            DWORD err = 0;
+            WCHAR *img = tt_image_of_handle(h, false, &err);
+            if (img) {
+                char *u = tt_w2u(img, -1);
+                free(img);
+                if (u) {
+                    char *ux = tt_win_to_unix(u);
+                    free(u);
+                    if (ux) {
+                        ok = tt_spawn_process_image_info(ux, sii, sii_sz);
+                        free(ux);
+                    }
+                }
+            }
+        }
+        if (!ok) {
+            USHORT mach = TT_64 ? 0x8664u : 0x014Cu;
+            memcpy(sii + (TT_64 ? 0x30u : 0x20u), &mach, sizeof mach);
+        }
+        memcpy(b, sii, sii_sz);
         return ST_SUCCESS;
     }
     case 4: {   /* ProcessTimes: KERNEL_USER_TIMES */
@@ -2886,6 +2919,13 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         }
         else if (o && tt_alpc::port_object_name(o.get(), s)) {}
         else if (o && o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
+        else if (o && o->type == TT_OBJ_FILE && o->u.file.pipe) {
+            std::string pn; bool pdir = false;
+            if (tt_pipe_nt_root(h, "", &pn, &pdir)) {
+                if (!pn.empty() && pn[0] == '\\') pn.erase(0, 1);
+                s = u"\\Device\\NamedPipe\\" + wide(pn);
+            }
+        }
         else if (o && o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
             /* the canonical name (shobj.cpp tt_pns_translate): "Global\x" in \BaseNamedObjects, "x" in the session's
              * directory (Wine ntdll/tests/om.c); a private namespace's "\1<key>\x" as before */
@@ -3743,37 +3783,58 @@ static NTSTATUS_ nt_query_license_value_impl(const UNICODE_STRING *name, ULONG *
         if (!read_host_us(name, uname)) return ST_INVALID_PARAMETER;
     }
     if (uname.empty()) return ST_INVALID_PARAMETER;
+    auto answer_val = [&](ULONG vt, const void *vp, ULONG cbd) -> NTSTATUS_ {
+        memcpy(ret, &cbd, sizeof cbd);
+        if (type) memcpy(type, &vt, sizeof vt);
+        if (len < cbd || (!data && cbd)) return ST_BUFFER_TOO_SMALL;
+        if (cbd) memcpy(data, vp, cbd);
+        return ST_SUCCESS;
+    };
+    auto eq_ascii_ci = [&](const char *lit) -> bool {
+        size_t n = strlen(lit);
+        if (uname.size() != n) return false;
+        for (size_t i = 0; i < n; i++) {
+            char16_t a = uname[i], b = (unsigned char)lit[i];
+            if ((a < 128 ? tolower((int)a) : (int)a) != tolower((int)b)) return false;
+        }
+        return true;
+    };
     FN(rgv, "advapi32", RegGetValueW, LONG (WINAPI *RegGetValueW_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *));
     static const char16_t key[] = u"SYSTEM\\CurrentControlSet\\Control\\ProductOptions";
     DWORD size = 0;
     HANDLE hklm = (HANDLE)(intptr_t)(LONG)0x80000002;
-    if (rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8 /* RRF_RT_REG_BINARY */, NULL, NULL, &size) || size < 20) return ST_OBJECT_NAME_NOT_FOUND;
-    std::vector<BYTE> blob(size);
-    if (rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8, NULL, blob.data(), &size)) return ST_OBJECT_NAME_NOT_FOUND;
-    blob.resize(size);
-    auto rd16 = [&](size_t o) { return (ULONG)(blob[o] | blob[o + 1] << 8); };
-    ULONG values = blob[4] | blob[5] << 8 | blob[6] << 16 | (ULONG)blob[7] << 24;
-    size_t end = 20 + (size_t)values < blob.size() ? 20 + (size_t)values : blob.size();
-    ULONG nl = (ULONG)(uname.size() * 2);
-    for (size_t o = 20; o + 16 <= end;) {
-        ULONG rec = rd16(o), cbn = rd16(o + 2), vt = rd16(o + 4), cbd = rd16(o + 6);
-        if (rec < 16 || o + rec > end || 16 + (size_t)cbn + cbd > rec) break;   /* damaged: no further values */
-        if (cbn == nl) {
-            const BYTE *n = blob.data() + o + 16;
-            bool eq = true;
-            for (ULONG i = 0; i < nl / 2 && eq; i++) {
-                char16_t a = (char16_t)(n[2 * i] | n[2 * i + 1] << 8), b = uname[i];
-                if (a < 128 && b < 128) eq = tolower(a) == tolower(b); else eq = a == b;
-            }
-            if (eq) {
-                memcpy(ret, &cbd, sizeof cbd);
-                if (type) memcpy(type, &vt, sizeof vt);
-                if (len < cbd || (!data && cbd)) return ST_BUFFER_TOO_SMALL;
-                if (cbd) memcpy(data, n + cbn, cbd);
-                return ST_SUCCESS;
+    if (!rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8 /* RRF_RT_REG_BINARY */, NULL, NULL, &size) && size >= 20) {
+        std::vector<BYTE> blob(size);
+        if (!rgv(hklm, (const WCHAR *)key, (const WCHAR *)u"ProductPolicy", 8, NULL, blob.data(), &size) && size >= 20) {
+            blob.resize(size);
+            auto rd16 = [&](size_t o) { return (ULONG)(blob[o] | blob[o + 1] << 8); };
+            ULONG values = blob[4] | blob[5] << 8 | blob[6] << 16 | (ULONG)blob[7] << 24;
+            size_t end = 20 + (size_t)values < blob.size() ? 20 + (size_t)values : blob.size();
+            ULONG nl = (ULONG)(uname.size() * 2);
+            for (size_t o = 20; o + 16 <= end;) {
+                ULONG rec = rd16(o), cbn = rd16(o + 2), vt = rd16(o + 4), cbd = rd16(o + 6);
+                if (rec < 16 || o + rec > end || 16 + (size_t)cbn + cbd > rec) break;   /* damaged: no further values */
+                if (cbn == nl) {
+                    const BYTE *n = blob.data() + o + 16;
+                    bool eq = true;
+                    for (ULONG i = 0; i < nl / 2 && eq; i++) {
+                        char16_t a = (char16_t)(n[2 * i] | n[2 * i + 1] << 8), b = uname[i];
+                        if (a < 128 && b < 128) eq = tolower(a) == tolower(b); else eq = a == b;
+                    }
+                    if (eq) return answer_val(vt, n + cbn, cbd);
+                }
+                o += rec;
             }
         }
-        o += rec;
+    }
+    /* Built-in Windows MUI license policy defaults when not overridden in ProductPolicy */
+    if (eq_ascii_ci("Kernel-MUI-Language-Allowed")) {
+        static const char16_t empty_val[] = u"EMPTY";
+        return answer_val(1 /* REG_SZ */, empty_val, (ULONG)sizeof empty_val);
+    }
+    if (eq_ascii_ci("Kernel-MUI-Number-Allowed")) {
+        ULONG one = 1;
+        return answer_val(4 /* REG_DWORD */, &one, sizeof one);
     }
     return ST_OBJECT_NAME_NOT_FOUND;
 }

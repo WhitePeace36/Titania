@@ -1157,7 +1157,8 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     /* a debugger attached (ProcessDebugPort): EXCEPTION_CONTINUE_SEARCH without the program's filter, so the exception
      * reaches the debugger as its second chance (as Windows' UnhandledExceptionFilter) */
     if (tt_dbg_on) return 0;
-    LONG r = call_top_filter(ep);
+    veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
+    LONG r = f ? f(ep) : 0;
     if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
     if (tt_dbg_aedebug_launch() && tt_dbg_on) return 0;
     return 1 /* EXCEPTION_EXECUTE_HANDLER */;

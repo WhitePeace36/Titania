@@ -287,10 +287,14 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
 {
     struct PII { HANDLE ProcessId; UNICODE_STRING ImageName; };
     ULONG sz = sizeof(PII);
-    if (ret) memcpy(ret, &sz, sizeof sz);
-    if (len != sizeof(PII) || !buf) return ST_INFO_LENGTH_MISMATCH;
+    if (len != sizeof(PII) || !buf) {
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        return ST_INFO_LENGTH_MISMATCH;
+    }
     PII pi;
     memcpy(&pi, buf, sizeof pi);
+    if (pi.ImageName.Length != 0) return ST_INVALID_PARAMETER;
+    if (ret) memcpy(ret, &sz, sizeof sz);
     DWORD pid = (DWORD)(ULONG_PTR)pi.ProcessId;
     std::u16string img;
     if (WCHAR *w = tt_process_image_path(pid)) {
@@ -310,6 +314,7 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
     memcpy(pi.ImageName.Buffer, img.c_str(), need);
     pi.ImageName.Length = (USHORT)(need - 2);
+    pi.ImageName.MaximumLength = need;
     memcpy(buf, &pi, sizeof pi);
     return ST_SUCCESS;
 }
@@ -556,6 +561,23 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
     return ST_SUCCESS;
 }
 
+/* SystemProcessorIdleCycleTimeInformation (83): one ULONGLONG per logical processor in group 0 */
+static NTSTATUS proc_idle_cycle_time(void *buf, ULONG len, ULONG *ret)
+{
+    int n = tt_ncpus();
+    if (n < 1) n = 1;
+    ULONG need = (ULONG)n * (ULONG)sizeof(uint64_t);
+    if (ret) memcpy(ret, &need, sizeof need);
+    if (len < need || !buf) return (NTSTATUS)0xC0000023u;   /* STATUS_BUFFER_TOO_SMALL */
+    std::vector<tt_cpu_time> c((size_t)n);
+    tt_cpu_times(c.data(), n);
+    for (int i = 0; i < n; i++) {
+        uint64_t cyc = c[(size_t)i].idle * 1000ull;
+        memcpy((uint8_t *)buf + (size_t)i * sizeof(uint64_t), &cyc, sizeof cyc);
+    }
+    return ST_SUCCESS;
+}
+
 /* the classes ntdll.cpp's NtQuerySystemInformation does not handle itself */
 NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
 {
@@ -567,6 +589,27 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 63: return processor_info(buf, len, ret, 0);
     case 2: return performance_info(buf, len, ret);
     case 11: return system_module_info(buf, len, ret);
+    case 21: {   /* SystemFileCacheInformation: SYSTEM_CACHE_INFORMATION (64B x64, 36B i386) */
+        struct SYS_CACHE_INFO_ {
+            SIZE_T CurrentSize, PeakSize;
+            ULONG PageFaultCount;
+            SIZE_T MinimumWorkingSet, MaximumWorkingSet;
+            SIZE_T CurrentSizeIncludingTransitionInPages, PeakSizeIncludingTransitionInPages;
+            ULONG TransitionRePurposeCount, Flags;
+        };
+        static_assert(sizeof(SYS_CACHE_INFO_) == (TT_64 ? 64 : 36), "SYSTEM_CACHE_INFORMATION");
+        ULONG sz = sizeof(SYS_CACHE_INFO_);
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        tt_mem m; tt_mem_snapshot(&m);
+        SYS_CACHE_INFO_ o = {};
+        o.CurrentSize = (SIZE_T)(m.cache_kb * 1024ull);
+        o.PeakSize = o.CurrentSize;
+        o.CurrentSizeIncludingTransitionInPages = (SIZE_T)(m.cache_kb / 4ull);
+        o.PeakSizeIncludingTransitionInPages = o.CurrentSizeIncludingTransitionInPages;
+        memcpy(buf, &o, sizeof o);
+        return ST_SUCCESS;
+    }
     case 28: {   /* SYSTEM_TIME_ADJUSTMENT_QUERY { ULONG TimeAdjustment, TimeIncrement; BOOLEAN Enable; } */
         ULONG sz = 12;
         if (ret) memcpy(ret, &sz, sizeof sz);
@@ -588,6 +631,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     }
     case 76: return firmware_table(buf, len, ret);
     case 77: return system_module_info_ex(buf, len, ret);
+    case 83: return proc_idle_cycle_time(buf, len, ret);
     case 88: return process_id_info(buf, len, ret);
     case 90: return boot_environment(buf, len, ret);
     case 140: {   /* SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION { ULONG Flags; ULONG BitmapOffset; } */
@@ -639,6 +683,13 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     if (qlen && !tt_probe_read_range(query, qlen, &pst)) return pst;
     switch (cls) {
+    case 83: {   /* SystemProcessorIdleCycleTimeInformation: query = USHORT group (only group 0) */
+        if (!query || qlen != sizeof(USHORT)) return ST_INVALID_PARAMETER;
+        USHORT grp = 0;
+        memcpy(&grp, query, sizeof grp);
+        if (grp != 0) return ST_INVALID_PARAMETER;
+        return proc_idle_cycle_time(buf, len, ret);
+    }
     case 107: {   /* SystemLogicalProcessorAndGroupInformation: query = LOGICAL_PROCESSOR_RELATIONSHIP */
         if (!query || qlen < sizeof(DWORD)) return ST_INVALID_PARAMETER;
         int rel = 0;
