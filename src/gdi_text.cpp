@@ -1953,8 +1953,9 @@ std::u16string expand_tabs(const std::u16string &s, int tabchars)
     for (char16_t c : s) { if (c == u'\t') { size_t n = tabchars - o.size() % tabchars; o.append(n, u' '); } else o += c; }
     return o;
 }
+struct DRAWTEXTPARAMS_ { UINT cbSize; int iTabLength, iLeftMargin, iRightMargin; UINT uiLengthDrawn; };
 }
-static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, void *params)
+static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params)
 {
     /* Windows' order (Wine user32:text test_DrawTextCalcRect): with a bad DC nothing else is looked at (wild
      * string and rectangle pointers are fine, the last error stays), a count of 0 on a non-empty string answers
@@ -1966,11 +1967,19 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, v
     int lh = tm.tmHeight + ((fmt & 0x2000 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
     if (!rc) return 0;
     if (str[0] && n == 0) return lh;
-    if (params && *(const UINT *)params != 20 /* sizeof(DRAWTEXTPARAMS) */) return 0;
+    if (params && params->cbSize != sizeof *params) return 0;
     std::u16string text = n < 0 ? std::u16string((const char16_t *)str) : std::u16string((const char16_t *)str, (size_t)n);
-    int tabchars = (fmt & DT_TABSTOP) ? (int)((fmt >> 8) & 0xFF) : 8;
+    if (text.empty()) {
+        if (fmt & DT_CALCRECT) { rc->right = rc->left; rc->bottom = rc->top + (fmt & DT_SINGLELINE ? lh : 0); }
+        return lh;
+    }
+    /* the tab length is DRAWTEXTPARAMS' field, or bits 8-15 of DrawText's format (which then name no options) */
+    int tabchars = !(fmt & DT_TABSTOP) ? 8 : params ? params->iTabLength : (int)((fmt >> 8) & 0xFF);
+    if ((fmt & DT_TABSTOP) && !params) fmt &= ~0xFF00u;
     if (tabchars <= 0) tabchars = 8;
-    int maxw = rc->right - rc->left;
+    const int lmargin = params ? params->iLeftMargin : 0, rmargin = params ? params->iRightMargin : 0;
+    if (params) params->uiLengthDrawn = (UINT)text.size();
+    const int left = rc->left + lmargin, right = rc->right - rmargin, maxw = right - left;
     /* break into lines */
     std::vector<std::u16string> lines;
     if (fmt & DT_SINGLELINE) { std::u16string l; for (char16_t c : text) if (c != u'\r' && c != u'\n') l += c; lines.push_back(l); }
@@ -2025,8 +2034,7 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, v
         widest = std::max(widest, text_width(h, s));
     }
     if (fmt & DT_CALCRECT) {
-        rc->right = rc->left + ((fmt & DT_WORDBREAK) && !(fmt & DT_SINGLELINE) ? std::min(widest, std::max(widest, maxw)) : widest);
-        if ((fmt & DT_WORDBREAK) && widest <= maxw) rc->right = rc->left + widest;
+        rc->right = rc->left + lmargin + widest + rmargin;
         rc->bottom = rc->top + total_h;
         return total_h;
     }
@@ -2038,7 +2046,7 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, v
     UINT opts = (fmt & DT_NOCLIP) ? 0 : 4 /* ETO_CLIPPED */;
     for (size_t i = 0; i < shown.size(); i++, y += lh) {
         int w = text_width(h, shown[i]);
-        int x = (fmt & DT_CENTER) ? rc->left + (maxw - w) / 2 : (fmt & DT_RIGHT) ? rc->right - w : rc->left;
+        int x = (fmt & DT_CENTER) ? left + (maxw - w) / 2 : (fmt & DT_RIGHT) ? right - w : left;
         if (!(fmt & DT_PREFIXONLY)) tt_ExtTextOutW(h, x, y, opts, rc, (LPCWSTR)shown[i].c_str(), (UINT)shown[i].size(), nullptr);
         if (ul[i] >= 0 && !(fmt & DT_HIDEPREFIX) && ul[i] < (int)shown[i].size()) {   /* underline the prefixed character */
             int x0 = x + text_width(h, shown[i].substr(0, (size_t)ul[i])), x1 = x + text_width(h, shown[i].substr(0, (size_t)ul[i] + 1));
@@ -2054,18 +2062,29 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, v
     return total_h;
 }
 static WINAPI int tt_DrawTextW(HDC h, LPCWSTR s, int n, RECT *rc, UINT fmt) { return tt_DrawTextExW(h, (LPWSTR)s, n, rc, fmt & ~DT_MODIFYSTRING, nullptr); }
-static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt)
+/* Windows' order (Wine's DrawTextExA): the DC before the string, a count of 0 draws nothing, a NULL string is an
+ * empty one; the text goes by its length (bug: it ended at an embedded NUL) */
+static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params)
 {
-    if (!s) return 0;
-    std::string a = n < 0 ? std::string(s) : std::string(s, (size_t)n);
-    tt::A16 w(a.c_str());
-    return tt_DrawTextExW(h, (LPWSTR)w.c_str(), -1, rc, fmt & ~DT_MODIFYSTRING, nullptr);
+    TEXTMETRICW_ tm;
+    if (!tt_GetTextMetricsW(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!n || (!s && n > 0)) return 0;
+    if (n < 0) n = s ? (int)strlen(s) : 0;
+    int wn = n ? tt_acp_to_utf16(s, n, nullptr, 0) : 0;
+    if (wn < 0) wn = 0;
+    std::u16string w((size_t)wn + 5, u'\0');   /* DT_MODIFYSTRING adds up to four characters */
+    if (wn) tt_acp_to_utf16(s, n, (WCHAR *)w.data(), wn);
+    bool modify = wn && fmt & DT_MODIFYSTRING;
+    int r = tt_DrawTextExW(h, (LPWSTR)w.data(), modify || !wn ? -1 : wn, rc, fmt, params);
+    if (modify && r) tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, s, n + 4);
+    return r;
 }
-static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, void *p) { (void)p; return tt_DrawTextA(h, s, n, rc, fmt); }
+static WINAPI int tt_DrawTextA(HDC h, LPCSTR s, int n, RECT *rc, UINT fmt) { return tt_DrawTextExA(h, (LPSTR)s, n, rc, fmt & ~DT_MODIFYSTRING, nullptr); }
 /* tab stops: the given positions, then multiples of the last one (or of 8 average characters) */
 static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, const INT *tabs, int origin, bool draw)
 {
-    TEXTMETRICW_ tm; tt_GetTextMetricsW(h, &tm);
+    TEXTMETRICW_ tm;
+    if (!tt_GetTextMetricsW(h, &tm)) return 0;
     int defw = ntabs == 1 && tabs ? tabs[0] : 8 * tm.tmAveCharWidth;
     if (defw <= 0) defw = 8 * std::max<LONG>(1, tm.tmAveCharWidth);
     int pos = x, start = 0;
@@ -2087,14 +2106,16 @@ static int tab_extent(HDC h, int x, int y, const WCHAR *s, int n, int ntabs, con
 static WINAPI LONG tt_TabbedTextOutW(HDC h, int x, int y, LPCWSTR s, int n, int ntabs, const INT *tabs, int origin)
 {
     if (!s) return 0;
-    TEXTMETRICW_ tm; tt_GetTextMetricsW(h, &tm);
+    TEXTMETRICW_ tm;
+    if (!tt_GetTextMetricsW(h, &tm)) return 0;
     int w = tab_extent(h, x, y, s, n, ntabs, tabs, origin, true);
     return (LONG)((DWORD)w | ((DWORD)tm.tmHeight << 16));
 }
 static WINAPI DWORD tt_GetTabbedTextExtentW(HDC h, LPCWSTR s, int n, int ntabs, const INT *tabs)
 {
     if (!s) return 0;
-    TEXTMETRICW_ tm; tt_GetTextMetricsW(h, &tm);
+    TEXTMETRICW_ tm;
+    if (!tt_GetTextMetricsW(h, &tm)) return 0;
     int w = tab_extent(h, 0, 0, s, n, ntabs, tabs, 0, false);
     return (DWORD)w | ((DWORD)tm.tmHeight << 16);
 }
