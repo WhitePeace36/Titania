@@ -54,6 +54,51 @@ proves little), `not reached` (a unit names it, the call was not seen). A third 
 why one cannot be tested. The table (core and network DLLs):
 
 <!-- coverage: make conformance-coverage -->
+| DLL | exports | checked | own test | called | not reached | untested |
+|---|---|---|---|---|---|---|
+| ws2_32 | 137 | 71 | 46 | 0 | 2 | 18 |
+| mswsock | 32 | 0 | 30 | 0 | 0 | 2 |
+| wsock32 | 74 | 31 | 41 | 0 | 0 | 2 |
+| iphlpapi | 298 | 1 | 170 | 0 | 7 | 120 |
+| dnsapi | 141 | 0 | 113 | 0 | 0 | 28 |
+| winhttp | 49 | 0 | 40 | 0 | 3 | 6 |
+| wininet | 227 | 0 | 162 | 0 | 21 | 44 |
+| urlmon | 90 | 0 | 83 | 0 | 1 | 6 |
+| httpapi | 37 | 0 | 37 | 0 | 0 | 0 |
+| secur32 | 82 | 0 | 73 | 0 | 3 | 6 |
+| schannel | 37 | 0 | 31 | 0 | 3 | 3 |
+| netapi32 | 309 | 0 | 188 | 0 | 1 | 120 |
+| wlanapi | 48 | 0 | 35 | 0 | 0 | 13 |
+| websocket | 13 | 0 | 13 | 0 | 0 | 0 |
+| dhcpcsvc | 47 | 0 | 45 | 0 | 0 | 2 |
+| rasapi32 | 202 | 0 | 91 | 0 | 0 | 111 |
+| fwpuclnt | 146 | 0 | 132 | 0 | 0 | 14 |
+| webservices | 193 | 0 | 193 | 0 | 0 | 0 |
+| winnsi | 0 | 0 | 0 | 0 | 0 | 0 |
+| netprofm | 4 | 0 | 0 | 0 | 0 | 4 |
+| ntdll | 1696 | 549 | 813 | 1 | 17 | 316 |
+| kernel32 | 1786 | 696 | 833 | 2 | 35 | 220 |
+| kernelbase | 1771 | 529 | 1121 | 0 | 41 | 80 |
+| advapi32 | 807 | 34 | 676 | 0 | 30 | 67 |
+| sechost | 212 | 1 | 199 | 0 | 4 | 8 |
+| user32 | 1081 | 8 | 932 | 0 | 55 | 86 |
+| gdi32 | 647 | 0 | 507 | 0 | 102 | 38 |
+| combase | 393 | 40 | 223 | 0 | 20 | 110 |
+| ole32 | 340 | 15 | 228 | 0 | 34 | 63 |
+| oleaut32 | 411 | 0 | 202 | 0 | 180 | 29 |
+| rpcrt4 | 532 | 0 | 143 | 0 | 57 | 332 |
+| shell32 | 296 | 1 | 280 | 0 | 5 | 10 |
+| shlwapi | 708 | 0 | 356 | 0 | 41 | 311 |
+| shcore | 117 | 0 | 94 | 0 | 10 | 13 |
+| ucrtbase | 2303 | 89 | 648 | 1 | 123 | 1442 |
+| msvcrt | 1842 | 96 | 781 | 5 | 138 | 822 |
+| bcrypt | 62 | 0 | 61 | 0 | 1 | 0 |
+| crypt32 | 257 | 0 | 214 | 0 | 18 | 25 |
+| version | 17 | 8 | 5 | 0 | 2 | 2 |
+| psapi | 27 | 0 | 19 | 0 | 8 | 0 |
+| all | 17471 | 2169 | 9858 | 9 | 962 | 4473 |
+
+*(partial: 339 tests had no relay log yet; run `make conformance-coverage DLL=all` for full counts)*
 <!-- end of coverage -->
 
 ## Import a newer Wine
@@ -420,5 +465,5 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | xcopy | 1 | 0 / 0 / 0 / 1 | - |
 | xinput1_3 | 1 | 0 / 1 / 0 / 0 | - |
 | xmllite | 2 | 0 / 0 / 2 / 0 | - |
-| **all** | 878 | 167 / 350 / 268 / 93 | 0 / 0 / 0 / 0 |
+| **all** | 878 | 167 / 350 / 268 / 93 | - |
 <!-- end of table -->

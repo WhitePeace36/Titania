@@ -140,3 +140,9 @@ UserHandleGrantAccess	untested
 UserRealizePalette	untested
 WinHelpW	untested
 wvsprintfA	untested
+# checked: CreateWindowExA
+# checked: DestroyWindow
+# checked: GetDesktopWindow GetProcessWindowStation GetThreadDesktop
+# checked: MsgWaitForMultipleObjects
+# checked: PeekMessageA
+# checked: wsprintfW

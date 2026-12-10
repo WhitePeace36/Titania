@@ -14,3 +14,4 @@ SHSetInstanceExplorer	untested
 SHUnlockShared	not reached
 Shell_NotifyIcon	untested
 StrNCpyW	untested
+# checked: SHGetSpecialFolderPathA

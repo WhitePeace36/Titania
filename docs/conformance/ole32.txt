@@ -2,12 +2,9 @@
 CLIPFORMAT_UserFree64	untested
 CLIPFORMAT_UserMarshal64	untested
 CLIPFORMAT_UserSize64	untested
-CLSIDFromProgIDEx	untested
 CoCopyProxy	untested
 CoCreateInstanceFromApp	not reached
 CoFreeAllLibraries	untested
-CoFreeLibrary	untested
-CoFreeUnusedLibrariesEx	untested
 CoGetActivationState	untested
 CoGetCallState	untested
 CoGetCallerTID	untested
@@ -15,8 +12,6 @@ CoGetDefaultContext	untested
 CoGetInstanceFromFile	not reached
 CoGetInstanceFromIStorage	untested
 CoInitializeWOW	untested
-CoIsOle1Class	untested
-CoLoadLibrary	untested
 CoQueryClientBlanket	untested
 CoQueryProxyBlanket	not reached
 CoRegisterActivationFilter	untested
@@ -25,8 +20,6 @@ CoRegisterMallocSpy	not reached
 CoRegisterSurrogate	untested
 CoRegisterSurrogateEx	not reached
 CoRevokeMallocSpy	not reached
-CoSuspendClassObjects	untested
-CoWaitForMultipleObjects	untested
 DestroyRunningObjectTable	untested
 DllDebugObjectRPCHook	untested
 DllGetClassObject	untested
@@ -103,3 +96,8 @@ ProgIDFromCLSID	not reached
 PropSysAllocString	untested
 PropSysFreeString	untested
 StringFromCLSID	not reached
+# checked: CLSIDFromProgID CLSIDFromProgIDEx CoFreeLibrary CoFreeUnusedLibrariesEx
+# checked: CoGetApartmentType CoGetContextToken CoGetCurrentLogicalThreadId CoInitializeEx
+# checked: CoIsOle1Class CoLoadLibrary CoResumeClassObjects CoSuspendClassObjects CoUninitialize
+# checked: CoWaitForMultipleObjects
+# checked: RoGetAgileReference

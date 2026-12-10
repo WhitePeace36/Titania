@@ -38,7 +38,7 @@ __current_exception_context	untested
 __daylight	not reached
 __dstbias	not reached
 __fpe_flt_rounds	not reached
-__intrinsic_setjmp	untested
+__intrinsic_setjmp	called
 __intrinsic_setjmpex	untested
 __isascii	untested
 __p__acmdln	untested
@@ -95,7 +95,6 @@ _chmod	not reached
 _chsize	not reached
 _commit	untested
 _configure_wide_argv	untested
-_control87	not reached
 _copysign	untested
 _cputs	untested
 _cputws	untested
@@ -220,7 +219,6 @@ _ismbcupper	untested
 _ismbcupper_l	untested
 _ismbslead_l	untested
 _ismbstrail_l	untested
-_isnan	not reached
 _isprint_l	untested
 _isupper_l	untested
 _iswalpha_l	untested
@@ -233,14 +231,12 @@ _iswpunct_l	untested
 _iswspace_l	untested
 _iswupper_l	untested
 _iswxdigit_l	untested
-_itow	not reached
 _j1	untested
 _localtime32	untested
 _lock_locales	untested
 _logb	not reached
 _logbf	untested
 _lseeki64	untested
-_ltow	not reached
 _ltow_s	untested
 _mbbtombc_l	untested
 _mbbtype_l	not reached
@@ -1450,7 +1446,6 @@ asinh	not reached
 asinhl	untested
 atanh	not reached
 atanhl	untested
-bsearch	not reached
 cbrt	untested
 cbrtf	untested
 cbrtl	untested
@@ -1490,11 +1485,6 @@ getwchar	untested
 ilogbl	untested
 imaxabs	untested
 is_wctype	untested
-isalnum	not reached
-iscntrl	not reached
-isgraph	not reached
-islower	not reached
-isxdigit	not reached
 labs	not reached
 ldiv	untested
 lgamma	untested
@@ -1569,10 +1559,27 @@ truncl	untested
 ungetwc	untested
 wcrtomb	not reached
 wcscspn	untested
-wcspbrk	not reached
 wcsspn	untested
 wcstoimax	untested
 wcstold	untested
 wcstoumax	untested
 wctob	not reached
 wmemmove_s	not reached
+# checked: __C_specific_handler _atoi64 _clearfp _control87 _errno _i64toa _i64tow _isnan _itoa
+# checked: _itow _ltoa _ltow _snprintf _statusfp _strnicmp _ui64toa _ui64tow _ultoa _ultow _wcsicmp
+# checked: _wcslwr _wcsnicmp _wcsupr _wtoi _wtoi64 _wtol
+# checked: acos atoi atol
+# checked: bsearch
+# checked: calloc
+# checked: exit
+# checked: fclose fopen free
+# checked: isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper iswalpha
+# checked: iswctype iswdigit iswlower iswspace iswxdigit isxdigit
+# checked: longjmp
+# checked: memchr memcmp memcpy memmove memset
+# checked: qsort
+# checked: rand
+# checked: srand strcat strchr strcmp strcpy strlen strncmp strnlen strrchr strstr strtol strtoul
+# checked: tolower toupper towlower towupper
+# checked: wcscat wcschr wcscmp wcscpy wcslen wcsncmp wcsncpy wcsnlen wcspbrk wcsrchr wcsstr wcstol
+# checked: wcstoul

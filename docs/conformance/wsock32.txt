@@ -1,4 +1,14 @@
 # wsock32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
 GetNameByTypeW	untested
-gethostbyaddr	untested
 rexec	untested
+# checked: WSAAsyncSelect WSACleanup WSAGetLastError WSASetLastError WSAStartup
+# checked: accept
+# checked: bind
+# checked: closesocket connect
+# checked: gethostbyaddr gethostbyname getpeername getprotobyname getprotobynumber getservbyname
+# checked: getsockname getsockopt
+# checked: htonl htons
+# checked: inet_addr inet_ntoa ioctlsocket
+# checked: listen
+# checked: recv recvfrom
+# checked: select send sendto setsockopt shutdown socket

@@ -11,3 +11,4 @@ RegisterServiceCtrlHandlerExA	not reached
 RegisterServiceCtrlHandlerW	untested
 StartServiceA	not reached
 StartServiceCtrlDispatcherA	not reached
+# checked: ConvertSidToStringSidW

@@ -96,3 +96,15 @@ SystemFunction027	not reached
 TreeResetNamedSecurityInfoW	untested
 TreeSetNamedSecurityInfoW	untested
 UpdateTraceA	untested
+# checked: AddAccessAllowedAce AdjustTokenPrivileges
+# checked: ConvertSidToStringSidW ConvertStringSecurityDescriptorToSecurityDescriptorA
+# checked: DuplicateTokenEx
+# checked: EnumDynamicTimeZoneInformation
+# checked: GetTokenInformation
+# checked: ImpersonateNamedPipeClient ImpersonateSelf InitializeAcl InitializeSecurityDescriptor
+# checked: LookupPrivilegeValueA
+# checked: OpenProcessToken OpenThreadToken
+# checked: RegCloseKey RegCreateKeyA RegCreateKeyExA RegDeleteKeyA RegDeleteKeyValueW RegDeleteTreeW
+# checked: RegDeleteValueA RegDeleteValueW RegOpenKeyA RegOpenKeyExA RegOpenKeyW RegQueryValueExA
+# checked: RegQueryValueExW RegSaveKeyW RegSetKeyValueW RegSetValueExA RegSetValueExW RevertToSelf
+# checked: SetSecurityDescriptorDacl SetThreadToken

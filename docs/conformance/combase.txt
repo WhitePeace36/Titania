@@ -2,11 +2,9 @@
 CLIPFORMAT_UserFree64	untested
 CLIPFORMAT_UserMarshal64	untested
 CLIPFORMAT_UserSize64	untested
-CLSIDFromProgIDEx	untested
 CoCopyProxy	untested
 CoCreateErrorInfo	untested
 CoCreateInstanceFromApp	not reached
-CoFreeUnusedLibrariesEx	untested
 CoGetActivationState	untested
 CoGetCallState	untested
 CoGetCallerTID	untested
@@ -15,7 +13,6 @@ CoGetErrorInfo	untested
 CoGetInstanceFromFile	not reached
 CoGetInstanceFromIStorage	untested
 CoInitializeWOW	untested
-CoIsOle1Class	untested
 CoQueryClientBlanket	untested
 CoQueryProxyBlanket	not reached
 CoRegisterActivationFilter	untested
@@ -25,8 +22,6 @@ CoRegisterSurrogate	untested
 CoRegisterSurrogateEx	not reached
 CoRevokeMallocSpy	not reached
 CoSetErrorInfo	untested
-CoSuspendClassObjects	untested
-CoWaitForMultipleObjects	untested
 DllDebugObjectRPCHook	untested
 HACCEL_UserFree	untested
 HACCEL_UserFree64	untested
@@ -134,5 +129,15 @@ RoGetServerActivatableClasses	untested
 RoReportUnhandledError	untested
 RoTransformErrorW	untested
 StringFromCLSID	not reached
-WindowsCompareStringOrdinal	not reached
-WindowsIsStringEmpty	not reached
+# checked: CLSIDFromProgID CLSIDFromProgIDEx CoFreeUnusedLibrariesEx CoGetApartmentType
+# checked: CoGetContextToken CoGetCurrentLogicalThreadId CoInitializeEx CoIsOle1Class
+# checked: CoResumeClassObjects CoSuspendClassObjects CoUninitialize CoWaitForMultipleObjects
+# checked: HSTRING_UserFree HSTRING_UserMarshal HSTRING_UserSize HSTRING_UserUnmarshal
+# checked: RoActivateInstance RoGetActivationFactory RoGetAgileReference RoGetApartmentIdentifier
+# checked: RoGetErrorReportingFlags RoInitialize RoUninitialize
+# checked: WindowsCompareStringOrdinal WindowsConcatString WindowsCreateString
+# checked: WindowsCreateStringReference WindowsDeleteString WindowsDeleteStringBuffer
+# checked: WindowsDuplicateString WindowsGetStringLen WindowsGetStringRawBuffer WindowsIsStringEmpty
+# checked: WindowsPreallocateStringBuffer WindowsPromoteStringBuffer WindowsStringHasEmbeddedNull
+# checked: WindowsSubstring WindowsSubstringWithSpecifiedLength WindowsTrimStringEnd
+# checked: WindowsTrimStringStart

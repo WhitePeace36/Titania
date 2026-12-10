@@ -3,3 +3,5 @@ GetFileVersionInfoExA	untested
 GetFileVersionInfoExW	not reached
 GetFileVersionInfoSizeExA	untested
 GetFileVersionInfoSizeExW	not reached
+# checked: GetFileVersionInfoA GetFileVersionInfoSizeA GetFileVersionInfoSizeW GetFileVersionInfoW
+# checked: VerFindFileA VerInstallFileA VerQueryValueA VerQueryValueW

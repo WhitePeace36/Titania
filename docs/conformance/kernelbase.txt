@@ -1,47 +1,30 @@
 # kernelbase: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
-AddDllDirectory	not reached
-AddVectoredContinueHandler	untested
 AdjustTokenGroups	untested
 AppPolicyGetProcessTerminationMethod	untested
 AppPolicyGetShowDeveloperDiagnostic	untested
 AppPolicyGetThreadInitializationType	untested
 AppPolicyGetWindowingModel	untested
-ChangeTimerQueueTimer	not reached
 CharLowerBuffW	untested
 CharNextW	untested
 CharPrevW	untested
 CompareObjectHandles	not reached
-ConvertThreadToFiberEx	not reached
-CopyFile2	not reached
 CopySid	not reached
 CreateDirectoryExW	untested
-CreateFile2	not reached
 CreateFileMappingNumaW	untested
-CreateMutexExW	untested
 CreatePrivateObjectSecurityWithMultipleInheritance	untested
 CreateProcessInternalA	untested
 CreateProcessInternalW	untested
-CreateRemoteThreadEx	not reached
-CreateSemaphoreExW	untested
 CtrlRoutine	not reached
 DebugBreak	untested
-DecodeSystemPointer	untested
 EmptyWorkingSet	not reached
-EncodeSystemPointer	untested
 EnumDateFormatsExW	untested
 EnumProcessModulesEx	not reached
-EnumProcesses	not reached
 EnumResourceNamesExA	untested
 EnumResourceNamesW	untested
 EnumResourceTypesExA	untested
-EnumSystemLocalesA	not reached
 EqualPrefixSid	not reached
 ExpungeConsoleCommandHistoryW	untested
 FatalAppExitW	untested
-FindFirstFileExA	not reached
-FindFirstFileExW	untested
-FlushProcessWriteBuffers	not reached
-FreeLibraryAndExitThread	untested
 GetAcceptLanguagesA	not reached
 GetAcceptLanguagesW	untested
 GetCompressedFileSizeA	untested
@@ -53,35 +36,22 @@ GetConsoleCommandHistoryLengthW	untested
 GetConsoleCommandHistoryW	untested
 GetConsoleProcessList	not reached
 GetConsoleWindow	not reached
-GetCurrentProcessorNumberEx	untested
-GetDiskFreeSpaceA	not reached
-GetDiskFreeSpaceExA	not reached
-GetDiskFreeSpaceW	not reached
 GetEnabledXStateFeatures	not reached
 GetFileVersionInfoExA	untested
 GetFileVersionInfoExW	not reached
 GetFileVersionInfoSizeExA	untested
 GetFileVersionInfoSizeExW	not reached
-GetLargePageMinimum	not reached
-GetLongPathNameW	not reached
 GetMachineTypeAttributes	not reached
 GetModuleBaseNameA	not reached
 GetModuleFileNameExA	not reached
 GetNamedPipeClientComputerNameW	untested
-GetNumaNodeProcessorMaskEx	not reached
 GetNumaProximityNodeEx	untested
 GetNumberOfConsoleMouseButtons	untested
-GetProcessGroupAffinity	untested
 GetProcessImageFileNameA	not reached
 GetProcessImageFileNameW	not reached
-GetProcessShutdownParameters	untested
-GetProductInfo	not reached
-GetShortPathNameW	not reached
 GetSidIdentifierAuthority	not reached
 GetSidLengthRequired	not reached
-GetSystemDefaultLocaleName	not reached
 GetSystemWow64Directory2A	untested
-GetThreadPriorityBoost	not reached
 InitializeContext	not reached
 InitializeProcessForWsWatch	not reached
 InitializeSid	not reached
@@ -103,12 +73,9 @@ IsCharPunctW	untested
 IsCharSpaceW	untested
 IsCharUpperW	untested
 IsCharXDigitW	untested
-K32EnumProcesses	untested
 K32GetModuleBaseNameA	untested
 K32GetModuleFileNameExA	untested
 K32GetModuleFileNameExW	untested
-K32GetPerformanceInfo	untested
-K32GetProcessImageFileNameA	not reached
 MapViewOfFileFromApp	not reached
 PathCchAddBackslashEx	not reached
 PathCchAppendEx	not reached
@@ -116,7 +83,6 @@ PathIsValidCharA	not reached
 PathIsValidCharW	not reached
 QISearch	untested
 QueryProcessCycleTime	not reached
-QueryThreadCycleTime	untested
 QueryWorkingSetEx	not reached
 ReadConsoleA	not reached
 ReadConsoleInputExA	not reached
@@ -126,10 +92,6 @@ RegLoadKeyW	untested
 RegOpenCurrentUser	not reached
 RegSaveKeyExW	untested
 RegUnLoadKeyW	untested
-RemoveDllDirectory	not reached
-RemoveVectoredContinueHandler	untested
-ResolveDelayLoadedAPI	not reached
-RestoreLastError	untested
 SHExpandEnvironmentStringsA	untested
 SHExpandEnvironmentStringsW	untested
 SHLoadIndirectString	untested
@@ -139,7 +101,6 @@ SHRegGetUSValueW	not reached
 SHRegOpenUSKeyA	untested
 SHRegQueryInfoUSKeyA	untested
 SHRegQueryUSValueA	untested
-SearchPathA	not reached
 SetCalendarInfoW	untested
 SetComputerNameA	untested
 SetComputerNameExW	untested
@@ -148,13 +109,8 @@ SetConsoleDisplayMode	untested
 SetConsoleScreenBufferInfoEx	not reached
 SetCurrentConsoleFontEx	not reached
 SetLocalTime	untested
-SetLocaleInfoW	not reached
 SetPrivateObjectSecurityEx	untested
 SetProcessGroupAffinity	untested
-SetProcessShutdownParameters	untested
-SetThreadGroupAffinity	not reached
-SetThreadPriorityBoost	not reached
-SetThreadStackGuarantee	not reached
 SetWaitableTimerEx	untested
 SetXStateFeaturesMask	not reached
 StrCpyNXA	not reached
@@ -164,3 +120,135 @@ VirtualAllocExNuma	untested
 WriteConsoleInputA	not reached
 lstrcmp	untested
 lstrcmpi	untested
+# checked: AcquireSRWLockExclusive AcquireSRWLockShared ActivateActCtx AddAccessAllowedAce
+# checked: AddDllDirectory AddVectoredContinueHandler AddVectoredExceptionHandler
+# checked: AdjustTokenPrivileges AllocConsole AreFileApisANSI
+# checked: CancelIo CancelIoEx CancelSynchronousIo ChangeTimerQueueTimer CheckRemoteDebuggerPresent
+# checked: CloseHandle ClosePseudoConsole CompareFileTime CompareStringA CompareStringEx
+# checked: CompareStringOrdinal CompareStringW ConnectNamedPipe ContinueDebugEvent
+# checked: ConvertAuxiliaryCounterToPerformanceCounter ConvertDefaultLocale ConvertFiberToThread
+# checked: ConvertPerformanceCounterToAuxiliaryCounter ConvertThreadToFiber ConvertThreadToFiberEx
+# checked: CopyFile2 CopyFileExW CopyFileW CreateActCtxW CreateDirectoryA CreateDirectoryW
+# checked: CreateEventA CreateEventW CreateFiber CreateFiberEx CreateFile2 CreateFileA
+# checked: CreateFileMappingW CreateFileW CreateHardLinkA CreateIoCompletionPort CreateMutexA
+# checked: CreateMutexExW CreateMutexW CreateNamedPipeW CreatePipe CreateProcessA
+# checked: CreatePseudoConsole CreateRemoteThread CreateRemoteThreadEx CreateSemaphoreExW
+# checked: CreateSemaphoreW CreateSymbolicLinkW CreateThread CreateThreadpool CreateThreadpoolIo
+# checked: CreateThreadpoolWork CreateTimerQueue CreateTimerQueueTimer CreateWaitableTimerW
+# checked: DeactivateActCtx DebugActiveProcess DebugActiveProcessStop DecodeSystemPointer
+# checked: DefineDosDeviceW DeleteCriticalSection DeleteFiber DeleteFileA DeleteFileW
+# checked: DeleteProcThreadAttributeList DeleteSynchronizationBarrier DeleteTimerQueueEx
+# checked: DeleteTimerQueueTimer DeviceIoControl DisconnectNamedPipe DuplicateHandle
+# checked: DuplicateTokenEx
+# checked: EncodeSystemPointer EnterCriticalSection EnterSynchronizationBarrier EnumCalendarInfoExW
+# checked: EnumCalendarInfoW EnumDateFormatsExEx EnumDynamicTimeZoneInformation
+# checked: EnumSystemFirmwareTables EnumSystemGeoID EnumSystemLocalesA EnumSystemLocalesEx
+# checked: EnumSystemLocalesW EnumTimeFormatsW ExitProcess ExitThread ExpandEnvironmentStringsA
+# checked: ExpandEnvironmentStringsW
+# checked: FileTimeToLocalFileTime FileTimeToSystemTime FindActCtxSectionGuid
+# checked: FindActCtxSectionStringW FindClose FindCloseChangeNotification
+# checked: FindFirstChangeNotificationA FindFirstChangeNotificationW FindFirstFileA FindFirstFileExA
+# checked: FindFirstFileExW FindFirstStreamW FindNLSStringEx FindNextChangeNotification
+# checked: FindNextFileA FindNextFileW FindResourceExW FindResourceW FindStringOrdinal
+# checked: FindVolumeClose FlsAlloc FlsFree FlsGetValue FlsSetValue FlushFileBuffers
+# checked: FlushInstructionCache FlushProcessWriteBuffers FoldStringW FormatMessageA FormatMessageW
+# checked: FreeConsole FreeEnvironmentStringsA FreeEnvironmentStringsW FreeLibrary
+# checked: FreeLibraryAndExitThread
+# checked: GetACP GetCPInfo GetCPInfoExW GetCalendarInfoW GetCommState GetCommandLineA
+# checked: GetCommandLineW GetComputerNameExA GetComputerNameExW GetConsoleCP GetConsoleMode
+# checked: GetConsoleOutputCP GetConsoleScreenBufferInfo GetCurrentActCtx GetCurrentDirectoryA
+# checked: GetCurrentDirectoryW GetCurrentProcessorNumber GetCurrentProcessorNumberEx
+# checked: GetCurrentThreadStackLimits GetDateFormatA GetDateFormatEx GetDateFormatW
+# checked: GetDiskFreeSpaceA GetDiskFreeSpaceExA GetDiskFreeSpaceW GetDiskSpaceInformationA
+# checked: GetDriveTypeA GetDriveTypeW GetDynamicTimeZoneInformation GetEnvironmentStringsW
+# checked: GetEnvironmentVariableA GetEnvironmentVariableW GetExitCodeProcess GetExitCodeThread
+# checked: GetFileAttributesA GetFileAttributesExW GetFileAttributesW GetFileInformationByHandle
+# checked: GetFileInformationByHandleEx GetFileMUIInfo GetFileSize GetFileSizeEx GetFileTime
+# checked: GetFileType GetFileVersionInfoA GetFileVersionInfoSizeA GetFileVersionInfoSizeW
+# checked: GetFileVersionInfoW GetFinalPathNameByHandleA GetFinalPathNameByHandleW GetFullPathNameA
+# checked: GetFullPathNameW GetGeoInfoEx GetHandleInformation GetLargePageMinimum GetLocalTime
+# checked: GetLocaleInfoA GetLocaleInfoEx GetLocaleInfoW GetLogicalDriveStringsW GetLogicalDrives
+# checked: GetLogicalProcessorInformationEx GetLongPathNameA GetLongPathNameW GetModuleFileNameA
+# checked: GetModuleFileNameW GetModuleHandleA GetModuleHandleExA GetModuleHandleExW
+# checked: GetModuleHandleW GetNLSVersion GetNLSVersionEx GetNamedPipeInfo GetNativeSystemInfo
+# checked: GetNumaHighestNodeNumber GetNumaNodeProcessorMaskEx GetNumberFormatEx GetOverlappedResult
+# checked: GetOverlappedResultEx GetPhysicallyInstalledSystemMemory GetPriorityClass GetProcAddress
+# checked: GetProcessGroupAffinity GetProcessHeaps GetProcessId GetProcessInformation
+# checked: GetProcessPriorityBoost GetProcessShutdownParameters GetProcessVersion GetProductInfo
+# checked: GetQueuedCompletionStatus GetQueuedCompletionStatusEx GetShortPathNameW GetStartupInfoW
+# checked: GetStdHandle GetStringTypeW GetSystemCpuSetInformation GetSystemDefaultLCID
+# checked: GetSystemDefaultLocaleName GetSystemDirectoryA GetSystemDirectoryW GetSystemFirmwareTable
+# checked: GetSystemInfo GetSystemPreferredUILanguages GetSystemTime GetSystemTimeAsFileTime
+# checked: GetSystemTimePreciseAsFileTime GetSystemTimes GetSystemWindowsDirectoryA
+# checked: GetSystemWow64DirectoryA GetSystemWow64DirectoryW GetTempFileNameA GetTempFileNameW
+# checked: GetTempPathA GetTempPathW GetThreadContext GetThreadDescription GetThreadErrorMode
+# checked: GetThreadGroupAffinity GetThreadId GetThreadLocale GetThreadPreferredUILanguages
+# checked: GetThreadPriority GetThreadPriorityBoost GetThreadTimes GetThreadUILanguage GetTickCount
+# checked: GetTimeFormatA GetTimeFormatEx GetTimeZoneInformation GetTimeZoneInformationForYear
+# checked: GetTokenInformation GetUserDefaultGeoName GetUserDefaultLCID GetUserDefaultLangID
+# checked: GetUserDefaultUILanguage GetUserGeoID GetUserPreferredUILanguages GetVersion
+# checked: GetVersionExA GetVolumeInformationA GetVolumeInformationByHandleW
+# checked: GetVolumeNameForVolumeMountPointW GetVolumePathNameW GetVolumePathNamesForVolumeNameW
+# checked: GetWindowsDirectoryA GetWindowsDirectoryW GetWriteWatch GlobalAlloc GlobalFree
+# checked: GlobalMemoryStatusEx
+# checked: HeapAlloc HeapCreate HeapDestroy HeapFree HeapLock HeapQueryInformation HeapReAlloc
+# checked: HeapSetInformation HeapSize HeapSummary HeapUnlock HeapValidate HeapWalk
+# checked: IdnToAscii IdnToNameprepUnicode IdnToUnicode ImpersonateNamedPipeClient ImpersonateSelf
+# checked: InitOnceBeginInitialize InitOnceComplete InitOnceExecuteOnce InitOnceInitialize
+# checked: InitializeAcl InitializeConditionVariable InitializeCriticalSection
+# checked: InitializeCriticalSectionEx InitializeProcThreadAttributeList InitializeSListHead
+# checked: InitializeSRWLock InitializeSecurityDescriptor InitializeSynchronizationBarrier
+# checked: InterlockedFlushSList InterlockedPopEntrySList InterlockedPushEntrySList
+# checked: IsApiSetImplemented IsDBCSLeadByteEx IsDebuggerPresent IsNLSDefinedString IsProcessInJob
+# checked: IsThreadAFiber IsValidCodePage IsValidLanguageGroup IsValidLocale IsValidLocaleName
+# checked: IsValidNLSVersion IsWow64Process IsWow64Process2
+# checked: K32GetModuleInformation K32GetProcessImageFileNameA
+# checked: LCIDToLocaleName LCMapStringA LCMapStringEx LCMapStringW LeaveCriticalSection
+# checked: LoadLibraryA LoadLibraryExA LoadLibraryExW LoadLibraryW LoadPackagedLibrary LoadResource
+# checked: LocalAlloc LocalFree LocalLock LocalReAlloc LocalUnlock LocaleNameToLCID LockResource
+# checked: MapViewOfFile MultiByteToWideChar
+# checked: NeedCurrentDirectoryForExePathA NeedCurrentDirectoryForExePathW NlsValidateLocale
+# checked: NormalizeString
+# checked: OpenEventA OpenEventW OpenFileById OpenMutexW OpenProcess OpenProcessToken OpenSemaphoreW
+# checked: OpenThread OpenThreadToken OpenWaitableTimerW
+# checked: PackageFullNameFromId PackageIdFromFullName PeekNamedPipe PostQueuedCompletionStatus
+# checked: PrefetchVirtualMemory ProcessIdToSessionId
+# checked: QueryActCtxW QueryDepthSList QueryDosDeviceW QueryFullProcessImageNameA
+# checked: QueryFullProcessImageNameW QueryIdleProcessorCycleTime QueryIdleProcessorCycleTimeEx
+# checked: QueryPerformanceCounter QueryThreadCycleTime QueryUnbiasedInterruptTime QueueUserAPC
+# checked: QueueUserAPC2 QueueUserWorkItem
+# checked: RaiseException ReOpenFile ReadDirectoryChangesW ReadFile ReadFileEx ReadFileScatter
+# checked: ReadProcessMemory RegCloseKey RegCreateKeyExA RegDeleteKeyValueW RegDeleteTreeW
+# checked: RegDeleteValueA RegDeleteValueW RegOpenKeyExA RegQueryValueExA RegQueryValueExW
+# checked: RegSetKeyValueW RegSetValueExA RegSetValueExW ReleaseActCtx ReleaseMutex
+# checked: ReleaseSRWLockExclusive ReleaseSRWLockShared ReleaseSemaphore RemoveDirectoryA
+# checked: RemoveDirectoryW RemoveDllDirectory RemoveVectoredContinueHandler
+# checked: RemoveVectoredExceptionHandler ReplaceFileW ResetEvent ResetWriteWatch
+# checked: ResolveDelayLoadedAPI ResolveLocaleName RestoreLastError ResumeThread RevertToSelf
+# checked: SearchPathA SearchPathW SetConsoleCP SetConsoleCursorPosition SetConsoleMode
+# checked: SetConsoleOutputCP SetCurrentDirectoryA SetCurrentDirectoryW SetDefaultDllDirectories
+# checked: SetEndOfFile SetEnvironmentStringsW SetEnvironmentVariableA SetEnvironmentVariableW
+# checked: SetErrorMode SetEvent SetFileAttributesA SetFileAttributesW SetFileInformationByHandle
+# checked: SetFilePointer SetFilePointerEx SetFileTime SetFileValidData SetHandleInformation
+# checked: SetLocaleInfoW SetNamedPipeHandleState SetPriorityClass SetProcessPriorityBoost
+# checked: SetProcessShutdownParameters SetSecurityDescriptorDacl SetStdHandle SetSystemTime
+# checked: SetThreadContext SetThreadDescription SetThreadErrorMode SetThreadGroupAffinity
+# checked: SetThreadIdealProcessor SetThreadLocale SetThreadPreferredUILanguages SetThreadPriority
+# checked: SetThreadPriorityBoost SetThreadStackGuarantee SetThreadToken SetThreadUILanguage
+# checked: SetUnhandledExceptionFilter SetUserGeoID SetUserGeoName SetWaitableTimer
+# checked: SignalObjectAndWait SizeofResource Sleep SleepConditionVariableCS
+# checked: SleepConditionVariableSRW SleepEx SuspendThread SwitchToFiber SystemTimeToFileTime
+# checked: SystemTimeToTzSpecificLocalTime SystemTimeToTzSpecificLocalTimeEx
+# checked: TerminateProcess TerminateThread TlsAlloc TlsFree TlsGetValue TlsSetValue
+# checked: TransactNamedPipe TryAcquireSRWLockExclusive TryAcquireSRWLockShared
+# checked: TryEnterCriticalSection TzSpecificLocalTimeToSystemTime TzSpecificLocalTimeToSystemTimeEx
+# checked: UnmapViewOfFile UpdateProcThreadAttribute
+# checked: VerFindFileA VerQueryValueA VerQueryValueW VerSetConditionMask VirtualAlloc
+# checked: VirtualAllocEx VirtualFree VirtualFreeEx VirtualProtect VirtualProtectEx VirtualQuery
+# checked: VirtualQueryEx
+# checked: WaitForDebugEvent WaitForMultipleObjects WaitForMultipleObjectsEx WaitForSingleObject
+# checked: WaitForSingleObjectEx WakeAllConditionVariable WakeConditionVariable WideCharToMultiByte
+# checked: Wow64DisableWow64FsRedirection Wow64RevertWow64FsRedirection WriteFile WriteFileEx
+# checked: WriteFileGather WriteProcessMemory
+# checked: __C_specific_handler
+# checked: lstrcmpA lstrcmpW lstrcmpiA lstrcmpiW lstrlenA lstrlenW

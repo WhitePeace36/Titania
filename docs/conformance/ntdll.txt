@@ -35,8 +35,6 @@ NtReplaceKey	untested
 NtSaveKeyEx	untested
 NtSetIRTimer	untested
 NtSetInformationSymbolicLink	untested
-NtSetLdtEntries	not reached
-NtSetSystemInformation	not reached
 NtSetTimerEx	untested
 NtSetVolumeInformationFile	untested
 NtSetWnfProcessNotificationEvent	untested
@@ -56,16 +54,12 @@ RtlAcquireSRWLockExclusive	untested
 RtlAcquireSRWLockShared	untested
 RtlCopyMemory	untested
 RtlCopyUnicodeString	untested
-RtlCreateUnicodeString	not reached
 RtlDumpResource	untested
 RtlExitUserProcess	untested
 RtlExitUserThread	not reached
 RtlFreeOemString	untested
 RtlGetEnabledExtendedFeatures	not reached
 RtlGetNtVersionNumbers	untested
-RtlGetSystemPreferredUILanguages	not reached
-RtlGetUserPreferredUILanguages	not reached
-RtlInitAnsiString	not reached
 RtlInitializeConditionVariable	untested
 RtlInitializeCriticalSectionAndSpinCount	untested
 RtlInitializeSListHead	untested
@@ -73,19 +67,14 @@ RtlInitializeSRWLock	untested
 RtlInterlockedFlushSList	untested
 RtlInterlockedPopEntrySList	untested
 RtlInterlockedPushEntrySList	untested
-RtlInterlockedPushListSList	not reached
 RtlNewSecurityObject	untested
 RtlNewSecurityObjectEx	untested
-RtlOpenCurrentUser	not reached
-RtlReAllocateHeap	not reached
 RtlReleaseSRWLockExclusive	untested
 RtlReleaseSRWLockShared	untested
 RtlSetCriticalSectionSpinCount	untested
 RtlSetLastWin32ErrorAndNtStatusFromNtStatus	untested
 RtlSizeHeap	untested
 RtlTryEnterCriticalSection	untested
-RtlWakeAddressAll	not reached
-RtlWakeAddressSingle	not reached
 RtlWakeAllConditionVariable	untested
 RtlWakeConditionVariable	untested
 ZwAcceptConnectPort	untested
@@ -322,8 +311,6 @@ ZwWriteFileGather	untested
 ZwWriteRequestData	untested
 ZwWriteVirtualMemory	untested
 __isascii	untested
-_itow	not reached
-_ltow	not reached
 _ltow_s	untested
 _splitpath	not reached
 _splitpath_s	untested
@@ -334,23 +321,156 @@ _ui64tow_s	untested
 _vscprintf	not reached
 _vscwprintf	not reached
 _vsnprintf_s	untested
-_vsnwprintf	not reached
+_vsnwprintf	called
 _vsnwprintf_s	not reached
 _vswprintf	not reached
-bsearch	not reached
-isalnum	not reached
-iscntrl	not reached
-isgraph	not reached
-islower	not reached
-isxdigit	not reached
 labs	not reached
 qsort_s	not reached
 strpbrk	not reached
 strtok_s	not reached
 swprintf_s	untested
-vsprintf	not reached
 vsprintf_s	untested
 vswprintf_s	untested
 wcscspn	untested
-wcspbrk	not reached
 wcsspn	untested
+# checked: AlpcGetHeaderSize AlpcGetMessageAttribute AlpcInitializeMessageAttribute
+# checked: ApiSetQueryApiSetPresence ApiSetQueryApiSetPresenceEx
+# checked: DbgPrint DbgPrintEx DbgUiConvertStateChangeStructure DbgUiGetThreadDebugObject
+# checked: DbgUiSetThreadDebugObject
+# checked: LdrAddRefDll LdrEnumerateLoadedModules LdrFindEntryForAddress LdrGetDllDirectory
+# checked: LdrGetDllFullName LdrGetDllHandle LdrGetDllHandleEx LdrGetDllPath LdrLoadDll
+# checked: LdrLockLoaderLock LdrProcessRelocationBlock LdrRegisterDllNotification LdrShutdownProcess
+# checked: LdrUnlockLoaderLock LdrUnregisterDllNotification
+# checked: NtAcceptConnectPort NtAddAtom NtAlertMultipleThreadByThreadId NtAlertThreadByThreadId
+# checked: NtAllocateReserveObject NtAllocateVirtualMemory NtAllocateVirtualMemoryEx
+# checked: NtAlpcCreatePort NtAreMappedFilesTheSame NtCancelIoFile NtCancelIoFileEx
+# checked: NtCancelSynchronousIoFile NtClose NtCompareObjects NtCompleteConnectPort NtConnectPort
+# checked: NtContinue NtContinueEx NtConvertBetweenAuxiliaryCounterAndPerformanceCounter
+# checked: NtCreateDebugObject NtCreateDirectoryObject NtCreateEvent NtCreateFile
+# checked: NtCreateIoCompletion NtCreateJobObject NtCreateKey NtCreateKeyedEvent
+# checked: NtCreateMailslotFile NtCreateMutant NtCreateNamedPipeFile NtCreatePort NtCreateSection
+# checked: NtCreateSemaphore NtCreateSymbolicLinkObject NtCreateThreadEx NtCreateTimer
+# checked: NtCreateUserProcess NtDelayExecution NtDeleteAtom NtDeleteFile NtDeleteKey
+# checked: NtDeleteValueKey NtDeviceIoControlFile NtDuplicateObject NtDuplicateToken NtEnumerateKey
+# checked: NtEnumerateValueKey NtFlushBuffersFile NtFlushKey NtFreeVirtualMemory NtFsControlFile
+# checked: NtGetContextThread NtGetCurrentProcessorNumber NtGetNextProcess NtGetNextThread
+# checked: NtGetNlsSectionPtr NtGetTickCount NtInitializeNlsFiles NtLoadKeyEx NtMapViewOfSection
+# checked: NtMapViewOfSectionEx NtNotifyChangeDirectoryFile NtNotifyChangeKey
+# checked: NtNotifyChangeMultipleKeys NtOpenDirectoryObject NtOpenEvent NtOpenFile
+# checked: NtOpenIoCompletion NtOpenJobObject NtOpenKey NtOpenKeyEx NtOpenKeyedEvent NtOpenMutant
+# checked: NtOpenProcess NtOpenProcessToken NtOpenSection NtOpenSemaphore NtOpenSymbolicLinkObject
+# checked: NtOpenThread NtOpenThreadToken NtOpenTimer NtPowerInformation NtProtectVirtualMemory
+# checked: NtPulseEvent NtQueryAttributesFile NtQueryDirectoryFile NtQueryDirectoryObject
+# checked: NtQueryEvent NtQueryFullAttributesFile NtQueryInformationAtom NtQueryInformationFile
+# checked: NtQueryInformationProcess NtQueryInformationThread NtQueryIoCompletion NtQueryKey
+# checked: NtQueryLicenseValue NtQueryMutant NtQueryObject NtQueryPerformanceCounter NtQuerySection
+# checked: NtQuerySemaphore NtQuerySymbolicLinkObject NtQuerySystemInformation
+# checked: NtQuerySystemInformationEx NtQuerySystemTime NtQueryTimerResolution NtQueryValueKey
+# checked: NtQueryVirtualMemory NtQueryVolumeInformationFile NtQueueApcThread NtQueueApcThreadEx
+# checked: NtQueueApcThreadEx2 NtReadFile NtReadVirtualMemory NtRegisterThreadTerminatePort
+# checked: NtReleaseKeyedEvent NtReleaseMutant NtReleaseSemaphore NtRemoveIoCompletion
+# checked: NtRemoveIoCompletionEx NtRenameKey NtReplyPort NtReplyWaitReceivePort
+# checked: NtRequestWaitReplyPort NtResetEvent NtResumeProcess NtResumeThread NtSetContextThread
+# checked: NtSetEaFile NtSetEvent NtSetEventBoostPriority NtSetInformationDebugObject
+# checked: NtSetInformationFile NtSetInformationProcess NtSetInformationThread NtSetIoCompletion
+# checked: NtSetIoCompletionEx NtSetLdtEntries NtSetSystemInformation NtSetTimer
+# checked: NtSetTimerResolution NtSetValueKey NtSuspendProcess NtSystemDebugControl
+# checked: NtTerminateProcess NtTestAlert NtUnmapViewOfSection NtWaitForAlertByThreadId
+# checked: NtWaitForKeyedEvent NtWaitForMultipleObjects NtWaitForSingleObject NtWriteFile
+# checked: NtWriteVirtualMemory
+# checked: RtlAbsoluteToSelfRelativeSD RtlAcquirePebLock RtlAcquireResourceExclusive
+# checked: RtlAcquireResourceShared RtlActivateActivationContext RtlActivateActivationContextEx
+# checked: RtlAddAtomToAtomTable RtlAddFunctionTable RtlAddVectoredExceptionHandler
+# checked: RtlAllocateAndInitializeSid RtlAllocateHandle RtlAllocateHeap RtlAnsiCharToUnicodeChar
+# checked: RtlAnsiStringToUnicodeString RtlAppendAsciizToString RtlAppendStringToString
+# checked: RtlAppendUnicodeStringToString RtlAppendUnicodeToString RtlAreAllAccessesGranted
+# checked: RtlAreAnyAccessesGranted RtlAreBitsClear RtlAreBitsSet RtlBarrier RtlCharToInteger
+# checked: RtlCheckRegistryKey RtlClearAllBits RtlClearBits RtlCompareMemory RtlCompareMemoryUlong
+# checked: RtlCompareString RtlCompareUnicodeString RtlCompareUnicodeStrings RtlCompressBuffer
+# checked: RtlComputeCrc32 RtlConvertDeviceFamilyInfoToString RtlCopySid RtlCopyString
+# checked: RtlCreateAtomTable RtlCreateEnvironment RtlCreateHeap RtlCreateProcessParameters
+# checked: RtlCreateProcessParametersEx RtlCreateQueryDebugBuffer RtlCreateRegistryKey
+# checked: RtlCreateSecurityDescriptor RtlCreateServiceSid RtlCreateUnicodeString
+# checked: RtlCreateUnicodeStringFromAsciiz RtlCustomCPToUnicodeN RtlDecodePointer
+# checked: RtlDecompressBuffer RtlDecompressFragment RtlDelete RtlDeleteAtomFromAtomTable
+# checked: RtlDeleteBarrier RtlDeleteCriticalSection RtlDeleteElementGenericTable
+# checked: RtlDeleteFunctionTable RtlDeleteNoSplay RtlDeleteResource RtlDeleteTimer
+# checked: RtlDeregisterWait RtlDeregisterWaitEx RtlDeriveCapabilitySidsFromName RtlDestroyAtomTable
+# checked: RtlDestroyEnvironment RtlDestroyHandleTable RtlDestroyHeap RtlDestroyProcessParameters
+# checked: RtlDestroyQueryDebugBuffer RtlDetermineDosPathNameType_U RtlDllShutdownInProgress
+# checked: RtlDosPathNameToNtPathName_U RtlDosPathNameToNtPathName_U_WithStatus
+# checked: RtlDowncaseUnicodeString RtlDuplicateUnicodeString RtlEmptyAtomTable RtlEncodePointer
+# checked: RtlEnterCriticalSection RtlEnumerateGenericTable RtlEnumerateGenericTableWithoutSplaying
+# checked: RtlExpandEnvironmentStrings RtlExpandEnvironmentStrings_U RtlFillMemory
+# checked: RtlFillMemoryUlong RtlFindCharInUnicodeString RtlFindClearBitsAndSet RtlFindClearRuns
+# checked: RtlFindExportedRoutineByName RtlFindLeastSignificantBit RtlFindLongestRunClear
+# checked: RtlFindLongestRunSet RtlFindMostSignificantBit RtlFindNextForwardRunClear
+# checked: RtlFindNextForwardRunSet RtlFindSetBitsAndClear RtlFindSetRuns RtlFirstFreeAce
+# checked: RtlFlsAlloc RtlFlsFree RtlFlsGetValue RtlFlsSetValue RtlFormatCurrentUserKeyPath
+# checked: RtlFormatMessage RtlFreeAnsiString RtlFreeHandle RtlFreeHeap RtlFreeSid
+# checked: RtlFreeUnicodeString RtlGUIDFromString RtlGetCompressionWorkSpaceSize RtlGetCurrentPeb
+# checked: RtlGetDeviceFamilyInfoEnum RtlGetElementGenericTable RtlGetExePath
+# checked: RtlGetExtendedContextLength RtlGetFullPathName_U RtlGetLocaleFileMappingAddress
+# checked: RtlGetNativeSystemInformation RtlGetNtGlobalFlags RtlGetSearchPath
+# checked: RtlGetSystemPreferredUILanguages RtlGetThreadErrorMode RtlGetThreadPreferredUILanguages
+# checked: RtlGetUserInfoHeap RtlGetUserPreferredUILanguages RtlGetVersion RtlHashUnicodeString
+# checked: RtlImageDirectoryEntryToData RtlImageNtHeader RtlInitAnsiString RtlInitBarrier
+# checked: RtlInitCodePageTable RtlInitString RtlInitUnicodeString RtlInitUnicodeStringEx
+# checked: RtlInitializeBitMap RtlInitializeCriticalSection RtlInitializeCriticalSectionEx
+# checked: RtlInitializeGenericTable RtlInitializeHandleTable RtlInitializeResource RtlInitializeSid
+# checked: RtlInsertElementGenericTable RtlInt64ToUnicodeString RtlIntegerToChar
+# checked: RtlIntegerToUnicodeString RtlInterlockedPushListSList RtlInterlockedPushListSListEx
+# checked: RtlIpv4AddressToStringA RtlIpv4AddressToStringExA RtlIpv4StringToAddressA
+# checked: RtlIpv4StringToAddressExA RtlIpv6AddressToStringA RtlIpv6AddressToStringExA
+# checked: RtlIpv6StringToAddressA RtlIpv6StringToAddressExA RtlIpv6StringToAddressExW
+# checked: RtlIpv6StringToAddressW RtlIsCriticalSectionLocked RtlIsCriticalSectionLockedByThread
+# checked: RtlIsDosDeviceName_U RtlIsGenericTableEmpty RtlIsNameLegalDOS8Dot3 RtlIsNormalizedString
+# checked: RtlIsTextUnicode RtlIsValidIndexHandle RtlIsValidLocaleName RtlLargeIntegerToChar
+# checked: RtlLcidToLocaleName RtlLeaveCriticalSection RtlLengthRequiredSid RtlLengthSid
+# checked: RtlLocaleNameToLcid RtlLookupAtomInAtomTable RtlLookupElementGenericTable
+# checked: RtlMakeSelfRelativeSD RtlMoveMemory RtlMultiByteToUnicodeN RtlNormalizeString
+# checked: RtlNtStatusToDosError RtlNtStatusToDosErrorNoTeb RtlNumberGenericTableElements
+# checked: RtlNumberOfClearBits RtlNumberOfSetBits RtlOemStringToUnicodeString RtlOpenCurrentUser
+# checked: RtlPinAtomInAtomTable RtlQueryAtomInAtomTable RtlQueryDynamicTimeZoneInformation
+# checked: RtlQueryEnvironmentVariable RtlQueryEnvironmentVariable_U RtlQueryProcessDebugInformation
+# checked: RtlQueryRegistryValues RtlQueryTimeZoneInformation RtlQueryUnbiasedInterruptTime
+# checked: RtlQueueWorkItem RtlRandom RtlRbInsertNodeEx RtlRbRemoveNode RtlReAllocateHeap
+# checked: RtlRealPredecessor RtlRealSuccessor RtlRegisterWait RtlReleasePath RtlReleaseResource
+# checked: RtlRemoveVectoredExceptionHandler RtlRetrieveNtUserPfn RtlSetAllBits RtlSetBits
+# checked: RtlSetCurrentDirectory_U RtlSetCurrentEnvironment RtlSetEnvironmentVariable
+# checked: RtlSetThreadErrorMode RtlSetUserFlagsHeap RtlSetUserValueHeap RtlSplay RtlStringFromGUID
+# checked: RtlSubAuthoritySid RtlSubtreePredecessor RtlSubtreeSuccessor RtlTimeFieldsToTime
+# checked: RtlTimeToTimeFields RtlUTF8ToUnicodeN RtlUnicodeStringToAnsiString
+# checked: RtlUnicodeStringToInteger RtlUnicodeToMultiByteN RtlUnicodeToUTF8N RtlUniform
+# checked: RtlUpcaseUnicodeChar RtlUpcaseUnicodeString RtlUpperChar RtlUpperString
+# checked: RtlValidSecurityDescriptor RtlVirtualUnwind RtlVirtualUnwind2 RtlWaitOnAddress
+# checked: RtlWakeAddressAll RtlWakeAddressSingle RtlWalkHeap RtlWow64EnableFsRedirectionEx
+# checked: RtlWow64GetCpuAreaInfo RtlWow64GetCurrentMachine RtlWow64GetProcessMachines
+# checked: RtlWow64GetThreadContext RtlWow64GetThreadSelectorEntry
+# checked: RtlWow64IsWowGuestMachineSupported RtlWow64PopAllCrossProcessWorkFromWorkList
+# checked: RtlWow64PopCrossProcessWorkFromFreeList RtlWow64PushCrossProcessWorkOntoFreeList
+# checked: RtlWow64PushCrossProcessWorkOntoWorkList RtlWow64RequestCrossProcessHeavyFlush
+# checked: RtlWow64SetThreadContext RtlZeroMemory RtlpNtQueryValueKey
+# checked: TpAllocCleanupGroup TpAllocIoCompletion TpAllocPool TpAllocTimer TpAllocWait TpAllocWork
+# checked: TpCallbackMayRunLong TpCallbackReleaseSemaphoreOnCompletion TpCancelAsyncIoOperation
+# checked: TpDisassociateCallback TpIsTimerSet TpPostWork TpQueryPoolStackInformation
+# checked: TpReleaseCleanupGroup TpReleaseCleanupGroupMembers TpReleaseIoCompletion TpReleasePool
+# checked: TpReleaseTimer TpReleaseWait TpReleaseWork TpSetPoolMaxThreads TpSetPoolStackInformation
+# checked: TpSetTimer TpSetTimerEx TpSetWait TpSimpleTryPost TpStartAsyncIoOperation
+# checked: TpWaitForIoCompletion TpWaitForTimer TpWaitForWait TpWaitForWork
+# checked: VerSetConditionMask
+# checked: __C_specific_handler _atoi64 _errno _i64toa _i64tow _itoa _itow _ltoa _ltow _snprintf
+# checked: _snprintf_s _snwprintf _snwprintf_s _strnicmp _ui64toa _ui64tow _ultoa _ultow _wcsicmp
+# checked: _wcslwr _wcsnicmp _wcsupr _wtoi _wtoi64 _wtol
+# checked: atoi atol
+# checked: bsearch
+# checked: isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper iswalpha
+# checked: iswctype iswdigit iswlower iswspace iswxdigit isxdigit
+# checked: longjmp
+# checked: memchr memcmp memcpy memmove memset
+# checked: qsort
+# checked: sscanf strcat strchr strcmp strcpy strlen strncmp strnlen strrchr strstr strtol strtoul
+# checked: tolower toupper towlower towupper
+# checked: vDbgPrintEx vDbgPrintExWithPrefix vsprintf
+# checked: wcscat wcschr wcscmp wcscpy wcslen wcsncmp wcsncpy wcsnlen wcspbrk wcsrchr wcsstr wcstol
+# checked: wcstoul

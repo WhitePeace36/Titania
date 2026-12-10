@@ -174,7 +174,7 @@ __dllonexit	untested
 __dstbias	not reached
 __fastfail	not reached
 __fpe_flt_rounds	not reached
-__intrinsic_setjmp	untested
+__intrinsic_setjmp	called
 __intrinsic_setjmpex	untested
 __isascii	untested
 __lc_codepage_func	untested
@@ -257,7 +257,6 @@ _commit	untested
 _commit_nolock	untested
 _commode	untested
 _configure_wide_argv	untested
-_control87	not reached
 _copysign	untested
 _copysignl	untested
 _cprintf	untested
@@ -429,7 +428,6 @@ _ismbcupper	untested
 _ismbcupper_l	untested
 _ismbslead_l	untested
 _ismbstrail_l	untested
-_isnan	not reached
 _isprint_l	untested
 _isupper_l	untested
 _iswalpha_l	untested
@@ -442,7 +440,6 @@ _iswpunct_l	untested
 _iswspace_l	untested
 _iswupper_l	untested
 _iswxdigit_l	untested
-_itow	not reached
 _j1	untested
 _libm_sse2_acos_precise	untested
 _libm_sse2_asin_precise	untested
@@ -463,7 +460,6 @@ _logbf	untested
 _lseek_nolock	untested
 _lseeki64	untested
 _lseeki64_nolock	untested
-_ltow	not reached
 _ltow_s	untested
 _malloc_crt	called
 _mbbtombc_l	untested
@@ -681,7 +677,7 @@ _vsnprintf_c_l	untested
 _vsnprintf_l	untested
 _vsnprintf_s	untested
 _vsnprintf_s_l	untested
-_vsnwprintf	not reached
+_vsnwprintf	called
 _vsnwprintf_l	untested
 _vsnwprintf_s	not reached
 _vsnwprintf_s_l	untested
@@ -797,7 +793,6 @@ atan2l	untested
 atanh	not reached
 atanhl	untested
 atanl	untested
-bsearch	not reached
 cbrt	untested
 cbrtf	untested
 cbrtl	untested
@@ -853,13 +848,8 @@ hypotl	untested
 ilogbl	untested
 imaxabs	untested
 is_wctype	untested
-isalnum	not reached
 isascii	untested
-iscntrl	not reached
 isctype	untested
-isgraph	not reached
-islower	not reached
-isxdigit	not reached
 labs	not reached
 ldexpl	untested
 ldiv	untested
@@ -956,7 +946,6 @@ vfwprintf	untested
 vfwprintf_s	untested
 vprintf	called
 vprintf_s	untested
-vsprintf	not reached
 vsprintf_s	untested
 vsscanf	not reached
 vswprintf_s	untested
@@ -965,7 +954,6 @@ vwprintf	untested
 vwprintf_s	untested
 wcrtomb	not reached
 wcscspn	untested
-wcspbrk	not reached
 wcsspn	untested
 wcstoimax	untested
 wcstoumax	untested
@@ -976,3 +964,24 @@ wmemmove_s	not reached
 wprintf_s	untested
 wscanf	untested
 wscanf_s	untested
+# checked: __C_specific_handler _atoi64 _clearfp _control87 _errno _i64toa _i64tow _isnan _itoa
+# checked: _itow _ltoa _ltow _snprintf _snprintf_s _snwprintf _snwprintf_s _statusfp _strnicmp
+# checked: _ui64toa _ui64tow _ultoa _ultow _wcsicmp _wcslwr _wcsnicmp _wcsupr _wtoi _wtoi64 _wtol
+# checked: acos atoi atol
+# checked: bsearch
+# checked: calloc
+# checked: exit
+# checked: fclose fopen free
+# checked: isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper iswalpha
+# checked: iswctype iswdigit iswlower iswspace iswxdigit isxdigit
+# checked: longjmp
+# checked: memchr memcmp memcpy memmove memset
+# checked: printf
+# checked: qsort
+# checked: rand
+# checked: srand sscanf strcat strchr strcmp strcpy strlen strncmp strnlen strrchr strstr strtol
+# checked: strtoul swscanf
+# checked: tolower toupper towlower towupper
+# checked: vsprintf
+# checked: wcscat wcschr wcscmp wcscpy wcslen wcsncmp wcsncpy wcsnlen wcspbrk wcsrchr wcsstr wcstol
+# checked: wcstoul

@@ -1,7 +1,6 @@
 # psapi: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
 EmptyWorkingSet	not reached
 EnumProcessModulesEx	not reached
-EnumProcesses	not reached
 GetModuleBaseNameA	not reached
 GetModuleFileNameExA	not reached
 GetProcessImageFileNameA	not reached

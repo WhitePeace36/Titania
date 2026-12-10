@@ -1,5 +1,4 @@
 # ws2_32: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested
-WSAConnect	untested
 WSAConnectByNameW	untested
 WSAEnumNameSpaceProvidersA	not reached
 WSAGetQOSByName	untested
@@ -10,11 +9,9 @@ WSAInstallServiceClassA	untested
 WSAInstallServiceClassW	untested
 WSANSPIoctl	untested
 WSARemoveServiceClass	untested
-WSASetEvent	untested
 WSASetServiceA	untested
 WSASetServiceW	untested
 WSCEnableNSProvider	untested
-WSCEnumProtocols	untested
 WSCEnumProtocols32	untested
 WSCGetProviderPath	not reached
 WSCInstallNameSpace	untested
@@ -22,5 +19,23 @@ WSCInstallProvider64_32	untested
 WSCSetApplicationCategory	untested
 WSCUnInstallNameSpace	untested
 WSCWriteProviderOrder	untested
-gethostbyaddr	untested
-getnameinfo	untested
+# checked: FreeAddrInfoW
+# checked: GetAddrInfoExOverlappedResult GetAddrInfoExW GetAddrInfoW
+# checked: InetPtonW
+# checked: WSAAccept WSAAddressToStringA WSAAddressToStringW WSAAsyncSelect WSACleanup WSACloseEvent
+# checked: WSAConnect WSAConnectByNameA WSACreateEvent WSADuplicateSocketA WSAEnumNetworkEvents
+# checked: WSAEnumProtocolsA WSAEnumProtocolsW WSAEventSelect WSAGetLastError WSAGetOverlappedResult
+# checked: WSAIoctl WSALookupServiceBeginW WSALookupServiceEnd WSALookupServiceNextW WSAPoll WSARecv
+# checked: WSARecvDisconnect WSARecvFrom WSASend WSASendDisconnect WSASendTo WSASetEvent
+# checked: WSASetLastError WSASocketA WSASocketW WSAStartup WSAStringToAddressA WSAStringToAddressW
+# checked: WSAWaitForMultipleEvents WSCEnumProtocols
+# checked: accept
+# checked: bind
+# checked: closesocket connect
+# checked: getaddrinfo gethostbyaddr gethostbyname getnameinfo getpeername getprotobyname
+# checked: getprotobynumber getservbyname getsockname getsockopt
+# checked: htonl htons
+# checked: inet_addr inet_ntoa inet_ntop inet_pton ioctlsocket
+# checked: listen
+# checked: recv recvfrom
+# checked: select send sendto setsockopt shutdown socket

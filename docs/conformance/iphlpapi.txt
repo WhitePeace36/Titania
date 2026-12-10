@@ -126,3 +126,4 @@ _PfTestPacket@20	untested
 _PfUnBindInterface@4	untested
 do_echo_rep	untested
 do_echo_req	untested
+# checked: GetAdaptersAddresses
