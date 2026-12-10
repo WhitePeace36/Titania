@@ -42,6 +42,9 @@ static void test_globallock_bounds(void)
             HBRUSH br = CreateBrushIndirect(&lb);
             CHECK(br == NULL, "CreateBrushIndirect(4-byte DIB) unexpectedly succeeded");
             if (br) DeleteObject(br);
+            br = CreateDIBPatternBrush(h4, DIB_RGB_COLORS);
+            CHECK(br == NULL, "CreateDIBPatternBrush(4-byte DIB) unexpectedly succeeded");
+            if (br) DeleteObject(br);
             GlobalFree(h4);
         }
 
@@ -63,6 +66,9 @@ static void test_globallock_bounds(void)
             HBRUSH br = CreateBrushIndirect(&lb);
             CHECK(br == NULL, "CreateBrushIndirect(truncated 100x100 DIB) unexpectedly succeeded");
             if (br) DeleteObject(br);
+            br = CreateDIBPatternBrush(h40, DIB_RGB_COLORS);
+            CHECK(br == NULL, "CreateDIBPatternBrush(truncated 100x100 DIB) unexpectedly succeeded");
+            if (br) DeleteObject(br);
             GlobalFree(h40);
         }
 
@@ -81,6 +87,9 @@ static void test_globallock_bounds(void)
             LOGBRUSH lb = { BS_DIBPATTERN, DIB_RGB_COLORS, (ULONG_PTR)h12 };
             HBRUSH br = CreateBrushIndirect(&lb);
             CHECK(br == NULL, "CreateBrushIndirect(truncated COREHEADER DIB) unexpectedly succeeded");
+            if (br) DeleteObject(br);
+            br = CreateDIBPatternBrush(h12, DIB_RGB_COLORS);
+            CHECK(br == NULL, "CreateDIBPatternBrush(truncated COREHEADER DIB) unexpectedly succeeded");
             if (br) DeleteObject(br);
             GlobalFree(h12);
         }
@@ -101,6 +110,9 @@ static void test_globallock_bounds(void)
             LOGBRUSH lb = { BS_DIBPATTERN, DIB_RGB_COLORS, (ULONG_PTR)hok };
             HBRUSH br = CreateBrushIndirect(&lb);
             CHECK(br != NULL, "CreateBrushIndirect(valid 2x2x32 DIB) failed err=%lu", (unsigned long)GetLastError());
+            if (br) DeleteObject(br);
+            br = CreateDIBPatternBrush(hok, DIB_RGB_COLORS);
+            CHECK(br != NULL, "CreateDIBPatternBrush(valid 2x2x32 DIB) failed err=%lu", (unsigned long)GetLastError());
             if (br) DeleteObject(br);
             GlobalFree(hok);
         }
@@ -138,12 +150,17 @@ static void test_globallock_bounds(void)
             hr = ILockBytes_ReadAt(lb, off, dst, 16, &got);
             CHECK(hr == S_OK && got == 0, "ReadAt past shrunk end hr=0x%08lx got=%lu", (unsigned long)hr, (unsigned long)got);
 
-            /* WriteAt past shrunk HGLOBAL must grow backing block safely without OOB */
+            /* WriteAt past shrunk HGLOBAL must grow backing block safely without OOB and sync Stat().cbSize */
             const BYTE tail[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
             off.QuadPart = 16;
             put = 0;
             hr = ILockBytes_WriteAt(lb, off, tail, 8, &put);
             CHECK(hr == S_OK && put == 8, "WriteAt after shrink hr=0x%08lx put=%lu", (unsigned long)hr, (unsigned long)put);
+            STATSTG st;
+            memset(&st, 0, sizeof(st));
+            hr = ILockBytes_Stat(lb, &st, STATFLAG_NONAME);
+            CHECK(hr == S_OK && st.cbSize.QuadPart == 24, "Stat after shrink+WriteAt hr=0x%08lx cbSize=%llu",
+                  (unsigned long)hr, (unsigned long long)st.cbSize.QuadPart);
 
             memset(dst, 0x55, sizeof(dst));
             off.QuadPart = 0;
@@ -551,12 +568,30 @@ static void test_filemap_and_profile_smoke(void)
     CHECK(hr != NULL, "CreateFileMapping(SEC_RESERVE) failed err=%lu", (unsigned long)GetLastError());
     if (hr) CloseHandle(hr);
 
+    /* Large (>= 4 GiB) committed section must demand-zero via sparse ftruncate on both x64 and i386 */
+    HANDLE h4g = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 1, 0, NULL);
+    CHECK(h4g != NULL, "CreateFileMapping(4GiB committed) failed err=%lu", (unsigned long)GetLastError());
+    if (h4g) {
+        BYTE *p = (BYTE *)MapViewOfFile(h4g, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
+        CHECK(p != NULL, "MapViewOfFile(4GiB) failed");
+        if (p) {
+            CHECK(p[0] == 0 && p[4095] == 0, "4GiB view not zero-initialized");
+            p[0] = 0x5A;
+            CHECK(p[0] == 0x5A, "4GiB view write mismatch");
+            UnmapViewOfFile(p);
+        }
+        CloseHandle(h4g);
+    }
+
     WCHAR tmp[MAX_PATH], ini[MAX_PATH];
     if (GetTempPathW(MAX_PATH, tmp)) {
         swprintf(ini, MAX_PATH, L"%stt_guard608_%lu.ini", tmp, (unsigned long)GetCurrentProcessId());
         CHECK(WritePrivateProfileStringW(L"sec", L"hex", L"0x1aF", ini), "WritePrivateProfileStringW failed");
         UINT v = GetPrivateProfileIntW(L"sec", L"hex", 0, ini);
         CHECK(v == 0x1AFu, "GetPrivateProfileIntW hex got 0x%x (want 0x1af)", v);
+        CHECK(WritePrivateProfileStringW(L"sec", L"bighex", L"0x123456789ABCDEF01234", ini), "WritePrivateProfileStringW bighex failed");
+        v = GetPrivateProfileIntW(L"sec", L"bighex", 0, ini);
+        CHECK(v == 0xDEF01234u, "GetPrivateProfileIntW bighex got 0x%x (want 0xdef01234)", v);
         DeleteFileW(ini);
     }
 }
