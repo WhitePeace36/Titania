@@ -345,11 +345,15 @@ public:
     StreamConfig *clone()
     {
         StreamConfig *c = new StreamConfig;
-        tt::ScopedLock l(lock_);
-        c->items_ = items_;
-        c->number_ = number_;
-        c->exts_ = exts_;
-        if (type_ && clone_type(type_, &c->type_) < 0) { c->Release(); return nullptr; }
+        bool ok = true;
+        {
+            tt::ScopedLock l(lock_);
+            c->items_ = items_;
+            c->number_ = number_;
+            c->exts_ = exts_;
+            if (type_ && clone_type(type_, &c->type_) < 0) ok = false;
+        }
+        if (!ok) { c->Release(); return nullptr; }
         return c;
     }
     /* snapshot for the header writer and the mux */
@@ -362,7 +366,12 @@ public:
         if (exts) *exts = exts_;
     }
     void set_number_unchecked(WORD n) { tt::ScopedLock l(lock_); number_ = n; }
-    void set_type_owned(IMFMediaType_ *t) { tt::ScopedLock l(lock_); if (type_) type_->Release(); type_ = t; }
+    void set_type_owned(IMFMediaType_ *t)
+    {
+        IMFMediaType_ *old;
+        { tt::ScopedLock l(lock_); old = type_; type_ = t; }
+        if (old) old->Release();
+    }
     void add_ext(PayloadExt e) { tt::ScopedLock l(lock_); exts_.push_back(std::move(e)); }
 };
 
@@ -700,19 +709,25 @@ public:
     Profile *clone()
     {
         Profile *p = new Profile;
-        tt::ScopedLock l(lock_);
-        p->items_ = items_;
-        for (StreamConfig *s : streams_) {
-            StreamConfig *c = s->clone();
-            if (!c) { p->Release(); return nullptr; }
-            p->streams_.push_back(c);
+        bool ok = true;
+        {
+            tt::ScopedLock l(lock_);
+            p->items_ = items_;
+            for (StreamConfig *s : streams_) {
+                StreamConfig *c = s->clone();
+                if (!c) { ok = false; break; }
+                p->streams_.push_back(c);
+            }
+            if (ok) {
+                for (IMFASFMutualExclusion_ *m : mutexes_) {   /* ours: MutualExclusion objects */
+                    IMFASFMutualExclusion_ *c = nullptr;
+                    if (m->Clone(&c) < 0 || !c) { ok = false; break; }
+                    p->mutexes_.push_back(c);
+                }
+            }
+            if (ok && prio_ && (prio_->Clone(&p->prio_) < 0 || !p->prio_)) ok = false;
         }
-        for (IMFASFMutualExclusion_ *m : mutexes_) {   /* ours: MutualExclusion objects */
-            IMFASFMutualExclusion_ *c = nullptr;
-            if (m->Clone(&c) < 0 || !c) { p->Release(); return nullptr; }
-            p->mutexes_.push_back(c);
-        }
-        if (prio_ && (prio_->Clone(&p->prio_) < 0 || !p->prio_)) { p->Release(); return nullptr; }
+        if (!ok) { p->Release(); return nullptr; }
         return p;
     }
     /* the streams, each AddRef'd */
@@ -1918,12 +1933,16 @@ public:
         if (!c) return E_INVALIDARG;
         QWORD packets, play, send;
         DWORD psize;
+        bool ok = false;
         {
             tt::ScopedLock l(lock_);
-            if (!init_) { c->Release(); return MF_E_NOT_INITIALIZED; }
-            mux_.flush();
-            packets = mux_.packets; play = mux_.play_duration(); send = (QWORD)mux_.last_send * 10000; psize = mux_.psize;
+            if (init_) {
+                ok = true;
+                mux_.flush();
+                packets = mux_.packets; play = mux_.play_duration(); send = (QWORD)mux_.last_send * 10000; psize = mux_.psize;
+            }
         }
+        if (!ok) { c->Release(); return MF_E_NOT_INITIALIZED; }
         c->set_stats(packets, play, send, psize, false);
         c->Release();
         return S_OK;

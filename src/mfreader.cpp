@@ -372,43 +372,53 @@ public:
     {
         (void)reserved;
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        Stream *s = stream(index);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        GUID major, sub, nmajor, nsub;
-        if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-        s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
-        s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
-        if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
-        UINT bind = 0;
-        if (dxgi_ && guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
-        IMFMediaType_ *t;
-        if (guid_eq(sub, nsub)) {   /* the native type */
-            tt_mf_create_media_type(&t);
-            type->CopyAllItems(t);
-            s->decode = false;
-        } else {
-            TtAvOut *o = new TtAvOut;
-            HRESULT hr = tt_av_output_type(type, s->native, o, &t);
-            if (hr < 0) { delete o; return hr; }
-            if (!s->dec) {   /* a decoder for this stream */
-                AVCodecParameters *cp = s->st->codecpar;
-                const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
-                AVCodecContext *dc = codec ? av.avcodec_alloc_context3(codec) : nullptr;
-                if (!dc || av.avcodec_parameters_to_context(dc, cp) < 0 || av.avcodec_open2(dc, codec, nullptr) < 0) {
-                    if (dc) av.avcodec_free_context(&dc);
-                    t->Release(); delete o;
-                    return MF_E_TOPO_CODEC_NOT_FOUND;
+        IMFMediaType_ *drop = nullptr;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(index);
+            if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            GUID major, sub, nmajor, nsub;
+            if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+            s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
+            s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
+            if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+            UINT bind = 0;
+            if (dxgi_ && guid_eq(major, MFMediaType_Video) && type->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind) >= 0 && bind) bind_extra_ = bind;   /* on the output type too */
+            IMFMediaType_ *t = nullptr;
+            if (guid_eq(sub, nsub)) {   /* the native type */
+                tt_mf_create_media_type(&t);
+                type->CopyAllItems(t);
+                s->decode = false;
+            } else {
+                TtAvOut *o = new TtAvOut;
+                HRESULT hr = tt_av_output_type(type, s->native, o, &t);
+                if (hr < 0) { delete o; return hr; }
+                if (!s->dec) {   /* a decoder for this stream */
+                    AVCodecParameters *cp = s->st->codecpar;
+                    const AVCodec *codec = av.avcodec_find_decoder(cp->codec_id);
+                    AVCodecContext *dc = codec ? av.avcodec_alloc_context3(codec) : nullptr;
+                    if (!dc || av.avcodec_parameters_to_context(dc, cp) < 0 || av.avcodec_open2(dc, codec, nullptr) < 0) {
+                        if (dc) av.avcodec_free_context(&dc);
+                        drop = t; delete o;
+                        res = MF_E_TOPO_CODEC_NOT_FOUND;
+                    } else {
+                        s->dec = dc;
+                    }
                 }
-                s->dec = dc;
+                if (res >= 0) {
+                    delete s->out;
+                    s->out = o;
+                    s->decode = true;
+                }
             }
-            delete s->out;
-            s->out = o;
-            s->decode = true;
+            if (res >= 0) {
+                drop = s->current;
+                s->current = t;
+            }
         }
-        s->current->Release();
-        s->current = t;
-        return S_OK;
+        if (drop) drop->Release();
+        return res;
     }
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
     {

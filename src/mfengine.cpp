@@ -798,16 +798,22 @@ public:
     void apply_streams()
     {
         IMFMediaSession_ *s; bool was_playing; unsigned gen;
+        IMFPresentationClock_ *old_clock = nullptr;
+        IMFSimpleAudioVolume_ *old_vol = nullptr;
+        IMFRateControl_ *old_ratectl = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (!loaded_ || !source_) return;
             was_playing = playing_;
             if (playing_ && clock_) { LONGLONG t = 0; if (clock_->GetTime(&t) >= 0) pos_ = t; }
             s = session_; session_ = nullptr; ss_ = SS_NONE; playing_ = false; gen = ++gen_;
-            if (clock_) { clock_->Release(); clock_ = nullptr; }
-            if (vol_) { vol_->Release(); vol_ = nullptr; }
-            if (ratectl_) { ratectl_->Release(); ratectl_ = nullptr; }
+            old_clock = clock_; clock_ = nullptr;
+            old_vol = vol_; vol_ = nullptr;
+            old_ratectl = ratectl_; ratectl_ = nullptr;
         }
+        if (old_clock) old_clock->Release();
+        if (old_vol) old_vol->Release();
+        if (old_ratectl) old_ratectl->Release();
         if (s) { s->Shutdown(); s->Release(); }
         if (build_graph(gen) < 0) { fail(ERR_DECODE, MF_E_TOPO_UNSUPPORTED); return; }
         if (was_playing) start_session(true);
@@ -1065,18 +1071,25 @@ public:
     }
     HRESULT set_source(const WCHAR *url, IMFByteStream_ *bs)
     {
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (bytes_) bytes_->Release();
-        bytes_ = bs;
         if (bs) bs->AddRef();
-        have_url_ = url || bs;
-        url_ = url ? std::u16string((const char16_t *)url) : std::u16string();
-        net_ = have_url_ ? NET_LOADING : NET_EMPTY;
-        if (have_url_) cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
-        else cmds_.push_back({ C_UNLOAD, ++gen_, 0, nullptr });   /* SetSource(NULL): the element empties */
-        pthread_cond_broadcast(&cond_);
-        return S_OK;
+        IMFByteStream_ *drop = nullptr;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) { drop = bs; res = MF_E_SHUTDOWN; }
+            else {
+                drop = bytes_;
+                bytes_ = bs;
+                have_url_ = url || bs;
+                url_ = url ? std::u16string((const char16_t *)url) : std::u16string();
+                net_ = have_url_ ? NET_LOADING : NET_EMPTY;
+                if (have_url_) cmds_.push_back({ C_LOAD, ++gen_, 0, nullptr });
+                else cmds_.push_back({ C_UNLOAD, ++gen_, 0, nullptr });   /* SetSource(NULL): the element empties */
+                pthread_cond_broadcast(&cond_);
+            }
+        }
+        if (drop) drop->Release();
+        return res;
     }
     HRESULT WINAPI SetSource(BSTR url) override { return set_source(url, nullptr); }
     HRESULT WINAPI GetCurrentSource(BSTR *url) override
@@ -1838,34 +1851,42 @@ public:
     }
     HRESULT WINAPI GetStreamAttribute(DWORD i, const GUID &key, PROPVARIANT *v) override
     {
-        tt::ScopedLock l(lock_);
         IMFStreamDescriptor_ *sd = nullptr;
-        HRESULT hr = stream(i, &sd, nullptr);
-        if (hr < 0) return hr;
-        hr = v ? sd->GetItem(key, v) : E_POINTER;
-        sd->Release();
+        HRESULT hr;
+        {
+            tt::ScopedLock l(lock_);
+            hr = stream(i, &sd, nullptr);
+            if (hr >= 0) hr = v ? sd->GetItem(key, v) : E_POINTER;
+        }
+        if (sd) sd->Release();
         return hr;
     }
     HRESULT WINAPI GetStreamSelection(DWORD i, BOOL *enabled) override
     {
-        tt::ScopedLock l(lock_);
         IMFStreamDescriptor_ *sd = nullptr;
         BOOL sel = FALSE;
-        HRESULT hr = stream(i, &sd, &sel);
+        HRESULT hr;
+        {
+            tt::ScopedLock l(lock_);
+            hr = stream(i, &sd, &sel);
+        }
+        if (sd) sd->Release();
         if (hr < 0) return hr;
-        sd->Release();
         if (!enabled) return E_POINTER;
         *enabled = sel;
         return S_OK;
     }
     HRESULT WINAPI SetStreamSelection(DWORD i, BOOL enabled) override
     {
-        tt::ScopedLock l(lock_);
         IMFStreamDescriptor_ *sd = nullptr;
-        HRESULT hr = stream(i, &sd, nullptr);
-        if (hr < 0) return hr;
-        sd->Release();
-        return enabled ? pd_->SelectStream(i) : pd_->DeselectStream(i);
+        HRESULT hr;
+        {
+            tt::ScopedLock l(lock_);
+            hr = stream(i, &sd, nullptr);
+            if (hr >= 0) hr = enabled ? pd_->SelectStream(i) : pd_->DeselectStream(i);
+        }
+        if (sd) sd->Release();
+        return hr;
     }
     HRESULT WINAPI ApplyStreamSelections() override
     {

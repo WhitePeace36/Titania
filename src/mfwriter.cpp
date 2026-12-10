@@ -654,14 +654,16 @@ public:
                 break;
             case OP_FINALIZE: {
                 hr = err < 0 ? err : finish();
+                std::vector<IMFSample_ *> drop;
                 pthread_mutex_lock(&lock_);
                 final_hr_ = hr;
                 state_ = FINALIZED;
-                for (auto &o : ops_) if (o.sample) { o.sample->Release(); o.sample = nullptr; }
+                for (auto &o : ops_) if (o.sample) { drop.push_back(o.sample); o.sample = nullptr; }
                 ops_.clear();
                 exited_ = true;   /* DoFinalize's reference keeps the writer until the callback returned */
                 pthread_cond_broadcast(&cond_);
                 pthread_mutex_unlock(&lock_);
+                for (auto *sp : drop) sp->Release();
                 if (callback_) callback_->OnFinalize(hr);
                 Release();
                 return;
@@ -1115,15 +1117,20 @@ public:
     HRESULT WINAPI SetInputMediaType(DWORD index, IMFMediaType_ *type, IMFAttributes_ *params) override
     {
         if (!type) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        Stream *s = stream(index);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
-        HRESULT hr = configure(s, type, params);
-        if (hr < 0) { s->close_codec(); return hr; }
-        if (s->input) s->input->Release();
-        tt_mf_create_media_type(&s->input);
-        type->CopyAllItems(s->input);
+        IMFMediaType_ *old = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            Stream *s = stream(index);
+            if (!s) return MF_E_INVALIDSTREAMNUMBER;
+            if (state_ != INITIAL) return MF_E_INVALIDREQUEST;
+            HRESULT hr = configure(s, type, params);
+            if (hr < 0) { s->close_codec(); return hr; }
+            old = s->input;
+            s->input = nullptr;
+            tt_mf_create_media_type(&s->input);
+            type->CopyAllItems(s->input);
+        }
+        if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI BeginWriting() override
@@ -1238,21 +1245,25 @@ public:
     /* drops the samples still queued, then (on the worker) what the encoders and sinks hold */
     HRESULT WINAPI Flush(DWORD index) override
     {
-        tt::ScopedLock l(lock_);
-        if (state_ != WRITING) return MF_E_INVALIDREQUEST;
-        if (index != ALL_STREAMS && !stream(index)) return MF_E_INVALIDSTREAMNUMBER;
-        for (auto it = ops_.begin(); it != ops_.end();) {
-            if (it->kind == OP_SAMPLE && (index == ALL_STREAMS || it->stream == index)) {
-                Stream *s = stream(it->stream);
-                s->queued--;
-                DWORD n = 0;
-                it->sample->GetTotalLength(&n);
-                s->stats.dwByteCountQueued -= n < s->stats.dwByteCountQueued ? n : s->stats.dwByteCountQueued;
-                it->sample->Release();
-                it = ops_.erase(it);
-            } else ++it;
+        std::vector<IMFSample_ *> drop;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ != WRITING) return MF_E_INVALIDREQUEST;
+            if (index != ALL_STREAMS && !stream(index)) return MF_E_INVALIDSTREAMNUMBER;
+            for (auto it = ops_.begin(); it != ops_.end();) {
+                if (it->kind == OP_SAMPLE && (index == ALL_STREAMS || it->stream == index)) {
+                    Stream *s = stream(it->stream);
+                    s->queued--;
+                    DWORD n = 0;
+                    it->sample->GetTotalLength(&n);
+                    s->stats.dwByteCountQueued -= n < s->stats.dwByteCountQueued ? n : s->stats.dwByteCountQueued;
+                    drop.push_back(it->sample);
+                    it = ops_.erase(it);
+                } else ++it;
+            }
+            enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
         }
-        enqueue(Op{ OP_FLUSH, index, nullptr, 0, nullptr });   /* after the sample the worker may be on */
+        for (auto *sp : drop) sp->Release();
         return S_OK;
     }
     HRESULT WINAPI DoFinalize() override
@@ -1272,19 +1283,21 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(lock_);
-        if (index == MEDIASINK) {
-            if (!sink_) return MF_E_UNSUPPORTED_SERVICE;   /* the URL writers' sink is not an object here */
-            if (guid_eq(service, GUID_NULL_)) return sink_->QueryInterface(iid, out);
-            IMFGetService_ *gs = nullptr;
-            HRESULT hr = sink_->QueryInterface(IID_IMFGetService, (void **)&gs);
-            if (hr < 0) return hr;
-            hr = gs->GetService(service, iid, out);
-            gs->Release();
-            return hr;
+        IMFGetService_ *gs = nullptr;
+        HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
+        {
+            tt::ScopedLock l(lock_);
+            if (index == MEDIASINK) {
+                if (!sink_) return MF_E_UNSUPPORTED_SERVICE;   /* the URL writers' sink is not an object here */
+                if (guid_eq(service, GUID_NULL_)) return sink_->QueryInterface(iid, out);
+                hr = sink_->QueryInterface(IID_IMFGetService, (void **)&gs);
+                if (hr >= 0) hr = gs->GetService(service, iid, out);
+            } else if (!stream(index)) {
+                return MF_E_INVALIDSTREAMNUMBER;
+            }
         }
-        if (!stream(index)) return MF_E_INVALIDSTREAMNUMBER;
-        return MF_E_UNSUPPORTED_SERVICE;   /* the encoders are FFmpeg's, not MFTs */
+        if (gs) gs->Release();
+        return hr;
     }
     HRESULT WINAPI GetStatistics(DWORD index, MF_SINK_WRITER_STATISTICS_ *stats) override
     {

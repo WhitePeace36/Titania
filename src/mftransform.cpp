@@ -405,93 +405,111 @@ public:
         if (!type) return E_POINTER;
         *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        DWORD n = 0;
-        while (info_->out[n]) n++;
-        if (i >= n) return MF_E_NO_MORE_TYPES;
-        IMFMediaType_ *want;
-        tt_mf_create_media_type(&want);
-        want->SetGUID(MF_MT_MAJOR_TYPE, info_->video ? MFMediaType_Video : MFMediaType_Audio);
-        want->SetGUID(MF_MT_SUBTYPE, *info_->out[i]);
-        ULONGLONG fs = 0;
-        if (info_->video && (geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !fs)) { *type = want; return S_OK; }   /* size unknown until decoded */
-        TtAvOut o;
-        HRESULT hr = tt_av_output_type(want, geometry_, &o, type);
-        if (hr < 0) { *type = want; return S_OK; }
-        want->Release();
+        IMFMediaType_ *drop = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            DWORD n = 0;
+            while (info_->out[n]) n++;
+            if (i >= n) return MF_E_NO_MORE_TYPES;
+            IMFMediaType_ *want;
+            tt_mf_create_media_type(&want);
+            want->SetGUID(MF_MT_MAJOR_TYPE, info_->video ? MFMediaType_Video : MFMediaType_Audio);
+            want->SetGUID(MF_MT_SUBTYPE, *info_->out[i]);
+            ULONGLONG fs = 0;
+            if (info_->video && (geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) < 0 || !fs)) { *type = want; return S_OK; }   /* size unknown until decoded */
+            TtAvOut o;
+            HRESULT hr = tt_av_output_type(want, geometry_, &o, type);
+            if (hr < 0) { *type = want; return S_OK; }
+            drop = want;
+        }
+        if (drop) drop->Release();
         return S_OK;
     }
     HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        if (!type) {
-            if (flags & MFT_SET_TYPE_TEST_ONLY) return S_OK;
-            close_decoder();
-            if (in_) { in_->Release(); in_ = nullptr; }
-            if (out_) { out_->Release(); out_ = nullptr; }
-            return S_OK;
+        std::vector<IMFMediaType_ *> drop;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (!type) {
+                if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
+                    close_decoder();
+                    if (in_) { drop.push_back(in_); in_ = nullptr; }
+                    if (out_) { drop.push_back(out_); out_ = nullptr; }
+                }
+            } else {
+                GUID major, sub;
+                if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+                if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio) || !in_list(info_->in, sub)) return MF_E_INVALIDMEDIATYPE;
+                if (!compressed()) {   /* a converter needs the complete input format */
+                    TtAvOut o; IMFMediaType_ *full;
+                    if (tt_av_output_type(type, type, &o, &full) < 0) return MF_E_INVALIDMEDIATYPE;
+                    drop.push_back(full);
+                }
+                if (flags & MFT_SET_TYPE_TEST_ONLY) {
+                    if (compressed()) { AVCodecID c = tt_av_codec_of(major, sub); if (c != AV_CODEC_ID_NONE && !av.avcodec_find_decoder(c)) res = MF_E_INVALIDMEDIATYPE; }
+                } else {
+                    close_decoder();
+                    if (compressed()) res = open_decoder(type);
+                    if (res >= 0) {
+                        IMFMediaType_ *t;
+                        tt_mf_create_media_type(&t);
+                        type->CopyAllItems(t);
+                        if (in_) drop.push_back(in_);
+                        in_ = t;
+                        if (geometry_) drop.push_back(geometry_);
+                        tt_mf_create_media_type(&geometry_);
+                        type->CopyAllItems(geometry_);
+                        if (out_) { drop.push_back(out_); out_ = nullptr; }
+                    }
+                }
+            }
         }
-        GUID major, sub;
-        if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-        if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio) || !in_list(info_->in, sub)) return MF_E_INVALIDMEDIATYPE;
-        if (!compressed()) {   /* a converter needs the complete input format */
-            TtAvOut o; IMFMediaType_ *full;
-            if (tt_av_output_type(type, type, &o, &full) < 0) return MF_E_INVALIDMEDIATYPE;
-            full->Release();
-        }
-        if (flags & MFT_SET_TYPE_TEST_ONLY) {
-            if (compressed()) { AVCodecID c = tt_av_codec_of(major, sub); if (c != AV_CODEC_ID_NONE && !av.avcodec_find_decoder(c)) return MF_E_INVALIDMEDIATYPE; }
-            return S_OK;
-        }
-        close_decoder();
-        if (compressed()) { HRESULT hr = open_decoder(type); if (hr < 0) return hr; }
-        IMFMediaType_ *t;
-        tt_mf_create_media_type(&t);
-        type->CopyAllItems(t);
-        if (in_) in_->Release();
-        in_ = t;
-        if (geometry_) geometry_->Release();
-        tt_mf_create_media_type(&geometry_);
-        type->CopyAllItems(geometry_);
-        if (out_) { out_->Release(); out_ = nullptr; }
-        return S_OK;
+        for (auto *m : drop) m->Release();
+        return res;
     }
     HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        if (!type) {
-            if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
-                if (out_) { out_->Release(); out_ = nullptr; }
-                fifo_.clear();
-                fifo_head_ = 0;
-                conv_.reset();
+        IMFMediaType_ *drop = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!type) {
+                if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
+                    drop = out_; out_ = nullptr;
+                    fifo_.clear();
+                    fifo_head_ = 0;
+                    conv_.reset();
+                }
+            } else {
+                if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+                GUID major, sub;
+                if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
+                if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
+                bool swap;
+                if (info_->video ? tt_av_pixel_format(sub, &swap) == AV_PIX_FMT_NONE : !in_list(audio_out, sub)) return MF_E_INVALIDMEDIATYPE;
+                TtAvOut o; IMFMediaType_ *full = nullptr;
+                ULONGLONG fs = 0;
+                bool sized = !info_->video || type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 || geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0;
+                if (sized) {
+                    HRESULT hr = tt_av_output_type(type, geometry_, &o, &full);
+                    if (hr < 0) return hr;
+                }
+                if (flags & MFT_SET_TYPE_TEST_ONLY) { drop = full; }
+                else {
+                    if (!full) { tt_mf_create_media_type(&full); type->CopyAllItems(full); }   /* completed when the size is known */
+                    drop = out_;
+                    out_ = full;
+                    fifo_.clear();
+                    fifo_head_ = 0;
+                    if (sized) conv_.set_format(o);   /* a size-less type gets its format with the stream change */
+                    else conv_.reset();
+                }
             }
-            return S_OK;
         }
-        if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        GUID major, sub;
-        if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
-        if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
-        bool swap;
-        if (info_->video ? tt_av_pixel_format(sub, &swap) == AV_PIX_FMT_NONE : !in_list(audio_out, sub)) return MF_E_INVALIDMEDIATYPE;
-        TtAvOut o; IMFMediaType_ *full = nullptr;
-        ULONGLONG fs = 0;
-        bool sized = !info_->video || type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 || geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0;
-        if (sized) {
-            HRESULT hr = tt_av_output_type(type, geometry_, &o, &full);
-            if (hr < 0) return hr;
-        }
-        if (flags & MFT_SET_TYPE_TEST_ONLY) { if (full) full->Release(); return S_OK; }
-        if (!full) { tt_mf_create_media_type(&full); type->CopyAllItems(full); }   /* completed when the size is known */
-        if (out_) out_->Release();
-        out_ = full;
-        fifo_.clear();
-        fifo_head_ = 0;
-        if (sized) conv_.set_format(o);   /* a size-less type gets its format with the stream change */
-        else conv_.reset();
+        if (drop) drop->Release();
         return S_OK;
     }
     HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
@@ -598,79 +616,93 @@ public:
         if (n != 1) return E_INVALIDARG;
         if (bufs[0].dwStreamID) return MF_E_INVALIDSTREAMNUMBER;
         bufs[0].dwStatus = 0;
-        tt::ScopedLock l(lock_);
-        if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        IMFSample_ *dst = bufs[0].pSample;
-        if (info_->video) {
-            IMFSample_ *s;
-            HRESULT hr = next(&s);
-            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE; return hr; }
-            if (hr < 0) return hr;
-            if (discontinuity_) { s->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
-            if (!dst) { bufs[0].pSample = s; return S_OK; }   /* the transform provides the sample */
-            IMFMediaBuffer_ *src, *db;
-            if (s->ConvertToContiguousBuffer(&src) < 0) { s->Release(); return E_FAIL; }
-            if (dst->ConvertToContiguousBuffer(&db) < 0) { src->Release(); s->Release(); return E_INVALIDARG; }
-            BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
-            if (src->Lock(&sp, nullptr, &slen) < 0) { db->Release(); src->Release(); s->Release(); return E_FAIL; }
-            if (db->Lock(&dp, &dmax, nullptr) < 0) { src->Unlock(); db->Release(); src->Release(); s->Release(); return E_FAIL; }
-            hr = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
-            if (hr >= 0 && slen) memcpy(dp, sp, slen);
-            db->Unlock(); src->Unlock();
-            if (hr >= 0) db->SetCurrentLength(slen);
-            db->Release(); src->Release();
-            if (hr >= 0) {
-                LONGLONG t = 0, d = 0;
-                s->GetSampleTime(&t); dst->SetSampleTime(t);
-                if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
-                dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                UINT32 disc = 0;
-                if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+        std::vector<tt::IUnknown *> drop;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            IMFSample_ *dst = bufs[0].pSample;
+            if (info_->video) {
+                IMFSample_ *s;
+                HRESULT hr = next(&s);
+                if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE; return hr; }
+                if (hr < 0) return hr;
+                if (discontinuity_) { s->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
+                if (!dst) { bufs[0].pSample = s; return S_OK; }   /* the transform provides the sample */
+                drop.push_back(s);
+                IMFMediaBuffer_ *src = nullptr, *db = nullptr;
+                if (s->ConvertToContiguousBuffer(&src) < 0) { res = E_FAIL; }
+                else if (dst->ConvertToContiguousBuffer(&db) < 0) { drop.push_back(src); res = E_INVALIDARG; }
+                else {
+                    drop.push_back(db);
+                    drop.push_back(src);
+                    BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
+                    if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
+                    else if (db->Lock(&dp, &dmax, nullptr) < 0) { src->Unlock(); res = E_FAIL; }
+                    else {
+                        res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
+                        if (res >= 0 && slen) memcpy(dp, sp, slen);
+                        db->Unlock(); src->Unlock();
+                        if (res >= 0) {
+                            db->SetCurrentLength(slen);
+                            LONGLONG t = 0, d = 0;
+                            s->GetSampleTime(&t); dst->SetSampleTime(t);
+                            if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
+                            dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                            UINT32 disc = 0;
+                            if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                        }
+                    }
+                }
+            } else {
+                if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+                while (!fifo_size()) {
+                    HRESULT hr = next_audio_to_fifo();
+                    if (hr < 0) return hr;
+                }
+                UINT32 align = 1, rate = 1;
+                out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align); out_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+                if (!align) align = 1;
+                if (!rate) rate = 1;
+                IMFMediaBuffer_ *db = nullptr;
+                bool own = !dst;
+                size_t avail = fifo_size();
+                if (own) { tt_mf_create_sample(&dst); tt_mf_create_memory_buffer((DWORD)avail, &db); dst->AddBuffer(db); }
+                else if (dst->ConvertToContiguousBuffer(&db) < 0) return E_INVALIDARG;
+                drop.push_back(db);
+                BYTE *dp = nullptr; DWORD dmax = 0;
+                if (db->Lock(&dp, &dmax, nullptr) < 0) { if (own) drop.push_back(dst); res = E_FAIL; }
+                else {
+                    DWORD take = (DWORD)std::min<size_t>(avail, dmax / align * align);
+                    if (take) memcpy(dp, fifo_.data() + fifo_head_, take);
+                    db->Unlock();
+                    db->SetCurrentLength(take);
+                    if (!take) { if (own) drop.push_back(dst); res = MF_E_BUFFERTOOSMALL; }
+                    else {
+                        LONGLONG dur = (LONGLONG)take / align * 10000000 / rate;
+                        dst->SetSampleTime(fifo_ts_);
+                        dst->SetSampleDuration(dur);
+                        dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                        if (discontinuity_) { dst->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
+                        fifo_head_ += take;
+                        if (fifo_head_ == fifo_.size()) {
+                            fifo_.clear();
+                            fifo_head_ = 0;
+                        } else if (fifo_head_ >= fifo_.size() / 2) {
+                            size_t rem = fifo_.size() - fifo_head_;
+                            if (rem) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
+                            fifo_.resize(rem);
+                            fifo_head_ = 0;
+                        }
+                        fifo_ts_ += dur;
+                        if (fifo_size()) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
+                        if (own) bufs[0].pSample = dst;
+                    }
+                }
             }
-            s->Release();
-            return hr;
         }
-        if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        while (!fifo_size()) {
-            HRESULT hr = next_audio_to_fifo();
-            if (hr < 0) return hr;
-        }
-        UINT32 align = 1, rate = 1;
-        out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align); out_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
-        if (!align) align = 1;
-        if (!rate) rate = 1;
-        IMFMediaBuffer_ *db;
-        bool own = !dst;
-        size_t avail = fifo_size();
-        if (own) { tt_mf_create_sample(&dst); tt_mf_create_memory_buffer((DWORD)avail, &db); dst->AddBuffer(db); }
-        else if (dst->ConvertToContiguousBuffer(&db) < 0) return E_INVALIDARG;
-        BYTE *dp = nullptr; DWORD dmax = 0;
-        if (db->Lock(&dp, &dmax, nullptr) < 0) { db->Release(); if (own) dst->Release(); return E_FAIL; }
-        DWORD take = (DWORD)std::min<size_t>(avail, dmax / align * align);
-        if (take) memcpy(dp, fifo_.data() + fifo_head_, take);
-        db->Unlock();
-        db->SetCurrentLength(take);
-        db->Release();
-        if (!take) { if (own) dst->Release(); return MF_E_BUFFERTOOSMALL; }
-        LONGLONG dur = (LONGLONG)take / align * 10000000 / rate;
-        dst->SetSampleTime(fifo_ts_);
-        dst->SetSampleDuration(dur);
-        dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-        if (discontinuity_) { dst->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
-        fifo_head_ += take;
-        if (fifo_head_ == fifo_.size()) {
-            fifo_.clear();
-            fifo_head_ = 0;
-        } else if (fifo_head_ >= fifo_.size() / 2) {
-            size_t rem = fifo_.size() - fifo_head_;
-            if (rem) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
-            fifo_.resize(rem);
-            fifo_head_ = 0;
-        }
-        fifo_ts_ += dur;
-        if (fifo_size()) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
-        if (own) bufs[0].pSample = dst;
-        return S_OK;
+        for (auto *u : drop) u->Release();
+        return res;
     }
 };
 }   /* namespace */
@@ -1024,14 +1056,18 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
 /* removes the local registrations match() selects; HRESULT_FROM_WIN32(ERROR_NOT_FOUND) when there is none */
 template <class F> static HRESULT unregister_local(F match)
 {
-    tt::ScopedLock l(local_lock);
+    std::vector<tt::IUnknown *> drop;
     bool found = false;
-    for (size_t i = 0; i < local_mfts.size();) {
-        if (!match(local_mfts[i])) { i++; continue; }
-        if (local_mfts[i].factory) local_mfts[i].factory->Release();
-        local_mfts.erase(local_mfts.begin() + i);
-        found = true;
+    {
+        tt::ScopedLock l(local_lock);
+        for (size_t i = 0; i < local_mfts.size();) {
+            if (!match(local_mfts[i])) { i++; continue; }
+            if (local_mfts[i].factory) drop.push_back(local_mfts[i].factory);
+            local_mfts.erase(local_mfts.begin() + i);
+            found = true;
+        }
     }
+    for (auto *f : drop) f->Release();
     return found ? S_OK : (HRESULT)0x80070490;
 }
 static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,

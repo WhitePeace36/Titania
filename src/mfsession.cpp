@@ -293,16 +293,21 @@ public:
     {
         if (!node) return E_POINTER;
         Node *n = Node::from(node);
-        tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < nodes_.size(); i++)
-            if (nodes_[i] == n) {
-                for (size_t k = 0; k < n->outputs_.size(); k++) n->disconnect_output((DWORD)k);
-                for (auto &in : n->inputs_) if (in.node) in.node->disconnect_output(in.index);
-                nodes_.erase(nodes_.begin() + (long)i);
-                n->Release();
-                return S_OK;
-            }
-        return E_INVALIDARG;
+        Node *drop = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < nodes_.size(); i++)
+                if (nodes_[i] == n) {
+                    for (size_t k = 0; k < n->outputs_.size(); k++) n->disconnect_output((DWORD)k);
+                    for (auto &in : n->inputs_) if (in.node) in.node->disconnect_output(in.index);
+                    nodes_.erase(nodes_.begin() + (long)i);
+                    drop = n;
+                    break;
+                }
+        }
+        if (!drop) return E_INVALIDARG;
+        drop->Release();
+        return S_OK;
     }
     HRESULT WINAPI GetNodeCount(WORD *n) override { if (!n) return E_POINTER; *n = (WORD)nodes_.size(); return S_OK; }
     HRESULT WINAPI GetNode(WORD i, IMFTopologyNode_ **node) override
@@ -316,34 +321,41 @@ public:
     }
     HRESULT WINAPI Clear() override
     {
-        tt::ScopedLock l(lock_);
-        for (auto *n : nodes_) n->Release();
-        nodes_.clear();
+        std::vector<Node *> drop;
+        {
+            tt::ScopedLock l(lock_);
+            drop.swap(nodes_);
+        }
+        for (auto *n : drop) n->Release();
         return S_OK;
     }
     HRESULT WINAPI CloneFrom(IMFTopology_ *topo) override
     {
         Topology *t = from(topo);
         if (!t) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        std::vector<Node *> clones;
-        for (auto *n : t->nodes_) {
-            Node *c = new Node(n->type_);
-            c->CloneFrom(n);
-            clones.push_back(c);
-        }
-        for (size_t i = 0; i < t->nodes_.size(); i++)
-            for (size_t o = 0; o < t->nodes_[i]->outputs_.size(); o++) {
-                auto &lnk = t->nodes_[i]->outputs_[o];
-                if (!lnk.node) continue;
-                for (size_t k = 0; k < t->nodes_.size(); k++)
-                    if (t->nodes_[k] == lnk.node) clones[i]->ConnectOutput((DWORD)o, clones[k], lnk.index);
+        std::vector<Node *> old_nodes;
+        {
+            tt::ScopedLock l(lock_);
+            std::vector<Node *> clones;
+            for (auto *n : t->nodes_) {
+                Node *c = new Node(n->type_);
+                c->CloneFrom(n);
+                clones.push_back(c);
             }
-        for (auto *n : nodes_) n->Release();
-        nodes_ = clones;
-        DeleteAllItems();
-        t->CopyAllItems(this);
-        id_ = t->id_;
+            for (size_t i = 0; i < t->nodes_.size(); i++)
+                for (size_t o = 0; o < t->nodes_[i]->outputs_.size(); o++) {
+                    auto &lnk = t->nodes_[i]->outputs_[o];
+                    if (!lnk.node) continue;
+                    for (size_t k = 0; k < t->nodes_.size(); k++)
+                        if (t->nodes_[k] == lnk.node) clones[i]->ConnectOutput((DWORD)o, clones[k], lnk.index);
+                }
+            old_nodes.swap(nodes_);
+            nodes_ = std::move(clones);
+            DeleteAllItems();
+            t->CopyAllItems(this);
+            id_ = t->id_;
+        }
+        for (auto *n : old_nodes) n->Release();
         return S_OK;
     }
     HRESULT WINAPI GetNodeByID(ULONGLONG id, IMFTopologyNode_ **node) override
@@ -845,8 +857,12 @@ public:
     HRESULT WINAPI RemoveClockStateSink(IMFClockStateSink_ *sink) override
     {
         if (!sink) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < sinks_.size(); i++) if (sinks_[i] == sink) { sinks_[i]->Release(); sinks_.erase(sinks_.begin() + (long)i); break; }
+        IMFClockStateSink_ *drop = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < sinks_.size(); i++) if (sinks_[i] == sink) { drop = sinks_[i]; sinks_.erase(sinks_.begin() + (long)i); break; }
+        }
+        if (drop) drop->Release();
         return S_OK;
     }
     HRESULT WINAPI Start(LONGLONG offset) override
@@ -1299,84 +1315,88 @@ public:
     /* ---- events from sources, streams, sinks ---- */
     void on_event(EventListener *l, IMFMediaEvent_ *e)
     {
-        tt::ScopedLock lk(lock_);
-        if (state_ == SHUTDOWN || l->is_stopped()) return;
-        MediaEventType type = 0; HRESULT status = S_OK;
-        e->GetType(&type); e->GetStatus(&status);
         PROPVARIANT v; memset(&v, 0, sizeof v);
-        e->GetValue(&v);
-        switch (type) {
-        case MENewStream: case MEUpdatedStream: {
-            IMFMediaStream_ *s = nullptr;
-            if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFMediaStream, (void **)&s);
-            if (!s) break;
-            IMFStreamDescriptor_ *sd = nullptr;
-            DWORD id = 0;
-            if (s->GetStreamDescriptor(&sd) >= 0) { sd->GetStreamIdentifier(&id); sd->Release(); }
-            for (auto &b : branches_) {
-                IMFMediaSource_ *src = nullptr;
-                if (b.stream_id != id || s->GetMediaSource(&src) < 0) continue;
-                bool mine = src == b.source;
-                src->Release();
-                if (!mine || b.stream == s) continue;
-                if (b.stream) b.stream->Release();
-                b.stream = s; s->AddRef();
-                if (type == MENewStream) listen(s, 1);
+        std::vector<tt::IUnknown *> to_release;
+        {
+            tt::ScopedLock lk(lock_);
+            if (state_ == SHUTDOWN || l->is_stopped()) return;
+            MediaEventType type = 0; HRESULT status = S_OK;
+            e->GetType(&type); e->GetStatus(&status);
+            e->GetValue(&v);
+            switch (type) {
+            case MENewStream: case MEUpdatedStream: {
+                IMFMediaStream_ *s = nullptr;
+                if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFMediaStream, (void **)&s);
+                if (!s) break;
+                IMFStreamDescriptor_ *sd = nullptr;
+                DWORD id = 0;
+                if (s->GetStreamDescriptor(&sd) >= 0) { sd->GetStreamIdentifier(&id); to_release.push_back(sd); }
+                for (auto &b : branches_) {
+                    IMFMediaSource_ *src = nullptr;
+                    if (b.stream_id != id || s->GetMediaSource(&src) < 0) continue;
+                    bool mine = src == b.source;
+                    to_release.push_back(src);
+                    if (!mine || b.stream == s) continue;
+                    if (b.stream) to_release.push_back(b.stream);
+                    b.stream = s; s->AddRef();
+                    if (type == MENewStream) listen(s, 1);
+                }
+                to_release.push_back(s);
+                break;
             }
-            s->Release();
-            break;
-        }
-        case MESourceStarted: case MESourceSeeked:
-            if (l->kind == 0 && pending_ == P_START && --pending_count_ <= 0) complete_pending(status);
-            break;
-        case MESourcePaused:
-            if (l->kind == 0 && pending_ == P_PAUSE && --pending_count_ <= 0) complete_pending(status);
-            break;
-        case MESourceStopped:
-            if (l->kind == 0 && pending_ == P_STOP && --pending_count_ <= 0) complete_pending(status);
-            break;
-        case MEStreamStarted: case MEStreamSeeked:
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && b.await_start) b.await_start--;
-            break;
-        case MEStreamStopped:   /* everything before it on the queue is gone: a start event a source skipped is owed no more */
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen) b.await_start = 0;
-            break;
-        case MEMediaSample: {
-            Branch *b = nullptr;
-            for (auto &x : branches_) if (static_cast<IMFMediaEventGenerator_ *>(x.stream) == l->gen) b = &x;
-            IMFSample_ *s = nullptr;
-            if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFSample, (void **)&s);
-            /* from before the seek, or from before a Stop (stopped, no start yet: every sample is old) */
-            if (b && (b->await_start || (state_ == STOPPED && pending_ != P_START))) { if (s) s->Release(); break; }
-            if (b && s && pending_ == P_START) { b->early.push_back(s); break; }   /* the branch restarts first */
-            if (b && s) {
-                if (b->source_pending) b->source_pending--;
-                b->queued.push_back(s);
-                pump(*b);
-            } else if (s) s->Release();
-            break;
-        }
-        case MEEndOfStream: {
-            if (state_ == STOPPED && pending_ != P_START) break;   /* from before a Stop */
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && !b.await_start && pending_ == P_START) b.early_eos = true;
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && !b.await_start && pending_ != P_START) { b.source_eos = true; b.source_pending = 0; pump(b); }
-            break;
-        }
-        case MEStreamSinkRequestSample: {
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen) { b.sink_requests++; pump(b); }
-            break;
-        }
-        case MEStreamSinkMarker: {
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen && b.marker_sent && status >= 0) b.done = true;
-            check_end();
-            break;
-        }
-        case MEError_:
-            session_event(MEError_, status);
-            break;
-        default: break;
+            case MESourceStarted: case MESourceSeeked:
+                if (l->kind == 0 && pending_ == P_START && --pending_count_ <= 0) complete_pending(status);
+                break;
+            case MESourcePaused:
+                if (l->kind == 0 && pending_ == P_PAUSE && --pending_count_ <= 0) complete_pending(status);
+                break;
+            case MESourceStopped:
+                if (l->kind == 0 && pending_ == P_STOP && --pending_count_ <= 0) complete_pending(status);
+                break;
+            case MEStreamStarted: case MEStreamSeeked:
+                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && b.await_start) b.await_start--;
+                break;
+            case MEStreamStopped:   /* everything before it on the queue is gone: a start event a source skipped is owed no more */
+                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen) b.await_start = 0;
+                break;
+            case MEMediaSample: {
+                Branch *b = nullptr;
+                for (auto &x : branches_) if (static_cast<IMFMediaEventGenerator_ *>(x.stream) == l->gen) b = &x;
+                IMFSample_ *s = nullptr;
+                if (v.vt == VT_UNKNOWN && v.punkVal) ((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFSample, (void **)&s);
+                /* from before the seek, or from before a Stop (stopped, no start yet: every sample is old) */
+                if (b && (b->await_start || (state_ == STOPPED && pending_ != P_START))) { if (s) to_release.push_back(s); break; }
+                if (b && s && pending_ == P_START) { b->early.push_back(s); break; }   /* the branch restarts first */
+                if (b && s) {
+                    if (b->source_pending) b->source_pending--;
+                    b->queued.push_back(s);
+                    pump(*b);
+                } else if (s) to_release.push_back(s);
+                break;
+            }
+            case MEEndOfStream: {
+                if (state_ == STOPPED && pending_ != P_START) break;   /* from before a Stop */
+                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && !b.await_start && pending_ == P_START) b.early_eos = true;
+                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream) == l->gen && !b.await_start && pending_ != P_START) { b.source_eos = true; b.source_pending = 0; pump(b); }
+                break;
+            }
+            case MEStreamSinkRequestSample: {
+                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen) { b.sink_requests++; pump(b); }
+                break;
+            }
+            case MEStreamSinkMarker: {
+                for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen && b.marker_sent && status >= 0) b.done = true;
+                check_end();
+                break;
+            }
+            case MEError_:
+                session_event(MEError_, status);
+                break;
+            default: break;
+            }
         }
         prop_clear(&v);
+        for (auto *u : to_release) u->Release();
     }
 
     /* ---- commands ---- */

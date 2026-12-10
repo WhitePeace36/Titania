@@ -401,15 +401,19 @@ HRESULT WINAPI TypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
 HRESULT WINAPI TypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
 {
     if (!type) return E_POINTER;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_SHUTDOWN;
-    if (!sink->r_->supports(type)) return MF_E_INVALIDMEDIATYPE;
-    IMFMediaType_ *t;
-    tt_mf_create_media_type(&t);
-    type->CopyAllItems(t);
-    if (sink->current_) sink->current_->Release();
-    sink->current_ = t;
-    sink->r_->set_type(t);
+    IMFMediaType_ *old = nullptr;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_SHUTDOWN;
+        if (!sink->r_->supports(type)) return MF_E_INVALIDMEDIATYPE;
+        IMFMediaType_ *t;
+        tt_mf_create_media_type(&t);
+        type->CopyAllItems(t);
+        old = sink->current_;
+        sink->current_ = t;
+        sink->r_->set_type(t);
+    }
+    if (old) old->Release();
     return S_OK;
 }
 HRESULT WINAPI TypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
@@ -426,14 +430,17 @@ HRESULT WINAPI TypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
 HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
 {
     if (!major) return E_POINTER;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_SHUTDOWN;
-    if (sink->current_) return sink->current_->GetGUID(MF_MT_MAJOR_TYPE, major);
-    IMFMediaType_ *t;
-    tt_mf_create_media_type(&t);
-    sink->r_->type_at(0, t);
-    HRESULT hr = t->GetGUID(MF_MT_MAJOR_TYPE, major);
-    t->Release();
+    IMFMediaType_ *t = nullptr;
+    HRESULT hr;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_SHUTDOWN;
+        if (sink->current_) return sink->current_->GetGUID(MF_MT_MAJOR_TYPE, major);
+        tt_mf_create_media_type(&t);
+        sink->r_->type_at(0, t);
+        hr = t->GetGUID(MF_MT_MAJOR_TYPE, major);
+    }
+    if (t) t->Release();
     return hr;
 }
 
@@ -478,18 +485,20 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
 {
     (void)value;
     if (type > MFSTREAMSINK_MARKER_EVENT) return E_INVALIDARG;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    Item i = { nullptr, {} };
-    if (context) {   /* a copy for the event */
-        IMFMediaEvent_ *e;
-        static const GUID null = {};
-        tt_mf_create_media_event(0, null, S_OK, context, &e);
-        e->GetValue(&i.context);
-        e->Release();
+    IMFMediaEvent_ *e = nullptr;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        Item i = { nullptr, {} };
+        if (context) {   /* a copy for the event */
+            static const GUID null = {};
+            tt_mf_create_media_event(0, null, S_OK, context, &e);
+            e->GetValue(&i.context);
+        }
+        if (sink->state_ == Sink::STOPPED) sink->marker_done(i, S_OK);   /* nothing to wait for */
+        else { sink->items_.push_back(i); sink->wake(); }
     }
-    if (sink->state_ == Sink::STOPPED) sink->marker_done(i, S_OK);   /* nothing to wait for */
-    else { sink->items_.push_back(i); sink->wake(); }
+    if (e) e->Release();
     return S_OK;
 }
 HRESULT WINAPI StreamSink::Flush()
@@ -606,14 +615,22 @@ public:
     }
     HRESULT WINAPI ShutdownObject() override
     {
-        tt::ScopedLock l(lock_);
-        if (sink_) { sink_->Shutdown(); sink_->Release(); sink_ = nullptr; }
+        IMFMediaSink_ *s = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            s = sink_; sink_ = nullptr;
+        }
+        if (s) { s->Shutdown(); s->Release(); }
         return S_OK;
     }
     HRESULT WINAPI DetachObject() override
     {
-        tt::ScopedLock l(lock_);
-        if (sink_) { sink_->Release(); sink_ = nullptr; }
+        IMFMediaSink_ *s = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            s = sink_; sink_ = nullptr;
+        }
+        if (s) s->Release();
         return S_OK;
     }
 };

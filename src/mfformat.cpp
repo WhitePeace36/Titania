@@ -1890,16 +1890,18 @@ public:
             if (hr < 0) { clone->Release(); return hr; }
         }
         IMFMediaType_ *old = nullptr;
+        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock_);
             InputStream *s = find_stream_locked(id);
-            if (!s) { if (clone) clone->Release(); return MF_E_INVALIDSTREAMNUMBER; }
-            if (flags & 1) return S_OK;
-            old = s->type;
-            s->type = clone;
+            if (!s) { old = clone; res = MF_E_INVALIDSTREAMNUMBER; }
+            else if (!(flags & 1)) {
+                old = s->type;
+                s->type = clone;
+            }
         }
         if (old) old->Release();
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
     {

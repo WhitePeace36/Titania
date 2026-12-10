@@ -737,16 +737,18 @@ static void create_file_job(void *p)
     HRESULT hr = tt_MFCreateFile(j->access, j->mode, j->flags, j->path, &s);
     free(j->path);
     j->path = nullptr;
+    IMFByteStream_ *drop = nullptr;
     IMFAsyncResult_ *r;
     {   /* once done is set, MFCancelCreateFile or MFEndCreateFile may free j: take r first */
         tt::ScopedLock l(create_lock);
         j->done = true;
-        if (j->cancelled) { if (s) s->Release(); s = nullptr; hr = MF_E_OPERATION_CANCELLED_; }
+        if (j->cancelled) { drop = s; s = nullptr; hr = MF_E_OPERATION_CANCELLED_; }
         j->stream = s;
         r = j->r;
         r->AddRef();
         r->SetStatus(hr);
     }
+    if (drop) drop->Release();
     tt_mf_invoke(r);
     r->Release();
 }
@@ -1107,36 +1109,40 @@ public:
         if (!pd) return E_INVALIDARG;
         if (format && !guid_eq(*format, null)) return MF_E_UNSUPPORTED_TIME_FORMAT;
         if (pos && pos->vt != VT_EMPTY && pos->vt != VT_I8) return MF_E_UNSUPPORTED_TIME_FORMAT;
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        bool has_pos = pos && pos->vt == VT_I8;
-        LONGLONG start = has_pos ? pos->hVal : 0;
-        if (has_pos && start < 0) return E_INVALIDARG;
-        State was = state_;
-        bool seeked = has_pos && was != STOPPED;
-        if (has_pos || (was == STOPPED && rewind_)) seek(start);
-        rewind_ = false;
-        DWORD n = 0;
-        pd->GetStreamDescriptorCount(&n);
-        for (auto *s : streams_) s->was_active = s->active, s->active = false;
-        for (DWORD i = 0; i < n; i++) {
-            BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
-            if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
-            DWORD id = 0; sd->GetStreamIdentifier(&id); sd->Release();
-            SourceStream *s = by_id(id);
-            if (s && sel) s->active = true;
+        std::vector<IMFStreamDescriptor_ *> sds;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            bool has_pos = pos && pos->vt == VT_I8;
+            LONGLONG start = has_pos ? pos->hVal : 0;
+            if (has_pos && start < 0) return E_INVALIDARG;
+            State was = state_;
+            bool seeked = has_pos && was != STOPPED;
+            if (has_pos || (was == STOPPED && rewind_)) seek(start);
+            rewind_ = false;
+            DWORD n = 0;
+            pd->GetStreamDescriptorCount(&n);
+            for (auto *s : streams_) s->was_active = s->active, s->active = false;
+            for (DWORD i = 0; i < n; i++) {
+                BOOL sel = FALSE; IMFStreamDescriptor_ *sd = nullptr;
+                if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0) continue;
+                DWORD id = 0; sd->GetStreamIdentifier(&id); sds.push_back(sd);
+                SourceStream *s = by_id(id);
+                if (s && sel) s->active = true;
+            }
+            for (auto *s : streams_) {
+                if (!s->active) { s->clear(); continue; }
+                if (was == STOPPED) s->eos = false;
+                event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s));   /* on the source's queue */
+            }
+            state_ = STARTED;
+            PROPVARIANT v; memset(&v, 0, sizeof v);
+            if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
+            event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
+            for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
+            kick();
         }
-        for (auto *s : streams_) {
-            if (!s->active) { s->clear(); continue; }
-            if (was == STOPPED) s->eos = false;
-            event_unk(s->was_active ? MEUpdatedStream : MENewStream, static_cast<IMFMediaStream_ *>(s));   /* on the source's queue */
-        }
-        state_ = STARTED;
-        PROPVARIANT v; memset(&v, 0, sizeof v);
-        if (has_pos || was == STOPPED) { v.vt = VT_I8; v.hVal = start; }
-        event(seeked ? MESourceSeeked : MESourceStarted, S_OK, &v);
-        for (auto *s : streams_) if (s->active) s->event(seeked ? MEStreamSeeked : MEStreamStarted, S_OK, &v);
-        kick();
+        for (auto *sd : sds) sd->Release();
         return S_OK;
     }
     HRESULT WINAPI Stop() override

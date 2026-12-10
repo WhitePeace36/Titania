@@ -244,6 +244,7 @@ public:
     HRESULT WINAPI ConvertToContiguousBuffer(IMFMediaBuffer_ **out) override
     {
         std::vector<IMFMediaBuffer_ *> drop;
+        HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock_);
             if (out) *out = nullptr;
@@ -257,14 +258,16 @@ public:
                 if (!raw) return E_OUTOFMEMORY;
                 IMFMediaBuffer_ *b = new MemoryBuffer(raw, total, 15);
                 HRESULT hr = CopyToBuffer(b);
-                if (hr < 0) { b->Release(); return hr; }
-                drop.swap(buffers_);
-                buffers_.push_back(b);
+                if (hr < 0) { drop.push_back(b); res = hr; }
+                else {
+                    drop.swap(buffers_);
+                    buffers_.push_back(b);
+                }
             }
-            if (out) { *out = buffers_[0]; (*out)->AddRef(); }
+            if (res >= 0 && out) { *out = buffers_[0]; (*out)->AddRef(); }
         }
         for (auto *x : drop) x->Release();
-        return S_OK;
+        return res;
     }
     HRESULT WINAPI AddBuffer(IMFMediaBuffer_ *b) override { if (!b) return E_INVALIDARG; tt::ScopedLock l(lock_); b->AddRef(); buffers_.push_back(b); return S_OK; }
     HRESULT WINAPI RemoveBufferByIndex(DWORD i) override

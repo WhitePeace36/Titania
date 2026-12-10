@@ -95,10 +95,14 @@ static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManag
 }
 static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void)
 {
-    tt::ScopedLock l(shared_lock);
-    if (!shared_manager) return S_OK;
-    shared_manager->Release();
-    if (!--shared_locks) shared_manager = nullptr;
+    DeviceManager *m = nullptr;
+    {
+        tt::ScopedLock l(shared_lock);
+        if (!shared_manager) return S_OK;
+        m = shared_manager;
+        if (!--shared_locks) shared_manager = nullptr;
+    }
+    m->Release();
     return S_OK;
 }
 
@@ -454,16 +458,22 @@ HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **ou
 }
 HRESULT WINAPI DxgiIface::SetUnknown(const GUID &key, tt::IUnknown *unk)
 {
-    tt::ScopedLock l(b->lock_);
-    for (size_t i = 0; i < b->private_.size(); i++)
-        if (b->private_[i].first == key) {
-            if (unk) return HRESULT_ERROR_OBJECT_ALREADY_EXISTS;
-            b->private_[i].second->Release();
-            b->private_.erase(b->private_.begin() + i);
-            return S_OK;
-        }
-    if (unk) { unk->AddRef(); b->private_.push_back({ key, unk }); }
-    return S_OK;
+    if (unk) unk->AddRef();
+    tt::IUnknown *old = nullptr;
+    HRESULT res = S_OK;
+    {
+        tt::ScopedLock l(b->lock_);
+        for (size_t i = 0; i < b->private_.size(); i++)
+            if (b->private_[i].first == key) {
+                if (unk) { old = unk; res = HRESULT_ERROR_OBJECT_ALREADY_EXISTS; break; }
+                old = b->private_[i].second;
+                b->private_.erase(b->private_.begin() + i);
+                break;
+            }
+        if (res == S_OK && !old && unk) b->private_.push_back({ key, unk });
+    }
+    if (old) old->Release();
+    return res;
 }
 }   /* namespace */
 

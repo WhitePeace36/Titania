@@ -518,10 +518,14 @@ public:
             HRESULT hr = manager->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&m);
             if (hr < 0) return hr;   /* Direct3D 9 device managers: Titania has none */
         }
-        tt::ScopedLock l(lock_);
-        if (m != dxgi_) release_samples();   /* the samples hold the old device's textures */
-        if (dxgi_) dxgi_->Release();
-        dxgi_ = m;
+        IMFDXGIDeviceManager_ *old_dxgi = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (m != dxgi_) release_samples();   /* the samples hold the old device's textures */
+            old_dxgi = dxgi_;
+            dxgi_ = m;
+        }
+        if (old_dxgi) old_dxgi->Release();
         return S_OK;
     }
     HRESULT WINAPI UninitializeSampleAllocator() override
