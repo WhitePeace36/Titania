@@ -124,6 +124,8 @@ TT_GUID(IID_IDataAdviseHolder_, 0x00000110, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IOleAdviseHolder_, 0x00000111, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IEnumSTATDATA_, 0x00000105, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IEnumOLEVERB_, 0x00000104, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
+TT_GUID(CLSID_StdFont_ole, 0x0BE35203, 0x8F91, 0x11CE, 0x9D, 0xE3, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51);
+TT_GUID(CLSID_StdPicture_ole, 0x0BE35204, 0x8F91, 0x11CE, 0x9D, 0xE3, 0x00, 0xAA, 0x00, 0x4B, 0xB8, 0x51);
 struct STATDATA_ { FORMATETC_ formatetc; DWORD advf; IAdviseSink_ *pAdvSink; DWORD dwConnection; };
 struct OLEVERB_ { LONG lVerb; WCHAR *lpszVerbName; DWORD fuFlags, grfAttribs; };
 struct IEnumSTATDATA_ : tt::IUnknown {
@@ -199,7 +201,14 @@ static WINAPI HRESULT tt_OleRegGetUserType(const GUID *clsid, DWORD form, WCHAR 
     if (!clsid || !out) return E_INVALIDARG_;
     *out = nullptr;
     HKEY k;
-    if (open_clsid_key(*clsid, nullptr, 0x20019 /* KEY_READ */, &k)) return REGDB_E_CLASSNOTREG;
+    if (open_clsid_key(*clsid, nullptr, 0x20019 /* KEY_READ */, &k)) {
+        const WCHAR *builtin = nullptr;
+        if (*clsid == CLSID_StdFont_ole) builtin = (const WCHAR *)u"Standard Font";
+        else if (*clsid == CLSID_StdPicture_ole) builtin = (const WCHAR *)u"Standard Picture";
+        if (!builtin) return REGDB_E_CLASSNOTREG;
+        *out = co_strdup(builtin);
+        return *out ? S_OK : E_OUTOFMEMORY_;
+    }
     std::u16string v; bool ok = false;
     if (form != 1 /* USERCLASSTYPE_FULL */) { char sub[32]; snprintf(sub, sizeof sub, "AuxUserType\\%u", (unsigned)form); ok = key_default(k, sub, &v) && !v.empty(); }
     if (!ok) ok = key_default(k, nullptr, &v) && !v.empty();      /* the full name stands in for the others */
@@ -499,16 +508,26 @@ static WINAPI HRESULT tt_ReadFmtUserTypeStg(IStorage_ *stg, WORD *cf, WCHAR **us
 static WINAPI HRESULT tt_SetConvertStg(IStorage_ *stg, BOOL convert)
 {
     if (!stg) return E_INVALIDARG_;
-    std::vector<uint8_t> d;
-    if (read_stream(stg, ole_name, &d) < 0 || d.size() < 20) { d.assign(20, 0); d[0] = 1; d[3] = 2; }
-    DWORD flags = d[4] | d[5] << 8 | d[6] << 16 | (DWORD)d[7] << 24;
-    DWORD nf = convert ? flags | 4 : flags & ~4u;
-    if (nf == flags && d.size() >= 20) {
-        IStream_ *s = nullptr;
-        if (stg->OpenStream(ole_name, nullptr, 0x10, 0, &s) >= 0) { s->Release(); return S_OK; }
+    IStream_ *s = nullptr;
+    bool created = false;
+    HRESULT hr = stg->OpenStream(ole_name, nullptr, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, &s);
+    if (hr == (HRESULT)0x80030002 /* STG_E_FILENOTFOUND */) {
+        hr = stg->CreateStream(ole_name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &s);
+        created = (hr >= 0);
     }
+    if (hr < 0 || !s) return hr < 0 ? hr : E_FAIL;
+    uint8_t d[20] = {};
+    ULONG got = 0;
+    if (!created) s->Read(d, sizeof d, &got);
+    else { d[0] = 1; d[3] = 2; }
+    DWORD flags = d[4] | (d[5] << 8) | (d[6] << 16) | ((DWORD)d[7] << 24);
+    DWORD nf = convert ? (flags | 4u) : (flags & ~4u);
     for (int i = 0; i < 4; i++) d[4 + i] = (uint8_t)(nf >> (i * 8));
-    return write_stream(stg, ole_name, d);
+    s->Seek(0, 0, nullptr);
+    ULONG put = 0;
+    hr = s->Write(d, sizeof d, &put);
+    s->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_GetConvertStg(IStorage_ *stg)
 {

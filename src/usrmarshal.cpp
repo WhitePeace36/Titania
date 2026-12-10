@@ -107,7 +107,7 @@ struct Wire {
         return true;
     }
 };
-/* bounds-checked wire write cursor enforcing BufferEnd and zero-filling alignment padding */
+/* bounds-checked wire write cursor enforcing BufferEnd (leaves alignment padding bytes untouched, matching Windows) */
 struct WireWrite {
     unsigned char *p;
     unsigned char *end;
@@ -121,10 +121,7 @@ struct WireWrite {
         uintptr_t cur = (uintptr_t)p;
         uintptr_t next = (cur + a) & ~(uintptr_t)a;
         if (next < cur || (end && (unsigned char *)next > end)) return fail(RPC_X_BAD_STUB_DATA);
-        if (next > cur) {
-            if (!tt_mem_writable(p, next - cur)) return fail(RPC_X_BAD_STUB_DATA);
-            memset(p, 0, next - cur);
-        }
+        if (next > cur && !tt_mem_writable(p, next - cur)) return fail(RPC_X_BAD_STUB_DATA);
         p = (unsigned char *)next;
         return true;
     }
@@ -374,7 +371,7 @@ SfType sf_type(SAFEARRAY *sa, VARTYPE *vt_out)
             default: return SF_ERROR;
         }
     }
-    *vt_out = vt;
+    *vt_out = (sa->fFeatures & FADF_HAVEIID) ? 0 : vt;
     if (sa->fFeatures & FADF_HAVEIID) return SF_HAVEIID;
     switch (vt) {
     case VT_I1: case VT_UI1: return SF_I1;
@@ -442,7 +439,13 @@ static ULONG iface_size_e(ULONG *flags, ULONG start, const GUID &iid, tt::IUnkno
 static void iface_marshal_w(ULONG *flags, WireWrite &ww, const GUID &iid, tt::IUnknown *unk)
 {
     if (ww.failed) return;
-    if (!ww.put<DWORD>(ref_id(unk))) return;
+    DWORD id = 0;
+    if (unk) {
+        uint32_t low = 0;
+        memcpy(&low, &unk, sizeof(low));
+        id = (low + 1u) ? (low + 1u) : 1u;
+    }
+    if (!ww.put<DWORD>(id)) return;
     if (unk) wdtp_marshal_w(flags, flags_val(flags), ww, unk, iid);
 }
 static void iface_unmarshal_w(ULONG *flags, Wire &w, const GUID &iid, tt::IUnknown **unk)
@@ -1144,7 +1147,7 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserMarshal(ULONG *flags, unsigned c
         if (ww.err) raise(ww.err);
         return ww.p;
     }
-    DWORD rid = ref_id(*h);
+    DWORD rid = (DWORD)(ULONG_PTR)*h;
     if (!ww.put<DWORD>(WDT_REMOTE_CALL) || !ww.put<DWORD>(rid)) { raise(ww.err); return ww.p; }
     if (!*h) return ww.p;
     SIZE_T sz = api<gsize_t>("kernel32", "GlobalSize")(*h);

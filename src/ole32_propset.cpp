@@ -222,7 +222,7 @@ HRESULT elem_copy(USHORT vt, void *d, const void *s)
     }
     case VT_BSTR: {
         const WCHAR *x = *(WCHAR *const *)s;
-        *(WCHAR **)d = x ? bstr_alloc(x, bstr_len(x)) : nullptr;
+        *(WCHAR **)d = x ? bstr_alloc(x, (UINT)tt_wcslen(x)) : nullptr;
         return x && !*(WCHAR **)d ? E_OUTOFMEMORY : S_OK;
     }
     case VT_CF_: {
@@ -629,7 +629,7 @@ public:
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { if (!n) { at = items->size(); return S_FALSE; } size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) override
     {
@@ -1025,7 +1025,7 @@ public:
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { if (!n) { at = items->size(); return S_FALSE; } size_t left = items->size() - at; if (n > left) { at = items->size(); return S_FALSE; } at += n; return S_OK; }
     HRESULT WINAPI Reset() override { at = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) override
     {
@@ -1168,15 +1168,18 @@ public:
             co_free(st.pwcsName);
             if (n.empty() || n[0] != 5 || name_fmtid(n, &g) < 0) continue;
             IPropertyStorage_ *ps = nullptr;
-            if (Open(&g, STGM_READ | STGM_SHARE_EXCLUSIVE, &ps) < 0) continue;
-            STATPROPSETSTG_ s;
-            ps->Stat(&s);
+            STATPROPSETSTG_ s = {};
+            if (Open(&g, STGM_READ | STGM_SHARE_EXCLUSIVE, &ps) >= 0 && ps) {
+                ps->Stat(&s);
+                ps->Release();
+            } else {
+                s.fmtid = g;
+                s.clsid = st.clsid;
+                s.mtime = st.mtime;
+                s.ctime = st.ctime;
+                s.atime = st.atime;
+            }
             items->push_back(s);
-            PropStg *p = static_cast<PropStg *>(ps);
-            bool user = false;
-            for (auto &o : p->others) if (o.fmtid == FMTID_UserDefinedProperties_) user = true;
-            ps->Release();
-            if (g == FMTID_DocSummaryInformation_ && user) { s.fmtid = FMTID_UserDefinedProperties_; items->push_back(s); }
         }
         e->Release();
         SetEnum *se = new (std::nothrow) SetEnum();

@@ -2299,7 +2299,7 @@ public:
         HRESULT hr;
         if (cf_) hr = cf_->CreateInstance(nullptr, IID_IUnknown_e, (void **)&d);
         else hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
-            &clsid_, nullptr, 5 /* INPROC | LOCAL */, &IID_IUnknown_e, (void **)&d);
+            &clsid_, nullptr, 4 /* CLSCTX_LOCAL_SERVER */, &IID_IUnknown_e, (void **)&d);
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
         UnkBox *nb = new (std::nothrow) UnkBox{ 1, d };
         if (!nb) { d->Release(); return E_OUTOFMEMORY; }

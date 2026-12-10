@@ -105,6 +105,16 @@ tt::IUnknown *identity_of(tt::IUnknown *u)
     return id;
 }
 
+bool av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
+void release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
+/* Windows XP+ catches STATUS_ACCESS_VIOLATION from broken object destructors during stub teardown (marshal.c:2007) */
+void safe_release(tt::IUnknown *u)
+{
+    if (!u) return;
+    DWORD code = 0;
+    tt_seh_guard(release_thunk, u, av_filter, nullptr, &code);
+}
+
 HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
 
 class StdMarshal final : public tt::Com<StdMarshal, IMarshal_> {
@@ -275,7 +285,7 @@ public:
             return CO_E_OBJNOTCONNECTED;
         }
     found:
-        if (release) release->Release();
+        if (release) safe_release(release);
         return S_OK;
     }
     HRESULT WINAPI DisconnectObject(DWORD) override;
@@ -599,8 +609,29 @@ void disconnect(tt::IUnknown *identity)
             pthread_cond_wait(&table_cv, &table_lock);
         }
     }
-    for (auto *u : drop) u->Release();
+    for (auto *u : drop) safe_release(u);
 }
+}   /* namespace */
+void tt_marshal_revoke_apartment(long apt)
+{
+    std::vector<tt::IUnknown *> drop;
+    {
+        tt::ScopedLock l(table_lock);
+        for (size_t i = 0; i < table.size();) {
+            if (table[i].apt == apt) {
+                table[i].removed = true;
+                if (table[i].in_use == 0) {
+                    if (!(table[i].flags & MSHLFLAGS_TABLEWEAK)) drop.push_back(table[i].itf);
+                    table.erase(table.begin() + (long)i);
+                    continue;
+                }
+            }
+            i++;
+        }
+    }
+    for (auto *u : drop) safe_release(u);
+}
+namespace {
 HRESULT WINAPI StdMarshal::DisconnectObject(DWORD)
 {
     if (object_) if (tt::IUnknown *id = identity_of(object_)) disconnect(id);

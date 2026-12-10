@@ -3179,6 +3179,10 @@ struct IOleWindow_acc : tt::IUnknown {
     virtual HRESULT WINAPI ContextSensitiveHelp(BOOL fEnterMode) = 0;
 };
 
+struct IServiceProvider_acc : tt::IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) = 0;
+};
+
 struct IStream_acc : tt::IUnknown {
     virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
     virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
@@ -3208,6 +3212,8 @@ TT_GUID(IID_IDispatch_acc, 0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0
 TT_GUID(IID_IEnumVARIANT_acc, 0x00020404, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IAccessible_acc, 0x618736E0, 0x3C3D, 0x11CF, 0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 TT_GUID(IID_IOleWindow_acc, 0x00000114, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IServiceProvider_acc, 0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
+TT_GUID(IIS_IsOleaccProxy_acc, 0x902697FA, 0x80E4, 0x4560, 0x80, 0x2A, 0xA1, 0x3F, 0x22, 0xA6, 0x47, 0x09);
 
 constexpr HRESULT DISP_E_MEMBERNOTFOUND_ = (HRESULT)0x80020003;
 constexpr LONG OBJID_WINDOW_ = 0;
@@ -3501,6 +3507,15 @@ struct AccEnumVariantTearOff final : IEnumVARIANT_acc {
     HRESULT WINAPI Clone(IEnumVARIANT_acc **ppEnum) override;
 };
 
+struct AccServiceProviderTearOff final : IServiceProvider_acc {
+    StdAccessible *owner;
+    explicit AccServiceProviderTearOff(StdAccessible *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) override;
+};
+
 class StdAccessible final : public IAccessible_acc {
     LONG refs_ = 1;
     HWND hwnd_;
@@ -3508,6 +3523,7 @@ class StdAccessible final : public IAccessible_acc {
     ULONG enum_idx_ = 0;
     AccOleWindowTearOff ole_win_{ this };
     AccEnumVariantTearOff enum_var_{ this };
+    AccServiceProviderTearOff svc_prov_{ this };
 
     static bool is_self(const AccVar_ &v) { return v.vt == VT_I4 && v.lVal == CHILDID_SELF_; }
 
@@ -3536,6 +3552,11 @@ public:
         }
         if (g == IID_IEnumVARIANT_acc) {
             *out = static_cast<IEnumVARIANT_acc *>(&enum_var_);
+            AddRef();
+            return S_OK;
+        }
+        if (g == IID_IServiceProvider_acc) {
+            *out = static_cast<IServiceProvider_acc *>(&svc_prov_);
             AddRef();
             return S_OK;
         }
@@ -3872,6 +3893,18 @@ HRESULT WINAPI AccEnumVariantTearOff::Clone(IEnumVARIANT_acc **ppEnum)
     HRESULT hr = c->QueryInterface(IID_IEnumVARIANT_acc, (void **)ppEnum);
     c->Release();
     return hr;
+}
+HRESULT WINAPI AccServiceProviderTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+ULONG WINAPI AccServiceProviderTearOff::AddRef() { return owner->AddRef(); }
+ULONG WINAPI AccServiceProviderTearOff::Release() { return owner->Release(); }
+HRESULT WINAPI AccServiceProviderTearOff::QueryService(const GUID &guidService, const GUID &riid, void **ppvObject)
+{
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;
+    *ppvObject = nullptr;
+    const GUID *psvc = tt_refiid_ptr(guidService), *piid = tt_refiid_ptr(riid);
+    if (!psvc || !piid || !tt_mem_readable(psvc, sizeof(GUID)) || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG_;
+    if (*psvc == IIS_IsOleaccProxy_acc) return owner->QueryInterface(*piid, ppvObject);
+    return E_INVALIDARG_;
 }
 
 }   /* namespace */

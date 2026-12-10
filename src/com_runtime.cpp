@@ -164,6 +164,7 @@ void tt_com_revoke_apartment(long apt)
     pthread_mutex_unlock(&classes_lock);
     for (const GUID &g : unpublish) orpc::publish_class(g, false);
     orpc::apartment_ended(apt);
+    { extern void tt_marshal_revoke_apartment(long apt); tt_marshal_revoke_apartment(apt); }
     for (tt::IUnknown *o : drop) o->Release();             /* outside the lock: Release may re-enter COM */
 }
 
@@ -307,11 +308,46 @@ const char16_t *system_class_server(const GUID &c)
         if (c == g) return u"C:\\windows\\system32\\mscoree.dll";
     return nullptr;
 }
+struct DefaultHandlerFactory final : tt::Com<DefaultHandlerFactory, IClassFactory> {
+    GUID clsid_;
+    explicit DefaultHandlerFactory(const GUID &c) : clsid_(c) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        typedef HRESULT (WINAPI *f_t)(const GUID *, tt::IUnknown *, const GUID *, void **);
+        f_t f = api<f_t>("ole32", "OleCreateDefaultHandler");
+        return f ? f(&clsid_, outer, &iid, out) : (HRESULT)0x80040111;
+    }
+    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+};
+static bool is_ole32_dll_path(const WCHAR *p)
+{
+    if (!p) return false;
+    while (*p == '"') p++;
+    const WCHAR *base = p;
+    for (const WCHAR *q = p; *q && *q != '"'; q++) if (*q == '\\' || *q == '/') base = q + 1;
+    static const char k1[] = "ole32.dll", k2[] = "ole32";
+    auto eq = [](const WCHAR *w, const char *a) {
+        for (; *a; w++, a++) {
+            WCHAR c = *w;
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (WCHAR)(unsigned char)*a) return false;
+        }
+        return *w == 0 || *w == '"';
+    };
+    return eq(base, k1) || eq(base, k2);
+}
 HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void **out)
 {
     WCHAR path[1024];
-    bool found = ((ctx & CLSCTX_INPROC_SERVER) && class_value(clsid, "\\InprocServer32", path, sizeof path)) ||
-                 ((ctx & CLSCTX_INPROC_HANDLER) && class_value(clsid, "\\InprocHandler32", path, sizeof path));
+    bool from_handler = false;
+    bool found = ((ctx & CLSCTX_INPROC_SERVER) && class_value(clsid, "\\InprocServer32", path, sizeof path));
+    if (!found && (ctx & CLSCTX_INPROC_HANDLER) && class_value(clsid, "\\InprocHandler32", path, sizeof path)) {
+        found = true;
+        from_handler = true;
+    }
     if (!found && (ctx & CLSCTX_INPROC_SERVER)) {
         if (const char16_t *sys = system_class_server(clsid)) {
             size_t i = 0;
@@ -329,7 +365,14 @@ HRESULT inproc_from_registry(const GUID &clsid, DWORD ctx, const GUID &iid, void
                  clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7], (unsigned)ctx);
         return REGDB_E_CLASSNOTREG;
     }
-    return server_class_object(path, clsid, iid, out);
+    HRESULT hr = server_class_object(path, clsid, iid, out);
+    if (hr == (HRESULT)0x80040111 && from_handler && is_ole32_dll_path(path)) {
+        DefaultHandlerFactory *f = new (std::nothrow) DefaultHandlerFactory(clsid);
+        if (!f) return E_OUTOFMEMORY;
+        hr = f->QueryInterface(iid, out);
+        f->Release();
+    }
+    return hr;
 }
 HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, void **out)
 {

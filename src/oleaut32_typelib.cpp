@@ -1539,6 +1539,7 @@ HRESULT WINAPI TypeInfoImpl::Invoke(void *inst, MEMBERID id, WORD wflags, DISPPA
 }
 HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *argerr)
 {
+    if (ei) memset(ei, 0, sizeof *ei);
     if (!inst || !dp || dp->cNamedArgs > dp->cArgs || (dp->cArgs && !dp->rgvarg) || (dp->cNamedArgs && !dp->rgdispidNamedArgs)) return E_INVALIDARG;
     TypeInfoImpl *ti = iface();   /* a dual's dispatch view calls through its interface */
     const Func *f = nullptr;
@@ -1624,12 +1625,13 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         }
         VARIANT missing; tt_VariantInit(&missing);
         VARIANT *sv = src[a] >= 0 ? &dp->rgvarg[src[a]] : nullptr;
-        if (!sv) {
+        bool omitted = !sv || (sv->vt == VT_ERROR && sv->scode == DISP_E_PARAMNOTFOUND && (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)));
+        if (omitted) {
             if ((p.flags & PARAMFLAG_FHASDEFAULT) && p.def.vt != VT_EMPTY) sv = const_cast<VARIANT *>(&p.def);
             else if (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)) { missing.vt = VT_ERROR; missing.scode = DISP_E_PARAMNOTFOUND; sv = &missing; }
             else { hr = DISP_E_PARAMNOTOPTIONAL; break; }
         }
-        if ((hr = coerce(ti, p.td, sv, s, vts[a], src[a] < 0)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
+        if ((hr = coerce(ti, p.td, sv, s, vts[a], omitted)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
     }
     if (hr >= 0) {
         RType rt;
@@ -2031,8 +2033,8 @@ static WINAPI HRESULT tt_DispInvoke(void *self, ITypeInfo *ti, DISPID id, WORD f
 /* argument `pos` (a named argument with that DISPID first, else the positional one) as vt */
 static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARIANT *res, UINT *argerr)
 {
-    if (!dp || !res) return E_INVALIDARG;
-    if (dp->cNamedArgs > dp->cArgs || (dp->cArgs && !dp->rgvarg)) return E_INVALIDARG;
+    if (!dp) return E_INVALIDARG;
+    if (dp->cNamedArgs > dp->cArgs || (dp->cArgs && !dp->rgvarg)) { if (argerr) *argerr = 0; return E_INVALIDARG; }
     int idx = -1;
     for (UINT i = 0; i < dp->cNamedArgs && dp->rgdispidNamedArgs; i++) if (dp->rgdispidNamedArgs[i] == (DISPID)pos) { idx = (int)i; break; }
     if (idx < 0) {
@@ -2040,6 +2042,7 @@ static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARI
         if (pos >= npos) return DISP_E_PARAMNOTFOUND;
         idx = (int)(dp->cArgs - 1 - pos);
     }
+    if (!res) { if (argerr) *argerr = 0; return E_INVALIDARG; }
     HRESULT hr = tt_VariantChangeType(res, &dp->rgvarg[idx], 0, vt);
     if ((hr == DISP_E_TYPEMISMATCH || hr == DISP_E_OVERFLOW) && argerr) *argerr = (UINT)idx;
     return hr;
