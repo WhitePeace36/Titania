@@ -87,7 +87,7 @@ struct Blob { std::vector<uint8_t> data; };
 
 /* a field of a record or a table row */
 struct Field {
-    enum Kind : uint8_t { NUL, INT, STR, STREAM } k = NUL;
+    enum Kind : uint8_t { NUL, INT, STR, STREAM, STORAGE } k = NUL;
     int i = 0;
     ustr s;
     std::shared_ptr<Blob> blob;
@@ -165,7 +165,9 @@ struct Storage : cfb::File {
     std::vector<uint32_t> root_children() const { return children(0); }
 };
 /* write a compound file with these root streams (raw, already encoded names) and root CLSID */
-bool storage_write(const char *unix_path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16]);
+struct SubStorageSpec { ustr name; const Storage *src; uint32_t root_idx; };
+bool storage_write(const char *unix_path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
+                   const std::vector<SubStorageSpec> *substorages = nullptr);
 ustr stream_decode(const ustr &enc);
 /* a database's or transform's _StringPool and _StringData: id -> string (id 0 is "") */
 bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint8_t> &data, std::vector<ustr> &out, bool &long_refs, UINT &codepage);
@@ -217,6 +219,10 @@ struct Database : Obj {
     std::map<ustr, uint32_t> stored_streams;
     std::map<ustr, std::shared_ptr<Blob>> new_streams;
     std::vector<ustr> deleted_streams;
+    /* sub-storages (_Storages): name -> directory index (stored) or in-memory CFB docfile blob (new) */
+    std::map<ustr, uint32_t> stored_storages;
+    std::map<ustr, std::shared_ptr<Blob>> new_storages;
+    std::vector<ustr> deleted_storages;
     /* streams of another compound file (a patch's cabinets): decoded name -> (its database, directory index) */
     struct ExtStream { Ptr<Database> owner; uint32_t idx; };
     std::map<ustr, ExtStream> ext_streams;
@@ -235,6 +241,10 @@ struct Database : Obj {
     void set_stream(const ustr &name, std::shared_ptr<Blob> b);
     void delete_stream(const ustr &name);
     std::vector<ustr> stream_names();
+    bool storage_exists(const ustr &name);
+    void set_storage(const ustr &name, std::shared_ptr<Blob> b);
+    void delete_storage(const ustr &name);
+    std::vector<ustr> storage_names();
     ustr binary_stream_name(const Table &t, const Row &r) const;
     UINT commit();
     /* run a query: SELECT rows into out (if given); others modify the database */

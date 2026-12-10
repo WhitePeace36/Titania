@@ -89,7 +89,7 @@ bool is_safe_filename_component(const ustr &s)
 bool is_safe_table_name(const ustr &s)
 {
     if (!is_safe_filename_component(s)) return false;
-    if (s == u"_Tables" || s == u"_Columns" || s == u"_Streams" ||
+    if (s == u"_Tables" || s == u"_Columns" || s == u"_Streams" || s == u"_Storages" ||
         s == u"_StringPool" || s == u"_StringData" || s == u"_SummaryInformation")
         return false;
     return true;

@@ -456,6 +456,7 @@ static WINAPI UINT tt_MsiRecordReadStream(DWORD h, UINT i, char *buf, DWORD *len
     if (!r->in(i)) return ERROR_INVALID_PARAMETER;
     Field &f = r->f[i];
     if (f.null()) { *len = 0; return ERROR_SUCCESS; }   /* Windows: an empty field reads as nothing */
+    if (f.k == Field::STORAGE) { *len = 0; return E_INVALID_DATA; }   /* _Storages.Data is a storage, not a readable stream */
     if (f.k != Field::STREAM || !f.blob) return 1804;      /* ERROR_INVALID_DATATYPE */
     size_t total = f.blob->data.size();
     if (!buf) { *len = (DWORD)(total - std::min(total, f.rpos)); return ERROR_SUCCESS; }

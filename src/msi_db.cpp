@@ -212,7 +212,31 @@ bool Storage::open_mem(const uint8_t *data, size_t size)
     return cfb::File::open(mem.get(), false) >= 0;
 }
 
-bool storage_write(const char *path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16])
+static bool copy_cfb_children(cfb::File &dst, uint32_t dst_parent, const Storage &src, uint32_t src_parent, int depth)
+{
+    if (depth > 32) return false;
+    for (uint32_t ci : src.children(src_parent)) {
+        const auto &de = src.dir[ci];
+        if (de.type == cfb::T_STREAM) {
+            std::vector<uint8_t> data;
+            if (!src.read_stream(ci, data)) return false;
+            uint32_t di = 0;
+            if (dst.create(dst_parent, de.name, cfb::T_STREAM, &di) < 0) return false;
+            if (!data.empty() && dst.write(di, 0, data.data(), data.size()) < 0) return false;
+        } else if (de.type == cfb::T_STORAGE) {
+            uint32_t di = 0;
+            if (dst.create(dst_parent, de.name, cfb::T_STORAGE, &di) < 0) return false;
+            cfb::InfoSet is;
+            is.clsid = de.clsid;
+            if (dst.set_info(di, is) < 0) return false;
+            if (!copy_cfb_children(dst, di, src, ci, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
+bool storage_write(const char *path, const std::vector<std::pair<ustr, const std::vector<uint8_t> *>> &streams, const uint8_t clsid[16],
+                   const std::vector<SubStorageSpec> *substorages)
 {
     cfb::VecBacking img;
     cfb::File f;
@@ -221,6 +245,16 @@ bool storage_write(const char *path, const std::vector<std::pair<ustr, const std
         uint32_t i;
         if (f.create(0, s.first, cfb::T_STREAM, &i) < 0) return false;
         if (!s.second->empty() && f.write(i, 0, s.second->data(), s.second->size()) < 0) return false;
+    }
+    if (substorages) {
+        for (const auto &sub : *substorages) {
+            uint32_t di = 0;
+            if (f.create(0, sub.name, cfb::T_STORAGE, &di) < 0) return false;
+            cfb::InfoSet is;
+            if (sub.root_idx < sub.src->dir.size()) is.clsid = sub.src->dir[sub.root_idx].clsid;
+            if (is.clsid && f.set_info(di, is) < 0) return false;
+            if (!copy_cfb_children(f, di, *sub.src, sub.root_idx, 0)) return false;
+        }
     }
     cfb::InfoSet is;
     is.clsid = clsid;
@@ -501,6 +535,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     memcpy(clsid, stg.root_clsid(), 16);
     std::map<ustr, uint32_t> tstreams;
     for (uint32_t i : stg.root_children()) {
+        if (stg.dir[i].type == 1) { stored_storages[stg.dir[i].name] = i; continue; }
         if (stg.dir[i].type != 2) continue;
         const ustr &n = stg.dir[i].name;
         if (!n.empty() && n[0] == 0x4840) tstreams[stream_decode(n.substr(1))] = i;
@@ -548,7 +583,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
 
 Table *Database::table(const ustr &name)
 {
-    if (name == u"_Tables" || name == u"_Columns" || name == u"_Streams") {
+    if (name == u"_Tables" || name == u"_Columns" || name == u"_Streams" || name == u"_Storages") {
         /* virtual tables, rebuilt on each use */
         auto t = std::make_unique<Table>();
         t->name = name;
@@ -567,9 +602,12 @@ Table *Database::table(const ustr &name)
                     t->rows.push_back(r);
                 }
             }
-        } else {
+        } else if (name == u"_Streams") {
             t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 62 }, { u"Data", T_VALID | T_STRING | T_NULLABLE } };
             for (auto &n : stream_names()) { auto r = std::make_shared<Row>(); r->v = { Field::of(n), Field() }; r->v[1].k = Field::STR; r->v[1].s = n; t->rows.push_back(r); }
+        } else {
+            t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 62 }, { u"Data", T_VALID | T_STRING | T_NULLABLE } };
+            for (auto &n : storage_names()) { auto r = std::make_shared<Row>(); r->v = { Field::of(n), Field() }; r->v[1].k = Field::STORAGE; r->v[1].s = n; t->rows.push_back(r); }
         }
         Table *p = t.get();
         virtuals[name] = std::move(t);
@@ -710,6 +748,30 @@ void Database::delete_stream(const ustr &name)
     if (stored_streams.count(name)) deleted_streams.push_back(name);
     dirty = true;
 }
+std::vector<ustr> Database::storage_names()
+{
+    std::vector<ustr> v;
+    for (auto &kv : stored_storages) if (!std::count(deleted_storages.begin(), deleted_storages.end(), kv.first)) v.push_back(kv.first);
+    for (auto &kv : new_storages) if (!stored_storages.count(kv.first) || std::count(deleted_storages.begin(), deleted_storages.end(), kv.first)) v.push_back(kv.first);
+    return v;
+}
+bool Database::storage_exists(const ustr &name)
+{
+    if (new_storages.count(name)) return true;
+    return stored_storages.count(name) && !std::count(deleted_storages.begin(), deleted_storages.end(), name);
+}
+void Database::set_storage(const ustr &name, std::shared_ptr<Blob> b)
+{
+    new_storages[name] = b;
+    deleted_storages.erase(std::remove(deleted_storages.begin(), deleted_storages.end(), name), deleted_storages.end());
+    dirty = true;
+}
+void Database::delete_storage(const ustr &name)
+{
+    new_storages.erase(name);
+    if (stored_storages.count(name)) deleted_storages.push_back(name);
+    dirty = true;
+}
 
 UINT Database::commit()
 {
@@ -809,8 +871,22 @@ UINT Database::commit()
     if (suminfo && !suminfo->props.empty()) out.push_back({ SUMINFO_NAME, suminfo->save() });
     std::vector<std::pair<ustr, const std::vector<uint8_t> *>> list;
     for (auto &o : out) list.push_back({ o.first, &o.second });
+    std::vector<std::unique_ptr<Storage>> opened_subs;
+    std::vector<SubStorageSpec> subs;
+    for (auto &n : storage_names()) {
+        auto it = new_storages.find(n);
+        if (it != new_storages.end()) {
+            auto s = std::make_unique<Storage>();
+            if (!it->second || !s->open_mem(it->second->data.data(), it->second->data.size())) return E_FUNCTION_FAILED;
+            subs.push_back({ n, s.get(), 0 });
+            opened_subs.push_back(std::move(s));
+        } else {
+            auto si = stored_storages.find(n);
+            if (si != stored_storages.end()) subs.push_back({ n, &stg, si->second });
+        }
+    }
     const std::string &dest = out_path.empty() ? unix_path : out_path;
-    if (!storage_write(dest.c_str(), list, clsid)) return E_FUNCTION_FAILED;
+    if (!storage_write(dest.c_str(), list, clsid, subs.empty() ? nullptr : &subs)) return E_FUNCTION_FAILED;
     dirty = false;
     return ERROR_SUCCESS;
 }
@@ -1496,6 +1572,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         }
         if (!out) return ERROR_SUCCESS;
         bool streams = q.from.size() == 1 && q.from[0] == u"_Streams";
+        bool storages = q.from.size() == 1 && q.from[0] == u"_Storages";
         std::unordered_set<ustr> seen;
         if (q.distinct) seen.reserve(rows.size() * 2 + 8);
         for (auto &tu : rows) {
@@ -1504,7 +1581,9 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
                 const ColRef &c = q.sel[i];
                 Table *t = db->table(q.from[c.ti]);
                 const Field &f = tu[c.ti]->v[c.ci];
-                if ((is_binary(t->cols[c.ci].type) || (streams && c.ci == 1)) && !f.null()) {
+                if (storages && c.ci == 1) {
+                    rec->f[i + 1] = f;
+                } else if ((is_binary(t->cols[c.ci].type) || (streams && c.ci == 1)) && !f.null()) {
                     Field s; s.k = Field::STREAM; s.s = f.s; s.blob = db->stream(f.s);
                     rec->f[i + 1] = s;
                 } else rec->f[i + 1] = f;
@@ -1532,6 +1611,20 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             if (name.empty() || !b) return E_FUNCTION_FAILED;
             if (db->stream_exists(name)) return E_FUNCTION_FAILED;
             db->set_stream(name, b);
+            return ERROR_SUCCESS;
+        }
+        if (t->name == u"_Storages") {
+            ustr name; std::shared_ptr<Blob> b;
+            for (size_t i = 0; i < q.ins_cols.size(); i++) {
+                Field f = param_or_const(q.values[i].get(), params);
+                if (q.ins_cols[i].ci == 0) name = f.str();
+                else if (f.k == Field::STREAM) b = f.blob;
+            }
+            if (name.empty() || name.size() > 31 || !b) return E_FUNCTION_FAILED;
+            if (db->storage_exists(name)) return E_FUNCTION_FAILED;
+            Storage sub;
+            if (!sub.open_mem(b->data.data(), b->data.size())) return E_FUNCTION_FAILED;
+            db->set_storage(name, b);
             return ERROR_SUCCESS;
         }
         if (t->temporary && (t->name == u"_Tables" || t->name == u"_Columns")) return E_FUNCTION_FAILED;
@@ -1592,6 +1685,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         Table *t = db->table(q.from[0]);
         if (!t) return E_BAD_QUERY_SYNTAX;
         if (t->name == u"_Streams") { for (auto &tu : rows) db->delete_stream(tu[0]->v[0].str()); return ERROR_SUCCESS; }
+        if (t->name == u"_Storages") { for (auto &tu : rows) db->delete_storage(tu[0]->v[0].str()); return ERROR_SUCCESS; }
         std::unordered_set<const Row *> gone;
         gone.reserve(rows.size() * 2 + 8);
         for (auto &tu : rows) {
