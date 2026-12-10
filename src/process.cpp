@@ -897,7 +897,10 @@ extern "C" __attribute__((used, noinline)) uintptr_t tt_guest_thread_take_host_r
 {
     uintptr_t sp = guest_entry_host_rsp;
     guest_entry_host_rsp = 0;
-    if (!sp) tt_ExitThread(code);
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : nullptr;
+    if (!sp || (t && t->stack_limit && t->stack_base &&
+                (sp < (uintptr_t)t->stack_limit || sp >= (uintptr_t)t->stack_base)))
+        tt_ExitThread(code);
     return sp;
 }
 extern "C" DWORD tt_call_guest_thread_x64(void *nt_entry, void *start, void *arg, void *k32_btit, uintptr_t init_sp, uintptr_t *saved_rsp);
@@ -1014,11 +1017,11 @@ static inline uint16_t thread_same_teb_flags(const tt_thread *t)
 static void thread_attach_calls(void *p)
 {
     tt_thread *t = (tt_thread *)p;
-    tt_tls_alloc_for_thread(t);
+    bool skip_attach = (thread_same_teb_flags(t) & (0x0008u /* SkipThreadAttach */ | 0x4000u /* SkipLoaderInit */)) != 0;
+    if (!skip_attach) tt_tls_alloc_for_thread(t);
     apply_pending(t);   /* priority/affinity set before it ran */
     if (tt_dbg_on) tt_dbg_thread_start(t);   /* CREATE_THREAD_DEBUG_EVENT, before DLL_THREAD_ATTACH as on Windows */
-    if (!(thread_same_teb_flags(t) & (0x0008u /* SkipThreadAttach */ | 0x0080u /* SkipLoaderInit */)))
-        tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
+    if (!skip_attach) tt_thread_attach_all(t, 2 /* DLL_THREAD_ATTACH */);
 }
 /* A thread's first way into user mode, then thread_attach_calls. x86-64: through ntdll!LdrInitializeThunk with the
  * initial context's Rcx, Rdx, Rip and Rsp, the ones a SetThreadContext before the first resume set (instrcb.cpp: its
@@ -1029,7 +1032,7 @@ static void thread_init_calls(void *p)
     tt_thread *t = (tt_thread *)p;
     uint16_t sf = thread_same_teb_flags(t);
 #ifdef __x86_64__
-    if (!(sf & 0x0080u /* SkipLoaderInit */)) {
+    if (!(sf & 0x4000u /* SkipLoaderInit */)) {
         extern void tt_instr_thread_start(ULONG_PTR regs[4]);
         CONTEXT *ic = t->init_ctx;
         const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)(t->win32_start ? t->win32_start : (void *)t->start), ic ? ic->Rdx : (ULONG_PTR)t->arg,

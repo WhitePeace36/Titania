@@ -391,6 +391,7 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
 {
     xchunk *c = __atomic_exchange_n(&h->given, (xchunk *)NULL, __ATOMIC_ACQUIRE);
     for (xchunk *n; c; c = n) {
+        if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_take_given", h, c); break; }
         n = xh_nextf(c);
         size_t sz = xh_csize(c);
         if (sz < 1024) { xh_nextf(c) = h->fast[sz >> 4]; h->fast[sz >> 4] = c; h->nfast++; }
@@ -418,8 +419,9 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
 search:
     unsigned from_bin = b;
     if (need >= 1024) {
-        for (xchunk *x = h->bins[b]; x; x = xh_nextf(x)) {
-            if (!xh_find_seg(h, x) || xh_magic_of(x) != 0) {
+        xchunk *prev = NULL;
+        for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
+            if (!xh_find_seg(h, x) || xh_magic_of(x) != 0 || xh_prevf(x) != prev) {
                 xh_corrupt_log("xh_take(walk)", h, x);
                 h->bins[b] = NULL;
                 h->map[b / 64] &= ~(1ull << (b % 64));
@@ -532,7 +534,7 @@ static void xh_consolidate(xheap *h)
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     for (int i = 0; i < 64 && h->nfast; i++)
         for (xchunk *c = h->fast[i], *n; c; c = n) {
-            if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_consolidate", h, c); break; }
+            if (!xh_find_seg(h, c) || !(c->size & XH_INUSE) || !h->nfast) { xh_corrupt_log("xh_consolidate", h, c); break; }
             n = xh_nextf(c); h->nfast--; c->size &= ~XH_INUSE; xh_release(h, c);
         }
     memset(h->fast, 0, sizeof h->fast);

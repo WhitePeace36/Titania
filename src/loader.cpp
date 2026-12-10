@@ -5405,7 +5405,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     if (t && t->teb) {
         const uint16_t *sf = (const uint16_t *)(t->teb + (TT_64 ? 0x17EE : 0x0FCA));
-        if (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & (0x0008u /* SkipThreadAttach */ | 0x0080u /* SkipLoaderInit */))
+        if (__atomic_load_n(sf, __ATOMIC_ACQUIRE) & (0x0008u /* SkipThreadAttach */ | 0x4000u /* SkipLoaderInit */))
             return;
     }
     if (reason == DLL_THREAD_ATTACH) tt_actctx_thread_init();
