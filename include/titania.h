@@ -2065,15 +2065,24 @@ struct alignas(64) tt_qpc_tsc {
     uint64_t max_dtsc;     /* validity window in TSC ticks (>= 100 ms) */
 };
 extern tt_qpc_tsc tt_qpc_tsc_state;
-/* The unbiased interrupt time as Windows computes it, from the page: InterruptTime - InterruptTimeBias, the bias read
- * again until it is the same on both sides of the InterruptTime read (a resume stores the new bias right before the
- * new InterruptTime: only a reader between those two stores sees a too small value, once per suspend). A program that does the subtraction itself gets the same value (bug: a separate
- * CLOCK_MONOTONIC reading that differed from the page's two fields in almost every tick). */
+/* The unbiased interrupt time as Windows computes it, from the page: InterruptTime - InterruptTimeBias. A program that
+ * does the subtraction itself gets the same value (bug: a separate CLOCK_MONOTONIC reading that differed from the
+ * page's two fields in almost every tick). A resume stores the new bias and then the new InterruptTime; a reader
+ * between the two (tt_kuser_bias_seq is odd) gets the time of the tick before, not one earlier by the whole suspend. */
+extern uint32_t tt_kuser_bias_seq;
+extern uint64_t tt_kuser_resume_unbiased;
 static inline uint64_t tt_kuser_unbiased_time(void)
 {
     const volatile uint64_t *bias = (const volatile uint64_t *)(uintptr_t)0x7FFE03B0;   /* InterruptTimeBias */
     uint64_t b, it;
-    do { b = *bias; it = tt_kuser_interrupt_time(); } while (b != *bias);
+    uint32_t seq;
+    do {
+        seq = __atomic_load_n(&tt_kuser_bias_seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(seq & 1, 0)) return tt_kuser_resume_unbiased;
+        b = *bias;
+        it = tt_kuser_interrupt_time();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    } while (seq != __atomic_load_n(&tt_kuser_bias_seq, __ATOMIC_RELAXED));
     return it > b ? it - b : 0;
 }
 void tt_init_environment(int argc, char **argv, const char *exe_unix);

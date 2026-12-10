@@ -232,6 +232,8 @@ static uint64_t filetime_now(void)
 /* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
  * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
 static pthread_mutex_t update_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t tt_kuser_bias_seq;                     /* odd: the page's bias and InterruptTime do not belong together (under update_lock) */
+uint64_t tt_kuser_resume_unbiased;
 static uint64_t tz_updated;                     /* InterruptTime of the last TimeZoneBias refresh */
 static void update_clocks(void)
 {
@@ -265,6 +267,9 @@ static void update_clocks(void)
         int64_t bias = tt_suspend_bias_ns();
         uint64_t b100 = bias > 0 ? (uint64_t)bias / 100 : 0;   /* the page's bias is unsigned (a time namespace may make it negative) */
         if (b100 != bias_100ns) {   /* resumed */
+            /* until this tick's InterruptTime is stored too, our readers get the last tick's unbiased time */
+            tt_kuser_resume_unbiased = it_last > bias_100ns ? it_last - bias_100ns : 0;
+            __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_SEQ_CST);
             bias_100ns = b100;
             __atomic_store_n((uint64_t *)(rw + 0x3B0), bias_100ns, __ATOMIC_RELEASE);   /* InterruptTimeBias, right before InterruptTime */
         }
@@ -273,6 +278,7 @@ static void update_clocks(void)
     it_last = it;
     bool tz = !tz_updated || it - tz_updated >= 10000000;   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
+    if (tt_kuser_bias_seq & 1) __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_RELEASE);
     ks_write(0x014, filetime_now());                /* SystemTime */
     uint64_t ms = it / 10000;
     put<uint32_t>(0x000, (uint32_t)ms);             /* TickCountLowDeprecated */
