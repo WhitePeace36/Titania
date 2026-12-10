@@ -16,6 +16,8 @@ using namespace ttwmi;
 
 namespace {
 
+TT_GUID(IID_IMarshal_, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+
 static void init_rec_mutex(pthread_mutex_t *m)
 {
     pthread_mutexattr_t a;
@@ -240,6 +242,7 @@ class WbemDefPath final : public tt::Com<WbemDefPath, IWbemPath> {
     std::u16string cls_;
     std::vector<path_key> keys_;
     bool singleton_ = false;
+    tt::IUnknown *ftm_ = nullptr;
 
     void clear_locked()
     {
@@ -270,9 +273,38 @@ class WbemDefPath final : public tt::Com<WbemDefPath, IWbemPath> {
 
 public:
     WbemDefPath() { init_rec_mutex(&lock_); }
-    ~WbemDefPath() { pthread_mutex_destroy(&lock_); }
+    ~WbemDefPath()
+    {
+        if (ftm_) ftm_->Release();
+        pthread_mutex_destroy(&lock_);
+    }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemPath }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!riid) return E_INVALIDARG;
+        if (*riid == IID_IMarshal_) {
+            tt::IUnknown *ftm = __atomic_load_n(&ftm_, __ATOMIC_ACQUIRE);
+            if (!ftm) {
+                auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))tt_builtin_lookup("ole32", "CoCreateFreeThreadedMarshaler");
+                tt::IUnknown *created = nullptr;
+                if (fn && SUCCEEDED(fn(static_cast<IWbemPath *>(this), &created)) && created) {
+                    tt::IUnknown *expected = nullptr;
+                    if (!__atomic_compare_exchange_n(&ftm_, &expected, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        created->Release();
+                        ftm = expected;
+                    } else {
+                        ftm = created;
+                    }
+                }
+            }
+            if (ftm) return ftm->QueryInterface(*riid, out);
+            return E_OUTOFMEMORY;
+        }
+        return qi(*riid, out, { &IID_IWbemPath });
+    }
 
     HRESULT WINAPI SetText(ULONG mode, LPCWSTR path) override
     {

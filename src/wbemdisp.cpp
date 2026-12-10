@@ -147,6 +147,20 @@ struct ISWbemPropertySet : IDispatch {
     virtual HRESULT WINAPI Remove(BSTR name, LONG flags) = 0;
 };
 
+struct ISWbemMethod : IDispatch {
+    virtual HRESULT WINAPI get_Name(BSTR *name) = 0;
+    virtual HRESULT WINAPI get_Origin(BSTR *origin) = 0;
+    virtual HRESULT WINAPI get_InParameters(ISWbemObject **in_params) = 0;
+    virtual HRESULT WINAPI get_OutParameters(ISWbemObject **out_params) = 0;
+    virtual HRESULT WINAPI get_Qualifiers_(ISWbemQualifierSet **quals) = 0;
+};
+
+struct ISWbemMethodSet : IDispatch {
+    virtual HRESULT WINAPI get__NewEnum(tt::IUnknown **unk) = 0;
+    virtual HRESULT WINAPI Item(BSTR name, LONG flags, ISWbemMethod **method) = 0;
+    virtual HRESULT WINAPI get_Count(LONG *count) = 0;
+};
+
 struct ISWbemObjectPath : IDispatch {
     virtual HRESULT WINAPI get_Path(BSTR *v) = 0;
     virtual HRESULT WINAPI put_Path(BSTR v) = 0;
@@ -360,10 +374,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgvar, ULONG *fetched) override
     {
-        if (!rgvar) return E_POINTER;
+        if (!rgvar) { if (fetched) *fetched = 0; return S_FALSE; }
+        for (ULONG i = 0; i < celt; i++) tt_VariantInit(&rgvar[i]);
         ULONG n = 0;
         while (n < celt && pos_ < items_.size()) {
-            tt_VariantInit(&rgvar[n]);
             HRESULT hr = tt_VariantCopy(&rgvar[n], &items_[pos_++]);
             if (FAILED(hr)) { for (ULONG j = 0; j < n; j++) tt_VariantClear(&rgvar[j]); if (fetched) *fetched = 0; return hr; }
             n++;
@@ -577,12 +591,12 @@ public:
     }
     HRESULT WINAPI Add(BSTR name, VARIANT *val, LONG flags, ISWbemNamedValue **out) override
     {
-        if (!name || !val || flags != 0) return WBEM_E_INVALID_PARAMETER;
-        if (out) *out = nullptr;
+        if (!name || !val || !out || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        *out = nullptr;
         if (!ctx_) return WBEM_E_FAILED;
         HRESULT hr = ctx_->SetValue(name, 0, val);
         if (FAILED(hr)) return hr;
-        if (out) *out = new SWbemNamedValue(ctx_, name);
+        *out = new SWbemNamedValue(ctx_, name);
         return S_OK;
     }
     HRESULT WINAPI Remove(BSTR name, LONG flags) override
@@ -1138,6 +1152,7 @@ public:
         case 19: { VARIANT_BOOL vb = VARIANT_FALSE; HRESULT hr = CompareTo_(disp_arg_disp(p, 0), disp_arg_long(p, 1, 0), &vb); if (SUCCEEDED(hr)) set_result_bool(res, vb); return hr; }
         case 20: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) set_result_disp(res, q); return hr; }
         case 21: { ISWbemPropertySet *ps = nullptr; HRESULT hr = get_Properties_(&ps); if (SUCCEEDED(hr)) set_result_disp(res, ps); return hr; }
+        case 22: { ISWbemMethodSet *ms = nullptr; HRESULT hr = get_Methods_(&ms); if (SUCCEEDED(hr)) set_result_disp(res, ms); return hr; }
         case 23: { return res ? get_Derivation_(res) : S_OK; }
         case 24: { ISWbemObjectPath *op = nullptr; HRESULT hr = get_Path_(&op); if (SUCCEEDED(hr)) set_result_disp(res, op); return hr; }
         case 25: { ISWbemSecurity *s = nullptr; HRESULT hr = get_Security_(&s); if (SUCCEEDED(hr)) set_result_disp(res, s); return hr; }
@@ -1225,7 +1240,7 @@ public:
         *p = new SWbemPropertySet(obj_);
         return S_OK;
     }
-    HRESULT WINAPI get_Methods_(ISWbemMethodSet **m) override { if (m) *m = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Methods_(ISWbemMethodSet **m) override;
     HRESULT WINAPI get_Derivation_(VARIANT *arr) override
     {
         if (!arr) return E_POINTER;
@@ -1244,6 +1259,158 @@ public:
         return S_OK;
     }
 };
+
+/* ------------------------------------------------------------------ ISWbemMethod / ISWbemMethodSet */
+
+class SWbemMethod final : public tt::Com<SWbemMethod, ISWbemMethod> {
+    IWbemClassObject *obj_;
+    BSTR name_;
+public:
+    SWbemMethod(IWbemClassObject *obj, BSTR name) : obj_(obj), name_(tt_SysAllocString(name)) { obj_->AddRef(); }
+    ~SWbemMethod() { obj_->Release(); tt_SysFreeString(name_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemMethod, &IID_IDispatch_ }); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
+    {
+        static const disp_entry tab[] = {
+            { "Name", 1 }, { "Origin", 2 }, { "InParameters", 3 }, { "OutParameters", 4 }, { "Qualifiers_", 5 }
+        };
+        return lookup_dispid(tab, 5, names, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        switch (id) {
+        case 1: { BSTR s = nullptr; HRESULT hr = get_Name(&s); if (SUCCEEDED(hr)) set_result_bstr(res, s); return hr; }
+        case 2: { BSTR s = nullptr; HRESULT hr = get_Origin(&s); if (SUCCEEDED(hr)) set_result_bstr(res, s); return hr; }
+        case 3: { ISWbemObject *o = nullptr; HRESULT hr = get_InParameters(&o); if (SUCCEEDED(hr)) set_result_disp(res, o); return hr; }
+        case 4: { ISWbemObject *o = nullptr; HRESULT hr = get_OutParameters(&o); if (SUCCEEDED(hr)) set_result_disp(res, o); return hr; }
+        case 5: { ISWbemQualifierSet *q = nullptr; HRESULT hr = get_Qualifiers_(&q); if (SUCCEEDED(hr)) set_result_disp(res, q); return hr; }
+        default: return DISP_E_MEMBERNOTFOUND;
+        }
+    }
+    HRESULT WINAPI get_Name(BSTR *name) override
+    {
+        if (!name) return E_POINTER;
+        *name = tt_SysAllocString(name_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Origin(BSTR *origin) override
+    {
+        if (!origin) return E_POINTER;
+        *origin = nullptr;
+        return obj_->GetMethodOrigin(name_, origin);
+    }
+    HRESULT WINAPI get_InParameters(ISWbemObject **in_params) override
+    {
+        if (!in_params) return E_POINTER;
+        *in_params = nullptr;
+        IWbemClassObject *in = nullptr;
+        HRESULT hr = obj_->GetMethod(name_, 0, &in, nullptr);
+        if (FAILED(hr)) return hr;
+        if (in) { *in_params = new SWbemObject(in); in->Release(); }
+        return S_OK;
+    }
+    HRESULT WINAPI get_OutParameters(ISWbemObject **out_params) override
+    {
+        if (!out_params) return E_POINTER;
+        *out_params = nullptr;
+        IWbemClassObject *out = nullptr;
+        HRESULT hr = obj_->GetMethod(name_, 0, nullptr, &out);
+        if (FAILED(hr)) return hr;
+        if (out) { *out_params = new SWbemObject(out); out->Release(); }
+        return S_OK;
+    }
+    HRESULT WINAPI get_Qualifiers_(ISWbemQualifierSet **quals) override
+    {
+        if (!quals) return E_POINTER;
+        *quals = nullptr;
+        IWbemQualifierSet *qs = nullptr;
+        HRESULT hr = obj_->GetMethodQualifierSet(name_, &qs);
+        if (FAILED(hr) || !qs) return FAILED(hr) ? hr : WBEM_E_FAILED;
+        *quals = new SWbemQualifierSet(qs);
+        qs->Release();
+        return S_OK;
+    }
+};
+
+class SWbemMethodSet final : public tt::Com<SWbemMethodSet, ISWbemMethodSet> {
+    IWbemClassObject *obj_;
+public:
+    explicit SWbemMethodSet(IWbemClassObject *obj) : obj_(obj) { obj_->AddRef(); }
+    ~SWbemMethodSet() { obj_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemMethodSet, &IID_IDispatch_ }); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
+    {
+        static const disp_entry tab[] = { { "_NewEnum", DISPID_NEWENUM_ }, { "Item", DISPID_VALUE_ }, { "Count", 1 } };
+        return lookup_dispid(tab, 3, names, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        switch (id) {
+        case DISPID_NEWENUM_: { tt::IUnknown *u = nullptr; HRESULT hr = get__NewEnum(&u); if (SUCCEEDED(hr)) set_result_unk(res, u); return hr; }
+        case DISPID_VALUE_: {
+            BSTR nm = nullptr; bool own = false;
+            if (!disp_arg_bstr(p, 0, &nm, &own) || !nm) { if (own) tt_SysFreeString(nm); return DISP_E_TYPEMISMATCH; }
+            ISWbemMethod *m = nullptr;
+            HRESULT hr = Item(nm, disp_arg_long(p, 1, 0), &m);
+            if (own) tt_SysFreeString(nm);
+            if (SUCCEEDED(hr)) set_result_disp(res, m);
+            return hr;
+        }
+        case 1: { LONG c = 0; HRESULT hr = get_Count(&c); if (SUCCEEDED(hr)) set_result_i4(res, c); return hr; }
+        default: return DISP_E_MEMBERNOTFOUND;
+        }
+    }
+    HRESULT WINAPI get__NewEnum(tt::IUnknown **unk) override
+    {
+        if (!unk) return E_POINTER;
+        std::vector<VARIANT> items;
+        if (SUCCEEDED(obj_->BeginMethodEnumeration(0))) {
+            BSTR nm = nullptr;
+            while (obj_->NextMethod(0, &nm, nullptr, nullptr) == S_OK) {
+                if (nm) {
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
+                    v.pdispVal = new SWbemMethod(obj_, nm);
+                    items.push_back(v);
+                    tt_SysFreeString(nm); nm = nullptr;
+                }
+            }
+            obj_->EndMethodEnumeration();
+        }
+        *unk = new VariantEnum(std::move(items));
+        return S_OK;
+    }
+    HRESULT WINAPI Item(BSTR name, LONG flags, ISWbemMethod **method) override
+    {
+        if (!name || !method || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        *method = nullptr;
+        HRESULT hr = obj_->GetMethod(name, 0, nullptr, nullptr);
+        if (FAILED(hr)) return hr;
+        *method = new SWbemMethod(obj_, name);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Count(LONG *count) override
+    {
+        if (!count) return E_POINTER;
+        LONG n = 0;
+        if (SUCCEEDED(obj_->BeginMethodEnumeration(0))) {
+            while (obj_->NextMethod(0, nullptr, nullptr, nullptr) == S_OK) n++;
+            obj_->EndMethodEnumeration();
+        }
+        *count = n;
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI SWbemObject::get_Methods_(ISWbemMethodSet **m)
+{
+    if (!m) return E_POINTER;
+    *m = new SWbemMethodSet(obj_);
+    return S_OK;
+}
 
 /* ------------------------------------------------------------------ ISWbemObjectSet */
 

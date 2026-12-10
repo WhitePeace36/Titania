@@ -1954,10 +1954,12 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
     typedef BOOL (WINAPI *act_t)(HANDLE, ULONG_PTR *);
     typedef BOOL (WINAPI *deact_t)(DWORD, ULONG_PTR);
     typedef BOOL (WINAPI *find_t)(DWORD, const GUID *, ULONG, const GUID *, void *);
+    typedef BOOL (WINAPI *query_t)(DWORD, HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *);
     typedef void (WINAPI *rel_t)(HANDLE);
     auto pAct = lookup_api<act_t>("kernel32", "ActivateActCtx");
     auto pDeact = lookup_api<deact_t>("kernel32", "DeactivateActCtx");
     auto pFind = lookup_api<find_t>("kernel32", "FindActCtxSectionGuid");
+    auto pQuery = lookup_api<query_t>("kernel32", "QueryActCtxW");
     auto pRel = lookup_api<rel_t>("kernel32", "ReleaseActCtx");
 
     ULONG_PTR cookie = 0;
@@ -1975,13 +1977,16 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
     kd.cbSize = sizeof(kd);
     bool found = false;
     bool is_class = false;
+    constexpr DWORD kFindFlags = 1u /* RETURN_HACTCTX */ | 4u /* RETURN_ASSEMBLY_METADATA */;
     if (pFind) {
         if (flags & 0x00010000u /* FIND_SURROGATE */) {
-            if (pFind(1 /* RETURN_HACTCTX */, nullptr, 9 /* CLR_SURROGATES */, clsid, &kd))
+            if (pFind(kFindFlags, nullptr, 9 /* CLR_SURROGATES */, clsid, &kd))
                 found = true;
         }
         if (!found && (flags & 0x00020000u /* FIND_CLR_CLASS */)) {
-            if (pFind(1 /* RETURN_HACTCTX */, nullptr, 4 /* COM_SERVER_REDIRECTION */, clsid, &kd)) {
+            kd = {};
+            kd.cbSize = sizeof(kd);
+            if (pFind(kFindFlags, nullptr, 4 /* COM_SERVER_REDIRECTION */, clsid, &kd)) {
                 found = true;
                 is_class = true;
             }
@@ -2002,11 +2007,13 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
         if (cnt) memcpy(&dst[0], src, cnt * 2);
     };
     const uint8_t *base = (const uint8_t *)kd.lpData;
+    bool valid_clr = false;
     if (is_class && kd.ulLength >= 100) {
         uint32_t clr_len = 0, clr_off = 0;
         memcpy(&clr_len, base + 92, 4);
         memcpy(&clr_off, base + 96, 4);
-        if (clr_off < kd.ulLength && clr_len <= kd.ulLength - clr_off && clr_len >= 40) {
+        if (clr_len >= 36 && clr_off < kd.ulLength && clr_len <= kd.ulLength - clr_off) {
+            valid_clr = true;
             const uint8_t *cd = base + clr_off;
             uint32_t nlen = 0, noff = 0, vlen = 0, voff = 0;
             memcpy(&nlen, cd + 20, 4); memcpy(&noff, cd + 24, 4);
@@ -2017,6 +2024,7 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
                 copy_u16_bytes(runtime_ver, cd + voff, vlen);
         }
     } else if (!is_class && kd.ulLength >= 40) {
+        valid_clr = true;
         uint32_t voff = 0, vlen = 0, noff = 0, nlen = 0;
         memcpy(&voff, base + 24, 4); memcpy(&vlen, base + 28, 4);
         memcpy(&noff, base + 32, 4); memcpy(&nlen, base + 36, 4);
@@ -2025,8 +2033,49 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
         if (voff <= kd.ulLength && vlen <= kd.ulLength - voff && vlen >= 2)
             copy_u16_bytes(runtime_ver, base + voff, vlen);
     }
+    if (!valid_clr) {
+        if (kd.hActCtx && pRel) pRel(kd.hActCtx);
+        cleanup();
+        tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+        return FALSE;
+    }
+
+    /* Extract encoded assembly identity from QueryActCtxW(AssemblyDetailedInformation) or AssemblyMetadata */
+    if (pQuery && kd.ulAssemblyRosterIndex > 0) {
+        DWORD roster = kd.ulAssemblyRosterIndex;
+        SIZE_T qneed = 0;
+        DWORD qflags = kd.hActCtx ? 0u : 0x4u /* QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX */;
+        pQuery(qflags, kd.hActCtx, &roster, 3 /* AssemblyDetailedInformationInActivationContext */, nullptr, 0, &qneed);
+        if (qneed >= 64 + sizeof(const WCHAR *) && qneed <= (1u << 20)) {
+            std::vector<uint8_t> qbuf(qneed);
+            SIZE_T qgot = 0;
+            if (pQuery(qflags, kd.hActCtx, &roster, 3, qbuf.data(), qbuf.size(), &qgot)) {
+                uint32_t id_len = 0;
+                const WCHAR *id_ptr = nullptr;
+                memcpy(&id_len, qbuf.data() + 4, 4);
+                memcpy(&id_ptr, qbuf.data() + 64, sizeof(id_ptr));
+                if (id_ptr && id_len >= 2 && tt_mem_readable(id_ptr, id_len))
+                    copy_u16_bytes(asm_ident, (const uint8_t *)id_ptr, id_len);
+            }
+        }
+    }
+    if (asm_ident.empty() && kd.AssemblyMetadata.lpInformation && kd.AssemblyMetadata.lpSectionBase &&
+        kd.AssemblyMetadata.ulSectionLength >= 28 &&
+        tt_mem_readable(kd.AssemblyMetadata.lpInformation, 28) &&
+        tt_mem_readable(kd.AssemblyMetadata.lpSectionBase, kd.AssemblyMetadata.ulSectionLength)) {
+        const uint8_t *ai = (const uint8_t *)kd.AssemblyMetadata.lpInformation;
+        const uint8_t *sb = (const uint8_t *)kd.AssemblyMetadata.lpSectionBase;
+        uint32_t id_len = 0, id_off = 0;
+        memcpy(&id_len, ai + 20, 4);
+        memcpy(&id_off, ai + 24, 4);
+        if (id_len >= 2 && id_off <= kd.AssemblyMetadata.ulSectionLength &&
+            id_len <= kd.AssemblyMetadata.ulSectionLength - id_off)
+            copy_u16_bytes(asm_ident, sb + id_off, id_len);
+    }
+
     while (!type_name.empty() && type_name.back() == 0) type_name.pop_back();
     while (!runtime_ver.empty() && runtime_ver.back() == 0) runtime_ver.pop_back();
+    while (!asm_ident.empty() && asm_ident.back() == 0) asm_ident.pop_back();
 
     if (kd.hActCtx && pRel) pRel(kd.hActCtx);
     cleanup();

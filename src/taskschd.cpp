@@ -1629,13 +1629,20 @@ struct FolderCollection;
 struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     static const GUID &iid() { return IID_ITaskFolder_; }
     std::vector<std::string> parts;
-    explicit TaskFolder(const std::vector<std::string> &p) : parts(p) {}
+    bool rooted = true;
+    explicit TaskFolder(const std::vector<std::string> &p, bool r = true) : parts(p), rooted(r) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_ITaskFolder_ }); }
     std::string path() const { return join_path(parts); }
+    std::string display_path() const
+    {
+        if (parts.empty()) return "\\";
+        std::string p = join_path(parts);
+        return rooted ? p : p.substr(1);
+    }
     /* this folder still there: its host directory */
     std::string here() { std::vector<std::string> p = parts; bool dir; std::string h = host_path(p, &dir); return dir ? h : ""; }
     HRESULT WINAPI get_Name(BSTR *v) override { return out_str(parts.empty() ? "\\" : parts.back(), v); }
-    HRESULT WINAPI get_Path(BSTR *v) override { return out_str(path(), v); }
+    HRESULT WINAPI get_Path(BSTR *v) override { return out_str(display_path(), v); }
     HRESULT WINAPI GetFolder(BSTR name, ITaskFolder_ **out) override;
     HRESULT WINAPI GetFolders(LONG flags, ITaskFolderCollection_ **out) override;
     HRESULT WINAPI CreateFolder(BSTR name, VARIANT sddl, ITaskFolder_ **out) override
@@ -1807,15 +1814,28 @@ HRESULT WINAPI TaskFolder::GetFolder(BSTR name, ITaskFolder_ **out)
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!name) return E_INVALIDARG;
+    std::string n = u8(name);
+    if (n.empty()) {
+        if (here().empty()) return ERR_FILE_NOT_FOUND;
+        *out = new TaskFolder(parts, rooted);
+        return S_OK;
+    }
+    if (!parts.empty()) {
+        if (n == "\\") return TS_HR_WIN32(123);   /* ERROR_INVALID_NAME */
+        if (n[0] == '\\') {
+            n.erase(0, 1);
+            if (n.empty() || n[0] == '\\') return TS_HR_WIN32(123);
+        }
+    }
     std::vector<std::string> p;
-    if (HRESULT hr = split_path(path(), u8(name), &p)) return hr;
+    if (HRESULT hr = split_path(path(), n, &p)) return hr;
     bool dir; std::string h = host_path(p, &dir);
     if (h.empty()) {
         if (p.size() > 1) { std::vector<std::string> parent(p.begin(), p.end() - 1); if (host_path(parent, &dir).empty()) return ERR_PATH_NOT_FOUND; }
         return ERR_FILE_NOT_FOUND;
     }
     if (!dir) return TS_HR_WIN32(267);   /* ERROR_DIRECTORY: a task */
-    *out = new TaskFolder(p);
+    *out = new TaskFolder(p, rooted);
     return S_OK;
 }
 HRESULT WINAPI TaskFolder::GetFolders(LONG flags, ITaskFolderCollection_ **out)
@@ -1970,8 +1990,8 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!connected) return ERR_ONLY_IF_CONNECTED;
-        TaskFolder root({});
-        if (!path || !*path) { *out = new TaskFolder({}); return S_OK; }
+        if (!path || !*path) { *out = new TaskFolder({}, true); return S_OK; }
+        TaskFolder root({}, path[0] == L'\\');
         return root.GetFolder(path, out);
     }
     HRESULT WINAPI GetRunningTasks(LONG flags, IRunningTaskCollection_ **out) override
