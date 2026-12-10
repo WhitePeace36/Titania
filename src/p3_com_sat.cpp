@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 #include <wctype.h>
 #include <map>
+#include <memory>
 #include <new>
 #include <set>
 #include <string>
@@ -1934,7 +1935,9 @@ struct RoBufferMarshalerImpl final : IMarshal_wt_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IMarshal_wt_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IMarshal_wt_) {
             AddRef(); *out = static_cast<IMarshal_wt_ *>(this); return S_OK;
         }
         *out = nullptr; return E_NOINTERFACE;
@@ -1991,7 +1994,9 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IMapView_HSTRING_Object_wt_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IMapView_HSTRING_Object_wt_) {
             AddRef(); *out = static_cast<IMapView_PropertySet_wt_ *>(this); return S_OK;
         }
         *out = nullptr; return E_NOINTERFACE;
@@ -2071,18 +2076,25 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
 };
 
 struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
+    struct InspBox {
+        tt::IInspectable *p;
+        explicit InspBox(tt::IInspectable *u) : p(u) {}
+        ~InspBox() { if (p) p->Release(); }
+    };
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    std::map<std::u16string, tt::IInspectable *> entries;
+    std::map<std::u16string, std::shared_ptr<InspBox>> entries;
     ~RoPropertySetImpl()
     {
-        for (auto &kv : entries) if (kv.second) kv.second->Release();
+        entries.clear();
         pthread_mutex_destroy(&lock);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IPropertySet_wt_ || iid == IID_IMap_HSTRING_Object_wt_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IPropertySet_wt_ || *piid == IID_IMap_HSTRING_Object_wt_) {
             AddRef(); *out = static_cast<IMap_PropertySet_wt_ *>(this); return S_OK;
         }
         /* Non-agile property set intentionally does NOT expose IAgileObject */
@@ -2112,14 +2124,15 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        tt::IInspectable *found = nullptr;
+        std::shared_ptr<InspBox> box;
         {
             tt::ScopedLock l(lock);
             auto it = entries.find(k);
             if (it == entries.end()) return E_BOUNDS;
-            found = it->second;
-            if (found) found->AddRef();
+            box = it->second;
         }
+        tt::IInspectable *found = box ? box->p : nullptr;
+        if (found) found->AddRef();
         *value = found;
         return S_OK;
     }
@@ -2144,16 +2157,23 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     {
         if (!view || !tt_mem_writable(view, sizeof(*view))) return E_POINTER;
         *view = nullptr;
-        std::map<std::u16string, tt::IInspectable *> snap;
+        std::vector<std::pair<std::u16string, std::shared_ptr<InspBox>>> items;
         {
             tt::ScopedLock l(lock);
-            for (const auto &kv : entries) {
-                if (kv.second) kv.second->AddRef();
-                snap.emplace(kv.first, kv.second);
-            }
+            items.reserve(entries.size());
+            for (const auto &kv : entries) items.emplace_back(kv.first, kv.second);
+        }
+        std::map<std::u16string, tt::IInspectable *> snap;
+        for (const auto &it : items) {
+            tt::IInspectable *p = it.second ? it.second->p : nullptr;
+            if (p) p->AddRef();
+            snap.emplace(it.first, p);
         }
         RoPropertySetViewImpl *v = new (std::nothrow) RoPropertySetViewImpl(std::move(snap));
-        if (!v) return E_OUTOFMEMORY;
+        if (!v) {
+            for (auto &kv : snap) if (kv.second) kv.second->Release();
+            return E_OUTOFMEMORY;
+        }
         *view = v;
         return S_OK;
     }
@@ -2163,21 +2183,27 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        if (value) value->AddRef();
-        tt::IInspectable *old = nullptr;
+        std::shared_ptr<InspBox> nbox;
+        if (value) {
+            value->AddRef();
+            InspBox *raw = new (std::nothrow) InspBox(value);
+            if (!raw) { value->Release(); return E_OUTOFMEMORY; }
+            nbox.reset(raw);
+        }
+        std::shared_ptr<InspBox> old;
         bool was = false;
         {
             tt::ScopedLock l(lock);
             auto it = entries.find(k);
             if (it != entries.end()) {
                 was = true;
-                old = it->second;
-                it->second = value;
+                old = std::move(it->second);
+                it->second = std::move(nbox);
             } else {
-                entries.emplace(std::move(k), value);
+                entries.emplace(std::move(k), std::move(nbox));
             }
         }
-        if (old) old->Release();
+        old.reset();
         if (replaced) *replaced = was ? 1 : 0;
         return S_OK;
     }
@@ -2186,27 +2212,27 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        tt::IInspectable *old = nullptr;
+        std::shared_ptr<InspBox> old;
         {
             tt::ScopedLock l(lock);
             auto it = entries.find(k);
             if (it == entries.end()) return E_BOUNDS;
-            old = it->second;
+            old = std::move(it->second);
             entries.erase(it);
         }
-        if (old) old->Release();
+        old.reset();
         return S_OK;
     }
     HRESULT WINAPI Clear() override
     {
-        std::vector<tt::IInspectable *> to_rel;
+        std::vector<std::shared_ptr<InspBox>> to_rel;
         {
             tt::ScopedLock l(lock);
             to_rel.reserve(entries.size());
-            for (auto &kv : entries) if (kv.second) to_rel.push_back(kv.second);
+            for (auto &kv : entries) if (kv.second) to_rel.push_back(std::move(kv.second));
             entries.clear();
         }
-        for (tt::IInspectable *p : to_rel) p->Release();
+        to_rel.clear();
         return S_OK;
     }
 };
@@ -2226,7 +2252,9 @@ struct RoPropertySetSerializerImpl final : IPropertySetSerializer_wt_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IPropertySetSerializer_wt_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IPropertySetSerializer_wt_) {
             AddRef(); *out = static_cast<IPropertySetSerializer_wt_ *>(this); return S_OK;
         }
         *out = nullptr; return E_NOINTERFACE;
@@ -2306,8 +2334,10 @@ struct DtcTransactionImpl final : ITransaction_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ITransaction_) { AddRef(); *out = static_cast<ITransaction_ *>(this); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_ITransaction_) { AddRef(); *out = static_cast<ITransaction_ *>(this); return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -2339,8 +2369,10 @@ struct DtcOptionsImpl final : ITransactionOptions_ {
     ~DtcOptionsImpl() { pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ITransactionOptions_) { AddRef(); *out = static_cast<ITransactionOptions_ *>(this); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_ITransactionOptions_) { AddRef(); *out = static_cast<ITransactionOptions_ *>(this); return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -2365,8 +2397,10 @@ struct DtcDispenserImpl final : ITransactionDispenser_ {
     LONG refs = 1;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ITransactionDispenser_) { AddRef(); *out = static_cast<ITransactionDispenser_ *>(this); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_ITransactionDispenser_) { AddRef(); *out = static_cast<ITransactionDispenser_ *>(this); return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -2437,8 +2471,10 @@ struct MtxHolderImpl final : IHolder_ {
     ~MtxHolderImpl() { if (driver) driver->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IHolder_) { AddRef(); *out = static_cast<IHolder_ *>(this); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IHolder_) { AddRef(); *out = static_cast<IHolder_ *>(this); return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -2463,8 +2499,10 @@ struct MtxDispenserManagerImpl final : IDispenserManager_ {
     LONG refs = 1;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDispenserManager_) { AddRef(); *out = static_cast<IDispenserManager_ *>(this); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IDispenserManager_) { AddRef(); *out = static_cast<IDispenserManager_ *>(this); return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -3100,8 +3138,10 @@ struct RoMetaDataDispenserImpl final : IMetaDataDispenserEx_ {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IMetaDataDispenser_ || iid == IID_IMetaDataDispenserEx_) {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IMetaDataDispenser_ || *piid == IID_IMetaDataDispenserEx_) {
             AddRef(); *out = static_cast<IMetaDataDispenserEx_ *>(this); return S_OK;
         }
         *out = nullptr; return E_NOINTERFACE;

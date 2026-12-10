@@ -304,6 +304,8 @@ struct MatchingRestrictedError final : IErrorInfo {
     std::u16string restricted;
     std::u16string capability_sid;
     std::u16string ref_token;
+    std::u16string source;
+    std::u16string help_file;
     MatchingRestrictedTearOff tear;
 
     MatchingRestrictedError() { tear.outer = this; }
@@ -311,13 +313,14 @@ struct MatchingRestrictedError final : IErrorInfo {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
-        if (!safe_read_range(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown || iid == IID_IErrorInfo_ || iid == IID_IAgileObject) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IErrorInfo_ || *piid == IID_IAgileObject) {
             AddRef();
             *out = static_cast<IErrorInfo *>(this);
             return S_OK;
         }
-        if (iid == IID_IRestrictedErrorInfo_) {
+        if (*piid == IID_IRestrictedErrorInfo_) {
             AddRef();
             *out = &tear;
             return S_OK;
@@ -325,6 +328,7 @@ struct MatchingRestrictedError final : IErrorInfo {
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -341,7 +345,7 @@ struct MatchingRestrictedError final : IErrorInfo {
     HRESULT WINAPI GetSource(BSTR *s) override
     {
         if (!safe_write_range(s, sizeof(BSTR))) return E_INVALIDARG;
-        *s = nullptr;
+        *s = source.empty() ? nullptr : alloc_bstr_u16(source);
         return S_OK;
     }
     HRESULT WINAPI GetDescription(BSTR *d) override
@@ -353,7 +357,7 @@ struct MatchingRestrictedError final : IErrorInfo {
     HRESULT WINAPI GetHelpFile(BSTR *f) override
     {
         if (!safe_write_range(f, sizeof(BSTR))) return E_INVALIDARG;
-        *f = nullptr;
+        *f = help_file.empty() ? nullptr : alloc_bstr_u16(help_file);
         return S_OK;
     }
     HRESULT WINAPI GetHelpContext(DWORD *c) override
@@ -408,7 +412,7 @@ static MatchingRestrictedError *lookup_ref_error(const std::u16string &key)
     tt::ScopedLock l(g_ref_lock);
     for (auto &it : g_ref_errors) {
         if (it.key == key) {
-            it.obj->AddRef();
+            it.obj->addref_internal();
             return it.obj;
         }
     }
@@ -439,20 +443,23 @@ struct ActivatableClassRegistrationImpl final : IActivatableClassRegistration_ {
     int registration_scope = 0;  /* RegistrationScope_Inbox */
     int trust_level = 0;         /* BaseTrust */
     int threading_type = 0;      /* ThreadingType_BOTH */
+    tt::IUnknown *custom_attrs = nullptr;
     DllServerActivatableRegTearOff dll_tear;
 
     ActivatableClassRegistrationImpl() { dll_tear.owner = this; }
+    ~ActivatableClassRegistrationImpl() { if (custom_attrs) custom_attrs->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
-        if (!safe_read_range(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IActivatableClassReg_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivatableClassReg_) {
             AddRef();
             *out = static_cast<IActivatableClassRegistration_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IDllServerActivatableReg_) {
+        if (*piid == IID_IDllServerActivatableReg_) {
             AddRef();
             *out = &dll_tear;
             return S_OK;
@@ -516,7 +523,8 @@ struct ActivatableClassRegistrationImpl final : IActivatableClassRegistration_ {
     HRESULT WINAPI get_Attributes(void **attributes) override
     {
         if (!safe_write_range(attributes, sizeof(void *))) return E_POINTER;
-        *attributes = nullptr;
+        if (custom_attrs) custom_attrs->AddRef();
+        *attributes = custom_attrs;
         return S_OK;
     }
 };
@@ -578,13 +586,14 @@ struct AggStdMarshalInner final : tt::IUnknown {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
-        if (!safe_read_range(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (iid == IID_IMarshal_) {
+        if (*piid == IID_IMarshal_) {
             outer->AddRef();
             *out = &marshal_iface;
             return S_OK;
@@ -652,8 +661,9 @@ struct DeactivationCookieImpl final : tt::IUnknown {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
-        if (!safe_read_range(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown || iid == IID_TT_DeactivationCookie_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_TT_DeactivationCookie_) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
@@ -700,13 +710,14 @@ struct CatalogHelperImpl final : IComCatalog_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
-        if (!safe_read_range(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IUnknown || iid == IID_IComCatalog_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IComCatalog_) {
             AddRef();
             *out = static_cast<IComCatalog_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IComCatalogSCM_) {
+        if (*piid == IID_IComCatalogSCM_) {
             AddRef();
             *out = &scm_tear;
             return S_OK;

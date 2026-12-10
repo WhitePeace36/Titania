@@ -3331,10 +3331,12 @@ static inline DWORD cur_tid(void) { return (DWORD)*(ULONG_PTR *)(tt_teb() + TEB_
 
 static WINAPI void tt_InitializeCriticalSection(CRITICAL_SECTION *cs)
 {
+    if (!cs) return;
     memset(cs, 0, sizeof *cs); cs->LockCount = -1; cs->DebugInfo = (void *)(LONG_PTR)-1; cs->SpinCount = 4000;
 }
 static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs, DWORD spin)
 {
+    if (!cs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_InitializeCriticalSection(cs);
     cs->SpinCount = spin ? (spin & 0x00FFFFFF) : 4000;
     return TRUE;
@@ -3344,6 +3346,7 @@ static WINAPI BOOL tt_InitializeCriticalSectionAndSpinCount(CRITICAL_SECTION *cs
 #define CS_DEBUG_TAG 0x5454435344424755ull   /* "UGBDSCTT" */
 static WINAPI BOOL tt_InitializeCriticalSectionEx(CRITICAL_SECTION *cs, DWORD spin, DWORD flags)
 {
+    if (!cs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_InitializeCriticalSectionAndSpinCount(cs, spin ? spin & 0x00FFFFFF : 4000);
     if (flags & 0x10000000) {
         uint64_t *d = (uint64_t *)calloc(1, 64 + 8);
@@ -3423,10 +3426,11 @@ static WINAPI TT_NOSP void tt_DeleteCriticalSection(CRITICAL_SECTION *cs)
         TT_COLD_CALL(cs_delete_debug_slow, cs, d);
     cs->DebugInfo = NULL; cs->LockCount = -1; cs->RecursionCount = 0; cs->OwningThread = NULL;
 }
-static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
+static WINAPI DWORD tt_SetCriticalSectionSpinCount(CRITICAL_SECTION *cs, DWORD s) { if (!cs) return 0; DWORD o = (DWORD)cs->SpinCount; cs->SpinCount = s; return o; }
 
 static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
 {
+    if (__builtin_expect(!cs, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD tid = cur_tid();
     if ((DWORD)(uintptr_t)cs->OwningThread == tid) { cs->RecursionCount++; return TRUE; }
     uint32_t z = 0;
@@ -3474,6 +3478,7 @@ TT_COLD_FN static uintptr_t cold_futex_wake_one(uintptr_t f, uintptr_t) { tt_fut
 
 static WINAPI void tt_EnterCriticalSection(CRITICAL_SECTION *cs)
 {
+    if (__builtin_expect(!cs, 0)) return;
     DWORD tid = cur_tid();
     if ((DWORD)(uintptr_t)cs->OwningThread == tid) { cs->RecursionCount++; return; }
     uint32_t c = 0;
@@ -3483,6 +3488,7 @@ static WINAPI void tt_EnterCriticalSection(CRITICAL_SECTION *cs)
 
 static WINAPI void tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
 {
+    if (__builtin_expect(!cs, 0)) return;
     if (--cs->RecursionCount > 0) return;
     cs->OwningThread = 0; cs->LockCount = -1;
     if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) TT_COLD_CALL(cold_futex_wake_one, CS_FUTEX(cs), 0);
@@ -3567,7 +3573,7 @@ TT_COLD_FN static uintptr_t cold_srw_wake_shared(uintptr_t a, uintptr_t)
     return 0;
 }
 
-static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { l->Ptr = NULL; }
+static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { if (l) l->Ptr = NULL; }
 
 /* Outlined contended SRWLOCK paths: ~400-iter (~4 us) spin before registering SRW_WWAIT_ONE /
  * SRW_SWAIT prevents short holds from triggering early writer sleeps that stall incoming readers,
@@ -4011,7 +4017,7 @@ relock:
     return woke;
 }
 
-static WINAPI TT_NOSP void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { cv->Ptr = NULL; }
+static WINAPI TT_NOSP void tt_InitializeConditionVariable(CONDITION_VARIABLE *cv) { if (cv) cv->Ptr = NULL; }
 static WINAPI TT_NOSP BOOL tt_SleepConditionVariableSRW(CONDITION_VARIABLE *cv, SRWLOCK *l, DWORD ms, ULONG flags)
 {
     int kind = (flags & 1 /* CONDITION_VARIABLE_LOCKMODE_SHARED */) ? CV_SRW_SHARED : CV_SRW_EXCL;
@@ -4219,6 +4225,7 @@ TT_COLD_FN static uintptr_t init_once_wait(uintptr_t p, uintptr_t v) { return (u
 
 static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL *pending, void **ctx)
 {
+    if (!once || !pending) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr;
     if (flags & 1 /* CHECK_ONLY: never begins an initialisation */) {
         uintptr_t v = __atomic_load_n(p, __ATOMIC_ACQUIRE);
@@ -4251,6 +4258,7 @@ static WINAPI BOOL tt_InitOnceBeginInitialize(INIT_ONCE *once, DWORD flags, BOOL
 }
 static WINAPI BOOL tt_InitOnceComplete(INIT_ONCE *once, DWORD flags, void *ctx)
 {
+    if (!once) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t *p = (uintptr_t *)&once->Ptr, nv;
     if ((uintptr_t)ctx & 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags & 4 /* INIT_FAILED */) {
@@ -4286,6 +4294,7 @@ TT_COLD_FN static uintptr_t init_once_slow(uintptr_t a, uintptr_t)   /* not done
 /* (no stack protector: its check would be a call; the struct is only read by the callee) */
 __attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(INIT_ONCE *once, init_once_fn fn, void *param, void **ctx)
 {
+    if (__builtin_expect(!once || !fn, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uintptr_t v = __atomic_load_n((uintptr_t *)&once->Ptr, __ATOMIC_ACQUIRE);
     if ((v & 3) == 2) {   /* done: the common case, a leaf (TT_COLD_CALL) */
         if (ctx) *ctx = (void *)(v & ~(uintptr_t)3);
@@ -4294,7 +4303,7 @@ __attribute__((no_stack_protector)) static WINAPI BOOL tt_InitOnceExecuteOnce(IN
     init_once_call c = { once, fn, param, ctx };
     return (BOOL)TT_COLD_CALL(init_once_slow, &c, 0);
 }
-static WINAPI void tt_InitOnceInitialize(INIT_ONCE *once) { once->Ptr = NULL; }
+static WINAPI void tt_InitOnceInitialize(INIT_ONCE *once) { if (once) once->Ptr = NULL; }
 
 /* ------------------------------------------------------------------ TLS / FLS */
 
@@ -4537,9 +4546,10 @@ static inline bool raw_cas(SLIST_HEADER *h, slist_raw *expected, slist_raw desir
     *expected = old;
     return false;
 }
-static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { h->v = 0; }
+static WINAPI void tt_InitializeSListHead(SLIST_HEADER *h) { if (h) h->v = 0; }
 static WINAPI SLIST_ENTRY *tt_InterlockedPushEntrySList(SLIST_HEADER *h, SLIST_ENTRY *e)
 {
+    if (!h || !e) return NULL;
     slist_raw o = raw_load(h);
     do e->Next = raw_first(o);
     while (!raw_cas(h, &o, raw_make(e, raw_depth(o) + 1, raw_seq(o) + 1)));
@@ -4565,6 +4575,7 @@ static WINAPI USHORT tt_QueryDepthSList(SLIST_HEADER *h) { return (USHORT)raw_de
 /* a chain first..last of count entries pushed at once; the previous first entry */
 static WINAPI SLIST_ENTRY *tt_InterlockedPushListSListEx(SLIST_HEADER *h, SLIST_ENTRY *first, SLIST_ENTRY *last, ULONG count)
 {
+    if (!h || !first || !last) return NULL;
     slist_raw o = raw_load(h);
     do last->Next = raw_first(o);
     while (!raw_cas(h, &o, raw_make(first, raw_depth(o) + count, raw_seq(o) + 1)));

@@ -603,6 +603,7 @@ public:
         }
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -765,14 +766,14 @@ class UIAnimationVariableImpl final : public IUIAnimationVariable_ {
     ComBox *tag_box_ = nullptr;
     UINT tag_id_ = 0;
     bool has_tag_ = false;
-    IUIAnimationStoryboard_ *cur_sb_ = nullptr;
+    ComBox *cur_sb_box_ = nullptr;
     tt::IUnknown *change_handler_ = nullptr;
     tt::IUnknown *int_change_handler_ = nullptr;
 
     ~UIAnimationVariableImpl()
     {
         if (tag_box_) tag_box_->unpin();
-        if (cur_sb_) cur_sb_->Release();
+        if (cur_sb_box_) cur_sb_box_->unpin();
         if (change_handler_) change_handler_->Release();
         if (int_change_handler_) int_change_handler_->Release();
         pthread_mutex_destroy(&mu_);
@@ -934,9 +935,15 @@ public:
     {
         if (!probe_out_ptr((void **)storyboard)) return E_POINTER;
         pthread_mutex_lock(&mu_);
-        IUIAnimationStoryboard_ *sb = cur_sb_;
-        if (sb) sb->AddRef();
+        ComBox *b = cur_sb_box_;
+        if (b) b->pin();
         pthread_mutex_unlock(&mu_);
+        IUIAnimationStoryboard_ *sb = nullptr;
+        if (b && b->ptr) {
+            b->ptr->AddRef();
+            sb = static_cast<IUIAnimationStoryboard_ *>(b->ptr);
+        }
+        if (b) b->unpin();
         *storyboard = sb;
         return S_OK;
     }
@@ -1038,7 +1045,12 @@ public:
 
     bool apply_step(double new_val, double new_final, IUIAnimationStoryboard_ *sb)
     {
-        if (sb) sb->AddRef();
+        ComBox *nb = nullptr;
+        if (sb) {
+            sb->AddRef();
+            nb = new (std::nothrow) ComBox(sb);
+            if (!nb) sb->Release();
+        }
         pthread_mutex_lock(&mu_);
         double old_v = clamp_locked(value_);
         prev_value_ = value_;
@@ -1049,25 +1061,27 @@ public:
             values_[0] = value_;
             final_values_[0] = final_value_;
         }
-        IUIAnimationStoryboard_ *old_sb = cur_sb_;
-        cur_sb_ = sb;
+        ComBox *old_sb = cur_sb_box_;
+        cur_sb_box_ = nb;
         bool changed = (value_ != old_v);
         pthread_mutex_unlock(&mu_);
-        if (old_sb) old_sb->Release();
+        if (old_sb) old_sb->unpin();
         return changed;
     }
 
     void clear_storyboard(IUIAnimationStoryboard_ *sb)
     {
         pthread_mutex_lock(&mu_);
-        IUIAnimationStoryboard_ *old = nullptr;
-        if (cur_sb_ == sb) {
-            old = cur_sb_;
-            cur_sb_ = nullptr;
+        ComBox *old = nullptr;
+        if (cur_sb_box_ && cur_sb_box_->ptr == static_cast<tt::IUnknown *>(sb)) {
+            old = cur_sb_box_;
+            cur_sb_box_ = nullptr;
         }
         pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
+        if (old) old->unpin();
     }
+
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
 
     double current_raw()
     {
@@ -1306,8 +1320,8 @@ public:
         status_ = 3; /* UI_ANIMATION_STORYBOARD_PLAYING */
         snap = entries_;
         for (auto &e : snap) {
-            e.var->AddRef();
-            e.trans->AddRef();
+            e.var->addref_internal();
+            e.trans->addref_internal();
         }
         pthread_mutex_unlock(&mu_);
 
@@ -1336,8 +1350,8 @@ public:
         status_ = 5; /* FINISHED */
         snap = entries_;
         for (auto &e : snap) {
-            e.var->AddRef();
-            e.trans->AddRef();
+            e.var->addref_internal();
+            e.trans->addref_internal();
         }
         pthread_mutex_unlock(&mu_);
         for (auto &e : snap) {
@@ -1355,7 +1369,7 @@ public:
         pthread_mutex_lock(&mu_);
         status_ = 2; /* CANCELLED */
         for (auto &e : entries_) {
-            e.var->AddRef();
+            e.var->addref_internal();
             vars.push_back(e.var);
         }
         pthread_mutex_unlock(&mu_);
@@ -1465,6 +1479,7 @@ public:
         return t;
     }
 
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     LONG ref_count() const { return __atomic_load_n(&refs_, __ATOMIC_ACQUIRE); }
 
     bool update_at(double timeNow)
@@ -1482,8 +1497,8 @@ public:
         elapsed_time_ = el;
         snap = entries_;
         for (auto &e : snap) {
-            e.var->AddRef();
-            e.trans->AddRef();
+            e.var->addref_internal();
+            e.trans->addref_internal();
         }
         pthread_mutex_unlock(&mu_);
 
@@ -1531,7 +1546,7 @@ class UIAnimationManagerImpl final : public IUIAnimationManager_ {
             if (owner_->shutdown_) { pthread_mutex_unlock(&owner_->mu_); return UI_E_SHUTDOWN_CALLED_; }
             auto *v = new (std::nothrow) UIAnimationVariableImpl(copy.data(), dim);
             if (!v) { pthread_mutex_unlock(&owner_->mu_); return E_OUTOFMEMORY; }
-            v->AddRef(); /* internal table ref */
+            v->addref_internal(); /* internal table ref */
             owner_->vars_.push_back(v);
             pthread_mutex_unlock(&owner_->mu_);
             HRESULT hr = v->QueryInterface(IID_IUIAnimationVariable2_, (void **)var);
@@ -1703,7 +1718,7 @@ public:
         if (shutdown_) { pthread_mutex_unlock(&mu_); return UI_E_SHUTDOWN_CALLED_; }
         UIAnimationVariableImpl *v = new (std::nothrow) UIAnimationVariableImpl(initialValue);
         if (!v) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-        v->AddRef(); /* internal table ref */
+        v->addref_internal(); /* internal table ref */
         vars_.push_back(v);
         pthread_mutex_unlock(&mu_);
         *variable = v;
@@ -1731,7 +1746,7 @@ public:
         if (shutdown_) { pthread_mutex_unlock(&mu_); return UI_E_SHUTDOWN_CALLED_; }
         UIAnimationStoryboardImpl *sb = new (std::nothrow) UIAnimationStoryboardImpl();
         if (!sb) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
-        sb->AddRef(); /* internal table ref */
+        sb->addref_internal(); /* internal table ref */
         storyboards_.push_back(sb);
         pthread_mutex_unlock(&mu_);
         *storyboard = sb;
@@ -1742,7 +1757,7 @@ public:
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = storyboards_;
-        for (auto *s : snap) s->AddRef();
+        for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
         for (auto *s : snap) {
             s->Finish(completionDeadline);
@@ -1755,7 +1770,7 @@ public:
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = storyboards_;
-        for (auto *s : snap) s->AddRef();
+        for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
         for (auto *s : snap) {
             s->Abandon();
@@ -1776,7 +1791,7 @@ public:
             return S_OK;
         }
         snap = storyboards_;
-        for (auto *s : snap) s->AddRef();
+        for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
 
         bool changed = false;
@@ -1794,7 +1809,7 @@ public:
         std::vector<UIAnimationVariableImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = vars_;
-        for (auto *v : snap) v->AddRef();
+        for (auto *v : snap) v->addref_internal();
         pthread_mutex_unlock(&mu_);
         IUIAnimationVariable_ *found = nullptr;
         for (auto *v : snap) {
@@ -1814,7 +1829,7 @@ public:
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = storyboards_;
-        for (auto *s : snap) s->AddRef();
+        for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
         IUIAnimationStoryboard_ *found = nullptr;
         for (auto *s : snap) {
@@ -1834,7 +1849,7 @@ public:
         std::vector<UIAnimationStoryboardImpl *> snap;
         pthread_mutex_lock(&mu_);
         snap = storyboards_;
-        for (auto *s : snap) s->AddRef();
+        for (auto *s : snap) s->addref_internal();
         pthread_mutex_unlock(&mu_);
         bool busy = false;
         for (auto *s : snap) {
@@ -3018,7 +3033,14 @@ public:
         if (pSent) *pSent = s;
         return S_OK;
     }
-    HRESULT WINAPI GetDefaultIMEWnd(HWND, HWND *phDefWnd) override { if (!probe_write(phDefWnd)) return E_POINTER; *phDefWnd = nullptr; return S_OK; }
+    HRESULT WINAPI GetDefaultIMEWnd(HWND hWnd, HWND *phDefWnd) override
+    {
+        if (!probe_write(phDefWnd)) return E_POINTER;
+        typedef HWND (WINAPI *imm_def_t)(HWND);
+        imm_def_t fn = (imm_def_t)tt_builtin_lookup("imm32", "ImmGetDefaultIMEWnd");
+        *phDefWnd = fn ? fn(hWnd) : nullptr;
+        return S_OK;
+    }
     HRESULT WINAPI GetDescriptionA(HKL_, UINT, char *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetDescriptionW(HKL_, UINT, WCHAR *, UINT *c) override { if (c) { if (!probe_write(c)) return E_POINTER; *c = 0; } return S_OK; }
     HRESULT WINAPI GetGuideLineA(HIMC_, DWORD, DWORD, char *, DWORD *r) override { if (r) { if (!probe_write(r)) return E_POINTER; *r = 0; } return S_OK; }

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -231,10 +232,41 @@ static WINAPI HRESULT tt_VarWeekdayName(int iWeekday, int fAbbrev, int iFirstDay
 
 static WINAPI HRESULT tt_GetAltMonthNames(LCID lcid, WCHAR ***prgp)
 {
-    (void)lcid;
-    if (!prgp) return E_INVALIDARG;
-    /* On Windows, GetAltMonthNames returns NULL for locales without genitive/alternate month names
-     * (all non-Arabic/Polish/Russian locales). Returning NULL + S_OK matches Windows & Wine. */
+    if (!prgp || !tt_mem_writable(prgp, sizeof(WCHAR **))) return E_INVALIDARG;
+    /* Russian, Polish, and Arabic locales have genitive/alternate month names on Windows;
+     * all other locales (e.g. en-US 0x0409) return NULL + S_OK. */
+    WORD lang = (WORD)(lcid & 0x3FFu);
+    static_assert(sizeof(char16_t) == sizeof(WCHAR), "WCHAR must be 16-bit");
+    static char16_t ru_m[12][16] = {
+        u"\u044F\u043D\u0432\u0430\u0440\u044F", u"\u0444\u0435\u0432\u0440\u0430\u043B\u044F",
+        u"\u043C\u0430\u0440\u0442\u0430", u"\u0430\u043F\u0440\u0435\u043B\u044F",
+        u"\u043C\u0430\u044F", u"\u0438\u044E\u043D\u044F",
+        u"\u0438\u044E\u043B\u044F", u"\u0430\u0432\u0433\u0443\u0441\u0442\u0430",
+        u"\u0441\u0435\u043D\u0442\u044F\u0431\u0440\u044F", u"\u043E\u043A\u0442\u044F\u0431\u0440\u044F",
+        u"\u043D\u043E\u044F\u0431\u0440\u044F", u"\u0434\u0435\u043A\u0430\u0431\u0440\u044F"
+    };
+    static WCHAR *ru_ptrs[13] = {
+        reinterpret_cast<WCHAR *>(ru_m[0]), reinterpret_cast<WCHAR *>(ru_m[1]),
+        reinterpret_cast<WCHAR *>(ru_m[2]), reinterpret_cast<WCHAR *>(ru_m[3]),
+        reinterpret_cast<WCHAR *>(ru_m[4]), reinterpret_cast<WCHAR *>(ru_m[5]),
+        reinterpret_cast<WCHAR *>(ru_m[6]), reinterpret_cast<WCHAR *>(ru_m[7]),
+        reinterpret_cast<WCHAR *>(ru_m[8]), reinterpret_cast<WCHAR *>(ru_m[9]),
+        reinterpret_cast<WCHAR *>(ru_m[10]), reinterpret_cast<WCHAR *>(ru_m[11]), nullptr
+    };
+    static char16_t pl_m[12][16] = {
+        u"stycznia", u"lutego", u"marca", u"kwietnia", u"maja", u"czerwca",
+        u"lipca", u"sierpnia", u"wrze\u015Bnia", u"pa\u017Adziernika", u"listopada", u"grudnia"
+    };
+    static WCHAR *pl_ptrs[13] = {
+        reinterpret_cast<WCHAR *>(pl_m[0]), reinterpret_cast<WCHAR *>(pl_m[1]),
+        reinterpret_cast<WCHAR *>(pl_m[2]), reinterpret_cast<WCHAR *>(pl_m[3]),
+        reinterpret_cast<WCHAR *>(pl_m[4]), reinterpret_cast<WCHAR *>(pl_m[5]),
+        reinterpret_cast<WCHAR *>(pl_m[6]), reinterpret_cast<WCHAR *>(pl_m[7]),
+        reinterpret_cast<WCHAR *>(pl_m[8]), reinterpret_cast<WCHAR *>(pl_m[9]),
+        reinterpret_cast<WCHAR *>(pl_m[10]), reinterpret_cast<WCHAR *>(pl_m[11]), nullptr
+    };
+    if (lang == 0x19 /* LANG_RUSSIAN */) { *prgp = ru_ptrs; return S_OK; }
+    if (lang == 0x15 /* LANG_POLISH */) { *prgp = pl_ptrs; return S_OK; }
     *prgp = nullptr;
     return S_OK;
 }
@@ -1060,11 +1092,16 @@ TT_GUID(IID_IFontEventsDisp_,    0x4EF6100A, 0xAF88, 0x11D0, 0x98, 0x46, 0x00, 0
 TT_GUID(IID_IPropertyNotifySink_, 0x9BFBBC02, 0xEFF1, 0x101A, 0x84, 0xED, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 /* one connection point of a font (its container's lifetime); sinks are called without the lock held */
 struct FontPoint final : IConnectionPoint_ {
+    struct SinkBox {
+        tt::IUnknown *p;
+        explicit SinkBox(tt::IUnknown *u) : p(u) {}
+        ~SinkBox() { if (p) p->Release(); }
+    };
     OleFontImpl *o = nullptr;
     const GUID *iid = nullptr;
-    std::map<DWORD, tt::IUnknown *> sinks;
+    std::map<DWORD, std::shared_ptr<SinkBox>> sinks;
     DWORD next = 0;
-    ~FontPoint() { for (auto &s : sinks) s.second->Release(); }
+    ~FontPoint() = default;
     std::vector<tt::IUnknown *> snapshot();   /* referenced */
     HRESULT WINAPI QueryInterface(const GUID &id, void **out) override;
     ULONG WINAPI AddRef() override;
@@ -1165,14 +1202,16 @@ struct OleFontImpl final : IFont_ {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IFont_) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IFont_) {
             AddRef(); *out = static_cast<IFont_ *>(this); return S_OK;
         }
-        if (iid == IID_IFontDisp_ || iid == IID_IDispatch_ext) {
+        if (*piid == IID_IFontDisp_ || *piid == IID_IDispatch_ext) {
             AddRef(); *out = static_cast<IDispatch *>(&disp); return S_OK;
         }
-        if (iid == IID_IConnectionPointContainer_) { AddRef(); *out = &points; return S_OK; }
+        if (*piid == IID_IConnectionPointContainer_) { AddRef(); *out = &points; return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -1312,15 +1351,23 @@ struct OleFontImpl final : IFont_ {
 
 std::vector<tt::IUnknown *> FontPoint::snapshot()
 {
+    std::vector<std::shared_ptr<SinkBox>> boxes;
+    {
+        tt::ScopedLock l(o->lock);
+        boxes.reserve(sinks.size());
+        for (const auto &s : sinks) boxes.push_back(s.second);
+    }
     std::vector<tt::IUnknown *> v;
-    tt::ScopedLock l(o->lock);
-    for (auto &s : sinks) { s.second->AddRef(); v.push_back(s.second); }
+    v.reserve(boxes.size());
+    for (const auto &b : boxes) { b->p->AddRef(); v.push_back(b->p); }
     return v;
 }
 HRESULT WINAPI FontPoint::QueryInterface(const GUID &id, void **out)
 {
-    if (!out) return E_POINTER;
-    if (id == IID_IUnknown || id == IID_IConnectionPoint_) { AddRef(); *out = this; return S_OK; }
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    const GUID *pid = tt_refiid_ptr(id);
+    if (!pid || !tt_mem_readable(pid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+    if (*pid == IID_IUnknown || *pid == IID_IConnectionPoint_) { AddRef(); *out = this; return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
 }
@@ -1339,34 +1386,43 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     *cookie = 0;
     tt::IUnknown *s = nullptr;
     if (sink->QueryInterface(*iid, (void **)&s) < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
+    SinkBox *raw = new (std::nothrow) SinkBox(s);
+    if (!raw) { s->Release(); return E_OUTOFMEMORY; }
+    std::shared_ptr<SinkBox> box(raw);
     tt::ScopedLock l(o->lock);
-    sinks[++next] = s;
+    sinks[++next] = std::move(box);
     *cookie = next;
     return S_OK;
 }
 HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
 {
-    tt::IUnknown *s = nullptr;
+    std::shared_ptr<SinkBox> drop;
     {
         tt::ScopedLock l(o->lock);
         auto it = sinks.find(cookie);
         if (it == sinks.end()) return (HRESULT)0x80040200;   /* CONNECT_E_NOCONNECTION */
-        s = it->second;
+        drop = std::move(it->second);
         sinks.erase(it);
     }
-    s->Release();
+    drop.reset();
     return S_OK;
 }
 HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    std::vector<tt_snap::CONNECTDATA_> v;
+    std::vector<std::pair<DWORD, std::shared_ptr<SinkBox>>> items;
     {
         tt::ScopedLock l(o->lock);
-        for (auto &s : sinks) { s.second->AddRef(); v.push_back({ s.second, s.first }); }
+        items.reserve(sinks.size());
+        for (const auto &s : sinks) items.push_back({ s.first, s.second });
     }
-    *out = new tt_snap::SnapEnum<tt_snap::CONNECTDATA_>(v, &IID_IEnumConnections_);
+    std::vector<tt_snap::CONNECTDATA_> v;
+    v.reserve(items.size());
+    for (const auto &it : items) { it.second->p->AddRef(); v.push_back({ it.second->p, it.first }); }
+    auto *en = new (std::nothrow) tt_snap::SnapEnum<tt_snap::CONNECTDATA_>(v, &IID_IEnumConnections_);
     for (auto &c : v) c.unk->Release();
+    if (!en) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = en;
     return S_OK;
 }
 HRESULT WINAPI FontPoints::EnumConnectionPoints(tt::IUnknown **out)
@@ -1724,14 +1780,16 @@ struct OlePictureImpl final : IPicture_ {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IPicture_) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_IPicture_) {
             AddRef(); *out = static_cast<IPicture_ *>(this); return S_OK;
         }
-        if (iid == IID_IPictureDisp_ || iid == IID_IDispatch_ext) {
+        if (*piid == IID_IPictureDisp_ || *piid == IID_IDispatch_ext) {
             AddRef(); *out = static_cast<IDispatch *>(&disp); return S_OK;
         }
-        if (iid == IID_IPersist_ || iid == IID_IPersistStream_) {
+        if (*piid == IID_IPersist_ || *piid == IID_IPersistStream_) {
             AddRef(); *out = static_cast<IPersistStream_pic *>(&persist); return S_OK;
         }
         *out = nullptr;
@@ -2368,8 +2426,10 @@ struct DispTypeInfoImpl final : ITypeInfo {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ITypeInfo_ext) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_ITypeInfo_ext) {
             AddRef(); *out = static_cast<ITypeInfo *>(this); return S_OK;
         }
         *out = nullptr;
@@ -2589,7 +2649,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
     }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return (HRESULT)0x800288BD; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *out) override { if (out) *out = nullptr; return S_OK; }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *out) override { if (out && tt_mem_writable(out, sizeof(BSTR))) *out = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *) override { if (out) *out = nullptr; return E_NOTIMPL; }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *p) override { if (p) tt_heap_free(p); }
@@ -2770,7 +2830,7 @@ struct CreateTypeInfoView final : ITypeInfo {
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **) override { return (HRESULT)0x8002802B; }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return (HRESULT)0x800288BD; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *out) override { if (out) *out = nullptr; return S_OK; }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *out) override { if (out && tt_mem_writable(out, sizeof(BSTR))) *out = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *) override { if (out) *out = nullptr; return E_NOTIMPL; }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *p) override { if (p) tt_heap_free(p); }
@@ -2802,11 +2862,13 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ICreateTypeInfo_ || iid == IID_ICreateTypeInfo2_) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_ICreateTypeInfo_ || *piid == IID_ICreateTypeInfo2_) {
             AddRef(); *out = static_cast<ICreateTypeInfo2_ *>(this); return S_OK;
         }
-        if (iid == IID_ITypeInfo_ext) {
+        if (*piid == IID_ITypeInfo_ext) {
             AddRef(); *out = static_cast<ITypeInfo *>(&ti_view); return S_OK;
         }
         *out = nullptr;
@@ -3119,13 +3181,16 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ICreateTypeLib_ || iid == IID_ICreateTypeLib2_) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (*piid == IID_IUnknown || *piid == IID_ICreateTypeLib_ || *piid == IID_ICreateTypeLib2_) {
             AddRef(); *out = static_cast<ICreateTypeLib2_ *>(this); return S_OK;
         }
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -3509,7 +3574,7 @@ HRESULT WINAPI CreateTypeInfo2Impl::AddRefTypeInfo(ITypeInfo *pTInfo, HREFTYPE *
     {
         tt::ScopedLock l(lock);
         lib = owner;
-        if (lib) lib->AddRef();
+        if (lib) lib->addref_internal();
     }
     if (!lib) return S_OK;
     /* Check if pTInfo belongs to the same CreateTypeLib2 (via IID_ICreateTypeInfo_) */

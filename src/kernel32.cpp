@@ -217,8 +217,8 @@ extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
  * Like Windows' it keeps counting while the machine sleeps or hibernates, so it stays in step with GetTickCount
  * and the interrupt time across a suspend. Only the unbiased interrupt time leaves the suspended time out. */
-static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c) { *c = (LONGLONG)qpc_fast_100ns(); return TRUE; }
-static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { *f = 10000000; return TRUE; }
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceCounter(LONGLONG *c) { if (__builtin_expect(!c, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *c = (LONGLONG)qpc_fast_100ns(); return TRUE; }
+static WINAPI TT_K32_NOSP BOOL tt_QueryPerformanceFrequency(LONGLONG *f) { if (__builtin_expect(!f, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *f = 10000000; return TRUE; }
 /* GetTickCount, GetTickCount64 and timeGetTime derive milliseconds from the same CLOCK_BOOTTIME /
  * invariant-TSC clock plus tt_tick_offset_100ns: 1 ms resolution, zero XMM spills, zero vDSO calls. */
 static WINAPI TT_K32_NOSP DWORD tt_GetTickCount(void) { return (DWORD)((qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }
@@ -226,17 +226,19 @@ static WINAPI TT_K32_NOSP ULONGLONG tt_GetTickCount64(void) { return (qpc_fast_1
 static WINAPI TT_K32_NOSP DWORD tt_timeGetTime(void) { return (DWORD)((qpc_fast_100ns() + tt_tick_offset_100ns) / 10000); }
 static WINAPI TT_K32_NOSP void tt_GetSystemTimeAsFileTime(FILETIME *ft)
 {
+    if (__builtin_expect(!ft, 0)) return;
     uint64_t t = __builtin_expect(tt_kuser_mapped, 1) ? tt_kuser_system_time() : ms_now_filetime_slow();
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
 }
 static WINAPI TT_K32_NOSP void tt_GetSystemTimePreciseAsFileTime(FILETIME *ft)
 {
+    if (__builtin_expect(!ft, 0)) return;
     uint64_t t = ms_now_filetime_slow();
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)(t >> 32);
 }
 /* the interrupt time at the clock tick, as on Windows (the *Precise variants read the clock): with the
  * suspended time; the unbiased one without it (InterruptTime - InterruptTimeBias), on CLOCK_MONOTONIC */
-static WINAPI TT_K32_NOSP void tt_QueryInterruptTime(ULONGLONG *t) { *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_tick_100ns(); }
+static WINAPI TT_K32_NOSP void tt_QueryInterruptTime(ULONGLONG *t) { if (__builtin_expect(!t, 0)) return; *t = tt_kuser_mapped ? tt_kuser_interrupt_time() : ms_tick_100ns(); }
 static WINAPI TT_K32_NOSP BOOL tt_QueryUnbiasedInterruptTime(ULONGLONG *t)
 {
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -305,12 +307,14 @@ bool tt_ticks_to_systemtime(int64_t t, WORD *f)
 }
 static WINAPI BOOL tt_FileTimeToSystemTime(const FILETIME *ft, SYSTEMTIME *st)
 {
+    if (!ft || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int64_t t = (int64_t)(((uint64_t)ft->dwHighDateTime << 32) | ft->dwLowDateTime);
     if (!tt_ticks_to_systemtime(t, (WORD *)st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FILETIME *ft)
 {
+    if (!st || !ft) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int64_t t;
     if (!tt_systemtime_to_ticks((const WORD *)st, &t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ft->dwLowDateTime = (DWORD)t; ft->dwHighDateTime = (DWORD)((uint64_t)t >> 32);
@@ -318,6 +322,7 @@ static WINAPI BOOL tt_SystemTimeToFileTime(const SYSTEMTIME *st, FILETIME *ft)
 }
 static WINAPI BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FILETIME *out)
 {
+    if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     time_t now = time(NULL); struct tm tm; localtime_r(&now, &tm);
     uint64_t t = (((uint64_t)in->dwHighDateTime << 32) | in->dwLowDateTime) + (int64_t)tm.tm_gmtoff * 10000000;
     out->dwLowDateTime = (DWORD)t; out->dwHighDateTime = (DWORD)(t >> 32);
@@ -325,6 +330,7 @@ static WINAPI BOOL tt_FileTimeToLocalFileTime(const FILETIME *in, FILETIME *out)
 }
 static WINAPI LONG tt_CompareFileTime(const FILETIME *a, const FILETIME *b)
 {
+    if (!a || !b) return a ? 1 : (b ? -1 : 0);
     uint64_t x = ((uint64_t)a->dwHighDateTime << 32) | a->dwLowDateTime, y = ((uint64_t)b->dwHighDateTime << 32) | b->dwLowDateTime;
     return x < y ? -1 : x > y;
 }
@@ -1129,14 +1135,14 @@ extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void
     return got;
 }
 extern "C" WINAPI USHORT tt_RtlCaptureStackBackTrace(ULONG skip, ULONG n, void **bt, ULONG *hash);   /* seh_asm.S */
-static WINAPI void tt_RtlZeroMemory(void *d, SIZE_T n) { memset(d, 0, n); }
-static WINAPI void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v) { memset(d, v, n); }
-static WINAPI void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n) { memmove(d, s, n); }
-static WINAPI void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n) { memmove(d, s, n); }
+static WINAPI void tt_RtlZeroMemory(void *d, SIZE_T n) { if (d && n) memset(d, 0, n); }
+static WINAPI void tt_RtlFillMemory(void *d, SIZE_T n, BYTE v) { if (d && n) memset(d, v, n); }
+static WINAPI void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n) { if (d && s && n) memmove(d, s, n); }
+static WINAPI void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n) { if (d && s && n) memmove(d, s, n); }
 static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n) { SIZE_T i = 0; while (i < n && ((const BYTE *)a)[i] == ((const BYTE *)b)[i]) i++; return i; }
-static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s) { u->Buffer = (WCHAR *)s; u->Length = (USHORT)(tt_wcslen(s) * 2); u->MaximumLength = s ? u->Length + 2 : 0; }
-static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c = __builtin_ia32_rdtsc(); return TRUE; }
-static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { (void)h; *c = __builtin_ia32_rdtsc(); return TRUE; }
+static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s) { if (!u) return; u->Buffer = (WCHAR *)s; u->Length = (USHORT)(tt_wcslen(s) * 2); u->MaximumLength = s ? u->Length + 2 : 0; }
+static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { (void)h; if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *c = __builtin_ia32_rdtsc(); return TRUE; }
+static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { (void)h; if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *c = __builtin_ia32_rdtsc(); return TRUE; }
 /* the installed memory in kB: at least what the system reports usable (tt_phys_total; Windows' installed figure is
  * the SMBIOS one, never below it); NULL fails with ERROR_INVALID_PARAMETER (bug: wrote through NULL) */
 static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb)

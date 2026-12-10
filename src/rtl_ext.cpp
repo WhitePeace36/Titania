@@ -111,8 +111,10 @@ NTSTATUS int_to_ustr(uint64_t v, ULONG base, UNICODE_STRING *s)
 static WINAPI char tt_RtlUpperChar(char c) { return (char)aup((unsigned char)c); }
 static WINAPI LONG tt_RtlCompareString(const STRING_ *a, const STRING_ *b, BOOLEAN ci)
 {
+    if (!a || !b) return a ? 1 : (b ? -1 : 0);
     USHORT n = a->Length < b->Length ? a->Length : b->Length;
     const unsigned char *x = (const unsigned char *)a->Buffer, *y = (const unsigned char *)b->Buffer;
+    if (n && (!x || !y)) return x ? 1 : (y ? -1 : 0);
     for (USHORT i = 0; i < n; i++) {
         int cx = ci ? aup(x[i]) : x[i], cy = ci ? aup(y[i]) : y[i];
         if (cx != cy) return cx - cy;
@@ -121,12 +123,15 @@ static WINAPI LONG tt_RtlCompareString(const STRING_ *a, const STRING_ *b, BOOLE
 }
 static WINAPI BOOLEAN tt_RtlEqualString(const STRING_ *a, const STRING_ *b, BOOLEAN ci)
 {
+    if (!a || !b) return a == b;
     return a->Length == b->Length && tt_RtlCompareString(a, b, ci) == 0;
 }
 /* is a a prefix of b */
 static WINAPI BOOLEAN tt_RtlPrefixString(const STRING_ *a, const STRING_ *b, BOOLEAN ci)
 {
+    if (!a || !b) return FALSE;
     if (a->Length > b->Length) return FALSE;
+    if (a->Length && (!a->Buffer || !b->Buffer)) return FALSE;
     for (USHORT i = 0; i < a->Length; i++) {
         unsigned char x = (unsigned char)a->Buffer[i], y = (unsigned char)b->Buffer[i];
         if (ci ? aup(x) != aup(y) : x != y) return FALSE;
@@ -136,37 +141,46 @@ static WINAPI BOOLEAN tt_RtlPrefixString(const STRING_ *a, const STRING_ *b, BOO
 /* copies what fits; no terminator; a NULL source empties the destination */
 static WINAPI void tt_RtlCopyString(STRING_ *dst, const STRING_ *src)
 {
+    if (!dst) return;
     if (!src) { dst->Length = 0; return; }
     USHORT n = src->Length < dst->MaximumLength ? src->Length : dst->MaximumLength;
-    memmove(dst->Buffer, src->Buffer, n);
+    if (n && (!dst->Buffer || !src->Buffer)) { dst->Length = 0; return; }
+    if (n) memmove(dst->Buffer, src->Buffer, n);
     dst->Length = n;
 }
 static WINAPI void tt_RtlUpperString(STRING_ *dst, const STRING_ *src)
 {
+    if (!dst || !src) return;
     USHORT n = src->Length < dst->MaximumLength ? src->Length : dst->MaximumLength;
+    if (n && (!dst->Buffer || !src->Buffer)) { dst->Length = 0; return; }
     for (USHORT i = 0; i < n; i++) dst->Buffer[i] = (char)aup((unsigned char)src->Buffer[i]);
     dst->Length = n;
 }
 static WINAPI NTSTATUS tt_RtlAppendStringToString(STRING_ *dst, const STRING_ *src)
 {
+    if (!dst || !src) return ST_INVALID_PARAMETER;
     if (!src->Length) return ST_SUCCESS;
     unsigned total = (unsigned)dst->Length + src->Length;
     if (total > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (!dst->Buffer || !src->Buffer) return ST_INVALID_PARAMETER;
     memmove(dst->Buffer + dst->Length, src->Buffer, src->Length);
     dst->Length = (USHORT)total;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlAppendAsciizToString(STRING_ *dst, const char *src)
 {
+    if (!dst) return ST_INVALID_PARAMETER;
     if (!src) return ST_SUCCESS;
     size_t n = strlen(src);
     if (n + dst->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
-    memmove(dst->Buffer + dst->Length, src, n);
+    if (n && !dst->Buffer) return ST_INVALID_PARAMETER;
+    if (n) memmove(dst->Buffer + dst->Length, src, n);
     dst->Length = (USHORT)(dst->Length + n);
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlInitAnsiStringEx(STRING_ *s, const char *src)
 {
+    if (!s) return ST_INVALID_PARAMETER;
     if (src) {
         size_t n = strlen(src);
         if (n > 0xFFFE) return ST_NAME_TOO_LONG;
@@ -228,7 +242,9 @@ static WINAPI LONG tt_RtlCompareUnicodeStrings(const WCHAR *a, SIZE_T la, const 
 }
 static WINAPI BOOLEAN tt_RtlPrefixUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci)
 {
+    if (!a || !b) return FALSE;
     if (a->Length > b->Length) return FALSE;
+    if (a->Length >= 2 && (!a->Buffer || !b->Buffer)) return FALSE;
     for (USHORT i = 0; i < a->Length / 2; i++) {
         WCHAR x = a->Buffer[i], y = b->Buffer[i];
         if (x != y && (!ci || tt_upcase16_hot(x) != tt_upcase16_hot(y))) return FALSE;
@@ -237,6 +253,7 @@ static WINAPI BOOLEAN tt_RtlPrefixUnicodeString(const UNICODE_STRING *a, const U
 }
 static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR *src)
 {
+    if (!s) return ST_INVALID_PARAMETER;
     if (src) {
         size_t n = tt_wcslen(src) * 2;
         if (n > 0xFFFC) return ST_NAME_TOO_LONG;
@@ -268,8 +285,9 @@ static WINAPI void tt_RtlEraseUnicodeString(UNICODE_STRING *s)
  * last not in set; *pos: byte offset just past a forward match, of a backward match */
 static WINAPI NTSTATUS tt_RtlFindCharInUnicodeString(ULONG flags, const UNICODE_STRING *main, const UNICODE_STRING *set, USHORT *pos)
 {
-    if (flags > 3) return ST_INVALID_PARAMETER;
+    if (flags > 3 || !main || !set || !pos) return ST_INVALID_PARAMETER;
     int n = main->Length / 2, m = set->Length / 2;
+    if ((n > 0 && !main->Buffer) || (m > 0 && !set->Buffer)) { *pos = 0; return ST_INVALID_PARAMETER; }
     bool want = !(flags & 2), back = flags & 1;
     auto in_set = [&](WCHAR c) { for (int j = 0; j < m; j++) if (set->Buffer[j] == c) return true; return false; };
     for (int k = 0; k < n; k++) {
@@ -281,7 +299,9 @@ static WINAPI NTSTATUS tt_RtlFindCharInUnicodeString(ULONG flags, const UNICODE_
 }
 static WINAPI BOOLEAN tt_RtlEqualComputerName(const UNICODE_STRING *a, const UNICODE_STRING *b)
 {
+    if (!a || !b) return FALSE;
     if (a->Length != b->Length) return FALSE;
+    if (a->Length >= 2 && (!a->Buffer || !b->Buffer)) return FALSE;
     for (USHORT i = 0; i < a->Length / 2; i++) if (a->Buffer[i] != b->Buffer[i] && tt_upcase16_hot(a->Buffer[i]) != tt_upcase16_hot(b->Buffer[i])) return FALSE;
     return TRUE;
 }
