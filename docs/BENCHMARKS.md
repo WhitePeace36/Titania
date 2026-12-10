@@ -7,6 +7,25 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-10: C runtime classification, environment, strftime (587)
+
+ucrtbase exports called through pointers, x64, ns per call, main and the new binary alternated on a loaded host (load
+8-12), so the minimum of 3-5 runs of 7 rounds each. is*/_isctype read the locale's table through one pointer;
+getenv searches the CRT's own table instead of converting the process's; strftime formats its numbers
+itself instead of through snprintf. `_Strftime` with a caller's block costs more: it reads the block's 43 wide strings
+as the UCRT does (main read the narrow half, which a caller may leave NULL). qsort now makes Windows' comparisons
+(equal elements come out in its order).
+
+| Call | main | now |
+|---|---|---|
+| isalpha / isspace | 5.8 / 5.4 | 4.1 / 3.6 |
+| _isctype | 18.5 | 3.8 |
+| getenv, last variable / not there | 196 / 171 | 53 / 51 |
+| strftime "%Y-%m-%d %H:%M:%S" | 405 | 158 |
+| _Strftime "%x" with a caller's block | 181 | 292 |
+| qsort, 100000 int, per element | 100 | 87 |
+| _beginthreadex + join + close | 83000 | 74000 |
+
 ## 2026-12-10: overlapped results, pipe handles, HEAP_NO_SERIALIZE (584)
 
 `tests/bench.c` on the 14-core host under load, two cores, median of 5 alternating runs (main 3f951545 / branch),

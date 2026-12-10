@@ -156,6 +156,16 @@ static void test_locale(void)
 
 
 /* ---- C99 math variants, inttypes, _s functions, aligned offsets, conio pushback (src/crt_c99.cpp) ---- */
+/* an export msvcrt.dll has on i386 only: NULL on x64, where it must be absent */
+static void *crt386(const char *n)
+{
+#ifdef _WIN64
+    if (GetProcAddress(LoadLibraryA("msvcrt.dll"), n)) { printf("FAIL: x64 msvcrt.dll exports %s\n", n); fails++; }
+    return NULL;
+#else
+    return crt(n);
+#endif
+}
 static void *ucrt(const char *n)
 {
     HMODULE m = GetModuleHandleA("ucrtbase.dll"); if (!m) m = LoadLibraryA("ucrtbase.dll");
@@ -1105,24 +1115,25 @@ static void test_textmode(void)
 /* msvcrt.dll's data and the i386 __p__ accessors: program path, Windows version, classification tables */
 static void test_crt_data(void)
 {
-    char **(*p_pgmptr)(void) = crt("__p__pgmptr");
-    wchar_t **(*p_wpgmptr)(void) = crt("__p__wpgmptr");
+    char **(*p_pgmptr)(void) = crt386("__p__pgmptr");
+    wchar_t **(*p_wpgmptr)(void) = crt386("__p__wpgmptr");
     int (*get_pgmptr)(char **) = crt("_get_pgmptr");
     int (*get_wpgmptr)(wchar_t **) = crt("_get_wpgmptr");
     unsigned *winver = crt("_winver"), *winmajor = crt("_winmajor"), *osver = crt("_osver");
-    unsigned *(*p_winver)(void) = crt("__p__winver");
+    unsigned *(*p_winver)(void) = crt386("__p__winver");
     int (*get_winver)(unsigned *) = crt("_get_winver");
     int (*get_osplatform)(unsigned *) = crt("_get_osplatform");
-    char ***(*p_initenv)(void) = crt("__p___initenv");
-    wchar_t ***(*p_winitenv)(void) = crt("__p___winitenv");
-    int *(*p_mb_cur_max)(void) = crt("__p___mb_cur_max");
-    unsigned short **(*p_pctype)(void) = crt("__p__pctype");
+    char ***(*p_initenv)(void) = crt386("__p___initenv");
+    wchar_t ***(*p_winitenv)(void) = crt386("__p___winitenv");
+    int *(*p_mb_cur_max)(void) = crt386("__p___mb_cur_max");
+    unsigned short **(*p_pctype)(void) = crt386("__p__pctype");
     unsigned short **pwctype = crt("_pwctype");
-    if (!p_pgmptr || !p_wpgmptr || !get_pgmptr || !get_wpgmptr || !winver || !winmajor || !osver || !p_winver || !get_winver ||
-        !get_osplatform || !p_initenv || !p_winitenv || !p_mb_cur_max || !p_pctype || !pwctype) return;
+    unsigned short **pctype = crt("_pctype");
+    char ***initenv = crt("__initenv"); wchar_t ***winitenv = crt("__winitenv");
+    if (!get_pgmptr || !get_wpgmptr || !winver || !winmajor || !osver || !get_winver || !get_osplatform || !pwctype || !pctype || !initenv || !winitenv) return;
     char *pg = NULL; wchar_t *wpg = NULL; unsigned v = 0;
-    CHECK(get_pgmptr(&pg) == 0 && pg && pg == *p_pgmptr() && strlen(pg) > 10 && !_stricmp(pg + strlen(pg) - 10, "crtext.exe") && pg[1] == ':');
-    CHECK(get_wpgmptr(&wpg) == 0 && wpg && wpg == *p_wpgmptr() && !_wcsicmp(wpg + wcslen(wpg) - 10, L"crtext.exe"));
+    CHECK(get_pgmptr(&pg) == 0 && pg && (!p_pgmptr || pg == *p_pgmptr()) && strlen(pg) > 10 && !_stricmp(pg + strlen(pg) - 10, "crtext.exe") && pg[1] == ':');
+    CHECK(get_wpgmptr(&wpg) == 0 && wpg && (!p_wpgmptr || wpg == *p_wpgmptr()) && !_wcsicmp(wpg + wcslen(wpg) - 10, L"crtext.exe"));
     errno = 0;
     CHECK(get_pgmptr(NULL) == EINVAL && errno == EINVAL);
     errno = 0;
@@ -1130,14 +1141,16 @@ static void test_crt_data(void)
     OSVERSIONINFOW ov = { sizeof ov };
     GetVersionExW(&ov);
     CHECK(*winmajor == ov.dwMajorVersion && *winver == (ov.dwMajorVersion << 8 | ov.dwMinorVersion) && *osver == ov.dwBuildNumber);
-    CHECK(p_winver() == winver && get_winver(&v) == 0 && v == *winver && get_osplatform(&v) == 0 && v == 2);
+    CHECK((!p_winver || p_winver() == winver) && get_winver(&v) == 0 && v == *winver && get_osplatform(&v) == 0 && v == 2);
     errno = 0;
     CHECK(get_winver(NULL) == EINVAL && errno == EINVAL);
-    CHECK(*p_initenv() && (*p_initenv())[0] && *p_winitenv() && (*p_winitenv())[0]);
-    CHECK(*p_mb_cur_max() == 1);
-    CHECK(((*p_pctype())['A'] & _UPPER) && ((*p_pctype())['z'] & _LOWER) && ((*p_pctype())['5'] & _DIGIT) && !(*p_pctype())[0xE9]);
+    CHECK(*initenv && (*initenv)[0] && *winitenv && (*winitenv)[0]);
+    CHECK((!p_initenv || p_initenv() == initenv) && (!p_winitenv || p_winitenv() == winitenv));
+    CHECK(!p_mb_cur_max || *p_mb_cur_max() == 1);
+    CHECK(!p_pctype || *p_pctype() == *pctype);
+    CHECK(((*pctype)['A'] & _UPPER) && ((*pctype)['z'] & _LOWER) && ((*pctype)['5'] & _DIGIT) && !(*pctype)[0xE9]);
     CHECK((*pwctype)[0xE9] == 0x102 && (*pwctype)[0xC9] == 0x101 && (*pwctype)[0xD7] == _PUNCT &&
-          (*pwctype)[0x85] == _CONTROL && (*pwctype)[0xA0] == _SPACE && (*pwctype)['a'] == (*p_pctype())['a']);
+          (*pwctype)[0x85] == _CONTROL && (*pwctype)[0xA0] == _SPACE && (*pwctype)['a'] == (*pctype)['a']);
 }
 
 /* ---- the multibyte code page and the _mbs/_mbc/_ismb functions (src/msvcrt_mbcs.cpp) ---- */
@@ -1147,7 +1160,7 @@ static void __cdecl count_ip(const wchar_t *e, const wchar_t *f, const wchar_t *
 typedef unsigned char uc;
 static void test_mbcs(void)
 {
-    MBF(int, _setmbcp, (int)); MBF(int, _getmbcp, (void)); MBF(uc *, __p__mbctype, (void));
+    MBF(int, _setmbcp, (int)); MBF(int, _getmbcp, (void)); uc *(__cdecl *__p__mbctype)(void) = (uc *(__cdecl *)(void))crt386("__p__mbctype");
     MBF(int, _ismbblead, (unsigned)); MBF(int, _ismbbtrail, (unsigned)); MBF(int, _ismbbkana, (unsigned));
     MBF(int, _ismbslead, (const uc *, const uc *)); MBF(int, _ismbstrail, (const uc *, const uc *));
     MBF(int, _mbbtype, (uc, int)); MBF(int, _mbsbtype, (const uc *, size_t));
@@ -1170,7 +1183,7 @@ static void test_mbcs(void)
     MBF(int, _ismbcl1, (unsigned)); MBF(int, isleadbyte, (int));
     MBF(void *, _set_invalid_parameter_handler, (void *)); MBF(void, free, (void *));
     uc *mbctype = (uc *)crt("_mbctype");
-    if (!_setmbcp || !_getmbcp || !__p__mbctype || !_ismbblead || !_ismbbtrail || !_ismbbkana || !_ismbslead || !_ismbstrail || !_mbbtype || !_mbsbtype ||
+    if (!_setmbcp || !_getmbcp || !_ismbblead || !_ismbbtrail || !_ismbbkana || !_ismbslead || !_ismbstrail || !_mbbtype || !_mbsbtype ||
         !_mbsinc || !_mbsninc || !_mbsdec || !_mbsnextc || !_mbclen || !_mbccpy_s || !_mbslen || !_mbsnlen || !_mbsnbcnt || !_mbsnccnt || !_mbscmp ||
         !_mbsicmp || !_mbsncmp || !_mbsnbcmp || !_mbsnbicmp || !_mbschr || !_mbsrchr || !_mbsstr || !_mbsspn || !_mbscspn || !_mbspbrk || !_mbstok ||
         !_mbstok_s || !_mbscpy_s || !_mbscat_s || !_mbsnbcpy_s || !_mbsnbcpy || !_mbsncpy || !_mbsnbcat || !_mbsdup || !_mbsupr || !_mbslwr || !_mbsupr_s ||
@@ -1182,7 +1195,7 @@ static void test_mbcs(void)
     uc b[16];
 
     /* the page: the ANSI page at startup (UTF-8, no lead bytes); a DBCS page fills _mbctype */
-    CHECK(prev == (int)GetACP() && __p__mbctype() == mbctype && !_ismbblead(0x82) && !(mbctype[0x83] & 0x04));
+    CHECK(prev == (int)GetACP() && (!__p__mbctype || __p__mbctype() == mbctype) && !_ismbblead(0x82) && !(mbctype[0x83] & 0x04));
     CHECK(_setmbcp(932) == 0 && _getmbcp() == 932 && (mbctype[0x83] & 0x04) && (mbctype[0x41] & 0x08) && !(mbctype[0x81] & 0x04));
     CHECK(_ismbblead(0x82) && _ismbblead(0xfc) && !_ismbblead(0xa0) && _ismbbtrail(0x40) && !_ismbbtrail(0x7f) && _ismbbkana(0xb1) && !_ismbbkana(0x41));
     errno = 0; ip_calls = 0;
@@ -1685,8 +1698,9 @@ static int test_tz_child(void)
         errno = 0;
         CHECK(wtol_ && wtol_(L"\x00a0 42", NULL, 10) == 42 && errno == 0);
     }
-    int32_t *(__cdecl *p_dstbias)(void) = (int32_t *(__cdecl *)(void))crt("__p__dstbias");
-    CHECK(p_dstbias && p_dstbias() == (int32_t *)bias);          /* exported like __p__timezone (bug: missing) */
+    int32_t *(__cdecl *p_dstbias)(void) = (int32_t *(__cdecl *)(void))crt386("__p__dstbias");
+    CHECK(!p_dstbias || p_dstbias() == (int32_t *)bias);
+    CHECK(!GetProcAddress(LoadLibraryA("ucrtbase.dll"), "__p__dstbias"));   /* the UCRT has none */
     /* before the first _tzset: the CRT's built-in Pacific defaults (msvcrt.dll and the UCRT) */
     CHECK(*tzp == 28800 && *dl == 1 && *bias == -3600 && !strcmp(names[0], "PST") && !strcmp(names[1], "PDT"));
     /* the host's TZ is not part of the Windows environment (bug: "Europe/Berlin" read as zone "Eur" at UTC+0) */
@@ -2116,17 +2130,17 @@ static void test_wide_ints(void)
         CHECK(isd('0') == 4 && isd(0xff16) == 4 && isd(0x0660) == 4 && isd(0x0ce6) == 4 && isd(0x0e59) == 4 && !isd('a') && isd(0x00b9) == 4 && isd(0x00b2) == 4 && !isd(0x4e00));   /* superscripts are digits (GetStringTypeW) */
         CHECK(!isa(0x0660) && !isa(0xff16) && isan(0x0660) && isa(0x0627));   /* ARABIC-INDIC DIGIT ZERO vs ARABIC LETTER ALEF */
         CHECK(iss(0x00a0) && iss(0x2007) && iss(0x202f) && iss(0x3000) && iss(0x2028) && !iss(0x200b) && !iss('x'));
-        CHECK(isb(0x00a0) && isb(0x3000) && !isb(0x2028));
-        /* the CRT's mask is GetStringTypeW's C1 bits (bugs: no-break spaces were punctuation too, U+0085 no space,
+        CHECK(!isb(0x00a0) && isb(0x3000) && !isb(0x2028));   /* fewer blanks than GetStringTypeW (Wine's ucrtbase test) */
+        /* the CRT's mask is GetStringTypeW's C1 bits but for the blanks (bugs: no-break spaces were punctuation too, U+0085 no space,
          * U+FF10 no hex digit) */
         int (__cdecl *isct)(wint_t, int) = (int (__cdecl *)(wint_t, int))crt("iswctype");
-        CHECK(isct(0x00a0, 0x1ff) == 0x48 && isct(0x2007, 0x1ff) == 0x48 && isct(0x202f, 0x1ff) == 0x48);
+        CHECK(isct(0x00a0, 0x1ff) == 0x08 && isct(0x2007, 0x1ff) == 0x08 && isct(0x202f, 0x1ff) == 0x08 && isct(0x3000, 0x1ff) == 0x48);
         CHECK(isct(0x0085, 0x1ff) == 0x28 && isct(0xff10, 0x80) == 0x80 && isct(0xff19, 0x84) == 0x84);
         static const WCHAR probe[] = { 0x00a0, 0x2007, 0x202f, 0x0085, 0xff10, 0xff21, 0x00b2, 0x00b9, 0x0660, 0x0e59, 0x20ac, 0x2014,
                                        0x3000, 0x2028, 0x00d7, 0x01c5, 0x0300, 0x4e00, 0xfeff, 0x00ad };
         for (size_t i = 0; i < sizeof probe / sizeof *probe; i++) {
             WORD t = 0; GetStringTypeW(CT_CTYPE1, &probe[i], 1, &t);
-            if (isct(probe[i], 0x1ff) != (t & 0x1ff)) { printf("FAIL iswctype(%04x) %#x, GetStringTypeW %#x\n", probe[i], isct(probe[i], 0x1ff), t); fails++; }
+            if (isct(probe[i], 0x1bf) != (t & 0x1bf)) { printf("FAIL iswctype(%04x) %#x, GetStringTypeW %#x\n", probe[i], isct(probe[i], 0x1ff), t); fails++; }
         }
     }
     /* narrow atoi/atol: the same split */
@@ -3230,9 +3244,8 @@ int main(int argc, char **argv)
         CHECK(_putenv("CRTEXT_ENV_A=gamma") == 0);
         const char *a3 = getenv("CRTEXT_ENV_A");
         CHECK(a3 && !strcmp(a3, "gamma") && !strcmp(b, "beta") && !wcscmp(wb, L"beta"));
-        /* bug: A->B->A kept a second copy of A, and a variable changed in a loop grew without bound:
-           an earlier equal value is reused, only the newest values of a name stay */
-        CHECK(_putenv("CRTEXT_ENV_A=alpha") == 0 && getenv("CRTEXT_ENV_A") == a);
+        /* bug: a variable changed in a loop grew without bound: only the newest replaced entries stay */
+        CHECK(_putenv("CRTEXT_ENV_A=alpha") == 0 && !strcmp(getenv("CRTEXT_ENV_A"), "alpha"));
         char setv[64];
         const char *prev = NULL, *cur = NULL;
         for (int i = 0; i < 200; i++) {
@@ -3241,7 +3254,7 @@ int main(int argc, char **argv)
             CHECK(cur && !strcmp(cur, setv + 13));
         }
         CHECK(prev && !strcmp(prev, "v198") && !strcmp(cur, "v199"));   /* the latest results are still valid */
-        CHECK(_putenv("CRTEXT_ENV_A=v198") == 0 && getenv("CRTEXT_ENV_A") == prev);
+        CHECK(_putenv("CRTEXT_ENV_A=v198") == 0 && !strcmp(getenv("CRTEXT_ENV_A"), "v198"));
         CHECK(_putenv("CRTEXT_ENV_A=") == 0 && getenv("CRTEXT_ENV_A") == NULL && _wgetenv(L"CRTEXT_ENV_A") == NULL);
         CHECK(getenv("CRTEXT_ENV_NONE") == NULL);
         _putenv("CRTEXT_ENV_B=");
@@ -3436,10 +3449,12 @@ int main(int argc, char **argv)
             CHECK(a.und == NULL && b.und == NULL && t.und == NULL);                           /* the names are gone */
             CHECK(ti_cmp(&a.und, &a2.und) == 0 && ti_cmp(&a.und, &a.und) == 0 && ti_cmp(&a.und, &b.und) != 0);
 #ifdef _WIN64
-            unsigned long long h = 0xcbf29ce484222325ull; for (const char *c = a.name + 1; *c; c++) { h ^= (unsigned char)*c; h *= 0x100000001b3ull; }
+            unsigned long long h = 0xcbf29ce484222325ull; for (const char *c = a.name + 1; *c; c++) { h ^= (unsigned char)*c; h *= 0x100000001b3ull; } h ^= h >> 32;
 #else
             unsigned h = 0x811c9dc5u; for (const char *c = a.name + 1; *c; c++) { h ^= (unsigned char)*c; h *= 0x01000193u; }
 #endif
+            struct ti hashed = { NULL, NULL, { 1, 1 } };   /* FNV-1a without the first character, folded on x64 (Wine's ucrtbase test) */
+            CHECK(ti_hash(&hashed.und) == (size_t)(sizeof(void *) == 8 ? 0xaf63bc4c29620a60ull : 0x40c5b8cull));
             CHECK(ti_hash(&a.und) == (size_t)h && ti_hash(&a.und) == ti_hash(&a2.und) && ti_hash(&a.und) != ti_hash(&b.und));
             char ub[64], tiny[6];
             CHECK(undname(ub, ".?AVFoo@ns@@", sizeof ub, NULL, NULL, 0) == ub && !strcmp(ub, "class ns::Foo"));

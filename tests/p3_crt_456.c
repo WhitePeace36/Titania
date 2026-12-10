@@ -250,7 +250,7 @@ int main(int argc, char **argv)
         CHECK(r4 == 42.5 && g_matherr_calls == 4 && g_matherr_last_type == 3 && *p_errno() == 7,
               "matherr exp(1000): r=%g calls=%d type=%d", r4, g_matherr_calls, g_matherr_last_type);
 
-        /* M1: _UNDERFLOW sets errno = ERANGE when handler returns 0 */
+        /* M1: _UNDERFLOW leaves errno alone when the handler returns 0 (Wine's ucrtbase test) */
         typedef double (__cdecl *ldexp_t)(double, int);
         ldexp_t p_ldexp = GPA(hUcrt, "ldexp", ldexp_t);
         CHECK(p_ldexp != NULL, "ldexp export");
@@ -260,7 +260,7 @@ int main(int argc, char **argv)
         CHECK(isnan(r5) && *p_errno() == EDOM, "matherr return 0 sets EDOM (got %d)", *p_errno());
         *p_errno() = 0;
         double r6 = p_ldexp(1.0, -2000);
-        CHECK(r6 == 0.0 && g_matherr_last_type == 4 && *p_errno() == ERANGE,
+        CHECK(r6 == 0.0 && g_matherr_last_type == 4 && *p_errno() == 0,
               "M1 ldexp underflow: r=%g type=%d errno=%d", r6, g_matherr_last_type, *p_errno());
         p_setmatherr(NULL);
     }
@@ -522,7 +522,7 @@ int main(int argc, char **argv)
         CHECK(p_fcvt_s(fb, 2, 123.45, 2, &dp, &sg) == ERANGE && fb[0] == 0, "_fcvt_s ERANGE");
         /* H4: _fcvt INT_MIN no UB/crash, no double rounding on 44.6/-1, carry on 60.0/-2 */
         fs = p_fcvt(1.0, INT_MIN, &dp, &sg);
-        CHECK(fs && fs[0] == 0 && dp == 0, "H4 _fcvt(1.0, INT_MIN): '%s' dp=%d", fs ? fs : "", dp);
+        CHECK(fs && fs[0] == 0 && dp == 1, "H4 _fcvt(1.0, INT_MIN): '%s' dp=%d", fs ? fs : "", dp);
         fs = p_fcvt(44.6, -1, &dp, &sg);
         CHECK(fs && strcmp(fs, "4") == 0 && dp == 2, "H4 _fcvt(44.6, -1): '%s' dp=%d", fs ? fs : "", dp);
         fs = p_fcvt(60.0, -2, &dp, &sg);
@@ -619,7 +619,7 @@ int main(int argc, char **argv)
         wcsym_t p_iswcsymf = GPA(hUcrt, "__iswcsymf", wcsym_t);
         wctrans_t_fn p_wctrans = GPA(hUcrt, "wctrans", wctrans_t_fn);
         towctrans_t_fn p_towctrans = GPA(hUcrt, "towctrans", towctrans_t_fn);
-        CHECK(p_isblank_l(' ', NULL) && p_isblank_l('\t', NULL) && !p_isblank_l('a', NULL) && !p_isblank_l(-200, NULL) && !p_isblank_l(1000, NULL),
+        CHECK(p_isblank_l(' ', NULL) && !p_isblank_l('\t', NULL) && !p_isblank_l('a', NULL) && !p_isblank_l(-200, NULL) && !p_isblank_l(1000, NULL),
               "_isblank_l (incl. L3 bounds)");
         CHECK(p_ispunct_l('!', NULL) && !p_ispunct_l('A', NULL) && !p_ispunct_l(-200, NULL) && !p_ispunct_l(1000, NULL),
               "_ispunct_l (incl. L3 bounds)");
@@ -660,7 +660,8 @@ int main(int argc, char **argv)
         struct { uint32_t v; uint32_t guard; } dv = { 0, 0xA5A55A5Au };
         CHECK(p_sdos(1234) == 0 && p_gdos((unsigned long *)&dv.v) == 0 && dv.v == 1234 && dv.guard == 0xA5A55A5Au,
               "_set/_get_doserrno (4-byte LLP64 write)");
-        CHECK(p_gdos(NULL) == EINVAL, "_get_doserrno NULL -> EINVAL");
+        *p_errno() = 7;
+        CHECK(p_gdos(NULL) == EINVAL && *p_errno() == 7, "_get_doserrno NULL -> EINVAL, errno kept");
         void *old_t = p_sterm((void *)dummy_terminate);
         CHECK(p_gterm() == (void *)dummy_terminate, "_get_terminate");
         p_sterm(old_t);

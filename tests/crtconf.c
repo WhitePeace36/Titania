@@ -11,6 +11,7 @@
 #include <float.h>
 #include <fpieee.h>
 #include <math.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <winternl.h>
 #include <fcntl.h>
@@ -723,7 +724,7 @@ static void test_env(void)
 {
     char ***penv = (void *)crt("_environ");
     WCHAR ***pwenv = (void *)crt("_wenviron");
-    char ***(__cdecl *initenv)(void) = (void *)crt("__p___initenv");
+    char ***initenv = (void *)crt("__initenv");
     int (__cdecl *ms_putenv)(const char *) = (void *)crt("_putenv");
     int (__cdecl *ms_wputenv)(const WCHAR *) = (void *)crt("_wputenv");
     char *(__cdecl *ms_getenv)(const char *) = (void *)crt("getenv");
@@ -738,14 +739,14 @@ static void test_env(void)
     char buf[32], *first, *second, *dup; WCHAR wbuf[8]; size_t len;
     void *old = set_handler(count_invalid);
 
-    CHECK(*penv != NULL && *initenv() != NULL);
+    CHECK(*penv != NULL && *initenv != NULL);
     CHECK(ms_putenv("tt587_cat=") == 0);                        /* deleting what is not there */
     CHECK(ms_putenv("=") == -1 && ms_putenv("=dog") == -1 && ms_putenv("nodog") == -1);
     ip_calls = 0; errno = 0;
     CHECK(ms_putenv(NULL) == -1 && ms_wputenv(NULL) == -1 && ip_calls == 2 && errno == EINVAL);   /* bug: strchr(NULL) */
     unsigned n = env_count(*penv);
-    CHECK(ms_putenv("tt587_cat=mew") == 0 && *initenv() != *penv);   /* the first change copies the table */
-    CHECK(env_count(*initenv()) <= n);                          /* and leaves the initial one alone */
+    CHECK(ms_putenv("tt587_cat=mew") == 0 && *initenv != *penv);   /* the first change copies the table */
+    CHECK(env_count(*initenv) <= n);                          /* and leaves the initial one alone */
     CHECK(env_count(*penv) == n + 1 && !strcmp((*penv)[n], "tt587_cat=mew"));
     first = (*penv)[n];
     CHECK(ms_getenv("TT587_CAT") == first + 10);                /* a pointer into the entry, name case-insensitive */
@@ -785,6 +786,12 @@ static void test_env(void)
     CHECK(ms_wputenv_s(L"tt587_w", L"1") == 0 && ms_getenv("tt587_w") && !strcmp(ms_getenv("tt587_w"), "1"));
     CHECK(ms_putenv("tt587_w=2") == 0 && !wcscmp(ms_wgetenv(L"tt587_w"), L"2"));
     CHECK(ms_putenv("tt587_w=") == 0 && ms_wgetenv(L"tt587_w") == NULL && env_count(*penv) == n);
+    /* the drive entries ("=C:=C:\\dir") stay out of both tables; names compare without case beyond ASCII too */
+    for (unsigned i = 0; (*penv)[i]; i++) CHECK((*penv)[i][0] != '=');
+    for (unsigned i = 0; (*pwenv)[i]; i++) CHECK((*pwenv)[i][0] != '=');
+    CHECK(WideCharToMultiByte(CP_ACP, 0, L"TT587_\xc4", -1, buf, sizeof buf, NULL, NULL) > 0);
+    CHECK(ms_wputenv(L"tt587_\xe4=u") == 0 && ms_getenv(buf) && !strcmp(ms_getenv(buf), "u"));
+    CHECK(ms_wputenv(L"tt587_\xe4=") == 0 && env_count(*penv) == n);
     set_handler(old);
 }
 /* _strnset_s/_wcsnset_s fill while they look for the terminator (bug: nothing was filled when it was missing) */
@@ -837,6 +844,33 @@ static void test_strftime_ranges(void)
     CHECK(u(b, sizeof b, "%S", &t) == 2 && !strcmp(b, "60"));          /* the UCRT knows the leap second */
     ip_calls = 0;
     CHECK(ms(b, sizeof b, "%S", &t) == 0 && ip_calls == 1);             /* msvcrt.dll does not */
+    /* every conversion needs the struct (bug: %%, %n and %t read through NULL); without one it is not looked at */
+    static const char *const no_tm[] = { "%%", "%n", "%t", "%Y" };
+    for (unsigned i = 0; i < 4; i++) {
+        ip_calls = 0; errno = 0; b[0] = 'x';
+        CHECK(u(b, sizeof b, no_tm[i], NULL) == 0 && ip_calls == 1 && errno == EINVAL && !b[0]);
+        ip_calls = 0; b[0] = 'x';
+        CHECK(ms(b, sizeof b, no_tm[i], NULL) == 0 && ip_calls == 1 && !b[0]);
+    }
+    CHECK(u(b, sizeof b, "copy", NULL) == 4 && !strcmp(b, "copy"));
+    ip_calls = 0; errno = 0;
+    CHECK(u(NULL, 4, "%Y", &t) == 0 && u(b, 0, "%Y", &t) == 0 && u(b, 4, NULL, &t) == 0 && ip_calls == 3 && errno == EINVAL);
+    ip_calls = 0; errno = 0;
+    CHECK(ms(NULL, 4, "%Y", &t) == 0 && ip_calls == 0 && errno == EINVAL);
+    errno = 0; b[0] = 'x';
+    CHECK(u(b, 4, "%Y", &t) == 0 && errno == ERANGE && !b[0]);
+    {   /* hostile fields */
+        struct tm w = { 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff };
+        static const char *const all[] = { "%Y", "%y", "%C", "%V", "%G", "%g", "%U", "%W", "%c", "%x", "%X", "%D", "%F", "%T", "%R", "%r", "%h", "%e" };
+        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == 1); }
+        for (int *p = (int *)&w; p < (int *)&w + 9; p++) *p = (int)0x80000000;
+        for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == 1); }
+    }
+    {   /* a result over 4 KB */
+        static char fmt[6001], big[6001];
+        memset(fmt, 'a', 6000);
+        CHECK(u(big, sizeof big, fmt, &t) == 6000 && !strcmp(big, fmt));
+    }
     t.tm_sec = 5; t.tm_year = -1;
     ip_calls = 0;
     CHECK(ms(b, sizeof b, "%y", &t) == 0 && ip_calls == 1 && u(b, sizeof b, "%y", &t) == 2 && !strcmp(b, "99"));
@@ -847,12 +881,22 @@ static void test_strftime_ranges(void)
     td.w[0 + 4] = L"D5"; td.w[7 + 4] = L"Day5"; td.w[14] = L"M1"; td.w[26] = L"Mon1"; td.w[38] = L"TAM"; td.w[39] = L"TPM";
     td.w[40] = L"dd|ddd|MMM|yy"; td.w[41] = L"dddd MMMM yyyy"; td.w[42] = L"hhh:mm:s tt t 'x''y'";
     CHECK(uS(b, sizeof b, "%x", &t, &td) && !strcmp(b, "02|D5|M1|03"));
+    CHECK(uS(b, sizeof b, "%r", &t, &td) && !strcmp(b, "h02:04:5 TPM T xy"));   /* the block's pictures, also under the "C" locale */
     CHECK(uS(b, sizeof b, "%#x", &t, &td) && !strcmp(b, "Day5 Mon1 2003"));
     CHECK(uS(b, sizeof b, "%X", &t, &td) && !strcmp(b, "h02:04:5 TPM T xy"));
     CHECK(uS(b, sizeof b, "%a %A %b %B %p", &t, &td) && !strcmp(b, "D5 Day5 M1 Mon1 TPM"));
     uset(uold); mset(mold);
 }
 
+static DWORD WINAPI own_locale_thread(void *um)
+{
+    int (__cdecl *uconf)(int) = (void *)GetProcAddress(um, "_configthreadlocale");
+    char *(__cdecl *usetlocale)(int, const char *) = (void *)GetProcAddress(um, "setlocale");
+    int (__cdecl *ualpha)(int) = (void *)GetProcAddress(um, "isalpha");
+    uconf(_ENABLE_PER_THREAD_LOCALE);
+    usetlocale(LC_ALL, "C");
+    return !ualpha(0xE4) && ualpha('a');
+}
 /* _isctype reads the locale's table and, like the is* functions, takes any int (bug: values past the table were
  * read from the host's ctype table; UTF-8 lead bytes had no _LEADBYTE) */
 static void test_ctype_ranges(void)
@@ -874,6 +918,203 @@ static void test_ctype_ranges(void)
         usetlocale(LC_ALL, "C");
     } else CHECK(!"setlocale(.utf8)");
     CHECK(!isct(0xC2, ~0));
+    /* the is* functions read the locale's table as well, also in a thread with a locale of its own */
+    int (__cdecl *uconf)(int) = (void *)GetProcAddress(um, "_configthreadlocale");
+    int (__cdecl *ualpha_l)(int, _locale_t) = (void *)GetProcAddress(um, "_isalpha_l");
+    _locale_t (__cdecl *ucreate)(int, const char *) = (void *)GetProcAddress(um, "_create_locale");
+    void (__cdecl *ufree)(_locale_t) = (void *)GetProcAddress(um, "_free_locale");
+    if (!uconf || !ualpha_l || !ucreate || !ufree) { CHECK(!"ucrtbase locale"); return; }
+    CHECK(!ualpha(0xE4));
+    _locale_t de = ucreate(LC_ALL, "German_Germany.1252");
+    CHECK(de && ualpha_l(0xE4, de) && !ualpha_l(-28, de) && !ualpha_l(0xE4, NULL));
+    if (usetlocale(LC_ALL, "German_Germany.1252")) {
+        CHECK(ualpha(0xE4) && isct(0xE4, _ALPHA) && !ualpha(-28) && !ualpha(0x80) && ualpha('z') && !ualpha('1'));
+        HANDLE th = CreateThread(NULL, 0, own_locale_thread, (void *)(uintptr_t)um, 0, NULL);
+        DWORD ok = 0;
+        CHECK(th && WaitForSingleObject(th, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &ok) && ok == 1);
+        CHECK(ualpha(0xE4));
+        usetlocale(LC_ALL, "C");
+    }
+    CHECK(!ualpha(0xE4));
+    if (de) ufree(de);
+}
+/* parameters the CRT validates: the invalid-parameter handler, then errno */
+static void test_invalid_params(void)
+{
+    void *(__cdecl *set_handler)(void *) = (void *)crt("_set_invalid_parameter_handler");
+    int (__cdecl *get_errno)(int *) = (void *)crt("_get_errno");
+    int (__cdecl *get_tz)(void *) = (void *)crt("_get_timezone"), (__cdecl *get_dl)(void *) = (void *)crt("_get_daylight"), (__cdecl *get_bias)(void *) = (void *)crt("_get_dstbias");
+    int (__cdecl *get_name)(size_t *, char *, size_t, int) = (void *)crt("_get_tzname");
+    int (__cdecl *strdate_s)(char *, size_t) = (void *)crt("_strdate_s");
+    int (__cdecl *asctime_s_)(char *, size_t, const struct tm *) = (void *)crt("asctime_s");
+    int (__cdecl *ctime_s_)(char *, size_t, const void *) = (void *)crt("_ctime64_s");
+    int (__cdecl *lt_s)(struct tm *, const void *) = (void *)crt("_localtime64_s");
+    int (__cdecl *makepath_s)(char *, size_t, const char *, const char *, const char *, const char *) = (void *)crt("_makepath_s");
+    void *old = set_handler(count_invalid);
+    char b[32]; struct tm t; long long zero = 0, neg = -43201;
+    #define INVALID(call, ret, e) do { ip_calls = 0; errno = 0; CHECK((call) == (ret) && ip_calls == 1 && errno == (e)); } while (0)
+    ip_calls = 0; errno = 7;
+    CHECK(get_errno(NULL) == EINVAL && ip_calls == 1 && errno == 7);   /* errno is kept */
+    INVALID(get_tz(NULL), EINVAL, EINVAL); INVALID(get_dl(NULL), EINVAL, EINVAL); INVALID(get_bias(NULL), EINVAL, EINVAL);
+    size_t len;
+    INVALID(get_name(NULL, b, sizeof b, 0), EINVAL, EINVAL); INVALID(get_name(&len, NULL, 4, 0), EINVAL, EINVAL); INVALID(get_name(&len, b, sizeof b, 2), EINVAL, EINVAL);
+    INVALID(strdate_s(NULL, 9), EINVAL, EINVAL); INVALID(strdate_s(b, 8), ERANGE, ERANGE);
+    INVALID(asctime_s_(NULL, 26, &t), EINVAL, EINVAL); INVALID(asctime_s_(b, 25, &t), ERANGE, ERANGE); INVALID(asctime_s_(b, 26, NULL), EINVAL, EINVAL);
+    INVALID(ctime_s_(NULL, 26, &zero), EINVAL, EINVAL); INVALID(ctime_s_(b, 26, NULL), EINVAL, EINVAL);
+    INVALID(lt_s(NULL, &zero), EINVAL, EINVAL); INVALID(lt_s(&t, NULL), EINVAL, EINVAL);
+    ip_calls = 0;
+    CHECK(lt_s(&t, &neg) == EINVAL && t.tm_year == -1 && ip_calls == 0);   /* a time out of range is no invalid parameter */
+    INVALID(makepath_s(NULL, 9, "c", "x", "y", "z"), EINVAL, EINVAL); INVALID(makepath_s(b, 4, "c", "x", "y", "z"), ERANGE, ERANGE);
+    set_handler(old);
+}
+/* _beginthreadex of the UCRT holds the start routine's module, so a DLL may free itself while its thread runs;
+ * msvcrt.dll's does not */
+static void test_thread_module(void)
+{
+    HMODULE um = LoadLibraryA("ucrtbase.dll");
+    typedef uintptr_t (__cdecl *begin_t)(void *, unsigned, unsigned (__stdcall *)(void *), void *, unsigned, unsigned *);
+    begin_t ubegin = (void *)GetProcAddress(um, "_beginthreadex"), mbegin = (void *)crt("_beginthreadex");
+    void *uend = (void *)GetProcAddress(um, "_endthreadex");
+    if (!ubegin || !mbegin || !uend) { CHECK(!"_beginthreadex"); return; }
+    for (int k = 0; k < 3; k++) {   /* 0: the routine returns, 1: it calls _endthreadex, 2: msvcrt.dll */
+        HMODULE h = LoadLibraryA("crtconf_dll.dll");
+        unsigned (__stdcall *run)(void *) = h ? (void *)GetProcAddress(h, "run") : NULL;
+        if (!run) { CHECK(!"crtconf_dll.dll"); return; }
+        struct { HANDLE in, out; void *end; } a = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL), k == 1 ? uend : NULL };
+        HANDLE th = (HANDLE)(k == 2 ? mbegin : ubegin)(NULL, 0, run, &a, k == 2 ? CREATE_SUSPENDED : 0, NULL);
+        CHECK(th && (k == 2 || WaitForSingleObject(a.in, 10000) == WAIT_OBJECT_0));
+        CHECK(FreeLibrary(h));
+        CHECK((GetModuleHandleA("crtconf_dll.dll") != NULL) == (k < 2));
+        if (k == 2) { TerminateThread(th, 0); WaitForSingleObject(th, 10000); CloseHandle(th); continue; }   /* its code is gone */
+        SetEvent(a.out);
+        DWORD code = 0;
+        CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 587);
+        CHECK(GetModuleHandleA("crtconf_dll.dll") == NULL);
+        CloseHandle(th); CloseHandle(a.in); CloseHandle(a.out);
+    }
+    /* a start routine outside every module */
+    unsigned char *jit = VirtualAlloc(NULL, 4096, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    static const unsigned char ret5[] = {
+#ifdef _WIN64
+        0xb8, 5, 0, 0, 0, 0xc3
+#else
+        0xb8, 5, 0, 0, 0, 0xc2, 4, 0
+#endif
+    };
+    memcpy(jit, ret5, sizeof ret5);
+    HANDLE th = (HANDLE)ubegin(NULL, 0, (void *)jit, NULL, 0, NULL);
+    DWORD code = 0;
+    CHECK(th && WaitForSingleObject(th, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == 5);
+    CloseHandle(th);
+    VirtualFree(jit, 0, MEM_RELEASE);
+}
+/* a fault in the program's buffer, or a longjmp out of the invalid-parameter handler, leaves no stream locked
+ * (bug: the next thread that used the stream waited for good) */
+static jmp_buf lock_jb;
+static LONG CALLBACK lock_fault(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    longjmp(lock_jb, 1);
+}
+static void __cdecl jump_invalid(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; longjmp(lock_jb, 2); }
+static DWORD WINAPI use_stream(void *f) { return fputc('x', f) == 'x' && fflush(f) == 0 && _lseek(_fileno(f), 0, SEEK_CUR) >= 0; }
+static void test_stream_unlock(void)
+{
+    size_t (__cdecl *rd_s)(void *, size_t, size_t, size_t, FILE *) = (void *)GetProcAddress(LoadLibraryA("ucrtbase.dll"), "fread_s");
+    FILE *f = fopen("lock587.txt", "w+b");
+    char *bad = VirtualAlloc(NULL, 4096, MEM_RESERVE, PAGE_NOACCESS), small[2];
+    if (!f || !bad || !rd_s) { CHECK(!"lock587.txt"); return; }
+    fputs("0123456789", f);
+    void *veh = AddVectoredExceptionHandler(1, lock_fault);
+    for (volatile int k = 0; k < 5; k++) {
+        volatile int left = 0;
+        if (k != 4) rewind(f);
+        if (!setjmp(lock_jb)) {
+            switch (k) {
+            case 0: fwrite(bad, 1, 100, f); break;
+            case 1: fread(bad, 1, 5, f); break;
+            case 2: fgets(bad, 100, f); break;
+            case 3: _set_invalid_parameter_handler(jump_invalid); rd_s(small, sizeof small, 1, 8, f); break;
+            case 4: fputs(bad, f); break;
+            }
+        } else left = 1;
+        if (k == 3) _set_invalid_parameter_handler(NULL);
+        CHECK(left);
+        rewind(f);
+        HANDLE th = CreateThread(NULL, 0, use_stream, f, 0, NULL);
+        DWORD ok = 0;
+        if (WaitForSingleObject(th, 5000) != WAIT_OBJECT_0) { printf("FAIL stream still locked, case %d\n", k); fails++; return; }
+        CHECK(GetExitCodeThread(th, &ok) && ok == 1);
+        CloseHandle(th);
+    }
+    RemoveVectoredExceptionHandler(veh);
+    fclose(f);
+    VirtualFree(bad, 0, MEM_RELEASE);
+    remove("lock587.txt");
+}
+/* type_info is polymorphic: typeid of one is type_info itself (bug: __non_rtti_object) */
+static void test_type_info_rtti(void)
+{
+    void *(__cdecl *rtti)(void *) = (void *)crt("__RTtypeid");
+    void **vt = (void **)crt("??_7type_info@@6B@");
+    struct { void *vt, *name; char mangled[16]; } ti = { vt, NULL, ".?AVx587@@" };
+    if (!rtti || !vt) { CHECK(!"__RTtypeid"); return; }
+    char *r = rtti(&ti);
+    CHECK(r && !strcmp(r + 2 * sizeof(void *), ".?AVtype_info@@"));
+    CHECK(rtti(r) == r);
+}
+
+/* qsort: Windows' comparisons and its order of equal elements (it is not stable), in both DLLs; a comparator may
+ * leave by longjmp */
+static int __cdecl cmp_mod(const void *a, const void *b) { return *(const int *)a % 1000 - *(const int *)b % 1000; }
+static int __cdecl cmp_int(const void *a, const void *b) { return memcmp(a, b, 12); }
+static int __cdecl cmp_jump(const void *a, const void *b) { (void)a; (void)b; longjmp(lock_jb, 1); }
+static void test_qsort(void)
+{
+    static const int expect[9] = { 9000, 8001, 7002, 6003, 1003, 5004, 4005, 3006, 2007 };
+    void (__cdecl *ms)(void *, size_t, size_t, int (__cdecl *)(const void *, const void *)) = (void *)crt("qsort");
+    int t[9];
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < 9; i++) t[i] = 8 - i + 1000 * (i + 1);
+        t[0] = 1003;
+        (k ? ms : qsort)(t, 9, sizeof t[0], cmp_mod);
+        CHECK(!memcmp(t, expect, sizeof t));
+    }
+    static unsigned char big[3000][12];   /* an odd element size, many equal keys, sorted and reversed runs */
+    for (int kind = 0; kind < 4; kind++) {
+        unsigned seed = 1, sum = 0, sum2 = 0;
+        for (int i = 0; i < 3000; i++)
+            for (int j = 0; j < 12; j++) sum += big[i][j] = (unsigned char)(kind == 0 ? (seed = seed * 1103515245 + 12345) >> 16 : kind == 1 ? i * 12 / 3000 : kind == 2 ? (3000 - i) >> (j ? 0 : 8) : 7);
+        qsort(big, 3000, 12, cmp_int);
+        int bad = 0;
+        for (int i = 0; i < 3000; i++) { for (int j = 0; j < 12; j++) sum2 += big[i][j]; if (i && memcmp(big[i - 1], big[i], 12) > 0) bad++; }
+        CHECK(!bad && sum == sum2);
+    }
+    volatile int left = 0;
+    if (!setjmp(lock_jb)) qsort(t, 9, sizeof t[0], cmp_jump); else left = 1;
+    CHECK(left);
+    _invalid_parameter_handler old = _set_invalid_parameter_handler(count_invalid);
+    ip_calls = 0;
+    qsort(NULL, 0, 4, cmp_mod); qsort(t, 1, 4, cmp_mod);
+    CHECK(ip_calls == 0);
+    qsort(NULL, 2, 4, cmp_mod); qsort(t, 2, 0, cmp_mod); qsort(t, 2, 4, NULL);
+    CHECK(ip_calls == 3);
+    _set_invalid_parameter_handler(old);
+}
+/* what iswblank and _isblank_l take, _ecvt/_fcvt of infinity, NaN and values rounded away */
+static void test_blank_cvt(void)
+{
+    static const wchar_t blanks[] = { ' ', 0x3000, 0xfeff }, others[] = { 0xa0, 0x2000, 0x205f, 0x1680, 'a' };
+    for (int i = 0; i < 3; i++) CHECK(iswblank(blanks[i]) && iswctype(blanks[i], _BLANK));
+    for (int i = 0; i < 5; i++) CHECK(!iswblank(others[i]) && !iswctype(others[i], _BLANK));
+    CHECK(isblank('\t') && iswblank('\t') && !_isctype('\t', _BLANK) && isblank(' '));
+    char *(__cdecl *e)(double, int, int *, int *) = (void *)crt("_ecvt"), *(__cdecl *f)(double, int, int *, int *) = (void *)crt("_fcvt");
+    int d, s;
+    CHECK(!strcmp(e(INFINITY, 2, &d, &s), "1$") && d == 1 && !s && !strcmp(e(-INFINITY, 5, &d, &s), "1#INF") && s);
+    CHECK(!strcmp(e(NAN, 5, &d, &s), "1#QNB") && !strcmp(e(-NAN, 5, &d, &s), "1#IND") && !strcmp(e(NAN, 0, &d, &s), ""));
+    CHECK(!strcmp(f(INFINITY, 5, &d, &s), "1#INF0") && !strcmp(f(NAN, 2, &d, &s), "1#R") && d == 1);
+    CHECK(!strcmp(f(0.0001, 1, &d, &s), "") && d == -3 && !strcmp(f(-123.0001, -3, &d, &s), "") && d == 3 && s);
+    CHECK(!strcmp(f(0.0, 2, &d, &s), "00") && d == 0 && !strcmp(f(0.6, 0, &d, &s), "1") && d == 1);
 }
 
 int main(void)
@@ -892,6 +1133,12 @@ int main(void)
     test_strnset_s();
     test_strftime_ranges();
     test_ctype_ranges();
+    test_invalid_params();
+    test_thread_module();
+    test_stream_unlock();
+    test_type_info_rtti();
+    test_qsort();
+    test_blank_cvt();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CRTCONF OK\n");
     return 0;

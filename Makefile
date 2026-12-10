@@ -456,6 +456,10 @@ $(BUILD)/tests/gameinput_os.exe: tests/gameinput_os.c $(BUILD)/tests/gameinput_f
 $(BUILD)/tests/gameinput_fake.dll: tests/gameinput_fake_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $@ $<
 # an installable driver for OpenDriver (tests/winmm.c)
+# a DLL that frees itself while its CRT thread runs (tests/crtconf.c)
+$(BUILD)/tests/crtconf.exe: $(BUILD)/tests/crtconf_dll.dll
+$(BUILD)/tests/crtconf_dll.dll: tests/crtconf_dll.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $@ $<
 $(BUILD)/tests/winmm.exe: $(BUILD)/tests/drvtest.dll
 $(BUILD)/tests/drvtest.dll: tests/drvtest_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $@ $< -lwinmm
