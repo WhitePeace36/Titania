@@ -142,11 +142,18 @@ static bool folder_path(int csidl, char *out, size_t n, bool def = false)
 }
 /* the path is NUL-terminated even on failure; a CSIDL without a file system path (virtual folders,
  * unknown numbers) and flags other than SHGFP_TYPE_CURRENT/DEFAULT are E_INVALIDARG */
+static bool valid_shell_tok(HANDLE tok)
+{
+    if (!tok || tok == (HANDLE)(LONG_PTR)-1 || tok == (HANDLE)(LONG_PTR)-4 ||
+        tok == (HANDLE)(LONG_PTR)-5 || tok == (HANDLE)(LONG_PTR)-6) return true;
+    return (bool)tt::handle(tok, TT_OBJ_CUSTOM);
+}
 static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, LPWSTR path)
 {
-    (void)h; (void)tok; char p[MAX_PATH * 4];   /* UTF-8: up to MAX_PATH characters (review F12: cut at 260 bytes) */
-    if (!path) return E_INVALIDARG;              /* review F12: wrote through NULL */
+    (void)h; char p[MAX_PATH * 4];   /* UTF-8: up to MAX_PATH characters (review F12: cut at 260 bytes) */
+    if (!path) return E_INVALIDARG;  /* review F12: wrote through NULL */
     *path = 0;
+    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
     if (f > 1 || !folder_path(csidl, p, sizeof p, f == 1)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt_utf8_to_utf16(p, -1, path, MAX_PATH);
@@ -155,9 +162,10 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
 }
 static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, LPSTR path)
 {
-    (void)h; (void)tok; char p[MAX_PATH * 4];
+    (void)h; char p[MAX_PATH * 4];
     if (!path) return E_INVALIDARG;
     *path = 0;
+    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
     if (f > 1 || !folder_path(csidl, p, sizeof p, f == 1)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt::UA a(p);   /* the ANSI code page */
@@ -166,11 +174,12 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
 }
 static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, DWORD f, LPCWSTR subdir, LPWSTR path)
 {
-    (void)h; (void)tok;
+    (void)h;
     if (path) {
         if (!tt_mem_writable(path, MAX_PATH * sizeof(WCHAR))) return E_INVALIDARG;
         *path = 0;
     }
+    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
     if (f > 1) return E_INVALIDARG;
     char base[MAX_PATH * 4];
     if (!folder_path(csidl, base, sizeof base, f == 1)) return E_INVALIDARG;
@@ -275,10 +284,11 @@ static WINAPI BOOL tt_SHGetSpecialFolderPathA(HWND h, LPSTR p, int csidl, BOOL c
 static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n);
 static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, LPWSTR *out)
 {
-    (void)tok;
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!id) return E_INVALIDARG;
+    if ((f & 0x200u /* KF_FLAG_NOT_PARENT_RELATIVE */) && !(f & 0x400u /* KF_FLAG_DEFAULT_PATH */)) return E_INVALIDARG;
+    if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
     static const struct { GUID id; int csidl; const char *path; const char *reg; bool always_create; bool x64_only; } kf[] = {
         { { 0x3EB685DB, 0x65F9, 0x4CF6, { 0xA0, 0x3A, 0xE3, 0xEF, 0x65, 0x72, 0x9F, 0x3D } }, 0x1A, NULL, NULL, false, false },   /* RoamingAppData */
         { { 0xF1B32785, 0x6FBA, 0x4FCF, { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 } }, 0x1C, NULL, NULL, false, false },   /* LocalAppData */
@@ -340,7 +350,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
         if (found && (k.always_create || create)) ensure_dir(p);
         break;
     }
-    if (!found) return E_FAIL;
+    if (!found) return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     WCHAR *w = tt_u2w(p, -1);
     if (!w) return E_OUTOFMEMORY;
     size_t l = (tt_wcslen(w) + 1) * 2;
@@ -610,6 +620,13 @@ long tt_com_apartment(void)
     if (com_init && com_apt != APT_MTA) return (long)syscall(SYS_gettid);
     return com_init || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
 }
+static __thread bool ro_mta_ref;
+extern "C" bool tt_com_ro_ensure_mta(void)
+{
+    if (tt_com_apartment() < 0) return false;
+    if (!ro_mta_ref) { ro_mta_ref = true; tt_com_mta_usage(1); }
+    return true;
+}
 namespace { void reset_sta_context(); }
 static void leave_apartment(void)
 {
@@ -617,6 +634,7 @@ static void leave_apartment(void)
     OleTls *o = ole_tls(false);
     if (o && o->com_inits) o->com_inits--;
     if (--com_init) return;
+    if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
     if (o) o->ole_inits = 0;   /* OleInitialize ends with the apartment */
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     if (tt::IUnknown *mf = com_msg_filter) { com_msg_filter = nullptr; mf->Release(); }
@@ -643,6 +661,7 @@ void tt_com_thread_exit(void)
 {
     imm_apt = 0;
     if (com_init) { com_init = 1; leave_apartment(); }
+    if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
     while (init_spy *e = init_spies) { init_spies = e->next; e->spy->Release(); delete e; }
 }
 void tt_com_mta_usage(int d)

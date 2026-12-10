@@ -70,12 +70,14 @@ static std::u16string hstring_u16(HSTRING h)
     return s ? std::u16string((const char16_t *)s, len) : std::u16string();   /* never throw (no exceptions here) */
 }
 long tt_com_apartment(void);   /* src/misc.cpp: STA thread id, 0 for the MTA, -1 outside COM */
+extern "C" bool tt_com_ro_ensure_mta(void);
 
 static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!cls || !iid) return E_INVALIDARG;
+    if (!tt_com_ro_ensure_mta()) return (HRESULT)0x800401F0; /* CO_E_NOTINITIALIZED */
     get_factory_t own = nullptr;
     {
         std::u16string n = hstring_u16(cls);

@@ -212,8 +212,10 @@ static ini_file &load(const std::string &key, const struct stat &st, HANDLE h)
          * file that is entirely valid UTF-8 with non-ASCII text, under a single-byte ANSI code page, is such
          * a file (genuine 1252/1251 text is practically never valid UTF-8) and stays UTF-8 when written back */
         if (!off && tt_acp_table && tt_acp_table->maxchar == 1 && utf8_nonascii(data)) f.encoding = ENC_UTF8;
-        /* by length: NUL bytes in the file are kept (written back as they were) */
-        parse_bytes(f, data.data() + off, data.size() - off);
+        /* by length: embedded NUL bytes are kept, but strip pure trailing NUL(s) at EOF (e.g. WriteFile sizeof(str)) */
+        size_t blen = data.size() - off;
+        while (blen > 0 && data[off + blen - 1] == '\0') blen--;
+        parse_bytes(f, data.data() + off, blen);
     }
     if (f.encoding == ENC_UTF16 || f.encoding == ENC_UTF16BE) parse(f, text);
     f.exists = true; f.size = st.st_size; f.mtime = st.st_mtim.tv_sec; f.mtime_ns = st.st_mtim.tv_nsec; f.ino = st.st_ino;
@@ -346,9 +348,195 @@ static DWORD copy_value(const ws &v, ws *out, DWORD size)
     return (DWORD)v.size();
 }
 
+/* ---- IniFileMapping (HKLM\Software\Microsoft\Windows NT\CurrentVersion\IniFileMapping) ---- */
+namespace {
+typedef HANDLE HKEY;
+typedef LONG (WINAPI *reg_open_t)(HKEY, LPCWSTR, DWORD, DWORD, HKEY *);
+typedef LONG (WINAPI *reg_create_t)(HKEY, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HKEY *, DWORD *);
+typedef LONG (WINAPI *reg_query_t)(HKEY, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+typedef LONG (WINAPI *reg_set_t)(HKEY, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+typedef LONG (WINAPI *reg_delval_t)(HKEY, LPCWSTR);
+typedef LONG (WINAPI *reg_enumval_t)(HKEY, DWORD, LPWSTR, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+typedef LONG (WINAPI *reg_enumkey_t)(HKEY, DWORD, LPWSTR, DWORD *, DWORD *, LPWSTR, DWORD *, void *);
+typedef LONG (WINAPI *reg_close_t)(HKEY);
+
+const HKEY HKCU_ = (HKEY)(uintptr_t)0x80000001u, HKLM_ = (HKEY)(uintptr_t)0x80000002u;
+constexpr DWORD K_READ = 0x20019u, K_WRITE = 0x20006u, K_WOW64_64 = 0x0100u, REG_SZ_ = 1;
+
+struct RegKey {
+    HKEY h = nullptr;
+    ~RegKey() { if (h) { static void *slot; auto fn = (reg_close_t)tt_cached_builtin(&slot, "advapi32", "RegCloseKey"); if (fn) fn(h); } }
+    explicit operator bool() const { return h != nullptr; }
+};
+LONG reg_open(HKEY root, const ws &sub, DWORD sam, RegKey &out)
+{
+    static void *slot; auto fn = (reg_open_t)tt_cached_builtin(&slot, "advapi32", "RegOpenKeyExW");
+    return fn ? fn(root, (LPCWSTR)sub.c_str(), 0, sam, &out.h) : ERROR_FILE_NOT_FOUND;
+}
+LONG reg_create(HKEY root, const ws &sub, DWORD sam, RegKey &out)
+{
+    static void *slot; auto fn = (reg_create_t)tt_cached_builtin(&slot, "advapi32", "RegCreateKeyExW");
+    return fn ? fn(root, (LPCWSTR)sub.c_str(), 0, nullptr, 0, sam, nullptr, &out.h, nullptr) : ERROR_ACCESS_DENIED;
+}
+bool reg_get_sz(HKEY k, const ws *name, ws &val)
+{
+    static void *slot; auto fn = (reg_query_t)tt_cached_builtin(&slot, "advapi32", "RegQueryValueExW");
+    if (!fn) return false;
+    DWORD type = 0, cb = 0;
+    LPCWSTR wn = name ? (LPCWSTR)name->c_str() : nullptr;
+    if (fn(k, wn, nullptr, &type, nullptr, &cb) != 0 || type != REG_SZ_ || cb > (16u << 20)) return false;
+    std::vector<WCHAR> buf(cb / 2 + 2, 0);
+    DWORD cb2 = (DWORD)(buf.size() * 2);
+    if (fn(k, wn, nullptr, &type, (BYTE *)buf.data(), &cb2) != 0 || type != REG_SZ_) return false;
+    size_t n = cb2 / 2;
+    while (n > 0 && buf[n - 1] == 0) n--;
+    val.assign((const char16_t *)buf.data(), n);
+    return true;
+}
+bool reg_set_sz(HKEY k, const ws &name, const ws &val)
+{
+    static void *slot; auto fn = (reg_set_t)tt_cached_builtin(&slot, "advapi32", "RegSetValueExW");
+    return fn && fn(k, (LPCWSTR)name.c_str(), 0, REG_SZ_, (const BYTE *)val.c_str(), (DWORD)((val.size() + 1) * 2)) == 0;
+}
+void reg_del_val(HKEY k, const ws &name)
+{
+    static void *slot; auto fn = (reg_delval_t)tt_cached_builtin(&slot, "advapi32", "RegDeleteValueW");
+    if (fn) fn(k, (LPCWSTR)name.c_str());
+}
+void reg_enum_values(HKEY k, std::vector<std::pair<ws, ws>> &out, bool sz_only)
+{
+    static void *slot; auto fn = (reg_enumval_t)tt_cached_builtin(&slot, "advapi32", "RegEnumValueW");
+    if (!fn) return;
+    for (DWORD idx = 0; ; idx++) {
+        WCHAR nbuf[512]; DWORD nlen = 512, type = 0;
+        if (fn(k, idx, nbuf, &nlen, nullptr, &type, nullptr, nullptr) != 0) break;
+        ws nm((const char16_t *)nbuf, nlen);
+        if (sz_only) {
+            if (type != REG_SZ_) continue;
+            ws v;
+            if (reg_get_sz(k, &nm, v)) out.push_back({ nm, v });
+        } else {
+            out.push_back({ nm, {} });
+        }
+    }
+}
+void reg_enum_subkeys(HKEY k, std::vector<ws> &out)
+{
+    static void *slot; auto fn = (reg_enumkey_t)tt_cached_builtin(&slot, "advapi32", "RegEnumKeyExW");
+    if (!fn) return;
+    for (DWORD idx = 0; ; idx++) {
+        WCHAR nbuf[512]; DWORD nlen = 512;
+        if (fn(k, idx, nbuf, &nlen, nullptr, nullptr, nullptr, nullptr) != 0) break;
+        out.emplace_back((const char16_t *)nbuf, nlen);
+    }
+}
+struct IniMapTarget { HKEY root = nullptr; ws subkey; };
+bool parse_map_target(const ws &spec, IniMapTarget &t)
+{
+    size_t i = 0;
+    while (i < spec.size() && (spec[i] == u'#' || spec[i] == u'@' || spec[i] == u'!')) i++;
+    if (i + 4 > spec.size()) return false;
+    ws pfx = spec.substr(i, 4);
+    ws rest = spec.substr(i + 4);
+    while (!rest.empty() && rest[0] == u'\\') rest.erase(0, 1);
+    if (ieq(pfx, u"USR:")) { t.root = HKCU_; t.subkey = rest; return !rest.empty(); }
+    if (ieq(pfx, u"SYS:")) { t.root = HKLM_; t.subkey = u"Software\\" + rest; return !rest.empty(); }
+    return false;
+}
+ws ini_basename(const ws &file)
+{
+    size_t p = file.find_last_of(u"\\/");
+    return p == ws::npos ? file : file.substr(p + 1);
+}
+bool open_ini_map(const ws &file, RegKey &out)
+{
+    ws base = ini_basename(file);
+    if (base.empty()) return false;
+    ws path = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\IniFileMapping\\" + base;
+    return reg_open(HKLM_, path, K_READ | K_WOW64_64, out) == 0;
+}
+/* Resolve mapping for (file, sec, key). Returns true if mapped to registry. */
+bool resolve_map(HKEY mk, const ws &sec, const ws *key, IniMapTarget &out, bool *is_subkey_sec = nullptr)
+{
+    if (is_subkey_sec) *is_subkey_sec = false;
+    RegKey sk;
+    if (reg_open(mk, sec, K_READ | K_WOW64_64, sk) == 0) {
+        if (is_subkey_sec) *is_subkey_sec = true;
+        if (!key) return false;
+        ws spec;
+        if (reg_get_sz(sk.h, key, spec) && parse_map_target(spec, out)) return true;
+        if (reg_get_sz(sk.h, nullptr, spec) && parse_map_target(spec, out)) return true;
+        return false;
+    }
+    ws spec;
+    if (reg_get_sz(mk, &sec, spec) && parse_map_target(spec, out)) return true;
+    if (reg_get_sz(mk, nullptr, spec) && parse_map_target(spec, out)) {
+        out.subkey += u"\\" + sec;
+        return true;
+    }
+    return false;
+}
+void reg_clear_all_values(HKEY root, const ws &subkey)
+{
+    RegKey k;
+    if (reg_open(root, subkey, K_READ | K_WRITE, k) != 0) return;
+    std::vector<std::pair<ws, ws>> vals;
+    reg_enum_values(k.h, vals, false);
+    for (auto &kv : vals) reg_del_val(k.h, kv.first);
+}
+}
+
 /* the core operations in UTF-16; *out receives exactly what goes into the caller's buffer */
 static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DWORD size, const ws &file)
 {
+    RegKey mk;
+    if (open_ini_map(file, mk)) {
+        if (!sec) {
+            std::vector<ws> names;
+            auto add_uniq = [&](const ws &n) {
+                if (n.empty()) return;
+                for (auto &e : names) if (ieq(e, n)) return;
+                names.push_back(n);
+            };
+            std::vector<std::pair<ws, ws>> mvals; reg_enum_values(mk.h, mvals, false);
+            for (auto &kv : mvals) add_uniq(kv.first);
+            std::vector<ws> msubs; reg_enum_subkeys(mk.h, msubs);
+            for (auto &sn : msubs) add_uniq(sn);
+            {
+                std::lock_guard<std::mutex> l(ini_lock);
+                ini_file &f = load_read(file);
+                for (auto &ln : f.lines) if (ln.kind == 1) add_uniq(ln.name);
+            }
+            return copy_names(names, out, size);
+        }
+        if (key) {
+            IniMapTarget t;
+            if (resolve_map(mk.h, *sec, key, t)) {
+                RegKey tk;
+                ws val;
+                if (reg_open(t.root, t.subkey, K_READ, tk) == 0 && reg_get_sz(tk.h, key, val))
+                    return copy_value(unquote(trim(val)), out, size);
+                ws d = def ? *def : ws();
+                while (!d.empty() && (d.back() == u' ' || d.back() == u'\t')) d.pop_back();
+                tt_set_last_error(ERROR_FILE_NOT_FOUND);
+                return copy_value(d, out, size);
+            }
+        } else {
+            bool subsec = false;
+            IniMapTarget t;
+            if (resolve_map(mk.h, *sec, nullptr, t, &subsec)) {
+                std::vector<ws> keys;
+                RegKey tk;
+                if (reg_open(t.root, t.subkey, K_READ, tk) == 0) {
+                    std::vector<std::pair<ws, ws>> vals;
+                    reg_enum_values(tk.h, vals, true);
+                    for (auto &kv : vals) if (!kv.first.empty()) keys.push_back(kv.first);
+                }
+                if (keys.empty()) { out->assign(size >= 2 ? 2 : size, u'\0'); return 0; }
+                return copy_keys(keys, out, size);
+            }
+        }
+    }
     std::lock_guard<std::mutex> l(ini_lock);
     ini_file &f = load_read(file);
     if (!sec) {
@@ -372,10 +560,53 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
 }
 static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &file)
 {
-    /* NULL section: all three NULL is the documented cache flush, which (write-through here) has nothing
-     * to do and returns FALSE as on Windows; with a key or value it is ERROR_FILE_NOT_FOUND and the
-     * file is not created */
-    if (!sec) { if (key || val) tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    /* NULL section: all three NULL is the documented cache flush (TRUE for IniFileMapping, FALSE otherwise);
+     * with a key or value it is ERROR_FILE_NOT_FOUND and the file is not created */
+    if (!sec) {
+        if (key || val) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        RegKey mk;
+        return open_ini_map(file, mk) ? TRUE : FALSE;
+    }
+    RegKey mk;
+    if (open_ini_map(file, mk)) {
+        if (key) {
+            IniMapTarget t;
+            if (resolve_map(mk.h, *sec, key, t)) {
+                if (!val) {
+                    RegKey tk;
+                    if (reg_open(t.root, t.subkey, K_WRITE, tk) == 0) reg_del_val(tk.h, *key);
+                    return TRUE;
+                }
+                RegKey tk;
+                if (reg_create(t.root, t.subkey, K_WRITE, tk) != 0) return FALSE;
+                return reg_set_sz(tk.h, *key, *val) ? TRUE : FALSE;
+            }
+        } else {
+            RegKey sk;
+            if (reg_open(mk.h, *sec, K_READ | K_WOW64_64, sk) == 0) {
+                std::vector<std::pair<ws, ws>> mvals;
+                reg_enum_values(sk.h, mvals, true);
+                bool has_def = false;
+                for (auto &kv : mvals) {
+                    IniMapTarget t;
+                    if (!parse_map_target(kv.second, t)) continue;
+                    if (kv.first.empty()) { has_def = true; reg_clear_all_values(t.root, t.subkey); }
+                    else { RegKey tk; if (reg_open(t.root, t.subkey, K_WRITE, tk) == 0) reg_del_val(tk.h, kv.first); }
+                }
+                if (has_def) return TRUE;
+                /* fall through to also delete unmapped keys in the .ini file if present */
+                std::lock_guard<std::mutex> l(ini_lock);
+                ws full = win_path(file); std::string ck = cache_key(full); struct stat st;
+                if (ck.empty() || stat(ck.c_str(), &st)) return TRUE;
+            } else {
+                IniMapTarget t;
+                if (resolve_map(mk.h, *sec, nullptr, t)) {
+                    reg_clear_all_values(t.root, t.subkey);
+                    return TRUE;
+                }
+            }
+        }
+    }
     std::lock_guard<std::mutex> l(ini_lock);
     ini_handle fh;
     ini_file *fp = load_write(file, fh);   /* the file exists from here on, as on Windows, even if nothing changes */
@@ -421,6 +652,56 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
  * exists, ERROR_FILE_NOT_FOUND when not */
 static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
 {
+    RegKey mk;
+    if (open_ini_map(file, mk)) {
+        RegKey sk;
+        if (reg_open(mk.h, sec, K_READ | K_WOW64_64, sk) == 0) {
+            std::vector<ws> items, seen;
+            auto has_seen = [&](const ws &k) { for (auto &s : seen) if (ieq(s, k)) return true; return false; };
+            std::vector<std::pair<ws, ws>> mvals; reg_enum_values(sk.h, mvals, true);
+            bool has_def = false;
+            IniMapTarget def_t;
+            for (auto &kv : mvals) {
+                IniMapTarget t;
+                if (!parse_map_target(kv.second, t)) continue;
+                if (kv.first.empty()) { has_def = true; def_t = t; continue; }
+                seen.push_back(kv.first);
+                RegKey tk; ws v;
+                if (reg_open(t.root, t.subkey, K_READ, tk) == 0 && reg_get_sz(tk.h, &kv.first, v))
+                    items.push_back(kv.first + u"=" + v);
+            }
+            if (has_def) {
+                RegKey tk;
+                if (reg_open(def_t.root, def_t.subkey, K_READ, tk) == 0) {
+                    std::vector<std::pair<ws, ws>> dvals; reg_enum_values(tk.h, dvals, true);
+                    for (auto &dv : dvals) if (!dv.first.empty() && !has_seen(dv.first)) {
+                        seen.push_back(dv.first);
+                        items.push_back(dv.first + u"=" + dv.second);
+                    }
+                }
+            } else {
+                std::lock_guard<std::mutex> l(ini_lock);
+                ini_file &f = load_read(file);
+                int b, e; section_range(f, sec, &b, &e);
+                if (b >= 0) for (int i = b; i < e; i++)
+                    if (f.lines[i].kind == 2 && !has_seen(f.lines[i].name))
+                        items.push_back(f.lines[i].has_eq ? f.lines[i].name + u"=" + f.lines[i].value : f.lines[i].name);
+            }
+            tt_set_last_error(0);
+            return copy_keys(items, out, size);
+        }
+        IniMapTarget t;
+        if (resolve_map(mk.h, sec, nullptr, t)) {
+            std::vector<ws> items;
+            RegKey tk;
+            if (reg_open(t.root, t.subkey, K_READ, tk) == 0) {
+                std::vector<std::pair<ws, ws>> vals; reg_enum_values(tk.h, vals, true);
+                for (auto &kv : vals) if (!kv.first.empty()) items.push_back(kv.first + u"=" + kv.second);
+            }
+            tt_set_last_error(0);
+            return copy_keys(items, out, size);
+        }
+    }
     std::lock_guard<std::mutex> l(ini_lock);
     ini_file &f = load_read(file);
     int b, e; section_range(f, sec, &b, &e);
@@ -433,6 +714,28 @@ static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
 }
 static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
 {
+    RegKey mk;
+    if (open_ini_map(file, mk)) {
+        if (!list) return write_string(&sec, nullptr, nullptr, file);
+        bool subsec = false;
+        IniMapTarget sect;
+        bool sec_mapped = resolve_map(mk.h, sec, nullptr, sect, &subsec);
+        if (sec_mapped || subsec) {
+            for (const WCHAR *p = list; *p; p += tt_wcslen(p) + 1) {
+                ws t = trim(from_w(p));
+                size_t eq = t.find(u'=');
+                ws k = trim(eq == ws::npos ? t : t.substr(0, eq));
+                ws v = eq == ws::npos ? ws() : trim(t.substr(eq + 1));
+                IniMapTarget kt;
+                if (resolve_map(mk.h, sec, &k, kt)) {
+                    RegKey tk;
+                    if (reg_create(kt.root, kt.subkey, K_WRITE, tk) != 0) return FALSE;
+                    if (!reg_set_sz(tk.h, k, v)) return FALSE;
+                }
+            }
+            return TRUE;
+        }
+    }
     std::lock_guard<std::mutex> l(ini_lock);
     ini_handle fh;
     ini_file *fp = load_write(file, fh);

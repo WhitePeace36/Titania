@@ -661,11 +661,11 @@ void init_names()
 }
 BOOL notify(DWORD msg, Req &q)
 {
-    if (msg > NIM_SETVERSION_) return FALSE;
+    if (msg > NIM_SETVERSION_) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     bool g = q.level >= 3 && (q.flags & NIF_GUID_);
     bool exists = q.hwnd && (tt_window_get(q.hwnd) || tt_xwin_owner(q.hwnd, NULL));
-    if (msg == NIM_ADD_ && !exists && !g) return FALSE;   /* Explorer refuses a window that is not there */
-    if (msg == NIM_SETVERSION_ && q.level >= 2 && q.version > 4) return FALSE;
+    if (msg == NIM_ADD_ && !exists && !g) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }   /* Explorer refuses a window that is not there */
+    if (msg == NIM_SETVERSION_ && q.level >= 2 && q.version > 4) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     /* the caller's side of the work: pixels, the program's name, the message number (before the thread runs) */
     Job *j = new Job();
     if ((msg == NIM_ADD_ || msg == NIM_MODIFY_) && (q.flags & NIF_ICON_)) icon_pixels(q.icon, &j->iw, &j->ih, &j->argb, (q.flags & NIF_INFO_) ? &j->brgba : nullptr);
@@ -676,7 +676,7 @@ BOOL notify(DWORD msg, Req &q)
     pthread_mutex_lock(&reg_lock);
     init_names();
     pthread_mutex_unlock(&reg_lock);
-    if (!start_thread()) { delete j; return FALSE; }
+    if (!start_thread()) { delete j; tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     j->msg = msg; j->q = q;
     pthread_mutex_lock(&reg_lock);
     if (watcher_state < 0) {   /* the first call: the thread is asking the bus whether a watcher is there (bounded) */
@@ -690,10 +690,9 @@ BOOL notify(DWORD msg, Req &q)
     switch (msg) {
     case NIM_ADD_:
         if (found) break;   /* there already */
-        if (watcher_state <= 0) {   /* no notification area: told when one appears */
+        if (watcher_state <= 0) {   /* no notification area yet: still accept locally and tell when one appears */
             bool seen = false; for (HWND h : taskbar_waiters) seen |= h == q.hwnd;
             if (q.hwnd && !seen) taskbar_waiters.push_back(q.hwnd);
-            break;
         }
         reg.push_back({ q.hwnd, q.id, g, q.guid });
         ok = go = true;
@@ -706,26 +705,34 @@ BOOL notify(DWORD msg, Req &q)
     if (go) queue(j);   /* (under reg_lock: two threads' calls on one icon reach the bus in the order answered) */
     pthread_mutex_unlock(&reg_lock);
     if (!go) delete j;
+    tt_set_last_error(ok ? 0 : (DWORD)E_FAIL);
     return ok;
 }
 }
 
 static WINAPI BOOL tt_Shell_NotifyIconW(DWORD msg, const NIDW *d)
 {
-    if (!d) return FALSE;
+    if (!d || !tt_mem_readable(d, sizeof(DWORD))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     Req q = {};
     q.level = level_of<NIDW>(d->cbSize, 2);
-    if (!q.level) return FALSE;
-    q.hwnd = d->hWnd; q.id = d->uID; q.flags = d->uFlags; q.cbmsg = d->uCallbackMessage; q.icon = d->hIcon;
-    size_t tipmax = q.level >= 2 ? 128 : 64;
-    q.tip.assign((const char16_t *)d->szTip, tt_wcsnlen(d->szTip, tipmax - 1));
-    if (q.level >= 2) {
+    if (!q.level) {
+        if (!tt_mem_readable(d, offsetof(NIDW, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+        q.level = 1;
+    }
+    q.hwnd = d->hWnd; q.id = d->uID;
+    if (tt_mem_readable(d, offsetof(NIDW, szTip) + 64 * sizeof(WCHAR))) {
+        q.flags = d->uFlags; q.cbmsg = d->uCallbackMessage; q.icon = d->hIcon;
+        size_t tipmax = q.level >= 2 ? 128 : 64;
+        if (q.level >= 2 && !tt_mem_readable(d->szTip, tipmax * sizeof(WCHAR))) tipmax = 64;
+        q.tip.assign((const char16_t *)d->szTip, tt_wcsnlen(d->szTip, tipmax - 1));
+    }
+    if (q.level >= 2 && tt_mem_readable(d, offsetof(NIDW, guidItem))) {
         q.state = d->dwState; q.state_mask = d->dwStateMask; q.version = d->uVersion; q.info_flags = d->dwInfoFlags;
         q.info.assign((const char16_t *)d->szInfo, tt_wcsnlen(d->szInfo, 255));
         q.info_title.assign((const char16_t *)d->szInfoTitle, tt_wcsnlen(d->szInfoTitle, 63));
     }
-    if (q.level >= 3) q.guid = d->guidItem;
-    if (q.level >= 4) q.balloon_icon = d->hBalloonIcon;
+    if (q.level >= 3 && tt_mem_readable(d, offsetof(NIDW, hBalloonIcon))) q.guid = d->guidItem;
+    if (q.level >= 4 && tt_mem_readable(d, sizeof(NIDW))) q.balloon_icon = d->hBalloonIcon;
     return notify(msg, q);
 }
 static std::u16string a2w(const char *s, size_t max)
@@ -739,18 +746,26 @@ static std::u16string a2w(const char *s, size_t max)
 }
 static WINAPI BOOL tt_Shell_NotifyIconA(DWORD msg, const NIDA *d)
 {
-    if (!d) return FALSE;
+    if (!d || !tt_mem_readable(d, sizeof(DWORD))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     Req q = {};
     q.level = level_of<NIDA>(d->cbSize, 1);
-    if (!q.level) return FALSE;
-    q.hwnd = d->hWnd; q.id = d->uID; q.flags = d->uFlags; q.cbmsg = d->uCallbackMessage; q.icon = d->hIcon;
-    q.tip = a2w(d->szTip, q.level >= 2 ? 127 : 63);
-    if (q.level >= 2) {
+    if (!q.level) {
+        if (!tt_mem_readable(d, offsetof(NIDA, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+        q.level = 1;
+    }
+    q.hwnd = d->hWnd; q.id = d->uID;
+    if (tt_mem_readable(d, offsetof(NIDA, szTip) + 64)) {
+        q.flags = d->uFlags; q.cbmsg = d->uCallbackMessage; q.icon = d->hIcon;
+        size_t tipmax = q.level >= 2 ? 128 : 64;
+        if (q.level >= 2 && !tt_mem_readable(d->szTip, tipmax)) tipmax = 64;
+        q.tip = a2w(d->szTip, tipmax - 1);
+    }
+    if (q.level >= 2 && tt_mem_readable(d, offsetof(NIDA, guidItem))) {
         q.state = d->dwState; q.state_mask = d->dwStateMask; q.version = d->uVersion; q.info_flags = d->dwInfoFlags;
         q.info = a2w(d->szInfo, 255); q.info_title = a2w(d->szInfoTitle, 63);
     }
-    if (q.level >= 3) q.guid = d->guidItem;
-    if (q.level >= 4) q.balloon_icon = d->hBalloonIcon;
+    if (q.level >= 3 && tt_mem_readable(d, offsetof(NIDA, hBalloonIcon))) q.guid = d->guidItem;
+    if (q.level >= 4 && tt_mem_readable(d, sizeof(NIDA))) q.balloon_icon = d->hBalloonIcon;
     return notify(msg, q);
 }
 namespace {

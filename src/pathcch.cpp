@@ -55,9 +55,14 @@ long root_len(const WCHAR *p)
     if (is_prefixed_volume(p)) return p[48] == '\\' ? 49 : 48;
     if (is_prefixed_disk(p)) return p[6] == '\\' ? 7 : 6;
     if (is_prefixed_unc(p) || is_unc(p)) {                /* \\server\share\ */
-        const WCHAR *e = seg_end(p + (is_unc(p) ? 2 : 8));
-        if (*e) e = seg_end(e + 1);
-        if (*e) e++;
+        size_t off = is_unc(p) ? 2 : 8;
+        if (p[off] == '\\') return (long)off;             /* empty server ("\\\\...") */
+        const WCHAR *e = seg_end(p + off);
+        if (*e) {
+            if (!e[1]) return (long)(e + 1 - p);          /* "\\server\" */
+            e = seg_end(e + 1);
+            if (*e) e++;
+        }
         return (long)(e - p);
     }
     if (is_prefixed(p) || (p[0] == '\\' && p[1] == '\\')) return -2;
@@ -109,41 +114,97 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res)
     }
     src.push_back(0);
     const WCHAR *p = src.data();
-    long r = root_len(p);
-    if (r < 0) r = 0;
+    size_t total = src.size() - 1;
 
     res.clear();
-    if (is_prefixed_disk(p) && !(flags & ENSURE_IS_EXTENDED_LENGTH_PATH)) res.assign(p + 4, p + r);
-    else if (is_prefixed_unc(p)) { res = { '\\', '\\' }; res.insert(res.end(), p + 8, p + r); }
-    else res.assign(p, p + r);
-    bool drive_relative = r == 2 && is_drive(p);           /* "X:" without a backslash */
+    size_t pos = 0;
+    bool is_unc_root = false, drive_rel = false;
+    if (is_prefixed_volume(p)) {
+        pos = p[48] == '\\' ? 49 : 48;
+        res.assign(p, p + pos);
+    } else if (is_prefixed_disk(p)) {
+        if (flags & ENSURE_IS_EXTENDED_LENGTH_PATH) { res.assign(p, p + 6); }
+        else { res.assign(p + 4, p + 6); }
+        pos = 6;
+        if (p[pos] == '\\') { res.push_back('\\'); pos++; }
+        else if (!p[pos] || (p[pos] == '.' && (!p[pos + 1] || (p[pos + 1] == '.' && !p[pos + 2])))) {
+            res.push_back('\\');
+            pos = total;
+        }
+    } else if (is_prefixed_unc(p)) {
+        is_unc_root = true;
+        res = { '\\', '\\' };
+        pos = 8;
+    } else if (p[0] == '\\' && p[1] == '\\' && p[2] == '.' && p[3] == '\\') {
+        is_unc_root = true;
+        res = { '\\', '\\' };
+        pos = 4;
+    } else if (p[0] == '\\' && p[1] == '\\' && p[2] != '?') {
+        is_unc_root = true;
+        res = { '\\', '\\' };
+        pos = 2;
+    } else if (p[0] == '\\') {
+        res.push_back('\\');
+        pos = 1;
+    } else if (is_drive(p)) {
+        if (p[2] == '\\') { res.assign(p, p + 3); pos = 3; }
+        else { res.assign(p, p + 2); pos = 2; drive_rel = true; }
+    }
     size_t root = res.size();
 
-    /* segments after the root; a trailing '\' shows up as a final empty segment */
+    /* Drive-relative paths like "C:", "C:.", "C:..", "C:..\", "C:...\" keep leading dots untouched */
+    if (drive_rel && (pos == total || p[pos] == '.')) {
+        res.insert(res.end(), p + pos, p + total);
+        if ((flags & ENSURE_TRAILING_SLASH) && res.back() != '\\') res.push_back('\\');
+        return S_OK;
+    }
+
     std::vector<WStr> segs;
-    size_t total = src.size() - 1;
-    bool trailing = total > (size_t)r && p[total - 1] == '\\';   /* "C:\a\b\..\" -> "C:\a\" */
-    for (const WCHAR *s = p + r; *s; ) {
+    bool trailing = total > pos && p[total - 1] == '\\';
+    bool popped_to_empty = false;
+    for (const WCHAR *s = p + pos; *s; ) {
         const WCHAR *e = seg_end(s);
         WStr seg(s, e);
-        if (seg.size() == 1 && seg[0] == '.') { /* drop */ }
-        else if (seg.size() == 2 && seg[0] == '.' && seg[1] == '.') { if (!segs.empty()) segs.pop_back(); }
-        else segs.push_back(seg);
+        if (seg.size() == 1 && seg[0] == '.') {
+            /* drop */
+        } else if (seg.size() == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (!segs.empty()) {
+                segs.pop_back();
+                if (segs.empty() && root == 0) popped_to_empty = true;
+                else if (segs.empty() && is_unc_root && !*e) { res = { '\\' }; root = 1; }
+            } else if (is_unc_root && res.size() == 2 && !*e && total > pos + 2 && p[pos] == '\\') {
+                res = { '\\' }; root = 1;
+            }
+        } else {
+            segs.push_back(seg);
+        }
         if (!*e) break;
         s = e + 1;
     }
-    if (drive_relative && (segs.empty() || p[r] == '.')) { res.push_back('\\'); root++; }
+    if (popped_to_empty && root == 0 && !segs.empty()) { res.push_back('\\'); root = 1; }
     for (size_t i = 0; i < segs.size(); i++) {
         if (i) res.push_back('\\');
         res.insert(res.end(), segs[i].begin(), segs[i].end());
     }
     if (trailing && !segs.empty()) res.push_back('\\');
+    else if (trailing && segs.empty() && is_unc_root && total >= pos + 2 && p[total - 2] == '\\' && (p[pos] == '.' || p[pos] == '\\')) res.push_back('\\');
 
-    if (!(flags & DO_NOT_NORMALIZE_SEGMENTS))              /* "a." -> "a", but keep "*." */
+    if (!(flags & DO_NOT_NORMALIZE_SEGMENTS)) {            /* "a." -> "a", but keep "*." */
         while (res.size() > root && res.back() == '.' && !(res.size() >= 2 && res[res.size() - 2] == '*')) res.pop_back();
+        if (res.size() == 2 && res[0] == ':' && res[1] == ':' && total > 2 && p[2] == '.') res.push_back('\\');
+    }
     if (res.empty()) res.push_back('\\');
-    if ((flags & ENSURE_IS_EXTENDED_LENGTH_PATH) && res.size() >= 2 && is_alpha(res[0]) && res[1] == ':')
-        res.insert(res.begin(), { '\\', '\\', '?', '\\' });
+    bool want_long = (flags & ENSURE_IS_EXTENDED_LENGTH_PATH) != 0;
+    if ((flags & ALLOW_LONG_PATHS) && !(flags & FORCE_DISABLE_LONG) &&
+        ((flags & FORCE_ENABLE_LONG) || res.size() >= MAX_PATH_)) want_long = true;
+    if (want_long) {
+        if (res.size() >= 2 && is_alpha(res[0]) && res[1] == ':')
+            res.insert(res.begin(), { '\\', '\\', '?', '\\' });
+        else if (res.size() >= 2 && res[0] == '\\' && res[1] == '\\' && !(res.size() >= 4 && res[2] == '?' && res[3] == '\\')) {
+            res.erase(res.begin(), res.begin() + 2);
+            res.insert(res.begin(), { '\\', '\\', '?', '\\', 'U', 'N', 'C', '\\' });
+        }
+    }
     if ((flags & ENSURE_TRAILING_SLASH) && res.back() != '\\') res.push_back('\\');
     return S_OK;
 }
@@ -152,8 +213,9 @@ HRESULT combine(const WCHAR *p1, const WCHAR *p2, ULONG flags, WStr &res)
 {
     if (!p1 && !p2) return E_INVALIDARG;
     WStr s;
-    if (!p2) s.assign(p1, p1 + wlen(p1));
-    else if (!p1 || is_drive(p2) || (p2[0] == '\\' && p2[1] == '\\')) s.assign(p2, p2 + wlen(p2));   /* p2 is absolute */
+    if (!p1) s.assign(p2, p2 + wlen(p2));
+    else if (!p2 || !*p2) s.assign(p1, p1 + wlen(p1));
+    else if (is_drive(p2) || (p2[0] == '\\' && p2[1] == '\\')) s.assign(p2, p2 + wlen(p2));   /* p2 is absolute */
     else {
         s.assign(p1, p1 + wlen(p1));
         if (p2[0] == '\\') {                               /* root-relative: keep only p1's root */
@@ -163,7 +225,7 @@ HRESULT combine(const WCHAR *p1, const WCHAR *p2, ULONG flags, WStr &res)
             if (r > 0) { s.resize((size_t)r); if (s.back() == '\\') s.pop_back(); }
             else p2++;
         }
-        if (!s.empty() && s.back() != '\\' && p2[0] != '\\') s.push_back('\\');
+        if (!s.empty() && s.back() != '\\' && p2[0] && p2[0] != '\\') s.push_back('\\');
         s.insert(s.end(), p2, p2 + wlen(p2));
     }
     s.push_back(0);
@@ -236,9 +298,10 @@ static WINAPI HRESULT tt_PathCchAddBackslashEx(WCHAR *path, size_t cch, WCHAR **
 {
     if (end) *end = NULL;
     if (remaining) *remaining = 0;
-    if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
+    if (!path || cch > MAX_CCH) return E_INVALIDARG;
+    if (!cch) return E_INSUFFICIENT;
     size_t n = wnlen(path, cch);
-    if (n == cch) return E_INVALIDARG;
+    if (n == cch) return E_INSUFFICIENT;
     bool need = n && path[n - 1] != '\\';
     if (need && n + 2 > cch) return E_INSUFFICIENT;
     if (need) { path[n++] = '\\'; path[n] = 0; }
@@ -335,17 +398,23 @@ static WINAPI HRESULT tt_PathCchStripToRoot(WCHAR *path, size_t cch)
 {
     if (!path || !cch || cch > MAX_CCH) return E_INVALIDARG;
     size_t n = wnlen(path, cch);
-    if (n == cch || !n) return E_INVALIDARG;
-    if (is_unc(path) || is_prefixed_unc(path)) {           /* "\\a\b\c" -> "\\a\b" */
-        WCHAR *e = (WCHAR *)seg_end(path + (is_unc(path) ? 2 : 8));
+    if (n == cch || !n) { if (!n) path[0] = 0; return E_INVALIDARG; }
+    if (is_unc(path) || is_prefixed_unc(path)) {           /* "\\a\b\c" -> "\\a\b", "\\a\" -> "\\a", "\\\\." -> "\\" */
+        size_t off = is_unc(path) ? 2 : 8;
+        if (path[off] == '\\') {
+            path[off] = 0;
+            return S_OK;
+        }
+        WCHAR *e = (WCHAR *)seg_end(path + off);
         if (!*e) return S_FALSE;
+        if (!e[1]) { *e = 0; return S_OK; }                /* "\\server\" -> "\\server" */
         e = (WCHAR *)seg_end(e + 1);
         if (!*e) return S_FALSE;
         *e = 0;
         return S_OK;
     }
     long r = root_len(path);
-    if (r < 0 || (size_t)r >= cch) return E_INVALIDARG;
+    if (r < 0 || (size_t)r >= cch) { path[0] = 0; return E_INVALIDARG; }
     if (!path[r]) return S_FALSE;
     path[r] = 0;
     return S_OK;
@@ -372,13 +441,18 @@ static WINAPI HRESULT tt_PathCchRemoveFileSpec(WCHAR *path, size_t cch)
     if (n == cch) return E_INVALIDARG;
     long r = root_len(path);
     if (r < 0) r = 0;
-    /* the backslash after a UNC share is not part of the root here: "\\a\b\" -> "\\a\b" */
-    if (r > 0 && path[r - 1] == '\\' && (is_unc(path) || is_prefixed_unc(path))) r--;
+    /* the backslash after a UNC share is not part of the root here: "\\a\b\" -> "\\a\b" (but keep "\\" as root) */
+    if (r > 2 && path[r - 1] == '\\' && (is_unc(path) || is_prefixed_unc(path))) r--;
+    if ((long)n <= r) return S_FALSE;
     long i = (long)n - 1;
     while (i >= r && path[i] != '\\') i--;
-    if (i >= r) { path[i] = 0; return S_OK; }
-    if ((long)n > r) { path[r] = 0; return S_OK; }
-    return S_FALSE;
+    if (i >= r) {
+        if (i > r && path[i - 1] == '\\' && path[i + 1] != '?') i--;
+        path[i] = 0;
+        return S_OK;
+    }
+    path[r] = 0;
+    return S_OK;
 }
 static WINAPI BOOL tt_PathIsUNCEx(const WCHAR *path, const WCHAR **server)
 {
