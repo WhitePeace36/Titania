@@ -561,18 +561,30 @@ static WINAPI BOOL tt_CryptHashPublicKeyInfo(ULONG_PTR prov, DWORD algid, DWORD 
     if (!spki || !len) return fail(E_INVALIDARG_);
     std::vector<BYTE> der; DWORD err;
     if (!encode(x509_type(8), spki, der, &err)) return fail(err);
-    return hash_out(md_of_algid(algid ? algid : 0x8004), der.data(), der.size(), out, len);
+    /* Windows defaults CryptHashPublicKeyInfo to CALG_MD5 (0x8003) when algid == 0. */
+    return hash_out(md_of_algid(algid ? algid : 0x8003), der.data(), der.size(), out, len);
 }
-/* CryptHashToBeSigned: the to-be-signed part of a signed structure, SHA-1 (Windows' default hash) */
+/* CryptHashToBeSigned: hash the to-be-signed part using the signed structure's SignatureAlgorithm OID */
 static WINAPI BOOL tt_CryptHashToBeSigned(ULONG_PTR prov, DWORD enc, const BYTE *d, DWORD n, BYTE *out, DWORD *len)
 {
     (void)prov;
-    if ((enc & 0xFFFF) != 1 || !d || !len) return fail(E_INVALIDARG_);
-    tlv t, tbs; DWORD err;
+    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
+    if (!len) return fail(E_INVALIDARG_);
+    if (!d && n) return fail(E_ACCESS_VIOLATION);
+    if (!n || !d) return fail(E_ASN1_EOD);
+    tlv t, tbs, alg, sig, oid_tlv; DWORD err;
     if (!der_read(d, n, t, &err)) return fail(err);
+    if (t.tag != 0x30) return fail(E_ASN1_BADTAG);
     der_reader r(t.v, t.len);
-    if (!r.next(tbs)) return fail(r.err);
-    return hash_out(EVP_sha1(), tbs.start, tbs.total, out, len);
+    if (!r.next(tbs) || !r.next(alg) || alg.tag != 0x30 || !r.next(sig) || sig.tag != 0x03)
+        return fail(E_ASN1_CORRUPT);
+    der_reader ar(alg.v, alg.len);
+    if (!ar.next(oid_tlv) || oid_tlv.tag != 0x06)
+        return fail(E_ASN1_CORRUPT);
+    std::string oid = oid_decode(oid_tlv.v, oid_tlv.len);
+    const EVP_MD *md = md_of_oid(oid.c_str());
+    if (!md) return fail(NTE_BAD_ALGID_);
+    return hash_out(md, tbs.start, tbs.total, out, len);
 }
 
 /* ---- public key import ---- */

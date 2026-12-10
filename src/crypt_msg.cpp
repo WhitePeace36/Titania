@@ -71,22 +71,25 @@ std::string strip_pem(const std::string &s)
 }
 BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
 {
-    DWORD type = flags & 0xffff; bool nocrlf = flags & 0x40000000, nocr = flags & 0x80000000;
+    DWORD type = flags & 0xffff; bool nocrlf = (flags & 0x40000000) != 0, nocr = (flags & 0x80000000) != 0;
+    const char *eol = nocrlf ? "" : (nocr ? "\n" : "\r\n");
     switch (type) {
-    case 0: o = "-----BEGIN CERTIFICATE-----\r\n" + to_base64(d, n, true, true) + "-----END CERTIFICATE-----\r\n"; break;
+    case 0: o = std::string("-----BEGIN CERTIFICATE-----") + eol + to_base64(d, n, !nocrlf, !nocr) + "-----END CERTIFICATE-----" + eol; break;
     case 1: o = to_base64(d, n, !nocrlf, !nocr); break;
-    case 3: o = "-----BEGIN NEW CERTIFICATE REQUEST-----\r\n" + to_base64(d, n, true, true) + "-----END NEW CERTIFICATE REQUEST-----\r\n"; break;
-    case 9: o = "-----BEGIN X509 CRL-----\r\n" + to_base64(d, n, true, true) + "-----END X509 CRL-----\r\n"; break;
-    case 0xc: { char b[3]; for (DWORD i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } if (!nocrlf) o += nocr ? "\n" : "\r\n"; break; }
+    case 3: o = std::string("-----BEGIN NEW CERTIFICATE REQUEST-----") + eol + to_base64(d, n, !nocrlf, !nocr) + "-----END NEW CERTIFICATE REQUEST-----" + eol; break;
+    case 9: o = std::string("-----BEGIN X509 CRL-----") + eol + to_base64(d, n, !nocrlf, !nocr) + "-----END X509 CRL-----" + eol; break;
+    case 0xc: { char b[3]; for (DWORD i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } o += eol; break; }
     case 4: {
         char b[4];
-        for (DWORD i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; if (i + 1 < n) o += (i % 16 == 15) ? "\r\n" : (i % 8 == 7 ? "  " : " "); }
-        o += "\r\n"; break;
+        for (DWORD i = 0; i < n; i++) {
+            snprintf(b, sizeof b, "%02x", d[i]); o += b;
+            if (i + 1 < n) o += (i % 16 == 15) ? (nocrlf ? " " : eol) : (i % 8 == 7 && !nocrlf ? "  " : " ");
+        }
+        o += eol; break;
     }
     case 2: o.assign((const char *)d, n); break;
     default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    if (nocrlf) { std::string t; for (char c : o) if (c != '\r' && c != '\n') t += c; o = t; }
     return TRUE;
 }
 BOOL decode_string(const std::string &in, DWORD flags, std::vector<unsigned char> &out, DWORD *used)
@@ -118,6 +121,13 @@ BOOL decode_string(const std::string &in, DWORD flags, std::vector<unsigned char
 static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, char *out, DWORD *cch)
 {
     if (!d || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((flags & 0xffff) == 2 /* CRYPT_STRING_BINARY */) {
+        if (!out) { *cch = n; return TRUE; }
+        if (*cch < n) { *cch = n; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+        if (n) memcpy(out, d, n);
+        *cch = n;
+        return TRUE;
+    }
     std::string o; if (!encode_string(d, n, flags, o)) return FALSE;
     if (!out) { *cch = (DWORD)o.size() + 1; return TRUE; }
     if (*cch < o.size() + 1) { *cch = (DWORD)o.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
@@ -127,6 +137,14 @@ static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, 
 static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, WCHAR *out, DWORD *cch)
 {
     if (!d || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* CRYPT_STRING_BINARY copies raw bytes (no UTF-16 widening, no NUL terminator); *cch is byte count. */
+    if ((flags & 0xffff) == 2 /* CRYPT_STRING_BINARY */) {
+        if (!out) { *cch = n; return TRUE; }
+        if (*cch < n) { *cch = n; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+        if (n) memcpy(out, d, n);
+        *cch = n;
+        return TRUE;
+    }
     std::string o; if (!encode_string(d, n, flags, o)) return FALSE;
     if (!out) { *cch = (DWORD)o.size() + 1; return TRUE; }
     if (*cch < o.size() + 1) { *cch = (DWORD)o.size() + 1; tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
@@ -142,17 +160,18 @@ static BOOL string_to_binary(const std::string &s, DWORD flags, BYTE *out, DWORD
     if (skip) *skip = 0;
     if (!out) { *cb = (DWORD)v.size(); return TRUE; }
     if (*cb < v.size()) { *cb = (DWORD)v.size(); tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
-    memcpy(out, v.data(), v.size()); *cb = (DWORD)v.size();
+    if (!v.empty()) memcpy(out, v.data(), v.size());
+    *cb = (DWORD)v.size();
     return TRUE;
 }
 static WINAPI BOOL tt_CryptStringToBinaryA(const char *s, DWORD n, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!s || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return string_to_binary(n ? std::string(s, n) : std::string(s), flags, out, cb, skip, used);
 }
 static WINAPI BOOL tt_CryptStringToBinaryW(const WCHAR *s, DWORD n, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!s || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string a; size_t len = n ? n : tt_wcslen(s);
     for (size_t i = 0; i < len; i++) a += s[i] < 128 ? (char)s[i] : '?';
     return string_to_binary(a, flags, out, cb, skip, used);
