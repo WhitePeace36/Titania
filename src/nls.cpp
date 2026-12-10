@@ -957,19 +957,21 @@ DWORD coll_key(DWORD flags)
 /* key bit 32 in the cache: the collator itself ignores the word-sort characters */
 constexpr DWORD NATIVE_WS = 32;
 pthread_mutex_t coll_lock = PTHREAD_MUTEX_INITIALIZER;
-/* the locale's collator with the word-sort characters made completely ignorable, so CompareString
+/* the locale's collator with ASCII punctuation in Windows' order (by code, all before + < = > and the digits: ICU has
+ * "$" behind "@" and "|") and, for a word sort, its characters made completely ignorable, so CompareString
  * can hand both strings to ICU as they are; NULL when the tailoring is too large to recompile */
-UCollator *word_sort_collator(UCollator *base)
+UCollator *windows_collator(UCollator *base, bool word)
 {
     int32_t n = 0;
     const UChar *rules = ucol_getRules(base, &n);
     if (n > 8192) return nullptr;
-    static const char16_t extra[] = u"&[last tertiary ignorable]=\\-=\\'=\\uFF0D=\\uFF07";
-    std::vector<UChar> r((size_t)n + sizeof extra / sizeof extra[0]);
-    memcpy(r.data(), rules, (size_t)n * sizeof(UChar));
-    memcpy(r.data() + n, extra, sizeof extra);
+    static const char16_t order[] = u"&\\ <\\!<\\\"<\\#<\\$<\\%<\\&<\\(<\\)<\\*<\\,<\\.<\\/<\\:<\\;<\\?<\\@<\\[<\\\\<\\]<\\^<\\_<\\`<\\{<\\|<\\}<\\~";
+    static const char16_t ignored[] = u"&[last tertiary ignorable]=\\-=\\'=\uFF0D=\uFF07";
+    std::u16string r((const char16_t *)rules, (size_t)n);
+    r += order;
+    if (word) r += ignored;
     UParseError pe; UErrorCode e = U_ZERO_ERROR;
-    UCollator *c = ucol_openRules(r.data(), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
+    UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
     if (U_FAILURE(e)) return nullptr;
     return c;
 }
@@ -986,7 +988,7 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     UCollator *c = ucol_open(L->invariant ? "" : L->icu, &e);
     if (U_FAILURE(e)) return nullptr;
     *native_ws = false;
-    if (key & 16) if (UCollator *w = word_sort_collator(c)) { ucol_close(c); c = w; *native_ws = true; }
+    if (UCollator *w = windows_collator(c, key & 16)) { ucol_close(c); c = w; *native_ws = key & 16; }
     e = U_ZERO_ERROR;
     UColAttributeValue strength = (key & 2) ? UCOL_PRIMARY : (key & 1) ? UCOL_SECONDARY : UCOL_TERTIARY;
     ucol_setAttribute(c, UCOL_STRENGTH, strength, &e);
@@ -1021,15 +1023,19 @@ struct specials {
         if (!big) { heap.assign(b, b + n); big = true; }
         heap.push_back(x); n++;
     }
-    void add_char(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add((BYTE)(c == '-' || c == 0xFF0D ? 2 : 3)); }
+    void add_char(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add((BYTE)(c == '-' || c == 0xFF0D ? 2 : is_special(c) ? 3 : 4)); }
     int cmp(const specials &o) const { int m = std::min(n, o.n), d = memcmp(data(), o.data(), (size_t)m); return d ? d : n - o.n; }
 };
+/* ... and full-width forms, which Windows keeps apart (behind the others) without NORM_IGNOREWIDTH while ICU drops them with the case */
 void collect_specials(DWORD flags, const WCHAR *s, int n, specials &sp)
 {
+    bool word = word_sort(flags), wide = (coll_key(flags) & 3) && !(flags & NORM_IGNOREWIDTH);
     int kept = 0;
     for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
         WCHAR c = needs_fold(flags) ? fold_char(flags, s[i]) : s[i];
-        if (is_special(c)) sp.add_char(kept, c); else kept++;
+        if (word && is_special(c)) { sp.add_char(kept, c); continue; }
+        if (wide && c >= 0xFF01 && c <= 0xFF5E) sp.add_char(kept, c == 0xFF0D || c == 0xFF07 ? 0xFF01 : c);
+        kept++;
     }
 }
 /* the string the collator sees when it cannot take the original: folded, word-sort characters removed */
@@ -1076,7 +1082,7 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
         prepare(flags, native, b, lb, pb);
         r = ucol_strcoll(c, U(pa.s), pa.n, U(pb.s), pb.n);
     }
-    if (r == UCOL_EQUAL && word_sort(flags)) {
+    if (r == UCOL_EQUAL) {
         specials sa, sb;
         collect_specials(flags, a, la, sa);
         collect_specials(flags, b, lb, sb);
@@ -1097,7 +1103,7 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     prepared p;
     prepare(flags, native, s, len, p);
     specials sp;
-    if (word_sort(flags)) collect_specials(flags, s, len, sp);
+    collect_specials(flags, s, len, sp);
     uint8_t kbuf[512];
     int32_t kn = ucol_getSortKey(c, U(p.s), p.n, kbuf, sizeof kbuf);
     std::vector<uint8_t> big;

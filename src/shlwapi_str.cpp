@@ -26,8 +26,9 @@ int compare_w(DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
 template <class C> int locale_cmp(const C *a, const C *b, int n, bool ci)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
-    size_t la = slen(a), lb = slen(b);
-    if (n >= 0) { if (la > (size_t)n) la = (size_t)n; if (lb > (size_t)n) lb = (size_t)n; }
+    size_t max = n < 0 ? SIZE_MAX : (size_t)n, la = 0, lb = 0;   /* nothing behind the n characters is read */
+    while (la < max && a[la]) la++;
+    while (lb < max && b[lb]) lb++;
     int r;
     if constexpr (sizeof(C) == 1) {
         wstr x = to_w(std::string(a, la).c_str()), y = to_w(std::string(b, lb).c_str());
@@ -352,9 +353,13 @@ static WINAPI int tt_StrCmpNICA(const char *a, const char *b, int n) { return n 
 static WINAPI int tt_StrCmpNICW(const WCHAR *a, const WCHAR *b, int n) { return n <= 0 ? 0 : ordinal_cmp(a, b, n, true); }
 static WINAPI BOOL tt_StrIsIntlEqualA(BOOL cs, const char *a, const char *b, int n) { return intl_equal(cs, a, b, n); }
 static WINAPI BOOL tt_StrIsIntlEqualW(BOOL cs, const WCHAR *a, const WCHAR *b, int n) { return intl_equal(cs, a, b, n); }
-/* ChrCmpI: 0 when the characters match, else their order (-1, 1) */
-static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) { int x = fold<char>(ansi_char(a), true), y = fold<char>(ansi_char(b), true); return (x > y) - (x < y); }   /* see ansi_char */
-static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { int x = upc(a), y = upc(b); return (x > y) - (x < y); }
+/* ChrCmpI: 0 when the characters match, else their order (-1, 1), CompareString's as StrCmpI's */
+static WINAPI BOOL tt_ChrCmpIA(WORD a, WORD b) {
+    auto str = [](unsigned c) { char s[3] = { (char)c, (char)(c >> 8), 0 }; return to_w(s); };   /* see ansi_char */
+    wstr x = str(ansi_char(a)), y = str(ansi_char(b));
+    return locale_cmp(x.c_str(), y.c_str(), -1, true);
+}
+static WINAPI BOOL tt_ChrCmpIW(WCHAR a, WCHAR b) { return compare_w(NORM_IGNORECASE_, &a, 1, &b, 1) - 2; }
 
 static WINAPI char *tt_StrChrA(const char *s, WORD c) { return chr(s, c, false); }
 static WINAPI WCHAR *tt_StrChrW(const WCHAR *s, WCHAR c) { return chr(s, c, false); }

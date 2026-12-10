@@ -2616,7 +2616,19 @@ int main(int argc, char **argv)
     CHECK(StrCmpLogicalW(L"file2", L"file10") < 0 && StrCmpLogicalW(L"File10", L"file10") == 0);
     /* a missing string is CompareString's error (0, less 2); numbers of any length; equal numbers: leading zeros */
     CHECK(StrCmpLogicalW(NULL, L"a") == -2 && StrCmpLogicalW(L"a", NULL) == -2 && StrCmpLogicalW(NULL, NULL) == -2);
-    CHECK(StrCmpLogicalW(L"1000000000000000010", L"10000000000000000001") < 0 && StrCmpLogicalW(L"@", L"001") < 0 && StrCmpLogicalW(L"a", L"1") > 0);
+    /* ("a separator behind every 19 digits"; more leading zeros first, before what follows; full-width digits behind; "$" before "@") */
+    CHECK(StrCmpLogicalW(L"10000000000000000001", L"1000000000000000010") < 0 && StrCmpLogicalW(L"10000000000000000000", L"10000000000000000001") < 0);
+    CHECK(StrCmpLogicalW(L"001", L"1") < 0 && StrCmpLogicalW(L"02a", L"2") < 0 && StrCmpLogicalW(L"2", L"02a") > 0 && StrCmpLogicalW(L"a01", L"a2") < 0 && StrCmpLogicalW(L"b01", L"a1") > 0);
+    CHECK(StrCmpLogicalW(L"123", L"\xff11\xff12\xff13") < 0 && StrCmpLogicalW(L"\xff11\xff12\xff13", L"124") < 0 && StrCmpLogicalW(L"$", L"@") < 0 && StrCmpLogicalW(L"@", L"|") < 0 && StrCmpLogicalW(L"|", L"001") < 0);
+    CHECK(StrCmpIW(L"uFF0D", L"") > 0 && StrCmpIW(L"_", L"A") < 0 && ChrCmpIW(L'_', L'A') == -1);
+    {   /* the bounded ones stop at n: nothing behind it is read */
+        DWORD old; char *pg = VirtualAlloc(NULL, 8192, MEM_COMMIT, PAGE_READWRITE);
+        VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &old);
+        memcpy(pg + 4092, "abcd", 4); CHECK(StrCmpNA(pg + 4092, "abcdef", 4) == 0 && StrCmpNIA(pg + 4092, "ABCx", 4) < 0);
+        memcpy(pg + 4092, L"ab", 4); CHECK(StrCmpNW((WCHAR *)(pg + 4092), L"abc", 2) == 0 && StrIsIntlEqualW(TRUE, (WCHAR *)(pg + 4092), L"abc", 2));
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    CHECK(StrCmpLogicalW(L"@", L"001") < 0 && StrCmpLogicalW(L"a", L"1") > 0);
     /* the bounded comparisons set ERROR_INVALID_PARAMETER for a missing string (not StrCmpNA) */
     SetLastError(0xdeadbeef); CHECK(StrCmpNIA(NULL, NULL, 0) == -2 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(StrCmpNW(NULL, L"a", 1) == -2 && GetLastError() == ERROR_INVALID_PARAMETER);

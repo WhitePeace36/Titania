@@ -28,12 +28,50 @@ void put(WCHAR *dst, const ws &s, size_t cap = MAXP) { size_t n = s.size() < cap
 
 /* ------------------------------------------------------------------ Str* */
 
+inline bool digit(WCHAR c) { return c >= '0' && c <= '9'; }
+/* where the run of digits at or after i starts and ends */
+static bool next_digits(const WCHAR *s, size_t i, size_t *from, size_t *to)
+{
+    while (s[i] && !digit(s[i])) i++;
+    for (*from = i; digit(s[i]); i++) {}
+    *to = i;
+    return i > *from;
+}
+/* Explorer's order is CompareStringEx's by numbers, with two rules of its own: of two equal numbers the one with more leading
+ * zeros comes first, whatever follows ("02a" < "2"), and a run of digits is cut into groups of 19 */
 static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
 {
-    /* Explorer's order is CompareStringEx's; a missing string is its error 0 (Windows) */
     typedef int (WINAPI *cmp_t)(const WCHAR *, DWORD, const WCHAR *, int, const WCHAR *, int, void *, void *, LPARAM);
     static void *slot; cmp_t const cmp = (cmp_t)tt_cached_builtin(&slot, "kernel32", "CompareStringEx");
-    const DWORD flags = 0x8 | 0x10 | 0x10000 | 0x20000;   /* SORT_DIGITSASNUMBERS, LINGUISTIC_IGNORECASE, NORM_IGNOREKANATYPE, NORM_IGNOREWIDTH */
+    const DWORD flags = 0x8 | 0x1;   /* SORT_DIGITSASNUMBERS, NORM_IGNORECASE */
+    if (!a || !b) return cmp(nullptr, flags, a, -1, b, -1, nullptr, nullptr, 0) - 2;   /* its error 0 (Windows) */
+    ws cut[2];
+    bool zeros = false;
+    for (int i = 0; i < 2; i++) {
+        const WCHAR *&s = i ? b : a;
+        bool longer = false;
+        for (size_t at = 0, from, to; next_digits(s, at, &from, &to); at = to) {
+            if (s[from] == '0' && to - from > 1) zeros = true;
+            if (to - from > 19) longer = true;
+        }
+        if (!longer) continue;
+        size_t at = 0, from, to;
+        for (; next_digits(s, at, &from, &to); at = to) {
+            cut[i].append((const char16_t *)s + at, from - at);
+            for (; to - from > 19; from += 19) { cut[i].append((const char16_t *)s + from, 19); cut[i] += u' '; }
+            cut[i].append((const char16_t *)s + from, to - from);
+        }
+        cut[i] += (const char16_t *)s + at;
+        s = (const WCHAR *)cut[i].c_str();
+    }
+    for (size_t i = 0, j = 0, fa, ta, fb, tb; zeros && next_digits(a, i, &fa, &ta) && next_digits(b, j, &fb, &tb); i = ta, j = tb) {
+        size_t za = 0, zb = 0;
+        while (a[fa + za] == '0') za++;
+        while (b[fb + zb] == '0') zb++;
+        if (za == zb) continue;
+        if (cmp(nullptr, flags, a, (int)ta, b, (int)tb, nullptr, nullptr, 0) != 2) break;   /* they differ before: the usual order */
+        return za > zb ? -1 : 1;
+    }
     return cmp(nullptr, flags, a, -1, b, -1, nullptr, nullptr, 0) - 2;
 }
 /* StrFormatByteSize / StrFormatKBSize as Explorer shows sizes: below 1024 "N bytes"; otherwise three
