@@ -34,6 +34,7 @@
 #include <deque>
 #include <vector>
 #include <algorithm>
+#include <climits>
 
 extern bool tt_hbroker_window_info(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern bool tt_hbroker_embed_asked(pid_t pid, uint64_t start, uint32_t child, uint32_t parent);
@@ -1535,8 +1536,10 @@ static int poll_in_eintr(int fd, int timeout_ms)
     for (;;) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        int64_t rem = (int64_t)(dl.tv_sec - now.tv_sec) * 1000 + (dl.tv_nsec - now.tv_nsec) / 1000000;
-        if (rem <= 0) return 0;
+        int64_t rem_ns = (int64_t)(dl.tv_sec - now.tv_sec) * 1000000000LL + (dl.tv_nsec - now.tv_nsec);
+        if (rem_ns <= 0) return 0;
+        int64_t rem = (rem_ns + 999999) / 1000000;
+        if (rem > INT_MAX) rem = INT_MAX;
         pollfd p = { fd, POLLIN, 0 };
         int r = poll(&p, 1, (int)rem);
         if (r < 0 && errno == EINTR) continue;
