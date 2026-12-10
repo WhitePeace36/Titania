@@ -832,11 +832,9 @@
       "qi:ProtocolObj::QueryInterface"
     ],
     "src/p2_web_script_classes.cpp": [
-      "qi:ActiveScriptEngineObj::QueryInterface",
       "qi:DictionaryObj::QueryInterface",
       "qi:DriveCollectionObj::QueryInterface",
       "qi:DriveObj::QueryInterface",
-      "qi:EmptyDispatchObj::QueryInterface",
       "qi:FileCollectionObj::QueryInterface",
       "qi:FileObj::QueryInterface",
       "qi:FileSystemObjectObj::QueryInterface",
