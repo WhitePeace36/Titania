@@ -769,12 +769,12 @@ void tt_stack_guard_disarm(tt_thread *t)
     }
 }
 /* The stack of a fiber CreateFiber made (fiber.cpp): TT_FIBER_GUARD bytes without access at its low end. */
+extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo);   /* fiber.cpp */
 static bool on_fiber_stack(tt_thread *t, uintptr_t *lo)
 {
-    if (!t || !t->teb || !*(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) || !(t->teb[TT_64 ? 0x17EE : 0xFCA] & 4)) return false;   /* TEB.FiberData, SameTebFlags.HasFiberData */
-    uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit), z = (uintptr_t)t->stack_zone;
+    if (!t || !t->teb) return false;
     *lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
-    return *lo && !(*lo & 0xFFF) && limit == *lo + TT_FIBER_GUARD && !(z >= *lo && z < limit);
+    return *(uintptr_t *)(t->teb + TEB_StackLimit) == *lo + TT_FIBER_GUARD && tt_fiber_owns_stack(t, *lo);
 }
 /* For the fault handlers: a touch of it opens all but the lowest page, the room for the overflow's handlers. */
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr)

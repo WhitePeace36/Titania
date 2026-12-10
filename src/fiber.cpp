@@ -26,6 +26,8 @@ struct tt_fiber {
     void *seh;                    /* x86: the fiber's fs:[0] SEH chain while not running */
     void *guards;                 /* x64: the fiber's tt_seh_guard frames while not running (seh.cpp) */
     void *stack_base, *stack_limit, *dealloc;
+    void **so_slot, *so_ret, *so_addr;   /* while not running: its pending stack overflow (tt_thread) */
+    ULONG guaranteed;             /* and its SetThreadStackGuarantee */
     size_t alloc_size;            /* 0 for a converted thread (its stack is not ours) */
     void (WINAPI *proc)(void *);
     void **fls;                   /* FLS values while not running */
@@ -163,7 +165,8 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     size_t size = reserve > commit ? reserve : commit;
     if (size < (256u << 10)) size = 1u << 20;              /* the usual 1 MiB image default */
-    size = (size + 0xFFFF) & ~(size_t)0xFFFF;
+    if (size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    size = (size + TT_FIBER_GUARD + 0xFFFF) & ~(size_t)0xFFFF;   /* the guard on top of what the program asked for */
     uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     mprotect(mem, TT_FIBER_GUARD, PROT_NONE);                /* opened at its first touch, STATUS_STACK_OVERFLOW (kernel32_vm.cpp) */
@@ -208,6 +211,10 @@ static WINAPI void tt_SwitchToFiber(void *target)
     TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
     tt_thread *t = tt_current();
     t->stack_base = to->stack_base; t->stack_limit = to->stack_limit;
+    from->so_slot = t->so_slot; from->so_ret = t->so_ret; from->so_addr = t->so_addr;
+    t->so_ret = to->so_ret; t->so_addr = to->so_addr; t->so_slot = to->so_slot;
+    from->guaranteed = TEB_FIELD(ULONG, TEB_GuaranteedStackBytes);
+    TEB_FIELD(ULONG, TEB_GuaranteedStackBytes) = to->guaranteed;
     TEB_FIELD(tt_fiber *, TEB_FiberData) = to;
 #ifndef __x86_64__   /* each fiber has its own SEH chain */
     from->seh = TEB_FIELD(void *, TEB_ExceptionList);
@@ -244,6 +251,14 @@ static WINAPI void tt_SwitchToFiber(void *target)
 /* for the stop handler's walk to the program's last frame (process.cpp): code that moves the thread to another
  * stack, where the walk ends (the frame it finds may be on the stack the thread leaves) */
 extern "C" bool tt_fiber_switch_fn(uintptr_t fn) { return fn == (uintptr_t)tt_SwitchToFiber || fn == (uintptr_t)tt_ConvertFiberToThread; }
+/* for the fault handlers: the running fiber is one CreateFiber made, on its stack at lo (no pointer of the TEB is trusted) */
+extern "C" bool tt_fiber_owns_stack(tt_thread *t, uintptr_t lo)
+{
+    if (!(t->teb[TEB_SameTebFlags] & 4)) return false;
+    tt_fiber *f = *(tt_fiber **)(t->teb + TEB_FiberData);
+    size_t dealloc, size;
+    return f && tt_peek_word((const size_t *)&f->dealloc, &dealloc) && dealloc == lo && tt_peek_word(&f->alloc_size, &size) && size;
+}
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
 static WINAPI void tt_DeleteFiber(void *fiber)
 {

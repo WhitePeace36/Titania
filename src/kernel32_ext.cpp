@@ -96,13 +96,17 @@ static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *hig
     }
     *low = *high = 0;
 }
-/* Windows reserves this much stack for stack-overflow handling; signals run on the alternate stack here */
+/* the stack kept for the handlers of an overflow (kernel32_vm.cpp stack_room): it only grows */
 static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
 {
     if (!size) return FALSE;
     ULONG *guarantee = (ULONG *)(tt_teb() + TEB_GuaranteedStackBytes), old = *guarantee;
-    if (*size) *guarantee = (*size + 0xFFF) & ~0xFFFu;
+    uint64_t want = ((uint64_t)*size + 0xFFF) & ~(uint64_t)0xFFF;
+    if (TT_64 && want == 0x1000) want = 0x2000;   /* two pages at least */
     *size = old;
+    if (want >= *(uintptr_t *)(tt_teb() + TEB_StackBase) - *(uintptr_t *)(tt_teb() + TEB_DeallocationStack))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (want > old) *guarantee = (ULONG)want;
     return TRUE;
 }
 struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
