@@ -389,9 +389,6 @@
       "qi:LegacyBuffer::QueryInterface",
       "qi:MediaType::QueryInterface"
     ],
-    "src/mftransform.cpp": [
-      "qi:Transform::QueryInterface"
-    ],
     "src/misc.cpp": [
       "qi:CallContext::QueryInterface",
       "qi:CallingProcess::QueryInterface",

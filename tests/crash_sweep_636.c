@@ -355,10 +355,10 @@ static void test_webservices_struct_content(void)
 
             struct WS_FIELD_DESC_ f2;
             memset(&f2, 0, sizeof(f2));
-            f2.mapping = 5; /* WS_ATTRIBUTE_FIELD_MAPPING */
+            f2.mapping = 1; /* WS_ATTRIBUTE_FIELD_MAPPING */
             f2.localName = &s_gt;
             f2.ns = &ns;
-            f2.type = 22; /* WS_WSZ_TYPE */
+            f2.type = 17; /* WS_WSZ_TYPE */
             f2.options = 0x20; /* WS_FIELD_OPTIONAL */
             struct WS_FIELD_DESC_ *fields2[1] = { &f2 };
             struct WS_STRUCT_DESC_ s2;
@@ -424,7 +424,9 @@ static void test_dwrite_gdimem_loader(void)
         if (SUCCEEDED(((pGetGdi_t)fv[17])(fac, &gdi)) && gdi) {
             HDC hdc = CreateCompatibleDC(NULL);
             void *face = NULL;
-            if (hdc && SUCCEEDED(((pFaceFromHdc_t)(*(void ***)gdi)[7])(gdi, hdc, &face)) && face) {
+            HRESULT hr_hdc = hdc ? ((pFaceFromHdc_t)(*(void ***)gdi)[6])(gdi, hdc, &face) : E_FAIL;
+            CHECK(hr_hdc == S_OK && face != NULL, "CreateFontFaceFromHdc hr=0x%08lx", (unsigned long)hr_hdc);
+            if (SUCCEEDED(hr_hdc) && face) {
                 UINT32 cnt = 1;
                 void *ff = NULL;
                 if (SUCCEEDED(((pGetFiles_t)(*(void ***)face)[4])(face, &cnt, &ff)) && ff) {

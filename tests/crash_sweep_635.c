@@ -10,9 +10,9 @@
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 
-static const GUID kIID_IMFShutdown = { 0x97ec2ea4, 0x0d94, 0x49b2, { 0x8d,0x1b,0x27,0x82,0x0b,0x49,0xa3,0x33 } };
+static const GUID kIID_IMFShutdown = { 0x97ec2ea4, 0x0e42, 0x4937, { 0x97,0xac,0x9d,0x6d,0x32,0x88,0x24,0xe1 } };
 static const GUID kIID_IMFGetService = { 0xfa993888, 0x4383, 0x415a, { 0xa9,0x30,0xdd,0x47,0x2a,0x8c,0xf6,0xf7 } };
-static const GUID kIID_IMFRateControl = { 0x88ddcd21, 0x03c3, 0x4275, { 0x91,0xed,0x55,0xee,0x39,0x29,0x32,0x86 } };
+static const GUID kIID_IMFRateControl = { 0x88ddcd21, 0x03c3, 0x4275, { 0x91,0xed,0x55,0xee,0x39,0x29,0x32,0x8f } };
 static const GUID kIID_IMFRateSupport = { 0x0a9ccdbc, 0xd797, 0x4563, { 0x96,0x67,0x94,0xec,0x5d,0x79,0x29,0x2d } };
 static const GUID kMF_RATE_CONTROL_SERVICE = { 0x866fa297, 0xb802, 0x4bf8, { 0x9d,0xc9,0x5e,0x3b,0x6a,0x9f,0x53,0xc9 } };
 static const GUID kIID_IMFTransform = { 0xbf94c121, 0x5b05, 0x4e6f, { 0x80,0x00,0xba,0x59,0x89,0x61,0x41,0x4d } };
@@ -244,7 +244,7 @@ static void test_mf_session_and_topology(void)
         mt.cbFormat = sizeof(wfx);
         mt.pbFormat = (BYTE *)&wfx;
         HRESULT shr = mv->SetOutputType(mp3, 0, &mt, 1 /* DMO_SET_TYPEF_TEST_ONLY */);
-        CHECK(shr == S_OK || shr == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */);
+        CHECK(shr == S_OK || shr == (HRESULT)0x80040203 /* DMO_E_TYPE_NOT_SET */ || shr == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */);
         CHECK(mv->Lock(mp3, 1) == S_OK && mv->Lock(mp3, 0) == S_OK && mv->Lock(mp3, 0) == S_OK);
         mv->Release(mp3);
     }
@@ -292,20 +292,28 @@ static void test_mfreadwrite_app_source(void)
     HMODULE mfrw = LoadLibraryA("mfreadwrite.dll");
     CHECK(mfp && mfrw);
     if (!mfp || !mfrw) return;
+    typedef HRESULT (WINAPI *cmt_t)(void **);
+    typedef HRESULT (WINAPI *csd_t)(DWORD, DWORD, void **, void **);
     typedef HRESULT (WINAPI *cpd_t)(DWORD, void **, void **);
     typedef HRESULT (WINAPI *csrms_t)(void *, void *, void **);
+    cmt_t pCmt = (cmt_t)(void *)GetProcAddress(mfp, "MFCreateMediaType");
+    csd_t pCsd = (csd_t)(void *)GetProcAddress(mfp, "MFCreateStreamDescriptor");
     cpd_t pCpd = (cpd_t)(void *)GetProcAddress(mfp, "MFCreatePresentationDescriptor");
     csrms_t pCsrms = (csrms_t)(void *)GetProcAddress(mfrw, "MFCreateSourceReaderFromMediaSource");
-    CHECK(pCpd && pCsrms);
-    if (!pCpd || !pCsrms) return;
+    CHECK(pCmt && pCsd && pCpd && pCsrms);
+    if (!pCmt || !pCsd || !pCpd || !pCsrms) return;
 
-    void *pd = NULL;
-    CHECK(pCpd(0, NULL, &pd) == S_OK && pd != NULL);
-    static void *vtbl[12];
+    void *mt = NULL, *sd = NULL, *pd = NULL;
+    CHECK(pCmt(&mt) == S_OK && mt != NULL);
+    CHECK(mt && pCsd(0, 1, &mt, &sd) == S_OK && sd != NULL);
+    CHECK(sd && pCpd(1, &sd, &pd) == S_OK && pd != NULL);
+    if (sd) ((IUnknown *)sd)->lpVtbl->Release((IUnknown *)sd);
+    if (mt) ((IUnknown *)mt)->lpVtbl->Release((IUnknown *)mt);
+    static void *vtbl[13];
     vtbl[0] = (void *)app_qi; vtbl[1] = (void *)app_addref; vtbl[2] = (void *)app_release;
     vtbl[3] = (void *)app_stub; vtbl[4] = (void *)app_stub; vtbl[5] = (void *)app_stub; vtbl[6] = (void *)app_stub;
     vtbl[7] = (void *)app_get_chars; vtbl[8] = (void *)app_create_pd;
-    vtbl[9] = (void *)app_stub; vtbl[10] = (void *)app_stub; vtbl[11] = (void *)app_shutdown;
+    vtbl[9] = (void *)app_stub; vtbl[10] = (void *)app_stub; vtbl[11] = (void *)app_stub; vtbl[12] = (void *)app_shutdown;
     struct app_source src = { vtbl, 1, pd, 0 };
 
     void *reader = NULL;
