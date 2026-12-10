@@ -1359,12 +1359,14 @@ public:
         }
         ComRef<IMFMediaSession_> s_ref, old_s;
         ComRef<IMFPresentationClock_> pc_ref, old_pc;
-        if (!ComRef<IMFMediaSession_>::adopt(s, s_ref)) {
+        if (!ComRef<IMFMediaSession_>::retain(s, s_ref)) {
             if (pc) pc->Release();
+            if (s) { s->Shutdown(); s->Release(); }
             return E_OUTOFMEMORY;
         }
+        if (s) s->Release();
         if (pc && !ComRef<IMFPresentationClock_>::adopt(pc, pc_ref)) {
-            s_ref.get()->Shutdown();
+            if (s_ref) s_ref.get()->Shutdown();
             return E_OUTOFMEMORY;
         }
         bool shut = false;
@@ -1385,6 +1387,8 @@ public:
             if (s_ref) s_ref.get()->Shutdown();
             return MF_E_SHUTDOWN;
         }
+        old_pc.reset();
+        if (old_s) { old_s.get()->Shutdown(); old_s.reset(); }
         return S_OK;
     }
 

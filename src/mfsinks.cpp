@@ -453,7 +453,6 @@ public:
             shutdown_ = true;
             dropped = std::move(items_);
             clock.swap(clock_);
-            stream_.queue()->Shutdown();
             wake();
             bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
             if (!self) {
@@ -461,6 +460,7 @@ public:
             }
         }
         drop_items(dropped, E_ABORT_);
+        stream_.queue()->Shutdown();
         if (clock) { clock.get()->RemoveClockStateSink(&clock_sink_); clock.reset(); }
         r_->shutdown();
         return S_OK;
@@ -660,9 +660,9 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         sink->state_ = Sink::STOPPED;
         dropped = std::move(sink->items_);
         sink->outstanding_ = 0;
-        sink->stream_.event(MEStreamSinkStopped);
     }
     sink->drop_items(dropped, E_ABORT_);
+    sink->stream_.event(MEStreamSinkStopped);
     sink->r_->clock_stop();
     return S_OK;
 }

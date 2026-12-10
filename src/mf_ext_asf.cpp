@@ -770,26 +770,42 @@ public:
     {
         Profile *p = new (std::nothrow) Profile;
         if (!p) return nullptr;
-        bool ok = true;
+        std::vector<StreamConfig *> snap_streams;
+        std::vector<MutualExclusion *> snap_mutexes;
+        StreamPrioritization *snap_prio = nullptr;
         {
             tt::ScopedLock l(lock_);
             p->items_ = items_;
-            for (StreamConfig *s : streams_) {
-                StreamConfig *c = s->clone();
-                if (!c) { ok = false; break; }
-                p->streams_.push_back(c);
-            }
+            snap_streams = streams_;
+            for (StreamConfig *s : snap_streams) s->grab_ref();
+            snap_mutexes = mutexes_;
+            for (MutualExclusion *m : snap_mutexes) m->grab_ref();
+            snap_prio = prio_;
+            if (snap_prio) snap_prio->grab_ref();
+        }
+        bool ok = true;
+        for (StreamConfig *s : snap_streams) {
             if (ok) {
-                for (MutualExclusion *m : mutexes_) {
-                    MutualExclusion *c = m->clone_me();
-                    if (!c) { ok = false; break; }
-                    p->mutexes_.push_back(c);
-                }
+                StreamConfig *c = s->clone();
+                if (!c) ok = false;
+                else p->streams_.push_back(c);
             }
-            if (ok && prio_) {
-                p->prio_ = prio_->clone_me();
+            s->Release();
+        }
+        for (MutualExclusion *m : snap_mutexes) {
+            if (ok) {
+                MutualExclusion *c = m->clone_me();
+                if (!c) ok = false;
+                else p->mutexes_.push_back(c);
+            }
+            m->Release();
+        }
+        if (snap_prio) {
+            if (ok) {
+                p->prio_ = snap_prio->clone_me();
                 if (!p->prio_) ok = false;
             }
+            snap_prio->Release();
         }
         if (!ok) { p->Release(); return nullptr; }
         return p;

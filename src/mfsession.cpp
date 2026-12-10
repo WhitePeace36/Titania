@@ -1449,7 +1449,7 @@ public:
             if (((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IMFMediaStream, (void **)&raw) >= 0 && raw) {
                 IMFStreamDescriptor_ *sd = nullptr;
                 if (raw->GetStreamDescriptor(&sd) >= 0 && sd) { sd->GetStreamIdentifier(&stream_id); sd->Release(); }
-                raw->GetMediaSource(&stream_src);
+                if (raw->GetMediaSource(&stream_src) < 0) stream_src = nullptr;
                 ComRef<IMFMediaStream_>::adopt(raw, new_stream);
             }
         }
