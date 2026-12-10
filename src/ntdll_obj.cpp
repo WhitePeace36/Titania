@@ -1005,6 +1005,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     OA oa_copy = {};
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
@@ -1080,6 +1081,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (!target_us || !obj_probe_read_range(target_us, sizeof(UNICODE_STRING), &pst))
         return target_us ? pst : ST_INVALID_PARAMETER;
     UNICODE_STRING tus;
@@ -1188,6 +1190,7 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     OA oa_copy = {};
     int dir = DIR_ROOT;
     if (NTSTATUS st = resolve_open_target(oa, false, oa_copy, &dir, nullptr)) return st;
@@ -1318,6 +1321,7 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     OA oa_copy = {};
     std::u16string target;
     int dyn_link_id = -1;
@@ -1436,6 +1440,7 @@ static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationEvent, SynchronizationEvent */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -1456,6 +1461,7 @@ static NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
@@ -1513,6 +1519,7 @@ static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;
@@ -1532,6 +1539,7 @@ static NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
@@ -1598,6 +1606,7 @@ static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (max <= 0 || init < 0 || init > max) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -1618,6 +1627,7 @@ static NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
@@ -1673,6 +1683,7 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationTimer, SynchronizationTimer */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -1693,6 +1704,7 @@ static NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
@@ -2088,6 +2100,7 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (flags) return ST_INVALID_PARAMETER;
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
@@ -2130,6 +2143,7 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;

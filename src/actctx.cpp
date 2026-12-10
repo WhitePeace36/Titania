@@ -1759,6 +1759,85 @@ static_assert(sizeof(ACTCTX_ASM_DETAILED_INFO_) == (TT_64 ? 104 : 88) &&
               offsetof(ACTCTX_ASM_DETAILED_INFO_, ulFileCount) == (TT_64 ? 96 : 80),
               "ACTIVATION_CONTEXT_ASSEMBLY_DETAILED_INFORMATION ABI");
 
+struct COMPAT_ELEM_ {
+    GUID Id;
+    DWORD Type;
+    DWORD pad;
+    alignas(8) uint64_t MaxVersionTested;
+};
+struct COMPAT_INFO_HDR_ {
+    DWORD ElementCount;
+    DWORD pad;
+};
+static_assert(sizeof(COMPAT_ELEM_) == 32 && offsetof(COMPAT_ELEM_, MaxVersionTested) == 24, "COMPATIBILITY_CONTEXT_ELEMENT ABI");
+static_assert(sizeof(COMPAT_INFO_HDR_) == 8, "ACTIVATION_CONTEXT_COMPATIBILITY_INFORMATION header ABI");
+
+static bool parse_maxver_id(const std::string &s, uint64_t *out)
+{
+    unsigned p[4] = { 0, 0, 0, 0 };
+    int idx = 0;
+    size_t i = 0;
+    if (s.empty()) return false;
+    while (i < s.size()) {
+        if (idx >= 4) return false;
+        size_t start = i;
+        unsigned v = 0;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+            v = v * 10u + (unsigned)(s[i] - '0');
+            if (v > 65535u) return false;
+            i++;
+        }
+        if (i == start) return false;
+        p[idx++] = v;
+        if (i < s.size()) {
+            if (s[i] != '.') return false;
+            i++;
+            if (i == s.size()) return false;
+        }
+    }
+    if (idx < 2) return false;
+    *out = ((uint64_t)p[0] << 48) | ((uint64_t)p[1] << 32) | ((uint64_t)p[2] << 16) | (uint64_t)p[3];
+    return true;
+}
+
+static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t len)
+{
+    std::vector<COMPAT_ELEM_> out;
+    if (!xml || !len || len > INT32_MAX) return out;
+    xmlDocPtr d = xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    if (!d) return out;
+    xmlNode *root = xmlDocGetRootElement(d);
+    for (xmlNode *c = root ? root->children : nullptr; c && out.size() < 4096; c = c->next) {
+        if (c->type != XML_ELEMENT_NODE || strcmp((const char *)c->name, "compatibility")) continue;
+        if (c->ns && c->ns->href && strcmp((const char *)c->ns->href, "urn:schemas-microsoft-com:compatibility.v1")) continue;
+        for (xmlNode *app = c->children; app && out.size() < 4096; app = app->next) {
+            if (app->type != XML_ELEMENT_NODE || strcmp((const char *)app->name, "application")) continue;
+            for (xmlNode *e = app->children; e && out.size() < 4096; e = e->next) {
+                if (e->type != XML_ELEMENT_NODE) continue;
+                if (!strcmp((const char *)e->name, "supportedOS")) {
+                    GUID g = {};
+                    if (guid_of(attr(e, "Id"), &g)) {
+                        COMPAT_ELEM_ el = {};
+                        el.Id = g;
+                        el.Type = 1 /* ACTCTX_COMPATIBILITY_ELEMENT_TYPE_OS */;
+                        out.push_back(el);
+                    }
+                } else if (!strcmp((const char *)e->name, "maxversiontested")) {
+                    uint64_t v = 0;
+                    if (parse_maxver_id(attr(e, "Id"), &v)) {
+                        COMPAT_ELEM_ el = {};
+                        el.Type = 3 /* ACTCTX_COMPATIBILITY_ELEMENT_TYPE_MAXVERSIONTESTED */;
+                        el.MaxVersionTested = v;
+                        out.push_back(el);
+                    }
+                }
+            }
+        }
+    }
+    xmlFreeDoc(d);
+    return out;
+}
+
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)
 {
     if (written && !tt_mem_writable(written, sizeof(*written))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
@@ -1873,11 +1952,25 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         ctx_release(c);
         return TRUE;
     }
+    if (cls == 6) {
+        std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(c->manifest, c->manifest_len);
+        SIZE_T need = sizeof(COMPAT_INFO_HDR_) + elems.size() * sizeof(COMPAT_ELEM_);
+        if (written) *written = need;
+        if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        memset(buf, 0, need);
+        COMPAT_INFO_HDR_ hdr = {};
+        hdr.ElementCount = (DWORD)elems.size();
+        memcpy(buf, &hdr, sizeof hdr);
+        if (!elems.empty())
+            memcpy((BYTE *)buf + sizeof(COMPAT_INFO_HDR_), elems.data(), elems.size() * sizeof(COMPAT_ELEM_));
+        ctx_release(c);
+        return TRUE;
+    }
     SIZE_T need = 0;
     switch (cls) {
     case 1: need = 2 * sizeof(void *); break;
     case 5: need = 3 * sizeof(DWORD); break;
-    case 6: need = sizeof(DWORD); break;
     default: ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     if (written) *written = need;
@@ -1887,7 +1980,6 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
     switch (cls) {
     case 1: ((HANDLE *)buf)[0] = (HANDLE)c; c = nullptr; break;   /* the caller releases it */
     case 5: ((DWORD *)buf)[1] = 1; break;          /* ACTCTX_RUN_LEVEL_AS_INVOKER */
-    case 6: break;                                 /* no compatibility elements */
     }
     ctx_release(c);
     return TRUE;

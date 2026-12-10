@@ -1846,17 +1846,68 @@ static WINAPI LPSTR tt_GetCommandLineA(void) { return tt_cmdline_acp(); }
 static WINAPI LPWSTR tt_GetCommandLineW(void) { return tt_cmdline_w; }
 
 typedef struct { DWORD cb; LPSTR lpReserved, lpDesktop, lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; } STARTUPINFOA;
-static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
+static char *startup_ansi_dup(const UNICODE_STRING *us, std::atomic<char *> &cache)
 {
-    if (!si) return;
-    memset(si, 0, sizeof *si); si->cb = sizeof *si; si->wShowWindow = 1;
-    si->hStdInput = tt_std_handle(0); si->hStdOutput = tt_std_handle(1); si->hStdError = tt_std_handle(2);
+    if (!us || !us->Buffer || !us->Length) return NULL;
+    char *r = cache.load(std::memory_order_acquire);
+    if (r) return r;
+    r = tt_w2a(us->Buffer, (int)(us->Length / 2), tt_acp);
+    if (!r) return NULL;
+    char *exp = nullptr;
+    if (!cache.compare_exchange_strong(exp, r, std::memory_order_acq_rel)) { free(r); return exp; }
+    return r;
+}
+static void fill_startup_info(STARTUPINFOA *si, bool wide)
+{
+    if (!si || !tt_mem_writable(si, sizeof *si)) return;
+    HANDLE saved_in = si->hStdInput, saved_out = si->hStdOutput, saved_err = si->hStdError;
+    memset(si, 0, sizeof *si);
+    si->cb = sizeof *si;
+    si->wShowWindow = 1;
+    RTL_USER_PROCESS_PARAMETERS *pp = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : NULL;
+    if (pp) {
+        si->dwX = pp->StartingX; si->dwY = pp->StartingY;
+        si->dwXSize = pp->CountX; si->dwYSize = pp->CountY;
+        si->dwXCountChars = pp->CountCharsX; si->dwYCountChars = pp->CountCharsY;
+        si->dwFillAttribute = pp->FillAttribute;
+        si->dwFlags = pp->WindowFlags;
+        si->wShowWindow = (WORD)pp->ShowWindowFlags;
+        if (wide) {
+            si->lpDesktop = (LPSTR)pp->DesktopInfo.Buffer;
+            si->lpTitle = (LPSTR)pp->WindowTitle.Buffer;
+            si->lpReserved = (LPSTR)pp->ShellInfo.Buffer;
+        } else {
+            static std::atomic<char *> desk_a, title_a, res_a;
+            si->lpDesktop = startup_ansi_dup(&pp->DesktopInfo, desk_a);
+            si->lpTitle = startup_ansi_dup(&pp->WindowTitle, title_a);
+            si->lpReserved = startup_ansi_dup(&pp->ShellInfo, res_a);
+        }
+        if (pp->WindowFlags & 0x100 /* STARTF_USESTDHANDLES */) {
+            si->hStdInput = pp->StdInput;
+            si->hStdOutput = pp->StdOutput;
+            si->hStdError = pp->StdError;
+        } else if (wide) {
+            /* Windows GetStartupInfoW leaves hStd* untouched when STARTF_USESTDHANDLES is clear */
+            si->hStdInput = saved_in;
+            si->hStdOutput = saved_out;
+            si->hStdError = saved_err;
+        } else {
+            si->hStdInput = INVALID_HANDLE_VALUE;
+            si->hStdOutput = INVALID_HANDLE_VALUE;
+            si->hStdError = INVALID_HANDLE_VALUE;
+        }
+    } else if (wide) {
+        si->hStdInput = saved_in; si->hStdOutput = saved_out; si->hStdError = saved_err;
+    } else {
+        si->hStdInput = INVALID_HANDLE_VALUE; si->hStdOutput = INVALID_HANDLE_VALUE; si->hStdError = INVALID_HANDLE_VALUE;
+    }
     if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size) {
         si->cbReserved2 = (WORD)tt_spawn_info->reserved2_size;
         si->lpReserved2 = (BYTE *)tt_spawn_info + tt_spawn_info->reserved2_off;
     }
 }
-static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { tt_GetStartupInfoA(si); }
+static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si) { fill_startup_info(si, false); }
+static WINAPI void tt_GetStartupInfoW(STARTUPINFOA *si) { fill_startup_info(si, true); }
 
 TT_EXPORTS("kernel32", process_env, TT_X(GetEnvironmentVariableA), TT_X(GetEnvironmentVariableW), TT_X(SetEnvironmentVariableA),
     TT_X(SetEnvironmentVariableW), TT_X(GetEnvironmentStringsA), TT_X(GetEnvironmentStringsW),

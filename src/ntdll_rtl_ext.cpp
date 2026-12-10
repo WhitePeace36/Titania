@@ -230,12 +230,18 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
                 ULONG cp = (got - offset) < (ULONG)(de - dc) ? (got - offset) : (ULONG)(de - dc);
                 memcpy(dc, tmp + offset, cp);
                 dc += cp;
+            } else {
+                ULONG z = (0x1000u - offset) < (ULONG)(de - dc) ? (0x1000u - offset) : (ULONG)(de - dc);
+                if (z) { memset(dc, 0, z); dc += z; }
             }
         } else {
             if (csz > offset) {
                 ULONG cp = (csz - offset) < (ULONG)(de - dc) ? (csz - offset) : (ULONG)(de - dc);
                 memcpy(dc, sc + offset, cp);
                 dc += cp;
+            } else {
+                ULONG z = (0x1000u - offset) < (ULONG)(de - dc) ? (0x1000u - offset) : (ULONG)(de - dc);
+                if (z) { memset(dc, 0, z); dc += z; }
             }
         }
         sc += csz;

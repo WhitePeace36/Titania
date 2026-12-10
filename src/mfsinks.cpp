@@ -197,6 +197,15 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override;
 };
+class SinkEventGen final : public EventGen<SinkEventGen, IMFMediaEventGenerator_> {
+public:
+    Sink *sink;
+    explicit SinkEventGen(Sink *s) : sink(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    IMFMediaEventQueue_ *queue() { return queue_; }
+};
 
 struct Item { IMFSample_ *sample; PROPVARIANT context; };
 
@@ -208,6 +217,7 @@ public:
     StreamSink stream_{ this };
     ClockSink clock_sink_{ this };
     Services services_{ this };
+    SinkEventGen events_{ this };
     ComRef<IMFPresentationClock_> clock_;
     ComRef<IMFPresentationTimeSource_> time_source_;   /* tear-off, made on first use */
     IMFMediaType_ *current_ = nullptr;
@@ -333,6 +343,7 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (*piid == IID_IMFClockStateSink) { *out = &clock_sink_; AddRef(); return S_OK; }
         if (*piid == IID_IMFGetService) { *out = &services_; AddRef(); return S_OK; }
+        if (*piid == IID_IMFMediaEventGenerator) { *out = &events_; AddRef(); return S_OK; }
         if (*piid == IID_IMFPresentationTimeSource && r_->time_source()) {
             /* as the streaming audio renderer on Windows: a media session takes it as its clock's time source */
             ComRef<IMFPresentationTimeSource_> ts;
@@ -463,6 +474,7 @@ public:
         }
         drop_items(dropped, E_ABORT_);
         stream_.queue()->Shutdown();
+        events_.queue()->Shutdown();
         if (clock) { clock.get()->RemoveClockStateSink(&clock_sink_); clock.reset(); }
         r_->shutdown();
         return S_OK;
@@ -719,6 +731,18 @@ HRESULT WINAPI Services::QueryInterface(const GUID &iid, void **out)
 }
 ULONG WINAPI Services::AddRef() { return sink->AddRef(); }
 ULONG WINAPI Services::Release() { return sink->Release(); }
+
+HRESULT WINAPI SinkEventGen::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IMFMediaEventGenerator) { *out = this; AddRef(); return S_OK; }
+    return sink->QueryInterface(*piid, out);
+}
+ULONG WINAPI SinkEventGen::AddRef() { return sink->AddRef(); }
+ULONG WINAPI SinkEventGen::Release() { return sink->Release(); }
 HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;

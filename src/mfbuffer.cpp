@@ -319,7 +319,17 @@ static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, L
     }
     if (!guid_eq(major, MFMediaType_Video)) return E_NOTIMPL;
     ULONGLONG size = 0;
-    if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0 || (hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return hr;
+    if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0 || (hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) {
+        if (!min_length) return hr;
+        if (align < 16) align = 16;
+        if (min_length > 0xFFFFFFF0u) return E_INVALIDARG;
+        IMFMediaBuffer_ *b = nullptr;
+        typedef HRESULT (WINAPI *aligned_t)(DWORD, DWORD, IMFMediaBuffer_ **);
+        static aligned_t create = (aligned_t)tt_builtin_lookup("mfplat", "MFCreateAlignedMemoryBuffer");
+        hr = create ? create(min_length, align - 1, &b) : tt_mf_create_memory_buffer(min_length, &b);
+        *out = b;
+        return hr;
+    }
     bool yuv = false;
     if (!tt_mf_video_stride(sub.d1, (UINT)(size >> 32), &yuv)) return MF_E_INVALIDMEDIATYPE;
     UINT stride = 0;
@@ -470,8 +480,8 @@ public:
         HRESULT hr;
         if ((hr = type->GetMajorType(&major)) < 0) return hr;
         if (!guid_eq(major, MFMediaType_Video)) return MF_E_INVALIDMEDIATYPE;
-        if ((hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return hr;
-        if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0) return hr;
+        if ((hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return MF_E_INVALIDMEDIATYPE;
+        if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0) return MF_E_INVALIDMEDIATYPE;
         if (initial > max) return E_INVALIDARG;
         UINT buffers = 1, usage = D3D11_USAGE_DEFAULT_;
         if (attrs) {
@@ -572,8 +582,8 @@ public:
     }
     HRESULT WINAPI InitializeSampleAllocator(DWORD count, IMFMediaType_ *type) override
     {
-        if (!count) return E_INVALIDARG;
         if (!type) return E_POINTER;
+        if (!count) count = 1;
         return init(count, count, nullptr, type);
     }
     HRESULT WINAPI InitializeSampleAllocatorEx(DWORD initial, DWORD max, IMFAttributes_ *attrs, IMFMediaType_ *type) override

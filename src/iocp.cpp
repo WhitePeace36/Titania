@@ -1348,6 +1348,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     (void)threads;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     IOCP_OA_ oa_copy = {};
     std::u16string name_u16;
     bool has_name = false;
@@ -1415,6 +1416,7 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (!oa || !iocp_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);

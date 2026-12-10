@@ -1113,7 +1113,23 @@ static HRESULT rt_create_bitmap(RT *r, D2D1_SIZE_U size, const void *data, UINT3
 {
     if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = r->pf.format;
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = pf.format == DXGI_FORMAT_B8G8R8X8_UNORM_ ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
-    return bitmap_create(r->dev, size, data, pitch, pf, dx, dy, options, out);
+    HRESULT hr = bitmap_create(r->dev, size, data, pitch, pf, dx, dy, options, out);
+    if (SUCCEEDED(hr) && *out && !(*out)->tex) {
+        /* Zero-sized bitmaps still expose a 1x1 backing DXGI surface on Windows D2D1. */
+        Bitmap *b = *out;
+        d3d::TEX2D_DESC td = { 1, 1, 1, 1, pf.format, 1, 0, d3d::USAGE_DEFAULT, 0, 0, 0 };
+        if (options & D2D1_BITMAP_OPTIONS_CPU_READ) { td.Usage = d3d::USAGE_STAGING; td.CPUAccessFlags = d3d::CPU_READ; }
+        else {
+            if (!(options & D2D1_BITMAP_OPTIONS_CANNOT_DRAW)) td.BindFlags |= d3d::BIND_SHADER_RESOURCE;
+            if (options & D2D1_BITMAP_OPTIONS_TARGET) td.BindFlags |= d3d::BIND_RENDER_TARGET;
+            if (options & D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE) td.MiscFlags |= 0x200;
+        }
+        HRESULT thr = d3d::create_tex2d(r->dev->dev, &td, nullptr, &b->tex);
+        if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_SHADER_RESOURCE)) thr = d3d::create_srv(r->dev->dev, b->tex, &b->srv);
+        if (SUCCEEDED(thr) && (td.BindFlags & d3d::BIND_RENDER_TARGET)) thr = d3d::create_rtv(r->dev->dev, b->tex, &b->rtv);
+        if (FAILED(thr)) { b->Release(); *out = nullptr; return thr; }
+    }
+    return hr;
 }
 static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXEL_FORMAT *want, float dx, float dy, UINT32 options, Bitmap **out)
 {
@@ -1531,6 +1547,7 @@ template <class I> struct DCFront : RTFront<I> {
         float dx = r->dpix, dy = r->dpiy;
         HRESULT hr;
         if (d != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
+        else if (props && props->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) hr = D2DERR_UNSUPPORTED_PIXEL_FORMAT;
         else if (props && !dpi_pair(props->dpiX, props->dpiY, &dx, &dy, r->dpix)) hr = E_INVALIDARG;
         else hr = bitmap_wrap(r->dev, tex, props ? props->pixelFormat : D2D1_PIXEL_FORMAT{ 0, 0 }, dx, dy, (Bitmap **)out);
         if (SUCCEEDED(hr) && props && (props->bitmapOptions & D2D1_BITMAP_OPTIONS_TARGET) && !((Bitmap *)*out)->rtv) {
