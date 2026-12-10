@@ -549,7 +549,7 @@ static WINAPI BOOL tt_TitaniaWlTestHold(HWND h, BOOL hold)
  * region's rectangle count (-1: the whole surface) of a layered / region window */
 static WINAPI BOOL tt_TitaniaWlTestCompose(HWND h, int x, int y, DWORD *argb, DWORD *mult, int *input_rects)
 {
-    if (!argb || !mult) return FALSE;
+    if (!argb || !mult || !input_rects) return FALSE;
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     uint32_t a = 0, m = 0;
     if (!w || !w->wl || !tt_wl_test_compose(w->wl, x, y, &a, &m, input_rects)) return FALSE;

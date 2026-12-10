@@ -1068,8 +1068,8 @@ public:
     HRESULT WINAPI GetChildContainer(const WCHAR *pwszContainer, IDxDiagContainer_ **ppInstance) override
     {
         if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
-        *ppInstance = nullptr;
         if (!pwszContainer) return E_INVALIDARG;
+        *ppInstance = nullptr;
         std::u16string path;
         if (!safe_read_wstr(pwszContainer, &path, false)) return E_INVALIDARG;
         if (path.empty()) {

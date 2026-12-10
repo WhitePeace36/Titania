@@ -1065,7 +1065,7 @@ public:
     HRESULT WINAPI GetReference(FUSION_INSTALL_REFERENCE_ **ppRefData, DWORD dwFlags, void *pvReserved) override
     {
         if (!ppRefData || !tt_mem_writable(ppRefData, sizeof(void *))) return E_INVALIDARG;
-        *ppRefData = nullptr;
+        wr_ptr(ppRefData, nullptr);
         if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
         wr_ptr(ppRefData, &ref_);
         return S_OK;
@@ -1090,7 +1090,7 @@ public:
                                                void *pvReserved) override
     {
         if (!ppRefItem || !tt_mem_writable(ppRefItem, sizeof(void *))) return E_INVALIDARG;
-        *ppRefItem = nullptr;
+        wr_ptr(ppRefItem, nullptr);
         if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
 
         pthread_mutex_lock(&lock_);
@@ -1432,7 +1432,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        *out = nullptr;
+        wr_ptr(out, nullptr);
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         GUID g;
@@ -2299,7 +2299,6 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **ppAssemblyNam
              ppAssemblyNameObj, szAssemblyName, dwFlags, pvReserved);
     if (!ppAssemblyNameObj || !tt_mem_writable(ppAssemblyNameObj, sizeof(void *)))
         return E_INVALIDARG;
-    *ppAssemblyNameObj = nullptr;
 
     std::u16string input;
     bool has_input = false;
@@ -2935,14 +2934,13 @@ public:
     HRESULT WINAPI GetNextAssembly(void *pvReserved, IAssemblyName_ **ppName, DWORD dwFlags) override
     {
         if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
-        *ppName = nullptr;
+        wr_ptr(ppName, nullptr);
         if (pvReserved != nullptr || dwFlags != 0) return E_INVALIDARG;
 
         size_t pos;
         pthread_mutex_lock(&lock_);
         if (idx_ >= items_.size()) {
             pthread_mutex_unlock(&lock_);
-            wr_ptr(ppName, nullptr);
             return S_FALSE;
         }
         pos = idx_++;
@@ -2950,10 +2948,7 @@ public:
 
         /* items_ is immutable for this enumerator's lifetime; yield an independent finalized clone. */
         AssemblyNameImpl *yielded = items_[pos]->clone_internal(true);
-        if (!yielded) {
-            wr_ptr(ppName, nullptr);
-            return E_OUTOFMEMORY;
-        }
+        if (!yielded) return E_OUTOFMEMORY;
 
         wr_ptr(ppName, static_cast<IAssemblyName_ *>(yielded));
         return S_OK;
@@ -2970,7 +2965,7 @@ public:
     HRESULT WINAPI Clone(IAssemblyEnum_ **ppEnum) override
     {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        *ppEnum = nullptr;
+        wr_ptr(ppEnum, nullptr);
 
         pthread_mutex_lock(&lock_);
         size_t pos = idx_;
@@ -2998,7 +2993,6 @@ static WINAPI HRESULT tt_CreateAssemblyEnum(IAssemblyEnum_ **pEnum, tt::IUnknown
     TT_TRACE("fusion: CreateAssemblyEnum(%p, %p, %p, 0x%x, %p)\n",
              pEnum, pUnkReserved, pName, dwFlags, pvReserved);
     if (!pEnum || !tt_mem_writable(pEnum, sizeof(void *))) return E_INVALIDARG;
-    *pEnum = nullptr;
 
     /* Windows requires a single cache flag (not combined bitmasks). */
     if (dwFlags != ASM_CACHE_ZAP_ && dwFlags != ASM_CACHE_GAC_ && dwFlags != ASM_CACHE_DOWNLOAD_)
@@ -3041,7 +3035,7 @@ public:
     {
         (void)dwFlags; (void)pszStreamName; (void)dwFormat; (void)dwFormatFlags; (void)puliMaxSize;
         if (!ppIStream || !tt_mem_writable(ppIStream, sizeof(void *))) return E_INVALIDARG;
-        *ppIStream = nullptr;
+        wr_ptr(ppIStream, nullptr);
         return E_NOTIMPL;
     }
 
@@ -3312,7 +3306,7 @@ public:
         TT_TRACE("fusion: CreateAssemblyCacheItem(0x%x, %p, %p, %p)\n",
                  dwFlags, pvReserved, ppAsmItem, pszAssemblyName);
         if (!ppAsmItem || !tt_mem_writable(ppAsmItem, sizeof(void *))) return E_INVALIDARG;
-        *ppAsmItem = nullptr;
+        wr_ptr(ppAsmItem, nullptr);
 
         auto *item = new (std::nothrow) AssemblyCacheItemImpl();
         if (!item) return E_OUTOFMEMORY;
@@ -3323,7 +3317,7 @@ public:
     HRESULT WINAPI CreateAssemblyScavenger(tt::IUnknown **ppUnkReserved) override
     {
         if (!ppUnkReserved || !tt_mem_writable(ppUnkReserved, sizeof(void *))) return E_INVALIDARG;
-        *ppUnkReserved = nullptr;
+        wr_ptr(ppUnkReserved, nullptr);
         return E_NOTIMPL;
     }
 
@@ -3622,7 +3616,7 @@ static WINAPI HRESULT tt_CreateAssemblyCache(IAssemblyCache_ **ppAsmCache, DWORD
     (void)dwReserved;
     TT_TRACE("fusion: CreateAssemblyCache(%p, 0x%x)\n", ppAsmCache, dwReserved);
     if (!ppAsmCache || !tt_mem_writable(ppAsmCache, sizeof(void *))) return E_INVALIDARG;
-    *ppAsmCache = nullptr;
+    wr_ptr(ppAsmCache, nullptr);
 
     auto *cache = new (std::nothrow) AssemblyCacheImpl();
     if (!cache) return E_OUTOFMEMORY;
@@ -3711,7 +3705,7 @@ static WINAPI HRESULT tt_CreateInstallReferenceEnum(IInstallReferenceEnum_ **ppR
 {
     TT_TRACE("fusion: CreateInstallReferenceEnum(%p, %p, 0x%x, %p)\n", ppRefEnum, pName, dwFlags, pvReserved);
     if (!ppRefEnum || !tt_mem_writable(ppRefEnum, sizeof(void *))) return E_INVALIDARG;
-    *ppRefEnum = nullptr;
+    wr_ptr(ppRefEnum, nullptr);
     if (!pName || !tt_mem_readable(pName, sizeof(void *))) return E_INVALIDARG;
     if (dwFlags != 0 || pvReserved != nullptr) return E_INVALIDARG;
 
@@ -3733,7 +3727,7 @@ static WINAPI HRESULT tt_CreateApplicationContext(IAssemblyName_ *pName, IApplic
 {
     TT_TRACE("fusion: CreateApplicationContext(%p, %p)\n", pName, ppCtx);
     if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(void *))) return E_INVALIDARG;
-    *ppCtx = nullptr;
+    wr_ptr(ppCtx, nullptr);
     if (pName && !tt_mem_readable(pName, sizeof(void *))) return E_POINTER;
 
     auto *ctx = new (std::nothrow) ApplicationContextImpl();
@@ -3834,7 +3828,7 @@ static WINAPI HRESULT tt_GetAssemblyIdentityFromFile(const WCHAR *pwzFilePath, c
 {
     TT_TRACE("fusion: GetAssemblyIdentityFromFile(%p, %p, %p)\n", pwzFilePath, riid, ppIdentity);
     if (!ppIdentity || !tt_mem_writable(ppIdentity, sizeof(void *))) return E_INVALIDARG;
-    *ppIdentity = nullptr;
+    wr_ptr(ppIdentity, nullptr);
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
 
     std::u16string path_u16;

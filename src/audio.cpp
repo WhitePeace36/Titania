@@ -3032,8 +3032,7 @@ public:
     HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore **out) override
     {
         if (!out) return E_POINTER;
-        *out = nullptr;
-        if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;
+        if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;   /* *out untouched (Windows; Wine's propstore.c; bug: S_OK) */
         *out = new PropertyStore(d_);
         return S_OK;
     }
