@@ -147,6 +147,12 @@ static wstr base_name(const wstr &p)
     size_t i = p.find_last_of(u'\\');
     return i == wstr::npos ? p : p.substr(i + 1);
 }
+/* one path component. An ID list must not walk out of its folder, and a host name that ends in a dot or a space is
+ * another file as a Win32 path ("x." is x, "..." the folder itself) */
+static bool windows_name(const wstr &n)
+{
+    return !n.empty() && n.back() != u'.' && n.back() != u' ' && n.find_first_of(W(u"\\/")) == wstr::npos;
+}
 /* FindFirstFile over "dir\*" until fn returns false; false = there is no such folder */
 template <class F> static bool each_file(const wstr &dir, F fn)
 {
@@ -160,7 +166,7 @@ template <class F> static bool each_file(const wstr &dir, F fn)
     do {
         fd.cFileName[259] = 0;
         wstr n(fd.cFileName);
-        if (n != W(u".") && n != W(u"..") && !fn(n, fd)) break;
+        if (windows_name(n) && !fn(n, fd)) break;
     } while (next(h, &fd));
     close(h);
     return true;
@@ -233,9 +239,7 @@ static Item decode(const uint8_t *p)
         it.name.assign(n, 3);
     } else if ((t & 0x70) == 0x30) {
         it.name = tt_lnk_item_name(p, cb);
-        /* a name is one path component: an ID list must not walk out of its folder */
-        if (!it.name.empty() && it.name.find_first_of(W(u"\\/")) == wstr::npos && it.name != W(u"..") && it.name != W(u"."))
-            it.type = Item::File;
+        if (windows_name(it.name)) it.type = Item::File;
         it.dir = (t & 1) != 0;
     } else if (t == 0xC3 && cb >= 8) {
         for (size_t i = 6; i + 1 < cb; i += 2) { WCHAR c; memcpy(&c, p + i, 2); if (!c) break; it.name += c; }
@@ -999,6 +1003,10 @@ public:
             Loc l = child(pidls[i]);
             if (l.kind == Ns::Invalid || (loc().kind == Ns::Computer && pidl_size(pidls[i]) <= 2)) return E_INVALIDARG;
             if ((want & SFGAO_VALIDATE) && l.kind == Ns::Fs && file_attrs(l.path) == NO_ATTRS) return HR_FILE_NOT_FOUND;
+            if (loc().kind == Ns::Virtual && loc().guid == CLSID_ControlPanel_ && l.kind == Ns::Fs) {   /* no list of its own */
+                all &= (want & SFGAO_VALIDATE) ? SFGAO_VALIDATE : want & SFGAO_CANLINK;
+                continue;
+            }
             /* an item further down, as Windows answers */
             const DWORD absent = l.file ? SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_STORAGE | SFGAO_STORAGEANCESTOR | SFGAO_FILESYSTEM : 0u;
             bool simple = last_item(pidls[i]) == pidls[i];
@@ -1050,7 +1058,8 @@ public:
         if (l.kind != Ns::Fs || !l.file) return E_FAIL;
         bool control = false;
         for (WCHAR c : nn) control |= c < 0x20;
-        if (control || nn.find_first_of(W(u"\\/:*?\"<>|")) != wstr::npos || nn == W(u".") || nn == W(u"..")) return HR_CANCELLED;
+        while (!nn.empty() && (nn.back() == u'.' || nn.back() == u' ')) nn.pop_back();
+        if (control || nn.empty() || nn.find_first_of(W(u"\\/:*?\"<>|")) != wstr::npos) return HR_CANCELLED;
         wstr to = l.path.substr(0, l.path.find_last_of(u'\\') + 1) + nn;
         if (to != l.path) {
             auto mv = TT_BUILTIN_FN("kernel32", MoveFileW, BOOL, const WCHAR *, const WCHAR *);

@@ -230,11 +230,11 @@ public:
         }
         HWND hwnd = ci->hwnd ? ci->hwnd : hwnd_;
         switch (id) {
-        case ID_OPEN: return open(hwnd, ci->fMask, ci->nShow);
+        case ID_OPEN: return open(hwnd, *ci);
         case ID_CUT: return attributes() & CAN_MOVE ? to_clipboard(hwnd, EFFECT_MOVE) : E_FAIL;
         case ID_COPY: return attributes() & CAN_COPY ? to_clipboard(hwnd, EFFECT_COPY | EFFECT_LINK) : E_FAIL;
-        case ID_PASTE: return paste(hwnd);
-        case ID_DELETE: return remove(hwnd);
+        case ID_PASTE: return paste(hwnd, ci->fMask);
+        case ID_DELETE: return remove(hwnd, ci->fMask);
         case ID_PROPERTIES: return properties(hwnd);
         }
         return E_INVALIDARG;
@@ -294,11 +294,31 @@ private:
         return folder_;
     }
     Loc item(size_t i) { return tt_shell::walk(Loc(), tt_shell::pidl_concat(folder(), items_[i].data()).data()); }
-    /* where paste goes: the first item, or the folder */
+    static DWORD file_attrs(const wstr &p)
+    {
+        auto fn = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+        return fn ? fn(p.c_str()) : ~0u;
+    }
+    /* where paste goes: the first item (shlfolder.c: of several, too), or the folder. What the list says may be long ago */
     bool target(wstr &path)
     {
         Loc l = items_.empty() ? tt_shell::walk(Loc(), folder().data()) : item(0);
-        return l.dir && l.fs_path(path);
+        if (!l.dir || !l.fs_path(path)) return false;
+        DWORD a = file_attrs(path);
+        return a != ~0u && (a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */);
+    }
+    /* a path SHFileOperation takes for this file and no other: a part that ends in a dot or a space loses it, and a
+     * name with * or ? that is gone is a pattern */
+    static bool means_itself(const wstr &p)
+    {
+        size_t from = 0;
+        for (size_t i = 0; i <= p.size(); i++) {
+            if (i < p.size() && p[i] != u'\\' && p[i] != u'/') continue;
+            size_t n = i - from;
+            if (n && (p[i - 1] == u'.' || p[i - 1] == u' ') && !(p[i - 1] == u'.' && (n == 1 || (n == 2 && p[from] == u'.')))) return false;
+            from = i + 1;
+        }
+        return p.find_first_of((const WCHAR *)u"*?") == wstr::npos || file_attrs(p) != ~0u;
     }
     /* the items' paths, each with its terminator, and one more; "" = not all of them are files */
     wstr file_list()
@@ -306,7 +326,7 @@ private:
         wstr all;
         for (size_t i = 0; i < items_.size(); i++) {
             Loc l = item(i);
-            if (l.kind != Ns::Fs || !l.file) return wstr();
+            if (l.kind != Ns::Fs || !l.file || !means_itself(l.path)) return wstr();
             all.append(l.path.c_str(), l.path.size() + 1);
         }
         all += u'\0';
@@ -319,8 +339,25 @@ private:
         return psf_ && psf_->GetUIObjectOf(hwnd, (UINT)p.size(), p.data(), IID_IDataObject_s32, nullptr, (void **)&d) >= 0 ? d : nullptr;
     }
 
-    HRESULT open(HWND hwnd, DWORD mask, int show)
+    /* SHFileOperation's result */
+    static HRESULT result(int r, BOOL aborted)
     {
+        constexpr HRESULT cancelled = (HRESULT)0x800704C7u;   /* ERROR_CANCELLED */
+        return r == 1223 || (!r && aborted) ? cancelled : r ? E_FAIL : S_OK;
+    }
+    static WORD quiet(DWORD mask) { return mask & 0x400 /* CMIC_MASK_FLAG_NO_UI */ ? 0x404 /* FOF_NOERRORUI | FOF_SILENT */ : 0; }
+    static wstr ansi(const char *s)
+    {
+        size_t n;
+        if (!s || !tt_safe_cstrnlen(s, 32768, &n)) return wstr();
+        WCHAR *w = tt_acp2w(s, -1);
+        wstr r = w ? wstr(w) : wstr();
+        free(w);
+        return r;
+    }
+    HRESULT open(HWND hwnd, const CMINVOKECOMMANDINFO_ &ci)
+    {
+        const wstr params = ansi(ci.lpParameters), dir = ansi(ci.lpDirectory);
         auto exec = TT_BUILTIN_FN("shell32", ShellExecuteExW, BOOL, SHELLEXECUTEINFOW_ *);
         auto err = TT_BUILTIN_FN("kernel32", GetLastError, DWORD);
         HRESULT hr = exec ? S_OK : E_FAIL;
@@ -328,10 +365,12 @@ private:
             Pidl abs = tt_shell::pidl_concat(folder(), i.data());
             SHELLEXECUTEINFOW_ se = {};
             se.cbSize = sizeof se;
-            se.fMask = 4 /* SEE_MASK_IDLIST */ | (mask & 0x400 /* CMIC_MASK_FLAG_NO_UI */);
+            se.fMask = 4 /* SEE_MASK_IDLIST */ | (ci.fMask & 0x400 /* CMIC_MASK_FLAG_NO_UI */);
             se.hwnd = hwnd;
+            if (!params.empty()) se.lpParameters = params.c_str();
+            if (!dir.empty()) se.lpDirectory = dir.c_str();
             se.lpIDList = abs.data();
-            se.nShow = show ? show : 1;
+            se.nShow = ci.nShow ? ci.nShow : 1;
             if (abs.empty() || !exec || !exec(&se)) hr = (HRESULT)(0x80070000u | (err ? err() & 0xFFFF : 2));
         }
         return hr;
@@ -360,11 +399,10 @@ private:
         auto has = TT_BUILTIN_FN("user32", IsClipboardFormatAvailable, BOOL, UINT);
         return has && has(CF_HDROP_);
     }
-    HRESULT paste(HWND hwnd)
+    HRESULT paste(HWND hwnd, DWORD mask)
     {
-        wstr to, from;
+        wstr to, from, source;   /* source: the first file's folder */
         if (!target(to)) return E_FAIL;
-        to += u'\0';
         auto get = TT_BUILTIN_FN("ole32", OleGetClipboard, HRESULT, IDataObject_s32 **);
         auto set = TT_BUILTIN_FN("ole32", OleSetClipboard, HRESULT, IDataObject_s32 *);
         auto release = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
@@ -373,25 +411,33 @@ private:
         auto size = TT_BUILTIN_FN("kernel32", GlobalSize, SIZE_T, HANDLE);
         auto query = TT_BUILTIN_FN("shell32", DragQueryFileW, UINT, HANDLE, UINT, WCHAR *, UINT);
         auto op = TT_BUILTIN_FN("shell32", SHFileOperationW, int, SHFILEOPSTRUCTW_ *);
+        auto seq = TT_BUILTIN_FN("user32", GetClipboardSequenceNumber, DWORD);
+        auto compare = TT_BUILTIN_FN("kernel32", lstrcmpiW, int, const WCHAR *, const WCHAR *);
         IDataObject_s32 *d = nullptr;
         HRESULT hr = get && set && release && lock && unlock && size && query && op ? get(&d) : E_FAIL;
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
         FORMATETC_s32 f = format_of(CF_HDROP_);
         STGMEDIUM_s32 m = {};
+        bool good = true;
         if (d->GetData(&f, &m) >= 0) {
             std::vector<WCHAR> name;
-            for (UINT i = 0, n = query(m.hGlobal, ~0u, nullptr, 0); i < n; i++) {
+            for (UINT i = 0, n = m.tymed == 1 /* TYMED_HGLOBAL */ ? query(m.hGlobal, ~0u, nullptr, 0) : 0; i < n; i++) {
                 name.resize(query(m.hGlobal, i, nullptr, 0) + 1);
                 query(m.hGlobal, i, name.data(), (UINT)name.size());
-                if (name[0]) from.append(name.data(), name.size());
+                wstr file(name.data());
+                if (file.empty()) continue;
+                good &= means_itself(file);
+                if (from.empty()) source = file.substr(0, file.find_last_of(u'\\'));
+                from.append(file.c_str(), file.size() + 1);
             }
             release(&m);
         }
+        if (!good) { d->Release(); return E_FAIL; }
         DWORD effect = EFFECT_COPY;
         f = format_of(drop_effect_format());
         m = {};
         if (!from.empty() && d->GetData(&f, &m) >= 0) {
-            const void *p = size(m.hGlobal) >= sizeof effect ? lock(m.hGlobal) : nullptr;
+            const void *p = m.tymed == 1 && size(m.hGlobal) >= sizeof effect ? lock(m.hGlobal) : nullptr;
             if (p) { memcpy(&effect, p, sizeof effect); unlock(m.hGlobal); }
             release(&m);
         }
@@ -399,17 +445,23 @@ private:
         if (from.empty()) return S_OK;   /* nothing to paste */
         from += u'\0';
         const bool move = (effect & EFFECT_MOVE) && !(effect & EFFECT_COPY);
+        if (source.size() == 2) source += u'\\';   /* a drive */
+        const bool same = !move && compare && !compare(source.c_str(), to.c_str());   /* "x - Copy" */
+        to += u'\0';
         SHFILEOPSTRUCTW_ o = {};
         o.hwnd = hwnd;
         o.wFunc = move ? 1 /* FO_MOVE */ : 2 /* FO_COPY */;
         o.pFrom = from.c_str();
         o.pTo = to.c_str();
-        o.fFlags = 0x40 /* FOF_ALLOWUNDO */;
-        if (op(&o)) return E_FAIL;
-        if (move && !o.fAnyOperationsAborted) set(nullptr);   /* what was cut is pasted once */
-        return S_OK;
+        o.fFlags = (WORD)(0x40 /* FOF_ALLOWUNDO */ | (same ? 8 /* FOF_RENAMEONCOLLISION */ : 0) | quiet(mask));
+        const DWORD before = seq ? seq() : 0;
+        const int r = op(&o);
+        hr = result(r, o.fAnyOperationsAborted);
+        /* what was cut is pasted once; what came onto the clipboard meanwhile stays */
+        if (move && hr == S_OK && seq && seq() == before) set(nullptr);
+        return hr;
     }
-    HRESULT remove(HWND hwnd)
+    HRESULT remove(HWND hwnd, DWORD mask)
     {
         wstr from = attributes() & CAN_DELETE ? file_list() : wstr();
         auto op = TT_BUILTIN_FN("shell32", SHFileOperationW, int, SHFILEOPSTRUCTW_ *);
@@ -418,8 +470,9 @@ private:
         o.hwnd = hwnd;
         o.wFunc = 3 /* FO_DELETE */;
         o.pFrom = from.c_str();
-        o.fFlags = 0x40 /* FOF_ALLOWUNDO */;
-        return op(&o) ? E_FAIL : S_OK;
+        o.fFlags = (WORD)((mask & 0x10000000 /* CMIC_MASK_SHIFT_DOWN */ ? 0 : 0x40 /* FOF_ALLOWUNDO */) | quiet(mask));
+        const int r = op(&o);
+        return result(r, o.fAnyOperationsAborted);
     }
     HRESULT properties(HWND hwnd)
     {

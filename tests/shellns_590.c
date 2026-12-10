@@ -442,10 +442,37 @@ static void file_info(void)
         CHECK(a.dwAttributes == b.dwAttributes && (a.dwAttributes & SFGAO_FOLDER), "%ls: %lx, %lx", p, a.dwAttributes, b.dwAttributes);
         ILFree(l);
     }
-    /* the shield for a button (Titania's system icons have one size so far) */
-    SHSTOCKICONINFO si = { sizeof si };
-    CHECK(SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &si) == S_OK && si.hIcon && si.iIcon && wcsstr(si.szPath, L"imageres.dll"), "the small shield: %d in %ls", si.iIcon, si.szPath);
-    DestroyIcon(si.hIcon);
+    /* the shield for a button */
+    for (int i = 0; i < 2; i++) {
+        SHSTOCKICONINFO si = { sizeof si };
+        ICONINFO ii = { 0 };
+        BITMAP bm = { 0 };
+        CHECK(SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | (i ? SHGSI_SMALLICON : 0), &si) == S_OK && GetIconInfo(si.hIcon, &ii), "the shield");
+        CHECK(GetObjectW(ii.hbmColor, sizeof bm, &bm) && bm.bmWidth == GetSystemMetrics(i ? SM_CXSMICON : SM_CXICON), "shield %d: %ld", i, bm.bmWidth);
+        DeleteObject(ii.hbmMask); DeleteObject(ii.hbmColor); DestroyIcon(si.hIcon);
+    }
+    /* the system's icons have pictures, each its own */
+    DWORD sums[7];
+    for (int i = 0; i < 7; i++) {
+        HICON h = LoadIconW(NULL, MAKEINTRESOURCEW(32512 + i));
+        BITMAPINFO bi = { { sizeof bi.bmiHeader, 32, -32, 1, 32 } };
+        DWORD *px;
+        HDC dc = CreateCompatibleDC(NULL);
+        HBITMAP b = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+        HGDIOBJ old = SelectObject(dc, b);
+        CHECK(h && h == LoadIconW(NULL, MAKEINTRESOURCEW(32512 + i)) && DrawIconEx(dc, 0, 0, h, 32, 32, 0, NULL, DI_NORMAL), "icon %d", i);
+        GdiFlush();
+        sums[i] = 0;
+        int n = 0;
+        for (int k = 0; k < 32 * 32; k++) { sums[i] = sums[i] * 31 + (px[k] & 0xFFFFFF); n += (px[k] & 0xFFFFFF) != 0; }
+        CHECK(n > 300, "icon %d: %d pixels", i, n);
+        for (int k = 0; k < i; k++) CHECK(sums[k] != sums[i] || i == 5, "icons %d and %d", k, i);
+        SelectObject(dc, old); DeleteObject(b); DeleteDC(dc);
+        CHECK(DestroyIcon(h), "a shared icon");
+    }
+    ICONINFOEXW ix = { sizeof ix };
+    CHECK(GetIconInfoExW(LoadIconW(NULL, MAKEINTRESOURCEW(32515)), &ix) && ix.fIcon && ix.wResID == 32515 && !ix.szModName[0], "warning: %d %d %ls", ix.fIcon, ix.wResID, ix.szModName);
+    DeleteObject(ix.hbmMask); DeleteObject(ix.hbmColor);
     SHSTOCKICONINFO w = { sizeof w }, e = { sizeof e };
     SHGetStockIconInfo(SIID_WARNING, SHGSI_SYSICONINDEX, &w);
     SHGetStockIconInfo(SIID_ERROR, SHGSI_SYSICONINDEX, &e);
@@ -477,8 +504,171 @@ static HRESULT CALLBACK folder_menu_cb(IShellFolder *f, HWND h, IDataObject *d, 
     if (msg == DFM_INVOKECOMMAND) return w == 0 ? 0x590 : w == (WPARAM)-5 /* DFM_CMD_PROPERTIES; mingw has a UINT */ ? 0x591 : S_FALSE;
     return E_NOTIMPL;
 }
+/* files with names Windows does not have come from the host: they are no items, and nothing beside or above them goes */
+static BOOL private_dir(void)
+{
+    WCHAR env[MAX_PATH], tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    GetLongPathNameW(tmp, tmp, MAX_PATH);
+    return GetEnvironmentVariableW(L"XDG_DATA_HOME", env, MAX_PATH) && wcsstr(env, L"titania-test-trash") &&
+           !_wcsnicmp(dir, tmp, wcslen(tmp)) && wcsstr(dir, L"\\Temp\\ns590r");
+}
+static HRESULT CALLBACK item_menu_cb(IShellFolder *f, HWND h, IDataObject *d, UINT msg, WPARAM w, LPARAM l) { return E_NOTIMPL; }
+static void odd_names(void)
+{
+    static const WCHAR *const odd[] = { L"...", L"x.", L" ", L"y " };
+    WCHAR in[MAX_PATH], p[MAX_PATH + 16];
+    HRESULT hr;
+    wsprintfW(in, L"%ls\\in", dir);
+    CreateDirectoryW(in, NULL);
+    for (int i = 0; i < 4; i++) {
+        wsprintfW(p, L"\\\\?\\%ls\\%ls", in, odd[i]);
+        CloseHandle(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+        CHECK(there(p), "%ls", p);
+    }
+    static const WCHAR *const plain[] = { L"x", L"y", L"a%.txt", L"ab.txt" };   /* ab.txt becomes ac.txt */
+    for (int i = 0; i < 4; i++) { wsprintfW(p, L"%ls\\%ls", in, plain[i]); make_file(p); }
+    wsprintfW(p, L"\\\\?\\%ls\\a*.txt", in);
+    CloseHandle(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL));
+    CHECK(there(p), "a*.txt");
+
+    IShellFolder *f = folder_at(in);
+    IEnumIDList *e = NULL;
+    LPITEMIDLIST l, star = NULL;
+    int n = 0;
+    IShellFolder_EnumObjects(f, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &e);
+    while (IEnumIDList_Next(e, 1, &l, NULL) == S_OK) {
+        STRRET sr;
+        IShellFolder_GetDisplayNameOf(f, l, SHGDN_FORPARSING | SHGDN_INFOLDER, &sr);
+        StrRetToBufW(&sr, l, path, MAX_PATH);
+        n++;
+        if (!wcscmp(path, L"a*.txt")) star = l; else ILFree(l);
+    }
+    IEnumIDList_Release(e);
+    CHECK(n == 5 && star, "%d items", n);
+    /* a list of such an item, made elsewhere */
+    for (int i = 0; i < 4; i++) {
+        BYTE bad[64] = { 0 };
+        SHITEMID *id = (SHITEMID *)bad;
+        char name[8];
+        int len = wsprintfA(name, "%ls", odd[i]) + 1;
+        id->cb = (14 + len + 1) & ~1;
+        bad[2] = 0x32; bad[12] = 0x20;
+        memcpy(bad + 14, name, len);
+        LPCITEMIDLIST one = (LPCITEMIDLIST)bad;
+        IContextMenu *m = NULL;
+        IShellFolder_GetUIObjectOf(f, NULL, 1, &one, &IID_IContextMenu, NULL, (void **)&m);
+        if (m) { CHECK(FAILED(verb(m, "delete")) && FAILED(verb(m, "cut")), "delete '%s'", name); IContextMenu_Release(m); }
+        /* the same from a program's own folder menu */
+        m = NULL;
+        LPITEMIDLIST abs = ILCreateFromPathW(in);
+        if (CDefFolderMenu_Create2(abs, NULL, 1, &one, f, item_menu_cb, 0, NULL, &m) == S_OK) { CHECK(FAILED(verb(m, "delete")), "delete '%s'", name); IContextMenu_Release(m); }
+        ILFree(abs);
+        CHECK(IShellFolder_SetNameOf(f, NULL, one, L"z", SHGDN_NORMAL, NULL) != S_OK, "rename '%s'", name);
+    }
+    /* what the host's file manager may offer */
+    for (int i = 0; i < 5; i++) {
+        struct { DROPFILES d; WCHAR name[MAX_PATH + 2]; } *g = GlobalAlloc(GMEM_FIXED | GMEM_ZEROINIT, sizeof *g);
+        FORMATETC fmt = { CF_HDROP, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM med = { TYMED_HGLOBAL };
+        IDataObject *data = NULL;
+        g->d.pFiles = sizeof g->d; g->d.fWide = TRUE;
+        wsprintfW(g->name, L"%ls\\%ls", in, i < 4 ? odd[i] : L"b*.txt");
+        LPITEMIDLIST none = ILCreateFromPathW(L"C:\\windows");
+        LPCITEMIDLIST last = ILFindLastID(none);
+        CHECK(SHCreateDataObject(NULL, 1, &last, NULL, &IID_IDataObject, (void **)&data) == S_OK, "a data object");
+        ILFree(none);
+        med.hGlobal = g;
+        CHECK(IDataObject_SetData(data, &fmt, &med, TRUE) == S_OK, "its files");
+        fmt.cfFormat = RegisterClipboardFormatW(L"Preferred DropEffect");
+        med.hGlobal = GlobalAlloc(GMEM_FIXED, 4); *(DWORD *)med.hGlobal = DROPEFFECT_MOVE;
+        IDataObject_SetData(data, &fmt, &med, TRUE);
+        OleSetClipboard(data);
+        IDataObject_Release(data);
+        if (i == 4) make_file(in_dir(L"in\\bc.txt"));
+        IShellFolder *top = folder_at(dir);
+        IContextMenu *m = menu_of(top, L"in");
+        CHECK((hr = verb(m, "paste")) == E_FAIL, "paste %ls: %lx", g->name, hr);
+        IContextMenu_Release(m);
+        IShellFolder_Release(top);
+    }
+    OleSetClipboard(NULL);
+    CHECK(there(in_dir(L"in\\bc.txt")), "bc.txt");
+    DeleteFileW(in_dir(L"in\\bc.txt"));
+    /* * is a letter in a name that exists */
+    if (star) {
+        IContextMenu *m = NULL;
+        IShellFolder_GetUIObjectOf(f, NULL, 1, (LPCITEMIDLIST *)&star, &IID_IContextMenu, NULL, (void **)&m);
+        wsprintfW(p, L"\\\\?\\%ls\\a*.txt", in);
+        CHECK((hr = verb(m, "delete")) == S_OK && !there(p), "delete a*.txt: %lx", hr);
+        CHECK(verb(m, "delete") != S_OK, "again");
+        IContextMenu_Release(m);
+        ILFree(star);
+    }
+    /* a new name loses its dots and spaces */
+    l = child_of(f, L"ab.txt");
+    CHECK(IShellFolder_SetNameOf(f, NULL, l, L" ...", SHGDN_NORMAL, NULL) == HRESULT_FROM_WIN32(ERROR_CANCELLED), "only dots");
+    CHECK(IShellFolder_SetNameOf(f, NULL, l, L"ac.txt. ", SHGDN_NORMAL, NULL) == S_OK && there(in_dir(L"in\\ac.txt")), "trailing dot");
+    ILFree(l);
+    IShellFolder_Release(f);
+    for (int i = 0; i < 4; i++) {
+        wsprintfW(p, L"\\\\?\\%ls\\%ls", in, odd[i]);
+        CHECK(there(p) && DeleteFileW(p), "'%ls' stays", odd[i]);
+        wsprintfW(p, L"%ls\\%ls", in, i == 3 ? L"ac.txt" : plain[i]);
+        CHECK(there(p) && DeleteFileW(p), "%ls stays", p);
+    }
+    CHECK(RemoveDirectoryW(in), "nothing else in it");
+}
+/* paste and delete: what is gone, what is kept, how quiet */
+static void verbs(void)
+{
+    IShellFolder *f = folder_at(dir), *t;
+    HRESULT hr;
+    CreateDirectoryW(in_dir(L"to"), NULL);
+    make_file(in_dir(L"a.txt"));
+    IContextMenu *m = menu_of(f, L"a.txt"), *to = menu_of(f, L"to");
+    /* the folder to paste into is gone, or a file now */
+    verb(m, "cut");
+    RemoveDirectoryW(in_dir(L"to"));
+    CHECK((hr = verb(to, "paste")) == E_FAIL && there(in_dir(L"a.txt")), "no folder: %lx", hr);
+    make_file(in_dir(L"to"));
+    CHECK((hr = verb(to, "paste")) == E_FAIL && there(in_dir(L"a.txt")), "a file: %lx", hr);
+    DeleteFileW(in_dir(L"to"));
+    CreateDirectoryW(in_dir(L"to"), NULL);
+    /* two items: into the first */
+    LPITEMIDLIST two[2] = { child_of(f, L"to"), child_of(f, L"a.txt") };
+    IContextMenu *both = NULL;
+    IShellFolder_GetUIObjectOf(f, NULL, 2, (LPCITEMIDLIST *)two, &IID_IContextMenu, NULL, (void **)&both);
+    CHECK(both && verb(both, "paste") == S_OK && there(in_dir(L"to\\a.txt")) && !there(in_dir(L"a.txt")), "the first one");
+    CHECK(MoveFileW(in_dir(L"to\\a.txt"), in_dir(L"a.txt")), "back");
+    if (both) IContextMenu_Release(both);
+    ILFree(two[0]); ILFree(two[1]);
+    /* a copy beside the original */
+    t = folder_at(dir);
+    IContextMenu *back = NULL;
+    IShellFolder_CreateViewObject(t, NULL, &IID_IContextMenu, (void **)&back);
+    CHECK(verb(m, "copy") == S_OK && back && (hr = verb(back, "paste")) == S_OK && there(in_dir(L"a - Copy.txt")) && there(in_dir(L"a.txt")), "a copy: %lx", hr);
+    DeleteFileW(in_dir(L"a - Copy.txt"));
+    if (back) IContextMenu_Release(back);
+    IShellFolder_Release(t);
+    /* without windows: an open file is an error and no box, so this returns */
+    CMINVOKECOMMANDINFO ci = { sizeof ci };
+    ci.lpVerb = "delete";
+    ci.fMask = CMIC_MASK_FLAG_NO_UI;
+    HANDLE h = CreateFileW(in_dir(L"a.txt"), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK((hr = IContextMenu_InvokeCommand(m, &ci)) == E_FAIL && there(in_dir(L"a.txt")), "an open file: %lx", hr);
+    CloseHandle(h);
+    OleSetClipboard(NULL);
+    CHECK(IContextMenu_InvokeCommand(m, &ci) == S_OK && !there(in_dir(L"a.txt")), "quietly deleted");
+    IContextMenu_Release(m); IContextMenu_Release(to);
+    RemoveDirectoryW(in_dir(L"to"));
+    IShellFolder_Release(f);
+}
 static void menus(void)
 {
+    if (!private_dir()) { CHECK(0, "deletes only in run_tests.sh's trash and the test's folder, not in %ls", dir); return; }
+    odd_names();
+    verbs();
     IShellFolder *f = folder_at(dir);
     CreateDirectoryW(in_dir(L"to"), NULL);
     make_file(in_dir(L"a.txt"));
