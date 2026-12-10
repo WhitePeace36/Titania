@@ -1893,10 +1893,16 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
     };
     std::unordered_set<NodeKey, NodeKeyHash> seen;
     int visited = 0;
-    auto node_key = [](void *h) -> NodeKey {
+    auto read_node_key = [](UiaNode *u) -> NodeKey {
+        pthread_mutex_lock(&g_uia_lock);
+        NodeKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
+        pthread_mutex_unlock(&g_uia_lock);
+        return k;
+    };
+    auto node_key = [&](void *h) -> NodeKey {
         UiaNode *u = acquire_node(h);
         if (!u) return { 0, 0 };
-        NodeKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
+        NodeKey k = read_node_key(u);
         tt_UiaNodeRelease(u);
         return k;
     };
@@ -1905,7 +1911,7 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
         if (nodes.size() >= 256 || visited >= 1024) return;
         UiaNode *n = acquire_node(cur);
         if (!n) return;
-        NodeKey key{ n->prov_holder ? (uintptr_t)n->prov_holder->prov : 0, (uintptr_t)n->hwnd };
+        NodeKey key = read_node_key(n);
         if ((key.prov || key.hwnd) && !seen.insert(key).second) {
             tt_UiaNodeRelease(n);
             return;
