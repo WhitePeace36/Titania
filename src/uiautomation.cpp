@@ -682,8 +682,11 @@ static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc,
         return d.empty() ? std::u16string(fallback) : d;
     };
     std::u16string desc = clean_desc(raw_desc, u"Provider");
-    if (desc.size() >= 5 && desc.compare(0, 5, u"[pid:") == 0)
-        return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(desc.data()), (UINT)desc.size());
+    if (desc.size() >= 5 && desc.compare(0, 5, u"[pid:") == 0) {
+        if (!raw_nc && !raw_hwnd)
+            return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(desc.data()), (UINT)desc.size());
+        desc = u"Hwnd";
+    }
     DWORD pid = 0;
     if (hwnd) {
         typedef DWORD (WINAPI *gwtp_t)(HWND, DWORD *);
@@ -1132,12 +1135,17 @@ IRawElementProviderSimple_ *invoke_provider_callback(HWND hwnd, int prov_type)
     if (!cb || !hwnd) return nullptr;
     SAFEARRAY *sa = cb(hwnd, prov_type);
     if (!sa) return nullptr;
-    tt::IUnknown *unk = nullptr;
-    LONG idx = 0;
     IRawElementProviderSimple_ *res = nullptr;
-    if (sa_get_elem(sa, &idx, &unk) == S_OK && unk) {
-        unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&res);
-        unk->Release();
+    if (tt_mem_readable(sa, sizeof(SAFEARRAY)) && sa->cDims == 1 &&
+        (sa->fFeatures & (0x0200u /* FADF_UNKNOWN */ | 0x0400u /* FADF_DISPATCH */)) &&
+        sa->rgsabound[0].cElements > 0) {
+        tt::IUnknown *unk = nullptr;
+        LONG idx = sa->rgsabound[0].lLbound;
+        if (sa_get_elem(sa, &idx, &unk) == S_OK && unk) {
+            if (unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&res) != S_OK)
+                res = nullptr;
+            unk->Release();
+        }
     }
     sa_destroy(sa);
     return res;
@@ -4008,6 +4016,7 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
     if (prop_id == PROP_ProviderDescription)
         snapshot_node_extra_providers(node, &nc_p, &hw_p, nullptr, nullptr);
     uint64_t uid = node->uid;
+    bool prov_is_hw = node->prov_is_base_hwnd;
     node->Release();
 
     if (disc) {
@@ -4025,10 +4034,20 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
         tt_VariantInit(&hw_v);
         if (nc_p) nc_p->GetPropertyValue(PROP_ProviderDescription, &nc_v);
         if (hw_p) hw_p->GetPropertyValue(PROP_ProviderDescription, &hw_v);
-        BSTR formatted = format_provider_description(hwnd,
-                                                     res.vt == VT_BSTR ? res.bstrVal : nullptr,
-                                                     nc_v.vt == VT_BSTR ? nc_v.bstrVal : nullptr,
-                                                     hw_v.vt == VT_BSTR ? hw_v.bstrVal : nullptr);
+        const WCHAR *main_raw = res.vt == VT_BSTR ? res.bstrVal : nullptr;
+        const WCHAR *nc_raw = nc_v.vt == VT_BSTR ? nc_v.bstrVal : nullptr;
+        const WCHAR *hw_raw = hw_v.vt == VT_BSTR ? hw_v.bstrVal : nullptr;
+        if (prov_is_hw) {
+            if (!hw_raw && main_raw) {
+                size_t mlen = 0;
+                if (tt_safe_wcsnlen(main_raw, 6, &mlen) &&
+                    !(mlen >= 5 && main_raw[0] == '[' && main_raw[1] == 'p' && main_raw[2] == 'i' && main_raw[3] == 'd' && main_raw[4] == ':'))
+                    hw_raw = main_raw;
+            }
+            static const WCHAR kHwndW[] = { 'H','w','n','d',0 };
+            main_raw = kHwndW;
+        }
+        BSTR formatted = format_provider_description(hwnd, main_raw, nc_raw, hw_raw);
         tt_VariantClear(&nc_v);
         tt_VariantClear(&hw_v);
         tt_VariantClear(&res);

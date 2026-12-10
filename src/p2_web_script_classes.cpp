@@ -7426,7 +7426,15 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 if (scope) {
                     VARIANT existing;
                     tt_VariantInit(&existing);
-                    if (scope->get_member(fn_name, &existing) && existing.vt == VT_DISPATCH && existing.pdispVal) {
+                    bool found = scope->get_member(fn_name, &existing);
+                    if (!found && st) {
+                        ComBox<ScriptDispatchObj> gs;
+                        pthread_mutex_lock(&st->mu);
+                        gs = st->global_scope.lock();
+                        pthread_mutex_unlock(&st->mu);
+                        if (gs && gs->ptr != scope) found = gs->ptr->get_member(fn_name, &existing);
+                    }
+                    if (found && existing.vt == VT_DISPATCH && existing.pdispVal) {
                         *out = existing;
                         return S_OK;
                     }

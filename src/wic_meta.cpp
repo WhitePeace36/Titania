@@ -1545,7 +1545,10 @@ public:
     HRESULT WINAPI CreateInstance(IWICMetadataReader_ **r) override
     {
         if (!r) return E_INVALIDARG;
-        *r = make_handler(h);
+        *r = nullptr;
+        MetaReader *m = make_handler(h);
+        if (!m) return E_OUTOFMEMORY;
+        *r = m;
         return S_OK;
     }
 };
@@ -1566,7 +1569,10 @@ public:
     HRESULT WINAPI CreateInstance(IWICMetadataWriter_ **w) override
     {
         if (!w) return E_INVALIDARG;
-        *w = make_handler(h);
+        *w = nullptr;
+        MetaReader *m = make_handler(h);
+        if (!m) return E_OUTOFMEMORY;
+        *w = m;
         return S_OK;
     }
 };
@@ -1574,7 +1580,9 @@ public:
 template <size_t I> static HRESULT meta_handler_class(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
+    *out = nullptr;
     MetaReader *r = make_handler(&meta_handlers[I]);
+    if (!r) return E_OUTOFMEMORY;
     HRESULT hr = r->QueryInterface(iid, out);
     r->Release();
     return hr;
@@ -1649,6 +1657,7 @@ HRESULT wic_create_metadata_reader(const GUID *fmt, const GUID *vendor, DWORD op
         found = &meta_handlers[0];   /* CLSID_WICUnknownMetadataReader */
     }
     MetaReader *r = make_handler(found);
+    if (!r) return E_OUTOFMEMORY;
     if (s) {
         HRESULT hr = r->load_stream(s, vendor, opts & 0xffffu);
         if (FAILED(hr)) { r->Release(); return hr; }
