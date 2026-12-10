@@ -1504,9 +1504,6 @@ static DWORD byid_call(tt_object *t, int op, DWORD arg, void *ctx, uint32_t size
 HANDLE tt_spawn_open(DWORD pid);
 HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
 {
-    tt_rthread_info info = {}; DWORD out;
-    DWORD err = tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
-    if (err || info.ended) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* not a (live) thread of a Titania process */
     tt_set_last_error(0);
     HANDLE ph = tt_spawn_open(pid);
     tt::Ref po = ph ? tt::handle(ph, TT_OBJ_PROCESS) : tt::Ref();
@@ -1516,6 +1513,10 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
         tt_set_last_error(se == ERROR_NOT_ENOUGH_MEMORY ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
         return NULL;
     }
+    tt_spawn_wait_setup(ph);
+    tt_rthread_info info = {}; DWORD out;
+    DWORD err = tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
+    if (err || info.ended) { tt_handle_close(ph); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* not a (live) thread of a Titania process */
     extern int tt_process_is_32bit(HANDLE h);
     int is32 = tt_process_is_32bit(ph);
     tt_object *t = tt_object_new(TT_OBJ_THREAD);

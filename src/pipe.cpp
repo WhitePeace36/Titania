@@ -994,6 +994,7 @@ BOOL tt_pipe_flush(tt_object *o)
     int fd;
     NTSTATUS st = end_fd(o, p, &fd);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
+    bool had_unread = false;
     for (;;) {
         if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
             __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
@@ -1011,22 +1012,28 @@ BOOL tt_pipe_flush(tt_object *o)
             }
             return TRUE;
         }
-        if (q <= 0) return TRUE;
+        if (q <= 0) {
+            if (had_unread) {
+                struct pollfd pf0 = { fd, POLLRDHUP, 0 };
+                if (poll(&pf0, 1, 0) == 1 && (pf0.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
+                    tt_set_last_error((__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
+                                       __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
+                                       client_dropped(p))
+                                      ? ERROR_PIPE_NOT_CONNECTED_ : ERROR_BROKEN_PIPE_);
+                    return FALSE;
+                }
+            }
+            return TRUE;
+        }
+        had_unread = true;
         struct pollfd pf = { fd, POLLRDHUP, 0 };
         int pr = poll(&pf, 1, 1);
         if (pr == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
-            if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
-                client_dropped(p)) {
-                tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_);
-                return FALSE;
-            }
-            int q2 = 0;
-            if (ioctl(fd, SIOCOUTQ, &q2) == 0 && q2 > 0) {
-                tt_set_last_error(ERROR_BROKEN_PIPE_);
-                return FALSE;
-            }
-            return TRUE;
+            tt_set_last_error((__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
+                               __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
+                               client_dropped(p))
+                              ? ERROR_PIPE_NOT_CONNECTED_ : ERROR_BROKEN_PIPE_);
+            return FALSE;
         }
     }
 }

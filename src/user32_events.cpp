@@ -8,6 +8,8 @@ void tt_nc_paint(HWND h);
 LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool tt_nc_syscommand(HWND h, WPARAM wp, LPARAM lp);
 bool tt_nc_key(HWND h, UINT m, WPARAM wp, LPARAM lp);
+void tt_menu_cancel_mode(void);                                 /* menu.cpp */
+bool tt_menu_in_mode(void);
 /* ------------------------------------------------------------------ moving and sizing toplevels
  * Wayland clients cannot place their windows: the compositor moves and resizes them
  * (xdg_toplevel.move/resize) with the serial of the button press that started the drag. Windows'
@@ -152,10 +154,8 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     }
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
     case 0x001F /* WM_CANCELMODE */: {
-        extern void tt_menu_cancel_mode(void);
-        extern bool tt_menu_in_mode(void);
-        tt_menu_cancel_mode();
-        if (!tt_menu_in_mode() && capture_hwnd == h) set_capture(NULL);
+        ::tt_menu_cancel_mode();
+        if (!::tt_menu_in_mode() && capture_hwnd == h) set_capture(NULL);
         return 0;
     }
     case 0x0011 /* WM_QUERYENDSESSION */: return TRUE;
