@@ -19,6 +19,7 @@
  */
 #include "ui.h"
 #include <algorithm>
+#include <cstddef>
 #include <vector>
 
 using namespace tt_ui;
@@ -247,6 +248,8 @@ void paint_tab(tabctl *t, HDC dc, int i)
             di.itemData = (ULONG_PTR)it.extra.data();
         } else {
             ULONG_PTR data = 0;
+            /* Windows 64-bit comctl32 TAB_DrawItem copies only 4 bytes (sizeof(DWORD)) into
+             * DRAWITEMSTRUCT::itemData when cbInfo <= sizeof(LPARAM); match this quirk intentionally. */
             size_t n = std::min<size_t>(it.extra.size(), sizeof(DWORD));
             if (n) memcpy(&data, it.extra.data(), n);
             di.itemData = data;
@@ -295,7 +298,8 @@ void paint(tabctl *t, HDC dc)
 
 int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
 {
-    if (!ti || at < 0) return -1;
+    if (!ti || at < 0 || !tt_mem_readable(ti, offsetof(TCITEM_, lParam))) return -1;
+    if ((ti->mask & TCIF_PARAM) && t->extra > 0 && !tt_mem_readable(&ti->lParam, t->extra)) return -1;
     if (at > (int)t->items.size()) at = (int)t->items.size();
     item it;
     if (ti->mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
@@ -314,14 +318,17 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
 
 LRESULT get_item(tabctl *t, int i, TCITEM_ *ti, bool ansi)
 {
-    if (!ti) return FALSE;
+    if (!ti || !tt_mem_writable(ti, offsetof(TCITEM_, lParam))) return FALSE;
     if (i < 0 || i >= (int)t->items.size()) {
         if (ti->mask & TCIF_IMAGE) ti->iImage = 0;
-        if (ti->mask & TCIF_PARAM) memset(&ti->lParam, 0, t->extra > 0 ? t->extra : sizeof(LPARAM));
+        if ((ti->mask & TCIF_PARAM) && t->extra > 0 && tt_mem_writable(&ti->lParam, t->extra))
+            memset(&ti->lParam, 0, t->extra);
         if (ti->mask & TCIF_STATE) ti->dwState = 0;
         return FALSE;
     }
     item &it = t->items[(size_t)i];
+    if ((ti->mask & TCIF_PARAM) && !it.extra.empty() && !tt_mem_writable(&ti->lParam, it.extra.size()))
+        return FALSE;
     if (ti->mask & TCIF_TEXT) {
         if (ti->pszText && ti->cchTextMax > 0) text_out(it.text, ti->pszText, ti->cchTextMax, ansi);
     }
@@ -332,8 +339,10 @@ LRESULT get_item(tabctl *t, int i, TCITEM_ *ti, bool ansi)
 }
 LRESULT set_item(tabctl *t, int i, const TCITEM_ *ti, bool ansi)
 {
-    if (!ti || i < 0 || i >= (int)t->items.size()) return FALSE;
+    if (!ti || i < 0 || i >= (int)t->items.size() || !tt_mem_readable(ti, offsetof(TCITEM_, lParam))) return FALSE;
     item &it = t->items[(size_t)i];
+    if ((ti->mask & TCIF_PARAM) && !it.extra.empty() && !tt_mem_readable(&ti->lParam, it.extra.size()))
+        return FALSE;
     if (ti->mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
     if (ti->mask & TCIF_IMAGE) it.image = ti->iImage;
     if ((ti->mask & TCIF_PARAM) && !it.extra.empty()) memcpy(it.extra.data(), &ti->lParam, it.extra.size());

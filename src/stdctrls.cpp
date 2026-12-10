@@ -355,18 +355,26 @@ HANDLE static_prepare_bitmap(HANDLE bmp, bool *out_created)
         return bmp;
     struct { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xp, yp; DWORD clr, imp; } bih = {};
     bih.size = sizeof bih; bih.w = bm.w; bih.h = bm.h; bih.planes = 1; bih.bpp = 32; bih.comp = 0; bih.img = (DWORD)nbytes;
-    std::vector<BYTE> px(nbytes);
+    BYTE *px = (BYTE *)malloc(nbytes);
+    if (!px) return bmp;
     HDC dc = CreateCompatibleDC_(nullptr);
-    if (!dc) return bmp;
-    int got = GetDIBits_(dc, bmp, 0, (UINT)bm.h, px.data(), &bih, 0 /* DIB_RGB_COLORS */);
-    if (got <= 0) { DeleteDC_(dc); return bmp; }
+    if (!dc) { free(px); return bmp; }
+    int got = GetDIBits_(dc, bmp, 0, (UINT)bm.h, px, &bih, 0 /* DIB_RGB_COLORS */);
+    if (got <= 0) { DeleteDC_(dc); free(px); return bmp; }
     bool has_alpha = false;
     for (size_t i = 3; i < nbytes; i += 4) if (px[i] != 0) { has_alpha = true; break; }
-    if (!has_alpha) { DeleteDC_(dc); return bmp; }
+    if (!has_alpha) { DeleteDC_(dc); free(px); return bmp; }
     void *dib_bits = nullptr;
     HANDLE dib = CreateDIBSection_(dc, &bih, 0 /* DIB_RGB_COLORS */, &dib_bits, nullptr, 0);
     DeleteDC_(dc);
-    if (!dib || !dib_bits) return bmp;
+    if (!dib || !dib_bits) {
+        if (dib) {
+            FN("gdi32", BOOL (WINAPI *)(HANDLE), DeleteObject);
+            if (DeleteObject_) DeleteObject_(dib);
+        }
+        free(px);
+        return bmp;
+    }
     BYTE *dst = (BYTE *)dib_bits;
     for (size_t i = 0; i < nbytes; i += 4) {
         UINT a = px[i + 3];
@@ -375,6 +383,7 @@ HANDLE static_prepare_bitmap(HANDLE bmp, bool *out_created)
         dst[i + 2] = (BYTE)((px[i + 2] * a + 127u) / 255u);
         dst[i + 3] = (BYTE)a;
     }
+    free(px);
     *out_created = true;
     return dib;
 }
@@ -523,9 +532,11 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         HANDLE o;
         if (wp == 0 /* IMAGE_BITMAP */ && t == SS_BITMAP) {
             o = s->bitmap;
-            bool created = false;
-            s->bitmap = static_prepare_bitmap((HANDLE)lp, &created);
-            s->bitmap_owned = created;
+            if ((HANDLE)lp != s->bitmap) {
+                bool created = false;
+                s->bitmap = static_prepare_bitmap((HANDLE)lp, &created);
+                s->bitmap_owned = created;
+            }
         }
         else if ((wp == 1 || wp == 2) && t == SS_ICON) { o = s->icon; s->icon = (HANDLE)lp; }
         else return 0;
@@ -553,8 +564,7 @@ struct edit : ctl_base {
     bool modified = false, can_undo = false, focused = false, mouse = false;
     WCHAR password = 0;
     HANDLE font = nullptr;
-    HANDLE hloc = nullptr;              /* EM_GETHANDLE / EM_SETHANDLE backing LMEM_MOVEABLE buffer */
-    bool hloc_owned = false;            /* false after EM_GETHANDLE hands ownership to the app */
+    HANDLE hloc = nullptr;              /* EM_GETHANDLE / EM_SETHANDLE backing LMEM_MOVEABLE buffer (owned until WM_NCDESTROY) */
     bool hloc_unicode = false;          /* true for Unicode windows or comctl32 v6 Edit controls */
     int lmargin = 1, rmargin = 1, scroll_x = 0, top_line = 0;
 };
@@ -579,11 +589,19 @@ void edit_sync_to_hloc(edit *e)
     FN("kernel32", BOOL (WINAPI *)(HANDLE), LocalUnlock);
     FN("kernel32", SIZE_T (WINAPI *)(HANDLE), LocalSize);
     if (!LocalReAlloc_ || !LocalLock_ || !LocalUnlock_ || !LocalSize_) return;
+    DWORD saved = tt_get_last_error();
+    tt_set_last_error(0);
+    SIZE_T cur_sz = LocalSize_(e->hloc);
+    if (!cur_sz && tt_get_last_error() == ERROR_INVALID_HANDLE) {
+        e->hloc = nullptr;
+        tt_set_last_error(saved);
+        return;
+    }
     if (e->hloc_unicode) {
         size_t need = (e->text.size() + 1) * sizeof(WCHAR);
-        if (LocalSize_(e->hloc) < need) {
+        if (cur_sz < need) {
             HANDLE r = LocalReAlloc_(e->hloc, need, 0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */);
-            if (!r) return;
+            if (!r) { tt_set_last_error(saved); return; }
             e->hloc = r;
         }
         if (void *p = LocalLock_(e->hloc)) {
@@ -592,11 +610,11 @@ void edit_sync_to_hloc(edit *e)
         }
     } else {
         char *a = tt_w2acp((const WCHAR *)e->text.c_str(), -1);
-        if (!a) return;
+        if (!a) { tt_set_last_error(saved); return; }
         size_t need = strlen(a) + 1;
-        if (LocalSize_(e->hloc) < need) {
+        if (cur_sz < need) {
             HANDLE r = LocalReAlloc_(e->hloc, need, 0x0042 /* LMEM_MOVEABLE | LMEM_ZEROINIT */);
-            if (!r) { free(a); return; }
+            if (!r) { free(a); tt_set_last_error(saved); return; }
             e->hloc = r;
         }
         if (void *p = LocalLock_(e->hloc)) {
@@ -605,6 +623,7 @@ void edit_sync_to_hloc(edit *e)
         }
         free(a);
     }
+    tt_set_last_error(saved);
 }
 
 void edit_sync_from_hloc(HWND h, edit *e)
@@ -614,9 +633,15 @@ void edit_sync_from_hloc(HWND h, edit *e)
     FN("kernel32", BOOL (WINAPI *)(HANDLE), LocalUnlock);
     FN("kernel32", SIZE_T (WINAPI *)(HANDLE), LocalSize);
     if (!LocalLock_ || !LocalUnlock_ || !LocalSize_) return;
+    DWORD saved = tt_get_last_error();
+    tt_set_last_error(0);
     SIZE_T sz = LocalSize_(e->hloc);
     void *p = LocalLock_(e->hloc);
-    if (!p) return;
+    if (!p) {
+        if (tt_get_last_error() == ERROR_INVALID_HANDLE) e->hloc = nullptr;
+        tt_set_last_error(saved);
+        return;
+    }
     std::u16string cur;
     if (e->hloc_unicode) {
         const char16_t *w = (const char16_t *)p;
@@ -631,6 +656,7 @@ void edit_sync_from_hloc(HWND h, edit *e)
         if (WCHAR *w = tt_acp2w(tmp.c_str(), -1)) { cur = (const char16_t *)w; free(w); }
     }
     LocalUnlock_(e->hloc);
+    tt_set_last_error(saved);
     if (cur != e->text) {
         e->text = std::move(cur);
         FN("user32", LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM), DefWindowProcW);
@@ -971,11 +997,12 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return r;
     }
     case WM_NCDESTROY_:
-        if (e->hloc && e->hloc_owned) {
+        if (e->hloc) {
+            DWORD saved = tt_get_last_error();
             FN("kernel32", HANDLE (WINAPI *)(HANDLE), LocalFree);
             if (LocalFree_) LocalFree_(e->hloc);
+            tt_set_last_error(saved);
             e->hloc = nullptr;
-            e->hloc_owned = false;
         }
         detach<edit>(h);
         return def(h, m, wp, lp);
@@ -1137,13 +1164,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x00BC: {                                                                           /* EM_SETHANDLE */
         if (!multiline(h) || !wp) return 0;
-        HANDLE nh = (HANDLE)wp;
-        if (e->hloc && e->hloc_owned && e->hloc != nh) {
-            FN("kernel32", HANDLE (WINAPI *)(HANDLE), LocalFree);
-            if (LocalFree_) LocalFree_(e->hloc);
-        }
-        e->hloc = nh;
-        e->hloc_owned = true;
+        /* Per Windows/MSDN contract, EM_SETHANDLE never LocalFrees the previous handle (the caller
+         * already retrieved & freed it via EM_GETHANDLE); WM_NCDESTROY owns the attached handle. */
+        e->hloc = (HANDLE)wp;
         edit_sync_from_hloc(h, e);
         e->anchor = e->caret = 0;
         e->scroll_x = 0; e->top_line = 0;
@@ -1163,7 +1186,6 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (!e->hloc) return 0;
             edit_sync_to_hloc(e);
         }
-        e->hloc_owned = false;   /* ownership transfers to the caller until EM_SETHANDLE */
         return (LRESULT)e->hloc;
     }
     case 0x00C2: replace_sel(h, e, from_lparam(h, lp), wp != 0, true); return 1;              /* EM_REPLACESEL */

@@ -122,11 +122,11 @@ int cmp_date(const SYSTEMTIME &a, const SYSTEMTIME &b)
 }
 void add_months(int &y, int &m, int delta)
 {
-    int total = (y * 12 + (m - 1)) + delta;
-    if (total < 1601 * 12) total = 1601 * 12;
-    if (total > 9999 * 12 + 11) total = 9999 * 12 + 11;
-    y = total / 12;
-    m = total % 12 + 1;
+    int64_t total = (int64_t)y * 12 + (m - 1) + (int64_t)delta;
+    if (total < 1601LL * 12) total = 1601LL * 12;
+    if (total > 9999LL * 12 + 11) total = 9999LL * 12 + 11;
+    y = (int)(total / 12);
+    m = (int)(total % 12) + 1;
 }
 SYSTEMTIME local_today()
 {
@@ -411,9 +411,11 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x0030: m->font = (HANDLE)wp; update_grid(m); if (UI_LOWORD(lp)) invalidate(h); return 0;   /* WM_SETFONT */
     case 0x0031: return (LRESULT)m->font;   /* WM_GETFONT */
     case 0x007C: {   /* WM_STYLECHANGING: MCS_DAYSTATE cannot be toggled after creation */
-        if ((int)wp == -16 /* GWL_STYLE */ && lp) {
-            STYLESTRUCT_ *ss = (STYLESTRUCT_ *)lp;
-            ss->styleNew = (ss->styleNew & ~(DWORD)MCS_DAYSTATE) | (ss->styleOld & (DWORD)MCS_DAYSTATE);
+        if ((int)wp == -16 /* GWL_STYLE */ && lp && tt_mem_writable((void *)lp, sizeof(STYLESTRUCT_))) {
+            STYLESTRUCT_ ss;
+            memcpy(&ss, (const void *)lp, sizeof ss);
+            ss.styleNew = (ss.styleNew & ~(DWORD)MCS_DAYSTATE) | (ss.styleOld & (DWORD)MCS_DAYSTATE);
+            memcpy((void *)lp, &ss, sizeof ss);
         }
         return 0;
     }
@@ -438,6 +440,10 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             send_sel_notify(m, MCN_SELCHANGE);
             send_sel_notify(m, MCN_SELECT);
             invalidate(h);
+        } else if (hit == MCHT_TITLEBTNPREV || hit == MCHT_TITLEBTNNEXT) {
+            int step = m->month_delta > 0 ? m->month_delta : visible_months(m);
+            add_months(m->view_year, m->view_month, hit == MCHT_TITLEBTNPREV ? -step : step);
+            invalidate(h);
         }
         return 0;
     }
@@ -458,14 +464,19 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case 0x1001: {   /* MCM_GETCURSEL */
-        if ((mc_style(m) & MCS_MULTISELECT) || !lp) return FALSE;
-        *(SYSTEMTIME *)lp = m->sel_start;
+        if ((mc_style(m) & MCS_MULTISELECT) || !lp || !tt_mem_writable((void *)lp, sizeof(SYSTEMTIME))) return FALSE;
+        memcpy((void *)lp, &m->sel_start, sizeof(SYSTEMTIME));
         return TRUE;
     }
     case 0x1002: {   /* MCM_SETCURSEL */
-        if ((mc_style(m) & MCS_MULTISELECT) || !lp) return FALSE;
-        SYSTEMTIME st = *(const SYSTEMTIME *)lp;
+        if ((mc_style(m) & MCS_MULTISELECT) || !lp || !tt_mem_readable((const void *)lp, sizeof(SYSTEMTIME))) return FALSE;
+        SYSTEMTIME st;
+        memcpy(&st, (const void *)lp, sizeof st);
         if (!valid_date(st)) return FALSE;
+        if (cmp_date(st, m->sel_start) != 0) {
+            if ((m->range_flags & GDTR_MIN) && cmp_date(st, m->min_date) < 0) return FALSE;
+            if ((m->range_flags & GDTR_MAX) && cmp_date(st, m->max_date) > 0) return FALSE;
+        }
         st.wDayOfWeek = (WORD)day_of_week(st.wYear, st.wMonth, st.wDay);
         st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
         m->sel_start = m->sel_end = st;
@@ -480,20 +491,24 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x1005: {   /* MCM_GETSELRANGE */
-        if (!(mc_style(m) & MCS_MULTISELECT) || !lp) return FALSE;
-        SYSTEMTIME *out = (SYSTEMTIME *)lp;
-        out[0] = m->sel_start;
-        out[1] = m->sel_end;
+        if (!(mc_style(m) & MCS_MULTISELECT) || !lp || !tt_mem_writable((void *)lp, 2 * sizeof(SYSTEMTIME))) return FALSE;
+        SYSTEMTIME out[2] = { m->sel_start, m->sel_end };
+        memcpy((void *)lp, out, sizeof out);
         return TRUE;
     }
     case 0x1006: {   /* MCM_SETSELRANGE */
-        if (!(mc_style(m) & MCS_MULTISELECT) || !lp) return FALSE;
-        const SYSTEMTIME *in = (const SYSTEMTIME *)lp;
+        if (!(mc_style(m) & MCS_MULTISELECT) || !lp || !tt_mem_readable((const void *)lp, 2 * sizeof(SYSTEMTIME))) return FALSE;
+        SYSTEMTIME in[2];
+        memcpy(in, (const void *)lp, sizeof in);
         if (!valid_date(in[0]) || !valid_date(in[1])) return FALSE;
         SYSTEMTIME a = in[0], b = in[1];
         if (cmp_date(a, b) > 0) std::swap(a, b);
         int64_t span = date_to_serial(b.wYear, b.wMonth, b.wDay) - date_to_serial(a.wYear, a.wMonth, a.wDay) + 1;
         if (span > m->max_sel) return FALSE;
+        if (cmp_date(a, m->sel_start) != 0 || cmp_date(b, m->sel_end) != 0) {
+            if ((m->range_flags & GDTR_MIN) && cmp_date(a, m->min_date) < 0) return FALSE;
+            if ((m->range_flags & GDTR_MAX) && cmp_date(b, m->max_date) > 0) return FALSE;
+        }
         a.wDayOfWeek = (WORD)day_of_week(a.wYear, a.wMonth, a.wDay);
         b.wDayOfWeek = (WORD)day_of_week(b.wYear, b.wMonth, b.wDay);
         a.wHour = a.wMinute = a.wSecond = a.wMilliseconds = 0;
@@ -507,7 +522,8 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int vis = visible_months(m);
         int count = (wp == GMR_DAYSTATE) ? vis + 2 : vis;
         if (lp) {
-            SYSTEMTIME *out = (SYSTEMTIME *)lp;
+            if (!tt_mem_writable((void *)lp, 2 * sizeof(SYSTEMTIME))) return 0;
+            SYSTEMTIME out[2] = {};
             int sy = m->view_year, sm = m->view_month;
             int ey = m->view_year, em = m->view_month;
             if (wp == GMR_DAYSTATE) {
@@ -516,30 +532,30 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             } else {
                 add_months(ey, em, vis - 1);
             }
-            out[0] = {}; out[0].wYear = (WORD)sy; out[0].wMonth = (WORD)sm; out[0].wDay = 1;
+            out[0].wYear = (WORD)sy; out[0].wMonth = (WORD)sm; out[0].wDay = 1;
             out[0].wDayOfWeek = (WORD)day_of_week(sy, sm, 1);
             int ld = days_in_month(ey, em);
-            out[1] = {}; out[1].wYear = (WORD)ey; out[1].wMonth = (WORD)em; out[1].wDay = (WORD)ld;
+            out[1].wYear = (WORD)ey; out[1].wMonth = (WORD)em; out[1].wDay = (WORD)ld;
             out[1].wDayOfWeek = (WORD)day_of_week(ey, em, ld);
+            memcpy((void *)lp, out, sizeof out);
         }
         return count;
     }
     case 0x1008: {   /* MCM_SETDAYSTATE */
         if (!(mc_style(m) & MCS_DAYSTATE) || !lp) return FALSE;
         int need = visible_months(m) + 2;
-        if ((int)wp != need) return FALSE;
-        const DWORD *st = (const DWORD *)lp;
-        m->day_states.assign(st, st + need);
+        if (wp != (WPARAM)need) return FALSE;
+        if (!tt_mem_readable((const void *)lp, (size_t)need * sizeof(DWORD))) return FALSE;
+        m->day_states.resize((size_t)need);
+        memcpy(m->day_states.data(), (const void *)lp, (size_t)need * sizeof(DWORD));
         invalidate(h);
         return TRUE;
     }
     case 0x1009: {   /* MCM_GETMINREQRECT */
-        if (!lp) return FALSE;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE;
         compute_metrics(m);
-        RECT *r = (RECT *)lp;
-        r->left = 0; r->top = 0;
-        r->right = m->cal_w;
-        r->bottom = m->cal_h + m->today_h;
+        RECT r = { 0, 0, m->cal_w, m->cal_h + m->today_h };
+        memcpy((void *)lp, &r, sizeof r);
         return TRUE;
     }
     case 0x100A: {   /* MCM_SETCOLOR */
@@ -555,7 +571,9 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case 0x100C: {   /* MCM_SETTODAY */
         if (!lp) { m->today = local_today(); invalidate(h); return 0; }
-        SYSTEMTIME st = *(const SYSTEMTIME *)lp;
+        if (!tt_mem_readable((const void *)lp, sizeof(SYSTEMTIME))) return 0;
+        SYSTEMTIME st;
+        memcpy(&st, (const void *)lp, sizeof st);
         if (valid_date(st)) {
             st.wDayOfWeek = (WORD)day_of_week(st.wYear, st.wMonth, st.wDay);
             st.wHour = st.wMinute = st.wSecond = st.wMilliseconds = 0;
@@ -565,18 +583,25 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x100D: {   /* MCM_GETTODAY */
-        if (!lp) return FALSE;
-        *(SYSTEMTIME *)lp = m->today;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(SYSTEMTIME))) return FALSE;
+        memcpy((void *)lp, &m->today, sizeof(SYSTEMTIME));
         return TRUE;
     }
     case 0x100E: {   /* MCM_HITTEST */
-        MCHITTESTINFO_ *hi = (MCHITTESTINFO_ *)lp;
-        if (!hi || (hi->cbSize != MCHITTESTINFO_V1_SZ && hi->cbSize != sizeof(MCHITTESTINFO_))) return MCHT_NOWHERE;
-        return hit_test(m, hi);
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(UINT))) return MCHT_NOWHERE;
+        UINT cb = 0;
+        memcpy(&cb, (const void *)lp, sizeof cb);
+        if (cb != MCHITTESTINFO_V1_SZ && cb != sizeof(MCHITTESTINFO_)) return MCHT_NOWHERE;
+        if (!tt_mem_writable((void *)lp, cb)) return MCHT_NOWHERE;
+        MCHITTESTINFO_ hi = {};
+        memcpy(&hi, (const void *)lp, cb);
+        UINT res = hit_test(m, &hi);
+        memcpy((void *)lp, &hi, cb);
+        return res;
     }
     case 0x100F: {   /* MCM_SETFIRSTDAYOFWEEK */
         LRESULT old = (LRESULT)UI_MAKELONG(m->first_dow, m->first_dow_custom ? 1 : 0);
-        int d = (int)(short)UI_LOWORD(lp);
+        int d = (int)lp;
         if (d < 0) { m->first_dow = 6; m->first_dow_custom = false; }
         else { m->first_dow = d % 7; m->first_dow_custom = true; }
         invalidate(h);
@@ -585,15 +610,19 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case 0x1010: return (LRESULT)UI_MAKELONG(m->first_dow, m->first_dow_custom ? 1 : 0);   /* MCM_GETFIRSTDAYOFWEEK */
     case 0x1011: {   /* MCM_GETRANGE */
         if (lp) {
-            SYSTEMTIME *out = (SYSTEMTIME *)lp;
+            if (!tt_mem_writable((void *)lp, 2 * sizeof(SYSTEMTIME))) return 0;
+            SYSTEMTIME out[2];
             out[0] = (m->range_flags & GDTR_MIN) ? m->min_date : SYSTEMTIME{};
             out[1] = (m->range_flags & GDTR_MAX) ? m->max_date : SYSTEMTIME{};
+            memcpy((void *)lp, out, sizeof out);
         }
         return m->range_flags;
     }
     case 0x1012: {   /* MCM_SETRANGE */
         if (!lp) { m->range_flags = 0; return TRUE; }
-        const SYSTEMTIME *in = (const SYSTEMTIME *)lp;
+        if (!tt_mem_readable((const void *)lp, 2 * sizeof(SYSTEMTIME))) return FALSE;
+        SYSTEMTIME in[2];
+        memcpy(in, (const void *)lp, sizeof in);
         DWORD f = (DWORD)wp & (GDTR_MIN | GDTR_MAX);
         if ((f & GDTR_MIN) && !valid_date(in[0])) return FALSE;
         if ((f & GDTR_MAX) && !valid_date(in[1])) return FALSE;
@@ -614,14 +643,16 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case 0x101A: return m->border;   /* MCM_GETBORDER */
     case 0x101D: {   /* MCM_SIZERECTTOMIN */
-        if (!lp) return 0;
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return 0;
         compute_metrics(m);
-        RECT *r = (RECT *)lp;
-        int w = r->right - r->left, hh = r->bottom - r->top;
+        RECT r;
+        memcpy(&r, (const void *)lp, sizeof r);
+        int w = r.right - r.left, hh = r.bottom - r.top;
         int c = std::max(1, w / m->cal_w);
         int rw = std::max(1, (hh - m->today_h) / m->cal_h);
-        r->right = r->left + c * m->cal_w;
-        r->bottom = r->top + rw * m->cal_h + m->today_h;
+        r.right = r.left + c * m->cal_w;
+        r.bottom = r.top + rw * m->cal_h + m->today_h;
+        memcpy((void *)lp, &r, sizeof r);
         return 0;
     }
     case 0x2005: { bool o = m->unicode; m->unicode = wp != 0; return o; }
