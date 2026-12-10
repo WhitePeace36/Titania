@@ -43,7 +43,7 @@ static const GUID T_CLSID_DirectMusicWaveTrack   = { 0xeed36461, 0x9ea5, 0x11d3,
 static const GUID T_CLSID_DirectMusicMarkerTrack = { 0x55a8fd00, 0x4288, 0x11d3, { 0x9b,0xd1,0x8a,0x0d,0x61,0xc8,0x88,0x35 } };
 static const GUID T_CLSID_DirectMusicTimeSigTrack= { 0xd2ac2888, 0xb39b, 0x11d1, { 0x87,0x04,0x00,0x60,0x08,0x93,0xb1,0xbd } };
 static const GUID T_IID_IDirectMusicTrack        = { 0xf96029a1, 0x4282, 0x11d2, { 0x87,0x17,0x00,0x60,0x08,0x93,0xb1,0xbd } };
-static const GUID T_IID_IDirectMusicTrack8       = { 0x0ebf2ed2, 0x3e62, 0x4d34, { 0xbc,0x85,0x10,0x48,0x50,0x09,0x61,0x61 } };
+static const GUID T_IID_IDirectMusicTrack8       = { 0x0e674304, 0x3b05, 0x11d3, { 0x9b,0xd1,0xf9,0xe7,0xf0,0xa0,0x15,0x36 } };
 static const GUID T_IID_IDirectMusicObject       = { 0xd2ac28b5, 0xb39b, 0x11d1, { 0x87,0x04,0x00,0x60,0x08,0x93,0xb1,0xbd } };
 static const GUID T_CLSID_CDeviceMoniker         = { 0x4315d437, 0x5b8c, 0x11d0, { 0xbd,0x3b,0x00,0xa0,0xc9,0x11,0xce,0x86 } };
 static const GUID T_CLSID_FilterMapper2          = { 0xcda42200, 0xbd88, 0x11d0, { 0xbd,0x4e,0x00,0xa0,0xc9,0x11,0xce,0x86 } };
@@ -267,7 +267,23 @@ static void test_jscript_and_vbscript(void)
             IDispatch_Release(disp);
         }
 
-        if (g_script_vct) { IVariantChangeType_Release(g_script_vct); g_script_vct = NULL; }
+        if (g_script_vct) {
+            /* H3: BSTR -> BSTR ChangeType preserves embedded NULs */
+            const WCHAR emb[3] = { L'a', 0, L'b' };
+            VARIANT v;
+            VariantInit(&v);
+            V_VT(&v) = VT_BSTR;
+            V_BSTR(&v) = SysAllocStringLen(emb, 3);
+            BSTR orig = V_BSTR(&v);
+            hr = IVariantChangeType_ChangeType(g_script_vct, &v, &v, 0, VT_BSTR);
+            CHECK(hr == S_OK && V_VT(&v) == VT_BSTR && V_BSTR(&v) && V_BSTR(&v) != orig &&
+                  SysStringLen(V_BSTR(&v)) == 3 && memcmp(V_BSTR(&v), emb, sizeof(emb)) == 0,
+                  "VCT BSTR embedded NUL preserved hr=0x%08lx len=%u", (unsigned long)hr,
+                  V_BSTR(&v) ? (unsigned)SysStringLen(V_BSTR(&v)) : 0u);
+            VariantClear(&v);
+            IVariantChangeType_Release(g_script_vct);
+            g_script_vct = NULL;
+        }
         asp->lpVtbl->Release(asp);
         IActiveScript_Close(as);
         IActiveScript_Release(as);
@@ -404,6 +420,9 @@ static void test_dxdiag_empty_child(void)
     CHECK(prov->lpVtbl->GetRootContainer(prov, &root) == S_OK && root, "GetRootContainer");
     if (root) {
         T_IDxDiagContainer *c = (T_IDxDiagContainer *)(ULONG_PTR)0xdeadbeef;
+        CHECK(root->lpVtbl->GetChildContainer(root, NULL, &c) == E_INVALIDARG && c == (T_IDxDiagContainer *)(ULONG_PTR)0xdeadbeef,
+              "root GetChildContainer(NULL) preserves out");
+        c = (T_IDxDiagContainer *)(ULONG_PTR)0xdeadbeef;
         CHECK(root->lpVtbl->GetChildContainer(root, L"", &c) == E_INVALIDARG && !c, "root GetChildContainer(L\"\")");
         T_IDxDiagContainer *sys = NULL;
         CHECK(root->lpVtbl->GetChildContainer(root, L"DxDiag_SystemInfo", &sys) == S_OK && sys, "GetChildContainer(DxDiag_SystemInfo)");
@@ -510,6 +529,27 @@ static void test_devenum_legacy_filter(void)
             IMoniker_Release(mon);
         }
         CHECK(mapper->lpVtbl->UnregisterFilter(mapper, T_CLSID_TestFilter624) == S_OK, "UnregisterFilter");
+
+        /* H4: unregistered @device:cm: / @device:sw: must NOT fabricate FriendlyName */
+        WCHAR unreg[200];
+        lstrcpyW(unreg, L"@device:sw:");
+        StringFromGUID2(&T_CLSID_LegacyAmFilterCategory, unreg + lstrlenW(unreg), 40);
+        lstrcatW(unreg, L"\\test");
+        mon = NULL;
+        hr = IParseDisplayName_ParseDisplayName(parser, NULL, unreg, &eaten, &mon);
+        CHECK(hr == S_OK && mon != NULL, "ParseDisplayName unreg sw hr=0x%08lx", (unsigned long)hr);
+        if (mon) {
+            IPropertyBag *bag = NULL;
+            if (IMoniker_BindToStorage(mon, NULL, NULL, &IID_IPropertyBag, (void **)&bag) == S_OK && bag) {
+                VARIANT v;
+                VariantInit(&v);
+                hr = IPropertyBag_Read(bag, L"FriendlyName", &v, NULL);
+                CHECK(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "unreg sw FriendlyName hr=0x%08lx", (unsigned long)hr);
+                VariantClear(&v);
+                IPropertyBag_Release(bag);
+            }
+            IMoniker_Release(mon);
+        }
     }
     if (mapper) mapper->lpVtbl->Release(mapper);
     if (parser) IParseDisplayName_Release(parser);

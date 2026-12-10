@@ -770,16 +770,17 @@ static DWORD WINAPI synth_open_thread(void *arg)
 
 static void test_review_regressions_r1(void)
 {
-    /* C1: IDirectMusicPerformance2 & IDirectMusicSegment2 must NOT alias v8 vtables */
+    /* C1: IDirectMusicPerformance2 aliases v1 prefix on Windows/Wine; IDirectMusicSegment2 does NOT */
     {
         IUnknown *p = NULL;
         void *bad = (void *)(uintptr_t)0x1234;
         CHECK(CoCreateInstance(&CLSID_DirectMusicPerformance, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&p) == S_OK && p, "C1 CoCreate Perf");
         if (p) {
-            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicPerformance2, &bad) == E_NOINTERFACE && bad == NULL, "C1 Perf QI IID_IDirectMusicPerformance2 == E_NOINTERFACE");
-            IUnknown *p1 = NULL, *p8 = NULL;
+            IUnknown *p1 = NULL, *p2 = NULL, *p8 = NULL;
+            CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicPerformance2, (void **)&p2) == S_OK && p2, "C1 Perf QI IID_IDirectMusicPerformance2 == S_OK");
             CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicPerformance, (void **)&p1) == S_OK && p1, "C1 Perf QI v1");
             CHECK(IUnknown_QueryInterface(p, &IID_IDirectMusicPerformance8, (void **)&p8) == S_OK && p8, "C1 Perf QI v8");
+            if (p2) IUnknown_Release(p2);
             if (p1) IUnknown_Release(p1);
             if (p8) IUnknown_Release(p8);
             IUnknown_Release(p);

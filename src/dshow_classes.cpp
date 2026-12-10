@@ -1949,19 +1949,16 @@ public:
         if (!name) return E_POINTER;
         std::u16string s;
         if (!safe_read_wstr(name, 2048, &s)) return E_POINTER;
-        if (eaten) *eaten = (ULONG)s.size();
-        GUID cat = category_;
-        GUID target = target_clsid_;
-        std::vector<PropEntry> props = props_;
+        GUID cat = GUID_NULL_;
+        GUID target = GUID_NULL_;
+        std::vector<PropEntry> props;
         bool is_cm = s.size() >= 11 && u16_ieq(s.substr(0, 11), u"@device:cm:");
         bool is_sw = !is_cm && s.size() >= 11 && u16_ieq(s.substr(0, 11), u"@device:sw:");
         if ((is_cm || is_sw) && s.size() > 50 && s[49] == u'\\' && parse_guid_u16(s, 11, &cat)) {
             std::u16string inst = s.substr(50);
             GUID parsed{};
-            props.clear();
             if (inst.size() == 38 && parse_guid_u16(inst, 0, &parsed)) {
                 target = parsed;
-                std::u16string cls_s = guid_to_u16(target);
                 FilterRegEntry hit{};
                 bool found = false;
                 pthread_mutex_lock(&g_reg_lock);
@@ -1970,17 +1967,16 @@ public:
                     if (e.clsid == target && e.category == cat) { hit = e; found = true; break; }
                 }
                 pthread_mutex_unlock(&g_reg_lock);
-                std::u16string friendly = (found && !(is_cm && hit.legacy)) ? hit.name : cls_s;
-                props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
-                props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
-                props.push_back({ u"Description", VT_BSTR, found ? hit.name : cls_s, 0 });
                 if (found) {
+                    std::u16string cls_s = guid_to_u16(target);
+                    std::u16string friendly = (is_cm && hit.legacy) ? cls_s : hit.name;
+                    props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
+                    props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
+                    props.push_back({ u"Description", VT_BSTR, hit.name, 0 });
                     std::vector<BYTE> fdata = make_filter_data_for_entry(hit);
                     if (!fdata.empty())
                         props.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
                 }
-            } else if (!inst.empty()) {
-                props.push_back({ u"FriendlyName", VT_BSTR, inst, 0 });
             }
         } else if (s.size() >= 88 && u16_ieq(s.substr(0, 12), u"@device:dmo:")) {
             GUID parsed_t{}, parsed_c{};
@@ -1991,6 +1987,7 @@ public:
         }
         auto *m = new (std::nothrow) DeviceMonikerImpl(cat, target, s, std::move(props));
         if (!m) return E_OUTOFMEMORY;
+        if (eaten) *eaten = (ULONG)s.size();
         *out = m;
         return S_OK;
     }
@@ -2986,7 +2983,14 @@ public:
         std::vector<DeviceMonikerImpl *> monikers;
         monikers.reserve(matched.size());
         for (const auto &e : matched) {
-            if (auto *m = make_filter_moniker(e.category, e.clsid, e.name)) monikers.push_back(m);
+            std::vector<PropEntry> extra;
+            std::vector<BYTE> fdata = make_filter_data_for_entry(e);
+            if (!fdata.empty()) {
+                extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
+            }
+            std::u16string friendly = e.legacy ? guid_to_u16(e.clsid) : e.name;
+            if (auto *m = make_filter_moniker(e.category, e.clsid, friendly, std::move(extra), e.legacy))
+                monikers.push_back(m);
         }
         auto *en = new (std::nothrow) DeviceEnumMoniker(std::move(monikers));
         if (!en) {

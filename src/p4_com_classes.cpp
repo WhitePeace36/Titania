@@ -1067,11 +1067,12 @@ public:
     HRESULT WINAPI GetChildContainer(const WCHAR *pwszContainer, IDxDiagContainer_ **ppInstance) override
     {
         if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
+        if (!pwszContainer) return E_INVALIDARG;
         *ppInstance = nullptr;
         std::u16string path;
         if (!safe_read_wstr(pwszContainer, &path, false)) return E_INVALIDARG;
         if (path.empty()) {
-            if (node_->name.empty()) return E_INVALIDARG; /* root container rejects L"" */
+            if (!node_->children.empty()) return E_INVALIDARG; /* only leaf containers accept L"" */
             auto *obj = new (std::nothrow) DxDiagContainerObj(node_);
             if (!obj) return E_OUTOFMEMORY;
             *ppInstance = obj;

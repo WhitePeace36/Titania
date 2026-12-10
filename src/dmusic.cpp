@@ -3091,7 +3091,6 @@ static_assert(sizeof(DMUS_BAND_PARAM_) == (TT_64 ? 16 : 8));
 class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectMusicTrack8_> {
     DmTrackKind kind_;
     DmObjectCore core_;
-    DmObjectTearOff dmobj_;
     DmPersistTearOff persist_;
     std::mutex mtx_;
     double tempo_ = 120.0;
@@ -3139,7 +3138,7 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
 
 public:
     explicit DirectMusicTrackObj(DmTrackKind k)
-        : kind_(k), core_(track_clsid_for(k)), dmobj_(this, &core_), persist_(this, &core_) {}
+        : kind_(k), core_(track_clsid_for(k)), persist_(this, &core_) {}
     ~DirectMusicTrackObj()
     {
         std::vector<BandEntry> old;
