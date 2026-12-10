@@ -208,7 +208,7 @@ $(BUILD)/loader.o: src/ordinals.inc
 # generator changed, run the generator's self-test and warn if the checked-in table is older than the generator
 $(BUILD)/stub_returns.hint: gen/gen_stub_returns.py gen/gen_stub_args.py | $(BUILD)
 	@python3 -I gen/gen_stub_returns.py --self-test >/dev/null || { python3 -I gen/gen_stub_returns.py --self-test; exit 1; }
-	@for g in $^; do [ src/stub_returns.inc -nt $$g ] || echo "warning: src/stub_returns.inc is older than $$g; regenerate: gen/gen_stub_returns.py <wine-tree> src/stub_returns.inc" >&2; done
+	@for g in $^; do [ src/stub_returns.inc -nt $$g ] || echo "warning: src/stub_returns.inc is older than $$g; regenerate: gen/gen_stub_returns.py <wine-tree> src/stub_returns.inc build/titania build32/titania" >&2; done
 	@touch $@
 $(BUILD)/loader_builtin.o: $(BUILD)/stub_returns.hint
 # widl (mingw-w64-tools' x86_64-w64-mingw32-widl, or Wine's): the type libraries of the tests

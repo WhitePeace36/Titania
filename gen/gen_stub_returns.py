@@ -18,7 +18,11 @@ Kinds (loader_builtin.cpp stub_kinds[]):
   gpstatus  NotImplemented (6), the GDI+ flat API's GpStatus
 Exports with no prototype anywhere are left out: the stub returns 0 and says so under TITANIA_DEBUG.
 
-usage: gen/gen_stub_returns.py wine src/stub_returns.inc        (wine: the source tree, with dlls/ and include/)
+usage: gen/gen_stub_returns.py wine src/stub_returns.inc build/titania build32/titania
+                                                                 (wine: the source tree, with dlls/ and include/)
+       The runtimes say which exports are stubs (`titania --resolve`, in bwrap): a row for each one that either
+       architecture does not resolve. Without them the source's names decide, whichever DLL implements them: that
+       drops the row of a DLL's stub when another DLL has a function of that name (DllInstall, DllMain, ...).
        gen/gen_stub_returns.py --self-test                       (the classifier on sample prototypes)
 """
 import glob
@@ -209,10 +213,27 @@ def wine_version(wine):
     return 'wine-%s%s' % (v, ' (%s)' % c if c else '')
 
 
+def stubs_of(exports, runtimes):
+    """The exports no builtin table of at least one runtime resolves (`titania --resolve` prints those)."""
+    import subprocess
+    query = ''.join('%s!%s\n' % (d, n) for d in sorted(exports) for n in sorted(exports[d]))
+    keep = {}
+    for binary in runtimes:
+        cmd = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp', '--unshare-pid', '--',
+               os.path.abspath(binary), '--resolve']
+        r = subprocess.run(cmd, input=query, capture_output=True, text=True, check=True,
+                           env=dict(os.environ, PIPEWIRE_REMOTE='titania-no-such-server'))
+        for line in r.stdout.splitlines():
+            d, _, n = line.partition('!')
+            if n in exports.get(d, ()):
+                keep.setdefault(d, {})[n] = exports[d][n]
+    return keep
+
+
 def main():
-    wine, out = sys.argv[1], sys.argv[2]
+    wine, out, runtimes = sys.argv[1], sys.argv[2], sys.argv[3:]
     root = os.path.join(wine, 'dlls')
-    builtins, implemented = builtin_dlls(), implemented_names()
+    builtins, implemented = builtin_dlls(), (set() if runtimes else implemented_names())
     exports = {}                                          # dll -> names
     for d in sorted(os.listdir(root)):
         spec = os.path.join(root, d, d.split('.')[0] + '.spec')
@@ -229,6 +250,8 @@ def main():
                 fwd = re.search(r'\)\s+(?:[\w-]+\.)?(\w+)\s*(?:#.*)?$', line)   # "PlaySound(...) PlaySoundA": its target's type
                 if fwd and fwd.group(1) != name:
                     exports[dll][name] = fwd.group(1)
+    if runtimes:
+        exports = stubs_of(exports, runtimes)
     protos, bodies, sdk = {}, {}, {}
     for h in glob.glob(os.path.join(wine, 'include', '**', '*.h'), recursive=True):
         scan(h, protos, bodies, True)
