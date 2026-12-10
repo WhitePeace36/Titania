@@ -122,10 +122,10 @@ static CDECL WCHAR *tt__wcsupr(WCHAR *s)
     if (s) for (WCHAR *p = s, c; (c = rd16(p)); p++) if (c >= 'a' && c <= 'z') wr16(p, c - 32);
     return s;
 }
-/* the _s forms: no terminator within len empties the string, EINVAL (22); len 0: nothing is written */
+/* the _s forms: no terminator within len (0 included) empties the string, EINVAL (22) */
 static CDECL int tt__wcslwr_s(WCHAR *s, size_t len)
 {
-    if (!s || !len) return 22;
+    if (!s) return 22;
     size_t n = 0;
     while (n < len && rd16(s + n)) n++;
     if (n == len) { wr16(s, 0); return 22; }
@@ -134,7 +134,7 @@ static CDECL int tt__wcslwr_s(WCHAR *s, size_t len)
 }
 static CDECL int tt__wcsupr_s(WCHAR *s, size_t len)
 {
-    if (!s || !len) return 22;
+    if (!s) return 22;
     size_t n = 0;
     while (n < len && rd16(s + n)) n++;
     if (n == len) { wr16(s, 0); return 22; }
@@ -174,14 +174,14 @@ static CDECL char *tt__strupr(char *s)
 }
 static CDECL int tt__strlwr_s(char *s, size_t len)
 {
-    if (!s || !len) return 22;
+    if (!s) return 22;
     if (strnlen(s, len) == len) { *s = 0; return 22; }
     tt__strlwr(s);
     return 0;
 }
 static CDECL int tt__strupr_s(char *s, size_t len)
 {
-    if (!s || !len) return 22;
+    if (!s) return 22;
     if (strnlen(s, len) == len) { *s = 0; return 22; }
     tt__strupr(s);
     return 0;
