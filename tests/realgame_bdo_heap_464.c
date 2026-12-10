@@ -462,12 +462,12 @@ static void test_mt_and_heap_apis(void)
         CHECK(wd != NULL && wcscmp(wd, L"titania_464_wcsdup") == 0 && HeapValidate(ph, 0, wd));
         free(wd);
 
-        CHECK(SetEnvironmentVariableA("TITANIA_DUPENV_464", "ok_464"));
+        CHECK(_putenv("TITANIA_DUPENV_464=ok_464") == 0);
         char *de = NULL; size_t del = 0;
         CHECK(_dupenv_s(&de, &del, "TITANIA_DUPENV_464") == 0 && de != NULL && del == 7 &&
               strcmp(de, "ok_464") == 0 && HeapValidate(ph, 0, de));
         free(de);
-        CHECK(SetEnvironmentVariableA("TITANIA_DUPENV_464", NULL));
+        CHECK(_putenv("TITANIA_DUPENV_464=") == 0);
 
         char *cw = _getcwd(NULL, 0);
         CHECK(cw != NULL && cw[0] != 0 && HeapValidate(ph, 0, cw));
