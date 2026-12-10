@@ -73,6 +73,7 @@ struct tt_dirwatch {
 
 static pthread_mutex_t dw_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::map<uint64_t, tt_dirwatch *> live;
+static uint32_t live_count = 0;
 static std::map<HANDLE, tt_dirwatch *> notify_handles;   /* FindFirstChangeNotification handles */
 static uint64_t next_id = 1;
 static int ep = -1;
@@ -390,6 +391,47 @@ static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, dw_completion *c
     deliver_locked(w, comp, true);
 }
 
+static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz)
+{
+    dw_completion comp;
+    std::vector<std::pair<std::string, int>> new_dirs;
+    uint64_t wid = 0;
+    std::string wroot;
+    DWORD wfilter = 0;
+    pthread_mutex_lock(&dw_lock);
+    auto it = live.find(id);
+    if (it != live.end()) {
+        tt_dirwatch *w = it->second;
+        for (;;) {
+            ssize_t r = read(w->ino, buf, bufsz);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            handle_events(w, buf, r, &comp, &new_dirs);
+        }
+        if (!new_dirs.empty()) { wid = w->id; wroot = w->root; wfilter = w->filter; }
+    }
+    pthread_mutex_unlock(&dw_lock);
+    /* Watch the immediate new dir(s) first (O(1), non-recursive) so a caller woken by comp can
+     * immediately create files inside the new dir without racing inotify_add_watch, then complete
+     * comp promptly BEFORE performing any recursive opendir/readdir subtree traversal. */
+    if (!new_dirs.empty()) new_dirs = watch_seed_dirs_unlocked(wid, wroot, wfilter, std::move(new_dirs));
+    complete_unlocked(comp);
+    if (!new_dirs.empty()) add_subdirs_unlocked(wid, wroot, wfilter, std::move(new_dirs), false);
+}
+
+extern "C" void tt_dirwatch_flush(void)
+{
+    if (!__atomic_load_n(&live_count, __ATOMIC_RELAXED)) return;
+    std::vector<uint64_t> ids;
+    pthread_mutex_lock(&dw_lock);
+    ids.reserve(live.size());
+    for (const auto &kv : live) ids.push_back(kv.first);
+    pthread_mutex_unlock(&dw_lock);
+    if (ids.empty()) return;
+    alignas(inotify_event) char buf[4096];
+    for (uint64_t id : ids) drain_watch_by_id(id, buf, sizeof buf);
+}
+
 static void *watcher(void *)
 {
     alignas(inotify_event) char buf[16384];
@@ -397,32 +439,7 @@ static void *watcher(void *)
         epoll_event evs[16];
         int n;
         do { n = epoll_wait(ep, evs, 16, -1); } while (n < 0 && errno == EINTR);
-        for (int i = 0; i < n; i++) {
-            dw_completion comp;
-            std::vector<std::pair<std::string, int>> new_dirs;
-            uint64_t wid = 0;
-            std::string wroot;
-            DWORD wfilter = 0;
-            pthread_mutex_lock(&dw_lock);
-            auto it = live.find(evs[i].data.u64);
-            if (it != live.end()) {
-                tt_dirwatch *w = it->second;
-                for (;;) {
-                    ssize_t r = read(w->ino, buf, sizeof buf);
-                    if (r < 0 && errno == EINTR) continue;
-                    if (r <= 0) break;
-                    handle_events(w, buf, r, &comp, &new_dirs);
-                }
-                if (!new_dirs.empty()) { wid = w->id; wroot = w->root; wfilter = w->filter; }
-            }
-            pthread_mutex_unlock(&dw_lock);
-            /* Watch the immediate new dir(s) first (O(1), non-recursive) so a caller woken by comp can
-             * immediately create files inside the new dir without racing inotify_add_watch, then complete
-             * comp promptly BEFORE performing any recursive opendir/readdir subtree traversal. */
-            if (!new_dirs.empty()) new_dirs = watch_seed_dirs_unlocked(wid, wroot, wfilter, std::move(new_dirs));
-            complete_unlocked(comp);
-            if (!new_dirs.empty()) add_subdirs_unlocked(wid, wroot, wfilter, std::move(new_dirs), false);
-        }
+        for (int i = 0; i < n; i++) drain_watch_by_id(evs[i].data.u64, buf, sizeof buf);
     }
     return nullptr;
 }
@@ -453,13 +470,14 @@ static void watch_register_locked(tt_dirwatch *w)
 {
     w->id = next_id++;
     live[w->id] = w;
+    __atomic_add_fetch(&live_count, 1u, __ATOMIC_RELEASE);
     epoll_event e = {}; e.events = EPOLLIN; e.data.u64 = w->id;
     epoll_ctl(ep, EPOLL_CTL_ADD, w->ino, &e);
 }
 static void watch_free_locked(tt_dirwatch *w, dw_completion *comp, tt_object **ev_out = nullptr)
 {
     finish_locked(w, ST_CANCELLED, 0, comp, false);
-    live.erase(w->id);
+    if (live.erase(w->id)) __atomic_sub_fetch(&live_count, 1u, __ATOMIC_RELEASE);
     epoll_ctl(ep, EPOLL_CTL_DEL, w->ino, nullptr);
     close(w->ino);
     if (ev_out) *ev_out = w->event;

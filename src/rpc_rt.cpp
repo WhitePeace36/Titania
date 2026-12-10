@@ -332,7 +332,7 @@ const Itf *find_itf_locked(const GUID &id, uint16_t vmaj, uint16_t vmin, const G
 }
 
 /* one call on a server connection: dispatch, then the reply */
-void serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc *a, DWORD pid)
+bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc *a, DWORD pid)
 {
     /* a copy: RpcServerRegisterIf / UnregisterIf may grow or shrink the table while the call runs (review 153 M3) */
     Itf copy;
@@ -381,13 +381,13 @@ void serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         t_call = outer;
     }
     uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
-    RepHdr r = { (uint32_t)sizeof(RepHdr), st ? T_FAULT : T_REPLY, st, 0 };
-    if (!st) r.len += msg.BufferLength;
+    uint32_t rlen = (!st && reply) ? msg.BufferLength : 0;
+    RepHdr r = { (uint32_t)sizeof(RepHdr) + rlen, st ? T_FAULT : T_REPLY, st, 0 };
     /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
     static const int reply_delay = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RPC_REPLY_DELAY") ? atoi(getenv("TITANIA_TEST_RPC_REPLY_DELAY")) : 0;
     if (__builtin_expect(reply_delay > 0, 0)) usleep((useconds_t)reply_delay * 1000);
     bool ok = write_all(fd, &r, sizeof r);
-    if (ok && !st && msg.BufferLength) write_all(fd, reply, msg.BufferLength);
+    if (ok && rlen) ok = write_all(fd, reply, rlen);
     if (reply) tt_heap_free(reply);
     /* The call is complete once its reply is with the client, as on Windows, where RpcMgmtWaitServerListen and
      * RpcServerUnregisterIf(wait) return after the calls in progress have completed. Bug: it counted as over
@@ -398,6 +398,7 @@ void serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         tt::ScopedLock l(srv_lock);
         if (!--active_calls) pthread_cond_broadcast(&srv_cond);
     }
+    return ok;
 }
 void assoc_end(Assoc *a)
 {
@@ -450,8 +451,9 @@ DWORD WINAPI conn_thread(void *p)
         uint8_t *payload = (uint8_t *)tt_heap_alloc(plen + 8, false);
         if (!payload) break;
         if (plen && !read_all(fd, payload, plen)) { tt_heap_free(payload); break; }
-        serve_call(fd, h, payload, plen, a, arg.pid);
+        bool sent_ok = serve_call(fd, h, payload, plen, a, arg.pid);
         tt_heap_free(payload);
+        if (!sent_ok) break;
     }
     close(fd);
     if (a) {

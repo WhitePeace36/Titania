@@ -4434,17 +4434,23 @@ static WINAPI BOOL tt_FlsFree(DWORD i)
     free(vals);
     return TRUE;
 }
+static constexpr size_t TEB_FlsSlots_off = TT_64 ? 0x17C8 : 0xFB4;
+static inline void sync_teb_fls(void **v)
+{
+    tt_thread *t = tt_current();
+    if (t && t->teb) *(void **)(t->teb + TEB_FlsSlots_off) = v;
+}
 static WINAPI __attribute__((noinline, cold)) void **ms_fls_block_new(void)
 {
     void **v = fls_block_new();
-    if (v) fls_values = v;
+    if (v) { fls_values = v; sync_teb_fls(v); }
     return v;
 }
 static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 {
-    if (__builtin_expect(!i || i >= FLS_MAX, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (__builtin_expect(!i || i >= FLS_MAX || !fls_values, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     tt_set_last_error(0);
-    return fls_values ? fls_values[i] : NULL;
+    return fls_values[i];
 }
 /* Win11 24H2 FlsGetValue2: identical to FlsGetValue without modifying LastError. */
 static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
@@ -4465,7 +4471,7 @@ static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 }
 static WINAPI TT_NOSP BOOL tt_FlsSetValue2(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
 /* fibers: each has its own FLS values; SwitchToFiber swaps the thread's pointer */
-void **tt_fls_swap(void **values) { void **old = fls_values; fls_values = values; return old; }
+void **tt_fls_swap(void **values) { void **old = fls_values; fls_values = values; sync_teb_fls(values); return old; }
 static void fls_run_callbacks(void **values)
 {
     fls_block_unlink(values);   /* FlsFree no longer sees them */
@@ -4503,7 +4509,7 @@ static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
         }
     }
     if (flags & 2) {
-        if (fls_values == values) fls_values = NULL;
+        if (fls_values == values) { fls_values = NULL; sync_teb_fls(NULL); }
         free(target);
     }
 }
@@ -4514,6 +4520,7 @@ void tt_fls_thread_exit(tt_thread *t)
     if (!fls_values) return;
     void **v = fls_values;
     fls_values = NULL;
+    sync_teb_fls(NULL);
     fls_run_callbacks(v);
 }
 

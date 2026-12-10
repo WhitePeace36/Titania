@@ -541,7 +541,14 @@ static WINAPI NTST tt_RtlDestroyAtomTable(local_table *t)
     delete t;
     return ST_SUCCESS;
 }
-static WINAPI NTST tt_RtlAddAtomToAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom) { return atom ? local_add(t, name, atom) : ST_INVALID_PARAMETER; }
+static WINAPI NTST tt_RtlAddAtomToAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom)
+{
+    if (!atom) return ST_INVALID_PARAMETER;
+    if ((uintptr_t)name >= MAXINTATOM_ && (uintptr_t)name < 0x10000) {
+        if (!tt_mem_readable(name, sizeof(WCHAR))) return (NTST)STATUS_ACCESS_VIOLATION;
+    }
+    return local_add(t, name, atom);
+}
 static WINAPI NTST tt_RtlLookupAtomInAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom) { return atom ? local_find(t, name, atom) : ST_INVALID_PARAMETER; }
 static WINAPI NTST tt_RtlDeleteAtomFromAtomTable(local_table *t, ATOM_ a) { return local_delete(t, a); }
 static WINAPI NTST tt_RtlQueryAtomInAtomTable(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len) { return local_query(t, a, ref, pin, name, len); }
@@ -621,13 +628,20 @@ static WINAPI NTST tt_NtQueryInformationAtom(ATOM_ a, int cls, void *buf, ULONG 
             if (!a) return ST_INVALID_PARAMETER;
             len = int_name(a, name, 256);
         } else if (!shared_info(0, a, name, &len, &refs, &pinned)) return ST_INVALID_HANDLE;
-        size_t k = len < cap ? len : cap ? cap - 1 : 0;
-        RTL_ATOM_BASIC hdr = { (USHORT)refs, (USHORT)pinned, (USHORT)(len * 2), { 0 } };
+        if (cap <= 1) {
+            RTL_ATOM_BASIC hdr = { (USHORT)refs, (USHORT)pinned, (USHORT)(len * 2), { 0 } };
+            memcpy(buf, &hdr, fixed);
+            if (cap) { WCHAR nul = 0; memcpy((char *)buf + fixed, &nul, 2); }
+            if (ret) { ULONG r = fixed + (ULONG)(len + 1) * 2; memcpy(ret, &r, sizeof r); }
+            return ST_BUFFER_TOO_SMALL;
+        }
+        size_t k = len < cap ? len : cap - 1;
+        RTL_ATOM_BASIC hdr = { (USHORT)refs, (USHORT)pinned, (USHORT)(k * 2), { 0 } };
         memcpy(buf, &hdr, fixed);
         memcpy((char *)buf + fixed, name, k * 2);
-        if (cap) { WCHAR nul = 0; memcpy((char *)buf + fixed + k * 2, &nul, 2); }
+        { WCHAR nul = 0; memcpy((char *)buf + fixed + k * 2, &nul, 2); }
         if (ret) { ULONG r = fixed + (ULONG)(k + 1) * 2; memcpy(ret, &r, sizeof r); }
-        return k < len ? ST_BUFFER_TOO_SMALL : ST_SUCCESS;
+        return ST_SUCCESS;
     }
     if (cls == 1) {
         if (size < 4 || !buf) return ST_INVALID_PARAMETER;

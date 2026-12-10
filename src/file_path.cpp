@@ -66,12 +66,16 @@ static bool path_has_wildcards(const char *p)
         p += 4;
     return strpbrk(p, "*?") != nullptr;
 }
+extern "C" void tt_dirwatch_flush(void);
+
 static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
-    char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, true); free(u); return r;
+    char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, true); free(u);
+    if (r) tt_dirwatch_flush();
+    return r;
 }
 PATH_API_W(RemoveDirectory)
 static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
@@ -84,7 +88,7 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     if (!u || !*u) { free(u); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
-    else tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
+    else { tt_dir_created(u, sa); tt_dirwatch_flush(); }   /* the directory keeps what its descriptor says */
     free(u);
     return r;
 }

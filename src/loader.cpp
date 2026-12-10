@@ -3615,9 +3615,6 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     }
     pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
-    tt_module *m = by_path ? NULL : tt::find_module_by_name_locked(name);
-    if (m) { m->refcount++; tt_module_sync_loadcount(m); pthread_mutex_unlock(&tt_loader_lock); return m; }
-
     char lname[64]; base_name_lower(name, lname, sizeof lname, true);
     bool only_builtin = false;
     if (is_builtin_only(lname)) only_builtin = true;
@@ -3626,6 +3623,17 @@ tt_module *tt_load_library(const char *name, DWORD *err)
      * (bug: amd_ags_x64=b, Proton's habit, made a 5.0-5.4.0 game run on the 5.4.1 layouts); the builtin wins below */
     bool ags = !strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86");
     if (ovr == 'b' && builtin_group(lname) && !ags) only_builtin = true;
+
+    char sxs_path[4096] = "";
+    bool sxs_redirect = !by_path && !only_builtin && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    tt_module *m = NULL;
+    if (sxs_redirect) {
+        if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
+    } else if (!by_path) {
+        m = tt::find_module_by_name_locked(name);
+    }
+    if (m) { m->refcount++; tt_module_sync_loadcount(m); pthread_mutex_unlock(&tt_loader_lock); return m; }
+    if (sxs_redirect) { name = sxs_path; by_path = true; }
 
     char path[4096] = "";
     bool have_file = false, new_builtin = false;

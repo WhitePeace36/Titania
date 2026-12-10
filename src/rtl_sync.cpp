@@ -255,7 +255,7 @@ namespace {
 /* SYNCHRONIZATION_BARRIER / RTL_BARRIER: { DWORD Reserved1 (left in this phase), Reserved2 (total);
  * ULONG_PTR Reserved3[2] (phase futex, threads inside); DWORD Reserved4 (spin count), Reserved5 } */
 struct BARRIER { DWORD left, total; ULONG_PTR phase, inside; DWORD spin, deleted; };
-constexpr DWORD SPIN_ONLY = 1, BLOCK_ONLY = 2, NO_DELETE = 4;
+constexpr DWORD SPIN_ONLY = 1, BLOCK_ONLY = 2, NO_DELETE = 4, RTL_WAIT_ON_DELETE = 0x10000;
 constexpr uint32_t PHASE_SLEEPER = 1u, PHASE_STEP = 2u;
 constexpr uint32_t INSIDE_DELETE_WAIT = 0x80000000u;
 static WINAPI __attribute__((noinline, cold)) void ms_futex_wait(uint32_t *w, uint32_t v)
@@ -269,7 +269,7 @@ static WINAPI __attribute__((noinline, cold)) void ms_futex_wake_all(uint32_t *w
 static WINAPI TT_AI BOOL barrier_enter(BARRIER *b, DWORD flags)
 {
     uint32_t *phase = (uint32_t *)&b->phase, *inside = (uint32_t *)&b->inside;
-    bool counted = !(flags & NO_DELETE);   /* DeleteSynchronizationBarrier waits for these to leave */
+    bool counted = (flags & RTL_WAIT_ON_DELETE) != 0;   /* RtlDeleteBarrier waits for threads that entered with 0x10000 */
     if (counted) __atomic_add_fetch(inside, 1, __ATOMIC_ACQ_REL);
     uint32_t mine = __atomic_load_n(phase, __ATOMIC_ACQUIRE) & ~PHASE_SLEEPER;
     BOOL last = FALSE;
@@ -336,7 +336,11 @@ static WINAPI BOOL tt_InitializeSynchronizationBarrier(BARRIER *b, LONG count, L
     if (count <= 0 || spin < -1 || tt_RtlInitBarrier(b, count, spin)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_EnterSynchronizationBarrier(BARRIER *b, DWORD flags) { return tt_RtlBarrier(b, flags); }   /* the ntdll function, its NULL check included */
+static WINAPI TT_NOSP BOOL tt_EnterSynchronizationBarrier(BARRIER *b, DWORD flags)
+{
+    ULONG rtl_flags = (flags & (SPIN_ONLY | BLOCK_ONLY)) | ((flags & NO_DELETE) ? 0u : RTL_WAIT_ON_DELETE);
+    return tt_RtlBarrier(b, rtl_flags);
+}
 static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlDeleteBarrier(b); return TRUE; }
 
 /* ================================================================== clocks */

@@ -1908,7 +1908,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         if (t->suspended) return ERROR_NOT_ENOUGH_MEMORY;
     }
     if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) <= 0) {
-        if (set || t->suspended) return ERROR_NOT_SUPPORTED;   /* not started, or not suspended */
+        if (t->suspended) return ERROR_NOT_SUPPORTED;   /* not started */
         if (t->finished) return ERROR_ACCESS_DENIED;
         DWORD err = 0;
         if (suspend_thread(t, false, &err) == (DWORD)-1) return err;

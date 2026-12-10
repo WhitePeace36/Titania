@@ -643,9 +643,9 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
 {
     if (id.type == "win32-policy") return false;
     const char *arch = SXS_ARCH;
-    if (!id.arch.empty() && id.arch != "*" && id.arch != arch) return false;   /* another architecture's: not ours to load */
+    bool arch_match = id.arch.empty() || id.arch == "*" || id.arch == arch;
     std::string sxs = winsxs_dir(), mdir = sxs.empty() ? "" : child_ci(sxs, "Manifests");
-    if (!mdir.empty() && !id.token.empty()) {
+    if (arch_match && !mdir.empty() && !id.token.empty()) {
         id.version = apply_policy(mdir, id, arch);
         std::string pre = lower(std::string(arch) + "_" + id.name + "_" + id.token + "_" + id.version + "_");
         std::string found;
