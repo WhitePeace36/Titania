@@ -411,8 +411,7 @@
     "src/dshow_classes.cpp": [
       "AMDirectDrawStreamImpl::GetFormat",
       "AMMultiMediaStreamImpl::GetEndOfStreamEventHandle",
-      "DeviceMonikerImpl::Enum",
-      "WindowsMediaPlayerImpl::get_currentMedia"
+      "DeviceMonikerImpl::Enum"
     ],
     "src/hlink.cpp": [
       "ExtServHttpTearoff::OnResponse"
@@ -474,8 +473,7 @@
       "SearchResultObj::get_Updates",
       "SearchResultObj::get_Warnings",
       "SpeechVoiceTearOff::get_AudioOutput",
-      "SpeechVoiceTearOff::get_AudioOutputStream",
-      "SpeechVoiceTearOff::get_Voice"
+      "SpeechVoiceTearOff::get_AudioOutputStream"
     ],
     "src/p4_satellites.cpp": [
       "PStoreImpl::ReadAccessRuleset",
@@ -530,9 +528,7 @@
     ],
     "src/avifil32.cpp": [
       "qi:AviClassFactory::QueryInterface",
-      "qi:AviFileImpl::QueryInterface",
       "qi:AviGetFrameImpl::QueryInterface",
-      "qi:AviStreamImpl::QueryInterface",
       "qi:CompressedStreamImpl::QueryInterface",
       "qi:EditableStreamImpl::QueryInterface",
       "qi:MemoryStreamImpl::QueryInterface",
@@ -755,7 +751,6 @@
       "qi:ChannelBase::QueryInterface"
     ],
     "src/p123_com_classes.cpp": [
-      "qi:NewMonikerObj::QueryInterface",
       "qi:PackageObj::QueryInterface",
       "qi:StdOleLinkObj::QueryInterface",
       "qi:XmlDocumentObj::QueryInterface"
@@ -833,7 +828,6 @@
       "qi:FolderObj::QueryInterface",
       "qi:FreeThreadedXMLHTTP60Obj::QueryInterface",
       "qi:HHCtrlObj::QueryInterface",
-      "qi:ITSProtocolObj::QueryInterface",
       "qi:ITStorageObj::QueryInterface",
       "qi:MSITStoreObj::QueryInterface",
       "qi:MXNamespaceManagerObj::QueryInterface",
@@ -844,7 +838,6 @@
       "qi:RegExpObj::QueryInterface",
       "qi:SAXAttributesObj::QueryInterface",
       "qi:SAXXMLReaderObj::QueryInterface",
-      "qi:ScriptControlObj::QueryInterface",
       "qi:ScriptEncoderObj::QueryInterface",
       "qi:ScriptErrorObj::QueryInterface",
       "qi:ScriptModuleCollectionObj::QueryInterface",
@@ -867,7 +860,6 @@
       "qi:DtcDispenserImpl::QueryInterface",
       "qi:DtcOptionsImpl::QueryInterface",
       "qi:DtcTransactionImpl::QueryInterface",
-      "qi:MetaDataImportImpl::QueryInterface",
       "qi:MtxDispenserManagerImpl::QueryInterface",
       "qi:MtxHolderImpl::QueryInterface",
       "qi:RoBufferMarshalerImpl::QueryInterface",
@@ -964,9 +956,6 @@
       "qi:AgileRef::QueryInterface",
       "qi:TaskMalloc::QueryInterface"
     ],
-    "src/shelllink.cpp": [
-      "qi:ShellLink::QueryInterface"
-    ],
     "src/shlwapi.cpp": [
       "qi:DummyStream::QueryInterface",
       "qi:Stream::QueryInterface"
@@ -984,7 +973,6 @@
     "src/uiautomation.cpp": [
       "qi:UiaNode::QueryInterface",
       "qi:UiaPatternObj::QueryInterface",
-      "qi:UiaReserved::QueryInterface",
       "qi:UiaTextRangeObj::QueryInterface"
     ],
     "src/urlmon.cpp": [

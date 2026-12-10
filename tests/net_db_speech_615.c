@@ -317,9 +317,9 @@ static void test_dnsapi_key_records(void)
     /* Build DNS message: header(12) + 3 answer RRs: KEY(25), DNSKEY(48), TXT(16) */
     BYTE pkt[256];
     memset(pkt, 0, sizeof(pkt));
-    /* Header: ID=1, QR=1, QDCOUNT=0, ANCOUNT=3 */
+    /* Header: ID=1, QR=1, QDCOUNT=0, ANCOUNT=3 (DNS_HEADER counts are host byte order) */
     pkt[0] = 0; pkt[1] = 1; pkt[2] = 0x81; pkt[3] = 0x80;
-    pkt[6] = 0; pkt[7] = 3;
+    pkt[6] = 3; pkt[7] = 0;
     size_t p = 12;
     /* Owner name: 4 "test" 3 "com" 0 at offset 12 */
     const BYTE owner[] = { 4,'t','e','s','t',3,'c','o','m',0 };
@@ -760,8 +760,15 @@ typedef struct {
     HRESULT (WINAPI *IsContentType)(void *, const char *, const char *);
     HRESULT (WINAPI *BindToObject)(void *, REFIID, void **);
     HRESULT (WINAPI *Clone)(void *, void **);
-    HRESULT (WINAPI *SetCurrentEncoding)(void *, DWORD);
+    HRESULT (WINAPI *SetOption)(void *, DWORD, const void *);
+    HRESULT (WINAPI *GetOption)(void *, DWORD, void *);
+    HRESULT (WINAPI *EnumProps)(void *, DWORD, void **);
+    HRESULT (WINAPI *IsType)(void *, DWORD);
+    HRESULT (WINAPI *SetDisplayName)(void *, const char *);
+    HRESULT (WINAPI *GetDisplayName)(void *, char **);
+    HRESULT (WINAPI *GetOffsets)(void *, void *);
     HRESULT (WINAPI *GetCurrentEncoding)(void *, DWORD *);
+    HRESULT (WINAPI *SetCurrentEncoding)(void *, DWORD);
     HRESULT (WINAPI *GetEstimatedSize)(void *, DWORD, ULONG *);
     HRESULT (WINAPI *GetDataHere)(void *, DWORD, IStream *);
     HRESULT (WINAPI *GetData)(void *, DWORD, IStream **);
@@ -859,7 +866,7 @@ static void test_inetcomm(void)
                 }
                 MY_PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
                 hr = bvt->GetProp(body, "X-Nonexistent-615", 0, &pv);
-                CHECK(hr == (HRESULT)0x800C013E /* MIME_E_NOT_FOUND */,
+                CHECK(hr == (HRESULT)0x800CCE05 /* MIME_E_NOT_FOUND */,
                       "missing header hr=%08lx", (unsigned long)hr);
                 bvt->Release(body);
             }
@@ -952,7 +959,7 @@ static void test_dpnet(void)
         memset(&caps, 0, sizeof(caps));
         caps.dwSize = sizeof(caps);
         hr = vt->GetSPCaps(cli, &MY_CLSID_DP8SP_TCPIP, &caps, 0);
-        CHECK(hr == (HRESULT)0x80158170 /* DPNERR_UNINITIALIZED */,
+        CHECK(hr == (HRESULT)0x80158640 /* DPNERR_UNINITIALIZED */,
               "GetSPCaps uninit hr=%08lx", (unsigned long)hr);
 
         hr = vt->Initialize(cli, NULL, (void *)dummy_dp_cb, 0);
@@ -965,7 +972,7 @@ static void test_dpnet(void)
 
         DWORD sz = 0, cnt = 0;
         hr = vt->EnumServiceProviders(cli, &MY_CLSID_BOGUS_SP, NULL, NULL, &sz, &cnt, 0);
-        CHECK(hr == (HRESULT)0x80158080 /* DPNERR_DOESNOTEXIST */,
+        CHECK(hr == (HRESULT)0x80158180 /* DPNERR_DOESNOTEXIST */,
               "EnumSP bogus hr=%08lx", (unsigned long)hr);
 
         MY_DPN_APPLICATION_DESC ad;
@@ -975,7 +982,7 @@ static void test_dpnet(void)
         memset(big, 0, sizeof(big));
         DWORD ah = 0;
         hr = vt->EnumHosts(cli, &ad, NULL, NULL, big, sizeof(big), 1, 0, 0, NULL, &ah, 0);
-        CHECK(hr == (HRESULT)0x801580C0 /* DPNERR_ENUMQUERYTOOLARGE */,
+        CHECK(hr == (HRESULT)0x801581C0 /* DPNERR_ENUMQUERYTOOLARGE */,
               "EnumHosts huge hr=%08lx", (unsigned long)hr);
 
         hr = vt->EnumHosts(cli, &ad, NULL, NULL, NULL, 0, 1, 0, 0, NULL, &ah, 0);
@@ -1113,7 +1120,7 @@ typedef struct {
     HRESULT (WINAPI *get_Status)(void *, IUnknown **);
     HRESULT (WINAPI *get_Voice)(void *, IUnknown **);
     HRESULT (WINAPI *putref_Voice)(void *, IUnknown *);
-    void *mid[16];
+    void *mid[23];
     HRESULT (WINAPI *GetVoices)(void *, BSTR, BSTR, IUnknown **);
 } MyISpeechVoiceVtbl;
 
@@ -1465,7 +1472,7 @@ static void test_avifil32(void)
             void *stm = NULL;
             MyIAVIFileVtbl *vt = *(MyIAVIFileVtbl **)af_ro;
             hr = vt->CreateStream(af_ro, &stm, &si);
-            CHECK(hr == (HRESULT)0x8004406D /* AVIERR_READONLY */,
+            CHECK(hr == (HRESULT)0x80044072 /* AVIERR_READONLY */,
                   "CreateStream after Load(STGM_CREATE) hr=%08lx", (unsigned long)hr);
             IPersistFile_Release(pf);
         }

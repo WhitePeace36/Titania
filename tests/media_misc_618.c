@@ -32,8 +32,8 @@ DEFINE_GUID(T_CLSID_DirectMusicBand,      0x79ba9e00, 0xb6ee, 0x11d1, 0x86, 0xbe
 DEFINE_GUID(T_CLSID_DirectMusicBandTrack, 0xd2ac2894, 0xb39b, 0x11d1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd);
 DEFINE_GUID(T_CLSID_DirectMusicPerf,      0xd2ac2881, 0xb39b, 0x11d1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd);
 DEFINE_GUID(T_CLSID_DirectMusicGraph,     0xd2ac2884, 0xb39b, 0x11d1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd);
-DEFINE_GUID(T_CLSID_DirectMusicAPConfig,  0xee0b9ca0, 0xa81e, 0x11d3, 0x9b, 0x0a, 0x00, 0xaa, 0x00, 0x54, 0x71, 0x0d);
-DEFINE_GUID(T_IID_IDirectMusic8,          0x2d3629f7, 0x813d, 0x4939, 0x85, 0x08, 0xf0, 0x5c, 0x1b, 0x75, 0xb1, 0xd1);
+DEFINE_GUID(T_CLSID_DirectMusicAPConfig,  0xee0b9ca0, 0xa81e, 0x11d3, 0x9b, 0xd1, 0x00, 0x80, 0xc7, 0x15, 0x0a, 0x74);
+DEFINE_GUID(T_IID_IDirectMusic8,          0x2d3629f7, 0x813d, 0x4939, 0x85, 0x08, 0xf0, 0x5c, 0x6b, 0x75, 0xfd, 0x97);
 DEFINE_GUID(T_IID_IDirectMusicPortDL,     0xd2ac287a, 0xb39b, 0x11d1, 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd);
 DEFINE_GUID(T_IID_IDirectMusicTrack8,     0x0e018500, 0xf8eb, 0x4b01, 0x8d, 0xee, 0x4f, 0x3b, 0x89, 0x38, 0x8a, 0x92);
 DEFINE_GUID(T_IID_IDirectMusicTrack,      0xf96029a1, 0x4282, 0x11d2, 0x87, 0x17, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd);
@@ -164,9 +164,9 @@ typedef struct T_IDirectMusicPerf8Vtbl {
     HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
     ULONG   (WINAPI *AddRef)(void *);
     ULONG   (WINAPI *Release)(void *);
-    void *pad1[34]; /* slots 3..36 */
+    void *pad1[41]; /* slots 3..43 */
     HRESULT (WINAPI *InitAudio)(void *, void **, void **, HWND, DWORD, DWORD, DWORD, void *);
-    void *pad2[6]; /* slots 38..43 */
+    void *pad2[6]; /* slots 45..50 */
     HRESULT (WINAPI *GetDefaultAudioPath)(void *, T_IDirectMusicAudioPath **);
 } T_IDirectMusicPerf8Vtbl;
 typedef struct { T_IDirectMusicPerf8Vtbl *lpVtbl; } T_IDirectMusicPerf8;
@@ -241,7 +241,8 @@ static void test_dmusic_port_download(void)
     if (!dm) return;
 
     IUnknown *port = NULL;
-    CHECK_HR(dm->lpVtbl->CreatePort(dm, &T_CLSID_DirectMusicSynth, NULL, &port, NULL), S_OK, "CreatePort");
+    DWORD port_params[9] = { 36, 0, 0, 0, 0, 0, 0, 0, 0 }; /* DMUS_PORTPARAMS8 */
+    CHECK_HR(dm->lpVtbl->CreatePort(dm, &T_CLSID_DirectMusicSynth, port_params, &port, NULL), S_OK, "CreatePort");
     if (!port) { dm->lpVtbl->Release(dm); return; }
 
     T_IDirectMusicPortDL *pdl = NULL;

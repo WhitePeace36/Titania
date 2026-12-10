@@ -648,7 +648,7 @@ static void test_monikers_and_async_bind(void)
     if (prev) IBindStatusCallback_Release(prev);
     CHECK(RevokeBindStatusCallback(bc, (IBindStatusCallback *)&bsc1) == E_FAIL);
     CHECK(RevokeBindStatusCallback(bc, (IBindStatusCallback *)&bsc2) == S_OK && bsc2.refs == 1);
-    CHECK(RevokeBindStatusCallback(bc, (IBindStatusCallback *)&bsc2) == E_FAIL);
+    CHECK(RevokeBindStatusCallback(bc, (IBindStatusCallback *)&bsc2) == S_OK); /* Windows returns S_OK when no BSC holder is registered (Wine urlmon/tests/url.c:2765) */
     IBindCtx_Release(bc);
     CHECK(bsc1.refs == 1);
 

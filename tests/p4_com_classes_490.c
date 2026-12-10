@@ -834,22 +834,41 @@ static void test_misc_behaviors(void)
         mmc->lpVtbl->Release(mmc);
     }
 
-    /* SpDataKey */
+    /* SpDataKey (real Windows / Wine sapi/tests/token.c:48-58: E_HANDLE until ISpRegDataKey::SetKey) */
+    static const GUID IID_ISpRegDataKey_490 = { 0x92a66e2b, 0xc830, 0x4149, { 0x83, 0xdf, 0x6f, 0xc2, 0xba, 0x1e, 0x7a, 0x5b } };
+    typedef struct T_ISpRegDataKey490 T_ISpRegDataKey490;
+    typedef struct {
+        T_ISpDataKeyVtbl base;
+        HRESULT (WINAPI *SetKey)(T_ISpRegDataKey490 *, HKEY, BOOL);
+    } T_ISpRegDataKey490Vtbl;
+    struct T_ISpRegDataKey490 { const T_ISpRegDataKey490Vtbl *lpVtbl; };
     T_ISpDataKey *dk = NULL;
     CHECK(CoCreateInstance(&CLSID_SpDataKey_, NULL, CLSCTX_INPROC_SERVER, &IID_ISpDataKey_, (void **)&dk) == S_OK);
     if (dk) {
-        CHECK(dk->lpVtbl->SetStringValue(dk, L"Name", L"TitaniaVoice") == S_OK);
-        WCHAR *val = NULL;
-        CHECK(dk->lpVtbl->GetStringValue(dk, L"Name", &val) == S_OK && val && wcscmp(val, L"TitaniaVoice") == 0);
-        if (val) CoTaskMemFree(val);
-        CHECK(dk->lpVtbl->SetDWORD(dk, L"Rate", 42) == S_OK);
-        DWORD dw = 0;
-        CHECK(dk->lpVtbl->GetDWORD(dk, L"Rate", &dw) == S_OK && dw == 42);
-        T_ISpDataKey *sub = NULL;
-        CHECK(dk->lpVtbl->CreateKey(dk, L"Attributes", &sub) == S_OK && sub != NULL);
-        if (sub) {
-            CHECK(sub->lpVtbl->SetStringValue(sub, L"Gender", L"Neutral") == S_OK);
-            sub->lpVtbl->Release(sub);
+        CHECK(dk->lpVtbl->SetStringValue(dk, L"Name", L"TitaniaVoice") == E_HANDLE);
+        T_ISpRegDataKey490 *rdk = NULL;
+        HKEY hkey_dk = NULL;
+        CHECK(dk->lpVtbl->QueryInterface(dk, &IID_ISpRegDataKey_490, (void **)&rdk) == S_OK && rdk != NULL);
+        CHECK(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest490\\SpDataKey", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hkey_dk, NULL) == ERROR_SUCCESS);
+        if (rdk && hkey_dk) {
+            CHECK(rdk->lpVtbl->SetKey(rdk, hkey_dk, FALSE) == S_OK);
+            CHECK(dk->lpVtbl->SetStringValue(dk, L"Name", L"TitaniaVoice") == S_OK);
+            WCHAR *val = NULL;
+            CHECK(dk->lpVtbl->GetStringValue(dk, L"Name", &val) == S_OK && val && wcscmp(val, L"TitaniaVoice") == 0);
+            if (val) CoTaskMemFree(val);
+            CHECK(dk->lpVtbl->SetDWORD(dk, L"Rate", 42) == S_OK);
+            DWORD dw = 0;
+            CHECK(dk->lpVtbl->GetDWORD(dk, L"Rate", &dw) == S_OK && dw == 42);
+            T_ISpDataKey *sub = NULL;
+            CHECK(dk->lpVtbl->CreateKey(dk, L"Attributes", &sub) == S_OK && sub != NULL);
+            if (sub) {
+                CHECK(sub->lpVtbl->SetStringValue(sub, L"Gender", L"Neutral") == S_OK);
+                sub->lpVtbl->Release(sub);
+            }
+            rdk->lpVtbl->base.Release((T_ISpDataKey *)rdk);
+        } else {
+            if (rdk) rdk->lpVtbl->base.Release((T_ISpDataKey *)rdk);
+            if (hkey_dk) RegCloseKey(hkey_dk);
         }
         dk->lpVtbl->Release(dk);
     }
@@ -1204,10 +1223,11 @@ static void test_r2_regressions(void)
         dc->lpVtbl->Release(dc);
     }
 
-    /* M4: SpObjectTokenCategory::GetDataKey shares node with category */
+    /* M4: SpObjectTokenCategory::GetDataKey shares backing with category after SetId */
     T_ISpObjectTokenCategory *cat = NULL;
     CHECK(CoCreateInstance(&CLSID_SpObjectTokenCategory_, NULL, CLSCTX_INPROC_SERVER, &IID_ISpObjectTokenCategory_, (void **)&cat) == S_OK);
     if (cat) {
+        CHECK(cat->lpVtbl->SetId(cat, L"HKEY_CURRENT_USER\\Software\\TitaniaTest490\\Cat", TRUE) == S_OK);
         CHECK(cat->lpVtbl->SetStringValue(cat, L"SharedKey", L"SharedVal") == S_OK);
         T_ISpDataKey *dk = NULL;
         CHECK(cat->lpVtbl->GetDataKey(cat, 0, &dk) == S_OK && dk != NULL);

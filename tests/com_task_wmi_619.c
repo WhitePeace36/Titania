@@ -379,21 +379,25 @@ static void test_wbemdisp(void)
 }
 
 /* ---- 3. wmiutils ---- */
+static const GUID IID_IWbemPath_t = {
+    0x3bc15af2, 0x736c, 0x477e, { 0x9e, 0x51, 0x23, 0x8a, 0xf8, 0x66, 0x7d, 0xcc }
+};
+
 static void test_wmiutils(void)
 {
     IWbemPath *path = NULL;
-    CHECK(CoCreateInstance(&CLSID_WbemDefPath_t, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemPath, (void **)&path) == S_OK && path,
+    CHECK(CoCreateInstance(&CLSID_WbemDefPath_t, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemPath_t, (void **)&path) == S_OK && path,
           "wmiutils: CoCreateInstance");
     if (!path) return;
     IMarshal *m = NULL;
     CHECK(IWbemPath_QueryInterface(path, &IID_IMarshal, (void **)&m) == S_OK && m, "wmiutils: QI IMarshal");
     if (m) {
         CLSID clsid;
-        CHECK(IMarshal_GetUnmarshalClass(m, &IID_IWbemPath, NULL, MSHCTX_INPROC, NULL, 0, NULL) == E_POINTER,
+        CHECK(IMarshal_GetUnmarshalClass(m, &IID_IWbemPath_t, NULL, MSHCTX_INPROC, NULL, 0, NULL) == E_POINTER,
               "wmiutils: GetUnmarshalClass(NULL) -> E_POINTER");
-        CHECK(IMarshal_GetUnmarshalClass(m, &IID_IWbemPath, NULL, MSHCTX_INPROC, NULL, 0, &clsid) == S_OK &&
+        CHECK(IMarshal_GetUnmarshalClass(m, &IID_IWbemPath_t, NULL, MSHCTX_INPROC, NULL, 0, &clsid) == S_OK &&
               IsEqualGUID(&clsid, &CLSID_InProcFreeMarshaler_t), "wmiutils: FTM inproc CLSID");
-        CHECK(IMarshal_GetUnmarshalClass(m, &IID_IWbemPath, NULL, MSHCTX_LOCAL, NULL, 0, &clsid) == S_OK &&
+        CHECK(IMarshal_GetUnmarshalClass(m, &IID_IWbemPath_t, NULL, MSHCTX_LOCAL, NULL, 0, &clsid) == S_OK &&
               IsEqualGUID(&clsid, &CLSID_StdMarshal_t), "wmiutils: FTM local CLSID");
         IMarshal_Release(m);
     }

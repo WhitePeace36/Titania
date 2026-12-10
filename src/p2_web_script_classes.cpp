@@ -5930,7 +5930,7 @@ public:
         if (!safe_read_wstr(rgszNames[0], &nm, false)) return E_INVALIDARG;
         DISPID id = -1;
         HRESULT hr = GetDispID(const_cast<BSTR>(reinterpret_cast<const WCHAR *>(nm.c_str())),
-                               is_vbs() ? 1u : 0u, &id);
+                               is_vbs() ? 0x8u /* fdexNameCaseInsensitive */ : 0u, &id);
         rgDispId[0] = id;
         return hr;
     }
@@ -5946,7 +5946,7 @@ public:
         *pid = -1;
         std::u16string nm;
         if (!safe_read_wstr(bstrName, &nm, false)) return E_INVALIDARG;
-        bool ci = ((grfdex & 1u /* fdexNameCaseInsensitive */) != 0) || is_vbs();
+        bool ci = ((grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0) || is_vbs();
         bool ensure = (grfdex & 2u /* fdexNameEnsure */) != 0;
         ComBox<ScriptDispatchObj> pr;
         pthread_mutex_lock(&mu_);
@@ -6148,7 +6148,7 @@ public:
     {
         std::u16string nm;
         if (!safe_read_wstr(bstrName, &nm, false)) return E_INVALIDARG;
-        bool ci = ((grfdex & 1u) != 0) || is_vbs();
+        bool ci = ((grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0) || is_vbs();
         VarBox old;
         pthread_mutex_lock(&mu_);
         int idx = find_prop_locked(nm, ci);
@@ -11080,7 +11080,7 @@ public:
             return E_POINTER;
         for (UINT i = 0; i < n; i++) ids[i] = -1;
         DISPID id = -1;
-        HRESULT hr = GetDispID(names[0], 1u /* fdexNameCaseInsensitive */, &id);
+        HRESULT hr = GetDispID(names[0], 0x8u /* fdexNameCaseInsensitive */, &id);
         if (hr < 0) return hr;
         ids[0] = id;
         return (n > 1) ? DISP_E_UNKNOWNNAME : S_OK;
@@ -11096,7 +11096,7 @@ public:
         *pid = -1;
         std::u16string nm;
         if (!safe_read_wstr(bstrName, &nm, false) || nm.empty()) return DISP_E_UNKNOWNNAME;
-        bool ci = (grfdex & 0x1u /* fdexNameCaseInsensitive */) != 0;
+        bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
         for (size_t i = 0; i < members_.size(); i++) {
             bool match = ci ? ascii_ieq(members_[i].name, nm) : (members_[i].name == nm);
             if (match) { *pid = (DISPID)(i + 1); return S_OK; }

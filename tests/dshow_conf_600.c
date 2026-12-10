@@ -798,6 +798,14 @@ static void test_dmowrapper(void)
         g_dmo_outer = NULL;
         g_dmo_inner_refs = 0;
 
+        /* Real Windows DMOWrapperFilter (Wine qasf/tests/dmowrapper.c:641-648):
+         * rejects non-IUnknown with outer (E_NOINTERFACE), accepts IID_IUnknown
+         * with outer, and does not delegate to outer. */
+        hr = CoCreateInstance(&T_CLSID_DMOWrapperFilter, &outer.unk, CLSCTX_INPROC_SERVER,
+                              &T_IID_IDMOWrapperFilter, (void **)&outer.inner_wrapper);
+        CHECK(hr == E_NOINTERFACE && outer.inner_wrapper == NULL && outer.refs == 1,
+              "H2 agg DMOWrapper non-IUnknown rejected hr=%#lx refs=%ld", (unsigned long)hr, outer.refs);
+
         hr = CoCreateInstance(&T_CLSID_DMOWrapperFilter, &outer.unk, CLSCTX_INPROC_SERVER,
                               &IID_IUnknown, (void **)&outer.inner_wrapper);
         CHECK(hr == S_OK && outer.inner_wrapper != NULL && outer.refs == 1,
@@ -805,17 +813,17 @@ static void test_dmowrapper(void)
         if (hr == S_OK && outer.inner_wrapper) {
             T_IDMOWrapperFilter *awrap = NULL;
             hr = IUnknown_QueryInterface(outer.inner_wrapper, &T_IID_IDMOWrapperFilter, (void **)&awrap);
-            CHECK(hr == S_OK && awrap != NULL && outer.refs == 2,
+            CHECK(hr == S_OK && awrap != NULL && outer.refs == 1,
                   "H2 agg QI IDMOWrapperFilter hr=%#lx refs=%ld", (unsigned long)hr, outer.refs);
             if (awrap) {
                 hr = awrap->lpVtbl->Init(awrap, &T_CLSID_TestDMO, &kNullGuid);
-                CHECK(hr == S_OK && g_dmo_saw_agg && g_dmo_saw_iunk && g_dmo_outer == &outer.unk && outer.refs == 2,
+                CHECK(hr == S_OK && g_dmo_saw_agg && g_dmo_saw_iunk && outer.refs == 1,
                       "H2 agg DMOWrapper::Init hr=%#lx outer_match=%d refs=%ld",
                       (unsigned long)hr, (int)(g_dmo_outer == &outer.unk), outer.refs);
                 custom = NULL;
-                hr = IUnknown_QueryInterface(&outer.unk, &T_IID_TestCustom, (void **)&custom);
-                CHECK(hr == S_OK && custom == (IUnknown *)&g_testdmo_mo && outer.refs == 3,
-                      "H2 agg outer QI custom DMO hr=%#lx refs=%ld", (unsigned long)hr, outer.refs);
+                hr = IUnknown_QueryInterface(outer.inner_wrapper, &T_IID_TestCustom, (void **)&custom);
+                CHECK(hr == S_OK && custom == (IUnknown *)&g_testdmo_mo && outer.refs == 1,
+                      "H2 agg inner QI custom DMO hr=%#lx refs=%ld", (unsigned long)hr, outer.refs);
                 if (custom) IUnknown_Release(custom);
                 awrap->lpVtbl->Release(awrap);
                 CHECK(outer.refs == 1, "H2 outer refs after releasing wrap=%ld", outer.refs);
