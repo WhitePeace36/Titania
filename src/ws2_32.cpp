@@ -336,7 +336,7 @@ static void *reactor(void *)
     std::vector<afd_poll *> pdone;
     for (;;) {
         int wait = afd_timeouts(pdone);
-        if (!pdone.empty()) { afd_finish(pdone); finishing_end(); }   /* (the ones whose time is over, before this thread sleeps) */
+        afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
         int n = epoll_wait(ep_fd, evs, 64, wait);
         if (n < 0) { if (errno == EINTR) continue; break; }
         for (int i = 0; i < n; i++) {
@@ -352,10 +352,7 @@ static void *reactor(void *)
                 done.clear();
                 finishing_end();
             }
-            if (!pdone.empty()) {
-                afd_finish(pdone);
-                finishing_end();
-            }
+            afd_finish(pdone);
         }
         std::vector<tt_object *> rel;
         { tt::ScopedLock l(rel_lock); rel.swap(rel_list); }
@@ -408,7 +405,7 @@ void tt_ws2::update_interest(tt_sock *s)
     if (!s->rq.empty()) want |= EPOLLIN | EPOLLRDHUP;
     if (!s->wq.empty()) want |= EPOLLOUT;
     /* (a stream socket not connected yet would report a hangup all the time) */
-    if (uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE); __builtin_expect(w, 0) && (s->type != SOCK_STREAM || s->state != ST_FRESH)) {
+    if (uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE); __builtin_expect(w, 0) && (s->type != SOCK_STREAM || s->state != ST_FRESH || s->errs[4])) {
         uint32_t aw = s->state == ST_CONNECTING ? EPOLLOUT : s->state == ST_LISTENING ? (w & EPOLLIN) : w;
         want |= aw & ~s->afd_mute;
     }
@@ -594,7 +591,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
     retire_fd_locked(s, old);
     s->state = ST_FRESH; s->rd_eof = s->dead = false; s->connected_at = 0;
-    s->afd_mute = 0; s->peek_err = 0; s->errs[4] = 0;
+    s->afd_mute = 0; s->peek_err = 0; s->connect_err = 0; s->errs[4] = 0;
     if (s->deferred_reenable) {
         __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
         if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
@@ -833,8 +830,10 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
     }
     case OP_XMIT: return attempt_xmit(s, op, st);
     case OP_CONNECT: {
-        pollfd p = { fd, POLLOUT, 0 };
-        if (poll(&p, 1, 0) <= 0) return 0;
+        if (s->state == ST_CONNECTING) {
+            pollfd p = { fd, POLLOUT, 0 };
+            if (poll(&p, 1, 0) <= 0) return 0;
+        }
         int err = connect_result_locked(s);
         if (err) { *st = errno_status(err); return 1; }
         op->kind = OP_SEND;
@@ -951,7 +950,7 @@ LONG tt_ws2::post_events(tt_sock *s, LONG fire)
  * WSAEventSelect reports them later, as on Windows) */
 static void post_connected(tt_sock *s)
 {
-    s->errs[4] = 0; s->errs[1] = 0;
+    s->errs[4] = 0; s->connect_err = 0; s->errs[1] = 0;
     post_events(s, WS_FD_CONNECT | WS_FD_WRITE);
 }
 /* s->m held: readiness from epoll */
@@ -1418,7 +1417,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     return SOCKET_ERROR;
 }
 /* ls->m held: cancel AcceptEx ops that moved onto their accept socket's rq (lock order: ls->m -> as->m) */
-void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out)
+void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin)
 {
     for (auto it = ls->accepted_ops.begin(); it != ls->accepted_ops.end(); ) {
         sock_op *op = *it;
@@ -1433,6 +1432,7 @@ void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std:
                     __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
                     update_interest(as);
                     found = true;
+                    if (!fin) { finishing_begin(); fin = true; }
                     break;
                 }
             }
@@ -1447,16 +1447,21 @@ bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only)
     tt_sock *s = o->u.file.sock;
     if (!s) return false;
     std::vector<sock_op *> c;
+    bool fin = false;
     pthread_mutex_lock(&s->m);
     for (std::deque<sock_op *> *q : { &s->rq, &s->wq, &s->notes })
         for (auto it = q->begin(); it != q->end(); )
             if ((!ov || (*it)->ov == ov) && (!only || (*it)->issuer == only->serial)) { c.push_back(*it); it = q->erase(it); } else ++it;
     __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
-    cancel_accepted_locked(s, ov, only, c);
+    if (!c.empty()) { finishing_begin(); fin = true; }
+    cancel_accepted_locked(s, ov, only, c, fin);
     if (!c.empty()) update_interest(s);
     pthread_mutex_unlock(&s->m);
-    for (sock_op *op : c) finish(op, S_CANCELLED, false);
+    if (fin) {
+        for (sock_op *op : c) finish(op, S_CANCELLED, false);
+        finishing_end();
+    }
     bool polled = afd_cancel(o, ov, only);
     wait_finishing();   /* always: the reactor may still be finishing another op or poll it took off this handle */
     return !c.empty() || polled;
@@ -1830,9 +1835,12 @@ void tt_ws2::reenable(tt_sock *s, LONG bits, bool consumed)
 }
 int tt_ws2::connect_result_locked(tt_sock *s)
 {
+    if (s->state != ST_CONNECTING)
+        return s->state == ST_CONNECTED ? 0 : s->connect_err;
     int fd = s->o->u.file.fd;
     int err = 0; socklen_t l = sizeof err;
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l);
+    s->connect_err = err;
     s->errs[4] = err ? errno_to_wsa(err) : 0;
     s->afd_mute = 0;
     if (err) s->state = ST_FRESH;

@@ -82,8 +82,10 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
     if (r & (POLLIN | POLLERR | POLLHUP | POLLRDHUP)) {
         char c;
         ssize_t k = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
-        if (k > 0) f |= P_READ;
-        else if (k < 0 && errno != EAGAIN && errno != EINTR) {
+        if (k > 0) {
+            f |= P_READ;
+            if (r & POLLERR) reset = true;
+        } else if (k < 0 && errno != EAGAIN && errno != EINTR) {
             int e = errno;
             if (!s->peek_err) s->peek_err = e;
             reset = true;
@@ -135,6 +137,7 @@ static void take_locked(afd_poll *p, DWORD status, std::vector<afd_poll *> &out)
     if (p->next) p->next->prev = p->prev;
     for (size_t i = 0; i < p->n; i++) unlink_ent(&p->e[i]);
     if (p->deadline) next_deadline_locked();
+    finishing_begin();   /* under afd_lock: every poll taken into out is balanced by afd_finish */
     out.push_back(p);
 }
 static void free_poll(afd_poll *p)
@@ -165,7 +168,15 @@ static void complete(afd_poll *p, bool sync)
     tt_overlapped_complete(p->owner, p->ov, p->status, len, sync);
     free_poll(p);
 }
-void tt_ws2::afd_finish(std::vector<afd_poll *> &v) { for (afd_poll *p : v) complete(p, false); v.clear(); }
+void tt_ws2::afd_finish(std::vector<afd_poll *> &v)
+{
+    if (v.empty()) return;
+    for (afd_poll *p : v) {
+        complete(p, false);
+        finishing_end();
+    }
+    v.clear();
+}
 
 /* s->m held, something happened on a socket some poll watches (afd_polls) */
 void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out)
@@ -182,7 +193,6 @@ void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out)
             if (nx && nx->p == e->p) nx = nx->next;   /* (the same socket twice in one poll: take_locked unlinks both) */
             take_locked(e->p, 0, out);
         }
-        if (out.size() > before) finishing_begin();   /* under afd_lock so afd_cancel/close waits for afd_finish */
     }
     if (out.size() == before) {
         uint32_t w = __atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE);
@@ -199,7 +209,6 @@ int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
     tt::ScopedLock l(afd_lock);
     uint64_t now = mono_ns();
     for (afd_poll *p = polls, *nx; p; p = nx) { nx = p->next; if (p->deadline && p->deadline <= now) take_locked(p, 0x102 /* STATUS_TIMEOUT */, out); }
-    if (!out.empty()) finishing_begin();   /* under afd_lock so afd_cancel/close waits for afd_finish */
     uint64_t t = afd_next;
     if (!t) return -1;
     uint64_t ms = t <= now ? 0 : (t - now + 999999) / 1000000;

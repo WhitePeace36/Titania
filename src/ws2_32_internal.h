@@ -167,6 +167,7 @@ struct alignas(64) tt_sock {
     uint32_t afd_want = 0;                     /* atomic: the epoll events AFD polls need, 0: none */
     uint32_t afd_mute = 0;                     /* AFD epoll bits that completed no poll: masked in update_interest (m) */
     int peek_err = 0;                          /* host errno consumed by an internal MSG_PEEK, returned once by recv/SO_ERROR (m) */
+    int connect_err = 0;                       /* host errno from last connect attempt, preserved across repeated connect_result_locked (m) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */
     /* network events as Windows' AFD keeps them, whether or not anything is selected: an event that
      * happened is recorded (pending until WSAEnumNetworkEvents returns it, if the mask has it) and
@@ -255,7 +256,7 @@ WINAPI void apc_tramp(ULONG_PTR p);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);
-void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out);
+void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin);
 bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
 bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out);
 ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w);

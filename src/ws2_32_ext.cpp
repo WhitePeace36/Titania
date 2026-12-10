@@ -69,7 +69,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     if (r.s->state == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        r.s->errs[4] = 0; r.s->peek_err = 0;
+        r.s->errs[4] = 0; r.s->connect_err = 0; r.s->peek_err = 0;
         pthread_mutex_unlock(&r.s->m);
     }
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
@@ -86,7 +86,10 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
             /* the host knows the outcome at once (no route): on Windows a connection that cannot be made is still
              * pending first and completes with the error (event, port, Internal), exactly once */
             pthread_mutex_lock(&r.s->m);
+            r.s->connect_err = e;
             r.s->errs[4] = errno_to_wsa(e);
+            r.s->afd_mute = 0;
+            update_interest(r.s);
             pthread_mutex_unlock(&r.s->m);
             sock_op *op = new_op(r.o.get(), ov, nullptr);
             op->kind = OP_CONNECT;

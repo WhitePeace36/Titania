@@ -79,7 +79,9 @@ static void sock_teardown(tt_object *o)
     s->rq.clear(); s->wq.clear(); s->notes.clear();
     __atomic_store_n(&s->rq_len, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->wq_len, 0, __ATOMIC_RELEASE);
-    cancel_accepted_locked(s, nullptr, nullptr, c);
+    bool fin = false;
+    if (!c.empty()) { finishing_begin(); fin = true; }
+    cancel_accepted_locked(s, nullptr, nullptr, c, fin);
     std::vector<afd_poll *> pc;
     if (s->afd_polls) afd_closed(s, pc);
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->in_epoll = false; s->armed = 0; defer_release(o); }
@@ -88,7 +90,10 @@ static void sock_teardown(tt_object *o)
     pthread_mutex_unlock(&s->m);
     /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
-    for (sock_op *op : c) finish(op, S_CANCELLED, false);
+    if (fin) {
+        for (sock_op *op : c) finish(op, S_CANCELLED, false);
+        finishing_end();
+    }
     afd_finish(pc);
     if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
     wait_reactor_finishing();
@@ -246,7 +251,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
     if (r.s->state == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        r.s->errs[4] = 0; r.s->peek_err = 0;
+        r.s->errs[4] = 0; r.s->connect_err = 0; r.s->peek_err = 0;
         pthread_mutex_unlock(&r.s->m);
     }
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
@@ -256,7 +261,10 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         if (e == EISCONN) complete_connecting(r.s);
         else if (e != EALREADY && r.s->type == SOCK_STREAM && r.s->state == ST_FRESH) {
             pthread_mutex_lock(&r.s->m);
+            r.s->connect_err = e;
             r.s->errs[4] = errno_to_wsa(e);
+            r.s->afd_mute = 0;
+            update_interest(r.s);
             pthread_mutex_unlock(&r.s->m);
         }
         if (tt_debug && (e != EALREADY || tt_debug >= 3)) {
@@ -274,6 +282,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     pthread_mutex_lock(&r.s->m);
     int err = connect_result_locked(r.s);
+    if (err) update_interest(r.s);
     pthread_mutex_unlock(&r.s->m);
     if (err) { set_wsa(errno_to_wsa(err)); return SOCKET_ERROR; }
     set_connected(r.s);
@@ -697,21 +706,29 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
            receive's reset): taken with the error queue (bug: the read left the queue, POLLERR for good) */
         if (ho == SO_ERROR && hl == SOL_SOCKET) {
             if (is_udp(r.s)) { udp_note(r.s, udp_errq_take(s, 0).cls); v = 0; }
-            else {
+            else if (r.s->type == SOCK_STREAM) {
+                pthread_mutex_lock(&r.s->m);
+                int he = 0; socklen_t n = sizeof he;
+                if (getsockopt(s, hl, ho, &he, &n)) { int e = errno; pthread_mutex_unlock(&r.s->m); errno = e; return fail(); }
+                v = he ? errno_to_wsa(he) : 0;
+                if (v) {
+                    if (r.s->state == ST_CONNECTING) {
+                        r.s->connect_err = he;
+                        r.s->errs[4] = v;
+                        r.s->state = ST_FRESH;
+                        r.s->afd_mute = 0;
+                        update_interest(r.s);
+                    }
+                } else if (r.s->peek_err) {
+                    v = errno_to_wsa(r.s->peek_err);
+                    r.s->peek_err = 0;
+                } else if (r.s->errs[4]) {
+                    v = r.s->errs[4];
+                }
+                pthread_mutex_unlock(&r.s->m);
+            } else {
                 if (host_int(hl, ho, &v)) return SOCKET_ERROR;
                 if (v) v = errno_to_wsa(v);
-                if (r.s->type == SOCK_STREAM) {
-                    pthread_mutex_lock(&r.s->m);
-                    if (v) {
-                        if (r.s->state == ST_CONNECTING) { r.s->errs[4] = v; r.s->state = ST_FRESH; r.s->afd_mute = 0; }
-                    } else if (r.s->peek_err) {
-                        v = errno_to_wsa(r.s->peek_err);
-                        r.s->peek_err = 0;
-                    } else if (r.s->errs[4]) {
-                        v = r.s->errs[4];
-                    }
-                    pthread_mutex_unlock(&r.s->m);
-                }
             }
         } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
