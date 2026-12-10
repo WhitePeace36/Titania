@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 #ifndef ERROR_FILE_NOT_FOUND
 #define ERROR_FILE_NOT_FOUND 2
@@ -850,7 +851,8 @@ static WINAPI ULONG tt_TdhCreatePayloadFilter(const GUID *provider, const tdh_ev
         free(vl);
         saved.push_back(std::move(sp));
     }
-    TdhPayloadFilter *f = new TdhPayloadFilter();
+    TdhPayloadFilter *f = new (std::nothrow) TdhPayloadFilter();
+    if (!f) return ERROR_NOT_ENOUGH_MEMORY;
     f->magic = PAYLOAD_FILTER_MAGIC;
     memcpy(&f->provider, provider, sizeof f->provider);
     memcpy(&f->desc, desc, sizeof f->desc);
@@ -947,7 +949,8 @@ static WINAPI ULONG tt_TdhOpenDecodingHandle(HANDLE *handle)
 {
     if (!handle || !tt_mem_writable(handle, sizeof(*handle))) return ERROR_INVALID_PARAMETER;
     *handle = nullptr;
-    TdhDecodingCtx *ctx = new TdhDecodingCtx();
+    TdhDecodingCtx *ctx = new (std::nothrow) TdhDecodingCtx();
+    if (!ctx) return ERROR_NOT_ENOUGH_MEMORY;
     ctx->magic = DECODING_CTX_MAGIC;
     {
         tt::ScopedLock lock(tdh_lock);

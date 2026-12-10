@@ -18,6 +18,7 @@
 #include "mf_dxva_ifaces.h"
 #include "com_server.h"
 #include <deque>
+#include <new>
 
 using namespace tt_mfattr;
 
@@ -1397,7 +1398,22 @@ static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGIST
     std::vector<Candidate> c = enumerate(category, flags, in, out);
     if (c.empty()) return S_OK;
     *activates = (IMFActivate_ **)tt_heap_alloc(c.size() * sizeof(IMFActivate_ *), false);
-    for (size_t i = 0; i < c.size(); i++) { (*activates)[i] = new MftActivate(c[i]); if (c[i].factory) c[i].factory->unpin(); }
+    if (!*activates) {
+        for (size_t j = 0; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
+        return E_OUTOFMEMORY;
+    }
+    for (size_t i = 0; i < c.size(); i++) {
+        auto *a = new (std::nothrow) MftActivate(c[i]);
+        if (!a) {
+            for (size_t j = 0; j < i; j++) (*activates)[j]->Release();
+            for (size_t j = i; j < c.size(); j++) if (c[j].factory) c[j].factory->unpin();
+            tt_heap_free(*activates);
+            *activates = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        (*activates)[i] = a;
+        if (c[i].factory) c[i].factory->unpin();
+    }
     *count = (UINT32)c.size();
     return S_OK;
 }
@@ -1511,8 +1527,8 @@ static WINAPI HRESULT tt_MFTUnregisterLocalByCLSID(GUID clsid)
 static WINAPI HRESULT tt_MFCreateTransformActivate(IMFActivate_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new MftActivate;
-    return S_OK;
+    *out = new (std::nothrow) MftActivate;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 TT_EXPORTS("mfplat", mfplat_mft,

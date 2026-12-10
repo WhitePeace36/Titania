@@ -12,6 +12,7 @@
 #include "proclist.h"
 #include <sys/random.h>
 #include <time.h>
+#include <new>
 
 DWORD tt_sec::map_generic(DWORD m, const GENERIC_MAPPING_ *g)
 {
@@ -823,8 +824,11 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (cls == 6) {
             if (p && !acl_ok((const ACL_ *)p)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
             tt::ScopedLock l(tk->lock);
+            auto *nd = p ? new (std::nothrow) std::vector<BYTE>((BYTE *)p, (BYTE *)p + ((ACL_ *)p)->AclSize)
+                         : new (std::nothrow) std::vector<BYTE>();
+            if (!nd) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
             delete tk->dacl;
-            tk->dacl = p ? new std::vector<BYTE>((BYTE *)p, (BYTE *)p + ((ACL_ *)p)->AclSize) : new std::vector<BYTE>();
+            tk->dacl = nd;
             return TRUE;
         }
         if (!sid_valid(p)) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }

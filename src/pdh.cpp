@@ -38,6 +38,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <new>
 
 extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit); /* ntdll_sysinfo.cpp */
 
@@ -1611,7 +1612,8 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryW(const WCHAR *src, DWORD_PTR user, void
         if (!read_guest_str_w(src, s)) return PDH_INVALID_ARGUMENT_;
         if (!s.empty()) return PDH_CSTATUS_NO_MACHINE_; /* log files not supported */
     }
-    query *q = new query();
+    query *q = new (std::nothrow) query();
+    if (!q) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     q->magic = QMAGIC;
     q->user_data = user;
     {
@@ -1630,7 +1632,8 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void 
         if (!read_guest_str_a(src, s)) return PDH_INVALID_ARGUMENT_;
         if (!s.empty()) return PDH_CSTATUS_NO_MACHINE_;
     }
-    query *q = new query();
+    query *q = new (std::nothrow) query();
+    if (!q) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     q->magic = QMAGIC;
     q->user_data = user;
     {
@@ -2993,7 +2996,8 @@ static WINAPI PDH_STATUS tt_PdhOpenLogA(const char *filename, DWORD access_flags
         tt::ScopedLock l(pdh_lock);
         if (!as_query_locked(hq)) return PDH_INVALID_HANDLE_;
     }
-    auto *lo = new PdhLogObj();
+    auto *lo = new (std::nothrow) PdhLogObj();
+    if (!lo) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     lo->filename = std::move(fn);
     lo->access_flags = access_flags;
     lo->log_type = (*log_type == PDH_LOG_TYPE_UNDEFINED_) ? PDH_LOG_TYPE_CSV_ : *log_type;
@@ -3021,7 +3025,8 @@ static WINAPI PDH_STATUS tt_PdhOpenLogW(const WCHAR *filename, DWORD access_flag
         tt::ScopedLock l(pdh_lock);
         if (!as_query_locked(hq)) return PDH_INVALID_HANDLE_;
     }
-    auto *lo = new PdhLogObj();
+    auto *lo = new (std::nothrow) PdhLogObj();
+    if (!lo) return (PDH_STATUS)0xC0000BBB /* PDH_MEMORY_ALLOCATION_FAILURE */;
     lo->filename = std::move(fn);
     lo->access_flags = access_flags;
     lo->log_type = (*log_type == PDH_LOG_TYPE_UNDEFINED_) ? PDH_LOG_TYPE_CSV_ : *log_type;

@@ -9,6 +9,7 @@
  * GIF FrameDelay (one per frame), comment, LoopCount, GlobalPalette, IndexBackground and IndexTransparent of frame 0.
  */
 #include "gdiplus_draw.h"
+#include <new>
 
 namespace {
 template <class F> F api(const char *n) { return (F)gp_api("gdiplus", n); }
@@ -695,7 +696,8 @@ static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, G
     st = gp_bitmap_read(src, GpRect{ 0, 0, (INT)src->w, (INT)src->h }, b->pf, b->bits, b->stride);
     if (st != Ok) { delete b; return st; }
     b->dpix = g->dpix; b->dpiy = g->dpiy;   /* drawn 1:1 in device pixels */
-    *out = new GpCachedBitmap{ b };
+    *out = new (std::nothrow) GpCachedBitmap{ b };
+    if (!*out) { delete b; return OutOfMemory; }
     return Ok;
 }
 static WINAPI GpStatus tt_GdipDeleteCachedBitmap(GpCachedBitmap *c)
@@ -1144,8 +1146,10 @@ GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &r
 static WINAPI GpStatus tt_GdipCreateEffect(GUID guid, Effect **out)
 {
     if (!out) return InvalidParameter;
+    *out = nullptr;
     for (auto &e : effects) if (*e.g == guid) {
-        Effect *ef = new Effect();
+        Effect *ef = new (std::nothrow) Effect();
+        if (!ef) return OutOfMemory;
         ef->type = e.t;
         memset(ef->params, 0, sizeof ef->params);
         *out = ef;

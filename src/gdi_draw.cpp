@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <math.h>
 #include <algorithm>
+#include <new>
 
 #define ERROR_CAN_NOT_COMPLETE 1003
 
@@ -664,7 +665,9 @@ static WINAPI HGDIOBJ tt_PathToRegion(HDC h)
     if (!dc) return nullptr;
     figures figs; bool widened;
     if (!take_path(dc, &figs, &widened)) return nullptr;
-    gdi_region *r = new gdi_region(); r->type = G_REGION;
+    gdi_region *r = new (std::nothrow) gdi_region();
+    if (!r) return nullptr;
+    r->type = G_REGION;
     if (!path_region(dc, figs, widened, &r->r)) { delete r; return nullptr; }
     return gdi_add(r);
 }
@@ -674,7 +677,9 @@ static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
     if (!dc) return FALSE;
     figures figs; bool widened;
     if (!take_path(dc, &figs, &widened)) return FALSE;
-    gdi_region *t = new gdi_region(); t->type = G_REGION;
+    gdi_region *t = new (std::nothrow) gdi_region();
+    if (!t) return FALSE;
+    t->type = G_REGION;
     if (!path_region(dc, figs, widened, &t->r)) { delete t; return FALSE; }
     HGDIOBJ tmp = gdi_add(t);
     typedef int (WINAPI *esc_t)(HDC, HGDIOBJ, int);

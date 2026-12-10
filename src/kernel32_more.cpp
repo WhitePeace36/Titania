@@ -30,6 +30,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <new>
 
 namespace {
 constexpr DWORD ERROR_NO_MORE_FILES_ = 18, ERROR_FILENAME_EXCED_RANGE_ = 206, ERROR_MORE_DATA_ = 234, ERROR_INVALID_NAME_ = 123,
@@ -74,7 +75,8 @@ static WINAPI HANDLE tt_FindFirstVolumeW(WCHAR *out, DWORD n)
     std::string d = drives();
     if (d.empty() || volume_name(d[0]).empty()) { tt_set_last_error(ERROR_NO_MORE_FILES_); return INVALID_HANDLE_VALUE; }
     if (!copy_w(volume_name(d[0]), out, n)) { tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
-    vol_iter *it = new vol_iter{ 0x564F4C49, 1 };
+    vol_iter *it = new (std::nothrow) vol_iter{ 0x564F4C49, 1 };
+    if (!it) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     return (HANDLE)it;
 }
 static WINAPI BOOL tt_FindNextVolumeW(HANDLE h, WCHAR *out, DWORD n)

@@ -3,6 +3,7 @@
  * with the documented distance decay, directivity, gain and room environment. Listener frame: listener at the
  * origin, +x right, +y up, facing -z. Process never allocates or blocks: parameters arrive through a trylock. */
 #include "xaudio2_internal.h"
+#include <new>
 
 namespace tt_xa2 {
 
@@ -307,7 +308,7 @@ HRESULT WINAPI HrtfApo::QueryInterface(const GUID &iid, void **out)
     if (!out) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_IXAPOHrtfParameters) { *out = static_cast<IXAPOHrtfParameters *>(new HrtfParams(this)); return S_OK; }
+    if (*piid == IID_IXAPOHrtfParameters) { *out = static_cast<IXAPOHrtfParameters *>(new (std::nothrow) HrtfParams(this)); return *out ? S_OK : E_OUTOFMEMORY; }
     return qi(*piid, out, { &IID_IXAPO });
 }
 
@@ -335,8 +336,8 @@ static HRESULT WINAPI tt_CreateHrtfApo(const HrtfApoInit *init, IXAPO **out)
             if (!(c->innerAngle >= 0 && c->innerAngle <= c->outerAngle && c->outerAngle <= 6.2831853f)) return E_INVALIDARG;
         }
     }
-    *out = new HrtfApo(dd, dir);
-    return S_OK;
+    *out = new (std::nothrow) HrtfApo(dd, dir);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 static HRESULT WINAPI tt_CreateHrtfApoWithDatasetType(const HrtfApoInit *init, UINT32 datasetType, IXAPO **out)
@@ -385,7 +386,8 @@ static HRESULT WINAPI tt_CreateHrtfEngineFactory(const GUID *riid, void **factor
     if (!factory) return E_POINTER;
     *factory = nullptr;
     if (!riid) return E_POINTER;
-    HrtfEngineFactory *f = new HrtfEngineFactory();
+    HrtfEngineFactory *f = new (std::nothrow) HrtfEngineFactory();
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(*riid, factory);
     f->Release();
     return hr;

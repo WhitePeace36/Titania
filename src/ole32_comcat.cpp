@@ -10,6 +10,7 @@
 #include "snap_enum.h"
 #include <string>
 #include <vector>
+#include <new>
 
 namespace tt_comcat {
 struct CATEGORYINFO { GUID catid; DWORD lcid; WCHAR desc[128]; };
@@ -199,8 +200,8 @@ public:
             if (description(Key(category_path(g), false), lcid, ci.desc, sizeof ci.desc) < 0) memset(ci.desc, 0, sizeof ci.desc);
             v.push_back(ci);
         }
-        *out = new tt_snap::SnapEnum<CATEGORYINFO>(v, &IID_IEnumCATEGORYINFO);
-        return S_OK;
+        *out = new (std::nothrow) tt_snap::SnapEnum<CATEGORYINFO>(v, &IID_IEnumCATEGORYINFO);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetCategoryDesc(const GUID &id, DWORD lcid, WCHAR **desc) override
     {

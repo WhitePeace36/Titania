@@ -21,6 +21,7 @@
 #include <wctype.h>
 #include <string>
 #include <vector>
+#include <new>
 
 using wstr = std::basic_string<WCHAR>;
 typedef void *HKEY;
@@ -1440,8 +1441,8 @@ static WINAPI HRESULT tt_SHLoadInProc(const GUID *rclsid)
 static WINAPI HRESULT tt_SHCreateQueryCancelAutoPlayMoniker(IMoniker_fs **ppmoniker)
 {
     if (!ppmoniker || !tt_mem_writable(ppmoniker, sizeof(*ppmoniker))) return E_INVALIDARG;
-    *ppmoniker = new ClassMonikerImpl(CLSID_QueryCancelAutoPlay_s32);
-    return S_OK;
+    *ppmoniker = new (std::nothrow) ClassMonikerImpl(CLSID_QueryCancelAutoPlay_s32);
+    return *ppmoniker ? S_OK : E_OUTOFMEMORY;
 }
 
 TT_EXPORTS("shell32", shell32_fs,

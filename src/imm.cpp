@@ -25,6 +25,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <new>
 
 extern HWND tt_user_focus_window(void);
 template <class F> static F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -346,7 +347,8 @@ static WINAPI void *tt_ImmGetContext(HWND h)
 static WINAPI BOOL tt_ImmReleaseContext(HWND h, void *himc) { (void)h; return (bool)ctx_of(himc); }
 static WINAPI void *tt_ImmCreateContext(void)
 {
-    imc *c = new imc();
+    imc *c = new (std::nothrow) imc();
+    if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     c->tid = current_tid();
     tt::ScopedLock l(imm_lock);
     ensure_imc_imccs_locked(c);
@@ -1918,7 +1920,8 @@ static WINAPI void *tt_ImmLockImeDpi(void *hkl)
         return it->second;
     }
     if (g_ime_dpis.size() >= 64) return nullptr;
-    IMEDPI_ *dpi = new IMEDPI_{};
+    IMEDPI_ *dpi = new (std::nothrow) IMEDPI_{};
+    if (!dpi) return nullptr;
     dpi->hKL = hkl;
     dpi->dwCodePage = 65001u;
     dpi->cLockObj = 1;

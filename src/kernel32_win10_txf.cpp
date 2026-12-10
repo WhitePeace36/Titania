@@ -36,6 +36,7 @@
 #include <time.h>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 extern int tt_ktm_tx_state(HANDLE h);
 extern NTSTATUS tt_secure_mem_cache_register(void *callback, bool returns_boolean);
@@ -673,7 +674,8 @@ static WINAPI DWORD tt_EnableThreadProfiling(HANDLE thread_handle, DWORD flags,
     /* Enabling profiling mutates thread state: require THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION. */
     if (!resolve_thread_tid(thread_handle, 0x0020u | 0x0400u, &tid, &err)) return err;
 
-    auto *sess = new ThreadProfSession{};
+    auto *sess = new (std::nothrow) ThreadProfSession{};
+    if (!sess) return ERR_NOT_ENOUGH_MEMORY;
     sess->tid = tid;
     sess->flags = flags;
     sess->hw_counters = hw_counters;

@@ -269,7 +269,7 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > f_.size()) { pos_ = f_.size(); return S_FALSE; } return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_INVALIDARG; FormatList *e = new FormatList(f_); e->pos_ = pos_; *out = e; return S_OK; }
+    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_INVALIDARG; *out = nullptr; FormatList *e = new (std::nothrow) FormatList(f_); if (!e) return E_OUTOFMEMORY; e->pos_ = pos_; *out = e; return S_OK; }
 };
 bool open_clipboard()
 {
@@ -365,8 +365,8 @@ public:
         for (UINT cf = EnumClipboardFormats_(0); cf; cf = EnumClipboardFormats_(cf))
             if (cf != ole_private_format()) v.push_back({ (WORD)cf, nullptr, 1, -1, tymed_for(cf) });
         CloseClipboard_();
-        *out = new FormatList(std::move(v));
-        return S_OK;
+        *out = new (std::nothrow) FormatList(std::move(v));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, void *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }
@@ -464,8 +464,8 @@ static WINAPI HRESULT tt_OleIsCurrentClipboard(IDataObject_ *data)
 static WINAPI HRESULT tt_OleGetClipboard(IDataObject_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new ClipData();
-    return S_OK;
+    *out = new (std::nothrow) ClipData();
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 TT_EXPORTS("ole32", ole32_clipboard, TT_X(OleSetClipboard), TT_X(OleGetClipboard), TT_X(OleFlushClipboard), TT_X(OleIsCurrentClipboard))

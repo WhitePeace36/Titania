@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <new>
 
 using namespace ndr;
 
@@ -422,7 +423,8 @@ static WINAPI LONG tt_RpcErrorStartEnumeration(RPC_ERROR_ENUM_HANDLE_ *h)
         memset(h, 0, sizeof *h);
         return RPC_S_ENTRY_NOT_FOUND_;
     }
-    EeChain *c = new EeChain{ EE_MAGIC, 0, t_ee_records };
+    EeChain *c = new (std::nothrow) EeChain{ EE_MAGIC, 0, t_ee_records };
+    if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     {
         tt::ScopedLock l(g_rpc_ext_lock);
         g_live_ee.insert(c);
@@ -523,7 +525,8 @@ static WINAPI LONG tt_RpcErrorLoadErrorInfo(void *blob, SIZE_T blob_size, RPC_ER
     };
     uint32_t magic = 0, count = 0;
     if (!rd_u32(&magic) || magic != EE_MAGIC || !rd_u32(&count) || count > 256) return RPC_S_INVALID_ARG;
-    EeChain *c = new EeChain{ EE_MAGIC, 0, {} };
+    EeChain *c = new (std::nothrow) EeChain{ EE_MAGIC, 0, {} };
+    if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     c->recs.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         EeRecord r{};
@@ -571,7 +574,8 @@ static WINAPI LONG tt_RpcMgmtEpEltInqBegin(void *ep_binding, ULONG inquiry_type,
     *ctx_out = nullptr;
     if (ep_binding && tt_rpc_server_is_valid_binding(ep_binding) != 0) return RPC_S_INVALID_BINDING;
     if (inquiry_type > 3) return RPC_S_INVALID_ARG;
-    EpInqCtx *c = new EpInqCtx{};
+    EpInqCtx *c = new (std::nothrow) EpInqCtx{};
+    if (!c) return (LONG)RPC_S_OUT_OF_MEMORY_;
     c->magic = 0x51495045u;
     c->inquiry_type = inquiry_type;
     c->vers_option = vers_opt;

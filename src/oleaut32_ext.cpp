@@ -1472,8 +1472,8 @@ HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
 HRESULT WINAPI FontPoints::EnumConnectionPoints(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    *out = new tt_snap::SnapEnum<tt::IUnknown *>({ &events, &notify }, &IID_IEnumConnectionPoints_);
-    return S_OK;
+    *out = new (std::nothrow) tt_snap::SnapEnum<tt::IUnknown *>({ &events, &notify }, &IID_IEnumConnectionPoints_);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 HRESULT WINAPI FontPoints::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 ULONG WINAPI FontPoints::AddRef() { return o->AddRef(); }

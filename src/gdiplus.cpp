@@ -11,6 +11,7 @@
 #include "gdiplus.h"
 #include <math.h>
 #include <unordered_set>
+#include <new>
 
 void *gp_api(const char *dll, const char *name) { return tt_builtin_lookup(dll, name); }
 
@@ -226,7 +227,8 @@ GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
     if (stride > 0x7fffffff || !wic_alloc_size(stride, h, 1, &n) || n > 0x7fffffff) return InvalidParameter;
     BYTE *p = (BYTE *)calloc(1, n ? n : 1);
     if (!p) return OutOfMemory;
-    GpBitmap *b = new GpBitmap();
+    GpBitmap *b = new (std::nothrow) GpBitmap();
+    if (!b) { free(p); return OutOfMemory; }
     b->raw = ImageFormatMemoryBMP;
     b->w = w; b->h = h; b->fmt = fmt; b->pf = pf; b->stride = (INT)stride; b->bits = b->own = p;
     b->flags = has_alpha(fmt) ? ImageFlagsHasAlpha : 0;
@@ -301,7 +303,8 @@ GpStatus image_from_decoder(IWICBitmapDecoder_ *dec, GpBitmap **out)
     if (SUCCEEDED(hr)) hr = dec->GetFrameCount(&n);
     if (FAILED(hr)) { dec->Release(); return gp_status(hr); }
     if (!n) { dec->Release(); return UnknownImageFormat; }
-    GpBitmap *b = new GpBitmap();
+    GpBitmap *b = new (std::nothrow) GpBitmap();
+    if (!b) { dec->Release(); return OutOfMemory; }
     b->raw = ImageFormatMemoryBMP;
     for (const gp_codec &c : codecs) if (*c.container == container) b->raw = *c.format;
     GpStatus st = decode_frame(dec, 0, b);
@@ -384,7 +387,8 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     if (!scan0) return gp_bitmap_new((UINT)w, (UINT)h, fmt, out);
     /* a row that does not fit an INT (gp_bitmap_new's limit, the stride type of LockBits) */
     if (wic_default_stride(gp_wic_format(fmt)->bpp, (UINT)w) > 0x7fffffff) return InvalidParameter;
-    GpBitmap *b = new GpBitmap();
+    GpBitmap *b = new (std::nothrow) GpBitmap();
+    if (!b) return OutOfMemory;
     b->raw = ImageFormatMemoryBMP;
     b->w = (UINT)w; b->h = (UINT)h; b->fmt = fmt; b->pf = gp_wic_format(fmt); b->stride = stride; b->bits = scan0;
     b->flags = has_alpha(fmt) ? ImageFlagsHasAlpha : 0;

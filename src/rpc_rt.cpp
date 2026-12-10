@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
 ULONG tt_rpc_get_server_stack_size(void);   /* src/rpcrt4.cpp */
@@ -427,9 +428,12 @@ DWORD WINAPI conn_thread(void *p)
         tt::ScopedLock l(srv_lock);
         std::string k = assoc_key(arg.pid, hello.assoc);
         auto it = assocs->find(k);
-        if (it == assocs->end()) { a = new Assoc; a->pid = arg.pid; a->id = hello.assoc; a->ps = arg.ps; (*assocs)[k] = a; }
+        if (it == assocs->end()) {
+            a = new (std::nothrow) Assoc;
+            if (a) { a->pid = arg.pid; a->id = hello.assoc; a->ps = arg.ps; (*assocs)[k] = a; }
+        }
         else a = it->second;
-        a->conns++;
+        if (a) a->conns++;
     }
     while (a) {
         ReqHdr h;
@@ -477,7 +481,8 @@ DWORD WINAPI accept_thread(void *p)
         /* a client that stops reading its reply must not hold the call, and with it the server's stop, for good */
         struct timeval snd = { 30, 0 };
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, sizeof snd);
-        ConnArg *a = new ConnArg{ fd, (DWORD)cr.pid, arg.ps };
+        ConnArg *a = new (std::nothrow) ConnArg{ fd, (DWORD)cr.pid, arg.ps };
+        if (!a) { close(fd); continue; }
         HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, tt_rpc_get_server_stack_size(), conn_thread, a, 0, nullptr);
         if (!t) { close(fd); delete a; continue; }
         fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
@@ -900,7 +905,8 @@ static WINAPI LONG tt_RpcBindingCopy(void *src, void **dst)
     if (!dst) return RPC_S_INVALID_ARG;
     *dst = nullptr;
     if (!b) return RPC_S_INVALID_BINDING;
-    Binding *c = new Binding;
+    Binding *c = new (std::nothrow) Binding;
+    if (!c) return RPC_S_OUT_OF_MEMORY;
     {
         tt::ScopedLock l(b->lock);
         c->protseq = b->protseq; c->addr = b->addr; c->endpoint = b->endpoint; c->options = b->options; c->object = b->object;
@@ -1022,7 +1028,12 @@ static WINAPI LONG tt_RpcServerInqBindings(BindingVector **out)
     if (!v) return RPC_S_OUT_OF_MEMORY;
     v->Count = (ULONG)n;
     for (size_t i = 0; i < n; i++) {
-        Binding *b = new Binding;
+        Binding *b = new (std::nothrow) Binding;
+        if (!b) {
+            for (size_t j = 0; j < i; j++) binding_release((Binding *)v->BindingH[j]);
+            tt_heap_free(v);
+            return RPC_S_OUT_OF_MEMORY;
+        }
         b->protseq = (*endpoints)[i].protseq;
         b->endpoint = (*endpoints)[i].name;
         v->BindingH[i] = b;
@@ -1356,7 +1367,8 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
     *server_out = nullptr;
     Binding *b = binding_of(client_h);
     if (!b) return RPC_S_INVALID_BINDING;
-    Binding *c = new Binding;
+    Binding *c = new (std::nothrow) Binding;
+    if (!c) return RPC_S_OUT_OF_MEMORY;
     {
         tt::ScopedLock l(b->lock);
         c->protseq = b->protseq.empty() ? "ncalrpc" : b->protseq;

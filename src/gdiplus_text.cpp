@@ -9,6 +9,7 @@
  */
 #include "gdiplus_draw.h"
 #include <string>
+#include <new>
 
 using namespace gp;
 
@@ -212,8 +213,8 @@ static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
 {
     if (!out) return InvalidParameter;
-    *out = new GpFontCollection();
-    return Ok;
+    *out = new (std::nothrow) GpFontCollection();
+    return *out ? Ok : OutOfMemory;
 }
 static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
 {
@@ -281,7 +282,12 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, I
     tt::ScopedLock lk(c->mu);
     INT n = std::min(want, (INT)c->families.size());
     for (INT i = 0; i < n; i++) {
-        GpFontFamily *f = new GpFontFamily();
+        GpFontFamily *f = new (std::nothrow) GpFontFamily();
+        if (!f) {
+            for (INT j = 0; j < i; j++) { delete list[j]; list[j] = nullptr; }
+            *found = 0;
+            return OutOfMemory;
+        }
         const std::u16string &s = c->families[i];
         for (size_t k = 0; k < 31 && k < s.size(); k++) f->name[k] = s[k];
         f->coll = c->installed ? nullptr : c;

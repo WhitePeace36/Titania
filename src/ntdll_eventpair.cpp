@@ -14,6 +14,7 @@
 #include <cstring>
 #include <pthread.h>
 #include <string>
+#include <new>
 
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
@@ -131,7 +132,8 @@ static WINAPI NTSTATUS tt_NtCreateEventPair(HANDLE *out, DWORD access, const OA_
         name = cn ? cn : u8.c_str();
     }
 
-    auto *ep = new EventPairObj();
+    auto *ep = new (std::nothrow) EventPairObj();
+    if (!ep) { free(cn); return ST_NO_MEMORY; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete ep; free(cn); return ST_NO_MEMORY; }
     o->u.custom.kind = EVENTPAIR_KIND;

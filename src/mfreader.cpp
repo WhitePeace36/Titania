@@ -19,6 +19,7 @@
 #include <deque>
 #include <string>
 #include <vector>
+#include <new>
 
 constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS = 0xFFFFFFFE, MEDIASOURCE = 0xFFFFFFFF;
 enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x20 };
@@ -391,7 +392,8 @@ public:
                 type->CopyAllItems(t);
                 s->decode = false;
             } else {
-                TtAvOut *o = new TtAvOut;
+                TtAvOut *o = new (std::nothrow) TtAvOut;
+                if (!o) return E_OUTOFMEMORY;
                 HRESULT hr = tt_av_output_type(type, s->native, o, &t);
                 if (hr < 0) { delete o; return hr; }
                 if (!s->dec) {   /* a decoder for this stream */

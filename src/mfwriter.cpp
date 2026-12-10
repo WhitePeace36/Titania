@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include <time.h>
+#include <new>
 
 TT_GUID(IID_IMFSinkWriter, 0x3137f1cd, 0xfe5e, 0x4805, 0xa5, 0xd8, 0xfb, 0x47, 0x74, 0x48, 0xcb, 0x3d);
 TT_GUID(IID_IMFSinkWriterEx, 0x588d72ab, 0x5bc1, 0x496a, 0x87, 0x14, 0xb7, 0x06, 0x17, 0x14, 0x1b, 0x25);
@@ -409,7 +410,8 @@ public:
         for (DWORD i = 0; i < n; i++) {
             IMFStreamSink_ *ss = nullptr;
             if (sink->GetStreamSinkByIndex(i, &ss) < 0) continue;
-            Stream *s = new Stream;
+            Stream *s = new (std::nothrow) Stream;
+            if (!s) { ss->Release(); return E_OUTOFMEMORY; }
             s->sink = ss;
             IMFMediaTypeHandler_ *h = nullptr;
             if (ss->GetMediaTypeHandler(&h) >= 0) {   /* the current type, else the first it takes */
@@ -1105,7 +1107,8 @@ public:
         if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
         bool video = guid_eq(major, MFMediaType_Video);
         if (!video && !guid_eq(major, MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
-        Stream *s = new Stream;
+        Stream *s = new (std::nothrow) Stream;
+        if (!s) return E_OUTOFMEMORY;
         s->video = video;
         if (sink_) {
             IMFStreamSink_ *ss = nullptr;

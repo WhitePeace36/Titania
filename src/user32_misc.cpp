@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <math.h>
 #include <signal.h>
+#include <new>
 
 /* ------------------------------------------------------------------ misc user32 */
 
@@ -1210,7 +1211,9 @@ static void dwp_free(defer_set *s)
 static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
 {
     if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    defer_set *s = new defer_set(); s->magic = 0x50574420; s->v.reserve((size_t)n);
+    defer_set *s = new (std::nothrow) defer_set();
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    s->magic = 0x50574420; s->v.reserve((size_t)n);
     pthread_mutex_lock(&win_lock); dwp_live.push_back(s); pthread_mutex_unlock(&win_lock);
     return (HANDLE)s;
 }

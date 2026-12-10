@@ -42,6 +42,7 @@
 #include <vector>
 #include <algorithm>
 #include <math.h>
+#include <new>
 
 namespace {
 constexpr HRESULT DCOMPOSITION_ERROR_WINDOW_ALREADY_COMPOSED = (HRESULT)0x88980800;
@@ -769,11 +770,14 @@ HRESULT WINAPI hk_create_for_composition(void *factory, tt::IUnknown *device, co
         && d->buffers >= 2 && d->buffers <= 16 && d->w && d->h && d->w <= 16384 && d->h <= 16384 && d->count_s == 1 && !d->quality_s
         && !d->stereo && d->alpha != 2 /* STRAIGHT */ && d->alpha <= 3 && fmt_composable(d->format);
     if (!ok) { rel(d3d); rel(queue); TT_TRACE("dcomp: CreateSwapChainForComposition %ux%u format %u effect %u buffers %u refused\n", d->w, d->h, d->format, d->effect, d->buffers); return DXGI_ERROR_INVALID_CALL_; }
-    SwapChain *sc = new SwapChain();
+    SwapChain *sc = new (std::nothrow) SwapChain();
+    if (!sc) { rel(d3d); rel(queue); return E_OUTOFMEMORY; }
     sc->dev = d3d; sc->factory = factory; ref(factory); sc->output = output; ref(output);
     sc->desc = *d; sc->src_w = d->w; sc->src_h = d->h;
     if (queue) {
-        sc->d12 = new D12(); sc->d12->queue = queue;
+        sc->d12 = new (std::nothrow) D12();
+        if (!sc->d12) { rel(queue); sc->Release(); return E_OUTOFMEMORY; }
+        sc->d12->queue = queue;
         if (!d12_init(sc)) { sc->Release(); return E_OUTOFMEMORY; }
     } else {
         sc->back = sc_texture(d3d, d->w, d->h, d->format, d->usage);

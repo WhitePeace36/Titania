@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 namespace {
 
@@ -832,7 +833,7 @@ static WINAPI HRESULT tt_CreateInteractionContext(HANDLE *interactionContext)
         return E_POINTER_;
     *interactionContext = nullptr;
 
-    InteractionContext *ctx = new InteractionContext();
+    InteractionContext *ctx = new (std::nothrow) InteractionContext();
     if (!ctx) return E_OUTOFMEMORY_;
 
     HANDLE h = nullptr;

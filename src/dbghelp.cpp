@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "com.h"
+#include <new>
 typedef uint32_t ULONG32;
 struct FILETIME { DWORD dwLowDateTime, dwHighDateTime; };
 
@@ -311,7 +312,8 @@ static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL inv
 {
     tt::ScopedLock l(sym_lock);
     for (sym_process *p : procs) if (p->handle == process) return TRUE;   /* native also succeeds again */
-    sym_process *p = new sym_process();
+    sym_process *p = new (std::nothrow) sym_process();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     p->handle = process;
     p->options = global_options;
     if (path) p->search = path;

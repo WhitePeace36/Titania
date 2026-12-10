@@ -1,5 +1,6 @@
 /* ws2_32_dns.cpp: name resolution, protocols, WSAAsyncGetXByY, GetAddrInfoExW, address strings (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include <new>
 
 /* ------------------------------------------------------------------ name resolution */
 
@@ -847,7 +848,8 @@ static WINAPI int tt_GetAddrInfoExW(const WCHAR *name, const WCHAR *service, DWO
     if (cb && ov->hEvent) { set_wsa(WSAEINVAL); return WSAEINVAL; }   /* a completion routine or an event, not both (documented) */
     if (!name && !service) { *result = nullptr; set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND; }   /* nothing to look up: fails at once, no completion */
     ov->Pointer = result;   /* as Windows leaves it */
-    gai_req *q = new gai_req();
+    gai_req *q = new (std::nothrow) gai_req();
+    if (!q) { *result = nullptr; set_wsa(ERROR_NOT_ENOUGH_MEMORY); return ERROR_NOT_ENOUGH_MEMORY; }
     q->has_name = name; q->has_service = service; q->has_hints = hints;
     if (name) q->name = (const char16_t *)name;
     if (service) q->service = (const char16_t *)service;

@@ -18,6 +18,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 #define LOWORD(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
 #define HIWORD(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))
@@ -519,7 +520,8 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (!b) {
         if (m != 0x0081 /* WM_NCCREATE */ && m != 0x0001 /* WM_CREATE */) return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
         tt_window *w = tt_window_get(h);
-        b = new listbox();
+        b = new (std::nothrow) listbox();
+        if (!b) return m == 0x0081 ? FALSE : -1;
         b->hwnd = h;
         b->parent = w ? w->parent : nullptr;
         b->style = w ? w->style : 0;

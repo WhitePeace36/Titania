@@ -11,6 +11,7 @@
 #include <string.h>
 #include <wctype.h>
 #include <utility>
+#include <new>
 
 #define W(s) ((const WCHAR *)(s))
 
@@ -804,7 +805,9 @@ public:
     HRESULT WINAPI Clone(IEnumIDList_s32 **out) override
     {
         if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
-        auto *c = new EnumIDListImpl(items_);
+        *out = nullptr;
+        auto *c = new (std::nothrow) EnumIDListImpl(items_);
+        if (!c) return E_OUTOFMEMORY;
         c->idx_ = idx_;
         *out = c;
         return S_OK;
@@ -924,8 +927,8 @@ public:
         }
         if (loc().fs_path(d) && !each_file(d, add) && loc().kind == Ns::Fs) return last_hr();
         dirs.insert(dirs.end(), files.begin(), files.end());
-        *out = new EnumIDListImpl(std::move(dirs));
-        return S_OK;
+        *out = new (std::nothrow) EnumIDListImpl(std::move(dirs));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **out) override
@@ -958,7 +961,8 @@ public:
         /* a folder that is gone can be bound to, a file cannot */
         if (l.kind == Ns::Fs && !l.dir) return riid == IID_IUnknown ? E_NOTIMPL : E_FAIL;
         Pidl full = pidl_concat(abs(), pidl);
-        auto *f = new ShellFolderImpl(std::move(full));
+        auto *f = new (std::nothrow) ShellFolderImpl(std::move(full));
+        if (!f) return E_OUTOFMEMORY;
         HRESULT hr = f->QueryInterface(riid, out);
         f->Release();
         return hr;

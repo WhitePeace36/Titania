@@ -10,6 +10,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include <vector>
+#include <new>
 
 using namespace tt_mfattr;
 
@@ -620,7 +621,11 @@ ULONG WINAPI AllocCallback::Release() { return a->Release(); }
 HRESULT WINAPI AllocCallback::SetCallback(IMFVideoSampleAllocatorNotify_ *notify)
 {
     if (notify && !tt_mf_ifaces::probe_vtable(notify, 4)) return E_INVALIDARG;
-    auto *nr = notify ? new tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_>(notify) : nullptr;
+    tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
+    if (notify) {
+        nr = new (std::nothrow) tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_>(notify);
+        if (!nr) return E_OUTOFMEMORY;
+    }
     tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *old = nullptr;
     {
         tt::ScopedLock l(a->lock_);
@@ -994,7 +999,8 @@ static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown 
         plane = base; break;
     }
     if (plane > 0xFFFFFFF0u) { surf->Release(); return E_INVALIDARG; }
-    D3D9SurfaceBuffer *b = new D3D9SurfaceBuffer(surf);   /* takes ownership of surf ref */
+    D3D9SurfaceBuffer *b = new (std::nothrow) D3D9SurfaceBuffer(surf);   /* takes ownership of surf ref */
+    if (!b) { surf->Release(); return E_OUTOFMEMORY; }
     b->fourcc_ = desc.Format;
     b->width_ = stride;
     b->height_ = desc.Height;
@@ -1011,7 +1017,8 @@ static HRESULT create_allocator(bool ex, const GUID *iid, void **out)
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!iid) return E_INVALIDARG;
-    Allocator *a = new Allocator(ex);
+    Allocator *a = new (std::nothrow) Allocator(ex);
+    if (!a) return E_OUTOFMEMORY;
     HRESULT hr = a->QueryInterface(*iid, out);
     a->Release();
     return hr;

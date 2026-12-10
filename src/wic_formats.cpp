@@ -8,6 +8,7 @@
 #include "wic.h"
 #include <zlib.h>
 #include <algorithm>
+#include <new>
 
 static inline uint16_t le16(const BYTE *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static inline uint32_t le32(const BYTE *p) { return (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24); }
@@ -115,7 +116,8 @@ public:
          * and glibc carves static TLS out of every thread's stack, so the 64 KiB native threads
          * (child exit monitor, kuser, IOCP) failed to start and WaitForSingleObject on a child hung */
         struct lzw_table { uint16_t prefix[4096]; BYTE suffix[4096], stack[4097]; };
-        std::unique_ptr<lzw_table> tab(new lzw_table);
+        std::unique_ptr<lzw_table> tab(new (std::nothrow) lzw_table);
+        if (!tab) return E_OUTOFMEMORY;
         uint16_t *prefix = tab->prefix; BYTE *suffix = tab->suffix, *stack = tab->stack;
         for (int k = 0; k < clear; k++) { prefix[k] = 0xffff; suffix[k] = (BYTE)k; }
         uint32_t bits = 0; int nbits = 0; size_t blk = 0;

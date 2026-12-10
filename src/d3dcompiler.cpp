@@ -335,7 +335,8 @@ struct std_include final : ID3DInclude_ {
         if (!name || !data || !bytes) return E_INVALIDARG_;
         std::u16string n = widen(name), dir = base;
         for (auto *f : files) if (parent && f->data.data() == parent) dir = f->dir;
-        opened *o = new opened();
+        opened *o = new (std::nothrow) opened();
+        if (!o) return (HRESULT)0x8007000Eu; /* E_OUTOFMEMORY */
         DWORD err = 0;
         std::u16string path = absolute(n) ? n : dir + n;
         if (!read_file(path, o->data, &err) && !(dir.size() && !absolute(n) && read_file(n, o->data, &err))) { delete o; return hr_from_win32(err); }

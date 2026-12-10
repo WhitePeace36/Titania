@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#include <new>
 
 namespace {
 
@@ -972,7 +973,8 @@ static WINAPI NTSTATUS tt_RtlLockBootStatusData(HANDLE *file_handle)
         tt::ScopedLock lk(g_bsd_lock);
         bsd_load_file_locked(upath);
     }
-    bsd_handle_state *bs = new bsd_handle_state{ upath };
+    bsd_handle_state *bs = new (std::nothrow) bsd_handle_state{ upath };
+    if (!bs) return ST_NO_MEMORY;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { delete bs; return ST_NO_MEMORY; }
     o->u.custom.kind = BSD_CUSTOM_KIND;

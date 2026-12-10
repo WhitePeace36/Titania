@@ -15,6 +15,7 @@
 #include <string>
 #include <string.h>
 #include <vector>
+#include <new>
 
 namespace {
 
@@ -328,7 +329,8 @@ static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags,
     UI("gdi32", AddFontMemResourceEx, HANDLE (WINAPI *)(void *, DWORD, void *, DWORD *));
     if (!AddFontMemResourceEx_) return T2_E_ERRORACCESSINGFONTDATA;
 
-    embedded_font *ef = new embedded_font();
+    embedded_font *ef = new (std::nothrow) embedded_font();
+    if (!ef) return T2_E_NOFREEMEMORY;
     ef->data.assign(sfnt, sfnt + sfnt_len);
     if (szWinFamilyName && tt_probe_read_range(szWinFamilyName, sizeof(WCHAR), &st)) {
         for (size_t i = 0; i < 64 && szWinFamilyName[i]; i++) ef->win_family.push_back((char16_t)szWinFamilyName[i]);
@@ -655,7 +657,8 @@ static WINAPI void tt_ServiceMain(DWORD argc, LPWSTR *argv)
     UI("advapi32", RegisterServiceCtrlHandlerExW, HANDLE (WINAPI *)(const WCHAR *, void *, void *));
     UI("advapi32", SetServiceStatus, BOOL (WINAPI *)(HANDLE, service_status_fc *));
     if (!RegisterServiceCtrlHandlerExW_ || !SetServiceStatus_) return;
-    static fntcache_ctx *ctx = new fntcache_ctx();
+    static fntcache_ctx *ctx = new (std::nothrow) fntcache_ctx();
+    if (!ctx) return;
     HANDLE hstat = RegisterServiceCtrlHandlerExW_((const WCHAR *)u"FontCache", (void *)fntcache_ctrl_handler, ctx);
     if (!hstat) return;
     ctx->hstat.store(hstat, std::memory_order_release);

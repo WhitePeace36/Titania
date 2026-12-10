@@ -7,6 +7,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include <new>
 
 namespace {
 constexpr HRESULT STG_E_INVALIDFUNCTION_ = (HRESULT)0x80030001, STG_E_INVALIDPOINTER_ = (HRESULT)0x80030009,
@@ -140,12 +141,14 @@ static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockByte
     if (!out) return E_INVALIDARG;
     *out = NULL;
     size_t n = 0;
+    bool own_hg = !hg;
     if (!hg) {
         hg = tt_global_alloc(0x2002 /* GMEM_MOVEABLE | GMEM_NODISCARD */, 0);
         if (!hg) return E_OUTOFMEMORY;
     }
     else if (!tt_global_size(hg, &n)) return E_INVALIDARG;
-    *out = new HGlobalLockBytes(hg, del != FALSE, n);
+    *out = new (std::nothrow) HGlobalLockBytes(hg, del != FALSE, n);
+    if (!*out) { if (own_hg) tt_global_free(hg); return E_OUTOFMEMORY; }
     return S_OK;
 }
 /* only Titania's own HGLOBAL ILockBytes have a handle (another implementation: E_INVALIDARG) */

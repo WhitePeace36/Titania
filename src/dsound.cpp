@@ -49,6 +49,7 @@
  */
 #include "dsound_internal.h"
 #include <sched.h>
+#include <new>
 namespace tt_ds {
 namespace {
 LONG g_fx_getobj_inflight[64] = {};
@@ -1091,7 +1092,9 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IDirectMusicObject_ds) {
-            *out = static_cast<IDirectMusicObject_ds *>(new BufferConfigDmObj(this));
+            auto *dm = new (std::nothrow) BufferConfigDmObj(this);
+            if (!dm) return E_OUTOFMEMORY;
+            *out = static_cast<IDirectMusicObject_ds *>(dm);
             return S_OK;
         }
         return qi(*piid, out, { &IID_IPersistStream_ds, &IID_IPersist_ds });

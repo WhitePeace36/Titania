@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <mutex>
 #include <vector>
+#include <new>
 
 typedef ULONG_PTR SOCKET;
 int tt_sock_traffic_class(SOCKET s, int tclass, int *old, uint64_t want, uint64_t *serial);   /* ws2_32.cpp */
@@ -68,7 +69,8 @@ typedef struct { USHORT MajorVersion, MinorVersion; } QOS_VERSION;
 static WINAPI BOOL tt_QOSCreateHandle(QOS_VERSION *v, HANDLE *out)
 {
     if (!v || !out || v->MajorVersion != 1 || v->MinorVersion != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    qos *q = new qos{ nullptr, 1, {} };
+    qos *q = new (std::nothrow) qos{ nullptr, 1, {} };
+    if (!q) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     { std::lock_guard<std::mutex> g(lock); q->h = (HANDLE)(++handle_seq << 2); handles.push_back(q); }
     *out = q->h;
     return TRUE;

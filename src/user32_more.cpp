@@ -8,6 +8,7 @@
 #include <strings.h>
 #include <string>
 #include <vector>
+#include <new>
 
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 template <class F> static F u32(const char *n) { return (F)tt_builtin_lookup("user32", n); }
@@ -107,7 +108,10 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
     if (!reason) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::u16string text((const char16_t *)reason);
     tt::ScopedLock l(sbr_lock);
-    if (!sbr) sbr = new std::map<HWND, std::u16string>;
+    if (!sbr) {
+        sbr = new (std::nothrow) std::map<HWND, std::u16string>;
+        if (!sbr) { set_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
     for (auto it = sbr->begin(); it != sbr->end(); ) it = tt_window_get(it->first) ? std::next(it) : sbr->erase(it);   /* destroyed windows */
     (*sbr)[h] = text;
     return TRUE;

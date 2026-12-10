@@ -32,6 +32,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <new>
 
 namespace {
 FT_Library ft;
@@ -730,7 +731,9 @@ static WINAPI HGDIOBJ tt_CreateFontIndirectW(const LOGFONTW_ *lf)
 {
     if (!lf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     tt_builtin_lookup("gdi32", "GetStockObject");
-    gdi_font *f = new gdi_font(); f->type = G_FONT; f->lf = *lf;
+    gdi_font *f = new (std::nothrow) gdi_font();
+    if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    f->type = G_FONT; f->lf = *lf;
     f->lf.lfFaceName[31] = 0;
     return gdi_add(f);
 }
@@ -1980,7 +1983,8 @@ static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, 
     (void)res;
     if (!data || !size || !count) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     gdi_guard g;
-    mem_font *mem = new mem_font();
+    mem_font *mem = new (std::nothrow) mem_font();
+    if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     mem->data.assign((uint8_t *)data, (uint8_t *)data + size);
     mem->refs = 1;
     uintptr_t id = next_resource++;

@@ -9,6 +9,7 @@
  */
 #include "gdi_internal.h"
 #include <unistd.h>
+#include <new>
 
 /* ------------------------------------------------------------------ handles */
 
@@ -351,14 +352,18 @@ static WINAPI HGDIOBJ tt_CreatePalette(const LOGPALETTE_ *lp)
 {
     ensure_stock();
     if (!lp) return nullptr;
-    gdi_palette *p = new gdi_palette(); p->type = G_PAL;
+    gdi_palette *p = new (std::nothrow) gdi_palette();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    p->type = G_PAL;
     p->entries.assign(lp->entries, lp->entries + lp->palNumEntries);
     return gdi_add(p);
 }
 static WINAPI HGDIOBJ tt_CreateHalftonePalette(HDC dc)
 {
     (void)dc; ensure_stock();
-    gdi_palette *p = new gdi_palette(); p->type = G_PAL;
+    gdi_palette *p = new (std::nothrow) gdi_palette();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    p->type = G_PAL;
     for (int r = 0; r < 6; r++) for (int g = 0; g < 6; g++) for (int b = 0; b < 6; b++) p->entries.push_back((uint32_t)(r * 51) | (uint32_t)(g * 51) << 8 | (uint32_t)(b * 51) << 16);
     return gdi_add(p);
 }
@@ -818,7 +823,9 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         if (hdr.biPlanes != 1 && hdr.biPlanes * hdr.biBitCount > 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     }
     if (d.bitfields && (!d.masks[0] || !d.masks[1] || !d.masks[2])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    gdi_bitmap *b = new gdi_bitmap(); b->type = G_BITMAP; b->dib = true;
+    gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
+    if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    b->type = G_BITMAP; b->dib = true;
     b->w = d.w; b->h = d.h < 0 ? -d.h : d.h; b->bpp = d.bpp; b->stride = d.stride;
     size_t n = (size_t)b->stride * b->h;
     uint8_t *mem = nullptr;

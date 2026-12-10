@@ -28,6 +28,7 @@
 #include <math.h>
 #include <string>
 #include <vector>
+#include <new>
 #ifndef FAILED
 #define FAILED(h) ((HRESULT)(h) < 0)
 #endif
@@ -747,8 +748,9 @@ public:
         if (is_w || is_a) {
             if (is_w == wide) { AddRef(); *out = this; return S_OK; }
             void *res = is_w
-                ? (void *)lazy_slot(&v_->w, [&]() { return new DeviceT<WCHAR>(v_); }, [](DeviceT<WCHAR> *p) { delete p; })
-                : (void *)lazy_slot(&v_->a, [&]() { return new DeviceT<char>(v_); }, [](DeviceT<char> *p) { delete p; });
+                ? (void *)lazy_slot(&v_->w, [&]() { return new (std::nothrow) DeviceT<WCHAR>(v_); }, [](DeviceT<WCHAR> *p) { delete p; })
+                : (void *)lazy_slot(&v_->a, [&]() { return new (std::nothrow) DeviceT<char>(v_); }, [](DeviceT<char> *p) { delete p; });
+            if (!res) return E_OUTOFMEMORY;
             v_->addref();
             *out = res;
             return S_OK;
@@ -1993,16 +1995,17 @@ HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
     if (!slot) return E_NOINTERFACE;
     if ((which < 2 && !s_->di8) || (which >= 2 && s_->di8)) return E_NOINTERFACE;
     void *res = lazy_slot(slot, [&]() -> void * {
-        if (which == 0) return new DInput8T<WCHAR>(s_);
-        if (which == 1) return new DInput8T<char>(s_);
-        if (which == 2) return new DInput7T<WCHAR>(s_);
-        return new DInput7T<char>(s_);
+        if (which == 0) return new (std::nothrow) DInput8T<WCHAR>(s_);
+        if (which == 1) return new (std::nothrow) DInput8T<char>(s_);
+        if (which == 2) return new (std::nothrow) DInput7T<WCHAR>(s_);
+        return new (std::nothrow) DInput7T<char>(s_);
     }, [which](void *p) {
         if (which == 0) delete (DInput8T<WCHAR> *)p;
         else if (which == 1) delete (DInput8T<char> *)p;
         else if (which == 2) delete (DInput7T<WCHAR> *)p;
         else delete (DInput7T<char> *)p;
     });
+    if (!res) return E_OUTOFMEMORY;
     ((tt::IUnknown *)res)->AddRef();
     *out = res;
     return S_OK;
@@ -2053,10 +2056,11 @@ public:
         else if (riid == IID_IDirectInputDeviceA || riid == IID_IDirectInputDevice2A || riid == IID_IDirectInputDevice7A) want = 0;
         if (want < 0) return E_NOINTERFACE;
         void *res = lazy_slot(&s_->face[want], [&]() -> void * {
-            return want ? (void *)new DevShellT<WCHAR>(s_) : (void *)new DevShellT<char>(s_);
+            return want ? (void *)new (std::nothrow) DevShellT<WCHAR>(s_) : (void *)new (std::nothrow) DevShellT<char>(s_);
         }, [want](void *p) {
             if (want) delete (DevShellT<WCHAR> *)p; else delete (DevShellT<char> *)p;
         });
+        if (!res) return E_OUTOFMEMORY;
         AddRef();
         *out = res;
         return S_OK;

@@ -1,6 +1,7 @@
 /* dsound_capture.cpp: capture, full duplex, the COM classes, DirectSoundPrivate, the exports (split from dsound.cpp) */
 #include "dsound_internal.h"
 #include "com_server.h"
+#include <new>
 
 namespace tt_ds {
 
@@ -288,7 +289,8 @@ public:
         if (parse_format(w, &f) != DS_OK_) return DSERR_BADFORMAT;
         if (desc->dwSize == sizeof(DSCBUFFERDESC) && desc->dwFXCount) return DSERR_FXUNAVAILABLE;   /* no AEC/noise suppression */
         if (desc->dwBufferBytes > UINT32_MAX - (f.block - 1)) return DSERR_INVALIDPARAM;
-        CaptureBuffer *b = new CaptureBuffer();
+        CaptureBuffer *b = new (std::nothrow) CaptureBuffer();
+        if (!b) return DSERR_OUTOFMEMORY;
         b->block = f.block;
         b->len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;
         b->mem = (BYTE *)calloc(1, b->len);
@@ -355,8 +357,10 @@ public:
         if (ds) return DSERR_ALREADYINITIALIZED;
         if (!cdesc || !rdesc || !cbuf || !rbuf) return E_INVALIDARG;
         *cbuf = nullptr; *rbuf = nullptr;
-        DSound *r = new DSound(true, this);
-        DSoundCapture *c = new DSoundCapture(this);
+        DSound *r = new (std::nothrow) DSound(true, this);
+        if (!r) return DSERR_OUTOFMEMORY;
+        DSoundCapture *c = new (std::nothrow) DSoundCapture(this);
+        if (!c) { r->Release(); return DSERR_OUTOFMEMORY; }
         IDirectSoundBuffer *rb = nullptr;
         IDirectSoundCaptureBuffer *cb = nullptr;
         HRESULT hr = r->Initialize(rg);
@@ -690,7 +694,8 @@ static WINAPI HRESULT tt_DirectSoundFullDuplexCreate(const GUID *cg, const GUID 
     if (!out) return DSERR_INVALIDPARAM;
     *out = nullptr;
     if (outer) return DSERR_NOAGGREGATION;
-    FullDuplex *f = new FullDuplex();
+    FullDuplex *f = new (std::nothrow) FullDuplex();
+    if (!f) return DSERR_OUTOFMEMORY;
     HRESULT hr = f->Initialize(cg, rg, cdesc, rdesc, hwnd, level, cbuf, rbuf);
     if (hr != DS_OK_) { f->Release(); return hr; }
     *out = f;

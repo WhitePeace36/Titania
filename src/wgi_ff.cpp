@@ -22,6 +22,7 @@
 #include "joystick.h"
 #include <math.h>
 #include <vector>
+#include <new>
 
 /* interfaces Titania calls on application objects (the Completed handler) need external linkage */
 typedef float FLOAT;
@@ -700,8 +701,8 @@ public:
             if (!v) return E_POINTER;
             *v = nullptr;
             if (kind < 0 || kind > (o_->type == T_PERIODIC ? 4 : 3)) return E_INVALIDARG;
-            *v = static_cast<IForceFeedbackEffect *>(new Effect(o_->type, kind));
-            return S_OK;
+            *v = static_cast<IForceFeedbackEffect *>(new (std::nothrow) Effect(o_->type, kind));
+            return *v ? S_OK : E_OUTOFMEMORY;
         }
     } kinds{ this };
     explicit EffectFactory(Type t) : type(t) {}
@@ -735,8 +736,8 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (kind_iid()) return E_NOTIMPL;
-        *out = static_cast<IForceFeedbackEffect *>(new Effect(type, 0));
-        return S_OK;
+        *out = static_cast<IForceFeedbackEffect *>(new (std::nothrow) Effect(type, 0));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 EffectFactory factories[] = { EffectFactory(T_CONSTANT), EffectFactory(T_RAMP), EffectFactory(T_PERIODIC), EffectFactory(T_CONDITION) };
@@ -752,7 +753,7 @@ tt::IInspectable *tt_wgi_ff_motor(uint32_t id, const tt_joy_info &j, bool wheel)
     bool any = false;
     for (int t : types) any = any || tt_joy_bit(j.ff_bits, t);
     if (!any) return nullptr;   /* rumble only */
-    return static_cast<IForceFeedbackMotor *>(new Motor(id, j, wheel));
+    return static_cast<IForceFeedbackMotor *>(new (std::nothrow) Motor(id, j, wheel));
 }
 
 TT_WINRT_CLASS(wgi_ff_constant, u"Windows.Gaming.Input.ForceFeedback.ConstantForceEffect", get_factory<T_CONSTANT>)

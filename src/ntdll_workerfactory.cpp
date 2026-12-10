@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
+#include <new>
 
 extern LONG tt_iocp_dequeue_fioci(tt_object *o, void *fioci_buf, size_t max, size_t *got, DWORD ms, bool alertable, const uint32_t *cancel_flag);
 extern void tt_iocp_cancel_waiters(tt_object *o, const uint32_t *cancel_flag);
@@ -204,7 +205,8 @@ static WINAPI NTSTATUS tt_NtCreateWorkerFactory(HANDLE *out_handle, DWORD desire
         if (proc_ref->u.process.pid) target_pid = (DWORD)proc_ref->u.process.pid;
     }
 
-    worker_factory_obj *wf = new worker_factory_obj();
+    worker_factory_obj *wf = new (std::nothrow) worker_factory_obj();
+    if (!wf) return ST_NO_MEMORY;
     wf->iocp = iocp_ref.release();
     wf->process_id = target_pid;
     wf->start_routine = start_routine;

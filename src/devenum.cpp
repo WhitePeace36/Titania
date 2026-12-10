@@ -49,6 +49,7 @@
 #include <memory>
 #include <algorithm>
 #include <limits>
+#include <new>
 
 typedef DWORD CONFIGRET;
 typedef ULONG DEVPROPTYPE;
@@ -3159,7 +3160,8 @@ static WINAPI BOOL tt_SetupDiGetClassImageList(SP_CLASSIMAGELIST_DATA *data)
         }
         di(ic);
     }
-    ClassImageList *cil = new ClassImageList{ CIL_MAGIC, himl, {} };
+    ClassImageList *cil = new (std::nothrow) ClassImageList{ CIL_MAGIC, himl, {} };
+    if (!cil) { ild(himl); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     cil->guids.reserve(sizeof classes / sizeof classes[0]);
     for (auto &c : classes) cil->guids.push_back(c.guid);
     {
@@ -5369,7 +5371,8 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
     *out = NULL;
     if (f->cbSize != sizeof *f) return CR_INVALID_DATA;
     if (f->Flags & ~3u) return CR_INVALID_FLAG;
-    Notif *n = new Notif{ NOTIFY_MAGIC, f->FilterType, false, {}, "", -1, -1, ctx, cb, NULL, false, 0, 0 };
+    Notif *n = new (std::nothrow) Notif{ NOTIFY_MAGIC, f->FilterType, false, {}, "", -1, -1, ctx, cb, NULL, false, 0, 0 };
+    if (!n) return 0x00000002 /* CR_OUT_OF_MEMORY */;
     switch (f->FilterType) {
     case 0: n->all = f->Flags & 1; if (!n->all) { n->guid = f->u.ClassGuid; want_xusb(&n->guid); } break;
     case 1: {
@@ -5406,7 +5409,8 @@ static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filt
     if (!filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD hdr[3]; memcpy(hdr, filter, sizeof hdr);
     if (hdr[0] < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    Notif *n = new Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, (HWND)recipient, false, 0, 0 };
+    Notif *n = new (std::nothrow) Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, (HWND)recipient, false, 0, 0 };
+    if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     if (hdr[1] == 5 /* DBT_DEVTYP_DEVICEINTERFACE */) {
         if (hdr[0] < sizeof(DEV_BROADCAST_DEVICEINTERFACE_)) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
         n->all = flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */;

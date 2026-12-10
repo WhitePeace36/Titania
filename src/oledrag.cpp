@@ -232,7 +232,7 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > f_.size()) { pos_ = f_.size(); return S_FALSE; } return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_POINTER; FormatEnum *e = new FormatEnum(f_); e->pos_ = pos_; *out = e; return S_OK; }
+    HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override { if (!out) return E_POINTER; *out = nullptr; FormatEnum *e = new (std::nothrow) FormatEnum(f_); if (!e) return E_OUTOFMEMORY; e->pos_ = pos_; *out = e; return S_OK; }
 };
 
 struct fake_offer { std::vector<std::pair<std::string, std::string>> items; DWORD last_effect = 0; std::string last_mime; bool finished = false; DWORD finish_effect = 0; };
@@ -286,8 +286,8 @@ public:
         if (!out) return E_INVALIDARG;
         if (dir != 1 /* DATADIR_GET */) { *out = nullptr; return E_NOTIMPL; }
         std::vector<UINT> f; for (auto &x : formats_) f.push_back(x.first);
-        *out = new FormatEnum(f);
-        return S_OK;
+        *out = new (std::nothrow) FormatEnum(f);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, void *, DWORD *) override { return OLE_E_ADVISENOTSUPPORTED; }
     HRESULT WINAPI DUnadvise(DWORD) override { return OLE_E_ADVISENOTSUPPORTED; }

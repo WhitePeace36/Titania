@@ -29,6 +29,7 @@
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
+#include <new>
 
 #define INTERNET_CONNECTION_LAN        0x02
 #define INTERNET_CONNECTION_OFFLINE    0x20
@@ -2379,7 +2380,14 @@ static WINAPI BOOL tt_InternetLockRequestFile(HANDLE hreq, HANDLE *out_lock)
         return FALSE;
     }
     pthread_mutex_lock(&g_reqlock_mu);
-    if (!g_req_locks) g_req_locks = new std::unordered_map<uintptr_t, inet *>();
+    if (!g_req_locks) {
+        g_req_locks = new (std::nothrow) std::unordered_map<uintptr_t, inet *>();
+        if (!g_req_locks) {
+            pthread_mutex_unlock(&g_reqlock_mu);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+    }
     if (g_req_locks->size() >= MAX_TABLE_ENTRIES) {
         pthread_mutex_unlock(&g_reqlock_mu);
         tt_set_last_error(ERROR_INTERNET_OUT_OF_HANDLES);
@@ -2501,7 +2509,13 @@ static WINAPI DWORD tt_PrivacySetZonePreferenceW(DWORD zone, DWORD type, DWORD t
         custom = u8(pref, (int)n);
     }
     pthread_mutex_lock(&g_priv_mu);
-    if (!g_priv_prefs) g_priv_prefs = new std::map<uint64_t, PrivacyPref>();
+    if (!g_priv_prefs) {
+        g_priv_prefs = new (std::nothrow) std::map<uint64_t, PrivacyPref>();
+        if (!g_priv_prefs) {
+            pthread_mutex_unlock(&g_priv_mu);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+    }
     (*g_priv_prefs)[key] = { tmpl, std::move(custom) };
     pthread_mutex_unlock(&g_priv_mu);
     return 0;
@@ -4831,7 +4845,12 @@ static WINAPI HANDLE tt_FindFirstUrlCacheGroup(DWORD flags, DWORD filter, void *
         tt_set_last_error(ERROR_NO_MORE_ITEMS);
         return nullptr;
     }
-    auto *en = new CacheGroupEnum;
+    auto *en = new (std::nothrow) CacheGroupEnum;
+    if (!en) {
+        pthread_mutex_unlock(&g_cache_mu);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     for (const auto &kv : *g_cache_groups) en->ids.push_back(kv.first);
     *out_gid = en->ids[0];
     en->pos = 1;
@@ -5458,7 +5477,13 @@ static WINAPI DWORD tt_RegisterUrlCacheNotification(HANDLE hwnd, UINT msg, DWORD
         if (is_win && !is_win(hwnd)) return 1400 /* ERROR_INVALID_WINDOW_HANDLE */;
     }
     pthread_mutex_lock(&g_cache_mu);
-    if (!g_cache_notifs) g_cache_notifs = new std::vector<UrlCacheNotif>();
+    if (!g_cache_notifs) {
+        g_cache_notifs = new (std::nothrow) std::vector<UrlCacheNotif>();
+        if (!g_cache_notifs) {
+            pthread_mutex_unlock(&g_cache_mu);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+    }
     if (!hwnd || !filter) {
         g_cache_notifs->erase(
             std::remove_if(g_cache_notifs->begin(), g_cache_notifs->end(),

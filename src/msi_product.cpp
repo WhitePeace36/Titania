@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <algorithm>
+#include <new>
 
 namespace msi {
 
@@ -258,7 +259,8 @@ ustr product_local_package(const ustr &code)
  * transform gives the product another ProductCode than the cached package's) */
 bool package_of_product(const ustr &path, const ustr &code, const ustr &packed_pkgcode, bool strict)
 {
-    Ptr<Database> db(new Database());
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return false;
     std::vector<Ptr<Record>> rows;
     if (db->open(path, 0, ustr())) return false;
     bool pkg_ok = !packed_pkgcode.empty() && db->suminfo && squash_guid(db->suminfo->str(9)) == packed_pkgcode;
@@ -1762,7 +1764,8 @@ static WINAPI UINT tt_MsiGetFileHashA(const char *path, DWORD opts, MSIFILEHASHI
 static WINAPI UINT tt_MsiVerifyPackageW(const WCHAR *path)
 {
     if (!path) return ERROR_INVALID_PARAMETER;
-    Ptr<Database> db(new Database());
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     UINT r = db->open(wz(path), 0, ustr());
     if (r == E_OPEN_FAILED) return E_INSTALL_PACKAGE_OPEN_FAILED;
     return r ? E_INSTALL_PACKAGE_INVALID : ERROR_SUCCESS;
@@ -2326,7 +2329,8 @@ static void determine_sequence(Database *target, DWORD n, std::vector<ustr> data
 }
 static UINT determine_applicable(const ustr &pkg, DWORD n, std::vector<ustr> data, std::vector<int> types, DWORD *order, UINT *status)
 {
-    Ptr<Database> db(new Database());
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     if (db->open(win_full_path(pkg), 0, ustr()) || !memcmp(db->clsid, CLSID_MSI_PATCH, 16) || !memcmp(db->clsid, CLSID_MSI_TRANSFORM, 16))
         return E_INSTALL_PACKAGE_OPEN_FAILED;
     tt::ScopedLock l(db->lock);
@@ -3399,7 +3403,8 @@ static UINT advertise_product_impl(const ustr &pkg_path, uintptr_t script_arg, c
 {
     (void)platform; (void)options;
     if (pkg_path.empty()) return ERROR_INVALID_PARAMETER;
-    Ptr<Database> db(new Database());
+    Ptr<Database> db(new (std::nothrow) Database());
+    if (!db) return 14 /* ERROR_OUTOFMEMORY */;
     UINT r = db->open(pkg_path, 0, ustr());
     if (r == E_OPEN_FAILED) return E_INSTALL_PACKAGE_OPEN_FAILED;
     if (r) return E_INSTALL_PACKAGE_INVALID;
@@ -3730,7 +3735,8 @@ int tt_msiexec_main(void)
     } else if (mode == UNPATCH) {
         ustr pc = package;
         if (!valid_guid(pc)) {
-            Ptr<Database> db(new Database());
+            Ptr<Database> db(new (std::nothrow) Database());
+            if (!db) return 14 /* ERROR_OUTOFMEMORY */;
             std::vector<Ptr<Record>> rows;
             pc.clear();
             if (!db->open(package_arg(package), 0, ustr()) && !db->run(u"SELECT `Value` FROM `Property` WHERE `Property` = 'ProductCode'", nullptr, &rows) && !rows.empty()) pc = rows[0]->str(1);
@@ -3752,7 +3758,8 @@ int tt_msiexec_main(void)
             }
         } else {
             /* a package: it must be installed */
-            Ptr<Database> db(new Database());
+            Ptr<Database> db(new (std::nothrow) Database());
+            if (!db) return 14 /* ERROR_OUTOFMEMORY */;
             if (db->open(package, 0, ustr())) { fprintf(stderr, "msiexec: cannot open %s\n", u8(package).c_str()); return (int)log_failure(E_INSTALL_PACKAGE_OPEN_FAILED, package); }
             std::vector<Ptr<Record>> rows;
             ustr pc;

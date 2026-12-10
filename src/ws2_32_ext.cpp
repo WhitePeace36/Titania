@@ -1,6 +1,7 @@
 /* ws2_32_ext.cpp: extension functions (AcceptEx & co, WSAIoctl), WSAEventSelect, the catalog (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "netlist.h"
+#include <new>
 
 /* ------------------------------------------------------------------ extension functions */
 
@@ -181,7 +182,8 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     const WS_TRANSMIT_FILE_BUFFERS *b = (const WS_TRANSMIT_FILE_BUFFERS *)buffers;
     if (b && !user_readable(b, sizeof *b)) { set_wsa(WSAEFAULT); return FALSE; }
-    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
+    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
+    if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->kind = OP_XMIT; op->xflags = flags;
     if (b && b->Head && b->HeadLength) { xmit_seg x; x.buf = (const char *)b->Head; x.len = b->HeadLength; op->segs.push_back(x); }
     tt::Ref file_ref;
@@ -213,7 +215,8 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
     if (count && !els) { set_wsa(WSAEFAULT); return FALSE; }
     if (!xmit_connected(r)) return FALSE;
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
-    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new sock_op();
+    sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
+    if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->kind = OP_XMIT; op->xflags = flags;
     for (DWORD i = 0; i < count; i++) {
         const WS_TP_ELEMENT &e = els[i];

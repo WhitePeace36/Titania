@@ -3,6 +3,7 @@
 #include "nls.h"
 #include "proclist.h"
 #include "fingerprint.h"
+#include <new>
 
 /* ------------------------------------------------------------------ kernel32 module exports */
 
@@ -169,7 +170,8 @@ void tt_loader::notify_dll(tt_module *m, ULONG reason)
 static WINAPI NTSTATUS tt_LdrRegisterDllNotification(ULONG flags, void (WINAPI *fn)(ULONG, const void *, void *), void *ctx, void **cookie)
 {
     if (flags || !fn || !cookie) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
-    dll_notif *n = new dll_notif{ fn, ctx, NULL };
+    dll_notif *n = new (std::nothrow) dll_notif{ fn, ctx, NULL };
+    if (!n) return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
     tt::ScopedLock l(tt_loader_lock);
     dll_notif **pp = &dll_notifs;
     while (*pp) pp = &(*pp)->next;

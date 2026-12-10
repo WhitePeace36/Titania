@@ -7,6 +7,7 @@
  */
 #include "d2d1.h"
 #include <algorithm>
+#include <new>
 
 namespace d2d {
 TT_GUID(IID_ID2D1Resource, 0x2cd90691, 0x12e2, 0x11dc, 0x9f, 0xed, 0x00, 0x11, 0x43, 0xa0, 0x55, 0xf9);
@@ -83,8 +84,10 @@ HRESULT WINAPI Mesh::Open(ID2D1TessellationSink **out)
     if (!out) return E_POINTER;
     *out = nullptr;
     if (state != NEW) return D2DERR_WRONG_STATE;
+    auto *ms = new (std::nothrow) MeshSink(this);
+    if (!ms) return E_OUTOFMEMORY;
     state = OPEN;
-    *out = new MeshSink(this);
+    *out = ms;
     return S_OK;
 }
 }

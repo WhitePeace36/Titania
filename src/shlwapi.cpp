@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <string>
 #include <vector>
+#include <new>
 
 namespace {
 constexpr size_t MAXP = 260;
@@ -364,7 +365,16 @@ struct Stream final : IStream_ {
         }
     };
     static constexpr uint32_t MAGIC = 0x4D535452;   /* 'MSTR': GetHGlobalFromStream recognises its own streams */
-    uint32_t magic = MAGIC; LONG refs = 1; membuf *mb = new membuf(); uint64_t pos = 0; std::u16string name;
+    uint32_t magic = MAGIC; LONG refs = 1; membuf *mb; uint64_t pos = 0; std::u16string name;
+    explicit Stream(membuf *m) : mb(m) {}
+    static Stream *create()
+    {
+        membuf *m = new (std::nothrow) membuf();
+        if (!m) return nullptr;
+        Stream *s = new (std::nothrow) Stream(m);
+        if (!s) { delete m; return nullptr; }
+        return s;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -466,8 +476,11 @@ struct Stream final : IStream_ {
     HRESULT WINAPI Clone(IStream_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        Stream *c = new Stream(); c->pos = pos; c->name = name;
-        delete c->mb; c->mb = mb; __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL);
+        *out = NULL;
+        Stream *c = new (std::nothrow) Stream(mb);
+        if (!c) return E_OUTOFMEMORY;
+        c->pos = pos; c->name = name;
+        __atomic_add_fetch(&mb->refs, 1, __ATOMIC_ACQ_REL);
         *out = c;
         return S_OK;
     }
@@ -480,7 +493,8 @@ IStream_ *tt_create_memory_stream(void) { IStream_ *s = NULL; tt_CreateStreamOnH
 
 static WINAPI IStream_ *tt_SHCreateMemStream(const BYTE *init, UINT n)
 {
-    Stream *s = new Stream();
+    Stream *s = Stream::create();
+    if (!s) return NULL;
     if (init && n && s->mb->resize(n)) memcpy(s->mb->buf, init, n);
     return s;
 }
@@ -499,7 +513,11 @@ static WINAPI IStream_ *tt_SHOpenRegStream2W(HANDLE key, const WCHAR *sub, const
         e = SHL_API("advapi32", RegCreateKeyExW, LONG, HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)(
             key, sub, 0, NULL, 0, 0x2001F /* KEY_READ | KEY_WRITE */, NULL, &k, NULL);
     if (e) return NULL;
-    Stream *s = new Stream();
+    Stream *s = Stream::create();
+    if (!s) {
+        SHL_API("advapi32", RegCloseKey, LONG, HANDLE)(k);
+        return NULL;
+    }
     if (access != 1 /* STGM_WRITE */) {
         DWORD n = 0;
         auto query = SHL_API("advapi32", RegQueryValueExW, LONG, HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
@@ -565,8 +583,10 @@ static WINAPI LONG tt_CreateStreamOnHGlobal(void *hg, BOOL del, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
+    bool own_hg = !hg;
     if (!hg && !(hg = tt_global_alloc(0x2022 /* GMEM_MOVEABLE | GMEM_NODISCARD | GMEM_SHARE */, 0))) return E_OUTOFMEMORY;
-    Stream *s = new Stream();
+    Stream *s = Stream::create();
+    if (!s) { if (own_hg) tt_global_free(hg); return E_OUTOFMEMORY; }
     s->mb->hg = hg; s->mb->hg_delete = del;
     tt_global_size(hg, &s->mb->hsize);
     *out = s;

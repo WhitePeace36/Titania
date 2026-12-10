@@ -40,6 +40,7 @@
 #include <memory>
 #include <set>
 #include <unordered_map>
+#include <new>
 
 /* RC2, RC4, single DES, DESX and MD4 live in OpenSSL's legacy provider: loaded on first need into a private
  * library context, so the rest of the process keeps OpenSSL's default algorithm set */
@@ -690,7 +691,8 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     if (algid != 0x8009 && key) return fail(NTE_BAD_KEY);
     auto k = algid == 0x8009 ? as_ckey(key) : capi_ref<capi_key>();
     if (algid == 0x8009 && !k) return fail(key ? (HRESULT)ERROR_INVALID_PARAMETER : NTE_BAD_KEY);
-    capi_hash *h = new capi_hash();
+    capi_hash *h = new (std::nothrow) capi_hash();
+    if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
     h->algid = algid;
     if (k) { h->hmac_key = k->key; h->has_hmac_key = true; }
     if (algid != 0x8009 && !capi_start(h)) {
@@ -787,7 +789,9 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
     (void)res; (void)flags;
     auto h = as_chash(hh);
     if (!h || !out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
-    capi_hash *n = new capi_hash(); n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
+    capi_hash *n = new (std::nothrow) capi_hash();
+    if (!n) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
@@ -908,7 +912,9 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
         *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv.get());
         return TRUE;
     }
-    capi_key *k = new capi_key(); k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length */
+    capi_key *k = new (std::nothrow) capi_key();
+    if (!k) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    k->algid = algid; k->flags = flags; k->key.assign(data + 12, data + 12 + kl);   /* HMAC keys (CRYPT_IPSEC_HMAC_KEY), any length */
     k->prov_id = pv->id;
     capi_reg(k);
     *out = (ULONG_PTR)k;

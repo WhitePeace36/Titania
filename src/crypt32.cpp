@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <unordered_set>
+#include <new>
 
 using namespace cr;
 
@@ -531,7 +532,9 @@ void reg_delete_ctx(store *s, context *c)
 }
 void add_loaded(store *s, cdata *d, std::vector<prop> &props)
 {
-    cprops *p = new cprops(); p->list = props;
+    cprops *p = new (std::nothrow) cprops();
+    if (!p) { data_release(d); return; }
+    p->list = props;
     context *out = nullptr;
     store_add(s, d, p, nullptr, ADD_ALWAYS, &out, true);
     props_release(p); data_release(d);
@@ -1541,7 +1544,9 @@ static WINAPI BOOL tt_CertAddSerializedElementToStore(void *h, const BYTE *d, DW
     ctype t; cdata *cd; std::vector<prop> props; DWORD err = 0;
     if (!parse_element(d, n, nullptr, &t, &cd, props, &err)) return fail(err == ERROR_INVALID_DATA ? E_FILE_ERROR : err);
     if (!(types & (1u << (t + 1)))) { data_release(cd); return fail(E_FILE_ERROR); }
-    cprops *p = new cprops(); p->list = props;
+    cprops *p = new (std::nothrow) cprops();
+    if (!p) { data_release(cd); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    p->list = props;
     context *res = nullptr;
     BOOL r;
     if (s) r = store_add(s, cd, p, nullptr, disp, out ? &res : nullptr);

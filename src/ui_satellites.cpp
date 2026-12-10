@@ -12,6 +12,7 @@
 #include <set>
 #include <string.h>
 #include <vector>
+#include <new>
 
 /* ================================================================== dciman32 (21/21 exports) */
 
@@ -200,7 +201,8 @@ static WINAPI HANDLE tt_WinWatchOpen(HWND hwnd)
     if (!hwnd) return nullptr;
     UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
     if (!IsWindow_ || !IsWindow_(hwnd)) return nullptr;
-    auto *w = new WinWatchObj();
+    auto *w = new (std::nothrow) WinWatchObj();
+    if (!w) return nullptr;
     w->hwnd = hwnd;
     std::lock_guard<std::mutex> g(dci_mu);
     dci_watches.insert(w);

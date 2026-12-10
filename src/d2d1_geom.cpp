@@ -7,6 +7,7 @@
  */
 #include "d2d1.h"
 #include <algorithm>
+#include <new>
 
 namespace d2d {
 
@@ -1079,7 +1080,8 @@ struct PathGeometry final : Geom<PathGeometry, ID2D1PathGeometry1> {
         if (!out) return E_POINTER;
         *out = nullptr;
         if (state != 0) return D2DERR_WRONG_STATE;
-        auto *s = new Sink();
+        auto *s = new (std::nothrow) Sink();
+        if (!s) return E_OUTOFMEMORY;
         s->owner = this; AddRef();
         s->path = &core.path;
         state = 1;

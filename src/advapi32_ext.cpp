@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <new>
 
 namespace {
 
@@ -3172,7 +3173,8 @@ static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flag
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    auto *obj = new safer_level_obj();
+    auto *obj = new (std::nothrow) safer_level_obj();
+    if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     obj->scope = scope;
     obj->level = level;
     tt::ScopedLock lk(safer_lock);
@@ -3548,7 +3550,8 @@ static WINAPI void *tt_OpenThreadWaitChainSession(DWORD flags, void *callback)
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return nullptr;
     }
-    auto *s = new wct_session();
+    auto *s = new (std::nothrow) wct_session();
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     s->flags = flags;
     s->callback = callback;
     tt::ScopedLock lk(wct_lock);

@@ -14,6 +14,7 @@
 #include "video_device_handles.h"
 #include <pthread.h>
 #include <vector>
+#include <new>
 
 using namespace tt_mfattr;
 
@@ -90,7 +91,9 @@ static UINT new_token(void)
 static WINAPI HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
     if (!token || !out) return E_POINTER;
-    DeviceManager *m = new DeviceManager(new_token());
+    *out = nullptr;
+    DeviceManager *m = new (std::nothrow) DeviceManager(new_token());
+    if (!m) return E_OUTOFMEMORY;
     *token = m->token;
     *out = m;
     return S_OK;

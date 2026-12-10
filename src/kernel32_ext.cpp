@@ -34,6 +34,7 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cp
 #include <errno.h>
 #include <signal.h>
 #include <unistd.h>
+#include <new>
 
 namespace {
 
@@ -621,7 +622,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
 
     uint64_t t0 = tt_monotonic_100ns(), c0 = pss_tsc();
     FILETIME_ now = pss_now_ft();
-    pss_snapshot *s = new pss_snapshot();
+    pss_snapshot *s = new (std::nothrow) pss_snapshot();
+    if (!s) return ERROR_NOT_ENOUGH_MEMORY;
     s->flags = flags;
     s->pid = pid;
 
@@ -2542,7 +2544,10 @@ static WINAPI LONG tt_WerRegisterCustomMetadata(const WCHAR *key, const WCHAR *v
     if (!key || !*key || !value) return (LONG)0x80070057;   /* E_INVALIDARG */
     std::u16string k((const char16_t *)key), v((const char16_t *)value);
     tt::ScopedLock l(wer_meta_lock);
-    if (!wer_meta) wer_meta = new std::vector<std::pair<std::u16string, std::u16string>>;
+    if (!wer_meta) {
+        wer_meta = new (std::nothrow) std::vector<std::pair<std::u16string, std::u16string>>;
+        if (!wer_meta) return (LONG)0x8007000E;
+    }
     for (auto &e : *wer_meta) if (e.first == k) { e.second = v; return 0; }
     if (wer_meta->size() >= 8) return (LONG)0x8007000E;   /* E_OUTOFMEMORY: Windows keeps at most 8 pairs */
     wer_meta->emplace_back(k, v);

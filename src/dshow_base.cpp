@@ -433,7 +433,8 @@ public:
             mem_.push_back(m);
             uintptr_t p = ((uintptr_t)m + props_.cbPrefix + props_.cbAlign - 1) & ~(uintptr_t)(props_.cbAlign - 1);
             memset((BYTE *)p + props_.cbBuffer, GUARD_BYTE, GUARD);
-            Sample *s = new Sample(this, (BYTE *)p, props_.cbBuffer);
+            Sample *s = new (std::nothrow) Sample(this, (BYTE *)p, props_.cbBuffer);
+            if (!s) { free_buffers(); return E_OUTOFMEMORY; }
             all_.push_back(s); free_.push_back(s);
         }
         committed_ = true;
@@ -585,7 +586,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumPins_ **out) override { if (!out) return E_POINTER; *out = new EnumPins(pins_, pos_); return S_OK; }
+    HRESULT WINAPI Clone(IEnumPins_ **out) override { if (!out) return E_POINTER; *out = new (std::nothrow) EnumPins(pins_, pos_); return *out ? S_OK : E_OUTOFMEMORY; }
 };
 class EnumTypes final : public tt::Com<EnumTypes, IEnumMediaTypes_> {
     std::vector<AM_MEDIA_TYPE> types_;
@@ -621,7 +622,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumMediaTypes_ **out) override { if (!out) return E_POINTER; *out = new EnumTypes(types_, pos_); return S_OK; }
+    HRESULT WINAPI Clone(IEnumMediaTypes_ **out) override { if (!out) return E_POINTER; *out = new (std::nothrow) EnumTypes(types_, pos_); return *out ? S_OK : E_OUTOFMEMORY; }
 };
 } // namespace
 

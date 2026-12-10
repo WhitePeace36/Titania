@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 namespace {
 typedef int32_t NTSTATUS_;
@@ -261,9 +262,13 @@ static WINAPI NTSTATUS_ tt_RtlSubscribeWnfStateChangeNotification(void **out, ui
 {
     (void)type; (void)group; (void)flags;
     if (!out || !callback) return ST_INVALID_PARAMETER;
-    sub *s = new sub{ state, (wnf_callback)callback, context, stamp, false };
+    sub *s = new (std::nothrow) sub{ state, (wnf_callback)callback, context, stamp, false };
+    if (!s) return ST_NO_MEMORY;
     pthread_mutex_lock(&sub_lock);
-    if (!subs) subs = new std::vector<sub *>;
+    if (!subs) {
+        subs = new (std::nothrow) std::vector<sub *>;
+        if (!subs) { pthread_mutex_unlock(&sub_lock); delete s; return ST_NO_MEMORY; }
+    }
     subs->push_back(s);
     bool start = state == WNF_SHEL_FOREGROUND && !watcher_started;
     if (start) watcher_started = true;

@@ -25,6 +25,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include <new>
 
 typedef HANDLE HBITMAP;
 typedef HANDLE HBRUSH;
@@ -656,7 +657,8 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, mw, mh, (int)ii->xHotspot, (int)ii->yHotspot, "bad-color");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
     }
-    icon_obj *o = new icon_obj();
+    icon_obj *o = new (std::nothrow) icon_obj();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->is_icon = ii->fIcon;
     int w = mw, h = ii->hbmColor ? mh : mh / 2;
     if (ii->hbmColor) { w = cw; h = ch; }

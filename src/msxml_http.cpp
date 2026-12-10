@@ -541,7 +541,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     as = async_mode;
                     if (as) {
                         pthread_t th;
-                        Job *j = w ? new Job{ this, r, gen, w } : NULL;
+                        Job *j = w ? new (std::nothrow) Job{ this, r, gen, w } : NULL;
                         AddRef();   /* the worker's reference, handed back to this thread with its last change */
                         if (j && !pthread_create(&th, NULL, worker, j)) {
                             pthread_detach(th);

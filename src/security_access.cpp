@@ -3,6 +3,7 @@
 #include "nls.h"
 #include <errno.h>
 #include <sys/mman.h>
+#include <new>
 
 /* ------------------------------------------------------------------ access checks */
 
@@ -1813,8 +1814,10 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
         if (acl) {
             if (!probe_acl_read(acl, &pst)) { token_unref(n); return (NTSTATUS_S)pst; }
             if (!acl_ok(acl)) { token_unref(n); return (NTSTATUS_S)0xC0000077; }
+            auto *nd = new (std::nothrow) std::vector<BYTE>((const BYTE *)acl, (const BYTE *)acl + acl->AclSize);
+            if (!nd) { token_unref(n); return (NTSTATUS_S)0xC000009A; }
             delete n->dacl;
-            n->dacl = new std::vector<BYTE>((const BYTE *)acl, (const BYTE *)acl + acl->AclSize);
+            n->dacl = nd;
         }
     }
     HANDLE h = token_handle(n, access ? access : 0xF01FF);

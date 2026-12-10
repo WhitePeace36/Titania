@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <new>
 
 /* COM interfaces MUST have external linkage (named namespace, never anonymous) so GCC's
  * IPA devirtualizer cannot assume guest-implemented interfaces have no subclasses and
@@ -706,7 +707,8 @@ public:
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-        auto *reg = new Registrar();
+        auto *reg = new (std::nothrow) Registrar();
+        if (!reg) return E_OUTOFMEMORY;
         HRESULT hr = reg->QueryInterface(riid, ppv);
         reg->Release();
         return hr;
@@ -1646,7 +1648,8 @@ static WINAPI HRESULT tt_AtlModuleUpdateRegistryFromResourceD(ATL_MODULEW_ *pM, 
     IRegistrar_ *reg = pReg;
     bool owned = false;
     if (!reg) {
-        reg = new Registrar();
+        reg = new (std::nothrow) Registrar();
+        if (!reg) return E_OUTOFMEMORY;
         owned = true;
     }
     typedef DWORD (WINAPI *gmf_t)(HMODULE, WCHAR *, DWORD);
@@ -1897,7 +1900,8 @@ static WINAPI HRESULT tt_atl_DllGetClassObject(const GUID *rclsid, const GUID *r
     *ppv = nullptr;
     if (!rclsid || !riid) return E_INVALIDARG;
     if (*rclsid == CLSID_Registrar_) {
-        auto *cf = new RegistrarFactory();
+        auto *cf = new (std::nothrow) RegistrarFactory();
+        if (!cf) return E_OUTOFMEMORY;
         HRESULT hr = cf->QueryInterface(*riid, ppv);
         cf->Release();
         return hr;

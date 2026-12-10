@@ -26,6 +26,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 using namespace shl;
 using HKEY = HANDLE;
@@ -433,8 +434,8 @@ struct WrapperStream final : IStream_ {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
         *ppstm = nullptr;
         std::lock_guard<std::mutex> g(pos_mu);
-        *ppstm = new WrapperStream(shared, pos);
-        return S_OK;
+        *ppstm = new (std::nothrow) WrapperStream(shared, pos);
+        return *ppstm ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -921,7 +922,8 @@ static WINAPI HRESULT tt_SHCreateStreamWrapper(BYTE *lpbData, DWORD dwDataLen, D
     if (dwDataLen > 0) {
         if (!lpbData || !tt_mem_readable(lpbData, dwDataLen)) return E_INVALIDARG;
     }
-    auto *s = new WrapperStream(lpbData, dwDataLen);
+    auto *s = new (std::nothrow) WrapperStream(lpbData, dwDataLen);
+    if (!s) return E_OUTOFMEMORY;
     *lppStream = s;
     return S_OK;
 }
@@ -952,7 +954,8 @@ static WINAPI HRESULT tt_SHCreatePropertyBagOnMemory(DWORD grfMode, const GUID *
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    auto *bag = new PropertyBag(nullptr, grfMode ? grfMode : STGM_READWRITE_);
+    auto *bag = new (std::nothrow) PropertyBag(nullptr, grfMode ? grfMode : STGM_READWRITE_);
+    if (!bag) return E_OUTOFMEMORY;
     HRESULT hr = bag->QueryInterface(*riid, ppv);
     bag->Release();
     return hr;
@@ -986,7 +989,11 @@ static WINAPI HRESULT tt_SHCreatePropertyBagOnRegKey(HKEY hKey, const WCHAR *sub
     }
     if (rc != 0 || !opened) return hr_from_win32((DWORD)rc);
 
-    auto *bag = new PropertyBag(opened, grfMode);
+    auto *bag = new (std::nothrow) PropertyBag(opened, grfMode);
+    if (!bag) {
+        ADV(RegCloseKey, LONG, HKEY)(opened);
+        return E_OUTOFMEMORY;
+    }
     HRESULT hr = bag->QueryInterface(*riid, ppv);
     bag->Release();
     return hr;

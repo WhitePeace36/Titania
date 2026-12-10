@@ -15,6 +15,7 @@
 #include <wctype.h>
 #include <time.h>
 #include <algorithm>
+#include <new>
 
 using namespace cr;
 
@@ -2382,7 +2383,8 @@ static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
         return fail(E_INVALIDARG_);
 
     pthread_once(&oid_once, oid_init);
-    auto *e = new oid_info_entry();
+    auto *e = new (std::nothrow) oid_info_entry();
+    if (!e) return fail(ERROR_NOT_ENOUGH_MEMORY);
     e->user_registered = true;
     e->oid_str.assign(in.pszOID, olen);
     if (in.pwszName) {

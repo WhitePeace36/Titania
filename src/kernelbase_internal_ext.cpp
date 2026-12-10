@@ -66,6 +66,7 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <new>
 
 extern int tt_ktm_tx_state(HANDLE h);
 extern bool tt_pipe_set_attr(tt_object *o, DWORD attr_type, const std::string &name,
@@ -659,7 +660,8 @@ static WINAPI NTSTATUS tt_PcwRegisterCounterSet(HANDLE *ph_reg, const UNICODE_ST
     }
 
     std::u16string key = to_upper_u16(cs_name);
-    auto *reg = new PcwCounterSetReg();
+    auto *reg = new (std::nothrow) PcwCounterSetReg();
+    if (!reg) return ST_INSUFFICIENT_RESOURCES_;
     reg->upper_name = key;
     reg->orig_name = std::move(cs_name);
     reg->flags = 0u;
@@ -728,7 +730,12 @@ static WINAPI NTSTATUS tt_PcwCreateQuery(HANDLE *ph_query, const void *reserved)
         if (g_pcw_query_count >= MAX_PCW_QUERIES_) return ST_INSUFFICIENT_RESOURCES_;
         g_pcw_query_count++;
     }
-    auto *q = new PcwQueryObj();
+    auto *q = new (std::nothrow) PcwQueryObj();
+    if (!q) {
+        std::lock_guard<std::mutex> lk(g_pcw_mu);
+        if (g_pcw_query_count > 0u) g_pcw_query_count--;
+        return ST_INSUFFICIENT_RESOURCES_;
+    }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) {
         pcw_query_destroy(q);
@@ -910,7 +917,12 @@ static WINAPI NTSTATUS tt_PcwCreateNotifier(HANDLE *ph_notifier, const UNICODE_S
         if (g_pcw_notifier_count >= MAX_PCW_NOTIFIERS_) return ST_INSUFFICIENT_RESOURCES_;
         g_pcw_notifier_count++;
     }
-    auto *n = new PcwNotifierObj();
+    auto *n = new (std::nothrow) PcwNotifierObj();
+    if (!n) {
+        std::lock_guard<std::mutex> lk(g_pcw_mu);
+        if (g_pcw_notifier_count > 0u) g_pcw_notifier_count--;
+        return ST_INSUFFICIENT_RESOURCES_;
+    }
     n->name = std::move(n_name);
     n->flags = 0u;
     n->alive = true;

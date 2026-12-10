@@ -1,6 +1,7 @@
 /* gdi_region.cpp: the scanline rasteriser, regions, clipping, window surfaces and window DCs (split from gdi.cpp) */
 #include "gdi_internal.h"
 #include <memory>
+#include <new>
 
 /* ------------------------------------------------------------------ the scanline rasteriser */
 
@@ -310,7 +311,9 @@ static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
     if (!dc->s.clip) {
         if (mode == 5 || mode == 1 || mode == 2) { dc->s.clip = region_copy(r); if (mode == 1 || mode == 2) {} return clip_type(dc); }
         /* XOR/DIFF against "everything": start from the visible area */
-        dc->s.clip = new gdi_region(); dc->s.clip->type = G_REGION;
+        dc->s.clip = new (std::nothrow) gdi_region();
+        if (!dc->s.clip) return 0;
+        dc->s.clip->type = G_REGION;
         pixman_region32_init_rect(&dc->s.clip->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
     }
     pixman_region32_t *c = &dc->s.clip->r;
@@ -335,7 +338,9 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
     gdi_region tmp;
     if (d.right > d.left && d.bottom > d.top) pixman_region32_init_rect(&tmp.r, d.left, d.top, (unsigned)(d.right - d.left), (unsigned)(d.bottom - d.top));
     if (!dc->s.clip) {
-        dc->s.clip = new gdi_region(); dc->s.clip->type = G_REGION;
+        dc->s.clip = new (std::nothrow) gdi_region();
+        if (!dc->s.clip) return 0;
+        dc->s.clip->type = G_REGION;
         pixman_region32_init_rect(&dc->s.clip->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
     }
     if (exclude) pixman_region32_subtract(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);

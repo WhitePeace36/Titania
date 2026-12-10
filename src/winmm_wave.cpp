@@ -35,6 +35,7 @@
 #include "winmm_int.h"
 #include <algorithm>
 #include <unordered_map>
+#include <new>
 using namespace tt_wmm;
 
 namespace {
@@ -532,7 +533,8 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (!out) return MMSYSERR_INVALPARAM;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
-    wave_out *w = new wave_out();
+    wave_out *w = new (std::nothrow) wave_out();
+    if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
     memcpy(&w->fmt, fmt, 18);
     w->fmt.cbSize = 0;   /* the plain header for the byte arithmetic; WASAPI gets the full format */
@@ -1005,7 +1007,8 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
     if (!out) return MMSYSERR_INVALPARAM;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
-    wave_in *w = new wave_in();
+    wave_in *w = new (std::nothrow) wave_in();
+    if (!w) return MMSYSERR_NOMEM;
     w->dev = id;
     memcpy(&w->fmt, fmt, 18);
     w->fmt.cbSize = 0;
@@ -1559,7 +1562,8 @@ static WINAPI BOOL tt_PlaySoundW(LPCWSTR name, HMODULE mod, DWORD flags)
 {
     player *p = nullptr;
     if (name && !(flags & SND_PURGE)) {
-        p = new player();
+        p = new (std::nothrow) player();
+        if (!p) return FALSE;
         bool found = load_sound(name, mod, flags, p->data);
         if (!found && !(flags & SND_NODEFAULT)) {   /* the default sound, when the scheme has one */
             const WCHAR def[] = { 'S', 'y', 's', 't', 'e', 'm', 'D', 'e', 'f', 'a', 'u', 'l', 't', 0 };
@@ -1845,7 +1849,8 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
         if (id >= mixer_count(nullptr)) return MMSYSERR_BADDEVICEID;
         m = id;
     } else if (MMRESULT r = mixer_id(widen_handle(id, flags), flags & (MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK), &m)) return r;
-    mixer *x = new mixer;
+    mixer *x = new (std::nothrow) mixer;
+    if (!x) return MMSYSERR_NOMEM;
     x->id = m;
     {
         std::lock_guard<std::mutex> l(handles_lock);
@@ -1855,7 +1860,12 @@ static WINAPI MMRESULT tt_mixerOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PT
         mixer_handles[i] = x;
     }
     if (type != CALLBACK_NULL && cb) {   /* listen to the session */
-        x->events = new MixerEvents(type, cb, (HANDLE)x);
+        x->events = new (std::nothrow) MixerEvents(type, cb, (HANDLE)x);
+        if (!x->events) {
+            { std::lock_guard<std::mutex> l(handles_lock); for (auto &slot : mixer_handles) if (slot == x) { slot = nullptr; break; } }
+            delete x;
+            return MMSYSERR_NOMEM;
+        }
         if (ISimpleAudioVolume_ *v = mixer_volume(m, &x->ctl)) {
             v->GetMasterVolume(&x->events->last_vol); v->GetMute(&x->events->last_mute);
             v->Release();

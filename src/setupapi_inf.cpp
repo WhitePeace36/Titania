@@ -32,6 +32,7 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <unistd.h>
+#include <new>
 
 using msi::api;
 using msi::ansi_to_u16;
@@ -1283,7 +1284,8 @@ Queue *queue_of(void *h)
 
 WINAPI void *tt_SetupOpenFileQueue(void)
 {
-    Queue *q = new Queue;
+    Queue *q = new (std::nothrow) Queue;
+    if (!q) { set_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     std::lock_guard<std::mutex> l(queues_lock);
     queues.insert(q);
     return q;
@@ -1792,7 +1794,8 @@ WINAPI BOOL tt_SetupCommitFileQueueA(HANDLE owner, void *q, file_cb cb, void *ct
 struct DefCtx { uint32_t magic; HANDLE owner, progress; UINT msg; };
 WINAPI void *tt_SetupInitDefaultQueueCallbackEx(HANDLE owner, HANDLE progress, UINT msg, DWORD, void *)
 {
-    DefCtx *c = new DefCtx{ 0x43515053, owner, progress, msg };
+    DefCtx *c = new (std::nothrow) DefCtx{ 0x43515053, owner, progress, msg };
+    if (!c) set_error(ERROR_NOT_ENOUGH_MEMORY);
     return c;
 }
 WINAPI void *tt_SetupInitDefaultQueueCallback(HANDLE owner) { return tt_SetupInitDefaultQueueCallbackEx(owner, nullptr, 0, 0, nullptr); }

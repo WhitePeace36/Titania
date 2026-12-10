@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <new>
 
 extern "C" const void *tt_builtin_thunk_target(const void *p);
 
@@ -537,7 +538,10 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
 
     {
         tt::ScopedLock l(sip_lock);
-        if (!g_sip_cache) g_sip_cache = new std::vector<SipCacheEntry>();
+        if (!g_sip_cache) {
+            g_sip_cache = new (std::nothrow) std::vector<SipCacheEntry>();
+            if (!g_sip_cache) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        }
         bool exists = false;
         for (auto &e : *g_sip_cache) if (guid_eq(e.guid, *pgSubject)) { e.disp = d; e.pfGetCaps = pfCaps; exists = true; break; }
         if (!exists) g_sip_cache->push_back(SipCacheEntry{ *pgSubject, d, pfCaps });

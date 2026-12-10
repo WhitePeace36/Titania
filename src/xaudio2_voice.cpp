@@ -1,5 +1,6 @@
 /* xaudio2_voice.cpp: the voice interfaces and IXAudio2 (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
+#include <new>
 
 namespace tt_xa2 {
 
@@ -579,7 +580,7 @@ HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
     if (!out) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
-    if (!v28_ && *piid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new XAudio2Ext(this)); return S_OK; }
+    if (!v28_ && *piid == IID_IXAudio2Extension) { *out = static_cast<IXAudio2Extension *>(new (std::nothrow) XAudio2Ext(this)); return *out ? S_OK : E_OUTOFMEMORY; }
     return qi(*piid, out, { v28_ ? &IID_IXAudio2_28 : &IID_IXAudio2_29 });
 }
 
@@ -588,7 +589,7 @@ HRESULT xa2_create(IXAudio2 **out, UINT32 flags, bool v28)
     if (!out) return E_POINTER;
     *out = nullptr;
     if (flags & ~XAUDIO2_DEBUG_ENGINE) return E_INVALIDARG;
-    *out = new XAudio2(v28);
-    return S_OK;
+    *out = new (std::nothrow) XAudio2(v28);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 } // namespace tt_xa2

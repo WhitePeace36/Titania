@@ -22,6 +22,7 @@
 #include <wctype.h>
 #include <errno.h>
 #include <signal.h>
+#include <new>
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
@@ -549,7 +550,9 @@ static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *co
     if (hr < 0) return hr;
     DWORD id = 0;   /* the lowest free one */
     for (init_spy *e = init_spies; e;) if (e->id == id) { id++; e = init_spies; } else e = e->next;
-    init_spies = new init_spy{ init_spies, id, s };
+    init_spy *node = new (std::nothrow) init_spy{ init_spies, id, s };
+    if (!node) { s->Release(); return E_OUTOFMEMORY; }
+    init_spies = node;
     *cookie = (uint64_t)(DWORD)syscall(SYS_gettid) << 32 | id;
     return S_OK;
 }
@@ -1167,7 +1170,8 @@ static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
     if (!iid) return E_INVALIDARG;
     if (t_switched_call_ctx) return t_switched_call_ctx->QueryInterface(*iid, out);
     if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_;
-    CallContext *c = new CallContext(tt_com_call_client);
+    CallContext *c = new (std::nothrow) CallContext(tt_com_call_client);
+    if (!c) return E_OUTOFMEMORY;
     HRESULT hr = c->QueryInterface(*iid, out);
     c->Release();
     return hr;

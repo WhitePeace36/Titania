@@ -37,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
+#include <new>
 
 #define TT_NOSP __attribute__((no_stack_protector))
 
@@ -483,7 +484,9 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
     if (file == (HANDLE)(LONG_PTR)-1) {
         if (existing) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         tt_object *o = tt_object_new(TT_OBJ_IOCP);
-        o->u.iocp.port = new port();
+        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        o->u.iocp.port = new (std::nothrow) port();
+        if (!o->u.iocp.port) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         ((port *)o->u.iocp.port)->obj = o;
         return tt_handle_alloc(o);
     }
@@ -498,7 +501,9 @@ static WINAPI HANDLE tt_CreateIoCompletionPort(HANDLE file, HANDLE existing, ULO
         if (!p) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
     } else {
         p = tt_object_new(TT_OBJ_IOCP);
-        p->u.iocp.port = new port();
+        if (!p) { pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+        p->u.iocp.port = new (std::nothrow) port();
+        if (!p->u.iocp.port) { tt_object_release(p); pthread_mutex_unlock(&bind_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         ((port *)p->u.iocp.port)->obj = p;
         __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL);
         ret = tt_handle_alloc(p);
@@ -1383,7 +1388,8 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
         }
         tt_object *o = tt_object_new(TT_OBJ_IOCP);
         if (!o) return (LONG)0xC0000017;
-        o->u.iocp.port = new port();
+        o->u.iocp.port = new (std::nothrow) port();
+        if (!o->u.iocp.port) { tt_object_release(o); return (LONG)0xC0000017; }
         ((port *)o->u.iocp.port)->obj = o;
         HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access));
         if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
@@ -1395,7 +1401,8 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
     }
     tt_object *o = tt_object_new(TT_OBJ_IOCP);
     if (!o) return (LONG)0xC0000017;
-    o->u.iocp.port = new port();
+    o->u.iocp.port = new (std::nothrow) port();
+    if (!o->u.iocp.port) { tt_object_release(o); return (LONG)0xC0000017; }
     ((port *)o->u.iocp.port)->obj = o;
     HANDLE h = tt_handle_alloc_access(o, map_iocp_access(access));
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }
@@ -1466,7 +1473,8 @@ static WINAPI LONG tt_NtAllocateReserveObject(HANDLE *out, const void *oa, ULONG
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return (LONG)0xC0000017;
     o->u.custom.kind = RESERVE_KIND;
-    o->u.custom.data = new reserve_obj{ type };
+    o->u.custom.data = new (std::nothrow) reserve_obj{ type };
+    if (!o->u.custom.data) { tt_object_release(o); return (LONG)0xC0000017; }
     o->u.custom.destroy = reserve_destroy;
     HANDLE h = tt_handle_alloc_access(o, 0x001F0003u);
     if (!h) { tt_object_release(o); return (LONG)0xC0000017; }

@@ -20,6 +20,7 @@
 #include <string>
 #include <time.h>
 #include <vector>
+#include <new>
 
 namespace {
 
@@ -445,7 +446,8 @@ static void fill_perf_timestamps(PerfDataHeader &hdr)
 static WINAPI ULONG tt_PerfStartProviderEx(GUID *guid, PerfProviderContext *ctx, HANDLE *out)
 {
     if (!guid || !ctx || !out || ctx->ContextSize < sizeof *ctx) return ERR_INVALID_PARAMETER;
-    Provider *p = new Provider();
+    Provider *p = new (std::nothrow) Provider();
+    if (!p) return ERR_OUTOFMEMORY;
     p->magic = PROVIDER_MAGIC;
     p->guid = *guid;
     tt::ScopedLock l(perf_lock);
@@ -491,7 +493,8 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     if (set_locked(p, hdr.CounterSetGuid)) return ERR_ALREADY_EXISTS;
-    Counterset *s = new Counterset();
+    Counterset *s = new (std::nothrow) Counterset();
+    if (!s) return ERR_OUTOFMEMORY;
     s->info = hdr;
     s->counters = std::move(parsed);
     s->data_size = hdr.NumCounters * 8;
@@ -599,7 +602,8 @@ static WINAPI ULONG tt_PerfOpenQueryHandle(const WCHAR *szMachine, HANDLE *phQue
     if (!phQuery) return ERR_INVALID_PARAMETER;
     *phQuery = nullptr;
     if (ULONG err = check_local_machine(szMachine)) return err;
-    Query *q = new Query();
+    Query *q = new (std::nothrow) Query();
+    if (!q) return ERR_OUTOFMEMORY;
     q->magic = QUERY_MAGIC;
     tt::ScopedLock l(perf_lock);
     queries.push_back(q);

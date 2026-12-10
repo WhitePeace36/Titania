@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wctype.h>
+#include <new>
 
 namespace {
 
@@ -2687,7 +2688,8 @@ WINAPI BOOL lmon_open_port(LPWSTR name, HANDLE *ph)
         !ph || !tt_probe_write_range(ph, sizeof(HANDLE), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    local_port_handle *h = new local_port_handle();
+    local_port_handle *h = new (std::nothrow) local_port_handle();
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     h->name.assign(name, nlen);
     { std::lock_guard<std::mutex> g(lmon_mu); lmon_handles.insert(h); }
     *ph = (HANDLE)h;
@@ -2887,7 +2889,8 @@ static WINAPI HANDLE tt_OpenPrintProcessor(LPWSTR port, void *open_data)
         dtl.find(w_of(u"nt emf")) != 0 && dtl.find(w_of(u"raw")) != 0) {
         tt_set_last_error(ERR_INVALID_DATATYPE_); return nullptr;
     }
-    print_proc_handle *h = new print_proc_handle();
+    print_proc_handle *h = new (std::nothrow) print_proc_handle();
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     h->port = read_str_arg(port, true);
     h->printer = read_str_arg(od.pPrinterName, true);
     h->datatype = dt.empty() ? w_of(u"RAW") : dt;

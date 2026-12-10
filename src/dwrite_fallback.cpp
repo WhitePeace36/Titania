@@ -17,6 +17,7 @@
 #include <unicode/uchar.h>
 #include <unicode/ubrk.h>
 #include <unicode/utf16.h>
+#include <new>
 
 namespace {
 typedef std::u16string ws;
@@ -254,8 +255,8 @@ struct FallbackBuilder final : tt::Com<FallbackBuilder, IDWriteFontFallbackBuild
     {
         if (!fallback) return E_INVALIDARG;
         tt::ScopedLock l(lock);
-        *fallback = new FontFallback(maps);
-        return S_OK;
+        *fallback = new (std::nothrow) FontFallback(maps);
+        return *fallback ? S_OK : E_OUTOFMEMORY;
     }
     ~FallbackBuilder() { pthread_mutex_destroy(&lock); }
 };

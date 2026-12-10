@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <unistd.h>
 #include <sys/random.h>
+#include <new>
 
 #define ERROR_WINHTTP(n) (12000 + (n))
 #define ERROR_WINHTTP_INCORRECT_HANDLE_TYPE ERROR_WINHTTP(18)
@@ -864,7 +865,13 @@ static WINAPI DWORD tt_WinHttpWriteProxySettings(void *session, BOOL force, PROX
         pthread_mutex_unlock(&g_proxy_settings_mu);
         return 13 /* ERROR_INVALID_DATA */;
     }
-    if (!g_proxy_settings_map) g_proxy_settings_map = new std::unordered_map<std::string, saved_proxy_settings>();
+    if (!g_proxy_settings_map) {
+        g_proxy_settings_map = new (std::nothrow) std::unordered_map<std::string, saved_proxy_settings>();
+        if (!g_proxy_settings_map) {
+            pthread_mutex_unlock(&g_proxy_settings_mu);
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+    }
     st.version = ++g_proxy_settings_version;
     (*g_proxy_settings_map)[st.conn_name] = st;
     pthread_mutex_unlock(&g_proxy_settings_mu);
@@ -1694,7 +1701,8 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
     href sh = create(K_SOCKET, h.get());
     unref(sh->parent); sh->parent = nullptr;   /* the request may be closed first */
     if (ctx) sh->ctx = ctx;
-    sh->ws = new wsock;
+    sh->ws = new (std::nothrow) wsock;
+    if (!sh->ws) { tt_ws_free(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     sh->ws->conn = c;
     void *ret = publish(sh.get());
     notify(h.get(), 0x400 /* HANDLE_CREATED */, &ret, sizeof ret);

@@ -23,6 +23,7 @@
 #include <deque>
 #include <string>
 #include <vector>
+#include <new>
 
 using namespace tt_mfattr;
 
@@ -2813,7 +2814,13 @@ static WINAPI HRESULT tt_MFPCreateMediaPlayer(const WCHAR *pwszURL, BOOL fStartP
     HRESULT hr = startup ? startup(0x00020070u /* MF_VERSION */, 0) : S_OK;
     if (hr < 0) return hr;
 
-    MediaPlayer *player = new MediaPlayer(creationOptions, pCallback, hWnd, startup != nullptr);
+    MediaPlayer *player = new (std::nothrow) MediaPlayer(creationOptions, pCallback, hWnd, startup != nullptr);
+    if (!player) {
+        if (startup) {
+            if (auto sh = mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")) sh();
+        }
+        return E_OUTOFMEMORY;
+    }
     if (!player->start_worker()) {
         player->Release();
         return E_OUTOFMEMORY;

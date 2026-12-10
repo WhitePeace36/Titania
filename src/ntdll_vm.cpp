@@ -32,6 +32,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <new>
 
 extern bool tt_vm_awe_validate_range(const void *addr, size_t size);   /* kernel32_vm.cpp */
 
@@ -2306,7 +2307,8 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
         }
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
         if (!o) return ST_NO_MEMORY;
-        mem_partition_obj *mp = new mem_partition_obj();
+        mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
+        if (!mp) { tt_object_release(o); return ST_NO_MEMORY; }
         mp->id = g_next_part_id++;
         mp->name = obj_name;
         o->u.custom.kind = PART_OBJ_KIND;
@@ -2323,7 +2325,8 @@ static WINAPI NTSTATUS tt_NtCreatePartition(HANDLE parent_h, HANDLE *out_handle,
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
-    mem_partition_obj *mp = new mem_partition_obj();
+    mem_partition_obj *mp = new (std::nothrow) mem_partition_obj();
+    if (!mp) { tt_object_release(o); return ST_NO_MEMORY; }
     {
         tt::ScopedLock lk(g_part_lock);
         mp->id = g_next_part_id++;

@@ -25,6 +25,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <new>
 
 namespace {
 
@@ -912,7 +913,8 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
         auto *p = (const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ *)recipient;
         if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, {} };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 1, {} };
+    if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lk(g_pwr_lock);
         g_live_pwr_notify.insert(e);
@@ -946,7 +948,8 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
         auto *p = (const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ *)recipient;
         if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
     }
-    auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, *setting };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 2, *setting };
+    if (!e) return ERROR_NOT_ENOUGH_MEMORY;
     {
         tt::ScopedLock lk(g_pwr_lock);
         g_live_pwr_notify.insert(e);
@@ -975,7 +978,8 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
 {
     if (version < 1 || version > 2 || !cb || !reg_handle || !tt_mem_writable(reg_handle, sizeof(*reg_handle)))
         return E_INVALIDARG;
-    auto *e = new PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, {} };
+    auto *e = new (std::nothrow) PwrNotifyEntry{ PWR_NOTIFY_MAGIC, 3, {} };
+    if (!e) { *reg_handle = nullptr; return E_OUTOFMEMORY; }
     /* Windows synchronously invokes the callback once on registration with the current mode */
     int mode = 2; /* EffectivePowerModeBalanced */
     {

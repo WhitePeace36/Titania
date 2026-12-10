@@ -1,5 +1,6 @@
 /* crypt_cmsg_encode.cpp: encoding, CryptMsgOpenToEncode, CryptMsgUpdate, CryptMsgOpenToDecode (split from crypt_cmsg.cpp) */
 #include "crypt_cmsg_internal.h"
+#include <new>
 
 namespace tt_cmsg {
 
@@ -571,7 +572,8 @@ WINAPI void *tt_cmsg::tt_CryptMsgOpenToDecode(DWORD enc, DWORD flags, DWORD type
 {
     (void)recipient;
     if ((enc & 0xFFFF0000) != 0x10000) { tt_set_last_error(E_INVALIDARG_); return nullptr; }
-    msg_t *m = new msg_t;
+    msg_t *m = new (std::nothrow) msg_t;
+    if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     m->flags = flags; m->type = m->open_type = type;
     if (stream) { m->streamed = true; m->si = *(const STREAM_INFO_ *)stream; }
     if (flags & F_RELEASE) m->release_prov = prov;

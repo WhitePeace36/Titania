@@ -18,6 +18,7 @@
 #include <string>
 #include <unordered_set>
 #include <vector>
+#include <new>
 
 namespace {
 
@@ -2522,7 +2523,9 @@ static WINAPI int tt_ASN1CEREncBeginBlk(ASN1encoding_t enc, ASN1blocktype_e eBlk
 {
     if (!valid_enc(enc) || !ppBlk || !tt_mem_writable(ppBlk, sizeof *ppBlk))
         return enc_fail(enc, ASN1_ERR_BADARGS_);
-    auto *blk = new CerBlock();
+    *ppBlk = nullptr;
+    auto *blk = new (std::nothrow) CerBlock();
+    if (!blk) return enc_fail(enc, ASN1_ERR_MEMORY_);
     blk->parent = enc;
     blk->type = eBlkType;
     blk->cur = nullptr;

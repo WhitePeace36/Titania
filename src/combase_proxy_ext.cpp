@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <new>
 
 /* ================================================================== 60 NDR Proxy Thunks */
 /*
@@ -622,7 +623,7 @@ static WINAPI HRESULT tt_GetHookInterface(void **ppHook)
     *ppHook = nullptr;
     if (!__atomic_load_n(&combase_proxy_ext::g_hook_ole_enabled, __ATOMIC_ACQUIRE))
         return E_NOINTERFACE;
-    combase_proxy_ext::HookOleObject *obj = new combase_proxy_ext::HookOleObject();
+    combase_proxy_ext::HookOleObject *obj = new (std::nothrow) combase_proxy_ext::HookOleObject();
     if (!obj) return E_OUTOFMEMORY;
     *ppHook = static_cast<combase_proxy_ext::IHookOleObject_ *>(obj);
     return S_OK;

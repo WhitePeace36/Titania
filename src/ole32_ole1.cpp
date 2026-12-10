@@ -18,6 +18,7 @@
 #include "com_moniker.h"
 #include <pthread.h>
 #include <string.h>
+#include <new>
 
 using namespace tt_stg;
 using namespace ttcom;
@@ -708,8 +709,8 @@ static WINAPI HRESULT tt_StgGetIFillLockBytesOnILockBytes(ILockBytes *lb, IFillL
     if (!out) return STG_E_INVALIDPOINTER_;
     *out = nullptr;
     if (!lb) return STG_E_INVALIDPOINTER_;
-    *out = new FillLockBytes(lb);
-    return S_OK;
+    *out = new (std::nothrow) FillLockBytes(lb);
+    return *out ? S_OK : (HRESULT)0x80030008 /* STG_E_INSUFFICIENTMEMORY */;
 }
 /* The file is created when missing. An existing one is never truncated: what it holds is the filled part, and
  * FillAppend continues behind it (Windows' handling of an existing file is not known; this one loses no data). */
@@ -723,11 +724,12 @@ static WINAPI HRESULT tt_StgGetIFillLockBytesOnFile(const WCHAR *name, IFillLock
     HANDLE f = api<cf_t>("kernel32", "CreateFileW")(name, 0xC0000000 /* GENERIC_READ | GENERIC_WRITE */, 3 /* share read+write */,
                                                     nullptr, 4 /* OPEN_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (f == (HANDLE)(intptr_t)-1) return FileLockBytes::last_error();
-    FileLockBytes *file = new FileLockBytes(f);
+    FileLockBytes *file = new (std::nothrow) FileLockBytes(f);
+    if (!file) { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(f); return (HRESULT)0x80030008 /* STG_E_INSUFFICIENTMEMORY */; }
     STATSTG st = {};
-    *out = new FillLockBytes(file, file->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 ? st.cbSize : 0);
+    *out = new (std::nothrow) FillLockBytes(file, file->Stat(&st, 1 /* STATFLAG_NONAME */) >= 0 ? st.cbSize : 0);
     file->Release();
-    return S_OK;
+    return *out ? S_OK : (HRESULT)0x80030008 /* STG_E_INSUFFICIENTMEMORY */;
 }
 /* the storage opens over the reading side; a header that is not filled in yet is E_PENDING, as any later read */
 static WINAPI HRESULT tt_StgOpenAsyncDocfileOnIFillLockBytes(tt::IUnknown *flb, DWORD mode, DWORD async_flags, IStorage **out)

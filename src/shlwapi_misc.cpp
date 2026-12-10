@@ -4,6 +4,7 @@
  * environment expansion wrappers, GetAcceptLanguages and IsInternetESCEnabled.
  */
 #include "shlwapi_int.h"
+#include <new>
 
 using namespace shl;
 using tt::IUnknown;
@@ -265,7 +266,8 @@ static WINAPI HRESULT tt_SHCreateThreadRef(LONG *count, IUnknown **out)
 {
     if (!count || !out) return E_INVALIDARG;
     *out = nullptr;
-    ThreadRef *r = new ThreadRef(count);
+    ThreadRef *r = new (std::nothrow) ThreadRef(count);
+    if (!r) return E_OUTOFMEMORY;
     *count = 1;
     *out = r;
     return S_OK;

@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <new>
 
 /* ------------------------------------------------------------------ secur32 */
 
@@ -1606,8 +1607,9 @@ static WINAPI BOOL tt_WTSSendMessageW(HANDLE srv, DWORD session, LPWSTR title, D
         *response = wait ? 32000 /* IDTIMEOUT */ : 32001 /* IDASYNC */;
         return TRUE;
     }
-    wts_msg *m = new wts_msg{ std::u16string((const char16_t *)title, title_len / 2), std::u16string((const char16_t *)msg, msg_len / 2),
+    wts_msg *m = new (std::nothrow) wts_msg{ std::u16string((const char16_t *)title, title_len / 2), std::u16string((const char16_t *)msg, msg_len / 2),
                               style, timeout ? (timeout > 0xFFFFFFFEu / 1000 ? 0xFFFFFFFEu : timeout * 1000) : 0xFFFFFFFFu };
+    if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (std::u16string *s : { &m->title, &m->text }) { size_t z = s->find(u'\0'); if (z != std::u16string::npos) s->resize(z); }
     if (wait) {
         int r = wts_show(*m);

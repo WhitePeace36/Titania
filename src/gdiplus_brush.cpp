@@ -7,6 +7,7 @@
  * Status codes follow Windows as Wine's tests record them (brush.c, pen.c, matrix.c, graphics.c, image.c).
  */
 #include "gdiplus_draw.h"
+#include <new>
 
 using namespace gp;
 
@@ -307,14 +308,15 @@ static WINAPI GpStatus tt_GdipGetPenCompoundArray(GpPen *p, REAL *a, INT n)
 }
 /* PenType: the brush types (SolidColor 0 .. LinearGradient 4) */
 static WINAPI GpStatus tt_GdipGetPenFillType(GpPen *p, INT *t) { if (!p || !t) return InvalidParameter; *t = p->brush.type; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out) { if (!out) return InvalidParameter; *out = nullptr; if (!p) return InvalidParameter; *out = new GpBrush(p->brush); return Ok; }
+static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out) { if (!out) return InvalidParameter; *out = nullptr; if (!p) return InvalidParameter; *out = new (std::nothrow) GpBrush(p->brush); return *out ? Ok : OutOfMemory; }
 
 /* ================================================================== matrices and coordinate spaces */
 static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt, GpMatrix **out)
 {
     if (!r || !pt || !out) return InvalidParameter;
     if (r->Width == 0 || r->Height == 0) { *out = nullptr; return OutOfMemory; }   /* no map from an empty rect */
-    GpMatrix *m = new GpMatrix();
+    GpMatrix *m = new (std::nothrow) GpMatrix();
+    if (!m) { *out = nullptr; return OutOfMemory; }
     m->m[0] = (pt[1].X - pt[0].X) / r->Width; m->m[1] = (pt[1].Y - pt[0].Y) / r->Width;
     m->m[2] = (pt[2].X - pt[0].X) / r->Height; m->m[3] = (pt[2].Y - pt[0].Y) / r->Height;
     m->m[4] = pt[0].X - r->X * m->m[0] - r->Y * m->m[2];

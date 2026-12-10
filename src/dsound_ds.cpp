@@ -1,5 +1,6 @@
 /* dsound_ds.cpp: IDirectSoundNotify, IDirectSound3DBuffer/3DListener, IDirectSound8, enumeration (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include <new>
 
 namespace tt_ds {
 
@@ -218,7 +219,8 @@ HRESULT WINAPI DSound::Initialize(const GUID *guid)
     GUID g;
     HRESULT hr = find_endpoint(0 /* eRender */, guid, &mm, &g);
     if (hr != DS_OK_) return hr;
-    Device *d = new Device();
+    Device *d = new (std::nothrow) Device();
+    if (!d) { if (mm) mm->Release(); return DSERR_OUTOFMEMORY; }
     d->ds8 = ds8;
     d->guid = g;
     WAVEFORMATEX pf = { 1, 2, 22050, 22050 * 2, 2, 8, 0 };   /* Windows' initial primary format: 22.05 kHz 8-bit stereo */
@@ -263,7 +265,8 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
         if (desc->lpwfxFormat || (fl & DSBCAPS_CTRLFX)) return DSERR_INVALIDPARAM;
         tt::ScopedLock l(dev->lock);
         if (!dev->primary) {
-            Buffer *p = new Buffer(dev, true);
+            Buffer *p = new (std::nothrow) Buffer(dev, true);
+            if (!p) return DSERR_OUTOFMEMORY;
             p->ref_ = 0; p->ifaces_ = 0;
             p->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
             Fmt pf;
@@ -298,8 +301,11 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
     DWORD len = (desc->dwBufferBytes + f.block - 1) / f.block * f.block;
     BYTE *mem = (BYTE *)calloc(1, len);
     if (!mem) return DSERR_OUTOFMEMORY;
-    Buffer *b = new Buffer(dev, false);
-    b->data = new Shared();
+    Shared *sh = new (std::nothrow) Shared();
+    if (!sh) { free(mem); return DSERR_OUTOFMEMORY; }
+    Buffer *b = new (std::nothrow) Buffer(dev, false);
+    if (!b) { delete sh; free(mem); return DSERR_OUTOFMEMORY; }
+    b->data = sh;
     b->data->mem = mem;
     b->data->len = len;
     b->flags = fl;
@@ -326,7 +332,8 @@ HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoun
     for (Buffer *b : dev->buffers) if (static_cast<IDirectSoundBuffer *>(b) == src) s = b;
     if (!s) return DSERR_INVALIDCALL;   /* the primary buffer, or a buffer of another device */
     if (s->flags & DSBCAPS_CTRLFX) return DSERR_INVALIDCALL;
-    Buffer *b = new Buffer(dev, false);
+    Buffer *b = new (std::nothrow) Buffer(dev, false);
+    if (!b) return DSERR_OUTOFMEMORY;
     b->data = s->data;
     __atomic_add_fetch(&s->data->refs, 1, __ATOMIC_ACQ_REL);
     b->flags = s->flags;

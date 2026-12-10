@@ -19,6 +19,7 @@
 #include "com.h"
 #include <pthread.h>
 #include <vector>
+#include <new>
 
 namespace {
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -416,7 +417,8 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if ((what & 0xF) != 0 /* SVGIO_BACKGROUND */) return E_NOTIMPL;
-        FolderView *v = new FolderView();
+        FolderView *v = new (std::nothrow) FolderView();
+        if (!v) return E_OUTOFMEMORY;
         HRESULT hr = v->QueryInterface(iid, out);
         v->Release();
         return hr;
@@ -438,7 +440,7 @@ public:
     HRESULT WINAPI GetViewStateStream(DWORD, void **s) override { if (s) *s = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetControlWindow(UINT, HWND *h) override { if (h) *h = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI SendControlMsg(UINT, UINT, WPARAM, LPARAM, LRESULT *r) override { if (r) *r = 0; return E_NOTIMPL; }
-    HRESULT WINAPI QueryActiveShellView(IShellView_ **out) override { if (!out) return E_POINTER; *out = new ShellView(); return S_OK; }
+    HRESULT WINAPI QueryActiveShellView(IShellView_ **out) override { if (!out) return E_POINTER; *out = new (std::nothrow) ShellView(); return *out ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI OnViewWindowActive(IShellView_ *) override { return S_OK; }
     HRESULT WINAPI SetToolbarItems(void *, UINT, UINT) override { return E_NOTIMPL; }
 };
@@ -762,7 +764,8 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
-        ShellWindows *w = new ShellWindows();
+        ShellWindows *w = new (std::nothrow) ShellWindows();
+        if (!w) return E_OUTOFMEMORY;
         HRESULT hr = w->QueryInterface(iid, out);
         w->Release();
         return hr;

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <mutex>
 #include <string>
+#include <new>
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) (((HRESULT)(hr)) >= 0)
@@ -598,11 +599,12 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
             cloned = stream;
             cloned->AddRef();
         }
-        auto *wrapped = new RasWithContentTypeObj(cloned, content_type);
+        auto *wrapped = new (std::nothrow) RasWithContentTypeObj(cloned, content_type);
         cloned->Release();
-        *op = new CompletedOpenReadOp(wrapped);
+        if (!wrapped) return E_OUTOFMEMORY;
+        *op = new (std::nothrow) CompletedOpenReadOp(wrapped);
         wrapped->Release();
-        return S_OK;
+        return *op ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -648,9 +650,9 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
         hr = create_ras(stm, 0 /* BSOS_DEFAULT */, &IID_IRandomAccessStream, (void **)&inner_ras);
         stm->Release();
         if (FAILED(hr) || !inner_ras) return FAILED(hr) ? hr : E_OUTOFMEMORY;
-        *out = new InMemoryRasObj(inner_ras);
+        *out = new (std::nothrow) InMemoryRasObj(inner_ras);
         inner_ras->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 

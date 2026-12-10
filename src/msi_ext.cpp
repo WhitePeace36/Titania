@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <new>
 
 using namespace msi;
 
@@ -1317,7 +1318,8 @@ static WINAPI UINT tt_MsiEnableUIPreview(DWORD hdb, DWORD *ph_preview)
     *ph_preview = 0;
     Ptr<Database> db = get_obj<Database>(hdb, O_DB);
     if (!db) return ERROR_INVALID_HANDLE;
-    Ptr<Preview> pv(new Preview());
+    Ptr<Preview> pv(new (std::nothrow) Preview());
+    if (!pv) return 14 /* ERROR_OUTOFMEMORY */;
     pv->db = db;
     *ph_preview = handle_new(pv.get());
     return ERROR_SUCCESS;

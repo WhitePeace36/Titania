@@ -8,6 +8,7 @@
 #include "istream.h"
 #include <pthread.h>
 #include <map>
+#include <new>
 
 namespace tt_git {
 struct IGlobalInterfaceTable : tt::IUnknown {
@@ -53,11 +54,19 @@ public:
         if (hr < 0) return hr;
         hr = ole32<marshal_t>("CoMarshalInterface")(s, iid, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
         if (hr < 0) { s->Release(); return hr; }
-        tt::ScopedLock l(lock);
-        if (!entries) entries = new std::map<DWORD, IStream_ *>;
-        *cookie = next_cookie++;
-        (*entries)[*cookie] = s;
-        return S_OK;
+        {
+            tt::ScopedLock l(lock);
+            if (!entries) entries = new (std::nothrow) std::map<DWORD, IStream_ *>;
+            if (entries) {
+                *cookie = next_cookie++;
+                (*entries)[*cookie] = s;
+                return S_OK;
+            }
+        }
+        s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        ole32<release_data_t>("CoReleaseMarshalData")(s);
+        s->Release();
+        return E_OUTOFMEMORY;
     }
     HRESULT WINAPI RevokeInterfaceFromGlobal(DWORD cookie) override
     {

@@ -20,6 +20,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <new>
 
 /* ================================================================== 1. winsta.dll */
 
@@ -1294,7 +1295,9 @@ static WINAPI HRESULT vss_load_snapshot_set_desc(const WCHAR *wszXML, void **ppD
 static WINAPI HRESULT tt_CreateVssBackupComponentsInternal(void **ppBackup)
 {
     if (!ppBackup || !tt_mem_writable(ppBackup, sizeof(*ppBackup))) return E_POINTER;
-    auto *obj = new VssBackupComponentsImpl();
+    *ppBackup = nullptr;
+    auto *obj = new (std::nothrow) VssBackupComponentsImpl();
+    if (!obj) return E_OUTOFMEMORY;
     *ppBackup = static_cast<IVssBackupComponents_ *>(obj);
     return S_OK;
 }
@@ -1920,7 +1923,8 @@ static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR
     fclose(f);
     if (!valid) return 1392 /* ERROR_FILE_CORRUPT */;
 
-    auto *obj = new VirtDiskObj();
+    auto *obj = new (std::nothrow) VirtDiskObj();
+    if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
     obj->type = *vtype;
     obj->win_path = (const char16_t *)path;
     obj->attached = false;

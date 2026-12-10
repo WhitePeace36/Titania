@@ -19,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <vector>
+#include <new>
 
 namespace tt_acm {
 
@@ -559,7 +560,8 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
     if (Drv *by = drv_for(k, s.tag, d.tag); !drv && by && by->disabled) return ACMERR_NOTPOSSIBLE;   /* bug: disabled drivers still converted */
     if (filter || (flags & OPEN_ASYNC)) return ACMERR_NOTPOSSIBLE;   /* the built-in drivers are synchronous, without filters */
     if (flags & OPEN_QUERY) return MMSYSERR_NOERROR;
-    Stream *st = new Stream;
+    Stream *st = new (std::nothrow) Stream;
+    if (!st) return MMSYSERR_NOMEM;
     st->src = s; st->dst = d; st->kind = k; st->drvh = had;
     { std::lock_guard<std::mutex> l(lock); streams.insert(st); }
     *phas = (HANDLE)st;
@@ -967,7 +969,8 @@ static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
     if (!d) return MMSYSERR_INVALHANDLE;
     if (flags) return MMSYSERR_INVALFLAG;
     if (d->disabled) return MMSYSERR_NOTENABLED_;
-    OpenDrv *o = new OpenDrv;
+    OpenDrv *o = new (std::nothrow) OpenDrv;
+    if (!o) return MMSYSERR_NOMEM;
     o->drv = d;
     { std::lock_guard<std::mutex> l(lock); open_drvs.insert(o); }
     *phad = (HANDLE)o;

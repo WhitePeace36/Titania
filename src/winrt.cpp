@@ -6,6 +6,7 @@
 #include "winrt.h"
 #include <string>
 #include <vector>
+#include <new>
 
 namespace {
 tt_winrt_class *classes;
@@ -126,7 +127,10 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     tt::ScopedLock l(reg_lock);
-    if (!registered) registered = new std::vector<reg_factory>;
+    if (!registered) {
+        registered = new (std::nothrow) std::vector<reg_factory>;
+        if (!registered) return E_OUTOFMEMORY;
+    }
     for (uint32_t i = 0; i < n; i++) {
         std::u16string name = hstring_u16(ids[i]);
         for (auto &r : *registered) if (r.name == name) return (HRESULT)0x800401FC;   /* CO_E_OBJISREG: already registered */
@@ -309,7 +313,8 @@ static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
         ((tt::IUnknown *)ei)->Release();
         return S_OK;
     }
-    RestrictedError *w = new RestrictedError();
+    RestrictedError *w = new (std::nothrow) RestrictedError();
+    if (!w) return E_OUTOFMEMORY;
     e->AddRef(); w->app = e;
     set_error_slot(static_cast<IErrorInfo_ *>(w));
     w->Release();
@@ -369,12 +374,18 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
     if (apt < 0) return (HRESULT)0x800401F0;
     void *c = new_cookie();
     cb->AddRef();
-    tt::ScopedLock l(reg_lock);
-    if (!shutdowns) shutdowns = new std::vector<shutdown_reg>;
-    shutdowns->push_back({ cb, apt, c });
-    *id = apartment_id(apt);
-    *cookie = c;
-    return S_OK;
+    {
+        tt::ScopedLock l(reg_lock);
+        if (!shutdowns) shutdowns = new (std::nothrow) std::vector<shutdown_reg>;
+        if (shutdowns) {
+            shutdowns->push_back({ cb, apt, c });
+            *id = apartment_id(apt);
+            *cookie = c;
+            return S_OK;
+        }
+    }
+    cb->Release();
+    return E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
 {
@@ -579,7 +590,10 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
     iid->d3 = (WORD)(((h[6] << 8 | h[7]) & 0x0FFF) | 0x5000);
     memcpy(iid->d4, h + 8, 8);
     iid->d4[0] = (unsigned char)((iid->d4[0] & 0x3F) | 0x80);
-    if (extra) *extra = (HANDLE) new ParamExtra{ sig };
+    if (extra) {
+        *extra = (HANDLE)new (std::nothrow) ParamExtra{ sig };
+        if (!*extra) return E_OUTOFMEMORY;
+    }
     return S_OK;
 }
 static WINAPI void tt_RoFreeParameterizedTypeExtra(HANDLE extra) { delete (ParamExtra *)extra; }

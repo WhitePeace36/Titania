@@ -37,6 +37,7 @@
 #include <unicode/ubrk.h>
 #include <unicode/ushape.h>
 #include "harfbuzz.h"
+#include <new>
 #ifdef TT_HAVE_HARFBUZZ
 #define USP_HB 1
 #endif
@@ -1971,7 +1972,8 @@ static WINAPI HRESULT tt_ScriptStringAnalyse(HDC hdc, const void *str, int n, in
 {
     if (!str || n <= 0 || !pssa) return E_INVALIDARG;
     if ((flags & SSA_GLYPHS) && !hdc) return E_PENDING_;
-    ssa_data *d = new ssa_data();
+    ssa_data *d = new (std::nothrow) ssa_data();
+    if (!d) { *pssa = nullptr; return E_OUTOFMEMORY; }
     d->hdc = hdc; d->flags = flags;
     if (flags & SSA_PASSWORD) {
         /* pString holds one character (the password character), shown cString times */

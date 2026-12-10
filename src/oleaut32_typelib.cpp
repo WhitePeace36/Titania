@@ -24,6 +24,7 @@
 #include <deque>
 #include <string>
 #include <vector>
+#include <new>
 
 namespace {
 template <class F> F fn(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -2106,7 +2107,8 @@ ULONG WINAPI StdDispInner::Release()
 static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITypeInfo *ti, tt::IUnknown **out)
 {
     if (!self || !ti || !out) { if (out) *out = nullptr; return E_INVALIDARG; }
-    StdDispatch *d = new StdDispatch(outer, self, ti);
+    StdDispatch *d = new (std::nothrow) StdDispatch(outer, self, ti);
+    if (!d) { *out = nullptr; return E_OUTOFMEMORY; }
     *out = &d->inner;
     return S_OK;
 }

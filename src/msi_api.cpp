@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <new>
 
 using namespace msi;
 
@@ -233,7 +234,8 @@ static WINAPI UINT tt_MsiViewGetColumnInfo(DWORD hv, int kind, DWORD *phrec)
         tt::ScopedLock l(v->db->lock);
         if (!sql_columns(v->db.get(), *v->q, names, types)) return E_FUNCTION_FAILED;
     }
-    Ptr<Record> r(new Record(names.size()));
+    Ptr<Record> r(new (std::nothrow) Record(names.size()));
+    if (!r) return 14 /* ERROR_OUTOFMEMORY */;
     for (size_t i = 0; i < names.size(); i++) r->f[i + 1] = Field::of(kind == 0 ? names[i] : types[i]);
     *phrec = handle_new(r.get());
     return ERROR_SUCCESS;
@@ -370,7 +372,8 @@ static WINAPI UINT tt_MsiDatabaseApplyTransformA(DWORD hdb, const char *path, in
 static WINAPI DWORD tt_MsiCreateRecord(UINT n)
 {
     if (n > 65535) return 0;
-    Ptr<Record> r(new Record(n));
+    Ptr<Record> r(new (std::nothrow) Record(n));
+    if (!r) return 0;
     return handle_new(r.get());
 }
 static WINAPI UINT tt_MsiRecordGetFieldCount(DWORD h)

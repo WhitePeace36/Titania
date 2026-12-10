@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <wctype.h>
 #include <algorithm>
+#include <new>
 
 static inline uint16_t le16(const BYTE *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static inline uint32_t le32(const BYTE *p) { return (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24); }
@@ -341,8 +342,8 @@ public:
             tt::ScopedLock l(lock);
             if (!init || i >= be->frames.size()) return WINCODEC_ERR_FRAMEMISSING;
         }
-        *f = new Frame(this, i);
-        return S_OK;
+        *f = new (std::nothrow) Frame(this, i);
+        return *f ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -507,7 +508,7 @@ HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
         }
         if (ok) { *o = wic_block_reader(this, *codec->container, std::move(blocks)); return S_OK; }
     }
-    if (*piid == IID_IWICDdsDecoder && be->is_dds()) { *o = new DdsDecoderTearoff(this); return S_OK; }
+    if (*piid == IID_IWICDdsDecoder && be->is_dds()) { *o = new (std::nothrow) DdsDecoderTearoff(this); return *o ? S_OK : E_OUTOFMEMORY; }
     return qi(*piid, o, { &IID_IWICBitmapDecoder });
 }
 HRESULT WINAPI Frame::QueryInterface(const GUID &iid, void **o)
@@ -519,7 +520,7 @@ HRESULT WINAPI Frame::QueryInterface(const GUID &iid, void **o)
         std::vector<IWICMetadataReader_ *> blocks;
         if (dec->be->frame_meta(index, blocks)) { *o = wic_block_reader(this, *dec->codec->container, std::move(blocks)); return S_OK; }
     }
-    if (*piid == IID_IWICDdsFrameDecode && dec->be->is_dds()) { *o = new DdsFrame(this); return S_OK; }
+    if (*piid == IID_IWICDdsFrameDecode && dec->be->is_dds()) { *o = new (std::nothrow) DdsFrame(this); return *o ? S_OK : E_OUTOFMEMORY; }
     return qi(*piid, o, { &IID_IWICBitmapFrameDecode, &IID_IWICBitmapSource });
 }
 }
@@ -1253,7 +1254,12 @@ public:
         if (has_global_pal) { fr->pal = global_pal; fr->has_pal = true; }
         frames.push_back(fr);
         if (opts) wic_create_property_bag(kind->props, kind->nprops, opts);
-        *out = new FrameEncode(this, fr);
+        *out = new (std::nothrow) FrameEncode(this, fr);
+        if (!*out) {
+            frames.pop_back();
+            if (opts && *opts) { (*opts)->Release(); *opts = nullptr; }
+            return E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI Commit() override

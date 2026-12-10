@@ -49,6 +49,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#include <new>
 
 extern void tt_wl_idle_inhibit(bool on);
 extern bool tt_privilege_enabled(DWORD luid);
@@ -923,7 +924,10 @@ static WINAPI NTSTATUS tt_NtRegisterThreadTerminatePort(HANDLE port_h)
     times_fn times = (times_fn)tt_builtin_lookup("kernel32", "GetThreadTimes");
     if (!times || !times((HANDLE)(LONG_PTR)-2, &created, &ft[0], &ft[1], &ft[2])) created = 0;
     tt::ScopedLock l(g_term_lock);
-    if (!g_term_ports) g_term_ports = new std::unordered_map<uint64_t, term_entry>();
+    if (!g_term_ports) {
+        g_term_ports = new (std::nothrow) std::unordered_map<uint64_t, term_entry>();
+        if (!g_term_ports) return ST_NO_MEMORY;
+    }
     term_entry &e = (*g_term_ports)[tt_current()->serial];
     e.created = created;
     e.ports.push_back(ch);
@@ -1388,7 +1392,8 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
     o->u.custom.kind = KIND_MAILSLOT;
-    o->u.custom.data = new mailslot_state{ std::move(name), max_msg_size, to, {}, {} };
+    o->u.custom.data = new (std::nothrow) mailslot_state{ std::move(name), max_msg_size, to, {}, {} };
+    if (!o->u.custom.data) { tt_object_release(o); return ST_NO_MEMORY; }
     o->u.custom.destroy = mailslot_destroy;
     HANDLE h = tt_handle_alloc_access(o, access ? access : 0x00120089u);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }

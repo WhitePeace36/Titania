@@ -10,6 +10,7 @@
 #include <string.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <new>
 
 using namespace cr;
 
@@ -879,7 +880,8 @@ static WINAPI BOOL tt_I_CryptCreateLruCache(void *config, void **out)
     if (!config || !tt_mem_readable(config, sizeof(LRU_CONFIG_))) return fail(E_INVALIDARG_);
     LRU_CONFIG_ cfg{};
     memcpy(&cfg, config, sizeof cfg);
-    auto *c = new lru_cache();
+    auto *c = new (std::nothrow) lru_cache();
+    if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
     c->max_entries = cfg.cMaxEntries; /* 0 = unlimited */
     c->on_removal = cfg.pfnOnRemoval;
     {
@@ -897,7 +899,8 @@ static WINAPI BOOL tt_I_CryptCreateLruEntry(void *hCache, const BLOB *pIdentifie
     if (!hCache) return fail(E_INVALIDARG_);
     std::vector<BYTE> key;
     if (!lru_extract_key(pIdentifier, key)) return fail(E_INVALIDARG_);
-    auto *e = new lru_entry();
+    auto *e = new (std::nothrow) lru_entry();
+    if (!e) return fail(ERROR_NOT_ENOUGH_MEMORY);
     e->key = std::move(key);
     e->key_blob.cbData = (DWORD)e->key.size();
     e->key_blob.pbData = e->key.empty() ? nullptr : e->key.data();
@@ -1428,7 +1431,8 @@ static WINAPI BOOL tt_CryptCreateAsyncHandle(DWORD dwFlags, void **phAsync)
 {
     (void)dwFlags;
     if (!phAsync || !tt_mem_writable(phAsync, sizeof(void *))) return fail(E_INVALIDARG_);
-    auto *h = new crypt_async_handle();
+    auto *h = new (std::nothrow) crypt_async_handle();
+    if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
     {
         tt::ScopedLock lk(g_async_lock);
         g_async_handles.push_back(h);

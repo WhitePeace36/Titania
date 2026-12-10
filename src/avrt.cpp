@@ -25,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
+#include <new>
 
 namespace {
 
@@ -490,7 +491,8 @@ static WINAPI BOOL tt_AvRtJoinThreadOrderingGroup(HANDLE * ctx, GUID *id, BOOL b
     DWORD tid = (DWORD)gettid_();
     for (OrderCtx *c : g->members)   /* a thread joins a group once (its parent cannot join it either) */
         if (c->tid == tid) { tt_set_last_error(ERROR_ALREADY_EXISTS); return FALSE; }
-    OrderCtx *c = new OrderCtx{ g, before ? 0 : 2, tid };
+    OrderCtx *c = new (std::nothrow) OrderCtx{ g, before ? 0 : 2, tid };
+    if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     c->joined = g->phase <= c->role ? g->k : g->k + 1;   /* its phase of this cycle has not passed yet: from this one */
     c->since = mono_ns();
     g->members.push_back(c);

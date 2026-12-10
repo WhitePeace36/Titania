@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string>
 #include <vector>
+#include <new>
 
 using namespace ttwmi;
 
@@ -592,7 +593,10 @@ public:
             HRESULT hr = copy_out_u16(sc, cls_len, cls);
             if (FAILED(hr)) return hr;
         }
-        if (keys) *keys = new PathKeyList(this, (int)idx);
+        if (keys) {
+            *keys = new (std::nothrow) PathKeyList(this, (int)idx);
+            if (!*keys) return WBEM_E_OUT_OF_MEMORY;
+        }
         return S_OK;
     }
 
@@ -645,8 +649,8 @@ public:
     HRESULT WINAPI GetKeyList(IWbemPathKeyList **out) override
     {
         if (!out) return WBEM_E_INVALID_PARAMETER;
-        *out = new PathKeyList(this, -1);
-        return S_OK;
+        *out = new (std::nothrow) PathKeyList(this, -1);
+        return *out ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
 
     HRESULT WINAPI CreateClassPart(LONG flags, LPCWSTR name) override
