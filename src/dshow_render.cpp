@@ -697,14 +697,14 @@ public:
     }
     void present()
     {
-        IDirect3DSurface9_ *surf = nullptr;
+        IDirect3DSurface9_ *surf = nullptr, *old_staging = nullptr;
         {
             tt::ScopedLock p(present_lock_);
             DWORD n = surfaces_;
             if (!alloc9_ || !n || !dev_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
             DWORD idx = next_surface_++ % n;
             if (alloc9_->GetSurface(alloc_id_, idx, 0, &surf) < 0 || !surf) return;
-            upload(surf);
+            old_staging = upload(surf);
             VMR9PresentationInfo pi = {};
             pi.dwFlags = 1 /* VMR9Sample_SyncPoint */ | 8 /* VMR9Sample_TimeValid */;
             pi.lpSurf = surf;
@@ -716,6 +716,7 @@ public:
             }
             if (presenter_) presenter_->PresentImage(alloc_id_, &pi);
         }
+        if (old_staging) old_staging->Release();
         surf->Release();
     }
     static void copy_rows(BYTE *dst, INT pitch, const uint8_t *src, LONG w, LONG h, bool opaque)
@@ -727,24 +728,24 @@ public:
             else memcpy(d, s, (size_t)w * 4);
         }
     }
-    void upload(IDirect3DSurface9_ *surf)
+    IDirect3DSurface9_ *upload(IDirect3DSurface9_ *surf)
     {
         D3DSURFACE_DESC_ d = {};
-        if (surf->GetDesc(&d) < 0) return;
-        if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) return;
+        if (surf->GetDesc(&d) < 0) return nullptr;
+        if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) return nullptr;
         IDirect3DSurface9_ *old_staging = nullptr;
         {
             tt::ScopedLock l(frame_lock_);
-            if (frame_.empty()) return;
+            if (frame_.empty()) return nullptr;
             LONG w = (LONG)d.Width < w_ ? (LONG)d.Width : w_, h = (LONG)d.Height < h_ ? (LONG)d.Height : h_;
             D3DLOCKED_RECT_ lr;
             /* lockable surfaces directly; render targets and textures in the default pool through a staging surface */
             if (d.Pool != D3DPOOL_DEFAULT && surf->LockRect(&lr, nullptr, 0) >= 0) {
                 copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
                 surf->UnlockRect();
-                return;
+                return nullptr;
             }
-            if (!dev_) return;
+            if (!dev_) return nullptr;
             if (staging_) {
                 D3DSURFACE_DESC_ sd = {};
                 staging_->GetDesc(&sd);
@@ -761,7 +762,7 @@ public:
                 }
             }
         }
-        if (old_staging) old_staging->Release();
+        return old_staging;
     }
     bool connected_() { return in_->connected(); }
     static constexpr GUID IID_IVMRImagePresenter9_ = { 0x69188c61, 0x12a3, 0x40f0, { 0x8f, 0xfc, 0x34, 0x2e, 0x7b, 0x43, 0x3f, 0xd7 } };

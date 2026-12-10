@@ -5314,7 +5314,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             }
             WS_READ_OPTION ropt = WS_READ_REQUIRED_VALUE;
             ULONG fsz = ws_type_size(f->type, f->typeDescription);
-            if (f->options & WS_FIELD_POINTER) {
+            if ((f->options & WS_FIELD_POINTER) || f->type == WS_WSZ_TYPE) {
                 ropt = (f->options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_POINTER : WS_READ_REQUIRED_POINTER;
                 fsz = sizeof(void *);
             } else if (f->options & WS_FIELD_NILLABLE) {
@@ -5595,7 +5595,10 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
                     if (!field_in_bounds(ud->size, uf->field.offset, fsz)) return E_INVALIDARG;
                     memcpy((BYTE *)dst + ud->enumOffset, &uf->value, sizeof(int));
                     WS_ELEMENT_DESCRIPTION ed{ uf->field.localName, uf->field.ns, uf->field.type, uf->field.typeDescription };
-                    WS_READ_OPTION ropt = (uf->field.options & WS_FIELD_POINTER) ? WS_READ_REQUIRED_POINTER : WS_READ_REQUIRED_VALUE;
+                    bool isPtr = ((uf->field.options & WS_FIELD_POINTER) != 0) || uf->field.type == WS_WSZ_TYPE;
+                    WS_READ_OPTION ropt = isPtr
+                        ? ((uf->field.options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_POINTER : WS_READ_REQUIRED_POINTER)
+                        : ((uf->field.options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_VALUE : WS_READ_REQUIRED_VALUE);
                     return read_element_internal(reader, &ed, ropt, heap, (BYTE *)dst + uf->field.offset, fsz, error, recDepth + 1);
                 }
             }
@@ -5940,7 +5943,7 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
             hr = WsReadStartElement(reader, error);
             if (FAILED(hr)) return hr;
         }
-        if (isPtrOpt) {
+        if (isPtrOpt && type != WS_WSZ_TYPE) {
             void *alloc = heap_alloc_zero(heap, innerSize ? innerSize : 1);
             if (!alloc) return WS_E_QUOTA_EXCEEDED;
             hr = read_content_value(reader, type, typeDesc, heap, alloc, innerSize, error, recDepth);
@@ -5953,7 +5956,7 @@ static HRESULT xml_read_type_internal_depth(WS_XML_READER *reader, WS_TYPE_MAPPI
         return hr;
     }
 
-    if (isPtrOpt) {
+    if (isPtrOpt && type != WS_WSZ_TYPE) {
         void *alloc = heap_alloc_zero(heap, innerSize ? innerSize : 1);
         if (!alloc) return WS_E_QUOTA_EXCEEDED;
         HRESULT hr = read_content_value(reader, type, typeDesc, heap, alloc, innerSize, error, recDepth);

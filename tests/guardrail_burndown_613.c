@@ -320,6 +320,27 @@ static void test_webservices_wsz_repeating_and_union(void)
               out.tags[2] && wcscmp(out.tags[2], L"gamma") == 0,
               "repeating WS_WSZ_TYPE round-trip failed hr=0x%08lx count=%lu",
               (unsigned long)hr, (unsigned long)out.count);
+
+        /* 2a-nil. WS_WSZ_TYPE repeating with WS_FIELD_NILLABLE_ITEM (NULL + non-NULL slots) */
+        fTags.options = WS_FIELD_NILLABLE_ITEM;
+        WS_XML_BUFFER *nbuf = NULL;
+        CHECK(pCreateBuf(heap, NULL, 0, &nbuf, NULL) == S_OK, "WsCreateXmlBuffer (nillable repeating)");
+        CHECK(pSetOut(writer, nbuf, NULL, 0, NULL) == S_OK, "WsSetOutputToBuffer (nillable repeating)");
+        WCHAR *narr[3] = { s0, NULL, s2 };
+        TagList nin = { 3, narr };
+        hr = pWriteElem(writer, &ed, WS_WRITE_REQUIRED_VALUE, &nin, sizeof nin, NULL);
+        CHECK(hr == S_OK, "WsWriteElement nillable repeating WS_WSZ_TYPE failed hr=0x%08lx", (unsigned long)hr);
+
+        CHECK(pSetIn(reader, nbuf, NULL, 0, NULL) == S_OK, "WsSetInputToBuffer (nillable repeating)");
+        TagList nout;
+        memset(&nout, 0, sizeof nout);
+        hr = pReadElem(reader, &ed, WS_READ_REQUIRED_VALUE, heap, &nout, sizeof nout, NULL);
+        CHECK(hr == S_OK && nout.count == 3 && nout.tags != NULL &&
+              nout.tags[0] && wcscmp(nout.tags[0], L"alpha") == 0 &&
+              nout.tags[1] == NULL &&
+              nout.tags[2] && wcscmp(nout.tags[2], L"gamma") == 0,
+              "nillable repeating WS_WSZ_TYPE round-trip failed hr=0x%08lx count=%lu",
+              (unsigned long)hr, (unsigned long)nout.count);
     }
 
     /* 2b. WS_WSZ_TYPE in WS_UNION_TYPE */

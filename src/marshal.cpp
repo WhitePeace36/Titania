@@ -703,9 +703,11 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::I
     if (!size) return E_POINTER;
     *size = 0;
     if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
+    GUID local_iid;
+    memcpy(&local_iid, iid, sizeof(local_iid));
     IMarshal_ *m = marshaller_for(unk);
     DWORD n = 0;
-    HRESULT hr = m->GetMarshalSizeMax(*iid, unk, ctx, pvctx, flags, &n);
+    HRESULT hr = m->GetMarshalSizeMax(local_iid, unk, ctx, pvctx, flags, &n);
     m->Release();
     if (hr >= 0) {
         if (n > 0xFFFFFFFFu - (DWORD)sizeof(ObjrefCustom)) return E_OUTOFMEMORY;
@@ -716,16 +718,18 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::I
 static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
 {
     if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
+    GUID local_iid;
+    memcpy(&local_iid, iid, sizeof(local_iid));
     tt::IUnknown *probe = nullptr;
-    HRESULT hr = unk->QueryInterface(*iid, (void **)&probe);   /* E_NOINTERFACE before anything is written */
+    HRESULT hr = unk->QueryInterface(local_iid, (void **)&probe);   /* E_NOINTERFACE before anything is written */
     if (hr < 0) return hr;
     probe->Release();
     IMarshal_ *m = marshaller_for(unk);
-    ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, *iid, {}, 0, 0 };
-    hr = m->GetUnmarshalClass(*iid, unk, ctx, pvctx, flags, &h.clsid);
+    ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, local_iid, {}, 0, 0 };
+    hr = m->GetUnmarshalClass(local_iid, unk, ctx, pvctx, flags, &h.clsid);
     uint64_t start = tell(st);
     if (hr >= 0) hr = write_all(st, &h, sizeof h);
-    if (hr >= 0) hr = m->MarshalInterface(st, *iid, unk, ctx, pvctx, flags);
+    if (hr >= 0) hr = m->MarshalInterface(st, local_iid, unk, ctx, pvctx, flags);
     m->Release();
     if (hr < 0) return hr;
     uint64_t end = tell(st);
@@ -740,6 +744,8 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, voi
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    GUID local_iid;
+    memcpy(&local_iid, iid, sizeof(local_iid));
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     ObjrefCustom h;
     HRESULT hr = read_header(st, &h);
@@ -749,7 +755,7 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, voi
     hr = unmarshaller(h.clsid, &m);
     if (hr < 0) return hr;
     static const GUID null = {};
-    hr = m->UnmarshalInterface(st, *iid == null ? h.iid : *iid, out);   /* IID_NULL: the marshalled interface */
+    hr = m->UnmarshalInterface(st, local_iid == null ? h.iid : local_iid, out);   /* IID_NULL: the marshalled interface */
     m->Release();
     if (h.size <= UINT64_MAX - data) st->Seek((int64_t)(data + h.size), 0, nullptr);
     return hr;
@@ -837,24 +843,29 @@ bool parse_guid(const WCHAR *s, GUID *g)
 static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
 {
     if (!iid || !clsid || !tt_mem_readable(iid, sizeof(GUID)) || !tt_mem_readable(clsid, sizeof(GUID))) return E_INVALIDARG;
+    GUID local_iid, local_clsid;
+    memcpy(&local_iid, iid, sizeof(local_iid));
+    memcpy(&local_clsid, clsid, sizeof(local_clsid));
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     tt::ScopedLock l(ps_lock);
-    for (auto &p : ps_registered) if (p.first == *iid) { p.second = *clsid; return S_OK; }
-    ps_registered.push_back({ *iid, *clsid });
+    for (auto &p : ps_registered) if (p.first == local_iid) { p.second = local_clsid; return S_OK; }
+    ps_registered.push_back({ local_iid, local_clsid });
     return S_OK;
 }
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
 {
     if (!clsid || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    GUID local_iid;
+    memcpy(&local_iid, iid, sizeof(local_iid));
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     {
         tt::ScopedLock l(ps_lock);
-        for (auto &p : ps_registered) if (p.first == *iid) { *clsid = p.second; return S_OK; }
+        for (auto &p : ps_registered) if (p.first == local_iid) { *clsid = p.second; return S_OK; }
     }
-    if (tt_sxs_com_proxy(*iid, clsid)) return S_OK;
+    if (tt_sxs_com_proxy(local_iid, clsid)) return S_OK;
     char path[96];
-    snprintf(path, sizeof path, "Interface\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\ProxyStubClsid32", iid->d1, iid->d2, iid->d3,
-             iid->d4[0], iid->d4[1], iid->d4[2], iid->d4[3], iid->d4[4], iid->d4[5], iid->d4[6], iid->d4[7]);
+    snprintf(path, sizeof path, "Interface\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\ProxyStubClsid32", local_iid.d1, local_iid.d2, local_iid.d3,
+             local_iid.d4[0], local_iid.d4[1], local_iid.d4[2], local_iid.d4[3], local_iid.d4[4], local_iid.d4[5], local_iid.d4[6], local_iid.d4[7]);
     WCHAR wpath[96], value[64];
     tt_utf8_to_utf16(path, -1, wpath, 96);
     typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
@@ -862,7 +873,7 @@ static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
     DWORD size = sizeof value;
     if (!getv || getv((HANDLE)(LONG_PTR)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, wpath, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, value, &size)
         || !parse_guid(value, clsid)) {
-        if (is_ole32_std_iid(*iid)) { *clsid = CLSID_PSFactoryBuffer_; return S_OK; }
+        if (is_ole32_std_iid(local_iid)) { *clsid = CLSID_PSFactoryBuffer_; return S_OK; }
         return REGDB_E_IIDNOTREG;
     }
     return S_OK;
