@@ -579,13 +579,17 @@ struct xwatch { int fd; tt_sent *reply; pid_t pid; };
 static std::vector<xwatch> *xwatches;
 static pthread_mutex_t xwatch_lock = PTHREAD_MUTEX_INITIALIZER;
 static int xwatch_efd = -1;
-void tt_user32::destroy_on_thread(tt_thread *t, HWND h)
+bool tt_user32::xc_notify(tt_thread *t, HWND h, UINT op, WPARAM w, LPARAM l, uint64_t a0, uint64_t a1)
 {
+    if (!t) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
-    if (!s) return;
-    s->hwnd = h; s->msg = XC_DESTROY; s->kind = SENT_NOTIFY; s->run = xc_run;   /* as a parent's process asks */
-    queue_sent(t, s);
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    s->hwnd = h; s->msg = op; s->w = w; s->l = l; s->arg[0] = a0; s->arg[1] = a1;
+    s->kind = SENT_NOTIFY; s->run = xc_run;   /* as a parent's process asks */
+    if (!queue_sent(t, s)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    return true;
 }
+void tt_user32::destroy_on_thread(tt_thread *t, HWND h) { xc_notify(t, h, XC_DESTROY, 0, 0); }
 static void xparents_check(void)
 {
     std::vector<std::pair<tt_thread *, HWND>> orphans;

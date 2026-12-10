@@ -1248,9 +1248,14 @@ bool tt_caret_info(HWND *h, RECT *r, bool *visible);   /* stdctrls.cpp */
 struct GUITHREADINFO_ { DWORD cbSize, flags; HWND hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret; RECT rcCaret; };
 static bool thread_exists(DWORD tid)
 {
+    if (!tid) return false;
     pthread_mutex_lock(&tt_threads_lock);
     bool found = false;
-    for (tt_thread *t = tt_threads; t && !found; t = t->next) found = !t->finished && (DWORD)t->tid == tid;
+    for (tt_thread *t = tt_threads; t && !found; t = t->next) {
+        found = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == tid
+                && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)
+                && __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE) != &dead_queue;
+    }
     pthread_mutex_unlock(&tt_threads_lock);
     return found;
 }
@@ -1319,11 +1324,17 @@ void tt_user32::attach_thread_exit(DWORD tid)
     if (removed) __atomic_sub_fetch(&attach_count, removed, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&attach_lock);
 }
+void tt_user_attach_thread_exit(DWORD tid) { tt_user32::attach_thread_exit(tid); }
 static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
 {
-    if (from == to || !thread_exists(from) || !thread_exists(to)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!from || !to || from == to) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD lo = from < to ? from : to, hi = from < to ? to : from;
     pthread_mutex_lock(&attach_lock);
+    if (!thread_exists(from) || !thread_exists(to)) {
+        pthread_mutex_unlock(&attach_lock);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (attach) {
         bool inc = false;
         for (attach_edge &e : attach_edges) {

@@ -508,6 +508,7 @@ extern HWND wl_focus_hwnd;
 extern bool wl_focus_seen;
 bool xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0, uint64_t a1, LRESULT *res, bool async);
 void xchild_note(HWND parent, HWND child, bool add);
+bool xc_notify(tt_thread *t, HWND h, UINT op, WPARAM w, LPARAM l, uint64_t a0 = 0, uint64_t a1 = 0);
 void destroy_on_thread(tt_thread *t, HWND h);   /* t destroys its window when it next handles sent messages */
 void xchildren_of(HWND parent, std::vector<HWND> &out);
 void *xl_str(const void *s, bool to_uni);
@@ -781,7 +782,6 @@ static LRESULT translate(tt_window *w, UINT m, WPARAM wp, LPARAM lp, bool to_uni
     return call(m, wp, lp);
 }
 BOOL tt_user_get_beep(void);
-bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
 HWND tt_user_focus_window(void);
 
 /* Windows' stacking order: topmost top-level windows above the others, then the z-order key */

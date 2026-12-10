@@ -22,6 +22,7 @@
 #include <vector>
 #include <algorithm>
 
+extern HWND tt_user_focus_window(void);
 extern char **environ;
 template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
 
@@ -3649,15 +3650,13 @@ public:
         if (!is_self(varID)) { memcpy(pvarState, &v, sizeof v); return E_INVALIDARG_; }
         if (!tt_window_get(hwnd_)) { memcpy(pvarState, &v, sizeof v); return E_FAIL; }
         typedef BOOL (WINAPI *b_h_t)(HWND);
-        typedef HWND (WINAPI *gf_t)(void);
-        static void *s1_, *s2_, *s3_;
+        static void *s1_, *s2_;
         auto pVis = (b_h_t)tt_cached_builtin(&s1_, "user32", "IsWindowVisible");
         auto pEn = (b_h_t)tt_cached_builtin(&s2_, "user32", "IsWindowEnabled");
-        auto pFoc = (gf_t)tt_cached_builtin(&s3_, "user32", "GetFocus");
         LONG st = 0x00100000 /* STATE_SYSTEM_FOCUSABLE */;
         if (pVis && !pVis(hwnd_)) st |= 0x00008000 /* STATE_SYSTEM_INVISIBLE */;
         if (pEn && !pEn(hwnd_)) st |= 0x00000001 /* STATE_SYSTEM_UNAVAILABLE */;
-        if (pFoc && pFoc() == hwnd_) st |= 0x00000004 /* STATE_SYSTEM_FOCUSED */;
+        if (tt_user_focus_window() == hwnd_) st |= 0x00000004 /* STATE_SYSTEM_FOCUSED */;
         v.vt = VT_I4;
         v.lVal = st;
         memcpy(pvarState, &v, sizeof v);
@@ -3703,12 +3702,10 @@ public:
     {
         if (!pvarID || !tt_mem_writable(pvarID, sizeof *pvarID)) return E_POINTER;
         AccVar_ v = {};
-        typedef HWND (WINAPI *gf_t)(void);
         typedef BOOL (WINAPI *ic_t)(HWND, HWND);
-        static void *s1_, *s2_;
-        auto pFoc = (gf_t)tt_cached_builtin(&s1_, "user32", "GetFocus");
+        static void *s2_;
         auto pIsChild = (ic_t)tt_cached_builtin(&s2_, "user32", "IsChild");
-        HWND foc = pFoc ? pFoc() : nullptr;
+        HWND foc = tt_user_focus_window();
         if (foc == hwnd_) {
             v.vt = VT_I4;
             v.lVal = CHILDID_SELF_;

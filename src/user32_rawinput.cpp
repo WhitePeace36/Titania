@@ -330,7 +330,6 @@ void tt_user_thread_exit(tt_thread *t)
     if (t && t->tid) {
         DWORD owner = (DWORD)t->tid;
         __atomic_compare_exchange_n(&tt_block_input_owner_tid, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        attach_thread_exit((DWORD)t->tid);
     }
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
     windows_thread_exit(t);
@@ -341,6 +340,8 @@ void tt_user_thread_exit(tt_thread *t)
     desktop_thread_exit(t);
     hooks_thread_exit(t);
     reap_retired();
+    /* Remove attach edges after t->msgq becomes &dead_queue so no racing AttachThreadInput can insert a zombie edge */
+    struct attach_exit_guard { DWORD tid; ~attach_exit_guard() { if (tid) attach_thread_exit(tid); } } ag{ t ? (DWORD)t->tid : 0 };
     for (;;) {
         struct tt_msgq *q = __atomic_load_n(&t->msgq, __ATOMIC_ACQUIRE);
         if (q == &dead_queue) return;

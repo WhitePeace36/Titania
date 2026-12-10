@@ -842,13 +842,6 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     return was;
 }
 WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd) { return show_window(h, cmd, false, nullptr); }
-struct async_show_args { HWND h; int cmd; };
-static void async_show_cb(void *p)
-{
-    async_show_args *a = (async_show_args *)p;
-    if (tt_window_get(a->h)) tt_ShowWindow(a->h, a->cmd);
-    delete a;
-}
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 {
     tt_window *w = tt_window_get(h);
@@ -857,12 +850,7 @@ static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    if (w->thread && w->thread != tt_ensure_thread()) {
-        async_show_args *a = new (std::nothrow) async_show_args{ h, cmd };
-        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (!tt_post_thread_call(w->thread, async_show_cb, a)) { delete a; return FALSE; }
-        return TRUE;
-    }
+    if (w->thread && w->thread != tt_ensure_thread()) return xc_notify(w->thread, h, XC_SHOWWINDOW, (WPARAM)cmd, 0);
     return tt_ShowWindow(h, cmd);
 }
 /* another process's window (xwindow.cpp): what its owner says about it */

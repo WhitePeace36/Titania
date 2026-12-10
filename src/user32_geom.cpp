@@ -173,13 +173,6 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
     return TRUE;
 }
 
-struct async_swp_args { HWND h, after; int x, y, cx, cy; UINT flags; };
-static void async_swp_cb(void *p)
-{
-    async_swp_args *a = (async_swp_args *)p;
-    if (tt_window_get(a->h)) tt_SetWindowPos(a->h, a->after, a->x, a->y, a->cx, a->cy, a->flags);
-    delete a;
-}
 WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     tt_window *w = tt_window_get(h);
@@ -191,12 +184,9 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
                    (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32), &r, async)) return FALSE;
         return async ? TRUE : (BOOL)r;
     }
-    if ((flags & 0x4000 /* SWP_ASYNCWINDOWPOS */) && w->thread && w->thread != tt_ensure_thread()) {
-        async_swp_args *a = new (std::nothrow) async_swp_args{ h, after, x, y, cx, cy, flags & ~0x4000u };
-        if (!a) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-        if (!tt_post_thread_call(w->thread, async_swp_cb, a)) { delete a; return FALSE; }
-        return TRUE;
-    }
+    if ((flags & 0x4000 /* SWP_ASYNCWINDOWPOS */) && w->thread && w->thread != tt_ensure_thread())
+        return xc_notify(w->thread, h, XC_SETWINDOWPOS, (WPARAM)(intptr_t)after, (LPARAM)(flags & ~0x4000u),
+                         (uint32_t)x | ((uint64_t)(uint32_t)y << 32), (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32));
     RECT old = w->rect;
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
     call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
@@ -381,26 +371,43 @@ static WINAPI HWND tt_GetFocus(void)
 }
 WINAPI HWND tt_user32::tt_SetFocus(HWND h)
 {
-    tt_window *nw = h ? tt_window_get(h) : NULL;
-    if (h) {
-        if (nw) { if (!own_input_queue(nw)) return NULL; }
-        else if (!tt_xembed_owns_child(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (!h) {
+        for (;;) {
+            HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+            if (!o) return NULL;
+            tt_window *ow = tt_window_get(o);
+            bool mine = ow ? own_input_queue(ow) : tt_xembed_owns_child(o);
+            if (!mine) return NULL;
+            if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
+            if (__atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (!ow) tt_xembed_take_focus(o);
+                if (HWND oe = embed_root(ow)) tt_xembed_focus(oe, NULL, false);
+                if (ow) send_notify(o, WM_KILLFOCUS, 0, 0);
+                tt_imm_focus_changed(ow ? o : NULL, NULL);
+                return o;
+            }
+        }
     }
-    HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-    tt_window *ow = tt_window_get(o);
-    HWND ret = ow ? (own_input_queue(ow) ? o : NULL) : (o && tt_xembed_owns_child(o) ? o : NULL);
-    if (!h && !ret) return NULL;
-    if (o == h) return ret;
-    if (hooked(WH_CBT_) && (!h || nw) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)o)) return NULL;
+    tt_window *nw = tt_window_get(h);
+    if (nw) { if (!own_input_queue(nw)) return NULL; }
+    else if (!tt_xembed_owns_child(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    HWND cur = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    if (cur == h) return h;
+    if (hooked(WH_CBT_) && nw && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)cur)) return NULL;
     /* a window of another process embedded in ours: its process gives it the focus (the input of parent and
      * child threads is shared, as Windows attaches their queues); GetFocus here then returns it */
-    if (h && !nw && tt_xembed_owns_child(h)) {
+    if (!nw) {
         if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
-        __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE);
-        if (ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
+        HWND o = __atomic_exchange_n(&focus_hwnd, h, __ATOMIC_ACQ_REL);
+        tt_window *ow = tt_window_get(o);
+        HWND ret = ow ? (own_input_queue(ow) ? o : NULL) : (o && tt_xembed_owns_child(o) ? o : NULL);
+        if (o != h && ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
         return ret;
     }
-    __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE);
+    HWND o = __atomic_exchange_n(&focus_hwnd, h, __ATOMIC_ACQ_REL);
+    tt_window *ow = tt_window_get(o);
+    HWND ret = ow ? (own_input_queue(ow) ? o : NULL) : (o && tt_xembed_owns_child(o) ? o : NULL);
+    if (o == h) return ret;
     if (o && !ow) tt_xembed_take_focus(o);   /* a child of another process embedded here had it: it is told */
     {   /* a window under a child embedded in another process's window: that process routes the keys here */
         HWND oe = embed_root(ow), ne = embed_root(nw);
@@ -408,8 +415,8 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
         if (ne) tt_xembed_focus(ne, h, true);
     }
     if (ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
-    tt_imm_focus_changed(ow ? o : NULL, nw ? h : NULL);   /* WM_IME_SETCONTEXT, text input follows the focus */
-    if (nw) send_notify(h, WM_SETFOCUS, (WPARAM)o, 0);
+    tt_imm_focus_changed(ow ? o : NULL, h);   /* WM_IME_SETCONTEXT, text input follows the focus */
+    send_notify(h, WM_SETFOCUS, (WPARAM)o, 0);
     return ret;
 }
 /* the window losing the capture gets WM_CAPTURECHANGED (lParam: the new holder) */
@@ -438,9 +445,8 @@ static WINAPI HWND tt_SetCapture(HWND h)
     if (!h) return release_own_capture();
     tt_window *w = tt_window_get(h);
     if (!w || !own_input_queue(w)) return NULL;
-    HWND o = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
     HWND r = set_capture(h);
-    embed_capture_note(o);
+    embed_capture_note(r);
     return own_input_queue(tt_window_get(r)) ? r : NULL;
 }
 static WINAPI BOOL tt_ReleaseCapture(void)

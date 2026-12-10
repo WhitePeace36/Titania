@@ -307,7 +307,9 @@ int main(void)
     CHECK(InterlockedCompareExchange(&g_got_nohang, 0, 0) >= 1);
     CHECK(InterlockedCompareExchange(&g_got_igtask, 0, 0) == 0);
 
-    /* 4. Transitive AttachThreadInput + cleanup on thread exit */
+    /* 4. Transitive AttachThreadInput + cleanup on thread exit + tid=0 validation */
+    SetLastError(0);
+    CHECK(!AttachThreadInput(0, GetCurrentThreadId(), TRUE) && GetLastError() == ERROR_INVALID_PARAMETER);
     ShowWindow(hw, SW_SHOW);
     SetFocus(hw);
     struct trans_ctx mid, leaf;

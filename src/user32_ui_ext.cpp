@@ -349,7 +349,10 @@ LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM l
                     return 0;
                 }
             } else if (pSnm) {
-                pSnm(h, msg, wp, lp);
+                if (!pSnm(h, msg, wp, lp) && tt_get_last_error() == 1159 /* ERROR_MESSAGE_SYNC_ONLY */ && pSmt) {
+                    DWORD_PTR r = 0;
+                    pSmt(h, msg, wp, lp, 0x0002u /* SMTO_ABORTIFHUNG */, 500, &r);
+                }
             } else {
                 pPm(h, msg, wp, lp);
             }
