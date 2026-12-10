@@ -2359,7 +2359,7 @@ public:
     int mode = 1; /* AutomationElementMode_Full */
     IUIAutomationCondition_ *filter = nullptr;
 
-    ComCacheRequest() { filter = new ComBoolCondition(TRUE); }
+    explicit ComCacheRequest(IUIAutomationCondition_ *f) : filter(f) {}
     ~ComCacheRequest() { if (filter) filter->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2373,15 +2373,13 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        ComCacheRequest *c = new (std::nothrow) ComCacheRequest();
+        ComCacheRequest *c = new (std::nothrow) ComCacheRequest(filter);
         if (!c) return E_OUTOFMEMORY;
+        if (c->filter) c->filter->AddRef();
         c->props = props;
         c->patterns = patterns;
         c->scope = scope;
         c->mode = mode;
-        if (c->filter) c->filter->Release();
-        c->filter = filter;
-        if (c->filter) c->filter->AddRef();
         *out = c;
         return S_OK;
     }
@@ -2864,18 +2862,21 @@ class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation2
     DWORD conn_timeout_ = 2000;
     DWORD tx_timeout_ = 20000;
 
-    static void capture_com_element_root(IUIAutomationElement_ *el, UiaEventSub *sub)
+    static bool capture_com_element_root(IUIAutomationElement_ *el, UiaEventSub *sub)
     {
         UiaNode *n = acquire_node_from_com_element(el);
-        if (!n) return;
+        if (!n) return true;
         IRawElementProviderSimple_ *p = nullptr;
         bool disc = false;
         snapshot_node_provider(n, &p, &sub->root_hwnd, &disc);
+        bool ok = true;
         if (p) {
             sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
             p->Release();
+            if (!sub->root_prov_holder) ok = false;
         }
         n->Release();
+        return ok;
     }
     static bool sub_matches_element(const UiaEventSub *sub, HWND el_hwnd, IRawElementProviderSimple_ *el_prov)
     {
@@ -2995,8 +2996,13 @@ public:
     HRESULT WINAPI CreateCacheRequest(IUIAutomationCacheRequest_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new (std::nothrow) ComCacheRequest();
-        return *r ? S_OK : E_OUTOFMEMORY;
+        *r = nullptr;
+        IUIAutomationCondition_ *f = new (std::nothrow) ComBoolCondition(TRUE);
+        if (!f) return E_OUTOFMEMORY;
+        ComCacheRequest *c = new (std::nothrow) ComCacheRequest(f);
+        if (!c) { f->Release(); return E_OUTOFMEMORY; }
+        *r = c;
+        return S_OK;
     }
     HRESULT WINAPI CreateTrueCondition(IUIAutomationCondition_ **c) override
     {
@@ -3126,7 +3132,7 @@ public:
         sub->scope = scope;
         sub->com_ev_handler = handler;
         handler->AddRef();
-        capture_com_element_root(el, sub);
+        if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
         g_events[sub->handle] = sub;
@@ -3174,7 +3180,7 @@ public:
         if (cnt > 0) { sub->prop_ids.resize((size_t)cnt); memcpy(sub->prop_ids.data(), props, bytes); }
         sub->com_prop_handler = handler;
         handler->AddRef();
-        capture_com_element_root(el, sub);
+        if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
         g_events[sub->handle] = sub;
@@ -3238,7 +3244,7 @@ public:
         sub->scope = scope;
         sub->com_struct_handler = handler;
         handler->AddRef();
-        capture_com_element_root(el, sub);
+        if (!capture_com_element_root(el, sub)) { sub->release(); return E_OUTOFMEMORY; }
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
         g_events[sub->handle] = sub;

@@ -1714,7 +1714,7 @@ public:
 class FwServiceRestriction final : public tt::Com<FwServiceRestriction, INetFwServiceRestriction> {
     tt::ComPtr<FwRules> rules_;
 public:
-    FwServiceRestriction() : rules_(new FwRules(true)) {}
+    explicit FwServiceRestriction(FwRules *r) : rules_(r) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IDispatch_fw, &IID_INetFwServiceRestriction });
@@ -1879,8 +1879,13 @@ public:
     HRESULT WINAPI get_ServiceRestriction(INetFwServiceRestriction **out) override
     {
         if (!out) return E_POINTER;
-        *out = new (std::nothrow) FwServiceRestriction();
-        return *out ? S_OK : E_OUTOFMEMORY;
+        *out = nullptr;
+        FwRules *r = new (std::nothrow) FwRules(true);
+        if (!r) return E_OUTOFMEMORY;
+        auto *sr = new (std::nothrow) FwServiceRestriction(r);
+        if (!sr) { r->Release(); return E_OUTOFMEMORY; }
+        *out = sr;
+        return S_OK;
     }
     HRESULT WINAPI EnableRuleGroup(LONG bitmask, BSTR group, VARIANT_BOOL enable) override
     {
@@ -2847,11 +2852,17 @@ public:
             FwState &st = fw_state();
             std::lock_guard<std::mutex> g(st.lock);
             id = st.next_id++;
-            entry.reg_id = id;
+        }
+        auto *reg = new (std::nothrow) ProductRegistration(id);
+        if (!reg) return E_OUTOFMEMORY;
+        entry.reg_id = id;
+        {
+            FwState &st = fw_state();
+            std::lock_guard<std::mutex> g(st.lock);
             st.products.push_back(std::move(entry));
         }
-        *registration = new (std::nothrow) ProductRegistration(id);
-        return *registration ? S_OK : E_OUTOFMEMORY;
+        *registration = reg;
+        return S_OK;
     }
     HRESULT WINAPI Item(LONG index, INetFwProduct **product) override
     {
@@ -2963,6 +2974,7 @@ public:
     HRESULT WINAPI get__NewEnum(IUnknown **value) override
     {
         if (!value) return E_POINTER;
+        *value = nullptr;
         std::vector<StaticPortMappingData> snap = locked(lock_, [&] { return entries_; });
         std::vector<IDispatch *> items;
         for (const auto &e : snap) {
@@ -3020,6 +3032,8 @@ public:
         d.int_client.assign_bstr(client);
         d.enabled = (enabled != VARIANT_FALSE);
         d.description.assign_bstr(description);
+        auto *m = new (std::nothrow) StaticPortMapping(d);
+        if (!m) return E_OUTOFMEMORY;
         {
             std::lock_guard<std::mutex> g(lock_);
             bool replaced = false;
@@ -3028,8 +3042,8 @@ public:
             }
             if (!replaced) entries_.push_back(d);
         }
-        *mapping = new (std::nothrow) StaticPortMapping(d);
-        return *mapping ? S_OK : E_OUTOFMEMORY;
+        *mapping = m;
+        return S_OK;
     }
 };
 

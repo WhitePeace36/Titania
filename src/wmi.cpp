@@ -3033,6 +3033,7 @@ public:
                 if (!co) {
                     for (auto *p : batch) p->Release();
                     pos_ -= n;
+                    sink->Release();
                     return WBEM_E_OUT_OF_MEMORY;
                 }
                 batch.push_back(co);

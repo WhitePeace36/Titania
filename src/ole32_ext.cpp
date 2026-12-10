@@ -2135,9 +2135,17 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         return slot;
     }
 public:
-    DefaultHandler(const GUID &c, IClassFactory *cf) : clsid_(c), cache_(new DataCache(c)), cf_(cf)
+    DefaultHandler(const GUID &c, IClassFactory *cf, DataCache *cache) : clsid_(c), cache_(cache), cf_(cf)
     {
         if (cf_) cf_->AddRef();
+    }
+    static DefaultHandler *create(const GUID &c, IClassFactory *cf)
+    {
+        DataCache *dc = new (std::nothrow) DataCache(c);
+        if (!dc) return nullptr;
+        DefaultHandler *h = new (std::nothrow) DefaultHandler(c, cf, dc);
+        if (!h) { dc->Release(); return nullptr; }
+        return h;
     }
     ~DefaultHandler()
     {
@@ -3041,7 +3049,7 @@ static WINAPI HRESULT tt_OleCreateDefaultHandler(const GUID *clsid, tt::IUnknown
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
-    DefaultHandler *h = new (std::nothrow) DefaultHandler(*clsid, nullptr);
+    DefaultHandler *h = DefaultHandler::create(*clsid, nullptr);
     if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->QueryInterface(*iid, out);
     h->Release();
@@ -3055,7 +3063,7 @@ static WINAPI HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknow
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
-    DefaultHandler *h = new (std::nothrow) DefaultHandler(*clsid, cf);
+    DefaultHandler *h = DefaultHandler::create(*clsid, cf);
     if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->QueryInterface(*iid, out);
     h->Release();
@@ -3069,7 +3077,7 @@ static WINAPI HRESULT tt_OleCreateFromData(IDataObject_ *src, const GUID *iid, D
     *out = nullptr;
     if (!src || !iid || !stg) return E_INVALIDARG;
     /* Try static handler backed by DataCache populated from src */
-    DefaultHandler *h = new (std::nothrow) DefaultHandler(CLSID_NULL_e, nullptr);
+    DefaultHandler *h = DefaultHandler::create(CLSID_NULL_e, nullptr);
     if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->InitNew(stg);
     if (hr >= 0 && site) h->SetClientSite(site);
@@ -3101,7 +3109,7 @@ static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD rend
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!mk || !iid || !stg) return E_INVALIDARG;
-    DefaultHandler *h = new (std::nothrow) DefaultHandler(CLSID_NULL_e, nullptr);
+    DefaultHandler *h = DefaultHandler::create(CLSID_NULL_e, nullptr);
     if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->InitNew(stg);
     if (hr >= 0 && site) h->SetClientSite(site);
