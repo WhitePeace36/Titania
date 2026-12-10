@@ -313,6 +313,7 @@ src/shcore_ext.cpp      ^(shlwapi|dpi|p3_shell_443|export_parity|builtin)\b
 src/url_dll.cpp         ^(p3_shell_443|export_parity|builtin)\b
 tests/p3_shell_443.c    ^p3_shell_443\b
 src/shell32_folder.cpp  ^(shellns_590|p3_shell32_444|filedlg|shelllink|shelldefaults|export_parity|builtin)\b
+src/shell32_menu.cpp    ^(shellns_590|p3_shell32_444|oledrag|clipboard|export_parity|builtin)\b
 src/shell32_ns.h        ^(shellns_590|p3_shell32_444|filedlg|shelllink|shelldefaults)\b
 tests/shellns_590.c     ^shellns_590\b
 src/shell32_pidl.cpp    ^(shellns_590|eat_sparse_p2_469|p3_shell32_444|filedlg|shelllink|shfileop|shelldefaults|export_parity|builtin)\b

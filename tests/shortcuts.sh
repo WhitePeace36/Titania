@@ -16,7 +16,7 @@ fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 win() { printf 'Z:%s' "$1" | tr / '\\'; }   # a unix path as Z:\...
 A=$XDG_DATA_HOME/applications
-U=${USER:-user}
+U=${USER:-$(id -un)}   # as the prefix does
 MENU='C:\users\'$U'\AppData\Roaming\Microsoft\Windows\Start Menu\Programs'
 mk() { "$TT" "$S" mk "$@" >"$T/mk.out" 2>&1 && grep -q "MK OK" "$T/mk.out"; }
 entries() { ls "$A"/titania-*.desktop 2>/dev/null | wc -l; }

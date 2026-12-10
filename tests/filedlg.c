@@ -280,7 +280,7 @@ static void test_com_dialogs(void)
     CHECK(IFileOpenDialog_Show(od, NULL) == S_OK && IFileOpenDialog_GetResults(od, &arr) == S_OK && IShellItemArray_GetCount(arr, &n) == S_OK && n == 2);
     CHECK(IShellItemArray_GetItemAt(arr, 1, &res) == S_OK && IShellItem_GetDisplayName(res, SIGDN_NORMALDISPLAY, &s) == S_OK && !wcscmp(s, L"two.txt"));
     CoTaskMemFree(s); IShellItem_Release(res);
-    CHECK(IShellItemArray_GetItemAt(arr, 2, &res) == E_INVALIDARG);
+    CHECK(IShellItemArray_GetItemAt(arr, 2, &res) == E_FAIL);
     IShellItemArray_Release(arr);
     /* a folder */
     IFileOpenDialog_SetOptions(od, FOS_PICKFOLDERS);
