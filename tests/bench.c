@@ -161,7 +161,22 @@ int main(void) {
     int F = 20000; t = now_ns(); for (int i = 0; i < F; i++) { f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL); CloseHandle(f); } printf("CreateFile+CloseHandle        %7.1f us\n", (now_ns() - t) / F / 1000);
     f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     t = now_ns(); for (int i = 0; i < N / 10; i++) { if (!(i & 255)) SetFilePointer(f, 0, NULL, FILE_BEGIN); ReadFile(f, blk, sizeof blk, &io, NULL); } printf("ReadFile 4 KiB (cached)       %7.1f ns\n", (now_ns() - t) / (N / 10));
+    CloseHandle(f);
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    t = now_ns(); for (int i = 0; i < N / 10; i++) { if (!(i & 255)) SetFilePointer(f, 0, NULL, FILE_BEGIN); WriteFile(f, blk, sizeof blk, &io, NULL); } printf("WriteFile 4 KiB (cached)      %7.1f ns\n", (now_ns() - t) / (N / 10));
     CloseHandle(f); DeleteFileA(path);
+    /* native string compares (object and file names) and the unbiased interrupt time */
+    { typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } BUS;
+      LONG (WINAPI *cmp)(const BUS *, const BUS *, BOOLEAN) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlCompareUnicodeString");
+      static WCHAR s1[] = L"\\Device\\HarddiskVolume3\\Games\\Some Title\\data.pak", s2[] = L"\\DEVICE\\HARDDISKVOLUME3\\GAMES\\SOME TITLE\\DATA.PAK", s3[] = L"\u00e4\u00f6\u00fc\u00e9\u00e8\u00e0\u00f1\u00e7\u00e4\u00f6\u00fc\u00e9\u00e8\u00e0\u00f1\u00e7", s4[] = L"\u00c4\u00d6\u00dc\u00c9\u00c8\u00c0\u00d1\u00c7\u00c4\u00d6\u00dc\u00c9\u00c8\u00c0\u00d1\u00c7";
+      BUS a = { sizeof s1 - 2, sizeof s1, s1 }, b = { sizeof s2 - 2, sizeof s2, s2 }, c = { sizeof s3 - 2, sizeof s3, s3 }, d = { sizeof s4 - 2, sizeof s4, s4 };
+      volatile LONG sink = 0; ULONGLONG ut;
+      if (cmp) {
+          t = now_ns(); for (int i = 0; i < N; i++) sink += cmp(&a, &a, FALSE); printf("RtlCompareUnicodeString cs 44 %7.1f ns\n", (now_ns() - t) / N);
+          t = now_ns(); for (int i = 0; i < N; i++) sink += cmp(&a, &b, TRUE); printf("RtlCompareUnicodeString ci 44 %7.1f ns\n", (now_ns() - t) / N);
+          t = now_ns(); for (int i = 0; i < N / 10; i++) sink += cmp(&c, &d, TRUE); printf("RtlCompareUnicodeString ci non-ASCII 16 %5.1f ns\n", (now_ns() - t) / (N / 10));
+      }
+      t = now_ns(); for (int i = 0; i < N; i++) QueryUnbiasedInterruptTime(&ut); printf("QueryUnbiasedInterruptTime    %7.1f ns\n", (now_ns() - t) / N); }
 
     /* timer resolution as a game loop sees it */
     /* loading: a 2 MiB DLL (the image cache), import-by-ordinal and by-name lookups */

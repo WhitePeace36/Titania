@@ -1469,7 +1469,7 @@ static void test_env(void)
     CHECK(GetEnvironmentVariableW(L"PATH", NULL, 0) > 0);
     CHECK(pRtlSetCurrentEnvironment(NULL, NULL) == ST_INVALID);
     CHECK(pRtlCreateEnvironment(FALSE, NULL) == (NTSTATUS)0xC0000005);
-    CHECK(pRtlDestroyEnvironment((WCHAR *)((char *)GetModuleHandleA(NULL) + 0x1001)) != 0);   /* no block of its own */
+    CHECK(pRtlDestroyEnvironment((WCHAR *)((char *)GetModuleHandleA(NULL) + 0x1001)) == 0);   /* no block of its own: a heap free that frees nothing, no crash, and STATUS_SUCCESS as for any pointer (583: blocks are heap blocks) */
     SetEnvironmentVariableW(L"TT_ENV_PROC", NULL);
 }
 
@@ -1884,7 +1884,6 @@ static void test_builtin_export_dir(void)
             const char *nm = (const char *)nb + nnames[i];
             if (nm[0] != 'N' || nm[1] != 't' || nm[2] < 'A' || nm[2] > 'Z') continue;
             if (!strcmp(nm, "NtCurrentTeb") || !strcmp(nm, "NtGetTickCount")) continue;
-            if (!strcmp(nm, "NtGetPlugPlayEvent")) continue;   /* no system call, no Zw name (src/loader_builtin.cpp) */
             char zw[128];
             size_t nl = strlen(nm);
             if (nl >= sizeof zw) continue;

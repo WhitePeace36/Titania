@@ -1722,7 +1722,7 @@ static void test_rtl_sync(void)
 
     /* barriers: four threads, three phases; exactly one "last" per phase */
     CHECK(!InitializeSynchronizationBarrier(&bar, 0, -1) && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(pInitBarrier(&bar, 1, -2) == (NTSTATUS_)0xC000000D);
+    CHECK(pInitBarrier(&bar, 1, -2) == 0);   /* ntdll takes any spin count (583); kernel32 above validates */
     CHECK(InitializeSynchronizationBarrier(&bar, 4, 100));
     for (int i = 0; i < 4; i++) ts[i] = thread(barrier_thread, NULL);
     for (int i = 0; i < 4; i++) join(ts[i]);

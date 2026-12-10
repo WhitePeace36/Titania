@@ -46,6 +46,23 @@ and the user instructions of 20 million rounds (`perf stat`) where the load hide
 | HeapAlloc+HeapFree, 64 B-1 KB | 314.0 instr. | 318.0 instr. | one test of the HEAP_NO_SERIALIZE flag in each call |
 | CreateThread+join (minimum) | 83 us | 89 us | TEB activation context stack, guarded DLL_THREAD_ATTACH; median 241 / 218 us |
 
+## 2026-12-10: NULL-buffer checks in ReadFile/WriteFile, RtlCompareUnicodeString's case folding (583)
+
+`tests/bench.c`, x64, pinned to one core, main 3f951545 and the new binary alternated, 7 runs each, minimum / median
+(loaded host, load 8):
+
+| Call | main | now |
+|---|---|---|
+| ReadFile 4 KiB (cached) | 794 / 822 ns | 785 / 805 ns |
+| WriteFile 4 KiB (cached) | 893 / 942 ns | 901 / 964 ns |
+| RtlCompareUnicodeString, case-sensitive, 44 equal units | 29.9 / 31.0 ns | 29.1 / 30.7 ns |
+| RtlCompareUnicodeString, case-insensitive, 44 ASCII units in other case | 279 / 287 ns | 45.3 / 46.9 ns |
+| RtlCompareUnicodeString, case-insensitive, 16 accented units in other case | (stopped at the first: not folded) | 278 / 291 ns |
+| QueryUnbiasedInterruptTime (from the page's two fields) | 3.2 / 3.5 ns | 3.4 / 3.5 ns |
+
+One predicted branch per ReadFile/WriteFile: no change beyond noise. ASCII units fold inline instead of in two libc calls
+per unit; units that are equal already are not folded.
+
 ## 2026-12-09: the trap flag across system calls (577)
 
 The SIGSYS handler clears TF in the frame it returns to (one `and`); the `int 0x2e` exit tests the saved flags

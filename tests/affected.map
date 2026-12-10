@@ -499,6 +499,15 @@ src/kernelbase_appmodel_ext.cpp ^(kernelbase_appmodel_547|appmodel|base_fwd_538|
 tests/kernelbase_appmodel_547.c ^kernelbase_appmodel_547\b
 src/nt_internal.h         ^(siblings_545|ntdll|ntdll_wave6_534|ntdll_wave7_539|sync|files|vm|threads|process|debugapi|dbghelp|p3_kernel_453)\b
 tests/siblings_545.c      ^siblings_545\b
+tests/ntdll_conf_583.c   ^ntdll_conf_583\b
+src/rtl_env.cpp          ^ntdll_conf_583\b
+src/rtl_sync.cpp         ^ntdll_conf_583\b
+src/threadpool.cpp       ^ntdll_conf_583\b
+src/iocp.cpp             ^ntdll_conf_583\b
+src/dirwatch.cpp         ^ntdll_conf_583\b
+src/user32_misc.cpp      ^ntdll_conf_583\b
+src/file_path.cpp        ^ntdll_conf_583\b
+src/file.cpp             ^ntdll_conf_583\b
 src/kernelbase_state_ext.cpp ^(kernelbase_state_548|base_fwd_538|export_parity|builtin|appmodel)\b
 tests/kernelbase_state_548.c ^kernelbase_state_548\b
 src/kernelbase_nls_ext.cpp ^(kernelbase_nls_549|codepage|console|base_fwd_538|export_parity|builtin|shlwapi)\b
@@ -539,3 +548,4 @@ src/iocp.cpp            ^k32conf_584\b
 src/actctx.cpp          ^k32conf_584\b
 src/pipe.cpp            ^k32conf_584\b
 src/kernelbase_p3_ext.cpp ^k32conf_584\b
+tests/bench.c           NONE
