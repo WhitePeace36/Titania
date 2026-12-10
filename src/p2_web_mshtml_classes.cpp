@@ -304,18 +304,18 @@ inline bool extract_variant_i4(const VARIANT &v, LONG *out)
     return false;
 }
 
-inline bool probe_qi(const GUID &riid, void **ppv, HRESULT *err)
+inline bool probe_qi(const GUID *piid, void **ppv, GUID *gid, HRESULT *err)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) {
         *err = E_POINTER;
         return false;
     }
     *ppv = nullptr;
-    const GUID *piid = tt_refiid_ptr(riid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) {
         *err = E_INVALIDARG;
         return false;
     }
+    memcpy(gid, piid, sizeof(GUID));
     return true;
 }
 
@@ -1216,8 +1216,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IDispatch_m || riid == IID_IHTMLElement_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_m || giid == IID_IHTMLElement_m) {
             AddRef();
             *ppv = static_cast<IHTMLElement_m *>(this);
             return S_OK;
@@ -1379,6 +1380,10 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(IHTMLElement_m *))) return E_POINTER;
         *p = nullptr;
+        if (!is_body_ && doc_) {
+            *p = new (std::nothrow) HtmlElementObj(u"BODY", doc_, true);
+            return *p ? S_OK : E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_style(void **p) override
@@ -1466,6 +1471,10 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(IHTMLElement_m *))) return E_POINTER;
         *p = nullptr;
+        if (!is_body_ && doc_) {
+            *p = new (std::nothrow) HtmlElementObj(u"BODY", doc_, true);
+            return *p ? S_OK : E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI put_innerHTML(BSTR v) override
@@ -1522,6 +1531,10 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(IHTMLElement_m *))) return E_POINTER;
         *p = nullptr;
+        if (!is_body_ && doc_) {
+            *p = new (std::nothrow) HtmlElementObj(u"BODY", doc_, true);
+            return *p ? S_OK : E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_isTextEdit(VARIANT_BOOL *p) override
@@ -1657,7 +1670,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (!p || !tt_mem_writable(p, sizeof(IHTMLDocument2_m *))) return E_POINTER;
             *p = nullptr;
-            return S_OK;
+            return E_NOTIMPL;
         }
         HRESULT WINAPI put_enableDownload(VARIANT_BOOL v) override
         {
@@ -1699,7 +1712,27 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI put_onbeforeeditfocus(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onbeforeeditfocus(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
         HRESULT WINAPI getElementsByName(BSTR, void **pelColl) override { if (!pelColl || !tt_mem_writable(pelColl, sizeof(void *))) return E_POINTER; *pelColl = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI getElementById(BSTR, IHTMLElement_m **pel) override { if (!pel || !tt_mem_writable(pel, sizeof(IHTMLElement_m *))) return E_POINTER; *pel = nullptr; return S_OK; }
+        HRESULT WINAPI getElementById(BSTR v, IHTMLElement_m **pel) override
+        {
+            if (!pel || !tt_mem_writable(pel, sizeof(IHTMLElement_m *))) return E_POINTER;
+            *pel = nullptr;
+            std::u16string target;
+            if (!read_bstr_or_empty(v, target) || target.empty()) return S_OK;
+            std::u16string html;
+            pthread_mutex_lock(&o_->mu_);
+            html = o_->body_html_;
+            pthread_mutex_unlock(&o_->mu_);
+            std::u16string needle1 = u"id=\"" + target + u"\"";
+            std::u16string needle2 = u"id='" + target + u"'";
+            if (html.find(needle1) != std::u16string::npos || html.find(needle2) != std::u16string::npos) {
+                auto *el = new (std::nothrow) HtmlElementObj(u"DIV", o_, false);
+                if (!el) return E_OUTOFMEMORY;
+                BSTR bid = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(target.data()), (UINT)target.size());
+                if (bid) { el->put_id(bid); tt_SysFreeString(bid); }
+                *pel = el;
+            }
+            return S_OK;
+        }
         HRESULT WINAPI getElementsByTagName(BSTR, void **pelColl) override { if (!pelColl || !tt_mem_writable(pelColl, sizeof(void *))) return E_POINTER; *pelColl = nullptr; return E_NOTIMPL; }
     };
 
@@ -2100,12 +2133,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) override
         {
             HRESULT err = E_NOINTERFACE;
-            if (!probe_qi(riid, ppvSite, &err)) return err;
+            GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppvSite, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_);
             auto keep = o_->site_;
             pthread_mutex_unlock(&o_->mu_);
             if (!keep) return E_FAIL;
-            return keep->QueryInterface(riid, ppvSite);
+            return keep->QueryInterface(giid, ppvSite);
         }
     };
 
@@ -2154,7 +2188,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             const GUID *piid = tt_refiid_ptr(riid);
             HRESULT err = E_NOINTERFACE;
-            if (!probe_qi(riid, ppv, &err)) return err;
+            GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             if (*piid == IID_IUnknown || *piid == IID_IConnectionPoint_m) {
                 AddRef(); *ppv = static_cast<IConnectionPoint_m *>(this); return S_OK;
             }
@@ -2315,43 +2350,44 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IDispatch_m ||
-            riid == IID_IHTMLDocument_m || riid == IID_IHTMLDocument2_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_m ||
+            giid == IID_IHTMLDocument_m || giid == IID_IHTMLDocument2_m) {
             AddRef(); *ppv = static_cast<IHTMLDocument2_m *>(this); return S_OK;
         }
-        if (riid == IID_IHTMLDocument3_m) {
+        if (giid == IID_IHTMLDocument3_m) {
             AddRef(); *ppv = static_cast<IHTMLDocument3_m *>(&doc3_); return S_OK;
         }
-        if (riid == IID_IPersist_m || riid == IID_IPersistStreamInit_m) {
+        if (giid == IID_IPersist_m || giid == IID_IPersistStreamInit_m) {
             AddRef(); *ppv = static_cast<IPersistStreamInit_m *>(&persist_stream_); return S_OK;
         }
-        if (riid == IID_IPersistMoniker_m) {
+        if (giid == IID_IPersistMoniker_m) {
             AddRef(); *ppv = static_cast<IPersistMoniker_m *>(&persist_moniker_); return S_OK;
         }
-        if (riid == IID_IPersistHistory_m) {
+        if (giid == IID_IPersistHistory_m) {
             AddRef(); *ppv = static_cast<IPersistHistory_m *>(&persist_history_); return S_OK;
         }
-        if (riid == IID_IConnectionPointContainer_m) {
+        if (giid == IID_IConnectionPointContainer_m) {
             AddRef(); *ppv = static_cast<IConnectionPointContainer_m *>(&cpc_); return S_OK;
         }
-        if (riid == IID_IOleObject_m) {
+        if (giid == IID_IOleObject_m) {
             AddRef(); *ppv = static_cast<IOleObject_m *>(&ole_obj_); return S_OK;
         }
-        if (riid == IID_IOleCommandTarget_m) {
+        if (giid == IID_IOleCommandTarget_m) {
             AddRef(); *ppv = static_cast<IOleCommandTarget_m *>(&ole_cmd_); return S_OK;
         }
-        if (riid == IID_IObjectWithSite_m) {
+        if (giid == IID_IObjectWithSite_m) {
             AddRef(); *ppv = static_cast<IObjectWithSite_m *>(&site_sub_); return S_OK;
         }
-        if (riid == IID_IMarkupServices_m) {
+        if (giid == IID_IMarkupServices_m) {
             AddRef(); *ppv = static_cast<IMarkupServices_m *>(&markup_); return S_OK;
         }
         {
             pthread_mutex_lock(&mu_);
             std::u16string u = url_;
             pthread_mutex_unlock(&mu_);
-            HRESULT hr = tt_p2_web_secmgr_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()), riid, ppv);
+            HRESULT hr = tt_p2_web_secmgr_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()), giid, ppv);
             if (hr == S_OK) return S_OK;
         }
         return E_NOINTERFACE;
@@ -2781,10 +2817,17 @@ public:
     HRESULT WINAPI get_ondragstart(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
     HRESULT WINAPI put_onselectstart(VARIANT) override { return S_OK; }
     HRESULT WINAPI get_onselectstart(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
-    HRESULT WINAPI elementFromPoint(LONG, LONG, IHTMLElement_m **elementHit) override
+    HRESULT WINAPI elementFromPoint(LONG x, LONG y, IHTMLElement_m **elementHit) override
     {
         if (!elementHit || !tt_mem_writable(elementHit, sizeof(IHTMLElement_m *))) return E_POINTER;
         *elementHit = nullptr;
+        pthread_mutex_lock(&mu_);
+        LONG cx = extent_.cx, cy = extent_.cy;
+        pthread_mutex_unlock(&mu_);
+        if (x >= 0 && y >= 0 && x < cx && y < cy) {
+            *elementHit = new (std::nothrow) HtmlElementObj(u"BODY", this, true);
+            return *elementHit ? S_OK : E_OUTOFMEMORY;
+        }
         return S_OK;
     }
     HRESULT WINAPI get_parentWindow(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
@@ -2854,11 +2897,12 @@ class HtmlPopupObj final : public IHTMLPopup_m {
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
         {
             HRESULT err = E_NOINTERFACE;
-            if (!probe_qi(riid, ppv, &err)) return err;
+            GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_);
             auto keep = o_->site_;
             pthread_mutex_unlock(&o_->mu_);
-            return keep ? keep->QueryInterface(riid, ppv) : E_FAIL;
+            return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
         }
     };
     SiteSub site_sub_;
@@ -2875,11 +2919,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IDispatch_m || riid == IID_IHTMLPopup_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_m || giid == IID_IHTMLPopup_m) {
             AddRef(); *ppv = static_cast<IHTMLPopup_m *>(this); return S_OK;
         }
-        if (riid == IID_IObjectWithSite_m) {
+        if (giid == IID_IObjectWithSite_m) {
             AddRef(); *ppv = static_cast<IObjectWithSite_m *>(&site_sub_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -3122,11 +3167,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IZoneIdentifier_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IZoneIdentifier_m) {
             AddRef(); *ppv = static_cast<IZoneIdentifier_m *>(this); return S_OK;
         }
-        if (riid == IID_IPersist_m || riid == IID_IPersistFile_m) {
+        if (giid == IID_IPersist_m || giid == IID_IPersistFile_m) {
             AddRef(); *ppv = static_cast<IPersistFile_m *>(&persist_file_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -3367,17 +3413,18 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IUri_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IUri_m) {
             AddRef(); *ppv = static_cast<IUri_m *>(this); return S_OK;
         }
-        if (riid == IID_IPersist_m || riid == IID_IPersistStream_m) {
+        if (giid == IID_IPersist_m || giid == IID_IPersistStream_m) {
             AddRef(); *ppv = static_cast<IPersistStream_m *>(&persist_); return S_OK;
         }
-        if (riid == IID_IUriBuilder_m) {
+        if (giid == IID_IUriBuilder_m) {
             AddRef(); *ppv = static_cast<IUriBuilder_m *>(&builder_sub_); return S_OK;
         }
-        return tt_p2_web_uri_qi(this, nullptr, riid, ppv);
+        return tt_p2_web_uri_qi(this, nullptr, giid, ppv);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3697,18 +3744,19 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IInternetProtocolRoot_m ||
-            riid == IID_IInternetProtocol_m || riid == IID_IInternetProtocolEx_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IInternetProtocolRoot_m ||
+            giid == IID_IInternetProtocol_m || giid == IID_IInternetProtocolEx_m) {
             AddRef(); *ppv = static_cast<IInternetProtocolEx_m *>(this); return S_OK;
         }
-        if (riid == IID_IInternetProtocolInfo_m) {
+        if (giid == IID_IInternetProtocolInfo_m) {
             AddRef(); *ppv = static_cast<IInternetProtocolInfo_m *>(&info_); return S_OK;
         }
-        if (riid == IID_IInternetPriority_m) {
+        if (giid == IID_IInternetPriority_m) {
             AddRef(); *ppv = static_cast<IInternetPriority_m *>(&prio_); return S_OK;
         }
-        if (kind_ == ProtoKind::DeCompFilter && riid == IID_IInternetProtocolSink_m) {
+        if (kind_ == ProtoKind::DeCompFilter && giid == IID_IInternetProtocolSink_m) {
             AddRef(); *ppv = static_cast<IInternetProtocolSink_m *>(&sink_); return S_OK;
         }
         {
@@ -3716,7 +3764,7 @@ public:
             std::u16string u = last_url_;
             pthread_mutex_unlock(&mu_);
             HRESULT hr = tt_p2_web_moniker_proto_qi(this, u.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u.c_str()),
-                                                    200, nullptr, nullptr, riid, ppv);
+                                                    200, nullptr, nullptr, giid, ppv);
             if (hr == S_OK) return S_OK;
         }
         return E_NOINTERFACE;
@@ -3927,8 +3975,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IOptionArray_m || riid == IID_IHtmlLoadOptions_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IOptionArray_m || giid == IID_IHtmlLoadOptions_m) {
             AddRef(); *ppv = static_cast<IHtmlLoadOptions_m *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -4004,8 +4053,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IImgCtx_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IImgCtx_m) {
             AddRef(); *ppv = static_cast<IImgCtx_m *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -4096,7 +4146,7 @@ public:
     {
         if (!phpal || !tt_mem_writable(phpal, sizeof(HPALETTE_m))) return E_POINTER;
         *phpal = nullptr;
-        return S_OK;
+        return E_NOTIMPL;
     }
     HRESULT WINAPI Draw(HDC, RECT_m *prcBounds) override
     {
@@ -4150,11 +4200,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IPropertyPage_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IPropertyPage_m) {
             AddRef(); *ppv = static_cast<IPropertyPage_m *>(this); return S_OK;
         }
-        if (riid == IID_IPersist_m) {
+        if (giid == IID_IPersist_m) {
             AddRef(); *ppv = static_cast<IPersist_m *>(&persist_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -4280,9 +4331,10 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
         {
             HRESULT err = E_NOINTERFACE;
-            if (!probe_qi(riid, ppv, &err)) return err;
+            GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
-            return keep ? keep->QueryInterface(riid, ppv) : E_FAIL;
+            return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
         }
     };
     PersistSub persist_;
@@ -4295,17 +4347,18 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IInternetBindInfo_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IInternetBindInfo_m) {
             AddRef(); *ppv = static_cast<IInternetBindInfo_m *>(this); return S_OK;
         }
-        if (riid == IID_IPersist_m) {
+        if (giid == IID_IPersist_m) {
             AddRef(); *ppv = static_cast<IPersist_m *>(&persist_); return S_OK;
         }
-        if (riid == IID_IObjectWithSite_m) {
+        if (giid == IID_IObjectWithSite_m) {
             AddRef(); *ppv = static_cast<IObjectWithSite_m *>(&site_sub_); return S_OK;
         }
-        return tt_p2_web_bsc_qi(this, 0, nullptr, riid, ppv);
+        return tt_p2_web_bsc_qi(this, 0, nullptr, giid, ppv);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -4336,7 +4389,7 @@ public:
             *ppwzStr = nullptr;
         }
         if (pcElFetched) *pcElFetched = 0;
-        return S_OK;
+        return E_NOTIMPL;
     }
 };
 
@@ -4376,9 +4429,10 @@ class GenericWebObj final : public IDispatch {
         HRESULT WINAPI GetSite(const GUID &riid, void **ppv) override
         {
             HRESULT err = E_NOINTERFACE;
-            if (!probe_qi(riid, ppv, &err)) return err;
+            GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
-            return keep ? keep->QueryInterface(riid, ppv) : E_FAIL;
+            return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
         }
     };
     struct CmdSub final : public IOleCommandTarget_m {
@@ -4412,17 +4466,18 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
-        if (!probe_qi(riid, ppv, &err)) return err;
-        if (riid == IID_IUnknown || riid == IID_IDispatch_m) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_m) {
             AddRef(); *ppv = static_cast<IDispatch *>(this); return S_OK;
         }
-        if (riid == IID_IPersist_m) {
+        if (giid == IID_IPersist_m) {
             AddRef(); *ppv = static_cast<IPersist_m *>(&persist_); return S_OK;
         }
-        if (riid == IID_IObjectWithSite_m) {
+        if (giid == IID_IObjectWithSite_m) {
             AddRef(); *ppv = static_cast<IObjectWithSite_m *>(&site_sub_); return S_OK;
         }
-        if (riid == IID_IOleCommandTarget_m) {
+        if (giid == IID_IOleCommandTarget_m) {
             AddRef(); *ppv = static_cast<IOleCommandTarget_m *>(&cmd_sub_); return S_OK;
         }
         return E_NOINTERFACE;

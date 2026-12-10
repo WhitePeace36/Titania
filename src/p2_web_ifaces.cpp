@@ -80,11 +80,12 @@ static const GUID IID_IUriBuilder_ = { 0x4221B2E1, 0x8955, 0x46C0, { 0xBD,0x5B,0
 static const GUID IID_IXMLDOMDocument_ = { 0x2933BF81, 0x7B36, 0x11D2, { 0xB2,0x0E,0x00,0xC0,0x4F,0x98,0x3E,0x60 } };
 static const GUID CLSID_DOMDocument60_ = { 0x88D96A05, 0xF192, 0x11D4, { 0xA6,0x5F,0x00,0x40,0x96,0x32,0x51,0xE5 } };
 
-static bool probe_qi(const GUID &iid, void **out, HRESULT *err)
+static bool probe_qi(const GUID *iid_ptr, void **out, GUID *gid, HRESULT *err)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) { *err = E_POINTER_; return false; }
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) { *err = E_POINTER_; return false; }
+    if (!iid_ptr || !tt_mem_readable(iid_ptr, sizeof(GUID))) { *err = E_POINTER_; return false; }
+    memcpy(gid, iid_ptr, sizeof(GUID));
     return true;
 }
 
@@ -300,8 +301,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IEnumVARIANT_) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IEnumVARIANT_) {
             AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -380,8 +382,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IEnumVARIANT_) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IEnumVARIANT_) {
             AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -658,10 +661,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUriBuilderFactory) { AddRef(); *out = static_cast<IUriBuilderFactory *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IUriBuilderFactory *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUriBuilderFactory) { AddRef(); *out = static_cast<IUriBuilderFactory *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IUriBuilderFactory *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -711,12 +715,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IInternetHostSecurityManager) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IInternetHostSecurityManager) {
             AddRef(); *out = static_cast<IInternetHostSecurityManager *>(this); return S_OK;
         }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IInternetHostSecurityManager *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IInternetHostSecurityManager *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -810,12 +815,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IWinInetInfo || iid == IID_IWinInetHttpInfo) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IWinInetInfo || giid == IID_IWinInetHttpInfo) {
             AddRef(); *out = static_cast<IWinInetHttpInfo *>(this); return S_OK;
         }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IWinInetHttpInfo *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IWinInetHttpInfo *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -891,10 +897,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IWinInetHttpTimeouts) { AddRef(); *out = static_cast<IWinInetHttpTimeouts *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IWinInetHttpTimeouts *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IWinInetHttpTimeouts) { AddRef(); *out = static_cast<IWinInetHttpTimeouts *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IWinInetHttpTimeouts *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -928,10 +935,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IGetBindHandle) { AddRef(); *out = static_cast<IGetBindHandle *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IGetBindHandle *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IGetBindHandle) { AddRef(); *out = static_cast<IGetBindHandle *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IGetBindHandle *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -958,10 +966,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IMonikerProp) { AddRef(); *out = static_cast<IMonikerProp *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IMonikerProp *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IMonikerProp) { AddRef(); *out = static_cast<IMonikerProp *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IMonikerProp *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -994,14 +1003,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IBinding_) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IBinding_) {
             AddRef(); *out = static_cast<IBinding_um *>(this); return S_OK;
         }
         pthread_mutex_lock(&mu_);
         std::u16string u = url_;
         pthread_mutex_unlock(&mu_);
-        return tt_p2_web_binding_qi(this, reinterpret_cast<const WCHAR *>(u.c_str()), 200, nullptr, nullptr, iid, out);
+        return tt_p2_web_binding_qi(this, reinterpret_cast<const WCHAR *>(u.c_str()), 200, nullptr, nullptr, giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -1050,10 +1060,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IBindProtocol) { AddRef(); *out = static_cast<IBindProtocol *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindProtocol *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IBindProtocol) { AddRef(); *out = static_cast<IBindProtocol *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindProtocol *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1081,10 +1092,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IBindHost) { AddRef(); *out = static_cast<IBindHost *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindHost *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IBindHost) { AddRef(); *out = static_cast<IBindHost *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindHost *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1175,10 +1187,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISoftDistExt) { AddRef(); *out = static_cast<ISoftDistExt *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<ISoftDistExt *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISoftDistExt) { AddRef(); *out = static_cast<ISoftDistExt *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<ISoftDistExt *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1279,12 +1292,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IBindStatusCallback || iid == IID_IBindStatusCallbackEx) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IBindStatusCallback || giid == IID_IBindStatusCallbackEx) {
             AddRef(); *out = static_cast<IBindStatusCallbackEx *>(this); return S_OK;
         }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindStatusCallbackEx *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindStatusCallbackEx *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1346,12 +1360,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IAuthenticate || iid == IID_IAuthenticateEx) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IAuthenticate || giid == IID_IAuthenticateEx) {
             AddRef(); *out = static_cast<IAuthenticateEx *>(this); return S_OK;
         }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IAuthenticateEx *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IAuthenticateEx *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1389,12 +1404,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IHttpNegotiate || iid == IID_IHttpNegotiate2) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IHttpNegotiate || giid == IID_IHttpNegotiate2) {
             AddRef(); *out = static_cast<IHttpNegotiate2 *>(this); return S_OK;
         }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IHttpNegotiate2 *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IHttpNegotiate2 *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1442,12 +1458,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IWindowForBindingUI || iid == IID_IHttpSecurity) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IWindowForBindingUI || giid == IID_IHttpSecurity) {
             AddRef(); *out = static_cast<IHttpSecurity *>(this); return S_OK;
         }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IHttpSecurity *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IHttpSecurity *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1477,10 +1494,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IBindCallbackRedirect) { AddRef(); *out = static_cast<IBindCallbackRedirect *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindCallbackRedirect *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IBindCallbackRedirect) { AddRef(); *out = static_cast<IBindCallbackRedirect *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IBindCallbackRedirect *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1870,12 +1888,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISAXLocator) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
-        if (iid == IID_IVBSAXLocator) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
-        if (iid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISAXLocator) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
+        if (giid == IID_IVBSAXLocator) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
+        if (giid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1944,12 +1963,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISAXEntityResolver) { AddRef(); *out = static_cast<ISAXEntityResolver *>(this); return S_OK; }
-        if (iid == IID_IVBSAXEntityResolver) { AddRef(); *out = static_cast<IVBSAXEntityResolver *>(&vb_); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<ISAXEntityResolver *>(this); return S_OK; }
-        if (iid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXEntityResolver *>(&vb_); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISAXEntityResolver) { AddRef(); *out = static_cast<ISAXEntityResolver *>(this); return S_OK; }
+        if (giid == IID_IVBSAXEntityResolver) { AddRef(); *out = static_cast<IVBSAXEntityResolver *>(&vb_); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<ISAXEntityResolver *>(this); return S_OK; }
+        if (giid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXEntityResolver *>(&vb_); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1987,10 +2007,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IVBSAXAttributes) { AddRef(); *out = static_cast<IVBSAXAttributes *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXAttributes *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IVBSAXAttributes) { AddRef(); *out = static_cast<IVBSAXAttributes *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXAttributes *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2124,11 +2145,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_ISAXAttributes) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_ISAXAttributes) {
             AddRef(); *out = static_cast<ISAXAttributes *>(this); return S_OK;
         }
-        if (iid == IID_IDispatch_ || iid == IID_IVBSAXAttributes) {
+        if (giid == IID_IDispatch_ || giid == IID_IVBSAXAttributes) {
             *out = new VBSAXAttributesWrapper(this, this);
             return S_OK;
         }
@@ -2236,8 +2258,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_IMXNamespacePrefixes) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_IMXNamespacePrefixes) {
             AddRef(); *out = static_cast<IMXNamespacePrefixes *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -2306,9 +2329,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IVBSAXContentHandler) { AddRef(); *out = static_cast<IVBSAXContentHandler *>(this); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IVBSAXContentHandler) { AddRef(); *out = static_cast<IVBSAXContentHandler *>(this); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2488,10 +2512,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISAXLexicalHandler) { AddRef(); *out = static_cast<ISAXLexicalHandler *>(this); return S_OK; }
-        if (iid == IID_IVBSAXLexicalHandler) { AddRef(); *out = static_cast<IVBSAXLexicalHandler *>(&vb_); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISAXLexicalHandler) { AddRef(); *out = static_cast<ISAXLexicalHandler *>(this); return S_OK; }
+        if (giid == IID_IVBSAXLexicalHandler) { AddRef(); *out = static_cast<IVBSAXLexicalHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2591,10 +2616,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISAXDeclHandler) { AddRef(); *out = static_cast<ISAXDeclHandler *>(this); return S_OK; }
-        if (iid == IID_IVBSAXDeclHandler) { AddRef(); *out = static_cast<IVBSAXDeclHandler *>(&vb_); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISAXDeclHandler) { AddRef(); *out = static_cast<ISAXDeclHandler *>(this); return S_OK; }
+        if (giid == IID_IVBSAXDeclHandler) { AddRef(); *out = static_cast<IVBSAXDeclHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2681,10 +2707,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISAXDTDHandler) { AddRef(); *out = static_cast<ISAXDTDHandler *>(this); return S_OK; }
-        if (iid == IID_IVBSAXDTDHandler) { AddRef(); *out = static_cast<IVBSAXDTDHandler *>(&vb_); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISAXDTDHandler) { AddRef(); *out = static_cast<ISAXDTDHandler *>(this); return S_OK; }
+        if (giid == IID_IVBSAXDTDHandler) { AddRef(); *out = static_cast<IVBSAXDTDHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2741,10 +2768,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISAXErrorHandler) { AddRef(); *out = static_cast<ISAXErrorHandler *>(this); return S_OK; }
-        if (iid == IID_IVBSAXErrorHandler) { AddRef(); *out = static_cast<IVBSAXErrorHandler *>(&vb_); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISAXErrorHandler) { AddRef(); *out = static_cast<ISAXErrorHandler *>(this); return S_OK; }
+        if (giid == IID_IVBSAXErrorHandler) { AddRef(); *out = static_cast<IVBSAXErrorHandler *>(&vb_); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2762,9 +2790,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IMXSchemaDeclHandler) { AddRef(); *out = static_cast<IMXSchemaDeclHandler *>(this); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IMXSchemaDeclHandler) { AddRef(); *out = static_cast<IMXSchemaDeclHandler *>(this); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2805,9 +2834,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IMXXMLFilter) { AddRef(); *out = static_cast<IMXXMLFilter *>(this); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IMXXMLFilter) { AddRef(); *out = static_cast<IMXXMLFilter *>(this); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -3109,9 +3139,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IVBSAXXMLReader) { AddRef(); *out = static_cast<IVBSAXXMLReader *>(this); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IVBSAXXMLReader) { AddRef(); *out = static_cast<IVBSAXXMLReader *>(this); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -3221,9 +3252,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_ISAXXMLFilter) { AddRef(); *out = static_cast<ISAXXMLFilter *>(this); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_ISAXXMLFilter) { AddRef(); *out = static_cast<ISAXXMLFilter *>(this); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -3265,9 +3297,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IVBSAXXMLFilter) { AddRef(); *out = static_cast<IVBSAXXMLFilter *>(this); return S_OK; }
-        return owner_->QueryInterface(iid, out);
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IVBSAXXMLFilter) { AddRef(); *out = static_cast<IVBSAXXMLFilter *>(this); return S_OK; }
+        return owner_->QueryInterface(giid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -3298,12 +3331,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IXMLHTTPRequest2Callback || iid == IID_IXMLHTTPRequest3Callback) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IXMLHTTPRequest2Callback || giid == IID_IXMLHTTPRequest3Callback) {
             AddRef(); *out = static_cast<IXMLHTTPRequest3Callback *>(this); return S_OK;
         }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_) { AddRef(); *out = static_cast<IXMLHTTPRequest3Callback *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IXMLHTTPRequest3Callback *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3688,6 +3722,7 @@ struct SomNotationData : SomBaseData {
 struct SomAttrData : SomBaseData {
     std::string type_name;
     std::shared_ptr<SomTypeData> type;
+    std::weak_ptr<SomTypeData> scope;
     std::string default_val; bool has_default = false;
     std::string fixed_val;   bool has_fixed = false;
     int32_t use = 0; /* SCHEMAUSE_OPTIONAL */
@@ -3743,6 +3778,7 @@ struct SomTypeData : SomBaseData {
 struct SomElementData : SomBaseData {
     int32_t min_occurs = 1;
     int32_t max_occurs = 1;
+    std::weak_ptr<SomTypeData> scope;
     std::string type_name;
     std::shared_ptr<SomTypeData> type;
     std::string default_val; bool has_default = false;
@@ -3796,8 +3832,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaStringCollection) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaStringCollection) {
             AddRef(); *out = static_cast<ISchemaStringCollection *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -3843,8 +3880,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItemCollection) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItemCollection) {
             AddRef(); *out = static_cast<ISchemaItemCollection *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -3982,8 +4020,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchema) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem || giid == IID_ISchema) {
             AddRef(); *out = static_cast<ISchema *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4099,11 +4138,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaType) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem || giid == IID_ISchemaType) {
             AddRef(); *out = static_cast<ISchemaType *>(this); return S_OK;
         }
-        if (d_->is_complex && iid == IID_ISchemaComplexType) {
+        if (d_->is_complex && giid == IID_ISchemaComplexType) {
             AddRef(); *out = static_cast<ISchemaComplexType *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4194,9 +4234,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem ||
-            iid == IID_ISchemaParticle || iid == IID_ISchemaElement) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem ||
+            giid == IID_ISchemaParticle || giid == IID_ISchemaElement) {
             AddRef(); *out = static_cast<ISchemaElement *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4214,8 +4255,11 @@ public:
     HRESULT WINAPI get_scope(ISchemaComplexType **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = nullptr;
-        return S_OK;
+        auto sc = d_->scope.lock();
+        if (!sc) { *out = nullptr; return S_OK; }
+        auto *ct = static_cast<ISchemaComplexType *>(wrap_type(model_, sc));
+        *out = ct;
+        return ct ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_defaultValue(BSTR *v) override { return out_bstr_optional(v, d_->default_val, d_->has_default); }
     HRESULT WINAPI get_fixedValue(BSTR *v) override { return out_bstr_optional(v, d_->fixed_val, d_->has_fixed); }
@@ -4251,8 +4295,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaAttribute) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem || giid == IID_ISchemaAttribute) {
             AddRef(); *out = static_cast<ISchemaAttribute *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4268,8 +4313,11 @@ public:
     HRESULT WINAPI get_scope(ISchemaComplexType **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = nullptr;
-        return S_OK;
+        auto sc = d_->scope.lock();
+        if (!sc) { *out = nullptr; return S_OK; }
+        auto *ct = static_cast<ISchemaComplexType *>(wrap_type(model_, sc));
+        *out = ct;
+        return ct ? S_OK : E_OUTOFMEMORY_;
     }
     HRESULT WINAPI get_defaultValue(BSTR *v) override { return out_bstr_optional(v, d_->default_val, d_->has_default); }
     HRESULT WINAPI get_fixedValue(BSTR *v) override { return out_bstr_optional(v, d_->fixed_val, d_->has_fixed); }
@@ -4287,8 +4335,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaAttributeGroup) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem || giid == IID_ISchemaAttributeGroup) {
             AddRef(); *out = static_cast<ISchemaAttributeGroup *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4321,9 +4370,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem ||
-            iid == IID_ISchemaParticle || iid == IID_ISchemaModelGroup) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem ||
+            giid == IID_ISchemaParticle || giid == IID_ISchemaModelGroup) {
             AddRef(); *out = static_cast<ISchemaModelGroup *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4356,9 +4406,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem ||
-            iid == IID_ISchemaParticle || iid == IID_ISchemaAny) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem ||
+            giid == IID_ISchemaParticle || giid == IID_ISchemaAny) {
             AddRef(); *out = static_cast<ISchemaAny *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4386,8 +4437,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaNotation) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem || giid == IID_ISchemaNotation) {
             AddRef(); *out = static_cast<ISchemaNotation *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4408,8 +4460,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_ISchemaItem || iid == IID_ISchemaIdentityConstraint) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_ISchemaItem || giid == IID_ISchemaIdentityConstraint) {
             AddRef(); *out = static_cast<ISchemaIdentityConstraint *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4433,7 +4486,7 @@ public:
 };
 
 static ISchema *wrap_schema(const std::shared_ptr<SomModel> &m) { return new SchemaObj(m); }
-static ISchemaItem *wrap_type(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomTypeData> &d) { return new SchemaComplexTypeObj(m, d); }
+static ISchemaItem *wrap_type(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomTypeData> &d) { return new (std::nothrow) SchemaComplexTypeObj(m, d); }
 static ISchemaItem *wrap_element(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomElementData> &d) { return new SchemaElementObj(m, d); }
 static ISchemaItem *wrap_attr(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrData> &d) { return new SchemaAttributeObj(m, d); }
 static ISchemaItem *wrap_attr_group(const std::shared_ptr<SomModel> &m, const std::shared_ptr<SomAttrGroupData> &d) { return new SchemaAttributeGroupObj(m, d); }
@@ -4686,6 +4739,17 @@ static std::shared_ptr<SomTypeData> parse_xsd_type(SomModel &m, xmlNodePtr n, co
     if (!t->base_type_name.empty()) {
         t->base_types.push_back(resolve_type_ref(m, t->base_type_name));
     }
+    if (t->is_complex) {
+        for (auto &a : t->attrs) if (a) a->scope = t;
+        auto mark_scope = [&](auto &&self, const std::shared_ptr<SomModelGroupData> &mg) -> void {
+            if (!mg) return;
+            for (auto &p : mg->particles) {
+                if (p.kind == SomParticleRef::Elem && p.elem) p.elem->scope = t;
+                else if (p.kind == SomParticleRef::Group && p.group) self(self, p.group);
+            }
+        };
+        mark_scope(mark_scope, t->content_model);
+    }
     return t;
 }
 
@@ -4837,8 +4901,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_ || iid == IID_IXMLDOMParseErrorCollection) {
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_ || giid == IID_IXMLDOMParseErrorCollection) {
             AddRef(); *out = static_cast<IXMLDOMParseErrorCollection *>(this); return S_OK;
         }
         return E_NOINTERFACE_;
@@ -4931,10 +4996,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi(iid, out, &hr)) return hr;
-        if (iid == IID_IDSOControl) { AddRef(); *out = static_cast<IDSOControl *>(this); return S_OK; }
-        if (owner_) return owner_->QueryInterface(iid, out);
-        if (iid == IID_IUnknown_ || iid == IID_IDispatch_) { AddRef(); *out = static_cast<IDSOControl *>(this); return S_OK; }
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (giid == IID_IDSOControl) { AddRef(); *out = static_cast<IDSOControl *>(this); return S_OK; }
+        if (owner_) return owner_->QueryInterface(giid, out);
+        if (giid == IID_IUnknown_ || giid == IID_IDispatch_) { AddRef(); *out = static_cast<IDSOControl *>(this); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5031,8 +5097,9 @@ using namespace tt_p2_web_ifaces;
 HRESULT tt_p2_web_uri_qi(tt::IUnknown *owner, void *iuri_or_null, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IUriBuilderFactory) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IUriBuilderFactory) {
         *out = static_cast<IUriBuilderFactory *>(new UriBuilderFactoryObj(owner, iuri_or_null));
         return S_OK;
     }
@@ -5042,16 +5109,17 @@ HRESULT tt_p2_web_uri_qi(tt::IUnknown *owner, void *iuri_or_null, const GUID &ii
 HRESULT tt_p2_web_secmgr_qi(tt::IUnknown *owner, const WCHAR *origin_url, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IInternetHostSecurityManager) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IInternetHostSecurityManager) {
         *out = static_cast<IInternetHostSecurityManager *>(new HostSecurityManagerObj(owner, origin_url));
         return S_OK;
     }
-    if (iid == IID_IWindowForBindingUI || iid == IID_IHttpSecurity) {
+    if (giid == IID_IWindowForBindingUI || giid == IID_IHttpSecurity) {
         *out = static_cast<IHttpSecurity *>(new HttpSecurityObj(owner));
         return S_OK;
     }
-    if (iid == IID_IBindHost) {
+    if (giid == IID_IBindHost) {
         *out = static_cast<IBindHost *>(new BindHostObj(owner));
         return S_OK;
     }
@@ -5063,24 +5131,25 @@ HRESULT tt_p2_web_moniker_proto_qi(tt::IUnknown *owner, const WCHAR *url, DWORD 
                                    const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IBindHost) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IBindHost) {
         *out = static_cast<IBindHost *>(new BindHostObj(owner));
         return S_OK;
     }
-    if (iid == IID_IMonikerProp) {
+    if (giid == IID_IMonikerProp) {
         *out = static_cast<IMonikerProp *>(new MonikerPropObj(owner));
         return S_OK;
     }
-    if (iid == IID_IBindProtocol) {
+    if (giid == IID_IBindProtocol) {
         *out = static_cast<IBindProtocol *>(new BindProtocolObj(owner));
         return S_OK;
     }
-    if (iid == IID_ISoftDistExt) {
+    if (giid == IID_ISoftDistExt) {
         *out = static_cast<ISoftDistExt *>(new SoftDistExtObj(owner));
         return S_OK;
     }
-    return tt_p2_web_binding_qi(owner, url, status_code, content_type, raw_headers, iid, out);
+    return tt_p2_web_binding_qi(owner, url, status_code, content_type, raw_headers, giid, out);
 }
 
 HRESULT tt_p2_web_binding_qi(tt::IUnknown *owner, const WCHAR *url, DWORD status_code,
@@ -5088,20 +5157,21 @@ HRESULT tt_p2_web_binding_qi(tt::IUnknown *owner, const WCHAR *url, DWORD status
                              const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IWinInetInfo || iid == IID_IWinInetHttpInfo) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IWinInetInfo || giid == IID_IWinInetHttpInfo) {
         *out = static_cast<IWinInetHttpInfo *>(new WinInetHttpInfoObj(owner, url, status_code, content_type, raw_headers));
         return S_OK;
     }
-    if (iid == IID_IWinInetHttpTimeouts) {
+    if (giid == IID_IWinInetHttpTimeouts) {
         *out = static_cast<IWinInetHttpTimeouts *>(new WinInetHttpTimeoutsObj(owner));
         return S_OK;
     }
-    if (iid == IID_IGetBindHandle) {
+    if (giid == IID_IGetBindHandle) {
         *out = static_cast<IGetBindHandle *>(new GetBindHandleObj(owner));
         return S_OK;
     }
-    if (iid == IID_IBindHost) {
+    if (giid == IID_IBindHost) {
         *out = static_cast<IBindHost *>(new BindHostObj(owner));
         return S_OK;
     }
@@ -5112,28 +5182,29 @@ HRESULT tt_p2_web_bsc_qi(tt::IUnknown *owner, DWORD bindf, const WCHAR *url,
                          const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IBindStatusCallbackEx) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IBindStatusCallbackEx) {
         *out = static_cast<IBindStatusCallbackEx *>(new BindStatusCallbackExObj(owner, bindf));
         return S_OK;
     }
-    if (iid == IID_IAuthenticate || iid == IID_IAuthenticateEx) {
+    if (giid == IID_IAuthenticate || giid == IID_IAuthenticateEx) {
         *out = static_cast<IAuthenticateEx *>(new AuthenticateExObj(owner));
         return S_OK;
     }
-    if (iid == IID_IHttpNegotiate || iid == IID_IHttpNegotiate2) {
+    if (giid == IID_IHttpNegotiate || giid == IID_IHttpNegotiate2) {
         *out = static_cast<IHttpNegotiate2 *>(new HttpNegotiate2Obj(owner, url));
         return S_OK;
     }
-    if (iid == IID_IWindowForBindingUI || iid == IID_IHttpSecurity) {
+    if (giid == IID_IWindowForBindingUI || giid == IID_IHttpSecurity) {
         *out = static_cast<IHttpSecurity *>(new HttpSecurityObj(owner));
         return S_OK;
     }
-    if (iid == IID_IBindCallbackRedirect) {
+    if (giid == IID_IBindCallbackRedirect) {
         *out = static_cast<IBindCallbackRedirect *>(new BindCallbackRedirectObj(owner));
         return S_OK;
     }
-    if (iid == IID_IWinInetHttpTimeouts) {
+    if (giid == IID_IWinInetHttpTimeouts) {
         *out = static_cast<IWinInetHttpTimeouts *>(new WinInetHttpTimeoutsObj(owner));
         return S_OK;
     }
@@ -5150,8 +5221,9 @@ HRESULT tt_p2_web_create_ns_prefixes(const std::vector<std::u16string> &prefixes
 HRESULT tt_p2_web_create_vbsax_attributes(tt::IUnknown *owner, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid != IID_IVBSAXAttributes) return E_NOINTERFACE_;
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid != IID_IVBSAXAttributes) return E_NOINTERFACE_;
     ISAXAttributes *sax = nullptr;
     if (!owner || owner->QueryInterface(IID_ISAXAttributes, reinterpret_cast<void **>(&sax)) < 0 || !sax)
         return E_NOINTERFACE_;
@@ -5165,9 +5237,10 @@ HRESULT tt_p2_web_create_sax_locator(int32_t line, int32_t col, const WCHAR *pub
                                      const WCHAR *sys_id, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     auto *loc = new SAXLocatorObj(nullptr, line, col, pub_id, sys_id);
-    hr = loc->QueryInterface(iid, out);
+    hr = loc->QueryInterface(giid, out);
     loc->Release();
     return hr;
 }
@@ -5175,8 +5248,9 @@ HRESULT tt_p2_web_create_sax_locator(int32_t line, int32_t col, const WCHAR *pub
 HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IVBSAXXMLReader || iid == IID_IDispatch_) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IVBSAXXMLReader || giid == IID_IDispatch_) {
         ISAXXMLReader *sax = nullptr;
         if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
             return E_NOINTERFACE_;
@@ -5185,7 +5259,7 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
         *out = static_cast<IVBSAXXMLReader *>(vb);
         return S_OK;
     }
-    if (iid == IID_ISAXXMLFilter) {
+    if (giid == IID_ISAXXMLFilter) {
         ISAXXMLReader *sax = nullptr;
         if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
             return E_NOINTERFACE_;
@@ -5194,7 +5268,7 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
         *out = static_cast<ISAXXMLFilter *>(flt);
         return S_OK;
     }
-    if (iid == IID_IVBSAXXMLFilter) {
+    if (giid == IID_IVBSAXXMLFilter) {
         ISAXXMLReader *sax = nullptr;
         if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
             return E_NOINTERFACE_;
@@ -5203,19 +5277,19 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
         *out = static_cast<IVBSAXXMLFilter *>(flt);
         return S_OK;
     }
-    if (iid == IID_IMXXMLFilter) {
+    if (giid == IID_IMXXMLFilter) {
         *out = static_cast<IMXXMLFilter *>(new MXXMLFilterObj(owner));
         return S_OK;
     }
-    if (iid == IID_ISAXLocator || iid == IID_IVBSAXLocator) {
+    if (giid == IID_ISAXLocator || giid == IID_IVBSAXLocator) {
         auto *loc = new SAXLocatorObj(owner, 1, 1, nullptr, nullptr);
-        HRESULT hr = loc->QueryInterface(iid, out);
+        HRESULT hr = loc->QueryInterface(giid, out);
         loc->Release();
         return hr;
     }
-    if (iid == IID_ISAXEntityResolver || iid == IID_IVBSAXEntityResolver) {
+    if (giid == IID_ISAXEntityResolver || giid == IID_IVBSAXEntityResolver) {
         auto *er = new SAXEntityResolverObj(owner);
-        HRESULT hr = er->QueryInterface(iid, out);
+        HRESULT hr = er->QueryInterface(giid, out);
         er->Release();
         return hr;
     }
@@ -5401,46 +5475,47 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
 HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IVBSAXContentHandler) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IVBSAXContentHandler) {
         *out = static_cast<IVBSAXContentHandler *>(new MXWriterVBContentObj(owner));
         return S_OK;
     }
-    if (iid == IID_ISAXLexicalHandler || iid == IID_IVBSAXLexicalHandler) {
+    if (giid == IID_ISAXLexicalHandler || giid == IID_IVBSAXLexicalHandler) {
         auto *o = new MXWriterLexicalObj(owner);
-        HRESULT hr = o->QueryInterface(iid, out);
+        HRESULT hr = o->QueryInterface(giid, out);
         o->Release();
         return hr;
     }
-    if (iid == IID_ISAXDeclHandler || iid == IID_IVBSAXDeclHandler) {
+    if (giid == IID_ISAXDeclHandler || giid == IID_IVBSAXDeclHandler) {
         auto *o = new MXWriterDeclObj(owner);
-        HRESULT hr = o->QueryInterface(iid, out);
+        HRESULT hr = o->QueryInterface(giid, out);
         o->Release();
         return hr;
     }
-    if (iid == IID_ISAXDTDHandler || iid == IID_IVBSAXDTDHandler) {
+    if (giid == IID_ISAXDTDHandler || giid == IID_IVBSAXDTDHandler) {
         auto *o = new MXWriterDTDObj(owner);
-        HRESULT hr = o->QueryInterface(iid, out);
+        HRESULT hr = o->QueryInterface(giid, out);
         o->Release();
         return hr;
     }
-    if (iid == IID_ISAXErrorHandler || iid == IID_IVBSAXErrorHandler) {
+    if (giid == IID_ISAXErrorHandler || giid == IID_IVBSAXErrorHandler) {
         auto *o = new MXWriterErrorObj(owner);
-        HRESULT hr = o->QueryInterface(iid, out);
+        HRESULT hr = o->QueryInterface(giid, out);
         o->Release();
         return hr;
     }
-    if (iid == IID_IMXXMLFilter) {
+    if (giid == IID_IMXXMLFilter) {
         *out = static_cast<IMXXMLFilter *>(new MXXMLFilterObj(owner));
         return S_OK;
     }
-    if (iid == IID_IMXSchemaDeclHandler) {
+    if (giid == IID_IMXSchemaDeclHandler) {
         *out = static_cast<IMXSchemaDeclHandler *>(new MXSchemaDeclHandlerObj(owner));
         return S_OK;
     }
-    if (iid == IID_ISAXEntityResolver || iid == IID_IVBSAXEntityResolver) {
+    if (giid == IID_ISAXEntityResolver || giid == IID_IVBSAXEntityResolver) {
         auto *o = new SAXEntityResolverObj(owner);
-        HRESULT hr = o->QueryInterface(iid, out);
+        HRESULT hr = o->QueryInterface(giid, out);
         o->Release();
         return hr;
     }
@@ -5450,8 +5525,9 @@ HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)
 HRESULT tt_p2_web_xhr_callback_qi(tt::IUnknown *owner, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
-    if (!probe_qi(iid, out, &hr)) return hr;
-    if (iid == IID_IXMLHTTPRequest2Callback || iid == IID_IXMLHTTPRequest3Callback) {
+    GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (giid == IID_IXMLHTTPRequest2Callback || giid == IID_IXMLHTTPRequest3Callback) {
         *out = static_cast<IXMLHTTPRequest3Callback *>(new XMLHTTPRequest3CallbackObj(owner));
         return S_OK;
     }

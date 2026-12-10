@@ -162,25 +162,28 @@ static WINAPI void tt_RtlDeleteNoSplay(SPLAY *n, SPLAY **root) { splay_unlink(n,
 
 static WINAPI void tt_RtlInitializeGenericTable(GENERIC_TABLE *t, gcompare_t cmp, galloc_t alloc, gfree_t fr, void *ctx)
 {
+    if (!t) return;
     t->TableRoot = NULL;
     t->InsertOrderList.Flink = t->InsertOrderList.Blink = &t->InsertOrderList;
     t->OrderedPointer = &t->InsertOrderList;
     t->WhichOrderedElement = t->NumberGenericTableElements = 0;
     t->CompareRoutine = cmp; t->AllocateRoutine = alloc; t->FreeRoutine = fr; t->TableContext = ctx;
 }
-static WINAPI BOOLEAN tt_RtlIsGenericTableEmpty(GENERIC_TABLE *t) { return !t->TableRoot; }
-static WINAPI ULONG tt_RtlNumberGenericTableElements(GENERIC_TABLE *t) { return t->NumberGenericTableElements; }
+static WINAPI BOOLEAN tt_RtlIsGenericTableEmpty(GENERIC_TABLE *t) { return !t || !t->TableRoot; }
+static WINAPI ULONG tt_RtlNumberGenericTableElements(GENERIC_TABLE *t) { return t ? t->NumberGenericTableElements : 0; }
 static WINAPI void *tt_RtlInsertElementGenericTableFull(GENERIC_TABLE *t, void *buf, ULONG size, BOOLEAN *isnew, SPLAY *parent, int res)
 {
-    if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return gdata(parent); }
-    if (size > 0xFFFFFFFFu - GENERIC_HEADER) { if (isnew) *isnew = FALSE; return NULL; }
+    if (!t || (size && !buf)) { if (isnew) *isnew = FALSE; return NULL; }
+    if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return parent ? gdata(parent) : NULL; }
+    if ((res == TableInsertAsLeft || res == TableInsertAsRight) && !parent) { if (isnew) *isnew = FALSE; return NULL; }
+    if (size > 0xFFFFFFFFu - GENERIC_HEADER || !t->AllocateRoutine) { if (isnew) *isnew = FALSE; return NULL; }
     SPLAY *n = (SPLAY *)t->AllocateRoutine(t, GENERIC_HEADER + size);
     if (!n) { if (isnew) *isnew = FALSE; return NULL; }
     init_links(n);
     LIST_ENTRY_ *l = glist(n);
     l->Blink = t->InsertOrderList.Blink; l->Flink = &t->InsertOrderList;
     t->InsertOrderList.Blink->Flink = l; t->InsertOrderList.Blink = l;
-    memcpy(gdata(n), buf, size);
+    if (size) memcpy(gdata(n), buf, size);
     if (res == TableInsertAsLeft) { parent->LeftChild = n; n->Parent = parent; }
     else if (res == TableInsertAsRight) { parent->RightChild = n; n->Parent = parent; }
     t->NumberGenericTableElements++;
@@ -190,12 +193,14 @@ static WINAPI void *tt_RtlInsertElementGenericTableFull(GENERIC_TABLE *t, void *
 }
 static WINAPI void *tt_RtlInsertElementGenericTable(GENERIC_TABLE *t, void *buf, ULONG size, BOOLEAN *isnew)
 {
+    if (!t) { if (isnew) *isnew = FALSE; return NULL; }
     SPLAY *last; int res;
     SPLAY *n = generic_find(t, buf, &last, &res);
     return tt_RtlInsertElementGenericTableFull(t, buf, size, isnew, n ? n : last, res);
 }
 static WINAPI void *tt_RtlLookupElementGenericTableFull(GENERIC_TABLE *t, void *buf, SPLAY **node_or_parent, int *res)
 {
+    if (!t || !node_or_parent || !res) return NULL;
     SPLAY *last; int r;
     SPLAY *n = generic_find(t, buf, &last, &r);
     *node_or_parent = n ? n : last; *res = r;
@@ -203,6 +208,7 @@ static WINAPI void *tt_RtlLookupElementGenericTableFull(GENERIC_TABLE *t, void *
 }
 static WINAPI void *tt_RtlLookupElementGenericTable(GENERIC_TABLE *t, void *buf)
 {
+    if (!t) return NULL;
     SPLAY *last; int res;
     SPLAY *n = generic_find(t, buf, &last, &res);
     if (!n) return NULL;
@@ -211,6 +217,7 @@ static WINAPI void *tt_RtlLookupElementGenericTable(GENERIC_TABLE *t, void *buf)
 }
 static WINAPI BOOLEAN tt_RtlDeleteElementGenericTable(GENERIC_TABLE *t, void *buf)
 {
+    if (!t) return FALSE;
     SPLAY *last; int res;
     SPLAY *n = generic_find(t, buf, &last, &res);
     if (!n) return FALSE;
@@ -225,7 +232,7 @@ static WINAPI BOOLEAN tt_RtlDeleteElementGenericTable(GENERIC_TABLE *t, void *bu
 }
 static WINAPI void *tt_RtlEnumerateGenericTableWithoutSplaying(GENERIC_TABLE *t, void **restart)
 {
-    if (!t->TableRoot) return NULL;
+    if (!t || !restart || !t->TableRoot) return NULL;
     SPLAY *n;
     if (!*restart) { n = t->TableRoot; while (n->LeftChild) n = n->LeftChild; }
     else if (!(n = real_succ((SPLAY *)*restart))) return NULL;
@@ -235,7 +242,7 @@ static WINAPI void *tt_RtlEnumerateGenericTableWithoutSplaying(GENERIC_TABLE *t,
 /* the enumeration position is the root: the next element is the root's successor */
 static WINAPI void *tt_RtlEnumerateGenericTable(GENERIC_TABLE *t, BOOLEAN restart)
 {
-    if (!t->TableRoot) return NULL;
+    if (!t || !t->TableRoot) return NULL;
     SPLAY *n;
     if (restart) { n = t->TableRoot; while (n->LeftChild) n = n->LeftChild; }
     else if (!(n = real_succ(t->TableRoot))) return NULL;
@@ -245,6 +252,7 @@ static WINAPI void *tt_RtlEnumerateGenericTable(GENERIC_TABLE *t, BOOLEAN restar
 /* the index-th element in insertion order; the last position found is kept to walk from */
 static WINAPI void *tt_RtlGetElementGenericTable(GENERIC_TABLE *t, ULONG index)
 {
+    if (!t) return NULL;
     ULONG n = t->NumberGenericTableElements;
     if (index >= n) return NULL;
     LIST_ENTRY_ *l; ULONG steps; bool fwd;
@@ -416,20 +424,23 @@ ULONG avl_depth(BLINKS *n) { ULONG d = 0; while (n) { d++; n = n->Balance > 0 ? 
 
 static WINAPI void tt_RtlInitializeGenericTableAvl(AVL_TABLE *t, acompare_t cmp, aalloc_t alloc, afree_t fr, void *ctx)
 {
+    if (!t) return;
     memset(t, 0, sizeof *t);
     t->BalancedRoot.Parent = &t->BalancedRoot;
     t->CompareRoutine = cmp; t->AllocateRoutine = alloc; t->FreeRoutine = fr; t->TableContext = ctx;
 }
-static WINAPI BOOLEAN tt_RtlIsGenericTableEmptyAvl(AVL_TABLE *t) { return !aroot(t); }
-static WINAPI ULONG tt_RtlNumberGenericTableElementsAvl(AVL_TABLE *t) { return t->NumberGenericTableElements; }
+static WINAPI BOOLEAN tt_RtlIsGenericTableEmptyAvl(AVL_TABLE *t) { return !t || !aroot(t); }
+static WINAPI ULONG tt_RtlNumberGenericTableElementsAvl(AVL_TABLE *t) { return t ? t->NumberGenericTableElements : 0; }
 static WINAPI void *tt_RtlInsertElementGenericTableFullAvl(AVL_TABLE *t, void *buf, ULONG size, BOOLEAN *isnew, BLINKS *parent, int res)
 {
-    if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return adata(parent); }
-    if (size > 0xFFFFFFFFu - AVL_HEADER) { if (isnew) *isnew = FALSE; return NULL; }
+    if (!t || (size && !buf)) { if (isnew) *isnew = FALSE; return NULL; }
+    if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return parent ? adata(parent) : NULL; }
+    if (res != TableEmptyTree && !parent) { if (isnew) *isnew = FALSE; return NULL; }
+    if (size > 0xFFFFFFFFu - AVL_HEADER || !t->AllocateRoutine) { if (isnew) *isnew = FALSE; return NULL; }
     BLINKS *n = (BLINKS *)t->AllocateRoutine(t, AVL_HEADER + size);
     if (!n) { if (isnew) *isnew = FALSE; return NULL; }
     memset(n, 0, sizeof *n);
-    memcpy(adata(n), buf, size);
+    if (size) memcpy(adata(n), buf, size);
     if (res == TableEmptyTree) { t->BalancedRoot.RightChild = n; n->Parent = &t->BalancedRoot; }
     else if (res == TableInsertAsLeft) { parent->LeftChild = n; n->Parent = parent; }
     else { parent->RightChild = n; n->Parent = parent; }
@@ -442,12 +453,14 @@ static WINAPI void *tt_RtlInsertElementGenericTableFullAvl(AVL_TABLE *t, void *b
 }
 static WINAPI void *tt_RtlInsertElementGenericTableAvl(AVL_TABLE *t, void *buf, ULONG size, BOOLEAN *isnew)
 {
+    if (!t) { if (isnew) *isnew = FALSE; return NULL; }
     BLINKS *last; int res;
     BLINKS *n = avl_find(t, buf, &last, &res);
     return tt_RtlInsertElementGenericTableFullAvl(t, buf, size, isnew, n ? n : last, res);
 }
 static WINAPI void *tt_RtlLookupElementGenericTableFullAvl(AVL_TABLE *t, void *buf, BLINKS **node_or_parent, int *res)
 {
+    if (!t || !node_or_parent || !res) return NULL;
     BLINKS *last; int r;
     BLINKS *n = avl_find(t, buf, &last, &r);
     *node_or_parent = n ? n : last; *res = r;
@@ -455,6 +468,7 @@ static WINAPI void *tt_RtlLookupElementGenericTableFullAvl(AVL_TABLE *t, void *b
 }
 static WINAPI void *tt_RtlLookupElementGenericTableAvl(AVL_TABLE *t, void *buf)
 {
+    if (!t) return NULL;
     BLINKS *last; int res;
     BLINKS *n = avl_find(t, buf, &last, &res);
     return n ? adata(n) : NULL;
@@ -462,6 +476,7 @@ static WINAPI void *tt_RtlLookupElementGenericTableAvl(AVL_TABLE *t, void *buf)
 /* the first element (in sort order) equal to buf; *restart is set to enumerate on from it */
 static WINAPI void *tt_RtlLookupFirstMatchingElementGenericTableAvl(AVL_TABLE *t, void *buf, void **restart)
 {
+    if (!t) return NULL;
     BLINKS *last; int res;
     BLINKS *n = avl_find(t, buf, &last, &res);
     if (!n) return NULL;
@@ -471,6 +486,7 @@ static WINAPI void *tt_RtlLookupFirstMatchingElementGenericTableAvl(AVL_TABLE *t
 }
 static WINAPI BOOLEAN tt_RtlDeleteElementGenericTableAvl(AVL_TABLE *t, void *buf)
 {
+    if (!t) return FALSE;
     BLINKS *last; int res;
     BLINKS *n = avl_find(t, buf, &last, &res);
     if (!n) return FALSE;
@@ -485,6 +501,7 @@ static WINAPI BOOLEAN tt_RtlDeleteElementGenericTableAvl(AVL_TABLE *t, void *buf
 }
 static WINAPI void tt_RtlDeleteElementGenericTableAvlEx(AVL_TABLE *t, BLINKS *n)
 {
+    if (!t || !n) return;
     if (t->RestartKey == n) t->RestartKey = avl_prev(t, n);
     avl_unlink(t, n);
     t->NumberGenericTableElements--;
@@ -495,6 +512,7 @@ static WINAPI void tt_RtlDeleteElementGenericTableAvlEx(AVL_TABLE *t, BLINKS *n)
 }
 static WINAPI void *tt_RtlEnumerateGenericTableWithoutSplayingAvl(AVL_TABLE *t, void **restart)
 {
+    if (!t || !restart) return NULL;
     BLINKS *n = *restart ? avl_next(t, (BLINKS *)*restart) : avl_first(t);
     if (!n) return NULL;
     *restart = n;
@@ -502,6 +520,7 @@ static WINAPI void *tt_RtlEnumerateGenericTableWithoutSplayingAvl(AVL_TABLE *t, 
 }
 static WINAPI void *tt_RtlEnumerateGenericTableAvl(AVL_TABLE *t, BOOLEAN restart)
 {
+    if (!t) return NULL;
     if (restart) t->RestartKey = NULL;
     return tt_RtlEnumerateGenericTableWithoutSplayingAvl(t, (void **)&t->RestartKey);
 }
@@ -564,6 +583,7 @@ static WINAPI void *tt_RtlEnumerateGenericTableLikeADirectory(AVL_TABLE *t, avl_
 /* the index-th element in sort order; the last position found is kept to walk from */
 static WINAPI void *tt_RtlGetElementGenericTableAvl(AVL_TABLE *t, ULONG index)
 {
+    if (!t) return NULL;
     ULONG n = t->NumberGenericTableElements;
     if (index >= n) return NULL;
     BLINKS *cur; ULONG at;
@@ -602,6 +622,7 @@ void rb_rotate(RB_TREE *t, BNODE *n, int dir)   /* dir 0: left rotation (right c
  * an empty tree), and rebalances */
 static WINAPI void tt_RtlRbInsertNodeEx(RB_TREE *t, BNODE *parent, BOOLEAN right, BNODE *n)
 {
+    if (!t || !n) return;
     n->Children[0] = n->Children[1] = NULL;
     n->ParentValue = (ULONG_PTR)parent | 1;
     if (!parent) { t->Root = t->Min = n; }
@@ -622,6 +643,7 @@ static WINAPI void tt_RtlRbInsertNodeEx(RB_TREE *t, BNODE *parent, BOOLEAN right
 }
 static WINAPI void tt_RtlRbRemoveNode(RB_TREE *t, BNODE *z)
 {
+    if (!t || !z) return;
     if (t->Min == z) {   /* the next smallest: z has no left child */
         BNODE *m = z->Children[1];
         if (m) while (m->Children[0]) m = m->Children[0];
