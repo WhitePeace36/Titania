@@ -2741,7 +2741,6 @@ TT_GUID(IID_ADOConnectionConstruction_,  0x00000551, 0x0000, 0x0010, 0x80, 0x00,
 TT_GUID(IID__Collection_,                0x00000512, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x6d, 0x2e, 0xa4);
 TT_GUID(IID__DynaCollection_,            0x00000513, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x6d, 0x2e, 0xa4);
 TT_GUID(IID_Properties_,                 0x00000504, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x6d, 0x2e, 0xa4);
-TT_GUID(IID_Property_,                   0x00000503, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x6d, 0x2e, 0xa4);
 TT_GUID(IID_Fields15_,                   0x00000506, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x6d, 0x2e, 0xa4);
 TT_GUID(IID_Fields20_,                   0x0000054d, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x6d, 0x2e, 0xa4);
 TT_GUID(IID_Fields_,                     0x00000564, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x6d, 0x2e, 0xa4);
@@ -2757,9 +2756,7 @@ TT_GUID(IID_IRowsetLocate_,              0x0c733a7d, 0x2a1c, 0x11ce, 0xad, 0xe5,
 TT_GUID(IID_IRowsetScroll_,              0x0c733a7e, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(IID_IRowsetExactScroll_,         0x0c733a7f, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(IID_IRowsetFind_,                0x0c733a9d, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
-TT_GUID(DBPROPSET_DATASOURCEINFO_,       0xc8b522bb, 0x5cf3, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(DBPROPSET_DBINIT_,               0xc8b522bc, 0x5cf3, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
-TT_GUID(DBPROPSET_DBINITALL_,            0xc8b522ca, 0x5cf3, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(DBPROPSET_ROWSET_,               0xc8b522be, 0x5cf3, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 TT_GUID(DBPROPSET_PROVIDERROWSET_,       0x497c60e1, 0x7123, 0x11cf, 0xb1, 0x71, 0x00, 0xaa, 0x00, 0x57, 0x59, 0x9e);
 
@@ -2913,7 +2910,9 @@ public:
     }
     HRESULT WINAPI Next(ULONG c, CONNECTDATA_ *rg, ULONG *fetched) override
     {
-        if (c > 0 && (!rg || !tt_mem_writable(rg, c * sizeof(CONNECTDATA_)))) return E_POINTER;
+        size_t bytes = 0;
+        if (c > 0 && (!rg || !tt::checked_mul((size_t)c, sizeof(CONNECTDATA_), &bytes) || !tt_mem_writable(rg, bytes)))
+            return E_POINTER;
         if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
         if (c > 1 && !fetched) return E_POINTER;
         ULONG n = 0;
@@ -2963,7 +2962,9 @@ public:
     }
     HRESULT WINAPI Next(ULONG c, IConnectionPoint_ **rg, ULONG *fetched) override
     {
-        if (c > 0 && (!rg || !tt_mem_writable(rg, c * sizeof(void *)))) return E_POINTER;
+        size_t bytes = 0;
+        if (c > 0 && (!rg || !tt::checked_mul((size_t)c, sizeof(void *), &bytes) || !tt_mem_writable(rg, bytes)))
+            return E_POINTER;
         if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
         if (c > 1 && !fetched) return E_POINTER;
         ULONG n = 0;
@@ -4119,6 +4120,7 @@ public:
         else if (conn_var.vt == VT_DISPATCH && conn_var.pdispVal) conn_unk = conn_var.pdispVal;
         else if (ac && ac->v.vt == VT_UNKNOWN && ac->v.punkVal) conn_unk = ac->v.punkVal;
         else if (ac && ac->v.vt == VT_DISPATCH && ac->v.pdispVal) conn_unk = ac->v.pdispVal;
+        if (conn_unk && !probe_com_ptr(conn_unk)) return E_INVALIDARG;
 
         if (conn_unk && !tbl.empty()) {
             ADOConnectionConstruction15_ *cc = nullptr;
@@ -6316,30 +6318,6 @@ public:
     }
 };
 
-class SimpleErrorInfoObj final : public tt::Com<SimpleErrorInfoObj, IErrorInfo_> {
-    GUID guid_;
-    std::u16string src_;
-    std::u16string desc_;
-public:
-    SimpleErrorInfoObj(const GUID &g, std::u16string src, std::u16string desc)
-        : guid_(g), src_(std::move(src)), desc_(std::move(desc)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        HRESULT hr = S_OK;
-        const GUID *riid = tt_refiid_ptr(iid);
-        if (!probe_qi_args(riid, out, &hr)) return hr;
-        if (*riid == IID_IUnknown || *riid == IID_IErrorInfo_) {
-            AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    HRESULT WINAPI GetGUID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof(GUID))) return E_POINTER; *g = guid_; return S_OK; }
-    HRESULT WINAPI GetSource(BSTR *s) override { return copy_bstr_out(src_, s); }
-    HRESULT WINAPI GetDescription(BSTR *s) override { return copy_bstr_out(desc_, s); }
-    HRESULT WINAPI GetHelpFile(BSTR *s) override { return copy_bstr_out(u"", s); }
-    HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER; *c = 0; return S_OK; }
-};
-
 class ExtendedErrorInfoObj final : public tt::Com<ExtendedErrorInfoObj, IErrorRecords_> {
     struct Rec {
         OLEDB_ERRORINFO_ info;
@@ -6856,9 +6834,11 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 return E_INVALIDARG;
             DBPROPSET_ *sets = (DBPROPSET_ *)rgPropSets;
             for (ULONG s = 0; s < cPropSets; s++) {
-                if (!(sets[s].guidPropertySet == DBPROPSET_DBINIT_) || !sets[s].rgProperties) continue;
-                if (sets[s].cProperties > 4096 || !tt_mem_readable(sets[s].rgProperties, sets[s].cProperties * sizeof(DBPROP_)))
+                if (sets[s].cProperties == 0) continue;
+                if (!sets[s].rgProperties || sets[s].cProperties > 4096 ||
+                    !tt_mem_writable(sets[s].rgProperties, sets[s].cProperties * sizeof(DBPROP_)))
                     return E_INVALIDARG;
+                if (!(sets[s].guidPropertySet == DBPROPSET_DBINIT_)) continue;
                 for (ULONG i = 0; i < sets[s].cProperties; i++) {
                     int idx = find_prop_idx(sets[s].rgProperties[i].dwPropertyID);
                     if (idx < 0) { sets[s].rgProperties[i].dwStatus = 1; continue; }
@@ -7045,8 +7025,10 @@ public:
     HRESULT WINAPI GetData(ULONG_PTR, ULONG_PTR, void *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetNextRows(ULONG_PTR, intptr_t, intptr_t, ULONG_PTR *obt, ULONG_PTR **hrows) override
     {
-        if (obt && tt_mem_writable(obt, sizeof(ULONG_PTR))) *obt = 0;
-        if (hrows && tt_mem_writable(hrows, sizeof(ULONG_PTR *))) *hrows = nullptr;
+        if (!obt || !tt_mem_writable(obt, sizeof(ULONG_PTR)) ||
+            !hrows || !tt_mem_writable(hrows, sizeof(ULONG_PTR *)))
+            return E_INVALIDARG;
+        *obt = 0;
         return DB_S_ENDOFROWSET_;
     }
     HRESULT WINAPI ReleaseRows(ULONG_PTR, const ULONG_PTR [], DWORD [], DWORD [], DWORD []) override { return S_OK; }
