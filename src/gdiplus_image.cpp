@@ -433,7 +433,7 @@ static WINAPI GpStatus tt_GdipImageRotateFlip(GpImage *img, INT type)
     if (img->type != ImageTypeBitmap) return NotImplemented;
     GpBitmap *b = (GpBitmap *)img;
     if (b->locked) return WrongState;
-    if (b->busy) return ObjectBusy;
+    if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE)) return ObjectBusy;
     if (type == RotateNoneFlipNone) return Ok;
     /* as a 3-bit transform: rotation r (quarter turns clockwise) after an optional flip of x */
     UINT r = type & 3;
@@ -841,7 +841,7 @@ static WINAPI GpStatus tt_GdipBitmapConvertFormat(GpBitmap *b, PixelFormat fmt, 
     const wic_pf *dpf = gp_wic_format(fmt);
     if (!dpf) return fmt == PF_48bppRGB || fmt == PF_64bppARGB || fmt == PF_64bppPARGB || fmt == PF_16bppGrayScale ? NotImplemented : InvalidParameter;
     if (b->locked) return WrongState;
-    if (b->busy) return ObjectBusy;
+    if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE)) return ObjectBusy;
     if (fmt == b->fmt) return Ok;
     bool indexed = (fmt & 0x10000) != 0;
     if (indexed && !pal) return InvalidParameter;

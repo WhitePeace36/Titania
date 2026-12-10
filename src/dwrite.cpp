@@ -596,7 +596,8 @@ std::shared_ptr<FaceData> open_font_file_face(IDWriteFontFile *file, int index, 
     IDWriteFontFileStream *s = NULL;
     HRESULT hr = loader->CreateStreamFromKey(key, key_size, &s);
     loader->Release();
-    if (hr || !s) {
+    if (FAILED(hr) || !s) {
+        if (s) s->Release();
         if (out_hr) *out_hr = FAILED(hr) ? hr : DWRITE_E_FILENOTFOUND;
         return nullptr;
     }

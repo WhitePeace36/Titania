@@ -1250,7 +1250,7 @@ static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
     for (size_t i = 0; i < npix; i++) px[i] = 0x000d0b0cu;
     g->outold = f.SelectObject(dc, dib);
     g->outdc = dc; g->outdib = dib; g->outbits = (BYTE *)bits; g->outw = b->w; g->outh = b->h;
-    gp_lock_.hold_dc(); b->busy = 1;
+    gp_lock_.hold_dc(); __atomic_store_n(&b->busy, 1, __ATOMIC_RELEASE);
     *out = dc;
     return Ok;
 }
@@ -1299,7 +1299,7 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
     }
     f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib);
     g->outdc = nullptr; g->outdib = nullptr; g->outbits = nullptr;
-    b->busy = 0;
+    __atomic_store_n(&b->busy, 0, __ATOMIC_RELEASE);
     return st;
 }
 static WINAPI GpStatus tt_GdipFlush(GpGraphics *g, INT) { if (!g) return InvalidParameter; GP_LOCK(g); gdi().GdiFlush(); return Ok; }
@@ -1739,7 +1739,8 @@ static void arrow_update(GpCustomLineCap *c) { c->base_inset = c->arrow_w != 0 ?
 static WINAPI GpStatus tt_GdipCreateAdjustableArrowCap(REAL h, REAL w, BOOL fill, GpCustomLineCap **out)
 {
     if (!out || !isfinite(h) || !isfinite(w)) return InvalidParameter;
-    GpCustomLineCap *c = new GpCustomLineCap();
+    GpCustomLineCap *c = new (std::nothrow) GpCustomLineCap();
+    if (!c) return OutOfMemory;
     c->type = CustomLineCapTypeAdjustableArrow;
     c->base_cap = LineCapTriangle;
     c->arrow_h = h; c->arrow_w = w; c->arrow_fill = fill != FALSE;

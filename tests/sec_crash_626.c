@@ -207,6 +207,11 @@ static void test_webservices(void)
         const WCHAR *out_ptr = NULL;
         hr = pGetHdr(msg, 1, 18, 2 /* WS_READ_REQUIRED_POINTER */, NULL, &out_ptr, 0, NULL);
         CHECK(hr == E_INVALIDARG, "WsGetHeader(size=0) hr=%#lx", (unsigned long)hr);
+        /* M2: invalid readOption (0) and invalid non-NULL heap -> E_INVALIDARG */
+        hr = pGetHdr(msg, 1, 18, 0, NULL, &out_ptr, sizeof(out_ptr), NULL);
+        CHECK(hr == E_INVALIDARG, "WsGetHeader(readOption=0) hr=%#lx", (unsigned long)hr);
+        hr = pGetHdr(msg, 1, 18, 2, (void *)(uintptr_t)0xdeadbeef, &out_ptr, sizeof(out_ptr), NULL);
+        CHECK(hr == E_INVALIDARG, "WsGetHeader(invalid heap) hr=%#lx", (unsigned long)hr);
         hr = pGetHdr(msg, 1, 18, 2 /* WS_READ_REQUIRED_POINTER */, NULL, &out_ptr, sizeof(out_ptr), NULL);
         CHECK(hr == S_OK && out_ptr != NULL && memcmp(out_ptr, L"action", sizeof(L"action")) == 0,
               "WsGetHeader(TRANSPORT, WS_WSZ_TYPE) hr=%#lx ptr=%p", (unsigned long)hr, out_ptr);
@@ -252,6 +257,61 @@ static void test_webservices(void)
         ns = (const T_WS_XML_STRING *)(uintptr_t)0xdeadbeef;
         hr = pGetNs(rdr, &pfx, FALSE, &ns, NULL);
         CHECK(hr == S_FALSE && ns == NULL, "WsGetNamespaceFromPrefix(req=FALSE) hr=%#lx ns=%p", (unsigned long)hr, ns);
+
+        /* M1: writer-generated default xmlns in WS_XML_BUFFER read back via WsSetInputToBuffer */
+        typedef HRESULT (WINAPI *create_heap_t)(SIZE_T, SIZE_T, void *, ULONG, void **, void *);
+        typedef void    (WINAPI *free_heap_t)(void *);
+        typedef HRESULT (WINAPI *create_wtr_t)(void *, ULONG, void **, void *);
+        typedef void    (WINAPI *free_wtr_t)(void *);
+        typedef HRESULT (WINAPI *create_buf_t)(void *, void *, ULONG, void **, void *);
+        typedef HRESULT (WINAPI *set_out_buf_t)(void *, void *, void *, ULONG, void *);
+        typedef HRESULT (WINAPI *wr_start_t)(void *, const T_WS_XML_STRING *, const T_WS_XML_STRING *, const T_WS_XML_STRING *, void *);
+        typedef HRESULT (WINAPI *wr_xmlns_t)(void *, const T_WS_XML_STRING *, const T_WS_XML_STRING *, BOOL, void *);
+        typedef HRESULT (WINAPI *wr_end_t)(void *, void *);
+        typedef HRESULT (WINAPI *set_in_buf_t)(void *, void *, void *, ULONG, void *);
+        create_heap_t pCreateHeap = (create_heap_t)(void *)GetProcAddress(m, "WsCreateHeap");
+        free_heap_t pFreeHeap = (free_heap_t)(void *)GetProcAddress(m, "WsFreeHeap");
+        create_wtr_t pCreateWtr = (create_wtr_t)(void *)GetProcAddress(m, "WsCreateWriter");
+        free_wtr_t pFreeWtr = (free_wtr_t)(void *)GetProcAddress(m, "WsFreeWriter");
+        create_buf_t pCreateBuf = (create_buf_t)(void *)GetProcAddress(m, "WsCreateXmlBuffer");
+        set_out_buf_t pSetOutBuf = (set_out_buf_t)(void *)GetProcAddress(m, "WsSetOutputToBuffer");
+        wr_start_t pWrStart = (wr_start_t)(void *)GetProcAddress(m, "WsWriteStartElement");
+        wr_xmlns_t pWrXmlns = (wr_xmlns_t)(void *)GetProcAddress(m, "WsWriteXmlnsAttribute");
+        wr_end_t pWrEnd = (wr_end_t)(void *)GetProcAddress(m, "WsWriteEndElement");
+        set_in_buf_t pSetInBuf = (set_in_buf_t)(void *)GetProcAddress(m, "WsSetInputToBuffer");
+        if (pCreateHeap && pFreeHeap && pCreateWtr && pFreeWtr && pCreateBuf && pSetOutBuf && pWrStart && pWrXmlns && pWrEnd && pSetInBuf) {
+            void *heap = NULL, *wtr = NULL, *buf = NULL;
+            CHECK(pCreateHeap(65536, 0, NULL, 0, &heap, NULL) == S_OK && heap != NULL, "WsCreateHeap (M1)");
+            CHECK(pCreateWtr(NULL, 0, &wtr, NULL) == S_OK && wtr != NULL, "WsCreateWriter (M1)");
+            if (heap && wtr) {
+                CHECK(pCreateBuf(heap, NULL, 0, &buf, NULL) == S_OK && buf != NULL, "WsCreateXmlBuffer (M1)");
+                if (buf) {
+                    T_WS_XML_STRING elem_loc = { 1, (BYTE *)"t", NULL, 0 };
+                    T_WS_XML_STRING elem_ns  = { 2, (BYTE *)"ns", NULL, 0 };
+                    T_WS_XML_STRING empty_s  = { 0, NULL, NULL, 0 };
+                    CHECK(pSetOutBuf(wtr, buf, NULL, 0, NULL) == S_OK, "WsSetOutputToBuffer (M1)");
+                    CHECK(pWrStart(wtr, &empty_s, &elem_loc, &elem_ns, NULL) == S_OK, "WsWriteStartElement (M1)");
+                    CHECK(pWrXmlns(wtr, &empty_s, &elem_ns, FALSE, NULL) == S_OK, "WsWriteXmlnsAttribute (M1)");
+                    CHECK(pWrEnd(wtr, NULL) == S_OK, "WsWriteEndElement (M1)");
+                    CHECK(pSetInBuf(rdr, buf, NULL, 0, NULL) == S_OK, "WsSetInputToBuffer (M1)");
+                    CHECK(pReadTo(rdr, NULL, NULL, NULL, NULL) == S_OK, "WsReadToStartElement (M1)");
+                    const T_WS_XML_NODE *bnode = NULL;
+                    CHECK(pGetNode(rdr, &bnode, NULL) == S_OK && bnode != NULL, "WsGetReaderNode (M1)");
+                    if (bnode) {
+                        const T_WS_XML_ELEMENT_NODE *bel = (const T_WS_XML_ELEMENT_NODE *)bnode;
+                        CHECK(bel->attributeCount >= 1 && bel->attributes != NULL, "M1 attrCount=%lu", (unsigned long)bel->attributeCount);
+                        if (bel->attributeCount >= 1 && bel->attributes) {
+                            const T_WS_XML_ATTRIBUTE *ba = bel->attributes[0];
+                            CHECK(ba->isXmlNs && ba->localName && ba->localName->length == 5 &&
+                                  ba->localName->bytes != NULL && memcmp(ba->localName->bytes, "xmlns", 5) == 0,
+                                  "M1 writer default xmlns localName == \"xmlns\"");
+                        }
+                    }
+                }
+            }
+            if (wtr) pFreeWtr(wtr);
+            if (heap) pFreeHeap(heap);
+        }
         pFreeRdr(rdr);
     }
 }

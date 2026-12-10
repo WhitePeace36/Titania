@@ -484,7 +484,7 @@ static WINAPI GpStatus tt_GdipDisposeImage(GpImage *img)
     {
         tt::ScopedLock l(g_live_img_mu);
         if (!g_live_imgs || g_live_imgs->find(img) == g_live_imgs->end()) return ObjectBusy;
-        if (((GpBitmap *)img)->busy) return ObjectBusy;
+        if (__atomic_load_n(&((GpBitmap *)img)->busy, __ATOMIC_ACQUIRE)) return ObjectBusy;
         g_live_imgs->erase(img);
     }
     delete (GpBitmap *)img;
@@ -540,7 +540,7 @@ static WINAPI GpStatus tt_GdipImageSelectActiveFrame(GpImage *img, const GUID *d
     if (!b || (dim && *dim != frame_dimension(img)) || index >= b->frames) return InvalidParameter;
     if (b->locked) return WrongState;
     /* a Graphics on it handed out its HDC: the DIB has this frame's size (GdipReleaseDC writes it back) */
-    if (b->busy) return ObjectBusy;
+    if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE)) return ObjectBusy;
     if (index == b->active) return Ok;
     if (!b->dec) return InvalidParameter;
     GpStatus st = decode_frame(b->dec, index, b);
@@ -603,7 +603,7 @@ static WINAPI GpStatus tt_GdipBitmapLockBits(GpBitmap *b, const GpRect *rc, UINT
     const wic_pf *pf = gp_wic_format(fmt);
     if (!pf) return NotImplemented;
     int unlocked = 0;
-    if (b->busy || !__atomic_compare_exchange_n(&b->locked, &unlocked, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return WrongState;
+    if (__atomic_load_n(&b->busy, __ATOMIC_ACQUIRE) || !__atomic_compare_exchange_n(&b->locked, &unlocked, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return WrongState;
     GpStatus st = lock_bits(b, r, mode, fmt, pf, d);
     __atomic_store_n(&b->locked, st == Ok ? 2 : 0, __ATOMIC_RELEASE);
     return st;

@@ -108,6 +108,10 @@ static bool valid_message(const WS_MESSAGE *m) {
     return m && probe_read_t(m) && m->magic == MAGIC_MSG;
 }
 
+static bool valid_heap(const WS_HEAP *h) {
+    return h && probe_read_t(h) && h->magic == MAGIC_HEAP;
+}
+
 HRESULT WINAPI WsGetHeaderAttributes(WS_MESSAGE *message, WS_XML_READER *reader, ULONG *headerAttributes, WS_ERROR *error);
 HRESULT WINAPI WsAbortServiceHost(WS_SERVICE_HOST *serviceHost, WS_ERROR *error);
 
@@ -416,6 +420,8 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                            WS_READ_OPTION readOption, WS_HEAP *heap, void *value,
                            ULONG valueSize, WS_ERROR *error) {
     if (!valid_message(message) || !value || valueSize == 0 || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (readOption < WS_READ_REQUIRED_VALUE || readOption > WS_READ_NILLABLE_POINTER) return E_INVALIDARG;
+    if (heap && !valid_heap(heap)) return E_INVALIDARG;
     if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
     const char *lname = header_local_name(headerType);
     if (!lname) return E_INVALIDARG;
@@ -471,8 +477,7 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
         if (valueType == WS_WSZ_TYPE) {
             if (valueSize != sizeof(WCHAR *)) return E_INVALIDARG;
             std::u16string u16 = utf8_to_utf16(src->data(), src->size());
-            WCHAR *p = u16.empty() ? (WCHAR *)heap_alloc_zero(targetHeap, sizeof(WCHAR))
-                                   : heap_dup_wstr(targetHeap, (const WCHAR *)u16.data(), (ULONG)u16.size(), true);
+            WCHAR *p = heap_dup_wstr(targetHeap, (const WCHAR *)u16.data(), (ULONG)u16.size(), true);
             if (!p) return WS_E_QUOTA_EXCEEDED;
             memcpy(value, &p, sizeof(p));
             return S_OK;

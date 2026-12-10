@@ -556,6 +556,8 @@ void xmlnode_unlink(XmlNode *n) {
 static BYTE kEmptyXmlNsByte[1] = { 0 };
 
 static void sync_attr_pub(XmlNode::OwnedAttr *a) {
+    if (a->pub.isXmlNs && a->localNameStr.empty())
+        a->localNameStr = a->prefixStr.empty() ? "xmlns" : a->prefixStr;
     a->prefixWs = make_xml_string_view(a->prefixStr);
     a->localNameWs = make_xml_string_view(a->localNameStr);
     a->pub.prefix = &a->prefixWs;
@@ -4038,7 +4040,7 @@ static void writer_ensure_ns_declared(WS_XML_WRITER *w, XmlNode *elem, std::stri
         if (!isAttr && !pfx.empty()) pfx.clear();
         if (!isAttr && !prefix_bound_to_ns(elem, "", "")) {
             auto *a = new (std::nothrow) XmlNode::OwnedAttr();
-            if (a) { a->pub.isXmlNs = 1; a->prefixStr.clear(); a->valStr.clear(); elem->attrs.push_back(a); }
+            if (a) { a->pub.isXmlNs = 1; a->prefixStr.clear(); a->localNameStr = "xmlns"; a->valStr.clear(); elem->attrs.push_back(a); }
         }
         return;
     }
@@ -4071,7 +4073,7 @@ static void writer_ensure_ns_declared(WS_XML_WRITER *w, XmlNode *elem, std::stri
         }
         /* Declare default namespace xmlns="..." */
         auto *a = new (std::nothrow) XmlNode::OwnedAttr();
-        if (a) { a->pub.isXmlNs = 1; a->prefixStr.clear(); a->localNameStr.clear(); a->valStr = ns; elem->attrs.push_back(a); }
+        if (a) { a->pub.isXmlNs = 1; a->prefixStr.clear(); a->localNameStr = "xmlns"; a->valStr = ns; elem->attrs.push_back(a); }
     }
 }
 
@@ -4196,7 +4198,7 @@ HRESULT WINAPI WsWriteXmlnsAttribute(WS_XML_WRITER *writer, const WS_XML_STRING 
     a->pub.isXmlNs = 1;
     a->pub.singleQuote = singleQuote ? 1 : 0;
     a->prefixStr = pfx;
-    a->localNameStr = pfx;
+    a->localNameStr = pfx.empty() ? "xmlns" : pfx;
     a->valStr = uri;
     xmlnode_add_attr(writer->curElem, a);
     writer->serializedDirty = true;
