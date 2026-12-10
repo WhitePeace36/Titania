@@ -146,6 +146,33 @@ recurring across new code:
        Flags narrowing guest virtual addresses (`(DWORD)(uintptr_t)ptr`,
        `(uint32_t)(uintptr_t)addr`, etc.) outside 32-bit `#ifdef` guards and
        non-truncating masks/shifts/handle-ID/logging idioms.
+ 33. missing-winapi-on-export:
+       Flags `TT_EXPORTS` functions (outside `cdecl` CRT DLLs and explicit
+       `CDECL`/varargs exports) and virtual COM/WinRT interface methods (except
+       destructors) missing `WINAPI`/`__stdcall`/`STDMETHODCALLTYPE`.
+ 34. wchar-t-on-linux:
+       Flags `wchar_t`, `L"..."`/`L'...'` wide literals, and glibc `wcs*`/
+       `swprintf` calls in `src/` (Linux `wchar_t` is 4 bytes vs 2-byte `WCHAR`).
+ 35. long-in-win32-struct:
+       Flags raw host `long`/`unsigned long` fields (not `long long`/`LONG`/
+       `ULONG`) inside `#pragma pack` or Win32/NT/COM ABI structs.
+ 36. unhandled-eintr-syscall:
+       Flags blocking Linux syscalls (`read`/`write`/`pread`/`pwrite`/`poll`/
+       `ppoll`/`epoll_wait`/`accept4`/`recvmsg`/`sendmsg`/`waitpid`/`flock`/
+       `sem_wait`) lacking an `EINTR` retry/handling path.
+ 37. signal-handler-unsafe-call:
+       Flags async-signal-unsafe calls (`malloc`/`calloc`/`realloc`/`free`/
+       `new`/`delete`/`pthread_mutex_lock`/`ScopedLock`/`fprintf`/`printf`/
+       `std::string`/`push_back`/`tt_log`) inside `sa_handler`/`sa_sigaction`
+       signal handlers.
+ 38. static-com-global-dtor:
+       Flags static or file/namespace-scope `tt::ComPtr<...>` (or STL containers
+       holding `ComPtr<...>`) whose `__cxa_atexit` destructors call COM
+       `Release()` during process teardown.
+ 39. loader-lock-hazard:
+       Reuses `_iter_under_lock` to flag blocking waits (`WaitForSingleObject`,
+       `WaitForMultipleObjects`, `pthread_join`, `tt_futex_wait`) or recursive
+       `LoadLibrary`/`tt_load_library` calls while holding `tt_loader_lock`.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -3745,6 +3772,591 @@ def check_guest_va_u32_truncation(files: Sequence[Tuple[str, str]], cache: "Code
 
 
 # ---------------------------------------------------------------------------
+# Check 33: Missing WINAPI / __stdcall on TT_EXPORTS & COM virtual methods
+# ---------------------------------------------------------------------------
+
+_C33_CDECL_DLL_PREFIXES = (
+    "msvcrt", "ucrtbase", "vcruntime", "api-ms-win-crt-", "msvcp", "msvcirt",
+    "msvcr", "concrt", "vcomp", "winsqlite3", "libcurl", "zlib", "crtdll",
+)
+_C33_CALLCONV_OK_RE = re.compile(
+    r'\b(?:WINAPI|__stdcall|STDMETHODCALLTYPE|STDAPI|APIENTRY|STDMETHODIMP|CDECL|__cdecl|ms_abi|'
+    r'[A-Z0-9_]*FASTCALL|[A-Z0-9_]*THISCALL|fastcall|thiscall)\b'
+)
+_C33_COM_BASE_RE = re.compile(
+    r'\b(?:(?:tt::)?IUnknown|(?:tt::)?IDispatch|(?:tt::)?IInspectable|(?:tt::)?IActivationFactory)\b'
+)
+_C33_CLASS_HDR_RE = re.compile(r'\b(?:struct|class)\s+([A-Za-z_]\w*)(?:\s+final)?\s*:\s*([^{;]+)\{')
+_C33_VIRT_DECL_LINE_RE = re.compile(r'\bvirtual\b([^;{}]*)\(')
+
+
+def _c33_is_cdecl_dll(dll: str) -> bool:
+    return dll.startswith(_C33_CDECL_DLL_PREFIXES)
+
+
+def check_missing_winapi_on_export(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    # Build map of symbol -> set of DLLs exporting it
+    sym_dlls: Dict[str, Set[str]] = {}
+    file_sym_dlls: Dict[Tuple[str, str], Set[str]] = {}
+    xre = re.compile(
+        r'\bTT_X\(\s*([A-Za-z_]\w*)\s*\)|'
+        r'\{\s*"[^"]+"\s*,\s*(?:\(\s*void\s*\*\s*\)\s*)?&?\s*([A-Za-z_][\w:]*)\s*\}'
+    )
+    for exp_rel, dll, _, blk in cache.tt_export_blocks():
+        for xm in xre.finditer(blk):
+            sym = ("tt_" + xm.group(1)) if xm.group(1) else xm.group(2)
+            if sym in ("nullptr", "NULL"):
+                continue
+            sym_dlls.setdefault(sym, set()).add(dll)
+            file_sym_dlls.setdefault((exp_rel, sym), set()).add(dll)
+            bare = sym.split("::")[-1]
+            if bare != sym:
+                sym_dlls.setdefault(bare, set()).add(dll)
+                file_sym_dlls.setdefault((exp_rel, bare), set()).add(dll)
+
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        no_str = cache.stripped_no_strings(rel)
+
+        # (a) Exported functions in non-cdecl DLLs missing calling convention
+        if rel.endswith(".cpp"):
+            for fn in cache.functions(rel):
+                bare = fn.name.split("::")[-1]
+                is_static = bool(re.search(r'\bstatic\b', fn.hdr))
+                if is_static:
+                    # Internal-linkage `static` functions can only be exported from the same TU
+                    dlls = file_sym_dlls.get((rel, fn.name)) or file_sym_dlls.get((rel, bare))
+                else:
+                    dlls = sym_dlls.get(fn.name) or sym_dlls.get(bare)
+                if not dlls:
+                    continue
+                if all(_c33_is_cdecl_dll(d) for d in dlls):
+                    continue
+                if "..." in fn.params:
+                    continue
+                if _C33_CALLCONV_OK_RE.search(fn.hdr):
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="missing-winapi-on-export",
+                    path=rel,
+                    line=fn.start_line,
+                    key=f"{qual}:export",
+                    message=(
+                        f"exported function `{qual}` (in `{sorted(dlls)[0]}`) is missing `WINAPI` / `__stdcall` "
+                        "(SysV ABI mismatch crashes guest callers on x86_64/i386)"
+                    ),
+                ))
+
+        # (b) Virtual methods in COM/WinRT structs missing WINAPI / STDMETHODCALLTYPE
+        if "virtual" in raw and _C33_COM_BASE_RE.search(raw):
+            for cm in _C33_CLASS_HDR_RE.finditer(no_str):
+                cname, bases = cm.group(1), cm.group(2)
+                if not _C33_COM_BASE_RE.search(bases):
+                    continue
+                end_b = _extract_balanced_braces(no_str, cm.end() - 1)
+                cbody = no_str[cm.end() - 1:end_b]
+                flat = _flatten_class_top_level(cbody)
+                for vm in _C33_VIRT_DECL_LINE_RE.finditer(flat):
+                    sig = vm.group(1)
+                    if "~" in sig:
+                        continue
+                    if _C33_CALLCONV_OK_RE.search(sig):
+                        continue
+                    nm = re.search(r'([A-Za-z_]\w*)\s*$', sig)
+                    mname = nm.group(1) if nm else "?"
+                    p_end = _extract_balanced_parens(flat, vm.end() - 1)
+                    if "..." in flat[vm.end():p_end]:
+                        continue
+                    line = _line_no(no_str, cm.end() - 1 + vm.start())
+                    findings.append(Finding(
+                        check="missing-winapi-on-export",
+                        path=rel,
+                        line=line,
+                        key=f"{cname}::{mname}:com_virtual",
+                        message=(
+                            f"COM/WinRT virtual method `{cname}::{mname}` is missing `WINAPI` / `STDMETHODCALLTYPE` "
+                            "(vtable slot uses SysV ABI instead of Windows ms_abi/stdcall)"
+                        ),
+                    ))
+                    break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 34: Linux 4-byte wchar_t / L"..." / glibc wcs* calls in src/
+# ---------------------------------------------------------------------------
+
+_C34_WCHAR_T_RE = re.compile(r'\bwchar_t\b')
+_C34_WCS_CALL_RE = re.compile(r'\b(wcslen|wcscmp|wcsncmp|wcscpy|wcsncpy|wcschr|wcsrchr|wcsstr|swprintf)\s*\(')
+# Single-pass literal tokenizer so normal char literal `'L'` is consumed whole and never split into `L'...'`
+_C34_LIT_TOK_RE = re.compile(
+    r'(?<![A-Za-z0-9_])(L)(?:"[^"\\\n]*(?:\\.[^"\\\n]*)*"|\'[^\'\\\n]*(?:\\.[^\'\\\n]*)*\')|'
+    r'"[^"\\\n]*(?:\\.[^"\\\n]*)*"|\'[^\'\\\n]*(?:\\.[^\'\\\n]*)*\''
+)
+_C34_FAST_WORDS = ("wchar_t", "wcslen(", "wcscmp(", "wcsncmp(", "wcscpy(", "wcsncpy(", "wcschr(", "wcsrchr(", "wcsstr(", "swprintf(", 'L"', "L'")
+
+
+def _c34_win32_lines(raw: str) -> Set[int]:
+    """Return 1-based line numbers inside `#ifdef _WIN32` / `#if defined(_WIN32)` blocks."""
+    guarded: Set[int] = set()
+    stack: List[bool] = []
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        m = _C32_PP_RE.match(line)
+        if m:
+            kw, rest = m.group(1), m.group(2)
+            if kw in ("ifdef", "if"):
+                stack.append("_WIN32" in rest and "!" not in rest)
+            elif kw == "ifndef":
+                stack.append(False)
+            elif kw == "else":
+                if stack:
+                    stack[-1] = False
+            elif kw == "elif":
+                if stack:
+                    stack[-1] = "_WIN32" in rest and "!" not in rest
+            elif kw == "endif":
+                if stack:
+                    stack.pop()
+            continue
+        if any(stack):
+            guarded.add(lineno)
+    return guarded
+
+
+def check_wchar_t_on_linux(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if not any(w in raw for w in _C34_FAST_WORDS):
+            continue
+        win32_lines = _c34_win32_lines(raw) if "_WIN32" in raw else set()
+        no_str = cache.stripped_no_strings(rel)
+        reported_lines: Set[int] = set()
+
+        if "wchar_t" in no_str:
+            for m in _C34_WCHAR_T_RE.finditer(no_str):
+                ln = _line_no(no_str, m.start())
+                if ln in win32_lines or ln in reported_lines:
+                    continue
+                enclosing, _ = find_enclosing_function(no_str, m.start())
+                reported_lines.add(ln)
+                findings.append(Finding(
+                    check="wchar-t-on-linux",
+                    path=rel,
+                    line=ln,
+                    key=f"{enclosing}:wchar_t",
+                    message=f"in `{enclosing}`: uses Linux 4-byte `wchar_t` (use 2-byte `WCHAR` / `char16_t`)",
+                ))
+
+        for m in _C34_WCS_CALL_RE.finditer(no_str):
+            pre_c = no_str[max(0, m.start() - 2):m.start()]
+            if pre_c.endswith(".") or pre_c == "->":
+                continue
+            ln = _line_no(no_str, m.start())
+            if ln in win32_lines or ln in reported_lines:
+                continue
+            enclosing, _ = find_enclosing_function(no_str, m.start())
+            reported_lines.add(ln)
+            findings.append(Finding(
+                check="wchar-t-on-linux",
+                path=rel,
+                line=ln,
+                key=f"{enclosing}:{m.group(1)}",
+                message=f"in `{enclosing}`: calls glibc 4-byte `{m.group(1)}()` on Windows 2-byte `WCHAR` (use `tt_wcs*` / UTF-16 helpers)",
+            ))
+
+        if 'L"' in raw or "L'" in raw:
+            stripped = cache.stripped(rel)
+            for m in _C34_LIT_TOK_RE.finditer(stripped):
+                if not m.group(1):
+                    continue
+                ln = _line_no(stripped, m.start())
+                if ln in win32_lines or ln in reported_lines:
+                    continue
+                enclosing, _ = find_enclosing_function(no_str, m.start())
+                reported_lines.add(ln)
+                findings.append(Finding(
+                    check="wchar-t-on-linux",
+                    path=rel,
+                    line=ln,
+                    key=f"{enclosing}:wide_lit",
+                    message=f"in `{enclosing}`: uses Linux 4-byte wide literal `L\"...\"`/`L'...'` (use UTF-16 `u\"...\"`/`u'...'`)",
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 35: Raw host `long` / `unsigned long` inside Win32 / packed structs
+# ---------------------------------------------------------------------------
+
+_C35_STRUCT_HDR_RE = re.compile(r'\b(?:struct|union)\s+([A-Za-z_]\w*)?(?:\s+__attribute__\s*\(\([^)]*\)\))?\s*(?::[^{;]+)?\{')
+_C35_WIN32_FIELD_RE = re.compile(
+    r'\b(?:DWORD|WORD|BYTE|WCHAR|HANDLE|HWND|GUID|HRESULT|LARGE_INTEGER|ULARGE_INTEGER|'
+    r'UNICODE_STRING|ULONG|LONG|ULONG_PTR|LONG_PTR|PVOID|LPVOID|BSTR|VARIANT|CLSID|IID|NTSTATUS|UINT32|UINT16)\b'
+)
+_C35_HOST_LONG_FIELD_RE = re.compile(
+    r'(?:^|[;{}])\s*(?:const\s+|volatile\s+)?(?:unsigned\s+|signed\s+)?long\b(?!\s+(?:long|double)\b)\s+[*\s]*([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?::\s*\d+\s*)?(?:=[^;]+)?;'
+)
+
+
+def _c35_packed_lines(raw: str) -> Set[int]:
+    """Return 1-based line numbers inside `#pragma pack(push, ...)` blocks."""
+    packed: Set[int] = set()
+    depth = 0
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        if "#pragma" in line and "pack" in line:
+            if "push" in line:
+                depth += 1
+            elif "pop" in line:
+                depth = max(0, depth - 1)
+            continue
+        if depth > 0:
+            packed.add(lineno)
+    return packed
+
+
+_C35_HOST_INTERNAL_RE = re.compile(
+    r'\b(?:std::|pthread_|tt::|tt_object|tt_thread|CURL|wl_|VkInstance|VkDevice)\b'
+)
+
+
+def check_long_in_win32_struct(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith(("src/", "include/")):
+            continue
+        raw = cache.raw(rel)
+        if "long" not in raw or ("struct" not in raw and "union" not in raw):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        packed_lines = _c35_packed_lines(raw) if "pack" in raw else set()
+        for sm in _C35_STRUCT_HDR_RE.finditer(no_str):
+            end_b = _extract_balanced_braces(no_str, sm.end() - 1)
+            sbody = no_str[sm.end() - 1:end_b]
+            if "long" not in sbody:
+                continue
+            start_line = _line_no(no_str, sm.start())
+            is_packed = (start_line in packed_lines) or ("packed" in sm.group(0))
+            if not is_packed:
+                if _C35_HOST_INTERNAL_RE.search(sbody) or not _C35_WIN32_FIELD_RE.search(sbody):
+                    continue
+            flat = _flatten_class_top_level(sbody)
+            lm = _C35_HOST_LONG_FIELD_RE.search(flat)
+            if lm:
+                sname = sm.group(1) or "<anon>"
+                fname = lm.group(1)
+                line = _line_no(no_str, sm.end() - 1 + lm.start())
+                findings.append(Finding(
+                    check="long-in-win32-struct",
+                    path=rel,
+                    line=line,
+                    key=f"{sname}:{fname}",
+                    message=(
+                        f"in struct `{sname}`: field `{fname}` uses host `long`/`unsigned long` "
+                        "(8 bytes on Linux x86_64 vs 4 bytes on Windows LLP64; use `LONG`/`ULONG`/`int32_t`/`uint32_t`)"
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 36: Blocking Linux syscalls missing EINTR handling
+# ---------------------------------------------------------------------------
+
+_C36_SYSCALL_RE = re.compile(
+    r'\b(read|write|pread|pwrite|poll|ppoll|epoll_wait|accept4|recvmsg|sendmsg|waitpid|flock|sem_wait)\s*\('
+)
+_C36_FAST_WORDS = (
+    "read(", "write(", "pread(", "pwrite(", "poll(", "ppoll(",
+    "epoll_wait(", "accept4(", "recvmsg(", "sendmsg(", "waitpid(", "flock(", "sem_wait(",
+)
+_C36_DEBUG_FN_RE = re.compile(r'(?:log|dump|trace|crash|handler|abort|panic|print|relay|dbg)', re.IGNORECASE)
+
+
+def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if not any(w in raw for w in _C36_FAST_WORDS):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        local_fn_names = {f.name.split("::")[-1] for f in cache.functions(rel)}
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if _C36_DEBUG_FN_RE.search(bare):
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if not any(w in body for w in _C36_FAST_WORDS):
+                continue
+            # If the function explicitly handles EINTR anywhere, skip (retry loop or EINTR check present)
+            if "EINTR" in body:
+                continue
+            param_names: Set[str] = set()
+            for seg in _split_top_level_args(fn.params):
+                pm = re.search(r'([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?:=[^,]*)?$', seg.strip())
+                if pm:
+                    param_names.add(pm.group(1))
+            for cm in _C36_SYSCALL_RE.finditer(body):
+                pre_c = body[max(0, cm.start() - 2):cm.start()]
+                if pre_c.endswith(".") or pre_c == "->":
+                    continue
+                if _C27_CLASS_QUAL_RE.search(body[max(0, cm.start() - 32):cm.start()]):
+                    continue
+                cname = cm.group(1)
+                pre_tok = body[max(0, cm.start() - 4):cm.start()].rstrip()
+                if not pre_tok.endswith("::") and (cname in local_fn_names or cname in param_names):
+                    continue
+                end_p = _extract_balanced_parens(body, cm.end() - 1)
+                inner = body[cm.end():end_p - 1] if end_p > cm.end() else ""
+                args = _split_top_level_args(inner)
+                # Verify POSIX arity to avoid C++ helper collisions
+                arity_ok = (
+                    (cname in ("read", "write", "poll", "recvmsg", "sendmsg", "waitpid") and len(args) == 3)
+                    or (cname in ("pread", "pwrite", "ppoll", "epoll_wait", "accept4") and len(args) == 4)
+                    or (cname == "flock" and len(args) == 2)
+                    or (cname == "sem_wait" and len(args) == 1)
+                )
+                if not arity_ok:
+                    continue
+                # Exempt non-blocking calls & stdio debug writes
+                if cname == "write" and args[0].strip() in ("1", "2", "STDOUT_FILENO", "STDERR_FILENO"):
+                    continue
+                if cname in ("recvmsg", "sendmsg") and "MSG_DONTWAIT" in args[2]:
+                    continue
+                if cname == "waitpid" and "WNOHANG" in args[2]:
+                    continue
+                if cname == "flock" and ("LOCK_NB" in args[1] or "LOCK_UN" in args[1]):
+                    continue
+                if cname in ("read", "write") and re.search(r'\b\w*(?:wake|evfd|efd|notify_fd|sig_fd)\w*\b', args[0], re.IGNORECASE):
+                    continue
+                if cname in ("poll", "epoll_wait") and args[-1].strip() == "0":
+                    continue
+                if cname == "read" and ("eventfd" in body or "pipe" in body) and "O_NONBLOCK" in body:
+                    continue
+                if cname in ("read", "write", "recvmsg", "sendmsg", "accept4") and ("SOCK_NONBLOCK" in body or "O_NONBLOCK" in body or "EFD_NONBLOCK" in body):
+                    continue
+                # Exempt tiny passthrough wrappers that return the raw syscall result directly to caller
+                if re.match(r'^\s*return\s*$', body[:cm.start()]):
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="unhandled-eintr-syscall",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + 1 + cm.start()),
+                    key=f"{qual}:{cname}",
+                    message=(
+                        f"in `{qual}`: blocking `{cname}()` has no `EINTR` retry/handling "
+                        "(Titania's SIG_SUSPEND/SIG_IOWAKE signals can interrupt syscalls)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 37: Async-signal-unsafe calls inside sa_handler / sa_sigaction handlers
+# ---------------------------------------------------------------------------
+
+_C37_REG_RE = re.compile(r'\.\s*sa_(?:handler|sigaction)\s*=\s*(?:(?:\([^)]*\)\s*)?&?\s*([A-Za-z_]\w*)|(\[[^\]]*\]\s*\([^)]*\)\s*\{))')
+_C37_SKIP_HANDLERS = frozenset(("SIG_DFL", "SIG_IGN", "SIG_ERR", "NULL", "nullptr", "h", "prev", "old", "fn", "cb"))
+_C37_UNSAFE_RE = re.compile(
+    r'\b(malloc|calloc|realloc|free|pthread_mutex_lock|ScopedLock|fprintf|printf)\s*\(|'
+    r'\b(std::string)\b|'
+    r'\.\s*(push_back|emplace_back)\s*\(|'
+    r'(?<!\.)(?<!->)\b(new|delete)\s+(?!\()'
+)
+
+
+def _c37_scan_handler_body(body: str, rel: str, no_str: str, base_off: int, hname: str) -> Optional[Finding]:
+    for um in _C37_UNSAFE_RE.finditer(body):
+        tok = um.group(1) or um.group(2) or um.group(3) or um.group(4)
+        return Finding(
+            check="signal-handler-unsafe-call",
+            path=rel,
+            line=_line_no(no_str, base_off + um.start()),
+            key=f"{hname}:{tok}",
+            message=(
+                f"in signal handler `{hname}`: async-signal-unsafe `{tok}` called inside signal handler "
+                "(can deadlock heap/stdio/mutexes; defer to a watcher thread or use raw `write(2, ...)`)"
+            ),
+        )
+    return None
+
+
+def check_signal_handler_unsafe_call(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "sa_handler" not in raw and "sa_sigaction" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        named_handlers: Set[str] = set()
+        for rm in _C37_REG_RE.finditer(no_str):
+            if rm.group(1):
+                hname = rm.group(1)
+                if hname not in _C37_SKIP_HANDLERS:
+                    named_handlers.add(hname)
+            elif rm.group(2):
+                brace = rm.end() - 1
+                end_b = _extract_balanced_braces(no_str, brace)
+                lbody = no_str[brace + 1:end_b - 1]
+                enclosing, _ = find_enclosing_function(no_str, rm.start())
+                f = _c37_scan_handler_body(lbody, rel, no_str, brace + 1, f"{enclosing}:<lambda>")
+                if f:
+                    findings.append(f)
+        if not named_handlers:
+            continue
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if bare not in named_handlers:
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            f = _c37_scan_handler_body(body, rel, no_str, fn.body_start + 1, bare)
+            if f:
+                findings.append(f)
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 38: Static / file-scope tt::ComPtr<...> global destructors
+# ---------------------------------------------------------------------------
+
+_C38_STATIC_COMPTR_RE = re.compile(
+    r'\bstatic\s+(?:const\s+)?(?:(?:tt::)?ComPtr\s*<[^;{}<>]+>|'
+    r'std::(?:vector|unordered_map|map|list|deque|set)\s*<[^;{}]*?(?:tt::)?ComPtr\s*<[^;{}<>]+>[^;{}]*?>)'
+    r'\s+([A-Za-z_]\w*)\s*(?=[;={])'
+)
+_C38_GLOBAL_COMPTR_RE = re.compile(
+    r'^[ \t]*(?:(?:tt::)?ComPtr\s*<[^;{}<>]+>|'
+    r'std::(?:vector|unordered_map|map|list|deque|set)\s*<[^;{}]*?(?:tt::)?ComPtr\s*<[^;{}<>]+>[^;{}]*?>)'
+    r'\s+([A-Za-z_]\w*)\s*(?=[;={])',
+    re.MULTILINE,
+)
+_C38_CLS_HDR_RE = re.compile(
+    r'\b(?:struct|class|union)\s+(?:[A-Za-z_]\w*\s+)?(?:final\s+)?(?::[^{;]+)?\{'
+)
+
+
+def check_static_com_global_dtor(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "ComPtr" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        seen_lines: Set[int] = set()
+        for m in _C38_STATIC_COMPTR_RE.finditer(no_str):
+            var = m.group(1)
+            ln = _line_no(no_str, m.start())
+            seen_lines.add(ln)
+            findings.append(Finding(
+                check="static-com-global-dtor",
+                path=rel,
+                line=ln,
+                key=var,
+                message=(
+                    f"`static` COM smart pointer `{var}` runs `Release()` in `__cxa_atexit` during teardown "
+                    "(use a raw pointer or heap-allocated singleton leaked at exit)"
+                ),
+            ))
+        # Also catch non-static file/namespace-scope ComPtr globals (outside functions and struct/class bodies)
+        if _C38_GLOBAL_COMPTR_RE.search(no_str):
+            fn_spans = [(f.body_start, f.body_end) for f in cache.functions(rel)]
+            cls_spans = []
+            for cm in _C38_CLS_HDR_RE.finditer(no_str):
+                cls_spans.append((cm.end() - 1, _extract_balanced_braces(no_str, cm.end() - 1)))
+            for m in _C38_GLOBAL_COMPTR_RE.finditer(no_str):
+                ln = _line_no(no_str, m.start())
+                if ln in seen_lines:
+                    continue
+                pos = m.start()
+                if any(a <= pos < b for a, b in fn_spans) or any(a <= pos < b for a, b in cls_spans):
+                    continue
+                var = m.group(1)
+                seen_lines.add(ln)
+                findings.append(Finding(
+                    check="static-com-global-dtor",
+                    path=rel,
+                    line=ln,
+                    key=var,
+                    message=(
+                        f"global/namespace-scope COM smart pointer `{var}` runs `Release()` in `__cxa_atexit` during teardown "
+                        "(use a raw pointer or heap-allocated singleton leaked at exit)"
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 39: Blocking waits or recursive LoadLibrary while holding loader_lock
+# ---------------------------------------------------------------------------
+
+_C39_LOADER_LOCK_FAST_RE = re.compile(
+    r'\b(?:(?:tt::)?ScopedLock\s+[A-Za-z_]\w*\s*[({]\s*(?:tt_)?loader_lock\b|'
+    r'pthread_mutex_lock\s*\(\s*&\s*(?:tt_)?loader_lock\b)'
+)
+_C39_HAZARD_FAST_RE = re.compile(
+    r'\b(?:WaitForSingleObject|WaitForMultipleObjects|pthread_join|tt_futex_wait|'
+    r'LoadLibrary[AW]?|LoadLibraryEx[AW]?|tt_load_library)\s*\('
+)
+_C39_LOADER_LOCK_TOK_RE = re.compile(
+    r'\{|\}|'
+    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*[({]\s*(?:tt_)?loader_lock\b|'
+    r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
+    r'\bpthread_mutex_(lock|unlock)\s*\(\s*&\s*(?:tt_)?loader_lock\b|'
+    r'\b(WaitForSingleObject|WaitForMultipleObjects|pthread_join|tt_futex_wait|'
+    r'LoadLibrary[AW]?|LoadLibraryEx[AW]?|tt_load_library)\s*\('
+)
+
+
+def check_loader_lock_hazard(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "loader_lock" not in raw:
+            continue
+        if not _C39_HAZARD_FAST_RE.search(raw):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start:fn.body_end]
+            if not (_C39_LOADER_LOCK_FAST_RE.search(body) and _C39_HAZARD_FAST_RE.search(body)):
+                continue
+            for tm in _iter_under_lock(body, _C39_LOADER_LOCK_TOK_RE):
+                call = tm.group(5)
+                # src/loader.cpp's own recursive loader entrypoints intentionally call tt_load_library under tt_loader_lock
+                if rel == "src/loader.cpp" and call == "tt_load_library":
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="loader-lock-hazard",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + tm.start()),
+                    key=f"{qual}:{call}",
+                    message=(
+                        f"in `{qual}`: `{call}()` called while holding `loader_lock` "
+                        "(blocking wait or recursive DLL load under loader lock can deadlock)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Baseline matching & runner
 # ---------------------------------------------------------------------------
 
@@ -3843,6 +4455,13 @@ def run_audit(
     all_findings.extend(check_size_query_null_buf_reject(files, cache))
     all_findings.extend(check_cmsg_or_setsockopt_mismatch(files, cache))
     all_findings.extend(check_guest_va_u32_truncation(files, cache))
+    all_findings.extend(check_missing_winapi_on_export(files, cache))
+    all_findings.extend(check_wchar_t_on_linux(files, cache))
+    all_findings.extend(check_long_in_win32_struct(files, cache))
+    all_findings.extend(check_unhandled_eintr_syscall(files, cache))
+    all_findings.extend(check_signal_handler_unsafe_call(files, cache))
+    all_findings.extend(check_static_com_global_dtor(files, cache))
+    all_findings.extend(check_loader_lock_hazard(files, cache))
 
     if apply_baseline:
         extra = load_baseline_file(root)
@@ -3970,7 +4589,7 @@ def run_self_test() -> int:
                '};\n'
                'static WINAPI int tt_GoodDerefFn(const char *s, int *out, LPCWSTR ws) {\n'
                '    if (!s || !out || !ws || !tt_mem_readable(s, 1) || !tt_mem_readable(ws, 2)) return 0;\n'
-               '    *out = (int)strlen(s) + (int)wcslen(ws);\n'
+               '    *out = (int)strlen(s) + (int)tt_wcslen(ws);\n'
                '    return 1;\n'
                '}\n'
                'static void good_globallock(void *h) {\n'
@@ -4151,7 +4770,7 @@ def run_self_test() -> int:
                '    int a = open(p, O_RDONLY | O_CLOEXEC);\n'
                '    int b = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);\n'
                '    int fds[2]; pipe2(fds, O_CLOEXEC);\n'
-               '    int c = accept4(b, 0, 0, SOCK_CLOEXEC);\n'
+               '    int c = accept4(b, 0, 0, SOCK_CLOEXEC | SOCK_NONBLOCK);\n'
                '    int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);\n'
                '    int e = epoll_create1(EPOLL_CLOEXEC);\n'
                '    int f = eventfd(0, EFD_CLOEXEC);\n'
@@ -4206,6 +4825,52 @@ def run_self_test() -> int:
                '    return low + hi + hw + xr + ord + callr;\n'
                '}\n'
                'TT_EXPORTS("kernel32", good_c26_tab, TT_X(GoodSafeStrApi), TT_X(GoodPseudoProc), TT_X(GoodSizeQuery), TT_X(SetSomething))\n')
+        # Clean negative tests for Checks 33-39
+        _write(clean_root, "src/good_c33_c39.cpp",
+               'namespace good33 {\n'
+               'struct IGoodAbi : tt::IUnknown {\n'
+               '    virtual ~IGoodAbi() = default;\n'
+               '    virtual HRESULT WINAPI DoWork(int x) = 0;\n'
+               '};\n'
+               '}\n'
+               'static int good_varargs_export(char *buf, const char *fmt, ...) { (void)buf; (void)fmt; return 0; }\n'
+               'static int crt_only_export(int x) { return x; }\n'
+               'static void good_fourcc_and_utf16(void) {\n'
+               '    DWORD fcc = make_fourcc(\'L\', \'I\', \'S\', \'T\');\n'
+               '    const char16_t *s = u"hello";\n'
+               '    (void)fcc; (void)s;\n'
+               '}\n'
+               '#pragma pack(push, 1)\n'
+               'struct GoodPackedWin32 { DWORD a; LONG b; long long c; };\n'
+               '#pragma pack(pop)\n'
+               'static ssize_t good_read_eintr(int fd, void *buf, size_t n) {\n'
+               '    ssize_t r;\n'
+               '    do { r = read(fd, buf, n); } while (r < 0 && errno == EINTR);\n'
+               '    return r;\n'
+               '}\n'
+               'static void good_nonblock_and_stderr(int wake_fd, int fd) {\n'
+               '    if (write(2, "ok\\n", 3) < 0) {}\n'
+               '    uint64_t one = 1; if (write(wake_fd, &one, 8) < 0) {}\n'
+               '    flock(fd, LOCK_UN);\n'
+               '    waitpid(-1, nullptr, WNOHANG);\n'
+               '}\n'
+               'static void good_sig_handler(int sig) {\n'
+               '    (void)sig;\n'
+               '    if (write(2, "sig\\n", 4) < 0) {}\n'
+               '}\n'
+               'static void install_good_sig(void) {\n'
+               '    struct sigaction sa = {};\n'
+               '    sa.sa_handler = good_sig_handler;\n'
+               '}\n'
+               'struct GoodMemberComPtr final : tt::Com<GoodMemberComPtr, good33::IGoodAbi> {\n'
+               '    tt::ComPtr<tt::IUnknown> member_;\n'
+               '};\n'
+               'static void good_loader_drop_lock(HANDLE h) {\n'
+               '    { tt::ScopedLock l(tt_loader_lock); }\n'
+               '    WaitForSingleObject(h, 100);\n'
+               '}\n'
+               'TT_EXPORTS("user32", good_c33_u32, { "wsprintfA", (void *)good_varargs_export })\n'
+               'TT_EXPORTS("msvcrt", good_c33_crt, { "crt_only_export", (void *)crt_only_export })\n')
 
         v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
         expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
@@ -4557,6 +5222,48 @@ def run_self_test() -> int:
                '    return (DWORD)(uintptr_t)p;\n'
                '}\n'
                'TT_EXPORTS("kernel32", bad_c26_tab, TT_X(BadRawCstrApi), TT_X(BadPseudoProc), TT_X(GetBadSizeQuery), TT_X(GetBadSizeTypedef))\n')
+        # Checks 33-39 violations
+        _write(bad_root, "src/bad_c33_c39.cpp",
+               'namespace bad33 {\n'
+               'struct IBadAbi : tt::IUnknown {\n'
+               '    virtual HRESULT MissingWinapi(int x) = 0;\n'
+               '};\n'
+               '}\n'
+               'static BOOL tt_MissingWinapiExport(int x) { return x != 0; }\n'
+               'static void bad_wchar_fn(void) {\n'
+               '    const wchar_t *p = nullptr;\n'
+               '    const void *lit = L"bad";\n'
+               '    size_t n = wcslen(p);\n'
+               '    (void)lit; (void)n;\n'
+               '}\n'
+               '#pragma pack(push, 1)\n'
+               'struct BadPackedLong { DWORD a; unsigned long bad_field; };\n'
+               '#pragma pack(pop)\n'
+               'struct BadWin32Long { HANDLE h; long bad_long; };\n'
+               'static int bad_eintr_poll(struct pollfd *pfd) {\n'
+               '    int r = poll(pfd, 1, 1000);\n'
+               '    return r < 0 ? -1 : r;\n'
+               '}\n'
+               'static void bad_sig_handler(int sig) {\n'
+               '    void *p = malloc(16);\n'
+               '    (void)sig; (void)p;\n'
+               '}\n'
+               'static void install_bad_sig(void) {\n'
+               '    struct sigaction sa = {};\n'
+               '    sa.sa_handler = bad_sig_handler;\n'
+               '}\n'
+               'static tt::ComPtr<tt::IUnknown> g_bad_static_comptr;\n'
+               'tt::ComPtr<tt::IUnknown> g_bad_global_comptr;\n'
+               'static void bad_loader_wait(HANDLE h) {\n'
+               '    tt::ScopedLock l(tt_loader_lock);\n'
+               '    WaitForSingleObject(h, 1000);\n'
+               '}\n'
+               'static void bad_loader_recurse(const char *dll) {\n'
+               '    pthread_mutex_lock(&tt_loader_lock);\n'
+               '    LoadLibraryA(dll);\n'
+               '    pthread_mutex_unlock(&tt_loader_lock);\n'
+               '}\n'
+               'TT_EXPORTS("kernel32", bad_c33_tab, TT_X(MissingWinapiExport))\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
@@ -4761,6 +5468,48 @@ def run_self_test() -> int:
         expect(
             c32_keys == {"bad_va_trunc:p"},
             f"check 32 catches narrowing (DWORD)(uintptr_t)p outside 32-bit guard (got {sorted(c32_keys)})",
+        )
+        c33 = by_check.get("missing-winapi-on-export", [])
+        c33_keys = {f.key for f in c33}
+        expect(
+            {"tt_MissingWinapiExport:export", "IBadAbi::MissingWinapi:com_virtual"}.issubset(c33_keys),
+            f"check 33 catches missing WINAPI on TT_EXPORTS and COM virtual method (got {sorted(c33_keys)})",
+        )
+        c34 = by_check.get("wchar-t-on-linux", [])
+        c34_keys = {f.key for f in c34}
+        expect(
+            {"bad_wchar_fn:wchar_t", "bad_wchar_fn:wcslen", "bad_wchar_fn:wide_lit"}.issubset(c34_keys),
+            f"check 34 catches wchar_t, glibc wcslen, and L\"...\" wide literal (got {sorted(c34_keys)})",
+        )
+        c35 = by_check.get("long-in-win32-struct", [])
+        c35_keys = {f.key for f in c35}
+        expect(
+            c35_keys == {"BadPackedLong:bad_field", "BadWin32Long:bad_long"},
+            f"check 35 catches host long/unsigned long in packed and Win32 structs (got {sorted(c35_keys)})",
+        )
+        c36 = by_check.get("unhandled-eintr-syscall", [])
+        c36_keys = {f.key for f in c36}
+        expect(
+            c36_keys == {"bad_eintr_poll:poll"},
+            f"check 36 catches blocking poll() without EINTR retry (got {sorted(c36_keys)})",
+        )
+        c37 = by_check.get("signal-handler-unsafe-call", [])
+        c37_keys = {f.key for f in c37}
+        expect(
+            c37_keys == {"bad_sig_handler:malloc"},
+            f"check 37 catches async-signal-unsafe malloc() inside sa_handler (got {sorted(c37_keys)})",
+        )
+        c38 = by_check.get("static-com-global-dtor", [])
+        c38_keys = {f.key for f in c38}
+        expect(
+            c38_keys == {"g_bad_static_comptr", "g_bad_global_comptr"},
+            f"check 38 catches static and global-scope ComPtr destructors (got {sorted(c38_keys)})",
+        )
+        c39 = by_check.get("loader-lock-hazard", [])
+        c39_keys = {f.key for f in c39}
+        expect(
+            c39_keys == {"bad_loader_wait:WaitForSingleObject", "bad_loader_recurse:LoadLibraryA"},
+            f"check 39 catches WaitForSingleObject and LoadLibraryA under tt_loader_lock (got {sorted(c39_keys)})",
         )
 
         # 2b. L1: Baseline loading/matching self-test (exact match, line-shift stability, new violation, stale entry)
