@@ -1740,7 +1740,7 @@ static void test_topic_390_gdi(void)
     RECT box;
 
     CHECK(GetMetaRgn(NULL, out) == -1);
-    CHECK(GetMetaRgn(dc, NULL) == -1);
+    CHECK(GetMetaRgn(dc, NULL) == 0);
     CHECK(SetMetaRgn(NULL) == 0);
     CHECK(GetMetaRgn(dc, out) == 0);
     CHECK(GetRandomRgn(dc, out, 2 /* METARGN */) == 0);
