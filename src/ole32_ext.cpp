@@ -416,8 +416,9 @@ public:
         struct { GUID clsid; ULONG bytes; } h = { clsid_, data_bytes() };
         ULONG put = 0;
         HRESULT hr = ((IStream *)pstm)->Write(&h, sizeof h, &put);
-        if (hr >= 0 && put == sizeof h && h.bytes) hr = ((IStream *)pstm)->Write(data_.c_str(), h.bytes, &put);
-        else if (hr >= 0 && put == sizeof h) return S_OK;
+        if (hr < 0 || put != sizeof h) return E_FAIL;
+        if (!h.bytes) return S_OK;
+        hr = ((IStream *)pstm)->Write(data_.c_str(), h.bytes, &put);
         return hr >= 0 && put == h.bytes ? S_OK : E_FAIL;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4 + data_bytes(); return S_OK; }
@@ -2118,9 +2119,9 @@ static WINAPI void tt_PropSysFreeString(WCHAR *s)
 /* ================================================================== Monikers */
 
 /* MkParseDisplayName's "clsid:" names: the CLSID, bare or in braces, text kept with the moniker, an optional ':' */
-HRESULT tt_class_moniker_parse(const WCHAR *name, ULONG *eaten, IMoniker **out)
+HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMoniker **out)
 {
-    std::u16string_view all((const char16_t *)name), s = all.substr(6);   /* the caller saw the prefix */
+    std::u16string_view all(name), s = all.substr(6);   /* the caller saw the prefix */
     size_t end = s.find(u':');
     bool colon = end != s.npos;
     if (colon) s = s.substr(0, end);
@@ -2129,6 +2130,7 @@ HRESULT tt_class_moniker_parse(const WCHAR *name, ULONG *eaten, IMoniker **out)
     if (s.size() < 36u + braces * 2u || (braces && s[37] != u'}')) return (HRESULT)0x800401E4;   /* MK_E_SYNTAX */
     std::u16string g = u"{" + std::u16string(s.substr(braces, 36)) + u"}";
     GUID clsid;
+    if ((s.size() - 36 - braces * 2 + 1) * sizeof(WCHAR) > 0x10000) return (HRESULT)0x800401E4;   /* what Load reads back */
     if (api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "IIDFromString")((const WCHAR *)g.c_str(), &clsid) < 0) return (HRESULT)0x800401E4;
     *out = new ClassMoniker(clsid, std::u16string(s.substr(36 + braces * 2)));
     *eaten = (ULONG)total;
@@ -2583,7 +2585,7 @@ static size_t prop_elem_size(USHORT vt)
     switch (vt) {
     case VT_I1: case VT_UI1: return 1;
     case VT_I2: case VT_UI2: case VT_BOOL: return 2;
-    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: return 4;
+    case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: return 4;
     case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case 64 /* VT_FILETIME */: return 8;
     case VT_CLSID: return sizeof(GUID);
     default: return 0;
@@ -2605,6 +2607,7 @@ static bool prop_vector(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PM
 {
     memset(pvar, 0, sizeof *pvar);
     pvar->vt = vt;
+    if (vt & ~(VT_VECTOR | VT_TYPEMASK)) return false;   /* no such type (VT_BYREF, VT_ARRAY): PropVariantClear could not free it */
     USHORT base = vt & VT_TYPEMASK;
     if (!tt_mem_readable(d, 4)) return false;
     DWORD n = 0;
@@ -2624,7 +2627,7 @@ static bool prop_vector(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PM
         USHORT t = base;
         bool ok = true;
         if (base == VT_VARIANT) {
-            if ((ok = tt_mem_readable(d, 4))) { memcpy(&t, d, 2); d += 4; ok = !(t & VT_VECTOR); }   /* no nested vectors */
+            if ((ok = tt_mem_readable(d, 4))) { memcpy(&t, d, 2); d += 4; ok = !(t & ~VT_TYPEMASK); }   /* no nested vectors */
         }
         PV_ v = {};
         if (!ok || !prop_value(t, d, codepage, &v, pma)) {

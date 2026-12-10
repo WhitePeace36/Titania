@@ -13,6 +13,7 @@
  */
 #include "istream.h"
 #include "orpc.h"
+#include "com_server.h"
 #include <pthread.h>
 #include <unistd.h>
 #include <vector>
@@ -105,6 +106,7 @@ public:
         if (!st) return E_INVALIDARG;
         tt::IUnknown *src = pv ? (tt::IUnknown *)pv : object_;
         if (!src) return E_INVALIDARG;
+        if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
         if (cross_process(ctx)) {
             RemoteData d = { REMOTE_MAGIC, {} };
             HRESULT hr = orpc::export_itf(src, iid, 0, &d.ref);
@@ -466,6 +468,7 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID &iid, voi
 {
     if (!st || !out) return E_INVALIDARG;
     *out = nullptr;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     ObjrefCustom h;
     HRESULT hr = read_header(st, &h);
     if (hr < 0) return hr;

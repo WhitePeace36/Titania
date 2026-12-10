@@ -860,14 +860,20 @@ public:
     {
         if (fetched) *fetched = 0;
         if (!out || (n != 1 && !fetched)) return cfb::STG_E_INVALIDPOINTER;
-        Lock l(stg->doc);
-        if (!stg->valid()) return cfb::STG_E_REVERTED;
-        std::vector<uint32_t> kids;
-        HRESULT hr = stg->vt->kids(stg->vn, kids);
-        if (hr < 0) return hr;
+        std::vector<cfb::Info> found;   /* out is written without the lock: it may fault */
+        {
+            Lock l(stg->doc);
+            if (!stg->valid()) return cfb::STG_E_REVERTED;
+            /* shortcut: each call lists all the children, so reading n elements one by one is O(n^2); a tree change counter would let the list be kept */
+            std::vector<uint32_t> kids;
+            HRESULT hr = stg->vt->kids(stg->vn, kids);
+            if (hr < 0) return hr;
+            cfb::Info in;
+            while (found.size() < n && step(kids, in)) found.push_back(in);
+        }
         ULONG k = 0;
-        cfb::Info in;
-        for (; k < n && step(kids, in); k++) {
+        for (; k < found.size(); k++) {
+            const cfb::Info &in = found[k];
             STATSTG &s = out[k];
             memset(&s, 0, sizeof s);
             s.pwcsName = co_name(in.name);
@@ -902,6 +908,7 @@ public:
     HRESULT WINAPI Clone(IEnumSTATSTG **out) override
     {
         if (!out) return cfb::STG_E_INVALIDPOINTER;
+        Lock l(stg->doc);   /* (last) */
         *out = new StatEnum(*this);
         return S_OK;
     }
