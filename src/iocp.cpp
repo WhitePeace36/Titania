@@ -1131,18 +1131,26 @@ static bool ov_wait_handle(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL a
     *res = TRUE;
     return true;
 }
-/* The alertable wait for a status that has no waitable object (a file, socket or device without an event). A user
- * APC does not wake the futex wait below, so this waits on the calling thread, which only an APC ends, and looks at
- * the status every millisecond (shortcut: rare, GetOverlappedResultEx with bAlertable and no event). True: an APC
- * ran; false: the status is final, or ms is over. */
+/* The alertable wait for a status without an event: on the status word, and on the word a user APC wakes the thread
+ * by. True: an APC ran; false: the status is final, or ms is over. */
 static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWORD ms, bool *timed_out)
 {
-    const uint64_t start = tt_monotonic_100ns();
+    tt_thread *me = tt_current();
+    uint32_t *slot = ov_wait_slot(ov);
+    const uint64_t end = tt_monotonic_100ns() + (uint64_t)ms * 10000;
+    const int64_t end_ts[2] = { (int64_t)(end / 10000000), (int64_t)(end % 10000000) * 100 };   /* __kernel_timespec, 32-bit processes too */
     while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING) {
-        uint64_t waited = (tt_monotonic_100ns() - start) / 10000;
-        *timed_out = ms != 0xFFFFFFFF && waited >= ms;
-        if (tt_wait_single((HANDLE)(LONG_PTR)-2, *timed_out ? 0 : 1, true) == WAIT_IO_COMPLETION) return true;
-        if (*timed_out) break;
+        uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+        if (tt_wait_single((HANDLE)(LONG_PTR)-2 /* this thread */, 0, true) == WAIT_IO_COMPLETION) return true;
+        if (ms != 0xFFFFFFFF && tt_monotonic_100ns() >= end) { *timed_out = true; break; }
+        struct { uint64_t val, uaddr; uint32_t flags, reserved; } w[2] = {
+            { seq, (uintptr_t)&me->wake_seq, 2 /* FUTEX_32 */ | FUTEX_PRIVATE_FLAG, 0 },
+            { ST_PENDING, (uintptr_t)&ov->Internal, 2 | FUTEX_PRIVATE_FLAG, 0 } };
+        __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
+        __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
+        syscall(SYS_futex_waitv, w, 2, 0, ms != 0xFFFFFFFF ? end_ts : NULL, CLOCK_MONOTONIC);
+        __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
     }
     return false;
 }

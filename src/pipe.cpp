@@ -221,8 +221,9 @@ uint32_t slot_state(tt_pipe *p) { ns_slot *s = slot_of(p); return s ? __atomic_l
 /* the client end whose connection DisconnectNamedPipe ended */
 bool client_dropped(tt_pipe *p)
 {
+    if (p->server) return false;
     ns_slot *s = slot_of(p);
-    return !p->server && s && p->gen && __atomic_load_n(&s->disc_gen, __ATOMIC_ACQUIRE) == p->gen;
+    return s && p->gen && __atomic_load_n(&s->disc_gen, __ATOMIC_ACQUIRE) == p->gen;
 }
 /* until the pending overlapped ConnectNamedPipe operations of a server end have completed, or (o)
  * one of them has completed with a client: the end has its socket (a second pending connect does

@@ -68,7 +68,8 @@ struct act_frame { actctx *ctx; ULONG_PTR cookie; RTL_ACTCTX_FRAME_ rtl; RTL_ACT
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
 /* one per thread (act_own), and one per fiber CreateFiber made, as on Windows: act_cur is the running fiber's, NULL
  * for the thread's own (bug: a fiber's activations stayed active in the fiber switched to) */
-struct act_state { act_frame stack[64]; int depth; ACTCTX_STACK_ teb; };
+#define ACT_FRAMES 64
+struct act_state { act_frame *stack; int depth; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make */
 static __thread act_state act_own, *act_cur;
 static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
 #define act_stack (act().stack)
@@ -93,14 +94,21 @@ void tt_actctx_thread_exit(void)
     tt_RtlFreeThreadActivationContextStack();
     if (act_cur) { act_cur = nullptr; tt_RtlFreeThreadActivationContextStack(); }   /* ended in a fiber: the thread's own too */
     TEB_ACT_STACK = nullptr;
+    free(act_own.stack);
+    act_own.stack = nullptr;
 }
 /* fiber.cpp */
-void *tt_actctx_fiber_new(void) { return calloc(1, sizeof(act_state)); }
+void *tt_actctx_fiber_new(void)
+{
+    act_state *s = (act_state *)calloc(1, sizeof(act_state));
+    if (s) s->teb.FrameListCache.Flink = s->teb.FrameListCache.Blink = &s->teb.FrameListCache;
+    return s;
+}
 void *tt_actctx_fiber_switch(void *to)   /* returns what is left */
 {
     act_state *from = &act();
     act_cur = (act_state *)to;
-    act_publish();
+    TEB_ACT_STACK = &act_cur->teb;   /* up to date: every push and pop publishes */
     return from;
 }
 void tt_actctx_fiber_free(void *state)
@@ -109,6 +117,7 @@ void tt_actctx_fiber_free(void *state)
     if (!s) return;
     if (act_cur == s) { act_cur = nullptr; act_publish(); }   /* (ConvertFiberToThread, then DeleteFiber of that fiber) */
     while (s->depth > 0) ctx_release(s->stack[--s->depth].ctx);
+    free(s->stack);
     free(s);
 }
 static ULONG_PTR next_cookie = 0x1000;
@@ -718,7 +727,8 @@ static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
     if (!cookie) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     actctx *c = ctx_ref(h);   /* NULL activates the process default (no context); the frame's reference */
     if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (act_depth >= 64) { ctx_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!act_stack) act_stack = (act_frame *)calloc(ACT_FRAMES, sizeof(act_frame));
+    if (!act_stack || act_depth >= ACT_FRAMES) { ctx_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
     act_stack[act_depth] = { c, k, { act_depth ? act_stack[act_depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
     act_stack[act_depth].shown = &act_stack[act_depth].rtl;

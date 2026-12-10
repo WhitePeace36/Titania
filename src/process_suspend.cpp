@@ -563,7 +563,7 @@ static void suspend_at_return(void *uc, bool dl)
     const stack_t *ss = &((ucontext_t *)uc)->uc_stack;
     if (ss->ss_size && sp - (uintptr_t)ss->ss_sp < ss->ss_size) return;
     ret_walk w = { pc, 0, 0, NULL, false, false, 0 };
-    sigjmp_buf jb;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
     /* 1: a trampoline is in place; 2: the walk found a slot to put one in. Every read of memory that may be gone
      * or may not be what the tables say is under the guard. (Bug: the slot left behind by a call that never
      * returned -- a longjmp or an SEH unwind out of it -- was read outside it: on a fiber stack freed since,
@@ -603,7 +603,7 @@ static void suspend_at_return(void *uc, bool dl)
                 state = 2;
         }
     }
-    tt_unwind_guard = NULL;
+    tt_unwind_guard = outer;   /* the stopped thread may be in a walk of its own */
     if (state == 1) return;
     susp_ret_slot = NULL; susp_ret_addr = 0;   /* none, or left behind by a call that never returned */
     if (state != 2 || (!(dl && w.fn == 1) && !ret_admitted(w.fn))) return;
