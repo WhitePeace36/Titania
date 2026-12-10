@@ -290,7 +290,8 @@ static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream,
 {
     if (!d || !pfn || !pstream) return E_INVALIDARG;
     if (!tt_mem_readable(d, sizeof *d) || !tt_mem_readable(pstream, sizeof(dpa_IStream))) return E_INVALIDARG;
-    if (d->count < 0 || (d->count > 0 && (!d->ptrs || !tt_mem_readable(d->ptrs, (size_t)d->count * sizeof(void *)))))
+    if (d->count < 0 || (d->count > 0 && (!d->ptrs || (size_t)d->count > SIZE_MAX / sizeof(void *) ||
+        !tt_mem_readable(d->ptrs, (size_t)d->count * sizeof(void *)))))
         return E_INVALIDARG;
     dpa_IStream *stm = (dpa_IStream *)pstream;
     if (!stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(dpa_IStreamVtbl)) ||
