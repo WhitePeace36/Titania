@@ -1215,6 +1215,7 @@ void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
 /* returns malloc'd copy or NULL */
 char *tt_env_get(const char *name)
 {
+    if (!name) return NULL;
     pthread_mutex_lock(&tt_env_lock);
     int i = env_find(name, strlen(name));
     char *r = i >= 0 ? strdup(tt_env[i] + strlen(name) + 1) : NULL;

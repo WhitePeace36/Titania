@@ -89,28 +89,10 @@ extern "C" bool tt_crt_lock_busy(int n)
     return false;
 }
 
-static char **crt_environ, **crt_initenv;
-static WCHAR **crt_wenviron, **crt_winitenv;
 static int crt_argc; static char **crt_argv; static WCHAR **crt_wargv;
 static char *crt_acmdln; static WCHAR *crt_wcmdln;
 static unsigned crt_app_type;
 
-static pthread_once_t env_once = PTHREAD_ONCE_INIT;
-static void build_env_once(void)
-{
-    extern char **tt_env; extern int tt_env_n;
-    extern pthread_mutex_t tt_env_lock;
-    pthread_mutex_lock(&tt_env_lock);
-    int n = tt_env_n;
-    char **env = ((char**)calloc((size_t)n + 1, sizeof(char *)));
-    WCHAR **wenv = ((WCHAR**)calloc((size_t)n + 1, sizeof(WCHAR *)));
-    if (!env || !wenv) { pthread_mutex_unlock(&tt_env_lock); free(env); free(wenv); return; }
-    for (int i = 0; i < n; i++) { env[i] = tt_u2a(tt_env[i], -1, tt_acp); wenv[i] = tt_u2w(tt_env[i], -1); }   /* _environ: ANSI */
-    pthread_mutex_unlock(&tt_env_lock);
-    crt_environ = crt_initenv = env;
-    crt_wenviron = crt_winitenv = wenv;
-}
-static void build_env(void) { pthread_once(&env_once, build_env_once); }
 extern "C" void tt_crt_io_init(void);   /* msvcrt_io.cpp: the standard descriptors and streams before main */
 static void build_pgmptr(void);
 extern "C" WCHAR **tt_cmdline_to_argv(const WCHAR *cl, bool ucrt, int *argc, void *(*alloc)(size_t), bool *quoted);
@@ -163,13 +145,13 @@ static void build_ucrt_args(int mode)
 /* glob: _dowildcard (mingw) or setargv.obj: expand wildcards; every call parses again (a file made since shows) */
 static CDECL int tt___getmainargs(int *argc, char ***argv, char ***env, int glob, void *si)
 {
-    (void)si; build_args(); build_env();
+    (void)si; build_args(); env_init(false);
     pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
     *argc = crt_argc; *argv = crt_argv; *env = crt_environ; return 0;
 }
 static CDECL int tt___wgetmainargs(int *argc, WCHAR ***argv, WCHAR ***env, int glob, void *si)
 {
-    (void)si; build_args(); build_env();
+    (void)si; build_args(); env_init(true);
     pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
     *argc = crt_argc; *argv = crt_wargv; *env = crt_wenviron; return 0;
 }
@@ -211,8 +193,8 @@ static CDECL void tt__amsg_exit(int n)
     if (fn) fn(255);
     tt_exit_process(255);
 }
-static CDECL char ***tt___p__environ(void) { build_env(); return &crt_environ; }
-static CDECL WCHAR ***tt___p__wenviron(void) { build_env(); return &crt_wenviron; }
+static CDECL char ***tt___p__environ(void) { env_init(false); return &crt_environ; }
+static CDECL WCHAR ***tt___p__wenviron(void) { return &crt_wenviron; }
 static CDECL int *tt___p___argc(void) { build_args(); return &crt_argc; }
 static CDECL char ***tt___p___argv(void) { build_args(); return &crt_argv; }
 static CDECL WCHAR ***tt___p___wargv(void) { build_args(); return &crt_wargv; }
@@ -230,10 +212,10 @@ static CDECL int tt__configure_wide_argv(int m) { return tt__configure_narrow_ar
 static CDECL int *tt_ucrt___p___argc(void) { build_ucrt_args(0); return &ucrt_argc; }
 static CDECL char ***tt_ucrt___p___argv(void) { build_ucrt_args(0); return &ucrt_argv; }
 static CDECL WCHAR ***tt_ucrt___p___wargv(void) { build_ucrt_args(0); return &ucrt_wargv; }
-static CDECL int tt__initialize_narrow_environment(void) { build_env(); return 0; }
-static CDECL int tt__initialize_wide_environment(void) { build_env(); return 0; }
-static CDECL char **tt__get_initial_narrow_environment(void) { build_env(); return crt_environ; }
-static CDECL WCHAR **tt__get_initial_wide_environment(void) { build_env(); return crt_wenviron; }
+static CDECL int tt__initialize_narrow_environment(void) { env_init(false); return 0; }
+static CDECL int tt__initialize_wide_environment(void) { env_init(true); return 0; }
+static CDECL char **tt__get_initial_narrow_environment(void) { env_init(false); return crt_initenv; }
+static CDECL WCHAR **tt__get_initial_wide_environment(void) { env_init(true); return crt_winitenv; }
 static int mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
 /* the program's path (GetModuleFileName of the exe) and the Windows version Titania reports
  * (kernel32's GetVersionEx: 10.0.19045): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
@@ -266,12 +248,12 @@ static CDECL unsigned *tt___p__osver(void) { return &crt_osver; }
 CRT_GETTER(_get_winver, crt_winver) CRT_GETTER(_get_winmajor, crt_winmajor) CRT_GETTER(_get_winminor, crt_winminor)
 CRT_GETTER(_get_osver, crt_osver) CRT_GETTER(_get_osplatform, crt_osplatform)
 #undef CRT_GETTER
-static CDECL char ***tt___p___initenv(void) { build_env(); return &crt_initenv; }
-static CDECL WCHAR ***tt___p___winitenv(void) { build_env(); return &crt_winitenv; }
+static CDECL char ***tt___p___initenv(void) { env_init(false); return &crt_initenv; }
+static CDECL WCHAR ***tt___p___winitenv(void) { return &crt_winitenv; }
 static CDECL int *tt___p___mb_cur_max(void) { return &mb_cur_max_var; }
 /* _get_environ/_get_wenviron: the current environment block pointer */
-static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_env(); *p = crt_environ; return 0; }
-static CDECL int tt__get_wenviron(WCHAR ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } build_env(); *p = crt_wenviron; return 0; }
+static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } env_init(false); *p = crt_environ; return 0; }
+static CDECL int tt__get_wenviron(WCHAR ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } *p = crt_wenviron; return 0; }
 static int crt_error_mode; /* _OUT_TO_DEFAULT = 0 */
 static CDECL int tt__set_error_mode(int m)
 {
@@ -691,20 +673,6 @@ static CDECL BOOL tt___crtGetStringTypeW(DWORD unk, DWORD type, const WCHAR *src
 }
 static CDECL void tt__seterrormode(int mode) { k32f<UINT (WINAPI *)(UINT)>("SetErrorMode")((UINT)mode); }
 static CDECL void tt__beep(unsigned freq, unsigned duration) { k32f<BOOL (WINAPI *)(DWORD, DWORD)>("Beep")(freq, duration); }
-static CDECL int tt__wdupenv_s(WCHAR **buf, size_t *count, const WCHAR *varname)
-{
-    if (!buf || !varname) { if (buf) *buf = nullptr; if (count) *count = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    WCHAR *v = tt__wgetenv(varname);
-    if (!v) { *buf = nullptr; if (count) *count = 0; return 0; }
-    size_t n = tt_wcslen_impl(v) + 1;
-    if (n > SIZE_MAX / sizeof(WCHAR)) { *buf = nullptr; if (count) *count = 0; errno = ENOMEM; return ENOMEM; }
-    WCHAR *p = (WCHAR *)tt_heap_alloc(n * sizeof(WCHAR), false);
-    if (!p) { *buf = nullptr; if (count) *count = 0; errno = ENOMEM; return ENOMEM; }
-    memcpy(p, v, n * sizeof(WCHAR));
-    *buf = p;
-    if (count) *count = n;
-    return 0;
-}
 /* a packaged (Store) app: GetCurrentPackageId knows its package */
 static CDECL BOOL tt___crtIsPackagedApp(void)
 {
@@ -721,18 +689,6 @@ static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
     if (!d || !s) return EINVAL;
     if (n > dn) return ERANGE;
     memmove(d, s, n * sizeof(WCHAR));
-    return 0;
-}
-static CDECL int tt__wgetenv_s(size_t *req, WCHAR *buf, size_t n, const WCHAR *name)
-{
-    if (!req || !name) return EINVAL;
-    WCHAR *v = tt__wgetenv(name);
-    if (!v) { *req = 0; if (buf && n) buf[0] = 0; return 0; }
-    size_t l = tt_wcslen_impl(v) + 1;
-    *req = l;
-    if (!buf) return 0;
-    if (n < l) { if (n) buf[0] = 0; return ERANGE; }
-    memcpy(buf, v, l * sizeof(WCHAR));
     return 0;
 }
 static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n)
@@ -1113,7 +1069,7 @@ TT_EXPORTS("msvcrt", crt, TT_X(_set_new_handler), TT_X(_query_new_handler),
     TT_X(__crtInitializeCriticalSectionEx), TT_X(__crtGetFileInformationByHandleEx), TT_X(__crtSetFileInformationByHandle),
     TT_X(__crtCreateSymbolicLinkW), TT_X(__crtGetLocaleInfoEx), TT_X(__crtIsPackagedApp), { "_realloc_crt", (void *)tt_realloc },
     TT_X(__crtCaptureCurrentContext), { "__crtCapturePreviousContext", (void *)tt___crtCaptureCurrentContext }, TT_X(__crt_debugger_hook),
-    TT_X(__strncnt), TT_X(wmemmove_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l),
+    TT_X(__strncnt), TT_X(wmemmove_s), TT_X(_wgetdcwd), TT_X(wcstombs_s), TT_X(_wcstombs_s_l),
     { "__mb_cur_max", (void *)&mb_cur_max_var }, TT_X(_errno), TT_X(_get_errno), TT_X(_set_errno), TT_X(__doserrno),
     TT_X(_get_doserrno), TT_X(_set_doserrno), TT_X(_lock), TT_X(_unlock),
     TT_X(__getmainargs), TT_X(__wgetmainargs), TT_X(__set_app_type), TT_X(_set_app_type), TT_X(__setusermatherr), TT_X(_setusermatherr),
@@ -1412,14 +1368,6 @@ static CDECL int tt___fpe_flt_rounds(void)
 {
     switch (fegetround()) { case FE_TOWARDZERO: return 0; case FE_UPWARD: return 2; case FE_DOWNWARD: return 3; default: return 1; }
 }
-static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
-{
-    if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1);
-    int r = u8_putenv_s(a, b); free(a); free(b);
-    return r;
-}
-static CDECL int tt__wputenv(const WCHAR *s) { char *a = tt_w2u(s, -1); int r = u8_putenv(a); free(a); return r; }
 
 TT_EXPORTS("msvcrt", crt_find,
     TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),
@@ -1433,7 +1381,7 @@ TT_EXPORTS("msvcrt", crt_find,
     TT_X(__dllonexit), TT_X(_wfullpath), TT_X(__lconv_init), TT_X(__initialize_lconv_for_unsigned_char), TT_X(_lock_locales), TT_X(_unlock_locales),
     TT_X(__sys_nerr), TT_X(__sys_errlist), { "_sys_nerr", (void *)&crt_sys_nerr },
     { "_sys_errlist", (void *)crt_sys_errlist }, TT_X(_get_wide_winmain_command_line), TT_X(_get_narrow_winmain_command_line),
-    TT_X(__fpe_flt_rounds), TT_X(_wputenv_s), TT_X(_wputenv))
+    TT_X(__fpe_flt_rounds))
 
 /* ---- UCRT accessors for the timezone globals (the UCRT exports functions, not data) ---- */
 static CDECL int32_t *tt___timezone(void) { return &crt_timezone; }

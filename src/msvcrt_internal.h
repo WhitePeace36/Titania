@@ -82,6 +82,12 @@ CDECL uint64_t tt__wcstoui64(const WCHAR *s, WCHAR **e, int b);
 CDECL ULONG tt_wcstoul(const WCHAR *s, WCHAR **e, int b);
 CDECL int tt_wctomb(char *d, WCHAR c);
 CDECL WCHAR *tt__wgetenv(const WCHAR *n);
+/* the CRT's environment tables (msvcrt_str.cpp): NULL until env_init made that one */
+extern char **crt_environ, **crt_initenv;
+extern WCHAR **crt_wenviron, **crt_winitenv;
+void env_init(bool wide);
+char *env_dup_a(const char *n);     /* malloc'd copy of the value, NULL when unset */
+WCHAR *env_dup_w(const WCHAR *n);
 CDECL int u8_chdir(const char *p);
 CDECL char *u8_getcwd(char *b, int n);
 CDECL int u8_putenv(const char *s);
