@@ -154,11 +154,11 @@ std::string unescape(const std::string &s)
     }
     return r;
 }
-std::string escape(const std::string &s)
+std::string escape(const std::string &s, bool escape_comma = false)
 {
     std::string r;
     for (char c : s) {
-        if (strchr("@:[]\\", c)) r += '\\';
+        if (strchr("@:[]\\", c) || (escape_comma && c == ',')) r += '\\';
         r += c;
     }
     return r;
@@ -203,7 +203,7 @@ std::string compose(const std::string &obj, const std::string &ps, const std::st
     std::string s;
     if (!obj.empty()) s += escape(obj) + "@";
     s += escape(ps) + ":" + escape(addr);
-    if (!ep.empty() || !opt.empty()) { s += "[" + escape(ep); if (!opt.empty()) s += "," + escape(opt); s += "]"; }
+    if (!ep.empty() || !opt.empty()) { s += "[" + escape(ep, true); if (!opt.empty()) s += "," + escape(opt); s += "]"; }
     return s;
 }
 
@@ -945,7 +945,7 @@ static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG 
     if (!b) return RPC_S_INVALID_BINDING;
     if (qos && (qos->Version < 1 || qos->Version > 5)) return RPC_S_INVALID_ARG;
     tt::ScopedLock l(b->lock);
-    b->has_auth = level != 1;   /* RPC_C_AUTHN_LEVEL_NONE */
+    b->has_auth = (svc != 0 && level != 1);   /* RPC_C_AUTHN_NONE / RPC_C_AUTHN_LEVEL_NONE */
     b->auth_princ = princ;
     b->auth_level = level ? level : 2;   /* RPC_C_AUTHN_LEVEL_CONNECT default */
     b->auth_svc = svc;

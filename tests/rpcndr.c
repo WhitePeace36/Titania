@@ -935,10 +935,38 @@ static void test_bindings(const char *name)
     CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncadg_ip_udp", 1, (RPC_CSTR)"80", NULL), RPC_S_PROTSEQ_NOT_SUPPORTED);
     CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncacn_ip_tcp", 1, (RPC_CSTR)"70000", NULL), RPC_S_INVALID_ENDPOINT_FORMAT);
     /* a backslash quotes in a string binding */
-    CHECK_EQ(RpcStringBindingParseA((RPC_CSTR)"ncacn_np:.[\\pipe\\a]", NULL, NULL, NULL, &ep, NULL), RPC_S_OK);
+    CHECK_EQ(RpcStringBindingParseA((RPC_CSTR)"ncacn_np:.[\\\\pipe\\\\a]", NULL, NULL, NULL, &ep, NULL), RPC_S_OK);
     CHECK(!strcmp((char *)ep, "\\pipe\\a")); RpcStringFreeA(&ep);
     CHECK_EQ(RpcStringBindingParseA((RPC_CSTR)"ncacn_np:.[\\pipe]", NULL, NULL, NULL, &ep, NULL), RPC_S_OK);
     CHECK(!strcmp((char *)ep, "pipe")); RpcStringFreeA(&ep);
+    /* M3: endpoint containing ',' round-trips through Compose -> Parse without splitting into options */
+    {
+        RPC_CSTR composed = NULL, p_ep = NULL, p_opt = NULL;
+        CHECK_EQ(RpcStringBindingComposeA(NULL, (RPC_CSTR)"ncalrpc", (RPC_CSTR)"", (RPC_CSTR)"ep,comma", (RPC_CSTR)"opt=1", &composed), RPC_S_OK);
+        if (composed) {
+            CHECK_EQ(RpcStringBindingParseA(composed, NULL, NULL, NULL, &p_ep, &p_opt), RPC_S_OK);
+            CHECK(p_ep && !strcmp((char *)p_ep, "ep,comma"));
+            CHECK(p_opt && !strcmp((char *)p_opt, "opt=1"));
+            if (p_ep) RpcStringFreeA(&p_ep);
+            if (p_opt) RpcStringFreeA(&p_opt);
+            RpcStringFreeA(&composed);
+        }
+    }
+    /* M2: I_RpcMapWin32Status(0) == STATUS_SUCCESS */
+    {
+        LONG (WINAPI *map_st)(LONG) = (void *)GetProcAddress(GetModuleHandleA("rpcrt4.dll"), "I_RpcMapWin32Status");
+        CHECK(map_st != NULL);
+        if (map_st) {
+            CHECK_EQ(map_st(0), 0);
+            CHECK_EQ((ULONG)map_st(5), 0xC0000022u);
+        }
+    }
+    /* L5: RpcBindingSetAuthInfoA with RPC_C_AUTHN_NONE + RPC_C_AUTHN_LEVEL_DEFAULT succeeds */
+    {
+        RPC_BINDING_HANDLE ah = bind_to("ncalrpc", name);
+        CHECK_EQ(RpcBindingSetAuthInfoA(ah, NULL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_AUTHN_NONE, NULL, 0), RPC_S_OK);
+        RpcBindingFree(&ah);
+    }
     /* not in mingw's headers: what RpcExcept(RpcExceptionFilter(RpcExceptionCode())) calls */
     static const char *filters[2] = { "RpcExceptionFilter", "I_RpcExceptionFilter" };
     for (int i = 0; i < 2; i++) {
@@ -1085,6 +1113,77 @@ static void test_cstub_layout(void)
     IRpcStubBuffer_Disconnect(stub1);
     IRpcStubBuffer_Release(stub1);
     IPSFactoryBuffer_Release(psf);
+
+    /* 5. H1 + M7: executable-read-only vtable page preserves PAGE_EXECUTE_READ, and CreateProxy patches slots 0..2 */
+    {
+        static const GUID IID_CstubRo = { 0x5D2F6A53, 0x8B1C, 0x4E7A, { 0x9C, 0x3D, 0x2E, 0x1F, 0x0A, 0x9B, 0x8C, 0x71 } };
+        struct RoPage {
+            CstubProxyVtbl pv;
+            CstubStubVtbl sv;
+            void *pvl[1];
+            CstubStubVtbl *svl[1];
+            const char *names[1];
+            CstubProxyFileInfo pfi;
+            const CstubProxyFileInfo *list[2];
+        } *pg = (struct RoPage *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pg != NULL);
+        if (pg) {
+            pg->pv.pInfo = NULL;
+            pg->pv.piid = &IID_CstubRo;
+            pg->pv.Vtbl[0] = NULL; pg->pv.Vtbl[1] = NULL; pg->pv.Vtbl[2] = NULL;
+            pg->pv.Vtbl[3] = (void *)cstub_plain_release; /* concrete slot 3 so only slots 0..2 need patching (M7) */
+            pg->pv.Vtbl[4] = (void *)cstub_plain_release;
+            pg->sv.header.piid = &IID_CstubRo;
+            pg->sv.header.DispatchTableCount = 5;
+            pg->sv.Vtbl.Release = cstub_plain_release;
+            pg->pvl[0] = &pg->pv;
+            pg->svl[0] = &pg->sv;
+            pg->names[0] = "ICstubRo";
+            pg->pfi.pProxyVtblList = pg->pvl;
+            pg->pfi.pStubVtblList = pg->svl;
+            pg->pfi.pNamesArray = pg->names;
+            pg->pfi.TableSize = 1;
+            pg->pfi.TableVersion = 2;
+            pg->list[0] = &pg->pfi;
+            pg->list[1] = NULL;
+
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(pg, 4096, PAGE_EXECUTE_READ, &oldp));
+
+            /* M7: manually initialized factory (lpVtbl already set) -> CreateProxy must still patch NULL slots 0..2 */
+            CstubPSFactory man_psf;
+            man_psf.lpVtbl = g_cstub_psf.lpVtbl;
+            man_psf.RefCount = 1;
+            man_psf.pProxyFileList = pg->list;
+            man_psf.Filler1 = 0;
+            IRpcProxyBuffer *rp = NULL;
+            IUnknown *ri = NULL;
+            CHECK_EQ(IPSFactoryBuffer_CreateProxy((IPSFactoryBuffer *)&man_psf, NULL, &IID_CstubRo, &rp, (void **)&ri), S_OK);
+            CHECK(pg->pv.Vtbl[0] == GetProcAddress(rpcrt4, "IUnknown_QueryInterface_Proxy"));
+            CHECK(pg->pv.Vtbl[1] == GetProcAddress(rpcrt4, "IUnknown_AddRef_Proxy"));
+            CHECK(pg->pv.Vtbl[2] == GetProcAddress(rpcrt4, "IUnknown_Release_Proxy"));
+            if (ri) IUnknown_Release(ri);
+            if (rp) IRpcProxyBuffer_Release(rp);
+
+            /* H1: PAGE_EXECUTE_READ must be preserved after patching */
+            MEMORY_BASIC_INFORMATION mbi;
+            memset(&mbi, 0, sizeof mbi);
+            CHECK(VirtualQuery(pg, &mbi, sizeof mbi) != 0);
+            CHECK_EQ(mbi.Protect, PAGE_EXECUTE_READ);
+
+            /* H1: NdrDllGetClassObject on PAGE_EXECUTE_READ stub vtable also preserves execute bits */
+            CstubPSFactory ro_psf;
+            memset(&ro_psf, 0, sizeof ro_psf);
+            IPSFactoryBuffer *ropsf = NULL;
+            CHECK_EQ(gco(&IID_CstubRo, &IID_IPSFactoryBuffer, (void **)&ropsf, pg->list, &IID_CstubRo, &ro_psf), S_OK);
+            CHECK((void *)pg->sv.Vtbl.QueryInterface == (void *)GetProcAddress(rpcrt4, "CStdStubBuffer_QueryInterface"));
+            memset(&mbi, 0, sizeof mbi);
+            CHECK(VirtualQuery(pg, &mbi, sizeof mbi) != 0);
+            CHECK_EQ(mbi.Protect, PAGE_EXECUTE_READ);
+            if (ropsf) IPSFactoryBuffer_Release(ropsf);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
+    }
 }
 
 int main(int argc, char **argv)

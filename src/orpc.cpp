@@ -1849,7 +1849,7 @@ void orpc::apartment_ended(long apt)
     pthread_mutex_unlock(&exp_lock);
     pthread_t self = pthread_self();
     for (Export *e : gone) {   /* released here, on the apartment's thread, as Windows does */
-        std::vector<tt::IUnknown *> drop;
+        std::vector<tt::IUnknown *> drop, drop_stubs;
         {
             tt::ScopedLock l(exp_lock);
             for (;;) {
@@ -1861,13 +1861,17 @@ void orpc::apartment_ended(long apt)
                 pthread_cond_wait(&exp_cv, &exp_lock);
             }
             for (ExportItf *x : e->itfs) {
-                if (x->stub) drop.push_back(x->stub);
+                if (x->stub) drop_stubs.push_back(x->stub);
                 x->stub = nullptr;
                 if (x->itf) drop.push_back(x->itf);
                 x->itf = nullptr;
             }
             if (e->identity) drop.push_back(e->identity);
             e->identity = nullptr;
+        }
+        for (tt::IUnknown *s : drop_stubs) {
+            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)s)[4])(s); /* IRpcStubBuffer::Disconnect */
+            s->Release();
         }
         for (tt::IUnknown *u : drop) u->Release();
     }

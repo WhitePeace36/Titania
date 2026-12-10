@@ -11,6 +11,7 @@
  */
 #include "ndr.h"
 #include <unordered_map>
+#include <vector>
 
 namespace {
 TT_GUID(IID_IPSFactoryBuffer_, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
@@ -334,29 +335,102 @@ WINAPI void stubless_unsupported(void)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
 }
-/* patch a proxy vtable in place during NdrDllGetClassObject (as Windows does, so callers see the
- * populated vtable and CreateProxy's interface pointer points straight to it without a heap copy) */
-void patch_proxy_vtbl(void **vt, ULONG count, bool has_info, bool delegated, void *qi_exp, void *ar_exp, void *rel_exp)
-{
-    void **methods = vt + 1;
+static pthread_mutex_t vtbl_patch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+struct MBI_ {
+    void *BaseAddress;
+    void *AllocationBase;
+    DWORD AllocationProtect;
+    SIZE_T RegionSize;
+    DWORD State;
+    DWORD Protect;
+    DWORD Type;
+};
+
+struct VtblWriteGuard {
+    struct Region { void *base; SIZE_T size; DWORD old_prot; };
     typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
-    vp_t vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
-    DWORD old_prot = 0;
-    bool prot = vp && count && vp(methods, (SIZE_T)count * sizeof(void *), 0x04 /* PAGE_READWRITE */, &old_prot);
-    void *iunk[3] = { qi_exp, ar_exp, rel_exp };
-    for (ULONG i = 0; i < count && i < 3; i++) {
-        if (delegated || !methods[i] || methods[i] == (void *)(LONG_PTR)-1) methods[i] = iunk[i];
+    typedef SIZE_T (WINAPI *vq_t)(const void *, MBI_ *, SIZE_T);
+    vp_t vp = nullptr;
+    std::vector<Region> regs;
+
+    VtblWriteGuard(void *addr, SIZE_T len)
+    {
+        if (!addr || !len) return;
+        vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
+        vq_t vq = (vq_t)tt_builtin_lookup("kernel32", "VirtualQuery");
+        if (!vp) return;
+        BYTE *cur = (BYTE *)addr, *end = cur + len;
+        if (vq) {
+            while (cur < end) {
+                MBI_ mbi = {};
+                if (!vq(cur, &mbi, sizeof mbi) || !mbi.RegionSize) break;
+                BYTE *r_end = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
+                SIZE_T chunk = (r_end < end ? r_end : end) - cur;
+                DWORD prot = mbi.Protect;
+                bool already_rw = (prot & 0xCC) != 0 && (prot & 0x100 /* PAGE_GUARD */) == 0;
+                if (!already_rw) {
+                    DWORD want = (prot & 0xF0) ? 0x40 /* PAGE_EXECUTE_READWRITE */ : 0x04 /* PAGE_READWRITE */;
+                    DWORD old_prot = 0;
+                    if (vp(cur, chunk, want, &old_prot) && old_prot != want)
+                        regs.push_back({ cur, chunk, old_prot });
+                }
+                if (r_end <= cur) break;
+                cur = r_end;
+            }
+            if (cur >= end) return;
+        }
+        DWORD old_prot = 0;
+        if (vp(cur, (SIZE_T)(end - cur), 0x40 /* PAGE_EXECUTE_READWRITE */, &old_prot) && old_prot != 0x40)
+            regs.push_back({ cur, (SIZE_T)(end - cur), old_prot });
     }
-    for (ULONG i = 3; i < count; i++) {
-        void *f = methods[i];
-        if (f == (void *)(LONG_PTR)-1) {
-            methods[i] = (has_info && vt[-1] && i < 1024) ? tt_ndr_thunk(i) : (void *)stubless_unsupported;
-        } else if (!f) {
-            if (delegated) methods[i] = i < 1024 ? tt_ndr_fwd_thunk(i) : (void *)stubless_unsupported;
-            else methods[i] = (has_info && vt[-1] && i < 1024) ? tt_ndr_thunk(i) : (void *)stubless_unsupported;
+    ~VtblWriteGuard()
+    {
+        for (size_t i = regs.size(); i > 0; i--) {
+            DWORD dummy = 0;
+            vp(regs[i - 1].base, regs[i - 1].size, regs[i - 1].old_prot, &dummy);
         }
     }
-    if (prot && old_prot != 0x04) { DWORD dummy = 0; vp(methods, (SIZE_T)count * sizeof(void *), old_prot, &dummy); }
+};
+
+/* patch a proxy vtable in place during NdrDllGetClassObject (as Windows does, so callers see the
+ * populated vtable and CreateProxy's interface pointer points straight to it without a heap copy);
+ * caller holds vtbl_patch_lock */
+void patch_proxy_vtbl_locked(void **vt, ULONG count, bool has_info, bool delegated, void *qi_exp, void *ar_exp, void *rel_exp)
+{
+    if (!count) return;
+    void **methods = vt + 1;
+    void *iunk[3] = { qi_exp, ar_exp, rel_exp };
+    bool needs = false;
+    for (ULONG i = 0; i < count && i < 3; i++) {
+        void *cur = __atomic_load_n(&methods[i], __ATOMIC_ACQUIRE);
+        if (delegated ? (cur != iunk[i]) : (!cur || cur == (void *)(LONG_PTR)-1)) { needs = true; break; }
+    }
+    if (!needs) {
+        for (ULONG i = 3; i < count; i++) {
+            void *cur = __atomic_load_n(&methods[i], __ATOMIC_ACQUIRE);
+            if (!cur || cur == (void *)(LONG_PTR)-1) { needs = true; break; }
+        }
+    }
+    if (!needs) return;
+    VtblWriteGuard guard(methods, (SIZE_T)count * sizeof(void *));
+    for (ULONG i = 0; i < count && i < 3; i++) {
+        void *cur = __atomic_load_n(&methods[i], __ATOMIC_ACQUIRE);
+        if (delegated || !cur || cur == (void *)(LONG_PTR)-1)
+            __atomic_store_n(&methods[i], iunk[i], __ATOMIC_RELEASE);
+    }
+    for (ULONG i = 3; i < count; i++) {
+        void *f = __atomic_load_n(&methods[i], __ATOMIC_ACQUIRE);
+        if (f == (void *)(LONG_PTR)-1) {
+            void *dst = (has_info && vt[-1] && i < 1024) ? tt_ndr_thunk(i) : (void *)stubless_unsupported;
+            __atomic_store_n(&methods[i], dst, __ATOMIC_RELEASE);
+        } else if (!f) {
+            void *dst = delegated
+                ? (i < 1024 ? tt_ndr_fwd_thunk(i) : (void *)stubless_unsupported)
+                : ((has_info && vt[-1] && i < 1024) ? tt_ndr_thunk(i) : (void *)stubless_unsupported);
+            __atomic_store_n(&methods[i], dst, __ATOMIC_RELEASE);
+        }
+    }
 }
 struct IRpcProxyBufferVtbl_ {
     HRESULT (WINAPI *QueryInterface)(void *, const GUID &, void **);
@@ -532,17 +606,21 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     ULONG count = info->pStubVtblList[index]->header.DispatchTableCount;
     bool delegated = info->pDelegatedIIDs && info->pDelegatedIIDs[index];
     bool needs_patch = false;
-    for (ULONG i = 3; i < count; i++) if (methods[i] == (void *)(LONG_PTR)-1 || !methods[i]) { needs_patch = true; break; }
+    for (ULONG i = 0; i < count; i++) {
+        void *m = __atomic_load_n(&methods[i], __ATOMIC_ACQUIRE);
+        if (m == (void *)(LONG_PTR)-1 || !m) { needs_patch = true; break; }
+    }
     if (needs_patch) {
         typedef HMODULE (WINAPI *gmha_t)(const char *);
         typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
         HMODULE hm = ((gmha_t)tt_builtin_lookup("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
         gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
         auto exp = [&](const char *n, void *fb) -> void * { void *r = (hm && gpa) ? gpa(hm, n) : nullptr; return r ? r : fb; };
-        patch_proxy_vtbl(vt, count, info->TableVersion > 1, delegated,
-                         exp("IUnknown_QueryInterface_Proxy", (void *)tt_IUnknown_QueryInterface_Proxy),
-                         exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy),
-                         exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy));
+        void *qi_exp  = exp("IUnknown_QueryInterface_Proxy", (void *)tt_IUnknown_QueryInterface_Proxy);
+        void *ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
+        void *rel_exp = exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy);
+        tt::ScopedLock lk(vtbl_patch_lock);
+        patch_proxy_vtbl_locked(vt, count, info->TableVersion > 1, delegated, qi_exp, ar_exp, rel_exp);
     }
     StdProxy *p = (StdProxy *)calloc(1, sizeof *p);
     if (!p) return E_OUTOFMEMORY;
@@ -579,16 +657,12 @@ static const IPSFactoryBufferVtbl_ psf_vtbl = { psf_qi, psf_addref, psf_release,
  * entry points (synthetic PE thunks) so GetProcAddress comparisons and CreateProxy vtable pointers match Windows */
 static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
 {
-    f->lpVtbl = &psf_vtbl;
-    f->pProxyFileList = list;
     typedef HMODULE (WINAPI *gmha_t)(const char *);
     typedef HMODULE (WINAPI *lla_t)(const char *);
     typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
-    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
     HMODULE hm = ((gmha_t)tt_builtin_lookup("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
     if (!hm) hm = ((lla_t)tt_builtin_lookup("kernel32", "LoadLibraryA"))("rpcrt4.dll");
     gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
-    vp_t vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
     auto exp = [&](const char *n, void *fb) -> void * { void *r = (hm && gpa) ? gpa(hm, n) : nullptr; return r ? r : fb; };
 
     void *std_exp[10] = {
@@ -614,28 +688,37 @@ static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
     void *ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
     void *rel_exp = exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy);
 
-    for (; *list; list++) {
-        for (int i = 0; i < (*list)->TableSize; i++) {
-            bool deleg = (*list)->pDelegatedIIDs && (*list)->pDelegatedIIDs[i];
-            if ((*list)->pStubVtblList && (*list)->pStubVtblList[i]) {
-                void **dst = (void **)&(*list)->pStubVtblList[i]->Vtbl;
+    tt::ScopedLock lk(vtbl_patch_lock);
+    if (__atomic_load_n(&f->lpVtbl, __ATOMIC_ACQUIRE)) return;
+    f->pProxyFileList = list;
+    for (const ProxyFileInfo_ **cur = list; *cur; cur++) {
+        for (int i = 0; i < (*cur)->TableSize; i++) {
+            bool deleg = (*cur)->pDelegatedIIDs && (*cur)->pDelegatedIIDs[i];
+            if ((*cur)->pStubVtblList && (*cur)->pStubVtblList[i]) {
+                void **dst = (void **)&(*cur)->pStubVtblList[i]->Vtbl;
                 void *const *src = deleg ? deleg_exp : std_exp;
-                DWORD old_prot = 0;
-                bool prot = vp && vp(dst, sizeof(IRpcStubBufferVtbl_), 0x04, &old_prot);
-                for (size_t k = 0; k < sizeof(IRpcStubBufferVtbl_) / sizeof(void *); k++)
-                    if (!dst[k]) dst[k] = src[k];
-                if (prot && old_prot != 0x04) { DWORD dummy = 0; vp(dst, sizeof(IRpcStubBufferVtbl_), old_prot, &dummy); }
+                constexpr size_t nslots = sizeof(IRpcStubBufferVtbl_) / sizeof(void *);
+                bool needs = false;
+                for (size_t k = 0; k < nslots; k++)
+                    if (!__atomic_load_n(&dst[k], __ATOMIC_ACQUIRE) && src[k]) { needs = true; break; }
+                if (needs) {
+                    VtblWriteGuard guard(dst, sizeof(IRpcStubBufferVtbl_));
+                    for (size_t k = 0; k < nslots; k++)
+                        if (!__atomic_load_n(&dst[k], __ATOMIC_ACQUIRE) && src[k])
+                            __atomic_store_n(&dst[k], src[k], __ATOMIC_RELEASE);
+                }
             }
-            if ((*list)->pProxyVtblList && (*list)->pProxyVtblList[i] &&
-                (*list)->pStubVtblList && (*list)->pStubVtblList[i]) {
-                void **vt = (void **)(*list)->pProxyVtblList[i];
-                bool has_info = (*list)->TableVersion > 1;
+            if ((*cur)->pProxyVtblList && (*cur)->pProxyVtblList[i] &&
+                (*cur)->pStubVtblList && (*cur)->pStubVtblList[i]) {
+                void **vt = (void **)(*cur)->pProxyVtblList[i];
+                bool has_info = (*cur)->TableVersion > 1;
                 if (has_info) vt++;
-                ULONG count = (*list)->pStubVtblList[i]->header.DispatchTableCount;
-                patch_proxy_vtbl(vt, count, has_info, deleg, qi_exp, ar_exp, rel_exp);
+                ULONG count = (*cur)->pStubVtblList[i]->header.DispatchTableCount;
+                patch_proxy_vtbl_locked(vt, count, has_info, deleg, qi_exp, ar_exp, rel_exp);
             }
         }
     }
+    __atomic_store_n(&f->lpVtbl, &psf_vtbl, __ATOMIC_RELEASE);
 }
 
 static WINAPI HRESULT tt_NdrDllGetClassObject(const GUID &clsid, const GUID &iid, void **out, const ProxyFileInfo_ **list, const GUID *dll_clsid,
@@ -644,7 +727,7 @@ static WINAPI HRESULT tt_NdrDllGetClassObject(const GUID &clsid, const GUID &iid
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!list || !factory) return E_INVALIDARG;
-    if (!factory->lpVtbl) init_factory(factory, list);
+    if (!__atomic_load_n(&factory->lpVtbl, __ATOMIC_ACQUIRE)) init_factory(factory, list);
     const ProxyFileInfo_ *info; int index;
     /* the DLL's CLSID, or (without PROXY_CLSID) the IID of one of its interfaces */
     if ((dll_clsid && clsid == *dll_clsid) || find_interface(list, clsid, &info, &index))

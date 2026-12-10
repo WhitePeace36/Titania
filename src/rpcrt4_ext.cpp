@@ -909,7 +909,7 @@ static WINAPI LONG tt_I_RpcBindingSetAsync(void *binding, void *blocking_fn)
 static WINAPI void *tt_I_RpcGetCurrentCallHandle(void) { return tt_rpc_current_call_handle(); }
 /* Win32 RPC errors as NT statuses (sorted; every other error is STATUS_UNSUCCESSFUL) */
 static constexpr struct { uint16_t win32; uint32_t nt; } RPC_NT[] = {
-    {5, 0xC0000022}, {6, 0xC0030005}, {14, 0xC0000017}, {87, 0xC000000D}, {122, 0xC0000023}, {164, 0xC0000017},
+    {0, 0}, {5, 0xC0000022}, {6, 0xC0030005}, {14, 0xC0000017}, {87, 0xC000000D}, {122, 0xC0000023}, {164, 0xC0000017},
     {998, 0xC0000005}, {1130, 0xC0000205}, {1323, 0xC000006A}, {1328, 0xC000006F}, {1330, 0xC0000071},
     {1331, 0xC0000072}, {1338, 0xC0000079}, {1700, 0xC0020001}, {1701, 0xC0020002}, {1702, 0xC0020003},
     {1703, 0xC0020004}, {1704, 0xC0020005}, {1705, 0xC0020006}, {1706, 0xC0020007}, {1707, 0xC0020008},
