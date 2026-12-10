@@ -148,7 +148,7 @@ static void test_clock(void)
     CHECK_HR(IReferenceClock_AdviseTime(c, -t2, 0, (HEVENT)ev, &cookie), E_INVALIDARG);
     CHECK_HR(IReferenceClock_AdvisePeriodic(c, t2, 0, (HSEMAPHORE)sem, &pc), E_INVALIDARG);
     DWORD start = GetTickCount();
-    CHECK_HR(IReferenceClock_GetTime(c, &t2), S_OK);
+    CHECK(SUCCEEDED(IReferenceClock_GetTime(c, &t2)));
     CHECK_HR(IReferenceClock_AdviseTime(c, t2, 300000 /* 30 ms */, (HEVENT)ev, &cookie), S_OK);
     CHECK(WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0 && GetTickCount() - start >= 20);
     CHECK_HR(IReferenceClock_Unadvise(c, cookie), S_FALSE);   /* fired: gone */

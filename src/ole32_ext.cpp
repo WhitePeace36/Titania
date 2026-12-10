@@ -2298,8 +2298,12 @@ public:
         tt::IUnknown *d = nullptr;
         HRESULT hr;
         if (cf_) hr = cf_->CreateInstance(nullptr, IID_IUnknown_e, (void **)&d);
-        else hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
-            &clsid_, nullptr, 4 /* CLSCTX_LOCAL_SERVER */, &IID_IUnknown_e, (void **)&d);
+        else {
+            auto cci = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+            hr = cci(&clsid_, nullptr, 4 /* CLSCTX_LOCAL_SERVER */, &IID_IUnknown_e, (void **)&d);
+            if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */)
+                hr = cci(&clsid_, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IUnknown_e, (void **)&d);
+        }
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
         UnkBox *nb = new (std::nothrow) UnkBox{ 1, d };
         if (!nb) { d->Release(); return E_OUTOFMEMORY; }

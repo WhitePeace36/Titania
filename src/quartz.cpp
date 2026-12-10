@@ -1016,8 +1016,8 @@ public:
                 {
                     tt::ScopedLock l(ev_lock_);
                     /* only the renderers counted at the start, each once (bug: any filter's EC_COMPLETE,
-                     * such as a one-shot Sample Grabber's, completed the graph early) */
-                    bool counted = !renderers_;
+                     * such as a one-shot Sample Grabber's or an unconnected renderer's, completed the graph early) */
+                    bool counted = false;
                     for (size_t i = 0; i < pending_.size(); i++)
                         if (pending_[i] == (IBaseFilter_ *)p2) { pending_.erase(pending_.begin() + (long)i); counted = true; break; }
                     if (!counted && !p2 && !pending_.empty()) { pending_.pop_back(); counted = true; }   /* a renderer that does not name itself */

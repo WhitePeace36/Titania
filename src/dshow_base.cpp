@@ -1324,6 +1324,7 @@ HRESULT Renderer::on_stop()
 HRESULT Renderer::on_pause()
 {
     if (state_ == State_Stopped) {
+        if (decommit_on_stop() && in_->alloc_ && in_->peer_) in_->alloc_->Commit();
         ready_ = !in_->connected(); eos_ = false; complete_sent_ = false; flushing_ = false; last_end_ = 0;
     } else {
         ready_ = !in_->connected();
@@ -1337,7 +1338,7 @@ HRESULT Renderer::on_run()
 {
     started();
     pthread_cond_broadcast(&cond_);
-    return ready_ || eos_ || !in_->connected() ? S_OK : S_FALSE;
+    return ready_ || eos_ || !in_->connected() || !block_in_pause() ? S_OK : S_FALSE;
 }
 HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
 {
