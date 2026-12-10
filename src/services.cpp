@@ -1100,6 +1100,11 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     for (int i = 0; i < 3; i++) if (i < 2 || quiet) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
     posix_spawn_file_actions_adddup2(&fa, fd, 3);
     posix_spawn_file_actions_addclosefrom_np(&fa, 4);
+    /* in system32, as Windows' services (bug: the directory of the program that started it, which it then kept from
+     * being removed or renamed for as long as it runs) */
+    char *cwd = tt_win_to_unix("C:\\windows\\system32");
+    if (cwd && !access(cwd, X_OK)) posix_spawn_file_actions_addchdir_np(&fa, cwd);
+    free(cwd);
     posix_spawnattr_t at; posix_spawnattr_init(&at);
     sigset_t none, all; sigemptyset(&none); sigfillset(&all);
     posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all);

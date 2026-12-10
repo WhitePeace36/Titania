@@ -548,6 +548,7 @@ struct RunOpts {
     std::string *capture = nullptr;   /* stdout into a string instead */
     int timeout = 0;          /* seconds; the process group is killed after that */
     bool own_group = true;    /* false: the caller's process group (the terminal's Ctrl-C reaches it), no timeout kill */
+    std::string cwd;          /* absolute: the child's directory */
     int detach_after = 0;     /* seconds: stop waiting, send the child SIGUSR1 and return -2 (it goes on) */
     std::function<void()> tick;   /* called about every 200 ms while the child runs (progress) */
 };
@@ -577,6 +578,7 @@ int run(const std::vector<std::string> &argv, const RunOpts &o)
     if (pid < 0) { if (pfd[0] >= 0) { close(pfd[0]); close(pfd[1]); } close(devnull); return -1; }
     if (pid == 0) {
         if (o.own_group) setpgid(0, 0);
+        if (o.cwd[0] == '/' && chdir(o.cwd.c_str())) {}
         sigset_t none; sigemptyset(&none); sigprocmask(SIG_SETMASK, &none, nullptr);
         dup2(devnull, 0);
         if (o.capture) dup2(pfd[1], 1);
@@ -2141,6 +2143,7 @@ void spawn_job(const Entry &e, const std::string &prefix, const char *notice)
             dup2(nullfd, 0);
             dup2(logfd, 1);
             dup2(logfd, 2);
+            if (prefix[0] == '/' && chdir(prefix.c_str())) {}   /* not the program's directory: the installers would keep it from being removed */
             syscall(SYS_close_range, 3u, ~0u, 0u);
             execv(argv[0], (char *const *)argv);
             _exit(127);
@@ -2409,6 +2412,7 @@ bool install_set(std::vector<const Entry *> ids, const std::vector<std::pair<con
         if (list.empty() && (!ui || failed.empty())) return false;
         std::vector<std::string> argv = { self };
         RunOpts o;
+        o.cwd = p;   /* it may outlive the program: not in its directory (as spawn_job) */
         o.out_fd = 2;   /* nothing of the install goes to the program's stdout */
         o.err_inherit = true;
         o.own_group = false;   /* the terminal's Ctrl-C ends it with the program */
