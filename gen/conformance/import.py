@@ -10,6 +10,10 @@ Titania's own (tests/conformance/include/wine/test.h) takes its place.
 """
 import os, re, shutil, subprocess, sys
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import coverage, mk     # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEST = os.path.join(ROOT, 'tests/conformance/wine')
 # always linked or included by the build itself (gen/conformance/mk.py), not named in any Makefile.in
@@ -21,13 +25,6 @@ LEFT_OUT = {'include/wine/test.h'}
 INCLUDE = re.compile(rb'(?:#\s*include(?:_next)?\s*|\bimport\s+|\bimportlib\s*\(\s*)\\?["<]([^">\\]+)\\?[">]')
 
 
-def make_vars(path):
-    """the variables of a Makefile.in"""
-    with open(path) as f:
-        text = f.read().replace('\\\n', ' ')
-    return {m.group(1): m.group(2).split() for m in re.finditer(r'^(\w[\w.]*)\s*=[ \t]*(.*)$', text, re.M)}
-
-
 def lib_dir(wine, name):
     """the Wine directory that makes lib<name>.a"""
     for d in ('dlls/' + name, 'libs/' + name):
@@ -35,9 +32,9 @@ def lib_dir(wine, name):
             return d
     for top in ('dlls', 'libs'):        # winspool is dlls/winspool.drv: IMPORTLIB = winspool
         for d in sorted(os.listdir(os.path.join(wine, top))):
-            mk = os.path.join(wine, top, d, 'Makefile.in')
-            if os.path.isfile(mk):
-                v = make_vars(mk)
+            makefile = os.path.join(wine, top, d, 'Makefile.in')
+            if os.path.isfile(makefile):
+                v = mk.make_vars(makefile)
                 if name in v.get('IMPORTLIB', []) or 'lib%s.a' % name in v.get('STATICLIB', []):
                     return top + '/' + d
     return None
@@ -48,7 +45,7 @@ def lib_files(wine, name):
     if not d:
         sys.exit('no Wine library called ' + name)
     files = [d + '/Makefile.in']
-    v = make_vars(os.path.join(wine, files[0]))
+    v = mk.make_vars(os.path.join(wine, files[0]))
     for s in v.get('SOURCES', []):
         path = d + '/' + s
         if s.endswith('.spec'):
@@ -92,20 +89,23 @@ def resolve(wine, by, name):
 def main():
     if len(sys.argv) != 2 or not os.path.isfile(os.path.join(sys.argv[1], 'VERSION')):
         sys.exit(__doc__)
-    wine = sys.argv[1]
+    wine = os.path.abspath(sys.argv[1])
     files, libs = [], set(BASE_LIBS)
     for top in ('dlls', 'programs'):
         for d in sorted(os.listdir(os.path.join(wine, top))):
             t = os.path.join(top, d, 'tests')
             for where, _, names in os.walk(os.path.join(wine, t)):
                 files += [os.path.relpath(os.path.join(where, n), wine) for n in names if n != '.gitignore']
-            mk = os.path.join(wine, t, 'Makefile.in')
-            if os.path.isfile(mk):
+            makefile = os.path.join(wine, t, 'Makefile.in')
+            if os.path.isfile(makefile):
                 spec = os.path.join(top, d, d.removesuffix('.dll') + '.spec')    # what the tested DLL exports
                 files += [spec] if os.path.isfile(os.path.join(wine, spec)) else []
-                for k, v in make_vars(mk).items():
+                for k, v in mk.make_vars(makefile).items():
                     if k.endswith('IMPORTS'):
                         libs.update(v)
+    # the exports gen/conformance/coverage.py looks at, beyond the tested DLLs'
+    files += [s for s in ('dlls/%s/%s.spec' % (d, d) for d in coverage.NETWORK + coverage.CORE)
+              if os.path.isfile(os.path.join(wine, s))]
     for l in sorted(libs):
         files += lib_files(wine, l)
     files += BASE_FILES

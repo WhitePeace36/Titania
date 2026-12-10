@@ -45,6 +45,16 @@ START_TEST(unit)      /* the file's name without .c */
   a `Makefile.in` next to the unit with Wine's variables (`IMPORTS = d3d11 dxgi`, `EXTRADEFS`).
 - Then `make conformance DLL=<dll> UNIT=<unit>` for both architectures and `make conformance-update`.
 
+## Coverage
+
+`make conformance-coverage [DLL=ntdll]` runs the units with a call counter (`TITANIA_RELAY=count`) and lists the exports no
+test checks in `docs/conformance/<dll>.txt`: `untested`, `called` (something called it on the way, no test names it: it
+proves little), `not reached` (a unit names it, the call was not seen). A third column, written by hand, says
+why one cannot be tested. The table (core and network DLLs):
+
+<!-- coverage: make conformance-coverage -->
+<!-- end of coverage -->
+
 ## Import a newer Wine
 
 `gen/conformance/import.py <wine checkout>` replaces `tests/conformance/wine/`: the tests and what building them needs (the
