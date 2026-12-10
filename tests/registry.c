@@ -296,7 +296,7 @@ static void test_enum_value_overflow(void)
     r = RegEnumValueA(k, 0, value, &vc, NULL, &type, (BYTE *)data, &dc);
     CHECK(r == ERROR_MORE_DATA && vc == 0 && type == REG_SZ && dc == 7, "empty name buffer A: r=%ld vc=%lu dc=%lu", r, vc, dc);
     /* data too small */
-    vc = 20; dc = 2; type = 1234; strcpy(value, "xxxxxxxxxx");
+    vc = 20; dc = 2; type = 1234; strcpy(value, "xxxxxxxxxx"); strcpy(data, "xxxxxxxxxx");
     r = RegEnumValueA(k, 0, value, &vc, NULL, &type, (BYTE *)data, &dc);
     CHECK(r == ERROR_MORE_DATA && vc == 20 && type == REG_SZ && dc == 7 && !strcmp(value, "xxxxxxxxxx") && !strcmp(data, "xxxxxxxxxx"),
           "data overflow A: r=%ld vc=%lu dc=%lu '%s'", r, vc, dc, value);
@@ -327,7 +327,7 @@ static void test_sz_stored_as_given(void)
     len = sizeof buf;
     r = RegQueryValueExA(k, "EmptyA", NULL, &type, (BYTE *)buf, &len);
     CHECK(r == 0 && len == 0, "zero-byte REG_SZ via A: r=%ld len=%lu", r, len);
-    CHECK(RegSetValueExW(k, L"NoTerm", 0, REG_SZ, (const BYTE *)L"abc", 6) == 0, "set unterminated");
+    CHECK(RegSetValueExW(k, L"NoTerm", 0, REG_SZ, (const BYTE *)L"abcX", 6) == 0, "set unterminated");
     memset(buf, 'x', sizeof buf); len = sizeof buf;
     r = RegQueryValueExW(k, L"NoTerm", NULL, &type, (BYTE *)buf, &len);
     CHECK(r == 0 && len == 6 && !memcmp(buf, L"abc", 6) && buf[3] == 0, "unterminated REG_SZ: r=%ld len=%lu", r, len);   /* terminated when there is room */

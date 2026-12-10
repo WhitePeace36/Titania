@@ -522,7 +522,7 @@ int main(void)
         CHECK(unmapped != NULL);
         *unmapped = 0x12345;
         CHECK_ERR(PerfSetCounterRefValue(live_p, ia, 1, unmapped), ERROR_SUCCESS);
-        CHECK(VirtualFree(unmapped, 0, MEM_RELEASE));
+        CHECK(VirtualFree(unmapped, 4096, MEM_DECOMMIT));   /* still reserved: no later allocation takes its place */
         DWORD rsz = 0;
         CHECK_ERR(pQData(qh, NULL, 0, &rsz), ERROR_NOT_ENOUGH_MEMORY);
         BYTE *rb = (BYTE *)malloc(rsz);

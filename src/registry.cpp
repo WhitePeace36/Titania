@@ -4278,8 +4278,7 @@ template <class V>
 static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, bool ansi)
 {
     if ((!list && n) || !total) return ERROR_INVALID_PARAMETER;
-    if (!mem_out(list, (size_t)n * sizeof(V)) || !out_ok(total)) return ERROR_NOACCESS;
-    for (DWORD i = 0; i < n; i++) if (!str_ok(list[i].name)) return ERROR_NOACCESS;
+    if (!out_ok(total)) return ERROR_NOACCESS;
     tt::ScopedLock l(reg.lock);
     Cr cr;
     Key *k = key_of(h, nullptr, &cr);
@@ -4292,6 +4291,7 @@ static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, 
     items.reserve(n < 64 ? n : 64);
     uint64_t sum = 0;
     for (DWORD i = 0; i < n; i++) {
+        if (!out_ok(&list[i]) || !str_ok(list[i].name)) return ERROR_NOACCESS;
         u16 wname;
         const char16_t *name = nullptr;
         if constexpr (std::is_same_v<V, VALENTW_>) {

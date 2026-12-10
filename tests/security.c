@@ -422,21 +422,21 @@ static void test_capi_sym(void)
      * taken for a provider, key or hash) */
     static DWORD fake[64] = { 0x50524f56, 1 };   /* a provider's magic and reference count */
     len = 4; dw = 0;
-    CHECK(!CryptGetProvParam((HCRYPTPROV)fake, PP_PROVTYPE, (BYTE *)&dw, &len, 0) && GetLastError() == ERROR_INVALID_HANDLE);
-    CHECK(!CryptContextAddRef((HCRYPTPROV)fake, NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!CryptGetProvParam((HCRYPTPROV)fake, PP_PROVTYPE, (BYTE *)&dw, &len, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!CryptContextAddRef((HCRYPTPROV)fake, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
     fake[0] = 0x4b455943;   /* a key's */
     len = 4;
-    CHECK(!CryptGetKeyParam((HCRYPTKEY)fake, KP_ALGID, (BYTE *)&dw, &len, 0) && GetLastError() == (DWORD)NTE_BAD_KEY);
-    CHECK(!CryptDestroyKey((HCRYPTKEY)fake) && GetLastError() == (DWORD)NTE_BAD_KEY);
+    CHECK(!CryptGetKeyParam((HCRYPTKEY)fake, KP_ALGID, (BYTE *)&dw, &len, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!CryptDestroyKey((HCRYPTKEY)fake) && GetLastError() == ERROR_INVALID_PARAMETER);
     fake[0] = 0x48534843;   /* a hash's */
-    CHECK(!CryptHashData((HCRYPTHASH)fake, buf, 4, 0) && GetLastError() == (DWORD)NTE_BAD_HASH);
-    CHECK(!CryptDestroyHash((HCRYPTHASH)fake) && GetLastError() == (DWORD)NTE_BAD_HASH);
-    CHECK(!CryptDestroyKey((HCRYPTKEY)0x12340000) && GetLastError() == (DWORD)NTE_BAD_KEY);   /* unmapped */
+    CHECK(!CryptHashData((HCRYPTHASH)fake, buf, 4, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!CryptDestroyHash((HCRYPTHASH)fake) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!CryptDestroyKey((HCRYPTKEY)0x12340000) && GetLastError() == ERROR_INVALID_PARAMETER);   /* unmapped */
     HCRYPTHASH dh = 0;
     CHECK(CryptCreateHash(aesp, CALG_SHA_256, 0, 0, &dh) && CryptDestroyHash(dh));
-    CHECK(!CryptDestroyHash(dh) && GetLastError() == (DWORD)NTE_BAD_HASH);   /* destroyed */
+    CHECK(!CryptDestroyHash(dh) && GetLastError() == ERROR_INVALID_PARAMETER);   /* destroyed */
     CryptReleaseContext(aesp, 0); CryptReleaseContext(base, 0); CryptReleaseContext(full, 0);
-    CHECK(!CryptReleaseContext(full, 0) && GetLastError() == ERROR_INVALID_HANDLE);   /* released */
+    CHECK(!CryptReleaseContext(full, 0) && GetLastError() == ERROR_INVALID_PARAMETER);   /* released */
 }
 
 
