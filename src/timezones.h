@@ -6,6 +6,9 @@
 /* one Time Zones key: names, REG_TZI_FORMAT, and the Dynamic DST years first..last (dyn: last - first + 1 rows; none: 0, 0, nullptr) */
 struct tt_tz_zone { const char16_t *key, *display, *std, *dlt; uint8_t tzi[44]; uint16_t first, last; const uint8_t (*dyn)[44]; };
 const tt_tz_zone *tt_tz_zones(size_t *n, uint64_t *hash);   /* sorted as the registry enumerates; hash: the table's version */
+/* tzres.dll's strings (src/builtin_programs.cpp) for the zones' MUI_Display, MUI_Dlt and MUI_Std: the i-th zone's have these ids */
+enum { TT_TZRES_FIRST = 10, TT_TZRES_DISPLAY = 0, TT_TZRES_DLT = 1, TT_TZRES_STD = 2 };
+static inline unsigned tt_tzres_id(size_t i, int which) { return TT_TZRES_FIRST + 3 * (unsigned)i + (unsigned)which; }
 extern const char *const tt_tz_tzdata;                       /* the build host's tzdata version the table has ("2026f") */
 enum { TT_TZ_FIRST = 2000, TT_TZ_LAST = 2037 };              /* the years the keys hold (gen/gen_timezones.py FIRST, LAST) */
 

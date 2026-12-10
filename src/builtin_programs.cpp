@@ -33,6 +33,7 @@
 #include <string.h>
 #include <string>
 #include <vector>
+#include "timezones.h"
 #include <algorithm>
 #include <ctype.h>
 
@@ -76,6 +77,8 @@ const uint8_t DOS_STUB[] = { 0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x2
 const uint32_t STUB_NT_OFF_OLD = 0x80;   /* e_lfanew of the stubs written before Topic 578 */
 const size_t HDR = 0x400;   /* the headers' size in the file; .rsrc follows */
 const char *const stub_dlls[] = { "mscoree", "taskschd" };
+/* DLLs that are nothing but resources: files as the stubs, loaded as any native DLL */
+const char *const resource_dlls[] = { "tzres" };
 /* Native kernel OS images present in system32 on x64 Windows (never in SysWOW64; never executed as user programs) */
 struct KernelStub { const char *name; bool dll; };
 const KernelStub kernel_stubs[] = { { "ntoskrnl", false }, { "hal", true } };
@@ -146,10 +149,10 @@ const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh
                              { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
                              { "reg", tt_reg_main }, { "cmd", tt_cmd_main } };
 
-/* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), always name id 1, language 0x409 */
-struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; };
+/* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
+struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };
 
-/* the .rsrc section at rva of the resources res: root -> type -> id 1 -> language 0x409 -> data entry for each, then
+/* the .rsrc section at rva of the resources res: root -> type -> id -> language 0x409 -> data entry for each, then
  * the type names, then the data (16-aligned). entries gets the offset of each data entry, tree the size of everything
  * before the data (what stub_of compares) */
 std::vector<uint8_t> rsrc_section(std::vector<Res> res, uint32_t rva, std::vector<uint32_t> *entries, uint32_t *tree)
@@ -157,35 +160,50 @@ std::vector<uint8_t> rsrc_section(std::vector<Res> res, uint32_t rva, std::vecto
     auto upper = [](const char *t) { std::string u(t); for (char &c : u) c = (char)toupper((unsigned char)c); return u; };
     std::sort(res.begin(), res.end(), [&](const Res &x, const Res &y) {   /* named types first, by name, then by id */
         if (!x.type != !y.type) return x.type != nullptr;
-        return x.type ? upper(x.type) < upper(y.type) : x.type_id < y.type_id;
+        if (x.type ? upper(x.type) != upper(y.type) : x.type_id != y.type_id) return x.type ? upper(x.type) < upper(y.type) : x.type_id < y.type_id;
+        return x.id < y.id;
     });
     const uint32_t nt = (uint32_t)res.size();
-    uint32_t at = 16 + 8 * nt;   /* past the root */
-    std::vector<uint32_t> type_dir(nt), name_dir(nt), entry(nt), str(nt), data(nt);
-    for (uint32_t i = 0; i < nt; i++) { type_dir[i] = at; at += 24; name_dir[i] = at; at += 24; }
+    auto first = [&](uint32_t i) { return !i || res[i].type_id != res[i - 1].type_id || !res[i].type != !res[i - 1].type || (res[i].type && strcmp(res[i].type, res[i - 1].type)); };
+    uint32_t types = 0;
+    for (uint32_t i = 0; i < nt; i++) types += first(i);
+    uint32_t at = 16 + 8 * types;   /* past the root */
+    std::vector<uint32_t> type_dir(nt), name_dir(nt), entry(nt), str(nt), data(nt);   /* type_dir, str: of each type's first */
+    for (uint32_t i = 0; i < nt; i++) {
+        if (first(i)) {
+            uint32_t n = 1;
+            while (i + n < nt && !first(i + n)) n++;
+            type_dir[i] = at; at += 16 + 8 * n;
+        }
+        name_dir[i] = at; at += 24;
+    }
     for (uint32_t i = 0; i < nt; i++) { entry[i] = at; at += 16; }
-    for (uint32_t i = 0; i < nt; i++) if (res[i].type) { str[i] = at; at += 2 + 2 * (uint32_t)strlen(res[i].type); }
+    for (uint32_t i = 0; i < nt; i++) if (res[i].type && first(i)) { str[i] = at; at += 2 + 2 * (uint32_t)strlen(res[i].type); }
     *tree = at;
     for (uint32_t i = 0; i < nt; i++) { at = (at + 15) & ~15u; data[i] = at; at += (uint32_t)res[i].size; }
     std::vector<uint8_t> rs(at);
     auto dir = [&](uint32_t d, uint32_t id, uint32_t next, bool leaf) {
-        rs[d + 14] = 1;                                           /* NumberOfIdEntries */
-        *(uint32_t *)&rs[d + 16] = id;
-        *(uint32_t *)&rs[d + 20] = leaf ? next : (next | 0x80000000u);
+        uint8_t *e = &rs[d + 16 + 8 * rs[d + 14]++];              /* NumberOfIdEntries */
+        *(uint32_t *)e = id;
+        *(uint32_t *)(e + 4) = leaf ? next : (next | 0x80000000u);
     };
-    for (uint32_t i = 0; i < nt; i++) {
-        uint8_t *e = &rs[16 + 8 * i];
-        if (res[i].type) {
-            rs[12]++;                                             /* NumberOfNamedEntries */
-            *(uint32_t *)e = str[i] | 0x80000000u;
-            *(uint16_t *)&rs[str[i]] = (uint16_t)strlen(res[i].type);
-            for (size_t c = 0; res[i].type[c]; c++) *(uint16_t *)&rs[str[i] + 2 + 2 * c] = (uint8_t)res[i].type[c];
-        } else {
-            rs[14]++;                                             /* NumberOfIdEntries */
-            *(uint32_t *)e = res[i].type_id;
+    uint8_t *e = &rs[16];
+    for (uint32_t i = 0, t = 0; i < nt; i++) {
+        if (first(i)) {
+            t = i;
+            if (res[i].type) {
+                rs[12]++;                                         /* NumberOfNamedEntries */
+                *(uint32_t *)e = str[i] | 0x80000000u;
+                *(uint16_t *)&rs[str[i]] = (uint16_t)strlen(res[i].type);
+                for (size_t c = 0; res[i].type[c]; c++) *(uint16_t *)&rs[str[i] + 2 + 2 * c] = (uint8_t)res[i].type[c];
+            } else {
+                rs[14]++;                                         /* NumberOfIdEntries */
+                *(uint32_t *)e = res[i].type_id;
+            }
+            *(uint32_t *)(e + 4) = type_dir[i] | 0x80000000u;
+            e += 8;
         }
-        *(uint32_t *)(e + 4) = type_dir[i] | 0x80000000u;
-        dir(type_dir[i], 1, name_dir[i], false);
+        dir(type_dir[t], res[i].id, name_dir[i], false);
         dir(name_dir[i], 0x409, entry[i], true);
         *(uint32_t *)&rs[entry[i]] = rva + data[i];               /* OffsetToData (an RVA) */
         *(uint32_t *)&rs[entry[i] + 4] = (uint32_t)res[i].size;
@@ -195,10 +213,28 @@ std::vector<uint8_t> rsrc_section(std::vector<Res> res, uint32_t rva, std::vecto
     return rs;
 }
 
+/* tzres.dll: the time zones' names as string tables of 16 (a length, then the characters). Always as many tables, so that
+ * stub_of knows the file of a build with another number of zones */
+std::vector<std::u16string> tzres_strings()
+{
+    const size_t TABLES = 48;
+    size_t n; uint64_t hash;
+    const tt_tz_zone *z = tt_tz_zones(&n, &hash);
+    std::vector<const char16_t *> s(TABLES * 16, u"");
+    for (size_t i = 0; i < n && tt_tzres_id(i, TT_TZRES_STD) < s.size(); i++) {
+        s[tt_tzres_id(i, TT_TZRES_DISPLAY)] = z[i].display;
+        s[tt_tzres_id(i, TT_TZRES_DLT)] = z[i].dlt;
+        s[tt_tzres_id(i, TT_TZRES_STD)] = z[i].std;
+    }
+    std::vector<std::u16string> t(TABLES);
+    for (size_t i = 0; i < s.size(); i++) (t[i / 16] += (char16_t)std::char_traits<char16_t>::length(s[i])) += s[i];
+    return t;
+}
+
 /* the stub of a program (msiexec.exe) or DLL (mscoree.dll): headers as MSVC's link writes them, one .rsrc section with
  * the version resource of the system32 file (review 170 L3: programs had none) and the file's other resources:
  * taskschd.dll's TYPELIB 1 (the Task Scheduler type library, src/typelib/taskschd.idl), so that LoadTypeLib and
- * LoadRegTypeLib find it where Windows has it. entries/tree: as rsrc_section (for stub_of) */
+ * LoadRegTypeLib find it where Windows has it; tzres.dll's strings. entries/tree: as rsrc_section (for stub_of) */
 std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<uint32_t> *entries = nullptr, uint32_t *tree = nullptr,
                              uint32_t nt_off = TT_BUILTIN_NT_OFF)
 {
@@ -209,6 +245,12 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     if (dll && !strcasecmp(file, "taskschd.dll"))
         res.push_back({ "TYPELIB", 0, pe64 ? tt_taskschd_w64 : tt_taskschd_w32,
                         (size_t)(pe64 ? tt_taskschd_w64_end - tt_taskschd_w64 : tt_taskschd_w32_end - tt_taskschd_w32) });
+    std::vector<std::u16string> strings;
+    if (dll && !strcasecmp(file, "tzres.dll")) {
+        strings = tzres_strings();
+        for (size_t i = 0; i < strings.size(); i++)
+            res.push_back({ nullptr, 6 /* RT_STRING */, (const uint8_t *)strings[i].data(), strings[i].size() * 2, (uint16_t)(i + 1) });
+    }
     const uint32_t rsrc_rva = 0x1000;
     uint32_t tree_size;
     std::vector<uint8_t> rs = rsrc_section(res, rsrc_rva, entries, &tree_size);
@@ -524,6 +566,12 @@ void tt_builtin_programs_install(const char *prefix)
         all &= write_stub(p, false, pr.name, false);
     }
     for (const char *d : stub_dlls) {
+        snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
+        all &= write_stub(p, true, d, true);
+        snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
+        all &= write_stub(p, false, d, true);
+    }
+    for (const char *d : resource_dlls) {
         snprintf(p, sizeof p, "%s/%s.dll", sys64, d);
         all &= write_stub(p, true, d, true);
         snprintf(p, sizeof p, "%s/%s.dll", sys32, d);
