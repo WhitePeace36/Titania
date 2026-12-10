@@ -1530,9 +1530,10 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv,
                 if (same_iid) { s.v.byref = sv->byref; return S_OK; }
                 /* Bridge IFoo ** when caller passed IUnknown** or IDispatch**: QI to r.iid before call so
                  * a marshaled IUnknown proxy (3-slot ident_vtbl) is never called through a derived vtable. */
-                if (!sv->byref || !tt_mem_writable(sv->byref, sizeof(void *))) return DISP_E_TYPEMISMATCH;
                 bool is_out = (pflags & PARAMFLAG_FOUT) != 0;
                 bool is_in = (pflags & PARAMFLAG_FIN) != 0 || !is_out;
+                if (!sv->byref || !(is_out ? tt_mem_writable(sv->byref, sizeof(void *)) : tt_mem_readable(sv->byref, sizeof(void *))))
+                    return DISP_E_TYPEMISMATCH;
                 tt::IUnknown **caller_pp = (tt::IUnknown **)sv->byref;
                 if (is_in) {
                     tt::IUnknown *orig = *caller_pp;
@@ -1762,10 +1763,10 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             called = true;
             hr = tt_DispCallFunc(inst, (ULONG_PTR)(USHORT)f->oVft, f->callconv, rvt, (UINT)np, vts.data(), ptrs.data(), &out);
         }
-        if (called) {
+        if (called && hr >= 0) {
             for (Slot &s : sl) {
                 if (!s.iface_wb) continue;
-                if (s.iface_cell == s.iface_in) {
+                if (s.iface_in_flag && s.iface_cell == s.iface_in) {
                     if (s.iface_in) s.iface_in->Release();
                 } else {
                     if (s.iface_out_flag) {
@@ -1774,9 +1775,12 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
                         if (s.iface_cell) {
                             const GUID &back_iid = s.iface_want_disp ? IID_IDispatch_ : IID_IUnknown;
                             tt::IUnknown *wb = nullptr;
-                            if (s.iface_cell->QueryInterface(back_iid, (void **)&wb) >= 0 && wb) *s.iface_wb = wb;
-                            else { s.iface_cell->AddRef(); *s.iface_wb = s.iface_cell; }
-                            s.iface_cell->Release();
+                            if (s.iface_cell->QueryInterface(back_iid, (void **)&wb) >= 0 && wb) {
+                                *s.iface_wb = wb;
+                                s.iface_cell->Release();
+                            } else {
+                                *s.iface_wb = s.iface_cell;
+                            }
                         }
                     } else if (s.iface_cell) {
                         s.iface_cell->Release();
