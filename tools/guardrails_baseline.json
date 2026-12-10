@@ -6,50 +6,8 @@
       "post_volume_event",
       "session_notify"
     ],
-    "src/combase_winrt_co_ext.cpp": [
-      "lookup_ref_error"
-    ],
     "src/coremessaging.cpp": [
       "DispatcherQueueImpl::request_shutdown"
-    ],
-    "src/d3drm.cpp": [
-      "D3DRMAnimation::GetFrame",
-      "D3DRMAnimationSet::AddAnimation",
-      "D3DRMAnimationSet::GetAnimations",
-      "D3DRMFace::GetMaterial",
-      "D3DRMFace::GetTexture",
-      "D3DRMFrame::add_light",
-      "D3DRMFrame::add_visual",
-      "D3DRMFrame::get_lights",
-      "D3DRMLight::GetEnableFrame",
-      "D3DRMMesh::Clone",
-      "D3DRMMesh::GetGroupMaterial",
-      "D3DRMMesh::GetGroupTexture",
-      "D3DRMMesh::SetGroupMaterial",
-      "D3DRMMesh::SetGroupTexture",
-      "D3DRMMeshBuilder::add_faces_impl",
-      "I1::GetCamera",
-      "I1::GetDevice",
-      "I2::CreateFace",
-      "I2::GetFace",
-      "I2::GetFaces",
-      "I2::GetMaterial",
-      "I2::GetSceneBackgroundDepth",
-      "I2::GetTexture",
-      "I2::GetVisuals",
-      "I3::GetMaterialOverride",
-      "I3::GetSurface",
-      "I3::GetVisuals"
-    ],
-    "src/dshow_base.cpp": [
-      "BaseFilter::FindPin",
-      "BaseFilter::GetSyncSource",
-      "BaseFilter::QueryFilterInfo",
-      "BaseFilter::SetSyncSource",
-      "BasePin::ConnectedTo",
-      "InputPin::ReceiveConnection",
-      "MemInput::GetAllocator",
-      "MemInput::NotifyAllocator"
     ],
     "src/dshow_classes.cpp": [
       "DeviceEnumMoniker::Clone",
@@ -135,33 +93,11 @@
     "src/mmdevapi.cpp": [
       "Listener::OnDefaultDeviceChanged"
     ],
-    "src/msctf.cpp": [
-      "CompartmentMgrImpl::ClearCompartment",
-      "CompartmentMgrImpl::GetCompartment",
-      "DocumentMgrImpl::EnumContexts",
-      "DocumentMgrImpl::GetBase",
-      "DocumentMgrImpl::GetTop",
-      "DocumentMgrImpl::Push",
-      "KeystrokeMgrTearOff::SimulatePreservedKey",
-      "KeystrokeMgrTearOff::dispatch_key",
-      "LangBarItemMgrImpl::EnumItems",
-      "LangBarItemMgrImpl::GetItem",
-      "LangBarItemMgrImpl::GetItems",
-      "LangBarItemMgrImpl::clear_addins_for_clsid",
-      "SinkTable::snapshot",
-      "ThreadMgrImpl::GetFocus",
-      "get_global_comp_mgr"
-    ],
     "src/netprofm.cpp": [
       "on_change"
     ],
     "src/ole32_ext.cpp": [
       "DataCache::ensure_slot_box"
-    ],
-    "src/oleaut32_ext.cpp": [
-      "CreateTypeInfo2Impl::AddRefTypeInfo",
-      "FontPoint::EnumConnections",
-      "FontPoint::snapshot"
     ],
     "src/oleaut32_typelib.cpp": [
       "TypeInfoImpl::build_disp"
@@ -185,30 +121,10 @@
       "XmlElemObj::get_children",
       "XmlElemObj::get_text"
     ],
-    "src/p2_launcher_ui_classes.cpp": [
-      "Mgr2TearOff::CreateAnimationVectorVariable",
-      "UIAnimationManagerImpl::AbandonAllStoryboards",
-      "UIAnimationManagerImpl::CreateAnimationVariable",
-      "UIAnimationManagerImpl::CreateStoryboard",
-      "UIAnimationManagerImpl::FinishAllStoryboards",
-      "UIAnimationManagerImpl::GetStatus",
-      "UIAnimationManagerImpl::GetStoryboardFromTag",
-      "UIAnimationManagerImpl::GetVariableFromTag",
-      "UIAnimationManagerImpl::Update",
-      "UIAnimationStoryboardImpl::Abandon",
-      "UIAnimationStoryboardImpl::Finish",
-      "UIAnimationStoryboardImpl::Schedule",
-      "UIAnimationStoryboardImpl::update_at",
-      "UIAnimationVariableImpl::GetCurrentStoryboard"
-    ],
     "src/p2_web_script_classes.cpp": [
       "ScriptModuleCollectionObj::Add",
       "ScriptModuleCollectionObj::get_Item",
       "ScriptModuleCollectionObj::get__NewEnum"
-    ],
-    "src/p3_com_sat.cpp": [
-      "RoPropertySetImpl::GetView",
-      "RoPropertySetImpl::Lookup"
     ],
     "src/qedit.cpp": [
       "Grabber::receive",
@@ -253,12 +169,6 @@
     "src/wgi_ff.cpp": [
       "AsyncOp::get_Completed"
     ],
-    "src/winrt_net.cpp": [
-      "CompletedAsyncObj::get_Completed",
-      "EndpointPairObj::get_LocalHostName",
-      "EndpointPairObj::get_RemoteHostName",
-      "on_network_status_change"
-    ],
     "src/wmi.cpp": [
       "HiPerfEnum::AddObjects",
       "HiPerfEnum::GetObjects",
@@ -275,11 +185,6 @@
     ]
   },
   "fake-ok-null-out": {
-    "src/combase_winrt_co_ext.cpp": [
-      "ActivatableClassRegistrationImpl::get_Attributes",
-      "MatchingRestrictedError::GetHelpFile",
-      "MatchingRestrictedError::GetSource"
-    ],
     "src/dmusic.cpp": [
       "DirectMusicTrackObj::InitPlay"
     ],
@@ -310,11 +215,6 @@
       "MonikerBase::Enum",
       "PointerMoniker::Enum"
     ],
-    "src/oleaut32_ext.cpp": [
-      "CreateTypeInfoView::GetMops",
-      "DispTypeInfoImpl::GetMops",
-      "tt_GetAltMonthNames"
-    ],
     "src/oleaut32_typelib.cpp": [
       "TypeInfoImpl::GetMops"
     ],
@@ -322,23 +222,6 @@
       "NewMonikerObj::Enum",
       "PackagerMonikerObj::Enum",
       "SimpleXmlTypeInfoObj::GetMops"
-    ],
-    "src/p2_launcher_ui_classes.cpp": [
-      "ActiveIMMAppImpl::GetDefaultIMEWnd"
-    ],
-    "src/p2_web_ifaces.cpp": [
-      "SchemaAttributeObj::get_scope",
-      "SchemaElementObj::get_scope"
-    ],
-    "src/p2_web_mshtml_classes.cpp": [
-      "Doc3Sub::getElementById",
-      "Doc3Sub::get_parentDocument",
-      "DwnBindInfoObj::GetBindString",
-      "HtmlDocumentObj::elementFromPoint",
-      "HtmlElementObj::get_offsetParent",
-      "HtmlElementObj::get_parentElement",
-      "HtmlElementObj::get_parentTextEdit",
-      "ImgCtxObj::GetPalette"
     ],
     "src/p4_com_classes.cpp": [
       "ADORecordsetObj::get_ActiveCommand",
@@ -380,16 +263,6 @@
       "RestrictedError::GetSource",
       "RestrictedTearOff::GetReference"
     ],
-    "src/winrt_net.cpp": [
-      "DataPlanStatusObj::get_DataLimitInMegabytes",
-      "DataPlanStatusObj::get_DataPlanUsage",
-      "DataPlanStatusObj::get_InboundBitsPerSecond",
-      "DataPlanStatusObj::get_MaxTransferSizeInMegabytes",
-      "DataPlanStatusObj::get_NextBillingCycle",
-      "DataPlanStatusObj::get_OutboundBitsPerSecond",
-      "Profile2::get_ServiceProviderGuid",
-      "Profile2::get_WwanConnectionProfileDetails"
-    ],
     "src/wmvcore.cpp": [
       "Profile::GetStreamPrioritization"
     ]
@@ -415,13 +288,6 @@
     "src/combase_internal_ext.cpp": [
       "qi:AggIdHandler::QueryInterface",
       "qi:StdIdentityHandler::QueryInterface"
-    ],
-    "src/combase_winrt_co_ext.cpp": [
-      "qi:ActivatableClassRegistrationImpl::QueryInterface",
-      "qi:AggStdMarshalInner::QueryInterface",
-      "qi:CatalogHelperImpl::QueryInterface",
-      "qi:DeactivationCookieImpl::QueryInterface",
-      "qi:MatchingRestrictedError::QueryInterface"
     ],
     "src/d2d1.cpp": [
       "qi:Factory::QueryInterface"
@@ -464,10 +330,6 @@
     ],
     "src/dshow.h": [
       "qi:InnerUnk::QueryInterface"
-    ],
-    "src/dshow_base.cpp": [
-      "qi:BasePin::QueryInterface",
-      "qi:Sample::QueryInterface"
     ],
     "src/dsound.cpp": [
       "qi:Buffer::QueryInterface",
@@ -535,14 +397,6 @@
       "qi:CallingProcess::QueryInterface",
       "qi:ComContext::QueryInterface"
     ],
-    "src/msctf.cpp": [
-      "qi:CompartmentImpl::QueryInterface",
-      "qi:ContextImpl::QueryInterface",
-      "qi:DocumentMgrImpl::QueryInterface",
-      "qi:InputProcessorProfilesImpl::QueryInterface",
-      "qi:LangBarItemMgrImpl::QueryInterface",
-      "qi:ThreadMgrImpl::QueryInterface"
-    ],
     "src/ole32_comcat.cpp": [
       "qi:CategoryMgr::QueryInterface",
       "qi:ResetEvent::QueryInterface"
@@ -576,14 +430,6 @@
     "src/oleaut32.cpp": [
       "qi:ErrorInfoImpl::QueryInterface"
     ],
-    "src/oleaut32_ext.cpp": [
-      "qi:CreateTypeInfo2Impl::QueryInterface",
-      "qi:CreateTypeLib2Impl::QueryInterface",
-      "qi:DispTypeInfoImpl::QueryInterface",
-      "qi:FontPoint::QueryInterface",
-      "qi:OleFontImpl::QueryInterface",
-      "qi:OlePictureImpl::QueryInterface"
-    ],
     "src/oleaut32_record.cpp": [
       "qi:RecordInfo::QueryInterface"
     ],
@@ -603,67 +449,6 @@
       "qi:PackageObj::QueryInterface",
       "qi:StdOleLinkObj::QueryInterface",
       "qi:XmlDocumentObj::QueryInterface"
-    ],
-    "src/p2_web_ifaces.cpp": [
-      "qi:AuthenticateExObj::QueryInterface",
-      "qi:BindCallbackRedirectObj::QueryInterface",
-      "qi:BindHostObj::QueryInterface",
-      "qi:BindProtocolObj::QueryInterface",
-      "qi:BindStatusCallbackExObj::QueryInterface",
-      "qi:DSOControlObj::QueryInterface",
-      "qi:DispatchVariantEnum::QueryInterface",
-      "qi:GetBindHandleObj::QueryInterface",
-      "qi:HostSecurityManagerObj::QueryInterface",
-      "qi:HttpNegotiate2Obj::QueryInterface",
-      "qi:HttpSecurityObj::QueryInterface",
-      "qi:MXNamespacePrefixesObj::QueryInterface",
-      "qi:MXSchemaDeclHandlerObj::QueryInterface",
-      "qi:MXWriterDTDObj::QueryInterface",
-      "qi:MXWriterDeclObj::QueryInterface",
-      "qi:MXWriterErrorObj::QueryInterface",
-      "qi:MXWriterLexicalObj::QueryInterface",
-      "qi:MXWriterVBContentObj::QueryInterface",
-      "qi:MXXMLFilterObj::QueryInterface",
-      "qi:MonikerPropObj::QueryInterface",
-      "qi:ParseErrorCollectionObj::QueryInterface",
-      "qi:ProtocolBindingObj::QueryInterface",
-      "qi:SAXEntityResolverObj::QueryInterface",
-      "qi:SAXLocatorObj::QueryInterface",
-      "qi:SAXXMLFilterObj::QueryInterface",
-      "qi:SchemaAnyObj::QueryInterface",
-      "qi:SchemaAttributeGroupObj::QueryInterface",
-      "qi:SchemaAttributeObj::QueryInterface",
-      "qi:SchemaComplexTypeObj::QueryInterface",
-      "qi:SchemaElementObj::QueryInterface",
-      "qi:SchemaIdentityConstraintObj::QueryInterface",
-      "qi:SchemaItemCollectionObj::QueryInterface",
-      "qi:SchemaModelGroupObj::QueryInterface",
-      "qi:SchemaNotationObj::QueryInterface",
-      "qi:SchemaObj::QueryInterface",
-      "qi:SchemaStringCollectionObj::QueryInterface",
-      "qi:SoftDistExtObj::QueryInterface",
-      "qi:StandaloneSAXAttributes::QueryInterface",
-      "qi:StringVariantEnum::QueryInterface",
-      "qi:UriBuilderFactoryObj::QueryInterface",
-      "qi:VBSAXAttributesWrapper::QueryInterface",
-      "qi:VBSAXXMLFilterObj::QueryInterface",
-      "qi:VBSAXXMLReaderObj::QueryInterface",
-      "qi:WinInetHttpInfoObj::QueryInterface",
-      "qi:WinInetHttpTimeoutsObj::QueryInterface",
-      "qi:XMLHTTPRequest3CallbackObj::QueryInterface"
-    ],
-    "src/p2_web_mshtml_classes.cpp": [
-      "qi:CUriObj::QueryInterface",
-      "qi:DwnBindInfoObj::QueryInterface",
-      "qi:GenericWebObj::QueryInterface",
-      "qi:HtmlDocumentObj::QueryInterface",
-      "qi:HtmlElementObj::QueryInterface",
-      "qi:HtmlLoadOptionsObj::QueryInterface",
-      "qi:HtmlPopupObj::QueryInterface",
-      "qi:ImgCtxObj::QueryInterface",
-      "qi:PersistentZoneIdentifierObj::QueryInterface",
-      "qi:PropertyPageObj::QueryInterface",
-      "qi:ProtocolObj::QueryInterface"
     ],
     "src/p2_web_script_classes.cpp": [
       "qi:DictionaryObj::QueryInterface",
@@ -704,18 +489,6 @@
       "qi:WshShortcutObj::QueryInterface",
       "qi:XMLParserObj::QueryInterface",
       "qi:XMLViewObj::QueryInterface"
-    ],
-    "src/p3_com_sat.cpp": [
-      "qi:DtcDispenserImpl::QueryInterface",
-      "qi:DtcOptionsImpl::QueryInterface",
-      "qi:DtcTransactionImpl::QueryInterface",
-      "qi:MtxDispenserManagerImpl::QueryInterface",
-      "qi:MtxHolderImpl::QueryInterface",
-      "qi:RoBufferMarshalerImpl::QueryInterface",
-      "qi:RoMetaDataDispenserImpl::QueryInterface",
-      "qi:RoPropertySetImpl::QueryInterface",
-      "qi:RoPropertySetSerializerImpl::QueryInterface",
-      "qi:RoPropertySetViewImpl::QueryInterface"
     ],
     "src/p4_com_classes.cpp": [
       "qi:ADOCommandObj::QueryInterface",
@@ -861,17 +634,6 @@
     "src/winrt.cpp": [
       "qi:RestrictedError::QueryInterface"
     ],
-    "src/winrt_net.cpp": [
-      "qi:CompletedAsyncObj::QueryInterface",
-      "qi:ConnectionProfileObj::QueryInterface",
-      "qi:EndpointPairFactory::QueryInterface",
-      "qi:HostNameFactory::QueryInterface",
-      "qi:HostNameObj::QueryInterface",
-      "qi:NetworkInformationFactory::QueryInterface",
-      "qi:ObjIterator::QueryInterface",
-      "qi:ObjView::QueryInterface",
-      "qi:StrView::QueryInterface"
-    ],
     "src/wmvcore.cpp": [
       "qi:AsyncReader::QueryInterface",
       "qi:Editor::QueryInterface",
@@ -914,24 +676,6 @@
     "src/gdiplus_metafile.cpp": [
       "tt_GdipConvertToEmfPlusToFile",
       "tt_GdipConvertToEmfPlusToStream"
-    ],
-    "src/kernel32.cpp": [
-      "tt_CompareFileTime",
-      "tt_FileTimeToLocalFileTime",
-      "tt_FileTimeToSystemTime",
-      "tt_GetSystemTimeAsFileTime",
-      "tt_GetSystemTimePreciseAsFileTime",
-      "tt_QueryInterruptTime",
-      "tt_QueryPerformanceCounter",
-      "tt_QueryPerformanceFrequency",
-      "tt_QueryProcessCycleTime",
-      "tt_QueryThreadCycleTime",
-      "tt_RtlCopyMemory",
-      "tt_RtlFillMemory",
-      "tt_RtlInitUnicodeString",
-      "tt_RtlMoveMemory",
-      "tt_RtlZeroMemory",
-      "tt_SystemTimeToFileTime"
     ],
     "src/kernel32_ext.cpp": [
       "tt_GetCurrentThreadStackLimits",
@@ -1041,45 +785,8 @@
       "tt_RtlSetAllBits",
       "tt_RtlUniform"
     ],
-    "src/rtl_ext.cpp": [
-      "tt_RtlAppendAsciizToString",
-      "tt_RtlAppendStringToString",
-      "tt_RtlCompareString",
-      "tt_RtlCopyString",
-      "tt_RtlEqualComputerName",
-      "tt_RtlEqualString",
-      "tt_RtlFindCharInUnicodeString",
-      "tt_RtlInitAnsiStringEx",
-      "tt_RtlInitUnicodeStringEx",
-      "tt_RtlPrefixString",
-      "tt_RtlPrefixUnicodeString",
-      "tt_RtlUpperString"
-    ],
     "src/rtl_path.cpp": [
       "tt_RtlGetCurrentDirectory_U"
-    ],
-    "src/rtl_tree.cpp": [
-      "tt_RtlDeleteElementGenericTable",
-      "tt_RtlDeleteElementGenericTableAvl",
-      "tt_RtlDeleteElementGenericTableAvlEx",
-      "tt_RtlEnumerateGenericTable",
-      "tt_RtlEnumerateGenericTableAvl",
-      "tt_RtlEnumerateGenericTableWithoutSplaying",
-      "tt_RtlEnumerateGenericTableWithoutSplayingAvl",
-      "tt_RtlGetElementGenericTable",
-      "tt_RtlGetElementGenericTableAvl",
-      "tt_RtlInitializeGenericTable",
-      "tt_RtlInitializeGenericTableAvl",
-      "tt_RtlInsertElementGenericTableFull",
-      "tt_RtlInsertElementGenericTableFullAvl",
-      "tt_RtlIsGenericTableEmpty",
-      "tt_RtlLookupElementGenericTable",
-      "tt_RtlLookupElementGenericTableFull",
-      "tt_RtlLookupElementGenericTableFullAvl",
-      "tt_RtlNumberGenericTableElements",
-      "tt_RtlNumberGenericTableElementsAvl",
-      "tt_RtlRbInsertNodeEx",
-      "tt_RtlRbRemoveNode"
     ],
     "src/schannel.cpp": [
       "tt_FreeCredentialsHandle"
@@ -1106,24 +813,6 @@
     "src/shlwapi_ui.cpp": [
       "tt_SHRegisterClassA",
       "tt_SHRegisterClassW"
-    ],
-    "src/sync.cpp": [
-      "tt_EnterCriticalSection",
-      "tt_InitOnceBeginInitialize",
-      "tt_InitOnceComplete",
-      "tt_InitOnceExecuteOnce",
-      "tt_InitOnceInitialize",
-      "tt_InitializeConditionVariable",
-      "tt_InitializeCriticalSection",
-      "tt_InitializeCriticalSectionAndSpinCount",
-      "tt_InitializeCriticalSectionEx",
-      "tt_InitializeSListHead",
-      "tt_InitializeSRWLock",
-      "tt_InterlockedPushEntrySList",
-      "tt_InterlockedPushListSListEx",
-      "tt_LeaveCriticalSection",
-      "tt_SetCriticalSectionSpinCount",
-      "tt_TryEnterCriticalSection"
     ],
     "src/user32_display.cpp": [
       "tt_EnumDisplaySettingsA"

@@ -5930,8 +5930,8 @@ static void test_core_299(void)
                 CHECK(FindActCtxSectionStringW(7, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"tt_m1_dummy.dll", &full_kd));
                 CHECK(full_kd.cbSize == sizeof full_kd && full_kd.hActCtx == hact && full_kd.ulAssemblyRosterIndex == 2);
                 CHECK(full_kd.ulFlags == 0);
-                CHECK(full_kd.AssemblyMetadata.lpInformation == NULL && full_kd.AssemblyMetadata.lpSectionBase == NULL &&
-                      full_kd.AssemblyMetadata.ulSectionLength == 0 && full_kd.AssemblyMetadata.lpSectionGlobalDataBase == NULL &&
+                CHECK(full_kd.AssemblyMetadata.lpInformation != NULL && full_kd.AssemblyMetadata.lpSectionBase != NULL &&
+                      full_kd.AssemblyMetadata.ulSectionLength > 0 && full_kd.AssemblyMetadata.lpSectionGlobalDataBase == NULL &&
                       full_kd.AssemblyMetadata.ulSectionGlobalDataLength == 0);
                 if (full_kd.hActCtx == hact) ReleaseActCtx(full_kd.hActCtx);
                 /* cbSize == offsetof(ulFlags) (68 on x64 / 40 on i386): populates ulAssemblyRosterIndex without touching ulFlags */
@@ -5944,7 +5944,7 @@ static void test_core_299(void)
                 full_kd.cbSize = sizeof full_kd;
                 CHECK(FindActCtxSectionStringA(FIND_ACTCTX_SECTION_KEY_RETURN_FLAGS | FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA,
                                                NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, "tt_m1_dummy.dll", &full_kd));
-                CHECK(full_kd.ulFlags == 0 && full_kd.AssemblyMetadata.lpInformation == NULL);
+                CHECK(full_kd.ulFlags == 0 && full_kd.AssemblyMetadata.lpInformation != NULL && full_kd.AssemblyMetadata.lpSectionBase != NULL);
                 DeactivateActCtx(0, cookie);
                 ReleaseActCtx(hact);
             }
