@@ -939,9 +939,20 @@ static glctx *create_ctx(void *share_h, std::vector<EGLint> attrs, EGLenum api, 
     pthread_mutex_unlock(&gl_lock);
     return c;
 }
+static bool valid_dc(HDC dc)
+{
+    if (!dc) return false;
+    typedef DWORD (WINAPI *got_t)(HANDLE);
+    static void *slot_;
+    auto fn = (got_t)tt_cached_builtin(&slot_, "gdi32", "GetObjectType");
+    if (!fn) return true;
+    DWORD t = fn(dc);
+    return t == 3 /* OBJ_DC */ || t == 10 /* OBJ_MEMDC */;
+}
 static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const int *a)
 {
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
+    if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     int major = 1, minor = 0, flags = 0, profile = WGL_CONTEXT_CORE_PROFILE_BIT_ARB, reset = 0, no_error = 0;
     for (const int *p = a; p && p[0]; p += 2) {
         switch (p[0]) {
@@ -958,24 +969,37 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
     }
     if (profile & ~7 || !profile || (profile & (profile - 1))) { tt_set_last_error(ERROR_INVALID_PROFILE_ARB); return nullptr; }
     EGLenum api = profile == WGL_CONTEXT_ES2_PROFILE_BIT_EXT ? EGL_OPENGL_ES_API : EGL_OPENGL_API;
-    std::vector<EGLint> attrs = { EGL_CONTEXT_MAJOR_VERSION, major, EGL_CONTEXT_MINOR_VERSION, minor };
-    if (api == EGL_OPENGL_API && (major > 3 || (major == 3 && minor >= 2)))   /* profiles exist from 3.2 on */
-        attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_PROFILE_MASK, profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT });
-    if (flags & WGL_CONTEXT_DEBUG_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE });
-    if ((flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB) && api == EGL_OPENGL_API && major >= 3) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, EGL_TRUE });
-    if (flags & WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_ROBUST_ACCESS, EGL_TRUE });
-    if (reset == WGL_LOSE_CONTEXT_ON_RESET_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_LOSE_CONTEXT_ON_RESET });
-    if (no_error && has_no_error) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE });
-    attrs.push_back(EGL_NONE);
+    auto build_attrs = [&](int maj, int min, bool force_compat) {
+        std::vector<EGLint> attrs = { EGL_CONTEXT_MAJOR_VERSION, maj, EGL_CONTEXT_MINOR_VERSION, min };
+        if (api == EGL_OPENGL_API && (maj > 3 || (maj == 3 && min >= 2)))   /* profiles exist from 3.2 on */
+            attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_PROFILE_MASK,
+                (!force_compat && profile == WGL_CONTEXT_CORE_PROFILE_BIT_ARB)
+                    ? EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT : EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT });
+        if (flags & WGL_CONTEXT_DEBUG_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE });
+        if ((flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB) && api == EGL_OPENGL_API && maj >= 3)
+            attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE, EGL_TRUE });
+        if (flags & WGL_CONTEXT_ROBUST_ACCESS_BIT_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_ROBUST_ACCESS, EGL_TRUE });
+        if (reset == WGL_LOSE_CONTEXT_ON_RESET_ARB) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY, EGL_LOSE_CONTEXT_ON_RESET });
+        if (no_error && has_no_error) attrs.insert(attrs.end(), { EGL_CONTEXT_OPENGL_NO_ERROR_KHR, EGL_TRUE });
+        attrs.push_back(EGL_NONE);
+        return attrs;
+    };
     DWORD err = ERROR_INVALID_VERSION_ARB;
     int fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
-    glctx *c = create_ctx(share_h, attrs, api, fmt, &err);
+    glctx *c = nullptr;
+    /* WGL ICDs expose GL_ARB_compatibility on non-forward-compatible OpenGL 3.1 contexts, whereas Mesa EGL
+     * upgrades a bare 3.1 request to a 4.6 core profile where glGetString(GL_EXTENSIONS) returns NULL. */
+    if (api == EGL_OPENGL_API && major == 3 && minor == 1 && !(flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB))
+        c = create_ctx(share_h, build_attrs(3, 2, true), api, fmt, &err);
+    if (!c)
+        c = create_ctx(share_h, build_attrs(major, minor, false), api, fmt, &err);
     if (!c) { tt_set_last_error(err); return nullptr; }
     return c;
 }
 static WINAPI void *tt_wglCreateContext(HDC dc)
 {
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
+    if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     /* the newest compatibility-profile version, like a Windows ICD */
     int fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
     glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, fmt, nullptr);
