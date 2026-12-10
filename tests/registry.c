@@ -2190,6 +2190,9 @@ static void test_keys_588(void)
     n = 64; d = 64; r = RegEnumKeyExW(k, 0, w, &n, NULL, (WCHAR *)a, &d, NULL); CHECK(r == 0 && d == 2 && !wcscmp((WCHAR *)a, L"c2"), "enum class %ld %lu", r, d);
     n = 64; d = 2; r = RegEnumKeyExA(k, 0, a, &n, NULL, a + 32, &d, NULL); CHECK(r == ERROR_MORE_DATA && n == 64 && d == 2, "enum class short %ld %lu", r, d);
 
+    k2 = HKEY_CURRENT_USER; r = RegOpenCurrentUser(KEY_READ, &k2); CHECK(r == 0 && k2 != HKEY_CURRENT_USER && !RegCloseKey(k2), "RegOpenCurrentUser %ld", r);
+    CHECK(RegOpenCurrentUser(KEY_READ, NULL) == ERROR_INVALID_PARAMETER, "RegOpenCurrentUser(NULL)");
+
     /* what the kernel's calls report */
     union { ULONG u[64]; BYTE b[256]; WCHAR w[128]; } q; ULONG len;
     r = query(sub, 3, &q, sizeof q, &len);

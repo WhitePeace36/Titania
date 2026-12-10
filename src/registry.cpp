@@ -4135,7 +4135,7 @@ static WINAPI LONG tt_RegFlushKey(HANDLE k)
     save_mounts();
     return ERROR_SUCCESS;
 }
-static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(out_ok(out)); (void)sam; if (!out) return ERROR_INVALID_PARAMETER; *out = HKEY_CURRENT_USER; return ERROR_SUCCESS; }
+static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(out_ok(out)); return open_key(HKEY_CURRENT_USER, u"", true, out, nullptr, false, sam); }   /* a handle of its own */
 /* map a predefined key (HKCR, HKCU, HKLM, HKU, HKCC) to another open key for this process; NULL
  * restores it. Installers use it to capture what a DLL's self-registration writes. */
 static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
