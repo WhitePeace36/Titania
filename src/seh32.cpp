@@ -692,6 +692,7 @@ static bool in_host_code(uintptr_t pc)
     return _dl_find_object((void *)pc, &o) == 0;   /* lock-free & async-signal-safe (never dladdr in SIGSEGV) */
 }
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
+extern "C" bool tt_vm_stack_host(tt_thread *t, void *addr);   /* kernel32_vm.cpp */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
@@ -1029,6 +1030,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0) : 0;
     if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
     if (vm == 3) return;
+    bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */
+    if (stack_end) vm = 1;
     bool overflow_return = false;
     bool chkstk_fault = false;
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
@@ -1064,6 +1067,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             tt_thread *t = tt_current();
             if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (uintptr_t)g[REG_ESP]))) return;
         } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
+        if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_stack_host(tt_current(), si->si_addr)) return;
         /* the trap flag carried into the runtime's own code, or a data breakpoint it touched: the step ends (seh.cpp) */
         if (single_step && pe_thread) {
             g[REG_EFL] &= ~(greg_t)0x100;
@@ -1168,7 +1172,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     rec->ExceptionAddress = (void *)pc;
     switch (sig) {
     case SIGSEGV: case SIGBUS:
-        rec->ExceptionCode = vm == 1 ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */ : vm == 2 ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u;
+        rec->ExceptionCode = stack_end ? 0xC00000FDu /* the last guard of a stack the program reserved */ : vm == 1 ? 0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */ : vm == 2 ? 0xC00000FDu /* STATUS_STACK_OVERFLOW */ : 0xC0000005u;
         rec->NumberParameters = 2;
         rec->ExceptionInformation[0] = overflow_return ? 1 : (g[REG_ERR] & 0x10) ? 8 : (g[REG_ERR] & 2) ? 1 : 0;
         rec->ExceptionInformation[1] = (ULONG_PTR)fault_addr;

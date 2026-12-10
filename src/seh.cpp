@@ -1798,6 +1798,7 @@ extern __thread uintptr_t tt_peek_fault_addr;
 extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
+extern "C" bool tt_vm_stack_host(tt_thread *t, void *addr);   /* kernel32_vm.cpp */
 extern "C" uintptr_t tt_stack_overflow_magic(void);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
@@ -2093,6 +2094,8 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0) : 0;
     if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
     if (vm == 3) return;
+    bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */
+    if (stack_end) vm = 1;
     bool overflow_return = false;
     bool chkstk_fault = false;
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
@@ -2169,6 +2172,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             tt_thread *t = tt_current();
             if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]))) return;
         } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
+        if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_stack_host(tt_current(), si->si_addr)) return;
         /* the trap flag carried into the runtime's own code (a debugger stepped into an API) or a data breakpoint the
          * runtime touched: the step ends here, the code runs on (the program's next breakpoint stops it) */
         if (single_step && pe_thread) {
@@ -2337,7 +2341,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     rec->ExceptionAddress = (void *)pc;
     switch (sig) {
     case SIGSEGV: case SIGBUS:
-        rec->ExceptionCode = vm == 1 ? 0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : vm == 2 ? 0xC00000FD /* STATUS_STACK_OVERFLOW */ : (DWORD)STATUS_ACCESS_VIOLATION;
+        rec->ExceptionCode = stack_end ? 0xC00000FD /* the last guard of a stack the program reserved */ : vm == 1 ? 0x80000001 /* STATUS_GUARD_PAGE_VIOLATION */ : vm == 2 ? 0xC00000FD /* STATUS_STACK_OVERFLOW */ : (DWORD)STATUS_ACCESS_VIOLATION;
         rec->NumberParameters = 2;
         {
             greg_t err = uc->uc_mcontext.gregs[REG_ERR];
