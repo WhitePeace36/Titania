@@ -403,7 +403,7 @@ static pthread_mutex_t onexit_table_lock = PTHREAD_MUTEX_INITIALIZER;
 static CDECL int tt__initialize_onexit_table(onexit_table *t)
 {
     if (!t) return -1;
-    if (t->first && t->last && t->end) return 0;
+    if (t->first != t->end) return 0;
     t->first = t->last = t->end = NULL;
     return 0;
 }
@@ -1089,9 +1089,9 @@ static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
     tt_heap_free(w);
     return b;
 }
+extern "C" bool tt_crt_mb_lead(unsigned char c);
 static CDECL void tt__splitpath(const char *path, char *drv, char *dir, char *fn, char *ext)
 {
-    extern bool tt_crt_mb_lead(unsigned char c);
     const char *p = path, *d = NULL, *e = NULL;
     if (path[0] && path[1] == ':') { if (drv) { drv[0] = path[0]; drv[1] = ':'; drv[2] = 0; } p += 2; } else if (drv) drv[0] = 0;
     for (const char *c = p; *c; c++) {

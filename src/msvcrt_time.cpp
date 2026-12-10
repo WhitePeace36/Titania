@@ -347,9 +347,9 @@ static bool time_args_ok(bool args, bool c99)
 }
 static bool is_ascii(const char *s, size_t n) { unsigned char x = 0; for (size_t i = 0; i < n; i++) x |= (unsigned char)s[i]; return x < 0x80; }
 /* the narrow forms: format and result in LC_TIME's code page (the engine works in UTF-8) */
+extern "C" bool tt_crt_cp_lead(unsigned cp, unsigned char c);
 static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, void *loc, bool own = true)
 {
-    extern bool tt_crt_cp_lead(unsigned cp, unsigned char c);
     if (b && n) b[0] = 0;
     if (!time_args_ok(b && n && f, c99)) return 0;
     unsigned cp = crt_time_cp(loc);
@@ -369,6 +369,7 @@ static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, c
             }
             const char *s = p++;
             if (*p == '#') p++;
+            else if (c99 && (*p == 'E' || *p == 'O') && p[1]) p++;
             if (*p) p++;
             std::string tok(s, (size_t)(p - s)), piece;
             if (!format_time(piece, tok.c_str(), t, td, c99, own)) return 0;

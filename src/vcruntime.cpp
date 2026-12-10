@@ -363,33 +363,61 @@ struct ti_slist_node {
 #endif
     char name[1];
 };
+static bool ti_slist_aligned(void *list)
+{
+#ifdef __x86_64__
+    return list && (((uintptr_t)list & 15u) == 0);
+#else
+    return list != nullptr;
+#endif
+}
+static void *(WINAPI *ti_slist_push_fn())(void *, void *)
+{
+    typedef void *(WINAPI *fn_t)(void *, void *);
+    static fn_t cached;
+    fn_t f = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!f) {
+        f = (fn_t)tt_builtin_lookup("ntdll", "RtlInterlockedPushEntrySList");
+        if (f) __atomic_store_n(&cached, f, __ATOMIC_RELEASE);
+    }
+    return f;
+}
+static void *(WINAPI *ti_slist_flush_fn())(void *)
+{
+    typedef void *(WINAPI *fn_t)(void *);
+    static fn_t cached;
+    fn_t f = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!f) {
+        f = (fn_t)tt_builtin_lookup("ntdll", "RtlInterlockedFlushSList");
+        if (f) __atomic_store_n(&cached, f, __ATOMIC_RELEASE);
+    }
+    return f;
+}
 static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
 {
     if (!d) return nullptr;
     char *cur = __atomic_load_n(&d->undecorated, __ATOMIC_ACQUIRE);
     if (cur) return cur;
     std::string n = undecorate_type(d->decorated);
-    if (list) {
-        auto crt_malloc = (void *(CDECL *)(size_t))tt_builtin_lookup("msvcrt", "malloc");
-        auto crt_free = (void (CDECL *)(void *))tt_builtin_lookup("msvcrt", "free");
-        auto slist_push = (void *(WINAPI *)(void *, void *))tt_builtin_lookup("ntdll", "RtlInterlockedPushEntrySList");
-        if (!crt_malloc || !crt_free) return nullptr;
-        size_t sz = offsetof(ti_slist_node, name) + n.size() + 1;
-        auto *node = (ti_slist_node *)crt_malloc(sz);
-        if (!node) return nullptr;
-        node->next = nullptr;
+    if (ti_slist_aligned(list)) {
+        if (auto slist_push = ti_slist_push_fn()) {
+            size_t sz = offsetof(ti_slist_node, name) + n.size() + 1;
+            auto *node = (ti_slist_node *)tt_heap_alloc(sz, false);
+            if (!node) return nullptr;
+            node->next = nullptr;
 #ifdef __x86_64__
-        node->pad = nullptr;
+            node->pad = nullptr;
 #endif
-        memcpy(node->name, n.c_str(), n.size() + 1);
-        char *expected = nullptr;
-        char *nptr = node->name;
-        if (!__atomic_compare_exchange_n(&d->undecorated, &expected, nptr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            crt_free(node);
-            return expected;
+            memcpy(node->name, n.c_str(), n.size() + 1);
+            char *expected = nullptr;
+            char *nptr = node->name;
+            if (!__atomic_compare_exchange_n(&d->undecorated, &expected, nptr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                tt_heap_free(node);
+                return expected;
+            }
+            slist_push(list, node);
+            return nptr;
         }
-        if (slist_push) slist_push(list, node);
-        return nptr;
     }
     char *s = (char *)tt_heap_alloc(n.size() + 1, false);
     if (!s) return nullptr;
@@ -402,14 +430,13 @@ static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
 }
 static CDECL void tt___std_type_info_destroy_list(void *list)
 {
-    if (!list) return;
-    auto slist_flush = (void *(WINAPI *)(void *))tt_builtin_lookup("ntdll", "RtlInterlockedFlushSList");
-    auto crt_free = (void (CDECL *)(void *))tt_builtin_lookup("msvcrt", "free");
-    if (!slist_flush || !crt_free) return;
+    if (!ti_slist_aligned(list)) return;
+    auto slist_flush = ti_slist_flush_fn();
+    if (!slist_flush) return;
     void *entry = slist_flush(list);
     while (entry) {
         void *next = *(void **)entry;
-        crt_free(entry);
+        tt_heap_free(entry);
         entry = next;
     }
 }
@@ -461,6 +488,12 @@ struct DType {
 };
 
 struct MsvcDemangler {
+    struct DepthGuard {
+        int &d;
+        explicit DepthGuard(int &x) : d(x) { ++d; }
+        ~DepthGuard() { --d; }
+    };
+    static constexpr size_t MAX_OUT = 65536;
     const char *p;
     unsigned flags;
     int depth = 0;
@@ -665,8 +698,9 @@ struct MsvcDemangler {
     }
     std::string parse_template(bool record_name, bool allow_eof = false, bool *is_ctor_out = nullptr, bool *is_dtor_out = nullptr, bool *is_conv_out = nullptr, std::string *conv_targs = nullptr)
     {
-        if (depth >= 32) return fail();
-        MsvcDemangler sub{ p, flags, depth + 1 };
+        DepthGuard dg(depth);
+        if (depth > 32) return fail();
+        MsvcDemangler sub{ p, flags, depth };
         std::string base;
         bool is_ctor = false, is_dtor = false, is_conv = false;
         if (sub.p[0] == '?') {
@@ -709,18 +743,18 @@ struct MsvcDemangler {
             } else if (sub.p[0] == '$' && sub.p[1] == '1') {
                 sub.p += 2;
                 if (*sub.p == '?') {
-                    MsvcDemangler sym{ sub.p, flags, depth + 1 };
+                    MsvcDemangler sym{ sub.p, flags, depth };
                     a = "&" + sym.demangle_symbol_inner();
                     if (!sym.ok) return fail();
                     sub.p = sym.p;
                 } else return fail();
             } else if (sub.p[0] == '$' && sub.p[1] == '$' && sub.p[2] == 'B') {
                 sub.p += 3;
-                a = sub.parse_datatype(false).format();
+                a = sub.parse_datatype().format();
             } else {
-                a = sub.parse_datatype(false).format();
+                a = sub.parse_datatype().format();
             }
-            if (!sub.ok) return fail();
+            if (!sub.ok || args.size() + a.size() > MAX_OUT) return fail();
             if (!args.empty()) args += ',';
             args += a;
         }
@@ -733,12 +767,14 @@ struct MsvcDemangler {
         std::string tail = "<" + args + (!args.empty() && args.back() == '>' ? " >" : ">");
         if (is_conv && conv_targs) *conv_targs = tail;
         std::string r = base + tail;
+        if (r.size() > MAX_OUT) return fail();
         if (record_name && names.size() < 10) names.push_back(r);
         return r;
     }
     std::string parse_fragment()
     {
-        if (depth >= 32) return fail();
+        DepthGuard dg(depth);
+        if (depth > 32) return fail();
         if (*p >= '0' && *p <= '9') {
             size_t idx = (size_t)(*p++ - '0');
             return idx < names.size() ? names[idx] : fail();
@@ -758,7 +794,7 @@ struct MsvcDemangler {
         if (p[0] == '?' && p[1] == '?') {
             /* local function scope: ??<mangled_func>@ */
             p++;
-            MsvcDemangler sub{ p, flags & ~UNDF_NO_ARGUMENTS, depth + 1 };
+            MsvcDemangler sub{ p, flags & ~UNDF_NO_ARGUMENTS, depth };
             std::string fn = sub.demangle_symbol_inner();
             if (!sub.ok) return fail();
             p = sub.p;
@@ -785,9 +821,12 @@ struct MsvcDemangler {
     std::string parse_scope(std::string *first_part = nullptr)
     {
         std::vector<std::string> parts;
+        size_t total = 0;
         while (*p && *p != '@') {
-            parts.push_back(parse_fragment());
-            if (!ok) return fail();
+            std::string f = parse_fragment();
+            if (!ok || total + f.size() + 2 > MAX_OUT) return fail();
+            total += f.size() + 2;
+            parts.push_back(std::move(f));
         }
         if (*p != '@') return fail();
         p++;
@@ -812,13 +851,14 @@ struct MsvcDemangler {
                 a = types[idx];
             } else {
                 const char *start = p;
-                a = parse_datatype(false).format();
+                a = parse_datatype().format();
                 if (!ok) return fail();
                 /* non-primitive types (> 1 char, excluding _W etc. primitives) are cached */
                 size_t consumed = (size_t)(p - start);
                 if (consumed > 1 && !(consumed == 2 && start[0] == '_') && types.size() < 10)
                     types.push_back(a);
             }
+            if (args.size() + a.size() + 1 > MAX_OUT) return fail();
             if (!args.empty()) args += ',';
             args += a;
         }
@@ -858,7 +898,7 @@ struct MsvcDemangler {
             p++;
             if (!valid_cc(*p)) return fail_t();
             std::string cc = call_conv(*p++);
-            DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype(false);
+            DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype();
             if (!ok) return fail_t();
             std::string args = parse_arglist();
             if (!ok) return fail_t();
@@ -883,7 +923,7 @@ struct MsvcDemangler {
             if (!parse_ext_and_cv(mq, true)) return fail_t();
             if (!valid_cc(*p)) return fail_t();
             std::string cc = call_conv(*p++);
-            DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype(false);
+            DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype();
             if (!ok) return fail_t();
             std::string args = parse_arglist();
             if (!ok) return fail_t();
@@ -906,7 +946,7 @@ struct MsvcDemangler {
             bool mv = (mcv == 'S' || mcv == 'T');
             std::string cls = parse_scope();
             if (!ok) return fail_t();
-            DType base = parse_datatype(false);
+            DType base = parse_datatype();
             if (!ok) return fail_t();
             std::string left = base.left;
             if (mc) add_space(left, "const");
@@ -939,7 +979,7 @@ struct MsvcDemangler {
                 if (!ok) return fail_t();
                 dims += "[" + d + "]";
             }
-            DType elem = parse_datatype(false);
+            DType elem = parse_datatype();
             if (!ok) return fail_t();
             std::string left = elem.left;
             if (pc) add_space(left, "const");
@@ -957,7 +997,7 @@ struct MsvcDemangler {
         }
         char next_ch = *p;
         bool next_is_ptr = (next_ch == 'P' || next_ch == 'Q' || next_ch == 'R' || next_ch == 'S');
-        DType base = parse_datatype(false);
+        DType base = parse_datatype();
         if (!ok) return fail_t();
         std::string decl;
         if (q.unaligned) add_space(decl, kw("__unaligned"));
@@ -983,9 +1023,10 @@ struct MsvcDemangler {
         }
         return { base.left + "(" + decl, ")" + base.right };
     }
-    DType parse_datatype(bool allow_cv_prefix)
+    DType parse_datatype()
     {
-        if (depth >= 32) return fail_t();
+        DepthGuard dg(depth);
+        if (depth > 32) return fail_t();
         if (p[0] == '$' && p[1] == '$') {
             if (p[2] == 'Q') { p += 3; return parse_ptr_or_ref('q'); }
             if (p[2] == 'T') { p += 3; return { "std::nullptr_t", "" }; }
@@ -993,7 +1034,7 @@ struct MsvcDemangler {
                 p += 3;
                 Quals q;
                 if (!parse_ext_and_cv(q, false)) return fail_t();
-                DType b = parse_datatype(false);
+                DType b = parse_datatype();
                 if (!ok) return fail_t();
                 if (q.c) add_space(b.left, "const");
                 if (q.v) add_space(b.left, "volatile");
@@ -1003,7 +1044,7 @@ struct MsvcDemangler {
                 p += 4;
                 if (!valid_cc(*p)) return fail_t();
                 std::string cc = call_conv(*p++);
-                DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype(false);
+                DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype();
                 if (!ok) return fail_t();
                 std::string args = parse_arglist();
                 if (!ok) return fail_t();
@@ -1017,7 +1058,7 @@ struct MsvcDemangler {
             p++;
             Quals q;
             if (!parse_ext_and_cv(q, false)) return fail_t();
-            DType b = parse_datatype(false);
+            DType b = parse_datatype();
             if (!ok) return fail_t();
             if (q.c) add_space(b.left, "const");
             if (q.v) add_space(b.left, "volatile");
@@ -1035,7 +1076,7 @@ struct MsvcDemangler {
                 if (!ok) return fail_t();
                 dims += "[" + d + "]";
             }
-            DType elem = parse_datatype(false);
+            DType elem = parse_datatype();
             if (!ok) return fail_t();
             return { elem.left + " ", dims + elem.right };
         }
@@ -1086,13 +1127,13 @@ struct MsvcDemangler {
         case 'P': case 'Q': case 'R': case 'S': case 'A': case 'B':
             return parse_ptr_or_ref(c);
         default:
-            (void)allow_cv_prefix;
             return fail_t();
         }
     }
     std::string demangle_symbol_inner()
     {
-        if (depth >= 32) return fail();
+        DepthGuard dg(depth);
+        if (depth > 32) return fail();
         if (p[0] == '?' && p[1] == '$') {
             p += 2;
             return parse_template(false, true);
@@ -1102,7 +1143,7 @@ struct MsvcDemangler {
 
         /* Symbol base name */
         std::string sym_name, conv_targs;
-        bool is_ctor = false, is_dtor = false, is_conv = false, is_rtti_td = false;
+        bool is_ctor = false, is_dtor = false, is_conv = false;
         if (*p == '?') {
             p++;
             char c = *p++;
@@ -1117,8 +1158,7 @@ struct MsvcDemangler {
                 if (c2 == 'R') {
                     char r = *p++;
                     if (r == '0') {
-                        is_rtti_td = true;
-                        DType dt = parse_datatype(false);
+                        DType dt = parse_datatype();
                         if (!ok) return fail();
                         if (*p == '@') p++;
                         if (*p == '8') p++;
@@ -1153,7 +1193,6 @@ struct MsvcDemangler {
             sym_name = parse_fragment();
             if (!ok) return fail();
         }
-        (void)is_rtti_td;
 
         std::string cls_short;
         std::string scope = parse_scope(&cls_short);
@@ -1180,7 +1219,7 @@ struct MsvcDemangler {
                 if (!(flags & UNDF_NO_MEMBER_TYPE))
                     prefix += "static ";
             }
-            DType dt = parse_datatype(false);
+            DType dt = parse_datatype();
             if (!ok) return fail();
             Quals dq;
             while (*p == 'E' || *p == 'F' || *p == 'I') {
@@ -1258,7 +1297,7 @@ struct MsvcDemangler {
             p++;
         } else {
             has_ret = true;
-            ret = parse_datatype(false);
+            ret = parse_datatype();
             if (!ok) return fail();
         }
         std::string args = parse_arglist();
@@ -1305,24 +1344,17 @@ static std::string undecorate_symbol(const char *mangled, unsigned flags)
 {
     if (!mangled || !*mangled) return {};
     if (flags & UNDF_NO_ARGUMENTS) {
-        const char *s = mangled;
-        if (*s == '.') s++;
-        if (s[0] == '?' && s[1] != '$') {
-            MsvcDemangler d{ s, flags };
-            DType dt = d.parse_datatype(true);
-            if (d.ok && *d.p == '\0') return dt.format();
-            return mangled;
-        }
+        const char *s = (*mangled == '.') ? mangled + 1 : mangled;
         MsvcDemangler d{ s, flags };
-        DType dt = d.parse_datatype(false);
-        if (d.ok && *d.p == '\0') return dt.format();
+        std::string r = d.parse_datatype().format();
+        if (d.ok && *d.p == '\0' && r.size() <= MsvcDemangler::MAX_OUT) return r;
         return mangled;
     }
     if (mangled[0] == '.') return undecorate_type(mangled);
     if (mangled[0] != '?') return mangled;
     MsvcDemangler d{ mangled, flags };
     std::string r = d.demangle_symbol_inner();
-    if (d.ok && (*d.p == '\0' || (flags & UNDF_NAME_ONLY)) && r.size() <= 65536) return r;
+    if (d.ok && (*d.p == '\0' || (flags & UNDF_NAME_ONLY)) && r.size() <= MsvcDemangler::MAX_OUT) return r;
     return mangled;
 }
 } // namespace
@@ -1396,9 +1428,18 @@ static TI_THISCALL void type_info_dtor(type_info_ *self)
 {
     char *n = __atomic_exchange_n(&self->data.undecorated, (char *)nullptr, __ATOMIC_ACQ_REL);
     if (n) {
-        std::lock_guard<std::mutex> l(names_lock);
-        for (size_t i = 0; i < name_cache.size(); i++) if (name_cache[i].name == n) { name_cache.erase(name_cache.begin() + (long)i); break; }
-        tt_heap_free(n);
+        bool owned = false;
+        {
+            std::lock_guard<std::mutex> l(names_lock);
+            for (size_t i = 0; i < name_cache.size(); i++) {
+                if (name_cache[i].name == n) {
+                    name_cache.erase(name_cache.begin() + (long)i);
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if (owned) tt_heap_free(n);
     }
 }
 static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flags)
@@ -1415,8 +1456,9 @@ static TI_THISCALL const char *ti_raw_name(const type_info_ *ti) { return ti->da
 static TI_THISCALL const char *ti_name(type_info_ *ti) { return tt___std_type_info_name(&ti->data, nullptr); }
 static TI_THISCALL int ti_eq(const type_info_ *a, const type_info_ *b) { return a == b || !strcmp(a->data.decorated + 1, b->data.decorated + 1); }
 static TI_THISCALL int ti_ne(const type_info_ *a, const type_info_ *b) { return !ti_eq(a, b); }
-/* msvcr80+'s type_info::_name_internal_method(__type_info_node *): name() with the module's list */
-static TI_THISCALL const char *ti_name_internal(type_info_ *ti, void *node) { return tt___std_type_info_name(&ti->data, node); }
+/* msvcr80+'s type_info::_name_internal_method(__type_info_node *): name() with the module's list
+ * (__type_info_node is 8-byte aligned on x64, not an SLIST_HEADER, so track in name_cache) */
+static TI_THISCALL const char *ti_name_internal(type_info_ *ti, void *) { return tt___std_type_info_name(&ti->data, nullptr); }
 static TI_THISCALL int ti_before(const type_info_ *a, const type_info_ *b) { return strcmp(a->data.decorated + 1, b->data.decorated + 1) < 0; }
 
 TT_EXPORTS("msvcrt", vcruntime,

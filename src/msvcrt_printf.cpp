@@ -507,7 +507,7 @@ template <class C> bool wants_wide(const spec &s, uint64_t opt)
     if (!out_wide) return true;
     return !natural;
 }
-template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr, uint64_t opt)
+template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr, uint64_t opt, void *loc)
 {
     bool wide = wants_wide<C>(s, opt);
     std::basic_string<C> body;
@@ -558,7 +558,7 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
-                if (crt_ctype_cp(nullptr) == 0) {
+                if (crt_ctype_cp(loc) == 0) {
                     for (size_t i = 0; i < n; i++) {
                         if (w[i] > 0x7f) { o.encoding_err = true; return false; }
                     }
@@ -577,14 +577,14 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
     emit_padded(o, s, std::basic_string<C>(), body, s.zero && !s.minus);
     return true;
 }
-template <class C> void fmt_char(out_buf<C> &o, const spec &s, uint32_t v, uint64_t opt)
+template <class C> void fmt_char(out_buf<C> &o, const spec &s, uint32_t v, uint64_t opt, void *loc)
 {
     bool wide = wants_wide<C>(s, opt);
     std::basic_string<C> body;
     if (wide) {
         WCHAR w = (WCHAR)v;
         if constexpr (sizeof(C) == 2) body = std::basic_string<C>(1, (C)w);
-        else if (crt_ctype_cp(nullptr) == 0 && w > 0x7f) body.clear();
+        else if (crt_ctype_cp(loc) == 0 && w > 0x7f) body.clear();
         else body = from_wide<C>(&w, 1);
     }
     else { unsigned char b = (unsigned char)v; body = sizeof(C) == 1 ? std::basic_string<C>(1, (C)b) : std::basic_string<C>(1, (C)b); }
@@ -659,8 +659,8 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
         if (s.prec_arg >= 0) { int64_t pr = after_star((int32_t)s.pval.u, s.prec_digits, s.prec_ndig); s.prec = pr < 0 ? -1 : (int)(pr > 0x7fffffff ? 0x7fffffff : pr); }
         switch (s.conv) {
         case 'd': case 'i': case 'o': case 'u': case 'x': case 'X': fmt_int(o, s, s.val.u, opt); break;
-        case 'c': case 'C': fmt_char(o, s, (uint32_t)s.val.u, opt); break;
-        case 's': case 'S': case 'Z': if (!fmt_string(o, s, (const void *)(uintptr_t)s.val.u, opt)) return false; break;
+        case 'c': case 'C': fmt_char(o, s, (uint32_t)s.val.u, opt, loc); break;
+        case 's': case 'S': case 'Z': if (!fmt_string(o, s, (const void *)(uintptr_t)s.val.u, opt, loc)) return false; break;
         case 'p': {
             spec t = s; t.conv = 'X'; t.isize = (int)sizeof(void *); t.prec = 2 * (int)sizeof(void *); t.zero = false; t.plus = t.space = false;
             fmt_int(o, t, s.val.u, opt);
