@@ -11,6 +11,7 @@
 #include "wic.h"
 #include "nls.h"
 #include <png.h>
+#include <zlib.h>
 #include <setjmp.h>
 #include <dlfcn.h>
 #include <math.h>
@@ -182,7 +183,7 @@ public:
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override;
     HRESULT WINAPI GetMetadataQueryReader(IWICMetadataQueryReader_ **r) override;
     HRESULT WINAPI GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT *actual) override;
-    HRESULT WINAPI GetThumbnail(IWICBitmapSource_ **t) override { if (!t) return E_INVALIDARG; *t = nullptr; return WINCODEC_ERR_CODECNOTHUMBNAIL; }
+    HRESULT WINAPI GetThumbnail(IWICBitmapSource_ **t) override;
 };
 
 class FrameBlocks;
@@ -272,15 +273,13 @@ public:
         *r = wic_query_reader(*codec->container, std::move(blocks));
         return S_OK;
     }
-    HRESULT WINAPI GetPreview(IWICBitmapSource_ **s) override { if (!s) return E_INVALIDARG; *s = nullptr; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+    HRESULT WINAPI GetPreview(IWICBitmapSource_ **s) override { if (s) *s = nullptr; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT WINAPI GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT *actual) override
     {
-        (void)count; (void)ctx;
-        if (!actual) return E_INVALIDARG;
-        *actual = 0;
+        (void)count; (void)ctx; (void)actual;
         return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
-    HRESULT WINAPI GetThumbnail(IWICBitmapSource_ **s) override { if (!s) return E_INVALIDARG; *s = nullptr; return WINCODEC_ERR_CODECNOTHUMBNAIL; }
+    HRESULT WINAPI GetThumbnail(IWICBitmapSource_ **s) override { if (s) *s = nullptr; return WINCODEC_ERR_CODECNOTHUMBNAIL; }
     HRESULT WINAPI GetFrameCount(UINT *n) override
     {
         if (!n) return E_INVALIDARG;
@@ -363,6 +362,17 @@ HRESULT WINAPI Frame::GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT
     if (!has || !ctx || !count) return S_OK;
     if (!ctx[0]) return E_INVALIDARG;
     return ctx[0]->InitializeFromMemory(icc.data(), (UINT)icc.size());
+}
+HRESULT WINAPI Frame::GetThumbnail(IWICBitmapSource_ **t)
+{
+    if (!t) return E_INVALIDARG;
+    *t = nullptr;
+    if (dec->be->frame_thumbnail_is_self()) {
+        AddRef();
+        *t = static_cast<IWICBitmapSource_ *>(this);
+        return S_OK;
+    }
+    return WINCODEC_ERR_CODECNOTHUMBNAIL;
 }
 
 class DdsDecoderTearoff final : public tt::Com<DdsDecoderTearoff, IWICDdsDecoder_> {
@@ -622,6 +632,46 @@ public:
             o += 12 + len;
         }
         return true;
+    }
+    bool icc_profile(UINT, std::vector<BYTE> &out) override
+    {
+        const BYTE *p = data->p; size_t n = data->n;
+        for (size_t o = 8; o + 12 <= n;) {
+            uint32_t len = be32(p + o); const BYTE *t = p + o + 4, *d = t + 4;
+            uint64_t next_o = 0;
+            if (__builtin_add_overflow((uint64_t)o, 12ull, &next_o) ||
+                __builtin_add_overflow(next_o, (uint64_t)len, &next_o) || next_o > n) break;
+            if (!memcmp(t, "iCCP", 4) && len > 2) {
+                const BYTE *z = (const BYTE *)memchr(d, 0, len);
+                if (z && (size_t)(z - d) + 2 < len && z[1] == 0) {
+                    const BYTE *comp = z + 2;
+                    size_t clen = len - (size_t)(comp - d);
+                    z_stream zs = {};
+                    if (inflateInit(&zs) == Z_OK) {
+                        zs.next_in = (Bytef *)comp;
+                        zs.avail_in = (uInt)clen;
+                        std::vector<BYTE> dec;
+                        BYTE buf[4096];
+                        constexpr size_t kMaxIcc = 4u << 20;
+                        int ret = Z_OK;
+                        while (ret == Z_OK && dec.size() < kMaxIcc) {
+                            zs.next_out = buf;
+                            zs.avail_out = sizeof buf;
+                            ret = inflate(&zs, Z_NO_FLUSH);
+                            size_t have = sizeof buf - zs.avail_out;
+                            if (have) dec.insert(dec.end(), buf, buf + std::min(have, kMaxIcc - dec.size()));
+                        }
+                        inflateEnd(&zs);
+                        if (!dec.empty() && (ret == Z_STREAM_END || ret == Z_OK)) {
+                            out = std::move(dec);
+                            return true;
+                        }
+                    }
+                }
+            } else if (!memcmp(t, "IEND", 4)) break;
+            o = (size_t)next_o;
+        }
+        return false;
     }
     DWORD caps() override { return 2 | 8; }
 };

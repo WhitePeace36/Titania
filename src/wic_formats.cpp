@@ -50,6 +50,9 @@ public:
         if (n < 6 || (memcmp(p, "GIF87a", 6) && memcmp(p, "GIF89a", 6))) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         if (n < 13) return WINCODEC_ERR_BADHEADER;
         BYTE packed = p[10];
+        BYTE par = p[12];
+        double gdx = 96.0, gdy = 96.0;
+        if (par) gdx = 96.0 * 64.0 / (double)(par + 15);
         size_t o = 13;
         if (packed & 0x80) { unsigned cnt = 2u << (packed & 7); gpal = read_pal(p, n, o, cnt); has_gpal = true; o += 3 * cnt; }
         size_t gce = 0; std::vector<size_t> pending;
@@ -68,6 +71,7 @@ public:
                 FrameExt e; e.imd = o; e.gce = gce; e.ext = pending; pending.clear(); gce = 0;
                 wic_frame_info f;
                 f.w = le16(p + o + 5); f.h = le16(p + o + 7);
+                f.dx = gdx; f.dy = gdy;
                 BYTE ip = p[o + 9];
                 size_t q = o + 10;
                 if (ip & 0x80) { unsigned cnt = 2u << (ip & 7); f.pal = read_pal(p, n, q, cnt); q += 3 * cnt; }
@@ -220,9 +224,9 @@ public:
     HRESULT parse() override
     {
         const BYTE *p = data->p; size_t n = data->n;
-        if (n < 6 || le16(p) != 0 || (le16(p + 2) != 1 && le16(p + 2) != 2)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
+        if (n < 6) return WINCODEC_ERR_STREAMREAD;
         unsigned count = le16(p + 4);
-        if (!count || n < 6 + 16 * (size_t)count) return WINCODEC_ERR_BADHEADER;
+        if (!count || n < 6 + 16 * (size_t)count) return WINCODEC_ERR_BADIMAGE;
         for (unsigned i = 0; i < count; i++) {
             const BYTE *e = p + 6 + 16 * i;
             wic_frame_info f;
@@ -293,6 +297,7 @@ public:
             }
         return S_OK;
     }
+    bool frame_thumbnail_is_self() override { return true; }
 };
 
 /* ===================================================================== TIFF */

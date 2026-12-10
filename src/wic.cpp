@@ -423,7 +423,7 @@ std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool 
         for (int i = 0; i < 8; i++) c.push_back(0xff000000u | (i & 1 ? 0xff : 0) | (i & 2 ? 0xff00 : 0) | (i & 4 ? 0xff0000 : 0));
         for (int i = 0; i < 8; i++) c.push_back(0xff000000u | halftone[i]);
         break;
-    case WICBitmapPaletteTypeFixedHalftone27: { static const BYTE v[] = { 0, 0x80, 0xff }; cube(v, 3, v, 3, v, 3); break; }
+    case WICBitmapPaletteTypeFixedHalftone27: { static const BYTE v[] = { 0, 0x80, 0xff }; cube(v, 3, v, 3, v, 3); c.push_back(0xffc0c0c0u); break; }
     case WICBitmapPaletteTypeFixedHalftone64: {
         static const BYTE v[] = { 0, 0x55, 0xaa, 0xff }; cube(v, 4, v, 4, v, 4);
         for (int i = 0; i < 8; i++) c.push_back(0xff000000u | halftone[i]);
@@ -436,7 +436,7 @@ std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool 
         break;
     }
     case WICBitmapPaletteTypeFixedHalftone252: {
-        static const BYTE rb[] = { 0, 0x33, 0x66, 0x99, 0xcc, 0xff }, g[] = { 0, 0x2a, 0x55, 0x80, 0xaa, 0xd4, 0xff };
+        static const BYTE rb[] = { 0, 0x33, 0x66, 0x99, 0xcc, 0xff }, g[] = { 0, 0x2b, 0x55, 0x80, 0xaa, 0xd5, 0xff };
         cube(rb, 6, g, 7, rb, 6);
         break;
     }
@@ -450,7 +450,9 @@ std::vector<WICColor> wic_predefined_palette(DWORD type, bool transparent, bool 
     case WICBitmapPaletteTypeFixedGray256: for (int i = 0; i < 256; i++) c.push_back(0xff000000u | 0x010101u * i); break;
     default: *ok = false; return c;
     }
-    if (transparent) { if (c.size() < 256) c.push_back(0); else c[255] = 0; }
+    bool allow_transp = type != WICBitmapPaletteTypeFixedBW && type != WICBitmapPaletteTypeFixedGray4 &&
+                        type != WICBitmapPaletteTypeFixedGray16 && type != WICBitmapPaletteTypeFixedGray256;
+    if (transparent && allow_transp) { if (c.size() < 256) c.push_back(0); else c[255] = 0; }
     return c;
 }
 
@@ -502,9 +504,9 @@ public:
     {
         if (!c || !actual) return E_INVALIDARG;
         tt::ScopedLock l(lock);
-        if (n < colors.size()) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-        memcpy(c, colors.data(), colors.size() * 4);
-        *actual = (UINT)colors.size();
+        UINT k = std::min<UINT>(n, (UINT)colors.size());
+        if (k) memcpy(c, colors.data(), (size_t)k * 4);
+        *actual = k;
         return S_OK;
     }
     HRESULT WINAPI IsBlackWhite(BOOL *r) override { if (!r) return E_INVALIDARG; *r = type == WICBitmapPaletteTypeFixedBW; return S_OK; }
@@ -1206,7 +1208,7 @@ public:
     HRESULT WINAPI InitializeFromFilename(const WCHAR *name) override
     {
         if (!name) return E_INVALIDARG;
-        if (type) return WINCODEC_ERR_WRONGSTATE;
+        if (type == 2) return WINCODEC_ERR_WRONGSTATE;
         IWICStream_ *s; wic_create_stream(&s);
         HRESULT hr = s->InitializeFromFilename(name, 0x80000000);
         std::shared_ptr<wic_bytes> b;
@@ -1219,23 +1221,23 @@ public:
     HRESULT WINAPI InitializeFromMemory(const BYTE *d, UINT n) override
     {
         if (!d) return E_INVALIDARG;
-        if (type) return WINCODEC_ERR_WRONGSTATE;
+        if (type == 2) return WINCODEC_ERR_WRONGSTATE;
         profile.assign(d, d + n); type = 1;
         return S_OK;
     }
     HRESULT WINAPI InitializeFromExifColorSpace(UINT v) override
     {
-        if (type) return WINCODEC_ERR_WRONGSTATE;
+        if (type == 1) return WINCODEC_ERR_WRONGSTATE;
         exif = v; type = 2;
         return S_OK;
     }
     HRESULT WINAPI GetType(DWORD *t) override { if (!t) return E_INVALIDARG; *t = type; return S_OK; }
     HRESULT WINAPI GetProfileBytes(UINT n, BYTE *buf, UINT *actual) override
     {
-        if (!actual) return E_INVALIDARG;
         if (type != 1) return WINCODEC_ERR_NOTINITIALIZED;
+        if (!actual) return E_INVALIDARG;
         *actual = (UINT)profile.size();
-        if (buf) { if (n < profile.size()) return E_INVALIDARG; memcpy(buf, profile.data(), profile.size()); }
+        if (buf) { if (n < profile.size()) return WINCODEC_ERR_INSUFFICIENTBUFFER; memcpy(buf, profile.data(), profile.size()); }
         return S_OK;
     }
     HRESULT WINAPI GetExifColorSpace(UINT *v) override { if (!v) return E_INVALIDARG; *v = type == 2 ? exif : 0xffffffffu; return S_OK; }

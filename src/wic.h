@@ -595,6 +595,7 @@ public:
     virtual bool decoder_meta(std::vector<IWICMetadataReader_ *> &) { return false; }
     virtual bool global_palette(std::vector<WICColor> &) { return false; }
     virtual bool icc_profile(UINT, std::vector<BYTE> &) { return false; }
+    virtual bool frame_thumbnail_is_self() { return false; }
     virtual DWORD caps() { return 2; }   /* WICBitmapDecoderCapabilityCanDecodeAllImages */
     /* DDS */
     virtual bool is_dds() { return false; }
