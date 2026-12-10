@@ -120,11 +120,13 @@ static void test_propsheet(void)
     CHECK(hp != NULL, "PropertySheetW(modeless wizard) failed");
     CHECK(g_ps_cbt_wc_dialog > 0, "WH_CBT HCBT_CREATEWND did not see WC_DIALOG class atom");
     CHECK(g_ps_qif_count >= 1, "PSN_QUERYINITIALFOCUS not sent on wizard start");
+    CHECK(GetDlgCtrlID(GetFocus()) == 102, "WM_INITDIALOG clobbered PSN_QUERYINITIALFOCUS focus (got id=%d)", GetDlgCtrlID(GetFocus()));
 
     if (hp) {
         g_ps_qif_count = 0;
         SendMessageW(hp, PSM_PRESSBUTTON, PSBTN_NEXT, 0);
         CHECK(g_ps_qif_count >= 1, "PSN_QUERYINITIALFOCUS not sent on PSBTN_NEXT");
+        CHECK(GetDlgCtrlID(GetFocus()) == 102, "PSBTN_NEXT focus mismatch (got id=%d)", GetDlgCtrlID(GetFocus()));
         DestroyWindow(hp);
     }
 }
@@ -565,10 +567,10 @@ static void test_wininet_close_and_status(void)
         DWORD sz = sizeof(buf);
         CHECK(HttpQueryInfoA(hr, HTTP_QUERY_STATUS_CODE, buf, &sz, NULL) && strcmp(buf, "0") == 0,
               "HttpQueryInfoA(STATUS_CODE before send) failed: err=%lu buf=%s", GetLastError(), buf);
-        DWORD num = 99;
+        DWORD num = 99, idx = 0;
         sz = sizeof(num);
-        CHECK(HttpQueryInfoA(hr, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &num, &sz, NULL) && num == 0,
-              "HttpQueryInfoA(STATUS_CODE|NUMBER before send) failed: err=%lu num=%lu", GetLastError(), num);
+        CHECK(HttpQueryInfoA(hr, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &num, &sz, &idx) && num == 0 && idx == 0,
+              "HttpQueryInfoA(STATUS_CODE|NUMBER before send) failed: err=%lu num=%lu idx=%lu", GetLastError(), num, idx);
     }
 
     g_inet_close_cnt = 2;
@@ -637,22 +639,42 @@ static void test_afd_thread_exit(void)
     inp.s[0].socket = (ULONG_PTR)s;
     inp.s[0].flags = ~0;
 
-    /* Case A: no IOCP, thread exits normally -> cancelled promptly */
-    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    /* Case A: no IOCP, NULL event, thread exits normally -> synchronously cancelled BEFORE WaitForSingleObject(th) returns */
     IOSB_ iosb;
     memset(&iosb, 0xcc, sizeof(iosb));
-    struct afd_th_arg arg = { pDevIoctl, (HANDLE)s, ev, NULL, &iosb, &inp, &outp, CreateEventW(NULL, FALSE, FALSE, NULL), FALSE, 0 };
+    struct afd_th_arg arg = { pDevIoctl, (HANDLE)s, NULL, NULL, &iosb, &inp, &outp, CreateEventW(NULL, FALSE, FALSE, NULL), FALSE, 0 };
     HANDLE th = CreateThread(NULL, 0, afd_submit_thread, &arg, 0, NULL);
     WaitForSingleObject(arg.ready, 3000);
     WaitForSingleObject(th, 3000);
     CloseHandle(th);
     CloseHandle(arg.ready);
     CHECK(arg.ret == 0x103 /* STATUS_PENDING */, "AFD poll A ret=0x%lx", (unsigned long)arg.ret);
-    CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "AFD poll A event not signaled on thread exit");
-    CHECK(iosb.Status == (LONG)0xC0000120L, "AFD poll A status=0x%lx expected STATUS_CANCELLED", (unsigned long)iosb.Status);
+    CHECK(iosb.Status == (LONG)0xC0000120L, "AFD poll A not synchronously cancelled on join (status=0x%lx)", (unsigned long)iosb.Status);
+
+    /* Case A2: with IOCP + event != NULL -> synchronously cancelled & queued to IOCP BEFORE WaitForSingleObject(th) returns */
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE port = CreateIoCompletionPort((HANDLE)s, NULL, 0, 0);
+    memset(&iosb, 0xcc, sizeof(iosb));
+    struct afd_th_arg argA2 = { pDevIoctl, (HANDLE)s, ev, (void *)(uintptr_t)0x12345678, &iosb, &inp, &outp, CreateEventW(NULL, FALSE, FALSE, NULL), FALSE, 0 };
+    th = CreateThread(NULL, 0, afd_submit_thread, &argA2, 0, NULL);
+    WaitForSingleObject(argA2.ready, 3000);
+    WaitForSingleObject(th, 3000);
+    CloseHandle(th);
+    CloseHandle(argA2.ready);
+    CHECK(argA2.ret == 0x103 && iosb.Status == (LONG)0xC0000120L,
+          "AFD poll A2 immediate status=0x%lx expected STATUS_CANCELLED", (unsigned long)iosb.Status);
+    {
+        ULONG_PTR k0 = 0, v0 = 0;
+        IOSB_ cio0;
+        LARGE_INTEGER zero;
+        zero.QuadPart = 0;
+        LONG rm0 = pRmIocp(port, &k0, &v0, &cio0, &zero);
+        CHECK(rm0 == 0 && v0 == 0x12345678 && cio0.Status == (LONG)0xC0000120L,
+              "AFD poll A2 0-timeout NtRemoveIoCompletion failed rm=0x%lx val=0x%llx st=0x%lx",
+              (unsigned long)rm0, (unsigned long long)v0, (unsigned long)cio0.Status);
+    }
 
     /* Case B: with IOCP + apc_context + NULL event -> NOT cancelled on thread exit, cancelled by CancelIoEx */
-    HANDLE port = CreateIoCompletionPort((HANDLE)s, NULL, 0, 0);
     memset(&iosb, 0xcc, sizeof(iosb));
     struct afd_th_arg arg2 = { pDevIoctl, (HANDLE)s, NULL, (void *)(uintptr_t)0xdeadbeef, &iosb, &inp, &outp, CreateEventW(NULL, FALSE, FALSE, NULL), TRUE, 0 };
     th = CreateThread(NULL, 0, afd_submit_thread, &arg2, 0, NULL);

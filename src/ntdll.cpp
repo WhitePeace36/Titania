@@ -585,7 +585,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     /* CreateFileW adds SYNCHRONIZE | FILE_READ_ATTRIBUTES; NtCreateFile/NtOpenFile grant only what the caller asked for. */
     {
         tt::Ref fobj = tt::handle(h, TT_OBJ_FILE);
-        if (fobj && !fobj->u.file.pipe && !fobj->u.file.hid && !fobj->u.file.xusb &&
+        if (fobj && fobj->u.file.pipe && (opts & 0x10 /* FILE_SYNCHRONOUS_IO_ALERT */)) {
+            extern void tt_pipe_set_alertable(tt_pipe *p, bool on);
+            tt_pipe_set_alertable(fobj->u.file.pipe, true);
+        } else if (fobj && !fobj->u.file.pipe && !fobj->u.file.hid && !fobj->u.file.xusb &&
             !fobj->u.file.comm && !fobj->u.file.disk && fobj->u.file.fd > 2) {
             DWORD nt_acc = tt_file_access(access | ((opts & 0x1000 /* FILE_DELETE_ON_CLOSE */) ? 0x00010000u : 0));
             tt_handle_set_access(h, nt_acc | 0x00800000u /* TT_ACCESS_TRACKED */);

@@ -569,7 +569,7 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             s->result = 0;
         }
         if ((s->h.dwFlags & PSH_USECALLBACK) && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(h, PSCB_INITIALIZED, 0);
-        return TRUE;
+        return FALSE;
     }
     case 0x000F: { if (!s || !s->wizard97) return FALSE; painter p(h); if (p.dc) paint_header(s, p.dc); return TRUE; }
     case 0x0111: {   /* WM_COMMAND */
@@ -685,7 +685,11 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 117: {   /* PSM_ISDIALOGMESSAGE */
         MSG *msg = (MSG *)lp;
         UI("user32", IsDialogMessageW, BOOL (WINAPI *)(HWND, MSG *));
-        if (msg && msg->message == 0x0100 /* WM_KEYDOWN */ && key_down(0x11 /* VK_CONTROL */)) {
+        UI("user32", IsChild, BOOL (WINAPI *)(HWND, HWND));
+        if (msg && msg->message == 0x0100 /* WM_KEYDOWN */ &&
+            (msg->hwnd == h || IsChild_(h, msg->hwnd)) &&
+            key_down(0x11 /* VK_CONTROL */) &&
+            !(send(msg->hwnd, 0x0087 /* WM_GETDLGCODE */, 0, (LPARAM)msg) & 0x0004 /* DLGC_WANTMESSAGE */)) {
             int step = 0;
             if (msg->wParam == 0x09 /* VK_TAB */) step = key_down(0x10 /* VK_SHIFT */) ? -1 : 1;
             else if (msg->wParam == 0x22 /* VK_NEXT / PgDn */) step = 1;
@@ -693,7 +697,8 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (step) {
                 int n = (int)s->pages.size();
                 if (n > 0) {
-                    int i = (s->active + step + n) % n;
+                    int base = s->active >= 0 ? s->active : 0;
+                    int i = (base + step + n) % n;
                     set_cur_sel(s, i, true);
                 }
                 return result(TRUE);

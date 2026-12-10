@@ -253,10 +253,14 @@ struct tpl {
         t[4]++;
     }
 };
-INT_PTR run_dialog(HWND owner, const tpl &t, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state)
+INT_PTR run_dialog(HWND owner, const tpl &t, INT_PTR (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM), void *state, bool wide = true)
 {
-    UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
-    return DialogBoxIndirectParamW_(nullptr, t.t.data(), owner, (void *)proc, (LPARAM)state);
+    if (wide) {
+        UI("user32", DialogBoxIndirectParamW, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
+        return DialogBoxIndirectParamW_(nullptr, t.t.data(), owner, (void *)proc, (LPARAM)state);
+    }
+    UI("user32", DialogBoxIndirectParamA, INT_PTR (WINAPI *)(HINSTANCE, const void *, HWND, void *, LPARAM));
+    return DialogBoxIndirectParamA_(nullptr, t.t.data(), owner, (void *)proc, (LPARAM)state);
 }
 
 /* ---- the paper / orientation part (properties, print setup, page setup) */
@@ -659,7 +663,7 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
     if (f & PD_PRINTSETUP) {
         setup_state s; s.c = c;
         if (f & PD_ENABLESETUPHOOK) { s.hook = (comdlg_hook_t)pd->lpfnSetupHook; s.hook_lparam = pd; used_hook = true; }
-        r = run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, &s);
+        r = run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, &s, wide);
         c = s.c;
     } else {
         print_state s; s.c = c; s.flags = f;
@@ -668,7 +672,7 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         s.copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
         s.collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
         if (f & PD_ENABLEPRINTHOOK) { s.hook = (comdlg_hook_t)pd->lpfnPrintHook; s.hook_lparam = pd; used_hook = true; }
-        r = run_dialog(pd->hwndOwner, print_template(false), print_proc, &s);
+        r = run_dialog(pd->hwndOwner, print_template(false), print_proc, &s, wide);
         if (r == IDOK_) {
             c = s.c;
             pd->Flags = s.flags;
@@ -679,24 +683,48 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
     }
     if (r != IDOK_) return FALSE;   /* cancelled: CommDlgExtendedError 0 */
     if (used_hook && had_devmode && pd->hDevMode) {
-        /* Preserve caller/hook-modified DEVMODE fields (e.g. dmDuplex, dmPaperSize); update dmCopies/dmCollate in place. */
+        /* Preserve caller/hook-modified DEVMODE fields (e.g. dmDuplex) while writing back dialog edits in place. */
         void *m = glock(pd->hDevMode);
         size_t msz = gsize(pd->hDevMode);
         if (m) {
-            if (wide && msz >= sizeof(tt_devmodew)) {
+            if (wide) {
                 auto *dm = (tt_devmodew *)m;
-                dm->dmCopies = c.dm.dmCopies;
-                dm->dmCollate = c.dm.dmCollate;
-            } else if (!wide && msz >= sizeof(tt_devmodea)) {
+                if (f & PD_PRINTSETUP) {
+                    if (msz >= offsetof(tt_devmodew, dmPaperSize) + sizeof(short)) {
+                        dm->dmFields = (dm->dmFields & ~(DWORD)(0x4 | 0x8)) | (c.dm.dmFields & (0x1 | 0x2 | 0x10000));
+                        dm->dmOrientation = c.dm.dmOrientation;
+                        dm->dmPaperSize = c.dm.dmPaperSize;
+                    }
+                    if (msz >= offsetof(tt_devmodew, dmFormName) + sizeof(dm->dmFormName))
+                        memcpy(dm->dmFormName, c.dm.dmFormName, sizeof(dm->dmFormName));
+                } else if (msz >= offsetof(tt_devmodew, dmCollate) + sizeof(short)) {
+                    dm->dmCopies = c.dm.dmCopies;
+                    dm->dmCollate = c.dm.dmCollate;
+                }
+            } else {
                 auto *dm = (tt_devmodea *)m;
-                dm->dmCopies = c.dm.dmCopies;
-                dm->dmCollate = c.dm.dmCollate;
+                if (f & PD_PRINTSETUP) {
+                    if (msz >= offsetof(tt_devmodea, dmPaperSize) + sizeof(short)) {
+                        dm->dmFields = (dm->dmFields & ~(DWORD)(0x4 | 0x8)) | (c.dm.dmFields & (0x1 | 0x2 | 0x10000));
+                        dm->dmOrientation = c.dm.dmOrientation;
+                        dm->dmPaperSize = c.dm.dmPaperSize;
+                    }
+                    if (msz >= offsetof(tt_devmodea, dmFormName) + sizeof(dm->dmFormName)) {
+                        tt_devmodea a;
+                        tt_devmode_w_to_a(&c.dm, &a);
+                        memcpy(dm->dmFormName, a.dmFormName, sizeof(dm->dmFormName));
+                    }
+                } else if (msz >= offsetof(tt_devmodea, dmCollate) + sizeof(short)) {
+                    dm->dmCopies = c.dm.dmCopies;
+                    dm->dmCollate = c.dm.dmCollate;
+                }
             }
             gunlock(pd->hDevMode);
         }
         HANDLE dummy_dm = nullptr;
         if (!choice_to_handles(c, &dummy_dm, &pd->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
         gfree(dummy_dm);
+        choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide);
     } else if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) {
         tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE;
     }
@@ -797,7 +825,7 @@ BOOL page_setup_dlg(PAGESETUPDLG_ *ps, bool wide)
     if (!choice_from_handles(&s.c, ps->hDevMode, ps->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
     s.page = true; s.metric = metric; s.flags = f; s.margin = margin;
     if (f & PSD_ENABLEPAGESETUPHOOK) { s.hook = (comdlg_hook_t)ps->lpfnPageSetupHook; s.hook_lparam = ps; }
-    if (run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, &s) != IDOK_) return FALSE;
+    if (run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, &s, wide) != IDOK_) return FALSE;
     if (!choice_to_handles(s.c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
     ps->ptPaperSize = paper_size(s.c.dm, metric);
     ps->rtMinMargin = {};

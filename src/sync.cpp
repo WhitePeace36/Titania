@@ -2131,7 +2131,9 @@ void tt_thread_finished(tt_thread *t)
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
     extern void tt_reg_thread_exit(tt_thread *t);   /* registry.cpp */
+    extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
     if (t->reg_watches) tt_reg_thread_exit(t);
+    tt_afd_thread_exit(t->serial);
     tt_object *o = t->handle_obj;
     if (!o) { __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE); tt_token_thread_exit(t); tt_timer_rundown(t); return; }
     olock(o);
@@ -2165,6 +2167,8 @@ void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
     }
     if (!own) tt_thread_teardown(t);
     tt_proclist_thread_remove((DWORD)t->tid);
+    extern void tt_afd_thread_exit(uint64_t issuer_serial);   /* ws2_32_afd.cpp */
+    tt_afd_thread_exit(t->serial);
     tt_object *o = t->handle_obj;
     if (!o) { t->exit_code = code; t->finished = 1; return; }
     olock(o);

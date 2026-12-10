@@ -1263,7 +1263,6 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         } else {
             ok = put_string<C>("0", buf, len);
         }
-        if (ok && index) (*index)++;
         return ok;
     }
     if (!reqh && (!h->req || !h->req->started || !tt_http_headers_done(h->req))) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
@@ -1633,10 +1632,14 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
     pthread_mutex_lock(&hmap_mu);
     if (hmap) {
         for (const auto &kv : *hmap)
-            if (kv.second && kv.second->parent == h) children.push_back(kv.second->self);
+            if (kv.second && (kv.second->parent == h ||
+                (kv.second->parent && !kv.second->parent->self && kv.second->parent->parent == h)))
+                children.push_back(kv.second->self);
     }
     pthread_mutex_unlock(&hmap_mu);
+    DWORD saved_err = tt_get_last_error();
     for (void *ch : children) tt_InternetCloseHandle(ch);
+    tt_set_last_error(saved_err);
     if (h->req) tt_http_cancel(h->req);
     pthread_mutex_lock(&h->mu);
     h->io_closing = true;

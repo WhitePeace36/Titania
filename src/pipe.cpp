@@ -350,36 +350,79 @@ int pipe_sio_poll(tt::SyncIo &sio, bool alertable, struct pollfd *pf, int timeou
     if (!alertable) return sio.poll(pf, 1, timeout_ms);
     tt_thread *me = tt_current();
     if (!me) return sio.poll(pf, 1, timeout_ms);
-    auto check_alert = [&]() -> bool {
-        if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&me->user_alerted, 0, __ATOMIC_ACQ_REL)) {
+    auto has_alert = [&]() -> bool {
+        return __atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE) != nullptr ||
+               __atomic_load_n(&me->user_alerted, __ATOMIC_ACQUIRE) != 0;
+    };
+    auto consume_alert = [&]() -> bool {
+        if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE) ||
+            __atomic_exchange_n(&me->user_alerted, 0, __ATOMIC_ACQ_REL)) {
             tt_run_apcs();
             return true;
         }
         return false;
     };
-    if (check_alert()) { errno = ECANCELED; return -1; }
+    if (consume_alert()) { errno = ECANCELED; return -1; }
     int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (efd < 0) return sio.poll(pf, 1, timeout_ms);
     int prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
     auto disarm = [&](bool fwd_prev) {
         __atomic_store_n(&me->msg_wake_fd1, prev, __ATOMIC_SEQ_CST);
-        while (__atomic_load_n(&me->msg_wake_busy, __ATOMIC_ACQUIRE)) sched_yield();
+        while (__atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST)) sched_yield();
         close(efd);
         if (fwd_prev && prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
     };
-    if (check_alert()) { disarm(false); errno = ECANCELED; return -1; }
-    struct pollfd pfs[2] = { *pf, { efd, POLLIN, 0 } };
-    int r = sio.poll(pfs, 2, timeout_ms);
-    int saved_err = errno;
-    pf->revents = pfs[0].revents;
-    disarm(r >= 0 && (pfs[1].revents & POLLIN));
-    if (r >= 0 && (pfs[1].revents & POLLIN) && !pf->revents) {
-        if (check_alert()) { errno = ECANCELED; return -1; }
-    } else if (check_alert() && !pf->revents) {
-        errno = ECANCELED; return -1;
+    if (has_alert()) {
+        disarm(false);
+        consume_alert();
+        errno = ECANCELED;
+        return -1;
     }
-    errno = saved_err;
-    return r;
+    uint64_t deadline_ns = 0;
+    if (timeout_ms > 0) {
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        deadline_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)timeout_ms * 1000000ull;
+    }
+    for (;;) {
+        int rem = timeout_ms;
+        if (timeout_ms > 0) {
+            timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            if (now_ns >= deadline_ns) {
+                pf->revents = 0;
+                disarm(false);
+                return 0;
+            }
+            uint64_t diff_ms = (deadline_ns - now_ns + 999999ull) / 1000000ull;
+            rem = diff_ms > 0x7FFFFFFFull ? 0x7FFFFFFF : (int)diff_ms;
+        }
+        struct pollfd pfs[2] = { *pf, { efd, POLLIN, 0 } };
+        int r = sio.poll(pfs, 2, rem);
+        int saved_err = errno;
+        pf->revents = pfs[0].revents;
+        if (r > 0 && !pf->revents && (pfs[1].revents & POLLIN)) {
+            uint64_t v = 0;
+            (void)!read(efd, &v, sizeof v);
+            if (has_alert()) {
+                disarm(false);
+                consume_alert();
+                errno = ECANCELED;
+                return -1;
+            }
+            /* Non-APC wake (e.g. PostMessage): forward to outer wake fd and keep waiting. */
+            if (prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
+            continue;
+        }
+        disarm(r >= 0 && (pfs[1].revents & POLLIN));
+        if (r >= 0 && !pf->revents && consume_alert()) {
+            errno = ECANCELED;
+            return -1;
+        }
+        errno = saved_err;
+        return r;
+    }
 }
 
 NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got, bool sio_on = false)
@@ -810,6 +853,11 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
 }
 
 /* ================================================================== client */
+
+void tt_pipe_set_alertable(tt_pipe *p, bool on)
+{
+    if (p) p->alertable = on;
+}
 
 HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
 {

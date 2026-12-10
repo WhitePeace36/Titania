@@ -781,7 +781,7 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         }
     }
 
-    /* --- C3: ifstream without nocreate must NOT create missing files; fstream::open(in) --- */
+    /* --- C3: OPENMODE_nocreate prevents creation; OPENMODE_in without nocreate creates on Windows/msvcirt --- */
     if_open_ctor_t p_if_ctor = (if_open_ctor_t)gp(h, M("??0ifstream@@QEAA@PEBDHH@Z", "??0ifstream@@QAE@PBDHH@Z"));
     is_open_t p_if_isopen = (is_open_t)gp(h, M("?is_open@ifstream@@QEBAHXZ", "?is_open@ifstream@@QBEHXZ"));
     dtor0_t p_if_vdtor = (dtor0_t)gp(h, M("??_Difstream@@QEAAXXZ", "??_Difstream@@QAEXXZ"));
@@ -794,25 +794,42 @@ static void test_msvcirt_round2_regressions(HMODULE h)
     if (p_if_ctor && p_if_isopen && p_if_vdtor && p_fail && p_fs_ctor && p_fs_open && p_fs_isopen && p_fs_close && p_fs_vdtor) {
         char tmpdir[MAX_PATH], missing_path[MAX_PATH];
         GetTempPathA(sizeof tmpdir, tmpdir);
-        snprintf(missing_path, sizeof missing_path, "%sp462_must_not_create_%lu.txt", tmpdir, (unsigned long)GetCurrentProcessId());
+        snprintf(missing_path, sizeof missing_path, "%sp462_openmode_in_%lu.txt", tmpdir, (unsigned long)GetCurrentProcessId());
         DeleteFileA(missing_path);
 
+        /* With OPENMODE_nocreate (0x20), neither ifstream nor fstream creates missing_path */
         char ifs[256];
         memset(ifs, 0, sizeof ifs);
-        p_if_ctor(ifs, missing_path, OPENMODE_in, 420, 1); /* NO OPENMODE_nocreate */
+        p_if_ctor(ifs, missing_path, OPENMODE_in | 0x20 /* nocreate */, 420, 1);
         CHECK(p_if_isopen(ifs) == 0);
         CHECK(p_fail(stream_get_ios(ifs)) != 0);
         CHECK(GetFileAttributesA(missing_path) == INVALID_FILE_ATTRIBUTES);
         p_if_vdtor(ifs);
 
-        /* fstream::open with OPENMODE_in alone must also NOT create missing_path */
         char fs[256];
         memset(fs, 0, sizeof fs);
         p_fs_ctor(fs, 1);
-        p_fs_open(fs, missing_path, OPENMODE_in, 420);
+        p_fs_open(fs, missing_path, OPENMODE_in | 0x20 /* nocreate */, 420);
         CHECK(p_fs_isopen(fs) == 0);
         CHECK(GetFileAttributesA(missing_path) == INVALID_FILE_ATTRIBUTES);
         p_fs_vdtor(fs);
+
+        /* Without OPENMODE_nocreate, Windows msvcirt creates missing_path even for OPENMODE_in */
+        memset(ifs, 0, sizeof ifs);
+        p_if_ctor(ifs, missing_path, OPENMODE_in, 420, 1);
+        CHECK(p_if_isopen(ifs) != 0);
+        CHECK(GetFileAttributesA(missing_path) != INVALID_FILE_ATTRIBUTES);
+        p_if_vdtor(ifs);
+        DeleteFileA(missing_path);
+
+        memset(fs, 0, sizeof fs);
+        p_fs_ctor(fs, 1);
+        p_fs_open(fs, missing_path, OPENMODE_in, 420);
+        CHECK(p_fs_isopen(fs) != 0);
+        CHECK(GetFileAttributesA(missing_path) != INVALID_FILE_ATTRIBUTES);
+        p_fs_close(fs);
+        p_fs_vdtor(fs);
+        DeleteFileA(missing_path);
     }
 
     /* --- C4: strstreambuf(buf, -1, ...) unbounded buffer sgetn / sputn / in_avail --- */

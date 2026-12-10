@@ -4132,14 +4132,16 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
     typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
     RUNTIME_FUNCTION *fe = (RUNTIME_FUNCTION *)f->FuncTableEntry;
     bool have_next = false;
-    if (fe) {
-        if (api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(next.Rip, &base, nullptr)) {
-            api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, next.Rip, fe, &next, &data, &frame, nullptr);
+    if (in_pe(next.Rip)) {
+        if (fe) {
+            if (api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(next.Rip, &base, nullptr)) {
+                api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, next.Rip, fe, &next, &data, &frame, nullptr);
+                have_next = true;
+            }
+        } else if (read_mem(process, rd, next.Rsp, &next.Rip, 8)) {
+            next.Rsp += 8;
             have_next = true;
         }
-    } else if (read_mem(process, rd, next.Rsp, &next.Rip, 8)) {
-        next.Rsp += 8;
-        have_next = true;
     }
     if (!have_next || !next.Rip || next.Rsp <= f->AddrStack.Offset || !in_pe(next.Rip)) {
         f->AddrReturn.Offset = 0;
