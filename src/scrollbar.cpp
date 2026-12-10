@@ -382,13 +382,21 @@ void tt_scroll_track_nc(HWND h, int bar, POINT screen)
 
 /* ------------------------------------------------------------------ API */
 
+/* The functions on a scroll bar control (SB_CTL) are messages to it, as on Windows: a subclass procedure sees them and
+ * a window of another class may answer (Wine user32:msg test_scroll_messages). get_info, get_pos and get_range are
+ * what the bars and the control's own procedure use */
+static LRESULT sbm(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    return send(h, msg, wp, lp);
+}
 static WINAPI int tt_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL redraw_now)
 {
-    if (bar == SB_CTL) { std::lock_guard<std::mutex> l(sb_lock); if (!info_of(h, SB_CTL, false)) return 0; }
+    if (bar == SB_CTL) return (int)sbm(h, 0x00E9 /* SBM_SETSCROLLINFO */, (WPARAM)redraw_now, (LPARAM)si);
     if (bar < 0 || bar > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return set_info(h, bar, si, redraw_now);
 }
-static WINAPI BOOL tt_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
+static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!si || (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) || (si->cbSize != sizeof *si && si->cbSize != sizeof *si - 4)) {
@@ -403,28 +411,32 @@ static WINAPI BOOL tt_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
     if ((si->fMask & SIF_TRACKPOS) && si->cbSize == sizeof *si) si->nTrackPos = track.hwnd == h && track.bar == bar && track.hit == HIT_THUMB ? track.val : s->pos;
     return (si->fMask & SIF_ALL) != 0;
 }
+static WINAPI BOOL tt_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
+{
+    return bar == SB_CTL ? (BOOL)sbm(h, 0x00EA /* SBM_GETSCROLLINFO */, 0, (LPARAM)si) : get_info(h, bar, si);
+}
 static WINAPI int tt_SetScrollPos(HWND h, int bar, int pos, BOOL redraw_now)
 {
     SCROLLINFO_ si = { sizeof si, SIF_POS | SIF_RETURNPREV, 0, 0, 0, pos, 0 };
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     return tt_SetScrollInfo(h, bar, &si, redraw_now);
 }
-static WINAPI int tt_GetScrollPos(HWND h, int bar)
+static int get_pos(HWND h, int bar)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     std::lock_guard<std::mutex> l(sb_lock);
     sb_info *s = info_of(h, bar, false);
     return s ? s->pos : 0;
 }
+static WINAPI int tt_GetScrollPos(HWND h, int bar) { return bar == SB_CTL ? (int)sbm(h, 0x00E1 /* SBM_GETPOS */, 0, 0) : get_pos(h, bar); }
 static WINAPI BOOL tt_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL redraw_now)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (bar == SB_CTL) { std::lock_guard<std::mutex> l(sb_lock); if (!info_of(h, SB_CTL, false)) return FALSE; }
     SCROLLINFO_ si = { sizeof si, SIF_RANGE, lo, hi, 0, 0, 0 };
-    set_info(h, bar, &si, redraw_now);
+    tt_SetScrollInfo(h, bar, &si, redraw_now);
     return TRUE;
 }
-static WINAPI BOOL tt_GetScrollRange(HWND h, int bar, int *lo, int *hi)
+static BOOL get_range(HWND h, int bar, int *lo, int *hi)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     std::lock_guard<std::mutex> l(sb_lock);
@@ -432,6 +444,10 @@ static WINAPI BOOL tt_GetScrollRange(HWND h, int bar, int *lo, int *hi)
     if (lo) *lo = s ? s->min : 0;   /* no state yet: 0..0 */
     if (hi) *hi = s ? s->max : 0;
     return TRUE;
+}
+static WINAPI BOOL tt_GetScrollRange(HWND h, int bar, int *lo, int *hi)
+{
+    return bar == SB_CTL ? (BOOL)sbm(h, 0x00E3 /* SBM_GETRANGE */, (WPARAM)lo, (LPARAM)hi) : get_range(h, bar, lo, hi);
 }
 static WINAPI BOOL tt_ShowScrollBar(HWND h, int bar, BOOL show)
 {
@@ -645,18 +661,18 @@ static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         SCROLLINFO_ si = { sizeof si, SIF_POS | SIF_RETURNPREV, 0, 0, 0, (int)wp, 0 };
         return set_info(h, SB_CTL, &si, (BOOL)lp);
     }
-    case 0x00E1: return tt_GetScrollPos(h, SB_CTL);                    /* SBM_GETPOS */
+    case 0x00E1: return get_pos(h, SB_CTL);                    /* SBM_GETPOS */
     case 0x00E2: case 0x00E6: {                                         /* SBM_SETRANGE, SBM_SETRANGEREDRAW */
-        int old = tt_GetScrollPos(h, SB_CTL);
+        int old = get_pos(h, SB_CTL);
         SCROLLINFO_ si = { sizeof si, SIF_RANGE, (int)wp, (int)lp, 0, 0, 0 };
         set_info(h, SB_CTL, &si, m == 0x00E6);
-        int now = tt_GetScrollPos(h, SB_CTL);
+        int now = get_pos(h, SB_CTL);
         return old != now ? old : 0;
     }
-    case 0x00E3: return tt_GetScrollRange(h, SB_CTL, (int *)wp, (int *)lp);   /* SBM_GETRANGE */
+    case 0x00E3: return get_range(h, SB_CTL, (int *)wp, (int *)lp);   /* SBM_GETRANGE */
     case 0x00E4: return tt_EnableScrollBar(h, SB_CTL, (UINT)wp);              /* SBM_ENABLE_ARROWS */
     case 0x00E9: return set_info(h, SB_CTL, (SCROLLINFO_ *)lp, (BOOL)wp);     /* SBM_SETSCROLLINFO */
-    case 0x00EA: return tt_GetScrollInfo(h, SB_CTL, (SCROLLINFO_ *)lp);       /* SBM_GETSCROLLINFO */
+    case 0x00EA: return get_info(h, SB_CTL, (SCROLLINFO_ *)lp);       /* SBM_GETSCROLLINFO */
     case 0x00EB: return tt_GetScrollBarInfo(h, (LONG)0xFFFFFFFC, (SCROLLBARINFO_ *)lp);   /* SBM_GETSCROLLBARINFO */
     }
     return defproc(h, m, wp, lp);

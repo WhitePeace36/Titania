@@ -389,8 +389,8 @@ static WINAPI BOOL tt_GetUserObjectInformationA(HANDLE h, int index, void *buf, 
     WCHAR w[128]; DWORD wn = 0;
     if (!tt_GetUserObjectInformationW(h, index, w, sizeof w, &wn)) return FALSE;
     char *a = tt_w2acp(w, -1); DWORD n = (DWORD)strlen(a) + 1;
-    if (needed) *needed = n;
     BOOL ok = buf && len >= n;
+    if (needed) *needed = ok ? n : wn;   /* too small a buffer: Windows answers the Unicode size */
     if (ok) memcpy(buf, a, n); else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
     free(a);
     return ok;

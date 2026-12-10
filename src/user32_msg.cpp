@@ -302,10 +302,12 @@ static uint16_t msg_src_take(const MSG *m)
 }
 
 /* PeekMessage's hWnd: NULL any, -1 only thread messages (no window), else the window or one of its children */
+/* -1, HWND_BOTTOM (1) and 0xFFFF all mean the thread's own messages (Wine user32:msg waited for good with 1) */
+static bool thread_filter(HWND f) { return f == (HWND)(LONG_PTR)-1 || f == (HWND)(LONG_PTR)1 || f == (HWND)(LONG_PTR)0xFFFF; }
 bool tt_user32::hwnd_matches(HWND filter, HWND h)
 {
     if (!filter) return true;
-    if (filter == (HWND)(LONG_PTR)-1) return h == NULL;
+    if (thread_filter(filter)) return h == NULL;
     if (h == filter) return true;
     tt_window *w = h ? tt_window_get(h) : nullptr;
     return w && is_descendant(w, filter);
@@ -409,7 +411,7 @@ paint:
     /* WM_PAINT for invalid windows of this thread. The hint is cleared before the scan and set again
      * on a hit, so a window invalidated meanwhile is never missed. Guard the lock xchg with a read-only
      * load so empty polls never dirty q's cache line. */
-    if ((mask & QS_PAINT_) && filter != (HWND)(LONG_PTR)-1 && range_matches(fmin, fmax, WM_PAINT) &&
+    if ((mask & QS_PAINT_) && !thread_filter(filter) && range_matches(fmin, fmax, WM_PAINT) &&
         __atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
         bool hit = false;
         FOR_WINDOWS(w) {
@@ -734,8 +736,11 @@ static void drop_input(const MSG *m)
         return;
     }
 }
-static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *m, HWND h, UINT a, UINT b, UINT flags)
+static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags)
 {
+    /* the program's structure is written last, without the queue lock: a wild pointer faults in the program instead
+     * of leaving the lock taken for good (Wine user32:msg peeks with NULL) */
+    MSG msg, *m = &msg;
     for (;;) {
         bool hw;
         LPARAM extra = 0;
@@ -752,6 +757,8 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *m, HWND h,
         if (__builtin_expect(hooks, 0) && src && !hw && input_hook_eats(m, flags & PM_REMOVE, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
         if (flags & PM_REMOVE) { last_msg_time = m->time; last_msg_pt = m->pt; last_msg_extra = extra; msg_src_stash(m, src); }
         if (__builtin_expect(hooks, 0)) call_hooks(WH_GETMESSAGE_, 0 /* HC_ACTION */, flags & PM_REMOVE, (LPARAM)m);   /* it may change the message */
+        if (__builtin_expect(!dst, 0)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }   /* the message is gone all the same */
+        *dst = msg;
         return TRUE;
     }
 }
@@ -778,6 +785,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
 static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
+    if (!m) { tt_set_last_error(998 /* ERROR_NOACCESS */); return -1; }
     if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     for (;;) {

@@ -701,12 +701,16 @@ void render_delayed(void *p)
     delete j;
 }
 
+/* sent without waiting, as Windows does (Wine user32:clipboard: a viewer's thread that waits for the caller hung both) */
+void draw_clipboard(HWND viewer) { u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0); }
 void notify_listeners()
 {
     std::vector<HWND> l; HWND viewer;
     { tt::ScopedLock lk(clip_lock); l = clip_listeners; viewer = clip_viewer; }
     for (HWND h : l) tt_post_native(h, 0x031D /* WM_CLIPBOARDUPDATE */, 0, 0);
-    if (viewer && tt_window_get(viewer)) tt_post_native(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0);
+    if (!viewer || !tt_window_get(viewer)) return;
+    if (tt_thread_has_teb()) draw_clipboard(viewer);
+    else tt_post_native(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0);   /* the compositor's data came: no thread that may send */
 }
 
 }   // namespace
@@ -956,7 +960,7 @@ static WINAPI HWND tt_SetClipboardViewer(HWND h)
     if (!tt_window_get(h)) { tt_set_last_error(1400); return nullptr; }
     HWND prev;
     { tt::ScopedLock l(clip_lock); prev = clip_viewer; clip_viewer = h; }
-    u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(h, 0x0308 /* WM_DRAWCLIPBOARD */, 0, 0);
+    draw_clipboard(h);
     return prev;
 }
 static WINAPI HWND tt_GetClipboardViewer(void) { tt::ScopedLock l(clip_lock); return clip_viewer; }
