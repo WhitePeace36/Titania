@@ -11,6 +11,7 @@
  *  - ExtractIcon(Ex): the real icons of an executable's icon groups or of a .ico file.
  */
 #include "titania.h"
+#include "shell32_ns.h"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -57,11 +58,12 @@ ustr expand(const ustr &s)
     return n && n <= 520 ? ustr((const char16_t *)b) : s;
 }
 /* the item: path, name part, extension (lower case, with the dot) */
-struct item { ustr path, name, ext; bool folder, drive; DWORD attrs; };
+struct item { ustr path, name, ext; bool folder = false, drive = false, system = false /* not in the file system */; DWORD attrs = 0; };
 ustr progid_of(const ustr &ext) { ustr p; return !ext.empty() && reg_string(HKCR, ext, nullptr, &p) ? p : ustr(); }
 ustr type_name(const item &it)
 {
     if (it.drive) return u"Local Disk";
+    if (it.system) return u"System Folder";
     if (it.folder) return u"File folder";
     ustr pid = progid_of(it.ext), n;
     if (!pid.empty() && reg_string(HKCR, pid, nullptr, &n) && !n.empty()) return n;
@@ -82,18 +84,6 @@ ustr display_name(const item &it)
     bool known = !progid_of(it.ext).empty();
     if (never || (hide && known)) return it.name.substr(0, it.name.size() - it.ext.size());
     return it.name;
-}
-DWORD sfgao(const item &it)
-{
-    DWORD a = 0x40000000 /* FILESYSTEM */ | 0x1 | 0x2 | 0x4 /* CANCOPY|CANMOVE|CANLINK */ | 0x40 /* HASPROPSHEET */;
-    if (it.drive) return 0xF0000144;                      /* FOLDER|FILESYSTEM|HASSUBFOLDER|FILESYSANCESTOR, CANLINK, HASPROPSHEET, DROPTARGET */
-    a |= 0x10 | 0x20;                                     /* CANRENAME | CANDELETE */
-    if (it.folder) a |= 0x20000000 /* FOLDER */ | 0x10000000 /* FILESYSANCESTOR */ | 0x100 /* DROPTARGET */ | 0x80000000 /* HASSUBFOLDER */;
-    else a |= 0x400000;                                   /* STREAM */
-    if (it.ext == u".lnk") a |= 0x10000;                  /* LINK */
-    if (it.attrs & FILE_ATTRIBUTE_READONLY_) a |= 0x40000;
-    if (it.attrs & FILE_ATTRIBUTE_HIDDEN_) a |= 0x80000;
-    return a;
 }
 /* icon groups of an already-loaded module: their names, in resource order */
 std::vector<ustr> icon_group_names_mod(HMODULE h)
@@ -190,14 +180,14 @@ void icon_location(const item &it, ustr *file, int *index, LoadedMod *mod)
 struct syslist { void *small = nullptr, *large = nullptr; std::unordered_map<ustr, int> key_map; };
 syslist sys;
 pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
-int sys_index(const ustr &file, int index, LoadedMod *mod)
+int sys_index(const ustr &file, int index, LoadedMod *mod, UINT res = 32512 /* IDI_APPLICATION */)   /* res: when there is no file */
 {
     FN("comctl32", ImageList_Create, void *(WINAPI *)(int, int, UINT, int, int));
     FN("comctl32", ImageList_ReplaceIcon, int (WINAPI *)(void *, int, HANDLE));
     FN("user32", DestroyIcon, BOOL (WINAPI *)(HANDLE));
     FN("user32", LoadIconW, HANDLE (WINAPI *)(HMODULE, const WCHAR *));
     char b[16]; snprintf(b, sizeof b, ",%d", index);
-    ustr key = lower(file) + U(b);
+    ustr key = file.empty() ? U(std::to_string(res).c_str()) : lower(file) + U(b);
     tt::ScopedLock l(sys_lock);
     if (!sys.small) {
         sys.small = ImageList_Create_(16, 16, 0x20 | 0x1 /* ILC_COLOR32 | ILC_MASK */, 0, 16);
@@ -207,7 +197,7 @@ int sys_index(const ustr &file, int index, LoadedMod *mod)
     if (it != sys.key_map.end()) return it->second;
     HANDLE s = file.empty() ? nullptr : load_icon_mod(file, index, 16, mod);
     HANDLE g = file.empty() ? nullptr : load_icon_mod(file, index, 32, mod);
-    HANDLE stock = LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDI_APPLICATION */);
+    HANDLE stock = LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)res);
     int i = ImageList_ReplaceIcon_(sys.small, -1, s ? s : stock);
     ImageList_ReplaceIcon_(sys.large, -1, g ? g : stock);
     if (s) DestroyIcon_(s);
@@ -237,28 +227,37 @@ DWORD_PTR exe_type(const ustr &path)
 
 static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILEINFOW_ *info, UINT cb, UINT flags)
 {
-    WCHAR pbuf[520];
-    if (flags & SHGFI_PIDL) {
-        FN("shell32", SHGetPathFromIDListW, BOOL (WINAPI *)(const void *, WCHAR *));
-        if (!path || !SHGetPathFromIDListW_(path, pbuf)) return 0;
-        path = pbuf;
-    }
-    if (!path || !*path) return 0;
+    if (!path) return 0;
     if (info && cb < sizeof(SHFILEINFOW_)) cb = 0;
-    item it; it.path = (const char16_t *)path;
+    item it;
+    tt_shell::Loc loc;   /* what the list names, or the path */
+    if (flags & SHGFI_PIDL) {
+        loc = tt_shell::walk(loc, path);
+        if (loc.kind == tt_shell::Ns::Invalid) return 0;
+        std::basic_string<WCHAR> p;
+        it.system = !loc.fs_path(p);
+        it.path = (const char16_t *)p.c_str();
+    } else {
+        if (!*path) return 0;
+        it.path = (const char16_t *)path;
+    }
     size_t slash = it.path.find_last_of(u"\\/");
     it.name = slash == ustr::npos ? it.path : it.path.substr(slash + 1);
     it.drive = it.path.size() <= 3 && it.path.size() >= 2 && it.path[1] == u':' && (it.path.size() == 2 || it.path[2] == u'\\' || it.path[2] == u'/');
-    if (flags & SHGFI_USEFILEATTRIBUTES) it.attrs = attrs;
+    if (it.system) it.attrs = tt_shell::attributes(loc, 0) & 0x20000000 /* SFGAO_FOLDER */ ? FILE_ATTRIBUTE_DIRECTORY_ : 0;
+    else if (flags & SHGFI_USEFILEATTRIBUTES) it.attrs = attrs;
     else {
         FN("kernel32", GetFileAttributesW, DWORD (WINAPI *)(const WCHAR *));
-        it.attrs = GetFileAttributesW_(path);
-        if (it.attrs == 0xFFFFFFFF) return 0;                 /* no such file (GetLastError says why) */
+        it.attrs = GetFileAttributesW_(W(it.path));
+        if (it.attrs == 0xFFFFFFFF) {
+            if (!(flags & SHGFI_PIDL)) return 0;              /* no such file (GetLastError says why) */
+            it.attrs = loc.dir ? FILE_ATTRIBUTE_DIRECTORY_ : 0x80 /* NORMAL */;   /* the list says what it is */
+        }
     }
     it.folder = it.drive || (it.attrs & FILE_ATTRIBUTE_DIRECTORY_);
     size_t dot = it.name.rfind(u'.');
     it.ext = !it.folder && dot != ustr::npos && dot > 0 ? lower(it.name.substr(dot)) : ustr();
-    if (flags & SHGFI_EXETYPE) return (flags & SHGFI_USEFILEATTRIBUTES) ? 0 : exe_type(it.path);
+    if (flags & SHGFI_EXETYPE) return (flags & SHGFI_USEFILEATTRIBUTES) || it.system ? 0 : exe_type(it.path);
     bool large = !(flags & SHGFI_SMALLICON);
     DWORD_PTR ret = 1;
     ustr ifile; int iidx = 0;
@@ -279,14 +278,28 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         info->hIcon = h;
         info->iIcon = sys_index(ifile, iidx, &mod);
     }
-    if (flags & SHGFI_DISPLAYNAME) put(info->szDisplayName, 260, display_name(it));
+    if (flags & SHGFI_DISPLAYNAME) put(info->szDisplayName, 260, (flags & SHGFI_PIDL) && !loc.file ? ustr((const char16_t *)tt_shell::last_name(loc, path, 0).c_str()) : display_name(it));
     if (flags & SHGFI_TYPENAME) put(info->szTypeName, 80, type_name(it));
     if (flags & SHGFI_ICONLOCATION) { put(info->szDisplayName, 260, ifile); info->iIcon = iidx; }
     if (flags & SHGFI_ATTRIBUTES) {
-        DWORD a = sfgao(it);
+        if (!(flags & SHGFI_PIDL)) {
+            loc.kind = tt_shell::Ns::Fs;
+            loc.path.assign(W(it.path), it.path.size());
+            if (loc.path.size() == 2 && it.drive) loc.path += u'\\';
+            loc.dir = it.folder;
+            loc.file = !it.drive;
+        }
+        DWORD a = tt_shell::attributes(loc, ~0u);
         info->dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? a & info->dwAttributes : a;
     }
     return ret;
+}
+
+/* shell_ext.cpp: the place of a system icon (IDI_*) in the system image lists */
+int tt_shfileinfo_stock_index(UINT res)
+{
+    LoadedMod mod;
+    return sys_index(ustr(), 0, &mod, res);
 }
 
 /* ExtractIcon(Ex): real icons. ExtractIcon: one large icon; index -1 counts the icons; 1 (as a

@@ -7,6 +7,7 @@
  */
 #include "user.h"
 #include "com.h"
+#include "shell32_ns.h"
 #include <fcntl.h>
 #include <signal.h>
 #include <spawn.h>
@@ -414,6 +415,11 @@ static int shell_execute(SEIW *e)
     if ((!fname || !*fname) && (e->fMask & SEE_MASK_IDLIST) && e->lpIDList) {
         auto path_of = TT_BUILTIN_FN("shell32", SHGetPathFromIDListEx, BOOL, const void *, WCHAR *, DWORD, int);
         if (path_of && path_of(e->lpIDList, idpath, 1024, 0) && idpath[0]) fname = idpath;
+        wstr url;   /* an item ID list of a URL */
+        if ((!fname || !*fname) && tt_shell::display_name(e->lpIDList, 0x80068000 /* SIGDN_URL */, url) >= 0 && url.size() < 1024) {
+            memcpy(idpath, url.c_str(), (url.size() + 1) * 2);
+            fname = idpath;
+        }
     }
     if (!fname || !*fname) return 2;   /* SE_ERR_FNF */
     std::u16string verb = e->lpVerb ? (const char16_t *)e->lpVerb : u"", file = (const char16_t *)fname;
@@ -669,6 +675,7 @@ struct SHChangeNotifyEntry_ {
 static_assert(sizeof(SHChangeNotifyEntry_) == (TT_64 ? 16 : 8), "SHChangeNotifyEntry layout");
 struct shcn_watch {
     std::vector<uint8_t> pidl;
+    std::u16string path;   /* the file system path pidl names ("" = none); the desktop's for the empty list */
     bool recursive;
     bool wildcard;    /* true only when caller passed pidl == NULL */
     bool malformed;   /* true when caller passed non-NULL malformed pidl */
@@ -692,28 +699,6 @@ static constexpr size_t SHCN_RING_SIZE = 8192;   /* > 2 * QMAX (4096): live queu
 static shcn_async_pkt *shcn_ring[SHCN_RING_SIZE];
 static size_t shcn_ring_head = 0;
 
-static size_t shcn_pidl_size(const void *pidl)
-{
-    if (!pidl) return 0;
-    const uint8_t *p = (const uint8_t *)pidl;
-    size_t off = 0;
-    while (off + 2 <= 65536) {
-        uint16_t cb = 0;
-        memcpy(&cb, p + off, 2);
-        if (cb == 0) return off + 2;
-        if (cb < 2 || off + cb > 65536 - 2) return 0;
-        off += cb;
-    }
-    return 0;
-}
-static std::vector<uint8_t> shcn_pidl_clone(const void *pidl)
-{
-    size_t sz = shcn_pidl_size(pidl);
-    if (!sz) return {};
-    std::vector<uint8_t> out(sz);
-    memcpy(out.data(), pidl, sz);
-    return out;
-}
 static std::u16string shcn_norm_path(const WCHAR *s, size_t n)
 {
     std::u16string out;
@@ -731,22 +716,12 @@ static std::u16string shcn_norm_path(const WCHAR *s, size_t n)
     return out;
 }
 extern std::basic_string<WCHAR> tt_pidl_to_path(const void *pidl);   /* shell32_pidl.cpp */
-/* the file system path a list names, normalized; false = it names none */
-static bool shcn_list_path(const std::vector<uint8_t> &p, std::u16string &out)
+/* the file system path a list names, normalized; "" = it names none */
+static std::u16string shcn_list_path(const std::vector<uint8_t> &p)
 {
-    if (p.size() <= 2) return false;
+    if (p.size() <= 2) return {};   /* the desktop is no file */
     auto path = tt_pidl_to_path(p.data());
-    out = path.empty() ? std::u16string() : shcn_norm_path(path.data(), path.size());
-    return !out.empty();
-}
-static std::u16string shcn_desktop_norm_path()
-{
-    typedef HRESULT (WINAPI *sgfp_t)(HWND, int, HANDLE, DWORD, WCHAR *);
-    static void *sgfp_slot_;
-    WCHAR buf[1024] = { 0 };
-    if (auto fn = (sgfp_t)tt_cached_builtin(&sgfp_slot_, "shell32", "SHGetFolderPathW"))
-        fn(nullptr, 0x10 /* CSIDL_DESKTOPDIRECTORY */, nullptr, 0, buf);
-    return buf[0] ? shcn_norm_path(buf, tt_wcslen(buf)) : std::u16string{};
+    return shcn_norm_path(path.data(), path.size());
 }
 static std::vector<uint8_t> shcn_pathw_to_pidl(const WCHAR *path)
 {
@@ -769,7 +744,7 @@ static std::vector<uint8_t> shcn_pathw_to_pidl(const WCHAR *path)
     }
     void *pidl = tt_pidl_from_path(use);
     if (!pidl) return {};
-    std::vector<uint8_t> out = shcn_pidl_clone(pidl);
+    std::vector<uint8_t> out = tt_shell::pidl_copy(pidl);
     typedef void (WINAPI *free_t)(void *);
     static void *free_slot_;
     if (auto fr = (free_t)tt_cached_builtin(&free_slot_, "ole32", "CoTaskMemFree")) fr(pidl);
@@ -779,7 +754,7 @@ static std::vector<uint8_t> shcn_item_to_pidl(UINT type, const void *item, bool 
 {
     if (!item) { *valid_out = true; return {}; }
     if (type == 0 /* SHCNF_IDLIST */) {
-        std::vector<uint8_t> out = shcn_pidl_clone(item);
+        std::vector<uint8_t> out = tt_shell::pidl_copy(item);
         *valid_out = !out.empty();
         return out;
     }
@@ -822,29 +797,24 @@ static bool shcn_path_matches(const std::u16string &wpath, bool recursive, const
     if (recursive) return true;
     return ipath.find(u'\\', tail_off) == std::u16string::npos;
 }
-static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &item, bool item_is_null)
+static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &item, const std::u16string &ipath, bool item_is_null)
 {
     if (w.malformed) return false;
     if (w.wildcard) return true;
     if (item_is_null) return true;
     if (item.empty()) return false;
     bool w_desktop = (w.pidl.size() == 2 && w.pidl[0] == 0 && w.pidl[1] == 0);
-    std::u16string ipath;
-    bool i_file = shcn_list_path(item, ipath);
+    bool i_file = !ipath.empty();
     if (w_desktop) {
         if (w.recursive) return true;
-        if (i_file) return shcn_path_matches(shcn_desktop_norm_path(), false, ipath);
+        if (i_file) return shcn_path_matches(w.path, false, ipath);
         /* non-recursive Desktop watch on synthetic multi-segment PIDL: exactly 1 SHITEMID */
         if (item.size() <= 2) return true;
         uint16_t cb = 0;
         memcpy(&cb, item.data(), 2);
         return cb >= 2 && (size_t)cb + 2 == item.size() && item[cb] == 0 && item[cb + 1] == 0;
     }
-    std::u16string wpath;
-    if (shcn_list_path(w.pidl, wpath)) {
-        if (!i_file) return false;
-        return shcn_path_matches(wpath, w.recursive, ipath);
-    }
+    if (!w.path.empty()) return i_file && shcn_path_matches(w.path, w.recursive, ipath);
     /* fallback for external/synthetic multi-segment SHITEMID lists */
     if (w.pidl.size() == item.size() && memcmp(w.pidl.data(), item.data(), w.pidl.size()) == 0) return true;
     if (w.pidl.size() > 2 && item.size() > w.pidl.size() &&
@@ -877,8 +847,10 @@ static WINAPI ULONG tt_SHChangeNotifyRegister(HWND h, int src, LONG ev, UINT msg
             w.malformed = false;
         } else {
             w.wildcard = false;
-            w.pidl = shcn_pidl_clone(arr[i].pidl);
+            w.pidl = tt_shell::pidl_copy(arr[i].pidl);
             w.malformed = w.pidl.empty();
+            auto path = tt_pidl_to_path(w.pidl.data());
+            w.path = shcn_norm_path(path.data(), path.size());
         }
         reg.entries.push_back(std::move(w));
     }
@@ -904,6 +876,10 @@ static WINAPI BOOL tt_SHChangeNotifyDeregister(ULONG id)
 static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const void *b)
 {
     if (!ev) return;
+    {
+        tt::ScopedLock l(shcn_lock);
+        if (shcn_regs.empty()) return;
+    }
     UINT type = flags & 0x00FFu;
     bool sync = (flags & 0x1000u /* SHCNF_FLUSH */) && !(flags & 0x2000u /* SHCNF_FLUSHNOWAIT */);
     bool is_dword = (type == 3 /* SHCNF_DWORD */);
@@ -912,6 +888,8 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
     std::vector<uint8_t> pidl2 = is_dword ? std::vector<uint8_t>{} : shcn_item_to_pidl(type, b, &valid2);
     bool item1_null = is_dword || (a == nullptr);
     bool item2_has = !is_dword && (b != nullptr) && valid2 && !pidl2.empty();
+
+    const std::u16string path1 = shcn_list_path(pidl1), path2 = shcn_list_path(pidl2);   /* not under the lock */
 
     struct target_t { HWND hwnd; UINT msg; bool new_delivery; };
     std::vector<target_t> targets;
@@ -926,8 +904,8 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
             if ((r.events & ev) != 0) {
                 bool match = r.entries.empty();
                 for (const shcn_watch &w : r.entries) {
-                    if (shcn_watch_matches(w, pidl1, item1_null) ||
-                        (item2_has && shcn_watch_matches(w, pidl2, false))) {
+                    if (shcn_watch_matches(w, pidl1, path1, item1_null) ||
+                        (item2_has && shcn_watch_matches(w, pidl2, path2, false))) {
                         match = true;
                         break;
                     }
@@ -1047,11 +1025,39 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
 TT_GUID(IID_IPropertyStore_sh, 0x886d8eeb, 0x8cf2, 0x4446, 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99);
 struct win_prop_entry {
     HWND hwnd;
-    tt_window *win;
+    tt_window *win;   /* nullptr: another process' window */
+    DWORD thread;     /* that window's thread */
     tt::IUnknown *store;
 };
+static DWORD win_prop_thread(HWND h)   /* 0 = there is no such window */
+{
+    auto fn = TT_BUILTIN_FN("user32", GetWindowThreadProcessId, DWORD, HWND, DWORD *);
+    return fn ? fn(h, nullptr) : 0;
+}
 static pthread_mutex_t win_prop_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<win_prop_entry> win_prop_stores;
+/* drops the stores of other processes' windows that are gone: nobody tells us when they go */
+static void win_prop_drop_gone()
+{
+    std::vector<win_prop_entry> foreign, gone;
+    {
+        tt::ScopedLock l(win_prop_lock);
+        for (const win_prop_entry &e : win_prop_stores) if (!e.win) foreign.push_back(e);
+    }
+    for (const win_prop_entry &e : foreign) if (win_prop_thread(e.hwnd) != e.thread) gone.push_back(e);
+    std::vector<tt::IUnknown *> dead;
+    {
+        tt::ScopedLock l(win_prop_lock);
+        for (const win_prop_entry &g : gone)
+            for (size_t i = 0; i < win_prop_stores.size(); i++)
+                if (!win_prop_stores[i].win && win_prop_stores[i].hwnd == g.hwnd && win_prop_stores[i].thread == g.thread) {
+                    dead.push_back(win_prop_stores[i].store);
+                    win_prop_stores.erase(win_prop_stores.begin() + (long)i);
+                    break;
+                }
+    }
+    for (tt::IUnknown *d : dead) d->Release();
+}
 static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, void **out)
 {
     if (!out) return (HRESULT)0x80004003; /* E_POINTER */
@@ -1063,6 +1069,8 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
         auto desktop = TT_BUILTIN_FN("user32", GetDesktopWindow, HWND);
         if ((!desktop || h != desktop()) && (!is_window || !is_window(h))) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
     }
+    const DWORD thread = w ? 0 : win_prop_thread(h);
+    win_prop_drop_gone();
 
     tt::IUnknown *store = nullptr;
     std::vector<tt::IUnknown *> dead;
@@ -1118,7 +1126,7 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
                 }
             }
             if (!store) {
-                win_prop_stores.push_back({ h, w, created });
+                win_prop_stores.push_back({ h, w, thread, created });
                 created = nullptr;   /* ownership transferred to table */
             }
         }
@@ -1149,6 +1157,7 @@ static WINAPI HRESULT tt_SHGetDesktopFolder(void **out) { return tt_shell32_get_
 SHELL_NOTIMPL(SHOpenFolderAndSelectItems, const void *folder, UINT n, const void **items, DWORD flags)
 SHELL_NOTIMPL(SHOpenWithDialog, HWND h, const void *info)
 SHELL_NOTIMPL(SHCreateAssociationRegistration, const GUID *iid, void **out)
+extern int tt_shfileinfo_stock_index(UINT res);   /* shfileinfo.cpp */
 /* SHGetStockIconInfo: the icons come from the system's own (message box) icons and the file type icons */
 struct stock_icon_info { DWORD size; HANDLE icon; int sys_index, index; WCHAR path[260]; };
 static WINAPI HRESULT tt_SHGetStockIconInfo(int id, UINT flags, void *info)
@@ -1161,9 +1170,13 @@ static WINAPI HRESULT tt_SHGetStockIconInfo(int id, UINT flags, void *info)
     if (id < 0 || id >= 181 /* SIID_MAX_ICONS */) return E_INVALIDARG_;
     auto dir = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
     size_t n = dir ? dir(o->path, 240) : 0;
-    const char16_t tail[] = u"\\shell32.dll";
-    if (n && n < 240) memcpy(o->path + n, tail, sizeof tail);
-    o->index = id == 1 || id == 0 ? 0 : id == 2 ? -3 : id == 3 ? -4 : id == 4 ? -5 : id == 77 ? -245 : 0;
+    /* the message box icons: those are in imageres.dll, and here the system's own */
+    const struct { int id, index; UINT res; } own[] = { { 23, -99, 32514 }, { 77, -78, 32518 }, { 78, -84, 32515 }, { 79, -81, 32516 }, { 80, -98, 32513 } };
+    UINT res = 0;
+    o->index = id == 1 || id == 0 ? 0 : id == 2 ? -3 : id == 3 ? -4 : id == 4 ? -5 : 0;
+    for (const auto &x : own) if (x.id == id) { res = x.res; o->index = x.index; }
+    const char16_t tail[] = u"\\shell32.dll", tail_res[] = u"\\imageres.dll";
+    if (n && n < 240) memcpy(o->path + n, res ? tail_res : tail, res ? sizeof tail_res : sizeof tail);
     const bool file = id <= 4 || id == 55;
     if (file || (flags & 0x4000 /* SHGSI_SYSICONINDEX */)) {
         struct { HANDLE icon; int idx; DWORD attrs; WCHAR name[260], type[80]; } fi = {};
@@ -1172,15 +1185,16 @@ static WINAPI HRESULT tt_SHGetStockIconInfo(int id, UINT flags, void *info)
         /* SHGSI_* share their values with SHGFI_* (icon, small, shell size, link overlay, selected, index) */
         UINT want = (flags & 0x1C105) | 0x10 /* SHGFI_USEFILEATTRIBUTES */;
         if (get && (flags & 0x4100)) get((const WCHAR *)(id == 2 ? u"x.exe" : u"x"), folder ? 0x10 : 0x80, &fi, sizeof fi, want);
-        if (flags & 0x4000) o->sys_index = fi.idx;
+        if (flags & 0x4000) o->sys_index = res ? tt_shfileinfo_stock_index(res) : fi.idx;
         if (flags & 0x100) o->icon = fi.icon;
     }
     if ((flags & 0x100 /* SHGSI_ICON */) && !o->icon) {
-        UINT res = id == 77 ? 32518 : id == 78 ? 32515 : id == 79 ? 32516 : id == 80 ? 32513 : id == 23 ? 32514 : 32512;
         auto load = TT_BUILTIN_FN("user32", LoadIconW, HANDLE, HMODULE, const WCHAR *);
-        auto copy = TT_BUILTIN_FN("user32", CopyIcon, HANDLE, HANDLE);   /* the caller destroys it */
-        HANDLE h = load ? load(nullptr, (const WCHAR *)(uintptr_t)res) : nullptr;
-        o->icon = h && copy ? copy(h) : nullptr;
+        auto copy = TT_BUILTIN_FN("user32", CopyImage, HANDLE, HANDLE, UINT, int, int, UINT);   /* the caller destroys it */
+        auto metric = TT_BUILTIN_FN("user32", GetSystemMetrics, int, int);
+        HANDLE h = load ? load(nullptr, (const WCHAR *)(uintptr_t)(res ? res : 32512 /* IDI_APPLICATION */)) : nullptr;
+        int size = metric ? metric(flags & 1 /* SHGSI_SMALLICON */ ? 49 /* SM_CXSMICON */ : 11 /* SM_CXICON */) : 0;
+        o->icon = h && copy ? copy(h, 1 /* IMAGE_ICON */, size, size, 0) : nullptr;
         if (!o->icon) return (HRESULT)0x80004005; /* E_FAIL */
     }
     return S_OK;
