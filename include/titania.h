@@ -457,6 +457,7 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_TlsExpansionBitmapBits 0x328
 #define PEB_NumberOfProcessors 0x0B8
 #define PEB_NtGlobalFlag      0x0BC
+#define PEB_GdiSharedHandleTable 0x0F8
 #define PEB_OSMajorVersion    0x118
 #define PEB_OSMinorVersion    0x11C
 #define PEB_OSBuildNumber     0x120
@@ -474,6 +475,7 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_TlsExpansionBitmapBits 0x154
 #define PEB_NumberOfProcessors 0x064
 #define PEB_NtGlobalFlag      0x068
+#define PEB_GdiSharedHandleTable 0x094
 #define PEB_OSMajorVersion    0x0A4
 #define PEB_OSMinorVersion    0x0A8
 #define PEB_OSBuildNumber     0x0AC

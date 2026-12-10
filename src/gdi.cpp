@@ -3,16 +3,70 @@
  * Lines, shapes and paths are in gdi_draw.cpp, fonts and text in gdi_text.cpp; gdi.h has the
  * painting model.
  *
- * GDI handles are their own name space: index (20 bits) | object type << 20 | generation << 24,
- * so a stale handle never aliases a reused slot. One recursive lock serialises GDI.
+ * GDI handles follow Windows' 32-bit layout: index (16 bits) | ExtType (7 bits) << 16 |
+ * StockFlag << 23 | Generation (7 bits) << 24, mirrored in PEB->GdiSharedHandleTable.
+ * One recursive lock serialises GDI.
  */
 #include "gdi_internal.h"
+#include <unistd.h>
 
 /* ------------------------------------------------------------------ handles */
 
 static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 void gdi_lock(void) { pthread_mutex_lock(&lock); }
 void gdi_unlock(void) { pthread_mutex_unlock(&lock); }
+
+/* Windows GDI_HANDLE_ENTRY (PEB->GdiSharedHandleTable->Handles[0x10000]): 24 bytes on x64 and i386 */
+struct gdi_handle_entry_ {
+    alignas(8) uint64_t Object;
+    uint16_t ProcessId;
+    uint16_t LockCount;   /* bit 0 = Lock, bits 1..15 = Count */
+    uint16_t Unique;      /* bits 0..6 = ExtType, bit 7 = StockFlag, bits 8..15 = Generation */
+    uint8_t  Type;
+    uint8_t  Flags;
+    alignas(8) uint64_t UserPointer;
+};
+static_assert(sizeof(gdi_handle_entry_) == 24 &&
+              offsetof(gdi_handle_entry_, ProcessId) == 8 &&
+              offsetof(gdi_handle_entry_, Unique) == 12 &&
+              offsetof(gdi_handle_entry_, Type) == 14 &&
+              offsetof(gdi_handle_entry_, UserPointer) == 16, "GDI_HANDLE_ENTRY layout");
+
+static constexpr uint32_t GDI_MAX_HANDLES = 0x10000u;
+static gdi_handle_entry_ *gdi_shared_entries;
+static pthread_once_t gdi_shared_once = PTHREAD_ONCE_INIT;
+
+static void init_gdi_shared_table(void)
+{
+    void *p = tt_vm_mmap_user((size_t)GDI_MAX_HANDLES * sizeof(gdi_handle_entry_),
+                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p && p != MAP_FAILED) gdi_shared_entries = (gdi_handle_entry_ *)p;
+}
+extern "C" void *tt_gdi_shared_table_init(void)
+{
+    pthread_once(&gdi_shared_once, init_gdi_shared_table);
+    return gdi_shared_entries;
+}
+
+static uint8_t ntgdi_ext_type(int type)
+{
+    switch (type) {
+    case G_DC:          return 0x01; /* NTGDI_OBJ_DC */
+    case G_MEMDC:       return 0x01; /* NTGDI_OBJ_DC (native Windows uses DC for memory DCs) */
+    case G_ENHMETADC:   return 0x21; /* NTGDI_OBJ_ENHMETADC */
+    case G_REGION:      return 0x04; /* NTGDI_OBJ_REGION */
+    case G_METAFILE:    return 0x26; /* NTGDI_OBJ_METAFILE */
+    case G_ENHMETAFILE: return 0x46; /* NTGDI_OBJ_ENHMETAFILE */
+    case G_METADC:      return 0x66; /* NTGDI_OBJ_METADC */
+    case G_PAL:         return 0x08; /* NTGDI_OBJ_PAL */
+    case G_BITMAP:      return 0x09; /* NTGDI_OBJ_BITMAP */
+    case G_FONT:        return 0x0a; /* NTGDI_OBJ_FONT */
+    case G_BRUSH:       return 0x10; /* NTGDI_OBJ_BRUSH */
+    case G_PEN:         return 0x30; /* NTGDI_OBJ_PEN */
+    case G_EXTPEN:      return 0x50; /* NTGDI_OBJ_EXTPEN */
+    default:            return 0x01;
+    }
+}
 
 std::vector<gdi_obj *> tt_gdi::table(1);   /* slot 0 unused */
 static std::vector<uint8_t> gens(1);
@@ -36,11 +90,24 @@ HGDIOBJ gdi_add(gdi_obj *o)
     gdi_guard g;
     uint32_t i;
     if (!free_slots.empty()) { i = free_slots.back(); free_slots.pop_back(); }
-    else { i = (uint32_t)table.size(); if (i >= (1u << 20)) return nullptr; table.push_back(nullptr); gens.push_back(0); }
+    else { i = (uint32_t)table.size(); if (i >= GDI_MAX_HANDLES) return nullptr; table.push_back(nullptr); gens.push_back(0); }
     table[i] = o;
     if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
     gens[i] = (uint8_t)((gens[i] + 1) & 0x7F);
-    o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)gens[i] << 24) | ((uint32_t)(o->type & 0xF) << 20) | i);
+    if (!gens[i]) gens[i] = 1;
+    uint8_t ext = ntgdi_ext_type(o->type);
+    uint16_t unique = (uint16_t)(((uint16_t)gens[i] << 8) | (o->stock ? 0x80u : 0u) | ext);
+    o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
+    if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
+        gdi_handle_entry_ &e = shared[i];
+        e.Object = (uint64_t)(uintptr_t)o;
+        e.ProcessId = o->stock ? 0 : (uint16_t)getpid();
+        e.LockCount = 0;
+        e.Unique = unique;
+        e.Type = (uint8_t)(ext & 0x1Fu);
+        e.Flags = 0;
+        e.UserPointer = 0;
+    }
     return o->handle;
 }
 static bool type_matches(int want, int have)
@@ -52,8 +119,8 @@ static bool type_matches(int want, int have)
 }
 gdi_obj *gdi_get(HGDIOBJ h, int type)
 {
-    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFF;
-    if ((uint64_t)(uintptr_t)h >> 32 && (uint64_t)(uintptr_t)h >> 32 != 0xFFFFFFFF) return nullptr;
+    /* Windows GDI handles are 32-bit values; upper 32 bits on x64 are ignored (Wine gdi32:gdiobj). */
+    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
     gdi_guard g;
     if (!i || i >= table.size() || !table[i] || table[i]->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
     return type_matches(type, table[i]->type) ? table[i] : nullptr;
@@ -61,7 +128,7 @@ gdi_obj *gdi_get(HGDIOBJ h, int type)
 gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
 void tt_gdi::destroy(gdi_obj *o)
 {
-    uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFF;
+    uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
     if (i < table.size() && table[i] == o) { table[i] = nullptr; free_slots.push_back(i); }
     if (o->type == G_FONT) gdi_font_destroy(static_cast<gdi_font *>(o));
     if (o->type == G_BITMAP) {
@@ -118,12 +185,13 @@ static gdi_brush *new_brush(int style, COLORREF c, int hatch) { gdi_brush *b = n
 static gdi_pen *new_pen(int style, int width, COLORREF c) { gdi_pen *p = new gdi_pen(); p->type = G_PEN; p->style = style; p->width = width; p->color = c; return p; }
 static void init_stock()
 {
+    auto add_stock = [](gdi_obj *o) { o->stock = true; return gdi_add(o); };
     static const COLORREF brushes[5] = { 0xFFFFFF, 0xC0C0C0, 0x808080, 0x404040, 0 };
-    for (int i = 0; i < 5; i++) stock[i] = gdi_add(new_brush(0, brushes[i], 0));
-    stock[5] = gdi_add(new_brush(1 /* BS_NULL */, 0, 0));
-    stock[6] = gdi_add(new_pen(0, 0, 0xFFFFFF));
-    stock[7] = gdi_add(new_pen(0, 0, 0));
-    stock[8] = gdi_add(new_pen(5 /* PS_NULL */, 1, 0));
+    for (int i = 0; i < 5; i++) stock[i] = add_stock(new_brush(0, brushes[i], 0));
+    stock[5] = add_stock(new_brush(1 /* BS_NULL */, 0, 0));
+    stock[6] = add_stock(new_pen(0, 0, 0xFFFFFF));
+    stock[7] = add_stock(new_pen(0, 0, 0));
+    stock[8] = add_stock(new_pen(5 /* PS_NULL */, 1, 0));
     for (int i = 10; i <= 17; i++) {
         if (i == 15) continue;
         gdi_font *f = new gdi_font(); f->type = G_FONT;
@@ -132,18 +200,17 @@ static void init_stock()
         f->lf.lfCharSet = i == 10 ? 255 /* OEM */ : 0; f->lf.lfPitchAndFamily = fixed ? 0x31 : 0x22;
         const char16_t *face = i == 17 ? u"MS Shell Dlg" : fixed ? u"Courier" : i == 12 ? u"MS Sans Serif" : u"System";
         for (int k = 0; face[k] && k < 31; k++) f->lf.lfFaceName[k] = face[k];
-        stock[i] = gdi_add(f);
+        stock[i] = add_stock(f);
     }
     gdi_palette *p = new gdi_palette(); p->type = G_PAL;
     static const uint32_t sys20[20] = { 0x000000, 0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0xC0C0C0, 0xC0DCC0, 0xF0CAA6,
                                          0xF0FBFF, 0xA4A0A0, 0x808080, 0x0000FF, 0x00FF00, 0x00FFFF, 0xFF0000, 0xFF00FF, 0xFFFF00, 0xFFFFFF };
     p->entries.assign(sys20, sys20 + 20);
-    stock[15] = gdi_add(p);
-    stock[18] = gdi_add(new_brush(0, 0xFFFFFF, 0));   /* DC_BRUSH: the DC's colour */
-    stock[19] = gdi_add(new_pen(0, 0, 0));             /* DC_PEN */
+    stock[15] = add_stock(p);
+    stock[18] = add_stock(new_brush(0, 0xFFFFFF, 0));   /* DC_BRUSH: the DC's colour */
+    stock[19] = add_stock(new_pen(0, 0, 0));             /* DC_PEN */
     default_bitmap = new_bitmap(1, 1, 1);
-    stock[21] = gdi_add(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
-    for (HGDIOBJ h : stock) if (h) table[(uint32_t)(uintptr_t)h & 0xFFFFF]->stock = true;
+    stock[21] = add_stock(default_bitmap);               /* the 1x1 monochrome bitmap of a new memory DC */
 }
 void tt_gdi::ensure_stock() { pthread_once(&stock_once, init_stock); }
 static WINAPI HGDIOBJ tt_GetStockObject(int i) { ensure_stock(); return i >= 0 && i < 22 ? stock[i] : nullptr; }

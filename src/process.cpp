@@ -293,6 +293,7 @@ static void set_gs(void *teb)
 #endif
 
 extern "C" void tt_crt_ioinfo_init(void);
+extern "C" void *tt_gdi_shared_table_init(void);
 static void peb_init(void)
 {
     tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
@@ -311,6 +312,7 @@ static void peb_init(void)
     *(void **)(tt_peb + PEB_TlsExpansionBitmap) = &bm[1];
     tt_loader_publish_lock();
     tt_apiset_map_init();
+    *(void **)(tt_peb + PEB_GdiSharedHandleTable) = tt_gdi_shared_table_init();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = tt_get_process_heap();
     tt_crt_ioinfo_init();   /* block0 on the <8 TB process heap before tt_crt_inherit_fds */
     DWORD pp_err = 0;
