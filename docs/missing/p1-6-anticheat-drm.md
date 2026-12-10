@@ -49,7 +49,7 @@ Nothing missing by this count.
 
 **Neither documented nor implemented in Wine (internal, legacy) (1)**
 
-- [ ] `NtUmsThreadYield` · ntdll · **missing** → [src/ntdll.cpp](https://github.com/WhitePeace36/Titania/blob/be3ccd73/src/ntdll.cpp) · system call · Wine: not implemented · [search docs](https://learn.microsoft.com/en-us/search/?terms=NtUmsThreadYield)
+- [x] `NtUmsThreadYield` · ntdll · **missing** → [src/ntdll.cpp](https://github.com/WhitePeace36/Titania/blob/be3ccd73/src/ntdll.cpp) · system call · Wine: not implemented · [search docs](https://learn.microsoft.com/en-us/search/?terms=NtUmsThreadYield)
 
 ## Event Tracing for Windows (ETW) and performance counters
 

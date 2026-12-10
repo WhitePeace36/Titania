@@ -441,5 +441,4 @@ Titania: [src/ntdll.cpp](https://github.com/WhitePeace36/Titania/blob/be3ccd73/s
 
 **Neither documented nor implemented in Wine (internal, legacy) (1)**
 
-- [ ] `ZwGetPlugPlayEvent` · ntdll · **missing** → [src/ntdll.cpp](https://github.com/WhitePeace36/Titania/blob/be3ccd73/src/ntdll.cpp) · Wine: not implemented · [search docs](https://learn.microsoft.com/en-us/search/?terms=ZwGetPlugPlayEvent)
 

@@ -19133,7 +19133,6 @@ Items that were ticked or listed earlier and that the measurement now finds impl
 - [x] `NtDeleteWnfStateData` · ntdll · ✅ verified on fd79022b
 - [x] `NtDeleteWnfStateName` · ntdll · ✅ verified on fd79022b
 - [x] `NtGetCompleteWnfStateSubscription` · ntdll · ✅ verified on fd79022b
-- [x] `NtGetPlugPlayEvent` · ntdll · ✅ verified on fd79022b
 - [x] `NtNotifyChangeSession` · ntdll · ✅ verified on fd79022b
 - [x] `NtOpenSession` · ntdll · ✅ verified on fd79022b
 - [x] `NtQueryDirectoryFileEx` · ntdll · ✅ verified on fd79022b
