@@ -96,6 +96,7 @@ namespace msx {
 #define MSX_GUID(name, a, b, c, ...) static const GUID name = { a, b, c, { __VA_ARGS__ } }
 MSX_GUID(IID_IUnknown_, 0x00000000, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
 MSX_GUID(IID_IDispatch_, 0x00020400, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
+MSX_GUID(IID_IEnumVARIANT_, 0x00020404, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
 MSX_GUID(IID_IStream_, 0x0000000c, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
 MSX_GUID(IID_ISequentialStream_, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
 MSX_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
@@ -1591,13 +1592,45 @@ static xmlNodePtr unwrap_locked(IXMLDOMNode *n)
 }
 
 /* ---- node lists (live children or a static set) and the attribute map ---- */
+struct IEnumVARIANT_ : IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) = 0;
+};
+struct NodeList;
+struct NodeListEnum final : IEnumVARIANT_ {
+    LONG refs = 1;
+    NodeList *owner = nullptr;
+    IUnknown *outer = nullptr;   /* non-null when cached for QI(IID_IEnumVARIANT); null for _newEnum */
+    LONG idx = 0;
+    NodeListEnum(NodeList *o, IUnknown *out_unk);
+    ~NodeListEnum();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override;
+    HRESULT WINAPI Skip(ULONG celt) override;
+    HRESULT WINAPI Reset() override { LOCK; idx = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override;
+};
 struct NodeList final : IXMLDOMSelection {
     LONG refs = 1; Document *doc = nullptr; NodeImpl<IXMLDOMNode> *owner = nullptr; std::vector<IXMLDOMNode *> items; bool live; LONG pos = 0;
     bool live_started = false; xmlNodePtr live_next = nullptr;
+    NodeListEnum *qi_enum = nullptr;
     MsxCollDispExTearOff<NodeList> dispex_to{ this };
     explicit NodeList(Document *d) : doc(d), live(false) { d->AddRef(); }
     explicit NodeList(NodeImpl<IXMLDOMNode> *o) : owner(o), live(true) { o->AddRef(); }
-    ~NodeList() { for (auto *i : items) i->Release(); if (owner) owner->Release(); if (doc) doc->Release(); }
+    ~NodeList()
+    {
+        if (qi_enum) {
+            { LOCK; qi_enum->owner = nullptr; qi_enum->outer = nullptr; }
+            qi_enum->Release();
+        }
+        for (auto *i : items) i->Release();
+        if (owner) owner->Release();
+        if (doc) doc->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -1607,6 +1640,16 @@ struct NodeList final : IXMLDOMSelection {
         GUID g{}; memcpy(&g, piid, sizeof(GUID));
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NodeList) || same(g, IID_Selection)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_IEnumVARIANT_)) {
+            LOCK;
+            if (!qi_enum) {
+                qi_enum = new (std::nothrow) NodeListEnum(this, static_cast<IUnknown *>(this));
+                if (!qi_enum) return E_OUTOFMEMORY;
+            }
+            qi_enum->AddRef();
+            *out = static_cast<IEnumVARIANT_ *>(qi_enum);
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -1651,7 +1694,14 @@ struct NodeList final : IXMLDOMSelection {
         return *out ? S_OK : S_FALSE;
     }
     HRESULT WINAPI reset() override { LOCK; pos = 0; live_started = false; live_next = nullptr; return S_OK; }
-    HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI get__newEnum(IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+        auto *e = new (std::nothrow) NodeListEnum(this, nullptr);
+        if (!e) { *out = NULL; return E_OUTOFMEMORY; }
+        *out = static_cast<IUnknown *>(e);
+        return S_OK;
+    }
     HRESULT WINAPI get_expr(BSTR *out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI put_expr(BSTR) override { return E_NOTIMPL; }
     HRESULT WINAPI get_context(IXMLDOMNode **out) override { if (out) *out = NULL; return E_NOTIMPL; }
@@ -1685,6 +1735,68 @@ struct NodeList final : IXMLDOMSelection {
     HRESULT WINAPI getProperty(BSTR, VARIANT *v) override { if (v) tt_VariantInit(v); return E_NOTIMPL; }
     HRESULT WINAPI setProperty(BSTR, VARIANT) override { return E_NOTIMPL; }
 };
+NodeListEnum::NodeListEnum(NodeList *o, IUnknown *out_unk) : owner(o), outer(out_unk)
+{
+    if (owner && !outer) owner->AddRef();
+}
+NodeListEnum::~NodeListEnum()
+{
+    if (owner && !outer) owner->Release();
+}
+HRESULT WINAPI NodeListEnum::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = NULL;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    GUID g{}; memcpy(&g, piid, sizeof(GUID));
+    if (same(g, IID_IEnumVARIANT_)) { AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK; }
+    IUnknown *u = nullptr;
+    { LOCK; u = outer; if (u) u->AddRef(); }
+    if (u) { HRESULT hr = u->QueryInterface(g, out); u->Release(); return hr; }
+    if (same(g, IID_IUnknown_)) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
+    return E_NOINTERFACE;
+}
+HRESULT WINAPI NodeListEnum::Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched)
+{
+    if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+    if (pCeltFetched) *pCeltFetched = 0;
+    if (celt > 0 && (celt > SIZE_MAX / sizeof(VARIANT) || !rgVar || !tt_mem_writable(rgVar, (size_t)celt * sizeof(VARIANT)))) return E_POINTER;
+    if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
+    LOCK;
+    ULONG got = 0;
+    while (got < celt) {
+        IXMLDOMNode *n = owner ? owner->at(idx) : NULL;
+        if (!n) break;
+        idx++;
+        tt_VariantInit(&rgVar[got]);
+        rgVar[got].vt = VT_DISPATCH;
+        rgVar[got].pdispVal = n;
+        got++;
+    }
+    if (pCeltFetched) *pCeltFetched = got;
+    return got == celt ? S_OK : S_FALSE;
+}
+HRESULT WINAPI NodeListEnum::Skip(ULONG celt)
+{
+    LOCK;
+    LONG total = owner ? owner->count() : 0;
+    if ((uint64_t)idx + celt > (uint64_t)total) { idx = total; return S_FALSE; }
+    idx += (LONG)celt;
+    return S_OK;
+}
+HRESULT WINAPI NodeListEnum::Clone(IEnumVARIANT_ **ppEnum)
+{
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+    *ppEnum = NULL;
+    LOCK;
+    if (!owner) return (HRESULT)0x8000FFFF;
+    auto *c = new (std::nothrow) NodeListEnum(owner, nullptr);
+    if (!c) return E_OUTOFMEMORY;
+    c->idx = idx;
+    *ppEnum = c;
+    return S_OK;
+}
 IXMLDOMNodeList *static_list(const std::vector<xmlNodePtr> &nodes, Document *doc)
 {
     NodeList *l = new NodeList(doc);

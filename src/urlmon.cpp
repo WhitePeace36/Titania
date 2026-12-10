@@ -1302,13 +1302,20 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
     bool canon = (dwFlags & Uri_CREATE_NO_CANONICALIZE_) == 0;
     bool encode_forbidden = canon && (dwFlags & Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_) == 0;
 
-    /* Trim leading/trailing ASCII whitespace unless disabled */
+    /* Trim leading/trailing ASCII whitespace and strip embedded HT/CR/LF unless disabled */
     size_t b = 0, e = input.size();
+    std::u16string s;
     if ((dwFlags & Uri_CREATE_NO_PRE_PROCESS_HTML_URI_) == 0) {
         while (b < e && (input[b] == ' ' || input[b] == '\t' || input[b] == '\r' || input[b] == '\n')) b++;
         while (e > b && (input[e - 1] == ' ' || input[e - 1] == '\t' || input[e - 1] == '\r' || input[e - 1] == '\n')) e--;
+        s.reserve(e - b);
+        for (size_t i = b; i < e; i++) {
+            char16_t ch = input[i];
+            if (ch != '\t' && ch != '\r' && ch != '\n') s.push_back(ch);
+        }
+    } else {
+        s = input.substr(b, e - b);
     }
-    std::u16string s = input.substr(b, e - b);
     u.set_str(Uri_PROPERTY_RAW_URI_, s);
 
     if (s.empty()) {

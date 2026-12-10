@@ -122,6 +122,7 @@ constexpr HRESULT DPERR_INVALIDOBJECT_     = make_hr(1, 0x877, 130);
 constexpr HRESULT DPERR_INVALIDPLAYER_     = make_hr(1, 0x877, 150);
 constexpr HRESULT DPERR_INVALIDGROUP_      = make_hr(1, 0x877, 155);
 constexpr HRESULT DPERR_NOMESSAGES_        = make_hr(1, 0x877, 190);
+constexpr HRESULT DPERR_NOSESSIONS_        = make_hr(1, 0x877, 220);
 constexpr HRESULT DPERR_UNAVAILABLE_       = make_hr(1, 0x877, 250);
 constexpr HRESULT DPERR_UNINITIALIZED_     = make_hr(1, 0x877, 320);
 constexpr HRESULT DPERR_NOTLOBBIED_        = make_hr(1, 0x877, 1070);
@@ -1695,12 +1696,15 @@ static HRESULT WINAPI dp4_Initialize(DP4Obj *s, const GUID *guid)
     }
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_Open(DP4Obj *s, const void *desc, DWORD)
+static HRESULT WINAPI dp4_Open(DP4Obj *s, const void *desc, DWORD flags)
 {
-    if (!desc || !tt_mem_readable(desc, 4)) return E_POINTER;
+    if (!desc || !tt_mem_readable(desc, 4)) return E_INVALIDARG;
     DWORD sz = 0; memcpy(&sz, desc, 4);
-    if (sz < 4 || sz > 4096 || !tt_mem_readable(desc, sz)) return E_INVALIDARG;
+    if (sz != sizeof(DPSESSIONDESC2_) || !tt_mem_readable(desc, sz)) return E_INVALIDARG;
     std::lock_guard<std::mutex> l(s->mtx);
+    if (!s->initialized) return DPERR_UNINITIALIZED_;
+    if ((flags & 1u /* DPOPEN_JOIN */) && !(flags & 2u /* DPOPEN_CREATE */) && !s->session_open)
+        return DPERR_NOSESSIONS_;
     s->session_desc.assign((const BYTE *)desc, (const BYTE *)desc + sz);
     s->session_open = true;
     return DP_OK_;
@@ -1968,7 +1972,18 @@ static HRESULT WINAPI dp1_GetPlayerName(void *p, DWORD id, char *, DWORD *pf, ch
     return dp4_GetPlayerName(dp4_from_dp1(p), id, nullptr, nullptr);
 }
 static HRESULT WINAPI dp1_Initialize(void *p, const GUID *g) { return dp4_Initialize(dp4_from_dp1(p), g); }
-static HRESULT WINAPI dp1_Open(void *p, const void *d) { return dp4_Open(dp4_from_dp1(p), d, 0); }
+static HRESULT WINAPI dp1_Open(void *p, const void *d)
+{
+    DP4Obj *s = dp4_from_dp1(p);
+    if (!d || !tt_mem_readable(d, 4)) return E_INVALIDARG;
+    DWORD sz = 0; memcpy(&sz, d, 4);
+    if (sz < 4 || sz > 4096 || !tt_mem_readable(d, sz)) return E_INVALIDARG;
+    std::lock_guard<std::mutex> l(s->mtx);
+    if (!s->initialized) return DPERR_UNINITIALIZED_;
+    s->session_desc.assign((const BYTE *)d, (const BYTE *)d + sz);
+    s->session_open = true;
+    return DP_OK_;
+}
 static HRESULT WINAPI dp1_Receive(void *p, DWORD *fr, DWORD *to, DWORD f, void *b, DWORD *s) { return dp4_Receive(dp4_from_dp1(p), fr, to, f, b, s); }
 static HRESULT WINAPI dp1_SaveSession(void *, char *) { return E_NOTIMPL; }
 static HRESULT WINAPI dp1_Send(void *p, DWORD fr, DWORD to, DWORD f, void *b, DWORD s) { return dp4_Send(dp4_from_dp1(p), fr, to, f, b, s); }

@@ -9097,10 +9097,127 @@ public:
     }
 };
 
+struct ScriptProcInfo {
+    std::u16string name;
+    LONG num_args = 0;
+    bool has_ret = true;
+};
+
+struct ScriptProcStore {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<ScriptProcInfo> procs;
+    ~ScriptProcStore() { pthread_mutex_destroy(&mu); }
+    void clear() { pthread_mutex_lock(&mu); procs.clear(); pthread_mutex_unlock(&mu); }
+    void add_from_code(const std::u16string &code)
+    {
+        auto is_id_start = [](char16_t c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+        };
+        auto is_id_char = [&](char16_t c) { return is_id_start(c) || (c >= '0' && c <= '9'); };
+        auto is_ws = [](char16_t c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+        std::vector<ScriptProcInfo> found;
+        const size_t n = code.size();
+        for (size_t i = 0; i < n; ) {
+            char16_t ch = code[i];
+            if (ch == '"' || ch == '\'') {
+                if (ch == '\'') {
+                    /* VBScript line comment or JS single-quoted string: advance to newline or matching quote */
+                    size_t j = i + 1;
+                    while (j < n && code[j] != '\n' && code[j] != '\'') {
+                        if (code[j] == '\\' && j + 1 < n) j++;
+                        j++;
+                    }
+                    i = (j < n) ? j + 1 : n;
+                } else {
+                    size_t j = i + 1;
+                    while (j < n && code[j] != '"') {
+                        if (code[j] == '\\' && j + 1 < n) j++;
+                        j++;
+                    }
+                    i = (j < n) ? j + 1 : n;
+                }
+                continue;
+            }
+            if (ch == '/' && i + 1 < n && code[i + 1] == '/') {
+                while (i < n && code[i] != '\n') i++;
+                continue;
+            }
+            if (ch == '/' && i + 1 < n && code[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) i++;
+                i = (i + 1 < n) ? i + 2 : n;
+                continue;
+            }
+            if (!is_id_start(ch)) { i++; continue; }
+            size_t tok_s = i;
+            while (i < n && is_id_char(code[i])) i++;
+            std::u16string kw = code.substr(tok_s, i - tok_s);
+            bool is_fn = ascii_ieq_cstr(kw, "function");
+            bool is_sub = !is_fn && ascii_ieq_cstr(kw, "sub");
+            if (!is_fn && !is_sub) continue;
+            /* Skip "End Function" / "End Sub" / "Exit Function" / "Exit Sub" */
+            size_t p = tok_s;
+            while (p > 0 && (code[p - 1] == ' ' || code[p - 1] == '\t')) p--;
+            if (p > 0 && is_id_char(code[p - 1])) {
+                size_t pe = p;
+                while (p > 0 && is_id_char(code[p - 1])) p--;
+                std::u16string prev = code.substr(p, pe - p);
+                if (ascii_ieq_cstr(prev, "end") || ascii_ieq_cstr(prev, "exit")) continue;
+            }
+            size_t j = i;
+            while (j < n && is_ws(code[j])) j++;
+            if (j >= n || !is_id_start(code[j])) continue;
+            size_t nm_s = j;
+            while (j < n && is_id_char(code[j])) j++;
+            std::u16string nm = code.substr(nm_s, j - nm_s);
+            while (j < n && is_ws(code[j])) j++;
+            LONG nargs = 0;
+            if (j < n && code[j] == '(') {
+                j++;
+                size_t ps = j;
+                while (j < n && code[j] != ')' && code[j] != '\n') j++;
+                if (j < n && code[j] == ')') {
+                    bool any_tok = false;
+                    for (size_t k = ps; k < j; k++) {
+                        if (code[k] == ',') { if (any_tok) { nargs++; any_tok = false; } }
+                        else if (!is_ws(code[k])) any_tok = true;
+                    }
+                    if (any_tok) nargs++;
+                    j++;
+                }
+            }
+            found.push_back({ std::move(nm), nargs, is_fn });
+            i = j;
+        }
+        if (found.empty()) return;
+        pthread_mutex_lock(&mu);
+        for (auto &f : found) {
+            bool updated = false;
+            for (auto &ex : procs) {
+                if (ex.name.size() == f.name.size()) {
+                    bool eq = true;
+                    for (size_t k = 0; k < ex.name.size(); k++) {
+                        char16_t a = ex.name[k], b = f.name[k];
+                        if (a >= 'A' && a <= 'Z') a += 32;
+                        if (b >= 'A' && b <= 'Z') b += 32;
+                        if (a != b) { eq = false; break; }
+                    }
+                    if (eq) { ex = std::move(f); updated = true; break; }
+                }
+            }
+            if (!updated) procs.push_back(std::move(f));
+        }
+        pthread_mutex_unlock(&mu);
+    }
+};
+
 class ScriptProcedureCollectionObj final : public IScriptProcedureCollection_ {
     LONG refs_ = 1;
+    std::shared_ptr<ScriptProcStore> store_;
     ~ScriptProcedureCollectionObj() = default;
 public:
+    explicit ScriptProcedureCollectionObj(std::shared_ptr<ScriptProcStore> st = nullptr)
+        : store_(std::move(st)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -9124,22 +9241,108 @@ public:
     HRESULT WINAPI get__NewEnum(IUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        std::vector<VARIANT> empty;
-        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(empty));
-        if (!en) { *pp = nullptr; return E_OUTOFMEMORY; }
+        std::vector<ScriptProcInfo> snap;
+        if (store_) {
+            pthread_mutex_lock(&store_->mu);
+            snap = store_->procs;
+            pthread_mutex_unlock(&store_->mu);
+        }
+        std::vector<VARIANT> items;
+        items.reserve(snap.size());
+        for (const auto &p : snap) {
+            auto *po = new (std::nothrow) ScriptProcedureObj(p.name, p.num_args, p.has_ret);
+            if (!po) {
+                for (auto &v : items) tt_VariantClear(&v);
+                *pp = nullptr;
+                return E_OUTOFMEMORY;
+            }
+            VARIANT v; tt_VariantInit(&v);
+            v.vt = VT_DISPATCH; v.pdispVal = po;
+            items.push_back(v);
+        }
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(items));
+        if (!en) {
+            for (auto &v : items) tt_VariantClear(&v);
+            *pp = nullptr;
+            return E_OUTOFMEMORY;
+        }
         *pp = en;
         return S_OK;
     }
-    HRESULT WINAPI get_Item(VARIANT, IScriptProcedure_ **pp) override
+    HRESULT WINAPI get_Item(VARIANT Index, IScriptProcedure_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        return DISP_E_BADINDEX;
+        constexpr HRESULT CTL_E_SUBSCRIPT_ = (HRESULT)0x800A0009;
+        if (!store_) return CTL_E_SUBSCRIPT_;
+        VARTYPE vt = Index.vt;
+        bool is_name = false;
+        std::u16string nm;
+        LONG idx = 0;
+        if (vt == VT_BSTR) {
+            if (!safe_read_wstr(Index.bstrVal, &nm, false)) return E_INVALIDARG;
+            is_name = true;
+        } else if (vt == (VT_BSTR | VT_BYREF)) {
+            if (!Index.pbstrVal || !tt_mem_readable(Index.pbstrVal, sizeof(BSTR))) return E_INVALIDARG;
+            BSTR b = nullptr; memcpy(&b, Index.pbstrVal, sizeof(BSTR));
+            if (!safe_read_wstr(b, &nm, false)) return E_INVALIDARG;
+            is_name = true;
+        } else {
+            double dv = 0.0;
+            bool ok = false;
+            switch (vt) {
+            case VT_I4:   dv = (double)Index.lVal; ok = true; break;
+            case VT_I2:   dv = (double)Index.iVal; ok = true; break;
+            case VT_UI4:  dv = (double)Index.ulVal; ok = true; break;
+            case VT_UI2:  dv = (double)Index.uiVal; ok = true; break;
+            case VT_I1:   dv = (double)Index.cVal; ok = true; break;
+            case VT_UI1:  dv = (double)Index.bVal; ok = true; break;
+            case VT_INT:  dv = (double)Index.intVal; ok = true; break;
+            case VT_UINT: dv = (double)Index.uintVal; ok = true; break;
+            case VT_R4:   dv = (double)Index.fltVal; ok = true; break;
+            case VT_R8:   dv = Index.dblVal; ok = true; break;
+            default: break;
+            }
+            if (!ok || !__builtin_isfinite(dv) || dv < 1.0 || dv > (double)INT32_MAX) return CTL_E_SUBSCRIPT_;
+            idx = (LONG)dv;
+        }
+        ScriptProcInfo hit{};
+        bool found = false;
+        pthread_mutex_lock(&store_->mu);
+        if (is_name) {
+            for (const auto &p : store_->procs) {
+                if (p.name.size() == nm.size()) {
+                    bool eq = true;
+                    for (size_t k = 0; k < nm.size(); k++) {
+                        char16_t a = p.name[k], b = nm[k];
+                        if (a >= 'A' && a <= 'Z') a += 32;
+                        if (b >= 'A' && b <= 'Z') b += 32;
+                        if (a != b) { eq = false; break; }
+                    }
+                    if (eq) { hit = p; found = true; break; }
+                }
+            }
+        } else if (idx >= 1 && (size_t)idx <= store_->procs.size()) {
+            hit = store_->procs[(size_t)(idx - 1)];
+            found = true;
+        }
+        pthread_mutex_unlock(&store_->mu);
+        if (!found) return CTL_E_SUBSCRIPT_;
+        auto *po = new (std::nothrow) ScriptProcedureObj(hit.name, hit.num_args, hit.has_ret);
+        if (!po) return E_OUTOFMEMORY;
+        *pp = po;
+        return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!plCount || !tt_mem_writable(plCount, sizeof(LONG))) return E_POINTER;
-        *plCount = 0;
+        LONG cnt = 0;
+        if (store_) {
+            pthread_mutex_lock(&store_->mu);
+            cnt = (LONG)store_->procs.size();
+            pthread_mutex_unlock(&store_->mu);
+        }
+        *plCount = cnt;
         return S_OK;
     }
 };
@@ -9150,6 +9353,7 @@ struct ScriptHostState {
     GuestRef<IActiveScript_> *engine = nullptr;
     GuestRef<IActiveScriptParse_> *parse = nullptr;
     std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> items;
+    std::shared_ptr<ScriptProcStore> global_procs = std::make_shared<ScriptProcStore>();
 
     void addref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     void release()
@@ -9262,10 +9466,15 @@ class ScriptModuleObj final : public IScriptModule_ {
     LONG refs_ = 1;
     std::u16string name_;
     ScriptHostState *host_ = nullptr;
+    std::shared_ptr<ScriptProcStore> procs_;
     ~ScriptModuleObj() { if (host_) host_->release(); }
 public:
     explicit ScriptModuleObj(std::u16string nm = u"Global", ScriptHostState *host = nullptr)
-        : name_(std::move(nm)), host_(host) { if (host_) host_->addref(); }
+        : name_(std::move(nm)), host_(host),
+          procs_((host && ascii_ieq_cstr(name_, "Global")) ? host->global_procs : std::make_shared<ScriptProcStore>())
+    {
+        if (host_) host_->addref();
+    }
     const std::u16string &name() const { return name_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9322,7 +9531,7 @@ public:
     HRESULT WINAPI get_Procedures(IScriptProcedureCollection_ **ppdispProcedures) override
     {
         if (!ppdispProcedures || !tt_mem_writable(ppdispProcedures, sizeof(void *))) return E_POINTER;
-        auto *col = new (std::nothrow) ScriptProcedureCollectionObj();
+        auto *col = new (std::nothrow) ScriptProcedureCollectionObj(procs_);
         if (!col) { *ppdispProcedures = nullptr; return E_OUTOFMEMORY; }
         *ppdispProcedures = col;
         return S_OK;
@@ -9340,9 +9549,11 @@ public:
                                                   nullptr, nullptr, 0, 0, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
                                                   nullptr, nullptr);
                 prs->Release();
+                if (SUCCEEDED(hr) && procs_) procs_->add_from_code(c);
                 return hr;
             }
         }
+        if (procs_) procs_->add_from_code(c);
         return S_OK;
     }
     HRESULT WINAPI Eval(BSTR Expression, VARIANT *pvarResult) override
@@ -10227,6 +10438,7 @@ class ScriptControlObj final : public IScriptControl_ {
         old_site = site_; site_ = nullptr;
         language_.clear();
         pthread_mutex_unlock(&mu_);
+        if (host_ && host_->global_procs) host_->global_procs->clear();
         for (auto &kv : old_items) if (kv.second) kv.second->drop();
         if (old_hp) old_hp->drop();
         if (old_he) old_he->drop();
@@ -10486,7 +10698,7 @@ public:
         bool has_lang = !language_.empty();
         pthread_mutex_unlock(&mu_);
         if (!has_lang) return E_FAIL;
-        auto *col = new (std::nothrow) ScriptProcedureCollectionObj();
+        auto *col = new (std::nothrow) ScriptProcedureCollectionObj(host_ ? host_->global_procs : nullptr);
         if (!col) return E_OUTOFMEMORY;
         *pp = col;
         return S_OK;
@@ -10508,11 +10720,29 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI Reset() override { if (err_) err_->Clear(); return S_OK; }
+    HRESULT WINAPI Reset() override
+    {
+        if (err_) err_->Clear();
+        if (host_ && host_->global_procs) host_->global_procs->clear();
+        return S_OK;
+    }
     HRESULT WINAPI AddCode(BSTR Code) override
     {
         std::u16string c;
-        return safe_read_wstr(Code, &c, true) ? S_OK : E_INVALIDARG;
+        if (!safe_read_wstr(Code, &c, true)) return E_INVALIDARG;
+        if (host_) {
+            IActiveScriptParse_ *prs = host_->get_parse();
+            if (prs) {
+                HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(c.c_str()), nullptr,
+                                                  nullptr, nullptr, 0, 0, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
+                                                  nullptr, nullptr);
+                prs->Release();
+                if (SUCCEEDED(hr) && host_->global_procs) host_->global_procs->add_from_code(c);
+                return hr;
+            }
+            if (host_->global_procs) host_->global_procs->add_from_code(c);
+        }
+        return S_OK;
     }
     HRESULT WINAPI Eval(BSTR Expression, VARIANT *pvarResult) override
     {

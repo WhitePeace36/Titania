@@ -1175,7 +1175,7 @@ HRESULT WINAPI TypeInfoImpl::GetImplTypeFlags(UINT i, INT *out)
 HRESULT WINAPI TypeInfoImpl::GetRefTypeInfo(HREFTYPE h, ITypeInfo **out)
 {
     if (!out) return E_INVALIDARG;
-    if (h == (HREFTYPE)-1 && dual_disp()) { TypeInfoImpl *v = iface(); v->AddRef(); *out = v; return S_OK; }   /* (Windows) */
+    if ((h == (HREFTYPE)-1 || h == (HREFTYPE)-2) && dual_disp()) { TypeInfoImpl *v = iface(); v->AddRef(); *out = v; return S_OK; }   /* (Windows) */
     return lib->ref_info(h, out, 0);
 }
 HRESULT WINAPI TypeInfoImpl::CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out)

@@ -4259,20 +4259,23 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
     std::vector<void *> matched;
     const int max_depth = (fp.MaxDepth < 0) ? 32 : std::min(fp.MaxDepth, 32);
 
-    auto dfs = [&](auto &&self, void *cur, int depth) -> void {
-        if (matched.size() >= 256 || (fp.FindFirst && !matched.empty())) return;
+    auto dfs = [&](auto &&self, void *cur, int depth, int raw_depth, bool at_root) -> void {
+        if (matched.size() >= 256 || (fp.FindFirst && !matched.empty()) || raw_depth >= 64) return;
+        bool in_view = !cr.pViewCondition || eval_condition(cur, cr.pViewCondition, 0);
+        int cur_depth = at_root ? 0 : (in_view ? depth + 1 : depth);
+        if (cur_depth > max_depth) return;
         bool check_self = (cur != huianode) || !fp.ExcludeRoot;
-        if (check_self && (!cr.pViewCondition || eval_condition(cur, cr.pViewCondition, 0)) &&
+        if (check_self && in_view &&
             (!fp.pFindCondition || eval_condition(cur, fp.pFindCondition, 0))) {
             UiaNode *m = acquire_node(cur);
             if (m) matched.push_back(m);
             if (fp.FindFirst) return;
         }
-        if (depth >= max_depth) return;
+        if (cur_depth >= max_depth) return;
         void *ch = navigate_one_step(cur, Nav_FirstChild);
         int guard = 0;
         while (ch && guard++ < 256) {
-            self(self, ch, depth + 1);
+            self(self, ch, cur_depth, raw_depth + 1, false);
             if (fp.FindFirst && !matched.empty()) { tt_UiaNodeRelease(ch); return; }
             void *next = navigate_one_step(ch, Nav_NextSibling);
             tt_UiaNodeRelease(ch);
@@ -4304,14 +4307,14 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
         return has_id;
     };
 
-    dfs(dfs, huianode, 0);
+    dfs(dfs, huianode, 0, 0, true);
     /* Windows UiaFind quirk: if the starting fragment has no runtime ID,
      * UiaFind cannot detect the subtree boundary and walks NextSibling at depth 0. */
     if (!(fp.FindFirst && !matched.empty()) && !node_has_runtime_id(root)) {
         void *sib = navigate_one_step(huianode, Nav_NextSibling);
         int guard = 0;
         while (sib && guard++ < 256 && matched.size() < 256) {
-            dfs(dfs, sib, 0);
+            dfs(dfs, sib, 0, 0, true);
             if (fp.FindFirst && !matched.empty()) { tt_UiaNodeRelease(sib); sib = nullptr; break; }
             void *next = navigate_one_step(sib, Nav_NextSibling);
             tt_UiaNodeRelease(sib);

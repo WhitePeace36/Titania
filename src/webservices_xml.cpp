@@ -1590,7 +1590,7 @@ static bool read_bin_text_record(BYTE rec, const BYTE *buf, size_t len, size_t &
             return true;
         }
         case 0xB2: { if (pos + 8 > len) return false; uint64_t v; memcpy(&v, buf + pos, 8); pos += 8; store_u64(v); return true; }
-        case 0xB4: { if (pos + 1 > len) return false; store_bool(buf[pos++] ? TRUE : FALSE); return true; }
+        case 0xB4: { if (pos + 4 > len) return false; uint32_t v; memcpy(&v, buf + pos, 4); pos += 4; store_bool(v ? TRUE : FALSE); return true; }
         case 0xB6: case 0xB8: case 0xBA: {
             uint32_t n = 0;
             if (base == 0xB6) { if (pos + 1 > len) return false; n = buf[pos++]; }

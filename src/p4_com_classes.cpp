@@ -141,6 +141,7 @@ TT_GUID(IID__Connection_,              0x00000550, 0x0000, 0x0010, 0x80, 0x00, 0
 TT_GUID(IID_Command15_,                0x00000508, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
 TT_GUID(IID_Command25_,                0x0000054E, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
 TT_GUID(IID__Command_,                 0xB08400BD, 0xF9D1, 0x4D02, 0xB8, 0x56, 0x71, 0xD5, 0xDB, 0xA1, 0x23, 0xE9);
+TT_GUID(IID_ADOCommandConstruction_,   0x00000517, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
 TT_GUID(IID__Parameter_,               0x0000050C, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
 TT_GUID(IID__Record_,                  0x00000562, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
 TT_GUID(IID_Recordset15_,              0x0000050E, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x6D, 0x2E, 0xA4);
@@ -4783,10 +4784,37 @@ public:
     HRESULT WINAPI Cancel() override { return S_OK; }
 };
 
+struct ADOCommandConstruction_ : tt::IUnknown {
+    virtual HRESULT WINAPI get_OLEDBCommand(tt::IUnknown **ppOLEDBCommand) = 0;
+    virtual HRESULT WINAPI put_OLEDBCommand(tt::IUnknown *pOLEDBCommand) = 0;
+};
+
 class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
+    struct ConstructionTearOff final : ADOCommandConstruction_ {
+        ADOCommandObj *owner;
+        explicit ConstructionTearOff(ADOCommandObj *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI get_OLEDBCommand(tt::IUnknown **o) override {
+            if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+            pthread_mutex_lock(&owner->mu_); ComBox<IUnknown> b = owner->oledb_cmd_; pthread_mutex_unlock(&owner->mu_);
+            if (b && b->ptr) b->ptr->AddRef();
+            *o = b ? b->ptr : nullptr;
+            return S_OK;
+        }
+        HRESULT WINAPI put_OLEDBCommand(tt::IUnknown *p) override {
+            if (p && !probe_com_ptr(p)) return E_INVALIDARG;
+            if (p) p->AddRef();
+            ComBox<IUnknown> nb = adopt_com(p), old;
+            pthread_mutex_lock(&owner->mu_); old = std::move(owner->oledb_cmd_); owner->oledb_cmd_ = std::move(nb); pthread_mutex_unlock(&owner->mu_);
+            return S_OK;
+        }
+    };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<_Connection_> active_conn_;
     ComBox<IUnknown> cmd_stream_;
+    ComBox<IUnknown> oledb_cmd_;
     std::u16string text_;
     std::u16string name_;
     std::u16string dialect_;
@@ -4795,6 +4823,7 @@ class ADOCommandObj final : public tt::Com<ADOCommandObj, _Command_> {
     VARIANT_BOOL prepared_ = VARIANT_FALSE;
     VARIANT_BOOL named_params_ = VARIANT_FALSE;
     ComBox<ADOParametersObj> params_;
+    ConstructionTearOff construction_to_{ this };
 public:
     ~ADOCommandObj() { pthread_mutex_destroy(&mu_); }
 
@@ -4806,6 +4835,9 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__ADO_ ||
             *riid == IID_Command15_ || *riid == IID_Command25_ || *riid == IID__Command_) {
             AddRef(); *out = static_cast<_Command_ *>(this); return S_OK;
+        }
+        if (*riid == IID_ADOCommandConstruction_) {
+            AddRef(); *out = static_cast<ADOCommandConstruction_ *>(&construction_to_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -4936,7 +4968,11 @@ public:
         *o = static_cast<Parameters_ *>(cur->ptr);
         return S_OK;
     }
-    HRESULT WINAPI put_CommandType(LONG t) override { pthread_mutex_lock(&mu_); cmd_type_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_CommandType(LONG t) override
+    {
+        if (t != -1 && t != 1 && t != 2 && t != 4 && t != 8 && t != 256 && t != 512) return AD_ERR_INVALIDARG_;
+        pthread_mutex_lock(&mu_); cmd_type_ = t; pthread_mutex_unlock(&mu_); return S_OK;
+    }
     HRESULT WINAPI get_CommandType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = cmd_type_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_Name(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = name_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
     HRESULT WINAPI put_Name(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); name_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
