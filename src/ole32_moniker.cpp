@@ -266,7 +266,14 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
-        if (other && this->IsEqual(other) == S_OK) { this->AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
+        if (!other) return E_INVALIDARG;
+        if (this->IsEqual(other) == S_OK) { this->AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
+        if (sys_of(other) == MKSYS_GENERICCOMPOSITE) {
+            HRESULT hr = other->CommonPrefixWith(static_cast<IMoniker *>(this), out);
+            if (hr == MK_S_ME) return MK_S_HIM;
+            if (hr == MK_S_HIM) return MK_S_ME;
+            return hr;
+        }
         return MK_E_NOPREFIX;
     }
     HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
@@ -286,7 +293,8 @@ public:
     }
     HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
     {
-        (void)bc; (void)left;
+        (void)left;
+        if (!bc) return E_INVALIDARG;
         if (newly && this->IsEqual(newly) == S_OK) return S_OK;
         IRunningObjectTable *r = rot();
         return r ? r->IsRunning(static_cast<IMoniker *>(this)) : S_FALSE;
@@ -558,8 +566,26 @@ public:
         c->Release();
         return hr;
     }
+    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
+    {
+        if (!bc || !t) return E_INVALIDARG;
+        if (left) {
+            IMoniker *full = nullptr;
+            if (left->ComposeWith(this, FALSE, &full) >= 0 && full) {
+                IRunningObjectTable *r = rot();
+                HRESULT hr = r ? r->GetTimeOfLastChange(full, (FILETIME *)t) : MK_E_UNAVAILABLE;
+                full->Release();
+                if (hr >= 0) return hr;
+            }
+            return left->GetTimeOfLastChange(bc, nullptr, t);
+        }
+        IRunningObjectTable *r = rot();
+        if (r && r->GetTimeOfLastChange(static_cast<IMoniker *>(this), (FILETIME *)t) >= 0) return S_OK;
+        return MK_E_NOTBINDABLE;
+    }
     HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
     {
+        if (!bc) return E_INVALIDARG;
         if (!left) return MonikerBase<ItemMoniker>::IsRunning(bc, left, newly);
         IOleItemContainer *c;
         if (container(bc, left, &c) < 0) return S_FALSE;
@@ -864,9 +890,79 @@ public:
         *h = v;
         return S_OK;
     }
+    HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!right) {
+            if (only_not_generic) return MK_E_NEEDGENERIC;
+            AddRef(); *out = static_cast<IMoniker *>(this);
+            return S_OK;
+        }
+        return MonikerBase<CompositeMoniker>::ComposeWith(right, only_not_generic, out);
+    }
+    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        if (parts.size() < 2) return E_UNEXPECTED_;
+        std::vector<IMoniker *> b;
+        if (CompositeMoniker *oc = ours<CompositeMoniker>(other)) b = oc->parts;
+        else b.push_back(other);
+        std::vector<IMoniker *> prefix;
+        bool all_a = true, all_b = true;
+        size_t i = 0;
+        for (; i < parts.size() && i < b.size(); i++) {
+            IMoniker *cp = nullptr;
+            HRESULT hr = parts[i]->CommonPrefixWith(b[i], &cp);
+            if (hr < 0 || !cp) { all_a = false; all_b = false; break; }
+            prefix.push_back(cp);
+            if (hr == MK_S_US) continue;
+            if (hr == MK_S_ME) { all_a = (i + 1 == parts.size()); all_b = false; break; }
+            if (hr == MK_S_HIM) { all_a = false; all_b = (i + 1 == b.size()); break; }
+            all_a = false; all_b = false; break;
+        }
+        if (i == parts.size() || i == b.size()) {
+            if (i < parts.size()) all_a = false;
+            if (i < b.size()) all_b = false;
+        }
+        if (prefix.empty()) return MK_E_NOPREFIX;
+        if (prefix.size() == 1) {
+            *out = prefix[0];
+        } else {
+            CompositeMoniker *cm = new (std::nothrow) CompositeMoniker();
+            if (!cm) { for (IMoniker *m : prefix) m->Release(); return E_OUTOFMEMORY; }
+            cm->parts = std::move(prefix);
+            *out = cm;
+        }
+        if (all_a && all_b) return MK_S_US;
+        if (all_a) return MK_S_ME;
+        if (all_b) return MK_S_HIM;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *bc, IMoniker *left, void *t) override
+    {
+        if (!bc || !t) return E_INVALIDARG;
+        if (left) {
+            IMoniker *full = nullptr;
+            if (left->ComposeWith(this, FALSE, &full) < 0 || !full) return MK_E_NOTBINDABLE;
+            HRESULT hr = full->GetTimeOfLastChange(bc, nullptr, t);
+            full->Release();
+            return hr;
+        }
+        IRunningObjectTable *r = rot();
+        if (r && r->GetTimeOfLastChange(this, (FILETIME *)t) >= 0) return S_OK;
+        if (parts.size() < 2) return E_UNEXPECTED_;
+        IMoniker *l = rest();
+        if (!l) return E_OUTOFMEMORY;
+        HRESULT hr = parts.back()->GetTimeOfLastChange(bc, l, t);
+        l->Release();
+        return hr;
+    }
     HRESULT WINAPI IsRunning(IBindCtx *bc, IMoniker *left, IMoniker *newly) override
     {
-        if (newly && IsEqual(newly) == S_OK) return S_OK;
+        if (!bc) return E_INVALIDARG;
         if (left) {
             IMoniker *full = nullptr;
             if (left->ComposeWith(this, FALSE, &full) < 0) return S_FALSE;
@@ -874,6 +970,7 @@ public:
             full->Release();
             return hr;
         }
+        if (newly && IsEqual(newly) == S_OK) return S_OK;
         IRunningObjectTable *r = rot();
         if (r && r->IsRunning(this) == S_OK) return S_OK;
         if (parts.size() < 2) return E_UNEXPECTED_;
@@ -967,7 +1064,10 @@ HRESULT make_composite(IMoniker *a, IMoniker *b, IMoniker **out)
         if (hr == MK_E_NEEDGENERIC || hr < 0) break;
         l.back()->Release(); l.pop_back();
         r.front()->Release(); r.erase(r.begin());
-        if (c) l.push_back(c);
+        if (c) {
+            if (sys_of(c) == MKSYS_ANTIMONIKER) r.insert(r.begin(), c);
+            else l.push_back(c);
+        }
     }
     l.insert(l.end(), r.begin(), r.end());
     if (l.empty()) { *out = nullptr; return S_OK; }

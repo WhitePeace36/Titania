@@ -267,8 +267,10 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (idx >= 0) hwnd = HWND_FROM_INDEX(idx);
     }
     if (idx < 0) { pthread_mutex_unlock(&win_lock); return fail(ERROR_NOT_ENOUGH_MEMORY); }
+    DWORD norm_style = window_style(style);
+    DWORD norm_ex = window_exstyle(style, ex);
     w->hwnd = hwnd;
-    w->cls = cls; w->proc = win_proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
+    w->cls = cls; w->proc = win_proc; w->style = norm_style & ~WS_VISIBLE; w->exstyle = norm_ex; w->thread = me; w->inst = inst; w->menu = menu;
     tt_thread_pin(me);   /* (windows may outlive their thread) */
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
@@ -302,12 +304,11 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->has_normal_rect = true;
     update_client(w);
     windows[idx] = w;
-    win_link(w);
     pthread_mutex_unlock(&win_lock);
 
     w->in_create = true;
     { extern void tt_scroll_created(HWND, DWORD); tt_scroll_created(w->hwnd, style); }   /* scrollbar.cpp */
-    CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, ex };
+    CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)norm_style, title, cls_name, norm_ex };
     /* an MDI child's lpCreateParams is a structure with what the program passed, not its parameter itself (Wine
      * user32:win test_mdi dereferences it) */
     struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM param; } mdi = { cls_name, title, inst, x0, y0, cx0, cy0, style0, (LPARAM)param };   /* MDICREATESTRUCT */
@@ -323,14 +324,21 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             tt_xwin_free(w->hwnd);
             return NULL;
         }
+        pthread_mutex_lock(&win_lock);
+        bool dead = w->destroyed;
+        if (!dead) win_link(w);
+        pthread_mutex_unlock(&win_lock);
+        if (dead) return NULL;
         if (cs.x != x || cs.y != y || cs.cx != cx || cs.cy != cy) {   /* a hook may place and size the window */
             w->normal_rect = w->rect = (RECT){ cs.x, cs.y, cs.x + std::max(cs.cx, 0), cs.y + std::max(cs.cy, 0) };
             update_client(w);
         }
         if (cbt.insert_after) set_zorder(w, cbt.insert_after);
     }
-    MINMAXINFO mmi = { { 0, 0 }, { mr.right - mr.left, mr.bottom - mr.top }, { 0, 0 }, { 1, 1 }, { 32767, 32767 } };
-    call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+    if ((norm_style & WS_THICKFRAME) || !(norm_style & (WS_POPUP | WS_CHILD))) {
+        MINMAXINFO mmi = { { 0, 0 }, { mr.right - mr.left, mr.bottom - mr.top }, { 0, 0 }, { 1, 1 }, { 32767, 32767 } };
+        call_wndproc(w, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
+    }
     /* A refused creation destroys the window as Windows does (review F2: before, the handle was only freed;
      * children created in WM_CREATE, hot keys, properties and scroll state outlived it, and a reused handle
      * adopted the orphans) and gives the handle back (bug: the slot stayed taken; 16384 refused creations
@@ -989,6 +997,7 @@ static tt_window *sibling_edge(HWND parent, bool top)
 }
 static tt_window *sibling_step(tt_window *w, bool next)
 {
+    if (w != win_first && !w->lprev) return NULL;
     tt_window *best = NULL;
     FOR_WINDOWS(c) {
         if (c == w || c->destroyed || c->parent != w->parent || (!w->parent && (tt_is_child(c)))) continue;

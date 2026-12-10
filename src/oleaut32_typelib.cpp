@@ -511,12 +511,14 @@ public:
     TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv);
     ~TypeInfoImpl() { for (ITypeInfo *h : held) h->Release(); }
     bool dual_disp() const { return kind == TKIND_DISPATCH && (t->flags & TYPEFLAG_FDUAL); }
+    bool syntax2_disp() const { return kind == TKIND_DISPATCH && !(t->flags & TYPEFLAG_FDUAL) && t->funcs.empty() && !t->impls.empty(); }
+    bool has_disp_funcs() const { return dual_disp() || syntax2_disp(); }
     void build_disp();
-    size_t nfuncs() { if (dual_disp()) { build_disp(); return disp.size(); } return t->funcs.size(); }
+    size_t nfuncs() { if (has_disp_funcs()) { build_disp(); return disp.size(); } return t->funcs.size(); }
     /* function i of this view and the type it belongs to */
     const Func *func(size_t i, TypeInfoImpl **owner = nullptr)
     {
-        if (dual_disp()) { build_disp(); if (i >= disp.size()) return nullptr; if (owner) *owner = disp[i].owner; return &disp[i].owner->t->funcs[disp[i].idx]; }
+        if (has_disp_funcs()) { build_disp(); if (i >= disp.size()) return nullptr; if (owner) *owner = disp[i].owner; return &disp[i].owner->t->funcs[disp[i].idx]; }
         if (i >= t->funcs.size()) return nullptr;
         if (owner) *owner = this;
         return &t->funcs[i];
@@ -844,13 +846,24 @@ void TypeInfoImpl::build_disp()
     /* Walk the immutable base-interface chain without holding lib->lock so cross-library COM calls never invert locks. */
     std::vector<TypeInfoImpl *> chain;   /* from this interface to the root */
     std::vector<ITypeInfo *> local_held;
-    ITypeInfo *cur = iface();
-    cur->AddRef();
+    ITypeInfo *cur = nullptr;
+    bool is_syntax2 = false;
+    if (dual_disp()) {
+        cur = iface();
+        cur->AddRef();
+    } else if (syntax2_disp()) {
+        HREFTYPE href = t->impls[0].href;
+        if (lib->L.dispatch_href == -1 || href != (HREFTYPE)lib->L.dispatch_href) {
+            is_syntax2 = true;
+            if (lib->ref_info(href, &cur, 0) < 0) cur = nullptr;
+        }
+    }
     for (int depth = 0; cur && depth < MAX_DEPTH; depth++) {
         TypeInfoImpl *o = our_info(cur);
         cur->Release();
         cur = nullptr;
         if (!o) break;
+        if (is_syntax2 && depth == 0 && o->t->guid == IID_IDispatch_) { o->Release(); break; }
         if (o->lib == lib) o->Release();   /* (a reference to our own library would keep it alive for ever) */
         else local_held.push_back(o);      /* keeps the other library alive */
         o = o->iface();

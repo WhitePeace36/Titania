@@ -87,6 +87,9 @@ static constexpr HRESULT AD_ERR_OBJECTOPEN_          = (HRESULT)0x800A0E79;
 static constexpr HRESULT AD_ERR_ILLEGALOPERATION_    = (HRESULT)0x800A0C93;
 static constexpr HRESULT AD_ERR_WRITEFILE_           = (HRESULT)0x800A0BBC;
 static constexpr HRESULT AD_ERR_READFILE_            = (HRESULT)0x800A0BBA;
+static constexpr HRESULT AD_ERR_INVALIDARG_          = (HRESULT)0x800A0BB9;
+static constexpr HRESULT AD_ERR_NOCURRENTREC_        = (HRESULT)0x800A0BCD;
+static constexpr HRESULT AD_ERR_INVALIDCONN_         = (HRESULT)0x800A0E7D;
 static constexpr HRESULT DISP_E_BADPARAMCOUNT_       = (HRESULT)0x8002000E;
 
 static constexpr DWORD DXDIAG_DX9_SDK_VERSION_ = 111;
@@ -3392,12 +3395,36 @@ public:
     HRESULT WINAPI get_Status(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; *s = 0; return S_OK; }
 };
 
+static bool ado_variant_to_index(const VARIANT *index, LONG *out)
+{
+    VARIANT owned;
+    if (safe_copy_variant_ind(index, &owned) < 0) return false;
+    if (owned.vt == VT_EMPTY || owned.vt == VT_NULL || owned.vt == VT_ERROR ||
+        owned.vt == VT_BSTR || owned.vt == VT_UNKNOWN || owned.vt == VT_DISPATCH ||
+        (owned.vt & VT_ARRAY)) {
+        tt_VariantClear(&owned);
+        return false;
+    }
+    VARIANT iv; tt_VariantInit(&iv);
+    HRESULT hr = tt_VariantChangeType(&iv, &owned, 0, VT_I4);
+    tt_VariantClear(&owned);
+    if (hr < 0) return false;
+    *out = iv.lVal;
+    return true;
+}
+
 class ADOFieldsObj final : public tt::Com<ADOFieldsObj, Fields_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<ComBox<ADOFieldObj>> items_;
     SimpleSupportErrorInfoTearOff<ADOFieldsObj> sei_{ this };
 public:
     ~ADOFieldsObj() { pthread_mutex_destroy(&mu_); }
+
+    void clear()
+    {
+        std::vector<ComBox<ADOFieldObj>> old;
+        pthread_mutex_lock(&mu_); old = std::move(items_); pthread_mutex_unlock(&mu_);
+    }
 
     void replace_from_columns(const DBCOLUMNINFO_ *cols, ULONG_PTR n)
     {
@@ -3448,14 +3475,6 @@ public:
         pthread_mutex_lock(&mu_);
         auto snap = items_;
         pthread_mutex_unlock(&mu_);
-        if (index.vt == VT_I4 || index.vt == VT_I2 || index.vt == VT_UI4 || index.vt == VT_UI2 || index.vt == VT_INT) {
-            LONG idx = (index.vt == VT_I2) ? index.iVal : (index.vt == VT_UI2) ? (LONG)index.uiVal : index.lVal;
-            if (idx < 0 || (size_t)idx >= snap.size() || !snap[(size_t)idx] || !snap[(size_t)idx]->ptr)
-                return AD_ERR_ITEMNOTFOUND_;
-            snap[(size_t)idx]->ptr->AddRef();
-            *o = snap[(size_t)idx]->ptr;
-            return S_OK;
-        }
         if (index.vt == VT_BSTR && index.bstrVal) {
             std::u16string want;
             if (!safe_read_wstr(index.bstrVal, &want, true)) return E_INVALIDARG;
@@ -3468,6 +3487,14 @@ public:
             }
             return AD_ERR_ITEMNOTFOUND_;
         }
+        LONG idx = 0;
+        if (ado_variant_to_index(&index, &idx)) {
+            if (idx < 0 || (size_t)idx >= snap.size() || !snap[(size_t)idx] || !snap[(size_t)idx]->ptr)
+                return AD_ERR_ITEMNOTFOUND_;
+            snap[(size_t)idx]->ptr->AddRef();
+            *o = snap[(size_t)idx]->ptr;
+            return S_OK;
+        }
         return AD_ERR_ITEMNOTFOUND_;
     }
     HRESULT WINAPI _Append(BSTR name, LONG type, ADO_LONGPTR_ size, LONG attr) override
@@ -3477,16 +3504,15 @@ public:
     }
     HRESULT WINAPI Delete(VARIANT index) override
     {
+        LONG idx = 0;
+        if (!ado_variant_to_index(&index, &idx)) return AD_ERR_ITEMNOTFOUND_;
         ComBox<ADOFieldObj> drop;
         pthread_mutex_lock(&mu_);
-        if (index.vt == VT_I4 || index.vt == VT_I2) {
-            LONG idx = (index.vt == VT_I2) ? index.iVal : index.lVal;
-            if (idx >= 0 && (size_t)idx < items_.size()) {
-                drop = std::move(items_[(size_t)idx]);
-                items_.erase(items_.begin() + idx);
-                pthread_mutex_unlock(&mu_);
-                return S_OK;
-            }
+        if (idx >= 0 && (size_t)idx < items_.size()) {
+            drop = std::move(items_[(size_t)idx]);
+            items_.erase(items_.begin() + idx);
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
         }
         pthread_mutex_unlock(&mu_);
         return AD_ERR_ITEMNOTFOUND_;
@@ -3546,16 +3572,15 @@ public:
     }
     HRESULT WINAPI Delete(VARIANT index) override
     {
+        LONG idx = 0;
+        if (!ado_variant_to_index(&index, &idx)) return AD_ERR_ITEMNOTFOUND_;
         ComBox<_Parameter_> drop;
         pthread_mutex_lock(&mu_);
-        if (index.vt == VT_I4 || index.vt == VT_I2) {
-            LONG idx = (index.vt == VT_I2) ? index.iVal : index.lVal;
-            if (idx >= 0 && (size_t)idx < items_.size()) {
-                drop = std::move(items_[(size_t)idx]);
-                items_.erase(items_.begin() + idx);
-                pthread_mutex_unlock(&mu_);
-                return S_OK;
-            }
+        if (idx >= 0 && (size_t)idx < items_.size()) {
+            drop = std::move(items_[(size_t)idx]);
+            items_.erase(items_.begin() + idx);
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
         }
         pthread_mutex_unlock(&mu_);
         return AD_ERR_ITEMNOTFOUND_;
@@ -3564,16 +3589,15 @@ public:
     {
         if (!o || !tt_mem_writable(o, sizeof(_Parameter_ *))) return E_POINTER;
         *o = nullptr;
+        LONG idx = 0;
+        if (!ado_variant_to_index(&index, &idx)) return AD_ERR_ITEMNOTFOUND_;
         pthread_mutex_lock(&mu_);
         auto snap = items_;
         pthread_mutex_unlock(&mu_);
-        if (index.vt == VT_I4 || index.vt == VT_I2) {
-            LONG idx = (index.vt == VT_I2) ? index.iVal : index.lVal;
-            if (idx >= 0 && (size_t)idx < snap.size() && snap[(size_t)idx] && snap[(size_t)idx]->ptr) {
-                snap[(size_t)idx]->ptr->AddRef();
-                *o = snap[(size_t)idx]->ptr;
-                return S_OK;
-            }
+        if (idx >= 0 && (size_t)idx < snap.size() && snap[(size_t)idx] && snap[(size_t)idx]->ptr) {
+            snap[(size_t)idx]->ptr->AddRef();
+            *o = snap[(size_t)idx]->ptr;
+            return S_OK;
         }
         return AD_ERR_ITEMNOTFOUND_;
     }
@@ -3837,6 +3861,9 @@ class ADORecordsetObj final : public tt::Com<ADORecordsetObj, _Recordset_> {
     LONG marshal_opts_ = 0;
     ADO_LONGPTR_ max_records_ = 0;
     ADO_LONGPTR_ chapter_ = 0;
+    ADO_LONGPTR_ row_count_ = 0;
+    ADO_LONGPTR_ row_pos_idx_ = -1;
+    LONG edit_mode_ = 0;
     VARIANT_BOOL stay_in_sync_ = VARIANT_TRUE;
     std::u16string sort_;
     std::u16string data_member_;
@@ -4035,16 +4062,52 @@ public:
         if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(c);
         pthread_mutex_lock(&mu_); VarBox b = active_conn_; pthread_mutex_unlock(&mu_);
-        return b ? tt_VariantCopy(c, &b->v) : S_OK;
+        if (b && b->v.vt != VT_EMPTY) return tt_VariantCopy(c, &b->v);
+        c->vt = VT_DISPATCH;
+        c->pdispVal = nullptr;
+        return S_OK;
     }
-    HRESULT WINAPI get_BOF(VARIANT_BOOL *bof) override { if (!bof || !tt_mem_writable(bof, sizeof(VARIANT_BOOL))) return E_POINTER; *bof = VARIANT_TRUE; return S_OK; }
-    HRESULT WINAPI get_Bookmark(VARIANT *bm) override { if (!bm || !tt_mem_writable(bm, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(bm); return S_OK; }
-    HRESULT WINAPI put_Bookmark(VARIANT) override { return S_OK; }
+    HRESULT WINAPI get_BOF(VARIANT_BOOL *bof) override
+    {
+        if (!bof || !tt_mem_writable(bof, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        *bof = (row_count_ == 0 || row_pos_idx_ < 0) ? VARIANT_TRUE : VARIANT_FALSE;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Bookmark(VARIANT *bm) override
+    {
+        if (!bm || !tt_mem_writable(bm, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(bm);
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (row_pos_idx_ < 0 || row_pos_idx_ >= row_count_) { pthread_mutex_unlock(&mu_); return AD_ERR_NOCURRENTREC_; }
+        ADO_LONGPTR_ pos = row_pos_idx_ + 1;
+        pthread_mutex_unlock(&mu_);
+        bm->vt = VT_I4;
+        bm->lVal = (LONG)pos;
+        return S_OK;
+    }
+    HRESULT WINAPI put_Bookmark(VARIANT bm) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        pthread_mutex_unlock(&mu_);
+        if (bm.vt == VT_EMPTY || bm.vt == VT_NULL) return AD_ERR_INVALIDARG_;
+        return S_OK;
+    }
     HRESULT WINAPI get_CacheSize(LONG *s) override { if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = cache_size_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_CacheSize(LONG s) override { if (s <= 0) return E_INVALIDARG; pthread_mutex_lock(&mu_); cache_size_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_CursorType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = cursor_type_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_CursorType(LONG t) override { pthread_mutex_lock(&mu_); cursor_type_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_EOF(VARIANT_BOOL *eof) override { if (!eof || !tt_mem_writable(eof, sizeof(VARIANT_BOOL))) return E_POINTER; *eof = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_EOF(VARIANT_BOOL *eof) override
+    {
+        if (!eof || !tt_mem_writable(eof, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        *eof = (row_count_ == 0 || row_pos_idx_ >= row_count_) ? VARIANT_TRUE : VARIANT_FALSE;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_Fields(IUnknown **o) override
     {
         if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
@@ -4054,10 +4117,20 @@ public:
         return S_OK;
     }
     HRESULT WINAPI get_LockType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = lock_type_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI put_LockType(LONG t) override { pthread_mutex_lock(&mu_); lock_type_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_LockType(LONG t) override
+    {
+        if (t < 1 || t > 4) return AD_ERR_INVALIDARG_;
+        pthread_mutex_lock(&mu_); lock_type_ = t; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_MaxRecords(ADO_LONGPTR_ *m) override { if (!m || !tt_mem_writable(m, sizeof(ADO_LONGPTR_))) return E_POINTER; pthread_mutex_lock(&mu_); *m = max_records_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_MaxRecords(ADO_LONGPTR_ m) override { pthread_mutex_lock(&mu_); max_records_ = m; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_RecordCount(ADO_LONGPTR_ *c) override { if (!c || !tt_mem_writable(c, sizeof(ADO_LONGPTR_))) return E_POINTER; *c = 0; return S_OK; }
+    HRESULT WINAPI get_RecordCount(ADO_LONGPTR_ *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(ADO_LONGPTR_))) return E_POINTER;
+        pthread_mutex_lock(&mu_); *c = row_count_; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI putref_Source(IDispatch *s) override
     {
         if (s && !probe_com_ptr(s, 7)) return E_INVALIDARG;
@@ -4084,35 +4157,94 @@ public:
         pthread_mutex_lock(&mu_); VarBox b = source_; pthread_mutex_unlock(&mu_);
         return b ? tt_VariantCopy(s, &b->v) : S_OK;
     }
-    HRESULT WINAPI AddNew(VARIANT, VARIANT) override { return S_OK; }
+    HRESULT WINAPI AddNew(VARIANT, VARIANT) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        row_count_++;
+        row_pos_idx_ = row_count_ - 1;
+        edit_mode_ = 2; /* adEditAdd */
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI CancelUpdate() override { return S_OK; }
     HRESULT WINAPI Close() override
     {
         ComBox<IUnknown> old_raw, old_wrap;
+        ComBox<ADOFieldsObj> flds;
         ULONG_PTR old_acc = 0;
         pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         state_ = 0;
+        row_count_ = 0;
+        row_pos_idx_ = -1;
+        edit_mode_ = 0;
         old_raw = std::move(raw_rowset_);
         old_wrap = std::move(wrapped_rowset_);
+        flds = fields_;
         old_acc = accessor_;
         accessor_ = 0;
         pthread_mutex_unlock(&mu_);
+        if (flds && flds->ptr) flds->ptr->clear();
         release_accessor_out_of_lock(old_raw, old_acc);
         return S_OK;
     }
     HRESULT WINAPI Delete(LONG) override { return S_OK; }
     HRESULT WINAPI GetRows(LONG, VARIANT, VARIANT, VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(v); return S_OK; }
-    HRESULT WINAPI Move(ADO_LONGPTR_, VARIANT) override { return S_OK; }
-    HRESULT WINAPI MoveNext() override { return S_OK; }
-    HRESULT WINAPI MovePrevious() override { return S_OK; }
-    HRESULT WINAPI MoveFirst() override { return S_OK; }
-    HRESULT WINAPI MoveLast() override { return S_OK; }
+    HRESULT WINAPI Move(ADO_LONGPTR_ n, VARIANT) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (row_count_ > 0) {
+            ADO_LONGPTR_ p = (row_pos_idx_ < 0 ? 0 : row_pos_idx_) + n;
+            if (p < 0) p = -1;
+            else if (p > row_count_) p = row_count_;
+            row_pos_idx_ = p;
+        }
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI MoveNext() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (row_count_ > 0 && row_pos_idx_ < row_count_) row_pos_idx_++;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI MovePrevious() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (row_count_ > 0 && row_pos_idx_ >= 0) row_pos_idx_--;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI MoveFirst() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        row_pos_idx_ = row_count_ > 0 ? 0 : -1;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI MoveLast() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        row_pos_idx_ = row_count_ > 0 ? row_count_ - 1 : -1;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI Open(VARIANT src, VARIANT conn_var, LONG ct, LONG lt, LONG) override
     {
         pthread_mutex_lock(&mu_);
         if (state_ != 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTOPEN_; }
+        if (ct >= 0) cursor_type_ = ct;
+        if (lt >= 1 && lt <= 4) lock_type_ = lt;
         VarBox ac = active_conn_;
         VarBox sv = source_;
+        ComBox<ADOFieldsObj> flds = fields_;
         pthread_mutex_unlock(&mu_);
 
         std::u16string tbl;
@@ -4120,11 +4252,18 @@ public:
         else if (sv && sv->v.vt == VT_BSTR && sv->v.bstrVal) safe_read_wstr(sv->v.bstrVal, &tbl, true);
 
         IUnknown *conn_unk = nullptr;
+        bool has_conn_str = false;
         if (conn_var.vt == VT_UNKNOWN && conn_var.punkVal) conn_unk = conn_var.punkVal;
         else if (conn_var.vt == VT_DISPATCH && conn_var.pdispVal) conn_unk = conn_var.pdispVal;
+        else if (conn_var.vt == VT_BSTR && conn_var.bstrVal) has_conn_str = true;
         else if (ac && ac->v.vt == VT_UNKNOWN && ac->v.punkVal) conn_unk = ac->v.punkVal;
         else if (ac && ac->v.vt == VT_DISPATCH && ac->v.pdispVal) conn_unk = ac->v.pdispVal;
+        else if (ac && ac->v.vt == VT_BSTR && ac->v.bstrVal) has_conn_str = true;
         if (conn_unk && !probe_com_ptr(conn_unk)) return E_INVALIDARG;
+
+        LONG nfields = 0;
+        if (flds && flds->ptr) flds->ptr->get_Count(&nfields);
+        if (!conn_unk && !has_conn_str && nfields == 0) return AD_ERR_INVALIDCONN_;
 
         if (conn_unk && !tbl.empty()) {
             ADOConnectionConstruction15_ *cc = nullptr;
@@ -4212,7 +4351,11 @@ public:
         }
         pthread_mutex_lock(&mu_);
         if (ct >= 0) cursor_type_ = ct;
-        if (lt >= 0) lock_type_ = lt;
+        if (lt >= 1 && lt <= 4) lock_type_ = lt;
+        if (!conn_unk && !has_conn_str && nfields > 0) cursor_loc_ = 3; /* adUseClient */
+        row_count_ = 0;
+        row_pos_idx_ = -1;
+        edit_mode_ = 0;
         state_ = 1; /* adStateOpen */
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -4222,7 +4365,16 @@ public:
     HRESULT WINAPI Update(VARIANT, VARIANT) override { return S_OK; }
     HRESULT WINAPI get_AbsolutePage(ADO_LONGPTR_ *p) override { if (!p || !tt_mem_writable(p, sizeof(ADO_LONGPTR_))) return E_POINTER; *p = -1; return S_OK; }
     HRESULT WINAPI put_AbsolutePage(ADO_LONGPTR_) override { return S_OK; }
-    HRESULT WINAPI get_EditMode(LONG *m) override { if (!m || !tt_mem_writable(m, sizeof(LONG))) return E_POINTER; *m = 0; return S_OK; }
+    HRESULT WINAPI get_EditMode(LONG *m) override
+    {
+        if (!m || !tt_mem_writable(m, sizeof(LONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
+        if (row_pos_idx_ < 0 || row_pos_idx_ >= row_count_) { pthread_mutex_unlock(&mu_); return AD_ERR_NOCURRENTREC_; }
+        *m = edit_mode_;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_Filter(VARIANT *c) override
     {
         if (!c || !tt_mem_writable(c, sizeof(VARIANT))) return E_POINTER;
