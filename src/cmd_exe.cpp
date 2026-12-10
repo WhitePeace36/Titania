@@ -21,6 +21,7 @@
 #include <memory>
 #include <algorithm>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1076,6 +1077,17 @@ int b_md(const ws &rest, const IO &io)
     return rc;
 }
 
+bool is_file_symlink(const ws &p)
+{
+    tt::U8 u8(W(p));
+    char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
+    if (!u) return false;
+    struct stat st;
+    bool sym = !lstat(u, &st) && S_ISLNK(st.st_mode);
+    free(u);
+    return sym;
+}
+
 /* rd /s: a directory symlink or junction (FILE_ATTRIBUTE_REPARSE_POINT) inside is removed as a link, never entered,
  * so the tree's links cannot lead the delete outside it */
 bool remove_tree(const ws &d)
@@ -1088,8 +1100,8 @@ bool remove_tree(const ws &d)
             ok &= remove_tree(p);
         } else if (f.attr & 0x10) {
             ok &= RemoveDirectoryW_()(W(p)) != 0;
-        } else if (!DeleteFileW_()(W(p))) {   /* links unlink as-is without clearing the target's read-only bit (review 590 L2) */
-            if ((f.attr & 0x01) && !(f.attr & 0x400)) {
+        } else if (!DeleteFileW_()(W(p))) {   /* links unlink as-is without clearing the target's read-only bit (review 590 L2, rev-601 L2-R) */
+            if ((f.attr & 0x01) && !(f.attr & 0x400) && !is_file_symlink(p)) {
                 SetFileAttributesW_()(W(p), f.attr & ~0x01u);
                 if (!DeleteFileW_()(W(p))) { SetFileAttributesW_()(W(p), f.attr); ok = false; }
             } else ok = false;
@@ -1137,7 +1149,7 @@ int del_in(const ws &dir, const ws &pat, bool sub, bool force, bool quiet, const
         ws p = dir + ws((const char16_t *)f.name);
         if ((f.attr & 0x01) && !force) { fail(io, u"Access is denied - " + p + u"\n"); continue; }
         BOOL gone = DeleteFileW_()(W(p));
-        if (!gone && (f.attr & 0x01) && !(f.attr & 0x400)) {
+        if (!gone && (f.attr & 0x01) && !(f.attr & 0x400) && !is_file_symlink(p)) {
             SetFileAttributesW_()(W(p), f.attr & ~0x01u);
             gone = DeleteFileW_()(W(p));
             if (!gone) SetFileAttributesW_()(W(p), f.attr);

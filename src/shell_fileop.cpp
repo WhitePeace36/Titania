@@ -517,14 +517,19 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
         tt_shortcuts_changed_unix(nullptr);
         return K().RemoveDirectoryW(W(p)) ? 0 : fail(o, p, last_error());
     }
-    /* links unlink directly without clearing the target's read-only bit (review 590 L2) */
+    /* links unlink directly without clearing the target's read-only bit (review 590 L2, rev-601 L2-R:
+     * live file symlinks do not set FA_REPARSE, so check lstat !S_ISLNK as move_item does) */
     if (K().DeleteFileW(W(p))) return 0;
     DWORD e = last_error();
     if (a != NO_ATTR && (a & FA_RO) && !(a & FA_REPARSE)) {
-        K().SetFileAttributesW(W(p), a & ~FA_RO);
-        if (K().DeleteFileW(W(p))) return 0;
-        e = last_error();
-        K().SetFileAttributesW(W(p), a);
+        std::string up = ux(p);
+        struct stat pst;
+        if (up.empty() || lstat(up.c_str(), &pst) || !S_ISLNK(pst.st_mode)) {
+            K().SetFileAttributesW(W(p), a & ~FA_RO);
+            if (K().DeleteFileW(W(p))) return 0;
+            e = last_error();
+            K().SetFileAttributesW(W(p), a);
+        }
     }
     return fail(o, p, e);
 }

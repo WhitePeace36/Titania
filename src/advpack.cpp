@@ -24,6 +24,7 @@
 #include <cstring>
 #include <mutex>
 #include <set>
+#include <sys/stat.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -857,11 +858,19 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
         return rem_dir(wc(path)) ? HR_S_OK : HR_E_FAIL;
     } else {
         /* Try deleting first: a file symlink has no read-only bit of its own (share.cpp), so we never
-         * touch its target's mode or attributes (review 590 L2). */
+         * touch its target's mode or attributes (review 590 L2, rev-601 L2-R). */
         if (del_file(wc(path))) return HR_S_OK;
-        if (!(attr & 1)) return HR_E_FAIL;
+        if (!(attr & 1) || (attr & 0x400u)) return HR_E_FAIL;
+        tt::U8 u8(wc(path));
+        char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
+        struct stat st;
+        bool sym = u && !lstat(u, &st) && S_ISLNK(st.st_mode);
+        free(u);
+        if (sym) return HR_E_FAIL;
         set_attr(wc(path), attr & ~1u);
-        return del_file(wc(path)) ? HR_S_OK : HR_E_FAIL;
+        if (del_file(wc(path))) return HR_S_OK;
+        set_attr(wc(path), attr);
+        return HR_E_FAIL;
     }
 }
 
