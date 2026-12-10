@@ -12,7 +12,7 @@ Every unit runs alone in gen/wtest/run.py's sandbox. Files, in tests/conformance
   expected-<arch>.tsv   unit, status, checks, the lines with failures ("rtl.c:12,15"; more than LINES_MAX: "+N")
   flaky.txt             lines (or "*": the status) that differ from run to run and are not compared
   status.txt            tests that are not built: deferred or nobuild, and why
-Exit 1: something got worse. "missing": Titania has no such DLL; that and "deferred" never fail.
+Exit 1: something got worse. "missing": Titania has no such DLL, or not one the test is linked to; that and "deferred" never fail.
 """
 import argparse, os, re, subprocess, sys, tempfile, time, types
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +28,7 @@ import run as wtest     # noqa: E402 (gen/wtest/run.py)
 
 RANK = {'ok': 0, 'fail': 1, 'timeout': 2, 'crash': 2, 'missing': 2}
 LINES_MAX = 300
+NO_DLL = re.compile(r'^\[titania:\d+\] \S+_test\.exe: cannot load dependency ', re.M)
 FAILED = re.compile(r'([\w.+-]+\.[ch]:\d+):\S* (?:Test failed|unhandled exception)')
 
 
@@ -170,6 +171,8 @@ def run_one(sb, test, unit, exe):
     if len(text) > 1 << 20:     # logs stay small: the start and the end say enough
         with open(log, 'w') as f:
             f.write(text[:1 << 19] + '\n... (cut) ...\n' + text[-(1 << 19):])
+    if r[2] == 'crash' and NO_DLL.search(text):      # an import the test starts with
+        r = r[:2] + ('missing',) + r[3:]
     return {'status': r[2], 'checks': r[3], 'lines': set(FAILED.findall(text)), 'more': 0, 'note': r[8]}
 
 

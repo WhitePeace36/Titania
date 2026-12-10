@@ -107,7 +107,7 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | cryptowinrt | 1 | 0 / 0 / 1 / 0 | - |
 | cryptui | 1 | 0 / 1 / 0 / 0 | - |
 | cryptxml | 1 | 0 / 1 / 0 / 0 | - |
-| d2d1 | 1 | 0 / 0 / 1 / 0 | - |
+| d2d1 | 1 | 0 / 0 / 0 / 1 | - |
 | d3d10 | 3 | 1 / 1 / 1 / 0 | - |
 | d3d10_1 | 2 | 0 / 1 / 1 / 0 | - |
 | d3d10core | 1 | 0 / 0 / 0 / 1 | - |
@@ -117,8 +117,8 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | d3d9 | 4 | 0 / 0 / 0 / 4 | - |
 | d3dcompiler_42 | 5 | 0 / 0 / 0 / 5 | - |
 | d3dcompiler_43 | 5 | 0 / 0 / 0 / 5 | - |
-| d3dcompiler_46 | 5 | 0 / 0 / 5 / 0 | - |
-| d3dcompiler_47 | 5 | 0 / 0 / 5 / 0 | - |
+| d3dcompiler_46 | 5 | 0 / 0 / 0 / 5 | - |
+| d3dcompiler_47 | 5 | 0 / 0 / 0 / 5 | - |
 | d3drm | 2 | 1 / 0 / 1 / 0 | - |
 | d3dx10_33 | 1 | 0 / 0 / 0 / 1 | - |
 | d3dx10_34 | 1 | 0 / 0 / 0 / 1 | - |
@@ -169,8 +169,8 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | dxcore | 1 | 0 / 1 / 0 / 0 | - |
 | dxdiagn | 2 | 0 / 1 / 1 / 0 | - |
 | dxgi | 1 | 0 / 0 / 0 / 1 | - |
-| dxva2 | 1 | 0 / 0 / 1 / 0 | - |
-| evr | 1 | 0 / 0 / 1 / 0 | - |
+| dxva2 | 1 | 0 / 0 / 0 / 1 | - |
+| evr | 1 | 0 / 0 / 0 / 1 | - |
 | explorer | 1 | 1 / 0 / 0 / 0 | - |
 | explorerframe | 2 | 0 / 0 / 2 / 0 | - |
 | faultrep | 1 | 1 / 0 / 0 / 0 | - |
@@ -212,11 +212,11 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | localui | 1 | 0 / 1 / 0 / 0 | - |
 | lz32 | 1 | 1 / 0 / 0 / 0 | - |
 | mapi32 | 3 | 3 / 0 / 0 / 0 | - |
-| mf | 3 | 0 / 0 / 3 / 0 | - |
+| mf | 3 | 0 / 0 / 0 / 3 | - |
 | mfmediaengine | 1 | 0 / 0 / 1 / 0 | - |
-| mfplat | 1 | 0 / 0 / 1 / 0 | - |
+| mfplat | 1 | 0 / 0 / 0 / 1 | - |
 | mfplay | 1 | 0 / 0 / 1 / 0 | - |
-| mfreadwrite | 1 | 0 / 0 / 1 / 0 | - |
+| mfreadwrite | 1 | 0 / 0 / 0 / 1 | - |
 | mfsrcsnk | 1 | 0 / 0 / 1 / 0 | - |
 | mlang | 1 | 0 / 1 / 0 / 0 | - |
 | mmcndmgr | 1 | 1 / 0 / 0 / 0 | - |
@@ -248,13 +248,13 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | msvcp140_atomic_wait | 1 | 1 / 0 / 0 / 0 | - |
 | msvcp60 | 2 | 2 / 0 / 0 / 0 | - |
 | msvcp90 | 3 | 3 / 0 / 0 / 0 | - |
-| msvcr100 | 1 | 0 / 0 / 1 / 0 | - |
-| msvcr110 | 1 | 0 / 0 / 1 / 0 | - |
-| msvcr120 | 1 | 0 / 0 / 1 / 0 | - |
+| msvcr100 | 1 | 0 / 0 / 0 / 1 | - |
+| msvcr110 | 1 | 0 / 0 / 0 / 1 | - |
+| msvcr120 | 1 | 0 / 0 / 0 / 1 | - |
 | msvcr70 | 1 | 1 / 0 / 0 / 0 | - |
 | msvcr71 | 1 | 1 / 0 / 0 / 0 | - |
-| msvcr80 | 1 | 0 / 0 / 1 / 0 | - |
-| msvcr90 | 1 | 0 / 0 / 1 / 0 | - |
+| msvcr80 | 1 | 0 / 0 / 0 / 1 | - |
+| msvcr90 | 1 | 0 / 0 / 0 / 1 | - |
 | msvcrt | 13 | 4 / 9 / 0 / 0 | - |
 | msvcrtd | 1 | 1 / 0 / 0 / 0 | - |
 | msvfw32 | 3 | 1 / 2 / 0 / 0 | - |
@@ -293,7 +293,7 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | qdvd | 2 | 0 / 0 / 2 / 0 | - |
 | qedit | 4 | 0 / 0 / 4 / 0 | - |
 | qmgr | 5 | 4 / 1 / 0 / 0 | - |
-| quartz | 19 | 0 / 0 / 19 / 0 | - |
+| quartz | 19 | 0 / 0 / 0 / 19 | - |
 | qwave | 1 | 1 / 0 / 0 / 0 | - |
 | rasapi32 | 1 | 1 / 0 / 0 / 0 | - |
 | reg | 6 | 2 / 4 / 0 / 0 | - |
@@ -346,7 +346,7 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | usp10 | 1 | 0 / 1 / 0 / 0 | - |
 | uxtheme | 1 | 0 / 1 / 0 / 0 | - |
 | vbscript | 4 | 0 / 1 / 3 / 0 | - |
-| vccorlib140 | 1 | 0 / 0 / 1 / 0 | - |
+| vccorlib140 | 1 | 0 / 0 / 0 / 1 | - |
 | vcomp | 1 | 1 / 0 / 0 / 0 | - |
 | vcomp110 | 1 | 1 / 0 / 0 / 0 | - |
 | version | 2 | 0 / 1 / 1 / 0 | - |
@@ -358,7 +358,7 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | wer | 1 | 1 / 0 / 0 / 0 | - |
 | wevtapi | 1 | 0 / 1 / 0 / 0 | - |
 | wiaservc | 1 | 1 / 0 / 0 / 0 | - |
-| win32u | 2 | 0 / 0 / 2 / 0 | - |
+| win32u | 2 | 0 / 0 / 0 / 2 | - |
 | windows.applicationmodel | 1 | 0 / 0 / 1 / 0 | - |
 | windows.devices.bluetooth | 1 | 0 / 0 / 1 / 0 | - |
 | windows.devices.enumeration | 1 | 0 / 1 / 0 / 0 | - |
@@ -420,5 +420,5 @@ Then `make conformance DLL=all` for both architectures and `make conformance-upd
 | xcopy | 1 | 0 / 0 / 0 / 1 | - |
 | xinput1_3 | 1 | 0 / 1 / 0 / 0 | - |
 | xmllite | 2 | 0 / 0 / 2 / 0 | - |
-| **all** | 878 | 163 / 340 / 277 / 98 | 0 / 0 / 0 / 0 |
+| **all** | 878 | 163 / 340 / 232 / 143 | 0 / 0 / 0 / 0 |
 <!-- end of table -->
