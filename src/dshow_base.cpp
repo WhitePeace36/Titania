@@ -1337,13 +1337,22 @@ HRESULT Renderer::on_run()
 {
     started();
     pthread_cond_broadcast(&cond_);
-    if ((!in_->connected() || eos_) && !complete_sent_) {
-        complete_sent_ = true;
-        pthread_mutex_unlock(&lock_);
-        notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
-        pthread_mutex_lock(&lock_);
-    }
     return ready_ || eos_ || !in_->connected() ? S_OK : S_FALSE;
+}
+HRESULT WINAPI Renderer::Run(REFERENCE_TIME start)
+{
+    HRESULT hr = BaseFilter::Run(start);
+    if (hr < 0) return hr;
+    bool send_complete = false;
+    {
+        tt::ScopedLock l(lock_);
+        if (state_ == State_Running && (!in_->connected() || eos_) && !complete_sent_) {
+            complete_sent_ = true;
+            send_complete = true;
+        }
+    }
+    if (send_complete) notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+    return hr;
 }
 HRESULT Renderer::intermediate()
 {

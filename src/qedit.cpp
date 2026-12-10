@@ -196,7 +196,12 @@ HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
 {
     Grabber *g = (Grabber *)filter_;
     if (!mt_match(&g->want_, mt)) return S_FALSE;
-    if (g->out_->peer_ && g->out_->peer_->QueryAccept(mt) != S_OK) return S_FALSE;
+    IPin_ *out_peer = nullptr;
+    if (g->out_->ConnectedTo(&out_peer) >= 0 && out_peer) {
+        HRESULT hr = out_peer->QueryAccept(mt);
+        out_peer->Release();
+        if (hr != S_OK) return S_FALSE;
+    }
     return S_OK;
 }
 HRESULT GrabIn::on_connect(IPin_ *) { return S_OK; }
@@ -215,9 +220,11 @@ HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
 {
     Grabber *g = (Grabber *)filter_;
     if (!mt_match(&g->want_, mt)) return S_FALSE;
-    if (g->in_->peer_) {
-        if (g->in_->peer_->QueryAccept(mt) != S_OK) return S_FALSE;
-        return S_OK;
+    IPin_ *in_peer = nullptr;
+    if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {
+        HRESULT hr = in_peer->QueryAccept(mt);
+        in_peer->Release();
+        if (hr != S_OK) return S_FALSE;
     }
     return S_OK;
 }
@@ -339,7 +346,12 @@ static HRESULT create_sample_grabber_agg(tt::IUnknown *outer, const GUID &iid, v
 {
     if (!out) return E_POINTER;
     if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return tt::finish_agg(new (std::nothrow) Grabber(), outer, iid, out);
+    auto *g = new (std::nothrow) Grabber();
+    if (g && (!g->in_ || !g->out_)) {
+        g->inner_release();
+        g = nullptr;
+    }
+    return tt::finish_agg(g, outer, iid, out);
 }
 
 HRESULT create_sample_grabber(const GUID &iid, void **out)

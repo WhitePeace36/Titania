@@ -866,6 +866,7 @@ public:
     HRESULT on_stop() override;
     HRESULT on_pause() override;
     HRESULT on_run() override;
+    HRESULT WINAPI Run(REFERENCE_TIME start) override;
     HRESULT intermediate() override;
     HRESULT receive(InputPin *pin, IMediaSample_ *s) override;
     HRESULT end_of_stream(InputPin *pin) override;

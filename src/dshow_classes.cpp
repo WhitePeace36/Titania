@@ -3791,16 +3791,19 @@ HRESULT WINAPI FilterMapper1TearOff::RegisterPin(GUID Filter, const WCHAR *Name,
     seed_builtin_filters_locked();
     for (auto &cur : g_reg_filters) {
         if (cur.clsid == Filter && cur.category == CLSID_LegacyAmFilterCategory) {
-            if (bOutput) cur.has_output = true;
-            else {
-                cur.has_input = true;
-                if (bRendered) cur.is_renderer = true;
-            }
             bool found_pin = false;
             for (auto &rp : cur.reg_pins) {
                 if (rp.name == s) { rp.is_output = bOutput != 0; rp.is_renderer = bRendered != 0; found_pin = true; break; }
             }
             if (!found_pin) cur.reg_pins.push_back({ s, bOutput != 0, bRendered != 0 });
+            bool hi = false, ho = false, hr = false;
+            for (const auto &rp : cur.reg_pins) {
+                if (rp.is_output) ho = true;
+                else { hi = true; if (rp.is_renderer) hr = true; }
+            }
+            cur.has_input = hi; cur.has_output = ho; cur.is_renderer = hr;
+            if (!hi) { cur.in_major = GUID_NULL_; cur.in_sub = GUID_NULL_; }
+            if (!ho) { cur.out_major = GUID_NULL_; cur.out_sub = GUID_NULL_; }
             break;
         }
     }
@@ -3851,6 +3854,8 @@ HRESULT WINAPI FilterMapper1TearOff::UnregisterPin(GUID Filter, const WCHAR *Nam
                 else { hi = true; if (rp.is_renderer) hr = true; }
             }
             cur.has_input = hi; cur.has_output = ho; cur.is_renderer = hr;
+            if (!hi) { cur.in_major = GUID_NULL_; cur.in_sub = GUID_NULL_; }
+            if (!ho) { cur.out_major = GUID_NULL_; cur.out_sub = GUID_NULL_; }
             break;
         }
     }
@@ -7208,7 +7213,6 @@ public:
 class WMAsfReaderFilter final : public SafeBaseFilter {
 public:
     WMAsfFileSource src_{ this };
-    FilterMiscFlagsTearOff misc_{ this, 2 /* AM_FILTER_MISC_FLAGS_IS_SOURCE */ };
     std::u16string file_;
 
     WMAsfReaderFilter() : SafeBaseFilter(CLSID_WMAsfReader) {}
