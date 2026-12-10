@@ -4527,9 +4527,10 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 }
             }
         }
-        /* Explicit "#N" ordinal-only exports (not in ordinals.inc, e.g. xinput1_4!#101..#104): route through
-         * the builtin PE EAT for in-image thunk pointer identity while preserving NULL for unpinned holes. */
-        if (!name && !lookup && ld && ordinal > 0) {
+        /* Explicit "#N" ordinal-only exports (whether or not ordinals.inc names them, e.g. xinput1_4!#101..#104,
+         * comctl32!#157/#404): after the named EAT lookup misses, route through the builtin PE EAT for
+         * in-image thunk pointer identity while preserving NULL for unpinned holes. */
+        if (!name && ld && ordinal > 0) {
             const char *ord_table = mlname;
             bool has_ord = false;
             for (tt_export_table *t = export_tables; t && !has_ord; t = t->next) {
