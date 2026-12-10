@@ -260,6 +260,7 @@ __thread bool tt_com_call_impersonating;   /* CoImpersonateClient in that call (
 extern __thread bool tt_scm_system;   /* services.cpp: the SCM acts for RPCSS (service_class_object) */
 namespace {
 constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n on the apartment window */
+void apt_free(Apt *a);
 
 /* runs the queued jobs: all of them (an rpc() wait: Windows' modal loop) or, for a WM_ORPC, those queued
  * up to and including its own. Each call is a posted message as on Windows, in order with the thread's
@@ -268,9 +269,10 @@ constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n on the apartment windo
 void drain(Apt *a, bool all, WPARAM upto = 0)
 {
     if (all) { uint64_t v; (void)!read(a->efd, &v, sizeof v); }
+    a->waits++;   /* a job may end this apartment (its last window goes, CoUninitialize): it is freed below, not under us */
     for (;;) {
         pthread_mutex_lock(&a->lock);
-        if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) { pthread_mutex_unlock(&a->lock); return; }
+        if (a->q.empty() || (!all && (LONG_PTR)(a->q.front()->seq - upto) > 0)) { pthread_mutex_unlock(&a->lock); break; }
         Job *j = a->q.front(); a->q.pop_front();
         j->started = true;
         pthread_mutex_unlock(&a->lock);
@@ -281,6 +283,7 @@ void drain(Apt *a, bool all, WPARAM upto = 0)
         pthread_cond_broadcast(&a->cond);
         pthread_mutex_unlock(&a->lock);
     }
+    if (!--a->waits && a->free_pending) apt_free(a);
 }
 LRESULT WINAPI apt_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {

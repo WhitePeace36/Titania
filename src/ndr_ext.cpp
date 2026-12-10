@@ -215,6 +215,8 @@ static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz)
     m->pfnAllocate = nullptr; m->pfnFree = nullptr;
     std::vector<LogEntry> log;
     Eng e(m, M_UNMARSHAL);
+    FullPtr fp;   /* a full pointer's repeated id has no data behind it */
+    e.full = &fp;
     e.trial = e.must_alloc = true;
     e.log = &log;
     e.walk((uint8_t *)scratch, fmt);
